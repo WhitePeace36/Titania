@@ -29,6 +29,7 @@
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sendfile.h>
 #include <linux/futex.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -44,6 +45,9 @@ typedef ULONG_PTR SOCKET;
 #define SOCKET_ERROR (-1)
 
 #define WS_AF_INET6 23
+#define WS_UDP_SEND_MSG_SIZE_ 2
+#define UDP_SEGMENT_ 103   /* linux/udp.h */
+#define UDP_GRO_ 104
 #define WSAEINTR 10004
 #define WSAEBADF 10009
 #define WSAEACCES 10013
@@ -199,9 +203,12 @@ constexpr DWORD S_PENDING = 0x103, S_CANCELLED = 0xC0000120, S_BUFFER_OVERFLOW =
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } WSAOV;
 typedef void (WINAPI *ws_cb)(DWORD err, DWORD bytes, WSAOV *ov, DWORD flags);
 typedef struct { ULONG len; char *buf; } WSABUF;
+typedef struct { void *name; INT namelen; WSABUF *lpBuffers; ULONG dwBufferCount; WSABUF Control; ULONG dwFlags; } WSAMSG_;
 
 namespace {
-enum op_kind { OP_RECV, OP_SEND, OP_ACCEPT, OP_CONNECT };
+enum op_kind { OP_RECV, OP_SEND, OP_ACCEPT, OP_CONNECT, OP_XMIT };
+/* TransmitFile/TransmitPackets: memory or a file range (fd owned by the operation) */
+struct xmit_seg { const char *buf = nullptr; int fd = -1; off_t off = 0; uint64_t len = 0; bool eop = false; };
 struct sock_op {
     op_kind kind = OP_RECV;
     WSAOV *ov = nullptr;
@@ -213,6 +220,9 @@ struct sock_op {
     void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
     sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
     tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false;   /* AcceptEx */
+    WSAMSG_ *msg = nullptr; std::vector<char> ctl;   /* WSARecvMsg: Windows control buffer out; WSASendMsg: host control data */
+    std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
+    ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
 };
 struct done_op { sock_op *op; DWORD status; };
 }
@@ -225,6 +235,9 @@ struct tt_sock {
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
+    bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
+    uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
+    std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
     uint32_t armed = 0;                        /* epoll mask; registered sockets hold an object reference */
     DWORD rcv_ms = 0, snd_ms = 0;
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
@@ -368,24 +381,166 @@ static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, sock
     addr_out(a, l, p + 4, &wl);
     memcpy(p, &wl, 4);   /* GetAcceptExSockaddrs reads the length back */
 }
+/* ---- control messages (WSARecvMsg/WSASendMsg): Windows' WSACMSGHDR { SIZE_T len; INT level, type; }
+ * with the data right after it, each header aligned to a pointer */
+#define WMSG_TRUNC 0x0100
+#define WMSG_CTRUNC 0x0200
+#define WMSG_BCAST 0x0400
+#define WMSG_MCAST 0x0800
+static const size_t WCM_HDR = sizeof(SIZE_T) + 8;
+static size_t wcm_align(size_t n) { return (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1); }
+/* host control messages -> w->Control (its len set); returns WMSG_CTRUNC when they did not fit,
+ * WMSG_BCAST/WMSG_MCAST from the packet info */
+static ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w)
+{
+    char *out = w->Control.buf; size_t cap = out ? w->Control.len : 0, used = 0;
+    ULONG flags = (m->msg_flags & MSG_CTRUNC) ? WMSG_CTRUNC : 0;
+    auto put = [&](int level, int type, const void *d, size_t len) {
+        if (used + WCM_HDR + len > cap) { flags |= WMSG_CTRUNC; return; }
+        char *p = out + used;
+        SIZE_T cl = WCM_HDR + len;
+        memcpy(p, &cl, sizeof cl); memcpy(p + sizeof cl, &level, 4); memcpy(p + sizeof cl + 4, &type, 4);
+        memcpy(p + WCM_HDR, d, len);
+        used = wcm_align(used + WCM_HDR + len);
+        if (used > cap) used = cap;
+    };
+    for (cmsghdr *c = m->msg_control ? CMSG_FIRSTHDR(m) : nullptr; c; c = CMSG_NXTHDR(m, c)) {
+        const unsigned char *d = CMSG_DATA(c);
+        if (c->cmsg_level == IPPROTO_IP) {
+            if (c->cmsg_type == IP_PKTINFO) {
+                in_pktinfo pi; memcpy(&pi, d, sizeof pi);
+                struct { in_addr a; ULONG idx; } wp = { pi.ipi_addr, (ULONG)pi.ipi_ifindex };
+                uint32_t a = ntohl(pi.ipi_addr.s_addr);
+                if ((a >> 28) == 0xE) flags |= WMSG_MCAST;
+                else if (a == 0xFFFFFFFF) flags |= WMSG_BCAST;
+                put(0, 19, &wp, sizeof wp);
+            } else if (c->cmsg_type == IP_TOS) {
+                int tos = *d;
+                if (s->rcv_opts & 1) put(0, 3, &tos, 4);
+                if (s->rcv_opts & 2) { tos &= 3; put(0, 50, &tos, 4); }
+            } else if (c->cmsg_type == IP_TTL) {
+                int ttl; memcpy(&ttl, d, 4); put(0, 4, &ttl, 4);
+            }
+        } else if (c->cmsg_level == IPPROTO_IPV6) {
+            if (c->cmsg_type == IPV6_PKTINFO) {
+                in6_pktinfo pi; memcpy(&pi, d, sizeof pi);
+                struct { in6_addr a; ULONG idx; } wp = { pi.ipi6_addr, (ULONG)pi.ipi6_ifindex };
+                if (pi.ipi6_addr.s6_addr[0] == 0xFF) flags |= WMSG_MCAST;
+                put(41, 19, &wp, sizeof wp);
+            } else if (c->cmsg_type == IPV6_HOPLIMIT) {
+                int h; memcpy(&h, d, 4); put(41, 21, &h, 4);
+            } else if (c->cmsg_type == IPV6_TCLASS) {
+                int t; memcpy(&t, d, 4);
+                if (s->rcv_opts & 4) put(41, 39, &t, 4);
+                if (s->rcv_opts & 8) { t &= 3; put(41, 50, &t, 4); }
+            }
+        } else if (c->cmsg_level == IPPROTO_UDP && c->cmsg_type == UDP_GRO_) {
+            int seg; memcpy(&seg, d, 4); DWORD v = (DWORD)seg; put(IPPROTO_UDP, 3 /* UDP_COALESCED_INFO */, &v, 4);
+        }
+    }
+    w->Control.len = (ULONG)used;
+    return flags;
+}
+/* Windows control messages -> host ones; false for ones the stack does not take */
+static bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
+{
+    const char *p = w->Control.buf, *end = p ? p + w->Control.len : p;
+    auto add = [&](int level, int type, const void *d, size_t len) {
+        size_t at = out.size();
+        out.resize(at + CMSG_SPACE(len));
+        cmsghdr *c = (cmsghdr *)(out.data() + at);
+        c->cmsg_len = CMSG_LEN(len); c->cmsg_level = level; c->cmsg_type = type;
+        memcpy(CMSG_DATA(c), d, len);
+    };
+    out.reserve(256);
+    while (p && p + WCM_HDR <= end) {
+        SIZE_T cl; INT level, type;
+        memcpy(&cl, p, sizeof cl); memcpy(&level, p + sizeof cl, 4); memcpy(&type, p + sizeof cl + 4, 4);
+        if (cl < WCM_HDR || cl > (SIZE_T)(end - p)) return false;
+        const char *d = p + WCM_HDR; size_t dl = cl - WCM_HDR;
+        int iv = 0; if (dl >= 4) memcpy(&iv, d, 4);
+        if (level == 0 && type == 19 && dl >= 8) { in_pktinfo pi = {}; memcpy(&pi.ipi_spec_dst, d, 4); ULONG idx; memcpy(&idx, d + 4, 4); pi.ipi_ifindex = (int)idx; add(IPPROTO_IP, IP_PKTINFO, &pi, sizeof pi); }
+        else if (level == 41 && type == 19 && dl >= 20) { in6_pktinfo pi; memcpy(&pi.ipi6_addr, d, 16); ULONG idx; memcpy(&idx, d + 16, 4); pi.ipi6_ifindex = idx; add(IPPROTO_IPV6, IPV6_PKTINFO, &pi, sizeof pi); }
+        else if (level == 0 && (type == 3 || type == 50) && dl >= 4) add(IPPROTO_IP, IP_TOS, &iv, 4);   /* IP_TOS, IP_ECN */
+        else if (level == 41 && (type == 39 || type == 50) && dl >= 4) add(IPPROTO_IPV6, IPV6_TCLASS, &iv, 4);
+        else if (level == 0 && type == 4 && dl >= 4) add(IPPROTO_IP, IP_TTL, &iv, 4);
+        else if (level == 41 && type == 21 && dl >= 4) add(IPPROTO_IPV6, IPV6_HOPLIMIT, &iv, 4);
+        else if (level == IPPROTO_UDP && type == WS_UDP_SEND_MSG_SIZE_ && dl >= 4) { uint16_t g = (uint16_t)iv; add(IPPROTO_UDP, UDP_SEGMENT_, &g, 2); }
+        else return false;
+        p += wcm_align(cl);
+    }
+    return true;
+}
+
+/* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
+static bool reuse_locked(tt_sock *s)
+{
+    int nfd = socket(s->family, s->type | SOCK_CLOEXEC | SOCK_NONBLOCK, s->proto);
+    if (nfd < 0) return false;
+    if (s->family == AF_INET6) { int on = 1; setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }
+    int old = s->o->u.file.fd;
+    if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->armed = 0; defer_release(s->o); }
+    s->o->u.file.fd = nfd;
+    if (old >= 0) close(old);
+    s->state = ST_FRESH; s->rd_eof = s->dead = s->quiet = false; s->connected_at = 0;
+    s->enabled = 0x3FF; s->recorded = 0; s->wr_shut = false;
+    return true;
+}
+#define TF_DISCONNECT 0x01
+#define TF_REUSE_SOCKET 0x02
+/* TransmitFile/TransmitPackets: the segments in order, file ranges with sendfile; a datagram socket
+ * sends each memory element as one datagram */
+static int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
+{
+    int fd = s->o->u.file.fd;
+    while (op->seg < op->segs.size()) {
+        xmit_seg &x = op->segs[op->seg];
+        if (op->seg_done < x.len) {
+            uint64_t left = x.len - op->seg_done;
+            size_t n = left > (1u << 30) ? (1u << 30) : (size_t)left;
+            ssize_t r;
+            if (x.fd >= 0) { off_t o = x.off + (off_t)op->seg_done; do r = sendfile(fd, x.fd, &o, n); while (r < 0 && errno == EINTR); }
+            else {
+                int more = s->type == SOCK_STREAM && op->seg + 1 < op->segs.size() ? MSG_MORE : 0;
+                do r = send(fd, x.buf + op->seg_done, n, MSG_NOSIGNAL | MSG_DONTWAIT | more); while (r < 0 && errno == EINTR);
+            }
+            if (r < 0 && errno == EAGAIN) return 0;
+            if (r < 0) { *st = errno_status(errno); return 1; }
+            if (r == 0 && x.fd >= 0) x.len = op->seg_done;   /* the file ended early */
+            op->seg_done += (uint64_t)r; op->done += (size_t)r;
+            if (op->seg_done < x.len && s->type == SOCK_STREAM) continue;
+        }
+        op->seg++; op->seg_done = 0;
+    }
+    if (op->xflags & (TF_DISCONNECT | TF_REUSE_SOCKET)) {
+        shutdown(fd, SHUT_WR);
+        if ((op->xflags & TF_REUSE_SOCKET) && !reuse_locked(s)) { *st = errno_status(errno); return 1; }
+    }
+    *st = 0;
+    return 1;
+}
 /* one attempt: 0 not ready, 1 finished (*st set), 2 moved to another socket's queue */
 static int attempt(tt_sock *s, sock_op *op, DWORD *st)
 {
     int fd = s->o->u.file.fd;
     switch (op->kind) {
     case OP_RECV: {
-        msghdr m = {}; sockaddr_storage ss;
+        msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
         m.msg_iov = op->iov.data(); m.msg_iovlen = op->iov.size();
         if (op->from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
+        if (op->msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
         do r = recvmsg(fd, &m, op->flags | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
         if (r < 0 && errno == EAGAIN) return 0;
         if (r < 0) { *st = errno_status(errno); return 1; }
         op->done = (size_t)r;
         if (op->from && op->fromlen) addr_out(&ss, m.msg_namelen, op->from, op->fromlen);
-        *st = (m.msg_flags & MSG_TRUNC) && s->type != SOCK_STREAM ? S_BUFFER_OVERFLOW : 0;
+        bool trunc = (m.msg_flags & MSG_TRUNC) && s->type != SOCK_STREAM;
+        if (op->msg) op->msg->dwFlags = ctl_to_win(s, &m, op->msg) | (trunc ? WMSG_TRUNC : 0);
+        *st = trunc ? S_BUFFER_OVERFLOW : 0;
         return 1;
     }
+    case OP_XMIT: return attempt_xmit(s, op, st);
     case OP_CONNECT: {
         pollfd p = { fd, POLLOUT, 0 };
         if (poll(&p, 1, 0) <= 0) return 0;
@@ -406,6 +561,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             }
             msghdr m = {}; m.msg_iov = v; m.msg_iovlen = n;
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
+            if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
             ssize_t r;
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == EAGAIN) return 0;
@@ -748,7 +904,7 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
     return n;
 }
 /* blocking stream sends return once everything is buffered */
-static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags)
+static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr)
 {
     size_t total = 0, sent = 0;
     for (int i = 0; i < niov; i++) total += iov[i].iov_len;
@@ -759,6 +915,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
             v[n].iov_base = (char *)iov[i].iov_base + skip; v[n].iov_len = iov[i].iov_len - skip; skip = 0; n++;
         }
         msghdr m = {}; m.msg_iov = v; m.msg_iovlen = n; m.msg_name = (void *)to; m.msg_namelen = tl;
+        if (ctl && !ctl->empty()) { m.msg_control = (void *)ctl->data(); m.msg_controllen = ctl->size(); }
         ssize_t k = sendmsg(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
         if (k >= 0) {
             sent += (size_t)k;
@@ -772,6 +929,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
             continue;
         }
         if (sent) break;
+        if (errno == EPIPE && r.s->wr_shut) errno = ESHUTDOWN;
         return -1;
     }
     return (ssize_t)sent;
@@ -880,7 +1038,13 @@ static WINAPI int tt_closesocket(SOCKET h)
     if (!tt_handle_close((HANDLE)h)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return 0;
 }
-static WINAPI int tt_shutdown(SOCKET h, int how) { sref r; if (!r.get(h)) return SOCKET_ERROR; return shutdown(r.fd, how) ? fail() : 0; }
+static WINAPI int tt_shutdown(SOCKET h, int how)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (shutdown(r.fd, how)) return fail();
+    if (how != SHUT_RD) r.s->wr_shut = true;
+    return 0;
+}
 
 static WINAPI int tt_bind(SOCKET h, const void *a, int len)
 {
@@ -1009,6 +1173,12 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
     if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
     return (int)k;
 }
+static bool unbound_addr(const sockaddr_storage *a)
+{
+    if (a->ss_family == AF_INET) return !((const sockaddr_in *)a)->sin_port;
+    if (a->ss_family == AF_INET6) return !((const sockaddr_in6 *)a)->sin6_port;
+    return true;
+}
 static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -1031,43 +1201,108 @@ static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
     return 0;
 }
 
-/* ------------------------------------------------------------------ options */
-
-/* Windows (level, option) -> host; returns false if unsupported. kind: 0 int, 1 ms timeout, 2 linger */
+/* ------------------------------------------------------------------ options
+ *
+ * Windows (level, option) -> host. Kinds: K_INT an int, K_TIMEO Winsock's own poll timeouts,
+ * K_LINGER, K_RAW same layout on both sides, K_EMU stored (Windows-only, nothing to do here),
+ * K_SPECIAL handled by hand in setsockopt/getsockopt. Options Windows does not know fail with
+ * WSAENOPROTOOPT, as there (bug: setsockopt claimed success for everything it did not map). */
+enum { K_INT, K_TIMEO, K_LINGER, K_RAW, K_EMU, K_SPECIAL };
+#define WS_UDP_SEND_MSG_SIZE 2
+#define WS_UDP_RECV_MAX_COALESCED_SIZE 3
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+#ifndef IP_UNICAST_IF
+#define IP_UNICAST_IF 50
+#endif
+#ifndef IPV6_UNICAST_IF
+#define IPV6_UNICAST_IF 76
+#endif
+#ifndef TCP_FASTOPEN_CONNECT
+#define TCP_FASTOPEN_CONNECT 30
+#endif
 static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
 {
-    *kind = 0;
+    *kind = K_INT; *ho = 0; *hl = level;
     if (level == 0xFFFF) {   /* SOL_SOCKET */
         *hl = SOL_SOCKET;
         switch (opt) {
-        case 0x0004: *ho = SO_REUSEADDR; return true;
+        case 0x0001: *kind = K_EMU; return true;                   /* SO_DEBUG (needs CAP_NET_ADMIN on Linux) */
+        case 0x0002: *ho = SO_ACCEPTCONN; return true;
+        case 0x0004: *ho = SO_REUSEADDR; *kind = K_SPECIAL; return true;
         case 0x0008: *ho = SO_KEEPALIVE; return true;
+        case 0x0010: *ho = SO_DONTROUTE; return true;
         case 0x0020: *ho = SO_BROADCAST; return true;
-        case 0x0080: *ho = SO_LINGER; *kind = 2; return true;
+        case 0x0080: *ho = SO_LINGER; *kind = K_LINGER; return true;
+        case ~0x0080: *ho = SO_LINGER; *kind = K_SPECIAL; return true;   /* SO_DONTLINGER */
         case 0x0100: *ho = SO_OOBINLINE; return true;
         case 0x1001: *ho = SO_SNDBUF; return true;
         case 0x1002: *ho = SO_RCVBUF; return true;
-        case 0x1005: *ho = SO_SNDTIMEO; *kind = 1; return true;
-        case 0x1006: *ho = SO_RCVTIMEO; *kind = 1; return true;
+        case 0x1003: *ho = SO_SNDLOWAT; *kind = K_SPECIAL; return true;
+        case 0x1004: *ho = SO_RCVLOWAT; *kind = K_SPECIAL; return true;
+        case 0x1005: case 0x1006: *kind = K_TIMEO; return true;
         case 0x1007: *ho = SO_ERROR; return true;
         case 0x1008: *ho = SO_TYPE; return true;
-        case 0x0002: *ho = SO_ACCEPTCONN; return true;
-        case ~0x0004: return false;   /* SO_EXCLUSIVEADDRUSE: nothing to do */
+        case 0x1009: *kind = K_SPECIAL; return true;                /* SO_BSP_STATE */
+        case 0x2001: case 0x2002: *kind = K_EMU; return true;       /* SO_GROUP_ID, SO_GROUP_PRIORITY */
+        case 0x2003: case 0x2004: case 0x2005: *kind = K_SPECIAL; return true;   /* SO_MAX_MSG_SIZE, SO_PROTOCOL_INFOA/W */
+        case 0x3002: case 0x3003: case 0x3005: case 0x3006: case 0x3007: *kind = K_EMU; return true;   /* CONDITIONAL_ACCEPT, PAUSE_ACCEPT, RANDOMIZE_PORT, PORT_SCALABILITY, REUSE_UNICASTPORT */
+        case 0x3008: *ho = SO_REUSEPORT; return true;               /* SO_REUSE_MULTICASTPORT */
+        case ~0x0004: *kind = K_SPECIAL; return true;               /* SO_EXCLUSIVEADDRUSE */
+        case 0x7009: case 0x700A: case 0x700B: case 0x700C: case 0x7010: *kind = K_SPECIAL; return true;   /* MAXDG, MAXPATHDG, UPDATE_ACCEPT_CONTEXT, CONNECT_TIME, UPDATE_CONNECT_CONTEXT */
         }
         return false;
     }
-    if (level == 6) { *hl = IPPROTO_TCP; if (opt == 1) { *ho = TCP_NODELAY; return true; } if (opt == 3) { *ho = TCP_KEEPIDLE; return true; } if (opt == 17) { *ho = TCP_KEEPINTVL; return true; } return false; }
+    if (level == IPPROTO_TCP) {
+        switch (opt) {
+        case 1: *ho = TCP_NODELAY; return true;
+        case 3: *ho = TCP_KEEPIDLE; *kind = K_SPECIAL; return true;    /* TCP_KEEPALIVE: seconds */
+        case 4: *ho = TCP_MAXSEG; return true;
+        case 5: case 14: *ho = TCP_USER_TIMEOUT; *kind = K_SPECIAL; return true;   /* TCP_MAXRT (s), TCP_MAXRTMS */
+        case 8: *kind = K_SPECIAL; return true;                        /* TCP_ATMARK */
+        case 15: *ho = TCP_FASTOPEN_CONNECT; return true;
+        case 16: *ho = TCP_KEEPCNT; return true;
+        case 17: *ho = TCP_KEEPINTVL; *kind = K_SPECIAL; return true;
+        case 2: case 6: case 7: case 9: case 10: case 11: case 12: case 13: case 18: case 0x7000:
+            *kind = K_EMU; return true;   /* EXPEDITED_1122, STDURG, NOURG, NOSYNRETRIES, TIMESTAMPS, OFFLOAD_PREFERENCE, CONGESTION_ALGORITHM, DELAY_FIN_ACK, FAIL_CONNECT_ON_ICMP_ERROR, BSDURGENT */
+        }
+        return false;
+    }
+    if (level == IPPROTO_UDP) {
+        switch (opt) {
+        case 1: case 20: *kind = K_EMU; return true;               /* UDP_NOCHECKSUM, UDP_CHECKSUM_COVERAGE */
+        case WS_UDP_SEND_MSG_SIZE: *ho = UDP_SEGMENT; *kind = K_SPECIAL; return true;
+        case WS_UDP_RECV_MAX_COALESCED_SIZE: *ho = UDP_GRO; *kind = K_SPECIAL; return true;
+        }
+        return false;
+    }
     if (level == 0) {   /* IPPROTO_IP */
         *hl = IPPROTO_IP;
         switch (opt) {
+        case 1: *ho = IP_OPTIONS; *kind = K_RAW; return true;
+        case 2: *ho = IP_HDRINCL; return true;
         case 3: *ho = IP_TOS; return true;
         case 4: *ho = IP_TTL; return true;
-        case 9: *ho = IP_MULTICAST_IF; return true;
+        case 9: *ho = IP_MULTICAST_IF; *kind = K_SPECIAL; return true;
         case 10: *ho = IP_MULTICAST_TTL; return true;
         case 11: *ho = IP_MULTICAST_LOOP; return true;
-        case 12: *ho = IP_ADD_MEMBERSHIP; return true;
-        case 13: *ho = IP_DROP_MEMBERSHIP; return true;
-        case 14: *ho = IP_MTU_DISCOVER; return false;
+        case 12: *ho = IP_ADD_MEMBERSHIP; *kind = K_SPECIAL; return true;
+        case 13: *ho = IP_DROP_MEMBERSHIP; *kind = K_SPECIAL; return true;
+        case 14: *ho = IP_MTU_DISCOVER; *kind = K_SPECIAL; return true;   /* IP_DONTFRAGMENT */
+        case 15: *ho = IP_ADD_SOURCE_MEMBERSHIP; *kind = K_SPECIAL; return true;
+        case 16: *ho = IP_DROP_SOURCE_MEMBERSHIP; *kind = K_SPECIAL; return true;
+        case 17: *ho = IP_BLOCK_SOURCE; *kind = K_SPECIAL; return true;
+        case 18: *ho = IP_UNBLOCK_SOURCE; *kind = K_SPECIAL; return true;
+        case 19: *ho = IP_PKTINFO; return true;
+        case 21: *ho = IP_RECVTTL; return true;                         /* IP_RECVTTL / IP_HOPLIMIT */
+        case 31: *ho = IP_UNICAST_IF; return true;                      /* an interface index in network order on both */
+        case 40: case 50: *ho = IP_RECVTOS; *kind = K_SPECIAL; return true;   /* IP_RECVTOS, IP_RECVECN */
+        case 71: *ho = IP_MTU_DISCOVER; *kind = K_SPECIAL; return true;
+        case 73: *ho = IP_MTU; return true;
         }
         return false;
     }
@@ -1078,15 +1313,41 @@ static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
         case 9: *ho = IPV6_MULTICAST_IF; return true;
         case 10: *ho = IPV6_MULTICAST_HOPS; return true;
         case 11: *ho = IPV6_MULTICAST_LOOP; return true;
-        case 12: *ho = IPV6_ADD_MEMBERSHIP; return true;
-        case 13: *ho = IPV6_DROP_MEMBERSHIP; return true;
+        case 12: *ho = IPV6_ADD_MEMBERSHIP; *kind = K_RAW; return true;   /* ipv6_mreq: same layout */
+        case 13: *ho = IPV6_DROP_MEMBERSHIP; *kind = K_RAW; return true;
+        case 14: *ho = IPV6_DONTFRAG; return true;
+        case 19: *ho = IPV6_RECVPKTINFO; return true;
+        case 21: *ho = IPV6_RECVHOPLIMIT; return true;
+        case 23: *kind = K_EMU; return true;                            /* IPV6_PROTECTION_LEVEL */
         case 27: *ho = IPV6_V6ONLY; return true;
+        case 31: *ho = IPV6_UNICAST_IF; return true;
+        case 39: *ho = IPV6_TCLASS; return true;
+        case 40: case 50: *ho = IPV6_RECVTCLASS; *kind = K_SPECIAL; return true;   /* IPV6_RECVTCLASS, IPV6_RECVECN */
+        case 71: *ho = IPV6_MTU_DISCOVER; *kind = K_SPECIAL; return true;
+        case 72: *ho = IPV6_MTU; return true;
         }
         return false;
     }
     return false;
 }
-
+static uint32_t emu_key(int level, int opt) { return ((uint32_t)level << 16) ^ (uint32_t)opt; }
+static int emu_get(tt_sock *s, int level, int opt)
+{
+    tt::ScopedLock l(s->m);
+    for (auto &e : s->emu) if (e.first == emu_key(level, opt)) return e.second;
+    return 0;
+}
+static void emu_set(tt_sock *s, int level, int opt, int v)
+{
+    tt::ScopedLock l(s->m);
+    for (auto &e : s->emu) if (e.first == emu_key(level, opt)) { e.second = v; return; }
+    s->emu.push_back({ emu_key(level, opt), v });
+}
+/* PMTUD_STATE (Windows) <-> IP_PMTUDISC_* (Linux) */
+static int pmtud_in(int w) { return w == 1 ? IP_PMTUDISC_DO : w == 2 ? IP_PMTUDISC_DONT : w == 3 ? IP_PMTUDISC_PROBE : IP_PMTUDISC_WANT; }
+static int pmtud_out(int h) { return h == IP_PMTUDISC_DO ? 1 : h == IP_PMTUDISC_DONT ? 2 : h == IP_PMTUDISC_PROBE ? 3 : 0; }
+/* an IPv4 interface given as an address, or (0.0.0.0/8) as an interface index in network order */
+static void ip_iface(uint32_t a, ip_mreqn *m) { if (a && !(ntohl(a) >> 24)) m->imr_ifindex = (int)ntohl(a); else m->imr_address.s_addr = a; }
 
 static void protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto)
 {
@@ -1108,49 +1369,143 @@ static void protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto
     tt_utf8_to_utf16(name, -1, p->szProtocol, 256);
 }
 
-/* ------------------------------------------------------------------ options */
+/* ------------------------------------------------------------------ setsockopt / getsockopt */
 
+static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
 static WINAPI int tt_setsockopt(SOCKET h, int level, int opt, const char *val, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int s = r.fd;
-    if (level == 0xFFFF && (opt == 0x1005 || opt == 0x1006)) {   /* SO_SNDTIMEO / SO_RCVTIMEO: the poll timeouts */
-        if (!val || len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        (opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms) = *(const DWORD *)val;
-        return 0;
-    }
-    if (level == 0xFFFF && opt == 0x700B) { set_state(r.s, ST_CONNECTED); return 0; }   /* SO_UPDATE_ACCEPT_CONTEXT */
-    if (level == 0xFFFF && opt == 0x7010) return 0;                                    /* SO_UPDATE_CONNECT_CONTEXT */
     int hl, ho, kind;
     if (!map_option(level, opt, &hl, &ho, &kind)) {
-        TT_TRACE("setsockopt: unsupported level %d option %#x ignored\n", level, opt);
-        return 0;   /* most such options are advisory */
+        TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
+        set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
-    if (!val && len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (kind == 2) {   /* struct linger { u_short l_onoff, l_linger } */
-        struct linger l = { len >= 2 ? ((const USHORT *)val)[0] : 0, len >= 4 ? ((const USHORT *)val)[1] : 0 };
-        return setsockopt(s, hl, ho, &l, sizeof l) ? fail() : 0;
-    }
+    if (level == 0xFFFF && opt == 0x7010) return 0;   /* SO_UPDATE_CONNECT_CONTEXT */
+    if (!val || len <= 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     int v = 0;
-    if (len >= 4) v = *(const int *)val; else if (len >= 1) v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
-    if (hl == IPPROTO_IP && (ho == IP_ADD_MEMBERSHIP || ho == IP_DROP_MEMBERSHIP)) return setsockopt(s, hl, ho, val, len) ? fail() : 0;
-    if (hl == IPPROTO_IPV6 && (ho == IPV6_ADD_MEMBERSHIP || ho == IPV6_DROP_MEMBERSHIP)) return setsockopt(s, hl, ho, val, len) ? fail() : 0;
-    if (hl == IPPROTO_TCP && (ho == TCP_KEEPIDLE || ho == TCP_KEEPINTVL) && v <= 0) v = 1;
-    return setsockopt(s, hl, ho, &v, sizeof v) ? fail() : 0;
+    if (len >= 4) v = *(const int *)val; else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
+    switch (kind) {
+    case K_TIMEO:
+        if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        (opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms) = (DWORD)v;
+        return 0;
+    case K_LINGER: {   /* struct linger { u_short l_onoff, l_linger } */
+        if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        struct linger l = { ((const USHORT *)val)[0], ((const USHORT *)val)[1] };
+        return sso(s, hl, ho, &l, sizeof l);
+    }
+    case K_RAW: return sso(s, hl, ho, val, (socklen_t)len);
+    case K_EMU: emu_set(r.s, level, opt, v); return 0;
+    case K_INT: return sso(s, hl, ho, &v, sizeof v);
+    }
+    /* K_SPECIAL */
+    if (level == 0xFFFF) switch (opt) {
+    case 0x0004: case ~0x0004: {   /* SO_REUSEADDR and SO_EXCLUSIVEADDRUSE exclude each other */
+        int ru = 0; socklen_t n = sizeof ru; getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &ru, &n);
+        if (v && (opt == 0x0004 ? emu_get(r.s, 0xFFFF, ~0x0004) : ru)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (opt == 0x0004) return sso(s, SOL_SOCKET, SO_REUSEADDR, &v, sizeof v);
+        emu_set(r.s, 0xFFFF, ~0x0004, v != 0);
+        return 0;
+    }
+    case ~0x0080: {   /* SO_DONTLINGER: linger off (on with the kept timeout when FALSE) */
+        struct linger l; socklen_t n = sizeof l;
+        if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail();
+        l.l_onoff = !v;
+        return sso(s, SOL_SOCKET, SO_LINGER, &l, sizeof l);
+    }
+    case 0x1003: case 0x1004: case 0x1009: case 0x2003: case 0x2004: case 0x2005: case 0x7009: case 0x700A: case 0x700C:
+        set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;   /* read-only (SO_RCVLOWAT/SO_SNDLOWAT: Windows does not set them) */
+    case 0x700B: set_state(r.s, ST_CONNECTED); return 0;   /* SO_UPDATE_ACCEPT_CONTEXT */
+    }
+    if (level == IPPROTO_TCP) switch (opt) {
+    case 3: case 17: { if (v <= 0) v = 1; return sso(s, IPPROTO_TCP, ho, &v, sizeof v); }
+    case 5: { int ms = v == -1 ? 0 : v * 1000; return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms); }   /* -1: never time out */
+    case 14: { int ms = v == 0xFFFF || v == -1 ? 0 : v; return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms); }
+    case 8: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
+    }
+    if (level == IPPROTO_UDP) {
+        if (opt == WS_UDP_SEND_MSG_SIZE) { int sz = v; return sso(s, IPPROTO_UDP, UDP_SEGMENT, &sz, sizeof sz); }
+        int on = v != 0;   /* UDP_RECV_MAX_COALESCED_SIZE: coalescing on; the size is the kernel's */
+        if (sso(s, IPPROTO_UDP, UDP_GRO, &on, sizeof on)) return SOCKET_ERROR;
+        emu_set(r.s, level, opt, v);
+        return 0;
+    }
+    if (level == 0) switch (opt) {
+    case 9: {   /* IP_MULTICAST_IF: an address or an index */
+        if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        ip_mreqn m = {}; ip_iface((uint32_t)v, &m);
+        return sso(s, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
+    }
+    case 12: case 13: {   /* ip_mreq { multiaddr, interface } */
+        if (len < 8) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        ip_mreqn m = {}; memcpy(&m.imr_multiaddr, val, 4); uint32_t ifa; memcpy(&ifa, val + 4, 4); ip_iface(ifa, &m);
+        return sso(s, IPPROTO_IP, ho, &m, sizeof m);
+    }
+    case 15: case 16: case 17: case 18: {   /* Windows' ip_mreq_source is { multiaddr, sourceaddr, interface }; Linux swaps the last two */
+        if (len < 12) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        ip_mreq_source m; memcpy(&m.imr_multiaddr, val, 4); memcpy(&m.imr_sourceaddr, val + 4, 4); memcpy(&m.imr_interface, val + 8, 4);
+        return sso(s, IPPROTO_IP, ho, &m, sizeof m);
+    }
+    case 14: { int p = v ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT; return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
+    case 71: { if (v < 0 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
+    }
+    if (level == 41 && opt == 71) { if (v < 0 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &p, sizeof p); }
+    if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {   /* the TOS/traffic class arrives as one cmsg; which Windows ones to make */
+        uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8), both = level == 0 ? 3 : 12;
+        pthread_mutex_lock(&r.s->m);
+        uint8_t o = v ? (uint8_t)(r.s->rcv_opts | bit) : (uint8_t)(r.s->rcv_opts & ~bit);
+        pthread_mutex_unlock(&r.s->m);
+        int on = (o & both) != 0;
+        if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
+        tt::ScopedLock l(r.s->m); r.s->rcv_opts = o;
+        return 0;
+    }
+    set_wsa(WSAENOPROTOOPT);
+    return SOCKET_ERROR;
 }
 
+typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS;
 static WINAPI int tt_getsockopt(SOCKET h, int level, int opt, char *val, int *len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    int hl, ho, kind;
+    if (!map_option(level, opt, &hl, &ho, &kind)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
     if (!val || !len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     int s = r.fd;
     auto put_dword = [&](DWORD v) { if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
+    auto host_int = [&](int hl2, int ho2, int *v) { socklen_t n = sizeof *v; *v = 0; return getsockopt(s, hl2, ho2, v, &n) ? fail() : 0; };
+    int v = 0;
+    switch (kind) {
+    case K_TIMEO: return put_dword(opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms);
+    case K_EMU: return put_dword((DWORD)emu_get(r.s, level, opt));
+    case K_LINGER: {
+        struct linger l; socklen_t n = sizeof l;
+        if (getsockopt(s, hl, ho, &l, &n)) return fail();
+        if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        ((USHORT *)val)[0] = (USHORT)l.l_onoff; ((USHORT *)val)[1] = (USHORT)l.l_linger; *len = 4;
+        return 0;
+    }
+    case K_RAW: { socklen_t n = (socklen_t)*len; if (getsockopt(s, hl, ho, val, &n)) return fail(); *len = (int)n; return 0; }
+    case K_INT: {
+        if (host_int(hl, ho, &v)) return SOCKET_ERROR;
+        if (ho == SO_ERROR && hl == SOL_SOCKET && v) v = errno_to_wsa(v);
+        if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF)) v /= 2;   /* Linux reports doubled buffer sizes */
+        if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; } else { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        return 0;
+    }
+    }
+    /* K_SPECIAL */
     if (level == 0xFFFF) switch (opt) {
-    case 0x1005: return put_dword(r.s->snd_ms);
-    case 0x1006: return put_dword(r.s->rcv_ms);
+    case 0x0004: if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR; return put_dword(v != 0);
+    case ~0x0004: return put_dword((DWORD)emu_get(r.s, 0xFFFF, ~0x0004));
+    case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_dword(!l.l_onoff); }
+    case 0x1003: case 0x1004: if (host_int(SOL_SOCKET, ho, &v)) return SOCKET_ERROR; return put_dword((DWORD)v);
     case 0x2003: return put_dword(r.s->type == SOCK_STREAM ? 0xFFFFFFFF : 65507);   /* SO_MAX_MSG_SIZE */
+    case 0x7009: case 0x700A: return put_dword(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */
     case 0x700C: return put_dword(r.s->state == ST_CONNECTED ? (DWORD)(time(nullptr) - r.s->connected_at) : 0xFFFFFFFF);   /* SO_CONNECT_TIME */
-    case ~0x0004: case 0x3002: return put_dword(0);   /* SO_EXCLUSIVEADDRUSE, SO_CONDITIONAL_ACCEPT */
+    case 0x700B: case 0x7010: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     case 0x2004: case 0x2005: {   /* SO_PROTOCOL_INFOA / W */
         WSAPROTOCOL_INFOW_ p; protocol_info(&p, r.s->family, r.s->type, r.s->proto);
         if (opt == 0x2005) { if (*len < (int)sizeof p) { *len = sizeof p; set_wsa(WSAEFAULT); return SOCKET_ERROR; } memcpy(val, &p, sizeof p); *len = sizeof p; return 0; }
@@ -1161,23 +1516,45 @@ static WINAPI int tt_getsockopt(SOCKET h, int level, int opt, char *val, int *le
         *len = alen;
         return 0;
     }
-    }
-    int hl, ho, kind;
-    if (!map_option(level, opt, &hl, &ho, &kind)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
-    if (kind == 2) {
-        struct linger l; socklen_t n = sizeof l;
-        if (getsockopt(s, hl, ho, &l, &n)) return fail();
-        if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        ((USHORT *)val)[0] = (USHORT)l.l_onoff; ((USHORT *)val)[1] = (USHORT)l.l_linger; *len = 4;
+    case 0x1009: {   /* SO_BSP_STATE: CSADDR_INFO { local, remote, type, protocol } then the addresses */
+        struct { WS_SOCKET_ADDRESS l, r; INT type, proto; } ci = {};
+        size_t hdr = sizeof ci, alen = r.s->family == AF_INET6 ? 28 : 16;
+        sockaddr_storage la, ra; socklen_t ll = sizeof la, rl = sizeof ra;
+        bool hl_ = !getsockname(s, (sockaddr *)&la, &ll) && !unbound_addr(&la), hr = !getpeername(s, (sockaddr *)&ra, &rl);
+        size_t need = hdr + 2 * alen;
+        if ((size_t)*len < need) { *len = (int)need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        memset(val, 0, need);
+        char *a1 = val + hdr, *a2 = a1 + alen;
+        if (hl_) { int n = (int)alen; addr_out(&la, ll, a1, &n); ci.l.lpSockaddr = a1; ci.l.iSockaddrLength = (INT)alen; }
+        if (hr) { int n = (int)alen; addr_out(&ra, rl, a2, &n); ci.r.lpSockaddr = a2; ci.r.iSockaddrLength = (INT)alen; }
+        ci.type = r.s->type; ci.proto = r.s->proto;
+        memcpy(val, &ci, hdr);
+        *len = (int)need;
         return 0;
     }
-    int v = 0; socklen_t n = sizeof v;
-    if (getsockopt(s, hl, ho, &v, &n)) return fail();
-    if (ho == SO_ERROR && hl == SOL_SOCKET && v) v = errno_to_wsa(v);
-    if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
-    if (ho == SO_RCVBUF || ho == SO_SNDBUF) v /= 2;   /* Linux reports doubled buffer sizes */
-    if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; }
-    return 0;
+    }
+    if (level == IPPROTO_TCP) switch (opt) {
+    case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_dword((DWORD)v);
+    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
+    case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_dword(m ? 1 : 0); }
+    }
+    if (level == IPPROTO_UDP) {
+        if (opt == WS_UDP_SEND_MSG_SIZE) { if (host_int(IPPROTO_UDP, UDP_SEGMENT, &v)) return SOCKET_ERROR; return put_dword((DWORD)v); }
+        return put_dword((DWORD)emu_get(r.s, level, opt));
+    }
+    if (level == 0) switch (opt) {
+    case 9: { in_addr a = {}; socklen_t n = sizeof a; if (getsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &a, &n)) return fail(); return put_dword(a.s_addr); }
+    case 14: if (host_int(IPPROTO_IP, IP_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_dword(v == IP_PMTUDISC_DO || v == IP_PMTUDISC_PROBE);
+    case 71: if (host_int(IPPROTO_IP, IP_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_dword((DWORD)pmtud_out(v));
+    case 12: case 13: case 15: case 16: case 17: case 18: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
+    }
+    if (level == 41 && opt == 71) { if (host_int(IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_dword((DWORD)pmtud_out(v)); }
+    if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {
+        uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8);
+        return put_dword((r.s->rcv_opts & bit) != 0);
+    }
+    set_wsa(WSAENOPROTOOPT);
+    return SOCKET_ERROR;
 }
 
 #define FIONBIO_W 0x8004667E
@@ -1351,20 +1728,60 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
 static WINAPI int tt_WSARecv(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, WSAOV *ov, void *cb)
 { return tt_WSARecvFrom(h, bufs, n, recvd, flags, nullptr, nullptr, ov, cb); }
 
-typedef struct { void *name; INT namelen; WSABUF *lpBuffers; ULONG dwBufferCount; WSABUF Control; ULONG dwFlags; } WSAMSG_;
+/* WSARecvMsg: the datagram, its source and the control messages the options asked for (IP_PKTINFO,
+ * IP_RECVTOS/ECN, IP_RECVTTL, their IPv6 forms, UDP coalescing); MSG_CTRUNC/MSG_TRUNC/MSG_BCAST/
+ * MSG_MCAST in dwFlags (bug: Control.len was always 0) */
 static WINAPI int tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb)
 {
     if (!m) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    m->Control.len = 0;   /* no ancillary data */
-    DWORD f = m->dwFlags;
-    int rc = tt_WSARecvFrom(h, m->lpBuffers, m->dwBufferCount, recvd, &f, m->name, m->name ? &m->namelen : nullptr, ov, cb);
-    m->dwFlags = f;
-    return rc;
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
+    if (ov) {
+        sock_op *op = new_op(r.o.get(), ov, cb);
+        op->kind = OP_RECV; op->flags = hf;
+        set_bufs(op, m->lpBuffers, m->dwBufferCount);
+        op->from = m->name; op->fromlen = m->name ? &m->namelen : nullptr;
+        op->msg = m;
+        return submit(r.s, op, true, recvd);
+    }
+    std::vector<iovec> v(m->dwBufferCount);
+    for (DWORD i = 0; i < m->dwBufferCount; i++) v[i] = { m->lpBuffers[i].buf, m->lpBuffers[i].len };
+    sockaddr_storage ss; alignas(16) char cbuf[512];
+    msghdr hm = {}; hm.msg_iov = v.data(); hm.msg_iovlen = v.size();
+    if (m->name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
+    hm.msg_control = cbuf; hm.msg_controllen = sizeof cbuf;
+    ssize_t k = do_recvmsg(r, &hm, hf);
+    if (k < 0) return fail();
+    if (m->name && hm.msg_namelen) addr_out(&ss, hm.msg_namelen, m->name, &m->namelen);
+    bool trunc = (hm.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
+    m->dwFlags = ctl_to_win(r.s, &hm, m) | (trunc ? WMSG_TRUNC : 0);
+    if (recvd) *recvd = (DWORD)k;
+    if (trunc || (m->dwFlags & WMSG_CTRUNC)) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
+    return 0;
 }
+/* WSASendMsg: with control messages (IP_PKTINFO/IPV6_PKTINFO pick the source, IP_ECN/IP_TOS,
+ * IPV6_TCLASS, UDP_SEND_MSG_SIZE segmentation) */
 static WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
 {
     if (!m) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    return tt_WSASendTo(h, m->lpBuffers, m->dwBufferCount, sent, flags, m->name, m->namelen, ov, cb);
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    std::vector<char> ctl;
+    if (m->Control.buf && m->Control.len && !ctl_from_win(m, ctl)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    sockaddr_storage ss; socklen_t tl = m->name ? addr_in(m->name, m->namelen, &ss) : 0;
+    if (ov) {
+        sock_op *op = new_op(r.o.get(), ov, cb);
+        op->kind = OP_SEND; op->flags = (int)(flags & 1);
+        set_bufs(op, m->lpBuffers, m->dwBufferCount);
+        if (tl) { op->to = ss; op->tolen = tl; }
+        op->ctl = std::move(ctl);
+        return submit(r.s, op, false, sent);
+    }
+    std::vector<iovec> v(m->dwBufferCount);
+    for (DWORD i = 0; i < m->dwBufferCount; i++) v[i] = { m->lpBuffers[i].buf, m->lpBuffers[i].len };
+    ssize_t k = do_sendmsg(r, v.data(), (int)v.size(), tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, &ctl);
+    if (k < 0) return fail();
+    if (sent) *sent = (DWORD)k;
+    return 0;
 }
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {
@@ -1427,20 +1844,141 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (sendbuf && sendlen) { op->iov.push_back({ sendbuf, sendlen }); op->total = sendlen; }
     return submit(r.s, op, false, sent) == 0;
 }
-static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reserved)
+/* queue an operation that completes later even when it could finish now (TransmitFile, TransmitPackets
+ * report ERROR_IO_PENDING on Windows) */
+static int submit_pending(tt_sock *s, sock_op *op)
 {
-    (void)flags; (void)reserved;
-    sref r; if (!r.get(h)) return FALSE;
-    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { fail(); return FALSE; }
-    if (ov) tt_overlapped_complete(r.o.get(), ov, 0, 0, true);
-    return TRUE;
+    WSAOV *ov = op->ov;
+    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&s->m);
+    if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    s->wq.push_back(op);
+    update_interest(s);
+    pthread_mutex_unlock(&s->m);
+    set_wsa(WSA_IO_PENDING);
+    return SOCKET_ERROR;
 }
+/* without an OVERLAPPED: run the transmission on this thread, waiting for room */
+static BOOL xmit_sync(sref &r, sock_op *op)
+{
+    for (;;) {
+        DWORD st = 0;
+        pthread_mutex_lock(&r.s->m);
+        int a = attempt_xmit(r.s, op, &st);
+        pthread_mutex_unlock(&r.s->m);
+        if (a) {
+            delete op;
+            if (st) { set_wsa(status_wsa(st)); return FALSE; }
+            set_wsa(0);
+            return TRUE;
+        }
+        if (!wait_fd(r.s->o->u.file.fd, POLLOUT, r.s->snd_ms)) { delete op; set_wsa(WSAETIMEDOUT); return FALSE; }
+    }
+}
+static bool xmit_connected(sref &r)
+{
+    sockaddr_storage ss; socklen_t l = sizeof ss;
+    if (r.s->state == ST_CONNECTED || !getpeername(r.fd, (sockaddr *)&ss, &l)) return true;
+    set_wsa(WSAENOTCONN);
+    return false;
+}
+/* a file handle's own fd for the operation, from offset `off` (-1: the file pointer); len 0: to the end */
+static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x)
+{
+    tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+    if (!f || f->u.file.fd < 0) { set_wsa(WSAEINVAL); return false; }
+    int fd = f->u.file.fd;
+    if (off < 0) off = lseek(fd, 0, SEEK_CUR);
+    struct stat st;
+    if (off < 0 || fstat(fd, &st)) { set_wsa(WSAEINVAL); return false; }
+    uint64_t avail = (uint64_t)st.st_size > (uint64_t)off ? (uint64_t)st.st_size - (uint64_t)off : 0;
+    x->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (x->fd < 0) { set_wsa(WSAENOBUFS); return false; }
+    x->off = (off_t)off; x->len = len && len < avail ? len : avail;
+    return true;
+}
+typedef struct { void *Head; DWORD HeadLength; void *Tail; DWORD TailLength; } WS_TRANSMIT_FILE_BUFFERS;
+/* TransmitFile: head buffer, the file (from the OVERLAPPED's offset, else the file pointer, which
+ * then moves past what was sent), tail buffer; TF_DISCONNECT/TF_REUSE_SOCKET end the connection
+ * (bug: it was not implemented) */
 static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_send, WSAOV *ov, void *buffers, DWORD flags)
 {
-    (void)h; (void)file; (void)n; (void)per_send; (void)ov; (void)buffers; (void)flags;
-    TT_FIXME("TransmitFile not implemented\n");
-    set_wsa(WSAEOPNOTSUPP);
-    return FALSE;
+    (void)per_send;
+    sref r; if (!r.get(h)) return FALSE;
+    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (!xmit_connected(r)) return FALSE;
+    const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
+    op->kind = OP_XMIT; op->xflags = flags;
+    if (b && b->Head && b->HeadLength) { xmit_seg x; x.buf = (const char *)b->Head; x.len = b->HeadLength; op->segs.push_back(x); }
+    bool move_ptr = false; int file_fd = -1;
+    if (file) {
+        xmit_seg x;
+        int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
+        if (!xmit_file_seg(file, off, n, &x)) { if (ov) discard(op); else delete op; return FALSE; }
+        if (!ov) { move_ptr = true; tt::Ref f = tt::handle(file, TT_OBJ_FILE); file_fd = f ? f->u.file.fd : -1; }
+        op->segs.push_back(x);
+    }
+    if (b && b->Tail && b->TailLength) { xmit_seg x; x.buf = (const char *)b->Tail; x.len = b->TailLength; op->segs.push_back(x); }
+    if (ov) return submit_pending(r.s, op) == 0;
+    off_t start = 0; uint64_t flen = 0;
+    for (xmit_seg &x : op->segs) if (x.fd >= 0) { start = x.off; flen = x.len; }
+    BOOL ok = xmit_sync(r, op);
+    if (ok && move_ptr && file_fd >= 0) lseek(file_fd, start + (off_t)flen, SEEK_SET);
+    return ok;
+}
+/* TransmitPackets: memory and file elements in order (a datagram socket sends each as one datagram) */
+typedef struct { ULONG dwElFlags; ULONG cLength; union { struct { alignas(8) int64_t nFileOffset; HANDLE hFile; }; void *pBuffer; }; } WS_TP_ELEMENT;
+static_assert(sizeof(WS_TP_ELEMENT) == 24, "TRANSMIT_PACKETS_ELEMENT layout");
+#define TP_ELEMENT_MEMORY 1
+#define TP_ELEMENT_FILE 2
+#define TP_ELEMENT_EOP 4
+static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count, DWORD per_send, WSAOV *ov, DWORD flags)
+{
+    (void)per_send;
+    sref r; if (!r.get(h)) return FALSE;
+    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (count && !els) { set_wsa(WSAEFAULT); return FALSE; }
+    if (!xmit_connected(r)) return FALSE;
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
+    op->kind = OP_XMIT; op->xflags = flags;
+    for (DWORD i = 0; i < count; i++) {
+        const WS_TP_ELEMENT &e = els[i];
+        bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
+        if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
+        xmit_seg x;
+        if (mem) { x.buf = (const char *)e.pBuffer; x.len = e.cLength; if (e.cLength && !e.pBuffer) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; } }
+        else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
+        x.eop = e.dwElFlags & TP_ELEMENT_EOP;
+        op->segs.push_back(x);
+    }
+    if (ov) return submit_pending(r.s, op) == 0;
+    return xmit_sync(r, op);
+}
+/* DisconnectEx: the graceful close of the sending side; TF_REUSE_SOCKET makes the socket ready for
+ * AcceptEx/ConnectEx again. With an OVERLAPPED it reports ERROR_IO_PENDING, as on Windows. */
+static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reserved)
+{
+    sref r; if (!r.get(h)) return FALSE;
+    if (reserved || (flags & ~(DWORD)TF_REUSE_SOCKET)) { set_wsa(WSAEINVAL); return FALSE; }
+    sockaddr_storage ss; socklen_t l = sizeof ss;
+    if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
+    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { fail(); return FALSE; }
+    r.s->wr_shut = true;
+    if (flags & TF_REUSE_SOCKET) {
+        tt::ScopedLock lk(r.s->m);
+        if (!reuse_locked(r.s)) { fail(); return FALSE; }
+    }
+    if (ov) {
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        tt_overlapped_complete(r.o.get(), ov, 0, 0, false);
+        set_wsa(WSA_IO_PENDING);
+        return FALSE;
+    }
+    set_wsa(0);
+    return TRUE;
 }
 /* recv that reports a datagram cut short as MSG_PARTIAL with the bytes received, not WSAEMSGSIZE */
 static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
@@ -1464,9 +2002,10 @@ static const struct { WS_GUID g; void *fn; } ext_fns[] = {
     { { 0x7fda2e11, 0x8630, 0x436f, { 0xa0, 0x31, 0xf5, 0x36, 0xa6, 0xee, 0xc1, 0x57 } }, (void *)tt_DisconnectEx },
     { { 0xf689d7c8, 0x6f1f, 0x436b, { 0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22 } }, (void *)tt_WSARecvMsg },
     { { 0xa441e712, 0x754f, 0x43ca, { 0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d } }, (void *)tt_WSASendMsg },
+    { { 0xd9689da0, 0x1f90, 0x11d3, { 0x99, 0x71, 0x00, 0xc0, 0x4f, 0x68, 0xc8, 0x76 } }, (void *)tt_TransmitPackets },
+    { { 0x18c76f85, 0xdc66, 0x4964, { 0x97, 0x2e, 0x23, 0xc2, 0x72, 0x38, 0x31, 0x2b } }, (void *)tt_WSAPoll },
 };
 
-typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS;
 static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
 {
     (void)cb;

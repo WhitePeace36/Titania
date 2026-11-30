@@ -11,6 +11,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+#ifndef IP_RECVECN
+#define IP_RECVECN 50
+#endif
+#ifndef SO_BSP_STATE
+#define SO_BSP_STATE 0x1009
+#endif
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d, err %lu)\n", __LINE__, #c, WSAGetLastError(), GetLastError()); fails++; } } while (0)
 
@@ -319,6 +325,301 @@ static void select_args(void)
     closesocket(c); closesocket(s);
 }
 
+/* ------------------------------------------------------------------ extension functions */
+
+static void *ext_fn(SOCKET s, GUID g)
+{
+    void *fn = NULL; DWORD n = 0;
+    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &fn, sizeof fn, &n, NULL, NULL)) return NULL;
+    return fn;
+}
+static HANDLE temp_file(const char *data, DWORD len)
+{
+    char dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathA(sizeof dir, dir); GetTempFileNameA(dir, "tx", 0, path);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    DWORD n; WriteFile(f, data, len, &n, NULL);
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    return f;
+}
+static int recv_all(SOCKET s, char *buf, int want)
+{
+    int got = 0;
+    DWORD to = 3000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to);
+    while (got < want) { int r = recv(s, buf + got, want - got, 0); if (r <= 0) break; got += r; }
+    return got;
+}
+
+/* TransmitFile was "not implemented" (WSAEOPNOTSUPP) */
+static void transmit_file(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    LPFN_TRANSMITFILE pTransmitFile = (LPFN_TRANSMITFILE)ext_fn(c, (GUID)WSAID_TRANSMITFILE);
+    CHECK(pTransmitFile != NULL);
+    if (!pTransmitFile) return;
+    static char data[300000];
+    for (unsigned i = 0; i < sizeof data; i++) data[i] = (char)(i * 7 + i / 251);
+    HANDLE f = temp_file(data, sizeof data);
+    char head[] = "head:", tail[] = ":tail";
+    TRANSMIT_FILE_BUFFERS tb = { head, 5, tail, 5 };
+    static char got[sizeof data + 16];
+    /* synchronous: head, the whole file from the file pointer, tail */
+    CHECK(pTransmitFile(c, f, 0, 0, NULL, &tb, 0));
+    CHECK(recv_all(s, got, sizeof data + 10) == (int)sizeof data + 10);
+    CHECK(!memcmp(got, "head:", 5) && !memcmp(got + 5, data, sizeof data) && !memcmp(got + 5 + sizeof data, ":tail", 5));
+    CHECK(SetFilePointer(f, 0, NULL, FILE_CURRENT) == sizeof data);   /* the file pointer moved past it */
+    /* a byte count, from the file pointer */
+    SetFilePointer(f, 100, NULL, FILE_BEGIN);
+    CHECK(pTransmitFile(c, f, 50, 0, NULL, NULL, 0));
+    CHECK(recv_all(s, got, 50) == 50 && !memcmp(got, data + 100, 50));
+    /* overlapped: from the OVERLAPPED's offset, always pending */
+    OVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); ov.Offset = 1000;
+    CHECK(!pTransmitFile(c, f, 0, 0, &ov, NULL, 0) && WSAGetLastError() == ERROR_IO_PENDING);
+    CHECK(recv_all(s, got, sizeof data - 1000) == (int)sizeof data - 1000 && !memcmp(got, data + 1000, sizeof data - 1000));
+    DWORD bytes = 0, fl = 0;
+    CHECK(WaitForSingleObject(ov.hEvent, 3000) == WAIT_OBJECT_0);
+    CHECK(WSAGetOverlappedResult(c, &ov, &bytes, FALSE, &fl) && bytes == sizeof data - 1000);
+    /* buffers only; TF_DISCONNECT ends the sending side */
+    CHECK(pTransmitFile(c, NULL, 0, 0, NULL, &tb, TF_DISCONNECT));
+    CHECK(recv_all(s, got, 10) == 10 && !memcmp(got, "head::tail", 10));
+    CHECK(recv(s, got, 4, 0) == 0);
+    /* failing cases */
+    CHECK(!pTransmitFile(INVALID_SOCKET, f, 0, 0, NULL, NULL, 0) && WSAGetLastError() == WSAENOTSOCK);
+    SOCKET u = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!pTransmitFile(u, NULL, 0, 0, NULL, NULL, 0) && WSAGetLastError() == WSAENOTCONN);
+    closesocket(u);
+    u = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(!pTransmitFile(u, NULL, 0, 0, NULL, NULL, 0) && WSAGetLastError() == WSAENOTCONN);
+    closesocket(u);
+    CloseHandle(ov.hEvent); CloseHandle(f);
+    closesocket(c); closesocket(s);
+}
+
+/* TransmitPackets was missing from SIO_GET_EXTENSION_FUNCTION_POINTER */
+static void transmit_packets(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    LPFN_TRANSMITPACKETS pTP = (LPFN_TRANSMITPACKETS)ext_fn(c, (GUID)WSAID_TRANSMITPACKETS);
+    CHECK(pTP != NULL);
+    if (!pTP) return;
+    HANDLE f = temp_file("0123456789", 10);
+    TRANSMIT_PACKETS_ELEMENT el[3]; memset(el, 0, sizeof el);
+    el[0].dwElFlags = TP_ELEMENT_MEMORY; el[0].cLength = 3; el[0].pBuffer = "abc";
+    el[1].dwElFlags = TP_ELEMENT_FILE; el[1].cLength = 4; el[1].nFileOffset.QuadPart = 2; el[1].hFile = f;
+    el[2].dwElFlags = TP_ELEMENT_FILE | TP_ELEMENT_EOP; el[2].cLength = 0; el[2].nFileOffset.QuadPart = 8; el[2].hFile = f;
+    char got[16];
+    CHECK(pTP(c, el, 3, 0, NULL, 0));
+    CHECK(recv_all(s, got, 9) == 9 && !memcmp(got, "abc234589", 9));
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!pTP(c, el, 1, 0, &ov, 0) && WSAGetLastError() == ERROR_IO_PENDING);
+    DWORD bytes = 0, fl;
+    CHECK(WaitForSingleObject(ov.hEvent, 3000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(c, &ov, &bytes, FALSE, &fl) && bytes == 3);
+    CHECK(recv_all(s, got, 3) == 3 && !memcmp(got, "abc", 3));
+    /* an element that is neither memory nor file; TF_REUSE_SOCKET without TF_DISCONNECT */
+    el[0].dwElFlags = 0;
+    CHECK(!pTP(c, el, 1, 0, NULL, 0) && WSAGetLastError() == WSAEINVAL);
+    el[0].dwElFlags = TP_ELEMENT_MEMORY;
+    CHECK(!pTP(c, el, 1, 0, NULL, TF_REUSE_SOCKET) && WSAGetLastError() == WSAEINVAL);
+    CloseHandle(ov.hEvent); CloseHandle(f);
+    closesocket(c); closesocket(s);
+}
+
+/* DisconnectEx: WSAENOTCONN unconnected (bug: succeeded), pending with an OVERLAPPED, WSAESHUTDOWN
+ * afterwards, TF_REUSE_SOCKET makes the socket usable for AcceptEx again */
+static void disconnect_ex(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    LPFN_DISCONNECTEX pDisconnectEx = (LPFN_DISCONNECTEX)ext_fn(c, (GUID)WSAID_DISCONNECTEX);
+    LPFN_ACCEPTEX pAcceptEx = (LPFN_ACCEPTEX)ext_fn(c, (GUID)WSAID_ACCEPTEX);
+    CHECK(pDisconnectEx && pAcceptEx);
+    if (!pDisconnectEx || !pAcceptEx) return;
+    SOCKET u = socket(AF_INET, SOCK_STREAM, 0);
+    OVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!pDisconnectEx(u, &ov, 0, 0) && WSAGetLastError() == WSAENOTCONN);
+    CHECK(!pDisconnectEx(INVALID_SOCKET, &ov, 0, 0) && WSAGetLastError() == WSAENOTSOCK);
+    CHECK(!pDisconnectEx(c, &ov, 0, 1) && WSAGetLastError() == WSAEINVAL);
+    closesocket(u);
+    CHECK(!pDisconnectEx(c, &ov, 0, 0) && WSAGetLastError() == ERROR_IO_PENDING);
+    DWORD n = 99;
+    CHECK(WaitForSingleObject(ov.hEvent, 1000) == WAIT_OBJECT_0 && GetOverlappedResult((HANDLE)c, &ov, &n, FALSE) && n == 0);
+    CHECK(send(c, "x", 1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAESHUTDOWN);
+    char buf[8];
+    CHECK(recv(s, buf, sizeof buf, 0) == 0);
+    CHECK(send(s, "back", 4, 0) == 4 && recv(c, buf, sizeof buf, 0) == 4);   /* the other direction stays open */
+    closesocket(c); closesocket(s);
+
+    /* TF_REUSE_SOCKET: the server side of a connection accepts the next one */
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0); bind(l, (struct sockaddr *)&a, sizeof a);
+    int al = sizeof a; getsockname(l, (struct sockaddr *)&a, &al); listen(l, 2);
+    c = socket(AF_INET, SOCK_STREAM, 0); connect(c, (struct sockaddr *)&a, sizeof a);
+    s = accept(l, NULL, NULL);
+    CHECK(pDisconnectEx(s, NULL, TF_REUSE_SOCKET, 0));
+    CHECK(recv(c, buf, sizeof buf, 0) == 0);
+    closesocket(c);
+    char ab[2 * (sizeof(struct sockaddr_in) + 16)];
+    DWORD got; ResetEvent(ov.hEvent);
+    BOOL ok = pAcceptEx(l, s, ab, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &got, &ov);
+    CHECK(!ok && WSAGetLastError() == ERROR_IO_PENDING);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(send(c, "again", 5, 0) == 5 && recv(s, buf, sizeof buf, 0) == 5 && !memcmp(buf, "again", 5));
+    CloseHandle(ov.hEvent);
+    closesocket(c); closesocket(s); closesocket(l);
+}
+
+/* WSARecvMsg returned no control data at all; WSASendMsg ignored it */
+static void recv_send_msg(void)
+{
+    SOCKET r = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(r, (struct sockaddr *)&a, sizeof a); int al = sizeof a; getsockname(r, (struct sockaddr *)&a, &al);
+    LPFN_WSARECVMSG pRecvMsg = (LPFN_WSARECVMSG)ext_fn(r, (GUID)WSAID_WSARECVMSG);
+    LPFN_WSASENDMSG pSendMsg = (LPFN_WSASENDMSG)ext_fn(r, (GUID)WSAID_WSASENDMSG);
+    LPFN_WSAPOLL pPoll = (LPFN_WSAPOLL)ext_fn(r, (GUID)WSAID_WSAPOLL);
+    CHECK(pRecvMsg && pSendMsg && pPoll);
+    if (pPoll) { WSAPOLLFD pf = { t, POLLWRNORM, 0 }; CHECK(pPoll(&pf, 1, 0) == 1 && pf.revents == POLLWRNORM); }
+    if (!pRecvMsg || !pSendMsg) return;
+    DWORD on = 1;
+    CHECK(setsockopt(r, IPPROTO_IP, IP_PKTINFO, (char *)&on, sizeof on) == 0);
+    CHECK(setsockopt(r, IPPROTO_IP, IP_RECVECN, (char *)&on, sizeof on) == 0);
+    /* the sender sets ECN through a control message */
+    char sc[WSA_CMSG_SPACE(sizeof(INT))] = { 0 };
+    WSACMSGHDR *h = (WSACMSGHDR *)sc; h->cmsg_len = WSA_CMSG_LEN(sizeof(INT)); h->cmsg_level = IPPROTO_IP; h->cmsg_type = IP_ECN;
+    *(INT *)WSA_CMSG_DATA(h) = 1;   /* ECT(1) */
+    WSABUF sb = { 5, "hello" };
+    WSAMSG sm = { (struct sockaddr *)&a, sizeof a, &sb, 1, { sizeof sc, sc }, 0 };
+    DWORD n = 0;
+    CHECK(pSendMsg(t, &sm, 0, &n, NULL, NULL) == 0 && n == 5);
+    char data[16], ctl[256]; struct sockaddr_in from; WSABUF rb = { sizeof data, data };
+    WSAMSG m = { (struct sockaddr *)&from, sizeof from, &rb, 1, { sizeof ctl, ctl }, 0 };
+    CHECK(pRecvMsg(r, &m, &n, NULL, NULL) == 0 && n == 5 && !memcmp(data, "hello", 5));
+    CHECK(m.dwFlags == 0 && m.namelen == sizeof from && from.sin_family == AF_INET);
+    int seen = 0;
+    for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&m); c; c = WSA_CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
+            IN_PKTINFO *pi = (IN_PKTINFO *)WSA_CMSG_DATA(c);
+            CHECK(c->cmsg_len == WSA_CMSG_LEN(sizeof *pi) && pi->ipi_addr.s_addr == htonl(INADDR_LOOPBACK) && pi->ipi_ifindex != 0);
+            seen |= 1;
+        } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_ECN) {
+            CHECK(*(INT *)WSA_CMSG_DATA(c) == 1);
+            seen |= 2;
+        } else seen |= 4;
+    }
+    CHECK(seen == 3);
+    /* control data that does not fit: WSAEMSGSIZE with MSG_CTRUNC */
+    CHECK(sendto(t, "x", 1, 0, (struct sockaddr *)&a, sizeof a) == 1);
+    m.Control.len = 1; m.dwFlags = 0; m.namelen = sizeof from;
+    CHECK(pRecvMsg(r, &m, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE && m.dwFlags == MSG_CTRUNC);
+    /* overlapped, with a NULL control buffer */
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    m.Control.buf = NULL; m.Control.len = 0; m.dwFlags = 0; m.namelen = sizeof from;
+    int rc = pRecvMsg(r, &m, NULL, &ov, NULL);
+    CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(sendto(t, "later", 5, 0, (struct sockaddr *)&a, sizeof a) == 5);
+    DWORD fl;
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(r, &ov, &n, FALSE, &fl) && n == 5);
+    CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == 0);   /* the packet info had no room */
+    /* failing cases */
+    CHECK(pRecvMsg(r, NULL, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    h->cmsg_level = IPPROTO_IP; h->cmsg_type = 1234;
+    CHECK(pSendMsg(t, &sm, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    CloseHandle(ov.hEvent);
+    closesocket(r); closesocket(t);
+
+    /* IPv6 packet info */
+    SOCKET r6 = socket(AF_INET6, SOCK_DGRAM, 0), t6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 a6 = { 0 }; a6.sin6_family = AF_INET6; a6.sin6_addr = in6addr_loopback;
+    if (bind(r6, (struct sockaddr *)&a6, sizeof a6) == 0) {
+        al = sizeof a6; getsockname(r6, (struct sockaddr *)&a6, &al);
+        CHECK(setsockopt(r6, IPPROTO_IPV6, IPV6_PKTINFO, (char *)&on, sizeof on) == 0);
+        CHECK(setsockopt(r6, IPPROTO_IPV6, IPV6_HOPLIMIT, (char *)&on, sizeof on) == 0);
+        CHECK(sendto(t6, "six", 3, 0, (struct sockaddr *)&a6, sizeof a6) == 3);
+        struct sockaddr_in6 f6; m.name = (struct sockaddr *)&f6; m.namelen = sizeof f6; m.Control.buf = ctl; m.Control.len = sizeof ctl; m.dwFlags = 0;
+        CHECK(pRecvMsg(r6, &m, &n, NULL, NULL) == 0 && n == 3);
+        seen = 0;
+        for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&m); c; c = WSA_CMSG_NXTHDR(&m, c)) {
+            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) { IN6_PKTINFO *pi = (IN6_PKTINFO *)WSA_CMSG_DATA(c); CHECK(IN6_IS_ADDR_LOOPBACK(&pi->ipi6_addr)); seen |= 1; }
+            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) { CHECK(*(INT *)WSA_CMSG_DATA(c) > 0); seen |= 2; }
+        }
+        CHECK(seen == 3);
+    }
+    closesocket(r6); closesocket(t6);
+}
+
+/* setsockopt claimed success for every option it did not know; several Windows options were missing */
+static void socket_options(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    int v = 1, len = sizeof v;
+    CHECK(setsockopt(s, SOL_SOCKET, 0x7777, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
+    CHECK(setsockopt(s, 1234, 1, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
+    CHECK(getsockopt(s, IPPROTO_TCP, 0x55, (char *)&v, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
+    CHECK(setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, NULL, 4) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    /* SO_EXCLUSIVEADDRUSE and SO_REUSEADDR exclude each other */
+    CHECK(setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&v, &len) == 0 && v == 1);
+    v = 1;
+    CHECK(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    /* SO_DONTLINGER is the inverse of linger's l_onoff */
+    struct linger lg = { 1, 7 };
+    CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, (char *)&lg, sizeof lg) == 0);
+    len = sizeof v;
+    CHECK(getsockopt(s, SOL_SOCKET, SO_DONTLINGER, (char *)&v, &len) == 0 && v == 0);
+    v = 1;
+    CHECK(setsockopt(s, SOL_SOCKET, SO_DONTLINGER, (char *)&v, sizeof v) == 0);
+    len = sizeof lg;
+    CHECK(getsockopt(s, SOL_SOCKET, SO_LINGER, (char *)&lg, &len) == 0 && lg.l_onoff == 0 && lg.l_linger == 7);
+    /* TCP options */
+    v = 5;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (char *)&v, &len) == 0 && v == 5);
+    v = 30;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (char *)&v, sizeof v) == 0);
+    len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (char *)&v, &len) == 0 && v == 30);
+    v = 9;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == 9);
+    v = 1;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_TIMESTAMPS, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_TIMESTAMPS, (char *)&v, &len) == 0 && v == 1);
+    /* IP_DONTFRAGMENT and IP_MTU_DISCOVER share the path-MTU state */
+    v = 1;
+    CHECK(setsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 1);
+    len = sizeof v;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == IP_PMTUDISC_DO);
+    v = IP_PMTUDISC_DONT;
+    CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == 0);
+    len = sizeof v;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 0);
+    v = 9;
+    CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    /* IP_RECVECN reads back */
+    v = 1;
+    CHECK(setsockopt(u, IPPROTO_IP, IP_RECVECN, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_RECVECN, (char *)&v, &len) == 0 && v == 1);
+    /* SO_BSP_STATE: the local and remote addresses */
+    SOCKET c, p; tcp_pair(&c, &p);
+    char bsp[sizeof(CSADDR_INFO) + 2 * sizeof(struct sockaddr_in)]; len = sizeof bsp;
+    CHECK(getsockopt(c, SOL_SOCKET, SO_BSP_STATE, bsp, &len) == 0);
+    CSADDR_INFO *ci = (CSADDR_INFO *)bsp;
+    struct sockaddr_in pa; int pl = sizeof pa; getpeername(c, (struct sockaddr *)&pa, &pl);
+    CHECK(ci->iSocketType == SOCK_STREAM && ci->iProtocol == IPPROTO_TCP && ci->RemoteAddr.iSockaddrLength == sizeof pa);
+    CHECK(ci->RemoteAddr.lpSockaddr && ((struct sockaddr_in *)ci->RemoteAddr.lpSockaddr)->sin_port == pa.sin_port);
+    len = 8;
+    CHECK(getsockopt(c, SOL_SOCKET, SO_BSP_STATE, bsp, &len) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    closesocket(c); closesocket(p); closesocket(s); closesocket(u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -327,6 +628,11 @@ int main(int argc, char **argv)
     duplicate_to_child();
     events();
     select_args();
+    transmit_file();
+    transmit_packets();
+    disconnect_ex();
+    recv_send_msg();
+    socket_options();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;
