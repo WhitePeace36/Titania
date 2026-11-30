@@ -46,7 +46,9 @@ struct private_font {
     int index;
     mem_font *mem;
     bool enumerable;            /* a file added without FR_NOT_ENUM (memory fonts never are) */
-    uintptr_t resource;         /* AddFontMemResourceEx handle (0 for files) */
+    uintptr_t resource;         /* the AddFontResourceEx/AddFontMemResourceEx call that added it */
+    int weight; bool italic;    /* usWeightClass, italic style */
+    bool priv;                  /* FR_PRIVATE (RemoveFontResourceEx must say so too) */
 };
 std::vector<private_font> private_fonts;
 /* bumped whenever the private fonts change: cached matches and enumeration data are stale then */
@@ -157,9 +159,16 @@ int fc_weight(int weight) { return weight >= 700 ? FC_WEIGHT_BOLD : weight >= 60
 bool find_file_uncached(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, mem_font **mem, uint32_t need_char)
 {
     *mem = nullptr;
-    if (!need_char)
-        for (private_font &p : private_fonts)
-            if (lower(p.family) == lower(family)) { *path = p.path; *index = p.index; *mem = p.mem; return true; }
+    if (!need_char) {   /* the program's fonts: the closest weight, then the right slant */
+        const private_font *best = nullptr; int best_score = 0;
+        std::string l = lower(family);
+        for (const private_font &p : private_fonts) {
+            if (lower(p.family) != l) continue;
+            int score = abs(p.weight - (weight ? weight : 400)) + (p.italic != italic ? 1000 : 0);
+            if (!best || score < best_score) { best = &p; best_score = score; }
+        }
+        if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
+    }
     FcPattern *pat = FcPatternCreate();
     std::string fam = family_for(family, pitch);
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
@@ -187,7 +196,7 @@ const size_t max_matches = 4096;
 bool find_file(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, mem_font **mem, uint32_t need_char = 0)
 {
     if (matches_generation != font_generation) { matches.clear(); matches_generation = font_generation; }
-    char tail[64]; snprintf(tail, sizeof tail, "\n%d\n%d\n%d\n%u", fc_weight(weight), italic ? 1 : 0, (pitch & 3) == 1 ? 1 : 0, need_char);
+    char tail[64]; snprintf(tail, sizeof tail, "\n%d\n%d\n%d\n%u", weight, italic ? 1 : 0, (pitch & 3) == 1 ? 1 : 0, need_char);
     std::string key = lower(family) + tail;
     auto it = matches.find(key);
     if (it == matches.end()) {
@@ -1088,7 +1097,7 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
         seen.push_back(n);
         families.push_back({ n, spacing });
     }
-    for (private_font &p : private_fonts) if (std::find(seen.begin(), seen.end(), p.family) == seen.end()) { seen.push_back(p.family); families.push_back({ p.family, 0 }); }
+    for (private_font &p : private_fonts) if (p.enumerable && std::find(seen.begin(), seen.end(), p.family) == seen.end()) { seen.push_back(p.family); families.push_back({ p.family, 0 }); }
     if (set) FcFontSetDestroy(set);
     /* the core fonts of Windows (and FontSubstitutes aliases) always exist there: report a requested
      * one under its own name when no family matches exactly; CreateFont maps it through fontconfig */
@@ -1160,62 +1169,126 @@ static WINAPI int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
     if (family) snprintf(lf.face, sizeof lf.face, "%s", family);
     return tt_EnumFontFamiliesExA(h, &lf, fn, l, 0);
 }
-static int add_font_file(const char *unix_path)
+/* Font resources. Every add is one "resource" (an id): the same file added twice needs two removes,
+ * as on Windows. The fonts stay out of fontconfig: they are matched by family first (find_file), so
+ * removing them really removes them and FR_NOT_ENUM/memory fonts stay out of enumeration. */
+static uintptr_t next_resource = 0x7EF00010;
+static bool face_style(FT_Face f, int *weight, bool *italic)
+{
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    *weight = os2 && os2->usWeightClass ? os2->usWeightClass : (f->style_flags & FT_STYLE_FLAG_BOLD) ? 700 : 400;
+    *italic = f->style_flags & FT_STYLE_FLAG_ITALIC;
+    return true;
+}
+/* the faces of a file or memory font; 0 when it is no font */
+static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, uintptr_t resource, bool priv)
 {
     pthread_once(&ft_once, ft_init);
-    FT_Face f;
     int added = 0;
     for (int i = 0; ; i++) {
-        if (FT_New_Face(ft, unix_path, i, &f)) break;
+        FT_Face f;
+        if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), i, &f) : FT_New_Face(ft, unix_path, i, &f)) break;
         int count = (int)f->num_faces;
-        if (f->family_name) { private_fonts.push_back({ f->family_name, unix_path, i, nullptr, true, 0 }); added++; }
+        if (f->family_name && FT_IS_SCALABLE(f)) {
+            private_font p = { f->family_name, mem ? "" : unix_path, i, mem, enumerable, resource, 400, false, priv };
+            face_style(f, &p.weight, &p.italic);
+            private_fonts.push_back(p);
+            if (mem) mem->refs++;
+            added++;
+        }
         FT_Done_Face(f);
         if (i + 1 >= count) break;
     }
-    FcConfigAppFontAddFile(nullptr, (const FcChar8 *)unix_path);
-    font_generation++;
+    if (added) font_generation++;
     return added;
 }
-static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
+static int remove_resource(uintptr_t resource)
 {
-    (void)flags; (void)res;
-    if (!name) return 0;
-    gdi_guard g;
+    int n = 0;
+    for (size_t i = 0; i < private_fonts.size(); ) {
+        private_font &p = private_fonts[i];
+        if (p.resource != resource) { i++; continue; }
+        if (p.mem && !--p.mem->refs) delete p.mem;
+        private_fonts.erase(private_fonts.begin() + (long)i);
+        n++;
+    }
+    if (n) font_generation++;
+    return n;
+}
+/* a font file name: as given, else in the Fonts folder (AddFontResource("arial.ttf")) */
+static char *font_unix_path(LPCWSTR name)
+{
     tt::U8 n(name);
     char *u = tt_win_to_unix(n.c_str());
-    if (!u) return 0;
-    int r = add_font_file(u);
+    struct stat st;
+    if (u && !stat(u, &st) && S_ISREG(st.st_mode)) return u;
     free(u);
+    if (strchr(n.c_str(), '\\') || strchr(n.c_str(), '/') || strchr(n.c_str(), ':')) return nullptr;
+    std::string in_fonts = std::string("C:\\windows\\Fonts\\") + n.c_str();
+    u = tt_win_to_unix(in_fonts.c_str());
+    if (u && !stat(u, &st) && S_ISREG(st.st_mode)) return u;
+    free(u);
+    return nullptr;
+}
+#define FR_PRIVATE_ 0x10
+#define FR_NOT_ENUM_ 0x20
+static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
+{
+    (void)res;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    char *u = font_unix_path(name);
+    if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
+    gdi_guard g;
+    int r = add_faces(u, nullptr, !(flags & FR_NOT_ENUM_), next_resource++, flags & FR_PRIVATE_);
+    free(u);
+    if (!r) tt_set_last_error(ERROR_INVALID_DATA);
     return r;
 }
 static WINAPI int tt_AddFontResourceW(LPCWSTR name) { return tt_AddFontResourceExW(name, 0, nullptr); }
-static WINAPI int tt_AddFontResourceA(LPCSTR name) { tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), 0, nullptr); }
-static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res) { tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), flags, res); }
-static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res) { (void)name; (void)flags; (void)res; return TRUE; }
-static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { (void)name; return TRUE; }
+static WINAPI int tt_AddFontResourceA(LPCSTR name) { if (!name) return tt_AddFontResourceExW(nullptr, 0, nullptr); tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), 0, nullptr); }
+static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_AddFontResourceExW(nullptr, flags, res); tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), flags, res); }
+/* the latest add of that file with the same FR_PRIVATE flag */
+static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res)
+{
+    (void)res;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *u = font_unix_path(name);
+    if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    gdi_guard g;
+    uintptr_t found = 0;
+    for (const private_font &p : private_fonts)
+        if (!p.mem && p.resource && p.path == u && p.priv == !!(flags & FR_PRIVATE_)) found = std::max(found, p.resource);
+    free(u);
+    if (!found || !remove_resource(found)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { return tt_RemoveFontResourceExW(name, 0, nullptr); }
+static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name) { if (!name) return tt_RemoveFontResourceExW(nullptr, 0, nullptr); tt::U16 w(name); return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr); }
+static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_RemoveFontResourceExW(nullptr, flags, res); tt::U16 w(name); return tt_RemoveFontResourceExW(w.c_str(), flags, res); }
+/* private to the process and never enumerated */
 static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, DWORD *count)
 {
     (void)res;
-    if (!data || !size) return nullptr;
-    pthread_once(&ft_once, ft_init);
+    if (!data || !size || !count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     gdi_guard g;
     mem_font *mem = new mem_font();
     mem->data.assign((uint8_t *)data, (uint8_t *)data + size);
-    FT_Face f;
-    int added = 0;
-    for (int i = 0; ; i++) {
-        if (FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), i, &f)) break;
-        int n = (int)f->num_faces;
-        if (f->family_name) { private_fonts.push_back({ f->family_name, "", i, mem, true, 0 }); mem->refs++; added++; }
-        FT_Done_Face(f);
-        if (i + 1 >= n) break;
-    }
-    if (!added) delete mem;
-    else font_generation++;
-    if (count) *count = (DWORD)added;
-    return added ? (HANDLE)(uintptr_t)(0xF0F00000 + private_fonts.size()) : nullptr;
+    mem->refs = 1;
+    uintptr_t id = next_resource++;
+    int added = add_faces(nullptr, mem, false, id, true);
+    if (!--mem->refs) delete mem;
+    if (!added) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    *count = (DWORD)added;
+    return (HANDLE)id;
 }
-static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h) { return h != nullptr; }
+static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h)
+{
+    gdi_guard g;
+    bool mem = false;
+    for (const private_font &p : private_fonts) if (p.resource == (uintptr_t)h && p.mem) mem = true;
+    if (!h || !mem || !remove_resource((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
 
 /* ------------------------------------------------------------------ user32: DrawText and tabbed text */
 
@@ -1407,6 +1480,6 @@ TT_EXPORTS("gdi32", gdi_text,
     TT_X(ExtTextOutW), TT_X(ExtTextOutA), TT_X(TextOutW), TT_X(TextOutA), TT_X(PolyTextOutW), TT_X(GetCharacterPlacementW),
     TT_X(EnumFontFamiliesExW), TT_X(EnumFontFamiliesExA), TT_X(EnumFontFamiliesW), TT_X(EnumFontFamiliesA), TT_X(EnumFontsW),
     TT_X(AddFontResourceExW), TT_X(AddFontResourceW), TT_X(AddFontResourceA), TT_X(AddFontResourceExA), TT_X(RemoveFontResourceExW),
-    TT_X(RemoveFontResourceW), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx))
+    TT_X(RemoveFontResourceW), TT_X(RemoveFontResourceA), TT_X(RemoveFontResourceExA), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx))
 TT_EXPORTS("user32", user32_text,
     TT_X(DrawTextExW), TT_X(DrawTextW), TT_X(DrawTextA), TT_X(DrawTextExA), TT_X(TabbedTextOutW), TT_X(GetTabbedTextExtentW))

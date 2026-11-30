@@ -172,6 +172,175 @@ static void test_glyph_metrics(void)
     SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
 }
 
+/* ------------------------------------------------------------------ font resources */
+
+static WORD be16(const BYTE *p) { return (WORD)(p[0] << 8 | p[1]); }
+static DWORD be32(const BYTE *p) { return (DWORD)p[0] << 24 | (DWORD)p[1] << 16 | (DWORD)p[2] << 8 | p[3]; }
+/* The file of an installed face (GetFontData(0)) with its family, full and typographic family names
+ * replaced by same-length names no installed font has: "ZqtfcZqtfc..." */
+static BYTE *renamed_font(int weight, DWORD *size, WCHAR *family)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = font(-12, weight, FALSE, L"Arial"), old = SelectObject(dc, f);
+    DWORD len = GetFontData(dc, 0, 0, NULL, 0);
+    BYTE *b = len != GDI_ERROR ? malloc(len) : NULL;
+    if (b && GetFontData(dc, 0, 0, b, len) != len) { free(b); b = NULL; }
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+    if (!b || !memcmp(b, "ttcf", 4)) { free(b); return NULL; }   /* a collection: not handled here */
+    BYTE *name = NULL;
+    for (int i = 0; i < be16(b + 4); i++) if (!memcmp(b + 12 + 16 * i, "name", 4)) name = b + be32(b + 12 + 16 * i + 8);
+    if (!name) { free(b); return NULL; }
+    static const char pat[] = "Zqtfc";
+    int count = be16(name + 2), fam_len = 0, typo_len = 0;
+    BYTE *str = name + be16(name + 4);
+    for (int j = 0; j < count; j++) {
+        BYTE *r = name + 6 + 12 * j;
+        int plat = be16(r), id = be16(r + 6), l = be16(r + 8);
+        BYTE *s = str + be16(r + 10);
+        if (id != 1 && id != 4 && id != 16) continue;
+        if (plat == 1) for (int k = 0; k < l; k++) s[k] = pat[k % 5];
+        else for (int k = 0; k < l / 2; k++) { s[2 * k] = 0; s[2 * k + 1] = pat[k % 5]; }
+        if (plat == 3 && id == 1) fam_len = l / 2;
+        if (plat == 3 && id == 16) typo_len = l / 2;
+    }
+    int n = typo_len ? typo_len : fam_len;
+    if (!n || n > 31) { free(b); return NULL; }
+    for (int k = 0; k < n; k++) family[k] = pat[k % 5];
+    family[n] = 0;
+    *size = len;
+    return b;
+}
+static int CALLBACK count_family_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM l) { (void)lf; (void)tm; (void)type; (*(int *)l)++; return 1; }
+static int enum_count(const WCHAR *face)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    LOGFONTW lf = { 0 }; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
+    int n = 0;
+    EnumFontFamiliesExW(dc, &lf, (FONTENUMPROCW)count_family_cb, (LPARAM)&n, 0);
+    DeleteDC(dc);
+    return n;
+}
+/* the family and style name of the face a font is realized with */
+static void realized(const WCHAR *face, int weight, WCHAR *family, WCHAR *style)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = font(-16, weight, FALSE, face), old = SelectObject(dc, f);
+    char buf[1024]; OUTLINETEXTMETRICW *o = (OUTLINETEXTMETRICW *)buf;
+    family[0] = style[0] = 0;
+    if (GetOutlineTextMetricsW(dc, sizeof buf, o)) {
+        lstrcpynW(family, (const WCHAR *)(buf + (UINT_PTR)o->otmpFamilyName), 64);
+        lstrcpynW(style, (const WCHAR *)(buf + (UINT_PTR)o->otmpStyleName), 64);
+    }
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+}
+static void test_mem_resources(void)
+{
+    WCHAR fam[32], fam_b[32], got[64], style[64];
+    DWORD size, size_b, n;
+    BYTE *data = renamed_font(FW_NORMAL, &size, fam), *bold = renamed_font(FW_BOLD, &size_b, fam_b);
+    if (!data || !bold || lstrcmpW(fam, fam_b)) { printf("SKIP memory fonts: no renameable regular/bold TrueType pair for Arial\n"); free(data); free(bold); return; }
+    /* failures: no data, no size, no count (bug: a NULL count was accepted), no font */
+    SetLastError(0xdeadbeef); CHECK(!AddFontMemResourceEx(NULL, 0, NULL, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!AddFontMemResourceEx(data, 0, NULL, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!AddFontMemResourceEx(data, size, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    BYTE junk[256]; memset(junk, 0x5A, sizeof junk);
+    n = 77; CHECK(!AddFontMemResourceEx(junk, sizeof junk, NULL, &n) && n == 77);
+    /* not there yet: the request is realized (and cached) with another face */
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(got[0] && lstrcmpW(got, fam));
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT before = font(-16, FW_NORMAL, FALSE, fam), old = SelectObject(dc, before);
+    TEXTMETRICW tm_before; CHECK(GetTextMetricsW(dc, &tm_before));
+    SelectObject(dc, old);
+    n = 0;
+    HANDLE h = AddFontMemResourceEx(data, size, NULL, &n);
+    CHECK(h != NULL && n == 1);
+    n = 0;
+    HANDLE hb = AddFontMemResourceEx(bold, size_b, NULL, &n);
+    CHECK(hb != NULL && hb != h && n == 1);
+    free(data); free(bold);   /* GDI keeps its own copy */
+    /* the same request now finds the added face (the cached match was dropped), bold the bold one
+     * (bug: the first face of a family the program added was used for every weight) */
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(!lstrcmpW(got, fam) && lstrcmpW(style, L"Bold"));
+    realized(fam, FW_BOLD, got, style);
+    CHECK(!lstrcmpW(got, fam) && !lstrcmpW(style, L"Bold"));
+    { HFONT f = font(-16, FW_NORMAL, FALSE, fam); SelectObject(dc, f); WCHAR face[64];
+      CHECK(GetTextFaceW(dc, 64, face) && !lstrcmpW(face, fam));
+      SIZE sz; CHECK(GetTextExtentPoint32W(dc, L"Memory", 6, &sz) && sz.cx > 0);
+      SelectObject(dc, old); DeleteObject(f); }
+    /* memory fonts are private and never enumerated (bug: they were) */
+    CHECK(enum_count(fam) == 0);
+    /* RemoveFontMemResourceEx: once per handle; unknown handles fail */
+    CHECK(RemoveFontMemResourceEx(h));
+    CHECK(!RemoveFontMemResourceEx(h));
+    CHECK(!RemoveFontMemResourceEx(NULL));
+    CHECK(!RemoveFontMemResourceEx((HANDLE)(UINT_PTR)0x1234));
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(!lstrcmpW(got, fam) && !lstrcmpW(style, L"Bold"));   /* only the bold face is left */
+    CHECK(RemoveFontMemResourceEx(hb));
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(got[0] && lstrcmpW(got, fam));
+    /* a font realized before stays usable */
+    SelectObject(dc, before);
+    TEXTMETRICW tm; CHECK(GetTextMetricsW(dc, &tm) && same_tm(&tm, &tm_before));
+    SelectObject(dc, old); DeleteObject(before); DeleteDC(dc);
+}
+static void test_file_resources(void)
+{
+    WCHAR fam[32], got[64], style[64], path[MAX_PATH], tmp[MAX_PATH], fonts_copy[MAX_PATH];
+    DWORD size, w;
+    BYTE *data = renamed_font(FW_NORMAL, &size, fam);
+    if (!data) { printf("SKIP font files: no renameable TrueType face for Arial\n"); return; }
+    GetTempPathW(MAX_PATH, tmp);
+    wsprintfW(path, L"%sttfc_test.ttf", tmp);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, data, size, &w, NULL) && w == size);
+    CloseHandle(f);
+    free(data);
+    /* failures */
+    SetLastError(0xdeadbeef); CHECK(AddFontResourceExW(NULL, FR_PRIVATE, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(AddFontResourceExW(L"C:\\no\\such\\font.ttf", FR_PRIVATE, 0) == 0);
+    { WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH); CHECK(AddFontResourceExW(self, FR_PRIVATE, 0) == 0); }
+    CHECK(!RemoveFontResourceExW(path, FR_PRIVATE, 0));   /* never added (bug: every remove succeeded) */
+    CHECK(!RemoveFontResourceExW(L"C:\\no\\such\\font.ttf", 0, 0));
+    /* FR_PRIVATE: realized and enumerated; the remove must say FR_PRIVATE too */
+    CHECK(AddFontResourceExW(path, FR_PRIVATE, 0) == 1);
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(!lstrcmpW(got, fam));
+    CHECK(enum_count(fam) > 0);
+    CHECK(!RemoveFontResourceExW(path, 0, 0));
+    CHECK(RemoveFontResourceExW(path, FR_PRIVATE, 0));
+    CHECK(!RemoveFontResourceExW(path, FR_PRIVATE, 0));
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(lstrcmpW(got, fam));
+    CHECK(enum_count(fam) == 0);
+    /* added twice, removed twice */
+    CHECK(AddFontResourceExW(path, 0, 0) == 1 && AddFontResourceW(path) == 1);
+    CHECK(RemoveFontResourceW(path));
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(!lstrcmpW(got, fam));
+    CHECK(RemoveFontResourceExW(path, 0, 0));
+    CHECK(!RemoveFontResourceW(path));
+    /* FR_NOT_ENUM: realized, not enumerated */
+    CHECK(AddFontResourceExW(path, FR_PRIVATE | FR_NOT_ENUM, 0) == 1);
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(!lstrcmpW(got, fam));
+    CHECK(enum_count(fam) == 0);
+    CHECK(RemoveFontResourceExW(path, FR_PRIVATE | FR_NOT_ENUM, 0));
+    /* a bare file name is looked up in the Fonts folder; the A variants */
+    GetWindowsDirectoryW(fonts_copy, MAX_PATH);
+    lstrcatW(fonts_copy, L"\\Fonts\\ttfc_test.ttf");
+    CHECK(CopyFileW(path, fonts_copy, FALSE));
+    CHECK(AddFontResourceA("ttfc_test.ttf") == 1);
+    realized(fam, FW_NORMAL, got, style);
+    CHECK(!lstrcmpW(got, fam));
+    CHECK(RemoveFontResourceA("ttfc_test.ttf"));
+    CHECK(!RemoveFontResourceExA("ttfc_test.ttf", 0, 0));
+    DeleteFileW(fonts_copy);
+    DeleteFileW(path);
+}
+
 /* ------------------------------------------------------------------ benchmark */
 
 static double now_ns(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / f.QuadPart; }
@@ -241,6 +410,8 @@ int main(int argc, char **argv)
     test_threads();
     test_fallback();
     test_glyph_metrics();
+    test_mem_resources();
+    test_file_resources();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);
     return fails != 0;
 }
