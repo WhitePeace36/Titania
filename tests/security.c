@@ -16,6 +16,112 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 static int hexeq(const BYTE *b, DWORD n, const char *hex) { char buf[256] = { 0 }; for (DWORD i = 0; i < n && i < 120; i++) sprintf(buf + 2 * i, "%02x", b[i]); if (strcmp(buf, hex)) { printf("  got %s\n  want %s\n", buf, hex); return 0; } return 1; }
 
+/* ---- CryptoAPI session keys. Bug: CryptDeriveKey/CryptEncrypt/CryptDecrypt failed with
+ * NTE_NOT_SUPPORTED; 4Classic's TClient derives an RC4 key from an MD5 hash
+ * (PROV_RSA_FULL, CALG_RC4, CRYPT_EXPORTABLE) to encrypt its packets, logged
+ * "[Crypt] CryptDeriveKey: (null)" and the server dropped the connection ("network error").
+ * Expected values: Python's hashlib + a reference RC4, `openssl enc` for DES/AES. */
+static const BYTE capi_msg[] = "hello, 4classic server!";   /* 23 bytes */
+static HCRYPTKEY derive(HCRYPTPROV p, ALG_ID hash, ALG_ID alg, DWORD flags)
+{
+    HCRYPTHASH h; HCRYPTKEY k = 0;
+    if (!CryptCreateHash(p, hash, 0, 0, &h)) return 0;
+    if (CryptHashData(h, (const BYTE *)"4Story secret", 13, 0)) { if (!CryptDeriveKey(p, alg, h, flags, &k)) k = 0; }
+    CryptDestroyHash(h);
+    return k;
+}
+static void test_capi_sym(void)
+{
+    HCRYPTPROV full, base, aesp; HCRYPTKEY k, k2; BYTE buf[128]; DWORD len, dw;
+    CHECK(CryptAcquireContextA(&full, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT));
+    CHECK(CryptAcquireContextA(&base, NULL, MS_DEF_PROV_A, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT));
+    CHECK(CryptAcquireContextA(&aesp, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT));
+
+    /* RC4 from MD5, exactly TClient's sequence: 128-bit key = the hash */
+    CHECK((k = derive(full, CALG_MD5, CALG_RC4, CRYPT_EXPORTABLE)) != 0);
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && len == 23 && hexeq(buf, 23, "7f7f55276887b266b6f147e67b0a4fbd8f7d8534f32791"));
+    CHECK(CryptDecrypt(k, 0, TRUE, 0, buf, &len) && len == 23 && !memcmp(buf, capi_msg, 23));   /* Final reset the key stream */
+    dw = 0; len = 4;
+    CHECK(CryptGetKeyParam(k, KP_KEYLEN, (BYTE *)&dw, &len, 0) && dw == 128);
+    CHECK(CryptGetKeyParam(k, KP_ALGID, (BYTE *)&dw, &len, 0) && dw == CALG_RC4);
+    len = sizeof buf;
+    CHECK(CryptExportKey(k, 0, PLAINTEXTKEYBLOB, 0, buf, &len) && len == 12 + 16 && buf[0] == PLAINTEXTKEYBLOB &&
+          *(DWORD *)(buf + 4) == CALG_RC4 && *(DWORD *)(buf + 8) == 16 && hexeq(buf + 12, 16, "02c313ee4a9518a3175c863d39609dfc"));
+    /* a non-final call continues the key stream */
+    memcpy(buf, capi_msg, 23); len = 10;
+    CHECK(CryptEncrypt(k, 0, FALSE, 0, buf, &len, sizeof buf) && len == 10);
+    len = 13;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf + 10, &len, sizeof buf - 10) && hexeq(buf, 23, "7f7f55276887b266b6f147e67b0a4fbd8f7d8534f32791"));
+    CryptDestroyKey(k);
+    /* not exportable without CRYPT_EXPORTABLE */
+    CHECK((k = derive(full, CALG_MD5, CALG_RC4, 0)) != 0);
+    len = sizeof buf;
+    CHECK(!CryptExportKey(k, 0, PLAINTEXTKEYBLOB, 0, buf, &len) && GetLastError() == (DWORD)NTE_BAD_KEY_STATE);
+    CryptDestroyKey(k);
+    /* 40-bit RC4: 11 bytes of zero salt (the base provider's default), none with CRYPT_NO_SALT */
+    CHECK((k = derive(base, CALG_MD5, CALG_RC4, 0)) != 0);
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && hexeq(buf, 23, "7eb85772b170fd102c897f672a4fcba90597c156abc2f7"));
+    CryptDestroyKey(k);
+    CHECK((k = derive(full, CALG_MD5, CALG_RC4, (40 << 16) | CRYPT_NO_SALT)) != 0);
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && hexeq(buf, 23, "3bf227bdec9bdffa87c6c373f4e745ad961551927942c7"));
+    CryptDestroyKey(k);
+
+    /* 3DES from MD5 (16 < 24 bytes: the 0x36/0x5C extension), CBC with a zero IV and PKCS#5 padding */
+    CHECK((k = derive(full, CALG_MD5, CALG_3DES, 0)) != 0);
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(!CryptEncrypt(k, 0, TRUE, 0, buf, &len, 23) && GetLastError() == ERROR_MORE_DATA && len == 24);
+    len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, NULL, &len, 0) && len == 24);
+    len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && len == 24 && hexeq(buf, 24, "7191aaf237f749af7439785984326df0c6f29aa894d1f708"));
+    CHECK(CryptDecrypt(k, 0, TRUE, 0, buf, &len) && len == 23 && !memcmp(buf, capi_msg, 23));
+    len = 7;
+    CHECK(!CryptEncrypt(k, 0, FALSE, 0, buf, &len, sizeof buf) && GetLastError() == (DWORD)NTE_BAD_DATA);   /* non-final: whole blocks */
+    CryptDestroyKey(k);
+    /* AES-256 from SHA-1 (extension), exported key and CBC result; CBC chained over two calls */
+    CHECK((k = derive(aesp, CALG_SHA1, CALG_AES_256, CRYPT_EXPORTABLE)) != 0);
+    len = sizeof buf;
+    CHECK(CryptExportKey(k, 0, PLAINTEXTKEYBLOB, 0, buf, &len) && len == 44 && hexeq(buf + 12, 32, "ab851940a839a8652b78619a0dcb47dfffbda3f9191408894fac97a8ba7c242d"));
+    memcpy(buf, capi_msg, 23); len = 16;
+    CHECK(CryptEncrypt(k, 0, FALSE, 0, buf, &len, sizeof buf) && len == 16);
+    len = 7;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf + 16, &len, sizeof buf - 16) && len == 16 &&
+          hexeq(buf, 32, "944deccb4b4389b5f462bacd5f6aaa7758505da3fad40d52b4c8914682efaa6f"));
+    buf[31] ^= 0x55; len = 32;
+    CHECK(!CryptDecrypt(k, 0, TRUE, 0, buf, &len) && GetLastError() == (DWORD)NTE_BAD_DATA);   /* broken padding */
+    CryptDestroyKey(k);
+    /* AES-128 from SHA-1 (the hash is long enough), ECB mode via KP_MODE */
+    CHECK((k = derive(aesp, CALG_SHA1, CALG_AES_128, 0)) != 0);
+    dw = CRYPT_MODE_ECB;
+    CHECK(CryptSetKeyParam(k, KP_MODE, (BYTE *)&dw, 0));
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && len == 32 && hexeq(buf, 32, "4a8b75d1ce27187485ee7816ecfcba7ad9b75bea0d06934cc4e43b112c57903e"));
+    len = 4;
+    CHECK(CryptGetKeyParam(k, KP_BLOCKLEN, (BYTE *)&dw, &len, 0) && dw == 128);
+    CryptDestroyKey(k);
+    /* imported plaintext key and a generated one round-trip */
+    struct { BLOBHEADER hdr; DWORD len; BYTE key[16]; } kb = { { PLAINTEXTKEYBLOB, CUR_BLOB_VERSION, 0, CALG_AES_128 }, 16, { 0 } };
+    memcpy(kb.key, "\x4e\x63\xc2\xfe\xc0\xe7\x20\x36\x47\x1a\xfb\x56\x6c\x7a\x22\x71", 16);
+    CHECK(CryptImportKey(aesp, (BYTE *)&kb, sizeof kb, 0, 0, &k));
+    dw = CRYPT_MODE_ECB; CHECK(CryptSetKeyParam(k, KP_MODE, (BYTE *)&dw, 0));
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && hexeq(buf, 32, "4a8b75d1ce27187485ee7816ecfcba7ad9b75bea0d06934cc4e43b112c57903e"));
+    CryptDestroyKey(k);
+    kb.len = 15;
+    CHECK(!CryptImportKey(aesp, (BYTE *)&kb, sizeof kb - 1, 0, 0, &k) && GetLastError() == (DWORD)NTE_BAD_DATA);
+    CHECK(CryptGenKey(full, CALG_RC4, CRYPT_EXPORTABLE, &k2));
+    memcpy(buf, capi_msg, 23); len = 23;
+    CHECK(CryptEncrypt(k2, 0, TRUE, 0, buf, &len, sizeof buf) && memcmp(buf, capi_msg, 23) && CryptDecrypt(k2, 0, TRUE, 0, buf, &len) && !memcmp(buf, capi_msg, 23));
+    CryptDestroyKey(k2);
+    /* failures: a hash algorithm as cipher, a bad key length */
+    CHECK(derive(full, CALG_MD5, CALG_MD5, 0) == 0 && GetLastError() == (DWORD)NTE_BAD_ALGID);
+    CHECK(derive(full, CALG_MD5, CALG_RC4, (1024 << 16)) == 0 && GetLastError() == (DWORD)NTE_BAD_FLAGS);
+    CryptReleaseContext(aesp, 0); CryptReleaseContext(base, 0); CryptReleaseContext(full, 0);
+}
+
 int main(void)
 {
     /* ---- token ---- */
@@ -112,6 +218,7 @@ int main(void)
     ct[0] ^= 1;
     CHECK(BCryptDecrypt(k, ct, 16, &ai, NULL, 0, back2, sizeof back2, &res, 0) == (NTSTATUS)0xC000A002);   /* STATUS_AUTH_TAG_MISMATCH */
     BCryptDestroyKey(k); BCryptCloseAlgorithmProvider(alg, 0);
+    test_capi_sym();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");

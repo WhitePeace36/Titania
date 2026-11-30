@@ -1,6 +1,7 @@
 /*
  * Cryptography on the host's OpenSSL libcrypto:
- *   advapi32 CryptoAPI  CryptAcquireContext, hashes (MD5, SHA-1, SHA-2), HMAC, random
+ *   advapi32 CryptoAPI  CryptAcquireContext, hashes (MD5, SHA-1, SHA-2), HMAC, random, session keys
+ *                       (CryptDeriveKey/GenKey/ImportKey: RC4, DES, 3DES, AES; CryptEncrypt/Decrypt)
  *   bcrypt (CNG)        hash and HMAC providers, AES (CBC, ECB, GCM), PBKDF2
  *   crypt32             certificate stores (ROOT/AuthRoot = the host's CA bundle), contexts with a
  *                       filled CERT_INFO, properties, names, find, chain building and SSL policy
@@ -18,6 +19,7 @@
 #include <openssl/pem.h>
 #include <openssl/bn.h>
 #include <openssl/pkcs7.h>
+#include <openssl/provider.h>
 #include <wctype.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -307,8 +309,15 @@ static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on) re
 /* ================================================================== CryptoAPI (advapi32) */
 
 namespace {
-struct capi_prov { DWORD magic = 0x50524f56; LONG refs = 1; };
-struct capi_key { DWORD magic = 0x4b455943; std::vector<unsigned char> key; };
+struct capi_prov { DWORD magic = 0x50524f56; LONG refs = 1; bool base = false; };   /* base: MS_DEF_PROV (40-bit RC2/RC4 by default) */
+/* a session key: HMAC keys (PLAINTEXTKEYBLOB) and the symmetric ciphers RC4, DES, 3DES, AES */
+struct capi_key {
+    DWORD magic = 0x4b455943;
+    std::vector<unsigned char> key, salt;      /* RC4 runs on key || salt */
+    DWORD algid = 0, mode = 1 /* CRYPT_MODE_CBC */, flags = 0;
+    unsigned char iv[16] = {}, iv_cur[16] = {};   /* the configured IV and the chaining state between non-final calls */
+    unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
+};
 struct capi_hash { DWORD magic = 0x48534843; DWORD algid; capi_key *key; hasher h; bool started = false; DWORD hmac_algid = 0; };
 capi_prov *as_prov(ULONG_PTR h) { capi_prov *p = (capi_prov *)h; return p && p->magic == 0x50524f56 ? p : nullptr; }
 capi_hash *as_chash(ULONG_PTR h) { capi_hash *p = (capi_hash *)h; return p && p->magic == 0x48534843 ? p : nullptr; }
@@ -328,13 +337,21 @@ bool capi_start(capi_hash *h)
 
 static WINAPI BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
 {
-    (void)cont; (void)prov; (void)type;
+    (void)cont; (void)type;
     if (!out) return fail(ERROR_INVALID_PARAMETER);
     if (flags & 0x10 /* CRYPT_DELETEKEYSET */) { *out = 0; return TRUE; }
-    *out = (ULONG_PTR)new capi_prov();
+    capi_prov *p = new capi_prov();
+    p->base = prov && wieq(prov, "Microsoft Base Cryptographic Provider v1.0");
+    *out = (ULONG_PTR)p;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags) { (void)cont; (void)prov; return tt_CryptAcquireContextW(out, NULL, NULL, type, flags); }
+static WINAPI BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags)
+{
+    (void)cont;
+    if (!tt_CryptAcquireContextW(out, NULL, NULL, type, flags)) return FALSE;
+    if (*out && prov && !strcasecmp(prov, "Microsoft Base Cryptographic Provider v1.0")) as_prov(*out)->base = true;
+    return TRUE;
+}
 static WINAPI BOOL tt_CryptReleaseContext(ULONG_PTR h, DWORD flags)
 {
     (void)flags;
@@ -454,25 +471,284 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
     *out = (ULONG_PTR)n;
     return TRUE;
 }
-/* PLAINTEXTKEYBLOB { BLOBHEADER(8), DWORD len, key } — the form HMAC keys are imported in */
+/* ---- CryptoAPI session keys: RC4, DES, 3DES (2- and 3-key), AES; CBC (default) or ECB, PKCS#5 padding */
+constexpr DWORD CALG_RC4_ = 0x6801, CALG_DES_ = 0x6601, CALG_3DES_ = 0x6603, CALG_3DES_112_ = 0x6609, CALG_AES_128_ = 0x660e,
+    CALG_AES_192_ = 0x660f, CALG_AES_256_ = 0x6610, CALG_AES_ = 0x6611;
+constexpr DWORD NTE_BAD_DATA_ = 0x80090005, NTE_BAD_LEN_ = 0x80090004, NTE_BAD_KEY_STATE_ = 0x8009000B;
+constexpr DWORD CRYPT_EXPORTABLE_ = 1, CRYPT_CREATE_SALT_ = 4, CRYPT_NO_SALT_ = 0x10;
+static pthread_once_t legacy_once = PTHREAD_ONCE_INIT;
+static void legacy_load()   /* single DES lives in OpenSSL's legacy provider */
+{
+    OSSL_PROVIDER_load(NULL, "legacy");
+    OSSL_PROVIDER_load(NULL, "default");
+}
+static bool sym_alg(DWORD a) { return a == CALG_RC4_ || a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ || a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_; }
+static unsigned sym_block(DWORD a) { return a == CALG_RC4_ ? 0 : a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ ? 8 : 16; }
+/* key length in bytes from the flags' upper word (bits; 0 = the provider's default), 0 when invalid */
+static unsigned sym_keylen(DWORD a, DWORD flags, bool base)
+{
+    unsigned bits = flags >> 16;
+    switch (a) {
+    case CALG_RC4_: if (!bits) return base ? 5 : 16; return bits >= 40 && bits <= (base ? 56u : 128u) && !(bits % 8) ? bits / 8 : 0;
+    case CALG_DES_: return !bits || bits == 56 || bits == 64 ? 8 : 0;
+    case CALG_3DES_112_: return !bits || bits == 112 || bits == 128 ? 16 : 0;
+    case CALG_3DES_: return !bits || bits == 168 || bits == 192 ? 24 : 0;
+    case CALG_AES_128_: return !bits || bits == 128 ? 16 : 0;
+    case CALG_AES_192_: return !bits || bits == 192 ? 24 : 0;
+    case CALG_AES_256_: return !bits || bits == 256 ? 32 : 0;
+    default: return 0;
+    }
+}
+static void des_parity(capi_key *k)
+{
+    if (k->algid != CALG_DES_ && k->algid != CALG_3DES_ && k->algid != CALG_3DES_112_) return;
+    for (auto &b : k->key) { unsigned char v = b & 0xFE; b = v | !(__builtin_popcount(v) & 1); }   /* odd parity */
+}
+static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags)
+{
+    capi_key *k = new capi_key();
+    k->algid = algid; k->flags = flags; k->key.assign(key, key + len);
+    des_parity(k);
+    if (algid == CALG_RC4_ && len < 16 && !(flags & CRYPT_NO_SALT_)) {   /* 40..120-bit RC4: zero salt up to 16 bytes, as the MS providers */
+        k->salt.assign(16 - len, 0);
+        if (flags & CRYPT_CREATE_SALT_) RAND_bytes(k->salt.data(), (int)k->salt.size());
+    }
+    return k;
+}
+static void rc4_reset(capi_key *k)
+{
+    std::vector<unsigned char> kk(k->key); kk.insert(kk.end(), k->salt.begin(), k->salt.end());
+    for (unsigned i = 0; i < 256; i++) k->S[i] = (unsigned char)i;
+    for (unsigned i = 0, j = 0; i < 256; i++) { j = (j + k->S[i] + kk[i % kk.size()]) & 255; std::swap(k->S[i], k->S[j]); }
+    k->si = k->sj = 0; k->rc4_ready = true;
+    OPENSSL_cleanse(kk.data(), kk.size());
+}
+static void rc4_run(capi_key *k, BYTE *d, DWORD n)
+{
+    if (!k->rc4_ready) rc4_reset(k);
+    for (DWORD x = 0; x < n; x++) {
+        k->si = (k->si + 1) & 255; k->sj = (k->sj + k->S[k->si]) & 255;
+        std::swap(k->S[k->si], k->S[k->sj]);
+        d[x] ^= k->S[(k->S[k->si] + k->S[k->sj]) & 255];
+    }
+}
+static EVP_CIPHER *sym_cipher(const capi_key *k)
+{
+    const char *n = nullptr;
+    bool ecb = k->mode == 2;
+    switch (k->algid) {
+    case CALG_DES_: n = ecb ? "DES-ECB" : "DES-CBC"; break;
+    case CALG_3DES_112_: n = ecb ? "DES-EDE-ECB" : "DES-EDE-CBC"; break;
+    case CALG_3DES_: n = ecb ? "DES-EDE3-ECB" : "DES-EDE3-CBC"; break;
+    case CALG_AES_128_: n = ecb ? "AES-128-ECB" : "AES-128-CBC"; break;
+    case CALG_AES_192_: n = ecb ? "AES-192-ECB" : "AES-192-CBC"; break;
+    case CALG_AES_256_: n = ecb ? "AES-256-ECB" : "AES-256-CBC"; break;
+    default: return nullptr;
+    }
+    pthread_once(&legacy_once, legacy_load);
+    return EVP_CIPHER_fetch(NULL, n, NULL);
+}
+/* whole blocks through the cipher with the key's chaining state */
+static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
+{
+    if (!n) return true;
+    unsigned bl = sym_block(k->algid);
+    EVP_CIPHER *c = sym_cipher(k);
+    if (!c) return false;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    unsigned char last[16];
+    if (!enc) memcpy(last, d + n - bl, bl);
+    int l = 0, l2 = 0;
+    bool ok = ctx && EVP_CipherInit_ex(ctx, c, NULL, k->key.data(), k->mode == 2 ? NULL : k->iv_cur, enc) && EVP_CIPHER_CTX_set_padding(ctx, 0) &&
+              EVP_CipherUpdate(ctx, d, &l, d, (int)n) && EVP_CipherFinal_ex(ctx, d + l, &l2) && (DWORD)(l + l2) == n;
+    EVP_CIPHER_CTX_free(ctx); EVP_CIPHER_free(c);
+    if (ok && k->mode != 2) memcpy(k->iv_cur, enc ? d + n - bl : last, bl);
+    return ok;
+}
+static void sym_reset(capi_key *k) { memcpy(k->iv_cur, k->iv, sizeof k->iv); k->rc4_ready = false; }
+
 static WINAPI BOOL tt_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
 {
-    (void)pub; (void)flags;
+    (void)pub;
     if (!as_prov(prov) || !data || len < 12 || !out) return fail(ERROR_INVALID_PARAMETER);
     if (data[0] != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
-    DWORD kl; memcpy(&kl, data + 8, 4);
-    if (12 + kl > len) return fail(NTE_BAD_KEY);
-    capi_key *k = new capi_key(); k->key.assign(data + 12, data + 12 + kl);
+    DWORD algid, kl; memcpy(&algid, data + 4, 4); memcpy(&kl, data + 8, 4);
+    if (12 + (uint64_t)kl > len) return fail(NTE_BAD_KEY);
+    if (algid == CALG_AES_) algid = kl == 16 ? CALG_AES_128_ : kl == 24 ? CALG_AES_192_ : kl == 32 ? CALG_AES_256_ : 0;
+    if (sym_alg(algid)) {   /* a cipher key: its length must suit the algorithm */
+        unsigned want = sym_keylen(algid, 0, false);
+        if (algid == CALG_RC4_ ? kl < 5 || kl > 16 : kl != want) return fail(NTE_BAD_DATA_);
+        *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_);
+        return TRUE;
+    }
+    capi_key *k = new capi_key(); k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
     *out = (ULONG_PTR)k;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); x->magic = 0; delete x; return TRUE; }
-/* asymmetric keys, encryption and signatures through CryptoAPI are not available */
-static WINAPI BOOL tt_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k) { (void)p; (void)a; (void)f; if (k) *k = 0; return fail(NTE_NOT_SUPPORTED); }
-static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR h, DWORD f, ULONG_PTR *k) { (void)p; (void)a; (void)h; (void)f; if (k) *k = 0; return fail(NTE_NOT_SUPPORTED); }
-static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR k, ULONG_PTR h, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl) { (void)k; (void)h; (void)fin; (void)f; (void)d; (void)l; (void)bl; return fail(NTE_NOT_SUPPORTED); }
-static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR k, ULONG_PTR h, BOOL fin, DWORD f, BYTE *d, DWORD *l) { (void)k; (void)h; (void)fin; (void)f; (void)d; (void)l; return fail(NTE_NOT_SUPPORTED); }
-static WINAPI BOOL tt_CryptExportKey(ULONG_PTR k, ULONG_PTR e, DWORD t, DWORD f, BYTE *d, DWORD *l) { (void)k; (void)e; (void)t; (void)f; (void)d; (void)l; return fail(NTE_NOT_SUPPORTED); }
+static WINAPI BOOL tt_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); x->magic = 0; delete x; return TRUE; }
+static WINAPI BOOL tt_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
+{
+    capi_prov *pv = as_prov(p);
+    if (!pv) return fail(ERROR_INVALID_HANDLE);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
+    *k = 0;
+    if (a == 1 || a == 2) return fail(NTE_NOT_SUPPORTED);   /* AT_KEYEXCHANGE / AT_SIGNATURE: no key containers */
+    if (!sym_alg(a)) return fail(NTE_BAD_ALGID);
+    unsigned n = sym_keylen(a, f, pv->base);
+    if (!n) return fail(NTE_BAD_FLAGS);
+    unsigned char key[32];
+    RAND_bytes(key, (int)n);
+    *k = (ULONG_PTR)sym_new(a, key, n, f);
+    OPENSSL_cleanse(key, sizeof key);
+    return TRUE;
+}
+/* CryptDeriveKey: the key is the start of the hash value; when the hash is shorter than the key,
+ * the documented extension: H(0x36-pad ^ hash) || H(0x5C-pad ^ hash) */
+static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f, ULONG_PTR *k)
+{
+    capi_prov *pv = as_prov(p);
+    capi_hash *h = as_chash(hh);
+    BOOL r;
+    if (!pv) r = fail(ERROR_INVALID_HANDLE);
+    else if (!h) r = fail(NTE_BAD_HASH);
+    else if (!k) r = fail(ERROR_INVALID_PARAMETER);
+    else if (!sym_alg(a)) r = fail(NTE_BAD_ALGID);
+    else if (!sym_keylen(a, f, pv->base)) r = fail(NTE_BAD_FLAGS);
+    else if (!capi_start(h) || !h->h.finish()) r = fail(NTE_BAD_HASH);
+    else {
+        unsigned n = sym_keylen(a, f, pv->base), hl = h->h.vlen;
+        unsigned char buf[2 * EVP_MAX_MD_SIZE];
+        memcpy(buf, h->h.value, hl);
+        if (hl < n) {
+            unsigned char p1[64], p2[64];
+            for (unsigned i = 0; i < 64; i++) { unsigned char v = i < hl ? h->h.value[i] : 0; p1[i] = v ^ 0x36; p2[i] = v ^ 0x5C; }
+            unsigned l1 = 0, l2 = 0;
+            EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL);
+            EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL);
+        }
+        *k = (ULONG_PTR)sym_new(a, buf, n, f);
+        OPENSSL_cleanse(buf, sizeof buf);
+        r = TRUE;
+    }
+    if (tt_debug) TT_TRACE("CryptDeriveKey(alg %#x, flags %#x) -> %d\n", a, f, r);
+    return r;
+}
+static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
+{
+    (void)f;
+    capi_key *k = as_ckey(kk);
+    if (!k || !sym_alg(k->algid)) return fail(NTE_BAD_KEY);
+    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    capi_hash *h = hh ? as_chash(hh) : nullptr;
+    if (hh && !h) return fail(NTE_BAD_HASH);
+    unsigned b = sym_block(k->algid);
+    DWORD n = *l, need = b && fin ? (n / b + 1) * b : n;
+    if (b && !fin && n % b) return fail(NTE_BAD_DATA_);
+    if (!d) { *l = need; return TRUE; }
+    if (need > bl) { *l = need; return fail(ERROR_MORE_DATA); }
+    if (h && (!capi_start(h) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
+    if (!b) rc4_run(k, d, n);
+    else {
+        if (fin) memset(d + n, (int)(need - n), need - n);   /* PKCS#5 */
+        if (!sym_blocks(k, true, d, need)) return fail(NTE_BAD_ALGID);
+    }
+    *l = need;
+    if (fin) sym_reset(k);
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
+{
+    (void)f;
+    capi_key *k = as_ckey(kk);
+    if (!k || !sym_alg(k->algid)) return fail(NTE_BAD_KEY);
+    if (!l || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
+    capi_hash *h = hh ? as_chash(hh) : nullptr;
+    if (hh && !h) return fail(NTE_BAD_HASH);
+    unsigned b = sym_block(k->algid);
+    DWORD n = *l;
+    if (b && n % b) return fail(NTE_BAD_DATA_);
+    if (!b) rc4_run(k, d, n);
+    else {
+        if (!sym_blocks(k, false, d, n)) return fail(NTE_BAD_ALGID);
+        if (fin) {   /* strip and check the PKCS#5 padding */
+            unsigned pad = n ? d[n - 1] : 0;
+            bool ok = pad >= 1 && pad <= b && pad <= n;
+            for (unsigned i = 0; ok && i < pad; i++) ok = d[n - 1 - i] == pad;
+            if (!ok) { sym_reset(k); return fail(NTE_BAD_DATA_); }
+            n -= pad;
+        }
+    }
+    if (h && (!capi_start(h) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
+    *l = n;
+    if (fin) sym_reset(k);
+    return TRUE;
+}
+/* PLAINTEXTKEYBLOB of an exportable session key */
+static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD f, BYTE *d, DWORD *l)
+{
+    (void)f;
+    capi_key *k = as_ckey(kk);
+    if (!k) return fail(NTE_BAD_KEY);
+    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (e) return fail(NTE_BAD_KEY);   /* SIMPLEBLOB needs an exchange key: none exist */
+    if (t != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
+    if (!(k->flags & CRYPT_EXPORTABLE_)) return fail(NTE_BAD_KEY_STATE_);
+    DWORD need = 12 + (DWORD)k->key.size();
+    if (!d) { *l = need; return TRUE; }
+    if (*l < need) { *l = need; return fail(ERROR_MORE_DATA); }
+    d[0] = 8; d[1] = 2 /* CUR_BLOB_VERSION */; d[2] = d[3] = 0;
+    DWORD kl = (DWORD)k->key.size();
+    memcpy(d + 4, &k->algid, 4); memcpy(d + 8, &kl, 4); memcpy(d + 12, k->key.data(), kl);
+    *l = need;
+    return TRUE;
+}
+static BOOL put_param(const void *v, DWORD n, BYTE *d, DWORD *l)
+{
+    if (!d) { *l = n; return TRUE; }
+    if (*l < n) { *l = n; return fail(ERROR_MORE_DATA); }
+    memcpy(d, v, n); *l = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
+{
+    (void)f;
+    capi_key *k = as_ckey(kk);
+    if (!k) return fail(NTE_BAD_KEY);
+    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    DWORD v;
+    switch (param) {
+    case 7: v = k->algid; break;                                                      /* KP_ALGID */
+    case 8: v = sym_block(k->algid) * 8; break;                                       /* KP_BLOCKLEN */
+    case 9: v = (DWORD)k->key.size() * 8; if (k->algid == CALG_DES_ || k->algid == CALG_3DES_ || k->algid == CALG_3DES_112_) v = v / 8 * 7; break;   /* KP_KEYLEN: without parity bits */
+    case 4: v = k->mode; if (!sym_block(k->algid)) return fail(NTE_BAD_TYPE); break; /* KP_MODE */
+    case 3: v = 1; break;                                                             /* KP_PADDING: PKCS5_PADDING */
+    case 6: v = 0x3F | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;              /* KP_PERMISSIONS */
+    case 1: { unsigned b = sym_block(k->algid); if (!b) return fail(NTE_BAD_TYPE); return put_param(k->iv, b, d, l); }   /* KP_IV */
+    case 2: return put_param(k->salt.data(), (DWORD)k->salt.size(), d, l);            /* KP_SALT */
+    default: return fail(NTE_BAD_TYPE);
+    }
+    return put_param(&v, 4, d, l);
+}
+static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d, DWORD f)
+{
+    (void)f;
+    capi_key *k = as_ckey(kk);
+    if (!k) return fail(NTE_BAD_KEY);
+    if (!d) return fail(ERROR_INVALID_PARAMETER);
+    unsigned b = sym_block(k->algid);
+    switch (param) {
+    case 1: if (!b) return fail(NTE_BAD_TYPE); memcpy(k->iv, d, b); sym_reset(k); return TRUE;   /* KP_IV */
+    case 4: {                                                                                       /* KP_MODE */
+        DWORD m; memcpy(&m, d, 4);
+        if (!b) return fail(NTE_BAD_TYPE);
+        if (m != 1 && m != 2) return fail(NTE_BAD_DATA_);   /* CBC, ECB (OFB/CFB not supported) */
+        k->mode = m; sym_reset(k); return TRUE;
+    }
+    case 3: { DWORD m; memcpy(&m, d, 4); return m == 1 ? TRUE : fail(NTE_BAD_DATA_); }   /* KP_PADDING: PKCS5 only */
+    case 2: if (k->salt.empty()) return fail(NTE_BAD_TYPE); memcpy(k->salt.data(), d, k->salt.size()); sym_reset(k); return TRUE;   /* KP_SALT */
+    default: return fail(NTE_BAD_TYPE);
+    }
+}
 static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR p, DWORD s, ULONG_PTR *k) { (void)p; (void)s; if (k) *k = 0; return fail(0x8009000D /* NTE_NO_KEY */); }
 static WINAPI BOOL tt_CryptSignHashW(ULONG_PTR h, DWORD s, const WCHAR *d, DWORD f, BYTE *sig, DWORD *l) { (void)h; (void)s; (void)d; (void)f; (void)sig; (void)l; return fail(NTE_NOT_SUPPORTED); }
 static WINAPI BOOL tt_CryptVerifySignatureW(ULONG_PTR h, const BYTE *sig, DWORD l, ULONG_PTR k, const WCHAR *d, DWORD f) { (void)h; (void)sig; (void)l; (void)k; (void)d; (void)f; return fail(NTE_NOT_SUPPORTED); }
@@ -1725,7 +2001,7 @@ TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
     TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
-    TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetUserKey),
+    TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetKeyParam), TT_X(CryptSetKeyParam), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW))
 TT_EXPORTS("crypt32", crypt32,
     TT_X(CertOpenStore), TT_X(CertOpenSystemStoreW), TT_X(CertOpenSystemStoreA), TT_X(CertDuplicateStore), TT_X(CertCloseStore), TT_X(CertControlStore),
