@@ -178,6 +178,29 @@ static void test_peek_anonymous(void)
     CloseHandle(r);
 }
 
+/* ConnectNamedPipe when the client already came and went: ERROR_NO_DATA (Wine's pipe tests; bug:
+ * ERROR_PIPE_CONNECTED, so servers treated the dead connection as a live one) */
+static void test_connect_gone_client(void)
+{
+    WCHAR name[96]; wsprintfW(name, L"\\\\.\\pipe\\titania_gone_%lu", GetCurrentProcessId());
+    HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE);
+    CloseHandle(cli);
+    OVERLAPPED o = { 0 }; o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_NO_DATA);
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_NO_DATA);   /* still the dead connection */
+    CHECK(DisconnectNamedPipe(srv));
+    /* the next client is a live connection again */
+    cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(cli != INVALID_HANDLE_VALUE);
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_PIPE_CONNECTED);
+    CloseHandle(cli); CloseHandle(o.hEvent); CloseHandle(srv);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -290,6 +313,7 @@ int main(int argc, char **argv)
     test_immediate_failure();
     test_event_reset();
     test_peek_anonymous();
+    test_connect_gone_client();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

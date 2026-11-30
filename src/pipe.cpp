@@ -156,10 +156,18 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     if (!p || !p->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (ref->u.file.fd >= 0) { tt_set_last_error(ERROR_PIPE_CONNECTED_); return FALSE; }
+    /* the client came first: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it has gone again (the
+     * server must DisconnectNamedPipe; what it wrote can still be read) */
+    auto came_first = [](int fd) {
+        struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
+        bool gone = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP));
+        tt_set_last_error(gone ? 232 /* ERROR_NO_DATA */ : ERROR_PIPE_CONNECTED_);
+        return FALSE;
+    };
+    if (ref->u.file.fd >= 0) return came_first(ref->u.file.fd);
     if (ov) tt_overlapped_start(ov);
     int c = accept4(p->l->fd, NULL, NULL, SOCK_CLOEXEC);
-    if (c >= 0) { ref->u.file.fd = c; tt_set_last_error(ERROR_PIPE_CONNECTED_); return FALSE; }
+    if (c >= 0) { ref->u.file.fd = c; return came_first(c); }
     if (ref->u.file.overlapped && ov) {
         if (!tt_async_accept(h, ref.get(), ov, p->l->fd)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
