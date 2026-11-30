@@ -21,6 +21,7 @@
 #include <vector>
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
+uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 
 namespace {
 
@@ -32,10 +33,10 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_ACCESS
     ST_SECTION_PROTECTION = (NTSTATUS)0xC000004E, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB, ST_NOT_SAME_DEVICE = (NTSTATUS)0xC00000D4,
     ST_INVALID_PARAMETER_4 = (NTSTATUS)0xC00000F0, ST_INVALID_PARAMETER_6 = (NTSTATUS)0xC00000F2, ST_INVALID_PARAMETER_8 = (NTSTATUS)0xC00000F4,
     ST_MAPPED_FILE_SIZE_ZERO = (NTSTATUS)0xC000011E, ST_INVALID_ADDRESS = (NTSTATUS)0xC0000141, ST_MAPPED_ALIGNMENT = (NTSTATUS)0xC0000220,
-    ST_WORKING_SET_QUOTA = (NTSTATUS)0xC00000A1, ST_NOT_LOCKED = (NTSTATUS)0xC000002A;
+    ST_WORKING_SET_QUOTA = (NTSTATUS)0xC00000A1, ST_NOT_LOCKED = (NTSTATUS)0xC000002A, ST_NOT_MAPPED_DATA = (NTSTATUS)0xC0000088;
 constexpr ULONG OBJ_INHERIT = 0x2, OBJ_OPENIF = 0x80;
 constexpr ULONG SEC_FILE = 0x800000, SEC_IMAGE = 0x1000000, SEC_RESERVE = 0x4000000, SEC_COMMIT = 0x8000000;
-constexpr DWORD MEM_COMMIT_ = 0x1000, MEM_RESERVE_ = 0x2000, MEM_MAPPED_ = 0x40000;
+constexpr DWORD MEM_COMMIT_ = 0x1000, MEM_RESERVE_ = 0x2000, MEM_FREE_ = 0x10000, MEM_PRIVATE_ = 0x20000, MEM_MAPPED_ = 0x40000, MEM_IMAGE_ = 0x1000000;
 
 constexpr DWORD ERROR_INVALID_ADDRESS = 487;
 union LARGE_INTEGER { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; };
@@ -59,6 +60,18 @@ NTSTATUS process_status(HANDLE process)
 {
     if (is_self(process)) return ST_SUCCESS;
     return tt::handle(process, TT_OBJ_PROCESS) ? ST_NOT_SUPPORTED : ST_INVALID_HANDLE;
+}
+/* VirtualAlloc protections: one access value (no write-copy: private memory), PAGE_GUARD/PAGE_NOCACHE/
+ * PAGE_WRITECOMBINE modifiers (not on PAGE_NOACCESS, not NOCACHE with WRITECOMBINE), PAGE_TARGETS_* on executable pages */
+bool valid_alloc_prot(ULONG p)
+{
+    ULONG acc = p & 0xFF, mod = p & 0x700, targets = p & 0x40000000;
+    if (acc != 1 && acc != 2 && acc != 4 && acc != 0x10 && acc != 0x20 && acc != 0x40) return false;
+    if (p & ~(0xFFu | 0x700u | 0x40000000u)) return false;
+    if (mod && acc == 1) return false;
+    if ((mod & 0x600) == 0x600) return false;
+    if (targets && !(acc & 0xF0)) return false;
+    return true;
 }
 bool valid_section_prot(ULONG p) { return p == 2 || p == 4 || p == 8 || p == 0x10 || p == 0x20 || p == 0x40 || p == 0x80; }
 SIZE_T page_up(uint64_t n) { return (SIZE_T)((n + 0xFFF) & ~(uint64_t)0xFFF); }
@@ -97,19 +110,24 @@ uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align)
     }
     return 0;
 }
-/* the MEM_EXTENDED_PARAMETERs NtAllocateVirtualMemoryEx/VirtualAlloc2/MapViewOfFile3 know */
+/* the MEM_EXTENDED_PARAMETERs NtAllocateVirtualMemoryEx/VirtualAlloc2/MapViewOfFile3 know; each type
+ * at most once, MemExtendedParameterInvalidType (0) and unknown types are invalid */
 NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
 {
     memset(req, 0, sizeof *req);
     if (n && !p) return ST_INVALID_PARAMETER;
+    unsigned seen = 0;
     for (ULONG i = 0; i < n; i++) {
-        switch (p[i].Type & 0xFF) {
-        case 1: {   /* MemExtendedParameterAddressRequirements */
+        unsigned type = (unsigned)(p[i].Type & 0xFF);
+        if (type < 32) { if (seen >> type & 1) return ST_INVALID_PARAMETER; seen |= 1u << type; }
+        switch (type) {
+        case 1: {   /* MemExtendedParameterAddressRequirements: 64 KiB units, the end of a page, inside user space */
             const ADDR_REQ *r = (const ADDR_REQ *)p[i].Pointer;
             if (!r) return ST_INVALID_PARAMETER;
+            uintptr_t lo = (uintptr_t)r->LowestStartingAddress, hi = (uintptr_t)r->HighestEndingAddress, limit = tt_max_app_address();
             if (r->Alignment & (r->Alignment - 1) || (r->Alignment && r->Alignment < 0x10000)) return ST_INVALID_PARAMETER;
-            if (r->HighestEndingAddress && ((uintptr_t)r->HighestEndingAddress & 0xFFFF) != 0xFFFF) return ST_INVALID_PARAMETER;
-            if ((uintptr_t)r->LowestStartingAddress & 0xFFFF) return ST_INVALID_PARAMETER;
+            if (lo & 0xFFFF || lo >= limit) return ST_INVALID_PARAMETER;
+            if (hi && ((hi & 0xFFF) != 0xFFF || hi > limit || hi <= lo)) return ST_INVALID_PARAMETER;
             *req = *r;
             break;
         }
@@ -119,7 +137,7 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
         case 5:     /* MemExtendedParameterAttributeFlags (MEM_EXTENDED_PARAMETER_NONPAGED*): none supported */
             if (p[i].ULong64) return ST_NOT_SUPPORTED;
             break;
-        case 0: break;   /* MemExtendedParameterInvalidType: ignored, as Windows does */
+        case 6: break;   /* MemExtendedParameterImageMachine: for SEC_IMAGE views of multi-architecture images */
         default: return ST_INVALID_PARAMETER;
         }
     }
@@ -132,17 +150,23 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     KeepLastError keep;
     SIZE_T n = page_up(*size);
     if (!n) return ST_INVALID_PARAMETER;
-    bool constrained = !*base && (req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress) && (type & MEM_RESERVE_);
-    if (*base && (req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress)) return ST_INVALID_PARAMETER;
+    /* a new allocation (no base: MEM_COMMIT alone reserves too) is placed by the requirements */
+    bool constrained = req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress;
+    if (*base && constrained) return ST_INVALID_PARAMETER;
     void *r = NULL;
     if (constrained) {
-        uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : ~(uintptr_t)0;
+        uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
         for (int tries = 0; tries < 8 && !r; tries++) {   /* another thread may take the gap first */
             uintptr_t at = find_gap(lo, hi, n, align);
             if (!at) return ST_NO_MEMORY;
-            r = va((void *)at, n, type, prot);
+            r = va((void *)at, n, type | MEM_RESERVE_, prot);
+            if (r && r != (void *)at) {   /* never outside the requirements */
+                API(vf, "kernel32", VirtualFree, BOOL (WINAPI *VirtualFree_t)(void *, SIZE_T, DWORD));
+                vf(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
+            } else if (!r && tt_get_last_error() != ERROR_INVALID_ADDRESS) break;   /* not a lost race */
         }
+        if (!r) return ST_NO_MEMORY;
     } else r = va(*base, n, type, prot);
     if (!r) return tt_get_last_error() == ERROR_INVALID_ADDRESS && *base ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
     *base = r; *size = n;
@@ -196,19 +220,33 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
     KeepLastError keep;
     return uv(m.AllocationBase) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
 }
-/* the dev:inode a mapped address shows in /proc/self/maps (false: not file-backed) */
-bool mapped_file_of(const void *addr, unsigned long *dev_hi, unsigned long *dev_lo, unsigned long long *ino)
+/* the file a mapped address shows in /proc/self/maps, as stat() identifies it (false: not file-backed, or
+ * the path no longer names that inode). stat() on both sides: btrfs reports the superblock's device in
+ * maps but the subvolume's in stat */
+bool mapped_file_of(const void *addr, dev_t *dev, ino_t *ino)
 {
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return false;
-    char line[1024]; bool ok = false;
+    char line[4352]; bool ok = false;
     while (fgets(line, sizeof line, f)) {
-        unsigned long a, b, off; char perms[8]; unsigned long ma, mi; unsigned long long in;
-        if (sscanf(line, "%lx-%lx %7s %lx %lx:%lx %llu", &a, &b, perms, &off, &ma, &mi, &in) != 7) continue;
-        if ((uintptr_t)addr >= a && (uintptr_t)addr < b) { ok = in != 0; *dev_hi = ma; *dev_lo = mi; *ino = in; break; }
+        unsigned long a, b, off, ma, mi; char perms[8]; unsigned long long in; int path_at = 0;
+        if (sscanf(line, "%lx-%lx %7s %lx %lx:%lx %llu %n", &a, &b, perms, &off, &ma, &mi, &in, &path_at) < 7) continue;
+        if ((uintptr_t)addr < a || (uintptr_t)addr >= b) continue;
+        char *path = path_at ? line + path_at : NULL;
+        if (path) path[strcspn(path, "\n")] = 0;
+        struct stat st;
+        if (in && path && *path == '/' && !stat(path, &st) && (unsigned long long)st.st_ino == in) { *dev = st.st_dev; *ino = st.st_ino; ok = true; }
+        break;
     }
     fclose(f);
     return ok;
+}
+bool image_file_of(tt_module *m, dev_t *dev, ino_t *ino)
+{
+    struct stat st;
+    if (!m || !m->unix_path || stat(m->unix_path, &st)) return false;
+    *dev = st.st_dev; *ino = st.st_ino;
+    return true;
 }
 
 } // namespace
@@ -279,17 +317,23 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
 {
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
-    if (req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress) {   /* pick the address, then map there */
+    if (req.Alignment) return ST_INVALID_PARAMETER;   /* views take no alignment requirement (Windows, ntdll virtual.c tests) */
+    if (req.LowestStartingAddress || req.HighestEndingAddress) {   /* pick the address, then map there */
         if (!base || !size) return ST_ACCESS_VIOLATION;
         if (*base) return ST_INVALID_PARAMETER;
         tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
         if (!o) return ST_INVALID_HANDLE;
         uint64_t off = offset ? (uint64_t)offset->QuadPart : 0;
         SIZE_T n = page_up(*size ? *size : (o->u.mapping.size > off ? o->u.mapping.size - off : 0));
-        uintptr_t at = find_gap((uintptr_t)req.LowestStartingAddress, req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : ~(uintptr_t)0,
-                                n, req.Alignment ? req.Alignment : 0x10000);
-        if (!at) return ST_NO_MEMORY;
-        *base = (void *)at;
+        uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
+        SIZE_T align = 0x10000;
+        for (int tries = 0;; tries++) {   /* another thread may take the gap first */
+            uintptr_t at = find_gap(lo, hi, n, align);
+            if (!at) return ST_NO_MEMORY;
+            void *b = (void *)at; SIZE_T sz = *size;
+            NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
+            if (st != ST_CONFLICTING_ADDRESSES || tries == 7) { if (!st) { *base = b; *size = sz; } return st; }
+        }
     }
     return map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
 }
@@ -301,17 +345,25 @@ static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULO
     if (flags & 2) return ST_NOT_SUPPORTED;
     return unmap_view(process, addr);
 }
-/* two addresses in views (or images) of the same file */
+/* Windows (kernel32 virtual.c tests): no allocation at an address -> STATUS_INVALID_ADDRESS, private memory
+ * -> STATUS_CONFLICTING_ADDRESSES; a data view matches only itself (another view, even of the same
+ * section, does not); an image matches images of the same file and data views of its file, but a data
+ * view never matches an image (the comparison goes from a's file to b) */
 static WINAPI NTSTATUS tt_NtAreMappedFilesTheSame(const void *a, const void *b)
 {
-    tt_module *ma = tt_find_module_by_addr(a), *mb = tt_find_module_by_addr(b);
-    if (ma || mb) return ma == mb ? ST_SUCCESS : ST_NOT_SAME_DEVICE;
     MBI m1, m2;
-    if (!query(a, &m1) || !query(b, &m2) || m1.State != MEM_COMMIT_ || m2.State != MEM_COMMIT_) return ST_INVALID_ADDRESS;
-    if (m1.Type != MEM_MAPPED_ || m2.Type != MEM_MAPPED_) return ST_CONFLICTING_ADDRESSES;
-    unsigned long h1, l1, h2, l2; unsigned long long i1, i2;
-    bool f1 = mapped_file_of(a, &h1, &l1, &i1), f2 = mapped_file_of(b, &h2, &l2, &i2);
-    return f1 && f2 && h1 == h2 && l1 == l2 && i1 == i2 ? ST_SUCCESS : ST_NOT_SAME_DEVICE;
+    if (!query(a, &m1) || !query(b, &m2) || m1.State == MEM_FREE_ || m2.State == MEM_FREE_) return ST_INVALID_ADDRESS;
+    /* builtin DLLs' small fake images count as images too */
+    tt_module *ma = tt_find_module_by_addr(a), *mb = tt_find_module_by_addr(b);
+    if (ma) { m1.Type = MEM_IMAGE_; m1.AllocationBase = ma->base; }
+    if (mb) { m2.Type = MEM_IMAGE_; m2.AllocationBase = mb->base; }
+    if ((m1.Type != MEM_MAPPED_ && m1.Type != MEM_IMAGE_) || (m2.Type != MEM_MAPPED_ && m2.Type != MEM_IMAGE_)) return ST_CONFLICTING_ADDRESSES;
+    if (m1.AllocationBase == m2.AllocationBase) return ST_SUCCESS;   /* the same view or image */
+    if (m1.Type == MEM_MAPPED_) return ST_NOT_SAME_DEVICE;
+    dev_t d1, d2; ino_t i1, i2;
+    if (!image_file_of(ma, &d1, &i1)) return ST_NOT_SAME_DEVICE;
+    bool f2 = m2.Type == MEM_IMAGE_ ? image_file_of(mb, &d2, &i2) : mapped_file_of(b, &d2, &i2);
+    return f2 && d1 == d2 && i1 == i2 ? ST_SUCCESS : ST_NOT_SAME_DEVICE;
 }
 
 /* ================================================================== virtual memory */
@@ -321,6 +373,7 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
     if (!base || !size) return ST_ACCESS_VIOLATION;
     if (NTSTATUS st = process_status(process)) return st;
     if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */))) return ST_INVALID_PARAMETER;
+    if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     return alloc_ex(base, size, type, prot, req);
@@ -372,10 +425,19 @@ static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE
     if (!base || !size) return ST_ACCESS_VIOLATION;
     if (NTSTATUS st = process_status(process)) return st;
     MBI m;
-    if (!query(*base, &m) || m.State != MEM_COMMIT_) return ST_NOT_MAPPED_VIEW;
+    if (!query(*base, &m) || m.State == MEM_FREE_) return ST_NOT_MAPPED_VIEW;
+    if (m.Type == MEM_PRIVATE_) return ST_NOT_MAPPED_DATA;   /* VirtualAlloc memory has no file to write to */
     uintptr_t a = (uintptr_t)*base & ~(uintptr_t)0xFFF;
-    SIZE_T n = *size ? page_up((uintptr_t)*base + *size) - a : (uintptr_t)m.BaseAddress + m.RegionSize - a;   /* 0: to the end of the region */
-    if (m.Type == MEM_MAPPED_) msync((void *)a, n, MS_SYNC);
+    SIZE_T n;
+    if (*size) n = page_up((uintptr_t)*base + *size) - a;
+    else {   /* 0: to the end of the view (its regions share the allocation base) */
+        uintptr_t end = (uintptr_t)m.BaseAddress + m.RegionSize;
+        for (MBI r; query((void *)end, &r) && r.State != MEM_FREE_ && r.AllocationBase == m.AllocationBase; ) end = (uintptr_t)r.BaseAddress + r.RegionSize;
+        n = end - a;
+    }
+    /* Windows starts writing the dirty pages and does not wait for the disk (durability is FlushFileBuffers'
+     * job); MS_SYNC waited for the writeback, ~3 ms per dirty page on btrfs */
+    if (m.Type == MEM_MAPPED_ && m.State == MEM_COMMIT_) msync((void *)a, n, MS_ASYNC);
     if (iosb) { ((ULONG_PTR *)iosb)[0] = 0; ((ULONG_PTR *)iosb)[1] = 0; }
     *base = (void *)a; *size = n;
     return ST_SUCCESS;

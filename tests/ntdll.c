@@ -448,22 +448,86 @@ static void test_sections(void)
     CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, NULL, &vs, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000004E);   /* read-only section */
     CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, NULL, &vs, 1, 0, PAGE_READONLY) == 0 && vs == 0x1000 && !memcmp(v, "file data", 9));
     void *v4 = pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READONLY, NULL, 0);
-    CHECK(v4 && !memcmp(v4, "file data", 9) && pNtAreMappedFilesTheSame(v, v4) == 0);
-    SIZE_T fs = 0; void *fb = v; IOSB io;
+    CHECK(v4 && !memcmp(v4, "file data", 9));
+    /* NtAreMappedFilesTheSame as Windows answers it (kernel32 virtual.c tests): a data view matches only
+     * itself. bug: two views of one section (same file) matched */
+    const NTSTATUS NOT_SAME = (NTSTATUS)0xC00000D4, CONFLICT = (NTSTATUS)0xC0000018, BAD_ADDR = (NTSTATUS)0xC0000141;
+    CHECK(pNtAreMappedFilesTheSame(v, v4) == NOT_SAME);
+    CHECK(pNtAreMappedFilesTheSame(v, (char *)v + 30) == 0);
+    CHECK(pNtAreMappedFilesTheSame(v4, v4) == 0);
+    HANDLE s5 = CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0, NULL);   /* another section of the same file */
+    void *v5 = s5 ? MapViewOfFile(s5, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(v5 && pNtAreMappedFilesTheSame(v, v5) == NOT_SAME && pNtAreMappedFilesTheSame(v5, v) == NOT_SAME);
+    if (v5) UnmapViewOfFile(v5);
+    if (s5) CloseHandle(s5);
+    CHECK(pNtAreMappedFilesTheSame(v, NULL) == BAD_ADDR);
+    CHECK(pNtAreMappedFilesTheSame(NULL, NULL) == BAD_ADDR);
+    CHECK(pNtAreMappedFilesTheSame(NULL, v) == BAD_ADDR);
+    void *hb = HeapAlloc(GetProcessHeap(), 0, 64);
+    CHECK(pNtAreMappedFilesTheSame(v, hb) == CONFLICT);
+    void *pv = VirtualAlloc(NULL, 0x10000, MEM_COMMIT, PAGE_READWRITE), *rv = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(pNtAreMappedFilesTheSame(v, pv) == CONFLICT && pNtAreMappedFilesTheSame(pv, v) == CONFLICT);
+    CHECK(pNtAreMappedFilesTheSame(v, rv) == CONFLICT);   /* reserved private memory is an allocation too */
+    CHECK(pNtAreMappedFilesTheSame(pv, pv) == CONFLICT);
+    /* NtFlushVirtualMemory: private memory has no file (STATUS_NOT_MAPPED_DATA), FlushViewOfFile accepts it;
+     * size 0 flushes to the end of the view. bug: private memory succeeded, FlushViewOfFile never failed */
+    SIZE_T fs = 0; void *fb = (char *)v + 0x10; IOSB io;
     CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == 0 && fb == v && fs == 0x1000);
+    fb = pv; fs = 0x1000;
+    CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == (NTSTATUS)0xC0000088 && fb == pv);
+    CHECK(FlushViewOfFile(pv, 0x1000));
+    CHECK(FlushViewOfFile(v, 0) && FlushViewOfFile((char *)v + 0x100, 0x10));
+    VirtualFree(pv, 0, MEM_RELEASE); VirtualFree(rv, 0, MEM_RELEASE);
+    fb = pv; fs = 0x1000;
+    CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == (NTSTATUS)0xC0000019);   /* STATUS_NOT_MAPPED_VIEW: nothing there */
+    SetLastError(0);
+    CHECK(!FlushViewOfFile(pv, 0x1000) && GetLastError() == ERROR_INVALID_ADDRESS);
+    CHECK(pNtAreMappedFilesTheSame(v, pv) == BAD_ADDR);   /* released */
     UnmapViewOfFile(v4); pNtUnmapViewOfSection(self, v);
+
+    /* images: one image matches itself and data views of its file; a data view never matches an image.
+     * bug: an image and a data view of its own file did not match */
+    char *exe = (char *)GetModuleHandleA(NULL); void *k32 = GetModuleHandleA("kernel32.dll");
+    CHECK(pNtAreMappedFilesTheSame(exe, exe + 0x1000) == 0);
+    CHECK(pNtAreMappedFilesTheSame(exe, k32) == NOT_SAME && pNtAreMappedFilesTheSame(k32, exe) == NOT_SAME);
+    CHECK(pNtAreMappedFilesTheSame(exe, NULL) == BAD_ADDR && pNtAreMappedFilesTheSame(NULL, exe) == BAD_ADDR);
+    CHECK(pNtAreMappedFilesTheSame(exe, hb) == CONFLICT && pNtAreMappedFilesTheSame(hb, k32) == CONFLICT);
+    CHECK(pNtAreMappedFilesTheSame(k32, (char *)k32 + 0x100) == 0);   /* a builtin DLL is one image too */
+    HeapFree(GetProcessHeap(), 0, hb);
+    WCHAR exe_path[MAX_PATH]; GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    HANDLE ef = CreateFileW(exe_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE es = ef != INVALID_HANDLE_VALUE ? CreateFileMappingW(ef, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    void *exv = es ? MapViewOfFile(es, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(exv && !memcmp(exv, "MZ", 2));
+    if (exv) {
+        CHECK(pNtAreMappedFilesTheSame(exe, exv) == 0);
+        CHECK(pNtAreMappedFilesTheSame(exe + 0x1000, (char *)exv + 0x200) == 0);
+        CHECK(pNtAreMappedFilesTheSame(exv, exe) == NOT_SAME);
+        CHECK(pNtAreMappedFilesTheSame(k32, exv) == NOT_SAME);
+        UnmapViewOfFile(exv);
+    }
+    if (es) CloseHandle(es);
+    if (ef != INVALID_HANDLE_VALUE) CloseHandle(ef);
     CloseHandle(s);
     CHECK(pMapViewOfFileExNuma(NULL, FILE_MAP_READ, 0, 0, 0, NULL, 5) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0x1000, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     s = pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0x1000, NULL);
     CHECK(s != NULL);
-    /* MapViewOfFile3 with address requirements: 1 MiB aligned */
+    /* MapViewOfFile3 / NtMapViewOfSectionEx take no alignment requirement, any value is invalid (Windows, ntdll
+     * virtual.c tests). bug: a valid 1 MiB alignment was honoured */
     AREQ req = { NULL, NULL, 0x100000 }; EXTP ep; ep.Type = 1; ep.Pointer = &req;
-    v = pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READWRITE, &ep, 1);
-    CHECK(v && !((ULONG_PTR)v & 0xFFFFF));
-    if (v) UnmapViewOfFile(v);
+    SetLastError(0);
+    CHECK(pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    for (req.Alignment = 0x10000; req.Alignment; req.Alignment <<= 1) {
+        void *mb = NULL; SIZE_T msz = 0x1000;
+        CHECK(pNtMapViewOfSectionEx(s, self, &mb, NULL, &msz, 0, PAGE_READWRITE, &ep, 1) == ST_INVALID_PARAMETER && !mb);
+    }
     req.Alignment = 0x3000;
     CHECK(pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    req.Alignment = 0; req.Lowest = (void *)0x20000000; req.Highest = (void *)0x2FFFFFFF;   /* a range alone is fine */
+    v = pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READWRITE, &ep, 1);
+    CHECK(v >= (void *)0x20000000 && (ULONG_PTR)v + 0xFFF <= 0x2FFFFFFF);
+    if (v) UnmapViewOfFile(v);
     CloseHandle(s); CloseHandle(f);
 
     /* NtAllocateVirtualMemoryEx / VirtualAlloc2: range and alignment */
@@ -476,9 +540,66 @@ static void test_sections(void)
     CHECK(a && !((ULONG_PTR)a & 0x1FFFFF) && a >= req.Lowest && (char *)a + 0x10000 - 1 <= (char *)req.Highest);
     if (a) { *(int *)a = 5; VirtualFree(a, 0, MEM_RELEASE); }
     req.Highest = (void *)0x12345; a = (void *)1;
-    CHECK(pVirtualAlloc2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);   /* Highest must end a 64 KiB unit */
+    CHECK(pVirtualAlloc2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);   /* Highest must end a page */
     ep.Type = 77;
     CHECK(pVirtualAlloc2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    {   /* address requirements as Windows checks them (ntdll virtual.c tests) */
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        AREQ r = { NULL, NULL, 0 }; EXTP e2[2]; e2[0].Type = 1; e2[0].Pointer = &r; e2[1] = e2[0];
+        void *b; SIZE_T bs;
+#define ALLOC_EX(t, n) (b = NULL, bs = 0x10000, pNtAllocateVirtualMemoryEx(self, &b, &bs, t, PAGE_READWRITE, e2, n))
+        /* bug: MemExtendedParameterInvalidType was accepted; a type twice was accepted */
+        e2[0].Type = 0; CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER); e2[0].Type = 1;
+        CHECK(ALLOC_EX(MEM_RESERVE, 2) == ST_INVALID_PARAMETER);
+        /* bug: HighestEndingAddress had to end a 64 KiB unit; the end of a page is enough */
+        r.Highest = (void *)(0x20001000 - 1); bs = 0x40000;
+        b = NULL; bs = 0x40000;
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE, PAGE_READWRITE, e2, 1) == 0 && b && !((ULONG_PTR)b & 0xFFFF) && (ULONG_PTR)b + bs <= 0x20001000);
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
+        r.Highest = (void *)(0x20001000 - 2); CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);
+        r.Highest = (void *)(0x20000800 - 1); CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);
+        /* bug: limits beyond user space were accepted (and could place memory above it on 32-bit) */
+        r.Highest = (char *)si.lpMaximumApplicationAddress + 0x1000; CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);
+        r.Highest = si.lpMaximumApplicationAddress;
+        CHECK(ALLOC_EX(MEM_RESERVE, 1) == 0 && b && (ULONG_PTR)b + bs - 1 <= (ULONG_PTR)si.lpMaximumApplicationAddress);
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
+        r.Highest = NULL; r.Lowest = (char *)si.lpMaximumApplicationAddress + 1; CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);
+        r.Lowest = (void *)0x30000000; r.Highest = (void *)0x2FFFFFFF; CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);   /* Lowest above Highest */
+        r.Lowest = (void *)0x20000000; r.Highest = (void *)0x1FFFFFFF; CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);   /* Highest not above Lowest */
+        r.Lowest = (void *)0x20001000; r.Highest = NULL; CHECK(ALLOC_EX(MEM_RESERVE, 1) == ST_INVALID_PARAMETER);    /* Lowest: 64 KiB units */
+        r.Lowest = (void *)0x20000000; r.Highest = (void *)0x2FFFFFFF;
+        CHECK(ALLOC_EX(MEM_RESERVE, 1) == 0 && b >= (void *)0x20000000 && (ULONG_PTR)b + bs - 1 <= 0x2FFFFFFF);
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
+        /* bug: MEM_COMMIT without MEM_RESERVE ignored the requirements (it reserves too) */
+        r.Alignment = 0x400000;
+        CHECK(ALLOC_EX(MEM_COMMIT, 1) == 0 && b >= (void *)0x20000000 && (ULONG_PTR)b + bs - 1 <= 0x2FFFFFFF && !((ULONG_PTR)b & 0x3FFFFF));
+        if (b) { MEMORY_BASIC_INFORMATION mi; CHECK(VirtualQuery(b, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.AllocationBase == b); *(int *)b = 1; VirtualFree(b, 0, MEM_RELEASE); }
+        /* requirements on an existing allocation (a base) are invalid; so is an alignment that leaves no room */
+        b = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE); bs = 0x1000;
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_COMMIT, PAGE_READWRITE, e2, 1) == ST_INVALID_PARAMETER);
+        VirtualFree(b, 0, MEM_RELEASE);
+        r.Lowest = NULL; r.Highest = (void *)(0x20001000 - 1); r.Alignment = 0x20000000;
+        b = NULL; bs = 0x2000; CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE, PAGE_READWRITE, e2, 1) == (NTSTATUS)0xC0000017);   /* STATUS_NO_MEMORY */
+        /* bug: an invalid protection with requirements was retried and reported as STATUS_NO_MEMORY */
+        r.Highest = NULL; r.Alignment = 0;
+        b = NULL; bs = 0x1000;
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE | MEM_COMMIT, PAGE_WRITECOPY, e2, 1) == (NTSTATUS)0xC0000045);   /* STATUS_INVALID_PAGE_PROTECTION */
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE | MEM_COMMIT, 0, NULL, 0) == (NTSTATUS)0xC0000045);
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS | PAGE_GUARD, NULL, 0) == (NTSTATUS)0xC0000045);
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE, NULL, 0) == (NTSTATUS)0xC0000045);
+        CHECK(pNtAllocateVirtualMemoryEx(self, &b, &bs, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD, NULL, 0) == 0 && b);
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
+        /* MapViewOfFile3 places views by the same rules; a view above Highest never happens */
+        HANDLE ms = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x20000, NULL);
+        r.Lowest = (void *)0x20000000; r.Highest = (void *)0x2FFFFFFF; r.Alignment = 0;
+        void *mv = pMapViewOfFile3(ms, self, NULL, 0, 0, 0, PAGE_READWRITE, e2, 1);
+        CHECK(mv >= (void *)0x20000000 && (ULONG_PTR)mv + 0x20000 - 1 <= 0x2FFFFFFF);
+        if (mv) UnmapViewOfFile(mv);
+        r.Highest = (char *)si.lpMaximumApplicationAddress + 0x1000;
+        CHECK(pMapViewOfFile3(ms, self, NULL, 0, 0, 0, PAGE_READWRITE, e2, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        CloseHandle(ms);
+#undef ALLOC_EX
+    }
     a = NULL; as = 0x1000;
     CHECK(pNtAllocateVirtualMemoryEx(self, &a, &as, 0, PAGE_READWRITE, NULL, 0) == ST_INVALID_PARAMETER);
     CHECK(pNtAllocateVirtualMemoryEx(self, NULL, &as, MEM_COMMIT, PAGE_READWRITE, NULL, 0) == (NTSTATUS)0xC0000005);

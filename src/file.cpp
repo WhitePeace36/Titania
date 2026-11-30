@@ -1506,7 +1506,19 @@ static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
     return TRUE;
 }
 static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f) { (void)f; return tt_UnmapViewOfFile(p); }
-static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n) { msync((void *)((uintptr_t)p & ~0xFFFul), n ? n : 4096, MS_ASYNC); return TRUE; }
+/* NtFlushVirtualMemory (ntdll_vm.cpp: size 0 = to the end of the view, a free address fails); private memory
+ * (STATUS_NOT_MAPPED_DATA) is not an error here, as in kernelbase */
+static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
+{
+    struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
+    typedef NTSTATUS (WINAPI *flush_t)(HANDLE, void **, SIZE_T *, IOSB *);
+    static flush_t flush = (flush_t)tt_builtin_lookup("ntdll", "NtFlushVirtualMemory");
+    void *base = (void *)p; SIZE_T size = n;
+    NTSTATUS st = flush((HANDLE)(LONG_PTR)-1, &base, &size, &io);
+    if (st == (NTSTATUS)0xC0000088) st = 0;   /* STATUS_NOT_MAPPED_DATA */
+    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    return TRUE;
+}
 static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = tt_OpenFileMappingA(a, i, u); free(u); return h; }
 
 /* ------------------------------------------------------------------ pipes (anonymous) */
