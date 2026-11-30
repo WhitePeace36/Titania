@@ -1053,7 +1053,23 @@ static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR 
     *pm = is_current_process(h) ? process_mask() : *sm;
     return TRUE;
 }
-static WINAPI BOOL tt_SwitchToThread(void) { sched_yield(); return TRUE; }
+/* Windows yields only when another thread is ready to run (on this processor for SwitchToThread):
+ * otherwise NtYieldExecution returns STATUS_NO_YIELD_PERFORMED and SwitchToThread FALSE.
+ * sched_yield always returns 0. A yield that switched comes back after at least two context
+ * switches and the other thread's run, a yield that found nobody after ~0.15 us, so the time it took
+ * tells them apart (two vDSO clock reads, ~40 ns; counting context switches with getrusage was
+ * exact but doubled the cost of the spin-yield loops runtimes like ConcRT run while idle). A yield
+ * that was only delayed by an interrupt past the threshold reports TRUE, the harmless direction. */
+bool tt_yield(void)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    sched_yield();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    return ns >= 1500;
+}
+static WINAPI BOOL tt_SwitchToThread(void) { return tt_yield(); }
 static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
 /* descriptions are kept per thread (GetThreadDescription) and become the host thread name
  * (15 characters: what tools like top and gdb show) */
@@ -1563,8 +1579,22 @@ TT_EXPORTS("kernel32", process,
 /* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */
 static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_progress != 0; }
 /* timer resolution in 100ns units; Linux hrtimers give us ~0.5ms effective sleeps already */
-static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur) { *min = 156250; *max = 5000; *cur = 5000; return 0; }
-static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *cur) { (void)set; *cur = want < 5000 ? 5000 : want; return 0; }
+static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur)
+{
+    if (!min || !max || !cur) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION, nothing written */
+    *min = 156250; *max = 5000; *cur = 5000;
+    return 0;
+}
+/* a request drives the KUSER clock period like timeBeginPeriod (misc.cpp); the reported resolution
+ * stays 0.5 ms, which is what our waits deliver whatever was requested */
+static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *cur)
+{
+    extern LONG tt_timer_resolution_request(ULONG want, bool set);
+    if (!cur) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION before any change */
+    NTSTATUS st = (NTSTATUS)tt_timer_resolution_request(want, set != 0);
+    *cur = 5000;
+    return st;
+}
 TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
 
 /* TITANIA_DEBUG: catch unmaps (from Titania code: libc's internal ones are not interposed) that

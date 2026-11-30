@@ -692,13 +692,33 @@ TT_EXPORTS("ole32", ole32,
 /* the finest period any caller asked for drives the KUSER_SHARED_DATA clocks (kuser.cpp), as
  * timeBeginPeriod drives the clock interrupt on Windows */
 static int period_refs[16];   /* periods 1..15 ms; coarser ones change nothing */
+static UINT nt_period;        /* NtSetTimerResolution's one request per process (ms, 0 = none) */
+static bool nt_period_set;
 static pthread_mutex_t period_lock = PTHREAD_MUTEX_INITIALIZER;
 static void period_apply_locked(void)
 {
     extern void tt_kuser_set_period(UINT ms);
     UINT best = 0;
     for (UINT i = 1; i < 16 && !best; i++) if (period_refs[i]) best = i;
+    if (nt_period && (!best || nt_period < best)) best = nt_period;
     tt_kuser_set_period(best);
+}
+/* NtSetTimerResolution (process.cpp): Set=TRUE replaces the process's request (100 ns units),
+ * Set=FALSE drops it; STATUS_TIMER_RESOLUTION_NOT_SET when there is none to drop */
+LONG tt_timer_resolution_request(ULONG want, bool set)
+{
+    pthread_mutex_lock(&period_lock);
+    LONG st = 0;
+    if (set) {
+        uint64_t ms = ((uint64_t)want + 9999) / 10000;   /* no wrap-around for huge requests */
+        nt_period = ms < 1 ? 1 : ms < 16 ? (UINT)ms : 0;
+        nt_period_set = true;
+    } else if (nt_period_set) {
+        nt_period = 0; nt_period_set = false;
+    } else st = (LONG)0xC0000245;   /* STATUS_TIMER_RESOLUTION_NOT_SET */
+    if (!st) period_apply_locked();
+    pthread_mutex_unlock(&period_lock);
+    return st;
 }
 static WINAPI UINT tt_timeBeginPeriod(UINT p)
 {

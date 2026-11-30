@@ -210,6 +210,123 @@ static int thread_description_tests(void)
     return ok;
 }
 
+/* ---- NtYieldExecution / SwitchToThread / Sleep(0) / NtSetTimerResolution ---- */
+static volatile LONG64 sib_spins; static volatile LONG sib_stop;
+static DWORD WINAPI sibling(void *p) { (void)p; while (!sib_stop) sib_spins++; return 0; }
+typedef LONG (WINAPI *NtYield_t)(void);
+typedef LONG (WINAPI *NtSetRes_t)(ULONG, BOOLEAN, ULONG *);
+typedef LONG (WINAPI *NtQueryRes_t)(ULONG *, ULONG *, ULONG *);
+/* the smallest GetTickCount step seen in ~100 ms: the clock period */
+static DWORD tick_step(void)
+{
+    DWORD best = 1000, last = GetTickCount(), t0 = last;
+    while (GetTickCount() - t0 < 100) {
+        DWORD t = GetTickCount();
+        if (t != last) { if (t - last < best) best = t - last; last = t; }
+    }
+    return best;
+}
+static DWORD WINAPI res_thread(void *p)
+{
+    NtSetRes_t set = (NtSetRes_t)p; ULONG cur;
+    for (int i = 0; i < 200; i++) { set(10000 + i, TRUE, &cur); set(0, FALSE, &cur); SwitchToThread(); }
+    return 0;
+}
+static int yield_tests(void)
+{
+    int fails = 0;
+#define Y(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NtYield_t pNtYieldExecution = (NtYield_t)GetProcAddress(nt, "NtYieldExecution");
+    NtSetRes_t pNtSetTimerResolution = (NtSetRes_t)GetProcAddress(nt, "NtSetTimerResolution");
+    NtQueryRes_t pNtQueryTimerResolution = (NtQueryRes_t)GetProcAddress(nt, "NtQueryTimerResolution");
+    Y(pNtYieldExecution && pNtSetTimerResolution && pNtQueryTimerResolution);
+    if (!pNtYieldExecution || !pNtSetTimerResolution || !pNtQueryTimerResolution) return fails;
+
+    /* A ready thread on this processor: yielding hands it the CPU and reports STATUS_SUCCESS.
+     * bug: NtYieldExecution returned STATUS_NO_YIELD_PERFORMED exactly when sched_yield succeeded. */
+    DWORD_PTR pm, sm; GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm);
+    DWORD_PTR cpu = pm & -pm;
+    DWORD_PTR old = SetThreadAffinityMask(GetCurrentThread(), cpu);
+    HANDLE t = CreateThread(NULL, 0, sibling, NULL, CREATE_SUSPENDED, NULL);
+    SetThreadAffinityMask(t, cpu); ResumeThread(t);
+    while (!sib_spins) Sleep(1);
+    int yielded = 0, switched = 0, progressed = 0;
+    for (int i = 0; i < 50; i++) {
+        LONG64 a = sib_spins;
+        if (pNtYieldExecution() == 0) yielded++;
+        if (sib_spins != a) progressed++;
+        if (SwitchToThread()) switched++;
+    }
+    LONG64 a = sib_spins; Sleep(0); int sleep0_ran = sib_spins != a;   /* Sleep(0) yields to ready threads too */
+    sib_stop = 1;
+    Y(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t);
+    /* the scheduler may decline a yield while the sibling is not eligible yet (EEVDF, other load on
+     * the CPU), so only "some of them did" is certain; the bug made every one report no yield */
+    if (!yielded || !switched || !progressed)
+        printf("yield with a ready sibling: NtYieldExecution success %d/50, SwitchToThread TRUE %d/50, sibling ran %d/50, Sleep(0) %d\n",
+               yielded, switched, progressed, sleep0_ran);
+    Y(yielded >= 1 && switched >= 1 && progressed >= 1);
+    /* Alone on the processor there is usually nobody to yield to: STATUS_NO_YIELD_PERFORMED and
+     * SwitchToThread FALSE. Other processes may own this CPU at any moment, so only the values are pinned. */
+    int noyield = 0, falses = 0;
+    for (int i = 0; i < 2000; i++) {
+        LONG r = pNtYieldExecution();
+        Y(r == 0 || r == 0x40000024);
+        if (r == 0x40000024) noyield++;
+        BOOL b = SwitchToThread();
+        Y(b == TRUE || b == FALSE);
+        if (!b) falses++;
+    }
+    if (!noyield || !falses) printf("note: no idle processor seen (NO_YIELD %d, FALSE %d of 2000)\n", noyield, falses);
+    SetThreadAffinityMask(GetCurrentThread(), old);
+
+    /* NtSetTimerResolution drives the clock period like timeBeginPeriod (winmm calls it on Windows).
+     * bug: it only echoed the value; GetTickCount kept ticking at 15.6 ms. */
+    ULONG mn = 0, mx = 0, cur = 0;
+    Y(pNtQueryTimerResolution(&mn, &mx, &cur) == 0 && mn == 156250 && mx <= 10000 && cur >= mx && cur <= mn);
+    Y(pNtSetTimerResolution(10000, FALSE, &cur) == (LONG)0xC0000245);   /* STATUS_TIMER_RESOLUTION_NOT_SET */
+    DWORD coarse = tick_step();
+    Y(coarse >= 10 && coarse <= 16);   /* 15.625 ms ticks (a late wake-up under load shortens one step) */
+    Y(pNtSetTimerResolution(10000, TRUE, &cur) == 0 && cur <= 10000 && cur >= mx);
+    Y(tick_step() <= 2);
+    Y(pNtQueryTimerResolution(&mn, &mx, &cur) == 0 && cur <= 10000);
+    Y(pNtSetTimerResolution(1, TRUE, &cur) == 0 && cur == mx);            /* clamped to the finest */
+    Y(pNtSetTimerResolution(0, FALSE, &cur) == 0);                        /* releases the process's request */
+    Y(pNtSetTimerResolution(0, FALSE, &cur) == (LONG)0xC0000245);
+    /* misuse: NULL outputs fail with STATUS_ACCESS_VIOLATION and change nothing; a huge request is
+     * the coarsest, not a wrapped-around fine one (bug: (want + 9999) overflowed to a 1 ms period) */
+    Y(pNtQueryTimerResolution(NULL, &mx, &cur) == (LONG)0xC0000005);
+    Y(pNtQueryTimerResolution(&mn, &mx, NULL) == (LONG)0xC0000005);
+    Y(pNtSetTimerResolution(10000, TRUE, NULL) == (LONG)0xC0000005);
+    Y(pNtSetTimerResolution(0, FALSE, &cur) == (LONG)0xC0000245);         /* the NULL call set nothing */
+    Y(pNtSetTimerResolution(0xFFFFFFFF, TRUE, &cur) == 0 && cur >= mx && cur <= mn);
+    Sleep(40);
+    { DWORD s = tick_step(); if (s < 10) printf("tick step after a huge request: %lu\n", s); Y(s >= 10 && s <= 16); }
+    Y(pNtSetTimerResolution(10000, TRUE, &cur) == 0);                     /* a second Set replaces the first */
+    Y(tick_step() <= 2);
+    Y(pNtSetTimerResolution(0, FALSE, &cur) == 0);
+    /* threads requesting and releasing at once: the lock keeps the request consistent */
+    { HANDLE th[4]; for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, res_thread, (void *)pNtSetTimerResolution, 0, NULL);
+      WaitForMultipleObjects(4, th, TRUE, 10000); for (int i = 0; i < 4; i++) CloseHandle(th[i]); }
+    Y(pNtSetTimerResolution(0, FALSE, &cur) == 0 || pNtSetTimerResolution(0, FALSE, &cur) == (LONG)0xC0000245);
+    Sleep(40);   /* the first coarse tick after a fine one is a partial step */
+    DWORD back = tick_step();
+    if (back < 10 || back > 16) printf("tick step after release: %lu (coarse %lu)\n", back, coarse);
+    Y(back >= 10 && back <= 16);
+    /* timeBeginPeriod(1): Sleep(1) sleeps about a millisecond, never less than the request rounded to ticks */
+    Y(timeBeginPeriod(1) == TIMERR_NOERROR);
+    LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
+    for (int i = 0; i < 20; i++) Sleep(1);
+    QueryPerformanceCounter(&q1);
+    double ms = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart;
+    Y(ms >= 10.0 && ms < 200.0);
+    Y(timeEndPeriod(1) == TIMERR_NOERROR);
+    Y(timeEndPeriod(1) == TIMERR_NOCANDO);
+#undef Y
+    return fails;
+}
+
 int main(void) {
     int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
@@ -235,6 +352,7 @@ int main(void) {
     LONG cmp = 0; printf("WaitOnAddress timeout: %d\n", WaitOnAddress(&addr, &cmp, sizeof addr, 10));
     ok = ok && sus_ok && counter == 400000 && plain == 400000 && srw_plain == 400000;
     if (test_priority_affinity()) ok = 0;
+    if (yield_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

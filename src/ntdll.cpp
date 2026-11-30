@@ -839,7 +839,8 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
     }
     return ST_SUCCESS;   /* priorities, affinity, ThreadHideFromDebugger(17), ... are accepted */
 }
-static WINAPI NTSTATUS_ tt_NtYieldExecution(void) { return sched_yield() ? ST_SUCCESS : 0x40000024 /* STATUS_NO_YIELD_PERFORMED */; }
+/* STATUS_SUCCESS when another thread got the processor, STATUS_NO_YIELD_PERFORMED when none was ready */
+static WINAPI NTSTATUS_ tt_NtYieldExecution(void) { extern bool tt_yield(void); return tt_yield() ? ST_SUCCESS : 0x40000024; }
 
 /* ================================================================== objects, waits, sync */
 
