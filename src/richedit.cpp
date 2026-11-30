@@ -1,0 +1,2456 @@
+/*
+ * RichEdit: riched20.dll (RichEdit20A/W), msftedit.dll (RICHEDIT50W) and riched32.dll (RichEdit,
+ * the 1.0 class, served by the same control). Loading one of the DLLs registers its classes.
+ *
+ *  - Document: UTF-16 text with a character format per character and a paragraph format per
+ *    paragraph (src/richedit.h); paragraphs end with '\r', the last one with an implicit mark that
+ *    a selection may include (cp = length + 1).
+ *  - Text in: WM_SETTEXT, EM_SETTEXTEX (ST_SELECTION, ST_KEEPUNDO, code pages, RTF strings),
+ *    EM_REPLACESEL, EM_STREAMIN (SF_TEXT, SF_UNICODE, SF_USECODEPAGE, SF_RTF, SFF_SELECTION).
+ *    "\r\n" and "\n" become '\r', "\r\r\n" a space; single-line controls keep the first line.
+ *  - Text out: WM_GETTEXT(LENGTH) (with "\r\n"), EM_GETTEXTEX, EM_GETTEXTLENGTHEX, EM_GETTEXTRANGE,
+ *    EM_GETSELTEXT, EM_GETLINE, EM_STREAMOUT (text and RTF, src/richedit_rtf.cpp).
+ *  - Formats: EM_SET/GETCHARFORMAT (CHARFORMAT and CHARFORMAT2, A and W; SCF_DEFAULT, SCF_SELECTION,
+ *    SCF_WORD, SCF_ALL), EM_SET/GETPARAFORMAT (PARAFORMAT and PARAFORMAT2), WM_SETFONT,
+ *    EM_SETBKGNDCOLOR, EM_SETZOOM/EM_GETZOOM, EM_SETFONTSIZE.
+ *  - Layout and painting: word wrap at the format rectangle (or none: WS_HSCROLL, ES_AUTOHSCROLL
+ *    without a target device, EM_SETTARGETDEVICE(0, 1)), fonts per character format, alignment
+ *    (justify included), indents, tabs, space before/after, line spacing rules, bullets and
+ *    numbering, links in the hot-track colour, the selection and the caret. Read-only controls
+ *    keep their window colour; disabled ones are grey.
+ *  - Scrolling: pixel-precise, WS_VSCROLL/WS_HSCROLL bars that appear when needed
+ *    (ES_DISABLENOSCROLL keeps them), EM_SCROLL, EM_LINESCROLL, EM_SCROLLCARET,
+ *    EM_GET/SETSCROLLPOS, EM_GETFIRSTVISIBLELINE, the mouse wheel.
+ *  - Lines: EM_GETLINECOUNT, EM_LINEINDEX, EM_LINELENGTH, EM_(EX)LINEFROMCHAR, EM_POSFROMCHAR (2.0
+ *    and 1.0 conventions), EM_CHARFROMPOS, EM_GETRECT/EM_SETRECT(NP), EM_SETMARGINS.
+ *  - Editing: keyboard (arrows, words, Home/End, PgUp/PgDn, Shift selection, Backspace/Delete,
+ *    Enter, Shift+Enter for a soft break, Tab, Ctrl+A/C/X/V/Z/Y), mouse selection (drag,
+ *    double-click words, Shift+click), clipboard (text and RTF), multi-level undo/redo with typing
+ *    grouped, text limits, read-only.
+ *  - Notifications: EN_CHANGE/EN_UPDATE, EN_SELCHANGE, EN_LINK (links set with CFE_LINK, RTF
+ *    HYPERLINK fields and EM_AUTOURLDETECT), EN_MSGFILTER, EN_REQUESTRESIZE, EN_SETFOCUS/KILLFOCUS,
+ *    EN_MAXTEXT, EN_VSCROLL/EN_HSCROLL; EM_SETEVENTMASK.
+ * Not here yet: OLE objects and IRichEditOle, windowless ITextServices (CreateTextServices fails
+ * with E_NOTIMPL), printing (EM_FORMATRANGE), tables beyond tab-separated rows, IME composition
+ * display.
+ */
+#include "ui.h"
+#include "richedit.h"
+#include <algorithm>
+#include <wctype.h>
+
+using namespace tt_ui;
+using namespace tt_re;
+
+namespace {
+
+enum : UINT {
+    WM_USER_ = 0x400,
+    EM_GETSEL_ = 0xB0, EM_SETSEL_ = 0xB1, EM_GETRECT_ = 0xB2, EM_SETRECT_ = 0xB3, EM_SETRECTNP_ = 0xB4, EM_SCROLL_ = 0xB5, EM_LINESCROLL_ = 0xB6,
+    EM_SCROLLCARET_ = 0xB7, EM_GETMODIFY_ = 0xB8, EM_SETMODIFY_ = 0xB9, EM_GETLINECOUNT_ = 0xBA, EM_LINEINDEX_ = 0xBB, EM_GETTHUMB_ = 0xBE,
+    EM_LINELENGTH_ = 0xC1, EM_REPLACESEL_ = 0xC2, EM_GETLINE_ = 0xC4, EM_LIMITTEXT_ = 0xC5, EM_CANUNDO_ = 0xC6, EM_UNDO_ = 0xC7, EM_FMTLINES_ = 0xC8,
+    EM_LINEFROMCHAR_ = 0xC9, EM_SETTABSTOPS_ = 0xCB, EM_SETPASSWORDCHAR_ = 0xCC, EM_EMPTYUNDOBUFFER_ = 0xCD, EM_GETFIRSTVISIBLELINE_ = 0xCE,
+    EM_SETREADONLY_ = 0xCF, EM_SETWORDBREAKPROC_ = 0xD0, EM_GETWORDBREAKPROC_ = 0xD1, EM_GETPASSWORDCHAR_ = 0xD2, EM_SETMARGINS_ = 0xD3,
+    EM_GETMARGINS_ = 0xD4, EM_GETLIMITTEXT_ = 0xD5, EM_POSFROMCHAR_ = 0xD6, EM_CHARFROMPOS_ = 0xD7,
+    EM_CANPASTE_ = WM_USER_ + 50, EM_DISPLAYBAND_ = WM_USER_ + 51, EM_EXGETSEL_ = WM_USER_ + 52, EM_EXLIMITTEXT_ = WM_USER_ + 53,
+    EM_EXLINEFROMCHAR_ = WM_USER_ + 54, EM_EXSETSEL_ = WM_USER_ + 55, EM_FINDTEXT_ = WM_USER_ + 56, EM_FORMATRANGE_ = WM_USER_ + 57,
+    EM_GETCHARFORMAT_ = WM_USER_ + 58, EM_GETEVENTMASK_ = WM_USER_ + 59, EM_GETOLEINTERFACE_ = WM_USER_ + 60, EM_GETPARAFORMAT_ = WM_USER_ + 61,
+    EM_GETSELTEXT_ = WM_USER_ + 62, EM_HIDESELECTION_ = WM_USER_ + 63, EM_PASTESPECIAL_ = WM_USER_ + 64, EM_REQUESTRESIZE_ = WM_USER_ + 65,
+    EM_SELECTIONTYPE_ = WM_USER_ + 66, EM_SETBKGNDCOLOR_ = WM_USER_ + 67, EM_SETCHARFORMAT_ = WM_USER_ + 68, EM_SETEVENTMASK_ = WM_USER_ + 69,
+    EM_SETOLECALLBACK_ = WM_USER_ + 70, EM_SETPARAFORMAT_ = WM_USER_ + 71, EM_SETTARGETDEVICE_ = WM_USER_ + 72, EM_STREAMIN_ = WM_USER_ + 73,
+    EM_STREAMOUT_ = WM_USER_ + 74, EM_GETTEXTRANGE_ = WM_USER_ + 75, EM_FINDWORDBREAK_ = WM_USER_ + 76, EM_SETOPTIONS_ = WM_USER_ + 77,
+    EM_GETOPTIONS_ = WM_USER_ + 78, EM_FINDTEXTEX_ = WM_USER_ + 79, EM_GETWORDBREAKPROCEX_ = WM_USER_ + 80, EM_SETWORDBREAKPROCEX_ = WM_USER_ + 81,
+    EM_SETUNDOLIMIT_ = WM_USER_ + 82, EM_REDO_ = WM_USER_ + 84, EM_CANREDO_ = WM_USER_ + 85, EM_GETUNDONAME_ = WM_USER_ + 86,
+    EM_GETREDONAME_ = WM_USER_ + 87, EM_STOPGROUPTYPING_ = WM_USER_ + 88, EM_SETTEXTMODE_ = WM_USER_ + 89, EM_GETTEXTMODE_ = WM_USER_ + 90,
+    EM_AUTOURLDETECT_ = WM_USER_ + 91, EM_GETAUTOURLDETECT_ = WM_USER_ + 92, EM_SETPALETTE_ = WM_USER_ + 93, EM_GETTEXTEX_ = WM_USER_ + 94,
+    EM_GETTEXTLENGTHEX_ = WM_USER_ + 95, EM_SHOWSCROLLBAR_ = WM_USER_ + 96, EM_SETTEXTEX_ = WM_USER_ + 97, EM_SETPUNCTUATION_ = WM_USER_ + 100,
+    EM_GETPUNCTUATION_ = WM_USER_ + 101, EM_SETWORDWRAPMODE_ = WM_USER_ + 102, EM_GETWORDWRAPMODE_ = WM_USER_ + 103,
+    EM_SETLANGOPTIONS_ = WM_USER_ + 120, EM_GETLANGOPTIONS_ = WM_USER_ + 121, EM_GETIMECOMPMODE_ = WM_USER_ + 122,
+    EM_FINDTEXTW_ = WM_USER_ + 123, EM_FINDTEXTEXW_ = WM_USER_ + 124, EM_SETBIDIOPTIONS_ = WM_USER_ + 200, EM_GETBIDIOPTIONS_ = WM_USER_ + 201,
+    EM_SETTYPOGRAPHYOPTIONS_ = WM_USER_ + 202, EM_GETTYPOGRAPHYOPTIONS_ = WM_USER_ + 203, EM_SETEDITSTYLE_ = WM_USER_ + 204,
+    EM_GETEDITSTYLE_ = WM_USER_ + 205, EM_GETSCROLLPOS_ = WM_USER_ + 221, EM_SETSCROLLPOS_ = WM_USER_ + 222, EM_SETFONTSIZE_ = WM_USER_ + 223,
+    EM_GETZOOM_ = WM_USER_ + 224, EM_SETZOOM_ = WM_USER_ + 225,
+};
+enum : DWORD {
+    ENM_CHANGE = 0x1, ENM_UPDATE = 0x2, ENM_SCROLL = 0x4, ENM_KEYEVENTS = 0x10000, ENM_MOUSEEVENTS = 0x20000, ENM_REQUESTRESIZE = 0x40000,
+    ENM_SELCHANGE = 0x80000, ENM_LINK = 0x04000000,
+};
+enum : UINT {
+    EN_SETFOCUS = 0x100, EN_KILLFOCUS = 0x200, EN_CHANGE = 0x300, EN_UPDATE = 0x400, EN_MAXTEXT = 0x501, EN_HSCROLL = 0x601, EN_VSCROLL = 0x602,
+    EN_MSGFILTER = 0x700, EN_REQUESTRESIZE = 0x701, EN_SELCHANGE = 0x702, EN_LINK = 0x70B,
+};
+enum : DWORD {
+    ES_MULTILINE = 0x4, ES_AUTOVSCROLL = 0x40, ES_AUTOHSCROLL = 0x80, ES_NOHIDESEL = 0x100, ES_READONLY = 0x800, ES_WANTRETURN = 0x1000,
+    ES_DISABLENOSCROLL = 0x2000, ES_SAVESEL = 0x8000, ES_SELECTIONBAR = 0x01000000, ES_VERTICAL = 0x00400000,
+    WS_VSCROLL = 0x00200000, WS_HSCROLL = 0x00100000,
+};
+enum : DWORD { ECO_AUTOWORDSELECTION = 0x1, ECO_STYLES = ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL | ES_READONLY | ES_WANTRETURN | ES_SAVESEL | ES_SELECTIONBAR | ES_VERTICAL };
+enum : DWORD {
+    CFM_BOLD = 0x1, CFM_ITALIC = 0x2, CFM_UNDERLINE = 0x4, CFM_STRIKEOUT = 0x8, CFM_PROTECTED = 0x10, CFM_LINK = 0x20, CFM_SMALLCAPS = 0x40,
+    CFM_ALLCAPS = 0x80, CFM_HIDDEN = 0x100, CFM_OUTLINE = 0x200, CFM_SHADOW = 0x400, CFM_EMBOSS = 0x800, CFM_IMPRINT = 0x1000, CFM_DISABLED = 0x2000,
+    CFM_REVISED = 0x4000, CFM_REVAUTHOR = 0x8000, CFM_SUBSCRIPT = 0x30000, CFM_ANIMATION = 0x40000, CFM_STYLE = 0x80000, CFM_KERNING = 0x100000,
+    CFM_SPACING = 0x200000, CFM_WEIGHT = 0x400000, CFM_UNDERLINETYPE = 0x800000, CFM_LCID = 0x2000000, CFM_BACKCOLOR = 0x4000000,
+    CFM_CHARSET = 0x8000000, CFM_OFFSET = 0x10000000, CFM_FACE = 0x20000000, CFM_COLOR = 0x40000000, CFM_SIZE = 0x80000000,
+    CFM_EFFECTS = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_COLOR | CFM_STRIKEOUT | CFM_PROTECTED | CFM_LINK,
+    CFM_ALL = CFM_EFFECTS | CFM_SIZE | CFM_FACE | CFM_OFFSET | CFM_CHARSET,
+    CFM_EFFECTS2 = CFM_EFFECTS | CFM_DISABLED | CFM_SMALLCAPS | CFM_ALLCAPS | CFM_HIDDEN | CFM_OUTLINE | CFM_SHADOW | CFM_EMBOSS | CFM_IMPRINT |
+                   CFM_REVISED | CFM_SUBSCRIPT | CFM_BACKCOLOR,
+    CFM_ALL2 = CFM_ALL | CFM_EFFECTS2 | CFM_BACKCOLOR | CFM_LCID | CFM_UNDERLINETYPE | CFM_WEIGHT | CFM_REVAUTHOR | CFM_SPACING | CFM_KERNING |
+               CFM_STYLE | CFM_ANIMATION,
+    /* the effect bits a CHARFORMAT's dwEffects carries */
+    CFE_MASK2 = (CFM_EFFECTS2 & ~(CFM_COLOR | CFM_BACKCOLOR)) | CFE_AUTOCOLOR | CFE_AUTOBACKCOLOR,
+};
+enum : DWORD {
+    PFM_STARTINDENT = 0x1, PFM_RIGHTINDENT = 0x2, PFM_OFFSET = 0x4, PFM_ALIGNMENT = 0x8, PFM_TABSTOPS = 0x10, PFM_NUMBERING = 0x20,
+    PFM_SPACEBEFORE = 0x40, PFM_SPACEAFTER = 0x80, PFM_LINESPACING = 0x100, PFM_STYLE = 0x400, PFM_BORDER = 0x800, PFM_SHADING = 0x1000,
+    PFM_NUMBERINGSTYLE = 0x2000, PFM_NUMBERINGTAB = 0x4000, PFM_NUMBERINGSTART = 0x8000, PFM_RTLPARA = 0x10000, PFM_KEEP = 0x20000,
+    PFM_KEEPNEXT = 0x40000, PFM_PAGEBREAKBEFORE = 0x80000, PFM_NOLINENUMBER = 0x100000, PFM_NOWIDOWCONTROL = 0x200000, PFM_DONOTHYPHEN = 0x400000,
+    PFM_SIDEBYSIDE = 0x800000, PFM_TABLE = 0x40000000, PFM_TABLEROWDELIMITER = 0x10000000, PFM_OFFSETINDENT = 0x80000000,
+    PFM_ALL = PFM_STARTINDENT | PFM_RIGHTINDENT | PFM_OFFSET | PFM_ALIGNMENT | PFM_TABSTOPS | PFM_NUMBERING | PFM_OFFSETINDENT | PFM_RTLPARA,
+    PFM_EFFECTS = PFM_RTLPARA | PFM_KEEP | PFM_KEEPNEXT | PFM_TABLE | PFM_PAGEBREAKBEFORE | PFM_NOLINENUMBER | PFM_NOWIDOWCONTROL | PFM_DONOTHYPHEN |
+                  PFM_SIDEBYSIDE | PFM_TABLEROWDELIMITER,
+    PFM_ALL2 = PFM_ALL | PFM_EFFECTS | PFM_SPACEBEFORE | PFM_SPACEAFTER | PFM_LINESPACING | PFM_STYLE | PFM_SHADING | PFM_BORDER | PFM_NUMBERINGTAB |
+               PFM_NUMBERINGSTART | PFM_NUMBERINGSTYLE,
+};
+enum { SF_TEXT = 1, SF_RTF = 2, SF_RTFNOOBJS = 3, SF_TEXTIZED = 4, SF_UNICODE = 0x10, SF_USECODEPAGE = 0x20, SFF_PLAINRTF = 0x4000, SFF_SELECTION = 0x8000 };
+enum { GT_USECRLF = 1, GT_SELECTION = 2, GT_RAWTEXT = 4, GT_NOHIDDENTEXT = 8 };
+enum { GTL_USECRLF = 1, GTL_PRECISE = 2, GTL_CLOSE = 4, GTL_NUMCHARS = 8, GTL_NUMBYTES = 16 };
+enum { ST_KEEPUNDO = 1, ST_SELECTION = 2, ST_NEWCHARS = 4, ST_UNICODE = 8 };
+enum { SCF_SELECTION = 1, SCF_WORD = 2, SCF_ALL = 4 };
+enum { TM_PLAINTEXT = 1, TM_RICHTEXT = 2, TM_SINGLELEVELUNDO = 4, TM_MULTILEVELUNDO = 8, TM_SINGLECODEPAGE = 16, TM_MULTICODEPAGE = 32 };
+enum { SB_LINEUP = 0, SB_LINEDOWN = 1, SB_PAGEUP = 2, SB_PAGEDOWN = 3, SB_THUMBPOSITION = 4, SB_THUMBTRACK = 5, SB_TOP = 6, SB_BOTTOM = 7, SB_ENDSCROLL = 8 };
+constexpr LRESULT E_INVALIDARG_ = (LRESULT)(LONG)0x80070057;
+constexpr int COLOR_HOTLIGHT_ = 26;
+constexpr int SEL_BAR_WIDTH = 8;
+
+#pragma pack(push, 4)
+struct CHARRANGE_ { LONG cpMin, cpMax; };
+struct EDITSTREAM_ { DWORD_PTR cookie; DWORD error; DWORD (WINAPI *callback)(DWORD_PTR, BYTE *, LONG, LONG *); };
+struct TEXTRANGE_ { CHARRANGE_ chrg; void *text; };
+struct FINDTEXTEX_ { CHARRANGE_ chrg; const void *text; CHARRANGE_ found; };
+struct GETTEXTEX_ { DWORD cb, flags; UINT codepage; const char *defchar; BOOL *useddef; };
+struct SETTEXTEX_ { DWORD flags; UINT codepage; };
+struct GETTEXTLENGTHEX_ { DWORD flags; UINT codepage; };
+/* the fields are spelled out: a nested head struct would be padded to 28 bytes and move szFaceName
+ * (bug: face names came back shifted by one character, empty) */
+#define CF_HEAD UINT cbSize; DWORD dwMask, dwEffects; LONG yHeight, yOffset; COLORREF crTextColor; BYTE bCharSet, bPitchAndFamily
+#define CF2_FIELDS WORD wWeight; SHORT sSpacing; COLORREF crBackColor; DWORD lcid, dwReserved; SHORT sStyle; WORD wKerning; BYTE bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor
+struct CHARFORMAT_HEAD { CF_HEAD; };
+struct CHARFORMATW_ { CF_HEAD; WCHAR face[32]; };
+struct CHARFORMATA_ { CF_HEAD; char face[32]; };
+struct CHARFORMAT2W_ { CF_HEAD; WCHAR face[32]; CF2_FIELDS; };
+struct CHARFORMAT2A_ { CF_HEAD; char face[32]; CF2_FIELDS; };
+struct PARAFORMAT2_ {
+    UINT cbSize; DWORD dwMask; WORD wNumbering, wEffects; LONG dxStartIndent, dxRightIndent, dxOffset; WORD wAlignment; SHORT cTabCount; LONG rgxTabs[32];
+    LONG dySpaceBefore, dySpaceAfter, dyLineSpacing; SHORT sStyle; BYTE bLineSpacingRule, bOutlineLevel;
+    WORD wShadingWeight, wShadingStyle, wNumberingStart, wNumberingStyle, wNumberingTab, wBorderSpace, wBorderWidth, wBorders;
+};
+struct ENLINK_ { NMHDR_ hdr; UINT msg; WPARAM wParam; LPARAM lParam; CHARRANGE_ chrg; };
+struct MSGFILTER_ { NMHDR_ hdr; UINT msg; WPARAM wParam; LPARAM lParam; };
+struct SELCHANGE_ { NMHDR_ hdr; CHARRANGE_ chrg; WORD seltyp; };
+struct REQRESIZE_ { NMHDR_ hdr; RECT rc; };
+#pragma pack(pop)
+static_assert(offsetof(CHARFORMATW_, face) == 26 && offsetof(CHARFORMAT2W_, wWeight) == 90 && offsetof(CHARFORMAT2A_, wWeight) == 58 &&
+              offsetof(CHARFORMAT2W_, crBackColor) == 96 && offsetof(CHARFORMAT2W_, bUnderlineType) == 112, "CHARFORMAT offsets");
+static_assert(sizeof(CHARFORMATA_) == 60 && sizeof(CHARFORMATW_) == 92 && sizeof(CHARFORMAT2A_) == 84 && sizeof(CHARFORMAT2W_) == 116, "CHARFORMAT layout");
+static_assert(sizeof(PARAFORMAT2_) == 188, "PARAFORMAT2 layout");
+TT_ASSERT64(sizeof(EDITSTREAM_) == 20 && sizeof(ENLINK_) == 52 && sizeof(GETTEXTEX_) == 28, "pack(4) layouts");
+constexpr UINT PARAFORMAT_SIZE = 156;
+
+struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
+
+struct font_info { HANDLE font = nullptr; int ascent = 0, descent = 0, raise = 0; int zoom_key = 0; };
+struct line {
+    int start, end;          /* [start, end): the characters, the paragraph mark or line break included */
+    int y, h, ascent;        /* document coordinates (pixels) */
+    int width;               /* the right edge of the text */
+    bool para_first;
+    std::u16string label;    /* the bullet or number of a paragraph's first line */
+    int label_x; uint16_t label_cf;
+};
+struct snapshot { doc d; int anchor, caret; };
+
+struct re {
+    HWND hwnd = nullptr;
+    int version = 2;               /* 1: riched32's RichEdit, 2: riched20, 4: msftedit */
+    doc d;
+    int anchor = 0, caret = 0;     /* the selection: 0..length + 1 */
+    CF def_cf;                     /* SCF_DEFAULT */
+    PF def_pf;
+    CF ins_cf;                     /* the format typed text gets */
+    DWORD event_mask = 0;
+    bool auto_url = false;
+    bool modified = false;
+    long limit = 32767;
+    bool sys_bk = true; COLORREF bk = 0xFFFFFF;
+    HANDLE font = nullptr;         /* WM_SETFONT */
+    /* layout */
+    bool dirty = true;
+    std::vector<line> lines;
+    std::vector<int> xs, cw;       /* per character: left edge (document x) and width */
+    int doc_h = 0, doc_w = 0;
+    int layout_width = -1;
+    std::vector<font_info> fonts;  /* per character format index */
+    int dpi = 96;
+    int yscroll = 0, xscroll = 0;
+    bool focused = false, hidesel = false;
+    bool dragging = false, drag_words = false; int drag_anchor = 0, drag_anchor_end = 0;
+    int zoom_num = 0, zoom_den = 0;
+    bool no_wrap_device = false;   /* EM_SETTARGETDEVICE(0, 1) */
+    bool target_set = false;
+    RECT user_rect = {}; bool use_user_rect = false;
+    int lmargin = 0, rmargin = 0;
+    DWORD options = 0;             /* ECO_AUTOWORDSELECTION (the style holds the rest) */
+    bool want_vscroll = false, want_hscroll = false;
+    std::vector<snapshot> undo, redo;
+    int undo_limit = 100;
+    bool typing = false;
+    int text_mode = TM_RICHTEXT | TM_MULTILEVELUNDO | TM_MULTICODEPAGE;
+    void *wordbreak = nullptr;
+    bool dialog_mode = false;
+    int goal_x = -1;               /* Up/Down keep this column */
+    bool in_notify = false, in_relayout = false;
+    int link_pressed = -1;
+};
+
+re *get(HWND h) { return ctl_get<re>(h); }
+bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->unicode; }
+bool multiline(HWND h) { return (style_of(h) & ES_MULTILINE) != 0; }
+bool readonly(HWND h) { return (style_of(h) & ES_READONLY) != 0; }
+int len(re *e) { return e->d.size(); }
+int sel_lo(re *e) { return std::min(e->anchor, e->caret); }
+int sel_hi(re *e) { return std::max(e->anchor, e->caret); }
+
+/* ------------------------------------------------------------------ text helpers */
+
+/* plain text as the document stores it: "\r\n" and "\n" become '\r', "\r\r\n" a space */
+std::u16string normalize(const std::u16string &s, bool single_line)
+{
+    std::u16string o;
+    o.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        char16_t c = s[i];
+        if (c == u'\r') {
+            if (i + 2 < s.size() + 0 && s[i + 1] == u'\r' && s[i + 2] == u'\n') { o.push_back(u' '); i += 2; continue; }
+            if (i + 1 < s.size() && s[i + 1] == u'\n') i++;
+            o.push_back(u'\r');
+        } else if (c == u'\n') o.push_back(u'\r');
+        else o.push_back(c);
+    }
+    if (single_line) { size_t cut = o.find(u'\r'); if (cut != std::u16string::npos) o.resize(cut); }
+    return o;
+}
+std::u16string from_param(re *e, const void *p)
+{
+    if (!p) return u"";
+    if (unicode_window(e->hwnd)) return std::u16string((const char16_t *)p);
+    return cp_decode(0, (const char *)p, strlen((const char *)p));
+}
+/* copy to a caller's buffer of n characters of the window's character set; a "\r\n" is never
+ * split; the characters (bytes) copied */
+int copy_out(re *e, const std::u16string &s, void *buf, long n, bool ansi)
+{
+    (void)e;
+    if (!buf || n <= 0) return 0;
+    if (!ansi) {
+        long k = std::min((long)s.size(), n - 1);
+        if (k > 0 && k < (long)s.size() && s[(size_t)k - 1] == u'\r' && s[(size_t)k] == u'\n') k--;
+        memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
+        return (int)k;
+    }
+    std::string a = cp_encode(0, s);
+    long k = std::min((long)a.size(), n - 1);
+    if (k > 0 && k < (long)a.size() && a[(size_t)k - 1] == '\r' && a[(size_t)k] == '\n') k--;
+    while (k > 0 && k < (long)a.size() && ((unsigned char)a[(size_t)k] & 0xC0) == 0x80) k--;   /* no split UTF-8 sequences */
+    memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
+    return (int)k;
+}
+std::u16string range_text(re *e, int from, int to, bool use_crlf, bool final_mark, bool no_hidden = false)
+{
+    int n = len(e);
+    if (from < 0) from = 0;
+    bool fm = final_mark && to > n;
+    if (to > n) to = n;
+    std::u16string s;
+    for (int i = from; i < to; i++) {
+        if (no_hidden && (e->d.char_cf(i).effects & CFE_HIDDEN)) continue;
+        char16_t c = e->d.text[(size_t)i];
+        s.push_back(c);
+        if (c == u'\r' && use_crlf) s.push_back(u'\n');
+    }
+    if (fm && multiline(e->hwnd)) { s.push_back(u'\r'); if (use_crlf) s.push_back(u'\n'); }
+    return s;
+}
+
+/* ------------------------------------------------------------------ fonts and metrics */
+
+int twips_to_px(re *e, long t)
+{
+    long long v = (long long)t * e->dpi;
+    if (e->zoom_num > 0 && e->zoom_den > 0) v = v * e->zoom_num / e->zoom_den;
+    return (int)(v >= 0 ? (v + 720) / 1440 : (v - 720) / 1440);
+}
+void free_fonts(re *e)
+{
+    UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+    for (auto &f : e->fonts) if (f.font) DeleteObject_(f.font);
+    e->fonts.clear();
+}
+const font_info &font_for(re *e, HDC dc, uint16_t cfi)
+{
+    if (cfi >= e->fonts.size()) e->fonts.resize(e->d.cfs.size() > (size_t)cfi + 1 ? e->d.cfs.size() : (size_t)cfi + 1);
+    font_info &fi = e->fonts[cfi];
+    if (fi.font) return fi;
+    UI("gdi32", CreateFontIndirectW, HANDLE (WINAPI *)(const LOGFONTW_ *));
+    UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
+    const CF &c = e->d.cfs[cfi];
+    LOGFONTW_ lf = {};
+    int px = twips_to_px(e, c.height);
+    if (c.effects & (CFE_SUBSCRIPT | CFE_SUPERSCRIPT)) px = px * 2 / 3;
+    lf.lfHeight = -(px > 0 ? px : 1);
+    lf.lfWeight = (c.effects & CFE_BOLD) ? std::max<LONG>(700, c.weight) : (c.weight ? c.weight : 400);
+    if (!(c.effects & CFE_BOLD) && c.weight >= 600) lf.lfWeight = 400;
+    lf.lfItalic = (c.effects & CFE_ITALIC) != 0;
+    lf.lfUnderline = (c.effects & (CFE_UNDERLINE | CFE_LINK)) != 0;
+    lf.lfStrikeOut = (c.effects & CFE_STRIKEOUT) != 0;
+    lf.lfCharSet = c.charset;
+    lf.lfQuality = 5;   /* CLEARTYPE_QUALITY */
+    std::u16string face = interned(c.face);
+    if (face.empty()) face = u"MS Shell Dlg";
+    for (size_t i = 0; i < 31 && i < face.size(); i++) lf.lfFaceName[i] = face[i];
+    fi.font = CreateFontIndirectW_(&lf);
+    gdi g(dc);
+    HANDLE old = g.select(fi.font);
+    TEXTMETRICW_ tm = {};
+    GetTextMetricsW_(dc, &tm);
+    g.select(old);
+    fi.ascent = tm.tmAscent > 0 ? (int)tm.tmAscent : px;
+    fi.descent = tm.tmDescent >= 0 ? (int)tm.tmDescent : 0;
+    int off = twips_to_px(e, c.offset);
+    if (c.effects & CFE_SUPERSCRIPT) off += fi.ascent / 2;
+    if (c.effects & CFE_SUBSCRIPT) off -= fi.descent;
+    fi.raise = off;
+    return fi;
+}
+
+/* ------------------------------------------------------------------ layout */
+
+RECT format_rect(re *e)
+{
+    RECT r;
+    if (e->use_user_rect) return e->user_rect;
+    client_rect(e->hwnd, &r);
+    if (exstyle_of(e->hwnd) & 0x200 /* WS_EX_CLIENTEDGE */) r.top += 1;
+    r.left += 1 + e->lmargin; r.right -= 1 + e->rmargin;
+    if (style_of(e->hwnd) & ES_SELECTIONBAR) r.left += SEL_BAR_WIDTH;
+    if (r.right < r.left) r.right = r.left;
+    return r;
+}
+bool wraps(re *e)
+{
+    if (!multiline(e->hwnd)) return false;
+    if (e->target_set) return !e->no_wrap_device;
+    DWORD st = style_of(e->hwnd);
+    return !(e->want_hscroll || (st & ES_AUTOHSCROLL));
+}
+std::u16string number_text(int n)
+{
+    std::u16string s;
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", n);
+    for (char *p = buf; *p; p++) s.push_back((char16_t)*p);
+    return s;
+}
+std::u16string to_letters(int n, bool upper)
+{
+    std::u16string s;
+    while (n > 0) { n--; s.insert(s.begin(), (char16_t)((upper ? 'A' : 'a') + n % 26)); n /= 26; }
+    return s;
+}
+std::u16string to_roman(int n, bool upper)
+{
+    static const struct { int v; const char *s; } t[] = { { 1000, "m" }, { 900, "cm" }, { 500, "d" }, { 400, "cd" }, { 100, "c" }, { 90, "xc" },
+        { 50, "l" }, { 40, "xl" }, { 10, "x" }, { 9, "ix" }, { 5, "v" }, { 4, "iv" }, { 1, "i" } };
+    std::u16string s;
+    for (auto &x : t) while (n >= x.v) { for (const char *p = x.s; *p; p++) s.push_back((char16_t)(upper ? toupper(*p) : *p)); n -= x.v; }
+    return s;
+}
+std::u16string para_label(const PF &f, int index)
+{
+    if (f.numbering == PFN_BULLET) { std::u16string l = f.label ? interned(f.label) : u""; return l.empty() ? std::u16string(1, (char16_t)0x2022) : l; }
+    if (!f.numbering) return f.label ? interned(f.label) : u"";
+    int n = f.numstart + index;
+    std::u16string s;
+    switch (f.numbering) {
+    case PFN_ARABIC: s = number_text(n); break;
+    case PFN_LCLETTER: s = to_letters(n, false); break;
+    case PFN_UCLETTER: s = to_letters(n, true); break;
+    case PFN_LCROMAN: s = to_roman(n, false); break;
+    case PFN_UCROMAN: s = to_roman(n, true); break;
+    default: s = number_text(n); break;
+    }
+    switch (f.numstyle & 0xF00) {
+    case PFNS_PARENS: return u"(" + s + u")";
+    case PFNS_PERIOD: return s + u".";
+    case PFNS_PLAIN: case PFNS_NONUMBER: return s;
+    default: return s + u")";
+    }
+}
+bool is_space(char16_t c) { return c == u' ' || c == 0x3000; }
+
+void layout(re *e)
+{
+    if (!e->dirty) return;
+    window_dc wdc(e->hwnd, false);
+    HDC dc = wdc.dc;
+    if (!dc) return;
+    UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
+    UI("gdi32", GetTextExtentExPointW, BOOL (WINAPI *)(HDC, LPCWSTR, int, int, int *, int *, SIZE *));
+    int dpi = GetDeviceCaps_(dc, 90 /* LOGPIXELSY */);
+    if (dpi <= 0) dpi = 96;
+    if (dpi != e->dpi) { e->dpi = dpi; free_fonts(e); }
+    e->dirty = false;
+    gdi g(dc);
+    HANDLE old = g.select(default_font());
+    RECT fr = format_rect(e);
+    int width = fr.right - fr.left;
+    bool wrap = wraps(e);
+    e->layout_width = width;
+    doc &d = e->d;
+    int n = d.size();
+    e->xs.assign((size_t)n + 1, 0);
+    e->cw.assign((size_t)n + 1, 0);
+    e->lines.clear();
+    /* character widths per run of one format */
+    std::vector<int> dx;
+    for (int i = 0; i < n;) {
+        uint16_t f = d.cf[(size_t)i];
+        int j = i;
+        while (j < n && d.cf[(size_t)j] == f && d.text[(size_t)j] != u'\t' && d.text[(size_t)j] != u'\r' && d.text[(size_t)j] != 0x0B) j++;
+        if (j == i) { j = i + 1; e->cw[(size_t)i] = 0; i = j; continue; }
+        const CF &c = d.cfs[f];
+        if (c.effects & CFE_HIDDEN) { for (int k = i; k < j; k++) e->cw[(size_t)k] = 0; i = j; continue; }
+        const font_info &fi = font_for(e, dc, f);
+        g.select(fi.font);
+        std::u16string s = d.text.substr((size_t)i, (size_t)(j - i));
+        if (c.effects & (CFE_ALLCAPS | CFE_SMALLCAPS)) for (auto &ch : s) ch = (char16_t)towupper(ch);
+        dx.assign(s.size(), 0);
+        SIZE sz = {};
+        int fit = 0;
+        GetTextExtentExPointW_(dc, (LPCWSTR)s.c_str(), (int)s.size(), 0x7FFFFFFF, &fit, dx.data(), &sz);
+        int prev = 0;
+        for (size_t k = 0; k < s.size(); k++) { e->cw[(size_t)i + k] = dx[k] - prev; prev = dx[k]; }
+        i = j;
+    }
+    int y = 0, maxw = 0;
+    int ps = 0;
+    int para_index = 0;          /* numbering: position in a run of numbered paragraphs */
+    const PF *prev_pf = nullptr;
+    while (true) {
+        int pe = ps; while (pe < n && d.text[(size_t)pe] != u'\r') pe++;
+        const PF &f = d.para_pf(pe);
+        if (f.numbering > PFN_BULLET && prev_pf && prev_pf->numbering == f.numbering && prev_pf->numstart == f.numstart) para_index++;
+        else para_index = 0;
+        prev_pf = &f;
+        int start_px = twips_to_px(e, f.start), off_px = twips_to_px(e, f.offset), right_px = twips_to_px(e, f.right);
+        int avail = width - right_px;
+        std::u16string label = para_label(f, para_index);
+        uint16_t label_cf = ps < n ? d.cf[(size_t)ps] : d.end_cf;
+        int label_w = 0;
+        if (!label.empty()) {
+            const font_info &fi = font_for(e, dc, label_cf);
+            g.select(fi.font);
+            label_w = g.width(label);
+        }
+        y += twips_to_px(e, f.before);
+        int ls = ps;
+        bool first = true, after_vt = false;
+        do {
+            int indent = first ? start_px : start_px + off_px;
+            if (first && !label.empty()) {
+                int tab = f.numtab ? twips_to_px(e, f.numtab) : 0;
+                int text_x = std::max(start_px + label_w + 4, start_px + std::max(tab, off_px));
+                indent = text_x;
+            }
+            if (indent < 0) indent = 0;
+            int x = indent, i = ls, last_break = -1, le;
+            for (;; i++) {
+                if (i >= pe) { le = pe < n ? pe + 1 : n; break; }
+                char16_t ch = d.text[(size_t)i];
+                if (ch == 0x0B) { e->xs[(size_t)i] = x; e->cw[(size_t)i] = 0; le = i + 1; break; }
+                int w = e->cw[(size_t)i];
+                if (ch == u'\t') {
+                    int tx = -1;
+                    for (int t = 0; t < f.ntabs; t++) { int p = twips_to_px(e, f.tabs[t]); if (p > x) { tx = p; break; } }
+                    if (tx < 0) { int step = twips_to_px(e, 720); if (step <= 0) step = 48; tx = (x / step + 1) * step; }
+                    w = tx - x;
+                    e->cw[(size_t)i] = w;
+                }
+                if (wrap && i > ls && x + w > avail && !is_space(ch)) {
+                    le = last_break > ls ? last_break : i;
+                    break;
+                }
+                e->xs[(size_t)i] = x;
+                x += w;
+                if (is_space(ch) || ch == u'\t' || ch == u'-') last_break = i + 1;
+            }
+            /* the paragraph mark sits at the end of the line */
+            if (le == pe + 1 || (le == n && pe == n)) { e->xs[(size_t)pe] = x; e->cw[(size_t)pe] = 0; }
+            /* metrics */
+            int asc = 0, desc = 0;
+            for (int k = ls; k < le && k < n; k++) {
+                if (d.cfs[d.cf[(size_t)k]].effects & CFE_HIDDEN) continue;
+                const font_info &fi = font_for(e, dc, d.cf[(size_t)k]);
+                asc = std::max(asc, fi.ascent + std::max(0, fi.raise));
+                desc = std::max(desc, fi.descent + std::max(0, -fi.raise));
+            }
+            if (!asc && !desc) {
+                uint16_t mc = pe < n ? d.cf[(size_t)pe] : (ls < n ? d.cf[(size_t)ls] : d.end_cf);
+                const font_info &fi = font_for(e, dc, mc);
+                asc = fi.ascent; desc = fi.descent;
+            }
+            int h = asc + desc;
+            switch (f.rule) {
+            case 1: h = h * 3 / 2; break;
+            case 2: h *= 2; break;
+            case 3: h = std::max(h, twips_to_px(e, f.spacing)); break;
+            case 4: h = std::max(1, twips_to_px(e, f.spacing)); break;
+            case 5: if (f.spacing > 0) h = h * f.spacing / 20; break;
+            }
+            /* alignment: trailing spaces hang */
+            int text_end = le;
+            while (text_end > ls && (text_end > n || text_end - 1 >= n || d.text[(size_t)text_end - 1] == u'\r' || d.text[(size_t)text_end - 1] == 0x0B ||
+                                     is_space(d.text[(size_t)text_end - 1])))
+                text_end--;
+            int right = text_end > ls ? e->xs[(size_t)text_end - 1] + e->cw[(size_t)text_end - 1] : indent;
+            int shift = 0;
+            bool last_line = le >= pe;
+            if (f.align == PFA_RIGHT) shift = avail - right;
+            else if (f.align == PFA_CENTER) shift = (avail - right) / 2;
+            if (shift < 0) shift = 0;
+            if (f.align == PFA_JUSTIFY && !last_line && wrap) {
+                int spaces = 0;
+                for (int k = ls; k < text_end; k++) if (is_space(d.text[(size_t)k])) spaces++;
+                int extra = avail - right;
+                if (spaces && extra > 0) {
+                    int seen = 0;
+                    for (int k = ls; k < le && k <= n; k++) {
+                        e->xs[(size_t)k] += extra * seen / spaces;
+                        if (k < text_end && is_space(d.text[(size_t)k])) { seen++; e->cw[(size_t)k] += extra * seen / spaces - extra * (seen - 1) / spaces; }
+                    }
+                    right = avail;
+                }
+            }
+            if (shift) for (int k = ls; k < le && k <= n; k++) e->xs[(size_t)k] += shift;
+            line l = { ls, le, y, h, asc, right + shift, first, first ? label : u"", start_px + (f.align == PFA_RIGHT || f.align == PFA_CENTER ? shift : 0), label_cf };
+            e->lines.push_back(l);
+            maxw = std::max(maxw, right + shift);
+            y += h;
+            first = false;
+            after_vt = le > ls && le - 1 < n && d.text[(size_t)le - 1] == 0x0B;
+            ls = le;
+        } while (ls < pe || (ls == pe && after_vt));
+        y += twips_to_px(e, f.after);
+        if (pe >= n) break;
+        ps = pe + 1;
+        if (ps > n) break;
+    }
+    if (e->lines.empty()) e->lines.push_back({ 0, 0, 0, 16, 12, 0, true, u"", 0, 0 });
+    /* a document ending with a paragraph mark has an empty last line */
+    e->doc_h = y;
+    e->doc_w = maxw;
+    g.select(old);
+}
+
+int line_of(re *e, int p)
+{
+    layout(e);
+    auto &L = e->lines;
+    int lo = 0, hi = (int)L.size() - 1;
+    if (p >= len(e)) return hi;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (L[(size_t)mid].start <= p) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+int first_visible(re *e)
+{
+    layout(e);
+    for (size_t i = 0; i < e->lines.size(); i++) if (e->lines[i].y + e->lines[i].h > e->yscroll) return (int)i;
+    return (int)e->lines.size() - 1;
+}
+/* the client position of the start of character p */
+POINT pos_of(re *e, int p)
+{
+    layout(e);
+    RECT fr = format_rect(e);
+    int n = len(e);
+    if (p > n) p = n;
+    if (p < 0) p = 0;
+    int l = line_of(e, p);
+    const line &L = e->lines[(size_t)l];
+    POINT pt = { fr.left + e->xs[(size_t)p] - e->xscroll, fr.top + L.y - e->yscroll };
+    return pt;
+}
+/* the line at a document y */
+size_t line_at_y(re *e, int y)
+{
+    size_t li = 0;
+    for (; li + 1 < e->lines.size(); li++) if (y < e->lines[li].y + e->lines[li].h) break;
+    return li;
+}
+/* the caret position nearest to a client point */
+int char_from(re *e, POINT pt)
+{
+    layout(e);
+    RECT fr = format_rect(e);
+    int x = pt.x - fr.left + e->xscroll, y = pt.y - fr.top + e->yscroll;
+    size_t li = line_at_y(e, y);
+    const line &L = e->lines[li];
+    int n = len(e);
+    int last = std::min(L.end, n);
+    if (L.end > L.start && L.end - 1 < n && (e->d.text[(size_t)L.end - 1] == u'\r' || e->d.text[(size_t)L.end - 1] == 0x0B)) last = L.end - 1;
+    else if (li + 1 < e->lines.size() && last > L.start) last--;   /* a wrapped line: its end is the next line's start */
+    for (int i = L.start; i < last; i++) {
+        int x0 = e->xs[(size_t)i], w = e->cw[(size_t)i];
+        if (x < x0 + w) return x < x0 + w / 2 ? i : i + 1;
+    }
+    return last;
+}
+/* the character under a client point, or -1 (left of the first character counts as on it) */
+int char_under(re *e, POINT pt)
+{
+    layout(e);
+    RECT fr = format_rect(e);
+    int x = pt.x - fr.left + e->xscroll, y = pt.y - fr.top + e->yscroll;
+    if (y < 0) y = 0;
+    size_t li = line_at_y(e, y);
+    const line &L = e->lines[li];
+    if (y >= L.y + L.h) return -1;
+    int n = len(e);
+    if (x < 0) x = 0;
+    for (int i = L.start; i < L.end && i < n; i++) {
+        char16_t c = e->d.text[(size_t)i];
+        if (c == u'\r' || c == 0x0B) break;
+        if (x >= e->xs[(size_t)i] && x < e->xs[(size_t)i] + e->cw[(size_t)i]) return i;
+        if (x < e->xs[(size_t)i]) return i == L.start ? i : -1;
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ scrolling and painting */
+
+/* notifications go to the parent, or the owner of a popup */
+HWND notify_target(HWND h) { tt_window *w = tt_window_get(h); return !w ? nullptr : w->parent ? w->parent : w->owner; }
+void notify_cmd(re *e, UINT code)
+{
+    HWND p = notify_target(e->hwnd);
+    if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(e->hwnd), code), (LPARAM)e->hwnd);
+}
+LRESULT send_notify(re *e, NMHDR_ *nm, UINT code)
+{
+    nm->hwndFrom = e->hwnd; nm->idFrom = id_of(e->hwnd); nm->code = code;
+    HWND p = notify_target(e->hwnd);
+    return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
+}
+void update_scrollbars(re *e)
+{
+    layout(e);
+    RECT fr = format_rect(e);
+    int page = fr.bottom - fr.top, wpage = fr.right - fr.left;
+    int maxy = std::max(0, e->doc_h - page);
+    if (e->yscroll > maxy) e->yscroll = maxy;
+    if (e->yscroll < 0) e->yscroll = 0;
+    int maxx = std::max(0, e->doc_w - wpage + 1);
+    if (wraps(e)) { maxx = 0; }
+    if (e->xscroll > maxx) e->xscroll = maxx;
+    if (e->xscroll < 0) e->xscroll = 0;
+    UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
+    bool keep = (style_of(e->hwnd) & ES_DISABLENOSCROLL) != 0;
+    if (e->want_vscroll) {
+        SCROLLINFO_ si = { sizeof si, 0x7u | (keep ? 0x8u : 0u) /* SIF_RANGE|SIF_PAGE|SIF_POS (|SIF_DISABLENOSCROLL) */, 0, std::max(0, e->doc_h - 1), (UINT)std::max(page, 0), e->yscroll, 0 };
+        SetScrollInfo_(e->hwnd, 1, &si, TRUE);
+    }
+    if (e->want_hscroll) {
+        SCROLLINFO_ si = { sizeof si, 0x7u | (keep ? 0x8u : 0u), 0, std::max(0, wraps(e) ? 0 : e->doc_w), (UINT)std::max(wpage, 0), e->xscroll, 0 };
+        SetScrollInfo_(e->hwnd, 0, &si, TRUE);
+    }
+}
+void relayout(re *e)
+{
+    e->dirty = true;
+    if (e->in_relayout) return;
+    e->in_relayout = true;
+    layout(e);
+    /* a scroll bar that appeared or vanished changes the width: lay out again */
+    int w = e->layout_width;
+    update_scrollbars(e);
+    RECT fr = format_rect(e);
+    if (fr.right - fr.left != w) { e->dirty = true; layout(e); update_scrollbars(e); }
+    e->in_relayout = false;
+}
+void set_yscroll(re *e, int y, bool notify)
+{
+    int old = e->yscroll;
+    e->yscroll = y;
+    update_scrollbars(e);
+    if (e->yscroll != old) {
+        invalidate(e->hwnd);
+        if (notify && (e->event_mask & ENM_SCROLL)) notify_cmd(e, EN_VSCROLL);
+    }
+}
+void set_xscroll(re *e, int x, bool notify)
+{
+    int old = e->xscroll;
+    e->xscroll = x;
+    update_scrollbars(e);
+    if (e->xscroll != old) {
+        invalidate(e->hwnd);
+        if (notify && (e->event_mask & ENM_SCROLL)) notify_cmd(e, EN_HSCROLL);
+    }
+}
+void caret_update(re *e)
+{
+    if (!e->focused) return;
+    POINT p = pos_of(e, e->caret);
+    UI("user32", SetCaretPos, BOOL (WINAPI *)(int, int));
+    SetCaretPos_(p.x, p.y);
+}
+void scroll_to(re *e, int p)
+{
+    layout(e);
+    RECT fr = format_rect(e);
+    int page = fr.bottom - fr.top;
+    int n = len(e);
+    if (p > n) p = n;
+    const line &L = e->lines[(size_t)line_of(e, p)];
+    int y = e->yscroll;
+    if (L.y < y) y = L.y;
+    else if (L.y + L.h > y + page) y = L.y + L.h - page;
+    if (y != e->yscroll && multiline(e->hwnd)) set_yscroll(e, y, false);
+    if (!wraps(e)) {
+        int x = e->xs[(size_t)p], w = fr.right - fr.left;
+        int xs = e->xscroll;
+        if (x < xs) xs = std::max(0, x - w / 3);
+        else if (x >= xs + w) xs = x - w + w / 3;
+        if (xs != e->xscroll) set_xscroll(e, xs, false);
+    }
+}
+COLORREF bk_color(re *e)
+{
+    if (!enabled(e->hwnd)) return syscolor(COLOR_BTNFACE);
+    return e->sys_bk ? syscolor(COLOR_WINDOW) : e->bk;
+}
+void paint(re *e, HDC dc)
+{
+    layout(e);
+    gdi g(dc);
+    RECT c; client_rect(e->hwnd, &c);
+    g.fill_color(c, bk_color(e));
+    RECT fr = format_rect(e);
+    UI("gdi32", SaveDC, int (WINAPI *)(HDC));
+    UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
+    UI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
+    UI("gdi32", ExtTextOutW, BOOL (WINAPI *)(HDC, int, int, UINT, const RECT *, LPCWSTR, UINT, const int *));
+    int saved = SaveDC_(dc);
+    RECT clip = fr;
+    clip.right += 1;
+    if (!multiline(e->hwnd)) { clip.top = c.top; clip.bottom = c.bottom; }
+    IntersectClipRect_(dc, clip.left, clip.top, clip.right, clip.bottom);
+    int lo = sel_lo(e), hi = sel_hi(e);
+    bool show_sel = lo != hi && !e->hidesel && (e->focused || (style_of(e->hwnd) & ES_NOHIDESEL));
+    bool dis = !enabled(e->hwnd);
+    COLORREF sel_bg = e->focused ? syscolor(COLOR_HIGHLIGHT) : syscolor(COLOR_BTNFACE);
+    COLORREF sel_fg = e->focused ? syscolor(COLOR_HIGHLIGHTTEXT) : syscolor(COLOR_WINDOWTEXT);
+    g.mode(1 /* TRANSPARENT */);
+    doc &d = e->d;
+    int n = d.size();
+    int ox = fr.left - e->xscroll, oy = fr.top - e->yscroll;
+    for (const line &L : e->lines) {
+        if (oy + L.y + L.h <= fr.top - 1 && multiline(e->hwnd)) continue;
+        if (oy + L.y >= fr.bottom && multiline(e->hwnd)) break;
+        int base = oy + L.y + L.ascent;
+        if (!L.label.empty()) {
+            const font_info &fi = font_for(e, dc, L.label_cf);
+            g.select(fi.font);
+            const CF &lc = d.cfs[L.label_cf];
+            g.fg(dis ? syscolor(COLOR_GRAYTEXT) : (lc.effects & CFE_AUTOCOLOR) ? syscolor(COLOR_WINDOWTEXT) : lc.color);
+            g.out(ox + L.label_x, base - fi.ascent, L.label);
+        }
+        if (L.end >= n && show_sel && hi > n && lo <= n && &L == &e->lines.back()) {
+            RECT r = { ox + e->xs[(size_t)n], oy + L.y, ox + e->xs[(size_t)n] + 4, oy + L.y + L.h };
+            g.fill_color(r, sel_bg);
+        }
+        for (int i = L.start; i < L.end && i < n;) {
+            /* a run: one format, one selection state, no tabs or breaks */
+            char16_t ch = d.text[(size_t)i];
+            bool sel = show_sel && i >= lo && i < hi;
+            if (ch == u'\r' || ch == u'\t' || ch == 0x0B) {
+                if (sel) {
+                    int w = ch == u'\t' ? e->cw[(size_t)i] : 4;
+                    RECT r = { ox + e->xs[(size_t)i], oy + L.y, ox + e->xs[(size_t)i] + w, oy + L.y + L.h };
+                    g.fill_color(r, sel_bg);
+                }
+                i++;
+                continue;
+            }
+            uint16_t f = d.cf[(size_t)i];
+            int j = i + 1;
+            while (j < L.end && j < n && d.cf[(size_t)j] == f && (show_sel && j >= lo && j < hi) == sel && d.text[(size_t)j] != u'\r' && d.text[(size_t)j] != u'\t' &&
+                   d.text[(size_t)j] != 0x0B)
+                j++;
+            const CF &cf = d.cfs[f];
+            if (!(cf.effects & CFE_HIDDEN)) {
+                const font_info &fi = font_for(e, dc, f);
+                g.select(fi.font);
+                int x0 = ox + e->xs[(size_t)i];
+                int x1 = ox + e->xs[(size_t)j - 1] + e->cw[(size_t)j - 1];
+                if (sel) { RECT r = { x0, oy + L.y, x1, oy + L.y + L.h }; g.fill_color(r, sel_bg); }
+                else if (!(cf.effects & CFE_AUTOBACKCOLOR)) { RECT r = { x0, oy + L.y, x1, oy + L.y + L.h }; g.fill_color(r, cf.back); }
+                COLORREF fg = sel ? sel_fg : dis ? syscolor(COLOR_GRAYTEXT) : (cf.effects & CFE_LINK) ? syscolor(COLOR_HOTLIGHT_) :
+                              (cf.effects & CFE_AUTOCOLOR) ? syscolor(COLOR_WINDOWTEXT) : cf.color;
+                g.fg(fg);
+                std::u16string s = d.text.substr((size_t)i, (size_t)(j - i));
+                if (cf.effects & (CFE_ALLCAPS | CFE_SMALLCAPS)) for (auto &ch2 : s) ch2 = (char16_t)towupper(ch2);
+                /* explicit advances: the layout's widths (justified spaces included) */
+                std::vector<int> adv((size_t)(j - i));
+                for (int k = i; k < j; k++) adv[(size_t)(k - i)] = e->cw[(size_t)k];
+                ExtTextOutW_(dc, x0, base - fi.ascent - fi.raise, 0, nullptr, (LPCWSTR)s.c_str(), (UINT)s.size(), adv.data());
+            }
+            i = j;
+        }
+    }
+    /* the caret */
+    if (e->focused && lo == hi && !e->hidesel) {
+        POINT p = pos_of(e, e->caret);
+        const line &L = e->lines[(size_t)line_of(e, e->caret)];
+        RECT r = { p.x, p.y, p.x + 1, p.y + L.h };
+        g.fill_color(r, syscolor(COLOR_WINDOWTEXT));
+    }
+    RestoreDC_(dc, saved);
+}
+
+/* ------------------------------------------------------------------ notifications */
+
+void notify_selchange(re *e)
+{
+    if (!(e->event_mask & ENM_SELCHANGE) || e->in_notify) return;
+    SELCHANGE_ sc = {};
+    sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
+    sc.seltyp = sc.chrg.cpMin == sc.chrg.cpMax ? 0 : sc.chrg.cpMax - sc.chrg.cpMin > 1 ? (1 | 4) : 1;
+    e->in_notify = true;
+    send_notify(e, &sc.hdr, EN_SELCHANGE);
+    e->in_notify = false;
+}
+void notify_changed(re *e)
+{
+    if (e->event_mask & ENM_UPDATE) notify_cmd(e, EN_UPDATE);
+    if (e->event_mask & ENM_CHANGE) notify_cmd(e, EN_CHANGE);
+}
+void request_resize(re *e)
+{
+    if (!(e->event_mask & ENM_REQUESTRESIZE)) return;
+    layout(e);
+    REQRESIZE_ rr = {};
+    RECT c; client_rect(e->hwnd, &c);
+    RECT fr = format_rect(e);
+    rr.rc = c;
+    rr.rc.bottom = c.top + e->doc_h + (c.bottom - fr.bottom) + (fr.top - c.top);
+    send_notify(e, &rr.hdr, EN_REQUESTRESIZE);
+}
+/* EN_MSGFILTER: true when the parent swallows the message (it may also change it) */
+bool msg_filter(re *e, UINT *m, WPARAM *wp, LPARAM *lp)
+{
+    bool key = (*m >= 0x100 && *m <= 0x109);
+    bool mouse = (*m >= 0x200 && *m <= 0x20E);
+    if (!((key && (e->event_mask & ENM_KEYEVENTS)) || (mouse && (e->event_mask & ENM_MOUSEEVENTS)))) return false;
+    MSGFILTER_ mf = {};
+    mf.msg = *m; mf.wParam = *wp; mf.lParam = *lp;
+    if (send_notify(e, &mf.hdr, EN_MSGFILTER)) return true;
+    *m = mf.msg; *wp = mf.wParam; *lp = mf.lParam;
+    return false;
+}
+
+/* ------------------------------------------------------------------ editing */
+
+void auto_detect(re *e);
+void set_sel_raw(re *e, int a, int c)
+{
+    int n = len(e);
+    e->anchor = std::max(0, std::min(a, n + 1));
+    e->caret = std::max(0, std::min(c, n + 1));
+    int p = std::min(e->caret, n);
+    /* typed text continues the format before the caret (at a paragraph start: the one after it) */
+    if (p > 0 && e->d.text[(size_t)p - 1] != u'\r') e->ins_cf = e->d.cfs[e->d.cf[(size_t)p - 1]];
+    else e->ins_cf = e->d.char_cf(p);
+    e->ins_cf.effects &= ~(DWORD)CFE_LINK; e->ins_cf.url = 0;
+    if (p < n && (e->d.char_cf(p).effects & CFE_LINK) && p > 0 && (e->d.char_cf(p - 1).effects & CFE_LINK)) { e->ins_cf.effects |= CFE_LINK; e->ins_cf.url = e->d.char_cf(p - 1).url; }
+}
+void sel_changed(re *e, bool scroll)
+{
+    e->typing = false;
+    if (scroll) scroll_to(e, e->caret);
+    caret_update(e);
+    invalidate(e->hwnd);
+    notify_selchange(e);
+}
+void set_sel(re *e, int a, int c, bool scroll = true)
+{
+    int oa = e->anchor, oc = e->caret;
+    set_sel_raw(e, a, c);
+    if (oa != e->anchor || oc != e->caret || scroll) sel_changed(e, scroll);
+}
+void push_undo(re *e, bool typing)
+{
+    if (typing && e->typing && !e->undo.empty()) return;
+    e->typing = typing;
+    if (!e->undo_limit) { e->undo.clear(); return; }
+    e->undo.push_back({ e->d, e->anchor, e->caret });
+    if ((int)e->undo.size() > e->undo_limit) e->undo.erase(e->undo.begin());
+    e->redo.clear();
+}
+/* after an edit: lay out again. Format indices only ever get added, so the font cache stays valid
+ * unless the whole document was replaced (free_fonts first then). */
+void doc_changed(re *e, bool notify = true)
+{
+    if (e->fonts.size() > e->d.cfs.size()) free_fonts(e);
+    relayout(e);
+    invalidate(e->hwnd);
+    if (notify) { notify_changed(e); request_resize(e); }
+}
+/* replace [lo, hi) by `ins` (a document fragment); the final mark (hi = length + 1) stays */
+void replace_range(re *e, int lo, int hi, const doc &ins)
+{
+    doc &d = e->d;
+    int n = d.size();
+    if (hi > n) hi = n;
+    if (lo > hi) lo = hi;
+    std::vector<uint16_t> cmap(ins.cfs.size()), pmap(ins.pfs.size());
+    for (size_t i = 0; i < ins.cfs.size(); i++) cmap[i] = d.cf_index(ins.cfs[i]);
+    for (size_t i = 0; i < ins.pfs.size(); i++) pmap[i] = d.pf_index(ins.pfs[i]);
+    d.text.replace((size_t)lo, (size_t)(hi - lo), ins.text);
+    std::vector<uint16_t> c2, p2;
+    for (size_t i = 0; i < ins.text.size(); i++) { c2.push_back(cmap[ins.cf[i]]); p2.push_back(pmap[ins.pf[i]]); }
+    d.cf.erase(d.cf.begin() + lo, d.cf.begin() + hi); d.cf.insert(d.cf.begin() + lo, c2.begin(), c2.end());
+    d.pf.erase(d.pf.begin() + lo, d.pf.begin() + hi); d.pf.insert(d.pf.begin() + lo, p2.begin(), p2.end());
+    /* inserted paragraph marks without a format of their own take the paragraph's */
+}
+doc plain_doc(const std::u16string &s, const CF &cf, uint16_t pfi_src, const doc &src)
+{
+    doc o;
+    uint16_t c = o.cf_index(cf);
+    uint16_t p = o.pf_index(src.pfs[pfi_src]);
+    for (char16_t ch : s) o.push(ch, c, p);
+    return o;
+}
+/* the paragraph format index in effect at position p */
+uint16_t pf_at(re *e, int p)
+{
+    int ps, pe;
+    e->d.para_of(p, &ps, &pe);
+    return pe < len(e) ? e->d.pf[(size_t)pe] : e->d.end_pf;
+}
+/* insert plain text over the selection; false when the limit leaves no room */
+bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check_limit)
+{
+    s = normalize(s, !multiline(e->hwnd));
+    int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+    if (check_limit && e->limit >= 0) {
+        long room = e->limit - (len(e) - (hi - lo));
+        if (room < 0) room = 0;
+        if ((long)s.size() > room) {
+            s.resize((size_t)room);
+            notify_cmd(e, EN_MAXTEXT);
+            if (s.empty() && lo == hi) return false;
+        }
+    }
+    if (undoable) push_undo(e, typing); else if (!typing) e->typing = false;
+    doc ins = plain_doc(s, e->ins_cf, pf_at(e, lo), e->d);
+    replace_range(e, lo, hi, ins);
+    CF keep = e->ins_cf;
+    int np = lo + (int)s.size();
+    e->anchor = e->caret = np;
+    e->ins_cf = keep;
+    e->modified = true;
+    if (e->auto_url) auto_detect(e);
+    doc_changed(e);
+    if (!typing) e->typing = false;
+    scroll_to(e, e->caret);
+    caret_update(e);
+    notify_selchange(e);
+    return true;
+}
+void delete_sel(re *e, bool undoable)
+{
+    int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+    if (lo == hi) return;
+    if (undoable) push_undo(e, false);
+    replace_range(e, lo, hi, doc());
+    set_sel_raw(e, lo, lo);
+    e->modified = true;
+    if (e->auto_url) auto_detect(e);
+    doc_changed(e);
+    scroll_to(e, e->caret);
+    caret_update(e);
+    notify_selchange(e);
+}
+
+/* EM_AUTOURLDETECT: CFE_LINK on the URL-like words, off elsewhere (links the application set
+ * stay) */
+bool url_neutral(char16_t c) { static const char16_t n[] = u"!\"'(),-.:;<>?[]{}"; for (const char16_t *p = n; *p; p++) if (*p == c) return true; return false; }
+bool url_prefix(const std::u16string &s)
+{
+    static const char16_t *const pre[] = { u"prospero:", u"telnet:", u"gopher:", u"mailto:", u"https:", u"file:", u"news:", u"wais:", u"nntp:", u"http:", u"www.", u"ftp:" };
+    for (const char16_t *p : pre) {
+        size_t k = 0; while (p[k]) k++;
+        if (s.size() >= k && s.compare(0, k, p) == 0) {
+            if (k == 4 && s.size() == 4) return false;   /* "www." alone */
+            return true;
+        }
+    }
+    return false;
+}
+void auto_detect(re *e)
+{
+    doc &d = e->d;
+    int n = d.size();
+    std::vector<bool> link((size_t)n, false);
+    int i = 0;
+    while (i < n) {
+        bool quoted = false;
+        while (i < n && (iswspace(d.text[(size_t)i]) || url_neutral(d.text[(size_t)i]))) { quoted = d.text[(size_t)i] == u'<'; i++; }
+        if (i >= n) break;
+        int s = i, neutral_end = -1, space_end = -1;
+        for (; i < n; i++) {
+            char16_t c = d.text[(size_t)i];
+            if (iswspace(c) || c == 0x0B) {
+                if (quoted && c != u'\r') { if (space_end < 0) space_end = neutral_end >= 0 ? neutral_end : i; }
+                else break;
+            } else if (url_neutral(c)) {
+                if (quoted && c == u'>') { neutral_end = space_end = -1; break; }
+                if (neutral_end < 0) neutral_end = i;
+            } else neutral_end = -1;
+        }
+        int end = space_end >= 0 ? space_end : neutral_end >= 0 ? neutral_end : i;
+        if (url_prefix(d.text.substr((size_t)s, (size_t)(end - s)))) for (int k = s; k < end; k++) link[(size_t)k] = true;
+        i = end;
+    }
+    for (int k = 0; k < n; k++) {
+        CF c = d.cfs[d.cf[(size_t)k]];
+        bool has = (c.effects & CFE_LINK) != 0;
+        if (has && c.url) continue;          /* a HYPERLINK field */
+        if (has == link[(size_t)k]) continue;
+        if (link[(size_t)k]) c.effects |= CFE_LINK; else c.effects &= ~(DWORD)CFE_LINK;
+        d.cf[(size_t)k] = d.cf_index(c);
+    }
+}
+
+/* the whole document from a fragment (WM_SETTEXT, EM_SETTEXTEX without ST_SELECTION, stream-in) */
+void set_document(re *e, doc nd, bool keep_undo)
+{
+    if (keep_undo) push_undo(e, false);
+    else { e->undo.clear(); e->redo.clear(); }
+    e->typing = false;
+    if (!multiline(e->hwnd)) {
+        size_t cut = nd.text.find(u'\r');
+        if (cut != std::u16string::npos) { nd.text.resize(cut); nd.cf.resize(cut); nd.pf.resize(cut); }
+    }
+    e->d = nd;
+    free_fonts(e);
+    if (e->limit >= 0 && len(e) > e->limit) e->limit = len(e);
+    e->anchor = e->caret = 0;
+    set_sel_raw(e, 0, 0);
+    e->yscroll = e->xscroll = 0;
+    if (e->auto_url) auto_detect(e);
+    doc_changed(e);
+    caret_update(e);
+}
+doc text_doc(re *e, const std::u16string &s)
+{
+    doc o;
+    uint16_t c = o.cf_index(e->def_cf);
+    uint16_t p = o.pf_index(e->def_pf);
+    std::u16string t = normalize(s, !multiline(e->hwnd));
+    for (char16_t ch : t) o.push(ch, c, p);
+    o.end_cf = c; o.end_pf = p;
+    return o;
+}
+/* read RTF; selection: into the selection (the final \par kept); the characters inserted, -1 on error */
+int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo)
+{
+    doc nd;
+    if (selection) {
+        int lo = sel_lo(e);
+        CF base = e->ins_cf;
+        PF bpf = e->d.pfs[pf_at(e, lo)];
+        if (!rtf_read(data, n, base, bpf, false, &nd)) return -1;
+        push_undo(e, false);
+        int hi = sel_hi(e);
+        bool repl_final = hi > len(e);
+        replace_range(e, lo, hi, nd);
+        int np = lo + nd.size();
+        (void)repl_final;   /* the stream's last \par stays a paragraph of its own */
+        if (!multiline(e->hwnd)) {
+            size_t cut = e->d.text.find(u'\r');
+            if (cut != std::u16string::npos) { e->d.text.resize(cut); e->d.cf.resize(cut); e->d.pf.resize(cut); }
+            np = std::min(np, len(e));
+        }
+        set_sel_raw(e, np, np);
+        e->modified = true;
+        if (e->auto_url) auto_detect(e);
+        doc_changed(e);
+        scroll_to(e, e->caret);
+        caret_update(e);
+        return nd.size();
+    }
+    if (!rtf_read(data, n, e->def_cf, e->def_pf, true, &nd)) return -1;
+    int count = nd.size();
+    set_document(e, nd, keep_undo);
+    return count;
+}
+
+/* ------------------------------------------------------------------ formats */
+
+bool cf_size_ok(UINT cb) { return cb == sizeof(CHARFORMATA_) || cb == sizeof(CHARFORMATW_) || cb == sizeof(CHARFORMAT2A_) || cb == sizeof(CHARFORMAT2W_); }
+bool cf_is_w(UINT cb) { return cb == sizeof(CHARFORMATW_) || cb == sizeof(CHARFORMAT2W_); }
+bool cf_is_2(UINT cb) { return cb == sizeof(CHARFORMAT2A_) || cb == sizeof(CHARFORMAT2W_); }
+/* the CHARFORMAT2 fields after the face name (offset 90 in the W layout, 58 in the A one) */
+#pragma pack(push, 2)
+struct CF2_TAIL { WORD wWeight; SHORT sSpacing; WORD pad_; COLORREF crBackColor; DWORD lcid, dwReserved; SHORT sStyle; WORD wKerning; BYTE bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor; };
+#pragma pack(pop)
+static_assert(offsetof(CHARFORMAT2W_, crBackColor) - offsetof(CHARFORMAT2W_, wWeight) == offsetof(CF2_TAIL, crBackColor) &&
+              offsetof(CHARFORMAT2A_, crBackColor) - offsetof(CHARFORMAT2A_, wWeight) == offsetof(CF2_TAIL, crBackColor) &&
+              offsetof(CHARFORMAT2W_, bUnderlineType) - offsetof(CHARFORMAT2W_, wWeight) == offsetof(CF2_TAIL, bUnderlineType), "CHARFORMAT2 tail");
+CF2_TAIL *cf_tail(void *p, UINT cb) { return cb == sizeof(CHARFORMAT2W_) ? (CF2_TAIL *)&((CHARFORMAT2W_ *)p)->wWeight : cb == sizeof(CHARFORMAT2A_) ? (CF2_TAIL *)&((CHARFORMAT2A_ *)p)->wWeight : nullptr; }
+
+/* apply the masked fields of a CHARFORMAT(2) to a format */
+void cf_apply(CF &c, const void *p)
+{
+    const CHARFORMAT_HEAD *h = (const CHARFORMAT_HEAD *)p;
+    UINT cb = h->cbSize;
+    DWORD m = h->dwMask;
+    if (!cf_is_2(cb)) m &= CFM_ALL;
+    static const DWORD effect_masks = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_PROTECTED | CFM_LINK | CFM_SMALLCAPS | CFM_ALLCAPS |
+                                      CFM_HIDDEN | CFM_OUTLINE | CFM_SHADOW | CFM_EMBOSS | CFM_IMPRINT | CFM_DISABLED | CFM_REVISED | CFM_SUBSCRIPT;
+    DWORD em = m & effect_masks;
+    c.effects = (c.effects & ~em) | (h->dwEffects & em);
+    if ((m & CFM_SUBSCRIPT) && (h->dwEffects & CFE_SUBSCRIPT) && (h->dwEffects & CFE_SUPERSCRIPT)) c.effects &= ~(DWORD)CFE_SUPERSCRIPT;
+    if (m & CFM_BOLD) c.weight = (h->dwEffects & CFE_BOLD) ? 700 : 400;
+    if (m & CFM_COLOR) { c.effects = (c.effects & ~(DWORD)CFE_AUTOCOLOR) | (h->dwEffects & CFE_AUTOCOLOR); c.color = h->crTextColor; }
+    if (m & CFM_SIZE) { if (h->yHeight > 0) c.height = h->yHeight > 0xFFFFFF ? 0xFFFFFF : h->yHeight; }
+    if (m & CFM_OFFSET) c.offset = h->yOffset;
+    if (m & CFM_CHARSET) c.charset = h->bCharSet;
+    if (m & CFM_FACE) {
+        std::u16string f;
+        if (cf_is_w(cb)) { const WCHAR *w = ((const CHARFORMATW_ *)p)->face; for (int i = 0; i < 32 && w[i]; i++) f.push_back((char16_t)w[i]); }
+        else { const char *a = ((const CHARFORMATA_ *)p)->face; size_t k = strnlen(a, 32); f = cp_decode(0, a, k); }
+        c.face = intern(f);
+        c.pitch = h->bPitchAndFamily;
+    }
+    if ((m & CFM_LINK) && !(h->dwEffects & CFE_LINK)) c.url = 0;
+    if (const CF2_TAIL *t = cf_tail((void *)p, cb)) {
+        if (m & CFM_WEIGHT) { c.weight = t->wWeight; if (t->wWeight >= 550) c.effects |= CFE_BOLD; else c.effects &= ~(DWORD)CFE_BOLD; }
+        if (m & CFM_BACKCOLOR) { c.effects = (c.effects & ~(DWORD)CFE_AUTOBACKCOLOR) | (h->dwEffects & CFE_AUTOBACKCOLOR); c.back = t->crBackColor; }
+        if (m & CFM_LCID) c.lcid = t->lcid;
+        if (m & CFM_UNDERLINETYPE) {
+            c.ultype = t->bUnderlineType;
+            if (t->bUnderlineType == 0) c.effects &= ~(DWORD)CFE_UNDERLINE; else if (!(m & CFM_UNDERLINE)) c.effects |= CFE_UNDERLINE;
+        }
+    }
+}
+/* a format into a CHARFORMAT(2); mask: what to report */
+void cf_fill(const CF &c, void *p, DWORD mask)
+{
+    CHARFORMAT_HEAD *h = (CHARFORMAT_HEAD *)p;
+    UINT cb = h->cbSize;
+    h->dwMask = mask & (cf_is_2(cb) ? CFM_ALL2 : CFM_ALL);
+    h->dwEffects = c.effects & (cf_is_2(cb) ? (DWORD)CFE_MASK2 : (DWORD)(CFM_EFFECTS & ~CFM_COLOR) | CFE_AUTOCOLOR);
+    if (c.weight >= 600 || (c.effects & CFE_BOLD)) h->dwEffects |= CFE_BOLD;
+    h->yHeight = c.height; h->yOffset = c.offset; h->crTextColor = c.color; h->bCharSet = c.charset; h->bPitchAndFamily = c.pitch;
+    std::u16string f = interned(c.face);
+    if (cf_is_w(cb)) { WCHAR *w = ((CHARFORMATW_ *)p)->face; memset(w, 0, 64); for (size_t i = 0; i < 31 && i < f.size(); i++) w[i] = f[i]; }
+    else { char *a = ((CHARFORMATA_ *)p)->face; memset(a, 0, 32); std::string s = cp_encode(0, f); memcpy(a, s.data(), std::min<size_t>(31, s.size())); }
+    if (CF2_TAIL *t = cf_tail(p, cb)) {
+        t->wWeight = (WORD)(c.weight ? c.weight : 400);
+        if ((c.effects & CFE_BOLD) && t->wWeight < 700) t->wWeight = 700;
+        t->sSpacing = 0; t->crBackColor = c.back; t->lcid = c.lcid; t->dwReserved = 0; t->sStyle = -1; t->wKerning = 0;
+        t->bUnderlineType = (c.effects & CFE_UNDERLINE) ? (c.ultype ? c.ultype : 1) : 0;
+        t->bAnimation = 0; t->bRevAuthor = 0; t->bUnderlineColor = 0;
+    }
+}
+/* the mask bits on which two formats differ */
+DWORD cf_diff(const CF &a, const CF &b)
+{
+    DWORD m = 0;
+    DWORD ed = a.effects ^ b.effects;
+    m |= ed & (CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_PROTECTED | CFM_LINK | CFM_SMALLCAPS | CFM_ALLCAPS | CFM_HIDDEN | CFM_OUTLINE |
+               CFM_SHADOW | CFM_EMBOSS | CFM_IMPRINT | CFM_DISABLED | CFM_REVISED);
+    if (ed & (CFE_SUBSCRIPT | CFE_SUPERSCRIPT)) m |= CFM_SUBSCRIPT;
+    if ((ed & CFE_AUTOCOLOR) || (!(a.effects & CFE_AUTOCOLOR) && a.color != b.color)) m |= CFM_COLOR;
+    if ((ed & CFE_AUTOBACKCOLOR) || (!(a.effects & CFE_AUTOBACKCOLOR) && a.back != b.back)) m |= CFM_BACKCOLOR;
+    if (a.height != b.height) m |= CFM_SIZE;
+    if (a.offset != b.offset) m |= CFM_OFFSET;
+    if (a.charset != b.charset) m |= CFM_CHARSET;
+    if (a.face != b.face) m |= CFM_FACE;
+    if (a.weight != b.weight) m |= CFM_WEIGHT;
+    if (a.lcid != b.lcid) m |= CFM_LCID;
+    if (a.ultype != b.ultype) m |= CFM_UNDERLINETYPE;
+    return m;
+}
+LRESULT get_char_format(re *e, WPARAM flags, void *p)
+{
+    if (!p || !cf_size_ok(((CHARFORMAT_HEAD *)p)->cbSize)) return 0;
+    UINT cb = ((CHARFORMAT_HEAD *)p)->cbSize;
+    DWORD full = cf_is_2(cb) ? CFM_ALL2 : CFM_ALL;
+    if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
+    int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+    if (lo == hi) { cf_fill(e->ins_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
+    const CF &first = e->d.char_cf(lo);
+    DWORD mask = full;
+    for (int i = lo + 1; i < hi; i++) if (e->d.cf[(size_t)i] != e->d.cf[(size_t)lo]) mask &= ~cf_diff(first, e->d.char_cf(i));
+    cf_fill(first, p, mask);
+    return ((CHARFORMAT_HEAD *)p)->dwMask;
+}
+bool is_word_char(char16_t c) { return c == u'_' || iswalnum(c); }
+int word_start(re *e, int p) { while (p > 0 && is_word_char(e->d.text[(size_t)p - 1])) p--; return p; }
+int word_end(re *e, int p) { int n = len(e); while (p < n && is_word_char(e->d.text[(size_t)p])) p++; return p; }
+LRESULT set_char_format(re *e, WPARAM flags, const void *p)
+{
+    if (!p || !cf_size_ok(((const CHARFORMAT_HEAD *)p)->cbSize)) return 0;
+    doc &d = e->d;
+    int n = d.size();
+    auto apply_range = [&](int lo, int hi) {
+        for (int i = lo; i < hi && i < n; i++) { CF c = d.cfs[d.cf[(size_t)i]]; cf_apply(c, p); d.cf[(size_t)i] = d.cf_index(c); }
+    };
+    if (flags & SCF_ALL) {
+        apply_range(0, n);
+        CF c = d.cfs[d.end_cf]; cf_apply(c, p); d.end_cf = d.cf_index(c);
+        cf_apply(e->ins_cf, p);
+        if (!n) cf_apply(e->def_cf, p);
+    } else if (flags & SCF_SELECTION) {
+        int lo = sel_lo(e), hi = sel_hi(e);
+        if ((flags & SCF_WORD) && lo == hi) { lo = word_start(e, lo); hi = word_end(e, hi); }
+        if (lo == hi) cf_apply(e->ins_cf, p);
+        else {
+            if (!e->in_notify) push_undo(e, false);
+            apply_range(lo, hi);
+            if (hi > n) { CF c = d.cfs[d.end_cf]; cf_apply(c, p); d.end_cf = d.cf_index(c); }
+            e->modified = true;
+        }
+    } else {
+        /* SCF_DEFAULT: the default format, and the text's if there is none yet */
+        cf_apply(e->def_cf, p);
+        if (!n) { e->ins_cf = e->def_cf; d.end_cf = d.cf_index(e->def_cf); }
+    }
+    doc_changed(e, false);
+    caret_update(e);
+    return 1;
+}
+bool pf_size_ok(UINT cb) { return cb == PARAFORMAT_SIZE || cb == sizeof(PARAFORMAT2_); }
+void pf_apply(PF &f, const PARAFORMAT2_ *p)
+{
+    DWORD m = p->dwMask;
+    if (p->cbSize == PARAFORMAT_SIZE) m &= PFM_ALL;
+    if (m & PFM_STARTINDENT) { int left = f.start + f.offset; f.start = p->dxStartIndent; f.offset = left - f.start; }
+    if (m & PFM_OFFSETINDENT) { int left = f.start + f.offset; f.start += p->dxStartIndent; f.offset = left - f.start; }
+    if (m & PFM_OFFSET) f.offset = p->dxOffset;
+    if (m & PFM_RIGHTINDENT) f.right = p->dxRightIndent;
+    if (m & PFM_ALIGNMENT) f.align = p->wAlignment >= 1 && p->wAlignment <= 4 ? p->wAlignment : (WORD)PFA_LEFT;
+    if (m & PFM_TABSTOPS) { f.ntabs = (int16_t)std::max<int>(0, std::min<int>(32, p->cTabCount)); for (int i = 0; i < f.ntabs; i++) f.tabs[i] = p->rgxTabs[i] & 0xFFFFFF; }
+    if (m & PFM_NUMBERING) f.numbering = p->wNumbering;
+    if (m & PFM_RTLPARA) f.effects = (uint16_t)((f.effects & ~0x1) | (p->wEffects & 0x1));
+    if (p->cbSize == sizeof(PARAFORMAT2_)) {
+        if (m & PFM_SPACEBEFORE) f.before = p->dySpaceBefore;
+        if (m & PFM_SPACEAFTER) f.after = p->dySpaceAfter;
+        if (m & PFM_LINESPACING) { f.rule = p->bLineSpacingRule; f.spacing = p->dyLineSpacing; }
+        if (m & PFM_NUMBERINGSTYLE) f.numstyle = p->wNumberingStyle;
+        if (m & PFM_NUMBERINGSTART) f.numstart = p->wNumberingStart;
+        if (m & PFM_NUMBERINGTAB) f.numtab = p->wNumberingTab;
+        DWORD em = m & PFM_EFFECTS & ~(DWORD)PFM_RTLPARA;
+        f.effects = (uint16_t)((f.effects & ~(em >> 16)) | (p->wEffects & (em >> 16)));
+    }
+}
+void pf_fill(const PF &f, PARAFORMAT2_ *p, DWORD mask)
+{
+    UINT cb = p->cbSize;
+    p->dwMask = mask & (cb == PARAFORMAT_SIZE ? PFM_ALL : PFM_ALL2);
+    p->wNumbering = f.numbering; p->wEffects = f.effects;
+    p->dxStartIndent = f.start; p->dxRightIndent = f.right; p->dxOffset = f.offset;
+    p->wAlignment = f.align; p->cTabCount = f.ntabs;
+    for (int i = 0; i < 32; i++) p->rgxTabs[i] = i < f.ntabs ? f.tabs[i] : 0;
+    if (cb == sizeof(PARAFORMAT2_)) {
+        p->dySpaceBefore = f.before; p->dySpaceAfter = f.after; p->dyLineSpacing = f.spacing; p->sStyle = -1;
+        p->bLineSpacingRule = f.rule; p->bOutlineLevel = 0; p->wShadingWeight = 0; p->wShadingStyle = 0;
+        p->wNumberingStart = f.numstart; p->wNumberingStyle = f.numstyle; p->wNumberingTab = f.numtab;
+        p->wBorderSpace = 0; p->wBorderWidth = 0; p->wBorders = 0;
+    }
+}
+DWORD pf_diff(const PF &a, const PF &b)
+{
+    DWORD m = 0;
+    if (a.start != b.start) m |= PFM_STARTINDENT | PFM_OFFSETINDENT;
+    if (a.offset != b.offset) m |= PFM_OFFSET;
+    if (a.right != b.right) m |= PFM_RIGHTINDENT;
+    if (a.align != b.align) m |= PFM_ALIGNMENT;
+    bool tabs = a.ntabs != b.ntabs;
+    for (int i = 0; !tabs && i < a.ntabs; i++) if (a.tabs[i] != b.tabs[i]) tabs = true;
+    if (tabs) m |= PFM_TABSTOPS;
+    if (a.numbering != b.numbering) m |= PFM_NUMBERING;
+    if ((a.effects ^ b.effects) & 1) m |= PFM_RTLPARA;
+    if (a.before != b.before) m |= PFM_SPACEBEFORE;
+    if (a.after != b.after) m |= PFM_SPACEAFTER;
+    if (a.rule != b.rule || a.spacing != b.spacing) m |= PFM_LINESPACING;
+    if (a.numstyle != b.numstyle) m |= PFM_NUMBERINGSTYLE;
+    if (a.numstart != b.numstart) m |= PFM_NUMBERINGSTART;
+    if (a.numtab != b.numtab) m |= PFM_NUMBERINGTAB;
+    return m;
+}
+/* the paragraph marks (indices, len() for the final paragraph) the selection touches */
+std::vector<int> sel_paras(re *e)
+{
+    std::vector<int> v;
+    int n = len(e), lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
+    bool final_mark = sel_hi(e) > n;
+    int ps, pe;
+    e->d.para_of(lo, &ps, &pe);
+    v.push_back(pe);
+    while (pe < n && (pe + 1 < hi || (final_mark && pe + 1 <= n))) {
+        e->d.para_of(pe + 1, &ps, &pe);
+        v.push_back(pe);
+    }
+    return v;
+}
+LRESULT get_para_format(re *e, PARAFORMAT2_ *p)
+{
+    if (!p || !pf_size_ok(p->cbSize)) return 0;
+    DWORD full = p->cbSize == PARAFORMAT_SIZE ? PFM_ALL : PFM_ALL2;
+    std::vector<int> ps = sel_paras(e);
+    const PF &first = e->d.para_pf(ps[0]);
+    DWORD mask = full;
+    for (size_t i = 1; i < ps.size(); i++) mask &= ~pf_diff(first, e->d.para_pf(ps[i]));
+    pf_fill(first, p, mask);
+    return p->dwMask;
+}
+LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
+{
+    if (!p || !pf_size_ok(p->cbSize)) return 0;
+    doc &d = e->d;
+    for (int pe : sel_paras(e)) {
+        PF f = d.para_pf(pe);
+        pf_apply(f, p);
+        uint16_t i = d.pf_index(f);
+        if (pe < d.size()) d.pf[(size_t)pe] = i; else d.end_pf = i;
+    }
+    e->modified = true;
+    doc_changed(e, false);
+    caret_update(e);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ text in/out messages */
+
+LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
+{
+    if (!gt || !buf || !gt->cb) return 0;
+    if (gt->defchar && gt->codepage == 1200) return 0;
+    bool use_crlf = (gt->flags & GT_USECRLF) != 0;
+    std::u16string s = (gt->flags & GT_SELECTION) ? range_text(e, sel_lo(e), sel_hi(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0)
+                                                 : range_text(e, 0, len(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0);
+    if (gt->codepage == 1200) {
+        long n = (long)(gt->cb / 2);
+        if (n <= 0) return 0;
+        long k = std::min((long)s.size(), n - 1);
+        if (k > 0 && k < (long)s.size() && s[(size_t)k - 1] == u'\r' && s[(size_t)k] == u'\n') k--;
+        memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
+        return k;
+    }
+    std::string a = cp_encode(gt->codepage, s);
+    long k = std::min((long)a.size(), (long)gt->cb - 1);
+    if (k > 0 && k < (long)a.size() && a[(size_t)k - 1] == '\r' && a[(size_t)k] == '\n') k--;
+    memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
+    if (gt->useddef) *gt->useddef = FALSE;
+    return k;
+}
+LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
+{
+    if (!gl) return E_INVALIDARG_;
+    if ((gl->flags & GTL_NUMCHARS) && (gl->flags & GTL_NUMBYTES)) return E_INVALIDARG_;
+    std::u16string s = range_text(e, 0, len(e), (gl->flags & GTL_USECRLF) != 0, false);
+    if (gl->flags & GTL_NUMBYTES) {
+        if (gl->codepage == 1200) return (LRESULT)s.size() * 2;
+        return (LRESULT)cp_encode(gl->codepage, s).size();
+    }
+    return (LRESULT)s.size();
+}
+LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
+{
+    if (!st) return 0;
+    bool sel = (st->flags & ST_SELECTION) != 0, keep = (st->flags & ST_KEEPUNDO) != 0;
+    if (text && is_rtf((const char *)text, strlen((const char *)text) < 6 ? strlen((const char *)text) : 6)) {
+        int r = load_rtf(e, (const char *)text, strlen((const char *)text), sel, keep);
+        if (r < 0) return 0;
+        if (!sel) e->modified = keep;
+        return sel ? r : 1;
+    }
+    std::u16string s;
+    if (text) {
+        if (st->codepage == 1200) s = (const char16_t *)text;
+        else {
+            const char *a = (const char *)text;
+            size_t n = strlen(a);
+            if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; s = cp_decode(65001, a, n); }
+            else s = cp_decode(st->codepage, a, n);
+        }
+    }
+    if (sel) {
+        int lo = sel_lo(e);
+        if (s.empty() && lo == sel_hi(e)) return 0;
+        insert_text(e, s, true, false, false);
+        return (LRESULT)(e->caret - lo);
+    }
+    set_document(e, text_doc(e, s), keep);
+    e->modified = keep;
+    return 1;
+}
+
+struct stream_buf { std::string data; };
+/* read the whole stream; false when the callback failed before giving anything */
+void stream_read(EDITSTREAM_ *es, std::string *out)
+{
+    std::vector<BYTE> chunk(4096);
+    for (;;) {
+        LONG got = 0;
+        DWORD r = es->callback(es->cookie, chunk.data(), (LONG)chunk.size(), &got);
+        if (r) { es->error = r; break; }
+        if (got <= 0) break;
+        out->append((const char *)chunk.data(), (size_t)std::min<LONG>(got, (LONG)chunk.size()));
+    }
+}
+LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
+{
+    if (!es || !es->callback) return 0;
+    es->error = 0;
+    std::string data;
+    stream_read(es, &data);
+    bool sel = (fmt & SFF_SELECTION) != 0;
+    int kind = (int)(fmt & 0xF);
+    if (kind == SF_RTF || kind == SF_RTFNOOBJS) {
+        if (!is_rtf(data.data(), data.size())) {
+            /* not RTF: an error, the text is gone (the selection, or everything) */
+            es->error = (DWORD)-16;
+            if (sel) delete_sel(e, true);
+            else set_document(e, text_doc(e, u""), false);
+            return 0;
+        }
+        int r = load_rtf(e, data.data(), data.size(), sel, false);
+        return r < 0 ? 0 : r;
+    }
+    std::u16string s;
+    if (fmt & SF_UNICODE) s.assign((const char16_t *)data.data(), data.size() / 2);
+    else {
+        const char *a = data.data();
+        size_t n = data.size();
+        unsigned cp = (fmt & SF_USECODEPAGE) ? (unsigned)(fmt >> 16) : 0;
+        if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; cp = 65001; }
+        s = cp_decode(cp, a, n);
+    }
+    for (auto &c : s) if (!c) c = u' ';
+    if (sel) insert_text(e, s, true, false, false);
+    else set_document(e, text_doc(e, s), false);
+    return (LRESULT)data.size();
+}
+LRESULT stream_out(re *e, WPARAM fmt, EDITSTREAM_ *es)
+{
+    if (!es || !es->callback) return 0;
+    es->error = 0;
+    bool sel = (fmt & SFF_SELECTION) != 0;
+    int lo = sel ? sel_lo(e) : 0, hi = sel ? sel_hi(e) : len(e) + 1;
+    int kind = (int)(fmt & 0xF);
+    std::string out;
+    if (kind == SF_RTF || kind == SF_RTFNOOBJS) out = rtf_write(e->d, lo, hi);
+    else {
+        std::u16string s = range_text(e, lo, sel ? hi : len(e), true, sel);
+        if (fmt & SF_UNICODE) out.assign((const char *)s.data(), s.size() * 2);
+        else out = cp_encode((fmt & SF_USECODEPAGE) ? (unsigned)(fmt >> 16) : 0, s);
+    }
+    LRESULT written = 0;
+    size_t pos = 0;
+    while (pos < out.size()) {
+        LONG chunk = (LONG)std::min<size_t>(4096, out.size() - pos), done = chunk;
+        DWORD r = es->callback(es->cookie, (BYTE *)&out[pos], chunk, &done);
+        if (r) { es->error = r; break; }
+        if (done < chunk) { if (done <= 0) es->error = (DWORD)-1; break; }   /* a short write ends the stream */
+        written += done;
+        pos += (size_t)done;
+    }
+    return written;
+}
+
+/* ------------------------------------------------------------------ selection rules */
+
+/* EM_SETSEL/EM_EXSETSEL: the selection end after Windows' rules (see Wine's tests) */
+int set_selection(re *e, int from, int to)
+{
+    int n = len(e);
+    if (from < 0) from = -1;
+    if (to < 0) to = -1;
+    if (from == 0 && to == -1) { set_sel(e, 0, n + 1); return n + 1; }
+    if (from == to && (to < 0 || to > n)) { set_sel(e, n, n); return n; }
+    if (from < 0) {
+        int lo = sel_lo(e), hi = sel_hi(e);
+        if (lo != hi) { if (hi > n) hi--; set_sel(e, hi, hi); }
+        return hi;
+    }
+    if (to < 0) to = n + 1;
+    if (from > to) std::swap(from, to);
+    if (from > n) { set_sel(e, n, n); return n; }
+    if (to > n) to = n + 1;
+    set_sel(e, from, to);
+    return to;
+}
+
+/* ------------------------------------------------------------------ clipboard */
+
+UINT rtf_format()
+{
+    static UINT f;
+    if (!f) { UI("user32", RegisterClipboardFormatW, UINT (WINAPI *)(const WCHAR *)); f = RegisterClipboardFormatW_((const WCHAR *)u"Rich Text Format"); }
+    return f;
+}
+void copy_sel(re *e)
+{
+    int lo = sel_lo(e), hi = sel_hi(e);
+    if (lo == hi) return;
+    UI("user32", OpenClipboard, BOOL (WINAPI *)(HWND));
+    UI("user32", EmptyClipboard, BOOL (WINAPI *)(void));
+    UI("user32", SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
+    UI("user32", CloseClipboard, BOOL (WINAPI *)(void));
+    UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+    UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
+    UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+    if (!OpenClipboard_(e->hwnd)) return;
+    EmptyClipboard_();
+    std::u16string s = range_text(e, lo, hi, true, true);
+    HANDLE g = GlobalAlloc_(2, (s.size() + 1) * 2);
+    if (g) { memcpy(GlobalLock_(g), s.c_str(), (s.size() + 1) * 2); GlobalUnlock_(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
+    std::string r = rtf_write(e->d, lo, hi);
+    HANDLE g2 = GlobalAlloc_(2, r.size() + 1);
+    if (g2) { memcpy(GlobalLock_(g2), r.c_str(), r.size() + 1); GlobalUnlock_(g2); SetClipboardData_(rtf_format(), g2); }
+    CloseClipboard_();
+}
+bool can_paste()
+{
+    UI("user32", IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
+    return IsClipboardFormatAvailable_(13) || IsClipboardFormatAvailable_(1) || IsClipboardFormatAvailable_(rtf_format());
+}
+void paste(re *e, UINT format)
+{
+    if (readonly(e->hwnd)) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
+    UI("user32", OpenClipboard, BOOL (WINAPI *)(HWND));
+    UI("user32", GetClipboardData, HANDLE (WINAPI *)(UINT));
+    UI("user32", CloseClipboard, BOOL (WINAPI *)(void));
+    UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
+    UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+    UI("kernel32", GlobalSize, SIZE_T (WINAPI *)(HANDLE));
+    if (!OpenClipboard_(e->hwnd)) return;
+    std::string rtf;
+    std::u16string text;
+    bool have_text = false;
+    if ((!format || format == rtf_format()) && (e->text_mode & TM_RICHTEXT)) {
+        if (HANDLE g = GetClipboardData_(rtf_format())) if (const char *p = (const char *)GlobalLock_(g)) { rtf.assign(p, strnlen(p, GlobalSize_(g))); GlobalUnlock_(g); }
+    }
+    if (rtf.empty()) {
+        if (HANDLE g = GetClipboardData_(13)) if (const char16_t *p = (const char16_t *)GlobalLock_(g)) { text = p; have_text = true; GlobalUnlock_(g); }
+    }
+    CloseClipboard_();
+    if (!rtf.empty() && is_rtf(rtf.data(), rtf.size())) { load_rtf(e, rtf.data(), rtf.size(), true, true); e->modified = true; return; }
+    if (have_text) insert_text(e, text, true, false, true);
+}
+
+/* ------------------------------------------------------------------ undo */
+
+bool do_undo(re *e, bool redo)
+{
+    auto &from = redo ? e->redo : e->undo;
+    auto &to = redo ? e->undo : e->redo;
+    if (from.empty()) return false;
+    to.push_back({ e->d, e->anchor, e->caret });
+    snapshot s = from.back();
+    from.pop_back();
+    e->d = s.d;
+    free_fonts(e);
+    e->typing = false;
+    set_sel_raw(e, s.anchor, s.caret);
+    e->modified = true;
+    doc_changed(e);
+    scroll_to(e, e->caret);
+    caret_update(e);
+    notify_selchange(e);
+    return true;
+}
+
+/* ------------------------------------------------------------------ keyboard and mouse */
+
+void beep() { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); }
+int word_left(re *e, int p)
+{
+    while (p > 0 && !is_word_char(e->d.text[(size_t)p - 1])) p--;
+    while (p > 0 && is_word_char(e->d.text[(size_t)p - 1])) p--;
+    return p;
+}
+int word_right(re *e, int p)
+{
+    int n = len(e);
+    while (p < n && is_word_char(e->d.text[(size_t)p])) p++;
+    while (p < n && !is_word_char(e->d.text[(size_t)p]) && e->d.text[(size_t)p] != u'\r') p++;
+    return p;
+}
+void on_key_down(re *e, WPARAM vk)
+{
+    HWND h = e->hwnd;
+    bool shift = key_down(0x10), ctrl = key_down(0x11);
+    int n = len(e), c = std::min(e->caret, n);
+    layout(e);
+    int goal = e->goal_x;
+    e->goal_x = -1;
+    switch (vk) {
+    case 0x25:   /* VK_LEFT */
+        if (!shift && sel_lo(e) != sel_hi(e) && !ctrl) c = sel_lo(e);
+        else c = ctrl ? word_left(e, c) : c > 0 ? c - 1 : 0;
+        break;
+    case 0x27:   /* VK_RIGHT */
+        if (!shift && sel_lo(e) != sel_hi(e) && !ctrl) c = std::min(sel_hi(e), n);
+        else c = ctrl ? word_right(e, c) : c < n ? c + 1 : (shift ? n + 1 : n);
+        if (c > n && !shift) c = n;
+        break;
+    case 0x24: {   /* VK_HOME */
+        if (ctrl) c = 0;
+        else c = e->lines[(size_t)line_of(e, c)].start;
+        break;
+    }
+    case 0x23: {   /* VK_END */
+        if (ctrl) c = n;
+        else {
+            const line &L = e->lines[(size_t)line_of(e, c)];
+            c = L.end;
+            if (c > L.start && c - 1 < n && (e->d.text[(size_t)c - 1] == u'\r' || e->d.text[(size_t)c - 1] == 0x0B)) c--;
+            else if (c < n && c > L.start) { /* wrapped line */ }
+            if (c > n) c = n;
+        }
+        break;
+    }
+    case 0x26: case 0x28: case 0x21: case 0x22: {   /* VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT */
+        if (ctrl && (vk == 0x26 || vk == 0x28)) {
+            int ps, pe;
+            if (vk == 0x26) { e->d.para_of(c, &ps, &pe); c = c > ps ? ps : (ps > 0 ? (e->d.para_of(ps - 1, &ps, &pe), ps) : 0); }
+            else { e->d.para_of(c, &ps, &pe); c = pe < n ? pe + 1 : n; }
+            break;
+        }
+        int l = line_of(e, c);
+        POINT p = pos_of(e, c);
+        int x = goal >= 0 ? goal : p.x;
+        RECT fr = format_rect(e);
+        int nl = l;
+        if (vk == 0x26) nl = l - 1;
+        else if (vk == 0x28) nl = l + 1;
+        else {
+            int page = std::max(1, fr.bottom - fr.top);
+            int target = e->lines[(size_t)l].y + (vk == 0x21 ? -page : page);
+            nl = l;
+            if (vk == 0x21) while (nl > 0 && e->lines[(size_t)nl].y > target) nl--;
+            else while (nl + 1 < (int)e->lines.size() && e->lines[(size_t)nl].y < target) nl++;
+            set_yscroll(e, e->yscroll + (vk == 0x21 ? -page : page), true);
+        }
+        if (nl < 0) { c = 0; break; }
+        if (nl >= (int)e->lines.size()) { c = n; break; }
+        POINT q = { x, fr.top + e->lines[(size_t)nl].y - e->yscroll + 1 };
+        c = char_from(e, q);
+        e->goal_x = x;
+        break;
+    }
+    case 0x2E:   /* VK_DELETE */
+        if (readonly(h)) { beep(); return; }
+        if (shift) { copy_sel(e); delete_sel(e, true); return; }
+        if (sel_lo(e) == sel_hi(e)) { if (c >= n) return; e->anchor = ctrl ? word_right(e, c) : c + 1; }
+        delete_sel(e, true);
+        return;
+    case 0x08:   /* VK_BACK */
+        if (readonly(h)) { beep(); return; }
+        if (sel_lo(e) == sel_hi(e)) { if (!c) return; e->anchor = ctrl ? word_left(e, c) : c - 1; }
+        delete_sel(e, true);
+        return;
+    case 0x2D:   /* VK_INSERT */
+        if (ctrl) copy_sel(e);
+        else if (shift) paste(e, 0);
+        return;
+    case 'A': if (ctrl) { set_sel(e, 0, n + 1); } return;
+    case 'C': if (ctrl) copy_sel(e); return;
+    case 'X': if (ctrl) { if (readonly(h)) { beep(); return; } copy_sel(e); delete_sel(e, true); } return;
+    case 'V': if (ctrl) paste(e, 0); return;
+    case 'Z': if (ctrl) { if (!readonly(h)) do_undo(e, false); } return;
+    case 'Y': if (ctrl) { if (!readonly(h)) do_undo(e, true); } return;
+    case 0x09:   /* VK_TAB */
+        if (e->dialog_mode && !ctrl) { HWND p = parent_of(h); if (p) post(p, 0x0028 /* WM_NEXTDLGCTL */, shift, 0); }
+        return;
+    case 0x1B:   /* VK_ESCAPE */
+        if (e->dialog_mode) { HWND p = parent_of(h); if (p) post(p, 0x0010 /* WM_CLOSE */, 0, 0); }
+        return;
+    default: return;
+    }
+    int a = shift ? e->anchor : c;
+    set_sel(e, a, c);
+}
+void key_char(re *e, WPARAM ch)
+{
+    HWND h = e->hwnd;
+    if (ch < 0x20 && ch != u'\t' && ch != u'\r' && ch != u'\n') return;
+    if (readonly(h)) { beep(); return; }
+    if (ch == u'\r' || ch == u'\n') {
+        if (!multiline(h)) return;
+        if (e->dialog_mode && !(style_of(h) & ES_WANTRETURN) && !key_down(0x11)) {
+            HWND p = parent_of(h);
+            if (p) {
+                LRESULT id = send(p, 0x0400 /* DM_GETDEFID */, 0, 0);
+                if (UI_HIWORD(id) == 0x534B /* DC_HASDEFID */) post(p, 0x0111, UI_MAKELONG(UI_LOWORD(id), 0), 0);
+            }
+            return;
+        }
+        insert_text(e, key_down(0x10) ? std::u16string(1, (char16_t)0x0B) : u"\r", true, true, true);
+        if (key_down(0x10)) {}
+        return;
+    }
+    if (ch == u'\t' && e->dialog_mode && !key_down(0x11)) return;
+    if (!insert_text(e, std::u16string(1, (char16_t)ch), true, true, true)) beep();
+}
+/* the link range at a client point, or false */
+bool link_at(re *e, POINT pt, CHARRANGE_ *r)
+{
+    int c = char_under(e, pt);
+    int n = len(e);
+    if (c < 0 || c >= n) return false;
+    const CF &cf = e->d.char_cf(c);
+    if (!(cf.effects & CFE_LINK)) return false;
+    int lo = c, hi = c + 1;
+    while (lo > 0 && (e->d.char_cf(lo - 1).effects & CFE_LINK) && e->d.char_cf(lo - 1).url == cf.url && e->d.text[(size_t)lo - 1] != u'\r') lo--;
+    while (hi < n && (e->d.char_cf(hi).effects & CFE_LINK) && e->d.char_cf(hi).url == cf.url && e->d.text[(size_t)hi] != u'\r') hi++;
+    r->cpMin = lo; r->cpMax = hi;
+    return true;
+}
+/* EN_LINK for a mouse message over a link; true when the parent handled it */
+bool link_notify(re *e, UINT m, WPARAM wp, LPARAM lp, POINT pt)
+{
+    if (!(e->event_mask & ENM_LINK)) return false;
+    CHARRANGE_ r;
+    if (!link_at(e, pt, &r)) return false;
+    ENLINK_ el = {};
+    el.msg = m; el.wParam = wp; el.lParam = lp; el.chrg = r;
+    return send_notify(e, &el.hdr, EN_LINK) != 0;
+}
+void mouse_down(re *e, POINT pt, bool dbl)
+{
+    HWND h = e->hwnd;
+    if (get_focus() != h) set_focus(h);
+    int c = char_from(e, pt);
+    e->goal_x = -1;
+    if (dbl) {
+        int s = word_start(e, c), t = word_end(e, c);
+        if (s == t && c < len(e)) t = c + 1;
+        e->drag_words = true; e->drag_anchor = s; e->drag_anchor_end = t;
+        set_sel(e, s, t);
+    } else if (key_down(0x10)) {
+        set_sel(e, e->anchor, c);
+        e->drag_words = false;
+    } else {
+        e->drag_words = false; e->drag_anchor = c;
+        set_sel(e, c, c);
+    }
+    e->dragging = true;
+    set_capture(h);
+}
+void mouse_move(re *e, POINT pt)
+{
+    if (!e->dragging) return;
+    RECT fr = format_rect(e);
+    if (multiline(e->hwnd) && pt.y < fr.top) set_yscroll(e, e->yscroll - 8, true);
+    else if (multiline(e->hwnd) && pt.y >= fr.bottom) set_yscroll(e, e->yscroll + 8, true);
+    int c = char_from(e, pt);
+    if (e->drag_words) {
+        if (c < e->drag_anchor) set_sel(e, e->drag_anchor_end, word_start(e, c));
+        else set_sel(e, e->drag_anchor, word_end(e, c));
+    } else set_sel(e, e->anchor, c);
+}
+
+/* ------------------------------------------------------------------ lines */
+
+int line_index(re *e, int l)
+{
+    layout(e);
+    if (l == -1) l = line_of(e, std::min(e->caret, len(e)));
+    if (l < 0 || l >= (int)e->lines.size()) return -1;
+    return e->lines[(size_t)l].start;
+}
+int line_length(re *e, int p)
+{
+    layout(e);
+    int n = len(e);
+    auto chars = [&](int l) {
+        const line &L = e->lines[(size_t)l];
+        int end = L.end;
+        if (end > L.start && end - 1 < n && (e->d.text[(size_t)end - 1] == u'\r' || e->d.text[(size_t)end - 1] == 0x0B)) end--;
+        return std::make_pair(L.start, std::min(end, n));
+    };
+    if (p == -1) {
+        int lo = sel_lo(e), hi = std::min(sel_hi(e), n);
+        int l0 = line_of(e, lo), l1 = line_of(e, hi);
+        auto a = chars(l0), b = chars(l1);
+        if (l0 == l1) return (a.second - a.first) - (std::min(hi, a.second) - std::max(lo, a.first));
+        return (lo - a.first) + (b.second - std::min(hi, b.second));
+    }
+    if (p < 0 || p > n) return 0;
+    auto a = chars(line_of(e, p));
+    return a.second - a.first;
+}
+
+/* ------------------------------------------------------------------ window procedure */
+
+void apply_font(re *e, HANDLE font)
+{
+    UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *));
+    UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
+    LOGFONTW_ lf = {};
+    if (!font || !GetObjectW_(font, sizeof lf, &lf)) font = default_font(), GetObjectW_(font, sizeof lf, &lf);
+    int h_twips;
+    if (lf.lfHeight < 0) h_twips = muldiv(-lf.lfHeight, 1440, e->dpi);
+    else {
+        window_dc wdc(e->hwnd, false);
+        gdi g(wdc.dc);
+        HANDLE old = g.select(font);
+        TEXTMETRICW_ tm = {};
+        GetTextMetricsW_(wdc.dc, &tm);
+        g.select(old);
+        h_twips = muldiv(tm.tmHeight - tm.tmInternalLeading > 0 ? tm.tmHeight - tm.tmInternalLeading : 12, 1440, e->dpi);
+    }
+    CHARFORMAT2W_ cf = {};
+    cf.cbSize = sizeof cf;
+    cf.dwMask = CFM_FACE | CFM_SIZE | CFM_CHARSET | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_WEIGHT;
+    cf.dwEffects = (lf.lfWeight >= 600 ? (DWORD)CFE_BOLD : 0u) | (lf.lfItalic ? (DWORD)CFE_ITALIC : 0u) | (lf.lfUnderline ? (DWORD)CFE_UNDERLINE : 0u) | (lf.lfStrikeOut ? (DWORD)CFE_STRIKEOUT : 0u);
+    cf.yHeight = h_twips;
+    cf.bCharSet = lf.lfCharSet;
+    cf.bPitchAndFamily = lf.lfPitchAndFamily;
+    memcpy(cf.face, lf.lfFaceName, sizeof cf.face);
+    cf.wWeight = (WORD)(lf.lfWeight ? lf.lfWeight : 400);
+    cf_apply(e->def_cf, &cf);
+    doc &d = e->d;
+    for (size_t i = 0; i < d.cf.size(); i++) { CF c = d.cfs[d.cf[i]]; cf_apply(c, &cf); d.cf[i] = d.cf_index(c); }
+    CF c = d.cfs[d.end_cf]; cf_apply(c, &cf); d.end_cf = d.cf_index(c);
+    cf_apply(e->ins_cf, &cf);
+}
+
+void init(re *e, HWND h, int version)
+{
+    e->hwnd = h;
+    e->version = version;
+    DWORD st = style_of(h);
+    e->want_vscroll = (st & WS_VSCROLL) != 0;
+    e->want_hscroll = (st & WS_HSCROLL) != 0;
+    window_dc wdc(h, false);
+    UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
+    if (wdc.dc) { int dpi = GetDeviceCaps_(wdc.dc, 90); if (dpi > 0) e->dpi = dpi; }
+    e->def_cf = CF();
+    e->def_cf.face = intern(u"MS Shell Dlg");
+    e->def_cf.height = 200;
+    apply_font(e, nullptr);
+    e->def_cf.height = 200;   /* 10 points, as Windows' system font default */
+    e->d = doc();
+    e->d.cfs[0] = e->def_cf;
+    e->ins_cf = e->def_cf;
+    e->def_pf = PF();
+    /* RichEdit 1.0 (riched32) wraps unless ES_AUTOHSCROLL; it is single-line only with ES_SINGLELINE? no: always multi-line capable */
+}
+
+LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
+{
+    re *e = get(h);
+    if (!e && m != 0x0081 /* WM_NCCREATE */) return defproc(h, m, wp, lp);
+    switch (m) {
+    case 0x0081: {   /* WM_NCCREATE */
+        LRESULT r = defproc(h, m, wp, lp);
+        if (!r) return r;
+        e = ctl_attach<re>(h);
+        if (!e) return FALSE;
+        init(e, h, version);
+        return r;
+    }
+    case 0x0001: {   /* WM_CREATE: the window name is the initial text */
+        tt_window *w = tt_window_get(h);
+        if (w && w->title && w->title[0]) {
+            std::u16string t((const char16_t *)w->title);
+            set_document(e, text_doc(e, t), false);
+        }
+        relayout(e);
+        return 0;
+    }
+    case 0x0082: free_fonts(e); ctl_detach<re>(h); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
+    case 0x0014: return 1;   /* WM_ERASEBKGND */
+    case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(e, dc); }); return 0;
+    case 0x0005: relayout(e); invalidate(h); return 0;   /* WM_SIZE */
+    case 0x007D: { LRESULT r = defproc(h, m, wp, lp); if (wp == (WPARAM)-16) relayout(e); invalidate(h); return r; }   /* WM_STYLECHANGED */
+    case 0x000A: invalidate(h); return 0;   /* WM_ENABLE */
+    case 0x0030: e->font = (HANDLE)wp; apply_font(e, (HANDLE)wp); doc_changed(e, false); caret_update(e); if (lp) invalidate(h); return 0;   /* WM_SETFONT */
+    case 0x0031: return (LRESULT)e->font;   /* WM_GETFONT */
+    case 0x000C: {   /* WM_SETTEXT */
+        const char *a = (const char *)lp;
+        if (a && is_rtf(a, strnlen(a, 6))) { load_rtf(e, a, strlen(a), false, false); }
+        else set_document(e, text_doc(e, from_param(e, (const void *)lp)), false);
+        e->modified = false;
+        return 1;
+    }
+    case 0x000D: {   /* WM_GETTEXT */
+        std::u16string s = range_text(e, 0, len(e), true, false);
+        return copy_out(e, s, (void *)lp, (long)wp, !unicode_window(h));
+    }
+    case 0x000E: {   /* WM_GETTEXTLENGTH */
+        std::u16string s = range_text(e, 0, len(e), true, false);
+        return unicode_window(h) ? (LRESULT)s.size() : (LRESULT)cp_encode(0, s).size();
+    }
+    case 0x0087: {   /* WM_GETDLGCODE */
+        LRESULT code = 0x80 | 0x2 | 0x1;   /* DLGC_WANTCHARS | DLGC_WANTTAB | DLGC_WANTARROWS */
+        if (lp) e->dialog_mode = true;
+        if (multiline(h)) code |= 0x4;   /* DLGC_WANTMESSAGE */
+        if (!(style_of(h) & ES_SAVESEL)) code |= 0x8;   /* DLGC_HASSETSEL */
+        return code;
+    }
+    case 0x0007:   /* WM_SETFOCUS */
+        e->focused = true;
+        {
+            UI("user32", CreateCaret, BOOL (WINAPI *)(HWND, HANDLE, int, int));
+            UI("user32", ShowCaret, BOOL (WINAPI *)(HWND));
+            layout(e);
+            CreateCaret_(h, nullptr, 1, e->lines[(size_t)line_of(e, std::min(e->caret, len(e)))].h);
+            caret_update(e);
+            ShowCaret_(h);
+        }
+        invalidate(h);
+        notify_cmd(e, EN_SETFOCUS);
+        return 0;
+    case 0x0008: {   /* WM_KILLFOCUS */
+        e->focused = false;
+        UI("user32", DestroyCaret, BOOL (WINAPI *)(void));
+        DestroyCaret_();
+        if (style_of(h) & ES_SAVESEL) {}
+        invalidate(h);
+        notify_cmd(e, EN_KILLFOCUS);
+        return 0;
+    }
+    case 0x0100: case 0x0104: {   /* WM_KEYDOWN, WM_SYSKEYDOWN */
+        if (msg_filter(e, &m, &wp, &lp)) return 0;
+        if (m == 0x0104) return defproc(h, m, wp, lp);
+        on_key_down(e, wp);
+        return 0;
+    }
+    case 0x0101: case 0x0105:   /* WM_KEYUP */
+        if (msg_filter(e, &m, &wp, &lp)) return 0;
+        return defproc(h, m, wp, lp);
+    case 0x0102: {   /* WM_CHAR */
+        if (msg_filter(e, &m, &wp, &lp)) return 0;
+        if (!unicode_window(h) && wp >= 0x80 && wp < 0x100) { char b = (char)wp; std::u16string u = cp_decode(1252, &b, 1); wp = u.empty() ? wp : u[0]; }
+        key_char(e, wp);
+        return 0;
+    }
+    case 0x0201: case 0x0203: case 0x0202: case 0x0200: case 0x0204: case 0x0205: case 0x0206: case 0x020A: {
+        if (msg_filter(e, &m, &wp, &lp)) return 0;
+        POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+        if (m != 0x020A && link_notify(e, m, wp, lp, pt)) return 0;
+        switch (m) {
+        case 0x0201: mouse_down(e, pt, false); return 0;
+        case 0x0203: mouse_down(e, pt, true); return 0;
+        case 0x0202: if (e->dragging) { e->dragging = false; if (get_capture() == h) release_capture(); } return 0;
+        case 0x0200: mouse_move(e, pt); return 0;
+        case 0x020A: {   /* WM_MOUSEWHEEL */
+            if (!multiline(h)) return 0;
+            short delta = (short)UI_HIWORD(wp);
+            layout(e);
+            int lh = e->lines.empty() ? 16 : e->lines[0].h;
+            set_yscroll(e, e->yscroll - delta * 3 * lh / 120, true);
+            caret_update(e);
+            return 0;
+        }
+        }
+        return defproc(h, m, wp, lp);
+    }
+    case 0x0020: {   /* WM_SETCURSOR: EN_LINK whatever the hit-test code; the cursor in the client area */
+        if ((HWND)wp != h) return defproc(h, m, wp, lp);
+        UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
+        UI("user32", SetCursor, HANDLE (WINAPI *)(HANDLE));
+        UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
+        POINT pt; GetCursorPos_(&pt); screen_to_client(h, &pt);
+        CHARRANGE_ r;
+        if (link_at(e, pt, &r)) {
+            if (e->event_mask & ENM_LINK) {
+                ENLINK_ el = {};
+                el.msg = m; el.wParam = wp; el.lParam = lp; el.chrg = r;
+                if (send_notify(e, &el.hdr, EN_LINK)) return TRUE;
+            }
+            if (UI_LOWORD(lp) != 1 /* HTCLIENT */) return defproc(h, m, wp, lp);
+            SetCursor_(LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32649 /* IDC_HAND */));
+            return TRUE;
+        }
+        if (UI_LOWORD(lp) != 1 /* HTCLIENT */) return defproc(h, m, wp, lp);
+        int c = char_under(e, pt);
+        bool over_sel = c >= 0 && sel_lo(e) != sel_hi(e) && c >= sel_lo(e) && c < sel_hi(e);
+        SetCursor_(LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)(over_sel ? 32512 /* IDC_ARROW */ : 32513 /* IDC_IBEAM */)));
+        return TRUE;
+    }
+    case 0x0115: case 0x0114: {   /* WM_VSCROLL, WM_HSCROLL */
+        bool v = m == 0x0115;
+        layout(e);
+        RECT fr = format_rect(e);
+        int page = v ? fr.bottom - fr.top : fr.right - fr.left;
+        int lh = e->lines.empty() ? 16 : e->lines[(size_t)first_visible(e)].h;
+        int cur = v ? e->yscroll : e->xscroll, nw = cur;
+        switch (UI_LOWORD(wp)) {
+        case SB_LINEUP: nw = v ? (first_visible(e) > 0 && e->lines[(size_t)first_visible(e)].y == cur ? e->lines[(size_t)first_visible(e) - 1].y : e->lines[(size_t)first_visible(e)].y) : cur - 8; break;
+        case SB_LINEDOWN: nw = v ? cur + lh : cur + 8; break;
+        case SB_PAGEUP: nw = cur - page; break;
+        case SB_PAGEDOWN: nw = cur + page; break;
+        case SB_TOP: nw = 0; break;
+        case SB_BOTTOM: nw = 0x7FFFFFF; break;
+        case SB_THUMBTRACK: case SB_THUMBPOSITION: {
+            UI("user32", GetScrollInfo, BOOL (WINAPI *)(HWND, int, SCROLLINFO_ *));
+            SCROLLINFO_ si = { sizeof si, 0x10 /* SIF_TRACKPOS */, 0, 0, 0, 0, 0 };
+            nw = GetScrollInfo_(h, v ? 1 : 0, &si) ? si.nTrackPos : (short)UI_HIWORD(wp);
+            break;
+        }
+        default: return 0;
+        }
+        if (v) set_yscroll(e, nw, true); else set_xscroll(e, nw, true);
+        caret_update(e);
+        return 0;
+    }
+    case 0x0300: if (readonly(h)) { beep(); return 0; } copy_sel(e); delete_sel(e, true); return 0;   /* WM_CUT */
+    case 0x0301: copy_sel(e); return 0;   /* WM_COPY */
+    case 0x0302: paste(e, 0); return 0;   /* WM_PASTE */
+    case 0x0303: delete_sel(e, true); return 0;   /* WM_CLEAR */
+    case 0x0304: case EM_UNDO_: return do_undo(e, false);   /* WM_UNDO */
+    case EM_REDO_: return do_undo(e, true);
+    case EM_CANUNDO_: return !e->undo.empty();
+    case EM_CANREDO_: return !e->redo.empty();
+    case EM_EMPTYUNDOBUFFER_: e->undo.clear(); e->redo.clear(); e->typing = false; return 0;
+    case EM_STOPGROUPTYPING_: e->typing = false; return 0;
+    case EM_SETUNDOLIMIT_: {
+        e->undo_limit = (int)std::min<WPARAM>(wp, 0x7FFFFFFF);
+        while ((int)e->undo.size() > e->undo_limit) e->undo.erase(e->undo.begin());
+        return e->undo_limit;
+    }
+    case EM_GETUNDONAME_: case EM_GETREDONAME_: return 0;   /* UID_UNKNOWN */
+
+    case EM_GETSEL_: {
+        int lo = sel_lo(e), hi = sel_hi(e);
+        if (wp) *(DWORD *)wp = (DWORD)lo;
+        if (lp) *(DWORD *)lp = (DWORD)hi;
+        return (lo > 0xFFFF || hi > 0xFFFF) ? -1 : UI_MAKELONG(lo, hi);
+    }
+    case EM_SETSEL_: { int r = set_selection(e, (int)(INT_PTR)wp, (int)(INT_PTR)lp); return r; }
+    case EM_EXGETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (r) { r->cpMin = sel_lo(e); r->cpMax = sel_hi(e); } return 0; }
+    case EM_EXSETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (!r) return sel_hi(e); return set_selection(e, r->cpMin, r->cpMax); }
+    case EM_HIDESELECTION_: e->hidesel = wp != 0; invalidate(h); return 0;
+    case EM_SELECTIONTYPE_: { int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e) + 1); return lo == hi ? 0 : hi - lo > 1 ? (1 | 4) : 1; }
+    case EM_GETSELTEXT_: {
+        if (!lp) return 0;
+        std::u16string s = range_text(e, sel_lo(e), sel_hi(e), false, false);
+        return copy_out(e, s, (void *)lp, 0x7FFFFFFF, !unicode_window(h));
+    }
+    case EM_GETTEXTRANGE_: {
+        TEXTRANGE_ *tr = (TEXTRANGE_ *)lp;
+        if (!tr || !tr->text) return 0;
+        int n = len(e), from = tr->chrg.cpMin, to = tr->chrg.cpMax;
+        if (from < 0) return 0;
+        if (to == -1 && from == 0) to = n;
+        if (to < 0 || from >= to) return 0;
+        if (to > n) to = n;
+        if (from > n) return 0;
+        std::u16string s = range_text(e, from, to, false, false);
+        return copy_out(e, s, tr->text, 0x7FFFFFFF, !unicode_window(h));
+    }
+    case EM_REPLACESEL_: {
+        std::u16string s = from_param(e, (const void *)lp);
+        int lo = sel_lo(e);
+        if (wp) push_undo(e, false); else { e->undo.clear(); e->redo.clear(); }
+        insert_text(e, s, false, false, true);
+        (void)lo;
+        return 0;
+    }
+    case EM_SETTEXTEX_: return set_text_ex(e, (const SETTEXTEX_ *)wp, (const void *)lp);
+    case EM_GETTEXTEX_: return get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);
+    case EM_GETTEXTLENGTHEX_: return get_text_length_ex(e, (const GETTEXTLENGTHEX_ *)wp);
+    case EM_STREAMIN_: return stream_in(e, wp, (EDITSTREAM_ *)lp);
+    case EM_STREAMOUT_: return stream_out(e, wp, (EDITSTREAM_ *)lp);
+    case EM_GETCHARFORMAT_: return get_char_format(e, wp, (void *)lp);
+    case EM_SETCHARFORMAT_: return set_char_format(e, wp, (const void *)lp);
+    case EM_GETPARAFORMAT_: return get_para_format(e, (PARAFORMAT2_ *)lp);
+    case EM_SETPARAFORMAT_: return set_para_format(e, (const PARAFORMAT2_ *)lp);
+    case EM_SETFONTSIZE_: {
+        int delta = (int)(INT_PTR)wp;
+        if (delta < -1637 || delta > 1638) return FALSE;
+        int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
+        for (int i = lo; i < hi; i++) {
+            CF c = e->d.char_cf(i);
+            int pt = c.height / 20 + delta;
+            c.height = std::max(1, std::min(1638, pt)) * 20;
+            e->d.cf[(size_t)i] = e->d.cf_index(c);
+        }
+        if (lo == hi) { int pt = e->ins_cf.height / 20 + delta; e->ins_cf.height = std::max(1, std::min(1638, pt)) * 20; }
+        doc_changed(e, false);
+        return TRUE;
+    }
+    case EM_SETBKGNDCOLOR_: {
+        COLORREF old = e->sys_bk ? syscolor(COLOR_WINDOW) : e->bk;
+        e->sys_bk = wp != 0;
+        if (!wp) e->bk = (COLORREF)lp;
+        invalidate(h);
+        return old;
+    }
+    case EM_SETEVENTMASK_: { DWORD old = e->event_mask; e->event_mask = (DWORD)lp; return old; }
+    case EM_GETEVENTMASK_: return e->event_mask;
+    case EM_AUTOURLDETECT_: {
+        if (wp > 1 && !(e->version >= 4 && wp <= 0x1F)) return E_INVALIDARG_;
+        e->auto_url = wp != 0;
+        if (e->auto_url) auto_detect(e);
+        else {
+            /* the detected links go */
+            doc &d = e->d;
+            for (size_t i = 0; i < d.cf.size(); i++) { CF c = d.cfs[d.cf[i]]; if ((c.effects & CFE_LINK) && !c.url) { c.effects &= ~(DWORD)CFE_LINK; d.cf[i] = d.cf_index(c); } }
+        }
+        doc_changed(e, false);
+        return 0;
+    }
+    case EM_GETAUTOURLDETECT_: return e->auto_url;
+    case EM_SETREADONLY_: {
+        DWORD st = style_of(h);
+        set_long(h, -16, (LONG)(wp ? st | ES_READONLY : st & ~ES_READONLY));
+        invalidate(h);
+        return TRUE;
+    }
+    case EM_SETOPTIONS_: {
+        DWORD st = style_of(h), opts = (st & ECO_STYLES) | e->options;
+        switch (wp) {
+        case 1: opts = (DWORD)lp; break;   /* ECOOP_SET */
+        case 2: opts |= (DWORD)lp; break;   /* ECOOP_OR */
+        case 3: opts &= (DWORD)lp; break;   /* ECOOP_AND */
+        case 4: opts ^= (DWORD)lp; break;   /* ECOOP_XOR */
+        default: return 0;
+        }
+        e->options = opts & ECO_AUTOWORDSELECTION;
+        set_long(h, -16, (LONG)((st & ~ECO_STYLES) | (opts & ECO_STYLES)));
+        relayout(e);
+        invalidate(h);
+        return (style_of(h) & ECO_STYLES) | e->options;
+    }
+    case EM_GETOPTIONS_: return (style_of(h) & ECO_STYLES) | e->options;
+    case EM_LIMITTEXT_: case EM_EXLIMITTEXT_: {
+        long v = m == EM_LIMITTEXT_ ? (long)(int)wp : (long)(int)lp;
+        e->limit = v == 0 ? 65536 : v;
+        return 0;
+    }
+    case EM_GETLIMITTEXT_: return e->limit;
+    case EM_GETMODIFY_: return e->modified ? -1 : 0;
+    case EM_SETMODIFY_: e->modified = wp != 0; return 0;
+    case EM_GETLINECOUNT_: layout(e); return (LRESULT)e->lines.size();
+    case EM_LINEINDEX_: return line_index(e, (int)(INT_PTR)wp);
+    case EM_LINELENGTH_: return line_length(e, (int)(INT_PTR)wp);
+    case EM_LINEFROMCHAR_: case EM_EXLINEFROMCHAR_: {
+        int p = (int)(m == EM_LINEFROMCHAR_ ? (INT_PTR)wp : (INT_PTR)lp);
+        if (p == -1) p = std::min(e->caret, len(e));
+        if (p < 0) p = 0;
+        return line_of(e, std::min(p, len(e)));
+    }
+    case EM_GETLINE_: {
+        layout(e);
+        int l = (int)wp;
+        if (!lp) return 0;
+        WORD cap = *(WORD *)lp;
+        if (l < 0 || l >= (int)e->lines.size()) { if (cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; } return 0; }
+        const line &L = e->lines[(size_t)l];
+        std::u16string s = range_text(e, L.start, L.end, false, false);
+        if (L.end >= len(e) && (int)l == (int)e->lines.size() - 1 && multiline(h)) s.push_back(u'\r');
+        if (!cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
+        if (unicode_window(h)) {
+            int k = std::min<int>((int)s.size(), cap);
+            memcpy((void *)lp, s.data(), (size_t)k * 2);
+            if (k < cap) ((WCHAR *)lp)[k] = 0;
+            return k;
+        }
+        std::string a = cp_encode(0, s);
+        int k = std::min<int>((int)a.size(), cap);
+        memcpy((void *)lp, a.data(), (size_t)k);
+        if (k < cap) ((char *)lp)[k] = 0;
+        return k;
+    }
+    case EM_GETFIRSTVISIBLELINE_: return multiline(h) ? first_visible(e) : 0;
+    case EM_LINESCROLL_: {
+        if (!multiline(h)) return FALSE;
+        layout(e);
+        int fv = first_visible(e), target = fv + (int)(INT_PTR)lp;
+        target = std::max(0, std::min(target, (int)e->lines.size() - 1));
+        set_yscroll(e, e->lines[(size_t)target].y, false);
+        if (wp) set_xscroll(e, e->xscroll + (int)(INT_PTR)wp * 8, false);
+        caret_update(e);
+        return TRUE;
+    }
+    case EM_SCROLL_: {
+        if (!multiline(h)) return 0;
+        layout(e);
+        RECT fr = format_rect(e);
+        int page = fr.bottom - fr.top;
+        int fv = first_visible(e);
+        int target;
+        switch (wp) {
+        case SB_LINEUP: target = fv - 1; break;
+        case SB_LINEDOWN: target = fv + 1; break;
+        case SB_PAGEUP: { int y = e->lines[(size_t)fv].y - page; target = fv; while (target > 0 && e->lines[(size_t)target - 1].y >= y) target--; if (target == fv && fv > 0) target = fv - 1; break; }
+        case SB_PAGEDOWN: { int y = e->lines[(size_t)fv].y + page; target = fv; while (target + 1 < (int)e->lines.size() && e->lines[(size_t)target + 1].y + e->lines[(size_t)target + 1].h <= y) target++; if (target == fv) target = fv + 1; break; }
+        default: return 0;
+        }
+        target = std::max(0, std::min(target, (int)e->lines.size() - 1));
+        int old = e->yscroll;
+        set_yscroll(e, e->lines[(size_t)target].y, false);
+        caret_update(e);
+        int moved = first_visible(e) - fv;
+        if (e->yscroll == old) moved = 0;
+        return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)moved, 1);
+    }
+    case EM_SCROLLCARET_: scroll_to(e, std::min(e->caret, len(e))); caret_update(e); return 0;
+    case EM_GETSCROLLPOS_: { POINT *p = (POINT *)lp; if (p) { p->x = e->xscroll; p->y = e->yscroll; } return 1; }
+    case EM_SETSCROLLPOS_: { const POINT *p = (const POINT *)lp; if (p) { set_xscroll(e, p->x, false); set_yscroll(e, p->y, false); caret_update(e); } return 1; }
+    case EM_GETTHUMB_: return e->yscroll;
+    case EM_POSFROMCHAR_: {
+        /* 2.0: wParam the character, returns MAKELONG(x, y); 1.0 (and 3.0+): wParam a POINTL *, lParam the character */
+        bool ptr = wp >= 0x10000 && tt_mem_readable((void *)wp, sizeof(POINT));
+        int p = ptr ? (int)lp : (int)wp;
+        if (p < 0) p = 0;
+        POINT pt = pos_of(e, std::min(p, len(e)));
+        if (p > len(e)) { pt = pos_of(e, len(e)); RECT fr = format_rect(e); pt.x = fr.left; }
+        if (ptr) { *(POINT *)wp = pt; return 0; }
+        return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)pt.x, (WORD)(short)pt.y);
+    }
+    case EM_CHARFROMPOS_: {
+        const POINT *p = (const POINT *)lp;
+        if (!p) return -1;
+        return char_from(e, *p);
+    }
+    case EM_GETRECT_: { RECT *r = (RECT *)lp; if (r) *r = format_rect(e); return 0; }
+    case EM_SETRECT_: case EM_SETRECTNP_: {
+        const RECT *r = (const RECT *)lp;
+        if (!r) { e->use_user_rect = false; }
+        else {
+            RECT nr = *r;
+            if (wp == 1) { RECT cur = format_rect(e); nr.left += cur.left; nr.top += cur.top; nr.right += cur.right; nr.bottom += cur.bottom; }
+            e->user_rect = nr; e->use_user_rect = true;
+        }
+        relayout(e);
+        if (m == EM_SETRECT_) invalidate(h);
+        return 0;
+    }
+    case EM_SETMARGINS_: {
+        if (wp & 1) e->lmargin = (short)UI_LOWORD(lp) == -1 ? 0 : UI_LOWORD(lp);   /* EC_LEFTMARGIN; EC_USEFONTINFO: none */
+        if (wp & 2) e->rmargin = (short)UI_HIWORD(lp) == -1 ? 0 : UI_HIWORD(lp);
+        relayout(e); invalidate(h);
+        return 0;
+    }
+    case EM_GETMARGINS_: return UI_MAKELONG(e->lmargin, e->rmargin);
+    case EM_SETTARGETDEVICE_: {
+        e->target_set = true;
+        e->no_wrap_device = !wp && lp == 1;
+        relayout(e); invalidate(h);
+        return TRUE;
+    }
+    case EM_SETZOOM_: {
+        int num = (int)wp, den = (int)lp;
+        if (num == 0 && den == 0) { e->zoom_num = e->zoom_den = 0; }
+        else {
+            if (num <= 0 || den <= 0) return FALSE;
+            if (num * 64 < den || num > den * 64) return FALSE;
+            e->zoom_num = num; e->zoom_den = den;
+        }
+        free_fonts(e); relayout(e); invalidate(h);
+        return TRUE;
+    }
+    case EM_GETZOOM_: { if (wp) *(int *)wp = e->zoom_num; if (lp) *(int *)lp = e->zoom_den; return TRUE; }
+    case EM_FINDTEXT_: case EM_FINDTEXTW_: case EM_FINDTEXTEX_: case EM_FINDTEXTEXW_: {
+        FINDTEXTEX_ *ft = (FINDTEXTEX_ *)lp;
+        if (!ft || !ft->text) return -1;
+        bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || (unicode_window(h) && false);
+        std::u16string pat = w ? std::u16string((const char16_t *)ft->text) : cp_decode(0, (const char *)ft->text, strlen((const char *)ft->text));
+        bool ex = m == EM_FINDTEXTEX_ || m == EM_FINDTEXTEXW_;
+        int n = len(e);
+        bool down = (wp & 1 /* FR_DOWN */) != 0, whole = (wp & 2) != 0, mcase = (wp & 4) != 0;
+        int from = ft->chrg.cpMin, to = ft->chrg.cpMax;
+        if (ex) { ft->found.cpMin = -1; ft->found.cpMax = -1; }
+        if (pat.empty()) return -1;
+        if (from < 0) from = 0;
+        if (from > n) from = n;
+        if (to < 0 || to > n) to = n;
+        if (e->version == 1) down = true;
+        auto eq = [&](char16_t a, char16_t b) { return mcase ? a == b : towlower(a) == towlower(b); };
+        auto match_at = [&](int p) {
+            if (p < 0 || p + (int)pat.size() > n) return false;
+            for (size_t k = 0; k < pat.size(); k++) if (!eq(e->d.text[(size_t)p + k], pat[k])) return false;
+            if (whole) {
+                if (p > 0 && is_word_char(e->d.text[(size_t)p - 1]) && is_word_char(pat[0])) return false;
+                int q = p + (int)pat.size();
+                if (q < n && is_word_char(e->d.text[(size_t)q]) && is_word_char(pat.back())) return false;
+            }
+            return true;
+        };
+        int found = -1;
+        if (down) { for (int p = from; p + (int)pat.size() <= to; p++) if (match_at(p)) { found = p; break; } }
+        else {
+            /* upwards: cpMin is the start, cpMax the lower bound */
+            int lowb = ft->chrg.cpMax < 0 ? 0 : std::min(ft->chrg.cpMax, n), hib = std::min(std::max(ft->chrg.cpMin, 0), n);
+            if (lowb > hib) std::swap(lowb, hib);
+            for (int p = hib - (int)pat.size(); p >= lowb; p--) if (match_at(p)) { found = p; break; }
+        }
+        if (found >= 0 && ex) { ft->found.cpMin = found; ft->found.cpMax = found + (int)pat.size(); }
+        return found;
+    }
+    case EM_FINDWORDBREAK_: {
+        int p = std::max(0, std::min((int)lp, len(e)));
+        switch (wp) {
+        case 0: return word_start(e, p);   /* WB_LEFT */
+        case 1: return word_end(e, p);     /* WB_RIGHT */
+        case 2: return p < len(e) && iswspace(e->d.text[(size_t)p]);   /* WB_ISDELIMITER */
+        case 3: return p < len(e) ? (iswspace(e->d.text[(size_t)p]) ? 0x10 /* WBF_ISWHITE */ : 0) : 0;   /* WB_CLASSIFY */
+        case 4: return word_left(e, p);    /* WB_MOVEWORDLEFT */
+        case 5: return word_right(e, p);   /* WB_MOVEWORDRIGHT */
+        case 6: return word_start(e, p);   /* WB_LEFTBREAK */
+        case 7: return word_end(e, p);     /* WB_RIGHTBREAK */
+        }
+        return 0;
+    }
+    case EM_SETWORDBREAKPROC_: case EM_SETWORDBREAKPROCEX_: { void *old = e->wordbreak; e->wordbreak = (void *)lp; return (LRESULT)old; }
+    case EM_GETWORDBREAKPROC_: case EM_GETWORDBREAKPROCEX_: return (LRESULT)e->wordbreak;
+    case EM_SETTEXTMODE_: {
+        /* only while the control is empty; plain/rich and the undo modes */
+        if (len(e)) return 1;   /* E_UNEXPECTED-like failure: the control must be empty */
+        int mode = (int)wp, nm = e->text_mode;
+        if (mode & TM_PLAINTEXT) nm = (nm & ~TM_RICHTEXT) | TM_PLAINTEXT;
+        if (mode & TM_RICHTEXT) nm = (nm & ~TM_PLAINTEXT) | TM_RICHTEXT;
+        if (mode & TM_SINGLELEVELUNDO) nm = (nm & ~TM_MULTILEVELUNDO) | TM_SINGLELEVELUNDO;
+        if (mode & TM_MULTILEVELUNDO) nm = (nm & ~TM_SINGLELEVELUNDO) | TM_MULTILEVELUNDO;
+        if (mode & TM_SINGLECODEPAGE) nm = (nm & ~TM_MULTICODEPAGE) | TM_SINGLECODEPAGE;
+        if (mode & TM_MULTICODEPAGE) nm = (nm & ~TM_SINGLECODEPAGE) | TM_MULTICODEPAGE;
+        e->text_mode = nm;
+        if (nm & TM_SINGLELEVELUNDO) e->undo_limit = 1;
+        return 0;
+    }
+    case EM_GETTEXTMODE_: return e->text_mode;
+    case EM_CANPASTE_: return !readonly(h) && can_paste();
+    case EM_PASTESPECIAL_: paste(e, (UINT)wp); return 0;
+    case EM_REQUESTRESIZE_: request_resize(e); return 0;
+    case EM_SHOWSCROLLBAR_: {
+        UI("user32", ShowScrollBar, BOOL (WINAPI *)(HWND, int, BOOL));
+        if (wp == 1) e->want_vscroll = lp != 0; else if (wp == 0) e->want_hscroll = lp != 0;
+        ShowScrollBar_(h, (int)wp, lp != 0);
+        relayout(e);
+        return 0;
+    }
+    case EM_GETOLEINTERFACE_: if (lp) *(void **)lp = nullptr; return 0;
+    case EM_SETOLECALLBACK_: return TRUE;
+    case EM_SETPALETTE_: return 0;
+    case EM_SETLANGOPTIONS_: return 1;
+    case EM_GETLANGOPTIONS_: return 0;
+    case EM_GETIMECOMPMODE_: return 0;
+    case EM_SETBIDIOPTIONS_: return 0;
+    case EM_GETBIDIOPTIONS_: return 0;
+    case EM_SETTYPOGRAPHYOPTIONS_: return TRUE;
+    case EM_GETTYPOGRAPHYOPTIONS_: return 0;
+    case EM_SETEDITSTYLE_: return 0;
+    case EM_GETEDITSTYLE_: return 0;
+    case EM_SETWORDWRAPMODE_: case EM_GETWORDWRAPMODE_: return 0;
+    case EM_SETPUNCTUATION_: case EM_GETPUNCTUATION_: return 0;
+    case EM_FMTLINES_: return wp != 0;
+    case EM_SETTABSTOPS_: return FALSE;   /* not a rich edit message */
+    case EM_SETPASSWORDCHAR_: return 0;
+    case EM_GETPASSWORDCHAR_: return 0;
+    case EM_FORMATRANGE_: case EM_DISPLAYBAND_: return 0;   /* printing: not yet */
+    }
+    return defproc(h, m, wp, lp);
+}
+LRESULT WINAPI re20_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_impl(h, m, wp, lp, 2); }
+LRESULT WINAPI re50_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_impl(h, m, wp, lp, 4); }
+LRESULT WINAPI re10_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_impl(h, m, wp, lp, 1); }
+
+void register_one(const char *name, wndproc_t proc, bool unicode)
+{
+    struct WNDCLASSW_ { UINT style; wndproc_t proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const void *menu, *name; };
+    UI("user32", RegisterClassW, WORD (WINAPI *)(const WNDCLASSW_ *));
+    UI("user32", RegisterClassA, WORD (WINAPI *)(const WNDCLASSW_ *));
+    UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
+    WNDCLASSW_ wc = {};
+    wc.style = 0x4008 | 0x3;   /* CS_GLOBALCLASS | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW */
+    wc.proc = proc;
+    wc.cbWndExtra = sizeof(void *);
+    wc.cursor = LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32513 /* IDC_IBEAM */);
+    if (unicode) {
+        WCHAR *w = tt_u2w(name, -1);
+        wc.name = w;
+        RegisterClassW_(&wc);
+        free(w);
+    } else {
+        wc.name = name;
+        RegisterClassA_(&wc);
+    }
+}
+
+}   // namespace
+
+/* the loader calls this when riched20, riched32 or msftedit is loaded */
+void tt_richedit_attach(const char *lname)
+{
+    static int done_20, done_32, done_50;
+    if (!strcmp(lname, "riched20") && !__atomic_exchange_n(&done_20, 1, __ATOMIC_ACQ_REL)) {
+        register_one("RichEdit20W", re20_proc, true);
+        register_one("RichEdit20A", re20_proc, false);
+    } else if (!strcmp(lname, "msftedit") && !__atomic_exchange_n(&done_50, 1, __ATOMIC_ACQ_REL)) {
+        register_one("RICHEDIT50W", re50_proc, true);
+    } else if (!strcmp(lname, "riched32") && !__atomic_exchange_n(&done_32, 1, __ATOMIC_ACQ_REL)) {
+        register_one("RichEdit", re10_proc, false);
+    }
+}
+
+/* class lookup for controls.cpp's tt_system_class_proc */
+WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
+{
+    auto is = [&](const char *s) {
+        size_t i = 0;
+        for (; s[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)tolower(s[i])) return false;
+        return !s[i] && !name[i];
+    };
+    *wnd_extra = (int)sizeof(void *);
+    *style = 0x8 | 0x3;
+    if (is("RichEdit20W") || is("RichEdit20A")) return (WNDPROC)re20_proc;
+    if (is("RICHEDIT50W")) return (WNDPROC)re50_proc;
+    if (is("RichEdit")) return (WNDPROC)re10_proc;
+    return nullptr;
+}
+
+/* exports: the window procedures, and windowless text services (not available yet) */
+static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out) { (void)outer; (void)host; if (out) *out = nullptr; return (LONG)0x80004001; /* E_NOTIMPL */ }
+static WINAPI BOOL tt_REExtendedRegisterClass(void) { tt_richedit_attach("riched20"); return TRUE; }
+static WINAPI LRESULT tt_RichEditANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re20_proc(h, m, wp, lp); }
+static WINAPI LRESULT tt_RichEdit10ANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re10_proc(h, m, wp, lp); }
+static WINAPI LRESULT tt_RichEditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re50_proc(h, m, wp, lp); }
+static WINAPI LONG tt_DllGetVersion(DWORD *info)
+{
+    if (!info || info[0] < 20) return (LONG)0x80070057;
+    info[1] = 5; info[2] = 31; info[3] = 0; info[4] = 2;   /* 5.31, DLLVER_PLATFORM_NT */
+    return 0;
+}
+
+TT_EXPORTS("riched20", riched20,
+    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEdit10ANSIWndProc))
+TT_EXPORTS("msftedit", msftedit,
+    TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc))
+TT_EXPORTS("riched32", riched32,
+    TT_X(DllGetVersion))

@@ -574,6 +574,10 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     if (WNDPROC p = tt_scrollbar_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_stdctrl_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_combobox_class_proc(name, wnd_extra, style)) return p;
+    /* RichEdit: loading riched20/msftedit/riched32 registers the classes; this covers windows created
+     * before (unknown classes would otherwise become plain DefWindowProc windows) */
+    extern WNDPROC tt_richedit_class_proc(const WCHAR *, int *, UINT *);  /* richedit.cpp */
+    if (WNDPROC p = tt_richedit_class_proc(name, wnd_extra, style)) return p;
     return tt_dialog_class_proc(name, wnd_extra, style);
 }
 

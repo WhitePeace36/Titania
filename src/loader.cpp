@@ -116,6 +116,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "mf", "user32" }, { "evr", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" },
     { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" }, { "msi", "user32" }, { "cabinet", "kernel32" },
+    /* RichEdit (src/richedit.cpp): loading one registers its window classes */
+    { "riched20", "user32" }, { "riched32", "user32" }, { "msftedit", "user32" },
     { "opengl32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
     /* media and input */
     { "winmm", "user32" }, { "avrt", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },
@@ -968,7 +970,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
 
     char path[4096] = "";
-    bool have_file = false;
+    bool have_file = false, new_builtin = false;
     if (!only_builtin) {
         if (strchr(name, '\\') || strchr(name, '/')) {
             char *up = (name[0] == '/') ? strdup(name) : tt_win_to_unix(name);
@@ -989,11 +991,17 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         }
     } else if (builtin_group(lname) || only_builtin) {
         m = builtin_module(lname);
+        new_builtin = true;
     } else {
         *err = ERROR_MOD_NOT_FOUND;
         TT_TRACE("module %s not found\n", name);
     }
     pthread_mutex_unlock(&tt_loader_lock);
+    /* what a builtin's DllMain would do, outside the loader lock */
+    if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
+        extern void tt_richedit_attach(const char *lname);
+        tt_richedit_attach(lname);
+    }
     return m;
 }
 
