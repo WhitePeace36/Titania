@@ -388,7 +388,7 @@ static void test_streamin(void)
     DestroyWindow(h);
 }
 
-/* ---- hostile RTF: deep nesting */
+/* ---- hostile RTF: deep nesting, \bin data */
 typedef struct { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, a, b, c, d, PagefileUsage, PeakPagefileUsage; } pmc_t;
 static SIZE_T cur_ws(void)
 {
@@ -431,6 +431,23 @@ static void test_rtf_hostile(void)
     k += sprintf(mid + k, "C}");
     stream_in(h, SF_RTF, mid, k, 0, &err);
     CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 3 && !strcmp(buf, "ABC"));
+    /* \binN: N bytes of binary data, not RTF, wherever it appears. Bug: outside a skipped destination the
+     * bytes were parsed as RTF (here: text, the group closing early, a \par) */
+    static const char bin1[] = "{\\rtf1 A\\bin6 x}\\par{B}}";
+    CHECK(stream_in(h, SF_RTF, bin1, sizeof bin1 - 1, 0, &err) > 0 && err == 0);
+    CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 2 && !strcmp(buf, "AB"));
+    /* in a field instruction and in a picture */
+    static const char bin2[] = "{\\rtf1 A{\\field{\\*\\fldinst X\\bin3 }}{}{\\fldrslt R}}{\\pict\\bin4 }}{}}C}";
+    CHECK(stream_in(h, SF_RTF, bin2, sizeof bin2 - 1, 0, &err) > 0);
+    CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 3 && !strcmp(buf, "ARC"));
+    /* \bin counts as one character for \uc skipping, its data is still skipped */
+    static const char bin3[] = "{\\rtf1\\uc1 A\\u66\\bin2 }}C}";
+    CHECK(stream_in(h, SF_RTF, bin3, sizeof bin3 - 1, 0, &err) > 0);
+    CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 3 && !strcmp(buf, "ABC"));
+    /* a count past the end: the rest is data */
+    static const char bin4[] = "{\\rtf1 A\\bin1000 B}";
+    stream_in(h, SF_RTF, bin4, sizeof bin4 - 1, 0, &err);
+    CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 1 && !strcmp(buf, "A"));
     DestroyWindow(h);
 }
 

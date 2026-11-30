@@ -384,8 +384,13 @@ struct reader {
     {
 #define IS(s) (!strcmp(w, s))
         int a = has_arg ? arg : 1;
+        if (IS("bin")) {   /* \binN: N bytes of binary data, never RTF, in any destination; one character for \uc */
+            if (has_arg && arg > 0) p += std::min<ptrdiff_t>(arg, end - p);
+            if (skip > 0) skip--;
+            return;
+        }
         if (skip > 0) { skip--; return; }
-        if (st.dest == D_SKIP) { if (IS("bin") && has_arg) p += (arg > 0 && arg <= end - p) ? arg : 0; return; }
+        if (st.dest == D_SKIP) return;
 
         /* destinations */
         if (IS("fonttbl")) { set_dest(D_FONTTBL); return; }
