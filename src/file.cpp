@@ -192,6 +192,7 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     bool seek = ov && seekable(fd);
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
@@ -223,6 +224,7 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
     }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */
         DWORD a = tt_handle_access(h);

@@ -91,6 +91,14 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
     if (o && o->port && !no_port && !(sync_success && (o->port_flags & 1))) tt_iocp_post(o->port, o->port_key, ov, status, bytes);
 }
 
+void tt_overlapped_start(void *ovp)
+{
+    HANDLE ev = (HANDLE)((uintptr_t)((OVERLAPPED_ *)ovp)->hEvent & ~(uintptr_t)1);
+    if (!ev) return;
+    tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
+    if (e) tt_event_reset(e.get());
+}
+
 /* ================================================================== ports */
 
 static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULONG_PTR key, DWORD threads)

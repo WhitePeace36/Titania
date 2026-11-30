@@ -157,6 +157,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     if (!p || !p->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ref->u.file.fd >= 0) { tt_set_last_error(ERROR_PIPE_CONNECTED_); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     int c = accept4(p->l->fd, NULL, NULL, SOCK_CLOEXEC);
     if (c >= 0) { ref->u.file.fd = c; tt_set_last_error(ERROR_PIPE_CONNECTED_); return FALSE; }
     if (ref->u.file.overlapped && ov) {

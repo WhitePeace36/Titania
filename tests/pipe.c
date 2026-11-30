@@ -134,6 +134,29 @@ static void test_immediate_failure(void)
     CloseHandle(o.hEvent); CloseHandle(srv); CloseHandle(port);
 }
 
+/* ReadFile/WriteFile/ConnectNamedPipe reset the OVERLAPPED's event when they start (bug: an event
+ * still signalled from an earlier operation made a wait on the pending one return at once) */
+static void test_event_reset(void)
+{
+    HANDLE srv, cli;
+    make_pair("evreset", &srv, &cli);
+    OVERLAPPED o = { 0 }; char buf[8] = { 0 }; DWORD n;
+    o.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);   /* manual-reset, signalled */
+    CHECK(!ReadFile(srv, buf, sizeof buf, &n, &o) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(o.hEvent, 0) == WAIT_TIMEOUT);
+    CHECK(WriteFile(cli, "z", 1, &n, NULL) && n == 1);
+    CHECK(WaitForSingleObject(o.hEvent, 5000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(srv, &o, &n, FALSE) && n == 1 && buf[0] == 'z');
+    /* failing case: a pending read that is cancelled still signals the (reset) event */
+    SetEvent(o.hEvent);
+    CHECK(!ReadFile(srv, buf, sizeof buf, &n, &o) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(o.hEvent, 0) == WAIT_TIMEOUT);
+    CHECK(CancelIoEx(srv, &o));
+    CHECK(WaitForSingleObject(o.hEvent, 5000) == WAIT_OBJECT_0);
+    CHECK(!GetOverlappedResult(srv, &o, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CloseHandle(o.hEvent); CloseHandle(cli); CloseHandle(srv);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -240,6 +263,7 @@ int main(int argc, char **argv)
 
     test_many_pending();
     test_immediate_failure();
+    test_event_reset();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

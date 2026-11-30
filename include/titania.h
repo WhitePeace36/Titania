@@ -601,6 +601,8 @@ void tt_iocp_destroy(tt_object *port);
  * GetOverlappedResult, set its event, queue a packet to the object's port (sync_success: the call
  * itself returns TRUE, so FILE_SKIP_COMPLETION_PORT_ON_SUCCESS applies) */
 void tt_overlapped_complete(tt_object *o, void *ov, DWORD status, ULONG_PTR bytes, bool sync_success);
+/* an OVERLAPPED operation starts: reset its event (ReadFile, WriteFile, ConnectNamedPipe do) */
+void tt_overlapped_start(void *ov);
 
 /* ---- unicode / paths ---- */
 char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */
