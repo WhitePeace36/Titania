@@ -1153,6 +1153,72 @@ int main(void)
     CHECK(NtAllocateVirtualMemory(GetCurrentProcess(), &mem, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == 0 && mem && sz == 12288);
     ((char *)mem)[sz - 1] = 1;
     sz = 0; CHECK(NtFreeVirtualMemory(GetCurrentProcess(), &mem, &sz, MEM_RELEASE) == 0);
+    /* NtAllocateVirtualMemory, zero_bits and statuses (Wine ntdll/tests/virtual.c test_NtAllocateVirtualMemory).
+     * Bug: zero_bits was ignored (LuaJIT asks for the low 2 GiB with zero_bits 1), every failure was
+     * STATUS_NO_MEMORY, an address inside a page came back unrounded. */
+    {
+        HANDLE self = GetCurrentProcess();
+        void *a1 = NULL, *a2; NTSTATUS st;
+        sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a1, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) == 0 && a1 && !((ULONG_PTR)a1 & 0xFFFF) && sz == 0x1000);
+        /* the next page lies in the same 64 KiB unit: a conflict, with or without zero_bits */
+        a2 = (char *)a1 + 0x1000; sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) == (NTSTATUS)0xC0000018);   /* STATUS_CONFLICTING_ADDRESSES */
+        a2 = (char *)a1 + 0x1000; sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a2, 12, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) == (NTSTATUS)0xC0000018);
+        CHECK(a2 == (char *)a1 + 0x1000 && sz == 0x1000);                                              /* untouched on failure */
+        for (ULONG_PTR zb = 1; zb <= 20; zb++) {   /* n leading zero bits below bit 32 */
+            a2 = NULL; sz = 0x1000;
+            st = NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+            CHECK(st == 0 || (zb > 12 && st == (NTSTATUS)0xC0000017));                                 /* the low megabytes may be taken */
+            if (st == 0) {
+                CHECK(a2 && ((ULONG_PTR)a2 >> (32 - zb)) == 0 && (((ULONG_PTR)a2 + sz - 1) >> (32 - zb)) == 0 && !((ULONG_PTR)a2 & 0xFFFF));
+                *(char *)a2 = 1;
+                sz = 0; CHECK(NtFreeVirtualMemory(self, &a2, &sz, MEM_RELEASE) == 0);
+            }
+        }
+        a2 = NULL; sz = 0x200000;   /* 2 MiB in the low 2 GiB, as LuaJIT asks */
+        CHECK(NtAllocateVirtualMemory(self, &a2, 1, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == 0 && a2 && (ULONG_PTR)a2 + sz <= 0x80000000u);
+        if (a2) { ((char *)a2)[sz - 1] = 1; sz = 0; CHECK(NtFreeVirtualMemory(self, &a2, &sz, MEM_RELEASE) == 0); }
+        a2 = NULL; sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a2, 21, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC0000017 && !a2);   /* 21 never succeeds: STATUS_NO_MEMORY */
+        for (ULONG_PTR zb = 22; zb < 32; zb += 3) {
+            a2 = NULL; sz = 0x1000;
+            CHECK(NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000EF && !a2);   /* STATUS_INVALID_PARAMETER_3 */
+        }
+        a2 = NULL; sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0x1234, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000EF);     /* a mask below the granularity */
+        /* 32 and more: a mask, only its leading zeroes matter (x64 and WOW64) */
+        a2 = NULL; sz = 0x1000;
+        st = NtAllocateVirtualMemory(self, &a2, 0x1aaaaaaa, &sz, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+        CHECK(st == 0 && a2 && !((ULONG_PTR)a2 & ~(ULONG_PTR)0x1fffffff));
+        if (st == 0) { sz = 0; CHECK(NtFreeVirtualMemory(self, &a2, &sz, MEM_RELEASE) == 0); }
+        /* flags, protection, handles, pointers */
+        a2 = NULL; sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT | 0x40000000 /* AT_ROUND_TO_PAGE */, PAGE_READWRITE) == (NTSTATUS)0xC00000F1);   /* STATUS_INVALID_PARAMETER_5 */
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F1);
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT, 0) == (NTSTATUS)0xC0000045 && !a2);              /* STATUS_INVALID_PAGE_PROTECTION */
+        CHECK(NtAllocateVirtualMemory((HANDLE)0xdead0, &a2, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == ST_INVALID_HANDLE);
+        CHECK(NtAllocateVirtualMemory(self, NULL, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC0000005);
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, NULL, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC0000005);
+        sz = 0; CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE, PAGE_READWRITE) != 0 && !a2);
+        /* committing free memory at a given address: no reservation there */
+        a2 = (char *)a1 + 0x100000; sz = 0x1000;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(a2, &mbi, sizeof mbi) && mbi.State == MEM_FREE)
+            CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC0000018);
+        /* an address inside a page: base and size come back for the pages touched */
+        sz = 0; CHECK(NtFreeVirtualMemory(self, &a1, &sz, MEM_RELEASE) == 0);
+        a1 = NULL; sz = 0x10000;
+        CHECK(NtAllocateVirtualMemory(self, &a1, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == 0);
+        a2 = (char *)a1 + 0x1fff; sz = 2;
+        st = NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_COMMIT, PAGE_READWRITE);
+        CHECK(st == 0 && a2 == (char *)a1 + 0x1000 && sz == 0x2000);
+        CHECK(VirtualQuery((char *)a1 + 0x2000, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT);          /* both pages the two bytes touch */
+        if (mbi.State == MEM_COMMIT) { ((char *)a1)[0x1000] = 1; ((char *)a1)[0x2fff] = 1; }
+        CHECK(VirtualQuery((char *)a1 + 0x3000, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE);
+        sz = 0; CHECK(NtFreeVirtualMemory(self, &a1, &sz, MEM_RELEASE) == 0);
+    }
     USTR ntp;
     CHECK(RtlDosPathNameToNtPathName_U(L"C:\\Windows\\x.dll", &ntp, NULL, NULL) && !wcsncmp(ntp.Buffer, L"\\??\\C:\\Windows\\x.dll", ntp.Length / 2));
     RtlFreeUnicodeString(&ntp);

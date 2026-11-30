@@ -944,16 +944,7 @@ static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, co
 
 /* ================================================================== virtual memory */
 
-static WINAPI NTSTATUS_ tt_NtAllocateVirtualMemory(HANDLE p, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
-{
-    (void)p; (void)zero_bits;
-    if (!base || !size) return ST_INVALID_PARAMETER;
-    FN(va, "kernel32", VirtualAlloc, void *(WINAPI *VirtualAlloc_t)(void *, SIZE_T, DWORD, DWORD));
-    void *r = va(*base, *size, type, prot);
-    if (!r) return ST_NO_MEMORY;
-    *base = r; *size = (*size + 0xFFF) & ~(SIZE_T)0xFFF;
-    return ST_SUCCESS;
-}
+/* NtAllocateVirtualMemory: src/ntdll_vm.cpp */
 static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG type)
 {
     (void)p;
@@ -1464,7 +1455,7 @@ TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
     TT_X(NtFlushBuffersFile), TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),
     TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution), TT_X(NtQueryObject),
-    TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtAllocateVirtualMemory), TT_X(NtFreeVirtualMemory), TT_X(NtProtectVirtualMemory),
+    TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtFreeVirtualMemory), TT_X(NtProtectVirtualMemory),
     TT_X(NtQueryVirtualMemory), TT_X(NtFlushInstructionCache), TT_X(NtCreateKey), TT_X(NtOpenKey), TT_X(NtOpenKeyEx),
     TT_X(NtDeleteKey), TT_X(NtFlushKey), TT_X(NtSetValueKey), TT_X(NtDeleteValueKey), TT_X(NtQueryValueKey),
     TT_X(NtEnumerateValueKey), TT_X(NtEnumerateKey), TT_X(NtQueryKey), TT_X(RtlFormatCurrentUserKeyPath), TT_X(RtlOpenCurrentUser),
@@ -1491,7 +1482,7 @@ TT_EXPORTS("ntdll", ntdll_nt,
     { "ZwQueryObject", (void *)tt_NtQueryObject }, { "ZwOpenKey", (void *)tt_NtOpenKey }, { "ZwOpenKeyEx", (void *)tt_NtOpenKeyEx },
     { "ZwCreateKey", (void *)tt_NtCreateKey }, { "ZwQueryValueKey", (void *)tt_NtQueryValueKey }, { "ZwSetValueKey", (void *)tt_NtSetValueKey },
     { "ZwQueryKey", (void *)tt_NtQueryKey }, { "ZwEnumerateKey", (void *)tt_NtEnumerateKey }, { "ZwEnumerateValueKey", (void *)tt_NtEnumerateValueKey },
-    { "ZwWaitForSingleObject", (void *)tt_NtWaitForSingleObject }, { "ZwAllocateVirtualMemory", (void *)tt_NtAllocateVirtualMemory },
+    { "ZwWaitForSingleObject", (void *)tt_NtWaitForSingleObject },
     { "ZwFreeVirtualMemory", (void *)tt_NtFreeVirtualMemory }, { "ZwProtectVirtualMemory", (void *)tt_NtProtectVirtualMemory },
     { "ZwQueryVirtualMemory", (void *)tt_NtQueryVirtualMemory })
 TT_EXPORTS("kernel32", ntdll_k32, TT_X(FlsGetValue2), TT_X(FlsSetValue2))

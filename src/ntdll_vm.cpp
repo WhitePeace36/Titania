@@ -31,7 +31,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_ACCESS
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
     ST_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, ST_SECTION_TOO_BIG = (NTSTATUS)0xC0000040, ST_INVALID_PAGE_PROTECTION = (NTSTATUS)0xC0000045,
     ST_SECTION_PROTECTION = (NTSTATUS)0xC000004E, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB, ST_NOT_SAME_DEVICE = (NTSTATUS)0xC00000D4,
-    ST_INVALID_PARAMETER_4 = (NTSTATUS)0xC00000F0, ST_INVALID_PARAMETER_6 = (NTSTATUS)0xC00000F2, ST_INVALID_PARAMETER_8 = (NTSTATUS)0xC00000F4,
+    ST_INVALID_PARAMETER_3 = (NTSTATUS)0xC00000EF, ST_INVALID_PARAMETER_4 = (NTSTATUS)0xC00000F0, ST_INVALID_PARAMETER_5 = (NTSTATUS)0xC00000F1, ST_INVALID_PARAMETER_6 = (NTSTATUS)0xC00000F2, ST_INVALID_PARAMETER_8 = (NTSTATUS)0xC00000F4,
     ST_MAPPED_FILE_SIZE_ZERO = (NTSTATUS)0xC000011E, ST_INVALID_ADDRESS = (NTSTATUS)0xC0000141, ST_MAPPED_ALIGNMENT = (NTSTATUS)0xC0000220,
     ST_WORKING_SET_QUOTA = (NTSTATUS)0xC00000A1, ST_NOT_LOCKED = (NTSTATUS)0xC000002A, ST_NOT_MAPPED_DATA = (NTSTATUS)0xC0000088;
 constexpr ULONG OBJ_INHERIT = 0x2, OBJ_OPENIF = 0x80;
@@ -143,13 +143,31 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
     }
     return ST_SUCCESS;
 }
+/* The zero_bits argument of NtAllocateVirtualMemory/NtMapViewOfSection as the highest address it allows (0: no
+ * limit). 1..21 count leading zero bits below bit 32: the allocation ends below 2^(32 - n), so 1 means the
+ * low 2 GiB (LuaJIT allocates all its memory this way on x64). A value of 32 and more is a mask: the address
+ * may use the bits up to the mask's highest set bit (x64 and WOW64). 22..31, and masks below the allocation
+ * granularity, are invalid. false: invalid. (Wine ntdll/tests/virtual.c, values from Windows.) */
+bool zero_bits_limit(ULONG_PTR zb, uintptr_t *hi)
+{
+    *hi = 0;
+    if (!zb) return true;
+    if (zb < 32) { if (zb > 21) return false; *hi = (uintptr_t)(0xFFFFFFFFu >> zb); return true; }
+    if (zb > 32 && zb < 0xFFFF) return false;
+    int msb = 63 - __builtin_clzll((unsigned long long)zb);
+    *hi = msb + 1 >= (int)(8 * sizeof(uintptr_t)) ? ~(uintptr_t)0 : (((uintptr_t)1 << (msb + 1)) - 1);
+    return true;
+}
 /* NtAllocateVirtualMemory with address requirements */
 NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_REQ &req)
 {
     API(va, "kernel32", VirtualAlloc, void *(WINAPI *VirtualAlloc_t)(void *, SIZE_T, DWORD, DWORD));
     KeepLastError keep;
-    SIZE_T n = page_up(*size);
-    if (!n) return ST_INVALID_PARAMETER;
+    /* the pages the range touches: from the start of base's page (a new reservation: of its 64 KiB unit) */
+    uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)((type & MEM_RESERVE_) ? 0xFFFF : 0xFFF);
+    if (want + *size < want) return ST_INVALID_PARAMETER;
+    SIZE_T n = page_up(want - start + *size);
+    if (!*size || !n) return ST_INVALID_PARAMETER;
     /* a new allocation (no base: MEM_COMMIT alone reserves too) is placed by the requirements */
     bool constrained = req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress;
     if (*base && constrained) return ST_INVALID_PARAMETER;
@@ -167,8 +185,9 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
             } else if (!r && tt_get_last_error() != ERROR_INVALID_ADDRESS) break;   /* not a lost race */
         }
         if (!r) return ST_NO_MEMORY;
-    } else r = va(*base, n, type, prot);
-    if (!r) return tt_get_last_error() == ERROR_INVALID_ADDRESS && *base ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
+    } else r = va(want ? (void *)start : NULL, n, type, prot);
+    /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit */
+    if (!r) return want ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
     *base = r; *size = n;
     return ST_SUCCESS;
 }
@@ -368,6 +387,27 @@ static WINAPI NTSTATUS tt_NtAreMappedFilesTheSame(const void *a, const void *b)
 
 /* ================================================================== virtual memory */
 
+/* Bug: NtAllocateVirtualMemory passed everything to VirtualAlloc: zero_bits was ignored (LuaJIT's low-2-GiB
+ * allocations landed anywhere), every failure was STATUS_NO_MEMORY, the process handle was not looked at,
+ * and base/size came back unrounded for an address inside a page. */
+static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
+{
+    if (!base || !size) return ST_ACCESS_VIOLATION;
+    if (NTSTATUS st = process_status(process)) return st;
+    uintptr_t limit;
+    if (!zero_bits_limit(zero_bits, &limit)) return ST_INVALID_PARAMETER_3;
+    const ULONG known = MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */ | 0x100000 /* MEM_TOP_DOWN */ |
+                        0x200000 /* MEM_WRITE_WATCH */ | 0x400000 /* MEM_PHYSICAL */ | 0x20000000 /* MEM_LARGE_PAGES */;
+    if ((type & ~known) || !(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 | 0x1000000))) return ST_INVALID_PARAMETER_5;   /* AT_ROUND_TO_PAGE, placeholders: not here */
+    if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+    ADDR_REQ req = {};
+    if (limit && !*base) {   /* with an address the caller chose, zero_bits places nothing */
+        uintptr_t max = tt_max_app_address();
+        if (limit < 0x10000 + page_up(*size) - 1) return ST_NO_MEMORY;   /* no room below it (21 zero bits never succeed) */
+        req.HighestEndingAddress = (void *)(limit < max ? limit : max);
+    }
+    return alloc_ex(base, size, type, prot, req);
+}
 static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
@@ -525,11 +565,11 @@ static WINAPI BOOL tt_VirtualUnlock(void *addr, SIZE_T size)
 
 TT_EXPORTS("ntdll", ntdll_vm,
     TT_X(NtCreateSection), TT_X(NtCreateSectionEx), TT_X(NtOpenSection), TT_X(NtMapViewOfSection), TT_X(NtMapViewOfSectionEx),
-    TT_X(NtUnmapViewOfSection), TT_X(NtUnmapViewOfSectionEx), TT_X(NtAreMappedFilesTheSame), TT_X(NtAllocateVirtualMemoryEx),
+    TT_X(NtUnmapViewOfSection), TT_X(NtUnmapViewOfSectionEx), TT_X(NtAreMappedFilesTheSame), TT_X(NtAllocateVirtualMemory), TT_X(NtAllocateVirtualMemoryEx),
     TT_X(NtLockVirtualMemory), TT_X(NtUnlockVirtualMemory), TT_X(NtFlushVirtualMemory),
     { "ZwCreateSection", (void *)tt_NtCreateSection }, { "ZwOpenSection", (void *)tt_NtOpenSection },
     { "ZwMapViewOfSection", (void *)tt_NtMapViewOfSection }, { "ZwUnmapViewOfSection", (void *)tt_NtUnmapViewOfSection },
-    { "ZwAllocateVirtualMemoryEx", (void *)tt_NtAllocateVirtualMemoryEx }, { "ZwFlushVirtualMemory", (void *)tt_NtFlushVirtualMemory })
+    { "ZwAllocateVirtualMemory", (void *)tt_NtAllocateVirtualMemory }, { "ZwAllocateVirtualMemoryEx", (void *)tt_NtAllocateVirtualMemoryEx }, { "ZwFlushVirtualMemory", (void *)tt_NtFlushVirtualMemory })
 TT_EXPORTS("kernel32", vm_k32,
     TT_X(MapViewOfFile3), TT_X(MapViewOfFile3FromApp), TT_X(MapViewOfFileFromApp), TT_X(MapViewOfFileExNuma), TT_X(MapViewOfFileNuma2),
     TT_X(CreateFileMappingNumaW), TT_X(CreateFileMappingFromApp), TT_X(CreateFileMapping2), TT_X(VirtualAlloc2), TT_X(VirtualAlloc2FromApp),
