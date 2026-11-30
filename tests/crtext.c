@@ -1509,6 +1509,186 @@ static int test_tz_child(void)
     return fails;
 }
 
+/* ---- temporary names (src/msvcrt_extra.cpp): msvcrt.dll's and the UCRT's tmpnam, _tempnam, _mktemp ---- */
+static void b32s(unsigned v, char *o) { char t[16]; int n = 0; for (; v; v >>= 5) t[n++] = "0123456789abcdefghijklmnopqrstuv"[v & 31]; for (int i = 0; i < n; i++) o[i] = t[n - 1 - i]; o[n] = 0; }
+static void touch(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h); }
+static char mt_thread_name[16];
+static DWORD WINAPI mktemp_thread(void *p) { char *(__cdecl *mk)(char *) = (char *(__cdecl *)(char *))p; strcpy(mt_thread_name, "qXXXXXX"); return mk(mt_thread_name) ? GetCurrentThreadId() : 0; }
+static void test_tempnames(void)
+{
+    char *(__cdecl *tn)(char *) = (char *(__cdecl *)(char *))crt("tmpnam");
+    wchar_t *(__cdecl *wtn)(wchar_t *) = (wchar_t *(__cdecl *)(wchar_t *))crt("_wtmpnam");
+    int (__cdecl *tns)(char *, size_t) = (int (__cdecl *)(char *, size_t))crt("tmpnam_s");
+    int (__cdecl *wtns)(wchar_t *, size_t) = (int (__cdecl *)(wchar_t *, size_t))crt("_wtmpnam_s");
+    char *(__cdecl *tpn)(const char *, const char *) = (char *(__cdecl *)(const char *, const char *))crt("_tempnam");
+    wchar_t *(__cdecl *wtpn)(const wchar_t *, const wchar_t *) = (wchar_t *(__cdecl *)(const wchar_t *, const wchar_t *))crt("_wtempnam");
+    char *(__cdecl *mk)(char *) = (char *(__cdecl *)(char *))crt("_mktemp");
+    wchar_t *(__cdecl *wmk)(wchar_t *) = (wchar_t *(__cdecl *)(wchar_t *))crt("_wmktemp");
+    int (__cdecl *mks)(char *, size_t) = (int (__cdecl *)(char *, size_t))crt("_mktemp_s");
+    int (__cdecl *wmks)(wchar_t *, size_t) = (int (__cdecl *)(wchar_t *, size_t))crt("_wmktemp_s");
+    int (__cdecl *penv)(const char *) = (int (__cdecl *)(const char *))crt("_putenv");
+    HMODULE ucrt = LoadLibraryA("ucrtbase.dll");
+    char *(__cdecl *utn)(char *) = (char *(__cdecl *)(char *))GetProcAddress(ucrt, "tmpnam");
+    wchar_t *(__cdecl *uwtn)(wchar_t *) = (wchar_t *(__cdecl *)(wchar_t *))GetProcAddress(ucrt, "_wtmpnam");
+    int (__cdecl *utns)(char *, size_t) = (int (__cdecl *)(char *, size_t))GetProcAddress(ucrt, "tmpnam_s");
+    char *(__cdecl *umk)(char *) = (char *(__cdecl *)(char *))GetProcAddress(ucrt, "_mktemp");
+    if (!tn || !wtn || !tns || !wtns || !tpn || !wtpn || !mk || !wmk || !mks || !wmks || !penv || !utn || !uwtn || !utns || !umk) { CHECK(0); return; }
+    char pid[16], exp[64], buf[64], cwd[MAX_PATH]; wchar_t wbuf[64], wexp[64];
+    b32s(GetCurrentProcessId(), pid);
+    GetCurrentDirectoryA(sizeof cwd, cwd);
+    CHECK(SetCurrentDirectoryA("C:\\windows\\temp"));            /* "\s..." names: the root of C: */
+
+    /* msvcrt.dll tmpnam: "\s<pid>." first, then base-32 extensions; the static buffer is reused */
+    sprintf(exp, "\\s%s.", pid);
+    char *r = tn(NULL);
+    CHECK(r && !strcmp(r, exp));
+    sprintf(exp, "\\s%s.1", pid);
+    CHECK(tn(buf) == buf && !strcmp(buf, exp));
+    char *r2 = tn(NULL);
+    sprintf(exp, "\\s%s.2", pid);
+    CHECK(r2 == r && !strcmp(r2, exp));
+    sprintf(exp, "C:\\s%s.3", pid); touch(exp);                 /* an existing name is skipped */
+    sprintf(exp, "\\s%s.4", pid);
+    CHECK(tn(buf) == buf && !strcmp(buf, exp));
+    sprintf(exp, "C:\\s%s.3", pid); DeleteFileA(exp);
+    swprintf(wexp, 64, L"\\s%hs.5", pid);                       /* _wtmpnam shares tmpnam's counter */
+    CHECK(wtn(wbuf) == wbuf && !wcscmp(wbuf, wexp));
+    for (int i = 6; i < 0x40; i++) tn(buf);
+    sprintf(exp, "\\s%s.20", pid);                               /* 0x40 in base 32 */
+    CHECK(!strcmp(tn(NULL), exp));
+    /* tmpnam_s: its own counter, sizes checked */
+    sprintf(exp, "\\s%s.", pid);
+    CHECK(tns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
+    swprintf(wexp, 64, L"\\s%hs.1", pid);
+    CHECK(wtns(wbuf, 64) == 0 && !wcscmp(wbuf, wexp));
+    errno = 0; CHECK(tns(NULL, 10) == EINVAL && errno == EINVAL);
+    strcpy(buf, "x"); errno = 0; CHECK(tns(buf, 0) == EINVAL && errno == EINVAL && buf[0] == 'x');
+    strcpy(buf, "xyz"); errno = 0; CHECK(tns(buf, 3) == ERANGE && errno == ERANGE && buf[0] == 0);
+    errno = 0; CHECK(wtns(NULL, 10) == EINVAL && errno == EINVAL);
+    /* the UCRT: in GetTempPath, "s" for tmpnam, "u" for tmpnam_s, the first extension ".0" */
+    char tp[MAX_PATH]; GetTempPathA(sizeof tp, tp);
+    sprintf(exp, "%ss%s.0", tp, pid);
+    r = utn(NULL);
+    CHECK(r && !strcmp(r, exp));
+    sprintf(exp, "%ss%s.1", tp, pid);
+    CHECK(utn(buf) == buf && !strcmp(buf, exp));
+    swprintf(wexp, 64, L"%hss%hs.2", tp, pid);
+    CHECK(uwtn(wbuf) == wbuf && !wcscmp(wbuf, wexp));
+    sprintf(exp, "%su%s.0", tp, pid);
+    CHECK(utns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
+    errno = 0; CHECK(utns(buf, 5) == ERANGE && errno == ERANGE && buf[0] == 0);
+
+    /* _tempnam: TMP first (when it exists), then dir, then the root; prefix + a decimal number */
+    char tmpv[MAX_PATH]; DWORD tl = GetEnvironmentVariableA("TMP", tmpv, sizeof tmpv);
+    CHECK(tl > 0);
+    char *a = tpn("C:\\windows", "stq"), *b = tpn("C:\\nonexistent", "stq");
+    size_t pl = strlen(tmpv);
+    CHECK(a && b && !strncmp(a, tmpv, pl) && a[pl] == '\\' && !strncmp(a + pl + 1, "stq", 3));
+    CHECK(a && b && atoi(b + pl + 4) == atoi(a + pl + 4) + 1 && strspn(a + pl + 4, "0123456789") == strlen(a + pl + 4));
+    free(a); free(b);
+    a = tpn(NULL, NULL);                                         /* no prefix: just the number */
+    CHECK(a && a[pl] == '\\' && strspn(a + pl + 1, "0123456789") == strlen(a + pl + 1) && strlen(a + pl + 1) > 0);
+    if (a) { int n = atoi(a + pl + 1); sprintf(exp, "%s\\%d", tmpv, n + 1); touch(exp);   /* an existing name is skipped */
+             char *c = tpn(NULL, NULL); CHECK(c && atoi(c + pl + 1) == n + 2); free(c); DeleteFileA(exp); }
+    free(a);
+    penv("TMP=C:\\does\\not\\exist");
+    a = tpn("C:\\windows\\", "ab");                              /* dir already ends in a backslash */
+    CHECK(a && !strncmp(a, "C:\\windows\\ab", 13) && a[13] >= '0' && a[13] <= '9');
+    free(a);
+    penv("TMP=");
+    a = tpn("C:\\nope", "ab");                                   /* neither TMP nor dir: the root */
+    CHECK(a && !strncmp(a, "\\ab", 3) && a[3] >= '0' && a[3] <= '9');
+    free(a);
+    wchar_t *w = wtpn(L"C:\\windows", L"w\x20ac");
+    CHECK(w && !wcsncmp(w, L"C:\\windows\\w\x20ac", 13) && w[13] >= '0' && w[13] <= '9');
+    free(w);
+    sprintf(exp, "TMP=%s", tmpv); penv(exp);
+    w = wtpn(NULL, L"p");
+    CHECK(w && w[pl] == '\\' && w[pl + 1] == 'p');
+    free(w);
+
+    /* _mktemp: the X's become a letter and the thread id's last five digits */
+    SetCurrentDirectoryA(cwd);
+    unsigned id = GetCurrentThreadId() % 100000;
+    char t1[32] = "fnXXXXXX", e1[32];
+    sprintf(e1, "fna%05u", id);
+    CHECK(mk(t1) == t1 && !strcmp(t1, e1));
+    touch(e1);
+    strcpy(t1, "fnXXXXXX"); sprintf(exp, "fnb%05u", id);
+    CHECK(mk(t1) == t1 && !strcmp(t1, exp));                     /* "fna..." exists: the next letter */
+    strcpy(t1, "XXXXXX"); sprintf(exp, "a%05u", id);
+    CHECK(mk(t1) == t1 && !strcmp(t1, exp));
+    strcpy(t1, "fnXXXXXXX");                                     /* only the last six X's take part */
+    sprintf(e1, "fnXa%05u", id);
+    CHECK(mk(t1) == t1 && !strcmp(t1, e1));
+    /* misuse */
+    errno = 0; CHECK(mk(NULL) == NULL && errno == EINVAL);
+    strcpy(t1, "fnXXXXX"); errno = 0;                            /* five X's: msvcrt.dll keeps the digits it wrote */
+    sprintf(exp, "fn%05u", id);
+    CHECK(mk(t1) == NULL && errno == EINVAL && !strcmp(t1, exp));
+    strcpy(t1, "fnXXXXXXy"); errno = 0;
+    CHECK(mk(t1) == NULL && errno == EINVAL && !strcmp(t1, "fnXXXXXXy"));
+    strcpy(t1, ""); errno = 0;
+    CHECK(mk(t1) == NULL && errno == EINVAL);
+    {   /* another thread: its own id */
+        HANDLE th = CreateThread(NULL, 0, mktemp_thread, (void *)mk, 0, NULL);
+        WaitForSingleObject(th, 5000); DWORD tid = 0; GetExitCodeThread(th, &tid); CloseHandle(th);
+        sprintf(exp, "qa%05u", (unsigned)(tid % 100000));
+        CHECK(tid && !strcmp(mt_thread_name, exp));
+    }
+    /* all 26 names taken */
+    char names[26][32];
+    for (int i = 0; i < 26; i++) { sprintf(names[i], "z%c%05u", 'a' + i, id); if (i) touch(names[i]); }
+    strcpy(t1, "zXXXXXX");
+    CHECK(mk(t1) == t1 && !strcmp(t1, names[0]));
+    touch(names[0]);
+    strcpy(t1, "zXXXXXX"); errno = 0;
+    CHECK(mk(t1) == NULL && errno == EEXIST && !strcmp(t1, names[25]));    /* msvcrt.dll: the last name tried stays */
+    strcpy(t1, "zXXXXXX"); errno = 0;
+    CHECK(mks(t1, sizeof t1) == EEXIST && errno == EEXIST && t1[0] == 0);  /* _mktemp_s empties it */
+    strcpy(t1, "zXXXXXX"); errno = 0;
+    CHECK(umk(t1) == NULL && errno == EEXIST && t1[0] == 0);               /* so does the UCRT's _mktemp */
+    for (int i = 0; i < 26; i++) DeleteFileA(names[i]);
+    sprintf(e1, "fna%05u", id); DeleteFileA(e1);
+    /* _mktemp_s */
+    strcpy(t1, "fnXXXXXX"); sprintf(exp, "fna%05u", id);
+    CHECK(mks(t1, 9) == 0 && !strcmp(t1, exp));
+    errno = 0; CHECK(mks(NULL, 9) == EINVAL && errno == EINVAL);
+    strcpy(t1, "fnXXXXXX"); errno = 0;
+    CHECK(mks(t1, 0) == EINVAL && errno == EINVAL && t1[0] == 'f');
+    strcpy(t1, "fnXXXXXX"); errno = 0;
+    CHECK(mks(t1, 8) == EINVAL && errno == EINVAL && t1[0] == 0);         /* not terminated within the size */
+    strcpy(t1, "fnXXXXX"); errno = 0;
+    CHECK(mks(t1, sizeof t1) == EINVAL && errno == EINVAL && t1[0] == 0);  /* five X's: emptied */
+    strcpy(t1, "XXXXX"); errno = 0;
+    CHECK(mks(t1, sizeof t1) == EINVAL && t1[0] == 0);
+    strcpy(t1, "XXXXXX");
+    CHECK(mks(t1, 6) == EINVAL && t1[0] == 0);
+    strcpy(t1, "XXXXXX"); sprintf(exp, "a%05u", id);
+    CHECK(mks(t1, 7) == 0 && !strcmp(t1, exp));
+    strcpy(t1, "fnXXXXXX"); CHECK(umk(t1) == t1 && !strncmp(t1, "fna", 3));
+    strcpy(t1, "fnXXXXX"); CHECK(umk(t1) == NULL && t1[0] == 0);
+    /* the wide forms */
+    wchar_t wt[32] = L"w\x20acXXXXXX";
+    swprintf(wexp, 64, L"w\x20ac" L"a%05u", id);
+    CHECK(wmk(wt) == wt && !wcscmp(wt, wexp));
+    wcscpy(wt, L"wXXXX"); errno = 0;
+    CHECK(wmk(wt) == NULL && errno == EINVAL);
+    wcscpy(wt, L"w\x20acXXXXXX");
+    CHECK(wmks(wt, 32) == 0 && !wcscmp(wt, wexp));
+    wcscpy(wt, L"wXXXXX"); errno = 0;
+    CHECK(wmks(wt, 32) == EINVAL && errno == EINVAL && wt[0] == 0);
+    errno = 0; CHECK(wmks(NULL, 4) == EINVAL && errno == EINVAL);
+    /* tmpnam's counter runs out after TMP_MAX names (base 32 "vvu" is the last) */
+    SetCurrentDirectoryA("C:\\windows\\temp");
+    char *last = NULL; int n = 0;
+    while ((r = tn(buf)) && n < 40000) { last = r; n++; }
+    sprintf(exp, "\\s%s.vvu", pid);
+    CHECK(!r && last && !strcmp(buf, exp));
+    CHECK(wtn(wbuf) == NULL);                                    /* shared with _wtmpnam */
+    SetCurrentDirectoryA(cwd);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1771,6 +1951,7 @@ int main(int argc, char **argv)
     test_itoa();
     test_conv_case();
     test_ftol();
+    test_tempnames();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

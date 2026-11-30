@@ -256,28 +256,117 @@ static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, s
 }
 static CDECL void tt__searchenv(const char *file, const char *var, char *buf) { tt__searchenv_s(file, var, buf, 260); }
 
-/* temporary names in the Windows temp directory, unique when generated */
-static std::string temp_name(const char *dir, const char *prefix)
+/* ---- temporary names, as the Windows CRTs form them ----
+ * tmpnam: msvcrt.dll "\s<pid>." then "\s<pid>.1" ... (base 32, names in the current drive's root, TMP_MAX
+ * 32767 names); the UCRT "<GetTempPath>s<pid>.0", ".1", ... ("u" for tmpnam_s, INT_MAX names). Each
+ * function has its own counter, the narrow and wide forms share it. _tempnam: TMP if it names an existing
+ * directory, else dir, else the root; prefix plus a decimal sequence number, no extension. _mktemp: the
+ * last five X's become the thread id's last five digits, the X before them a letter 'a'..'z' for the
+ * first name that does not exist.
+ * (bugs: tmpnam returned "<temp>\s<hex>.tmp" in every CRT; _tempnam preferred dir over TMP and put
+ * "tt" before the number when prefix was NULL; _mktemp(_s), _wmktemp(_s), _wtmpnam(_s) did not exist) */
+constexpr int EEXIST_ = 17;
+std::string b32(unsigned v) { std::string s; for (; v; v >>= 5) s.insert(s.begin(), "0123456789abcdefghijklmnopqrstuv"[v & 31]); return s; }
+/* _access(name, 0) fails, and not with EACCES; the thread's last error is left alone */
+static bool name_free(const std::string &n)
 {
-    static unsigned counter;
-    char tmp[260];
-    auto attrs = k32<DWORD (WINAPI *)(const char *)>("GetFileAttributesA");
-    std::string d;
-    if (dir && *dir && attrs(dir) != 0xFFFFFFFF && (attrs(dir) & 0x10)) d = dir;
-    else { k32<DWORD (WINAPI *)(DWORD, char *)>("GetTempPathA")(sizeof tmp, tmp); d = tmp; }
-    if (!d.empty() && d.back() != '\\') d += '\\';
-    for (int i = 0; i < 100000; i++) {
-        char n[64];
-        snprintf(n, sizeof n, "%s%x.tmp", prefix ? prefix : "tt", __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED) ^ (unsigned)getpid());
-        std::string full = d + n;
-        if (attrs(full.c_str()) == 0xFFFFFFFF) return full;
+    static DWORD (WINAPI *attrs)(const char *); static DWORD (WINAPI *gle)(void); static void (WINAPI *sle)(DWORD);
+    if (!attrs) { gle = k32<DWORD (WINAPI *)(void)>("GetLastError"); sle = k32<void (WINAPI *)(DWORD)>("SetLastError"); attrs = k32<DWORD (WINAPI *)(const char *)>("GetFileAttributesA"); }
+    DWORD saved = gle();
+    bool r = attrs(n.c_str()) == 0xFFFFFFFF && gle() != 5 /* ERROR_ACCESS_DENIED */;
+    sle(saved);
+    return r;
+}
+static bool path_exists(const char *p)
+{
+    if (!p || !*p) return false;
+    DWORD (WINAPI *attrs)(const char *) = k32<DWORD (WINAPI *)(const char *)>("GetFileAttributesA");
+    DWORD (WINAPI *gle)(void) = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    void (WINAPI *sle)(DWORD) = k32<void (WINAPI *)(DWORD)>("SetLastError");
+    DWORD saved = gle();
+    bool r = attrs(p) != 0xFFFFFFFF;
+    sle(saved);
+    return r;
+}
+enum { TN_MS, TN_MS_S, TN_UCRT, TN_UCRT_S };
+static unsigned tn_counter[4];
+/* the next free name of a kind; false once its counter has run out */
+static bool tmpnam_next(int kind, std::string &out)
+{
+    bool s = kind == TN_MS_S || kind == TN_UCRT_S, ucrt = kind >= TN_UCRT;
+    unsigned max = s ? 2147483647u : 32767u;
+    std::string base;
+    if (ucrt) {
+        char tmp[262];
+        DWORD n = k32<DWORD (WINAPI *)(DWORD, char *)>("GetTempPathA")(sizeof tmp, tmp);
+        if (!n || n >= sizeof tmp) return false;
+        base = tmp;
+        base += s ? 'u' : 's';
+    } else base = "\\s";
+    base += b32(k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId")()) + ".";
+    for (;;) {
+        unsigned n = __atomic_load_n(&tn_counter[kind], __ATOMIC_RELAXED);
+        do { if (n >= max) return false; } while (!__atomic_compare_exchange_n(&tn_counter[kind], &n, n + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        out = base + (n || !ucrt ? b32(n) : "0");     /* msvcrt.dll's first name has an empty extension */
+        if (name_free(out)) return true;
     }
-    return "";
+}
+template <class C> static void put_name(C *d, const std::string &n)
+{
+    if constexpr (sizeof(C) == 1) memcpy(d, n.c_str(), n.size() + 1);
+    else { int w = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0); tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, w); }
+}
+template <class C> static size_t name_len(const std::string &n) { return sizeof(C) == 1 ? n.size() : (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1; }
+template <class C> static C *tmpnam_impl(C *buf, int kind)
+{
+    static __thread C tls[2][262];
+    std::string n;
+    if (!tmpnam_next(kind, n)) return nullptr;
+    C *d = buf ? buf : tls[kind >= TN_UCRT];
+    if (!buf && name_len<C>(n) >= 262) return nullptr;
+    put_name(d, n);
+    return d;
+}
+template <class C> static int tmpnam_s_impl(C *buf, size_t size, int kind)
+{
+    if (!buf || !size) return fail(EINVAL_);
+    std::string n;
+    if (!tmpnam_next(kind, n)) { buf[0] = 0; return fail(EEXIST_); }
+    if (name_len<C>(n) + 1 > size) { buf[0] = 0; return fail(ERANGE_); }
+    put_name(buf, n);
+    return 0;
+}
+static CDECL char *tt_tmpnam(char *b) { return tmpnam_impl(b, TN_MS); }
+static CDECL WCHAR *tt__wtmpnam(WCHAR *b) { return tmpnam_impl(b, TN_MS); }
+static CDECL int tt_tmpnam_s(char *b, size_t n) { return tmpnam_s_impl(b, n, TN_MS_S); }
+static CDECL int tt__wtmpnam_s(WCHAR *b, size_t n) { return tmpnam_s_impl(b, n, TN_MS_S); }
+static CDECL char *ucrt_tmpnam(char *b) { return tmpnam_impl(b, TN_UCRT); }
+static CDECL WCHAR *ucrt__wtmpnam(WCHAR *b) { return tmpnam_impl(b, TN_UCRT); }
+static CDECL int ucrt_tmpnam_s(char *b, size_t n) { return tmpnam_s_impl(b, n, TN_UCRT_S); }
+static CDECL int ucrt__wtmpnam_s(WCHAR *b, size_t n) { return tmpnam_s_impl(b, n, TN_UCRT_S); }
+
+static unsigned tempnam_off = 1;
+static bool tempnam_u8(const char *dir, const char *prefix, std::string &out)
+{
+    char *tmp = tt_env_get("TMP");
+    std::string d;
+    if (path_exists(tmp)) d = tmp;
+    else if (path_exists(dir)) d = dir;
+    else if (path_exists("\\")) d = "\\";
+    free(tmp);
+    if (d.empty()) return false;
+    if (d.back() != '\\' && d.back() != '/') d += '\\';
+    if (prefix) d += prefix;
+    for (unsigned tries = 0; tries <= 32767; tries++) {
+        out = d + std::to_string(__atomic_add_fetch(&tempnam_off, 1, __ATOMIC_RELAXED));
+        if (name_free(out)) return true;
+    }
+    return false;
 }
 static CDECL char *tt__tempnam(const char *dir, const char *prefix)
 {
-    std::string n = temp_name(dir, prefix);
-    if (n.empty()) return nullptr;
+    std::string n;
+    if (!tempnam_u8(dir, prefix, n)) return nullptr;
     CRT(malloc, void *(CDECL *)(size_t));
     char *r = (char *)malloc_(n.size() + 1);
     if (r) memcpy(r, n.c_str(), n.size() + 1);
@@ -285,31 +374,73 @@ static CDECL char *tt__tempnam(const char *dir, const char *prefix)
 }
 static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)
 {
-    std::string n = temp_name(dir ? u8(dir).c_str() : nullptr, prefix ? u8(prefix).c_str() : nullptr);
-    if (n.empty()) return nullptr;
+    std::string n, d = u8(dir), p = u8(prefix);
+    if (!tempnam_u8(dir ? d.c_str() : nullptr, prefix ? p.c_str() : nullptr, n)) return nullptr;
     int len = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0);
     CRT(malloc, void *(CDECL *)(size_t));
     WCHAR *r = (WCHAR *)malloc_((size_t)len * 2);
     if (r) tt_utf8_to_utf16(n.c_str(), -1, r, len);
     return r;
 }
-static CDECL char *tt_tmpnam(char *buf)
+
+template <class C> static bool templ_free(const C *t)
 {
-    static __thread char tls[260];
-    std::string n = temp_name(nullptr, "s");
-    if (n.empty()) return nullptr;
-    char *d = buf ? buf : tls;
-    snprintf(d, 260, "%s", n.c_str());
-    return d;
+    if constexpr (sizeof(C) == 1) return name_free(t);
+    else return name_free(u8((const WCHAR *)t));
 }
-static CDECL int tt_tmpnam_s(char *buf, size_t n)
+static unsigned mktemp_id(void) { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
+/* msvcrt.dll's _mktemp: a template with too few X's keeps the digits written so far; when all 26 names
+ * exist it is left as the last one tried */
+template <class C> static C *mktemp_msvcrt(C *t)
 {
-    if (!buf || !n) return fail(EINVAL_);
-    std::string s = temp_name(nullptr, "s");
-    if (s.size() + 1 > n) { buf[0] = 0; return fail(ERANGE_); }
-    memcpy(buf, s.c_str(), s.size() + 1);
-    return 0;
+    if (!t) { fail(EINVAL_); return nullptr; }
+    unsigned number = mktemp_id();
+    C *p = t;
+    while (*p) p++;
+    int xcount = 0;
+    while (p > t && p[-1] == 'X' && xcount < 5) { *--p = (C)('0' + number % 10); number /= 10; xcount++; }
+    if (p == t || p[-1] != 'X' || xcount < 5) { fail(EINVAL_); return nullptr; }
+    p--;
+    for (C letter = 'a'; letter <= 'z'; letter++) {
+        *p = letter;
+        if (templ_free(t)) return t;
+    }
+    fail(EEXIST_);
+    return nullptr;
 }
+/* _mktemp_s (and the UCRT's _mktemp): the size is checked, and every failure empties the template */
+template <class C> static int mktemp_s_impl(C *t, size_t size)
+{
+    if (!t || !size) return fail(EINVAL_);
+    size_t len = 0;
+    while (len < size && t[len]) len++;
+    if (len >= size) { t[0] = 0; return fail(EINVAL_); }        /* not terminated within size */
+    if (len < 6 || size <= 6) { t[0] = 0; return fail(EINVAL_); }
+    unsigned number = mktemp_id();
+    C *p = t + len;
+    int xcount = 0;
+    while (p > t && p[-1] == 'X' && xcount < 5) { *--p = (C)('0' + number % 10); number /= 10; xcount++; }
+    if (p == t || p[-1] != 'X' || xcount < 5) { t[0] = 0; return fail(EINVAL_); }
+    p--;
+    for (C letter = 'a'; letter <= 'z'; letter++) {
+        *p = letter;
+        if (templ_free(t)) return 0;
+    }
+    t[0] = 0;
+    return fail(EEXIST_);
+}
+static CDECL char *tt__mktemp(char *t) { return mktemp_msvcrt(t); }
+static CDECL WCHAR *tt__wmktemp(WCHAR *t) { return mktemp_msvcrt(t); }
+static CDECL int tt__mktemp_s(char *t, size_t n) { return mktemp_s_impl(t, n); }
+static CDECL int tt__wmktemp_s(WCHAR *t, size_t n) { return mktemp_s_impl(t, n); }
+template <class C> static C *ucrt_mktemp(C *t)
+{
+    if (!t) { fail(EINVAL_); return nullptr; }
+    size_t n = 0; while (t[n]) n++;
+    return mktemp_s_impl(t, n + 1) ? nullptr : t;
+}
+static CDECL char *ucrt__mktemp(char *t) { return ucrt_mktemp(t); }
+static CDECL WCHAR *ucrt__wmktemp(WCHAR *t) { return ucrt_mktemp(t); }
 
 /* ================================================================== time */
 extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst);   /* src/msvcrt.cpp */
@@ -538,7 +669,8 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
     TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
-    TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
+    TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_wtmpnam), TT_X(_wtmpnam_s), TT_X(_mktemp), TT_X(_wmktemp), TT_X(_mktemp_s),
+    TT_X(_wmktemp_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
     { "_ftime", TT_64 ? (void *)tt__ftime64 : (void *)tt__ftime32 }, TT_X(_difftime64), TT_X(_difftime32),
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
@@ -553,4 +685,6 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
 TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_stat32", (void *)ucrt__stat32 }, { "_wstat32", (void *)ucrt__wstat32 }, { "_stat32i64", (void *)ucrt__stat32i64 },
     { "_wstat32i64", (void *)ucrt__wstat32i64 }, { "_stat64i32", (void *)ucrt__stat64i32 }, { "_wstat64i32", (void *)ucrt__wstat64i32 },
-    { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 })
+    { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 },
+    { "tmpnam", (void *)ucrt_tmpnam }, { "_wtmpnam", (void *)ucrt__wtmpnam }, { "tmpnam_s", (void *)ucrt_tmpnam_s },
+    { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp }, { "_wmktemp", (void *)ucrt__wmktemp })
