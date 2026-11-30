@@ -136,14 +136,6 @@ static CDECL int tt_wmemcpy_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
     memcpy(d, s, n * sizeof(WCHAR));
     return 0;
 }
-static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
-{
-    if (!n) return 0;
-    if (!d || !s) return fail(EINVAL_);
-    if (n > dn) return fail(ERANGE_);
-    memmove(d, s, n * sizeof(WCHAR));
-    return 0;
-}
 
 /* ------------------------------------------------------------------ errors and time as text */
 static CDECL int tt__wcserror_s(WCHAR *buf, size_t n, int e)
@@ -168,35 +160,6 @@ static CDECL int tt___wcserror_s(WCHAR *buf, size_t n, const WCHAR *prefix)
     buf[o] = 0;
     return 0;
 }
-namespace { struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; }; }
-static int ctime_into(char *b, size_t n, int64_t t)
-{
-    if (!b || !n) return fail(EINVAL_);
-    b[0] = 0;
-    if (n < 26) return fail(ERANGE_);
-    if (t < 0) return fail(EINVAL_);
-    ms_tm *m = crt<ms_tm *(CDECL *)(const int64_t *)>("_localtime64")(&t);
-    if (!m) return fail(EINVAL_);
-    static const char *const day[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-    static const char *const mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-    snprintf(b, n, "%s %s %02d %02d:%02d:%02d %04d\n", day[m->tm_wday % 7], mon[m->tm_mon % 12], m->tm_mday, m->tm_hour, m->tm_min, m->tm_sec, m->tm_year + 1900);
-    return 0;
-}
-static CDECL int tt__ctime64_s(char *b, size_t n, const int64_t *t) { if (!t) { if (b && n) b[0] = 0; return fail(EINVAL_); } return ctime_into(b, n, *t); }
-static CDECL int tt__ctime32_s(char *b, size_t n, const int32_t *t) { if (!t) { if (b && n) b[0] = 0; return fail(EINVAL_); } return ctime_into(b, n, *t); }
-static CDECL int tt__wctime64_s(WCHAR *b, size_t n, const int64_t *t)
-{
-    char a[32];
-    if (!b || !n) return fail(EINVAL_);
-    b[0] = 0;
-    if (!t) return fail(EINVAL_);
-    if (n < 26) return fail(ERANGE_);
-    int r = ctime_into(a, sizeof a, *t);
-    if (r) return r;
-    for (size_t i = 0; ; i++) { b[i] = (WCHAR)(unsigned char)a[i]; if (!a[i]) break; }
-    return 0;
-}
-static CDECL int tt__wctime32_s(WCHAR *b, size_t n, const int32_t *t) { int64_t v = t ? *t : 0; return tt__wctime64_s(b, n, t ? &v : nullptr); }
 namespace { struct ms_timespec32 { int32_t tv_sec; LONG tv_nsec; }; }
 static CDECL int tt__timespec32_get(ms_timespec32 *ts, int base)
 {
@@ -333,8 +296,8 @@ TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_isnanf), TT_X(_finitef), TT_X(_copysignf), TT_X(_nextafterf), TT_X(_logbf), TT_X(_chgsignf), TT_X(_chgsignl),
     TT_X(_copysignl),
     TT_X(lldiv), TT_X(imaxdiv), TT_X(imaxabs), TT_X(strtoimax), TT_X(strtoumax), TT_X(wcstoimax), TT_X(wcstoumax),
-    TT_X(_ui64toa_s), TT_X(wmemcpy_s), TT_X(wmemmove_s),
-    TT_X(_wcserror_s), TT_X(__wcserror_s), TT_X(_ctime64_s), TT_X(_ctime32_s), TT_X(_wctime64_s), TT_X(_wctime32_s),
+    TT_X(_ui64toa_s), TT_X(wmemcpy_s),
+    TT_X(_wcserror_s), TT_X(__wcserror_s),
     TT_X(_timespec32_get),
     TT_X(_aligned_offset_malloc), TT_X(_aligned_offset_realloc), TT_X(_aligned_offset_recalloc), TT_X(_heapmin),
     TT_X(_kbhit), { "_getch", (void *)tt__getch_conio }, TT_X(_ungetch), TT_X(_ungetwch), TT_X(_getwch), TT_X(_putch), TT_X(_putwch), TT_X(_getche), TT_X(_getwche),

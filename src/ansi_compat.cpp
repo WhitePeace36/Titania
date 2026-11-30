@@ -3,7 +3,7 @@
  * these as unresolved import stubs): user32 character tests and case mapping, GetKeyNameTextA,
  * SetClassLong(Ptr)A, accelerator tables, tabbed text, SendNotifyMessageA, DDE lParam packing,
  * context help ids, GrayString, DrawState, WinHelp; kernel32 GlobalFlags/LocalFlags,
- * GetShortPathNameA; advapi32 RegSetValueA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
+ * GetShortPathNameA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
  * StrFormatKBSizeA; uxtheme GetThemeSysColor; winspool printers (none exist).
  *
  * The ANSI code page is UTF-8 (GetACP), so single-byte character functions act on ASCII and
@@ -304,13 +304,6 @@ static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
     to_ansi(b.data(), (int)k, d, (int)n);
     return (DWORD)al;
 }
-static WINAPI LONG tt_RegSetValueA(HANDLE k, LPCSTR sub, DWORD type, LPCSTR data, DWORD len)
-{
-    (void)len;
-    if (type != 1 /* REG_SZ */ || !data) return 87;   /* ERROR_INVALID_PARAMETER */
-    tt::U16 s(sub ? sub : ""), d(data);
-    return api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, LPCWSTR, DWORD)>("advapi32", "RegSetValueW")(k, sub ? s.c_str() : nullptr, type, d.c_str(), 0);
-}
 
 /* ------------------------------------------------------------------ shell32, shlwapi, uxtheme */
 
@@ -362,7 +355,6 @@ TT_EXPORTS("user32", ansi_compat_user,
     TT_X(ReuseDDElParam), TT_X(SetWindowContextHelpId), TT_X(GetWindowContextHelpId), TT_X(WinHelpW), TT_X(WinHelpA),
     TT_X(TabbedTextOutA), TT_X(GetTabbedTextExtentA), TT_X(GrayStringW), TT_X(GrayStringA), TT_X(DrawStateW), TT_X(DrawStateA))
 TT_EXPORTS("kernel32", ansi_compat_k32, TT_X(GlobalFlags), TT_X(LocalFlags), TT_X(GetShortPathNameA))
-TT_EXPORTS("advapi32", ansi_compat_adv, TT_X(RegSetValueA))
 TT_EXPORTS("shell32", ansi_compat_shell, TT_X(SHGetFileInfoA), TT_X(SHAddToRecentDocs))
 TT_EXPORTS("shlwapi", ansi_compat_shlwapi, TT_X(StrFormatKBSizeA))
 TT_EXPORTS("uxtheme", ansi_compat_uxtheme, TT_X(GetThemeSysColor))

@@ -597,7 +597,10 @@ static void test_calendars(void)
     SetLastError(0xdead);
     CHECK(!GetCalendarInfoA(0x409, CAL_GREGORIAN, CAL_SDAYNAME2, a, 4, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(GetCalendarInfoEx(L"en-US", CAL_GREGORIAN, NULL, CAL_SMONTHNAME2, b, 128, NULL) && !wcscmp(b, L"February"));
-    CHECK(GetCalendarInfoEx(LOCALE_NAME_USER_DEFAULT, CAL_GREGORIAN, NULL, CAL_SMONTHNAME3, b, 128, NULL) && !wcscmp(b, L"March"));
+    {   /* the user default locale's name for March (any user locale: run_tests also runs this as de-AT) */
+        WCHAR um[64]; CHECK(GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SMONTHNAME3, um, 64) > 1);
+        CHECK(GetCalendarInfoEx(LOCALE_NAME_USER_DEFAULT, CAL_GREGORIAN, NULL, CAL_SMONTHNAME3, b, 128, NULL) && !wcscmp(b, um));
+    }
     SetLastError(0xdead);
     CHECK(!GetCalendarInfoEx(L"xx-INVALID", CAL_GREGORIAN, NULL, CAL_SMONTHNAME2, b, 128, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 
