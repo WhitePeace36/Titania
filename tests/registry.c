@@ -896,6 +896,25 @@ static void test_wow64(void)
         }
     }
 
+    /* bug: the parents of shared keys were missing in the 32-bit view, so opening Microsoft\Cryptography
+     * and then Calais below it failed with ERROR_FILE_NOT_FOUND; Windows has them in both views */
+    {
+        static const char *const parents[] = { "Microsoft\\Cryptography", "Microsoft\\Cryptography\\Calais", "Microsoft\\CTF",
+            "Microsoft\\Notepad", "Microsoft\\Shared Tools", "Microsoft\\Windows\\CurrentVersion\\Telephony",
+            "Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors", "Microsoft\\Windows\\CurrentVersion\\Explorer" };
+        for (size_t i = 0; i < sizeof parents / sizeof *parents; i++) {
+            char p[MAX_PATH];
+            snprintf(p, sizeof p, "Software\\Wow6432Node\\%s", parents[i]);
+            CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, p, 0, KEY_READ | KEY_WOW64_64KEY, &k) == 0, "%s exists", p);
+            RegCloseKey(k);
+        }
+        put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Notepad\\DefaultFonts\\TitaniaWowF4", KEY_WOW64_64KEY, 16);
+        CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Notepad", 0, KEY_READ | KEY_WOW64_32KEY, &k), "32-bit Notepad");
+        CHECK_VIEW(k, "DefaultFonts\\TitaniaWowF4", 0, 16);   /* stepwise: the shared key below the 32-bit parent */
+        RegCloseKey(k);
+        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Notepad\\DefaultFonts\\TitaniaWowF4", KEY_WOW64_64KEY, 0);
+    }
+
     /* default content: what each view reports, as on Windows */
     char buf[MAX_PATH];
     n = sizeof buf;

@@ -955,6 +955,7 @@ void seed_volatile(Key *m)
     reg.loading = was;
 }
 void migrate_wow64();
+void seed_shared_parents(Key *wow);
 /* persistent defaults: only written when missing so users/games can change them */
 void seed_defaults()
 {
@@ -963,7 +964,7 @@ void seed_defaults()
     Key *tk = walk(m, u"Software\\Titania", true);
     bool migrate = !has(tk, u"Wow64Views") && has(walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion", true), u"ProductName");
     /* the 32-bit view's root (WOW64 registry views) and its Classes keys, as on Windows */
-    walk(m, u"Software\\Wow6432Node", true);
+    seed_shared_parents(walk(m, u"Software\\Wow6432Node", true));
     for (const char16_t *k : { u"Software\\Classes\\Wow6432Node\\CLSID", u"Software\\Classes\\Wow6432Node\\Interface",
                               u"Software\\Classes\\Wow6432Node\\DirectShow", u"Software\\Classes\\Wow6432Node\\Media Type",
                               u"Software\\Classes\\Wow6432Node\\MediaFoundation" })
@@ -1305,6 +1306,14 @@ const SharedNode sh_ms[] = { SN("COM3"), SNK("Cryptography", sh_crypto), SNK("CT
 const SharedNode sh_software[] = { SN("Clients"), SNK("Microsoft", sh_ms), SN("Policies"), SN("RegisteredApplications") };
 #undef SN
 #undef SNK
+/* the parents of shared keys exist in both views on Windows: a 32-bit program opening
+ * Microsoft\Cryptography and then Calais below it must find the first one in Wow6432Node */
+void seed_shared_parents_below(Key *k, const SharedNode *level, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (level[i].kids) seed_shared_parents_below(child(k, utf16(level[i].name), true), level[i].kids, level[i].nkids);
+}
+void seed_shared_parents(Key *wow) { seed_shared_parents_below(wow, sh_software, sizeof sh_software / sizeof *sh_software); }
 /* how the path c[0..n) below Software relates to the shared keys: 1 it is one or lies below one, 2 it
  * lies above one (a parent of a shared key), 0 neither */
 int shared_rel(const Comp *c, size_t n)
