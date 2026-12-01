@@ -92,10 +92,6 @@ void akey_publish(cng_akey *k) { publish(k, MAGIC_AKEY); }
 void akey_put(cng_akey *k) { if (k && k->magic.load() == MAGIC_AKEY) obj_destroy<cng_akey>(k, MAGIC_AKEY); else if (k) obj_put(k); }
 /* the key strength Windows reports: the size, except curve25519 (253) */
 int akey_strength(const cng_akey *k) { return k->curve >= 0 ? curves[k->curve].strength : k->bits; }
-/* the provider kind of an algorithm name, for NCrypt */
-/* NCrypt's helpers: the OpenSSL group and Windows name of a NIST curve size */
-const char *ec_group(int bits) { int c = curve_of_bits(bits); return c < 0 ? nullptr : curves[c].ossl; }
-const char *ec_curve_name(int bits) { int c = curve_of_bits(bits); return c < 0 ? "" : curves[c].win; }
 bool asym_alg_init(cng_alg *a, const std::string &n) { const alg_desc *d = alg_find(n); if (!d || !d->asym) return false; a->d = d; return true; }
 
 struct bn_guard { BIGNUM *b = nullptr; ~bn_guard() { BN_clear_free(b); } };

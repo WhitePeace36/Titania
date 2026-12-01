@@ -582,7 +582,9 @@ TT_EXPORTS("ncrypt", ncrypt,
     TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptIsKeyHandle), TT_X(NCryptFreeBuffer), TT_X(NCryptIsAlgSupported),
     TT_X(NCryptCreatePersistedKey), TT_X(NCryptFinalizeKey), TT_X(NCryptOpenKey), TT_X(NCryptDeleteKey), TT_X(NCryptGetProperty), TT_X(NCryptSetProperty),
     TT_X(NCryptImportKey), TT_X(NCryptExportKey), TT_X(NCryptSignHash), TT_X(NCryptVerifySignature), TT_X(NCryptEncrypt), TT_X(NCryptDecrypt),
-    TT_X(NCryptCreateClaim), TT_X(NCryptEnumAlgorithms), TT_X(NCryptEnumKeys), TT_X(NCryptTranslateHandle))
+    TT_X(NCryptCreateClaim), TT_X(NCryptEnumAlgorithms), TT_X(NCryptEnumKeys), TT_X(NCryptTranslateHandle),
+    TT_X(NCryptSecretAgreement), TT_X(NCryptDeriveKey), TT_X(NCryptKeyDerivation), TT_X(NCryptVerifyClaim), TT_X(NCryptNotifyChangeKey),
+    TT_X(NCryptEnumStorageProviders))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
     TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
