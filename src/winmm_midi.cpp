@@ -176,29 +176,35 @@ void ring_get(uint32_t at, void *dst, uint32_t n)
  * settles) while device/QPC drift is followed. A stall (more than 250 ms off) snaps it. */
 struct Clock {
     bool valid = false;
-    double t0 = 0, ema = 0;
+    double t0 = 0, ema = 0, fast = 0;   /* fast: a quick average that knows how far a jump has to go */
     uint64_t last = 0;
-    /* returns the frames the server lost when a stall snaps the clock (time that passed without the
-     * server taking anything: underrun silence, or a process that was not scheduled), else 0 */
-    double update(uint64_t now, uint64_t consumed, unsigned rate)
+    /* snap: the smoothed error (frames) beyond which the clock jumps instead of steering, above the
+     * server's burst noise (the fill grows past its quantum). An underrun or a short stall leaves the
+     * server behind by the lost time for good: steering at 2 ms/s, 150 ms lost took 75 s to leave the
+     * latency (bug: events played up to the lost time late for that long) */
+    void update(uint64_t now, uint64_t consumed, unsigned rate, double snap)
     {
         double err = valid ? ((double)now - t0) * rate / 1e7 - (double)consumed : 0;   /* frames ahead of the server */
         double stall = rate * 0.25;   /* (not -rate: unsigned) */
         if (!valid || err > stall || err < -stall) {
-            t0 = (double)now - (double)consumed * 1e7 / rate; ema = 0; last = now; valid = true;
-            return err > 0 ? err : 0;
+            t0 = (double)now - (double)consumed * 1e7 / rate; ema = fast = 0; last = now; valid = true;
+            return;
         }
         ema += (err - ema) * 0.02;
+        fast += (err - fast) * 0.25;
         double max_step = (double)(now - last) * 0.002, band = rate / 1000.0;   /* 2 ms/s, 1 ms */
         last = now;
-        if (ema > band || ema < -band) {
+        if (ema > snap || ema < -snap) {   /* moved for good: jump by the quick average, steer the rest */
+            t0 += fast * 1e7 / rate;
+            ema -= fast;
+            fast = 0;
+        } else if (ema > band || ema < -band) {
             double step = ema * 1e7 / rate;   /* 100 ns */
             if (step > max_step) step = max_step;
             if (step < -max_step) step = -max_step;
             t0 += step;
             ema -= step * rate / 1e7;
         }
-        return 0;
     }
     double frame_of(uint64_t stamp, unsigned rate) const { return ((double)stamp - t0) * rate / 1e7; }
 };
@@ -279,17 +285,29 @@ DWORD WINAPI render_thread(void *)
     }
     g.cv.notify_all();
     if (hr != S_OK) return 1;
-    /* the dump is a timeline: time the server lost (a stall, an underrun, a process that was not
-     * scheduled, a stopped idle stream) is written as silence, so dump frame n is heard n / rate
-     * after the session's first block (bug: lost time was missing, and tests that compare the dump
-     * with the times they sent events at failed after any process stall) */
+    /* the dump is a timeline of what is heard: time the server did not take (a stall, an underrun, a
+     * process that was not scheduled, a stopped idle stream) is written as silence, so dump frame n is
+     * heard n / rate after the session's first block. The server's lag behind the wall clock is
+     * measured on its own here (smoothed over its quanta), not taken from the event clock, so the
+     * dump also shows when that clock plays events late (bug: lost time was missing, and tests that
+     * compare the dump with the times they sent events at failed after any process stall) */
     auto dump_gap = [&](double frames) {
         static const float zero[2 * 512] = {};
+        if (frames > g.rate * 60.0) frames = g.rate * 60.0;   /* a long idle stop: at most a minute (a debug file) */
         for (uint64_t left = frames > 0 ? (uint64_t)frames : 0; left && dump >= 0;) {
             uint32_t k = left < 512 ? (uint32_t)left : 512;
             if (write(dump, zero, (size_t)k * 8) < 0) { close(dump); dump = -1; }
             left -= k;
         }
+    };
+    struct { bool valid = false; double first = 0, lag = 0, inserted = 0; } aud;
+    auto dump_track = [&](uint64_t now, uint64_t consumed) {
+        if (dump < 0) return;
+        if (!aud.valid) { aud.first = (double)now - (double)consumed * 1e7 / g.rate; aud.lag = aud.inserted = 0; aud.valid = true; return; }
+        double raw = ((double)now - aud.first) * g.rate / 1e7 - (double)consumed;   /* wall-clock frames the server did not take */
+        if (raw - aud.inserted > g.rate * 0.25) aud.lag = raw;   /* a stall: at once */
+        else aud.lag += (raw - aud.lag) * 0.05;
+        if (aud.lag - aud.inserted > g.rate / 100) { dump_gap(aud.lag - aud.inserted); aud.inserted = aud.lag; }
     };
     bool stats_on = getenv("TITANIA_MIDI_STATS") != nullptr;
     Stats st;
@@ -398,7 +416,8 @@ DWORD WINAPI render_thread(void *)
             g.idle.store(false);
             clk.valid = false;
             ss.client->Start();
-            dump_gap((double)(tt_monotonic_100ns() - idle_since) * rate / 1e7);   /* idle_since: when it stopped */
+            dump_gap(((double)tt_monotonic_100ns() - (double)idle_since) * rate / 1e7);   /* idle_since: when it went silent (may be ahead: none) */
+            aud.valid = false;
             idle_since = 0;
         } else wait(g.event, 20);
         uint64_t t0 = tt_monotonic_100ns();
@@ -430,7 +449,8 @@ DWORD WINAPI render_thread(void *)
             continue;
         }
         noroom_since = 0; last_discard = t0;
-        dump_gap(clk.update(t0, written - pad, rate));
+        clk.update(t0, written - pad, rate, fill + rate / 200.0);
+        dump_track(t0, written - pad);
         out = (float *)buf;
         pos = 0; seg = 0; in_block = true;
         bool any = false;

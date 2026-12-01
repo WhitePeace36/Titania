@@ -994,14 +994,19 @@ static void test_server_stall(void)
     midiOutOpen(&h, 0, 0, 0, 0); midiOutSetVolume(h, 0xFFFFFFFF); midiOutClose(h);
 }
 
-/* the dump is a timeline: time the server lost (here a null endpoint that takes nothing for 500 ms,
- * TITANIA_TEST_AUDIO_STALL=600:500; the same as a process the scheduler held back) is silence in it,
- * so two hits keep in the dump the distance they were sent at (bug: the lost time was missing, the
- * second hit came 500 ms early, and every test comparing the dump with its send times failed after
- * a process stall: "piano 0 frames", GM reset before the reset, the callback stall marker) */
+/* the dump is a timeline of what is heard: time the server lost (here a null endpoint that takes
+ * nothing for a while, TITANIA_TEST_AUDIO_STALL=600:500; the same as a process the scheduler held
+ * back) is silence in it, so two hits keep in the dump the distance they were sent at (bug: the lost
+ * time was missing, the second hit came 500 ms early, and every test comparing the dump with its send
+ * times failed after a process stall: "piano 0 frames", GM reset before the reset, the callback stall
+ * marker). With a short stall (600:150, below the 250 ms the event clock treated as a stall) the
+ * second hit must not come late either (bug: the clock kept the lost time as extra latency and took
+ * it back at 2 ms per second) */
 static void test_stall_timeline(void)
 {
     HMIDIOUT h; LARGE_INTEGER f, t0, a, b;
+    char v[32] = "";
+    GetEnvironmentVariableA("TITANIA_TEST_AUDIO_STALL", v, sizeof v);
     QueryPerformanceFrequency(&f);
     CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
     QueryPerformanceCounter(&t0);
@@ -1016,8 +1021,8 @@ static void test_stall_timeline(void)
     int on1 = first_sound(), on2 = -1;
     for (int i = on1 < 0 ? pcm_frames : on1 + pcm_rate / 2; i < pcm_frames; i++) if (fabs(pcm[2 * i]) + fabs(pcm[2 * i + 1]) > 1e-3) { on2 = i; break; }
     double sent = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart, got = on2 < 0 ? -1 : (on2 - on1) * 1000.0 / pcm_rate;
-    printf("midi: stall timeline: hits sent %.1f ms apart, %.1f ms apart in the dump\n", sent, got);
-    CHECK(on1 >= 0 && on2 > on1 && fabs(got - sent) < 25);
+    printf("midi: stall timeline (server stall %s): hits sent %.1f ms apart, %.1f ms apart in the dump\n", v, sent, got);
+    CHECK(on1 >= 0 && on2 > on1 && fabs(got - sent) < 15);
 }
 
 int main(int argc, char **argv)
