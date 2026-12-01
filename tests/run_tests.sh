@@ -109,8 +109,8 @@ rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
-run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
-run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
+run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details, drivers, format/tag/filter enumeration)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
+run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input/aux without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
 run "mci (mciSendString/Command: waveaudio, sequencer, mpegvideo, cdaudio; parser errors, notifications, auto-open, sysinfo)" "MCI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin ../titania mci.exe
 if [ "$B" = build32 ]; then FSL="/usr/lib32/libfluidsynth.so.3 /usr/lib/i386-linux-gnu/libfluidsynth.so.3"; else FSL="/usr/lib/libfluidsynth.so.3 /usr/lib/x86_64-linux-gnu/libfluidsynth.so.3"; fi

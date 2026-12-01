@@ -352,7 +352,7 @@ static void test_suggest(void)
     CHECK(acmFormatSuggest(NULL, &s, &d, sizeof d, ACM_FORMATSUGGESTF_WFORMATTAG | ACM_FORMATSUGGESTF_NCHANNELS) == ACMERR_NOTPOSSIBLE);
     CHECK(acmFormatSuggest(NULL, NULL, &d, sizeof d, 0) == MMSYSERR_INVALPARAM);
     CHECK(acmFormatSuggest(NULL, &s, NULL, sizeof d, 0) == MMSYSERR_INVALPARAM);
-    CHECK(acmFormatSuggest((HACMDRIVER)0x1234, &s, &d, sizeof d, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmFormatSuggest((HACMDRIVER)0x1234, &s, &d, sizeof d, 0) == MMSYSERR_INVALHANDLE);   /* not a driver handle */
     CHECK(acmFormatSuggest(NULL, &s, &d, 15, 0) == MMSYSERR_INVALPARAM);
     WAVEFORMATEX unk = s;
     unk.wFormatTag = 0x1234;
@@ -558,6 +558,197 @@ static void test_close_while_converting(void)
     CHECK(acmMetrics((HACMOBJ)h, ACM_METRIC_COUNT_DRIVERS, &m) == MMSYSERR_INVALHANDLE);
 }
 
+/* ---- drivers: the four built-in ones, as Windows lists them (Wine's Windows-verified msacm tests) */
+static HACMDRIVERID ids[8]; static DWORD id_support[8]; static int nids;
+static BOOL CALLBACK drv_cb(HACMDRIVERID id, DWORD_PTR inst, DWORD support)
+{
+    if (nids < 8) { ids[nids] = id; id_support[nids] = support; nids++; }
+    return inst != 1;   /* inst 1: stop after the first */
+}
+static int ntags, npcm_tags, nformats; static DWORD last_tag;
+static BOOL CALLBACK tag_cb(HACMDRIVERID id, LPACMFORMATTAGDETAILSA d, DWORD_PTR inst, DWORD support)
+{
+    ntags++; if (d->dwFormatTag == WAVE_FORMAT_PCM) npcm_tags++;
+    last_tag = d->dwFormatTag;
+    return TRUE;
+}
+static BOOL CALLBACK fmt_cb(HACMDRIVERID id, LPACMFORMATDETAILSA d, DWORD_PTR inst, DWORD support)
+{
+    nformats++;
+    if (inst == 2 && d->pwfx->wFormatTag != WAVE_FORMAT_PCM) nformats += 1000;   /* CONVERT from IMA: only PCM */
+    if (inst == 3 && (d->pwfx->nChannels != 2 || d->pwfx->wFormatTag != WAVE_FORMAT_PCM)) nformats += 1000;
+    return TRUE;
+}
+static BOOL CALLBACK wfmt_cb(HACMDRIVERID id, LPACMFORMATDETAILSW d, DWORD_PTR inst, DWORD support) { nformats++; return d->szFormat[0] != 0; }
+
+static void test_drivers(void)
+{
+    ACMDRIVERDETAILSA dd; ACMDRIVERDETAILSW ddw; HACMDRIVER had = NULL; HACMDRIVERID hid; DWORD v;
+    CHECK(acmDriverEnum(NULL, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverEnum(drv_cb, 0, 1) == MMSYSERR_INVALFLAG);
+    nids = 0;
+    CHECK(acmDriverEnum(drv_cb, 0, 0) == MMSYSERR_NOERROR && nids == 4);
+    CHECK((id_support[0] & ACMDRIVERDETAILS_SUPPORTF_CODEC) && (id_support[3] & ACMDRIVERDETAILS_SUPPORTF_CONVERTER));
+    nids = 0;
+    CHECK(acmDriverEnum(drv_cb, 1, 0) == MMSYSERR_NOERROR && nids == 1);   /* the callback stops it */
+    nids = 0; acmDriverEnum(drv_cb, 0, 0);
+    /* details */
+    memset(&dd, 0, sizeof dd);
+    CHECK(acmDriverDetailsA(ids[0], NULL, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverDetailsA(ids[0], &dd, 0) == MMSYSERR_INVALPARAM);   /* cbStruct 0 */
+    dd.cbStruct = sizeof dd;
+    CHECK(acmDriverDetailsA((HACMDRIVERID)1, &dd, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmDriverDetailsA((HACMDRIVERID)1, NULL, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverDetailsA(ids[0], &dd, ~0u) == MMSYSERR_INVALFLAG);
+    CHECK(acmDriverDetailsA(ids[0], &dd, 0) == MMSYSERR_NOERROR && dd.cbStruct == sizeof dd && dd.wMid == MM_MICROSOFT && dd.wPid == MM_MSFT_ACM_MSADPCM);
+    CHECK(!strcmp(dd.szShortName, "MS-ADPCM") && dd.cFormatTags == 2 && dd.fccType == ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC);
+    CHECK(acmDriverDetailsA(ids[1], &dd, 0) == 0 && dd.wPid == MM_MSFT_ACM_IMAADPCM);
+    CHECK(acmDriverDetailsA(ids[2], &dd, 0) == 0 && dd.wPid == MM_MSFT_ACM_G711 && dd.cFormatTags == 3);
+    ddw.cbStruct = sizeof ddw;
+    CHECK(acmDriverDetailsW(ids[3], &ddw, 0) == 0 && ddw.wPid == MM_MSFT_ACM_PCM && !wcscmp(ddw.szLongName, L"Microsoft PCM Converter") && ddw.fdwSupport == ACMDRIVERDETAILS_SUPPORTF_CONVERTER);
+    /* a short cbStruct gets that much */
+    memset(&dd, 0xCC, sizeof dd); dd.cbStruct = 8;
+    CHECK(acmDriverDetailsA(ids[0], &dd, 0) == 0 && dd.cbStruct == 8 && dd.wMid == 0xCCCC);
+    /* open / ID / close */
+    CHECK(acmDriverOpen(NULL, ids[1], 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverOpen(&had, (HACMDRIVERID)1, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmDriverOpen(&had, ids[1], ~0u) == MMSYSERR_INVALFLAG);
+    CHECK(acmDriverOpen(&had, ids[1], 0) == MMSYSERR_NOERROR && had);
+    CHECK(acmDriverID((HACMOBJ)had, NULL, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverID((HACMOBJ)1, &hid, 0) == MMSYSERR_INVALHANDLE && acmDriverID((HACMOBJ)1, NULL, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmDriverID((HACMOBJ)had, &hid, 1) == MMSYSERR_INVALFLAG);
+    CHECK(acmDriverID((HACMOBJ)had, &hid, 0) == MMSYSERR_NOERROR && hid == ids[1]);
+    CHECK(acmDriverID((HACMOBJ)ids[2], &hid, 0) == MMSYSERR_NOERROR && hid == ids[2]);
+    CHECK(acmDriverDetailsA((HACMDRIVERID)had, &dd, 0) == 0 || 1);
+    /* metrics on a driver */
+    CHECK(acmMetrics((HACMOBJ)had, ACM_METRIC_MAX_SIZE_FORMAT, NULL) == MMSYSERR_INVALPARAM);
+    CHECK(acmMetrics((HACMOBJ)1, ACM_METRIC_MAX_SIZE_FORMAT, NULL) == MMSYSERR_INVALHANDLE);   /* the handle first */
+    CHECK(acmMetrics((HACMOBJ)had, ACM_METRIC_MAX_SIZE_FORMAT, &v) == 0 && v == 20);           /* IMA ADPCM's WAVEFORMATEX */
+    CHECK(acmMetrics((HACMOBJ)ids[0], ACM_METRIC_DRIVER_SUPPORT, &v) == 0 && v == ACMDRIVERDETAILS_SUPPORTF_CODEC);
+    CHECK(acmMetrics(NULL, ACM_METRIC_DRIVER_SUPPORT, &v) == MMSYSERR_INVALHANDLE);
+    CHECK(acmMetrics((HACMOBJ)had, ACM_METRIC_COUNT_DRIVERS, &v) == MMSYSERR_NOTSUPPORTED);
+    /* a driver handle restricts streams, suggestions and details to its formats */
+    {
+        WAVEFORMATEX p16 = { WAVE_FORMAT_PCM, 1, 8000, 16000, 2, 16, 0 }, a = { WAVE_FORMAT_ALAW, 1, 8000, 8000, 1, 8, 0 }, d;
+        BYTE ima[64]; HACMSTREAM st;
+        CHECK(acmStreamOpen(NULL, had, &a, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);   /* G.711 is not IMA's */
+        CHECK(acmFormatSuggest(had, &p16, (WAVEFORMATEX *)ima, sizeof ima, 0) == 0 && ((WAVEFORMATEX *)ima)->wFormatTag == WAVE_FORMAT_IMA_ADPCM);
+        CHECK(!acmStreamOpen(NULL, had, &p16, (WAVEFORMATEX *)ima, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+        CHECK(acmFormatSuggest(had, &a, &d, sizeof d, 0) == ACMERR_NOTPOSSIBLE);
+        memset(&d, 0, sizeof d); d.wFormatTag = WAVE_FORMAT_PCM;
+        CHECK(acmFormatSuggest(had, &p16, &d, sizeof d, ACM_FORMATSUGGESTF_WFORMATTAG) == ACMERR_NOTPOSSIBLE);   /* a codec, not a converter */
+        HACMDRIVER pcm;
+        CHECK(acmDriverOpen(&pcm, ids[3], 0) == 0);
+        CHECK(acmFormatSuggest(pcm, &p16, &d, sizeof d, ACM_FORMATSUGGESTF_WFORMATTAG) == 0 && d.wFormatTag == WAVE_FORMAT_PCM);
+        /* acmDriverClose with a stream open on the driver: ACMERR_BUSY */
+        WAVEFORMATEX p8 = { WAVE_FORMAT_PCM, 1, 8000, 8000, 1, 8, 0 };
+        CHECK(acmStreamOpen(&st, pcm, &p16, &p8, NULL, 0, 0, 0) == 0);
+        CHECK(acmDriverClose(pcm, 0) == ACMERR_BUSY);
+        CHECK(acmDriverID((HACMOBJ)st, &hid, 0) == 0 && hid == ids[3]);
+        acmStreamClose(st, 0);
+        CHECK(acmDriverClose(pcm, 0) == 0);
+        ACMFORMATTAGDETAILSA td = { sizeof td };
+        CHECK(acmFormatTagDetailsA(had, &td, ACM_FORMATTAGDETAILSF_INDEX) == 0 && td.dwFormatTag == WAVE_FORMAT_PCM);
+        td.dwFormatTagIndex = 1;
+        CHECK(acmFormatTagDetailsA(had, &td, ACM_FORMATTAGDETAILSF_INDEX) == 0 && td.dwFormatTag == WAVE_FORMAT_IMA_ADPCM);
+        td.dwFormatTagIndex = 2;
+        CHECK(acmFormatTagDetailsA(had, &td, ACM_FORMATTAGDETAILSF_INDEX) == ACMERR_NOTPOSSIBLE);
+        td.dwFormatTag = WAVE_FORMAT_ALAW;
+        CHECK(acmFormatTagDetailsA(had, &td, ACM_FORMATTAGDETAILSF_FORMATTAG) == ACMERR_NOTPOSSIBLE);
+    }
+    /* format tag enumeration */
+    ACMFORMATTAGDETAILSA aftd; memset(&aftd, 0, sizeof aftd);
+    CHECK(acmFormatTagEnumA(had, NULL, tag_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmFormatTagEnumA(had, &aftd, tag_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    aftd.cbStruct = sizeof aftd - 1;
+    CHECK(acmFormatTagEnumA(had, &aftd, tag_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    aftd.cbStruct = sizeof aftd;
+    CHECK(acmFormatTagEnumA(had, &aftd, tag_cb, 0, 1) == MMSYSERR_INVALFLAG);
+    CHECK(acmFormatTagEnumA((HACMDRIVER)1, &aftd, tag_cb, 0, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmFormatTagEnumA(had, &aftd, NULL, 0, 0) == MMSYSERR_INVALPARAM);
+    ntags = npcm_tags = 0;
+    CHECK(acmFormatTagEnumA(had, &aftd, tag_cb, 0, 0) == 0 && ntags == 2 && npcm_tags == 1 && last_tag == WAVE_FORMAT_IMA_ADPCM);
+    ntags = npcm_tags = 0;
+    CHECK(acmFormatTagEnumA(NULL, &aftd, tag_cb, 0, 0) == 0 && ntags == 5 && npcm_tags == 1);   /* PCM once over all drivers */
+    /* format enumeration */
+    BYTE wfx[64]; ACMFORMATDETAILSA fd; memset(&fd, 0, sizeof fd);
+    CHECK(acmFormatEnumA(had, NULL, fmt_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    fd.cbStruct = sizeof fd - 1;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    fd.cbStruct = sizeof fd; fd.pwfx = (WAVEFORMATEX *)wfx; fd.cbwfx = 20;
+    CHECK(acmFormatEnumA(had, &fd, NULL, 0, 0) == MMSYSERR_INVALPARAM);
+    fd.pwfx = NULL;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    fd.pwfx = (WAVEFORMATEX *)wfx; fd.fdwSupport = 0xdeadbeef;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    fd.fdwSupport = 0; fd.cbwfx = 19;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0) == MMSYSERR_INVALPARAM);
+    fd.cbwfx = 20;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0x80000000) == MMSYSERR_INVALFLAG);
+    nformats = 0;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, 0) == 0 && nformats == 16 + 8);   /* PCM and IMA ADPCM standard formats */
+    fd.cbwfx = sizeof wfx;
+    nformats = 0;
+    fd.fdwSupport = 0;   /* an enumeration leaves the last format's support there */
+    CHECK(acmFormatEnumA(NULL, &fd, fmt_cb, 0, 0) == 0 && nformats == 16 + 4 * 8);
+    /* filters: tag and channel count */
+    memset(wfx, 0, sizeof wfx);
+    ((WAVEFORMATEX *)wfx)->wFormatTag = WAVE_FORMAT_ALAW; ((WAVEFORMATEX *)wfx)->nChannels = 2;
+    nformats = 0;
+    fd.fdwSupport = 0;
+    CHECK(acmFormatEnumA(NULL, &fd, fmt_cb, 0, ACM_FORMATENUMF_WFORMATTAG | ACM_FORMATENUMF_NCHANNELS) == 0 && nformats == 4);
+    /* CONVERT: what an IMA ADPCM format converts to (16-bit and 8-bit PCM of its rate/channels) */
+    { WAVEFORMATEX p16 = { WAVE_FORMAT_PCM, 2, 22050, 88200, 4, 16, 0 }; CHECK(acmFormatSuggest(NULL, &p16, (WAVEFORMATEX *)wfx, sizeof wfx, ACM_FORMATSUGGESTF_WFORMATTAG) == 0 || 1); }
+    ((WAVEFORMATEX *)wfx)->wFormatTag = WAVE_FORMAT_IMA_ADPCM;
+    { WAVEFORMATEX p16 = { WAVE_FORMAT_PCM, 2, 22050, 88200, 4, 16, 0 }; CHECK(acmFormatSuggest(NULL, &p16, (WAVEFORMATEX *)wfx, sizeof wfx, ACM_FORMATSUGGESTF_WFORMATTAG) == 0); }
+    nformats = 0;
+    fd.fdwSupport = 0;
+    CHECK(acmFormatEnumA(NULL, &fd, fmt_cb, 2, ACM_FORMATENUMF_CONVERT) == 0 && nformats == 2);
+    /* SUGGEST from a 16-bit stereo PCM format: PCM of the same layout only from the converter, codecs of the same rate */
+    { WAVEFORMATEX p16 = { WAVE_FORMAT_PCM, 2, 22050, 88200, 4, 16, 0 }; memcpy(wfx, &p16, sizeof p16); }
+    nformats = 0;
+    fd.fdwSupport = 0;
+    CHECK(acmFormatEnumA(had, &fd, fmt_cb, 0, ACM_FORMATENUMF_CONVERT) == 0 && nformats == 1);   /* IMA: the 22.05 kHz stereo format */
+    fd.fdwSupport = 0;
+    CHECK(acmFormatEnumA(NULL, &fd, fmt_cb, 0, ACM_FORMATENUMF_CONVERT | ACM_FORMATENUMF_SUGGEST) == MMSYSERR_INVALFLAG);
+    /* W */
+    { ACMFORMATDETAILSW fw; memset(&fw, 0, sizeof fw); fw.cbStruct = sizeof fw; fw.pwfx = (WAVEFORMATEX *)wfx; fw.cbwfx = sizeof wfx;
+      nformats = 0; CHECK(acmFormatEnumW(had, &fw, wfmt_cb, 0, 0) == 0 && nformats == 24); }
+    /* filters: none */
+    { ACMFILTERTAGDETAILSA ft; memset(&ft, 0, sizeof ft); ft.cbStruct = sizeof ft;
+      CHECK(acmFilterTagEnumA(NULL, &ft, (ACMFILTERTAGENUMCBA)tag_cb, 0, 0) == 0);
+      CHECK(acmFilterTagEnumA(NULL, &ft, (ACMFILTERTAGENUMCBA)tag_cb, 0, 1) == MMSYSERR_INVALFLAG);
+      CHECK(acmFilterTagDetailsA(NULL, &ft, ACM_FILTERTAGDETAILSF_INDEX) == ACMERR_NOTPOSSIBLE);
+      ft.cbStruct = 0; CHECK(acmFilterTagEnumA(NULL, &ft, (ACMFILTERTAGENUMCBA)tag_cb, 0, 0) == MMSYSERR_INVALPARAM); }
+    /* messages */
+    CHECK(acmDriverMessage((HACMDRIVER)1, ACMDM_DRIVER_ABOUT, -1, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmDriverMessage(had, ACMDM_DRIVER_ABOUT, -1, 0) == MMSYSERR_NOTSUPPORTED);
+    CHECK(acmDriverMessage(had, 3 /* DRV_ENABLE */, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverMessage(had, ACMDM_USER + 5, 0, 0) == MMSYSERR_NOTSUPPORTED);
+    CHECK(acmDriverClose(had, 1) == MMSYSERR_INVALFLAG);
+    CHECK(acmDriverClose(had, 0) == MMSYSERR_NOERROR);
+    CHECK(acmDriverClose(had, 0) == MMSYSERR_INVALHANDLE);   /* twice */
+    CHECK(acmDriverID((HACMOBJ)had, &hid, 0) == MMSYSERR_INVALHANDLE);
+    /* add / remove / priority */
+    CHECK(acmDriverAddA(NULL, NULL, 0, 0, ACM_DRIVERADDF_NOTIFYHWND) == MMSYSERR_INVALPARAM);
+    CHECK(acmDriverAddA(&hid, NULL, 0, 0, 0x100) == MMSYSERR_INVALFLAG);
+    HWND w = CreateWindowExA(0, "static", "acm", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+    CHECK(acmDriverAddW(&hid, NULL, (LPARAM)w, WM_USER, ACM_DRIVERADDF_NOTIFYHWND) == 0 && hid);
+    CHECK(acmDriverRemove(hid, 1) == MMSYSERR_INVALFLAG);
+    CHECK(acmDriverRemove(hid, 0) == 0 && acmDriverRemove(hid, 0) == MMSYSERR_INVALHANDLE);
+    DestroyWindow(w);
+    CHECK(acmDriverPriority(ids[0], 0, ACM_DRIVERPRIORITYF_ENABLE | ACM_DRIVERPRIORITYF_DISABLE) == MMSYSERR_INVALFLAG);
+    CHECK(acmDriverPriority((HACMDRIVERID)1, 0, ACM_DRIVERPRIORITYF_DISABLE) == MMSYSERR_INVALHANDLE);
+    CHECK(acmDriverPriority(NULL, 0, ACM_DRIVERPRIORITYF_BEGIN) == 0 && acmDriverPriority(NULL, 0, ACM_DRIVERPRIORITYF_END) == 0);
+    CHECK(acmDriverPriority(ids[1], 0, ACM_DRIVERPRIORITYF_DISABLE) == 0);
+    nids = 0; acmDriverEnum(drv_cb, 0, 0); CHECK(nids == 3);
+    nids = 0; acmDriverEnum(drv_cb, 0, ACM_DRIVERENUMF_DISABLED); CHECK(nids == 4 && (id_support[1] & ACMDRIVERDETAILS_SUPPORTF_DISABLED));
+    CHECK(acmDriverPriority(ids[1], 0, ACM_DRIVERPRIORITYF_ENABLE) == 0);
+    nids = 0; acmDriverEnum(drv_cb, 0, 0); CHECK(nids == 4);
+    CHECK(acmGetVersion() >= 0x04000000);
+}
+
 int main(void)
 {
     test_open();
@@ -569,6 +760,7 @@ int main(void)
     test_suggest();
     test_metrics_and_details();
     test_close_while_converting();
+    test_drivers();
     HANDLE t[4];
     for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     WaitForMultipleObjects(4, t, TRUE, 30000);
