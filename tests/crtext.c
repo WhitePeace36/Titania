@@ -2152,7 +2152,18 @@ static void test_system_popen(const char *self)
     *perr = 0; CHECK(!_popen("exit 0", "") && *perr == EINVAL && ip_calls == 3);
     *perr = 0; CHECK(!_popen("exit 0", "x") && *perr == EINVAL && ip_calls == 4);
     *perr = 0; CHECK(_pclose(NULL) == -1 && *perr == EINVAL && ip_calls == 5);
-    *perr = 0; CHECK(_pclose(stdout) == -1 && *perr == EINVAL);
+    *perr = 0; CHECK(_pclose(stdout) == -1 && *perr == EBADF);              /* not from _popen (bug: EINVAL) */
+    *perr = 0; CHECK(!_popen("exit 0", "br") && *perr == EINVAL);             /* 'r'/'w' first (bug: taken) */
+    f = _popen("exit 4", " r b");                                             /* blanks around the letters */
+    CHECK(f && _pclose(f) == 4);
+    {   /* a file that is no program: ENOEXEC (bug: every failure was ENOENT) */
+        char bogus[MAX_PATH + 16]; GetTempPathA(MAX_PATH, bogus); strcat(bogus, "crtext_notexe.exe");
+        HANDLE h = CreateFileA(bogus, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD wr;
+        WriteFile(h, "not a program\r\n", 15, &wr, NULL); CloseHandle(h);
+        const char *bargs[] = { bogus, NULL };
+        *perr = 0; CHECK(_spawnv(_P_WAIT, bogus, bargs) == -1 && *perr == ENOEXEC);
+        DeleteFileA(bogus);
+    }
     /* no interpreter: system(NULL) 0, the others -1/NULL with ENOENT */
     _putenv("ComSpec=C:\\nonexistent\\cmd.exe");
     *perr = 0; CHECK(system(NULL) == 0 && *perr == ENOENT);

@@ -82,6 +82,18 @@ static BOOL tt_CloseHandle(HANDLE h) { typedef BOOL (WINAPI *ch_t)(HANDLE); stat
 typedef BOOL (WINAPI *crt_cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
 typedef DWORD (WINAPI *crt_wait_t)(HANDLE, DWORD);
 typedef BOOL (WINAPI *crt_gec_t)(HANDLE, DWORD *);
+/* CreateProcess's error as the CRT's _dosmaperr reports it for the spawn family (bug: always ENOENT) */
+static int spawn_errno(void)
+{
+    DWORD e = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
+    switch (e) {
+    case 5: case 32: case 33: case 19: return EACCES;                       /* access denied, sharing/lock violation, write protect */
+    case 191: case 193: case 11: case 216: return ENOEXEC;                  /* bad exe format */
+    case 87: case 206: return E2BIG;                                        /* command line too long */
+    case 8: case 14: return ENOMEM;
+    default: return ENOENT;
+    }
+}
 static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search)
 {
     if (!path || !argv) { errno = EINVAL; return -1; }
@@ -100,7 +112,7 @@ static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, c
     bool has_sep = false;
     for (const WCHAR *c = path; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') has_sep = true;
     if (!cp((search && !has_sep) ? NULL : path, (LPWSTR)buf.data(), NULL, NULL, TRUE, flags, envp ? (void *)env.data() : NULL, NULL, &si, &pi)) {
-        errno = ENOENT; return -1;
+        errno = spawn_errno(); return -1;
     }
     tt_CloseHandle(pi.t);
     /* _P_OVERLAY (_exec*): the caller ends at once with 0, as the CRT's _exit(0) after CreateProcess (bug:
@@ -195,7 +207,12 @@ static int system_w(const WCHAR *cmd)
     std::u16string cs = crt_comspec();
     if (!cmd) { if (crt_comspec_exists(cs)) return 1; errno = ENOENT; return 0; }
     const WCHAR *argv[] = { (const WCHAR *)cs.c_str(), (const WCHAR *)u"/c", cmd, NULL };
-    return (int)spawn_w(0 /* _P_WAIT */, argv[0], argv, NULL, true);
+    int r = (int)spawn_w(0 /* _P_WAIT */, argv[0], argv, NULL, true);
+    if (r == -1 && (errno == ENOENT || errno == EACCES) && cs != u"cmd.exe") {   /* as the CRT: cmd.exe on the search path */
+        argv[0] = (const WCHAR *)u"cmd.exe";
+        r = (int)spawn_w(0, argv[0], argv, NULL, true);
+    }
+    return r;
 }
 static CDECL int tt__wsystem(const WCHAR *c) { return system_w(c); }
 static CDECL int tt_system(const char *c) { WCHAR *w = c ? tt_u2w(c, -1) : NULL; int r = system_w(w); free(w); return r; }
@@ -206,17 +223,23 @@ static pthread_mutex_t popen_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *popen_w(const WCHAR *cmd, const WCHAR *mode)
 {
     if (!cmd || !mode) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
-    int rd = 0, wr = 0, bin = 0, txt = 0;
-    for (const WCHAR *m = mode; *m; m++) {
-        if (*m == 'r') rd++; else if (*m == 'w') wr++; else if (*m == 'b') bin++; else if (*m == 't') txt++;
-        else if (*m != ' ') { rd = wr = 0; break; }
-    }
-    if (rd + wr != 1 || bin + txt > 1) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    /* as the CRT: blanks, 'r' or 'w', blanks, then optionally 't' or 'b' (bug: any order was taken) */
+    const WCHAR *m = mode;
+    while (*m == ' ') m++;
+    bool rd = *m == 'r', bin = false;
+    if (*m != 'r' && *m != 'w') { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    m++;
+    while (*m == ' ') m++;
+    if (*m && *m != 't' && *m != 'b') { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    bin = *m == 'b';
     typedef BOOL (WINAPI *cpipe_t)(HANDLE *, HANDLE *, void *, DWORD);
     typedef BOOL (WINAPI *shi_t)(HANDLE, DWORD, DWORD);
     typedef HANDLE (WINAPI *gsh_t)(DWORD);
     HANDLE r, w;
-    if (!((cpipe_t)tt_builtin_lookup("kernel32", "CreatePipe"))(&r, &w, NULL, 0)) { errno = EMFILE; return NULL; }
+    /* one _popen at a time from pipe creation to the close of the child's end: a concurrent child must not
+     * inherit this one's end (bug: a reader then waited for both children to end) */
+    pthread_mutex_lock(&popen_lock);
+    if (!((cpipe_t)tt_builtin_lookup("kernel32", "CreatePipe"))(&r, &w, NULL, 0)) { pthread_mutex_unlock(&popen_lock); errno = EMFILE; return NULL; }
     HANDLE child = rd ? w : r, parent = rd ? r : w;
     ((shi_t)tt_builtin_lookup("kernel32", "SetHandleInformation"))(child, 1 /* HANDLE_FLAG_INHERIT */, 1);
     gsh_t gsh = (gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle");
@@ -230,8 +253,10 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode)
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
     BOOL ok = cp(has_sep ? (LPCWSTR)cs.c_str() : NULL, (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
+    int cp_errno = ok ? 0 : spawn_errno();
     tt_CloseHandle(child);
-    if (!ok) { tt_CloseHandle(parent); errno = ENOENT; return NULL; }
+    pthread_mutex_unlock(&popen_lock);
+    if (!ok) { tt_CloseHandle(parent); errno = cp_errno; return NULL; }
     tt_CloseHandle(pi.t);
     int fd = ((int (CDECL *)(intptr_t, int))tt_builtin_lookup("msvcrt", "_open_osfhandle"))((intptr_t)parent, (rd ? 0 : 1) | (bin ? 0x8000 : 0x4000));
     void *f = fd < 0 ? NULL : ((void *(CDECL *)(int, const char *))tt_builtin_lookup("msvcrt", "_fdopen"))(fd, rd ? (bin ? "rb" : "rt") : (bin ? "wb" : "wt"));
@@ -261,7 +286,7 @@ static CDECL int tt__pclose(void *f)
     pthread_mutex_lock(&popen_lock);
     for (size_t i = 0; i < popen_list.size(); i++) if (popen_list[i].file == f) { proc = popen_list[i].proc; popen_list.erase(popen_list.begin() + (long)i); break; }
     pthread_mutex_unlock(&popen_lock);
-    if (!proc) { errno = EINVAL; return -1; }                                  /* not a _popen stream */
+    if (!proc) { errno = EBADF; return -1; }                                   /* not a _popen stream */
     ((int (CDECL *)(void *))tt_builtin_lookup("msvcrt", "fclose"))(f);
     ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(proc, 0xFFFFFFFF);
     DWORD code = 0;
@@ -284,10 +309,12 @@ static CDECL intptr_t tt__wexecvpe(const WCHAR *p, const WCHAR *const *a, const 
     {                                                                                                  \
         const C *args[256]; int n = 0; args[n++] = a0;                                                 \
         tt_va_list ap; tt_va_start(ap, a0);                                                            \
-        if (a0) while (n < 255 && (args[n] = __builtin_va_arg(ap, const C *))) n++;                    \
+        bool many = false;                                                                             \
+        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) { if (n < 255) args[n++] = x; else many = true; } \
         args[n] = NULL;                                                                                \
         const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
         tt_va_end(ap);                                                                                 \
+        if (many) { errno = E2BIG; return -1; }       /* all arguments read first: the environment follows them */ \
         return fn(2, p, args, e, search);                                                              \
     }
 EXEC_L(tt__execl, char, spawn_a, false, false) EXEC_L(tt__execle, char, spawn_a, false, true)
