@@ -1408,6 +1408,19 @@ static void test_assoc(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DEFAULTICON, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"ttapp.dll,3"));
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"TitaniaAssoc.File"));
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"TitaniaAssoc.File", NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document"));
+    /* review L2: a value with an embedded NUL ends there (bug: the length counted the hidden rest) */
+    {
+        HKEY hk; static const WCHAR v[] = L"prog.exe\0hidden";
+        RegCreateKeyW(HKEY_CLASSES_ROOT, L"TitaniaAssoc.File\\shell\\nul\\command", &hk);
+        RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)v, sizeof v); RegCloseKey(hk);
+        n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".ttassoc", L"nul", w, &n) == S_OK && WEQ(w, L"prog.exe") && n == 9);
+        n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "nul", a, &n) == S_OK && !strcmp(a, "prog.exe") && n == 9);
+    }
+    /* review L3: a CLSID is looked up at HKCR\CLSID\{guid} and its ProgID subkey */
+    set_sz(HKEY_CLASSES_ROOT, "CLSID\\{8a6f0c1e-1d2b-4c3d-9e4f-5a6b7c8d9e0f}\\ProgID", NULL, "TitaniaAssoc.File");
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"{8a6f0c1e-1d2b-4c3d-9e4f-5a6b7c8d9e0f}", NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L"{8a6f0c1e-1d2b-4c3d-9e4f-5a6b7c8d9e0f}", NULL, w, &n) == S_OK && WEQ(w, L"TitaniaAssoc.File"));
+    SHDeleteKeyA(HKEY_CLASSES_ROOT, "CLSID\\{8a6f0c1e-1d2b-4c3d-9e4f-5a6b7c8d9e0f}");
     /* by application name */
     n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_FRIENDLYAPPNAME, L"C:\\x\\ttapp.exe", NULL, w, &n) == S_OK && WEQ(w, L"Titania App"));
     n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_COMMAND, L"ttapp.exe", NULL, w, &n) == S_OK && WEQ(w, L"ttapp.exe %1"));

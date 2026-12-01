@@ -64,7 +64,10 @@ bool str_value(HANDLE k, const WCHAR *name, wstr &out)
     std::vector<BYTE> b;
     if (!raw_value(k, name, &t, b) || (t != 1 /* REG_SZ */ && t != 2 /* REG_EXPAND_SZ */)) return false;
     out.assign((const WCHAR *)b.data(), b.size() / sizeof(WCHAR));
-    while (!out.empty() && !out.back()) out.pop_back();
+    /* the string ends at its first NUL, so the returned length is what callers see (review L2; bug:
+     * "a.exe\0hidden" came back 12 long) */
+    size_t nul = out.find((WCHAR)0);
+    if (nul != wstr::npos) out.resize(nul);
     if (t == 2) {
         auto exp = SHL_API("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
         DWORD n = exp(out.c_str(), nullptr, 0);
@@ -146,7 +149,10 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                 source = progid = open_key(HKCR, sub.c_str());
                 if (progid) progid_name = sub;
             } else {
-                source = open_key(HKCR, assoc);
+                /* a CLSID lives at HKCR\CLSID\{guid} (review L3; Wine and before: HKCR\{guid}, which Windows
+                 * does not have) */
+                if (assoc[0] == '{') { wstr sub = L<WCHAR>("CLSID\\") + assoc; source = open_key(HKCR, sub.c_str()); }
+                else source = open_key(HKCR, assoc);
                 if (source && assoc[0] != '.' && assoc[0] != '{') { progid = source; progid_name = assoc; }
                 else if (source) {
                     /* an extension names its ProgID in its default value, a CLSID in its ProgID subkey */
@@ -266,7 +272,13 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             snprintf(sub, sizeof sub, "\\StringFileInfo\\%04x%04x\\FileDescription", tr[i / 2], tr[i / 2 + 1]);
             wstr w; for (const char *c = sub; *c; c++) w += (WCHAR)*c;
             WCHAR *d = nullptr; UINT dn = 0;
-            if (query(vi.data(), w.c_str(), (void **)&d, &dn) && d && *d) { out = d; return true; }
+            if (query(vi.data(), w.c_str(), (void **)&d, &dn) && d && *d) {
+                /* bounded by the reported length, not by a NUL the block may lack (review L4) */
+                out.assign(d, dn);
+                size_t nul = out.find((WCHAR)0);
+                if (nul != wstr::npos) out.resize(nul);
+                return !out.empty();
+            }
         }
         return false;
     }
