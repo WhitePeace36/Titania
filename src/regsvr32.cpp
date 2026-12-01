@@ -1,0 +1,107 @@
+/*
+ * regsvr32.exe (builtin program, src/builtin_programs.cpp): registers and unregisters COM servers.
+ *   regsvr32 [/s] [/u] [/n] [/i[:cmdline]] dll...
+ * /s no message boxes, /u DllUnregisterServer (with /i: DllInstall(FALSE) as well), /i DllInstall(TRUE,
+ * cmdline) after DllRegisterServer, /n with /i: DllInstall only. Each DLL is loaded with
+ * LOAD_WITH_ALTERED_SEARCH_PATH after OleInitialize, as Windows' regsvr32 does. Exit codes are
+ * Windows': 0 done, 1 bad arguments, 2 OleInitialize failed, 3 the DLL did not load, 4 it lacks the
+ * entry point, 5 the entry point failed. Without /s the result is a message box (headless Titania logs it).
+ */
+#include "titania.h"
+#include <string>
+#include <vector>
+
+namespace {
+
+template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+typedef std::basic_string<char16_t> ustr;
+
+bool opt_eq(const WCHAR *a, const char *b)
+{
+    for (; *a && *b; a++, b++) if (tolower(*a < 128 ? (int)*a : 0) != tolower((unsigned char)*b)) return false;
+    return !*a && !*b;
+}
+void message(bool silent, UINT icon, const char *fmt, const char *dll, unsigned long code = 0)
+{
+    char b[1024];
+    snprintf(b, sizeof b, fmt, dll, code);
+    if (silent) { TT_TRACE("regsvr32: %s\n", b); return; }
+    WCHAR *w = tt_u2w(b, -1);
+    static const char16_t cap[] = u"RegSvr32";
+    api<int (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, UINT)>("user32", "MessageBoxW")(nullptr, w, (const WCHAR *)cap, icon);
+    free(w);
+}
+
+int regsvr32_main()
+{
+    int argc = 0;
+    WCHAR **argv = api<WCHAR **(WINAPI *)(const WCHAR *, int *)>("shell32", "CommandLineToArgvW")(
+        api<const WCHAR *(WINAPI *)(void)>("kernel32", "GetCommandLineW")(), &argc);
+    if (!argv) return 1;
+    bool silent = false, unreg = false, install = false, noreg = false;
+    const WCHAR *cmdline = (const WCHAR *)u"";
+    std::vector<WCHAR *> dlls;
+    for (int i = 1; i < argc; i++) {
+        WCHAR *a = argv[i];
+        if (a[0] == '/' || a[0] == '-') {
+            if (opt_eq(a + 1, "s")) silent = true;
+            else if (opt_eq(a + 1, "u")) unreg = true;
+            else if (opt_eq(a + 1, "n")) noreg = true;
+            else if (opt_eq(a + 1, "c") || opt_eq(a + 1, "e")) {}   /* console output / no success box: obsolete */
+            else if ((a[1] == 'i' || a[1] == 'I') && (!a[2] || a[2] == ':')) { install = true; if (a[2]) cmdline = a + 3; }
+            else { message(silent, 0x10, "Unrecognized flag: %s", tt::U8(a).c_str()); return 1; }
+        } else dlls.push_back(a);
+    }
+    if (dlls.empty() || (noreg && !install)) {
+        message(silent, 0x10, "%sTo register a module, you must provide a binary name.", "");
+        return 1;
+    }
+    typedef LONG (WINAPI *olei_t)(void *);
+    if (api<olei_t>("ole32", "OleInitialize")(nullptr) < 0) { message(silent, 0x10, "OleInitialize failed%s", ""); return 2; }
+    int rc = 0;
+    for (WCHAR *d : dlls) {
+        tt::U8 name(d);
+        HANDLE m = api<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW")(d, nullptr, 0x8);
+        if (!m) {
+            DWORD e = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
+            message(silent, 0x10, "The module \"%s\" failed to load (error %lu).", name.c_str(), e);
+            rc = 3;
+            continue;
+        }
+        auto proc = [&](const char *n) { return api<void *(WINAPI *)(HANDLE, const char *)>("kernel32", "GetProcAddress")(m, n); };
+        typedef LONG (WINAPI *reg_t)(void);
+        typedef LONG (WINAPI *inst_t)(BOOL, const WCHAR *);
+        bool ok = true;
+        /* registering: DllRegisterServer, then DllInstall(TRUE); unregistering: DllInstall(FALSE), then DllUnregisterServer */
+        if (unreg && install) {
+            inst_t f = (inst_t)proc("DllInstall");
+            if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
+            else if (LONG hr = f(FALSE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08lx.", name.c_str(), (unsigned long)hr); rc = 5; ok = false; }
+        }
+        if (ok && !noreg) {
+            const char *ep = unreg ? "DllUnregisterServer" : "DllRegisterServer";
+            reg_t f = (reg_t)proc(ep);
+            if (!f) {
+                char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the entry-point %s was not found.", ep);
+                message(silent, 0x10, b, name.c_str()); rc = 4; ok = false;
+            } else if (LONG hr = f()) {
+                char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the call to %s failed with error code 0x%%08lx.", ep);
+                message(silent, 0x10, b, name.c_str(), (unsigned long)hr); rc = 5; ok = false;
+            }
+        }
+        if (ok && install && !unreg) {
+            inst_t f = (inst_t)proc("DllInstall");
+            if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
+            else if (LONG hr = f(TRUE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08lx.", name.c_str(), (unsigned long)hr); rc = 5; ok = false; }
+        }
+        if (ok) message(silent, 0x40, unreg ? "DllUnregisterServer in %s succeeded." : "DllRegisterServer in %s succeeded.", name.c_str());
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FreeLibrary")(m);
+    }
+    api<void (WINAPI *)(void)>("ole32", "OleUninitialize")();
+    api<HANDLE (WINAPI *)(void *)>("kernel32", "LocalFree")(argv);
+    return rc;
+}
+
+} // namespace
+
+int tt_regsvr32_main(void) { return regsvr32_main(); }
