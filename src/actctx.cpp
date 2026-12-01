@@ -1,17 +1,40 @@
 /*
  * Activation contexts (kernel32): CreateActCtx, Activate/Deactivate, AddRef/Release,
- * GetCurrentActCtx, QueryActCtx(W), FindActCtxSectionString/Guid, ZombifyActCtx.
+ * GetCurrentActCtx, QueryActCtx(W), FindActCtxSectionString/Guid, ZombifyActCtx, and the
+ * side-by-side binding the loader does with them.
  *
- * Titania has one version of each builtin DLL (comctl32 v6 behaviour included), so manifests never
- * redirect anything: section lookups report "not found" and the contexts only carry their source.
+ * A manifest (an executable's RT_MANIFEST resource 1, a DLL's resource 2, a file) names the
+ * assemblies it depends on: <dependency><dependentAssembly><assemblyIdentity name= version=
+ * processorArchitecture= publicKeyToken=/>. A context resolves each one:
+ *   1. publisher policy: the newest C:\Windows\WinSxS\Manifests\<arch>_policy.<major>.<minor>.<name>_
+ *      <token>_<version>_*.manifest whose <bindingRedirect oldVersion= newVersion=> covers the
+ *      wanted version replaces it (a program built against the VC++ 2008 RTM runtime 9.0.21022.8
+ *      gets the installed 9.0.30729.6161);
+ *   2. the shared assembly WinSxS\Manifests\<arch>_<name>_<token>_<version>_<language>_<hash>.manifest
+ *      with its files in WinSxS\<the same name>\ (the hash is not computed: the identity is matched);
+ *   3. else a private assembly next to the program: <dir>\<name>.manifest (files in <dir>) or
+ *      <dir>\<name>\<name>.manifest (files there), as programs ship Microsoft.VC90.CRT.
+ * The <file name=> entries of a resolved assembly's manifest are what it redirects: the loader
+ * (tt_sxs_find_dll, called before the ordinary search) takes msvcr90.dll from the assembly the
+ * importing module's manifest, the thread's active context or the program's manifest names, and
+ * FindActCtxSectionString answers for those names in the DLL redirection section (Microsoft's
+ * msvcr80/msvcr90 refuse to initialise, R6034, when they were not loaded through a manifest).
+ * One module of a name per process, as everywhere in the loader: two versions of an assembly
+ * side by side are not supported. Other sections (window classes, COM) report "not found":
+ * Titania has one version of each builtin DLL (comctl32 v6 behaviour included).
+ *
  * The per-thread activation stack and cookies behave as on Windows, which MFC checks (its
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
 #include <sys/stat.h>
+#include <dirent.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
+#include <map>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 #define ERROR_SXS_KEY_NOT_FOUND 14007
 #define ERROR_SXS_SECTION_NOT_FOUND 14001
@@ -22,7 +45,10 @@
 #define QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS 0x10
 
 namespace {
-struct actctx { DWORD magic; LONG refs; WCHAR *source; bool zombie; char *manifest; size_t manifest_len; };
+/* a resolved dependency: where its files are and which names it redirects */
+struct sxs_asm { std::string name, version, dir; std::vector<std::string> files; };
+struct sxs_set { bool resolved = false; unsigned gen = 0; std::vector<sxs_asm> asms; };
+struct actctx { DWORD magic; LONG refs; WCHAR *source; bool zombie; char *manifest; size_t manifest_len; sxs_set *sxs; };
 struct act_frame { actctx *ctx; ULONG_PTR cookie; };
 }
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
@@ -61,7 +87,7 @@ static void ctx_release(actctx *c)
     bool last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     if (last) live().erase(c);
     pthread_mutex_unlock(&live_lock);
-    if (last) { c->magic = 0; free(c->source); free(c->manifest); free(c); }
+    if (last) { c->magic = 0; free(c->source); free(c->manifest); delete c->sxs; free(c); }
 }
 /* ReleaseActCtx on a handle: the lookup and the release are one step too */
 static void ctx_release_handle(HANDLE h)
@@ -72,7 +98,7 @@ static void ctx_release_handle(HANDLE h)
     bool last = false;
     if (live().count(c) && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
     pthread_mutex_unlock(&live_lock);
-    if (last) { c->magic = 0; free(c->source); free(c->manifest); free(c); }
+    if (last) { c->magic = 0; free(c->source); free(c->manifest); delete c->sxs; free(c); }
 }
 
 /* ---- manifest text: an RT_MANIFEST resource of a module, or a manifest file */
@@ -187,6 +213,286 @@ static char *manifest_setting(const char *xml, size_t len, const char *ns, const
     }
     xmlFreeDoc(d);
     return r;
+}
+
+/* ------------------------------------------------------------------ side-by-side binding */
+
+static const char *const SXS_ARCH = TT_64 ? "amd64" : "x86";
+static pthread_mutex_t sxs_lock = PTHREAD_MUTEX_INITIALIZER;   /* resolving, the caches below */
+
+static std::string lower(std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32); return s; }
+/* the entry of dir called name in any case: its real path, "" when there is none */
+static std::string child_ci(const std::string &dir, const std::string &name)
+{
+    std::string exact = dir + "/" + name;
+    struct stat st;
+    if (!stat(exact.c_str(), &st)) return exact;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return "";
+    std::string r;
+    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, name.c_str())) { r = dir + "/" + de->d_name; break; }
+    closedir(d);
+    return r;
+}
+static bool read_file(const std::string &path, std::string &out)
+{
+    FILE *f = fopen(path.c_str(), "rbe");
+    if (!f) return false;
+    char buf[8192]; size_t n;
+    out.clear();
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) { out.append(buf, n); if (out.size() > (16u << 20)) break; }
+    fclose(f);
+    return !out.empty() && out.size() <= (16u << 20);
+}
+static bool parse_version(const char *v, uint64_t *out)
+{
+    unsigned a, b, c, d; char tail;
+    if (!v || sscanf(v, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4 || a > 65535 || b > 65535 || c > 65535 || d > 65535) return false;
+    *out = (uint64_t)a << 48 | (uint64_t)b << 32 | (uint64_t)c << 16 | d;
+    return true;
+}
+static std::string attr(const xmlNode *n, const char *name)
+{
+    xmlChar *v = xmlGetNoNsProp(n, (const xmlChar *)name);
+    std::string r = v ? (const char *)v : "";
+    if (v) xmlFree(v);
+    return r;
+}
+static const xmlNode *child_el(const xmlNode *n, const char *name, const xmlNode *after = nullptr)
+{
+    for (const xmlNode *c = after ? after->next : (n ? n->children : nullptr); c; c = c->next)
+        if (c->type == XML_ELEMENT_NODE && !strcmp((const char *)c->name, name) && asm_ns(c)) return c;
+    return nullptr;
+}
+struct sxs_identity { std::string name, version, arch, token, type; };
+static sxs_identity identity_of(const xmlNode *n)
+{
+    sxs_identity id;
+    id.name = attr(n, "name"); id.version = attr(n, "version"); id.arch = lower(attr(n, "processorArchitecture"));
+    id.token = lower(attr(n, "publicKeyToken")); id.type = lower(attr(n, "type"));
+    return id;
+}
+static xmlDocPtr parse_xml(const char *xml, size_t len)
+{
+    if (!xml || !len || len > INT32_MAX) return nullptr;
+    return xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+}
+/* the dependencies a manifest names */
+static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len)
+{
+    std::vector<sxs_identity> deps;
+    xmlDocPtr d = parse_xml(xml, len);
+    const xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
+    if (root && !strcmp((const char *)root->name, "assembly") && asm_ns(root))
+        for (const xmlNode *dep = child_el(root, "dependency"); dep; dep = child_el(root, "dependency", dep))
+            for (const xmlNode *da = child_el(dep, "dependentAssembly"); da; da = child_el(dep, "dependentAssembly", da))
+                if (const xmlNode *ai = child_el(da, "assemblyIdentity")) {
+                    sxs_identity id = identity_of(ai);
+                    if (!id.name.empty()) deps.push_back(id);
+                }
+    if (d) xmlFreeDoc(d);
+    return deps;
+}
+/* an assembly manifest's file names (lowercase); false when its identity is another assembly's */
+static bool manifest_files(const std::string &path, const sxs_identity &want, bool check_version, std::vector<std::string> &files)
+{
+    std::string xml;
+    if (!read_file(path, xml)) return false;
+    xmlDocPtr d = parse_xml(xml.data(), xml.size());
+    const xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
+    bool ok = false;
+    if (root && !strcmp((const char *)root->name, "assembly") && asm_ns(root)) {
+        const xmlNode *ai = child_el(root, "assemblyIdentity");
+        sxs_identity id = ai ? identity_of(ai) : sxs_identity();
+        ok = ai && !strcasecmp(id.name.c_str(), want.name.c_str()) && (!check_version || id.version == want.version);
+        for (const xmlNode *f = ok ? child_el(root, "file") : nullptr; f; f = child_el(root, "file", f)) {
+            std::string n = lower(attr(f, "name"));
+            if (!n.empty() && n.find('/') == std::string::npos && n.find('\\') == std::string::npos) files.push_back(n);
+        }
+    }
+    if (d) xmlFreeDoc(d);
+    return ok;
+}
+static std::string winsxs_dir()
+{
+    std::string win = child_ci(std::string(tt_prefix) + "/drive_c", "windows");
+    return win.empty() ? "" : child_ci(win, "winsxs");
+}
+/* publisher policy: the version the newest policy assembly for <major>.<minor> of this identity
+ * redirects `id.version` to (unchanged without one) */
+static std::string apply_policy(const std::string &mdir, const sxs_identity &id, const char *arch)
+{
+    uint64_t want;
+    if (!parse_version(id.version.c_str(), &want)) return id.version;
+    char mm[32]; snprintf(mm, sizeof mm, "%u.%u", (unsigned)(want >> 48), (unsigned)(want >> 32 & 0xFFFF));
+    std::string pre = lower(std::string(arch) + "_policy." + mm + "." + id.name + "_" + id.token + "_");
+    DIR *d = opendir(mdir.c_str());
+    if (!d) return id.version;
+    std::string best; uint64_t best_v = 0;
+    while (struct dirent *de = readdir(d)) {
+        std::string n = lower(de->d_name);
+        if (n.size() <= pre.size() + 9 || n.compare(0, pre.size(), pre) || n.compare(n.size() - 9, 9, ".manifest")) continue;
+        uint64_t v;
+        std::string ver = n.substr(pre.size(), n.find('_', pre.size()) - pre.size());
+        if (parse_version(ver.c_str(), &v) && (best.empty() || v > best_v)) { best = mdir + "/" + de->d_name; best_v = v; }
+    }
+    closedir(d);
+    std::string xml, result = id.version;
+    if (best.empty() || !read_file(best, xml)) return result;
+    xmlDocPtr doc = parse_xml(xml.data(), xml.size());
+    const xmlNode *root = doc ? xmlDocGetRootElement(doc) : nullptr;
+    for (const xmlNode *dep = root ? child_el(root, "dependency") : nullptr; dep; dep = child_el(root, "dependency", dep))
+        for (const xmlNode *da = child_el(dep, "dependentAssembly"); da; da = child_el(dep, "dependentAssembly", da)) {
+            const xmlNode *ai = child_el(da, "assemblyIdentity");
+            if (!ai || strcasecmp(attr(ai, "name").c_str(), id.name.c_str())) continue;
+            for (const xmlNode *br = child_el(da, "bindingRedirect"); br; br = child_el(da, "bindingRedirect", br)) {
+                std::string oldv = attr(br, "oldVersion"), newv = attr(br, "newVersion");
+                size_t dash = oldv.find('-');
+                uint64_t lo, hi, nv;
+                if (!parse_version(oldv.substr(0, dash).c_str(), &lo) || !parse_version(newv.c_str(), &nv)) continue;
+                hi = lo;
+                if (dash != std::string::npos && !parse_version(oldv.substr(dash + 1).c_str(), &hi)) continue;
+                if (want >= lo && want <= hi) result = newv;
+            }
+        }
+    if (doc) xmlFreeDoc(doc);
+    return result;
+}
+/* one dependency: shared in WinSxS (after policy), else private next to the program */
+static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &out)
+{
+    if (id.type == "win32-policy") return false;
+    const char *arch = SXS_ARCH;
+    if (!id.arch.empty() && id.arch != "*" && id.arch != arch) return false;   /* another architecture's: not ours to load */
+    std::string sxs = winsxs_dir(), mdir = sxs.empty() ? "" : child_ci(sxs, "Manifests");
+    if (!mdir.empty() && !id.token.empty()) {
+        id.version = apply_policy(mdir, id, arch);
+        std::string pre = lower(std::string(arch) + "_" + id.name + "_" + id.token + "_" + id.version + "_");
+        std::string found;
+        if (DIR *d = opendir(mdir.c_str())) {
+            while (struct dirent *de = readdir(d)) {
+                std::string n = lower(de->d_name);
+                if (n.size() > pre.size() + 9 && !n.compare(0, pre.size(), pre) && !n.compare(n.size() - 9, 9, ".manifest")) { found = de->d_name; break; }
+            }
+            closedir(d);
+        }
+        if (!found.empty()) {
+            std::string dir = child_ci(sxs, found.substr(0, found.size() - 9));
+            out.files.clear();
+            if (!dir.empty() && manifest_files(mdir + "/" + found, id, true, out.files)) { out.name = id.name; out.version = id.version; out.dir = dir; return true; }
+        }
+    }
+    if (app_dir.empty()) return false;
+    /* private: <dir>\<name>.manifest, <dir>\<name>\<name>.manifest (the version is the manifest's own) */
+    std::string m = child_ci(app_dir, id.name + ".manifest"), dir = app_dir;
+    if (m.empty()) {
+        dir = child_ci(app_dir, id.name);
+        m = dir.empty() ? "" : child_ci(dir, id.name + ".manifest");
+    }
+    out.files.clear();
+    if (m.empty() || !manifest_files(m, id, false, out.files)) return false;
+    out.name = id.name; out.version = id.version; out.dir = dir;
+    return true;
+}
+static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::string &app_dir)
+{
+    set.asms.clear();
+    for (const sxs_identity &dep : manifest_deps(xml, len)) {
+        sxs_asm a;
+        if (resolve_dep(dep, app_dir, a)) set.asms.push_back(a);
+        else TT_TRACE("sxs: %s %s (%s) is not installed\n", dep.name.c_str(), dep.version.c_str(), dep.arch.c_str());
+    }
+    set.resolved = true;
+}
+static bool set_find(const sxs_set &set, const std::string &lname, std::string *path)
+{
+    for (const sxs_asm &a : set.asms)
+        for (const std::string &f : a.files)
+            if (f == lname) {
+                std::string p = child_ci(a.dir, lname);
+                if (p.empty()) continue;
+                if (path) *path = p;
+                return true;
+            }
+    return false;
+}
+static std::string dir_of(const char *unix_path)
+{
+    std::string p = unix_path ? unix_path : "";
+    size_t sl = p.rfind('/');
+    return sl == std::string::npos ? "" : p.substr(0, sl);
+}
+/* the sets of the program (its manifest: resource 1, else <exe>.manifest) and of DLLs with a manifest
+ * of their own (resource 2); under sxs_lock */
+static sxs_set process_set;
+struct module_set { std::string path; sxs_set set; };
+static std::map<const void *, module_set> &module_sets() { static auto *m = new std::map<const void *, module_set>; return *m; }
+static std::unordered_set<std::string> &bound_names() { static auto *s = new std::unordered_set<std::string>; return *s; }
+static unsigned sxs_generation;   /* tt_sxs_flush: created contexts resolve again */
+
+static const sxs_set &process_sxs()
+{
+    if (!process_set.resolved) {
+        size_t len = 0;
+        const char *xml = default_manifest(&len);
+        std::string file;
+        if (!xml && tt_main_module && tt_main_module->unix_path && read_file(std::string(tt_main_module->unix_path) + ".manifest", file)) { xml = file.data(); len = file.size(); }
+        resolve_set(process_set, xml, len, tt_main_module ? dir_of(tt_main_module->unix_path) : "");
+    }
+    return process_set;
+}
+static const sxs_set &ctx_sxs(actctx *c)
+{
+    if (!c->sxs) c->sxs = new sxs_set();
+    if (!c->sxs->resolved || c->sxs->gen != sxs_generation) {
+        c->sxs->gen = sxs_generation;
+        static const WCHAR none[1] = { 0 };
+        tt::U8 src(c->source ? c->source : none);
+        char *u = tt_win_to_unix(src.c_str());
+        resolve_set(*c->sxs, c->manifest, c->manifest_len, dir_of(u));
+        free(u);
+    }
+    return *c->sxs;
+}
+
+/* The loader, before its ordinary search: the file an activation context redirects `name` (a bare
+ * DLL name) to. Looked up in the importing module's own manifest (a DLL's resource 2), the calling
+ * thread's active context, then the program's. Called with the loader lock held. */
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz)
+{
+    std::string lname = lower(name);
+    if (lname.find('.') == std::string::npos) lname += ".dll";
+    std::string path;
+    bool found = false;
+    pthread_mutex_lock(&sxs_lock);
+    if (importer && importer != tt_main_module && !importer->builtin && importer->unix_path) {
+        module_set &ms = module_sets()[importer->base];
+        if (!ms.set.resolved || ms.path != importer->unix_path) {
+            ms.path = importer->unix_path;
+            size_t len = 0;
+            char *xml = module_manifest((HMODULE)importer->base, (LPCWSTR)(uintptr_t)2, &len);
+            resolve_set(ms.set, xml, len, dir_of(importer->unix_path));
+            free(xml);
+        }
+        found = set_find(ms.set, lname, &path);
+        /* no context of the program names it: remembered for FindActCtxSectionString, which a DLL's
+         * initialisation asks under that DLL's context on Windows */
+        if (found) bound_names().insert(lname);
+    }
+    if (!found && act_depth && act_stack[act_depth - 1].ctx) found = set_find(ctx_sxs(act_stack[act_depth - 1].ctx), lname, &path);
+    if (!found && tt_main_module) found = set_find(process_sxs(), lname, &path);
+    pthread_mutex_unlock(&sxs_lock);
+    if (found) { snprintf(out, outsz, "%s", path.c_str()); TT_TRACE("sxs: %s -> %s\n", name, out); }
+    return found;
+}
+/* assemblies were installed (src/redist.cpp): everything resolves again at its next use */
+extern "C" void tt_sxs_flush(void)
+{
+    pthread_mutex_lock(&sxs_lock);
+    process_set.resolved = false;
+    module_sets().clear();
+    sxs_generation++;
+    pthread_mutex_unlock(&sxs_lock);
 }
 
 typedef struct { ULONG cbSize; DWORD dwFlags; LPCWSTR lpSource; USHORT wProcessorArchitecture; WORD wLangId; LPCWSTR lpAssemblyDirectory;
@@ -352,17 +658,57 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
     free(w);
     return TRUE;
 }
+/* ACTCTX_SECTION_KEYED_DATA; the first eight members are the Windows XP structure */
+typedef struct { ULONG cbSize, ulDataFormatVersion; void *lpData; ULONG ulLength; void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength; void *lpSectionBase;
+                 ULONG ulSectionTotalLength; HANDLE hActCtx; ULONG ulAssemblyRosterIndex; } KEYED_DATA;
+#define FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX 1
+/* what a DLL redirection entry of a shared assembly looks like (ACTIVATION_CONTEXT_DATA_DLL_REDIRECTION:
+ * the path omits the assembly root, no path segments) */
+static const ULONG dll_redirection[5] = { 20, 2, 0, 0, 0 };
+
+/* Section 2 (DLL redirection): a file name that an assembly of the active context (or of the
+ * program's manifest) holds, or that the loader bound through a DLL's own manifest. The other
+ * sections have no entries. */
 static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULONG id, LPCWSTR str, void *data)
 {
-    (void)flags; (void)ext; (void)id; (void)str; (void)data;
-    tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND);
-    return FALSE;
+    KEYED_DATA *kd = (KEYED_DATA *)data;
+    if (!str || !kd || kd->cbSize < offsetof(KEYED_DATA, hActCtx) || (flags & ~(DWORD)FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ext || id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
+    tt::U8 u(str);
+    std::string lname = lower(u.c_str());
+    actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr, *owner = nullptr;
+    ULONG roster = 0;
+    bool found = false;
+    pthread_mutex_lock(&sxs_lock);
+    auto in = [&](const sxs_set &set) {
+        for (size_t i = 0; i < set.asms.size(); i++)
+            for (const std::string &f : set.asms[i].files) if (f == lname) { roster = (ULONG)i + 2; return true; }   /* 1 is the manifest's own assembly */
+        return false;
+    };
+    if (c && in(ctx_sxs(c))) { found = true; owner = c; }
+    if (!found && tt_main_module && in(process_sxs())) found = true;
+    if (!found && bound_names().count(lname)) { found = true; roster = 2; }
+    pthread_mutex_unlock(&sxs_lock);
+    if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
+    ULONG size = kd->cbSize;
+    memset(kd, 0, size < sizeof *kd ? size : sizeof *kd);
+    kd->cbSize = size;
+    kd->ulDataFormatVersion = 1;
+    kd->lpData = (void *)dll_redirection; kd->ulLength = sizeof dll_redirection;
+    kd->lpSectionBase = (void *)dll_redirection; kd->ulSectionTotalLength = sizeof dll_redirection;
+    if (size >= offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) {
+        if (owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe; the caller releases this one */
+        kd->hActCtx = (HANDLE)owner;
+    }
+    if (size >= sizeof *kd) kd->ulAssemblyRosterIndex = roster;
+    return TRUE;
 }
 static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULONG id, LPCSTR str, void *data)
 {
-    (void)flags; (void)ext; (void)id; (void)str; (void)data;
-    tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND);
-    return FALSE;
+    WCHAR *w = str ? tt_u2w(str, -1) : nullptr;
+    BOOL r = tt_FindActCtxSectionStringW(flags, ext, id, w, data);
+    free(w);
+    return r;
 }
 static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG id, const void *guid, void *data)
 {

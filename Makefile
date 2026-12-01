@@ -166,7 +166,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check redist_load redist_import dpi dpi_pm dpi_sys msgqueue
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check redist_load redist_import sxs redist_sxs dpi dpi_pm dpi_sys msgqueue
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -303,6 +303,25 @@ $(BUILD)/tests/redist_import.exe: tests/redist_import.c tests/redist_fix.c | $(B
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcr100.def -l $(BUILD)/tests/redist_fix/libredist_r.a
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcp100.def -l $(BUILD)/tests/redist_fix/libredist_p.a
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/redist_fix/libredist_r.a $(BUILD)/tests/redist_fix/libredist_p.a
+# side-by-side assemblies (tests/sxs.sh): a program with a manifest naming an assembly, importing the assembly's DLL
+# (kept in a directory of its own: only winsxs has it at run time), and a DLL with a manifest of its own (resource 2)
+$(BUILD)/tests/sxs.exe: tests/sxs.c tests/sxs_fix.c tests/sxs_mod.c tests/sxs.manifest | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/sxs_fix
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/sxs_fix/sxs_fix.dll tests/sxs_fix.c
+	printf 'LIBRARY sxsfix.dll\nEXPORTS\nsxs_answer\n' > $(BUILD)/tests/sxs_fix/sxsfix.def
+	printf 'LIBRARY sxsmod.dll\nEXPORTS\nsxs_answer\n' > $(BUILD)/tests/sxs_fix/sxsmod.def
+	$(DLLTOOL) -d $(BUILD)/tests/sxs_fix/sxsfix.def -l $(BUILD)/tests/sxs_fix/libsxsfix.a
+	$(DLLTOOL) -d $(BUILD)/tests/sxs_fix/sxsmod.def -l $(BUILD)/tests/sxs_fix/libsxsmod.a
+	printf '1 24 "tests/sxs.manifest"\n' > $(BUILD)/tests/sxs_fix/sxs.rc
+	printf '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Titania.Test.Module" version="3.0.0.0" processorArchitecture="*"/></dependentAssembly></dependency></assembly>\n' > $(BUILD)/tests/sxs_fix/mod.manifest
+	printf '2 24 "$(BUILD)/tests/sxs_fix/mod.manifest"\n' > $(BUILD)/tests/sxs_fix/mod.rc
+	$(WINDRES) -o $(BUILD)/tests/sxs_fix/sxs_rc.o $(BUILD)/tests/sxs_fix/sxs.rc
+	$(WINDRES) -o $(BUILD)/tests/sxs_fix/mod_rc.o $(BUILD)/tests/sxs_fix/mod.rc
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/sxs_fix/sxs_mod.dll tests/sxs_mod.c $(BUILD)/tests/sxs_fix/mod_rc.o $(BUILD)/tests/sxs_fix/libsxsmod.a
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/sxs_fix/sxs_rc.o $(BUILD)/tests/sxs_fix/libsxsfix.a $(TEST_LIBS)
+# tests/redist_load.c with the VC90 manifest of tests/sxs.manifest: the loader asks for the VC++ 2008 runtime's assembly
+$(BUILD)/tests/redist_sxs.exe: tests/redist_load.c $(BUILD)/tests/sxs.exe | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/sxs_fix/sxs_rc.o $(TEST_LIBS)
 # DLL unloading: a DLL importing another one, a DLL forwarding exports to it
 $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)

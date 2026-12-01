@@ -241,6 +241,21 @@ ck "a recent failure is not retried; the message names the reason and the retry 
 sed -i "s/^time=.*/time=$(( $(date +%s) - 90000 ))/" "$P/redist-vc2013.state"
 out=$(runp "$P" redist_load.exe mfc120.dll)
 ck "a day later it is tried again" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native" && lstate "$P" vc2013 installed && grep -q "^attempts=2$" "$P/redist-vc2013.state"'
+# side-by-side runtimes: a program whose manifest names Microsoft.VC90.CRT (tests/sxs.manifest: 9.0.21022.8) asks for
+# msvcp90.dll; the VC++ 2008 runtime is installed at that point and the DLL then comes from its assembly in winsxs,
+# through the publisher policy the installer brought. Without a manifest the name is not redirected (as on Windows).
+for a in X64 X86; do export "TITANIA_REDIST_URL_VC2008_$a=file://$S/good.exe" "TITANIA_REDIST_SHA256_VC2008_$a=-"; done
+P=$T/trig8; oldp "$P"
+out=$(runp "$P" redist_sxs.exe msvcp90.dll redist_p)
+ck "a VC90 manifest and no runtime: installed at the first LoadLibrary, bound to the assembly in winsxs" 'printf "%s" "$out" | grep -qi "^LOADED msvcp90.dll native C:.windows.winsxs.[a-z0-9]*_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_none_[0-9a-f]*.msvcp90.dll" &&
+    printf "%s" "$out" | grep -q "redist_p=101" && grep -q "installing Microsoft.s Visual C++ 2008 runtime now" "$T/err" && lstate "$P" vc2008 installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+out=$(runp "$P" redist_load.exe msvcp90.dll)
+ck "the same DLL without a manifest is not found: assemblies bind through manifests only" 'printf "%s" "$out" | grep -q "^FAILED msvcp90.dll 126" && [ "$(wc -l <"$P/drive_c/vc2008fake_x64.txt")" -eq 1 ]'
+out=$(runp "$P" redist_sxs.exe msvcr90.dll redist_r)
+ck "msvcr90.dll through the manifest: the assembly's file, not the builtin" 'printf "%s" "$out" | grep -qi "^LOADED msvcr90.dll native C:.windows.winsxs" && printf "%s" "$out" | grep -q "redist_r=100"'
+out=$(runp "$P" redist_load.exe msvcr90.dll)
+ck "msvcr90.dll without a manifest: the builtin" 'printf "%s" "$out" | grep -q "^LOADED msvcr90.dll builtin"'
+
 # a DLL no entry knows, and names that only look like a trigger: nothing starts
 P=$T/trig7; oldp "$P"
 for d in nosuchdll.dll msvcr1000.dll mfc.dll msvcp10.dll; do
@@ -252,6 +267,6 @@ unset VCFAKE_DLL
 # --clean-cache removes the installers too, of every entry
 [ -f "$C/vc_redist.x64.exe" ] || inst "$T/p5"
 out=$("$R" --clean-cache 2>&1); rc=$?
-ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 8 cached redistributable installers" && [ ! -e "$C" ]'
+ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 10 cached redistributable installers" && [ ! -e "$C" ]'
 
 [ $fails -eq 0 ] && echo "VCREDIST OK"

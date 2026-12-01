@@ -722,6 +722,11 @@ static void wow64_dll_redirect(char *path, size_t n)
     char found[4096];
     if (file_exists_ci(alt, path + l + 9, found, sizeof found)) snprintf(path, n, "%s", found);
 }
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);   /* src/actctx.cpp */
+extern "C" void tt_sxs_flush(void);
+static __thread tt_module *sxs_importer;   /* the module whose imports are being resolved (its manifest names assemblies) */
+/* a bare DLL name: the assembly file an activation context redirects it to, else the search order */
+static bool find_dll(const char *name, char *out, size_t outsz);
 extern int tt_redist_dll_missing(const char *lname, int has_builtin);   /* src/redist.cpp */
 extern int tt_redist_is_trigger(const char *lname);
 static bool search_dll(const char *name, char *out, size_t outsz)
@@ -763,6 +768,12 @@ static bool search_dll(const char *name, char *out, size_t outsz)
         free(path);
     }
     return search_wine_dll(fname, out, outsz);
+}
+
+static bool find_dll(const char *name, char *out, size_t outsz)
+{
+    if (!strchr(name, '\\') && !strchr(name, '/') && tt_sxs_find_dll(sxs_importer, name, out, outsz)) return true;
+    return search_dll(name, out, outsz);
 }
 
 /* ------------------------------------------------------------------ PE mapping */
@@ -1182,12 +1193,15 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
         }
-        if (!have_file) have_file = search_dll(name, path, sizeof path);
+        if (!have_file) have_file = find_dll(name, path, sizeof path);
         /* a DLL of a redistributable Titania can install (src/redist.cpp) that is not in the prefix: the
          * install starts, in the background when a builtin serves the program meanwhile; without one
-         * the install runs now and the search is repeated */
-        if (!have_file && !tt_list_imports && tt_redist_dll_missing(lname, builtin_group(lname) && ovr != 'n'))
-            have_file = search_dll(name, path, sizeof path);
+         * the install runs now and the search is repeated (manifests resolve again: the install may
+         * have brought the assemblies they name) */
+        if (!have_file && !tt_list_imports && tt_redist_dll_missing(lname, builtin_group(lname) && ovr != 'n')) {
+            tt_sxs_flush();
+            have_file = find_dll(name, path, sizeof path);
+        }
     }
     if (have_file) {
         TT_TRACE("loading native %s from %s\n", name, path);
@@ -1515,14 +1529,21 @@ static bool resolve_imports(tt_module *m)
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
             const char *dll = (const char *)rva(m, d->Name);
             char lname[64], found[4096]; base_name_lower(dll, lname, sizeof lname, true);
-            if (builtin_group(lname) || !tt_redist_is_trigger(lname) || tt_find_module_by_name(dll) || search_dll(dll, found, sizeof found)) continue;
-            tt_redist_dll_missing(lname, 0);
+            if (builtin_group(lname) || !tt_redist_is_trigger(lname) || tt_find_module_by_name(dll)) continue;
+            tt_module *prev = sxs_importer;
+            sxs_importer = m;
+            bool there = find_dll(dll, found, sizeof found);
+            sxs_importer = prev;
+            if (!there && tt_redist_dll_missing(lname, 0)) tt_sxs_flush();
         }
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
         const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
         DWORD err = 0;
+        tt_module *prev_importer = sxs_importer;
+        sxs_importer = m;   /* its manifest's assemblies come first for its imports */
         tt_module *dep = tt_load_library(dll, &err);
+        sxs_importer = prev_importer;
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
         PE_ULONG_PTR *ilt = d->OriginalFirstThunk ? (PE_ULONG_PTR *)rva(m, d->OriginalFirstThunk) : iat;
         const int ord_bit = (int)sizeof(PE_ULONG_PTR) * 8 - 1;   /* IMAGE_ORDINAL_FLAG32/64 */
