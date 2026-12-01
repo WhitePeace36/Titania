@@ -998,6 +998,7 @@ static bool sddl_sid(const char *&p, sid_buf *out)
         return true;
     }
     if (!isalpha((unsigned char)p[0]) || !isalpha((unsigned char)p[1])) return false;
+    if (!strncasecmp(p, "UD", 2)) { *out = make_sid(5, { 84, 0, 0, 0, 0, 0 }); p += 2; return true; }   /* SDDL_USER_MODE_DRIVERS */
     for (const wk &w : known) if (w.alias && !strncasecmp(p, w.alias, 2)) { *out = wk_sid(w); p += 2; return true; }
     for (auto &d : domain_rids) if (!strncasecmp(p, d.alias, 2)) {
         *out = account_domain_sid();
@@ -1037,9 +1038,12 @@ static const struct { char n[3]; BYTE v; } sddl_ace_flags[] = {   /* in the orde
     { "OI", 0x01 }, { "CI", 0x02 }, { "NP", 0x04 }, { "IO", 0x08 }, { "ID", 0x10 }, { "SA", 0x40 }, { "FA", 0x80 },
 };
 static const struct { const char *n; BYTE v; } sddl_ace_types[] = {   /* longest names first */
-    { "AL", 3 }, { "AU", 2 }, { "ML", 0x11 }, { "OA", 5 }, { "OD", 6 }, { "OU", 7 }, { "OL", 8 }, { "A", 0 }, { "D", 1 },
+    { "AL", 3 }, { "AU", 2 }, { "ML", 0x11 }, { "OA", 5 }, { "OD", 6 }, { "OU", 7 }, { "OL", 8 },
+    { "XA", 9 }, { "XD", 0xA }, { "ZA", 0xB }, { "XU", 0xD }, { "A", 0 }, { "D", 1 },   /* XA/XD/ZA/XU: conditional (callback) ACEs */
 };
-static bool is_object_ace_type(BYTE t) { return t >= 5 && t <= 8; }
+static bool is_object_ace_type(BYTE t) { return (t >= 5 && t <= 8) || t == 0xB; }
+static bool is_callback_ace_type(BYTE t) { return t == 9 || t == 0xA || t == 0xB || t == 0xD; }
+namespace cond { bool compile(const char *&p, const char *e, std::vector<BYTE> &bin); bool decompile(const BYTE *b, size_t n, std::string &out); }
 static void skip_sp(const char *&p, const char *e) { while (p < e && *p == ' ') p++; }
 static bool sddl_guid(const char *p, BYTE *g)
 {
@@ -1114,10 +1118,16 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
         sid_buf sid;
         if (!sddl_sid(p, &sid) || p > e) return ERROR_INVALID_ACL;
         skip_sp(p, e);
+        std::vector<BYTE> condbin;   /* a conditional ACE: ";(condition)" after the SID */
+        if (is_callback_ace_type((BYTE)t) && p < e && *p == ';') {
+            p++;
+            if (!cond::compile(p, e, condbin)) return ERROR_INVALID_ACL;
+            skip_sp(p, e);
+        }
         if (p >= e || *p != ')') return ERROR_INVALID_ACL;
         p++;
         size_t at = acl.size(), sl = sid_len(sid.b);
-        size_t l = 8 + (is_object_ace_type((BYTE)t) ? 4 + 16 * (has[0] + has[1]) : 0) + sl;
+        size_t l = 8 + (is_object_ace_type((BYTE)t) ? 4 + 16 * (has[0] + has[1]) : 0) + sl + condbin.size();
         if (at + l > 0xFFFF) return ERROR_INVALID_ACL;
         acl.resize(at + l);
         BYTE *a = &acl[at];
@@ -1130,6 +1140,7 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
             rev = 4;   /* ACL_REVISION_DS */
         }
         memcpy(q, sid.b, sl);
+        if (!condbin.empty()) memcpy(q + sl, condbin.data(), condbin.size());
         count++;
         skip_sp(p, e);
     }
@@ -1154,6 +1165,17 @@ static DWORD sddl_parse(const char *s, std::vector<BYTE> &sd)
         const char *e = strchr(s, ':');
         e = e ? e - 1 : s + strlen(s);
         if (e < s) return ERROR_INVALID_PARAMETER;
+        /* the next part starts at a "X:" outside parentheses and quotes (conditions may hold ':') */
+        {
+            int depth = 0; bool q = false; const char *c = s, *next = nullptr;
+            for (; *c; c++) {
+                if (*c == '"') q = !q;
+                else if (!q && *c == '(') depth++;
+                else if (!q && *c == ')') depth--;
+                else if (!q && !depth && *c == ':' && c > s) { next = c - 1; break; }
+            }
+            e = next ? next : s + strlen(s);
+        }
         int slot = kind == 'O' ? 0 : kind == 'G' ? 1 : kind == 'S' ? 2 : kind == 'D' ? 3 : -1;
         if (slot < 0 || (seen & (1u << slot))) return ERROR_INVALID_PARAMETER;
         seen |= 1u << slot;
@@ -1308,25 +1330,32 @@ static WINAPI BOOL tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
     return TRUE;
 }
 static BYTE *acl_end(ACL_ *acl) { BYTE *p = (BYTE *)(acl + 1); for (WORD i = 0; i < acl->AceCount; i++) p += *(WORD *)(p + 2); return p; }
-static BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid)
+static BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0)
 {
     if (!acl || !sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* a higher ACE revision raises the ACL's, as Windows' RtlAdd*Ace do (bug: it stayed) */
+    if (rev > acl->AclRevision && rev <= 4) acl->AclRevision = (BYTE)rev;
     BYTE *e = acl_end(acl); DWORD l = 8 + sid_len(sid);
     if ((size_t)(e - (BYTE *)acl) + l > acl->AclSize) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     e[0] = type; e[1] = flags; *(WORD *)(e + 2) = (WORD)l; *(DWORD *)(e + 4) = mask; memcpy(e + 8, sid, sid_len(sid));
     acl->AceCount++;
     return TRUE;
 }
-static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { (void)rev; return add_ace(acl, 0, 0, mask, sid); }
-static WINAPI BOOL tt_AddAccessAllowedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { (void)rev; return add_ace(acl, 0, (BYTE)flags, mask, sid); }
-static WINAPI BOOL tt_AddAccessDeniedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { (void)rev; return add_ace(acl, 1, 0, mask, sid); }
-static WINAPI BOOL tt_AddAccessDeniedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { (void)rev; return add_ace(acl, 1, (BYTE)flags, mask, sid); }
+static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 0, 0, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessAllowedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace(acl, 0, (BYTE)flags, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessDeniedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 1, 0, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessDeniedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace(acl, 1, (BYTE)flags, mask, sid, rev); }
 /* SYSTEM_AUDIT_ACE: SUCCESSFUL_ACCESS_ACE_FLAG / FAILED_ACCESS_ACE_FLAG say which accesses are audited */
 static WINAPI BOOL tt_AddAuditAccessAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid, BOOL success, BOOL failure)
-{ (void)rev; return add_ace(acl, 2, (BYTE)((flags & 0x1F) | (success ? 0x40 : 0) | (failure ? 0x80 : 0)), mask, sid); }
+{ return add_ace(acl, 2, (BYTE)((flags & 0x1F) | (success ? 0x40 : 0) | (failure ? 0x80 : 0)), mask, sid, rev); }
 static WINAPI BOOL tt_AddAuditAccessAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid, BOOL success, BOOL failure)
 { return tt_AddAuditAccessAceEx(acl, rev, 0, mask, sid, success, failure); }
-static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD policy, void *sid) { (void)rev; return add_ace(acl, 0x11, (BYTE)flags, policy, sid); }
+/* the policy is NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP only (bug: anything was added) */
+static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD policy, void *sid)
+{
+    if (policy & ~7u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return add_ace(acl, 0x11, (BYTE)flags, policy, sid, rev);
+}
 static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
 {
     if (!acl || i >= acl->AceCount || !ace) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1761,6 +1790,7 @@ static std::vector<BYTE> finish_sd(sd_view v, DWORD what, const sid_buf *label)
 {
     std::vector<BYTE> lab;
     if ((what & 0x10) && (!(what & 8) || label)) {
+        bool had = !label && (v.ctrl & 0x10) && v.part[2];   /* a SACL without labels reads as present and empty */
         lab.assign(8, 0);
         WORD n = 0;
         auto add = [&](const BYTE *ace, size_t l) { lab.insert(lab.end(), ace, ace + l); n++; };
@@ -1773,9 +1803,9 @@ static std::vector<BYTE> finish_sd(sd_view v, DWORD what, const sid_buf *label)
             const BYTE *p = (const BYTE *)(sacl + 1);
             for (WORD i = 0; i < sacl->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[0] == 0x11) add(p, *(const WORD *)(p + 2));
         }
-        lab[0] = 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = n;
+        lab[0] = had || (v.part[2] && !label) ? acl_rev((const ACL_ *)v.part[2]) : 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = n;
         v.ctrl &= (WORD)~part_ctrl[2];
-        if (n) { v.part[2] = lab.data(); v.ctrl |= label ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
+        if (n || had) { v.part[2] = lab.data(); v.ctrl |= label ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
         what |= 8;
     }
     return build_sd(v, what);
@@ -1886,12 +1916,27 @@ static void prepare_parts(const sd_view &in, DWORD what, const GENERIC_MAPPING_ 
     if ((what & 8) && in.part[2]) { out.sacl = mapped_acl((const ACL_ *)in.part[2], map); out.v.part[2] = out.sacl.data(); }
 }
 /* merges the parts in `what` into what the file has stored */
+/* LABEL_SECURITY_INFORMATION: the mandatory label ACEs of `given` replace those of `stored`, its
+ * other (audit) ACEs stay; no SeSecurityPrivilege needed */
+static std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given)
+{
+    std::vector<BYTE> aces; WORD n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const ACL_ *a = pass ? stored : given;
+        if (!a) continue;
+        const BYTE *p = (const BYTE *)(a + 1);
+        for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2))
+            if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], *(const DWORD *)(p + 4), nullptr);
+    }
+    return make_acl(aces, n, given ? acl_rev(given) : stored ? acl_rev(stored) : 2);
+}
 static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool autoinh)
 {
     sd_view in;
+    bool label = (what & 0x10) && !(what & 8);   /* bug: LABEL_SECURITY_INFORMATION was dropped */
     what &= 0xF;
     if (DWORD e = check_set_sd(sd, what, in)) return e;
-    if (!what) return 0;
+    if (!what && !label) return 0;
     set_parts sp; prepare_parts(in, what, &file_mapping, autoinh, sp);
     stored_t st = stored_sd(fd, upath);
     sd_view v = { { NULL, NULL, NULL, NULL }, 0 };
@@ -1899,6 +1944,11 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
     if (!st.sd.empty()) view_sd((const SD_ *)st.sd.data(), st.sd.size(), v), v.ctrl = ((const SD_ *)st.sd.data())->Control;
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     if (what & 4) dyn = sp.dyn;
+    std::vector<BYTE> lab;
+    if (label) {
+        lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
+        v.part[2] = lab.data(); v.ctrl |= 0x10;
+    }
     return write_sd(fd, upath, v, dyn);
 }
 /* ---- kernel objects: tt_object::sd (self-relative, malloc), else the token's defaults */
@@ -1942,14 +1992,20 @@ static void kobj_put(tt_object *o, const sd_view &v)
 static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd)
 {
     sd_view in;
+    bool label = (what & 0x10) && !(what & 8);
     what &= 0xF;
     if (DWORD e = check_set_sd(sd, what, in)) return e;
-    if (!what || !o) return 0;
+    if ((!what && !label) || !o) return 0;
     const GENERIC_MAPPING_ *map = object_mapping(o);
     set_parts sp; prepare_parts(in, what, map, false, sp);
     std::vector<BYTE> cur = kobj_sd(o, map, 0xF, nullptr);
     sd_view v; view_sd((const SD_ *)cur.data(), cur.size(), v);
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    std::vector<BYTE> lab;
+    if (label) {   /* LABEL_SECURITY_INFORMATION: the label ACEs replace the object's */
+        lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
+        v.part[2] = lab.data(); v.ctrl |= 0x10;
+    }
     kobj_put(o, v);
     return 0;
 }
@@ -2205,7 +2261,7 @@ static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
     SD_ sd = {}; sd.Revision = 1;
     sd.Owner = o; sd.Group = g; sd.Dacl = d; sd.Sacl = s;
     if (what & 4) sd.Control |= 0x4;
-    if (what & 8) sd.Control |= 0x10;
+    if (what & 0x18) sd.Control |= 0x10;   /* the SACL, or its labels (LABEL_SECURITY_INFORMATION) */
     if (what & 0x80000000) sd.Control |= 0x1000;   /* PROTECTED_DACL_SECURITY_INFORMATION */
     if (what & 0x40000000) sd.Control |= 0x2000;   /* PROTECTED_SACL_SECURITY_INFORMATION */
     return sd;
@@ -2475,17 +2531,20 @@ static void sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, voi
 static WINAPI BOOL tt_GetSecurityDescriptorDacl(SD_ *sd, BOOL *present, void **dacl, BOOL *defaulted)
 {
     if (!sd || !present || !dacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *present = (sd->Control & 0x4) != 0; *defaulted = (sd->Control & 0x8) != 0;
+    /* absent: the pointer and the defaulted flag stay as they were (Windows; bug: both were written) */
+    *present = (sd->Control & 0x4) != 0;
+    if (!*present) return TRUE;
+    *defaulted = (sd->Control & 0x8) != 0;
     sd_parts(sd, NULL, NULL, NULL, dacl);
-    if (!*present) *dacl = NULL;
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **sacl, BOOL *defaulted)
 {
     if (!sd || !present || !sacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *present = (sd->Control & 0x10) != 0; *defaulted = (sd->Control & 0x20) != 0;
+    *present = (sd->Control & 0x10) != 0;
+    if (!*present) return TRUE;
+    *defaulted = (sd->Control & 0x20) != 0;
     sd_parts(sd, NULL, NULL, sacl, NULL);
-    if (!*present) *sacl = NULL;
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorOwner(SD_ *sd, void **owner, BOOL *defaulted)
@@ -2588,6 +2647,13 @@ static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cl
 static void sddl_put_sid(std::string &o, const void *sid)
 {
     for (const wk &w : known) if (w.alias) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { o += w.alias; return; } }
+    sid_buf ud = make_sid(5, { 84, 0, 0, 0, 0, 0 });
+    if (sid_eq(sid, ud.b)) { o += "UD"; return; }
+    /* the computer's own administrator and guest accounts (the other domain aliases name a domain's groups) */
+    for (DWORD rid : { 500u, 501u }) {
+        sid_buf a = account_domain_sid(); memcpy(a.b + 8 + 4 * a.b[1], &rid, 4); a.b[1]++;
+        if (sid_eq(sid, a.b)) { o += rid == 500 ? "LA" : "LG"; return; }
+    }
     char *n = sid_string(sid); o += n; free(n);
 }
 static void sddl_put_rights(std::string &o, DWORD mask, bool label)
@@ -2605,6 +2671,213 @@ static void sddl_put_rights(std::string &o, DWORD mask, bool label)
     for (int i = 0; i < 32; i++) if ((mask & (1u << i)) && !bits[i]) { char b[16]; snprintf(b, sizeof b, "0x%x", mask); o += b; return; }
     for (int i = 0; i < 32; i++) if (mask & (1u << i)) o += bits[i];
 }
+/* ---- conditional ACE expressions ("artx" binary, MS-DTYP 2.4.4.17): parsed from SDDL into the
+ * postfix token stream callback ACEs carry after their SID, and printed back. Tokens: integers
+ * (int64 value, sign, base), UTF-16 strings, octet strings, composites, SIDs, attribute names
+ * (local, @User., @Resource., @Device.), relational/member/logical operators. */
+namespace cond {
+struct opdef { const char *name; BYTE tok; int kind; };   /* kind: 2 binary relation, 1 unary prefix (member/exists) */
+const opdef ops[] = {
+    { "==", 0x80, 2 }, { "!=", 0x81, 2 }, { "<=", 0x83, 2 }, { ">=", 0x85, 2 }, { "<", 0x82, 2 }, { ">", 0x84, 2 },
+    { "Not_Contains", 0x8e, 2 }, { "Contains", 0x86, 2 }, { "Not_Any_of", 0x8f, 2 }, { "Any_of", 0x88, 2 },
+    { "Not_Exists", 0x8d, 1 }, { "Exists", 0x87, 1 },
+    { "Not_Device_Member_of_Any", 0x93, 1 }, { "Not_Device_Member_of", 0x91, 1 }, { "Device_Member_of_Any", 0x8c, 1 }, { "Device_Member_of", 0x8a, 1 },
+    { "Not_Member_of_Any", 0x92, 1 }, { "Not_Member_of", 0x90, 1 }, { "Member_of_Any", 0x8b, 1 }, { "Member_of", 0x89, 1 },
+};
+struct parser {
+    const char *p, *e;
+    std::vector<BYTE> out;
+    bool fail = false;
+    void sp() { while (p < e && (*p == ' ' || *p == '\t')) p++; }
+    bool lit(const char *s) { size_t l = strlen(s); sp(); if ((size_t)(e - p) >= l && !strncmp(p, s, l)) { p += l; return true; } return false; }
+    bool word(const char *s)   /* a keyword not followed by a name character */
+    {
+        size_t l = strlen(s); sp();
+        if ((size_t)(e - p) < l || strncasecmp(p, s, l)) return false;
+        if (p + l < e && (isalnum((unsigned char)p[l]) || p[l] == '_')) return false;
+        p += l; return true;
+    }
+    void put32(std::vector<BYTE> &v, DWORD x) { v.insert(v.end(), (BYTE *)&x, (BYTE *)&x + 4); }
+    void put_utf16(std::vector<BYTE> &v, BYTE tok, const std::string &s)
+    {
+        tt::U16 w(s.c_str()); size_t n = tt_wcslen(w.c_str());
+        v.push_back(tok); put32(v, (DWORD)(n * 2)); v.insert(v.end(), (const BYTE *)w.c_str(), (const BYTE *)w.c_str() + n * 2);
+    }
+    /* one literal into v; false: not a literal */
+    bool literal(std::vector<BYTE> &v)
+    {
+        sp();
+        if (p >= e) return false;
+        if (*p == '"') {
+            const char *q = ++p;
+            while (p < e && *p != '"') p++;
+            if (p >= e) { fail = true; return false; }
+            put_utf16(v, 0x10, std::string(q, p)); p++;
+            return true;
+        }
+        if (*p == '#') {   /* octet string */
+            const char *q = ++p;
+            while (p < e && isxdigit((unsigned char)*p)) p++;
+            if ((p - q) & 1) { fail = true; return false; }
+            v.push_back(0x18); put32(v, (DWORD)((p - q) / 2));
+            for (const char *x = q; x < p; x += 2) { unsigned b; sscanf(x, "%2x", &b); v.push_back((BYTE)b); }
+            return true;
+        }
+        if (word("SID")) {
+            sp(); if (p >= e || *p != '(') { fail = true; return false; }
+            p++; sp();
+            sid_buf s;
+            if (!sddl_sid(p, &s)) { fail = true; return false; }
+            sp(); if (p >= e || *p != ')') { fail = true; return false; }
+            p++;
+            v.push_back(0x51); put32(v, sid_len(s.b)); v.insert(v.end(), s.b, s.b + sid_len(s.b));
+            return true;
+        }
+        if (*p == '{') {
+            p++;
+            std::vector<BYTE> items;
+            sp();
+            if (p < e && *p == '}') p++;
+            else for (;;) {
+                if (!literal(items)) { fail = true; return false; }
+                sp();
+                if (p < e && *p == ',') { p++; continue; }
+                if (p < e && *p == '}') { p++; break; }
+                fail = true; return false;
+            }
+            v.push_back(0x50); put32(v, (DWORD)items.size()); v.insert(v.end(), items.begin(), items.end());
+            return true;
+        }
+        if (isdigit((unsigned char)*p) || ((*p == '-' || *p == '+') && p + 1 < e && isdigit((unsigned char)p[1]))) {
+            BYTE sign = *p == '-' ? 2 : *p == '+' ? 1 : 3;
+            if (sign != 3) p++;
+            BYTE base = 2; int b = 10;
+            if (p[0] == '0' && p + 1 < e && (p[1] == 'x' || p[1] == 'X')) { base = 3; b = 16; p += 2; }
+            else if (p[0] == '0' && p + 1 < e && isdigit((unsigned char)p[1])) { base = 1; b = 8; }
+            uint64_t val = 0;
+            while (p < e && isxdigit((unsigned char)*p)) {
+                int d = isdigit((unsigned char)*p) ? *p - '0' : tolower(*p) - 'a' + 10;
+                if (d >= b) break;
+                val = val * b + d; p++;
+            }
+            int64_t sv = sign == 2 ? -(int64_t)val : (int64_t)val;
+            v.push_back(0x04); v.insert(v.end(), (BYTE *)&sv, (BYTE *)&sv + 8); v.push_back(sign); v.push_back(base);
+            return true;
+        }
+        return false;
+    }
+    bool attr(std::vector<BYTE> &v)
+    {
+        sp();
+        BYTE tok = 0xf8;
+        if (lit("@User.")) tok = 0xf9; else if (lit("@Resource.")) tok = 0xfa; else if (lit("@Device.")) tok = 0xfb;
+        else if (p < e && *p == '@') return false;
+        const char *q = p;
+        while (p < e && (isalnum((unsigned char)*p) || strchr("_:./%", *p))) p++;
+        if (p == q) return false;
+        put_utf16(v, tok, std::string(q, p));
+        return true;
+    }
+    bool operand(std::vector<BYTE> &v) { return literal(v) || (!fail && attr(v)); }
+    bool primary()
+    {
+        sp();
+        if (lit("(")) { if (!expr()) return false; if (!lit(")")) { fail = true; return false; } return true; }
+        for (const opdef &o : ops) if (o.kind == 1 && word(o.name)) {
+            if (!operand(out)) { fail = true; return false; }
+            out.push_back(o.tok); return true;
+        }
+        if (!attr(out)) { fail = true; return false; }
+        for (const opdef &o : ops) if (o.kind == 2 && (isalpha((unsigned char)o.name[0]) ? word(o.name) : lit(o.name))) {
+            if (!operand(out)) { fail = true; return false; }
+            out.push_back(o.tok); return true;
+        }
+        return true;   /* a bare attribute: its truth value */
+    }
+    bool unary() { if (lit("!")) { if (!unary()) return false; out.push_back(0xa2); return true; } return primary(); }
+    bool and_expr() { if (!unary()) return false; while (lit("&&")) { if (!unary()) return false; out.push_back(0xa0); } return true; }
+    bool expr() { if (!and_expr()) return false; while (lit("||")) { if (!and_expr()) return false; out.push_back(0xa1); } return !fail; }
+};
+/* SDDL condition "(...)" at p (up to e) -> "artx" + tokens, padded to DWORDs; p moves past it */
+bool compile(const char *&p, const char *e, std::vector<BYTE> &bin)
+{
+    parser ps{ p, e };
+    ps.sp();
+    if (ps.p >= e || *ps.p != '(') return false;
+    if (!ps.primary() || ps.fail) return false;
+    bin = { 'a', 'r', 't', 'x' };
+    bin.insert(bin.end(), ps.out.begin(), ps.out.end());
+    while (bin.size() & 3) bin.push_back(0);
+    p = ps.p;
+    return true;
+}
+static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s)
+{
+    auto u32 = [&](DWORD *v) { if (i + 4 > n) return false; memcpy(v, b + i, 4); i += 4; return true; };
+    if (i >= n) return false;
+    BYTE t = b[i++];
+    DWORD l;
+    if (t >= 1 && t <= 4) {
+        if (i + 10 > n) return false;
+        int64_t v; memcpy(&v, b + i, 8); BYTE sign = b[i + 8], base = b[i + 9]; i += 10;
+        char buf[48]; uint64_t mag = v < 0 ? (uint64_t)-v : (uint64_t)v;
+        const char *sg = sign == 2 || v < 0 ? "-" : sign == 1 ? "+" : "";
+        if (base == 3) snprintf(buf, sizeof buf, "%s0x%llx", sg, (unsigned long long)mag);
+        else if (base == 1) snprintf(buf, sizeof buf, "%s0%llo", sg, (unsigned long long)mag);
+        else snprintf(buf, sizeof buf, "%s%llu", sg, (unsigned long long)mag);
+        s = buf; return true;
+    }
+    if (!u32(&l) || i + l > n) return false;
+    const BYTE *d = b + i; i += l;
+    if (t == 0x10 || (t >= 0xf8 && t <= 0xfb)) {
+        if (l & 1) return false;
+        std::vector<WCHAR> w(l / 2 + 1, 0); memcpy(w.data(), d, l);
+        char *u = tt_w2u(w.data(), -1); std::string str = u ? u : ""; free(u);
+        s = t == 0x10 ? "\"" + str + "\"" : t == 0xf9 ? "@User." + str : t == 0xfa ? "@Resource." + str : t == 0xfb ? "@Device." + str : str;
+        return true;
+    }
+    if (t == 0x18) { s = "#"; char h[3]; for (DWORD k = 0; k < l; k++) { snprintf(h, sizeof h, "%02x", d[k]); s += h; } return true; }
+    if (t == 0x51) { if (l < 8 || !sid_valid(d) || sid_len(d) > l) return false; std::string x; sddl_put_sid(x, d); s = "SID(" + x + ")"; return true; }
+    if (t == 0x50) {
+        size_t end = i, save = i - l; i = save;
+        s = "{";
+        bool first = true;
+        while (i < end) { std::string one; if (!lit_at(b, n, i, one)) return false; if (!first) s += ", "; s += one; first = false; }
+        s += "}";
+        return i == end;
+    }
+    return false;
+}
+/* tokens -> SDDL; false: malformed */
+bool decompile(const BYTE *b, size_t n, std::string &out)
+{
+    if (n < 4 || memcmp(b, "artx", 4)) return false;
+    std::vector<std::string> st;
+    size_t i = 4;
+    while (i < n) {
+        BYTE t = b[i];
+        if (t == 0) { i++; continue; }   /* padding */
+        if (t >= 0x80 && t <= 0x93) {
+            i++;
+            const opdef *o = nullptr;
+            for (const opdef &x : ops) if (x.tok == t) o = &x;
+            if (!o) return false;
+            if (o->kind == 2) { if (st.size() < 2) return false; std::string r = st.back(); st.pop_back(); std::string l = st.back(); st.back() = "(" + l + " " + o->name + " " + r + ")"; }
+            else { if (st.empty()) return false; st.back() = "(" + std::string(o->name) + " " + st.back() + ")"; }
+            continue;
+        }
+        if (t == 0xa0 || t == 0xa1) { i++; if (st.size() < 2) return false; std::string r = st.back(); st.pop_back(); st.back() = "(" + st.back() + (t == 0xa0 ? " && " : " || ") + r + ")"; continue; }
+        if (t == 0xa2) { i++; if (st.empty()) return false; st.back() = "(!" + st.back() + ")"; continue; }
+        std::string s;
+        if (!lit_at(b, n, i, s)) return false;
+        st.push_back(s);
+    }
+    if (st.size() != 1) return false;
+    out = st[0];
+    if (out[0] != '(') out = "(" + out + ")";
+    return true;
+}
+}   /* namespace cond */
 static bool sddl_put_acl(std::string &o, const ACL_ *acl, WORD ctrl, bool sacl, bool labels_only = false)
 {
     if (ctrl & (sacl ? 0x2000 : 0x1000)) o += "P";
@@ -2618,9 +2891,10 @@ static bool sddl_put_acl(std::string &o, const ACL_ *acl, WORD ctrl, bool sacl, 
         WORD size = *(const WORD *)(p + 2);
         BYTE type = p[0], flags = p[1];
         if (size < 16 || size > end - p) return false;
+        bool callback = is_callback_ace_type(type);
         const char *tn = NULL;
         for (auto &t : sddl_ace_types) if (t.v == type) tn = t.n;
-        if (!tn) return false;   /* callback/conditional and resource attribute ACEs */
+        if (!tn) return false;   /* resource attribute and other ACEs SDDL has no name for here */
         if (labels_only && type != 0x11) { p += size; continue; }
         const BYTE *sid = p + 8;
         const BYTE *guid[2] = { NULL, NULL };
@@ -2647,6 +2921,11 @@ static bool sddl_put_acl(std::string &o, const ACL_ *acl, WORD ctrl, bool sacl, 
             o += ";";
         }
         sddl_put_sid(o, sid);
+        if (callback && sid + sid_len(sid) < p + size) {
+            std::string c;
+            if (!cond::decompile(sid + sid_len(sid), p + size - (sid + sid_len(sid)), c)) return false;
+            o += ";"; o += c;
+        }
         o += ")";
         p += size;
     }
@@ -3197,12 +3476,27 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token, DWORD *set, BOOLEAN *
     if (result) *result = (BOOLEAN)r;
     return 0;
 }
-/* conditional ACEs need the binary condition encoding, which is not implemented */
-static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR type, DWORD mask, void *sid, WCHAR *cond, DWORD *rlen)
+/* AddConditionalAce: a callback ACE with the condition in SDDL form compiled to its binary form;
+ * *rlen gets the ACL size it needs when it does not fit */
+static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR type, DWORD mask, void *sid, WCHAR *cnd, DWORD *rlen)
 {
-    (void)acl; (void)rev; (void)flags; (void)type; (void)mask; (void)sid; (void)cond; (void)rlen;
-    tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */);
-    return FALSE;
+    (void)rev;
+    if (!acl || !sid_valid(sid) || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *u = tt_w2u(cnd, -1);
+    std::vector<BYTE> bin;
+    const char *p = u, *e = u + strlen(u);
+    bool ok = cond::compile(p, e, bin);
+    while (ok && p < e && *p == ' ') p++;
+    ok = ok && p == e;
+    free(u);
+    if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *end = acl_end(acl); DWORD l = 8 + sid_len(sid) + (DWORD)bin.size();
+    size_t used = (size_t)(end - (BYTE *)acl);
+    if (used + l > acl->AclSize) { if (rlen) *rlen = (DWORD)(used + l); tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    end[0] = type; end[1] = (BYTE)flags; *(WORD *)(end + 2) = (WORD)l; memcpy(end + 4, &mask, 4);
+    memcpy(end + 8, sid, sid_len(sid)); memcpy(end + 8 + sid_len(sid), bin.data(), bin.size());
+    acl->AceCount++;
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ restricted tokens, impersonation, logons */

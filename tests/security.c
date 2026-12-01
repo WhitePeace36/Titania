@@ -1973,6 +1973,86 @@ static void test_creation_sd_r2(void)
 #undef ME
 }
 
+/* ---- SDDL round 2. Bugs: XA/XD/XU/ZA (conditional ACEs) were refused both ways, AddConditionalAce
+ * was ERROR_NOT_SUPPORTED, "UD" was unknown, the computer's administrator/guest printed as SIDs,
+ * a ':' inside a condition split the string, LABEL_SECURITY_INFORMATION on files kept nothing. */
+static void test_sddl_r2(void)
+{
+    static const char *const rt[] = {
+        "D:(XA;;FA;;;WD;(Member_of {SID(BA)}))",
+        "D:(XD;OICI;FW;;;AU;(@User.Title == \"PM\"))",
+        "D:(XA;;FR;;;WD;((@User.Project Any_of {\"a:b\", \"c\"}) && (!(@Device.Managed == 1))))",
+        "D:(XA;;FA;;;BU;((Exists @Resource.Dept) || (@User.Level >= 0x10)))",
+        "D:(XA;;FA;;;WD;(Not_Member_of {SID(S-1-5-21-1-2-3-1000), SID(AU)}))",
+        "D:(ZA;;CR;11111111-2222-3333-0404-050506060707;;WD;(@User.clearance <= -3))",
+        "S:(XU;SA;FA;;;WD;(Device_Member_of {SID(BA)}))",
+        "O:LAG:UDD:(A;;FA;;;LG)",
+    };
+    for (int i = 0; i < (int)(sizeof rt / sizeof *rt); i++) CHECK(sddl_roundtrip(rt[i]));
+    /* the binary form of a condition */
+    PSECURITY_DESCRIPTOR sd = sddl_sd("D:(XA;;FA;;;WD;(Member_of {SID(BA)}))"); BOOL p, d; PACL acl = NULL; ACE_HEADER *h = NULL;
+    CHECK(sd && GetSecurityDescriptorDacl(sd, &p, &acl, &d) && acl && GetAce(acl, 0, (void **)&h) && h->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
+    if (h) {
+        BYTE *sidp = (BYTE *)h + 8, *c = sidp + GetLengthSid(sidp);
+        static const BYTE want[] = { 'a', 'r', 't', 'x', 0x50, 21, 0, 0, 0, 0x51, 16, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0, 0x89, 0 };
+        CHECK(h->AceSize == 8 + 12 + sizeof want && !memcmp(c, want, sizeof want));
+    }
+    LocalFree(sd);
+    /* malformed conditions */
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(XA;;FA;;;WD;(@User.x ==))", 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(XA;;FA;;;WD;(Member_of {SID(BA)}", 1, &sd, NULL));
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;FA;;;WD;(Member_of {SID(BA)}))", 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+    /* the aliases */
+    PSID s = NULL;
+    CHECK(ConvertStringSidToSidA("UD", &s) && !strcmp(sid_str(s), "S-1-5-84-0-0-0-0-0")); LocalFree(s);
+    /* AddConditionalAce */
+    {
+        BYTE buf[256]; PACL a = (PACL)buf; BYTE wd[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd, need = 0;
+        CHECK(InitializeAcl(a, sizeof buf, ACL_REVISION) && CreateWellKnownSid(WinWorldSid, NULL, wd, &sl));
+        CHECK(AddConditionalAce(a, ACL_REVISION, 0, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, FILE_ALL_ACCESS, wd, (WCHAR *)L"(Member_of {SID(BA)})", &need));
+        SECURITY_DESCRIPTOR abs; InitializeSecurityDescriptor(&abs, 1); SetSecurityDescriptorDacl(&abs, TRUE, a, FALSE);
+        CHECK(!strcmp(sd_str(&abs, DACL_SECURITY_INFORMATION), "D:(XA;;FA;;;WD;(Member_of {SID(BA)}))"));
+        SetLastError(0xdeadbeef); CHECK(!AddConditionalAce(a, ACL_REVISION, 0, ACCESS_ALLOWED_ACE_TYPE, FILE_ALL_ACCESS, wd, (WCHAR *)L"(Member_of {SID(BA)})", &need) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!AddConditionalAce(a, ACL_REVISION, 0, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, FILE_ALL_ACCESS, wd, (WCHAR *)L"(Member_of", &need) && GetLastError() == ERROR_INVALID_PARAMETER);
+        BYTE small[16]; PACL b = (PACL)small; CHECK(InitializeAcl(b, sizeof small, ACL_REVISION));
+        SetLastError(0xdeadbeef); CHECK(!AddConditionalAce(b, ACL_REVISION, 0, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, FILE_ALL_ACCESS, wd, (WCHAR *)L"(Member_of {SID(BA)})", &need) &&
+                                        GetLastError() == ERROR_ALLOTTED_SPACE_EXCEEDED && need > sizeof small);
+    }
+    /* LABEL_SECURITY_INFORMATION on a file: stored without SeSecurityPrivilege, read back */
+    {
+        char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); sprintf(path + strlen(path), "tt_label_%lu.txt", GetCurrentProcessId());
+        HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE); CloseHandle(f);
+        sd = sddl_sd("S:(ML;;NW;;;LW)");
+        CHECK(SetFileSecurityA(path, LABEL_SECURITY_INFORMATION, sd));
+        CHECK(!strcmp(file_sd_str(path, LABEL_SECURITY_INFORMATION), "S:(ML;;NW;;;LW)"));
+        LocalFree(sd); sd = sddl_sd("S:(ML;;NWNR;;;HI)"); PACL sacl = NULL;
+        CHECK(GetSecurityDescriptorSacl(sd, &p, &sacl, &d));
+        CHECK(SetNamedSecurityInfoA(path, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, sacl) == ERROR_SUCCESS);
+        CHECK(!strcmp(file_sd_str(path, LABEL_SECURITY_INFORMATION), "S:(ML;;NRNW;;;HI)"));
+        LocalFree(sd);
+        DeleteFileA(path);
+    }
+    /* kernel objects: LABEL_SECURITY_INFORMATION replaces the label; none set: no SACL at all (the
+     * getters leave their outputs alone for an absent part) */
+    {
+        BYTE lw[SECURITY_MAX_SID_SIZE], buf[256], abuf[64]; DWORD sl = sizeof lw, need; PACL a = (PACL)abuf, got = (PACL)1; BOOL pr = 5, df = 5;
+        HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(GetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+        CHECK(GetSecurityDescriptorSacl(buf, &pr, &got, &df) && !pr && got == (PACL)1 && df == 5);
+        CHECK(CreateWellKnownSid(WinLowLabelSid, NULL, lw, &sl) && InitializeAcl(a, sizeof abuf, ACL_REVISION));
+        SetLastError(0xdeadbeef); CHECK(!AddMandatoryAce(a, ACL_REVISION, 0, 0x1234, lw) && GetLastError() == ERROR_INVALID_PARAMETER && a->AceCount == 0);
+        CHECK(AddMandatoryAce(a, ACL_REVISION3, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, lw) && a->AclRevision == ACL_REVISION3);   /* the ACL takes the higher revision */
+        SECURITY_DESCRIPTOR abs; InitializeSecurityDescriptor(&abs, 1); SetSecurityDescriptorSacl(&abs, TRUE, a, FALSE);
+        CHECK(SetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, &abs));
+        CHECK(GetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need) && !strcmp(sd_str(buf, LABEL_SECURITY_INFORMATION), "S:(ML;;NW;;;LW)"));
+        CHECK(GetSecurityDescriptorSacl(buf, &pr, &got, &df) && pr && got->AclRevision == ACL_REVISION3);
+        SetSecurityDescriptorSacl(&abs, FALSE, NULL, FALSE);
+        CHECK(SetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, &abs));
+        CHECK(GetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetSecurityDescriptorSacl(buf, &pr, &got, &df) && pr && got && got->AceCount == 0);
+        CloseHandle(e);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
@@ -2089,6 +2169,7 @@ int main(int argc, char **argv)
     test_tokens_r2();
     test_accesscheck_r2();
     test_creation_sd_r2();
+    test_sddl_r2();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
@@ -2217,7 +2298,7 @@ int main(int argc, char **argv)
         CloseHandle(rt); CloseHandle(tok);
 
         /* the standard services programs look for: present and readable, nothing installable */
-        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);   /* enumerating needs the right (round 2) */
         CHECK(scm != NULL);
         CHECK(OpenServiceW(scm, L"TitaniaNoSuchService", SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
         SC_HANDLE svc = OpenServiceW(scm, L"SecLogon", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
