@@ -178,8 +178,17 @@ resolves imports, applies section protections, and handles:
   itself (Microsoft's Layer for Unicode decides "NT or 9x" by looking `LdrUnloadDll` up in ntdll's;
   packers look up `LoadLibraryA`). It is built on first access: its pages are reserved no-access and
   the first read faults into the builder (VirtualQuery, VirtualProtect, IsBadReadPtr and
-  ReadProcessMemory build it first), so a process that never reads it pays nothing. On x86-64 an
-  RVA cannot reach the builtin functions, so 64-bit builtins have none.
+  ReadProcessMemory build it first), so a process that never reads it pays nothing. The builder runs
+  in the fault handler: no malloc (mmap scratch), it cannot be suspended halfway, other first readers
+  sleep on a futex. Every builtin image is `MEM_IMAGE` memory of its module; the base DLLs' header has
+  a `.rdata` section over the directory. On x86-64 an RVA cannot reach the builtin functions, so each
+  name's RVA is a 16-byte thunk (`jmp [rip+2]`) in a `.text` section of the image that jumps to the
+  function. **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
+  for every name (thunk vs. function; the thunk jumps to the same function). Integrity checks of the
+  form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
+  export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
+  would put an extra indirect jump on every call into the base DLLs, so it is not done.
+  Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
 - **Side-by-side assemblies** (`src/actctx.cpp`). A manifest's `dependentAssembly` entries bind
   DLL names to assemblies. An activation context (the program's `RT_MANIFEST` 1 or
   `<exe>.manifest`, a DLL's resource 2, `CreateActCtx`) resolves each dependency: the newest

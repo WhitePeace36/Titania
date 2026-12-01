@@ -103,6 +103,16 @@ imports that Titania lacks (`imagehlp.dll`) is stubbed, as its code never runs. 
 (topic 93) reuses the function. Test: `tests/steambridge.sh` (scratch Steam, stand-in `steam` process).
 Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` to "Launching main menu".
 
+## Known limits
+
+- x86-64 base DLL export directories point at thunks that jump to the functions GetProcAddress and
+  the import tables use (docs/ARCHITECTURE.md, "Builtin images"): an anti-tamper check that compares
+  an IAT entry with the export table, or hooks through the export table, sees a mismatch. Whether a
+  runtime does so is not known; it is not changed because it would cost every base-DLL call a jump.
+- Unturned (plain, no BattlEye) reaches the main menu, then a Mono `DynamicMethod` getter
+  (Newtonsoft.Json `DynamicValueProvider`) throws `NullReferenceException` (Status.json, preferences),
+  so parts of the menu are not built. Open, not anti-cheat specific.
+
 ## Risks
 
 - The agreement behind these runtimes is between the anti-cheat vendor, Valve and the game developer,
