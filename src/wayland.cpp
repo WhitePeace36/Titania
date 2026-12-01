@@ -105,7 +105,9 @@ struct tt_wl_window {
     int icon_requests;
     /* owned windows: the owner's toplevel as xdg parent, xdg-dialog-v1 for dialogs and modal windows */
     struct tt_wl_window *owner_ww;
-    struct xdg_toplevel *parent_sent;    /* the parent toplevel last set on this toplevel */
+    struct tt_wl_window *parent_sent;    /* the window whose toplevel is this toplevel's parent now, */
+    unsigned parent_gen;                 /* as of that window's mapping number parent_gen */
+    unsigned map_gen;                    /* this toplevel's mappings so far (a new toplevel each time) */
     struct xdg_dialog_v1 *dialog;
     bool want_dialog, want_modal, modal_sent;
     /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
@@ -933,15 +935,26 @@ int tt_wl_test_icon(struct tt_wl_window *ww, int what)
  * dialog (class #32770) or a window whose owner is disabled (DialogBox, MessageBox, any modal loop)
  * also gets an xdg_dialog_v1, modal while the owner stays disabled, so the compositor treats it as a
  * dialog. Without xdg_wm_dialog_v1 only the parent is set. */
-static struct { struct xdg_wm_dialog_v1 *mgr; } dlg;
+static struct { struct xdg_wm_dialog_v1 *mgr; std::vector<struct tt_wl_window *> owned; } dlg;
+/* a toplevel that can be a parent: xdg-shell takes a parent that is not mapped for none */
+static bool toplevel_mapped(struct tt_wl_window *p) { return p && p->top && !p->is_popup && p->shown && p->configured; }
 /* under the lock: the parent and dialog state on ww's current toplevel */
 static void apply_dialog(struct tt_wl_window *ww)
 {
     if (!ww->top || ww->is_popup) return;
     bool changed = false;
-    struct xdg_toplevel *parent = ww->owner_ww && ww->owner_ww != ww && ww->owner_ww->top && !ww->owner_ww->is_popup ? ww->owner_ww->top : NULL;
-    if (parent != ww->parent_sent) { xdg_toplevel_set_parent(ww->top, parent); ww->parent_sent = parent; changed = true; }
-    bool want = dlg.mgr && (ww->want_dialog || ww->want_modal) && parent;
+    struct tt_wl_window *p = ww->owner_ww != ww && toplevel_mapped(ww->owner_ww) ? ww->owner_ww : NULL;
+    /* never a cycle (the fatal invalid_parent): Windows tolerates owner chains that come back to the
+     * window, the link that would close one is left out. The chain is what the compositor has now. */
+    int depth = 0;
+    for (struct tt_wl_window *a = p; a; a = a->parent_sent)
+        if (a == ww || ++depth > 64) { p = NULL; break; }
+    unsigned gen = p ? p->map_gen : 0;
+    if (p != ww->parent_sent || gen != ww->parent_gen) {   /* by mapping, not by proxy address (reused) */
+        xdg_toplevel_set_parent(ww->top, p ? p->top : NULL);
+        ww->parent_sent = p; ww->parent_gen = gen; changed = true;
+    }
+    bool want = dlg.mgr && (ww->want_dialog || ww->want_modal) && p;
     if (want && !ww->dialog) { ww->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dlg.mgr, ww->top); ww->modal_sent = false; changed = true; }
     else if (!want && ww->dialog) { xdg_dialog_v1_destroy(ww->dialog); ww->dialog = NULL; ww->modal_sent = false; changed = true; }
     if (ww->dialog && ww->want_modal != ww->modal_sent) {
@@ -954,13 +967,29 @@ static void apply_dialog(struct tt_wl_window *ww)
 static void drop_dialog(struct tt_wl_window *ww)
 {
     if (ww->dialog) { xdg_dialog_v1_destroy(ww->dialog); ww->dialog = NULL; }
-    ww->modal_sent = false; ww->parent_sent = NULL;
+    ww->modal_sent = false;
+}
+/* under the lock: ww's toplevel was mapped (its first configure is acked and committed with a
+ * buffer): the windows it owns take it as parent now; a parent set before was not mapped (none) or
+ * an older toplevel of ww, whose children xdg-shell does not give back */
+static void owner_mapped(struct tt_wl_window *ww)
+{
+    ww->map_gen++;
+    for (struct tt_wl_window *c : dlg.owned) if (c->owner_ww == ww) apply_dialog(c);
+}
+/* under the lock: ww's toplevel is unmapped and destroyed: its children went to its own parent
+ * (xdg-shell), then they are left without one while ww is not mapped */
+static void owner_gone(struct tt_wl_window *ww)
+{
+    for (struct tt_wl_window *c : dlg.owned)
+        if (c->parent_sent == ww) { c->parent_sent = ww->parent_sent; c->parent_gen = ww->parent_gen; apply_dialog(c); }
 }
 void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool dialog, bool modal)
 {
     if (!ww || !wl.ok) return;
     tt_wl_lock();
     ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
+    if (owner && std::find(dlg.owned.begin(), dlg.owned.end(), ww) == dlg.owned.end()) dlg.owned.push_back(ww);
     apply_dialog(ww);
     tt_wl_unlock();
     flush();
@@ -1039,7 +1068,9 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     attach_background(ww);
     pres_request(ww, false);
     wl_surface_commit(ww->surface);
+    bool mapped_now = !ww->configured;
     ww->configured = true;
+    if (mapped_now) owner_mapped(ww);
     tt_window *w = ww->win;
     bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
     update_inhibit(ww);
@@ -1090,7 +1121,7 @@ static void create_roles(struct tt_wl_window *ww)
     } else if (ww->maximized) xdg_toplevel_set_maximized(ww->top);
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
     apply_icon(ww);
-    ww->parent_sent = NULL; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
+    ww->parent_sent = NULL; ww->parent_gen = 0; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
     apply_dialog(ww);
 }
 
@@ -1367,6 +1398,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         drop_dialog(ww);
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
         if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
+        owner_gone(ww);
         if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
         if (queued) lost = replace_surface(ww);
         else if (ww->surface) create_roles(ww);
@@ -1417,7 +1449,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     grab_remove(ww);
     if (ww->popup) xdg_popup_destroy(ww->popup);
     drop_dialog(ww);
-    if (ww->top) xdg_toplevel_destroy(ww->top);
+    if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
+    owner_gone(ww);
+    ww->parent_sent = NULL; ww->owner_ww = NULL;
+    dlg.owned.erase(std::remove(dlg.owned.begin(), dlg.owned.end(), ww), dlg.owned.end());
     icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
     if (ww->icon_images) { delete ww->icon_images; ww->icon_images = NULL; icon_sets--; }   /* the struct is kept, its pixels not */
     if (ww->xdg) xdg_surface_destroy(ww->xdg);

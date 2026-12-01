@@ -60,6 +60,8 @@ typedef struct tt_window {
     bool erase_pending;        /* WM_ERASEBKGND is due before the next WM_PAINT (BeginPaint sends it) */
     bool internal_paint;       /* RDW_INTERNALPAINT: a WM_PAINT without an update region */
     HICON icon_big, icon_small, icon_small2;   /* WM_SETICON; icon_small2: the small icon made from the big one */
+    bool owns_windows;         /* wlhints: a window it owns was mapped (EnableWindow updates their modal state) */
+    bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
 } tt_window;
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
@@ -159,7 +161,7 @@ void  tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image
 bool  tt_wl_icon_known(struct tt_wl_window *ww);         /* images were handed over (they stay for every mapping) */
 int   tt_wl_test_icon(struct tt_wl_window *ww, int what);   /* test hooks: 0 images, 1 set_icon requests, 2 image sets alive (any ww), 0x100+size: centre pixel */
 void  tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool dialog, bool modal);   /* xdg parent, xdg-dialog-v1 */
-int   tt_wl_test_dialog(struct tt_wl_window *ww);         /* test hooks: 1 parent set, 2 dialog object, 4 modal */  /* test hooks: 0 images, 1 set_icon requests, 0x100+size: centre pixel */
+int   tt_wl_test_dialog(struct tt_wl_window *ww);         /* test hooks: 1 parent set, 2 dialog object, 4 modal */
 /* user32 <-> wlhints.cpp: WM_SETICON/WM_GETICON, the window's hints before it is mapped, class icons */
 LRESULT tt_wlhints_set_icon(tt_window *w, WPARAM type, HICON icon);
 LRESULT tt_wlhints_get_icon(tt_window *w, WPARAM type);
@@ -167,6 +169,7 @@ void  tt_wlhints_before_show(tt_window *w);
 void  tt_wlhints_class_icon(tt_class *c);
 void  tt_wlhints_destroyed(tt_window *w);         /* DestroyWindow: what the hints made for w goes with it */
 void  tt_wlhints_enabled_changed(tt_window *w);   /* EnableWindow: windows w owns become modal or not */
+void  tt_wlhints_owner_changed(tt_window *w);     /* SetWindowLongPtr(GWLP_HWNDPARENT): a shown window's new xdg parent */
 bool  tt_cursoricon_pixels(HICON icon, std::vector<uint32_t> &premul, int *w, int *h);   /* cursoricon.cpp */
 void  tt_wl_activate(struct tt_wl_window *ww);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);

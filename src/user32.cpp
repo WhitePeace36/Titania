@@ -1010,10 +1010,12 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (w->destroying) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
+    w->destroying = true;
     overlay_uncover(w);
     /* children first */
     for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && (windows[i]->parent == h || windows[i]->owner == h)) tt_DestroyWindow(windows[i]->hwnd);
-    if (call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) return FALSE;
+    if (call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
     call_wndproc(w, WM_DESTROY, 0, 0);
     call_wndproc(w, WM_NCDESTROY, 0, 0);
@@ -1655,7 +1657,7 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v)
     switch (idx) {
     case GWL_WNDPROC: w->proc = (WNDPROC)v; break;
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
-    case GWLP_HWNDPARENT: w->owner = (HWND)v; break;
+    case GWLP_HWNDPARENT: w->owner = (HWND)v; if (!(w->style & WS_CHILD)) tt_wlhints_owner_changed(w); break;
     case GWL_ID: w->id = v; break;
     case GWL_STYLE: w->style = (DWORD)v; update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
     case GWL_EXSTYLE: w->exstyle = (DWORD)v; break;

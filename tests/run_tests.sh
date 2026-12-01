@@ -435,7 +435,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         WL_SHOT=1 WL_UNPACED=1 WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
         # a compositor without the optional hint protocols (and without a seat): nothing is sent
         run "wlhints on Weston (none of the hint globals, no seat)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
-        run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen)" "WLPROTO OK" \
+        run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "Wayland tests on Weston" "weston failed to start"; fi
@@ -514,7 +514,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
             run "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct (content-type-v1 on swapchain windows)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_CONTENT_TYPE=$ct TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe content
         done
-        run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen)" "WLPROTO OK" \
+        run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "keyboard and wlhints on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi

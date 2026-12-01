@@ -137,12 +137,20 @@ void tt_wlhints_class_icon(tt_class *c)
 /* ------------------------------------------------------------------ owned windows
  * The owner's toplevel becomes the xdg parent; a dialog (#32770) or a window whose owner is disabled
  * (DialogBox, MessageBox, modal loops) is a dialog, modal while the owner is disabled. */
+/* the top-level window that owns w: an owner given as a child window is its top-level ancestor
+ * (Windows stores that one; Titania keeps the handle as given) */
+static tt_window *owner_top(tt_window *w)
+{
+    tt_window *o = tt_window_get(w->owner);
+    for (int i = 0; o && (o->style & 0x40000000 /* WS_CHILD */) && tt_window_get(o->parent) && i < 64; i++) o = tt_window_get(o->parent);
+    return o;
+}
 static void update_owner(tt_window *w)
 {
     if (!w || !w->wl || w->wl_popup || (w->style & 0x40000000 /* WS_CHILD */)) return;
-    tt_window *o = tt_window_get(w->owner);
-    while (o && (o->style & 0x40000000) && tt_window_get(o->parent)) o = tt_window_get(o->parent);   /* a child owner: its toplevel */
+    tt_window *o = owner_top(w);
     struct tt_wl_window *ow = o && o != w && o->wl && !o->wl_popup ? o->wl : nullptr;
+    if (ow) o->owns_windows = true;
     static const char16_t dialog_class[] = u"#32770";
     bool dialog = w->cls && !memcmp(w->cls->name, dialog_class, sizeof dialog_class);
     tt_wl_set_owner(w->wl, ow, dialog, ow && !o->enabled);
@@ -150,13 +158,20 @@ static void update_owner(tt_window *w)
 static BOOL WINAPI owned_cb(HWND h, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
-    if (w && w->owner == (HWND)lp && w->visible) update_owner(w);
+    if (w && w->visible && w->owner && owner_top(w) == (tt_window *)lp) update_owner(w);
     return TRUE;
 }
+/* EnableWindow changed w's state: the windows it owns are modal dialogs or not. Only top-level
+ * windows that own a mapped window look (dialog controls are enabled and disabled all the time;
+ * EnumWindows scans the window table) */
 void tt_wlhints_enabled_changed(tt_window *w)
 {
-    if (!w || !tt_wl_available()) return;
-    u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(owned_cb, (LPARAM)w->hwnd);
+    if (!w || (w->style & 0x40000000 /* WS_CHILD */) || !w->owns_windows || !tt_wl_available()) return;
+    u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(owned_cb, (LPARAM)w);
+}
+void tt_wlhints_owner_changed(tt_window *w)
+{
+    if (w && w->visible) update_owner(w);
 }
 
 /* ShowWindow is about to map w's toplevel: the first mapping takes the icons (later ones keep the

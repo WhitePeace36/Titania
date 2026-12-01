@@ -575,6 +575,63 @@ static void test_proto_reshow(void)
     pump_for(100);
 }
 
+/* owned windows: the parent the compositor uses is the owner's current toplevel, whenever both are
+ * mapped: an owned window shown before its owner is mapped, an owner hidden and shown again (a new
+ * toplevel: xdg-shell gives no children back), an owned window shown again later. Ownership cycles
+ * never reach the compositor (invalid_parent; tests/wlproto.py fails on one at once). */
+static void test_proto_owned(void)
+{
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND a = CreateWindowExW(0, L"WlHints", L"owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 300, 200, NULL, NULL, hi, NULL);
+    HWND b = CreateWindowExW(0, L"WlHints", L"owned", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 200, 120, a, NULL, hi, NULL);   /* before a is mapped */
+    pump_for(400);
+    expect("owner mapped=1 parent=none");
+    expect("owned mapped=1 parent=owner dialog=0");
+    ShowWindow(a, SW_HIDE); pump_for(200);
+    expect("owned mapped=1 parent=none");
+    ShowWindow(a, SW_SHOW); pump_for(400);
+    expect("owned mapped=1 parent=owner");       /* the owner's new toplevel */
+    CHECK(hints(b, 4) == 1);
+    EnableWindow(a, FALSE); pump_for(100);
+    expect("owned parent=owner dialog=1 modal=1");
+    EnableWindow(a, TRUE); pump_for(100);
+    expect("owned parent=owner dialog=0 modal=0");
+    ShowWindow(b, SW_HIDE); pump_for(200);
+    ShowWindow(a, SW_HIDE); pump_for(200); ShowWindow(a, SW_SHOW); pump_for(400);
+    ShowWindow(b, SW_SHOW); pump_for(400);
+    expect("owned mapped=1 parent=owner");
+    /* an owner given as a child control: the dialog is modal while the control's top-level window is
+     * disabled (modal loops disable that one) */
+    HWND ctl = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE, 5, 5, 50, 20, a, NULL, hi, NULL);
+    HWND d = CreateWindowExW(0, L"WlHints", L"ctlowned", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 120, 120, 150, 100, ctl, NULL, hi, NULL);
+    pump_for(400);
+    expect("ctlowned mapped=1 parent=owner");
+    EnableWindow(a, FALSE); pump_for(100);
+    CHECK(hints(d, 4) & 1);
+    expect("ctlowned parent=owner dialog=1 modal=1");
+    EnableWindow(a, TRUE); pump_for(100);
+    expect("ctlowned parent=owner modal=0");
+    DestroyWindow(d);
+    /* a cycle: a owned by b while b is owned by a (Windows allows it); the link that closes it is left out */
+    SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)b);
+    pump_for(200);
+    expect("owner mapped=1 parent=none");
+    expect("owned mapped=1 parent=owner");
+    EnableWindow(b, FALSE); pump_for(100); EnableWindow(b, TRUE); pump_for(100);
+    EnableWindow(a, FALSE); pump_for(100); EnableWindow(a, TRUE); pump_for(100);
+    ShowWindow(a, SW_HIDE); pump_for(200); ShowWindow(a, SW_SHOW); pump_for(400);
+    /* now a is mapped after b: b lost its parent with a's old toplevel, so a may take b */
+    expect("owner mapped=1 parent=owned");
+    expect("owned mapped=1 parent=none");
+    /* b shown again: a lost b as parent with b's old toplevel, so b takes a now */
+    ShowWindow(b, SW_HIDE); pump_for(200); ShowWindow(b, SW_SHOW); pump_for(400);
+    expect("owned mapped=1 parent=owner");
+    expect("owner mapped=1 parent=none");
+    DestroyWindow(a);                             /* takes b with it, once (it recursed forever) */
+    CHECK(!IsWindow(a) && !IsWindow(b));
+    pump_for(100);
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -610,6 +667,7 @@ int main(int argc, char **argv)
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
         pump_for(300);
         test_proto_reshow();
+        test_proto_owned();
     } else if (wayland) {
         if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
