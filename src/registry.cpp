@@ -1364,12 +1364,44 @@ bool view32(int hive, const Comp *c, size_t nt, size_t *m, Comp *out, size_t *ou
     out[0] = c[0]; out[1] = { WOW_NODE, 11 }; *m = 1; *outn = 2;
     return true;
 }
+/* the 64-bit view: HKLM\Software\Wow6432Node\Classes is a link to Software\Classes\Wow6432Node */
+bool view64(int hive, const Comp *c, size_t nt, size_t *m, Comp *out, size_t *outn)
+{
+    if (hive != 0 || nt < 3 || !comp_is(c[0], "Software") || !comp_is(c[1], "Wow6432Node") || !comp_is(c[2], "Classes")) return false;
+    out[0] = c[0]; out[1] = c[2]; out[2] = { WOW_NODE, 11 };
+    *m = 3; *outn = 3;
+    return true;
+}
+/* whether p (below HKLM) and sub may name HKLM\Software\Wow6432Node\Classes or a key below it: the
+ * 64-bit view's only rewrite, checked without walking far */
+bool maybe_wow_classes(Key *p, const char16_t *sub)
+{
+    static const char *const want[3] = { "Software", "Wow6432Node", "Classes" };
+    Key *chain[3];
+    size_t d = 0;
+    Key *a = p;
+    for (; a && a != &reg.machine && d < 3; a = a->parent) chain[d++] = a;
+    if (a != &reg.machine) return false;
+    for (size_t i = 0; i < d; i++)
+        if (!comp_is({ chain[d - 1 - i]->name.data(), chain[d - 1 - i]->name.size() }, want[i])) return false;
+    const char16_t *s = sub;
+    for (size_t i = d; i < 3; i++) {
+        while (*s == u'\\') s++;
+        const char16_t *e = s;
+        while (*e && *e != u'\\') e++;
+        if (!comp_is({ s, (size_t)(e - s) }, want[i])) return false;
+        s = e;
+    }
+    return true;
+}
 /* where an open of sub below p in a view starts and the path it walks from there (buf holds a
- * rewritten path). The 64-bit view and an empty subkey (a reopen) use p and sub as they are. */
+ * rewritten path). An empty subkey (a reopen) uses p as it is; the 64-bit view rewrites only
+ * Software\Wow6432Node\Classes. */
 void resolve(Key *p, const char16_t *sub, int view, Key **start, const char16_t **rest, u16 &buf)
 {
     *start = p; *rest = sub;
-    if (view != 32 || !sub || !*sub) return;
+    if (!sub || !*sub) return;
+    if (view != 32 && !maybe_wow_classes(p, sub)) return;
     size_t d = 0;
     Key *a = p;
     for (; a && a != &reg.machine && a != reg.current_user; a = a->parent) d++;
@@ -1395,7 +1427,7 @@ void resolve(Key *p, const char16_t *sub, int view, Key **start, const char16_t 
     }
     Comp out[TOP + 1];
     size_t m = 0, outn = 0;
-    if (!view32(hive, c, nt, &m, out, &outn)) return;
+    if (!(view == 32 ? view32(hive, c, nt, &m, out, &outn) : view64(hive, c, nt, &m, out, &outn))) return;
     size_t k = 0;   /* the first component that changes */
     while (k < m && k < outn && out[k].s == c[k].s && out[k].n == c[k].n) k++;
     /* the usual case, without building a path: walk the rewritten top components from the deepest key
@@ -1583,6 +1615,8 @@ void migrate_wow64()
     Key *sw = walk(&reg.machine, u"Software", true);
     std::vector<Comp> path;
     migrate_below(sw, walk(sw, u"Wow6432Node", true), path);
+    /* keys a 64-bit program stored under Wow6432Node\Classes before it became the link to Classes\Wow6432Node */
+    if (Key *wc = walk(sw, u"Wow6432Node\\Classes", false)) merge_missing(walk(sw, u"Classes\\Wow6432Node", true), wc);
     for (const char16_t *name : { u"CLSID", u"Interface", u"DirectShow", u"Media Type", u"MediaFoundation" }) {
         Key *src = walk(sw, (u16(u"Classes\\") + name).c_str(), false);
         if (src) merge_missing(walk(sw, (u16(u"Classes\\Wow6432Node\\") + name).c_str(), true), src);

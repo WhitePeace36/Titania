@@ -829,6 +829,23 @@ static void test_wow64(void)
     CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node", 0, KEY_READ | KEY_WOW64_32KEY, &k32), "open Wow6432Node 32");
     CHECK(enum_has(k32, "Classes", 0, ".txt") && enum_has(k32, "Classes", 0, "TitaniaWow"), "stepwise 32-bit Wow6432Node\\Classes");
     RegCloseKey(k32);
+    /* bug: in the 64-bit view Software\Wow6432Node\Classes was a key of its own, so a 64-bit installer's
+     * explicit Software\Wow6432Node\Classes\CLSID\{x} never reached 32-bit COM; on Windows it is the link
+     * to Classes\Wow6432Node (Wine's test_redirection) */
+    CHECK(enum_has(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes", KEY_WOW64_64KEY, "CLSID") &&
+          !enum_has(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes", KEY_WOW64_64KEY, ".txt"), "64-bit Wow6432Node\\Classes is Classes\\Wow6432Node");
+    put_view(HKEY_LOCAL_MACHINE, "software\\WOW6432NODE\\classes\\CLSID\\TitaniaWowF1", KEY_WOW64_64KEY, 11);
+    CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\TitaniaWowF1", KEY_WOW64_32KEY, 11);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\CLSID\\TitaniaWowF1", KEY_WOW64_64KEY, 11);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\CLSID\\TitaniaWowF1", KEY_WOW64_64KEY, 0);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node", 0, KEY_READ | KEY_WOW64_64KEY, &k64), "open Wow6432Node 64");
+    CHECK_VIEW(k64, "Classes\\CLSID\\TitaniaWowF1", 0, 11);   /* stepwise */
+    CHECK(!RegOpenKeyExA(k64, "Classes", 0, KEY_READ, &k), "open Wow6432Node\\Classes below a handle");
+    CHECK_VIEW(k, "CLSID\\TitaniaWowF1", 0, 11);
+    RegCloseKey(k); RegCloseKey(k64);
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes\\CLSID\\TitaniaWowF1", KEY_WOW64_64KEY, 0) == 0, "delete through the link");
+    CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\TitaniaWowF1", KEY_WOW64_32KEY, 0);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes\\Missing", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_FILE_NOT_FOUND, "missing key below the link");
     RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaWow", KEY_WOW64_64KEY, 0);
     static const char *const redirected[] = { "CLSID", "Interface", "DirectShow", "Media Type", "MediaFoundation" };
     for (int i = 0; i < 5; i++) {
@@ -921,6 +938,14 @@ static void test_wow64_migration(void)
     put_view(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 4);
     put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\TitaniaWowInst", KEY_WOW64_64KEY, 5);
     put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", KEY_WOW64_64KEY, 6);
+    /* a Software\Wow6432Node\Classes stored as a key of its own (before it became the link): its keys are
+     * merged into Classes\Wow6432Node. The API cannot name it any more: rename a key into place. */
+    HKEY cls = NULL;
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowCls\\CLSID\\{7174A001-0000-0000-0000-000000000093}", KEY_WOW64_64KEY, 13);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowCls\\CLSID\\{7174A001-0000-0000-0000-000000000094}", KEY_WOW64_64KEY, 14);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\CLSID\\{7174A001-0000-0000-0000-000000000094}", KEY_WOW64_64KEY, 15);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowCls", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &cls), "open TitaniaWowCls");
+    CHECK(RegRenameKey(cls, NULL, L"Classes") == 0, "rename into Wow6432Node\\Classes");
     CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), "Titania key");
     n = 4; v = 0;
     CHECK(!RegQueryValueExA(k, "Wow64Views", NULL, NULL, (BYTE *)&v, &n) && v == 1, "migration marker set: %lu", v);
@@ -932,6 +957,10 @@ static void test_wow64_migration(void)
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_32KEY, 32);       /* never overwritten */
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", KEY_WOW64_32KEY, 6);
     CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000092}", KEY_WOW64_32KEY, 3);
+    CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000093}", KEY_WOW64_32KEY, 13);
+    CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000094}", KEY_WOW64_32KEY, 15);   /* never overwritten */
+    CHECK(RegDeleteTreeA(cls, NULL) == 0 && RegDeleteKeyA(cls, "") == 0, "delete the stored Wow6432Node\\Classes");
+    RegCloseKey(cls);
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 0);   /* shared: not copied */
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Installer\\TitaniaWowInst", KEY_WOW64_64KEY, 0);
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Wow6432Node", KEY_WOW64_64KEY, 0);
@@ -948,6 +977,8 @@ static void test_wow64_migration(void)
         RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld", f, 0);
         RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", f, 0);
         RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000092}", f, 0);
+        RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000093}", KEY_WOW64_32KEY, 0);
+        RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000094}", KEY_WOW64_32KEY, 0);
         RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", f, 0);
     }
     RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 0);
