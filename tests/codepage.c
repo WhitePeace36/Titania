@@ -424,6 +424,17 @@ static int test_ansi(UINT cp, const char *arg)
     CHECK(GetCurrentDirectoryW(MAX_PATH, w) > 0 && wcsstr(w, dirW) != NULL);
     DWORD need = GetCurrentDirectoryA(1, a);
     CHECK(need == strlen(a) + 1);   /* too small: the size in bytes with the NUL, nothing written */
+    {   /* _tempnam in a directory with an ANSI name (bug: it looked for the directory with UTF-8 through
+         * GetFileAttributesA and fell back to "\\") */
+        char full[MAX_PATH], oldtmp[MAX_PATH * 2];
+        GetCurrentDirectoryA(MAX_PATH, full);
+        DWORD ot = GetEnvironmentVariableA("TMP", oldtmp, sizeof oldtmp);
+        CHECK(SetEnvironmentVariableA("TMP", NULL));
+        char *t = _tempnam(full, "cp");
+        CHECK(t && !strncmp(t, full, strlen(full)) && !strncmp(t + strlen(full), "\\cp", 3));
+        free(t);
+        SetEnvironmentVariableA("TMP", ot && ot < sizeof oldtmp ? oldtmp : NULL);
+    }
     HANDLE h = CreateFileA(nameA, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(h != INVALID_HANDLE_VALUE);
     CloseHandle(h);

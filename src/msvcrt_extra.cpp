@@ -272,24 +272,31 @@ static CDECL void tt__searchenv(const char *file, const char *var, char *buf) { 
 constexpr int EEXIST_ = 17;
 std::string b32(unsigned v) { std::string s; for (; v; v >>= 5) s.insert(s.begin(), "0123456789abcdefghijklmnopqrstuv"[v & 31]); return s; }
 std::string b36(unsigned v) { std::string s; for (; v; v /= 36) s.insert(s.begin(), "0123456789abcdefghijklmnopqrstuvwxyz"[v % 36]); return s; }
+/* the names here are UTF-8: GetFileAttributesW, never the A function (bug: UTF-8 names went through
+ * GetFileAttributesA, which reads the ANSI code page) */
+static DWORD attrs_u8(const char *n)
+{
+    DWORD (WINAPI *attrs)(const WCHAR *) = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
+    tt::U16 w(n);
+    return attrs(w);
+}
 /* _access(name, 0) fails, and not with EACCES; the thread's last error is left alone */
 static bool name_free(const std::string &n)
 {
-    static DWORD (WINAPI *attrs)(const char *); static DWORD (WINAPI *gle)(void); static void (WINAPI *sle)(DWORD);
-    if (!attrs) { gle = k32<DWORD (WINAPI *)(void)>("GetLastError"); sle = k32<void (WINAPI *)(DWORD)>("SetLastError"); attrs = k32<DWORD (WINAPI *)(const char *)>("GetFileAttributesA"); }
+    static DWORD (WINAPI *gle)(void); static void (WINAPI *sle)(DWORD);
+    if (!gle) { sle = k32<void (WINAPI *)(DWORD)>("SetLastError"); gle = k32<DWORD (WINAPI *)(void)>("GetLastError"); }
     DWORD saved = gle();
-    bool r = attrs(n.c_str()) == 0xFFFFFFFF && gle() != 5 /* ERROR_ACCESS_DENIED */;
+    bool r = attrs_u8(n.c_str()) == 0xFFFFFFFF && gle() != 5 /* ERROR_ACCESS_DENIED */;
     sle(saved);
     return r;
 }
 static bool path_exists(const char *p)
 {
     if (!p || !*p) return false;
-    DWORD (WINAPI *attrs)(const char *) = k32<DWORD (WINAPI *)(const char *)>("GetFileAttributesA");
     DWORD (WINAPI *gle)(void) = k32<DWORD (WINAPI *)(void)>("GetLastError");
     void (WINAPI *sle)(DWORD) = k32<void (WINAPI *)(DWORD)>("SetLastError");
     DWORD saved = gle();
-    bool r = attrs(p) != 0xFFFFFFFF;
+    bool r = attrs_u8(p) != 0xFFFFFFFF;
     sle(saved);
     return r;
 }
@@ -304,10 +311,10 @@ static bool tmpnam_next(int kind, std::string &out)
     DWORD pid = k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId")();
     std::string base;
     if (ucrt) {
-        char tmp[262];
-        DWORD n = k32<DWORD (WINAPI *)(DWORD, char *)>("GetTempPathA")(sizeof tmp, tmp);
-        if (!n || n >= sizeof tmp) return false;
-        base = tmp;
+        WCHAR tmp[262];   /* UTF-8 inside (bug: GetTempPathA's ANSI bytes were taken as UTF-8) */
+        DWORD n = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW")(262, tmp);
+        if (!n || n >= 262) return false;
+        base = tt::U8(tmp).c_str();
         base += wide ? (s ? 'x' : 'v') : (s ? 'u' : 's');
         base += b36(pid) + ".";
     } else {
@@ -398,7 +405,7 @@ static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)
 
 template <class C> static bool templ_free(const C *t)
 {
-    if constexpr (sizeof(C) == 1) return name_free(t);
+    if constexpr (sizeof(C) == 1) return name_free(tt::AU((const char *)t).c_str());   /* the ANSI code page */
     else return name_free(u8((const WCHAR *)t));
 }
 static unsigned mktemp_id(void) { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
