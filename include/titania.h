@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <errno.h>
+#include <dlfcn.h>   /* before dlopen/dlclose are redirected below */
 #ifdef __cplusplus
 /* libstdc++'s own mutex code, compiled before pthread_mutex_lock & co. are redirected below (no-suspend regions):
  * std::mutex is the same plain pthread mutex in every file, whatever the include order */
@@ -446,7 +448,7 @@ extern pthread_mutex_t tt_loader_lock;
 extern unsigned tt_modlist_epoch, tt_modlist_readers[2];
 /* no-suspend regions (described further down, with the lock wrappers) */
 extern __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
-void tt_nosuspend_leave_slow(void);
+void tt_nosuspend_leave_slow(void) __attribute__((noinline, cold));
 static inline void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
 static inline unsigned tt_modlist_read_begin(void)
@@ -606,44 +608,50 @@ void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   
  * std::mutex. Around a call into the program made under a region lock (DllMain under the loader lock), use
  * tt::AppCall: there the thread can be stopped, lock held, as on Windows.
  *
- * A thread that blocks inside a region (a contended lock, a condition wait) holds nothing of what it waits
- * for: the handler answers the suspender at once (tt_ns_blocked) and the thread stops itself when it comes
- * back, before it returns to its caller with the lock (a condition wait) or when it leaves the region (a
- * lock). So a suspender never waits for a lock it holds itself, or for an idle worker's condition. */
+ * A thread that waits for a region lock (a contended mutex) holds nothing of what it waits for: it is stopped
+ * right there while it sleeps in the kernel (tt_ns_blocked), or, if it holds other region locks, counted as
+ * stopped at once and left to stop itself when it comes out. So a suspender never waits for a lock it holds
+ * itself. Condition variables are Titania's own (tt_cond_wait, on futexes; pthread_cond_* are redirected): the
+ * wait releases its mutex through the wrapper, so an idle worker is outside every region.
+ *
+ * libc's own locks (malloc arenas, stdio, the dynamic linker) need no counting: the handler does not stop a
+ * thread whose PC is inside libc unless it sleeps in a system call (process.cpp, suspend_handler). */
 int tt_mutex_lock_blocked(pthread_mutex_t *m);                     /* process.cpp: the contended path */
-int tt_cond_wait_region(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs);
+int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs);   /* abs: CLOCK_REALTIME, NULL: no timeout */
+void tt_cond_wake(pthread_cond_t *c, bool all);
 bool tt_mutex_region_named(const pthread_mutex_t *m);              /* a recursive mutex given to tt_mutex_region */
 void tt_mutex_region(pthread_mutex_t *m);                          /* make a recursive mutex a region (before threads use it) */
 static inline bool tt_mutex_is_region(const pthread_mutex_t *m)
 {
     return __builtin_expect((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP, 1) || tt_mutex_region_named(m);
 }
+/* (EOWNERDEAD, from a robust mutex whose owner died, means the lock is held: the region stays entered. Bug:
+ * it was taken for "busy" and the mutex locked a second time, which waits for good: every later use of a
+ * named object whose owner process was killed in the middle of a change hung.) */
 static inline int tt_mutex_lock_ns(pthread_mutex_t *m)
 {
     if (!tt_mutex_is_region(m)) return pthread_mutex_lock(m);
     tt_nosuspend_enter();
-    if (__builtin_expect(pthread_mutex_trylock(m) == 0, 1)) return 0;
-    return tt_mutex_lock_blocked(m);
+    int r = pthread_mutex_trylock(m);
+    if (__builtin_expect(r == 0, 1) || r == EOWNERDEAD) return r;
+    if (r == EBUSY) r = tt_mutex_lock_blocked(m);
+    if (r && r != EOWNERDEAD) tt_nosuspend_leave();   /* not acquired (EDEADLK, EAGAIN, ENOTRECOVERABLE) */
+    return r;
 }
 static inline int tt_mutex_trylock_ns(pthread_mutex_t *m)
 {
     if (!tt_mutex_is_region(m)) return pthread_mutex_trylock(m);
     tt_nosuspend_enter();
     int r = pthread_mutex_trylock(m);
-    if (r) tt_nosuspend_leave();
+    if (r && r != EOWNERDEAD) tt_nosuspend_leave();
     return r;
 }
 static inline int tt_mutex_unlock_ns(pthread_mutex_t *m)
 {
     bool region = tt_mutex_is_region(m);
     int r = pthread_mutex_unlock(m);
-    if (region) tt_nosuspend_leave();
+    if (region && !r) tt_nosuspend_leave();
     return r;
-}
-static inline int tt_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m) { return tt_mutex_is_region(m) ? tt_cond_wait_region(c, m, NULL) : pthread_cond_wait(c, m); }
-static inline int tt_cond_timedwait_ns(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
-{
-    return tt_mutex_is_region(m) ? tt_cond_wait_region(c, m, abs) : pthread_cond_timedwait(c, m, abs);
 }
 /* the plain functions, for a lock the program itself holds across calls (LdrLockLoaderLock) */
 static inline int tt_mutex_lock_plain(pthread_mutex_t *m) { return pthread_mutex_lock(m); }
@@ -652,10 +660,15 @@ static inline int tt_mutex_unlock_plain(pthread_mutex_t *m) { return pthread_mut
 #define pthread_mutex_lock(m) tt_mutex_lock_ns(m)
 #define pthread_mutex_trylock(m) tt_mutex_trylock_ns(m)
 #define pthread_mutex_unlock(m) tt_mutex_unlock_ns(m)
-#define pthread_cond_wait(c, m) tt_cond_wait_ns(c, m)
-#define pthread_cond_timedwait(c, m, t) tt_cond_timedwait_ns(c, m, t)
-/* starting a thread takes libc's own locks (its stack cache, the dynamic linker's TLS lock): a thread stopped or
- * terminated inside pthread_create took every later thread start with it */
+#define pthread_cond_wait(c, m) tt_cond_wait(c, m, NULL)
+#define pthread_cond_timedwait(c, m, t) tt_cond_wait(c, m, t)
+static inline int tt_cond_signal_ns(pthread_cond_t *c) { tt_cond_wake(c, false); return 0; }
+static inline int tt_cond_broadcast_ns(pthread_cond_t *c) { tt_cond_wake(c, true); return 0; }
+#define pthread_cond_signal(c) tt_cond_signal_ns(c)
+#define pthread_cond_broadcast(c) tt_cond_broadcast_ns(c)
+/* Calls that run other code under libc's locks are regions: a thread start (libc's stack cache and TLS locks:
+ * the new thread's setup), dlopen/dlclose (constructors and destructors of the library run under the dynamic
+ * linker's lock, outside libc, where the stop signal would otherwise take the thread). */
 static inline int tt_pthread_create_ns(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
 {
     tt_nosuspend_enter();
@@ -664,6 +677,10 @@ static inline int tt_pthread_create_ns(pthread_t *t, const pthread_attr_t *a, vo
     return r;
 }
 #define pthread_create(...) tt_pthread_create_ns(__VA_ARGS__)
+static inline void *tt_dlopen_ns(const char *file, int mode) { tt_nosuspend_enter(); void *h = dlopen(file, mode); tt_nosuspend_leave(); return h; }
+static inline int tt_dlclose_ns(void *h) { tt_nosuspend_enter(); int r = dlclose(h); tt_nosuspend_leave(); return r; }
+#define dlopen(f, m) tt_dlopen_ns(f, m)
+#define dlclose(h) tt_dlclose_ns(h)
 /* sockets (ws2_32.cpp): SOCKET values are handles of TT_OBJ_FILE objects with u.file.sock set */
 void tt_sock_destroy(tt_object *o);
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */

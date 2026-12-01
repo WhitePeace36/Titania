@@ -149,6 +149,13 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, EXCE
 
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
+     * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
+     * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
+     * when a handler continues the faulting code. */
+    struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
+    tt_nosuspend = tt_ns_blocked = 0;
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_debug) {
         tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
         tt_log("dispatching exception %#x at %p (%s+%#lx)\n", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
@@ -162,7 +169,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             if (msg && !IsBadReadPtr_(msg, 2)) { char *u = tt_w2u(msg, -1); tt_log("  Delphi exception: %s\n", u); free(u); }
         }
     }
-    if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); restore_context(ctx); }
+    if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
         if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
@@ -174,7 +181,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             if ((uintptr_t)dispatcher > (uintptr_t)nested) nested = (EXCEPTION_REGISTRATION_RECORD *)dispatcher;
             continue;
         }
-        if (r == ExceptionContinueExecution) {
+        if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
             if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                 EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
                 tt_RtlRaiseException(&nr);

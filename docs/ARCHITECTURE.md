@@ -61,19 +61,28 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
   ends the process if that blocks (its message goes to TITANIA_LOG or a non-blocking stderr, so a
   full pipe cannot delay it). `TerminateProcess` on the own process ends it at once.
 - **Stopping a thread** (`SuspendThread`, `TerminateThread`, `ExitProcess`) never happens inside one of
-  Titania's own locks, as Windows stops a thread only on its way out of the kernel. A per-thread counter
-  marks *no-suspend regions*; the stop signal's handler leaves a thread in a region alone and the thread
-  stops itself when it leaves it. Every pthread mutex of the runtime is such a region (`titania.h`
-  redirects `pthread_mutex_lock` & co.; uncontended cost: one increment and one decrement of a
-  thread-local), so are `malloc`/`free` (glibc's arena locks), `pthread_create` and module-list reads.
-  Not regions: recursive mutexes other than the loader lock and the unwinder's function-table lock
-  (their holders call into the program), `std::mutex`, locks inside host libraries. A thread that
-  *blocks* inside a region (a contended lock, a condition wait) holds nothing of what it waits for: it
-  answers the suspender at once and stops itself when it comes back. A thread that stays in a region
-  for more than 250 ms after it has seen the request (blocking I/O under a lock) is likewise left to stop
-  itself when it comes out: it runs none of the program's code until then. Calls into the program made under
-  a region lock (`DllMain`, TLS callbacks, loader notifications) are `tt::AppCall`: there the thread
-  can be stopped, lock held, as on Windows.
+  Titania's own locks or one of libc's, as Windows stops a thread only on its way out of the kernel.
+  - *Titania's locks*: a per-thread counter marks *no-suspend regions*; the stop signal's handler leaves a
+    thread in a region alone and the thread stops itself when it leaves it. Every pthread mutex of the
+    runtime is such a region (`titania.h` redirects `pthread_mutex_lock` & co.; uncontended cost: one
+    increment and one decrement of a thread-local), so are module-list reads, the atom tables' and
+    completion ports' locks, opening named objects, `pthread_create`, `dlopen` and `malloc_trim`. Not
+    regions: recursive mutexes other than the loader lock, the unwinder's function tables, the registry
+    and the console (their holders call into the program), and `std::mutex`. A thread that waits for a
+    region lock sleeps in the kernel holding nothing and is stopped right there. Condition variables are
+    Titania's own (`tt_cond_wait`, futexes; `pthread_cond_*` are redirected): the wait releases its mutex,
+    so an idle worker is outside every region, stops like any sleeping thread and takes context calls.
+    Calls into the program made under a region lock (`DllMain`, TLS callbacks, loader notifications) are
+    `tt::AppCall`: there the thread can be stopped, lock held, as on Windows. The program's exception
+    handlers run with the counter at zero.
+  - *libc's locks* (malloc arenas, stdio's stream list, the dynamic linker, time zones) are not counted:
+    the handler does not stop a thread whose PC is inside libc, ld.so, libstdc++ or libgcc_s. It answers
+    "busy" and the suspender signals again 30 us later. A system call is a stop point all the same (a
+    thread doing I/O always shows up on the instruction after one), except the calls malloc makes under
+    its arena locks (mmap, munmap, mremap, brk, madvise, mprotect). The heap pays nothing for this.
+  - A thread that stays in a region for more than 250 ms after it has seen the request (blocking I/O under
+    a lock) is left to stop itself when it comes out: it runs none of the program's code until then.
+    `GetThreadContext`/`SetThreadContext` wait for the real stop.
   `TerminateThread` on a thread that has not reached its start routine does not stop it at all
   (`START_KILLED`): to the program it has ended when the call returns, but the thread itself runs on
   to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish

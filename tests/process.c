@@ -3,6 +3,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include <malloc.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -447,8 +448,16 @@ static void test_thread_memory(void)
 #include <tlhelp32.h>
 static volatile LONG sl_stop, sl_iter, sl_phase, sl_started;
 static DWORD WINAPI sl_nop(void *p) { return (DWORD)(ULONG_PTR)p; }
-enum { SL_KINDS = 8 };
-static const char *const sl_names[SL_KINDS] = { "handle table", "heap", "loader", "virtual memory", "environment/TLS/atoms", "thread start", "registry", "named objects" };
+enum { SL_KINDS = 10 };
+static const char *const sl_names[SL_KINDS] = { "handle table", "heap", "loader", "virtual memory", "environment/TLS/atoms", "thread start", "registry", "named objects",
+                                                "stdio in the runtime (VirtualQuery of host memory, memory status)", "heap trim" };
+#ifdef _WIN64
+#define SL_PC(c) ((c).Rip)
+#define SL_SP(c) ((c).Rsp)
+#else
+#define SL_PC(c) ((c).Eip)
+#define SL_SP(c) ((c).Esp)
+#endif
 static void sl_work(int kind, unsigned i)
 {
     HANDLE self = GetCurrentProcess();
@@ -498,6 +507,19 @@ static void sl_work(int kind, unsigned i)
         }
         break;
     }
+    case 8: {   /* the runtime reads /proc files with stdio for these: libc's stream-list lock (bug: a thread stopped inside
+                   fopen held it, and the suspender's next fopen, in VirtualQuery, waited for good) */
+        MEMORY_BASIC_INFORMATION mi; MEMORYSTATUSEX ms = { sizeof ms };
+        VirtualQuery((void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "Sleep"), &mi, sizeof mi);
+        GlobalMemoryStatusEx(&ms);
+        break;
+    }
+    case 9: {   /* malloc_trim takes every arena's lock inside libc (bug: stopped there, the suspender's next allocation hung) */
+        void *p;
+        HeapCompact(GetProcessHeap(), 0); _heapmin();
+        p = HeapAlloc(GetProcessHeap(), 0, 5000 + (i & 1023)); HeapFree(GetProcessHeap(), 0, p);
+        break;
+    }
     case 7: {
         HANDLE m = CreateMutexW(NULL, FALSE, L"tt_sl_named"), o = OpenMutexW(SYNCHRONIZE, FALSE, L"tt_sl_named");
         HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"tt_sl_section");
@@ -523,7 +545,7 @@ static DWORD WINAPI sl_watchdog(void *p)
         if (WaitForSingleObject(sl_done, 30000) == WAIT_OBJECT_0) return 0;
         LONG now = sl_phase;
         if (now == last) {
-            printf("FAIL: suspend/terminate inside Titania's locks: stuck in step %ld (%s, %s)\nPROCESS FAIL\n", now >> 16, sl_names[(now >> 8) & 7],
+            printf("FAIL: suspend/terminate inside Titania's locks: stuck in step %ld (%s, %s)\nPROCESS FAIL\n", now >> 16, sl_names[((now >> 8) & 15) % SL_KINDS],
                    (now & 3) == 0 ? "SuspendThread" : (now & 3) == 1 ? "TerminateThread" : "all threads suspended");
             fflush(stdout);
             if (GetEnvironmentVariableA("TT_SL_HANG", NULL, 0)) Sleep(120000);   /* time to look at it (kill -ABRT, coredumpctl) */
@@ -553,8 +575,13 @@ static void test_suspend_in_locks(void)
             LONG at = sl_iter;
             for (int k = 0; k < 3; k++) sl_work(kind, (unsigned)r);
             if (sl_iter != at) stopped_moves++;   /* a suspended thread does not run the program's code */
-            CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+            /* a suspended thread's context can be read and written, wherever it was stopped (bug: SetThreadContext
+             * failed with ERROR_NOT_SUPPORTED for a thread that was counted as stopped while it waited in a region) */
+            CONTEXT c, c2; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
             CHECK(GetThreadContext(w, &c));
+            CHECK(SetThreadContext(w, &c));
+            memset(&c2, 0, sizeof c2); c2.ContextFlags = CONTEXT_FULL;
+            CHECK(GetThreadContext(w, &c2) && SL_PC(c2) == SL_PC(c) && SL_SP(c2) == SL_SP(c));
             CHECK(ResumeThread(w) == 1);
         }
         CHECK(stopped_moves == 0);
@@ -608,9 +635,16 @@ static void test_suspend_in_locks(void)
             CHECK(snap != INVALID_HANDLE_VALUE);
             for (BOOL ok = Thread32First(snap, &te); ok && n < 256; ok = Thread32Next(snap, &te)) {
                 if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == me || te.th32ThreadID == wdid) continue;
-                HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
                 if (!t) continue;   /* ended since the snapshot */
                 if (SuspendThread(t) == (DWORD)-1) { CloseHandle(t); continue; }
+                {   /* every suspended thread takes context calls: workers, idle pool and timer threads (bug: an idle
+                       pool thread, waiting on a condition inside the runtime, refused SetThreadContext) */
+                    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+                    SetLastError(0xdeadbeef);
+                    BOOL g = GetThreadContext(t, &c), st = g && SetThreadContext(t, &c);
+                    if (!g || !st) { printf("FAIL: thread %lu suspended: GetThreadContext %d SetThreadContext %d (error %lu)\n", (unsigned long)te.th32ThreadID, g, st, (unsigned long)GetLastError()); fails++; }
+                }
                 th[n++] = t;
             }
             CloseHandle(snap);
@@ -636,6 +670,49 @@ static void test_suspend_in_locks(void)
     SetEvent(sl_done);
     WaitForSingleObject(wd, INFINITE); CloseHandle(wd); CloseHandle(sl_done);
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\tt_sl");
+}
+
+/* A named object shared with a process that is killed while it changes it. The object's lock is a robust
+ * process-shared mutex: the next locker gets EOWNERDEAD with the lock held. Bug: the no-suspend lock wrapper
+ * took that for "busy" and locked again, which waits for good: the event of a killed process hung every later
+ * SetEvent on it. */
+static volatile LONG rb_round;
+static DWORD WINAPI rb_toggle(void *p) { for (;;) { SetEvent((HANDLE)p); ResetEvent((HANDLE)p); } }
+static int robust_child(void)
+{
+    HANDLE ev = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_robust_event");
+    if (!ev) return 9;
+    CreateThread(NULL, 0, rb_toggle, ev, 0, NULL);
+    rb_toggle(ev);
+    return 0;
+}
+static DWORD WINAPI rb_watch(void *p)
+{
+    for (LONG last = -1;;) {
+        if (WaitForSingleObject((HANDLE)p, 20000) == WAIT_OBJECT_0) return 0;
+        if (rb_round == last) { printf("FAIL: the named event of a killed process hangs (round %ld)\nPROCESS FAIL\n", (long)last); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+        last = rb_round;
+    }
+}
+static void test_robust_shared(void)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"tt_robust_event"), done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE wd = CreateThread(NULL, 0, rb_watch, done, 0, NULL);
+    WCHAR cmd[MAX_PATH + 32];
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" robustchild", self);
+    unsigned seed = GetTickCount();
+    for (int i = 0; i < 40; i++) {
+        STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        seed = seed * 1103515245 + 12345;
+        Sleep(120 + ((seed >> 16) & 31));
+        CHECK(TerminateProcess(pi.hProcess, 7) && WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        rb_round = i + 1;
+        CHECK(SetEvent(ev) && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 && ResetEvent(ev) && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    }
+    SetEvent(done); WaitForSingleObject(wd, INFINITE);
+    CloseHandle(wd); CloseHandle(done); CloseHandle(ev);
 }
 
 static void test_jobs(void)
@@ -786,6 +863,13 @@ static void test_jobs(void)
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
+    if (argc > 1 && !wcscmp(argv[1], L"robustchild")) return robust_child();
+    if (argc > 1 && !wcscmp(argv[1], L"robust")) {   /* this test alone */
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        test_robust_shared();
+        printf(fails ? "PROCESS ROBUST FAIL\n" : "PROCESS ROBUST OK\n");
+        return fails;
+    }
     if (argc > 1 && !wcscmp(argv[1], L"suspend")) {   /* this test alone */
         test_suspend_in_locks();
         printf(fails ? "PROCESS SUSPEND FAIL\n" : "PROCESS SUSPEND OK\n");
@@ -1185,6 +1269,7 @@ int wmain(int argc, wchar_t **argv)
     test_terminate_thread_creator();
     test_thread_memory();
     test_suspend_in_locks();
+    test_robust_shared();
     test_jobs();
 
     if (!fails) printf("PROCESS OK\n");

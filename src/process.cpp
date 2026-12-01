@@ -26,6 +26,9 @@
 #include <limits.h>
 #include <ctype.h>
 #include <signal.h>
+#include <link.h>
+#include <sys/auxv.h>
+#include <ucontext.h>
 #include <fcntl.h>
 #include <sys/prctl.h>
 
@@ -972,26 +975,147 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
 static long futex_op(void *a, int op, int v, const struct timespec *t) { return syscall(SYS_futex, a, op, v, t, NULL, 0); }
+/* ---- where a thread may be stopped ----
+ * Titania's own locks are no-suspend regions (titania.h). libc's are not counted anywhere: instead a thread is
+ * not stopped while it executes inside libc, the dynamic linker, libstdc++ or libgcc_s (their arena, stdio,
+ * dl, time-zone and unwinder locks are held only while the PC is in there). The handler then answers "busy"
+ * and the suspender signals again a few dozen microseconds later. (An earlier version made malloc & co.
+ * regions by defining them in the executable: 1-2 ns on every allocation, and stdio, malloc_trim and the dl
+ * locks were still open.) One refinement keeps that from starving the suspender:
+ *  - A system call is a place to stop: the signal is delivered when the call returns (or is put back to be
+ *    restarted), so a thread that does I/O in a loop always shows up on the instruction after it. What it can
+ *    hold there is a stream's own lock at most. Not so in the calls malloc makes under its arena locks (mmap,
+ *    munmap, mremap, brk, madvise, mprotect): there it is busy.
+ * (The string and memory functions cannot be stop points: realloc copies under its arena's lock.) */
+struct pc_range { uintptr_t lo, hi; };
+static pc_range nostop[24], memcalls[16];
+#ifndef __x86_64__
+static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
+#endif
+static int nnostop, nmemcalls;
+static int nostop_collect(struct dl_phdr_info *info, size_t, void *)
+{
+    const char *n = info->dlpi_name ? info->dlpi_name : "";
+    const char *b = strrchr(n, '/'); b = b ? b + 1 : n;
+    static const char *const libs[] = { "libc.so", "ld-linux", "libstdc++.so", "libgcc_s.so", "libpthread.so" };
+    bool take = false;
+    for (const char *l : libs) if (!strncmp(b, l, strlen(l))) take = true;
+    if (!take) return 0;
+    for (int i = 0; i < info->dlpi_phnum && nnostop < (int)(sizeof nostop / sizeof nostop[0]); i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        nostop[nnostop].lo = info->dlpi_addr + ph->p_vaddr; nostop[nnostop].hi = nostop[nnostop].lo + ph->p_memsz; nnostop++;
+    }
+    return 0;
+}
+/* a function of libc itself (the executable defines some of these names too: its munmap is a debugging wrapper) */
+static void *libc_handle;
+static bool sym_range(const char *name, pc_range *r)
+{
+    void *a = dlsym(libc_handle ? libc_handle : RTLD_DEFAULT, name);
+    Dl_info di; ElfW(Sym) *sym = NULL;
+    if (!a || !dladdr1(a, &di, (void **)&sym, RTLD_DL_SYMENT) || !sym || !sym->st_size) return false;
+    r->lo = (uintptr_t)a; r->hi = r->lo + sym->st_size;
+    return true;
+}
+static void nostop_init(void)
+{
+    dl_iterate_phdr(nostop_collect, NULL);
+    libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+#ifndef __x86_64__
+    vsyscall_stub = (uintptr_t)getauxval(AT_SYSINFO);
+#endif
+    for (const char *n : { "mmap", "mmap64", "munmap", "mremap", "brk", "sbrk", "madvise", "mprotect" })
+        if (nmemcalls < 15 && sym_range(n, &memcalls[nmemcalls])) nmemcalls++;
+    pc_range m = { ~(uintptr_t)0, 0 }, r;   /* the allocator's own code, should it make those calls inline */
+    for (const char *n : { "malloc", "free", "calloc", "realloc", "memalign", "aligned_alloc", "posix_memalign", "valloc", "pvalloc",
+                           "malloc_trim", "malloc_usable_size", "mallopt", "mallinfo2", "malloc_info", "malloc_stats" })
+        if (sym_range(n, &r)) { if (r.lo < m.lo) m.lo = r.lo; if (r.hi > m.hi) m.hi = r.hi; }
+    if (m.hi && m.hi - m.lo < (1u << 20)) memcalls[nmemcalls++] = m;
+}
+static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc) { for (int i = 0; i < n; i++) if (pc >= r[i].lo && pc < r[i].hi) return true; return false; }
+#ifdef __x86_64__
+#define UC_PC(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RIP])
+#define UC_SP(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RSP])
+#else
+#define UC_PC(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP])
+#define UC_SP(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_ESP])
+#endif
+static inline bool syscall_insn(const uint8_t *p) { return (p[0] == 0x0F && (p[1] == 0x05 || p[1] == 0x34)) || (p[0] == 0xCD && p[1] == 0x80); }
+/* The thread is on a system call: about to make it, put back on it to restart it, or just returned from it.
+ * *caller: the code that made the call (i386 libc calls through the vDSO: the return address on the stack). */
+static bool at_syscall(void *uc, uintptr_t *caller)
+{
+    const uint8_t *pc = (const uint8_t *)UC_PC(uc);
+    if (!syscall_insn(pc) && !syscall_insn(pc - 2)) return false;
+    *caller = (uintptr_t)pc;
+#ifndef __x86_64__
+    /* __kernel_vsyscall: "int $0x80; ret", or "push %ecx; push %edx; push %ebp; mov %esp,%ebp; sysenter|syscall; int $0x80; pop %ebp; ..." */
+    if (!in_ranges(nostop, nnostop, (uintptr_t)pc)) {
+        const uint8_t *after = syscall_insn(pc) ? pc + 2 : pc;
+        if (syscall_insn(after)) after += 2;   /* sysenter followed by the int $0x80 its restart uses */
+        const uintptr_t *sp = (const uintptr_t *)UC_SP(uc);
+        int ret = *after == 0xC3 ? 0 : 3;
+        *caller = sp[ret];
+        /* libc's helper for calls with six arguments (mmap2 among them): "push %ebx; push %edi; push %ebp; ...; call
+         * *%gs:0x10; pop %ebp; pop %edi; pop %ebx; ret": the code that made the call is one frame up. (Found by
+         * the suspend test: a thread stopped in malloc's mmap, arena locked.) */
+        const uint8_t *c = (const uint8_t *)*caller;
+        if (in_ranges(nostop, nnostop, *caller) && c[0] == 0x5D && c[1] == 0x5F && c[2] == 0x5B && c[3] == 0xC3 && c[-7] == 0x65 && c[-6] == 0xFF && c[-5] == 0x15)
+            *caller = sp[ret + 4];
+    }
+#endif
+    return true;
+}
+/* true: do not stop here, the suspender asks again */
+static bool pc_no_stop(void *uc)
+{
+    uintptr_t pc = UC_PC(uc), caller;
+    if (at_syscall(uc, &caller)) return in_ranges(nostop, nnostop, caller) && in_ranges(memcalls, nmemcalls, caller);
+#ifndef __x86_64__
+    /* in the vDSO's system-call stub, before or after the call itself (its pushes and pops): whoever called it
+     * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
+    if (pc - vsyscall_stub < 32) return true;
+#endif
+    return in_ranges(nostop, nnostop, pc);
+}
+static bool in_waiting_syscall(void *uc) { uintptr_t caller; return at_syscall(uc, &caller); }
+#define SUSP_FORCE 0x5454   /* si_value of a stop that is taken wherever the thread is (its own, or the last resort) */
+static void stop_signal(pid_t tid, bool force)
+{
+    if (!force) { syscall(SYS_tgkill, getpid(), tid, SIG_SUSPEND); return; }
+    siginfo_t si; memset(&si, 0, sizeof si);
+    si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid(); si.si_value.sival_int = SUSP_FORCE;
+    syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIG_SUSPEND, &si);
+}
+/* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
+ * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
+ * inside a region holding more than what it waits for (it stops itself when it comes out) */
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
-    (void)sig; (void)si;
+    (void)sig;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
-    if (tt_nosuspend > 0) {   /* stops when it leaves the region */
-        tt_suspend_pending = 1;
-        tt_thread *t = tt_current();
-        if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* what GetThreadContext shows until it has stopped */
-        __atomic_store_n(&t->susp_in, 2, __ATOMIC_RELEASE);             /* the request is seen, the stop comes when it leaves the region */
-        if (tt_ns_blocked) {
-            /* blocked in the region (a contended lock, a condition wait): it holds nothing of what it waits for
-             * and runs none of the program's code before it stops itself, so it counts as stopped now. The
-             * suspender may hold the very lock this thread waits for. */
-            __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    tt_thread *t = tt_current();
+    bool force = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE;
+    if (tt_nosuspend > 0) {
+        /* Waiting in the kernel for the one region lock it has asked for (a contended mutex, a namespace file's
+         * flock, the atom lock): it holds nothing and stops right here. Anywhere else in a region it stops when
+         * it leaves it. */
+        if (!(tt_ns_blocked && tt_nosuspend == 1 && in_waiting_syscall(ucv))) {
+            tt_suspend_pending = 1;
+            if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* what GetThreadContext shows if it never gets out */
+            __atomic_store_n(&t->susp_in, tt_ns_blocked ? 4 : 2, __ATOMIC_RELEASE);
+            if (tt_ns_blocked)   /* runs none of the program's code before it stops itself; the suspender may hold what it waits for */
+                __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+            return;
         }
+    } else if (!force && pc_no_stop(ucv)) {
+        __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         return;
     }
     int saved_errno = errno;
-    tt_thread *t = tt_current();
     if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* (dirty: SetThreadContext came while it was on its way here) */
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_RELEASE);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
@@ -1011,75 +1135,47 @@ __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
 void tt_nosuspend_leave_slow(void)
 {
     tt_suspend_pending = 0;
-    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIG_SUSPEND);   /* the deferred suspension */
+    stop_signal((pid_t)syscall(SYS_gettid), true);   /* the deferred suspension */
 }
-/* (the functions below are the plain pthread ones: titania.h redirects the names to the region wrappers) */
-#undef pthread_mutex_lock
-#undef pthread_mutex_unlock
-#undef pthread_cond_wait
-#undef pthread_cond_timedwait
-/* a region lock that is taken: wait for it as a blocked thread (see titania.h) */
+/* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
+ * redirected to the region wrapper. */
 int tt_mutex_lock_blocked(pthread_mutex_t *m)
 {
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    int r = pthread_mutex_lock(m);
+    int r = (pthread_mutex_lock)(m);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     return r;
 }
-/* a condition wait on a region mutex. A suspension that came while it waited is taken here, with the mutex
- * released: the caller sees a spurious wakeup (every condition wait loops on its predicate). */
-int tt_cond_wait_region(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+/* Condition variables: a sequence word and a waiter count in the pthread_cond_t's storage, on futexes
+ * (titania.h redirects pthread_cond_wait/timedwait/signal/broadcast). The wait releases the mutex through the
+ * region wrapper, so a waiter is outside every region and is stopped like any thread that sleeps in the
+ * kernel: an idle worker shows its real context and takes SetThreadContext. (glibc's own condition variables
+ * cannot be waited on that way: a waiter parked inside one holds a group reference its signallers wait for.) */
+int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
 {
-    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    int r = abs ? pthread_cond_timedwait(c, m, abs) : pthread_cond_wait(c, m);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    if (__builtin_expect(tt_suspend_pending, 0) && tt_nosuspend == 1 && !tt_ns_blocked) {   /* this mutex is all it holds */
-        pthread_mutex_unlock(m);
-        tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_nosuspend_leave_slow();
-        tt_nosuspend = 1; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (pthread_mutex_trylock(m)) tt_mutex_lock_blocked(m);
-    }
-    return r;
+    uint32_t *w = (uint32_t *)c;
+    uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(m);
+    long r = syscall(SYS_futex, &w[0], FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME, seq, abs, NULL, 0xFFFFFFFFu);
+    int e = r < 0 ? errno : 0;
+    __atomic_sub_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_lock(m);
+    return e == ETIMEDOUT ? ETIMEDOUT : 0;
 }
-#define pthread_mutex_lock(m) tt_mutex_lock_ns(m)
-#define pthread_mutex_unlock(m) tt_mutex_unlock_ns(m)
-#define pthread_cond_wait(c, m) tt_cond_wait_ns(c, m)
-#define pthread_cond_timedwait(c, m, t) tt_cond_timedwait_ns(c, m, t)
-/* The allocator. glibc's malloc is under every heap of the program (HeapAlloc, the CRT) and under all of Titania;
- * its arena locks are held only inside no-suspend regions: a thread stopped by SuspendThread in the middle of
- * an allocation kept its arena locked, and a suspender that then freed one of that thread's blocks (a garbage
- * collector does) waited for it forever. These definitions take the place of glibc's for the whole process
- * (the executable's symbols come first) and call its allocator under the counter. */
-extern "C" {
-#define TT_LIBC __attribute__((noplt))   /* called through the GOT: no PLT stub on the allocation path */
-TT_LIBC void *__libc_malloc(size_t); TT_LIBC void *__libc_calloc(size_t, size_t); TT_LIBC void *__libc_realloc(void *, size_t);
-TT_LIBC void *__libc_memalign(size_t, size_t); TT_LIBC void __libc_free(void *);
-void *malloc(size_t n) { tt_nosuspend_enter(); void *p = __libc_malloc(n); tt_nosuspend_leave(); return p; }
-void *calloc(size_t n, size_t m) { tt_nosuspend_enter(); void *p = __libc_calloc(n, m); tt_nosuspend_leave(); return p; }
-void *realloc(void *q, size_t n) { tt_nosuspend_enter(); void *p = __libc_realloc(q, n); tt_nosuspend_leave(); return p; }
-void free(void *p) { tt_nosuspend_enter(); __libc_free(p); tt_nosuspend_leave(); }
-void *memalign(size_t a, size_t n) { tt_nosuspend_enter(); void *p = __libc_memalign(a, n); tt_nosuspend_leave(); return p; }
-void *aligned_alloc(size_t a, size_t n)
+void tt_cond_wake(pthread_cond_t *c, bool all)
 {
-    if (!a || (a & (a - 1))) { errno = EINVAL; return NULL; }
-    return memalign(a, n);
-}
-int posix_memalign(void **out, size_t a, size_t n)
-{
-    if (a % sizeof(void *) || !a || (a & (a - 1))) return EINVAL;
-    void *p = memalign(a, n);
-    if (!p) return ENOMEM;
-    *out = p;
-    return 0;
-}
+    uint32_t *w = (uint32_t *)c;
+    __atomic_add_fetch(&w[0], 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&w[1], __ATOMIC_ACQUIRE)) syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
 }
 /* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
- * the function-table lock of the unwinder (a suspender walks its target's stack) */
+ * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
 static const pthread_mutex_t *named_regions[8] = { &tt_loader_lock };
 void tt_mutex_region(pthread_mutex_t *m)
 {
     for (auto &slot : named_regions) if (!slot || slot == m) { slot = m; return; }
+    tt_log("tt_mutex_region: table full, %p is not a no-suspend region\n", (void *)m);
 }
 bool tt_mutex_region_named(const pthread_mutex_t *m)
 {
@@ -1088,6 +1184,7 @@ bool tt_mutex_region_named(const pthread_mutex_t *m)
 }
 void tt_suspend_init(void)
 {
+    nostop_init();
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = suspend_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
@@ -1156,17 +1253,31 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
         if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
         uint32_t gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
         futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
-        if (t == tt_current()) { pthread_mutex_unlock(&suspend_lock); syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND); return prev; }   /* sleeps here until resumed */
+        if (t == tt_current()) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
         while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
         if (syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0) {
-            /* Until it has stopped; at most 250 ms: a thread that stays in a no-suspend region longer (blocking
-             * I/O under one of Titania's locks) is left to stop itself when it comes out. It runs none of the
-             * program's code until then, and the suspender is not held up by it for good. */
-            struct timespec ts = { 0, 50 * 1000000 };
-            int rounds = 0;   /* counted once the thread has seen the request (susp_in 2): before that it may still run the program */
-            for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished && rounds < 5; ) {
+            /* Until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after
+             * 30 us (after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread inside one of Titania's
+             * no-suspend regions stops when it leaves it; if it stays for 250 ms after it saw the request
+             * (blocking I/O under a lock) the suspender goes on: it runs none of the program's code until it
+             * stops itself. */
+            uint64_t start = tt_monotonic_100ns(), seen = 0;
+            bool forced = false;
+            for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
+                uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
+                uint64_t now = tt_monotonic_100ns();
+                if (st == 3) {
+                    struct timespec nap = { 0, now - start > 2500000 ? 1000000 : 30000 };
+                    nanosleep(&nap, NULL);
+                    uint32_t busy = 3;
+                    __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                    if (now - start > 50000000 && !forced) { forced = true; stop_signal(t->tid, true); }   /* 5 s inside libc: stuck there */
+                    else if (!forced) syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND);
+                    continue;
+                }
+                if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
+                struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
                 futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
-                if (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == 2) rounds++;
             }
         }
     }
@@ -1187,10 +1298,19 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
     bool temp = false;
-    if (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
         if (set || t->suspended) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* not started, or not suspended */
         if (tt_SuspendThread(h) == (DWORD)-1) return FALSE;
         temp = true;
+    }
+    /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
+     * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
+     * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
+     * stops. Bug: SetThreadContext failed with ERROR_NOT_SUPPORTED for such a thread. */
+    for (uint64_t start = tt_monotonic_100ns(); __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
+        if (tt_monotonic_100ns() - start > 2500000) break;
+        struct timespec nap = { 0, 50000 };
+        nanosleep(&nap, NULL);
     }
     if (!set) { DWORD f = c->ContextFlags; memcpy(c, t->susp_ctx, sizeof *c); c->ContextFlags = f; }
     else {

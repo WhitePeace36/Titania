@@ -398,6 +398,13 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
 {
+    /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
+     * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
+     * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
+     * when a handler continues the faulting code. */
+    struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
+    tt_nosuspend = tt_ns_blocked = 0;
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_debug) {
         tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
         char where[96] = "";
@@ -441,7 +448,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
             if (found) tt_log("  stack:%s\n", line);
         }
     }
-    if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_RtlRestoreContext(orig, rec); }
+    if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, rec); }
     int level = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
     CONTEXT raise_ctx = *orig;
@@ -459,7 +466,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
         if (dc.LanguageHandler) {
             dc.ContextRecord = &ctx;
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, orig, &dc);
-            if (r == ExceptionContinueExecution) {
+            if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                     EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
                     ddepth = level;

@@ -196,7 +196,7 @@ static CDECL void *tt__aligned_offset_recalloc(void *p, size_t cnt, size_t sz, s
 }
 /* _heapmin: give free memory back to the system */
 extern "C" int malloc_trim(size_t);
-static CDECL int tt__heapmin(void) { malloc_trim(0); return 0; }
+static CDECL int tt__heapmin(void) { tt_nosuspend_enter(); malloc_trim(0); tt_nosuspend_leave(); return 0; }   /* (a no-suspend region: see HeapCompact) */
 
 /* ------------------------------------------------------------------ conio: the console, not stdio. Input
  * comes from the terminal raw (no echo, no line buffering); _ungetch pushes one character back */

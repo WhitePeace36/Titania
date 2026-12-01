@@ -517,7 +517,7 @@ static inline size_t heap_magic(const void *user) { return (size_t)0x48434C4E544
 static inline void *heap_alloc(size_t n, bool zero)
 {
     if (__builtin_expect(n > (size_t)-1 - 16, 0)) return NULL;   /* (bug: n + 16 wrapped: a tiny block of "size" n) */
-    size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));   /* (malloc & co. are no-suspend regions: process.cpp) */
+    size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));
     if (!p) return NULL;
     p[0] = n; p[1] = heap_magic(p + 2);
     return p + 2;
@@ -611,7 +611,9 @@ static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 /* HeapValidate: the whole heap (NULL), or one block: FALSE for anything that is not one, unmapped addresses included */
 static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; size_t w; return !p || (((uintptr_t)p & (sizeof(void *) - 1)) == 0 && tt_peek_word((const size_t *)p - 1, &w) && w == heap_magic(p)); }
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
-static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f) { (void)h; (void)f; malloc_trim(0); return 1 << 20; }
+/* (a no-suspend region: malloc_trim works through every arena under its lock, inside libc all the while; a stop
+ * requested meanwhile is taken when it returns, instead of the suspender asking again until it does) */
+static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f) { (void)h; (void)f; tt_nosuspend_enter(); malloc_trim(0); tt_nosuspend_leave(); return 1 << 20; }
 static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs) { if (n) hs[0] = PROCESS_HEAP; return 1; }
 static WINAPI BOOL tt_HeapLock(HANDLE h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_HeapUnlock(HANDLE h) { (void)h; return TRUE; }
