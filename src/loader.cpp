@@ -1325,19 +1325,23 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
     if (!only_builtin) {
-        if (strchr(name, '\\') || strchr(name, '/')) {
+        bool by_path = strchr(name, '\\') || strchr(name, '/');
+        if (by_path) {
             char *up = (name[0] == '/') ? strdup(name) : tt_win_to_unix(name);
             if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
         }
-        if (!have_file) have_file = find_dll(name, path, sizeof path);
+        /* found_in_wine is this load's own search result only (bug: a by-path load of a file that exists
+         * read the flag of an earlier search on this thread and started an install) */
+        bool wine_hit = false;
+        if (!have_file) { have_file = find_dll(name, path, sizeof path); wine_hit = have_file && found_in_wine; }
         /* a DLL of a redistributable Titania can install (src/redist.cpp) that is not in the prefix: the
          * install starts, in the background when a builtin serves the program meanwhile; without one
          * the install runs now and the search is repeated (manifests resolve again: the install may
-         * have brought the assemblies they name) */
-        /* only a bare name: a full path that does not exist is a missing file, not a missing runtime (review 73b L6) */
-        bool bare = !strchr(name, '\\') && !strchr(name, '/');
+         * have brought the assemblies they name). Only a bare name: a full path that does not exist is a
+         * missing file, not a missing runtime (review 73b L6) */
+        bool bare = !by_path;
         bool has_builtin = builtin_group(lname) && ovr != 'n';
         if (!have_file && bare && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
             tt_sxs_flush();
@@ -1346,10 +1350,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         }
         /* only Wine's PE copy (d3dx9_43 of a system Wine) has the name: that is a fallback below Microsoft's
          * redistributable, which installs as if nothing had been found (now, when Titania has no builtin
-         * of it; Wine's copy serves when the install fails) */
-        else if (have_file && found_in_wine && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
+         * of it; Wine's copy serves when the install fails, or when the search after it finds nothing) */
+        else if (wine_hit && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
             tt_sxs_flush();
-            have_file = find_dll(name, path, sizeof path);
+            char again[4096];
+            if (find_dll(name, again, sizeof again)) snprintf(path, sizeof path, "%s", again);
         }
     }
     if (have_file) {
