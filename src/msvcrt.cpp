@@ -13,6 +13,7 @@
 #include "crt_locale.h"
 #include <string>
 #include <limits>
+#include <type_traits>
 #include <vector>
 #include <math.h>
 #include <fenv.h>
@@ -627,32 +628,8 @@ static CDECL WORD **tt___p__pctype(void) { return &ctype_ptr; }
 static CDECL WORD **tt___p__pwctype(void) { return &pwctype_ptr; }
 const WORD *tt_crt_pctype(void) { return ctype_tab + 1; }
 
-/* numbers: LLP64 semantics (long = 32-bit) */
-static CDECL LONG tt_strtol(const char *s, char **e, int b)
-{
-    long long v = strtoll(s, e, b);
-    if (v > INT32_MAX) { errno = ERANGE; return INT32_MAX; }
-    if (v < INT32_MIN) { errno = ERANGE; return INT32_MIN; }
-    return (LONG)v;
-}
-static CDECL ULONG tt_strtoul(const char *s, char **e, int b)
-{
-    const char *p = s; while (isspace((unsigned char)*p)) p++;
-    bool neg = *p == '-';
-    unsigned long long v = strtoull(s, e, b);
-    if (!neg && v > UINT32_MAX) { errno = ERANGE; return UINT32_MAX; }
-    if (neg) { long long sv = strtoll(s, NULL, b); return (ULONG)(uint32_t)sv; }
-    return (ULONG)v;
-}
-static CDECL int64_t tt__strtoi64(const char *s, char **e, int b) { return strtoll(s, e, b); }
-static CDECL uint64_t tt__strtoui64(const char *s, char **e, int b) { return strtoull(s, e, b); }
-static CDECL long long tt_strtoll(const char *s, char **e, int b) { return strtoll(s, e, b); }
-static CDECL unsigned long long tt_strtoull(const char *s, char **e, int b) { return strtoull(s, e, b); }
+/* numbers: LLP64 semantics (long = 32-bit); the parsers are below (wparse_int) */
 template <class T> static T ato_wrap(const char *s);
-static CDECL int tt_atoi(const char *s) { return ato_wrap<int32_t>(s); }
-static CDECL LONG tt_atol(const char *s) { return ato_wrap<int32_t>(s); }
-static CDECL long long tt_atoll(const char *s) { return atoll(s); }
-static CDECL int64_t tt__atoi64(const char *s) { return atoll(s); }
 static CDECL int tt_abs(int x) { return abs(x); }
 static CDECL LONG tt_labs(LONG x) { return x < 0 ? -x : x; }
 static CDECL long long tt_llabs(long long x) { return llabs(x); }
@@ -876,35 +853,52 @@ static int wdigit(WCHAR c)
     for (WCHAR z : zeros) { if (c < z) break; if (c <= z + 9) return c - z; }
     return 99;
 }
+/* narrow: the blanks of the "C" ctype table (Titania's narrow ctype is the "C" one in every locale:
+ * multibyte text is UTF-8), ASCII digits and letters */
+static inline bool ndigit_space(char c) { return ctype_tab[(unsigned char)c + 1] & 0x8; }
+static inline int ndigit(char c)
+{
+    unsigned u = (unsigned char)c;
+    if (u - '0' < 10) return (int)(u - '0');
+    u |= 0x20;
+    return u - 'a' < 26 ? (int)(u - 'a' + 10) : 99;
+}
+static inline bool is_space(WCHAR c) { return tt_iswspace(c); }
+static inline bool is_space(char c) { return ndigit_space(c); }
+static inline int digit_of(WCHAR c) { return wdigit(c); }
+static inline int digit_of(char c) { return ndigit(c); }
 struct wparse { uint64_t mag; bool neg, over; };
-/* the magnitude, saturated at 2^64-1 with over set; end as strtol sets it (the start when no digit) */
-static wparse wparse_int(const WCHAR *s, WCHAR **end, int base)
+/* the magnitude, saturated at 2^64-1 with over set; end as strtol sets it (the start when no digit:
+ * "-0x" ends at '-'). NULL string or a base other than 0 and 2..36: the invalid-parameter handler and
+ * EINVAL (bug: the narrow ones used glibc's strtoll: "-0x" ended after the 0, NULL crashed, and the
+ * unsigned forms did not wrap negative overflow to 1) */
+template <class C> static wparse wparse_int(const C *s, C **end, int base)
 {
     wparse r = { 0, false, false };
-    if (end) *end = (WCHAR *)s;
-    if (!s || base < 0 || base == 1 || base > 36) { errno = EINVAL; return r; }
-    const WCHAR *p = s;
-    while (tt_iswspace(*p)) p++;
+    if (end) *end = (C *)s;
+    if (!s || base < 0 || base == 1 || base > 36) { tt_crt_invalid_parameter(); errno = EINVAL; return r; }
+    const C *p = s;
+    while (is_space(*p)) p++;
     if (*p == '-') { r.neg = true; p++; } else if (*p == '+') p++;
-    if ((base == 0 || base == 16) && wdigit(*p) == 0 && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
-    if (base == 0) base = wdigit(*p) == 0 ? 8 : 10;
-    const WCHAR *first = p;
-    for (int v; (v = wdigit(*p)) < base; p++) {
-        if (__builtin_mul_overflow(r.mag, (uint64_t)base, &r.mag) || __builtin_add_overflow(r.mag, (uint64_t)v, &r.mag)) { r.over = true; r.mag = UINT64_MAX; }
+    if ((base == 0 || base == 16) && digit_of(*p) == 0 && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    if (base == 0) base = digit_of(*p) == 0 ? 8 : 10;
+    const C *first = p;
+    for (int v; (v = digit_of(*p)) < base; p++) {
+        if (__builtin_expect(__builtin_mul_overflow(r.mag, (uint64_t)base, &r.mag) || __builtin_add_overflow(r.mag, (uint64_t)v, &r.mag), 0)) { r.over = true; r.mag = UINT64_MAX; }
     }
-    if (p != first && end) *end = (WCHAR *)p;
+    if (p != first && end) *end = (C *)p;
     return r;
 }
 /* signed results clamp to the type's range; unsigned ones to its maximum, then the sign applies (msvcrt.dll:
  * wcstoul("-4294967296") is 1); ERANGE on overflow */
-template <class T> static T wto_signed(const WCHAR *s, WCHAR **e, int b)
+template <class T, class C> static T wto_signed(const C *s, std::type_identity_t<C> **e, int b)
 {
     wparse r = wparse_int(s, e, b);
     uint64_t lim = r.neg ? (uint64_t)std::numeric_limits<T>::max() + 1 : (uint64_t)std::numeric_limits<T>::max();
     if (r.over || r.mag > lim) { errno = ERANGE; return r.neg ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max(); }
     return r.neg ? (T)(0 - r.mag) : (T)r.mag;
 }
-template <class T> static T wto_unsigned(const WCHAR *s, WCHAR **e, int b)
+template <class T, class C> static T wto_unsigned(const C *s, std::type_identity_t<C> **e, int b)
 {
     wparse r = wparse_int(s, e, b);
     T v = (T)r.mag;
@@ -915,6 +909,12 @@ static CDECL LONG tt_wcstol(const WCHAR *s, WCHAR **e, int b) { return wto_signe
 static CDECL ULONG tt_wcstoul(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint32_t>(s, e, b); }
 static CDECL int64_t tt__wcstoi64(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int64_t>(s, e, b); }
 static CDECL uint64_t tt__wcstoui64(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
+static CDECL LONG tt_strtol(const char *s, char **e, int b) { return wto_signed<int32_t>(s, e, b); }
+static CDECL ULONG tt_strtoul(const char *s, char **e, int b) { return wto_unsigned<uint32_t>(s, e, b); }
+static CDECL int64_t tt__strtoi64(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
+static CDECL uint64_t tt__strtoui64(const char *s, char **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
+static CDECL long long tt_strtoll(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
+static CDECL unsigned long long tt_strtoull(const char *s, char **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
 /* msvcrt.dll's _wtoi/_wtol/_wtoi64 (and atoi/atol): no range check, the value wraps, errno is not touched;
  * the UCRT's (and the _l forms) clamp with ERANGE */
 template <class T> static T wto_wrap(const WCHAR *s)
@@ -944,12 +944,17 @@ template <class T> static T ato_wrap(const char *s)
     while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
     bool neg = *s == '-';
     if (*s == '-' || *s == '+') s++;
-    uint32_t v = 0;
-    for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (uint32_t)(*s - '0');
-    return (T)(neg ? 0 - v : v);
+    typedef std::make_unsigned_t<T> U;
+    U v = 0;
+    for (; *s >= '0' && *s <= '9'; s++) v = (U)(v * 10 + (U)(*s - '0'));
+    return (T)(neg ? (U)(0 - v) : v);
 }
-static CDECL LONG tt_strtol(const char *s, char **e, int b);
-static CDECL int ucrt_atoi(const char *s) { if (!s) { errno = EINVAL; return 0; } return tt_strtol(s, nullptr, 10); }
+static CDECL int tt_atoi(const char *s) { return ato_wrap<int32_t>(s); }
+static CDECL LONG tt_atol(const char *s) { return ato_wrap<int32_t>(s); }
+/* msvcrt.dll's _atoi64 wraps like its atoi and _wtoi64; atoll, the _l forms and the UCRT's clamp (ERANGE) */
+static CDECL int64_t tt__atoi64(const char *s) { return ato_wrap<int64_t>(s); }
+static CDECL long long tt_atoll(const char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; } return wto_signed<int64_t>(s, nullptr, 10); }
+static CDECL int ucrt_atoi(const char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; } return tt_strtol(s, nullptr, 10); }
 static CDECL int tt__atoi_l(const char *s, void *l) { (void)l; return ucrt_atoi(s); }
 /* no source: the invalid-parameter handler, EINVAL, -1 (bug: it was read through) */
 static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; } int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
@@ -1324,7 +1329,7 @@ static CDECL int ucrt_strncmp(const char *a, const char *b, size_t n)
     return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
 }
 TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (void *)ucrt__wtoi }, { "_wtoi64", (void *)ucrt__wtoi64 },
-    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi })
+    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi }, { "_atoi64", (void *)tt_atoll })
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
@@ -1891,9 +1896,9 @@ static CDECL int64_t tt__wcstoi64_l(const WCHAR *s, WCHAR **e, int b, void *l) {
 static CDECL uint64_t tt__wcstoui64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoui64(s, e, b); }
 static CDECL LONG tt__wcstol_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstol(s, e, b); }
 static CDECL ULONG tt__wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstoul(s, e, b); }
-static CDECL int64_t tt__atoi64_l(const char *s, void *l) { (void)l; return strtoll(s, NULL, 10); }
-static CDECL int64_t tt__strtoi64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoll(s, e, b); }
-static CDECL uint64_t tt__strtoui64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoull(s, e, b); }
+static CDECL int64_t tt__atoi64_l(const char *s, void *l) { (void)l; return tt_atoll(s); }
+static CDECL int64_t tt__strtoi64_l(const char *s, char **e, int b, void *l) { (void)l; return tt__strtoi64(s, e, b); }
+static CDECL uint64_t tt__strtoui64_l(const char *s, char **e, int b, void *l) { (void)l; return tt__strtoui64(s, e, b); }
 static CDECL LONG tt__strtol_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtol(s, e, b); }
 static CDECL ULONG tt__strtoul_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtoul(s, e, b); }
 TT_EXPORTS("msvcrt", crt_conv_more,

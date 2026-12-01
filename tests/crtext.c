@@ -1890,6 +1890,87 @@ static void test_wide_ints(void)
     errno = 0; CHECK(uatoi("-12") == -12 && errno == 0);
 }
 
+/* ---- narrow strtol & co.: the wide functions' rules with the "C" blanks and ASCII digits (src/msvcrt.cpp) ---- */
+static void test_narrow_ints(void)
+{
+    MBF(long, strtol, (const char *, char **, int)); MBF(unsigned long, strtoul, (const char *, char **, int));
+    MBF(long long, _strtoi64, (const char *, char **, int)); MBF(unsigned long long, _strtoui64, (const char *, char **, int));
+    MBF(long, _strtol_l, (const char *, char **, int, void *)); MBF(unsigned long, _strtoul_l, (const char *, char **, int, void *));
+    MBF(long long, _strtoi64_l, (const char *, char **, int, void *)); MBF(long long, _atoi64, (const char *));
+    MBF(long long, _atoi64_l, (const char *, void *)); MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
+    HMODULE u = LoadLibraryA("ucrtbase.dll");
+    long long (__cdecl *u_atoi64)(const char *) = (long long (__cdecl *)(const char *))GetProcAddress(u, "_atoi64");
+    long long (__cdecl *u_atoll)(const char *) = (long long (__cdecl *)(const char *))GetProcAddress(u, "atoll");
+    long long (__cdecl *u_strtoll)(const char *, char **, int) = (long long (__cdecl *)(const char *, char **, int))GetProcAddress(u, "strtoll");
+    unsigned long long (__cdecl *u_strtoull)(const char *, char **, int) = (unsigned long long (__cdecl *)(const char *, char **, int))GetProcAddress(u, "strtoull");
+    if (!strtol || !strtoul || !_strtoi64 || !_strtoui64 || !_strtol_l || !_strtoul_l || !_strtoi64_l || !_atoi64 || !_atoi64_l || !_errno ||
+        !_set_invalid_parameter_handler || !u_atoi64 || !u_atoll || !u_strtoll || !u_strtoull) { CHECK(0); return; }
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    int *perr = _errno();
+    static const struct { char str[28]; long res; unsigned long ures; int base; } t32[] = {
+        { "9", 9, 9, 10 }, { " ", 0, 0 }, { "-1234", -1234, (unsigned long)-1234 }, { "\x09\x0a\x0b\x0c\x0d -123", -123, (unsigned long)-123 },
+        { "\xa0" "5", 0, 0 }, { "\x1c" "5", 0, 0 }, { "-0x1F", -0x1f, (unsigned long)-0x1f }, { "+017", 017, 017 }, { "fF", 0xff, 0xff, 16 },
+        { "2147483647L", 2147483647, 2147483647 }, { "2147483648", LONG_MAX, 2147483648ul }, { "4294967295UL", LONG_MAX, 4294967295ul },
+        { "4294967296", LONG_MAX, ULONG_MAX }, { "9223372036854775807L", LONG_MAX, ULONG_MAX }, { "-2147483648L", LONG_MIN, (unsigned long)LONG_MIN },
+        { "-4294967294", LONG_MIN, 2 }, { "-4294967295", LONG_MIN, 1 }, { "-4294967296", LONG_MIN, 1 }, { "-99999999999999999999", LONG_MIN, 1 },
+    };
+    for (size_t i = 0; i < sizeof t32 / sizeof *t32; i++) {
+        char *end;
+        long r = strtol(t32[i].str, &end, t32[i].base);
+        if (r != t32[i].res || (!r && end != t32[i].str) || _strtol_l(t32[i].str, NULL, t32[i].base, NULL) != r) { printf("FAIL strtol %u: %ld\n", (unsigned)i, r); fails++; }
+        unsigned long ur = strtoul(t32[i].str, &end, t32[i].base);
+        if (ur != t32[i].ures || _strtoul_l(t32[i].str, NULL, t32[i].base, NULL) != ur) { printf("FAIL strtoul %u: %lu\n", (unsigned)i, ur); fails++; }
+    }
+    static const struct { char str[28]; long long res; unsigned long long ures; int base; } t64[] = {
+        { "31923", 31923, 31923, 10 }, { "-213312", -213312, (unsigned long long)-213312 }, { "12aa", 12, 12, 10 }, { "abc12", 703506, 703506, 16 },
+        { "0x123", 1541019, 1541019, 36 }, { "000123", 0123, 0123 }, { "        12 212.31", 12, 12 },
+        { "9223372036854775808", LLONG_MAX, 9223372036854775808ULL }, { "18446744073709551616", LLONG_MAX, ULLONG_MAX },
+        { "99999999999999999999", LLONG_MAX, ULLONG_MAX }, { "-9223372036854775808", LLONG_MIN, 9223372036854775808ULL },
+        { "-18446744073709551615", LLONG_MIN, 1 }, { "-99999999999999999999", LLONG_MIN, 1 },
+    };
+    for (size_t i = 0; i < sizeof t64 / sizeof *t64; i++) {
+        long long r = _strtoi64(t64[i].str, NULL, t64[i].base);
+        unsigned long long ur = _strtoui64(t64[i].str, NULL, t64[i].base);
+        if (r != t64[i].res || ur != t64[i].ures || _strtoi64_l(t64[i].str, NULL, t64[i].base, NULL) != r || u_strtoll(t64[i].str, NULL, t64[i].base) != r ||
+            u_strtoull(t64[i].str, NULL, t64[i].base) != ur) { printf("FAIL strtoi64 %u: %lld %llu\n", (unsigned)i, r, ur); fails++; }
+    }
+    /* errno and the end pointer (Wine's msvcrt string tests) */
+    char *end; const char *str;
+    *perr = EBADF; CHECK(strtol("-1234", &end, 0) == -1234 && *perr == EBADF);                 /* untouched on success */
+    *perr = 0; CHECK(strtol("2147483648", &end, 10) == LONG_MAX && *perr == ERANGE && *end == 0);
+    *perr = 0; CHECK(strtoul("-2", NULL, 0) == (unsigned long)-2 && *perr == 0);
+    *perr = 0; CHECK(strtoul("-4294967295", NULL, 0) == 1 && *perr == 0);
+    *perr = 0; CHECK(strtoul("-4294967296", NULL, 0) == 1 && *perr == ERANGE);                 /* bug: 0 without ERANGE */
+    *perr = 0; CHECK(_strtoui64("-99999999999999999999", &end, 10) == 1 && *perr == ERANGE && *end == 0);   /* bug: ULLONG_MAX */
+    *perr = 0; CHECK(_strtoui64("-18446744073709551615", NULL, 10) == 1 && *perr == 0);
+    *perr = 0; CHECK(_strtoi64("-99999999999999999999", &end, 10) == LLONG_MIN && *perr == ERANGE && *end == 0);
+    str = "-0x"; *perr = 0; CHECK(strtol(str, &end, 0) == 0 && *perr == 0 && end == str);       /* bug: ended after the 0 */
+    str = "0x"; CHECK(strtol(str, &end, 16) == 0 && end == str);
+    str = "0xg"; CHECK(strtoul(str, &end, 0) == 0 && end == str);
+    str = "0x123"; CHECK(_strtoi64(str, &end, 10) == 0 && end == str + 1);
+    str = "  010"; CHECK(strtol(str, &end, 0) == 8 && end == str + 5);
+    str = "z"; CHECK(strtol(str, &end, 36) == 35 && end == str + 1);
+    str = " -"; CHECK(strtol(str, &end, 10) == 0 && end == str);
+    str = "\xa0" "12"; CHECK(strtol(str, &end, 10) == 0 && end == str);                        /* not a "C" blank */
+    /* misuse: bad bases and NULL: the invalid-parameter handler, EINVAL, 0 (bug: NULL crashed) */
+    str = "12";
+    ip_calls = 0;
+    *perr = 0; end = (char *)1; CHECK(strtol(str, &end, 1) == 0 && *perr == EINVAL && end == str && ip_calls == 1);
+    *perr = 0; CHECK(strtoul(str, NULL, 37) == 0 && *perr == EINVAL && ip_calls == 2);
+    *perr = 0; CHECK(_strtoi64(str, NULL, -2) == 0 && *perr == EINVAL && ip_calls == 3);
+    *perr = 0; CHECK(strtol(NULL, NULL, 10) == 0 && *perr == EINVAL && ip_calls == 4);
+    *perr = 0; CHECK(_strtoui64(NULL, &end, 10) == 0 && *perr == EINVAL && end == NULL && ip_calls == 5);
+    *perr = 0; CHECK(_strtoi64_l(NULL, NULL, 10, NULL) == 0 && *perr == EINVAL && ip_calls == 6);
+    /* _atoi64: msvcrt.dll wraps like atoi and _wtoi64 (bug: clamped with ERANGE); _atoi64_l and the UCRT's clamp */
+    *perr = 0; CHECK(_atoi64("18446744073709551617") == 1 && _atoi64("-9223372036854775808") == LLONG_MIN && *perr == 0);
+    CHECK(_atoi64(" \t+42x") == 42 && _atoi64("0x10") == 0 && _atoi64("-") == 0);
+    *perr = 0; CHECK(_atoi64_l("99999999999999999999", NULL) == LLONG_MAX && *perr == ERANGE);
+    *perr = 0; CHECK(u_atoi64("9223372036854775808") == LLONG_MAX && *perr == ERANGE);
+    *perr = 0; CHECK(u_atoll("-9223372036854775809") == LLONG_MIN && *perr == ERANGE && u_atoll(" 7") == 7);
+    ip_calls = 0; *perr = 0; CHECK(u_atoll(NULL) == 0 && *perr == EINVAL && ip_calls == 1);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 /* ---- the new handler and new mode: _callnewh, _set_new_mode, malloc under new mode 1 (src/msvcrt.cpp) ---- */
 static int newh_calls, newh_give;
 static size_t newh_size;
@@ -2228,6 +2309,7 @@ int main(int argc, char **argv)
     test_tempnames();
     test_wide_ints();
     test_new_handler();
+    test_narrow_ints();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
