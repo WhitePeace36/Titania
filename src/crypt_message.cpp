@@ -59,7 +59,9 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
         : api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("CertGetSubjectCertificateFromStore")(store, 0x10001, ci.data());   /* any encoding type (as on Windows) */
     api<close_store_t>("CertCloseStore")(store, 0);
     if (!c) return fail(E_NOT_FOUND_);
-    BOOL ok = control(h, 1 /* CMSG_CTRL_VERIFY_SIGNATURE */, c->pCertInfo);
+    /* signer index itself (bug: CMSG_CTRL_VERIFY_SIGNATURE took the first signer of that certificate) */
+    struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwSignerIndex, dwSignerType; void *pvSigner; } ve = { sizeof ve, para->hCryptProv, index, 2 /* CMSG_VERIFY_SIGNER_CERT */, (void *)c };
+    BOOL ok = control(h, 19 /* CMSG_CTRL_VERIFY_SIGNATURE_EX */, &ve);
     if (ok && signer) *signer = c; else { DWORD e = tt_get_last_error(); cert_free(c); tt_set_last_error(e); }
     return ok;
 }
@@ -209,8 +211,10 @@ static WINAPI BOOL tt_CryptVerifyMessageHash(HASH_MESSAGE_PARA_ *para, BYTE *blo
     void *h = dec_open(para->dwMsgEncodingType, 0, para->hCryptProv);
     BOOL ok = h && upd(h, blob, n, TRUE);
     if (ok) {
+        DWORD type = 0, tl = sizeof type;   /* bug: a signed (detached) message "verified" */
+        if (!param(h, 1 /* CMSG_TYPE_PARAM */, 0, &type, &tl) || type != 5 /* CMSG_HASHED */) ok = fail(0x80091004 /* CRYPT_E_INVALID_MSG_TYPE */);
         /* Windows: a message without its content (detached) "verifies" */
-        if (msg_has_content(h)) ok = control(h, 5 /* CMSG_CTRL_VERIFY_HASH */, nullptr);
+        else if (msg_has_content(h)) ok = control(h, 5 /* CMSG_CTRL_VERIFY_HASH */, nullptr);
     }
     if (ok && len) ok = param(h, 2, 0, out, len);
     if (ok && hash_len) ok = param(h, 22 /* CMSG_COMPUTED_HASH_PARAM */, 0, hash, hash_len);

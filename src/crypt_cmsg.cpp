@@ -385,6 +385,7 @@ struct signer_t {
     algid_t hash, enc;
     std::vector<attr_t> auth, unauth;
     bytes auth_raw;                     /* decoded: the [0] authenticatedAttributes element as it came (what was signed) */
+    bytes unauth_raw;                   /* decoded: the [1] element as it came, until the attributes change */
     bytes sig;
     /* encoding */
     ULONG_PTR prov = 0; DWORD spec = 0;
@@ -400,7 +401,8 @@ bytes signer_der(const signer_t &s)
     else if (!s.auth.empty()) append(v, attrs_der(s.auth, 0xA0));
     append(v, algid_der(s.enc));
     der_put(v, 0x04, s.sig);
-    if (!s.unauth.empty()) append(v, attrs_der(s.unauth, 0xA1));
+    if (!s.unauth_raw.empty()) append(v, s.unauth_raw);   /* as received (order and encoding) */
+    else if (!s.unauth.empty()) append(v, attrs_der(s.unauth, 0xA1));
     return der_wrap(0x30, v);
 }
 bool read_signer(const tlv &t, signer_t &s, DWORD *err)
@@ -425,7 +427,10 @@ bool read_signer(const tlv &t, signer_t &s, DWORD *err)
     if (!r.next(x) || !read_algid(x, s.enc, err)) { if (r.err) *err = r.err; return false; }
     if (!r.expect(0x04, x)) { *err = r.err; return false; }
     s.sig.assign(x.v, x.v + x.len);
-    if (r.peek() == 0xA1) { if (!r.next(x) || !read_attrs(x, s.unauth, err)) { if (r.err) *err = r.err; return false; } }
+    if (r.peek() == 0xA1) {
+        if (!r.next(x) || !read_attrs(x, s.unauth, err)) { if (r.err) *err = r.err; return false; }
+        s.unauth_raw.assign(x.start, x.start + x.total);
+    }
     return true;
 }
 /* the hash of what a signer signed: its authenticated attributes as they came, the [0] tag replaced by
@@ -1326,13 +1331,13 @@ static void *open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, c
             const BLOB &b = si->rgCertEncoded[i];
             tlv t; DWORD err;
             if (!b.pbData || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-            m->certs.emplace_back(b.pbData, b.pbData + b.cbData);
+            m->certs.emplace_back(t.start, t.start + t.total);   /* the element, without trailing bytes */
         }
         for (DWORD i = 0; i < si->cCrlEncoded; i++) {
             const BLOB &b = si->rgCrlEncoded[i];
             tlv t; DWORD err;
             if (!b.pbData || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-            m->crls.emplace_back(b.pbData, b.pbData + b.cbData);
+            m->crls.emplace_back(t.start, t.start + t.total);
         }
         if (si->cbSize == sizeof *si)   /* attribute certificates: [1] IMPLICIT in the certificates SET */
             for (DWORD i = 0; i < si->cAttrCertEncoded; i++) {
@@ -1645,10 +1650,15 @@ BOOL algid_out(const algid_t &a, bool omit_null, void *buf, DWORD *len)
         return p.pos;
     });
 }
-BOOL attrs_out(const std::vector<attr_t> &a, void *buf, DWORD *len)
+/* CRYPT_ATTRIBUTES; raw: the attributes as received ([0] / [1] element), in their order */
+BOOL attrs_out(const std::vector<attr_t> &a, void *buf, DWORD *len, const bytes &raw = bytes())
 {
     if (a.empty()) return fail(E_ATTRIBUTES_MISSING);
-    return decode_out(x509_type(48 /* PKCS_ATTRIBUTES */), attrs_der(a, 0x31), buf, len);
+    if (raw.empty()) return decode_out(x509_type(48 /* PKCS_ATTRIBUTES */), attrs_der(a, 0x31), buf, len);
+    bytes b = raw; b[0] = 0x31;
+    DWORD probe = 0;
+    if (!decode_out(x509_type(48), b, nullptr, &probe)) return decode_out(x509_type(48), attrs_der(a, 0x31), buf, len);   /* BER the decoder refuses */
+    return decode_out(x509_type(48), b, buf, len);
 }
 /* a GeneralizedTime (DER as it came) as a FILETIME; zero when absent or bad */
 FT gtime_ft(const bytes &der)
@@ -1864,8 +1874,8 @@ BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
             case P_SIGNER_CERT_INFO: return cert_info_out(s.id_choice, s.issuer, s.serial, s.keyid, buf, len);
             case P_SIGNER_CERT_ID: return cert_id_out(s.id_choice, s.issuer, s.serial, s.keyid, buf, len);
             case P_SIGNER_HASH_ALG: return algid_out(s.hash, false, buf, len);
-            case P_SIGNER_AUTH: return attrs_out(s.auth, buf, len);
-            case P_SIGNER_UNAUTH: return attrs_out(s.unauth, buf, len);
+            case P_SIGNER_AUTH: return attrs_out(s.auth, buf, len, s.auth_raw);
+            case P_SIGNER_UNAUTH: return attrs_out(s.unauth, buf, len, s.unauth_raw);
             case P_ENCRYPTED_DIGEST: return put_bytes(s.sig.data(), s.sig.size(), buf, len);
             case P_COMPUTED_HASH: {
                 const bytes *d = signer_digest(m, index);
@@ -2004,8 +2014,10 @@ bool decrypt_with(msg_t *m, ULONG_PTR prov, DWORD spec, const algid_t &kalg, con
         return TRUE;
     }
     content_cipher cc; bytes iv;
-    if (!cipher_of(m->ce_alg, cc, &iv, &err)) return fail(err);
-    if (cc.rc2_bits == 0 && cc.ivlen && key.size() != cc.keylen) return fail(NTE_BAD_KEY_);
+    if (!cipher_of(m->ce_alg, cc, &iv, &err) || (cc.rc2_bits == 0 && cc.ivlen && key.size() != cc.keylen)) {
+        OPENSSL_cleanse(key.data(), key.size());   /* the content key does not stay in freed memory */
+        return fail(err ? err : NTE_BAD_KEY_);
+    }
     EVP_CIPHER_CTX *x = cipher_start(cc, key, iv, false, &err);
     OPENSSL_cleanse(key.data(), key.size());
     if (!x) return fail(err);
@@ -2133,7 +2145,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         const BLOB *b = (const BLOB *)para;
         tlv t; DWORD err;
         if (!b || !b->pbData || !der_read(b->pbData, b->cbData, t, &err) || t.tag != 0x30) return fail(E_ASN1_BADTAG);
-        (ctrl == 10 ? m->certs : m->crls).emplace_back(b->pbData, b->pbData + b->cbData);
+        (ctrl == 10 ? m->certs : m->crls).emplace_back(t.start, t.start + t.total);   /* the element (bug: trailing bytes went into the message) */
         m->modified = true;
         return TRUE;
     }
@@ -2171,6 +2183,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         std::vector<attr_t> at;
         if (!read_attrs(w, at, &err)) return fail(err);
         m->signers[a->dwSignerIndex].unauth.push_back(at[0]);
+        m->signers[a->dwSignerIndex].unauth_raw.clear();
         m->modified = true;
         return TRUE;
     }
@@ -2182,6 +2195,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         auto &u = m->signers[a->dwSignerIndex].unauth;
         if (a->dwUnauthAttrIndex >= u.size()) return fail(E_INVALID_INDEX);
         u.erase(u.begin() + a->dwUnauthAttrIndex); m->modified = true;
+        m->signers[a->dwSignerIndex].unauth_raw.clear();
         return TRUE;
     }
     case 20: {  /* CMSG_CTRL_ADD_CMS_SIGNER_INFO: a CMSG_CMS_SIGNER_INFO as is */
@@ -2370,6 +2384,7 @@ static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const S
     attr_t a; a.oid = "1.2.840.113549.1.9.6";   /* szOID_RSA_counterSign */
     a.vals = cs;
     m->signers[index].unauth.push_back(std::move(a));
+    m->signers[index].unauth_raw.clear();
     m->modified = true;
     return TRUE;
 }
