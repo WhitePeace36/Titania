@@ -40,6 +40,7 @@ struct DNS_RECORD_ {
         struct { DWORD dwStringCount; void *pStringArray[1]; } TXT;
         struct { void *pNameTarget; WORD wPriority, wWeight, wPort, Pad; } SRV;
         struct { void *pNamePrimaryServer, *pNameAdministrator; DWORD dwSerialNo, dwRefresh, dwRetry, dwExpire, dwDefaultTtl; } SOA;
+        struct { void *pNameMailbox, *pNameErrorsMailbox; } MINFO;      /* MINFO, RP */
         BYTE raw[1];
     } Data;
 };
@@ -414,18 +415,21 @@ bool name_eq(const char16_t *a, const char16_t *b)
     for (size_t i = 0; i < la; i++) if (fold(a[i]) != fold(b[i])) return false;
     return true;
 }
-/* a record in another charset (DnsRecordCopyEx): the known types rebuilt with their strings, others byte for byte */
+/* a record in another charset (DnsRecordCopyEx): the types with strings rebuilt in their shapes (windns.h:
+ * DNS_PTR_DATA, DNS_MX_DATA, DNS_TXT_DATA, DNS_MINFO_DATA, SOA, SRV), the pointer-free ones byte for byte;
+ * the remaining types with pointers are refused (bug: DNAME, HINFO, MINFO ... were copied byte for byte,
+ * their pointers into the source list, which dangled once that was freed) */
 DNS_RECORD_ *copy_record(const DNS_RECORD_ *src, int in, int out)
 {
     std::string name = to8(src->pName, in);
     DWORD section = src->Flags & 3;
     auto mk = [&](size_t dl, const std::vector<std::string> &s) { DNS_RECORD_ *r = new_record(out, name, src->wType, src->dwTtl, dl, s, section); if (r) r->Flags = (src->Flags & ~0x18u) | (DWORD)out << 3; return r; };
     switch (src->wType) {
-    case T_PTR_: case T_CNAME_: case T_NS_: {
+    case T_PTR_: case T_CNAME_: case T_NS_: case 3 /* MD */: case 4 /* MF */: case 7 /* MB */: case 8 /* MG */: case 9 /* MR */: case 39 /* DNAME */: {
         std::vector<std::string> s{ to8(src->Data.PTR.pNameHost, in) };
         DNS_RECORD_ *r = mk(sizeof src->Data.PTR, s); if (r) fill(r, out, s, { &r->Data.PTR.pNameHost }); return r;
     }
-    case T_MX_: {
+    case T_MX_: case 18 /* AFSDB */: case 21 /* RT */: {
         std::vector<std::string> s{ to8(src->Data.MX.pNameExchange, in) };
         DNS_RECORD_ *r = mk(sizeof src->Data.MX, s); if (r) { r->Data.MX.wPreference = src->Data.MX.wPreference; fill(r, out, s, { &r->Data.MX.pNameExchange }); } return r;
     }
@@ -441,7 +445,13 @@ DNS_RECORD_ *copy_record(const DNS_RECORD_ *src, int in, int out)
         if (r) { r->Data.SOA = src->Data.SOA; fill(r, out, s, { &r->Data.SOA.pNamePrimaryServer, &r->Data.SOA.pNameAdministrator }); }
         return r;
     }
-    case T_TXT_: {
+    case 14 /* MINFO */: case 17 /* RP */: {
+        std::vector<std::string> s{ to8(src->Data.MINFO.pNameMailbox, in), to8(src->Data.MINFO.pNameErrorsMailbox, in) };
+        DNS_RECORD_ *r = mk(sizeof src->Data.MINFO, s);
+        if (r) fill(r, out, s, { &r->Data.MINFO.pNameMailbox, &r->Data.MINFO.pNameErrorsMailbox });
+        return r;
+    }
+    case T_TXT_: case 13 /* HINFO */: case 19 /* X25 */: case 20 /* ISDN */: {
         std::vector<std::string> s;
         for (DWORD i = 0; i < src->Data.TXT.dwStringCount && i < 65536; i++) s.push_back(to8(src->Data.TXT.pStringArray[i], in));
         size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * (s.empty() ? 1 : s.size());
@@ -453,7 +463,10 @@ DNS_RECORD_ *copy_record(const DNS_RECORD_ *src, int in, int out)
         fill(r, out, s, slots);
         return r;
     }
-    default: {   /* A, AAAA and other pointer-free data */
+    case 24 /* SIG */: case 30 /* NXT */: case 35 /* NAPTR */: case 46 /* RRSIG */: case 47 /* NSEC */:
+    case 249 /* TKEY */: case 250 /* TSIG */: case 0xFF02 /* WINSR */:
+        return nullptr;   /* pointers this copy does not know how to follow */
+    default: {   /* A, AAAA, WKS, NULL, KEY, DS, OPT, WINS and the like: data inline */
         DNS_RECORD_ *r = mk(src->wDataLength, {});
         if (r) { memcpy(&r->Data, &src->Data, src->wDataLength); r->dwReserved = 0; }
         return r;

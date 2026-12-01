@@ -522,6 +522,36 @@ static void test_dnsapi_more(void)
     CHECK(last && last->wType == DNS_TYPE_AAAA && set->pNext && !set->pNext->pNext);
     dfree(set, DnsFreeRecordList); dfree(last, DnsFreeRecordList);
     CHECK(!copy(NULL, DnsCharSetUnicode, DnsCharSetUtf8) && !copy((PDNS_RECORD)src, (DNS_CHARSET)9, DnsCharSetUtf8) && !detach(NULL));
+    /* bug (round 2 review F10): the other types with pointers (DNAME as PTR, HINFO as TXT, MINFO/RP)
+       were copied byte for byte: the copy pointed into the source, which the caller may free */
+    {
+        WCHAR n1[] = L"one.example", n2[] = L"two.example", *hs[2] = { n1, n2 };
+        static const WORD types[] = { DNS_TYPE_DNAME, DNS_TYPE_MB, DNS_TYPE_HINFO, DNS_TYPE_ISDN, DNS_TYPE_MINFO, DNS_TYPE_RP, DNS_TYPE_AFSDB };
+        for (int i = 0; i < (int)(sizeof types / sizeof *types); i++) {
+            BYTE rb[sizeof(DNS_RECORDW) + 16]; DNS_RECORDW *r = (DNS_RECORDW *)rb; memset(rb, 0, sizeof rb);
+            r->pName = wname; r->wType = types[i]; r->Flags.S.CharSet = DnsCharSetUnicode;
+            WORD t = types[i];
+            if (t == DNS_TYPE_HINFO || t == DNS_TYPE_ISDN) { r->Data.TXT.dwStringCount = 2; r->Data.TXT.pStringArray[0] = n1; r->Data.TXT.pStringArray[1] = n2; r->wDataLength = sizeof(DNS_TXT_DATAW) + sizeof(PWSTR); }
+            else if (t == DNS_TYPE_MINFO || t == DNS_TYPE_RP) { r->Data.MINFO.pNameMailbox = n1; r->Data.MINFO.pNameErrorsMailbox = n2; r->wDataLength = sizeof(DNS_MINFO_DATAW); }
+            else if (t == DNS_TYPE_AFSDB) { r->Data.MX.pNameExchange = n1; r->Data.MX.wPreference = 7; r->wDataLength = sizeof(DNS_MX_DATAW); }
+            else { r->Data.PTR.pNameHost = n1; r->wDataLength = sizeof(DNS_PTR_DATAW); }
+            PDNS_RECORD c = copy((PDNS_RECORD)r, DnsCharSetUnicode, DnsCharSetUnicode);
+            CHECK(c != NULL);
+            if (!c) continue;
+            WCHAR *p0, *p1 = NULL;
+            if (t == DNS_TYPE_HINFO || t == DNS_TYPE_ISDN) { CHECK(c->Data.TXT.dwStringCount == 2); p0 = (WCHAR *)c->Data.TXT.pStringArray[0]; p1 = (WCHAR *)c->Data.TXT.pStringArray[1]; }
+            else if (t == DNS_TYPE_MINFO || t == DNS_TYPE_RP) { p0 = (WCHAR *)c->Data.MINFO.pNameMailbox; p1 = (WCHAR *)c->Data.MINFO.pNameErrorsMailbox; }
+            else if (t == DNS_TYPE_AFSDB) { p0 = (WCHAR *)c->Data.MX.pNameExchange; CHECK(c->Data.MX.wPreference == 7); }
+            else p0 = (WCHAR *)c->Data.PTR.pNameHost;
+            if (p0 == n1 || (p1 && p1 == n2)) printf("FAIL DnsRecordCopyEx type %u shares the source's strings\n", t), fails++;
+            else { CHECK(p0 && !wcscmp(p0, L"one.example")); if (p1) CHECK(!wcscmp(p1, L"two.example")); }
+            dfree(c, DnsFreeRecordList);
+        }
+        (void)hs;
+        /* a type whose pointers it cannot follow: refused, not shared */
+        DNS_RECORDW na; memset(&na, 0, sizeof na); na.pName = wname; na.wType = DNS_TYPE_NAPTR; na.wDataLength = sizeof(DNS_NAPTR_DATAW); na.Flags.S.CharSet = DnsCharSetUnicode;
+        CHECK(!copy((PDNS_RECORD)&na, DnsCharSetUnicode, DnsCharSetUtf8));
+    }
 
     /* DnsQueryEx: argument checks, sync, async, cancel */
     QREQ rq = { 1, L"localhost", DNS_TYPE_A, 0 };
