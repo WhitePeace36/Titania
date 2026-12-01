@@ -1180,20 +1180,36 @@ void tt_cond_wake(pthread_cond_t *c, bool all)
 }
 /* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
  * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
-static const pthread_mutex_t *named_regions[8] = { &tt_loader_lock };
+static const pthread_mutex_t *named_regions[16] = { &tt_loader_lock };
+/* every bit set until tt_suspend_init has run: a constructor may lock a mutex before the table is complete */
+uint64_t tt_region_filter = ~(uint64_t)0;
+static bool region_filter_ready;
+static __thread unsigned region_scans;   /* table lookups of this thread (the test hook reads it) */
 void tt_mutex_region(pthread_mutex_t *m)
 {
-    for (auto &slot : named_regions) if (!slot || slot == m) { slot = m; return; }
-    tt_log("tt_mutex_region: table full, %p is not a no-suspend region\n", (void *)m);
+    for (auto &slot : named_regions) if (!slot || slot == m) {
+        slot = m;
+        if (region_filter_ready) tt_region_filter |= (uint64_t)1 << tt_region_bit(m);
+        return;
+    }
+    /* (bug: a registration beyond the table's size was only logged, and that lock was silently no region) */
+    static const char msg[] = "titania: tt_mutex_region: table full\n";
+    if (write(2, msg, sizeof msg - 1) < 0) { /* dropped */ }
+    abort();
 }
 bool tt_mutex_region_named(const pthread_mutex_t *m)
 {
+    region_scans++;
     for (const pthread_mutex_t *r : named_regions) { if (r == m) return true; if (!r) break; }
     return false;
 }
 void tt_suspend_init(void)
 {
     nostop_init();
+    uint64_t f = 0;
+    for (const pthread_mutex_t *r : named_regions) if (r) f |= (uint64_t)1 << tt_region_bit(r);
+    region_filter_ready = true;
+    tt_region_filter = f;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = suspend_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
@@ -1246,7 +1262,48 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     return suspend_thread(t, false);
 }
-/* locked: the caller holds suspend_lock (process shutdown: never the calling thread) */
+/* The three steps of a suspension, under suspend_lock. begin: one more on the count; true if the thread has
+ * to be stopped for it (gen: the request it has to acknowledge). */
+static bool suspend_begin(tt_thread *t, uint32_t *gen)
+{
+    if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
+    if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
+    return true;
+}
+/* signal: the stop signal for another thread; false if it is gone */
+static bool suspend_signal(tt_thread *t)
+{
+    while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
+    return syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0;
+}
+/* wait: until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after
+ * 30 us (after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread
+ * inside one of Titania's no-suspend regions stops when it leaves it; if it stays for 250 ms after it saw the
+ * request (blocking I/O under a lock) the suspender goes on: it runs none of the program's code until it stops
+ * itself. start: when it was signalled; seen: 0, or since when to count those 250 ms (process shutdown). */
+static void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen)
+{
+    bool forced = false;
+    for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
+        uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
+        uint64_t now = tt_monotonic_100ns();
+        if (st == 3) {
+            struct timespec nap = { 0, now - start > 2500000 ? 1000000 : 30000 };
+            nanosleep(&nap, NULL);
+            uint32_t busy = 3;
+            __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (now - start > 50000000 && !forced) { forced = true; stop_signal(t->tid, true); }   /* 5 s inside libc: stuck there */
+            else if (!forced) syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND);
+            continue;
+        }
+        if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
+        struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
+        futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
+    }
+}
+/* locked: the caller holds suspend_lock (never for the calling thread) */
 static DWORD suspend_thread(tt_thread *t, bool locked)
 {
     if (!locked) {
@@ -1257,41 +1314,46 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
     }
     DWORD prev = (DWORD)t->susp_count + (t->suspended ? 1 : 0);
     if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); tt_set_last_error(156 /* ERROR_SIGNAL_REFUSED */); return (DWORD)-1; }   /* MAXIMUM_SUSPEND_COUNT */
-    bool stop = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0 && !t->suspended;
-    if (stop) {
-        if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
-        uint32_t gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
-        futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
+    uint32_t gen;
+    if (suspend_begin(t, &gen)) {
         if (t == tt_current()) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
-        while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
-        if (syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0) {
-            /* Until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after
-             * 30 us (after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread inside one of Titania's
-             * no-suspend regions stops when it leaves it; if it stays for 250 ms after it saw the request
-             * (blocking I/O under a lock) the suspender goes on: it runs none of the program's code until it
-             * stops itself. */
-            uint64_t start = tt_monotonic_100ns(), seen = 0;
-            bool forced = false;
-            for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
-                uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
-                uint64_t now = tt_monotonic_100ns();
-                if (st == 3) {
-                    struct timespec nap = { 0, now - start > 2500000 ? 1000000 : 30000 };
-                    nanosleep(&nap, NULL);
-                    uint32_t busy = 3;
-                    __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-                    if (now - start > 50000000 && !forced) { forced = true; stop_signal(t->tid, true); }   /* 5 s inside libc: stuck there */
-                    else if (!forced) syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND);
-                    continue;
-                }
-                if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
-                struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
-                futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
-            }
-        }
+        if (suspend_signal(t)) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
     }
     if (!locked) pthread_mutex_unlock(&suspend_lock);
     return prev;
+}
+/* The test hook (TITANIA_TEST_HOOKS=1) for the no-suspend regions; -1: hooks off or unknown op.
+ * op 0: the calling thread stays inside a region for arg ms (what blocking I/O under a lock would do); 0.
+ * op 1: locks and unlocks a recursive mutex that is no region arg times; the number of lookups in the table of
+ *       named regions that took (0: the filter in tt_mutex_is_region kept them all away). */
+static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    if (op == 0) {
+        tt_nosuspend_enter();
+        struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 };
+        while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+        tt_nosuspend_leave();
+        return 0;
+    }
+    if (op == 1) {
+        static pthread_mutex_t pool[64];
+        static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_t *m = NULL;
+        for (auto &c : pool) if (!(tt_region_filter >> tt_region_bit(&c) & 1)) { m = &c; break; }
+        if (!m) return -1;
+        pthread_mutex_lock(&pool_lock);
+        if ((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP) {
+            pthread_mutexattr_t at; pthread_mutexattr_init(&at); pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+            pthread_mutex_init(m, &at); pthread_mutexattr_destroy(&at);
+        }
+        pthread_mutex_unlock(&pool_lock);
+        unsigned before = region_scans;
+        for (DWORD k = 0; k < arg; k++) { pthread_mutex_lock(m); pthread_mutex_lock(m); pthread_mutex_unlock(m); pthread_mutex_unlock(m); }
+        return (LONG)(region_scans - before);
+    }
+    return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 {
@@ -1743,8 +1805,22 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         tt_thread *self = tt_current();
         pthread_mutex_lock(&suspend_lock);
         pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next)
-            if (t != self && !t->finished && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) suspend_thread(t, true);
+        /* All of them are signalled first and waited for afterwards. (Bug: they were stopped one after the other,
+         * so every thread that sat in a no-suspend region cost its own 250 ms: twenty of them, and the 5 s
+         * watchdog ended the process before any DLL saw DLL_PROCESS_DETACH.) */
+        size_t n = 0, i = 0;
+        for (tt_thread *t = tt_threads; t; t = t->next) n++;
+        struct pending_stop { tt_thread *t; uint32_t gen; } *stops = (pending_stop *)malloc((n + 1) * sizeof *stops);
+        uint64_t signalled = tt_monotonic_100ns();
+        n = 0;
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t == self || t->finished || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
+            if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
+            uint32_t gen;
+            if (stops && suspend_begin(t, &gen) && suspend_signal(t)) { stops[n].t = t; stops[n++].gen = gen; }
+        }
+        for (i = 0; i < n; i++) suspend_wait(stops[i].t, stops[i].gen, signalled, signalled);
+        free(stops);
         /* the stopped threads are terminated as far as the program can tell: their handles are
          * signalled with the exit code, their mutexes abandoned (DXVK's and VKD3D-Proton's detach
          * code joins threads; on Windows those waits return at once) */
@@ -2138,7 +2214,7 @@ int main(int argc, char **argv)
 }
 
 TT_EXPORTS("kernel32", process,
-    TT_X(CreateThread), TT_X(ResumeThread), TT_X(SuspendThread), TT_X(GetThreadPriorityBoost), TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread),
+    TT_X(CreateThread), TT_X(ResumeThread), TT_X(SuspendThread), TT_X(TitaniaRegionTest), TT_X(GetThreadPriorityBoost), TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread),
     TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId), TT_X(GetCurrentThread), TT_X(GetCurrentProcess),
     TT_X(NtCurrentTeb), TT_X(GetProcessId), TT_X(SetProcessAffinityMask), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask),

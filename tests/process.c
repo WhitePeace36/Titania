@@ -17,6 +17,17 @@ static DWORD WINAPI late_worker(void *p) { (void)p; Sleep(300); out("[worker don
 static HANDLE main_handle;
 static DWORD WINAPI main_killer(void *p) { (void)p; Sleep(50); if (!TerminateThread(main_handle, 3)) return 97; Sleep(200); out("[killer done]"); return 43; }
 
+/* the test hook for no-suspend regions (TITANIA_TEST_HOOKS=1): op 0 keeps the caller inside one for arg ms */
+static LONG (WINAPI *p_region)(int op, DWORD arg);
+static volatile LONG rg_count, rg_stop, rg_started;
+static DWORD WINAPI rg_holder(void *p)
+{
+    InterlockedIncrement(&rg_started);
+    p_region(0, (DWORD)(ULONG_PTR)p);
+    while (!rg_stop) { InterlockedIncrement(&rg_count); Sleep(1); }
+    return 0;
+}
+
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
@@ -56,6 +67,16 @@ static int child(int argc, wchar_t **argv)
         if (!m) return 98;
         ((void (*)(void))GetProcAddress(m, "start_worker"))();
         ExitProcess(10);
+    }
+    if (!wcscmp(mode, L"exitregions")) {   /* ExitProcess with 24 threads that sit inside no-suspend regions */
+        p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+        if (!p_region || p_region(0, 0) != 0) return 97;
+        SetEnvironmentVariableA("TT_UNLOAD_REPORT", "1");
+        if (!LoadLibraryA("unload_dll.dll")) return 98;
+        for (int i = 0; i < 24; i++) CreateThread(NULL, 0, rg_holder, (void *)(ULONG_PTR)60000, 0, NULL);
+        for (int k = 0; k < 500 && rg_started < 24; k++) Sleep(10);
+        Sleep(300);
+        ExitProcess(12);
     }
     if (!wcscmp(mode, L"detachhang")) {   /* a detach that never returns, with stderr a full pipe */
         SetEnvironmentVariableA("TT_UNLOAD_REPORT", "1");
@@ -556,6 +577,50 @@ static DWORD WINAPI sl_watchdog(void *p)
 }
 static void WINAPI sl_pool_work(void *p, BOOLEAN fired) { (void)p; (void)fired; }
 static DWORD WINAPI sl_pool_item(void *p) { SetEvent((HANDLE)p); return 0; }
+/* A thread that stays inside one of Titania's no-suspend regions (blocking I/O under a lock): the suspender
+ * gives up waiting after 250 ms, and the thread stops itself when it comes out, before any program code. */
+static void test_regions(void)
+{
+    p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    CHECK(p_region(2, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
+    /* bug: every lock and unlock of a recursive mutex that is no region scanned the table of named regions */
+    CHECK(p_region(1, 0) == 0);
+    CHECK(p_region(1, 10000) == 0);
+
+    rg_count = rg_stop = rg_started = 0;
+    HANDLE h = CreateThread(NULL, 0, rg_holder, (void *)(ULONG_PTR)2500, 0, NULL);
+    for (int k = 0; k < 1000 && !rg_started; k++) Sleep(10);
+    CHECK(rg_started == 1);
+    Sleep(300);   /* inside the region by now, for another 2.2 s */
+    DWORD t0 = GetTickCount();
+    CHECK(SuspendThread(h) == 0);
+    DWORD took = GetTickCount() - t0;
+    CHECK(took >= 200 && took < 1500);   /* 250 ms: not at once (it is not stopped), not when it comes out */
+    if (took < 200 || took >= 1500) printf("SuspendThread of a thread in a region took %lu ms\n", took);
+    CHECK(SuspendThread(h) == 1 && ResumeThread(h) == 2);   /* counted, no second wait needed for the count */
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(h, &c));   /* what it was doing when the request arrived */
+    CHECK(WaitForSingleObject(h, 3000) == WAIT_TIMEOUT);   /* the region is over */
+    CHECK(rg_count == 0);             /* it stopped itself on the way out: none of the program's code ran */
+    CHECK(ResumeThread(h) == 1);
+    for (int k = 0; k < 500 && !rg_count; k++) Sleep(10);
+    CHECK(rg_count > 0);
+    rg_stop = 1;
+    CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0);
+    CloseHandle(h);
+
+    /* bug: ExitProcess stopped the other threads one after the other, 250 ms for each one inside a region: with
+     * 24 of them the 5 s watchdog ended the process before DLL_PROCESS_DETACH */
+    {
+        char o[2048]; DWORD code = 0, t1 = GetTickCount();
+        CHECK(run_child(L"exitregions", o, sizeof o, &code) && code == 12);
+        took = GetTickCount() - t1;
+        CHECK(strstr(o, "[dll detach exit]") != NULL);
+        CHECK(took < 3500);
+        if (code != 12 || took >= 3500 || !strstr(o, "[dll detach exit]")) printf("exitregions child (%lu ms, code %lu) said: %s\n", took, code, o);
+    }
+}
 static void test_suspend_in_locks(void)
 {
     LONG step = 0;
@@ -1269,6 +1334,7 @@ int wmain(int argc, wchar_t **argv)
     test_terminate_thread_creator();
     test_thread_memory();
     test_suspend_in_locks();
+    test_regions();
     test_robust_shared();
     test_jobs();
 

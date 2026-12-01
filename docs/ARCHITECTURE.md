@@ -82,7 +82,8 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
     its arena locks (mmap, munmap, mremap, brk, madvise, mprotect). The heap pays nothing for this.
   - A thread that stays in a region for more than 250 ms after it has seen the request (blocking I/O under
     a lock) is left to stop itself when it comes out: it runs none of the program's code until then.
-    `GetThreadContext`/`SetThreadContext` wait for the real stop.
+    `GetThreadContext`/`SetThreadContext` wait for the real stop. `ExitProcess` signals all threads
+    first and waits afterwards, so those 250 ms are spent once, not once per thread.
   `TerminateThread` on a thread that has not reached its start routine does not stop it at all
   (`START_KILLED`): to the program it has ended when the call returns, but the thread itself runs on
   to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish

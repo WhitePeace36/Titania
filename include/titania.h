@@ -621,9 +621,14 @@ int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *a
 void tt_cond_wake(pthread_cond_t *c, bool all);
 bool tt_mutex_region_named(const pthread_mutex_t *m);              /* a recursive mutex given to tt_mutex_region */
 void tt_mutex_region(pthread_mutex_t *m);                          /* make a recursive mutex a region (before threads use it) */
+/* (A recursive mutex is looked up in the table only if its bit in this filter is set: each lock and unlock of
+ * any recursive mutex, the window and media paths, used to make an out-of-line call that scanned the table.) */
+extern uint64_t tt_region_filter;
+static inline unsigned tt_region_bit(const pthread_mutex_t *m) { return (unsigned)(((uintptr_t)m >> 5) ^ ((uintptr_t)m >> 11)) & 63; }
 static inline bool tt_mutex_is_region(const pthread_mutex_t *m)
 {
-    return __builtin_expect((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP, 1) || tt_mutex_region_named(m);
+    if (__builtin_expect((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP, 1)) return true;
+    return (tt_region_filter >> tt_region_bit(m) & 1) && tt_mutex_region_named(m);
 }
 /* (EOWNERDEAD, from a robust mutex whose owner died, means the lock is held: the region stays entered. Bug:
  * it was taken for "busy" and the mutex locked a second time, which waits for good: every later use of a

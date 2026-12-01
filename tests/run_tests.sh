@@ -208,7 +208,7 @@ run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env T
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
-run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 ../titania process.exe
+run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania process.exe
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
 run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
