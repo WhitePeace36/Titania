@@ -7,6 +7,28 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-01: SetCursorPos with the pointer warp
+
+Same VM (14 vCPUs, load 11-25 from other agents), private `kwin_wayland --virtual` per run, a
+fullscreen popup with 8 child windows (`rv.exe perf` of the topic-56 review), x86-64 before/after
+alternated, 3 runs each, ranges.
+
+| SetCursorPos | before the review fixes | after | i386 after |
+|---|---|---|---|
+| same place (early return, the cost of every call before the warp) | 30-41 ns | 31-46 ns | 35-51 ns |
+| moved, cursor visible (warp + sync + flush + WM_MOUSEMOVE) | 35-44 us | 19-29 us | 20-21 us |
+| moved, pointer locked (mouse-look recentring: lock hint + WM_MOUSEMOVE) | 25-27 us | 9-16 us | 12 us |
+| WindowFromPoint (for reference) | 15 us | 15-17 us | 16 us |
+
+- A moving SetCursorPos looked its window up with `window_from_point`: two scans and sorts of the
+  16384-slot window table. The locked pointer's window, the capture's and the window the pointer
+  is on are now tried first; the full lookup only runs when the cursor is in none of them.
+- What is left is mostly `post_mouse` -> `deepest_child`, one more table scan for the WM_MOUSEMOVE
+  target (the same scan every pointer motion pays, ~10 us). An O(1) child lookup is user32 work
+  (round 2); with it a locked recentre would be a few us (the Wayland requests and the flush).
+- Once per frame this is noise; a game that recentres in every WM_MOUSEMOVE pays it per mouse report
+  (1000 Hz: ~1% of its message thread, was ~2.6%).
+
 ## 2026-11-30 (later): the tick count and interrupt time on CLOCK_BOOTTIME
 
 GetTickCount(64), timeGetTime and QueryInterruptTimePrecise moved from CLOCK_MONOTONIC to

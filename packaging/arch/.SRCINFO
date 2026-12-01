@@ -13,7 +13,7 @@ pkgbase = titania-git
 	makedepends = ninja
 	makedepends = glslang
 	makedepends = mingw-w64-gcc
-	makedepends = wayland-protocols
+	makedepends = wayland-protocols>=1.45
 	makedepends = pipewire
 	makedepends = ffmpeg
 	makedepends = lib32-pipewire

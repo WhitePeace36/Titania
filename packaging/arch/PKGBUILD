@@ -22,7 +22,7 @@ depends=(
   lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpulse lib32-openssl lib32-libxml2
   lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-zlib lib32-libjpeg-turbo lib32-vulkan-icd-loader
 )
-makedepends=(git meson ninja glslang mingw-w64-gcc wayland-protocols pipewire ffmpeg lib32-pipewire)
+makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' pipewire ffmpeg lib32-pipewire)
 optdepends=(
   'pipewire: native PipeWire audio (else PulseAudio)'
   'ffmpeg: Media Foundation video and audio decoding (64-bit programs)'
