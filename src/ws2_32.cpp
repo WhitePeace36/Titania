@@ -2848,6 +2848,10 @@ static void *gai_lookup(void *p)   /* native thread: no TEB */
 {
     gai_req *q = (gai_req *)p;
     ws_addrinfoexw *res = nullptr;
+    /* the test hook (TITANIA_TEST_HOOKS=1): "slow.titania.invalid" takes 3 s to look up, so a
+     * timeout can be seen firing */
+    static const char16_t slow[] = u"slow.titania.invalid";
+    if (q->has_name && q->name == slow) { const char *e = getenv("TITANIA_TEST_HOOKS"); if (e && *e == '1') usleep(3000000); }
     int r = gai_ex(q->has_name ? (const WCHAR *)q->name.c_str() : nullptr, q->has_service ? (const WCHAR *)q->service.c_str() : nullptr,
                    q->has_hints ? &q->hints : nullptr, &res);
     pthread_mutex_lock(&q->m);

@@ -964,6 +964,20 @@ static void addrinfo_ex(void)
         if (ok != NQ) printf("%d of %d overlapped lookups with a 5 s timeout succeeded, %d timed out\n", ok, NQ, timedout);
         CHECK(started == NQ && ok == NQ && timedout == 0);
     }
+    /* a timeout that is reached: WSAETIMEDOUT about the timeout after the call, not at once and not
+     * never (TITANIA_TEST_HOOKS=1 makes "slow.titania.invalid" take 3 s) */
+    if (GetEnvironmentVariableA("TITANIA_TEST_HOOKS", NULL, 0)) {
+        struct timeval st = { 0, 300000 };   /* 300 ms */
+        ResetEvent(wov.hEvent); wr = NULL;
+        LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+        CHECK(GetAddrInfoExW(L"slow.titania.invalid", NULL, NS_ALL, NULL, NULL, &wr, &st, &wov, NULL, NULL) == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(wov.hEvent, 2500) == WAIT_OBJECT_0);
+        QueryPerformanceCounter(&b);
+        LONGLONG ms = (b.QuadPart - a.QuadPart) * 1000 / f.QuadPart;
+        int e = GetAddrInfoExOverlappedResult(&wov);
+        if (e != WSAETIMEDOUT || ms < 250 || ms > 2000) printf("timeout of 300 ms: error %d after %lld ms\n", e, ms);
+        CHECK(e == WSAETIMEDOUT && !wr && ms >= 250 && ms < 2000);
+    }
     /* cancelled right away: WSA_E_CANCELLED and no result, or the result if the lookup won */
     ResetEvent(wov.hEvent); wr = NULL;
     CHECK(GetAddrInfoExW(L"localhost", NULL, NS_ALL, NULL, NULL, &wr, NULL, &wov, NULL, &cancel) == WSA_IO_PENDING);
