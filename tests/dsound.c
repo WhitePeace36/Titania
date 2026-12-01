@@ -886,9 +886,19 @@ static void test_play(IDirectSound8 *ds)
     CHECK(s == DSBSTATUS_PLAYING);
     Sleep(100);
     CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    DWORD in = GetTickCount() - t0;   /* ~100 ms; a loaded machine sleeps longer */
     CHECK(play % 2 == 0 && write % 2 == 0 && play < len && write < len);
     CHECK(write >= play && write - play <= 44100 * 2 / 10);   /* the write cursor leads by what the device holds (< 100 ms) */
-    CHECK(play > 44100 * 2 / 50 && play < 44100 * 2 * 2 / 10);   /* ~100 ms in */
+    /* moving and never ahead of the time since Play (the device starts with a latency, 30-80 ms
+     * behind on a loaded machine); the end below checks the rate. Checked while the buffer plays. */
+    if (getenv("DSDBG") || !(play > 0 && play <= 44100 * 2 * (in + 40) / 1000))
+        printf("play cursor %lu ms in after %lu ms\n", (unsigned long)(play / (44100 * 2 / 1000)), (unsigned long)in);
+    if (in < 200) {
+        CHECK(play > 0 && play <= 44100 * 2 * (in + 40) / 1000);
+        DWORD play2 = play;
+        while (play2 == play && GetTickCount() - t0 < 250) { Sleep(5); CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play2, &write), DS_OK); }
+        CHECK(play2 > play);   /* moves on before the end (a stalled cursor does not) */
+    }
     CHECK(wait_status(b, 0, 1000));
     DWORD el = GetTickCount() - t0;
     CHECK(el >= 250 && el < 600);

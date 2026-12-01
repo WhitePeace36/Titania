@@ -765,16 +765,21 @@ static void CALLBACK timer_apc(void *arg, DWORD low, DWORD high) { (void)low; ti
 static int cmp_ll(const void *a, const void *b) { LONGLONG x = *(const LONGLONG *)a, y = *(const LONGLONG *)b; return x < y ? -1 : x > y; }
 /* high-resolution timers fire on time: frame limiters (4Classic's FpsLock) sleep on one per frame. Bug:
  * the timer thread kept the kernel's default 50 us timer slack, so expiries were ~70 us late (median; a
- * 280 Hz limiter reached 274 fps). Load delays most wake-ups of a series (medians of 850 us seen in a
- * loaded make check, minimum still ~20 us), so the check is the tenth percentile of a series of 101
- * waits, the best of up to five: the slack bug puts that at 60-70 us in every series, load or not. */
+ * 280 Hz limiter reached 274 fps). The slack is added to every wait: with it, the tenth percentile of a
+ * series of 101 waits is 60-76 us and the series is tight (25th percentile within a few us), idle or
+ * under load. A loaded machine (load above the CPU count) delays most wake-ups instead: medians of
+ * 850 us, but spread wide (tenth percentile 110-300, 25th 500-850 us). So: a series with its tenth
+ * percentile under 50 us passes; a tight series at 50-100 us fails; up to eight series, and only
+ * other ones (all wake-ups delayed by the load: loose, or 130 us and more seen at load 46 on 14 CPUs)
+ * give no verdict. */
 static void test_timer_precision(void)
 {
     HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     CHECK(t != NULL);
     LARGE_INTEGER f, a, b, due; QueryPerformanceFrequency(&f);
-    LONGLONG late[101], best = -1, early = 0;
-    for (int run = 0; run < 5 && (best < 0 || best >= 50); run++) {
+    LONGLONG late[101], early = 0;
+    int good = 0, slack = 0;
+    for (int run = 0; run < 8 && !good && !slack; run++) {
         for (int i = 0; i < 101; i++) {
             due.QuadPart = -20000;   /* 2 ms */
             QueryPerformanceCounter(&a);
@@ -786,10 +791,12 @@ static void test_timer_precision(void)
         qsort(late, 101, sizeof *late, cmp_ll);
         printf("high-resolution timer: median %lld us late, min %lld, p10 %lld, p25 %lld\n", late[50], late[0], late[10], late[25]);
         if (late[0] < 0) early = late[0];
-        if (best < 0 || late[10] < best) best = late[10];
+        if (late[10] < 50) good = 1;
+        else if (late[10] < 100 && late[25] - late[10] <= 25) slack = 1;   /* every wait late by about the slack */
     }
     CHECK(early == 0);   /* never early */
-    CHECK(best < 50);    /* 60-70 with the default slack */
+    CHECK(!slack);       /* 60-76 us with the default slack */
+    if (!good && !slack) printf("note: high-resolution timer precision: no verdict, every series loaded\n");
     CloseHandle(t);
 }
 

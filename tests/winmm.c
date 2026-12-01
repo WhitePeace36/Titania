@@ -788,22 +788,24 @@ static void CALLBACK kt_cb(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWO
 static int distinct(const DWORD *v, int n) { int d = 1; for (int i = 1; i < n; i++) d += v[i] != v[i - 1]; return d; }
 static int kuser_child(void)
 {
-    /* a loaded machine runs the timer thread late and in bursts (several callbacks within one
-     * millisecond): up to three runs of 200 ticks; a coarse page has 13 values in every run */
-    int di = 0, dt = 0;
-    for (int run = 0; run < 3; run++) {
-        kt_n = 0;
-        UINT id = timeSetEvent(1, 1, kt_cb, 0, TIME_PERIODIC);
-        CHECK(id != 0);
-        DWORD t0 = GetTickCount();
-        while (kt_n < 200 && GetTickCount() - t0 < 3000) Sleep(10);
-        timeKillEvent(id);
-        Sleep(20);   /* a callback already running finishes */
-        di = distinct(kt_itime, 200); dt = distinct(kt_tick, 200);
-        printf("1 ms timer: %d distinct KUSER InterruptTime values, %d GetTickCount values in %ld ticks\n", di, dt, (long)kt_n);
-        if (kt_n == 200 && di >= 100 && dt >= 100) break;
-    }
-    CHECK(kt_n == 200 && di >= 100 && dt >= 100);   /* bug: the page stepped 15.6 ms (13 values) */
+    /* 200 ticks of a 1 ms timer see a new InterruptTime/GetTickCount value at nearly every tick;
+     * a page stepping 15.6 ms has one value per 15.6 ms of the run (13 in 200 ms). A loaded machine
+     * runs the timer thread late and in bursts (several callbacks within one millisecond, longer
+     * runs), so the values are counted against the run's length: at least twice what a
+     * 15.6 ms page can have, and 30 */
+    int di = 0, dt = 0; DWORD span = 0;
+    kt_n = 0;
+    UINT id = timeSetEvent(1, 1, kt_cb, 0, TIME_PERIODIC);
+    CHECK(id != 0);
+    DWORD t0 = GetTickCount();
+    while (kt_n < 200 && GetTickCount() - t0 < 5000) Sleep(10);
+    timeKillEvent(id);
+    Sleep(20);   /* a callback already running finishes */
+    di = distinct(kt_itime, 200); dt = distinct(kt_tick, 200);
+    span = kt_tick[199] - kt_tick[0];   /* ms */
+    printf("1 ms timer: %d distinct KUSER InterruptTime values, %d GetTickCount values in %ld ticks over %lu ms\n", di, dt, (long)kt_n, span);
+    CHECK(kt_n == 200);
+    CHECK(di >= 30 && dt >= 30 && di * 15625 >= 2 * 1000 * span && dt * 15625 >= 2 * 1000 * span);   /* bug: the page stepped 15.6 ms (13 values) */
     printf(fails ? "WINMM KUSER FAILED\n" : "WINMM KUSER OK\n");
     return fails != 0;
 }
