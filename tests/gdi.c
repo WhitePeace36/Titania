@@ -725,6 +725,27 @@ static int CALLBACK grad_rec_cb(HDC h, HANDLETABLE *t, const ENHMETARECORD *r, i
     if (r->iType == EMR_GRADIENTFILL) { const EMRGRADIENTFILL *g = (const EMRGRADIENTFILL *)r; *(RECTL *)l = g->rclBounds; ((RECTL *)l)[1].left = (LONG)g->nVer; ((RECTL *)l)[1].top = (LONG)g->nTri; }
     return 1;
 }
+/* review 87 R1: a window too big for a surface gets a 1x1 fallback surface; filling it with the window's size
+ * wrote far past the 1x1 bitmap (segfault in GetDC on x64) */
+static LRESULT CALLBACK bigproc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_GETMINMAXINFO) { MINMAXINFO *mi = (MINMAXINFO *)l; mi->ptMaxTrackSize.x = mi->ptMaxSize.x = 32767; mi->ptMaxTrackSize.y = mi->ptMaxSize.y = 32767; return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_huge_window_surface(void)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = bigproc; wc.lpszClassName = L"TitaniaGdiBig";
+    RegisterClassW(&wc);
+    HWND big = CreateWindowExW(0, L"TitaniaGdiBig", L"big", WS_POPUP, 0, 0, 30000, 20000, NULL, NULL, NULL, NULL);
+    CHECK(big != NULL);
+    RECT r; GetClientRect(big, &r);
+    CHECK(r.right >= 30000 && r.bottom >= 20000);   /* really that big, else the test proves nothing */
+    HDC dc = GetDC(big);
+    CHECK(dc != NULL);
+    CHECK(PatBlt(dc, 0, 0, 100, 100, BLACKNESS));
+    ReleaseDC(big, dc);
+    DestroyWindow(big);
+}
 static void test_robust_r2(void)
 {
     HDC dc; HBITMAP bm;
@@ -1243,6 +1264,7 @@ int main(void)
     test_gdi_odds();
     test_huge_shapes();
     test_robust_r2();
+    test_huge_window_surface();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

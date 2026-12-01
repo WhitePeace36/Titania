@@ -2083,7 +2083,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     if (!b) b = new_bitmap(1, 1, 32);   /* a window too big for a surface: drawing is clipped away */
     b->window_surface = true; b->stock = true;
     uint32_t *px = (uint32_t *)b->top;
-    for (long i = 0; i < (long)cw * ch; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted */
+    for (long i = 0; i < (long)b->w * b->h; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1) */
     surfaces.push_back({ top->hwnd, b, {}, false, 0 });
     return b;
 }
