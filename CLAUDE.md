@@ -75,7 +75,8 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
   `tests/run_tests.sh`.
 - Wine parity: `gen/wine_gap.py WINE/dlls --summary` lists the Wine exports the builtins do not
   resolve (it asks `build/titania --resolve`); `gen/import_census.py DIRS` counts which imports
-  real PE files use, to rank what to implement next. Write tests against the real SDK headers (they catch vtable/GUID
+  real PE files use, to rank what to implement next; `gen/import_gaps.py LABEL=DIR ...` does the whole
+  census (missing and stubbed imports per program and bitness, docs/IMPORT_GAPS.md). Write tests against the real SDK headers (they catch vtable/GUID
   mistakes); check HRESULT values against the SDK headers.
 - Full run on a machine with a GPU:
   `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
