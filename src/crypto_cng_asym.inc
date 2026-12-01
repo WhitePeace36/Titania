@@ -621,6 +621,71 @@ NTSTATUS_ import_ecc(cng_alg *a, cng_akey *k, const WCHAR *type, const BYTE *in,
     k->generic = !a->d->curve;
     return ST_OK;
 }
+/* BCRYPT_ECCFULLKEY_BLOB: explicit prime-curve parameters, then the key (big-endian):
+ * P, A, B, Gx, Gy [cbFieldLength], order [cbSubgroupOrder], cofactor, seed, Qx, Qy [cbFieldLength], d [cbSubgroupOrder] */
+struct eccfull_hdr { ULONG magic, version, curve_type, gen_alg, cbfield, cborder, cbcofactor, cbseed; };
+constexpr ULONG ECC_PRIME_SHORT_WEIERSTRASS = 1, ECC_FULLKEY_V1 = 1;
+NTSTATUS_ import_ecc_full(cng_alg *a, cng_akey *k, bool priv_type, const BYTE *in, ULONG cbin, bool validate)
+{
+    eccfull_hdr h;
+    if (!in || cbin < sizeof h) return ST_INVALID_PARAMETER;
+    memcpy(&h, in, sizeof h);
+    int kind = a->d->asym;
+    ULONG pub_magic = kind == AK_ECDH ? ECDH_PUB_GENERIC : ECDSA_PUB_GENERIC, priv_magic = kind == AK_ECDH ? ECDH_PRIV_GENERIC : ECDSA_PRIV_GENERIC;
+    /* a private blob imports as a public one too, as with ECCPUBLICBLOB */
+    if (h.magic != priv_magic && (h.magic != pub_magic || priv_type)) return ST_INVALID_PARAMETER;
+    bool priv = priv_type;
+    if (h.version != ECC_FULLKEY_V1) return ST_INVALID_PARAMETER;
+    if (h.curve_type != ECC_PRIME_SHORT_WEIERSTRASS) return ST_NOT_SUPPORTED;   /* twisted Edwards / Montgomery: not in OpenSSL's EC */
+    /* sizes are bounded before any arithmetic (bug class: a huge cbFieldLength wrapping the size sum on i386) */
+    if (!h.cbfield || h.cbfield > 128 || !h.cborder || h.cborder > h.cbfield + 1 || !h.cbcofactor || h.cbcofactor > h.cbfield || h.cbseed > 1024)
+        return ST_INVALID_PARAMETER;
+    uint64_t need = sizeof h + 7ull * h.cbfield + h.cborder + h.cbcofactor + h.cbseed;
+    uint64_t need_priv = need + h.cborder;
+    if (h.magic == priv_magic ? cbin != need_priv : cbin != need) return ST_INVALID_PARAMETER;
+    const BYTE *P = in + sizeof h, *A = P + h.cbfield, *B = A + h.cbfield, *G = B + h.cbfield, *N = G + 2 * h.cbfield, *H = N + h.cborder,
+               *S = H + h.cbcofactor, *Q = S + h.cbseed, *D = Q + 2 * h.cbfield;
+    bn_guard bp, ba, bb, bn, bh, bd;
+    bp.b = BN_bin2bn(P, (int)h.cbfield, NULL); ba.b = BN_bin2bn(A, (int)h.cbfield, NULL); bb.b = BN_bin2bn(B, (int)h.cbfield, NULL);
+    bn.b = BN_bin2bn(N, (int)h.cborder, NULL); bh.b = BN_bin2bn(H, (int)h.cbcofactor, NULL);
+    if (priv) bd.b = BN_bin2bn(D, (int)h.cborder, NULL);
+    if (!bp.b || !ba.b || !bb.b || !bn.b || !bh.b || (priv && !bd.b)) return ST_NO_MEMORY;
+    if (BN_is_zero(bn.b) || BN_is_zero(bh.b) || !BN_is_odd(bp.b) || BN_num_bits(bp.b) < 64 || BN_cmp(ba.b, bp.b) >= 0 || BN_cmp(bb.b, bp.b) >= 0) return ST_INVALID_PARAMETER;
+    if (priv && (BN_is_zero(bd.b) || BN_cmp(bd.b, bn.b) >= 0)) return ST_INVALID_PARAMETER;
+    std::vector<unsigned char> gen(1 + 2 * h.cbfield), pub(1 + 2 * h.cbfield);
+    gen[0] = pub[0] = 4;
+    memcpy(&gen[1], G, 2 * h.cbfield); memcpy(&pub[1], Q, 2 * h.cbfield);
+    OSSL_PARAM_BLD *b = OSSL_PARAM_BLD_new();
+    if (!b) return ST_NO_MEMORY;
+    OSSL_PARAM_BLD_push_utf8_string(b, OSSL_PKEY_PARAM_EC_FIELD_TYPE, SN_X9_62_prime_field, 0);
+    OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_EC_P, bp.b); OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_EC_A, ba.b); OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_EC_B, bb.b);
+    OSSL_PARAM_BLD_push_octet_string(b, OSSL_PKEY_PARAM_EC_GENERATOR, gen.data(), gen.size());
+    OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_EC_ORDER, bn.b); OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_EC_COFACTOR, bh.b);
+    if (h.cbseed) OSSL_PARAM_BLD_push_octet_string(b, OSSL_PKEY_PARAM_EC_SEED, S, h.cbseed);
+    OSSL_PARAM_BLD_push_octet_string(b, OSSL_PKEY_PARAM_PUB_KEY, pub.data(), pub.size());
+    if (priv) OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_PRIV_KEY, bd.b);
+    EVP_PKEY *pk = pkey_fromdata("EC", priv ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, build(b));
+    /* the point must be on the curve; a private key's point must be d*G (unless validation is off) */
+    if (pk && (priv ? validate && !pkey_check(pk, true) : !pkey_check(pk, false))) { EVP_PKEY_free(pk); pk = nullptr; }
+    ERR_clear_error();
+    if (!pk) {
+        /* OpenSSL 4 takes explicit parameters only when they name a known curve: valid parameters of
+         * another curve are STATUS_NOT_SUPPORTED here (Windows takes them), invalid ones INVALID_PARAMETER */
+        EC_GROUP *g = EC_GROUP_new_curve_GFp(bp.b, ba.b, bb.b, NULL);
+        EC_POINT *pg = g ? EC_POINT_new(g) : nullptr, *pq = g ? EC_POINT_new(g) : nullptr;
+        bool valid = pg && pq && EC_POINT_oct2point(g, pg, gen.data(), gen.size(), NULL) && EC_POINT_oct2point(g, pq, pub.data(), pub.size(), NULL) &&
+                     EC_POINT_is_on_curve(g, pg, NULL) == 1 && EC_POINT_is_on_curve(g, pq, NULL) == 1 &&
+                     EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1 && EC_GROUP_check_named_curve(g, 0, NULL) <= 0;   /* a named curve failed on its key */
+        EC_POINT_free(pg); EC_POINT_free(pq); EC_GROUP_free(g);
+        ERR_clear_error();
+        return valid ? ST_NOT_SUPPORTED : ST_INVALID_PARAMETER;
+    }
+    int curve = curve_from_pkey(pk);   /* explicit parameters of a known curve name it */
+    if (a->d->curve && curve != curve_of_bits(a->d->curve)) { EVP_PKEY_free(pk); return ST_INVALID_PARAMETER; }
+    k->pk = pk; k->curve = curve; k->bits = curve >= 0 ? curve_bits(curve) : BN_num_bits(bp.b); k->priv = priv;
+    k->generic = !a->d->curve;
+    return ST_OK;
+}
 NTSTATUS_ import_dh(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
 {
     bool priv;
@@ -716,7 +781,9 @@ static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, cons
     switch (k->kind) {
     case AK_RSA: st = import_rsa(k.get(), type, in, cbin); break;
     case AK_ECDH: case AK_ECDSA:
-        if ((st = import_ecc(a, k.get(), type, in, cbin, validate))) break;
+        if (blob_is(type, "ECCFULLPUBLICBLOB") || blob_is(type, "ECCFULLPRIVATEBLOB")) st = import_ecc_full(a, k.get(), blob_is(type, "ECCFULLPRIVATEBLOB"), in, cbin, validate);
+        else st = import_ecc(a, k.get(), type, in, cbin, validate);
+        if (st) break;
         if (k->curve == CURVE_25519 && k->kind != AK_ECDH) st = ST_NOT_SUPPORTED;
         break;
     case AK_DH: st = import_dh(k.get(), type, in, cbin); break;
@@ -753,6 +820,44 @@ static NTSTATUS_ export_blob(std::vector<unsigned char> &v, ULONG cb, BYTE *out,
     memcpy(out, v.data(), v.size());
     return ST_OK;
 }
+/* BCRYPT_ECCFULLPUBLIC_BLOB / ECCFULLPRIVATE_BLOB of an EC key (named or explicit curve) */
+static NTSTATUS_ export_ecc_full(cng_akey *k, bool priv, std::vector<unsigned char> &v)
+{
+    OSSL_PARAM *prm = nullptr;
+    if (EVP_PKEY_todata(k->pk, EVP_PKEY_KEY_PARAMETERS, &prm) != 1) { ERR_clear_error(); return ST_INTERNAL_ERROR; }
+    EC_GROUP *g = EC_GROUP_new_from_params(prm, NULL, NULL);
+    OSSL_PARAM_free(prm);
+    if (!g) { ERR_clear_error(); return ST_INTERNAL_ERROR; }
+    bn_guard p, a, b, x, y;
+    p.b = BN_new(); a.b = BN_new(); b.b = BN_new();
+    const BIGNUM *n = EC_GROUP_get0_order(g), *h = EC_GROUP_get0_cofactor(g);
+    NTSTATUS_ st = ST_OK;
+    if (!p.b || !a.b || !b.b || !n || !h || !EC_GROUP_get_curve(g, p.b, a.b, b.b, NULL) || EC_GROUP_get_field_type(g) != NID_X9_62_prime_field) st = ST_NOT_SUPPORTED;
+    eccfull_hdr hd = { (k->kind == AK_ECDH ? (priv ? ECDH_PRIV_GENERIC : ECDH_PUB_GENERIC) : (priv ? ECDSA_PRIV_GENERIC : ECDSA_PUB_GENERIC)),
+                       ECC_FULLKEY_V1, ECC_PRIME_SHORT_WEIERSTRASS, 0, 0, 0, 0, 0 };
+    if (!st) {
+        hd.cbfield = (ULONG)BN_num_bytes(p.b); hd.cborder = (ULONG)BN_num_bytes(n);
+        hd.cbcofactor = std::max(1u, (unsigned)BN_num_bytes(h)); hd.cbseed = (ULONG)EC_GROUP_get_seed_len(g);
+        const unsigned F = hd.cbfield;
+        v.resize(sizeof hd);
+        memcpy(v.data(), &hd, sizeof hd);
+        auto put = [&](const BIGNUM *x, unsigned cb) { size_t o = v.size(); v.resize(o + cb); return BN_bn2binpad(x, v.data() + o, (int)cb) == (int)cb; };
+        std::vector<unsigned char> gen(1 + 2 * F);
+        bool ok = put(p.b, F) && put(a.b, F) && put(b.b, F) &&
+                  EC_POINT_point2oct(g, EC_GROUP_get0_generator(g), POINT_CONVERSION_UNCOMPRESSED, gen.data(), gen.size(), NULL) == gen.size();
+        if (ok) { v.insert(v.end(), gen.begin() + 1, gen.end()); ok = put(n, hd.cborder) && put(h, hd.cbcofactor); }
+        if (ok && hd.cbseed) { const unsigned char *s = EC_GROUP_get0_seed(g); v.insert(v.end(), s, s + hd.cbseed); }
+        if (ok) {
+            size_t o = v.size(); v.resize(o + 2 * F);
+            ok = bn_out(k->pk, OSSL_PKEY_PARAM_EC_PUB_X, v.data() + o, F) && bn_out(k->pk, OSSL_PKEY_PARAM_EC_PUB_Y, v.data() + o + F, F);
+        }
+        if (ok && priv) { size_t o = v.size(); v.resize(o + hd.cborder); ok = bn_out(k->pk, OSSL_PKEY_PARAM_PRIV_KEY, v.data() + o, hd.cborder); }
+        if (!ok) { OPENSSL_cleanse(v.data(), v.size()); v.clear(); st = ST_INTERNAL_ERROR; }
+    }
+    EC_GROUP_free(g);
+    ERR_clear_error();
+    return st;
+}
 static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigned char> &v)
 {
     auto put32 = [&](ULONG x) { v.insert(v.end(), (unsigned char *)&x, (unsigned char *)&x + 4); };
@@ -778,13 +883,16 @@ static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigne
         return ok ? ST_OK : ST_INVALID_PARAMETER;
     }
     case AK_ECDH: case AK_ECDSA: {
+        bool full_pub = blob_is(type, "ECCFULLPUBLICBLOB"), full_priv = blob_is(type, "ECCFULLPRIVATEBLOB");
         bool pub = blob_is(type, "ECCPUBLICBLOB") || generic_pub, priv = blob_is(type, "ECCPRIVATEBLOB") || generic_priv;
-        if (!pub && !priv) return ST_NOT_SUPPORTED;
-        if (priv && !k->priv) return ST_INVALID_PARAMETER;
+        if (!pub && !priv && !full_pub && !full_priv) return ST_NOT_SUPPORTED;
+        if ((priv || full_priv) && !k->priv) return ST_INVALID_PARAMETER;
         int curve = k->curve >= 0 ? k->curve : curve_from_pkey(k->pk);   /* read-only: no write without the key lock */
-        if (curve < 0) return ST_NOT_SUPPORTED;
-        unsigned cb = ec_bytes(curve_bits(curve));
-        put32(ecc_magic(k->kind, curve, priv, k->generic)); put32(cb);
+        if (full_pub || full_priv) return curve == CURVE_25519 ? ST_NOT_SUPPORTED : export_ecc_full(k, full_priv, v);
+        /* a key on explicit parameters of no named curve: the generic magic with the field size */
+        if (curve < 0 && !EVP_PKEY_is_a(k->pk, "EC")) return ST_NOT_SUPPORTED;
+        unsigned cb = curve >= 0 ? ec_bytes(curve_bits(curve)) : ec_bytes(k->bits);
+        put32(ecc_magic(k->kind, curve >= 0 ? curve : 3, priv, k->generic || curve < 0)); put32(cb);
         if (curve == CURVE_25519) {
             unsigned char raw[32]; size_t l = 32;
             if (!EVP_PKEY_get_raw_public_key(k->pk, raw, &l) || l != 32) return ST_INTERNAL_ERROR;
@@ -1254,7 +1362,7 @@ static ULONG sig_len(cng_akey *k)
 {
     switch (k->kind) {
     case AK_RSA: return ec_bytes(k->bits);
-    case AK_ECDSA: return 2 * ec_bytes(curve_bits(k->curve >= 0 ? k->curve : curve_from_pkey(k->pk)));
+    case AK_ECDSA: { int c = k->curve >= 0 ? k->curve : curve_from_pkey(k->pk); return 2 * ec_bytes(c >= 0 ? curve_bits(c) : k->bits); }
     case AK_DSA: return 2 * q_bytes(k->pk);
     }
     return 0;

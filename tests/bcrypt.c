@@ -683,6 +683,147 @@ static void test_ecc(void)
     BCryptDestroyKey(a);
 }
 
+/* ---- BCRYPT_ECCFULLPUBLIC_BLOB / ECCFULLPRIVATE_BLOB: explicit curve parameters (bug: both were
+ * STATUS_NOT_SUPPORTED). Layout: header, P A B Gx Gy [field], order, cofactor, seed, Qx Qy [field], d [order] */
+static const char p256_p[] = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+                  p256_a[] = "ffffffff00000001000000000000000000000000fffffffffffffffffffffffc",
+                  p256_b[] = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+                  p256_gx[] = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+                  p256_gy[] = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+                  p256_n[] = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+/* a curve no name matches: P-256 with 2G as its generator; the key d = 5, Q = 5 * 2G (computed in Python) */
+static ULONG make_full_blob(BYTE *b, ULONG magic, const char *gx, const char *gy, const char *qx, const char *qy, int d)
+{
+    BCRYPT_ECCFULLKEY_BLOB *h = (BCRYPT_ECCFULLKEY_BLOB *)b;
+    memset(h, 0, sizeof *h);
+    h->dwMagic = magic; h->dwVersion = BCRYPT_ECC_FULLKEY_BLOB_V1; h->dwCurveType = BCRYPT_ECC_PRIME_SHORT_WEIERSTRASS_CURVE;
+    h->cbFieldLength = 32; h->cbSubgroupOrder = 32; h->cbCofactor = 1; h->cbSeed = 0;
+    BYTE *p = b + sizeof *h;
+    unhex(p256_p, p); unhex(p256_a, p + 32); unhex(p256_b, p + 64); unhex(gx, p + 96); unhex(gy, p + 128); unhex(p256_n, p + 160);
+    p[192] = 1;
+    unhex(qx, p + 193); unhex(qy, p + 225);
+    ULONG n = sizeof *h + 257;
+    if (d) { memset(p + 257, 0, 32); p[257 + 31] = (BYTE)d; n += 32; }
+    return n;
+}
+static void test_ecc_full(void)
+{
+    static const char g2x[] = "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+                      g2y[] = "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1",
+                      qx[] = "cef66d6b2a3a993e591214d1ea223fb545ca6c471c48306e4c36069404c5723f",
+                      qy[] = "878662a229aaae906e123cdd9d3b4c10590ded29fe751eeeca34bbaa44af0773";
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_KEY_HANDLE k = NULL, k2 = NULL, k3 = NULL;
+    BYTE blob[1024], blob2[1024], hash[32], sig[128]; ULONG n, n2, sl;
+    WCHAR name[64];
+    memset(hash, 7, sizeof hash);
+    /* a named-curve key exports its explicit parameters */
+    CHECK(!BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &k, 256, 0) && !BCryptFinalizeKeyPair(k, 0));
+    CHECK(!BCryptExportKey(k, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, NULL, 0, &n, 0));
+    BCRYPT_ECCFULLKEY_BLOB *h = (BCRYPT_ECCFULLKEY_BLOB *)blob;
+    CHECK(!BCryptExportKey(k, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, blob, sizeof blob, &n2, 0) && n2 == n);
+    CHECK(h->dwMagic == BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC && h->dwVersion == 1 && h->dwCurveType == BCRYPT_ECC_PRIME_SHORT_WEIERSTRASS_CURVE);
+    CHECK(h->cbFieldLength == 32 && h->cbSubgroupOrder == 32 && h->cbCofactor == 1);
+    CHECK(n == sizeof *h + 7 * 32 + 32 + 1 + h->cbSeed);
+    BYTE *p = blob + sizeof *h;
+    CHECK(hexeq(p, 32, p256_p) && hexeq(p + 64, 32, p256_b) && hexeq(p + 96, 32, p256_gx) && hexeq(p + 160, 32, p256_n) && p[192] == 1);
+    CHECK(BCryptExportKey(k, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, blob2, n - 1, &n2, 0) == STATUS_BUFFER_TOO_SMALL);
+    /* imported into the generic provider it is the named curve again, and verifies the key's signatures */
+    CHECK(!BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_ALGORITHM, NULL, 0));
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob, n, 0));
+    CHECK(!BCryptGetProperty(k2, BCRYPT_ECC_CURVE_NAME, (UCHAR *)name, sizeof name, &n2, 0) && !wcscmp(name, L"nistP256"));
+    CHECK(!BCryptSignHash(k, NULL, hash, 32, sig, sizeof sig, &sl, 0) && sl == 64 && !BCryptVerifySignature(k2, NULL, hash, 32, sig, sl, 0));
+    CHECK(BCryptExportKey(k2, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, blob2, sizeof blob2, &n2, 0) == STATUS_INVALID_PARAMETER);   /* public only */
+    BCryptDestroyKey(k2);
+    /* and into the named provider of that curve, not of another one */
+    CHECK(!BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob, n, 0)); BCryptDestroyKey(k2);
+    CHECK(BCryptImportKeyPair(BCRYPT_ECDSA_P384_ALG_HANDLE, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob, n, 0) == STATUS_INVALID_PARAMETER);
+    /* the ECDH magic is not an ECDSA blob */
+    h->dwMagic = BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC;
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob, n, 0) == STATUS_INVALID_PARAMETER);
+    h->dwMagic = BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC;
+    /* private round trip */
+    CHECK(!BCryptExportKey(k, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, blob2, sizeof blob2, &n2, 0) && n2 == n + 32);
+    CHECK(((BCRYPT_ECCFULLKEY_BLOB *)blob2)->dwMagic == BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC);
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2, 0));
+    CHECK(!BCryptSignHash(k2, NULL, hash, 32, sig, sizeof sig, &sl, 0) && !BCryptVerifySignature(k, NULL, hash, 32, sig, sl, 0));
+    BCryptDestroyKey(k2);
+    /* a private blob imports as a public key; a public blob is no private one */
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob2, n2, 0));
+    CHECK(BCryptExportKey(k2, NULL, BCRYPT_ECCPRIVATE_BLOB, blob, sizeof blob, &n, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(k2);
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 - 32, 0) == STATUS_INVALID_PARAMETER);
+    /* sizes: short, long, truncated header, huge lengths that wrap a 32-bit sum */
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 - 1, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, n2 + 1, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob2, 16, 0) == STATUS_INVALID_PARAMETER);
+    memcpy(blob, blob2, n2);
+    h->cbFieldLength = 0x24924925;   /* 7 * this wraps to 3 in 32 bits */
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    memcpy(blob, blob2, n2); h->cbSeed = 0xFFFFFFF0;
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    memcpy(blob, blob2, n2); h->cbSubgroupOrder = 0;
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    memcpy(blob, blob2, n2); h->dwVersion = 2;
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    memcpy(blob, blob2, n2); h->dwCurveType = BCRYPT_ECC_PRIME_MONTGOMERY_CURVE;
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_NOT_SUPPORTED);
+    memcpy(blob, blob2, n2); blob[sizeof *h + 64] ^= 1;   /* B changed: the generator is off the curve */
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    memcpy(blob, blob2, n2); blob[n2 - 1] ^= 1;   /* d does not match Q */
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, BCRYPT_NO_KEY_VALIDATION)); BCryptDestroyKey(k2);
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, NULL, n2, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(k);
+    /* a curve of no name: sign, verify, export again */
+    n = make_full_blob(blob, BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC, g2x, g2y, qx, qy, 5);
+    NTSTATUS st = BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k, blob, n, 0);
+    if (st == STATUS_NOT_SUPPORTED) {
+        /* OpenSSL 4 has no custom curves (Windows does): valid parameters are NOT_SUPPORTED, broken ones
+         * stay INVALID_PARAMETER */
+        printf("note: unnamed explicit curves not supported by this OpenSSL\n");
+        blob[sizeof(BCRYPT_ECCFULLKEY_BLOB) + 100] ^= 1;   /* the generator off the curve */
+        CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k, blob, n, 0) == STATUS_INVALID_PARAMETER);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        goto ecdh;
+    }
+    CHECK(!st);
+    CHECK(BCryptGetProperty(k, BCRYPT_ECC_CURVE_NAME, (UCHAR *)name, sizeof name, &n2, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(!BCryptExportKey(k, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, blob2, sizeof blob2, &n2, 0) && n2 == n && !memcmp(blob, blob2, n));
+    CHECK(!BCryptExportKey(k, NULL, BCRYPT_ECCPUBLIC_BLOB, blob2, sizeof blob2, &n2, 0) && n2 == 8 + 64);
+    CHECK(((BCRYPT_ECCKEY_BLOB *)blob2)->dwMagic == BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC && ((BCRYPT_ECCKEY_BLOB *)blob2)->cbKey == 32);
+    n2 = make_full_blob(blob2, BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC, g2x, g2y, qx, qy, 0);
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k2, blob2, n2, 0));
+    CHECK(!BCryptSignHash(k, NULL, hash, 32, sig, sizeof sig, &sl, 0) && sl == 64 && !BCryptVerifySignature(k2, NULL, hash, 32, sig, sl, 0));
+    sig[3] ^= 1;
+    CHECK(BCryptVerifySignature(k2, NULL, hash, 32, sig, sl, 0) == STATUS_INVALID_SIGNATURE);
+    /* the named provider takes no unnamed curve */
+    CHECK(BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k3, blob2, n2, 0) == STATUS_INVALID_PARAMETER);
+    /* a point off the curve */
+    blob2[n2 - 1] ^= 1;
+    CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, &k3, blob2, n2, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(k); BCryptDestroyKey(k2);
+    BCryptCloseAlgorithmProvider(alg, 0);
+ecdh:;
+    /* ECDH: agreement between a named key and its explicit-parameter twin */
+    BCRYPT_SECRET_HANDLE s1 = NULL, s2 = NULL; BYTE z1[64], z2[64]; ULONG l1 = 0, l2 = 0;
+    CHECK(!BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDH_ALGORITHM, NULL, 0));
+    CHECK(!BCryptGenerateKeyPair(BCRYPT_ECDH_P384_ALG_HANDLE, &k, 384, 0) && !BCryptFinalizeKeyPair(k, 0));
+    CHECK(!BCryptExportKey(k, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, blob, sizeof blob, &n, 0) && ((BCRYPT_ECCFULLKEY_BLOB *)blob)->dwMagic == BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC);
+    CHECK(((BCRYPT_ECCFULLKEY_BLOB *)blob)->cbFieldLength == 48);
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n, 0));
+    CHECK(!BCryptSecretAgreement(k, k2, &s1, 0) && !BCryptSecretAgreement(k2, k, &s2, 0));
+    CHECK(!BCryptDeriveKey(s1, BCRYPT_KDF_RAW_SECRET, NULL, z1, sizeof z1, &l1, 0) && !BCryptDeriveKey(s2, BCRYPT_KDF_RAW_SECRET, NULL, z2, sizeof z2, &l2, 0));
+    CHECK(l1 == 48 && l2 == 48 && !memcmp(z1, z2, 48));
+    BCryptDestroySecret(s1); BCryptDestroySecret(s2); BCryptDestroyKey(k); BCryptDestroyKey(k2);
+    /* curve25519 has no short-Weierstrass parameters */
+    CHECK(!BCryptSetProperty(alg, BCRYPT_ECC_CURVE_NAME, (UCHAR *)L"curve25519", sizeof L"curve25519", 0));
+    CHECK(!BCryptGenerateKeyPair(alg, &k, 255, 0) && !BCryptFinalizeKeyPair(k, 0));
+    CHECK(BCryptExportKey(k, NULL, BCRYPT_ECCFULLPUBLIC_BLOB, blob, sizeof blob, &n, 0) == STATUS_NOT_SUPPORTED);
+    BCryptDestroyKey(k);
+    BCryptCloseAlgorithmProvider(alg, 0);
+}
+
 /* ---- RSA details */
 static void test_rsa(void)
 {
@@ -1128,6 +1269,7 @@ int main(void)
     test_dh();
     test_dsa();
     test_ecc();
+    test_ecc_full();
     test_rsa();
     test_kdf();
     test_properties();
