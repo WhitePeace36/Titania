@@ -36,6 +36,14 @@ void tt_joy_listen(tt_joy_listener fn, void *ctx);
 /* the HID device path Windows would show for a controller ("\\?\hid#vid_..&pid_..[&ig_0N]#...#{hid class}") */
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);
 
+/* the battery of a controller (its evdev node path): the power supply whose device is the input
+ * device or one of its ancestors (hid-sony, hid-playstation, hid-nintendo, xpadneo, hid-steam, ...);
+ * false for wired controllers. status is Windows' BatteryStatus (1 discharging, 2 idle, 3 charging);
+ * remaining/full/design in mWh when the driver has energy values, else a percentage as remaining of
+ * full = design = 100. TITANIA_SYSFS prefixes the sysfs paths (tests). */
+struct tt_joy_battery_info { int status, remaining, full, design, rate; bool has_rate; };
+bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out);
+
 /* force feedback: effect upload (e->id -1 for a new slot; returns the slot or -errno), playback
  * (count 0 stops), erase, and the device-wide FF_GAIN / FF_AUTOCENTER (0..0xffff) */
 int tt_joy_ff_upload(uint32_t id, struct ff_effect *e);

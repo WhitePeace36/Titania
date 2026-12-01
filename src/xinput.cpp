@@ -29,6 +29,8 @@
 #include <sys/stat.h>
 #include <poll.h>
 #include <dirent.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -86,6 +88,9 @@ struct Pad {
     XINPUT_GAMEPAD cur = {};
     bool guide = false;
     DWORD packet = 0;
+    /* XInputGetBatteryInformation: the last power supply reading (percent, -1: none) and when */
+    int bat_pct = -1;
+    UINT64 bat_ms = 0;
 };
 
 struct {
@@ -539,18 +544,97 @@ static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, 
     return r;
 }
 
+namespace {
+std::string sysfs(const std::string &p) { const char *r = getenv("TITANIA_SYSFS"); return (r ? r : "") + p; }
+bool read_line(const std::string &path, std::string *out)
+{
+    FILE *f = fopen(path.c_str(), "re");
+    if (!f) return false;
+    char b[128] = { 0 };
+    bool ok = fgets(b, sizeof b, f) != nullptr;
+    fclose(f);
+    *out = b;
+    while (!out->empty() && (out->back() == '\n' || out->back() == ' ')) out->pop_back();
+    return ok;
+}
+bool read_num(const std::string &path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }
+}
+
+bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out)
+{
+    const char *base = strrchr(dev_path, '/');
+    base = base ? base + 1 : dev_path;
+    char in[PATH_MAX], ps[PATH_MAX];
+    if (!realpath(sysfs(std::string("/sys/class/input/") + base + "/device").c_str(), in)) return false;
+    std::string root = sysfs("/sys/class/power_supply");
+    DIR *d = opendir(root.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        std::string dir = root + "/" + e->d_name + "/", type, scope;
+        if (read_line(dir + "type", &type) && type != "Battery") continue;
+        if (read_line(dir + "scope", &scope) && scope == "System") continue;   /* the laptop's own battery */
+        if (!realpath((dir + "device").c_str(), ps)) continue;
+        size_t n = strlen(ps);
+        if (strncmp(in, ps, n) || (in[n] && in[n] != '/')) continue;
+        tt_joy_battery_info r = {};
+        std::string st;
+        read_line(dir + "status", &st);
+        r.status = st == "Charging" ? 3 : st == "Discharging" ? 1 : 2;   /* BatteryStatus: Full, Not charging, unknown: idle */
+        long long now, full, design, power, cap;
+        if (read_num(dir + "energy_now", &now) && read_num(dir + "energy_full", &full)) {   /* uWh */
+            r.remaining = (int)(now / 1000); r.full = (int)(full / 1000);
+            r.design = read_num(dir + "energy_full_design", &design) ? (int)(design / 1000) : r.full;
+            if (read_num(dir + "power_now", &power)) { r.rate = (int)((r.status == 1 ? -power : power) / 1000); r.has_rate = true; }
+        } else {   /* most controllers only give a percentage (or a level) */
+            std::string level;
+            if (read_num(dir + "capacity", &cap)) r.remaining = (int)cap;
+            else if (read_line(dir + "capacity_level", &level))
+                r.remaining = level == "Full" ? 100 : level == "High" ? 75 : level == "Normal" ? 50 : level == "Low" ? 25 : level == "Critical" ? 5 : 0;
+            else continue;
+            r.full = r.design = 100;
+        }
+        *out = r;
+        found = true;
+        break;
+    }
+    closedir(d);
+    return found;
+}
+
+/* XInputGetBatteryInformation: a controller with a battery (its power supply, see tt_joy_battery) is
+ * BATTERY_TYPE_NIMH with the level from its charge (<= 5% empty, <= 33% low, <= 66% medium, else
+ * full); without one it is wired and full. Readings are kept for a second: games poll this every
+ * frame and each reading scans sysfs (bug: always wired and full, so wireless pads never showed
+ * a low battery). A headset (BATTERY_DEVTYPE_HEADSET) is never there. */
 static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
 {
     if (i >= 4 || !b) return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
-    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) {
-        if (type == 0) { b->BatteryType = 1; b->BatteryLevel = 3; }   /* gamepad: BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL */
-        else { b->BatteryType = 0; b->BatteryLevel = 0; }             /* headset: BATTERY_TYPE_DISCONNECTED */
-        r = 0;
+    if (!p) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
+    if (type != 0) { b->BatteryType = 0; b->BatteryLevel = 0; pthread_mutex_unlock(&xi.lock); return 0; }   /* a headset: BATTERY_TYPE_DISCONNECTED */
+    UINT64 now = now_ms();
+    int pct = p->bat_pct;
+    if (!p->bat_ms || now - p->bat_ms >= 1000) {           /* read outside the lock: the pad may go meanwhile */
+        uint32_t id = p->id;
+        std::string path = p->path;
+        bool synthetic = p->synthetic;
+        pthread_mutex_unlock(&xi.lock);
+        tt_joy_battery_info bi;
+        pct = -1;
+        if (!path.empty() && (!synthetic || getenv("TITANIA_SYSFS")) && tt_joy_battery(path.c_str(), &bi) && bi.full > 0)
+            pct = (int)((long long)bi.remaining * 100 / bi.full);
+        pthread_mutex_lock(&xi.lock);
+        p = by_id_locked(id);
+        if (!p || p->slot != (int)i) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
+        p->bat_pct = pct; p->bat_ms = now ? now : 1;
     }
     pthread_mutex_unlock(&xi.lock);
-    return r;
+    if (pct < 0) { b->BatteryType = 1; b->BatteryLevel = 3; return 0; }   /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL */
+    b->BatteryType = 3;                                                     /* BATTERY_TYPE_NIMH */
+    b->BatteryLevel = pct <= 5 ? 0 : pct <= 33 ? 1 : pct <= 66 ? 2 : 3;    /* EMPTY, LOW, MEDIUM, FULL */
+    return 0;
 }
 
 static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTROKE *k)

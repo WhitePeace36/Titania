@@ -99,6 +99,16 @@ int main(int argc, char **argv) {
     WAIT(0, st, 1, "pad 0 hotplugged");
     XINPUT_CAPABILITIES caps;
     CHECK(XInputGetCapabilities(0, XINPUT_FLAG_GAMEPAD, &caps) == 0 && caps.Type == XINPUT_DEVTYPE_GAMEPAD && (caps.Flags & XINPUT_CAPS_FFB_SUPPORTED), "capabilities");
+    /* XInputGetBatteryInformation: no power supply (no TITANIA_SYSFS here): wired and full; a headset
+     * is never there; bad index / NULL: ERROR_BAD_ARGUMENTS; an empty slot: not connected */
+    XINPUT_BATTERY_INFORMATION bat = { 0xcc, 0xcc };
+    CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &bat) == 0 && bat.BatteryType == BATTERY_TYPE_WIRED && bat.BatteryLevel == BATTERY_LEVEL_FULL, "battery: wired");
+    CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &bat) == 0 && bat.BatteryType == BATTERY_TYPE_WIRED, "battery: wired (cached)");
+    bat.BatteryType = 0xcc;
+    CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_HEADSET, &bat) == 0 && bat.BatteryType == BATTERY_TYPE_DISCONNECTED && bat.BatteryLevel == BATTERY_LEVEL_EMPTY, "battery: no headset");
+    CHECK(XInputGetBatteryInformation(4, BATTERY_DEVTYPE_GAMEPAD, &bat) == ERROR_BAD_ARGUMENTS, "battery: index 4");
+    CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, NULL) == ERROR_BAD_ARGUMENTS, "battery: NULL");
+    CHECK(XInputGetBatteryInformation(3, BATTERY_DEVTYPE_GAMEPAD, &bat) == ERROR_DEVICE_NOT_CONNECTED, "battery: empty slot");
     DWORD pkt = st.dwPacketNumber;
     WAIT(0, st, st.Gamepad.wButtons == XINPUT_GAMEPAD_A, "A pressed");
     CHECK(st.dwPacketNumber > pkt, "packet number advances");

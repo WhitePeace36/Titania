@@ -421,61 +421,14 @@ public:
     HRESULT WINAPI get_Status(INT32 *v) override { if (!v) return E_POINTER; *v = status; return S_OK; }
 };
 
-/* sysfs (TITANIA_SYSFS prefixes the paths, for tests) */
-std::string sysfs(const std::string &p) { const char *r = getenv("TITANIA_SYSFS"); return (r ? r : "") + p; }
-bool read_line(const std::string &path, std::string *out)
-{
-    FILE *f = fopen(path.c_str(), "r");
-    if (!f) return false;
-    char b[128] = { 0 };
-    bool ok = fgets(b, sizeof b, f) != nullptr;
-    fclose(f);
-    *out = b;
-    while (!out->empty() && (out->back() == '\n' || out->back() == ' ')) out->pop_back();
-    return ok;
-}
-bool read_num(const std::string &path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }
-
-/* the power supply whose device is the controller's input device or one of its ancestors
- * (hid-sony, hid-playstation, hid-nintendo, xpadneo, hid-steam, ...) */
+/* the controller's battery (src/xinput.cpp reads its power supply) */
 BatteryReport *controller_battery(const char *dev_path)
 {
-    const char *base = strrchr(dev_path, '/');
-    base = base ? base + 1 : dev_path;
-    char in[PATH_MAX], ps[PATH_MAX];
-    if (!realpath(sysfs(std::string("/sys/class/input/") + base + "/device").c_str(), in)) { TT_TRACE("wgi: no sysfs device for %s (%s)\n", dev_path, sysfs(std::string("/sys/class/input/") + base + "/device").c_str()); return nullptr; }
-    std::string root = sysfs("/sys/class/power_supply");
-    DIR *d = opendir(root.c_str());
-    if (!d) return nullptr;
-    BatteryReport *r = nullptr;
-    while (struct dirent *e = readdir(d)) {
-        if (e->d_name[0] == '.') continue;
-        std::string dir = root + "/" + e->d_name + "/", type, scope;
-        if (read_line(dir + "type", &type) && type != "Battery") continue;
-        if (read_line(dir + "scope", &scope) && scope == "System") continue;   /* the laptop's own battery */
-        if (!realpath((dir + "device").c_str(), ps)) continue;
-        size_t n = strlen(ps);
-        if (strncmp(in, ps, n) || (in[n] && in[n] != '/')) continue;
-        r = new BatteryReport;
-        std::string st;
-        read_line(dir + "status", &st);
-        r->status = st == "Charging" ? 3 : st == "Discharging" ? 1 : st == "Full" || st == "Not charging" ? 2 : 2;   /* BatteryStatus */
-        long long now, full, design, power, cap;
-        if (read_num(dir + "energy_now", &now) && read_num(dir + "energy_full", &full)) {   /* uWh */
-            r->remaining = (INT32)(now / 1000); r->full = (INT32)(full / 1000);
-            r->design = read_num(dir + "energy_full_design", &design) ? (INT32)(design / 1000) : r->full;
-            if (read_num(dir + "power_now", &power)) r->rate = (INT32)((r->status == 1 ? -power : power) / 1000);
-        } else {   /* most controllers only give a percentage (or a level): Windows' reports for them are relative too */
-            std::string level;
-            if (read_num(dir + "capacity", &cap)) r->remaining = (INT32)cap;
-            else if (read_line(dir + "capacity_level", &level))
-                r->remaining = level == "Full" ? 100 : level == "High" ? 75 : level == "Normal" ? 50 : level == "Low" ? 25 : level == "Critical" ? 5 : 0;
-            else { r->Release(); r = nullptr; continue; }
-            r->full = r->design = 100;
-        }
-        break;
-    }
-    closedir(d);
+    tt_joy_battery_info b;
+    if (!tt_joy_battery(dev_path, &b)) return nullptr;
+    BatteryReport *r = new BatteryReport;
+    r->status = b.status; r->remaining = b.remaining; r->full = b.full; r->design = b.design;
+    if (b.has_rate) r->rate = b.rate;
     return r;
 }
 
