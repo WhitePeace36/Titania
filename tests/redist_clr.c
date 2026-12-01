@@ -5,7 +5,10 @@
  *                 real one returns the managed Main's exit code
  *   redist_clr.exe          LoadLibrary("mscoree.dll"): prints "mscoree loaded", what _CorValidateImage answers, (64-bit)
  *                           what an export the stand-in mscoreei.dll lacks returns, then calls _CorExeMain; or
- *                           "mscoree missing <GetLastError()>" (exit 3) */
+ *                           "mscoree missing <GetLastError()>" (exit 3)
+ *   redist_clr.exe file     system32\mscoree.dll as a file: "mscoree file <major>.<minor>" (its version resource, as
+ *                           the framework installer's NGEN step reads it), then LoadLibrary of that full path:
+ *                           "mscoree path loaded" or "mscoree path missing <GetLastError()>" */
 #include <windows.h>
 #include <stdio.h>
 
@@ -21,8 +24,20 @@ __declspec(dllexport) int WINAPI _CorExeMain(void)
 }
 BOOL WINAPI DllMain(HINSTANCE h, DWORD r, void *p) { (void)h; (void)r; (void)p; return TRUE; }
 #else
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "file")) {
+        const char *path = "C:\\windows\\system32\\mscoree.dll";
+        DWORD h = 0, n = GetFileVersionInfoSizeA(path, &h);
+        static char buf[8192];
+        VS_FIXEDFILEINFO *fi = NULL; UINT fl = 0;
+        if (n && n <= sizeof buf && GetFileVersionInfoA(path, 0, n, buf) && VerQueryValueA(buf, "\\", (void **)&fi, &fl) && fi)
+            printf("mscoree file %lu.%lu\n", fi->dwFileVersionMS >> 16, fi->dwFileVersionMS & 0xFFFF);
+        else printf("mscoree file none %lu\n", GetLastError());
+        HMODULE pm = LoadLibraryA(path);
+        if (pm) printf("mscoree path loaded\n"); else printf("mscoree path missing %lu\n", GetLastError());
+        return 0;
+    }
     HMODULE m = LoadLibraryA("mscoree.dll");
     if (!m) { printf("mscoree missing %lu\n", GetLastError()); return 3; }
     int (WINAPI *f)(void) = (int (WINAPI *)(void))GetProcAddress(m, "_CorExeMain");

@@ -1455,6 +1455,9 @@ tt_module *tt_load_library(const char *name, DWORD *err)
          * read the flag of an earlier search on this thread and started an install) */
         bool wine_hit = false;
         if (!have_file) { have_file = find_dll(name, path, sizeof path); wine_hit = have_file && found_in_wine; }
+        /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL */
+        extern bool tt_builtin_stub_file(const char *unix_path);
+        if (have_file && tt_builtin_stub_file(path)) have_file = false;
         /* a DLL of a redistributable Titania can install (src/redist.cpp) that is not in the prefix: the
          * install starts, in the background when a builtin serves the program meanwhile; without one
          * the install runs now and the search is repeated (manifests resolve again: the install may
@@ -1464,7 +1467,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         bool has_builtin = builtin_group(lname) && ovr != 'n';
         if (!have_file && bare && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
             tt_sxs_flush();
-            have_file = find_dll(name, path, sizeof path);
+            have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
             if (have_file) redist_mix_warning(lname);
         }
         /* only Wine's PE copy (d3dx9_43 of a system Wine) has the name: that is a fallback below Microsoft's

@@ -42,8 +42,9 @@ P=$T/p1
 inst "$P"; rc=$?
 ck "install succeeds" '[ $rc -eq 0 ] && grep -q "Framework 4.8 is installed (x64 4.8.03761)" "$T/out" || { cat "$T/out"; false; }'
 ck "unpacked with /x:<dir> /q" 'tr -d "\r" <"$P/drive_c/ndp48fake.txt" | grep -q "^/x:C:\\\\windows\\\\temp\\\\redist-dotnet48 /q $"'
-ck "the package was installed: mscoreei.dll and clr.dll of both architectures, NDP key, no system32 shim" 'sys "$P" && [ -f "$P/$FW/Framework64/v4.0.30319/clr.dll" ] &&
-    [ -f "$P/$FW/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg" && [ ! -e "$P/drive_c/windows/system32/mscoree.dll" ]'
+ck "the package was installed: mscoreei.dll and clr.dll of both architectures, NDP key; system32's mscoree.dll is Titania's stub" 'sys "$P" && [ -f "$P/$FW/Framework64/v4.0.30319/clr.dll" ] &&
+    [ -f "$P/$FW/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg" && grep -q "Titania builtin DLL: mscoree" "$P/drive_c/windows/system32/mscoree.dll" &&
+    grep -q "Titania builtin DLL: mscoree" "$P/drive_c/windows/SysWOW64/mscoree.dll"'
 ck "the package log" 'grep -q "Installation finished: 0" "$P/drive_c/windows/temp/redist-dotnet48_x64.log"'
 ck "the unpacked files are removed" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$"'
 ck "state installed" 'lstate "$P" installed && grep -q "^version=x64 4.8.03761$" "$P/redist-dotnet48.state"'
@@ -95,6 +96,12 @@ out=$(TITANIA_VCREDIST=0 runp "$P" clr_badmd.exe); rc=$?
 ck "a CLR header whose metadata lies outside the image: no version is read, the same message" '[ $rc -eq 53 ] && grep -q "clr_badmd.exe is a .NET Framework program (runtime ?)" "$T/err" || { cat "$T/err"; false; }'
 out=$(TITANIA_VCREDIST=0 runp "$P" ../redist_clr.exe); rc=$?
 ck "TITANIA_VCREDIST=0: LoadLibrary(mscoree.dll) fails with ERROR_MOD_NOT_FOUND" '[ $rc -eq 3 ] && has "^mscoree missing 126$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+# system32\mscoree.dll is a file with a version (an OS file on Windows; the NGEN step of the framework's package checks it),
+# but never mapped as code: without the framework, loading it by its path fails as the bare name does
+out=$(TITANIA_VCREDIST=0 runp "$P" ../redist_clr.exe file); rc=$?
+ck "system32\\mscoree.dll has a version >= 4 and is not loaded as a native DLL without the framework" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path missing 126$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+out=$(runp "$T/t1" ../redist_clr.exe file); rc=$?
+ck "with the framework, loading system32\\mscoree.dll by its path gets the builtin shim" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path loaded$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
 P=$T/t3; oldp "$P"
 out=$(VCFAKE_EXIT=1603 runp "$P" clr_any.exe); rc=$?
 ck "a failed install: the program does not run and the reason is said" '[ $rc -eq 53 ] && lstate "$P" failed && grep -q "was not installed: x64 installer failed" "$T/err" &&

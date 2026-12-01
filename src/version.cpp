@@ -352,3 +352,6 @@ TT_EXPORTS("version", version,
     TT_X(GetFileVersionInfoSizeW), TT_X(GetFileVersionInfoSizeA), TT_X(GetFileVersionInfoW), TT_X(GetFileVersionInfoA),
     TT_X(GetFileVersionInfoSizeExW), TT_X(GetFileVersionInfoExW), TT_X(GetFileVersionInfoSizeExA), TT_X(GetFileVersionInfoExA), TT_X(GetFileVersionInfoByHandle),
     TT_X(VerQueryValueW), TT_X(VerQueryValueA))
+
+/* the version block Titania gives a builtin DLL (the stub files of src/builtin_programs.cpp carry it) */
+std::vector<uint8_t> tt_version_synth(const char *file) { return synth(file); }

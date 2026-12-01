@@ -3,11 +3,20 @@
  * prefix gets a small stub PE file under its system name (system32: PE32+, SysWOW64: PE32) so that
  * CreateProcess, ShellExecute and file-existence checks find it; the stub has no code, only a marker
  * in its DOS stub, and the loader runs the builtin entry point in its place.
+ *
+ * Builtin DLLs that are OS files programs look at on disk get a stub DLL file the same way: today
+ * mscoree.dll (the CLR shim; the .NET Framework installer's NGEN step checks the version of
+ * system32\mscoree.dll). The stub carries the builtin's version resource and nothing else; the
+ * loader never maps it as code (tt_builtin_stub_file) but serves the builtin, or treats the DLL
+ * as missing while the builtin is not available.
  */
 #include "titania.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
+
+std::vector<uint8_t> tt_version_synth(const char *file);   /* version.cpp */
 
 extern int tt_msiexec_main(void);   /* msi_product.cpp */
 extern int tt_netsh_main(void);     /* netsh.cpp */
@@ -17,6 +26,8 @@ extern int tt_belauncher_main(void);   /* anticheat.cpp: stands in for a game's 
 
 namespace {
 const char MARKER[] = "Titania builtin program: ";
+const char DLL_MARKER[] = "Titania builtin DLL: ";
+const char *const stub_dlls[] = { "mscoree" };
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main } };
@@ -49,25 +60,77 @@ void stub_image(bool pe64, const char *name, uint8_t *b, size_t n)
     *(uint32_t *)(oh + (pe64 ? 108 : 92)) = 16;         /* NumberOfRvaAndSizes */
 }
 
-void write_stub(const char *path, bool pe64, const char *name)
+/* a stub DLL: the program stub's headers as a DLL, one .rsrc section with the version resource */
+std::vector<uint8_t> stub_dll_image(bool pe64, const char *name)
 {
-    uint8_t want[0x400], have[0x400];
-    stub_image(pe64, name, want, sizeof want);
+    char file[64];
+    snprintf(file, sizeof file, "%s.dll", name);
+    std::vector<uint8_t> ver = tt_version_synth(file);
+    /* resource tree: type 16 (RT_VERSION) -> id 1 -> language 0x409 -> data */
+    const uint32_t rsrc_rva = 0x1000, tree = 3 * (16 + 8), data_entry = tree, data_at = (tree + 16 + 15) & ~15u;
+    std::vector<uint8_t> rs(data_at + ver.size());
+    auto dir = [&](uint32_t at, uint32_t id, uint32_t next, bool leaf) {
+        rs[at + 14] = 1;                                          /* NumberOfIdEntries */
+        *(uint32_t *)&rs[at + 16] = id;
+        *(uint32_t *)&rs[at + 20] = leaf ? next : (next | 0x80000000u);
+    };
+    dir(0, 16, 24, false);
+    dir(24, 1, 48, false);
+    dir(48, 0x409, data_entry, true);
+    *(uint32_t *)&rs[data_entry] = rsrc_rva + data_at;            /* OffsetToData (an RVA) */
+    *(uint32_t *)&rs[data_entry + 4] = (uint32_t)ver.size();
+    memcpy(&rs[data_at], ver.data(), ver.size());
+    uint32_t raw = ((uint32_t)rs.size() + 0x1FF) & ~0x1FFu;
+
+    std::vector<uint8_t> b(0x400 + raw);
+    stub_image(pe64, name, b.data(), 0x400);
+    snprintf((char *)b.data() + 0x40, 0x40, "%s%s", DLL_MARKER, name);
+    uint8_t *fh = b.data() + 0x84, *oh = fh + 20;
+    *(uint16_t *)(fh + 2) = 1;                                     /* NumberOfSections */
+    *(uint16_t *)(fh + 18) = pe64 ? 0x2022 : 0x2102;               /* + IMAGE_FILE_DLL */
+    *(uint16_t *)(oh + 68) = 3;                                    /* Subsystem: console (no UI) */
+    *(uint32_t *)(oh + 56) = rsrc_rva + ((raw + 0xFFF) & ~0xFFFu);  /* SizeOfImage */
+    *(uint32_t *)(oh + 60) = 0x400;                                /* SizeOfHeaders */
+    if (pe64) *(uint64_t *)(oh + 24) = 0x180000000ull; else *(uint32_t *)(oh + 28) = 0x10000000;
+    uint8_t *dd = oh + (pe64 ? 112 : 96);
+    *(uint32_t *)(dd + 2 * 8) = rsrc_rva;                          /* DataDirectory[RESOURCE] */
+    *(uint32_t *)(dd + 2 * 8 + 4) = (uint32_t)rs.size();
+    uint8_t *sh = oh + (pe64 ? 0xF0 : 0xE0);
+    memcpy(sh, ".rsrc", 5);
+    *(uint32_t *)(sh + 8) = (uint32_t)rs.size();                   /* VirtualSize */
+    *(uint32_t *)(sh + 12) = rsrc_rva;
+    *(uint32_t *)(sh + 16) = raw;                                  /* SizeOfRawData */
+    *(uint32_t *)(sh + 20) = 0x400;                                /* PointerToRawData */
+    *(uint32_t *)(sh + 36) = 0x40000040;                           /* INITIALIZED_DATA | MEM_READ */
+    memcpy(b.data() + 0x400, rs.data(), rs.size());
+    return b;
+}
+
+/* write want to path unless it is there already or a real file (installed by something else) has that name */
+void write_file(const char *path, const std::vector<uint8_t> &want, const char *marker, size_t marker_len)
+{
+    std::vector<uint8_t> have(want.size() + 1);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        ssize_t r = read(fd, have, sizeof have);
+        ssize_t r = read(fd, have.data(), have.size());
         close(fd);
-        if (r == (ssize_t)sizeof have && !memcmp(have, want, sizeof want)) return;
-        /* a real file of that name (installed by something else) stays */
-        if (r >= 0x80 && memcmp(have + 0x40, MARKER, sizeof MARKER - 1)) return;
+        if (r == (ssize_t)want.size() && !memcmp(have.data(), want.data(), want.size())) return;
+        if (r >= 0x80 && memcmp(have.data() + 0x40, marker, marker_len)) return;
     }
     char tmp[4200];
     snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
     if (fd < 0) return;
-    bool ok = write(fd, want, sizeof want) == (ssize_t)sizeof want;
+    bool ok = write(fd, want.data(), want.size()) == (ssize_t)want.size();
     close(fd);
     if (!ok || rename(tmp, path)) unlink(tmp);
+}
+
+void write_stub(const char *path, bool pe64, const char *name)
+{
+    std::vector<uint8_t> want(0x400);
+    stub_image(pe64, name, want.data(), want.size());
+    write_file(path, want, MARKER, sizeof MARKER - 1);
 }
 } // namespace
 
@@ -83,6 +146,23 @@ void tt_builtin_programs_install(const char *prefix)
         snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.exe", prefix, pr.name);
         write_stub(p, false, pr.name);
     }
+    for (const char *d : stub_dlls) {
+        snprintf(p, sizeof p, "%s/drive_c/windows/system32/%s.dll", prefix, d);
+        write_file(p, stub_dll_image(true, d), DLL_MARKER, sizeof DLL_MARKER - 1);
+        snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.dll", prefix, d);
+        write_file(p, stub_dll_image(false, d), DLL_MARKER, sizeof DLL_MARKER - 1);
+    }
+}
+
+/* a stub DLL file of a builtin (never mapped as code: the loader serves the builtin) */
+bool tt_builtin_stub_file(const char *unix_path)
+{
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char m[sizeof DLL_MARKER - 1];
+    bool r = pread(fd, m, sizeof m, 0x40) == (ssize_t)sizeof m && !memcmp(m, DLL_MARKER, sizeof m);
+    close(fd);
+    return r;
 }
 
 /* the builtin entry point of a mapped stub image, or null when it is a real program */
