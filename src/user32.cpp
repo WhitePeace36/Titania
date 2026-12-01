@@ -3233,12 +3233,23 @@ static UINT current_mods(void)
     if ((key_state[0x5B] | key_state[0x5C]) & 0x80) m |= MOD_WIN_;
     return m;
 }
+/* Hot keys of threads that have ended go with them, as on Windows (review F3: a thread's hot keys stayed
+ * registered, the combination taken for everyone, its key eaten and WM_HOTKEY piling up in the dead thread's
+ * queue). Thread structs are never freed, so `finished` is safe to read; pruned under hotkey_lock wherever the
+ * table is looked at (a thread that ends by TerminateThread or ExitThread runs none of user32's code). */
+static void hotkeys_prune_locked(void)
+{
+    for (size_t i = hotkeys.size(); i-- > 0;)
+        if (__atomic_load_n(&hotkeys[i].thread->finished, __ATOMIC_ACQUIRE)) hotkeys.erase(hotkeys.begin() + (long)i);
+    __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+}
 /* a key-down: a registered combination posts WM_HOTKEY and eats the key */
 static bool hotkey_pressed(uint8_t vk, bool repeat)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return false;
     UINT mods = current_mods(), g = generic_vk(vk);
     pthread_mutex_lock(&hotkey_lock);
+    hotkeys_prune_locked();
     for (const tt_hotkey &k : hotkeys) {
         if ((k.mods & 0xF) != mods || (k.vk != vk && k.vk != g)) continue;
         tt_hotkey hit = k;
@@ -3273,6 +3284,7 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
     if (vk > 0xFF || (mods & ~(UINT)(0xF | MOD_NOREPEAT_))) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
     pthread_mutex_lock(&hotkey_lock);
+    hotkeys_prune_locked();
     tt_hotkey *same = nullptr;
     for (tt_hotkey &k : hotkeys) if (k.hwnd == h && k.id == id && (h || k.thread == me)) same = &k;
     for (tt_hotkey &k : hotkeys)

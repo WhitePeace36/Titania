@@ -234,6 +234,7 @@ static DWORD WINAPI other_thread(void *p)
     DestroyWindow(other_wnd);
     return 0;
 }
+static DWORD WINAPI hotkey_thread(void *p) { (void)p; return RegisterHotKey(NULL, 3, MOD_CONTROL | MOD_ALT, 'Y') ? 1 : 0; }
 static void test_hotkeys(void)
 {
     HWND w = CreateWindowExW(0, L"STATIC", L"hotkeys", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
@@ -317,6 +318,19 @@ static void test_hotkeys(void)
     CHECK(RegisterHotKey(NULL, 8, MOD_SHIFT | MOD_ALT, 'P') && UnregisterHotKey(NULL, 8));
     CHECK(RegisterHotKey(NULL, 9, MOD_CONTROL | MOD_NOREPEAT, 'L'));   /* id 6's too */
     UnregisterHotKey(NULL, 9);
+    /* review F3: a thread's hot keys go when it ends (they stayed: the combination taken for good, the key
+     * eaten, WM_HOTKEY piling up in the dead thread's queue) */
+    {
+        HANDLE t = CreateThread(NULL, 0, hotkey_thread, NULL, 0, NULL);
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 1);
+        CloseHandle(t);
+        CHECK(RegisterHotKey(NULL, 3, MOD_CONTROL | MOD_ALT, 'Y'));
+        memset(&hk, 0, sizeof hk);
+        key(VK_CONTROL, FALSE); key(VK_MENU, FALSE); key('Y', FALSE); key('Y', TRUE); key(VK_MENU, TRUE); key(VK_CONTROL, TRUE); hk_drain();
+        CHECK(hk.hotkeys == 1 && hk.hk_id == 3 && hk.hk_hwnd == NULL);   /* ours now, not the dead thread's */
+        CHECK(UnregisterHotKey(NULL, 3));
+    }
     pump();
 }
 
