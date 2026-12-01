@@ -258,12 +258,22 @@ static int host_open_path(const std::u16string &win, int depth)
     size_t dot = target.rfind('.'), sl = target.rfind('/');
     const char *ext = dot != std::string::npos && dot > sl ? target.c_str() + dot : "";
     if (S_ISREG(st.st_mode) && !strcasecmp(ext, ".desktop")) return 1155;
-    if (S_ISREG(st.st_mode) && (st.st_mode & 0111)) {   /* a host program (ELF or a script): xdg-open might run it */
+    /* Windows programs and scripts are never the host's business: a host with Wine (or a script host)
+     * associated would run them outside Titania (review R2) */
+    static const char *const win_programs[] = { ".exe", ".com", ".bat", ".cmd", ".msi", ".lnk", ".scr", ".pif", ".ps1", ".vbs",
+                                                ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".cpl", ".msc", ".jar", ".reg", ".inf", ".dll", ".sys" };
+    for (const char *x : win_programs) if (!strcasecmp(ext, x)) return 1155;
+    if (S_ISREG(st.st_mode)) {   /* a host program by content, whatever its name and mode (review R4) */
         int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC);
-        char m[4] = {};
-        ssize_t n = fd >= 0 ? read(fd, m, 4) : 0;
+        char m[64] = {};
+        ssize_t n = fd >= 0 ? read(fd, m, sizeof m - 1) : 0;
         if (fd >= 0) close(fd);
-        if ((n >= 4 && !memcmp(m, "\x7f" "ELF", 4)) || (n >= 2 && m[0] == '#' && m[1] == '!')) return 1155;
+        const char *b = m;
+        if (n >= 3 && !memcmp(b, "\xEF\xBB\xBF", 3)) b += 3;
+        while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+        if ((n >= 4 && !memcmp(m, "\x7f" "ELF", 4)) || (n >= 2 && m[0] == '#' && m[1] == '!') ||
+            !strncmp(b, "[Desktop Entry]", 15) || (n >= 2 && m[0] == 'M' && m[1] == 'Z'))
+            return 1155;
     }
     if (S_ISREG(st.st_mode) && !strcasecmp(ext, ".url")) {
         if (depth) return 1155;   /* a shortcut to a shortcut */
@@ -290,6 +300,12 @@ static int host_open(const std::u16string &arg, int depth)
     std::u16string s = scheme_of(arg);
     if (s == u"file") { std::u16string p = file_url_path(arg); return p.empty() ? 2 : host_open_path(p, depth); }
     if (s != u"http" && s != u"https" && s != u"mailto" && s != u"ftp") return 1155;
+    if (s == u"mailto") {   /* no attachments: a mail client attaching a host file on the program's word (review R4) */
+        std::u16string low = arg;
+        for (auto &c : low) c = (char16_t)towlower(c);
+        size_t q = low.find(u'?');
+        if (q != std::u16string::npos && low.find(u"attach", q) != std::u16string::npos) return 1155;
+    }
     tt::U8 a8((const WCHAR *)encode_url(arg).c_str());
     return xdg_open(a8.c_str()) ? 0 : 1155;
 }
@@ -326,16 +342,17 @@ static bool is_hostopen(const std::u16string &exe)
 /* run a verb's command. hostopen.exe runs in this process: the command template is split into
  * arguments before the directives are replaced, so a file or URL is always exactly one argument
  * (review F2). Anything else runs as a Windows process. */
-static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, const std::u16string &verb)
+/* raw: a program's own command line (lpParameters verbatim), no directives (review R1) */
+static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, const std::u16string &verb, bool raw = false)
 {
     std::vector<std::u16string> tok = split_command(tpl);
     if (!tok.empty() && is_hostopen(tok[0])) {
         if (tok.size() < 2) return 31;
         int rc = 0;
-        for (size_t i = 1; i < tok.size(); i++) if (int r = host_open(argify(tok[i], a))) rc = r;
+        for (size_t i = 1; i < tok.size(); i++) if (int r = host_open(raw ? tok[i] : argify(tok[i], a))) rc = r;
         return rc == 0 ? 42 : rc == 2 ? 2 : 31;
     }
-    std::u16string cmd = argify(tpl, a);
+    std::u16string cmd = raw ? tpl : argify(tpl, a);
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)e->nShow;
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
@@ -408,7 +425,9 @@ static int shell_execute(SEIW *e)
     std::u16string ext;
     if (!url) {
         file = resolve_file(file, e->lpDirectory);
-        if (!win_exists(file)) return 2;
+        /* a quote cannot be in a Windows file name (only a host file on Z: has one): it would end the
+         * quoted %1 of a handler's command line (review R3) */
+        if (file.find(u'"') != std::u16string::npos || !win_exists(file)) return 2;
         size_t dot = file.rfind(u'.'), sl = file.find_last_of(u"\\/");
         if (dot != std::u16string::npos && (sl == std::u16string::npos || dot > sl)) ext = file.substr(dot);
     }
@@ -432,9 +451,7 @@ static int shell_execute(SEIW *e)
         if (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "runas")) return 31;   /* SE_ERR_NOASSOC */
         std::u16string c = prog == 5 ? u"\"C:\\windows\\system32\\msiexec.exe\" /i \"" + file + u"\"" : u"\"" + file + u"\"";
         if (!a.params.empty()) c += u" " + a.params;
-        ArgCtx none;
-        none.show = a.show;
-        return run_command(e, c, none, verb);   /* no directives in a program's own command line */
+        return run_command(e, c, a, verb, true);   /* the parameters as given: no directives, no expansion (review R1) */
     }
     if (found) return run_command(e, cmd, a, verb);
     /* nothing registered: a URL scheme without a class, a class the program named or a verb other than

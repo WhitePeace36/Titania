@@ -451,6 +451,22 @@ static void test_shellexecute_verbs(void)
     /* a program's own hostopen.exe is a program like any other (review F9: taken over by its name) */
     RegSetValueW(HKEY_CLASSES_ROOT, L"ttproto\\shell\\open\\command", REG_SZ, L"\"C:\\tt-no-such-dir\\hostopen.exe\" \"%1\"", 0);
     got = run_verb(0, NULL, L"ttproto:abc", NULL, NULL, &rc, &err); CHECK(!got && rc == SE_ERR_FNF);
+    /* a program started directly gets lpParameters verbatim: no directives, no expansion (review R1:
+     * %20, %%, %1 and %USERNAME% were replaced) */
+    got = run_verb(0, NULL, selfw, L"record R1 url=http://h/a%20b%2Fc 100%% %1 %USERNAME%", NULL, &rc, &err);
+    CHECK(got && !wcscmp(got, L"R1 url=http://h/a%20b%2Fc 100%% %1 %USERNAME%"));
+    /* a file name with a quote (only a host file can have one) never reaches a handler's command line
+     * (review R3: it ended the quoted %1) */
+    {
+        char qf[MAX_PATH];
+        DWORD qn = GetEnvironmentVariableA("TT_QUOTE_FILE", qf, MAX_PATH);
+        if (qn && qn < MAX_PATH && qf[0] == '/') {
+            WCHAR wq[MAX_PATH + 4] = L"Z:";
+            MultiByteToWideChar(CP_UTF8, 0, qf, -1, wq + 2, MAX_PATH);
+            for (WCHAR *p = wq; *p; p++) if (*p == '/') *p = '\\';
+            got = run_verb(0, L"open", wq, NULL, NULL, &rc, &err); CHECK(!got && rc == SE_ERR_FNF);
+        } else printf("  NOTE: no TT_QUOTE_FILE, quoted host names not tested\n");
+    }
     /* the narrow entry points go the same way */
     DeleteFileW(record_path);
     char fa[MAX_PATH];
@@ -565,6 +581,36 @@ static void test_hostopen(void)
     f = fopen(path, "wb"); if (f) { fputs("[Desktop Entry]\nExec=id\n", f); fclose(f); }
     CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
     DeleteFileA(path);
+    Sleep(200);
+    CHECK(xdg_lines(NULL, 0) == c);
+    /* review R2/R4: Windows programs and host programs by content never go to the host opener */
+    c = xdg_lines(NULL, 0);
+    {
+        char prog[MAX_PATH], url[MAX_PATH * 3], hcmd[MAX_PATH + 64]; DWORD un = sizeof url;
+        snprintf(prog, sizeof prog, "%stt_r2.exe", dir);
+        f = fopen(prog, "wb"); if (f) { fputs("MZ not really", f); fclose(f); }
+        CHECK(UrlCreateFromPathA(prog, url, &un, 0) == S_OK);
+        snprintf(path, sizeof path, "%stt_r2.url", dir);
+        f = fopen(path, "wb"); if (f) { fprintf(f, "[InternetShortcut]\r\nURL=%s\r\n", url); fclose(f); }
+        CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+        DeleteFileA(path);
+        snprintf(hcmd, sizeof hcmd, "\"C:\\windows\\system32\\hostopen.exe\" \"%s\"", prog);
+        STARTUPINFOA si2 = { sizeof si2 };
+        PROCESS_INFORMATION pi2;
+        DWORD code2 = 0;
+        if (CHECK_OK(CreateProcessA(NULL, hcmd, NULL, NULL, FALSE, 0, NULL, NULL, &si2, &pi2))) {
+            WaitForSingleObject(pi2.hProcess, 30000); GetExitCodeProcess(pi2.hProcess, &code2); CloseHandle(pi2.hProcess); CloseHandle(pi2.hThread);
+            CHECK(code2 == ERROR_NO_ASSOCIATION);
+        }
+        DeleteFileA(prog);
+        snprintf(path, sizeof path, "%stt_r4 evil.txt", dir);
+        f = fopen(path, "wb"); if (f) { fputs("[Desktop Entry]\nType=Application\nExec=id\n", f); fclose(f); }
+        CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+        f = fopen(path, "wb"); if (f) { fputs("#!/bin/sh\nid\n", f); fclose(f); }
+        CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+        DeleteFileA(path);
+        CHECK((INT_PTR)ShellExecuteA(NULL, NULL, "mailto:a@example.invalid?subject=x&Attach=/etc/passwd", NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    }
     Sleep(200);
     CHECK(xdg_lines(NULL, 0) == c);
     /* a file: URL of a document opens that document */
