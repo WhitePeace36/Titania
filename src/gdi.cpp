@@ -1365,7 +1365,12 @@ void gdi_touched(gdi_dc *dc, const RECT *changed)
     r.left = std::max<LONG>(r.left, 0); r.top = std::max<LONG>(r.top, 0); r.right = std::min<LONG>(r.right, b->w); r.bottom = std::min<LONG>(r.bottom, b->h);
     if (r.left >= r.right || r.top >= r.bottom) return;
     gdi_mark_dirty(dc, r.left, r.top, r.right, r.bottom);
-    if (dc->track_bounds) {
+    if (dc->track_bounds) {   /* what the clip region let through, as Windows accumulates it */
+        pixman_region32_t clip; gdi_clip_region(dc, &clip);
+        pixman_box32_t *e = pixman_region32_extents(&clip);
+        r.left = std::max<LONG>(r.left, e->x1); r.top = std::max<LONG>(r.top, e->y1); r.right = std::min<LONG>(r.right, e->x2); r.bottom = std::min<LONG>(r.bottom, e->y2);
+        pixman_region32_fini(&clip);
+        if (r.left >= r.right || r.top >= r.bottom) return;
         RECT d = { r.left - dc->origin.x, r.top - dc->origin.y, r.right - dc->origin.x, r.bottom - dc->origin.y };
         if (dc->bounds.left >= dc->bounds.right) dc->bounds = d;
         else { dc->bounds.left = std::min(dc->bounds.left, d.left); dc->bounds.top = std::min(dc->bounds.top, d.top); dc->bounds.right = std::max(dc->bounds.right, d.right); dc->bounds.bottom = std::max(dc->bounds.bottom, d.bottom); }
@@ -1408,10 +1413,10 @@ static inline uint32_t rop2(int r, uint32_t p, uint32_t d)
     switch (r) {
     case 13: return p;
     case 1: return 0;
-    case 16: return 0xFFFFFF;
+    case 16: return 0xFFFFFFFF;
     case 11: return d;
-    case 7: return (p ^ d) & 0xFFFFFF;
-    case 6: return ~d & 0xFFFFFF;
+    case 7: return p ^ d;
+    case 6: return ~d;
     }
     unsigned t = (unsigned)(r - 1);
     uint32_t o = 0;
@@ -1419,7 +1424,7 @@ static inline uint32_t rop2(int r, uint32_t p, uint32_t d)
     if (t & 2) o |= ~p & d;
     if (t & 4) o |= p & ~d;
     if (t & 8) o |= p & d;
-    return o & 0xFFFFFF;
+    return o;   /* all 32 bits, alpha too, as Windows' DIB engine */
 }
 static const uint8_t hatches[6][8] = {
     { 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00 },   /* HS_HORIZONTAL */
@@ -2343,13 +2348,13 @@ static inline uint32_t rop3(uint8_t rop, uint32_t P, uint32_t S, uint32_t D)
     case 0xCC: return S;
     case 0xF0: return P;
     case 0x00: return 0;
-    case 0xFF: return 0xFFFFFF;
-    case 0x55: return ~D & 0xFFFFFF;
-    case 0x5A: return (P ^ D) & 0xFFFFFF;
+    case 0xFF: return 0xFFFFFFFF;
+    case 0x55: return ~D;
+    case 0x5A: return P ^ D;
     case 0x66: return S ^ D;
     case 0x88: return S & D;
     case 0xEE: return S | D;
-    case 0x33: return ~S & 0xFFFFFF;
+    case 0x33: return ~S;
     case 0x44: return S & ~D;
     case 0xBB: return (~S | D);
     case 0xC0: return P & S;
@@ -2358,7 +2363,7 @@ static inline uint32_t rop3(uint8_t rop, uint32_t P, uint32_t S, uint32_t D)
     uint32_t o = 0;
     for (int i = 0; i < 8; i++)
         if ((rop >> i) & 1) o |= ((i & 4) ? P : ~P) & ((i & 2) ? S : ~S) & ((i & 1) ? D : ~D);
-    return o & 0xFFFFFF;
+    return o;   /* all 32 bits, alpha too, as Windows' DIB engine */
 }
 static bool rop_uses_src(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return ((r >> 2) ^ r) & 0x33; }
 static bool rop_uses_pat(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return ((r >> 4) ^ r) & 0x0F; }
@@ -2543,7 +2548,7 @@ static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, do
         if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
         if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
         if (mode == 4 && scaled && !src->mono_ddb) fetch_filtered(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s);
-        else fetch_scaled(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, r3 == 0xCC);
+        else fetch_scaled(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, true);
         sax0 = rx0; say0 = ry0; saw = rx1 - rx0;
     }
     bool convert = src && (src->mono_ddb || src->to_mono);
@@ -2600,29 +2605,28 @@ static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, do
                 for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, row[k]);
                 continue;
             }
-            if (!has_pat && S) {   /* the common source rops, one loop each */
-                const uint32_t m = 0xFFFFFF;
+            if (!has_pat && S) {   /* the common source rops, one loop each (on all 32 bits, as Windows) */
                 switch (r3) {
-                case 0x88: for (int k = 0; k < cnt; k++) row[k] = S[k] & row[k] & m; continue;      /* SRCAND */
-                case 0xEE: for (int k = 0; k < cnt; k++) row[k] = (S[k] | row[k]) & m; continue;    /* SRCPAINT */
-                case 0x66: for (int k = 0; k < cnt; k++) row[k] = (S[k] ^ row[k]) & m; continue;    /* SRCINVERT */
-                case 0x33: for (int k = 0; k < cnt; k++) row[k] = ~S[k] & m; continue;              /* NOTSRCCOPY */
-                case 0x44: for (int k = 0; k < cnt; k++) row[k] = S[k] & ~row[k] & m; continue;     /* SRCERASE */
-                case 0x11: for (int k = 0; k < cnt; k++) row[k] = ~(S[k] | row[k]) & m; continue;   /* NOTSRCERASE */
-                case 0xBB: for (int k = 0; k < cnt; k++) row[k] = (~S[k] | row[k]) & m; continue;   /* MERGEPAINT */
+                case 0x88: for (int k = 0; k < cnt; k++) row[k] = S[k] & row[k]; continue;      /* SRCAND */
+                case 0xEE: for (int k = 0; k < cnt; k++) row[k] = S[k] | row[k]; continue;      /* SRCPAINT */
+                case 0x66: for (int k = 0; k < cnt; k++) row[k] = S[k] ^ row[k]; continue;      /* SRCINVERT */
+                case 0x33: for (int k = 0; k < cnt; k++) row[k] = ~S[k]; continue;              /* NOTSRCCOPY */
+                case 0x44: for (int k = 0; k < cnt; k++) row[k] = S[k] & ~row[k]; continue;     /* SRCERASE */
+                case 0x11: for (int k = 0; k < cnt; k++) row[k] = ~(S[k] | row[k]); continue;   /* NOTSRCERASE */
+                case 0xBB: for (int k = 0; k < cnt; k++) row[k] = ~S[k] | row[k]; continue;     /* MERGEPAINT */
                 }
             }
             if (has_pat && pat.solid) {
                 uint32_t P = pat.color;
                 if (r3 == 0xF0) { for (int k = 0; k < cnt; k++) row[k] = P; continue; }
-                if (S) for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, S[k] & 0xFFFFFF, row[k]);
+                if (S) for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, S[k], row[k]);
                 else for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, 0, row[k]);
                 continue;
             }
             for (int k = 0; k < cnt; k++) {
                 uint32_t P = 0;
                 if (has_pat) { uint32_t c; P = brush_px(&pat, x0 + k, yy, &c) ? c : 0; }
-                row[k] = rop3(r3, P, S ? S[k] & 0xFFFFFF : 0, row[k]);
+                row[k] = rop3(r3, P, S ? S[k] : 0, row[k]);
             }
         }
     }

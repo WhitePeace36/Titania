@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -432,6 +433,13 @@ static void test_blits(void)
     CHECK(BitBlt(d, 0, 0, 8, 1, c16, 0, 0, SRCCOPY) && PX(dp, 16, 0, 0) == 0x10FF08 && PX(dp, 16, 0, 1) == 0x10FF08);
     CHECK(SetPixel(b8, 1, 1, RGB(250, 0, 0)) == RGB(255, 0, 0) && bb[9] == 2);   /* SetPixel returns the colour set */
     CHECK(GetNearestColor(b8, RGB(0, 200, 30)) == RGB(0, 255, 0) && GetNearestColor(d, RGB(1, 2, 3)) == RGB(1, 2, 3));
+    /* rops work on all 32 bits of a 32 bpp pixel, alpha too (they masked it to 0) */
+    clear(dp, 256, 0);
+    SetROP2(d, R2_NOT); MoveToEx(d, 0, 0, NULL); LineTo(d, 4, 0); SetROP2(d, R2_COPYPEN);
+    CHECK(dp[0] == 0xFFFFFFFF && dp[3] == 0xFFFFFFFF && dp[4] == 0);
+    clear(sp, 64, 0x80102030); clear(dp, 256, 0x01000001);
+    CHECK(BitBlt(d, 0, 0, 2, 1, s, 0, 0, SRCINVERT) && dp[0] == 0x81102031 && dp[2] == 0x01000001);
+    CHECK(PatBlt(d, 0, 1, 2, 1, DSTINVERT) && dp[16] == 0xFEFFFFFE);
     /* fills and stretches into an 8 bpp bitmap keep the pixels around them (only the area drawn on is converted) */
     memset(bb, 3, 16);
     RECT fr = { 2, 0, 4, 1 };
