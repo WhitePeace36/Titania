@@ -199,15 +199,23 @@ EVP_PKEY *rsa_from_pubkeyblob(const BYTE *d, size_t n)
     return rsa_from(E, 4, N.data(), (ULONG)ml, nullptr, 0, nullptr, 0);
 }
 bool capi_is_prov(ULONG_PTR h) { return as_prov(h) != nullptr; }
-EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec)
+EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *exportable)
 {
     capi_prov *p = as_prov(h);
     if (!p || (spec != 1 && spec != 2)) return nullptr;
     tt::ScopedLock l(p->lock);
     if (p->keys[spec]) EVP_PKEY_up_ref(p->keys[spec]);
+    if (exportable) *exportable = p->keys[spec] && p->exportable[spec];
     return p->keys[spec];
 }
-EVP_PKEY *capi_key_pkey(ULONG_PTR h) { capi_key *k = as_ckey(h); if (!k || !k->pk) return nullptr; EVP_PKEY_up_ref(k->pk); return k->pk; }
+EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
+{
+    capi_key *k = as_ckey(h);
+    if (!k || !k->pk) return nullptr;
+    EVP_PKEY_up_ref(k->pk);
+    if (exportable) *exportable = k->flags & CRYPT_EXPORTABLE_;
+    return k->pk;
+}
 bool capi_import_pkey(ULONG_PTR h, EVP_PKEY *k, DWORD spec, bool exportable, DWORD *err)
 {
     capi_prov *p = as_prov(h);

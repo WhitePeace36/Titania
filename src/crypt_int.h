@@ -209,10 +209,10 @@ void *system_store_open_loc(const char *name, bool machine);
 /* ---- keys ---- */
 /* the RSA/EC private key behind a CSP container or a CNG key (EVP_PKEY_up_ref'd), nullptr when none */
 EVP_PKEY *capi_container_key(const std::string &container, DWORD keyspec, bool machine, DWORD *err);
-EVP_PKEY *capi_key_pkey(ULONG_PTR hkey);
+EVP_PKEY *capi_key_pkey(ULONG_PTR hkey, bool *exportable = nullptr);   /* exportable: CRYPT_EXPORTABLE */
 ULONG_PTR capi_open_container(const WCHAR *container, const WCHAR *provider, DWORD provtype, DWORD flags, DWORD *err);
 bool capi_import_pkey(ULONG_PTR hprov, EVP_PKEY *k, DWORD keyspec, bool exportable, DWORD *err);   /* store a key pair in the container */
-EVP_PKEY *capi_prov_key(ULONG_PTR hprov, DWORD keyspec);       /* the container's key pair of this spec */
+EVP_PKEY *capi_prov_key(ULONG_PTR hprov, DWORD keyspec, bool *exportable = nullptr);       /* the container's key pair of this spec */
 bool capi_is_prov(ULONG_PTR h);
 bool ncrypt_is_key(ULONG_PTR h);
 EVP_PKEY *ncrypt_key_pkey(ULONG_PTR h);

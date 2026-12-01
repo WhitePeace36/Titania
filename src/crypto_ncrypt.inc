@@ -1139,13 +1139,17 @@ static WINAPI LONG tt_NCryptTranslateHandle(ULONG_PTR *prov, ULONG_PTR *key, ULO
     *key = 0;
     if (prov) *prov = 0;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    EVP_PKEY *pk = legacy_key ? cr::capi_key_pkey(legacy_key) : cr::capi_prov_key(legacy_prov, spec);
+    bool exportable = false;
+    EVP_PKEY *pk = legacy_key ? cr::capi_key_pkey(legacy_key, &exportable) : cr::capi_prov_key(legacy_prov, spec, &exportable);
     if (!pk) return legacy_key || cr::capi_is_prov(legacy_prov) ? NTE_BAD_KEYSET___ : NTE_INVALID_HANDLE__;
+    if (!EVP_PKEY_is_a(pk, "RSA")) { EVP_PKEY_free(pk); return NTE_NOT_SUPPORTED__; }   /* the CSPs here hold RSA keys only */
     nc_prov *p = nc_prov_new();
     nc_key *k = new nc_key();
     k->prov = nc_prov_ref(p);
     k->alg = "RSA"; k->finalized = true; k->keyspec = spec; k->k = akey_of(pk, "RSA");
-    k->export_policy = NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT;   /* what the CSP allowed, checked by its own export */
+    /* the CSP key's own exportability (CRYPT_EXPORTABLE) carries over (bug: every translated key was
+     * plaintext-exportable, so a non-exportable CSP key left through NCryptExportKey) */
+    k->export_policy = exportable ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : 0;
     EVP_PKEY_free(pk);
     nc_register(k);
     *key = (ULONG_PTR)k;
