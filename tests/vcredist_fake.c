@@ -1,8 +1,16 @@
-/* A stand-in for Microsoft's vc_redist.<arch>.exe in tests/vcredist.sh (no network in unit tests):
- * signed by the test's own root, it leaves in the prefix what the real bundle leaves there: the
- * Runtimes\<arch> key and msvcp140/vcruntime140 in system32 (x64) or SysWOW64 (x86). The arch comes
- * from its file name. VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
- * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt.
+/* A stand-in for Microsoft's redistributable installers in tests/vcredist.sh (no network in unit
+ * tests): signed by the test's own root, it leaves in the prefix what the real installer leaves there.
+ * Which one it plays comes from its file name, the name src/redist.cpp caches it under:
+ *   vc_redist.<arch>.exe  VC++ 2015-2022: the 14.0 Runtimes\<arch> key, msvcp140/vcruntime140 in system32 (x64) or
+ *                         SysWOW64 (x86); wants /install /quiet /norestart
+ *   vc2012/vc2013.<arch>  the 11.0/12.0 Runtimes\<arch> key, msvcr/msvcp/mfc 110/120; the same switches
+ *   vc2010.<arch>         10.0\VC\VCRedist\<arch>, msvcr100/msvcp100/mfc100; wants /q /norestart
+ *   vc2005/vc2008.<arch>  the Microsoft.VC80/VC90.CRT and .MFC side-by-side assemblies in C:\windows\winsxs with their
+ *                         manifests in winsxs\Manifests; vc2008 wants /q, vc2005 /q:a /c:"msiexec /i vcredist.msi /qn"
+ * The DLLs are copies of VCFAKE_DLL (a Windows path) when that is set, else of this program.
+ * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
+ * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
+ * (C:\<id>fake_<arch>.txt for the others).
  * `vcredist_fake.exe /open URL` instead: ShellExecute(URL) and exit (tests/detach.sh: the desktop handler it starts
  * must not keep the program's pipes). */
 #include <windows.h>
@@ -18,16 +26,21 @@ int main(int argc, char **argv)
         printf("ShellExecute %s\n", r > 32 ? "ok" : "failed");
         return r > 32 ? 0 : 1;
     }
-    char self[MAX_PATH], cl[1024] = "";
+    char self[MAX_PATH], src[MAX_PATH], cl[1024] = "";
     GetModuleFileNameA(NULL, self, MAX_PATH);
     const char *base = strrchr(self, '\\') ? strrchr(self, '\\') + 1 : self;
     const char *arch = strstr(base, "x86") ? "x86" : "x64";
-    int install = 0, quiet = 0, norestart = 0;
+    int year = !strncmp(base, "vc20", 4) ? atoi(base + 2) : 2015;
+    int ver = year == 2005 ? 80 : year == 2008 ? 90 : year == 2010 ? 100 : year == 2012 ? 110 : year == 2013 ? 120 : 140;
+    int install = 0, quiet = 0, norestart = 0, q = 0, qa = 0, cmsi = 0;
     for (int i = 1; i < argc; i++) {
         install |= !strcmp(argv[i], "/install"); quiet |= !strcmp(argv[i], "/quiet"); norestart |= !strcmp(argv[i], "/norestart");
+        q |= !strcmp(argv[i], "/q"); qa |= !strcmp(argv[i], "/q:a"); cmsi |= !strcmp(argv[i], "/c:msiexec /i vcredist.msi /qn");
         strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " ");
     }
-    char logp[64]; snprintf(logp, sizeof logp, "C:\\vcfake_%s.txt", arch);
+    char logp[64];
+    if (ver == 140) snprintf(logp, sizeof logp, "C:\\vcfake_%s.txt", arch);
+    else snprintf(logp, sizeof logp, "C:\\vc%dfake_%s.txt", year, arch);
     FILE *f = fopen(logp, "a");
     if (f) { fprintf(f, "%s\n", cl); fclose(f); }
     char ev[16];
@@ -38,23 +51,65 @@ int main(int argc, char **argv)
             if (!strcmp(argv[i], "/log") && (f = fopen(argv[i + 1], "a"))) { fprintf(f, "[0001:0002][2026-11-30T12:00:00]i007: Exit code: 0x%x, restarting: No\n", atoi(ev)); fclose(f); }
         return atoi(ev);
     }
-    if (!install || !quiet || !norestart) return 87;
-    char key[128]; snprintf(key, sizeof key, "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\%s", arch);
+    if (!GetEnvironmentVariableA("VCFAKE_DLL", src, sizeof src)) strcpy(src, self);
+    if (ver <= 90) {   /* side-by-side assemblies, the Vista layout */
+        if (ver == 80 ? !(qa && cmsi) : !q) return 87;
+        const char *sarch = !strcmp(arch, "x64") ? "amd64" : "x86", *full = ver == 80 ? "8.0.50727.6195" : "9.0.30729.6161";
+        static const char *const asms[2] = { "CRT", "MFC" };
+        CreateDirectoryA("C:\\windows\\winsxs", NULL); CreateDirectoryA("C:\\windows\\winsxs\\Manifests", NULL);
+        for (int a = 0; a < 2; a++) {
+            char key[160], p[MAX_PATH];
+            snprintf(key, sizeof key, "%s_microsoft.vc%d.%s_1fc8b3b9a1e18e3b_%s_none_0123456789abcdef", sarch, ver, a ? "mfc" : "crt", full);
+            snprintf(p, sizeof p, "C:\\windows\\winsxs\\%s", key);
+            CreateDirectoryA(p, NULL);
+            const char *dlls[2] = { a ? "mfc%d.dll" : "msvcr%d.dll", a ? "mfc%du.dll" : "msvcp%d.dll" };
+            char list[256] = "";
+            for (int i = 0; i < 2; i++) {
+                char n[32], dst[MAX_PATH]; snprintf(n, sizeof n, dlls[i], ver);
+                snprintf(dst, sizeof dst, "%s\\%s", p, n);
+                if (!CopyFileA(src, dst, FALSE)) return 1603;
+                snprintf(list + strlen(list), sizeof list - strlen(list), "<file name=\"%s\"/>", n);
+            }
+            snprintf(p, sizeof p, "C:\\windows\\winsxs\\Manifests\\%s.manifest", key);
+            if (!(f = fopen(p, "w"))) return 1603;
+            fprintf(f, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+                       "<assemblyIdentity type=\"win32\" name=\"Microsoft.VC%d.%s\" version=\"%s\" processorArchitecture=\"%s\" publicKeyToken=\"1fc8b3b9a1e18e3b\"/>%s</assembly>\n",
+                    ver, asms[a], full, sarch, list);
+            fclose(f);
+            /* the publisher policy: every earlier 8.0/9.0 build is redirected to this one */
+            snprintf(p, sizeof p, "C:\\windows\\winsxs\\Manifests\\%s_policy.%d.0.microsoft.vc%d.%s_1fc8b3b9a1e18e3b_%s_none_0123456789abcdef.manifest", sarch, ver / 10, ver,
+                     a ? "mfc" : "crt", full);
+            if (!(f = fopen(p, "w"))) return 1603;
+            fprintf(f, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+                       "<assemblyIdentity type=\"win32-policy\" name=\"policy.%d.0.Microsoft.VC%d.%s\" version=\"%s\" processorArchitecture=\"%s\" publicKeyToken=\"1fc8b3b9a1e18e3b\"/>"
+                       "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.VC%d.%s\" processorArchitecture=\"%s\" publicKeyToken=\"1fc8b3b9a1e18e3b\"/>"
+                       "<bindingRedirect oldVersion=\"%d.0.0.0-%s\" newVersion=\"%s\"/></dependentAssembly></dependency></assembly>\n",
+                    ver / 10, ver, asms[a], full, sarch, ver, asms[a], sarch, ver / 10, full, full);
+            fclose(f);
+        }
+        return 0;
+    }
+    if (ver == 100 ? !(q && norestart) : !(install && quiet && norestart)) return 87;
+    char key[128];
+    if (ver == 100) snprintf(key, sizeof key, "SOFTWARE\\Microsoft\\VisualStudio\\10.0\\VC\\VCRedist\\%s", arch);
+    else snprintf(key, sizeof key, "SOFTWARE\\Microsoft\\VisualStudio\\%d.0\\VC\\Runtimes\\%s", ver / 10, arch);
     HKEY k;
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1603;
-    DWORD one = 1, major = 14, minor = 99, bld = 12345, rbld = 0;
+    DWORD one = 1, major = (DWORD)ver / 10, minor = ver == 140 ? 99 : 0, bld = ver == 140 ? 12345 : ver == 100 ? 40219 : ver == 110 ? 61030 : 40664, rbld = 0;
+    char vs[32]; snprintf(vs, sizeof vs, ver == 100 ? "v%lu.%lu.%lu.325" : "v%lu.%lu.%lu.00", major, minor, bld);
     RegSetValueExA(k, "Installed", 0, REG_DWORD, (BYTE *)&one, 4);
     RegSetValueExA(k, "Major", 0, REG_DWORD, (BYTE *)&major, 4);
     RegSetValueExA(k, "Minor", 0, REG_DWORD, (BYTE *)&minor, 4);
     RegSetValueExA(k, "Bld", 0, REG_DWORD, (BYTE *)&bld, 4);
     RegSetValueExA(k, "Rbld", 0, REG_DWORD, (BYTE *)&rbld, 4);
-    RegSetValueExA(k, "Version", 0, REG_SZ, (BYTE *)"v14.99.12345.00", 16);
+    RegSetValueExA(k, "Version", 0, REG_SZ, (BYTE *)vs, (DWORD)strlen(vs) + 1);
     RegCloseKey(k);
     const char *dir = !strcmp(arch, "x64") ? "C:\\windows\\system32" : "C:\\windows\\SysWOW64";
-    const char *dlls[] = { "msvcp140.dll", "vcruntime140.dll" };
-    for (int i = 0; i < 2; i++) {
-        char dst[MAX_PATH]; snprintf(dst, sizeof dst, "%s\\%s", dir, dlls[i]);
-        if (!CopyFileA(self, dst, FALSE)) return 1603;
+    const char *dlls[3] = { ver == 140 ? "msvcp140.dll" : "msvcp%d.dll", ver == 140 ? "vcruntime140.dll" : "msvcr%d.dll", ver == 140 ? NULL : "mfc%d.dll" };
+    for (int i = 0; i < 3 && dlls[i]; i++) {
+        char n[32], dst[MAX_PATH]; snprintf(n, sizeof n, dlls[i], ver);
+        snprintf(dst, sizeof dst, "%s\\%s", dir, n);
+        if (!CopyFileA(src, dst, FALSE)) return 1603;
     }
     return 0;
 }

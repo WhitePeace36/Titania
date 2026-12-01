@@ -140,9 +140,57 @@ P=$T/g4; TITANIA_REDIST_SHA256_VC2015_X64=$(printf %064d 1) "$R" --install-redis
 ck "cache against the pin" '[ $rc -ne 0 ] && grep -q "x64: the cached installer is damaged (the file does not have the expected SHA-256" "$T/out" && [ ! -e "$P/drive_c/vcfake_x64.txt" ]'
 urls good.exe; unset TITANIA_REDIST_URL_VC2015_X64 TITANIA_REDIST_URL_VC2015_X86
 
-# --clean-cache removes the installers too
+# the older VC++ runtimes (entries vc2005 ... vc2013): their own switches, checks, state and cache files
+leg() { _id=$1; _p=$2; _pin=${3:--}; _ID=$(printf %s "$_id" | tr a-z A-Z); shift 3 2>/dev/null || shift 2
+    env "TITANIA_REDIST_URL_${_ID}_X64=file://$S/good.exe" "TITANIA_REDIST_URL_${_ID}_X86=file://$S/good.exe" \
+        "TITANIA_REDIST_SHA256_${_ID}_X64=$_pin" "TITANIA_REDIST_SHA256_${_ID}_X86=$_pin" "$@" "$R" --install-redist "$_id" "$_p" >"$T/out" 2>&1; }
+lstate() { grep -q "^state=$3\$" "$1/redist-$2.state" 2>/dev/null; }
+rm -rf "$C"; P=$T/leg
+for c in "vc2010|10.0.40219|/q /norestart |msvcp100.dll" "vc2012|11.0.61030|/install /quiet /norestart /log C:.windows.temp.redist-vc2012_x64.log |mfc110.dll" \
+         "vc2013|12.0.40664|/install /quiet /norestart /log C:.windows.temp.redist-vc2013_x64.log |msvcr120.dll"; do
+    id=${c%%|*}; r=${c#*|}; v=${r%%|*}; r=${r#*|}; cl=${r%%|*}; dll=${r#*|}
+    leg $id "$P"; rc=$?
+    ck "$id installs" '[ $rc -eq 0 ] && grep -q "is installed (x64 $v, x86 $v)" "$T/out" && lstate "$P" $id installed'
+    ck "$id: silent switches, DLLs in both system directories, cache file" 'grep -q "^$cl.\$" "$P/drive_c/${id}fake_x64.txt" &&
+        [ -f "$P/drive_c/windows/system32/$dll" ] && [ -f "$P/drive_c/windows/SysWOW64/$dll" ] && [ -f "$C/$id.x86.exe" ]'
+    leg $id "$P"; rc=$?
+    ck "$id: a second run skips what is there" '[ $rc -eq 0 ] && grep -q "x86: $v is already installed" "$T/out" && [ "$(wc -l <"$P/drive_c/${id}fake_x86.txt")" -eq 1 ]'
+done
+ck "the entries keep their state apart (vc2015 was never asked for here)" '[ ! -e "$P/vcredist.state" ] && [ -e "$P/redist-vc2010.log" ]'
+# 2005 and 2008 are side-by-side assemblies: the check is the assembly in winsxs with its manifest
+for c in "vc2005|8.0.50727|/q:a /c:msiexec /i vcredist.msi /qn |vc80" "vc2008|9.0.30729|/q |vc90"; do
+    id=${c%%|*}; r=${c#*|}; v=${r%%|*}; r=${r#*|}; cl=${r%%|*}; a=${r#*|}
+    leg $id "$P"; rc=$?
+    ck "$id installs (side-by-side assemblies)" '[ $rc -eq 0 ] && grep -q "is installed (x64 $v, x86 $v)" "$T/out" && lstate "$P" $id installed &&
+        ls "$P/drive_c/windows/winsxs/" | grep -q "^amd64_microsoft.$a.crt_1fc8b3b9a1e18e3b_" && ls "$P/drive_c/windows/winsxs/Manifests" | grep -q "^x86_microsoft.$a.mfc_.*manifest$"'
+    ck "$id: its command line arrives as written (quotes kept together)" 'grep -q "^$cl.\$" "$P/drive_c/${id}fake_x86.txt"'
+done
+# an assembly without its manifest (or of an older build) is not an installed runtime
+P2=$T/leg2; leg vc2008 "$P2"
+rm -f "$P2"/drive_c/windows/winsxs/Manifests/x86_microsoft.vc90.crt_*.manifest
+leg vc2008 "$P2" - VCFAKE_EXIT=0; rc=$?
+ck "vc2008: a winsxs directory without its manifest does not count" '[ $rc -ne 0 ] && grep -q "x64: 9.0.30729 is already installed" "$T/out" &&
+    grep -q "x86 installer exited with 0 but the runtime is not registered" "$T/out" && lstate "$P2" vc2008 failed'
+P2=$T/leg3; leg vc2008 "$P2"
+for d in "$P2"/drive_c/windows/winsxs/amd64_microsoft.vc90.*_9.0.30729.6161_none_0123456789abcdef; do mv "$d" "$(printf %s "$d" | sed s/9.0.30729.6161/9.0.21022.8/)"; done
+for d in "$P2"/drive_c/windows/winsxs/Manifests/amd64_microsoft.vc90.*.manifest; do mv "$d" "$(printf %s "$d" | sed s/9.0.30729.6161/9.0.21022.8/)"; done
+leg vc2008 "$P2" - VCFAKE_EXIT=0; rc=$?
+ck "vc2008: an older build of the assembly does not count" '[ $rc -ne 0 ] && grep -q "x64 installer exited with 0 but the runtime is not registered" "$T/out"'
+# the pins are in force: whatever else the official URL serves is refused, cached or run nowhere
+rm -rf "$C"; P2=$T/leg4
+for id in vc2005 vc2008 vc2010 vc2012 vc2013; do
+    ID=$(printf %s $id | tr a-z A-Z)
+    env "TITANIA_REDIST_URL_${ID}_X64=file://$S/good.exe" "TITANIA_REDIST_URL_${ID}_X86=file://$S/good.exe" "$R" --install-redist $id "$P2" >"$T/out" 2>&1; rc=$?
+    ck "$id: another file than the pinned one is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/$id.x64.exe" ] && [ ! -e "$P2/drive_c/${id}fake_x64.txt" ]'
+done
+out=$("$R" --list-redist "$P" 2>&1)
+ck "--list-redist: all six, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 6 ] && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
+    printf "%s" "$out" | grep -q "^vc2015 .*: not installed$"'
+leg vc2010 "$T/leg5"
+
+# --clean-cache removes the installers too, of every entry
 [ -f "$C/vc_redist.x64.exe" ] || inst "$T/p5"
 out=$("$R" --clean-cache 2>&1); rc=$?
-ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 2 cached redistributable installers" && [ ! -e "$C" ]'
+ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 4 cached redistributable installers" && [ ! -e "$C" ]'
 
 [ $fails -eq 0 ] && echo "VCREDIST OK"

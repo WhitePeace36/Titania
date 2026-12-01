@@ -115,6 +115,43 @@ const char MS_ROOT_2011[] =
     "SB/c9O+lxbtVGjhjhE63bK2VVOxlIhBJF7jAHscPrFRH\n"
     "-----END CERTIFICATE-----\n";
 
+/* Microsoft Root Certificate Authority (2001; SHA-256 885DE64C...102D4077, SHA-1 CDD4EEAE...8030C072), the root of
+ * Microsoft's older code-signing chain (Microsoft Code Signing PCA -> Microsoft Corporation, SHA-1
+ * signatures): the VC++ 2012 and 2013 redistributables */
+const char MS_ROOT_2001[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIFmTCCA4GgAwIBAgIQea0WoUqgpa1Mc1j0BxMuZTANBgkqhkiG9w0BAQUFADBf\n"
+    "MRMwEQYKCZImiZPyLGQBGRYDY29tMRkwFwYKCZImiZPyLGQBGRYJbWljcm9zb2Z0\n"
+    "MS0wKwYDVQQDEyRNaWNyb3NvZnQgUm9vdCBDZXJ0aWZpY2F0ZSBBdXRob3JpdHkw\n"
+    "HhcNMDEwNTA5MjMxOTIyWhcNMjEwNTA5MjMyODEzWjBfMRMwEQYKCZImiZPyLGQB\n"
+    "GRYDY29tMRkwFwYKCZImiZPyLGQBGRYJbWljcm9zb2Z0MS0wKwYDVQQDEyRNaWNy\n"
+    "b3NvZnQgUm9vdCBDZXJ0aWZpY2F0ZSBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEB\n"
+    "AQUAA4ICDwAwggIKAoICAQDzXfqAZ9Rap6kMLJAg0DUIPHWEzbcHiZyJ2t7Ow2D6\n"
+    "kWhanpRxKRh2fMLgyCV2lA5Y+gQ0Nubfr/eAuulYCyuT5Z0F43cikfc0ZDwikR1e\n"
+    "4QmQvBT+/HVYGeF5tweSo66IWQjYnwfKA1j8aCltMtfSqMtL/OELSDJP5uu4rU/k\n"
+    "XG8TlJnbldV126gat5SRtHdb9UgMj2p5fRRwBH1tr5D12nDYR7e/my9s5wW34RFg\n"
+    "rHmRFHzF1qbk4X7Vw37lktI8ALU2gt554W3ztW74nzPJy1J9c5g224uha6KVl5uj\n"
+    "3sJNJv8GlmclBsjnrOTuEjOVMZnINQhONMp5U9W1vmMyWUA2wKVOBE0921sHM+RY\n"
+    "v+8/U2TYQlk1V/0PRXwkBE2e1jh0EZcikM5oRHSSb9VLb7CG48c2QqDQ/MHAWvmj\n"
+    "YbkwR3GWChawkcBCle8Qfyhq4yofseTNAz93cQTHIPxJDx1FiKTXy36IrY4t7EXb\n"
+    "xFEEySr87IaemhGXW97OU4jm4rf9rJXCKEDb7wSQ34EzOdmyRaUjhwalVYkxuwYt\n"
+    "YA5BGH0fLrWXyxHrFdUkpZTvFRSJ/Utz+jJb/NEzAPlZYnAHMuouq0Ate8rdIWcb\n"
+    "MJmPFqojqEHRsG4RmzbE3kB0nOFYZcFgHnpbOMiPuwQmfNQWQOW2a2yqhv0Av87B\n"
+    "NQIDAQABo1EwTzALBgNVHQ8EBAMCAcYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E\n"
+    "FgQUDqyCYEBWJ5flJRP8KuEKU5VZ5KQwEAYJKwYBBAGCNxUBBAMCAQAwDQYJKoZI\n"
+    "hvcNAQEFBQADggIBAMURTQM6YN1dUhF3j7K7NsiyBb+0t6jYIJ1cEwO2HCL6BhM1\n"
+    "tshj1JpHbyZX0lXxBLEmX9apUGigvNK4bszD6azfGc14rFl0rGY0NsQbPmw4TDMO\n"
+    "MBINoyb+UVMA/69aToQNDx/kbQUuToVLjWwzb1TSZKu/UK99ejmgN+1jAw/8EwbO\n"
+    "FjbUVDuVG1FiOuVNF9QFOZKaJ6hbqr3su77jIIlgcWxWs6UT0G0OI36VA+1oPfLY\n"
+    "Y7hrTbboMLXhypRL96KqXZkwsj2nwlFsKCABJCcrSwC3nRFrcL6yEIK8DJto0I07\n"
+    "JIeqmShynTNfWZC99d6TnjpiWjQ54ohVHbkGsMGJay3XacMZEjaE0Mmg2v8vaXiy\n"
+    "5Xra69cMwPe9Yxe4ORM4ojZbe/KFVmodZGLBOOKqv1FmopT1EpxmIhBr8rcwki3y\n"
+    "KfA9OxRDaKLxnCk3y844ICVtfGfzfiQSJAMIgUfspZ6X9RjXz7vV73aW7/3O21ad\n"
+    "laBC+ZdY4dcxItNfWeY+biIA6kOEtiXb2fMIVmjAZGsdfOy2k6JiV24u2OdYj8Qx\n"
+    "SSbd3ik1h/UwcXBbFDxpvYkSfesuo/7Yf56CWlIKK8FDK9kwiJ/IEPuJjeahhXUz\n"
+    "fmye23MTZGJppS99ypZtn/gETTCSPW4hFCHJPeDD/YprnUr90aGdmUN3P7Da\n"
+    "-----END CERTIFICATE-----\n";
+
 /* ------------------------------------------------------------------ small helpers */
 
 bool is_file(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
@@ -393,6 +430,7 @@ enum : unsigned { ROOT_MS_2011 = 1, ROOT_MS_2001 = 2 };
 struct Root { unsigned bit; const char *pem; size_t len; };
 const Root ROOTS[] = {
     { ROOT_MS_2011, MS_ROOT_2011, sizeof MS_ROOT_2011 - 1 },
+    { ROOT_MS_2001, MS_ROOT_2001, sizeof MS_ROOT_2001 - 1 },
 };
 
 /* what an installed entry leaves in the prefix, per architecture (%ARCH% is x64 or x86):
@@ -434,6 +472,56 @@ const Entry ENTRIES[] = {
       { { CHK_REG, "software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcp140.dll", nullptr },
         { CHK_FILE, "vcruntime140.dll", nullptr } },
       "vc_redist", "vcredist", "Programs use Titania's builtin C++ runtime", "titania --install-vcredist" },
+    /* The older VC++ runtimes: installed when a program asks for one of their DLLs. Their files no longer change, so the
+     * SHA-256 is pinned. 2005 and 2008 install side-by-side assemblies (winsxs), the others into the system directories. */
+    { "vc2005", "Microsoft Visual C++ 2005 SP1 (MFC security update) runtime", "the Microsoft Visual C++ 2005 runtime", "Microsoft's Visual C++ 2005 runtime", "8.0.50727.6195",
+      { { "https://download.microsoft.com/download/8/B/4/8B42259F-5D70-43F4-AC2E-4B208FD8D66A/vcredist_x64.EXE",
+          "4487570bd86e2e1aac29db2a1d0a91eb63361fcaac570808eb327cd4e0e2240d" },
+        { "https://download.microsoft.com/download/8/B/4/8B42259F-5D70-43F4-AC2E-4B208FD8D66A/vcredist_x86.EXE",
+          "8648c5fc29c44b9112fe52f9a33f80e7fc42d10f3b5b42b2121542a13e44adfd" } },
+      ROOT_MS_2011, "/O=Microsoft Corporation",
+      "msvcr80 msvcp80 msvcm80 mfc80* mfcm80* atl80 vcomp", "/q:a /c:\"msiexec /i vcredist.msi /qn\"", nullptr, false, false,
+      { { CHK_SXS, "microsoft.vc80.crt", "msvcr80.dll" }, { CHK_SXS, "microsoft.vc80.mfc", "mfc80.dll" } },
+      "vc2005", "redist-vc2005", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2005" },
+    { "vc2008", "Microsoft Visual C++ 2008 SP1 (MFC security update) runtime", "the Microsoft Visual C++ 2008 runtime", "Microsoft's Visual C++ 2008 runtime", "9.0.30729.6161",
+      { { "https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x64.exe",
+          "c5e273a4a16ab4d5471e91c7477719a2f45ddadb76c7f98a38fa5074a6838654" },
+        { "https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x86.exe",
+          "8742bcbf24ef328a72d2a27b693cc7071e38d3bb4b9b44dec42aa3d2c8d61d92" } },
+      ROOT_MS_2011, "/O=Microsoft Corporation",
+      "msvcr90 msvcp90 msvcm90 mfc90* mfcm90* atl90 vcomp90", "/q", nullptr, false, false,
+      { { CHK_SXS, "microsoft.vc90.crt", "msvcr90.dll" }, { CHK_SXS, "microsoft.vc90.mfc", "mfc90.dll" } },
+      "vc2008", "redist-vc2008", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2008" },
+    { "vc2010", "Microsoft Visual C++ 2010 SP1 (MFC security update) runtime", "the Microsoft Visual C++ 2010 runtime", "Microsoft's Visual C++ 2010 runtime", "10.0.40219.325",
+      { { "https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x64.exe",
+          "f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3" },
+        { "https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x86.exe",
+          "99dce3c841cc6028560830f7866c9ce2928c98cf3256892ef8e6cf755147b0d8" } },
+      ROOT_MS_2011, "/O=Microsoft Corporation",
+      "msvcr100 msvcp100 mfc100* mfcm100* atl100 vcomp100", "/q /norestart", nullptr, false, false,
+      { { CHK_REG, "software\\microsoft\\visualstudio\\10.0\\vc\\vcredist\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr100.dll", nullptr },
+        { CHK_FILE, "msvcp100.dll", nullptr }, { CHK_FILE, "mfc100.dll", nullptr } },
+      "vc2010", "redist-vc2010", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2010" },
+    { "vc2012", "Microsoft Visual C++ 2012 Update 4 runtime", "the Microsoft Visual C++ 2012 runtime", "Microsoft's Visual C++ 2012 runtime", "11.0.61030.0",
+      { { "https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe",
+          "681be3e5ba9fd3da02c09d7e565adfa078640ed66a0d58583efad2c1e3cc4064" },
+        { "https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x86.exe",
+          "b924ad8062eaf4e70437c8be50fa612162795ff0839479546ce907ffa8d6e386" } },
+      ROOT_MS_2001, "/O=Microsoft Corporation",
+      "msvcr110 msvcp110 mfc110* mfcm110* atl110 vcomp110 vccorlib110 vcamp110", "/install /quiet /norestart", "/log", true, false,
+      { { CHK_REG, "software\\microsoft\\visualstudio\\11.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr110.dll", nullptr },
+        { CHK_FILE, "msvcp110.dll", nullptr }, { CHK_FILE, "mfc110.dll", nullptr } },
+      "vc2012", "redist-vc2012", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2012" },
+    { "vc2013", "Microsoft Visual C++ 2013 Update 5 (12.0.40664) runtime", "the Microsoft Visual C++ 2013 runtime", "Microsoft's Visual C++ 2013 runtime", "12.0.40664.0",
+      { { "https://aka.ms/highdpimfc2013x64enu",
+          "a4bba7701e355ae29c403431f871a537897c363e215cafe706615e270984f17c" },
+        { "https://aka.ms/highdpimfc2013x86enu",
+          "53b605d1100ab0a88b867447bbf9274b5938125024ba01f5105a9e178a3dcdbd" } },
+      ROOT_MS_2001, "/O=Microsoft Corporation",
+      "msvcr120 msvcp120 mfc120* mfcm120* atl120 vcomp120 vccorlib120 vcamp120", "/install /quiet /norestart", "/log", true, false,
+      { { CHK_REG, "software\\microsoft\\visualstudio\\12.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr120.dll", nullptr },
+        { CHK_FILE, "msvcp120.dll", nullptr }, { CHK_FILE, "mfc120.dll", nullptr } },
+      "vc2013", "redist-vc2013", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2013" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -724,6 +812,10 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     if (e.log_opt) { a.push_back(e.log_opt); a.push_back(winlog); }
     RunOpts o;
     o.set_env = { "TITANIA_PREFIX=" + prefix, "TITANIA_VCREDIST=0" };
+    if (strchr(e.args, '"')) {   /* quoting of its own (IExpress: /c:"command"): the command line verbatim, not rebuilt from argv */
+        a.resize(3);
+        o.set_env.push_back(std::string("TITANIA_RAW_ARGS=") + e.args + (e.log_opt ? std::string(" ") + e.log_opt + " " + winlog : ""));
+    }
     if (background) o.unset_env = { "WAYLAND_DISPLAY" };   /* quiet: no window should appear anyway */
     if (out.log) o.out_fd = fileno(out.log);
     o.timeout = INSTALL_TIMEOUT;

@@ -787,6 +787,17 @@ packages through Titania's `msi.dll`. Its checks are
 builtins. The registry has a single view (no `WOW6432Node` redirection), so the x86 and x64 keys and
 both bundles' uninstall entries sit side by side in it.
 
+The older VC++ runtimes are entries of the same table, installed when a program asks for one of their
+DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pinned by SHA-256.
+
+| id | runtime | installer and silent switches | signed under | checks |
+|---|---|---|---|---|
+| `vc2005` | 2005 SP1 MFC security update, 8.0.50727.6195 | IExpress + MSI: `/q:a /c:"msiexec /i vcredist.msi /qn"` | Root 2011 | `Microsoft.VC80.CRT` and `.MFC` in `winsxs` |
+| `vc2008` | 2008 SP1 MFC security update, 9.0.30729.6161 | SFX + `install.exe` + MSI: `/q` | Root 2011 | `Microsoft.VC90.CRT` and `.MFC` in `winsxs` |
+| `vc2010` | 2010 SP1 MFC security update, 10.0.40219.325 | VS setup engine: `/q /norestart` | Root 2011 | `10.0\VC\VCRedist\<arch>` `Installed`=1, msvcr100/msvcp100/mfc100 |
+| `vc2012` | 2012 Update 4, 11.0.61030 | Burn: `/install /quiet /norestart /log` | Microsoft Root Certificate Authority (2001), SHA-1 chain | `11.0\VC\Runtimes\<arch>`, msvcr110/msvcp110/mfc110 |
+| `vc2013` | 2013 Update 5, 12.0.40664 | Burn: the same | Root 2001 | `12.0\VC\Runtimes\<arch>`, msvcr120/msvcp120/mfc120 |
+
 The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
 msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C
 threads layer under `std::mutex`/`condition_variable`/`thread`, locales and facets, and iostreams.
