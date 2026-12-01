@@ -17,7 +17,7 @@ ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 wpath() { printf 'Z:%s' "$1" | tr / '\\'; }
 S=$T/srv; mkdir -p "$S" "$T/w"
 python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/ndp48.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
-# the fake mscoree.dll of both architectures (the 64-bit one stands in when the 32-bit tests are not built)
+# the stand-in mscoreei.dll (built as tests/redist_clr/fake/mscoree.dll) of both architectures (the 64-bit one stands in when the 32-bit tests are not built)
 M64=build/tests/redist_clr/fake/mscoree.dll M32=build32/tests/redist_clr/fake/mscoree.dll
 [ -f "$M64" ] || M64=$B/tests/redist_clr/fake/mscoree.dll
 HAVE32=1; [ -f "$M32" ] || { M32=$M64; HAVE32=0; }
@@ -31,7 +31,8 @@ export TITANIA_REDIST_URL_DOTNET48_X64="file://$S/ndp48.exe" TITANIA_REDIST_SHA2
 unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
 inst() { "$R" --install-redist dotnet48 "$1" >"$T/out" 2>&1; }
 lstate() { grep -q "^state=$2\$" "$1/redist-dotnet48.state" 2>/dev/null; }
-sys() { [ -f "$1/drive_c/windows/system32/mscoree.dll" ] && [ -f "$1/drive_c/windows/SysWOW64/mscoree.dll" ]; }
+FW=drive_c/windows/Microsoft.NET
+sys() { [ -f "$1/$FW/Framework64/v4.0.30319/mscoreei.dll" ] && [ -f "$1/$FW/Framework/v4.0.30319/mscoreei.dll" ]; }
 oldp() { mkdir -p "$1" && : >"$1/system.reg"; }
 has() { printf "%s\n" "$out" | tr -d "\r" | grep -q "$1"; }
 runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
@@ -41,8 +42,8 @@ P=$T/p1
 inst "$P"; rc=$?
 ck "install succeeds" '[ $rc -eq 0 ] && grep -q "Framework 4.8 is installed (x64 4.8.03761)" "$T/out" || { cat "$T/out"; false; }'
 ck "unpacked with /x:<dir> /q" 'tr -d "\r" <"$P/drive_c/ndp48fake.txt" | grep -q "^/x:C:\\\\windows\\\\temp\\\\redist-dotnet48 /q $"'
-ck "the package was installed: shim in system32 and SysWOW64, clr.dll, NDP key" 'sys "$P" && [ -f "$P/drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/clr.dll" ] &&
-    [ -f "$P/drive_c/windows/Microsoft.NET/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg"'
+ck "the package was installed: mscoreei.dll and clr.dll of both architectures, NDP key, no system32 shim" 'sys "$P" && [ -f "$P/$FW/Framework64/v4.0.30319/clr.dll" ] &&
+    [ -f "$P/$FW/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg" && [ ! -e "$P/drive_c/windows/system32/mscoree.dll" ]'
 ck "the package log" 'grep -q "Installation finished: 0" "$P/drive_c/windows/temp/redist-dotnet48_x64.log"'
 ck "the unpacked files are removed" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$"'
 ck "state installed" 'lstate "$P" installed && grep -q "^version=x64 4.8.03761$" "$P/redist-dotnet48.state"'
@@ -78,10 +79,12 @@ ck "an AnyCPU .NET program installs the framework, then runs as a 64-bit process
 out=$(runp "$P" clr_any.exe); rc=$?
 ck "the next start installs nothing" '[ $rc -eq 42 ] && ! grep -q "Framework" "$T/err" && [ "$(wc -l <"$P/drive_c/ndp48fake.txt")" -eq 1 ]'
 out=$(runp "$P" ../redist_clr.exe); rc=$?
-ck "a native CLR host loads the installed mscoree.dll" '[ $rc -eq 42 ] && has "^mscoree loaded" && has "fake _CorExeMain"'
+ck "a native CLR host loads mscoree.dll (the builtin shim, forwarding to the installed mscoreei.dll)" '[ $rc -eq 42 ] && has "^mscoree loaded" && has "fake _CorExeMain" &&
+    has "^_CorValidateImage 00000000 80070057 80070057$" || { echo "rc=$rc $out"; false; }'
+ck "an export the installed mscoreei.dll lacks fails with CLR_E_SHIM_RUNTIMELOAD (64-bit)" 'file -L "$B/tests/redist_clr.exe" | grep -q "PE32 " || has "^CLRCreateInstance 80131700$"'
 if [ $HAVE32 = 1 ] && [ -x build32/titania ]; then
     out=$(runp "$P" clr_x86.exe); rc=$?
-    ck "a .NET program that requires 32 bits runs in the 32-bit runtime on the SysWOW64 shim" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, clr_x86.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+    ck "a .NET program that requires 32 bits runs in the 32-bit runtime on Framework\v4.0.30319\mscoreei.dll" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, clr_x86.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
 fi
 P=$T/t2; oldp "$P"
 out=$(TITANIA_VCREDIST=0 runp "$P" clr_v2.exe); rc=$?

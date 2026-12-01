@@ -156,6 +156,9 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
         return "kernel32";
     }
     if (!strncmp(lname, "xinput", 6)) return "user32";
+    /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
+     * it is a missing DLL, which installs the framework (src/redist.cpp) */
+    if (!strcmp(lname, "mscoree")) { extern bool tt_mscoree_present(void); return tt_mscoree_present() ? "mscoree" : NULL; }
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins */
     if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
     if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";      /* mod loaders ship proxy dinput8.dll files */

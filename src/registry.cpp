@@ -988,6 +988,13 @@ void seed_defaults()
         set_sz(nt, u"RegisteredOwner", "Titania");
         set_sz(nt, u"RegisteredOrganization", "");
     }
+    /* the CLR shim's own value (an OS one on Windows, not written by the .NET Framework installer): where the
+     * framework directories are (mscoreei.dll looks for the runtime there): Framework64 in the 64-bit view,
+     * Framework in the 32-bit one */
+    for (bool v32 : { false, true }) {
+        Key *nf = walk(m, v32 ? u"Software\\Wow6432Node\\Microsoft\\.NETFramework" : u"Software\\Microsoft\\.NETFramework", true);
+        if (!has(nf, u"InstallRoot")) set_sz(nf, u"InstallRoot", v32 ? "C:\\windows\\Microsoft.NET\\Framework\\" : "C:\\windows\\Microsoft.NET\\Framework64\\");
+    }
     /* Windows 10's font substitutes: GDI applies them before matching (gdi_text.cpp) */
     Key *fs = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", true);
     if (!has(fs, u"MS Shell Dlg")) {

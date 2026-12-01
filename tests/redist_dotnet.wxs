@@ -1,30 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- tests/redist_dotnet.sh: the stand-in .NET Framework package (what netfx_Full_x64.msi leaves that src/redist.cpp checks). -->
+<!-- tests/redist_dotnet.sh: the stand-in .NET Framework package (what netfx_Full_x64.msi leaves that src/redist.cpp checks: mscoreei.dll and clr.dll of both architectures, the NDP key; a stand-in mscoreei.dll that the builtin mscoree.dll forwards to). -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F809101}" Name="Titania Test .NET Framework" Language="1033" Version="4.8.03761"
            Manufacturer="Titania" UpgradeCode="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80AAAA}">
     <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" />
     <Media Id="1" Cabinet="netfx.cab" EmbedCab="yes" />
     <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="System64Folder">
-        <Component Id="C64" Guid="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80C001}" Win64="yes">
-          <File Id="mscoree64" Name="mscoree.dll" Source="mscoree64.dll" KeyPath="yes" />
-          <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" Name="Install" Type="integer" Value="1" />
-          <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" Name="Version" Type="string" Value="4.8.03761" />
-        </Component>
-      </Directory>
-      <Directory Id="SystemFolder">
-        <Component Id="C32" Guid="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80C002}">
-          <File Id="mscoree32" Name="mscoree.dll" Source="mscoree32.dll" KeyPath="yes" />
-        </Component>
-      </Directory>
       <Directory Id="WindowsFolder">
         <Directory Id="NET" Name="Microsoft.NET">
           <Directory Id="FW64" Name="Framework64"><Directory Id="FW64V" Name="v4.0.30319">
             <Component Id="CLR64" Guid="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80C003}" Win64="yes"><File Id="clr64" Name="clr.dll" Source="mscoree64.dll" KeyPath="yes" /></Component>
+            <Component Id="C64" Guid="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80C001}" Win64="yes">
+              <File Id="mscoreei64" Name="mscoreei.dll" Source="mscoree64.dll" KeyPath="yes" />
+              <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" Name="Install" Type="integer" Value="1" />
+              <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" Name="Version" Type="string" Value="4.8.03761" />
+            </Component>
           </Directory></Directory>
           <Directory Id="FW" Name="Framework"><Directory Id="FWV" Name="v4.0.30319">
             <Component Id="CLR32" Guid="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80C004}"><File Id="clr32" Name="clr.dll" Source="mscoree32.dll" KeyPath="yes" /></Component>
+            <Component Id="C32" Guid="{7A0C2B41-1D2E-4F3A-8B4C-5D6E7F80C002}"><File Id="mscoreei32" Name="mscoreei.dll" Source="mscoree32.dll" KeyPath="yes" /></Component>
           </Directory></Directory>
         </Directory>
       </Directory>

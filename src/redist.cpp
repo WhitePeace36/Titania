@@ -771,15 +771,17 @@ const Entry ENTRIES[] = {
      * Windows 8-10 packages in it are servicing-stack (.cab) packages. Titania has no servicing stack, so it installs
      * the framework from the same file's Windows Installer package, the one the chainer applies on Windows 7
      * (netfx_Full_x64.msi: the 64- and 32-bit framework, external cabinet netfx_Full.mzz): the installer only unpacks
-     * (/x:<dir> /q), the unpacked package and cabinet must be signed like the installer, then the package installs. */
+     * (/x:<dir> /q), the unpacked package and cabinet must be signed like the installer, then the package installs.
+     * The shim mscoree.dll is not in it (on Windows it is a part of the OS): Titania's builtin (src/mscoree.cpp) goes to
+     * the installed mscoreei.dll, and is there only once the checks below hold. */
     { "dotnet48", "Microsoft .NET Framework 4.8", "the Microsoft .NET Framework 4.8", "Microsoft's .NET Framework 4.8", "4.8.03761",
       { { "https://download.microsoft.com/download/f/3/a/f3a6af84-da23-40a5-8d1c-49cc10c8e76f/NDP48-x86-x64-AllOS-ENU.exe",
           "0a3a390c47e639d0f7fc65b21195fee6b7f65b066f80f70c60fab191d14b7e40" },
         { nullptr, nullptr } },
       ROOT_MS_2011, "/O=Microsoft Corporation", "mscoree", "/x:%TMP% /q", "/l*v", false, false,
       { { CHK_REG, "software\\microsoft\\net framework setup\\ndp\\v4\\full", "Install" },
-        { CHK_PATH, "windows/microsoft.net/framework64/v4.0.30319/clr.dll", nullptr },
-        { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/clr.dll", nullptr } },
+        { CHK_PATH, "windows/microsoft.net/framework64/v4.0.30319/mscoreei.dll", nullptr }, { CHK_PATH, "windows/microsoft.net/framework64/v4.0.30319/clr.dll", nullptr },
+        { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/mscoreei.dll", nullptr }, { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/clr.dll", nullptr } },
       "ndp48", "redist-dotnet48", ".NET Framework programs cannot run without it", "titania --install-redist dotnet48", nullptr, false,
       "redist-dotnet48", "netfx_Full_x64.msi /qn /norestart", nullptr, nullptr, "netfx_Full_x64.msi netfx_Full.mzz", true },
 };

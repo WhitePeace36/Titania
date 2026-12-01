@@ -3,7 +3,8 @@
  * loads mscoree.dll at run time, as CLR hosts do).
  *   mscoree.dll   _CorExeMain prints "fake _CorExeMain: <bits>-bit, <exe file name>" and returns 42, as the
  *                 real one returns the managed Main's exit code
- *   redist_clr.exe          LoadLibrary("mscoree.dll"): prints "mscoree loaded" + calls _CorExeMain, or
+ *   redist_clr.exe          LoadLibrary("mscoree.dll"): prints "mscoree loaded", what _CorValidateImage answers, (64-bit)
+ *                           what an export the stand-in mscoreei.dll lacks returns, then calls _CorExeMain; or
  *                           "mscoree missing <GetLastError()>" (exit 3) */
 #include <windows.h>
 #include <stdio.h>
@@ -26,6 +27,15 @@ int main(void)
     if (!m) { printf("mscoree missing %lu\n", GetLastError()); return 3; }
     int (WINAPI *f)(void) = (int (WINAPI *)(void))GetProcAddress(m, "_CorExeMain");
     printf("mscoree loaded\n");
+    LONG (WINAPI *val)(void **, const WCHAR *) = (LONG (WINAPI *)(void **, const WCHAR *))GetProcAddress(m, "_CorValidateImage");
+    void *base = GetModuleHandleA(NULL), *none = NULL;
+    if (val) printf("_CorValidateImage %08lx %08lx %08lx\n", val(&base, L"x.exe"), val(&none, L"x.exe"), val(NULL, NULL));
+#ifdef _WIN64
+    /* not in the stand-in mscoreei.dll: the shim's failure, CLR_E_SHIM_RUNTIMELOAD */
+    LONG (WINAPI *cci)(const GUID *, const GUID *, void **) = (LONG (WINAPI *)(const GUID *, const GUID *, void **))GetProcAddress(m, "CLRCreateInstance");
+    void *out = (void *)1;
+    if (cci) printf("CLRCreateInstance %08lx\n", cci(NULL, NULL, &out));
+#endif
     fflush(stdout);
     return f ? f() : 4;
 }
