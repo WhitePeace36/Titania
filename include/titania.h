@@ -362,7 +362,7 @@ typedef struct tt_thread {
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
-    uint32_t imp_token;             /* impersonation token kind (security.cpp): 0 none, else (TokenImpersonation << 8) | level */
+    void *imp_token;                /* impersonation token (security.cpp: a token object with a reference), NULL: none */
     void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
     struct tt_thread *reap_next;    /* ended CreateThread threads whose TEB block is still to be freed (process.cpp) */
     struct tt_thread *next;
@@ -610,6 +610,7 @@ DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rig
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 
 HANDLE tt_handle_alloc(tt_object *o);
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);   /* with its granted rights (tt_handle_access) */
 tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
 void tt_object_release(tt_object *o);
 tt_object *tt_object_new(int type);

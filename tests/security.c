@@ -1110,7 +1110,7 @@ static void test_impersonation(void)
     CHECK(DuplicateToken(proc, SecurityDelegation, &imp2) && tok_dword(imp2, TokenImpersonationLevel) == SecurityDelegation);
     /* AccessCheck needs an impersonation token too */
     {
-        PSECURITY_DESCRIPTOR sd = sddl_sd("O:BAD:(A;;FA;;;WD)");
+        PSECURITY_DESCRIPTOR sd = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)");
         GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
         PRIVILEGE_SET ps; DWORD pslen = sizeof ps, granted = 0; BOOL ok = FALSE;
         SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, proc, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
@@ -1279,9 +1279,10 @@ static void test_review_fixes(void)
         SetLastError(0xdeadbeef);
         CHECK(!GetKernelObjectSecurity(proc, LABEL_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need);
         CHECK(GetKernelObjectSecurity(proc, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need));
-        CHECK(!strcmp(sd_str(buf, LABEL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION), uac ? "S:(ML;;NW;;;ME)" : "S:(ML;;NW;;;HI)"));
+        /* SE_SACL_AUTO_INHERITED as on Windows (Wine's test_token_label) */
+        CHECK(!strcmp(sd_str(buf, LABEL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION), uac ? "S:AI(ML;;NW;;;ME)" : "S:AI(ML;;NW;;;HI)"));
         SECURITY_DESCRIPTOR_CONTROL ctl; DWORD rev; PSID o = (PSID)1; BOOL df;
-        CHECK(GetSecurityDescriptorControl(buf, &ctl, &rev) && ctl == (SE_SELF_RELATIVE | SE_SACL_PRESENT));
+        CHECK(GetSecurityDescriptorControl(buf, &ctl, &rev) && ctl == (SE_SELF_RELATIVE | SE_SACL_AUTO_INHERITED | SE_SACL_PRESENT));
         CHECK(GetSecurityDescriptorOwner(buf, &o, &df) && !o);
         sprintf(path, "%stitania_lbl_%lu.txt", dir, GetCurrentProcessId());
         f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE); CloseHandle(f);
@@ -1373,6 +1374,191 @@ static void test_review_fixes(void)
     CloseHandle(proc);
 }
 
+/* ---- per-token state (round 2). Bugs: every token shared one privilege table (a duplicate's
+ * AdjustTokenPrivileges changed the process token), PreviousState listed every privilege, a too
+ * small PreviousState still changed the token, SE_PRIVILEGE_REMOVED was a no-op, CreateRestrictedToken
+ * ignored its lists, a too small GetTokenInformation buffer was written to, thread tokens were not
+ * shared objects, linked tokens had the same elevation, the logon SID was not WinLogonIdsSid. */
+static DWORD priv_attrs(HANDLE t, DWORD luid)   /* 0xffffffff: not held */
+{
+    BYTE b[1024]; DWORD l; TOKEN_PRIVILEGES *tp = (TOKEN_PRIVILEGES *)b;
+    if (!GetTokenInformation(t, TokenPrivileges, b, sizeof b, &l)) return 0xfffffffe;
+    for (DWORD i = 0; i < tp->PrivilegeCount; i++) if (tp->Privileges[i].Luid.LowPart == luid && !tp->Privileges[i].Luid.HighPart) return tp->Privileges[i].Attributes;
+    return 0xffffffff;
+}
+static DWORD priv_count(HANDLE t) { BYTE b[1024]; DWORD l; return GetTokenInformation(t, TokenPrivileges, b, sizeof b, &l) ? ((TOKEN_PRIVILEGES *)b)->PrivilegeCount : 0xffffffff; }
+static BOOL tok_set_priv(HANDLE t, DWORD luid, DWORD attrs) { TOKEN_PRIVILEGES tp = { 1 }; tp.Privileges[0].Luid.LowPart = luid; tp.Privileges[0].Attributes = attrs; return AdjustTokenPrivileges(t, FALSE, &tp, 0, NULL, NULL); }
+static void test_tokens_r2(void)
+{
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && strcmp(uacv, "0");
+    HANDLE proc, dup, t1, t2; DWORD l;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    /* a duplicate is independent: SeShutdownPrivilege (19) enabled on it only */
+    CHECK(tok_set_priv(proc, 19, 0));   /* main() enabled it */
+    CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dup));
+    CHECK(priv_attrs(proc, 19) == 0 && priv_attrs(dup, 19) == 0);
+    CHECK(tok_set_priv(dup, 19, SE_PRIVILEGE_ENABLED) && GetLastError() == ERROR_SUCCESS);
+    CHECK(priv_attrs(dup, 19) == SE_PRIVILEGE_ENABLED && priv_attrs(proc, 19) == 0);
+    /* every handle of the process token names the one token */
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t1));
+    CHECK(tok_set_priv(t1, 19, SE_PRIVILEGE_ENABLED) && priv_attrs(proc, 19) == SE_PRIVILEGE_ENABLED);
+    CHECK(tok_set_priv(t1, 19, 0) && priv_attrs(proc, 19) == 0);
+    CloseHandle(t1);
+    /* PreviousState: only what changed; a buffer that is too small fails before anything changes */
+    {
+        BYTE pb[256]; TOKEN_PRIVILEGES *prev = (TOKEN_PRIVILEGES *)pb, tp = { 1 }; DWORD need = 0;
+        tp.Privileges[0].Luid.LowPart = 19; tp.Privileges[0].Attributes = 0;   /* dup has it enabled */
+        SetLastError(0xdeadbeef);
+        CHECK(!AdjustTokenPrivileges(dup, FALSE, &tp, 4, prev, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 16);
+        CHECK(priv_attrs(dup, 19) == SE_PRIVILEGE_ENABLED);
+        memset(pb, 0xcc, sizeof pb);
+        CHECK(AdjustTokenPrivileges(dup, FALSE, &tp, sizeof pb, prev, &need) && GetLastError() == ERROR_SUCCESS && need == 16);
+        CHECK(prev->PrivilegeCount == 1 && prev->Privileges[0].Luid.LowPart == 19 && prev->Privileges[0].Attributes == SE_PRIVILEGE_ENABLED);
+        CHECK(AdjustTokenPrivileges(dup, FALSE, &tp, sizeof pb, prev, &need) && prev->PrivilegeCount == 0 && need == 4);   /* no change */
+        SetLastError(0xdeadbeef); CHECK(!AdjustTokenPrivileges(dup, FALSE, &tp, sizeof pb, prev, NULL) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0xdeadbeef); CHECK(!AdjustTokenPrivileges(dup, FALSE, NULL, 0, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* DisableAllPrivileges: PreviousState lists the enabled ones (SeChangeNotifyPrivilege at least) */
+        CHECK(AdjustTokenPrivileges(dup, TRUE, NULL, sizeof pb, prev, &need) && prev->PrivilegeCount >= 1 && priv_attrs(dup, 23) == SE_PRIVILEGE_ENABLED_BY_DEFAULT);
+        CHECK(priv_attrs(proc, 23) == (SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_ENABLED_BY_DEFAULT));
+        /* a privilege the token does not hold: success with ERROR_NOT_ALL_ASSIGNED, nothing in PreviousState */
+        tp.Privileges[0].Luid.LowPart = 7 /* SeTcbPrivilege */; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        CHECK(AdjustTokenPrivileges(dup, FALSE, &tp, sizeof pb, prev, &need) && GetLastError() == ERROR_NOT_ALL_ASSIGNED && prev->PrivilegeCount == 0);
+    }
+    /* SE_PRIVILEGE_REMOVED takes it out of that token for good */
+    DWORD n0 = priv_count(dup);
+    CHECK(tok_set_priv(dup, 19, SE_PRIVILEGE_REMOVED) && GetLastError() == ERROR_SUCCESS && priv_attrs(dup, 19) == 0xffffffff && priv_count(dup) == n0 - 1);
+    CHECK(tok_set_priv(dup, 19, SE_PRIVILEGE_ENABLED) && GetLastError() == ERROR_NOT_ALL_ASSIGNED);
+    CHECK(priv_attrs(proc, 19) == 0);
+    /* PrivilegeCheck: primary tokens too; an anonymous-level token is refused */
+    {
+        PRIVILEGE_SET ps = { 1, PRIVILEGE_SET_ALL_NECESSARY }; BOOL r = 5; HANDLE anon;
+        ps.Privilege[0].Luid.LowPart = 23;
+        CHECK(PrivilegeCheck(proc, &ps, &r) && r == TRUE && ps.Privilege[0].Attributes == SE_PRIVILEGE_USED_FOR_ACCESS);
+        ps.Privilege[0].Luid.LowPart = 19; ps.Privilege[0].Attributes = 0;
+        CHECK(PrivilegeCheck(dup, &ps, &r) && r == FALSE && ps.Privilege[0].Attributes == 0);   /* removed from dup */
+        CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenImpersonation, &anon));
+        SetLastError(0xdeadbeef); CHECK(!PrivilegeCheck(anon, &ps, &r) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+        CloseHandle(anon);
+    }
+    CloseHandle(dup);
+    /* the thread's token is one object: what one handle changes the others see */
+    CHECK(ImpersonateSelf(SecurityImpersonation));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_ALL_ACCESS, TRUE, &t1) && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, TRUE, &t2));
+    CHECK(tok_set_priv(t1, 19, SE_PRIVILEGE_ENABLED) && priv_attrs(t2, 19) == SE_PRIVILEGE_ENABLED && priv_attrs(proc, 19) == 0);
+    /* RtlAdjustPrivilege(thread) changes the thread's token, not the process's */
+    {
+        NTSTATUS (WINAPI *adj)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlAdjustPrivilege");
+        BOOLEAN was = 9;
+        CHECK(adj && adj(19, FALSE, TRUE, &was) == 0 && was == TRUE && priv_attrs(t2, 19) == 0);
+        CHECK(adj(19, TRUE, TRUE, &was) == 0 && was == FALSE && priv_attrs(t1, 19) == SE_PRIVILEGE_ENABLED && priv_attrs(proc, 19) == 0);
+        CHECK(adj(7, TRUE, TRUE, &was) == (NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
+    }
+    /* SetThreadToken hands the token object itself to the thread */
+    CHECK(RevertToSelf());
+    CHECK(SetThreadToken(NULL, t2) && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &dup) && priv_attrs(dup, 19) == SE_PRIVILEGE_ENABLED);
+    CloseHandle(dup); CHECK(RevertToSelf());
+    CloseHandle(t1); CloseHandle(t2);
+    /* a token handle has the rights it was opened with */
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &t1));
+    { BYTE b[64]; SetLastError(0xdeadbeef); CHECK(!GetTokenInformation(t1, TokenType, b, sizeof b, &l) && GetLastError() == ERROR_ACCESS_DENIED); }
+    SetLastError(0xdeadbeef); CHECK(!DuplicateTokenEx(t1, 0, NULL, SecurityImpersonation, TokenImpersonation, &t2) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(t1);
+    /* a buffer that is too small stays untouched */
+    {
+        BYTE b[512]; DWORD need = 0;
+        CHECK(!GetTokenInformation(proc, TokenGroups, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 16);
+        memset(b, 0xcc, sizeof b);
+        CHECK(!GetTokenInformation(proc, TokenGroups, b, need - 1, &l) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && l == need && b[0] == 0xcc && b[need - 2] == 0xcc);
+        /* the logon SID is S-1-5-5-X-Y */
+        CHECK(GetTokenInformation(proc, TokenLogonSid, b, sizeof b, &l) && ((TOKEN_GROUPS *)b)->GroupCount == 1);
+        CHECK(IsWellKnownSid(((TOKEN_GROUPS *)b)->Groups[0].Sid, WinLogonIdsSid));
+        CHECK(!IsWellKnownSid(((TOKEN_GROUPS *)b)->Groups[0].Sid, WinWorldSid));
+    }
+    /* SetTokenInformation */
+    {
+        BYTE b[512]; TOKEN_DEFAULT_DACL *dd = (TOKEN_DEFAULT_DACL *)b; DWORD sz;
+        CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dup));
+        CHECK(GetTokenInformation(dup, TokenDefaultDacl, b, sizeof b, &sz) && dd->DefaultDacl && dd->DefaultDacl->AceCount == 3);
+        SetLastError(0xdeadbeef); CHECK(!SetTokenInformation(dup, TokenDefaultDacl, NULL, 0) && GetLastError() == ERROR_BAD_LENGTH);
+        SetLastError(0xdeadbeef); CHECK(!SetTokenInformation(dup, TokenDefaultDacl, NULL, sz) && GetLastError() == ERROR_NOACCESS);
+        PACL keep = dd->DefaultDacl; dd->DefaultDacl = NULL;
+        CHECK(SetTokenInformation(dup, TokenDefaultDacl, dd, sz));
+        dd->DefaultDacl = (PACL)1;
+        CHECK(GetTokenInformation(dup, TokenDefaultDacl, b, sizeof b, &l) && !dd->DefaultDacl && l == sizeof(TOKEN_DEFAULT_DACL));
+        (void)keep;
+        TOKEN_ELEVATION_TYPE et = TokenElevationTypeLimited;
+        SetLastError(0xdeadbeef); CHECK(!SetTokenInformation(dup, TokenElevationType, &et, sizeof et) && GetLastError() == ERROR_INVALID_PARAMETER);
+        BYTE sys[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sys; TOKEN_OWNER to = { sys };
+        CHECK(CreateWellKnownSid(WinLocalSystemSid, NULL, sys, &sl));
+        SetLastError(0xdeadbeef); CHECK(!SetTokenInformation(dup, TokenOwner, &to, sizeof to) && GetLastError() == ERROR_INVALID_OWNER);
+        TOKEN_PRIMARY_GROUP pg = { sys };
+        SetLastError(0xdeadbeef); CHECK(!SetTokenInformation(dup, TokenPrimaryGroup, &pg, sizeof pg) && GetLastError() == ERROR_INVALID_PRIMARY_GROUP);
+        sl = sizeof sys; CHECK(CreateWellKnownSid(WinBuiltinUsersSid, NULL, sys, &sl));
+        CHECK(SetTokenInformation(dup, TokenPrimaryGroup, &pg, sizeof pg));
+        CHECK(GetTokenInformation(dup, TokenPrimaryGroup, b, sizeof b, &l) && EqualSid(((TOKEN_PRIMARY_GROUP *)b)->PrimaryGroup, sys));
+        CHECK(GetTokenInformation(proc, TokenPrimaryGroup, b, sizeof b, &l) && !EqualSid(((TOKEN_PRIMARY_GROUP *)b)->PrimaryGroup, sys));
+        CloseHandle(dup);
+    }
+    /* the linked token is the other half: other elevation, its own privileges */
+    {
+        TOKEN_LINKED_TOKEN lt = { 0 }; TOKEN_ELEVATION el;
+        CHECK(GetTokenInformation(proc, TokenLinkedToken, &lt, sizeof lt, &l) && lt.LinkedToken);
+        CHECK(GetTokenInformation(lt.LinkedToken, TokenElevation, &el, sizeof el, &l) && el.TokenIsElevated == (DWORD)uac);
+        CHECK(tok_dword(lt.LinkedToken, TokenElevationType) == (DWORD)(uac ? TokenElevationTypeFull : TokenElevationTypeLimited));
+        CHECK(priv_count(lt.LinkedToken) == (uac ? 24u : 5u));
+        CloseHandle(lt.LinkedToken);
+    }
+    /* CreateRestrictedToken: deleted privileges are gone, disabled SIDs deny-only, restricting SIDs recorded */
+    {
+        BYTE wd[SECURITY_MAX_SID_SIZE], bu[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd; HANDLE r; BOOL m = TRUE;
+        CHECK(CreateWellKnownSid(WinWorldSid, NULL, wd, &sl)); sl = sizeof bu; CHECK(CreateWellKnownSid(WinBuiltinUsersSid, NULL, bu, &sl));
+        CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dup));
+        LUID_AND_ATTRIBUTES del = { { 19, 0 }, 0 }; SID_AND_ATTRIBUTES dis = { wd, 0 }, res = { bu, 0 };
+        CHECK(CreateRestrictedToken(dup, 0, 1, &dis, 1, &del, 1, &res, &r));
+        CHECK(priv_attrs(r, 19) == 0xffffffff && priv_attrs(dup, 19) == 0);
+        CHECK(CheckTokenMembership(r, wd, &m) && !m && CheckTokenMembership(dup, wd, &m) && m);
+        BYTE b[1024]; TOKEN_GROUPS *g = (TOKEN_GROUPS *)b; DWORD found = 0;
+        CHECK(GetTokenInformation(r, TokenGroups, b, sizeof b, &l));
+        for (DWORD i = 0; i < g->GroupCount; i++) if (EqualSid(g->Groups[i].Sid, wd)) found = g->Groups[i].Attributes;
+        CHECK(found == SE_GROUP_USE_FOR_DENY_ONLY);
+        CHECK(GetTokenInformation(r, TokenRestrictedSids, b, sizeof b, &l) && g->GroupCount == 1 && EqualSid(g->Groups[0].Sid, bu));
+        CHECK(tok_dword(r, TokenHasRestrictions) == 1 && tok_dword(dup, TokenHasRestrictions) == 0);
+        CHECK(tok_dword(r, TokenType) == TokenImpersonation && tok_dword(r, TokenImpersonationLevel) == SecurityImpersonation);
+        CloseHandle(r);
+        CHECK(CreateRestrictedToken(dup, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &r));
+        CHECK(priv_count(r) == 1 && priv_attrs(r, 23) != 0xffffffff);
+        CloseHandle(r);
+        SetLastError(0xdeadbeef); CHECK(!CreateRestrictedToken(dup, 0, 1, NULL, 0, NULL, 0, NULL, &r) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CloseHandle(dup);
+    }
+    /* NtDuplicateToken(EffectiveOnly): the disabled privileges are left out */
+    {
+        NTSTATUS (WINAPI *ntdup)(HANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES *, BOOLEAN, TOKEN_TYPE, HANDLE *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDuplicateToken");
+        OBJECT_ATTRIBUTES oa = { sizeof oa }; SECURITY_QUALITY_OF_SERVICE qos = { sizeof qos, SecurityImpersonation, SECURITY_STATIC_TRACKING, FALSE };
+        oa.SecurityQualityOfService = &qos;
+        CHECK(ntdup && ntdup(proc, TOKEN_ALL_ACCESS, &oa, TRUE, TokenImpersonation, &dup) == 0);
+        CHECK(priv_attrs(dup, 19) == 0xffffffff && priv_attrs(dup, 23) != 0xffffffff);
+        CloseHandle(dup);
+        CHECK(ntdup(proc, TOKEN_ALL_ACCESS, &oa, FALSE, TokenImpersonation, &dup) == 0 && priv_attrs(dup, 19) == 0);
+        CloseHandle(dup);
+    }
+    /* the SECURITY_DESCRIPTOR setters take absolute descriptors only (bug: a self-relative one had a
+     * pointer written over its offsets) */
+    {
+        PSECURITY_DESCRIPTOR rel = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)"); BYTE acl[64];
+        CHECK(InitializeAcl((PACL)acl, sizeof acl, ACL_REVISION));
+        SetLastError(0xdeadbeef); CHECK(!SetSecurityDescriptorSacl(rel, TRUE, (PACL)acl, FALSE) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetSecurityDescriptorDacl(rel, TRUE, (PACL)acl, FALSE) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetSecurityDescriptorOwner(rel, NULL, FALSE) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetSecurityDescriptorGroup(rel, NULL, FALSE) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        char *str = NULL;
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(rel, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &str, NULL) &&
+              !strcmp(str, "O:BAG:BAD:(A;;FA;;;WD)"));
+        LocalFree(str); LocalFree(rel);
+    }
+    CloseHandle(proc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
@@ -1414,6 +1600,10 @@ int main(int argc, char **argv)
     TOKEN_PRIVILEGES tp = { 1 };
     CHECK(LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid) && tp.Privileges[0].Luid.LowPart == 19);
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    /* bug: a TOKEN_QUERY handle could adjust privileges; Windows wants TOKEN_ADJUST_PRIVILEGES */
+    SetLastError(0xdeadbeef); CHECK(!AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(tok);
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &tok));
     CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS);
     CHECK(LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &tp.Privileges[0].Luid));
     CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == (uac ? ERROR_NOT_ALL_ASSIGNED : ERROR_SUCCESS));
@@ -1482,6 +1672,7 @@ int main(int argc, char **argv)
     test_object_security();
     test_impersonation();
     test_review_fixes();
+    test_tokens_r2();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
@@ -1583,9 +1774,9 @@ int main(int argc, char **argv)
         CHECK(SetEntriesInAclW(1, upd, NULL, &bad) == ERROR_NONE_MAPPED && !bad);
 
         /* a self-relative descriptor: DACL and owner read back through the getters */
-        TRUSTEE_W owner; BuildTrusteeWithSidW(&owner, me);
+        TRUSTEE_W owner, group; BuildTrusteeWithSidW(&owner, me); BuildTrusteeWithSidW(&group, me);
         PSECURITY_DESCRIPTOR sd = NULL; ULONG sdlen = 0;
-        CHECK(BuildSecurityDescriptorW(&owner, NULL, 2, ea, 0, NULL, NULL, &sdlen, &sd) == ERROR_SUCCESS && sd && sdlen > 20);
+        CHECK(BuildSecurityDescriptorW(&owner, &group, 2, ea, 0, NULL, NULL, &sdlen, &sd) == ERROR_SUCCESS && sd && sdlen > 20);
         SECURITY_DESCRIPTOR_CONTROL ctl; DWORD rev;
         CHECK(GetSecurityDescriptorControl(sd, &ctl, &rev) && (ctl & SE_SELF_RELATIVE) && (ctl & SE_DACL_PRESENT) && rev == 1);
         CHECK(GetSecurityDescriptorLength(sd) == sdlen);

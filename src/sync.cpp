@@ -98,14 +98,15 @@ void tt_object_release(tt_object *o)
     if (o && __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) object_destroy(o);
 }
 
-HANDLE tt_handle_alloc(tt_object *o)
+HANDLE tt_handle_alloc(tt_object *o) { return tt_handle_alloc_access(o, 0); }
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access)
 {
     pthread_mutex_lock(&handle_lock);
     for (int n = 0; n < MAX_HANDLES; n++) {
         int i = (handle_hint + n) % MAX_HANDLES;
         if (i == 0 || handles[i]) continue;
         handle_flags[i] = 0;
-        handle_access[i] = 0;
+        handle_access[i] = access;
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
         handle_hint = i + 1;
@@ -1334,6 +1335,8 @@ static void cancel_wait(tt_thread *t)
 void tt_thread_finished(tt_thread *t)
 {
     abandon_mutexes(t);
+    extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token */
+    tt_token_thread_exit(t);
     tt_object *o = t->handle_obj;
     if (!o) { t->finished = 1; return; }
     olock(o);

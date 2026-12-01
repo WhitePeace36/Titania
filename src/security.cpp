@@ -2,10 +2,11 @@
  * advapi32 security: access tokens, SIDs, privileges, account lookup, security descriptors and
  * ACLs, and the ETW entry points programs call unconditionally.
  *
- * The process runs as a standard (non-elevated) desktop user: a per-machine user SID
- * S-1-5-21-a-b-c-1000 derived from /etc/machine-id, the usual default groups, medium integrity,
- * and the five privileges such a user holds. AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED
- * for anything else, as Windows does. There is no impersonation, so thread tokens do not exist.
+ * The process runs as one desktop user: a per-machine user SID S-1-5-21-a-b-c-1000 derived from
+ * /etc/machine-id, the usual default groups, and either an elevated administrator's token (the
+ * default, like Proton) or UAC's filtered one (TITANIA_UAC=1). Tokens are objects with their own
+ * privilege state: duplicates are independent, threads impersonate with real token objects.
+ * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "titania.h"
 #include <string>
@@ -15,6 +16,13 @@
 #include "com.h"
 #include <ctype.h>
 #include <unistd.h>
+
+struct SD_ { BYTE Revision, Sbz1; WORD Control; void *Owner, *Group, *Sacl, *Dacl; };
+struct ACL_ { BYTE AclRevision, Sbz1; WORD AclSize, AceCount, Sbz2; };
+struct LUID_ { DWORD lo; LONG hi; };
+#ifndef ERROR_NO_TOKEN
+#define ERROR_NO_TOKEN 1008
+#endif
 
 /* Like Proton, programs run as an elevated administrator: launchers, installers and anti-cheat
  * setups insist on it and Wine-based environments always granted it. TITANIA_UAC=1 models UAC
@@ -136,9 +144,9 @@ sid_buf wk_sid(const wk &w)
 }
 bool sid_eq(const void *a, const void *b) { return sid_valid(a) && sid_valid(b) && sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a)); }
 
-/* ---- the token ---- */
+/* ---- tokens ---- */
 struct priv { DWORD luid; const char *name; DWORD attrs; };
-priv privs[] = {   /* what a standard user's token holds, then what an elevated administrator's adds */
+const priv privs[] = {   /* what a standard user's token holds, then what an elevated administrator's adds */
     { 19, "SeShutdownPrivilege", 0 }, { 23, "SeChangeNotifyPrivilege", 3 }, { 25, "SeUndockPrivilege", 0 },
     { 33, "SeIncreaseWorkingSetPrivilege", 0 }, { 34, "SeTimeZonePrivilege", 0 },
     { 5, "SeIncreaseQuotaPrivilege", 0 }, { 8, "SeSecurityPrivilege", 0 }, { 9, "SeTakeOwnershipPrivilege", 0 },
@@ -149,10 +157,7 @@ priv privs[] = {   /* what a standard user's token holds, then what an elevated 
     { 29, "SeImpersonatePrivilege", 3 }, { 30, "SeCreateGlobalPrivilege", 3 }, { 35, "SeCreateSymbolicLinkPrivilege", 0 },
     { 36, "SeDelegateSessionUserImpersonatePrivilege", 0 },
 };
-constexpr int STANDARD_PRIVS = 5;
-int npriv(void) { return tt_elevated ? (int)(sizeof privs / sizeof privs[0]) : STANDARD_PRIVS; }
-struct priv_range { priv *b, *e; priv *begin() const { return b; } priv *end() const { return e; } };
-priv_range held_privs(void) { return { privs, privs + npriv() }; }
+constexpr int STANDARD_PRIVS = 5, MAX_PRIVS = (int)(sizeof privs / sizeof privs[0]);
 const char *const priv_names[] = { NULL, NULL, "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLockMemoryPrivilege",
     "SeIncreaseQuotaPrivilege", "SeMachineAccountPrivilege", "SeTcbPrivilege", "SeSecurityPrivilege", "SeTakeOwnershipPrivilege",
     "SeLoadDriverPrivilege", "SeSystemProfilePrivilege", "SeSystemtimePrivilege", "SeProfileSingleProcessPrivilege",
@@ -162,10 +167,9 @@ const char *const priv_names[] = { NULL, NULL, "SeCreateTokenPrivilege", "SeAssi
     "SeEnableDelegationPrivilege", "SeManageVolumePrivilege", "SeImpersonatePrivilege", "SeCreateGlobalPrivilege",
     "SeTrustedCredManAccessPrivilege", "SeRelabelPrivilege", "SeIncreaseWorkingSetPrivilege", "SeTimeZonePrivilege",
     "SeCreateSymbolicLinkPrivilege", "SeDelegateSessionUserImpersonatePrivilege" };
-pthread_mutex_t priv_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct group_def { sid_buf sid; DWORD attrs; };
-int token_groups(group_def *out)
+int base_groups(group_def *out, bool elevated = tt_elevated)
 {
     int n = 0;
     out[n++] = { none_group_sid(), 7 };
@@ -179,35 +183,186 @@ int token_groups(group_def *out)
     /* BUILTIN\Administrators: the user is an administrator under UAC, like the default account of
      * Wine and Proton. Elevated: enabled (mandatory, default, enabled, owner); the filtered token of
      * a non-elevated process keeps it for deny only, as Windows does. */
-    out[n++] = { make_sid(5, { 32, 544 }), tt_elevated ? 0xFu : 0x10u /* SE_GROUP_USE_FOR_DENY_ONLY */ };
-    out[n++] = { make_sid(16, { tt_elevated ? 12288u : 8192u }), 0x60 };   /* High / Medium Mandatory Level (SE_GROUP_INTEGRITY|ENABLED) */
+    out[n++] = { make_sid(5, { 32, 544 }), elevated ? 0xFu : 0x10u /* SE_GROUP_USE_FOR_DENY_ONLY */ };
+    out[n++] = { make_sid(16, { elevated ? 12288u : 8192u }), 0x60 };   /* High / Medium Mandatory Level (SE_GROUP_INTEGRITY|ENABLED) */
     return n;
 }
-/* Every token is the process user's; what differs is its kind: (TOKEN_TYPE << 8) | impersonation
- * level, TokenPrimary (1) or TokenImpersonation (2) with SecurityAnonymous..SecurityDelegation (0-3);
- * IMP_ANONYMOUS marks ImpersonateAnonymousToken's ANONYMOUS LOGON token. A thread's impersonation
- * token is the kind in its tt_thread (0: none). */
+constexpr int MAX_GROUPS = 16;
+/* Every token is the process user's. A token object holds what can differ between tokens: its kind,
+ * (TOKEN_TYPE << 8) | impersonation level (TokenPrimary 1 / TokenImpersonation 2, SecurityAnonymous..
+ * SecurityDelegation 0-3; IMP_ANONYMOUS: ImpersonateAnonymousToken's ANONYMOUS LOGON token), its
+ * privileges and their state, the groups CreateRestrictedToken turned into deny-only ones, its
+ * restricting SIDs, owner, primary group and default DACL. OpenProcessToken hands out the one
+ * process token (AdjustTokenPrivileges on any handle of it changes it for all); DuplicateToken and
+ * CreateRestrictedToken make independent copies; SetThreadToken and impersonation put a token on a
+ * thread (tt_thread::imp_token holds a reference). */
 constexpr DWORD KIND_PRIMARY = 1u << 8, IMP_ANONYMOUS = 0x10000;
 DWORD imp_kind(int level) { return (2u << 8) | (DWORD)level; }
-DWORD thread_imp(void) { tt_thread *t = tt_current(); return t ? __atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE) : 0; }
-/* the kind of a token handle; 0 for anything else. -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
- * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's) */
-DWORD token_kind(HANDLE h)
+struct token {
+    int refs;
+    DWORD kind;
+    LUID_ id, modified;
+    pthread_mutex_t lock;
+    int nprivs;
+    struct { DWORD luid, attrs; } p[MAX_PRIVS];
+    uint32_t deny_only;          /* CreateRestrictedToken SidsToDisable: bit i the group i of base_groups(), bit 31 the user */
+    int nrestrict;               /* restricting SIDs */
+    sid_buf restrict_sids[8];
+    bool filtered;               /* made by CreateRestrictedToken (TokenHasRestrictions) */
+    bool elevated;               /* the full administrator token (else UAC's filtered one): groups, integrity, elevation */
+    bool owner_admins;           /* TokenOwner is BUILTIN\Administrators (SetTokenInformation), else the user */
+    sid_buf group;               /* TokenPrimaryGroup */
+    std::vector<BYTE> *dacl;     /* TokenDefaultDacl set by SetTokenInformation (NULL: the built-in one); empty: none */
+};
+/* LUIDs for token ids (AllocateLocallyUniqueId's counter lives in kernel32; these only need to differ) */
+uint32_t next_luid(void) { static uint32_t n = 0x10000; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
+token *token_new(DWORD kind)
 {
-    if (h == (HANDLE)(LONG_PTR)-4) return KIND_PRIMARY;
-    if (h == (HANDLE)(LONG_PTR)-5) return thread_imp();
-    if (h == (HANDLE)(LONG_PTR)-6) { DWORD k = thread_imp(); return k ? k : KIND_PRIMARY; }
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    return r && r->u.custom.kind == 'K' ? (DWORD)(uintptr_t)r->u.custom.data : 0;
+    token *t = new token();
+    t->refs = 1; t->kind = kind;
+    t->id = { next_luid(), 0 }; t->modified = t->id;
+    pthread_mutex_init(&t->lock, NULL);
+    return t;
 }
-bool is_token(HANDLE h) { return token_kind(h) != 0; }
-void nodestroy(void *) {}
-HANDLE new_token(DWORD kind = KIND_PRIMARY)
+token *proc_tok;   /* the process token: never freed, so never counted */
+void token_ref(token *t) { if (t != proc_tok) __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED); }
+void token_unref(token *t)
 {
+    if (t && t != proc_tok && __atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) { pthread_mutex_destroy(&t->lock); delete t->dacl; delete t; }
+}
+/* a copy with the source's state (DuplicateToken, CreateRestrictedToken) */
+token *token_copy(token *src, DWORD kind)
+{
+    token *t = token_new(kind);
+    tt::ScopedLock l(src->lock);
+    t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
+    t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; memcpy(t->restrict_sids, src->restrict_sids, sizeof t->restrict_sids);
+    t->filtered = src->filtered; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group;
+    if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
+    return t;
+}
+pthread_once_t proc_once = PTHREAD_ONCE_INIT;
+void proc_init(void)
+{
+    token *t = token_new(KIND_PRIMARY);
+    t->elevated = tt_elevated;
+    t->nprivs = tt_elevated ? MAX_PRIVS : STANDARD_PRIVS;
+    for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
+    t->group = none_group_sid();
+    __atomic_store_n(&proc_tok, t, __ATOMIC_RELEASE);
+}
+token *process_token(void)
+{
+    token *t = __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) { pthread_once(&proc_once, proc_init); t = proc_tok; }
+    return t;
+}
+
+/* the thread's impersonation token: imp_token is a token* with a reference, swapped under imp_lock
+ * so that another thread reading it (OpenThreadToken) never sees a freed one */
+pthread_mutex_t imp_lock = PTHREAD_MUTEX_INITIALIZER;
+token *thread_token(tt_thread *t)   /* + a reference, or NULL */
+{
+    if (!t || !__atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE)) return nullptr;
+    tt::ScopedLock l(imp_lock);
+    token *k = (token *)t->imp_token;
+    if (k) token_ref(k);
+    return k;
+}
+void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's reference to k */
+{
+    if (!t) { token_unref(k); return; }
+    token *old;
+    { tt::ScopedLock l(imp_lock); old = (token *)t->imp_token; __atomic_store_n(&t->imp_token, (void *)k, __ATOMIC_RELEASE); }
+    token_unref(old);
+}
+
+void token_destroy(void *p) { token_unref((token *)p); }
+/* token rights: generic ones mapped (TOKEN_READ, TOKEN_WRITE, TOKEN_EXECUTE, TOKEN_ALL_ACCESS) */
+DWORD token_access(DWORD a)
+{
+    if (a & 0x02000000 /* MAXIMUM_ALLOWED */) a |= 0xF01FF;
+    if (a & 0x80000000) a |= 0x20008;
+    if (a & 0x40000000) a |= 0x200E0;
+    if (a & 0x20000000) a |= 0x20000;
+    if (a & 0x10000000) a |= 0xF01FF;
+    return a & 0x00FFFFFF & ~0x02000000u;
+}
+/* a handle to t (takes a new reference); its granted rights are the mapped `access` */
+HANDLE token_handle(token *t, DWORD access)
+{
+    token_ref(t);
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    o->u.custom.kind = 'K'; o->u.custom.destroy = nodestroy; o->u.custom.data = (void *)(uintptr_t)kind;
-    return tt_handle_alloc(o);
+    o->u.custom.kind = 'K'; o->u.custom.destroy = token_destroy; o->u.custom.data = t;
+    DWORD a = token_access(access);
+    HANDLE h = tt_handle_alloc_access(o, a ? a : 0x80000000u /* nothing granted (0 would read as unrestricted) */);
+    if (!h) tt_object_release(o);
+    return h;
 }
+/* the token a handle names (+ a reference); -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
+ * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's). `need`: the rights the
+ * call needs (ERROR_ACCESS_DENIED without them; pseudo handles have all). NULL with the error. */
+token *token_of(HANDLE h, DWORD need, DWORD *err)
+{
+    *err = 0;
+    if (h == (HANDLE)(LONG_PTR)-4) { token *t = process_token(); token_ref(t); return t; }
+    if (h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6) {
+        token *t = thread_token(tt_current());
+        if (!t && h == (HANDLE)(LONG_PTR)-6) { t = process_token(); token_ref(t); }
+        if (!t) *err = ERROR_NO_TOKEN;
+        return t;
+    }
+    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!r || r->u.custom.kind != 'K') { *err = ERROR_INVALID_HANDLE; return nullptr; }
+    DWORD granted = tt_handle_access(h);
+    if (need && granted && (granted & need) != need) { *err = ERROR_ACCESS_DENIED; return nullptr; }
+    token *t = (token *)r->u.custom.data;
+    token_ref(t);
+    return t;
+}
+struct TokRef {   /* scoped token_of */
+    token *t; DWORD err;
+    TokRef(HANDLE h, DWORD need = 0) : t(token_of(h, need, &err)) {}
+    ~TokRef() { token_unref(t); }
+    explicit operator bool() const { return t != nullptr; }
+    token *operator->() const { return t; }
+    bool fail() const { if (!t) tt_set_last_error(err); return !t; }
+};
+DWORD token_kind(HANDLE h) { TokRef t(h); return t ? t->kind : 0; }
+bool is_token(HANDLE h) { return token_kind(h) != 0; }
+bool token_type_imp(const token *t) { return (t->kind >> 8 & 0xFF) == 2; }
+/* the token's groups with what CreateRestrictedToken changed */
+int token_groups(const token *t, group_def *out)
+{
+    int n = base_groups(out, t->elevated);
+    for (int i = 0; i < n; i++) if (t->deny_only & (1u << i)) out[i].attrs = (out[i].attrs & ~0x7u) | 0x10;   /* SE_GROUP_USE_FOR_DENY_ONLY */
+    return n;
+}
+int token_groups(group_def *out) { TokRef t((HANDLE)(LONG_PTR)-6); return token_groups(t.t, out); }
+int priv_index(token *t, DWORD luid) { for (int i = 0; i < t->nprivs; i++) if (t->p[i].luid == luid) return i; return -1; }
+bool token_priv_enabled(token *t, DWORD luid)
+{
+    tt::ScopedLock l(t->lock);
+    int i = priv_index(t, luid);
+    return i >= 0 && (t->p[i].attrs & 2 /* SE_PRIVILEGE_ENABLED */);
+}
+/* is sid the token's user or an enabled group (deny: deny-only groups count too); anonymous tokens
+ * are ANONYMOUS LOGON and Everyone. Restricting SIDs are a second check (token_restricted_match). */
+bool token_has_sid(const token *t, const void *sid, bool deny)
+{
+    if (t->kind & IMP_ANONYMOUS) {
+        sid_buf an = make_sid(5, { 7 }), wd = make_sid(1, { 0 });
+        return sid_eq(sid, an.b) || sid_eq(sid, wd.b);
+    }
+    sid_buf u = user_sid();
+    if (sid_eq(sid, u.b)) return deny || !(t->deny_only & 0x80000000u);
+    group_def g[MAX_GROUPS]; int n = token_groups(t, g);
+    for (int i = 0; i < n; i++)
+        if (sid_eq(sid, g[i].sid.b) && ((g[i].attrs & 0x4 /* ENABLED */) || (deny && (g[i].attrs & 0x10)))) return true;
+    return false;
+}
+sid_buf token_owner_sid(const token *t) { return t->owner_admins ? make_sid(5, { 32, 544 }) : user_sid(); }
+sid_buf token_integrity(const token *t) { return make_sid(16, { t->elevated ? 12288u : 8192u }); }
 
 /* serialize "struct + trailing SIDs" results */
 struct out_buf { uint8_t *p; DWORD cap, len; };
@@ -225,31 +380,30 @@ void *put_sid(out_buf &o, const sid_buf &s)
     if (d) memcpy(d, s.b, l);
     return d;
 }
-DWORD finish(out_buf &o, DWORD *ret)
-{
-    if (ret) *ret = o.len;
-    if (!o.p || o.len > o.cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    return TRUE;
-}
 
 } // namespace
 
+static bool acl_ok(const struct ACL_ *acl);
 /* ------------------------------------------------------------------ tokens */
 
-static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
-{
-    (void)p; (void)access;
-    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *t = new_token();
-    return TRUE;
-}
-#ifndef ERROR_NO_TOKEN
-#define ERROR_NO_TOKEN 1008
-#endif
+/* a thread ends: its impersonation token goes (sync.cpp tt_thread_finished) */
+void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_token(t, nullptr); }
+
 #define ERROR_NO_IMPERSONATION_TOKEN_ 1309
 #define ERROR_BAD_IMPERSONATION_LEVEL_ 1346
 #define ERROR_CANT_OPEN_ANONYMOUS_ 1347
 #define ERROR_BAD_TOKEN_TYPE_ 1349
+#define ERROR_NOT_ALL_ASSIGNED_ 1300
+#define ERROR_INVALID_OWNER_ 1307
+#define ERROR_INVALID_PRIMARY_GROUP_ 1308
+static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
+{
+    (void)p;
+    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *t = token_handle(process_token(), access);
+    if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return TRUE;
+}
 /* the tt_thread a thread handle names (-2: the calling thread) */
 static tt_thread *thread_of(HANDLE th)
 {
@@ -257,71 +411,99 @@ static tt_thread *thread_of(HANDLE th)
     tt::Ref r = tt::handle(th, TT_OBJ_THREAD);
     return r ? r->u.thread.t : nullptr;
 }
-static void set_thread_imp(tt_thread *t, DWORD kind) { if (t) __atomic_store_n(&t->imp_token, kind, __ATOMIC_RELEASE); }
-/* OpenThreadToken: the thread's impersonation token; ERROR_NO_TOKEN when it has none */
+/* OpenThreadToken: the thread's impersonation token (the same token object); ERROR_NO_TOKEN when it has none */
 static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t)
 {
-    (void)access; (void)self;
+    (void)self;
     if (!t) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     *t = NULL;
     tt_thread *thr = thread_of(th);
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD k = __atomic_load_n(&thr->imp_token, __ATOMIC_ACQUIRE);
+    token *k = thread_token(thr);
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
-    if ((k & 0xFF) == 0 /* SecurityAnonymous */) { tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
-    *t = new_token(k);
+    if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
+    *t = token_handle(k, access);
+    token_unref(k);
     return TRUE;
+}
+/* DuplicateTokenEx/NtDuplicateToken: an independent copy; effective_only drops the disabled
+ * privileges (and groups), as NtDuplicateToken's EffectiveOnly does. 0 or the error. */
+static DWORD duplicate_token(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out)
+{
+    DWORD err;
+    token *s = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err);
+    if (!s) return err;
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { s };
+    DWORD k = s->kind;
+    if (!out) return 998;
+    if (type != 1 && type != 2) return ERROR_INVALID_PARAMETER;
+    if (level < 0 || level > 3) return ERROR_BAD_IMPERSONATION_LEVEL_;
+    /* an impersonation token cannot become one with a higher level, nor a primary one below SecurityImpersonation */
+    if ((k >> 8 & 0xFF) == 2 && ((type == 2 && level > (int)(k & 0xFF)) || (type == 1 && (k & 0xFF) < 2))) return ERROR_BAD_IMPERSONATION_LEVEL_;
+    token *n = token_copy(s, type == 1 ? KIND_PRIMARY | (k & IMP_ANONYMOUS) : imp_kind(level) | (k & IMP_ANONYMOUS));
+    if (effective_only) {
+        int m = 0;
+        for (int i = 0; i < n->nprivs; i++) if (n->p[i].attrs & 2) n->p[m++] = n->p[i];
+        n->nprivs = m;
+    }
+    /* access 0: the source handle's rights, as Windows */
+    DWORD have = tt_handle_access(src);
+    *out = token_handle(n, access ? access : (have & 0x00FFFFFF) ? have : 0xF01FF);
+    token_unref(n);
+    return *out ? 0 : ERROR_NOT_ENOUGH_MEMORY;
 }
 static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int level, int type, HANDLE *out)
 {
-    (void)access; (void)sa;
-    DWORD k = token_kind(src);
-    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!out) { tt_set_last_error(998); return FALSE; }
-    if (type != 1 && type != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
-    /* an impersonation token cannot become one with a higher level, nor a primary one below SecurityImpersonation */
-    if ((k >> 8 & 0xFF) == 2 && ((type == 2 && level > (int)(k & 0xFF)) || (type == 1 && (k & 0xFF) < 2))) {
-        tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE;
-    }
-    *out = new_token(type == 1 ? KIND_PRIMARY | (k & IMP_ANONYMOUS) : imp_kind(level) | (k & IMP_ANONYMOUS));
+    (void)sa;
+    DWORD e = duplicate_token(src, access, level, type, false, out);
+    if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out) { return tt_DuplicateTokenEx(src, 0, NULL, level, 2, out); }
+static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out)
+{
+    return tt_DuplicateTokenEx(src, 0x4 | 0x8 /* TOKEN_IMPERSONATE | TOKEN_QUERY */, NULL, level, 2, out);
+}
 static WINAPI BOOL tt_ImpersonateSelf(int level)
 {
     if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
-    set_thread_imp(tt_current(), imp_kind(level));
+    set_thread_token(tt_current(), token_copy(process_token(), imp_kind(level)));
     return TRUE;
 }
-static WINAPI BOOL tt_RevertToSelf(void) { set_thread_imp(tt_current(), 0); return TRUE; }
-/* SetThreadToken: NULL thread = the calling one, NULL token = stop impersonating */
+static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token(tt_current(), nullptr); return TRUE; }
+/* SetThreadToken: NULL thread = the calling one, NULL token = stop impersonating; the thread gets
+ * the token object itself */
 static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
 {
     tt_thread *thr = th ? thread_of(*th) : tt_current();
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD k = 0;
+    token *k = nullptr;
     if (t) {
-        k = token_kind(t);
-        if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if ((k >> 8 & 0xFF) != 2) { tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
+        DWORD err;
+        k = token_of(t, 0x4 /* TOKEN_IMPERSONATE */, &err);
+        if (!k) { tt_set_last_error(err); return FALSE; }
+        if (!token_type_imp(k)) { token_unref(k); tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
     }
-    set_thread_imp(thr, k);
+    set_thread_token(thr, k);
     return TRUE;
 }
-/* ImpersonateLoggedOnUser: a primary token is impersonated at SecurityImpersonation */
+/* ImpersonateLoggedOnUser: a primary token is impersonated through a SecurityImpersonation copy */
 static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
 {
-    DWORD k = token_kind(t);
-    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    set_thread_imp(tt_current(), (k >> 8 & 0xFF) == 1 ? imp_kind(2) | (k & IMP_ANONYMOUS) : k);
+    TokRef k(t);
+    if (k.fail()) return FALSE;
+    token *imp;
+    if (token_type_imp(k.t)) { imp = k.t; token_ref(imp); }
+    else imp = token_copy(k.t, imp_kind(2) | (k->kind & IMP_ANONYMOUS));
+    set_thread_token(tt_current(), imp);
     return TRUE;
 }
 static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
 {
     tt_thread *thr = thread_of(th);
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    set_thread_imp(thr, imp_kind(2) | IMP_ANONYMOUS);
+    token *k = token_new(imp_kind(2) | IMP_ANONYMOUS);
+    k->group = make_sid(5, { 7 });
+    set_thread_token(thr, k);
     return TRUE;
 }
 /* the client of a named pipe runs as the same user: its token is the process's, impersonated */
@@ -329,122 +511,231 @@ static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
 {
     tt::Ref r = tt::handle(pipe, TT_OBJ_FILE);
     if (!r || !r->u.file.pipe) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    set_thread_imp(tt_current(), imp_kind(2));
+    set_thread_token(tt_current(), token_copy(process_token(), imp_kind(2)));
     return TRUE;
 }
-static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD len, DWORD *ret)
+/* the default DACL of a token: the user (or its owner) and SYSTEM full access, the logon session read
+ * and execute, as Windows gives a desktop user; or what SetTokenInformation set */
+static std::vector<BYTE> token_default_dacl(token *t)
 {
-    DWORD kind = token_kind(t);
-    if (!kind) { tt_set_last_error(t == (HANDLE)(LONG_PTR)-5 ? ERROR_NO_TOKEN : ERROR_INVALID_HANDLE); return FALSE; }
-    out_buf o = { (uint8_t *)info, len, 0 };
+    {
+        tt::ScopedLock l(t->lock);
+        if (t->dacl) return *t->dacl;
+    }
+    group_def g[MAX_GROUPS]; int n = token_groups(t, g);
+    const sid_buf *logon = nullptr;
+    for (int i = 0; i < n; i++) if (g[i].attrs & 0xC0000000) logon = &g[i].sid;
+    sid_buf owner = token_owner_sid(t), sys = make_sid(5, { 18 });
+    std::vector<BYTE> acl(8, 0);
+    auto add = [&](const sid_buf &s, DWORD mask) {
+        DWORD l = sid_len(s.b); size_t at = acl.size(); acl.resize(at + 8 + l);
+        acl[at] = 0; acl[at + 1] = 0; *(WORD *)&acl[at + 2] = (WORD)(8 + l); memcpy(&acl[at + 4], &mask, 4); memcpy(&acl[at + 8], s.b, l);
+        (*(WORD *)&acl[4])++;
+    };
+    add(owner, 0x10000000 /* GENERIC_ALL */);
+    add(sys, 0x10000000);
+    if (logon) add(*logon, 0xA0000000 /* GENERIC_READ | GENERIC_EXECUTE */);
+    acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size();
+    return acl;
+}
+/* one information class into o (o.p NULL: only measure) */
+static BOOL token_info(token *tk, int cls, out_buf &o)
+{
+    DWORD kind = tk->kind;
     switch (cls) {
     case 1: {   /* TokenUser: { SID_AND_ATTRIBUTES } */
         void **hdr = (void **)reserve(o, 2 * sizeof(void *));
         void *s = put_sid(o, (kind & IMP_ANONYMOUS) ? make_sid(5, { 7 }) /* ANONYMOUS LOGON */ : user_sid());
-        if (hdr && s) { hdr[0] = s; *(DWORD *)&hdr[1] = 0; }
-        return finish(o, ret);
+        if (hdr && s) { hdr[0] = s; hdr[1] = 0; if (tk->deny_only & 0x80000000u) *(DWORD *)&hdr[1] = 0x10; }
+        return TRUE;
     }
     case 2: case 28: case 11: {   /* TokenGroups / TokenLogonSid / TokenRestrictedSids: { count, SID_AND_ATTRIBUTES[] } */
-        group_def g[16]; int n = cls == 2 ? token_groups(g) : 0;
-        if (cls == 28) { group_def all[16]; int k = token_groups(all); for (int i = 0; i < k; i++) if (all[i].attrs & 0xC0000000) g[n++] = all[i]; }
+        group_def g[MAX_GROUPS]; int n = 0;
+        if (cls == 2) n = token_groups(tk, g);
+        else if (cls == 28) { group_def all[MAX_GROUPS]; int k = token_groups(tk, all); for (int i = 0; i < k; i++) if (all[i].attrs & 0xC0000000) g[n++] = all[i]; }
+        else { tt::ScopedLock l(tk->lock); for (int i = 0; i < tk->nrestrict; i++) g[n++] = { tk->restrict_sids[i], 7 }; }
         /* { DWORD count; SID_AND_ATTRIBUTES { PSID; DWORD } [] } at pointer alignment: 8 + 16n on x64, 4 + 8n on x86 */
         DWORD *count = (DWORD *)reserve(o, sizeof(void *) + 2 * sizeof(void *) * n);
         void **slots = count ? (void **)((BYTE *)count + sizeof(void *)) : nullptr;
         for (int i = 0; i < n; i++) {
             void *s = put_sid(o, g[i].sid);
-            if (slots && s) { slots[2 * i] = s; ((DWORD *)&slots[2 * i + 1])[0] = g[i].attrs; }
+            if (slots && s) { slots[2 * i] = s; slots[2 * i + 1] = 0; *(DWORD *)&slots[2 * i + 1] = g[i].attrs; }
         }
         if (count) *count = (DWORD)n;
-        return finish(o, ret);
+        return TRUE;
     }
     case 3: {   /* TokenPrivileges: { count, LUID_AND_ATTRIBUTES[] (12 bytes each) } */
-        int n = npriv();
+        tt::ScopedLock l(tk->lock);
+        int n = tk->nprivs;
         DWORD *p = (DWORD *)reserve(o, 4 + 12 * n, 4);
-        if (p) { tt::ScopedLock l(priv_lock); p[0] = (DWORD)n; for (int i = 0; i < n; i++) { p[1 + 3 * i] = privs[i].luid; p[2 + 3 * i] = 0; p[3 + 3 * i] = privs[i].attrs; } }
-        return finish(o, ret);
+        if (p) { p[0] = (DWORD)n; for (int i = 0; i < n; i++) { p[1 + 3 * i] = tk->p[i].luid; p[2 + 3 * i] = 0; p[3 + 3 * i] = tk->p[i].attrs; } }
+        return TRUE;
     }
     case 4: case 5: {   /* TokenOwner / TokenPrimaryGroup: { PSID } */
+        sid_buf s;
+        { tt::ScopedLock l(tk->lock); s = cls == 4 ? token_owner_sid(tk) : tk->group; }
         void **hdr = (void **)reserve(o, sizeof(void *));
-        void *s = put_sid(o, cls == 4 ? user_sid() : none_group_sid());
-        if (hdr && s) *hdr = s;
-        return finish(o, ret);
+        void *d = put_sid(o, s);
+        if (hdr && d) *hdr = d;
+        return TRUE;
     }
-    case 6: {   /* TokenDefaultDacl: { PACL } -> ACL allowing the user and SYSTEM full access */
-        sid_buf u = user_sid(), sys = make_sid(5, { 18 });
-        DWORD ul = sid_len(u.b), sl = sid_len(sys.b), size = 8 + (8 + ul) + (8 + sl);
+    case 6: {   /* TokenDefaultDacl: { PACL } (NULL after SetTokenInformation removed it) */
+        std::vector<BYTE> acl = token_default_dacl(tk);
         void **hdr = (void **)reserve(o, sizeof(void *));
-        BYTE *acl = (BYTE *)reserve(o, size, 4);
-        if (hdr && acl) {
-            *hdr = acl;
-            acl[0] = 2; acl[1] = 0; *(WORD *)(acl + 2) = (WORD)size; *(WORD *)(acl + 4) = 2; *(WORD *)(acl + 6) = 0;
-            BYTE *a = acl + 8;
-            for (int i = 0; i < 2; i++) {
-                const sid_buf &s = i ? sys : u; DWORD l = i ? sl : ul;
-                a[0] = 0; a[1] = 0; *(WORD *)(a + 2) = (WORD)(8 + l); *(DWORD *)(a + 4) = 0x10000000; memcpy(a + 8, s.b, l);
-                a += 8 + l;
-            }
-        }
-        return finish(o, ret);
+        BYTE *a = acl.empty() ? nullptr : (BYTE *)reserve(o, (DWORD)acl.size(), 4);
+        if (hdr) *hdr = a;
+        if (a) memcpy(a, acl.data(), acl.size());
+        return TRUE;
     }
     case 7: {   /* TokenSource */
         BYTE *s = (BYTE *)reserve(o, 16, 4);
         if (s) { memcpy(s, "User32  ", 8); memset(s + 8, 0, 8); s[8] = 0x7a; }
-        return finish(o, ret);
+        return TRUE;
     }
-    case 8: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind >> 8 & 0xFF; return finish(o, ret); }   /* TokenType */
+    case 8: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind >> 8 & 0xFF; return TRUE; }   /* TokenType */
     case 9:   /* TokenImpersonationLevel: only for impersonation tokens */
         if ((kind >> 8 & 0xFF) != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind & 0xFF; return finish(o, ret); }
+        { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind & 0xFF; return TRUE; }
     case 10: {   /* TokenStatistics */
         BYTE *s = (BYTE *)reserve(o, 56, 8);
         if (s) {
+            group_def g[MAX_GROUPS];
             memset(s, 0, 56);
-            *(DWORD *)s = 0x1234 + (DWORD)getpid(); *(DWORD *)(s + 8) = 0x3e7 + 0x1000; *(int64_t *)(s + 16) = INT64_MAX;
-            *(DWORD *)(s + 24) = kind >> 8 & 0xFF; *(DWORD *)(s + 28) = (kind >> 8 & 0xFF) == 2 ? kind & 0xFF : 0; group_def g[16]; *(DWORD *)(s + 40) = (DWORD)token_groups(g); *(DWORD *)(s + 44) = (DWORD)npriv();
+            tt::ScopedLock l(tk->lock);
+            memcpy(s, &tk->id, 8); *(DWORD *)(s + 8) = 0x3e7 + 0x1000; *(int64_t *)(s + 16) = INT64_MAX;
+            *(DWORD *)(s + 24) = kind >> 8 & 0xFF; *(DWORD *)(s + 28) = (kind >> 8 & 0xFF) == 2 ? kind & 0xFF : 0;
+            *(DWORD *)(s + 40) = (DWORD)token_groups(tk, g); *(DWORD *)(s + 44) = (DWORD)tk->nprivs; memcpy(s + 48, &tk->modified, 8);
         }
-        return finish(o, ret);
+        return TRUE;
     }
-    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenSessionId */
-    case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return finish(o, ret); }   /* TokenOrigin */
-    case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated ? 2 : 3; return finish(o, ret); }   /* TokenElevationType: Full / Limited (an admin under UAC) */
-    case 19: { HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE)); if (v) *v = new_token(imp_kind(1)); return finish(o, ret); }   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification */
-    case 20: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated; return finish(o, ret); }   /* TokenElevation */
-    case 21: case 23: case 24: case 26: case 29: case 32: {                               /* Elevation, HasRestrictions, Virtualization*, UIAccess, IsAppContainer, AppContainerNumber */
-        DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return finish(o, ret);
+    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return TRUE; }       /* TokenSessionId */
+    case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
+    case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
+    case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification */
+        HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE));
+        if (v) {   /* a fresh token: privilege changes of this one do not carry over */
+            token *n = token_new(imp_kind(1));
+            n->elevated = !tk->elevated;
+            n->nprivs = n->elevated ? MAX_PRIVS : STANDARD_PRIVS;
+            for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }
+            n->group = none_group_sid();
+            *v = token_handle(n, 0xF01FF); token_unref(n);
+        }
+        return TRUE;
     }
-    case 27: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenMandatoryPolicy: NO_WRITE_UP */
+    case 20: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated; return TRUE; }   /* TokenElevation */
+    case 21: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) { tt::ScopedLock l(tk->lock); *v = tk->filtered; } return TRUE; }   /* TokenHasRestrictions */
+    case 23: case 24: case 26: case 29: case 32: {                               /* Virtualization allowed/enabled, UIAccess, IsAppContainer, AppContainerNumber */
+        DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return TRUE;
+    }
+    case 27: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return TRUE; }       /* TokenMandatoryPolicy: NO_WRITE_UP */
     case 25: {   /* TokenIntegrityLevel: TOKEN_MANDATORY_LABEL */
         void **hdr = (void **)reserve(o, 2 * sizeof(void *));
-        void *s = put_sid(o, make_sid(16, { tt_elevated ? 12288u : 8192u }));
-        if (hdr && s) { hdr[0] = s; *(DWORD *)&hdr[1] = 0x60; }
-        return finish(o, ret);
+        void *s = put_sid(o, token_integrity(tk));
+        if (hdr && s) { hdr[0] = s; hdr[1] = 0; *(DWORD *)&hdr[1] = 0x60; }
+        return TRUE;
     }
-    case 31: { void **v = (void **)reserve(o, sizeof(void *)); if (v) *v = NULL; return finish(o, ret); }       /* TokenAppContainerSid: none */
+    case 31: { void **v = (void **)reserve(o, sizeof(void *)); if (v) *v = NULL; return TRUE; }       /* TokenAppContainerSid: none */
     default:
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 }
-static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD len) { (void)cls; (void)info; (void)len; return is_token(t) ? TRUE : FALSE; }
+static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD len, DWORD *ret)
+{
+    TokRef tk(t, cls == 7 ? 0x10 /* TOKEN_QUERY_SOURCE */ : 0x8 /* TOKEN_QUERY */);
+    if (tk.fail()) return FALSE;
+    /* the DWORD classes programs ask most (elevation checks), without token_info's frame */
+    if (cls == 18 || cls == 20 || cls == 8 || cls == 12) {
+        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 20 ? tk->elevated : cls == 8 ? (tk->kind >> 8 & 0xFF) : 1;
+        if (ret) *ret = 4;
+        if (!info || len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        *(DWORD *)info = v;
+        return TRUE;
+    }
+    if (cls == 1 && !(tk->kind & IMP_ANONYMOUS)) {   /* TokenUser, the other common one */
+        sid_buf u = user_sid();
+        DWORD need = 2 * sizeof(void *) + sid_len(u.b);
+        if (ret) *ret = need;
+        if (!info || len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        void **hdr = (void **)info;
+        memcpy(hdr + 2, u.b, sid_len(u.b));
+        hdr[0] = hdr + 2; hdr[1] = 0;
+        if (tk->deny_only & 0x80000000u) *(DWORD *)&hdr[1] = 0x10;
+        return TRUE;
+    }
+    /* a buffer too small stays untouched: the classes with a header and trailing SIDs are measured
+     * first unless the buffer holds the largest any of them needs; the others write one block that
+     * fits or nothing (TokenLinkedToken opens its handle only when it fits) */
+    const DWORD P = sizeof(void *), SA = 2 * P + 4 + 68;   /* a SID_AND_ATTRIBUTES and the largest SID, aligned */
+    DWORD bound = cls == 1 || cls == 25 ? SA : cls == 4 || cls == 5 ? P + 4 + 68 : cls == 28 ? P + SA : cls == 2 ? P + 10 * (2 * P + 28) /* base_groups: 10 SIDs of at most 28 bytes */ :
+                  cls == 11 ? P + 8 * SA : cls == 6 ? 0xFFFFFFFF : 0;
+    out_buf o = { (uint8_t *)info, info ? len : 0, 0 };
+    if (bound && len < bound) {
+        out_buf m = { nullptr, 0, 0 };
+        if (!token_info(tk.t, cls, m)) return FALSE;
+        if (m.len > len || !info) { if (ret) *ret = m.len; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    }
+    if (!token_info(tk.t, cls, o)) return FALSE;
+    if (ret) *ret = o.len;
+    if (o.len > o.cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    return TRUE;
+}
+/* SetTokenInformation: the owner (the user or a group with SE_GROUP_OWNER), the primary group (the
+ * user or one of its groups), the default DACL; the classes Windows refuses to change are
+ * ERROR_INVALID_PARAMETER; the rest are accepted and have no effect here (session id, origin,
+ * virtualization, mandatory policy, integrity: Titania runs every token at one level) */
+static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD len)
+{
+    TokRef tk(t, 0x80 /* TOKEN_ADJUST_DEFAULT */);
+    if (tk.fail()) return FALSE;
+    switch (cls) {
+    case 4: case 5: case 6: {   /* TokenOwner, TokenPrimaryGroup, TokenDefaultDacl: { PSID / PACL } */
+        if (len < sizeof(void *)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        if (!info) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        void *p = *(void **)info;
+        if (cls == 6) {
+            if (p && !acl_ok((const ACL_ *)p)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+            tt::ScopedLock l(tk->lock);
+            delete tk->dacl;
+            tk->dacl = p ? new std::vector<BYTE>((BYTE *)p, (BYTE *)p + ((ACL_ *)p)->AclSize) : new std::vector<BYTE>();
+            return TRUE;
+        }
+        if (!sid_valid(p)) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
+        sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
+        if (cls == 4) {
+            /* the owner: the user, or a group the token holds with SE_GROUP_OWNER (enabled Administrators) */
+            bool admins = sid_eq(p, ba.b) && tk->elevated && !(tk->deny_only & (1u << 8));
+            if (!sid_eq(p, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
+            tt::ScopedLock l(tk->lock); tk->owner_admins = admins;
+            return TRUE;
+        }
+        group_def g[MAX_GROUPS]; int n = token_groups(tk.t, g); bool ok = sid_eq(p, u.b);
+        for (int i = 0; i < n; i++) if (sid_eq(p, g[i].sid.b) && !(g[i].attrs & 0x60 /* integrity */)) ok = true;
+        if (!ok) { tt_set_last_error(ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
+        tt::ScopedLock l(tk->lock); memcpy(tk->group.b, p, sid_len(p));
+        return TRUE;
+    }
+    case 1: case 2: case 3: case 7: case 8: case 9: case 10: case 11: case 13: case 14: case 15: case 16: case 18: case 20: case 21: case 22: case 23:
+        tt_set_last_error(ERROR_INVALID_PARAMETER);   /* TokenUser, Groups, Privileges, Source, Type, ... cannot be set */
+        return FALSE;
+    default:
+        if (!info && len) { tt_set_last_error(998); return FALSE; }
+        return TRUE;
+    }
+}
 /* CheckTokenMembership: NULL = the thread's impersonation token, else the process's; a token
- * handle must be an impersonation token, as on Windows */
+ * handle must be an impersonation token, as on Windows. Deny-only groups are no membership. */
 static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
 {
     if (is) *is = FALSE;   /* cleared on failure too */
-    DWORD kind = t ? token_kind(t) : (thread_imp() ? thread_imp() : imp_kind(2));
-    if (!kind) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if ((kind >> 8 & 0xFF) != 2) { tt_set_last_error(1309 /* ERROR_NO_IMPERSONATION_TOKEN */); return FALSE; }
+    token *k;
+    if (t) { DWORD err; k = token_of(t, 0x8, &err); if (!k) { tt_set_last_error(err); return FALSE; } }
+    else if (!(k = thread_token(tt_current()))) k = process_token();   /* checked as its impersonation copy would be (no copy made) */
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { k };
+    if (t && !token_type_imp(k)) { tt_set_last_error(ERROR_NO_IMPERSONATION_TOKEN_); return FALSE; }
     if (!is || !sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *is = FALSE;
-    if (kind & IMP_ANONYMOUS) {   /* ANONYMOUS LOGON and Everyone */
-        sid_buf an = make_sid(5, { 7 }), wd = make_sid(1, { 0 });
-        *is = sid_eq(sid, an.b) || sid_eq(sid, wd.b);
-        return TRUE;
-    }
-    sid_buf u = user_sid();
-    if (sid_eq(sid, u.b)) { *is = TRUE; return TRUE; }
-    group_def g[16]; int n = token_groups(g);
-    for (int i = 0; i < n; i++) if ((g[i].attrs & 0x4 /* ENABLED */) && sid_eq(sid, g[i].sid.b)) *is = TRUE;
+    *is = token_has_sid(k, sid, false);
     return TRUE;
 }
 
@@ -476,42 +767,73 @@ static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, 
     *len = l;
     return TRUE;
 }
-/* is a privilege (by LUID) held and enabled in the process token */
+/* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
 bool tt_privilege_enabled(DWORD luid)
 {
-    tt::ScopedLock l(priv_lock);
-    for (auto &p : held_privs()) if (p.luid == luid) return (p.attrs & 2) != 0;
-    return false;
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    return t && token_priv_enabled(t.t, luid);
 }
-/* only privileges the token holds can change; others give ERROR_NOT_ALL_ASSIGNED with TRUE */
-static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
+static bool priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
+/* AdjustTokenPrivileges on one token: only privileges the token holds change (the others give
+ * ERROR_NOT_ALL_ASSIGNED with success); PreviousState lists the privileges whose state changed,
+ * and a PreviousState buffer that is too small fails the call before anything changes.
+ * Returns 0, ERROR_NOT_ALL_ASSIGNED or an error that fails the call. */
+static DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
 {
-    if (!is_token(t)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(priv_lock);
-    int n = npriv();
-    if (prev) { DWORD need = 4 + 12 * (DWORD)n; if (retlen) *retlen = need; if (buflen >= need) { prev[0] = (DWORD)n; for (int i = 0; i < n; i++) { prev[1 + 3 * i] = privs[i].luid; prev[2 + 3 * i] = 0; prev[3 + 3 * i] = privs[i].attrs; } } }
+    tt::ScopedLock l(t->lock);
+    DWORD newattrs[MAX_PRIVS]; bool removed[MAX_PRIVS] = {};
+    for (int i = 0; i < t->nprivs; i++) newattrs[i] = t->p[i].attrs;
     bool all = true;
-    if (disable_all) { for (auto &p : held_privs()) p.attrs &= ~2u; }
+    if (disable_all) { for (int i = 0; i < t->nprivs; i++) newattrs[i] &= ~2u; }
     else if (state) {
         for (DWORD k = 0; k < state[0]; k++) {
-            DWORD luid = state[1 + 3 * k], attr = state[3 + 3 * k]; bool held = false;
-            for (auto &p : held_privs()) if (p.luid == luid && !state[2 + 3 * k]) { held = true; if (attr & 0x4 /* REMOVED */) p.attrs = 0; else p.attrs = (p.attrs & ~2u) | (attr & 2u); }
-            if (!held) all = false;
+            DWORD luid = state[1 + 3 * k], attr = state[3 + 3 * k];
+            int i = state[2 + 3 * k] ? -1 : priv_index(t, luid);
+            if (i < 0) { all = false; continue; }
+            if (attr & 0x4 /* SE_PRIVILEGE_REMOVED */) removed[i] = true;
+            else newattrs[i] = (newattrs[i] & ~2u) | (attr & 2u);
         }
     }
-    tt_set_last_error(all ? 0 : 1300 /* ERROR_NOT_ALL_ASSIGNED */);
+    int changed = 0;
+    for (int i = 0; i < t->nprivs; i++) if (removed[i] || (newattrs[i] & 2) != (t->p[i].attrs & 2)) changed++;
+    if (prev) {
+        DWORD need = 4 + 12 * (DWORD)changed;
+        if (retlen) *retlen = need;
+        if (buflen < need) return ERROR_INSUFFICIENT_BUFFER;
+        prev[0] = 0;
+        for (int i = 0; i < t->nprivs; i++)
+            if (removed[i] || (newattrs[i] & 2) != (t->p[i].attrs & 2)) { DWORD *e = prev + 1 + 3 * prev[0]++; e[0] = t->p[i].luid; e[1] = 0; e[2] = t->p[i].attrs; }
+    }
+    int n = 0;
+    for (int i = 0; i < t->nprivs; i++) if (!removed[i]) { t->p[n].luid = t->p[i].luid; t->p[n].attrs = newattrs[i]; n++; }
+    if (changed) t->modified = { next_luid(), 0 };
+    t->nprivs = n;
+    return all ? 0 : ERROR_NOT_ALL_ASSIGNED_;
+}
+static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
+{
+    TokRef k(t, 0x20 /* TOKEN_ADJUST_PRIVILEGES */ | (prev ? 0x8 : 0));
+    if (k.fail()) return FALSE;
+    if (!disable_all && !state) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (prev && !retlen) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DWORD e = adjust_privileges(k.t, disable_all, state, buflen, prev, retlen);
+    if (e && e != ERROR_NOT_ALL_ASSIGNED_) { tt_set_last_error(e); return FALSE; }
+    tt_set_last_error(e);
     return TRUE;
 }
+/* PrivilegeCheck: a primary token or an impersonation token at SecurityIdentification or above
+ * (Windows checks primary ones too, whatever the documentation says); each enabled privilege is
+ * marked SE_PRIVILEGE_USED_FOR_ACCESS */
 static WINAPI BOOL tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
 {
-    (void)t;
-    if (!set || !result) return FALSE;
-    tt::ScopedLock l(priv_lock);
-    bool need_all = set[1] & 1, any = false, every = true;
-    for (DWORD k = 0; k < set[0]; k++) {
-        bool on = false;
-        for (auto &p : held_privs()) if (p.luid == set[2 + 3 * k] && (p.attrs & 2)) on = true;
-        if (on) { any = true; set[4 + 3 * k] |= 0x80000000u; } else every = false;
+    TokRef k(t, 0x8);
+    if (k.fail()) return FALSE;
+    if (token_type_imp(k.t) && (k->kind & 0xFF) < 1) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
+    if (!set || !result) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    bool need_all = set[1] & 1 /* PRIVILEGE_SET_ALL_NECESSARY */, any = false, every = true;
+    for (DWORD i = 0; i < set[0]; i++) {
+        bool on = !set[3 + 3 * i] && token_priv_enabled(k.t, set[2 + 3 * i]);
+        if (on) { any = true; set[4 + 3 * i] |= 0x80000000u; } else every = false;
     }
     *result = need_all ? every : any;
     return TRUE;
@@ -552,6 +874,7 @@ static WINAPI BYTE *tt_GetSidSubAuthorityCount(void *s) { tt_set_last_error(0); 
 static WINAPI void *tt_GetSidIdentifierAuthority(void *s) { tt_set_last_error(0); return (BYTE *)s + 2; }
 static WINAPI BOOL tt_IsWellKnownSid(const void *s, int type)
 {
+    if (type == 21 /* WinLogonIdsSid: S-1-5-5-X-Y */) { const BYTE *b = (const BYTE *)s; DWORD r0; return sid_valid(s) && b[1] == 3 && !memcmp(b + 2, "\0\0\0\0\0\5", 6) && (memcpy(&r0, b + 8, 4), r0 == 5); }
     for (const wk &w : known) if (w.type == type) { sid_buf b = wk_sid(w); return sid_eq(s, b.b); }
     return FALSE;
 }
@@ -932,8 +1255,6 @@ static WINAPI BOOL tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, vo
 
 /* ------------------------------------------------------------------ security descriptors and ACLs */
 /* absolute SECURITY_DESCRIPTOR (x64): Revision, Sbz1, Control, Owner, Group, Sacl, Dacl */
-struct SD_ { BYTE Revision, Sbz1; WORD Control; void *Owner, *Group, *Sacl, *Dacl; };
-struct ACL_ { BYTE AclRevision, Sbz1; WORD AclSize, AceCount, Sbz2; };
 static WINAPI BOOL tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev) { if (!sd || rev != 1) return FALSE; memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE; }
 static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd) { return sd && sd->Revision == 1; }
 static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
@@ -952,16 +1273,24 @@ static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
     if (sd->Sacl) n += ((ACL_ *)sd->Sacl)->AclSize;
     return n;
 }
+/* the setters take absolute descriptors only (bug: a self-relative one got a pointer written into
+ * its offsets; Windows fails with ERROR_INVALID_SECURITY_DESCR and leaves it alone) */
+static bool sd_settable(SD_ *sd)
+{
+    if (!sd) return false;
+    if (sd->Revision != 1 || (sd->Control & 0x8000 /* SE_SELF_RELATIVE */)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return false; }
+    return true;
+}
 static WINAPI BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dacl, BOOL defaulted)
 {
-    if (!sd) return FALSE;
+    if (!sd_settable(sd)) return FALSE;
     sd->Control = (WORD)((sd->Control & ~0x000Cu) | (present ? 0x4 : 0) | (defaulted ? 0x8 : 0));
     sd->Dacl = present ? dacl : NULL;
     return TRUE;
 }
-static WINAPI BOOL tt_SetSecurityDescriptorOwner(SD_ *sd, void *owner, BOOL def) { if (!sd) return FALSE; sd->Owner = owner; sd->Control = (WORD)((sd->Control & ~1u) | (def ? 1 : 0)); return TRUE; }
-static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) { if (!sd) return FALSE; sd->Group = grp; sd->Control = (WORD)((sd->Control & ~2u) | (def ? 2 : 0)); return TRUE; }
-static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (def ? 0x20 : 0)); return TRUE; }
+static WINAPI BOOL tt_SetSecurityDescriptorOwner(SD_ *sd, void *owner, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Owner = owner; sd->Control = (WORD)((sd->Control & ~1u) | (def ? 1 : 0)); return TRUE; }
+static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Group = grp; sd->Control = (WORD)((sd->Control & ~2u) | (def ? 2 : 0)); return TRUE; }
+static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (def ? 0x20 : 0)); return TRUE; }
 static WINAPI BOOL tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
 {
     if (!acl || len < sizeof(ACL_) || (rev != 2 && rev != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1076,12 +1405,6 @@ static void sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, voi
 static const char SD_XATTR[] = "user.wine.sd";
 struct sd_view;
 static std::vector<BYTE> build_sd(const sd_view &v, DWORD what);
-static bool priv_enabled(DWORD luid)
-{
-    tt::ScopedLock l(priv_lock);
-    for (priv &p : held_privs()) if (p.luid == luid) return (p.attrs & 2 /* SE_PRIVILEGE_ENABLED */) != 0;
-    return false;
-}
 /* an ACL whose ACEs fit in it, and the SIDs of the ACEs Titania reads (allow/deny/audit/alarm,
  * their object forms, mandatory labels) inside their ACEs */
 static bool acl_ok(const ACL_ *acl)
@@ -1238,7 +1561,7 @@ static std::vector<BYTE> object_sd(int fd, const char *upath, DWORD what, const 
         }
         lab[0] = 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = n;
         v.ctrl &= (WORD)~part_ctrl[2];
-        if (n) { v.part[2] = lab.data(); v.ctrl |= 0x10; } else v.part[2] = NULL;
+        if (n) { v.part[2] = lab.data(); v.ctrl |= label ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
         what |= 8;
     }
     return build_sd(v, what);
@@ -1427,7 +1750,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
     if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) return object_sd(r->u.file.fd, NULL, what);
-    if (is_token(h)) { sid_buf il = make_sid(16, { tt_elevated ? 12288u : 8192u }); return object_sd(-1, NULL, what, &il); }   /* a token's label: its integrity level */
+    if (is_token(h)) { sid_buf il = token_integrity(process_token()); return object_sd(-1, NULL, what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
     return object_sd(-1, NULL, what);
 }
 /* GetFileSecurity/GetKernelObjectSecurity: copy into the caller's buffer, *need the size */
@@ -2006,17 +2329,39 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
 
 /* ------------------------------------------------------------------ restricted tokens, impersonation, logons */
 
-/* Titania does not enforce access checks between objects of the one user, so a restricted token
- * is a copy of the original: restrictions requested by sandboxes are recorded nowhere. */
-static WINAPI BOOL tt_CreateRestrictedToken(HANDLE token, DWORD flags, DWORD ndis, void *dis, DWORD ndel, void *del, DWORD nres, void *res, HANDLE *out)
+/* CreateRestrictedToken: a copy with the SIDs to disable as deny-only groups, the privileges deleted
+ * and the restricting SIDs recorded (AccessCheck checks them in a second pass) */
+static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, void *dis, DWORD ndel, void *del, DWORD nres, void *res, HANDLE *out)
 {
-    (void)flags; (void)ndis; (void)dis; (void)ndel; (void)del; (void)nres; (void)res;
     /* the new token keeps the source's type and impersonation level (bug: it was always primary, and
      * an identification-level source failed with ERROR_BAD_IMPERSONATION_LEVEL) */
-    DWORD k = token_kind(token);
-    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *out = new_token(k);
+    TokRef src(h, 0x2 /* TOKEN_DUPLICATE */);
+    if (src.fail()) return FALSE;
+    if (!out || (ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    token *n = token_copy(src.t, src->kind);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
+    n->filtered = true;
+    const size_t sa = 2 * sizeof(void *);   /* SID_AND_ATTRIBUTES */
+    for (DWORD i = 0; i < nres; i++) {
+        const void *sid = *(void *const *)((const BYTE *)res + i * sa);
+        if (!sid_valid(sid) || n->nrestrict >= 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(n->restrict_sids[n->nrestrict++].b, sid, sid_len(sid));
+    }
+    /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
+    group_def g[MAX_GROUPS]; int ng = base_groups(g, n->elevated);
+    sid_buf usr = user_sid();
+    for (DWORD i = 0; i < ndis; i++) {
+        const void *sid = *(void *const *)((const BYTE *)dis + i * sa);
+        if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (sid_eq(sid, usr.b)) n->deny_only |= 0x80000000u;
+        for (int k = 0; k < ng; k++) if (sid_eq(sid, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */)) n->deny_only |= 1u << k;
+    }
+    /* PrivilegesToDelete, or all but SeChangeNotifyPrivilege (DISABLE_MAX_PRIVILEGE) */
+    auto drop = [&](DWORD luid) { int k = priv_index(n, luid); if (k >= 0) { memmove(&n->p[k], &n->p[k + 1], sizeof n->p[0] * (n->nprivs - k - 1)); n->nprivs--; } };
+    if (flags & 1 /* DISABLE_MAX_PRIVILEGE */) { for (int k = n->nprivs; k-- > 0; ) if (n->p[k].luid != 23) drop(n->p[k].luid); }
+    else for (DWORD i = 0; i < ndel; i++) { const DWORD *e = (const DWORD *)((const BYTE *)del + 12 * i); if (!e[1]) drop(e[0]); }
+    *out = token_handle(n, 0xF01FF);
+    if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHAR *pw, DWORD type, DWORD prov, HANDLE *tok)
@@ -2083,43 +2428,46 @@ typedef LONG NTSTATUS_S;
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
 static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
-    (void)effective;
     if (!out) return (NTSTATUS_S)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     int level = 0;
     if (oa && oa->qos) level = ((const DWORD *)oa->qos)[1];   /* SECURITY_QUALITY_OF_SERVICE { Length, ImpersonationLevel, ... } */
     if (type == 1 && !(oa && oa->qos)) level = 2;   /* a primary token: the level does not apply */
-    DWORD saved = tt_get_last_error();
-    BOOL ok = tt_DuplicateTokenEx(src, access, NULL, level, type, out);
-    DWORD e = tt_get_last_error();
-    tt_set_last_error(saved);
-    if (ok) return 0;
-    return e == ERROR_INVALID_HANDLE ? (NTSTATUS_S)0xC0000008 : e == ERROR_BAD_IMPERSONATION_LEVEL_ ? (NTSTATUS_S)0xC00000A5 : (NTSTATUS_S)0xC000000D;
+    DWORD e = duplicate_token(src, access, level, type, effective, out);
+    if (!e && oa && (oa->attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(*out, 1, 1);
+    switch (e) {
+    case 0: return 0;
+    case ERROR_INVALID_HANDLE: return (NTSTATUS_S)0xC0000008;
+    case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
+    case ERROR_BAD_IMPERSONATION_LEVEL_: return (NTSTATUS_S)0xC00000A5;
+    case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS_S)0xC000009A;
+    default: return (NTSTATUS_S)0xC000000D;
+    }
 }
 /* NtAdjustPrivilegesToken: STATUS_NOT_ALL_ASSIGNED (a success code) when a privilege is not held */
 static WINAPI NTSTATUS_S tt_NtAdjustPrivilegesToken(HANDLE t, BOOLEAN disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
 {
-    if (!is_token(t)) return (NTSTATUS_S)0xC0000008;
-    DWORD saved = tt_get_last_error();
-    if (prev && retlen) {
-        DWORD need = 4 + 12 * (DWORD)npriv();
-        if (buflen < need) { *retlen = need; return (NTSTATUS_S)0xC0000023; }   /* STATUS_BUFFER_TOO_SMALL */
-    }
-    tt_AdjustTokenPrivileges(t, disable_all, state, buflen, prev, retlen);
-    DWORD e = tt_get_last_error();
-    tt_set_last_error(saved);
-    return e == 1300 ? (NTSTATUS_S)0x00000106 /* STATUS_NOT_ALL_ASSIGNED */ : 0;
+    DWORD err;
+    token *k = token_of(t, 0x20 | (prev ? 0x8 : 0), &err);
+    if (!k) return err == ERROR_ACCESS_DENIED ? (NTSTATUS_S)0xC0000022 : err == ERROR_NO_TOKEN ? (NTSTATUS_S)0xC000007C : (NTSTATUS_S)0xC0000008;
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { k };
+    if (!disable_all && !state) return (NTSTATUS_S)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (prev && !retlen) return (NTSTATUS_S)0xC0000005;          /* STATUS_ACCESS_VIOLATION */
+    DWORD e = adjust_privileges(k, disable_all, state, buflen, prev, retlen);
+    return e == ERROR_NOT_ALL_ASSIGNED_ ? (NTSTATUS_S)0x00000106 /* STATUS_NOT_ALL_ASSIGNED */ : e ? (NTSTATUS_S)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */ : 0;
 }
 /* RtlAdjustPrivilege: one privilege of the process token, or of the thread's (STATUS_NO_TOKEN without one) */
 static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLEAN thread, BOOLEAN *was)
 {
-    if (thread && !thread_imp()) return (NTSTATUS_S)0xC000007C;   /* STATUS_NO_TOKEN */
-    tt::ScopedLock l(priv_lock);
-    for (priv &p : held_privs()) if (p.luid == luid) {
-        if (was) *was = (p.attrs & 2) != 0;
-        p.attrs = enable ? p.attrs | 2u : p.attrs & ~2u;
-        return 0;
-    }
-    return (NTSTATUS_S)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
+    TokRef k(thread ? (HANDLE)(LONG_PTR)-5 : (HANDLE)(LONG_PTR)-4);
+    if (!k) return (NTSTATUS_S)0xC000007C;   /* STATUS_NO_TOKEN */
+    tt::ScopedLock l(k->lock);
+    int i = priv_index(k.t, luid);
+    if (i < 0) return (NTSTATUS_S)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
+    if (was) *was = (k->p[i].attrs & 2) != 0;
+    DWORD na = enable ? k->p[i].attrs | 2u : k->p[i].attrs & ~2u;
+    if (na != k->p[i].attrs) k->modified = { next_luid(), 0 };
+    k->p[i].attrs = na;
+    return 0;
 }
 TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege),
     { "ZwDuplicateToken", (void *)tt_NtDuplicateToken }, { "ZwAdjustPrivilegesToken", (void *)tt_NtAdjustPrivilegesToken })
