@@ -1599,14 +1599,34 @@ static CDECL BOOL tt___crtGetFileInformationByHandleEx(HANDLE h, int c, void *b,
 static CDECL BOOL tt___crtSetFileInformationByHandle(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("SetFileInformationByHandle")(h, c, b, n); }
 static CDECL BOOLEAN tt___crtCreateSymbolicLinkW(const WCHAR *l, const WCHAR *t, DWORD f) { return k32f<BOOLEAN (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("CreateSymbolicLinkW")(l, t, f); }
 static CDECL int tt___crtGetLocaleInfoEx(const WCHAR *n, DWORD t, WCHAR *b, int c) { return k32f<int (WINAPI *)(const WCHAR *, DWORD, WCHAR *, int)>("GetLocaleInfoEx")(n, t, b, c); }
-/* msvcrt.dll's LCID-based NLS wrappers (the code page argument of __crtLCMapStringA is the ANSI page's:
- * Titania's multibyte text is UTF-8 whatever it says) */
-static CDECL int tt___crtCompareStringA(DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb) { return k32f<int (WINAPI *)(DWORD, DWORD, const char *, int, const char *, int)>("CompareStringA")(lcid, fl, a, na, b, nb); }
-static CDECL int tt___crtCompareStringW(DWORD lcid, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb) { return k32f<int (WINAPI *)(DWORD, DWORD, const WCHAR *, int, const WCHAR *, int)>("CompareStringW")(lcid, fl, a, na, b, nb); }
-static CDECL int tt___crtLCMapStringA(DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<int (WINAPI *)(DWORD, DWORD, const char *, int, char *, int)>("LCMapStringA")(lcid, fl, s, ns, d, nd); }
-static CDECL int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<int (WINAPI *)(DWORD, DWORD, const WCHAR *, int, WCHAR *, int)>("LCMapStringW")(lcid, fl, s, ns, d, nd); }
+/* The CRT's NLS wrappers: same names, a different signature per CRT generation (review M4; the callers are
+ * the msvcp DLLs programs ship, checked against msvcp100.dll (x86) and msvcp120.dll (x64) call sites):
+ *   msvcrt.dll    (LCID, flags, ...)                    LCMapStringA also (..., code_page, error)
+ *   msvcr80-100   A: (_locale_t, LCID, flags, ...)      W: (LCID, flags, ...)
+ *   msvcr110/120  A: (_locale_t, locale name, flags, ...)  W: (locale name, flags, ...)
+ * The code page arguments are the ANSI page's: Titania's multibyte text is UTF-8 whatever they say.
+ * msvcrt.dll's __crtGetStringTypeW stays unresolved (its signature is uncertain), and __crtGetLocaleInfoW
+ * is msvcrt.dll's only. */
+typedef int (WINAPI *cmpa_t)(DWORD, DWORD, const char *, int, const char *, int);
+typedef int (WINAPI *cmpw_t)(DWORD, DWORD, const WCHAR *, int, const WCHAR *, int);
+typedef int (WINAPI *mapa_t)(DWORD, DWORD, const char *, int, char *, int);
+typedef int (WINAPI *mapw_t)(DWORD, DWORD, const WCHAR *, int, WCHAR *, int);
+static DWORD name_lcid(const WCHAR *name) { return k32f<DWORD (WINAPI *)(const WCHAR *, DWORD)>("LocaleNameToLCID")(name, 0); }
+static CDECL int tt___crtCompareStringA(DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb) { return k32f<cmpa_t>("CompareStringA")(lcid, fl, a, na, b, nb); }
+static CDECL int tt___crtCompareStringW(DWORD lcid, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb) { return k32f<cmpw_t>("CompareStringW")(lcid, fl, a, na, b, nb); }
+static CDECL int tt___crtLCMapStringA(DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<mapa_t>("LCMapStringA")(lcid, fl, s, ns, d, nd); }
+static CDECL int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd) { return k32f<mapw_t>("LCMapStringW")(lcid, fl, s, ns, d, nd); }
 static CDECL int tt___crtGetLocaleInfoW(DWORD lcid, DWORD t, WCHAR *b, int n) { return k32f<int (WINAPI *)(DWORD, DWORD, WCHAR *, int)>("GetLocaleInfoW")(lcid, t, b, n); }
-static CDECL BOOL tt___crtGetStringTypeW(DWORD unk, DWORD t, const WCHAR *s, int n, WORD *out) { (void)unk; return k32f<BOOL (WINAPI *)(DWORD, const WCHAR *, int, WORD *)>("GetStringTypeW")(t, s, n, out); }
+/* msvcr80-100 */
+static CDECL int crt80_CompareStringA(void *loc, DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb, int cp) { (void)loc; (void)cp; return k32f<cmpa_t>("CompareStringA")(lcid, fl, a, na, b, nb); }
+static CDECL int crt80_LCMapStringA(void *loc, DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, int cp, BOOL err) { (void)loc; (void)cp; (void)err; return k32f<mapa_t>("LCMapStringA")(lcid, fl, s, ns, d, nd); }
+/* msvcr110/120 */
+static CDECL int crt110_CompareStringA(void *loc, const WCHAR *name, DWORD fl, const char *a, int na, const char *b, int nb, int cp) { (void)loc; (void)cp; return k32f<cmpa_t>("CompareStringA")(name_lcid(name), fl, a, na, b, nb); }
+static CDECL int crt110_LCMapStringA(void *loc, const WCHAR *name, DWORD fl, const char *s, int ns, char *d, int nd, int cp, BOOL err) { (void)loc; (void)cp; (void)err; return k32f<mapa_t>("LCMapStringA")(name_lcid(name), fl, s, ns, d, nd); }
+static CDECL int crt110_CompareStringW(const WCHAR *name, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb)
+{ return k32f<int (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, int, const WCHAR *, int, void *, void *, LPARAM)>("CompareStringEx")(name, fl, a, na, b, nb, nullptr, nullptr, 0); }
+static CDECL int crt110_LCMapStringW(const WCHAR *name, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd)
+{ return k32f<int (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, int, WCHAR *, int, void *, void *, LPARAM)>("LCMapStringEx")(name, fl, s, ns, d, nd, nullptr, nullptr, 0); }
 /* a packaged (Store) app: GetCurrentPackageId knows its package */
 static CDECL BOOL tt___crtIsPackagedApp(void)
 {
@@ -1903,8 +1923,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtSetUnhandledExceptionFilter), TT_X(__crtGetShowWindowMode),
     TT_X(__crtSleep), TT_X(__crtFlsAlloc), TT_X(__crtFlsFree), TT_X(__crtFlsGetValue), TT_X(__crtFlsSetValue), TT_X(__crtInitializeCriticalSectionEx),
     TT_X(__crtGetFileInformationByHandleEx), TT_X(__crtSetFileInformationByHandle), TT_X(__crtCreateSymbolicLinkW), TT_X(__crtGetLocaleInfoEx),
-    TT_X(__crtIsPackagedApp), { "_realloc_crt", (void *)tt_realloc }, TT_X(__crtCompareStringA), TT_X(__crtCompareStringW), TT_X(__crtLCMapStringA),
-    TT_X(__crtLCMapStringW), TT_X(__crtGetLocaleInfoW), TT_X(__crtGetStringTypeW), TT_X(__crtCaptureCurrentContext),
+    TT_X(__crtIsPackagedApp), { "_realloc_crt", (void *)tt_realloc },  TT_X(__crtCaptureCurrentContext),
     { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l), { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 },
     TT_X(remove), TT_X(_wremove), TT_X(_unlink), TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_chdir), TT_X(_getcwd),
     TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64),
@@ -2232,3 +2251,17 @@ TT_EXPORTS("msvcrt", crt_conv_more,
     { "_atoll_l", (void *)tt__atoi64_l },
     TT_X(_wcstoi64_l), TT_X(_wcstoui64_l), TT_X(_wcstol_l), TT_X(_wcstoul_l), TT_X(_strtoi64_l), TT_X(_strtoui64_l),
     TT_X(_strtol_l), TT_X(_strtoul_l))
+
+/* the NLS wrappers per CRT generation (see tt___crtCompareStringA); a NULL entry keeps msvcrt.dll's
+ * signature from reaching a DLL where it differs */
+TT_EXPORTS("msvcrt", crt_nls, TT_X(__crtCompareStringA), TT_X(__crtCompareStringW), TT_X(__crtLCMapStringA), TT_X(__crtLCMapStringW),
+    TT_X(__crtGetLocaleInfoW))
+#define CRT_NLS_80(dll, tag) TT_EXPORTS(dll, tag, { "__crtCompareStringA", (void *)crt80_CompareStringA }, { "__crtLCMapStringA", (void *)crt80_LCMapStringA }, \
+    { "__crtCompareStringW", (void *)tt___crtCompareStringW }, { "__crtLCMapStringW", (void *)tt___crtLCMapStringW }, { "__crtGetLocaleInfoW", nullptr })
+#define CRT_NLS_110(dll, tag) TT_EXPORTS(dll, tag, { "__crtCompareStringA", (void *)crt110_CompareStringA }, { "__crtLCMapStringA", (void *)crt110_LCMapStringA }, \
+    { "__crtCompareStringW", (void *)crt110_CompareStringW }, { "__crtLCMapStringW", (void *)crt110_LCMapStringW }, { "__crtGetLocaleInfoW", nullptr })
+CRT_NLS_80("msvcr80", crt_nls_80) CRT_NLS_80("msvcr90", crt_nls_90) CRT_NLS_80("msvcr100", crt_nls_100)
+CRT_NLS_110("msvcr110", crt_nls_110) CRT_NLS_110("msvcr120", crt_nls_120)
+/* the UCRT has none of them */
+TT_EXPORTS("ucrtbase", crt_nls_ucrt, { "__crtCompareStringA", nullptr }, { "__crtLCMapStringA", nullptr }, { "__crtCompareStringW", nullptr },
+    { "__crtLCMapStringW", nullptr }, { "__crtGetLocaleInfoW", nullptr })

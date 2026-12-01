@@ -2172,16 +2172,39 @@ static void test_crt_wrappers(void)
         int (__cdecl *mapa)(LCID, DWORD, const char *, int, char *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const char *, int, char *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringA");
         int (__cdecl *mapw)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringW");
         int (__cdecl *gliw)(LCID, DWORD, wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, wchar_t *, int))GetProcAddress(c, "__crtGetLocaleInfoW");
-        BOOL (__cdecl *gst)(DWORD, DWORD, const wchar_t *, int, WORD *) = (BOOL (__cdecl *)(DWORD, DWORD, const wchar_t *, int, WORD *))GetProcAddress(c, "__crtGetStringTypeW");
-        CHECK(cmpa && cmpw && mapa && mapw && gliw && gst);
-        if (cmpa && cmpw && mapa && mapw && gliw && gst) {
-            char ob[8]; wchar_t ow[8]; WORD ty[2];
+        void *gst = (void *)GetProcAddress(c, "__crtGetStringTypeW"); int ty_unused = 0;
+        CHECK(cmpa && cmpw && mapa && mapw && gliw && !gst);         /* signature uncertain: left unresolved */
+        if (cmpa && cmpw && mapa && mapw && gliw) {
+            char ob[8]; wchar_t ow[8];
             CHECK(cmpa(0x409, NORM_IGNORECASE, "abc", -1, "ABC", -1) == CSTR_EQUAL && cmpw(0x409, 0, L"a", -1, L"b", -1) == CSTR_LESS_THAN);
             CHECK(mapa(0x409, LCMAP_UPPERCASE, "abc", -1, ob, 8, CP_ACP, 0) == 4 && !strcmp(ob, "ABC"));
             CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 8, 0, 0) == 4 && !wcscmp(ow, L"abc"));
             SetLastError(0); CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 2, 0, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
             CHECK(gliw(0x409, LOCALE_SISO639LANGNAME, ow, 8) == 3 && !wcscmp(ow, L"en"));
-            CHECK(gst(0, CT_CTYPE1, L"a1", 2, ty) && (ty[0] & C1_LOWER) && (ty[1] & C1_DIGIT));
+        }
+        (void)gst; (void)ty_unused;
+    }
+    {   /* msvcr80-100: the A forms take a _locale_t first; msvcr110/120 a locale name instead of the LCID
+         * (bug: msvcrt.dll's signature was served to all of them; checked against msvcp100/msvcp120 callers) */
+        HMODULE m9 = LoadLibraryA("msvcr90.dll"), m12 = LoadLibraryA("msvcr120.dll");
+        int (__cdecl *map9)(void *, LCID, DWORD, const char *, int, char *, int, int, BOOL) = (int (__cdecl *)(void *, LCID, DWORD, const char *, int, char *, int, int, BOOL))GetProcAddress(m9, "__crtLCMapStringA");
+        int (__cdecl *cmp9)(void *, LCID, DWORD, const char *, int, const char *, int, int) = (int (__cdecl *)(void *, LCID, DWORD, const char *, int, const char *, int, int))GetProcAddress(m9, "__crtCompareStringA");
+        int (__cdecl *mapw9)(LCID, DWORD, const wchar_t *, int, wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, wchar_t *, int))GetProcAddress(m9, "__crtLCMapStringW");
+        int (__cdecl *map12)(void *, const wchar_t *, DWORD, const char *, int, char *, int, int, BOOL) = (int (__cdecl *)(void *, const wchar_t *, DWORD, const char *, int, char *, int, int, BOOL))GetProcAddress(m12, "__crtLCMapStringA");
+        int (__cdecl *cmp12)(void *, const wchar_t *, DWORD, const char *, int, const char *, int, int) = (int (__cdecl *)(void *, const wchar_t *, DWORD, const char *, int, const char *, int, int))GetProcAddress(m12, "__crtCompareStringA");
+        int (__cdecl *mapw12)(const wchar_t *, DWORD, const wchar_t *, int, wchar_t *, int) = (int (__cdecl *)(const wchar_t *, DWORD, const wchar_t *, int, wchar_t *, int))GetProcAddress(m12, "__crtLCMapStringW");
+        int (__cdecl *cmpw12)(const wchar_t *, DWORD, const wchar_t *, int, const wchar_t *, int) = (int (__cdecl *)(const wchar_t *, DWORD, const wchar_t *, int, const wchar_t *, int))GetProcAddress(m12, "__crtCompareStringW");
+        CHECK(map9 && cmp9 && mapw9 && map12 && cmp12 && mapw12 && cmpw12);
+        CHECK(!GetProcAddress(m9, "__crtGetLocaleInfoW") && !GetProcAddress(LoadLibraryA("ucrtbase.dll"), "__crtLCMapStringW"));
+        if (map9 && cmp9 && mapw9 && map12 && cmp12 && mapw12 && cmpw12) {
+            char ob[8]; wchar_t ow[8];
+            CHECK(map9(NULL, 0x409, LCMAP_UPPERCASE, "abc", -1, ob, 8, CP_ACP, TRUE) == 4 && !strcmp(ob, "ABC"));
+            CHECK(cmp9(NULL, 0x409, NORM_IGNORECASE, "abc", 3, "ABC", 3, CP_ACP) == CSTR_EQUAL);
+            CHECK(mapw9(0x409, LCMAP_UPPERCASE, L"xy", -1, ow, 8) == 3 && !wcscmp(ow, L"XY"));
+            CHECK(map12(NULL, L"en-US", LCMAP_LOWERCASE, "ABC", -1, ob, 8, CP_ACP, TRUE) == 4 && !strcmp(ob, "abc"));
+            CHECK(cmp12(NULL, L"en-US", 0, "a", 1, "b", 1, CP_ACP) == CSTR_LESS_THAN);
+            CHECK(mapw12(L"en-US", LCMAP_UPPERCASE, L"xy", -1, ow, 8) == 3 && !wcscmp(ow, L"XY"));
+            CHECK(cmpw12(L"en-US", NORM_IGNORECASE, L"Ab", -1, L"aB", -1) == CSTR_EQUAL);
         }
     }
     /* outside a catch: no current exception */
