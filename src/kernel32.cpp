@@ -249,11 +249,47 @@ static bool range_in_allocation(int i, uint8_t *a, size_t len, bool committed)
     }
     return cur >= end;
 }
+/* PAGE_GUARD on memory that has no region: blocks of the heap (glibc's), thread and fiber stacks, whatever the
+ * host mapped. VirtualProtect notes the range and the protection behind the guard here (mem_lock), so that the
+ * first touch lifts it like any other guard page. Bug: such pages were made inaccessible and stayed so (no
+ * region to take the guard from): every later access was an access violation, also malloc's own in the page. */
+struct host_guard { uintptr_t lo, hi; DWORD prot; };
+static host_guard hguard[128]; static int nhguard;
+static uintptr_t hguard_lifted[4]; static unsigned hguard_nlifted;   /* pages whose guard a fault took off last: a second thread's fault there is retried */
+static int hguard_find(uintptr_t a)
+{
+    for (int k = 0; k < nhguard; k++) if (a >= hguard[k].lo && a < hguard[k].hi) return k;
+    return -1;
+}
+/* [a, e) is no longer guarded (the pages are the caller's business) */
+static void hguard_remove_locked(uintptr_t a, uintptr_t e)
+{
+    for (int k = 0; k < nhguard; k++) {
+        host_guard g = hguard[k];
+        if (g.hi <= a || g.lo >= e) continue;
+        if (g.lo < a && e < g.hi) {
+            hguard[k].hi = a;
+            if (nhguard < (int)(sizeof hguard / sizeof hguard[0])) hguard[nhguard++] = (host_guard){ e, g.hi, g.prot };
+            else mprotect((void *)e, g.hi - e, win_to_prot(g.prot));   /* no room to remember the rest: its guard is given up, not left in place */
+        } else if (g.lo < a) hguard[k].hi = a;
+        else if (e < g.hi) hguard[k].lo = e;
+        else { hguard[k] = hguard[--nhguard]; k--; }
+    }
+}
 /* PAGE_GUARD (mem_lock held): the page at a is a guard page: the guard is lifted (one page, as on Windows) */
 static bool guard_consume_locked(uintptr_t a)
 {
     int i = region_find((void *)a);
-    if (i < 0 || regions[i].state != MEM_COMMIT || !(regions[i].prot & 0x100)) return false;
+    if (i < 0) {
+        int k = hguard_find(a);
+        if (k < 0) return false;
+        uintptr_t page = a & ~(uintptr_t)0xFFF;
+        mprotect((void *)page, 4096, win_to_prot(hguard[k].prot));
+        hguard_remove_locked(page, page + 4096);
+        hguard_lifted[hguard_nlifted++ % 4] = page;
+        return true;
+    }
+    if (regions[i].state != MEM_COMMIT || !(regions[i].prot & 0x100)) return false;
     uint8_t *page = (uint8_t *)(a & ~(uintptr_t)0xFFF);
     DWORD np = regions[i].prot & ~0x100u;
     mprotect(page, 4096, win_to_prot(np));
@@ -314,6 +350,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
             int i = region_find(addr);
             DWORD acc = i >= 0 && regions[i].state == MEM_COMMIT && !(regions[i].prot & 0x100) ? regions[i].prot & 0xFF : 0x01;
             now_ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
+            if (i < 0) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) now_ok = true;
         }
         mem_lock_leave();
         if (g) return 1;
@@ -742,13 +779,31 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
         bool free_pool = vm_touches_pool((uintptr_t)a, (uintptr_t)a + (len ? len : 1));   /* no region there: free address space (reserved by the runtime) */
         mem_lock_leave();
         if (free_pool) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
+        if ((prot & 0x100) && (prot & 0xFF) == 0x01) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* PAGE_GUARD does not go with PAGE_NOACCESS */
         DWORD cur = host_prot(a);
-        if (old) *old = cur;
-        if ((cur & 0xF0) && prot != 0x01 /* PAGE_NOACCESS */ && !(prot & 0xF0))
-            prot = (prot & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
-        TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x\n", addr, size, cur, prot);
+        /* PAGE_GUARD here (a heap block, a stack): the table of host guard pages, see host_guard. The table and the
+         * pages change together under the lock (a guard fault on another thread reads both). */
+        mem_lock_enter();
+        if (int k = hguard_find((uintptr_t)a); k >= 0) cur = hguard[k].prot | 0x100;
+        DWORD np = prot & ~0x100u;
+        if ((cur & 0xF0) && np != 0x01 /* PAGE_NOACCESS */ && !(np & 0xF0))
+            np = (np & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
+        hguard_remove_locked((uintptr_t)a, (uintptr_t)a + len);   /* first: it may free the entry the new guard needs */
+        bool guard = (prot & 0x100) && len && nhguard < (int)(sizeof hguard / sizeof hguard[0]);   /* table full: without the guard, never a page lost for good */
         /* nothing mapped there (ENOMEM): Windows' answer for an address that is not allocated */
-        if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(errno == ENOMEM ? 487 /* ERROR_INVALID_ADDRESS */ : tt_errno_to_win(errno)); return FALSE; }
+        if (mprotect(a, len, guard ? PROT_NONE : win_to_prot(np)) != 0) {
+            int e = errno;
+            mem_lock_leave();
+            tt_set_last_error(e == ENOMEM ? 487 /* ERROR_INVALID_ADDRESS */ : tt_errno_to_win(e)); return FALSE;
+        }
+        if (guard) {
+            hguard[nhguard++] = (host_guard){ (uintptr_t)a, (uintptr_t)a + len, np };
+            for (uintptr_t &p : hguard_lifted) if (p >= (uintptr_t)a && p < (uintptr_t)a + len) p = 0;
+            __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED);
+        }
+        mem_lock_leave();
+        if (old) *old = cur;
+        TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return TRUE;
     }
     /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go

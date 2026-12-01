@@ -344,6 +344,80 @@ static void test_ranges(void)
     CHECK(VirtualFree(a, 0, MEM_RELEASE)); CHECK(VirtualFree(b, 0, MEM_RELEASE));
 }
 
+/* ---- PAGE_GUARD on memory that is not VirtualAlloc's: a block of the heap ----
+ * Bug (regression of the guard-page work): the page lost all access for good: the first touch was an access
+ * violation, and so was every later one (and free/realloc of the neighbours died in the heap's own code). */
+static void test_host_guard(void)
+{
+    DWORD old;
+    void *veh = AddVectoredExceptionHandler(1, guard_veh);
+    veh_expect = (LONG)STATUS_GUARD_PAGE_VIOLATION;
+    BYTE *blk = HeapAlloc(GetProcessHeap(), 0, 0x4000);
+    CHECK(blk != NULL);
+    if (!blk) return;
+    memset(blk, 0x33, 0x4000);
+    volatile BYTE *pg = (volatile BYTE *)(((ULONG_PTR)blk + 0x1FFF) & ~(ULONG_PTR)0xFFF);   /* a whole page inside the block */
+    /* the first touch: one STATUS_GUARD_PAGE_VIOLATION (write, the address); then plain memory, contents intact */
+    old = 0; CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old)); CHECK_EQ(old, PAGE_READWRITE);
+    veh_count = 0; veh_code = 0;
+    pg[4] = 7;
+    CHECK_EQ(veh_count, 1); CHECK_EQ((DWORD)veh_code, STATUS_GUARD_PAGE_VIOLATION); CHECK_EQ(veh_info0, 1); CHECK_EQ(veh_info1, (ULONG_PTR)pg + 4);
+    CHECK(pg[4] == 7 && pg[5] == 0x33 && pg[0xFFF] == 0x33);
+    pg[0x800] = 9;
+    CHECK_EQ(veh_count, 1);
+    /* a read: ExceptionInformation[0] = 0; the old protection of a guarded page shows the guard */
+    CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old)); CHECK_EQ(old, PAGE_READWRITE);
+    old = 0; CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old)); CHECK_EQ(old, PAGE_READWRITE | PAGE_GUARD);
+    veh_count = 0;
+    CHECK(pg[0x800] == 9);
+    CHECK_EQ(veh_count, 1); CHECK_EQ(veh_info0, 0); CHECK_EQ(veh_info1, (ULONG_PTR)pg + 0x800);
+    /* taken off without a touch: no exception */
+    CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
+    old = 0; CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE, &old)); CHECK_EQ(old, PAGE_READWRITE | PAGE_GUARD);
+    veh_count = 0; pg[1] = 1; CHECK_EQ(veh_count, 0);
+    /* two pages guarded, the first touched: the second keeps its guard (one page per touch) */
+    {
+        BYTE *big = HeapAlloc(GetProcessHeap(), 0, 0x6000);
+        CHECK(big != NULL);
+        if (big) {
+            memset(big, 0x44, 0x6000);
+            volatile BYTE *p2 = (volatile BYTE *)(((ULONG_PTR)big + 0x1FFF) & ~(ULONG_PTR)0xFFF);
+            CHECK(VirtualProtect((void *)p2, 0x2000, PAGE_READWRITE | PAGE_GUARD, &old));
+            veh_count = 0;
+            CHECK(p2[0] == 0x44); CHECK_EQ(veh_count, 1);
+            CHECK(p2[0x10] == 0x44); CHECK_EQ(veh_count, 1);
+            CHECK(p2[0x1000] == 0x44); CHECK_EQ(veh_count, 2);
+            CHECK(p2[0x1FFF] == 0x44); CHECK_EQ(veh_count, 2);
+            /* a range that covers part of a guarded one takes only that part's guard away */
+            CHECK(VirtualProtect((void *)p2, 0x3000, PAGE_READWRITE | PAGE_GUARD, &old));
+            CHECK(VirtualProtect((void *)(p2 + 0x1000), 0x1000, PAGE_READWRITE, &old)); CHECK_EQ(old, PAGE_READWRITE | PAGE_GUARD);
+            veh_count = 0;
+            CHECK(p2[0x1800] == 0x44); CHECK_EQ(veh_count, 0);
+            CHECK(p2[0x2800] == 0x44); CHECK_EQ(veh_count, 1);
+            CHECK(p2[0x800] == 0x44); CHECK_EQ(veh_count, 2);
+            CHECK(HeapFree(GetProcessHeap(), 0, big));
+        }
+    }
+    /* PAGE_GUARD needs an access to guard; nothing changes */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualProtect((void *)pg, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER);
+    veh_count = 0; pg[2] = 2; CHECK_EQ(veh_count, 0);
+    /* IsBadReadPtr uses the guard up and says "bad" once */
+    CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
+    veh_expect = 0x12345;
+    CHECK(IsBadReadPtr((void *)pg, 16));
+    veh_expect = (LONG)STATUS_GUARD_PAGE_VIOLATION;
+    CHECK(!IsBadReadPtr((void *)pg, 16));
+    veh_count = 0; CHECK(pg[4] == 7); CHECK_EQ(veh_count, 0);
+    /* the heap goes on working with the block and its neighbours (bug: the page stayed inaccessible) */
+    CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
+    veh_count = 0;
+    blk = HeapReAlloc(GetProcessHeap(), 0, blk, 0x9000);   /* the copy runs in the heap's code: the guard is used up there */
+    CHECK(blk != NULL);
+    if (blk) { CHECK(blk[0] == 0x33 && blk[0x3FFF] == 0x33); CHECK(HeapFree(GetProcessHeap(), 0, blk)); }
+    RemoveVectoredExceptionHandler(veh);
+}
+
 /* ---- the end of a stack: STATUS_STACK_OVERFLOW, once, with room to handle it; _resetstkoflw re-arms ----
  * Bug: a thread that ran off its stack killed the process with the host's SIGSEGV (no exception at all). */
 static volatile LONG overflows;
@@ -642,6 +716,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "remapfail")) return remapfail_main();
     test_layout();
     test_guard();
+    test_host_guard();
     test_ranges();
     test_image();
     test_stack_overflow(argv[0]);
