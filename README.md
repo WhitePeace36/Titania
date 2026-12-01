@@ -187,6 +187,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_SHORTCUTS` | `0` = do not turn Windows shortcuts into menu entries when a program exits |
 | `TITANIA_VCREDIST` | `0` = no automatic install of Microsoft's redistributables (new prefixes, missing DLLs); `titania --install-vcredist` and `--install-redist` still install |
+| `TITANIA_ANTICHEAT` | `1` = **experimental**: Easy Anti-Cheat and BattlEye through the user's Steam-installed Proton runtimes, for titles whose developer enabled them ([docs/ANTICHEAT.md](docs/ANTICHEAT.md): risks, what is unsupported); off by default |
 | `TITANIA_DLLOVERRIDES` | `name[,name...]=b\|n` groups separated by `;` (a trailing `*` matches a prefix): `b` = always Titania's builtin, `n` = native only; system DLLs stay builtin |
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |

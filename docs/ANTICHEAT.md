@@ -1,0 +1,89 @@
+# Anti-cheat: Easy Anti-Cheat and BattlEye through the Proton runtimes (experimental)
+
+**Status: experimental, off by default.** `TITANIA_ANTICHEAT=1` turns it on. Nothing in this document
+has been run against a live anti-cheat service. Read "Risks" before using it online.
+
+Kernel-level anti-cheat cannot work in a user-space compatibility layer. What Epic (Easy Anti-Cheat)
+and BattlEye built for Linux instead are native Linux client libraries plus, for Windows games running
+on Proton, a small bridge that Valve ships through Steam: the game's Windows anti-cheat DLL is replaced
+by a bridge DLL whose Linux half loads the vendor's Linux client. The game developer has to enable
+this per title. Titania implements the loader side of exactly that mechanism and uses the user's own
+Steam-installed runtime. It ships, downloads and modifies no anti-cheat or bridge file.
+
+## What Titania does (`src/anticheat.cpp`)
+
+| | Easy Anti-Cheat (legacy client) | BattlEye |
+|---|---|---|
+| Runtime | "Proton EasyAntiCheat Runtime", Steam app 1826330 | "Proton BattlEye Runtime", Steam app 1161040 |
+| Found through | `PROTON_EAC_RUNTIME`, else the Steam libraries | `PROTON_BATTLEYE_RUNTIME`, else the Steam libraries |
+| Developer opt-in | the game ships `easyanticheat_x64.so` (`_x86.so`) next to `EasyAntiCheat_x64.dll` (`_x86.dll`); plain `EasyAntiCheat.dll` looks for `easyanticheat_x64.so` | per title on BattlEye's side; nothing in the game files |
+| Redirect | with the opt-in file present: `<runtime>/v2/lib64/easyanticheat_x64.dll` (`lib32/easyanticheat_x86.dll`) loads in place of the game's DLL | with a runtime installed: `<runtime>/v1/lib64/wine/beclient_x64.dll` (`lib/wine/beclient.dll`) loads in place of the game's `BEClient_x64.dll` (`BEClient.dll`) |
+| Linux half | `easyanticheat_x64.so` beside the bridge DLL; loads the game's `.so` | `beclient_x64.so` beside the bridge DLL; loads `<runtime>/BEClient_x64.so` |
+| Launcher | inside the legacy "EasyAntiCheat Launcher" process the game's own DLL loads; the game it starts gets the bridge | a game's "BattlEye Launcher" is replaced by the builtin `belauncher.exe`: reads `BattlEye\BELauncher.ini`, starts the game with `BEArg` |
+
+- **Runtime discovery.** The environment variable if set (it must point at a directory holding a
+  bridge for the process's architecture, else nothing is used), otherwise every Steam library listed
+  in `steamapps/libraryfolders.vdf` of `~/.local/share/Steam`, `~/.steam/root`, `~/.steam/steam` or the
+  Flatpak Steam: `appmanifest_<id>.acf` must say fully installed, its `installdir` under
+  `steamapps/common` must hold the bridge. Found runtimes are put into the Linux environment under the
+  two variable names at process start (BattlEye's bridge reads `PROTON_BATTLEYE_RUNTIME` itself).
+- **The bridge module** carries the game DLL's path (`GetModuleFileName`), as the game asked for it;
+  its file and Linux half are the runtime's. `TITANIA_DLLOVERRIDES=easyanticheat_x64=n` keeps the
+  game's own DLL.
+- **Without the switch** nothing is redirected and no launcher is touched. If a game ships the EAC
+  opt-in file, the log says once that the switch exists.
+- **32-bit games**: the unix-library host (`src/unixlib.cpp`) loads i386 libraries in the 32-bit
+  runtime, so the 32-bit bridges load too.
+
+## What the runtimes need from the host (static listing, runtime builds of 2026-12)
+
+Listed with `nm -D` / `objdump -p` from the Steam-installed files; nothing was executed.
+
+- EAC bridge Linux half (`v2/lib64/easyanticheat_x64.so`, `lib32/easyanticheat_x86.so`): needs a
+  library named `ntdll.so` but imports no symbol from it (libc, libdl, libpthread only); exports
+  `__wine_unix_call_funcs`.
+- EAC bridge DLL: `kernel32` (`GetModuleFileNameW`, `GetModuleHandleA`, `GetProcAddress`, heap, timers,
+  `wine_get_unix_file_name`), `ntdll` (`NtQueryVirtualMemory`, `_vsnprintf`; by name `__wine_unix_call`
+  and, optionally, the `__wine_dbg_*` helpers), `ucrtbase` string functions.
+- BattlEye bridge Linux half: from `ntdll.so` only `__wine_dbg_header` and `__wine_dbg_output`; reads
+  `PROTON_BATTLEYE_RUNTIME`. Bridge DLL: `LdrGetDllHandle`, `RtlFindExportedRoutineByName`,
+  `NtQueryVirtualMemory`, `ucrtbase`.
+
+All of these existed in Titania already (they are the generic unix-library interface Proton's Steam
+client bridge uses too). None identifies the host as Wine.
+
+## Not supported: Easy Anti-Cheat for Epic Online Services (EOS)
+
+Newer EAC titles use the EOS variant: the game starts through "Easy Anti-Cheat Bootstrapper (EOS)"
+(`start_protected_game.exe`, usually renamed to the game's name) and ships `EOSSDK-Win64-Shipping.dll`;
+there is no `EasyAntiCheat_x64.dll` and no `.so` in the game directory, and the Proton runtime's
+bridge is not involved. The bootstrapper and the EOS SDK decide by themselves whether they run on Wine:
+both look for ntdll's `wine_get_version`. Titania does not export it, because Titania is not Wine and
+does not claim to be. So on Titania the bootstrapper takes its Windows path, which needs the EAC
+Windows service and kernel driver, and that cannot work.
+
+What Titania does for the bootstrapper (it is detected by product name or file name) is only what is
+true of Titania anyway: Linux system calls issued by Windows code run as Linux system calls, a game the
+bootstrapper starts with `fork`/`execve` of the host program is an ordinary Titania process, the
+bootstrapper runs in its own directory and gets `UPLAY_ARGUMENTS`/`UPC_GAME_STARTER_RUNNING` in its
+Linux environment (as under Proton). EOS-EAC titles need Epic to recognise the runtime; until then they
+are unsupported.
+
+## Risks
+
+- The agreement behind these runtimes is between the anti-cheat vendor, Valve and the game developer,
+  for Proton. Whether a title's anti-cheat accepts a process that is neither Windows nor Wine is
+  decided by the vendor's closed Linux client and by its servers. It may work, fail with an integrity
+  error, or be accepted locally and rejected remotely.
+- **Playing online with it is at your own risk.** A kick or an account sanction is the game
+  operator's decision; Titania cannot appeal it. Do not test with an account you care about.
+- Titania does not, and will not, pretend to be Wine or Proton, and does not patch, hook or work around
+  any check. If a check fails, that title is unsupported.
+- The runtimes are Valve's and change with Steam updates; expect breakage.
+
+## Tests
+
+`tests/anticheat.sh` (in `make check`) builds stand-ins with the real file names and layout (a "game"
+DLL with and without the opt-in file, bridge DLLs with Linux halves, scratch Steam libraries, programs
+with the launchers' version resources) and checks every rule above on both architectures, including the
+cases that must not redirect. No anti-cheat file is used.

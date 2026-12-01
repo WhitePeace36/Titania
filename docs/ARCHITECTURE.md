@@ -24,7 +24,10 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
 - Being a drop-in Wine replacement for arbitrary desktop applications (GDI rendering,
   general COM servers, printing, shell integration). Builtin COM classes exist only where
   games need them (MMDevAPI today).
-- Kernel-level anti-cheat. It cannot work in a user-space compatibility layer.
+- Kernel-level anti-cheat. It cannot work in a user-space compatibility layer. The user-space
+  route the vendors built for Proton (Easy Anti-Cheat and BattlEye bridges from the Steam-installed
+  runtimes, enabled per title by its developer) is experimental behind `TITANIA_ANTICHEAT=1`:
+  [ANTICHEAT.md](ANTICHEAT.md).
 
 ## 2. Process model
 
