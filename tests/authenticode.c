@@ -124,8 +124,26 @@ static void chain_of(const WCHAR *path)
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(NULL, &action, &wd);
 }
+/* the package fixtures' self-signed signer, added to or removed from the user's Root store */
+static PCCERT_CONTEXT trust_test_signer(const WCHAR *path)
+{
+    HCERTSTORE store = NULL; HCRYPTMSG msg = NULL;
+    DWORD enc, content, format;
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY, 0,
+                          &enc, &content, &format, &store, &msg, NULL)) return NULL;
+    PCCERT_CONTEXT c = CertEnumCertificatesInStore(store, NULL), added = NULL;
+    HCERTSTORE root = CertOpenSystemStoreW(0, L"Root");
+    if (c && root) CertAddCertificateContextToStore(root, c, CERT_STORE_ADD_REPLACE_EXISTING, &added);
+    if (c) CertFreeCertificateContext(c);
+    if (root) CertCloseStore(root, 0);
+    CryptMsgClose(msg);
+    CertCloseStore(store, 0);
+    return added;
+}
 static int packages(void)
 {
+    /* DECISION 18 bug: a package or cabinet whose chain ends in a self-signed certificate that is not in the Root store
+     * was ERROR_SUCCESS; Windows says CERT_E_UNTRUSTEDROOT (the fixtures' signer is a throwaway self-signed one) */
     static const struct { const WCHAR *file; LONG want; } cases[] = {
         { L"pkg_signed.msi", 0 },                           /* contents and metadata signed (MsiDigitalSignatureEx) */
         { L"pkg_plain.msi", 0 },                            /* contents only */
@@ -135,7 +153,19 @@ static int packages(void)
         { L"pkg_unsigned.msi", TRUST_E_NOSIGNATURE },
         { L"pkg_signed.cab", 0 },
         { L"pkg_tampered.cab", TRUST_E_BAD_DIGEST },
+        { L"pkg_reserve.cab", TRUST_E_NOSIGNATURE },        /* review 73a F2: cbCFFolder/cbCFData changed after signing */
         { L"pkg_unsigned.cab", TRUST_E_NOSIGNATURE } };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        LONG r = verify(cases[i].file);
+        LONG want = cases[i].want ? cases[i].want : CERT_E_UNTRUSTEDROOT;
+        CHECK(r == want, "%ls, signer not trusted: %#lx, expected %#lx", cases[i].file, r, want);
+    }
+    /* every fixture has its own signer */
+    PCCERT_CONTEXT trusted[16] = { 0 };
+    unsigned ntrusted = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        if (cases[i].want != TRUST_E_NOSIGNATURE && (trusted[ntrusted] = trust_test_signer(cases[i].file))) ntrusted++;
+    CHECK(ntrusted == 7, "the test signers added to the Root store: %u", ntrusted);
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         LONG r = verify(cases[i].file);
         CHECK(r == cases[i].want, "%ls: %#lx, expected %#lx", cases[i].file, r, cases[i].want);
@@ -170,6 +200,37 @@ static int packages(void)
     WriteFile(f, junk, sizeof junk, &n, NULL); CloseHandle(f);
     r = verify(L"pkg_junk.cab");
     CHECK(r == TRUST_E_NOSIGNATURE, "a cabinet whose signature offset is past its end: %#lx", r);
+    /* review 73a F1: on 32-bit, sector 0x7FFFFE (512-byte sectors) or 0xFFFFE (4096) put the sector's end at 2^32, the
+     * bounds check wrapped and the parser read before the mapping (crash) */
+    static const struct { const WCHAR *name; int shift; DWORD sec, nfat, difat; } cfbs[] = {
+        { L"pkg_wrap9.msi", 9, 0x7FFFFE, 1, 0xFFFFFFFE },
+        { L"pkg_wrap12.msi", 12, 0xFFFFE, 1, 0xFFFFFFFE },
+        /* review 73a F11: a FAT sector count far beyond the file, the DIFAT chain looping on sector 0: gigabytes of FAT */
+        { L"pkg_nfat.msi", 9, 0, 0x7FFFFFFF, 0 } };
+    for (unsigned i = 0; i < sizeof cfbs / sizeof cfbs[0]; i++) {
+        static BYTE h[512];
+        memset(h, 0, sizeof h);
+        memcpy(h, cfb, 8);
+        *(WORD *)(h + 0x18) = 0x3E; *(WORD *)(h + 0x1A) = cfbs[i].shift == 9 ? 3 : 4; *(WORD *)(h + 0x1C) = 0xFFFE;
+        *(WORD *)(h + 0x1E) = (WORD)cfbs[i].shift; *(WORD *)(h + 0x20) = 6;
+        *(DWORD *)(h + 0x2C) = cfbs[i].nfat; *(DWORD *)(h + 0x38) = 4096;
+        *(DWORD *)(h + 0x3C) = 0xFFFFFFFE; *(DWORD *)(h + 0x44) = cfbs[i].difat;
+        for (int k = 0; k < 109; k++) *(DWORD *)(h + 0x4C + k * 4) = k && cfbs[i].nfat == 1 ? 0xFFFFFFFF : cfbs[i].sec;
+        f = CreateFileW(cfbs[i].name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        WriteFile(f, h, sizeof h, &n, NULL);
+        static BYTE zero[65536];
+        for (int k = 0; k < 16; k++) WriteFile(f, zero, sizeof zero, &n, NULL);
+        CloseHandle(f);
+        r = verify(cfbs[i].name);
+        CHECK(r == TRUST_E_NOSIGNATURE, "%ls: %#lx", cfbs[i].name, r);
+    }
+    /* review 73a F11: storages that share children were hashed once per path (2^40) */
+    DWORD t0 = GetTickCount();
+    r = verify(L"pkg_dag.msi");
+    CHECK(r == TRUST_E_BAD_DIGEST && GetTickCount() - t0 < 5000, "shared storages: %#lx in %lu ms", r, GetTickCount() - t0);
+    for (unsigned i = 0; i < ntrusted; i++) CHECK(CertDeleteCertificateFromStore(trusted[i]), "test signer %u removed from the Root store", i);
+    r = verify(L"pkg_signed.cab");
+    CHECK(r == CERT_E_UNTRUSTEDROOT, "removed from Root again: %#lx", r);
     printf(fails ? "AUTHENTICODE PKG FAILED (%d)\n" : "AUTHENTICODE PKG OK\n", fails);
     return fails != 0;
 }

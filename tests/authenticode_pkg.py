@@ -10,7 +10,9 @@ images). Usage: authenticode_pkg.py OUTDIR. Writes into OUTDIR:
   pkg_unsigned.msi    no signature streams
   pkg_signed.cab      a cabinet with the 20 reserved header bytes that point at the appended PKCS#7
   pkg_tampered.cab    the same with a data byte changed
+  pkg_reserve.cab     pkg_signed.cab with the unsigned reserve sizes cbCFFolder/cbCFData changed
   pkg_unsigned.cab    no reserve, no signature
+  pkg_dag.msi         storages that share children (2^40 paths), signed over a wrong digest
 The compound file writer is minimal (512-byte sectors, each storage's entries chained as right siblings in
 directory order): what Titania's reader needs. Certificates: a throwaway self-signed signer (authenticode_sign.py)."""
 import hashlib
@@ -210,6 +212,40 @@ def cabinet(signed, tamper=False):
     return bytes(cab) + sig
 
 
+def dag_package(levels=40):
+    """review 73a F11: storages that share their children (no cycle): level i holds two storages whose child is
+    level i+1, so a walk without a visit budget hashes 2^levels entries. Signed (a PKCS#7 over a wrong digest) so
+    that WinVerifyTrust gets as far as hashing; mini stream cutoff 0, so every stream lies in normal sectors."""
+    sig = pkcs7(b"\x11" * 32, subject="/CN=Titania Test Signer/O=Titania")
+    n = 2 + 2 * levels
+    ndir = (n + 3) // 4
+    nsig = (len(sig) + 511) // 512
+    ents = bytearray(512 * ndir)
+
+    def ent(i, name, typ, left=FREE, right=FREE, child=FREE, start=0, size=0):
+        e = name.encode("utf-16le") + b"\0\0"
+        o = i * 128
+        ents[o:o + len(e)] = e
+        struct.pack_into("<HBBIII", ents, o + 64, len(e), typ, 1, left, right, child)
+        struct.pack_into("<II", ents, o + 116, start, size)
+    ent(0, "Root Entry", 5, child=1, start=END)
+    ent(1, SIG, 2, right=2, start=1 + ndir, size=len(sig))
+    for i in range(levels):
+        nxt = 2 + 2 * (i + 1) if i + 1 < levels else FREE
+        ent(2 + 2 * i, "Sa%d" % i, 1, right=3 + 2 * i, child=nxt)
+        ent(3 + 2 * i, "Sb%d" % i, 1, child=nxt)
+    fat = [FATSECT] + [s + 1 for s in range(1, ndir)] + [END]
+    fat += [s + 1 for s in range(ndir + 1, ndir + nsig)] + [END]
+    fat += [FREE] * (128 - len(fat))
+    h = bytearray(512)
+    h[0:8] = bytes.fromhex("D0CF11E0A1B11AE1")
+    struct.pack_into("<HHHHH", h, 0x18, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<IIIIIIII", h, 0x2C, 1, 1, 0, 0, END, 0, END, 0)
+    for i in range(109):
+        struct.pack_into("<I", h, 0x4C + i * 4, 0 if i == 0 else FREE)
+    return bytes(h) + struct.pack("<128I", *fat) + bytes(ents) + sig + b"\0" * (-len(sig) % 512)
+
+
 def main():
     out = sys.argv[1]
     for name, data in (
@@ -218,6 +254,11 @@ def main():
             ("pkg_unsigned.msi", package(False, signed=False)),
             ("pkg_signed.cab", cabinet(True)), ("pkg_tampered.cab", cabinet(True, tamper=True)), ("pkg_unsigned.cab", cabinet(False))):
         open(os.path.join(out, name), "wb").write(data)
+    open(os.path.join(out, "pkg_dag.msi"), "wb").write(dag_package())
+    # review 73a F2: the reserve sizes (cbCFFolder, cbCFData) lie outside the digest; changed, the cabinet must not verify
+    cab = bytearray(open(os.path.join(out, "pkg_signed.cab"), "rb").read())
+    cab[38], cab[39] = 7, 4
+    open(os.path.join(out, "pkg_reserve.cab"), "wb").write(bytes(cab))
 
 
 if __name__ == "__main__":

@@ -382,27 +382,31 @@ void cfb_meta(const msi::Storage &st, uint32_t i, EVP_MD_CTX *c)
     EVP_DigestUpdate(c, e.meta, 4);
     if (e.type != 5) EVP_DigestUpdate(c, e.meta + 4, 16);
 }
-bool cfb_prehash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth)
+/* `budget` counts entry visits: storages that share children (a DAG, no cycle) would otherwise be
+ * walked 2^depth times; an honest file visits each entry once */
+bool cfb_prehash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth, size_t &budget)
 {
     if (depth > 64) return false;   /* a directory that loops */
     cfb_meta(st, idx, c);
     for (uint32_t i : cfb_sorted(st, idx)) {
+        if (!budget--) return false;
         if (!depth && cfb_is_sig(st, i)) continue;
         if (st.dir[i].type == 2) cfb_meta(st, i, c);
-        else if (st.dir[i].type == 1 && !cfb_prehash_dir(st, i, c, depth + 1)) return false;
+        else if (st.dir[i].type == 1 && !cfb_prehash_dir(st, i, c, depth + 1, budget)) return false;
     }
     return true;
 }
-bool cfb_hash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth)
+bool cfb_hash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth, size_t &budget)
 {
     if (depth > 64) return false;
     for (uint32_t i : cfb_sorted(st, idx)) {
+        if (!budget--) return false;
         if (!depth && cfb_is_sig(st, i)) continue;
         if (st.dir[i].type == 2) {
             std::vector<uint8_t> d;
             if (!st.read_stream(i, d)) return false;
             if (!d.empty()) EVP_DigestUpdate(c, d.data(), d.size());
-        } else if (st.dir[i].type == 1 && !cfb_hash_dir(st, i, c, depth + 1)) return false;
+        } else if (st.dir[i].type == 1 && !cfb_hash_dir(st, i, c, depth + 1, budget)) return false;
     }
     EVP_DigestUpdate(c, st.dir[idx].clsid, 16);
     return true;
@@ -434,13 +438,15 @@ bool cfb_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::
     if (cfb_stream(st, CFB_SIG_EX, ex)) {
         EVP_MD_CTX *pc = EVP_MD_CTX_new();
         EVP_DigestInit_ex(pc, md, NULL);
-        ok = cfb_prehash_dir(st, 0, pc, 0);
+        size_t budget = st.dir.size();
+        ok = cfb_prehash_dir(st, 0, pc, 0, budget);
         EVP_DigestFinal_ex(pc, h, &hl);
         EVP_MD_CTX_free(pc);
         ok = ok && ex.size() == hl && !memcmp(ex.data(), h, hl);
         EVP_DigestUpdate(c, h, hl);
     }
-    ok = ok && cfb_hash_dir(st, 0, c, 0);
+    size_t budget = st.dir.size();
+    ok = ok && cfb_hash_dir(st, 0, c, 0, budget);
     EVP_DigestFinal_ex(c, h, &hl);
     EVP_MD_CTX_free(c);
     if (ok) out.assign(h, h + hl);
@@ -452,7 +458,11 @@ bool cfb_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::
  * reserve sizes and fields at 34..55), then everything up to the signature. */
 bool cab_signature(const std::vector<unsigned char> &f, uint32_t *pos, std::vector<unsigned char> *sig)
 {
-    if (f.size() < 60 || memcmp(f.data(), "MSCF", 4) || !(rd16(f, 30) & 4) || rd16(f, 36) != 20) return false;
+    /* the reserve sizes (cbCFHeader 20, cbCFFolder and cbCFData 0) and the first reserve field
+     * (00 00 10 00) are outside the digest: require the layout Microsoft's signed cabinets have, or a
+     * changed cbCFFolder/cbCFData moves where the extractor reads folders and data while the signature
+     * still verifies */
+    if (f.size() < 60 || memcmp(f.data(), "MSCF", 4) || !(rd16(f, 30) & 4) || rd32(f, 36) != 20 || rd32(f, 40) != 0x00100000) return false;
     uint32_t off = rd32(f, 44), len = rd32(f, 48);
     if (off < 60 || !len || len > f.size() || off > f.size() - len) return false;
     if (pos) *pos = off;
@@ -571,8 +581,44 @@ bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
     out.resize(got);
     return true;
 }
+/* the signer's chain as CertGetCertificateChain builds it (the Root store, the signature's certificates)
+ * ends in a self-signed certificate that the Root store does not hold; a partial chain is not this */
+bool untrusted_root(const std::vector<unsigned char> &sig)
+{
+    DWORD derr;
+    void *m = msg_decode(sig.data(), sig.size(), true, &derr);
+    if (!m) return false;
+    bool bad = false;
+    void *store = msg_cert_store(m);
+    DWORD l = 0;
+    std::vector<unsigned char> sib;
+    if (msg_get_param(m, 6 /* CMSG_SIGNER_INFO_PARAM */, 0, nullptr, &l)) {
+        sib.resize(l);
+        msg_get_param(m, 6, 0, sib.data(), &l);
+        SIGNER_INFO *si = (SIGNER_INFO *)sib.data();
+        CERT_INFO ci; memset(&ci, 0, sizeof ci); ci.Issuer = si->Issuer; ci.SerialNumber = si->SerialNumber;
+        typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, CERT_INFO *);
+        typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
+        typedef void (WINAPI *free_t)(const void *);
+        if (const CERT_CONTEXT *signer = ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci)) {
+            struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
+            const void *chain = nullptr;
+            if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, nullptr, store, &para, 0, nullptr, &chain) && chain) {
+                struct TS { DWORD e, i; };
+                struct CC { DWORD cbSize; TS ts; };
+                DWORD e = ((const CC *)chain)->ts.e;
+                bad = (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) && !(e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */);
+                ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
+            }
+            cert_free(signer);
+        }
+    }
+    store_close(store);
+    msg_close(m);
+    return bad;
+}
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
-long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
+long verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true)
 {
     std::vector<unsigned char> sig;
     if (!file_signature(f, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
@@ -586,7 +632,12 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
     else if (!file_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
-    if (!r && signer && tt_debug) {   /* the chain: reported, not enforced (see above) */
+    /* the chain against the Root store. Packages and cabinets (DECISION 18): a chain that ends in a
+     * self-signed certificate the Root store does not hold is CERT_E_UNTRUSTEDROOT, as on Windows; a
+     * chain whose issuer is not in the signature at all (vendor roots Titania does not ship) stays
+     * accepted for now. PE images: reported, not enforced (see above). */
+    if (!r && root_store && (is_cfb(f) || is_cab(f)) && untrusted_root(sig)) r = 0x800B0109;   /* CERT_E_UNTRUSTEDROOT */
+    if (!r && signer && tt_debug) {
         X509_STORE *trust = X509_STORE_new();
         void *root = system_store_open("Root");
         for (const CERT_CONTEXT *c : store_certs(root)) { if (X509 *x = cert_x509(c)) X509_STORE_add_cert(trust, x); cert_free(c); }
@@ -628,7 +679,7 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
         close(fd);
         if (got != f.size()) return 0x80092003;
     }
-    long r = verify_pe(f, unix_path);
+    long r = verify_pe(f, unix_path, false);   /* the chain is checked below, against the given roots only */
     if (r) return r;
     std::vector<unsigned char> sig;
     file_signature(f, &sig);

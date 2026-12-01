@@ -171,12 +171,20 @@ bool Storage::parse()
     mini_cutoff = rd32(map + 0x38);
     uint32_t nfat = rd32(map + 0x2C), dir_start = rd32(map + 0x30), mf_start = rd32(map + 0x3C), difat_start = rd32(map + 0x44);
     size_t ss = (size_t)1 << shift, per = ss / 4;
-    auto sector = [&](uint32_t s) -> const uint8_t * { size_t off = ((size_t)s + 1) << shift; return off + ss <= map_size ? map + off : nullptr; };
+    /* 64-bit offsets: with a 32-bit size_t, sector 0x7FFFFE << 9 + ss wraps to 0 and passes the bound */
+    auto sector = [&](uint32_t s) -> const uint8_t * { uint64_t off = ((uint64_t)s + 1) << shift; return off + ss <= map_size ? map + off : nullptr; };
+    /* a FAT sector count the file cannot hold (each would be a sector of the file) would make a
+     * small file ask for gigabytes of FAT */
+    if (nfat > map_size >> shift) return false;
     std::vector<uint32_t> fat_secs;
     for (int i = 0; i < 109 && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(map + 0x4C + i * 4));
-    for (uint32_t d = difat_start, guard = 0; fat_secs.size() < nfat && d < DIFSECT && guard < 1u << 20; guard++) {
+    std::vector<bool> difat_seen;
+    for (uint32_t d = difat_start; fat_secs.size() < nfat && d < DIFSECT;) {
         const uint8_t *p = sector(d);
         if (!p) return false;
+        if (difat_seen.size() <= d) difat_seen.resize((size_t)d + 1);
+        if (difat_seen[d]) return false;   /* a DIFAT chain that loops */
+        difat_seen[d] = true;
         for (size_t i = 0; i + 1 < per && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(p + i * 4));
         d = rd32(p + (per - 1) * 4);
     }
@@ -257,8 +265,8 @@ bool Storage::read_at(const std::vector<uint32_t> &secs, uint64_t off, void *buf
         uint64_t si = off >> shift;
         if (si >= secs.size()) return false;
         size_t in = (size_t)(off & (ss - 1)), take = std::min(n, ss - in);
-        size_t fo = (((size_t)secs[si] + 1) << shift) + in;
-        if (fo + take > map_size) return false;
+        uint64_t fo = (((uint64_t)secs[si] + 1) << shift) + in;
+        if (fo > map_size || take > map_size - fo) return false;
         memcpy(o, map + fo, take);
         o += take; off += take; n -= take;
     }
