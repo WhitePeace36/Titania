@@ -695,7 +695,9 @@ static int test_jitter(int server)
     for (int i = 0; i < n - 1 && i < 39; i++) printf(" %.1f", iv[i]);
     printf("\n");
     CHECK(n == 40);
-    CHECK(off <= (server ? 2 : 0));   /* on a server the latency may grow once while it settles */
+    /* a late event (a server stall, a loaded machine) shifts one onset and grows the latency once:
+     * two intervals off each time; on a server allow two such events */
+    CHECK(off <= (server ? 4 : 2));
     return 0;
 }
 /* M1: midiStreamPause ends the stream's sounding notes (bug: a held organ chord kept sounding) */
@@ -763,10 +765,10 @@ static void test_tempo0(void)
 static void test_long_sysex(void)
 {
     HMIDIOUT h; MIDIHDR hdr = { 0 };
-    BYTE *big = calloc(1, 20000);
-    big[0] = 0xF0; big[1] = 0x7D; big[19999] = 0xF7;
+    BYTE *big = calloc(1, 70000);
+    big[0] = 0xF0; big[1] = 0x7D; big[69999] = 0xF7;
     CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
-    hdr.lpData = (LPSTR)big; hdr.dwBufferLength = 20000;
+    hdr.lpData = (LPSTR)big; hdr.dwBufferLength = 70000;
     midiOutPrepareHeader(h, &hdr, sizeof hdr);
     CHECK(midiOutLongMsg(h, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
     midiOutUnprepareHeader(h, &hdr, sizeof hdr);

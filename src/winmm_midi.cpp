@@ -87,7 +87,7 @@ TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0
  * the spacing they were sent with whatever the server's quantum (bug: events applied at the start
  * of whichever callback drained them, 21-43 ms onset jitter on PipeWire for a 37 ms pattern). */
 enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4 };
-constexpr uint32_t RING = 1u << 16, MAX_SYSEX = RING / 4, EV_HDR = 12;
+constexpr uint32_t RING = 1u << 20, MAX_SYSEX = 1u << 16, EV_HDR = 12;   /* events wait in it for their frame: room for ~65000 */
 
 struct Synth {
     std::mutex lock;                     /* handle table and producers (never taken by the render thread) */
@@ -132,7 +132,7 @@ bool ring_push(std::unique_lock<std::mutex> &l, uint8_t type, const void *data, 
             if (g.idle.load()) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
             return true;
         }
-        if (tries >= 200) return false;
+        if (tries >= 1000) return false;   /* a second without room */
         l.unlock();
         api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(1);
         l.lock();
@@ -527,7 +527,7 @@ MMRESULT send_long(std::unique_lock<std::mutex> &l, MidiOut *o, const BYTE *p, D
         if (b & 0x80 && b != 0xF7) { o->sysex.clear(); continue; }   /* another status byte cuts the message */
         if (o->sysex.size() < MAX_SYSEX) o->sysex.push_back(b);
         if (b == 0xF7) {
-            bool fits = o->sysex.size() < MAX_SYSEX;   /* bug: over 16 KiB answered MIDIERR_NOTREADY */
+            bool fits = o->sysex.size() < MAX_SYSEX;   /* bug: SysEx too long for the ring answered MIDIERR_NOTREADY */
             bool ok = !fits || ring_push(l, EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when);
             o->sysex.clear();
             if (!ok) return MIDIERR_NOTREADY;
