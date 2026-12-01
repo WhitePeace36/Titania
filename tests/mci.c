@@ -436,6 +436,26 @@ static void test_wait_unlocked(void)
         CloseHandle(t);
         S("close pr", buf);
     }
+    /* N2: a play that supersedes a waiting play keeps playing (bug: the woken waiter stopped it) */
+    CHECK(S("open mci_tone.wav alias pa", buf) == 0);
+    t = CreateThread(NULL, 0, play_waiter, (void *)"play pa from 0 wait", 0, NULL);
+    Sleep(300);
+    CHECK(S("play pa from 0", buf) == 0);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && wait_rc == 0);
+    CloseHandle(t);
+    Sleep(150);
+    CHECK(S("status pa mode", buf) == 0 && !strcmp(buf, "playing"));
+    DWORD p1 = (S("status pa position", buf), atoi(buf));
+    Sleep(150);
+    CHECK(S("status pa position", buf) == 0 && (DWORD)atoi(buf) > p1);
+    /* a second "play wait" lasts its own length */
+    t = CreateThread(NULL, 0, play_waiter, (void *)"play pa from 0 wait", 0, NULL);
+    Sleep(200);
+    DWORD t1 = GetTickCount();
+    CHECK(S("play pa from 0 to 500 wait", buf) == 0 && GetTickCount() - t1 >= 450);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    CHECK(S("close pa", buf) == 0);
     CHECK(S("close pb", buf) == 0);
 }
 /* M4: media files are decoded while they play, not at open (bug: a whole file into memory per open) */
@@ -487,6 +507,22 @@ static void test_corrupt(void)
     DWORD r = S("open mci_bad.mid alias b", buf);
     CHECK(GetTickCount() - t0 < 2000);
     if (!r) S("close b", buf);
+    /* a MIDI file of 3-byte events beyond the event limit: a clean error (bug: unbounded, aborted on i386) */
+    {
+        DWORD n_ev = 2600000, tlen = 4 + (n_ev - 1) * 3;   /* delta 0 + running-status note on/off: 3 bytes each */
+        BYTE *big = malloc(22 + tlen);
+        memcpy(big, "MThd\0\0\0\6\0\0\0\1\0\x60MTrk", 18);
+        big[18] = (BYTE)(tlen >> 24); big[19] = (BYTE)(tlen >> 16); big[20] = (BYTE)(tlen >> 8); big[21] = (BYTE)tlen;
+        BYTE *q = big + 22;
+        *q++ = 0; *q++ = 0x90; *q++ = 0x40; *q++ = 0x40;
+        for (DWORD i = 1; i < n_ev; i++) { *q++ = 0; *q++ = 0x40; *q++ = (BYTE)(i & 1 ? 0 : 0x40); }
+        write_file("mci_huge.mid", big, (DWORD)(q - big));
+        free(big);
+        DWORD rr = S("open mci_huge.mid alias h", buf);
+        CHECK(rr == MCIERR_OUT_OF_MEMORY);
+        if (!rr) S("close h", buf);
+        DeleteFileA("mci_huge.mid");
+    }
     /* fuzz: mutated copies of a valid WAV and MIDI file */
     BYTE wav[44 + 64], song[64];
     make_wav("mci_fz.wav"); make_mid("mci_fz.mid");

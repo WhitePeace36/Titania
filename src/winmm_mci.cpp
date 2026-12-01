@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "winmm_int.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -306,6 +307,7 @@ struct Device {
     UINT devtype = 0;
     bool auto_open = false, zombie = false, is_new = false, closed = false;
     int waiters = 0;              /* threads in "play ... wait" (they hold no lock while waiting) */
+    uint64_t play_gen = 0;        /* counts started players: a waiter only finishes its own play */
     DWORD time_format = MCI_FORMAT_MILLISECONDS;
     /* PCM (waveaudio, mpegvideo, avivideo) */
     std::vector<BYTE> fmt;        /* WAVEFORMATEX (+ extra) */
@@ -448,6 +450,7 @@ MCIERROR load_media(Device *d)
 #endif
 }
 
+constexpr size_t MAX_EVENTS = 2u << 20;   /* 2 Mi events (~100 MB): far beyond any real song */
 /* a standard MIDI file (or RMID): every track's events merged by tick, with times from the tempo
  * map; offsets in 64 bits, the file at most 64 MiB, allocation failures answered */
 MCIERROR load_midi(Device *d)
@@ -517,6 +520,7 @@ MCIERROR load_midi(Device *d)
                 q += nd;
                 evs.push_back(e);
             } else break;   /* corrupt */
+            if (evs.size() > MAX_EVENTS) { free(b); return MCIERR_OUT_OF_MEMORY; }   /* bug: unbounded, aborted on i386 */
         }
     }
     free(b);
@@ -651,7 +655,8 @@ void midi_play(Device *d)
                 continue;
             }
             if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
-                if (e.kind == 0) mshort(mo, e.msg);
+                /* stamped with its due time: the timer's wake-up jitter does not reach the output */
+                if (e.kind == 0) tt_midi_short_at(mo, e.msg, t0 + (uint64_t)((e.ms - from) / sp * 10000.0));
                 else if (e.kind == 1) mlong(e.sysex);
             }
             i++;
@@ -720,6 +725,7 @@ MCIERROR start_player(Device *d)
     d->started_at = tt_monotonic_100ns();
     if (!d->end_event) d->end_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     K32(BOOL (WINAPI *)(HANDLE), "ResetEvent")(d->end_event);
+    d->play_gen++;
     d->thread = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, player, d, 0, nullptr);
     if (!d->thread) {
         d->running = false;
@@ -951,12 +957,14 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
              * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
             HANDLE ev = d->end_event;
+            uint64_t gen = d->play_gen;
             d->waiters++;
             if (cx.lk) cx.lk->unlock();
             K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(ev, 0xFFFFFFFF);
             if (cx.lk) cx.lk->lock();
             d->waiters--;
             if (d->closed) { if (!d->waiters) delete d; return 0; }   /* closed meanwhile by another thread */
+            if (d->play_gen != gen) return 0;   /* superseded by another play: that one keeps playing (bug: the waiter stopped it) */
             bool z, paused;
             { std::lock_guard<std::mutex> l(d->lock); z = d->zombie; paused = d->paused; }
             if (!paused) stop_player(d, false);
