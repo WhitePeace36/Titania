@@ -19,6 +19,8 @@ export TITANIA_BUNDLED=0
 export TITANIA_SHORTCUTS=0
 # no automatic VC++ redistributable install into the test prefixes (tests/vcredist.sh tests it)
 export TITANIA_VCREDIST=0
+# message boxes answer themselves (src/user32.cpp tt_msgbox_auto): no test waits on a box, with or without a compositor
+export TITANIA_MSGBOX=auto
 # the locale tests expect an en-US user (the default locale otherwise follows LC_ALL/LC_TIME/LANG)
 export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
 export TITANIA_UI_LANGUAGE="${TITANIA_TEST_UI_LANGUAGE:-en-US}"   # the display language (else LC_MESSAGES/LANG)

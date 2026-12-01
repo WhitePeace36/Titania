@@ -4688,6 +4688,17 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
 
 /* ------------------------------------------------------------------ misc user32 */
 
+/* The message box policy, one switch for every box (MessageBox, SHMessageBoxCheck, ...):
+ * TITANIA_MSGBOX=auto (the process environment) answers without showing anything (the box is logged; the test runner sets it),
+ * TITANIA_MSGBOX=dialog shows it; unset: auto when there is no compositor (headless windows nobody
+ * could click), a real box otherwise. */
+bool tt_msgbox_auto(void)
+{
+    char *k = tt_env_get("TITANIA_MSGBOX");   /* the process environment: a program (or test) may set it for its children */
+    int v = !k ? -1 : !strcmp(k, "auto") ? 1 : !strcmp(k, "dialog") ? 0 : -1;
+    free(k);
+    return v >= 0 ? v == 1 : !tt_wl_available();
+}
 static WINAPI int tt_MessageBoxW(HWND h, LPCWSTR text, LPCWSTR cap, UINT type)
 {
     (void)h;

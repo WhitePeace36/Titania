@@ -304,15 +304,32 @@ static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UIN
     MsgCheck m = { id, type };
     return (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)&m);
 }
+/* a text or caption given as MAKEINTRESOURCE: the program's string resource (review F11: it was read
+ * as a string pointer) */
+static std::u16string res_or_str(const WCHAR *s)
+{
+    if (!s) return u"";
+    if (!is_intres(s)) return (const char16_t *)s;
+    WCHAR buf[1024];
+    HINSTANCE exe = (HINSTANCE)SHL_API("kernel32", GetModuleHandleW, HMODULE, const WCHAR *)(nullptr);
+    if (U32(LoadStringW, int, HINSTANCE, UINT, WCHAR *, int)(exe, (UINT)(ULONG_PTR)s, buf, 1024) <= 0) buf[0] = 0;
+    return (const char16_t *)buf;
+}
 static WINAPI int tt_SHMessageBoxCheckW(HWND h, const WCHAR *text, const WCHAR *caption, UINT type, int def, const WCHAR *id)
 {
     if (dont_show(id)) return def;
-    return msgcheck_box(h, text, caption, type, id);
+    std::u16string t = res_or_str(text), c = caption ? res_or_str(caption) : u"Error!";
+    /* the same policy as MessageBox (review F1): no compositor or TITANIA_MSGBOX=auto -> MessageBox's
+     * logged automatic answer, nothing recorded; a real box only when boxes are shown */
+    if (tt_msgbox_auto())
+        return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, (const WCHAR *)t.c_str(), (const WCHAR *)c.c_str(), type);
+    return msgcheck_box(h, (const WCHAR *)t.c_str(), (const WCHAR *)c.c_str(), type, id);
 }
 static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *caption, UINT type, int def, const char *id)
 {
-    wstr t = to_w(text), c = to_w(caption), i = to_w(id);
-    return tt_SHMessageBoxCheckW(h, text ? t.c_str() : nullptr, caption ? c.c_str() : nullptr, type, def, id ? i.c_str() : nullptr);
+    wstr t = is_intres(text) ? wstr() : to_w(text), c = is_intres(caption) ? wstr() : to_w(caption), i = to_w(id);
+    const WCHAR *tw = is_intres(text) ? (const WCHAR *)text : t.c_str(), *cw = is_intres(caption) ? (const WCHAR *)caption : c.c_str();
+    return tt_SHMessageBoxCheckW(h, tw, cw, type, def, id ? i.c_str() : nullptr);
 }
 
 /* ShellMessageBox: text and caption may be string resource IDs of hInst; the text is a FormatMessage

@@ -2278,7 +2278,7 @@ static BOOL mbc_stored(const char *name, char *v, DWORD n)
     DWORD type = 0;
     return RegGetValueA(HKEY_CURRENT_USER, MBC_KEY, name, RRF_RT_ANY, &type, v, &n) == ERROR_SUCCESS && type == REG_SZ;
 }
-static void test_msgbox_check(void)
+static void test_msgbox_check_dialog(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
     int (WINAPI *pW)(HWND, const WCHAR *, const WCHAR *, UINT, int, const WCHAR *) = (void *)GetProcAddress(shl, "SHMessageBoxCheckW");
@@ -2334,10 +2334,49 @@ static void test_msgbox_check(void)
     RegDeleteKeyA(HKEY_CURRENT_USER, MBC_OLDKEY);
 }
 
+/* the same policy as MessageBox (review F1: the check-box dialog blocked forever without a compositor
+ * while MessageBox answered itself): TITANIA_MSGBOX=auto (the runner) or no compositor -> MessageBox's
+ * automatic answer, nothing recorded; the dialog itself in a child with TITANIA_MSGBOX=dialog */
+static void test_msgbox_check(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    int (WINAPI *pW)(HWND, const WCHAR *, const WCHAR *, UINT, int, const WCHAR *) = (void *)GetProcAddress(shl, "SHMessageBoxCheckW");
+    int (WINAPI *pA)(HWND, const char *, const char *, UINT, int, const char *) = (void *)GetProcAddress(shl, "SHMessageBoxCheckA");
+    char v[64], knob[16] = "", exe2[MAX_PATH];
+    CHECK(pW && pA);
+    if (!pW || !pA) return;
+    if (!GetEnvironmentVariableA("TITANIA_MSGBOX", knob, sizeof knob)) knob[0] = 0;
+    if (!strcmp(knob, "auto")) {
+        RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbcAuto");
+        CHECK(pW(NULL, L"auto", L"TT mbc auto", MB_YESNO, IDNO, L"TitaniaMbcAuto") == IDYES);
+        CHECK(pW(NULL, L"auto", NULL, MB_OKCANCEL, IDCANCEL, L"TitaniaMbcAuto") == IDOK);
+        CHECK(pA(NULL, "auto", "TT mbc auto", MB_OK, 55, "TitaniaMbcAuto") == IDOK);
+        CHECK(!mbc_stored("TitaniaMbcAuto", v, sizeof v));
+        /* MAKEINTRESOURCE text and caption are string resources, not pointers (review F11: it faulted) */
+        CHECK(pW(NULL, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(2), MB_OK, 56, L"TitaniaMbcAuto") == IDOK);
+        CHECK(pA(NULL, MAKEINTRESOURCEA(1), MAKEINTRESOURCEA(2), MB_OK, 56, "TitaniaMbcAuto") == IDOK);
+    } else printf("  NOTE: TITANIA_MSGBOX is not auto, automatic answers not tested\n");
+    /* the dialog: a child with TITANIA_MSGBOX=dialog */
+    SetEnvironmentVariableA("TITANIA_MSGBOX", "dialog");
+    char cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, exe2, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" msgbox-dialog", exe2);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 1;
+    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0);
+        GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    CHECK(code == 0);
+    if (knob[0]) SetEnvironmentVariableA("TITANIA_MSGBOX", knob); else SetEnvironmentVariableA("TITANIA_MSGBOX", NULL);
+}
+
 int main(int argc, char **argv)
 {
     WCHAR buf[MAX_PATH];
     if (argc > 1 && !strcmp(argv[1], "msgbox")) return msgbox_mode();
+    if (argc > 1 && !strcmp(argv[1], "msgbox-dialog")) { test_msgbox_check_dialog(); return fails; }
 
     /* PathCombine / PathAppend / PathCanonicalize */
     CHECK(PathCombineW(buf, L"C:\\dir", L"file.txt") && WEQ(buf, L"C:\\dir\\file.txt"));

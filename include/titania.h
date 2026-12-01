@@ -887,6 +887,7 @@ int  tt_futex_wake(uint32_t *addr, int n);
 
 /* SEH entry points used from host code */
 void tt_raise_status(NTSTATUS code, DWORD flags);
+bool tt_msgbox_auto(void);                     /* user32: message boxes answer themselves (TITANIA_MSGBOX, headless) */
 void tt_registry_save(void);                  /* flush dirty hives (called at exit) */
 UINT tt_user_atom_add(const WCHAR *name);        /* atom.cpp: the session's user atom table (RegisterWindowMessage, clipboard formats) */
 int  tt_user_atom_name(UINT atom, WCHAR *buf, int n);   /* its name (0 + ERROR_INVALID_HANDLE if unknown) */
