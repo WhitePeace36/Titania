@@ -4,9 +4,15 @@
 #include <string.h>
 #include "vk_common.h"
 
-static int running = 1;
+static int running = 1, paint_fill;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_PAINT && paint_fill) {   /* "rehide": GDI frames of the owner next to the other process's */
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        HBRUSH b = CreateSolidBrush(RGB(paint_fill & 255, 40, 90)); FillRect(dc, &ps.rcPaint, b); DeleteObject(b);
+        EndPaint(h, &ps); paint_fill++;
+        return 0;
+    }
     if (m == WM_DESTROY) { running = 0; PostQuitMessage(0); return 0; }
     if (m == WM_KEYDOWN && w == VK_ESCAPE) { DestroyWindow(h); return 0; }
     return DefWindowProcW(h, m, w, l);
@@ -40,6 +46,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *             (one image on screen, the newest frame kept by the owner): no acquire waits for good
  *   probe     the owner makes and destroys a surface on the window at once, several times (a
  *             capability query): the running swapchain never reports VK_SUBOPTIMAL_KHR
+ *   rehide    (with TITANIA_COMMIT_PACING) the owner paints GDI frames and hides and shows the
+ *             window under the presenter: a hide with a paced frame still queued gives the window
+ *             a new toplevel wl_surface; the content subsurface with its explicit-sync object and
+ *             feedback moves along, and the other process's frames are shown again after each show
  *   flood     the presenter stops acquiring while the compositor's list of formats keeps changing
  *             and its socket fills up: the owner does not block, a second swapchain on the window is
  *             made and presents, and the idle one goes on afterwards
@@ -210,6 +220,39 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         printf("the list of formats was sent again %llu times\n", info[1]);
         /* without a new list the presenter had nothing to decide: the test would prove nothing */
         if (have != 0 || info[1] < 2) { printf("VKCLEAR REMOTE FAIL (the owner did not send its changed list of formats: %d, %llu times)\n", have, info[1]); return 1; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "rehide")) {
+        int WINAPI (*pace)(HWND, int, LONGLONG *, int, void *, const LONGLONG *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaWlTestPace");
+        LONGLONG pv[16] = { 0 }, rep0;
+        if (!hook || !pace || pace(hwnd, 0, pv, 16, NULL, NULL) < 10) { printf("VKCLEAR REMOTE FAIL (no TitaniaWlTestPace: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
+        rep0 = pv[9];
+        HANDLE child = NULL;
+        code = remote_child(1000000, hwnd, "samechoice", 1000, &child);   /* runs 4.5 s, never suboptimal */
+        if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        paint_fill = 1;
+        int shown_again = 0;
+        for (int i = 0; i < 4; i++) {
+            /* two frames faster than the display, as tests/pace.c does: the second is still queued at the hide */
+            InvalidateRect(hwnd, NULL, FALSE); UpdateWindow(hwnd); Sleep(i & 1 ? 4 : 9); InvalidateRect(hwnd, NULL, FALSE); UpdateWindow(hwnd);
+            ShowWindow(hwnd, SW_HIDE);
+            pump(120);
+            ShowWindow(hwnd, SW_SHOW);
+            pump(150);
+            hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
+            unsigned long long c0 = info[3];
+            pump(350);
+            hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
+            if (info[3] > c0) shown_again++;
+        }
+        pace(hwnd, 0, pv, 16, NULL, NULL);
+        printf("rehide: %lld of 4 hides replaced the surface (pacing modes %lld), the other process's frames were shown again after %d of 4 shows, content subsurface %s\n",
+               pv[9] - rep0, pv[0], shown_again, (pv[10] & 8) ? "there" : "MISSING");
+        if (pv[9] == rep0) printf("VKCLEAR NOTE: no surface was replaced (no commit pacing here): only hide and show were checked\n");
+        code = wait_child(child);
+        if (shown_again != 4 || !(pv[10] & 8)) { printf("the other process's frames did not come back after every show\n"); code = 1; }
         printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
         DestroyWindow(hwnd);
         return code ? 1 : 0;

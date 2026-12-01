@@ -1392,6 +1392,9 @@ static int replace_surface(struct tt_wl_window *ww)
     ww->pace_waiting = 0; ww->pace_gen++;      /* nothing of the new surface is queued */
     tt_pace_restart(&ww->pace);
     ww->pace_replaced++;
+    /* the content surface stays the same wl_surface (only its subsurface role object is made anew
+     * below), so what hangs off it stays valid: the linux-drm-syncobj-v1 object and dmabuf feedback
+     * for other processes' frames, tearing control, a WSI's own objects */
     if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
     create_surfaces(ww);
     if (ww->surface && ww->vk_surface) {

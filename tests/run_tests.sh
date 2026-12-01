@@ -383,6 +383,8 @@ remote_tests() {
     remote_test "remote swapchain: an image acquired before the last one is presented, three images, the owner's surface never commits: no acquire hangs" ahead any
     remote_test "remote swapchain: a surface the owner makes and destroys at once (a capability query) costs no VK_SUBOPTIMAL_KHR" probe $rs
     remote_test "remote swapchain: the last frame presented while the owner presents itself is kept and shown when the owner stops" lastframe any
+    remote_test "remote swapchain with TITANIA_COMMIT_PACING=both: hides that replace the toplevel surface keep the content surface, its explicit sync and the frames" rehide $rs TITANIA_COMMIT_PACING=both
+    if printf '%s\n' "$out" | grep -q 'VKCLEAR NOTE: no surface was replaced'; then skip "remote swapchain across a REPLACED surface was not exercised" "no hide found a paced frame queued (no fifo-v1/commit-timing-v1?)"; fi
     remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
     remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs
