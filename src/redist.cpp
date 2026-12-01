@@ -712,8 +712,8 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
 
 /* ------------------------------------------------------------------ the prefix */
 
-/* HKLM\<key> in <prefix>/system.reg (a single registry view: no WOW6432Node): the key's Version
- * string when its DWORD value `flag` is 1 ("0" without a Version), else "" */
+/* HKLM\<key> in <prefix>/system.reg as stored (the 64-bit registry view): the key's Version string
+ * when its DWORD value `flag` is 1 ("0" without a Version), else "" */
 std::string reg_installed(const std::string &reg, const std::string &key, const char *flag)
 {
     std::string want = "[";
@@ -792,6 +792,9 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             size_t at = key.find("%ARCH%");
             if (at != std::string::npos) key.replace(at, 6, ARCHS[ai]);
             std::string v = reg_installed(reg, key, c.b);
+            /* a 32-bit installer (Burn bundles, the x86 packages) writes Software\... to the 32-bit view,
+             * WOW6432Node, as on Windows; a prefix from before the WOW64 views has it in the 64-bit one */
+            if (v.empty() && !strncasecmp(key.c_str(), "software\\", 9)) v = reg_installed(reg, "software\\wow6432node\\" + key.substr(9), c.b);
             if (v.empty()) return false;
             if (v != "0") version = v;
         } else if (c.kind == CHK_FILE) {

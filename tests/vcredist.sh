@@ -26,7 +26,8 @@ unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
 C=$XDG_CACHE_HOME/titania/redist
 urls() { export TITANIA_VCREDIST_URL_X64="file://$S/$1" TITANIA_VCREDIST_URL_X86="file://$S/${2:-$1}"; }
 inst() { "$R" --install-vcredist "$1" >"$T/out" 2>&1; }
-reg() { grep -qi "^\[Software\\\\\\\\Microsoft\\\\\\\\VisualStudio\\\\\\\\14.0\\\\\\\\VC\\\\\\\\Runtimes\\\\\\\\$2\]" "$1/system.reg" 2>/dev/null; }
+# in either registry view: a 32-bit installer writes the 32-bit one (WOW6432Node), as on Windows
+reg() { grep -qiE "^\[Software\\\\\\\\(Wow6432Node\\\\\\\\)?Microsoft\\\\\\\\VisualStudio\\\\\\\\14.0\\\\\\\\VC\\\\\\\\Runtimes\\\\\\\\$2\]" "$1/system.reg" 2>/dev/null; }
 state() { grep -q "^state=$2\$" "$1/vcredist.state"; }
 
 # download, verify, cache, install both architectures

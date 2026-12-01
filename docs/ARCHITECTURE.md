@@ -835,8 +835,8 @@ caches itself in `C:\ProgramData\Package Cache`, registers the bundle and runs i
 packages through Titania's `msi.dll`. Its checks are
 `HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{x64,x86}` with `Installed`=1 and the DLLs in
 `system32` and `SysWOW64`. Without it (offline, no curl, refused signature) programs keep using the
-builtins. The registry has a single view (no `WOW6432Node` redirection), so the x86 and x64 keys and
-both bundles' uninstall entries sit side by side in it.
+builtins. A 32-bit installer writes its `Software` keys to the registry's 32-bit view (`WOW6432Node`,
+as on Windows), so the registry checks look in both views.
 
 The older VC++ runtimes are entries of the same table, installed when a program asks for one of their
 DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pinned by SHA-256.
