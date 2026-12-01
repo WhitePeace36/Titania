@@ -433,6 +433,8 @@ struct IMFTransform_ : tt::IUnknown {
 
 /* mfplat.cpp */
 HRESULT tt_mf_create_attributes(IMFAttributes_ **out);
+struct IMFPresentationTimeSource_;
+IMFPresentationTimeSource_ *tt_mf_audio_time_source(void);   /* mfsession.cpp */
 HRESULT tt_mf_create_event_queue(IMFMediaEventQueue_ **out);
 HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out);
 HRESULT tt_mf_invoke(IMFAsyncResult_ *r);   /* runs the result's callback on a work queue thread */

@@ -721,6 +721,10 @@ static void test_sinks_basic(void)
     CHECK(MFCreateSampleGrabberSinkActivate(mt, &g.iface, &act) == S_OK);
     CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK);
     CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink2) == S_OK && sink2 == sink);   /* the same object */
+    if (sink) {   /* a sample grabber is no presentation time source (only the audio renderer is) */
+        IMFPresentationTimeSource *pts = (void *)1;
+        CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFPresentationTimeSource, (void **)&pts) == E_NOINTERFACE && !pts);
+    }
     if (sink2) IMFMediaSink_Release(sink2);
     CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK && (caps & MEDIASINK_FIXED_STREAMS));
     CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 1);
@@ -1439,6 +1443,19 @@ static void test_audio_renderer(void)
     CHECK(MFCreateAudioRenderer(NULL, NULL) == E_POINTER);
     CHECK(MFCreateAudioRenderer(NULL, &sink) == S_OK);
     if (sink) {
+        /* the audio renderer is a presentation time source, the one a session with it plays by: 10 MHz, not
+         * the system clock, the same object every time */
+        IMFPresentationTimeSource *pts = NULL, *pts2 = NULL;
+        DWORD tcaps = 0; MFCLOCK_STATE tstate = MFCLOCK_STATE_RUNNING;
+        CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFPresentationTimeSource, (void **)&pts) == S_OK && pts);
+        CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFPresentationTimeSource, (void **)&pts2) == S_OK && pts2 == pts);
+        if (pts2) IMFPresentationTimeSource_Release(pts2);
+        if (pts) {
+            CHECK(IMFPresentationTimeSource_GetClockCharacteristics(pts, &tcaps) == S_OK && (tcaps & MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ) && !(tcaps & MFCLOCK_CHARACTERISTICS_FLAG_IS_SYSTEM_CLOCK));
+            CHECK(IMFPresentationTimeSource_GetClockCharacteristics(pts, NULL) == E_POINTER);
+            CHECK(IMFPresentationTimeSource_GetState(pts, 0, &tstate) == S_OK && tstate == MFCLOCK_STATE_INVALID);
+            IMFPresentationTimeSource_Release(pts);
+        }
         CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 1);
         CHECK(IMFMediaSink_AddStreamSink(sink, 1, NULL, &ss) == MF_E_STREAMSINKS_FIXED);
         CHECK(IMFMediaSink_GetStreamSinkById(sink, 0, &ss) == S_OK);
@@ -1508,6 +1525,117 @@ static void test_audio_renderer(void)
     IMFMediaSource_Release(src);
     IMFTopology_Release(t);
     IMFActivate_Release(act);
+}
+
+/* "mfsession.exe resume" under TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000: the host "resumes" from ten minutes
+ * of suspend while a session plays the 2 s clip's audio into the audio renderer. QueryPerformanceCounter and
+ * MFGetSystemTime jump by ten minutes; the session's clock is the audio renderer's and does not: the clip
+ * plays to its end, taking its 2 s of running time (the unbiased interrupt time measures them: GetTickCount
+ * jumps too).
+ * Bug (with QPC on CLOCK_BOOTTIME): the session ran on the system time source, its clock leapt ten minutes
+ * ahead, the renderer dropped everything still queued as late and the session ended on the spot. */
+static ULONGLONG unbiased_now(void)
+{
+    static void (WINAPI *quitp)(ULONGLONG *);
+    if (!quitp) quitp = (void *)GetProcAddress(LoadLibraryA("kernelbase.dll"), "QueryUnbiasedInterruptTimePrecise");
+    ULONGLONG t = 0; if (quitp) quitp(&t); return t;
+}
+/* wait_event on the unbiased clock (its GetTickCount deadline would expire with the resume) */
+static HRESULT wait_event_unbiased(IMFMediaEventGenerator *g, MediaEventType type, DWORD ms)
+{
+    ULONGLONG end = unbiased_now() + (ULONGLONG)ms * 10000;
+    for (;;) {
+        IMFMediaEvent *e = NULL;
+        HRESULT hr = IMFMediaEventGenerator_GetEvent(g, MF_EVENT_FLAG_NO_WAIT, &e);
+        if (hr == S_OK) {
+            MediaEventType t = 0; HRESULT st = S_OK;
+            IMFMediaEvent_GetType(e, &t); IMFMediaEvent_GetStatus(e, &st);
+            IMFMediaEvent_Release(e);
+            if (t == type) return st;
+            continue;
+        }
+        if (unbiased_now() > end) return E_FAIL;
+        Sleep(2);
+    }
+}
+static void test_resume_playback(void)
+{
+    const LONGLONG gap = 600000LL * 10000;
+    CHECK(unbiased_now() != 0);
+    IMFMediaSource *src = open_source(L"mfsess.mp4");
+    CHECK(src != NULL);
+    if (!src) return;
+    IMFActivate *sinks[2] = { NULL, NULL };
+    DWORD audio = stream_is_video(src, 0) ? 1 : 0;
+    MFCreateAudioRendererActivate(&sinks[audio]);
+    IMFTopology *t = build_topology(src, sinks, 2);
+    IMFMediaSession *s;
+    IMFClock *clk = NULL; IMFPresentationClock *pc = NULL;
+    PROPVARIANT pv;
+    MFCreateMediaSession(NULL, &s);
+    IMFMediaSession_SetTopology(s, 0, t);
+    CHECK(wait_event_unbiased((IMFMediaEventGenerator *)s, MESessionTopologySet, 5000) == S_OK);
+    CHECK(IMFMediaSession_GetClock(s, &clk) == S_OK && clk);
+    if (clk) CHECK(IMFClock_QueryInterface(clk, &IID_IMFPresentationClock, (void **)&pc) == S_OK);
+    if (pc) {   /* the session's clock plays by the audio renderer's time source */
+        IMFPresentationTimeSource *ts = NULL; DWORD caps = 0;
+        CHECK(IMFPresentationClock_GetTimeSource(pc, &ts) == S_OK && ts);
+        if (ts) { CHECK(IMFPresentationTimeSource_GetClockCharacteristics(ts, &caps) == S_OK && !(caps & MFCLOCK_CHARACTERISTICS_FLAG_IS_SYSTEM_CLOCK)); IMFPresentationTimeSource_Release(ts); }
+    }
+    /* start 0.6 s before the resume (3 s after the process started) */
+    FILETIME fc, fe, fk, fu, fnow;
+    CHECK(GetProcessTimes(GetCurrentProcess(), &fc, &fe, &fk, &fu));
+    GetSystemTimeAsFileTime(&fnow);
+    LONGLONG age = (LONGLONG)(((ULONGLONG)fnow.dwHighDateTime << 32 | fnow.dwLowDateTime) - ((ULONGLONG)fc.dwHighDateTime << 32 | fc.dwLowDateTime));
+    CHECK(age < 24000000);   /* the set-up took less than 2.4 s */
+    if (age < 24000000) Sleep((DWORD)((24000000 - age) / 10000));
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    ULONGLONG u0 = unbiased_now();
+    LONGLONG off0 = q.QuadPart - (LONGLONG)u0;
+    PropVariantInit(&pv);
+    IMFMediaSession_Start(s, &GUID_NULL, &pv);
+    CHECK(wait_event_unbiased((IMFMediaEventGenerator *)s, MESessionStarted, 5000) == S_OK);
+    ULONGLONG u_started = unbiased_now(), u_jump = 0, u_end = 0;
+    LONGLONG t_before = -1, t_after = -1, sys_after = 0, max_step = 0, prev = -1;
+    int ended = 0, back = 0;
+    while (unbiased_now() - u_started < 80000000) {
+        IMFMediaEvent *e = NULL;
+        while (IMFMediaEventGenerator_GetEvent((IMFMediaEventGenerator *)s, MF_EVENT_FLAG_NO_WAIT, &e) == S_OK) {
+            MediaEventType et = 0; IMFMediaEvent_GetType(e, &et); IMFMediaEvent_Release(e);
+            if (et == MESessionEnded) { ended = 1; u_end = unbiased_now(); }
+        }
+        if (ended) break;
+        MFTIME ct = 0, sys = 0;
+        ULONGLONG u = unbiased_now();
+        QueryPerformanceCounter(&q);
+        if (pc && IMFPresentationClock_GetCorrelatedTime(pc, 0, &ct, &sys) == S_OK) {
+            if (prev >= 0 && ct < prev) back++;
+            if (prev >= 0 && ct - prev > max_step) max_step = ct - prev;
+            prev = ct;
+            if (!u_jump && (q.QuadPart - (LONGLONG)u) - off0 >= gap / 2) { u_jump = u; t_after = ct; sys_after = sys; }
+            if (!u_jump) t_before = ct;
+        }
+        Sleep(2);
+    }
+    printf("resume playback: ended %d after %.0f ms of running time; clock %.0f ms before the resume, %.0f ms right after, largest step %.0f ms\n",
+           ended, (u_end - u_started) / 1e4, t_before / 1e4, t_after / 1e4, max_step / 1e4);
+    CHECK(u_jump != 0);                                   /* the resume came while the clip played */
+    CHECK(ended && u_end > u_jump);
+    CHECK(u_end - u_started >= 16000000 && u_end - u_started < 50000000);   /* 2 s of audio, not cut short */
+    CHECK(back == 0 && max_step < 5000000);               /* the clock did not leap */
+    CHECK(t_after >= t_before && t_after - t_before < 5000000);
+    QueryPerformanceCounter(&q);
+    CHECK(sys_after >= gap && sys_after <= q.QuadPart);   /* its correlated system time is QPC, with the suspended time */
+    if (pc) IMFPresentationClock_Release(pc);
+    if (clk) IMFClock_Release(clk);
+    IMFMediaSession_Close(s);
+    CHECK(wait_event_unbiased((IMFMediaEventGenerator *)s, MESessionClosed, 5000) == S_OK);
+    IMFMediaSession_Shutdown(s);
+    IMFMediaSession_Release(s);
+    IMFMediaSource_Shutdown(src);
+    IMFMediaSource_Release(src);
+    IMFTopology_Release(t);
+    IMFActivate_Release(sinks[audio]);
 }
 
 /* the video renderer in a window */
@@ -1585,6 +1713,12 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK);
+    if (argc > 1 && !strcmp(argv[1], "resume")) {
+        test_resume_playback();
+        CHECK(MFShutdown() == S_OK);
+        if (!fails) printf("MFSESSION RESUME OK\n");
+        return fails;
+    }
     test_collection();
     test_topology();
     test_descriptors();

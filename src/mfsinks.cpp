@@ -85,6 +85,7 @@ public:
     virtual void clock_restart() {}
     virtual void clock_rate(float) {}
     virtual void clock_set(IMFPresentationClock_ *) {}
+    virtual bool time_source() { return false; }       /* the sink is a presentation time source (the audio renderer) */
     virtual void shutdown() {}
     virtual HRESULT service(const GUID &, const GUID &, void **out) { *out = nullptr; return MF_E_UNSUPPORTED_SERVICE; }
 };
@@ -154,6 +155,7 @@ public:
     ClockSink clock_sink_{ this };
     Services services_{ this };
     IMFPresentationClock_ *clock_ = nullptr;
+    IMFPresentationTimeSource_ *time_source_ = nullptr;   /* tear-off, made on first use (under lock_) */
     IMFMediaType_ *current_ = nullptr;
     std::deque<Item> items_;
     enum State { STOPPED, RUNNING, PAUSED } state_ = STOPPED;
@@ -172,6 +174,7 @@ public:
         clear(S_OK);
         if (current_) current_->Release();
         if (clock_) clock_->Release();
+        if (time_source_) time_source_->Release();
         delete r_;
     }
     size_t queued_samples() { size_t n = 0; for (auto &i : items_) if (i.sample) n++; return n; }
@@ -255,6 +258,14 @@ public:
     {
         if (out && iid == IID_IMFClockStateSink) { *out = &clock_sink_; AddRef(); return S_OK; }
         if (out && iid == IID_IMFGetService) { *out = &services_; AddRef(); return S_OK; }
+        if (out && iid == IID_IMFPresentationTimeSource && r_->time_source()) {
+            /* as the streaming audio renderer on Windows: a media session takes it as its clock's time source */
+            tt::ScopedLock l(lock_);
+            if (!time_source_) time_source_ = tt_mf_audio_time_source();
+            time_source_->AddRef();
+            *out = time_source_;
+            return S_OK;
+        }
         return qi(iid, out, { &IID_IMFMediaSink });
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
@@ -841,6 +852,7 @@ public:
     void clock_pause() override { if (playing_) client_->Stop(); playing_ = false; }
     void clock_restart() override { }
     void clock_rate(float r) override { clock_rate_ = r; }
+    bool time_source() override { return true; }
     void shutdown() override { if (playing_) client_->Stop(); playing_ = false; }
     HRESULT service(const GUID &service, const GUID &iid, void **out) override;
 };

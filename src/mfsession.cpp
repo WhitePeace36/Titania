@@ -617,14 +617,28 @@ public:
     HRESULT WINAPI OnClockRestart(LONGLONG system) override;
     HRESULT WINAPI OnClockSetRate(LONGLONG system, float rate) override;
 };
+/* The system time source (MFCreateSystemTimeSource) advances with the system time, QueryPerformanceCounter:
+ * through a host suspend too, as QPC does.
+ * The audio renderer's time source (device_ set, tt_mf_audio_time_source) is what a media session plays by when
+ * its topology has an audio renderer, as on Windows, where the streaming audio renderer is the presentation
+ * time source: it advances on the audio device's time base, which stands still while the machine is suspended
+ * (CLOCK_MONOTONIC, the clock the audio engine's period thread runs on; it does not follow the device position
+ * sample by sample), so playback goes on after a resume where it stopped. Its correlated system time is QPC.
+ * Bug (with QPC on CLOCK_BOOTTIME): every session ran on the system time source; after a resume the clock was
+ * ahead by the suspended time, the renderers dropped every queued sample as late, and playback skipped that
+ * much (a shorter clip just ended). */
 class SystemTimeSource final : public tt::Com<SystemTimeSource, IMFPresentationTimeSource_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD state_ = MFCLOCK_STATE_INVALID;
-    LONGLONG start_sys_ = 0, start_time_ = 0, paused_time_ = 0;
+    LONGLONG start_sys_ = 0, start_time_ = 0, paused_time_ = 0;   /* start_sys_: on base() */
     float rate_ = 1.0f;
+    const bool device_;
     TimeSourceSink sink_{ this };
-    LONGLONG time_at(LONGLONG sys)
+    explicit SystemTimeSource(bool device = false) : device_(device) {}
+    /* the clock this source advances with; sys: the system time (QPC) of the same instant */
+    LONGLONG base(LONGLONG sys) { return device_ ? (LONGLONG)tt_monotonic_100ns() : sys; }
+    LONGLONG time_at(LONGLONG sys)   /* sys: on base() */
     {
         if (state_ == MFCLOCK_STATE_RUNNING) return start_time_ + (LONGLONG)((double)(sys - start_sys_) * rate_);
         if (state_ == MFCLOCK_STATE_PAUSED) return paused_time_;
@@ -638,7 +652,7 @@ public:
     HRESULT WINAPI GetClockCharacteristics(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
-        *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | 8 /* IS_SYSTEM_CLOCK */;
+        *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | (device_ ? 0 : 8 /* IS_SYSTEM_CLOCK */);
         return S_OK;
     }
     HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
@@ -647,7 +661,7 @@ public:
         if (!clock || !system) return E_POINTER;
         tt::ScopedLock l(lock_);
         *system = system_time();
-        *clock = time_at(*system);
+        *clock = time_at(base(*system));
         return S_OK;
     }
     HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
@@ -670,6 +684,7 @@ ULONG WINAPI TimeSourceSink::Release() { return owner->Release(); }
 HRESULT WINAPI TimeSourceSink::OnClockStart(LONGLONG system, LONGLONG offset)
 {
     tt::ScopedLock l(owner->lock_);
+    system = owner->base(system);
     if (offset == PRESENTATION_CURRENT_POSITION) offset = owner->state_ == MFCLOCK_STATE_PAUSED ? owner->paused_time_ : owner->time_at(system);
     owner->state_ = MFCLOCK_STATE_RUNNING; owner->start_sys_ = system; owner->start_time_ = offset;
     return S_OK;
@@ -678,20 +693,21 @@ HRESULT WINAPI TimeSourceSink::OnClockStop(LONGLONG) { tt::ScopedLock l(owner->l
 HRESULT WINAPI TimeSourceSink::OnClockPause(LONGLONG system)
 {
     tt::ScopedLock l(owner->lock_);
-    owner->paused_time_ = owner->time_at(system);
+    owner->paused_time_ = owner->time_at(owner->base(system));
     owner->state_ = MFCLOCK_STATE_PAUSED;
     return S_OK;
 }
 HRESULT WINAPI TimeSourceSink::OnClockRestart(LONGLONG system)
 {
     tt::ScopedLock l(owner->lock_);
-    owner->start_time_ = owner->paused_time_; owner->start_sys_ = system;
+    owner->start_time_ = owner->paused_time_; owner->start_sys_ = owner->base(system);
     owner->state_ = MFCLOCK_STATE_RUNNING;
     return S_OK;
 }
 HRESULT WINAPI TimeSourceSink::OnClockSetRate(LONGLONG system, float rate)
 {
     tt::ScopedLock l(owner->lock_);
+    system = owner->base(system);
     if (owner->state_ == MFCLOCK_STATE_RUNNING) { owner->start_time_ = owner->time_at(system); owner->start_sys_ = system; }
     owner->rate_ = rate;
     return S_OK;
@@ -880,6 +896,8 @@ HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
 }   /* namespace */
 
 static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out) { if (!out) return E_POINTER; *out = new SystemTimeSource; return S_OK; }
+/* mfsinks.cpp: the audio renderer's presentation time source */
+IMFPresentationTimeSource_ *tt_mf_audio_time_source(void) { return new SystemTimeSource(true); }
 static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!out) return E_POINTER; *out = new PresentationClock; return S_OK; }
 
 /* ================================================================== the media session */
@@ -1069,6 +1087,13 @@ public:
             for (auto *tr : b.transforms) tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0);
             branches_.push_back(b);
         }
+        /* the presentation time source: the first media sink that is one (the audio renderer), else the
+         * system time (a new source learns the clock's state with the next Start) */
+        IMFPresentationTimeSource_ *ts = nullptr;
+        for (auto *k : sinks_) if (k->QueryInterface(IID_IMFPresentationTimeSource, (void **)&ts) >= 0 && ts) break;
+        if (!ts) ts = new SystemTimeSource;
+        clock_->SetTimeSource(ts);
+        ts->Release();
         return branches_.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
     }
 
