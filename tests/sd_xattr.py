@@ -57,12 +57,23 @@ def prep(d):
         'bad_aclsize.txt': wine_sd(0x4, BA, SY, b'', GOOD_DACL[:2] + struct.pack('<H', 0x400) + GOOD_DACL[4:]),
         # an ACE count larger than the ACL holds
         'bad_acecount.txt': wine_sd(0x4, BA, SY, b'', GOOD_DACL[:4] + struct.pack('<H', 9) + GOOD_DACL[6:]),
+        # (review of round 2) ACE types the inheritance code reads too: a callback ACE whose SID claims
+        # 15 sub-authorities, a 4-byte ACE of an unknown type, an object ACE shorter than 12 bytes
+        'bad_cb.txt': wine_sd(0x4, BA, SY, b'', acl(ace(9, 3, 0x1F01FF, SY[:1] + b'\x0f' + SY[2:]))),
+        'bad_ace4.txt': wine_sd(0x4, BA, SY, b'', struct.pack('<BBHHH', 2, 0, 12, 1, 0) + struct.pack('<BBH', 0x20, 0, 4)),
+        'bad_obj.txt': wine_sd(0x4, BA, SY, b'', struct.pack('<BBHHH', 2, 0, 16, 1, 0) + struct.pack('<BBHI', 5, 0, 8, 0x100)),
     }
     for name, val in files.items():
         p = os.path.join(d, name)
         with open(p, 'wb') as f:
             f.write(b'x')
         os.setxattr(p, XATTR, val)
+    # a directory with a damaged inheritable DACL and a file in it: reading the file must not crash
+    bd = os.path.join(d, 'bad_cbdir')
+    os.makedirs(bd, exist_ok=True)
+    os.setxattr(bd, XATTR, files['bad_cb.txt'])
+    with open(os.path.join(bd, 'child.txt'), 'wb') as f:
+        f.write(b'x')
     p = os.path.join(d, 'written.txt')
     with open(p, 'wb') as f:
         f.write(b'x')

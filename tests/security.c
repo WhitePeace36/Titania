@@ -899,7 +899,7 @@ static void test_object_security(void)
         SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
         BYTE aclb[64]; PACL a = (PACL)aclb; InitializeAcl(a, sizeof aclb, ACL_REVISION); a->AceCount = 1;   /* an ACE that is not there */
         InitializeSecurityDescriptor(&bad, 1); SetSecurityDescriptorDacl(&bad, TRUE, a, FALSE);
-        SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_ACL);   /* a bad ACL: ERROR_INVALID_ACL (review of round 2) */
     }
     CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:(A;;FA;;;BU)"));   /* the failures changed nothing */
     /* the SACL needs SeSecurityPrivilege enabled (held only when elevated) */
@@ -1202,7 +1202,8 @@ static void test_sdxattr(const char *dir)
     sprintf(path, "%s\\good.txt", dir);
     CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAG:SYD:(A;;FA;;;SY)(D;;FW;;;WD)"));
     /* malformed attributes are ignored (bug class: offsets that wrap in 32 bits, SIDs past their ACE) */
-    static const char *const bad[] = { "bad_wrap.txt", "bad_len.txt", "short.txt", "bad_version.txt", "bad_sid.txt", "bad_ace.txt", "bad_aclsize.txt", "bad_acecount.txt" };
+    static const char *const bad[] = { "bad_wrap.txt", "bad_len.txt", "short.txt", "bad_version.txt", "bad_sid.txt", "bad_ace.txt", "bad_aclsize.txt", "bad_acecount.txt",
+                                       "bad_cb.txt", "bad_ace4.txt", "bad_obj.txt", "bad_cbdir\\child.txt" };   /* the last four: review of round 2 (heap corruption) */
     sprintf(def, "O:%sD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;%s)", me, me);   /* the inherited default (round 2) */
     for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
         sprintf(path, "%s\\%s", dir, bad[i]);
@@ -2079,6 +2080,64 @@ static void test_review_r2(void)
         CHECK(GetTokenInformation(r, TokenRestrictedSids, rb, sizeof rb, &l) && ((TOKEN_GROUPS *)rb)->GroupCount == n && EqualSid(((TOKEN_GROUPS *)rb)->Groups[n - 1].Sid, res[n - 1].Sid));
         CloseHandle(r);
     }
+    /* H2: ACLs with ACE types the inheritance code reads are validated (bug: heap corruption) */
+    {
+        BYTE acl[64]; PACL a = (PACL)acl; BYTE sy[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sy;
+        CHECK(CreateWellKnownSid(WinLocalSystemSid, NULL, sy, &sl));
+        GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+        struct { BYTE ace[16]; DWORD acesize; } cases[3];
+        /* a callback ACE whose SID claims 15 sub-authorities */
+        BYTE *c = cases[0].ace; c[0] = ACCESS_ALLOWED_CALLBACK_ACE_TYPE; c[1] = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE; *(WORD *)(c + 2) = 16; *(DWORD *)(c + 4) = GENERIC_ALL;
+        memcpy(c + 8, sy, 8); c[9] = 15; cases[0].acesize = 16;
+        /* a 4-byte ACE of an unknown type */
+        c = cases[1].ace; memset(c, 0, 16); c[0] = 0x20; *(WORD *)(c + 2) = 4; cases[1].acesize = 4;
+        /* an object ACE shorter than 12 bytes */
+        c = cases[2].ace; memset(c, 0, 16); c[0] = ACCESS_ALLOWED_OBJECT_ACE_TYPE; *(WORD *)(c + 2) = 8; *(DWORD *)(c + 4) = 0x100; cases[2].acesize = 8;
+        char dir[MAX_PATH]; GetTempPathA(MAX_PATH, dir); sprintf(dir + strlen(dir), "tt_badacl_%lu", GetCurrentProcessId());
+        CHECK(CreateDirectoryA(dir, NULL));
+        for (int k = 0; k < 3; k++) {
+            CHECK(InitializeAcl(a, sizeof acl, ACL_REVISION));
+            memcpy(a + 1, cases[k].ace, cases[k].acesize); a->AceCount = 1; a->AclSize = (WORD)(sizeof(ACL) + cases[k].acesize);
+            SECURITY_DESCRIPTOR sd; InitializeSecurityDescriptor(&sd, 1); SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE);
+            SetSecurityDescriptorOwner(&sd, sy, FALSE); SetSecurityDescriptorGroup(&sd, sy, FALSE);
+            SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(dir, DACL_SECURITY_INFORMATION, &sd) && GetLastError() == ERROR_INVALID_ACL);
+            void *out = NULL; HANDLE tok; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
+            SetLastError(0xdeadbeef); CHECK(!CreatePrivateObjectSecurity(&sd, NULL, &out, TRUE, tok, &map) && GetLastError() == ERROR_INVALID_ACL);
+            CloseHandle(tok);
+            TOKEN_DEFAULT_DACL dd = { a };
+            SetLastError(0xdeadbeef); CHECK(!SetTokenInformation(imp, TokenDefaultDacl, &dd, sizeof dd) && GetLastError() == ERROR_INVALID_ACL);
+            NTSTATUS (WINAPI *nss)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetSecurityObject");
+            HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
+            CHECK(nss && nss(e, DACL_SECURITY_INFORMATION, &sd) == (NTSTATUS)0xC0000077 /* STATUS_INVALID_ACL */);
+            CloseHandle(e);
+        }
+        char f[MAX_PATH]; sprintf(f, "%s\\c.txt", dir);
+        HANDLE h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
+        CHECK(strncmp(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:AI(", 5) == 0);
+        DeleteFileA(f); RemoveDirectoryA(dir);
+    }
+    /* M1: an inherited ACL that would pass 64 KB fails (bug: AclSize wrapped) */
+    {
+        DWORD n = 2000, size = sizeof(ACL) + n * 20;
+        PACL big = malloc(size); BYTE wd[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd;
+        CHECK(CreateWellKnownSid(WinWorldSid, NULL, wd, &sl) && InitializeAcl(big, size, ACL_REVISION));
+        BYTE co[SECURITY_MAX_SID_SIZE]; sl = sizeof co; CHECK(CreateWellKnownSid(WinCreatorOwnerSid, NULL, co, &sl));
+        for (DWORD i = 0; i < n; i++) CHECK(AddAccessAllowedAceEx(big, ACL_REVISION, CONTAINER_INHERIT_ACE, GENERIC_ALL, co));   /* CREATOR OWNER: split in two for a container */
+        SECURITY_DESCRIPTOR sd; InitializeSecurityDescriptor(&sd, 1); SetSecurityDescriptorDacl(&sd, TRUE, big, FALSE);
+        SetSecurityDescriptorOwner(&sd, wd, FALSE); SetSecurityDescriptorGroup(&sd, wd, FALSE);
+        GENERIC_MAPPING map = { KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS };
+        void *out = NULL;
+        SetLastError(0xdeadbeef); CHECK(!CreatePrivateObjectSecurity(&sd, NULL, &out, TRUE, imp, &map) && GetLastError() == ERROR_INVALID_ACL);
+        CHECK(CreatePrivateObjectSecurity(&sd, NULL, &out, FALSE, imp, &map)); DestroyPrivateObjectSecurity(&out);   /* a non-container takes none of them */
+        SECURITY_DESCRIPTOR ksd; InitializeSecurityDescriptor(&ksd, 1); SetSecurityDescriptorDacl(&ksd, TRUE, big, FALSE);   /* no owner: WD may not own a key */
+        SECURITY_ATTRIBUTES sa = { sizeof sa, &ksd, FALSE }; HKEY k, ch; DWORD disp; BYTE buf[256]; DWORD len = sizeof buf;
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig");
+        CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig", 0, NULL, 0, KEY_ALL_ACCESS, &sa, &k, &disp) == 0);
+        CHECK(RegCreateKeyExA(k, "child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &ch, &disp) == 0);
+        CHECK(RegGetKeySecurity(ch, DACL_SECURITY_INFORMATION, buf, &len) == ERROR_INVALID_ACL);
+        RegCloseKey(ch); RegCloseKey(k); RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig");
+        free(big);
+    }
     /* M2: a condition token whose length would wrap a 32-bit bounds check */
     {
         BYTE acl[64]; PACL a = (PACL)acl; BYTE wd[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd;
@@ -2119,6 +2178,24 @@ static void test_review_r2(void)
         CloseHandle(q);
         CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &q) && ImpersonateLoggedOnUser(q) && RevertToSelf());
         CloseHandle(q);
+    }
+    /* M3: the walk stops at the drive root: a descriptor on the prefix directory (above C:) is not inherited */
+    {
+        char pfx[MAX_PATH] = "", zp[MAX_PATH + 4];
+        if (GetEnvironmentVariableA("TITANIA_PREFIX", pfx, sizeof pfx)) {
+            sprintf(zp, "Z:%s", pfx); for (char *q = zp; *q; q++) if (*q == '/') *q = '\\';
+            PSECURITY_DESCRIPTOR sd = sddl_sd("D:P(A;OICI;FA;;;AN)");
+            if (SetFileSecurityA(zp, DACL_SECURITY_INFORMATION, sd) && strstr(file_sd_str(zp, DACL_SECURITY_INFORMATION), "AN")) {
+                char f[MAX_PATH]; GetTempPathA(MAX_PATH, f); sprintf(f + strlen(f), "tt_root_%lu.txt", GetCurrentProcessId());
+                HANDLE h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+                CHECK(!strstr(file_sd_str(f, DACL_SECURITY_INFORMATION), "AN") && !strstr(file_sd_str("C:\\", DACL_SECURITY_INFORMATION), "AN"));
+                DeleteFileA(f);
+                LocalFree(sd); sd = sddl_sd("D:");   /* leave the prefix with a live, empty explicit part */
+                BOOL pr, df; PACL d = NULL; GetSecurityDescriptorDacl(sd, &pr, &d, &df);
+                SetNamedSecurityInfoA(zp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, d, NULL);
+            }
+            LocalFree(sd);
+        }
     }
     CloseHandle(imp); CloseHandle(proc);
 }

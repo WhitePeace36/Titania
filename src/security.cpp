@@ -1458,34 +1458,34 @@ static void sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, voi
 static const char SD_XATTR[] = "user.wine.sd";
 struct sd_view;
 static std::vector<BYTE> build_sd(const sd_view &v, DWORD what);
-/* an ACL whose ACEs fit in it, and the SIDs of the ACEs Titania reads (allow/deny/audit/alarm,
- * their object forms, mandatory labels) inside their ACEs */
+/* an ACL whose ACEs fit in it: each at least an ACE header and a mask (8 bytes), a multiple of 4,
+ * object forms at least 12, and for every type that carries a SID (ace_sid_at) the SID inside the
+ * ACE. The inheritance and copy code (ace_put, mapped_acl, inherit_aces) reads exactly that. Bug:
+ * only types 0-3, 5-8 and 0x11 were looked into, so a callback ACE with a bad SID or a 4-byte ACE
+ * of another type corrupted the heap there (from a program's descriptor or a stored xattr). */
+static size_t ace_sid_at(const BYTE *ace);
 static bool acl_ok(const ACL_ *acl)
 {
     if (acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_)) return false;
     const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
     for (WORD i = 0; i < acl->AceCount; i++) {
-        if (end - p < 4) return false;
+        if (end - p < 8) return false;
         WORD l = *(const WORD *)(p + 2);
-        if (l < 4 || l > end - p) return false;
+        if (l < 8 || (l & 3) || l > end - p) return false;
         BYTE type = p[0];
-        if (type <= 3 || type == 0x11 || (type >= 5 && type <= 8)) {
-            size_t at = 8;
-            if (type >= 5 && type <= 8) {   /* object ACE: flags, then the GUIDs they announce */
-                if (l < 12) return false;
-                DWORD of; memcpy(&of, p + 8, 4);
-                at = 12 + ((of & 1) ? 16 : 0) + ((of & 2) ? 16 : 0);
-            }
-            if (at + 8 > l || !sid_valid(p + at) || at + sid_len(p + at) > l) return false;
-        }
+        bool object = (type >= 5 && type <= 8) || type == 0xB || type == 0xC || type == 0xF || type == 0x10;
+        if (object && l < 12) return false;
+        size_t at = ace_sid_at(p);
+        if (at && (at + 8 > l || !sid_valid(p + at) || at + sid_len(p + at) > l)) return false;
         p += l;
     }
     return true;
 }
 /* the parts of a descriptor; a self-relative blob of `len` bytes is checked to stay inside it */
 struct sd_view { const BYTE *part[4]; WORD ctrl; };   /* owner, group, SACL, DACL */
-static bool view_sd(const SD_ *sd, size_t len, sd_view &v)
+static bool view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl = nullptr)
 {
+    if (bad_acl) *bad_acl = false;
     if (!sd || sd->Revision != 1) return false;
     if ((sd->Control & 0x8000) && len != (size_t)-1) {
         if (len < 20) return false;
@@ -1504,7 +1504,7 @@ static bool view_sd(const SD_ *sd, size_t len, sd_view &v)
     if (!(v.ctrl & 0x4)) v.part[3] = NULL;
     if (!(v.ctrl & 0x10)) v.part[2] = NULL;
     for (int i = 0; i < 2; i++) if (v.part[i] && !sid_valid(v.part[i])) return false;
-    for (int i = 2; i < 4; i++) if (v.part[i] && !acl_ok((const ACL_ *)v.part[i])) return false;
+    for (int i = 2; i < 4; i++) if (v.part[i] && !acl_ok((const ACL_ *)v.part[i])) { if (bad_acl) *bad_acl = true; return false; }
     return true;
 }
 /* control bits that belong to each part */
@@ -1626,14 +1626,20 @@ static size_t ace_sid_at(const BYTE *ace)
     return 0;
 }
 /* an ACE like `ace` with other flags, mask and (sid: non-NULL) SID */
+/* an ACL or ACE that would pass 64 KB while ACLs are built (inheritance doubles generic and
+ * CREATOR OWNER ACEs; substituted SIDs lengthen ACEs): set instead of truncating the size (bug:
+ * AclSize wrapped and walkers read past the block). Cleared and checked by the callers. */
+static __thread bool acl_overflow;
 static void ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid)
 {
     WORD len = *(const WORD *)(ace + 2);
     size_t at = ace_sid_at(ace);
     if (!at || !sid) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; memcpy(&out[o + 4], &mask, 4); n++; return; }
     const BYTE *old = ace + at;
+    if (at + sid_len(old) > len) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; n++; return; }   /* acl_ok keeps this out */
     size_t tail = len - at - sid_len(old);   /* callback ACEs: application data after the SID */
     size_t nl = (at + sid_len(sid) + tail + 3) & ~(size_t)3;
+    if (nl > 0xFFFF) { acl_overflow = true; return; }
     size_t o = out.size();
     out.resize(o + nl, 0);
     memcpy(&out[o], ace, at);
@@ -1644,6 +1650,7 @@ static void ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags
 }
 static std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2)
 {
+    if (aces.size() > 0xFFFF - 8) { acl_overflow = true; return std::vector<BYTE>(8, 0); }   /* an empty ACL, never used: the caller fails */
     std::vector<BYTE> acl(8, 0);
     acl.insert(acl.end(), aces.begin(), aces.end());
     acl[0] = rev; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = n;
@@ -1766,9 +1773,11 @@ static stored_t stored_sd(int fd, const char *upath)
 }
 /* writes a file's descriptor in Wine's layout; 0 or the error (a file system that cannot keep it:
  * 0, nothing kept, an older stored descriptor dropped) */
+static uint64_t sd_gen;   /* bumped by every descriptor this process stores (the directory DACL cache below) */
 static DWORD write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 {
     std::vector<BYTE> out = wine_sd_bytes(v, dyn);
+    __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL);   /* cached directory DACLs may be stale now */
     auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
     int r = put();
     if (r && errno == EACCES) {
@@ -1831,16 +1840,69 @@ static std::string parent_dir(const std::string &p)
     if (s == std::string::npos || p == "/") return "";
     return s ? p.substr(0, s) : "/";
 }
+/* the root of a drive: where the profile-like default sits (bug: the walk went on through the
+ * prefix and $HOME to "/", so a user.wine.sd on a host directory changed every file of the drive).
+ * C: is <prefix>/drive_c, other drives <prefix>/dosdevices/x:, Z: and paths outside "/". */
+static bool drive_root(const std::string &p)
+{
+    static char *real_prefix;   /* the prefix with its symlinks resolved, for paths read back from /proc */
+    if (!__atomic_load_n(&real_prefix, __ATOMIC_ACQUIRE)) {
+        char *r = realpath(tt_prefix, NULL);
+        if (!r) r = strdup(tt_prefix);
+        char *exp = NULL;
+        if (!__atomic_compare_exchange_n(&real_prefix, &exp, r, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(r);
+    }
+    if (p == "/") return true;
+    for (const char *pre : { (const char *)tt_prefix, (const char *)real_prefix }) {
+        size_t l = strlen(pre);
+        if (p.compare(0, l, pre) || (p.size() > l && p[l] != '/')) continue;
+        const char *rest = p.c_str() + l;
+        if (!*rest || !strcmp(rest, "/drive_c")) return true;
+        if (!strncmp(rest, "/dosdevices/", 12) && rest[12] && rest[13] == ':' && !rest[14]) return true;
+    }
+    return false;
+}
+/* directories' DACLs as their children see them, cached: a GetFileSecurity deep down reads its own
+ * xattr and finds the rest here. An entry holds while this process stored no descriptor since
+ * (sd_gen) and for one second (another process's change shows after that). */
+struct dir_cache_entry { std::string path; eff_dacl d; uint64_t gen; uint64_t when; };
+static pthread_mutex_t dir_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<dir_cache_entry> *dir_cache;
+static uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts); return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+static bool dir_cache_get(const std::string &p, eff_dacl &out)
+{
+    uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE), t = now_ms();
+    tt::ScopedLock l(dir_cache_lock);
+    if (!dir_cache) return false;
+    for (auto &e : *dir_cache) if (e.path == p) { if (e.gen != g || t - e.when > 1000) return false; out = e.d; return true; }
+    return false;
+}
+static void dir_cache_put(const std::string &p, const eff_dacl &d, uint64_t g)
+{
+    tt::ScopedLock l(dir_cache_lock);
+    if (!dir_cache) dir_cache = new std::vector<dir_cache_entry>();
+    for (auto &e : *dir_cache) if (e.path == p) { e.d = d; e.gen = g; e.when = now_ms(); return; }
+    if (dir_cache->size() >= 128) dir_cache->erase(dir_cache->begin(), dir_cache->begin() + 64);
+    dir_cache->push_back({ p, d, g, now_ms() });
+}
 static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth);
 /* a directory's DACL as its children see it */
 static eff_dacl dir_dacl(const std::string &path, int depth)
 {
+    eff_dacl d;
+    if (dir_cache_get(path, d)) return d;
+    uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE);
+    bool ovf = acl_overflow;
+    acl_overflow = false;
     stored_t st = stored_sd(-1, path.c_str());
-    sid_buf u = user_sid(), g = none_group_sid();
-    const BYTE *owner = u.b, *group = g.b;
+    sid_buf u = user_sid(), gr = none_group_sid();
+    const BYTE *owner = u.b, *group = gr.b;
     sd_view v;
     if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { if (v.part[0]) owner = v.part[0]; if (v.part[1]) group = v.part[1]; }
-    return file_dacl(path, true, st, owner, group, depth);
+    d = file_dacl(path, true, st, owner, group, depth);
+    if (!acl_overflow) dir_cache_put(path, d, g);
+    acl_overflow |= ovf;
+    return d;
 }
 static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth)
 {
@@ -1849,7 +1911,7 @@ static eff_dacl file_dacl(const std::string &path, bool container, const stored_
     if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { ctrl = v.ctrl; present = ctrl & 4; dacl = v.part[3]; }
     if (dacl_final(dacl, present, ctrl, st.dyn)) return compose_dacl(dacl, present, ctrl, st.dyn, nullptr, container, owner, group, &file_mapping);
     std::string up = parent_dir(path);
-    eff_dacl parent = up.empty() || depth > 64 ? profile_root() : dir_dacl(up, depth + 1);
+    eff_dacl parent = drive_root(path) || up.empty() || depth > 64 ? profile_root() : dir_dacl(up, depth + 1);
     return compose_dacl(dacl, present, ctrl, st.dyn, &parent, container, owner, group, &file_mapping);
 }
 /* the Unix path of an open file */
@@ -1863,8 +1925,9 @@ static std::string fd_path(int fd, const char *known)
 }
 /* a file's descriptor: what it stored over the defaults (the user owns it, the group is the user's
  * primary group), the DACL computed as described above, the parts in `what` */
-static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what)
+static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *err = nullptr, int is_dir = -1)
 {
+    acl_overflow = false;
     stored_t st = stored_sd(fd, upath);
     sid_buf owner = user_sid(), group = none_group_sid();
     sd_view v = { { owner.b, group.b, NULL, NULL }, 0x4 };
@@ -1878,9 +1941,11 @@ static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what)
     eff_dacl d;
     if (what & 4) {
         std::string path = fd_path(fd, upath);
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
         struct stat sb;
-        bool dir = fd >= 0 ? !fstat(fd, &sb) && S_ISDIR(sb.st_mode) : !stat(path.c_str(), &sb) && S_ISDIR(sb.st_mode);
+        bool dir = is_dir >= 0 ? is_dir : fd >= 0 ? !fstat(fd, &sb) && S_ISDIR(sb.st_mode) : !stat(path.c_str(), &sb) && S_ISDIR(sb.st_mode);   /* known: no second stat */
         d = file_dacl(path, dir, st, v.part[0], v.part[1], 0);
+        if (acl_overflow) { if (err) *err = 1336 /* ERROR_INVALID_ACL */; return {}; }
         v.part[3] = d.null ? NULL : d.acl.data();
         v.ctrl |= d.ctrl;
     }
@@ -1907,7 +1972,8 @@ static bool sacl_needs_privilege(const ACL_ *sacl)
 /* checks a descriptor a program sets; 0 or the error */
 static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_view &v)
 {
-    if (!sd || !view_sd(sd, (size_t)-1, v)) return ERROR_INVALID_SECURITY_DESCR;
+    bool bad_acl;
+    if (!sd || !view_sd(sd, (size_t)-1, v, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
     if ((what & 1) && !v.part[0]) return ERROR_INVALID_OWNER;
     if ((what & 2) && !v.part[1]) return ERROR_INVALID_PRIMARY_GROUP;
     if ((what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
@@ -1960,7 +2026,9 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
     if (what & 4) dyn = sp.dyn;
     std::vector<BYTE> lab;
     if (label) {
+        acl_overflow = false;
         lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
+        if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
         v.part[2] = lab.data(); v.ctrl |= 0x10;
     }
     return write_sd(fd, upath, v, dyn);
@@ -2017,7 +2085,9 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd)
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     std::vector<BYTE> lab;
     if (label) {   /* LABEL_SECURITY_INFORMATION: the label ACEs replace the object's */
+        acl_overflow = false;
         lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
+        if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
         v.part[2] = lab.data(); v.ctrl |= 0x10;
     }
     kobj_put(o, v);
@@ -2032,7 +2102,8 @@ DWORD tt_sa_check(const void *sa)
     const SD_ *sd = sa_sd(sa);
     if (!sd) return 0;
     sd_view v;
-    if (!view_sd(sd, (size_t)-1, v)) return ERROR_INVALID_SECURITY_DESCR;
+    bool bad_acl;
+    if (!view_sd(sd, (size_t)-1, v, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
     if (v.part[0] && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;
     if (sacl_needs_privilege((const ACL_ *)v.part[2]) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
     return 0;
@@ -2097,7 +2168,7 @@ void tt_object_created(tt_object *o, const void *sa)
     kobj_put(o, v);
 }
 /* a Windows path's file: the Unix path, or the error */
-static DWORD file_path(const char *path, char **u)
+static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
 {
     *u = nullptr;
     if (!path) return ERROR_INVALID_PARAMETER;
@@ -2114,6 +2185,7 @@ static DWORD file_path(const char *path, char **u)
         return e;
     }
     *u = p;
+    if (is_dir) *is_dir = S_ISDIR(st.st_mode);
     return 0;
 }
 /* ---- registry keys (registry.cpp keeps each key's stored descriptor; not written to the hive) */
@@ -2140,11 +2212,13 @@ std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
     for (size_t i = 0; i < chain.size(); i++) if (!chain[i].empty() && (((const SD_ *)chain[i].data())->Control & 4)) top = (int)i;
     if (top >= 0 && (what & 4)) {
         eff_dacl parent; parent.acl.assign(v.part[3], v.part[3] + ((const ACL_ *)v.part[3])->AclSize);
+        acl_overflow = false;
         for (int i = top; i >= 0; i--) {
             sd_view s = {}; bool h = !chain[i].empty() && view_sd((const SD_ *)chain[i].data(), chain[i].size(), s);
             const BYTE *o = h && s.part[0] ? s.part[0] : v.part[0], *g = h && s.part[1] ? s.part[1] : v.part[1];
             parent = compose_dacl(h ? s.part[3] : NULL, h && (s.ctrl & 4), h ? s.ctrl : 0, dyn[i], &parent, true, o, g, &key_mapping);
         }
+        if (acl_overflow) { *err = 1336 /* ERROR_INVALID_ACL */; return {}; }
         d = parent;
         v.part[3] = d.null ? NULL : d.acl.data();
         v.ctrl = (WORD)((v.ctrl & ~part_ctrl[3]) | 0x4 | d.ctrl);
@@ -2226,7 +2300,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     if (is_registry_type(type)) return tt_key_sd(h, what, err);
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
-    if (is_file_object(r)) return file_sd(r->u.file.fd, r->u.file.path, what);
+    if (is_file_object(r)) return file_sd(r->u.file.fd, r->u.file.path, what, err, r->u.file.is_dir);
     if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
     if (is_token(h)) { sid_buf il = token_integrity(process_token()); return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
     return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, nullptr);
@@ -2259,9 +2333,12 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
         if (e) return e;
     } else if (type == 1 /* SE_FILE_OBJECT */) {
         char *u = nullptr;
-        if (DWORD e = file_path(n, &u)) return e;
-        k = file_sd(-1, u, what & 0x1F);
+        int dir = -1;
+        if (DWORD e = file_path(n, &u, &dir)) return e;
+        DWORD e = 0;
+        k = file_sd(-1, u, what & 0x1F, &e, dir);
         free(u);
+        if (e) return e;
     } else k = kobj_sd(nullptr, object_mapping(nullptr), what & 0x1F, nullptr);
     return return_sd(k, what, o, g, d, s, sd);
 }
@@ -2348,6 +2425,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case ERROR_INVALID_HANDLE: return (NTSTATUS_S)0xC0000008;
     case ERROR_INVALID_OWNER: return (NTSTATUS_S)0xC000005A;
     case ERROR_INVALID_PRIMARY_GROUP: return (NTSTATUS_S)0xC000005B;
+    case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS_S)0xC0000077;   /* STATUS_INVALID_ACL */
     case ERROR_PRIVILEGE_NOT_HELD: return (NTSTATUS_S)0xC0000061;
     case ERROR_INVALID_SECURITY_DESCR: return (NTSTATUS_S)0xC0000079;
     case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS_S)0xC0000023;
@@ -2384,10 +2462,13 @@ static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need
 static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
     char *u;
-    if (DWORD e = file_path(path, &u)) { tt_set_last_error(e); return FALSE; }
+    int dir = -1;
+    if (DWORD e = file_path(path, &u, &dir)) { tt_set_last_error(e); return FALSE; }
     if ((what & 8) && !priv_enabled(8)) { free(u); tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
-    std::vector<BYTE> k = file_sd(-1, u, what & 0x1F);
+    DWORD e = 0;
+    std::vector<BYTE> k = file_sd(-1, u, what & 0x1F, &e, dir);
     free(u);
+    if (e) { tt_set_last_error(e); return FALSE; }
     return copy_sd(k, sd, len, need);
 }
 static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
@@ -2410,9 +2491,11 @@ static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DW
 static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DWORD flags, HANDLE token, const GENERIC_MAPPING_ *map, std::vector<BYTE> &out)
 {
     sd_view p = {}, c = {};
-    if (parent && !view_sd(parent, (size_t)-1, p)) return ERROR_INVALID_SECURITY_DESCR;
-    if (creator && !view_sd(creator, (size_t)-1, c)) return ERROR_INVALID_SECURITY_DESCR;
+    bool bad_acl;
+    if (parent && !view_sd(parent, (size_t)-1, p, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
+    if (creator && !view_sd(creator, (size_t)-1, c, &bad_acl)) return bad_acl ? 1336 : ERROR_INVALID_SECURITY_DESCR;
     if (!map) return ERROR_INVALID_PARAMETER;
+    acl_overflow = false;
     TokRef t(token ? token : (HANDLE)(LONG_PTR)-6, 0x8);
     if (!t && (!c.part[0] || !c.part[1])) return t.err ? t.err : ERROR_NO_TOKEN;
     sid_buf to, tg;
@@ -2452,6 +2535,7 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
         inherit_aces((const ACL_ *)ps.acl.data(), container, v.part[0], v.part[1], map, aces, n);
         sacl = make_acl(aces, n); v.part[2] = sacl.data(); v.ctrl |= 0x10 | ((flags & SEF_SACL_AUTO_INHERIT) ? 0x800 : 0);
     }
+    if (acl_overflow) return 1336;   /* ERROR_INVALID_ACL: what the child inherits does not fit an ACL */
     out = build_sd(v, 0xF);
     return 0;
 }
