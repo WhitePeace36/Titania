@@ -320,6 +320,41 @@ static void test_terminate_starting_thread(void)
     CloseHandle(next); CloseHandle(tls_in_attach);
 }
 
+/* Bug: a thread terminated while it was inside CreateThread stayed parked in the locks a thread start takes
+ * (the list of ended threads, the heap, libc's thread creation): every later CreateThread hung. */
+static HANDLE kc_handles[4096];
+static volatile LONG kc_n;
+static DWORD WINAPI kc_nop(void *p) { (void)p; return 0; }
+static DWORD WINAPI kc_creator(void *p)
+{
+    (void)p;
+    for (;;) {   /* CreateThread and waits only: nothing else here takes a lock of the runtime's */
+        HANDLE h = CreateThread(NULL, 0, kc_nop, NULL, 0, NULL);
+        if (!h) continue;
+        LONG i = InterlockedIncrement(&kc_n) - 1;
+        if (i < 4096) kc_handles[i] = h;
+        WaitForSingleObject(h, INFINITE);
+    }
+}
+static void test_terminate_thread_creator(void)
+{
+    for (int round = 0; round < 150; round++) {
+        kc_n = 0;
+        HANDLE cr = CreateThread(NULL, 0, kc_creator, NULL, 0, NULL);
+        Sleep(1 + round % 3);
+        CHECK(TerminateThread(cr, 0));
+        CloseHandle(cr);
+        HANDLE next = CreateThread(NULL, 0, kc_nop, NULL, 0, NULL);
+        if (!next || WaitForSingleObject(next, 10000) != WAIT_OBJECT_0) {
+            printf("FAIL line %d: round %d: no thread starts after a thread was terminated inside CreateThread\nPROCESS FAIL\n", __LINE__, round); fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        CloseHandle(next);
+        LONG n = kc_n < 4096 ? kc_n : 4096;
+        for (LONG i = 0; i < n; i++) if (kc_handles[i]) { CloseHandle(kc_handles[i]); kc_handles[i] = NULL; }
+    }
+}
+
 /* Thread memory. Bug: a thread's TEB, signal stack and TLS arrays (~90 KB) were never freed, and the
  * allocations were unchecked: a 32-bit process crashed once ~50000 threads had come and gone. Bug: a
  * CreateThread that failed (no stack) leaked the TEB and the thread object. */
@@ -928,6 +963,7 @@ int wmain(int argc, wchar_t **argv)
 
     test_nt_threads();
     test_terminate_starting_thread();
+    test_terminate_thread_creator();
     test_thread_memory();
     test_jobs();
 

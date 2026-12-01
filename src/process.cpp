@@ -610,18 +610,24 @@ static void thread_list_remove(tt_thread *t)
 #define ALTSTACK_SIZE 0x10000
 #define THREAD_BLOCK (ALTSTACK_SIZE + TEB_SIZE)
 #define SIG_SUSPEND (SIGRTMIN + 4)
+static pthread_mutex_t suspend_lock = PTHREAD_MUTEX_INITIALIZER;   /* SuspendThread/ResumeThread/TerminateThread */
 /* dead_lock: the threads that ended but whose host thread may still run, and a few mappings kept for the
  * next threads (a program that starts and ends threads all the time pays no mmap/munmap and page faults) */
 static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
+/* dead_lock is a no-suspend region, like every lock a later thread start needs: a thread stopped for good
+ * while holding it (TerminateThread, ExitProcess) would block every CreateThread and every ending thread.
+ * Bug: it was a plain mutex, taken on every CreateThread. */
+static inline void dead_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&dead_lock); }
+static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); tt_nosuspend_leave(); }
 static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
 static uint8_t *thread_block_alloc(void)
 {
     uint8_t *blk = NULL;
-    pthread_mutex_lock(&dead_lock);
+    dead_lock_enter();
     if (block_pool_n) blk = block_pool[--block_pool_n];
-    pthread_mutex_unlock(&dead_lock);
+    dead_lock_leave();
     if (blk) { memset(blk + ALTSTACK_SIZE, 0, TEB_SIZE); return blk; }
     blk = (uint8_t *)mmap(NULL, THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return blk == MAP_FAILED ? NULL : blk;
@@ -644,15 +650,16 @@ static tt_thread *thread_alloc(void)
     t->exit_code = STILL_ACTIVE;
     return t;
 }
-/* the memory of a thread that never started, or whose host thread is gone. locked: dead_lock is held */
-static void thread_free_memory(tt_thread *t, bool locked)
+/* the memory of a thread that never started, or whose host thread is gone (dead_lock not held: the heap
+ * calls stay outside it) */
+static void thread_free_memory(tt_thread *t)
 {
     uint8_t *blk = t->teb - ALTSTACK_SIZE;
     free(*(void **)(t->teb + TEB_TlsExpansionSlots));
     if (t->tls_blocks) { for (int i = 0; i < 64; i++) free(t->tls_blocks[i]); free(t->tls_blocks); t->tls_blocks = NULL; }
-    if (!locked) pthread_mutex_lock(&dead_lock);
+    dead_lock_enter();
     if (block_pool_n < (int)(sizeof block_pool / sizeof block_pool[0])) { block_pool[block_pool_n++] = blk; blk = NULL; }
-    if (!locked) pthread_mutex_unlock(&dead_lock);
+    dead_lock_leave();
     if (blk) syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK);
 }
 /* An ended CreateThread thread (ended: the caller, about to return from its start routine) is listed until
@@ -663,15 +670,19 @@ static void thread_free_memory(tt_thread *t, bool locked)
  * thread's stack either). */
 static void reap_threads(tt_thread *ended)
 {
-    pthread_mutex_lock(&dead_lock);
+    tt_thread *gone = NULL;
+    tt_nosuspend_enter();   /* also across the frees: the heap's lock is one a thread start needs, too */
+    dead_lock_enter();
     if (ended) { ended->reap_next = dead_threads; dead_threads = ended; }
     for (tt_thread **pp = &dead_threads; *pp; ) {
         tt_thread *l = *pp;
         if (l == ended || pthread_tryjoin_np(l->pthread, NULL) != 0) { pp = &l->reap_next; continue; }
         *pp = l->reap_next;
-        thread_free_memory(l, true);
+        l->reap_next = gone; gone = l;
     }
-    pthread_mutex_unlock(&dead_lock);
+    dead_lock_leave();
+    while (gone) { tt_thread *l = gone; gone = l->reap_next; thread_free_memory(l); }
+    tt_nosuspend_leave();
 }
 
 /* bind the calling host thread to t: GS, ids, stack bounds */
@@ -807,9 +818,15 @@ extern tt_object *tt_thread_object_new(tt_thread *t);
 static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid)
 {
     (void)sa;
+    /* The host side of a thread start (memory, object, handle; then the host thread) runs in no-suspend
+     * regions: a thread that TerminateThread or ExitProcess stops for good must not be parked inside the heap,
+     * the handle table or libc's thread-creation locks, which the next thread start needs. Bug: a thread
+     * terminated while it was creating a thread hung every later CreateThread (seen parked in pthread_create).
+     * Not across the thread list lock: ExitProcess holds that while it waits for the threads to stop. */
+    tt_nosuspend_enter();
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
-    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!t) { tt_nosuspend_leave(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     t->start = start; t->arg = arg;
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
@@ -820,9 +837,11 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
     if (!h) {   /* the handle table is full */
         tt_object_release(o); tt_object_release(o);   /* the creator's and the thread's own reference */
-        thread_free_memory(t, false); free(t);
+        thread_free_memory(t); free(t);
+        tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
+    tt_nosuspend_leave();
     tt_thread_list_add(t);
     /* threads of the program count, Titania's own service threads (start in host code) do not, like
      * Windows' system worker threads */
@@ -835,14 +854,16 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     /* Host code (Vulkan drivers, shader compilers) runs on these stacks too: be generous. */
     size_t ss = stack > (8u << 20) ? stack : (8u << 20);
     pthread_attr_setstacksize(&a, ss);
+    tt_nosuspend_enter();
     int r = pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */
+    tt_nosuspend_leave();
     pthread_attr_destroy(&a);
     if (r) {   /* no memory for the stack, or the system's thread limit. Bug: the TEB and the thread object leaked here */
         if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
         thread_list_remove(t);
         tt_handle_close(h);
         tt_object_release(o);   /* the reference the thread would have held */
-        thread_free_memory(t, false); free(t);
+        thread_free_memory(t); free(t);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
@@ -853,7 +874,6 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
  * count drops to zero. Suspension is synchronous: SuspendThread returns once the thread stopped. */
-static pthread_mutex_t suspend_lock = PTHREAD_MUTEX_INITIALIZER;
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
 static long futex_op(void *a, int op, int v, const struct timespec *t) { return syscall(SYS_futex, a, op, v, t, NULL, 0); }
