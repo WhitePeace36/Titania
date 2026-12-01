@@ -2352,6 +2352,13 @@ static void test_msgbox_check(void)
         CHECK(pW(NULL, L"auto", L"TT mbc auto", MB_YESNO, IDNO, L"TitaniaMbcAuto") == IDYES);
         CHECK(pW(NULL, L"auto", NULL, MB_OKCANCEL, IDCANCEL, L"TitaniaMbcAuto") == IDOK);
         CHECK(pA(NULL, "auto", "TT mbc auto", MB_OK, 55, "TitaniaMbcAuto") == IDOK);
+        /* one policy, one answer: SHMessageBoxCheck answers as MessageBox does (topic 80: retry/cancel boxes
+         * answer IDCANCEL so a retry loop ends, cancel/try/continue IDCONTINUE) */
+        CHECK(pW(NULL, L"auto", L"TT mbc auto", MB_RETRYCANCEL, 57, L"TitaniaMbcAuto") == IDCANCEL);
+        CHECK(MessageBoxW(NULL, L"auto", L"TT mbc auto", MB_RETRYCANCEL) == IDCANCEL);
+        CHECK(pW(NULL, L"auto", L"TT mbc auto", MB_CANCELTRYCONTINUE, 58, L"TitaniaMbcAuto") == IDCONTINUE);
+        CHECK(MessageBoxW(NULL, L"auto", L"TT mbc auto", MB_CANCELTRYCONTINUE) == IDCONTINUE);
+        CHECK(pW(NULL, L"auto", L"TT mbc auto", MB_ABORTRETRYIGNORE, 59, L"TitaniaMbcAuto") == IDIGNORE);
         CHECK(!mbc_stored("TitaniaMbcAuto", v, sizeof v));
         /* MAKEINTRESOURCE text and caption are string resources, not pointers (review F11: it faulted) */
         CHECK(pW(NULL, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(2), MB_OK, 56, L"TitaniaMbcAuto") == IDOK);

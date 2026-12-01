@@ -77,6 +77,7 @@ struct box {
     std::u16string text, caption;
     button b[5]; int nb;
     DWORD timeout;
+    std::vector<HWND> disabled;   /* MB_TASKMODAL: the thread's windows disabled while the box is up */
     bool has_cancel() const { for (int i = 0; i < nb; i++) if (b[i].id == IDCANCEL_) return true; return false; }
 };
 
@@ -187,10 +188,24 @@ void layout(HWND dlg, box *m)
     SetWindowPos_(dlg, nullptr, mi.work.left + (workw - ww) / 2, mi.work.top + (workh - wh) / 2, ww, wh, 0x14);
 }
 
+/* MB_TASKMODAL: the windows come back before the box goes, as on Windows, so activation can return to them
+ * (review F6: they were enabled only after the box had been destroyed) */
+void reenable(box *m)
+{
+    if (!m || m->disabled.empty()) return;
+    UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
+    std::vector<HWND> d; d.swap(m->disabled);
+    for (HWND w : d) EnableWindow_(w, TRUE);
+}
+void end_box(HWND h, box *m, INT_PTR r)
+{
+    UI("user32", EndDialog, BOOL (WINAPI *)(HWND, INT_PTR));
+    reenable(m);
+    EndDialog_(h, r);
+}
 INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
-    UI("user32", EndDialog, BOOL (WINAPI *)(HWND, INT_PTR));
     switch (msg) {
     case WM_INITDIALOG_: {
         box *m = (box *)lp;
@@ -239,21 +254,24 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             return TRUE;
         }
         if (id == IDCANCEL_ && !m->has_cancel()) {   /* Escape or the close box */
-            if ((m->p->dwStyle & MB_TYPEMASK_) == 0) EndDialog_(h, IDOK_);
+            if ((m->p->dwStyle & MB_TYPEMASK_) == 0) end_box(h, m, IDOK_);
             return TRUE;
         }
-        for (int i = 0; i < m->nb; i++) if (m->b[i].id == id) { EndDialog_(h, id); return TRUE; }
+        for (int i = 0; i < m->nb; i++) if (m->b[i].id == id) { end_box(h, m, id); return TRUE; }
         return FALSE;
     }
     case WM_CLOSE_:   /* the close box: as Escape */
         send(h, WM_COMMAND_, IDCANCEL_, 0);
         return TRUE;
     case WM_TIMER_:
-        if (wp == 0x7777) { EndDialog_(h, IDTIMEOUT_); return TRUE; }
+        if (wp == 0x7777) { end_box(h, box_of(h), IDTIMEOUT_); return TRUE; }
         return FALSE;
     case WM_COPY_:
         copy_text(h);
         return TRUE;
+    case 0x0002 /* WM_DESTROY */:   /* destroyed some other way (WM_QUIT, the owner going) */
+        reenable(box_of(h));
+        return FALSE;
     }
     return FALSE;
 }
@@ -271,10 +289,11 @@ void put_item(std::vector<WORD> &t, DWORD style, WORD id, WORD cls, const char16
     t.push_back(0);
 }
 
+/* every enabled window of the thread, hidden ones too, as Windows disables them (review F6) */
 BOOL WINAPI collect_enabled(HWND h, LPARAM l)
 {
     tt_window *w = tt_window_get(h);
-    if (w && w->enabled && w->visible) ((std::vector<HWND> *)l)->push_back(h);
+    if (w && w->enabled) ((std::vector<HWND> *)l)->push_back(h);
     return TRUE;
 }
 int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
@@ -320,20 +339,16 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
     for (int i = 0; i < m.nb; i++) put_item(t, 0x10000 /* WS_TABSTOP */ | (i == 0 ? 0x20000u /* WS_GROUP */ : 0u), (WORD)m.b[i].id, 0x80, m.b[i].text);
 
     /* MB_TASKMODAL without an owner: every enabled top-level window of the thread is disabled meanwhile */
-    std::vector<HWND> disabled;
     if ((type & MB_MODEMASK_) == MB_TASKMODAL_ && !p->hwndOwner) {
         UI("user32", EnumThreadWindows, BOOL (WINAPI *)(DWORD, BOOL (WINAPI *)(HWND, LPARAM), LPARAM));
         UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
-        EnumThreadWindows_(GetCurrentThreadId_(), collect_enabled, (LPARAM)&disabled);
+        EnumThreadWindows_(GetCurrentThreadId_(), collect_enabled, (LPARAM)&m.disabled);
         UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
-        for (HWND h : disabled) EnableWindow_(h, FALSE);
+        for (HWND h : m.disabled) EnableWindow_(h, FALSE);
     }
     UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
     INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.data(), p->hwndOwner, (void *)box_proc, (LPARAM)&m);
-    if (!disabled.empty()) {
-        UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
-        for (HWND h : disabled) EnableWindow_(h, TRUE);
-    }
+    reenable(&m);   /* the box never came up (a CBT hook refused it) */
     return r < 0 ? 0 : (int)r;   /* not created (a CBT hook refused it): 0 */
 }
 

@@ -124,6 +124,17 @@ static struct {
     int has[12];               /* IDOK..IDCONTINUE present */
     WCHAR clip[512];
 } mb;
+static HWND mb_hidden; static BOOL mb_hidden_disabled;
+static int td_seen, td_enabled;   /* the task-modal box's destruction: the thread's windows were enabled again */
+static LRESULT CALLBACK cbt_box_destroy(int c, WPARAM w, LPARAM l)
+{
+    WCHAR cls[16], cap[32];
+    if (c == HCBT_DESTROYWND && GetClassNameW((HWND)w, cls, 16) && !wcscmp(cls, L"#32770") && GetWindowTextW((HWND)w, cap, 32) && !wcscmp(cap, L"MB task3")) {
+        td_seen++;
+        td_enabled = IsWindowEnabled(mb_hidden) && IsWindowEnabled(mb.owner);
+    }
+    return CallNextHookEx(NULL, c, w, l);
+}
 static int help_seen;
 static LRESULT CALLBACK help_owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -139,6 +150,7 @@ static void CALLBACK mb_timer(HWND h, UINT msg, UINT_PTR id, DWORD t)
     mb.focus = GetFocus();
     mb.focus_id = mb.focus && GetParent(mb.focus) == d ? GetDlgCtrlID(mb.focus) : -1;
     mb.owner_disabled = mb.owner && !IsWindowEnabled(mb.owner);
+    mb_hidden_disabled = mb_hidden && !IsWindowEnabled(mb_hidden);
     mb.exstyle = GetWindowLongW(d, GWL_EXSTYLE); mb.style = GetWindowLongW(d, GWL_STYLE);
     GetClassNameW(d, mb.cls, 32);
     mb.text[0] = 0; GetWindowTextW(GetDlgItem(d, 0xFFFF), mb.text, 256);
@@ -239,6 +251,20 @@ static void test_msgbox(void)
     memset(&mb, 0, sizeof mb); mb.caption = L"MB task2"; mb.button = IDOK; mb.owner = owner;
     SetTimer(NULL, 0, 20, mb_timer);
     CHECK(MessageBoxW(NULL, L"t", L"MB task2", MB_OK | MB_TASKMODAL) == IDOK && mb.owner_disabled && IsWindowEnabled(owner));
+    /* review F6: every enabled window of the thread is disabled, hidden ones too, and they are enabled again
+     * before the box is destroyed (Windows: activation returns to them), not after */
+    {
+        mb_hidden = CreateWindowExW(0, L"MbOwner", L"mb hidden", WS_POPUP, 0, 0, 50, 50, NULL, NULL, inst, NULL);
+        HHOOK hk = SetWindowsHookExW(WH_CBT, cbt_box_destroy, NULL, GetCurrentThreadId());
+        td_seen = td_enabled = 0;
+        memset(&mb, 0, sizeof mb); mb.caption = L"MB task3"; mb.button = IDOK; mb.owner = owner;
+        SetTimer(NULL, 0, 20, mb_timer);
+        CHECK(MessageBoxW(NULL, L"t", L"MB task3", MB_OK | MB_TASKMODAL) == IDOK && mb.owner_disabled && mb_hidden_disabled);
+        CHECK(td_seen == 1 && td_enabled);
+        CHECK(IsWindowEnabled(owner) && IsWindowEnabled(mb_hidden));
+        UnhookWindowsHookEx(hk);
+        DestroyWindow(mb_hidden); mb_hidden = NULL;
+    }
     /* MB_HELP: a Help button that sends WM_HELP to the owner and does not close the box */
     help_seen = 0;
     CHECK(mb_run(L"t", L"MB help", MB_OK | MB_HELP, owner, 3, IDOK) == IDOK && mb.has[IDHELP] && help_seen == 1);
