@@ -6,6 +6,7 @@
  * RFC 7748 (X25519); 3DES/DESX/KBKDF/SSKDF/TLS-PRF/HMAC-MD4 from the openssl CLI, HMAC-MD2 from a
  * Python MD2. Error codes are the ones Windows returns (Wine's bcrypt tests record them). */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <bcrypt.h>
@@ -919,8 +920,176 @@ static void test_properties(void)
     CHECK(!BCryptGenRandom(BCRYPT_RNG_ALG_HANDLE, buf, 16, BCRYPT_RNG_USE_ENTROPY_IN_BUFFER));
 }
 
+/* ---- regressions from the review of the CNG rewrite */
+/* an empty AEAD message with real input/output pointers makes and checks the tag */
+static void empty_aead(BCRYPT_ALG_HANDLE alg, const char *hexkey, ULONG cn, ULONG ct)
+{
+    BCRYPT_KEY_HANDLE key = sym_key(alg, hexkey);
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO ai;
+    BYTE nonce[16] = { 1, 2, 3 }, aad[4] = { 1, 2, 3, 4 }, ref[16], tag[16], dummy[16], out[16]; ULONG n = 77;
+    auth_init(&ai, nonce, cn, aad, 4, ref, ct);
+    CHECK(!BCryptEncrypt(key, NULL, 0, &ai, NULL, 0, NULL, 0, &n, 0) && n == 0);   /* GMAC-style: no input */
+    /* bug: any non-NULL input with cbInput 0 returned STATUS_SUCCESS without a tag */
+    auth_init(&ai, nonce, cn, aad, 4, tag, ct);
+    memset(tag, 0xee, 16);
+    CHECK(!BCryptEncrypt(key, dummy, 0, &ai, NULL, 0, out, sizeof out, &n, 0) && n == 0 && !memcmp(tag, ref, ct));
+    memset(tag, 0xee, 16);   /* input but no output: a size query, the tag stays */
+    CHECK(!BCryptEncrypt(key, dummy, 0, &ai, NULL, 0, NULL, 0, &n, 0) && n == 0 && tag[0] == 0xee && tag[ct - 1] == 0xee);
+    memcpy(tag, ref, ct);
+    CHECK(!BCryptDecrypt(key, dummy, 0, &ai, NULL, 0, out, sizeof out, &n, 0) && n == 0);
+    tag[0] ^= 1;   /* bug: a forged tag was accepted */
+    CHECK(BCryptDecrypt(key, dummy, 0, &ai, NULL, 0, out, sizeof out, &n, 0) == STATUS_AUTH_TAG_MISMATCH);
+    CHECK(BCryptDecrypt(key, NULL, 0, &ai, NULL, 0, NULL, 0, &n, 0) == STATUS_AUTH_TAG_MISMATCH);
+    BCryptDestroyKey(key);
+}
+static void test_review_aead(void)
+{
+    empty_aead(BCRYPT_AES_GCM_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f", 12, 16);
+    empty_aead(BCRYPT_AES_CCM_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f", 13, 8);
+    empty_aead(BCRYPT_CHACHA20_POLY1305_ALG_HANDLE, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", 12, 16);
+
+    /* two chained GCM messages on one key at once, plus a one-call message in between
+     * (bug: the chain state lived in the key; the second message silently took over the first) */
+    BCRYPT_KEY_HANDLE key = sym_key(BCRYPT_AES_GCM_ALG_HANDLE, "0102030405060708090a0b0c0d0e0f10"), dup = NULL;
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO a1, a2, r, x;
+    BYTE n1[12] = { 1 }, n2[12] = { 2 }, t1[16], t2[16], m1[16] = { 0 }, m2[16] = { 0 }, pt[32], c1[32], c2[32], ref1[32], ref2[32], rt1[16], rt2[16], xt[16], xc[32];
+    ULONG n;
+    memset(pt, 0x55, 32);
+    auth_init(&r, n1, 12, NULL, 0, rt1, 16); CHECK(!BCryptEncrypt(key, pt, 32, &r, NULL, 0, ref1, 32, &n, 0));
+    auth_init(&r, n2, 12, NULL, 0, rt2, 16); CHECK(!BCryptEncrypt(key, pt, 32, &r, NULL, 0, ref2, 32, &n, 0));
+    auth_init(&a1, n1, 12, NULL, 0, t1, 16); a1.pbMacContext = m1; a1.cbMacContext = 16; a1.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    auth_init(&a2, n2, 12, NULL, 0, t2, 16); a2.pbMacContext = m2; a2.cbMacContext = 16; a2.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0));
+    CHECK(!BCryptEncrypt(key, pt, 16, &a2, NULL, 0, c2, 16, &n, 0));
+    auth_init(&x, n2, 12, NULL, 0, xt, 16); CHECK(!BCryptEncrypt(key, pt, 32, &x, NULL, 0, xc, 32, &n, 0) && !memcmp(xc, ref2, 32));
+    a1.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(key, pt + 16, 16, &a1, NULL, 0, c1 + 16, 16, &n, 0) && !memcmp(c1, ref1, 32) && !memcmp(t1, rt1, 16));
+    /* a duplicate key continues the messages in progress */
+    CHECK(!BCryptDuplicateKey(key, &dup, NULL, 0, 0) && dup);
+    a2.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(dup, pt + 16, 16, &a2, NULL, 0, c2 + 16, 16, &n, 0) && !memcmp(c2, ref2, 32) && !memcmp(t2, rt2, 16));
+    /* the original's copy of message 2 is still there and finishes the same way */
+    memset(t2, 0, 16); a2.dwFlags |= AUTH_IN_PROGRESS;
+    CHECK(!BCryptEncrypt(key, pt + 16, 16, &a2, NULL, 0, c2 + 16, 16, &n, 0) && !memcmp(t2, rt2, 16));
+    /* a finished message cannot be continued; an unknown MAC context and the wrong direction fail */
+    a1.dwFlags |= AUTH_IN_PROGRESS;
+    CHECK(BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+    auth_init(&a1, n1, 12, NULL, 0, t1, 16); a1.pbMacContext = m1; a1.cbMacContext = 16; a1.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) && (a1.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(BCryptDecrypt(key, c1, 16, &a1, NULL, 0, xc, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+    BYTE junk[16]; memset(junk, 0x5a, 16); a1.pbMacContext = junk;
+    CHECK(BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(dup);
+    /* the cached GCM context: another nonce length and a failed decryption do not leak into the next call */
+    auth_init(&r, n1, 12, NULL, 0, rt1, 16); memcpy(rt1, t1, 16); rt1[0] ^= 1;
+    CHECK(BCryptDecrypt(key, ref1, 32, &r, NULL, 0, xc, 32, &n, 0) == STATUS_AUTH_TAG_MISMATCH);
+    BYTE n16[16] = { 9, 8, 7 };
+    auth_init(&r, n16, 16, NULL, 0, rt1, 16); CHECK(!BCryptEncrypt(key, pt, 32, &r, NULL, 0, c1, 32, &n, 0));
+    BCRYPT_KEY_HANDLE fresh = sym_key(BCRYPT_AES_GCM_ALG_HANDLE, "0102030405060708090a0b0c0d0e0f10");
+    auth_init(&r, n16, 16, NULL, 0, xt, 16); CHECK(!BCryptEncrypt(fresh, pt, 32, &r, NULL, 0, xc, 32, &n, 0) && !memcmp(xc, c1, 32) && !memcmp(xt, rt1, 16));
+    auth_init(&r, n1, 12, NULL, 0, xt, 16); CHECK(!BCryptEncrypt(key, pt, 32, &r, NULL, 0, xc, 32, &n, 0) && !memcmp(xc, ref1, 32));
+    BCryptDestroyKey(fresh);
+    BCryptDestroyKey(key);
+
+    /* CCM chained calls that end inside a block (bug: each call burned a whole counter block) */
+    BYTE nonce[16], aad[16], tag[16], cpt[64], ct[64], mac[16]; ULONG cn, ca, cp;
+    key = sym_key(BCRYPT_AES_CCM_ALG_HANDLE, "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf");
+    cn = unhex("00000003020100a0a1a2a3a4a5", nonce); ca = unhex("0001020304050607", aad);
+    cp = unhex("08090a0b0c0d0e0f101112131415161718191a1b1c1d1e", cpt);
+    auth_init(&r, nonce, cn, aad, ca, tag, 8); r.pbMacContext = mac; r.cbMacContext = 16; r.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(key, cpt, 5, &r, NULL, 0, ct, 5, &n, 0));
+    CHECK(!BCryptEncrypt(key, cpt + 5, 13, &r, NULL, 0, ct + 5, 13, &n, 0));
+    r.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(key, cpt + 18, cp - 18, &r, NULL, 0, ct + 18, cp - 18, &n, 0));
+    CHECK(hexeq(ct, cp, "588c979a61c663d2f066d0c2c0f989806d5f6b61dac384") && hexeq(tag, 8, "17e8d12cfdf926e0"));
+    /* the length field of a 13-byte nonce holds 65535 bytes at most (bug: longer messages wrapped) */
+    BYTE *big = calloc(1, 65536), *bigo = malloc(65536);
+    auth_init(&r, nonce, 13, NULL, 0, tag, 8);
+    CHECK(!BCryptEncrypt(key, big, 65535, &r, NULL, 0, bigo, 65536, &n, 0));
+    CHECK(BCryptEncrypt(key, big, 65536, &r, NULL, 0, bigo, 65536, &n, 0) == STATUS_INVALID_PARAMETER);
+    auth_init(&r, nonce, 12, NULL, 0, tag, 8);   /* 3 bytes of length: fine */
+    CHECK(!BCryptEncrypt(key, big, 65536, &r, NULL, 0, bigo, 65536, &n, 0));
+    auth_init(&r, nonce, 13, NULL, 0, tag, 8); r.pbMacContext = mac; r.cbMacContext = 16; r.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    CHECK(!BCryptEncrypt(key, big, 65520, &r, NULL, 0, bigo, 65520, &n, 0));
+    CHECK(BCryptEncrypt(key, big, 32, &r, NULL, 0, bigo, 32, &n, 0) == STATUS_INVALID_PARAMETER && !(r.dwFlags & AUTH_IN_PROGRESS));
+    free(big); free(bigo);
+    BCryptDestroyKey(key);
+}
+static void test_review_padding(void)
+{
+    BCRYPT_KEY_HANDLE key = sym_key(BCRYPT_AES_CBC_ALG_HANDLE, "09090900000000000000000000000000");
+    BYTE iv0[16] = { 7, 7, 7, 7 }, iv[16], pt[40], ct[48], out[48], bad[48]; ULONG n = 0, m = 0;
+    for (int i = 0; i < 40; i++) pt[i] = (BYTE)i;
+    memcpy(iv, iv0, 16);
+    CHECK(!BCryptEncrypt(key, pt, 40, NULL, iv, 16, ct, 48, &n, BCRYPT_BLOCK_PADDING) && n == 48);
+    /* bug: a too-small buffer (>= ciphertext - one block) decrypted everything and advanced the IV, so
+     * the retry with the same IV buffer gave a wrong first block */
+    memcpy(iv, iv0, 16);
+    CHECK(BCryptDecrypt(key, ct, 48, NULL, iv, 16, out, 36, &m, BCRYPT_BLOCK_PADDING) == STATUS_BUFFER_TOO_SMALL && m == 40 && !memcmp(iv, iv0, 16));
+    CHECK(!BCryptDecrypt(key, ct, 48, NULL, iv, 16, out, 48, &m, BCRYPT_BLOCK_PADDING) && m == 40 && !memcmp(out, pt, 40) && !memcmp(iv, ct + 32, 16));
+    /* the same without an IV argument: the key's vector stays */
+    CHECK(!BCryptSetProperty(key, BCRYPT_INITIALIZATION_VECTOR, iv0, 16, 0));
+    CHECK(BCryptDecrypt(key, ct, 48, NULL, NULL, 0, out, 36, &m, BCRYPT_BLOCK_PADDING) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(!BCryptDecrypt(key, ct, 48, NULL, NULL, 0, out, 48, &m, BCRYPT_BLOCK_PADDING) && m == 40 && !memcmp(out, pt, 40));
+    /* bad padding: STATUS_DATA_ERROR, the IV unchanged */
+    memcpy(bad, ct, 48); bad[47] ^= 0x80;
+    memcpy(iv, iv0, 16);
+    CHECK(BCryptDecrypt(key, bad, 48, NULL, iv, 16, out, 48, &m, BCRYPT_BLOCK_PADDING) == (NTSTATUS)0xC000003E && !memcmp(iv, iv0, 16));
+    /* in place, one block */
+    memcpy(iv, iv0, 16); memcpy(out, ct, 48);
+    CHECK(!BCryptEncrypt(key, pt, 5, NULL, iv, 16, out, 16, &n, BCRYPT_BLOCK_PADDING) && n == 16);
+    memcpy(iv, iv0, 16);
+    CHECK(!BCryptDecrypt(key, out, 16, NULL, iv, 16, out, 16, &m, BCRYPT_BLOCK_PADDING) && m == 5 && !memcmp(out, pt, 5));
+    /* the padded size does not fit a ULONG (bug: it wrapped to 0 and ~4 GiB were written) */
+    BYTE small[16] = { 0 };
+    memcpy(iv, iv0, 16);
+    CHECK(BCryptEncrypt(key, small, 0xFFFFFFF8, NULL, iv, 16, NULL, 0, &n, BCRYPT_BLOCK_PADDING) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptEncrypt(key, small, 0xFFFFFFF8, NULL, iv, 16, out, 16, &n, BCRYPT_BLOCK_PADDING) == STATUS_INVALID_PARAMETER && !memcmp(iv, iv0, 16));
+    BCryptDestroyKey(key);
+}
+static void test_review_asym(void)
+{
+    /* truncated CAPI DSS blobs (bug: a NULL P/G was dereferenced and the process died) */
+    BCRYPT_ALG_HANDLE dsa; BCRYPT_KEY_HANDLE k = NULL;
+    BYTE blob[16 + 128]; DWORD algid = 0x2200, magic = 0x31535344, bits = 1024;
+    CHECK(!BCryptOpenAlgorithmProvider(&dsa, BCRYPT_DSA_ALGORITHM, NULL, 0));
+    memset(blob, 0x11, sizeof blob);
+    blob[0] = 6; blob[1] = 2; blob[2] = blob[3] = 0;
+    memcpy(blob + 4, &algid, 4); memcpy(blob + 8, &magic, 4); memcpy(blob + 12, &bits, 4);
+    CHECK(BCryptImportKeyPair(dsa, NULL, L"CAPIDSAPUBLICBLOB", &k, blob, 60, 0) == STATUS_INVALID_PARAMETER && !k);
+    CHECK(BCryptImportKeyPair(dsa, NULL, L"V2CAPIDSAPUBLICBLOB", &k, blob, 60, 0) == STATUS_INVALID_PARAMETER && !k);
+    blob[0] = 7; magic = 0x32535344; bits = 576; memcpy(blob + 8, &magic, 4); memcpy(blob + 12, &bits, 4);
+    CHECK(BCryptImportKeyPair(dsa, NULL, L"CAPIDSAPRIVATEBLOB", &k, blob, 16 + 64, 0) == STATUS_INVALID_PARAMETER && !k);
+    /* BCRYPT_KEY_LENGTH on an unfinished DSA/DH key takes the sizes BCryptGenerateKeyPair takes (bug: any value) */
+    DWORD v;
+    CHECK(!BCryptGenerateKeyPair(dsa, &k, 512, 0));
+    v = 7; CHECK(BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0) == STATUS_INVALID_PARAMETER);
+    v = 1536; CHECK(BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0) == STATUS_INVALID_PARAMETER);
+    v = 0x80000000; CHECK(BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0) == STATUS_INVALID_PARAMETER);
+    v = 1024; CHECK(!BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0));
+    CHECK(!BCryptGetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, &bits, 0) && v == 1024);
+    BCryptDestroyKey(k);
+    BCryptCloseAlgorithmProvider(dsa, 0);
+    CHECK(!BCryptGenerateKeyPair(BCRYPT_DH_ALG_HANDLE, &k, 512, 0));
+    v = 0; CHECK(BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0) == STATUS_INVALID_PARAMETER);
+    v = 4160; CHECK(BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0) == STATUS_INVALID_PARAMETER);
+    v = 520; CHECK(BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0) == STATUS_INVALID_PARAMETER);
+    v = 768; CHECK(!BCryptSetProperty(k, BCRYPT_KEY_LENGTH, (UCHAR *)&v, 4, 0));
+    BCryptDestroyKey(k);
+    /* KDF_HASH_ALGORITHM is read within cbBuffer (bug: up to a NUL past it) */
+    ULONGLONG iter = 1; BYTE out[20]; ULONG n;
+    CHECK(!BCryptGenerateSymmetricKey(BCRYPT_PBKDF2_ALG_HANDLE, &k, NULL, 0, (UCHAR *)"password", 8, 0));
+    BCryptBuffer pb[3] = { kbuf(KDF_HASH_ALGORITHM, L"SHA1XYZ", 8), kbuf(KDF_SALT, "salt", 4), kbuf(KDF_ITERATION_COUNT, &iter, 8) };
+    BCryptBufferDesc pd = { BCRYPTBUFFER_VERSION, 3, pb };
+    CHECK(!BCryptKeyDerivation(k, &pd, out, 20, &n, 0) && n == 20 && hexeq(out, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"));
+    pb[0] = kbuf(KDF_HASH_ALGORITHM, L"SHA1", 0);   /* an empty name (not verified on Windows) */
+    CHECK(BCryptKeyDerivation(k, &pd, out, 20, &n, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(k);
+}
+
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* a crash keeps the lines before it */
     test_lifetime();
     test_des_family();
     test_rc2_rc4();
@@ -934,6 +1103,9 @@ int main(void)
     test_rsa();
     test_kdf();
     test_properties();
+    test_review_aead();
+    test_review_padding();
+    test_review_asym();
     printf(fails ? "BCRYPT FAILED (%d)\n" : "BCRYPT OK\n", fails);
     return fails != 0;
 }

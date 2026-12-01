@@ -335,8 +335,8 @@ NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
         if (b.BufferType < 21) k->seen[b.BufferType] = true;
         switch (b.BufferType) {
         case KDF_HASH_ALGORITHM:
-            if (!p) return ST_INVALID_PARAMETER;
-            k->hash = hash_from_wname((const WCHAR *)p); k->hash_set = true;
+            if (!p || b.cbBuffer < 2) return ST_INVALID_PARAMETER;
+            k->hash = hash_from_wname((const WCHAR *)p, b.cbBuffer); k->hash_set = true;   /* bug: read past cbBuffer up to a NUL */
             if (!k->hash) return ST_NOT_SUPPORTED;
             break;
         case KDF_SECRET_PREPEND: add(k->prepend); break;
@@ -543,7 +543,13 @@ ULONG ecc_magic(int kind, int curve, bool priv, bool generic)
     ULONG n = (ULONG)curve * 2 + 1 + (priv ? 1 : 0);
     return (kind == AK_ECDH ? 0x004B4345u : 0x00534345u) | ((ULONG)('0' + n) << 24);   /* "ECK1".."ECK6", "ECS1".."ECS6" */
 }
-const BYTE *take(const BYTE *&p, const BYTE *e, size_t n) { if ((size_t)(e - p) < n) return nullptr; const BYTE *r = p; p += n; return r; }
+/* the next n bytes of a blob; a failed take poisons the cursor, so every later take fails and p != e
+ * (bug: a smaller take after a failed one succeeded, and a truncated CAPI DSS blob passed NULL P/G on) */
+const BYTE *take(const BYTE *&p, const BYTE *e, size_t n)
+{
+    if (!p || (size_t)(e - p) < n) { p = nullptr; return nullptr; }
+    const BYTE *r = p; p += n; return r;
+}
 /* CAPI's little-endian numbers */
 std::vector<BYTE> le_rev(const BYTE *d, size_t n) { return std::vector<BYTE>(std::reverse_iterator<const BYTE *>(d + n), std::reverse_iterator<const BYTE *>(d)); }
 
@@ -653,7 +659,7 @@ NTSTATUS_ import_dsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
         p += sizeof h;
         const BYTE *P = take(p, e, cb), *Q = take(p, e, 20), *G = take(p, e, cb), *YX = take(p, e, priv ? 20 : cb);
         const BYTE *seed = take(p, e, 24);
-        if (!seed || p != e) return ST_INVALID_PARAMETER;
+        if (!P || !Q || !G || !YX || !seed || p != e) return ST_INVALID_PARAMETER;
         std::vector<BYTE> pb = le_rev(P, cb), qb = le_rev(Q, 20), gb = le_rev(G, cb), yx = le_rev(YX, priv ? 20 : cb), sd = le_rev(seed + 4, 20);
         v.p = pb.data(); v.cp = cb; v.q = qb.data(); v.cq = 20; v.g = gb.data(); v.cg = cb;
         if (priv) { v.x = yx.data(); v.cx = 20; } else { v.y = yx.data(); v.cy = cb; }
@@ -679,7 +685,7 @@ NTSTATUS_ import_dsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
         const BYTE *cnt = take(p, e, 4), *seed = take(p, e, 20), *q = take(p, e, 20);
         v.p = take(p, e, cbkey); v.g = take(p, e, cbkey); v.y = take(p, e, cbkey);
         if (priv) v.x = take(p, e, 20);
-        if (!cnt || !v.y || (priv && !v.x) || p != e) return ST_INVALID_PARAMETER;
+        if (!cnt || !seed || !q || !v.p || !v.g || !v.y || (priv && !v.x) || p != e) return ST_INVALID_PARAMETER;
         memcpy(counter_be, cnt, 4);
         v.q = q; v.cq = 20; v.cp = v.cg = v.cy = cbkey; v.cx = 20; v.seed = seed; v.cseed = 20;
     } else if (magic == (priv ? DSA_PRIV_V2 : DSA_PUB_V2)) {
@@ -690,7 +696,7 @@ NTSTATUS_ import_dsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
         p += sizeof h;
         v.seed = take(p, e, h.cbseed); v.q = take(p, e, h.cbgroup); v.p = take(p, e, h.cbkey); v.g = take(p, e, h.cbkey); v.y = take(p, e, h.cbkey);
         if (priv) v.x = take(p, e, h.cbgroup);
-        if (!v.y || (priv && !v.x) || p != e) return ST_INVALID_PARAMETER;
+        if (!v.seed || !v.q || !v.p || !v.g || !v.y || (priv && !v.x) || p != e) return ST_INVALID_PARAMETER;
         memcpy(counter_be, h.count, 4);
         cbkey = h.cbkey; v.cseed = h.cbseed; v.cq = h.cbgroup; v.cp = v.cg = v.cy = h.cbkey; v.cx = h.cbgroup;
     } else return ST_INVALID_PARAMETER;
@@ -705,7 +711,8 @@ NTSTATUS_ import_dsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
 static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, const BYTE *in, ULONG cbin, ULONG flags)
 {
     bool validate = !(flags & 8);   /* BCRYPT_NO_KEY_VALIDATION */
-    std::unique_ptr<cng_akey> k(new cng_akey());
+    struct put_unpublished { void operator()(cng_akey *k) const { obj_put(k); } };   /* never delete: a stale handle may hold a reference */
+    std::unique_ptr<cng_akey, put_unpublished> k(new cng_akey());
     k->alg = a->d->name; k->kind = a->d->asym; k->generic = (k->kind == AK_ECDH || k->kind == AK_ECDSA) && !a->d->curve; k->finalized = true;
     NTSTATUS_ st;
     switch (k->kind) {
@@ -776,11 +783,11 @@ static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigne
         bool pub = blob_is(type, "ECCPUBLICBLOB") || generic_pub, priv = blob_is(type, "ECCPRIVATEBLOB") || generic_priv;
         if (!pub && !priv) return ST_NOT_SUPPORTED;
         if (priv && !k->priv) return ST_INVALID_PARAMETER;
-        if (k->curve < 0) k->curve = curve_from_pkey(k->pk);
-        if (k->curve < 0) return ST_NOT_SUPPORTED;
-        unsigned cb = ec_bytes(curve_bits(k->curve));
-        put32(ecc_magic(k->kind, k->curve, priv, k->generic)); put32(cb);
-        if (k->curve == CURVE_25519) {
+        int curve = k->curve >= 0 ? k->curve : curve_from_pkey(k->pk);   /* read-only: no write without the key lock */
+        if (curve < 0) return ST_NOT_SUPPORTED;
+        unsigned cb = ec_bytes(curve_bits(curve));
+        put32(ecc_magic(k->kind, curve, priv, k->generic)); put32(cb);
+        if (curve == CURVE_25519) {
             unsigned char raw[32]; size_t l = 32;
             if (!EVP_PKEY_get_raw_public_key(k->pk, raw, &l) || l != 32) return ST_INTERNAL_ERROR;
             for (int i = 31; i >= 0; i--) v.push_back(raw[i]);
@@ -855,6 +862,7 @@ static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigne
 /* AES key wrap (RFC 3394) for BCRYPT_AES_WRAP_KEY_BLOB */
 static bool aes_wrap(cng_key *kek, bool wrap, const BYTE *in, size_t n, std::vector<unsigned char> &out)
 {
+    if (n > 0x7FFFFFFF) return false;   /* EVP takes int lengths */
     const char *name = kek->key.size() == 16 ? "AES-128-WRAP" : kek->key.size() == 24 ? "AES-192-WRAP" : "AES-256-WRAP";
     EVP_CIPHER *ci = cr::cipher_fetch(name);
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
@@ -954,6 +962,12 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, 
         n->mode = k->mode; n->msg_block = k->msg_block; n->eff_bits = k->eff_bits; memcpy(n->vec, k->vec, sizeof n->vec);
         n->hkdf_hash = k->hkdf_hash; n->hkdf_final = k->hkdf_final; n->prk = k->prk;
         memcpy(n->S, k->S, sizeof n->S); n->si = k->si; n->sj = k->sj; n->rc4_ready = k->rc4_ready;
+        /* chained authenticated messages go on in the copy too (bug: the duplicate dropped them) */
+        for (auto *c : k->chains) {
+            auth_chain *d = chain_clone(c);
+            if (!d) { obj_put(n); return ST_NO_MEMORY; }
+            n->chains.push_back(d);
+        }
         publish(n, MAGIC_KEY);
         *out = n;
         return ST_OK;
@@ -1008,7 +1022,7 @@ static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **o
         ERR_clear_error();
         /* curve25519's shared secret is little-endian; the KDFs take Z big-endian as for the other curves */
         if (ok && a->curve == CURVE_25519) std::reverse(s->z.begin(), s->z.end());
-        if (!ok) { delete s; st = ST_INVALID_PARAMETER; }
+        if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
         else { publish(s, MAGIC_SECRET); *out = s; }
     }
     if (tt_debug) TT_TRACE("BCryptSecretAgreement(%s, %s) -> %#x\n", a ? a->alg.c_str() : "?", b ? b->alg.c_str() : "?", (unsigned)st);
@@ -1242,7 +1256,7 @@ static ULONG sig_len(cng_akey *k)
 {
     switch (k->kind) {
     case AK_RSA: return ec_bytes(k->bits);
-    case AK_ECDSA: return 2 * ec_bytes(curve_bits(k->curve >= 0 ? k->curve : (k->curve = curve_from_pkey(k->pk))));
+    case AK_ECDSA: return 2 * ec_bytes(curve_bits(k->curve >= 0 ? k->curve : curve_from_pkey(k->pk)));
     case AK_DSA: return 2 * q_bytes(k->pk);
     }
     return 0;

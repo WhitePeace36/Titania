@@ -244,9 +244,9 @@ NTSTATUS_ key_property(cng_key *k, const WCHAR *prop, BYTE *out, ULONG cb, ULONG
         if (is(prop, "HkdfHashAlgorithm") && k->d->kdf == K_HKDF) { if (!k->hkdf_hash) return ST_NOT_SUPPORTED; return put_wstr(hdesc(k->hkdf_hash)->name, out, cb, res); }
         return ST_NOT_SUPPORTED;
     }
+    key_lock l(k);   /* mode, message block length and vector change under it */
     if (is(prop, "IV")) {
         if (k->mode != MODE_CBC && k->mode != MODE_CFB) return ST_NOT_SUPPORTED;
-        key_lock l(k);
         return put_bytes(k->vec, k->block(), out, cb, res);
     }
     if (is(prop, "ObjectLength") || is(prop, "KeyObjectLength")) return put_dword(k->d->object_len, out, cb, res);
@@ -277,7 +277,11 @@ static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *o
     }
     if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return alg_property(a.get(), prop, out, cb, res); }
     if (ref<cng_key> k{ key_get(h) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return key_property(k.get(), prop, out, cb, res); }
-    if (ref<cng_akey> k{ akey_get(h) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return akey_property(k.get(), prop, out, cb, res); }
+    if (ref<cng_akey> k{ akey_get(h) }) {
+        if (!prop || !res) return ST_INVALID_PARAMETER;
+        tt::ScopedLock l(k->lock);   /* bits/curve/params change under it (SetProperty, FinalizeKeyPair) */
+        return akey_property(k.get(), prop, out, cb, res);
+    }
     if (ref<cng_hash> x{ hash_get(h) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return hash_property(x.get(), prop, out, cb, res); }
     return ST_INVALID_HANDLE;
 }
@@ -350,7 +354,7 @@ NTSTATUS_ set_key_property(cng_key *k, const WCHAR *prop, const BYTE *in, ULONG 
     if (is(prop, "ChainingMode")) {
         int m = in ? mode_from(prop_str(in, cb)) : -1;
         if (m < 0 || !(k->d->modes & MB(m))) return ST_NOT_SUPPORTED;
-        if (k->mode != m) chain_reset(k);
+        if (k->mode != m) chains_clear(k);   /* a new mode ends the chained messages */
         k->mode = m;
         return ST_OK;
     }
@@ -393,8 +397,12 @@ NTSTATUS_ set_akey_property(cng_akey *k, const WCHAR *prop, const BYTE *in, ULON
         if (!in || cb < 4) return ST_INVALID_PARAMETER;
         if (k->finalized) return ST_OK;   /* Windows accepts it on a finished key (and nothing changes) */
         DWORD v; memcpy(&v, in, 4);
-        if (k->kind == AK_RSA && (v < 512 || v > 16384 || v % 64)) return ST_INVALID_PARAMETER;
         if (k->kind != AK_RSA && k->kind != AK_DH && k->kind != AK_DSA) return ST_NOT_SUPPORTED;
+        /* the sizes BCryptGenerateKeyPair takes (bug: DH/DSA took any value, and finalising generated
+         * parameters for it) */
+        if (k->kind == AK_RSA && (v < 512 || v > 16384 || v % 64)) return ST_INVALID_PARAMETER;
+        if (k->kind == AK_DH && (v < 512 || v > 4096 || v % 64)) return ST_INVALID_PARAMETER;
+        if (k->kind == AK_DSA && (v < 512 || v > 3072 || v % 64 || (v > 1024 && v != 2048 && v != 3072))) return ST_INVALID_PARAMETER;
         k->bits = (int)v;
         return ST_OK;
     }

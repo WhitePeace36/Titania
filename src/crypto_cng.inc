@@ -292,9 +292,10 @@ int hash_from_name(const std::string &n)
     if (const alg_desc *d = alg_find(n)) if (d->cls == CLS_HASH && d->hash <= H_SHA512) return d->hash;
     return H_NONE;
 }
-int hash_from_wname(const WCHAR *w)
+/* cb: the buffer's size in bytes (the name need not be NUL-terminated within it); 0: NUL-terminated */
+int hash_from_wname(const WCHAR *w, ULONG cb = 0)
 {
-    std::string n = wstr8(w);
+    std::string n = cb ? prop_str((const BYTE *)w, cb) : wstr8(w);
     for (auto &c : n) c = (char)toupper((unsigned char)c);
     return hash_from_name(n);
 }
@@ -536,7 +537,7 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     bool ok = true;
     if (h->hmac) ok = hmac_prepare(a->d->hash, secret, cbsecret, h->k0);
     else if (mac) h->k0.assign(secret, secret + cbsecret);
-    if (!ok || !h->start()) { delete h; return ST_NOT_SUPPORTED; }
+    if (!ok || !h->start()) { obj_put(h); return ST_NOT_SUPPORTED; }   /* never delete directly: a stale handle may hold a reference */
     publish(h, MAGIC_HASH);
     *out = h;
     return ST_OK;
@@ -601,7 +602,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     memcpy(n->iv, x->iv, sizeof n->iv); n->ivlen = x->ivlen; n->mac_started = x->mac_started;
     bool ok = n->dg.copy_from(x->dg);
     if (ok && x->mac) ok = (n->mac = EVP_MAC_CTX_dup(x->mac)) != nullptr;
-    if (!ok) { delete n; return ST_NO_MEMORY; }
+    if (!ok) { obj_put(n); return ST_NO_MEMORY; }
     publish(n, MAGIC_HASH);
     *out = n;
     return ST_OK;
