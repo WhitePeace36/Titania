@@ -1966,6 +1966,25 @@ static EXCEPTION_POINTERS *uef_seen;
 static LONG uef_ret;
 static LONG WINAPI uef_filter(EXCEPTION_POINTERS *ep) { uef_calls++; uef_seen = ep; return uef_ret; }
 static LONG WINAPI uef_reentrant(EXCEPTION_POINTERS *ep) { uef_calls++; return UnhandledExceptionFilter(ep) == EXCEPTION_EXECUTE_HANDLER ? EXCEPTION_CONTINUE_EXECUTION : 0; }
+static void *uef_jb[5];
+static LONG WINAPI uef_escape(EXCEPTION_POINTERS *ep) { (void)ep; uef_calls++; __builtin_longjmp(uef_jb, 1); return 0; }
+/* a fault with a top-level filter that calls UnhandledExceptionFilter: the dispatcher's call goes through the
+ * guard too (bug: the filter ran a second time, nested) */
+static int uef_crash_n;
+static LONG WINAPI uef_crash_filter(EXCEPTION_POINTERS *ep)
+{
+    int n = ++uef_crash_n;
+    LONG r = UnhandledExceptionFilter(ep);
+    ExitProcess(n == 1 && uef_crash_n == 1 && r == EXCEPTION_EXECUTE_HANDLER ? 77 : 78);
+    return 0;
+}
+static int uef_crash_child(void)
+{
+    SetUnhandledExceptionFilter(uef_crash_filter);
+    *(volatile int *)(ULONG_PTR)8 = 1;
+    return 79;
+}
+static DWORD run_self(const char *arg, DWORD *pid_out, HANDLE *ph);
 static void test_unhandled_filter(void)
 {
     EXCEPTION_RECORD rec = { 0 }; CONTEXT ctx = { 0 };
@@ -1983,7 +2002,16 @@ static void test_unhandled_filter(void)
     CHECK(SetUnhandledExceptionFilter(uef_reentrant) == uef_filter);
     uef_calls = 0;
     CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 1);   /* no recursion into itself */
+    /* bug: a filter left by a longjmp kept the recursion guard set, so the filter never ran again on this thread */
+    SetUnhandledExceptionFilter(uef_escape);
+    uef_calls = 0;
+    if (!__builtin_setjmp(uef_jb)) UnhandledExceptionFilter(&ep);
+    CHECK(uef_calls == 1);
+    SetUnhandledExceptionFilter(uef_filter);
+    uef_ret = EXCEPTION_CONTINUE_EXECUTION;
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 2);
     SetUnhandledExceptionFilter(old);
+    CHECK(run_self("uef-crash", NULL, NULL) == 77);
 }
 
 /* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
@@ -2112,6 +2140,7 @@ static void test_console_ctrl(void)
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */
     if (argc > 1 && !strcmp(argv[1], "nls-de")) return nls_german_user();

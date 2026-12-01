@@ -86,18 +86,26 @@ static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { return __atomic_
  * EXCEPTION_CONTINUE_SEARCH from it (or no filter) is EXCEPTION_EXECUTE_HANDLER, the process' end (no
  * debugger is ever attached). The CRT's __report_gsfailure/abort and crash reporters' __except blocks
  * call it directly. Bug: the filter was never called, so their crash handlers never ran. A filter that
- * calls it again does not recurse into itself. */
-static __thread int in_unhandled_filter;
-static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
+ * calls it again does not recurse into itself: the guard is the stack frame of the running filter call, so a
+ * filter that never returns (it unwinds or longjmps out) does not leave it set for the thread (bug: a flag
+ * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
+ * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
+static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
+static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
     veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
-    if (f && !in_unhandled_filter) {
-        in_unhandled_filter = 1;
-        LONG r = f(ep);
-        in_unhandled_filter = 0;
-        if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
-    }
-    return 1;   /* EXCEPTION_EXECUTE_HANDLER */
+    if (!f) return 0;
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0), prev = top_filter_frame;
+    if (prev && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
+    top_filter_frame = here;             /* (a frame at or above an older one: that call was left by an unwind) */
+    LONG r = f(ep);
+    top_filter_frame = 0;
+    return r;
+}
+static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
+{
+    LONG r = call_top_filter(ep);
+    return r != 0 /* EXCEPTION_CONTINUE_SEARCH */ ? r : 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
 
 /* ------------------------------------------------------------------ contexts */
@@ -126,7 +134,7 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
 static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
-    if (top_filter && top_filter(&ep) == -1) restore_context(ctx);   /* EXCEPTION_CONTINUE_EXECUTION */
+    if (call_top_filter(&ep) == -1) restore_context(ctx);   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
