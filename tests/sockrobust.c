@@ -255,6 +255,138 @@ static void udp_port_unreachable(void)
     closesocket(u); closesocket(srv);
 }
 
+/* ------------------------------------------------------------------ address text, host name */
+
+static void address_text(void)
+{
+    /* Windows' inet_addr is RtlIpv4StringToAddressA up to a NUL or a space (bug: inet_aton rules) */
+    static const struct { const char *s; ULONG a; } t[] = {
+        { "1.2.3.4", 0x04030201 }, { "1 2 3 4", 0x01000000 }, { "1.2.3. 4", 0xffffffff }, { "1.2.3 .4", 0x03000201 },
+        { "3.4.5.6.7", 0xffffffff }, { "3.4.5.6  7", 0x06050403 }, { " 3.4.5.6", 0xffffffff }, { "\t3.4.5.6", 0xffffffff },
+        { "3.4.5.6 ", 0x06050403 }, { "1.2.3", 0x03000201 }, { ".1.2.3", 0xffffffff }, { "1.2.3.0a", 0xffffffff },
+        { "1.1.1.-2", 0xffffffff }, { "203569230", 0x4e38220c }, { "0x2134", 0x34210000 }, { "1234BEEF", 0xffffffff },
+        { "017700000001", 0x0100007f }, { "0777", 0xff010000 }, { "::1", 0xffffffff }, { "1.2.3.256", 0xffffffff },
+        { "255.255.255.255", 0xffffffff }, { "", 0xffffffff },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        WSASetLastError(0xdeadbeef);
+        ULONG a = inet_addr(t[i].s);
+        if (a != t[i].a) printf("inet_addr(\"%s\") = %#lx, want %#lx\n", t[i].s, a, t[i].a);
+        CHECK(a == t[i].a && WSAGetLastError() == 0xdeadbeef);
+    }
+    WSASetLastError(0xdeadbeef);
+    CHECK(inet_addr(null_ptr) == INADDR_NONE && WSAGetLastError() == WSAEFAULT);   /* bug: crashed */
+
+    ULONG v4 = 0xdeadbeef; char buf[64]; WCHAR wbuf[64];
+    EXPECT_ERR(inet_pton(AF_INET, null_ptr, &v4), WSAEFAULT);
+    EXPECT_ERR(inet_pton(AF_UNSPEC, "127.0.0.1", &v4), WSAEAFNOSUPPORT);
+    EXPECT_ERR(InetPtonW(AF_INET, null_ptr, &v4), WSAEFAULT);
+    WSASetLastError(0xdeadbeef);
+    CHECK(inet_pton(AF_INET, "1.2.3", &v4) == 0 && v4 == 0xdeadbeef && WSAGetLastError() == 0xdeadbeef);
+    CHECK(InetPtonW(AF_INET, L"1.2.3", &v4) == 0 && v4 == 0xdeadbeef && WSAGetLastError() == WSAEINVAL);
+    CHECK(inet_pton(AF_INET, "1.2.3.4", &v4) == 1 && v4 == 0x04030201);
+    IN6_ADDR v6;
+    CHECK(inet_pton(AF_INET6, "::1", &v6) == 1 && v6.s6_bytes[15] == 1);
+    /* inet_ntop: NULL or short output fails without writing (bug: a short buffer was written) */
+    memset(buf, 'x', sizeof buf);
+    WSASetLastError(0);
+    CHECK(inet_ntop(AF_INET, &v4, buf, 7) == NULL && WSAGetLastError() == (int)0xC000000D && buf[0] == 'x');
+    CHECK(inet_ntop(AF_INET, &v4, null_ptr, 64) == NULL && WSAGetLastError() == (int)0xC000000D);
+    CHECK(inet_ntop(AF_INET, &v4, buf, 8) == buf && !strcmp(buf, "1.2.3.4"));
+    CHECK(inet_ntop(12345, &v4, buf, sizeof buf) == NULL && WSAGetLastError() == WSAEAFNOSUPPORT);
+    wbuf[0] = 'x';
+    CHECK(InetNtopW(AF_INET, &v4, wbuf, 7) == NULL && wbuf[0] == 'x');   /* bug: the length was ignored */
+    CHECK(InetNtopW(AF_INET6, &v6, wbuf, 64) == wbuf && !wcscmp(wbuf, L"::1"));
+
+    /* gethostname: the whole name or WSAEFAULT with the buffer untouched (bug: NULL crashed, short got truncated) */
+    char name[256];
+    EXPECT_ERR(gethostname(null_ptr, 256), WSAEFAULT);
+    CHECK(!gethostname(name, sizeof name) && name[0]);
+    int len = (int)strlen(name);
+    strcpy(buf, "deadbeef");
+    EXPECT_ERR(gethostname(buf, len), WSAEFAULT);
+    CHECK(!strcmp(buf, "deadbeef"));
+    CHECK(!gethostname(buf, len + 1) && !strcmp(buf, name));
+    WCHAR wname[256];
+    EXPECT_ERR(GetHostNameW(null_ptr, 256), WSAEFAULT);
+    EXPECT_ERR(GetHostNameW(wname, len), WSAEFAULT);
+    CHECK(!GetHostNameW(wname, 256) && (int)wcslen(wname) == len);
+}
+
+/* ------------------------------------------------------------------ socket state */
+
+static void socket_state(void)
+{
+    /* listen on an unbound socket (bug: Linux auto-bound it and a later accept waited forever) */
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    EXPECT_ERR(listen(s, 1), WSAEINVAL);
+    struct sockaddr_in a = loopback(0);
+    CHECK(!bind(s, (struct sockaddr *)&a, sizeof a) && !listen(s, 1) && !listen(s, 5));   /* listening again is fine */
+    closesocket(s);
+    s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    EXPECT_ERR(listen(s, 1), WSAEINVAL);
+    closesocket(s);
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(!bind(s, (struct sockaddr *)&a, sizeof a));
+    EXPECT_ERR(listen(s, 1), WSAEOPNOTSUPP);
+    closesocket(s);
+
+    /* SIOCATMARK is TRUE while no OOB data waits (bug: Linux's "at the mark" said FALSE without any) */
+    SOCKET c, srv; tcp_pair(&c, &srv);
+    u_long mark = 0xdead;
+    CHECK(!ioctlsocket(srv, SIOCATMARK, &mark) && mark == 1);
+    CHECK(send(c, "ab", 2, 0) == 2 && send(c, "!", 1, MSG_OOB) == 1);
+    Sleep(50);
+    CHECK(!ioctlsocket(srv, SIOCATMARK, &mark) && mark == 0);
+    char b[8];
+    CHECK(recv(srv, b, 1, MSG_OOB) == 1 && b[0] == '!');
+    CHECK(!ioctlsocket(srv, SIOCATMARK, &mark) && mark == 1);
+    DWORD size;
+    CHECK(!WSAIoctl(srv, SIOCATMARK, NULL, 0, &mark, sizeof mark, &size, NULL, NULL) && mark == 1 && size == 4);
+    closesocket(c); closesocket(srv);
+}
+
+/* WSAGetOverlappedResult: AFD's status -> error table (bug: success codes failed, most codes said WSAEINVAL) */
+static void overlapped_result(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    WSAOVERLAPPED ov = { 0 }; DWORD size, flags;
+    WSASetLastError(0xdeadbeef);
+    CHECK(!WSAGetOverlappedResult((SOCKET)0xdeadbeef, &ov, &size, FALSE, &flags) && WSAGetLastError() == WSAENOTSOCK);
+    static const struct { DWORD st; BOOL ret; int err; } t[] = {
+        { 0, TRUE, 0xdeadbeef }, { 0x103, FALSE, WSA_IO_INCOMPLETE }, { 0x80000005, FALSE, WSAEMSGSIZE },
+        { 0xC0000120, FALSE, WSA_OPERATION_ABORTED }, { 0xC000020D, FALSE, WSAECONNRESET }, { 0xC000020C, FALSE, WSAECONNRESET },
+        { 0xC00000B0, FALSE, WSAESHUTDOWN }, { 0xC0000140, FALSE, WSAENOTCONN }, { 0xC0000236, FALSE, WSAECONNREFUSED },
+        { 0xC000023F, FALSE, WSAECONNRESET }, { 0xC0000240, FALSE, WSAEINTR }, { 0xC0000237, FALSE, WSAEDISCON },
+        { 0xC0000350, FALSE, WSAEHOSTDOWN }, { 0xC0000001, FALSE, WSAEINVAL }, { 0xC0001234, FALSE, WSAEINVAL },
+        { 0xC00703E4, FALSE, WSA_IO_INCOMPLETE }, { 0x00000001, TRUE, -1 },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        ov.Internal = t[i].st; ov.InternalHigh = 7; size = 0; flags = 0xdead;
+        WSASetLastError(0xdeadbeef);
+        BOOL r = WSAGetOverlappedResult(s, &ov, &size, FALSE, &flags);
+        if (r != t[i].ret || (t[i].err != -1 && WSAGetLastError() != t[i].err)) printf("status %#lx: ret %d err %d\n", t[i].st, r, WSAGetLastError());
+        CHECK(r == t[i].ret);
+        if (t[i].err != -1) CHECK(WSAGetLastError() == t[i].err);
+        if (t[i].st != 0x103) CHECK(size == 7);
+    }
+    ov.Internal = 0;
+    WSASetLastError(0xdeadbeef);
+    CHECK(!WSAGetOverlappedResult(s, &ov, BAD, FALSE, &flags) && WSAGetLastError() == WSAEFAULT);
+    /* an overlapped send after shutdown(SD_SEND) ends with WSAESHUTDOWN (bug: WSAECONNRESET) */
+    SOCKET c, srv; tcp_pair(&c, &srv);
+    CHECK(!shutdown(c, SD_SEND));
+    WSABUF wb = { 1, "x" }; DWORD sent = 0;
+    ov.hEvent = WSACreateEvent();
+    int r = WSASend(c, &wb, 1, &sent, 0, &ov, NULL);
+    int e = WSAGetLastError();
+    if (r == SOCKET_ERROR && e == WSA_IO_PENDING) { WaitForSingleObject(ov.hEvent, 2000); CHECK(!WSAGetOverlappedResult(c, &ov, &sent, FALSE, &flags)); e = WSAGetLastError(); }
+    else CHECK(r == SOCKET_ERROR);
+    CHECK(e == WSAESHUTDOWN);
+    WSACloseEvent(ov.hEvent);
+    closesocket(c); closesocket(srv); closesocket(s);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -264,6 +396,9 @@ int main(void)
     address_pointers();
     close_wakes_blocked();
     udp_port_unreachable();
+    address_text();
+    socket_state();
+    overlapped_result();
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

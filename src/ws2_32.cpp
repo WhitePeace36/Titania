@@ -300,33 +300,87 @@ static DWORD errno_status(int e)
     case EHOSTUNREACH: return 0xC000023D;
     case ECONNABORTED: return 0xC0000241;
     case EMSGSIZE: return S_BUFFER_OVERFLOW;
-    case ENOTCONN: return 0xC000023A;                /* CONNECTION_INVALID */
+    case ENOTCONN: return 0xC0000140;                /* INVALID_CONNECTION */
     case EADDRINUSE: return 0xC000020A;
-    case ESHUTDOWN: return 0xC000020C;
+    case ESHUTDOWN: return 0xC00000B0;               /* PIPE_DISCONNECTED: AFD's code for a send after shutdown */
     case EINVAL: return 0xC000000D;
     case ENOBUFS: case ENOMEM: return 0xC000009A;    /* INSUFFICIENT_RESOURCES */
     default: return 0xC0000001;
     }
 }
+/* NTSTATUS of an overlapped operation -> Winsock error, AFD's table (Wine's sock.c test_WSAGetOverlappedResult
+ * checks it on Windows); other success codes map like RtlNtStatusToDosError, other failures are WSAEINVAL */
+#define WSAEDISCON 10101
+#define WSAEHOSTDOWN 10064
 static int status_wsa(DWORD st)
 {
-    switch (st) {
-    case 0: return 0;
-    case S_CANCELLED: return WSA_OPERATION_ABORTED;
-    case 0xC000020D: return WSAECONNRESET;
-    case 0xC0000236: return WSAECONNREFUSED;
-    case 0xC00000B5: return WSAETIMEDOUT;
-    case 0xC000023C: return WSAENETUNREACH;
-    case 0xC000023D: return WSAEHOSTUNREACH;
-    case 0xC0000241: return WSAECONNABORTED;
-    case S_BUFFER_OVERFLOW: return WSAEMSGSIZE;
-    case 0xC000023A: return WSAENOTCONN;
-    case 0xC000020A: return WSAEADDRINUSE;
-    case 0xC000020C: return WSAESHUTDOWN;
-    case 0xC000009A: return WSAENOBUFS;
-    case 0xC0000008: return WSAENOTSOCK;
-    default: return WSAEINVAL;
-    }
+    static const struct { DWORD st; int err; } map[] = {
+        { 0x00000103, WSA_IO_INCOMPLETE },   /* PENDING */
+        { 0x80000005, WSAEMSGSIZE },   /* BUFFER_OVERFLOW */
+        { 0xC0000002, WSAEOPNOTSUPP },   /* NOT_IMPLEMENTED */
+        { 0xC0000005, WSAEFAULT },   /* ACCESS_VIOLATION */
+        { 0xC0000007, WSAENOBUFS },   /* PAGEFILE_QUOTA */
+        { 0xC0000008, WSAENOTSOCK },   /* INVALID_HANDLE */
+        { 0xC000000E, WSAENETDOWN },   /* NO_SUCH_DEVICE */
+        { 0xC000000F, WSAENETDOWN },   /* NO_SUCH_FILE */
+        { 0xC0000017, WSAENOBUFS },   /* NO_MEMORY */
+        { 0xC0000018, WSAENOBUFS },   /* CONFLICTING_ADDRESSES */
+        { 0xC0000022, WSAEACCES },   /* ACCESS_DENIED */
+        { 0xC0000023, WSAEFAULT },   /* BUFFER_TOO_SMALL */
+        { 0xC0000024, WSAENOTSOCK },   /* OBJECT_TYPE_MISMATCH */
+        { 0xC0000034, WSAENETDOWN },   /* OBJECT_NAME_NOT_FOUND */
+        { 0xC000003A, WSAENETDOWN },   /* OBJECT_PATH_NOT_FOUND */
+        { 0xC0000043, WSAEADDRINUSE },   /* SHARING_VIOLATION */
+        { 0xC0000044, WSAENOBUFS },   /* QUOTA_EXCEEDED */
+        { 0xC0000097, WSAENOBUFS },   /* TOO_MANY_PAGING_FILES */
+        { 0xC000009A, WSAENOBUFS },   /* INSUFFICIENT_RESOURCES */
+        { 0xC00000A1, WSAENOBUFS },   /* WORKING_SET_QUOTA */
+        { 0xC00000A3, WSAEWOULDBLOCK },   /* DEVICE_NOT_READY */
+        { 0xC00000B0, WSAESHUTDOWN },   /* PIPE_DISCONNECTED */
+        { 0xC00000B5, WSAETIMEDOUT },   /* IO_TIMEOUT */
+        { 0xC00000BB, WSAEOPNOTSUPP },   /* NOT_SUPPORTED */
+        { 0xC00000BC, WSAECONNREFUSED },   /* REMOTE_NOT_LISTENING */
+        { 0xC00000BE, WSAENETUNREACH },   /* BAD_NETWORK_PATH */
+        { 0xC00000BF, WSAENETDOWN },   /* NETWORK_BUSY */
+        { 0xC00000C3, WSAENETDOWN },   /* INVALID_NETWORK_RESPONSE */
+        { 0xC00000C4, WSAENETDOWN },   /* UNEXPECTED_NETWORK_ERROR */
+        { 0xC00000D0, WSAEWOULDBLOCK },   /* REQUEST_NOT_ACCEPTED */
+        { 0xC0000120, WSA_OPERATION_ABORTED },   /* CANCELLED */
+        { 0xC000012D, WSAENOBUFS },   /* COMMITMENT_LIMIT */
+        { 0xC000013B, WSAECONNABORTED },   /* LOCAL_DISCONNECT */
+        { 0xC000013C, WSAECONNRESET },   /* REMOTE_DISCONNECT */
+        { 0xC000013D, WSAENOBUFS },   /* REMOTE_RESOURCES */
+        { 0xC000013E, WSAECONNRESET },   /* LINK_FAILED */
+        { 0xC000013F, WSAETIMEDOUT },   /* LINK_TIMEOUT */
+        { 0xC0000140, WSAENOTCONN },   /* INVALID_CONNECTION */
+        { 0xC0000141, WSAEADDRNOTAVAIL },   /* INVALID_ADDRESS */
+        { 0xC0000206, WSAEMSGSIZE },   /* INVALID_BUFFER_SIZE */
+        { 0xC0000207, WSAEADDRNOTAVAIL },   /* INVALID_ADDRESS_COMPONENT */
+        { 0xC0000209, WSAENOBUFS },   /* TOO_MANY_ADDRESSES */
+        { 0xC000020A, WSAEADDRINUSE },   /* ADDRESS_ALREADY_EXISTS */
+        { 0xC000020C, WSAECONNRESET },   /* CONNECTION_DISCONNECTED */
+        { 0xC000020D, WSAECONNRESET },   /* CONNECTION_RESET */
+        { 0xC000020F, WSAECONNABORTED },   /* TRANSACTION_ABORTED */
+        { 0xC0000236, WSAECONNREFUSED },   /* CONNECTION_REFUSED */
+        { 0xC0000237, WSAEDISCON },   /* GRACEFUL_DISCONNECT */
+        { 0xC000023B, WSAEISCONN },   /* CONNECTION_ACTIVE */
+        { 0xC000023C, WSAENETUNREACH },   /* NETWORK_UNREACHABLE */
+        { 0xC000023D, WSAEHOSTUNREACH },   /* HOST_UNREACHABLE */
+        { 0xC000023E, WSAENETUNREACH },   /* PROTOCOL_UNREACHABLE */
+        { 0xC000023F, WSAECONNRESET },   /* PORT_UNREACHABLE */
+        { 0xC0000240, WSAEINTR },   /* REQUEST_ABORTED */
+        { 0xC0000241, WSAECONNABORTED },   /* CONNECTION_ABORTED */
+        { 0xC00002C5, WSAEFAULT },   /* DATATYPE_MISALIGNMENT_ERROR */
+        { 0xC0000350, WSAEHOSTDOWN },   /* HOST_DOWN */
+        { 0x800703E4, WSA_IO_INCOMPLETE }, { 0xC00103E4, WSA_IO_INCOMPLETE }, { 0xC00703E4, WSA_IO_INCOMPLETE },
+    };
+    if (!st) return 0;
+    for (const auto &m : map) if (m.st == st) return m.err;
+    if ((LONG)st < 0) return WSAEINVAL;
+    typedef DWORD (WINAPI *conv_t)(LONG);
+    static conv_t conv;   /* racing first calls store the same pointer */
+    if (!conv) conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
+    return conv ? (int)conv((LONG)st) : WSAEINVAL;
 }
 
 /* ---- the reactor */
@@ -637,7 +691,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             ssize_t r;
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, errno)));
             if (r < 0 && errno == EAGAIN) return 0;
-            if (r < 0) { *st = errno_status(errno); return 1; }
+            if (r < 0) { *st = errno_status(errno == EPIPE && s->wr_shut ? ESHUTDOWN : errno); return 1; }
             op->done += (size_t)r;
             if (op->done >= op->total || s->type != SOCK_STREAM) { *st = 0; return 1; }   /* stream sends complete when all is sent */
         }
@@ -1198,9 +1252,13 @@ static WINAPI int tt_bind(SOCKET h, const void *a, int len)
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     return bind(r.fd, (sockaddr *)&ss, n) ? fail() : 0;
 }
+static bool unbound(int fd);
 static WINAPI int tt_listen(SOCKET h, int backlog)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    /* an unbound stream socket: WSAEINVAL (bug: Linux binds it to a random port and listens, so a
+       later accept waited forever) */
+    if (r.s->type == SOCK_STREAM && r.s->state != ST_LISTENING && (r.s->family == AF_INET || r.s->family == AF_INET6) && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (listen(r.fd, backlog == 0x7FFFFFFF /* SOMAXCONN */ || backlog > SOMAXCONN ? SOMAXCONN : backlog)) return fail();
     set_state(r.s, ST_LISTENING);
     return 0;
@@ -1716,7 +1774,14 @@ static WINAPI int tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         r.s->nonblock = *arg != 0;
         return 0;
     case FIONREAD_W: { int n = 0; if (ioctl(r.fd, FIONREAD, &n)) return fail(); *arg = (ULONG)n; return 0; }
-    case SIOCATMARK_W: { int m = 0; if (ioctl(r.fd, SIOCATMARK, &m)) return fail(); *arg = m ? 1 : 0; return 0; }   /* TRUE: no OOB data */
+    case SIOCATMARK_W: {   /* TRUE: no OOB data waiting (bug: it returned Linux's "at the mark", FALSE without any OOB data) */
+        if (r.s->type != SOCK_STREAM) { *arg = 1; return 0; }
+        int inl = 0; socklen_t n = sizeof inl; getsockopt(r.fd, SOL_SOCKET, SO_OOBINLINE, &inl, &n);
+        if (inl) { int m = 0; if (ioctl(r.fd, SIOCATMARK, &m)) return fail(); *arg = !m; return 0; }
+        char c; ssize_t k = recv(r.fd, &c, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT);
+        *arg = k == 1 ? 0 : 1;
+        return 0;
+    }
     }
     set_wsa(WSAEINVAL);
     return SOCKET_ERROR;
@@ -1936,8 +2001,8 @@ static WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, 
 }
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {
-    (void)h;
-    if (!ov || !bytes) { set_wsa(WSAEFAULT); return FALSE; }
+    { sref r; if (!r.get(h)) return FALSE; }   /* bug: any handle value was accepted */
+    if (!ov || !bytes || !user_writable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
     while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == S_PENDING) {
         if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, S_PENDING, NULL, NULL, 0);
@@ -1945,8 +2010,11 @@ static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, 
     *bytes = (DWORD)ov->InternalHigh;
     if (flags) *flags = 0;
     DWORD st = (DWORD)ov->Internal;
-    if (st) { set_wsa(status_wsa(st)); if (st == S_BUFFER_OVERFLOW && flags) *flags = 0x8000; return FALSE; }
-    return TRUE;
+    if (!st) return TRUE;
+    set_wsa(status_wsa(st));
+    if ((LONG)st >= 0) return TRUE;   /* other success codes succeed, with their error set (Windows 10 1809+) */
+    if (st == S_BUFFER_OVERFLOW && flags) *flags = 0x8000;
+    return FALSE;
 }
 
 /* ------------------------------------------------------------------ extension functions */
@@ -2644,8 +2712,28 @@ static WINAPI ws_hostent *tt_gethostbyaddr(const char *addr, int len, int type)
     if (getnameinfo((sockaddr *)&sin, sizeof sin, host, sizeof host, nullptr, 0, NI_NAMEREQD)) { set_wsa(WSAHOST_NOT_FOUND); return nullptr; }
     return tt_gethostbyname(host);
 }
-static WINAPI int tt_gethostname(char *n, int len) { return gethostname(n, (size_t)len) ? fail() : 0; }
-static WINAPI int tt_GetHostNameW(LPWSTR n, int len) { char b[256]; if (gethostname(b, sizeof b)) return fail(); tt_utf8_to_utf16(b, -1, n, len); return 0; }
+/* the whole name and its NUL, or WSAEFAULT with the buffer untouched (bug: NULL crashed, a short
+   buffer got a truncated name or ENAMETOOLONG -> WSAEINVAL) */
+static WINAPI int tt_gethostname(char *n, int len)
+{
+    char b[256];
+    if (gethostname(b, sizeof b)) return fail();
+    b[sizeof b - 1] = 0;
+    size_t l = strlen(b) + 1;
+    if (!n || len < 0 || (size_t)len < l || !user_writable(n, l)) return fault();
+    memcpy(n, b, l);
+    return 0;
+}
+static WINAPI int tt_GetHostNameW(LPWSTR n, int len)
+{
+    char b[256];
+    if (gethostname(b, sizeof b)) return fail();
+    b[sizeof b - 1] = 0;
+    int l = tt_utf8_to_utf16(b, -1, nullptr, 0);
+    if (!n || len < l || !user_writable(n, (size_t)l * sizeof(WCHAR))) return fault();
+    tt_utf8_to_utf16(b, -1, n, len);
+    return 0;
+}
 
 #if TT_64
 typedef struct { char *s_name; char **s_aliases; char *s_proto; short s_port; } ws_servent;   /* x64 layout: s_proto before s_port */
@@ -2668,14 +2756,56 @@ static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
     return &serv_buf;
 }
 
-static WINAPI ULONG tt_inet_addr(const char *s) { struct in_addr a; return inet_aton(s, &a) ? a.s_addr : 0xFFFFFFFFu; }
+/* RtlIpv4StringToAddressA (not strict) up to a NUL or a space: "1.2.3 .4" is 1.2.0.3, " 1.2.3.4" and
+   "1.2.3.4x" are INADDR_NONE (bug: inet_aton allowed leading blanks and NULL crashed) */
+NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr);   /* rtl.cpp */
+static WINAPI ULONG tt_inet_addr(const char *s)
+{
+    if (!s) { set_wsa(WSAEFAULT); return 0xFFFFFFFFu; }
+    const char *t; uint32_t a;
+    if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && *t != ' ')) return 0xFFFFFFFFu;
+    return a;
+}
 static __thread char ntoa_buf[16];
 static WINAPI char *tt_inet_ntoa(struct in_addr a) { snprintf(ntoa_buf, sizeof ntoa_buf, "%s", inet_ntoa(a)); return ntoa_buf; }
-static WINAPI int tt_inet_pton(int af, const char *src, void *dst) { int r = inet_pton(family_from_win(af), src, dst); if (r < 0) set_wsa(WSAEAFNOSUPPORT); return r; }
-static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_t n) { const char *r = inet_ntop(family_from_win(af), src, dst, (socklen_t)n); if (!r) fail(); return r; }
-static WINAPI int tt_InetPtonW(int af, LPCWSTR src, void *dst) { tt::U8 s(src); return tt_inet_pton(af, s.c_str(), dst); }
+/* NULL strings fail with WSAEFAULT, unknown families with WSAEAFNOSUPPORT (bug: NULL crashed) */
+static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
+{
+    if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
+    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
+    return inet_pton(family_from_win(af), src, dst);
+}
+#define WS_STATUS_INVALID_PARAMETER 0xC000000D   /* what Windows 8+ leaves in WSAGetLastError for these */
+/* NULL or too small output: NULL with STATUS_INVALID_PARAMETER and nothing written (bug: a short
+   buffer was written up to its size, the W form ignored the length) */
+static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_t n)
+{
+    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return nullptr; }
+    if (!src) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    char b[64];
+    if (!inet_ntop(family_from_win(af), src, b, sizeof b)) { set_wsa(WSAEINVAL); return nullptr; }
+    size_t l = strlen(b) + 1;
+    if (!dst || n < l) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    memcpy(dst, b, l);
+    return dst;
+}
+static WINAPI int tt_InetPtonW(int af, LPCWSTR src, void *dst)
+{
+    if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
+    tt::U8 s(src);
+    int r = tt_inet_pton(af, s.c_str(), dst);
+    if (!r) set_wsa(WSAEINVAL);   /* the W form says why, inet_pton does not */
+    return r;
+}
 static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n)
-{ char b[64]; if (!tt_inet_ntop(af, src, b, sizeof b)) return nullptr; tt_utf8_to_utf16(b, -1, dst, (int)n); return dst; }
+{
+    char b[64];
+    if (!tt_inet_ntop(af, src, b, sizeof b)) return nullptr;
+    size_t l = strlen(b) + 1;
+    if (!dst || n < l) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    for (size_t i = 0; i < l; i++) dst[i] = (WCHAR)(unsigned char)b[i];
+    return dst;
+}
 static WINAPI USHORT tt_htons(USHORT v) { return __builtin_bswap16(v); }
 static WINAPI ULONG tt_htonl(ULONG v) { return __builtin_bswap32(v); }
 static int wsa_swap_check(SOCKET s, const void *out);

@@ -357,6 +357,8 @@ template <class C> C *ipv4_format(const BYTE *a, C *buf)
 }
 
 } // namespace
+/* ws2_32's inet_addr: the same parser (Windows' inet_addr is RtlIpv4StringToAddressA, not strict) */
+NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr) { return ipv4_parse(s, strict, term, addr); }
 
 /* ================================================================== Ldr */
 
