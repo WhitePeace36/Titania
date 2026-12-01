@@ -121,8 +121,9 @@ Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` t
   error, or be accepted locally and rejected remotely.
 - **Playing online with it is at your own risk.** A kick or an account sanction is the game
   operator's decision; Titania cannot appeal it. Do not test with an account you care about.
-- Titania does not, and will not, pretend to be Wine or Proton, and does not patch, hook or work around
-  any check. If a check fails, that title is unsupported.
+- Titania does not pretend to be Wine or Proton (the one exception: with `TITANIA_ANTICHEAT=1` ntdll
+  resolves `wine_get_version` and says "10.0 (Titania)", for EOS Easy Anti-Cheat, see above), and does
+  not patch, hook or work around any check. If a check fails, that title is unsupported.
 - The runtimes are Valve's and change with Steam updates; expect breakage.
 
 ## Tests

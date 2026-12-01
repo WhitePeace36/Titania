@@ -143,9 +143,11 @@ NTSTATUS tt_nt_to_unix_path(const WCHAR *nt, UINT disposition, std::string &out)
 
 /* ================================================================== Proton's ntdll exports */
 
+pthread_mutex_t tt_unix_env_lock = PTHREAD_MUTEX_INITIALIZER;   /* Titania's writers of the Linux environment after start */
 static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsigned int len)
 {
     if (!name || !val) return ST_INVALID_PARAMETER;
+    tt::ScopedLock l(tt_unix_env_lock);
     const char *s = getenv(name);
     if (!s) return ST_VARIABLE_NOT_FOUND;
     size_t n = strlen(s) + 1;
@@ -160,6 +162,7 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
      * environment with getenv and inherited by child processes: a program must not switch them on or off.
      * Proton's components only set their own variables (DXVK_*, VKD3D_*, ...). */
     if (!strncasecmp(name, "TITANIA_", 8)) return ST_ACCESS_DENIED;
+    tt::ScopedLock l(tt_unix_env_lock);
     if (!val) unsetenv(name); else if (setenv(name, val, 1)) return ST_NO_MEMORY;
     return ST_SUCCESS;
 }

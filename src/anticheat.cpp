@@ -34,8 +34,9 @@
  *             (start_protected_game.exe, "Easy Anti-Cheat Bootstrapper (EOS)") starts the game with Linux
  *             system calls of its own, not CreateProcess: see tt_anticheat_launcher's caller in spawn.cpp.
  *
- * What this file does not do, on purpose: Titania does not present itself as Wine or Proton to anyone
- * (no wine_get_version, no Wine registry keys or files), does not modify, hook or inspect anti-cheat
+ * What this file does not do, on purpose: Titania does not present itself as Wine or Proton (no Wine registry
+ * keys or files; ntdll resolves wine_get_version, "10.0 (Titania)", only with the switch on, for EOS Easy
+ * Anti-Cheat: loader.cpp, maintainer decision 19), does not modify, hook or inspect anti-cheat
  * code, and does not decide for the developer: without the developer's opt-in nothing is redirected.
  * Whether the anti-cheat services accept a runtime that is not Proton is their decision; online use is
  * at the user's own risk (docs/ANTICHEAT.md).
@@ -188,17 +189,18 @@ const std::string &runtime_root(int kind)
     r.state = -1;
     const runtime_desc &d = descs[kind];
     const char *env = getenv(d.env);
+    std::string root;
     if (env && *env) {
-        std::string root = env;
+        root = env;
         while (root.size() > 1 && root.back() == '/') root.pop_back();
-        if (valid_runtime(root, kind)) { r.root = root; __atomic_store_n(&r.state, 1, __ATOMIC_RELEASE); }
-        else tt_log("anticheat: %s=%s is not a %s (no bridge for this architecture there)\n", d.env, env, d.what);
-    } else {
-        r.root = steam_app_dir(d.appid, kind);
-        if (!r.root.empty()) __atomic_store_n(&r.state, 1, __ATOMIC_RELEASE);
-    }
-    if (r.state > 0) {   /* canonical, as module paths are (tt_anticheat_is_bridge compares them) */
-        if (char *real = realpath(r.root.c_str(), nullptr)) { r.root = real; free(real); }
+        if (!valid_runtime(root, kind)) { tt_log("anticheat: %s=%s is not a %s (no bridge for this architecture there)\n", d.env, env, d.what); root.clear(); }
+    } else root = steam_app_dir(d.appid, kind);
+    if (!root.empty()) {
+        /* canonical, as module paths are (tt_anticheat_is_bridge compares them); the string is final before the state
+         * says "found": tt_anticheat_is_bridge reads it without the loader lock (re-check N4) */
+        if (char *real = realpath(root.c_str(), nullptr)) { root = real; free(real); }
+        r.root = root;
+        __atomic_store_n(&r.state, 1, __ATOMIC_RELEASE);
         tt_log("anticheat: %s at %s (experimental)\n", d.what, r.root.c_str());
     }
     return r.root;
@@ -267,8 +269,14 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
     memcpy(out, bridge.c_str(), bridge.size() + 1);
     /* the runtime under the name Steam's Proton gives it in the Linux environment: the BattlEye bridge's Linux half
      * reads PROTON_BATTLEYE_RUNTIME to find BattlEye's client library, and child processes skip the search */
-    const char *cur = getenv(descs[kind].env);
-    if (!cur || root != cur) setenv(descs[kind].env, root.c_str(), 1);
+    {   /* serialised with Titania's other Linux-environment writers (__wine_set_unix_env); native readers rely on
+         * glibc >= 2.40, whose getenv tolerates a concurrent setenv (the array is never freed) (re-check N5) */
+        extern pthread_mutex_t tt_unix_env_lock;
+        pthread_mutex_lock(&tt_unix_env_lock);
+        const char *cur = getenv(descs[kind].env);
+        if (!cur || root != cur) setenv(descs[kind].env, root.c_str(), 1);
+        pthread_mutex_unlock(&tt_unix_env_lock);
+    }
     tt_log("anticheat: %s.dll is served by the %s (%s)\n", lname, descs[kind].what, bridge.c_str());
     return true;
 }
