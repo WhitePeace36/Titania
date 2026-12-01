@@ -370,8 +370,10 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   **Raw input** (`WM_INPUT`) comes from `zwp_relative_pointer` unaccelerated deltas. Registrations
   are kept per usage (`GetRegisteredRawInputDevices`), each with its own target; `RIDEV_NOLEGACY`
   drops the legacy mouse/keyboard messages, `RIDEV_DEVNOTIFY` posts `WM_INPUT_DEVICE_CHANGE`
-  arrivals, `RIDEV_PAGEONLY`/`RIDEV_EXCLUDE` select usages, and without the foreground only
-  `RIDEV_(EX)INPUTSINK` registrations get input (`RIM_INPUTSINK`). `GetRawInputBuffer` takes the
+  arrivals and (controllers) later arrivals/removals, `RIDEV_PAGEONLY`/`RIDEV_EXCLUDE` select usages, and without the foreground only
+  `RIDEV_(EX)INPUTSINK` registrations get input (`RIM_INPUTSINK`); the foreground is the compositor's
+  keyboard focus. A `WM_INPUT` gets its ring entry only once it is queued; on a full queue relative
+  moves are added to the newest queued move. `GetRawInputBuffer` takes the
   thread's `WM_INPUT` messages out of its queue as 64-bit blocks (also for 32-bit processes, which
   are WOW64 ones); `HRAWINPUT`s carry a sequence number, so a taken or overwritten one is invalid.
   **Mouse-look:** Wayland clients can't warp the pointer, so when an app hides the cursor
@@ -1156,9 +1158,11 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   `joyGetDevCaps` A/W, thresholds, and `joySetCapture` posting `MM_JOY1/2*` messages from a window timer.
 - **Polling cost:** `XInputGetState(Ex)` reads a per-slot snapshot published under a sequence
   count, without a lock. `XInputGetBatteryInformation` uses the controller's power supply (as WGI's
-  battery report; NiMH with a level from the charge, wired without one), re-read once a second.
+  battery report; NiMH with a level from the charge, wired without one or while charging on USB): the
+  input thread finds the supply once, a low-priority battery thread reads it when a caller finds the
+  reading a second old; the caller never touches sysfs.
 - **Roadmap:** DirectInput custom forces (`FF_CUSTOM`) and action mapping; raw input HID reports
-  (`WM_INPUT` of type `RIM_TYPEHID`) and hotplug `WM_INPUT_DEVICE_CHANGE` for controllers.
+  (`WM_INPUT` of type `RIM_TYPEHID`).
 
 **Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller
 tools) talks to `/dev/hidraw*`.
