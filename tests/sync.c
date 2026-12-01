@@ -765,8 +765,9 @@ static void CALLBACK timer_apc(void *arg, DWORD low, DWORD high) { (void)low; ti
 static int cmp_ll(const void *a, const void *b) { LONGLONG x = *(const LONGLONG *)a, y = *(const LONGLONG *)b; return x < y ? -1 : x > y; }
 /* high-resolution timers fire on time: frame limiters (4Classic's FpsLock) sleep on one per frame. Bug:
  * the timer thread kept the kernel's default 50 us timer slack, so expiries were ~70 us late (median; a
- * 280 Hz limiter reached 274 fps). Load (a parallel build) can delay a whole series, so the best median
- * of up to five series of 101 waits is checked (a bug adds its slack to every wait of every series). */
+ * 280 Hz limiter reached 274 fps). Load delays most wake-ups of a series (medians of 850 us seen in a
+ * loaded make check, minimum still ~20 us), so the check is the tenth percentile of a series of 101
+ * waits, the best of up to five: the slack bug puts that at 60-70 us in every series, load or not. */
 static void test_timer_precision(void)
 {
     HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -783,12 +784,12 @@ static void test_timer_precision(void)
             late[i] = (b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart - 2000;   /* microseconds */
         }
         qsort(late, 101, sizeof *late, cmp_ll);
-        printf("high-resolution timer: median %lld us late, min %lld\n", late[50], late[0]);
+        printf("high-resolution timer: median %lld us late, min %lld, p10 %lld, p25 %lld\n", late[50], late[0], late[10], late[25]);
         if (late[0] < 0) early = late[0];
-        if (best < 0 || late[50] < best) best = late[50];
+        if (best < 0 || late[10] < best) best = late[10];
     }
     CHECK(early == 0);   /* never early */
-    CHECK(best < 50);    /* was ~70 with the default slack */
+    CHECK(best < 50);    /* 60-70 with the default slack */
     CloseHandle(t);
 }
 

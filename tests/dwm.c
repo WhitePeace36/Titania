@@ -139,25 +139,31 @@ static void test_flush(UINT hz)
     CHECK(apc == 1);
     /* returns at the next vblank: just after the grid's vblank, which is the newest one then.
      * Bug: DwmFlush was a 1 ms sleep, so a DwmFlush loop ran at ~1000 "frames" per second. */
-    DWM_TIMING_INFO t0, t1;
-    DwmFlush();
-    CHECK(timing(&t0));
-    LONGLONG start = qpc();
-    const int N = 30;
-    int late = 0;
-    for (int i = 0; i < N; i++) {
-        CHECK(DwmFlush() == S_OK);
-        DWM_TIMING_INFO t;
-        LONGLONG now = qpc();
-        if (timing(&t) && now - (LONGLONG)t.qpcVBlank > period / 4) late++;   /* woke well after the vblank (load) */
+    /* A loaded machine wakes this thread late now and then: up to three rounds of N calls, the
+     * pacing has to hold in one of them; a DwmFlush off the grid is late in every round. */
+    for (int round = 0; round < 3; round++) {
+        DWM_TIMING_INFO t0, t1;
+        DwmFlush();
+        CHECK(timing(&t0));
+        LONGLONG start = qpc();
+        const int N = 30;
+        int late = 0;
+        for (int i = 0; i < N; i++) {
+            CHECK(DwmFlush() == S_OK);
+            DWM_TIMING_INFO t;
+            LONGLONG now = qpc();
+            if (timing(&t) && now - (LONGLONG)t.qpcVBlank > period / 4) late++;   /* woke well after the vblank (load) */
+        }
+        LONGLONG el = qpc() - start;
+        CHECK(timing(&t1));
+        CHECK(el >= (N - 1) * period);
+        CHECK(t1.cRefresh >= t0.cRefresh + N);
+        printf("DwmFlush: %d calls in %.2f ms (%.3f ms each, period %.3f ms), %d late\n", N, el / 1e4, el / 1e4 / N, period / 1e4, late);
+        if (el <= (N + N / 2) * period && late <= N / 3) break;
+        if (round < 2) continue;
+        CHECK(el <= (N + N / 2) * period);   /* misses under load: generous */
+        CHECK(late <= N / 3);
     }
-    LONGLONG el = qpc() - start;
-    CHECK(timing(&t1));
-    CHECK(el >= (N - 1) * period);
-    CHECK(el <= (N + N / 2) * period);   /* misses under load: generous */
-    CHECK(late <= N / 3);
-    CHECK(t1.cRefresh >= t0.cRefresh + N);
-    printf("DwmFlush: %d calls in %.2f ms (%.3f ms each, period %.3f ms), %d late\n", N, el / 1e4, el / 1e4 / N, period / 1e4, late);
 }
 
 /* ---------------------------------------------------------------- DwmSetPresentParameters */
