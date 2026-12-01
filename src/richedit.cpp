@@ -1959,8 +1959,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return defproc(h, m, wp, lp);
     case 0x0102: {   /* WM_CHAR */
         if (msg_filter(e, &m, &wp, &lp)) return 0;
-        if (!unicode_window(h) && wp >= 0x80 && wp < 0x100) { char b = (char)wp; std::u16string u = cp_decode(1252, &b, 1); wp = u.empty() ? wp : u[0]; }
-        key_char(e, wp);
+        key_char(e, wp);   /* UTF-16: posted so to builtin controls, translated by CallWindowProcA (bug: a 1252 decode for ANSI windows) */
         return 0;
     }
     case 0x0201: case 0x0203: case 0x0202: case 0x0200: case 0x0204: case 0x0205: case 0x0206: case 0x020A: {

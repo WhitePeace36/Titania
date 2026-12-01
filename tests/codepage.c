@@ -726,8 +726,47 @@ static void test_utf7(void)
     CHECK(IsValidCodePage(65000));
 }
 
+/* "editchar <cp> <hex>": a character typed into an EDIT made by CreateWindowExA, plain and under an ANSI
+ * subclass (bug: TranslateMessage posted the ANSI bytes to the builtin control, which took them as
+ * UTF-16 codes: 1252 lost the euro sign, 1251 'ya' became 'y', 932 hiragana became "??") */
+static WPARAM sub_seen[4]; static int sub_n; static WNDPROC sub_old;
+static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_CHAR && sub_n < 4) sub_seen[sub_n++] = w; return CallWindowProcA(sub_old, h, m, w, l); }
+static int test_editchar(UINT cp, WCHAR ch)
+{
+    CHECK(GetACP() == cp);
+    char want[4]; BOOL used = FALSE;
+    int wn = WideCharToMultiByte(CP_ACP, 0, &ch, 1, want, sizeof want, NULL, &used);
+    CHECK(wn >= 1 && !used);
+    for (int subclass = 0; subclass < 2; subclass++) {
+        HWND top = CreateWindowExA(0, "STATIC", "t", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        HWND e = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, top, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(top && e && !IsWindowUnicode(e));
+        sub_n = 0;
+        if (subclass) sub_old = (WNDPROC)SetWindowLongPtrA(e, GWLP_WNDPROC, (LONG_PTR)sub_proc);
+        MSG m;
+        SetForegroundWindow(top); SetFocus(e);
+        INPUT in[2] = { 0 };
+        in[0].type = in[1].type = INPUT_KEYBOARD; in[0].ki.wScan = in[1].ki.wScan = ch;
+        in[0].ki.dwFlags = KEYEVENTF_UNICODE; in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        if (GetFocus() != e || SendInput(2, in, sizeof in[0]) != 2) { printf("note: no keyboard focus, not checked\n"); DestroyWindow(top); continue; }
+        WCHAR w[8] = { 0 }; int n = 0;
+        DWORD end = GetTickCount() + 3000;
+        while (GetTickCount() < end && !(n = GetWindowTextW(e, w, 8))) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); } Sleep(2); }
+        CHECK(n == 1 && w[0] == ch);
+        if (subclass) {   /* the ANSI subclass sees the ANSI bytes, lead byte first */
+            CHECK(sub_n == wn);
+            for (int i = 0; i < sub_n && i < wn; i++) CHECK(sub_seen[i] == (unsigned char)want[i]);
+        }
+        DestroyWindow(top);
+    }
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CODEPAGE EDITCHAR OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "editchar")) return test_editchar((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
     if (argc == 4 && !strcmp(argv[1], "acp")) return test_acp((UINT)atoi(argv[2]), (UINT)atoi(argv[3]));
     test_params();

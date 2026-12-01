@@ -78,7 +78,6 @@ imc *window_ctx(HWND h)
     return &default_imc;
 }
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, m, w, l); }
-BOOL post(HWND h, UINT m, WPARAM w, LPARAM l) { return api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(h, m, w, l); }
 HWND focus_window() { return api<HWND (WINAPI *)(void)>("user32", "GetFocus")(); }
 /* the window a context is used by now: the focus window if it uses it */
 HWND owner_of(imc *c) { HWND f = focus_window(); return f && window_ctx(f) == c ? f : nullptr; }
@@ -149,7 +148,7 @@ void apply(void *p)
         }
         imc *c = thread_disabled(current_tid()) ? nullptr : window_ctx(h);
         if (!c || !c->open) {   /* no IME here: committed text arrives as characters */
-            for (char16_t ch : e->commit) post(h, 0x0102 /* WM_CHAR */, ch, 1);
+            for (char16_t ch : e->commit) { WCHAR c = ch; tt_post_chars(h, 0x0102 /* WM_CHAR */, &c, 1, 1); }   /* an ANSI window: its ANSI bytes (bug: UTF-16 codes) */
         } else {
             bool had_result = !e->commit.empty();
             if (had_result) c->result = e->commit;

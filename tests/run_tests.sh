@@ -235,6 +235,8 @@ run "codepage acp (ACP/OEMCP from the system locale, TITANIA_ACP, console code p
 run "codepage utf8 manifest (activeCodePage UTF-8 makes the ANSI and OEM code page 65001)" "CODEPAGE ACP OK" env TITANIA_LOCALE=ja-JP TITANIA_STRICT=1 ../titania codepage_utf8.exe acp 65001 65001
 run "codepage ansi 932 (A functions in Shift-JIS: files, CRT, ini, environment, registry, shlwapi paths, command line)" "CODEPAGE ANSI OK" env TITANIA_LOCALE=ja-JP TITANIA_STRICT=1 ../titania codepage.exe ansi 932 "$(printf '\343\201\202')"
 run "codepage ansi 1252 (the same in Windows-1252, user32 character functions)" "CODEPAGE ANSI OK" env TITANIA_LOCALE=de-DE TITANIA_STRICT=1 ../titania codepage.exe ansi 1252 "$(printf '\303\244')"
+run "codepage editchar (characters typed into an EDIT made by CreateWindowExA, plain and subclassed: 1252, 1251, 932)" "CODEPAGE EDITCHAR OK" sh -c 'for t in de-DE:1252:20ac ru-RU:1251:44f ja-JP:932:3042; do
+    loc=${t%%:*}; rest=${t#*:}; TITANIA_LOCALE=$loc TITANIA_STRICT=1 ../titania codepage.exe editchar ${rest%%:*} ${rest#*:} | grep -q "CODEPAGE EDITCHAR OK" || { echo "wrong for $loc"; exit 1; }; done; echo CODEPAGE EDITCHAR OK'
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe

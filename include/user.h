@@ -64,6 +64,7 @@ typedef struct tt_window {
     bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */
+    uint8_t ansi_lead;         /* CallWindowProcA to a builtin procedure: a DBCS lead byte waiting for its trail byte */
 } tt_window;
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
@@ -253,6 +254,9 @@ bool tt_post_thread_call_input(tt_thread *t, void (*fn)(void *), void *arg);   /
 /* an input method's Backspaces (key-down, WM_CHAR 8, key-up) and Deletes, then fn(arg) in the order of
  * input, inserted at the head of the window thread's queue (TranslateMessage adds no characters) */
 bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn)(void *), void *arg);
+/* posts WM_(SYS)(DEAD)CHAR for UTF-16 characters: in the ANSI code page (DBCS: lead byte first) when the
+ * window's procedure is an ANSI application procedure, else UTF-16 (builtin controls are Unicode inside) */
+void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp);
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

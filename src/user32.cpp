@@ -296,6 +296,10 @@ tt_window *tt_window_get(HWND h)
 }
 
 static LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);
+/* Titania's own window procedures (builtin controls) are Unicode inside, whichever API made the window */
+extern "C" char __executable_start[], etext[];
+static bool runtime_proc(const void *p) { return (const char *)p >= __executable_start && (const char *)p < etext; }
+static bool is_char_msg(UINT m) { return m == WM_CHAR || m == 0x0103 /* WM_DEADCHAR */ || m == WM_SYSCHAR || m == 0x0107 /* WM_SYSDEADCHAR */; }
 static __thread uint32_t thread_dpi_ctx;      /* 0: the process context (see "DPI & metrics") */
 static uint32_t proc_dpi_ctx;                 /* 0 until set (then never 0 again) */
 static LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
@@ -2612,7 +2616,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         for (LONG i = 0; i < n / 2; i++) send_message(h, 0x0286 /* WM_IME_CHAR */, buf[(size_t)i], 1);
         return 0;
     }
-    case 0x0286: tt_PostMessageW(h, WM_CHAR, wp, lp); return 0;   /* WM_IME_CHAR: the character */
+    case 0x0286: { WCHAR c = (WCHAR)wp; tt_post_chars(h, WM_CHAR, &c, 1, lp); return 0; }   /* WM_IME_CHAR: the character (an ANSI application window: its ANSI bytes) */
     case 0x010D: case 0x010E: case 0x0281: case 0x0282: case 0x0283: case 0x0285: return 0;   /* the other WM_IME_*: no IME window of our own */
     case 0x000B: {   /* WM_SETREDRAW: FALSE clears WS_VISIBLE without hiding (nothing paints), TRUE sets it again */
         tt_window *w = tt_window_get(h);
@@ -2671,6 +2675,23 @@ static WINAPI LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LP
     tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI context */
     if (!win) return p(h, m, w, l);
     return call_proc_in_ctx(win, p, h, m, w, l);
+}
+/* CallWindowProcA: an ANSI subclass handing WM_CHAR & co. on to a builtin control's (Unicode) procedure:
+ * the ANSI byte becomes its UTF-16 character, a DBCS lead byte waits for its trail byte, as Windows'
+ * A->W translation does (bug: the byte reached the control as a UTF-16 code) */
+static WINAPI LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (p && is_char_msg(m) && runtime_proc((const void *)p) && !tt_cp_is_utf8(tt_acp) && w < 0x100) {
+        tt_window *win = tt_window_get(h);
+        char b[2]; int k = 0;
+        if (win && win->ansi_lead) { b[k++] = (char)win->ansi_lead; win->ansi_lead = 0; }
+        b[k++] = (char)w;
+        if (k == 1 && tt_acp_lead((unsigned char)w)) { if (win) win->ansi_lead = (uint8_t)w; return 0; }
+        WCHAR c;
+        if (tt_acp_to_utf16(b, k, &c, 1) != 1) c = 0xFFFD;
+        w = c;
+    }
+    return tt_CallWindowProcW(p, h, m, w, l);
 }
 
 /* ------------------------------------------------------------------ backend events (Wayland thread) */
@@ -2934,18 +2955,24 @@ static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
     }
     return key_chars_pack(c, n, false, sys);
 }
-/* WM_(SYS)(DEAD)CHAR: an ANSI window gets the character in the ANSI code page, a double-byte one as
- * two messages, lead byte first (what GetMessageA does on Windows); with a UTF-8 ANSI code page the
- * UTF-16 code stays */
+/* WM_(SYS)(DEAD)CHAR: an ANSI window with an application procedure gets the character in the ANSI code
+ * page, a double-byte one as two messages, lead byte first (what GetMessageA does on Windows); a builtin
+ * control (Unicode inside; bug: it got the ANSI bytes as UTF-16 codes, 1251 'ya' became 'y') and a
+ * UTF-8 ANSI code page keep the UTF-16 code */
 static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
-    if (!w->unicode && !tt_cp_is_utf8(tt_acp)) {
+    if (!w->unicode && !tt_cp_is_utf8(tt_acp) && !runtime_proc((const void *)w->proc)) {
         char a[16];
         int k = tt_utf16_to_acp(c, n, a, sizeof a);
         for (int i = 0; i < k; i++) queue_post(w->thread, w->hwnd, msg, (unsigned char)a[i], lp);
         return;
     }
     for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, msg, c[i], lp);
+}
+void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp)
+{
+    if (tt_window *w = tt_window_get(h)) post_chars(w, msg, c, n, lp);
+    else for (int i = 0; i < n; i++) tt_PostMessageW(h, msg, c[i], lp);
 }
 /* a key from the compositor (or SendInput): virtual key and characters from the active layout.
  * force_vk: SendInput's own virtual key (VK_NUMPAD5 stays VK_NUMPAD5 without Num Lock) */
@@ -5209,7 +5236,7 @@ TT_EXPORTS("user32", user32,
     TT_X(PeekMessageW), { "PeekMessageA", (void *)tt_PeekMessageW }, TT_X(GetMessageW), { "GetMessageA", (void *)tt_GetMessageW }, TT_X(WaitMessage),
     TT_X(MsgWaitForMultipleObjects), TT_X(MsgWaitForMultipleObjectsEx), TT_X(GetQueueStatus), TT_X(GetInputState),
     TT_X(TranslateMessage), TT_X(DispatchMessageW), { "DispatchMessageA", (void *)tt_DispatchMessageW }, TT_X(SetTimer), TT_X(KillTimer),
-    TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), { "CallWindowProcA", (void *)tt_CallWindowProcW },
+    TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), TT_X(CallWindowProcA),
     TT_X(GetAsyncKeyState), TT_X(GetKeyState), TT_X(GetKeyboardState), TT_X(SetKeyboardState), TT_X(MapVirtualKeyW), TT_X(MapVirtualKeyExW),
     TT_X(MapVirtualKeyA), TT_X(MapVirtualKeyExA), TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout),
     TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout), TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA),
