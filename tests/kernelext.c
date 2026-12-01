@@ -684,7 +684,7 @@ static UINT toggle_period = 1;
 static DWORD WINAPI period_toggler(void *p)   /* timeBeginPeriod/timeEndPeriod as fast as possible */
 {
     (void)p;
-    for (int i = 0; i < 20000 && !kuser_stop; i++) { timeBeginPeriod(toggle_period); timeEndPeriod(toggle_period); }
+    while (!kuser_stop) { timeBeginPeriod(toggle_period); timeEndPeriod(toggle_period); }   /* until the reader has its steps */
     kuser_stop = 1;
     return 0;
 }
@@ -1093,9 +1093,11 @@ static void test_tick_count(int mode)
         toggle_period = round ? 15 : 1;
         kuser_stop = 0;
         HANDLE toggler = CreateThread(NULL, 0, period_toggler, NULL, 0, NULL);
-        int back = 0, ahead = 0, steps = 0, big = 0, blind = 0; ULONGLONG pit = 0, ptc = 0, step = 0, last_change = 0, papi = 0;
+        int back = 0, ahead = 0, steps = 0, big = 0, blind = 0, unseen = 0; ULONGLONG pit = 0, ptc = 0, step = 0, last_change = 0, papi = 0;
         LARGE_INTEGER qf, q, pq = { 0 }; QueryPerformanceFrequency(&qf);
-        for (int i = 0; i < 3000000 && !kuser_stop; i++) {
+        LARGE_INTEGER qstart; QueryPerformanceCounter(&qstart);
+        for (int i = 0; steps + unseen < 100; i++) {
+            if (!(i & 1023)) { LARGE_INTEGER qn; QueryPerformanceCounter(&qn); if (qn.QuadPart - qstart.QuadPart > 5 * qf.QuadPart) break; }   /* 5 s at most */
             ULONGLONG it2; QueryInterruptTime(&it2); ULONGLONG tc2 = page_tick(); ULONGLONG api = GetTickCount64();
             /* a step during which this thread was off the CPU (over 0.5 ms between two reads) says
              * nothing about the page: it does not count (a loaded machine) */
@@ -1104,6 +1106,7 @@ static void test_tick_count(int mode)
             if (tc2 > api) ahead++;
             if (ptc && tc2 != ptc) {
                 if (last_change && !blind) { ULONGLONG d = tc2 - last_change; steps++; if (d > (coarse ? 40u : 8u)) big++; if (d > step) step = d; }
+                else if (last_change) unseen++;
                 last_change = tc2; blind = 0;
             }
             pit = it2; ptc = tc2; papi = api;
@@ -1114,6 +1117,9 @@ static void test_tick_count(int mode)
         CHECK(back == 0 && ahead == 0);
         if (big) printf("note: %d of %d page steps were long (longest %llu ms) while toggling timeBeginPeriod(%u)\n", big, steps, step, toggle_period);
         CHECK(big <= 3 + steps / 20);
+        /* the page has to have been watched: fewer than 10 watched steps only on a loaded machine */
+        if (steps < 10) printf("note: page steps while toggling timeBeginPeriod(%u): no verdict, %d watched, %d with this thread off the CPU\n", toggle_period, steps, unseen);
+        CHECK(steps >= 10 || unseen > steps);
     }
     if (mode == TICK_DEFAULT) test_kuser_updater_sched();
 }

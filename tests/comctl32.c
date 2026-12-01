@@ -1084,13 +1084,29 @@ static void wait_pump(int ms)
     pump_msgs();
 }
 /* pumps until w is visible, up to max_ms: a tooltip shows after its initial delay (a timer), which
- * a loaded machine can deliver late; one that never shows still fails */
+ * a loaded machine can deliver late; one that never shows still fails. The delay itself is checked
+ * against a control: a 10 ms thread timer set at the same moment (a loaded machine delays both); the
+ * tip has to show within 100 ms after the control fired (a 300 or 500 ms delay does not) */
 static BOOL pump_until_visible(HWND w, int max_ms)
 {
-    LARGE_INTEGER f, t0, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
-    do { pump_msgs(); if (IsWindowVisible(w)) return TRUE; Sleep(5); QueryPerformanceCounter(&t); } while ((t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < max_ms);
-    pump_msgs();
-    return IsWindowVisible(w);
+    LARGE_INTEGER f, t0, t, tc = { 0 }; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    UINT_PTR ctl = SetTimer(NULL, 0, 10, NULL);
+    BOOL vis = FALSE;
+    do {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_TIMER && !m.hwnd && m.wParam == ctl) { if (!tc.QuadPart) QueryPerformanceCounter(&tc); continue; }
+            TranslateMessage(&m); DispatchMessageW(&m);
+        }
+        QueryPerformanceCounter(&t);
+        if ((vis = IsWindowVisible(w))) break;
+        Sleep(5);
+    } while ((t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < max_ms);
+    KillTimer(NULL, ctl);
+    if (!vis) return FALSE;
+    LONGLONG after = tc.QuadPart ? (t.QuadPart - tc.QuadPart) * 1000 / f.QuadPart : 0;
+    if (after > 100) printf("tooltip shown %lld ms after a 10 ms control timer\n", after);
+    return after <= 100;
 }
 
 static void test_tooltips(void)

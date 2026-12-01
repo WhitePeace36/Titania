@@ -893,6 +893,7 @@ static void test_play(IDirectSound8 *ds)
      * behind on a loaded machine); the end below checks the rate. Checked while the buffer plays. */
     if (getenv("DSDBG") || !(play > 0 && play <= 44100 * 2 * (in + 40) / 1000))
         printf("play cursor %lu ms in after %lu ms\n", (unsigned long)(play / (44100 * 2 / 1000)), (unsigned long)in);
+    if (in >= 200) printf("note: play cursor after Play: no verdict, Sleep(100) took %lu ms\n", (unsigned long)in);
     if (in < 200) {
         CHECK(play > 0 && play <= 44100 * 2 * (in + 40) / 1000);
         DWORD play2 = play;

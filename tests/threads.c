@@ -228,10 +228,10 @@ static DWORD tick_step(void)
     }
     return best;
 }
-/* tick_step() in one of up to five windows: a loaded machine can keep this thread off the CPU for
- * most of a window and so miss every short step; a page that really ticks coarse (or fine) has
- * that step in every window */
-static int tick_fine(void) { for (int i = 0; i < 5; i++) if (tick_step() <= 2) return 1; return 0; }
+/* tick_step() over up to five windows: a loaded machine can keep this thread off the CPU for most of
+ * a window and so miss every short step. Fine: a majority (3) of the windows saw a step of at most
+ * 2 ms (one late updater step of a coarse page cannot fake that); coarse: one window in range. */
+static int tick_fine(void) { int n = 0; for (int i = 0; i < 5 && n < 3; i++) n += tick_step() <= 2; return n >= 3; }   /* a majority */
 static DWORD tick_coarse(void)
 {
     DWORD s = 0;
