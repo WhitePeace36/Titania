@@ -67,7 +67,12 @@ struct ENVELOPED_ENCODE_INFO_ { DWORD cbSize; ULONG_PTR hCryptProv; ALGID Conten
 constexpr size_t ENVELOPED_V1_SIZE = offsetof(ENVELOPED_ENCODE_INFO_, rgCmsRecipients);
 struct AUX_BITLEN_ { DWORD cbSize, dwBitLen; };   /* CMSG_RC2_AUX_INFO, CMSG_RC4_AUX_INFO */
 struct KEY_TRANS_RECIPIENT_INFO_ { DWORD dwVersion; CERT_ID RecipientId; ALGID KeyEncryptionAlgorithm; BLOB EncryptedKey; };
-struct CMS_RECIPIENT_INFO_ { DWORD dwRecipientChoice; KEY_TRANS_RECIPIENT_INFO_ *pKeyTrans; };
+struct CMS_RECIPIENT_INFO_ { DWORD dwRecipientChoice; KEY_TRANS_RECIPIENT_INFO_ *pKeyTrans; };   /* or pKeyAgree / pMailList */
+struct RECIPIENT_ENCRYPTED_KEY_INFO_ { CERT_ID RecipientId; BLOB EncryptedKey; FT Date; void *pOtherAttr; };
+struct KEY_AGREE_RECIPIENT_INFO_ { DWORD dwVersion, dwOriginatorChoice; union { CERT_ID OriginatorCertId; SPKI OriginatorPublicKeyInfo; };
+                                   BLOB UserKeyingMaterial; ALGID KeyEncryptionAlgorithm; DWORD cRecipientEncryptedKeys;
+                                   RECIPIENT_ENCRYPTED_KEY_INFO_ **rgpRecipientEncryptedKeys; };
+struct MAIL_LIST_RECIPIENT_INFO_ { DWORD dwVersion; BLOB KeyId; ALGID KeyEncryptionAlgorithm; BLOB EncryptedKey; FT Date; void *pOtherAttr; };
 struct DECRYPT_PARA_ { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwKeySpec, dwRecipientIndex; };
 struct KEY_TRANS_DECRYPT_PARA_ { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwKeySpec; KEY_TRANS_RECIPIENT_INFO_ *pKeyTrans; DWORD dwRecipientIndex; };
 struct VERIFY_EX_PARA_ { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwSignerIndex, dwSignerType; void *pvSigner; };
@@ -433,8 +438,18 @@ bytes auth_attrs_hash(const signer_t &s, const EVP_MD *md)
     if (EVP_Digest(a.data(), a.size(), h, &hl, md, NULL) != 1) hl = 0;
     return bytes(h, h + hl);
 }
-struct recipient_t { DWORD version = 0, id_choice = 1; bytes issuer, serial, keyid; algid_t alg; bytes key; };
-bytes recipient_der(const recipient_t &r)
+/* RecipientInfo: key transport (SEQUENCE), key agreement [1], KEK [2] (Windows: mail list),
+ * password [3], other [4]. Only key transport decrypts; the others are kept for the parameters. */
+enum { RC_KEY_TRANS = 1, RC_KEY_AGREE = 2, RC_MAIL_LIST = 3, RC_PASSWORD = 4, RC_OTHER = 5 };
+struct rek_t { DWORD id_choice = 1; bytes issuer, serial, keyid, date, key; };   /* RecipientEncryptedKey */
+struct recipient_t {
+    DWORD choice = RC_KEY_TRANS, version = 0, id_choice = 1; bytes issuer, serial, keyid; algid_t alg; bytes key;
+    /* key agreement: the originator (1 certificate id / 2 public key), UKM, the encrypted keys;
+     * mail list: keyid, date */
+    DWORD orig_choice = 0, orig_id = 1; bytes orig_issuer, orig_serial, orig_keyid; algid_t orig_alg; bytes orig_pub;
+    bytes ukm, date; std::vector<rek_t> reks;
+};
+bytes recipient_der(const recipient_t &r)   /* key transport (the encoder makes no others) */
 {
     bytes v = der_int((long)r.version);
     if (r.id_choice == 2) der_put(v, 0x80, r.keyid);
@@ -443,19 +458,91 @@ bytes recipient_der(const recipient_t &r)
     der_put(v, 0x04, r.key);
     return der_wrap(0x30, v);
 }
+bool read_version(der_reader &r, DWORD &v, DWORD *err)
+{
+    tlv x;
+    if (!r.expect(0x02, x) || x.len > 4) { *err = r.err ? r.err : E_ASN1_LARGE; return false; }
+    v = 0; for (size_t i = 0; i < x.len; i++) v = v << 8 | x.v[i];
+    return true;
+}
+bool read_issuer_serial(const tlv &x, bytes &issuer, bytes &serial, DWORD *err)   /* IssuerAndSerialNumber; serial little-endian */
+{
+    der_reader ri(x.v, x.len); tlv is, sn;
+    if (!ri.expect(0x30, is) || !ri.expect(0x02, sn)) { *err = ri.err; return false; }
+    issuer.assign(is.start, is.start + is.total);
+    serial.assign(sn.v, sn.v + sn.len); std::reverse(serial.begin(), serial.end());
+    return true;
+}
+bool read_kari(const tlv &t, recipient_t &rc, DWORD *err)
+{
+    der_reader r(t.v, t.len); tlv x, o;
+    if (!read_version(r, rc.version, err)) return false;
+    if (!r.expect(0xA0, x)) { *err = r.err; return false; }   /* originator [0] EXPLICIT */
+    der_reader ro(x.v, x.len);
+    if (!ro.next(o)) { *err = ro.err; return false; }
+    if (o.tag == 0x30) { rc.orig_choice = 1; rc.orig_id = 1; if (!read_issuer_serial(o, rc.orig_issuer, rc.orig_serial, err)) return false; }
+    else if (o.tag == 0x80) { rc.orig_choice = 1; rc.orig_id = 2; rc.orig_keyid.assign(o.v, o.v + o.len); }
+    else if (o.tag == 0xA1) {   /* OriginatorPublicKey: algorithm, BIT STRING */
+        der_reader rk(o.v, o.len); tlv a, b;
+        if (!rk.next(a) || !read_algid(a, rc.orig_alg, err) || !rk.expect(0x03, b) || !b.len) { if (rk.err) *err = rk.err; else if (!*err) *err = E_ASN1_CORRUPT; return false; }
+        rc.orig_choice = 2; rc.orig_pub.assign(b.v + 1, b.v + b.len);
+    } else { *err = E_ASN1_BADTAG; return false; }
+    if (r.peek() == 0xA1) {   /* ukm [1] EXPLICIT OCTET STRING */
+        tlv u, uo;
+        if (!r.next(u)) { *err = r.err; return false; }
+        der_reader ru(u.v, u.len);
+        if (!ru.expect(0x04, uo)) { *err = ru.err; return false; }
+        rc.ukm.assign(uo.v, uo.v + uo.len);
+    }
+    if (!r.next(x) || !read_algid(x, rc.alg, err)) { if (r.err) *err = r.err; return false; }
+    if (!r.expect(0x30, x)) { *err = r.err; return false; }
+    der_reader rs(x.v, x.len); tlv e;
+    while (rs.more()) {
+        if (!rs.expect(0x30, e)) { *err = rs.err; return false; }
+        der_reader re(e.v, e.len); tlv id, k; rek_t rk;
+        if (!re.next(id)) { *err = re.err; return false; }
+        if (id.tag == 0x30) { if (!read_issuer_serial(id, rk.issuer, rk.serial, err)) return false; }
+        else if (id.tag == 0xA0) {   /* rKeyId: subjectKeyIdentifier, date OPTIONAL, other OPTIONAL */
+            der_reader rr(id.v, id.len); tlv ki, d;
+            if (!rr.expect(0x04, ki)) { *err = rr.err; return false; }
+            rk.id_choice = 2; rk.keyid.assign(ki.v, ki.v + ki.len);
+            if (rr.peek() == 0x18) { if (!rr.next(d)) { *err = rr.err; return false; } rk.date.assign(d.start, d.start + d.total); }
+        } else { *err = E_ASN1_BADTAG; return false; }
+        if (!re.expect(0x04, k)) { *err = re.err; return false; }
+        rk.key.assign(k.v, k.v + k.len);
+        rc.reks.push_back(std::move(rk));
+    }
+    return true;
+}
+bool read_kekri(const tlv &t, recipient_t &rc, DWORD *err)
+{
+    der_reader r(t.v, t.len); tlv x, ki, d;
+    if (!read_version(r, rc.version, err)) return false;
+    if (!r.expect(0x30, x)) { *err = r.err; return false; }   /* KEKIdentifier: keyIdentifier, date OPTIONAL, other OPTIONAL */
+    der_reader rk(x.v, x.len);
+    if (!rk.expect(0x04, ki)) { *err = rk.err; return false; }
+    rc.keyid.assign(ki.v, ki.v + ki.len);
+    if (rk.peek() == 0x18) { if (!rk.next(d)) { *err = rk.err; return false; } rc.date.assign(d.start, d.start + d.total); }
+    if (!r.next(x) || !read_algid(x, rc.alg, err)) { if (r.err) *err = r.err; return false; }
+    if (!r.expect(0x04, x)) { *err = r.err; return false; }
+    rc.key.assign(x.v, x.v + x.len);
+    return true;
+}
 bool read_recipient(const tlv &t, recipient_t &rc, DWORD *err)
 {
-    if (t.tag != 0x30) { *err = E_ASN1_BADTAG; return false; }   /* KeyTransRecipientInfo only */
+    switch (t.tag) {
+    case 0xA1: rc.choice = RC_KEY_AGREE; return read_kari(t, rc, err);
+    case 0xA2: rc.choice = RC_MAIL_LIST; return read_kekri(t, rc, err);
+    case 0xA3: rc.choice = RC_PASSWORD; return true;   /* kept as a count only (Windows has no structure for it) */
+    case 0xA4: rc.choice = RC_OTHER; return true;
+    case 0x30: break;
+    default: *err = E_ASN1_BADTAG; return false;
+    }
     der_reader r(t.v, t.len); tlv x;
-    if (!r.expect(0x02, x) || x.len > 4) { *err = r.err ? r.err : E_ASN1_LARGE; return false; }
-    rc.version = 0; for (size_t i = 0; i < x.len; i++) rc.version = rc.version << 8 | x.v[i];
+    if (!read_version(r, rc.version, err)) return false;
     if (!r.next(x)) { *err = r.err; return false; }
-    if (x.tag == 0x30) {
-        der_reader ri(x.v, x.len); tlv is, sn;
-        if (!ri.expect(0x30, is) || !ri.expect(0x02, sn)) { *err = ri.err; return false; }
-        rc.id_choice = 1; rc.issuer.assign(is.start, is.start + is.total);
-        rc.serial.assign(sn.v, sn.v + sn.len); std::reverse(rc.serial.begin(), rc.serial.end());
-    } else if (x.tag == 0x80) { rc.id_choice = 2; rc.keyid.assign(x.v, x.v + x.len); }
+    if (x.tag == 0x30) { rc.id_choice = 1; if (!read_issuer_serial(x, rc.issuer, rc.serial, err)) return false; }
+    else if (x.tag == 0x80) { rc.id_choice = 2; rc.keyid.assign(x.v, x.v + x.len); }
     else { *err = E_ASN1_BADTAG; return false; }
     if (!r.next(x) || !read_algid(x, rc.alg, err)) { if (r.err) *err = r.err; return false; }
     if (!r.expect(0x04, x)) { *err = r.err; return false; }
@@ -1549,21 +1636,86 @@ BOOL attrs_out(const std::vector<attr_t> &a, void *buf, DWORD *len)
     if (a.empty()) return fail(E_ATTRIBUTES_MISSING);
     return decode_out(x509_type(48 /* PKCS_ATTRIBUTES */), attrs_der(a, 0x31), buf, len);
 }
-BOOL recipient_out(const recipient_t &r, void *buf, DWORD *len)   /* CMSG_CMS_RECIPIENT_INFO (key transport) */
+/* a GeneralizedTime (DER as it came) as a FILETIME; zero when absent or bad */
+FT gtime_ft(const bytes &der)
 {
+    FT ft{};
+    if (der.empty()) return ft;
+    DWORD l = sizeof ft;
+    if (!api<decode_t>("crypt32", "CryptDecodeObjectEx")(0x10001, x509_type(30 /* X509_CHOICE_OF_TIME */), der.data(), (DWORD)der.size(), 0, nullptr, &ft, &l)) ft = FT{};
+    return ft;
+}
+void cert_id_pack(packer &p, CERT_ID *id, DWORD choice, const bytes &issuer, const bytes &serial, const bytes &keyid)
+{
+    if (id) id->dwIdChoice = choice;
+    if (choice == 1) { p.blob(id ? &id->IssuerSerialNumber.Issuer : nullptr, issuer.data(), issuer.size()); p.blob(id ? &id->IssuerSerialNumber.SerialNumber : nullptr, serial.data(), serial.size()); }
+    else p.blob(id ? &id->KeyId : nullptr, keyid.data(), keyid.size());
+}
+void algid_pack(packer &p, ALGID *a, const algid_t &al)
+{
+    char *o = p.str(al.oid);
+    if (a) a->pszObjId = o;
+    p.blob(a ? &a->Parameters : nullptr, al.par.data(), al.par.size());
+}
+/* CMSG_CMS_RECIPIENT_INFO: key transport, key agreement or mail list (KEK) */
+BOOL recipient_out(const recipient_t &r, void *buf, DWORD *len)
+{
+    if (r.choice > RC_MAIL_LIST) return fail(E_UNKNOWN_ALGO);   /* password / other recipients: no Windows structure */
     return fill_out(buf, len, [&](packer &p) {
         CMS_RECIPIENT_INFO_ *ri = p.alloc<CMS_RECIPIENT_INFO_>();
-        KEY_TRANS_RECIPIENT_INFO_ *kt = p.alloc<KEY_TRANS_RECIPIENT_INFO_>();
-        if (ri) { ri->dwRecipientChoice = 1; ri->pKeyTrans = kt; }
-        if (kt) { kt->dwVersion = r.version; kt->RecipientId.dwIdChoice = r.id_choice; }
-        if (r.id_choice == 1) { p.blob(kt ? &kt->RecipientId.IssuerSerialNumber.Issuer : nullptr, r.issuer.data(), r.issuer.size()); p.blob(kt ? &kt->RecipientId.IssuerSerialNumber.SerialNumber : nullptr, r.serial.data(), r.serial.size()); }
-        else p.blob(kt ? &kt->RecipientId.KeyId : nullptr, r.keyid.data(), r.keyid.size());
-        char *o = p.str(r.alg.oid);
-        if (kt) kt->KeyEncryptionAlgorithm.pszObjId = o;
-        p.blob(kt ? &kt->KeyEncryptionAlgorithm.Parameters : nullptr, r.alg.par.data(), r.alg.par.size());
-        p.blob(kt ? &kt->EncryptedKey : nullptr, r.key.data(), r.key.size());
+        if (ri) ri->dwRecipientChoice = r.choice;
+        if (r.choice == RC_KEY_TRANS) {
+            KEY_TRANS_RECIPIENT_INFO_ *kt = p.alloc<KEY_TRANS_RECIPIENT_INFO_>();
+            if (ri) ri->pKeyTrans = kt;
+            if (kt) kt->dwVersion = r.version;
+            cert_id_pack(p, kt ? &kt->RecipientId : nullptr, r.id_choice, r.issuer, r.serial, r.keyid);
+            algid_pack(p, kt ? &kt->KeyEncryptionAlgorithm : nullptr, r.alg);
+            p.blob(kt ? &kt->EncryptedKey : nullptr, r.key.data(), r.key.size());
+        } else if (r.choice == RC_MAIL_LIST) {
+            MAIL_LIST_RECIPIENT_INFO_ *ml = p.alloc<MAIL_LIST_RECIPIENT_INFO_>();
+            if (ri) ri->pKeyTrans = (KEY_TRANS_RECIPIENT_INFO_ *)ml;
+            if (ml) { ml->dwVersion = r.version; ml->Date = gtime_ft(r.date); }
+            p.blob(ml ? &ml->KeyId : nullptr, r.keyid.data(), r.keyid.size());
+            algid_pack(p, ml ? &ml->KeyEncryptionAlgorithm : nullptr, r.alg);
+            p.blob(ml ? &ml->EncryptedKey : nullptr, r.key.data(), r.key.size());
+        } else {
+            KEY_AGREE_RECIPIENT_INFO_ *ka = p.alloc<KEY_AGREE_RECIPIENT_INFO_>();
+            if (ri) ri->pKeyTrans = (KEY_TRANS_RECIPIENT_INFO_ *)ka;
+            if (ka) { ka->dwVersion = r.version; ka->dwOriginatorChoice = r.orig_choice; ka->cRecipientEncryptedKeys = (DWORD)r.reks.size(); }
+            if (r.orig_choice == 1) cert_id_pack(p, ka ? &ka->OriginatorCertId : nullptr, r.orig_id, r.orig_issuer, r.orig_serial, r.orig_keyid);
+            else {
+                algid_pack(p, ka ? &ka->OriginatorPublicKeyInfo.Algorithm : nullptr, r.orig_alg);
+                BYTE *pk = p.bytes(r.orig_pub.data(), r.orig_pub.size());
+                if (ka) { ka->OriginatorPublicKeyInfo.PublicKey.cbData = (DWORD)r.orig_pub.size(); ka->OriginatorPublicKeyInfo.PublicKey.pbData = pk; }
+            }
+            p.blob(ka ? &ka->UserKeyingMaterial : nullptr, r.ukm.data(), r.ukm.size());
+            algid_pack(p, ka ? &ka->KeyEncryptionAlgorithm : nullptr, r.alg);
+            RECIPIENT_ENCRYPTED_KEY_INFO_ **arr = p.alloc<RECIPIENT_ENCRYPTED_KEY_INFO_ *>(r.reks.size());
+            if (ka) ka->rgpRecipientEncryptedKeys = arr;
+            for (size_t i = 0; i < r.reks.size(); i++) {
+                const rek_t &k = r.reks[i];
+                RECIPIENT_ENCRYPTED_KEY_INFO_ *e = p.alloc<RECIPIENT_ENCRYPTED_KEY_INFO_>();
+                if (arr) arr[i] = e;
+                if (e) e->Date = gtime_ft(k.date);
+                cert_id_pack(p, e ? &e->RecipientId : nullptr, k.id_choice, k.issuer, k.serial, k.keyid);
+                p.blob(e ? &e->EncryptedKey : nullptr, k.key.data(), k.key.size());
+            }
+        }
         return p.pos;
     });
+}
+/* the PKCS #7 recipient parameters and CMSG_CTRL_DECRYPT count key transport recipients only:
+ * the message index of the i-th of them, -1 when there is none */
+int key_trans_at(const msg_t *m, DWORD i)
+{
+    for (size_t k = 0; k < m->recipients.size(); k++) if (m->recipients[k].choice == RC_KEY_TRANS && !i--) return (int)k;
+    return -1;
+}
+DWORD key_trans_count(const msg_t *m, size_t below = SIZE_MAX)
+{
+    DWORD c = 0;
+    for (size_t k = 0; k < m->recipients.size() && k < below; k++) if (m->recipients[k].choice == RC_KEY_TRANS) c++;
+    return c;
 }
 const bytes *signer_digest(msg_t *m, DWORD i)
 {
@@ -1718,15 +1870,20 @@ BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
         case P_INNER: return put_bytes(m->inner.c_str(), m->inner.size() + 1, buf, len);
         case P_VERSION: return dword_out(m->version, buf, len);
         case P_ENVELOPE_ALG: if (!m->have_ce) return fail(E_INVALID_MSG_TYPE); return algid_out(m->ce_alg, false, buf, len);
-        case P_RECIPIENT_COUNT: case P_CMS_RECIPIENT_COUNT: return dword_out((DWORD)m->recipients.size(), buf, len);
-        case P_RECIPIENT_INDEX: case P_CMS_RECIPIENT_INDEX: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(m->recipient_index, buf, len);
+        case P_RECIPIENT_COUNT: return dword_out(key_trans_count(m), buf, len);   /* key transport only (the CMS count has all) */
+        case P_CMS_RECIPIENT_COUNT: return dword_out((DWORD)m->recipients.size(), buf, len);
+        case P_CMS_RECIPIENT_INDEX: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(m->recipient_index, buf, len);
+        case P_RECIPIENT_INDEX: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(key_trans_count(m, m->recipient_index), buf, len);
         case P_CMS_RECIPIENT_EKI: if (!m->decrypted) return fail(E_NOT_DECRYPTED); return dword_out(0, buf, len);
-        case P_RECIPIENT_INFO: case P_CMS_RECIPIENT_INFO: {
-            if (index >= m->recipients.size()) return fail(E_INVALID_INDEX);
-            const recipient_t &r = m->recipients[index];
-            if (type == P_RECIPIENT_INFO) return cert_info_out(r.id_choice, r.issuer, r.serial, r.keyid, buf, len);
-            return recipient_out(r, buf, len);
+        case P_RECIPIENT_INFO: {   /* the index-th key transport recipient */
+            int k = key_trans_at(m, index);
+            if (k < 0) return fail(E_INVALID_INDEX);
+            const recipient_t &r = m->recipients[k];
+            return cert_info_out(r.id_choice, r.issuer, r.serial, r.keyid, buf, len);
         }
+        case P_CMS_RECIPIENT_INFO:
+            if (index >= m->recipients.size()) return fail(E_INVALID_INDEX);
+            return recipient_out(m->recipients[index], buf, len);
         case P_UNPROTECTED_ATTR: return attrs_out(m->unprotected, buf, len);
         case P_CERT_COUNT: return dword_out((DWORD)m->certs.size(), buf, len);
         case P_CRL_COUNT: return dword_out((DWORD)m->crls.size(), buf, len);
@@ -1932,11 +2089,12 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (!d || d->cbSize != sizeof *d) return fail(E_INVALIDARG_);
         if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
         if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
-        if (d->dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
+        int k = key_trans_at(m, d->dwRecipientIndex);   /* the index of CMSG_RECIPIENT_INFO_PARAM: key transport only */
+        if (k < 0) return fail(E_INVALID_INDEX);
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
         if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
-        const recipient_t &r = m->recipients[d->dwRecipientIndex];
-        if (!decrypt_with(m, d->hCryptProv, d->dwKeySpec, r.alg, r.key, d->dwRecipientIndex)) return FALSE;
+        const recipient_t &r = m->recipients[k];
+        if (!decrypt_with(m, d->hCryptProv, d->dwKeySpec, r.alg, r.key, (DWORD)k)) return FALSE;
         if (flags & F_RELEASE) m->release_provs.push_back(d->hCryptProv);
         return TRUE;
     }

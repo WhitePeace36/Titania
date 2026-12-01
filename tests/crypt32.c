@@ -3127,6 +3127,100 @@ static void test_cmsg_decode_regressions(PCCERT_CONTEXT leaf)
     CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), E_INVALIDARG);
     kt.RecipientId.dwIdChoice = CERT_ID_KEY_IDENTIFIER;
     CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), E_INVALIDARG);   /* an empty key identifier */
+
+    /* bug: an enveloped message with a recipient that is not key transport (key agreement [1], KEK [2],
+     * password [3]) failed to decode with CRYPT_E_ASN1_BADTAG, even when it also had the user's RSA
+     * recipient. Built from an envelope for leaf: recipients kari, ktri (leaf), kekri, pwri. */
+    {
+        static BYTE env[4096], out[4096], t1[1024], t2[1024], rset[2048];
+        DWORD el = sizeof env;
+        CERT_INFO *rec1[1] = { leaf->pCertInfo };
+        CMSG_ENVELOPED_ENCODE_INFO e1; memset(&e1, 0, sizeof e1);
+        e1.cbSize = sizeof e1; e1.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC; e1.cRecipients = 1; e1.rgpRecipients = rec1;
+        h = CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &e1, NULL, NULL);
+        CHECK(h && CryptMsgUpdate(h, (const BYTE *)"mixed", 5, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, env, &el));
+        CryptMsgClose(h);
+        /* ContentInfo { OID, [0] { EnvelopedData { version, SET recipients, ECI } } } */
+        DWORD hl0, hl1, hl2, hlv, hls;
+        der_len(env, &hl0); DWORD p = hl0;
+        DWORD oidl = der_len(env + p, &hl1) + hl1; DWORD oid_at = p; p += oidl;
+        der_len(env + p, &hl1); p += hl1;   /* [0] */
+        der_len(env + p, &hl2); p += hl2;   /* EnvelopedData */
+        DWORD vl = der_len(env + p, &hlv) + hlv; p += vl;
+        DWORD sl = der_len(env + p, &hls); DWORD ktri_at = p + hls, ktri_l = sl; p += hls + sl;
+        DWORD rest_at = p, rest_l = el - p;   /* ECI (definite lengths: everything to the end) */
+        /* kari: version 3, originator public key, ukm "uk", alg, one key for rKeyId 01 02 */
+        BYTE *q = t1; DWORD n;
+        static const BYTE kari_body_a[] = { 0x02, 0x01, 0x03,
+            0xA0, 0x11, 0xA1, 0x0F, 0x30, 0x09, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x03, 0x02, 0x00, 0x04,
+            0xA1, 0x04, 0x04, 0x02, 'u', 'k',
+            0x30, 0x05, 0x06, 0x03, 0x2A, 0x03, 0x04,
+            0x30, 0x0D, 0x30, 0x0B, 0xA0, 0x04, 0x04, 0x02, 0x01, 0x02, 0x04, 0x03, 'k', 'k', 'k' };
+        n = der_tlv(q, 0xA1, kari_body_a, sizeof kari_body_a); q += n;
+        memcpy(q, env + ktri_at, ktri_l); q += ktri_l;
+        static const BYTE kekri_body[] = { 0x02, 0x01, 0x04,
+            0x30, 0x15, 0x04, 0x02, 'k', 'i', 0x18, 0x0F, '2', '0', '2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+            0x30, 0x05, 0x06, 0x03, 0x2A, 0x03, 0x05, 0x04, 0x02, 'e', 'k' };
+        q += der_tlv(q, 0xA2, kekri_body, sizeof kekri_body);
+        static const BYTE pwri_body[] = { 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2A, 0x03, 0x06, 0x04, 0x01, 0x00 };
+        q += der_tlv(q, 0xA3, pwri_body, sizeof pwri_body);
+        DWORD rl = der_tlv(rset, 0x31, t1, (DWORD)(q - t1));
+        /* EnvelopedData version 2 (RFC 5652: other recipient types), recipients, the rest */
+        q = t2; *q++ = 0x02; *q++ = 0x01; *q++ = 0x02;
+        memcpy(q, rset, rl); q += rl; memcpy(q, env + rest_at, rest_l); q += rest_l;
+        DWORD edl = der_tlv(t1, 0x30, t2, (DWORD)(q - t2));
+        DWORD xl = der_tlv(t2, 0xA0, t1, edl);
+        memcpy(t1, env + oid_at, oidl); memcpy(t1 + oidl, t2, xl);
+        DWORD ml2 = der_tlv(out, 0x30, t1, oidl + xl);
+        h = dec(out, ml2, 0);
+        CHECK(h != NULL);
+        if (h) {
+            CHECK(param_dword(h, CMSG_CMS_RECIPIENT_COUNT_PARAM) == 4);
+            CHECK(param_dword(h, CMSG_RECIPIENT_COUNT_PARAM) == 1);   /* key transport only */
+            l = sizeof es; CHECK(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 0, es, &l));
+            CMSG_CMS_RECIPIENT_INFO *ri = (CMSG_CMS_RECIPIENT_INFO *)es;
+            CHECK(ri->dwRecipientChoice == CMSG_KEY_AGREE_RECIPIENT);
+            if (ri->dwRecipientChoice == CMSG_KEY_AGREE_RECIPIENT) {
+                CMSG_KEY_AGREE_RECIPIENT_INFO *ka = ri->pKeyAgree;
+                CHECK(ka->dwVersion == 3 && ka->dwOriginatorChoice == CMSG_KEY_AGREE_ORIGINATOR_PUBLIC_KEY &&
+                      !strcmp(ka->OriginatorPublicKeyInfo.Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY) &&
+                      ka->OriginatorPublicKeyInfo.PublicKey.cbData == 1 && ka->OriginatorPublicKeyInfo.PublicKey.pbData[0] == 0x04);
+                CHECK(ka->UserKeyingMaterial.cbData == 2 && memeq(ka->UserKeyingMaterial.pbData, "uk", 2) && !strcmp(ka->KeyEncryptionAlgorithm.pszObjId, "1.2.3.4"));
+                CHECK(ka->cRecipientEncryptedKeys == 1 && ka->rgpRecipientEncryptedKeys[0]->RecipientId.dwIdChoice == CERT_ID_KEY_IDENTIFIER &&
+                      ka->rgpRecipientEncryptedKeys[0]->RecipientId.KeyId.cbData == 2 && ka->rgpRecipientEncryptedKeys[0]->EncryptedKey.cbData == 3);
+            }
+            l = sizeof es; CHECK(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 2, es, &l) && ri->dwRecipientChoice == CMSG_MAIL_LIST_RECIPIENT);
+            if (ri->dwRecipientChoice == CMSG_MAIL_LIST_RECIPIENT) {
+                CMSG_MAIL_LIST_RECIPIENT_INFO *mli = ri->pMailList;
+                SYSTEMTIME st; FileTimeToSystemTime(&mli->Date, &st);
+                CHECK(mli->dwVersion == 4 && mli->KeyId.cbData == 2 && memeq(mli->KeyId.pbData, "ki", 2) && st.wYear == 2025 &&
+                      mli->EncryptedKey.cbData == 2 && !strcmp(mli->KeyEncryptionAlgorithm.pszObjId, "1.2.3.5"));
+            }
+            l = sizeof es; CHECK(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 1, es, &l) && ri->dwRecipientChoice == CMSG_KEY_TRANS_RECIPIENT);
+            l = sizeof es; CHECKERR(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 3, es, &l), CRYPT_E_UNKNOWN_ALGO);   /* password: no structure */
+            l = sizeof es; CHECK(CryptMsgGetParam(h, CMSG_RECIPIENT_INFO_PARAM, 0, es, &l) && CertCompareCertificateName(X509_ASN_ENCODING, &((CERT_INFO *)es)->Issuer, &leaf->pCertInfo->Issuer));
+            l = sizeof es; CHECKERR(CryptMsgGetParam(h, CMSG_RECIPIENT_INFO_PARAM, 1, es, &l), CRYPT_E_INVALID_INDEX);
+            CMSG_CTRL_DECRYPT_PARA dp1 = { sizeof dp1, kh, spec, 1 };
+            CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp1), CRYPT_E_INVALID_INDEX);   /* key transport index */
+            dp1.dwRecipientIndex = 0;
+            CHECK(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp1));
+            l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 5 && memeq(buf, "mixed", 5));
+            CHECK(param_dword(h, CMSG_RECIPIENT_INDEX_PARAM) == 0 && param_dword(h, CMSG_CMS_RECIPIENT_INDEX_PARAM) == 1);
+            CryptMsgClose(h);
+        }
+        /* and the one-call API finds the user's recipient */
+        HCERTSTORE st1 = leaf->hCertStore;
+        CRYPT_DECRYPT_MESSAGE_PARA dmp = { sizeof dmp, ENC, 1, &st1 };
+        l = sizeof buf; CHECK(CryptDecryptMessage(&dmp, out, ml2, buf, &l, NULL) && l == 5 && memeq(buf, "mixed", 5));
+        /* streamed, byte by byte */
+        a = (struct acc *)calloc(1, sizeof *a); so.pvArg = a;
+        h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+        ok = h != NULL;
+        for (DWORD i = 0; ok && i < ml2; i++) ok = CryptMsgUpdate(h, out + i, 1, i + 1 == ml2);
+        CHECK(ok && param_dword(h, CMSG_CMS_RECIPIENT_COUNT_PARAM) == 4);
+        if (h) CryptMsgClose(h);
+        free(a);
+    }
     if (fr) { if (spec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(kh); else CryptReleaseContext(kh, 0); }
 }
 static void test_messages(void)
