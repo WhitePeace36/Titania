@@ -859,8 +859,10 @@ static void redist_mix_warning(const char *lname)
     }
 }
 extern int tt_redist_is_trigger(const char *lname);
+static __thread bool found_in_wine;   /* the last search_dll hit was the Wine fallback (search_wine_dll) */
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
+    found_in_wine = false;
     char fname[128];
     snprintf(fname, sizeof fname, "%s", name);
     if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
@@ -897,11 +899,12 @@ static bool search_dll(const char *name, char *out, size_t outsz)
         }
         free(path);
     }
-    return search_wine_dll(fname, out, outsz);
+    return found_in_wine = search_wine_dll(fname, out, outsz);
 }
 
 static bool find_dll(const char *name, char *out, size_t outsz)
 {
+    found_in_wine = false;
     if (!strchr(name, '\\') && !strchr(name, '/') && tt_sxs_find_dll(sxs_importer, name, out, outsz)) return true;
     return search_dll(name, out, outsz);
 }
@@ -1336,6 +1339,13 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             have_file = find_dll(name, path, sizeof path);
             if (have_file) redist_mix_warning(lname);
         }
+        /* only Wine's PE copy (d3dx9_43 of a system Wine) has the name: that is a fallback below Microsoft's
+         * redistributable, which installs as if nothing had been found (now, when Titania has no builtin
+         * of it; Wine's copy serves when the install fails) */
+        else if (have_file && found_in_wine && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
+            tt_sxs_flush();
+            have_file = find_dll(name, path, sizeof path);
+        }
     }
     if (have_file) {
         TT_TRACE("loading native %s from %s\n", name, path);
@@ -1668,7 +1678,7 @@ static bool resolve_imports(tt_module *m)
             sxs_importer = m;
             bool there = find_dll(dll, found, sizeof found);
             sxs_importer = prev;
-            if (!there && tt_redist_dll_missing(lname, 0, loading_exe_imports)) { tt_sxs_flush(); redist_mix_warning(lname); }
+            if ((!there || found_in_wine) && tt_redist_dll_missing(lname, 0, loading_exe_imports)) { tt_sxs_flush(); redist_mix_warning(lname); }
         }
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
