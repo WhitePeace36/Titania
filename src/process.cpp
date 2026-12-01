@@ -1311,6 +1311,38 @@ static void apply_thread(tt_thread *t)
     }
 }
 void tt_thread_apply_affinity(tt_thread *t) { apply_thread(t); }
+/* The process affinity mask covers every thread of the process: the Linux threads that are not Windows threads
+ * as well (the process's original thread, which waits in main() and is what `taskset -p <pid>` and
+ * /proc/<pid>/status show; Titania's service threads; threads of host libraries). Bug: SetProcessAffinityMask
+ * reached only the Windows threads; the original thread and everything host code ran stayed on all CPUs.
+ * Called with tt_threads_lock held (the listed threads are skipped: apply_thread did them, with their own masks). */
+static bool host_affinity_applied;
+static void apply_host_threads(void)
+{
+    uint64_t m = process_mask();
+    cpu_set_t set; const cpu_set_t *use;
+    if (m != system_mask()) {
+        CPU_ZERO(&set);
+        for (unsigned i = 0; i < 64; i++)
+            if (m >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set); }
+        if (!CPU_COUNT(&set)) return;
+        use = &set; host_affinity_applied = true;
+    } else {   /* back to every CPU: the startup set, if Titania narrowed it before */
+        extern const cpu_set_t *tt_startup_affinity(void);
+        if (!host_affinity_applied || !(use = tt_startup_affinity())) return;
+        host_affinity_applied = false;
+    }
+    DIR *d = opendir("/proc/self/task");
+    if (!d) { sched_setaffinity(getpid(), sizeof *use, use); return; }   /* at least the original thread */
+    while (struct dirent *e = readdir(d)) {
+        pid_t tid = (pid_t)atoi(e->d_name);
+        if (tid <= 0) continue;
+        bool windows = false;
+        for (tt_thread *t = tt_threads; t && !windows; t = t->next) windows = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid;
+        if (!windows) sched_setaffinity(tid, sizeof *use, use);
+    }
+    closedir(d);
+}
 static tt_thread *thread_of(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
@@ -1391,6 +1423,7 @@ static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
     proc_affinity = m;
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) { if (t->affinity && !(t->affinity & m)) t->affinity = 0; apply_thread(t); }
+    apply_host_threads();
     pthread_mutex_unlock(&tt_threads_lock);
     return TRUE;
 }

@@ -86,6 +86,35 @@ static int suspend_tests(void)
 static int pfails;
 #define PCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); pfails++; } } while (0)
 static DWORD WINAPI idle_thread(void *p) { WaitForSingleObject((HANDLE)p, INFINITE); return 0; }
+/* the CPUs Linux lets a task of this process run on ("0-13", "3"): /proc/self/task/<tid>/status */
+static int task_affinity(DWORD tid, char list[64])
+{
+    char path[64], line[256]; int ok = 0;
+    snprintf(path, sizeof path, "/proc/self/task/%lu/status", (unsigned long)tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "Cpus_allowed_list: %63s", list) == 1) { ok = 1; break; }
+    fclose(f);
+    return ok;
+}
+/* the tasks of the process; *differ: those whose CPU list is not `list` */
+static int tasks_not_on(const char *list, int *differ)
+{
+    WIN32_FIND_DATAA fd; int n = 0; char l[64];
+    HANDLE h = FindFirstFileA("Z:\\proc\\self\\task\\*", &fd);
+    *differ = 0;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.cFileName[0] < '0' || fd.cFileName[0] > '9') continue;
+        if (!task_affinity(strtoul(fd.cFileName, NULL, 10), l)) continue;   /* ended meanwhile */
+        n++;
+        if (strcmp(l, list)) { (*differ)++; printf("task %s runs on %s, not %s\n", fd.cFileName, l, list); }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
+
 static int test_priority_affinity(void)
 {
     HANDLE me = GetCurrentThread(), bad = (HANDLE)(ULONG_PTR)0xdead0;
@@ -132,6 +161,28 @@ static int test_priority_affinity(void)
     SetLastError(0);
     PCHECK(!SetThreadAffinityMask(me, 2) && GetLastError() == ERROR_INVALID_PARAMETER || sm == 1);   /* outside the process mask */
     PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
+    /* The process mask reaches every Linux thread of the process, not only the Windows threads. Bug: the
+     * process's original thread (the pid: what taskset -p and /proc/<pid>/status show) and Titania's own
+     * threads stayed on every CPU. */
+    if (sm != 1) {
+        char before[64], list[64], now[64]; int n, differ;
+        PCHECK(task_affinity(GetCurrentProcessId(), before) && (strchr(before, '-') || strchr(before, ',')));
+        PCHECK(SetProcessAffinityMask(GetCurrentProcess(), 1));
+        PCHECK(task_affinity(GetCurrentProcessId(), list) && !strchr(list, '-') && !strchr(list, ','));   /* one CPU */
+        n = tasks_not_on(list, &differ);
+        PCHECK(n >= 2 && differ == 0);                                            /* every task, this thread and the original one among them */
+        PCHECK(GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm == 1);
+        PCHECK(SetProcessAffinityMask(GetCurrentProcess(), 3));                       /* two CPUs: the thread mask stays inside */
+        PCHECK(SetThreadAffinityMask(me, 2) != 0);
+        PCHECK(task_affinity(GetCurrentProcessId(), now) && (strchr(now, '-') || strchr(now, ',')));   /* the original thread: the process mask */
+        PCHECK(task_affinity(GetCurrentThreadId(), list) && !strchr(list, '-') && !strchr(list, ','));   /* this thread: its own */
+        PCHECK(SetThreadAffinityMask(me, 3) == 2);
+        PCHECK(task_affinity(GetCurrentThreadId(), list) && !strcmp(list, now));
+        PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
+        PCHECK(SetThreadAffinityMask(me, sm) == 3);
+        PCHECK(task_affinity(GetCurrentProcessId(), now) && !strcmp(now, before));     /* back on what it had */
+        PCHECK(tasks_not_on(before, &differ) >= 2 && differ == 0);
+    }
     return pfails;
 }
 /* TlsAlloc/TlsFree (Wine's kernel32/tests/thread.c values) */
