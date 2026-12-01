@@ -384,16 +384,21 @@ out=$(runp "$P" redist_load.exe D3DX9_43.dll redist_r)
 ck "LoadLibrary(d3dx9_43.dll) without the runtime: installed at that call, then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED D3DX9_43.dll native C:.windows.$ARCHDIR.d3dx9_43.dll" && printf "%s" "$out" | grep -q "redist_r=100" &&
     grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) now" "$T/err" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 P=$T/dxt2; oldp "$P"
-out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe xaudio2_7.dll)
-ck "LoadLibrary(xaudio2_7.dll): the builtin now, the runtime in the background" 'printf "%s" "$out" | grep -q "^LOADED xaudio2_7.dll builtin" &&
-    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) into this prefix in the background: xaudio2_7.dll is wanted" "$T/err"'
+out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe d3dcompiler_43.dll)
+ck "LoadLibrary(d3dcompiler_43.dll): the builtin now, the runtime in the background" 'printf "%s" "$out" | grep -q "^LOADED d3dcompiler_43.dll builtin" &&
+    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) into this prefix in the background: d3dcompiler_43.dll is wanted" "$T/err"'
 i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
-out=$(runp "$P" redist_load.exe xaudio2_7.dll redist_p)
-ck "after it: Microsoft's xaudio2_7.dll wins over the builtin" 'lstate "$P" directx installed && printf "%s" "$out" | grep -qi "^LOADED xaudio2_7.dll native C:.windows.$ARCHDIR.xaudio2_7.dll" && printf "%s" "$out" | grep -q "redist_p=101"'
+out=$(runp "$P" redist_load.exe d3dcompiler_43.dll redist_p)
+ck "after it: Microsoft's d3dcompiler_43.dll wins over the builtin" 'lstate "$P" directx installed && printf "%s" "$out" | grep -qi "^LOADED d3dcompiler_43.dll native C:.windows.$ARCHDIR.d3dcompiler_43.dll" && printf "%s" "$out" | grep -q "redist_p=101"'
+# 64-bit XAudio2 2.0-2.7 of the redistributable packs pointers into 43 bits: the builtin, even when it is installed
+out=$(runp "$P" redist_load.exe XAudio2_7.dll redist_p)
+ck "64-bit xaudio2_7.dll: the builtin although Microsoft's file is there (the installed file's export is not there)" '[ "$ARCHDIR" = SysWOW64 ] || printf "%s" "$out" | grep -q "^redist_p=-1"'
+out=$(TITANIA_DLLOVERRIDES=xaudio2_7=n runp "$P" redist_load.exe XAudio2_7.dll redist_p)
+ck "TITANIA_DLLOVERRIDES=xaudio2_7=n: the native file" 'printf "%s" "$out" | grep -qi "^LOADED XAudio2_7.dll native C:.windows.$ARCHDIR.xaudio2_7.dll" && printf "%s" "$out" | grep -q "^redist_p=101"'
 P=$T/dxt3; oldp "$P"
-for d in xinput1_3.dll xinput9_1_0.dll xaudio2_8.dll xaudio2_9.dll d3dcompiler_47.dll d3dcompiler_46.dll x3daudio1_8.dll d3dx9.dll; do
+for d in xinput1_3.dll xinput9_1_0.dll xaudio2_7.dll xaudio2_8.dll xaudio2_9.dll d3dcompiler_47.dll d3dcompiler_46.dll x3daudio1_8.dll d3dx9.dll; do
     out=$(runp "$P" redist_load.exe $d)
-    ck "$d (a Windows DLL, or XInput: always the builtin) starts no install" '! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ]'
+    ck "$d (a Windows DLL, or XInput and 64-bit XAudio2 2.7: always the builtin) starts no install" '! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ]'
 done
 # Wine's PE d3dx9 (TITANIA_WINE_DLLS) has the name: a fallback below Microsoft's runtime, which installs as if
 # nothing had been found; when the install fails, Wine's copy serves

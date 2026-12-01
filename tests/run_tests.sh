@@ -97,6 +97,11 @@ if [ "$B" = build ]; then
     *"VCREDIST NATIVE SKIP"*) skip "vcredist native" "$(printf '%s' "$VN" | sed -n 's/.*VCREDIST NATIVE SKIP: //p')" ;;
     *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
     esac
+    DN=$(sh tests/redist_dx_native.sh "$B" 2>&1)
+    case "$DN" in
+    *"REDIST DX NATIVE SKIP"*) skip "redist dx native" "$(printf '%s' "$DN" | sed -n 's/.*REDIST DX NATIVE SKIP: //p')" ;;
+    *) run "redist dx native (Microsoft's DirectX June 2010 package: DXSETUP on setupapi/cabinets/WOW64; D3DX, D3DCompile, XAudio2 2.7 on its DLLs)" "REDIST DX NATIVE OK" printf '%s\n' "$DN" ;;
+    esac
 fi
 # the C++ runtime tests below run on the builtins: nothing above put Microsoft's runtime into the shared prefix
 if vc_dirty "$TITANIA_PREFIX"; then fail=$((fail+1)); echo "  FAIL  the shared test prefix has no Microsoft VC++ runtime ($TITANIA_PREFIX has one)"
