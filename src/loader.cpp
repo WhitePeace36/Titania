@@ -123,7 +123,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "riched20", "user32" }, { "riched32", "user32" }, { "msftedit", "user32" },
     { "opengl32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
     /* media and input */
-    { "winmm", "user32" }, { "avrt", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },
+    { "winmm", "user32" }, { "avrt", "user32" }, { "httpapi", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
     /* network and web */
     { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "winhttp", "user32" },
