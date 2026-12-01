@@ -206,11 +206,9 @@ std::vector<std::string> tt_proton_wine_dirs(void)
 std::string tt_proton_fonts_dir(void) { proton_init(); return proton_root.empty() ? "" : proton_root + "/share/fonts"; }
 
 /* process start: environment the components expect, and the switches that change the runtime */
-void tt_anticheat_process_init(void);   /* anticheat.cpp */
 void tt_proton_process_init(void)
 {
     proton_init();
-    tt_anticheat_process_init();
     tt_proton_heap_zero = env_on("PROTON_HEAP_ZERO_MEMORY");
     tt_proton_force_laa = env_on("PROTON_FORCE_LARGE_ADDRESS_AWARE");
     if (!proton_root.empty() && nvapi_enabled()) {

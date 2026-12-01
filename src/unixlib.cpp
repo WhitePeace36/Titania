@@ -8,8 +8,8 @@
  *             The handle is the address of the library's __wine_unix_call_funcs table; a call
  *             runs funcs[code](args) directly on the calling thread (Titania has no separate unix
  *             stack or syscall frame to switch to).
- *   Library   x86_64-windows/foo.dll -> x86_64-unix/foo.so next to it, else foo.so in the DLL's own
- *             directory (the anti-cheat runtimes, src/anticheat.cpp), else the unix directories of
+ *   Library   x86_64-windows/foo.dll -> x86_64-unix/foo.so next to it, for an anti-cheat runtime's bridge
+ *             (src/anticheat.cpp) foo.so in the DLL's own directory, else the unix directories of
  *             an installed Proton or Wine. The .so needs "ntdll.so": Titania's own empty ntdll.so
  *             (built next to the titania binary, soname ntdll.so) is loaded first so the dependency
  *             is satisfied, and the functions Wine's unix ntdll provides are exported by the titania
@@ -35,6 +35,7 @@
 #include <vector>
 
 std::vector<std::string> tt_proton_wine_dirs(void);   /* proton.cpp */
+bool tt_anticheat_is_bridge(const char *unix_path);   /* anticheat.cpp */
 
 namespace {
 
@@ -116,7 +117,7 @@ const unixlib_entry_t *lib_for_module(const void *base)
     std::vector<std::string> cands;
     size_t w = dir.rfind("-windows");
     if (w != std::string::npos) cands.push_back(dir.substr(0, w) + "-unix/" + so);
-    cands.push_back(dir + "/" + so);                        /* beside the PE file: the Proton EasyAntiCheat Runtime's v2/lib64 */
+    if (tt_anticheat_is_bridge(m->unix_path)) cands.push_back(dir + "/" + so);   /* an anti-cheat runtime's bridge: beside the DLL */
     for (auto &d : unix_dirs()) cands.push_back(d + "/" + so);
     for (auto &c : cands) if (exists(c)) return load_lib(c);
     return nullptr;

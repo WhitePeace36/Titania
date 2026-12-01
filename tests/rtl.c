@@ -948,14 +948,21 @@ static void test_builtin_export_dir(void)
         HMODULE (WINAPI *gmh)(const char *) = (HMODULE (WINAPI *)(const char *))export_by_walk(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA", &d);
         CHECK(pid && pid() == GetCurrentProcessId());
         CHECK(gmh && gmh("ntdll.dll") == GetModuleHandleA("ntdll.dll") && !gmh("nosuchmodule.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
-        /* a data export: the 32-bit directory has it; a 64-bit thunk cannot stand for data, so it is left out there
-         * (GetProcAddress resolves it on both) */
-        void *disp = export_by_walk(GetModuleHandleA("ntdll.dll"), "__wine_unix_call_dispatcher", &d);
-        CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_unix_call_dispatcher") != NULL);
+        /* the helpers Proton's components look up by name are not names of Windows' DLLs: GetProcAddress resolves
+         * them, the directories do not list them (review 88 M1) */
+        static const struct { const char *dll, *name; } hidden[] = { { "ntdll.dll", "__wine_unix_call_dispatcher" }, { "ntdll.dll", "__wine_unix_call" },
+            { "kernel32.dll", "wine_get_unix_file_name" }, { "ntdll.dll", "__wine_get_unix_env" } };
+        for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
+            HMODULE m = GetModuleHandleA(hidden[i].dll);
+            CHECK(GetProcAddress(m, hidden[i].name) != NULL && !export_by_walk(m, hidden[i].name, &d));
+        }
+        /* a data export (the CRT's variables in ntdll): the 32-bit directory has it; a 64-bit thunk cannot stand
+         * for data, so it is left out there */
+        void *data = export_by_walk(GetModuleHandleA("ntdll.dll"), "_fltused", &d);
 #ifdef _WIN64
-        CHECK(!disp);
+        CHECK(!data);
 #else
-        CHECK(disp == (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_unix_call_dispatcher"));
+        CHECK(!data || data == (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "_fltused"));
 #endif
     }
     HMODULE k = GetModuleHandleA("kernel32.dll");

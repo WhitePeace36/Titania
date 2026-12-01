@@ -4,8 +4,10 @@
  *                                 returns 1), the runtime's bridge (2, and its Linux half must reach the game's
  *                                 Linux library), or nothing
  *   launch CMDLINE                CreateProcess, wait; its exit code must be 0
- *   eos-parent EXE DIR            set the two variables Wine keeps for the EOS bootstrapper, start EXE in DIR
- *   eos-boot 0|1                  (the stand-in bootstrapper) expect the handling off/on; then start the "game"
+ *   eos-parent EXE DIR|-          set the two variables Wine keeps for the EOS bootstrapper, start EXE in DIR
+ *                                 (-: no directory given)
+ *   eos-boot 0|1 0|1              (the stand-in bootstrapper) expect the handling off/on and to run in another/its
+ *                                 own directory; then start the "game"
  *                                 as the real one does: Linux system calls issued from this Windows program
  *   eos-game 0|1                  (started that way) expect the variables absent/present
  *   be-game ARG...                (a game behind a BattlEye launcher) say how it was started: by the builtin
@@ -102,15 +104,15 @@ static int run(char *cmdline, const char *dir)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (int)code;
 }
-static void cmd_eos_boot(int on)
+static void cmd_eos_boot(int on, int own_dir)
 {
     char exe[MAX_PATH], cwd[MAX_PATH];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     *strrchr(exe, '\\') = 0;
     GetCurrentDirectoryA(MAX_PATH, cwd);
     size_t l = strlen(cwd); if (l > 3 && cwd[l - 1] == '\\') cwd[l - 1] = 0;
-    /* on: started in its own directory whatever the caller asked for, the two variables in the Linux environment */
-    CHECK(!_stricmp(exe, cwd) == !!on);
+    /* on: started in its own directory unless the caller named one, the two variables in the Linux environment */
+    CHECK(!_stricmp(exe, cwd) == !!own_dir);
     const char *v = linux_env("UPLAY_ARGUMENTS"), *r = linux_env("UPC_GAME_STARTER_RUNNING");
     if (on) CHECK(v && !strcmp(v, "-upc_arg \"x y\"") && r && !strcmp(r, "1"));
     else CHECK(!v && !r);
@@ -167,10 +169,10 @@ int main(int argc, char **argv)
             SetEnvironmentVariableA("UPLAY_ARGUMENTS", "-upc_arg \"x y\"");
             SetEnvironmentVariableA("UPC_GAME_STARTER_RUNNING", "1");
             CHECK(!linux_env("UPLAY_ARGUMENTS"));   /* the Windows environment is not the Linux one */
-            CHECK(run(argv[i + 1], argv[i + 2]) == 0);
+            CHECK(run(argv[i + 1], strcmp(argv[i + 2], "-") ? argv[i + 2] : NULL) == 0);
             i += 2;
         }
-        else if (!strcmp(argv[i], "eos-boot") && i + 1 < argc) { cmd_eos_boot(argv[i + 1][0] == '1'); i++; }
+        else if (!strcmp(argv[i], "eos-boot") && i + 2 < argc) { cmd_eos_boot(argv[i + 1][0] == '1', argv[i + 2][0] == '1'); i += 2; }
         else if (!strcmp(argv[i], "eos-game") && i + 1 < argc) {
             /* a fresh Titania process: its Windows environment comes from the Linux one */
             char v[64] = "";

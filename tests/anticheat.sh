@@ -43,9 +43,9 @@ steam() {  # HOME STATEFLAGS INSTALLDIR
 H=$T/home; steam "$H" 4 "Proton EasyAntiCheat Runtime"; runtime "$H/library2/steamapps/common/Proton EasyAntiCheat Runtime"
 EMPTY=$T/home-empty; mkdir -p "$EMPTY"
 
-# 1. off by default: the game's own DLL, whatever is installed; the log says how to turn the support on
+# 1. off by default: the game's own DLL, whatever is installed (review 88 L4: silent, no stub in the prefix)
 out=$(run "$H" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
-ck "without TITANIA_ANTICHEAT=1 nothing is redirected" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "TITANIA_ANTICHEAT=1" "$T/err" && ! grep -q "is served by" "$T/err"'
+ck "without TITANIA_ANTICHEAT=1 nothing is redirected, nothing is said, no belauncher stub is installed" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "anticheat" "$T/err" && [ ! -e "$TITANIA_PREFIX/drive_c/windows/system32/belauncher.exe" ]'
 out=$(run "$H" TITANIA_ANTICHEAT=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
 ck "TITANIA_ANTICHEAT=0 is off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$H" TITANIA_ANTICHEAT=yes PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
@@ -97,12 +97,14 @@ ck "PROTON_EAC_LAUNCHER_PROCESS in the environment" 'printf "%s" "$out" | grep -
 #    environment, Linux system calls from its code, the game started by fork+execve sees the variables. Off: none of it
 cp "$B/tests/anticheat.exe" "$T/game/start_protected_game.exe"; cp "$FIX/anticheat_eos.exe" "$T/game/eos_by_resource.exe"
 for boot in start_protected_game.exe eos_by_resource.exe; do
-    out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/$boot")\" eos-boot 1" "$(w "$T/elsewhere")")
+    out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/$boot")\" eos-boot 1 1" -)
     ck "EOS bootstrapper $boot" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 done
-out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0" "$(w "$T/elsewhere")")
+out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 1 0" "$(w "$T/elsewhere")")
+ck "EOS bootstrapper: a directory the caller names stays (review 88 L3)" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0 0" -)
 ck "EOS bootstrapper with the switch off: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
-out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/anticheat_other.exe")\" eos-boot 0" "$(w "$T/elsewhere")")
+out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/anticheat_other.exe")\" eos-boot 0 0" -)
 ck "another program is not the bootstrapper" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # 10. BattlEye: the runtime's beclient bridge (laid out like Steam app 1161040: v1/lib64/wine/beclient_x64.dll and
 #     .so, the Linux client at the top) is preferred whenever the runtime is there (Proton's beclient=b,n); its Linux

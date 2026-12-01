@@ -414,7 +414,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     }
     /* Easy Anti-Cheat's EOS bootstrapper (start_protected_game.exe; only with TITANIA_ANTICHEAT=1, src/anticheat.cpp)
      * starts the game with Linux system calls of its own instead of CreateProcess, from the directory it runs in
-     * and with its Linux environment. So it runs in its own directory (the game's), as under Proton, and the two
+     * and with its Linux environment. So, unless the caller names a directory, it runs in its own (the game's), and the two
      * variables Ubisoft's launcher sets for the game in the Windows environment go into its Linux environment. */
     int ac_launcher = tt_anticheat_launcher(exe.c_str());
     bool eos_bootstrapper = ac_launcher == 2;
@@ -435,7 +435,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         }
         free(orig);
     }
-    if (eos_bootstrapper) { size_t sl = exe.find_last_of('/'); if (sl != std::string::npos && sl) cwd = exe.substr(0, sl); }
+    if (eos_bootstrapper && !dir) { size_t sl = exe.find_last_of('/'); if (sl != std::string::npos && sl) cwd = exe.substr(0, sl); }   /* a directory the caller names stays */
 
     /* inherited handles: the explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST or every inheritable one */
     std::vector<tt_inherit_entry> inh;

@@ -623,6 +623,9 @@ static bool has_export_dir(const char *lname)
 extern "C" char __executable_start[], etext[];   /* the Linux binary's code */
 static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
 #endif
+/* the unix-library and path helpers Proton's components look up by name (__wine_unix_call, wine_get_unix_file_name,
+ * ...): GetProcAddress resolves them, a directory of Windows' DLLs does not list them */
+static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7); }
 /* the exports builtin_lookup_scan(dll) finds, in its order (first wins) */
 static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bool (*keep)(const char *))
 {
@@ -634,7 +637,7 @@ static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bo
                       : group && builtin_group(t->dll) && !strcmp(builtin_group(t->dll), group);
             if (!take) continue;
             for (size_t i = 0; i < t->count; i++)
-                if (t->exports[i].name[0] != '#' && t->exports[i].fn && (!keep || keep(t->exports[i].name))) ex.push_back(&t->exports[i]);
+                if (t->exports[i].name[0] != '#' && t->exports[i].fn && !wine_internal_name(t->exports[i].name) && (!keep || keep(t->exports[i].name))) ex.push_back(&t->exports[i]);
         }
 }
 static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n); }

@@ -19,7 +19,9 @@
  *   Runtime   PROTON_EAC_RUNTIME / PROTON_BATTLEYE_RUNTIME (the variables Steam's Proton sets; a user may
  *             set them), else the user's Steam installation: every library of
  *             steamapps/libraryfolders.vdf, appmanifest_<id>.acf (fully installed), its installdir
- *             under steamapps/common. Titania never ships or downloads a runtime.
+ *             under steamapps/common. Titania never ships or downloads a runtime. The search runs
+ *             once per process and only when a program loads an anti-cheat client DLL or starts a
+ *             BattlEye launcher: a program without anti-cheat pays nothing for the switch.
  *             A game's "BattlEye Launcher" (BEService's front end, by its version resource) is replaced by
  *             the builtin system32\belauncher.exe below, which does what Proton's open-source belauncher
  *             does: read BattlEye\BELauncher.ini, start the game with BEArg appended, report the
@@ -187,13 +189,16 @@ const std::string &runtime_root(int kind)
     if (env && *env) {
         std::string root = env;
         while (root.size() > 1 && root.back() == '/') root.pop_back();
-        if (valid_runtime(root, kind)) { r.root = root; r.state = 1; }
+        if (valid_runtime(root, kind)) { r.root = root; __atomic_store_n(&r.state, 1, __ATOMIC_RELEASE); }
         else tt_log("anticheat: %s=%s is not a %s (no bridge for this architecture there)\n", d.env, env, d.what);
     } else {
         r.root = steam_app_dir(d.appid, kind);
-        if (!r.root.empty()) r.state = 1;
+        if (!r.root.empty()) __atomic_store_n(&r.state, 1, __ATOMIC_RELEASE);
     }
-    if (r.state > 0) tt_log("anticheat: %s at %s (experimental)\n", d.what, r.root.c_str());
+    if (r.state > 0) {   /* canonical, as module paths are (tt_anticheat_is_bridge compares them) */
+        if (char *real = realpath(r.root.c_str(), nullptr)) { r.root = real; free(real); }
+        tt_log("anticheat: %s at %s (experimental)\n", d.what, r.root.c_str());
+    }
     return r.root;
 }
 
@@ -228,20 +233,6 @@ bool tt_anticheat_enabled(void)
     return state > 0;
 }
 
-/* process start (proton.cpp, single-threaded): with the switch on, the runtimes found in the Steam libraries are
- * named in the Linux environment as Steam's Proton names them. The BattlEye bridge's Linux half reads
- * PROTON_BATTLEYE_RUNTIME to find the BattlEye client library (<runtime>/BEClient_x64.so); child processes
- * inherit both and skip the search. */
-void tt_anticheat_process_init(void)
-{
-    if (!tt_anticheat_enabled()) return;
-    tt::ScopedLock l(tt_loader_lock);
-    for (int kind = 0; kind < AC_COUNT; kind++) {
-        const std::string &root = runtime_root(kind);
-        if (!root.empty()) setenv(descs[kind].env, root.c_str(), 1);
-    }
-}
-
 /* loader.cpp (loader lock held): the bridge to load in place of an anti-cheat client DLL.
  * lname: the DLL's lowercase name without .dll; found: the file the search found for it (the game's
  * own DLL) or NULL. True with the bridge's path in out. */
@@ -250,7 +241,8 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
     bool eac = !strcmp(lname, "easyanticheat_x64") || !strcmp(lname, "easyanticheat_x86") || !strcmp(lname, "easyanticheat");
     bool be = !eac && (!strcmp(lname, "beclient") || !strcmp(lname, "beclient_x64"));
     if (!eac && !be) return false;
-    static bool hint_off, hint_runtime[AC_COUNT];
+    if (!tt_anticheat_enabled()) return false;   /* off: nothing is looked at */
+    static bool hint_runtime[AC_COUNT];
     std::string bridge;
     if (!found) return false;   /* a bridge stands in for a DLL the game has, never for a missing one */
     if (eac) {
@@ -259,13 +251,8 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
         size_t sl = dir.find_last_of('/');
         dir = sl == std::string::npos ? "." : dir.substr(0, sl);
         if (!find_ci(dir, std::string(!strcmp(lname, "easyanticheat") ? "easyanticheat_x64" : lname) + ".so", so)) return false;
-        if (!tt_anticheat_enabled()) {
-            once(hint_off, "anticheat: %s is next to %s: this game supports Easy Anti-Cheat on Linux through the Proton EasyAntiCheat Runtime. "
-                 "TITANIA_ANTICHEAT=1 turns Titania's experimental support on (see docs/ANTICHEAT.md first)\n", so.c_str(), found);
-            return false;
-        }
         if (eac_launcher_process()) return false;
-    } else if (!tt_anticheat_enabled()) return false;
+    }
     int kind = eac ? AC_EAC : AC_BATTLEYE;
     const std::string &root = runtime_root(kind);
     if (root.empty()) {
@@ -276,8 +263,21 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
     if (!bridge_in(root, kind, std::string(lname) + ".dll", bridge)) return false;
     if (bridge.size() >= n) return false;
     memcpy(out, bridge.c_str(), bridge.size() + 1);
+    /* the runtime under the name Steam's Proton gives it in the Linux environment: the BattlEye bridge's Linux half
+     * reads PROTON_BATTLEYE_RUNTIME to find BattlEye's client library, and child processes skip the search */
+    const char *cur = getenv(descs[kind].env);
+    if (!cur || root != cur) setenv(descs[kind].env, root.c_str(), 1);
     tt_log("anticheat: %s.dll is served by the %s (%s)\n", lname, descs[kind].what, bridge.c_str());
     return true;
+}
+
+/* unixlib.cpp: a DLL of a runtime found above: its Linux half is beside it, not in an <arch>-unix directory */
+bool tt_anticheat_is_bridge(const char *unix_path)
+{
+    if (!unix_path || !tt_anticheat_enabled()) return false;
+    for (const runtime_state &r : runtimes)
+        if (__atomic_load_n(&r.state, __ATOMIC_ACQUIRE) > 0 && !strncmp(unix_path, r.root.c_str(), r.root.size()) && unix_path[r.root.size()] == '/') return true;
+    return false;
 }
 
 /* spawn.cpp: what kind of anti-cheat launcher a program about to be started is.

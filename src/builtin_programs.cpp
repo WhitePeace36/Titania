@@ -74,8 +74,10 @@ void write_stub(const char *path, bool pe64, const char *name)
 /* the stubs of every builtin program in a prefix (cheap when they are there) */
 void tt_builtin_programs_install(const char *prefix)
 {
+    extern bool tt_anticheat_enabled(void);
     char p[4096];
     for (const Program &pr : programs) {
+        if (pr.entry == tt_belauncher_main && !tt_anticheat_enabled()) continue;   /* only with the anti-cheat support on */
         snprintf(p, sizeof p, "%s/drive_c/windows/system32/%s.exe", prefix, pr.name);
         write_stub(p, true, pr.name);
         snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.exe", prefix, pr.name);

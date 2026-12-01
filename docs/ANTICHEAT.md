@@ -25,13 +25,14 @@ Steam-installed runtime. It ships, downloads and modifies no anti-cheat or bridg
   bridge for the process's architecture, else nothing is used), otherwise every Steam library listed
   in `steamapps/libraryfolders.vdf` of `~/.local/share/Steam`, `~/.steam/root`, `~/.steam/steam` or the
   Flatpak Steam: `appmanifest_<id>.acf` must say fully installed, its `installdir` under
-  `steamapps/common` must hold the bridge. Found runtimes are put into the Linux environment under the
-  two variable names at process start (BattlEye's bridge reads `PROTON_BATTLEYE_RUNTIME` itself).
+  `steamapps/common` must hold the bridge. The search runs once per process, and only when a program
+  loads an anti-cheat client DLL or starts a BattlEye launcher; a runtime in use is then named in the
+  Linux environment (BattlEye's bridge reads `PROTON_BATTLEYE_RUNTIME` itself; child processes inherit it).
 - **The bridge module** carries the game DLL's path (`GetModuleFileName`), as the game asked for it;
   its file and Linux half are the runtime's. `TITANIA_DLLOVERRIDES=easyanticheat_x64=n` keeps the
   game's own DLL.
-- **Without the switch** nothing is redirected and no launcher is touched. If a game ships the EAC
-  opt-in file, the log says once that the switch exists.
+- **Without the switch** nothing is redirected, no launcher is touched, nothing is searched or logged,
+  and the prefix gets no `belauncher.exe`.
 - **32-bit games**: the unix-library host (`src/unixlib.cpp`) loads i386 libraries in the 32-bit
   runtime, so the 32-bit bridges load too.
 
@@ -42,6 +43,8 @@ Listed with `nm -D` / `objdump -p` from the Steam-installed files; nothing was e
 - EAC bridge Linux half (`v2/lib64/easyanticheat_x64.so`, `lib32/easyanticheat_x86.so`): needs a
   library named `ntdll.so` but imports no symbol from it (libc, libdl, libpthread only); exports
   `__wine_unix_call_funcs`.
+- (The names Proton's components look up, such as `__wine_unix_call` or `wine_get_unix_file_name`, are
+  resolved by `GetProcAddress` but are not listed in the builtin DLLs' export directories.)
 - EAC bridge DLL: `kernel32` (`GetModuleFileNameW`, `GetModuleHandleA`, `GetProcAddress`, heap, timers,
   `wine_get_unix_file_name`), `ntdll` (`NtQueryVirtualMemory`, `_vsnprintf`; by name `__wine_unix_call`
   and, optionally, the `__wine_dbg_*` helpers), `ucrtbase` string functions.
