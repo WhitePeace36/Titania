@@ -854,6 +854,167 @@ static void test_lockbytes(void)
     CHECK(got == NULL);
 }
 
+/* ---- WinRT: restricted error info, activation factory registration, apartment ids/shutdown,
+ * WindowsStringHasEmbeddedNull (all unresolved before) ---- */
+typedef struct HSTRING__ *HSTRX;
+typedef struct IRestrictedErrorInfoC IRestrictedErrorInfoC;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IRestrictedErrorInfoC *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(IRestrictedErrorInfoC *);
+    ULONG (WINAPI *Release)(IRestrictedErrorInfoC *);
+    HRESULT (WINAPI *GetErrorDetails)(IRestrictedErrorInfoC *, BSTR *, HRESULT *, BSTR *, BSTR *);
+    HRESULT (WINAPI *GetReference)(IRestrictedErrorInfoC *, BSTR *);
+} IRestrictedErrorInfoCVtbl;
+struct IRestrictedErrorInfoC { const IRestrictedErrorInfoCVtbl *lpVtbl; };
+static const GUID IID_IRestrictedErrorInfoC = { 0x82BA7092, 0x4C88, 0x427D, { 0xA7, 0xBC, 0x16, 0xDD, 0x93, 0xFE, 0xB6, 0x7E } };
+static const GUID IID_IActivationFactoryC = { 0x00000035, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+/* a program's own activation factory: QueryInterface, AddRef, Release, GetIids, GetRuntimeClassName, GetTrustLevel, ActivateInstance */
+typedef struct { void **vtbl; LONG refs; int activations; } FakeFactory;
+static HRESULT WINAPI ff_qi(FakeFactory *f, REFIID iid, void **out) { if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IActivationFactoryC)) { *out = f; f->refs++; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI ff_addref(FakeFactory *f) { return ++f->refs; }
+static ULONG WINAPI ff_release(FakeFactory *f) { return --f->refs; }
+static HRESULT WINAPI ff_notimpl(void) { return E_NOTIMPL; }
+static HRESULT WINAPI ff_activate(FakeFactory *f, IUnknown **out) { f->activations++; f->refs++; *out = (IUnknown *)f; return S_OK; }
+static void *ff_vtbl[] = { (void *)ff_qi, (void *)ff_addref, (void *)ff_release, (void *)ff_notimpl, (void *)ff_notimpl, (void *)ff_notimpl, (void *)ff_activate };
+static FakeFactory fake_factory = { ff_vtbl, 1, 0 };
+static int factory_calls;
+static HRESULT WINAPI get_fake_factory(HSTRX cls, void **out) { (void)cls; factory_calls++; fake_factory.refs++; *out = &fake_factory; return S_OK; }
+/* IApartmentShutdown: QueryInterface, AddRef, Release, OnUninitialize */
+typedef struct { void **vtbl; LONG refs; UINT64 got; int calls; } FakeShutdown;
+static HRESULT WINAPI fs_qi(FakeShutdown *f, REFIID iid, void **out) { (void)iid; *out = f; f->refs++; return S_OK; }
+static ULONG WINAPI fs_addref(FakeShutdown *f) { return ++f->refs; }
+static ULONG WINAPI fs_release(FakeShutdown *f) { return --f->refs; }
+static void WINAPI fs_onuninit(FakeShutdown *f, UINT64 id) { f->got = id; f->calls++; }
+static void *fs_vtbl[] = { (void *)fs_qi, (void *)fs_addref, (void *)fs_release, (void *)fs_onuninit };
+static void test_winrt_runtime(void)
+{
+    HMODULE cb = LoadLibraryA("combase.dll");
+    CHECK(cb != NULL);
+    if (!cb) return;
+#define RT(ret, name, ...) ret (WINAPI *p##name)(__VA_ARGS__) = (void *)GetProcAddress(cb, #name); CHECK(p##name != NULL)
+    RT(HRESULT, WindowsCreateString, const WCHAR *, UINT32, HSTRX *);
+    RT(HRESULT, WindowsDeleteString, HSTRX);
+    RT(HRESULT, WindowsStringHasEmbeddedNull, HSTRX, BOOL *);
+    RT(BOOL, RoOriginateError, HRESULT, HSTRX);
+    RT(BOOL, RoOriginateErrorW, HRESULT, UINT, const WCHAR *);
+    RT(BOOL, RoTransformError, HRESULT, HRESULT, HSTRX);
+    RT(HRESULT, GetRestrictedErrorInfo, IRestrictedErrorInfoC **);
+    RT(HRESULT, SetRestrictedErrorInfo, IRestrictedErrorInfoC *);
+    RT(HRESULT, RoRegisterActivationFactories, HSTRX *, void **, UINT32, void **);
+    RT(void, RoRevokeActivationFactories, void *);
+    RT(HRESULT, RoGetActivationFactory, HSTRX, REFIID, void **);
+    RT(HRESULT, RoActivateInstance, HSTRX, IUnknown **);
+    RT(HRESULT, RoGetApartmentIdentifier, UINT64 *);
+    RT(HRESULT, RoRegisterForApartmentShutdown, void *, UINT64 *, void **);
+    RT(HRESULT, RoUnregisterForApartmentShutdown, void *);
+#undef RT
+    if (fails) return;
+    /* WindowsStringHasEmbeddedNull */
+    HSTRX a = NULL, b = NULL; BOOL has = 7;
+    CHECK_HR(pWindowsCreateString(L"a\0b", 3, &a), S_OK);
+    CHECK_HR(pWindowsStringHasEmbeddedNull(a, &has), S_OK);
+    CHECK(has == TRUE);
+    CHECK_HR(pWindowsCreateString(L"abc", 3, &b), S_OK);
+    CHECK_HR(pWindowsStringHasEmbeddedNull(b, &has), S_OK);
+    CHECK(has == FALSE);
+    CHECK_HR(pWindowsStringHasEmbeddedNull(NULL, &has), S_OK);
+    CHECK(has == FALSE);
+    CHECK_HR(pWindowsStringHasEmbeddedNull(b, NULL), E_INVALIDARG);
+    pWindowsDeleteString(a);
+    /* RoOriginateError: a failure becomes the thread's restricted error */
+    IRestrictedErrorInfoC *re = (void *)1;
+    CHECK(!pRoOriginateError(S_OK, b));
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_FALSE);
+    CHECK(re == NULL);
+    CHECK(pRoOriginateError(E_FAIL, b));
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_OK);
+    if (re) {
+        BSTR d = NULL, r = NULL, sid = (BSTR)1; HRESULT e = 0;
+        CHECK_HR(re->lpVtbl->GetErrorDetails(re, &d, &e, &r, &sid), S_OK);
+        CHECK(e == E_FAIL && r && !wcscmp(r, L"abc") && sid == NULL && d != NULL);
+        SysFreeString(d); SysFreeString(r);
+        /* SetRestrictedErrorInfo shares the slot with GetErrorInfo */
+        CHECK_HR(pSetRestrictedErrorInfo(re), S_OK);
+        IErrorInfo *ei = NULL;
+        CHECK_HR(GetErrorInfo(0, &ei), S_OK);
+        CHECK((void *)ei == (void *)re);
+        if (ei) IErrorInfo_Release(ei);
+        re->lpVtbl->Release(re);
+    }
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_FALSE);                                 /* taken */
+    CHECK_HR(pGetRestrictedErrorInfo(NULL), E_POINTER);
+    /* a plain error object is no restricted one: S_FALSE, and it is gone */
+    ILockBytes *plain = NULL;
+    CreateILockBytesOnHGlobal(NULL, TRUE, &plain);
+    SetErrorInfo(0, (IErrorInfo *)plain);
+    re = (void *)1;
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_FALSE);
+    CHECK(re == NULL);
+    CHECK(ILockBytes_Release(plain) == 0);
+    /* RoOriginateErrorW: cch limits the message */
+    CHECK(pRoOriginateErrorW(E_INVALIDARG, 3, L"abcdef"));
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_OK);
+    if (re) {
+        BSTR d = NULL, r = NULL, sid = NULL; HRESULT e = 0;
+        re->lpVtbl->GetErrorDetails(re, &d, &e, &r, &sid);
+        CHECK(e == E_INVALIDARG && r && !wcscmp(r, L"abc"));
+        SysFreeString(d); SysFreeString(r);
+        re->lpVtbl->Release(re);
+    }
+    /* RoTransformError */
+    CHECK(!pRoTransformError(E_FAIL, E_FAIL, b));
+    CHECK(!pRoTransformError(S_OK, S_FALSE, b));
+    CHECK(pRoTransformError(E_FAIL, E_ACCESSDENIED, b));
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_OK);
+    if (re) {
+        BSTR d = NULL, r = NULL, sid = NULL; HRESULT e = 0;
+        re->lpVtbl->GetErrorDetails(re, &d, &e, &r, &sid);
+        CHECK(e == E_ACCESSDENIED);
+        SysFreeString(d); SysFreeString(r);
+        re->lpVtbl->Release(re);
+    }
+    /* activation factories of the program's own */
+    HSTRX cls = NULL; void *cookie = (void *)1, *fn = (void *)get_fake_factory, *cookie2 = NULL;
+    pWindowsCreateString(L"Titania.Test.OwnClass", 21, &cls);
+    CHECK_HR(pRoRegisterActivationFactories(&cls, &fn, 1, &cookie), CO_E_NOTINITIALIZED);   /* outside COM */
+    UINT64 id = 1;
+    CHECK_HR(pRoGetApartmentIdentifier(&id), CO_E_NOTINITIALIZED);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK_HR(pRoRegisterActivationFactories(&cls, &fn, 1, &cookie), S_OK);
+    CHECK(cookie && cookie != (void *)1);
+    CHECK_HR(pRoRegisterActivationFactories(&cls, &fn, 1, &cookie2), CO_E_OBJISREG);   /* twice */
+    CHECK_HR(pRoRegisterActivationFactories(&cls, &fn, 0, &cookie2), E_INVALIDARG);
+    void *f = NULL;
+    CHECK_HR(pRoGetActivationFactory(cls, &IID_IActivationFactoryC, &f), S_OK);
+    CHECK(f == &fake_factory && factory_calls == 1);
+    if (f) ff_release(f);
+    IUnknown *inst = NULL;
+    CHECK_HR(pRoActivateInstance(cls, &inst), S_OK);
+    CHECK(inst == (IUnknown *)&fake_factory && fake_factory.activations == 1);
+    if (inst) ff_release((FakeFactory *)inst);
+    CHECK_HR(pRoGetActivationFactory(cls, &IID_IStream, &f), E_NOINTERFACE);
+    CHECK(fake_factory.refs == 1);                                                     /* every reference given back */
+    pRoRevokeActivationFactories(cookie);
+    CHECK_HR(pRoGetActivationFactory(cls, &IID_IActivationFactoryC, &f), REGDB_E_CLASSNOTREG);
+    /* apartment identifier and shutdown notification */
+    CHECK_HR(pRoGetApartmentIdentifier(&id), S_OK);
+    CHECK(id != 0);
+    CHECK_HR(pRoGetApartmentIdentifier(NULL), E_POINTER);
+    FakeShutdown sd = { fs_vtbl, 1, 0, 0 }, sd2 = { fs_vtbl, 1, 0, 0 };
+    UINT64 sid = 0; void *sc = NULL, *sc2 = NULL;
+    CHECK_HR(pRoRegisterForApartmentShutdown(&sd, &sid, &sc), S_OK);
+    CHECK(sid == id && sc && sd.refs == 2);
+    CHECK_HR(pRoRegisterForApartmentShutdown(&sd2, &sid, &sc2), S_OK);
+    CHECK_HR(pRoUnregisterForApartmentShutdown(sc2), S_OK);                             /* unregistered: not called */
+    CHECK(sd2.refs == 1);
+    CHECK_HR(pRoUnregisterForApartmentShutdown(sc2), E_INVALIDARG);
+    CHECK_HR(pRoRegisterForApartmentShutdown(NULL, &sid, &sc2), E_INVALIDARG);
+    CoUninitialize();
+    CHECK(sd.calls == 1 && sd.got == id && sd.refs == 1 && sd2.calls == 0);
+    pWindowsDeleteString(b);
+    pWindowsDeleteString(cls);
+}
+
 int main(void)
 {
     DWORD c;
@@ -871,6 +1032,7 @@ int main(void)
     test_ole_document_helpers();
     test_ole_duplicate_data();
     test_lockbytes();
+    test_winrt_runtime();
     if (!fails) printf("COMRT OK\n");
     return fails;
 }

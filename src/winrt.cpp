@@ -4,11 +4,18 @@
  * fail with REGDB_E_CLASSNOTREG, as on a Windows without them.
  */
 #include "winrt.h"
+#include <string>
+#include <vector>
 
 namespace {
 tt_winrt_class *classes;
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 #define REGDB_E_CLASSNOTREG_ ((HRESULT)0x80040154)
+}
+#define FAILED_(hr) ((HRESULT)(hr) < 0)
+#define SUCCEEDED_(hr) ((HRESULT)(hr) >= 0)
+typedef WCHAR *BSTR_;
+namespace {
 }
 
 void tt_winrt_register(tt_winrt_class *c) { c->next = classes; classes = c; }
@@ -49,11 +56,40 @@ static tt_winrt_class *find_class(HSTRING cls)
     return nullptr;
 }
 
+/* RoRegisterActivationFactories: factories a program serves itself; RoGetActivationFactory asks them
+ * before the builtin classes */
+typedef HRESULT (WINAPI *get_factory_t)(HSTRING, tt::IActivationFactory **);
+struct reg_factory { std::u16string name; get_factory_t get; void *cookie; long apt; };
+static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<reg_factory> *registered;
+static std::u16string hstring_u16(HSTRING h)
+{
+    uint32_t len = 0;
+    const WCHAR *s = tt_hstring_buffer(h, &len);
+    return std::u16string((const char16_t *)s, len);
+}
+long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
+
 static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!cls || !iid) return E_INVALIDARG;
+    get_factory_t own = nullptr;
+    {
+        std::u16string n = hstring_u16(cls);
+        tt::ScopedLock l(reg_lock);
+        if (registered) for (auto &r : *registered) if (r.name == n) { own = r.get; break; }
+    }
+    if (own) {
+        tt::IActivationFactory *f = nullptr;
+        HRESULT hr = own(cls, &f);
+        if (FAILED_(hr)) return hr;
+        if (!f) return E_NOINTERFACE;
+        hr = f->QueryInterface(*iid, out);
+        f->Release();
+        return hr;
+    }
     tt_winrt_class *c = find_class(cls);
     if (!c) {
         if (tt_debug) { tt::U8 n(tt_hstring_buffer(cls, nullptr)); tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str()); }
@@ -74,7 +110,217 @@ static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
     return hr;
 }
 
+static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory_t *fns, uint32_t n, void **cookie)
+{
+    if (!cookie) return E_POINTER;
+    *cookie = nullptr;
+    if (!n || !ids || !fns) return E_INVALIDARG;
+    for (uint32_t i = 0; i < n; i++) if (!ids[i] || !fns[i]) return E_INVALIDARG;
+    long apt = tt_com_apartment();
+    if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    tt::ScopedLock l(reg_lock);
+    if (!registered) registered = new std::vector<reg_factory>;
+    for (uint32_t i = 0; i < n; i++) {
+        std::u16string name = hstring_u16(ids[i]);
+        for (auto &r : *registered) if (r.name == name) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
+    }
+    void *c = malloc(1);   /* a unique cookie */
+    if (!c) return E_OUTOFMEMORY;
+    for (uint32_t i = 0; i < n; i++) registered->push_back({ hstring_u16(ids[i]), fns[i], c, apt });
+    *cookie = c;
+    return S_OK;
+}
+static WINAPI void tt_RoRevokeActivationFactories(void *cookie)
+{
+    if (!cookie) return;
+    bool found = false;
+    {
+        tt::ScopedLock l(reg_lock);
+        if (registered)
+            for (size_t i = 0; i < registered->size(); )
+                { if ((*registered)[i].cookie == cookie) { registered->erase(registered->begin() + (long)i); found = true; } else i++; }
+    }
+    if (found) free(cookie);
+}
+
+/* ---- restricted error info (IRestrictedErrorInfo): RoOriginateError & co. ---- */
+TT_GUID(IID_IRestrictedErrorInfo_, 0x82BA7092, 0x4C88, 0x427D, 0xA7, 0xBC, 0x16, 0xDD, 0x93, 0xFE, 0xB6, 0x7E);
+struct IRestrictedErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetErrorDetails(BSTR_ *desc, HRESULT *err, BSTR_ *restricted, BSTR_ *sid) = 0;
+    virtual HRESULT WINAPI GetReference(BSTR_ *ref) = 0;
+};
+namespace {
+BSTR_ bstr(const std::u16string &s)
+{
+    return api<BSTR_ (WINAPI *)(const WCHAR *, UINT)>("oleaut32", "SysAllocStringLen")((const WCHAR *)s.c_str(), (UINT)s.size());
+}
+/* the system text for an HRESULT (FormatMessage), as Windows puts in the description */
+std::u16string system_text(HRESULT hr)
+{
+    WCHAR buf[512];
+    DWORD n = api<DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *)>("kernel32", "FormatMessageW")(
+        0x1000 | 0x200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, (DWORD)hr, 0, buf, 512, nullptr);
+    while (n && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
+    return std::u16string((const char16_t *)buf, n);
+}
+struct RestrictedError final : IRestrictedErrorInfo_ {
+    LONG refs = 1;
+    HRESULT hr;
+    std::u16string desc, restricted;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IRestrictedErrorInfo_ || iid == IID_IAgileObject) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid) override
+    {
+        if (!d || !e || !r || !sid) return E_POINTER;
+        *d = bstr(desc); *e = hr; *r = bstr(restricted); *sid = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetReference(BSTR_ *ref) override { if (!ref) return E_POINTER; *ref = nullptr; return S_OK; }
+};
+/* the message is cut at 512 characters (Windows' limit) */
+BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len)
+{
+    if (SUCCEEDED_(hr)) return FALSE;
+    RestrictedError *e = new RestrictedError();
+    e->hr = hr;
+    e->desc = system_text(hr);
+    if (msg) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);
+    else e->restricted = e->desc;
+    api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, e);
+    e->Release();
+    if (tt_debug) { tt::U8 m((const WCHAR *)e->restricted.c_str()); tt_log("RoOriginateError(%#x): %s\n", (unsigned)hr, m.c_str()); }
+    return TRUE;
+}
+}
+static WINAPI BOOL tt_RoOriginateError(HRESULT hr, HSTRING msg)
+{
+    uint32_t len = 0;
+    const WCHAR *s = msg ? tt_hstring_buffer(msg, &len) : nullptr;
+    return originate(hr, s, len);
+}
+/* RoOriginateErrorW: cch 0 means the message is NUL-terminated */
+static WINAPI BOOL tt_RoOriginateErrorW(HRESULT hr, uint32_t cch, const WCHAR *msg)
+{
+    uint32_t len = 0;
+    if (msg) { while ((!cch || len < cch) && msg[len]) len++; }
+    return originate(hr, msg, len);
+}
+/* RoTransformError: a new error replaces the old one; nothing happens when they are the same or both
+ * succeed */
+static WINAPI BOOL tt_RoTransformError(HRESULT old_err, HRESULT new_err, HSTRING msg)
+{
+    if (old_err == new_err || (SUCCEEDED_(old_err) && SUCCEEDED_(new_err))) return FALSE;
+    if (SUCCEEDED_(new_err)) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, nullptr); return TRUE; }
+    return tt_RoOriginateError(new_err, msg);
+}
+static WINAPI BOOL tt_RoTransformErrorW(HRESULT old_err, HRESULT new_err, uint32_t cch, const WCHAR *msg)
+{
+    if (old_err == new_err || (SUCCEEDED_(old_err) && SUCCEEDED_(new_err))) return FALSE;
+    if (SUCCEEDED_(new_err)) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, nullptr); return TRUE; }
+    return tt_RoOriginateErrorW(new_err, cch, msg);
+}
+/* the thread's error object, shared with SetErrorInfo/GetErrorInfo as in combase */
+static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
+{
+    return api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, e);
+}
+/* ownership moves to the caller and the slot is cleared; S_FALSE with NULL when there is none or it is
+ * a plain IErrorInfo */
+static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    tt::IUnknown *u = nullptr;
+    if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
+    HRESULT hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out);
+    u->Release();
+    if (hr != S_OK) { *out = nullptr; return S_FALSE; }
+    return S_OK;
+}
 /* error-reporting hook: nothing reports language exceptions; the caller goes on */
 static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, void *msg, void *err) { (void)hr; (void)msg; (void)err; return FALSE; }
 
-TT_EXPORTS("kernel32", winrt, TT_X(RoGetActivationFactory), TT_X(RoActivateInstance), TT_X(RoOriginateLanguageException))
+/* WindowsStringHasEmbeddedNull: a NUL before the end of the string */
+static WINAPI HRESULT tt_WindowsStringHasEmbeddedNull(HSTRING h, BOOL *out)
+{
+    if (!out) return E_INVALIDARG;
+    uint32_t len = 0;
+    const WCHAR *s = tt_hstring_buffer(h, &len);
+    *out = FALSE;
+    for (uint32_t i = 0; i < len; i++) if (!s[i]) { *out = TRUE; break; }
+    return S_OK;
+}
+
+/* ---- apartments: identifiers and shutdown notifications ---- */
+TT_GUID(IID_IApartmentShutdown_, 0xA2F05A09, 0x27A2, 0x42B5, 0xBC, 0x0E, 0xAC, 0x16, 0x3E, 0xF4, 0x9D, 0x9B);
+struct IApartmentShutdown_ : tt::IUnknown { virtual void WINAPI OnUninitialize(uint64_t id) = 0; };
+struct shutdown_reg { IApartmentShutdown_ *cb; long apt; void *cookie; };
+static std::vector<shutdown_reg> *shutdowns;
+static uint64_t apartment_id(long apt) { return apt == 0 ? 0x100000000ull : (uint64_t)apt; }   /* the MTA, or the STA's thread */
+static WINAPI HRESULT tt_RoGetApartmentIdentifier(uint64_t *id)
+{
+    if (!id) return E_POINTER;
+    long apt = tt_com_apartment();
+    if (apt < 0) { *id = 0; return (HRESULT)0x800401F0; }   /* CO_E_NOTINITIALIZED */
+    *id = apartment_id(apt);
+    return S_OK;
+}
+static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb, uint64_t *id, void **cookie)
+{
+    if (!cb || !id || !cookie) return E_INVALIDARG;
+    long apt = tt_com_apartment();
+    if (apt < 0) return (HRESULT)0x800401F0;
+    void *c = malloc(1);
+    if (!c) return E_OUTOFMEMORY;
+    cb->AddRef();
+    tt::ScopedLock l(reg_lock);
+    if (!shutdowns) shutdowns = new std::vector<shutdown_reg>;
+    shutdowns->push_back({ cb, apt, c });
+    *id = apartment_id(apt);
+    *cookie = c;
+    return S_OK;
+}
+static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
+{
+    if (!cookie) return E_INVALIDARG;
+    IApartmentShutdown_ *cb = nullptr;
+    {
+        tt::ScopedLock l(reg_lock);
+        if (shutdowns)
+            for (size_t i = 0; i < shutdowns->size(); i++)
+                if ((*shutdowns)[i].cookie == cookie) { cb = (*shutdowns)[i].cb; shutdowns->erase(shutdowns->begin() + (long)i); break; }
+    }
+    if (!cb) return E_INVALIDARG;
+    cb->Release();
+    free(cookie);
+    return S_OK;
+}
+/* src/com_runtime.cpp: the apartment ends (its last CoUninitialize): its shutdown callbacks run, its
+ * activation factory registrations go */
+void tt_winrt_apartment_ended(long apt)
+{
+    std::vector<shutdown_reg> run;
+    {
+        tt::ScopedLock l(reg_lock);
+        if (shutdowns)
+            for (size_t i = 0; i < shutdowns->size(); )
+                { if ((*shutdowns)[i].apt == apt) { run.push_back((*shutdowns)[i]); shutdowns->erase(shutdowns->begin() + (long)i); } else i++; }
+        if (registered)
+            for (size_t i = 0; i < registered->size(); )
+                { if ((*registered)[i].apt == apt) registered->erase(registered->begin() + (long)i); else i++; }
+    }
+    for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); r.cb->Release(); free(r.cookie); }
+}
+
+TT_EXPORTS("kernel32", winrt, TT_X(RoGetActivationFactory), TT_X(RoActivateInstance), TT_X(RoOriginateLanguageException),
+    TT_X(RoRegisterActivationFactories), TT_X(RoRevokeActivationFactories), TT_X(RoOriginateError), TT_X(RoOriginateErrorW),
+    TT_X(RoTransformError), TT_X(RoTransformErrorW), TT_X(SetRestrictedErrorInfo), TT_X(GetRestrictedErrorInfo),
+    TT_X(WindowsStringHasEmbeddedNull), TT_X(RoGetApartmentIdentifier), TT_X(RoRegisterForApartmentShutdown),
+    TT_X(RoUnregisterForApartmentShutdown))

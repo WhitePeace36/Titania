@@ -135,8 +135,10 @@ tt::IUnknown *find_registered_locked(const GUID &clsid, DWORD ctx, long apt)
 }
 }
 
+void tt_winrt_apartment_ended(long apt);   /* src/winrt.cpp */
 void tt_com_revoke_apartment(long apt)
 {
+    tt_winrt_apartment_ended(apt);
     std::vector<tt::IUnknown *> drop;
     pthread_mutex_lock(&classes_lock);
     for (size_t i = 0; i < classes.size();)
