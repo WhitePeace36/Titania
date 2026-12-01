@@ -138,7 +138,8 @@ URL, must have the SHA-256 Titania pins for it and a valid Microsoft signature, 
 program that cannot start without the DLL waits for the install (once per prefix, with progress on
 stderr); one that can run on a builtin meanwhile gets it in the background. `titania --list-redist
 [prefix]` shows what can be installed and what is, `titania --install-redist ID[,ID...]|all [prefix]`
-installs by hand.
+installs by hand. The 2005 and 2008 runtimes are side-by-side assemblies (`C:\windows\winsxs`): a
+program finds them through its manifest, as on Windows.
 
 Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source with
 the patch, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that

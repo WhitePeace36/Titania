@@ -153,6 +153,27 @@ resolves imports, applies section protections, and handles:
   `TITANIA_LOADER_POISON=1` poisons freed structs instead (tests/unload.c).
 - **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
   answer per `dll!name`; ordinals only resolve in their own DLL's tables.
+- **Builtin images.** A builtin module is a small fake image (MZ/PE headers). The 32-bit ntdll,
+  kernel32 and kernelbase also carry an export directory with every name GetProcAddress resolves
+  for them, for code that walks a base DLL's export table itself (Microsoft's Layer for Unicode
+  decides "NT or 9x" by looking `LdrUnloadDll` up in ntdll's; packers look up `LoadLibraryA`). On
+  x86-64 an RVA cannot reach the builtin functions, so 64-bit builtins have none.
+- **Side-by-side assemblies** (`src/actctx.cpp`). A manifest's `dependentAssembly` entries bind
+  DLL names to assemblies. An activation context (the program's `RT_MANIFEST` 1 or
+  `<exe>.manifest`, a DLL's resource 2, `CreateActCtx`) resolves each dependency: the newest
+  publisher policy `WinSxS\Manifests\<arch>_policy.<major>.<minor>.<name>_<token>_<version>_*`
+  redirects the version (`bindingRedirect`), then the shared assembly
+  `WinSxS\Manifests\<arch>_<name>_<token>_<version>_<lang>_<hash>.manifest` with its files in
+  `WinSxS\<the same name>\` is taken (matched by identity; the hash is not computed), else a
+  private assembly next to the program (`<name>.manifest` or `<name>\<name>.manifest`).
+  `tt_load_library` asks `tt_sxs_find_dll` before its ordinary search, with the importing
+  module's own manifest first, then the thread's active context, then the program's; only the
+  `<file>` names of a resolved assembly's manifest are redirected, and without a manifest the
+  name is searched as always (`msvcr90` then is the builtin). `FindActCtxSectionString` answers
+  for the DLL redirection section, which Microsoft's msvcr80/msvcr90 check when they initialise
+  (R6034 otherwise). A process has one module per name: two versions of an assembly side by side
+  are not supported. The assemblies come from `msi.dll`'s `MsiPublishAssemblies` (§10) or from
+  the program's own directory.
 
 ## 4. Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
 
@@ -798,6 +819,11 @@ DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pi
 | `vc2012` | 2012 Update 4, 11.0.61030 | Burn: `/install /quiet /norestart /log` | Microsoft Root Certificate Authority (2001), SHA-1 chain | `11.0\VC\Runtimes\<arch>`, msvcr110/msvcp110/mfc110 |
 | `vc2013` | 2013 Update 5, 12.0.40664 | Burn: the same | Root 2001 | `12.0\VC\Runtimes\<arch>`, msvcr120/msvcp120/mfc120 |
 
+All five were installed from Microsoft's files in a sandbox (x64 and x86). What they needed from the
+base layer: Authenticode of `.msi` and `.cab` payloads and chains to Microsoft's roots (Burn 3.7, the
+2010 setup engine), LZX cabinets (2005, 2008, 2010), `MsiPublishAssemblies` and side-by-side binding
+(2005, 2008), an export directory in the 32-bit builtin ntdll (the 2008 x86 `install.exe`).
+
 The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
 lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name
 (`msvcr100`) the program continues on it and the install is a background job, as for new prefixes.
@@ -868,9 +894,24 @@ whose Binary-table DLL custom actions are all of the other architecture (WiX's x
 `msiexec.exe` is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
 in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
 CreateProcess, ShellExecute and existence checks find it; `titania foo.msi` and `--open` run it.
-UI: silent and basic only (no dialog tables); transforms, patches, advertisement, LZX cabinets
-and a custom-action server for mixed-architecture packages are open. `cabinet.dll` has FDI on
-the same cabinet reader (MSZIP through zlib).
+`MsiPublishAssemblies`/`MsiUnpublishAssemblies` publish global Win32 side-by-side assemblies
+(`MsiAssembly` with Attributes 1 and no `File_Application`, identity from `MsiAssemblyName`): the
+files in `C:\Windows\WinSxS\<key>\`, the manifest as `WinSxS\Manifests\<key>.manifest`, publisher
+policies (`win32-policy`) likewise, where the loader's side-by-side binding (§3) finds them. A
+component directory that is already named as WinSxS names it (the VC++ 2005/2008 "uplevel"
+components) keeps that name; otherwise the files move into `<arch>_<name>_<token>_<version>_<lang>_`
+plus a hash of Titania's own.
+UI: silent and basic only (no dialog tables); transforms, patches (`.msp`, the `PATCH` property),
+advertisement and a custom-action server for mixed-architecture packages are open. `cabinet.dll`
+has FDI on the same cabinet reader: stored, MSZIP (zlib) and LZX folders (`src/lzx.cpp`: verbatim,
+aligned-offset and uncompressed blocks, E8 translation; the cabinets of older Microsoft installers).
+
+WinVerifyTrust (`src/crypt_msg.cpp`) checks the Authenticode signature of PE images, of installer
+packages (the PKCS#7 in the `\5DigitalSignature` stream over all streams and storage CLSIDs in name
+order, with the metadata hash of `\5MsiDigitalSignatureEx` first when present) and of cabinets (the
+20 reserved header bytes point at the appended PKCS#7): bootstrappers verify their payloads before
+they run them. The Root store holds Microsoft's root certificates (1997, 2001, 2010, 2011;
+`src/ms_roots.h`) next to the host's CA bundle, as every Windows does, so those chains are complete.
 
 ## 11. Networking (`src/ws2_32.cpp`)
 
