@@ -794,7 +794,8 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
   `--url`, at most 5 https redirects and 300 MiB, `file:` only for an overridden URL.
 - *Install*: `titania <installer> <args>` in the prefix with `TITANIA_VCREDIST=0`, x64 then x86, run
   from a private copy (`C:\windows\temp\titania-redist.*`) made from one read of the cached file and
-  verified again (SHA-256 and signature), so a cache file replaced after its check does not run; an
+  verified again (SHA-256 and signature), so a cache file replaced after its check does not run (the
+  copy goes on every exit, a signal included; a killed job's copy is removed by the next install); an
   architecture whose checks already hold at the installer's version is skipped. Success is an exit
   code of 0/3010/1641/1638 and the entry's checks.
 - *State*: `<prefix>/<state_stem>.state` records pending/installed/failed with attempts and the reason,

@@ -246,10 +246,14 @@ std::string short_version(const std::string &v)   /* "v14.44.35211.00" -> "14.44
 volatile pid_t fg_child_group;
 volatile sig_atomic_t fg_detached;
 int fg_logfd = -1;
+/* review 73a F8: the private installer copy being run (install_one), removed when a signal ends the install */
+char run_copy[4096], run_copy_dir[4096];
+volatile sig_atomic_t run_copy_set;
 void fg_stop(int sig)
 {
     pid_t g = fg_child_group;
     if (g > 0) kill(-g, SIGTERM);
+    if (run_copy_set) { unlink(run_copy); rmdir(run_copy_dir); }
     _exit(128 + sig);
 }
 void fg_detach(int)
@@ -802,6 +806,39 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
     return true;
 }
 
+/* review 73a F8: the private copies (C:\windows\temp\titania-redist.XXXXXX\<installer>) of jobs that were
+ * killed (SIGKILL, a crash, a shutdown): removed under the prefix lock, before the next install. Only
+ * directories of exactly that name pattern, entered without following links, and the plain files in them. */
+void sweep_copies(const std::string &prefix, Out &out)
+{
+    std::string tdir = prefix + "/drive_c/windows/temp";
+    int tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (tfd < 0) return;
+    DIR *dp = fdopendir(dup(tfd));
+    if (!dp) { close(tfd); return; }
+    std::vector<std::string> names;
+    while (struct dirent *d = readdir(dp))
+        if (!strncmp(d->d_name, "titania-redist.", 15) && strlen(d->d_name) == 21) names.push_back(d->d_name);
+    closedir(dp);
+    for (const std::string &n : names) {
+        struct stat st;
+        if (fstatat(tfd, n.c_str(), &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode)) continue;
+        int dfd = openat(tfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0) continue;
+        if (DIR *sd = fdopendir(dfd)) {
+            std::vector<std::string> files;
+            while (struct dirent *f = readdir(sd)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) files.push_back(f->d_name);
+            for (const std::string &f : files) {
+                struct stat fs;
+                if (!fstatat(dirfd(sd), f.c_str(), &fs, AT_SYMLINK_NOFOLLOW) && !S_ISDIR(fs.st_mode)) unlinkat(dirfd(sd), f.c_str(), 0);
+            }
+            closedir(sd);
+        } else close(dfd);
+        if (!unlinkat(tfd, n.c_str(), AT_REMOVEDIR)) out.say("removed the installer copy a stopped install left in %s/%s", tdir.c_str(), n.c_str());
+    }
+    close(tfd);
+}
+
 /* run the installer in the prefix; true when Windows would call it installed */
 bool install_one(const Entry &e, const std::string &prefix, int ai, const Installer &inst, Out &out, bool background, std::string &why)
 {
@@ -848,7 +885,10 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     a[2] = copy;
     out.say("%s: installing (%s %s)", arch, inst.path.c_str(), e.args);
     unlink(unixlog.c_str());
+    bool sig_clean = copy.size() < sizeof run_copy && tdir.size() < sizeof run_copy_dir;
+    if (sig_clean) { memcpy(run_copy, copy.c_str(), copy.size() + 1); memcpy(run_copy_dir, tdir.c_str(), tdir.size() + 1); run_copy_set = 1; }
     int rc = run(a, o);
+    run_copy_set = 0;
     unlink(copy.c_str()); rmdir(tdir.c_str());
     /* a Linux exit status keeps 8 bits of the Windows exit code (1603, 3010...): Burn's log has all of it */
     std::string blog;
@@ -914,12 +954,15 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
 {
     mkdirs(prefix);
     if (char *r = realpath(prefix.c_str(), nullptr)) { prefix = r; free(r); }
+    {   /* both kinds: SIGTERM (a shutdown, kill) ends the installer with the job and removes its copy */
+        struct sigaction sa = {};
+        sa.sa_handler = fg_stop;
+        sigaction(SIGINT, &sa, nullptr); sigaction(SIGTERM, &sa, nullptr); sigaction(SIGHUP, &sa, nullptr);
+    }
     if (fg) {
         if (fg_logfd >= 0) close(fg_logfd);
         fg_logfd = open(log_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         struct sigaction sa = {};
-        sa.sa_handler = fg_stop;
-        sigaction(SIGINT, &sa, nullptr); sigaction(SIGTERM, &sa, nullptr); sigaction(SIGHUP, &sa, nullptr);
         sa.sa_handler = fg_detach;
         sa.sa_flags = SA_RESTART;   /* review 73b N1: the detach must not end a wait (flock, read) half-way */
         sigaction(SIGUSR1, &sa, nullptr);
@@ -949,6 +992,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     out.log = fopen(logp.c_str(), !stat(logp.c_str(), &ls) && ls.st_size > (1 << 20) ? "we" : "ae");
     if (fg) fprintf(stderr, "titania: %s for %s\n", e.label, prefix.c_str());
     if (out.log) { out.fg = false; out.say("---- %s install into %s", fg ? "foreground" : "background", prefix.c_str()); out.fg = fg; }
+    { bool f = out.fg; out.fg = false; sweep_copies(prefix, out); out.fg = f; }
     State st = load_state(e, prefix);
     st.attempts++;
     st.state = "pending"; st.time = time(nullptr); st.reason.clear();

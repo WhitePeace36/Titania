@@ -188,6 +188,17 @@ for c in "vc2010|10.0.40219|/q /norestart |msvcp100.dll" "vc2012|11.0.61030|/ins
     leg $id "$P"; rc=$?
     ck "$id: a second run skips what is there" '[ $rc -eq 0 ] && grep -q "x86: $v is already installed" "$T/out" && [ "$(wc -l <"$P/drive_c/${id}fake_x86.txt")" -eq 1 ]'
 done
+ck "no private installer copy is left in C:\\windows\\temp after the installs (review 73a F8)" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\."'
+# review 73a F8: a killed job left its private installer copy in C:\windows\temp; the next install removes it, and
+# nothing else: not a file of that name, not what a link of that name points at
+P2=$T/sweep; mkdir -p "$P2/drive_c/windows/temp/titania-redist.AbC123" "$T/victim"
+echo x >"$P2/drive_c/windows/temp/titania-redist.AbC123/vc2010.x64.exe"; echo keep >"$T/victim/f"
+echo keep >"$P2/drive_c/windows/temp/titania-redist.keepme"; echo keep >"$P2/drive_c/windows/temp/other.txt"
+ln -s "$T/victim" "$P2/drive_c/windows/temp/titania-redist.LnK999"
+leg vc2010 "$P2"; rc=$?
+ck "the next install removes a killed job's installer copy" '[ $rc -eq 0 ] && [ ! -e "$P2/drive_c/windows/temp/titania-redist.AbC123" ] && grep -q "removed the installer copy a stopped install left" "$P2/redist-vc2010.log"'
+ck "...and nothing else (a file of that name, a link and its target, other files)" '[ -f "$P2/drive_c/windows/temp/titania-redist.keepme" ] && [ -L "$P2/drive_c/windows/temp/titania-redist.LnK999" ] &&
+    [ -f "$T/victim/f" ] && [ -f "$P2/drive_c/windows/temp/other.txt" ]'
 ck "the entries keep their state apart (vc2015 was never asked for here)" '[ ! -e "$P/vcredist.state" ] && [ -e "$P/redist-vc2010.log" ]'
 # 2005 and 2008 are side-by-side assemblies: the check is the assembly in winsxs with its manifest
 for c in "vc2005|8.0.50727|/q:a /c:msiexec /i vcredist.msi /qn |vc80" "vc2008|9.0.30729|/q |vc90"; do
@@ -291,6 +302,7 @@ P=$T/trig11; oldp "$P"
 VCFAKE_SLEEP=8000 setsid sh -c 'cd "$1/tests" && TITANIA_PREFIX=$2 "$3" redist_import.exe >/dev/null 2>"$4" & sleep 3; kill -INT -$$; wait' sh "$B" "$P" "$R" "$T/err"
 sleep 7
 ck "Ctrl-C during the foreground install: the installer is ended too, nothing is installed" '! lstate "$P" vc2010 installed && [ ! -e "$P/drive_c/windows/system32/msvcp100.dll" ] && [ ! -e "$P/drive_c/windows/SysWOW64/msvcp100.dll" ]'
+ck "Ctrl-C during the foreground install: its private installer copy is removed (review 73a F8)" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\."'
 # a DLL with a builtin (msvcr110): the program gets the builtin at once, the install runs in the background
 P=$T/trig5; oldp "$P"
 out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe msvcr110.dll)
