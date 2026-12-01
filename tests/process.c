@@ -907,6 +907,110 @@ static void test_suspend_in_libc(void)
         CHECK(busy < rounds * 8);        /* (it was asked hundreds of times for one stop) */
     } else printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n");
 }
+/* ---- what the stop at the return from a libc call must and must not do (TitaniaRegionTest ops 10-15) */
+static volatile LONG sx_started, sx_res, sx_op, sx_ms;
+static DWORD WINAPI sx_worker(void *p) { (void)p; sx_started = 1; sx_res = p_region(sx_op, sx_ms); return 0; }
+static DWORD WINAPI sx_prober(void *go) { WaitForSingleObject((HANDLE)go, INFINITE); sx_res = p_region(10, 0); return 0; }
+/* a thread spends ms inside the hook's libc loop; it is suspended and resumed all the while. The hook's result;
+ * *stops: the stops taken at a return from libc in that time, *rounds: the suspensions */
+static LONG spin_suspended(int op, DWORD ms, LONG *stops, int *rounds)
+{
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    sx_op = op; sx_ms = ms; sx_started = 0; sx_res = -99;
+    HANDLE t = CreateThread(NULL, 0, sx_worker, NULL, 0, NULL);
+    for (int k = 0; k < 5000 && !sx_started; k++) Sleep(1);
+    Sleep(10);
+    LONG s0 = p_region(2, 0);
+    DWORD t0 = GetTickCount(); int n = 0;
+    while (GetTickCount() - t0 < ms / 2) {   /* (it stays in the loop for the other half: nothing else of it is met) */
+        if (SuspendThread(t) == (DWORD)-1) break;
+        if (ResumeThread(t) != 1) break;
+        n++;
+        QueryPerformanceCounter(&a);
+        do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < 40);
+    }
+    *stops = p_region(2, 0) - s0; *rounds = n;
+    CHECK(WaitForSingleObject(t, 30000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    return sx_res;
+}
+static volatile LONG sp_stop, sp_bad, sp_calls;
+static DWORD WINAPI sp_parser(void *p)
+{
+    (void)p;
+    while (!sp_stop) {
+        double d = strtod("1234.5", NULL), e = 0; float g = 0;
+        if (d != 1234.5) sp_bad++;
+        if (atof("-0.125") != -0.125) sp_bad++;
+        if (sscanf("1234.5 2.25", "%lf %f", &e, &g) != 2 || e != 1234.5 || g != 2.25f) sp_bad++;
+        sp_calls++;
+    }
+    return 0;
+}
+static void test_suspend_return_rules(void)
+{
+    p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    /* A thread that parses numbers while it is suspended again and again gets every result.
+     * Bug: strtod, atof and sscanf("%lf") returned 0.0 when the thread was stopped at the return of the host's
+     * strtod: the return trampoline kept rax/rdx only and the stop's code cleared xmm0. */
+    {
+        sp_stop = sp_bad = sp_calls = 0;
+        HANDLE t = CreateThread(NULL, 0, sp_parser, NULL, 0, NULL);
+        for (int k = 0; k < 500 && !sp_calls; k++) Sleep(10);
+        for (int i = 0; i < 3000; i++) {
+            if (SuspendThread(t) != 0) { CHECK(!"SuspendThread"); break; }
+            if (ResumeThread(t) != 1) { CHECK(!"ResumeThread"); break; }
+            if (!(i & 7)) Sleep(0);
+        }
+        sp_stop = 1;
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        CHECK(sp_bad == 0 && sp_calls > 0);
+        if (sp_bad) printf("parsing under suspension: %ld wrong results of %ld rounds\n", (long)sp_bad, (long)sp_calls);
+    }
+    if (!p_region || p_region(0, 0) != 0) { printf("skip: return trampoline rules (TITANIA_TEST_HOOKS=1)\n"); return; }
+    LONG stops = 0, r; int rounds = 0;
+    /* every register a function can return a result in passes the trampoline, with the stop taken (the same bug,
+     * without the luck of meeting it: mask 4 = xmm0 was lost) */
+    {
+        HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE t = CreateThread(NULL, 0, sx_prober, go, 0, NULL);
+        CHECK(SuspendThread(t) == 0 && ResumeThread(t) == 1);   /* (a thread that has been suspended before) */
+        SetEvent(go);
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+        CloseHandle(t); CloseHandle(go);
+        r = sx_res;
+    }
+    CHECK(r == 0);
+    CHECK(p_region(10, 0) == -2);   /* this thread never was: no stop to send anything through */
+    if (r) printf("return trampoline: result registers lost, mask %#lx\n", (long)r);
+    /* the table of functions whose return is a place to stop is there (the allocator, the memory and string functions) */
+    CHECK(p_region(15, 0) >= 20);
+    /* A function that is not in it is never stopped at its return, whatever it jumps to at its end.
+     * Bug: the rule was "any function libc does not export": strtod ends in a jump to an internal function, and so
+     * do stdio, pthread_mutex_lock, qsort_r and 250 others. */
+    r = spin_suspended(11, 600, &stops, &rounds);
+    CHECK(r == 0);                 /* no wrong result */
+    CHECK(rounds > 5 && stops == 0);
+    if (r || stops || rounds <= 5) printf("strtod under suspension: %ld wrong, %ld stops at its return in %d suspensions\n", (long)r, (long)stops, rounds);
+    /* The slot of a trampoline whose call never returned (a longjmp out of it), on a stack that is gone since.
+     * Bug: the next stop read it outside the fault guard: the process died in the signal handler. Afterwards the
+     * mechanism works again (memset is in the table). */
+    r = spin_suspended(12, 600, &stops, &rounds);
+    CHECK(r == 0 && rounds > 5 && stops > 0);
+    if (r || !stops || rounds <= 5) printf("stale slot: result %ld, %ld stops at a return in %d suspensions\n", (long)r, (long)stops, rounds);
+    /* A stop that meets the thread on its signal stack leaves a trampoline on the thread's stack alone.
+     * Bug: seen from the other stack the slot looked stale: its state was dropped (and a second one installed). */
+    r = spin_suspended(13, 600, &stops, &rounds);
+    CHECK(r == 0 && rounds > 5);
+    if (r || rounds <= 5) printf("signal stack: result %ld, %d suspensions\n", (long)r, rounds);
+    /* No trampoline where the "return address" has no call instruction in front of it (a libc function entered
+     * by a jump, the address pushed by hand): the slot is not known to be one.
+     * Bug: the only test compared the slot with the address that had just been read from it. */
+    r = spin_suspended(14, 600, &stops, &rounds);
+    CHECK(r == 0 && rounds > 5 && stops == 0);
+    if (r || stops || rounds <= 5) printf("call-less return address: result %ld, %ld stops at the return in %d suspensions\n", (long)r, (long)stops, rounds);
+}
 /* OpenThread by the ID of a thread that has ended: it works while a handle to the thread is still open (the
  * object lives, the ID stays valid), and no longer once the last handle is closed.
  * Bug: it failed as soon as the thread had ended. NtTerminateProcess(NULL) returned STATUS_NOT_SUPPORTED. */
@@ -1605,8 +1709,9 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS INITCTX FAIL\n" : "PROCESS INITCTX OK\n");
         return fails;
     }
-    if (argc > 1 && !wcscmp(argv[1], L"susplibc")) {   /* this test alone */
+    if (argc > 1 && !wcscmp(argv[1], L"susplibc")) {   /* these tests alone */
         test_suspend_in_libc();
+        test_suspend_return_rules();
         printf(fails ? "PROCESS SUSPLIBC FAIL\n" : "PROCESS SUSPLIBC OK\n");
         return fails;
     }
@@ -2018,6 +2123,7 @@ int wmain(int argc, wchar_t **argv)
     test_suspend_edges();
     test_regions();
     test_suspend_in_libc();
+    test_suspend_return_rules();
     test_initial_context();
     test_deferred_termination();
     test_suspend_in_dlopen();
