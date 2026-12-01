@@ -1669,6 +1669,29 @@ static int test_drive_types(void)
     DWORD n = GetLogicalDriveStringsA(sizeof strs, strs), bits = 0;
     for (char *p = strs; p < strs + n && *p; p += strlen(p) + 1) bits |= 1u << ((*p | 0x20) - 'a');
     DCHECK(n && bits == m);                                      /* the same drives */
+    /* FindFirstStreamW / FindNextStreamW (unresolved before): the unnamed data stream only */
+    WIN32_FIND_STREAM_DATA sd;
+    HANDLE sf = CreateFileA("stream.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD wr; WriteFile(sf, "12345", 5, &wr, NULL); CloseHandle(sf);
+    memset(&sd, 0xcc, sizeof sd);
+    HANDLE fs = FindFirstStreamW(L"stream.bin", FindStreamInfoStandard, &sd, 0);
+    DCHECK(fs != INVALID_HANDLE_VALUE && sd.StreamSize.QuadPart == 5 && !wcscmp(sd.cStreamName, L"::$DATA"));
+    SetLastError(0);
+    DCHECK(!FindNextStreamW(fs, &sd) && GetLastError() == ERROR_HANDLE_EOF);
+    WIN32_FIND_DATAW fdw;
+    DCHECK(!FindNextFileW(fs, &fdw));                           /* no crash on the wrong kind of find handle */
+    DCHECK(FindClose(fs));
+    SetLastError(0);
+    DCHECK(FindFirstStreamW(L"no_such_stream_file.bin", FindStreamInfoStandard, &sd, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0);
+    DCHECK(FindFirstStreamW(L"C:\\windows", FindStreamInfoStandard, &sd, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_HANDLE_EOF);   /* a directory */
+    SetLastError(0);
+    DCHECK(FindFirstStreamW(L"stream.bin", FindStreamInfoMaxInfoLevel, &sd, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    DCHECK(FindFirstStreamW(L"stream.bin", FindStreamInfoStandard, &sd, 1) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    DCHECK(!FindNextStreamW((HANDLE)(ULONG_PTR)0xdead0, &sd) && GetLastError() == ERROR_INVALID_HANDLE);
+    DeleteFileA("stream.bin");
 #undef DCHECK
     return f;
 }

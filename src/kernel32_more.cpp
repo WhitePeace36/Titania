@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <errno.h>
 #include <pthread.h>
 #include <string>
@@ -528,6 +529,97 @@ static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ console fonts and display mode */
+/* The terminal draws the text: the "console font" is its cell size (TIOCGWINSZ pixels / cells), 8x16
+ * when the terminal does not tell or for an off-screen screen buffer, one font (index 0), Consolas. */
+int tt_console_kind(HANDLE h);
+int tt_console_tty_kind(HANDLE h);
+namespace {
+struct COORD_ { SHORT X, Y; };
+struct CONSOLE_FONT_INFO_ { DWORD nFont; COORD_ dwFontSize; };
+struct CONSOLE_FONT_INFOEX_ { ULONG cbSize; DWORD nFont; COORD_ dwFontSize; UINT FontFamily, FontWeight; WCHAR FaceName[32]; };
+bool console_cell(HANDLE h, COORD_ *size)
+{
+    if (tt_console_kind(h) != 'o') return false;
+    size->X = 8; size->Y = 16;
+    if (tt_console_tty_kind(h) == 'o') {
+        if (h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
+        tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+        struct winsize ws;
+        if (o && o->u.file.fd >= 0 && !ioctl(o->u.file.fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && ws.ws_xpixel && ws.ws_ypixel) {
+            size->X = (SHORT)(ws.ws_xpixel / ws.ws_col);
+            size->Y = (SHORT)(ws.ws_ypixel / ws.ws_row);
+        }
+    }
+    return true;
+}
+} // namespace
+static WINAPI BOOL tt_GetCurrentConsoleFont(HANDLE h, BOOL max, CONSOLE_FONT_INFO_ *info)
+{
+    (void)max;   /* one font: the same for the largest window */
+    COORD_ c;
+    if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    info->nFont = 0;
+    info->dwFontSize = c;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCurrentConsoleFontEx(HANDLE h, BOOL max, CONSOLE_FONT_INFOEX_ *info)
+{
+    (void)max;
+    COORD_ c;
+    if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!info || info->cbSize != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    info->nFont = 0;
+    info->dwFontSize = c;
+    info->FontFamily = 0x36;   /* FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH bit as Windows reports it */
+    info->FontWeight = 400;
+    static const char face[] = "Consolas";
+    memset(info->FaceName, 0, sizeof info->FaceName);
+    for (size_t i = 0; i < sizeof face - 1; i++) info->FaceName[i] = (WCHAR)face[i];
+    return TRUE;
+}
+/* COORD in EAX (x64: in the low 32 bits of RAX); an unknown font index is {0, 0} */
+static WINAPI DWORD tt_GetConsoleFontSize(HANDLE h, DWORD index)
+{
+    COORD_ c;
+    if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (index != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return (DWORD)(USHORT)c.X | (DWORD)(USHORT)c.Y << 16;
+}
+/* GetConsoleDisplayMode: a terminal is a window (0, never CONSOLE_FULLSCREEN); without a console
+ * (no standard handle is a terminal) it fails as on Windows */
+static WINAPI BOOL tt_GetConsoleDisplayMode(DWORD *flags)
+{
+    bool console = false;
+    for (int i = 0; i < 3 && !console; i++) console = tt_console_tty_kind(tt_std_handle(i)) != 0;
+    if (!console) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *flags = 0;
+    return TRUE;
+}
+
+/* FatalAppExit: the message in a message box when the program uses user32 (as Windows' hard-error box),
+ * on stderr otherwise, then the process ends with STATUS_FATAL_APP_EXIT */
+static WINAPI void tt_FatalAppExitW(UINT action, const WCHAR *msg)
+{
+    (void)action;
+    char *u = tt_w2u(msg ? msg : (const WCHAR *)u"", -1);
+    fprintf(stderr, "FatalAppExit: %s\n", u ? u : "");
+    free(u);
+    if (tt_find_module_by_name("user32.dll")) {
+        typedef int (WINAPI *mb_t)(HWND, const WCHAR *, const WCHAR *, UINT);
+        if (mb_t mb = api<mb_t>("user32", "MessageBoxW")) mb(nullptr, msg ? msg : (const WCHAR *)u"", nullptr, 0x1000 /* MB_SYSTEMMODAL */);
+    }
+    api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0x40000015);   /* STATUS_FATAL_APP_EXIT */
+}
+static WINAPI void tt_FatalAppExitA(UINT action, const char *msg)
+{
+    WCHAR *w = tt_u2w(msg ? msg : "", -1);
+    tt_FatalAppExitW(action, w);
+    free(w);
+}
+
 TT_EXPORTS("kernel32", kernel32_more_files, TT_X(GetFinalPathNameByHandleW), TT_X(GetFinalPathNameByHandleA), TT_X(ReOpenFile),
     TT_X(SetFileValidData), TT_X(WinExec))
 
@@ -536,7 +628,9 @@ TT_EXPORTS("kernel32", kernel32_more,
     TT_X(GetVolumePathNamesForVolumeNameW), TT_X(GetVolumePathNamesForVolumeNameA), TT_X(QueryDosDeviceW), TT_X(QueryDosDeviceA),
     TT_X(_lopen), TT_X(_lcreat), TT_X(_lread), { "_hread", (void *)tt__lread }, TT_X(_lwrite), { "_hwrite", (void *)tt__lwrite },
     TT_X(_llseek), TT_X(_lclose), TT_X(GetProcessIdOfThread), TT_X(GetSystemWow64Directory2W), TT_X(GetSystemWow64Directory2A),
-    TT_X(SetSystemTime), TT_X(SetLocalTime), TT_X(SetConsoleCtrlHandler), TT_X(GenerateConsoleCtrlEvent))
+    TT_X(SetSystemTime), TT_X(SetLocalTime), TT_X(SetConsoleCtrlHandler), TT_X(GenerateConsoleCtrlEvent),
+    TT_X(GetCurrentConsoleFont), TT_X(GetCurrentConsoleFontEx), TT_X(GetConsoleFontSize), TT_X(GetConsoleDisplayMode),
+    TT_X(FatalAppExitW), TT_X(FatalAppExitA))
 TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },
     TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),

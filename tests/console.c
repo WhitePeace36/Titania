@@ -173,6 +173,44 @@ static void test_screen_buffer(void)
     CHECK(GetConsoleTitleW(t, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* GetCurrentConsoleFont(Ex), GetConsoleFontSize, GetConsoleDisplayMode (they were unresolved) */
+static void test_fonts_display(BOOL tty)
+{
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_FONT_INFO fi; CONSOLE_FONT_INFOEX fx; DWORD mode = 0xdead;
+    if (!tty) {   /* no terminal: no console, stdout no screen buffer */
+        SetLastError(0);
+        CHECK(!GetConsoleDisplayMode(&mode) && GetLastError() == ERROR_INVALID_HANDLE && mode == 0xdead);
+        SetLastError(0);
+        CHECK(!GetCurrentConsoleFont(out, FALSE, &fi) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        CHECK(!GetCurrentConsoleFont((HANDLE)(ULONG_PTR)0xdead0, FALSE, &fi) && GetLastError() == ERROR_INVALID_HANDLE);
+        /* an off-screen screen buffer has the default font */
+        HANDLE sb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+        CHECK(sb != INVALID_HANDLE_VALUE);
+        out = sb;
+    }
+    else CHECK(GetConsoleDisplayMode(&mode) && mode == 0);   /* windowed */
+    memset(&fi, 0xcc, sizeof fi);
+    CHECK(GetCurrentConsoleFont(out, FALSE, &fi) && fi.nFont == 0 && fi.dwFontSize.X > 0 && fi.dwFontSize.Y > 0);
+    if (!tty) CHECK(fi.dwFontSize.X == 8 && fi.dwFontSize.Y == 16);
+    CONSOLE_FONT_INFO fm;
+    CHECK(GetCurrentConsoleFont(out, TRUE, &fm) && fm.dwFontSize.X == fi.dwFontSize.X && fm.dwFontSize.Y == fi.dwFontSize.Y);
+    COORD c = GetConsoleFontSize(out, 0);
+    CHECK(c.X == fi.dwFontSize.X && c.Y == fi.dwFontSize.Y);
+    SetLastError(0);
+    c = GetConsoleFontSize(out, 7);
+    CHECK(c.X == 0 && c.Y == 0 && GetLastError() == ERROR_INVALID_PARAMETER);   /* no such font */
+    memset(&fx, 0, sizeof fx); fx.cbSize = sizeof fx;
+    CHECK(GetCurrentConsoleFontEx(out, FALSE, &fx) && fx.nFont == 0 && fx.dwFontSize.Y == fi.dwFontSize.Y && fx.FontWeight == 400 && !wcscmp(fx.FaceName, L"Consolas"));
+    fx.cbSize = sizeof fx - 2;
+    SetLastError(0);
+    CHECK(!GetCurrentConsoleFontEx(out, FALSE, &fx) && GetLastError() == ERROR_INVALID_PARAMETER);   /* wrong cbSize */
+    SetLastError(0);
+    CHECK(!GetCurrentConsoleFontEx(GetStdHandle(STD_INPUT_HANDLE), FALSE, &fx) && GetLastError() == ERROR_INVALID_HANDLE);   /* not an output handle */
+    if (!tty) CloseHandle(out);
+}
+
 int main(int argc, char **argv)
 {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -195,10 +233,12 @@ int main(int argc, char **argv)
         SetLastError(0);
         CHECK(!GetConsoleScreenBufferInfo(out, &si) && GetLastError() == ERROR_INVALID_HANDLE);
         test_screen_buffer();
+        test_fonts_display(FALSE);
         if (!fails) printf("CONSOLE OK\n");
         return fails;
     }
 
+    test_fonts_display(TRUE);
     /* ---- errors on a real console ---- */
     SetLastError(0);
     CHECK(!ReadConsoleInputW(out, rec, 4, &n) && GetLastError() == ERROR_INVALID_HANDLE);     /* an output handle */

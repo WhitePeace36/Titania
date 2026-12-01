@@ -1989,6 +1989,7 @@ static int ctrl_child(const char *mode)
         Sleep(10000);
         return 7;
     }
+    if (!strcmp(mode, "fatal")) { FatalAppExitA(0, "fatal test message"); return 10; }
     if (!strcmp(mode, "handler")) {           /* waits for a signal from the parent */
         SetConsoleCtrlHandler(ctrl_exit42, TRUE);
         printf("ready\n"); fflush(stdout);
@@ -2037,6 +2038,8 @@ static void test_console_ctrl(void)
     CHECK(!GenerateConsoleCtrlEvent(CTRL_CLOSE_EVENT, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     /* no handler left: the default handler ends the process with STATUS_CONTROL_C_EXIT */
     CHECK(run_self("ctrl default", NULL, NULL) == STATUS_CONTROL_C_EXIT);
+    /* FatalAppExit ends the process with STATUS_FATAL_APP_EXIT (it was unresolved) */
+    CHECK(run_self("ctrl fatal", NULL, NULL) == 0x40000015);
     /* another process' group: its handler runs there (a signal) */
     HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "titania_ctrl_ready"), ph = NULL;
     DWORD pid = 0, code = 0;

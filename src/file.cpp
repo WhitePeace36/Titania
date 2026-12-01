@@ -1851,6 +1851,7 @@ typedef struct {
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 {
     struct dirent *de;
+    if (!o->u.find.dir) return false;   /* a FindFirstStreamW handle */
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
         if (fnmatch(o->u.find.pattern, de->d_name, FNM_CASEFOLD) != 0 &&
             !(!strcmp(o->u.find.pattern, "*.*")) ) continue;
@@ -1940,6 +1941,38 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
     return TRUE;
 }
 static WINAPI BOOL tt_FindClose(HANDLE h) { return tt_handle_close(h); }
+
+/* FindFirstStreamW / FindNextStreamW: host files have one stream, the unnamed data stream "::$DATA"
+ * (directories have none: ERROR_HANDLE_EOF, as a directory without named streams on NTFS). The handle
+ * is a find handle (FindClose) that has nothing more to give. */
+struct WIN32_FIND_STREAM_DATA_ { LONGLONG StreamSize; WCHAR cStreamName[MAX_PATH + 36]; };
+static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DWORD flags)
+{
+    if (level != 0 /* FindStreamInfoStandard */ || flags || !data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!path || !*path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    char *u = tt_win_to_unix(tt::U8(path));
+    struct stat st;
+    int r = u ? stat(u, &st) : -1, e = errno;
+    free(u);
+    if (r) { tt_set_last_error(e == ENOENT ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(e)); return INVALID_HANDLE_VALUE; }
+    if (S_ISDIR(st.st_mode)) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
+    tt_object *o = tt_object_new(TT_OBJ_FIND);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    WIN32_FIND_STREAM_DATA_ *d = (WIN32_FIND_STREAM_DATA_ *)data;
+    d->StreamSize = st.st_size;
+    static const char name[] = "::$DATA";
+    for (size_t i = 0; i < sizeof name; i++) d->cStreamName[i] = (WCHAR)name[i];
+    return h;
+}
+static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    (void)data;
+    tt_set_last_error(38 /* ERROR_HANDLE_EOF */);
+    return FALSE;
+}
 
 /* ------------------------------------------------------------------ file mappings */
 
@@ -2134,7 +2167,7 @@ TT_EXPORTS("kernel32", file,
     TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW), TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection),
     TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
     TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA),
-    TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
+    TT_X(FindFirstStreamW), TT_X(FindNextStreamW), TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
     TT_X(GetVolumeInformationW),
     TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA), TT_X(FindNextFileW), TT_X(FindClose),
     TT_X(CreateFileMappingA), TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile),
