@@ -633,7 +633,7 @@ static bool is_code(const void *fn) { return (const char *)fn >= __executable_st
 #endif
 /* the unix-library and path helpers Proton's components look up by name (__wine_unix_call, wine_get_unix_file_name,
  * ...): GetProcAddress resolves them, a directory of Windows' DLLs does not list them */
-static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7); }
+static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7); }
 /* The directory is built in the SIGSEGV handler of the thread that first reads it (on the 64 KiB alternate stack):
  * no malloc, no STL, no locks (review 88 L1). Scratch memory comes from mmap. */
 struct dir_scratch { const tt_export **ex; size_t n, cap; };
@@ -769,14 +769,16 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
         int st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE);
         if (st == 2) continue;   /* built: a fault there is a real one (a write) */
         int zero = 0;
+        tt_nosuspend_enter();   /* before the exchange: no suspend between winning it and building (re-check N6) */
         if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            tt_nosuspend_enter();
             lazy_dir_build(d);
             __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
             syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
             tt_nosuspend_leave();
-        } else
+        } else {
+            tt_nosuspend_leave();
             while ((st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE)) != 2) syscall(SYS_futex, &d.state, FUTEX_WAIT_PRIVATE, st, NULL, NULL, 0);
+        }
         hit = true;
     }
     return hit;
@@ -1707,6 +1709,7 @@ static bool steam_redirect(tt_module *m, const char *path)
     }
     if (m->entry && ls->entry) jump((uint8_t *)m->entry, ls->entry);
     m->entry = NULL;                                       /* DllMain is not run */
+    m->steam_redirected = true;
     if (is32) {                                            /* the header shows the preferred base from the file */
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
@@ -1820,7 +1823,7 @@ static bool resolve_imports(tt_module *m)
         /* the redirected Windows Steam client's own code does not run (its exports jump into lsteamclient, no DllMain):
          * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
          * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
-        bool stub_all = !dep && steam_redirected(m);
+        bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
         if (!dep && !stub_all) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];

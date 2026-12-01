@@ -984,7 +984,8 @@ static void test_builtin_export_dir(void)
         /* the helpers Proton's components look up by name are not names of Windows' DLLs: GetProcAddress resolves
          * them, the directories do not list them (review 88 M1) */
         static const struct { const char *dll, *name; } hidden[] = { { "ntdll.dll", "__wine_unix_call_dispatcher" }, { "ntdll.dll", "__wine_unix_call" },
-            { "kernel32.dll", "wine_get_unix_file_name" }, { "ntdll.dll", "__wine_get_unix_env" } };
+            { "kernel32.dll", "wine_get_unix_file_name" }, { "ntdll.dll", "__wine_get_unix_env" },
+            { "kernelbase.dll", "wglWineExportDmaBufWINE" } };   /* re-check 88: the wglWine names were still listed */
         for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
             HMODULE m = GetModuleHandleA(hidden[i].dll);
             CHECK(GetProcAddress(m, hidden[i].name) != NULL && !export_by_walk(m, hidden[i].name, &d));
