@@ -596,6 +596,8 @@ struct Entry {
                                         that are the entry's: activation prefers its registered server over a builtin, and
                                         asking for one that is not registered starts the install, as a trigger DLL does */
     const char *needs = nullptr;  /* ids (space separated) of entries that must be installed in the prefix first */
+    const char *then_verify = nullptr;   /* unpacked files (in tmpdir) whose signatures must check out like the installer's before `then` runs */
+    bool then_log = false;   /* log_opt goes to `then` (a Windows Installer package), not to the archive */
     bool any_bitness = false;   /* the one 64-bit installer (src[0]) serves programs of both bitnesses (WebView2: the
                                    x64 runtime hosts 32-bit programs too); checked once, for x64 */
     const char *key_triggers = nullptr;   /* registry keys (lowercase, below HKLM/HKCU, either view; space separated)
@@ -760,9 +762,26 @@ const Entry ENTRIES[] = {
       { { CHK_REGSZ, "software\\microsoft\\edgeupdate\\clients\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", "pv" },
         { CHK_KEY, "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", nullptr } },
       "webview2-standalone", "redist-webview2", "Programs that need WebView2 report that the runtime is missing",
-      "titania --install-redist webview2", "1.3.300.0", false, nullptr, nullptr, nullptr, nullptr, true,
+      "titania --install-redist webview2", "1.3.300.0", false, nullptr, nullptr, nullptr, nullptr, nullptr, false, true,
       "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", 1024,
       "1.4", "Microsoft Edge Update", "MicrosoftEdgeUpdateSetup.exe", "microsoftedge" },
+    /* The .NET Framework 4.8: wanted by every .NET Framework program (src/process.cpp, managed executables) and by programs
+     * that host the CLR (mscoree.dll). Windows 10 1903 and later have it built in: the offline installer's chainer
+     * (ParameterInfo.xml: TargetOS 10.0 and CurrentBuildNumber > 17763) then reports it as already installed, and the
+     * Windows 8-10 packages in it are servicing-stack (.cab) packages. Titania has no servicing stack, so it installs
+     * the framework from the same file's Windows Installer package, the one the chainer applies on Windows 7
+     * (netfx_Full_x64.msi: the 64- and 32-bit framework, external cabinet netfx_Full.mzz): the installer only unpacks
+     * (/x:<dir> /q), the unpacked package and cabinet must be signed like the installer, then the package installs. */
+    { "dotnet48", "Microsoft .NET Framework 4.8", "the Microsoft .NET Framework 4.8", "Microsoft's .NET Framework 4.8", "4.8.03761",
+      { { "https://download.microsoft.com/download/f/3/a/f3a6af84-da23-40a5-8d1c-49cc10c8e76f/NDP48-x86-x64-AllOS-ENU.exe",
+          "0a3a390c47e639d0f7fc65b21195fee6b7f65b066f80f70c60fab191d14b7e40" },
+        { nullptr, nullptr } },
+      ROOT_MS_2011, "/O=Microsoft Corporation", "mscoree", "/x:%TMP% /q", "/l*v", false, false,
+      { { CHK_REG, "software\\microsoft\\net framework setup\\ndp\\v4\\full", "Install" },
+        { CHK_PATH, "windows/microsoft.net/framework64/v4.0.30319/clr.dll", nullptr },
+        { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/clr.dll", nullptr } },
+      "ndp48", "redist-dotnet48", ".NET Framework programs cannot run without it", "titania --install-redist dotnet48", nullptr, false,
+      "redist-dotnet48", "netfx_Full_x64.msi /qn /norestart", nullptr, nullptr, "netfx_Full_x64.msi netfx_Full.mzz", true },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -1286,7 +1305,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         if (n) a.push_back(arg);
         p += n + (sp ? 1 : 0);
     }
-    if (e.log_opt) { a.push_back(e.log_opt); a.push_back(winlog); }
+    if (e.log_opt && !e.then_log) { a.push_back(e.log_opt); a.push_back(winlog); }
     RunOpts o;
     o.set_env = { "TITANIA_PREFIX=" + prefix, "TITANIA_VCREDIST=0" };
     if (strchr(e.args, '"')) {   /* quoting of its own (IExpress: /c:"command"): the command line verbatim, not rebuilt from argv */
@@ -1347,6 +1366,18 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
             remove_temp(prefix, e.tmpdir);
             why = std::string(arch) + " installer did not unpack " + exe;
             return false;
+        }
+        if (e.log_opt && e.then_log) { b.push_back(e.log_opt); b.push_back(winlog); }
+        for (const char *p = e.then_verify ? e.then_verify : ""; *p;) {
+            const char *sp = strchr(p, ' ');
+            std::string f(p, sp ? (size_t)(sp - p) : strlen(p)), w;
+            p += f.size() + (sp ? 1 : 0);
+            if (f.empty()) continue;
+            if (!is_file(utmp + "/" + f) || !verify(e, utmp + "/" + f, "", "", w)) {
+                remove_temp(prefix, e.tmpdir);
+                why = std::string(arch) + ": the unpacked " + f + " is " + (w.empty() ? "missing" : "refused: " + w);
+                return false;
+            }
         }
         out.say("%s: running %s", arch, e.then);
         RunOpts o2 = o;   /* the archive's verbatim command line is not the setup program's */

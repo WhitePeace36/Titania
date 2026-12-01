@@ -98,6 +98,7 @@ if [ "$B" = build32 ]; then   # MSXML 4.0 is 32-bit only
 fi
 if [ "$B" = build ]; then
     run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
+    run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     run "redist webview2 (WebView2 Runtime entry: signature, EdgeUpdate floor, re-check of an unpinned link by its target, /silent /install, EdgeUpdate keys in the 32-bit view; registry-key trigger from 64- and 32-bit programs; fixtures)" "REDIST WEBVIEW2 OK" sh ../../tests/redist_webview2.sh "$PWD/$B" "$PWD/build32"
     VN=$(sh tests/vcredist_native.sh "$B" 2>&1)

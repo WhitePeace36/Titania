@@ -13,6 +13,9 @@
  *                         MSXML4FAKE_VIEW32=1 writes the keys where a registry with WOW64 views keeps a 32-bit
  *                         installer's (Software\Wow6432Node, Software\Classes\Wow6432Node); MSXML4FAKE_NOCOM=1 leaves
  *                         the class out; MSXML4FAKE_VIEW64=1 registers it in the 64-bit view too
+ *   ndp48.x64.exe         the .NET Framework 4.8 offline installer's unpacking: wants /x:<dir> /q and copies the files of
+ *                         the directory VCFAKE_PAYLOAD (a Windows path: the signed package tests/redist_dotnet.sh built)
+ *                         into <dir>; logs to C:\ndp48fake.txt
  * The DLLs are copies of VCFAKE_DLL (a Windows path) when that is set, else of this program.
  *   directx_Jun2010_redist.x86.exe  the DirectX June 2010 package (a WEXTRACT archive): wants /Q /T:<dir> /C and puts
  *                         itself into <dir> as DXSETUP.exe; that one wants /silent and puts d3dx9_43, d3dx10_43,
@@ -173,6 +176,34 @@ int main(int argc, char **argv)
     }
     const char *arch = strstr(base, "x86") ? "x86" : "x64";
     if (!strncmp(base, "msxml4", 6)) return msxml4(argc, argv);
+    if (!strncmp(base, "ndp48", 5)) {
+        char x[MAX_PATH] = "", pay[MAX_PATH], ev[16];
+        int quiet48 = 0;
+        FILE *lf = fopen("C:\\ndp48fake.txt", "a");
+        for (int i = 1; i < argc; i++) {
+            if (!strncmp(argv[i], "/x:", 3)) snprintf(x, sizeof x, "%s", argv[i] + 3);
+            quiet48 |= !strcmp(argv[i], "/q");
+            if (lf) fprintf(lf, "%s ", argv[i]);
+        }
+        if (lf) { fprintf(lf, "\n"); fclose(lf); }
+        if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
+        if (!x[0] || !quiet48 || !GetEnvironmentVariableA("VCFAKE_PAYLOAD", pay, sizeof pay)) return 87;
+        CreateDirectoryA(x, NULL);
+        char pat[MAX_PATH];
+        snprintf(pat, sizeof pat, "%s\\*", pay);
+        WIN32_FIND_DATAA fd;
+        HANDLE fh = FindFirstFileA(pat, &fd);
+        if (fh == INVALID_HANDLE_VALUE) return 2;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            char from[MAX_PATH], to[MAX_PATH];
+            snprintf(from, sizeof from, "%s\\%s", pay, fd.cFileName);
+            snprintf(to, sizeof to, "%s\\%s", x, fd.cFileName);
+            if (!CopyFileA(from, to, FALSE)) { FindClose(fh); return 1603; }
+        } while (FindNextFileA(fh, &fd));
+        FindClose(fh);
+        return 0;
+    }
     int year = !strncmp(base, "vc20", 4) ? atoi(base + 2) : 2015;
     int ver = year == 2005 ? 80 : year == 2008 ? 90 : year == 2010 ? 100 : year == 2012 ? 110 : year == 2013 ? 120 : 140;
     int install = 0, quiet = 0, norestart = 0, q = 0, qa = 0, cmsi = 0;

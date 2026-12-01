@@ -228,7 +228,7 @@ for id in vc2005 vc2008 vc2010 vc2012 vc2013; do
     ck "$id: another file than the pinned one is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/$id.x64.exe" ] && [ ! -e "$P2/drive_c/${id}fake_x64.txt" ]'
 done
 out=$("$R" --list-redist "$P" 2>&1)
-ck "--list-redist: all twelve, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 12 ] && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
+ck "--list-redist: all thirteen, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 13 ] && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
     printf "%s" "$out" | grep -q "^vc2015 .*: not installed$" && printf "%s" "$out" | grep -q "^webview2 Microsoft Edge WebView2 Runtime (Evergreen): not installed$"'
 leg vc2010 "$T/leg5"
 
@@ -525,14 +525,14 @@ if command -v wixl >/dev/null 2>&1; then
         grep -qi "physxloader.dll is not in this prefix: installing NVIDIA.s PhysX System Software now" "$T/err" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
     ncache=11
 else echo "SKIP: physx package tests: msitools (wixl) not installed"; fi
-# --install-redist all leaves out an entry whose needs this Titania cannot install (no failed state for it); curl is
-# missing here, so nothing is downloaded and the others fail quickly
+# --install-redist all: what an entry needs goes first (dotnet48 before xna40); curl is missing here, so nothing is
+# downloaded, the framework fails quickly and xna40 is refused for it
 out=$(PATH=/nonexistent XDG_CACHE_HOME=$T/cache-all "$R" --install-redist all "$T/all" 2>&1)
-ck "all: xna40 is left out with one line, not failed" 'printf "%s" "$out" | grep -q "XNA Framework Redistributable 4.0 is left out: it needs \"dotnet48\"" && [ ! -e "$T/all/redist-xna40.state" ] &&
-    [ -e "$T/all/redist-physx.state" ] || { printf "%s\n" "$out" | tail -5; false; }'
-# xna40 needs the .NET Framework (an entry of its own, not in this Titania yet): said, nothing downloaded
+ck "all: xna40 after dotnet48, refused while the framework is not installed" 'printf "%s" "$out" | grep -q "XNA Framework 4.0 was not installed: it needs the Microsoft .NET Framework 4.8 first" &&
+    [ -e "$T/all/redist-dotnet48.state" ] && [ -e "$T/all/redist-physx.state" ] && ! printf "%s" "$out" | grep -q "is left out" || { printf "%s\n" "$out" | tail -5; false; }'
+# xna40 alone needs the .NET Framework installed first: said, nothing downloaded
 out=$(TITANIA_REDIST_URL_XNA40_X86="file://$S/missing.msi" "$R" --install-redist xna40 "$T/xna" 2>&1); rc=$?
-ck "xna40: refused before any download while what it needs is not installed" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "it needs \"dotnet48\"" &&
+ck "xna40: refused before any download while what it needs is not installed" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "it needs the Microsoft .NET Framework 4.8 first (titania --install-redist dotnet48)" &&
     ! printf "%s" "$out" | grep -q downloading && grep -q "^state=failed" "$T/xna/redist-xna40.state"'
 
 # --clean-cache removes the installers too, of every entry

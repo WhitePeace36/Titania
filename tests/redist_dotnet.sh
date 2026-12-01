@@ -1,0 +1,100 @@
+#!/bin/sh
+# The .NET Framework 4.8 entry of src/redist.cpp without network: the stand-in offline installer (tests/vcredist_fake.c
+# as ndp48.x64.exe) unpacks a stand-in framework package (msitools' wixl, signed again under the test root by
+# tests/redist_dotnet_pkg.py: a fake mscoree.dll for system32/SysWOW64, clr.dll, the NDP\v4\Full detection key), which
+# Titania checks and installs with its msiexec. Then .NET programs (tests/make_clr.py) and a CLR host (redist_clr.exe)
+# start through mscoree.dll!_CorExeMain, installing the framework first where it is missing.
+# Run from the repository root: tests/redist_dotnet.sh [build-dir]. Prints REDIST DOTNET OK.
+cd "$(dirname "$0")/.." || exit 1
+B=${1:-build}
+R=$(cd "$B" && pwd)/titania
+command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
+command -v wixl >/dev/null || { echo "SKIP: msitools (wixl) not installed"; exit 0; }
+T=$(mktemp -d "$(cd "$B" && pwd)/redist-dotnet-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
+trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+fails=0
+ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
+wpath() { printf 'Z:%s' "$1" | tr / '\\'; }
+S=$T/srv; mkdir -p "$S" "$T/w"
+python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/ndp48.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
+# the fake mscoree.dll of both architectures (the 64-bit one stands in when the 32-bit tests are not built)
+M64=build/tests/redist_clr/fake/mscoree.dll M32=build32/tests/redist_clr/fake/mscoree.dll
+[ -f "$M64" ] || M64=$B/tests/redist_clr/fake/mscoree.dll
+HAVE32=1; [ -f "$M32" ] || { M32=$M64; HAVE32=0; }
+cp "$M64" "$T/w/mscoree64.dll"; cp "$M32" "$T/w/mscoree32.dll"
+(cd "$T/w" && wixl -a x64 -o netfx.msi "$OLDPWD/tests/redist_dotnet.wxs") || { echo "FAIL: wixl"; exit 1; }
+mkdir -p "$T/pay" "$T/bad"
+python3 -I tests/redist_dotnet_pkg.py "$T/w/netfx.msi" "$T/pay/netfx_Full_x64.msi" "$T/pay/netfx_Full.mzz" --ca "$T/ca" || { echo "FAIL: package"; exit 1; }
+python3 -I tests/redist_dotnet_pkg.py "$T/w/netfx.msi" "$T/bad/netfx_Full_x64.msi" "$T/bad/netfx_Full.mzz" --ca "$T/ca" --tamper || exit 1
+export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
+export TITANIA_REDIST_URL_DOTNET48_X64="file://$S/ndp48.exe" TITANIA_REDIST_SHA256_DOTNET48_X64=- VCFAKE_PAYLOAD="$(wpath "$T/pay")"
+unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+inst() { "$R" --install-redist dotnet48 "$1" >"$T/out" 2>&1; }
+lstate() { grep -q "^state=$2\$" "$1/redist-dotnet48.state" 2>/dev/null; }
+sys() { [ -f "$1/drive_c/windows/system32/mscoree.dll" ] && [ -f "$1/drive_c/windows/SysWOW64/mscoree.dll" ]; }
+oldp() { mkdir -p "$1" && : >"$1/system.reg"; }
+has() { printf "%s\n" "$out" | tr -d "\r" | grep -q "$1"; }
+runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
+
+# the install: unpack (/x:<new directory> /q), check the unpacked package's signature, install it, remove the directory
+P=$T/p1
+inst "$P"; rc=$?
+ck "install succeeds" '[ $rc -eq 0 ] && grep -q "Framework 4.8 is installed (x64 4.8.03761)" "$T/out" || { cat "$T/out"; false; }'
+ck "unpacked with /x:<dir> /q" 'tr -d "\r" <"$P/drive_c/ndp48fake.txt" | grep -q "^/x:C:\\\\windows\\\\temp\\\\redist-dotnet48 /q $"'
+ck "the package was installed: shim in system32 and SysWOW64, clr.dll, NDP key" 'sys "$P" && [ -f "$P/drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/clr.dll" ] &&
+    [ -f "$P/drive_c/windows/Microsoft.NET/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg"'
+ck "the package log" 'grep -q "Installation finished: 0" "$P/drive_c/windows/temp/redist-dotnet48_x64.log"'
+ck "the unpacked files are removed" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$"'
+ck "state installed" 'lstate "$P" installed && grep -q "^version=x64 4.8.03761$" "$P/redist-dotnet48.state"'
+inst "$P"; rc=$?
+ck "reinstall skips what is there" '[ $rc -eq 0 ] && grep -q "x64: 4.8.03761 is already installed" "$T/out" && [ "$(wc -l <"$P/drive_c/ndp48fake.txt")" -eq 1 ]'
+ck "--list-redist names it" '"$R" --list-redist "$P" | grep -q "^dotnet48 Microsoft .NET Framework 4.8 4.8.03761: installed x64 4.8.03761"'
+# what is refused: a package whose signature does not match, an unpacking that fails, an unpacking that lacks the package
+P=$T/p2
+VCFAKE_PAYLOAD=$(wpath "$T/bad") inst "$P"; rc=$?
+ck "a changed package is not installed" '[ $rc -ne 0 ] && grep -q "the unpacked netfx_Full_x64.msi is refused: the signature check failed: its signature does not match" "$T/out" &&
+    ! sys "$P" && lstate "$P" failed && ! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$" || { cat "$T/out"; false; }'
+P=$T/p3
+VCFAKE_EXIT=1603 inst "$P"; rc=$?
+ck "a failed unpacking" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 67 (low 8 bits)" "$T/out" && lstate "$P" failed'
+P=$T/p4; mkdir -p "$T/empty"
+VCFAKE_PAYLOAD=$(wpath "$T/empty") inst "$P"; rc=$?
+ck "an unpacking without the package" '[ $rc -ne 0 ] && grep -q "x64 installer did not unpack netfx_Full_x64.msi" "$T/out"'
+
+# a killed install's directory with what it unpacked (subdirectories, a link out of it): the next install removes it,
+# without following the link
+P=$T/p5; mkdir -p "$P/drive_c/windows/temp/redist-dotnet48/sub/deeper" "$T/victim"; echo keep >"$T/victim/f"
+echo x >"$P/drive_c/windows/temp/redist-dotnet48/sub/deeper/netfx_Full_x64.msi"
+ln -s "$T/victim" "$P/drive_c/windows/temp/redist-dotnet48/sub/link"
+inst "$P"; rc=$?
+ck "the next install removes a killed install's unpacked tree, not what a link in it points to" '[ $rc -eq 0 ] && [ ! -e "$P/drive_c/windows/temp/redist-dotnet48" ] &&
+    [ -f "$T/victim/f" ] && sys "$P"'
+
+# .NET programs: the framework is installed at the first start, the program runs in mscoree.dll!_CorExeMain
+P=$T/t1; oldp "$P"
+out=$(runp "$P" clr_any.exe); rc=$?
+ck "an AnyCPU .NET program installs the framework, then runs as a 64-bit process in _CorExeMain" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 64-bit, clr_any.exe$" &&
+    grep -q "mscoree.dll is not in this prefix: installing Microsoft.s .NET Framework 4.8 now" "$T/err" && lstate "$P" installed || { echo "rc=$rc"; cat "$T/err"; printf "%s\n" "$out"; false; }'
+out=$(runp "$P" clr_any.exe); rc=$?
+ck "the next start installs nothing" '[ $rc -eq 42 ] && ! grep -q "Framework" "$T/err" && [ "$(wc -l <"$P/drive_c/ndp48fake.txt")" -eq 1 ]'
+out=$(runp "$P" ../redist_clr.exe); rc=$?
+ck "a native CLR host loads the installed mscoree.dll" '[ $rc -eq 42 ] && has "^mscoree loaded" && has "fake _CorExeMain"'
+if [ $HAVE32 = 1 ] && [ -x build32/titania ]; then
+    out=$(runp "$P" clr_x86.exe); rc=$?
+    ck "a .NET program that requires 32 bits runs in the 32-bit runtime on the SysWOW64 shim" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, clr_x86.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+fi
+P=$T/t2; oldp "$P"
+out=$(TITANIA_VCREDIST=0 runp "$P" clr_v2.exe); rc=$?
+ck "TITANIA_VCREDIST=0: no install, the program cannot run, the message says why" '[ $rc -eq 53 ] && grep -q "clr_v2.exe is a .NET Framework program (runtime v2.0.50727) and the .NET Framework is not installed in this prefix" "$T/err" &&
+    [ ! -e "$P/redist-dotnet48.state" ] || { cat "$T/err"; false; }'
+out=$(TITANIA_VCREDIST=0 runp "$P" clr_badmd.exe); rc=$?
+# bug: the runtime version was read from the metadata directory without checking it lies inside the image
+ck "a CLR header whose metadata lies outside the image: no version is read, the same message" '[ $rc -eq 53 ] && grep -q "clr_badmd.exe is a .NET Framework program (runtime ?)" "$T/err" || { cat "$T/err"; false; }'
+out=$(TITANIA_VCREDIST=0 runp "$P" ../redist_clr.exe); rc=$?
+ck "TITANIA_VCREDIST=0: LoadLibrary(mscoree.dll) fails with ERROR_MOD_NOT_FOUND" '[ $rc -eq 3 ] && has "^mscoree missing 126$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+P=$T/t3; oldp "$P"
+out=$(VCFAKE_EXIT=1603 runp "$P" clr_any.exe); rc=$?
+ck "a failed install: the program does not run and the reason is said" '[ $rc -eq 53 ] && lstate "$P" failed && grep -q "was not installed: x64 installer failed" "$T/err" &&
+    grep -q "the .NET Framework is not installed in this prefix" "$T/err"'
+
+[ $fails -eq 0 ] && echo "REDIST DOTNET OK"
