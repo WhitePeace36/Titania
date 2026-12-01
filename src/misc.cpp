@@ -4,6 +4,8 @@
  * few kernel32/advapi32/msvcrt functions DXVK imports.
  */
 #include "user.h"
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #include "hid.h"
 #include "com.h"
 #include "istream.h"
@@ -1064,6 +1066,26 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (!f) { if (r) *r = 0; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (r) *r = 0;
+    /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
+     * file system's own compression flag where it has one (btrfs: FS_COMPR_FL); elsewhere the data
+     * stays uncompressed, which programs cannot tell apart (the .NET Framework installer compresses
+     * its assembly directories) */
+    if (f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0 && (c == 0x9C040 || c == 0x9003C)) {
+        int fl = 0;
+        bool have = ioctl(f->u.file.fd, FS_IOC_GETFLAGS, &fl) == 0;
+        if (c == 0x9C040) {
+            if (!i || in < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            USHORT fmt; memcpy(&fmt, i, 2);
+            if (fmt > 2 /* COMPRESSION_FORMAT_LZNT1 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (have) { int nf = fmt ? (fl | FS_COMPR_FL) : (fl & ~FS_COMPR_FL); if (nf != fl && ioctl(f->u.file.fd, FS_IOC_SETFLAGS, &nf)) {} }
+            return TRUE;
+        }
+        if (!o || on < 2) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        USHORT fmt = have && (fl & FS_COMPR_FL) ? 2 : 0;
+        memcpy(o, &fmt, 2);
+        if (r) *r = 2;
+        return TRUE;
+    }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }

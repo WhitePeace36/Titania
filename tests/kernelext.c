@@ -2411,6 +2411,41 @@ static void test_write_watch(void)
     CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);   /* released */
 }
 
+/* DeviceIoControl(FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION) on files and directories of C: (NTFS).
+ * Bug: every FSCTL failed with ERROR_NOT_SUPPORTED; the .NET Framework package's DirectoryEnableCompression
+ * custom action failed with error 50. */
+static void test_compression_fsctl(void)
+{
+    char tmp[MAX_PATH], name[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    GetTempFileNameA(tmp, "cmp", 0, name);
+    HANDLE f = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    USHORT fmt = COMPRESSION_FORMAT_DEFAULT, got = 0xFFFF;
+    DWORD r = 0xdead;
+    CHECK(DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, NULL, 0, &r, NULL) && r == 0);
+    CHECK(DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, sizeof got, &r, NULL) && r == 2 &&
+          (got == COMPRESSION_FORMAT_NONE || got == COMPRESSION_FORMAT_LZNT1));   /* LZNT1 where the Linux file system compresses */
+    fmt = COMPRESSION_FORMAT_NONE;
+    CHECK(DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, NULL, 0, &r, NULL));
+    CHECK(DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, sizeof got, &r, NULL) && got == COMPRESSION_FORMAT_NONE);
+    /* wrong use */
+    fmt = 7;
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, NULL, 0, &r, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* unknown format */
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, 1, NULL, 0, &r, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);             /* too short */
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, 1, &r, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CloseHandle(f);
+    /* a directory (FILE_FLAG_BACKUP_SEMANTICS), as the framework installer compresses its directories */
+    HANDLE d = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(d != INVALID_HANDLE_VALUE);
+    fmt = COMPRESSION_FORMAT_NONE;
+    CHECK(DeviceIoControl(d, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, NULL, 0, &r, NULL));
+    CloseHandle(d);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
@@ -3005,6 +3040,7 @@ int main(int argc, char **argv)
     test_unhandled_filter();
     test_sec_image();
     test_write_watch();
+    test_compression_fsctl();
 
     test_expand_for_user();
     if (!fails) printf("KERNELEXT OK\n");
