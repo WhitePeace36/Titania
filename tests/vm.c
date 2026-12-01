@@ -9,6 +9,8 @@
  * views, stacks), where Windows only places MEM_TOP_DOWN memory and relocated images. Programs that keep a
  * pointer in 43 or 44 bits crashed (Microsoft's 64-bit xaudio2_7.dll). */
 #include <windows.h>
+#include <winternl.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -390,6 +392,116 @@ static void test_stack_overflow(const char *self)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
+/* ---- images: MEM_IMAGE regions, the file behind an address, NtQueryVirtualMemory's classes ---- */
+static NTSTATUS (WINAPI *pNtQueryVirtualMemory)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+static int data_var = 5; static const int rdata_var = 7;
+static int ends_with(const WCHAR *s, int len, const char *tail)
+{
+    int n = (int)strlen(tail);
+    if (len < n) return 0;
+    for (int i = 0; i < n; i++) { WCHAR c = s[len - n + i]; if (c >= 'A' && c <= 'Z') c += 32; if (c != (WCHAR)tail[i]) return 0; }
+    return 1;
+}
+static void test_image(void)
+{
+    MEMORY_BASIC_INFORMATION mbi; SIZE_T ret;
+    BYTE *exe = (BYTE *)GetModuleHandleW(NULL);
+    /* the program's image: every section is MEM_IMAGE of one allocation, with its own protection */
+    CHECK(VirtualQuery(exe, &mbi, sizeof mbi) == sizeof mbi);
+    CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == exe && mbi.BaseAddress == exe && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READONLY);
+    CHECK_EQ(mbi.AllocationProtect, PAGE_EXECUTE_WRITECOPY);
+    CHECK(VirtualQuery((void *)test_image, &mbi, sizeof mbi));
+    CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == exe && mbi.Protect == PAGE_EXECUTE_READ && mbi.AllocationProtect == PAGE_EXECUTE_WRITECOPY);
+    CHECK(mbi.BaseAddress == (void *)((ULONG_PTR)test_image & ~(ULONG_PTR)0xFFF));
+    data_var++;
+    CHECK(VirtualQuery(&data_var, &mbi, sizeof mbi));
+    CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == exe && mbi.Protect == PAGE_READWRITE);
+    CHECK(VirtualQuery(&rdata_var, &mbi, sizeof mbi));
+    CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == exe && mbi.Protect == PAGE_READONLY);
+    /* an image is not VirtualFree's to release */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualFree(exe, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a system DLL: its handle is the base of an image on a 64 KiB boundary; its code lies in an image */
+    BYTE *k32 = (BYTE *)GetModuleHandleA("kernel32.dll");
+    CHECK(k32 != NULL && !((ULONG_PTR)k32 & 0xFFFF));
+    CHECK(VirtualQuery(k32, &mbi, sizeof mbi));
+    CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == k32 && mbi.State == MEM_COMMIT); CHECK_EQ(mbi.AllocationProtect, PAGE_EXECUTE_WRITECOPY);
+    CHECK(k32[0] == 'M' && k32[1] == 'Z');
+    void *fn = (void *)GetProcAddress((HMODULE)k32, "Sleep");
+    CHECK(fn != NULL && VirtualQuery(fn, &mbi, sizeof mbi));
+    CHECK(mbi.Type == MEM_IMAGE && mbi.State == MEM_COMMIT && mbi.AllocationBase != NULL && (mbi.Protect == PAGE_EXECUTE_READ || mbi.Protect == PAGE_EXECUTE_READWRITE));
+    CHECK_EQ(mbi.AllocationProtect, PAGE_EXECUTE_WRITECOPY);
+
+    /* MemoryMappedFilenameInformation (2): a UNICODE_STRING and the NT path */
+    union { UNICODE_STRING us; BYTE raw[2048]; } name;
+    memset(&name, 0xCC, sizeof name); ret = 0;
+    CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), (void *)test_image, 2, &name, sizeof name, &ret), 0);
+    CHECK(name.us.Buffer == (WCHAR *)(&name.us + 1) && name.us.Length && name.us.MaximumLength == name.us.Length + sizeof(WCHAR));
+    CHECK(!memcmp(name.us.Buffer, L"\\Device\\", 16) && name.us.Buffer[name.us.Length / 2] == 0);
+    CHECK(ends_with(name.us.Buffer, name.us.Length / 2, ".exe"));
+    CHECK_EQ(ret, sizeof(UNICODE_STRING) + name.us.MaximumLength);
+    SIZE_T need = ret; UNICODE_STRING tiny; memset(&tiny, 0xCC, sizeof tiny); ret = 0;
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)test_image, 2, &tiny, sizeof tiny, &ret), 0x80000005);   /* STATUS_BUFFER_OVERFLOW */
+    CHECK_EQ(ret, need);
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)test_image, 2, &tiny, sizeof tiny - 1, &ret), 0xC0000004); /* STATUS_INFO_LENGTH_MISMATCH */
+    void *heap = HeapAlloc(GetProcessHeap(), 0, 64);
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), heap, 2, &name, sizeof name, &ret), 0xC0000141);                    /* private memory: STATUS_INVALID_ADDRESS */
+    HeapFree(GetProcessHeap(), 0, heap);
+    /* a view of a file, and one backed by the paging file */
+    WCHAR tmp[MAX_PATH], file[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"vmt", 0, file);
+    HANDLE fh = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    DWORD wr; char page[4096] = "view";
+    CHECK(fh != INVALID_HANDLE_VALUE && WriteFile(fh, page, sizeof page, &wr, NULL));
+    HANDLE map = CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+    BYTE *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    CHECK(view != NULL);
+    if (view) {
+        CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, &name, sizeof name, &ret), 0);
+        const WCHAR *base = wcsrchr(file, '\\');
+        char tail[64]; int tn = 0; for (const WCHAR *c = base; c && *c && tn < 63; c++) tail[tn++] = (char)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c); tail[tn] = 0;
+        CHECK(ends_with(name.us.Buffer, name.us.Length / 2, tail));
+        WCHAR gm[1024]; DWORD gn = GetMappedFileNameW(GetCurrentProcess(), view, gm, 1024);
+        CHECK(gn == name.us.Length / 2u && !memcmp(gm, name.us.Buffer, gn * 2));
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(map); CloseHandle(fh);
+    map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+    view = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(view != NULL);
+    if (view) {
+        CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, &name, sizeof name, &ret), 0xC0000098);   /* STATUS_FILE_INVALID */
+        WCHAR gm[64]; SetLastError(0xdeadbeef);
+        CHECK(GetMappedFileNameW(GetCurrentProcess(), view, gm, 64) == 0 && GetLastError() == ERROR_FILE_INVALID);
+    }
+    /* MemoryBasicInformation (0): lengths, classes */
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), exe, 0, &mbi, sizeof mbi - 1, &ret), 0xC0000004);
+    ret = 0; CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), exe, 0, &mbi, sizeof mbi, &ret), 0); CHECK_EQ(ret, sizeof mbi);
+    CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == exe);
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), exe, 99, &mbi, sizeof mbi, &ret), 0xC0000003);     /* STATUS_INVALID_INFO_CLASS */
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)~(ULONG_PTR)0xFFFF, 0, &mbi, sizeof mbi, &ret), 0xC000000D);   /* beyond user space */
+    /* MemoryRegionInformation (3): the allocation as a whole */
+    struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; } mri;
+    BYTE *r = VirtualAlloc(NULL, 0x30000, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(r && VirtualAlloc(r + 0x4000, 0x3000, MEM_COMMIT, PAGE_READWRITE));
+    memset(&mri, 0xCC, sizeof mri); ret = 0;
+    CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), r + 0x5000, 3, &mri, sizeof mri, &ret), 0);
+    CHECK(mri.AllocationBase == r && mri.AllocationProtect == PAGE_READWRITE && (mri.RegionType & 1) /* Private */);
+    CHECK_EQ(mri.RegionSize, 0x30000); CHECK_EQ(mri.CommitSize, 0x3000); CHECK_EQ(ret, sizeof mri);
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), r, 3, &mri, sizeof mri - 1, &ret), 0xC0000004);
+    /* MemoryWorkingSetExInformation (4): a touched page is valid with its protection, a reserved one is not */
+    struct { void *va; ULONG_PTR attrs; } ws[3] = { { r + 0x4000, 0 }, { r, 0 }, { view, 0 } };
+    r[0x4000] = 1; if (view) view[0] = 1;
+    CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), NULL, 4, ws, sizeof ws, &ret), 0); CHECK_EQ(ret, sizeof ws);
+    CHECK((ws[0].attrs & 1) && ((ws[0].attrs >> 4) & 0x7FF) == PAGE_READWRITE && !((ws[0].attrs >> 15) & 1));
+    CHECK_EQ(ws[1].attrs, 0);
+    if (view) CHECK((ws[2].attrs & 1) && ((ws[2].attrs >> 15) & 1) /* Shared */);
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), NULL, 4, ws, sizeof ws[0] - 1, &ret), 0xC0000004);
+    VirtualFree(r, 0, MEM_RELEASE);
+    if (view) UnmapViewOfFile(view);
+    CloseHandle(map);
+}
+
 static void bench(void)
 {
     LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
@@ -432,11 +544,13 @@ int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     pNtAllocateVirtualMemory = (void *)GetProcAddress(ntdll, "NtAllocateVirtualMemory");
+    pNtQueryVirtualMemory = (void *)GetProcAddress(ntdll, "NtQueryVirtualMemory");
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child();
     test_layout();
     test_guard();
     test_ranges();
+    test_image();
     test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;

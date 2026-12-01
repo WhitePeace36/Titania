@@ -979,15 +979,70 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
     *old = o;
     return ST_SUCCESS;
 }
+/* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),
+ * MemoryRegionInformation (3), MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
+ * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
 static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     (void)p;
     if (cls >= 1000) { extern NTSTATUS tt_unixlib_query(int, const void *, void *, SIZE_T, SIZE_T *); return tt_unixlib_query(cls, base, buf, len, ret); }   /* Wine's unix-library classes */
-    if (cls != 0 /* MemoryBasicInformation */) return ST_INVALID_INFO_CLASS;
+    struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+    const NTSTATUS_ LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, INVALID_ADDRESS = (NTSTATUS_)0xC0000141;
     FN(vq, "kernel32", VirtualQuery, SIZE_T (WINAPI *VirtualQuery_t)(const void *, void *, SIZE_T));
-    SIZE_T n = vq(base, buf, len);
-    if (ret) *ret = n;
-    return n ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    DWORD keep = tt_get_last_error();
+    struct Restore { DWORD e; ~Restore() { tt_set_last_error(e); } } restore{ keep };
+    switch (cls) {
+    case 0: {   /* MemoryBasicInformation */
+        if (len < sizeof(MBI_)) return LENGTH_MISMATCH;
+        SIZE_T n = vq(base, buf, len);
+        if (ret && n) *ret = n;
+        return n ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    }
+    case 2: {   /* MemoryMappedFilenameInformation: UNICODE_STRING, then the NT path of the file behind an image or a view */
+        if (len < sizeof(UNICODE_STRING)) return LENGTH_MISMATCH;
+        MBI_ m;
+        if (!vq(base, &m, sizeof m)) return ST_INVALID_PARAMETER;
+        if (m.State == 0x10000 /* MEM_FREE */ || m.Type == 0x20000 /* MEM_PRIVATE */) return INVALID_ADDRESS;
+        FN(gmf, "kernel32", K32GetMappedFileNameW, DWORD (WINAPI *K32GetMappedFileNameW_t)(HANDLE, void *, WCHAR *, DWORD));
+        WCHAR path[2048];
+        DWORD n = gmf((HANDLE)(LONG_PTR)-1, (void *)base, path, 2048);
+        if (!n) return (NTSTATUS_)0xC0000098;   /* STATUS_FILE_INVALID: backed by the paging file */
+        SIZE_T need = sizeof(UNICODE_STRING) + ((SIZE_T)n + 1) * sizeof(WCHAR);
+        if (ret) *ret = need;
+        if (len < need) return (NTSTATUS_)0x80000005;   /* STATUS_BUFFER_OVERFLOW */
+        UNICODE_STRING *us = (UNICODE_STRING *)buf;
+        us->Buffer = (WCHAR *)(us + 1); us->Length = (USHORT)(n * sizeof(WCHAR)); us->MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+        memcpy(us->Buffer, path, ((SIZE_T)n + 1) * sizeof(WCHAR));
+        return ST_SUCCESS;
+    }
+    case 3: {   /* MemoryRegionInformation: the whole allocation */
+        struct MRI { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; };
+        if (len < sizeof(MRI)) return LENGTH_MISMATCH;
+        MBI_ m;
+        if (!vq(base, &m, sizeof m)) return ST_INVALID_PARAMETER;
+        if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
+        MRI *o = (MRI *)buf;
+        memset(o, 0, sizeof *o);
+        o->AllocationBase = m.AllocationBase; o->AllocationProtect = m.AllocationProtect;
+        o->RegionType = m.Type == 0x20000 ? 1 /* Private */ : m.Type == 0x1000000 ? 4 /* Image */ : 2 /* MappedDataFile */;
+        void *ab = m.AllocationBase;
+        for (uint8_t *at = (uint8_t *)ab; vq(at, &m, sizeof m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; at += m.RegionSize) {
+            o->RegionSize += m.RegionSize;
+            if (m.State == 0x1000 /* MEM_COMMIT */) o->CommitSize += m.RegionSize;
+        }
+        if (ret) *ret = sizeof(MRI);
+        return ST_SUCCESS;
+    }
+    case 4: {   /* MemoryWorkingSetExInformation: an array of { VirtualAddress, attributes } */
+        if (len < 2 * sizeof(void *) || !buf) return LENGTH_MISMATCH;
+        FN(qws, "kernel32", K32QueryWorkingSetEx, BOOL (WINAPI *K32QueryWorkingSetEx_t)(HANDLE, void *, DWORD));
+        SIZE_T n = len / (2 * sizeof(void *)) * (2 * sizeof(void *));
+        if (!qws((HANDLE)(LONG_PTR)-1, buf, (DWORD)n)) return ST_INVALID_PARAMETER;
+        if (ret) *ret = n;
+        return ST_SUCCESS;
+    }
+    default: return ST_INVALID_INFO_CLASS;
+    }
 }
 static WINAPI NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE_T n) { (void)p; (void)a; (void)n; return ST_SUCCESS; }
 

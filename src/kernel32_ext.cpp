@@ -1355,6 +1355,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         }
         if (f) fclose(f);
     }
+    if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
     if (unix_path.empty()) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
     char *w = tt_unix_to_win(unix_path.c_str());
     std::string nt = w[0] && w[1] == ':' ? std::string("\\Device\\HarddiskVolume1") + (w + 2) : std::string(w);
@@ -1383,7 +1384,15 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     for (DWORD i = 0; e && i < size / sizeof *e; i++) {
         unsigned char vec = 0;
         void *page = (void *)((uintptr_t)e[i].va & ~(uintptr_t)4095);
-        e[i].attrs = mincore(page, 4096, &vec) == 0 && (vec & 1) ? (1 | (1ull << 1) /* ShareCount 1 */ | (4ull << 9) /* Win32Protection: READWRITE */) : 0;
+        /* Valid, ShareCount 1, Win32Protection (11 bits from bit 4), Shared for views and images. Bug: the
+         * protection was always PAGE_READWRITE, in the wrong bits (9). A page that is not resident: all zero. */
+        struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
+        typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
+        static vq_t vq = (vq_t)tt_builtin_lookup("kernel32", "VirtualQuery");
+        bool resident = mincore(page, 4096, &vec) == 0 && (vec & 1);
+        if (resident && vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */ && !(mbi.prot & 0x101) /* no access, guard */)
+            e[i].attrs = 1 | (1ull << 1) | ((ULONG_PTR)(mbi.prot & 0x7FF) << 4) | (mbi.type != 0x20000 /* MEM_PRIVATE */ ? 1ull << 15 : 0);
+        else e[i].attrs = 0;
     }
     return TRUE;
 }

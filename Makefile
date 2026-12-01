@@ -213,7 +213,7 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp tests/msvceh_rtti.h tests/msvceh
 # the address-space test as a large-address-aware 32-bit program (4 GiB of user space instead of 2) with an 8 MiB stack reservation
 # vm.c without /HIGHENTROPYVA (64-bit): allocations start below 4 GiB, as on Windows
 $(BUILD)/tests/vm_lowva.exe: tests/vm.c | $(BUILD)/tests
-	$(MINGW) -O2 -static -Wl,--disable-high-entropy-va -o $@ $<
+	$(MINGW) -O2 -static -Wl,--disable-high-entropy-va -o $@ $< -lpsapi
 $(BUILD)/tests/addrspace_laa.exe: tests/addrspace.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -Wl,--large-address-aware -Wl,--stack,8388608 -o $@ $<
 # ... and as a GUI-subsystem program (host GPU libraries are loaded before the 2 GiB reservation without being asked)

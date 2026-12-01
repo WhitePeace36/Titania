@@ -795,7 +795,10 @@ static tt_module *builtin_module(const char *lname_noext)
     m->builtin_group = builtin_group(lname_noext);
     bool dir = has_export_dir(lname_noext) && lazy_dir_count < 3;
     m->size = dir ? (size_t)LAZY_END : 0x1000;
-    m->base = ((uint8_t*)mmap(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (dir ? MAP_NORESERVE : 0), -1, 0));
+    /* the header page (and the reservation for the directory): a module handle like any other (64 KiB boundary,
+     * high, where Windows loads its system DLLs) and an image to VirtualQuery (bug: MEM_PRIVATE at any page address) */
+    m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+    if (!m->base) { tt_log("out of address space for %s\n", m->name); abort(); }
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
     dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;

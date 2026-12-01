@@ -363,7 +363,8 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
 {
     mem_lock_enter();
     region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
-    region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, prot, MEM_COMMIT });
+    /* images: Windows reports the protection the image section was mapped with, PAGE_EXECUTE_WRITECOPY (bug: each section's own) */
+    region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT });
     mem_lock_leave();
 }
 void tt_memory_unregister(void *base)
@@ -723,7 +724,8 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
         if ((cur & 0xF0) && prot != 0x01 /* PAGE_NOACCESS */ && !(prot & 0xF0))
             prot = (prot & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x\n", addr, size, cur, prot);
-        if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+        /* nothing mapped there (ENOMEM): Windows' answer for an address that is not allocated */
+        if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(errno == ENOMEM ? 487 /* ERROR_INVALID_ADDRESS */ : tt_errno_to_win(errno)); return FALSE; }
         return TRUE;
     }
     /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go
@@ -760,6 +762,10 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     if (!f) return false;
     char line[512]; uintptr_t lo, hi, prev_hi = 0, top = tt_max_app_address() + 1; char perms[8];
     bool found = false, in_space = (uintptr_t)a < top;
+    /* a host library or the runtime itself (the code of the builtin DLLs): consecutive private mappings of one
+     * file, one of them executable. Reported as an image, as the DLL would be on Windows (bug: MEM_PRIVATE; programs
+     * check that code they are about to call lies in an image). */
+    unsigned long long ser_ino = 0; uintptr_t ser_lo = 0, ser_hi = 0; bool ser_exec = false, in_series = false;
     auto hole = [&](uintptr_t end) {
         if (in_space && end > top) end = top;
         mbi->BaseAddress = (void *)prev_hi; mbi->AllocationBase = NULL; mbi->RegionSize = end - prev_hi;
@@ -767,10 +773,17 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
         found = true;
     };
     while (fgets(line, sizeof line, f)) {
-        unsigned long long lo_, hi_;
-        if (sscanf(line, "%llx-%llx %7s", &lo_, &hi_, perms) != 3) continue;
+        unsigned long long lo_, hi_, off_, ino = 0; unsigned ma, mi; int path_at = 0;
+        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &lo_, &hi_, perms, &off_, &ma, &mi, &ino, &path_at) < 7) continue;
         lo = (uintptr_t)lo_; hi = (uintptr_t)hi_;
         if (hi_ > (unsigned long long)~(uintptr_t)0) hi = ~(uintptr_t)0xFFF;
+        bool file = ino && perms[3] == 'p' && path_at && line[path_at] == '/' && strncmp(line + path_at, "/memfd:", 7) && strncmp(line + path_at, "/dev/", 5);
+        if (!(file && ino == ser_ino && lo == ser_hi)) {
+            if (found) break;   /* the series of the mapping asked about has ended */
+            ser_ino = file ? ino : 0; ser_lo = lo; ser_exec = false;
+        }
+        ser_hi = hi; if (file && perms[2] == 'x') ser_exec = true;
+        if (found) continue;
         if ((uintptr_t)a < lo) { hole(lo); break; }
         if ((uintptr_t)a < hi) {
             int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
@@ -794,11 +807,13 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
             pthread_mutex_unlock(&tt_threads_lock);
             mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
             mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
-            found = true; break;
+            found = true; in_series = file;
+            if (!file) break;
         }
         prev_hi = hi;
     }
     fclose(f);
+    if (in_series && ser_exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)ser_lo; mbi->AllocationProtect = 0x80; }
     if (!found && in_space) hole(top);   /* above the last mapping */
     return found;
 }
@@ -864,7 +879,7 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         while (lo < hi) { int m = (lo + hi) / 2; if (vm_pool[m].hi <= a) lo = m + 1; else hi = m; }
         if (lo < vm_npool && vm_pool[lo].lo < e) e = vm_pool[lo].lo;
         if (lo > 0 && vm_pool[lo - 1].hi > b) b = vm_pool[lo - 1].hi;
-        if (mbi->AllocationBase == mbi->BaseAddress) mbi->AllocationBase = (void *)b;
+        if (mbi->AllocationBase == mbi->BaseAddress && mbi->Type != MEM_IMAGE) mbi->AllocationBase = (void *)b;
         mbi->BaseAddress = (void *)b; mbi->RegionSize = e - b;
     }
     query_from_page(addr, mbi);

@@ -339,6 +339,7 @@ static bool in_host_code(uintptr_t pc)
     Dl_info di;
     return dladdr((void *)pc, &di) && di.dli_fname;   /* titania itself or a host library */
 }
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -348,7 +349,6 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
-    extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0) : 0;
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
