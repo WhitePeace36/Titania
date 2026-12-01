@@ -763,6 +763,57 @@ static void test_wayland(UINT hz)
     DestroyWindow(h);
 }
 
+/* ---------------------------------------------------------------- a re-anchor under a waiter
+ * Bug: DwmFlush / D3DKMTWaitForVerticalBlankEvent returned at the first vblank of the grid later than the
+ * time of the call. When the grid had run early (no feedback for a while) and feedback then placed the
+ * vblank the previous wait had returned on a little later, a waiter already asleep found that vblank
+ * "after" its call and returned at once: twice within one counted vblank (cRefresh unchanged), an extra
+ * frame in a loop paced by it. The wait is on the counter: it returns when cRefresh has advanced.
+ * A 20 Hz grid (50 ms) so that the steps of the test are far apart. */
+struct reanchor { LONGLONG t_ret1, t_ret2; ULONGLONG c1, c2; volatile LONG stage; };
+static DWORD WINAPI reanchor_waiter(void *p)
+{
+    struct reanchor *r = p;
+    KMT_WAITFORVBLANK w = { adapter, 0, source0 };
+    DWM_TIMING_INFO t;
+    p_wait(&w);
+    r->t_ret1 = qpc(); timing(&t); r->c1 = t.cRefresh;
+    r->stage = 1;
+    DwmFlush();   /* asleep towards the next vblank when the feedback comes */
+    r->t_ret2 = qpc(); timing(&t); r->c2 = t.cRefresh;
+    r->stage = 2;
+    return 0;
+}
+static void test_reanchor_wait(void)
+{
+    const LONGLONG P = 50000000;
+    LONGLONG in[4], out[6];
+    if (!p_hook || !p_hook(0, NULL, out)) return;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        /* the grid: a vblank 1 ms ago, compositor counter 5000, every 50 ms */
+        LONGLONG a0 = qpc() * 100 - 1000000;
+        in[0] = a0; in[1] = P; in[2] = 5000 + attempt * 100; in[3] = 1;
+        CHECK(p_hook(0, in, out) && out[4] == 1 && out[0] == P);
+        struct reanchor r; memset(&r, 0, sizeof r);
+        HANDLE th = CreateThread(NULL, 0, reanchor_waiter, &r, 0, NULL);
+        /* the waiter's first wait returns at V = a0 + P. 15 ms later (it sleeps in its second wait since V)
+         * the compositor reports that very vblank, counter + 1, as presented 10 ms after V: the grid ran early */
+        LONGLONG V = a0 + P;
+        while (qpc() * 100 < V + 15000000) Sleep(1);
+        int in_time = r.stage == 1 && qpc() * 100 < V + 30000000;
+        in[0] = V + 10000000; in[1] = P; in[2] = 5000 + attempt * 100 + 1; in[3] = 1;
+        CHECK(p_hook(0, in, out));
+        CHECK(WaitForSingleObject(th, 2000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+        if (!in_time) continue;   /* this thread or the waiter was late (load): once more */
+        printf("re-anchor: second wait returned %.1f ms after the first, counter +%lld\n", (r.t_ret2 - r.t_ret1) / 1e4, (long long)(r.c2 - r.c1));
+        CHECK(r.c2 > r.c1);                                /* a new vblank of the counter */
+        CHECK(r.t_ret2 * 100 >= V + 10000000 + P - 2000000);   /* the re-anchored grid's next one, not the feedback's arrival */
+        return;
+    }
+    CHECK(!"re-anchor test: never in time");
+}
+
 /* DwmFlush and DwmGetCompositionTimingInfo describe one monitor: the focus window's.
  * Bug: the timing info was always monitor 0's while DwmFlush waited on the focus window's
  * monitor: with focus on the other output, qpcVBlank + qpcRefreshPeriod predicted another grid
@@ -883,6 +934,7 @@ int main(int argc, char **argv)
     test_concurrent();
     test_injected(0, 60);
     test_flush(60);
+    test_reanchor_wait();
     test_mode_change(0, 60);
     test_feedback_sanity(0);
     test_flush(60);

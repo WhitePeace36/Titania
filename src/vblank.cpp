@@ -267,14 +267,25 @@ int64_t tt_vblank_next(int mon, int64_t after_ns)
 
 int64_t tt_vblank_now(void) { return mono_ns(); }
 
+/* Returns at the first vblank the counter counts after after_ns: when the count at now exceeds the count at
+ * after_ns. On a grid that does not move that is the first grid vblank later than after_ns.
+ * Bug: the wait was on the time alone (the first vblank of the grid in effect later than after_ns). Feedback
+ * that moved the grid later while a waiter slept (the previous grid ran early) made that the vblank the
+ * previous wait had already returned on: the wait returned at once, within the same counted vblank, and a
+ * DwmFlush-paced loop rendered an extra frame at every such re-anchor. */
 void tt_vblank_wait(int mon, int64_t after_ns)
 {
     int slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
     if (slack > 1000) prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+    tt_vblank_info v;
+    tt_vblank_query(mon, after_ns, &v);
+    const uint64_t count0 = v.count;
     for (;;) {
         uint32_t w = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
-        int64_t next = tt_vblank_next(mon, after_ns), now = mono_ns();
-        if (next <= now) break;
+        int64_t now = mono_ns();
+        tt_vblank_query(mon, now, &v);
+        if (v.count > count0) break;
+        int64_t next = v.last_ns + v.period_ns;   /* later than now */
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         syscall(SYS_futex, &wake_word, FUTEX_WAIT_BITSET_PRIVATE, w, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
