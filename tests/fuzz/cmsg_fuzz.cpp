@@ -5,8 +5,8 @@
  * The harness includes crypt_cmsg.cpp itself (its exports are static) and links crypt_asn1.cpp; the
  * few runtime functions they need are stubbed below. The Windows TEB (last error) is a static
  * buffer behind %gs (x86-64) or %fs (i386). The leaf key of tests/crypt32_fixtures.h stands in for
- * every CSP / NCrypt key and every public key, so signatures made by the seed corpus verify and
- * enveloped seeds decrypt.
+ * every CSP / NCrypt key and every public key (fake_spki holds its public key), so signatures made
+ * by the seed corpus verify and enveloped seeds decrypt.
  *
  * Input: byte 0 selects the mode, the rest is the message.
  *   bits 0-2  open type: 0 (from the ContentInfo), CMSG_DATA, SIGNED, ENVELOPED, HASHED (mod 5)
@@ -14,8 +14,9 @@
  *   bit 4     streamed (CMSG_STREAM_INFO); bits 5-7 the split: whole, byte by byte, or pieces
  * Every input is also decoded whole with type 0; when both decodes succeed, the content they give
  * must be the same. After a decode every parameter is read (size query, exact buffer, short buffer)
- * and the controls run: verify hash / signature, decrypt, countersignature, cert / signer edits,
- * re-encoding.
+ * and the controls run: verify hash / signature, decrypt and key-transport decrypt, countersignature,
+ * cert / CRL / signer / attribute edits, ADD_SIGNER, ADD_CMS_SIGNER_INFO, countersigning, and a
+ * re-encoded signed message must decode again. msg_decode (CryptQueryObject's path) runs too.
  *
  * Seeds: CMSG_FUZZ_SEEDS=<dir> ./cmsg_fuzz -runs=0 writes messages made by the encoder.
  */
@@ -131,6 +132,7 @@ static void read_all_params(void *h)
             free(b);
         }
 }
+static BYTE mode_bits;
 static void controls(void *h, const BYTE *det, size_t detn)
 {
     tt_CryptMsgControl(h, 0, 5, nullptr);   /* VERIFY_HASH */
@@ -141,6 +143,9 @@ static void controls(void *h, const BYTE *det, size_t detn)
     tt_CryptMsgControl(h, 0, 1, &fake_cert);   /* VERIFY_SIGNATURE */
     DECRYPT_PARA_ d = { sizeof d, cr::FAKE_PROV, 1, 0 };
     tt_CryptMsgControl(h, 0, 2, &d);
+    { DWORD rl = 0; if (tt_CryptMsgGetParam(h, 36, 0, nullptr, &rl) && rl < (1u << 20)) { bytes rb(rl); if (tt_CryptMsgGetParam(h, 36, 0, rb.data(), &rl)) {
+        KEY_TRANS_DECRYPT_PARA_ kd = { sizeof kd, cr::FAKE_PROV, 1, ((CMS_RECIPIENT_INFO_ *)rb.data())->pKeyTrans, 0 };
+        if ((mode_bits & 0x80)) tt_CryptMsgControl(h, 0, 16, &kd); } } }
     d.dwRecipientIndex = 1; tt_CryptMsgControl(h, 0, 2, &d);
     read_all_params(h);
     /* countersignatures over the encoded signer */
@@ -169,6 +174,22 @@ static void controls(void *h, const BYTE *det, size_t detn)
     tt_CryptMsgCountersign(h, 0, 1, &cs);
     l = 0;
     if (tt_CryptMsgGetParam(h, 29, 0, nullptr, &l) && l < (64u << 20)) { bytes b(l ? l : 1); tt_CryptMsgGetParam(h, 29, 0, b.data(), &l); }
+    tt_CryptMsgControl(h, 0, 6, &cs);      /* ADD_SIGNER */
+    {   /* ADD_CMS_SIGNER_INFO with the decoded signer 0 as is */
+        DWORD cl = 0;
+        if (tt_CryptMsgGetParam(h, 39, 0, nullptr, &cl) && cl < (1u << 20)) { bytes cb(cl); if (tt_CryptMsgGetParam(h, 39, 0, cb.data(), &cl)) tt_CryptMsgControl(h, 0, 20, cb.data()); }
+    }
+    { BLOB crl = { sizeof fx_inter_crl, (BYTE *)fx_inter_crl }; tt_CryptMsgControl(h, 0, 12, &crl); }
+    { VERIFY_EX_PARA_ v = { sizeof v, 0, 0, 1, &fake_spki }; tt_CryptMsgControl(h, 0, 19, &v); v.dwSignerIndex = 1; tt_CryptMsgControl(h, 0, 19, &v); v.dwSignerIndex = 2; tt_CryptMsgControl(h, 0, 19, &v); }
+    tt_CryptMsgControl(h, 0, 1, &fake_cert);
+    l = 0;
+    if (tt_CryptMsgGetParam(h, 29, 0, nullptr, &l) && l < (64u << 20)) { bytes b(l ? l : 1); if (tt_CryptMsgGetParam(h, 29, 0, b.data(), &l)) {
+        /* a re-encoded message decodes again */
+        void *h2 = tt_CryptMsgOpenToDecode(ENC, 0, 0, 0, nullptr, nullptr);
+        if (!tt_CryptMsgUpdate(h2, b.data(), l, TRUE)) { DWORD t = 0, tl = 4; tt_CryptMsgGetParam(h, 1, 0, &t, &tl); if (t == M_SIGNED && as_msg(h)->had_ci) { fprintf(stderr, "re-encoded message does not decode: %08x\n", tt_get_last_error()); abort(); } }
+        else read_all_params(h2);
+        tt_CryptMsgClose(h2);
+    } }
     tt_CryptMsgControl(h, 0, 7, &idx);     /* DEL_SIGNER 0 */
     read_all_params(h);
     if (det && detn) tt_CryptMsgUpdate(h, det, (DWORD)detn, TRUE);
@@ -187,7 +208,7 @@ static bool content_of(void *h, bytes &out)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!size) return 0;
-    BYTE mode = data[0];
+    BYTE mode = data[0]; mode_bits = mode;
     const BYTE *msg = data + 1; size_t n = size - 1;
     static const DWORD types[] = { 0, 1, 2, 3, 5 };
     DWORD type = types[(mode & 7) % 5];
@@ -195,6 +216,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     unsigned split = mode >> 5;
     static const BYTE det_content[] = "detached content";
 
+    { DWORD e = 0; void *q = cr::msg_decode(msg, n, (mode & 1) != 0, &e); if (q) { read_all_params(q); tt_CryptMsgClose(q); } }
     /* 1: whole, type from the ContentInfo */
     bytes whole_content; bool whole_ok = false, whole_has = false; DWORD whole_type = 0;
     void *h = tt_CryptMsgOpenToDecode(ENC, 0, 0, 0, nullptr, nullptr);
@@ -324,6 +346,51 @@ static void make_seeds()
                 seed(mode, encode(0, M_ENVELOPED, &ei, nullptr, content, cn, sm));
             }
     }
+    /* CMS recipients: RSA-OAEP with default and with SHA-256 parameters, key identifier recipients */
+    {
+        static BYTE oaep256[] = { 0x30,0x2F,
+            0xA0,0x0F,0x30,0x0D,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,
+            0xA1,0x1C,0x30,0x1A,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x08,0x30,0x0D,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00 };
+        BYTE kid[] = { 9, 8, 7, 6 };
+        KEY_TRANS_ENCODE_INFO_ kt[2]; memset(kt, 0, sizeof kt);
+        for (int i = 0; i < 2; i++) { kt[i].cbSize = sizeof kt[i]; kt[i].RecipientPublicKey = fake_spki.PublicKey; kt[i].KeyEncryptionAlgorithm.pszObjId = (char *)OID_RSA_OAEP; }
+        kt[0].RecipientId.dwIdChoice = 1; kt[0].RecipientId.IssuerSerialNumber.Issuer = fake_cert.Issuer; kt[0].RecipientId.IssuerSerialNumber.SerialNumber = fake_cert.SerialNumber;
+        kt[1].RecipientId.dwIdChoice = 2; kt[1].RecipientId.KeyId.cbData = sizeof kid; kt[1].RecipientId.KeyId.pbData = kid;
+        kt[1].KeyEncryptionAlgorithm.Parameters.cbData = sizeof oaep256; kt[1].KeyEncryptionAlgorithm.Parameters.pbData = oaep256;
+        RECIPIENT_ENCODE_INFO_ re[2] = { { 1, &kt[0] }, { 1, &kt[1] } };
+        ENVELOPED_ENCODE_INFO_ ei; memset(&ei, 0, sizeof ei);
+        ei.cbSize = sizeof ei; ei.ContentEncryptionAlgorithm.pszObjId = (char *)"2.16.840.1.101.3.4.1.2"; ei.cRecipients = 2; ei.rgCmsRecipients = re;
+        static const BYTE content[] = "oaep content";
+        bytes env = encode(0, M_ENVELOPED, &ei, nullptr, content, sizeof content - 1, 0);
+        seed(0, env); seed(0x80, env);   /* 0x80: KEY_TRANS_DECRYPT in the harness */
+        /* the same with key agreement, KEK and password recipients around the key transport ones */
+        tlv ci, x, ed; DWORD e;
+        if (der_read(env.data(), env.size(), ci, &e)) {
+            der_reader rc(ci.v, ci.len); tlv oid;
+            if (rc.next(oid) && rc.next(x) && der_read(x.v, x.len, ed, &e)) {
+                der_reader r(ed.v, ed.len); tlv ver, rs, eci;
+                if (r.next(ver) && r.next(rs) && r.next(eci)) {
+                    static const BYTE kari[] = { 0xA1, 0x32, 0x02, 0x01, 0x03,
+                        0xA0, 0x11, 0xA1, 0x0F, 0x30, 0x09, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x03, 0x02, 0x00, 0x04,
+                        0xA1, 0x04, 0x04, 0x02, 'u', 'k', 0x30, 0x05, 0x06, 0x03, 0x2A, 0x03, 0x04,
+                        0x30, 0x0D, 0x30, 0x0B, 0xA0, 0x04, 0x04, 0x02, 0x01, 0x02, 0x04, 0x03, 'k', 'k', 'k' };
+                    static const BYTE kekri[] = { 0xA2, 0x25, 0x02, 0x01, 0x04,
+                        0x30, 0x15, 0x04, 0x02, 'k', 'i', 0x18, 0x0F, '2', '0', '2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+                        0x30, 0x05, 0x06, 0x03, 0x2A, 0x03, 0x05, 0x04, 0x02, 'e', 'k' };
+                    static const BYTE pwri[] = { 0xA3, 0x0D, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2A, 0x03, 0x06, 0x04, 0x01, 0x00 };
+                    bytes set(kari, kari + sizeof kari);
+                    set.insert(set.end(), rs.v, rs.v + rs.len);
+                    set.insert(set.end(), kekri, kekri + sizeof kekri); set.insert(set.end(), pwri, pwri + sizeof pwri);
+                    bytes body(ver.start, ver.start + ver.total);
+                    append(body, der_wrap(0x31, set)); body.insert(body.end(), eci.start, eci.start + eci.total);
+                    bytes ctn(oid.start, oid.start + oid.total);
+                    append(ctn, der_wrap(0xA0, der_wrap(0x30, body)));
+                    bytes mixed = der_wrap(0x30, ctn);
+                    seed(0, mixed); seed(16 | 32, mixed);
+                }
+            }
+        }
+    }
     /* the regression inputs */
     static const BYTE dd_unknown[] = { 0x30,0x2C,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x05,0xA0,0x1F,0x30,0x1D,0x02,0x01,0x00,
         0x30,0x04,0x06,0x02,0x2A,0x03,0x30,0x10,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x01,0xA0,0x03,0x04,0x01,0x41,0x04,0x00 };
@@ -339,6 +406,7 @@ extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv)
     cr::leaf_key = d2i_PrivateKey(EVP_PKEY_RSA, nullptr, &p, sizeof fx_leaf_rsa);
     if (!cr::leaf_key) { fprintf(stderr, "no leaf key\n"); abort(); }
     fake_spki.Algorithm.pszObjId = (char *)OID_RSA;
+    { static BYTE pub[1024]; BYTE *pp = pub; int pl = i2d_PublicKey(cr::leaf_key, &pp); if (pl <= 0) abort(); fake_spki.PublicKey.cbData = (DWORD)pl; fake_spki.PublicKey.pbData = pub; }
     fake_cert.SerialNumber = { sizeof serial_le, serial_le };
     fake_cert.Issuer = { sizeof issuer_der, issuer_der };
     fake_cert.SubjectPublicKeyInfo = fake_spki;
