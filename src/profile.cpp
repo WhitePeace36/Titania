@@ -9,8 +9,11 @@
  *   - NULL section / key list the section names / keys as a double-NUL-terminated list, and a
  *     too-small buffer returns size - 2 (lists) or size - 1 (values);
  *   - writing a NULL value deletes the key, a NULL key deletes the section;
- *   - the file keeps its encoding (ANSI/UTF-8, UTF-8 with BOM, UTF-16LE with BOM), comments and
- *     layout; new files are written as ANSI (UTF-8) text with CRLF line ends;
+ *   - the file keeps its encoding (ANSI/UTF-8, UTF-8 with BOM, UTF-16LE/BE with BOM), comments,
+ *     blank lines and line ends; a changed key keeps its spelling and the blanks around '='; new
+ *     lines end in CRLF, a new section follows the last line directly (no blank line), new files
+ *     are ANSI (UTF-8) text;
+ *   - a NULL section fails (ERROR_FILE_NOT_FOUND; all NULL is the cache flush, FALSE);
  *   - Struct values are hex bytes followed by a checksum byte (the sum of the bytes).
  * Parsed files are cached per path and revalidated by size and mtime.
  */
@@ -25,9 +28,11 @@
 typedef std::u16string ws;
 
 namespace {
-enum enc { ENC_ANSI, ENC_UTF8_BOM, ENC_UTF16 };
-struct ini_line { ws raw; int kind; ws name, value; };   /* kind: 0 other, 1 [section], 2 key=value */
-struct ini_file { std::vector<ini_line> lines; enc encoding = ENC_ANSI; off_t size = -1; time_t mtime = 0; long mtime_ns = 0; bool exists = false; };
+enum enc { ENC_ANSI, ENC_UTF8_BOM, ENC_UTF16, ENC_UTF16BE };
+/* kind: 0 other, 1 [section], 2 key=value; eol: the line's own end ("\r\n", "\n", or none on a last line
+ * without one), kept so that a write changes nothing but the lines it is about */
+struct ini_line { ws raw; int kind; ws name, value; ws eol = u"\r\n"; bool has_eq = true; };
+struct ini_file { std::vector<ini_line> lines; enc encoding = ENC_ANSI; off_t size = -1; time_t mtime = 0; long mtime_ns = 0; ino_t ino = 0; bool exists = false; };
 }
 static std::mutex ini_lock;
 static std::unordered_map<std::string, ini_file> ini_cache;
@@ -48,19 +53,39 @@ static bool ieq(const ws &a, const ws &b)
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 static ws from_a(const char *s) { if (!s) return ws(); WCHAR *w = tt_u2w(s, -1); ws r((const char16_t *)w); free(w); return r; }
 
-/* Windows path of the file -> host path */
-static std::string host_path(const ws &name)
+/* The file as Windows opens it: writes with GENERIC_READ | GENERIC_WRITE sharing read and write
+ * (through kernel32), reads with GENERIC_READ sharing read, write and delete; a program holding the
+ * file open without sharing gets ERROR_SHARING_VIOLATION (reads then see no file). A read only checks
+ * the share modes (share.cpp) instead of opening the file: no lock file, no handle, a cached parse
+ * while size and write time stay. A write changes the file in place (identity, attributes, links stay). */
+namespace {
+typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
+typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
+typedef BOOL (WINAPI *h_t)(HANDLE);
+enum { GENERIC_READ_ = 0x80000000u, GENERIC_WRITE_ = 0x40000000u, FILE_SHARE_RW_ = 3, OPEN_ALWAYS_ = 4, FILE_ATTRIBUTE_NORMAL_ = 0x80 };
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+struct ini_handle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~ini_handle() { if (h != INVALID_HANDLE_VALUE) k32<h_t>("CloseHandle")(h); }
+};
+}
+
+/* Windows path of the file (a bare name is in the Windows directory) and the cache key (host path) */
+static ws win_path(const ws &name)
 {
-    ws full = name;
-    if (name.find_first_of(u"\\/:") == ws::npos) full = u"C:\\windows\\" + name;
-    else {
-        typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-        static gfpn_t gfpn; if (!gfpn) gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
-        WCHAR buf[1024];
-        DWORD n = gfpn ? gfpn((LPCWSTR)name.c_str(), 1024, buf, nullptr) : 0;
-        if (n && n < 1024) full = ws((const char16_t *)buf, n);
-    }
-    tt::U8 u((const WCHAR *)full.c_str());
+    if (name.find_first_of(u"\\/:") == ws::npos) return u"C:\\windows\\" + name;
+    return name;
+}
+static std::string cache_key(const ws &full)
+{
+    typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+    static gfpn_t gfpn; if (!gfpn) gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    WCHAR buf[1024];
+    DWORD n = gfpn ? gfpn((LPCWSTR)full.c_str(), 1024, buf, nullptr) : 0;
+    ws abs = n && n < 1024 ? ws((const char16_t *)buf, n) : full;
+    tt::U8 u((const WCHAR *)abs.c_str());
     char *p = tt_win_to_unix(u.c_str());
     std::string r = p ? p : "";
     free(p);
@@ -71,14 +96,15 @@ static void parse(ini_file &f, const ws &text)
 {
     f.lines.clear();
     size_t i = 0;
-    while (i <= text.size()) {
-        size_t e = text.find(u'\n', i);
+    while (i < text.size()) {
+        /* a line ends in CR LF, LF or a lone CR */
+        size_t e = text.find_first_of(u"\r\n", i);
+        ws eol;
         if (e == ws::npos) e = text.size();
-        ws raw = text.substr(i, e - i);
-        if (!raw.empty() && raw.back() == u'\r') raw.pop_back();
-        if (e == text.size() && raw.empty()) break;
-        ini_line l{ raw, 0, {}, {} };
-        ws t = trim(raw);
+        else if (text[e] == u'\r' && e + 1 < text.size() && text[e + 1] == u'\n') eol = u"\r\n";
+        else eol = ws(1, text[e]);
+        ini_line l{ text.substr(i, e - i), 0, {}, {}, eol };
+        ws t = trim(l.raw);
         if (!t.empty() && t[0] == u'[') {
             size_t close = t.find(u']');
             l.kind = 1; l.name = trim(t.substr(1, close == ws::npos ? ws::npos : close - 1));
@@ -87,57 +113,82 @@ static void parse(ini_file &f, const ws &text)
             l.kind = 2;
             l.name = trim(eq == ws::npos ? t : t.substr(0, eq));
             l.value = eq == ws::npos ? ws() : trim(t.substr(eq + 1));
+            l.has_eq = eq != ws::npos;
         }
         f.lines.push_back(l);
-        i = e + 1;
+        i = e + eol.size();
     }
 }
-static ini_file &load(const std::string &path)
+/* open the file for reading and writing, created if missing; false with the error set */
+static bool open_ini(const ws &full, bool write, ini_handle &fh)
 {
-    ini_file &f = ini_cache[path];
-    struct stat st;
-    if (stat(path.c_str(), &st)) { f = ini_file(); return f; }
-    if (f.exists && f.size == st.st_size && f.mtime == st.st_mtim.tv_sec && f.mtime_ns == st.st_mtim.tv_nsec) return f;
-    std::string data;
-    if (FILE *fp = fopen(path.c_str(), "rb")) {
-        char buf[65536]; size_t n;
-        while ((n = fread(buf, 1, sizeof buf, fp)) > 0) data.append(buf, n);
+    (void)write;
+    /* an empty name is the Windows directory itself: no file to open */
+    if (full.size() == 11 && ieq(full, u"C:\\windows\\")) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
+    fh.h = k32<cf_t>("CreateFileW")((LPCWSTR)full.c_str(), GENERIC_READ_ | GENERIC_WRITE_, FILE_SHARE_RW_, nullptr, OPEN_ALWAYS_,
+                                    FILE_ATTRIBUTE_NORMAL_, nullptr);
+    return fh.h != INVALID_HANDLE_VALUE;
+}
+/* the parsed file: from the cache while its size, write time and inode stay; read through the handle
+ * (a write) or the host file */
+static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
+{
+    ini_file &f = ini_cache[key];
+    if (f.exists && f.size == st.st_size && f.mtime == st.st_mtim.tv_sec && f.mtime_ns == st.st_mtim.tv_nsec && f.ino == st.st_ino) return f;
+    std::string data((size_t)st.st_size, '\0');
+    size_t got = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD n = 0;
+        k32<sfp_t>("SetFilePointer")(h, 0, nullptr, 0 /* FILE_BEGIN */);
+        if (!data.empty() && k32<rf_t>("ReadFile")(h, &data[0], (DWORD)data.size(), &n, nullptr)) got = n;
+    } else if (FILE *fp = fopen(key.c_str(), "rb")) {
+        got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
         fclose(fp);
     }
+    data.resize(got);
     ws text;
     f.encoding = ENC_ANSI;
     if (data.size() >= 2 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xFE) {
         f.encoding = ENC_UTF16;
-        text.assign((const char16_t *)(data.data() + 2), (data.size() - 2) / 2);
+        text.assign((data.size() - 2) / 2, u'\0');
+        if (!text.empty()) memcpy(&text[0], data.data() + 2, text.size() * 2);
+    } else if (data.size() >= 2 && (unsigned char)data[0] == 0xFE && (unsigned char)data[1] == 0xFF) {
+        f.encoding = ENC_UTF16BE;
+        text.assign((data.size() - 2) / 2, u'\0');
+        for (size_t i = 0; i < text.size(); i++) text[i] = (char16_t)((unsigned char)data[2 + 2 * i] << 8 | (unsigned char)data[3 + 2 * i]);
     } else {
         size_t off = 0;
         if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) { f.encoding = ENC_UTF8_BOM; off = 3; }
-        WCHAR *w = tt_u2w(data.c_str() + off, (int)(data.size() - off));
-        text = (const char16_t *)w;
-        free(w);
+        /* by length: NUL bytes in the file are kept (written back as they were) */
+        int n = tt_utf8_to_utf16(data.data() + off, (int)(data.size() - off), nullptr, 0);
+        text.assign(n > 0 ? n : 0, u'\0');
+        if (n > 0) tt_utf8_to_utf16(data.data() + off, (int)(data.size() - off), (WCHAR *)&text[0], n);
     }
     parse(f, text);
-    f.exists = true; f.size = st.st_size; f.mtime = st.st_mtim.tv_sec; f.mtime_ns = st.st_mtim.tv_nsec;
+    f.exists = true; f.size = st.st_size; f.mtime = st.st_mtim.tv_sec; f.mtime_ns = st.st_mtim.tv_nsec; f.ino = st.st_ino;
     return f;
 }
-static bool save(const std::string &path, ini_file &f)
+static bool save(HANDLE h, ini_file &f)
 {
     ws text;
-    for (auto &l : f.lines) { text += l.raw; text += u"\r\n"; }
+    for (auto &l : f.lines) { text += l.raw; text += l.eol; }
     std::string out;
     if (f.encoding == ENC_UTF16) { out = "\xFF\xFE"; out.append((const char *)text.data(), text.size() * 2); }
-    else {
+    else if (f.encoding == ENC_UTF16BE) {
+        out = "\xFE\xFF";
+        for (char16_t c : text) { out += (char)(c >> 8); out += (char)(c & 0xFF); }
+    } else {
         if (f.encoding == ENC_UTF8_BOM) out = "\xEF\xBB\xBF";
-        char *u = tt_w2u((const WCHAR *)text.c_str(), (int)text.size());
-        out += u;
-        free(u);
+        int n = tt_utf16_to_utf8((const WCHAR *)text.data(), (int)text.size(), nullptr, 0);
+        size_t at = out.size();
+        out.resize(at + (n > 0 ? n : 0));
+        if (n > 0) tt_utf16_to_utf8((const WCHAR *)text.data(), (int)text.size(), &out[at], n);
     }
-    FILE *fp = fopen(path.c_str(), "wb");
-    if (!fp) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
-    bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size();
-    ok = !fclose(fp) && ok;
-    f.exists = false;   /* re-read (and re-stat) on next access */
-    return ok;
+    f.exists = false;   /* re-read on next access */
+    DWORD put = 0;
+    k32<sfp_t>("SetFilePointer")(h, 0, nullptr, 0 /* FILE_BEGIN */);
+    if (!out.empty() && (!k32<wf_t>("WriteFile")(h, out.data(), (DWORD)out.size(), &put, nullptr) || put != out.size())) return false;
+    return k32<h_t>("SetEndOfFile")(h);
 }
 /* index range [begin, end) of a section's lines after its header; begin = -1 if missing */
 static void section_range(const ini_file &f, const ws &sec, int *begin, int *end)
@@ -150,24 +201,82 @@ static void section_range(const ini_file &f, const ws &sec, int *begin, int *end
     }
     if (*begin >= 0) *end = (int)f.lines.size();
 }
+/* insert lines at index at; the line before them gets a line end if it had none (a file whose last
+ * line was not terminated) */
+static void insert_lines(ini_file &f, int at, const std::vector<ini_line> &add)
+{
+    if (at > 0 && f.lines[at - 1].eol.empty()) f.lines[at - 1].eol = u"\r\n";
+    f.lines.insert(f.lines.begin() + at, add.begin(), add.end());
+}
 static ws unquote(const ws &v)
 {
     if (v.size() >= 2 && (v[0] == u'"' || v[0] == u'\'') && v.back() == v[0]) return v.substr(1, v.size() - 2);
     return v;
 }
 
-/* copy a list (NUL-separated, double NUL); returns chars without the final NUL, size - 2 if truncated */
-static DWORD copy_list(const std::vector<ws> &items, ws *out, DWORD size)
+extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
+static ini_file empty_ini;
+/* the file for reading: missing, not a file or not readable now (another open denies reading, delete
+ * pending) is an empty file */
+static ini_file &load_read(const ws &file)
 {
-    ws all;
-    for (auto &s : items) { all += s; all += u'\0'; }
-    if (size < 2) { out->assign(size ? 1 : 0, u'\0'); return 0; }
-    if (all.size() + 1 > size) {
-        ws t = all.substr(0, size - 2); t += u'\0'; t += u'\0';
-        *out = t; return size - 2;
+    ws full = win_path(file);
+    std::string key = cache_key(full);
+    struct stat st;
+    empty_ini = ini_file();
+    if (full.size() == 11 && ieq(full, u"C:\\windows\\")) return empty_ini;
+    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode)) return empty_ini;
+    if (tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 7 /* FILE_SHARE_READ | WRITE | DELETE */)) return empty_ini;
+    return load(key, st, INVALID_HANDLE_VALUE);
+}
+/* the file for writing, opened (created) through kernel32; NULL with the error set */
+static ini_file *load_write(const ws &file, ini_handle &fh)
+{
+    ws full = win_path(file);
+    if (!open_ini(full, true, fh)) return nullptr;
+    std::string key = cache_key(full);
+    struct stat st;
+    if (key.empty() || stat(key.c_str(), &st)) { empty_ini = ini_file(); return &empty_ini; }
+    return &load(key, st, fh.h);
+}
+
+/* the lists (NUL-separated, double NUL at the end) with Windows' truncation: a list that does not fit,
+ * the exact fit included, ends with a cut last string and two NULs and returns size - 2 */
+static DWORD copy_names(const std::vector<ws> &items, ws *out, DWORD size)
+{
+    out->clear();
+    if (!size) return 0;
+    if (size == 1) { *out = ws(1, u'\0'); return 0; }
+    DWORD room = size - 1;
+    for (auto &s : items) {
+        DWORD n = (DWORD)s.size() + 1;
+        if (n >= room) {
+            *out += s.substr(0, room - 1); *out += u'\0'; *out += u'\0';
+            return size - 2;
+        }
+        *out += s; *out += u'\0';
+        room -= n;
     }
-    *out = all + u'\0';
-    return (DWORD)all.size();
+    DWORD r = (DWORD)out->size();
+    *out += u'\0';
+    return r;
+}
+static DWORD copy_keys(const std::vector<ws> &items, ws *out, DWORD size)
+{
+    out->clear();
+    if (!size) return 0;
+    DWORD len = size;
+    for (auto &s : items) {
+        if (len <= 2) break;
+        ws c = s.substr(0, len - 2);
+        *out += c; *out += u'\0';
+        len -= (DWORD)c.size() + 1;
+        if (len < 2) break;
+    }
+    if (len <= 1) { if (!out->empty()) out->back() = u'\0'; *out += u'\0'; out->resize(size); return size - 2; }
+    DWORD r = size - len;
+    *out += u'\0';
+    return r;
 }
 static DWORD copy_value(const ws &v, ws *out, DWORD size)
 {
@@ -181,18 +290,18 @@ static DWORD copy_value(const ws &v, ws *out, DWORD size)
 static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DWORD size, const ws &file)
 {
     std::lock_guard<std::mutex> l(ini_lock);
-    std::string path = host_path(file);
-    ini_file &f = load(path);
+    ini_file &f = load_read(file);
     if (!sec) {
         std::vector<ws> names;
         for (auto &ln : f.lines) if (ln.kind == 1) names.push_back(ln.name);
-        return copy_list(names, out, size);
+        return copy_names(names, out, size);
     }
     int b, e; section_range(f, *sec, &b, &e);
-    if (!key) {
+    if (!key) {   /* the keys; a line without '=' is no key */
         std::vector<ws> keys;
-        if (b >= 0) for (int i = b; i < e; i++) if (f.lines[i].kind == 2) keys.push_back(f.lines[i].name);
-        return copy_list(keys, out, size);
+        if (b >= 0) for (int i = b; i < e; i++) if (f.lines[i].kind == 2 && f.lines[i].has_eq) keys.push_back(f.lines[i].name);
+        if (b < 0) { out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
+        return copy_keys(keys, out, size);
     }
     if (b >= 0) for (int i = b; i < e; i++)
         if (f.lines[i].kind == 2 && ieq(f.lines[i].name, *key)) return copy_value(unquote(f.lines[i].value), out, size);
@@ -203,65 +312,86 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
 }
 static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &file)
 {
-    if (!sec) return TRUE;   /* flush the (write-through) cache */
+    /* NULL section: all three NULL is the documented cache flush, which (write-through here) has nothing
+     * to do and returns FALSE as on Windows; with a key or value it is ERROR_FILE_NOT_FOUND and the
+     * file is not created */
+    if (!sec) { if (key || val) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     std::lock_guard<std::mutex> l(ini_lock);
-    std::string path = host_path(file);
-    ini_file &f = load(path);
+    ini_handle fh;
+    ini_file *fp = load_write(file, fh);   /* the file exists from here on, as on Windows, even if nothing changes */
+    if (!fp) return FALSE;
+    ini_file &f = *fp;
     int b, e; section_range(f, *sec, &b, &e);
     if (!key) {   /* delete the section */
         if (b < 0) return TRUE;
         f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-        return save(path, f);
+        return save(fh.h, f);
     }
     if (b >= 0) {
         for (int i = b; i < e; i++) {
             if (f.lines[i].kind != 2 || !ieq(f.lines[i].name, *key)) continue;
+            ini_line &ln = f.lines[i];
             if (!val) f.lines.erase(f.lines.begin() + i);
-            else { f.lines[i].value = *val; f.lines[i].raw = f.lines[i].name + u"=" + *val; }
-            return save(path, f);
+            else {
+                /* only the value changes: the key as written, the blanks around '=' and the line end stay */
+                size_t eq = ln.raw.find(u'=');
+                if (eq == ws::npos) ln.raw = ln.raw + u"=" + *val;
+                else {
+                    size_t v = eq + 1;
+                    while (v < ln.raw.size() && (ln.raw[v] == u' ' || ln.raw[v] == u'\t')) v++;
+                    ln.raw = ln.raw.substr(0, v) + *val;
+                }
+                ln.value = *val;
+                ln.has_eq = true;
+            }
+            return save(fh.h, f);
         }
         if (!val) return TRUE;
-        int at = e;
-        while (at > b && trim(f.lines[at - 1].raw).empty()) at--;   /* before trailing blank lines */
-        f.lines.insert(f.lines.begin() + at, ini_line{ *key + u"=" + *val, 2, *key, *val });
-        return save(path, f);
+        int at = b;   /* after the section's last key (a comment or blank line before the next section stays there) */
+        for (int i = b; i < e; i++) if (f.lines[i].kind == 2) at = i + 1;
+        insert_lines(f, at, { ini_line{ *key + u"=" + *val, 2, *key, *val } });
+        return save(fh.h, f);
     }
     if (!val) return TRUE;
-    if (!f.lines.empty() && !trim(f.lines.back().raw).empty()) f.lines.push_back(ini_line{ u"", 0, {}, {} });
-    f.lines.push_back(ini_line{ u"[" + *sec + u"]", 1, *sec, {} });
-    f.lines.push_back(ini_line{ *key + u"=" + *val, 2, *key, *val });
-    return save(path, f);
+    /* a new section goes at the end, directly after the last line (Windows adds no blank line) */
+    insert_lines(f, (int)f.lines.size(), { ini_line{ u"[" + *sec + u"]", 1, *sec, {} }, ini_line{ *key + u"=" + *val, 2, *key, *val } });
+    return save(fh.h, f);
 }
+/* the section's lines as "name=value" ("name" for a line without '='); ERROR_SUCCESS when the section
+ * exists, ERROR_FILE_NOT_FOUND when not */
 static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
 {
     std::lock_guard<std::mutex> l(ini_lock);
-    std::string path = host_path(file);
-    ini_file &f = load(path);
+    ini_file &f = load_read(file);
     int b, e; section_range(f, sec, &b, &e);
+    if (b < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
     std::vector<ws> items;
-    if (b >= 0) for (int i = b; i < e; i++) {
-        if (f.lines[i].kind == 2) items.push_back(f.lines[i].value.empty() && f.lines[i].raw.find(u'=') == ws::npos ? f.lines[i].name : f.lines[i].name + u"=" + f.lines[i].value);
-    }
-    return copy_list(items, out, size);
+    for (int i = b; i < e; i++)
+        if (f.lines[i].kind == 2) items.push_back(f.lines[i].has_eq ? f.lines[i].name + u"=" + f.lines[i].value : f.lines[i].name);
+    tt_set_last_error(0);
+    return copy_keys(items, out, size);
 }
 static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
 {
     std::lock_guard<std::mutex> l(ini_lock);
-    std::string path = host_path(file);
-    ini_file &f = load(path);
+    ini_handle fh;
+    ini_file *fp = load_write(file, fh);
+    if (!fp) return FALSE;
+    ini_file &f = *fp;
     int b, e; section_range(f, sec, &b, &e);
     if (b >= 0) f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-    if (!list) return save(path, f);
-    int at = b >= 0 ? b - 1 : (int)f.lines.size();
-    if (b < 0 && !f.lines.empty() && !trim(f.lines.back().raw).empty()) { f.lines.push_back(ini_line{ u"", 0, {}, {} }); at++; }
+    if (!list) return b >= 0 ? save(fh.h, f) : TRUE;
+    int at = b >= 0 ? b - 1 : (int)f.lines.size();   /* in place, or at the end without a blank line */
     std::vector<ini_line> add{ ini_line{ u"[" + sec + u"]", 1, sec, {} } };
     for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) {
         ws t = trim(from_w(p));
         size_t eq = t.find(u'=');
-        add.push_back(ini_line{ t, 2, trim(eq == ws::npos ? t : t.substr(0, eq)), eq == ws::npos ? ws() : trim(t.substr(eq + 1)) });
+        ini_line ln{ t, 2, trim(eq == ws::npos ? t : t.substr(0, eq)), eq == ws::npos ? ws() : trim(t.substr(eq + 1)) };
+        ln.has_eq = eq != ws::npos;
+        add.push_back(ln);
     }
-    f.lines.insert(f.lines.begin() + at, add.begin(), add.end());
-    return save(path, f);
+    insert_lines(f, at, add);
+    return save(fh.h, f);
 }
 static UINT to_int(const ws &v, int def, bool found)
 {
@@ -287,12 +417,12 @@ static WINAPI DWORD tt_GetPrivateProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWST
 }
 static WINAPI UINT tt_GetPrivateProfileIntW(LPCWSTR sec, LPCWSTR key, INT def, LPCWSTR file)
 {
-    if (!sec || !key) return (UINT)def;
-    ws s = from_w(sec), k = from_w(key), out;
-    tt_set_last_error(0);
-    DWORD n = get_string(&s, &k, nullptr, &out, 1024, file ? from_w(file) : u"win.ini");
-    bool found = tt_get_last_error() != ERROR_FILE_NOT_FOUND;
-    return to_int(out.substr(0, n), def, found);
+    /* GetPrivateProfileString with an empty default: nothing (a missing or empty value) is the default;
+     * a NULL section or key reads the first name of the list (no number: 0) */
+    ws s = from_w(sec), k = from_w(key), empty, out;
+    DWORD n = get_string(sec ? &s : nullptr, key ? &k : nullptr, &empty, &out, 1024, file ? from_w(file) : u"win.ini");
+    if (!n) return (UINT)def;
+    return to_int(out.substr(0, n), def, true);
 }
 static WINAPI BOOL tt_WritePrivateProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR val, LPCWSTR file)
 {
@@ -308,7 +438,7 @@ static WINAPI DWORD tt_GetPrivateProfileSectionW(LPCWSTR sec, LPWSTR buf, DWORD 
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionW(LPCWSTR sec, LPCWSTR list, LPCWSTR file)
 {
-    if (!sec) return TRUE;
+    if (!sec) { if (list) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }   /* both NULL: the cache flush, FALSE */
     return write_section(from_w(sec), list, file ? from_w(file) : u"win.ini");
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesW(LPWSTR buf, DWORD size, LPCWSTR file)
@@ -386,9 +516,8 @@ static WINAPI DWORD tt_GetPrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR d
 }
 static WINAPI UINT tt_GetPrivateProfileIntA(LPCSTR sec, LPCSTR key, INT def, LPCSTR file)
 {
-    if (!sec || !key) return (UINT)def;
     ws s = from_a(sec), k = from_a(key), f = file ? from_a(file) : ws(u"win.ini");
-    return tt_GetPrivateProfileIntW((LPCWSTR)s.c_str(), (LPCWSTR)k.c_str(), def, (LPCWSTR)f.c_str());
+    return tt_GetPrivateProfileIntW(sec ? (LPCWSTR)s.c_str() : nullptr, key ? (LPCWSTR)k.c_str() : nullptr, def, (LPCWSTR)f.c_str());
 }
 static WINAPI BOOL tt_WritePrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR val, LPCSTR file)
 {
@@ -403,7 +532,7 @@ static WINAPI DWORD tt_GetPrivateProfileSectionA(LPCSTR sec, LPSTR buf, DWORD si
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCSTR file)
 {
-    if (!sec) return TRUE;
+    if (!sec) { if (list) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     if (!list) return write_section(from_a(sec), nullptr, file ? from_a(file) : u"win.ini");
     ws w;
     for (const char *p = list; *p; p += strlen(p) + 1) { w += from_a(p); w += u'\0'; }

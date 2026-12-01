@@ -425,6 +425,18 @@ static void prefix_init(void)
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
     for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
+    /* win.ini and system.ini as a fresh Windows 10 has them (programs read them through the profile API);
+     * created once, never overwritten */
+    static const char *const inis[][2] = {
+        { "win.ini", "; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n[mci extensions]\r\n[files]\r\n[Mail]\r\nMAPI=1\r\n" },
+        { "system.ini", "; for 16-bit app support\r\n[386Enh]\r\nwoafont=dosapp.fon\r\nEGA80WOA.FON=EGA80WOA.FON\r\nEGA40WOA.FON=EGA40WOA.FON\r\n"
+                        "CGA80WOA.FON=CGA80WOA.FON\r\nCGA40WOA.FON=CGA40WOA.FON\r\n\r\n[drivers]\r\nwave=mmdrv.dll\r\ntimer=timer.drv\r\n\r\n[mci]\r\n" },
+    };
+    for (auto &ini : inis) {
+        snprintf(buf, sizeof buf, "%s/drive_c/windows/%s", tt_prefix, ini[0]);
+        int fd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) { ssize_t w = write(fd, ini[1], strlen(ini[1])); (void)w; close(fd); }
+    }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
     for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
     extern void tt_fonts_dir_sync(void);

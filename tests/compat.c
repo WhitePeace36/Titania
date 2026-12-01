@@ -125,6 +125,145 @@ static void test_actctx_shared(const WCHAR *exe)
     for (int i = 0; i < 3; i++) CloseHandle(t[i]);
     CHECK(actctx_badrc == 0 && n > 100);
 }
+
+/* INI writes produce exactly the bytes Windows writes (Wine's kernel32 profile tests pass these on
+ * Windows): no blank line before a new section, the rest of the file byte for byte */
+static void put_file(const char *path, const char *data, size_t n) { FILE *f = fopen(path, "wb"); fwrite(data, 1, n, f); fclose(f); }
+static int file_is(const char *path, const char *data, size_t n)
+{
+    char buf[512];
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t got = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if (got != n || memcmp(buf, data, n)) {
+        printf("  file %s: got %u bytes '", path, (unsigned)got);
+        for (size_t i = 0; i < got; i++) printf(buf[i] == '\r' ? "\\r" : buf[i] == '\n' ? "\\n" : buf[i] ? "%c" : "\\0", buf[i]);
+        printf("'\n");
+        return 0;
+    }
+    return 1;
+}
+#define FILE_IS(p, s) file_is(p, s, sizeof s - 1)
+#define PUT_FILE(p, s) put_file(p, s, sizeof s - 1)
+
+static void test_ini_write(void)
+{
+    char dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathA(MAX_PATH, dir);
+    snprintf(path, sizeof path, "%stitania_iniw.ini", dir);
+    DeleteFileA(path);
+    /* NULL section: ERROR_FILE_NOT_FOUND, the file is not created (bug: TRUE) */
+    SetLastError(0xdeadbeef);
+    CHECK(!WritePrivateProfileStringA(NULL, "key", "string", path) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
+    /* all NULL: the documented flush returns FALSE */
+    CHECK(!WritePrivateProfileStringA(NULL, NULL, NULL, path));
+    CHECK(!WritePrivateProfileSectionA(NULL, NULL, path));
+    SetLastError(0xdeadbeef);
+    CHECK(!WritePrivateProfileSectionA(NULL, "a=1\0", path) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
+    /* a write with a section opens (creates) the file even when there is nothing to change */
+    CHECK(WritePrivateProfileStringA("App", NULL, NULL, path) && FILE_IS(path, ""));
+    DeleteFileA(path);
+    CHECK(WritePrivateProfileStringA("App", "key", NULL, path) && FILE_IS(path, ""));
+    /* deleting what is not there leaves an empty file empty */
+    PUT_FILE(path, "");
+    CHECK(WritePrivateProfileStringA("App", NULL, "string", path) && FILE_IS(path, ""));
+    CHECK(WritePrivateProfileStringA("App", "key", NULL, path) && FILE_IS(path, ""));
+    CHECK(WritePrivateProfileStringA("App", "key", "", path) && FILE_IS(path, "[App]\r\nkey=\r\n"));
+    DeleteFileA(path);
+    /* empty file name */
+    SetLastError(0xdeadbeef);
+    CHECK(!WritePrivateProfileStringA("App", "key", "string", "") && GetLastError() == ERROR_ACCESS_DENIED);
+    /* building a file: sections follow each other without blank lines (bug: one before each new section) */
+    CHECK(WritePrivateProfileStringA("App1", "key1", "string1", path));
+    CHECK(WritePrivateProfileStringA("App1", "key2", "string2", path));
+    CHECK(WritePrivateProfileStringA("App1", "key3", "string3", path));
+    CHECK(WritePrivateProfileStringA("App2", "key4", "string4", path));
+    CHECK(WritePrivateProfileStringA("App3", "key5", "string5", path));
+    CHECK(FILE_IS(path, "[App1]\r\nkey1=string1\r\nkey2=string2\r\nkey3=string3\r\n[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n"));
+    CHECK(WritePrivateProfileStringA("App1", "key2", NULL, path) && WritePrivateProfileStringA("App1", "key2", NULL, path));
+    CHECK(FILE_IS(path, "[App1]\r\nkey1=string1\r\nkey3=string3\r\n[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n"));
+    CHECK(WritePrivateProfileStringA("App1", NULL, "string1", path));
+    CHECK(FILE_IS(path, "[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n"));
+    CHECK(WritePrivateProfileStringA("App2", NULL, NULL, path) && FILE_IS(path, "[App3]\r\nkey5=string5\r\n"));
+    CHECK(WritePrivateProfileStringA("App3", "key5", NULL, path) && FILE_IS(path, "[App3]\r\n"));
+    /* WritePrivateProfileSection: a new section at the end without a blank line, an existing one in place */
+    PUT_FILE(path, "[a]\r\nk=1\r\n");
+    CHECK(WritePrivateProfileSectionA("b", "x=1\0y=2\0", path) && FILE_IS(path, "[a]\r\nk=1\r\n[b]\r\nx=1\r\ny=2\r\n"));
+    CHECK(WritePrivateProfileSectionA("A", "z=9\0", path) && FILE_IS(path, "[A]\r\nz=9\r\n[b]\r\nx=1\r\ny=2\r\n"));
+    CHECK(WritePrivateProfileSectionA("b", NULL, path) && FILE_IS(path, "[A]\r\nz=9\r\n"));
+    /* a hand-written file keeps its comments, blank lines, LF line ends and the blanks around '=' of a
+     * changed key (bug: every line was rewritten with CRLF, "x = old" became "x=new") */
+    static const char lf[] = "; top\n[a]\nk=1\n; note\n\n[b]\nX = old \n";
+    put_file(path, lf, sizeof lf - 1);
+    CHECK(WritePrivateProfileStringA("b", "x", "new", path));
+    CHECK(FILE_IS(path, "; top\n[a]\nk=1\n; note\n\n[b]\nX = new\n"));
+    CHECK(WritePrivateProfileStringA("a", "j", "2", path));   /* after the last key, before the comment and blank line */
+    CHECK(FILE_IS(path, "; top\n[a]\nk=1\nj=2\r\n; note\n\n[b]\nX = new\n"));
+    /* a last line without a line end gets one before anything is appended */
+    PUT_FILE(path, "[a]\r\nk=1");
+    CHECK(WritePrivateProfileStringA("a", "j", "2", path) && FILE_IS(path, "[a]\r\nk=1\r\nj=2\r\n"));
+    PUT_FILE(path, "[a]\r\nk=1");
+    CHECK(WritePrivateProfileStringA("c", "n", "3", path) && FILE_IS(path, "[a]\r\nk=1\r\n[c]\r\nn=3\r\n"));
+    /* a key without '=' gets one */
+    PUT_FILE(path, "[s]\r\nname3\r\n");
+    CHECK(WritePrivateProfileStringA("s", "NAME3", "v", path) && FILE_IS(path, "[s]\r\nname3=v\r\n"));
+    /* UTF-16LE with BOM: written back as UTF-16LE, exact bytes */
+    PUT_FILE(path, "\xFF\xFE[\0s\0]\0\r\0\n\0");
+    WCHAR wpath[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH);
+    CHECK(WritePrivateProfileStringW(L"t", L"k", L"\x20AC", wpath));
+    CHECK(file_is(path, "\xFF\xFE[\0s\0]\0\r\0\n\0[\0t\0]\0\r\0\n\0k\0=\0\xAC\x20\r\0\n\0", 32));
+    /* UTF-16BE with BOM is read and kept */
+    PUT_FILE(path, "\xFE\xFF\0[\0s\0]\0\r\0\n\0k\0=\0v");
+    char buf[16];
+    CHECK(GetPrivateProfileStringA("s", "k", "", buf, sizeof buf, path) == 1 && !strcmp(buf, "v"));
+    CHECK(WritePrivateProfileStringA("s", "k", "w", path) && file_is(path, "\xFE\xFF\0[\0s\0]\0\r\0\n\0k\0=\0w", 18));
+    /* reading: CR-only line ends; a line without '=' is no key in the key list but is one in the section */
+    PUT_FILE(path, "[s]\rname1=val1\rname3\rname4=a\r[t]\r");
+    CHECK(GetPrivateProfileStringA("s", "name4", "", buf, sizeof buf, path) == 1 && !strcmp(buf, "a"));
+    char list[64];
+    memset(list, 'x', sizeof list);
+    CHECK(GetPrivateProfileStringA("s", NULL, "", list, sizeof list, path) == 12 && !memcmp(list, "name1\0name4\0\0", 13));
+    SetLastError(0xdeadbeef);
+    CHECK(GetPrivateProfileSectionA("s", list, sizeof list, path) == 25 && !memcmp(list, "name1=val1\0name3\0name4=a\0\0", 26) && GetLastError() == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(GetPrivateProfileSectionA("t", list, sizeof list, path) == 0 && GetLastError() == 0);   /* empty but there */
+    SetLastError(0xdeadbeef);
+    CHECK(GetPrivateProfileSectionA("u", list, sizeof list, path) == 0 && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* a list that fits exactly is still cut: size - 2 (bug: the full list, size - 1) */
+    memset(list, 'x', sizeof list);
+    CHECK(GetPrivateProfileSectionNamesA(list, 5, path) == 3 && !memcmp(list, "s\0t\0\0", 5));
+    memset(list, 'x', sizeof list);
+    CHECK(GetPrivateProfileSectionNamesA(list, 6, path) == 4 && !memcmp(list, "s\0t\0\0", 5));
+    /* GetPrivateProfileInt: an empty value is the default; NULL section or key reads the list (no number: 0) */
+    PUT_FILE(path, "[s]\r\nempty=\r\nn=12\r\n");
+    CHECK(GetPrivateProfileIntA("s", "empty", 7, path) == 7);
+    CHECK(GetPrivateProfileIntA("s", "n", 7, path) == 12);
+    CHECK(GetPrivateProfileIntA(NULL, NULL, 70, path) == 0);
+    CHECK(GetPrivateProfileIntA("s", NULL, 70, path) == 0);
+    CHECK(GetPrivateProfileIntA("none", NULL, 70, path) == 70);
+    /* win.ini exists as on Windows (its [Mail] section) */
+    CHECK(GetProfileIntA("Mail", "MAPI", 0) == 1);
+    CHECK(GetPrivateProfileIntA(NULL, NULL, 70, NULL) == 0);
+    /* a program holding the file without sharing: writes fail with ERROR_SHARING_VIOLATION, reads see no file */
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!WritePrivateProfileStringA("s", "n", "13", path) && GetLastError() == ERROR_SHARING_VIOLATION);
+    CloseHandle(h);
+    h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(GetPrivateProfileIntA("s", "n", 7, path) == 7);
+    CloseHandle(h);
+    h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(WritePrivateProfileStringA("s", "n", "13", path) && GetPrivateProfileIntA("s", "n", 7, path) == 13);
+    CloseHandle(h);
+    /* NUL bytes before the first section stay */
+    PUT_FILE(path, "a\0b\r\n[s]\r\n");
+    CHECK(WritePrivateProfileStringA("s", "k", "v", path) && file_is(path, "a\0b\r\n[s]\r\nk=v\r\n", 15));
+    DeleteFileA(path);
+}
+
 static void test_actctx(void)
 {
     WCHAR exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -744,6 +883,7 @@ int main(void)
 {
     test_atoms();
     test_ini();
+    test_ini_write();
     test_actctx();
     test_actctx_settings();
     test_mmio();

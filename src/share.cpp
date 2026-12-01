@@ -222,6 +222,34 @@ DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_clos
     release(e);
     return err;
 }
+/* would an open of the file (dev/ino) with these rights and share mode succeed now? 0 or the error
+ * tt_share_open would give, without opening anything: for readers that would open and close at once
+ * (GetPrivateProfileString). A file no Titania process has open has no lock file: one stat. */
+DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share)
+{
+    uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
+    Locked l;
+    entry *known = nullptr;
+    for (entry *e : entries) if (e->dev == dev && e->ino == ino) { known = e; break; }
+    struct stat st;
+    std::string lp = lock_path(dev, ino);
+    if (!known && stat(lp.c_str(), &st)) return 0;
+    if (known) {
+        /* the process' own entry, still the lock file at the path: the state without the guard (a
+         * check races with opens anyway) */
+        struct stat a;
+        if (known->cnt[B_OPEN] || (!fstat(known->fd, &a) && !stat(lp.c_str(), &st) && a.st_ino == st.st_ino && a.st_dev == st.st_dev)) {
+            if (!known->cnt[B_OPEN] && !others(known->fd, B_OPEN)) return 0;   /* nobody has it open */
+            if (pending(known)) return ERROR_ACCESS_DENIED;
+            return acc && conflict(known, acc, deny) ? ERROR_SHARING_VIOLATION_ : 0;
+        }
+    }
+    entry *e = attach(dev, ino);
+    if (!e) return 0;
+    DWORD err = pending(e) ? ERROR_ACCESS_DENIED : acc && conflict(e, acc, deny) ? ERROR_SHARING_VIOLATION_ : 0;
+    release(e);
+    return err;
+}
 /* a handle that came from another process (inheritance, DuplicateHandle): registered unchecked,
  * the other process checked it */
 void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny)
