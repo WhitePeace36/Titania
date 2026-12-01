@@ -1519,10 +1519,17 @@ void tt_tls_alloc_for_thread(tt_thread *t)
     *(void ***)(t->teb + TEB_ThreadLocalStoragePointer) = blocks;
 }
 
+/* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows) */
+static BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved)
+{
+    tt::AppCall app;
+    return ((dllmain_t)m->entry)(m->base, reason, reserved);
+}
 static void call_tls_callbacks(tt_module *m, DWORD reason)
 {
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
     if (!tls || !tls->AddressOfCallBacks) return;
+    tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     for (tls_cb_t *cb = (tls_cb_t *)(uintptr_t)tls->AddressOfCallBacks; *cb; cb++) (*cb)(m->base, reason, NULL);
 }
 
@@ -1554,10 +1561,10 @@ static bool init_module(tt_module *m)
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && m->entry) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
-        if (!((dllmain_t)m->entry)(m->base, DLL_PROCESS_ATTACH, NULL)) {
+        if (!call_dllmain(m, DLL_PROCESS_ATTACH, NULL)) {
             tt_log("DllMain of %s returned FALSE\n", m->name);
             call_tls_callbacks(m, DLL_PROCESS_DETACH);   /* the order unload_module uses */
-            ((dllmain_t)m->entry)(m->base, DLL_PROCESS_DETACH, NULL);
+            call_dllmain(m, DLL_PROCESS_DETACH, NULL);
             m->initialized = false; m->init_failed = true;
             return false;
         }
@@ -1590,10 +1597,10 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
     if (!disp && (flags & 2)) return (NTSTATUS)0xC00000F0;     /* _2 */
     if (!cookie) return (NTSTATUS)0xC00000F1;                  /* _3 */
     if (flags & 2) {
-        if (pthread_mutex_trylock(&tt_loader_lock)) { *disp = 2; return 0; }
+        if (tt_mutex_trylock_plain(&tt_loader_lock)) { *disp = 2; return 0; }   /* plain: the program holds it from here, no no-suspend region */
         *disp = 1;
     } else {
-        pthread_mutex_lock(&tt_loader_lock);
+        tt_mutex_lock_plain(&tt_loader_lock);
         if (disp) *disp = 1;
     }
     loader_mirror_enter();
@@ -1607,7 +1614,7 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
     if (cookie != *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)) || loader_lock_mirror.OwningThread != (HANDLE)cookie)
         return (NTSTATUS)0xC00000F0;   /* not this thread's (or not held) */
     loader_mirror_leave();
-    pthread_mutex_unlock(&tt_loader_lock);
+    tt_mutex_unlock_plain(&tt_loader_lock);
     return 0;
 }
 void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + 0x110 /* PEB.LoaderLock */) = &loader_lock_mirror; }
@@ -1629,7 +1636,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     for (tt_module *m = tt_modules; m; m = m->next) {
         if (m->builtin || !m->initialized) continue;
         call_tls_callbacks(m, reason);
-        if (m != tt_main_module && m->entry && !m->no_thread_calls) ((dllmain_t)m->entry)(m->base, reason, NULL);
+        if (m != tt_main_module && m->entry && !m->no_thread_calls) call_dllmain(m, reason, NULL);
     }
     loader_mirror_leave();
     pthread_mutex_unlock(&tt_loader_lock);
@@ -1655,7 +1662,7 @@ void tt_loader_process_detach(void)
         found->initialized = false;   /* detached once */
         TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", found->name);
         call_tls_callbacks(found, DLL_PROCESS_DETACH);
-        if (found != tt_main_module && found->entry) ((dllmain_t)found->entry)(found->base, DLL_PROCESS_DETACH, (void *)1);
+        if (found != tt_main_module && found->entry) call_dllmain(found, DLL_PROCESS_DETACH, (void *)1);
     }
     loader_mirror_leave();
 }
@@ -1778,7 +1785,7 @@ static void notify_dll(tt_module *m, ULONG reason)
     for (dll_notif &n : snap) {
         bool live = false;
         for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
-        if (live) n.fn(reason, &d, n.ctx);
+        if (live) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
     }
 }
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
@@ -1809,7 +1816,7 @@ static void unload_module(tt_module *m)
     if (m->initialized) {
         loader_mirror_enter();
         call_tls_callbacks(m, DLL_PROCESS_DETACH);
-        if (m->entry) ((dllmain_t)m->entry)(m->base, DLL_PROCESS_DETACH, NULL);
+        if (m->entry) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
         loader_mirror_leave();
     }
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);

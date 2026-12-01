@@ -973,10 +973,22 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
     (void)sig; (void)si;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
-    if (tt_nosuspend) { tt_suspend_pending = 1; return; }   /* stops when it leaves the region */
+    if (tt_nosuspend > 0) {   /* stops when it leaves the region */
+        tt_suspend_pending = 1;
+        if (tt_ns_blocked) {
+            /* blocked in the region (a contended lock, a condition wait): it holds nothing of what it waits for
+             * and runs none of the program's code before it stops itself, so it counts as stopped now. The
+             * suspender may hold the very lock this thread waits for. */
+            tt_thread *t = tt_current();
+            if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);
+            __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        }
+        return;
+    }
     int saved_errno = errno;
     tt_thread *t = tt_current();
-    tt_ucontext_to_context(ucv, t->susp_ctx);
+    if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* (dirty: SetThreadContext came while it was on its way here) */
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_RELEASE);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
@@ -991,11 +1003,83 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
     errno = saved_errno;
 }
-__thread int tt_nosuspend, tt_suspend_pending;
+__thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
 void tt_nosuspend_leave_slow(void)
 {
     tt_suspend_pending = 0;
     syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIG_SUSPEND);   /* the deferred suspension */
+}
+/* (the functions below are the plain pthread ones: titania.h redirects the names to the region wrappers) */
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+#undef pthread_cond_wait
+#undef pthread_cond_timedwait
+/* a region lock that is taken: wait for it as a blocked thread (see titania.h) */
+int tt_mutex_lock_blocked(pthread_mutex_t *m)
+{
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    int r = pthread_mutex_lock(m);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    return r;
+}
+/* a condition wait on a region mutex. A suspension that came while it waited is taken here, with the mutex
+ * released: the caller sees a spurious wakeup (every condition wait loops on its predicate). */
+int tt_cond_wait_region(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+{
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    int r = abs ? pthread_cond_timedwait(c, m, abs) : pthread_cond_wait(c, m);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    if (__builtin_expect(tt_suspend_pending, 0) && tt_nosuspend == 1 && !tt_ns_blocked) {   /* this mutex is all it holds */
+        pthread_mutex_unlock(m);
+        tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_nosuspend_leave_slow();
+        tt_nosuspend = 1; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (pthread_mutex_trylock(m)) tt_mutex_lock_blocked(m);
+    }
+    return r;
+}
+#define pthread_mutex_lock(m) tt_mutex_lock_ns(m)
+#define pthread_mutex_unlock(m) tt_mutex_unlock_ns(m)
+#define pthread_cond_wait(c, m) tt_cond_wait_ns(c, m)
+#define pthread_cond_timedwait(c, m, t) tt_cond_timedwait_ns(c, m, t)
+/* The allocator. glibc's malloc is under every heap of the program (HeapAlloc, the CRT) and under all of Titania;
+ * its arena locks are held only inside no-suspend regions: a thread stopped by SuspendThread in the middle of
+ * an allocation kept its arena locked, and a suspender that then freed one of that thread's blocks (a garbage
+ * collector does) waited for it forever. These definitions take the place of glibc's for the whole process
+ * (the executable's symbols come first) and call its allocator under the counter. */
+extern "C" {
+void *__libc_malloc(size_t), *__libc_calloc(size_t, size_t), *__libc_realloc(void *, size_t), *__libc_memalign(size_t, size_t);
+void __libc_free(void *);
+void *malloc(size_t n) { tt_nosuspend_enter(); void *p = __libc_malloc(n); tt_nosuspend_leave(); return p; }
+void *calloc(size_t n, size_t m) { tt_nosuspend_enter(); void *p = __libc_calloc(n, m); tt_nosuspend_leave(); return p; }
+void *realloc(void *q, size_t n) { tt_nosuspend_enter(); void *p = __libc_realloc(q, n); tt_nosuspend_leave(); return p; }
+void free(void *p) { tt_nosuspend_enter(); __libc_free(p); tt_nosuspend_leave(); }
+void *memalign(size_t a, size_t n) { tt_nosuspend_enter(); void *p = __libc_memalign(a, n); tt_nosuspend_leave(); return p; }
+void *aligned_alloc(size_t a, size_t n)
+{
+    if (!a || (a & (a - 1))) { errno = EINVAL; return NULL; }
+    return memalign(a, n);
+}
+int posix_memalign(void **out, size_t a, size_t n)
+{
+    if (a % sizeof(void *) || !a || (a & (a - 1))) return EINVAL;
+    void *p = memalign(a, n);
+    if (!p) return ENOMEM;
+    *out = p;
+    return 0;
+}
+}
+/* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
+ * the function-table lock of the unwinder (a suspender walks its target's stack) */
+static const pthread_mutex_t *named_regions[8] = { &tt_loader_lock };
+void tt_mutex_region(pthread_mutex_t *m)
+{
+    for (auto &slot : named_regions) if (!slot || slot == m) { slot = m; return; }
+}
+bool tt_mutex_region_named(const pthread_mutex_t *m)
+{
+    for (const pthread_mutex_t *r : named_regions) { if (r == m) return true; if (!r) break; }
+    return false;
 }
 void tt_suspend_init(void)
 {
@@ -1124,6 +1208,7 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
 {
     tt_thread *t = tt_current();
     t->exit_code = code;
+    tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
     if (t->exit_jmp) siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */

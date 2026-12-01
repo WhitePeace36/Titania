@@ -67,6 +67,8 @@ struct Buffer {
 };
 
 pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* recursive for the console's own nesting, never held across the program's code: a no-suspend region */
+__attribute__((constructor)) static void console_lock_region(void) { tt_mutex_region(&lock); }
 Buffer *primary_buf;
 Buffer *active;
 WCHAR title[1024], original_title[1024];

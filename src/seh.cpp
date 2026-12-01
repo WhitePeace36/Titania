@@ -50,6 +50,8 @@ static dyn_table *dyn_tables;
 /* recursive, as Wine's and Windows' lock: it is held while a table callback runs, and JIT callbacks
  * add tables or look up other entries */
 static pthread_mutex_t dyn_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* a no-suspend region: a suspender that walks its target's stack takes it too */
+__attribute__((constructor)) static void dyn_lock_region(void) { tt_mutex_region(&dyn_lock); }
 
 static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
 {
@@ -78,7 +80,8 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
             if (pc < d->start || pc >= d->end) continue;
             *known_code = true;
             *base = d->base;
-            fe = d->callback ? d->callback(pc, d->ctx) : search_table(d->table, d->count, (DWORD)(pc - d->base));
+            if (d->callback) { tt::AppCall app; fe = d->callback(pc, d->ctx); }   /* the JIT's code */
+            else fe = search_table(d->table, d->count, (DWORD)(pc - d->base));
             break;
         }
         pthread_mutex_unlock(&dyn_lock);

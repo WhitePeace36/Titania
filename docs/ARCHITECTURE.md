@@ -60,6 +60,27 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
   `DllMain(DLL_PROCESS_DETACH, lpReserved != NULL)` in reverse initialisation order; a 5 s alarm
   ends the process if that blocks (its message goes to TITANIA_LOG or a non-blocking stderr, so a
   full pipe cannot delay it). `TerminateProcess` on the own process ends it at once.
+- **Stopping a thread** (`SuspendThread`, `TerminateThread`, `ExitProcess`) never happens inside one of
+  Titania's own locks, as Windows stops a thread only on its way out of the kernel. A per-thread counter
+  marks *no-suspend regions*; the stop signal's handler leaves a thread in a region alone and the thread
+  stops itself when it leaves it. Every pthread mutex of the runtime is such a region (`titania.h`
+  redirects `pthread_mutex_lock` & co.; uncontended cost: one increment and one decrement of a
+  thread-local), so are `malloc`/`free` (glibc's arena locks), `pthread_create` and module-list reads.
+  Not regions: recursive mutexes other than the loader lock and the unwinder's function-table lock
+  (their holders call into the program), `std::mutex`, locks inside host libraries. A thread that
+  *blocks* inside a region (a contended lock, a condition wait) holds nothing of what it waits for: it
+  answers the suspender at once and stops itself when it comes back. Calls into the program made under
+  a region lock (`DllMain`, TLS callbacks, loader notifications) are `tt::AppCall`: there the thread
+  can be stopped, lock held, as on Windows.
+  `TerminateThread` on a thread that has not reached its start routine does not stop it at all
+  (`START_KILLED`): to the program it has ended when the call returns, but the thread itself runs on
+  to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish
+  *after* `TerminateThread` returned (the alternative, parking it inside the loader lock, blocked every
+  later thread start). A callback that blocks for good there still holds the loader lock.
+- **Address space of 32-bit programs**: without `IMAGE_FILE_LARGE_ADDRESS_AWARE` the upper 2 GiB of the
+  process are reserved before anything is mapped for the program (`tt_address_space_init`), so the
+  kernel places every mapping (heaps, stacks, images, views, driver buffers) below 0x7FFF0000;
+  large-address-aware programs (and `PROTON_FORCE_LARGE_ADDRESS_AWARE`) get all 4 GiB.
 
 ### Calling-convention bridging
 

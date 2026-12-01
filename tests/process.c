@@ -438,6 +438,201 @@ static void test_thread_memory(void)
     for (int i = 0; i < 80; i++) TlsFree(idx[i]);
 }
 
+/* No-suspend regions. Bug: SuspendThread stopped a thread wherever it was, also inside Titania's own locks
+ * (handle table, heap arenas, loader, thread list, environment, atoms, registry, named objects), and
+ * TerminateThread ended it there: the next thread that needed the lock hung, here the suspender itself, which
+ * is what a garbage collector or a sampling profiler does (stop a thread, then allocate, close handles, look up
+ * modules). Windows stops a thread only outside its kernel's locks. Each kind of work below runs on a worker
+ * that is suspended (or terminated) at arbitrary points while this thread does the same work. */
+#include <tlhelp32.h>
+static volatile LONG sl_stop, sl_iter, sl_phase;
+static DWORD WINAPI sl_nop(void *p) { return (DWORD)(ULONG_PTR)p; }
+enum { SL_KINDS = 8 };
+static const char *const sl_names[SL_KINDS] = { "handle table", "heap", "loader", "virtual memory", "environment/TLS/atoms", "thread start", "registry", "named objects" };
+static void sl_work(int kind, unsigned i)
+{
+    HANDLE self = GetCurrentProcess();
+    switch (kind) {
+    case 0: {
+        HANDLE e = CreateEventW(NULL, FALSE, FALSE, NULL), d = NULL;
+        DuplicateHandle(self, e, self, &d, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        SetEvent(d); WaitForSingleObject(e, 0);
+        CloseHandle(d); CloseHandle(e);
+        break;
+    }
+    case 1: {
+        void *p = HeapAlloc(GetProcessHeap(), 0, 150000 + (i & 0xFFFF)), *q = malloc(40 + (i & 1023)), *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 3000);
+        r = HeapReAlloc(GetProcessHeap(), 0, r, 9000 + (i & 255));
+        HeapFree(GetProcessHeap(), 0, p); free(q); HeapFree(GetProcessHeap(), 0, r);
+        break;
+    }
+    case 2: {
+        WCHAR b[300]; HMODULE k = GetModuleHandleW(L"kernel32.dll"), m;
+        GetModuleFileNameW(k, b, 300); GetProcAddress(k, "CreateFileW");
+        m = LoadLibraryW(L"version.dll"); if (m) FreeLibrary(m);
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)sl_nop, &m); if (m) FreeLibrary(m);
+        break;
+    }
+    case 3: {
+        MEMORY_BASIC_INFORMATION mi; DWORD old;
+        void *v = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        VirtualQuery(v, &mi, sizeof mi); VirtualProtect(v, 0x1000, PAGE_READONLY, &old); VirtualFree(v, 0, MEM_RELEASE);
+        break;
+    }
+    case 4: {
+        WCHAR b[64]; DWORD t; ATOM a;
+        SetEnvironmentVariableW(L"TT_SL", (i & 1) ? L"x" : L"a longer value"); GetEnvironmentVariableW(L"TT_SL", b, 64);
+        t = TlsAlloc(); TlsFree(t); t = FlsAlloc(NULL); FlsFree(t);
+        a = GlobalAddAtomW(L"tt_sl_atom"); GlobalDeleteAtom(a);
+        break;
+    }
+    case 5: {
+        HANDLE th = CreateThread(NULL, 0, sl_nop, NULL, 0, NULL);
+        if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+        break;
+    }
+    case 6: {
+        HKEY k; DWORD v = i, n = sizeof v;
+        if (!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\tt_sl", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) {
+            RegSetValueExW(k, L"v", 0, REG_DWORD, (const BYTE *)&v, sizeof v); RegQueryValueExW(k, L"v", NULL, NULL, (BYTE *)&v, &n); RegCloseKey(k);
+        }
+        break;
+    }
+    case 7: {
+        HANDLE m = CreateMutexW(NULL, FALSE, L"tt_sl_named"), o = OpenMutexW(SYNCHRONIZE, FALSE, L"tt_sl_named");
+        HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"tt_sl_section");
+        if (o) CloseHandle(o);
+        if (s) CloseHandle(s);
+        if (m) CloseHandle(m);
+        break;
+    }
+    }
+}
+static DWORD WINAPI sl_worker(void *p)
+{
+    int kind = (int)(ULONG_PTR)p; unsigned i = 0;
+    while (!sl_stop) { sl_work(kind, i++); InterlockedIncrement(&sl_iter); }
+    return 0x55;
+}
+static HANDLE sl_done;
+static DWORD WINAPI sl_watchdog(void *p)
+{
+    (void)p;
+    for (LONG last = -1;;) {   /* 30 s without a step: something holds a lock for good */
+        if (WaitForSingleObject(sl_done, 30000) == WAIT_OBJECT_0) return 0;
+        LONG now = sl_phase;
+        if (now == last) {
+            printf("FAIL: suspend/terminate inside Titania's locks: stuck in step %ld (%s, %s)\nPROCESS FAIL\n", now >> 16, sl_names[(now >> 8) & 7],
+                   (now & 3) == 0 ? "SuspendThread" : (now & 3) == 1 ? "TerminateThread" : "all threads suspended");
+            fflush(stdout);
+            if (GetEnvironmentVariableA("TT_SL_HANG", NULL, 0)) Sleep(120000);   /* time to look at it (kill -ABRT, coredumpctl) */
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        last = now;
+    }
+}
+static void WINAPI sl_pool_work(void *p, BOOLEAN fired) { (void)p; (void)fired; }
+static DWORD WINAPI sl_pool_item(void *p) { SetEvent((HANDLE)p); return 0; }
+static void test_suspend_in_locks(void)
+{
+    LONG step = 0;
+    sl_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE wd = CreateThread(NULL, 0, sl_watchdog, NULL, 0, NULL);
+    unsigned seed = GetTickCount();
+    for (int kind = 0; kind < SL_KINDS; kind++) {
+        /* suspend at arbitrary points, do the same work with the worker stopped, resume */
+        sl_stop = 0; sl_iter = 0;
+        HANDLE w = CreateThread(NULL, 0, sl_worker, (void *)(ULONG_PTR)kind, 0, NULL);
+        int rounds = kind == 5 || kind == 2 ? 150 : 400, stopped_moves = 0;
+        for (int r = 0; r < rounds; r++) {
+            sl_phase = (++step << 16) | (kind << 8) | 0;
+            seed = seed * 1103515245 + 12345;
+            for (volatile unsigned spin = (seed >> 16) & 0x3FF; spin; spin--) { }
+            CHECK(SuspendThread(w) == 0);
+            LONG at = sl_iter;
+            for (int k = 0; k < 3; k++) sl_work(kind, (unsigned)r);
+            if (sl_iter != at) stopped_moves++;   /* a suspended thread does not run the program's code */
+            CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+            CHECK(GetThreadContext(w, &c));
+            CHECK(ResumeThread(w) == 1);
+        }
+        CHECK(stopped_moves == 0);
+        for (int k = 0; k < 500 && !sl_iter; k++) Sleep(10);   /* (stopped that often, slow work may not have finished a round yet) */
+        CHECK(sl_iter > 0);
+        sl_stop = 1;
+        CHECK(WaitForSingleObject(w, 20000) == WAIT_OBJECT_0);
+        CloseHandle(w);
+        /* terminate at arbitrary points: the lock it was in is free afterwards */
+        for (int r = 0; r < 40; r++) {
+            DWORD code = 0;
+            sl_phase = (++step << 16) | (kind << 8) | 1;
+            sl_stop = 0; sl_iter = 0;
+            w = CreateThread(NULL, 0, sl_worker, (void *)(ULONG_PTR)kind, 0, NULL);
+            /* (terminated threads keep their stacks, as on Windows: 320 of them here. Bug: with 8 MiB reserved for
+             * every thread a 32-bit process ran out of address space after some 200) */
+            CHECK(w != NULL);
+            if (!w) break;
+            seed = seed * 1103515245 + 12345;
+            LONG until = 1 + ((seed >> 16) & 7);
+            while (sl_iter < until) SwitchToThread();
+            for (volatile unsigned spin = (seed >> 20) & 0x3FF; spin; spin--) { }
+            CHECK(TerminateThread(w, 0x66));
+            CHECK(WaitForSingleObject(w, 0) == WAIT_OBJECT_0 && GetExitCodeThread(w, &code) && code == 0x66);
+            LONG at = sl_iter;
+            for (int k = 0; k < 3; k++) sl_work(kind, (unsigned)r);
+            CHECK(sl_iter == at);   /* it does not run on */
+            CloseHandle(w);
+        }
+    }
+    /* stop the world, as a garbage collector does: every other thread of the process (workers of all kinds,
+     * idle thread-pool and timer-queue threads waiting inside Titania), then all the work, then resume */
+    {
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), tq = NULL, w[SL_KINDS];
+        CHECK(QueueUserWorkItem(sl_pool_item, ev, 0) && WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0);
+        CHECK(CreateTimerQueueTimer(&tq, NULL, sl_pool_work, NULL, 3600000, 0, 0));
+        sl_stop = 0;
+        /* (no worker that starts threads: a thread stopped in its DLL_THREAD_ATTACH callbacks holds the loader lock,
+         * on Windows too, and the LoadLibrary below would wait for it) */
+        for (int kind = 0; kind < SL_KINDS; kind++) w[kind] = CreateThread(NULL, 0, sl_worker, (void *)(ULONG_PTR)(kind == 5 ? 0 : kind), 0, NULL);
+        DWORD me = GetCurrentThreadId(), wdid = GetThreadId(wd);
+        for (int r = 0; r < 30; r++) {
+            sl_phase = (++step << 16) | 2;
+            HANDLE th[256]; int n = 0;
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            THREADENTRY32 te; te.dwSize = sizeof te;
+            CHECK(snap != INVALID_HANDLE_VALUE);
+            for (BOOL ok = Thread32First(snap, &te); ok && n < 256; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == me || te.th32ThreadID == wdid) continue;
+                HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                if (!t) continue;   /* ended since the snapshot */
+                if (SuspendThread(t) == (DWORD)-1) { CloseHandle(t); continue; }
+                th[n++] = t;
+            }
+            CloseHandle(snap);
+            if (r == 0) CHECK(n >= SL_KINDS + 1);   /* the workers and at least one pool thread */
+            LONG at = sl_iter;
+            for (int kind = 0; kind < SL_KINDS; kind++) if (kind != 5) sl_work(kind, (unsigned)r);   /* (a new thread would not be in the snapshot) */
+            CHECK(sl_iter == at);
+            for (int i = 0; i < n; i++) {   /* 1, or 0 for a thread that was on its way out when it was "suspended" */
+                DWORD prev = ResumeThread(th[i]);
+                CHECK(prev == 1 || (prev == 0 && WaitForSingleObject(th[i], 5000) == WAIT_OBJECT_0));
+                CloseHandle(th[i]);
+            }
+            Sleep(1);
+        }
+        sl_stop = 1;
+        CHECK(WaitForMultipleObjects(SL_KINDS, w, TRUE, 30000) == WAIT_OBJECT_0);
+        for (int kind = 0; kind < SL_KINDS; kind++) CloseHandle(w[kind]);
+        /* the pool still works after its threads were stopped while idle */
+        CHECK(QueueUserWorkItem(sl_pool_item, ev, 0) && WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0);
+        DeleteTimerQueueTimer(NULL, tq, INVALID_HANDLE_VALUE);
+        CloseHandle(ev);
+    }
+    SetEvent(sl_done);
+    WaitForSingleObject(wd, INFINITE); CloseHandle(wd); CloseHandle(sl_done);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\tt_sl");
+}
+
 static void test_jobs(void)
 {
     PROCESS_INFORMATION pi, pi2; DWORD code = 0, rl = 0;
@@ -586,6 +781,11 @@ static void test_jobs(void)
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
+    if (argc > 1 && !wcscmp(argv[1], L"suspend")) {   /* this test alone */
+        test_suspend_in_locks();
+        printf(fails ? "PROCESS SUSPEND FAIL\n" : "PROCESS SUSPEND OK\n");
+        return fails;
+    }
     GetModuleFileNameW(NULL, self, MAX_PATH);
     PROCESS_INFORMATION pi; DWORD code = 0;
 
@@ -979,6 +1179,7 @@ int wmain(int argc, wchar_t **argv)
     test_terminate_starting_thread();
     test_terminate_thread_creator();
     test_thread_memory();
+    test_suspend_in_locks();
     test_jobs();
 
     if (!fails) printf("PROCESS OK\n");

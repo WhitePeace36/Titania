@@ -109,6 +109,9 @@ struct Registry {
     } hv[2];
     char boot_id[40] = "";
 } reg;
+/* recursive for the registry's own nesting, never held across the program's code: a no-suspend region (a thread
+ * stopped by SuspendThread inside it blocked every registry call of the suspender) */
+__attribute__((constructor)) static void reg_lock_region(void) { tt_mutex_region(&reg.lock); }
 
 uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull; }
 

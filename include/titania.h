@@ -16,6 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#ifdef __cplusplus
+/* libstdc++'s own mutex code, compiled before pthread_mutex_lock & co. are redirected below (no-suspend regions):
+ * std::mutex is the same plain pthread mutex in every file, whatever the include order */
+#include <mutex>
+#include <condition_variable>
+#include <shared_mutex>
+#endif
 
 #ifdef __x86_64__
 #define WINAPI   __attribute__((ms_abi))
@@ -437,6 +444,11 @@ extern pthread_mutex_t tt_loader_lock;
  * xmm spills). Walk tt_modules and use the modules found inside one; do not run code that may raise
  * an exception or block on the loader lock there (copy what is needed and leave first). */
 extern unsigned tt_modlist_epoch, tt_modlist_readers[2];
+/* no-suspend regions (described further down, with the lock wrappers) */
+extern __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
+void tt_nosuspend_leave_slow(void);
+static inline void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
 static inline unsigned tt_modlist_read_begin(void)
 {
     for (;;) {
@@ -451,7 +463,8 @@ static inline tt_module *tt_modlist_first(void) { return __atomic_load_n(&tt_mod
 static inline tt_module *tt_modlist_next(const tt_module *m) { return __atomic_load_n(&m->next, __ATOMIC_ACQUIRE); }
 #define TT_FOR_EACH_MODULE(m) for (tt_module *m = tt_modlist_first(); m; m = tt_modlist_next(m))
 #ifdef __cplusplus
-namespace tt { struct ModListRead { unsigned e; ModListRead() : e(tt_modlist_read_begin()) {} ~ModListRead() { tt_modlist_read_end(e); }
+/* (a no-suspend region: FreeLibrary waits for the readers, and a reader stopped for good held it up for good) */
+namespace tt { struct ModListRead { unsigned e; ModListRead() : e((tt_nosuspend_enter(), tt_modlist_read_begin())) {} ~ModListRead() { tt_modlist_read_end(e); tt_nosuspend_leave(); }
                                     ModListRead(const ModListRead &) = delete; ModListRead &operator=(const ModListRead &) = delete; }; }
 #endif
 tt_module *tt_load_library(const char *name, DWORD *err);  /* name: win or unix path or bare name */
@@ -578,13 +591,79 @@ void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or 
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
-/* no-suspend regions: SuspendThread does not stop a thread while it holds Titania locks a
- * suspender may need (the memory table: a sampling profiler calls VirtualQuery while its target
- * is stopped); the thread stops when it leaves the region */
-extern __thread int tt_nosuspend, tt_suspend_pending;
-void tt_nosuspend_leave_slow(void);
-static inline void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
-static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
+/* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
+ * thread while it holds one of Titania's own locks: a thread parked for good, or killed, inside the handle
+ * table's, the thread list's, the memory table's or the loader's lock took the next thread that needed it
+ * with it (a sampling profiler calls VirtualQuery while its target is stopped; a garbage collector closes
+ * handles and allocates). Windows has the same rule for its kernel locks: a thread is suspended only on its
+ * way back to user mode. A per-thread counter marks the region; the stop signal's handler leaves a thread in
+ * a region alone and sets tt_suspend_pending, and the thread stops itself when the counter returns to 0.
+ *
+ * Every pthread mutex locked by code that includes this header is such a region (pthread_mutex_lock & co. are
+ * redirected below), at the cost of an increment and a decrement of a thread-local when uncontended. Not
+ * regions: recursive mutexes other than those named with tt_mutex_region() (they are recursive because
+ * their holder calls out, often into the program: window procedures, media callbacks, the CRT's _lock), and
+ * std::mutex. Around a call into the program made under a region lock (DllMain under the loader lock), use
+ * tt::AppCall: there the thread can be stopped, lock held, as on Windows.
+ *
+ * A thread that blocks inside a region (a contended lock, a condition wait) holds nothing of what it waits
+ * for: the handler answers the suspender at once (tt_ns_blocked) and the thread stops itself when it comes
+ * back, before it returns to its caller with the lock (a condition wait) or when it leaves the region (a
+ * lock). So a suspender never waits for a lock it holds itself, or for an idle worker's condition. */
+int tt_mutex_lock_blocked(pthread_mutex_t *m);                     /* process.cpp: the contended path */
+int tt_cond_wait_region(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs);
+bool tt_mutex_region_named(const pthread_mutex_t *m);              /* a recursive mutex given to tt_mutex_region */
+void tt_mutex_region(pthread_mutex_t *m);                          /* make a recursive mutex a region (before threads use it) */
+static inline bool tt_mutex_is_region(const pthread_mutex_t *m)
+{
+    return __builtin_expect((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP, 1) || tt_mutex_region_named(m);
+}
+static inline int tt_mutex_lock_ns(pthread_mutex_t *m)
+{
+    if (!tt_mutex_is_region(m)) return pthread_mutex_lock(m);
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_mutex_trylock(m) == 0, 1)) return 0;
+    return tt_mutex_lock_blocked(m);
+}
+static inline int tt_mutex_trylock_ns(pthread_mutex_t *m)
+{
+    if (!tt_mutex_is_region(m)) return pthread_mutex_trylock(m);
+    tt_nosuspend_enter();
+    int r = pthread_mutex_trylock(m);
+    if (r) tt_nosuspend_leave();
+    return r;
+}
+static inline int tt_mutex_unlock_ns(pthread_mutex_t *m)
+{
+    bool region = tt_mutex_is_region(m);
+    int r = pthread_mutex_unlock(m);
+    if (region) tt_nosuspend_leave();
+    return r;
+}
+static inline int tt_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m) { return tt_mutex_is_region(m) ? tt_cond_wait_region(c, m, NULL) : pthread_cond_wait(c, m); }
+static inline int tt_cond_timedwait_ns(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+{
+    return tt_mutex_is_region(m) ? tt_cond_wait_region(c, m, abs) : pthread_cond_timedwait(c, m, abs);
+}
+/* the plain functions, for a lock the program itself holds across calls (LdrLockLoaderLock) */
+static inline int tt_mutex_lock_plain(pthread_mutex_t *m) { return pthread_mutex_lock(m); }
+static inline int tt_mutex_trylock_plain(pthread_mutex_t *m) { return pthread_mutex_trylock(m); }
+static inline int tt_mutex_unlock_plain(pthread_mutex_t *m) { return pthread_mutex_unlock(m); }
+#define pthread_mutex_lock(m) tt_mutex_lock_ns(m)
+#define pthread_mutex_trylock(m) tt_mutex_trylock_ns(m)
+#define pthread_mutex_unlock(m) tt_mutex_unlock_ns(m)
+#define pthread_cond_wait(c, m) tt_cond_wait_ns(c, m)
+#define pthread_cond_timedwait(c, m, t) tt_cond_timedwait_ns(c, m, t)
+/* starting a thread takes libc's own locks (its stack cache, the dynamic linker's TLS lock): a thread stopped or
+ * terminated inside pthread_create took every later thread start with it */
+static inline int tt_pthread_create_ns(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
+{
+    tt_nosuspend_enter();
+    int r = pthread_create(t, a, fn, arg);
+    tt_nosuspend_leave();
+    return r;
+}
+#define pthread_create(...) tt_pthread_create_ns(__VA_ARGS__)
 /* sockets (ws2_32.cpp): SOCKET values are handles of TT_OBJ_FILE objects with u.file.sock set */
 void tt_sock_destroy(tt_object *o);
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
@@ -793,6 +872,17 @@ int  tt_user_atom_lookup(UINT atom, WCHAR *buf, int n); /* the same without the 
 #include <utility>
 #include <new>
 namespace tt {
+
+/* a call into the program from inside a no-suspend region (DllMain and TLS callbacks under the loader lock):
+ * for its duration the thread can be stopped like any thread running the program's code */
+class AppCall {
+    int saved_;
+public:
+    AppCall() : saved_(tt_nosuspend) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST); if (saved_ && tt_suspend_pending) tt_nosuspend_leave_slow(); }
+    ~AppCall() { tt_nosuspend = saved_; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+    AppCall(const AppCall &) = delete;
+    AppCall &operator=(const AppCall &) = delete;
+};
 
 /* scoped pthread mutex; unlock() releases early */
 class ScopedLock {

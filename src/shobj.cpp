@@ -192,19 +192,26 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err)
             *fresh = true;
             return fd;
         }
+        tt_ns_blocked++;      /* waits for a creator to finish, holding nothing: it may be stopped meanwhile (titania.h, no-suspend regions) */
         flock(fd, LOCK_SH);
+        tt_ns_blocked--;
         return fd;
     }
     *err = ERROR_ACCESS_DENIED;
     return -1;
 }
+/* (a no-suspend region, and the exclusive hold ends here, not when the caller closes the descriptor: a thread
+ * stopped by SuspendThread, or ended by TerminateThread, with that hold blocked every open of the name) */
 void ns_release(int fd, const char *path)
 {
+    tt_nosuspend_enter();
     flock(fd, LOCK_UN);
     if (path && flock(fd, LOCK_EX | LOCK_NB) == 0) {   /* we were the last holder */
         struct stat a, b;
         if (!fstat(fd, &a) && !stat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) unlink(path);
+        flock(fd, LOCK_UN);
     }
+    tt_nosuspend_leave();
 }
 }
 
@@ -262,8 +269,13 @@ void tt_shobj_destroy(tt_object *o)
     delete s;
 }
 
+/* The exclusive flock a creator holds while it initialises a namespace file is a lock of Titania's like any
+ * mutex: creating or opening a named object is a no-suspend region. (A thread stopped by SuspendThread between
+ * ns_open and the downgrade blocked every other open of that name, in this process and in others.) */
+struct NoSuspend { NoSuspend() { tt_nosuspend_enter(); } ~NoSuspend() { tt_nosuspend_leave(); } };
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err)
 {
+    NoSuspend region;
     *existed = false;
     std::string path = ns_path("o.", name);
     bool fresh;
@@ -291,6 +303,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
 
 int tt_named_section(const char *name, uint64_t size, bool create, bool *existed, uint64_t *out_size, DWORD *err)
 {
+    NoSuspend region;
     *existed = false;
     std::string path = ns_path("s.", name);
     bool fresh;

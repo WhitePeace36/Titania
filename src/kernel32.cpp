@@ -517,7 +517,7 @@ static inline size_t heap_magic(const void *user) { return (size_t)0x48434C4E544
 static inline void *heap_alloc(size_t n, bool zero)
 {
     if (__builtin_expect(n > (size_t)-1 - 16, 0)) return NULL;   /* (bug: n + 16 wrapped: a tiny block of "size" n) */
-    size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));
+    size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));   /* (malloc & co. are no-suspend regions: process.cpp) */
     if (!p) return NULL;
     p[0] = n; p[1] = heap_magic(p + 2);
     return p + 2;

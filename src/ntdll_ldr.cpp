@@ -72,7 +72,7 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     std::vector<LDR_DATA_TABLE_ENTRY *> all;
     for (LIST_ENTRY *e = ldr->InLoadOrderModuleList.Flink; e && e != &ldr->InLoadOrderModuleList; e = e->Flink) all.push_back((LDR_DATA_TABLE_ENTRY *)e);
     BOOLEAN stop = FALSE;
-    for (LDR_DATA_TABLE_ENTRY *e : all) { cb(e, ctx, &stop); if (stop) break; }
+    for (LDR_DATA_TABLE_ENTRY *e : all) { tt::AppCall app; cb(e, ctx, &stop); if (stop) break; }
     return ST_SUCCESS;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */
