@@ -112,6 +112,7 @@ run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/S
 run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
+run "mci (mciSendString/Command: waveaudio, sequencer, mpegvideo, cdaudio; parser errors, notifications, auto-open, sysinfo)" "MCI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin ../titania mci.exe
 if [ "$B" = build32 ]; then FSL="/usr/lib32/libfluidsynth.so.3 /usr/lib/i386-linux-gnu/libfluidsynth.so.3"; else FSL="/usr/lib/libfluidsynth.so.3 /usr/lib/x86_64-linux-gnu/libfluidsynth.so.3"; fi
 fsl=; for f in $FSL; do [ -e "$f" ] && fsl=$f; done
 if [ -n "$fsl" ]; then

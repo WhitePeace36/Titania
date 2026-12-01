@@ -806,6 +806,14 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   `TITANIA_MIDI_DUMP=file.wav` records the output). `midiStream*` handles have a player thread
   each (tempo, PPQN/SMPTE time division, `MEVT_F_CALLBACK`, pause/restart/stop, positions).
   DirectMusic is not implemented.
+- **MCI** (`src/winmm_mci.cpp`): `mciSendString`/`mciSendCommand` A/W on builtin drivers:
+  waveaudio (WAV files through waveOut and the ACM mapper), sequencer (standard MIDI files on the
+  MIDI mapper, tempo map, controller chase on seek), mpegvideo/avivideo (the audio of anything
+  FFmpeg reads, decoded at open; no video window), cdaudio answers `MCIERR_CANNOT_LOAD_DRIVER` (no
+  drive). One lock serialises commands; asynchronous plays run on a player thread and post
+  `MM_MCINOTIFY` (successful/aborted/superseded). The string parser maps to the binary commands and
+  follows Windows' error codes; auto-open ("play file.wav") closes the device when playback ends.
+  Not yet: recording to a file, video windows, installable MCI drivers.
 - **XAudio2** (`src/xaudio2.cpp`): builtin 2.9/2.8 and the COM-registered 2.4-2.7, with X3DAudio,
   for games without the redistributable (a native redistributable DLL still wins). One engine
   thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
