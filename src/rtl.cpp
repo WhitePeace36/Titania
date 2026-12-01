@@ -709,8 +709,9 @@ static int ipv6_format(const BYTE *a, char *out)
     auto v4 = [&](void) { p += sprintf(p, "%u.%u.%u.%u", a[12], a[13], a[14], a[15]); };
     if (!w[0] && !w[1] && !w[2] && !w[3]) {
         if (!w[4] && !w[5] && w[6]) { p += sprintf(p, "::"); v4(); return (int)(p - out); }
-        if (!w[4] && w[5] == 0xFFFF) { p += sprintf(p, "::ffff:"); v4(); return (int)(p - out); }
-        if (w[4] == 0xFFFF && !w[5]) { p += sprintf(p, "::ffff:0:"); v4(); return (int)(p - out); }
+        /* mapped and translated forms only with a non-zero 7th group, as Windows (Wine's tests): ::ffff:0:102 */
+        if (!w[4] && w[5] == 0xFFFF && w[6]) { p += sprintf(p, "::ffff:"); v4(); return (int)(p - out); }
+        if (w[4] == 0xFFFF && !w[5] && w[6]) { p += sprintf(p, "::ffff:0:"); v4(); return (int)(p - out); }
     }
     int end = (!w[4] || w[4] == 0x200) && w[5] == 0x5EFE ? 6 : 8;   /* ISATAP: the last 32 bits are an IPv4 address */
     int gap = -1, gap_len = 1;

@@ -978,7 +978,15 @@ static void test_ipv6_text(void)
         { { 0, 0, 0, 0, 0, 0, 0, 0xffff }, "::ffff" },                     /* the 7th group 0: not IPv4 */
         { { 0, 0, 0, 0, 0, 1, 0x0d01, 0x4403 }, "::1:d01:4403" },
         { { 0, 0, 0, 0, 0, 0xffff, 0x0d01, 0x4403 }, "::ffff:13.1.68.3" },  /* IPv4-mapped */
-        { { 0, 0, 0, 0, 0, 0xffff, 0, 0 }, "::ffff:0.0.0.0" },
+        /* bug: a zero 7th group still got the dotted tail (Wine's tests, verified on Windows: hex groups) */
+        { { 0, 0, 0, 0, 0, 0xffff, 0, 0 }, "::ffff:0:0" },
+        { { 0, 0, 0, 0, 0, 0xffff, 0, 0x0403 }, "::ffff:0:403" },
+        { { 0, 0, 0, 0, 0, 0xffff, 0, 0xffff }, "::ffff:0:ffff" },
+        { { 0, 0, 0, 0, 0, 0xffff, 1, 0 }, "::ffff:0.1.0.0" },
+        { { 0, 0, 0, 0, 0xffff, 0, 1, 0 }, "::ffff:0:0.1.0.0" },
+        { { 0, 0, 0, 0, 0xffff, 0, 0, 0x0102 }, "::ffff:0:0:102" },
+        { { 0, 0, 0, 0, 0, 0x5efe, 0, 0 }, "::5efe:0.0.0.0" },
+        { { 0, 0, 0, 0, 0x300, 0x5efe, 0x8190, 0x3426 }, "::300:5efe:8190:3426" },
         { { 0, 0, 0, 0, 0xffff, 0, 0x0d01, 0x4403 }, "::ffff:0:13.1.68.3" }, /* IPv4-translated */
         { { 0, 0, 0, 0, 0, 0x5efe, 0x0d01, 0x4403 }, "::5efe:13.1.68.3" },   /* ISATAP */
         { { 0x1111, 0x2222, 0x3333, 0x4444, 0, 0x5efe, 0x0d01, 0x4403 }, "1111:2222:3333:4444:0:5efe:13.1.68.3" },
