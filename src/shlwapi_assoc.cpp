@@ -135,6 +135,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     HRESULT WINAPI Init(DWORD flags, const WCHAR *assoc, HANDLE key, HWND) override
     {
         reset();
+        if (assoc && !*assoc) return S_OK;   /* "" names nothing (not HKCR itself) */
         if (assoc) {
             if (flags & ASSOCF_INIT_BYEXENAME) {
                 /* "notepad.exe" or a path to it: HKCR\Applications\<file name> */

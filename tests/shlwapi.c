@@ -1374,6 +1374,7 @@ static void test_assoc(void)
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".nonexistent-tt", L"open", NULL, &n) == NO_ASSOC && n == 0xdeadbeef);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NOT_FOUND && n == 0xdeadbeef);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, NULL, L"open", NULL, &n) == E_INVALIDARG && n == 0xdeadbeef);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"", NULL, w, &n) == NO_ASSOC);   /* not HKCR's own default value */
     CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", NULL, NULL) == E_UNEXPECTED);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, (ASSOCSTR)0, L".ttassoc", NULL, w, &n) == E_INVALIDARG && AssocQueryStringW(0, (ASSOCSTR)99, L".ttassoc", NULL, w, &n) == E_INVALIDARG);
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, NULL, NULL, a, &n) == E_INVALIDARG && AssocQueryStringA(0, ASSOCSTR_COMMAND, ".x", NULL, a, NULL) == E_UNEXPECTED);
@@ -1669,6 +1670,20 @@ static void test_streams_and_com(void)
     CHECK(st && pSize(st, &sz) == S_OK && sz.QuadPart == 3 && !pIsEmpty(st) && pRead(st, buf, 3) == S_OK && !memcmp(buf, "xyz", 3));
     IStream_Release(st);
     st = SHCreateMemStream(NULL, 0); CHECK(st && pIsEmpty(st) && !pIsEmpty(NULL)); IStream_Release(st);
+    /* SHCreateMemStream positions are 32-bit: an offset of 4G-2 from 5 lands at 3 (a 32-bit program's
+     * "-(size_t)2"; bug: the stream seeked 4 GB ahead and the read came back empty); HGLOBAL streams keep 64 bits */
+    {
+        LARGE_INTEGER o; ULARGE_INTEGER np; ULONG got;
+        st = SHCreateMemStream((const BYTE *)"abcdefg", 7);
+        o.QuadPart = 5; IStream_Seek(st, o, STREAM_SEEK_SET, NULL);
+        o.QuadPart = 0xfffffffeLL; CHECK(IStream_Seek(st, o, STREAM_SEEK_CUR, &np) == S_OK && np.QuadPart == 3);
+        CHECK(IStream_Read(st, buf, 2, &got) == S_OK && got == 2 && !memcmp(buf, "de", 2));
+        o.QuadPart = 0x100000002LL; CHECK(IStream_Seek(st, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 2);
+        IStream_Release(st);
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
+        o.QuadPart = 0x100000002LL; CHECK(IStream_Seek(st, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 0x100000002LL);
+        IStream_Release(st);
+    }
     /* SHIsEmptyStream on a stream without Stat: reads a DWORD and then rewinds to 0 (bug: it stepped
      * back one byte from where it was; Wine's clist.c) */
     {
@@ -2139,9 +2154,7 @@ static void test_hglobal_streams(void)
     /* bug: SHCreateMemStream's buffer aborted the process when it could not grow */
     fs = SHCreateMemStream((const BYTE *)"hello", 5);
     nsz.QuadPart = (ULONGLONG)1 << 62; CHECK(fs && IStream_SetSize(fs, nsz) == E_OUTOFMEMORY);
-    o.QuadPart = (LONGLONG)1 << 61; CHECK(IStream_Seek(fs, o, STREAM_SEEK_SET, NULL) == S_OK);
-    got = 77; CHECK(IStream_Write(fs, "x", 1, &got) == E_OUTOFMEMORY && got == 0);
-    o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    { ULARGE_INTEGER np; o.QuadPart = (LONGLONG)1 << 61; CHECK(IStream_Seek(fs, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 0); }   /* 32-bit positions */
     CHECK(IStream_Read(fs, r, 8, &got) == S_FALSE && got == 5 && !memcmp(r, "hello", 5));   /* unchanged; short read: S_FALSE */
     CHECK(IStream_Stat(fs, &st2, STATFLAG_NONAME) == S_OK && st2.cbSize.QuadPart == 5);
     /* growing in steps keeps the contents and zeroes the gap */
