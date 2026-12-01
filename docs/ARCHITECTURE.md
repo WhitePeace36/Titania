@@ -798,6 +798,15 @@ DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pi
 | `vc2012` | 2012 Update 4, 11.0.61030 | Burn: `/install /quiet /norestart /log` | Microsoft Root Certificate Authority (2001), SHA-1 chain | `11.0\VC\Runtimes\<arch>`, msvcr110/msvcp110/mfc110 |
 | `vc2013` | 2013 Update 5, 12.0.40664 | Burn: the same | Root 2001 | `12.0\VC\Runtimes\<arch>`, msvcr120/msvcp120/mfc120 |
 
+The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
+lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name
+(`msvcr100`) the program continues on it and the install is a background job, as for new prefixes.
+Where there is none (`msvcp100`, `mfc100`: the program could not start) the install runs right there,
+in the foreground with its progress on stderr, and the loader searches again; `resolve_imports` looks
+for such an import before it loads any, so that a program importing `msvcr100` and `msvcp100` gets both
+from the install instead of the builtin for the first. A failed install is reported with its reason and
+the retry command, and not attempted again before a day has passed.
+
 The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
 msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C
 threads layer under `std::mutex`/`condition_variable`/`thread`, locales and facets, and iostreams.

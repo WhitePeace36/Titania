@@ -1034,6 +1034,13 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
     }
 }
 
+/* is lname (lowercase, no extension) a DLL some entry installs */
+int tt_redist_is_trigger(const char *lname)
+{
+    for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) return 1;
+    return 0;
+}
+
 /* The loader (src/loader.cpp) did not find `lname` (lowercase, no extension) as a file. When an
  * entry lists it as a trigger and the prefix does not have that entry yet, the install starts, once
  * per process and entry:

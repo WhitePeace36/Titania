@@ -657,6 +657,8 @@ static void wow64_dll_redirect(char *path, size_t n)
     char found[4096];
     if (file_exists_ci(alt, path + l + 9, found, sizeof found)) snprintf(path, n, "%s", found);
 }
+extern int tt_redist_dll_missing(const char *lname, int has_builtin);   /* src/redist.cpp */
+extern int tt_redist_is_trigger(const char *lname);
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
     char fname[128];
@@ -1116,6 +1118,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             free(up);
         }
         if (!have_file) have_file = search_dll(name, path, sizeof path);
+        /* a DLL of a redistributable Titania can install (src/redist.cpp) that is not in the prefix: the
+         * install starts, in the background when a builtin serves the program meanwhile; without one
+         * the install runs now and the search is repeated */
+        if (!have_file && !tt_list_imports && tt_redist_dll_missing(lname, builtin_group(lname) && ovr != 'n'))
+            have_file = search_dll(name, path, sizeof path);
     }
     if (have_file) {
         TT_TRACE("loading native %s from %s\n", name, path);
@@ -1436,6 +1443,16 @@ static bool resolve_imports(tt_module *m)
 {
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (!id->Size) return true;
+    /* A module importing a redistributable's DLL that has no builtin (msvcp100, mfc100) cannot load
+     * without the install: do it before any of its imports load, so that the runtime's other DLLs
+     * (msvcr100, which has a builtin) come from the same install and not from the builtin loaded first. */
+    if (!tt_list_imports)
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
+            const char *dll = (const char *)rva(m, d->Name);
+            char lname[64], found[4096]; base_name_lower(dll, lname, sizeof lname, true);
+            if (builtin_group(lname) || !tt_redist_is_trigger(lname) || tt_find_module_by_name(dll) || search_dll(dll, found, sizeof found)) continue;
+            tt_redist_dll_missing(lname, 0);
+        }
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
         const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));

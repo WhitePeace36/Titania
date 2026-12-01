@@ -166,7 +166,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check dpi dpi_pm dpi_sys msgqueue
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check redist_load redist_import dpi dpi_pm dpi_sys msgqueue
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -293,6 +293,16 @@ $(BUILD)/tests/codepage_utf8.exe: tests/codepage.c tests/codepage_utf8.rc tests/
 $(BUILD)/tests/vcredist_fake.exe: tests/vcredist_fake.c tests/vcredist_fake.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/vcredist_fake_rc.o tests/vcredist_fake.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/vcredist_fake_rc.o $(TEST_LIBS)
+# the loader asking for a redistributable (tests/vcredist.sh): a program importing msvcr100.dll and msvcp100.dll, and
+# the DLL the stand-in installer installs under those names (in a directory of its own: not found next to the program)
+$(BUILD)/tests/redist_import.exe: tests/redist_import.c tests/redist_fix.c | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/redist_fix
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_fix/redist_fix.dll tests/redist_fix.c
+	printf 'LIBRARY msvcr100.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/msvcr100.def
+	printf 'LIBRARY msvcp100.dll\nEXPORTS\nredist_p\n' > $(BUILD)/tests/redist_fix/msvcp100.def
+	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcr100.def -l $(BUILD)/tests/redist_fix/libredist_r.a
+	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcp100.def -l $(BUILD)/tests/redist_fix/libredist_p.a
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/redist_fix/libredist_r.a $(BUILD)/tests/redist_fix/libredist_p.a
 # DLL unloading: a DLL importing another one, a DLL forwarding exports to it
 $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)

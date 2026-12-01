@@ -131,6 +131,15 @@ Microsoft's link weekly, used as they are when offline); state and log are `vcre
 `vcredist.log` in the prefix. The installers are 32-bit programs, so this needs the 32-bit runtime.
 `TITANIA_DLLOVERRIDES=msvcp140*,vcruntime140*=b` forces the builtins over installed or shipped copies.
 
+The older Visual C++ runtimes (2005 SP1, 2008 SP1, 2010 SP1, 2012 Update 4, 2013 Update 5; x64 and x86)
+are installed the same way when a program asks for one of their DLLs (`msvcr100.dll`, `msvcp120.dll`,
+`mfc90.dll`, ...) and the prefix does not have it: Microsoft's installer is downloaded from its official
+URL, must have the SHA-256 Titania pins for it and a valid Microsoft signature, and runs silently. A
+program that cannot start without the DLL waits for the install (once per prefix, with progress on
+stderr); one that can run on a builtin meanwhile gets it in the background. `titania --list-redist
+[prefix]` shows what can be installed and what is, `titania --install-redist ID[,ID...]|all [prefix]`
+installs by hand.
+
 Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source with
 the patch, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
 directory. The pins are the same as in `packaging/deps.sh`; change both together and regenerate

@@ -188,9 +188,70 @@ ck "--list-redist: all six, with versions and state" '[ "$(printf "%s\n" "$out" 
     printf "%s" "$out" | grep -q "^vc2015 .*: not installed$"'
 leg vc2010 "$T/leg5"
 
+# the loader asks for a runtime (src/loader.cpp -> tt_redist_dll_missing): a program importing msvcp100.dll, which has
+# no builtin, cannot start without the install, so it happens first and the program then runs on the installed DLLs
+# (msvcr100 too, although a builtin exists under that name). The prefixes are "old" ones: no vc2015 job of a new prefix.
+for id in VC2010 VC2012 VC2013; do for a in X64 X86; do export "TITANIA_REDIST_URL_${id}_$a=file://$S/good.exe" "TITANIA_REDIST_SHA256_${id}_$a=-"; done; done
+export VCFAKE_DLL="Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" | tr / '\\')"
+oldp() { mkdir -p "$1" && : >"$1/system.reg"; }
+runp() { _p=$1; shift; (cd "$B/tests" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
+ARCHDIR=system32; [ "$("$R" --version | grep -c i386)" -eq 1 ] && ARCHDIR=SysWOW64
+P=$T/trig1; oldp "$P"
+out=$(runp "$P" redist_import.exe)
+ck "a program importing msvcp100.dll: the runtime is installed first, then it runs on the installed DLLs" 'printf "%s" "$out" | grep -q "REDIST IMPORT OK" &&
+    grep -q "msvcp100.dll is not in this prefix: installing Microsoft.s Visual C++ 2010 runtime now" "$T/err" && lstate "$P" vc2010 installed || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+ck "the install's progress went to stderr, none of it to the program's stdout" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 2 ] && grep -q "x64: installing" "$T/err"'
+out=$(runp "$P" redist_import.exe)
+ck "the next start installs nothing and says nothing" 'printf "%s" "$out" | grep -q "REDIST IMPORT OK" && ! grep -q "Visual C++" "$T/err" && [ "$(wc -l <"$P/drive_c/vc2010fake_x64.txt")" -eq 1 ]'
+P=$T/trig2; oldp "$P"
+out=$(TITANIA_VCREDIST=0 runp "$P" redist_import.exe); rc=$?
+ck "TITANIA_VCREDIST=0: no install, the program cannot load its DLL (as before)" '[ $rc -ne 0 ] && ! printf "%s" "$out" | grep -q "r=" && grep -q "cannot load dependency msvcp100.dll" "$T/err" &&
+    [ ! -e "$P/redist-vc2010.state" ]'
+out=$(runp "$P" --imports redist_import.exe)
+ck "--imports installs nothing" '[ ! -e "$P/redist-vc2010.state" ] && printf "%s" "$out" | grep -q "msvcp100.dll!redist_p.*missing-dll"'
+# LoadLibrary of a DLL without a builtin: the same, at that call
+P=$T/trig3; oldp "$P"
+out=$(runp "$P" redist_load.exe mfc120u.dll)
+ck "LoadLibrary(mfc120u.dll) fails when the runtime's installer does not bring it (and the install is not repeated for it)" 'printf "%s" "$out" | grep -q "^FAILED mfc120u.dll 126" && lstate "$P" vc2013 installed'
+out=$(runp "$P" redist_load.exe mfc120.dll redist_p)
+ck "LoadLibrary(mfc120.dll) after the install: the installed file" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native C:.windows.$ARCHDIR.mfc120.dll" && printf "%s" "$out" | grep -q "redist_p=101" &&
+    [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ]'
+P=$T/trig4; oldp "$P"
+out=$(runp "$P" redist_load.exe MFC110.DLL redist_r)
+ck "LoadLibrary(MFC110.DLL) in a prefix without the runtime: installed at that call, then loaded (the name in any case)" 'printf "%s" "$out" | grep -qi "^LOADED MFC110.DLL native" && printf "%s" "$out" | grep -q "redist_r=100" &&
+    grep -q "installing Microsoft.s Visual C++ 2012 runtime now" "$T/err" && lstate "$P" vc2012 installed'
+# a DLL with a builtin (msvcr110): the program gets the builtin at once, the install runs in the background
+P=$T/trig5; oldp "$P"
+out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe msvcr110.dll)
+ck "LoadLibrary(msvcr110.dll): the builtin now, a background install with one notice" 'printf "%s" "$out" | grep -q "^LOADED msvcr110.dll builtin" &&
+    grep -q "installing Microsoft.s Visual C++ 2012 runtime into this prefix in the background: msvcr110.dll is wanted" "$T/err" && ! lstate "$P" vc2012 installed'
+out=$(runp "$P" redist_load.exe msvcr110.dll)
+ck "while that job runs another start does not begin a second one" '! grep -q "Visual C++" "$T/err"'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2012 installed; do sleep 0.2; i=$((i+1)); done
+out=$(runp "$P" redist_load.exe msvcr110.dll redist_r)
+ck "after it: the installed msvcr110.dll, installed once" 'lstate "$P" vc2012 installed && printf "%s" "$out" | grep -qi "^LOADED msvcr110.dll native C:.windows.$ARCHDIR.msvcr110.dll" &&
+    [ "$(wc -l <"$P/drive_c/vc2012fake_x64.txt")" -eq 1 ] && grep -q "background install" "$P/redist-vc2012.log"'
+# a failing installer: the load fails with the Windows error, the reason is said, and the next start does not try again at once
+P=$T/trig6; oldp "$P"
+out=$(VCFAKE_EXIT=1603 runp "$P" redist_load.exe mfc120.dll)
+ck "a failed install: LoadLibrary fails with ERROR_MOD_NOT_FOUND" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" && lstate "$P" vc2013 failed && grep -q "was not installed: x64 installer failed with exit code 1603" "$T/err"'
+out=$(runp "$P" redist_load.exe mfc120.dll)
+ck "a recent failure is not retried; the message names the reason and the retry command" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" && [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ] &&
+    grep -q "mfc120.dll is part of the Microsoft Visual C++ 2013 runtime, which could not be installed into this prefix: x64 installer failed with exit code 1603.*(retry: titania --install-redist vc2013 $P)" "$T/err"'
+sed -i "s/^time=.*/time=$(( $(date +%s) - 90000 ))/" "$P/redist-vc2013.state"
+out=$(runp "$P" redist_load.exe mfc120.dll)
+ck "a day later it is tried again" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native" && lstate "$P" vc2013 installed && grep -q "^attempts=2$" "$P/redist-vc2013.state"'
+# a DLL no entry knows, and names that only look like a trigger: nothing starts
+P=$T/trig7; oldp "$P"
+for d in nosuchdll.dll msvcr1000.dll mfc.dll msvcp10.dll; do
+    out=$(runp "$P" redist_load.exe $d)
+    ck "$d starts no install" '! grep -q "Visual C++" "$T/err" && ! ls "$P" | grep -q "^redist-"'
+done
+unset VCFAKE_DLL
+
 # --clean-cache removes the installers too, of every entry
 [ -f "$C/vc_redist.x64.exe" ] || inst "$T/p5"
 out=$("$R" --clean-cache 2>&1); rc=$?
-ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 4 cached redistributable installers" && [ ! -e "$C" ]'
+ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 8 cached redistributable installers" && [ ! -e "$C" ]'
 
 [ $fails -eq 0 ] && echo "VCREDIST OK"
