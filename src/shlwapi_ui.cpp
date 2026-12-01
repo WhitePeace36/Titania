@@ -1,0 +1,380 @@
+/*
+ * shlwapi window, menu, message box and policy helpers: SHCreateWorkerWindowA/W, SHSetParentHwnd,
+ * SHRegisterClassA/W, SHUnregisterClassesA/W, SHIsChildOrSelf, SHPropagateMessage, SHFillRectClr,
+ * the menu helpers (SHGetMenuFromID, SHMenuIndexFromID, GetMenuPosFromID, SHRemoveAllSubMenus,
+ * SHEnableMenuItem, SHCheckMenuItem, SHLoadMenuPopup), SHMessageBoxCheckA/W, ShellMessageBoxA/W,
+ * SHGetRestriction/SHRestrictionLookup, SHGetIniStringW/SHSetIniStringW, SHSearchMapInt,
+ * SHGetObjectCompatFlags, GetUIVersion, WhichPlatform, SHIsLowMemoryMachine.
+ */
+#include "shlwapi_int.h"
+#include <vector>
+
+using namespace shl;
+using tt::IUnknown;
+
+namespace {
+#define U32(name, ret, ...) SHL_API("user32", name, ret, __VA_ARGS__)
+#define ADV(name, ret, ...) SHL_API("advapi32", name, ret, __VA_ARGS__)
+constexpr DWORD WS_POPUP_ = 0x80000000, WS_CHILD_ = 0x40000000;
+constexpr int GWL_STYLE_ = -16, GWLP_WNDPROC_ = -4;
+const HANDLE HKLM = (HANDLE)(ULONG_PTR)0x80000002, HKCU = (HANDLE)(ULONG_PTR)0x80000001;
+struct WNDCLASS_ { UINT style; void *proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH brush; const void *menu, *name; };
+struct MENUITEMINFO_ { UINT cbSize, fMask, fType, fState, wID; HMENU hSubMenu; void *hbmpChecked, *hbmpUnchecked; ULONG_PTR dwItemData; WCHAR *dwTypeData; UINT cch; void *hbmpItem; };
+struct RECT_ { LONG l, t, r, b; };
+HINSTANCE shlwapi_instance() { return (HINSTANCE)SHL_API("kernel32", GetModuleHandleW, HMODULE, const WCHAR *)((const WCHAR *)u"shlwapi.dll"); }
+inline bool is_intres(const void *p) { return (ULONG_PTR)p >> 16 == 0; }
+} // namespace
+
+/* SHRegisterClass: registers the class unless the instance already has it (TRUE then) */
+static WINAPI DWORD tt_SHRegisterClassA(WNDCLASS_ *wc)
+{
+    WNDCLASS_ old;
+    if (U32(GetClassInfoA, BOOL, HINSTANCE, const char *, WNDCLASS_ *)(wc->inst, (const char *)wc->name, &old)) return TRUE;
+    return U32(RegisterClassA, WORD, const WNDCLASS_ *)(wc);
+}
+static WINAPI DWORD tt_SHRegisterClassW(WNDCLASS_ *wc)
+{
+    WNDCLASS_ old;
+    if (U32(GetClassInfoW, BOOL, HINSTANCE, const WCHAR *, WNDCLASS_ *)(wc->inst, (const WCHAR *)wc->name, &old)) return TRUE;
+    return U32(RegisterClassW, WORD, const WNDCLASS_ *)(wc);
+}
+static WINAPI void tt_SHUnregisterClassesA(HINSTANCE inst, const char **names, int n)
+{
+    for (; n > 0 && names; n--, names++) U32(UnregisterClassA, BOOL, const char *, HINSTANCE)(*names, inst);
+}
+static WINAPI void tt_SHUnregisterClassesW(HINSTANCE inst, const WCHAR **names, int n)
+{
+    for (; n > 0 && names; n--, names++) U32(UnregisterClassW, BOOL, const WCHAR *, HINSTANCE)(*names, inst);
+}
+
+/* SHCreateWorkerWindow: a "WorkerA"/"WorkerW" window (shlwapi's class: no style, one LONG_PTR of
+ * window bytes, button-face background) holding 'extra' in those bytes, with wndproc as its
+ * window procedure if given */
+template <bool W> static HWND create_worker(void *wndproc, HWND parent, DWORD exstyle, DWORD style, HMENU menu, LONG_PTR extra)
+{
+    static const char16_t wname[] = u"WorkerW";
+    static const char aname[] = "WorkerA";
+    WNDCLASS_ wc = {};
+    wc.proc = W ? (void *)tt_builtin_lookup("user32", "DefWindowProcW") : (void *)tt_builtin_lookup("user32", "DefWindowProcA");
+    wc.wnd_extra = sizeof(LONG_PTR);
+    wc.inst = shlwapi_instance();
+    wc.cursor = U32(LoadCursorW, HCURSOR, HINSTANCE, const WCHAR *)(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
+    wc.brush = (HBRUSH)(ULONG_PTR)(15 + 1);   /* COLOR_BTNFACE + 1 */
+    wc.name = W ? (const void *)wname : (const void *)aname;
+    HWND h;
+    if (W) {
+        tt_SHRegisterClassW(&wc);
+        h = U32(CreateWindowExW, HWND, DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)(
+            exstyle, (const WCHAR *)wname, nullptr, style, 0, 0, 0, 0, parent, menu, wc.inst, nullptr);
+    } else {
+        tt_SHRegisterClassA(&wc);
+        h = U32(CreateWindowExA, HWND, DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)(
+            exstyle, aname, nullptr, style, 0, 0, 0, 0, parent, menu, wc.inst, nullptr);
+    }
+    if (h) {
+        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, 0, extra);
+        if (wndproc) {
+            if (W) U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, GWLP_WNDPROC_, (LONG_PTR)wndproc);
+            else U32(SetWindowLongPtrA, LONG_PTR, HWND, int, LONG_PTR)(h, GWLP_WNDPROC_, (LONG_PTR)wndproc);
+        }
+    }
+    return h;
+}
+static WINAPI HWND tt_SHCreateWorkerWindowA(void *proc, HWND parent, DWORD exstyle, DWORD style, HMENU menu, LONG_PTR extra)
+{ return create_worker<false>(proc, parent, exstyle, style, menu, extra); }
+static WINAPI HWND tt_SHCreateWorkerWindowW(void *proc, HWND parent, DWORD exstyle, DWORD style, HMENU menu, LONG_PTR extra)
+{ return create_worker<true>(proc, parent, exstyle, style, menu, extra); }
+
+/* SHSetParentHwnd: a new parent makes the window WS_CHILD (and returns the previous GetParent);
+ * no parent makes it WS_POPUP and returns NULL. Nothing changes for a window that already has no
+ * parent and gets none. (Windows' results as Wine's ordinal.c records them, incl. its todo_wine
+ * cases: Wine returns early when the parent is unchanged.) */
+static WINAPI HWND tt_SHSetParentHwnd(HWND h, HWND parent)
+{
+    if (!h) return nullptr;
+    /* GetParent's rule, WS_POPUP first: the owner of a popup, the parent of a child, else none */
+    auto get_parent = [](HWND w) -> HWND {
+        DWORD st = (DWORD)U32(GetWindowLongW, LONG, HWND, int)(w, GWL_STYLE_);
+        if (st & WS_POPUP_) return U32(GetWindow, HWND, HWND, UINT)(w, 4 /* GW_OWNER */);
+        if (st & WS_CHILD_) return U32(GetAncestor, HWND, HWND, UINT)(w, 1 /* GA_PARENT */);
+        return nullptr;
+    };
+    auto set_bits = [&](DWORD flags) {
+        LONG old = U32(GetWindowLongW, LONG, HWND, int)(h, GWL_STYLE_);
+        LONG v = (LONG)(((DWORD)old & ~(WS_CHILD_ | WS_POPUP_)) | flags);
+        if (v != old) U32(SetWindowLongW, LONG, HWND, int, LONG)(h, GWL_STYLE_, v);
+    };
+    HWND old = get_parent(h);
+    if (!parent) {
+        if (!old) return nullptr;
+        set_bits(WS_POPUP_);
+        U32(SetParent, HWND, HWND, HWND)(h, nullptr);
+        return nullptr;
+    }
+    set_bits(WS_CHILD_);
+    U32(SetParent, HWND, HWND, HWND)(h, parent);
+    return old;
+}
+
+/* SHIsChildOrSelf: FALSE when child is parent itself or one of its descendants (sic: the name
+ * reads the other way round); NULL windows give TRUE */
+static WINAPI BOOL tt_SHIsChildOrSelf(HWND parent, HWND child)
+{
+    if (!parent || !child) return TRUE;
+    if (parent == child) return FALSE;
+    return !U32(IsChild, BOOL, HWND, HWND)(parent, child);
+}
+/* SHPropagateMessage: the message to every child window (sent or posted, A/W per window) */
+namespace {
+struct PropagateData { UINT msg; WPARAM wp; LPARAM lp; BOOL send; };
+WINAPI BOOL propagate_proc(HWND h, LPARAM lp)
+{
+    PropagateData *d = (PropagateData *)lp;
+    bool uni = U32(IsWindowUnicode, BOOL, HWND)(h);
+    if (d->send) {
+        if (uni) U32(SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)(h, d->msg, d->wp, d->lp);
+        else U32(SendMessageA, LRESULT, HWND, UINT, WPARAM, LPARAM)(h, d->msg, d->wp, d->lp);
+    } else {
+        if (uni) U32(PostMessageW, BOOL, HWND, UINT, WPARAM, LPARAM)(h, d->msg, d->wp, d->lp);
+        else U32(PostMessageA, BOOL, HWND, UINT, WPARAM, LPARAM)(h, d->msg, d->wp, d->lp);
+    }
+    return TRUE;
+}
+} // namespace
+static WINAPI void tt_SHPropagateMessage(HWND h, UINT msg, WPARAM wp, LPARAM lp, BOOL send)
+{
+    if (!h) return;
+    PropagateData d = { msg, wp, lp, send };
+    U32(EnumChildWindows, BOOL, HWND, void *, LPARAM)(h, (void *)propagate_proc, (LPARAM)&d);
+}
+/* SHFillRectClr: fill a rectangle with a color (an opaque ExtTextOut, as Windows does it) */
+static WINAPI DWORD tt_SHFillRectClr(HDC dc, const RECT_ *r, DWORD color)
+{
+    DWORD old = SHL_API("gdi32", SetBkColor, DWORD, HDC, DWORD)(dc, color);
+    SHL_API("gdi32", ExtTextOutW, BOOL, HDC, int, int, UINT, const RECT_ *, const WCHAR *, UINT, const int *)(dc, 0, 0, 2 /* ETO_OPAQUE */, r, nullptr, 0, nullptr);
+    SHL_API("gdi32", SetBkColor, DWORD, HDC, DWORD)(dc, old);
+    return 0;
+}
+
+/* menus */
+static WINAPI HMENU tt_SHGetMenuFromID(HMENU m, UINT id)
+{
+    MENUITEMINFO_ mi = {};
+    mi.cbSize = sizeof mi;
+    mi.fMask = 4;   /* MIIM_SUBMENU */
+    if (!U32(GetMenuItemInfoW, BOOL, HMENU, UINT, BOOL, MENUITEMINFO_ *)(m, id, FALSE, &mi)) return nullptr;
+    return mi.hSubMenu;
+}
+static WINAPI int tt_GetMenuPosFromID(HMENU m, UINT id)
+{
+    int n = U32(GetMenuItemCount, int, HMENU)(m);
+    for (int i = 0; i < n; i++) {
+        MENUITEMINFO_ mi = {};
+        mi.cbSize = sizeof mi;
+        mi.fMask = 2;   /* MIIM_ID */
+        if (U32(GetMenuItemInfoW, BOOL, HMENU, UINT, BOOL, MENUITEMINFO_ *)(m, (UINT)i, TRUE, &mi) && mi.wID == id) return i;
+    }
+    return -1;
+}
+static WINAPI DWORD tt_SHMenuIndexFromID(HMENU m, UINT id) { return (DWORD)tt_GetMenuPosFromID(m, id); }
+/* removes (does not destroy) every item that opens a submenu; the result is -1, as Windows */
+static WINAPI DWORD tt_SHRemoveAllSubMenus(HMENU m)
+{
+    int i = U32(GetMenuItemCount, int, HMENU)(m) - 1;
+    for (; i >= 0; i--)
+        if (U32(GetSubMenu, HMENU, HMENU, int)(m, i)) U32(RemoveMenu, BOOL, HMENU, UINT, UINT)(m, (UINT)i, 0x400 /* MF_BYPOSITION */);
+    return (DWORD)i;
+}
+static WINAPI UINT tt_SHEnableMenuItem(HMENU m, UINT id, BOOL enable)
+{ return (UINT)U32(EnableMenuItem, BOOL, HMENU, UINT, UINT)(m, id, enable ? 0 /* MF_ENABLED */ : 1 /* MF_GRAYED */); }
+static WINAPI DWORD tt_SHCheckMenuItem(HMENU m, UINT id, BOOL check)
+{ return U32(CheckMenuItem, DWORD, HMENU, UINT, UINT)(m, id, check ? 8 /* MF_CHECKED */ : 0); }
+/* SHLoadMenuPopup: whether the menu resource loads (it is destroyed again) */
+static WINAPI BOOL tt_SHLoadMenuPopup(HINSTANCE inst, const WCHAR *name)
+{
+    HMENU m = U32(LoadMenuW, HMENU, HINSTANCE, const WCHAR *)(inst, name);
+    if (!m) return FALSE;
+    if (U32(GetSubMenu, HMENU, HMENU, int)(m, 0)) U32(RemoveMenu, BOOL, HMENU, UINT, UINT)(m, 0, 0x400);
+    U32(DestroyMenu, BOOL, HMENU)(m);
+    return TRUE;
+}
+
+/* SHMessageBoxCheck: answered with iDefault, without asking, once the user ticked "don't show this
+ * again" (HKCU\...\Explorer\DontShowMeThisDialogAgain\<id> = "NO"). Titania shows the message box
+ * without the check box, so the value is only read, never written by the box itself. */
+static const char16_t dont_show_key[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain";
+static bool dont_show(const WCHAR *id)
+{
+    if (!id) return false;
+    WCHAR v[16]; DWORD n = sizeof v;
+    if (ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(HKCU, (const WCHAR *)dont_show_key, id, 2 /* RRF_RT_REG_SZ */, nullptr, v, &n))
+        return false;
+    return !sicmp(v, (const WCHAR *)u"NO");
+}
+static WINAPI int tt_SHMessageBoxCheckW(HWND h, const WCHAR *text, const WCHAR *caption, UINT type, int def, const WCHAR *id)
+{
+    if (dont_show(id)) return def;
+    return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, text, caption, type);
+}
+static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *caption, UINT type, int def, const char *id)
+{
+    wstr t = to_w(text), c = to_w(caption), i = to_w(id);
+    return tt_SHMessageBoxCheckW(h, text ? t.c_str() : nullptr, caption ? c.c_str() : nullptr, type, def, id ? i.c_str() : nullptr);
+}
+
+/* ShellMessageBox: text and caption may be string resource IDs of hInst; the text is a FormatMessage
+ * template for the variable arguments; no caption takes the owner window's title */
+static int shell_message_box(HINSTANCE inst, HWND h, const WCHAR *text, const WCHAR *caption, UINT type, tt_va_list ap)
+{
+    WCHAR tbuf[1024], cbuf[256];
+    auto load = [&](const WCHAR *s, WCHAR *buf, int cap) -> const WCHAR * {
+        if (!s || !is_intres(s)) return s;
+        if (U32(LoadStringW, int, HINSTANCE, UINT, WCHAR *, int)(inst, (UINT)(ULONG_PTR)s, buf, cap) <= 0) buf[0] = 0;
+        return buf;
+    };
+    const WCHAR *t = load(text, tbuf, 1024), *c = load(caption, cbuf, 256);
+    WCHAR title[256];
+    if (!c || !*c) {
+        title[0] = 0;
+        if (h) U32(GetWindowTextW, int, HWND, WCHAR *, int)(h, title, 256);
+        c = title;
+    }
+    WCHAR *msg = nullptr;
+    if (t) SHL_API("kernel32", FormatMessageW, DWORD, DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, tt_va_list *)(
+        0x500 /* FORMAT_MESSAGE_FROM_STRING | ALLOCATE_BUFFER */, t, 0, 0, (WCHAR *)&msg, 0, &ap);
+    int r = U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, msg ? msg : t, c, type);
+    if (msg) SHL_API("kernel32", LocalFree, void *, void *)(msg);
+    return r;
+}
+static CDECL int tt_ShellMessageBoxW(HINSTANCE inst, HWND h, const WCHAR *text, const WCHAR *caption, UINT type, ...)
+{
+    tt_va_list ap; tt_va_start(ap, type);
+    int r = shell_message_box(inst, h, text, caption, type, ap);
+    tt_va_end(ap);
+    return r;
+}
+static CDECL int tt_ShellMessageBoxA(HINSTANCE inst, HWND h, const char *text, const char *caption, UINT type, ...)
+{
+    wstr t = text && !is_intres(text) ? to_w(text) : wstr(), c = caption && !is_intres(caption) ? to_w(caption) : wstr();
+    const WCHAR *tw = !text ? nullptr : is_intres(text) ? (const WCHAR *)text : t.c_str();
+    const WCHAR *cw = !caption ? nullptr : is_intres(caption) ? (const WCHAR *)caption : c.c_str();
+    tt_va_list ap; tt_va_start(ap, type);
+    int r = shell_message_box(inst, h, tw, cw, type, ap);
+    tt_va_end(ap);
+    return r;
+}
+
+/* SHGetRestriction: a policy DWORD from HKLM (else HKCU) ...\Policies\<sub>\<value>; 0 if unset */
+static WINAPI DWORD tt_SHGetRestriction(const WCHAR *key, const WCHAR *sub, const WCHAR *value)
+{
+    static const char16_t policies[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Policies";
+    if (!key) key = (const WCHAR *)policies;
+    wstr path = key;
+    if (sub && *sub) { path += (WCHAR)'\\'; path += sub; }
+    auto get = ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    DWORD v = 0, n = sizeof v;
+    if (!get(HKLM, path.c_str(), value, 0x18 /* RRF_RT_REG_DWORD | RRF_RT_REG_BINARY */, nullptr, &v, &n)) return v;
+    n = sizeof v; v = 0;
+    if (!get(HKCU, path.c_str(), value, 0x18, nullptr, &v, &n)) return v;
+    return 0;
+}
+/* SHRestrictionLookup: a policy table ({id, app, value} up to id 0) with a parallel cache
+ * (~0 = not read yet) */
+struct POLICYDATA_ { DWORD policy; const WCHAR *app, *key; };
+static WINAPI DWORD tt_SHRestrictionLookup(DWORD policy, const WCHAR *initial, const POLICYDATA_ *table, DWORD *cache)
+{
+    if (!table || !cache) return 0;
+    for (; table->policy; table++, cache++)
+        if (table->policy == policy) {
+            if (*cache == ~0u) *cache = tt_SHGetRestriction(initial, table->app, table->key);
+            return *cache;
+        }
+    return 0;
+}
+
+/* SHGetIniStringW: one profile string (the key list when key is NULL, of which the length of the
+ * first name is returned); "" and 0 when missing. SHSetIniStringW: WritePrivateProfileStringW. */
+static WINAPI DWORD tt_SHGetIniStringW(const WCHAR *app, const WCHAR *key, WCHAR *out, DWORD len, const WCHAR *file)
+{
+    if (!len || !out) return 0;
+    std::vector<WCHAR> buf(len + 1, 0);
+    DWORD r = SHL_API("kernel32", GetPrivateProfileStringW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)(
+        app, key, nullptr, buf.data(), len, file);
+    if (!r) { out[0] = 0; return 0; }
+    size_t n = slen(buf.data());
+    put(out, buf.data(), n, len);
+    return (DWORD)slen(out);
+}
+static WINAPI BOOL tt_SHSetIniStringW(const WCHAR *app, const WCHAR *key, const WCHAR *val, const WCHAR *file)
+{
+    return SHL_API("kernel32", WritePrivateProfileStringW, BOOL, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)(app, key, val, file);
+}
+
+/* SHSearchMapInt: the value paired with the first matching key, else -1 */
+static WINAPI int tt_SHSearchMapInt(const int *keys, const int *values, int n, int key)
+{
+    if (!keys || !values) return -1;
+    for (int i = 0; i < n; i++) if (keys[i] == key) return values[i];
+    return -1;
+}
+
+/* SHGetObjectCompatFlags: the OBJCOMPATFLAGs a shell extension class has under
+ * HKLM\...\ShellCompatibility\Objects\{clsid} (value names); the CLSID may come from the object's
+ * IPersist::GetClassID */
+static WINAPI DWORD tt_SHGetObjectCompatFlags(IUnknown *obj, const GUID *clsid)
+{
+    static const struct { const char *name; DWORD flag; } names[] = {
+        { "OTNEEDSSFCACHE", 0x1 }, { "NO_WEBVIEW", 0x2 }, { "UNBINDABLE", 0x4 }, { "PINDLL", 0x8 }, { "NEEDSFILESYSANCESTOR", 0x10 },
+        { "NOTAFILESYSTEM", 0x20 }, { "CTXMENU_NOVERBS", 0x40 }, { "CTXMENU_LIMITEDQI", 0x80 }, { "COCREATESHELLFOLDERONLY", 0x100 },
+        { "NEEDSSTORAGEANCESTOR", 0x200 }, { "NOLEGACYWEBVIEW", 0x400 }, { "CTXMENU_XPQCMFLAGS", 0x1000 }, { "NOIPROPERTYSTORE", 0x2000 },
+    };
+    GUID g;
+    if (!clsid) {
+        if (!obj) return 0;
+        static const GUID IID_IPersist_ = { 0x0000010c, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        void *p = nullptr;
+        if (obj->QueryInterface(IID_IPersist_, &p) < 0 || !p) return 0;
+        typedef HRESULT (WINAPI *get_t)(void *, GUID *);
+        HRESULT hr = (*(get_t **)p)[3](p, &g);   /* IPersist::GetClassID */
+        ((IUnknown *)p)->Release();
+        if (hr < 0) return 0;
+        clsid = &g;
+    }
+    char path[160];
+    snprintf(path, sizeof path, "Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned)clsid->d1, clsid->d2, clsid->d3, clsid->d4[0], clsid->d4[1], clsid->d4[2], clsid->d4[3],
+             clsid->d4[4], clsid->d4[5], clsid->d4[6], clsid->d4[7]);
+    wstr wp = to_w(path);
+    HANDLE k = nullptr;
+    if (ADV(RegOpenKeyExW, LONG, HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)(HKLM, wp.c_str(), 0, 0x20019, &k)) return 0;
+    DWORD flags = 0;
+    for (DWORD i = 0;; i++) {
+        WCHAR name[64]; DWORD n = 64;
+        LONG e = ADV(RegEnumValueW, LONG, HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)(k, i, name, &n, nullptr, nullptr, nullptr, nullptr);
+        if (e == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (e) continue;
+        for (auto &f : names) if (!sicmp(name, to_w(f.name).c_str())) { flags |= f.flag; break; }
+    }
+    ADV(RegCloseKey, LONG, HANDLE)(k);
+    return flags;
+}
+
+/* the shell is Windows 10's (shell32 6.x) and integrated */
+static WINAPI DWORD tt_GetUIVersion(void) { return 6; }
+static WINAPI UINT tt_WhichPlatform(void) { return 2; /* PLATFORM_INTEGRATED */ }
+/* SHIsLowMemoryMachine(ILMM_IE4): below 64 MB of physical memory */
+static WINAPI BOOL tt_SHIsLowMemoryMachine(DWORD type)
+{
+    if (type) return FALSE;
+    struct { DWORD len, load; uint64_t total, avail, tpage, apage, tvirt, avirt, aext; } ms = { sizeof ms };
+    if (!SHL_API("kernel32", GlobalMemoryStatusEx, BOOL, void *)(&ms)) return FALSE;
+    return ms.total < 64ull * 1024 * 1024;
+}
+
+TT_EXPORTS("shlwapi", shlwapi_ui,
+    TT_X(SHRegisterClassA), TT_X(SHRegisterClassW), TT_X(SHUnregisterClassesA), TT_X(SHUnregisterClassesW), TT_X(SHCreateWorkerWindowA),
+    TT_X(SHCreateWorkerWindowW), TT_X(SHSetParentHwnd), TT_X(SHIsChildOrSelf), TT_X(SHPropagateMessage), TT_X(SHFillRectClr),
+    TT_X(SHGetMenuFromID), TT_X(GetMenuPosFromID), TT_X(SHMenuIndexFromID), TT_X(SHRemoveAllSubMenus), TT_X(SHEnableMenuItem),
+    TT_X(SHCheckMenuItem), TT_X(SHLoadMenuPopup), TT_X(SHMessageBoxCheckW), TT_X(SHMessageBoxCheckA), TT_X(ShellMessageBoxW),
+    TT_X(ShellMessageBoxA), TT_X(SHGetRestriction), TT_X(SHRestrictionLookup), TT_X(SHGetIniStringW), TT_X(SHSetIniStringW),
+    TT_X(SHSearchMapInt), TT_X(SHGetObjectCompatFlags), TT_X(GetUIVersion), TT_X(WhichPlatform), TT_X(SHIsLowMemoryMachine))

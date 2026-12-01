@@ -314,6 +314,20 @@ static WINAPI HRESULT tt_IConnectionPoint_SimpleInvoke(void *point, DISPID id, D
     bool have = call<HRESULT>(point, 3 /* GetConnectionInterface */, &iid) >= 0;
     return simple_invoke(point, have ? &iid : nullptr, id, params);
 }
+/* IConnectionPoint_InvokeWithCancel (#283): SimpleInvoke that stops once *cancel turns TRUE (a sink
+ * sets it through the BOOL* the caller also handed it in the parameters) */
+static WINAPI HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID id, DISPPARAMS *params, BOOL *cancel, void **cancel_obj)
+{
+    (void)cancel_obj;
+    if (!point) return E_INVALIDARG;
+    GUID iid;
+    bool have = call<HRESULT>(point, 3 /* GetConnectionInterface */, &iid) >= 0;
+    DISPPARAMS empty = { nullptr, nullptr, 0, 0 };
+    return for_each_sink(point, have ? &iid : nullptr, &IID_IDispatch_, [&](void *d) {
+        if (cancel && *cancel) return;
+        ((IDispatch *)d)->Invoke(id, IID_NULL_, 0, 1 /* DISPATCH_METHOD */, params ? params : &empty, nullptr, nullptr, nullptr);
+    });
+}
 static WINAPI HRESULT tt_IConnectionPoint_OnChanged(void *point, DISPID id)
 {
     if (!point) return E_INVALIDARG;
@@ -371,5 +385,5 @@ TT_EXPORTS("shlwapi", shlwapi_com,
     TT_X(IUnknown_EnableModeless), TT_X(IUnknown_GetClassID), TT_X(IUnknown_Exec), TT_X(IUnknown_QueryStatus), TT_X(IUnknown_UIActivateIO),
     TT_X(IUnknown_HasFocusIO), TT_X(IUnknown_TranslateAcceleratorIO), TT_X(IUnknown_OnFocusChangeIS), TT_X(IUnknown_TranslateAcceleratorOCS),
     TT_X(IUnknown_OnFocusOCS), TT_X(IUnknown_SetOwner), TT_X(SHIsSameObject), TT_X(SHWeakQueryInterface), TT_X(SHWeakReleaseInterface),
-    TT_X(ConnectToConnectionPoint), TT_X(IConnectionPoint_SimpleInvoke), TT_X(IConnectionPoint_OnChanged), TT_X(IUnknown_CPContainerOnChanged),
+    TT_X(ConnectToConnectionPoint), TT_X(IConnectionPoint_SimpleInvoke), TT_X(IConnectionPoint_InvokeWithCancel), TT_X(IConnectionPoint_OnChanged), TT_X(IUnknown_CPContainerOnChanged),
     TT_X(SHPackDispParams), TT_X(IUnknown_CPContainerInvokeParam), TT_X(SHPropertyBag_ReadLONG))

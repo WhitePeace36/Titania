@@ -1440,6 +1440,139 @@ static void test_assoc(void)
     SHDeleteKeyA(HKEY_CLASSES_ROOT, ".ttassoc"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "Applications\\ttapp.exe");
 }
 
+/* window, menu, message box, policy and ini helpers (all missing before: imports returned 0 or
+ * GetProcAddress failed) */
+static LRESULT WINAPI worker_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return m == WM_USER + 7 ? 0x1234 : DefWindowProcW(h, m, w, l); }
+typedef struct { DWORD policy; const WCHAR *app, *key; } POLICYDATA_T;
+static void test_ui_helpers(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    ORD(pSearchMapInt, 198, int (WINAPI *)(const int *, const int *, int, int));
+    ORD(pWorkerA, 257, HWND (WINAPI *)(WNDPROC, HWND, DWORD, DWORD, HMENU, LONG_PTR));
+    ORD(pWorkerW, 278, HWND (WINAPI *)(WNDPROC, HWND, DWORD, DWORD, HMENU, LONG_PTR));
+    ORD(pSetParent, 167, HWND (WINAPI *)(HWND, HWND));
+    ORD(pIsChildOrSelf, 204, BOOL (WINAPI *)(HWND, HWND));
+    ORD(pRegClassA, 183, DWORD (WINAPI *)(WNDCLASSA *));
+    ORD(pUnregA, 238, void (WINAPI *)(HINSTANCE, const char **, int));
+    ORD(pMenuFromID, 192, HMENU (WINAPI *)(HMENU, UINT));
+    ORD(pMenuIndex, 179, DWORD (WINAPI *)(HMENU, UINT));
+    ORD(pRemoveSub, 180, DWORD (WINAPI *)(HMENU));
+    ORD(pEnableItem, 181, UINT (WINAPI *)(HMENU, UINT, BOOL));
+    ORD(pCheckItem, 182, DWORD (WINAPI *)(HMENU, UINT, BOOL));
+    ORD(pIniGet, 294, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *));
+    ORD(pIniSet, 295, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *));
+    ORD(pCompat, 476, DWORD (WINAPI *)(IUnknown *, const CLSID *));
+    ORD(pGetRestriction, 271, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
+    ORD(pRestrictionLookup, 266, DWORD (WINAPI *)(DWORD, const WCHAR *, const POLICYDATA_T *, DWORD *));
+    ORD(pMsgBoxCheckW, 191, int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT, int, const WCHAR *));
+    ORD(pUIVersion, 542, DWORD (WINAPI *)(void));
+    ORD(pWhichPlatform, 276, UINT (WINAPI *)(void));
+    BOOL (WINAPI *pLowMem)(DWORD) = (void *)GetProcAddress(shl, "SHIsLowMemoryMachine"); CHECK(pLowMem != NULL); if (!pLowMem) return;
+    int keys[4] = { 99, 98, 99, 0 }, vals[4] = { 101, 102, 103, 0 };
+    char cls[32]; HWND w, top, child; WNDCLASSA wc; HMENU m, sub; WCHAR out[64];
+
+    /* SHSearchMapInt: the first matching key */
+    CHECK(pSearchMapInt(keys, vals, 3, 99) == 101 && pSearchMapInt(keys, vals, 3, 98) == 102);
+    CHECK(pSearchMapInt(keys, vals, 1, 98) == -1 && pSearchMapInt(keys, vals, 0, 99) == -1 && pSearchMapInt(NULL, vals, 3, 99) == -1);
+
+    /* SHCreateWorkerWindow: shlwapi's WorkerA/WorkerW class, the extra LONG_PTR, the window procedure */
+    w = pWorkerA(NULL, NULL, 0, 0, 0, 0xdeadbeef);
+    CHECK(w && GetClassNameA(w, cls, sizeof cls) && !strcmp(cls, "WorkerA") && GetWindowLongPtrA(w, 0) == 0xdeadbeef);
+    memset(&wc, 0, sizeof wc);
+    CHECK(GetClassInfoA(shl, "WorkerA", &wc) && wc.cbWndExtra == sizeof(LONG_PTR) && wc.style == 0 && !wc.lpszMenuName);
+    DestroyWindow(w);
+    w = pWorkerW(worker_proc, NULL, WS_EX_TOOLWINDOW, 0, 0, 5);
+    CHECK(w && GetClassNameA(w, cls, sizeof cls) && !strcmp(cls, "WorkerW") && GetWindowLongPtrW(w, 0) == 5 && IsWindowUnicode(w));
+    CHECK(SendMessageW(w, WM_USER + 7, 0, 0) == 0x1234 && (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW));
+    DestroyWindow(w);
+
+    /* SHSetParentHwnd (Windows' results, Wine's ordinal.c) */
+    top = CreateWindowA("Button", "", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    child = CreateWindowA("Button", "", WS_CHILD, 0, 0, 10, 10, top, NULL, NULL, NULL);
+    CHECK(pSetParent(NULL, NULL) == NULL);
+    CHECK(pSetParent(top, NULL) == NULL && !(GetWindowLongA(top, GWL_STYLE) & (WS_POPUP | WS_CHILD)));   /* no parent before or after: untouched */
+    CHECK(pSetParent(child, NULL) == NULL && (GetWindowLongA(child, GWL_STYLE) & (WS_POPUP | WS_CHILD)) == WS_POPUP && GetParent(child) == NULL);
+    SetWindowLongA(child, GWL_STYLE, GetWindowLongA(child, GWL_STYLE) & ~(WS_POPUP | WS_CHILD));
+    CHECK(pSetParent(child, top) == NULL && (GetWindowLongA(child, GWL_STYLE) & (WS_POPUP | WS_CHILD)) == WS_CHILD && GetParent(child) == top);
+    CHECK(pSetParent(child, top) == top);   /* already a child of it: the old parent */
+    SetWindowLongA(child, GWL_STYLE, GetWindowLongA(child, GWL_STYLE) | WS_POPUP);   /* a popup's "parent" is its owner (none) */
+    CHECK(pSetParent(child, top) == NULL && (GetWindowLongA(child, GWL_STYLE) & (WS_POPUP | WS_CHILD)) == WS_CHILD);
+    /* SHIsChildOrSelf: FALSE for itself and its descendants */
+    CHECK(!pIsChildOrSelf(top, top) && !pIsChildOrSelf(top, child) && pIsChildOrSelf(child, top) && pIsChildOrSelf(NULL, top));
+    DestroyWindow(child); DestroyWindow(top);
+
+    /* SHRegisterClass: TRUE when the class is already there; SHUnregisterClasses */
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "TitaniaShlClass";
+    CHECK(pRegClassA(&wc) > 1 && pRegClassA(&wc) == TRUE);
+    { const char *names[] = { "TitaniaShlClass", "NoSuchClass" }; pUnregA(wc.hInstance, names, 2); }
+    CHECK(!GetClassInfoA(wc.hInstance, "TitaniaShlClass", &wc));
+
+    /* menus */
+    m = CreateMenu(); sub = CreatePopupMenu();
+    AppendMenuA(sub, MF_STRING, 11, "inner");
+    AppendMenuA(m, MF_STRING, 100, "a");
+    AppendMenuA(m, MF_POPUP, (UINT_PTR)sub, "sub");
+    AppendMenuA(m, MF_STRING, 101, "b");
+    CHECK(pMenuIndex(m, 101) == 2 && pMenuIndex(m, 555) == (DWORD)-1);
+    CHECK(pMenuFromID(m, 100) == NULL && pMenuFromID(m, 999) == NULL);
+    CHECK(pEnableItem(m, 100, FALSE) == MF_ENABLED && (GetMenuState(m, 100, MF_BYCOMMAND) & MF_GRAYED) && pEnableItem(m, 100, TRUE) == MF_GRAYED);
+    CHECK(pCheckItem(m, 101, TRUE) == MF_UNCHECKED && (GetMenuState(m, 101, MF_BYCOMMAND) & MF_CHECKED));
+    CHECK(pRemoveSub(m) == (DWORD)-1 && GetMenuItemCount(m) == 2 && IsMenu(sub));   /* removed, not destroyed */
+    DestroyMenu(sub); DestroyMenu(m);
+
+    /* SHGetIniStringW / SHSetIniStringW */
+    {
+        WCHAR ini[MAX_PATH]; GetFullPathNameW(L"shl_test.ini", MAX_PATH, ini, NULL); DeleteFileW(ini);
+        CHECK(pIniSet(L"App", L"AKey", L"1", ini) && pIniSet(L"App", L"Another", L"asdf", ini));
+        CHECK(pIniGet(L"App", L"Another", out, 64, ini) == 4 && WEQ(out, L"asdf"));
+        CHECK(pIniGet(L"App", NULL, out, 64, ini) == 4 && WEQ(out, L"AKey"));   /* the first key name */
+        out[0] = 'x'; CHECK(pIniGet(L"App", L"Junk", out, 64, ini) == 0 && !out[0]);
+        CHECK(pIniGet(L"App", L"AKey", out, 0, ini) == 0);
+        CHECK(pIniSet(L"App", L"AKey", NULL, ini) && pIniGet(L"App", L"AKey", out, 64, ini) == 0);
+        DeleteFileW(ini);
+    }
+
+    /* SHGetObjectCompatFlags: value names under ShellCompatibility\Objects\{clsid} */
+    {
+        static const CLSID c = { 0x12345678, 0x1234, 0x1234, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        const char *k = "Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects\\{12345678-1234-1234-0102-030405060708}";
+        HKEY hk; DWORD z = 0;
+        CHECK(pCompat(NULL, NULL) == 0 && pCompat(NULL, &c) == 0);
+        if (!RegCreateKeyA(HKEY_LOCAL_MACHINE, k, &hk)) {
+            RegSetValueExA(hk, "NO_WEBVIEW", 0, REG_DWORD, (BYTE *)&z, 4); RegSetValueExA(hk, "PINDLL", 0, REG_DWORD, (BYTE *)&z, 4);
+            RegSetValueExA(hk, "SOMETHING_ELSE", 0, REG_DWORD, (BYTE *)&z, 4); RegCloseKey(hk);
+            CHECK(pCompat(NULL, &c) == (0x2 | 0x8));
+            RegDeleteKeyA(HKEY_LOCAL_MACHINE, k);
+        }
+    }
+
+    /* SHGetRestriction / SHRestrictionLookup (cached per entry; ~0 means not read yet) */
+    {
+        const char *pk = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\TitaniaTest";
+        HKEY hk; DWORD v = 7, cache[2] = { ~0u, ~0u };
+        POLICYDATA_T table[] = { { 0x40000001, L"TitaniaTest", L"NoThing" }, { 0, NULL, NULL } };
+        CHECK(pGetRestriction(NULL, L"TitaniaTest", L"NoThing") == 0);
+        RegCreateKeyA(HKEY_CURRENT_USER, pk, &hk); RegSetValueExA(hk, "NoThing", 0, REG_DWORD, (BYTE *)&v, 4); RegCloseKey(hk);
+        CHECK(pGetRestriction(NULL, L"TitaniaTest", L"NoThing") == 7);
+        CHECK(pRestrictionLookup(0x40000001, NULL, table, cache) == 7 && cache[0] == 7);
+        cache[0] = 3; CHECK(pRestrictionLookup(0x40000001, NULL, table, cache) == 3);   /* cached */
+        CHECK(pRestrictionLookup(0x40000002, NULL, table, cache) == 0 && pRestrictionLookup(1, NULL, NULL, cache) == 0);
+        RegDeleteKeyA(HKEY_CURRENT_USER, pk);
+    }
+
+    /* SHMessageBoxCheck: once the user said "don't show again" ("NO"), the default answer, no box */
+    {
+        HKEY hk;
+        RegCreateKeyA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain", &hk);
+        RegSetValueExA(hk, "TitaniaBox", 0, REG_SZ, (const BYTE *)"NO", 3); RegCloseKey(hk);
+        CHECK(pMsgBoxCheckW(NULL, L"text", L"caption", MB_OKCANCEL, IDCANCEL, L"TitaniaBox") == IDCANCEL);
+        RegDeleteKeyValueA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain", "TitaniaBox");
+    }
+
+    CHECK(pUIVersion() == 6 && pWhichPlatform() == 2 && !pLowMem(0) && !pLowMem(1));
+}
+
 static void test_streams_and_com(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
@@ -1462,6 +1595,7 @@ static void test_streams_and_com(void)
     ORD(pWeakRelease, 268, void (WINAPI *)(IUnknown *, IUnknown **));
     ORD(pConnect, 168, HRESULT (WINAPI *)(IUnknown *, REFIID, BOOL, IUnknown *, DWORD *, IConnectionPoint **));
     ORD(pSimpleInvoke, 284, HRESULT (WINAPI *)(IConnectionPoint *, DISPID, DISPPARAMS *));
+    ORD(pInvokeWithCancel, 283, HRESULT (WINAPI *)(IConnectionPoint *, DISPID, DISPPARAMS *, BOOL *, void **));
     ORD(pPack, 282, HRESULT (WINAPIV *)(DISPPARAMS *, VARIANTARG *, UINT, ...));
     ORD(pBagReadLONG, 496, HRESULT (WINAPI *)(IPropertyBag *, LPCWSTR, LONG *));
     ORD(pGetSite, 256, HRESULT (WINAPI *)(IUnknown *, REFIID, void **));
@@ -1604,6 +1738,13 @@ static void test_streams_and_com(void)
         CHECK(pPack(&dp, vars, 2, VT_I4, 0xdeadbeef, VT_BSTR, (BSTR)0xdeadcafe) == S_OK && dp.cArgs == 2 && dp.rgvarg == vars && !dp.cNamedArgs);
         CHECK(V_VT(&vars[1]) == VT_I4 && V_I4(&vars[1]) == (LONG)0xdeadbeef && V_VT(&vars[0]) == VT_BSTR && V_BSTR(&vars[0]) == (BSTR)0xdeadcafe);   /* reversed */
         CHECK(pSimpleInvoke(cp, 0xa1, &dp) == S_OK && s.calls == 2 && s.last_args == 2);
+        /* IConnectionPoint_InvokeWithCancel (#283, missing before): like SimpleInvoke, none once *cancel is TRUE */
+        { BOOL cancel = FALSE;
+          CHECK(pInvokeWithCancel(cp, 0xa2, &dp, &cancel, NULL) == S_OK && s.calls == 3 && s.last_id == 0xa2 && s.last_args == 2);
+          cancel = TRUE; CHECK(pInvokeWithCancel(cp, 0xa3, NULL, &cancel, NULL) == S_OK && s.calls == 3);
+          CHECK(pInvokeWithCancel(cp, 0xa4, NULL, NULL, NULL) == S_OK && s.calls == 4 && s.last_args == 0);
+          CHECK(pInvokeWithCancel(NULL, 1, NULL, NULL, NULL) == E_INVALIDARG);
+          s.calls = 2; }
         CHECK(pPack(&dp, NULL, 0) == S_OK && dp.cArgs == 0 && dp.rgvarg == NULL);
         CHECK(pPack(&dp, vars, 1, VT_EMPTY, 10) == S_OK && V_VT(&vars[0]) == VT_I4 && V_I4(&vars[0]) == 10);   /* VT_EMPTY packs as VT_I4 */
         IConnectionPoint_Release(cp);
@@ -2193,6 +2334,7 @@ int main(void)
     test_reg_streams();
     test_data_blocks();
     test_assoc();
+    test_ui_helpers();
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();
