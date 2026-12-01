@@ -9,6 +9,7 @@
 #include <ocidl.h>
 #include <docobj.h>
 #include <olectl.h>
+#include <shlobj.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1307,6 +1308,138 @@ static void test_data_blocks(void)
     pFreeList(list);
 }
 
+/* Assoc*: AssocCreate/IQueryAssociations, AssocQueryString(ByKey), AssocQueryKey, AssocIsDangerous,
+ * AssocGetPerceivedType (before: AssocQueryString always said "no association", the rest missing) */
+static void set_sz(HKEY root, const char *key, const char *name, const char *val)
+{
+    HKEY k; RegCreateKeyExA(root, key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    RegSetValueExA(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)strlen(val) + 1); RegCloseKey(k);
+}
+static void test_assoc(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    HRESULT (WINAPI *pAssocCreate)(CLSID, REFIID, void **) = (void *)GetProcAddress(shl, "AssocCreate");
+    HRESULT (WINAPI *pByKeyW)(ASSOCF, ASSOCSTR, HKEY, const WCHAR *, WCHAR *, DWORD *) = (void *)GetProcAddress(shl, "AssocQueryStringByKeyW");
+    BOOL (WINAPI *pIsDangerous)(const WCHAR *) = (void *)GetProcAddress(shl, "AssocIsDangerous");
+    HRESULT (WINAPI *pPerceived)(const WCHAR *, PERCEIVED *, INT *, WCHAR **) = (void *)GetProcAddress(shl, "AssocGetPerceivedType");
+    static const GUID clsid_qa = { 0xa07034fd, 0x6caa, 0x4954, { 0xac, 0x3f, 0x97, 0xa2, 0x72, 0x16, 0xf9, 0x8a } };
+    static const GUID iid_qa = { 0xc46ca590, 0x3c3f, 0x11d2, { 0xbe, 0xe6, 0x00, 0x00, 0xf8, 0x05, 0xca, 0x57 } };
+    const HRESULT NO_ASSOC = HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION), NOT_FOUND = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    char self[MAX_PATH], cmd[MAX_PATH + 16], a[MAX_PATH]; WCHAR selfw[MAX_PATH], w[MAX_PATH]; DWORD n, d; HKEY k; HRESULT hr;
+    CHECK(pAssocCreate && pByKeyW && pIsDangerous && pPerceived);
+    if (!pAssocCreate || !pByKeyW || !pIsDangerous || !pPerceived) return;
+    GetModuleFileNameA(NULL, self, MAX_PATH); GetModuleFileNameW(NULL, selfw, MAX_PATH);
+    SHDeleteKeyA(HKEY_CLASSES_ROOT, ".ttassoc"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "Applications\\ttapp.exe");
+    set_sz(HKEY_CLASSES_ROOT, ".ttassoc", NULL, "TitaniaAssoc.File");
+    set_sz(HKEY_CLASSES_ROOT, ".ttassoc", "Content Type", "text/x-titania");
+    set_sz(HKEY_CLASSES_ROOT, ".ttassoc", "PerceivedType", "text");
+    set_sz(HKEY_CLASSES_ROOT, "TitaniaAssoc.File", NULL, "Titania Test Document");
+    set_sz(HKEY_CLASSES_ROOT, "TitaniaAssoc.File\\DefaultIcon", NULL, "ttapp.dll,3");
+    set_sz(HKEY_CLASSES_ROOT, "TitaniaAssoc.File\\shell", NULL, "nothere, edit,open");
+    sprintf(cmd, "\"%s\" \"%%1\"", self);
+    set_sz(HKEY_CLASSES_ROOT, "TitaniaAssoc.File\\shell\\open\\command", NULL, cmd);
+    set_sz(HKEY_CLASSES_ROOT, "TitaniaAssoc.File\\shell\\edit\\command", NULL, "editor.exe /e %1");
+    set_sz(HKEY_CLASSES_ROOT, "TitaniaAssoc.File\\shell\\edit\\ddeexec", NULL, "[open(\"%1\")]");
+    set_sz(HKEY_CLASSES_ROOT, "Applications\\ttapp.exe", "FriendlyAppName", "Titania App");
+    set_sz(HKEY_CLASSES_ROOT, "Applications\\ttapp.exe\\shell\\open\\command", NULL, "ttapp.exe %1");
+    RegCreateKeyA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File", &k); d = 0x20000; RegSetValueExA(k, "EditFlags", 0, REG_DWORD, (BYTE *)&d, 4); RegCloseKey(k);
+
+    /* the default verb: the first existing entry of shell's list ("nothere" is skipped) */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"editor.exe /e %1") && n == 17);
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "open", a, &n) == S_OK && !strcmp(a, cmd) && n == strlen(cmd) + 1);
+    /* the executable: the quoted path when it exists; else the first word, unless ASSOCF_VERIFY */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", w, &n) == S_OK && !lstrcmpiW(w, selfw) && n == wcslen(selfw) + 1);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"editor.exe"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_VERIFY, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == NOT_FOUND);
+    /* sizes: no buffer -> S_FALSE and the size with the NUL; too small -> E_POINTER (truncated, or nothing with NOTRUNCATE) */
+    n = 0; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, NULL, &n) == S_FALSE && n == 22);
+    n = 8; wcscpy(w, L"zzzzzzzzzz"); CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == E_POINTER && n == 22 && WEQ(w, L"Titania"));
+    n = 8; wcscpy(w, L"zz"); CHECK(AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == E_POINTER && n == 22 && !w[0]);
+    n = 22; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document") && n == 22);
+    n = 4; CHECK(AssocQueryStringA(ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYDOCNAME, ".ttassoc", NULL, a, &n) == E_POINTER && n == 22);
+    /* the other strings */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYAPPNAME, L".ttassoc", L"open", w, &n) == S_OK && !lstrcmpiW(w, L"shlwapi"));   /* no version info: the file name */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDECOMMAND, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"[open(\"%1\")]"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDETOPIC, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"System"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDEAPPLICATION, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"editor"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDECOMMAND, L".ttassoc", L"open", w, &n) == NOT_FOUND);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_CONTENTTYPE, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"text/x-titania"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DEFAULTICON, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"ttapp.dll,3"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"TitaniaAssoc.File"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"TitaniaAssoc.File", NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document"));
+    /* by application name */
+    n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_FRIENDLYAPPNAME, L"C:\\x\\ttapp.exe", NULL, w, &n) == S_OK && WEQ(w, L"Titania App"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_COMMAND, L"ttapp.exe", NULL, w, &n) == S_OK && WEQ(w, L"ttapp.exe %1"));
+    /* errors: unknown types and verbs, bad parameters (len untouched) */
+    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".nonexistent-tt", L"open", NULL, &n) == NO_ASSOC && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NOT_FOUND && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, NULL, L"open", NULL, &n) == E_INVALIDARG && n == 0xdeadbeef);
+    CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", NULL, NULL) == E_UNEXPECTED);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, (ASSOCSTR)0, L".ttassoc", NULL, w, &n) == E_INVALIDARG && AssocQueryStringW(0, (ASSOCSTR)99, L".ttassoc", NULL, w, &n) == E_INVALIDARG);
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, NULL, NULL, a, &n) == E_INVALIDARG && AssocQueryStringA(0, ASSOCSTR_COMMAND, ".x", NULL, a, NULL) == E_UNEXPECTED);
+    /* by key */
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File", 0, KEY_READ, &k) == 0);
+    n = MAX_PATH; CHECK(pByKeyW(0, ASSOCSTR_FRIENDLYDOCNAME, k, NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document"));
+    n = MAX_PATH; CHECK(pByKeyW(0, ASSOCSTR_COMMAND, NULL, NULL, w, &n) == E_INVALIDARG);
+    RegCloseKey(k);
+    /* AssocQueryKey: a new handle the caller closes */
+    k = (HKEY)1; CHECK(AssocQueryKeyW(0, ASSOCKEY_CLASS, L".ttassoc", NULL, &k) == S_OK && k && k != (HKEY)1);
+    if (k && k != (HKEY)1) {
+        n = sizeof w; CHECK(RegQueryValueExW(k, NULL, NULL, NULL, (BYTE *)w, &n) == 0 && WEQ(w, L"Titania Test Document"));
+        RegCloseKey(k);
+    }
+    k = (HKEY)1; CHECK(AssocQueryKeyA(0, ASSOCKEY_APP, ".ttassoc", "open", &k) == NO_ASSOC && k == NULL);   /* no Applications\shlwapi.exe */
+    CHECK(AssocQueryKeyW(0, ASSOCKEY_CLASS, L".ttassoc", NULL, NULL) == E_INVALIDARG);
+    /* AssocCreate and the object */
+    {
+        IQueryAssociations *q = (IQueryAssociations *)1;
+        CHECK(pAssocCreate(clsid_qa, &iid_qa, NULL) == E_INVALIDARG);
+        CHECK(pAssocCreate(IID_NULL, &iid_qa, (void **)&q) == CLASS_E_CLASSNOTAVAILABLE && q == NULL);
+        CHECK(pAssocCreate(clsid_qa, &IID_NULL, (void **)&q) == E_NOINTERFACE && q == NULL);
+        CHECK(pAssocCreate(clsid_qa, &iid_qa, (void **)&q) == S_OK && q);
+        if (q) {
+            BYTE data[8]; DWORD ef = 0;
+            CHECK(q->lpVtbl->Init(q, 0, NULL, NULL, NULL) == E_INVALIDARG);
+            n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == NO_ASSOC);   /* not initialised */
+            CHECK(q->lpVtbl->Init(q, 0, L".nonexistent-tt", NULL, NULL) == S_OK);   /* unknown: fails only when asked */
+            n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == NO_ASSOC);
+            CHECK(q->lpVtbl->Init(q, ASSOCF_INIT_DEFAULTTOSTAR, L".nonexistent-tt", NULL, NULL) == S_OK);
+            CHECK(q->lpVtbl->Init(q, 0, L".ttassoc", NULL, NULL) == S_OK);
+            n = 4; CHECK(q->lpVtbl->GetData(q, 0, ASSOCDATA_EDITFLAGS, NULL, &ef, &n) == S_OK && ef == 0x20000 && n == 4);
+            n = 0; CHECK(q->lpVtbl->GetData(q, 0, ASSOCDATA_EDITFLAGS, NULL, NULL, &n) == S_FALSE && n == 4);
+            n = 2; CHECK(q->lpVtbl->GetData(q, 0, ASSOCDATA_EDITFLAGS, NULL, data, &n) == E_POINTER && n == 4);
+            n = sizeof data; CHECK(q->lpVtbl->GetData(q, 0, ASSOCDATA_VALUE, L"Content Type", data, &n) == E_POINTER && n == 30);
+            n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_FRIENDLYDOCNAME, NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document"));
+            CHECK(q->lpVtbl->Release(q) == 0);
+        }
+    }
+    /* AssocIsDangerous: the high-risk extensions, or FTA_AlwaysUnsafe in EditFlags */
+    CHECK(pIsDangerous(L".exe") && pIsDangerous(L"C:\\dir\\b.JS") && pIsDangerous(L".ttassoc"));
+    CHECK(!pIsDangerous(L".txt") && !pIsDangerous(L"readme") && !pIsDangerous(NULL) && !pIsDangerous(L""));
+    /* AssocGetPerceivedType: built-in types, then PerceivedType in the registry */
+    {
+        PERCEIVED t; INT f; WCHAR *name;
+        name = (WCHAR *)1; CHECK(pPerceived(L".PNG", &t, &f, &name) == S_OK && t == PERCEIVED_TYPE_IMAGE && f == (PERCEIVEDFLAG_HARDCODED | PERCEIVEDFLAG_NATIVESUPPORT | PERCEIVEDFLAG_GDIPLUS) && name && WEQ(name, L"image"));
+        if (name != (WCHAR *)1) CoTaskMemFree(name);
+        name = (WCHAR *)1; CHECK(pPerceived(L".ttassoc", &t, &f, &name) == S_OK && t == PERCEIVED_TYPE_TEXT && f == (PERCEIVEDFLAG_SOFTCODED | PERCEIVEDFLAG_NATIVESUPPORT) && name && WEQ(name, L"text"));
+        if (name != (WCHAR *)1) CoTaskMemFree(name);
+        CHECK(pPerceived(L".txt", &t, &f, NULL) == S_OK && t == PERCEIVED_TYPE_TEXT && f == (PERCEIVEDFLAG_SOFTCODED | PERCEIVEDFLAG_NATIVESUPPORT));   /* seeded like Windows */
+        CHECK(pPerceived(L".mp4", &t, &f, NULL) == S_OK && t == PERCEIVED_TYPE_VIDEO && f == PERCEIVEDFLAG_SOFTCODED);
+        name = (WCHAR *)1; CHECK(pPerceived(L".lnk", &t, &f, &name) == E_FAIL && t == PERCEIVED_TYPE_UNSPECIFIED && f == PERCEIVEDFLAG_HARDCODED && name == NULL);
+        name = (WCHAR *)1; CHECK(pPerceived(L".nonexistent-tt", &t, &f, &name) == NOT_FOUND && t == PERCEIVED_TYPE_UNSPECIFIED && f == 0 && name == NULL);
+        CHECK(pPerceived(NULL, &t, &f, NULL) == E_INVALIDARG && pPerceived(L".png", NULL, &f, NULL) == E_INVALIDARG);
+    }
+    /* SHStrDup: a NULL string clears the output (bug: it was left as it was, which AssocGetPerceivedType's
+     * callers then freed) */
+    {
+        WCHAR *p = (WCHAR *)1;
+        CHECK(SHStrDupA(NULL, &p) == E_INVALIDARG && p == NULL);
+        p = (WCHAR *)1; CHECK(SHStrDupW(NULL, &p) == E_INVALIDARG && p == NULL);
+        CHECK(SHStrDupA("x", NULL) == E_INVALIDARG);
+    }
+    SHDeleteKeyA(HKEY_CLASSES_ROOT, ".ttassoc"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "Applications\\ttapp.exe");
+}
+
 static void test_streams_and_com(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
@@ -2059,6 +2192,7 @@ int main(void)
     test_url_canon();
     test_reg_streams();
     test_data_blocks();
+    test_assoc();
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();

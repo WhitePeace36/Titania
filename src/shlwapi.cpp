@@ -212,14 +212,15 @@ static WINAPI BOOL tt_IsOS(DWORD os)
 }
 static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
 {
-    if (!s || !out) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
+    if (!s) { *out = NULL; return E_INVALIDARG; }   /* the output is cleared (bug: left as it was) */
     size_t n = tt_wcslen(s);
     *out = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);   /* CoTaskMemFree */
     if (!*out) return E_OUTOFMEMORY;
     memcpy(*out, s, (n + 1) * 2);
     return S_OK;
 }
-static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!s || !out) return E_INVALIDARG; WCHAR *w = tt_u2w(s, -1); LONG r = tt_SHStrDupW(w, out); free(w); return r; }
+static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!out) return E_INVALIDARG; if (!s) { *out = NULL; return E_INVALIDARG; } WCHAR *w = tt_u2w(s, -1); LONG r = tt_SHStrDupW(w, out); free(w); return r; }
 struct QITAB_ { const GUID *piid; DWORD dwOffset; };
 static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID &iid, void **out)
 {
@@ -241,10 +242,6 @@ static WINAPI LONG tt_SHLoadIndirectString(const WCHAR *src, WCHAR *out, UINT ca
     return S_OK;
 }
 static WINAPI LONG tt_SHAutoComplete(HWND h, DWORD f) { (void)h; (void)f; return S_OK; }
-static WINAPI LONG tt_AssocQueryStringW(DWORD f, int str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *len)
-{ (void)f; (void)str; (void)assoc; (void)extra; (void)out; if (len) *len = 0; return (LONG)0x80070483; /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */ }
-static WINAPI LONG tt_AssocQueryStringA(DWORD f, int str, const char *assoc, const char *extra, char *out, DWORD *len)
-{ (void)f; (void)str; (void)assoc; (void)extra; (void)out; if (len) *len = 0; return (LONG)0x80070483; }
 
 /* ------------------------------------------------------------------ IStream on files and memory */
 
@@ -520,7 +517,7 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), TT_X(StrFormatByteSizeA),
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
-    TT_X(SHLoadIndirectString), TT_X(SHAutoComplete), TT_X(AssocQueryStringW), TT_X(AssocQueryStringA),
+    TT_X(SHLoadIndirectString), TT_X(SHAutoComplete),
     TT_X(SHCreateMemStream), TT_X(SHOpenRegStream2W), TT_X(SHOpenRegStream2A), TT_X(SHOpenRegStreamW), TT_X(SHOpenRegStreamA))
 /* shell32 #85 */
 TT_EXPORTS("shell32", shell32_regstream, { "OpenRegStream", (void *)tt_SHOpenRegStreamA })

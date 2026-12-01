@@ -924,6 +924,31 @@ void seed_defaults()
         }
     }
     walk(m, u"Software\\Classes", true);
+    /* HKCR\.ext PerceivedType as a fresh Windows has it (AssocGetPerceivedType's "softcoded" types; the
+     * hard-coded ones live in shlwapi). Only the type, no handlers: nothing gets an association. Once,
+     * keyed on .txt, so types the user removed stay removed. */
+    Key *txt = walk(m, u"Software\\Classes\\.txt", true);
+    if (!has(txt, u"PerceivedType")) {
+        static const struct { const char *type; const char *exts; } perceived[] = {
+            { "text", ".asm .asmx .aspx .c .cpp .css .cxx .def .diz .h .hpp .hxx .inc .ini .java .nvr .php3 .pl .plg .ps1xml .sed "
+                      ".shtml .sql .text .tsv .txt .x .xml .xsl" },
+            { "system", ".386 .chk .drv .local .manifest .ocx .sys .vxd" },
+            { "video", ".3g2 .3gp .3gp2 .3gpp .m2t .m2ts .m2v .m4v .mod .mov .mp4 .mp4v .mts .ts .tts .vob" },
+            { "audio", ".aac .adt .adts .m4a .m4b .m4p .wpl" },
+            { "compressed", ".cab .gz .tar .tgz .wmz .wsz .z" },
+            { "document", ".doc .docx .dot .mhtml .odt .pot .ppt .rtf .wri .xls .xlt" },
+            { "image", ".wdp" },
+        };
+        for (auto &p : perceived)
+            for (const char *e = p.exts; *e; ) {
+                const char *end = strchr(e, ' ');
+                if (!end) end = e + strlen(e);
+                std::string sub = "Software\\Classes\\" + std::string(e, (size_t)(end - e));
+                Key *k = walk(m, utf16(sub.c_str()).c_str(), true);
+                if (!has(k, u"PerceivedType")) set_sz(k, u"PerceivedType", p.type);
+                e = *end ? end + 1 : end;
+            }
+    }
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
     walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */
     /* present on every Windows; Chromium's DNS config watcher refuses to start without them */
