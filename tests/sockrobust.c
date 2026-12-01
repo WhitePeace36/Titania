@@ -464,6 +464,34 @@ static void connect_checks(void)
     closesocket(acc); closesocket(c); closesocket(l);
 }
 
+/* ------------------------------------------------------------------ WSAIoctl completion, cleared errors */
+
+static int apc_calls; static DWORD apc_err, apc_bytes; static WSAOVERLAPPED *apc_ov;
+static void CALLBACK ioctl_apc(DWORD err, DWORD bytes, WSAOVERLAPPED *ov, DWORD flags) { apc_calls++; apc_err = err; apc_bytes = bytes; apc_ov = ov; }
+static void ioctl_completion(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    u_long one = 1; DWORD size; int v = 1, len = sizeof v;
+    WSAOVERLAPPED ov = { 0 };
+    EXPECT_ERR(WSAIoctl(s, FIONBIO, &one, sizeof one, NULL, 0, NULL, &ov, NULL), WSAEFAULT);   /* the count is needed with an OVERLAPPED too */
+    EXPECT_ERR(WSAIoctl(s, FIONBIO, &one, sizeof one, NULL, 0, NULL, &ov, ioctl_apc), WSAEFAULT);
+    /* bug: the completion routine of an ioctl that finished at once was never called */
+    size = 0xdeadbeef; apc_calls = 0;
+    CHECK(!WSAIoctl(s, FIONBIO, &one, sizeof one, NULL, 0, &size, &ov, ioctl_apc) && size == 0);
+    CHECK(apc_calls == 0);   /* an APC: only in an alertable wait */
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(apc_calls == 1 && apc_err == 0 && apc_bytes == 0 && apc_ov == &ov);
+    CHECK(SleepEx(0, TRUE) == 0 && apc_calls == 1);
+    /* successful calls clear the error */
+    WSASetLastError(0xdeadbeef);
+    CHECK(!WSAIoctl(s, FIONBIO, &one, sizeof one, NULL, 0, &size, NULL, NULL) && WSAGetLastError() == 0);
+    WSASetLastError(0xdeadbeef);
+    CHECK(!getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *)&v, &len) && WSAGetLastError() == 0);
+    WSASetLastError(0xdeadbeef);
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *)&v, sizeof v) && WSAGetLastError() == 0);
+    closesocket(s);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -478,6 +506,7 @@ int main(void)
     overlapped_result();
     buffer_arrays();
     connect_checks();
+    ioctl_completion();
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

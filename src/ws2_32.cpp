@@ -1580,7 +1580,7 @@ static void protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto
 /* ------------------------------------------------------------------ setsockopt / getsockopt */
 
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
-static WINAPI int tt_setsockopt(SOCKET h, int level, int opt, const char *val, int len)
+static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int s = r.fd;
@@ -1674,7 +1674,7 @@ static WINAPI int tt_setsockopt(SOCKET h, int level, int opt, const char *val, i
 }
 
 typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS;
-static WINAPI int tt_getsockopt(SOCKET h, int level, int opt, char *val, int *len)
+static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int hl, ho, kind;
@@ -1765,6 +1765,11 @@ static WINAPI int tt_getsockopt(SOCKET h, int level, int opt, char *val, int *le
     return SOCKET_ERROR;
 }
 
+/* a successful call clears the error, as on Windows (Wine's test_so_debug and others check it) */
+static WINAPI int tt_setsockopt(SOCKET h, int level, int opt, const char *val, int len)
+{ int r = setsockopt_impl(h, level, opt, val, len); if (!r) set_wsa(0); return r; }
+static WINAPI int tt_getsockopt(SOCKET h, int level, int opt, char *val, int *len)
+{ int r = getsockopt_impl(h, level, opt, val, len); if (!r) set_wsa(0); return r; }
 #define FIONBIO_W 0x8004667E
 #define FIONREAD_W 0x4004667F
 #define SIOCATMARK_W 0x40047307
@@ -2277,12 +2282,21 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     /* the kernel probes what the code says it reads (IOC_IN) and writes (IOC_OUT); a synchronous call
        needs the byte count (bug: these crashed or succeeded) */
-    if ((!ret && !ov) || (ret && !user_writable(ret, sizeof *ret)) || (ov && !user_writable(ov, sizeof *ov))) return fault();
+    if (!ret || !user_writable(ret, sizeof *ret) || (ov && !user_writable(ov, sizeof *ov))) return fault();   /* the count is needed with an OVERLAPPED, too */
     if ((code & 0x80000000) && in && !user_readable(in, inl)) return fault();
     if ((code & 0x40000000) && out && !user_writable(out, outl)) return fault();
-    DWORD dummy; if (!ret) ret = &dummy;
     *ret = 0;
-    auto done = [&](DWORD n) { *ret = n; if (ov) tt_overlapped_complete(r.o.get(), ov, 0, n, true); return 0; };
+    /* finished at once: the error cleared as on Windows; with an OVERLAPPED the completion still goes out,
+       to the completion routine as an APC when there is one (bug: it was never called) */
+    auto done = [&](DWORD n) {
+        *ret = n; set_wsa(0);
+        if (ov && cb) {
+            ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
+            apc_args *a = (apc_args *)malloc(sizeof *a);
+            if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+        } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, n, true);
+        return 0;
+    };
     switch (code) {
     case FIONBIO_W: case FIONREAD_W: case SIOCATMARK_W: {
         if (code == FIONBIO_W && (!in || inl < 4)) return fault();
