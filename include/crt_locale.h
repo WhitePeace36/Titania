@@ -21,7 +21,8 @@ enum { CRT_LC_ALL, CRT_LC_COLLATE, CRT_LC_CTYPE, CRT_LC_MONETARY, CRT_LC_NUMERIC
 
 crt_locinfo *crt_locinfo_of(void *locale);                     /* a _locale_t, NULL = the current locale */
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat);    /* NULL: the "C" locale */
-const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's decimal point (UTF-8) */
+const char *crt_decimal_point(void *locale);
+unsigned crt_ctype_cp(void *locale);                            /* LC_CTYPE's code page (65001: UTF-8, the default) */                    /* LC_NUMERIC's decimal point (UTF-8) */
 const crt_lc_time_data *crt_time_data(void *locale);            /* LC_TIME's names and pictures */
 
 /* strtod in the locale (its decimal point instead of '.') */

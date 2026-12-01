@@ -2042,11 +2042,11 @@ static void test_mbr_stricmp(void)
         CHECK(mbrlen("\x82\xa0", 2, &st) == 2 && st == 0);
         CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st != 0);
         CHECK(mbrlen("\xa0", 1, &st) == 1 && st == 0);
-        /* mbrtowc agrees with mbrlen (bug: it decoded UTF-8): the same state, U+FFFD for a double-byte
-         * character (no DBCS tables), half-width katakana mapped */
-        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa0", 1, &st) == 1 && w == 0xfffd && st == 0);
+        /* mbrtowc agrees with mbrlen (bug: it decoded UTF-8): the same state, the code page's character
+         * (bug: U+FFFD for every double-byte character), half-width katakana mapped */
+        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa0", 1, &st) == 1 && w == 0x3042 && st == 0);
         CHECK(mbrtowc(&w, "\x82", 1, &st) == (size_t)-2 && mbrlen("\xa0", 1, &st) == 1 && st == 0);
-        CHECK(mbrtowc(&w, "\x82\xa0", 2, &st) == 2 && w == 0xfffd && mbrtowc(&w, "\xb1", 1, &st) == 1 && w == 0xff71);
+        CHECK(mbrtowc(&w, "\x82\xa0", 2, &st) == 2 && w == 0x3042 && mbrtowc(&w, "\xb1", 1, &st) == 1 && w == 0xff71);
         CHECK(mbrtowc(&w, "A", 1, &st) == 1 && w == 'A');
         st = 0x80000041; *perr = 0; CHECK(mbrlen("\xa0", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* 'A' is no lead byte */
         CHECK(mbrlen("a\x82", 2, &st) == 1 && mbrlen("\xa5", 1, &st) == 1);        /* half-width katakana: single byte */

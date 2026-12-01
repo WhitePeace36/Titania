@@ -337,6 +337,7 @@ static CDECL int tt__configthreadlocale(int mode)
     return old;
 }
 static CDECL void *tt_localeconv(void) { return current()->lconv; }
+unsigned crt_ctype_cp(void *locale) { return crt_locinfo_of(locale)->lc_codepage; }
 static CDECL unsigned tt____lc_codepage_func(void) { return current()->lc_codepage; }
 static CDECL unsigned tt___lc_codepage_func_dummy(void) { return current()->lc_codepage; }
 static CDECL int tt____mb_cur_max_func(void) { return current()->mb_cur_max; }

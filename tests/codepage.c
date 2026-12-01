@@ -546,6 +546,22 @@ static int test_ansi(UINT cp, const char *arg)
         } else printf("note: no keyboard focus, WM_CHAR not checked\n");
         DestroyWindow(hw);
     }
+    /* the C runtime: the multibyte code page starts as the ANSI one; a ".932" locale converts with it */
+    CHECK(_getmbcp() == (int)cp);
+    if (cp == 932) {
+        CHECK(_ismbblead(0x82) && !_ismbblead(0x41) && !_ismbblead(0xa0) && _ismbbtrail(0x5c));
+        CHECK(setlocale(LC_ALL, ".932") != NULL && MB_CUR_MAX == 2);
+        mbstate_t st; memset(&st, 0, sizeof st);
+        wchar_t wc = 0;
+        CHECK(mbrtowc(&wc, "\x82\xa0", 2, &st) == 2 && wc == 0x3042);
+        CHECK(mbrtowc(&wc, "\x82", 1, &st) == (size_t)-2);                     /* a lead byte: more to come */
+        CHECK(mbrtowc(&wc, "\xa2", 1, &st) == 1 && wc == 0x3044);              /* its trail byte completes it */
+        CHECK(mbrlen("\x83\x5c", 2, NULL) == 2 && mbrlen("a", 1, NULL) == 1 && mbrlen("", 1, NULL) == 0);
+        errno = 0;
+        CHECK(mbrtowc(&wc, "\x81\x20", 2, &st) == (size_t)-1 && errno == EILSEQ);   /* an undefined sequence */
+        CHECK(mbtowc(&wc, "\x82\xa0", 2) == 2 && wc == 0x3042 && mbtowc(&wc, "\x82", 1) == -1 && mblen("\xb1", 1) == 1);
+        CHECK(setlocale(LC_ALL, "C") != NULL);
+    } else CHECK(!_ismbblead(0xe4));
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CODEPAGE ANSI OK\n");
     return 0;
