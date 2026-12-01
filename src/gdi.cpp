@@ -63,6 +63,8 @@ static void destroy(gdi_obj *o)
     delete o;
 }
 
+/* a new identity for a bitmap's colour table (0: a temporary view, never cached) */
+static uint32_t gdi_new_pal_id() { static uint32_t next; gdi_guard g; if (!++next) ++next; return next; }
 uint32_t gdi_pixel(COLORREF c)
 {
     if ((c >> 24) == 0x01) c = 0;   /* PALETTEINDEX: no palette devices */
@@ -306,6 +308,7 @@ static gdi_bitmap *new_bitmap(int w, int h, int bpp)
     b->mem = (uint8_t *)calloc(1, n);
     b->owned = true; b->top = b->mem; b->pitch = b->stride;
     if (bpp == 1) { b->pal[0] = 0; b->pal[1] = 0xFFFFFF; b->ncolors = 2; }
+    b->pal_id = gdi_new_pal_id();
     return b;
 }
 static bool row_bits(int bpp) { return bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32; }
@@ -352,22 +355,34 @@ static uint32_t bitmap_repr(const gdi_bitmap *b, uint32_t px)
     return px;
 }
 /* a rectangle of a bitmap as 32 bpp pixels (and back); one loop per depth */
+/* 16 bpp pixels (5-5-5 or 5-6-5) to 32 bpp: a table, built on first use */
+static const uint32_t *lut16(bool r565)
+{
+    static uint32_t *tables[2];
+    uint32_t *t = __atomic_load_n(&tables[r565], __ATOMIC_ACQUIRE);
+    if (t) return t;
+    gdi_guard g;
+    if ((t = tables[r565])) return t;
+    t = (uint32_t *)malloc(65536 * sizeof *t);
+    for (uint32_t v = 0; v < 65536; v++) {
+        uint32_t rr, gg, bl = v & 31;
+        if (r565) { rr = (v >> 11) & 31; gg = (v >> 5) & 63; t[v] = (rr << 3 | rr >> 2) << 16 | (gg << 2 | gg >> 4) << 8 | (bl << 3 | bl >> 2); }
+        else { rr = (v >> 10) & 31; gg = (v >> 5) & 31; t[v] = (rr << 3 | rr >> 2) << 16 | (gg << 3 | gg >> 2) << 8 | (bl << 3 | bl >> 2); }
+    }
+    __atomic_store_n(&tables[r565], t, __ATOMIC_RELEASE);
+    return t;
+}
 static void bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch)
 {
     if (w <= 0 || h <= 0) return;
-    bool r565 = b->bitfields && b->masks[1] == 0x07E0;
+    const uint32_t *lut = b->bpp == 16 ? lut16(b->bitfields && b->masks[1] == 0x07E0) : nullptr;
     for (int r = 0; r < h; r++) {
         const uint8_t *row = b->top + (long)(y + r) * b->pitch;
         uint32_t *o = out + (long)r * opitch;
         switch (b->bpp) {
         case 32: memcpy(o, (const uint32_t *)row + x, (size_t)w * 4); break;
         case 24: { const uint8_t *s = row + (long)x * 3; for (int c = 0; c < w; c++, s += 3) o[c] = s[0] | s[1] << 8 | (uint32_t)s[2] << 16; break; }
-        case 16: {
-            const uint16_t *s = (const uint16_t *)row + x;
-            if (r565) for (int c = 0; c < w; c++) { uint32_t v = s[c], rr = (v >> 11) & 31, g = (v >> 5) & 63, bl = v & 31; o[c] = (rr << 3 | rr >> 2) << 16 | (g << 2 | g >> 4) << 8 | (bl << 3 | bl >> 2); }
-            else for (int c = 0; c < w; c++) { uint32_t v = s[c], rr = (v >> 10) & 31, g = (v >> 5) & 31, bl = v & 31; o[c] = (rr << 3 | rr >> 2) << 16 | (g << 3 | g >> 2) << 8 | (bl << 3 | bl >> 2); }
-            break;
-        }
+        case 16: { const uint16_t *s = (const uint16_t *)row + x; for (int c = 0; c < w; c++) o[c] = lut[s[c]]; break; }
         case 8: { const uint8_t *s = row + x; for (int c = 0; c < w; c++) o[c] = b->pal[s[c]]; break; }
         case 4: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 2] >> (xx & 1 ? 0 : 4)) & 15]; } break;
         case 1: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 8] >> (7 - (xx & 7))) & 1]; } break;
@@ -592,6 +607,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     else { b->top = mem + (long)b->stride * (b->h - 1); b->pitch = -b->stride; }
     memcpy(b->pal, d.pal, sizeof b->pal); b->ncolors = d.ncolors;
     memcpy(b->masks, d.masks, sizeof b->masks); b->bitfields = d.bitfields;
+    b->pal_id = gdi_new_pal_id();
     if (bits) *bits = mem;
     return gdi_add(b);
 }
@@ -1311,7 +1327,7 @@ static WINAPI int tt_GetDeviceCaps(HDC h, int idx) { gdi_guard g; gdi_dc *dc = g
 /* the 32 bpp shadow of a bitmap of another depth; only 'shadow_valid' holds its pixels */
 static thread_local std::vector<uint32_t> shadow;
 static thread_local RECT shadow_valid;
-bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need)
+bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need, bool overwrite)
 {
     if (!dc || dc->kind == 3 || dc->kind == 4) return false;
     gdi_bitmap *b = dc->surface;
@@ -1323,7 +1339,7 @@ bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need)
     if (r.right < r.left) r.right = r.left;
     if (r.bottom < r.top) r.bottom = r.top;
     shadow_valid = r;
-    if (r.right > r.left) bitmap_to32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.data() + (long)r.top * b->w + r.left, b->w);
+    if (r.right > r.left && !overwrite) bitmap_to32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.data() + (long)r.top * b->w + r.left, b->w);
     v->px = shadow.data(); v->pitch = b->w; v->w = b->w; v->h = b->h;
     return true;
 }
@@ -2198,19 +2214,21 @@ static WINAPI DWORD tt_GdiGetBatchLimit(void) { return 1; }
 
 static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p)
 {
-    gdi_view v;
-    if (!gdi_begin(dc, &v)) return TRUE;
+    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return TRUE;
     pixman_region32_t clip, r;
     gdi_clip_region(dc, &clip);
     pixman_region32_init(&r); pixman_region32_copy(&r, (pixman_region32_t *)dev_rgn);
     pixman_region32_translate(&r, dc->origin.x, dc->origin.y);
     pixman_region32_intersect(&clip, &clip, &r);
+    pixman_region32_fini(&r);
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
-    for (int i = 0; i < n; i++) gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, b[i].y2);
     pixman_box32_t *e = pixman_region32_extents(&clip);
     RECT ch = { e->x1, e->y1, e->x2, e->y2 };
-    pixman_region32_fini(&clip); pixman_region32_fini(&r);
-    gdi_end(dc, n ? &ch : nullptr);
+    gdi_view v;
+    if (!n || !gdi_begin(dc, &v, &ch)) { pixman_region32_fini(&clip); return TRUE; }
+    for (int i = 0; i < n; i++) gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, b[i].y2);
+    pixman_region32_fini(&clip);
+    gdi_end(dc, &ch);
     return TRUE;
 }
 static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p)
@@ -2471,9 +2489,13 @@ static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, do
     int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
     /* paletted 1:1 copies between paletted bitmaps map indexes, without going through 32 bpp */
     if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && !src->mono_ddb && !dst_mono && db->bpp == 8 && src->b->bpp <= 8) {
-        uint8_t map[256];
+        uint8_t tmp[256], *map = tmp;
         int nsrc = 1 << src->b->bpp;
-        for (int i = 0; i < nsrc; i++) map[i] = (uint8_t)gdi_pal_index(db, src->b->pal[i] & 0xFFFFFF);
+        if (src->b->pal_id && db->pal_id && db->map_src == src->b->pal_id && db->map_dst == db->pal_id) map = db->idx_map;   /* the same pair as last time */
+        else {
+            for (int i = 0; i < nsrc; i++) map[i] = (uint8_t)gdi_pal_index(db, src->b->pal[i] & 0xFFFFFF);
+            if (src->b->pal_id && db->pal_id) { memcpy(db->idx_map, tmp, (size_t)nsrc); db->map_src = src->b->pal_id; db->map_dst = db->pal_id; map = db->idx_map; }
+        }
         const gdi_bitmap *sb = src->b;
         for (int i = 0; i < n; i++) {
             int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
@@ -2490,12 +2512,33 @@ static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, do
         gdi_touched(dc, &area);
         return TRUE;
     }
+    /* a rop that does not read the destination over one clip box: no need to convert it first */
+    bool reads_dst = ((r3 >> 1) ^ r3) & 0x55;
+    bool whole = n == 1 && bx[0].x1 <= area.left && bx[0].y1 <= area.top && bx[0].x2 >= area.right && bx[0].y2 >= area.bottom;
     gdi_view v;
-    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
-    /* stretched, flipped or overlapping sources: the visible part of the source first */
+    if (!gdi_begin(dc, &v, &area, !reads_dst && whole)) { pixman_region32_fini(&clip); return TRUE; }
+    /* stretched (nearest) sources: gathered per row through a column table; HALFTONE, flipped 1:1 and
+     * overlapping sources: the visible part of the source first */
     std::vector<uint32_t> s; int sax0 = 0, say0 = 0, saw = 0;
     bool direct = src && !scaled && !flip_x && !flip_y && !same;
-    if (src && !direct) {
+    bool filtered = src && mode == 4 && scaled && !src->mono_ddb;
+    bool gather = src && scaled && !filtered && !same;
+    std::vector<int> cols; int gx0 = 0, gx1 = -1;
+    std::vector<uint32_t> srow;
+    if (gather) {
+        int aw2 = area.right - area.left;
+        cols.resize((size_t)aw2);
+        gx0 = src->b->w;
+        for (int k = 0; k < aw2; k++) {
+            int rel = area.left + k - ox; if (flip_x) rel = dw - 1 - rel;
+            int c = (int)floor(ax + (rel + 0.5) * aw / dw);
+            if (c < 0 || c >= src->b->w) c = -1; else { gx0 = std::min(gx0, c); gx1 = std::max(gx1, c); }
+            cols[k] = c;
+        }
+        if (gx1 >= gx0 && src->b->bpp != 32) srow.resize((size_t)(gx1 - gx0 + 1));
+    }
+    int last_sy = INT_MIN; const uint32_t *srcrow = nullptr;
+    if (src && !direct && !gather) {
         int rx0 = area.left - ox, ry0 = area.top - oy, rx1 = area.right - ox, ry1 = area.bottom - oy;
         if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
         if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
@@ -2520,6 +2563,22 @@ static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, do
                     bitmap_to32(src->b, sx2, sy2, cnt, 1, blit_row.data(), 0);
                     S = blit_row.data();
                 }
+            } else if (gather) {
+                int ry = yy - oy; if (flip_y) ry = dh - 1 - ry;
+                int sy2 = (int)floor(ay + (ry + 0.5) * ah / dh);
+                uint32_t *t = blit_row.data();
+                if (sy2 < 0 || sy2 >= src->b->h || gx1 < gx0) memset(t, 0, (size_t)cnt * 4);
+                else {
+                    if (sy2 != last_sy) {
+                        last_sy = sy2;
+                        if (src->b->bpp == 32) srcrow = (const uint32_t *)(src->b->top + (long)sy2 * src->b->pitch) + gx0;
+                        else { bitmap_to32(src->b, gx0, sy2, gx1 - gx0 + 1, 1, srow.data(), 0); srcrow = srow.data(); }
+                    }
+                    const int *cc = cols.data() + (x0 - area.left);
+                    if (src->mono_ddb) for (int k = 0; k < cnt; k++) t[k] = cc[k] < 0 ? 0 : (srcrow[cc[k] - gx0] & 0xFFFFFF) ? src->bk : src->text;
+                    else for (int k = 0; k < cnt; k++) t[k] = cc[k] < 0 ? 0 : srcrow[cc[k] - gx0];
+                }
+                S = t;
             } else if (src) {
                 int ry = yy - oy; if (flip_y) ry = dh - 1 - ry;
                 const uint32_t *sr = s.data() + (size_t)(ry - say0) * saw;
@@ -2540,6 +2599,18 @@ static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, do
             if (!has_pat && !src) {   /* BLACKNESS, WHITENESS, DSTINVERT, ... */
                 for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, row[k]);
                 continue;
+            }
+            if (!has_pat && S) {   /* the common source rops, one loop each */
+                const uint32_t m = 0xFFFFFF;
+                switch (r3) {
+                case 0x88: for (int k = 0; k < cnt; k++) row[k] = S[k] & row[k] & m; continue;      /* SRCAND */
+                case 0xEE: for (int k = 0; k < cnt; k++) row[k] = (S[k] | row[k]) & m; continue;    /* SRCPAINT */
+                case 0x66: for (int k = 0; k < cnt; k++) row[k] = (S[k] ^ row[k]) & m; continue;    /* SRCINVERT */
+                case 0x33: for (int k = 0; k < cnt; k++) row[k] = ~S[k] & m; continue;              /* NOTSRCCOPY */
+                case 0x44: for (int k = 0; k < cnt; k++) row[k] = S[k] & ~row[k] & m; continue;     /* SRCERASE */
+                case 0x11: for (int k = 0; k < cnt; k++) row[k] = ~(S[k] | row[k]) & m; continue;   /* NOTSRCERASE */
+                case 0xBB: for (int k = 0; k < cnt; k++) row[k] = (~S[k] | row[k]) & m; continue;   /* MERGEPAINT */
+                }
             }
             if (has_pat && pat.solid) {
                 uint32_t P = pat.color;
@@ -2624,35 +2695,41 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     gdi_bitmap *m = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
     if (!dc || !m || m->bpp != 1) return FALSE;
-    /* foreground rop where the mask is 1, background rop (high byte) where it is 0: two passes through a memory copy */
+    /* foreground rop where the mask is 1, background rop (high byte) where it is 0: two passes through a memory copy
+     * of the visible destination area */
     DWORD fg = rop & 0xFFFFFF, bg = ((rop >> 8) & 0xFF0000) | (rop & 0xFFFF);
+    RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
+    long long ox = (long long)d.left + dc->origin.x, oy = (long long)d.top + dc->origin.y;
+    long long dwl = (long long)d.right - d.left, dhl = (long long)d.bottom - d.top;
+    if (dwl <= 0 || dhl <= 0 || ox < INT_MIN / 2 || oy < INT_MIN / 2 || ox > INT_MAX / 2 || oy > INT_MAX / 2) return TRUE;
+    pixman_region32_t clip; RECT area;
+    if (!blit_area(dc, (int)ox, (int)oy, (int)std::min<long long>(dwl, INT_MAX / 2), (int)std::min<long long>(dhl, INT_MAX / 2), &clip, &area)) return TRUE;
+    pixman_region32_fini(&clip);
+    int aw = area.right - area.left, ah = area.bottom - area.top;
+    std::vector<uint32_t> before((size_t)aw * ah), bgres((size_t)aw * ah);
     gdi_view v;
-    if (!gdi_begin(dc, &v)) return TRUE;
-    RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
-    int dw = d.right - d.left, dh = d.bottom - d.top;
-    std::vector<uint32_t> before((size_t)dw * dh);
-    for (int yy = 0; yy < dh; yy++) for (int xx = 0; xx < dw; xx++) {
-        int px = d.left + dc->origin.x + xx, py = d.top + dc->origin.y + yy;
-        before[(size_t)yy * dw + xx] = px >= 0 && py >= 0 && px < v.w && py < v.h ? v.px[(long)py * v.pitch + px] : 0;
-    }
-    gdi_end(dc, nullptr);
+    if (!gdi_begin(dc, &v, &area)) return TRUE;
+    for (int yy = 0; yy < ah; yy++) memcpy(&before[(size_t)yy * aw], v.px + (long)(area.top + yy) * v.pitch + area.left, (size_t)aw * 4);
     tt_BitBlt(hd, x, y, w, h, hs, sx, sy, bg);
-    std::vector<uint32_t> bgres((size_t)dw * dh);
-    gdi_begin(dc, &v);
-    for (int yy = 0; yy < dh; yy++) for (int xx = 0; xx < dw; xx++) {
-        int px = d.left + dc->origin.x + xx, py = d.top + dc->origin.y + yy;
-        if (px >= 0 && py >= 0 && px < v.w && py < v.h) { bgres[(size_t)yy * dw + xx] = v.px[(long)py * v.pitch + px]; v.px[(long)py * v.pitch + px] = before[(size_t)yy * dw + xx]; }
+    gdi_begin(dc, &v, &area);
+    for (int yy = 0; yy < ah; yy++) {
+        uint32_t *row = v.px + (long)(area.top + yy) * v.pitch + area.left;
+        memcpy(&bgres[(size_t)yy * aw], row, (size_t)aw * 4);
+        memcpy(row, &before[(size_t)yy * aw], (size_t)aw * 4);
     }
-    gdi_end(dc, nullptr);
+    gdi_end(dc, &area);
     tt_BitBlt(hd, x, y, w, h, hs, sx, sy, fg);
-    gdi_begin(dc, &v);
-    for (int yy = 0; yy < dh && my + yy < m->h; yy++) for (int xx = 0; xx < dw && mx + xx < m->w; xx++) {   /* the mask from (mx, my) */
-        int px = d.left + dc->origin.x + xx, py = d.top + dc->origin.y + yy;
-        bool bit = (m->top[(long)(my + yy) * m->pitch + (mx + xx) / 8] >> (7 - (mx + xx) % 8)) & 1;
-        if (!bit && px >= 0 && py >= 0 && px < v.w && py < v.h) v.px[(long)py * v.pitch + px] = bgres[(size_t)yy * dw + xx];
+    gdi_begin(dc, &v, &area);
+    for (int yy = 0; yy < ah; yy++) {   /* the mask from (mx, my) at the destination rectangle's origin */
+        long long my2 = my + (area.top + yy - oy);
+        uint32_t *row = v.px + (long)(area.top + yy) * v.pitch + area.left;
+        for (int xx = 0; xx < aw; xx++) {
+            long long mx2 = mx + (area.left + xx - ox);
+            if (my2 >= m->h || mx2 >= m->w) continue;   /* past the mask: the foreground result */
+            if (!((m->top[(long)my2 * m->pitch + mx2 / 8] >> (7 - mx2 % 8)) & 1)) row[xx] = bgres[(size_t)yy * aw + xx];
+        }
     }
-    RECT ch = { d.left + dc->origin.x, d.top + dc->origin.y, d.right + dc->origin.x, d.bottom + dc->origin.y };
-    gdi_end(dc, &ch);
+    gdi_end(dc, &area);
     (void)sdc;
     return TRUE;
 }
@@ -2953,7 +3030,7 @@ static WINAPI UINT tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t 
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8 || !in) return 0;
     UINT c = 0, max = 1u << dc->surface->bpp;
-    dc->surface->inv_key.clear(); dc->surface->inv_idx.clear();
+    dc->surface->inv_key.clear(); dc->surface->inv_idx.clear(); dc->surface->pal_id = gdi_new_pal_id();
     for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = in[c * 4] | (uint32_t)in[c * 4 + 1] << 8 | (uint32_t)in[c * 4 + 2] << 16;
     if ((int)(start + c) > dc->surface->ncolors) dc->surface->ncolors = (int)(start + c);
     return c;

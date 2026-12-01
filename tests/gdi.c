@@ -432,6 +432,28 @@ static void test_blits(void)
     CHECK(BitBlt(d, 0, 0, 8, 1, c16, 0, 0, SRCCOPY) && PX(dp, 16, 0, 0) == 0x10FF08 && PX(dp, 16, 0, 1) == 0x10FF08);
     CHECK(SetPixel(b8, 1, 1, RGB(250, 0, 0)) == RGB(255, 0, 0) && bb[9] == 2);   /* SetPixel returns the colour set */
     CHECK(GetNearestColor(b8, RGB(0, 200, 30)) == RGB(0, 255, 0) && GetNearestColor(d, RGB(1, 2, 3)) == RGB(1, 2, 3));
+    /* fills and stretches into an 8 bpp bitmap keep the pixels around them (only the area drawn on is converted) */
+    memset(bb, 3, 16);
+    RECT fr = { 2, 0, 4, 1 };
+    CHECK(FillRect(b8, &fr, (HBRUSH)GetStockObject(WHITE_BRUSH)) && bb[1] == 3 && bb[4] == 3 && bb[9] == 3);
+    CHECK(StretchBlt(b8, 0, 1, 8, 1, a8, 0, 0, 4, 1, SRCCOPY) && bb[8] == 3 && bb[9] == 3 && bb[10] == 2 && bb[14] == 0 && bb[0] == 3);
+    /* stretches: mirrored, from a mono DDB (text/background colours), with rops */
+    HDC mdc = CreateCompatibleDC(NULL); HBITMAP mb = CreateBitmap(2, 1, 1, 1, NULL); SelectObject(mdc, mb);
+    SetPixel(mdc, 0, 0, RGB(255, 255, 255));
+    SetTextColor(d, RGB(9, 9, 9)); SetBkColor(d, RGB(7, 7, 7));
+    clear(dp, 256, 0);
+    CHECK(StretchBlt(d, 0, 0, 8, 2, mdc, 0, 0, 2, 1, SRCCOPY) && PX(dp, 16, 0, 0) == 0x070707 && PX(dp, 16, 3, 1) == 0x070707 && PX(dp, 16, 4, 0) == 0x090909 && PX(dp, 16, 8, 0) == 0);
+    CHECK(StretchBlt(d, 8, 0, -8, 1, mdc, 0, 0, 2, 1, SRCCOPY) && PX(dp, 16, 7, 0) == 0x070707 && PX(dp, 16, 0, 0) == 0x090909);
+    clear(dp, 256, 0x0000FF);
+    CHECK(StretchBlt(d, 0, 0, 8, 1, mdc, 0, 0, 2, 1, SRCPAINT) && PX(dp, 16, 0, 0) == 0x0707FF && PX(dp, 16, 7, 0) == 0x0909FF);
+    DeleteDC(mdc); DeleteObject(mb);
+    /* MaskBlt: foreground rop where the mask is 1; a huge rectangle allocated width x height pixels */
+    HDC mk = CreateCompatibleDC(NULL); HBITMAP mask = CreateBitmap(16, 1, 1, 1, NULL); SelectObject(mk, mask);
+    PatBlt(mk, 0, 0, 8, 1, WHITENESS); PatBlt(mk, 8, 0, 8, 1, BLACKNESS);
+    clear(dp, 256, 0x111111); clear(sp, 64, 0x00FF00);
+    CHECK(MaskBlt(d, 0, 0, 16, 1, s, 0, 0, mask, 0, 0, MAKEROP4(SRCCOPY, BLACKNESS)) && PX(dp, 16, 0, 0) == 0x00FF00 && PX(dp, 16, 7, 0) == 0x00FF00 && PX(dp, 16, 8, 0) == 0 && PX(dp, 16, 0, 1) == 0x111111);
+    CHECK(MaskBlt(d, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF, s, 0, 0, mask, 0, 0, MAKEROP4(SRCCOPY, WHITENESS)) && PX(dp, 16, 9, 0) == 0xFFFFFF && PX(dp, 16, 3, 0) == 0x00FF00);
+    DeleteDC(mk); DeleteObject(mask);
     DeleteDC(a8); DeleteDC(b8); DeleteDC(c16); DeleteObject(a8b); DeleteObject(b8b); DeleteObject(c16b);
     DeleteDC(d); DeleteDC(s); DeleteObject(db); DeleteObject(sb);
 }
