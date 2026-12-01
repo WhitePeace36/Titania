@@ -774,13 +774,24 @@ static uint32_t hint_counter(dev_t dev, ino_t ino)
     x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 32;
     return 1 + (uint32_t)(x % 1023);
 }
-static bool hint_byte(int cmd, short type, uint32_t b)
+/* the lock on n bytes of the hint file from b on, without waiting; false: another process holds one there */
+static bool hint_byte(short type, uint32_t b, uint32_t n = 1)
 {
     struct flock fl = {};
-    fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = b; fl.l_len = 1;
+    fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = b; fl.l_len = n;
     int r;
-    do r = fcntl(hint_fd, cmd, &fl); while (r < 0 && errno == EINTR);
-    return !r && (cmd != F_OFD_GETLK || fl.l_type != F_UNLCK);   /* GETLK: another process holds the byte */
+    do r = fcntl(hint_fd, F_OFD_SETLK, &fl); while (r < 0 && errno == EINTR);
+    return !r;
+}
+/* a locker's shared lock on its counter's byte. A sweep holds the byte exclusively for a few system calls while
+ * it clears the counter (hint_sweep): that is waited out, 50 ms at most (a sweeper stopped right there), so the
+ * count that follows is never the one a sweep is about to clear. */
+static void hint_byte_shared(uint32_t b)
+{
+    for (int i = 0; i < 500 && !hint_byte(F_RDLCK, b); i++) {
+        if (errno != EAGAIN && errno != EACCES) return;   /* no locks on this file system */
+        usleep(100);
+    }
 }
 /* a session page in /dev/shm (also user32's input word): ours only (no link, our uid, no group or other bits) and
  * at least one page long, else NULL: another user's file could otherwise be zeroed (no cross-process
@@ -826,7 +837,7 @@ static void hint_set(tt_flocks *l, bool on)
     if (on) {
         uint32_t was = __atomic_fetch_add(&hint_local[b], 1, __ATOMIC_SEQ_CST);
         if (!hint_page) return;
-        if (!was) hint_byte(F_OFD_SETLK, F_RDLCK, b);       /* first: a sweep must see the count is alive */
+        if (!was) hint_byte_shared(b);                      /* first: a sweep must see the count is alive */
         __atomic_add_fetch(&hint_page[0], 1, __ATOMIC_SEQ_CST);
         __atomic_add_fetch(&hint_page[b], 1, __ATOMIC_SEQ_CST);
     } else {
@@ -834,13 +845,16 @@ static void hint_set(tt_flocks *l, bool on)
         if (!hint_page) return;
         __atomic_sub_fetch(&hint_page[b], 1, __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&hint_page[0], 1, __ATOMIC_SEQ_CST);
-        if (!left) hint_byte(F_OFD_SETLK, F_UNLCK, b);
+        if (!left) hint_byte(F_UNLCK, b);
     }
 }
-/* flocks_m held: clear the counts of processes that died holding locks. A counter is read before its byte is
- * tested and cleared by compare-and-swap, so a count a live process adds meanwhile (byte first) survives. Then the
- * total: when every counter is 0 and nobody holds a counter's byte, a total still above 0 (a process killed between
- * its two steps) goes back to 0, by compare-and-swap (a process that raised it meanwhile holds a byte). */
+/* flocks_m held: clear the counts of processes that died holding locks. The sweep takes a counter's byte
+ * exclusively (no live process has a count there then, and none can add one until the byte is free again: a
+ * locker takes the byte before it counts), clears the counter and lets go. Then the total: with every counter's
+ * byte held exclusively and every counter 0, a total still above 0 (a process killed between its two steps) goes
+ * back to 0. (Bug: the sweep only asked whether the byte was held and cleared afterwards by compare-and-swap: a
+ * process that unlocked and another that locked the same file in between restored the value read, and the swap
+ * erased the live count: transfers on that file were not checked against its lock.) */
 static void hint_sweep(void)
 {
     if (!hint_page || !__atomic_load_n(&hint_page[0], __ATOMIC_ACQUIRE)) return;
@@ -852,21 +866,26 @@ static void hint_sweep(void)
         uint32_t v = __atomic_load_n(&hint_page[b], __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&hint_local[b], __ATOMIC_RELAXED)) { idle = false; continue; }
         if (!v) continue;
-        if (hint_byte(F_OFD_GETLK, F_WRLCK, b)) { idle = false; continue; }
-        if (__atomic_compare_exchange_n(&hint_page[b], &v, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            __atomic_sub_fetch(&hint_page[0], v, __ATOMIC_SEQ_CST);
-        else idle = false;
+        if (!hint_byte(F_WRLCK, b)) { idle = false; continue; }   /* a live holder (or another sweeper) */
+        v = __atomic_exchange_n(&hint_page[b], 0, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&hint_page[0], v, __ATOMIC_SEQ_CST);
+        hint_byte(F_UNLCK, b);
     }
     uint32_t t = __atomic_load_n(&hint_page[0], __ATOMIC_SEQ_CST);
     if (!idle || !t) return;
     for (uint32_t b = 1; b < 1024; b++) if (__atomic_load_n(&hint_page[b], __ATOMIC_SEQ_CST)) return;
-    struct flock fl = {};
-    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 1; fl.l_len = 1023;
-    if (fcntl(hint_fd, F_OFD_GETLK, &fl) || fl.l_type != F_UNLCK) return;   /* a live holder */
-    __atomic_compare_exchange_n(&hint_page[0], &t, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!hint_byte(F_WRLCK, 1, 1023)) return;   /* a live holder */
+    bool none = true;
+    for (uint32_t b = 1; b < 1024 && none; b++) if (__atomic_load_n(&hint_page[b], __ATOMIC_SEQ_CST)) none = false;
+    if (none) __atomic_store_n(&hint_page[0], 0, __ATOMIC_SEQ_CST);
+    hint_byte(F_UNLCK, 1, 1023);
 }
-static void hint_sweep_due(void)   /* without flocks_m: the sweep, when one is due */
+/* without flocks_m: the sweep, when one is due. Every transfer on a file without locks comes through here while
+ * any lock exists in the session: the clock is looked at on every 64th call of a thread only. */
+static void hint_sweep_due(void)
 {
+    static __thread uint8_t calls;
+    if (++calls & 63) return;
     volatile uint32_t *page = __atomic_load_n(&hint_page, __ATOMIC_ACQUIRE);
     if (!page || !__atomic_load_n(&page[0], __ATOMIC_RELAXED) || tt_tick_ms() - __atomic_load_n(&hint_cleaned_ms, __ATOMIC_RELAXED) < 1000) return;
     FLock g;
@@ -926,7 +945,10 @@ static int kset(tt_flocks *l, uint64_t off, uint64_t len, short type)
         if (errno == EINTR) continue;
         if (errno == EBADF && fl.l_type == F_WRLCK) { fl.l_type = F_RDLCK; continue; }   /* read-only private descriptor */
         if (errno == EAGAIN || errno == EACCES) return EAGAIN;
-        return 0;                                           /* no locks on this file system: this process only */
+        /* no locks on this file system: this process only. ENOLCK is the system's lock table being full: an
+         * unlock or a downgrade that fails that way leaves a kernel lock without a record until the handle closes */
+        if (errno == ENOLCK) TT_TRACE("byte-range lock: fcntl(F_OFD_SETLK, type %d) failed: no lock records left (ENOLCK)\n", (int)type);
+        return 0;
     }
 }
 /* flocks_m held: the kernel's locks over [off, off + len) set to what the process's records say, piece by piece:
