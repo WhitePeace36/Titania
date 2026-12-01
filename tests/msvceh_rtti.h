@@ -4,6 +4,7 @@
  * vcruntime140 (std:: classes), the x86 one from msvcrt.dll (global classes). */
 extern "C" {
 __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
 int __cdecl strcmp(const char *, const char *);
 void *__cdecl malloc(decltype(sizeof 0));
 }
@@ -157,6 +158,29 @@ static void class_export_tests(void)
     r = 0;
     try { rt_typeid(nullptr); r = -1; } catch (::exception &x) { r = !strcmp(x.what(), "Attempted a typeid of NULL pointer!"); }
     CHECK(r == 1);
+
+    /* msvcr80+ export the same classes in namespace std (bug: none resolved) */
+    void *m100 = LoadLibraryA("msvcr100.dll");
+    ctor_pp_t sexc_ctor = (ctor_pp_t)GetProcAddress(m100, DEC("??0exception@std@@QEAA@AEBQEBD@Z", "??0exception@std@@QAE@ABQBD@Z"));
+    copy_t sexc_copy = (copy_t)GetProcAddress(m100, DEC("??0exception@std@@QEAA@AEBV01@@Z", "??0exception@std@@QAE@ABV01@@Z"));
+    copy_t sexc_assign = (copy_t)GetProcAddress(m100, DEC("??4exception@std@@QEAAAEAV01@AEBV01@@Z", "??4exception@std@@QAEAAV01@ABV01@@Z"));
+    what_t sexc_what = (what_t)GetProcAddress(m100, DEC("?what@exception@std@@UEBAPEBDXZ", "?what@exception@std@@UBEPBDXZ"));
+    dtor_t sexc_dtor = (dtor_t)GetProcAddress(m100, DEC("??1exception@std@@UEAA@XZ", "??1exception@std@@UAE@XZ"));
+    ctor0_t scast_default = (ctor0_t)GetProcAddress(m100, DEC("??_Fbad_cast@std@@QEAAXXZ", "??_Fbad_cast@std@@QAEXXZ"));
+    ti_str_t sname_internal = (ti_str_t)GetProcAddress(m100, DEC("?_name_internal_method@type_info@@QEBAPEBDPEAU__type_info_node@@@Z", "?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z"));
+    const void *svt_exc = GetProcAddress(m100, "??_7exception@std@@6B@"), *svt_cast = GetProcAddress(m100, "??_7bad_cast@std@@6B@");
+    CHECK(m100 && sexc_ctor && sexc_copy && sexc_assign && sexc_what && sexc_dtor && scast_default && sname_internal && svt_exc && svt_cast);
+    if (sexc_ctor && sexc_copy && sexc_assign && sexc_what && sexc_dtor && scast_default && sname_internal && svt_exc && svt_cast) {
+        exc_layout se, sc, sf;
+        CHECK(sexc_ctor(&se, &msg) == &se && se.vt == svt_exc && se.vt != vt_exc && !strcmp(sexc_what(&se), "boom") && se.name != msg);
+        CHECK(sexc_copy(&sc, &se) == &sc && sc.vt == svt_exc && !strcmp(sc.name, "boom"));
+        CHECK(scast_default(&sf) == &sf && sf.vt == svt_cast && !strcmp(sexc_what(&sf), "bad cast"));
+        CHECK(sexc_assign(&sf, &se) == &sf && sf.vt == svt_cast && !strcmp(sf.name, "boom"));
+        const void *ti_s = rt_typeid(&sf);
+        CHECK(ti_s && !strcmp(ti_raw(ti_s), ".?AVbad_cast@std@@") && !strcmp(sname_internal(ti_s), "class std::bad_cast"));
+        CHECK(rt_cast(&sf, 0, ti_s, &typeid(std::exception), 0) == &sf);   /* std::bad_cast is a std::exception */
+        sexc_dtor(&se); sexc_dtor(&sc); sexc_dtor(&sf);
+    }
 
     /* destructors: the deleting destructor frees a heap object */
     exc_layout *h = (exc_layout *)malloc(sizeof *h);

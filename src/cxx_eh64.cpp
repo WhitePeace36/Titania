@@ -646,6 +646,30 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler_noexcept(EXCEPTION_RE
     if (r == ExceptionContinueSearch && !(rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) && rec->ExceptionCode == CXX_EXCEPTION) terminate_now();
     return r;
 }
+/* vcruntime's filter around unwind funclets: a C++ exception escaping a destructor during unwinding
+ * terminates; a managed one ends the throw in progress */
+static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    if (code == CXX_EXCEPTION) { processing_throw = 0; terminate_now(); }
+    if ((code == 0xE0434F4D || code == 0xE0434352) && processing_throw > 0) processing_throw--;
+    return 0;   /* EXCEPTION_CONTINUE_SEARCH */
+}
+/* C++/CX's platform exception of the current exception; Titania throws no WinRT exceptions, so NULL, with
+ * *bad_alloc telling whether the current exception is a std::bad_alloc */
+static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
+{
+    if (bad_alloc) *bad_alloc = 0;
+    if (!cdepth || !bad_alloc) return nullptr;
+    const EXCEPTION_RECORD *r = &cstack[cdepth - 1].rec;
+    if (!is_cxx(r) || !r->ExceptionInformation[2]) return nullptr;
+    const cxx_exception_type *t = (const cxx_exception_type *)r->ExceptionInformation[2];
+    ULONG64 base = r->NumberParameters >= 4 ? r->ExceptionInformation[3] : 0;
+    const cxx_type_info_table *tbl = rva<cxx_type_info_table>(base, t->type_info_table);
+    for (UINT i = 0; i < tbl->count; i++)
+        if (!strcmp(rva<type_info_>(base, rva<cxx_type_info>(base, tbl->info[i])->type_info)->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
+    return nullptr;
+}
 static CDECL void tt___NLG_Dispatch2(void) {}
 static CDECL void tt___NLG_Return2(void) {}
 static CDECL void tt__local_unwind(void *frame, void *target)
@@ -660,6 +684,6 @@ TT_EXPORTS("msvcrt", cxx_eh64,
     TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__CxxExceptionFilter), TT_X(__CxxDetectRethrow), TT_X(__CxxQueryExceptionSize),
     TT_X(__DestructExceptionObject), TT_X(__AdjustPointer), TT_X(_IsExceptionObjectToBeDestroyed), TT_X(_CreateFrameInfo), TT_X(_FindAndUnlinkFrame),
     TT_X(__CxxRegisterExceptionObject), TT_X(__CxxUnregisterExceptionObject), TT_X(_set_se_translator), { "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void *)tt__set_se_translator }, TT_X(_is_exception_typeof),
-    TT_X(__C_specific_handler_noexcept), TT_X(__NLG_Dispatch2), TT_X(__NLG_Return2), { "_NLG_Dispatch2", (void *)tt___NLG_Dispatch2 },
+    TT_X(__C_specific_handler_noexcept), TT_X(__FrameUnwindFilter), TT_X(__GetPlatformExceptionInfo), TT_X(__NLG_Dispatch2), TT_X(__NLG_Return2), { "_NLG_Dispatch2", (void *)tt___NLG_Dispatch2 },
     { "_NLG_Return2", (void *)tt___NLG_Return2 }, TT_X(_local_unwind))
 #endif

@@ -74,7 +74,7 @@ extern "C" int eha_tests(void)
     set_translator_t set = (set_translator_t)GetProcAddress(crt, "_set_se_translator");
     set_translator_t set_dec = (set_translator_t)GetProcAddress(crt, "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z");
 #endif
-    uncaught = (uncaught_t)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "__uncaught_exception");
+    uncaught = (uncaught_t)GetProcAddress(crt, "__uncaught_exception");   /* the runtime the frame handlers belong to */
     CHECK(set && set_dec && uncaught);
     if (!set || !set_dec || !uncaught) return fails;
 
@@ -83,9 +83,10 @@ extern "C" int eha_tests(void)
     try { fault(); } catch (SehErr &) { r = 1; } catch (...) { r = 2; }
     CHECK(r == 2);
 
+    /* the decorated export (msvcrt.dll's; with Microsoft's vcruntime140 a state of its own) */
+    CHECK(set_dec(to_other) == nullptr && set_dec(nullptr) == to_other);
     /* bug: the translator was stored but never called */
     CHECK(set(to_seherr) == nullptr);
-    CHECK(set_dec(to_seherr) == to_seherr);                                      /* the decorated export shares the state */
     r = 0; translations = 0;
     try { fault(); } catch (SehErr &e) { r = (int)e.code; CHECK(e.ctx_ok); } catch (...) { r = -1; }
     CHECK(r == (int)0xC0000005 && translations == 1);

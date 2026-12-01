@@ -143,18 +143,18 @@ __attribute__((constructor)) void register_classes()
 inline void ensure_rtti() {}
 #endif
 
-/* ---- exported members ---- */
-MEMBER exc_obj *exception_ctor(exc_obj *e, const char *const *name) { ensure_rtti(); init_obj(e, K_EXC, name ? *name : nullptr, true); return e; }
-MEMBER exc_obj *exception_ctor_noalloc(exc_obj *e, const char *const *name, int) { ensure_rtti(); init_obj(e, K_EXC, name ? *name : nullptr, false); return e; }
-MEMBER exc_obj *exception_default_ctor(exc_obj *e) { ensure_rtti(); init_obj(e, K_EXC, nullptr, false); return e; }
-MEMBER exc_obj *bad_cast_ctor(exc_obj *e, const char *const *name) { ensure_rtti(); init_obj(e, K_CAST, name ? *name : nullptr, true); return e; }
-MEMBER exc_obj *bad_cast_ctor_charptr(exc_obj *e, const char *name) { ensure_rtti(); init_obj(e, K_CAST, name, true); return e; }
-MEMBER exc_obj *bad_cast_default_ctor(exc_obj *e) { ensure_rtti(); init_obj(e, K_CAST, "bad cast", true); return e; }
-MEMBER exc_obj *bad_typeid_ctor(exc_obj *e, const char *name) { ensure_rtti(); init_obj(e, K_TYPEID, name, true); return e; }
-MEMBER exc_obj *bad_typeid_default_ctor(exc_obj *e) { ensure_rtti(); init_obj(e, K_TYPEID, "bad typeid", true); return e; }
-MEMBER exc_obj *non_rtti_ctor(exc_obj *e, const char *name) { ensure_rtti(); init_obj(e, K_NONRTTI, name, true); return e; }
+/* ---- exported members (K: the class; the global ones for msvcrt.dll, the std:: ones for msvcr80+) ---- */
+template <int K> MEMBER exc_obj *ctor_pp(exc_obj *e, const char *const *name) { ensure_rtti(); init_obj(e, K, name ? *name : nullptr, true); return e; }
+template <int K> MEMBER exc_obj *ctor_noalloc(exc_obj *e, const char *const *name, int) { ensure_rtti(); init_obj(e, K, name ? *name : nullptr, false); return e; }
+template <int K> MEMBER exc_obj *ctor_default(exc_obj *e) { ensure_rtti(); init_obj(e, K, nullptr, false); return e; }
+template <int K> MEMBER exc_obj *ctor_p(exc_obj *e, const char *name) { ensure_rtti(); init_obj(e, K, name, true); return e; }
+template <int K> MEMBER exc_obj *ctor_closure(exc_obj *e)                /* ??_F: the default constructor closure */
+{
+    ensure_rtti();
+    init_obj(e, K, K == K_CAST || K == K_STD_CAST ? "bad cast" : "bad typeid", true);
+    return e;
+}
 template <int K> MEMBER exc_obj *copy_export(exc_obj *d, const exc_obj *s) { ensure_rtti(); return copy_ctor<K>(d, s); }
-
 /* ---- operator new and handlers (the state lives in src/msvcrt.cpp) ---- */
 typedef int (CDECL *new_handler_t)(size_t);
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
@@ -196,40 +196,54 @@ void __attribute__((noreturn)) tt_rt_throw(bool std_ns, int what, const char *ms
 #endif
 
 #define M(x64, x86) (TT_64 ? x64 : x86)
-TT_EXPORTS("msvcrt", msvcrt_cxx,
-    { M("??0exception@@QEAA@AEBQEBD@Z", "??0exception@@QAE@ABQBD@Z"), (void *)exception_ctor },
-    { M("??0exception@@QEAA@AEBQEBDH@Z", "??0exception@@QAE@ABQBDH@Z"), (void *)exception_ctor_noalloc },
-    { M("??0exception@@QEAA@AEBV0@@Z", "??0exception@@QAE@ABV0@@Z"), (void *)copy_export<K_EXC> },
-    { M("??0exception@@QEAA@XZ", "??0exception@@QAE@XZ"), (void *)exception_default_ctor },
-    { M("??1exception@@UEAA@XZ", "??1exception@@UAE@XZ"), (void *)exc_dtor },
-    { M("??4exception@@QEAAAEAV0@AEBV0@@Z", "??4exception@@QAEAAV0@ABV0@@Z"), (void *)exc_assign },
-    { M("?what@exception@@UEBAPEBDXZ", "?what@exception@@UBEPBDXZ"), (void *)exc_what },
-    { "??_7exception@@6B@", (void *)&vtables[K_EXC][1] },
-    { M("??0bad_cast@@AEAA@PEBQEBD@Z", "??0bad_cast@@AAE@PBQBD@Z"), (void *)bad_cast_ctor },
-    { M("??0bad_cast@@QEAA@AEBQEBD@Z", "??0bad_cast@@QAE@ABQBD@Z"), (void *)bad_cast_ctor },
-    { M("??0bad_cast@@QEAA@AEBV0@@Z", "??0bad_cast@@QAE@ABV0@@Z"), (void *)copy_export<K_CAST> },
-    { M("??0bad_cast@@QEAA@PEBD@Z", "??0bad_cast@@QAE@PBD@Z"), (void *)bad_cast_ctor_charptr },
-    { M("??1bad_cast@@UEAA@XZ", "??1bad_cast@@UAE@XZ"), (void *)exc_dtor },
-    { M("??4bad_cast@@QEAAAEAV0@AEBV0@@Z", "??4bad_cast@@QAEAAV0@ABV0@@Z"), (void *)exc_assign },
-    { M("??_Fbad_cast@@QEAAXXZ", "??_Fbad_cast@@QAEXXZ"), (void *)bad_cast_default_ctor },
-    { "??_7bad_cast@@6B@", (void *)&vtables[K_CAST][1] },
-    { M("??0bad_typeid@@QEAA@AEBV0@@Z", "??0bad_typeid@@QAE@ABV0@@Z"), (void *)copy_export<K_TYPEID> },
-    { M("??0bad_typeid@@QEAA@PEBD@Z", "??0bad_typeid@@QAE@PBD@Z"), (void *)bad_typeid_ctor },
-    { M("??1bad_typeid@@UEAA@XZ", "??1bad_typeid@@UAE@XZ"), (void *)exc_dtor },
-    { M("??4bad_typeid@@QEAAAEAV0@AEBV0@@Z", "??4bad_typeid@@QAEAAV0@ABV0@@Z"), (void *)exc_assign },
-    { M("??_Fbad_typeid@@QEAAXXZ", "??_Fbad_typeid@@QAEXXZ"), (void *)bad_typeid_default_ctor },
-    { "??_7bad_typeid@@6B@", (void *)&vtables[K_TYPEID][1] },
-    { M("??0__non_rtti_object@@QEAA@AEBV0@@Z", "??0__non_rtti_object@@QAE@ABV0@@Z"), (void *)copy_export<K_NONRTTI> },
-    { M("??0__non_rtti_object@@QEAA@PEBD@Z", "??0__non_rtti_object@@QAE@PBD@Z"), (void *)non_rtti_ctor },
-    { M("??1__non_rtti_object@@UEAA@XZ", "??1__non_rtti_object@@UAE@XZ"), (void *)exc_dtor },
-    { M("??4__non_rtti_object@@QEAAAEAV0@AEBV0@@Z", "??4__non_rtti_object@@QAEAAV0@ABV0@@Z"), (void *)exc_assign },
-    { "??_7__non_rtti_object@@6B@", (void *)&vtables[K_NONRTTI][1] },
-#ifndef __x86_64__
-    { "??_Eexception@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gexception@@UAEPAXI@Z", (void *)exc_sdtor },
-    { "??_Ebad_cast@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_cast@@UAEPAXI@Z", (void *)exc_sdtor },
-    { "??_Ebad_typeid@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_typeid@@UAEPAXI@Z", (void *)exc_sdtor },
-    { "??_E__non_rtti_object@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_G__non_rtti_object@@UAEPAXI@Z", (void *)exc_sdtor },
+/* one class family under a namespace: NS "" or "@std", BR the back reference of the class in its own
+ * copy constructor ("0", or "01" inside std) */
+#ifdef __x86_64__
+#define DTORS32(NS, KE, KC, KT, KN)
+#else
+#define DTORS32(NS, KE, KC, KT, KN)                                                                              \
+    { "??_Eexception" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gexception" NS "@@UAEPAXI@Z", (void *)exc_sdtor },     \
+    { "??_Ebad_cast" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_cast" NS "@@UAEPAXI@Z", (void *)exc_sdtor },       \
+    { "??_Ebad_typeid" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_typeid" NS "@@UAEPAXI@Z", (void *)exc_sdtor },   \
+    { "??_E__non_rtti_object" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_G__non_rtti_object" NS "@@UAEPAXI@Z", (void *)exc_sdtor },
 #endif
+#define CLASS_EXPORTS(NS, BR, KE, KC, KT, KN)                                                                                         \
+    { M("??0exception" NS "@@QEAA@AEBQEBD@Z", "??0exception" NS "@@QAE@ABQBD@Z"), (void *)ctor_pp<KE> },                              \
+    { M("??0exception" NS "@@QEAA@AEBQEBDH@Z", "??0exception" NS "@@QAE@ABQBDH@Z"), (void *)ctor_noalloc<KE> },                       \
+    { M("??0exception" NS "@@QEAA@AEBV" BR "@@Z", "??0exception" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KE> },                 \
+    { M("??0exception" NS "@@QEAA@XZ", "??0exception" NS "@@QAE@XZ"), (void *)ctor_default<KE> },                                     \
+    { M("??1exception" NS "@@UEAA@XZ", "??1exception" NS "@@UAE@XZ"), (void *)exc_dtor },                                             \
+    { M("??4exception" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4exception" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign },   \
+    { M("?what@exception" NS "@@UEBAPEBDXZ", "?what@exception" NS "@@UBEPBDXZ"), (void *)exc_what },                                  \
+    { "??_7exception" NS "@@6B@", (void *)&vtables[KE][1] },                                                                          \
+    { M("??0bad_cast" NS "@@AEAA@PEBQEBD@Z", "??0bad_cast" NS "@@AAE@PBQBD@Z"), (void *)ctor_pp<KC> },                                \
+    { M("??0bad_cast" NS "@@QEAA@AEBQEBD@Z", "??0bad_cast" NS "@@QAE@ABQBD@Z"), (void *)ctor_pp<KC> },                                \
+    { M("??0bad_cast" NS "@@QEAA@AEBV" BR "@@Z", "??0bad_cast" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KC> },                   \
+    { M("??0bad_cast" NS "@@QEAA@PEBD@Z", "??0bad_cast" NS "@@QAE@PBD@Z"), (void *)ctor_p<KC> },                                      \
+    { M("??1bad_cast" NS "@@UEAA@XZ", "??1bad_cast" NS "@@UAE@XZ"), (void *)exc_dtor },                                               \
+    { M("??4bad_cast" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4bad_cast" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign },     \
+    { M("??_Fbad_cast" NS "@@QEAAXXZ", "??_Fbad_cast" NS "@@QAEXXZ"), (void *)ctor_closure<KC> },                                     \
+    { "??_7bad_cast" NS "@@6B@", (void *)&vtables[KC][1] },                                                                           \
+    { M("??0bad_typeid" NS "@@QEAA@AEBV" BR "@@Z", "??0bad_typeid" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KT> },               \
+    { M("??0bad_typeid" NS "@@QEAA@PEBD@Z", "??0bad_typeid" NS "@@QAE@PBD@Z"), (void *)ctor_p<KT> },                                  \
+    { M("??1bad_typeid" NS "@@UEAA@XZ", "??1bad_typeid" NS "@@UAE@XZ"), (void *)exc_dtor },                                           \
+    { M("??4bad_typeid" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4bad_typeid" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign }, \
+    { M("??_Fbad_typeid" NS "@@QEAAXXZ", "??_Fbad_typeid" NS "@@QAEXXZ"), (void *)ctor_closure<KT> },                                 \
+    { "??_7bad_typeid" NS "@@6B@", (void *)&vtables[KT][1] },                                                                         \
+    { M("??0__non_rtti_object" NS "@@QEAA@AEBV" BR "@@Z", "??0__non_rtti_object" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KN> }, \
+    { M("??0__non_rtti_object" NS "@@QEAA@PEBD@Z", "??0__non_rtti_object" NS "@@QAE@PBD@Z"), (void *)ctor_p<KN> },                    \
+    { M("??1__non_rtti_object" NS "@@UEAA@XZ", "??1__non_rtti_object" NS "@@UAE@XZ"), (void *)exc_dtor },                             \
+    { M("??4__non_rtti_object" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4__non_rtti_object" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign }, \
+    { "??_7__non_rtti_object" NS "@@6B@", (void *)&vtables[KN][1] },                                                                  \
+    DTORS32(NS, KE, KC, KT, KN)
+
+TT_EXPORTS("msvcrt", msvcrt_cxx,
+    CLASS_EXPORTS("", "0", K_EXC, K_CAST, K_TYPEID, K_NONRTTI)
     { M("??2@YAPEAX_KHPEBDH@Z", "??2@YAPAXIHPBDH@Z"), (void *)operator_new_dbg },
     { M("??_U@YAPEAX_KHPEBDH@Z", "??_U@YAPAXIHPBDH@Z"), (void *)operator_new_dbg },
     { "?set_new_handler@@YAP6AXXZP6AXXZ@Z", (void *)std_set_new_handler })
+/* msvcr80 to msvcr120 have the classes in namespace std (bug: none of these resolved) */
+#define STD_CLASSES(dll, tag) TT_EXPORTS(dll, tag, CLASS_EXPORTS("@std", "01", K_STD_EXC, K_STD_CAST, K_STD_TYPEID, K_STD_NONRTTI) \
+                                                    { "?set_new_handler@@YAP6AXXZP6AXXZ@Z", (void *)std_set_new_handler })
+STD_CLASSES("msvcr80", std_cxx_80) STD_CLASSES("msvcr90", std_cxx_90) STD_CLASSES("msvcr100", std_cxx_100)
+STD_CLASSES("msvcr110", std_cxx_110) STD_CLASSES("msvcr120", std_cxx_120)

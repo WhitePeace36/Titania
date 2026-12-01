@@ -345,6 +345,29 @@ static CDECL BOOL tt___uncaught_exception(void) { return processing_throw > 0; }
 static CDECL int tt___uncaught_exceptions(void) { return processing_throw; }
 static CDECL int *tt___processing_throw(void) { return &processing_throw; }
 static CDECL se_translator_t tt__set_se_translator(se_translator_t f) { se_translator_t o = se_translator; se_translator = f; return o; }
+/* see src/cxx_eh64.cpp */
+static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    if (code == CXX_EXCEPTION) { processing_throw = 0; tt_log("C++ exception thrown during unwinding: terminate\n"); tt_exit_process(3); }
+    if ((code == 0xE0434F4Du || code == 0xE0434352u) && processing_throw > 0) processing_throw--;
+    return 0;
+}
+static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
+{
+    if (bad_alloc) *bad_alloc = 0;
+    if (!cur_rec || !bad_alloc || !is_cxx(cur_rec) || !cur_rec->ExceptionInformation[2]) return NULL;
+    const cxx_exception_type *t = (const cxx_exception_type *)cur_rec->ExceptionInformation[2];
+    for (UINT i = 0; i < t->type_info_table->count; i++)
+        if (!strcmp(t->type_info_table->info[i]->type_info->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
+    return NULL;
+}
+/* longjmp out of a function with C++ objects: its destructors down to the jump buffer's try level */
+struct jump_buffer32 { DWORD Ebp, Ebx, Edi, Esi, Esp, Eip, Registration, TryLevel, Cookie, UnwindFunc, UnwindData[6]; };
+static WINAPI void tt___CxxLongjmpUnwind(const jump_buffer32 *buf)
+{
+    cxx_local_unwind((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
+}
 /* a throw from Titania's own code (src/msvcrt_cxx.cpp): the dispatch walks the registration chain, so
  * the host frames in between are simply abandoned */
 extern "C" void tt_cxx_throw32(void *obj, const void *throw_info) { tt__CxxThrowException(obj, (const cxx_exception_type *)throw_info); }
@@ -355,5 +378,6 @@ TT_EXPORTS("msvcrt", eh32,
     TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
     { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
     TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__processing_throw),
+    TT_X(__FrameUnwindFilter), TT_X(__GetPlatformExceptionInfo), TT_X(__CxxLongjmpUnwind),
     TT_X(_set_se_translator), { "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void *)tt__set_se_translator })
 #endif

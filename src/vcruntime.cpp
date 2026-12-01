@@ -394,6 +394,8 @@ static TI_THISCALL const char *ti_raw_name(const type_info_ *ti) { return ti->da
 static TI_THISCALL const char *ti_name(type_info_ *ti) { return tt___std_type_info_name(&ti->data, nullptr); }
 static TI_THISCALL int ti_eq(const type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->data.decorated + 1, b->data.decorated + 1); }
 static TI_THISCALL int ti_ne(const type_info_ *a, const type_info_ *b) { return !ti_eq(a, b); }
+/* msvcr80+'s type_info::_name_internal_method(__type_info_node *): name() with the module's list */
+static TI_THISCALL const char *ti_name_internal(type_info_ *ti, void *node) { return tt___std_type_info_name(&ti->data, node); }
 static TI_THISCALL int ti_before(const type_info_ *a, const type_info_ *b) { return strcmp(a->data.decorated + 1, b->data.decorated + 1) < 0; }
 
 TT_EXPORTS("msvcrt", vcruntime,
@@ -408,7 +410,8 @@ TT_EXPORTS("msvcrt", vcruntime,
     { TT_64 ? "?name@type_info@@QEBAPEBDXZ" : "?name@type_info@@QBEPBDXZ", (void *)ti_name },
     { TT_64 ? "??8type_info@@QEBAHAEBV0@@Z" : "??8type_info@@QBEHABV0@@Z", (void *)ti_eq },
     { TT_64 ? "??9type_info@@QEBAHAEBV0@@Z" : "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
-    { TT_64 ? "?before@type_info@@QEBAHAEBV1@@Z" : "?before@type_info@@QBEHABV1@@Z", (void *)ti_before })
+    { TT_64 ? "?before@type_info@@QEBAHAEBV1@@Z" : "?before@type_info@@QBEHABV1@@Z", (void *)ti_before },
+    { TT_64 ? "?_name_internal_method@type_info@@QEBAPEBDPEAU__type_info_node@@@Z" : "?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z", (void *)ti_name_internal })
 /* vcruntime140 and msvcr80+ throw the std:: classes */
 #define STD_RTTI(dll, tag) TT_EXPORTS(dll, tag, { "__RTtypeid", (void *)tt_std___RTtypeid }, { "__RTCastToVoid", (void *)tt_std___RTCastToVoid }, \
                                       { "__RTDynamicCast", (void *)tt_std___RTDynamicCast })
