@@ -789,12 +789,16 @@ uint64_t rsa_blob_size(const BYTE *d, DWORD n)
     else if (h.magic != 0x31415352) return 0;
     return need;
 }
+/* the largest password buffer taken (bug: a bogus huge cbBuffer ended in an allocation abort, and on i386
+ * the reservation size could wrap) */
+constexpr ULONG NC_SECRET_MAX = 64 * 1024;
+bool secret_ok(const nc_buffer *b) { return !b || b->cbBuffer <= NC_SECRET_MAX; }
 /* the UTF-8 form of a UTF-16 password buffer, made without intermediate copies (bug: the UTF-16 copy
  * and the converter's buffer were freed with the password in them); the caller cleanses it */
 std::string utf8_secret(const nc_buffer *b)
 {
     std::string s;
-    if (!b || !b->pvBuffer || b->cbBuffer < 2) return s;
+    if (!b || !b->pvBuffer || b->cbBuffer < 2 || !secret_ok(b)) return s;
     const BYTE *p = (const BYTE *)b->pvBuffer;
     size_t n = b->cbBuffer / 2;
     s.reserve(n * 3 + 1);   /* at most 3 bytes per UTF-16 unit: no reallocation leaves a copy behind */
@@ -815,8 +819,9 @@ std::string utf8_secret(const nc_buffer *b)
     return s;
 }
 void wipe(std::string &s) { if (!s.empty()) OPENSSL_cleanse(&s[0], s.size()); s.clear(); }
-/* the PBKDF iteration limit of an encrypted PKCS#8 import: .NET's (PasswordBasedEncryption.IterationLimit)
- * (bug: no limit, so a blob stating 2^31-1 iterations held NCryptImportKey for many minutes) */
+/* the PBKDF iteration limit of an encrypted PKCS#8 import and export: .NET's (PasswordBasedEncryption.IterationLimit)
+ * (bug: no limit, so a blob stating 2^31-1 iterations held NCryptImportKey for many minutes; bug: export took
+ * up to 10,000,000, so the KSP wrote blobs it refused to import) */
 constexpr long NC_PBE_ITER_LIMIT = 600000;
 size_t asn1_len(const ASN1_STRING *a)
 {
@@ -905,6 +910,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         const nc_buffer *sec = param_find(params, NCB_PKCS_SECRET);
         PKCS8_PRIV_KEY_INFO *p8 = nullptr;
         if (sec) {   /* EncryptedPrivateKeyInfo with the password in the parameters */
+            if (!secret_ok(sec)) return NTE_INVALID_PARAMETER__;
             X509_SIG *es = d2i_X509_SIG(NULL, &q, (long)n);
             if (!es) { ERR_clear_error(); return NTE_BAD_DATA___; }
             if (LONG r = pkcs8_kdf_ok(es)) { X509_SIG_free(es); return r; }
@@ -988,6 +994,7 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     if (pkcs8) {
         PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(a->pk);
         unsigned char *der = NULL; int l = 0;
+        if (sec && !secret_ok(sec)) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
         if (sec) {
             /* EncryptedPrivateKeyInfo as .NET asks for it (CngHelpers.ExportPkcs8KeyBlob): NCRYPTBUFFER_PKCS_ALG_OID
              * a NUL-terminated ANSI OID string, NCRYPTBUFFER_PKCS_ALG_PARAM a CRYPT_PKCS12_PBE_PARAMS
@@ -1008,7 +1015,7 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
                 struct { int iIterations; ULONG cbSalt; } pp;
                 if (!prm->pvBuffer || prm->cbBuffer < sizeof pp) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
                 memcpy(&pp, prm->pvBuffer, sizeof pp);
-                if (pp.iIterations <= 0 || pp.iIterations > 10000000 || !pp.cbSalt || pp.cbSalt > 64 || prm->cbBuffer - sizeof pp < pp.cbSalt) {
+                if (pp.iIterations <= 0 || pp.iIterations > NC_PBE_ITER_LIMIT || !pp.cbSalt || pp.cbSalt > 64 || prm->cbBuffer - sizeof pp < pp.cbSalt) {
                     PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__;
                 }
                 salt.assign((const BYTE *)prm->pvBuffer + sizeof pp, (const BYTE *)prm->pvBuffer + sizeof pp + pp.cbSalt);

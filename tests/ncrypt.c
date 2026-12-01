@@ -453,7 +453,33 @@ static void test_import_export(void)
     CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
     pbe.iIterations = -5;
     CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
+    /* one iteration limit (600000, .NET's) for export and import (bug: export took up to 10,000,000, so the
+     * KSP wrote blobs its own import refused) */
+    pbe.iIterations = 600001;
+    CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
+    pbe.iIterations = 600000;
+    CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), 0);
+    CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc1, &k2, blob2, n2, 0), 0);
+    NCryptFreeObject(k2);
     pbe.iIterations = 2000;
+    /* a password buffer above 64 KiB is refused (bug: no bound, a bogus huge cbBuffer ended in an
+     * allocation abort) */
+    {
+        DWORD big = 64 * 1024 + 2;
+        WCHAR *bp = (WCHAR *)malloc(big);
+        for (DWORD i = 0; i < big / 2; i++) bp[i] = L'a';
+        bp[big / 2 - 1] = 0;
+        bufs[0].pvBuffer = bp; bufs[0].cbBuffer = big;
+        CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), NTE_INVALID_PARAMETER);
+        CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc1, &k2, blob2, n2, 0), NTE_INVALID_PARAMETER);
+        bufs[0].cbBuffer = 64 * 1024;   /* at the limit: taken */
+        bp[big / 2 - 2] = 0;
+        CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, blob2, sizeof blob2, &n2, 0), 0);
+        CHECKST(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc1, &k2, blob2, n2, 0), 0);
+        NCryptFreeObject(k2);
+        bufs[0].pvBuffer = pw; bufs[0].cbBuffer = sizeof pw;
+        free(bp);
+    }
     /* the DER PBEParameter form is not what the KSP takes */
     static BYTE pbe_der[] = { 0x30, 0x0e, 0x04, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x02, 0x02, 0x07, 0xd0 };
     bufs[2].pvBuffer = pbe_der; bufs[2].cbBuffer = sizeof pbe_der;
