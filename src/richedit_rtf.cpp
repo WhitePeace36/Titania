@@ -128,7 +128,8 @@ std::u16string cp_decode(unsigned cp, const char *s, size_t n)
     if (cp == 1200) { out.assign((const char16_t *)s, n / 2); return out; }
     if (cp == 42) { for (size_t i = 0; i < n; i++) out.push_back(symbol_char((unsigned char)s[i])); return out; }
     if (cp == 2) { for (size_t i = 0; i < n; i++) out.push_back(wingdings_char((unsigned char)s[i])); return out; }
-    if (cp == 0 || cp == 65001) {   /* CP_ACP is UTF-8 in Titania; text that is not UTF-8 is read as 1252 */
+    if (cp == 0) cp = tt_acp;   /* CP_ACP: the process's ANSI code page (bug: always UTF-8) */
+    if (cp == 65001) {   /* text that is not UTF-8 is read as 1252 */
         if (utf8_valid(s, n)) {
             int k = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
             if (k > 0) { out.resize((size_t)k); tt_utf8_to_utf16(s, (int)n, (WCHAR *)&out[0], k); }
@@ -162,7 +163,8 @@ std::string cp_encode(unsigned cp, const std::u16string &s)
     std::string out;
     if (s.empty()) return out;
     if (cp == 1200) { out.assign((const char *)s.data(), s.size() * 2); return out; }
-    if (cp == 0 || cp == 65001) {
+    if (cp == 0) cp = tt_acp;
+    if (cp == 65001) {
         int k = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
         if (k > 0) { out.resize((size_t)k); tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), &out[0], k); }
         return out;

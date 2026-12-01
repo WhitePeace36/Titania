@@ -261,7 +261,12 @@ int copy_out(re *e, const std::u16string &s, void *buf, long n, bool ansi)
     std::string a = cp_encode(0, s);
     long k = std::min((long)a.size(), n - 1);
     if (k > 0 && k < (long)a.size() && a[(size_t)k - 1] == '\r' && a[(size_t)k] == '\n') k--;
-    while (k > 0 && k < (long)a.size() && ((unsigned char)a[(size_t)k] & 0xC0) == 0x80) k--;   /* no split UTF-8 sequences */
+    if (tt_cp_is_utf8(tt_acp)) { while (k > 0 && k < (long)a.size() && ((unsigned char)a[(size_t)k] & 0xC0) == 0x80) k--; }   /* no split UTF-8 sequences */
+    else if (k < (long)a.size()) {   /* nor double-byte characters */
+        long b = 0;
+        for (const char *q = a.c_str(); *q; ) { const char *nx = tt_cp_next_char(tt_acp, q); if (nx - a.c_str() > k) break; b = (long)(nx - a.c_str()); q = nx; }
+        k = b;
+    }
     memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
     return (int)k;
 }

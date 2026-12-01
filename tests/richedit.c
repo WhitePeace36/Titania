@@ -159,6 +159,16 @@ static void test_settext_gettext(void)
     CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 3 && !strcmp(buf, "ABC"));
     DestroyWindow(h);
 
+    /* an ANSI window's text is in the ANSI code page (1252 for the runner's en-US; bug: UTF-8) */
+    if (GetACP() == 1252) {
+        WCHAR aw[16];
+        h = make_a(ML);
+        CHECK(SetWindowTextA(h, "caf\xe9"));
+        CHECK(GetWindowTextW(h, aw, 16) == 4 && !lstrcmpW(aw, L"caf\x00e9"));
+        CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 4 && !strcmp(buf, "caf\xe9"));
+        CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 4);
+        DestroyWindow(h);
+    }
     /* Unicode window */
     h = make_w(ML);
     WCHAR wb[64];
