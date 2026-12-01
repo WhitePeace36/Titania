@@ -424,7 +424,7 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
-    int i = s == ww->surface ? output_index(o) : -1;   /* not a surface given up on hide (replace_surface) */
+    int i = ww && s == ww->surface ? output_index(o) : -1;   /* not a surface given up on hide (replace_surface: no window) */
     if (i >= 0) { ww->out_mask |= 1u << i; ww->out_last = o; }
     tt_wl_unlock();
 }
@@ -432,7 +432,7 @@ static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
-    if (s != ww->surface) { tt_wl_unlock(); return; }
+    if (!ww || s != ww->surface) { tt_wl_unlock(); return; }
     int i = output_index(o);
     if (i >= 0) ww->out_mask &= ~(1u << i);
     if (ww->out_last == o) {
@@ -992,6 +992,7 @@ static void old_surface_done(void *d, struct wl_callback *cb, uint32_t t)
 }
 static const struct wl_callback_listener old_surface_listener = { old_surface_done };
 static void update_lock(void);
+static void stop_repeat(void);
 /* Under the lock, on hide, the role objects already destroyed (that unmaps), when a paced commit
  * may still wait in the compositor (fifo barrier, commit timestamp). The unmapping commit would
  * queue behind it, and xdg_wm_base.get_xdg_surface on the same surface would meet its buffer: a
@@ -1000,14 +1001,23 @@ static void update_lock(void);
  * on KWin), and letting go of the lock meanwhile let a concurrent show slip in. So the window gets
  * a fresh wl_surface with its own objects and role objects, ready for the next show; the queued
  * commits go with the old surface. Mapped state that hangs off the surface moves along: the
- * content subsurface, a pointer lock or confinement, an idle inhibitor. */
-static void replace_surface(struct tt_wl_window *ww)
+ * content subsurface, a pointer lock or confinement, an idle inhibitor. The window loses pointer
+ * and keyboard focus here, not by the compositor's leave events (they may come after the old
+ * surface is gone, naming no surface); the old surface names no window from now on, so late
+ * events for it change nothing. Returns what focus was lost: 1 pointer, 2 keyboard (the caller
+ * tells user32 once it has let go of the lock). */
+static int replace_surface(struct tt_wl_window *ww)
 {
     struct wl_surface *old = ww->surface;
+    int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
+    if (lost & 1) { wl.pointer_focus = NULL; wl.buttons_down = 0; }
+    if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); }
+    wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
     ww->surface = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
     ww->out_mask = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
+    ww->opaque_state = -1;                     /* the new surface has no opaque region yet */
     ww->pace_waiting = 0; ww->pace_gen++;      /* nothing of the new surface is queued */
     tt_pace_restart(&ww->pace);
     ww->pace_replaced++;
@@ -1028,8 +1038,10 @@ static void replace_surface(struct tt_wl_window *ww)
         wl.confined_surface = ww->surface;
         wl.confined = ww->surface ? zwp_pointer_constraints_v1_confine_pointer(wl.constraints, ww->surface, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT) : NULL;
     }
-    if (wl.locked && wl.locked_surface == old) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; update_lock(); }
+    if (wl.locked && wl.locked_surface == old) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; wl.locked_surface = NULL; }
+    update_lock();   /* follows the focus (and the lock's surface) */
     wl_callback_add_listener(wl_display_sync(wl.display), &old_surface_listener, o);
+    return lost;
 }
 
 void tt_wl_show(struct tt_wl_window *ww, bool show)
@@ -1043,6 +1055,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         flush();
         return;
     }
+    int lost = 0;
     tt_wl_lock();
     if (show && !ww->shown) {
         create_surfaces(ww);
@@ -1060,7 +1073,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
         if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
         if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
-        if (queued) replace_surface(ww);
+        if (queued) lost = replace_surface(ww);
         else if (ww->surface) {
             ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
             xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
@@ -1068,8 +1081,12 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
         }
     }
+    tt_window *w = ww->win;
     tt_wl_unlock();
     flush();
+    /* what the leave events of a replaced surface would have said (replace_surface) */
+    if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
+    if (w && (lost & 2)) tt_user_on_focus(w, false);
 }
 
 void tt_wl_destroy(struct tt_wl_window *ww)
