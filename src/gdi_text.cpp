@@ -984,7 +984,16 @@ static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs)
     for (DWORD i = 0; i < c; i++) { all[i].iKernAmount = dev_to_log_x(dc, all[i].iKernAmount); memcpy((uint8_t *)pairs + i * 8, &all[i], 8); }
     return c;
 }
-/* GetKerningPairsA: the pairs whose characters the ANSI code page (UTF-8 here) has as single bytes */
+/* GetKerningPairsA: the pairs whose characters the ANSI code page has as single bytes, as those bytes
+ * (bug: only ASCII pairs, the ANSI code page taken as UTF-8) */
+static int acp_single(WCHAR c)
+{
+    if (c < 0x80) return c;
+    if (tt_cp_is_utf8(tt_acp)) return -1;
+    char b[4]; WCHAR back = 0;
+    if (tt_utf16_to_acp(&c, 1, b, sizeof b) != 1 || tt_acp_to_utf16(b, 1, &back, 1) != 1 || back != c) return -1;   /* no best fit */
+    return (unsigned char)b[0];
+}
 static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
 {
     if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -994,8 +1003,9 @@ static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
     tt_GetKerningPairsW(h, total, w.data());
     DWORD c = 0;
     for (const KERNINGPAIR_ &k : w) {
-        if (k.wFirst >= 0x80 || k.wSecond >= 0x80) continue;
-        if (pairs) { if (c >= n) break; memcpy((uint8_t *)pairs + c * 8, &k, 8); }
+        int f = acp_single(k.wFirst), sc = acp_single(k.wSecond);
+        if (f < 0 || sc < 0) continue;
+        if (pairs) { if (c >= n) break; KERNINGPAIR_ a = k; a.wFirst = (WORD)f; a.wSecond = (WORD)sc; memcpy((uint8_t *)pairs + c * 8, &a, 8); }
         c++;
     }
     return c;

@@ -532,7 +532,7 @@ template <class C> CREDENTIAL_<C> *out_fill(const cred_rec &r, char *base)
     return c;
 }
 
-/* A input -> the record (UTF-16 strings; ACP is UTF-8) */
+/* A input -> the record (UTF-16 strings; A strings are in the ANSI code page) */
 wstr from_a(const char *s) { wstr r; if (!s) return r; int n = tt_acp_to_utf16(s, -1, NULL, 0); if (n > 0) { r.resize((size_t)n); tt_acp_to_utf16(s, -1, r.data(), n); while (!r.empty() && !r.back()) r.pop_back(); } return r; }
 ostr ofrom_a(const char *s) { ostr o; if (s) { o.set = true; o.s = from_a(s); } return o; }
 wstr in_str(const WCHAR *s) { return wcopy(s); }

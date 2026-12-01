@@ -801,7 +801,9 @@ const tt_nls_locale *tt_nls_from_crt(const char *s, UINT *cp, bool *ok)
     const tt_nls_locale *loc = nullptr;
     if (char *dot = strrchr(ls, '.')) {
         const char *c = dot + 1;
-        if (!strcasecmp(c, "utf8") || !strcasecmp(c, "utf-8") || !strcasecmp(c, "acp") || !strcasecmp(c, "ocp")) *cp = 65001;
+        if (!strcasecmp(c, "utf8") || !strcasecmp(c, "utf-8")) *cp = 65001;
+        else if (!strcasecmp(c, "acp")) *cp = tt_acp;     /* bug: UTF-8 whatever GetACP said */
+        else if (!strcasecmp(c, "ocp")) *cp = tt_oemcp;
         else { char *e; unsigned long v = strtoul(c, &e, 10); if (*e || !v || v > 65535) { *ok = false; return nullptr; } *cp = (UINT)v; }
         *dot = 0;
     }

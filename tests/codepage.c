@@ -581,6 +581,15 @@ static int test_ansi(UINT cp, const char *arg)
         CHECK(mbtowc(&wc, "\x82\xa0", 2) == 2 && wc == 0x3042 && mbtowc(&wc, "\x82", 1) == -1 && mblen("\xb1", 1) == 1);
         CHECK(setlocale(LC_ALL, "C") != NULL);
     } else CHECK(!_ismbblead(0xe4));
+    {   /* ".ACP" is the ANSI code page (bug: UTF-8 whatever GetACP said) */
+        char want[16]; snprintf(want, sizeof want, ".%u", cp);
+        const char *r = setlocale(LC_CTYPE, ".ACP");
+        CHECK(r && strstr(r, want) != NULL);
+        wchar_t wc = 0;
+        if (cp == 1252) CHECK(mbtowc(&wc, "\x80", 1) == 1 && wc == 0x20ac);
+        else CHECK(mbtowc(&wc, "\x82\xa0", 2) == 2 && wc == 0x3042);
+        CHECK(setlocale(LC_ALL, "C") != NULL);
+    }
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CODEPAGE ANSI OK\n");
     return 0;
