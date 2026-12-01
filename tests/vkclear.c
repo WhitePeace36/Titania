@@ -310,7 +310,7 @@ int main(int argc, char **argv)
         if (chan < 0 || (chan | 1) != 0x3F) { printf("VKCLEAR FAIL (a wrong presenter: owner answers %#x, expected 0x3f)\n", chan); return 1; }
         if (so != -1 && so != 0xFFF) { printf("VKCLEAR FAIL (DRM syncobj helpers %#x, expected 0xfff)\n", so); return 1; }
         /* bit 0 and 4: a late XP_RELEASE for an earlier present of an image must not free it again */
-        if (dr != 0x1FF) { printf("VKCLEAR FAIL (the owner's messages, wrong and late ones: %#x, expected 0x1ff)\n", dr); return 1; }
+        if (dr != 0x3FF) { printf("VKCLEAR FAIL (the owner's messages, wrong and late ones: %#x, expected 0x3ff)\n", dr); return 1; }
         if (xp(NULL, 0) != -1 || xp((HWND)(ULONG_PTR)0x7FFF0004, 0) != -1 || xp(GetDesktopWindow(), 0) != -1) { printf("VKCLEAR FAIL (a channel to no window)\n"); return 1; }
         if (xp(NULL, 5) != -1 || xp(NULL, -1) != -1) { printf("VKCLEAR FAIL (no such TitaniaXpTest)\n"); return 1; }
     }

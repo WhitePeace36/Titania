@@ -591,7 +591,7 @@ bool so_signal(int drm, uint32_t timeline, uint64_t point)
 /* `point` of `timeline` becomes the fence in `sync_file` (< 0: it is signalled now). If the kernel
  * refuses the fence, the point is signalled once the fence is: a wait, but never a point that stays
  * unsignalled (the compositor would wait for it for good). */
-bool so_set_point(int drm, uint32_t carrier, uint32_t timeline, uint64_t point, int sync_file)
+bool so_set_point(int drm, uint32_t carrier, uint32_t timeline, uint64_t point, int sync_file, bool *waited = NULL)
 {
     if (!timeline || !point) return false;
     if (sync_file >= 0) {
@@ -599,6 +599,7 @@ bool so_set_point(int drm, uint32_t carrier, uint32_t timeline, uint64_t point, 
         struct drm_syncobj_transfer t = {}; t.src_handle = carrier; t.dst_handle = timeline; t.dst_point = point;
         if (carrier && xioctl(drm, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &in) == 0 && xioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &t) == 0) return true;
         pollfd p = { sync_file, POLLIN, 0 };
+        if (waited) *waited = true;   /* a wait for the GPU on the CPU after all */
         int k; do k = poll(&p, 1, 10000); while (k < 0 && errno == EINTR);
     }
     return so_signal(drm, timeline, point);
@@ -758,7 +759,15 @@ bool drain(rswap *r, int timeout_ms)
             /* explicit sync: only the present it names (a late answer for an earlier present of the
              * image must not free the one the compositor has now) */
             if (!r->sync) i.free_ = true;
-            else if (m.point && m.point == i.point) { i.free_ = true; i.point = 0; }
+            else if (m.point && m.point == i.point) {
+                /* The frame was never committed, so the compositor will not signal this point. If it
+                 * is registered with the eventfd, we signal it on our own timeline: the registration
+                 * goes away with it instead of staying until the image is next shown (ten a second
+                 * piled up while the window was hidden or blocked). The compositor's later points
+                 * are higher, the timeline stays monotonic. */
+                if (i.watched == m.point && i.release) so_signal(sync_drm(), i.release, m.point);
+                i.free_ = true; i.point = 0;
+            }
         }
         timeout_ms = 0;
     }
@@ -876,7 +885,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     sc.imageExtent = { 1, 1 };
     if (rswap *old = rswap_of(ci->oldSwapchain)) sc.oldSwapchain = old->shadow;
     if (ok) ok = tt_real_vkCreateSwapchainKHR(dev, &sc, NULL, &r->shadow) == VK_SUCCESS;
-    if (!ok) { rswap_free(r, dev); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    if (!ok) { bool gone = r->lost; rswap_free(r, dev); return gone ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_OUT_OF_DEVICE_MEMORY; }   /* the owner went away meanwhile, or no images */
     { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
     TT_TRACE("vkCreateSwapchainKHR: %ux%u, %u images into window %p of another process, %s\n", r->w, r->h, count, hwnd,
              r->sync ? r->evfd >= 0 ? "explicit sync (DRM syncobj timelines)" : "explicit sync (DRM syncobj timelines, timed waits)" : "implicit sync");
@@ -1014,7 +1023,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
     VkDevice dev = first->d->dev;
     bool stats = tt_xp_stats();
     uint64_t wall0 = stats ? clock_ns(CLOCK_MONOTONIC) : 0, cpu0 = stats ? clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
-    bool cpu_wait = false;
+    bool cpu_wait = false, waited = false;   /* waited: one of the fallbacks waited although nothing should */
     for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) { rswap *r = rswap_of(pi->pSwapchains[i]); cpu_wait = !r || !r->sync; }
     std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages.data() };
@@ -1031,8 +1040,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
     }
     if (stats) {
         pollfd sp = { sync_file, POLLIN, 0 };
-        if (cpu_wait) first->st_waits++;
-        else if (sync_file >= 0 && poll(&sp, 1, 0) == 0) first->st_pending++;
+        if (!cpu_wait && sync_file >= 0 && poll(&sp, 1, 0) == 0) first->st_pending++;
     }
     VkResult worst = VK_SUCCESS;
     /* VK_KHR_swapchain_maintenance1 present fences: the presents' resources are free again once the
@@ -1055,7 +1063,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
             if (r->sync && !r->lost) {
                 m.point = ++r->serial;
                 /* a point that cannot be made would hold the owner's surface up for good: nothing is sent */
-                if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file)) r->lost = true;
+                if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file, &waited)) r->lost = true;
                 else if (m.id < r->images.size()) r->images[m.id].point = m.point;
             }
             if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
@@ -1065,6 +1073,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
                 int pfd = -1;
                 if (sync_file >= 0 && (pfd = fcntl(sync_file, F_DUPFD_CLOEXEC, 0)) < 0) {   /* no fd to give it: the fence may only be signalled once the work is done */
                     pollfd wp = { sync_file, POLLIN, 0 };
+                    waited = true;
                     int k; do k = poll(&wp, 1, 10000); while (k < 0 && errno == EINTR);
                 }
                 VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, pf->pFences[i], VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, pfd };
@@ -1089,6 +1098,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
     if (stats) {
         uint64_t wall = clock_ns(CLOCK_MONOTONIC) - wall0, cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu0;
         first->st_n++; first->st_wall += wall; first->st_cpu += cpu;
+        if (cpu_wait || waited) first->st_waits++;
         if (wall > first->st_wall_max) first->st_wall_max = wall;
         if (cpu > first->st_cpu_max) first->st_cpu_max = cpu;
     }
@@ -1214,6 +1224,20 @@ int tt_xp_test(HWND hwnd, int what)
         if (sent && say(XP_RELEASE, 0, 6) && im[0].free_) r |= 64;
         s->sync = false; im[1].free_ = false;   /* implicit sync: any release of the image, as before */
         if (say(XP_RELEASE, 1, 0) && im[1].free_ && !s->lost) r |= 128;
+        /* a release for a point that is registered with the eventfd retires the registration: the
+         * point is signalled on our own release timeline (the eventfd fires), and only then */
+        int tdrm = sync_drm(), ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        uint32_t tl = tdrm >= 0 ? so_create(tdrm) : 0;
+        uint64_t v = 0, p7 = 7, p8 = 8;
+        if (tl && so_eventfd(tdrm, tl, 7, ev) && so_eventfd(tdrm, tl, 8, ev)) {
+            s->sync = true; im[0].release = tl; im[0].free_ = false; im[0].point = 7; im[0].watched = 7;
+            bool quiet = say(XP_RELEASE, 0, 6) && read(ev, &v, sizeof v) < 0 && so_wait(tdrm, &tl, &p7, 1, 0) == -1;   /* not for another present's answer */
+            pollfd pe = { ev, POLLIN, 0 };
+            if (quiet && say(XP_RELEASE, 0, 7) && im[0].free_ && poll(&pe, 1, 1000) == 1 && so_wait(tdrm, &tl, &p7, 1, 0) == 0 && so_wait(tdrm, &tl, &p8, 1, 0) == -1) r |= 512;
+            im[0].release = 0;
+        } else r |= 512;   /* no render node, or a kernel without DRM_IOCTL_SYNCOBJ_EVENTFD: nothing is ever registered */
+        so_destroy(tdrm, tl);
+        if (ev >= 0) close(ev);
         close(sv[1]);   /* the owner is gone */
         if (!drain(s, 200) && s->lost) r |= 256;
         close(sv[0]);
@@ -1236,12 +1260,13 @@ int tt_xp_test(HWND hwnd, int what)
         uint64_t v = 0;
         bool watched = so_eventfd(drm, tl, 1, ev);
         if (!so_eventfd(drm, 0, 1, ev) && !so_eventfd(drm, tl, 1, -1) && (!watched || (read(ev, &v, sizeof v) < 0 && errno == EAGAIN))) r |= 16;   /* no handle, no eventfd; quiet before the signal */
-        if (so_set_point(drm, carrier, tl, 1, -1) && so_wait(drm, &tl, &p1, 1, 0) == 0 && so_wait(drm, &tl, &p2, 1, 0) == -1) r |= 32;   /* signalled now; the next point is not */
+        bool cpuw = false, cpuw1 = false;   /* whether it waited for a fence on the CPU (TITANIA_XP_STATS counts that) */
+        if (so_set_point(drm, carrier, tl, 1, -1, &cpuw1) && !cpuw1 && so_wait(drm, &tl, &p1, 1, 0) == 0 && so_wait(drm, &tl, &p2, 1, 0) == -1) r |= 32;   /* signalled now; the next point is not */
         pollfd pe = { ev, POLLIN, 0 };
         if (!watched || (poll(&pe, 1, 1000) == 1 && read(ev, &v, sizeof v) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
         /* a sync file that is none (the kernel refuses it): the point is still signalled, never left pending */
         int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (so_set_point(drm, carrier, tl, 2, nul) && so_wait(drm, &tl, &p2, 1, 0) == 0) r |= 128;
+        if (so_set_point(drm, carrier, tl, 2, nul, &cpuw) && cpuw && so_wait(drm, &tl, &p2, 1, 0) == 0) r |= 128;   /* ... and says that it waited */
         close(nul);
         /* a real fence: a point exported as a sync file and carried into the next one */
         struct drm_syncobj_transfer tr = {}; tr.src_handle = tl; tr.src_point = 2; tr.dst_handle = carrier;
