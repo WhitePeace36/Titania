@@ -1316,6 +1316,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
     char ovr = only_builtin ? 0 : dll_override(lname);
     if (ovr == 'b' && builtin_group(lname)) only_builtin = true;
+    /* Microsoft's 64-bit XAudio2 2.0-2.7 (DirectX redistributable, 2010) packs heap pointers into 43 bits in its
+     * lock-free lists, as Windows 7 allowed; Titania's 64-bit allocations lie above 8 TB, so that DLL crashes.
+     * Titania's builtin serves those names in 64-bit processes (TITANIA_DLLOVERRIDES=xaudio2_7=n still forces the
+     * native file); the 32-bit DLLs have no such limit and win as usual. */
+    if (TT_64 && ovr != 'n' && !strncmp(lname, "xaudio2_", 8) && lname[8] >= '0' && lname[8] <= '7' && !lname[9]) only_builtin = true;
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
