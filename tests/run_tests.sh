@@ -767,6 +767,7 @@ run "clipboard (text and image synthesis, delayed rendering, owners, listeners, 
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
 run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env -u WAYLAND_DISPLAY TITANIA_TEST_HOOKS=1 ../titania repaint.exe
+run "rawinput (RegisterRawInputDevices/GetRegisteredRawInputDevices, GetRawInputBuffer batches and WOW64 blocks, a raw input thread, RIDEV_NOLEGACY/PAGEONLY/EXCLUDE/DEVNOTIFY, per-device targets)" "RAWINPUT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania rawinput.exe
 # keyboard layouts on a German xkb keymap from the environment (no compositor)
 run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, VkKeyScan, ToUnicode/ToAscii with AltGr and dead keys, AltGr as Ctrl+Alt messages, Load/ActivateKeyboardLayout, GetKeyNameText)" "KEYBOARD OK" \
     env -u WAYLAND_DISPLAY -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS XKB_DEFAULT_LAYOUT=de TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe

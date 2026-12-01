@@ -276,7 +276,6 @@ static HWND focus_hwnd, active_hwnd, capture_hwnd;
 static int show_cursor_count = 0;
 static HCURSOR current_cursor = (HCURSOR)(uintptr_t)32512;
 static RECT clip_rect; static bool clip_active;
-static bool raw_mouse, raw_keyboard; static HWND raw_target;
 static uint8_t key_state[256];             /* bit 7 = down, bit 0 = toggled */
 static uint32_t current_dpi_ctx(void);
 static __thread int thread_dpi_hosting;
@@ -2852,31 +2851,71 @@ void tt_user_on_focus(tt_window *w, bool focused)
 }
 
 
-/* raw input ring: HRAWINPUT = index into this ring (so GetRawInputData works from WM_INPUT) */
+/* raw input ring: an HRAWINPUT is 0x52000000 | a 24-bit sequence number whose low bits index this ring
+ * (so GetRawInputData works from WM_INPUT). The ring is as large as a message queue; an entry
+ * remembers its sequence number, so a handle whose data was overwritten, or taken out by
+ * GetRawInputBuffer, is ERROR_INVALID_HANDLE (bug: 1024 entries, no check: after a burst of
+ * high-rate mouse input an old WM_INPUT read a newer event's data) */
 typedef struct { DWORD dwType, dwSize; HANDLE hDevice; WPARAM wParam; union { struct { USHORT usFlags, pad; USHORT usButtonFlags, usButtonData; ULONG ulRawButtons; LONG lLastX, lLastY; ULONG ulExtraInformation; } mouse; struct { USHORT MakeCode, Flags, Reserved, VKey; UINT Message; ULONG ExtraInformation; } kb; } d; } RAWINPUT;
-#define RAW_RING 1024
+#define RAW_RING 4096                                       /* divides 1 << 24 */
 static RAWINPUT raw_ring[RAW_RING];
-static uint32_t raw_next;
+static uint32_t raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
+static uint32_t raw_next = 1;
 static pthread_mutex_t raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static double raw_acc_x, raw_acc_y;
+static __thread bool in_send_input;                         /* raw input from SendInput carries its dwExtraInfo */
 
 static HANDLE raw_push(const RAWINPUT *ri)
 {
     pthread_mutex_lock(&raw_lock);
-    uint32_t i = raw_next++ % RAW_RING;
+    uint32_t seq = raw_next++ & 0xFFFFFF;
+    if (!seq) seq = raw_next++ & 0xFFFFFF;
+    uint32_t i = seq % RAW_RING;
     raw_ring[i] = *ri;
+    raw_tag[i] = seq;
     pthread_mutex_unlock(&raw_lock);
-    return (HANDLE)(uintptr_t)(0x52000000u + i);
+    return (HANDLE)(uintptr_t)(0x52000000u | seq);
+}
+/* the data of an HRAWINPUT (take: GetRawInputBuffer removes it); false if the handle is not (or no longer) valid */
+static bool raw_get(HANDLE h, RAWINPUT *out, bool take)
+{
+    uintptr_t v = (uintptr_t)h;
+    if ((v & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(v & 0xFFFFFF)) return false;
+    uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
+    pthread_mutex_lock(&raw_lock);
+    bool ok = raw_tag[i] == seq;
+    if (ok) { *out = raw_ring[i]; if (take) raw_tag[i] = 0; }
+    pthread_mutex_unlock(&raw_lock);
+    return ok;
 }
 
+enum : DWORD { RIDEV_REMOVE = 0x1, RIDEV_EXCLUDE = 0x10, RIDEV_PAGEONLY = 0x20, RIDEV_NOLEGACY = 0x30, RIDEV_INPUTSINK = 0x100,
+               RIDEV_CAPTUREMOUSE = 0x200, RIDEV_NOHOTKEYS = 0x200, RIDEV_APPKEYS = 0x400, RIDEV_EXINPUTSINK = 0x1000, RIDEV_DEVNOTIFY = 0x2000 };
+/* where raw mouse / keyboard input goes (from the registrations, RegisterRawInputDevices) */
+struct raw_route { bool on; DWORD flags; HWND target; };
+static raw_route raw_mouse_rt, raw_kbd_rt;
+
+/* WM_INPUT to the registration's target (the focus window without one). A process without the
+ * foreground gets raw input only with RIDEV_(EX)INPUTSINK, as RIM_INPUTSINK (bug: one target for every
+ * device, the last one registered, and always RIM_INPUT) */
 static void post_raw(RAWINPUT *ri)
 {
-    tt_window *t = tt_window_get(raw_target ? raw_target : focus_hwnd);
+    raw_route rt = ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt;
+    if (!rt.on) return;
+    bool fg = tt_window_get(active_hwnd) != NULL;
+    if (!fg && !(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
+    tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
+    if (!t) t = tt_window_get(focus_hwnd);
     if (!t) t = tt_window_get(active_hwnd);
     if (!t) return;
+    ri->wParam = fg ? 0 /* RIM_INPUT */ : 1 /* RIM_INPUTSINK */;
+    if (in_send_input) { if (ri->dwType == 0) ri->d.mouse.ulExtraInformation = (ULONG)injected_extra; else ri->d.kb.ExtraInformation = (ULONG)injected_extra; }
     HANDLE h = raw_push(ri);
-    queue_input(t->thread, t->hwnd, WM_INPUT, 0 /* RIM_INPUT */, (LPARAM)h);
+    queue_input(t->thread, t->hwnd, WM_INPUT, ri->wParam, (LPARAM)h);
 }
+/* RIDEV_NOLEGACY: the device makes no window messages (WM_KEY*, WM_CHAR; WM_MOUSEMOVE, buttons, wheel,
+ * also the WM_MOUSEMOVE of SetCursorPos), as in Wine's Windows-verified tests (bug: they all came) */
+static bool raw_nolegacy(const raw_route &r) { return r.on && (r.flags & 0x30) == RIDEV_NOLEGACY; }
 
 void tt_dinput_keyboard(unsigned dik, bool down);                     /* dinput.cpp */
 void tt_dinput_mouse_move(double dx, double dy);
@@ -2917,7 +2956,7 @@ static bool key_is_sys(uint8_t vk, bool down)
 }
 static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was, bool sys, uint64_t xc)
 {
-    if (!w) return;
+    if (!w || raw_nolegacy(raw_kbd_rt)) return;
     bool alt = key_state[0x12] & 0x80;
     LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
     queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), generic_vk(vk), lp, false, xc);
@@ -3001,14 +3040,14 @@ static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, b
         if (!repeat) tt_dinput_keyboard(0x1D, down);
         set_key_state(0xA2, down);
         altgr_ctrl = down;
-        if (raw_keyboard) post_raw_key(0x1D, false, 0x11, down);
+        if (raw_kbd_rt.on) post_raw_key(0x1D, false, 0x11, down);
         post_key(w, 0xA2, 0x1D, false, down, cwas);
     }
     if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
     if (!vk) return;
     bool was = key_state[vk] & 0x80;
     set_key_state(vk, down);
-    if (raw_keyboard) post_raw_key(scan, ext, generic_vk(vk), down);
+    if (raw_kbd_rt.on) post_raw_key(scan, ext, generic_vk(vk), down);
     if (!w) return;
     bool sys = key_is_sys(vk, down);
     post_key_msg(w, vk, scan, ext, down, was, sys, down ? key_chars(evdev, vk, utf32, sys) : 0);
@@ -3054,6 +3093,7 @@ static tt_window *deepest_child(tt_window *w, POINT pt);
  * toplevel w; the latter is hit-tested when the thread retrieves it (hit_test_input). */
 static void post_mouse(tt_window *w, UINT msg, WPARAM extra)
 {
+    if (raw_nolegacy(raw_mouse_rt)) return;
     tt_window *t = tt_window_get(capture_hwnd);
     bool hw = !t;
     if (!t) t = w ? deepest_child(w, cursor_pos) : NULL;
@@ -3088,7 +3128,7 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
 {
     note_input();
     tt_dinput_mouse_move(udx, udy);                                    /* DirectInput reports unaccelerated motion */
-    if (raw_mouse) {
+    if (raw_mouse_rt.on) {
         /* raw input is unaccelerated, integer counts; keep fractional remainders */
         raw_acc_x += udx; raw_acc_y += udy;
         LONG ix = (LONG)raw_acc_x, iy = (LONG)raw_acc_y;
@@ -3121,16 +3161,16 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
     }
     if (down) key_state[vk] |= 0x80; else key_state[vk] &= ~0x80;
     tt_dinput_mouse_button((int)(button - 0x110), down);
-    if (raw_mouse) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = raw_flag; post_raw(&ri); }
+    if (raw_mouse_rt.on) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = raw_flag; post_raw(&ri); }
     post_mouse(w, msg, extra);
 }
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 {
     note_input();
     if (!horizontal) tt_dinput_mouse_wheel(value120);
-    if (raw_mouse) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
+    if (raw_mouse_rt.on) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
-    if (!t) return;
+    if (!t || raw_nolegacy(raw_mouse_rt)) return;
     LPARAM lp = (LPARAM)(((cursor_pos.y & 0xFFFF) << 16) | (cursor_pos.x & 0xFFFF));   /* wheel uses screen coords */
     queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp);
 }
@@ -3543,37 +3583,167 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
 
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
+/* the process's registrations, sorted by usage page and usage as GetRegisteredRawInputDevices reports them */
+static std::vector<RAWINPUTDEVICE> raw_regs;
+/* the route of the generic desktop usage u (2 mouse, 6 keyboard): its own registration, else a
+ * RIDEV_PAGEONLY registration of the page unless the usage has RIDEV_EXCLUDE (under raw_lock) */
+static raw_route raw_route_of(USHORT u)
+{
+    raw_route r = {};
+    const RAWINPUTDEVICE *page = nullptr;
+    for (const RAWINPUTDEVICE &d : raw_regs) {
+        if (d.usUsagePage != 1) continue;
+        if (d.usUsage == u) {
+            if ((d.dwFlags & 0x30) == RIDEV_EXCLUDE) return r;
+            r.on = true; r.flags = d.dwFlags; r.target = d.hwndTarget;
+            return r;
+        }
+        if (d.usUsage == 0 && (d.dwFlags & 0x30) == RIDEV_PAGEONLY) page = &d;
+    }
+    if (page) { r.on = true; r.flags = page->dwFlags & ~(DWORD)0x30; r.target = page->hwndTarget; }
+    return r;
+}
+static std::vector<tt_joy_info> raw_joysticks(void);
+static USHORT raw_joy_usage(const tt_joy_info &j) { return tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4; }
+/* RIDEV_DEVNOTIFY with a target: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL) for every device of the usage
+ * that is there already, posted to the target */
+static void raw_notify_present(const RAWINPUTDEVICE &d)
+{
+    tt_window *w = tt_window_get(d.hwndTarget);
+    if (!w || d.usUsagePage != 1) return;
+    if (d.usUsage == 2) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, 1 /* GIDC_ARRIVAL */, (LPARAM)1);
+    else if (d.usUsage == 6) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)2);
+    else if (d.usUsage == 4 || d.usUsage == 5)
+        for (const tt_joy_info &j : raw_joysticks())
+            if (raw_joy_usage(j) == d.usUsage) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)(uintptr_t)(0x100 + j.id));
+}
+/* RegisterRawInputDevices as Wine's Windows-verified tests have it: every entry is checked before any
+ * is applied (RIDEV_INPUTSINK needs a target, RIDEV_REMOVE must not have one), a usage registered
+ * again replaces its entry, RIDEV_REMOVE drops it (bug: no checks, nothing kept per usage, the last
+ * target for every device, no RIDEV_NOLEGACY / RIDEV_DEVNOTIFY / RIDEV_PAGEONLY / RIDEV_EXCLUDE) */
 static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, UINT sz)
 {
-    (void)sz;
+    if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && !d) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     for (UINT i = 0; i < n; i++) {
-        if (d[i].usUsagePage != 1) continue;
-        bool remove = d[i].dwFlags & 0x1;   /* RIDEV_REMOVE */
-        if (d[i].usUsage == 2) raw_mouse = !remove;
-        if (d[i].usUsage == 6) raw_keyboard = !remove;
-        if (d[i].hwndTarget) raw_target = d[i].hwndTarget;
+        if ((d[i].dwFlags & RIDEV_INPUTSINK) && !d[i].hwndTarget) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if ((d[i].dwFlags & RIDEV_REMOVE) && d[i].hwndTarget) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    TT_TRACE("raw input: mouse=%d keyboard=%d\n", raw_mouse, raw_keyboard);
+    std::vector<RAWINPUTDEVICE> notify;
+    pthread_mutex_lock(&raw_lock);
+    for (UINT i = 0; i < n; i++) {
+        size_t pos = 0;
+        while (pos < raw_regs.size() && (raw_regs[pos].usUsagePage < d[i].usUsagePage ||
+               (raw_regs[pos].usUsagePage == d[i].usUsagePage && raw_regs[pos].usUsage < d[i].usUsage))) pos++;
+        bool same = pos < raw_regs.size() && raw_regs[pos].usUsagePage == d[i].usUsagePage && raw_regs[pos].usUsage == d[i].usUsage;
+        if (d[i].dwFlags & RIDEV_REMOVE) { if (same) raw_regs.erase(raw_regs.begin() + (ptrdiff_t)pos); continue; }
+        if ((d[i].dwFlags & RIDEV_DEVNOTIFY) && d[i].hwndTarget) notify.push_back(d[i]);
+        if (same) raw_regs[pos] = d[i];
+        else raw_regs.insert(raw_regs.begin() + (ptrdiff_t)pos, d[i]);
+    }
+    raw_mouse_rt = raw_route_of(2);
+    raw_kbd_rt = raw_route_of(6);
+    pthread_mutex_unlock(&raw_lock);
+    for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r);
+    TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", raw_mouse_rt.on, (unsigned)raw_mouse_rt.flags, raw_kbd_rt.on, (unsigned)raw_kbd_rt.flags);
     return TRUE;
 }
+static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
+{
+    if (sz != sizeof(RAWINPUTDEVICE) || !n || (d && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    pthread_mutex_lock(&raw_lock);
+    UINT cap = *n, count = (UINT)raw_regs.size();
+    *n = count;
+    if (d && cap >= count && count) memcpy(d, raw_regs.data(), count * sizeof *d);
+    pthread_mutex_unlock(&raw_lock);
+    if (!d) return 0;
+    if (cap < count) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    return count;
+}
+static UINT raw_data_size(const RAWINPUT &ri) { return ri.dwType == 0 ? 24u : 16u; }   /* RAWMOUSE / RAWKEYBOARD */
 static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
 {
-    uintptr_t v = (uintptr_t)h;
     /* sizes of this architecture's RAWINPUTHEADER (16/24 bytes) and RAWMOUSE/RAWKEYBOARD; a wrong
      * cbSizeHeader is ERROR_INVALID_PARAMETER (bug: the 64-bit sizes were hard-coded, so every
-     * 32-bit program got ERROR_INVALID_HANDLE and no raw input) */
+     * 32-bit program got ERROR_INVALID_HANDLE and no raw input). The handle is checked first, an
+     * unknown command after the header size (Wine's order; bug: any command was RID_INPUT) */
     const UINT hsize = (UINT)offsetof(RAWINPUT, d);
-    if (hdr != hsize) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
-    if (v < 0x52000000u || v >= 0x52000000u + RAW_RING) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
-    RAWINPUT *ri = &raw_ring[v - 0x52000000u];
-    UINT need = cmd == 0x10000005 /* RID_HEADER */ ? hsize : hsize + (ri->dwType == 0 ? 24u : 16u);
+    RAWINPUT ri;
+    if (!raw_get(h, &ri, false)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    if (hdr != hsize || (cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT full = hsize + raw_data_size(ri), need = cmd == 0x10000005 ? hsize : full;
     if (!data) { *size = need; return 0; }
     if (*size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
-    memcpy(data, ri, need);
-    ((RAWINPUT *)data)->dwSize = need;
+    ri.dwSize = full;                                        /* the whole event's size, also in RID_HEADER */
+    memcpy(data, &ri, need);
     return need;
 }
-static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr) { (void)data; (void)hdr; *size = 0; return 0; }
+/* GetRawInputBuffer: the WM_INPUT messages of the calling thread's queue, oldest first, taken out of
+ * the queue as they are copied. As on Windows (Wine's tests and server): the blocks always have the
+ * 64-bit layout (a 24-byte header; 32-bit processes are WOW64 ones here), each 8-byte aligned; without
+ * a buffer *size is the size of the first block; a block that does not fit stops the copy, and the
+ * call fails with ERROR_INSUFFICIENT_BUFFER (the block's size in *size) if *size is not larger than
+ * it, even when blocks were copied, which are gone then; when everything was copied, *size must
+ * exceed sizeof(RAWINPUT) of 64-bit Windows (48), the same quirk; GetMessageTime becomes the last
+ * block's time (bug: a stub that returned nothing, so SDL3's raw input thread and other batched
+ * readers never saw mouse input) */
+static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
+{
+    if (hdr != (UINT)offsetof(RAWINPUT, d) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    const UINT ohdr = 24, big = 48;                          /* RAWINPUTHEADER and sizeof(RAWINPUT) of 64-bit Windows */
+    struct tt_msgq *q = my_queue();
+    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }   /* the polling case */
+    UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
+    DWORD time = 0;
+    bool found = false;
+    pthread_mutex_lock(&q->lock);
+    int w = q->head;
+    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+        bool keep = true;
+        if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
+            RAWINPUT ri;
+            if (!data) {                                     /* the size of the first block only */
+                if (!raw_get((HANDLE)q->ring[r].lParam, &ri, false)) goto copy;
+                next = ohdr + raw_data_size(ri); found = true;
+                goto copy;
+            }
+            if (!raw_get((HANDLE)q->ring[r].lParam, &ri, false)) keep = false;   /* its data is gone: drop it */
+            else {
+                UINT bsize = ohdr + raw_data_size(ri);
+                if (total + bsize > room) next = bsize;
+                else {
+                    raw_get((HANDLE)q->ring[r].lParam, &ri, true);
+                    uint8_t *o = (uint8_t *)data + total;
+                    DWORD hd[2] = { ri.dwType, bsize };
+                    uint64_t dev = (uint64_t)(uintptr_t)ri.hDevice, wp = (uint64_t)ri.wParam;
+                    memcpy(o, hd, 8); memcpy(o + 8, &dev, 8); memcpy(o + 16, &wp, 8);
+                    memcpy(o + ohdr, &ri.d, bsize - ohdr);
+                    total += (bsize + 7) & ~7u;
+                    time = q->ring[r].time;
+                    count++;
+                    keep = false;
+                }
+            }
+        }
+    copy:
+        if (keep) {
+            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; }
+            w = (w + 1) % QMAX;
+        }
+    }
+    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+    if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
+    pthread_mutex_unlock(&q->lock);
+    if (!data) { *size = found ? next : 0; return 0; }
+    if (count) last_msg_time = time;
+    if (!next) {
+        if (!count) { *size = 0; return 0; }
+        next = big;
+    }
+    if (max <= next) { *size = next; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    return count;
+}
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
  * (0x100 + its joystick id), named like Windows names them (XInput pads with "IG_") */
@@ -3651,8 +3821,9 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
 }
 static WINAPI UINT tt_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, UINT *size) { return raw_device_info(dev, cmd, data, size, true); }
 static WINAPI UINT tt_GetRawInputDeviceInfoA(HANDLE dev, UINT cmd, void *data, UINT *size) { return raw_device_info(dev, cmd, data, size, false); }
-static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz) { (void)d; (void)sz; *n = 0; return 0; }
-static WINAPI LRESULT tt_DefRawInputProc(void *p, int n, UINT h) { (void)p; (void)n; (void)h; return 0; }
+/* DefRawInputProc frees nothing here (raw input data lives in the ring); a wrong header size is -1,
+ * without an error code (Wine's Windows-verified test; bug: always 0) */
+static WINAPI LRESULT tt_DefRawInputProc(void *p, int n, UINT h) { (void)p; (void)n; return h == (UINT)offsetof(RAWINPUT, d) ? 0 : -1; }
 /* TrackMouseEvent: WM_MOUSELEAVE when the cursor leaves the tracked window (checked on every cursor move),
  * WM_MOUSEHOVER after it rests within the hover rectangle (a timer thread; posting is thread-safe) */
 struct TRACKMOUSEEVENT_ { DWORD cbSize, dwFlags; HWND hwndTrack; DWORD dwHoverTime; };
@@ -3811,7 +3982,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
         else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; track_motion(); }
         tt_dinput_mouse_move(ddx, ddy);
-        if (raw_mouse && (ddx || ddy)) {
+        if (raw_mouse_rt.on && (ddx || ddy)) {
             RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
             ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
             ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
@@ -3836,11 +4007,13 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     note_input();
+    in_send_input = true;
     for (UINT i = 0; i < n; i++) {
         if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
         else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
         /* INPUT_HARDWARE: no device-specific messages to deliver */
     }
+    in_send_input = false;
     return n;
 }
 static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e)
