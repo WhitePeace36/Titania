@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fnmatch.h>
@@ -1742,9 +1744,79 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
 static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { DWORD l = (DWORD)tt_wcslen(s); if (l >= n) return l + 1; memmove(d, s, (l + 1) * 2); return l; }
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { return tt_GetLongPathNameW(s, d, n); }
 static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n) { return copy_out_u8(s, d, n); }   /* already in the caller's code page */
-static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r) { (void)r; return 3; /* DRIVE_FIXED */ }
-static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { (void)r; return 3; }
-static WINAPI DWORD tt_GetLogicalDrives(void) { return (1u << 2) | (1u << 25); }   /* C: and Z: */
+/* drives: C: (drive_c), Z: (the host's /) and every prefix dosdevices/<letter>: link that leads to a directory */
+static bool drive_present(int i)
+{
+    if (i == 2 || i == 25) return true;
+    char link[PATH_MAX]; struct stat st;
+    snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, 'a' + i);
+    return !stat(link, &st) && S_ISDIR(st.st_mode);
+}
+static WINAPI DWORD tt_GetLogicalDrives(void)
+{
+    DWORD m = 0;
+    for (int i = 0; i < 26; i++) if (drive_present(i)) m |= 1u << i;
+    return m;
+}
+/* the type of the volume a host directory is on: network file systems are DRIVE_REMOTE, optical ones
+ * DRIVE_CDROM, a file system on a block device the kernel marks removable (USB sticks, SD cards)
+ * DRIVE_REMOVABLE, anything else DRIVE_FIXED (tmpfs too: Windows has no RAM disks by default) */
+static UINT unix_drive_type(const char *u)
+{
+    struct statfs fs; struct stat st;
+    if (statfs(u, &fs) || stat(u, &st)) return 1;
+    switch ((unsigned long)fs.f_type) {
+    case 0x6969: case 0x517B: case 0xFF534D42: case 0xFE534D42: case 0x01021997: case 0x564C: case 0x6B414653: case 0x00C36400:
+        return 4;   /* NFS, SMB, CIFS, SMB2, 9p, NCP, AFS, Ceph */
+    case 0x9660: case 0x15013346:
+        return 5;   /* ISO 9660, UDF */
+    }
+    char sys[96], val[8] = "";
+    for (int up = 0; up < 2; up++) {   /* a partition's flag is on its disk */
+        snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
+        int fd = open(sys, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, val, sizeof val - 1);
+        close(fd);
+        if (n > 0 && val[0] == '1') return 2;
+        if (n > 0) break;
+    }
+    return 3;
+}
+/* GetDriveType: DRIVE_NO_ROOT_DIR (1) for a drive letter without a drive or a directory that does not
+ * exist; NULL is the current directory's drive; "C:" counts as "C:\" */
+static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
+{
+    WCHAR cur[MAX_PATH * 4];
+    if (!r) {
+        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
+        if (!n || n >= MAX_PATH * 4) return 0;   /* DRIVE_UNKNOWN */
+        if (cur[0] && cur[1] == ':') cur[3] = 0;
+        r = cur;
+    }
+    const WCHAR *p = r;
+    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') p += 4;
+    if (!p[0]) return 1;
+    if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {
+        if (!drive_present((p[0] | 0x20) - 'a')) return 1;
+        if (!p[2] || ((p[2] == '\\' || p[2] == '/') && !p[3])) {   /* the root itself */
+            char root[] = "C:\\";
+            root[0] = (char)p[0];
+            char *u = tt_win_to_unix(root);
+            UINT t = u ? unix_drive_type(u) : 1;
+            free(u);
+            return t;
+        }
+    }
+    else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) return 1;   /* UNC: no network shares */
+    char *a = tt_w2u(p, -1), *u = tt_win_to_unix(a);
+    free(a);
+    struct stat st;
+    UINT t = u && !stat(u, &st) && S_ISDIR(st.st_mode) ? unix_drive_type(u) : 1;
+    free(u);
+    return t;
+}
+static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_u2w(r, -1) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
 static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
 {
     char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = tt_win_to_unix(a); free(a);

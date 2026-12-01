@@ -1640,6 +1640,38 @@ static void test_running_image(void)
     SCHECK(DeleteFileA("img_c.dll") && DeleteFileA("img_b.dll"));
 }
 
+/* GetDriveType / GetLogicalDrives: bug: every path was DRIVE_FIXED, missing drives and directories too */
+static int test_drive_types(void)
+{
+    int f = 0;
+#define DCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); f++; } } while (0)
+    DWORD m = GetLogicalDrives();
+    DCHECK((m & (1u << 2)) && (m & (1u << 25)));               /* C: and Z: */
+    char missing[] = "?:\\";
+    for (int i = 3; i < 25; i++) if (!(m & (1u << i))) { missing[0] = (char)('A' + i); break; }
+    DCHECK(missing[0] != '?');
+    DCHECK(GetDriveTypeA("C:\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeA("c:\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeA("C:") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeW(L"C:\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeW(L"\\\\?\\C:\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeA(NULL) == DRIVE_FIXED);                 /* the current directory's drive */
+    DCHECK(GetDriveTypeA("C:\\windows\\") == DRIVE_FIXED);      /* a directory: its volume */
+    DCHECK(GetDriveTypeA("Z:\\dev\\shm\\") == DRIVE_FIXED);     /* tmpfs is no RAM disk */
+    DCHECK(GetDriveTypeA(missing) == DRIVE_NO_ROOT_DIR);         /* no such drive */
+    missing[2] = 0;
+    DCHECK(GetDriveTypeA(missing) == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("C:\\no_such_dir_titania\\") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("C:\\windows\\system32\\kernel32.dll") == DRIVE_NO_ROOT_DIR);   /* a file is no root */
+    DCHECK(GetDriveTypeA("") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeW(L"\\\\no_server\\share\\") == DRIVE_NO_ROOT_DIR);
+    char strs[26 * 4 + 1];
+    DWORD n = GetLogicalDriveStringsA(sizeof strs, strs), bits = 0;
+    for (char *p = strs; p < strs + n && *p; p += strlen(p) + 1) bits |= 1u << ((*p | 0x20) - 'a');
+    DCHECK(n && bits == m);                                      /* the same drives */
+#undef DCHECK
+    return f;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
@@ -1741,6 +1773,7 @@ int main(int argc, char **argv) {
     test_copy_file();
     test_path_edges();
     test_running_image();
+    rf |= test_drive_types();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;
