@@ -57,8 +57,122 @@ static DWORD WINAPI churn(void *arg)
     return 0;
 }
 
-int main(void)
+/* HeapAlloc+HeapFree pairs on the process heap: ns per pair */
+static double bench_pairs(void)
 {
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+    double best = 1e9;
+    for (int r = 0; r < 5; r++) {
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 1000000; i++) { void *p = HeapAlloc(GetProcessHeap(), 0, 48); HeapFree(GetProcessHeap(), 0, p); }
+        QueryPerformanceCounter(&t1);
+        double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / 1e6;
+        if (ns < best) best = ns;
+    }
+    return best;
+}
+
+static void test_misuse(void)
+{
+    HANDLE h = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+    CHECK(h != NULL);
+    /* the CRT and the process heap's functions route a block to its executable heap */
+    void *e = HeapAlloc(h, 0, 64);
+    CHECK(e && _msize(e) == 64);
+    void *e2 = realloc(e, 4000);
+    CHECK(e2 && _msize(e2) == 4000 && run_code(e2, 11) == 11);
+    free(e2);
+    CHECK(!HeapValidate(h, 0, e2));
+    void *e3 = HeapAlloc(h, 0, 32);
+    CHECK(e3 && HeapSize(GetProcessHeap(), 0, e3) == 32);
+    CHECK(HeapFree(GetProcessHeap(), 0, e3));
+    CHECK(!HeapValidate(h, 0, e3));
+    /* LocalSize/LocalFree take a heap block as a fixed one */
+    void *e4 = HeapAlloc(h, 0, 24);
+    CHECK(e4 && LocalSize(e4) == 24);
+    CHECK(LocalFree(e4) == NULL);
+    /* a second free is refused */
+    void *e5 = HeapAlloc(h, 0, 40);
+    CHECK(e5 && HeapFree(h, 0, e5));
+    SetLastError(0xdeadbeef);
+    CHECK(!HeapFree(h, 0, e5) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a size nobody can have: NULL, the block stays as it was */
+    unsigned char *e6 = HeapAlloc(h, 0, 100);
+    CHECK(e6 != NULL);
+    if (e6) {
+        CHECK(run_code(e6, 21) == 21);
+        CHECK(HeapReAlloc(h, 0, e6, ~(SIZE_T)0 - 64) == NULL);
+        CHECK(HeapReAlloc(h, 0, e6, ~(SIZE_T)0 / 2) == NULL);
+        CHECK(HeapSize(h, 0, e6) == 100 && e6[0] == 0xB8 && run_code(e6, 22) == 22);
+    }
+    /* RtlAllocateHeap on the executable heap's handle */
+    void *(WINAPI *pRtlAllocateHeap)(HANDLE, ULONG, SIZE_T) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlAllocateHeap");
+    BOOLEAN (WINAPI *pRtlFreeHeap)(HANDLE, ULONG, void *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlFreeHeap");
+    CHECK(pRtlAllocateHeap && pRtlFreeHeap);
+    if (pRtlAllocateHeap && pRtlFreeHeap) {
+        void *r = pRtlAllocateHeap(h, HEAP_ZERO_MEMORY, 80);
+        CHECK(r && executable(r) && run_code(r, 31) == 31);
+        CHECK(pRtlFreeHeap(h, 0, r));
+    }
+    /* a block of a destroyed heap is no block any more */
+    CHECK(HeapDestroy(h));
+    CHECK(HeapSize(h, 0, e6) == (SIZE_T)-1);
+    SetLastError(0xdeadbeef);
+    CHECK(!HeapFree(GetProcessHeap(), 0, e6) && GetLastError() == ERROR_NOACCESS);
+
+    /* in place into the free block after it, HEAP_ZERO_MEMORY zeroes what is new (a fresh heap: A, B, C in a row) */
+    HANDLE h2 = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+    unsigned char *A = HeapAlloc(h2, 0, 32), *B = HeapAlloc(h2, 0, 400), *C = HeapAlloc(h2, 0, 32);
+    CHECK(A && B && C && A < B && B < C);
+    if (A && B && C) {
+        memset(A, 0x77, 32); memset(B, 0x55, 400);
+        CHECK(HeapReAlloc(h2, HEAP_REALLOC_IN_PLACE_ONLY, A, 300) == NULL);   /* B is in use */
+        CHECK(HeapFree(h2, 0, B));
+        CHECK(HeapReAlloc(h2, HEAP_REALLOC_IN_PLACE_ONLY | HEAP_ZERO_MEMORY, A, 300) == A);
+        int nz = 0; for (int i = 32; i < 300; i++) nz |= A[i];
+        CHECK(nz == 0 && A[31] == 0x77 && HeapSize(h2, 0, A) == 300);
+        CHECK(HeapFree(h2, 0, A) && HeapFree(h2, 0, C));
+    }
+    CHECK(HeapDestroy(h2));
+
+    /* a fixed-size heap (dwMaximumSize): no growth, no blocks near 1 MiB */
+    HANDLE fx = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0x10000);
+    CHECK(fx != NULL);
+    if (fx) {
+        void *s1 = HeapAlloc(fx, 0, 0x4000);
+        CHECK(s1 && run_code(s1, 41) == 41);
+        int got = 0;
+        for (int i = 0; i < 64; i++) if (HeapAlloc(fx, 0, 0x4000)) got++;
+        CHECK(got < 8);   /* 64 KiB hold at most 3 more */
+        CHECK(HeapDestroy(fx));
+    }
+    HANDLE fx2 = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0x10000, 4u << 20);
+    CHECK(fx2 != NULL);
+    if (fx2) {
+        CHECK(HeapAlloc(fx2, 0, 0x180000) == NULL);   /* above the largest block of a fixed heap */
+        void *s2 = HeapAlloc(fx2, 0, 0x40000);
+        CHECK(s2 != NULL && run_code(s2, 51) == 51);
+        CHECK(HeapDestroy(fx2));
+    }
+    /* an initial size that cannot be committed fails HeapCreate */
+    CHECK(HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, ~(SIZE_T)0 / 2, 0) == NULL);
+    /* an initial size bigger than the maximum: the maximum grows to it */
+    HANDLE fx3 = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0x20000, 0x10000);
+    CHECK(fx3 != NULL);
+    if (fx3) { CHECK(HeapAlloc(fx3, 0, 0x18000) != NULL); CHECK(HeapDestroy(fx3)); }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "bench")) {
+        double before = bench_pairs();
+        HANDLE x = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+        void *keep = HeapAlloc(x, 0, 64);
+        double with = bench_pairs();
+        printf("process heap HeapAlloc+HeapFree: %.1f ns/pair without an executable heap, %.1f ns/pair with one\n", before, with);
+        HeapFree(x, 0, keep); HeapDestroy(x);
+        return 0;
+    }
     /* ordinary heaps: not executable */
     void *pp = HeapAlloc(GetProcessHeap(), 0, 64);
     CHECK(pp && !executable(pp));
@@ -169,6 +283,8 @@ int main(void)
     CHECK(c2 != NULL && run_code(c2, 3) == 3);
     CHECK(HeapDestroy(xh2));
     CHECK(state_of(c2) == MEM_FREE);
+
+    test_misuse();
 
     CHECK(run_code(a, 43) == 43);
     CHECK(HeapFree(xh, 0, a));
