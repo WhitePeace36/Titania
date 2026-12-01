@@ -284,6 +284,8 @@ static void test_ranges(void)
     /* a commit takes the pages its range touches */
     CHECK(VirtualAlloc(a + 0x1FFF, 2, MEM_COMMIT, PAGE_READWRITE) == a + 0x1000);
     a[0x1000] = 1; a[0x2FFF] = 2;
+    CHECK(VirtualAlloc(a + 0x1F800, 0x800, MEM_COMMIT, PAGE_READWRITE) == a + 0x1F000);   /* inside the last page: that page, not one more */
+    CHECK(VirtualFree(a + 0x1F000, 0x1000, MEM_DECOMMIT));
     /* VirtualQuery: from the page asked about to the end of the run */
     CHECK(VirtualQuery(a + 0x2800, &mbi, sizeof mbi) == sizeof mbi);
     CHECK(mbi.BaseAddress == a + 0x2000 && mbi.AllocationBase == a && mbi.RegionSize == 0x1000 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.Type == MEM_PRIVATE);

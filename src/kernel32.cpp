@@ -615,6 +615,7 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
 static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
 {
     if (!size || size > tt_max_app_address() + 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
+    const SIZE_T bytes = size;
     size = (size + 0xFFF) & ~0xFFFul;
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
@@ -627,7 +628,7 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
         /* commit (part of) an existing reservation */
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         int i = region_find(a);
-        size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
+        size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
         if (i < 0 || !range_in_allocation(i, a, size, false)) { mem_lock_leave(); tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (mprotect(a, size, win_to_prot(prot)) == 0) {
@@ -2039,6 +2040,8 @@ __attribute__((noinline)) static void grow_initial_stack(size_t n)
 {
     volatile char *p = (volatile char *)alloca(n);
     for (size_t o = n; o >= 4096; o -= 4096) p[o - 1] = 0;
+    uintptr_t a = ((uintptr_t)p + 0xFFF) & ~(uintptr_t)0xFFF, e = ((uintptr_t)p + n) & ~(uintptr_t)0xFFF;
+    if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);   /* the address space stays the stack's, the memory goes back */
 }
 /* The heap glibc made before the pools existed lies after the executable (0x55.., above 8 TB) and can no
  * longer grow (the reservation follows it), but its free memory would still be handed out: use it up. What
@@ -2064,7 +2067,7 @@ void tt_address_space_init(const char *exe, char **argv)
         char b[32]; ssize_t r = read(fd, b, sizeof b - 1); close(fd);
         if (r > 0) { b[r] = 0; uintptr_t v = up64k(strtoul(b, NULL, 10)); if (v > min_addr) min_addr = v; }
     }
-    grow_initial_stack(1u << 20);
+    grow_initial_stack(2u << 20);
     /* the free ranges, from the kernel's list (raw reads into static memory: nothing here may map anything,
      * and the whole list is read before the first reservation changes it) */
     fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
