@@ -795,6 +795,132 @@ static int test_lz(void)
     return rfails != before;
 }
 
+
+/* GetFinalPathNameByHandle (bug: the name at open time, flags ignored), ReOpenFile, SetFileValidData, WinExec
+ * (bug: not implemented) */
+static int test_more_file_calls(void)
+{
+    int before = rfails;
+    WCHAR full[MAX_PATH], full2[MAX_PATH], out[MAX_PATH], exp[MAX_PATH + 64], vol[64], dev[MAX_PATH];
+    char aout[MAX_PATH], aexp[MAX_PATH + 8];
+    HANDLE h = CreateFileW(L"fpn.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE);
+    GetFullPathNameW(L"fpn.bin", MAX_PATH, full, NULL);
+    GetFullPathNameW(L"fpn2.bin", MAX_PATH, full2, NULL);
+    swprintf(exp, MAX_PATH + 64, L"\\\\?\\%ls", full);
+    DWORD len = (DWORD)wcslen(exp);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 0) == len && !lstrcmpiW(out, exp));
+    for (int i = 0; i < MAX_PATH; i++) out[i] = 0x1111;
+    RCHECK(GetFinalPathNameByHandleW(h, out, len, 0) == len + 1 && out[0] == 0x1111);       /* too small: untouched */
+    RCHECK(GetFinalPathNameByHandleW(h, NULL, 0, 0) == len + 1);
+    RCHECK(GetFinalPathNameByHandleW(h, out, len + 1, 0) == len && !out[len] && out[len + 1] == 0x1111);
+    /* renamed while open: the name it has now */
+    RCHECK(MoveFileW(L"fpn.bin", L"fpn2.bin"));
+    swprintf(exp, MAX_PATH + 64, L"\\\\?\\%ls", full2);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, FILE_NAME_NORMALIZED) == wcslen(exp) && !lstrcmpiW(out, exp));
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, FILE_NAME_OPENED) == wcslen(exp) && !lstrcmpiW(out, exp));
+    WCHAR root[4] = { full2[0], ':', '\\', 0 }, drive[3] = { full2[0], ':', 0 };
+    RCHECK(GetVolumeNameForVolumeMountPointW(root, vol, 64));
+    vol[wcslen(vol) - 1] = 0;
+    swprintf(exp, MAX_PATH + 64, L"%ls%ls", vol, full2 + 2);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, VOLUME_NAME_GUID) == wcslen(exp) && !lstrcmpiW(out, exp));
+    SetLastError(0);
+    RCHECK(GetFinalPathNameByHandleW(h, out, 5, VOLUME_NAME_GUID) == wcslen(exp) + 1 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    RCHECK(QueryDosDeviceW(drive, dev, MAX_PATH));
+    swprintf(exp, MAX_PATH + 64, L"%ls%ls", dev, full2 + 2);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, VOLUME_NAME_NT) == wcslen(exp) && !lstrcmpiW(out, exp));
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, VOLUME_NAME_NONE) == wcslen(full2 + 2) && !lstrcmpiW(out, full2 + 2));
+    snprintf(aexp, sizeof aexp, "\\\\?\\%ls", full2);
+    RCHECK(GetFinalPathNameByHandleA(h, aout, MAX_PATH, 0) == strlen(aexp) && !lstrcmpiA(aout, aexp));
+    aout[0] = 0x11;
+    RCHECK(GetFinalPathNameByHandleA(h, aout, 4, 0) == strlen(aexp) + 1 && aout[0] == 0x11);
+    SetLastError(0);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 0x10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(GetFinalPathNameByHandleW(INVALID_HANDLE_VALUE, out, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    RCHECK(GetFinalPathNameByHandleA((HANDLE)(ULONG_PTR)0xdead0, aout, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    /* ReOpenFile: a new open of the same file (renamed since), with its own access, checked like CreateFile */
+    HANDLE r = ReOpenFile(h, GENERIC_WRITE, 7, 0);
+    DWORD n;
+    RCHECK(r != INVALID_HANDLE_VALUE && r != h && WriteFile(r, "reopen", 6, &n, NULL) && n == 6);
+    char b[8] = { 0 };
+    RCHECK(SetFilePointer(h, 0, NULL, FILE_BEGIN) == 0 && ReadFile(h, b, 6, &n, NULL) && n == 6 && !memcmp(b, "reopen", 6));
+    SetLastError(0);
+    RCHECK(!ReadFile(r, b, 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);         /* write-only */
+    RCHECK(GetFinalPathNameByHandleW(r, out, MAX_PATH, VOLUME_NAME_NONE) && !lstrcmpiW(out, full2 + 2));
+    CloseHandle(r);
+    SetLastError(0);
+    HANDLE ro = CreateFileW(L"fpn2.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(ro == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);       /* h writes */
+    CloseHandle(h);
+    ro = CreateFileW(L"fpn2.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(ro != INVALID_HANDLE_VALUE);
+    SetLastError(0);
+    RCHECK(ReOpenFile(ro, GENERIC_WRITE, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    r = ReOpenFile(ro, GENERIC_READ, 7, 0);
+    RCHECK(r != INVALID_HANDLE_VALUE);
+    CloseHandle(r);
+    SetLastError(0);
+    RCHECK(ReOpenFile(ro, GENERIC_READ, 7, FILE_ATTRIBUTE_NORMAL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(ReOpenFile((HANDLE)(ULONG_PTR)0xdead0, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ro);
+    HANDLE dir = CreateFileW(L".", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    SetLastError(0);
+    RCHECK(dir != INVALID_HANDLE_VALUE && ReOpenFile(dir, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(dir);
+    h = CreateFileW(L"fpn2.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    r = ReOpenFile(h, GENERIC_READ, 7, FILE_FLAG_DELETE_ON_CLOSE);
+    RCHECK(r != INVALID_HANDLE_VALUE);
+    CloseHandle(r); CloseHandle(h);
+    RCHECK(GetFileAttributesW(L"fpn2.bin") == INVALID_FILE_ATTRIBUTES);                    /* deleted on close */
+    /* a transfer without the access: ERROR_ACCESS_DENIED (bug: ERROR_INVALID_HANDLE from the host's EBADF) */
+    h = CreateFileW(L"acc.bin", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    SetLastError(0);
+    RCHECK(h != INVALID_HANDLE_VALUE && !ReadFile(h, b, 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED && n == 0);
+    CloseHandle(h);
+    h = CreateFileW(L"acc.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    RCHECK(h != INVALID_HANDLE_VALUE && !WriteFile(h, "x", 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED && n == 0);
+    CloseHandle(h);
+    DeleteFileW(L"acc.bin");
+    /* SetFileValidData: the privilege first, then only the file size is a valid length here */
+    h = CreateFileW(L"vdl.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(SetFilePointer(h, 4096, NULL, FILE_BEGIN) == 4096 && SetEndOfFile(h));
+    SetLastError(0);
+    RCHECK(!SetFileValidData(h, 4096) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    HANDLE tok; TOKEN_PRIVILEGES tp = { 1 };
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    RCHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &tok) && LookupPrivilegeValueA(NULL, "SeManageVolumePrivilege", &tp.Privileges[0].Luid));
+    if (AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS) {   /* elevated */
+        RCHECK(SetFileValidData(h, 4096));
+        SetLastError(0);
+        RCHECK(!SetFileValidData(h, 8192) && GetLastError() == ERROR_INVALID_PARAMETER);   /* beyond the end */
+        SetLastError(0);
+        RCHECK(!SetFileValidData(h, 100) && GetLastError() == ERROR_INVALID_PARAMETER);    /* below the valid data */
+        HANDLE rd = CreateFileW(L"vdl.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        SetLastError(0);
+        RCHECK(!SetFileValidData(rd, 4096) && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(rd);
+        SetLastError(0);
+        RCHECK(!SetFileValidData((HANDLE)(ULONG_PTR)0xdead0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+        tp.Privileges[0].Attributes = 0;
+        AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+    } else printf("SetFileValidData: not elevated, privilege checks only\n");
+    CloseHandle(tok); CloseHandle(h);
+    DeleteFileW(L"vdl.bin");
+    /* WinExec: 33 after the start, an error below 32 */
+    char self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" share-delete nothing", self);
+    RCHECK(WinExec(cmd, SW_HIDE) == 33);
+    RCHECK(WinExec("titania-no-such-program.exe", SW_SHOW) == ERROR_FILE_NOT_FOUND);
+    return rfails != before;
+}
+
 static void make_file(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w; WriteFile(h, "data", 4, &w, NULL); CloseHandle(h); }
 static BOOL delete_pending(HANDLE h) { FILE_STANDARD_INFO si; return GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.DeletePending; }
 /* Windows' rule (IoCheckShareAccess), as Wine's kernel32 tests state it */
@@ -1432,6 +1558,7 @@ int main(int argc, char **argv) {
     rf |= test_nt_lock_file();
     rf |= test_lock_io_cross_process();
     rf |= test_lz();
+    rf |= test_more_file_calls();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
     test_share_matrix();

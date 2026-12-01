@@ -279,7 +279,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     if (seek) do r = pread(fd, buf, n, at); while (r < 0 && errno == EINTR);
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
-    if (r < 0) { DWORD e = tt_errno_to_win(errno); tt_set_last_error(e); if (nread) *nread = 0; return FALSE; }
+    if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); tt_set_last_error(e); if (nread) *nread = 0; return FALSE; }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     if (nread) *nread = (DWORD)r;
     bool eof = r == 0 && n;
@@ -324,7 +324,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
-    if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
+    if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;
     if (fd >= 1 && fd <= 2) { extern void tt_console_written(int, const void *, size_t); tt_console_written(fd, buf, (size_t)r); }   /* the screen buffer model */
     if (ov) tt_overlapped_complete(o.get(), ov, 0, (DWORD)r, true);
@@ -1188,18 +1188,6 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;
 }
-static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, LPWSTR buf, DWORD n, DWORD flags)
-{
-    (void)flags;
-    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return 0;
-    char *wp = o->u.file.path ? tt_unix_to_win(o->u.file.path) : strdup("C:\\");
-    char full[PATH_MAX + 8]; snprintf(full, sizeof full, "\\\\?\\%s", wp); free(wp);
-    WCHAR *w = tt_u2w(full, -1); DWORD l = (DWORD)tt_wcslen(w);
-    if (l >= n) { free(w); return l + 1; }
-    memcpy(buf, w, (l + 1) * 2); free(w);
-    return l;
-}
 
 /* ------------------------------------------------------------------ path-based APIs */
 
@@ -1805,7 +1793,7 @@ TT_EXPORTS("kernel32", file,
     TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),
     TT_X(SetEndOfFile), TT_X(LockFile), TT_X(UnlockFile), TT_X(LockFileEx), TT_X(UnlockFileEx),
     TT_X(GetFileInformationByHandle), TT_X(GetFileTime), TT_X(SetFileTime), TT_X(GetFileInformationByHandleEx),
-    TT_X(SetFileInformationByHandle), TT_X(GetFinalPathNameByHandleW),
+    TT_X(SetFileInformationByHandle),
     TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(RemoveDirectoryA), TT_X(RemoveDirectoryW), TT_X(CreateDirectoryA), TT_X(CreateDirectoryW),
     TT_X(CreateDirectoryExW), TT_X(GetFileAttributesA), TT_X(GetFileAttributesW), TT_X(SetFileAttributesA), TT_X(SetFileAttributesW),
     TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA), TT_X(MoveFileW),

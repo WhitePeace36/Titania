@@ -3,6 +3,7 @@
  *  - volume enumeration (FindFirst/NextVolume, GetVolumePathNamesForVolumeName) and QueryDosDevice
  *    for Titania's drives (C: is the prefix, Z: the host root);
  *  - the 16-bit-era file calls (_lopen, _lcreat, _lread, _lwrite, _llseek, _lclose; LZ: lzexpand.cpp);
+ *  - GetFinalPathNameByHandle(A/W), ReOpenFile, SetFileValidData, WinExec;
  *  - GetProcessIdOfThread, GetSystemWow64Directory2, SetSystemTime/SetLocalTime (the host clock is
  *    not the program's to change: ERROR_PRIVILEGE_NOT_HELD, as for a standard user);
  *  - ntdll: RtlInitString, Rtl(Get|Set)LastWin32Error, RtlGetLastNtStatus, RtlUnicodeToMultiByteSize,
@@ -10,7 +11,11 @@
  *    DbgBreakPoint.
  */
 #include "titania.h"
+#include <ctype.h>
+#include <fcntl.h>
 #include <stdarg.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -257,6 +262,152 @@ static WINAPI void tt_DbgBreakPoint(void)
     typedef void (WINAPI *re_t)(DWORD, DWORD, DWORD, const ULONG_PTR *);
     api<re_t>("kernel32", "RaiseException")(0x80000003 /* EXCEPTION_BREAKPOINT */, 0, 0, nullptr);
 }
+
+/* ------------------------------------------------------------------ file handles: final paths, reopening, valid data */
+namespace {
+constexpr DWORD ERROR_ACCESS_DENIED_ = 5, ERROR_NOT_ENOUGH_MEMORY_ = 8;
+/* a data file's handle (not a pipe, socket or device) */
+tt::Ref data_file(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) return tt::Ref();
+    return o;
+}
+/* the file's name now (a rename since the open shows), as a Windows path ("C:\..."); empty without one */
+std::string current_win_path(tt_object *o)
+{
+    char p[48], target[4096];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
+    ssize_t n = readlink(p, target, sizeof target - 1);
+    std::string unix_path;
+    if (n > 0 && target[0] == '/') { target[n] = 0; unix_path = target; }
+    else if (o->u.file.path) unix_path = o->u.file.path;
+    const char del[] = " (deleted)";
+    if (unix_path.size() > sizeof del - 1 && !unix_path.compare(unix_path.size() - (sizeof del - 1), sizeof del - 1, del)) unix_path.resize(unix_path.size() - (sizeof del - 1));
+    if (unix_path.empty()) return std::string();
+    char *w = tt_unix_to_win(unix_path.c_str());
+    std::string r = w ? w : "";
+    free(w);
+    return r;
+}
+}
+/* GetFinalPathNameByHandle: the name the file has now; VOLUME_NAME_DOS (\\?\C:\...), _GUID (\\?\Volume{...}\...),
+ * _NT (\Device\HarddiskVolumeN\..., as QueryDosDevice names the drives), _NONE (\...). FILE_NAME_OPENED gives the
+ * same (no short names or links to resolve differently). A buffer that is too small is left alone and the size
+ * with the terminator comes back (VOLUME_NAME_GUID also sets ERROR_NOT_ENOUGH_MEMORY, as Windows does).
+ * Bug: the name at open time (stale after a rename) and the flags were ignored. */
+static bool final_path(HANDLE h, DWORD flags, std::string *out)
+{
+    DWORD vol = flags & 7;
+    if ((flags & ~0xFu) || (vol != 0 && vol != 1 && vol != 2 && vol != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    tt::Ref o = data_file(h);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
+    std::string w = current_win_path(o.get());
+    if (w.size() < 3 || w[1] != ':') { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return false; }
+    char d = (char)toupper((unsigned char)w[0]);
+    std::string rest = w.substr(2);                         /* "\dir\file" */
+    switch (vol) {
+    case 0: *out = "\\\\?\\" + w; break;
+    case 1: { std::string v = volume_name(d); v.pop_back(); *out = v + rest; break; }
+    case 2: { char b[40]; snprintf(b, sizeof b, "\\Device\\HarddiskVolume%d", d == 'C' ? 1 : 2); *out = b + rest; break; }
+    default: *out = rest; break;
+    }
+    return true;
+}
+static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, WCHAR *buf, DWORD n, DWORD flags)
+{
+    std::string p;
+    if (!final_path(h, flags, &p)) return 0;
+    WCHAR *w = tt_u2w(p.c_str(), -1);
+    DWORD l = (DWORD)tt_wcslen(w);
+    if (l >= n || !buf) { free(w); if ((flags & 7) == 1) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return l + 1; }
+    memcpy(buf, w, (l + 1) * sizeof(WCHAR));
+    free(w);
+    return l;
+}
+static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, DWORD flags)
+{
+    std::string p;
+    if (!final_path(h, flags, &p)) return 0;
+    WCHAR *w = tt_u2w(p.c_str(), -1);
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
+    int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
+    if (need <= 0) { free(w); return 0; }
+    if ((DWORD)need > n || !buf) { free(w); if ((flags & 7) == 1) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return (DWORD)need; }
+    w2m(0, 0, w, -1, buf, need, nullptr, nullptr);
+    free(w);
+    return (DWORD)need - 1;
+}
+/* ReOpenFile: a new open of the file a handle refers to (a rename since does not matter), with its own access,
+ * share mode and flags, checked against the other opens like CreateFile. FILE_ATTRIBUTE_* bits are
+ * ERROR_INVALID_PARAMETER, a directory ERROR_ACCESS_DENIED (it opens non-directories only, as Windows). */
+extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close);
+static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags)
+{
+    if (flags & 0x7FFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    tt::Ref o = data_file(h);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
+    if (o->u.file.is_dir) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }
+    bool del = flags & 0x04000000 /* FILE_FLAG_DELETE_ON_CLOSE */;
+    DWORD rights = tt_file_access(acc) & ~0x100000u;
+    if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
+    if (del) rights |= 0x10000 /* DELETE */;
+    bool rd = rights & 0x21 /* FILE_READ_DATA | FILE_EXECUTE */, wr = rights & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
+    char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
+    int fd = open(p, O_CLOEXEC | O_NOCTTY | (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY));
+    if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(p, O_CLOEXEC | O_PATH);   /* attributes only */
+    if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
+    tt_object *n = tt_object_new(TT_OBJ_FILE);
+    n->u.file.fd = fd;
+    n->u.file.path = o->u.file.path ? strdup(o->u.file.path) : nullptr;
+    n->u.file.access = rights;
+    if (DWORD e = tt_share_open(n, rights, share, del)) { tt_object_release(n); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    n->u.file.delete_on_close = del;
+    n->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+    n->u.file.append = (acc & 4 /* FILE_APPEND_DATA */) && !(acc & (0x40000000 /* GENERIC_WRITE */ | 2));
+    tt_set_last_error(0);
+    return tt_handle_alloc(n);
+}
+/* SetFileValidData: needs SeManageVolumePrivilege enabled (ERROR_PRIVILEGE_NOT_HELD) and write access. Linux
+ * files have no valid data length apart from their size (the kernel zero-fills), so the only length a call can
+ * set is the file size (success); a smaller or larger one is ERROR_INVALID_PARAMETER, as Windows answers a
+ * length below the valid data or beyond the end. */
+extern bool tt_privilege_enabled(DWORD luid);
+static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
+{
+    tt::Ref o = data_file(h);
+    if (!o || o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    if (!tt_privilege_enabled(28 /* SeManageVolumePrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
+    DWORD a = tt_handle_access(h);
+    if (!a) a = o->u.file.access;
+    if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
+    struct stat st;
+    if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (len != (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    return TRUE;
+}
+/* WinExec: CreateProcess with the show command; 33 on success, else the error (below 32), as Windows */
+static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
+{
+    if (!cmd) return ERROR_FILE_NOT_FOUND_;                 /* (Windows faults) */
+    struct SI { DWORD cb; char *res, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, res2; BYTE *res3; HANDLE in, out, err; } si = {};
+    struct PI { HANDLE proc, thread; DWORD pid, tid; } pi = {};
+    si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)show;
+    std::string line = cmd;                                 /* CreateProcess may write to it */
+    typedef BOOL (WINAPI *cp_t)(const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, SI *, PI *);
+    if (!api<cp_t>("kernel32", "CreateProcessA")(nullptr, &line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        DWORD e = tt_get_last_error();
+        return e && e < 32 ? e : 11 /* ERROR_BAD_FORMAT */;
+    }
+    typedef DWORD (WINAPI *wfii_t)(HANDLE, DWORD);
+    api<wfii_t>("user32", "WaitForInputIdle")(pi.proc, 30000);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    api<ch_t>("kernel32", "CloseHandle")(pi.thread); api<ch_t>("kernel32", "CloseHandle")(pi.proc);
+    return 33;
+}
+TT_EXPORTS("kernel32", kernel32_more_files, TT_X(GetFinalPathNameByHandleW), TT_X(GetFinalPathNameByHandleA), TT_X(ReOpenFile),
+    TT_X(SetFileValidData), TT_X(WinExec))
 
 TT_EXPORTS("kernel32", kernel32_more,
     TT_X(FindFirstVolumeW), TT_X(FindNextVolumeW), TT_X(FindVolumeClose), TT_X(FindFirstVolumeA), TT_X(FindNextVolumeA),
