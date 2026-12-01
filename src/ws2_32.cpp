@@ -130,29 +130,47 @@ static int fault() { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
 
 /* Caller memory that Windows' AFD probes in the kernel: a bad pointer fails with WSAEFAULT there
  * instead of crashing (bug: setsockopt((char *)1), ioctlsocket(FIONBIO, (u_long *)1) and friends
- * faulted inside ws2_32). process_vm_readv/writev on ourselves report EFAULT instead of faulting.
+ * faulted inside ws2_32). One access per page that cannot fault: the fault handlers (seh.cpp,
+ * seh32.cpp) resume a fault at an address listed in the tt_peek_table section at its fixup label,
+ * so a good pointer costs one instruction per page and no syscall. The write probe is an atomic
+ * no-op (`lock orb $0`): it faults on a read-only page but never stores old data over a concurrent
+ * writer (bug: the probe read and wrote back the bytes, which lost a completion the reactor stored
+ * into an OVERLAPPED that WSAGetOverlappedResult was probing; it also cost 4 syscalls a probe).
  * Only the first `cap` bytes are probed: enough for every option, address and ioctl structure. */
-static bool user_readable(const void *p, size_t n, size_t cap = 1024)
+static inline __attribute__((always_inline)) bool peek_byte(uintptr_t a)
 {
-    if (!n) return true;
-    if (!p) return false;
-    return tt_mem_readable(p, n < cap ? n : cap);
+    __asm__ goto("1: cmpb $0, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[bad] - .\n.popsection\n"
+                 : : "r"(a) : "cc" : bad);
+    return true;
+bad:
+    return false;
 }
-static bool user_writable(void *p, size_t n, size_t cap = 1024)
+static inline __attribute__((always_inline)) bool poke_byte(uintptr_t a)
+{
+    __asm__ goto("1: lock orb $0, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[bad] - .\n.popsection\n"
+                 : : "r"(a) : "cc", "memory" : bad);
+    return true;
+bad:
+    return false;
+}
+static inline bool user_probe(const void *p, size_t n, size_t cap, bool write)
 {
     if (!n) return true;
     if (!p) return false;
     if (n > cap) n = cap;
-    char buf[256];
-    for (size_t off = 0; off < n; ) {   /* read and write back the same bytes: a fault either way is EFAULT */
-        size_t k = n - off < sizeof buf ? n - off : sizeof buf;
-        iovec l = { buf, k }, r = { (char *)p + off, k };
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k) return false;
-        if (process_vm_writev(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k) return false;
-        off += k;
+    uintptr_t a = (uintptr_t)p, end = a + (n - 1);
+    if (end < a) return false;   /* wraps around the address space */
+    for (;;) {
+        if (!(write ? poke_byte(a) : peek_byte(a))) return false;
+        uintptr_t next = (a | 4095) + 1;   /* the next page */
+        if (!next || next > end) return true;
+        a = next;
     }
-    return true;
 }
+static bool user_readable(const void *p, size_t n, size_t cap = 1024) { return user_probe(p, n, cap, false); }
+static bool user_writable(void *p, size_t n, size_t cap = 1024) { return user_probe(p, n, cap, true); }
 
 /* ------------------------------------------------------------------ address translation */
 
@@ -2040,7 +2058,7 @@ static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, 
     /* bug: any handle value was accepted. Only the handle's kind is checked: adopting a file handle as a
        socket here would make Titania's pipes (Unix sockets) non-blocking */
     if (!tt::handle((HANDLE)h, TT_OBJ_FILE)) { set_wsa(WSAENOTSOCK); return FALSE; }
-    if (!ov || !bytes || !user_writable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
+    if (!ov || !bytes || !user_readable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }   /* only read here: the reactor may be storing the result */
     while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == S_PENDING) {
         if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, S_PENDING, NULL, NULL, 0);

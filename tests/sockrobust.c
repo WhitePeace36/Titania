@@ -400,6 +400,47 @@ static void overlapped_result(void)
     closesocket(c); closesocket(srv); closesocket(s);
 }
 
+/* bug: the pointer probe read the OVERLAPPED and wrote the old bytes back, so a completion the reactor
+ * stored in between was lost: polling WSAGetOverlappedResult(FALSE) said WSA_IO_INCOMPLETE for ever */
+static SOCKET ovr_peer; static volatile LONG ovr_go, ovr_stop;
+static DWORD WINAPI ovr_sender(void *p)
+{
+    (void)p;
+    while (!ovr_stop) if (InterlockedExchange(&ovr_go, 0)) { for (volatile int i = 0; i < 300; i++) { } send(ovr_peer, "x", 1, 0); }
+    return 0;
+}
+static void overlapped_result_race(void)
+{
+    SOCKET a; tcp_pair(&ovr_peer, &a);
+    BOOL one = TRUE; setsockopt(ovr_peer, IPPROTO_TCP, TCP_NODELAY, (char *)&one, sizeof one);
+    HANDLE t = CreateThread(NULL, 0, ovr_sender, NULL, 0, NULL);
+    int lost = 0;
+    for (int i = 0; i < 20000 && !lost; i++) {
+        char c; WSABUF wb = { 1, &c }; DWORD got = 0, fl = 0; WSAOVERLAPPED ov = { 0 };
+        int r = WSARecv(a, &wb, 1, &got, &fl, &ov, NULL);
+        if (r && WSAGetLastError() != WSA_IO_PENDING) { CHECK(0); break; }
+        ovr_go = 1;
+        DWORD t0 = GetTickCount();
+        while (!WSAGetOverlappedResult(a, &ov, &got, FALSE, &fl)) {
+            if (WSAGetLastError() != WSA_IO_INCOMPLETE) { CHECK(0); lost = 1; break; }
+            if (GetTickCount() - t0 > 3000) { printf("completion lost at iteration %d\n", i); lost = 1; break; }
+        }
+        if (!lost) CHECK(got == 1 && c == 'x');
+    }
+    CHECK(!lost);
+    ovr_stop = 1; WaitForSingleObject(t, 5000); CloseHandle(t);
+    /* WSAGetOverlappedResult only reads the OVERLAPPED: a read-only one is fine */
+    WSAOVERLAPPED *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    ro->Internal = 0; ro->InternalHigh = 5;
+    DWORD old, got = 0, fl = 0;
+    CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &old));
+    CHECK(WSAGetOverlappedResult(a, ro, &got, FALSE, &fl) && got == 5);
+    WSASetLastError(0xdeadbeef);
+    CHECK(!WSAGetOverlappedResult(a, ro, (DWORD *)ro, FALSE, &fl) && WSAGetLastError() == WSAEFAULT);   /* the count is written */
+    VirtualFree(ro, 0, MEM_RELEASE);
+    closesocket(a); closesocket(ovr_peer);
+}
+
 /* ------------------------------------------------------------------ buffer arrays and source addresses */
 
 static void buffer_arrays(void)
@@ -517,6 +558,7 @@ int main(void)
     address_text();
     socket_state();
     overlapped_result();
+    overlapped_result_race();
     buffer_arrays();
     connect_checks();
     ioctl_completion();
