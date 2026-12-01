@@ -655,6 +655,22 @@ NTSTATUS_ import_ecc_full(cng_alg *a, cng_akey *k, bool priv_type, const BYTE *i
     std::vector<unsigned char> gen(1 + 2 * h.cbfield), pub(1 + 2 * h.cbfield);
     gen[0] = pub[0] = 4;
     memcpy(&gen[1], G, 2 * h.cbfield); memcpy(&pub[1], Q, 2 * h.cbfield);
+    if (priv) {
+        /* a private key's public point is d*G, as ECCPRIVATEBLOB's (ec_from): with validation a blob
+         * whose Q differs is refused, without it Q is replaced (bug: BCRYPT_NO_KEY_VALIDATION kept the
+         * blob's Q, so the key's own signatures failed to verify and the public blob was wrong) */
+        EC_GROUP *g = EC_GROUP_new_curve_GFp(bp.b, ba.b, bb.b, NULL);
+        EC_POINT *pg = g ? EC_POINT_new(g) : nullptr, *pd = g ? EC_POINT_new(g) : nullptr;
+        std::vector<unsigned char> calc(pub.size());
+        bool ok = pg && pd && EC_POINT_oct2point(g, pg, gen.data(), gen.size(), NULL) && EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1 &&
+                  EC_POINT_mul(g, pd, bd.b, NULL, NULL, NULL) == 1 && !EC_POINT_is_at_infinity(g, pd) &&
+                  EC_POINT_point2oct(g, pd, POINT_CONVERSION_UNCOMPRESSED, calc.data(), calc.size(), NULL) == calc.size();
+        EC_POINT_free(pg); EC_POINT_free(pd); EC_GROUP_free(g);
+        ERR_clear_error();
+        if (!ok) return ST_INVALID_PARAMETER;   /* the generator is not on the curve */
+        if (validate && memcmp(calc.data(), pub.data(), pub.size())) return ST_INVALID_PARAMETER;
+        pub = calc;
+    }
     OSSL_PARAM_BLD *b = OSSL_PARAM_BLD_new();
     if (!b) return ST_NO_MEMORY;
     OSSL_PARAM_BLD_push_utf8_string(b, OSSL_PKEY_PARAM_EC_FIELD_TYPE, SN_X9_62_prime_field, 0);
