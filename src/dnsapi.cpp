@@ -204,6 +204,30 @@ DWORD rcode_error(int rc)
 }
 
 DWORD parse_answer(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out);
+/* the test hook (TITANIA_TEST_HOOKS=1): the program's environment variable TITANIA_TEST_DNS_SERVER
+ * ("a.b.c.d:port", a loopback responder of the test's own) replaces the host's name servers, so the tests
+ * never send a query to a real resolver */
+void test_server(struct __res_state *st)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    if (!h || h[0] != '1') return;
+    char v[64];
+    typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
+    gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+    DWORD n = gev ? gev("TITANIA_TEST_DNS_SERVER", v, sizeof v) : 0;
+    if (!n || n >= sizeof v) return;
+    char *colon = strchr(v, ':');
+    if (!colon) return;
+    *colon = 0;
+    struct sockaddr_in sa = {};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)atoi(colon + 1));
+    if (inet_pton(AF_INET, v, &sa.sin_addr) != 1) return;
+    st->nsaddr_list[0] = sa;
+    st->nscount = 1;
+    st->retry = 1;
+    st->retrans = 2;
+}
 /* the query in UTF-8; *out gets the record list in charset cs */
 DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
 {
@@ -232,6 +256,7 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     struct __res_state st;
     memset(&st, 0, sizeof st);
     if (res_ninit(&st)) return DNS_ERROR_RCODE_SERVER_FAILURE_;
+    test_server(&st);
     std::vector<u_char> ans(65536);
     int len = res_nquery(&st, nm.c_str(), ns_c_in, type, ans.data(), (int)ans.size());
     int herr = st.res_h_errno;
@@ -301,12 +326,12 @@ static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *
     DWORD e = query(name, type, opts, CS_ANSI, out);
     return (LONG)e;
 }
-/* DnsFreeFlat 0 (one block), DnsFreeRecordList 1, DnsFreeParsedMessageFields 2 */
+/* DnsFreeFlat 0, DnsFreeRecordList 1, DnsFreeParsedMessageFields 2. Every block dnsapi hands out is a
+ * record list, so the flat form frees the whole list too (bug: it freed the first record only) */
 static WINAPI void tt_DnsFree(void *p, int type)
 {
     if (!p) return;
-    if (type == 1) free_list((DNS_RECORD_ *)p);
-    else if (type == 0) free(p);
+    if (type == 0 || type == 1) free_list((DNS_RECORD_ *)p);
 }
 static WINAPI void tt_DnsRecordListFree(DNS_RECORD_ *p, int type) { (void)type; free_list(p); }
 

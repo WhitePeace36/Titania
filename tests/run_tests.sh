@@ -267,7 +267,7 @@ run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKM
 run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
 run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
-run "IP helper (adapters, interface tables, LUIDs, notifications)" "IPHLPAPI OK" ../titania iphlpapi.exe
+run "IP helper (adapters, interface tables, LUIDs, notifications; DnsQuery against a loopback responder)" "IPHLPAPI OK" env TITANIA_TEST_HOOKS=1 ../titania iphlpapi.exe
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
 HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" 120 & HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done

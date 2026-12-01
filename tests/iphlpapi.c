@@ -314,6 +314,61 @@ static void icmp(void)
     CHECK(!IcmpCloseHandle(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
+/* a loopback DNS responder: titania-test.example A -> CNAME alias.example + A 192.0.2.7, NODATA for other
+ * types of it, NXDOMAIN for every other name */
+static SOCKET dns_sock = INVALID_SOCKET;
+static volatile LONG dns_queries;
+static DWORD WINAPI dns_responder(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        unsigned char q[512], a[600];
+        struct sockaddr_in from; int fl = sizeof from;
+        int n = recvfrom(dns_sock, (char *)q, sizeof q, 0, (struct sockaddr *)&from, &fl);
+        if (n <= 0) return 0;
+        if (n < 17) continue;
+        InterlockedIncrement(&dns_queries);
+        int p = 12;
+        char name[256]; int nl = 0;
+        while (p < n && q[p] && nl < 200) { int l = q[p++]; if (p + l > n) break; if (nl) name[nl++] = '.'; memcpy(name + nl, q + p, l); nl += l; p += l; }
+        name[nl] = 0;
+        p++;   /* the root label */
+        if (p + 4 > n) continue;
+        int qtype = q[p] << 8 | q[p + 1];
+        p += 4;
+        memcpy(a, q, p);
+        a[2] = 0x81; a[3] = 0x80;                                /* QR, RD, RA */
+        a[6] = a[7] = 0; a[8] = a[9] = a[10] = a[11] = 0;        /* answer, authority, additional counts */
+        int o = p;
+        if (_stricmp(name, "titania-test.example")) a[3] |= 3;   /* NXDOMAIN */
+        else if (qtype == DNS_TYPE_A) {
+            static const unsigned char cname[] = { 0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, 15, 5, 'a', 'l', 'i', 'a', 's', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
+            memcpy(a + o, cname, sizeof cname);
+            int alias = o + 12;
+            o += sizeof cname;
+            unsigned char arec[] = { 0xC0, 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7 };
+            arec[1] = (unsigned char)alias;
+            memcpy(a + o, arec, sizeof arec);
+            o += sizeof arec;
+            a[7] = 2;
+        }
+        sendto(dns_sock, (const char *)a, o, 0, (struct sockaddr *)&from, fl);
+    }
+}
+static int dns_responder_start(void)
+{
+    dns_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in sa = { 0 };
+    sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int l = sizeof sa;
+    if (dns_sock == INVALID_SOCKET || bind(dns_sock, (struct sockaddr *)&sa, sizeof sa) || getsockname(dns_sock, (struct sockaddr *)&sa, &l)) { CHECK(0); return 0; }
+    char v[32]; snprintf(v, sizeof v, "127.0.0.1:%u", ntohs(sa.sin_port));
+    SetEnvironmentVariableA("TITANIA_TEST_DNS_SERVER", v);
+    HANDLE t = CreateThread(NULL, 0, dns_responder, NULL, 0, NULL);
+    CHECK(t != NULL);
+    if (t) CloseHandle(t);
+    return t != NULL;
+}
 /* ---- dnsapi DnsQuery (it was unresolved: SuperTuxKart and Superposition import DnsQuery_W/DnsFree) ---- */
 static void test_dns_query(void)
 {
@@ -360,11 +415,24 @@ static void test_dns_query(void)
     CHECK(qa(longname, DNS_TYPE_A, 0, NULL, &r, NULL) == DNS_ERROR_INVALID_NAME && r == NULL);
     /* DNS_QUERY_NO_WIRE_QUERY: nothing in the cache */
     CHECK(qa("titania-nocache.example", DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &r, NULL) == DNS_ERROR_RCODE_NAME_ERROR && r == NULL);
-    /* a real query for a name that cannot exist: NXDOMAIN with a network, some error without; never records */
-    r = (PDNS_RECORD)1;
-    DNS_STATUS st = qw(L"titania-no-such-host.invalid", DNS_TYPE_A, 0, NULL, &r, NULL);
-    CHECK(st != 0 && r == NULL);
-    if (st != DNS_ERROR_RCODE_NAME_ERROR) printf("    (no DNS answer here: status %ld)\n", (long)st);
+    /* wire queries go only to the loopback responder below (TITANIA_TEST_HOOKS points dnsapi at it): the
+     * test never queries a real resolver (bug: it sent a query for a .invalid name to the host's) */
+    char hooks[8];
+    if (!GetEnvironmentVariableA("TITANIA_TEST_HOOKS", hooks, sizeof hooks) || hooks[0] != '1') printf("    (no TITANIA_TEST_HOOKS: wire queries skipped)\n");
+    else if (dns_responder_start()) {
+        r = NULL;
+        CHECK(qw(L"titania-test.example", DNS_TYPE_A, 0, NULL, &r, NULL) == 0);
+        /* the CNAME first, then the alias' address */
+        CHECK(r && r->wType == DNS_TYPE_CNAME && !wcscmp((PCWSTR)r->pName, L"titania-test.example") && !wcscmp((PCWSTR)r->Data.CNAME.pNameHost, L"alias.example"));
+        PDNS_RECORD a = r ? r->pNext : NULL;
+        CHECK(a && a->wType == DNS_TYPE_A && !wcscmp((PCWSTR)a->pName, L"alias.example") && a->Data.A.IpAddress == htonl(0xC0000207) && !a->pNext);
+        dfree(r, DnsFreeFlat);                                   /* bug: freed only the first record */
+        r = (PDNS_RECORD)1;
+        CHECK(qa("titania-no-such-host.invalid", DNS_TYPE_A, 0, NULL, &r, NULL) == DNS_ERROR_RCODE_NAME_ERROR && r == NULL);
+        r = (PDNS_RECORD)1;
+        CHECK(qa("titania-test.example", DNS_TYPE_MX, 0, NULL, &r, NULL) == DNS_INFO_NO_RECORDS && r == NULL);
+        CHECK(dns_queries >= 3);
+    }
     dfree(NULL, DnsFreeRecordList);                              /* no-op */
 }
 
