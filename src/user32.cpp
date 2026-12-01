@@ -4086,7 +4086,8 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *t)
     pthread_mutex_unlock(&track_lock);
     return TRUE;
 }
-static WINAPI UINT tt_GetDoubleClickTime(void) { return 500; }
+UINT tt_double_click_time = 500;   /* SetDoubleClickTime (user32_more.cpp) */
+static WINAPI UINT tt_GetDoubleClickTime(void) { return __atomic_load_n(&tt_double_click_time, __ATOMIC_RELAXED); }
 static WINAPI BOOL tt_SwapMouseButton(BOOL s) { (void)s; return FALSE; }
 /* SendInput: injected events take the path of real input (window messages, raw input, DirectInput) */
 struct KEYBDINPUT_ { WORD wVk, wScan; DWORD dwFlags, time; ULONG_PTR dwExtraInfo; };
@@ -4931,6 +4932,14 @@ static WINAPI int tt_GetSystemMetrics(int i)
     case 32: case 33: return 8;                        /* SM_CXFRAME */
     case 36: case 37: return 4;                        /* double click */
     case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
+    case 38: case 39: return 75;                       /* SM_CXICONSPACING */
+    case 56: return 8;                                 /* SM_ARRANGE: ARW_HIDE */
+    case 57: return 160;                               /* SM_CXMINIMIZED */
+    case 58: return 28;
+    case 63: return 3;                                 /* SM_NETWORK: present */
+    case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
+    case 83: case 84: return 1;                        /* SM_CXFOCUSBORDER */
+    case 91: return 1;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
     case 49: case 50: return 16;                       /* SM_CXSMICON */
     case 59: case 60: return 32767;                    /* SM_CXMAXTRACK */
     case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */

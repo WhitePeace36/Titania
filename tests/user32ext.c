@@ -121,6 +121,94 @@ static void test_last_input(void)
     CHECK(!GetLastInputInfo(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* CloseWindow, DragDetect, SetDoubleClickTime, SetLastErrorEx, OpenDesktopA, EnumDesktopWindows,
+ * ShutdownBlockReason*: they were unresolved (0 returned, nothing done) */
+static int enum_count;
+static HWND enum_seen;
+static BOOL CALLBACK count_proc(HWND h, LPARAM lp) { enum_count++; if (h == (HWND)lp) enum_seen = h; return TRUE; }
+static void test_more_user32(void)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"TitaniaUser32More"; wc.hInstance = GetModuleHandleW(NULL);
+    RegisterClassW(&wc);
+    HWND w = CreateWindowExW(0, L"TitaniaUser32More", L"more", WS_OVERLAPPEDWINDOW, 10, 10, 200, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(w != NULL);
+    ShowWindow(w, SW_SHOWNORMAL);
+    /* CloseWindow minimizes, the window stays */
+    CHECK(CloseWindow(w) && IsWindow(w) && IsIconic(w));
+    ShowWindow(w, SW_RESTORE);
+    SetLastError(0);
+    CHECK(!CloseWindow((HWND)(ULONG_PTR)0xdead0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    /* DragDetect: a move beyond SM_CXDRAG is a drag, a button release first is not */
+    POINT org = { 50, 40 }, scr = org;
+    ClientToScreen(w, &scr);
+    int dx = GetSystemMetrics(SM_CXDRAG);
+    CHECK(dx == 4 && GetSystemMetrics(SM_CYDRAG) == 4);   /* bug: 0 */
+    SetCursorPos(scr.x, scr.y);   /* where the button went down: a move the capture change makes is inside the box */
+    MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + 1, org.y));                  /* inside the box */
+    PostMessageW(w, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(org.x + dx + 2, org.y));     /* out */
+    CHECK(DragDetect(w, scr) == TRUE && GetCapture() != w);
+    PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + 1, org.y + 1));
+    PostMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(org.x + 1, org.y + 1));
+    PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + dx + 20, org.y));             /* after the release: not looked at */
+    CHECK(DragDetect(w, scr) == FALSE && GetCapture() != w);
+    CHECK(PeekMessageW(&m, w, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && m.message == WM_MOUSEMOVE);   /* left in the queue */
+    SetLastError(0);
+    CHECK(!DragDetect((HWND)(ULONG_PTR)0xdead0, scr) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    /* SetDoubleClickTime: 0 is the default 500 ms */
+    UINT dc = GetDoubleClickTime();
+    CHECK(SetDoubleClickTime(321) && GetDoubleClickTime() == 321);
+    CHECK(SetDoubleClickTime(0) && GetDoubleClickTime() == 500);
+    CHECK(SetDoubleClickTime(dc));
+    /* SetLastErrorEx: the error, whatever the type */
+    SetLastErrorEx(ERROR_FILE_NOT_FOUND, SLE_WARNING);
+    CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastErrorEx(0, 0);
+    CHECK(GetLastError() == 0);
+    /* OpenDesktopA, EnumDesktopWindows */
+    HDESK d = OpenDesktopA("Default", 0, FALSE, DESKTOP_ENUMERATE);
+    CHECK(d != NULL);
+    SetLastError(0);
+    CHECK(OpenDesktopA("NoSuchDesktopTitania", 0, FALSE, DESKTOP_ENUMERATE) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    enum_count = 0; enum_seen = NULL;
+    CHECK(EnumDesktopWindows(d, count_proc, (LPARAM)w) && enum_seen == w && enum_count >= 1);
+    int with_d = enum_count;
+    enum_count = 0; enum_seen = NULL;
+    CHECK(EnumDesktopWindows(NULL, count_proc, (LPARAM)w) && enum_seen == w && enum_count == with_d);   /* NULL: this thread's desktop */
+    HDESK other = CreateDesktopW(L"TitaniaOtherDesk", NULL, NULL, 0, GENERIC_ALL, NULL);
+    enum_count = 0;
+    CHECK(other && EnumDesktopWindows(other, count_proc, 0) && enum_count == 0);   /* nothing on it */
+    SetLastError(0);
+    CHECK(!EnumDesktopWindows((HDESK)(ULONG_PTR)0xdead0, count_proc, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(!EnumDesktopWindows(GetProcessWindowStation() ? (HDESK)GetProcessWindowStation() : NULL, count_proc, 0) && GetLastError() == ERROR_INVALID_HANDLE);   /* a window station is no desktop */
+    CloseDesktop(d);
+    /* ShutdownBlockReason*: one reason per window */
+    WCHAR buf[64]; DWORD len = 0;
+    CHECK(!ShutdownBlockReasonQuery(w, NULL, &len));                                 /* none yet */
+    CHECK(ShutdownBlockReasonCreate(w, L"Saving"));
+    CHECK(ShutdownBlockReasonQuery(w, NULL, &len) && len == 7);
+    len = 3;
+    SetLastError(0);
+    CHECK(!ShutdownBlockReasonQuery(w, buf, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == 7);
+    len = 64;
+    CHECK(ShutdownBlockReasonQuery(w, buf, &len) && len == 7 && !wcscmp(buf, L"Saving"));
+    CHECK(ShutdownBlockReasonCreate(w, L"Busy"));                                      /* replaced */
+    len = 64;
+    CHECK(ShutdownBlockReasonQuery(w, buf, &len) && !wcscmp(buf, L"Busy"));
+    CHECK(ShutdownBlockReasonDestroy(w));
+    CHECK(!ShutdownBlockReasonDestroy(w));                                             /* twice */
+    CHECK(!ShutdownBlockReasonQuery(w, NULL, &len));
+    SetLastError(0);
+    CHECK(!ShutdownBlockReasonCreate((HWND)(ULONG_PTR)0xdead0, L"x") && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0);
+    CHECK(!ShutdownBlockReasonCreate(w, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(ShutdownBlockReasonCreate(w, L"gone"));
+    DestroyWindow(w);
+    SetLastError(0);
+    CHECK(!ShutdownBlockReasonQuery(w, NULL, &len) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);   /* a destroyed window */
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -371,6 +459,7 @@ int main(void)
         }
     }
     test_async_send();
+    test_more_user32();
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

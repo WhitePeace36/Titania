@@ -1,0 +1,139 @@
+/*
+ * user32 calls real programs import that were unresolved (gen/import_census.py, docs/IMPORT_GAPS.md):
+ * CloseWindow, DragDetect, SetDoubleClickTime, SetLastErrorEx, EnumDesktopWindows, OpenDesktopA and the
+ * shutdown block reasons. They are built on the exported user32 calls.
+ */
+#include "user.h"
+#include <map>
+#include <strings.h>
+#include <string>
+#include <vector>
+
+template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
+static void set_error(DWORD e) { k32<void (WINAPI *)(DWORD)>("SetLastError")(e); }
+constexpr DWORD ERROR_INVALID_WINDOW_HANDLE_ = 1400, ERROR_ACCESS_DENIED_ = 5;
+
+/* CloseWindow minimizes (it never destroys) */
+static WINAPI BOOL tt_CloseWindow(HWND h)
+{
+    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }   /* another process' window */
+    u32<BOOL (WINAPI *)(HWND, int)>("ShowWindow")(h, 6 /* SW_MINIMIZE */);
+    return TRUE;
+}
+
+/* DragDetect: with the mouse captured, TRUE once the pointer leaves the SM_CXDRAG x SM_CYDRAG box around
+ * pt (screen coordinates), FALSE when the left button comes up first or the capture is lost */
+static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
+{
+    if (!tt_window_get(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    auto metric = u32<int (WINAPI *)(int)>("GetSystemMetrics");
+    int dx = metric(68 /* SM_CXDRAG */), dy = metric(69 /* SM_CYDRAG */);
+    auto peek = u32<BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>("PeekMessageW");
+    auto to_screen = u32<BOOL (WINAPI *)(HWND, POINT *)>("ClientToScreen");
+    auto get_capture = u32<HWND (WINAPI *)(void)>("GetCapture");
+    u32<HWND (WINAPI *)(HWND)>("SetCapture")(h);
+    BOOL result = FALSE;
+    for (bool done = false; !done; ) {
+        MSG m;
+        while (peek(&m, nullptr, 0x0200, 0x020E /* WM_MOUSEFIRST..WM_MOUSELAST */, 1 /* PM_REMOVE */)) {
+            if (m.message == 0x0202 /* WM_LBUTTONUP */) { done = true; break; }
+            if (m.message == 0x0200 /* WM_MOUSEMOVE */) {
+                POINT p = { (short)(m.lParam & 0xFFFF), (short)((m.lParam >> 16) & 0xFFFF) };
+                if (m.hwnd) to_screen(m.hwnd, &p);
+                if (p.x < pt.x - dx || p.x > pt.x + dx || p.y < pt.y - dy || p.y > pt.y + dy) { result = TRUE; done = true; break; }
+            }
+        }
+        if (done || get_capture() != h) break;
+        u32<BOOL (WINAPI *)(void)>("WaitMessage")();
+    }
+    if (get_capture() == h) u32<BOOL (WINAPI *)(void)>("ReleaseCapture")();
+    return result;
+}
+
+/* SetDoubleClickTime: 0 restores the default (500 ms), more than 5000 ms is 5000 */
+extern UINT tt_double_click_time;
+static WINAPI BOOL tt_SetDoubleClickTime(UINT ms)
+{
+    if (!ms) ms = 500;
+    if (ms > 5000) ms = 5000;
+    __atomic_store_n(&tt_double_click_time, ms, __ATOMIC_RELAXED);
+    return TRUE;
+}
+
+/* SetLastErrorEx: the type (SLE_ERROR, SLE_MINORERROR, SLE_WARNING) is ignored, as on Windows */
+static WINAPI void tt_SetLastErrorEx(DWORD err, DWORD type) { (void)type; set_error(err); }
+
+static WINAPI HANDLE tt_OpenDesktopA(LPCSTR name, DWORD flags, BOOL inherit, DWORD access)
+{
+    WCHAR *w = name ? tt_u2w(name, -1) : nullptr;
+    HANDLE h = u32<HANDLE (WINAPI *)(const WCHAR *, DWORD, BOOL, DWORD)>("OpenDesktopW")(w, flags, inherit, access);
+    free(w);
+    return h;
+}
+
+/* EnumDesktopWindows: the top-level windows of a desktop; all of Titania's windows are on the default
+ * desktop (NULL is the calling thread's) */
+typedef BOOL (WINAPI *wndenum_t)(HWND, LPARAM);
+static bool desktop_name(HANDLE d, WCHAR *buf, DWORD len)
+{
+    DWORD need = 0;
+    auto info = u32<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("GetUserObjectInformationW");
+    WCHAR type[32];
+    if (!info(d, 3 /* UOI_TYPE */, type, sizeof type, &need) || std::u16string((const char16_t *)type) != u"Desktop") return false;
+    return info(d, 2 /* UOI_NAME */, buf, len, &need);
+}
+static WINAPI BOOL tt_EnumDesktopWindows(HANDLE desk, wndenum_t fn, LPARAM lp)
+{
+    if (!fn) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (desk) {
+        WCHAR name[64], mine[64];
+        if (!desktop_name(desk, name, sizeof name)) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
+        HANDLE cur = u32<HANDLE (WINAPI *)(DWORD)>("GetThreadDesktop")(k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")());
+        if (!desktop_name(cur, mine, sizeof mine) || strcasecmp(tt::U8(name), tt::U8(mine))) return TRUE;   /* no windows on it */
+    }
+    return u32<BOOL (WINAPI *)(wndenum_t, LPARAM)>("EnumWindows")(fn, lp);
+}
+
+/* ShutdownBlockReasonCreate/Destroy/Query: a reason string per window of this process, shown by Windows
+ * when the session ends while the program blocks it (Titania gets no such request; the reasons are kept) */
+static pthread_mutex_t sbr_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::map<HWND, std::u16string> *sbr;
+static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
+{
+    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
+    if (!reason) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(sbr_lock);
+    if (!sbr) sbr = new std::map<HWND, std::u16string>;
+    for (auto it = sbr->begin(); it != sbr->end(); ) it = tt_window_get(it->first) ? std::next(it) : sbr->erase(it);   /* destroyed windows */
+    (*sbr)[h] = std::u16string((const char16_t *)reason);
+    return TRUE;
+}
+static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
+{
+    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
+    tt::ScopedLock l(sbr_lock);
+    return sbr && sbr->erase(h) ? TRUE : FALSE;
+}
+/* buf NULL: *len gets the length with the terminator; too small: ERROR_INSUFFICIENT_BUFFER and the length */
+static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
+{
+    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!len) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(sbr_lock);
+    auto it = sbr ? sbr->find(h) : decltype(sbr->end())();
+    if (!sbr || it == sbr->end()) return FALSE;
+    DWORD need = (DWORD)it->second.size() + 1;
+    if (!buf) { *len = need; return TRUE; }
+    if (*len < need) { *len = need; set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, it->second.c_str(), need * sizeof(WCHAR));
+    *len = need;
+    return TRUE;
+}
+
+TT_EXPORTS("user32", user32_more,
+    TT_X(CloseWindow), TT_X(DragDetect), TT_X(SetDoubleClickTime), TT_X(SetLastErrorEx), TT_X(OpenDesktopA), TT_X(EnumDesktopWindows),
+    TT_X(ShutdownBlockReasonCreate), TT_X(ShutdownBlockReasonDestroy), TT_X(ShutdownBlockReasonQuery))
