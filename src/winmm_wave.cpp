@@ -1014,6 +1014,14 @@ static WINAPI MMRESULT tt_midiIn_handle(HANDLE h) { (void)h; return MMSYSERR_INV
 static WINAPI MMRESULT tt_midiIn_hdr(HANDLE h, void *hdr, UINT n) { (void)h; (void)hdr; (void)n; return MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id) { (void)h; (void)id; return MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)h; (void)m; (void)a; (void)b; return MMSYSERR_INVALHANDLE; }
+/* auxiliary audio devices: none, as on Windows since Vista with WDM drivers (the CD-audio and line-in
+ * aux lines of legacy drivers are gone; their volume is the mixer's). Bug: the aux functions were
+ * unimplemented imports returning 0, so auxGetDevCaps "succeeded" with an untouched structure. */
+static WINAPI UINT tt_auxGetNumDevs(void) { return 0; }
+static WINAPI MMRESULT tt_auxGetDevCaps(UINT_PTR id, void *caps, UINT size) { (void)id; (void)size; return caps ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALPARAM; }
+static WINAPI MMRESULT tt_auxGetVolume(UINT id, DWORD *v) { (void)id; (void)v; return MMSYSERR_BADDEVICEID; }
+static WINAPI MMRESULT tt_auxSetVolume(UINT id, DWORD v) { (void)id; (void)v; return MMSYSERR_BADDEVICEID; }
+static WINAPI MMRESULT tt_auxOutMessage(UINT id, UINT msg, DWORD_PTR a, DWORD_PTR b) { (void)id; (void)msg; (void)a; (void)b; return MMSYSERR_BADDEVICEID; }
 static WINAPI MMRESULT tt_midiGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_midiGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
@@ -1777,6 +1785,7 @@ TT_EXPORTS("winmm", winmm_wave,
     TT_X(midiInOpen), { "midiInClose", (void *)tt_midiIn_handle }, { "midiInReset", (void *)tt_midiIn_handle },
     { "midiInStart", (void *)tt_midiIn_handle }, { "midiInStop", (void *)tt_midiIn_handle },
     { "midiInPrepareHeader", (void *)tt_midiIn_hdr }, { "midiInUnprepareHeader", (void *)tt_midiIn_hdr }, { "midiInAddBuffer", (void *)tt_midiIn_hdr },
-    TT_X(midiInGetID), TT_X(midiInMessage),
+    TT_X(midiInGetID), TT_X(midiInMessage), TT_X(auxGetNumDevs), { "auxGetDevCapsW", (void *)tt_auxGetDevCaps },
+    { "auxGetDevCapsA", (void *)tt_auxGetDevCaps }, TT_X(auxGetVolume), TT_X(auxSetVolume), TT_X(auxOutMessage),
     { "midiOutGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiOutGetErrorTextA", (void *)tt_midiGetErrorTextA },
     { "midiInGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiInGetErrorTextA", (void *)tt_midiGetErrorTextA })

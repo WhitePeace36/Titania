@@ -1023,6 +1023,17 @@ int main(int argc, char **argv)
         CHECK(midiInStart((HMIDIIN)(ULONG_PTR)0xdead0) == MMSYSERR_INVALHANDLE);
         CHECK(midiInGetErrorTextA(MMSYSERR_BADDEVICEID, (char *)&mc, 64) == MMSYSERR_NOERROR);
     }
+    /* ---- aux: no devices (Windows with WDM drivers). Bug: unimplemented imports returned 0 (success) ---- */
+    {
+        AUXCAPSA ac; AUXCAPSW acw; DWORD v = 0x12345678;
+        CHECK(auxGetNumDevs() == 0);
+        CHECK(auxGetDevCapsA(0, &ac, sizeof ac) == MMSYSERR_BADDEVICEID && auxGetDevCapsW(0, &acw, sizeof acw) == MMSYSERR_BADDEVICEID);
+        CHECK(auxGetDevCapsA(AUX_MAPPER, &ac, sizeof ac) == MMSYSERR_BADDEVICEID);
+        CHECK(auxGetDevCapsA(0, NULL, sizeof ac) == MMSYSERR_INVALPARAM);
+        CHECK(auxGetVolume(0, &v) == MMSYSERR_BADDEVICEID && v == 0x12345678);
+        CHECK(auxSetVolume(0, 0xFFFFFFFF) == MMSYSERR_BADDEVICEID);
+        CHECK(auxOutMessage(0, 0x4000, 0, 0) == MMSYSERR_BADDEVICEID);
+    }
 
     test_mmtimer();
     test_mmtimer_exit();
