@@ -16,6 +16,7 @@
 #include "http.h"
 #include <atomic>
 #include <unistd.h>
+#include <sys/random.h>
 
 #define ERROR_WINHTTP(n) (12000 + (n))
 #define ERROR_WINHTTP_INCORRECT_HANDLE_TYPE ERROR_WINHTTP(18)
@@ -69,6 +70,7 @@ struct whandle {
     tt_http_worker *worker = nullptr;
     bool ws_upgrade = false;                              /* request: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET */
     struct wsock *ws = nullptr;                           /* socket handle (WinHttpWebSocketCompleteUpgrade) */
+    std::atomic<int> ws_busy{ 0 };                        /* calls inside it: here, the handle struct is never freed */
 };
 whandle *get(void *h, int kind = 0)
 {
@@ -553,10 +555,9 @@ struct wsock {
     int send_frag = 0;                                     /* 0 none, WS_OP_BINARY / WS_OP_TEXT: a fragmented message is open */
     /* receive side (one receive at a time) */
     std::string rbuf; size_t rpos = 0;
-    uint64_t frame_left = 0; bool frame_fin = true; int msg_op = 0; bool mask_on = false; BYTE mask[4] = {}; uint64_t mask_pos = 0;
+    uint64_t frame_left = 0; bool frame_fin = true; int msg_op = 0; DWORD proto_err = 0;
     std::atomic<bool> close_received{ false }; DWORD close_err = 0; USHORT close_status = 1005; std::string close_reason;
     std::atomic<bool> recv_pending{ false }, send_pending{ false };
-    std::atomic<int> busy{ 0 };                            /* sync calls inside (closing waits for them to leave) */
     tt_http_worker *rworker = nullptr, *sworker = nullptr;
     ~wsock() { delete rworker; delete sworker; tt_ws_free(conn); pthread_mutex_destroy(&send_mu); }
 };
@@ -577,25 +578,43 @@ static bool ws_read(wsock *w, void *p, size_t n)   /* exactly n bytes of the str
     }
     return true;
 }
-static void ws_unmask(wsock *w, BYTE *p, size_t n) { if (w->mask_on) for (size_t i = 0; i < n; i++) p[i] ^= w->mask[(w->mask_pos++) & 3]; }
-/* one frame from us: always masked (a client must mask), FIN as given */
+/* one frame from us, built in one buffer (malloc'd, nullptr: no memory): always masked (a client must
+ * mask) with a key from the kernel's CSPRNG as RFC 6455 asks (bug: random() xor a stack address), in
+ * words; FIN as given */
+static char *ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
+{
+    char *f = n <= SIZE_MAX - 14 ? (char *)malloc(n + 14) : nullptr;   /* (i386: a 4 GB length wrapped) */
+    if (!f) return nullptr;
+    size_t at = 0;
+    f[at++] = (char)((fin ? 0x80 : 0) | op);
+    if (n < 126) f[at++] = (char)(0x80 | n);
+    else if (n < 65536) { f[at++] = (char)(0x80 | 126); f[at++] = (char)(n >> 8); f[at++] = (char)n; }
+    else { f[at++] = (char)(0x80 | 127); for (int i = 7; i >= 0; i--) f[at++] = (char)((uint64_t)n >> (8 * i)); }
+    BYTE key[4];
+    if (getrandom(key, sizeof key, 0) != (ssize_t)sizeof key) { uint64_t t = tt_qpc_100ns(); memcpy(key, &t, 4); }   /* (no getrandom: never on a supported kernel) */
+    memcpy(f + at, key, 4); at += 4;
+    BYTE *d = (BYTE *)f + at;
+    if (n) memcpy(d, p, n);
+    uint32_t k32; memcpy(&k32, key, 4);
+    uint64_t k64 = (uint64_t)k32 << 32 | k32;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, d + i, 8); v ^= k64; memcpy(d + i, &v, 8); }
+    for (; i < n; i++) d[i] ^= key[i & 3];
+    *flen = at + n;
+    return f;
+}
+static DWORD ws_send_built(wsock *w, char *f, size_t len)
+{
+    pthread_mutex_lock(&w->send_mu);
+    bool ok = tt_ws_send_all(w->conn, f, len);
+    pthread_mutex_unlock(&w->send_mu);
+    free(f);
+    return ok ? 0 : ERROR_WINHTTP_CONNECTION_ERROR;
+}
 static DWORD ws_send_frame(wsock *w, int op, bool fin, const void *p, size_t n)
 {
-    std::string f;
-    f.reserve(n + 14);
-    f += (char)((fin ? 0x80 : 0) | op);
-    if (n < 126) f += (char)(0x80 | n);
-    else if (n < 65536) { f += (char)(0x80 | 126); f += (char)(n >> 8); f += (char)n; }
-    else { f += (char)(0x80 | 127); for (int i = 7; i >= 0; i--) f += (char)((uint64_t)n >> (8 * i)); }
-    BYTE key[4]; uint32_t rnd = (uint32_t)random() ^ (uint32_t)(uintptr_t)&f; memcpy(key, &rnd, 4);
-    f.append((const char *)key, 4);
-    size_t at = f.size();
-    f.append((const char *)p, n);
-    for (size_t i = 0; i < n; i++) f[at + i] ^= key[i & 3];
-    pthread_mutex_lock(&w->send_mu);
-    bool ok = tt_ws_send_all(w->conn, f.data(), f.size());
-    pthread_mutex_unlock(&w->send_mu);
-    return ok ? 0 : ERROR_WINHTTP_CONNECTION_ERROR;
+    size_t len; char *f = ws_build_frame(op, fin, p, n, &len);
+    return f ? ws_send_built(w, f, len) : ERROR_NOT_ENOUGH_MEMORY;
 }
 static DWORD ws_send_close(wsock *w, USHORT status, const void *reason, DWORD len)
 {
@@ -608,23 +627,26 @@ static DWORD ws_send_close(wsock *w, USHORT status, const void *reason, DWORD le
 static DWORD ws_receive(wsock *w, void *buf, DWORD len, DWORD *got, DWORD *type)
 {
     *got = 0;
+    if (w->proto_err) return w->proto_err;
+    /* a server that breaks RFC 6455 fails the connection: this and every later receive (bug: reserved
+       bits, a masked server frame, a 64-bit length with the top bit set and a new data message inside
+       a fragmented one were taken as data) */
+    auto bad = [w] { return w->proto_err = ERROR_WINHTTP_INVALID_SERVER_RESPONSE; };
     while (!w->frame_left) {
         BYTE h[2];
         if (!ws_read(w, h, 2)) return ERROR_WINHTTP_CONNECTION_ERROR;
         int op = h[0] & 15; bool fin = h[0] & 0x80;
+        if ((h[0] & 0x70) || (h[1] & 0x80)) return bad();   /* RSV1-3 without an extension, a masked server frame */
         uint64_t n = h[1] & 127;
         if (n == 126) { BYTE e[2]; if (!ws_read(w, e, 2)) return ERROR_WINHTTP_CONNECTION_ERROR; n = (uint64_t)e[0] << 8 | e[1]; }
-        else if (n == 127) { BYTE e[8]; if (!ws_read(w, e, 8)) return ERROR_WINHTTP_CONNECTION_ERROR; n = 0; for (BYTE c : e) n = n << 8 | c; }
-        w->mask_on = h[1] & 0x80; w->mask_pos = 0;
-        if (w->mask_on && !ws_read(w, w->mask, 4)) return ERROR_WINHTTP_CONNECTION_ERROR;
+        else if (n == 127) { BYTE e[8]; if (!ws_read(w, e, 8)) return ERROR_WINHTTP_CONNECTION_ERROR; if (e[0] & 0x80) return bad(); n = 0; for (BYTE c : e) n = n << 8 | c; }
         if (op >= 8) {   /* control: at most 125 bytes, never fragmented */
-            if (n > 125 || !fin) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+            if (n > 125 || !fin) return bad();
             BYTE pl[125];
             if (!ws_read(w, pl, (size_t)n)) return ERROR_WINHTTP_CONNECTION_ERROR;
-            ws_unmask(w, pl, (size_t)n);
             if (op == WS_OP_PING) { if (w->state.load() == WS_OPEN || !w->close_received) ws_send_frame(w, WS_OP_PONG, true, pl, (size_t)n); continue; }
             if (op == WS_OP_PONG) continue;
-            if (op != WS_OP_CLOSE) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+            if (op != WS_OP_CLOSE) return bad();
             if (n == 1) w->close_err = ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
             else if (n >= 2) { w->close_status = (USHORT)(pl[0] << 8 | pl[1]); w->close_reason.assign((const char *)pl + 2, (size_t)n - 2); }
             else w->close_status = 1005;   /* WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS */
@@ -632,14 +654,13 @@ static DWORD ws_receive(wsock *w, void *buf, DWORD len, DWORD *got, DWORD *type)
             *type = WS_CLOSE;
             return w->close_err;
         }
-        if (op == WS_OP_TEXT || op == WS_OP_BINARY) w->msg_op = op;
-        else if (op != WS_OP_CONT || !w->msg_op) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+        if (op == WS_OP_TEXT || op == WS_OP_BINARY) { if (w->msg_op) return bad(); w->msg_op = op; }
+        else if (op != WS_OP_CONT || !w->msg_op) return bad();
         w->frame_left = n; w->frame_fin = fin;
         if (!n) break;   /* an empty frame is a (possibly final) piece of its message */
     }
     DWORD k = (DWORD)std::min<uint64_t>(len, w->frame_left);
     if (k && !ws_read(w, buf, k)) return ERROR_WINHTTP_CONNECTION_ERROR;
-    ws_unmask(w, (BYTE *)buf, k);
     w->frame_left -= k;
     bool last = w->frame_fin && !w->frame_left;
     bool text = w->msg_op == WS_OP_TEXT;
@@ -659,10 +680,16 @@ static DWORD ws_close_wait(wsock *w)
     return w->close_err;
 }
 /* a call on a socket handle: CloseHandle waits until the calls inside have left before it frees */
+/* (The count is in the handle, which is never freed, and taken before closed and ws are read: bug: it
+ * was in the wsock, read from h->ws first, so a close in between freed it under the call.) */
 struct ws_use {
-    wsock *w; bool ok;
-    explicit ws_use(whandle *h) : w(h->ws) { w->busy++; ok = !__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST); }
-    ~ws_use() { w->busy--; }
+    whandle *h; wsock *w = nullptr; bool ok;
+    explicit ws_use(whandle *hh) : h(hh)
+    {
+        h->ws_busy.fetch_add(1, std::memory_order_seq_cst);
+        ok = !__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST) && (w = __atomic_load_n(&h->ws, __ATOMIC_ACQUIRE));
+    }
+    ~ws_use() { h->ws_busy.fetch_sub(1, std::memory_order_seq_cst); }
 };
 static whandle *get_socket(void *h, DWORD *err)
 {
@@ -673,7 +700,7 @@ static whandle *get_socket(void *h, DWORD *err)
 }
 static void ws_error(whandle *h, DWORD op, DWORD err)
 {
-    ws_async_result r{ { op == 1 ? 0 : (DWORD_PTR)0, err }, op };
+    ws_async_result r{ { 0, err }, op };
     notify(h, 0x200000 /* REQUEST_ERROR */, &r, sizeof r);
 }
 static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
@@ -709,18 +736,21 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     if (w->state.load() != WS_OPEN || w->close_received) return ERROR_INVALID_OPERATION;
     if (!ws_type_ok(w->send_frag, type)) return ERROR_INVALID_PARAMETER;
     bool text = type >= WS_UTF8_MESSAGE, fin = type == WS_BINARY_MESSAGE || type == WS_UTF8_MESSAGE;
+    /* a rejected second send leaves the fragmentation state alone (bug: it flipped it, and the next
+       frame went out with the wrong opcode) */
+    if (h->async && w->send_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one send at a time */
     int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
+    size_t flen; char *f = ws_build_frame(op, fin, buf, len, &flen);   /* the one copy: the caller may reuse its buffer at once */
+    if (!f) { w->send_pending = false; return ERROR_NOT_ENOUGH_MEMORY; }
     w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
-    if (!h->async) return ws_send_frame(w, op, fin, buf, len);
-    if (w->send_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one send at a time */
-    std::string copy((const char *)buf, len);   /* sent from the worker: the caller may reuse its buffer at once */
+    if (!h->async) return ws_send_built(w, f, flen);
     if (!w->sworker) w->sworker = new tt_http_worker;
-    w->sworker->post([h, w, op, fin, type, copy] {
-        DWORD e = ws_send_frame(w, op, fin, copy.data(), copy.size());
+    w->sworker->post([h, w, f, flen, len, type] {
+        DWORD e = ws_send_built(w, f, flen);
         w->send_pending = false;
         if (h->closed) return;
         if (e) { ws_error(h, 0 /* SEND */, e); return; }
-        ws_status st{ (DWORD)copy.size(), type };
+        ws_status st{ len, type };
         notify(h, 0x100000 /* WRITE_COMPLETE */, &st, sizeof st);
     });
     return 0;
@@ -784,20 +814,21 @@ static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reaso
     ws_use use(h);
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
+    if (!h->async) {
+        /* the receive side is the close's for its wait (bug: a receive that had passed its check could
+           run beside it on the shared buffer) */
+        if (w->recv_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* a receive runs on another thread */
+        int prev = w->state.exchange(WS_CLOSED);
+        DWORD e = ERROR_INVALID_OPERATION;
+        if (prev != WS_CLOSED) { e = prev == WS_OPEN ? ws_send_close(w, status, reason, len) : 0; if (!e) e = ws_close_wait(w); }
+        w->recv_pending = false;
+        return e;
+    }
     int prev = w->state.exchange(WS_CLOSED);
     if (prev == WS_CLOSED) return ERROR_INVALID_OPERATION;
-    std::string r((const char *)reason, len);
-    auto run = [w, prev, status, r]() -> DWORD {
-        if (prev == WS_OPEN) if (DWORD e = ws_send_close(w, status, r.data(), (DWORD)r.size())) return e;
-        return ws_close_wait(w);
-    };
-    if (!h->async) {
-        if (w->recv_pending.load()) return ERROR_INVALID_OPERATION;   /* a receive runs on another thread */
-        return run();
-    }
     /* our close goes out now (a pending receive must not hold it back: the peer answers it, which
        ends that receive); the wait for the peer's close queues behind the receive */
-    DWORD sent = prev == WS_OPEN ? ws_send_close(w, status, r.data(), (DWORD)r.size()) : 0;
+    DWORD sent = prev == WS_OPEN ? ws_send_close(w, status, reason, len) : 0;
     if (!w->rworker) w->rworker = new tt_http_worker;
     w->rworker->post([h, w, sent] {
         DWORD e = sent ? sent : ws_close_wait(w);
@@ -828,18 +859,21 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
 {
         wsock *w = h->ws;
         tt_ws_cancel(w->conn);
+        /* closed is set: no call enters any more; those inside see the cancel and leave. Only then are
+           the workers counted (bug: a call still inside could make one and post a job that ran after
+           the free). */
+        while (h->ws_busy.load(std::memory_order_seq_cst)) usleep(1000);
         struct closer { std::atomic<int> n; whandle *h; wsock *w; };
         closer *c = new closer{ { 1 + (w->rworker ? 1 : 0) + (w->sworker ? 1 : 0) }, h, w };
         auto drop = [c] {
             if (--c->n) return;
             void *self = c->h;
             notify(c->h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);
-            c->h->ws = nullptr; c->h->magic = 0;
+            __atomic_store_n(&c->h->ws, nullptr, __ATOMIC_RELEASE); c->h->magic = 0;
             delete c->w; delete c;
         };
         if (w->rworker) w->rworker->finish(drop);
         if (w->sworker) w->sworker->finish(drop);
-        while (w->busy.load()) usleep(1000);   /* sync calls on other threads see the cancel and leave */
         drop();
 }
 

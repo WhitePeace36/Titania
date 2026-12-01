@@ -81,7 +81,7 @@ static int read_frame(SOCKET s, int *op, int *fin, unsigned char *buf, int cap)
     for (int i = 0; i < n; i++) buf[i] ^= m[i & 3];
     return n + 1;   /* length + 1, so an empty frame is not EOF */
 }
-static int scenario;
+static int scenario, bad_kind;
 static char seen[4096];   /* what the server saw, for the main thread to check */
 static void note(const char *fmt, int a, const unsigned char *p, int n)
 {
@@ -127,6 +127,26 @@ static DWORD WINAPI server(void *unused)
             unsigned char cl[] = { 0x03, 0xE9, 'b', 'y', 'e' };   /* 1001 "bye" */
             send_frame(c, 8, 1, cl, sizeof cl);
             while ((n = read_frame(c, &op, &fin, buf, sizeof buf))) { n--; note("op%d len%d %.*s;", op, buf, n); if (op == 8) break; }
+        } else if (scenario == 3) {   /* a frame that breaks RFC 6455 (bad_kind), after one good message */
+            send_frame(c, 1, 1, "ok", 2);
+            static const unsigned char rsv[] = { 0xC1, 0x01, 'x' }, masked[] = { 0x81, 0x81, 1, 2, 3, 4, 'x' ^ 1 },
+                huge[] = { 0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1, 'x' }, inside[] = { 0x01, 0x01, 'a', 0x82, 0x01, 'b' };
+            const unsigned char *bf[] = { rsv, masked, huge, inside }; int bl[] = { sizeof rsv, sizeof masked, sizeof huge, sizeof inside };
+            send(c, (const char *)bf[bad_kind], bl[bad_kind], 0);
+            while ((n = read_frame(c, &op, &fin, buf, sizeof buf))) { n--; note("op%d len%d %.*s;", op, buf, n); }
+        } else if (scenario == 4) {   /* reads nothing for a while (a large send blocks), then notes headers and lengths only */
+            Sleep(500);
+            for (;;) {
+                unsigned char h[2], m[4]; unsigned long long len;
+                if (!recv_all(c, h, 2)) break;
+                len = h[1] & 127;
+                if (len == 126) { unsigned char e[2]; recv_all(c, e, 2); len = e[0] << 8 | e[1]; }
+                else if (len == 127) { unsigned char e[8]; recv_all(c, e, 8); len = 0; for (int i = 0; i < 8; i++) len = len << 8 | e[i]; }
+                recv_all(c, m, 4);
+                for (unsigned long long left = len; left; ) { int k = left > sizeof buf ? (int)sizeof buf : (int)left; if (!recv_all(c, buf, k)) break; left -= k; }
+                { char l[64]; snprintf(l, sizeof l, "op%d len%llu;", h[0] & 15, len); strncat(seen, l, sizeof seen - strlen(seen) - 1); }
+                if ((h[0] & 15) == 8) { send_frame(c, 8, 1, "", 0); break; }
+            }
         } else if (scenario == 2) {   /* never answers: the client's blocked receive must end on close */
             while ((n = read_frame(c, &op, &fin, buf, sizeof buf))) { n--; note("op%d len%d %.*s;", op, buf, n); }
         }
@@ -280,6 +300,49 @@ static void close_ends_receive(void)
     CloseHandle(t);
 }
 
+/* bug (round 2 review F8): frames that break RFC 6455 were taken as data: reserved bits set, a masked
+ * server frame, a 64-bit length with the top bit set, a new data message inside a fragmented one. The
+ * connection fails, for this and every later receive. */
+static void protocol_errors(void)
+{
+    DWORD code, got; WINHTTP_WEB_SOCKET_BUFFER_TYPE type; char buf[64];
+    scenario = 3;
+    for (bad_kind = 0; bad_kind < 4; bad_kind++) {
+        HINTERNET r = upgrade(L"/bad", &code);
+        HINTERNET ws = WinHttpWebSocketCompleteUpgrade(r, 0);
+        WinHttpCloseHandle(r);
+        CHECK(!WinHttpWebSocketReceive(ws, buf, sizeof buf, &got, &type) && got == 2 && type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, "good message first (%d)", bad_kind);
+        DWORD e = WinHttpWebSocketReceive(ws, buf, sizeof buf, &got, &type);
+        if (bad_kind == 3 && !e) e = WinHttpWebSocketReceive(ws, buf, sizeof buf, &got, &type);   /* the open fragment "a" comes first */
+        CHECK(e == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "bad frame %d: %lu", bad_kind, e);
+        CHECK(WinHttpWebSocketReceive(ws, buf, sizeof buf, &got, &type) == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "and after it (%d)", bad_kind);
+        WinHttpCloseHandle(ws);
+    }
+    scenario = 0;
+}
+/* bug (round 2 review F9): a sync WinHttpWebSocketClose refused while a receive ran on another thread
+ * still switched the socket to closed (sends failed afterwards), and one that passed the check could
+ * run its wait beside the receive */
+static void close_while_receiving(void)
+{
+    DWORD code;
+    scenario = 2;
+    HINTERNET r = upgrade(L"/silent2", &code);
+    HINTERNET ws = WinHttpWebSocketCompleteUpgrade(r, 0);
+    WinHttpCloseHandle(r);
+    struct blocked b = { ws, 0xdead };
+    HANDLE t = CreateThread(NULL, 0, blocked_receiver, &b, 0, NULL);
+    Sleep(200);
+    CHECK(WinHttpWebSocketClose(ws, 1000, NULL, 0) == ERROR_INVALID_OPERATION, "close beside a receive");
+    CHECK(!WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, "s", 1), "send after the refused close");
+    Sleep(100);
+    CHECK(strstr(seen, "op2 len1 s;") != NULL, "server saw %s", seen);
+    WinHttpCloseHandle(ws);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "receive ended");
+    CloseHandle(t);
+    scenario = 0;
+}
+
 /* ---- async ---- */
 static HANDLE ev;
 static volatile DWORD last_status, last_bytes, last_type, last_err, last_op, closing, close_reads, close_completes;
@@ -347,12 +410,44 @@ static void async_tests(void)
     WinHttpCloseHandle(ws);
     for (int i = 0; i < 100 && !closing; i++) Sleep(10);
     CHECK(closing == 1, "HANDLE_CLOSING %lu", closing);
+
+    /* bug (round 2 review F9): a second send refused while one was pending still switched the
+       fragmentation state, so the next message went out as a continuation (opcode 0) */
+    scenario = 4;
+    r = WinHttpOpenRequest(ac, L"GET", L"/slow", NULL, NULL, NULL, 0);
+    CHECK(WinHttpSetOption(r, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0), "option");
+    WinHttpSetStatusCallback(r, cb, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0), "async send 2");
+    Sleep(300);
+    CHECK(WinHttpReceiveResponse(r, NULL), "async receive response 2");
+    Sleep(300);
+    ws = WinHttpWebSocketCompleteUpgrade(r, 7);
+    CHECK(ws != NULL, "async upgrade 2");
+    WinHttpCloseHandle(r);
+    if (ws) {
+        WinHttpSetStatusCallback(ws, cb, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
+        ResetEvent(ev);
+        DWORD bigl = 32 << 20; char *bigb = calloc(1, bigl);   /* more than the socket buffers: the send stays pending until the server reads */
+        CHECK(!WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, bigb, bigl), "big async send");
+        CHECK(WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE, "a", 1) == ERROR_INVALID_OPERATION, "second send while pending");
+        CHECK(wait_cb() == WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE && last_bytes == bigl, "big write complete %lx %lu", last_status, last_bytes);
+        CHECK(!WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, "b", 1), "next send");
+        CHECK(wait_cb() == WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE && last_bytes == 1, "next write complete");
+        close_completes = 0;
+        CHECK(!WinHttpWebSocketClose(ws, 1000, NULL, 0), "close 2");
+        for (int i = 0; i < 300 && !close_completes; i++) Sleep(10);
+        CHECK(strstr(seen, "op2 len33554432;op2 len1;op8 len2;") != NULL, "opcodes after a refused send: %s", seen);
+        WinHttpCloseHandle(ws);
+        free(bigb);
+    }
+    scenario = 0;
     WinHttpCloseHandle(ac); WinHttpCloseHandle(as);
     CloseHandle(ev);
 }
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* the lines so far also when a hang is killed */
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
     lsock = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -363,6 +458,8 @@ int main(void)
     conn = WinHttpConnect(sess, L"127.0.0.1", lport, 0);
     sync_tests();
     close_ends_receive();
+    protocol_errors();
+    close_while_receiving();
     async_tests();
     WinHttpCloseHandle(conn); WinHttpCloseHandle(sess);
     closesocket(lsock);
