@@ -71,3 +71,7 @@ struct ISimpleAudioVolume_ : IUnk {
 };
 
 } // namespace tt_wmm
+
+/* src/winmm_midi.cpp, for the MCI sequencer: a short message on a midiOut handle played at its due
+ * time (a 100 ns tt_monotonic_100ns() time; one in the future is played now) */
+UINT tt_midi_short_at(HANDLE h, DWORD msg, uint64_t when);

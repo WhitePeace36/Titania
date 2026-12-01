@@ -1223,6 +1223,7 @@ private:
                                      (unsigned long long)played_frames(), (unsigned long long)device_latency_frames());
         } else {
             if (n > held_) n = held_;
+            if (null_stalled()) n = 0;   /* test knob: a server that takes nothing for a while */
             /* the null endpoint: what would have gone out, for the meters */
             float pk[32] = {};
             if (n) {
@@ -1395,6 +1396,17 @@ private:
     pthread_cond_t cond_;
     pthread_t thread_;
     bool thread_started_ = false, initialized_ = false, started_ = false, quit_ = false, event_mode_ = false, shared_ = true;
+    /* TITANIA_TEST_AUDIO_STALL=start_ms:len_ms: the null endpoint consumes nothing from start_ms to
+     * start_ms + len_ms after the stream's creation (tests of what runs above a stalled server) */
+    uint64_t created_ = tt_monotonic_100ns();
+    bool null_stalled() const
+    {
+        const char *v = getenv("TITANIA_TEST_AUDIO_STALL");
+        unsigned a, l;
+        if (!v || sscanf(v, "%u:%u", &a, &l) != 2) return false;
+        uint64_t t = (tt_monotonic_100ns() - created_) / 10000;
+        return t >= a && t < (uint64_t)a + l;
+    }
     bool capture_ = false, loopback_ = false, discont_ = false, pkt_valid_ = false, was_started_ = false, rate_adjust_ = false;
     REFERENCE_TIME latency_ = 0;
     /* IAudioClockAdjustment: the application's frames per output frame, the interpolation phase, and

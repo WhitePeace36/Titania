@@ -445,12 +445,17 @@ static void test_messages(void)
 
 /* many threads send at once, and the ring fills up: nothing is lost to an error, nothing deadlocks */
 static HMIDIOUT flood_h;
-static volatile LONG flood_err;
+static volatile LONG flood_err, flood_drop, flood_worst;
 static DWORD WINAPI flood(void *p)
 {
     for (int i = 0; i < 20000; i++) {
         DWORD m = 0x90 | ((DWORD)(i & 0x3F) + 30) << 8 | (i & 1 ? 0 : 0x400000) | (DWORD)(ULONG_PTR)p;
-        if (midiOutShortMsg(flood_h, m) != MMSYSERR_NOERROR) InterlockedIncrement(&flood_err);
+        DWORD t0 = GetTickCount();
+        MMRESULT r = midiOutShortMsg(flood_h, m);
+        DWORD dt = GetTickCount() - t0;
+        if (dt > (DWORD)flood_worst) flood_worst = (LONG)dt;
+        if (r == MIDIERR_NOTREADY) InterlockedIncrement(&flood_drop);
+        else if (r != MMSYSERR_NOERROR) InterlockedIncrement(&flood_err);
     }
     return 0;
 }
@@ -463,7 +468,11 @@ static void test_threads(void)
     CHECK(WaitForMultipleObjects(4, t, TRUE, 20000) == WAIT_OBJECT_0);
     printf("midi: 80000 short messages from 4 threads in %lu ms\n", GetTickCount() - t0);
     for (int i = 0; i < 4; i++) CloseHandle(t[i]);
+    /* faster than real time, more than the ring holds: some may be refused (MIDIERR_NOTREADY), but no
+     * call waits long (Windows never blocks in midiOutShortMsg) and nothing else fails */
+    printf("midi: flood: %ld refused, worst call %ld ms\n", flood_drop, flood_worst);
     CHECK(flood_err == 0);
+    CHECK(flood_worst < 100);
     CHECK(midiOutReset(flood_h) == MMSYSERR_NOERROR);
     CHECK(midiOutClose(flood_h) == MMSYSERR_NOERROR);
 }
@@ -776,6 +785,70 @@ static void test_long_sysex(void)
     free(big);
 }
 
+/* N1: an application stalling 1 s in a stream callback makes the stream's events late; they play at
+ * once and nothing after them is delayed (bug: the latency grew by the whole lateness, so a note
+ * sent 1.5 s later sounded a second late) */
+static volatile LONG stall_once;
+static void CALLBACK stall_cb(HMIDIOUT h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    if (msg == MOM_POSITIONCB && !InterlockedExchange(&stall_once, 1)) Sleep(1000);
+}
+static void test_callback_stall(void)
+{
+    HMIDIOUT h; HMIDISTRM s; UINT dev = 0; MIDIHDR hdr = { 0 };
+    DWORD ev[] = { 0, 0, (MEVT_NOP << 24) | MEVT_F_CALLBACK, 0, 0, 0x000010C0, 0, 0, 0x007F4590, 12, 0, 0x00004580 };
+    stall_once = 0;
+    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    DWORD t0 = GetTickCount();
+    CHECK(midiStreamOpen(&s, &dev, 1, (DWORD_PTR)stall_cb, 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR);
+    hdr.lpData = (LPSTR)ev; hdr.dwBufferLength = hdr.dwBytesRecorded = sizeof ev;
+    midiOutPrepareHeader((HMIDIOUT)s, &hdr, sizeof hdr);
+    midiStreamOut(s, &hdr, sizeof hdr);
+    midiStreamRestart(s);
+    while (!(hdr.dwFlags & MHDR_DONE) && GetTickCount() - t0 < 4000) Sleep(5);
+    Sleep(1200);   /* the stream's organ note has ended */
+    DWORD tm = GetTickCount() - t0;
+    midiOutShortMsg(h, 0x007F4890);   /* a marker */
+    Sleep(500);
+    midiOutUnprepareHeader((HMIDIOUT)s, &hdr, sizeof hdr);
+    midiStreamClose(s);
+    midiOutClose(h);
+    CHECK(load_dump());
+    int at = (int)((double)tm / 1000 * pcm_rate);
+    double before = rms(at - pcm_rate / 5, at), after = rms(at + pcm_rate / 10, at + pcm_rate / 4);
+    printf("midi: callback stall: marker sent at %lu ms, rms %.4f before, %.4f 100-250 ms after\n", tm, before, after);
+    CHECK(before < 1e-3 && after > 0.01);
+}
+/* N3: while the server takes nothing, events still become due and leave the ring, so senders never
+ * wait (bug: the ring filled and each midiOutShortMsg then took a second); close/reset cost one event */
+static void test_server_stall(void)
+{
+    char v[32];
+    if (!GetEnvironmentVariableA("TITANIA_TEST_AUDIO_STALL", v, sizeof v)) return;   /* the stall run (run_tests.sh) */
+    HMIDIOUT h; LARGE_INTEGER f, a, b; double worst = 0; int errs = 0;
+    QueryPerformanceFrequency(&f);
+    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    midiOutSetVolume(h, 0);
+    Sleep(800);   /* into the stall (500 ms after the stream starts, 4 s long) */
+    DWORD t0 = GetTickCount();
+    for (int i = 0; GetTickCount() - t0 < 2500; i++) {   /* ~200000 messages: more than the ring holds */
+        QueryPerformanceCounter(&a);
+        if (midiOutShortMsg(h, 0x90 | (DWORD)(40 + (i & 31)) << 8 | (i & 1 ? 0 : 0x400000)) != MMSYSERR_NOERROR) errs++;
+        QueryPerformanceCounter(&b);
+        double ms = (double)(b.QuadPart - a.QuadPart) * 1000 / f.QuadPart;
+        if (ms > worst) worst = ms;
+    }
+    QueryPerformanceCounter(&a);
+    CHECK(midiOutReset(h) == MMSYSERR_NOERROR);
+    CHECK(midiOutClose(h) == MMSYSERR_NOERROR);
+    QueryPerformanceCounter(&b);
+    double rc = (double)(b.QuadPart - a.QuadPart) * 1000 / f.QuadPart;
+    printf("midi: server stall: worst midiOutShortMsg %.1f ms, %d refused, reset+close %.1f ms\n", worst, errs, rc);
+    CHECK(worst < 100);
+    CHECK(rc < 2000);
+    midiOutOpen(&h, 0, 0, 0, 0); midiOutSetVolume(h, 0xFFFFFFFF); midiOutClose(h);
+}
+
 int main(int argc, char **argv)
 {
     char synth[32] = "";
@@ -787,11 +860,16 @@ int main(int argc, char **argv)
         if (!fails) printf("MIDI OK\n");
         return fails;
     }
+    if (argc > 1 && !strcmp(argv[1], "stall")) {   /* TITANIA_TEST_AUDIO_STALL: the null endpoint stops taking data */
+        test_server_stall();
+        if (!fails) printf("MIDI OK\n");
+        return fails;
+    }
     if (argc > 1 && !strcmp(argv[1], "sound")) { /* the FluidSynth run: the rendered output only */ }
     else { test_caps(); test_open_close(); test_messages(); test_threads(); test_stream(); }
     if (GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path)) {
         test_sound();
-        if (!fluid) { test_jitter(0); test_pause_notes(); test_two_handles(); }
+        if (!fluid) { test_jitter(0); test_pause_notes(); test_two_handles(); test_callback_stall(); }
     } else printf("midi: TITANIA_MIDI_DUMP not set, rendered output not checked\n");
     test_tempo0();
     test_long_sysex();

@@ -382,7 +382,8 @@ public:
     Fluid(const FluidApi &f, void *settings, void *synth) : f_(f), settings_(settings), synth_(synth) {}
     ~Fluid() override { f_.delete_synth(synth_); f_.delete_settings(settings_); }
     const char *name() const override { return "fluidsynth"; }
-    unsigned active_voices() const override { return f_.get_active_voice_count ? (unsigned)f_.get_active_voice_count(synth_) : 0; }
+    /* unknown (an old libfluidsynth): assume something sounds, never skip synthesis */
+    unsigned active_voices() const override { return f_.get_active_voice_count ? (unsigned)f_.get_active_voice_count(synth_) : 1; }
     void short_msg(uint32_t m) override
     {
         int st = m & 0xFF, c = st & 0xF, d1 = (m >> 8) & 0x7F, d2 = (m >> 16) & 0x7F;

@@ -86,7 +86,7 @@ TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0
  * The render thread plays it a fixed latency after that time, at the exact frame, so onsets keep
  * the spacing they were sent with whatever the server's quantum (bug: events applied at the start
  * of whichever callback drained them, 21-43 ms onset jitter on PipeWire for a 37 ms pattern). */
-enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4 };
+enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4, EV_RELEASE = 5 };   /* EV_RELEASE: a handle's notes (bitmap) and sustain */
 constexpr uint32_t RING = 1u << 20, MAX_SYSEX = 1u << 16, EV_HDR = 12;   /* events wait in it for their frame: room for ~65000 */
 
 struct Synth {
@@ -132,10 +132,12 @@ bool ring_push(std::unique_lock<std::mutex> &l, uint8_t type, const void *data, 
             if (g.idle.load()) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
             return true;
         }
-        if (tries >= 1000) return false;   /* a second without room */
-        l.unlock();
+        /* full: a flood faster than real time (the render thread drains due events even when the
+         * server takes nothing). Windows never blocks here: give up after ~30 ms, holding the lock
+         * (bug: up to a second per message, the lock dropped meanwhile) */
+        if (tries >= 30) return false;
+        (void)l;
         api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(1);
-        l.lock();
     }
 }
 
@@ -286,8 +288,77 @@ DWORD WINAPI render_thread(void *)
     int64_t lat = fill + rate * 3 / 100;   /* 50 ms to start with: PipeWire at 1024 frames settles near it */
     const char *fixed_lat = getenv("TITANIA_MIDI_LATENCY_MS");
     if (fixed_lat) lat = (int64_t)atoi(fixed_lat) * rate / 1000;
+    uint64_t written = 0, idle_since = 0, quiet_since = 0, noroom_since = 0, last_discard = 0;
+    bool reopen_logged = false;
+    /* the block being rendered (in_block): output, frames rendered, start of the current gain segment */
+    float *out = nullptr;
+    uint32_t pos = 0, seg = 0;
+    bool in_block = false;
+    /* gains: midiOutSetVolume ramps across a segment (no zipper noise on fades); a master volume
+     * SysEx steps at its own frame */
+    auto gain = [&](uint32_t from, uint32_t to) {
+        uint32_t vol = vol_cur;
+        float gl = (float)(vol & 0xFFFF) / 65535.0f * master, gr = (float)(vol >> 16) / 65535.0f * master;
+        if (to > from && (gl != 1.0f || gr != 1.0f || gl_prev != 1.0f || gr_prev != 1.0f)) {
+        float dl = (gl - gl_prev) / (to - from), dr = (gr - gr_prev) / (to - from), a = gl_prev, b = gr_prev;
+        for (UINT32 i = from; i < to; i++) { a += dl; b += dr; out[2 * i] *= a; out[2 * i + 1] *= b; }
+        }
+        gl_prev = gl; gr_prev = gr;
+    };
+    auto apply_event = [&](uint8_t type, uint32_t r, uint32_t len) {
+        switch (type) {
+        case EV_SHORT: { uint32_t m; ring_get(r + EV_HDR, &m, 4); e->short_msg(m); break; }
+        case EV_SYSEX: {
+            ring_get(r + EV_HDR, scratch, len);
+            float before = master;
+            apply_sysex(e, scratch, len, &master);
+            if (master != before && in_block) {
+                float now_m = master;
+                master = before; gain(seg, pos); seg = pos; master = now_m;
+                gl_prev = (float)(vol_cur & 0xFFFF) / 65535.0f * master; gr_prev = (float)(vol_cur >> 16) / 65535.0f * master;
+            }
+            break;
+        }
+        case EV_NOTES_OFF: e->all_notes_off(); break;
+        case EV_VOLUME:
+            if (in_block) { gain(seg, pos); seg = pos; }
+            ring_get(r + EV_HDR, &vol_cur, 4);
+            break;
+        case EV_RELEASE: {
+            uint8_t bits[16 * 16 + 2];
+            ring_get(r + EV_HDR, bits, sizeof bits);
+            for (unsigned c = 0; c < 16; c++) {
+                for (unsigned n = 0; n < 128; n++) if (bits[c * 16 + (n >> 3)] & (1 << (n & 7))) e->short_msg(0x80 | c | n << 8);
+                if ((bits[256] | bits[257] << 8) & (1 << c)) e->short_msg(0xB0 | c | 64 << 8);
+            }
+            break;
+        }
+        }
+    };
     Clock clk;
-    uint64_t written = 0, idle_since = 0;
+    /* the server takes nothing (stalled, suspended, device lost): events still become due. Apply
+     * those and render the elapsed time into a block that is thrown away, so the ring drains,
+     * producers never wait and the music is where it would have been when the server returns
+     * (bug: the ring filled and every midiOutShortMsg then waited a second) */
+    static float discard[2 * 512];
+    auto discard_due = [&](uint64_t now) {
+        uint32_t r = g.r.load(std::memory_order_relaxed), w = g.w.load(std::memory_order_acquire);
+        uint64_t lat100 = (uint64_t)lat * 10000000 / rate;
+        while (r != w) {
+            uint32_t head; uint64_t stamp;
+            ring_get(r, &head, 4);
+            ring_get(r + 4, &stamp, 8);
+            if (stamp + lat100 > now) break;
+            uint32_t len = head & 0xFFFFFF;
+            apply_event(head >> 24, r, len);
+            r += EV_HDR + ((len + 3) & ~3u);
+        }
+        g.r.store(r, std::memory_order_release);
+        uint64_t frames = last_discard ? (now - last_discard) * rate / 10000000 : 0;
+        if (frames > rate) frames = rate;
+        for (uint64_t done = 0; done < frames; done += 512) e->render(discard, 512);
+        last_discard = now;
+    };
     double last_target = 0;
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     ss.client->Start();
@@ -313,28 +384,27 @@ DWORD WINAPI render_thread(void *)
         if (hr == S_OK && room) hr = ss.render->GetBuffer(room, &buf);
         if (hr != S_OK) {   /* the device went away (AUDCLNT_E_DEVICE_INVALIDATED, ...): reopen on the new default */
             close_session(ss);
-            while (!g.quit.load() && open_session(ss, false) != S_OK) wait(g.event, 200);
+            while (!g.quit.load() && open_session(ss, false) != S_OK) {
+                if (!reopen_logged) { tt_log("midi: the audio device went away; reopening (%u Hz)\n", rate); reopen_logged = true; }
+                discard_due(tt_monotonic_100ns());
+                wait(g.event, 200);
+            }
+            reopen_logged = false;
             if (g.quit.load()) break;
             clk.valid = false;
             ss.client->Start();
             continue;
         }
-        if (!room) continue;
+        if (!room) {
+            if (!noroom_since) noroom_since = t0;
+            else if (t0 - noroom_since > 1000000) discard_due(t0);   /* 100 ms without room: the server stalls */
+            continue;
+        }
+        noroom_since = 0; last_discard = t0;
         clk.update(t0, written - pad, rate);
-        float *out = (float *)buf;
-        uint32_t pos = 0, seg = 0;
+        out = (float *)buf;
+        pos = 0; seg = 0; in_block = true;
         bool any = false;
-        /* gains: midiOutSetVolume ramps across a segment (no zipper noise on fades); a master volume
-         * SysEx steps at its own frame */
-        auto gain = [&](uint32_t from, uint32_t to) {
-            uint32_t vol = vol_cur;
-            float gl = (float)(vol & 0xFFFF) / 65535.0f * master, gr = (float)(vol >> 16) / 65535.0f * master;
-            if (to > from && (gl != 1.0f || gr != 1.0f || gl_prev != 1.0f || gr_prev != 1.0f)) {
-                float dl = (gl - gl_prev) / (to - from), dr = (gr - gr_prev) / (to - from), a = gl_prev, b = gr_prev;
-                for (UINT32 i = from; i < to; i++) { a += dl; b += dr; out[2 * i] *= a; out[2 * i + 1] *= b; }
-            }
-            gl_prev = gl; gr_prev = gr;
-        };
         uint64_t s0 = tt_monotonic_100ns();
         uint32_t r = g.r.load(std::memory_order_relaxed), w = g.w.load(std::memory_order_acquire);
         while (r != w) {
@@ -345,36 +415,28 @@ DWORD WINAPI render_thread(void *)
             if (target < last_target) target = last_target;   /* never reorder */
             double off = target - (double)written;
             if (off >= room) break;   /* a later block */
-            if (off < 0) {   /* late: the server's bursts need more slack; play it now and keep more from here on */
-                if (off < -1) { st.late++; if (!fixed_lat && lat < rate / 5) lat += (int64_t)(-off) + rate / 1000; }
+            if (off < 0) {   /* late: play it now */
+                /* a little late: the server's bursts need more slack, keep more from here on (at most
+                 * 200 ms). Much later (an application stalling in a stream callback, a server outage)
+                 * is no reason to delay everything after it (bug: the latency grew by the whole
+                 * lateness, without a bound) */
+                if (off < -1) { st.late++; if (!fixed_lat && -off < rate / 20) lat = std::min<int64_t>(lat + (int64_t)(-off) + rate / 1000, rate / 5); }
                 off = 0;
             }
             last_target = target;
             uint32_t at = (uint32_t)off;
             if (at > pos) { e->render(out + 2 * pos, at - pos); pos = at; }
             uint32_t len = head & 0xFFFFFF;
-            switch (head >> 24) {
-            case EV_SHORT: { uint32_t m; ring_get(r + EV_HDR, &m, 4); e->short_msg(m); break; }
-            case EV_SYSEX: {
-                ring_get(r + EV_HDR, scratch, len);
-                float before = master;
-                apply_sysex(e, scratch, len, &master);
-                if (master != before) {
-                    float now_m = master;
-                    master = before; gain(seg, pos); seg = pos; master = now_m;
-                    uint32_t vol = vol_cur;
-                    gl_prev = (float)(vol & 0xFFFF) / 65535.0f * master; gr_prev = (float)(vol >> 16) / 65535.0f * master;
-                }
-                break;
-            }
-            case EV_NOTES_OFF: e->all_notes_off(); break;
-            case EV_VOLUME: gain(seg, pos); seg = pos; ring_get(r + EV_HDR, &vol_cur, 4); break;
-            }
+            apply_event(head >> 24, r, len);
             any = true;
             r += EV_HDR + ((len + 3) & ~3u);
         }
         g.r.store(r, std::memory_order_release);
-        bool silent = !any && pos == 0 && !e->active_voices();
+        in_block = false;
+        /* nothing sounding: skip synthesis, but only after 2 s, so reverb and chorus tails ring out */
+        bool quiet = !any && !e->active_voices();
+        if (!quiet) quiet_since = 0; else if (!quiet_since) quiet_since = t0;
+        bool silent = quiet && pos == 0 && t0 - quiet_since > 20000000;
         if (!silent) { if (room > pos) e->render(out + 2 * pos, room - pos); }
         uint64_t sdt = tt_monotonic_100ns() - s0;
         if (!silent) gain(seg, room);
@@ -492,6 +554,9 @@ MMRESULT send_short(std::unique_lock<std::mutex> &l, MidiOut *o, BYTE *running, 
         return MMSYSERR_NOERROR;
     }
     msg &= 0x7F7FFF;
+    /* the handle's notes change only once the message is queued (bug: a dropped note-off left the
+     * note unreleasable by close/reset) */
+    if (!ring_push(l, EV_SHORT, &msg, 4, when)) return MIDIERR_NOTREADY;
     unsigned c = msg & 0xF, d1 = (msg >> 8) & 0x7F, d2 = (msg >> 16) & 0x7F;
     switch (msg & 0xF0) {
     case 0x90: if (d2) { o->on[c][d1 >> 3] |= (uint8_t)(1 << (d1 & 7)); break; } [[fallthrough]];
@@ -502,17 +567,18 @@ MMRESULT send_short(std::unique_lock<std::mutex> &l, MidiOut *o, BYTE *running, 
         else if (d1 == 121) o->sustain &= (uint16_t)~(1 << c);
         break;
     }
-    return ring_push(l, EV_SHORT, &msg, 4, when) ? MMSYSERR_NOERROR : MIDIERR_NOTREADY;
+    return MMSYSERR_NOERROR;
 }
 /* note-offs for what this handle has sounding, sustain off where it held the pedal */
 void release_owned(std::unique_lock<std::mutex> &l, MidiOut *o)
 {
-    for (unsigned c = 0; c < 16; c++) {
-        for (unsigned n = 0; n < 128; n++) if (o->on[c][n >> 3] & (1 << (n & 7))) { uint32_t m = 0x80 | c | n << 8; ring_push(l, EV_SHORT, &m, 4); }
-        if (o->sustain & (1 << c)) { uint32_t m = 0xB0 | c | 64 << 8; ring_push(l, EV_SHORT, &m, 4); }
-    }
-    memset(o->on, 0, sizeof o->on);
-    o->sustain = 0;
+    /* one event however many notes (bug: one blocking push per note on close/reset) */
+    uint8_t bits[16 * 16 + 2];
+    memcpy(bits, o->on, 256);
+    bits[256] = (uint8_t)o->sustain; bits[257] = (uint8_t)(o->sustain >> 8);
+    bool any = o->sustain;
+    for (unsigned i = 0; i < 256 && !any; i++) any = bits[i];
+    if (!any || ring_push(l, EV_RELEASE, bits, sizeof bits)) { memset(o->on, 0, sizeof o->on); o->sustain = 0; }
     o->running = 0;
 }
 /* raw MIDI bytes of a long message: complete SysEx messages go to the synthesiser, a message cut at
@@ -1002,3 +1068,12 @@ TT_EXPORTS("winmm", winmm_midi,
     TT_X(midiOutCacheDrumPatches), TT_X(midiConnect), TT_X(midiDisconnect),
     TT_X(midiStreamOpen), TT_X(midiStreamClose), TT_X(midiStreamOut), TT_X(midiStreamPause), TT_X(midiStreamRestart),
     TT_X(midiStreamStop), TT_X(midiStreamPosition), TT_X(midiStreamProperty))
+
+/* for the MCI sequencer: a short message played at its due time (100 ns, not in the future) */
+UINT tt_midi_short_at(HANDLE h, DWORD msg, uint64_t when)
+{
+    std::unique_lock<std::mutex> l(g.lock);
+    MidiOut *o = find_locked(h);
+    if (!o) return MMSYSERR_INVALHANDLE;
+    return send_short(l, o, &o->running, msg, when);
+}
