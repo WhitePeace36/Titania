@@ -89,26 +89,59 @@ void mkdirs(const std::string &p)
     mkdir(p.c_str(), 0755);
 }
 /* a directory tree Titania made inside a prefix (an unpacked installer): unlinkat without following
- * symbolic links, refusing anything outside drive_c/windows/temp */
+ * symbolic links; a file or a link in its place goes as such */
 void remove_tree_at(int dfd, const char *name)
 {
     int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd >= 0) {
-        if (DIR *d = fdopendir(fd)) {
-            while (struct dirent *de = readdir(d)) {
-                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                if (unlinkat(fd, de->d_name, 0)) remove_tree_at(fd, de->d_name);
-            }
-            closedir(d);
-        } else close(fd);
+    if (fd < 0) {
+        if (errno == ENOTDIR || errno == ELOOP) unlinkat(dfd, name, 0);
+        return;
     }
+    if (DIR *d = fdopendir(fd)) {
+        while (struct dirent *de = readdir(d)) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (unlinkat(fd, de->d_name, 0)) remove_tree_at(fd, de->d_name);
+        }
+        closedir(d);
+    } else close(fd);
     unlinkat(dfd, name, AT_REMOVEDIR);
 }
-void remove_tree(const std::string &path)
+/* drive_c/windows/temp of a prefix, opened one component at a time without following symbolic links
+ * (a link planted in the prefix must not turn "inside the prefix" into a host directory) and made
+ * where missing; -1 when any of them is not a plain directory */
+int open_prefix_temp(const std::string &prefix)
 {
-    size_t at = path.find("/drive_c/windows/temp/");
-    if (at == std::string::npos || path.find("/..") != std::string::npos || path.size() <= at + 22) return;
-    remove_tree_at(AT_FDCWD, path.c_str());
+    int fd = open(prefix.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (const char *c : { "drive_c", "windows", "temp" }) {
+        if (fd < 0) return -1;
+        mkdirat(fd, c, 0755);   /* EEXIST for whatever is there, a link too: the open decides */
+        int n = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(fd);
+        fd = n;
+    }
+    return fd;
+}
+bool plain_name(const char *n) { return *n && !strchr(n, '/') && strcmp(n, ".") && strcmp(n, ".."); }
+/* C:\windows\temp\<name> goes, whatever it is (a tree, a file, a link: never followed) */
+void remove_temp(const std::string &prefix, const char *name)
+{
+    if (!plain_name(name)) return;
+    int t = open_prefix_temp(prefix);
+    if (t < 0) return;
+    remove_tree_at(t, name);
+    close(t);
+}
+/* ... and a new private directory in its place; false when that cannot be made (something there
+ * could not be removed, or C:\windows\temp itself is not a plain directory) */
+bool fresh_temp(const std::string &prefix, const char *name)
+{
+    if (!plain_name(name)) return false;
+    int t = open_prefix_temp(prefix);
+    if (t < 0) return false;
+    remove_tree_at(t, name);
+    bool ok = !mkdirat(t, name, 0700);
+    close(t);
+    return ok;
 }
 bool read_text(const std::string &path, std::string &out)
 {
@@ -903,7 +936,10 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     std::string winlog = "C:\\windows\\temp\\" + logname, unixlog = prefix + "/drive_c/windows/temp/" + logname;
     std::vector<std::string> a = { self, "--", inst.path };
     std::string wtmp = e.tmpdir ? std::string("C:\\windows\\temp\\") + e.tmpdir : "", utmp = e.tmpdir ? prefix + "/drive_c/windows/temp/" + e.tmpdir : "";
-    if (e.tmpdir) remove_tree(utmp);
+    if (e.tmpdir && !fresh_temp(prefix, e.tmpdir)) {
+        why = std::string(arch) + " installer: " + wtmp + " could not be made (C:\\windows\\temp must be a plain directory)";
+        return false;
+    }
     for (const char *p = e.args; *p;) {
         const char *sp = strchr(p, ' ');
         size_t n = sp ? (size_t)(sp - p) : strlen(p);
@@ -971,7 +1007,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
             p = q;
         }
         if (!is_file(b[2])) {
-            remove_tree(utmp);
+            remove_temp(prefix, e.tmpdir);
             why = std::string(arch) + " installer did not unpack " + exe;
             return false;
         }
@@ -980,7 +1016,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         o2.set_env.erase(std::remove_if(o2.set_env.begin(), o2.set_env.end(), [](const std::string &v) { return !v.compare(0, 17, "TITANIA_RAW_ARGS="); }), o2.set_env.end());
         rc = run(b, o2);
     }
-    if (e.tmpdir) remove_tree(utmp);
+    if (e.tmpdir) remove_temp(prefix, e.tmpdir);
     /* without such a log the low 8 bits are all there is: 3010, 1641 and 1638 arrive as 194, 105 and 102 */
     bool ok_code = rc == 0 || rc == 3010 || rc == 1641 || rc == 1638 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255) || rc == (1638 & 255)));
     std::string iv;
