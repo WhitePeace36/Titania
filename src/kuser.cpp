@@ -31,7 +31,7 @@
  *    moved by more than 100 us; so a resume is noticed whatever a clock read costs, and a normal tick makes
  *    no extra clock read), so InterruptTime - InterruptTimeBias is the unbiased interrupt time on CLOCK_MONOTONIC.
  *    TITANIA_TEST_SUSPEND_OFFSET_MS=N simulates N ms of suspend before the process started, N@T one that
- *    ends T ms after the start; TITANIA_TEST_SLOW_CLOCK_US=N makes the bias' clock reads take N us;
+ *    ends T ms after the start, -N a CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC (a time namespace); TITANIA_TEST_SLOW_CLOCK_US=N makes the bias' clock reads take N us;
  *    TITANIA_TEST_NO_TICK_UPDATER=1 starts no updater thread (tests only).
  *  - The updater must not starve behind the game's threads: it asks for the shortest EEVDF slice
  *    (0.1 ms: an early deadline at each wake-up, it runs for microseconds) and follows the most
@@ -197,7 +197,7 @@ void tt_kuser_set_period(UINT ms)
 extern BOOL tt_processor_feature(DWORD f);
 
 /* TITANIA_TEST_SUSPEND_OFFSET_MS=N@T: the simulated suspend ends T ms after the start (a native thread) */
-static uint32_t suspend_n, suspend_at;
+static int32_t suspend_n; static uint32_t suspend_at;
 static void *suspend_test(void *)
 {
     struct timespec d = { (time_t)(suspend_at / 1000), (long)(suspend_at % 1000) * 1000000 };
@@ -223,11 +223,12 @@ static void suspend_test_init(void)
     }
     const char *e = getenv("TITANIA_TEST_SUSPEND_OFFSET_MS");
     if (!e) return;
-    const char *at = strchr(e, '@'), *end = e + strlen(e);
+    /* -N: CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC from the start, as a time namespace can set them */
+    const char *at = strchr(e, '@'), *end = e + strlen(e), *num = e[0] == '-' && !at ? e + 1 : e;
     uint32_t n, t = 0;
-    if (!parse_ms(e, at ? at : end, &n) || (at && !parse_ms(at + 1, end, &t))) { tt_log("TITANIA_TEST_SUSPEND_OFFSET_MS=%s ignored (N or N@T, in ms)\n", e); return; }
-    if (!at) { tt_suspend_test_ms = n; return; }
-    suspend_n = n; suspend_at = t;
+    if (!parse_ms(num, at ? at : end, &n) || n > INT32_MAX || (at && !parse_ms(at + 1, end, &t))) { tt_log("TITANIA_TEST_SUSPEND_OFFSET_MS=%s ignored (N, -N or N@T, in ms)\n", e); return; }
+    if (!at) { tt_suspend_test_ms = num != e ? -(int32_t)n : (int32_t)n; return; }
+    suspend_n = (int32_t)n; suspend_at = t;
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     if (pthread_create(&th, &a, suspend_test, nullptr)) tt_log("TITANIA_TEST_SUSPEND_OFFSET_MS: no thread\n");

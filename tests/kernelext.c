@@ -1262,6 +1262,29 @@ static int check_suspend_gap(ULONGLONG gap_ms, int verbose)
 /* tests/run_tests.sh: "kernelext.exe tick-gap <ms>" under TITANIA_TEST_SUSPEND_OFFSET_MS: exit code 0 if every
  * clock sees a suspend of <ms> (0: none, the knob was ignored) */
 static int tick_gap_child(const char *ms) { return check_suspend_gap(_strtoui64(ms, NULL, 10), 1) ? 5 : 0; }
+/* TITANIA_TEST_SUSPEND_OFFSET_MS=-N: CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC (a time namespace, unshare -T, a CRIU
+ * restore). QPC and the tick count are CLOCK_BOOTTIME, the unbiased interrupt time CLOCK_MONOTONIC, so the unbiased
+ * time is N ms ahead of QPC; the page's InterruptTimeBias (unsigned) is 0. The conversions of CLOCK_MONOTONIC time
+ * stamps (DwmGetCompositionTimingInfo, calibrated Vulkan timestamps: dwm.exe and vkinfo.exe with the same knob)
+ * stay behind QPC. Bug: the negative difference was clamped to 0, so they ran N ms ahead of QPC. */
+static int tick_behind_child(const char *arg)
+{
+    int bad = 0;
+    struct clk_fns f = clk_fns();
+    if (!f.quitp) { printf("FAIL: no QueryUnbiasedInterruptTimePrecise\n"); return 5; }
+    const ULONGLONG gap = _strtoui64(arg, NULL, 10) * 10000;
+    if (page_bias() != 0) { printf("FAIL: InterruptTimeBias %llu, want 0\n", page_bias()); bad++; }
+    int ok = 1;
+    for (int i = 0; i < 20000; i++) {
+        LARGE_INTEGER c0, c1; ULONGLONG ub;
+        QueryPerformanceCounter(&c0); f.quitp(&ub); ULONGLONG t = GetTickCount64(); QueryPerformanceCounter(&c1);
+        if (ub < gap || ub - gap + 10 < (ULONGLONG)c0.QuadPart || ub - gap > (ULONGLONG)c1.QuadPart + 10) ok = 0;
+        if (t < (ULONGLONG)c0.QuadPart / 10000 || t > (ULONGLONG)c1.QuadPart / 10000) ok = 0;
+    }
+    if (!ok) { printf("FAIL: the unbiased time is not QPC + %s ms, or the tick count is not QPC's\n", arg); bad++; }
+    if (!bad) printf("KERNELEXT TICK BEHIND OK\n");
+    return bad ? 5 : 0;
+}
 /* TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 (static, live 0): an hour of suspend before the process started.
  * TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 (live 1): no suspend until 3 s after the start, then the host
  * "resumes" from ten minutes of suspend while this thread reads the clocks. */
@@ -1895,6 +1918,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
     if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "tick-gap")) return tick_gap_child(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "tick-behind")) return tick_behind_child(argv[2]);
     /* tests/run_tests.sh: TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 kernelext.exe tick-suspend, =600000@3000 tick-resume */
     if (argc > 1 && !strcmp(argv[1], "tick-suspend")) { test_tick_suspend(0); if (!fails) printf("KERNELEXT TICK SUSPEND OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-resume")) { test_tick_suspend(1); if (!fails) printf("KERNELEXT TICK RESUME OK\n"); return fails; }

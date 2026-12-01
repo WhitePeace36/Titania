@@ -726,7 +726,7 @@ uint64_t tt_monotonic_100ns(void);
  * tt_suspend_test_ms (TITANIA_TEST_SUSPEND_OFFSET_MS, tests only: a simulated suspend of that many ms and
  * 51 ns, kuser.cpp). */
 uint64_t tt_boottime_100ns(void);
-extern uint32_t tt_suspend_test_ms;
+extern int32_t tt_suspend_test_ms;   /* below 0: CLOCK_BOOTTIME behind CLOCK_MONOTONIC, as a time namespace can set them */
 /* QueryPerformanceCounter's clock: CLOCK_BOOTTIME in 100 ns (10 MHz). Like Windows' QPC it counts the time the
  * machine was suspended (docs/ARCHITECTURE.md, "Clocks"). Everything handed to a program as a QPC value comes
  * from here, or from a CLOCK_MONOTONIC time stamp plus tt_suspend_bias_ns(). */

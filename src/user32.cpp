@@ -4835,7 +4835,7 @@ static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
 {
     if (!li || li[0] != 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint64_t last = __atomic_load_n(last_input_word(), __ATOMIC_RELAXED);   /* on GetTickCount's clock: */
-    li[1] = (DWORD)((last * 10000 + tt_tick_offset_100ns + (uint64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000) / 10000);
+    li[1] = (DWORD)((last * 10000 + tt_tick_offset_100ns + (uint64_t)((int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000)) / 10000);
     return TRUE;
 }
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }

@@ -252,7 +252,9 @@ for a second (it recalibrates in the first frame after every resume). What follo
   interval reads CLOCK_MONOTONIC and never mixes the two.
 
 `TITANIA_TEST_SUSPEND_OFFSET_MS=N` (or `N@T`: the gap appears T ms after the start) simulates a
-suspend of N ms and 51 ns for the tests (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
+suspend of N ms and 51 ns for the tests; `-N` puts CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC, as a
+time namespace can (the difference keeps its sign in conversions; only the page's unsigned
+InterruptTimeBias is clamped to 0) (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
 N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
 
 ## 6. Window manager on Wayland (`src/user32.cpp`, `src/wayland.cpp`)

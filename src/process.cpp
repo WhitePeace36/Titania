@@ -84,15 +84,15 @@ uint64_t tt_monotonic_100ns(void)
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100;
 }
-uint32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
+int32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
 /* a simulated suspend of N ms lasts N ms and 51 ns: a real one is no multiple of QPC's 100 ns tick either, and
  * the tests should see how CLOCK_MONOTONIC times convert then (never ahead of QPC) */
 enum { suspend_test_sub_ns = 51 };
 uint64_t tt_boottime_100ns(void)
 {
     struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts);
-    uint32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
-    return (uint64_t)ts.tv_sec * 10000000ull + ((uint32_t)ts.tv_nsec + (ms ? suspend_test_sub_ns : 0)) / 100 + (uint64_t)ms * 10000;
+    int32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
+    return (uint64_t)ts.tv_sec * 10000000ull + ((uint32_t)ts.tv_nsec + (ms ? suspend_test_sub_ns : 0)) / 100 + (uint64_t)((int64_t)ms * 10000);
 }
 
 /* CLOCK_BOOTTIME - CLOCK_MONOTONIC in ns (include/titania.h). The kernel keeps the difference constant between
@@ -121,7 +121,7 @@ static inline int64_t clock_ns(clockid_t id)
 }
 static inline int64_t boot_ns(void)
 {
-    uint32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
+    int32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
     return clock_ns(CLOCK_BOOTTIME) + (int64_t)ms * 1000000 + (ms ? suspend_test_sub_ns : 0);
 }
 static int64_t suspend_bias = INT64_MIN;   /* INT64_MIN: not measured yet */
