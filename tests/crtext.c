@@ -2062,11 +2062,17 @@ static int comspec_child(int argc, char **argv)
     if (argc >= 4 && !strcmp(argv[2], "echo")) { for (int i = 3; i < argc; i++) printf(i > 3 ? " %s" : "%s", argv[i]); printf("\n"); return 0; }
     if (argc >= 4 && !strcmp(argv[2], "exit")) return atoi(argv[3]);
     if (argc == 3 && !strcmp(argv[2], "count")) { int n = 0; char b[64]; int r; _setmode(0, _O_BINARY); while ((r = _read(0, b, sizeof b)) > 0) n += r; return n; }
-    if (argc == 4 && !strcmp(argv[2], "exec")) {
+    if (argc == 4 && !strcmp(argv[2], "exec")) {                       /* _execv of "/c later <file>" */
         intptr_t (__cdecl *ex)(const char *, const char *const *) = (intptr_t (__cdecl *)(const char *, const char *const *))crt("_execv");
-        const char *args[] = { argv[0], "/c", "exit", argv[3], NULL };
+        const char *args[] = { argv[0], "/c", "later", argv[3], NULL };
         ex(argv[0], args);
         return 99;                                                    /* not reached */
+    }
+    if (argc == 4 && !strcmp(argv[2], "later")) {                      /* the file appears after 1.5 s */
+        Sleep(1500);
+        HANDLE h = CreateFileA(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CloseHandle(h);
+        return 0;
     }
     return 98;
 }
@@ -2099,9 +2105,17 @@ static void test_system_popen(const char *self)
     CHECK(f && fputs("abcd", f) >= 0 && _pclose(f) == 4);
     f = _wpopen(L"echo w", L"rt");
     CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "w\n") && _pclose(f) == 0);
-    /* _execv ends the process with the new program's exit code */
-    const char *args[] = { full, "/c", "exec", "9", NULL };
-    CHECK(_spawnv(_P_WAIT, full, args) == 9);
+    /* _execv: the caller ends at once with 0 while the new program runs on (bug: it waited for the
+     * program and exited with its code) */
+    char marker[MAX_PATH + 16];
+    GetTempPathA(MAX_PATH, marker); strcat(marker, "crtext_exec_marker");
+    DeleteFileA(marker);
+    const char *args[] = { full, "/c", "exec", marker, NULL };
+    CHECK(_spawnv(_P_WAIT, full, args) == 0);
+    CHECK(GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES);    /* the exec'd program is still sleeping */
+    for (int i = 0; i < 100 && GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
+    CHECK(GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES);
+    DeleteFileA(marker);
     *perr = 0; CHECK(_execv("C:\\no\\such\\program.exe", args) == -1 && *perr == ENOENT);   /* fails: returns */
     const wchar_t *wargs[] = { L"no-such-program-xyz", NULL };
     *perr = 0; CHECK(_wexecvp(L"no-such-program-xyz", wargs) == -1 && *perr == ENOENT);

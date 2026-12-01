@@ -103,12 +103,14 @@ static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, c
         errno = ENOENT; return -1;
     }
     tt_CloseHandle(pi.t);
-    if (mode == 0 /* _P_WAIT */ || mode == 2 /* _P_OVERLAY */) {
+    /* _P_OVERLAY (_exec*): the caller ends at once with 0, as the CRT's _exit(0) after CreateProcess (bug:
+     * it waited for the child and exited with its code, keeping its windows, locks and mutexes) */
+    if (mode == 2) { tt_CloseHandle(pi.p); tt_exit_process(0); }
+    if (mode == 0 /* _P_WAIT */) {
         ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(pi.p, 0xFFFFFFFF);
         DWORD code = 0;
         ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))(pi.p, &code);
         tt_CloseHandle(pi.p);
-        if (mode == 2) tt_exit_process((int)code);
         return (intptr_t)code;
     }
     if (mode == 4) { tt_CloseHandle(pi.p); return 0; }
@@ -267,8 +269,8 @@ static CDECL int tt__pclose(void *f)
     tt_CloseHandle(proc);
     return (int)code;
 }
-/* _exec*: _spawn* with _P_OVERLAY (the process ends with the child's exit code); -1 and errno when the
- * program cannot be started (bug: none existed) */
+/* _exec*: _spawn* with _P_OVERLAY (the process ends with 0 once the program started); -1 and errno when
+ * the program cannot be started (bug: none existed) */
 static CDECL intptr_t tt__execv(const char *p, const char *const *a) { return spawn_a(2, p, a, NULL, false); }
 static CDECL intptr_t tt__execve(const char *p, const char *const *a, const char *const *e) { return spawn_a(2, p, a, e, false); }
 static CDECL intptr_t tt__execvp(const char *p, const char *const *a) { return spawn_a(2, p, a, NULL, true); }
