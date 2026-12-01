@@ -336,7 +336,6 @@ static CDECL int tt__initialize_narrow_environment(void) { build_env(); return 0
 static CDECL int tt__initialize_wide_environment(void) { build_env(); return 0; }
 static CDECL char **tt__get_initial_narrow_environment(void) { build_env(); return crt_environ; }
 static CDECL WCHAR **tt__get_initial_wide_environment(void) { build_env(); return crt_wenviron; }
-static CDECL int tt__set_new_mode(int m) { (void)m; return 0; }
 static int mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
 /* the program's path (GetModuleFileName of the exe) and the Windows version Titania reports
  * (kernel32's GetVersionEx: 10.0.19045): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
@@ -463,14 +462,43 @@ static CDECL void *tt___pxcptinfoptrs(void) { static __thread void *p; return &p
 /* ------------------------------------------------------------------ memory */
 
 /* the CRT heap is the process heap (tt_heap_*, see kernel32.cpp), as in the UCRT and modern msvcrt */
-static CDECL void *tt_malloc(size_t n) { void *p = tt_heap_alloc(n ? n : 1, false); if (!p) errno = ENOMEM; return p; }
+/* _set_new_handler / _set_new_mode: with new mode 1, malloc, calloc and realloc call the new handler
+ * when they fail and retry while it returns nonzero (the UCRT's _callnewh loop; bug: _callnewh,
+ * _set_new_mode and _query_new_mode were stubs) */
+typedef int (CDECL *new_handler_t)(size_t);
+static new_handler_t new_handler;
+static int new_mode;
+static CDECL int tt__callnewh(size_t n)
+{
+    new_handler_t h = __atomic_load_n(&new_handler, __ATOMIC_ACQUIRE);
+    return h && h(n) ? 1 : 0;
+}
+static CDECL int tt__query_new_mode(void) { return __atomic_load_n(&new_mode, __ATOMIC_RELAXED); }
+static CDECL int tt__set_new_mode(int m)
+{
+    if (m != 0 && m != 1) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+    return __atomic_exchange_n(&new_mode, m, __ATOMIC_ACQ_REL);
+}
+static CDECL new_handler_t tt__set_new_handler(new_handler_t h) { return __atomic_exchange_n(&new_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL new_handler_t tt__query_new_handler(void) { return __atomic_load_n(&new_handler, __ATOMIC_ACQUIRE); }
+/* the cold path of a failed allocation: the new handler under new mode 1, else ENOMEM */
+static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, bool zero)
+{
+    while (__atomic_load_n(&new_mode, __ATOMIC_RELAXED) && tt__callnewh(n)) {
+        void *p = old ? tt_heap_realloc(old, n, false) : tt_heap_alloc(n ? n : 1, zero);
+        if (p) return p;
+    }
+    errno = ENOMEM;
+    return NULL;
+}
+static CDECL void *tt_malloc(size_t n) { void *p = tt_heap_alloc(n ? n : 1, false); return p ? p : alloc_failed(NULL, n, false); }
 static CDECL void *tt_calloc(size_t a, size_t b)
 {
     size_t n;
     if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; }
-    void *p = tt_heap_alloc(n ? n : 1, true); if (!p) errno = ENOMEM; return p;
+    void *p = tt_heap_alloc(n ? n : 1, true); return p ? p : alloc_failed(NULL, n, true);
 }
-static CDECL void *tt_realloc(void *p, size_t n) { if (!n && p) { tt_heap_free(p); return NULL; } void *q = tt_heap_realloc(p, n, false); if (!q) errno = ENOMEM; return q; }
+static CDECL void *tt_realloc(void *p, size_t n) { if (!n && p) { tt_heap_free(p); return NULL; } void *q = tt_heap_realloc(p, n, false); return q ? q : alloc_failed(p, n, false); }
 static CDECL void tt_free(void *p) { tt_heap_free(p); }
 static CDECL size_t tt__msize(void *p) { return tt_heap_size(p); }
 static CDECL void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
@@ -500,8 +528,6 @@ static CDECL void *tt__malloc_base(size_t n) { return tt_malloc(n); }
 static CDECL void tt__free_base(void *p) { free(p); }
 static CDECL void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
 static CDECL void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
-static CDECL int tt__callnewh(size_t n) { (void)n; return 0; }
-static CDECL int tt__query_new_mode(void) { return 0; }
 static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
 static CDECL int tt__resetstkoflw(void) { return 1; }
 
@@ -1308,9 +1334,6 @@ static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *
 static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true); }
 
 /* ---- smaller CRT functions ---- */
-typedef int (CDECL *new_handler_t)(size_t);
-static new_handler_t new_handler;
-static CDECL new_handler_t tt__set_new_handler(new_handler_t h) { new_handler_t o = new_handler; new_handler = h; return o; }
 static CDECL terminate_t tt_set_terminate(terminate_t h) { terminate_t o = terminate_handler; terminate_handler = h; return o; }
 
 /* C++ operator new/delete as msvcrt.dll exports them: new calls the _set_new_handler handler
@@ -1319,7 +1342,7 @@ static CDECL void *tt_operator_new(size_t n)
 {
     for (;;) {
         if (void *p = tt_heap_alloc(n ? n : 1, false)) return p;
-        if (!new_handler || !new_handler(n)) { errno = ENOMEM; return nullptr; }
+        if (!tt__callnewh(n)) { errno = ENOMEM; return nullptr; }
     }
 }
 static CDECL void tt_operator_delete(void *p) { if (p) tt_heap_free(p); }
@@ -1552,7 +1575,8 @@ static int crt_argc_data;
 static CDECL int *tt___p__dummy(void) { return &crt_argc_data; }
 
 TT_EXPORTS("msvcrt", crt,
-    TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_strftime_l), TT_X(_wcsftime_l), TT_X(_set_new_handler), TT_X(set_terminate), { "?set_terminate@@YAP6AXXZP6AXXZ@Z", (void *)tt_set_terminate },
+    TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_strftime_l), TT_X(_wcsftime_l), TT_X(_set_new_handler), TT_X(_query_new_handler), { TT_64 ? "?_query_new_handler@@YAP6AH_K@ZXZ" : "?_query_new_handler@@YAP6AHI@ZXZ", (void *)tt__query_new_handler }, { TT_64 ? "?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z" : "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z", (void *)tt__set_new_handler },
+    { "?_set_new_mode@@YAHH@Z", (void *)tt__set_new_mode }, { "?_query_new_mode@@YAHXZ", (void *)tt__query_new_mode }, TT_X(set_terminate), { "?set_terminate@@YAP6AXXZP6AXXZ@Z", (void *)tt_set_terminate },
     { "?terminate@@YAXXZ", (void *)tt_terminate }, { "_purecall", (void *)tt__purecall }, TT_X(_set_purecall_handler), TT_X(_get_purecall_handler),
     { TT_64 ? "??2@YAPEAX_K@Z" : "??2@YAPAXI@Z", (void *)tt_operator_new }, { TT_64 ? "??_U@YAPEAX_K@Z" : "??_U@YAPAXI@Z", (void *)tt_operator_new },
     { TT_64 ? "??3@YAXPEAX@Z" : "??3@YAXPAX@Z", (void *)tt_operator_delete }, { TT_64 ? "??_V@YAXPEAX@Z" : "??_V@YAXPAX@Z", (void *)tt_operator_delete },

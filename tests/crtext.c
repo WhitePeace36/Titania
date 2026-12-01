@@ -1890,6 +1890,79 @@ static void test_wide_ints(void)
     errno = 0; CHECK(uatoi("-12") == -12 && errno == 0);
 }
 
+/* ---- the new handler and new mode: _callnewh, _set_new_mode, malloc under new mode 1 (src/msvcrt.cpp) ---- */
+static int newh_calls, newh_give;
+static size_t newh_size;
+static int __cdecl count_newh(size_t n) { newh_calls++; newh_size = n; return newh_give-- > 0; }
+static void test_new_handler(void)
+{
+    typedef int (__cdecl *nh_t)(size_t);
+    MBF(nh_t, _set_new_handler, (nh_t)); MBF(nh_t, _query_new_handler, (void)); MBF(int, _callnewh, (size_t));
+    MBF(int, _set_new_mode, (int)); MBF(int, _query_new_mode, (void)); MBF(void *, malloc, (size_t)); MBF(void *, calloc, (size_t, size_t));
+    MBF(void *, realloc, (void *, size_t)); MBF(void, free, (void *)); MBF(int *, _errno, (void));
+    MBF(void *, _set_invalid_parameter_handler, (void *));
+#ifdef _WIN64
+    nh_t (__cdecl *dec_set)(nh_t) = (nh_t (__cdecl *)(nh_t))crt("?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z");
+    nh_t (__cdecl *dec_query)(void) = (nh_t (__cdecl *)(void))crt("?_query_new_handler@@YAP6AH_K@ZXZ");
+    void *(__cdecl *op_new)(size_t) = (void *(__cdecl *)(size_t))crt("??2@YAPEAX_K@Z");
+    void *(__cdecl *op_new_dbg)(size_t, int, const char *, int) = (void *(__cdecl *)(size_t, int, const char *, int))crt("??2@YAPEAX_KHPEBDH@Z");
+#else
+    nh_t (__cdecl *dec_set)(nh_t) = (nh_t (__cdecl *)(nh_t))crt("?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z");
+    nh_t (__cdecl *dec_query)(void) = (nh_t (__cdecl *)(void))crt("?_query_new_handler@@YAP6AHI@ZXZ");
+    void *(__cdecl *op_new)(size_t) = (void *(__cdecl *)(size_t))crt("??2@YAPAXI@Z");
+    void *(__cdecl *op_new_dbg)(size_t, int, const char *, int) = (void *(__cdecl *)(size_t, int, const char *, int))crt("??2@YAPAXIHPBDH@Z");
+#endif
+    int (__cdecl *dec_set_mode)(int) = (int (__cdecl *)(int))crt("?_set_new_mode@@YAHH@Z");
+    int (__cdecl *dec_query_mode)(void) = (int (__cdecl *)(void))crt("?_query_new_mode@@YAHXZ");
+    void *(__cdecl *std_set)(void *) = (void *(__cdecl *)(void *))crt("?set_new_handler@@YAP6AXXZP6AXXZ@Z");
+    if (!_set_new_handler || !_query_new_handler || !_callnewh || !_set_new_mode || !_query_new_mode || !malloc || !calloc || !realloc ||
+        !free || !_errno || !_set_invalid_parameter_handler || !dec_set || !dec_query || !op_new || !op_new_dbg || !dec_set_mode ||
+        !dec_query_mode || !std_set) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    const size_t huge = (size_t)-1 / 2;
+
+    /* bug: _callnewh always returned 0 and _set_new_mode/_query_new_mode ignored the mode */
+    nh_t old = _set_new_handler(count_newh);
+    CHECK(_query_new_handler() == count_newh && dec_query() == count_newh);
+    newh_calls = 0; newh_give = 1;
+    CHECK(_callnewh(123) == 1 && newh_calls == 1 && newh_size == 123);
+    CHECK(_callnewh(5) == 0 && newh_calls == 2);                                /* the handler gave up */
+    CHECK(dec_set(NULL) == count_newh && _callnewh(5) == 0 && newh_calls == 2);  /* no handler */
+
+    CHECK(_query_new_mode() == 0 && dec_query_mode() == 0);
+    ip_calls = 0; *_errno() = 0;
+    CHECK(_set_new_mode(2) == -1 && *_errno() == EINVAL && ip_calls == 1 && _query_new_mode() == 0);   /* only 0 and 1 */
+    CHECK(_set_new_mode(-1) == -1 && ip_calls == 2);
+    CHECK(_set_new_mode(1) == 0 && _query_new_mode() == 1 && dec_set_mode(1) == 1);
+
+    /* new mode 1: a failed malloc/calloc/realloc calls the handler and retries while it returns nonzero */
+    _set_new_handler(count_newh);
+    newh_calls = 0; newh_give = 2; *_errno() = 0;
+    CHECK(malloc(huge) == NULL && newh_calls == 3 && newh_size == huge && *_errno() == ENOMEM);
+    newh_calls = 0; newh_give = 0;
+    CHECK(calloc(huge / 2, 2) == NULL && newh_calls == 1);
+    void *p = malloc(16);
+    newh_calls = 0; newh_give = 0;
+    CHECK(p && realloc(p, huge) == NULL && newh_calls == 1);                     /* the block stays valid */
+    newh_calls = 0;
+    CHECK(calloc(huge, 4) == NULL && newh_calls == 0);                           /* size overflow: no handler */
+    free(p);
+    /* new mode 0: no handler for malloc; operator new always calls it */
+    CHECK(_set_new_mode(0) == 1);
+    newh_calls = 0; newh_give = 0;
+    CHECK(malloc(huge) == NULL && newh_calls == 0);
+    CHECK(op_new(huge) == NULL && newh_calls == 1);
+    newh_calls = 0; newh_give = 0;
+    CHECK(op_new_dbg(huge, 1, "file.cpp", 12) == NULL && newh_calls == 1);       /* the debug operator new */
+    p = op_new_dbg(8, 1, "file.cpp", 12);
+    CHECK(p != NULL); free(p);
+
+    /* std::set_new_handler (msvcrt.dll): clears the handler, returns NULL */
+    CHECK(std_set((void *)count_newh) == NULL && _query_new_handler() == NULL);
+    _set_new_handler(old);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -2154,6 +2227,7 @@ int main(int argc, char **argv)
     test_ftol();
     test_tempnames();
     test_wide_ints();
+    test_new_handler();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
