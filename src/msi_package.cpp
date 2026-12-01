@@ -1665,12 +1665,22 @@ struct Wow64Redir {
     explicit Wow64Redir(bool off) : saved(tt_wow64_fsredir_off) { tt_wow64_fsredir_off = off; }
     ~Wow64Redir() { tt_wow64_fsredir_off = saved; }
 };
+/* the state the thread had when the outermost action started: custom actions get that one back (a
+ * caller that turned redirection off before MsiInstallProduct keeps it off in its custom actions) */
+static __thread int action_depth;
+static __thread bool caller_redir_off;
+struct ActionRedir {
+    bool saved;
+    ActionRedir() : saved(tt_wow64_fsredir_off) { if (!action_depth++) caller_redir_off = saved; tt_wow64_fsredir_off = true; }
+    ~ActionRedir() { action_depth--; tt_wow64_fsredir_off = saved; }
+};
+static bool custom_redir_off() { return action_depth ? caller_redir_off : tt_wow64_fsredir_off; }
 
 /* resolved: Target is formatted and a property/directory Source is resolved already (deferred
  * actions get both when they are scheduled, as on Windows) */
 static UINT run_custom(Package *p, const ustr &action, int type, const ustr &source, const ustr &target, bool resolved = false)
 {
-    Wow64Redir redir(false);
+    Wow64Redir redir(custom_redir_off());
     int base = type & 0x3F;
     auto F = [&](const ustr &t) { return resolved ? t : p->format(t); };
     bool ignore = type & 0x40, async = type & 0x80;
@@ -1820,7 +1830,7 @@ static UINT act_register_product(Package *p)
 
 UINT Package::do_action(const ustr &a)
 {
-    Wow64Redir redir(true);
+    ActionRedir redir;
     static const char *const nothing[] = {
         "CostInitialize", "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
         "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
@@ -2101,6 +2111,11 @@ UINT install_package(const ustr &path, const ustr &cmdline)
     r = package_create(db.get(), full, cmdline, p);
     if (r) return r;
     ustr pc = p->prop(u"ProductCode");
+    {   /* as Windows' verbose log header: the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
+        WCHAR me[1024] = { 0 };
+        k32<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>("GetModuleFileNameW")(nullptr, me, 1023);
+        p->log("Calling process: %s", u8(wz(me)).c_str());
+    }
     p->log("Installing %s (%s), command line: %s", u8(full).c_str(), u8(pc).c_str(), u8(cmdline).c_str());
     /* the same product from a different package needs REINSTALL (or a removal) */
     if (!p->prop(u"Installed").empty() && p->prop(u"REMOVE").empty() && p->prop(u"REINSTALL").empty()) {
@@ -2130,7 +2145,13 @@ UINT install_package(const ustr &path, const ustr &cmdline)
         p->log("Custom action DLLs are %s: continuing in %s", machine == 0x14C ? "32-bit" : "64-bit", u8(exe).c_str());
         setenv("TITANIA_MSI_DELEGATED", "1", 1);
         k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("SetEnvironmentVariableW")((const WCHAR *)u"TITANIA_MSI_DELEGATED", (const WCHAR *)u"1");
-        UINT code = run_exe_code(p.get(), cl);
+        /* the 64-bit msiexec from a 32-bit process: system32 must not become SysWOW64 for this spawn (the
+         * Windows Installer service is 64-bit; a 32-bit caller reaches it, never the 32-bit msiexec) */
+        UINT code;
+        {
+            Wow64Redir redir(machine == 0x8664 ? true : tt_wow64_fsredir_off);
+            code = run_exe_code(p.get(), cl);
+        }
         k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("SetEnvironmentVariableW")((const WCHAR *)u"TITANIA_MSI_DELEGATED", nullptr);
         unsetenv("TITANIA_MSI_DELEGATED");
         return code;

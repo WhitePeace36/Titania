@@ -449,7 +449,7 @@ static const char *const sequence[][3] = {
     { "FailIfAsked", "FAILME", "1020" }, { "InstallValidate", "", "1400" }, { "InstallInitialize", "", "1500" },
     { "RemoveExistingProducts", "", "1501" }, { "ProcessComponents", "", "1600" }, { "RemoveRegistryValues", "", "2600" },
     { "RemoveShortcuts", "", "3200" }, { "RemoveFiles", "", "3500" }, { "InstallFiles", "", "4000" }, { "CreateShortcuts", "", "4500" },
-    { "WriteRegistryValues", "", "5000" }, { "SetMarkerData", "", "5500" }, { "WriteMarker", "NOT REMOVE", "5600" },
+    { "WriteRegistryValues", "", "5000" }, { "SetMarkerData", "", "5500" }, { "WriteMarker", "NOT REMOVE", "5600" }, { "ProbeCA", "PROBECA", "5700" },
     { "RegisterUser", "", "6000" }, { "RegisterProduct", "", "6100" }, { "PublishFeatures", "", "6300" },
     { "PublishProduct", "", "6400" }, { "InstallFinalize", "", "6600" }, { NULL } };
 
@@ -523,6 +523,8 @@ static void write_package(const char *p, int v2)
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('FailIfAsked', 19, '', 'Failure requested: [MYPROP]')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('SetMarkerData', 51, 'WriteMarker', '[INSTALLDIR]marker.txt')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('WriteMarker', 1074, 'SELFEXE', 'camarker \"[TempFolder]msimarker.txt\"')");
+    /* test_wow64_install: an EXE custom action whose path is a property (50), its result ignored (0x40) */
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('ProbeCA', 114, 'PROBEEXE', 'camarker \"[PROBEOUT]\"')");
     for (int i = 0; sequence[i][0]; i++)
         sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
     sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('VersionNT >= 501', 'Windows XP or newer')");
@@ -1127,6 +1129,66 @@ static void test_wow64_install(const char *pkg)
     /* removal with the same directory (Titania does not yet take directories from the registered key paths) */
     CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL INSTALLDIR=C:\\windows\\system32\\TitaniaMsiWow\\"), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN && !exists("C:\\windows\\Sysnative\\TitaniaMsiWow\\readme.txt"));
+
+    /* Bug: custom actions forced redirection on. A caller that turned it off before MsiInstallProduct keeps it off
+     * in its custom actions: C:\windows\system32\tt_ca_probe.exe (only in the real system32) is found then, and
+     * not with redirection on. */
+    {
+        char out1[MAX_PATH], out2[MAX_PATH], cmd[1024];
+        void *old = NULL;
+        path(out1, "probe_off.txt"); path(out2, "probe_on.txt");
+        DeleteFileA(out1); DeleteFileA(out2);
+        CHECK(CopyFileA(selfexe, "C:\\windows\\Sysnative\\tt_ca_probe.exe", FALSE));
+        DeleteFileA("C:\\windows\\SysWOW64\\tt_ca_probe.exe");
+        snprintf(cmd, sizeof cmd, "PROBECA=1 PROBEEXE=C:\\windows\\system32\\tt_ca_probe.exe PROBEOUT=%s", out1);
+        CHECK(Wow64DisableWow64FsRedirection(&old));
+        CHECKR(MsiInstallProductA(pkg, cmd), 0);
+        CHECK(Wow64RevertWow64FsRedirection(old));
+        CHECK(exists(out1));
+        CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
+        snprintf(cmd, sizeof cmd, "PROBECA=1 PROBEEXE=C:\\windows\\system32\\tt_ca_probe.exe PROBEOUT=%s", out2);
+        CHECKR(MsiInstallProductA(pkg, cmd), 0);
+        CHECK(!exists(out2));   /* redirected: SysWOW64 has no tt_ca_probe.exe, the ignored action fails */
+        CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
+        DeleteFileA("C:\\windows\\Sysnative\\tt_ca_probe.exe");
+    }
+
+    /* Bug: a 32-bit process handing a package with 64-bit custom-action DLLs to the 64-bit msiexec started
+     * C:\windows\system32\msiexec.exe with redirection on: the 32-bit SysWOW64 msiexec again. The child's
+     * verbose log names its image. The fake DLL only needs its PE header: its action never runs. */
+    {
+        char pkg64[MAX_PATH], dll[MAX_PATH], log[MAX_PATH];
+        static char text[1 << 16];
+        static BYTE pe[0x200];
+        MSIHANDLE db, v, rec;
+        FILE *f;
+        path(pkg64, "app_x64ca.msi"); path(dll, "x64ca.dll"); path(log, "x64ca.log");
+        CHECK(CopyFileA(pkg, pkg64, FALSE));
+        memset(pe, 0, sizeof pe);
+        pe[0] = 'M'; pe[1] = 'Z'; pe[0x3C] = 0x40; memcpy(pe + 0x40, "PE\0\0", 4); pe[0x44] = 0x64; pe[0x45] = 0x86;
+        f = fopen(dll, "wb"); if (f) { fwrite(pe, 1, sizeof pe, f); fclose(f); }
+        CHECKR(MsiOpenDatabaseA(pkg64, MSIDBOPEN_TRANSACT, &db), 0);
+        sql(db, "CREATE TABLE `Binary` (`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)");
+        sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('X64CA', 1, 'X64DLL', 'Entry')");
+        sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('X64CA', '0', 5800)");
+        CHECKR(MsiDatabaseOpenViewA(db, "INSERT INTO `Binary` (`Name`, `Data`) VALUES ('X64DLL', ?)", &v), 0);
+        rec = MsiCreateRecord(1);
+        CHECKR(MsiRecordSetStreamA(rec, 1, dll), 0);
+        CHECKR(MsiViewExecute(v, rec), 0);
+        MsiCloseHandle(rec); MsiViewClose(v); MsiCloseHandle(v);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(db);
+        DeleteFileA(log);
+        CHECKR(MsiEnableLogA(INSTALLLOGMODE_VERBOSE, log, 0), 0);
+        UINT r = MsiInstallProductA(pkg64, "");
+        MsiEnableLogA(0, NULL, 0);
+        CHECK(file_text(log, text, sizeof text));   /* the child's /l*v log (it starts the file anew) */
+        CHECK(!strstr(text, "Calling process: C:\\windows\\SysWOW64\\msiexec.exe"));
+        if (!r) CHECK(strstr(text, "Calling process: C:\\windows\\system32\\msiexec.exe") != NULL);
+        else printf("  (the 64-bit runtime is not there: the 64-bit msiexec could not run, error %u)\n", r);
+        cleanup_product(PRODUCT);
+        DeleteFileA(pkg64); DeleteFileA(dll);
+    }
 }
 
 int main(int argc, char **argv)
