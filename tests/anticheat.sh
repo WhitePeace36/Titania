@@ -50,6 +50,19 @@ out=$(run "$H" TITANIA_ANTICHEAT=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe loa
 ck "TITANIA_ANTICHEAT=0 is off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$H" TITANIA_ANTICHEAT=yes PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
 ck "only TITANIA_ANTICHEAT=1 turns it on" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 1c. review 88 L2: the old bare TITANIA_SPAWN_FD=<fd> form on a descriptor that is not a CreateProcess page: said in
+# one line, the program starts on its own and descriptor 3 stays open (eos-game checks it; exit 42)
+echo data >"$T/fd3"
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SPAWN_FD=3 "$R" anticheat.exe eos-game 0 3<"$T/fd3" 2>"$T/err"; echo "rc=$?")
+ck "bare TITANIA_SPAWN_FD on a plain file: one line, ignored" 'printf "%s" "$out" | grep -q "rc=42" && grep -q "TITANIA_SPAWN_FD=3 names no CreateProcess page" "$T/err"'
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SPAWN_FD=3:12345 "$R" anticheat.exe eos-game 0 3<"$T/fd3" 2>"$T/err"; echo "rc=$?")
+ck "TITANIA_SPAWN_FD with a foreign inode: ignored silently" 'printf "%s" "$out" | grep -q "rc=42" && ! grep -q "TITANIA_SPAWN_FD" "$T/err"'
+if command -v python3 >/dev/null; then   # the bare form on a memfd named like the page: taken as the page (a bad one: no line)
+    out=$(cd "$B/tests" && HOME="$EMPTY" python3 -I -c 'import os,sys
+f=os.memfd_create("titania-spawn", 0); os.write(f, b"\0"*4096); os.dup2(f, 3); os.environ["TITANIA_SPAWN_FD"]="3"
+os.execv(sys.argv[1], sys.argv[1:])' "$R" anticheat.exe eos-game 0 2>"$T/err"; echo "rc=$?")
+    ck "bare TITANIA_SPAWN_FD on a titania-spawn memfd is taken as the page" 'printf "%s" "$out" | grep -q "rc=42" && ! grep -q "TITANIA_SPAWN_FD" "$T/err"'
+fi
 # 1b. wine_get_version (DECISION 19): absent when off, "10.0 (Titania)" when on, never in an export directory
 for v in "" TITANIA_ANTICHEAT=0 TITANIA_ANTICHEAT=yes; do
     out=$(run "$EMPTY" $v -- anticheat.exe winever 0)
