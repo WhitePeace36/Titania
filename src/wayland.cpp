@@ -1114,6 +1114,18 @@ void tt_wl_destroy(struct tt_wl_window *ww)
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
     tt_window *grab_win = wl.grab_ww == ww ? ww->win : NULL;
     if (wl.grab_ww == ww) wl.grab_ww = NULL;
+    /* a confinement, idle inhibitor or pointer lock made for its surfaces ends with them: kept, it
+     * blocked the next one (each is made only while none exists), and its surface pointer could
+     * match a later surface at the same address (replace_surface would move it there) */
+    if (ww->surface || ww->vk_surface) {
+        auto mine = [ww](struct wl_surface *s) { return s && (s == ww->surface || s == ww->vk_surface); };
+        if (wl.confined && mine(wl.confined_surface)) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; }
+        if (wl.idle_inhibitor && mine(wl.inhibit_surface)) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; }
+        if (wl.locked && mine(wl.locked_surface)) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; }
+        if (mine(wl.confined_surface)) wl.confined_surface = NULL;
+        if (mine(wl.inhibit_surface)) wl.inhibit_surface = NULL;
+        if (mine(wl.locked_surface)) wl.locked_surface = NULL;
+    }
     ww->win = NULL;
     for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
     free(ww->pend); ww->pend = NULL;

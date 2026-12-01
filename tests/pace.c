@@ -380,6 +380,7 @@ static void hide_checked(HWND h, int modes, struct hid *r);
 static void show_checked(HWND h, int modes, const struct hid *r, int covered);
 static void test_show_hide_race(UINT hz, int modes);
 static void test_hide_with_content(UINT hz, int modes);
+static void test_constraints(int modes);
 static void test_wayland(UINT hz, const char *want)
 {
     int modes = !strcmp(want, "fifo") ? FIFO : !strcmp(want, "time") ? TIME : !strcmp(want, "both") ? FIFO | TIME : 0;
@@ -537,6 +538,7 @@ static void test_wayland(UINT hz, const char *want)
     test_hide_minimised(hz, modes);
     test_show_hide_race(hz, modes);
     test_hide_with_content(hz, modes);
+    test_constraints(modes);
 }
 
 /* the window state the hook reports: 1 shown, 2 configured, 4 role objects, 8 content subsurface,
@@ -706,6 +708,54 @@ static void test_hide_with_content(UINT hz, int modes)
     wglDeleteContext(rc);
     ReleaseDC(h, dc);
     DestroyWindow(h);
+    pump_for(50);
+}
+
+/* a confinement (ClipCursor) and an idle inhibitor (SetThreadExecutionState) made for a window
+ * that is destroyed without releasing them end with it: the next window gets its own (the stale
+ * ones blocked new ones, and could be moved onto a later surface at the same address); a replacing
+ * hide moves them to the new surface */
+static void test_constraints(int modes)
+{
+    SetCursor(LoadCursorA(NULL, (LPCSTR)IDC_ARROW));
+    RECT clip = { 10, 10, 200, 150 };
+    HWND a = make_window();
+    SetForegroundWindow(a);
+    ClipCursor(&clip);
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+    pump_for(50);
+    LONGLONG v[16];
+    hook(a, v);
+    LONGLONG have = v[13] & 3;
+    printf("constraints: window has %lld (1 confinement, 2 idle inhibitor)\n", have);
+    if (have && modes) {
+        LONGLONG p100 = period_100ns();
+        draw(a); spin_until(qpc() + p100 * 6 / 10); draw(a);
+        struct hid r;
+        hide_checked(a, modes, &r);
+        if (r.replaced) { hook(a, v); CHECK((v[13] & 3) == have); }   /* moved to the new surface */
+        ShowWindow(a, SW_SHOWNORMAL);
+        check_mapped(a, modes);
+        hook(a, v);
+        CHECK((v[13] & 3) == have);
+    }
+    /* (b exists before a goes, so its surface cannot reuse a's address and match by accident) */
+    HWND b = make_window();
+    SetForegroundWindow(a);
+    DestroyWindow(a);   /* without ClipCursor(NULL) or ending the execution state */
+    pump_for(50);
+    SetForegroundWindow(b);
+    ClipCursor(&clip);
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+    pump_for(50);
+    hook(b, v);
+    CHECK((v[13] & 3) == have);   /* a's ended with it: b got its own */
+    ClipCursor(NULL);
+    SetThreadExecutionState(ES_CONTINUOUS);
+    pump_for(20);
+    hook(b, v);
+    CHECK((v[13] & 3) == 0);
+    DestroyWindow(b);
     pump_for(50);
 }
 
