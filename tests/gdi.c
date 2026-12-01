@@ -492,6 +492,44 @@ int main(void)
     clear(p, 64 * 64, 0);
     CHECK(TransparentBlt(dc, 0, 0, 2, 1, dc2, 0, 0, 2, 1, RGB(255, 0, 255)));
     CHECK(PX(p, 64, 0, 0) == 0 && PX(p, 64, 1, 0) == 0xFFFFFF);
+    /* GradientFill (it was unresolved): rectangles left to right / top to bottom, triangles; alpha lands too */
+    {
+        TRIVERTEX tv[3] = { { 0, 0, 0x0000, 0x0000, 0xff00, 0x8000 }, { 10, 4, 0xff00, 0x0000, 0x0000, 0xff00 }, { 0, 20, 0, 0xff00, 0, 0 } };
+        GRADIENT_RECT gr = { 0, 1 };
+        clear(p, 64 * 64, 0x123456);
+        CHECK(GradientFill(dc, tv, 2, &gr, 1, GRADIENT_FILL_RECT_H));
+        CHECK(PX(p, 64, 0, 0) == 0x0000FF && (p[0] >> 24) == 0x80);                 /* the left vertex's colour and alpha */
+        CHECK(PX(p, 64, 5, 2) == 0x7F007F && PX(p, 64, 9, 3) == 0xE50019);           /* (x - left) / width of the way */
+        CHECK(PX(p, 64, 10, 0) == 0x123456 && PX(p, 64, 0, 4) == 0x123456);          /* right and bottom edges excluded */
+        GRADIENT_RECT back = { 1, 0 };                                                 /* the vertices the other way round */
+        clear(p, 64 * 64, 0);
+        CHECK(GradientFill(dc, tv, 2, &back, 1, GRADIENT_FILL_RECT_H) && PX(p, 64, 0, 0) == 0x0000FF && PX(p, 64, 9, 0) == 0xE50019);
+        clear(p, 64 * 64, 0);
+        CHECK(GradientFill(dc, tv, 2, &gr, 1, GRADIENT_FILL_RECT_V));
+        CHECK(PX(p, 64, 3, 0) == 0x0000FF && PX(p, 64, 3, 2) == 0x7F007F && PX(p, 64, 3, 4) == 0);
+        GRADIENT_TRIANGLE gt = { 0, 1, 2 };
+        clear(p, 64 * 64, 0x123456);
+        CHECK(GradientFill(dc, tv, 3, &gt, 1, GRADIENT_FILL_TRIANGLE));
+        CHECK((PX(p, 64, 1, 2) & 0xFF) > 0xC0);                                      /* next to the blue vertex: mostly blue */
+        CHECK(PX(p, 64, 1, 10) != 0x123456 && PX(p, 64, 9, 15) == 0x123456);          /* inside / outside */
+        DWORD c = PX(p, 64, 2, 8);                                                     /* green grows towards (0,20) */
+        CHECK(((c >> 8) & 0xFF) > 0x40 && ((c >> 8) & 0xFF) < 0xC0);
+        /* errors: an unknown mode, a vertex index past the end */
+        SetLastError(0xdeadbeef);
+        CHECK(!GradientFill(dc, tv, 2, &gr, 1, 3) && GetLastError() == ERROR_INVALID_PARAMETER);
+        GRADIENT_RECT bad = { 0, 2 };
+        clear(p, 64 * 64, 0);
+        CHECK(!GradientFill(dc, tv, 2, &bad, 1, GRADIENT_FILL_RECT_H) && PX(p, 64, 0, 0) == 0);
+        CHECK(GradientFill(dc, tv, 2, &gr, 0, GRADIENT_FILL_RECT_H) && PX(p, 64, 0, 0) == 0);   /* nothing to fill */
+        CHECK(!GradientFill(NULL, tv, 2, &gr, 1, GRADIENT_FILL_RECT_H));
+        /* clipping: only the clip region */
+        HRGN cr = CreateRectRgn(0, 0, 3, 3);
+        SelectClipRgn(dc, cr);
+        clear(p, 64 * 64, 0);
+        CHECK(GradientFill(dc, tv, 2, &gr, 1, GRADIENT_FILL_RECT_H) && PX(p, 64, 2, 2) != 0 && PX(p, 64, 5, 2) == 0);
+        SelectClipRgn(dc, NULL);
+        DeleteObject(cr);
+    }
     /* MaskBlt: the source where the mask is 1, the destination where it is 0. Regression: the mask
      * offset (mx, my) was ignored, so image-list strips used the first image's mask for all */
     {

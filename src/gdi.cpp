@@ -10,6 +10,7 @@
 #include <math.h>
 #include <sys/mman.h>
 #include <algorithm>
+#include <limits.h>
 
 /* ------------------------------------------------------------------ handles */
 
@@ -2381,6 +2382,88 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     gdi_end(dc, &ch);
     return TRUE;
 }
+/* GradientFill (msimg32/gdi32 GdiGradientFill): rectangles shaded left to right (GRADIENT_FILL_RECT_H)
+ * or top to bottom (RECT_V), triangles shaded between their three vertices (GRADIENT_FILL_TRIANGLE).
+ * Colours are 16 bits per channel; the high byte lands in the pixel, alpha too (32 bpp DIBs keep it).
+ * A rectangle covers [left, right) x [top, bottom); a triangle the pixels whose centres lie in it
+ * (an edge pixel goes to one of two neighbours: the top-left rule). */
+struct TRIVERTEX_ { LONG x, y; USHORT Red, Green, Blue, Alpha; };
+static uint32_t grad_px(double r, double g, double b, double a)
+{
+    auto c = [](double v) { int i = (int)v >> 8; return (uint32_t)(i < 0 ? 0 : i > 255 ? 255 : i); };
+    return c(a) << 24 | c(r) << 16 | c(g) << 8 | c(b);
+}
+static WINAPI BOOL tt_GdiGradientFill(HDC hd, TRIVERTEX_ *vert, ULONG nvert, void *mesh, ULONG nmesh, ULONG mode)
+{
+    if (mode > 2 || !vert || (nmesh && !mesh)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const ULONG *idx = (const ULONG *)mesh;
+    ULONG per = mode == 2 ? 3 : 2;
+    for (ULONG i = 0; i < nmesh * per; i++) if (idx[i] >= nvert) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (dc->mf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }   /* not recorded into metafiles */
+    gdi_view v;
+    if (!nmesh || !gdi_begin(dc, &v)) return TRUE;
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    int nb; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &nb);
+    auto inside = [&](int x, int y) {
+        if (x < 0 || y < 0 || x >= v.w || y >= v.h) return false;
+        for (int i = 0; i < nb; i++) if (x >= bx[i].x1 && x < bx[i].x2 && y >= bx[i].y1 && y < bx[i].y2) return true;
+        return false;
+    };
+    RECT changed = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+    auto dev = [&](const TRIVERTEX_ &t, double *x, double *y) { gdi_lp_to_dp(dc, t.x, t.y, x, y); *x += dc->origin.x; *y += dc->origin.y; };
+    for (ULONG m = 0; m < nmesh; m++) {
+        if (mode < 2) {
+            const TRIVERTEX_ *a = &vert[idx[2 * m]], *b = &vert[idx[2 * m + 1]];
+            double ax, ay, bxx, byy; dev(*a, &ax, &ay); dev(*b, &bxx, &byy);
+            bool h = mode == 0;
+            /* the colour runs from the vertex on the left (top) to the other one */
+            if ((h ? bxx < ax : byy < ay)) { std::swap(a, b); std::swap(ax, bxx); std::swap(ay, byy); }
+            int x0 = (int)lround(std::min(ax, bxx)), x1 = (int)lround(std::max(ax, bxx)), y0 = (int)lround(std::min(ay, byy)), y1 = (int)lround(std::max(ay, byy));
+            int span = h ? x1 - x0 : y1 - y0;
+            if (x1 <= x0 || y1 <= y0) continue;
+            for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+                if (!inside(x, y)) continue;
+                double t = (double)((h ? x - x0 : y - y0)) / span;
+                v.px[(long)y * v.pitch + x] = grad_px(a->Red + (b->Red - a->Red) * t, a->Green + (b->Green - a->Green) * t,
+                                                      a->Blue + (b->Blue - a->Blue) * t, a->Alpha + (b->Alpha - a->Alpha) * t);
+            }
+            changed = { std::min<LONG>(changed.left, x0), std::min<LONG>(changed.top, y0), std::max<LONG>(changed.right, x1), std::max<LONG>(changed.bottom, y1) };
+            continue;
+        }
+        const TRIVERTEX_ *t[3] = { &vert[idx[3 * m]], &vert[idx[3 * m + 1]], &vert[idx[3 * m + 2]] };
+        double px[3], py[3];
+        for (int k = 0; k < 3; k++) dev(*t[k], &px[k], &py[k]);
+        double area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
+        if (area == 0) continue;
+        int x0 = (int)floor(std::min({ px[0], px[1], px[2] })), x1 = (int)ceil(std::max({ px[0], px[1], px[2] }));
+        int y0 = (int)floor(std::min({ py[0], py[1], py[2] })), y1 = (int)ceil(std::max({ py[0], py[1], py[2] }));
+        /* top-left rule: an edge counts when it is a top edge (horizontal, the others below) or a left edge */
+        auto edge_in = [&](int i, int j, double w) {
+            if (w > 0) return true;
+            if (w < 0) return false;
+            double dx = px[j] - px[i], dy = py[j] - py[i];
+            if (area < 0) { dx = -dx; dy = -dy; }
+            return (dy == 0 && dx < 0) || dy > 0;
+        };
+        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+            double cx = x, cy = y;   /* pixel centres at integer device coordinates, as Windows samples */
+            double w0 = ((px[2] - px[1]) * (cy - py[1]) - (py[2] - py[1]) * (cx - px[1])) / area;
+            double w1 = ((px[0] - px[2]) * (cy - py[2]) - (py[0] - py[2]) * (cx - px[2])) / area;
+            double w2 = 1 - w0 - w1;
+            if (!edge_in(1, 2, w0) || !edge_in(2, 0, w1) || !edge_in(0, 1, w2) || !inside(x, y)) continue;
+            v.px[(long)y * v.pitch + x] = grad_px(w0 * t[0]->Red + w1 * t[1]->Red + w2 * t[2]->Red, w0 * t[0]->Green + w1 * t[1]->Green + w2 * t[2]->Green,
+                                                  w0 * t[0]->Blue + w1 * t[1]->Blue + w2 * t[2]->Blue, w0 * t[0]->Alpha + w1 * t[1]->Alpha + w2 * t[2]->Alpha);
+        }
+        changed = { std::min<LONG>(changed.left, x0), std::min<LONG>(changed.top, y0), std::max<LONG>(changed.right, x1), std::max<LONG>(changed.bottom, y1) };
+    }
+    pixman_region32_fini(&clip);
+    if (changed.left >= changed.right) changed = { 0, 0, 0, 0 };
+    gdi_end(dc, &changed);
+    return TRUE;
+}
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
@@ -2793,7 +2876,7 @@ TT_EXPORTS("gdi32", gdi32_core,
     TT_X(ExtSelectClipRgn), TT_X(SelectClipRgn), TT_X(IntersectClipRect), TT_X(ExcludeClipRect), TT_X(OffsetClipRgn), TT_X(GetClipBox),
     TT_X(GetClipRgn), TT_X(GetRandomRgn), TT_X(GetMetaRgn), TT_X(SetMetaRgn), TT_X(PtVisible), TT_X(RectVisible), TT_X(GdiFlush),
     TT_X(GdiSetBatchLimit), TT_X(GdiGetBatchLimit), TT_X(FillRgn), TT_X(PaintRgn), TT_X(InvertRgn), TT_X(FrameRgn), TT_X(PatBlt),
-    TT_X(StretchBlt), TT_X(BitBlt), TT_X(MaskBlt), TT_X(PlgBlt), TT_X(GdiAlphaBlend), TT_X(GdiTransparentBlt), TT_X(StretchDIBits),
+    TT_X(StretchBlt), TT_X(BitBlt), TT_X(MaskBlt), TT_X(PlgBlt), TT_X(GdiAlphaBlend), TT_X(GdiTransparentBlt), TT_X(GdiGradientFill), TT_X(StretchDIBits),
     TT_X(SetDIBitsToDevice), TT_X(GetPixel), TT_X(SetPixel), TT_X(SetPixelV), TT_X(ExtFloodFill), TT_X(FloodFill), TT_X(SetBoundsRect),
     TT_X(GetBoundsRect),
     TT_X(GdiComment), TT_X(StartDocW), TT_X(StartDocA), TT_X(EndDoc), TT_X(StartPage),
@@ -2801,7 +2884,7 @@ TT_EXPORTS("gdi32", gdi32_core,
     TT_X(GetICMProfileA), TT_X(SetICMMode), TT_X(GetDeviceGammaRamp), TT_X(SetDeviceGammaRamp), TT_X(GdiIsMetaPrintDC),
     TT_X(GetColorAdjustment), TT_X(SetColorAdjustment))
 /* msimg32 forwards to gdi32 */
-TT_EXPORTS("msimg32", msimg32, { "AlphaBlend", (void *)tt_GdiAlphaBlend }, { "TransparentBlt", (void *)tt_GdiTransparentBlt })
+TT_EXPORTS("msimg32", msimg32, { "AlphaBlend", (void *)tt_GdiAlphaBlend }, { "TransparentBlt", (void *)tt_GdiTransparentBlt }, { "GradientFill", (void *)tt_GdiGradientFill })
 TT_EXPORTS("user32", user32_gdi,
     TT_X(GetDC), TT_X(GetWindowDC), TT_X(GetDCEx), TT_X(ReleaseDC), TT_X(WindowFromDC), TT_X(BeginPaint), TT_X(EndPaint), TT_X(FillRect),
     TT_X(FrameRect), TT_X(InvertRect), TT_X(DrawFocusRect), TT_X(DrawEdge), TT_X(DrawFrameControl), TT_X(GetSysColor),
