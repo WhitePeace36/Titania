@@ -81,8 +81,24 @@ static WINAPI void *tt_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { ret
 static WINAPI ULONG tt_RemoveVectoredExceptionHandler(void *h) { return remove_veh(&veh_list, h); }
 static WINAPI void *tt_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
 static WINAPI ULONG tt_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
-static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { veh_fn o = top_filter; top_filter = f; return o; }
-static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep) { (void)ep; return 1; }
+static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { return __atomic_exchange_n(&top_filter, f, __ATOMIC_ACQ_REL); }
+/* UnhandledExceptionFilter: the program's top-level filter (SetUnhandledExceptionFilter) decides first;
+ * EXCEPTION_CONTINUE_SEARCH from it (or no filter) is EXCEPTION_EXECUTE_HANDLER, the process' end (no
+ * debugger is ever attached). The CRT's __report_gsfailure/abort and crash reporters' __except blocks
+ * call it directly. Bug: the filter was never called, so their crash handlers never ran. A filter that
+ * calls it again does not recurse into itself. */
+static __thread int in_unhandled_filter;
+static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
+{
+    veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
+    if (f && !in_unhandled_filter) {
+        in_unhandled_filter = 1;
+        LONG r = f(ep);
+        in_unhandled_filter = 0;
+        if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
+    }
+    return 1;   /* EXCEPTION_EXECUTE_HANDLER */
+}
 
 /* ------------------------------------------------------------------ contexts */
 

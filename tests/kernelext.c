@@ -1959,6 +1959,33 @@ static void test_heap_invalid(void)
     CHECK(b && !b[0] && HeapSize(ph, 0, b) == 64 && HeapFree(ph, 0, b));
 }
 
+/* UnhandledExceptionFilter runs the top-level filter (bug: it returned EXCEPTION_EXECUTE_HANDLER without
+ * calling it, so crash reporters that call it from __report_gsfailure or their own handlers never ran) */
+static int uef_calls;
+static EXCEPTION_POINTERS *uef_seen;
+static LONG uef_ret;
+static LONG WINAPI uef_filter(EXCEPTION_POINTERS *ep) { uef_calls++; uef_seen = ep; return uef_ret; }
+static LONG WINAPI uef_reentrant(EXCEPTION_POINTERS *ep) { uef_calls++; return UnhandledExceptionFilter(ep) == EXCEPTION_EXECUTE_HANDLER ? EXCEPTION_CONTINUE_EXECUTION : 0; }
+static void test_unhandled_filter(void)
+{
+    EXCEPTION_RECORD rec = { 0 }; CONTEXT ctx = { 0 };
+    rec.ExceptionCode = STATUS_STACK_BUFFER_OVERRUN;
+    EXCEPTION_POINTERS ep = { &rec, &ctx };
+    LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(NULL);
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_EXECUTE_HANDLER);            /* no filter */
+    CHECK(SetUnhandledExceptionFilter(uef_filter) == NULL);
+    uef_ret = EXCEPTION_CONTINUE_EXECUTION;
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 1 && uef_seen == &ep);
+    uef_ret = EXCEPTION_CONTINUE_SEARCH;                                          /* the filter passes: the default */
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_EXECUTE_HANDLER && uef_calls == 2);
+    uef_ret = EXCEPTION_EXECUTE_HANDLER;
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_EXECUTE_HANDLER && uef_calls == 3);
+    CHECK(SetUnhandledExceptionFilter(uef_reentrant) == uef_filter);
+    uef_calls = 0;
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 1);   /* no recursion into itself */
+    SetUnhandledExceptionFilter(old);
+}
+
 /* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
 static void test_apiset_quirks_wer(void)
 {
@@ -2672,6 +2699,7 @@ int main(int argc, char **argv)
     test_process_accounting();
     test_console_ctrl();
     test_apiset_quirks_wer();
+    test_unhandled_filter();
 
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
