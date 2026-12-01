@@ -1,0 +1,270 @@
+/* Winsock robustness: malformed arguments fail with Windows' error codes instead of crashing,
+ * closesocket ends blocking calls in other threads, UDP and ICMP port unreachable, listen/accept
+ * state checks. Expected values follow Wine's dlls/ws2_32/tests/sock.c, which runs against Windows. */
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#include <mstcpip.h>
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d)\n", __LINE__, #c, WSAGetLastError()); fails++; } } while (0)
+static void *volatile bad_ptr = (void *)1, *volatile null_ptr;   /* volatile: keeps GCC from flagging the deliberate misuse */
+#define BAD bad_ptr
+
+static struct sockaddr_in loopback(USHORT port)
+{
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(port);
+    return a;
+}
+static SOCKET listener(struct sockaddr_in *a)
+{
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    *a = loopback(0);
+    CHECK(!bind(l, (struct sockaddr *)a, sizeof *a));
+    int n = sizeof *a; getsockname(l, (struct sockaddr *)a, &n);
+    CHECK(!listen(l, 4));
+    return l;
+}
+static void tcp_pair(SOCKET *client, SOCKET *server)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    *client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(connect(*client, (struct sockaddr *)&a, sizeof a) == 0);
+    *server = accept(l, NULL, NULL);
+    CHECK(*server != INVALID_SOCKET);
+    closesocket(l);
+}
+#define EXPECT_ERR(call, err) do { WSASetLastError(0xdeadbeef); int r_ = (int)(call); CHECK(r_ == SOCKET_ERROR); CHECK(WSAGetLastError() == (err)); } while (0)
+
+/* ------------------------------------------------------------------ bad pointers (bug: these crashed inside ws2_32) */
+
+static void option_pointers(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int v = 1, len = sizeof v;
+    EXPECT_ERR(setsockopt(s, SOL_SOCKET, SO_DONTROUTE, BAD, 1), WSAEFAULT);
+    EXPECT_ERR(setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, BAD, 4), WSAEFAULT);
+    EXPECT_ERR(setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&v, 0), WSAEFAULT);
+    EXPECT_ERR(setsockopt(s, SOL_SOCKET, SO_LINGER, BAD, sizeof(struct linger)), WSAEFAULT);
+    CHECK(!setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&v, sizeof v));
+
+    EXPECT_ERR(getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, BAD, &len), WSAEFAULT);
+    EXPECT_ERR(getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *)&v, BAD), WSAEFAULT);
+    len = -1;
+    EXPECT_ERR(getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *)&v, &len), WSAEFAULT);
+    /* the output buffer is a read-only page */
+    char *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    len = 4;
+    EXPECT_ERR(getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, ro, &len), WSAEFAULT);
+    EXPECT_ERR(getsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *)&v, (int *)ro), WSAEFAULT);
+    /* setsockopt only reads: a read-only value is fine */
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, ro, 4));
+    VirtualFree(ro, 0, MEM_RELEASE);
+    v = 0xdead; len = sizeof v;
+    CHECK(!getsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&v, &len) && v == 1 && len == 4);
+    closesocket(s);
+}
+
+static void ioctl_pointers(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    u_long one = 1; DWORD size = 0xdeadbeef;
+    EXPECT_ERR(ioctlsocket(s, FIONBIO, BAD), WSAEFAULT);
+    EXPECT_ERR(ioctlsocket(s, FIONREAD, BAD), WSAEFAULT);
+    EXPECT_ERR(ioctlsocket(s, SIOCATMARK, BAD), WSAEFAULT);
+    EXPECT_ERR(ioctlsocket(s, FIONBIO, NULL), WSAEFAULT);
+    /* a synchronous WSAIoctl needs the byte count */
+    EXPECT_ERR(WSAIoctl(s, FIONBIO, &one, sizeof one, NULL, 0, NULL, NULL, NULL), WSAEFAULT);
+    EXPECT_ERR(WSAIoctl(s, FIONBIO, &one, sizeof one - 1, NULL, 0, &size, NULL, NULL), WSAEFAULT);
+    EXPECT_ERR(WSAIoctl(s, FIONBIO, BAD, sizeof one, NULL, 0, &size, NULL, NULL), WSAEFAULT);
+    EXPECT_ERR(WSAIoctl(s, FIONBIO, &one, sizeof one, NULL, 0, BAD, NULL, NULL), WSAEFAULT);
+    /* FIONBIO writes no output: an inaccessible output buffer does not matter */
+    void *na = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    size = 0xdeadbeef;
+    CHECK(!WSAIoctl(s, FIONBIO, &one, sizeof one + 1, na, 4, &size, NULL, NULL) && size == 0);
+    /* FIONREAD does */
+    EXPECT_ERR(WSAIoctl(s, FIONREAD, NULL, 0, na, 4, &size, NULL, NULL), WSAEFAULT);
+    VirtualFree(na, 0, MEM_RELEASE);
+    GUID g = WSAID_CONNECTEX; void *fn = NULL;
+    EXPECT_ERR(WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, BAD, sizeof fn, &size, NULL, NULL), WSAEFAULT);
+    CHECK(!WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &fn, sizeof fn, &size, NULL, NULL) && fn && size == sizeof fn);
+    closesocket(s);
+}
+
+static void poll_select_pointers(void)
+{
+    EXPECT_ERR(WSAPoll(null_ptr, 0, 0), WSAEINVAL);
+    EXPECT_ERR(WSAPoll(null_ptr, 0, 1), WSAEINVAL);   /* bug: slept for the timeout and returned 0 */
+    EXPECT_ERR(WSAPoll(null_ptr, 1, 0), WSAEFAULT);
+    EXPECT_ERR(WSAPoll(BAD, 1, 1), WSAEFAULT);
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    WSAPOLLFD p = { s, POLLWRNORM, 0 };
+    CHECK(WSAPoll(&p, 1, 0) == 1 && p.revents == POLLWRNORM);
+    struct timeval tv = { 0, 0 };
+    EXPECT_ERR(select(0, BAD, NULL, NULL, &tv), WSAEFAULT);
+    fd_set w; FD_ZERO(&w); FD_SET(s, &w);
+    EXPECT_ERR(select(0, NULL, &w, NULL, BAD), WSAEFAULT);
+    CHECK(select(0, NULL, &w, NULL, &tv) == 1 && w.fd_count == 1);
+    closesocket(s);
+}
+
+static void address_pointers(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a = loopback(0); int len;
+    EXPECT_ERR(bind(s, BAD, sizeof a), WSAEFAULT);
+    EXPECT_ERR(connect(s, BAD, sizeof a), WSAEFAULT);
+    CHECK(!bind(s, (struct sockaddr *)&a, sizeof a));
+    len = sizeof a;
+    EXPECT_ERR(getsockname(s, BAD, &len), WSAEFAULT);
+    EXPECT_ERR(getsockname(s, (struct sockaddr *)&a, BAD), WSAEFAULT);
+    len = -1;   /* bug: copied the whole address over the caller's memory */
+    EXPECT_ERR(getsockname(s, (struct sockaddr *)&a, &len), WSAEFAULT);
+    struct { char addr[8]; char guard[8]; } small; memset(&small, 0x55, sizeof small);
+    len = 8;
+    EXPECT_ERR(getsockname(s, (struct sockaddr *)&small, &len), WSAEFAULT);
+    CHECK(small.guard[0] == 0x55 && small.guard[7] == 0x55 && len == 8);
+    len = sizeof a;
+    CHECK(!getsockname(s, (struct sockaddr *)&a, &len) && len == sizeof a && a.sin_port);
+    closesocket(s);
+
+    /* accept checks the address buffer before it takes a connection */
+    SOCKET l = listener(&a), c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(!connect(c, (struct sockaddr *)&a, sizeof a));
+    struct sockaddr_storage ss; len = 0;
+    WSASetLastError(0xdeadbeef);
+    CHECK(accept(l, (struct sockaddr *)&ss, &len) == INVALID_SOCKET && WSAGetLastError() == WSAEFAULT && len == 0);
+    WSASetLastError(0xdeadbeef);
+    CHECK(WSAAccept(l, (struct sockaddr *)&ss, &len, NULL, 0) == INVALID_SOCKET && WSAGetLastError() == WSAEFAULT);
+    len = sizeof ss;
+    SOCKET acc = accept(l, (struct sockaddr *)&ss, &len);
+    CHECK(acc != INVALID_SOCKET && len == sizeof(struct sockaddr_in));
+    len = 4;
+    EXPECT_ERR(getpeername(acc, (struct sockaddr *)&ss, &len), WSAEFAULT);
+    closesocket(acc); closesocket(c); closesocket(l);
+}
+
+/* ------------------------------------------------------------------ closesocket ends blocking calls */
+
+struct blocker { SOCKET s; int recv; int ret, err; };
+static DWORD WINAPI block_thread(void *p)
+{
+    struct blocker *b = p; char buf[8];
+    b->ret = b->recv ? recv(b->s, buf, sizeof buf, 0) : (int)accept(b->s, NULL, NULL);
+    b->err = WSAGetLastError();
+    return 0;
+}
+/* bug: a thread blocked in accept/recv slept on after closesocket (exit hangs on the network thread) */
+static void close_wakes_blocked(void)
+{
+    struct sockaddr_in a;
+    for (int kind = 0; kind < 2; kind++) {
+        struct blocker b = { 0 }; SOCKET c = INVALID_SOCKET, other = INVALID_SOCKET;
+        if (kind) { tcp_pair(&c, &other); b.s = other; b.recv = 1; } else b.s = listener(&a);
+        HANDLE t = CreateThread(NULL, 0, block_thread, &b, 0, NULL);
+        CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);   /* really blocked */
+        CHECK(!closesocket(b.s));
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        CHECK(b.ret == SOCKET_ERROR && b.err == WSAEINTR);
+        CloseHandle(t);
+        if (c != INVALID_SOCKET) closesocket(c);
+    }
+    /* the wake-up signal stays inside the blocking call: later sleeps and waits are not cut short */
+    DWORD t0 = GetTickCount(); Sleep(100);
+    CHECK(GetTickCount() - t0 >= 90);
+    /* a blocking call with SO_RCVTIMEO still times out with WSAETIMEDOUT */
+    SOCKET c, s; tcp_pair(&c, &s);
+    DWORD ms = 150; char buf[4];
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms));
+    t0 = GetTickCount();
+    EXPECT_ERR(recv(s, buf, sizeof buf, 0), WSAETIMEDOUT);
+    CHECK(GetTickCount() - t0 >= 100);
+    closesocket(c); closesocket(s);
+}
+
+/* ------------------------------------------------------------------ UDP and ICMP port unreachable */
+
+static USHORT unused_udp_port(void)
+{
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = loopback(0); int n = sizeof a;
+    bind(u, (struct sockaddr *)&a, sizeof a); getsockname(u, (struct sockaddr *)&a, &n);
+    closesocket(u);
+    return ntohs(a.sin_port);
+}
+/* bug: send on a connected UDP socket failed with WSAECONNREFUSED after the peer's port answered with
+ * ICMP port unreachable; Windows sends, and the next receive fails once with WSAECONNRESET */
+static void udp_port_unreachable(void)
+{
+    char buf[16] = "ping"; u_long one = 1;
+    for (int connreset = 1; connreset >= 0; connreset--) {
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a = loopback(unused_udp_port());
+        DWORD size; BOOL on = connreset;
+        if (!connreset) CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &on, sizeof on, NULL, 0, &size, NULL, NULL));
+        CHECK(!connect(u, (struct sockaddr *)&a, sizeof a));
+        CHECK(!ioctlsocket(u, FIONBIO, &one));
+        for (int i = 0; i < 10; i++) { CHECK(send(u, buf, sizeof buf, 0) == sizeof buf); Sleep(5); }
+        Sleep(50);
+        if (connreset) {
+            EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAECONNRESET);
+        }
+        /* no datagram arrived: then only WSAEWOULDBLOCK (one reset at a time, none with SIO_UDP_CONNRESET off) */
+        for (int i = 0; i < 4; i++) { int r = recv(u, buf, sizeof buf, 0); int e = WSAGetLastError(); if (r == SOCKET_ERROR && e == WSAECONNRESET && connreset) continue; CHECK(r == SOCKET_ERROR && e == WSAEWOULDBLOCK); break; }
+        /* sendto on the same socket, select still says writable */
+        CHECK(send(u, buf, sizeof buf, 0) == sizeof buf);
+        fd_set w; FD_ZERO(&w); FD_SET(u, &w); struct timeval tv = { 0, 0 };
+        CHECK(select(0, NULL, &w, NULL, &tv) == 1);
+        Sleep(50);
+        /* an overlapped receive completes with the reset (or keeps waiting with SIO_UDP_CONNRESET off) */
+        WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+        WSABUF wb = { sizeof buf, buf }; DWORD got = 0, flags = 0;
+        int r = WSARecv(u, &wb, 1, &got, &flags, &ov, NULL);
+        if (connreset) {
+            int e = WSAGetLastError();
+            if (r == SOCKET_ERROR && e == WSA_IO_PENDING) { CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0); CHECK(!WSAGetOverlappedResult(u, &ov, &got, FALSE, &flags)); e = WSAGetLastError(); }
+            else CHECK(r == SOCKET_ERROR);
+            CHECK(e == WSAECONNRESET);
+        } else {
+            CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+            CHECK(WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT);
+            CancelIo((HANDLE)u);
+            WaitForSingleObject(ov.hEvent, 2000);
+        }
+        WSACloseEvent(ov.hEvent);
+        closesocket(u);
+    }
+    /* a real reply is still received after a reset was reported */
+    SOCKET srv = socket(AF_INET, SOCK_DGRAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = loopback(0); int n = sizeof sa;
+    bind(srv, (struct sockaddr *)&sa, sizeof sa); getsockname(srv, (struct sockaddr *)&sa, &n);
+    CHECK(!connect(u, (struct sockaddr *)&sa, sizeof sa));
+    CHECK(send(u, buf, 4, 0) == 4);
+    struct sockaddr_in from; int fl = sizeof from;
+    CHECK(recvfrom(srv, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) == 4);
+    CHECK(sendto(srv, "pong", 4, 0, (struct sockaddr *)&from, fl) == 4);
+    CHECK(recv(u, buf, sizeof buf, 0) == 4 && !memcmp(buf, "pong", 4));
+    EXPECT_ERR(WSAIoctl(u, SIO_UDP_CONNRESET, NULL, 0, NULL, 0, (DWORD *)&n, NULL, NULL), WSAEFAULT);
+    closesocket(u); closesocket(srv);
+}
+
+int main(void)
+{
+    WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
+    option_pointers();
+    ioctl_pointers();
+    poll_select_pointers();
+    address_pointers();
+    close_wakes_blocked();
+    udp_port_unreachable();
+    WSACleanup();
+    if (!fails) printf("SOCKROBUST OK\n");
+    return fails;
+}
