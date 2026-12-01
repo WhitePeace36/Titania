@@ -189,6 +189,91 @@ static void close_wakes_blocked(void)
     closesocket(c); closesocket(s);
 }
 
+/* bug: CloseHandle((HANDLE)s) of the last handle left a blocked recv asleep (only closesocket woke it),
+ * and closesocket of a duplicate ended a recv on the handle that stays open */
+static void last_close_wakes_blocked(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    struct blocker b = { s, 1, 0, 0 };
+    HANDLE t = CreateThread(NULL, 0, block_thread, &b, 0, NULL);
+    CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);
+    CHECK(CloseHandle((HANDLE)s));
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CHECK(b.ret == SOCKET_ERROR && b.err == WSAEINTR);
+    CloseHandle(t); closesocket(c);
+
+    tcp_pair(&c, &s);
+    HANDLE dup = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)s, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    struct blocker b2 = { s, 1, 0, 0 };
+    t = CreateThread(NULL, 0, block_thread, &b2, 0, NULL);
+    CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);
+    CHECK(!closesocket((SOCKET)dup));
+    CHECK(WaitForSingleObject(t, 300) == WAIT_TIMEOUT);   /* the socket lives on: the recv keeps waiting */
+    CHECK(send(c, "dup", 3, 0) == 3);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CHECK(b2.ret == 3);
+    CloseHandle(t); closesocket(s); closesocket(c);
+}
+/* bug: a thread on its way into a blocking recv (past its socket lookup, not yet waiting) missed the
+ * wake of a closesocket and then slept on the fd number, which the closer's next socket() reused */
+static SOCKET race_sock; static volatile LONG race_go, race_quit; static volatile int race_ret, race_err;
+static HANDLE race_done;
+static DWORD WINAPI race_thread(void *p)
+{
+    (void)p; char buf[8];
+    for (;;) {
+        while (!race_go) if (race_quit) return 0;
+        race_go = 0;
+        race_ret = recv(race_sock, buf, sizeof buf, 0); race_err = WSAGetLastError();
+        SetEvent(race_done);
+    }
+}
+static void close_race(void)
+{
+    race_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, race_thread, NULL, 0, NULL);
+    int hung = 0;
+    for (int i = 0; i < 3000 && !hung; i++) {
+        SOCKET c; tcp_pair(&c, &race_sock);
+        race_go = 1;
+        for (volatile int k = 0; k < i % 600; k++) { }
+        closesocket(race_sock);
+        SOCKET x = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);   /* takes the fd just freed */
+        if (WaitForSingleObject(race_done, 3000) != WAIT_OBJECT_0) { printf("close race: recv still blocked at iteration %d\n", i); hung = 1; send(c, "x", 1, 0); }
+        else CHECK(race_ret == SOCKET_ERROR && (race_err == WSAEINTR || race_err == WSAENOTSOCK));
+        closesocket(x); closesocket(c);
+    }
+    CHECK(!hung);
+    race_quit = 1; WaitForSingleObject(t, 5000); CloseHandle(t); CloseHandle(race_done);
+}
+/* bug: the waiter record lived on the blocked thread's stack across the Winsock 1.1 blocking hook, so a
+ * hook that ended the thread left it linked and the later closesocket wrote through a dead stack */
+static DWORD WINAPI hook_exit(void) { ExitThread(7); return FALSE; }
+static DWORD WINAPI hook_thread(void *p)
+{
+    SOCKET s = (SOCKET)p; char buf[4];
+    CHECK(WSASetBlockingHook((FARPROC)hook_exit) != NULL);
+    recv(s, buf, sizeof buf, 0);   /* the hook ends the thread */
+    return 1;
+}
+static void hook_thread_exit(void)
+{
+    WSADATA d; SOCKET c, s;
+    WSACleanup();
+    CHECK(WSAStartup(MAKEWORD(1, 1), &d) == 0);
+    tcp_pair(&c, &s);
+    HANDLE t = CreateThread(NULL, 0, hook_thread, (void *)s, 0, NULL);
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 7);
+    CloseHandle(t);
+    for (int i = 0; i < 64; i++) { HANDLE x = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)Sleep, (void *)1, 0, NULL); WaitForSingleObject(x, 1000); CloseHandle(x); }   /* reuse the stack */
+    CHECK(!closesocket(s));
+    closesocket(c);
+    WSACleanup();
+    CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0);
+}
+
 /* ------------------------------------------------------------------ UDP and ICMP port unreachable */
 
 static USHORT unused_udp_port(void)
@@ -554,6 +639,8 @@ int main(void)
     poll_select_pointers();
     address_pointers();
     close_wakes_blocked();
+    last_close_wakes_blocked();
+    close_race();
     udp_port_unreachable();
     address_text();
     socket_state();
@@ -562,6 +649,7 @@ int main(void)
     buffer_arrays();
     connect_checks();
     ioctl_completion();
+    hook_thread_exit();
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

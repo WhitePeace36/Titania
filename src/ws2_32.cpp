@@ -585,12 +585,14 @@ static bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
 }
 
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
+static void abort_waiters_locked(tt_sock *s);
 static bool reuse_locked(tt_sock *s)
 {
     int nfd = socket(s->family, s->type | SOCK_CLOEXEC | SOCK_NONBLOCK, s->proto);
     if (nfd < 0) return false;
     if (s->family == AF_INET6) { int on = 1; setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }
     int old = s->o->u.file.fd;
+    abort_waiters_locked(s);   /* their fd closes below */
     if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->armed = 0; defer_release(s->o); }
     s->o->u.file.fd = nfd;
     if (old >= 0) close(old);
@@ -1032,15 +1034,18 @@ static void set_connected(tt_sock *s)
  * calls WSACancelBlockingCall (the call then fails with WSAEINTR). Other Winsock calls from inside
  * the hook fail with WSAEINPROGRESS. */
 static uint64_t mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
-/* closesocket ends blocking calls on the socket in other threads with WSAEINTR, as on Windows (bug:
- * a thread blocked in accept/recv slept on forever: the waiter's reference kept the fd open). The
- * waiter registers itself and closesocket kicks it with SIG_SOCKWAKE, which every thread that ever
- * waited keeps blocked except inside the ppoll below, so it never interrupts anything else. */
+/* The last close of a socket (closesocket or CloseHandle of its last handle) ends blocking calls on
+ * it in other threads with WSAEINTR, as on Windows (bug: a thread blocked in accept/recv slept on
+ * forever: the waiter's reference kept the fd open). A waiter registers itself under s->m, which
+ * fails once the socket is closed; sock_teardown marks the waiters aborted and kicks them with
+ * SIG_SOCKWAKE under the same lock before it closes the fd, so no thread can start waiting on a
+ * closed (or reused) descriptor. Every thread that waits keeps the signal blocked except inside the
+ * ppoll below, so it never interrupts anything else. A closesocket of one of several handles leaves
+ * the socket and its waiters alone. */
 struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; };
 #define SIG_SOCKWAKE (SIGRTMIN + 7)
 static void sockwake_handler(int) {}
 static int sockwake_ready;
-static __thread bool sockwake_masked;
 static __thread pid_t sockwake_tid;
 static void sockwake_prepare()
 {
@@ -1049,30 +1054,40 @@ static void sockwake_prepare()
         sigaction(SIG_SOCKWAKE, &sa, nullptr);
         __atomic_store_n(&sockwake_ready, 1, __ATOMIC_RELEASE);
     }
-    if (!sockwake_masked) {
-        sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE);
-        pthread_sigmask(SIG_BLOCK, &m, nullptr);
-        sockwake_masked = true; sockwake_tid = (pid_t)syscall(SYS_gettid);
-    }
+    if (!sockwake_tid) sockwake_tid = (pid_t)syscall(SYS_gettid);
 }
-static void abort_waiters(tt_sock *s)
+/* s->m held: the fd the waiters sleep on goes away */
+static void abort_waiters_locked(tt_sock *s)
+{
+    for (sock_waiter *w = s->waiters; w; w = w->next) { __atomic_store_n(&w->aborted, true, __ATOMIC_RELEASE); syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
+}
+/* the socket's current fd with w registered, or -1 (errno EINTR) when the socket is closed */
+static int waiter_add(tt_sock *s, sock_waiter *w)
 {
     tt::ScopedLock l(s->m);
-    for (sock_waiter *w = s->waiters; w; w = w->next) { w->aborted = true; syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
+    if (s->closed || s->o->u.file.fd < 0) { errno = EINTR; return -1; }
+    w->next = s->waiters; s->waiters = w;
+    return s->o->u.file.fd;
 }
-/* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, closesocket) */
-static bool wait_fd(tt_sock *s, int fd, short ev, DWORD ms)
+static void waiter_remove(tt_sock *s, sock_waiter *w)
 {
-    pollfd p = { fd, ev, 0 };
+    tt::ScopedLock l(s->m);
+    for (sock_waiter **pp = &s->waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
+}
+/* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, the socket
+ * was closed). The fd is taken from the socket at registration, never from a copy made earlier. The
+ * waiter node lives on this stack only while no Windows code runs (the blocking hook is called
+ * unregistered), so an ExitThread or unwind from the hook cannot leave it linked (bug: closesocket
+ * then wrote through a dead stack pointer). */
+static bool wait_fd(tt_sock *s, short ev, DWORD ms)
+{
     int r;
     sockwake_prepare();
+    /* blocked on every wait, not once per thread: the mask may have been restored behind our back
+       (bug: a wake sent before the ppoll was delivered at once and lost) */
+    sigset_t open, m; sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE);
+    pthread_sigmask(SIG_BLOCK, &m, &open); sigdelset(&open, SIG_SOCKWAKE);
     sock_waiter w = { nullptr, sockwake_tid, false };
-    pthread_mutex_lock(&s->m); w.next = s->waiters; s->waiters = &w; pthread_mutex_unlock(&s->m);
-    struct unreg { tt_sock *s; sock_waiter *w; ~unreg() {
-        tt::ScopedLock l(s->m);
-        for (sock_waiter **pp = &s->waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
-    } } un = { s, &w };
-    sigset_t open; pthread_sigmask(SIG_SETMASK, nullptr, &open); sigdelset(&open, SIG_SOCKWAKE);
     if (blocking_hook && !winsock2_caller() && !in_blocking) {
         uint64_t end = ms ? mono_ms() + ms : 0;
         in_blocking = true; cancel_blocking = false;
@@ -1080,8 +1095,12 @@ static bool wait_fd(tt_sock *s, int fd, short ev, DWORD ms)
         for (;;) {
             while (((BOOL (WINAPI *)(void))blocking_hook)()) if (cancel_blocking) break;
             if (cancel_blocking) { errno = EINTR; break; }
+            int fd = waiter_add(s, &w);
+            if (fd < 0) break;
+            pollfd p = { fd, ev, 0 };
             timespec one = { 0, 1000000 };
             r = ppoll(&p, 1, &one, &open);
+            waiter_remove(s, &w);
             if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; break; }
             if (r > 0) { ok = true; break; }
             if (end && mono_ms() >= end) { errno = ETIMEDOUT; break; }
@@ -1089,6 +1108,10 @@ static bool wait_fd(tt_sock *s, int fd, short ev, DWORD ms)
         in_blocking = cancel_blocking = false;
         return ok;
     }
+    int fd = waiter_add(s, &w);
+    if (fd < 0) return false;
+    struct unreg { tt_sock *s; sock_waiter *w; ~unreg() { waiter_remove(s, w); } } un = { s, &w };
+    pollfd p = { fd, ev, 0 };
     uint64_t end = ms ? mono_ms() + ms : 0;
     for (;;) {
         timespec ts, *tp = nullptr;
@@ -1110,7 +1133,7 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
+        if (!wait_fd(r.s, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
     }
     int e = errno;
     if (n >= 0 && r.s->state == ST_CONNECTING) set_state(r.s, ST_CONNECTED);
@@ -1140,7 +1163,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
         if (errno == EINTR || udp_icmp_send(r.s, errno)) continue;
         if (errno == EAGAIN) {
             if (r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE); errno = EAGAIN; return -1; }
-            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
+            if (!wait_fd(r.s, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
             continue;
         }
         if (sent) break;
@@ -1227,6 +1250,7 @@ static void sock_teardown(tt_object *o)
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); return; }
     s->closed = true;
+    abort_waiters_locked(s);   /* before the fd closes: a blocked call must not sleep on, or read from, its reuse */
     for (sock_op *op : s->rq) c.push_back(op);
     for (sock_op *op : s->wq) c.push_back(op);
     for (sock_op *op : s->notes) c.push_back(op);
@@ -1248,11 +1272,7 @@ void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 static WINAPI int tt_closesocket(SOCKET h)
 {
-    {
-        sref r;
-        if (!r.get(h)) return SOCKET_ERROR;
-        abort_waiters(r.s);
-    }
+    { sref r; if (!r.get(h)) return SOCKET_ERROR; }
     if (!tt_handle_close((HANDLE)h)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return 0;
 }
@@ -1294,7 +1314,7 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
         if (fd >= 0) break;
         if (errno == EINTR || errno == ECONNABORTED) continue;
         if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.s, r.fd, POLLIN, 0)) break;
+        if (!wait_fd(r.s, POLLIN, 0)) break;
     }
     int e = errno;
     reenable(r.s, WS_FD_ACCEPT);
@@ -1334,7 +1354,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE);
     if (tt_debug) TT_TRACE("connect(%p fd %d family %d): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, (unsigned)r.s->mask, r.s->armed);
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
-    if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
+    if (!wait_fd(r.s, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
     if (err) { set_state(r.s, ST_FRESH); set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
     set_connected(r.s);
@@ -2150,7 +2170,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             set_wsa(0);
             return TRUE;
         }
-        if (!wait_fd(r.s, r.s->o->u.file.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
+        if (!wait_fd(r.s, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)
