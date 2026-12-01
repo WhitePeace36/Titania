@@ -373,6 +373,7 @@ typedef struct tt_thread {
     uint32_t wake_sleeping;         /* 1 while blocked on wake_seq in a wait: wakers skip the futex call otherwise */
     struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
     int in_alertable;
+    uint32_t sock_wait;             /* 1 while in a blocking Winsock wait (ws2_32.cpp): an APC kicks it with a signal */
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */

@@ -372,6 +372,80 @@ static void stashed_error_readable(void)
     closesocket(t); closesocket(u);
 }
 
+/* bug (round 2): blocking Winsock calls were not alertable; Windows runs queued user APCs while
+ * accept/recv/connect/select wait and then goes on waiting (Wine sock.c test_accept, test_select) */
+struct apc_accept { HANDLE go; struct sockaddr_in a; SOCKET c; LONG calls; DWORD tid; };
+static void WINAPI accept_apc(ULONG_PTR p) { struct apc_accept *x = (void *)p; InterlockedIncrement(&x->calls); x->tid = GetCurrentThreadId(); SetEvent(x->go); }
+static DWORD WINAPI apc_connector(void *p)
+{
+    struct apc_accept *x = p;
+    if (WaitForSingleObject(x->go, 10000)) return 1;
+    x->c = socket(AF_INET, SOCK_STREAM, 0);
+    return connect(x->c, (struct sockaddr *)&x->a, sizeof x->a) != 0;
+}
+static HANDLE watchdog_stop;
+static DWORD WINAPI close_later(void *p) { if (WaitForSingleObject(watchdog_stop, 10000)) closesocket((SOCKET)p); return 0; }
+static void WINAPI count_apc(ULONG_PTR p) { InterlockedIncrement((LONG *)p); }
+struct apc_recv { SOCKET s; int ret; char buf[8]; };
+static DWORD WINAPI apc_receiver(void *p) { struct apc_recv *x = p; x->ret = recv(x->s, x->buf, sizeof x->buf, 0); return 0; }
+static void blocking_calls_alertable(void)
+{
+    /* accept: the APC (queued before the call) makes the connection the accept waits for */
+    struct apc_accept x = { CreateEventW(NULL, FALSE, FALSE, NULL) };
+    SOCKET l = listener(&x.a);
+    HANDLE t = CreateThread(NULL, 0, apc_connector, &x, 0, NULL);
+    CHECK(QueueUserAPC(accept_apc, GetCurrentThread(), (ULONG_PTR)&x));
+    /* without the fix the APC never runs and accept hangs: a watchdog closes the listener after 10 s */
+    watchdog_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE killer = CreateThread(NULL, 0, close_later, (void *)l, 0, NULL);
+    SOCKET a = accept(l, NULL, NULL);
+    CHECK(a != INVALID_SOCKET && x.calls == 1 && x.tid == GetCurrentThreadId());
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    SetEvent(watchdog_stop); WaitForSingleObject(killer, 5000); CloseHandle(killer); CloseHandle(watchdog_stop);
+    closesocket(a); closesocket(x.c); closesocket(l); CloseHandle(t); CloseHandle(x.go);
+
+    /* select: an APC runs while it waits, and the full timeout still passes; not when ready at once */
+    SOCKET c, srv; tcp_pair(&c, &srv);
+    LONG calls = 0;
+    fd_set rs; FD_ZERO(&rs); FD_SET(srv, &rs); struct timeval tv = { 0, 300000 };
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), (ULONG_PTR)&calls));
+    DWORD t0 = GetTickCount();
+    CHECK(select(0, &rs, NULL, NULL, &tv) == 0 && calls == 1);
+    CHECK(GetTickCount() - t0 >= 250);
+    calls = 0;
+    fd_set ws; FD_ZERO(&ws); FD_SET(c, &ws);
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), (ULONG_PTR)&calls));
+    CHECK(select(0, NULL, &ws, NULL, &tv) == 1 && calls == 0);
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && calls == 1);
+    /* WSAPoll too */
+    calls = 0;
+    WSAPOLLFD pf = { srv, POLLRDNORM, 0 };
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), (ULONG_PTR)&calls));
+    CHECK(WSAPoll(&pf, 1, 100) == 0 && calls == 1);
+
+    /* recv already asleep: an APC queued from another thread runs in it, and the recv goes on to
+       return the data that comes later */
+    struct apc_recv r = { srv, -2 };
+    HANDLE rt = CreateThread(NULL, 0, apc_receiver, &r, 0, NULL);
+    Sleep(100);
+    calls = 0;
+    CHECK(QueueUserAPC(count_apc, rt, (ULONG_PTR)&calls));
+    for (int i = 0; i < 100 && !calls; i++) Sleep(10);
+    CHECK(calls == 1 && r.ret == -2);   /* ran, and the recv still waits */
+    CHECK(send(c, "late", 4, 0) == 4);
+    CHECK(WaitForSingleObject(rt, 5000) == WAIT_OBJECT_0 && r.ret == 4 && !memcmp(r.buf, "late", 4));
+    CloseHandle(rt);
+    /* an APC that closes the socket the recv waits on: the recv fails with WSAEINTR */
+    struct apc_recv r2 = { srv, -2 };
+    rt = CreateThread(NULL, 0, apc_receiver, &r2, 0, NULL);
+    Sleep(100);
+    CHECK(QueueUserAPC((PAPCFUNC)closesocket, rt, (ULONG_PTR)srv));
+    CHECK(WaitForSingleObject(rt, 5000) == WAIT_OBJECT_0);
+    CHECK(r2.ret == SOCKET_ERROR);
+    CloseHandle(rt);
+    closesocket(c);
+}
+
 /* ------------------------------------------------------------------ UDP and ICMP port unreachable */
 
 static USHORT unused_udp_port(void)
@@ -984,6 +1058,7 @@ int main(void)
     close_race();
     udp_port_unreachable();
     close_fd_reuse();
+    blocking_calls_alertable();
     stashed_error_readable();
     address_text();
     address_text_windows();

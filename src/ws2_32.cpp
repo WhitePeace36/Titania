@@ -1144,6 +1144,9 @@ static uint64_t mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); retu
  * ppoll below, so it never interrupts anything else. A closesocket of one of several handles leaves
  * the socket and its waiters alone. */
 struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; };
+static tt_thread *tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
+/* runs the calling thread's queued user APCs (an alertable zero wait), outside the ms_abi callers' hot path */
+static __attribute__((noinline)) void run_user_apcs() { tt_wait_single((HANDLE)(LONG_PTR)-1, 0, true); }
 #define SIG_SOCKWAKE (SIGRTMIN + 7)
 static void sockwake_handler(int) {}
 static int sockwake_ready;
@@ -1211,19 +1214,35 @@ static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
         in_blocking = cancel_blocking = false;
         return ok;
     }
-    int fd = waiter_add(s, &w, cfd);
-    if (fd < 0) return false;
-    struct unreg { tt_sock *s; sock_waiter *w; ~unreg() { waiter_remove(s, w); } } un = { s, &w };
-    pollfd p = { fd, ev, 0 };
+    /* alertable, as Windows' blocking calls are: queued user APCs run (unregistered: they may close
+       the socket or end the thread) and the wait goes on for the rest of its time (bug: APCs waited
+       until the call returned, so an accept that an APC was to satisfy hung) */
+    tt_thread *me = tt_current_or_null();
     uint64_t end = ms ? mono_ms() + ms : 0;
     for (;;) {
+        int fd = waiter_add(s, &w, cfd);
+        if (fd < 0) return false;
+        pollfd p = { fd, ev, 0 };
         timespec ts, *tp = nullptr;
         if (end) { uint64_t now = mono_ms(), left = now < end ? end - now : 0; ts = { (time_t)(left / 1000), (long)(left % 1000) * 1000000 }; tp = &ts; }
-        r = ppoll(&p, 1, tp, &open);
+        if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
+        if (me && __atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(&p, 1, &z, &open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
+        else r = ppoll(&p, 1, tp, &open);
+        int e = errno;
+        if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
+        waiter_remove(s, &w);
         if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; return false; }
         if (r > 0) return true;
-        if (r == 0 || errno != EINTR) { errno = ETIMEDOUT; return false; }
+        if (r == 0 || e != EINTR) { errno = ETIMEDOUT; return false; }
+        if (me && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
+        if (end && mono_ms() >= end) { errno = ETIMEDOUT; return false; }
     }
+}
+/* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
+void tt_sock_apc_kick(tt_thread *t)
+{
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
 }
 /* blocking or non-blocking receive into an iovec list */
 static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
@@ -1960,9 +1979,27 @@ static int poll_sockets(pollfd *p, tt_sock *const *socks, size_t n, int ms)
     bool stashed = false;
     for (size_t i = 0; i < n; i++) if (socks[i] && __atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED)) { stashed = true; break; }
     if (stashed) ms = 0;
+    /* alertable like wait_fd: APCs run while it waits and the wait goes on (Wine sock.c test_select:
+       an APC queued before a select that times out runs, one before a select that is ready at once
+       does not) */
+    tt_thread *me = ms ? tt_current_or_null() : nullptr;
+    sigset_t open, m;
+    if (me) { sockwake_prepare(); sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE); pthread_sigmask(SIG_BLOCK, &m, &open); sigdelset(&open, SIG_SOCKWAKE); }
     for (;;) {
         int r;
-        do r = poll(p, n, ms); while (r < 0 && errno == EINTR);
+        for (;;) {
+            if (!me) { r = poll(p, n, ms); if (r < 0 && errno == EINTR) continue; break; }
+            timespec ts, *tp = nullptr;
+            if (ms >= 0) { ts = { ms / 1000, (long)(ms % 1000) * 1000000 }; tp = &ts; }
+            __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(p, n, &z, &open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
+            else r = ppoll(p, n, tp, &open);
+            int e = errno;
+            __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
+            if (r >= 0 || e != EINTR) { errno = e; break; }
+            if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
+            if (ms > 0) { uint64_t now = mono_ms(); if (now >= end) { r = 0; break; } ms = (int)(end - now); }
+        }
         if (r < 0) return r;
         if (stashed)
             for (size_t i = 0; i < n; i++)

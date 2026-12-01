@@ -825,6 +825,7 @@ static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t)
 }
 static TT_AI bool apc_pending(tt_thread *t) { return __atomic_load_n(&t->apcs, __ATOMIC_ACQUIRE) != NULL; }
 
+void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
 /* also from native threads (socket completion routines, timers): touches no TEB */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
@@ -833,6 +834,8 @@ void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     struct tt_apc **pp = &t->apcs; while (*pp) pp = &(*pp)->next;
     __atomic_store_n(pp, a, __ATOMIC_RELEASE);
     unlk(&t->apc_lock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* pairs with the waiter's sock_wait store before it looks at apcs */
+    if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }
 
