@@ -199,22 +199,115 @@ static WINAPI BOOL tt_SHLoadMenuPopup(HINSTANCE inst, const WCHAR *name)
     return TRUE;
 }
 
-/* SHMessageBoxCheck: answered with iDefault, without asking, once the user ticked "don't show this
- * again" (HKCU\...\Explorer\DontShowMeThisDialogAgain\<id> = "NO"). Titania shows the message box
- * without the check box, so the value is only read, never written by the box itself. */
-static const char16_t dont_show_key[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain";
+/* SHMessageBoxCheck: a message box with an "In the future, do not show me this dialog box" check
+ * box. Ticked when a button closes it: HKCU\...\Explorer\LowRegistry\DontShowMeThisDialogAgain\<id> =
+ * "NO" (where Windows records it since Vista; the pre-Vista key without LowRegistry is read too), and
+ * from then on the call returns iDefault without showing anything. The button clicked is returned
+ * (IDOK, IDCANCEL, IDYES, IDNO; the close box and Escape give IDCANCEL), -1 when no box can be shown.
+ * (Before: no check box, the value was only read, so a box could never be turned off.) */
+static const char16_t dont_show_key[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\LowRegistry\\DontShowMeThisDialogAgain";
+static const char16_t dont_show_key_old[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain";
+constexpr int IDC_DONT_SHOW = 0x3001, IDC_MSG_TEXT = 0x3002, IDC_MSG_ICON = 0x3003;
+/* suppressed: the value reads as false (SHRegGetBoolUSValue: "no"/"false"/"0", or a DWORD 0) */
 static bool dont_show(const WCHAR *id)
 {
     if (!id) return false;
-    WCHAR v[16]; DWORD n = sizeof v;
-    if (ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(HKCU, (const WCHAR *)dont_show_key, id, 2 /* RRF_RT_REG_SZ */, nullptr, v, &n))
-        return false;
-    return !sicmp(v, (const WCHAR *)u"NO");
+    for (const char16_t *key : { dont_show_key, dont_show_key_old }) {
+        BYTE v[64] = {}; DWORD n = sizeof v - 2, type = 0;
+        if (ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(HKCU, (const WCHAR *)key, id, 0x1000001a /* RRF_RT_REG_SZ | RRF_RT_REG_DWORD | RRF_NOEXPAND */, &type, v, &n))
+            continue;
+        if (type == 4 /* REG_DWORD */) return *(DWORD *)v == 0;
+        const WCHAR *w = (const WCHAR *)v;
+        return !sicmp(w, (const WCHAR *)u"NO") || !sicmp(w, (const WCHAR *)u"FALSE") || !sicmp(w, (const WCHAR *)u"0");
+    }
+    return false;
+}
+struct MsgCheck { const WCHAR *id; UINT type; };
+static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    constexpr int DWLP_USER_ = 2 * (int)sizeof(LRESULT);
+    if (msg == 0x110 /* WM_INITDIALOG */) {
+        const MsgCheck *m = (const MsgCheck *)lp;
+#if TT_64
+        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
+#else
+        U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
+#endif
+        static const WORD icons[] = { 0, 32513 /* IDI_HAND */, 32514 /* IDI_QUESTION */, 32515 /* IDI_EXCLAMATION */, 32516 /* IDI_ASTERISK */ };
+        UINT ic = (m->type >> 4) & 0xF;
+        if (ic >= 1 && ic <= 4) {
+            HICON i = U32(LoadIconW, HICON, HINSTANCE, const WCHAR *)(nullptr, (const WCHAR *)(ULONG_PTR)icons[ic]);
+            U32(SendDlgItemMessageW, LRESULT, HWND, int, UINT, WPARAM, LPARAM)(h, IDC_MSG_ICON, 0x170 /* STM_SETICON */, (WPARAM)i, 0);
+        }
+        return TRUE;
+    }
+    if (msg == 0x111 /* WM_COMMAND */) {
+        WORD id = (WORD)(wp);
+        if (id != 1 && id != 2 && id != 6 && id != 7) return FALSE;   /* IDOK IDCANCEL IDYES IDNO */
+#if TT_64
+        const MsgCheck *m = (const MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
+#else
+        const MsgCheck *m = (const MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
+#endif
+        if (m && m->id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW) == 1)
+            ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, m->id, 1 /* REG_SZ */, u"NO", 6);
+        U32(EndDialog, BOOL, HWND, INT_PTR)(h, id);
+        return TRUE;
+    }
+    return FALSE;
+}
+/* the dialog template: icon, text, check box, the buttons uType asks for (MB_OK, MB_OKCANCEL, MB_YESNO) */
+static void put_w(std::vector<WORD> &t, const char16_t *s) { do t.push_back(*s); while (*s++); }
+static void put_item(std::vector<WORD> &t, DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const char16_t *text)
+{
+    while (t.size() & 1) t.push_back(0);   /* DWORD aligned */
+    style |= 0x50000000;                   /* WS_CHILD | WS_VISIBLE */
+    t.push_back((WORD)(style)); t.push_back((WORD)(style >> 16)); t.push_back(0); t.push_back(0);   /* style, exstyle */
+    t.push_back((WORD)x); t.push_back((WORD)y); t.push_back((WORD)cx); t.push_back((WORD)cy); t.push_back(id);
+    t.push_back(0xFFFF); t.push_back(cls);
+    put_w(t, text);
+    t.push_back(0);   /* no creation data */
+}
+static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UINT type, const WCHAR *id)
+{
+    std::u16string body = text ? (const char16_t *)text : u"";
+    /* the text's height: its lines at about 50 characters each */
+    int lines = 0;
+    for (size_t s = 0; s <= body.size();) {
+        size_t e = body.find(u'\n', s); if (e == std::u16string::npos) e = body.size();
+        lines += 1 + (int)((e - s) / 50);
+        s = e + 1;
+    }
+    if (lines > 30) lines = 30;
+    bool icon = ((type >> 4) & 0xF) >= 1 && ((type >> 4) & 0xF) <= 4;
+    short tx = icon ? 36 : 8, th = (short)(lines * 9), cy = (short)(th < 22 ? 22 : th);
+    short cbY = (short)(8 + cy + 6), btY = (short)(cbY + 16), h = (short)(btY + 20);
+    UINT buttons = type & 0xF;
+    std::vector<WORD> t;
+    DWORD style = 0x80000000 | 0x00C00000 | 0x00080000 | 0x80 | 0x800 | 0x40;   /* WS_POPUP WS_CAPTION WS_SYSMENU DS_MODALFRAME DS_CENTER DS_SETFONT */
+    WORD n = (WORD)((icon ? 1 : 0) + 2 + (buttons == 0 ? 1 : 2));
+    t.push_back((WORD)(style)); t.push_back((WORD)(style >> 16)); t.push_back(0); t.push_back(0);
+    t.push_back(n); t.push_back(0); t.push_back(0); t.push_back(260); t.push_back((WORD)h);
+    t.push_back(0); t.push_back(0);   /* no menu, the dialog class */
+    put_w(t, caption ? (const char16_t *)caption : u"Error!");
+    t.push_back(8); put_w(t, u"MS Shell Dlg");
+    if (icon) put_item(t, 0x3 /* SS_ICON */, 8, 8, 21, 20, IDC_MSG_ICON, 0x82, u"");
+    put_item(t, 0x80 /* SS_NOPREFIX */, tx, 8, (short)(252 - tx), cy, IDC_MSG_TEXT, 0x82, body.c_str());
+    put_item(t, 0x3 /* BS_AUTOCHECKBOX */ | 0x10000 /* WS_TABSTOP */, tx, cbY, (short)(252 - tx), 10, IDC_DONT_SHOW, 0x80, u"In the future, do not show me this dialog box");
+    if (buttons == 4) {   /* MB_YESNO */
+        put_item(t, 0x1 /* BS_DEFPUSHBUTTON */ | 0x10000, 146, btY, 50, 14, 6, 0x80, u"&Yes");
+        put_item(t, 0x10000, 202, btY, 50, 14, 7, 0x80, u"&No");
+    } else if (buttons == 1) {   /* MB_OKCANCEL */
+        put_item(t, 0x1 | 0x10000, 146, btY, 50, 14, 1, 0x80, u"OK");
+        put_item(t, 0x10000, 202, btY, 50, 14, 2, 0x80, u"Cancel");
+    } else put_item(t, 0x1 | 0x10000, 202, btY, 50, 14, 1, 0x80, u"OK");   /* MB_OK (other values: undefined on Windows) */
+    MsgCheck m = { id, type };
+    return (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)&m);
 }
 static WINAPI int tt_SHMessageBoxCheckW(HWND h, const WCHAR *text, const WCHAR *caption, UINT type, int def, const WCHAR *id)
 {
     if (dont_show(id)) return def;
-    return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, text, caption, type);
+    return msgcheck_box(h, text, caption, type, id);
 }
 static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *caption, UINT type, int def, const char *id)
 {

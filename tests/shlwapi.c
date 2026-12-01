@@ -1519,7 +1519,6 @@ static void test_ui_helpers(void)
     ORD(pCompat, 476, DWORD (WINAPI *)(IUnknown *, const CLSID *));
     ORD(pGetRestriction, 271, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
     ORD(pRestrictionLookup, 266, DWORD (WINAPI *)(DWORD, const WCHAR *, const POLICYDATA_T *, DWORD *));
-    ORD(pMsgBoxCheckW, 191, int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT, int, const WCHAR *));
     ORD(pUIVersion, 542, DWORD (WINAPI *)(void));
     ORD(pWhichPlatform, 276, UINT (WINAPI *)(void));
     BOOL (WINAPI *pLowMem)(DWORD) = (void *)GetProcAddress(shl, "SHIsLowMemoryMachine"); CHECK(pLowMem != NULL); if (!pLowMem) return;
@@ -1614,15 +1613,6 @@ static void test_ui_helpers(void)
         cache[0] = 3; CHECK(pRestrictionLookup(0x40000001, NULL, table, cache) == 3);   /* cached */
         CHECK(pRestrictionLookup(0x40000002, NULL, table, cache) == 0 && pRestrictionLookup(1, NULL, NULL, cache) == 0);
         RegDeleteKeyA(HKEY_CURRENT_USER, pk);
-    }
-
-    /* SHMessageBoxCheck: once the user said "don't show again" ("NO"), the default answer, no box */
-    {
-        HKEY hk;
-        RegCreateKeyA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain", &hk);
-        RegSetValueExA(hk, "TitaniaBox", 0, REG_SZ, (const BYTE *)"NO", 3); RegCloseKey(hk);
-        CHECK(pMsgBoxCheckW(NULL, L"text", L"caption", MB_OKCANCEL, IDCANCEL, L"TitaniaBox") == IDCANCEL);
-        RegDeleteKeyValueA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain", "TitaniaBox");
     }
 
     CHECK(pUIVersion() == 6 && pWhichPlatform() == 2 && !pLowMem(0) && !pLowMem(1));
@@ -2236,6 +2226,114 @@ static int msgbox_mode(void)
     return 0;
 }
 
+/* SHMessageBoxCheck: the box with its "do not show" check box, driven from a second thread (bug: no check
+ * box and the value was never written, so a box could not be turned off; Yes/No came back as given). */
+#define MBC_KEY "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\LowRegistry\\DontShowMeThisDialogAgain"
+#define MBC_OLDKEY "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain"
+static struct {
+    const WCHAR *caption;
+    BOOL tick, close;          /* tick the check box; close with WM_CLOSE instead of a button */
+    int button;                /* the button to press */
+    BOOL seen, has_ok, has_cancel, has_yes, has_no, text_ok;
+    const WCHAR *text;
+} mbc;
+static HWND mbc_checkbox;
+static BOOL CALLBACK mbc_child(HWND c, LPARAM lp)
+{
+    WCHAR cls[32], t[256];
+    GetClassNameW(c, cls, 32);
+    if (!lstrcmpiW(cls, L"Button") && (GetWindowLongW(c, GWL_STYLE) & 0xF) == BS_AUTOCHECKBOX) mbc_checkbox = c;
+    if (!lstrcmpiW(cls, L"Static") && GetWindowTextW(c, t, 256) && mbc.text && !wcscmp(t, mbc.text)) mbc.text_ok = TRUE;
+    return TRUE;
+}
+static DWORD WINAPI mbc_driver(void *p)
+{
+    HWND d = NULL;
+    for (int i = 0; i < 500 && !(d = FindWindowW(NULL, mbc.caption)); i++) Sleep(10);
+    if (!d) return 0;
+    mbc.seen = TRUE;
+    mbc_checkbox = NULL;
+    EnumChildWindows(d, mbc_child, 0);
+    mbc.has_ok = GetDlgItem(d, IDOK) != NULL; mbc.has_cancel = GetDlgItem(d, IDCANCEL) != NULL;
+    mbc.has_yes = GetDlgItem(d, IDYES) != NULL; mbc.has_no = GetDlgItem(d, IDNO) != NULL;
+    if (mbc.tick && mbc_checkbox) SendMessageW(mbc_checkbox, BM_SETCHECK, BST_CHECKED, 0);
+    if (mbc.close) PostMessageW(d, WM_CLOSE, 0, 0);
+    else PostMessageW(d, WM_COMMAND, MAKEWPARAM(mbc.button, BN_CLICKED), (LPARAM)GetDlgItem(d, mbc.button));
+    return 0;
+}
+/* runs the box with the driver; the driver's thread is joined */
+static int mbc_run(int (WINAPI *f)(HWND, const WCHAR *, const WCHAR *, UINT, int, const WCHAR *), const WCHAR *text, const WCHAR *caption,
+                   UINT type, int def, const WCHAR *id)
+{
+    mbc.seen = mbc.has_ok = mbc.has_cancel = mbc.has_yes = mbc.has_no = mbc.text_ok = FALSE;
+    mbc.text = text;
+    if (!mbc.caption) mbc.caption = caption;
+    HANDLE t = CreateThread(NULL, 0, mbc_driver, NULL, 0, NULL);
+    int r = f(NULL, text, caption, type, def, id);
+    WaitForSingleObject(t, 10000); CloseHandle(t);
+    return r;
+}
+static BOOL mbc_stored(const char *name, char *v, DWORD n)
+{
+    DWORD type = 0;
+    return RegGetValueA(HKEY_CURRENT_USER, MBC_KEY, name, RRF_RT_ANY, &type, v, &n) == ERROR_SUCCESS && type == REG_SZ;
+}
+static void test_msgbox_check(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    int (WINAPI *pW)(HWND, const WCHAR *, const WCHAR *, UINT, int, const WCHAR *) = (void *)GetProcAddress(shl, "SHMessageBoxCheckW");
+    int (WINAPI *pA)(HWND, const char *, const char *, UINT, int, const char *) = (void *)GetProcAddress(shl, "SHMessageBoxCheckA");
+    CHECK(pW && pA);
+    if (!pW || !pA) return;
+    char v[64];
+    RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbc1"); RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbc2");
+    /* MB_YESNO, ticked, Yes: IDYES (not IDOK), "NO" stored; from then on iDefault and no box */
+    mbc.caption = NULL; mbc.tick = TRUE; mbc.close = FALSE; mbc.button = IDYES;
+    CHECK(mbc_run(pW, L"Exit without saving?", L"TT mbc 1", MB_YESNO | MB_ICONQUESTION, IDNO, L"TitaniaMbc1") == IDYES);
+    CHECK(mbc.seen && mbc.has_yes && mbc.has_no && !mbc.has_ok && !mbc.has_cancel && mbc.text_ok && mbc_checkbox);
+    CHECK(mbc_stored("TitaniaMbc1", v, sizeof v) && !strcmp(v, "NO"));
+    mbc.caption = NULL;
+    CHECK(mbc_run(pW, L"Exit without saving?", L"TT mbc 1", MB_YESNO, IDNO, L"TitaniaMbc1") == IDNO && !mbc.seen);   /* not "remember the answer" */
+    /* MB_OKCANCEL, not ticked, Cancel: IDCANCEL, nothing stored, shown again */
+    mbc.caption = NULL; mbc.tick = FALSE; mbc.button = IDCANCEL;
+    CHECK(mbc_run(pW, L"Second", L"TT mbc 2", MB_OKCANCEL, IDOK, L"TitaniaMbc2") == IDCANCEL);
+    CHECK(mbc.seen && mbc.has_ok && mbc.has_cancel && !mbc.has_yes && !mbc_stored("TitaniaMbc2", v, sizeof v));
+    mbc.caption = NULL; mbc.button = IDOK;
+    CHECK(mbc_run(pW, L"Second", L"TT mbc 2", MB_OKCANCEL, IDCANCEL, L"TitaniaMbc2") == IDOK && mbc.seen);
+    /* MB_OK: one button; the close box gives IDCANCEL even without a Cancel button; no caption: "Error!" */
+    mbc.caption = L"Error!"; mbc.close = TRUE; mbc.tick = FALSE;
+    CHECK(mbc_run(pW, L"Third", NULL, MB_OK, IDOK, L"TitaniaMbc2") == IDCANCEL);
+    CHECK(mbc.seen && mbc.has_ok && !mbc.has_cancel && !mbc.has_yes && !mbc_stored("TitaniaMbc2", v, sizeof v));
+    /* the narrow entry point: ticked, No */
+    mbc.caption = L"TT mbc A"; mbc.close = FALSE; mbc.tick = TRUE; mbc.button = IDNO;
+    CHECK(mbc_run((void *)pA, (const WCHAR *)"Narrow", (const WCHAR *)"TT mbc A", MB_YESNO, IDYES, (const WCHAR *)"TitaniaMbc2") == IDNO);
+    CHECK(mbc_stored("TitaniaMbc2", v, sizeof v) && !strcmp(v, "NO"));
+    CHECK(pA(NULL, "Narrow", "TT mbc A", MB_YESNO, IDYES, "TitaniaMbc2") == IDYES);
+    RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbc1"); RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbc2");
+    /* the values that suppress it: "no"/"false"/"0" strings or a DWORD 0, also under the pre-Vista key;
+     * "yes" or a DWORD 1 do not */
+    HKEY hk; DWORD d0 = 0, d1 = 1;
+    RegCreateKeyA(HKEY_CURRENT_USER, MBC_OLDKEY, &hk);
+    RegSetValueExA(hk, "TitaniaOld", 0, REG_SZ, (const BYTE *)"no", 3);
+    RegSetValueExA(hk, "TitaniaDw", 0, REG_DWORD, (const BYTE *)&d0, 4);
+    RegSetValueExA(hk, "TitaniaFalse", 0, REG_SZ, (const BYTE *)"False", 6);
+    RegSetValueExA(hk, "TitaniaYes", 0, REG_SZ, (const BYTE *)"yes", 4);
+    RegSetValueExA(hk, "TitaniaDw1", 0, REG_DWORD, (const BYTE *)&d1, 4);
+    RegCloseKey(hk);
+    CHECK(pW(NULL, L"t", L"TT mbc old", MB_OKCANCEL, 77, L"TitaniaOld") == 77);
+    CHECK(pW(NULL, L"t", L"TT mbc old", MB_OKCANCEL, 78, L"TitaniaDw") == 78);
+    CHECK(pW(NULL, L"t", L"TT mbc old", MB_OKCANCEL, 79, L"TitaniaFalse") == 79);
+    mbc.caption = NULL; mbc.close = FALSE; mbc.tick = FALSE; mbc.button = IDOK;
+    CHECK(mbc_run(pW, L"t", L"TT mbc yes", MB_OKCANCEL, 80, L"TitaniaYes") == IDOK && mbc.seen);
+    mbc.caption = NULL;
+    CHECK(mbc_run(pW, L"t", L"TT mbc dw1", MB_OKCANCEL, 81, L"TitaniaDw1") == IDOK && mbc.seen);
+    /* no id: the box, nothing stored anywhere */
+    mbc.caption = NULL; mbc.tick = TRUE;
+    CHECK(mbc_run(pW, L"t", L"TT mbc noid", MB_OK, 82, NULL) == IDOK && mbc.seen);
+    CHECK(!mbc_stored("", v, sizeof v));
+    RegDeleteKeyA(HKEY_CURRENT_USER, MBC_OLDKEY);
+}
+
 int main(int argc, char **argv)
 {
     WCHAR buf[MAX_PATH];
@@ -2418,6 +2516,7 @@ int main(int argc, char **argv)
     test_data_blocks();
     test_assoc();
     test_ui_helpers();
+    test_msgbox_check();
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();
