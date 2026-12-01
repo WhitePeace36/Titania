@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "com.h"
 #include "istream.h"
+#include "shlwapi_int.h"
 #include <wctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -262,7 +263,19 @@ struct Stream final : IStream_ {
         LONG refs = 1;
         BYTE *buf = NULL; size_t size = 0, cap = 0;         /* private buffer */
         void *hg = NULL; size_t hsize = 0; bool hg_delete = false;   /* or the HGLOBAL and the stream size on it */
-        ~membuf() { free(buf); }
+        HANDLE reg = NULL; std::u16string regval; bool reg_write = false;   /* SHOpenRegStream2: the value it came from */
+        ~membuf()
+        {
+            if (reg) {
+                /* the bytes go back to the value when the last reference goes; an empty stream deletes it */
+                if (reg_write) {
+                    if (size) SHL_API("advapi32", RegSetValueExW, LONG, HANDLE, const char16_t *, DWORD, DWORD, const BYTE *, DWORD)(reg, regval.c_str(), 0, 3 /* REG_BINARY */, buf, (DWORD)size);
+                    else SHL_API("advapi32", RegDeleteValueW, LONG, HANDLE, const char16_t *)(reg, regval.c_str());
+                }
+                SHL_API("advapi32", RegCloseKey, LONG, HANDLE)(reg);
+            }
+            free(buf);
+        }
         size_t len() const { return hg ? hsize : size; }
         /* the stream's bytes for [0, *avail): the locked HGLOBAL (unlock() afterwards), never more than
          * the block really has (the caller may have shrunk it); NULL when the handle is gone */
@@ -402,6 +415,76 @@ static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
     return s;
 }
 
+/* SHOpenRegStream2: a memory stream on a registry value (the key is created unless the stream is
+ * read-only; the value's bytes are read unless it is write-only), written back as REG_BINARY at the
+ * final Release (an empty stream deletes the value); NULL when the key cannot be opened. */
+static WINAPI IStream_ *tt_SHOpenRegStream2W(HANDLE key, const WCHAR *sub, const WCHAR *value, DWORD mode)
+{
+    HANDLE k = NULL;
+    LONG e;
+    DWORD access = mode & 3;
+    if (access == 0 /* STGM_READ */)
+        e = SHL_API("advapi32", RegOpenKeyExW, LONG, HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)(key, sub, 0, 0x20019 /* KEY_READ */, &k);
+    else
+        e = SHL_API("advapi32", RegCreateKeyExW, LONG, HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)(
+            key, sub, 0, NULL, 0, 0x2001F /* KEY_READ | KEY_WRITE */, NULL, &k, NULL);
+    if (e) return NULL;
+    Stream *s = new Stream();
+    if (access != 1 /* STGM_WRITE */) {
+        DWORD n = 0;
+        auto query = SHL_API("advapi32", RegQueryValueExW, LONG, HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+        if (!query(k, value, NULL, NULL, NULL, &n) && n && s->mb->resize(n)) {
+            if (query(k, value, NULL, NULL, s->mb->buf, &n) || !s->mb->resize(n)) s->mb->resize(0);
+        }
+    }
+    s->mb->reg = k;
+    s->mb->regval = W(value);
+    s->mb->reg_write = access != 0;
+    return s;
+}
+static WINAPI IStream_ *tt_SHOpenRegStream2A(HANDLE key, const char *sub, const char *value, DWORD mode)
+{
+    shl::wstr ws = shl::to_w(sub), wv = shl::to_w(value);
+    return tt_SHOpenRegStream2W(key, sub ? ws.c_str() : NULL, value ? wv.c_str() : NULL, mode);
+}
+/* SHOpenRegStream: the same, but a failure gives an empty dummy stream instead of NULL (the
+ * pre-Vista contract that SHOpenRegStream callers rely on; the dummy is static: AddRef/Release
+ * do nothing, Read is E_NOTIMPL) */
+namespace {
+struct DummyStream final : IStream_ {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { *out = this; return S_OK; }
+        *out = NULL; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return 2; }
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI Read(void *, ULONG, ULONG *got) override { if (got) *got = 0; return E_NOTIMPL; }
+    HRESULT WINAPI Write(const void *, ULONG, ULONG *put_) override { if (put_) *put_ = 0; return E_NOTIMPL; }
+    HRESULT WINAPI Seek(int64_t, DWORD origin, uint64_t *newpos) override { if (origin > 2) return (HRESULT)0x80030001; if (newpos) *newpos = 0; return S_OK; }
+    HRESULT WINAPI SetSize(uint64_t) override { return E_NOTIMPL; }
+    HRESULT WINAPI CopyTo(IStream_ *, uint64_t, uint64_t *rd, uint64_t *wr) override { if (rd) *rd = 0; if (wr) *wr = 0; return E_NOTIMPL; }
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override { if (!st) return E_INVALIDARG; memset(st, 0, sizeof *st); st->type = 2; return S_OK; }
+    HRESULT WINAPI Clone(IStream_ **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+};
+DummyStream dummy_reg_stream;
+} // namespace
+static WINAPI IStream_ *tt_SHOpenRegStreamW(HANDLE key, const WCHAR *sub, const WCHAR *value, DWORD mode)
+{
+    IStream_ *s = tt_SHOpenRegStream2W(key, sub, value, mode);
+    return s ? s : &dummy_reg_stream;
+}
+static WINAPI IStream_ *tt_SHOpenRegStreamA(HANDLE key, const char *sub, const char *value, DWORD mode)
+{
+    IStream_ *s = tt_SHOpenRegStream2A(key, sub, value, mode);
+    return s ? s : &dummy_reg_stream;
+}
+
 /* ole32: streams on HGLOBALs. The stream's size is the HGLOBAL's (GlobalSize), and writes grow the
  * HGLOBAL itself, so with fDeleteOnRelease FALSE the caller's handle keeps the data after the
  * stream is gone (bug: the bytes went to a private buffer and GetHGlobalFromStream handed out a
@@ -438,6 +521,8 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
     TT_X(SHLoadIndirectString), TT_X(SHAutoComplete), TT_X(AssocQueryStringW), TT_X(AssocQueryStringA),
-    TT_X(SHCreateMemStream))
+    TT_X(SHCreateMemStream), TT_X(SHOpenRegStream2W), TT_X(SHOpenRegStream2A), TT_X(SHOpenRegStreamW), TT_X(SHOpenRegStreamA))
+/* shell32 #85 */
+TT_EXPORTS("shell32", shell32_regstream, { "OpenRegStream", (void *)tt_SHOpenRegStreamA })
 /* user32 the wsprintf family */
 TT_EXPORTS("user32", user32_wsprintf, TT_X(wsprintfW), TT_X(wsprintfA), TT_X(wvsprintfW), TT_X(wvsprintfA))

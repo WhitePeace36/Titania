@@ -1173,6 +1173,79 @@ static void test_url_canon(void)
     CHECK(pUrlFixupW(NULL, w, 64) == E_INVALIDARG && pUrlFixupW(L"http://x/", w, 5) == E_POINTER);
 }
 
+/* SHOpenRegStream2/SHOpenRegStream (missing before: imports returned 0) and shell32 #85 */
+static void test_reg_streams(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll"), sh32 = LoadLibraryA("shell32.dll");
+    IStream *(WINAPI *pOpen2W)(HKEY, const WCHAR *, const WCHAR *, DWORD) = (void *)GetProcAddress(shl, "SHOpenRegStream2W");
+    IStream *(WINAPI *pOpen2A)(HKEY, const char *, const char *, DWORD) = (void *)GetProcAddress(shl, "SHOpenRegStream2A");
+    IStream *(WINAPI *pOpenW)(HKEY, const WCHAR *, const WCHAR *, DWORD) = (void *)GetProcAddress(shl, "SHOpenRegStreamW");
+    IStream *(WINAPI *pOpenA)(HKEY, const char *, const char *, DWORD) = (void *)GetProcAddress(shl, "SHOpenRegStreamA");
+    IStream *(WINAPI *pOpenRegStream)(HKEY, const char *, const char *, DWORD) = (void *)GetProcAddress(sh32, (const char *)85);
+    const WCHAR *key = L"Software\\TitaniaRegStream";
+    IStream *st, *st2; char buf[16]; ULONG got; DWORD t, n; BYTE data[16]; STATSTG ss; LARGE_INTEGER zero = { 0 }; ULARGE_INTEGER pos;
+    CHECK(pOpen2W && pOpen2A && pOpenW && pOpenA && pOpenRegStream);
+    if (!pOpen2W || !pOpen2A || !pOpenW || !pOpenA || !pOpenRegStream) return;
+    RegDeleteTreeW(HKEY_CURRENT_USER, key); RegDeleteKeyW(HKEY_CURRENT_USER, key);
+
+    /* read-only on a missing key: NULL (2) or the dummy stream (SHOpenRegStream), which never goes away */
+    CHECK(pOpen2W(HKEY_CURRENT_USER, key, L"V", STGM_READ) == NULL);
+    st = pOpenW(HKEY_CURRENT_USER, key, L"V", STGM_READ);
+    CHECK(st != NULL && pOpenA(HKEY_CURRENT_USER, "Software\\TitaniaRegStream", "V", STGM_READ) == st);
+    if (st) {
+        got = 5; CHECK(IStream_Read(st, buf, 4, &got) == E_NOTIMPL && got == 0);
+        CHECK(IStream_AddRef(st) == 2 && IStream_Release(st) == 1 && IStream_Release(st) == 1);
+    }
+    CHECK(RegOpenKeyW(HKEY_CURRENT_USER, key, (HKEY *)&st2) == ERROR_FILE_NOT_FOUND);   /* read mode does not create the key */
+
+    /* write: the key is created, the bytes become a REG_BINARY value at the final Release */
+    st = pOpen2W(HKEY_CURRENT_USER, key, L"V", STGM_WRITE);
+    CHECK(st != NULL);
+    if (!st) return;
+    CHECK(IStream_Write(st, "abcd", 4, &got) == S_OK && got == 4);
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"V", RRF_RT_ANY, &t, data, &n) == ERROR_FILE_NOT_FOUND);   /* not yet */
+    IStream_AddRef(st);
+    CHECK(IStream_Release(st) == 1);
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"V", RRF_RT_ANY, &t, data, &n) == ERROR_FILE_NOT_FOUND);   /* still referenced */
+    CHECK(IStream_Release(st) == 0);
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"V", RRF_RT_ANY, &t, data, &n) == 0 && t == REG_BINARY && n == 4 && !memcmp(data, "abcd", 4));
+
+    /* read: the value's bytes; the stream is a memory stream (seek, stat), writes do not go back */
+    st = pOpen2A(HKEY_CURRENT_USER, "Software\\TitaniaRegStream", "V", STGM_READ);
+    CHECK(st != NULL);
+    if (st) {
+        memset(buf, 0, sizeof buf);
+        CHECK(IStream_Read(st, buf, 8, &got) == S_FALSE && got == 4 && !memcmp(buf, "abcd", 4));
+        CHECK(IStream_Stat(st, &ss, STATFLAG_NONAME) == S_OK && ss.cbSize.QuadPart == 4 && ss.type == STGTY_STREAM);
+        CHECK(IStream_Seek(st, zero, STREAM_SEEK_SET, &pos) == S_OK && pos.QuadPart == 0);
+        CHECK(IStream_Write(st, "zz", 2, &got) == S_OK);
+        CHECK(IStream_Release(st) == 0);
+    }
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"V", RRF_RT_ANY, &t, data, &n) == 0 && n == 4 && !memcmp(data, "abcd", 4));
+
+    /* read-write: starts with the value, appends, writes back; a write-only stream starts empty */
+    st = pOpenRegStream(HKEY_CURRENT_USER, "Software\\TitaniaRegStream", "V", STGM_READWRITE);
+    CHECK(st != NULL);
+    if (st) {
+        LARGE_INTEGER end = { 0 };
+        CHECK(IStream_Seek(st, end, STREAM_SEEK_END, &pos) == S_OK && pos.QuadPart == 4);
+        CHECK(IStream_Write(st, "ef", 2, &got) == S_OK && IStream_Release(st) == 0);
+    }
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"V", RRF_RT_ANY, &t, data, &n) == 0 && n == 6 && !memcmp(data, "abcdef", 6));
+    st = pOpen2W(HKEY_CURRENT_USER, key, L"V", STGM_WRITE);
+    CHECK(st != NULL);
+    if (st) { CHECK(IStream_Stat(st, &ss, STATFLAG_NONAME) == S_OK && ss.cbSize.QuadPart == 0); CHECK(IStream_Release(st) == 0); }
+    /* an empty stream deletes the value */
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"V", RRF_RT_ANY, &t, data, &n) == ERROR_FILE_NOT_FOUND);
+    /* NULL value name: the default value */
+    st = pOpenW(HKEY_CURRENT_USER, key, NULL, STGM_READWRITE);
+    CHECK(st != NULL && IStream_Write(st, "q", 1, &got) == S_OK && IStream_Release(st) == 0);
+    n = sizeof data; CHECK(RegGetValueW(HKEY_CURRENT_USER, key, NULL, RRF_RT_ANY, &t, data, &n) == 0 && n == 1 && data[0] == 'q');
+    /* a bad root key */
+    CHECK(pOpen2W((HKEY)(ULONG_PTR)0xdead, L"x", L"V", STGM_READWRITE) == NULL);
+    RegDeleteTreeW(HKEY_CURRENT_USER, key); RegDeleteKeyW(HKEY_CURRENT_USER, key);
+}
+
 static void test_streams_and_com(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
@@ -1227,19 +1300,19 @@ static void test_streams_and_com(void)
     IStream_Release(st);
     DeleteFileA("shl_fs.bin");
 
-    /* STGM_DELETEONRELEASE: the file goes at the final Release (bug: it was ignored), only Ex takes it */
+    /* STGM_DELETEONRELEASE: SHCreateStreamOnFile rejects it; SHCreateStreamOnFileEx accepts it and keeps
+     * it in grfMode but the file stays after the final Release (Windows, Wine's istream.c; bug: it
+     * was deleted, so the next "create, release, DeleteFile" failed with ERROR_FILE_NOT_FOUND) */
     st = (IStream *)1;
     CHECK(SHCreateStreamOnFileW(L"shl_del.bin", STGM_CREATE | STGM_READWRITE | STGM_DELETEONRELEASE, &st) == E_INVALIDARG && st == NULL);
     CHECK(GetFileAttributesA("shl_del.bin") == INVALID_FILE_ATTRIBUTES);
     CHECK(SHCreateStreamOnFileEx(L"shl_del.bin", STGM_CREATE | STGM_READWRITE | STGM_DELETEONRELEASE, 0, FALSE, NULL, &st) == S_OK && st);
     CHECK(pWrite(st, "data", 4) == S_OK && GetFileAttributesA("shl_del.bin") != INVALID_FILE_ATTRIBUTES);
-    IStream_AddRef(st);
-    CHECK(IStream_Release(st) == 1 && GetFileAttributesA("shl_del.bin") != INVALID_FILE_ATTRIBUTES);   /* not the last reference */
     CHECK(IStream_Stat(st, &ss, STATFLAG_NONAME) == S_OK && (ss.grfMode & STGM_DELETEONRELEASE) && ss.cbSize.QuadPart == 4);
-    CHECK(IStream_Release(st) == 0 && GetFileAttributesA("shl_del.bin") == INVALID_FILE_ATTRIBUTES);
-    /* without the flag the file stays */
-    CHECK(SHCreateStreamOnFileEx(L"shl_del.bin", STGM_CREATE | STGM_READWRITE, 0, FALSE, NULL, &st) == S_OK);
     CHECK(IStream_Release(st) == 0 && GetFileAttributesA("shl_del.bin") != INVALID_FILE_ATTRIBUTES && DeleteFileA("shl_del.bin"));
+    /* SHCreateStreamOnFileA(NULL): the path is not found (NT; bug: E_INVALIDARG, the Windows 98 result) */
+    st = (IStream *)1;
+    CHECK(SHCreateStreamOnFileA(NULL, STGM_READ, &st) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) && st == NULL);
 
     /* LockRegion / UnlockRegion: byte-range locks on the file through LockFileEx (bug: the lock type was
      * ignored); LOCK_WRITE is shared, LOCK_EXCLUSIVE / LOCK_ONLYONCE exclusive; conflicts are STG_E_LOCKVIOLATION */
@@ -1923,6 +1996,7 @@ int main(void)
     test_reg_helpers();
     test_url_family();
     test_url_canon();
+    test_reg_streams();
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();

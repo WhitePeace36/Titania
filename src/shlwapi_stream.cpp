@@ -171,8 +171,7 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
     }
     DWORD disp = mode & STGM_CREATE_ ? 2 /* CREATE_ALWAYS */ : create ? 1 /* CREATE_NEW */ : 3 /* OPEN_EXISTING */;
     DWORD fl = attrs ? attrs : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
-    /* STGM_DELETEONRELEASE: the file goes away with the stream's handle, at the final Release */
-    if (mode & STGM_DELETEONRELEASE_) fl |= 0x04000000 /* FILE_FLAG_DELETE_ON_CLOSE */;
+    /* STGM_DELETEONRELEASE is accepted and reported by Stat, but the file stays (Windows) */
     HANDLE h = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
         file, access, share, nullptr, disp, fl, nullptr);
     if (h == INVALID_HANDLE_VALUE) return hr_last();
@@ -197,7 +196,7 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileA(const char *file, DWORD mode, ISt
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!file) return E_INVALIDARG;
+    if (!file) return (HRESULT)0x80070003;   /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
     wstr w = to_w(file);
     return tt_SHCreateStreamOnFileW(w.c_str(), mode, out);
 }
