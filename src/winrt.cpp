@@ -163,29 +163,88 @@ std::u16string system_text(HRESULT hr)
     while (n && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
     return std::u16string((const char16_t *)buf, n);
 }
-struct RestrictedError final : IRestrictedErrorInfo_ {
+TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+struct IErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetGUID(GUID *g) = 0;
+    virtual HRESULT WINAPI GetSource(BSTR_ *s) = 0;
+    virtual HRESULT WINAPI GetDescription(BSTR_ *d) = 0;
+    virtual HRESULT WINAPI GetHelpFile(BSTR_ *f) = 0;
+    virtual HRESULT WINAPI GetHelpContext(DWORD *c) = 0;
+};
+/* The thread's error slot (SetErrorInfo) is read as IErrorInfo by every classic consumer (_com_error, ATL,
+ * interop): the originated error is an IErrorInfo first, IRestrictedErrorInfo is a tear-off, QueryInterface
+ * goes both ways (bug: it was only an IRestrictedErrorInfo, so GetErrorInfo()->GetDescription() called
+ * through the wrong vtable and crashed). The same object wraps an IRestrictedErrorInfo the program hands to
+ * SetRestrictedErrorInfo when that one is no IErrorInfo itself. */
+struct RestrictedError;
+struct RestrictedTearOff final : IRestrictedErrorInfo_ {
+    RestrictedError *outer;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid) override;
+    HRESULT WINAPI GetReference(BSTR_ *ref) override;
+};
+struct RestrictedError final : IErrorInfo_ {
     LONG refs = 1;
-    HRESULT hr;
+    HRESULT hr = 0;
     std::u16string desc, restricted;
+    tt::IUnknown *language = nullptr;         /* RoOriginateLanguageException's exception object */
+    IRestrictedErrorInfo_ *app = nullptr;     /* SetRestrictedErrorInfo: the program's object */
+    RestrictedTearOff tear;
+    RestrictedError() { tear.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IRestrictedErrorInfo_ || iid == IID_IAgileObject) { AddRef(); *out = this; return S_OK; }
+        if (iid == IID_IUnknown || iid == IID_IErrorInfo_ || iid == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
+        if (iid == IID_IRestrictedErrorInfo_) {
+            if (app) { app->AddRef(); *out = app; return S_OK; }
+            AddRef(); *out = &tear; return S_OK;
+        }
         *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid) override
+    ULONG WINAPI Release() override
     {
-        if (!d || !e || !r || !sid) return E_POINTER;
-        *d = bstr(desc); *e = hr; *r = bstr(restricted); *sid = nullptr;
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) { if (language) language->Release(); if (app) app->Release(); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetGUID(GUID *g) override { if (!g) return E_INVALIDARG; memset(g, 0, sizeof *g); return S_OK; }
+    HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s) return E_INVALIDARG; *s = nullptr; return S_OK; }
+    HRESULT WINAPI GetDescription(BSTR_ *d) override
+    {
+        if (!d) return E_INVALIDARG;
+        if (app) {   /* the program's restricted error: its own description */
+            BSTR_ x = nullptr, r = nullptr, sid = nullptr; HRESULT e = 0;
+            HRESULT h = app->GetErrorDetails(&x, &e, &r, &sid);
+            auto fr = api<void (WINAPI *)(BSTR_)>("oleaut32", "SysFreeString");
+            if (h != S_OK) { *d = nullptr; return h; }
+            if (r && *(const WCHAR *)r) { fr(x); *d = r; } else { fr(r); *d = x; }
+            fr(sid);
+            return S_OK;
+        }
+        *d = bstr(restricted.empty() ? desc : restricted);
         return S_OK;
     }
-    HRESULT WINAPI GetReference(BSTR_ *ref) override { if (!ref) return E_POINTER; *ref = nullptr; return S_OK; }
+    HRESULT WINAPI GetHelpFile(BSTR_ *f) override { if (!f) return E_INVALIDARG; *f = nullptr; return S_OK; }
+    HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c) return E_INVALIDARG; *c = 0; return S_OK; }
 };
+HRESULT WINAPI RestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
+ULONG WINAPI RestrictedTearOff::AddRef() { return outer->AddRef(); }
+ULONG WINAPI RestrictedTearOff::Release() { return outer->Release(); }
+HRESULT WINAPI RestrictedTearOff::GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid)
+{
+    if (!d || !e || !r || !sid) return E_POINTER;
+    *d = bstr(outer->desc); *e = outer->hr; *r = bstr(outer->restricted); *sid = nullptr;
+    return S_OK;
+}
+HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref) { if (!ref) return E_POINTER; *ref = nullptr; return S_OK; }
+
+void set_error_slot(tt::IUnknown *u) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, u); }
 /* the message is cut at 512 characters (Windows' limit) */
-BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len)
+BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *language = nullptr)
 {
     if (SUCCEEDED_(hr)) return FALSE;
     RestrictedError *e = new RestrictedError();
@@ -193,9 +252,11 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len)
     e->desc = system_text(hr);
     if (msg) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);
     else e->restricted = e->desc;
-    api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, e);
-    e->Release();
+    if (language) { language->AddRef(); e->language = language; }
+    /* logged before the reference is dropped (bug: it read the object after its Release) */
     if (tt_debug) { tt::U8 m((const WCHAR *)e->restricted.c_str()); tt_log("RoOriginateError(%#x): %s\n", (unsigned)hr, m.c_str()); }
+    set_error_slot(static_cast<IErrorInfo_ *>(e));
+    e->Release();
     return TRUE;
 }
 }
@@ -226,13 +287,25 @@ static WINAPI BOOL tt_RoTransformErrorW(HRESULT old_err, HRESULT new_err, uint32
     if (SUCCEEDED_(new_err)) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, nullptr); return TRUE; }
     return tt_RoOriginateErrorW(new_err, cch, msg);
 }
-/* the thread's error object, shared with SetErrorInfo/GetErrorInfo as in combase */
+/* the thread's error object, shared with SetErrorInfo/GetErrorInfo as in combase. An object that is no
+ * IErrorInfo goes into the slot wrapped (classic readers call IErrorInfo methods on whatever is there). */
 static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
 {
-    return api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, e);
+    if (!e) { set_error_slot(nullptr); return S_OK; }
+    void *ei = nullptr;
+    if (e->QueryInterface(IID_IErrorInfo_, &ei) == S_OK && ei) {
+        set_error_slot((tt::IUnknown *)ei);
+        ((tt::IUnknown *)ei)->Release();
+        return S_OK;
+    }
+    RestrictedError *w = new RestrictedError();
+    e->AddRef(); w->app = e;
+    set_error_slot(static_cast<IErrorInfo_ *>(w));
+    w->Release();
+    return S_OK;
 }
-/* ownership moves to the caller and the slot is cleared; S_FALSE with NULL when there is none or it is
- * a plain IErrorInfo */
+/* ownership moves to the caller and the slot is cleared; S_FALSE with NULL when there is none. A plain
+ * IErrorInfo (no IRestrictedErrorInfo) stays in the slot for GetErrorInfo (bug: it was taken and dropped). */
 static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
 {
     if (!out) return E_POINTER;
@@ -240,12 +313,18 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     tt::IUnknown *u = nullptr;
     if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
     HRESULT hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out);
+    if (hr != S_OK || !*out) { *out = nullptr; set_error_slot(u); u->Release(); return S_FALSE; }
     u->Release();
-    if (hr != S_OK) { *out = nullptr; return S_FALSE; }
     return S_OK;
 }
-/* error-reporting hook: nothing reports language exceptions; the caller goes on */
-static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, void *msg, void *err) { (void)hr; (void)msg; (void)err; return FALSE; }
+/* RoOriginateLanguageException: originates the error as RoOriginateError does and keeps the language
+ * exception object with it; TRUE when the error was originated (a failure HRESULT) */
+static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, HSTRING msg, tt::IUnknown *err)
+{
+    uint32_t len = 0;
+    const WCHAR *s = msg ? tt_hstring_buffer(msg, &len) : nullptr;
+    return originate(hr, s, len, err);
+}
 
 /* WindowsStringHasEmbeddedNull: a NUL before the end of the string */
 static WINAPI HRESULT tt_WindowsStringHasEmbeddedNull(HSTRING h, BOOL *out)

@@ -886,6 +886,15 @@ static ULONG WINAPI fs_addref(FakeShutdown *f) { return ++f->refs; }
 static ULONG WINAPI fs_release(FakeShutdown *f) { return --f->refs; }
 static void WINAPI fs_onuninit(FakeShutdown *f, UINT64 id) { f->got = id; f->calls++; }
 static void *fs_vtbl[] = { (void *)fs_qi, (void *)fs_addref, (void *)fs_release, (void *)fs_onuninit };
+/* a program's own IRestrictedErrorInfo that is no IErrorInfo */
+typedef struct { void **vtbl; LONG refs; } FakeRestricted;
+static const GUID IID_IRestrictedErrorInfoC_ = { 0x82BA7092, 0x4C88, 0x427D, { 0xA7, 0xBC, 0x16, 0xDD, 0x93, 0xFE, 0xB6, 0x7E } };
+static HRESULT WINAPI rei_qi(FakeRestricted *f, REFIID iid, void **out) { if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IRestrictedErrorInfoC_)) { *out = f; f->refs++; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI rei_addref(FakeRestricted *f) { return ++f->refs; }
+static ULONG WINAPI rei_release(FakeRestricted *f) { return --f->refs; }
+static HRESULT WINAPI rei_details(FakeRestricted *f, BSTR *d, HRESULT *e, BSTR *r, BSTR *sid) { (void)f; *d = SysAllocString(L"app desc"); *e = E_FAIL; *r = SysAllocString(L"app msg"); *sid = NULL; return S_OK; }
+static HRESULT WINAPI rei_ref(FakeRestricted *f, BSTR *r) { (void)f; *r = NULL; return S_OK; }
+static void *rei_vtbl[] = { (void *)rei_qi, (void *)rei_addref, (void *)rei_release, (void *)rei_details, (void *)rei_ref };
 static void test_winrt_runtime(void)
 {
     HMODULE cb = LoadLibraryA("combase.dll");
@@ -900,6 +909,7 @@ static void test_winrt_runtime(void)
     RT(BOOL, RoTransformError, HRESULT, HRESULT, HSTRX);
     RT(HRESULT, GetRestrictedErrorInfo, IRestrictedErrorInfoC **);
     RT(HRESULT, SetRestrictedErrorInfo, IRestrictedErrorInfoC *);
+    RT(BOOL, RoOriginateLanguageException, HRESULT, HSTRX, IUnknown *);
     RT(HRESULT, RoRegisterActivationFactories, HSTRX *, void **, UINT32, void **);
     RT(void, RoRevokeActivationFactories, void *);
     RT(HRESULT, RoGetActivationFactory, HSTRX, REFIID, void **);
@@ -933,23 +943,111 @@ static void test_winrt_runtime(void)
         CHECK_HR(re->lpVtbl->GetErrorDetails(re, &d, &e, &r, &sid), S_OK);
         CHECK(e == E_FAIL && r && !wcscmp(r, L"abc") && sid == NULL && d != NULL);
         SysFreeString(d); SysFreeString(r);
-        /* SetRestrictedErrorInfo shares the slot with GetErrorInfo */
+        /* SetRestrictedErrorInfo shares the slot with GetErrorInfo: the same object, read as IErrorInfo */
         CHECK_HR(pSetRestrictedErrorInfo(re), S_OK);
         IErrorInfo *ei = NULL;
         CHECK_HR(GetErrorInfo(0, &ei), S_OK);
-        CHECK((void *)ei == (void *)re);
-        if (ei) IErrorInfo_Release(ei);
+        if (ei) {
+            IRestrictedErrorInfoC *back = NULL;
+            CHECK_HR(IErrorInfo_QueryInterface(ei, &IID_IRestrictedErrorInfoC, (void **)&back), S_OK);
+            CHECK((void *)back == (void *)re);
+            if (back) back->lpVtbl->Release(back);
+            IErrorInfo_Release(ei);
+        }
         re->lpVtbl->Release(re);
     }
+    /* bug: the originated error was only an IRestrictedErrorInfo in the IErrorInfo slot: a classic reader
+     * (GetErrorInfo + GetDescription: _com_error, ATL) called through the wrong vtable and crashed */
+    CHECK(pRoOriginateError(E_ACCESSDENIED, b));
+    IErrorInfo *ei = NULL;
+    CHECK_HR(GetErrorInfo(0, &ei), S_OK);
+    if (ei) {
+        IErrorInfo *ei2 = NULL; IUnknown *u1 = NULL, *u2 = NULL;
+        CHECK_HR(IErrorInfo_QueryInterface(ei, &IID_IErrorInfo, (void **)&ei2), S_OK);
+        CHECK(ei2 == ei);
+        BSTR d = NULL, src = (BSTR)1, help = (BSTR)1; GUID g; DWORD ctx = 7;
+        memset(&g, 0xcc, sizeof g);
+        CHECK_HR(IErrorInfo_GetDescription(ei, &d), S_OK);
+        CHECK(d && !wcscmp(d, L"abc"));
+        CHECK_HR(IErrorInfo_GetGUID(ei, &g), S_OK);
+        CHECK(IsEqualGUID(&g, &GUID_NULL));
+        CHECK_HR(IErrorInfo_GetSource(ei, &src), S_OK);
+        CHECK(src == NULL);
+        CHECK_HR(IErrorInfo_GetHelpFile(ei, &help), S_OK);
+        CHECK(help == NULL);
+        CHECK_HR(IErrorInfo_GetHelpContext(ei, &ctx), S_OK);
+        CHECK(ctx == 0);
+        SysFreeString(d);
+        /* IRestrictedErrorInfo through QueryInterface, and back; one identity */
+        IRestrictedErrorInfoC *rr = NULL;
+        CHECK_HR(IErrorInfo_QueryInterface(ei, &IID_IRestrictedErrorInfoC, (void **)&rr), S_OK);
+        if (rr) {
+            IErrorInfo *back = NULL;
+            CHECK_HR(rr->lpVtbl->QueryInterface(rr, &IID_IErrorInfo, (void **)&back), S_OK);
+            CHECK(back == ei);
+            if (back) IErrorInfo_Release(back);
+            CHECK_HR(rr->lpVtbl->QueryInterface(rr, &IID_IUnknown, (void **)&u1), S_OK);
+            CHECK_HR(IErrorInfo_QueryInterface(ei, &IID_IUnknown, (void **)&u2), S_OK);
+            CHECK(u1 && u1 == u2);
+            if (u1) IUnknown_Release(u1);
+            if (u2) IUnknown_Release(u2);
+            BSTR dd = NULL, r = NULL, sid = NULL; HRESULT e = 0;
+            CHECK_HR(rr->lpVtbl->GetErrorDetails(rr, &dd, &e, &r, &sid), S_OK);
+            CHECK(e == E_ACCESSDENIED && r && !wcscmp(r, L"abc"));
+            SysFreeString(dd); SysFreeString(r);
+            rr->lpVtbl->Release(rr);
+        }
+        if (ei2) IErrorInfo_Release(ei2);
+        IErrorInfo_Release(ei);
+    }
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_FALSE);                     /* GetErrorInfo took it */
+    /* the program's own restricted error object (no IErrorInfo): classic readers get an IErrorInfo for it */
+    FakeRestricted app = { rei_vtbl, 1 };
+    CHECK_HR(pSetRestrictedErrorInfo((IRestrictedErrorInfoC *)&app), S_OK);
+    ei = NULL;
+    CHECK_HR(GetErrorInfo(0, &ei), S_OK);
+    if (ei) {
+        BSTR d = NULL;
+        CHECK_HR(IErrorInfo_GetDescription(ei, &d), S_OK);
+        CHECK(d && !wcscmp(d, L"app msg"));
+        SysFreeString(d);
+        SetErrorInfo(0, ei);                                             /* back into the slot */
+        IErrorInfo_Release(ei);
+    }
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_OK);
+    CHECK((void *)re == (void *)&app);
+    if (re) re->lpVtbl->Release(re);
+    CHECK(app.refs == 1);
+    CHECK_HR(pSetRestrictedErrorInfo(NULL), S_OK);
+    /* RoOriginateLanguageException: originated like RoOriginateError, the exception object kept with it
+     * (it returned FALSE and did nothing) */
+    LONG lr = fake_factory.refs;
+    CHECK(!pRoOriginateLanguageException(S_OK, b, (IUnknown *)&fake_factory));
+    CHECK(pRoOriginateLanguageException(E_FAIL, b, (IUnknown *)&fake_factory));
+    CHECK(fake_factory.refs == lr + 1);
+    CHECK_HR(pGetRestrictedErrorInfo(&re), S_OK);
+    if (re) {
+        BSTR d = NULL, r = NULL, sid = NULL; HRESULT e = 0;
+        CHECK_HR(re->lpVtbl->GetErrorDetails(re, &d, &e, &r, &sid), S_OK);
+        CHECK(e == E_FAIL && r && !wcscmp(r, L"abc"));
+        SysFreeString(d); SysFreeString(r);
+        re->lpVtbl->Release(re);
+    }
+    CHECK(fake_factory.refs == lr);
     CHECK_HR(pGetRestrictedErrorInfo(&re), S_FALSE);                                 /* taken */
     CHECK_HR(pGetRestrictedErrorInfo(NULL), E_POINTER);
-    /* a plain error object is no restricted one: S_FALSE, and it is gone */
+    /* a plain error object is no restricted one: S_FALSE, and it stays for GetErrorInfo (bug: it was taken
+     * and dropped, so the classic error was lost) */
     ILockBytes *plain = NULL;
     CreateILockBytesOnHGlobal(NULL, TRUE, &plain);
     SetErrorInfo(0, (IErrorInfo *)plain);
     re = (void *)1;
     CHECK_HR(pGetRestrictedErrorInfo(&re), S_FALSE);
     CHECK(re == NULL);
+    IErrorInfo *still = NULL;
+    CHECK_HR(GetErrorInfo(0, &still), S_OK);
+    CHECK((void *)still == (void *)plain);
+    if (still) IErrorInfo_Release(still);
     CHECK(ILockBytes_Release(plain) == 0);
     /* RoOriginateErrorW: cch limits the message */
     CHECK(pRoOriginateErrorW(E_INVALIDARG, 3, L"abcdef"));
