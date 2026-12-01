@@ -418,9 +418,9 @@ STEAM_ENV = BUILD=build BUILD32=build32 DEPS="$(DEPS)"
 steam-tool:
 	$(STEAM_ENV) sh packaging/steam/build.sh build
 steam-tool-install:
-	$(STEAM_ENV) sh packaging/steam/build.sh install $(STEAM_TOOLS_DIR)
+	$(STEAM_ENV) sh packaging/steam/build.sh install $(if $(STEAM_TOOLS_DIR),"$(STEAM_TOOLS_DIR)")
 steam-tool-uninstall:
-	$(STEAM_ENV) sh packaging/steam/build.sh uninstall $(STEAM_TOOLS_DIR)
+	$(STEAM_ENV) sh packaging/steam/build.sh uninstall $(if $(STEAM_TOOLS_DIR),"$(STEAM_TOOLS_DIR)")
 
 clean:
 	rm -rf $(BUILD)

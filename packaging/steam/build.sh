@@ -18,10 +18,11 @@
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
 # DEPS (deps), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
-# DISPLAY_NAME (Titania: what Steam's compatibility menu shows), STRIP (0 keeps the runtimes' debug info).
+# DISPLAY_NAME (Titania: what Steam's compatibility menu shows), STRIP (0 keeps the runtimes' debug info),
+# STEAM_TOOL_REPLACE (1: install removes the other Titania-* tool directories this script installed).
 set -eu
 
-top=$(cd "$(dirname "$0")/../.." && pwd)
+top=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 here=$top/packaging/steam
 BUILD=${BUILD:-build}
 BUILD32=${BUILD32:-build32}
@@ -38,7 +39,9 @@ case $VERSION in *[!A-Za-z0-9._+-]*|"") die "VERSION '$VERSION': only letters, d
 NAME=${NAME:-Titania-$VERSION}
 case $NAME in *[!A-Za-z0-9._+-]*|""|.*) die "NAME '$NAME': only letters, digits and . _ + -, not starting with ." ;; esac
 DISPLAY_NAME=${DISPLAY_NAME:-Titania}
-case $DISPLAY_NAME in *[\"\\]*) die "DISPLAY_NAME must not contain \" or \\" ;; esac
+nl='
+'
+case $DISPLAY_NAME in *[\"\\]*|*"$nl"*|*[[:cntrl:]]*|"") die "DISPLAY_NAME must not be empty or contain \", \\ or control characters" ;; esac
 
 abs() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$top" "$1" ;; esac; }
 cpf() { command cp -f -- "$1" "$2"; chmod "$3" "$2"; }
@@ -75,7 +78,11 @@ do_build() {
     fi
     cpf "$here/proton" "$tmp/proton" 755
     cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
-    sed -e "s|@NAME@|$NAME|" -e "s|@DISPLAY@|$DISPLAY_NAME|" "$here/compatibilitytool.vdf.in" >"$tmp/compatibilitytool.vdf"
+    # literal substitution (no sed: & | and the like in DISPLAY_NAME stay as they are)
+    TT_NAME=$NAME TT_DISPLAY=$DISPLAY_NAME awk '
+        function sub_lit(s, pat, val,   r, i) { r = ""; while ((i = index(s, pat)) > 0) { r = r substr(s, 1, i - 1) val; s = substr(s, i + length(pat)) } return r s }
+        { print sub_lit(sub_lit($0, "@NAME@", ENVIRON["TT_NAME"]), "@DISPLAY@", ENVIRON["TT_DISPLAY"]) }' \
+        "$here/compatibilitytool.vdf.in" >"$tmp/compatibilitytool.vdf"
     cpf "$top/LICENSE" "$tmp/LICENSE" 644
     printf '%s\n' "$VERSION" >"$tmp/version"
     # marks the directory as made by this script: install/uninstall replace or remove only such ones
@@ -102,10 +109,21 @@ do_install() {
     rm -rf "$dst"
     mv "$tmp" "$dst"
     echo "installed $dst (restart Steam, then pick \"$DISPLAY_NAME\" under a game's Properties > Compatibility)"
+    # older builds (Titania-<other version>) show under the same name in Steam: replace them on request
+    for old in "$td"/Titania-*; do
+        [ "$old" = "$dst" ] && continue
+        [ -d "$old" ] && [ ! -L "$old" ] && ours "$old" || continue
+        if [ "${STEAM_TOOL_REPLACE:-0}" = 1 ]; then
+            rm -rf "$old" && echo "removed the older $old (STEAM_TOOL_REPLACE=1)"
+        else
+            echo "steam-tool: an older Titania tool is installed too: $old (STEAM_TOOL_REPLACE=1 removes it)" >&2
+        fi
+    done
 }
 
 do_uninstall() {
     td=$(tools_dir "${1:-}")
+    case $td in /*) ;; *) die "$td: TOOLSDIR must be absolute" ;; esac
     dst=$td/$NAME
     [ -e "$dst" ] || die "$dst: not installed"
     ours "$dst" || die "$dst is not a Titania tool directory: not touching it"
