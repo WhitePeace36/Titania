@@ -1,6 +1,6 @@
 /*
  * winmm waveform audio on Titania's WASAPI (src/audio.cpp), as Windows layers it, and honest
- * "no device" answers for MIDI.
+ * "no device" answers for MIDI input (MIDI output: src/winmm_midi.cpp).
  *
  * Devices: waveOut device N is the N-th active render endpoint, waveIn device N the N-th active
  * capture endpoint (in IMMDeviceEnumerator order); WAVE_MAPPER is the default endpoint and follows
@@ -20,7 +20,7 @@
  * waveInReset all of them.
  *
  * Callbacks: function, window, thread, event. No lock is held while a callback runs, so callbacks
- * may call waveOut/waveIn functions. There is no MIDI synthesiser.
+ * may call waveOut/waveIn functions.
  */
 #include "titania.h"
 #include "com.h"
@@ -31,64 +31,7 @@
 #include <condition_variable>
 #include <vector>
 
-namespace tt_wmm {
-struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
-#pragma pack(push, 1)
-struct WFX_EXT { WORD tag, ch; DWORD rate, avg; WORD align, bits, cb, valid; DWORD mask; GUID sub; };   /* WAVEFORMATEXTENSIBLE */
-#pragma pack(pop)
-static_assert(sizeof(WFX_EXT) == 40);
-/* the slices of the WASAPI interfaces used here (vtable order as in the SDK). Outside the anonymous
- * namespace: Titania calls them on objects it did not define here (CLAUDE.md, "Known gotchas"). */
-struct IUnk { virtual HRESULT WINAPI QueryInterface(const GUID &, void **) = 0; virtual ULONG WINAPI AddRef() = 0; virtual ULONG WINAPI Release() = 0; };
-struct IPropertyStore_ : IUnk {
-    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
-    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
-};
-struct IMMDevice_ : IUnk {
-    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, void *params, void **out) = 0;
-    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_ **out) = 0;
-    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
-};
-struct IMMDeviceCollection_ : IUnk {
-    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
-    virtual HRESULT WINAPI Item(UINT i, IMMDevice_ **out) = 0;
-};
-struct IMMDeviceEnumerator_ : IUnk {
-    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_ **out) = 0;
-    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
-};
-struct IAudioClient_ : IUnk {
-    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX_ *fmt, const GUID *session) = 0;
-    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI GetStreamLatency(int64_t *lat) = 0;
-    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX_ *fmt, WAVEFORMATEX_ **closest) = 0;
-    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX_ **fmt) = 0;
-    virtual HRESULT WINAPI GetDevicePeriod(int64_t *def, int64_t *min) = 0;
-    virtual HRESULT WINAPI Start() = 0;
-    virtual HRESULT WINAPI Stop() = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
-    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
-};
-struct IAudioRenderClient_ : IUnk {
-    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
-};
-struct IAudioCaptureClient_ : IUnk {
-    virtual HRESULT WINAPI GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames) = 0;
-    virtual HRESULT WINAPI GetNextPacketSize(UINT32 *frames) = 0;
-};
-struct ISimpleAudioVolume_ : IUnk {
-    virtual HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetMasterVolume(float *v) = 0;
-    virtual HRESULT WINAPI SetMute(BOOL mute, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetMute(BOOL *mute) = 0;
-};
-
-} // namespace tt_wmm
+#include "winmm_int.h"
 using namespace tt_wmm;
 
 namespace {
@@ -485,6 +428,12 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
         { 32, "The specified format is not supported or cannot be translated. Use the Capabilities function to determine the supported formats." },
         { 33, "Cannot perform this operation while media data is still playing. Reset the device, or wait until the data is finished playing." },
         { 34, "The wave header was not prepared. Use the Prepare function to prepare the header, and then try again." },
+        { 64, "The MIDI header was not prepared. Use the Prepare function to prepare the header, and then try again." },
+        { 65, "Cannot perform this operation while media data is still playing. Reset the device, or wait until the data is finished playing." },
+        { 66, "A MIDI map was not found. There may be a problem with the driver, or the MIDIMAP.CFG file may be corrupt or missing." },
+        { 67, "The port is transmitting data to the device. Wait until the data has been transmitted, and then try again." },
+        { 68, "The current MIDI Mapper setup refers to a MIDI device that is not installed on the system." },
+        { 69, "The current MIDI setup is damaged. Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again." },
     };
     if (!buf || !n) return MMSYSERR_INVALPARAM;
     for (auto &t : texts) if (t.e == e) {
@@ -1050,29 +999,21 @@ static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR
 static WINAPI MMRESULT tt_waveInGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_waveInGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
-/* ================================================================== MIDI: no devices */
+/* ================================================================== MIDI input: no devices (output: src/winmm_midi.cpp) */
 
 static WINAPI UINT tt_midiInGetNumDevs(void) { return 0; }
-static WINAPI MMRESULT tt_midiGetDevCaps(UINT_PTR id, void *caps, UINT size) { (void)id; (void)size; return caps ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALPARAM; }
-static WINAPI MMRESULT tt_midiOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
+static WINAPI MMRESULT tt_midiInGetDevCaps(UINT_PTR id, void *caps, UINT size) { (void)id; (void)size; return caps ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALPARAM; }
+static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
     (void)id; (void)cb; (void)inst; (void)flags;
     if (!out) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     return MMSYSERR_BADDEVICEID;
 }
-static WINAPI MMRESULT tt_midiStreamOpen(HANDLE *out, UINT *id, DWORD n, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
-{
-    (void)id; (void)n; (void)cb; (void)inst; (void)flags;
-    if (!out) return MMSYSERR_INVALPARAM;
-    *out = nullptr;
-    return MMSYSERR_BADDEVICEID;
-}
-static WINAPI MMRESULT tt_midi_handle(HANDLE h) { (void)h; return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midi_msg(HANDLE h, DWORD m) { (void)h; (void)m; return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midi_hdr(HANDLE h, void *hdr, UINT n) { (void)h; (void)hdr; (void)n; return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midiOutGetVolume(HANDLE h, DWORD *v) { (void)h; return v ? MMSYSERR_INVALHANDLE : MMSYSERR_INVALPARAM; }
-static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v) { (void)h; (void)v; return MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_midiIn_handle(HANDLE h) { (void)h; return MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_midiIn_hdr(HANDLE h, void *hdr, UINT n) { (void)h; (void)hdr; (void)n; return MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id) { (void)h; (void)id; return MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)h; (void)m; (void)a; (void)b; return MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_midiGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_midiGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
@@ -1832,15 +1773,10 @@ TT_EXPORTS("winmm", winmm_wave,
     TT_X(mixerGetNumDevs), TT_X(mixerGetDevCapsW), TT_X(mixerGetDevCapsA), TT_X(mixerOpen), TT_X(mixerClose), TT_X(mixerGetID),
     TT_X(mixerGetLineInfoW), TT_X(mixerGetLineInfoA), TT_X(mixerGetLineControlsW), TT_X(mixerGetLineControlsA),
     TT_X(mixerGetControlDetailsW), TT_X(mixerGetControlDetailsA), TT_X(mixerSetControlDetails), TT_X(mixerMessage),
-    TT_X(midiInGetNumDevs), { "midiOutGetDevCapsW", (void *)tt_midiGetDevCaps }, { "midiOutGetDevCapsA", (void *)tt_midiGetDevCaps },
-    { "midiInGetDevCapsW", (void *)tt_midiGetDevCaps }, { "midiInGetDevCapsA", (void *)tt_midiGetDevCaps },
-    { "midiOutOpen", (void *)tt_midiOpen }, { "midiInOpen", (void *)tt_midiOpen }, TT_X(midiStreamOpen),
-    { "midiOutClose", (void *)tt_midi_handle }, { "midiInClose", (void *)tt_midi_handle }, { "midiOutReset", (void *)tt_midi_handle },
-    { "midiInReset", (void *)tt_midi_handle }, { "midiInStart", (void *)tt_midi_handle }, { "midiInStop", (void *)tt_midi_handle },
-    { "midiStreamClose", (void *)tt_midi_handle }, { "midiStreamPause", (void *)tt_midi_handle }, { "midiStreamRestart", (void *)tt_midi_handle },
-    { "midiStreamStop", (void *)tt_midi_handle }, { "midiOutShortMsg", (void *)tt_midi_msg },
-    { "midiOutLongMsg", (void *)tt_midi_hdr }, { "midiOutPrepareHeader", (void *)tt_midi_hdr }, { "midiOutUnprepareHeader", (void *)tt_midi_hdr },
-    { "midiInPrepareHeader", (void *)tt_midi_hdr }, { "midiInUnprepareHeader", (void *)tt_midi_hdr }, { "midiInAddBuffer", (void *)tt_midi_hdr },
-    { "midiStreamOut", (void *)tt_midi_hdr }, TT_X(midiOutGetVolume), TT_X(midiOutSetVolume),
+    TT_X(midiInGetNumDevs), { "midiInGetDevCapsW", (void *)tt_midiInGetDevCaps }, { "midiInGetDevCapsA", (void *)tt_midiInGetDevCaps },
+    TT_X(midiInOpen), { "midiInClose", (void *)tt_midiIn_handle }, { "midiInReset", (void *)tt_midiIn_handle },
+    { "midiInStart", (void *)tt_midiIn_handle }, { "midiInStop", (void *)tt_midiIn_handle },
+    { "midiInPrepareHeader", (void *)tt_midiIn_hdr }, { "midiInUnprepareHeader", (void *)tt_midiIn_hdr }, { "midiInAddBuffer", (void *)tt_midiIn_hdr },
+    TT_X(midiInGetID), TT_X(midiInMessage),
     { "midiOutGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiOutGetErrorTextA", (void *)tt_midiGetErrorTextA },
     { "midiInGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiInGetErrorTextA", (void *)tt_midiGetErrorTextA })

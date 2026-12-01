@@ -1,4 +1,4 @@
-/* winmm waveform audio on WASAPI and the no-device answers of MIDI (src/winmm_wave.cpp): an error
+/* winmm waveform audio on WASAPI and the no-device answers of MIDI input (src/winmm_wave.cpp): an error
  * case and a success case per function. waveOut runs on the null endpoint (TITANIA_AUDIO=null), which
  * consumes audio in real time, or on the server's default sink. waveIn: without a server there are
  * no capture devices; with TITANIA_TEST_DEVICES=1 (tests/audio_devices.sh --mic-only) it records the
@@ -1013,15 +1013,15 @@ int main(int argc, char **argv)
         RegDeleteTreeW(HKEY_CURRENT_USER, L"AppEvents\\Schemes\\Apps\\.Default\\TitaniaTest");
     }
 
-    /* ---- MIDI: no devices ---- */
+    /* ---- MIDI input: no devices (MIDI output: tests/midi.c) ---- */
     {
-        HMIDIOUT mo = (HMIDIOUT)1; MIDIOUTCAPSW mc;
-        CHECK(midiOutGetNumDevs() == 0 && midiInGetNumDevs() == 0);
-        CHECK(midiOutGetDevCapsW(0, NULL, sizeof mc) == MMSYSERR_INVALPARAM && midiOutGetDevCapsW(0, &mc, sizeof mc) == MMSYSERR_BADDEVICEID);
-        CHECK(midiOutOpen(NULL, 0, 0, 0, 0) == MMSYSERR_INVALPARAM);
-        CHECK(midiOutOpen(&mo, 0, 0, 0, 0) == MMSYSERR_BADDEVICEID && mo == NULL);
-        CHECK(midiOutShortMsg((HMIDIOUT)(ULONG_PTR)0xdead0, 0x90) == MMSYSERR_INVALHANDLE);
-        CHECK(midiOutGetErrorTextA(MMSYSERR_BADDEVICEID, (char *)&mc, 64) == MMSYSERR_NOERROR);
+        HMIDIIN mi = (HMIDIIN)1; MIDIINCAPSW mc;
+        CHECK(midiInGetNumDevs() == 0);
+        CHECK(midiInGetDevCapsW(0, NULL, sizeof mc) == MMSYSERR_INVALPARAM && midiInGetDevCapsW(0, &mc, sizeof mc) == MMSYSERR_BADDEVICEID);
+        CHECK(midiInOpen(NULL, 0, 0, 0, 0) == MMSYSERR_INVALPARAM);
+        CHECK(midiInOpen(&mi, 0, 0, 0, 0) == MMSYSERR_BADDEVICEID && mi == NULL);
+        CHECK(midiInStart((HMIDIIN)(ULONG_PTR)0xdead0) == MMSYSERR_INVALHANDLE);
+        CHECK(midiInGetErrorTextA(MMSYSERR_BADDEVICEID, (char *)&mc, 64) == MMSYSERR_NOERROR);
     }
 
     test_mmtimer();

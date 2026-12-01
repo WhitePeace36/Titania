@@ -790,6 +790,22 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
 - Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
   time, so games that insist on an audio device still run.
 - winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
+- **MIDI output** (`src/winmm_midi.cpp`, `src/midi_synth.cpp`): one device, "Microsoft GS Wavetable
+  Synth" (`MOD_SWSYNTH`), plus the MIDI mapper, as on Windows since Vista; no MIDI input devices.
+  Synthesis choice: a General MIDI SoundFont sounds best, but none ships with Titania and most
+  systems lack one, while games must never get silence or `MMSYSERR_NODRIVER`. So FluidSynth
+  (libfluidsynth loaded with dlopen, only once a SoundFont is found: `TITANIA_SOUNDFONT`, else the
+  distributions' default paths such as `/usr/share/soundfonts/default.sf2`) is used when available,
+  and otherwise a small builtin GM synthesiser: 64 two-operator FM voices with per-family patches
+  for the 128 programs, a synthesised drum kit, the common controllers/RPNs, GM/GS/XG resets and
+  master volume. `TITANIA_MIDI_SYNTH=builtin|fluidsynth` forces one. The synthesiser is shared by all
+  handles of a process; applications append events to a lock-free ring (producers serialise among
+  themselves) that the render thread drains each 5 ms period (IAudioClient3, three periods queued,
+  ~15 ms plus the server), so the render callback never locks or allocates; builtin synthesis
+  costs ~7 us per period on average (`TITANIA_MIDI_STATS=1` prints callback times,
+  `TITANIA_MIDI_DUMP=file.wav` records the output). `midiStream*` handles have a player thread
+  each (tempo, PPQN/SMPTE time division, `MEVT_F_CALLBACK`, pause/restart/stop, positions).
+  DirectMusic is not implemented.
 - **XAudio2** (`src/xaudio2.cpp`): builtin 2.9/2.8 and the COM-registered 2.4-2.7, with X3DAudio,
   for games without the redistributable (a native redistributable DLL still wins). One engine
   thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
