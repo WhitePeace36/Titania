@@ -632,6 +632,7 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 
 static struct sigaction prev_actions[32];
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
+extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -639,6 +640,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+    if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;

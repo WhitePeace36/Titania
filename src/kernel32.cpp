@@ -536,31 +536,108 @@ __asm__(".pushsection .text\n.globl tt_peek_word\n.type tt_peek_word,@function\n
         "tt_peek_fault:\n    movl (%eax), %eax\n    movl 8(%esp), %edx\n    movl %eax, (%edx)\n    movl $1, %eax\n    ret\n"
 #endif
         "tt_peek_fixup:\n    xorl %eax, %eax\n    ret\n.size tt_peek_word,.-tt_peek_word\n.popsection\n");
-static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
-static inline bool heap_owned(const void *p) { return ((const size_t *)p)[-1] == heap_magic(p); }
-void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
-/* A pointer that is neither our block nor plausibly a glibc chunk (16-byte aligned, sane size
- * field) is refused instead of handed to free(), which would abort the process. Windows'
- * RtlFreeHeap validates the block and fails the same way: Unity calls LocalFree(argv + 1) on the
- * CommandLineToArgvW result, and double frees of our blocks (magic already cleared) land here. */
-bool tt_heap_free_checked(void *p)
+/* the same read inline, for HeapFree's hot path: the load's address and where to resume go into the
+ * tt_peek_table section (PC-relative pairs) that the fault handlers search (tt_peek_resume) */
+static inline __attribute__((always_inline)) bool peek_inline(const size_t *a, size_t *out)
 {
-    if (!p) return true;
-    if (heap_owned(p)) { heap_hdr(p)[1] = 0; free(heap_hdr(p)); return true; }   /* clearing the magic catches double frees */
-    size_t sz = ((const size_t *)p)[-1] & ~(size_t)7;
-    if (((uintptr_t)p & 15) || sz < 32 || (uint64_t)sz > ((uint64_t)1 << 40)) {
-        static int warned;
-        if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
-        return false;
-    }
-    free(p);   /* a plain glibc block */
+    size_t v;
+    __asm__ goto("1: mov (%1), %0\n"
+                 ".pushsection tt_peek_table,\"a\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : : fault);
+    *out = v;
     return true;
+fault:
+    return false;
 }
-void tt_heap_free(void *p) { tt_heap_free_checked(p); }
+static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
+extern "C" const int32_t __start_tt_peek_table[], __stop_tt_peek_table[];
+/* a fault at one of the inline reads: where to resume, or 0 (async-signal-safe) */
+extern "C" uintptr_t tt_peek_resume(uintptr_t pc)
+{
+    for (const int32_t *e = __start_tt_peek_table; e < __stop_tt_peek_table; e += 2)
+        if ((uintptr_t)e + e[0] == pc) return (uintptr_t)(e + 1) + e[1];
+    return 0;
+}
+/* What a pointer handed to HeapFree & co. is. Windows' heap validates the block and fails the call
+ * (FALSE, ERROR_INVALID_PARAMETER) for a pointer that is none of its blocks, a block freed before, a
+ * pointer into the middle of one; an address with nothing mapped is ERROR_NOACCESS. All checks are
+ * O(1) reads that cannot fault (tt_peek_word); our own blocks cost one read and a compare.
+ * Besides our blocks, a block from glibc's malloc (Titania code that hands out malloc memory) is
+ * accepted when its chunk header is consistent: free() of anything else would abort the process
+ * (glibc's "free(): invalid pointer", "double free detected in tcache") or corrupt the heap. */
+enum heap_kind { HEAP_OURS, HEAP_GLIBC, HEAP_BAD, HEAP_NOACCESS };
+static inline bool heap_owned(const void *p) { size_t w; return tt_peek_word((const size_t *)p - 1, &w) && w == heap_magic(p); }
+/* glibc's tcache key (glibc >= 2.29 marks a block in a tcache with it, next to the free-list link):
+ * learnt once from a block freed here; 0 = unknown */
+static size_t glibc_tcache_key(void)
+{
+    static size_t key; static int state;   /* 0 unknown, 1 learning/learnt */
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return key;
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&state, &expect, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return expect == 2 ? key : 0;
+    void *q = malloc(24);
+    uintptr_t qa = (uintptr_t)q;
+    free(q);
+    __asm__ volatile("" : "+r"(qa));   /* an address only: reading the freed word is a plain load */
+    size_t w = 0;
+    if (qa && tt_peek_word((const size_t *)qa + 1, &w)) key = w;
+    __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    return key;
+}
+__attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
+{
+    const size_t SZ = sizeof(size_t);
+    size_t sz = w & ~(size_t)7, v;
+    if ((uintptr_t)p & 15) return HEAP_BAD;
+    if (w & 2) {   /* an mmapped chunk: page-aligned at both ends, as glibc's munmap_chunk checks */
+        size_t prev;
+        if (w & 4 || !tt_peek_word((const size_t *)p - 2, &prev)) return HEAP_BAD;
+        uintptr_t chunk = (uintptr_t)p - 2 * SZ;
+        if (((chunk - prev) & 4095) || ((prev + sz) & 4095) || sz < 4096) return HEAP_BAD;
+        return HEAP_GLIBC;
+    }
+    if (sz < 4 * SZ || (sz & 15) || (uint64_t)sz > ((uint64_t)1 << (SZ == 8 ? 40 : 30))) return HEAP_BAD;
+    /* the next chunk says this one is in use */
+    if (!tt_peek_word((const size_t *)((uintptr_t)p - 2 * SZ + sz) + 1, &v) || !(v & 1) || !(v & ~(size_t)7)) return HEAP_BAD;
+    /* freed into a tcache already: a double free glibc would abort on */
+    size_t key = glibc_tcache_key();
+    if (key && tt_peek_word((const size_t *)p + 1, &v) && v == key) return HEAP_BAD;
+    return HEAP_GLIBC;
+}
+static inline heap_kind heap_classify(const void *p)
+{
+    size_t w;
+    if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) return HEAP_NOACCESS;
+    if (__builtin_expect(w == heap_magic(p), 1)) return HEAP_OURS;
+    return glibc_chunk(p, w);
+}
+static DWORD heap_kind_error(heap_kind k) { return k == HEAP_NOACCESS ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER; }
+void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
+/* free a block: 0, or the error (ERROR_INVALID_PARAMETER, ERROR_NOACCESS) for a pointer that is no
+ * live block (Unity calls LocalFree(argv + 1) on the CommandLineToArgvW result; double frees) */
+__attribute__((noinline)) static DWORD heap_free_other(void *p, heap_kind k)
+{
+    if (k == HEAP_GLIBC) { free(p); return 0; }
+    static int warned;
+    if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
+    return heap_kind_error(k);
+}
+static inline DWORD heap_free_status(void *p)
+{
+    if (!p) return 0;
+    heap_kind k = heap_classify(p);
+    if (__builtin_expect(k == HEAP_OURS, 1)) { heap_hdr(p)[1] = 0; free(heap_hdr(p)); return 0; }   /* clearing the magic catches double frees */
+    return heap_free_other(p, k);
+}
+bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }
+void tt_heap_free(void *p) { heap_free_status(p); }
+/* the block's size; (size_t)-1 for a pointer that is no block */
 size_t tt_heap_size(const void *p)
 {
     if (!p) return 0;
-    return heap_owned(p) ? ((const size_t *)p)[-2] : malloc_usable_size((void *)p);
+    heap_kind k = heap_classify(p);
+    if (k == HEAP_OURS) return ((const size_t *)p)[-2];
+    return k == HEAP_GLIBC ? malloc_usable_size((void *)p) : (size_t)-1;
 }
 /* resize one of our blocks without moving it: shrinking always works, growing while glibc's
  * chunk has room (HEAP_REALLOC_IN_PLACE_ONLY; LocalReAlloc of a fixed or locked block) */
@@ -571,10 +648,14 @@ bool tt_heap_resize_in_place(void *p, size_t n)
     heap_hdr(p)[0] = n;
     return true;
 }
-void *tt_heap_realloc(void *p, size_t n, bool zero_new)
+/* NULL with *err set for a pointer that is no block (the block stays as it was) */
+static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
 {
+    *err = 0;
     if (!p) return heap_alloc(n, zero_new);
-    if (!heap_owned(p)) {                                           /* migrate a glibc block into the heap */
+    heap_kind k = heap_classify(p);
+    if (k == HEAP_BAD || k == HEAP_NOACCESS) { *err = heap_kind_error(k); return NULL; }
+    if (k == HEAP_GLIBC) {                                          /* migrate a glibc block into the heap */
         size_t old = malloc_usable_size(p);
         void *q = heap_alloc(n, zero_new);
         if (q) { memcpy(q, p, old < n ? old : n); free(p); }
@@ -588,29 +669,46 @@ void *tt_heap_realloc(void *p, size_t n, bool zero_new)
     if (zero_new && n > old) memset((uint8_t *)(q + 2) + old, 0, n - old);
     return q + 2;
 }
+void *tt_heap_realloc(void *p, size_t n, bool zero_new) { DWORD e; return heap_realloc_status(p, n, zero_new, &e); }
 
 static WINAPI HANDLE tt_GetProcessHeap(void) { return PROCESS_HEAP; }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { (void)f; (void)i; (void)m; static uintptr_t next = 0x20000; return (HANDLE)(next += 0x10000); }
 static WINAPI BOOL tt_HeapDestroy(HANDLE h) { (void)h; return TRUE; }
 extern bool tt_proton_heap_zero, tt_proton_force_laa;
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n) { (void)h; void *p = heap_alloc(n, (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero); if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return p; }
-static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (tt_heap_free_checked(p)) return TRUE; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return p ? tt_heap_size(p) : (SIZE_T)-1; }
+static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
+static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p)
+{
+    (void)h; (void)f;
+    if (!p) return (SIZE_T)-1;
+    heap_kind k = heap_classify(p);
+    if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return (SIZE_T)-1; }
+    return tt_heap_size(p);
+}
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
     (void)h;
     if (!p) return tt_HeapAlloc(h, flags, n);
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
-        size_t old = heap_owned(p) ? heap_hdr(p)[0] : 0;
+        heap_kind k = heap_classify(p);
+        if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return NULL; }
+        size_t old = k == HEAP_OURS ? heap_hdr(p)[0] : 0;
         if (tt_heap_resize_in_place(p, n)) { if ((flags & HEAP_ZERO_MEMORY) && n > old) memset((uint8_t *)p + old, 0, n - old); return p; }
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
-    void *q = tt_heap_realloc(p, n, flags & HEAP_ZERO_MEMORY);
-    if (!q) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD e;
+    void *q = heap_realloc_status(p, n, flags & HEAP_ZERO_MEMORY, &e);
+    if (!q) tt_set_last_error(e ? e : ERROR_NOT_ENOUGH_MEMORY);
     return q;
 }
 /* HeapValidate: the whole heap (NULL), or one block: FALSE for anything that is not one, unmapped addresses included */
-static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; size_t w; return !p || (((uintptr_t)p & (sizeof(void *) - 1)) == 0 && tt_peek_word((const size_t *)p - 1, &w) && w == heap_magic(p)); }
+static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
+{
+    (void)h; (void)f; size_t w;
+    if (!p) return TRUE;
+    if (!tt_peek_word((const size_t *)p - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    return ((uintptr_t)p & (sizeof(void *) - 1)) == 0 && w == heap_magic(p);
+}
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
 /* (a no-suspend region: malloc_trim works through every arena under its lock, inside libc all the while; a stop
  * requested meanwhile is taken when it returns, instead of the suspender asking again until it does) */

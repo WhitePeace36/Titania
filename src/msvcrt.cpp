@@ -661,7 +661,7 @@ static CDECL void *tt_realloc(void *p, size_t n) { if (!n && p) { tt_heap_free(p
 static CDECL void tt_free(void *p) { tt_heap_free(p); }
 static CDECL size_t tt__msize(void *p) { return tt_heap_size(p); }
 static CDECL void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
-static CDECL void *tt__expand(void *p, size_t n) { return n <= tt_heap_size(p) ? p : NULL; }
+static CDECL void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size(p); return s != (size_t)-1 && n <= s ? p : NULL; }
 /* aligned blocks keep the original pointer just below the returned block so _aligned_free
  * and _aligned_realloc work on any alignment */
 static CDECL void *tt__aligned_malloc(size_t n, size_t al)

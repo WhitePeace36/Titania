@@ -1906,6 +1906,57 @@ static void test_commit_figures(void)
     PdhCloseQuery(q);
 }
 
+/* HeapFree & co. on pointers that are no live block fail as on Windows (FALSE / NULL / (SIZE_T)-1,
+ * ERROR_INVALID_PARAMETER, ERROR_NOACCESS where nothing is mapped) instead of taking the process down */
+static void test_heap_invalid(void)
+{
+    HANDLE ph = GetProcessHeap();
+    static BYTE zero[256] __attribute__((aligned(64)));
+    void (*volatile freep)(void *) = free;   /* the compiler need not know these frees are wrong */
+    BYTE *inside = zero + 64;
+    SetLastError(0xdeadbeef); CHECK(HeapFree(ph, 0, NULL));
+    /* a pointer into memory that is no heap block */
+    SetLastError(0xdeadbeef); CHECK(!HeapFree(ph, 0, inside) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(HeapSize(ph, 0, inside) == (SIZE_T)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!HeapReAlloc(ph, 0, inside, 10) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!HeapReAlloc(ph, HEAP_REALLOC_IN_PLACE_ONLY, inside, 10) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* nothing mapped (bug: these faulted reading the block header) */
+    BYTE *gone = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(gone && VirtualFree(gone, 0, MEM_RELEASE));
+    SetLastError(0xdeadbeef); CHECK(!HeapFree(ph, 0, gone + 64) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef); CHECK(HeapSize(ph, 0, gone + 64) == (SIZE_T)-1 && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef); CHECK(!HeapReAlloc(ph, 0, gone + 64, 10) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef); CHECK(!HeapValidate(ph, 0, gone + 64) && GetLastError() == ERROR_NOACCESS);
+    typedef BOOLEAN (WINAPI *rfh_t)(HANDLE, ULONG, void *);
+    rfh_t rfh = (rfh_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlFreeHeap");
+    CHECK(rfh && !rfh(ph, 0, gone + 64) && !rfh(ph, 0, inside));
+    CoTaskMemFree(gone + 64); CoTaskMemFree(inside);   /* no result; must not crash */
+    freep(gone + 64); freep(inside);
+    CHECK(_msize(inside) == (size_t)-1);
+    /* the middle of a block, a misaligned pointer: the block stays usable */
+    BYTE *b = HeapAlloc(ph, 0, 64);
+    memset(b, 0x5a, 64);
+    SetLastError(0xdeadbeef); CHECK(!HeapFree(ph, 0, b + 16) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!HeapFree(ph, 0, b + 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!HeapReAlloc(ph, 0, b + 8, 128) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(HeapSize(ph, 0, b) == 64 && b[63] == 0x5a && HeapFree(ph, 0, b));
+    /* double frees: a small block, a large one (gone back to the system), CRT and COM memory */
+    SetLastError(0xdeadbeef); CHECK(!HeapFree(ph, 0, b) && GetLastError() == ERROR_INVALID_PARAMETER);
+    BYTE *big = HeapAlloc(ph, 0, 4 << 20);
+    CHECK(big && HeapFree(ph, 0, big));
+    SetLastError(0xdeadbeef); CHECK(!HeapFree(ph, 0, big) && (GetLastError() == ERROR_NOACCESS || GetLastError() == ERROR_INVALID_PARAMETER));
+    SetLastError(0xdeadbeef); CHECK(HeapSize(ph, 0, big) == (SIZE_T)-1);
+    void *m = malloc(40); free(m); freep(m);
+    m = CoTaskMemAlloc(40); CoTaskMemFree(m); CoTaskMemFree(m);
+    m = CoTaskMemAlloc(1 << 22); CoTaskMemFree(m); CoTaskMemFree(m);
+    HLOCAL l = LocalAlloc(LMEM_FIXED, 40);
+    CHECK(!LocalFree(l));
+    SetLastError(0xdeadbeef); CHECK(LocalFree(l) == l);
+    /* the heap still works */
+    b = HeapAlloc(ph, HEAP_ZERO_MEMORY, 64);
+    CHECK(b && !b[0] && HeapSize(ph, 0, b) == 64 && HeapFree(ph, 0, b));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
@@ -1914,6 +1965,7 @@ int main(int argc, char **argv)
     /* tests/run_tests.sh: TITANIA_TICK_MS=15.625 kernelext.exe tick-coarse */
     if (argc > 1 && !strcmp(argv[1], "tick-coarse")) { test_tick_count(TICK_COARSE); if (!fails) printf("KERNELEXT TICK COARSE OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_TICK_START_MS=4294962296 kernelext.exe tick-wrap; first, before 5 s have passed */
+    if (argc > 1 && !strcmp(argv[1], "heap")) { test_heap_invalid(); if (!fails) printf("KERNELEXT HEAP OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "commit")) { test_commit_figures(); if (!fails) printf("KERNELEXT COMMIT OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
     if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);
@@ -1947,6 +1999,7 @@ int main(int argc, char **argv)
         CHECK(!LocalReAlloc(b, ~(SIZE_T)0, LMEM_MOVEABLE) && HeapSize(ph, 0, b) == 8 && HeapFree(ph, 0, b));
     }
     test_global_local_memory();
+    test_heap_invalid();
 
     CHECK(MulDiv(5, 3, 2) == 8 && MulDiv(-5, 3, 2) == -8 && MulDiv(1, 1, 0) == -1 && MulDiv(100, 200, 50) == 400);
     CHECK(AreFileApisANSI());
