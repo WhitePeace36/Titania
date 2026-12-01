@@ -214,7 +214,12 @@ bool input_handle(HANDLE h)
 }
 void to_ansi(INPUT_RECORD_ *r)
 {
-    if (r->EventType == KEY_EVENT) { WCHAR c = r->Event.Key.uChar.UnicodeChar; r->Event.Key.uChar.UnicodeChar = 0; r->Event.Key.uChar.AsciiChar = c < 0x80 ? (char)c : '?'; }
+    /* the console input code page */
+    if (r->EventType == KEY_EVENT) {
+        WCHAR c = r->Event.Key.uChar.UnicodeChar; char b[4];
+        r->Event.Key.uChar.UnicodeChar = 0;
+        r->Event.Key.uChar.AsciiChar = c < 0x80 ? (char)c : tt_utf16_to_mb(tt_console_cp(false), &c, 1, b, 4) == 1 ? b[0] : '?';
+    }
 }
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
@@ -263,7 +268,7 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
     std::lock_guard<std::mutex> l(qlock);
     for (DWORD i = 0; i < n; i++) {
         INPUT_RECORD_ r = b[i];
-        if (ansi && r.EventType == KEY_EVENT) { unsigned char c = (unsigned char)r.Event.Key.uChar.AsciiChar; r.Event.Key.uChar.UnicodeChar = c; }
+        if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
         queue.push_back(r);
     }
     *done = n;

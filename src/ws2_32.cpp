@@ -2942,12 +2942,12 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     *result = nullptr;
     if (ov || timeout || cb || cancel) { set_wsa(WSAEINVAL); return WSAEINVAL; }
-    tt::U16 n(name), s(service);
+    tt::A16 n(name), s(service);
     ws_addrinfoexw *w = nullptr;
     int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints, &w);
     if (r) { set_wsa(r); return r; }
     for (ws_addrinfoexw *a = w; a; a = a->ai_next)   /* each node owns its name: rewrite it in place as UTF-8 */
-        if (a->ai_canonname) { tt::U8 u(a->ai_canonname); snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str()); }
+        if (a->ai_canonname) { tt::A8 u(a->ai_canonname); snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str()); }
     *result = w;
     return 0;
 }
@@ -2982,7 +2982,7 @@ static WINAPI int tt_WSAAddressToStringA(const void *sa, DWORD len, void *info, 
     WCHAR w[96]; DWORD wl = 96;
     if (tt_WSAAddressToStringW(sa, len, info, w, &wl)) { if (wsa_error == WSAEFAULT && outlen) *outlen = wl; return SOCKET_ERROR; }
     if (!out || !outlen || *outlen < wl) { if (outlen) *outlen = wl; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    tt_utf16_to_utf8(w, -1, out, (int)*outlen);
+    tt_utf16_to_acp(w, -1, out, (int)*outlen);
     *outlen = wl;
     return 0;
 }

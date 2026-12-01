@@ -790,49 +790,11 @@ static WINAPI BOOL tt_GetComputerNameExA(int type, char *buf, DWORD *n)
     WCHAR w[256]; DWORD wn = 256;
     if (!k32<BOOL (WINAPI *)(int, WCHAR *, DWORD *)>("GetComputerNameExW")(type, w, &wn)) return FALSE;
     char u[1024];
-    int l = tt_utf16_to_utf8(w, (int)wn, u, sizeof u);
+    int l = tt_utf16_to_acp(w, (int)wn, u, sizeof u);
     if (l < 0) l = 0;
     if (!buf || *n < (DWORD)l + 1) { *n = (DWORD)l + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     memcpy(buf, u, (size_t)l); buf[l] = 0;
     *n = (DWORD)l;
-    return TRUE;
-}
-struct CPINFOEXW_ { UINT MaxCharSize; BYTE DefaultChar[2], LeadByte[12]; WCHAR UnicodeDefaultChar; UINT CodePage; WCHAR CodePageName[260]; };
-struct CPINFOEXA_ { UINT MaxCharSize; BYTE DefaultChar[2], LeadByte[12]; WCHAR UnicodeDefaultChar; UINT CodePage; char CodePageName[260]; };
-static bool cp_info(UINT cp, UINT *real, UINT *maxc, const char **name)
-{
-    if (cp == 0 || cp == 3) cp = k32<UINT (WINAPI *)(void)>("GetACP")();       /* CP_ACP, CP_THREAD_ACP */
-    else if (cp == 1) cp = k32<UINT (WINAPI *)(void)>("GetOEMCP")();           /* CP_OEMCP */
-    else if (cp == 2) cp = 10000;                                               /* CP_MACCP */
-    switch (cp) {
-    case 65001: *name = "65001 (UTF-8)"; *maxc = 4; break;
-    case 65000: *name = "65000 (UTF-7)"; *maxc = 5; break;
-    case 1252: *name = "1252  (ANSI - Latin I)"; *maxc = 1; break;
-    case 437: *name = "437   (OEM - United States)"; *maxc = 1; break;
-    case 28591: *name = "28591 (ISO 8859-1 Latin I)"; *maxc = 1; break;
-    case 20127: *name = "20127 (US-ASCII)"; *maxc = 1; break;
-    case 10000: *name = "10000 (MAC - Roman)"; *maxc = 1; break;
-    default: return false;
-    }
-    *real = cp;
-    return true;
-}
-static WINAPI BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *ci)
-{
-    UINT real, maxc; const char *name;
-    if (!ci || flags || !cp_info(cp, &real, &maxc, &name)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memset(ci, 0, sizeof *ci);
-    ci->MaxCharSize = maxc; ci->DefaultChar[0] = '?'; ci->UnicodeDefaultChar = real >= 65000 ? 0xFFFD : '?'; ci->CodePage = real;
-    for (int i = 0; name[i]; i++) ci->CodePageName[i] = (WCHAR)name[i];
-    return TRUE;
-}
-static WINAPI BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *ci)
-{
-    UINT real, maxc; const char *name;
-    if (!ci || flags || !cp_info(cp, &real, &maxc, &name)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memset(ci, 0, sizeof *ci);
-    ci->MaxCharSize = maxc; ci->DefaultChar[0] = '?'; ci->UnicodeDefaultChar = real >= 65000 ? 0xFFFD : '?'; ci->CodePage = real;
-    strcpy(ci->CodePageName, name);
     return TRUE;
 }
 static bool process_handle(HANDLE h)
@@ -876,7 +838,7 @@ int narrow_result(const WCHAR *w, int wn, char *out, int n)
 static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, const NUMBERFMTA_ *f, char *out, int n)
 {
     if (!v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    tt::U16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr);
+    tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr);
     NUMBERFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder };
     WCHAR w[256];
     return narrow_result(w, tt_GetNumberFormatW(lcid, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
@@ -884,7 +846,7 @@ static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, co
 static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, const CURRENCYFMTA_ *f, char *out, int n)
 {
     if (!v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    tt::U16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr), sym(f ? f->lpCurrencySymbol : nullptr);
+    tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr), sym(f ? f->lpCurrencySymbol : nullptr);
     CURRENCYFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder, f->PositiveOrder, (WCHAR *)sym.c_str() };
     WCHAR w[256];
     return narrow_result(w, tt_GetCurrencyFormatW(lcid, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
@@ -906,6 +868,6 @@ TT_EXPORTS("ntdll", rtl,
 TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
 TT_EXPORTS("kernel32", rtl_k32,
     TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(LocalFileTimeToFileTime), TT_X(HeapWalk), TT_X(GetComputerNameExA),
-    TT_X(GetCPInfoExW), TT_X(GetCPInfoExA), TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx),
+    TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx),
     TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx), TT_X(GetNumberFormatA),
     TT_X(GetCurrencyFormatA))

@@ -104,7 +104,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
     WCHAR *w = nullptr; DWORD n = 0;
     if (!tt_WTSQuerySessionInformationW(srv, session, cls, &w, &n)) return FALSE;
     if (cls == 4 || cls == 8 || cls == 16) { *out = (char *)w; *bytes = n; return TRUE; }
-    tt::U8 s(w); free(w);
+    tt::A8 s(w); free(w);
     size_t l = strlen(s.c_str()) + 1;
     *out = (char *)malloc(l); memcpy(*out, s.c_str(), l); *bytes = (DWORD)l;
     return TRUE;

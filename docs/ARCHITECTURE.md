@@ -106,6 +106,17 @@ All exports are `__attribute__((ms_abi))`. Two details matter for performance:
 2. Vulkan thunks must preserve those registers because the driver is SysV, which costs a
    few ns per call. See §8 for the plan to remove the loader trampoline hop.
 
+**Code pages** (`src/codepage.cpp`, `gen/gen_codepages.py`). Text is UTF-8 inside Titania (host
+paths, the environment, internal helpers); "A" functions take and return it in the process's ANSI
+code page, which follows the system locale as on Windows (`TITANIA_LOCALE`, else `LC_ALL`/`LC_CTYPE`/
+`LANG`: `ja-JP` gives 932, `de-DE` 1252 with OEM 850, Unicode-only locales UTF-8; a manifest's
+`activeCodePage` UTF-8 and `TITANIA_ACP` override it). The A entry points convert at the boundary
+with `tt::AU`/`tt::UA` (strings handed on as UTF-8) and `tt::A16`/`tt::A8` (strings handed to a W
+function); all of them are free when the ANSI code page is UTF-8. The tables come from Microsoft's
+best-fit data at build time: decoding tables plus best-fit differences (about 270 KiB); the
+Unicode-to-code-page direction is built on first use per code page. Terminal I/O of console
+programs is converted from/to the console code pages.
+
 ## 3. Loader
 
 `src/loader.cpp` maps PE32+ images (preferred base, else relocated at 64 KiB granularity),

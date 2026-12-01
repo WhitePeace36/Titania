@@ -430,7 +430,7 @@ int sopen_a(const char *path, int oflags, int sh, int pmode, int *fd, int secure
     if (!fd) { fail_pmt(EINVAL_); return EINVAL_; }
     *fd = -1;
     if (!path) { fail_pmt(EINVAL_); return EINVAL_; }
-    WCHAR *w = tt_u2w(path, -1);
+    WCHAR *w = tt_acp2w(path, -1);   /* the ANSI code page */
     int r = tt_crt_wsopen(w, oflags, sh, pmode, fd, secure);
     free(w);
     return r;
@@ -1935,7 +1935,7 @@ FILEm *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
 FILEm *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
 {
     if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
-    WCHAR *p = tt_u2w(path, -1), *m = tt_u2w(mode, -1);
+    WCHAR *p = tt_acp2w(path, -1), *m = tt_u2w(mode, -1);
     FILEm *f = wfsopen(p, m, share, ucrt);
     free(p); free(m);
     return f;
@@ -2051,7 +2051,7 @@ static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
 static CDECL void *tt_freopen(const char *path, const char *mode, void *f)
 {
     if (!path || !mode || !f) { fail_pmt(EINVAL_); return nullptr; }
-    WCHAR *p = tt_u2w(path, -1), *m = tt_u2w(mode, -1);
+    WCHAR *p = tt_acp2w(path, -1), *m = tt_u2w(mode, -1);
     void *r = tt__wfreopen(p, m, f);
     free(p); free(m);
     return r;

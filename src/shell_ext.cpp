@@ -482,7 +482,7 @@ typedef struct {
 static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 {
     if (!a || a->cbSize != sizeof(SEIA)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::U16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
+    tt::A16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
     SEIW w = {};
     w.cbSize = sizeof w; w.fMask = a->fMask; w.hwnd = a->hwnd; w.nShow = a->nShow; w.lpIDList = a->lpIDList;
     w.lpVerb = a->lpVerb ? verb.c_str() : nullptr; w.lpFile = a->lpFile ? file.c_str() : nullptr;
@@ -494,7 +494,7 @@ static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 }
 static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR par, LPCSTR dir, int show)
 {
-    tt::U16 o(op), f(file), p(par), d(dir);
+    tt::A16 o(op), f(file), p(par), d(dir);
     return tt_ShellExecuteW(h, op ? o.c_str() : nullptr, file ? f.c_str() : nullptr, par ? p.c_str() : nullptr, dir ? d.c_str() : nullptr, show);
 }
 
@@ -514,7 +514,7 @@ static std::vector<std::u16string> drop_files(HANDLE drop, POINT *pt, BOOL *nc)
     for (SIZE_T o = off; o < size;) {
         std::u16string f;
         if (wide) { while (o + 1 < size && (p[o] || p[o + 1])) { f += (char16_t)(p[o] | p[o + 1] << 8); o += 2; } o += 2; }
-        else { std::string a; while (o < size && p[o]) a += (char)p[o++]; o++; tt::U16 w(a.c_str()); f = (const char16_t *)w.c_str(); }
+        else { std::string a; while (o < size && p[o]) a += (char)p[o++]; o++; tt::A16 w(a.c_str()); f = (const char16_t *)w.c_str(); }
         if (f.empty()) break;
         out.push_back(f);
     }
@@ -538,7 +538,7 @@ static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
     std::vector<std::u16string> f = drop_files(drop, nullptr, nullptr);
     if (i == 0xFFFFFFFF) return (UINT)f.size();
     if (i >= f.size()) return 0;
-    tt::U8 a((const WCHAR *)f[i].c_str());
+    tt::A8 a((const WCHAR *)f[i].c_str());
     UINT len = (UINT)strlen(a.c_str());
     if (!buf) return len;
     if (!n) return 0;

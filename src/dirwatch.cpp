@@ -363,7 +363,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
 static WINAPI HANDLE tt_FindFirstChangeNotificationA(const char *path, BOOL subtree, DWORD filter)
 {
     if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
-    tt::U16 w(path);
+    tt::A16 w(path);
     return tt_FindFirstChangeNotificationW(w.c_str(), subtree, filter);
 }
 static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)

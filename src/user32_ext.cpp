@@ -62,7 +62,7 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
     if (!buf || n <= 0) return 0;
     if (!s || !len) { buf[0] = 0; return 0; }
     std::u16string w((const char16_t *)s, (size_t)len);
-    int r = tt_utf16_to_utf8((const WCHAR *)w.c_str(), -1, buf, n);
+    int r = tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, buf, n);
     if (r <= 0) { buf[n - 1] = 0; return (int)strlen(buf); }
     return (int)strlen(buf);
 }
@@ -93,7 +93,7 @@ static WINAPI HANDLE tt_LoadAcceleratorsW(HINSTANCE inst, LPCWSTR name)
 static WINAPI HANDLE tt_LoadAcceleratorsA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadAcceleratorsW(inst, (LPCWSTR)name);
-    tt::U16 w(name); return tt_LoadAcceleratorsW(inst, w.c_str());
+    tt::A16 w(name); return tt_LoadAcceleratorsW(inst, w.c_str());
 }
 static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {
@@ -211,10 +211,6 @@ static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child) { (
 static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk) { (void)h; (void)id; (void)mods; (void)vk; tt_set_last_error(1409 /* ERROR_HOTKEY_ALREADY_REGISTERED */); return FALSE; }
 static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id) { (void)h; (void)id; tt_set_last_error(1419 /* ERROR_HOTKEY_NOT_REGISTERED */); return FALSE; }
 /* OEM code page conversions: ASCII passes through, the rest becomes '?' (CP437 tables are not built in) */
-static WINAPI BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { if (!s || !d) return FALSE; for (DWORD i = 0; i < n; i++) d[i] = (signed char)s[i] < 0 ? '?' : s[i]; return TRUE; }
-static WINAPI BOOL tt_OemToCharA(LPCSTR s, LPSTR d) { if (!s || !d) return FALSE; return tt_OemToCharBuffA(s, d, (DWORD)strlen(s) + 1); }
-static WINAPI BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { if (!s || !d) return FALSE; for (DWORD i = 0; i < n; i++) d[i] = s[i] < 0x80 ? (char)s[i] : '?'; return TRUE; }
-static WINAPI BOOL tt_CharToOemW(LPCWSTR s, LPSTR d) { if (!s || !d) return FALSE; return tt_CharToOemBuffW(s, d, (DWORD)tt_wcslen(s) + 1); }
 /* DDE: no other DDE applications exist */
 static WINAPI UINT tt_DdeInitializeW(DWORD *inst, void *cb, DWORD cmd, DWORD res) { (void)cb; (void)cmd; (void)res; if (!inst) return 0x4006; /* DMLERR_INVALIDPARAMETER */ *inst = 1; return 0; }
 static WINAPI BOOL tt_DdeUninitialize(DWORD inst) { (void)inst; return TRUE; }
@@ -263,6 +259,6 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
-    TT_X(OemToCharBuffA), TT_X(OemToCharA), TT_X(CharToOemBuffW), TT_X(CharToOemW),
+   
     TT_X(DdeInitializeW), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError), TT_X(DdeCreateStringHandleW),
     TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))

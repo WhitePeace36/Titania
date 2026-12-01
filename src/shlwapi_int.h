@@ -1,8 +1,9 @@
 /*
  * Internal helpers shared by the shlwapi sources (src/shlwapi_*.cpp): calls into other builtin
  * DLLs, character-type-generic string helpers for the A/W pairs, and ANSI <-> UTF-16 conversion.
- * The ANSI code page is UTF-8 (GetACP), so A functions work on bytes: every separator they look
- * for is ASCII and never part of a multi-byte sequence.
+ * A functions work on ANSI code page bytes: the separators they look for are ASCII, and nx() steps
+ * over a DBCS character whole (its trail byte may look like '\\' or a letter); with UTF-8 every
+ * multi-byte byte is >= 0x80, so stepping by bytes is safe.
  */
 #pragma once
 #include "titania.h"
@@ -20,8 +21,14 @@ template <class F> inline F api(const char *dll, const char *name) { return (F)t
 constexpr size_t MAXP = 260;
 
 template <class C> inline size_t slen(const C *s) { size_t n = 0; while (s[n]) n++; return n; }
-template <class C> inline C *schr(const C *s, int c) { for (; *s; s++) if (*s == (C)c) return (C *)s; return nullptr; }
-template <class C> inline C *srchr(const C *s, int c) { C *r = nullptr; for (; *s; s++) if (*s == (C)c) r = (C *)s; return r; }
+/* the next character */
+template <class C> inline C *nx(C *p) { return p + 1; }
+inline const char *nx(const char *p) { return p + (tt_acp_lead((unsigned char)*p) && p[1] ? 2 : 1); }
+inline char *nx(char *p) { return p + (tt_acp_lead((unsigned char)*p) && p[1] ? 2 : 1); }
+/* the last character of a non-empty string (where a DBCS character starts) */
+template <class C> inline C *lastc(C *s, size_t n) { if (sizeof(C) == 2 || !tt_acp_table) return s + n - 1; C *r = s; for (C *p = s; *p; p = nx(p)) r = p; return r; }
+template <class C> inline C *schr(const C *s, int c) { for (; *s; s = nx(s)) if (*s == (C)c) return (C *)s; return nullptr; }
+template <class C> inline C *srchr(const C *s, int c) { C *r = nullptr; for (; *s; s = nx(s)) if (*s == (C)c) r = (C *)s; return r; }
 
 /* case folding: ASCII for ANSI bytes, Unicode simple upper case for UTF-16 */
 inline WCHAR upc_slow(WCHAR c) { return SHL_API("ntdll", RtlUpcaseUnicodeChar, WCHAR, WCHAR)(c); }
@@ -45,8 +52,8 @@ template <class C> inline int snicmp(const C *a, const C *b, size_t n)
 
 typedef std::basic_string<WCHAR> wstr;
 /* ANSI (UTF-8) -> UTF-16 and back */
-inline wstr to_w(const char *s) { wstr r; if (!s) return r; int n = tt_utf8_to_utf16(s, -1, nullptr, 0); if (n > 0) { r.resize((size_t)n); tt_utf8_to_utf16(s, -1, &r[0], n); } while (!r.empty() && !r.back()) r.pop_back(); return r; }
-inline std::string to_a(const WCHAR *w, int len = -1) { std::string r; if (!w) return r; int n = tt_utf16_to_utf8(w, len, nullptr, 0); if (n > 0) { r.resize((size_t)n); tt_utf16_to_utf8(w, len, &r[0], n); } while (!r.empty() && !r.back()) r.pop_back(); return r; }
+inline wstr to_w(const char *s) { wstr r; if (!s) return r; int n = tt_acp_to_utf16(s, -1, nullptr, 0); if (n > 0) { r.resize((size_t)n); tt_acp_to_utf16(s, -1, &r[0], n); } while (!r.empty() && !r.back()) r.pop_back(); return r; }
+inline std::string to_a(const WCHAR *w, int len = -1) { std::string r; if (!w) return r; int n = tt_utf16_to_acp(w, len, nullptr, 0); if (n > 0) { r.resize((size_t)n); tt_utf16_to_acp(w, len, &r[0], n); } while (!r.empty() && !r.back()) r.pop_back(); return r; }
 /* copy a string into a caller buffer of cap units, truncated (always terminated when cap > 0) */
 template <class C> inline void put(C *dst, const C *src, size_t n, size_t cap)
 {

@@ -347,7 +347,7 @@ ws env_block_from(const void *env, bool unicode)
         while (*p) { size_t n = std::char_traits<char16_t>::length(p); b.append(p, n + 1); p += n + 1; }
     } else {
         const char *p = (const char *)env;
-        while (*p) { size_t n = strlen(p); b += Wu(p); b += u'\0'; p += n + 1; }
+        while (*p) { size_t n = strlen(p); WCHAR *w = tt_acp2w(p, (int)n); b += (const char16_t *)w; free(w); b += u'\0'; p += n + 1; }   /* an ANSI block: the ANSI code page */
     }
     if (b.empty()) b += u'\0';
     b += u'\0';
@@ -490,7 +490,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
 static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const char *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
-    WCHAR *a = app ? tt_u2w(app, -1) : NULL, *c = cmdline ? tt_u2w(cmdline, -1) : NULL, *d = dir ? tt_u2w(dir, -1) : NULL;
+    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *c = cmdline ? tt_acp2w(cmdline, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
     BOOL r = tt_CreateProcessW(a, c, pattr, tattr, inherit, flags, env, d, si, pi);   /* STARTUPINFOA: same layout for what is read; CREATE_UNICODE_ENVIRONMENT holds for the A variant too */
     free(a); free(c); free(d);
     return r;
@@ -822,7 +822,7 @@ static WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
     tt_set_last_error(0);
     return h;
 }
-static WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name) { tt::U16 n(name); return tt_CreateJobObjectW(sa, n); }
+static WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name) { tt::A16 n(name); return tt_CreateJobObjectW(sa, n); }
 static WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name)
 {
     (void)access;
@@ -836,7 +836,7 @@ static WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *
 static WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt::U16 n(name);
+    tt::A16 n(name);
     return tt_OpenJobObjectW(access, inherit, n);
 }
 static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph) { return job_bool(job_assign(jh, ph)); }

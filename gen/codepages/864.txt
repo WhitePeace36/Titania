@@ -1,0 +1,52 @@
+# code page 864: 864.txt from Microsoft's "Windows Supported Code Page Data Files"
+# compact form, see gen/gen_codepages.py
+CODEPAGE 864
+CPINFO 1 3f 3f
+MB 0 0 1 2 3 4 5 6 7 8 9 a b c d e f
+MB 10 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f
+MB 20 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f
+MB 30 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f
+MB 40 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f
+MB 50 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f
+MB 60 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f
+MB 70 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f
+MB 80 b0 b7 2219 221a 2592 2500 2502 253c 2524 252c 251c 2534 2510 250c 2514 2518
+MB 90 3b2 221e 3c6 b1 bd bc 2248 ab bb fef7 fef8 9b 9c fefb fefc 9f
+MB a0 a0 ad fe82 a3 a4 fe84 f8be f8bf fe8e fe8f fe95 fe99 60c fe9d fea1 fea5
+MB b0 660 661 662 663 664 665 666 667 668 669 fed1 61b feb1 feb5 feb9 61f
+MB c0 a2 fe80 fe81 fe83 fe85 feca fe8b fe8d fe91 fe93 fe97 fe9b fe9f fea3 fea7 fea9
+MB d0 feab fead feaf feb3 feb7 febb febf fec1 fec5 fecb fecf a6 ac f7 d7 fec9
+MB e0 640 fed3 fed7 fedb fedf fee3 fee7 feeb feed feef fef3 febd fecc fece fecd fee1
+MB f0 fe7d 651 fee5 fee9 feec fef0 fef2 fed0 fed5 fef5 fef6 fedd fed9 fef1 25a0 f8c0
+GLYPH 20 20 21 22 23 24
+GLYPH 26 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35
+GLYPH 36 36 37 38 39 3a 3b 3c 3d 3e 3f
+GLYPH 7f 2302
+WC a7 15
+WC b6 14
+WC 392 90
+WC 3a6 92
+WC 66a 25
+WC 203c 13
+WC 2190 1b 18 1a 19 1d 12
+WC 21a8 17
+WC 221f 1c
+WC 2302 7f
+WC 2550 5 6
+WC 2554 d
+WC 2557 c
+WC 255a e
+WC 255d f
+WC 2560 a
+WC 2563 8
+WC 2566 9
+WC 2569 b
+WC 256c 7
+WC 25ac 16
+WC 25b2 1e
+WC 25ba 10
+WC 25bc 1f
+WC 25c4 11
+WC 263a 1
+WC 263c 4
+WC 266a 2 3

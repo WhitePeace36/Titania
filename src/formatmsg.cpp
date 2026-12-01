@@ -80,7 +80,7 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
         size_t n = len >= 4 ? len - 4 : 0;
         out->clear();
         if (flags & 1) { const char16_t *w = (const char16_t *)t; for (size_t j = 0; j < n / 2 && w[j]; j++) out->push_back(w[j]); }
-        else { WCHAR *w = tt_u2w(std::string((const char *)t, strnlen((const char *)t, n)).c_str(), -1); for (WCHAR *p = w; *p; p++) out->push_back(*p); free(w); }
+        else { WCHAR *w = tt_acp2w(std::string((const char *)t, strnlen((const char *)t, n)).c_str(), -1); for (WCHAR *p = w; *p; p++) out->push_back(*p); free(w); }   /* an ANSI entry: the ANSI code page */
         *ascii_table = false;
         return 0;
     }
@@ -173,7 +173,7 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
         std::u16string s;
         if (!v) s = u"(null)";
         else if (wide) for (const char16_t *w = (const char16_t *)v; *w; w++) s.push_back(*w);
-        else { WCHAR *w = tt_u2w((const char *)v, -1); for (WCHAR *t = w; t && *t; t++) s.push_back(*t); free(w); }
+        else { WCHAR *w = tt_acp2w((const char *)v, -1); for (WCHAR *t = w; t && *t; t++) s.push_back(*t); free(w); }   /* the ANSI code page */
         put_str(o, s, left, width, have_p ? prec : -1);
         break;
     }
@@ -182,6 +182,7 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
         if (len == "l" || len == "w") wide = true;
         if (len == "h") wide = false;
         std::u16string s(1, wide ? (char16_t)(v & 0xFFFF) : (char16_t)(unsigned char)(v & 0xFF));
+        if (!wide && (v & 0xFF) >= 0x80) { char c = (char)v; WCHAR w; if (tt_acp_to_utf16(&c, 1, &w, 1) == 1) s[0] = (char16_t)w; }   /* the ANSI code page */
         put_str(o, s, left, width, -1);
         break;
     }
@@ -271,11 +272,11 @@ bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow
     return true;
 }
 
-std::u16string widen(const char *s, bool utf8)
+std::u16string widen(const char *s, bool utf8)   /* utf8: the ANSI code page (named before it was more than UTF-8) */
 {
     std::u16string r;
     if (!utf8) { for (; *s; s++) r.push_back((unsigned char)*s); return r; }
-    WCHAR *w = tt_u2w(s, -1);
+    WCHAR *w = tt_acp2w(s, -1);   /* a FormatMessageA source string: the ANSI code page */
     for (WCHAR *p = w; p && *p; p++) r.push_back(*p);
     free(w);
     return r;
@@ -316,7 +317,7 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
     if (!format(msg, flags, ap, narrow, &res, &err)) { tt_set_last_error(err); return 0; }
     std::string nres;
     size_t len = res.size();
-    if (narrow) { char *s = tt_w2u((const WCHAR *)res.c_str(), (int)res.size()); nres = s ? s : ""; free(s); len = nres.size(); }
+    if (narrow) { char *s = tt_w2acp((const WCHAR *)res.c_str(), (int)res.size()); nres = s ? s : ""; free(s); len = nres.size(); }
     if (!len) { tt_set_last_error(E_NO_WORK); return 0; }
     size_t unit = narrow ? 1 : 2;
     if (flags & F_ALLOCATE) {

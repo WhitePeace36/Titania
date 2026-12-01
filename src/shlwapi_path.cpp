@@ -28,7 +28,7 @@ template <class C> static C *find_file_name(const C *p)
 {
     if (!p) return nullptr;
     const C *last = p;
-    for (; *p; p++)
+    for (; *p; p = nx(p))
         if ((*p == '\\' || *p == '/' || *p == ':') && p[1] && p[1] != '\\' && p[1] != '/') last = p + 1;
     return (C *)last;
 }
@@ -36,7 +36,7 @@ template <class C> static C *find_extension(const C *p)
 {
     if (!p) return nullptr;
     const C *dot = nullptr;
-    for (; *p; p++) {
+    for (; *p; p = nx(p)) {
         if (*p == '\\' || *p == ' ') dot = nullptr;
         else if (*p == '.') dot = p;
     }
@@ -54,7 +54,7 @@ template <class C> static C *get_args(const C *p)
 {
     if (!p) return nullptr;
     bool quoted = false;
-    for (; *p; p++) {
+    for (; *p; p = nx(p)) {
         if (*p == ' ' && !quoted) return (C *)p + 1;
         if (*p == '"') quoted = !quoted;
     }
@@ -74,7 +74,7 @@ template <class C> static BOOL is_root(const C *p)
         if (!p[1]) return TRUE;                      /* "\" */
         if (p[1] != '\\') return FALSE;
         int seps = 0;                                /* "\\server" or "\\server\share", nothing below */
-        for (const C *s = p + 2; *s; s++) if (*s == '\\' && ++seps > 1) return FALSE;
+        for (const C *s = p + 2; *s; s = nx(s)) if (*s == '\\' && ++seps > 1) return FALSE;
         return TRUE;
     }
     return p[1] == ':' && p[2] == '\\' && !p[3];
@@ -93,7 +93,7 @@ template <class C> static BOOL is_unc_server_share(const C *p)
 {
     if (!is_unc(p)) return FALSE;
     int seps = 0;
-    for (const C *s = p + 2; *s; s++) if (*s == '\\' && ++seps > 1) return FALSE;
+    for (const C *s = p + 2; *s; s = nx(s)) if (*s == '\\' && ++seps > 1) return FALSE;
     return seps == 1;
 }
 /* PathRemoveFileSpec: cut at the last '\' (keeping the root's own '\'), or empty a bare name */
@@ -110,7 +110,7 @@ template <class C> static BOOL remove_file_spec(C *p)
             if (*s == '\\') spec++;
             else continue;
         }
-        s++;
+        s = nx(s);
     }
     if (!*spec) return FALSE;
     *spec = 0;
@@ -139,7 +139,7 @@ template <class C> static C *add_backslash(C *p)
     if (!p) return nullptr;
     size_t n = slen(p);
     if (n >= MAXP) return nullptr;
-    if (n && p[n - 1] != '\\') {
+    if (n && *lastc(p, n) != '\\') {
         if (n + 1 >= MAXP) return nullptr;
         p[n++] = '\\'; p[n] = 0;
     }
@@ -150,7 +150,7 @@ template <class C> static C *remove_backslash(C *p)
     if (!p) return nullptr;
     size_t n = slen(p);
     if (!n) return p;
-    C *last = p + n - 1;
+    C *last = lastc(p, n);
     if (*last == '\\' && !is_root(p)) *last = 0;
     return last;
 }
@@ -212,7 +212,7 @@ template <class C> static void remove_blanks(C *p)
 template <class C> static BOOL is_file_spec(const C *p)
 {
     if (!p) return FALSE;
-    for (; *p; p++) if (*p == '\\' || *p == ':') return FALSE;
+    for (; *p; p = nx(p)) if (*p == '\\' || *p == ':') return FALSE;
     return TRUE;
 }
 /* a name that does not fit 8.3: longer than 8.3, a space, or a second dot */
@@ -220,7 +220,7 @@ template <class C> static BOOL is_lfn_file_spec(const C *p)
 {
     if (!p) return FALSE;
     unsigned name = 0, ext = 0;
-    for (; *p; p++) {
+    for (; *p; p = nx(p)) {
         if (*p == ' ') return TRUE;
         if (*p == '.') { if (ext) return TRUE; ext = 1; }
         else if (ext) { if (++ext > 4) return TRUE; }
@@ -290,7 +290,7 @@ template <class C> static BOOL canonicalize(C *out, const C *in)
     size_t keep = 0;   /* components ".." may not remove (the UNC server) */
     if (*s || !root.empty()) {
         for (const C *b = s;;) {
-            const C *e = b; while (*e && *e != '\\') e++;
+            const C *e = b; while (*e && *e != '\\') e = nx(e);
             std::basic_string<C> seg(b, (size_t)(e - b));
             bool dot = seg.size() == 1 && seg[0] == '.', dotdot = seg.size() == 2 && seg[0] == '.' && seg[1] == '.';
             if (dotdot) {
@@ -352,8 +352,8 @@ template <class C> static BOOL append(C *p, const C *more)
 template <class C> static BOOL make_pretty(C *p)
 {
     if (!p) return FALSE;
-    for (C *c = p; *c; c++) if (lwc(*c) == *c && upc(*c) != *c) return FALSE;   /* has a lower-case letter */
-    if (*p) for (C *c = p + 1; *c; c++) *c = lwc(*c);
+    for (C *c = p; *c; c = nx(c)) if (lwc(*c) == *c && upc(*c) != *c) return FALSE;   /* has a lower-case letter */
+    if (*p) for (C *c = nx(p); *c; c = nx(c)) *c = lwc(*c);
     return TRUE;
 }
 /* PathRelativePathTo: "..\" per component of 'from' below the common prefix, then the rest of 'to' */

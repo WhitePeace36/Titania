@@ -99,7 +99,7 @@ static std::u16string from_param(const listbox *b, LPARAM lp)
 {
     if (!lp) return u"";
     if (!b->ansi) return std::u16string((const char16_t *)lp);
-    WCHAR *w = tt_u2w((const char *)lp, -1);
+    WCHAR *w = tt_acp2w((const char *)lp, -1);   /* an ANSI list box: the ANSI code page */
     std::u16string s((const char16_t *)w);
     free(w);
     return s;
@@ -107,7 +107,7 @@ static std::u16string from_param(const listbox *b, LPARAM lp)
 static int text_out(const listbox *b, const std::u16string &s, LPARAM lp)
 {
     if (b->ansi) {
-        char *u = tt_w2u((const WCHAR *)s.c_str(), -1);
+        char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
         size_t n = strlen(u);
         if (lp) memcpy((char *)lp, u, n + 1);
         free(u);
@@ -119,7 +119,7 @@ static int text_out(const listbox *b, const std::u16string &s, LPARAM lp)
 static int text_len(const listbox *b, const std::u16string &s)
 {
     if (!b->ansi) return (int)s.size();
-    char *u = tt_w2u((const WCHAR *)s.c_str(), -1);
+    char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
     int n = (int)strlen(u);
     free(u);
     return n;
@@ -603,7 +603,6 @@ static WINAPI LRESULT tt_DefMDIChildProcW(HWND h, UINT m, WPARAM wp, LPARAM lp) 
 static WINAPI LRESULT tt_DefMDIChildProcA(HWND h, UINT m, WPARAM wp, LPARAM lp) { U32(defproc_t, DefWindowProcA); return DefWindowProcA_ ? DefWindowProcA_(h, m, wp, lp) : 0; }
 static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg) { (void)h; (void)msg; return FALSE; }
 /* OEM conversion: ASCII is identical in CP437/850; other bytes are passed through */
-static WINAPI BOOL tt_CharToOemBuffA(const char *s, char *d, DWORD n) { if (!s || !d) return FALSE; memmove(d, s, n); return TRUE; }
 static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
 
 /* dialog base units of the system font (8x16 at 96 DPI, as Windows with Segoe UI/MS Shell Dlg) */
@@ -629,4 +628,4 @@ TT_EXPORTS("user32", controls,
     TT_X(GetDialogBaseUnits),
     TT_X(GetDlgCtrlID), TT_X(ReplyMessage), TT_X(ShowOwnedPopups), TT_X(GetUpdateRect),
     TT_X(DefFrameProcW), TT_X(DefFrameProcA), TT_X(DefMDIChildProcW), TT_X(DefMDIChildProcA), TT_X(TranslateMDISysAccel),
-    TT_X(CharToOemBuffA), TT_X(ExitWindowsEx))
+    TT_X(ExitWindowsEx))

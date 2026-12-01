@@ -402,15 +402,15 @@ static WINAPI HCURSOR tt_LoadCursorW(HINSTANCE i, LPCWSTR n) { return (HCURSOR)t
 static WINAPI HICON tt_LoadIconA(HINSTANCE i, LPCSTR n)
 {
     if ((uintptr_t)n < 0x10000) return tt_LoadIconW(i, (LPCWSTR)n);
-    tt::U16 w(n); return tt_LoadIconW(i, w.c_str());
+    tt::A16 w(n); return tt_LoadIconW(i, w.c_str());
 }
 static WINAPI HCURSOR tt_LoadCursorA(HINSTANCE i, LPCSTR n)
 {
     if ((uintptr_t)n < 0x10000) return tt_LoadCursorW(i, (LPCWSTR)n);
-    tt::U16 w(n); return tt_LoadCursorW(i, w.c_str());
+    tt::A16 w(n); return tt_LoadCursorW(i, w.c_str());
 }
 static WINAPI HCURSOR tt_LoadCursorFromFileW(LPCWSTR f) { return (HCURSOR)tt_cursoricon_load(nullptr, f, 2, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE); }
-static WINAPI HCURSOR tt_LoadCursorFromFileA(LPCSTR f) { if (!f) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; } tt::U16 w(f); return tt_LoadCursorFromFileW(w.c_str()); }
+static WINAPI HCURSOR tt_LoadCursorFromFileA(LPCSTR f) { if (!f) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; } tt::A16 w(f); return tt_LoadCursorFromFileW(w.c_str()); }
 
 /* ---- from bitmaps ---- */
 namespace {

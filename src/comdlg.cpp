@@ -19,6 +19,9 @@ typedef std::basic_string<WCHAR> wstr;
 
 static wstr to_w(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
 static std::string to_u(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
+/* the A functions' strings: the ANSI code page */
+static wstr to_wa(const std::string &s) { WCHAR *w = tt_acp2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
+static std::string to_a(const WCHAR *w) { if (!w) return ""; char *s = tt_w2acp(w, -1); std::string r = s ? s : ""; free(s); return r; }
 static std::string unix_of(const wstr &win) { std::string u = to_u(win.c_str()); char *p = tt_win_to_unix(u.c_str()); std::string r = p ? p : ""; free(p); return r; }
 static wstr win_of(const std::string &unix_path) { char *p = tt_unix_to_win(unix_path.c_str()); wstr r = to_w(p ? p : ""); free(p); return r; }
 static size_t last_sep(const wstr &p) { size_t i = p.find_last_of((const WCHAR *)u"\\/"); return i; }
@@ -95,7 +98,7 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
     if (!exists(f)) return nullptr;
     return pidl_for(f);
 }
-static WINAPI void *tt_ILCreateFromPathA(const char *path) { if (!path) return nullptr; wstr w = to_w(path); return tt_ILCreateFromPathW(w.c_str()); }
+static WINAPI void *tt_ILCreateFromPathA(const char *path) { if (!path) return nullptr; wstr w = to_wa(path); return tt_ILCreateFromPathW(w.c_str()); }
 static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
 {
     (void)flags;
@@ -428,7 +431,7 @@ enum : DWORD { OFN_NOCHANGEDIR = 0x8, OFN_ALLOWMULTISELECT = 0x200, OFN_ENABLEHO
 enum : DWORD { CDERR_DIALOGFAILURE = 0xFFFF, CDERR_STRUCTSIZE = 1, CDERR_INITIALIZATION = 2, FNERR_BUFFERTOOSMALL = 0x3003, FNERR_INVALIDFILENAME = 0x3002 };
 __thread DWORD dlg_error;
 
-wstr str_in(const void *p, bool wide) { if (!p) return wstr(); if (wide) return wstr((const WCHAR *)p); return to_w((const char *)p); }
+wstr str_in(const void *p, bool wide) { if (!p) return wstr(); if (wide) return wstr((const WCHAR *)p); return to_wa((const char *)p); }
 /* "Name\0spec\0Name\0spec\0\0" */
 std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
 {
@@ -439,7 +442,7 @@ std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
         while (*s) { wstr n = s; s += n.size() + 1; if (!*s) break; wstr sp = s; s += sp.size() + 1; out.push_back({ n, sp }); }
     } else {
         const char *s = (const char *)p;
-        while (*s) { std::string n = s; s += n.size() + 1; if (!*s) break; std::string sp = s; s += sp.size() + 1; out.push_back({ to_w(n), to_w(sp) }); }
+        while (*s) { std::string n = s; s += n.size() + 1; if (!*s) break; std::string sp = s; s += sp.size() + 1; out.push_back({ to_wa(n), to_wa(sp) }); }
     }
     return out;
 }
@@ -452,7 +455,7 @@ bool str_out(void *buf, DWORD n, const wstr &s, bool wide, size_t *written)
         if (written) *written = s.size();
         return true;
     }
-    std::string a = to_u(s.c_str());
+    std::string a = to_a(s.c_str());
     if (a.size() + 1 > n) return false;
     memcpy(buf, a.c_str(), a.size() + 1);
     if (written) *written = a.size();
@@ -510,7 +513,7 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         for (auto &f : files) { out += name_part(f); out.push_back(0); }
     } else out = files[0];
     size_t need = wide ? out.size() + 1 : 0;
-    if (!wide) { for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; need += to_u(part.c_str()).size() + 1; s += part.size() + 1; } need += files.size() > 1 ? 0 : 0; }
+    if (!wide) { for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; need += to_a(part.c_str()).size() + 1; s += part.size() + 1; } need += files.size() > 1 ? 0 : 0; }
     if (need > o->nMaxFile) {
         dlg_error = FNERR_BUFFERTOOSMALL;
         if (o->nMaxFile >= 2 / (wide ? 2 : 1)) *(WORD *)o->lpstrFile = (WORD)need;   /* the size needed, in the first two bytes */
@@ -519,16 +522,16 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     if (wide) { memcpy(o->lpstrFile, out.c_str(), out.size() * 2); ((WCHAR *)o->lpstrFile)[out.size()] = 0; if (files.size() > 1) ((WCHAR *)o->lpstrFile)[out.size() - 0] = 0; }
     else {
         char *dst = (char *)o->lpstrFile;
-        for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; std::string a = to_u(part.c_str()); memcpy(dst, a.c_str(), a.size() + 1); dst += a.size() + 1; s += part.size() + 1; }
+        for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; std::string a = to_a(part.c_str()); memcpy(dst, a.c_str(), a.size() + 1); dst += a.size() + 1; s += part.size() + 1; }
         *dst = 0;
     }
     wstr first_name = name_part(files[0]);
-    if (files.size() > 1) { o->nFileOffset = (WORD)(wide ? d0.size() + 1 : to_u(d0.c_str()).size() + 1); o->nFileExtension = 0; }
+    if (files.size() > 1) { o->nFileOffset = (WORD)(wide ? d0.size() + 1 : to_a(d0.c_str()).size() + 1); o->nFileExtension = 0; }
     else {
         size_t off = last_sep(files[0]) + 1;
-        o->nFileOffset = (WORD)(wide ? off : to_u(files[0].substr(0, off).c_str()).size());
+        o->nFileOffset = (WORD)(wide ? off : to_a(files[0].substr(0, off).c_str()).size());
         size_t dot = first_name.rfind(u'.');
-        o->nFileExtension = (WORD)(dot == wstr::npos ? 0 : (wide ? off + dot + 1 : to_u(files[0].substr(0, off + dot + 1).c_str()).size()));
+        o->nFileExtension = (WORD)(dot == wstr::npos ? 0 : (wide ? off + dot + 1 : to_a(files[0].substr(0, off + dot + 1).c_str()).size()));
     }
     if (o->lpstrFileTitle && o->nMaxFileTitle) str_out(o->lpstrFileTitle, o->nMaxFileTitle, first_name, wide, nullptr);
     if (!(o->Flags & OFN_NOCHANGEDIR)) ((BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
@@ -547,7 +550,7 @@ static short file_title(const wstr &file, void *buf, WORD n, bool wide)
     if (file.empty() || file.back() == '\\' || file.back() == '/' || file.back() == ':' || file.find_first_of((const WCHAR *)u"*?<>|\"") != wstr::npos) return -1;
     size_t i = file.find_last_of((const WCHAR *)u"\\/:");
     wstr name = i == wstr::npos ? file : file.substr(i + 1);
-    size_t need = wide ? name.size() + 1 : to_u(name.c_str()).size() + 1;
+    size_t need = wide ? name.size() + 1 : to_a(name.c_str()).size() + 1;
     if (!buf || need > n) return (short)need;
     str_out(buf, n, name, wide, nullptr);
     return 0;

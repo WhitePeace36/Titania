@@ -169,6 +169,8 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_XP_STATS` | `1`: log what those swapchains cost: time in `vkQueuePresentKHR`, time from there to the commit and to the screen |
 | `TITANIA_AUDIO` | `null` = never connect to a sound server (silent real-time endpoint) |
 | `TITANIA_TICK_MS` | period at which the clocks in `KUSER_SHARED_DATA` (`TickCount`, `InterruptTime`, `SystemTime`) tick, in ms: `1` (default, finer than Windows on purpose: smoother for games that read the page) to `15.625` (Windows' tick); `timeBeginPeriod` can only make it finer. `GetTickCount`, `GetTickCount64` and `timeGetTime` always read the clock itself (1 ms) |
+| `TITANIA_LOCALE` | the Windows locale (`ja-JP`, `de_DE.UTF-8`); default from `LC_ALL`/`LC_CTYPE`/`LANG` (formats: `LC_TIME`). It also picks the ANSI and OEM code page as Windows does (`ja-JP` 932/932, `de-DE` 1252/850, `ru-RU` 1251/866, `en-US` 1252/437; Unicode-only locales UTF-8); a program whose manifest sets `activeCodePage` to `UTF-8` gets 65001 |
+| `TITANIA_ACP` | override the ANSI code page: a code page number (`932`, `1252`, ...; the OEM one follows) or `utf8` |
 | `TITANIA_XINPUT` | `0` = disable gamepads |
 | `TITANIA_INPUT_DIR` | directory scanned for gamepads (default `/dev/input`; tests point it at FIFOs) |
 

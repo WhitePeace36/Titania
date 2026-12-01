@@ -1,0 +1,2 @@
+/* tests/codepage.c with <activeCodePage>UTF-8</activeCodePage> (Windows 10 1903+): ANSI and OEM code page 65001 */
+1 24 "codepage_utf8.manifest"

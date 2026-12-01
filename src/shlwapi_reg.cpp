@@ -98,9 +98,9 @@ LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *
     std::vector<BYTE> buf(n + 2, 0);
     if ((r = query_value(k, name, &t, buf.data(), &n))) return r;
     if (t == REG_SZ_ || t == REG_EXPAND_SZ_ || t == REG_MULTI_SZ_) {
-        int need = tt_utf16_to_utf8((const WCHAR *)buf.data(), (int)(n / 2), nullptr, 0);
+        int need = tt_utf16_to_acp((const WCHAR *)buf.data(), (int)(n / 2), nullptr, 0);
         std::vector<BYTE> nb((size_t)need + 1, 0);
-        tt_utf16_to_utf8((const WCHAR *)buf.data(), (int)(n / 2), (char *)nb.data(), need);
+        tt_utf16_to_acp((const WCHAR *)buf.data(), (int)(n / 2), (char *)nb.data(), need);
         buf.swap(nb); n = (DWORD)need;
     }
     DWORD out_n = n;
@@ -108,7 +108,7 @@ LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *
     if (!reg_query(k, name, &st, nullptr, &sn) && st == REG_EXPAND_SZ_) {
         std::vector<BYTE> raw(sn + 2, 0);
         reg_query(k, name, &st, raw.data(), &sn);
-        DWORD raw_a = (DWORD)tt_utf16_to_utf8((const WCHAR *)raw.data(), -1, nullptr, 0);
+        DWORD raw_a = (DWORD)tt_utf16_to_acp((const WCHAR *)raw.data(), -1, nullptr, 0);
         if (raw_a > out_n) out_n = raw_a;
         if (data && *len >= raw_a && *len < n) { *(char *)data = 0; *len = out_n; if (type) *type = t; return ERROR_MORE_DATA_; }
     }
@@ -308,9 +308,9 @@ static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, D
         *nlen = (DWORD)a.size();
     }
     if (type == REG_SZ_ || type == REG_EXPAND_SZ_ || type == REG_MULTI_SZ_) {
-        int need = tt_utf16_to_utf8((const WCHAR *)data.data(), (int)(dn / 2), nullptr, 0);
+        int need = tt_utf16_to_acp((const WCHAR *)data.data(), (int)(dn / 2), nullptr, 0);
         std::vector<BYTE> nb((size_t)need + 1, 0);
-        tt_utf16_to_utf8((const WCHAR *)data.data(), (int)(dn / 2), (char *)nb.data(), need);
+        tt_utf16_to_acp((const WCHAR *)data.data(), (int)(dn / 2), (char *)nb.data(), need);
         data.swap(nb); dn = (DWORD)need;
     }
     if (t) *t = type;

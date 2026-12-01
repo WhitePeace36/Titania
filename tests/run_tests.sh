@@ -224,6 +224,17 @@ run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, D
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
 run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs, metafiles)" "GDI OK" ../titania gdi.exe
+run "codepage (legacy code pages: SBCS/DBCS tables, best fit, GetCPInfo, lead bytes)" "CODEPAGE OK" env TITANIA_STRICT=1 ../titania codepage.exe
+run "codepage acp (ACP/OEMCP from the system locale, TITANIA_ACP, console code pages)" "CODEPAGE ACP OK" sh -c 'for l in ja-JP:932:932 de-DE:1252:850 ru_RU.UTF-8:1251:866 en-US:1252:437 hi-IN:65001:65001 zh-TW:950:950 sr_RS@latin:1250:852 C:1252:437; do
+    loc=${l%%:*}; rest=${l#*:}; a=${rest%%:*}; o=${rest#*:}
+    TITANIA_LOCALE=$loc TITANIA_STRICT=1 ../titania codepage.exe acp $a $o | grep -q "CODEPAGE ACP OK" || { echo "wrong for $loc"; exit 1; }; done
+    TITANIA_LOCALE=de-DE TITANIA_ACP=932 ../titania codepage.exe acp 932 932 | grep -q "CODEPAGE ACP OK" || { echo "TITANIA_ACP ignored"; exit 1; }
+    TITANIA_LOCALE=ja-JP TITANIA_ACP=utf8 ../titania codepage.exe acp 65001 65001 | grep -q "CODEPAGE ACP OK" || { echo "TITANIA_ACP=utf8 ignored"; exit 1; }
+    TITANIA_LOCALE=ja-JP TITANIA_ACP=4711 ../titania codepage.exe acp 932 932 2>/dev/null | grep -q "CODEPAGE ACP OK" || { echo "a bad TITANIA_ACP was not ignored"; exit 1; }
+    echo CODEPAGE ACP OK'
+run "codepage utf8 manifest (activeCodePage UTF-8 makes the ANSI and OEM code page 65001)" "CODEPAGE ACP OK" env TITANIA_LOCALE=ja-JP TITANIA_STRICT=1 ../titania codepage_utf8.exe acp 65001 65001
+run "codepage ansi 932 (A functions in Shift-JIS: files, CRT, ini, environment, registry, shlwapi paths, command line)" "CODEPAGE ANSI OK" env TITANIA_LOCALE=ja-JP TITANIA_STRICT=1 ../titania codepage.exe ansi 932 "$(printf '\343\201\202')"
+run "codepage ansi 1252 (the same in Windows-1252, user32 character functions)" "CODEPAGE ANSI OK" env TITANIA_LOCALE=de-DE TITANIA_STRICT=1 ../titania codepage.exe ansi 1252 "$(printf '\303\244')"
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe

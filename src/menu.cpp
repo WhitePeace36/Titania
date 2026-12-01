@@ -151,7 +151,7 @@ static WINAPI BOOL tt_AppendMenuW(HMENU h, UINT flags, UINT_PTR id, LPCWSTR text
 static WINAPI BOOL tt_AppendMenuA(HMENU h, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_AppendMenuW(h, flags, id, (LPCWSTR)text);
-    tt::U16 w(text); return tt_AppendMenuW(h, flags, id, w.c_str());
+    tt::A16 w(text); return tt_AppendMenuW(h, flags, id, w.c_str());
 }
 static WINAPI BOOL tt_InsertMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
 {
@@ -162,7 +162,7 @@ static WINAPI BOOL tt_InsertMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
 static WINAPI BOOL tt_InsertMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_InsertMenuW(h, pos, flags, id, (LPCWSTR)text);
-    tt::U16 w(text); return tt_InsertMenuW(h, pos, flags, id, w.c_str());
+    tt::A16 w(text); return tt_InsertMenuW(h, pos, flags, id, w.c_str());
 }
 static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
 {
@@ -277,13 +277,13 @@ static void set_info(item *i, const MII *mi, bool ansi)
     if (f & MIIM_TYPE_) {   /* the old combined form: type plus string or bitmap */
         i->type = mi->fType;
         if (!(mi->fType & (MF_BITMAP_ | MF_SEPARATOR_ | MF_OWNERDRAW_)) && mi->dwTypeData) {
-            if (ansi) { tt::U16 w((const char *)mi->dwTypeData); i->text = (const char16_t *)w.c_str(); } else i->text = (const char16_t *)mi->dwTypeData;
+            if (ansi) { tt::A16 w((const char *)mi->dwTypeData); i->text = (const char16_t *)w.c_str(); } else i->text = (const char16_t *)mi->dwTypeData;
             i->has_text = true;
         }
     }
     if (f & MIIM_FTYPE_) i->type = mi->fType;
     if (f & MIIM_STRING_) {
-        if (mi->dwTypeData) { if (ansi) { tt::U16 w((const char *)mi->dwTypeData); i->text = (const char16_t *)w.c_str(); } else i->text = (const char16_t *)mi->dwTypeData; i->has_text = true; }
+        if (mi->dwTypeData) { if (ansi) { tt::A16 w((const char *)mi->dwTypeData); i->text = (const char16_t *)w.c_str(); } else i->text = (const char16_t *)mi->dwTypeData; i->has_text = true; }
         else { i->text.clear(); i->has_text = false; }
     }
     if (f & MIIM_STATE_) i->state = mi->fState;
@@ -304,7 +304,7 @@ static BOOL get_info(const item *i, MII *mi, bool ansi)
     if (f & MIIM_DATA_) mi->dwItemData = i->data;
     if (f & MIIM_BITMAP_) mi->hbmpItem = i->bmp;
     if ((f & (MIIM_STRING_ | MIIM_TYPE_)) && !(i->type & (MF_BITMAP_ | MF_SEPARATOR_ | MF_OWNERDRAW_))) {
-        std::string a; if (ansi) { tt::U8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
+        std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
         UINT len = ansi ? (UINT)a.size() : (UINT)i->text.size();
         if (mi->dwTypeData && mi->cch) {
             UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
@@ -497,7 +497,7 @@ static WINAPI HMENU tt_LoadMenuW(HINSTANCE inst, LPCWSTR name)
 static WINAPI HMENU tt_LoadMenuA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadMenuW(inst, (LPCWSTR)name);
-    tt::U16 w(name); return tt_LoadMenuW(inst, w.c_str());
+    tt::A16 w(name); return tt_LoadMenuW(inst, w.c_str());
 }
 static WINAPI HMENU tt_LoadMenuIndirectW(const void *t) { return t ? menu_from_template(t, 1 << 20) : nullptr; }
 
@@ -1327,7 +1327,7 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
     menu *m = get_menu(h);
     item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
     if (!i) return 0;
-    tt::U8 s((const WCHAR *)i->text.c_str());
+    tt::A8 s((const WCHAR *)i->text.c_str());
     int len = (int)strlen(s.c_str());
     if (!buf || n <= 0) return len;
     if (len > n - 1) len = n - 1;
@@ -1337,7 +1337,7 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
 static WINAPI BOOL tt_ModifyMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_ModifyMenuW(h, pos, flags, id, (LPCWSTR)text);
-    tt::U16 w(text); return tt_ModifyMenuW(h, pos, flags, id, w.c_str());
+    tt::A16 w(text); return tt_ModifyMenuW(h, pos, flags, id, w.c_str());
 }
 
 TT_EXPORTS("user32", menu,

@@ -490,10 +490,10 @@ template <> WCHAR *out_str<WCHAR>::put(char *&p, const wstr &s)
 {
     WCHAR *d = (WCHAR *)p; memcpy(d, s.data(), s.size() * 2); d[s.size()] = 0; p += (s.size() + 1) * 2; return d;
 }
-template <> size_t out_str<char>::size(const wstr &s) { int n = tt_utf16_to_utf8(s.data(), (int)s.size(), NULL, 0); return (size_t)(n > 0 ? n : 0) + 1; }
+template <> size_t out_str<char>::size(const wstr &s) { int n = tt_utf16_to_acp(s.data(), (int)s.size(), NULL, 0); return (size_t)(n > 0 ? n : 0) + 1; }
 template <> char *out_str<char>::put(char *&p, const wstr &s)
 {
-    int n = s.empty() ? 0 : tt_utf16_to_utf8(s.data(), (int)s.size(), p, 1 << 30);
+    int n = s.empty() ? 0 : tt_utf16_to_acp(s.data(), (int)s.size(), p, 1 << 30);
     if (n < 0) n = 0;
     char *d = p; d[n] = 0; p += n + 1; return d;
 }
@@ -533,7 +533,7 @@ template <class C> CREDENTIAL_<C> *out_fill(const cred_rec &r, char *base)
 }
 
 /* A input -> the record (UTF-16 strings; ACP is UTF-8) */
-wstr from_a(const char *s) { wstr r; if (!s) return r; int n = tt_utf8_to_utf16(s, -1, NULL, 0); if (n > 0) { r.resize((size_t)n); tt_utf8_to_utf16(s, -1, r.data(), n); while (!r.empty() && !r.back()) r.pop_back(); } return r; }
+wstr from_a(const char *s) { wstr r; if (!s) return r; int n = tt_acp_to_utf16(s, -1, NULL, 0); if (n > 0) { r.resize((size_t)n); tt_acp_to_utf16(s, -1, r.data(), n); while (!r.empty() && !r.back()) r.pop_back(); } return r; }
 ostr ofrom_a(const char *s) { ostr o; if (s) { o.set = true; o.s = from_a(s); } return o; }
 wstr in_str(const WCHAR *s) { return wcopy(s); }
 wstr in_str(const char *s) { return from_a(s); }

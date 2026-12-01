@@ -212,7 +212,7 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)
     if (!block_of(file, b)) return 0;
     return (DWORD)(b.size() * 2 + 4);   /* room for ANSI copies of the strings */
 }
-static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::U16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
+static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
 static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, void *data)
 {
     (void)handle;
@@ -224,7 +224,7 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     memcpy((uint8_t *)data + b.size(), "FE2X", 4);   /* marks the spare half, like Windows */
     return TRUE;
 }
-static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::U16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
+static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::A16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
 static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoW(f, h, n, d); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeA(f, h); }
@@ -255,7 +255,7 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
     if (!block || !sub || !out) return FALSE;
-    tt::U16 w(sub);
+    tt::A16 w(sub);
     const uint8_t *v; UINT n; bool text;
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; return FALSE; }
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
@@ -263,7 +263,7 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     uint16_t total; memcpy(&total, block, 2);
     size_t off = (size_t)(v - (const uint8_t *)block);
     char *dst = (char *)block + total + off / 2;
-    tt_utf16_to_utf8((const WCHAR *)v, -1, dst, (int)n * 2 + 1);
+    tt_utf16_to_acp((const WCHAR *)v, -1, dst, (int)n * 2 + 1);
     *out = dst;
     if (len) *len = (UINT)strlen(dst) + 1;
     return TRUE;

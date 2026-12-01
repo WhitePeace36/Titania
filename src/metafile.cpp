@@ -404,7 +404,7 @@ HGDIOBJ add_mf(int type, bytes d)
 }
 mf_obj *get_mf(HGDIOBJ h, int type) { gdi_guard g; return static_cast<mf_obj *>(gdi_get(h, type)); }
 std::u16string w16(const WCHAR *s) { return s ? std::u16string((const char16_t *)s) : std::u16string(); }
-std::u16string a16(const char *s) { if (!s) return std::u16string(); WCHAR *w = tt_u2w(s, -1); std::u16string r((const char16_t *)w); free(w); return r; }
+std::u16string a16(const char *s) { if (!s) return std::u16string(); WCHAR *w = tt_acp2w(s, -1);   /* the ANSI code page */ std::u16string r((const char16_t *)w); free(w); return r; }
 /* the recorder's records -> a complete metafile */
 bytes finish(gdi_mf *m)
 {
@@ -545,7 +545,7 @@ static WINAPI UINT tt_GetEnhMetaFileDescriptionA(HGDIOBJ h, UINT n, char *out)
     if (nd == (UINT)-1 || !nd) return nd;
     std::vector<WCHAR> w(nd); tt_GetEnhMetaFileDescriptionW(h, nd, w.data());
     std::string a;
-    for (UINT i = 0; i < nd; i++) { if (!w[i]) { a += '\0'; continue; } char b[8]; WCHAR one[2] = { w[i], 0 }; int k = tt_utf16_to_utf8(one, -1, b, 8); a.append(b, k > 0 ? (size_t)k - 1 : 0); }
+    for (UINT i = 0; i < nd; i++) { if (!w[i]) { a += '\0'; continue; } char b[8]; WCHAR one[2] = { w[i], 0 }; int k = tt_utf16_to_acp(one, -1, b, 8); a.append(b, k > 0 ? (size_t)k - 1 : 0); }
     if (!out) return (UINT)a.size();
     UINT c = n < a.size() ? n : (UINT)a.size(); memcpy(out, a.data(), c);
     return c;

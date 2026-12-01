@@ -3,6 +3,7 @@
  * command line, UTF-16 conversion, Windows<->Unix path mapping, entry point.
  */
 #include "titania.h"
+#include <atomic>
 #include <sys/resource.h>
 #include <dlfcn.h>
 #include <string>
@@ -1921,11 +1922,13 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
 
 /* ------------------------------------------------------------------ environment APIs */
 
+/* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
 static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
-    char *v = tt_env_get(name);
+    char *v = tt_env_get(tt::AU(name));
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    if (!tt_cp_is_utf8(tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }
     DWORD n = (DWORD)strlen(v);
     if (n + 1 > size) { free(v); return n + 1; }
     memcpy(buf, v, n + 1); free(v);
@@ -1945,11 +1948,25 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
 static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
 {
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
-    tt_env_set(n, v);
+    tt_env_set(tt::AU(n), tt::AU(v));
     return TRUE;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; } char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
+static LPSTR env_block_u8(void);
 static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
+{
+    char *u = env_block_u8();
+    if (tt_cp_is_utf8(tt_acp)) return u;
+    size_t len = 0; while (u[len] || u[len + 1]) len++;
+    len += 2;
+    int wl = tt_mb_to_utf16(65001, u, (int)len, NULL, 0);   /* the whole double-NUL block */
+    WCHAR *w = tt_a2w(u, (int)len, 65001);
+    free(u);
+    char *a = w ? tt_w2a(w, wl, tt_acp) : NULL;
+    free(w);
+    return a;
+}
+static LPSTR env_block_u8(void)
 {
     pthread_mutex_lock(&tt_env_lock);
     size_t len = 1; for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
@@ -1961,7 +1978,7 @@ static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 }
 static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
 {
-    char *a = tt_GetEnvironmentStringsA();
+    char *a = env_block_u8();
     size_t len = 0; while (a[len] || a[len + 1]) len++;
     len += 2;
     int n = tt_utf8_to_utf16(a, (int)len, NULL, 0);
@@ -2018,12 +2035,12 @@ static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD 
  * size + 1 (Windows) */
 static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
 {
-    WCHAR *ws = src ? tt_u2w(src, -1) : NULL;
+    WCHAR *ws = src ? tt_a2w(src, -1, tt_acp) : NULL;
     DWORD nw = expand_env(ws, NULL, 0);
     WCHAR *wd = (WCHAR *)calloc(nw, sizeof(WCHAR));
     if (wd) expand_env(ws, wd, nw);
     free(ws);
-    char *a = wd ? tt_w2u(wd, -1) : NULL;
+    char *a = wd ? tt_w2a(wd, -1, tt_acp) : NULL;
     free(wd);
     DWORD need = a ? (DWORD)strlen(a) + 1 : 1;
     if (size > need && dst && a) memcpy(dst, a, need);
@@ -2031,7 +2048,18 @@ static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD si
     free(a);
     return need >= size ? need + 1 : need;
 }
-static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_a; }
+/* the command line and argv in the ANSI code page: made once (the program may keep the pointers) */
+char *tt_cmdline_acp(void)
+{
+    static std::atomic<char *> c;
+    char *r = c.load(std::memory_order_acquire);
+    if (r) return r;
+    r = tt_cp_is_utf8(tt_acp) ? tt_cmdline_a : tt_u2a(tt_cmdline_a, -1, tt_acp);
+    char *expected = nullptr;
+    if (!c.compare_exchange_strong(expected, r, std::memory_order_acq_rel)) { if (r != tt_cmdline_a) free(r); r = expected; }
+    return r;
+}
+static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_acp(); }
 static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
 
 typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFOA;
@@ -2065,6 +2093,11 @@ static void *win_main_thread(void *p)
     tt_module *m = tt_load_exe(exe_path);
     if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
+    {   /* the ANSI and OEM code pages, before any DLL or program code runs */
+        extern const char *tt_main_manifest(size_t *len); extern void tt_codepage_init(const char *manifest, size_t len);
+        size_t ml = 0; const char *man = tt_main_manifest(&ml);
+        tt_codepage_init(man, ml);
+    }
     { extern void tt_proclist_register(void); tt_proclist_register(); }
     tt_process_attach_all();
     extern int (*tt_builtin_program_entry(const void *base))(void);

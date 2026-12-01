@@ -705,7 +705,7 @@ int main(int argc, char **argv) {
         DWORD d = 0; len = sizeof d; r = RegQueryValueExW(k, L"Counter", NULL, &type, (BYTE *)&d, &len);
         CHECK(r == 0 && type == REG_DWORD && d == 1234, "persisted dword r=%ld d=%lu", r, d);
         char s[64]; len = sizeof s; r = RegGetValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest", "Greeting", RRF_RT_REG_SZ, &type, s, &len);
-        CHECK(r == 0 && !strcmp(s, "Grüße aus Titania"), "persisted string via A: r=%ld '%s'", r, s);
+        CHECK(r == 0 && !strcmp(s, "Gr\xfc\xdf" "e aus Titania"), "persisted string via A: r=%ld '%s'", r, s);   /* the ANSI code page: 1252 */
         RegCloseKey(k);
         /* the default font substitutes come back when one is missing, but a changed one is kept
          * (bug: when one default was missing, re-seeding overwrote every other one) */
@@ -743,7 +743,7 @@ int main(int argc, char **argv) {
         RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\KV");
     }
     DWORD d = 1234; RegSetValueExW(k, L"Counter", 0, REG_DWORD, (BYTE *)&d, 4);
-    const char *g = "Grüße aus Titania"; RegSetValueExA(k, "Greeting", 0, REG_SZ, (const BYTE *)g, (DWORD)strlen(g) + 1);
+    const char *g = "Gr\xfc\xdf" "e aus Titania"; RegSetValueExA(k, "Greeting", 0, REG_SZ, (const BYTE *)g, (DWORD)strlen(g) + 1);   /* 1252, the runner's ANSI code page */
     ULONGLONG q = 0x1122334455667788ull; RegSetValueExW(k, L"Big", 0, REG_QWORD, (BYTE *)&q, 8);
     BYTE bin[3] = { 1, 2, 3 }; RegSetValueExW(k, L"Blob", 0, REG_BINARY, bin, 3);
     const WCHAR multi[] = L"one\0two\0"; RegSetValueExW(k, L"List", 0, REG_MULTI_SZ, (const BYTE *)multi, sizeof multi);

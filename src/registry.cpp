@@ -1198,27 +1198,44 @@ HANDLE new_handle(Key *k)
 }
 
 /* A-version helpers */
-u16 from_a(const char *s) { return s ? utf16(s) : u16(); }
+/* the A functions: names and string data in the ANSI code page */
+u16 from_a(const char *s)
+{
+    if (!s) return u16();
+    WCHAR *w = tt_acp2w(s, -1);
+    u16 r(w ? (const char16_t *)w : u"");
+    free(w);
+    return r;
+}
+std::string ansi_of(const u16 &s)
+{
+    std::string r;
+    if (s.empty()) return r;
+    int n = tt_utf16_to_acp((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
+    r.resize(n > 0 ? n : 0);
+    if (n > 0) tt_utf16_to_acp((const WCHAR *)s.data(), (int)s.size(), &r[0], n);
+    return r;
+}
 bool is_string_type(DWORD t) { return t == REG_SZ || t == REG_EXPAND_SZ || t == REG_MULTI_SZ; }
 
-/* convert UTF-16 string data to ANSI (UTF-8) for the A APIs */
+/* UTF-16 string data in the ANSI code page for the A APIs, and back */
 std::vector<uint8_t> to_ansi(const std::vector<uint8_t> &w)
 {
     std::vector<uint8_t> out;
     size_t n = w.size() / 2;
     if (!n) return out;
-    int need = tt_utf16_to_utf8((const WCHAR *)w.data(), (int)n, nullptr, 0);
+    int need = tt_utf16_to_acp((const WCHAR *)w.data(), (int)n, nullptr, 0);
     out.resize(need);
-    tt_utf16_to_utf8((const WCHAR *)w.data(), (int)n, (char *)out.data(), need);
+    tt_utf16_to_acp((const WCHAR *)w.data(), (int)n, (char *)out.data(), need);
     return out;
 }
 std::vector<uint8_t> from_ansi(const BYTE *d, DWORD len)
 {
     std::vector<uint8_t> out;
     if (!len) return out;
-    int need = tt_utf8_to_utf16((const char *)d, (int)len, nullptr, 0);
+    int need = tt_acp_to_utf16((const char *)d, (int)len, nullptr, 0);
     out.resize(need * 2);
-    tt_utf8_to_utf16((const char *)d, (int)len, (WCHAR *)out.data(), need);
+    tt_acp_to_utf16((const char *)d, (int)len, (WCHAR *)out.data(), need);
     return out;
 }
 
@@ -1389,7 +1406,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
      * written and the length stays as passed (Windows); the write time is reported */
     if (ft) *ft = it->second->write_time;
     if (ansi) {
-        std::string s = utf8(n);
+        std::string s = ansi_of(n);
         if (*nlen <= s.size() || (cls_buf && cls_len && !*cls_len)) return ERROR_MORE_DATA;
         memcpy(aname, s.c_str(), s.size() + 1); *nlen = (DWORD)s.size();
     } else {
@@ -1413,7 +1430,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     std::advance(it, idx);
     const Value &v = it->second;
     if (data && !dlen) return ERROR_INVALID_PARAMETER;
-    std::string s = ansi ? utf8(v.name) : std::string();
+    std::string s = ansi ? ansi_of(v.name) : std::string();
     size_t nsz = ansi ? s.size() : v.name.size();
     std::vector<uint8_t> conv;
     if (ansi && is_string_type(v.type)) conv = to_ansi(v.data);

@@ -645,7 +645,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         if (ansi) {
             struct { LONG l[5]; BYTE b[8]; char face[32]; } la = {};
             memcpy(&la, &f->lf, 28);
-            tt_utf16_to_utf8(f->lf.lfFaceName, -1, la.face, 32);
+            tt_utf16_to_acp(f->lf.lfFaceName, -1, la.face, 31);   /* LOGFONTA: the ANSI code page */
             if (!out) return sizeof la;
             int c = std::min(n, (int)sizeof la); memcpy(out, &la, (size_t)c); return c;
         }
@@ -774,7 +774,7 @@ static WINAPI HDC tt_CreateDCW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, cons
 static WINAPI HDC tt_CreateDCA(LPCSTR driver, LPCSTR device, LPCSTR out, const void *dm)
 {
     (void)out;
-    tt::U16 a(driver), b(device);
+    tt::A16 a(driver), b(device);
     return tt_CreateDCW(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, nullptr, dm);
 }
 static WINAPI HDC tt_CreateICW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { HDC h = tt_CreateDCW(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }

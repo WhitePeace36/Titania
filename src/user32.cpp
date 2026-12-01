@@ -370,7 +370,7 @@ static void class_name_from(const void *name, bool unicode, WCHAR *out)
 {
     if ((uintptr_t)name < 0x10000) { char t[16]; snprintf(t, sizeof t, "#%u", (unsigned)(uintptr_t)name); for (int i = 0; i < 16; i++) out[i] = (WCHAR)t[i]; return; }
     if (unicode) { size_t n = tt_wcslen(((const WCHAR*)name)); if (n > 127) n = 127; memcpy(out, name, n * 2); out[n] = 0; }
-    else { tt_utf8_to_utf16(((const char*)name), -1, out, 127); out[127] = 0; }
+    else { tt_acp_to_utf16(((const char*)name), -1, out, 127); out[127] = 0; }   /* the ANSI code page */
 }
 
 static tt_class *find_class(const void *name, bool unicode)
@@ -460,7 +460,7 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
 static WINAPI int tt_GetClassNameW(HWND h, LPWSTR buf, int n)
 { tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1; memcpy(buf, w->cls->name, l * 2); buf[l] = 0; return l; }
 static WINAPI int tt_GetClassNameA(HWND h, LPSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = tt_utf16_to_utf8(w->cls->name, -1, NULL, 0) - 1; char *s = tt_w2u(w->cls->name, -1); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
+{ tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = tt_utf16_to_acp(w->cls->name, -1, NULL, 0) - 1; char *s = tt_w2acp(w->cls->name, -1); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
 /* Get/SetClassLong(Ptr): the GCL_/GCLP_ fields and the class extra bytes (bug: the extra bytes and
  * several fields read 0 and writes were dropped; bad handles did not set an error). `size` is
  * 4 for the Long forms, pointer-sized for the Ptr forms. */
@@ -806,7 +806,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     /* new children go below their siblings (dialog controls enumerate in template order),
      * new top-level windows above theirs */
     w->zorder = (style & WS_CHILD) ? ++zorder_bottom : --zorder_top;
-    if (title) w->title = unicode ? (WCHAR *)memcpy(malloc((tt_wcslen((const WCHAR *)title) + 1) * 2), title, (tt_wcslen((const WCHAR *)title) + 1) * 2) : tt_u2w((const char *)title, -1);
+    if (title) w->title = unicode ? (WCHAR *)memcpy(malloc((tt_wcslen((const WCHAR *)title) + 1) * 2), title, (tt_wcslen((const WCHAR *)title) + 1) * 2) : tt_acp2w((const char *)title, -1);   /* the ANSI code page */
     RECT mr = monitor_rect(0);
     if (x == CW_USEDEFAULT) { x = mr.left + 64; y = mr.top + 64; }
     if (cx == CW_USEDEFAULT) { cx = (mr.right - mr.left) * 3 / 4; cy = (mr.bottom - mr.top) * 3 / 4; }
@@ -1334,7 +1334,7 @@ static bool title_match(tt_window *w, const void *cls, const void *title, bool u
 {
     if (cls && find_class(cls, unicode) != w->cls) return false;
     if (title) {
-        WCHAR *t = unicode ? (WCHAR *)title : tt_u2w(((const char*)title), -1);
+        WCHAR *t = unicode ? (WCHAR *)title : tt_acp2w(((const char*)title), -1);
         bool eq = w->title && !wcscmp_ci(w->title, t);
         if (!unicode) free(t);
         if (!eq) return false;
@@ -1412,7 +1412,7 @@ static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
     static const WCHAR empty[1] = { 0 };
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (w->unicode) return send_message(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty)) != 0;
-    char *a = tt_w2u(t ? t : empty, -1);
+    char *a = tt_w2acp(t ? t : empty, -1);   /* an ANSI window: the ANSI code page */
     BOOL r = send_message(h, WM_SETTEXT, 0, (LPARAM)a) != 0;
     free(a);
     return r;
@@ -1421,7 +1421,7 @@ static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 {
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!w->unicode) return send_message(h, WM_SETTEXT, 0, (LPARAM)(t ? t : "")) != 0;
-    WCHAR *u = tt_u2w(t ? t : "", -1);
+    WCHAR *u = tt_acp2w(t ? t : "", -1);
     BOOL r = send_message(h, WM_SETTEXT, 0, (LPARAM)u) != 0;
     free(u);
     return r;
@@ -1430,9 +1430,9 @@ static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 static int title_text_w(HWND h, LPWSTR buf, int n)
 { tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; int l = w->title ? (int)tt_wcslen(w->title) : 0; if (l >= n) l = n - 1; if (l) memcpy(buf, w->title, l * 2); buf[l] = 0; return l; }
 static int title_text_a(HWND h, LPSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; char *s = w->title ? tt_w2u(w->title, -1) : strdup(""); int l = (int)strlen(s); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
+{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; char *s = w->title ? tt_w2acp(w->title, -1) : strdup(""); int l = (int)strlen(s); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
 static int title_len_w(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? (int)tt_wcslen(w->title) : 0; }
-static int title_len_a(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->title) return 0; char *s = tt_w2u(w->title, -1); int l = (int)strlen(s); free(s); return l; }
+static int title_len_a(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->title) return 0; char *s = tt_w2acp(w->title, -1); int l = (int)strlen(s); free(s); return l; }
 /* GetWindowText asks the window (WM_GETTEXT), as Windows does for windows of the calling process:
  * controls such as combo boxes keep their text elsewhere */
 static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
@@ -1443,7 +1443,7 @@ static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
     if (w->unicode) return (int)send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
     char *a = (char *)calloc((size_t)n * 4 + 1, 1);
     send_message(h, WM_GETTEXT, (WPARAM)n * 4, (LPARAM)a);
-    int l = tt_utf8_to_utf16(a, -1, buf, n);
+    int l = tt_acp_to_utf16(a, -1, buf, n);
     free(a);
     if (l <= 0) { buf[0] = 0; return 0; }
     if (l > n) l = n;
@@ -1458,7 +1458,7 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
     if (!w->unicode) return (int)send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
     WCHAR *t = (WCHAR *)calloc((size_t)n + 1, sizeof(WCHAR));
     send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)t);
-    char *s = tt_w2u(t, -1);
+    char *s = tt_w2acp(t, -1);
     free(t);
     int l = (int)strlen(s);
     if (l >= n) l = n - 1;
@@ -2348,6 +2348,7 @@ static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf,
 /* posts the characters of a key-down: those Titania worked out when the key came, or for a key
  * message the program made itself, what the layout gives for its virtual key now. Nonzero for every
  * key message, translated or not (Windows); zero for anything else. */
+static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp);
 static WINAPI BOOL tt_TranslateMessage(const MSG *m)
 {
     if (!m) return FALSE;
@@ -2371,7 +2372,12 @@ static WINAPI BOOL tt_TranslateMessage(const MSG *m)
         else for (int i = 0; i < r && i < 3; i++) c[n++] = b[i];
     }
     UINT msg = dead ? (sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */) : (sys ? WM_SYSCHAR : WM_CHAR);
-    for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], m->lParam & ~((LPARAM)1 << 31));
+    LPARAM lp = m->lParam & ~((LPARAM)1 << 31);
+    if (n > 0) {
+        tt_window *w = tt_window_get(m->hwnd);
+        if (w) post_chars(w, msg, c, n, lp);   /* an ANSI window: the ANSI code page */
+        else for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], lp);
+    }
     return TRUE;
 }
 static WINAPI LRESULT tt_DispatchMessageW(const MSG *m)
@@ -2632,7 +2638,7 @@ static LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (m == WM_SETTEXT) {
         tt_window *w = tt_window_get(h);
         if (!w) return FALSE;
-        WCHAR *u = tt_u2w(lp ? (LPCSTR)lp : "", -1); set_title(w, u); free(u);
+        WCHAR *u = tt_acp2w(lp ? (LPCSTR)lp : "", -1); set_title(w, u); free(u);
         return TRUE;
     }
     if (m == WM_GETTEXTLENGTH) return title_len_a(h);
@@ -2928,6 +2934,19 @@ static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
     }
     return key_chars_pack(c, n, false, sys);
 }
+/* WM_(SYS)(DEAD)CHAR: an ANSI window gets the character in the ANSI code page, a double-byte one as
+ * two messages, lead byte first (what GetMessageA does on Windows); with a UTF-8 ANSI code page the
+ * UTF-16 code stays */
+static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp)
+{
+    if (!w->unicode && !tt_cp_is_utf8(tt_acp)) {
+        char a[16];
+        int k = tt_utf16_to_acp(c, n, a, sizeof a);
+        for (int i = 0; i < k; i++) queue_post(w->thread, w->hwnd, msg, (unsigned char)a[i], lp);
+        return;
+    }
+    for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, msg, c[i], lp);
+}
 /* a key from the compositor (or SendInput): virtual key and characters from the active layout.
  * force_vk: SendInput's own virtual key (VK_NUMPAD5 stays VK_NUMPAD5 without Num Lock) */
 static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, bool repeat, uint8_t force_vk)
@@ -3114,7 +3133,8 @@ static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { if (!s) { tt_set_last_er
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
 static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l, c, t); }
 static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(NULL, c, t); }
-static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_kbd_map_vk(NULL, c, t); }
+static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l);
+static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyExA(c, t, NULL); }
 static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
 {
     UINT r = tt_kbd_map_vk(l, c, t);
@@ -3446,13 +3466,13 @@ static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int c
 static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f)
 {
     if ((uintptr_t)n < 0x10000) return tt_LoadImageW(i, (LPCWSTR)n, t, cx, cy, f);   /* MAKEINTRESOURCE ids pass through */
-    WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_LoadImageW(i, w, t, cx, cy, f); free(w); return r;
+    WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_LoadImageW(i, w, t, cx, cy, f); free(w); return r;
 }
 static WINAPI HANDLE tt_LoadBitmapW(HINSTANCE i, LPCWSTR n) { return load_bitmap(i, n, 0); }
 static WINAPI HANDLE tt_LoadBitmapA(HINSTANCE i, LPCSTR n)
 {
     if ((uintptr_t)n < 0x10000) return load_bitmap(i, (LPCWSTR)n, 0);
-    WCHAR *w = tt_u2w(n, -1); HANDLE r = load_bitmap(i, w, 0); free(w); return r;
+    WCHAR *w = tt_acp2w(n, -1); HANDLE r = load_bitmap(i, w, 0); free(w); return r;
 }
 /* CopyImage: bitmaps are copied (same size; resizing is not implemented), icons/cursors are stock handles */
 static WINAPI BOOL tt_DrawIcon(HDC dc, int x, int y, HICON icon)
@@ -3829,7 +3849,7 @@ static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
     MONITORINFOEXW w = { sizeof w };
     if (!tt_GetMonitorInfoW(h, &w)) return FALSE;
     mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
-    if (mi->cbSize >= sizeof(MONITORINFOEXA)) tt_utf16_to_utf8(w.szDevice, -1, mi->szDevice, 32);
+    if (mi->cbSize >= sizeof(MONITORINFOEXA)) tt_utf16_to_acp(w.szDevice, -1, mi->szDevice, 32);
     return TRUE;
 }
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
@@ -3907,10 +3927,10 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
 static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_EnumDisplaySettingsExW(dev, idx, dm, 0); }
 static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
 {
-    WCHAR *w = dev ? tt_u2w(dev, -1) : NULL; DEVMODEW d = { 0 };
+    WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
     BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, 0); free(w);
     if (!ok) return FALSE;
-    tt_utf16_to_utf8(d.dmDeviceName, -1, dm->dmDeviceName, 32);
+    tt_utf16_to_acp(d.dmDeviceName, -1, dm->dmDeviceName, 32);
     dm->dmFields = d.dmFields; dm->dmPosition = d.dmPosition; dm->dmBitsPerPel = d.dmBitsPerPel; dm->dmPelsWidth = d.dmPelsWidth; dm->dmPelsHeight = d.dmPelsHeight; dm->dmDisplayFrequency = d.dmDisplayFrequency;
     return TRUE;
 }
@@ -3939,7 +3959,7 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
 static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f) { return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL); }
 static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h, DWORD f, void *p)
 {
-    WCHAR *w = dev ? tt_u2w(dev, -1) : NULL; DEVMODEW d = { 0 };
+    WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
     if (dm) { d.dmFields = dm->dmFields; d.dmPelsWidth = dm->dmPelsWidth; d.dmPelsHeight = dm->dmPelsHeight; d.dmBitsPerPel = dm->dmBitsPerPel; d.dmDisplayFrequency = dm->dmDisplayFrequency; }
     LONG r = tt_ChangeDisplaySettingsExW(w, dm ? &d : NULL, h, f, p); free(w); return r;
 }
@@ -4000,14 +4020,14 @@ static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD
     struct A { DWORD cb; char DeviceName[32]; char DeviceString[128]; DWORD StateFlags; char DeviceID[128]; char DeviceKey[128]; } *a = (A *)dd;
     if (!a || a->cb < offsetof(A, DeviceID)) return FALSE;
     DISPLAY_DEVICEW w; memset(&w, 0, sizeof w); w.cb = sizeof w;
-    WCHAR *d = dev ? tt_u2w(dev, -1) : NULL;
+    WCHAR *d = dev ? tt_acp2w(dev, -1) : NULL;
     BOOL ok = tt_EnumDisplayDevicesW(d, idx, &w, f);
     free(d);
     if (!ok) return FALSE;
-    tt_utf16_to_utf8(w.DeviceName, -1, a->DeviceName, 32);
-    tt_utf16_to_utf8(w.DeviceString, -1, a->DeviceString, 128);
+    tt_utf16_to_acp(w.DeviceName, -1, a->DeviceName, 32);
+    tt_utf16_to_acp(w.DeviceString, -1, a->DeviceString, 128);
     a->StateFlags = w.StateFlags;
-    if (a->cb >= sizeof *a) { tt_utf16_to_utf8(w.DeviceID, -1, a->DeviceID, 128); tt_utf16_to_utf8(w.DeviceKey, -1, a->DeviceKey, 128); }
+    if (a->cb >= sizeof *a) { tt_utf16_to_acp(w.DeviceID, -1, a->DeviceID, 128); tt_utf16_to_acp(w.DeviceKey, -1, a->DeviceKey, 128); }
     return TRUE;
 }
 
@@ -4633,7 +4653,7 @@ static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f)
 static void logfont_w2a(const BYTE *w, BYTE *a)
 {
     memcpy(a, w, 28);
-    char *u = tt_w2u((const WCHAR *)(w + 28), -1);
+    char *u = tt_w2acp((const WCHAR *)(w + 28), -1);   /* LOGFONTA's face name: the ANSI code page */
     memset(a + 28, 0, 32); snprintf((char *)a + 28, 32, "%s", u); free(u);
 }
 static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
@@ -4709,7 +4729,7 @@ static WINAPI int tt_MessageBoxW(HWND h, LPCWSTR text, LPCWSTR cap, UINT type)
     /* return the affirmative default: IDOK / IDYES */
     switch (type & 0xF) { case 4: case 3: return 6; case 2: return 5; default: return 1; }
 }
-static WINAPI int tt_MessageBoxA(HWND h, LPCSTR text, LPCSTR cap, UINT type) { WCHAR *t = tt_u2w(text ? text : "", -1), *c = tt_u2w(cap ? cap : "", -1); int r = tt_MessageBoxW(h, t, c, type); free(t); free(c); return r; }
+static WINAPI int tt_MessageBoxA(HWND h, LPCSTR text, LPCSTR cap, UINT type) { WCHAR *t = tt_acp2w(text ? text : "", -1), *c = tt_acp2w(cap ? cap : "", -1); int r = tt_MessageBoxW(h, t, c, type); free(t); free(c); return r; }
 static WINAPI int tt_MessageBoxExW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, WORD l) { (void)l; return tt_MessageBoxW(h, t, c, ty); }
 static WINAPI int tt_MessageBoxTimeoutW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, WORD l, DWORD ms) { (void)l; (void)ms; return tt_MessageBoxW(h, t, c, ty); }
 static WINAPI BOOL tt_MessageBeep(UINT t) { (void)t; return TRUE; }
@@ -4726,7 +4746,7 @@ static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
 {
     if (!n || ((uintptr_t)n >= 0x10000 && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if ((uintptr_t)n < 0x10000) return tt_user_atom_add((LPCWSTR)n);
-    WCHAR *w = tt_u2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r;
+    WCHAR *w = tt_acp2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r;
 }
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
 static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; return TRUE; }
@@ -4814,7 +4834,7 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
     if (index != 2 && index != 3) return tt_GetUserObjectInformationW(h, index, buf, len, needed);
     WCHAR w[128]; DWORD wn = 0;
     if (!tt_GetUserObjectInformationW(h, index, w, sizeof w, &wn)) return FALSE;
-    char *a = tt_w2u(w, -1); DWORD n = (DWORD)strlen(a) + 1;
+    char *a = tt_w2acp(w, -1); DWORD n = (DWORD)strlen(a) + 1;
     if (needed) *needed = n;
     BOOL ok = buf && len >= n;
     if (ok) memcpy(buf, a, n); else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -4914,17 +4934,17 @@ static void props_free(tt_window *w)
 static WINAPI BOOL tt_SetPropA(HWND h, LPCSTR n, HANDLE d)
 {
     if (!n || (uintptr_t)n < 0x10000) return tt_SetPropW(h, (LPCWSTR)n, d);
-    WCHAR *w = tt_u2w(n, -1); BOOL r = tt_SetPropW(h, w, d); free(w); return r;
+    WCHAR *w = tt_acp2w(n, -1); BOOL r = tt_SetPropW(h, w, d); free(w); return r;
 }
 static WINAPI HANDLE tt_GetPropA(HWND h, LPCSTR n)
 {
     if (!n || (uintptr_t)n < 0x10000) return tt_GetPropW(h, (LPCWSTR)n);
-    WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_GetPropW(h, w); free(w); return r;
+    WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_GetPropW(h, w); free(w); return r;
 }
 static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
 {
     if (!n || (uintptr_t)n < 0x10000) return tt_RemovePropW(h, (LPCWSTR)n);
-    WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
+    WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
 }
 static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD k, BYTE a, DWORD f) { (void)h; (void)k; (void)a; (void)f; return TRUE; }
 static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
@@ -5159,8 +5179,6 @@ static WINAPI BOOL tt_UnionRect(RECT *d, const RECT *a, const RECT *b)
 static WINAPI DWORD tt_CharLowerBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = (WCHAR)towlower(s[i]); return n; }
 static WINAPI DWORD tt_CharUpperBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = (WCHAR)towupper(s[i]); return n; }
 static WINAPI LPWSTR tt_CharNextW(LPCWSTR s) { return (LPWSTR)(*s ? s + 1 : s); }
-static WINAPI LPSTR tt_CharNextA(LPCSTR s) { return (LPSTR)(*s ? s + 1 : s); }
-static WINAPI LPSTR tt_CharPrevA(LPCSTR st, LPCSTR s) { return (LPSTR)(s > st ? s - 1 : st); }
 static WINAPI BOOL tt_IsCharAlphaW(WCHAR c) { return iswalpha(c); }
 static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
@@ -5225,7 +5243,7 @@ TT_EXPORTS("user32", user32,
     TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx),
     TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect), TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect),
     TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect), TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW),
-    TT_X(CharNextA), TT_X(CharPrevA), TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW), TT_X(IsCharLowerW))
+    TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW), TT_X(IsCharLowerW))
 
 /* ------------------------------------------------------------------ DeferWindowPos, thread info and small helpers */
 

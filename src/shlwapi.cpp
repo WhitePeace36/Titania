@@ -108,7 +108,7 @@ static char *to_ansi_size(const std::u16string &s, char *buf, UINT cap)
 {
     if (!buf || !cap) return nullptr;
     std::string a(s.size() * 3 + 1, 0);
-    int n = tt_utf16_to_utf8((const WCHAR *)s.c_str(), -1, a.data(), (int)a.size());
+    int n = tt_utf16_to_acp((const WCHAR *)s.c_str(), -1, a.data(), (int)a.size());
     size_t k = n > 0 ? (size_t)n - 1 : 0;
     if (k > cap - 1) k = cap - 1;
     memcpy(buf, a.data(), k); buf[k] = 0;
@@ -220,7 +220,7 @@ static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
     memcpy(*out, s, (n + 1) * 2);
     return S_OK;
 }
-static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!out) return E_INVALIDARG; if (!s) { *out = NULL; return E_INVALIDARG; } WCHAR *w = tt_u2w(s, -1); LONG r = tt_SHStrDupW(w, out); free(w); return r; }
+static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!out) return E_INVALIDARG; if (!s) { *out = NULL; return E_INVALIDARG; } WCHAR *w = tt_acp2w(s, -1); LONG r = tt_SHStrDupW(w, out); free(w); return r; }
 struct QITAB_ { const GUID *piid; DWORD dwOffset; };
 static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID &iid, void **out)
 {

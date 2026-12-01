@@ -317,7 +317,7 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
 static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char *dst, int dstlen)
 {
     if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    tt::U16 w(src, srclen < 0 ? -1 : srclen);
+    tt::A16 w(src, srclen < 0 ? -1 : srclen);
     int wn = srclen < 0 ? -1 : (int)tt_wcslen(w.c_str());
     int n = tt_FoldStringW(flags, w.c_str(), wn, nullptr, 0);
     if (!n) return 0;

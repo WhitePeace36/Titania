@@ -2,6 +2,8 @@
  * kernel32 / ntdll: memory, heap, time, system information, NLS, strings, console, misc.
  */
 #include "titania.h"
+#include "codepage.h"
+#include <emmintrin.h>
 #include <vector>
 #include <string>
 #include <sys/ioctl.h>
@@ -1685,10 +1687,11 @@ static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n) { const char *c = "TI
 static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { (void)t; return tt_GetComputerNameW(b, n); }
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
-    const char *u = getenv("USER"); if (!u) u = "user";
+    const char *e = getenv("USER");
+    tt::UA u(e ? e : "user");   /* the ANSI code page */
     DWORD l = (DWORD)strlen(u) + 1;
     if (*n < l) { *n = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(b, u, l); *n = l; return TRUE;
+    memcpy(b, u.c_str(), l); *n = l; return TRUE;
 }
 static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 {
@@ -2024,22 +2027,10 @@ static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
 static WINAPI BOOL tt_SetThreadExecutionState(DWORD s) { extern void tt_wl_idle_inhibit(bool on); tt_wl_idle_inhibit((s & 0x3) != 0 && (s & 0x80000000)); return TRUE; }
 
 /* ------------------------------------------------------------------ NLS / strings */
-/* The ANSI code page is UTF-8 (as with Windows' "Beta: UTF-8" / activeCodePage manifest).
- * Legacy single-byte code pages are on the roadmap. */
+/* The code page tables, GetACP and the code page queries live in codepage.cpp; UTF-8 is here. */
 #define CP_ACP 0
 #define CP_UTF8 65001
 
-static WINAPI UINT tt_GetACP(void) { return CP_UTF8; }
-static WINAPI UINT tt_GetOEMCP(void) { return CP_UTF8; }
-static WINAPI UINT tt_GetConsoleCP(void) { return CP_UTF8; }
-static WINAPI UINT tt_GetConsoleOutputCP(void) { return CP_UTF8; }
-static WINAPI BOOL tt_SetConsoleCP(UINT c) { (void)c; return TRUE; }
-static WINAPI BOOL tt_SetConsoleOutputCP(UINT c) { (void)c; return TRUE; }
-static WINAPI BOOL tt_IsValidCodePage(UINT c) { return c == CP_UTF8 || c == 1252 || c == 437 || c == 0; }
-typedef struct { UINT MaxCharSize; BYTE DefaultChar[2]; BYTE LeadByte[12]; } CPINFO;
-static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO *ci) { memset(ci, 0, sizeof *ci); ci->MaxCharSize = (cp == CP_UTF8 || cp == 0) ? 4 : 1; ci->DefaultChar[0] = '?'; return TRUE; }
-static WINAPI BOOL tt_IsDBCSLeadByte(BYTE b) { (void)b; return FALSE; }
-static WINAPI BOOL tt_IsDBCSLeadByteEx(UINT cp, BYTE b) { (void)cp; (void)b; return FALSE; }
 
 /* ---- UTF-8 <-> UTF-16 with Windows' rules (the RtlUTF8ToUnicodeN / RtlUnicodeToUTF8N vectors in Wine's
  * ntdll rtlstr.c tests, observed on Windows 10): an unpaired surrogate becomes U+FFFD (EF BF BD); an
@@ -2083,10 +2074,35 @@ static unsigned utf8_decode(unsigned char ch, const unsigned char **str, const u
     *str = s;
     return ~0u;
 }
-/* ASCII runs go 8 bytes / 4 WCHARs at a time (the common case; the conversions run on every A-API call
+/* ASCII runs go 8 characters at a time with SSE2 (the common case; the conversions run on every A-API call
  * of a program and must not be slower than the old lenient ones). Locals instead of *invalid: stores
  * through the char/WCHAR output may alias it and would force reloads. */
 static inline uint64_t load8(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+/* strlen / wcslen for srclen -1 without a call into SysV libc (which would make the ms_abi exports
+ * spill xmm6-15 on every call): aligned 8-byte words never cross into an unmapped page */
+static inline int len_a(const char *s)
+{
+    const char *p = s;
+    for (; (uintptr_t)p & 7; p++) if (!*p) return (int)(p - s);
+    for (;; p += 8) {
+        uint64_t v = load8(p);
+        if ((v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull) break;
+    }
+    while (*p) p++;
+    return (int)(p - s);
+}
+static inline int len_w(const WCHAR *s)
+{
+    const WCHAR *p = s;
+    if ((uintptr_t)p & 1) { while (*p) p++; return (int)(p - s); }   /* a misaligned string: plain loop */
+    for (; (uintptr_t)p & 7; p++) if (!*p) return (int)(p - s);
+    for (;; p += 4) {
+        uint64_t v = load8(p);
+        if ((v - 0x0001000100010001ull) & ~v & 0x8000800080008000ull) break;
+    }
+    while (*p) p++;
+    return (int)(p - s);
+}
 /* the UTF-16 length (out NULL) or the converted text; -1: out too small (what fits is written) */
 static int utf8_to_wide(const char *src, int n, WCHAR *out, int outlen, bool *invalid)
 {
@@ -2094,13 +2110,16 @@ static int utf8_to_wide(const char *src, int n, WCHAR *out, int outlen, bool *in
     int k = 0;
     bool bad = false;
     while (p < e) {
-        if (e - p >= 8 && !(load8(p) & 0x8080808080808080ull)) {
-            if (out) {
-                if (outlen - k < 8) { for (; k < outlen; k++) out[k] = *p++; return -1; }
-                for (int i = 0; i < 8; i++) out[k + i] = p[i];
+        if (e - p >= 8) {
+            __m128i v = _mm_loadl_epi64((const __m128i *)p);
+            if (!(_mm_movemask_epi8(v) & 0xFF)) {
+                if (out) {
+                    if (outlen - k < 8) { for (; k < outlen; k++) out[k] = *p++; return -1; }
+                    _mm_storeu_si128((__m128i *)(out + k), _mm_unpacklo_epi8(v, _mm_setzero_si128()));
+                }
+                p += 8; k += 8;
+                continue;
             }
-            p += 8; k += 8;
-            continue;
         }
         unsigned char ch = *p++;
         unsigned cp = ch < 0x80 ? ch : utf8_decode(ch, &p, e);
@@ -2124,13 +2143,16 @@ static int wide_to_utf8(const WCHAR *w, int n, char *out, int outlen, bool *inva
     int k = 0, i = 0;
     bool bad = false;
     while (i < n) {
-        if (n - i >= 4 && !(load8(w + i) & 0xFF80FF80FF80FF80ull)) {
-            if (out) {
-                if (outlen - k < 4) { while (k < outlen) out[k++] = (char)w[i++]; return -1; }
-                for (int j = 0; j < 4; j++) out[k + j] = (char)w[i + j];
+        if (n - i >= 8) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(w + i));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(v, _mm_set1_epi16((short)0xFF80)), _mm_setzero_si128())) == 0xFFFF) {
+                if (out) {
+                    if (outlen - k < 8) { while (k < outlen) out[k++] = (char)w[i++]; return -1; }
+                    _mm_storel_epi64((__m128i *)(out + k), _mm_packus_epi16(v, v));
+                }
+                i += 8; k += 8;
+                continue;
             }
-            i += 4; k += 4;
-            continue;
         }
         unsigned c = w[i++];
         int m;
@@ -2161,42 +2183,90 @@ static int wide_to_utf8(const WCHAR *w, int n, char *out, int outlen, bool *inva
 #endif
 #define WC_ERR_INVALID_CHARS_ 0x80
 /* Checks in Windows' order (Wine's codepage.c tests): parameters, the code page, then the flags. The
- * flags every code page knows are accepted for UTF-8 too (Windows 10 1709+): CP_ACP is UTF-8 here, and
- * programs pass WC_NO_BEST_FIT_CHARS or MB_PRECOMPOSED with it. */
-static WINAPI int tt_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR s, int slen, LPWSTR out, int outlen)
+ * flags every code page knows are accepted for UTF-8 too (Windows 10 1709+): programs pass
+ * WC_NO_BEST_FIT_CHARS or MB_PRECOMPOSED with CP_ACP, which may be UTF-8. Table code pages are in
+ * codepage.cpp; CP_SYMBOL (42) maps bytes from 0x20 up to U+F020-U+F0FF. */
+static WINAPI __attribute__((noinline)) int mb2wc_other(UINT cp, DWORD flags, const char *s, int n, LPWSTR out, int outlen)
 {
-    if (!s || !slen || (!out && outlen) || outlen < 0 || cp > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (flags & ~0xFu /* PRECOMPOSED COMPOSITE USEGLYPHCHARS ERR_INVALID_CHARS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    int n = slen < 0 ? (int)strlen(s) + 1 : slen;
-    if (cp == 1252 || cp == 28591 || cp == 20127) {   /* Latin-1-ish fast path */
+    if (cp == 42) {
+        if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
         if (!outlen) return n;
         int k = n < outlen ? n : outlen;
-        for (int i = 0; i < k; i++) out[i] = (unsigned char)s[i];
-        if (n > outlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        return n;
+        for (int i = 0; i < k; i++) { unsigned char c = (unsigned char)s[i]; out[i] = c < 0x20 ? c : (WCHAR)(c + 0xF000); }
+        if (k < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        return k;
     }
+    const cp_table *t = tt_cp_find(cp);
+    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (flags & ~0xFu) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    int k = tt_cp_mbstowcs(t, flags, s, n, out, outlen);
+    if (k == -1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (k == -2) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
+    return k;
+}
+static WINAPI int tt_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR s, int slen, LPWSTR out, int outlen)
+{
+    if (!s || !slen || (!out && outlen) || outlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    int n = slen < 0 ? len_a(s) + 1 : slen;
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (cp != CP_UTF8) {
+        if (const cp_table *t = cp == tt_acp ? tt_acp_table : nullptr) {   /* the ANSI code page: no lookup */
+            if (flags & ~0xFu) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+            int k = tt_cp_mbstowcs(t, flags, s, n, out, outlen);
+            if (k >= 0) return k;
+            tt_set_last_error(k == -1 ? ERROR_INSUFFICIENT_BUFFER : ERROR_NO_UNICODE_TRANSLATION);
+            return 0;
+        }
+        return mb2wc_other(cp, flags, s, n, out, outlen);
+    }
+    if (flags & ~0xFu /* PRECOMPOSED COMPOSITE USEGLYPHCHARS ERR_INVALID_CHARS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     bool invalid = false;
     int k = utf8_to_wide(s, n, outlen ? out : NULL, outlen, &invalid);
     if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (invalid && (flags & MB_ERR_INVALID_CHARS_)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
     return k;
 }
+/* DISCARDNS SEPCHARS DEFAULTCHAR ERR_INVALID_CHARS COMPOSITECHECK NO_BEST_FIT_CHARS */
+#define WC_FLAGS_ (0x10u | 0x20u | 0x40u | 0x80u | 0x200u | 0x400u)
+static WINAPI __attribute__((noinline)) int wc2mb_other(UINT cp, DWORD flags, LPCWSTR w, int n, LPSTR out, int outlen, LPCSTR def, BOOL *used)
+{
+    if (cp == 42) {
+        if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+        if (def || used) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!outlen) return n;
+        int k = n < outlen ? n : outlen;
+        for (int i = 0; i < k; i++) {
+            if (w[i] < 0x20) out[i] = (char)w[i];
+            else if (w[i] >= 0xF020 && w[i] < 0xF100) out[i] = (char)(w[i] - 0xF000);
+            else { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
+        }
+        if (k < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        return k;
+    }
+    const cp_table *t = tt_cp_find(cp);
+    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    int k = tt_cp_wcstombs(t, flags, w, n, out, outlen, def, used);
+    if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    return k;
+}
 static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wlen, LPSTR out, int outlen, LPCSTR def, BOOL *used)
 {
-    if (!w || !wlen || (!out && outlen) || outlen < 0 || cp > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    /* DISCARDNS SEPCHARS DEFAULTCHAR ERR_INVALID_CHARS COMPOSITECHECK NO_BEST_FIT_CHARS */
-    if (flags & ~(0x10u | 0x20u | 0x40u | 0x80u | 0x200u | 0x400u)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    if (used) *used = FALSE;
-    int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
-    if (cp == 1252 || cp == 28591 || cp == 20127) {
-        char dc = def ? def[0] : '?';
-        int k = !outlen ? 0 : n < outlen ? n : outlen;
-        int scan = outlen ? k : n;   /* lpUsedDefaultChar: the characters converted (all of them for a size query) */
-        for (int i = 0; i < scan; i++) if (w[i] >= 256 && used) *used = TRUE;
-        for (int i = 0; i < k; i++) out[i] = w[i] < 256 ? (char)w[i] : dc;
-        if (outlen && n > outlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        return n;
+    if (!w || !wlen || (!out && outlen) || outlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    int n = wlen < 0 ? len_w(w) + 1 : wlen;
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (cp != CP_UTF8) {
+        if (const cp_table *t = cp == tt_acp ? tt_acp_table : nullptr) {
+            if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+            int k = tt_cp_wcstombs(t, flags, w, n, out, outlen, def, used);
+            if (k >= 0) return k;
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        return wc2mb_other(cp, flags, w, n, out, outlen, def, used);
     }
+    if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (used) *used = FALSE;
     bool invalid = false;
     int k = wide_to_utf8(w, n, outlen ? out : NULL, outlen, &invalid);
     if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -2250,8 +2320,9 @@ static WINAPI WCHAR tt_RtlUpcaseUnicodeChar(WCHAR c) { return uni_case(c, true);
 static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return uni_case(c, false); }
 static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, true); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, true); }
 static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, false); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, false); }
-static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { for (char *p = s; *p; p++) *p = (char)toupper((unsigned char)*p); return s; } return (LPSTR)(uintptr_t)toupper((int)(uintptr_t)s); }
-static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { for (char *p = s; *p; p++) *p = (char)tolower((unsigned char)*p); return s; } return (LPSTR)(uintptr_t)tolower((int)(uintptr_t)s); }
+/* the ANSI code page's case pairs (a single character when the high word is 0) */
+static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
+static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
 
 static WINAPI int tt_lstrlenA(LPCSTR s) { return s ? (int)strlen(s) : 0; }
 static WINAPI int tt_lstrlenW(LPCWSTR s) { return (int)tt_wcslen(s); }
@@ -2267,7 +2338,8 @@ static WINAPI LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { tt_lstrcpyW(d + tt_wcsle
 static WINAPI void tt_OutputDebugStringA(LPCSTR s)
 {
     if (!tt_debug) return;
-    tt_log("OutputDebugString: %s%s", s, (s && *s && s[strlen(s) - 1] == '\n') ? "" : "\n");
+    tt::AU u(s);   /* the ANSI code page, logged as UTF-8 */
+    tt_log("OutputDebugString: %s%s", u.c_str(), (s && *s && s[strlen(s) - 1] == '\n') ? "" : "\n");
     static int dumps;
     if (getenv("TITANIA_RELAY") && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
 }
@@ -2436,8 +2508,6 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetComputerNameA), TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW),
     TT_X(GetLogicalProcessorInformation), TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes),
     TT_X(GetThreadTimes), TT_X(SetThreadExecutionState), TT_X(GetProcessIoCounters), TT_X(GetFirmwareType),
-    TT_X(GetACP), TT_X(GetOEMCP), TT_X(GetConsoleCP), TT_X(GetConsoleOutputCP), TT_X(SetConsoleCP), TT_X(SetConsoleOutputCP),
-    TT_X(IsValidCodePage), TT_X(GetCPInfo), TT_X(IsDBCSLeadByte), TT_X(IsDBCSLeadByteEx),
     TT_X(MultiByteToWideChar), TT_X(WideCharToMultiByte),
 
 

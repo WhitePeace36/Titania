@@ -681,7 +681,7 @@ static LOGFONTW_ lf_from_a(const LOGFONTA_ *a)
 {
     LOGFONTW_ w; memcpy(&w, a, 28);
     memset(w.lfFaceName, 0, sizeof w.lfFaceName);
-    tt_utf8_to_utf16(a->face, -1, w.lfFaceName, 32);
+    if (tt_acp_to_utf16(a->face, -1, w.lfFaceName, 32) < 0) w.lfFaceName[31] = 0;   /* the ANSI code page */
     return w;
 }
 static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf) { if (!lf) return nullptr; LOGFONTW_ w = lf_from_a(lf); return tt_CreateFontIndirectW(&w); }
@@ -699,7 +699,7 @@ static WINAPI HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weig
 static WINAPI HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCSTR face)
 {
-    tt::U16 f(face);
+    tt::A16 f(face);
     return tt_CreateFontW(h, w, esc, orient, weight, italic, underline, strike, charset, outprec, clipprec, quality, pitch, face ? f.c_str() : nullptr);
 }
 
@@ -779,7 +779,7 @@ static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
     WCHAR w[64];
     int r = tt_GetTextFaceW(h, 64, w);
     if (!r) return 0;
-    char b[256]; tt_utf16_to_utf8(w, -1, b, sizeof b);
+    char b[256]; tt_utf16_to_acp(w, -1, b, sizeof b);
     if (!out) return (int)strlen(b) + 1;
     int c = std::min<int>(n - 1, (int)strlen(b));
     if (c < 0) return 0;
@@ -808,14 +808,14 @@ static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
 {
     if (!sz) return FALSE;
     std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
-    tt::U16 w(a.c_str());
+    tt::A16 w(a.c_str());
     return extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, -1, nullptr, nullptr, sz);
 }
 static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, s, n, false, fit ? max : -1, fit, dx, sz); }
 static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
 {
     std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
-    tt::U16 w(a.c_str());
+    tt::A16 w(a.c_str());
     return sz && extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, fit ? max : -1, fit, dx, sz);
 }
 static WINAPI BOOL tt_GetTextExtentPointI(HDC h, const WORD *gi, int n, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, -1, nullptr, nullptr, sz); }
@@ -825,6 +825,23 @@ static WINAPI BOOL tt_GetCharWidth32W(HDC h, UINT first, UINT last, int *out)
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!out || last < first || !dc_font(h, &dc, &font, &f)) return FALSE;
     for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); out[c - first] = dev_to_log_x(dc, render(*fi, gi).adv); }
+    return TRUE;
+}
+/* an ANSI code page character code (a DBCS one as lead << 8 | trail) as UTF-16 */
+static UINT acp_char(UINT c)
+{
+    char b[2]; int n = 0;
+    if (c > 0xFF) b[n++] = (char)(c >> 8);
+    b[n++] = (char)c;
+    WCHAR w[2];
+    return tt_acp_to_utf16(b, n, w, 2) == 1 ? w[0] : c;
+}
+/* GetCharWidth(32)A: a range of ANSI code page characters */
+static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
+{
+    if (!out || last < first) return FALSE;
+    if (tt_cp_is_utf8(tt_acp)) return tt_GetCharWidth32W(h, first, last, out);
+    for (UINT c = first; c <= last; c++) if (!tt_GetCharWidth32W(h, acp_char(c), acp_char(c), out + (c - first))) return FALSE;
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
@@ -856,6 +873,13 @@ static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
     for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); abc_of(dc, *fi, gi, &out[c - first]); }
     return TRUE;
 }
+static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
+{
+    if (!out || last < first) return FALSE;
+    if (tt_cp_is_utf8(tt_acp)) return tt_GetCharABCWidthsW(h, first, last, out);
+    for (UINT c = first; c <= last; c++) if (!tt_GetCharABCWidthsW(h, acp_char(c), acp_char(c), out + (c - first))) return FALSE;   /* the ANSI code page */
+    return TRUE;
+}
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
@@ -883,9 +907,11 @@ static WINAPI DWORD tt_GetGlyphIndicesW(HDC h, LPCWSTR s, int n, WORD *out, DWOR
 }
 static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD flags)
 {
-    std::vector<WCHAR> w((size_t)std::max(n, 0));
-    for (int i = 0; i < n; i++) w[i] = (unsigned char)s[i];
-    return tt_GetGlyphIndicesW(h, w.data(), n, out, flags);
+    /* the ANSI code page: one index per character */
+    std::vector<WCHAR> w((size_t)std::max(n, 0) + 1);
+    int wn = n > 0 && s ? tt_acp_to_utf16(s, n, w.data(), n) : 0;
+    if (wn < 0) wn = 0;
+    return tt_GetGlyphIndicesW(h, w.data(), wn, out, flags);
 }
 static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)
 {
@@ -1173,7 +1199,8 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
 /* opengl.cpp: wglUseFontBitmaps */
 DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat)
 { return tt_GetGlyphOutlineW(h, ch, fmt, (GLYPHMETRICS_ *)gm, n, buf, (const MAT2_ *)mat); }
-static WINAPI DWORD tt_GetGlyphOutlineA(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat) { return tt_GetGlyphOutlineW(h, ch, fmt, gm, n, buf, mat); }
+static WINAPI DWORD tt_GetGlyphOutlineA(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat)
+{ return tt_GetGlyphOutlineW(h, (fmt & 0x80 /* GGO_GLYPH_INDEX */) ? ch : acp_char(ch), fmt, gm, n, buf, mat); }
 
 /* ------------------------------------------------------------------ drawing text */
 
@@ -1281,12 +1308,12 @@ static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
     std::string a(s ? s : "", s ? n : 0);
-    tt::U16 w(a.c_str());
+    tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());
     std::vector<int> wdx;
     if (dx && len != (int)n) {   /* multibyte input: one advance per character */
         int bi = 0;
-        for (int i = 0; i < len; i++) { int sum = 0; int bytes = 1; unsigned char c = (unsigned char)a[bi]; if (c >= 0xF0) bytes = 4; else if (c >= 0xE0) bytes = 3; else if (c >= 0xC0) bytes = 2; for (int k = 0; k < bytes && bi < (int)n; k++) sum += dx[bi++]; wdx.push_back(sum); }
+        for (int i = 0; i < len; i++) { int sum = 0; int bytes = 1; unsigned char c = (unsigned char)a[bi]; if (tt_acp_table) bytes = tt_acp_lead(c) ? 2 : 1; else if (c >= 0xF0) bytes = 4; else if (c >= 0xE0) bytes = 3; else if (c >= 0xC0) bytes = 2; for (int k = 0; k < bytes && bi < (int)n; k++) sum += dx[bi++]; wdx.push_back(sum); }
         dx = wdx.data();
     }
     return text_out(h, x, y, opts, rc, w.c_str(), len, dx);
@@ -1621,8 +1648,8 @@ static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm,
     a_ctx *c = (a_ctx *)l;
     struct { LOGFONTA_ lf; char full[64], style[32], script[32]; } ea = {};
     memcpy(&ea.lf, &e->elfLogFont, 28);
-    tt_utf16_to_utf8(e->elfLogFont.lfFaceName, -1, ea.lf.face, 32);
-    tt_utf16_to_utf8(e->elfFullName, -1, ea.full, 64); tt_utf16_to_utf8(e->elfStyle, -1, ea.style, 32); tt_utf16_to_utf8(e->elfScript, -1, ea.script, 32);
+    tt_utf16_to_acp(e->elfLogFont.lfFaceName, -1, ea.lf.face, 31);   /* the ANSI code page */
+    tt_utf16_to_acp(e->elfFullName, -1, ea.full, 63); tt_utf16_to_acp(e->elfStyle, -1, ea.style, 31); tt_utf16_to_acp(e->elfScript, -1, ea.script, 31);
     uint8_t tma[56 + 40] = {};
     memcpy(tma, &tm->tm, 44); tma[44] = 0x1E; tma[45] = 0xFF; tma[46] = 0x1F; tma[47] = 0x20; memcpy(tma + 48, &tm->tm.tmItalic, 5);
     memcpy(tma + 56, &tm->ntmFlags, 40);
@@ -1728,8 +1755,8 @@ static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
     return r;
 }
 static WINAPI int tt_AddFontResourceW(LPCWSTR name) { return tt_AddFontResourceExW(name, 0, nullptr); }
-static WINAPI int tt_AddFontResourceA(LPCSTR name) { if (!name) return tt_AddFontResourceExW(nullptr, 0, nullptr); tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), 0, nullptr); }
-static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_AddFontResourceExW(nullptr, flags, res); tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), flags, res); }
+static WINAPI int tt_AddFontResourceA(LPCSTR name) { if (!name) return tt_AddFontResourceExW(nullptr, 0, nullptr); tt::A16 w(name); return tt_AddFontResourceExW(w.c_str(), 0, nullptr); }
+static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_AddFontResourceExW(nullptr, flags, res); tt::A16 w(name); return tt_AddFontResourceExW(w.c_str(), flags, res); }
 /* the latest add of that file with the same FR_PRIVATE flag */
 static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
@@ -1746,8 +1773,8 @@ static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res
     return TRUE;
 }
 static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { return tt_RemoveFontResourceExW(name, 0, nullptr); }
-static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name) { if (!name) return tt_RemoveFontResourceExW(nullptr, 0, nullptr); tt::U16 w(name); return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr); }
-static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_RemoveFontResourceExW(nullptr, flags, res); tt::U16 w(name); return tt_RemoveFontResourceExW(w.c_str(), flags, res); }
+static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name) { if (!name) return tt_RemoveFontResourceExW(nullptr, 0, nullptr); tt::A16 w(name); return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr); }
+static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_RemoveFontResourceExW(nullptr, flags, res); tt::A16 w(name); return tt_RemoveFontResourceExW(w.c_str(), flags, res); }
 /* private to the process and never enumerated */
 static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, DWORD *count)
 {
@@ -1909,7 +1936,7 @@ static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt)
 {
     if (!s) return 0;
     std::string a = n < 0 ? std::string(s) : std::string(s, (size_t)n);
-    tt::U16 w(a.c_str());
+    tt::A16 w(a.c_str());
     return tt_DrawTextExW(h, (LPWSTR)w.c_str(), -1, rc, fmt & ~DT_MODIFYSTRING, nullptr);
 }
 static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, void *p) { (void)p; return tt_DrawTextA(h, s, n, rc, fmt); }
@@ -1955,8 +1982,8 @@ TT_EXPORTS("gdi32", gdi_text,
     TT_X(GetTextMetricsW), TT_X(GetTextMetricsA), TT_X(GetTextFaceW), TT_X(GetTextFaceA), TT_X(GetTextExtentPoint32W),
     TT_X(GetTextExtentPoint32A), { "GetTextExtentPointW", (void *)tt_GetTextExtentPoint32W }, { "GetTextExtentPointA", (void *)tt_GetTextExtentPoint32A },
     TT_X(GetTextExtentExPointW), TT_X(GetTextExtentExPointA), TT_X(GetTextExtentPointI), TT_X(GetTextExtentExPointI),
-    TT_X(GetCharWidth32W), { "GetCharWidthW", (void *)tt_GetCharWidth32W }, { "GetCharWidth32A", (void *)tt_GetCharWidth32W }, { "GetCharWidthA", (void *)tt_GetCharWidth32W },
-    TT_X(GetCharWidthI), TT_X(GetCharWidthFloatW), TT_X(GetCharABCWidthsW), { "GetCharABCWidthsA", (void *)tt_GetCharABCWidthsW }, TT_X(GetCharABCWidthsI),
+    TT_X(GetCharWidth32W), { "GetCharWidthW", (void *)tt_GetCharWidth32W }, { "GetCharWidth32A", (void *)tt_GetCharWidth32A }, { "GetCharWidthA", (void *)tt_GetCharWidth32A },
+    TT_X(GetCharWidthI), TT_X(GetCharWidthFloatW), TT_X(GetCharABCWidthsW), TT_X(GetCharABCWidthsA), TT_X(GetCharABCWidthsI),
     TT_X(GetCharABCWidthsFloatW), TT_X(GetGlyphIndicesW), TT_X(GetGlyphIndicesA), TT_X(GetFontData), TT_X(GetFontLanguageInfo),
     TT_X(GetTextCharsetInfo), TT_X(GetTextCharset), TT_X(GetKerningPairsW), TT_X(GetKerningPairsA), { "GetKerningPairs", (void *)tt_GetKerningPairsA }, TT_X(GetFontUnicodeRanges),
     TT_X(GetRasterizerCaps), TT_X(GetOutlineTextMetricsW), TT_X(GetGlyphOutlineW), TT_X(GetGlyphOutlineA),

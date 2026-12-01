@@ -265,7 +265,7 @@ static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT ind
 static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT index)
 {
     if (!file) return nullptr;
-    WCHAR *w = tt_u2w(file, -1); HANDLE r = tt_ExtractIconW(inst, w, index); free(w); return r;
+    WCHAR *w = tt_acp2w(file, -1); HANDLE r = tt_ExtractIconW(inst, w, index); free(w); return r;
 }
 static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
@@ -289,7 +289,7 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
 static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
     if (!file) return 0;
-    WCHAR *w = tt_u2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
+    WCHAR *w = tt_acp2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
 }
 
 TT_EXPORTS("shell32", shfileinfo, TT_X(SHGetFileInfoW), TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))

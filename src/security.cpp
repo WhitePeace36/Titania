@@ -778,7 +778,7 @@ static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name,
 }
 static WINAPI BOOL tt_LookupPrivilegeValueA(const char *sys, const char *name, DWORD *luid)
 {
-    WCHAR *s = sys ? tt_u2w(sys, -1) : NULL, *n = name ? tt_u2w(name, -1) : NULL;
+    WCHAR *s = sys ? tt_acp2w(sys, -1) : NULL, *n = name ? tt_acp2w(name, -1) : NULL;
     BOOL r = tt_LookupPrivilegeValueW(s, n, luid); free(s); free(n); return r;
 }
 static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, WCHAR *name, DWORD *len)
@@ -1271,7 +1271,7 @@ static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *
     (void)sys;
     WCHAR wn[256], wd[256]; DWORD a = 256, b = 256;
     if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, use)) return FALSE;
-    char *un = tt_w2u(wn, -1), *ud = tt_w2u(wd, -1);
+    char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);
     DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud); bool small = false;
     if (!name || *nlen < ln + 1) { *nlen = ln + 1; small = true; } else { memcpy(name, un, ln + 1); *nlen = ln; }
     if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; } else { memcpy(dom, ud, ld + 1); *dlen = ld; }
@@ -2344,7 +2344,7 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
 }
 static WINAPI DWORD tt_GetNamedSecurityInfoW(const WCHAR *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
 { char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = named_security(a, type, what, o, g, d, s, sd); free(a); return r; }
-static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { return named_security(n, type, what, o, g, d, s, sd); }
+static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { return named_security(tt::AU(n), type, what, o, g, d, s, sd); }
 /* the parts given separately, as an absolute descriptor; the PROTECTED/UNPROTECTED flags of the
  * SECURITY_INFORMATION set the P control bit */
 static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
@@ -2399,7 +2399,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
 }
 static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 { char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = set_named_security(a, type, what, o, g, d, s); free(a); return r; }
-static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s) { return set_named_security(n, type, what, o, g, d, s); }
+static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s) { return set_named_security(tt::AU(n), type, what, o, g, d, s); }
 /* SetFileSecurity/SetKernelObjectSecurity: BOOL with the error in GetLastError */
 static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
 {
@@ -2409,7 +2409,7 @@ static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { return set_file_security(f, what, sd); }
+static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { return set_file_security(tt::AU(f), what, sd); }
 static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
@@ -2473,7 +2473,7 @@ static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWO
 }
 static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 { char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = file_security(p, what, sd, len, need); free(p); return r; }
-static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(f, what, sd, len, need); }
+static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(tt::AU(f), what, sd, len, need); }
 static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
     if ((what & 8) && !priv_enabled(8)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
@@ -2602,7 +2602,7 @@ static BOOL efs_target(const char *f)
     if (!ok) { tt_set_last_error(errno == ENOTDIR ? 3 : 2 /* ERROR_FILE_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(f); }
+static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(tt::AU(f)); }
 static WINAPI BOOL tt_DecryptFileW(const WCHAR *f, DWORD reserved)
 { char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = efs_target(p); free(p); (void)reserved; return r; }
 static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status)
@@ -3242,7 +3242,7 @@ static WINAPI DWORD tt_SetEntriesInAclA(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
     std::vector<WCHAR *> names;
     for (EXPLICIT_ACCESS_W_ &e : w)
         if (e.Trustee.TrusteeForm == TRUSTEE_IS_NAME && e.Trustee.ptstrName) {
-            e.Trustee.ptstrName = tt_u2w((const char *)e.Trustee.ptstrName, -1);
+            e.Trustee.ptstrName = tt_acp2w((const char *)e.Trustee.ptstrName, -1);
             names.push_back(e.Trustee.ptstrName);
         }
     DWORD r = tt_SetEntriesInAclW(n, w.data(), old, out);
@@ -3289,7 +3289,7 @@ static WINAPI DWORD tt_GetEffectiveRightsFromAclA(ACL_ *acl, TRUSTEE_W_ *t, DWOR
     if (!t || !mask) return ERROR_INVALID_PARAMETER;
     TRUSTEE_W_ w = *t;
     WCHAR *n = nullptr;
-    if (w.TrusteeForm == TRUSTEE_IS_NAME && w.ptstrName) w.ptstrName = n = tt_u2w((const char *)t->ptstrName, -1);
+    if (w.TrusteeForm == TRUSTEE_IS_NAME && w.ptstrName) w.ptstrName = n = tt_acp2w((const char *)t->ptstrName, -1);
     DWORD r = tt_GetEffectiveRightsFromAclW(acl, &w, mask);
     free(n);
     return r;
@@ -3794,7 +3794,7 @@ static WINAPI BOOL tt_GetCurrentHwProfileA(HW_PROFILE_INFOA_ *info)
     memset(info, 0, sizeof *info);
     info->dwDockInfo = w.dwDockInfo;
     for (int i = 0; i < 38 && w.szHwProfileGuid[i]; i++) info->szHwProfileGuid[i] = (char)w.szHwProfileGuid[i];
-    char *n = tt_w2u(w.szHwProfileName, -1);
+    char *n = tt_w2acp(w.szHwProfileName, -1);
     snprintf(info->szHwProfileName, sizeof info->szHwProfileName, "%s", n ? n : "");
     free(n);
     return TRUE;

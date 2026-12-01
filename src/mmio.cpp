@@ -159,7 +159,7 @@ static HANDLE open_impl(const WCHAR *name, MMIOINFO_ *in, DWORD flags)
 static WINAPI HANDLE tt_mmioOpenW(WCHAR *name, MMIOINFO_ *in, DWORD flags) { return open_impl(name, in, flags); }
 static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
 {
-    WCHAR *w = name ? tt_u2w(name, -1) : nullptr;
+    WCHAR *w = name ? tt_acp2w(name, -1) : nullptr;
     HANDLE h = open_impl(w, in, flags);
     free(w);
     return h;
@@ -403,7 +403,7 @@ static WINAPI FOURCC tt_mmioStringToFOURCCW(const WCHAR *s, UINT flags)
 static WINAPI void *tt_mmioInstallIOProcA(FOURCC f, void *proc, DWORD flags) { (void)f; (void)proc; (void)flags; return nullptr; }
 static WINAPI void *tt_mmioInstallIOProcW(FOURCC f, void *proc, DWORD flags) { (void)f; (void)proc; (void)flags; return nullptr; }
 static WINAPI LRESULT tt_mmioSendMessage(HANDLE h, UINT msg, LPARAM a, LPARAM b) { (void)h; (void)msg; (void)a; (void)b; return MMSYSERR_NOTSUPPORTED; }
-static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags)
+static UINT rename_u8(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags)
 {
     (void)info; (void)flags;
     char *a = tt_win_to_unix(from), *b = tt_win_to_unix(to);
@@ -414,8 +414,9 @@ static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOIN
 static WINAPI UINT tt_mmioRenameW(const WCHAR *from, const WCHAR *to, const MMIOINFO_ *info, DWORD flags)
 {
     tt::U8 a(from), b(to);
-    return tt_mmioRenameA(a.c_str(), b.c_str(), info, flags);
+    return rename_u8(a.c_str(), b.c_str(), info, flags);
 }
+static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags) { tt::AU a(from), b(to); return rename_u8(a, b, info, flags); }
 
 /* ------------------------------------------------------------------ PlaySound A / sndPlaySound */
 
@@ -428,7 +429,7 @@ static WINAPI BOOL tt_PlaySoundA(LPCSTR name, HMODULE mod, DWORD flags)
     if (!playsound_w()) return FALSE;
     bool memory = (flags & 0x4) && (flags & 0x40004) != 0x40004;
     if (!name || memory || (uintptr_t)name < 0x10000) return playsound_w()((LPCWSTR)name, mod, flags);
-    WCHAR *w = tt_u2w(name, -1);
+    WCHAR *w = tt_acp2w(name, -1);
     BOOL r = playsound_w()(w, mod, flags);
     free(w);
     return r;

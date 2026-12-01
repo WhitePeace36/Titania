@@ -233,9 +233,9 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
     if (!a || a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
-    WCHAR *src = a->lpSource ? tt_u2w(a->lpSource, -1) : nullptr;
+    WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
     LPCSTR resa = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXA_, lpResourceName) ? a->lpResourceName : nullptr;
-    WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_u2w(resa, -1) : (WCHAR *)resa;
+    WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_acp2w(resa, -1) : (WCHAR *)resa;
     HANDLE h = create(src, mod, mod ? a->hModule : nullptr, res);
     if (resa && ((uintptr_t)resa >> 16)) free(res);
     free(src);

@@ -474,7 +474,7 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, U
     if (r) return r;
     WAVEOUTCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
-    tt_utf16_to_utf8(w.szPname, -1, a.szPname, 32);
+    tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
     a.szPname[31] = 0;
     a.dwFormats = w.dwFormats; a.wChannels = w.wChannels; a.dwSupport = w.dwSupport;
     memcpy(caps, &a, size < sizeof a ? size : sizeof a);
@@ -824,7 +824,7 @@ static WINAPI MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UIN
     if (r) return r;
     WAVEINCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
-    tt_utf16_to_utf8(w.szPname, -1, a.szPname, 32);
+    tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
     a.szPname[31] = 0;
     a.dwFormats = w.dwFormats; a.wChannels = w.wChannels;
     memcpy(caps, &a, size < sizeof a ? size : sizeof a);
@@ -1424,7 +1424,7 @@ ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr
 }
 
 void copy_w(WCHAR *dst, const char *s, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) dst[i] = (WCHAR)s[i]; dst[i] = 0; }
-void w_to_a(char *dst, const WCHAR *s, int n) { tt_utf16_to_utf8(s, -1, dst, n); dst[n - 1] = 0; }
+void w_to_a(char *dst, const WCHAR *s, int n) { tt_utf16_to_acp(s, -1, dst, n); dst[n - 1] = 0; }
 
 }   // namespace
 

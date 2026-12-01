@@ -514,7 +514,7 @@ static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size,
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExW(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size, DWORD *attrs) { return fw_get(name, guid, buf, size, attrs); }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableW(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size) { return fw_get(name, guid, buf, size, NULL); }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const char *guid, void *buf, DWORD size, DWORD *attrs)
-{ tt::U16 n(name), g(guid); return fw_get(n, g, buf, size, attrs); }
+{ tt::A16 n(name), g(guid); return fw_get(n, g, buf, size, attrs); }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableA(const char *name, const char *guid, void *buf, DWORD size) { return tt_GetFirmwareEnvironmentVariableExA(name, guid, buf, size, NULL); }
 /* writing EFI variables is the host's business: never from a Windows program */
 static BOOL fw_set(void)

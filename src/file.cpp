@@ -222,7 +222,7 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     tt_set_last_error(e);
     return h;
 }
-static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; return create_file_sa(n, a, s, sa, d, f); }
+static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f); }
 static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, sa, d, f); free(p); return h; }
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;
 static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATEFILE2_EXTENDED_PARAMETERS *ep)
@@ -247,6 +247,75 @@ typedef void (WINAPI *io_completion_t)(DWORD, DWORD, void *);
 extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc = nullptr);
 extern int tt_uring_file_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc);
 static bool seekable(int fd) { return lseek(fd, 0, SEEK_CUR) >= 0; }
+/* The terminal speaks UTF-8, a console program its console code pages (the OEM code page unless it
+ * calls SetConsole(Output)CP): bytes written to a terminal std handle are converted from the output
+ * code page, bytes read from the terminal to the input one, as conhost shows and delivers them.
+ * WriteConsoleW writes UTF-8 itself (tt_console_raw). Redirected handles are left alone. */
+__thread bool tt_console_raw;
+static bool console_conv(int fd, bool output)
+{
+    if (fd < 0 || fd > 2 || (output ? fd == 0 : fd != 0) || tt_console_raw) return false;
+    if (tt_console_cp(output) == 65001) return false;
+    static int tty[3] = { -1, -1, -1 };   /* the std descriptors' terminals do not change (as tt_console_written) */
+    if (tty[fd] < 0) tty[fd] = isatty(fd) ? 1 : 0;
+    return tty[fd] == 1;
+}
+static ssize_t console_write(int fd, const void *buf, DWORD n)
+{
+    std::string u;
+    {
+        WCHAR *w = tt_a2w((const char *)buf, (int)n, tt_console_cp(true));
+        char *s = w ? tt_w2u(w, -1) : nullptr;
+        free(w);
+        if (!s) { errno = ENOMEM; return -1; }
+        u = s; free(s);
+    }
+    for (size_t off = 0; off < u.size();) {
+        ssize_t r = write(fd, u.data() + off, u.size() - off);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        off += (size_t)r;
+    }
+    return (ssize_t)n;
+}
+static char console_pending[8];   /* the start of a UTF-8 sequence a read cut off */
+static size_t console_npending;
+static ssize_t console_read(int fd, void *buf, DWORD n)
+{
+    if (!n) return 0;
+    std::vector<char> raw((size_t)n + sizeof console_pending);
+    size_t got = console_npending, end = 0;
+    memcpy(raw.data(), console_pending, got);
+    console_npending = 0;
+    for (;;) {
+        ssize_t r;
+        do r = read(fd, raw.data() + got, n); while (r < 0 && errno == EINTR);
+        if (r < 0) return -1;
+        got += (size_t)r;
+        end = got;   /* an incomplete last sequence waits for the next read */
+        for (size_t k = 1; k <= 3 && k <= got; k++) {
+            unsigned char c = (unsigned char)raw[got - k];
+            if ((c & 0xC0) == 0x80) continue;
+            int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if ((size_t)len > k) end = got - k;
+            break;
+        }
+        if (end || !r) break;   /* something complete, or the end of the input */
+        if (got + n > raw.size()) raw.resize(got + n);
+    }
+    memcpy(console_pending, raw.data() + end, std::min(got - end, sizeof console_pending)); console_npending = std::min(got - end, sizeof console_pending);
+    if (!end) return 0;
+    WCHAR *w = tt_u2w(raw.data(), (int)end);
+    unsigned cp = tt_console_cp(false);
+    int k = w ? tt_utf16_to_mb(cp, w, -1, nullptr, 0) - 1 : 0;   /* without the NUL */
+    if (k > (int)n) k = (int)n;   /* what fits (a longer line loses its end, as a short console buffer would) */
+    if (k > 0) {
+        std::vector<char> o((size_t)k + 8);
+        tt_utf16_to_mb(cp, w, -1, o.data(), (int)o.size());   /* a too-small buffer still gets what fits */
+        memcpy(buf, o.data(), (size_t)k);
+    }
+    free(w);
+    return k > 0 ? k : 0;
+}
 /* Byte-range locks are mandatory for transfers (rules at the lock code below). Testing costs two loads while no
  * process holds a lock: the number of files this process has locks on, and the session's total from the shared
  * hint page (flocks_any reads 1 until the page is mapped, so the first transfer maps it). */
@@ -281,6 +350,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     ssize_t r;
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     if (seek) do r = pread(fd, buf, n, at); while (r < 0 && errno == EINTR);
+    else if (!ov && console_conv(fd, false)) r = console_read(fd, buf, n);
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); tt_set_last_error(e); if (nread) *nread = 0; return FALSE; }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
@@ -326,6 +396,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         do r = pwrite(fd, buf, n, at); while (r < 0 && errno == EINTR);
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
+    else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
     if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;
@@ -509,7 +580,7 @@ static DWORD compressed_size(const char *path, DWORD *hi)
     return (DWORD)st.st_size;
 }
 static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }
-static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(f, hi); }
+static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(tt::AU(f, tt_file_cp()), hi); }
 /* GetVolumePathName: the drive root ("C:\\") or the UNC share ("\\\\server\\share\\") a path lives on */
 template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 {
@@ -1290,8 +1361,8 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
 
 /* ------------------------------------------------------------------ path-based APIs */
 
-#define PATH_API_A(name, body) static WINAPI BOOL tt_##name##A(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
-#define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = tt_##name##A(a); free(a); return r; }
+#define PATH_API_A(name, body) static WINAPI BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
+#define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
 
 static BOOL set_err(int ok) { if (!ok) tt_set_last_error(tt_errno_to_win(errno)); return ok; }
 /* share.cpp's view of attributes and directories */
@@ -1320,7 +1391,7 @@ PATH_API_A(DeleteFile, delete_path(u, false))
 PATH_API_W(DeleteFile)
 PATH_API_A(RemoveDirectory, delete_path(u, true))
 PATH_API_W(RemoveDirectory)
-static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa)
+static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
     char *u = tt_win_to_unix(p);
@@ -1330,10 +1401,10 @@ static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa)
     free(u);
     return r;
 }
-static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = tt_CreateDirectoryA(a, sa); free(a); return r; }
+static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa); free(a); return r; }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
 
-static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p)
+static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
     char *u = tt_win_to_unix(p);
     struct stat st;
@@ -1342,10 +1413,10 @@ static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p)
     free(u);
     return a;
 }
-static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { char *a = tt_w2u(p, -1); DWORD r = tt_GetFileAttributesA(a); free(a); return r; }
+static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { char *a = tt_w2u(p, -1); DWORD r = u8_GetFileAttributes(a); free(a); return r; }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
-static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a)
+static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *u = tt_win_to_unix(p);
@@ -1369,10 +1440,10 @@ static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a)
 static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    char *s = tt_w2u(p, -1); BOOL r = tt_SetFileAttributesA(s, a); free(s); return r;
+    char *s = tt_w2u(p, -1); BOOL r = u8_SetFileAttributes(s, a); free(s); return r;
 }
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
-static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
+static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
     (void)lvl;
     char *u = tt_win_to_unix(p); struct stat st;
@@ -1382,15 +1453,15 @@ static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBU
     d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
     return TRUE;
 }
-static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { char *a = tt_w2u(p, -1); BOOL r = tt_GetFileAttributesExA(a, lvl, d); free(a); return r; }
+static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { char *a = tt_w2u(p, -1); BOOL r = u8_GetFileAttributesEx(a, lvl, d); free(a); return r; }
 
 /* MoveFileEx: an open of the source for DELETE sharing everything, then FileRenameInformation
  * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
-static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail);
-static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags)
+static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
+static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(ua, false); free(ua); return ok; }
@@ -1398,16 +1469,15 @@ static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags)
     NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */);
     free(ua); free(ub);
     if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */))
-        return tt_CopyFileA(a, b, !(flags & 1)) && tt_DeleteFileA(a);
+        return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = tt_MoveFileExA(x, y, f); free(x); free(y); return r; }
-static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
+static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
  * the replacement takes its place. Both steps are renames, so the replace itself is atomic. */
-static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
+static WINAPI BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     (void)flags; (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1423,7 +1493,7 @@ static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR b
 static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags, void *x, void *y)
 {
     char *a = replaced ? tt_w2u(replaced, -1) : NULL, *b = replacement ? tt_w2u(replacement, -1) : NULL, *c = backup ? tt_w2u(backup, -1) : NULL;
-    BOOL r = tt_ReplaceFileA(a, b, c, flags, x, y);
+    BOOL r = u8_ReplaceFile(a, b, c, flags, x, y);
     free(a); free(b); free(c);
     return r;
 }
@@ -1498,10 +1568,10 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
+static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
 static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, nullptr, nullptr, nullptr); }
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
-static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { return copy_file(a, b, f, p, d, c); }
+static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, p, d, c); }
 /* CopyFile2: CopyFileEx with an HRESULT; the COPYFILE2 progress callback is not called (no chunks reported) */
 typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; void *pProgressRoutine, *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
 static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)
@@ -1513,7 +1583,7 @@ static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMET
 
 /* ------------------------------------------------------------------ directories */
 
-static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
+static WINAPI DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
 {
     char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof cwd)) return 0;
     char *w = tt_unix_to_win(cwd); DWORD l = (DWORD)strlen(w);
@@ -1523,23 +1593,26 @@ static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
 }
 static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
 {
-    char tmp[PATH_MAX + 8]; DWORD l = tt_GetCurrentDirectoryA(sizeof tmp, tmp);
+    char tmp[PATH_MAX + 8]; DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
     if (!l) return 0;
     WCHAR *w = tt_u2w(tmp, -1); l = (DWORD)tt_wcslen(w);
     if (l >= n) { free(w); return l + 1; }
     memcpy(buf, w, (l + 1) * 2); free(w);
     return l;
 }
-static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = set_err(chdir(u) == 0); free(u); return r; }
-static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = tt_SetCurrentDirectoryA(a); free(a); return r; }
+static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = set_err(chdir(u) == 0); free(u); return r; }
+static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_SetCurrentDirectory(a); free(a); return r; }
 
-static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n) return l + 1; memcpy(buf, s, l + 1); return l; }
+static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n) return l + 1; memcpy(buf, s, l + 1); return l; }
+/* a UTF-8 path from Titania's internals in a file function's ANSI (or OEM) buffer: its length, or the
+ * size needed with the NUL */
+static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n) { tt::UA a(s, tt_file_cp()); return copy_out_u8(a, buf, n); }
 static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n) { WCHAR *w = tt_u2w(s, -1); DWORD l = (DWORD)tt_wcslen(w); if (l >= n) { free(w); return l + 1; } memcpy(buf, w, (l + 1) * 2); free(w); return l; }
 
-static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char *t = tt_env_get("TEMP"); char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\", t ? t : "C:\\windows\\temp"); free(t); return copy_out_a(p, buf, n); }
-static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf) { char p[MAX_PATH]; tt_GetTempPathA(sizeof p, p); return copy_out_w(p, buf, n); }
+static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf) { char *t = tt_env_get("TEMP"); char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\", t ? t : "C:\\windows\\temp"); free(t); return copy_out_u8(p, buf, n); }
+static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf) { char p[MAX_PATH]; u8_GetTempPath(sizeof p, p); return copy_out_w(p, buf, n); }
 static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }
-static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
+static WINAPI UINT u8_GetTempFileName(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
 {
     static unsigned counter;
     unsigned u = unique ? unique : ((unsigned)getpid() << 8) + ++counter;
@@ -1548,7 +1621,7 @@ static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPST
     return u & 0xFFFF;
 }
 static WINAPI UINT tt_GetTempFileNameW(LPCWSTR dir, LPCWSTR pre, UINT unique, LPWSTR out)
-{ char *d = tt_w2u(dir, -1), *p = tt_w2u(pre, -1), o[MAX_PATH * 2]; UINT r = tt_GetTempFileNameA(d, p, unique, o); copy_out_w(o, out, MAX_PATH); free(d); free(p); return r; }
+{ char *d = tt_w2u(dir, -1), *p = tt_w2u(pre, -1), o[MAX_PATH * 2]; UINT r = u8_GetTempFileName(d, p, unique, o); copy_out_w(o, out, MAX_PATH); free(d); free(p); return r; }
 static WINAPI UINT tt_GetWindowsDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows", b, n); }
 static WINAPI UINT tt_GetWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
 static WINAPI UINT tt_GetSystemDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows\\system32", b, n); }
@@ -1588,17 +1661,17 @@ static void full_path(const char *in, char *out, size_t n)
     bool unc = (in[0] == '\\' || in[0] == '/') && (in[1] == '\\' || in[1] == '/');
     if (in[0] && in[1] == ':' && in[2] != '\\' && in[2] != '/') {
         /* drive-relative ("C:foo", "C:."): the current directory if it is on that drive, else the drive's root */
-        tt_GetCurrentDirectoryA(sizeof cwd, cwd);
+        u8_GetCurrentDirectory(sizeof cwd, cwd);
         if (toupper((unsigned char)cwd[0]) == toupper((unsigned char)in[0]) && cwd[1] == ':') snprintf(out, n, "%s\\%s", cwd, in + 2);
         else snprintf(out, n, "%c:\\%s", in[0], in + 2);
     } else if ((in[0] && in[1] == ':') || unc) snprintf(out, n, "%s", in);
     else if (in[0] == '\\' || in[0] == '/') {
         /* root-relative: the current directory's drive (bug: always C:, so "\\foo" with the current
          * directory on Z: became C:\foo) */
-        if (!tt_GetCurrentDirectoryA(sizeof cwd, cwd)) cwd[0] = 0;
+        if (!u8_GetCurrentDirectory(sizeof cwd, cwd)) cwd[0] = 0;
         snprintf(out, n, "%c:%s", cwd[0] && cwd[1] == ':' ? cwd[0] : 'C', in);
     }
-    else { tt_GetCurrentDirectoryA(sizeof cwd, cwd); snprintf(out, n, "%s\\%s", cwd, in); }
+    else { u8_GetCurrentDirectory(sizeof cwd, cwd); snprintf(out, n, "%s\\%s", cwd, in); }
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
     /* collapse "." and ".." components */
     char *parts[256]; int np = 0; char tmp[MAX_PATH * 4]; snprintf(tmp, sizeof tmp, "%s", out);
@@ -1613,11 +1686,18 @@ static void full_path(const char *in, char *out, size_t n)
     size_t l = strlen(in);
     if (l && (in[l - 1] == '\\' || in[l - 1] == '/') && o && out[o - 1] != '\\' && o + 1 < n) { out[o++] = '\\'; out[o] = 0; }
 }
+/* in the file functions' code page: a backslash may be a DBCS trail byte, so the file part is found
+ * by character */
 static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
 {
-    char full[MAX_PATH * 4]; full_path(in, full, sizeof full);
+    tt::AU u(in, tt_file_cp());
+    char full[MAX_PATH * 4]; full_path(u, full, sizeof full);
     DWORD r = copy_out_a(full, buf, n);
-    if (file && r < n) { char *s = strrchr(buf, '\\'); *file = (s && s[1]) ? s + 1 : NULL; }
+    if (file && r < n) {
+        char *s = NULL;
+        for (char *p = buf; *p; p = (char *)tt_cp_next_char(tt_file_cp(), p)) if (*p == '\\') s = p;
+        *file = (s && s[1]) ? s + 1 : NULL;
+    }
     return r;
 }
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
@@ -1631,7 +1711,7 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
 }
 static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { DWORD l = (DWORD)tt_wcslen(s); if (l >= n) return l + 1; memmove(d, s, (l + 1) * 2); return l; }
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { return tt_GetLongPathNameW(s, d, n); }
-static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n) { return copy_out_a(s, d, n); }
+static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n) { return copy_out_u8(s, d, n); }   /* already in the caller's code page */
 static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r) { (void)r; return 3; /* DRIVE_FIXED */ }
 static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { (void)r; return 3; }
 static WINAPI DWORD tt_GetLogicalDrives(void) { return (1u << 2) | (1u << 25); }   /* C: and Z: */
@@ -1645,7 +1725,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG
     if (free_) *free_ = (ULONGLONG)s.f_bfree * s.f_frsize;
     return TRUE;
 }
-static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f) { WCHAR *w = p ? tt_u2w(p, -1) : NULL; BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f); free(w); return r; }
+static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f) { WCHAR *w = p ? tt_a2w(p, -1, tt_file_cp()) : NULL; BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f); free(w); return r; }
 static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPWSTR fs, DWORD fl)
 {
     (void)r;
@@ -1680,17 +1760,23 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
     }
     return false;
 }
-static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
+static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
 {
     memset(fd, 0, sizeof *fd);
     fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
     unix_to_ft(&st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
     fd->nFileSizeHigh = (DWORD)(st->st_size >> 32); fd->nFileSizeLow = (DWORD)st->st_size;
-    snprintf(fd->cFileName, MAX_PATH, "%s", name);
+}
+/* the name in the file functions' code page (characters it lacks become best fit or '?', as on Windows) */
+static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
+{
+    fill_find_meta(fd, name, st);
+    if (tt_cp_is_utf8(tt_file_cp())) snprintf(fd->cFileName, MAX_PATH, "%s", name);
+    else { tt::A16 w(name, -1, 65001); int k = tt_utf16_to_mb(tt_file_cp(), w, -1, fd->cFileName, MAX_PATH); if (k < 0) fd->cFileName[MAX_PATH - 1] = 0; }
 }
 static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st)
 {
-    WIN32_FIND_DATAA a; fill_find_a(&a, name, st);
+    WIN32_FIND_DATAA a; fill_find_meta(&a, name, st);
     memset(fd, 0, sizeof *fd);
     memcpy(fd, &a, offsetof(WIN32_FIND_DATAA, cFileName));
     tt_utf8_to_utf16(name, -1, fd->cFileName, MAX_PATH - 1);
@@ -1713,7 +1799,7 @@ static tt_object *find_open(const char *wpat)
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
-    tt::Ref o(find_open(pat));
+    tt::Ref o(find_open(tt::AU(pat, tt_file_cp())));
     if (!o) return INVALID_HANDLE_VALUE;
     char name[NAME_MAX + 1]; struct stat st;
     if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
@@ -1755,7 +1841,7 @@ static WINAPI BOOL tt_FindClose(HANDLE h) { return tt_handle_close(h); }
 
 /* ------------------------------------------------------------------ file mappings */
 
-static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
+static WINAPI HANDLE u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
     uint64_t size = ((uint64_t)hi << 32) | lo;
@@ -1792,7 +1878,7 @@ static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DW
     tt_set_last_error(0);
     return tt_handle_alloc_sa(o, sa);   /* file-backed sections keep any name process-private */
 }
-static WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name)
+static WINAPI HANDLE u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
 {
     (void)access;
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
@@ -1807,7 +1893,7 @@ static WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name
     tt_handle_set_access(h, tt_section_access(access));
     return h;
 }
-static WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n) { char *a = tt_w2u(n, -1); HANDLE h = tt_CreateFileMappingA(f, sa, p, hi, lo, a); free(a); return h; }
+static WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n) { char *a = tt_w2u(n, -1); HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a); return h; }
 static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
@@ -1873,7 +1959,7 @@ static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;
 }
-static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = tt_OpenFileMappingA(a, i, u); free(u); return h; }
+static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = u8_OpenFileMapping(a, i, u); free(u); return h; }
 
 /* ------------------------------------------------------------------ pipes (anonymous) */
 
@@ -1885,6 +1971,44 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
     *r = tt_handle_alloc_sa(file_obj(fds[0], NULL), sa); *w = tt_handle_alloc_sa(file_obj(fds[1], NULL), sa);
     return TRUE;
 }
+
+/* ------------------------------------------------------------------ the A functions: the file code page (ANSI, or OEM after
+ * SetFileApisToOEM) to and from the UTF-8 of the implementations above */
+#define FCP tt_file_cp()
+static WINAPI BOOL tt_DeleteFileA(LPCSTR p) { return u8_DeleteFile(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_RemoveDirectoryA(LPCSTR p) { return u8_RemoveDirectory(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { return u8_CreateDirectory(tt::AU(p, FCP), sa); }
+static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { return u8_GetFileAttributes(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { return u8_SetFileAttributes(tt::AU(p, FCP), a); }
+static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d); }
+static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) { tt::AU x(a, FCP), y(b, FCP); return u8_MoveFileEx(x, y, flags); }
+static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
+static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
+{
+    tt::AU a(replaced, FCP), b(replacement, FCP), c(backup, FCP);
+    return u8_ReplaceFile(a, b, c, flags, x, y);
+}
+static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) { tt::AU x(a, FCP), y(b, FCP); return u8_CopyFile(x, y, fail); }
+static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
+{
+    char tmp[PATH_MAX + 8];
+    DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
+    if (!l || l >= sizeof tmp) return 0;
+    return copy_out_a(tmp, buf, n);
+}
+static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
+static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[MAX_PATH * 4]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
+static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
+{
+    tt::AU d(dir, FCP), p(pre, FCP);
+    char o[MAX_PATH * 4];
+    UINT r = u8_GetTempFileName(d, p, unique, o);
+    copy_out_a(o, out, MAX_PATH);
+    return r;
+}
+static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) { return u8_CreateFileMapping(file, sa, prot, hi, lo, tt::AU(name)); }
+static WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name) { return u8_OpenFileMapping(access, inherit, tt::AU(name)); }
+#undef FCP
 
 /* WriteConsole: console_output.cpp */
 static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c) { (void)c; return tt_ReadFile(h, b, n, r, NULL); }

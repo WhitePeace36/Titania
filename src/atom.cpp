@@ -609,7 +609,7 @@ static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
     UINT wl = tt_GlobalGetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
     char t[MAX_ATOM_LEN * 3 + 1];
-    int len = tt_utf16_to_utf8(w, (int)wl, t, (int)sizeof t);
+    int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
     int c = len < count - 1 ? len : count - 1;
     memcpy(buf, t, (size_t)c); buf[c] = 0;
     if (len >= count) { tt_set_last_error(234); return 0; }
@@ -629,7 +629,7 @@ static WINAPI ATOM_ tt_AddAtomA(const char *s)
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
     if (strlen(s) > MAX_ATOM_LEN * 3) { tt_set_last_error(87); return 0; }
-    WCHAR *w = tt_u2w(s, -1);
+    WCHAR *w = tt_acp2w(s, -1);
     if (!w) { tt_set_last_error(87); return 0; }
     bool ok = ok_or_error(local_add(get_local_table(), w, &a));
     free(w);
@@ -646,7 +646,7 @@ static WINAPI ATOM_ tt_FindAtomA(const char *s)
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
     if (strlen(s) > MAX_ATOM_LEN * 3) { tt_set_last_error(87); return 0; }
-    WCHAR *w = tt_u2w(s, -1);
+    WCHAR *w = tt_acp2w(s, -1);
     if (!w) { tt_set_last_error(87); return 0; }
     bool ok = ok_or_error(local_find(get_local_table(), w, &a));
     free(w);
@@ -675,7 +675,7 @@ static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
     UINT wl = tt_GetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
     char t[MAX_ATOM_LEN * 3 + 1];
-    int len = tt_utf16_to_utf8(w, (int)wl, t, (int)sizeof t);
+    int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
     int c = len < count - 1 ? len : count - 1;
     memcpy(buf, t, (size_t)c); buf[c] = 0;
     if (len >= count) { tt_set_last_error(234); return (UINT)c; }

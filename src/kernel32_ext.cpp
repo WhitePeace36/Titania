@@ -62,9 +62,6 @@ int wide_to_ansi(const WCHAR *w, int wlen, char *buf, int len)
 
 /* ------------------------------------------------------------------ small kernel32 functions */
 
-static WINAPI BOOL tt_AreFileApisANSI(void) { return TRUE; }
-static WINAPI void tt_SetFileApisToANSI(void) {}
-static WINAPI void tt_SetFileApisToOEM(void) {}
 /* (a*b)/c with rounding half away from zero; -1 on division by zero or overflow */
 static WINAPI int tt_MulDiv(int a, int b, int c)
 {
@@ -231,7 +228,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
 }
 static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void *sa)
 {
-    WCHAR *l = tt_u2w(link, -1), *t = tt_u2w(target, -1); BOOL r = tt_CreateHardLinkW(l, t, sa); free(l); free(t); return r;
+    WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOL r = tt_CreateHardLinkW(l, t, sa); free(l); free(t); return r;
 }
 /* relative targets stay relative (with '/' separators); absolute ones are translated */
 static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
@@ -250,7 +247,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
 }
 static WINAPI BOOLEAN tt_CreateSymbolicLinkA(const char *link, const char *target, DWORD flags)
 {
-    WCHAR *l = tt_u2w(link, -1), *t = tt_u2w(target, -1); BOOLEAN r = tt_CreateSymbolicLinkW(l, t, flags); free(l); free(t); return r;
+    WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOLEAN r = tt_CreateSymbolicLinkW(l, t, flags); free(l); free(t); return r;
 }
 /* "C:\\\0Z:\\\0\0" from the GetLogicalDrives mask */
 static WINAPI DWORD tt_GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
@@ -321,7 +318,7 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
 }
 static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const char *ext, DWORD len, char *buf, char **part)
 {
-    WCHAR *p = path ? tt_u2w(path, -1) : NULL, *f = file ? tt_u2w(file, -1) : NULL, *e = ext ? tt_u2w(ext, -1) : NULL, w[2048], *wp;
+    WCHAR *p = path ? tt_acp2w(path, -1) : NULL, *f = file ? tt_acp2w(file, -1) : NULL, *e = ext ? tt_acp2w(ext, -1) : NULL, w[2048], *wp;
     DWORD n = tt_SearchPathW(p, f, e, 2048, w, &wp);
     free(p); free(f); free(e);
     if (!n || n >= 2048) return n;
@@ -381,7 +378,7 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     }
     return TRUE;
 }
-static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_u2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
+static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_acp2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 {
     size_t n = tt_wcslen(set_dll_dir);
@@ -549,7 +546,7 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
 {
     WCHAR w[256]; DWORD n = tt_K32GetModuleBaseNameW(p, h, w, 256);
     if (!n || !len) return 0;
-    char *u = tt_w2u(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
+    char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
     memcpy(buf, u, l); buf[l] = 0; free(u);
     return (DWORD)l;
 }
@@ -578,7 +575,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     if (pid && pid != (DWORD)getpid() && !h) {
         WCHAR w[1024]; DWORD n = tt_K32GetModuleFileNameExW(p, NULL, w, 1024);
         if (!n || !len) return 0;
-        char *u = tt_w2u(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
+        char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
         memcpy(buf, u, l); buf[l] = 0; free(u);
         return (DWORD)l;
     }
@@ -828,13 +825,13 @@ static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEM
 { return time_format(tt_nls_from_name(loc), flags, t, fmt, buf, len); }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
-    WCHAR *f = fmt ? tt_u2w(fmt, -1) : NULL, w[512];
+    WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
     return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
-    WCHAR *f = fmt ? tt_u2w(fmt, -1) : NULL, w[512];
+    WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetTimeFormatW(lcid, flags, t, f, w, 512); free(f);
     return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
 }
@@ -1334,7 +1331,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
 {
     WCHAR w[1024]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 1024);
     if (!n) return 0;
-    char *u = tt_w2u(w, -1); DWORD l = (DWORD)strlen(u), c = l < size ? l : (size ? size - 1 : 0);
+    char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u), c = l < size ? l : (size ? size - 1 : 0);
     if (size) { memcpy(buf, u, c); buf[c] = 0; }
     free(u);
     return c;
@@ -1465,10 +1462,8 @@ static WINAPI DWORD tt_NetUserGetInfo(const WCHAR *server, const WCHAR *user, DW
     (void)server;
     if (!buf) return ERROR_INVALID_PARAMETER;
     *buf = NULL;
-    char me[256] = "user";
-    typedef BOOL (WINAPI *gun_t)(char *, DWORD *);
-    static gun_t gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameA");
-    DWORD n = sizeof me; if (gun) gun(me, &n);
+    char me[256] = "user";   /* UTF-8, as GetUserName has it */
+    if (const char *e = getenv("USER")) snprintf(me, sizeof me, "%s", e);
     char *u = user ? tt_w2u(user, -1) : NULL;
     bool self = !u || !strcasecmp(u, me);
     free(u);
@@ -1639,7 +1634,7 @@ TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadU
     TT_X(SetProcessPreferredUILanguages))
 
 TT_EXPORTS("kernel32", kernel32_ext,
-    TT_X(AreFileApisANSI), TT_X(SetFileApisToANSI), TT_X(SetFileApisToOEM), TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),
+    TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),
     TT_X(SetThreadStackGuarantee), TT_X(GetThreadGroupAffinity), TT_X(SetThreadGroupAffinity), TT_X(GetProcessGroupAffinity),
     TT_X(GetActiveProcessorGroupCount), TT_X(GetMaximumProcessorGroupCount), TT_X(GetActiveProcessorCount),
     TT_X(GetMaximumProcessorCount), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx), TT_X(GetThreadIdealProcessorEx),
@@ -1736,7 +1731,7 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
 static WINAPI BOOL tt_GetBinaryTypeA(const char *name, DWORD *type)
 {
     if (!name || !type) { tt_set_last_error(87); return FALSE; }
-    WCHAR *w = tt_u2w(name, -1);
+    WCHAR *w = tt_acp2w(name, -1);
     BOOL r = tt_GetBinaryTypeW(w, type);
     DWORD e = tt_get_last_error();
     free(w);

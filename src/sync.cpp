@@ -1397,22 +1397,25 @@ static HANDLE open_named(const char *name, int type)
     return tt_handle_alloc(o);
 }
 
-static WINAPI HANDLE tt_CreateEventA(void *sa, BOOL manual, BOOL initial, LPCSTR name)
+static WINAPI HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name)
 {
     tt_object *o = tt_object_new(TT_OBJ_EVENT);
     tt_evs(o)->manual = manual; tt_evs(o)->signaled = initial;
     return create_named(o, name, TT_OBJ_EVENT, sa);
 }
 static WINAPI HANDLE tt_CreateEventW(void *sa, BOOL manual, BOOL initial, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = tt_CreateEventA(sa, manual, initial, n); free(n); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, manual, initial, n); free(n); return h; }
 static WINAPI HANDLE tt_CreateEventExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
 { (void)access; return tt_CreateEventW(sa, (flags & 1) != 0, (flags & 2) != 0, name); }
+/* the A functions: object names in the ANSI code page */
+static WINAPI HANDLE tt_CreateEventA(void *sa, BOOL manual, BOOL initial, LPCSTR name) { return u8_CreateEvent(sa, manual, initial, tt::AU(name)); }
 static WINAPI HANDLE tt_CreateEventExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ (void)access; return tt_CreateEventA(sa, (flags & 1) != 0, (flags & 2) != 0, name); }
-static WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name)
+{ (void)access; return u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name)); }
+static WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name);
+static WINAPI HANDLE u8_OpenEvent(DWORD access, BOOL inherit, LPCSTR name)
 { (void)access; HANDLE h = open_named(name, TT_OBJ_EVENT); if (h && inherit) tt_handle_set_flags(h, 1, 1); return h; }
 static WINAPI HANDLE tt_OpenEventW(DWORD access, BOOL inherit, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = tt_OpenEventA(access, inherit, n); free(n); return h; }
+{ char *n = tt_w2u(name, -1); HANDLE h = u8_OpenEvent(access, inherit, n); free(n); return h; }
 
 /* op: 0 SetEvent, 1 ResetEvent, 2 PulseEvent (satisfies the threads waiting right now, then resets) */
 static TT_AI BOOL event_op(HANDLE h, int op)
@@ -1434,7 +1437,7 @@ static WINAPI BOOL tt_SetEvent(HANDLE h) { return event_op(h, 0); }
 static WINAPI BOOL tt_ResetEvent(HANDLE h) { return event_op(h, 1); }
 static WINAPI BOOL tt_PulseEvent(HANDLE h) { return event_op(h, 2); }
 
-static WINAPI HANDLE tt_CreateMutexA(void *sa, BOOL owned, LPCSTR name)
+static WINAPI HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name)
 {
     tt_object *o = tt_object_new(TT_OBJ_MUTEX);
     tt_thread *me = tt_current();
@@ -1449,13 +1452,13 @@ static WINAPI HANDLE tt_CreateMutexA(void *sa, BOOL owned, LPCSTR name)
     }
     return h;
 }
-static WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = tt_CreateMutexA(sa, owned, n); free(n); return h; }
+static WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, owned, n); free(n); return h; }
 static WINAPI HANDLE tt_CreateMutexExW(void *sa, LPCWSTR name, DWORD flags, DWORD access) { (void)access; return tt_CreateMutexW(sa, flags & 1, name); }
 static WINAPI HANDLE tt_OpenMutexW(DWORD a, BOOL i, LPCWSTR name)
 { (void)a; char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX); free(n); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
-static WINAPI HANDLE tt_OpenMutexA(DWORD a, BOOL i, LPCSTR name) { (void)a; HANDLE h = open_named(name, TT_OBJ_MUTEX); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
-static WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name) { (void)a; HANDLE h = open_named(name, TT_OBJ_SEMAPHORE); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
-static WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = tt_OpenSemaphoreA(a, i, n); free(n); return h; }
+static WINAPI HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { (void)a; HANDLE h = open_named(name, TT_OBJ_MUTEX); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
+static WINAPI HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { (void)a; HANDLE h = open_named(name, TT_OBJ_SEMAPHORE); if (h && i) tt_handle_set_flags(h, 1, 1); return h; }
+static WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = u8_OpenSemaphore(a, i, n); free(n); return h; }
 static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
 {
     tt_object *o = href(h, TT_OBJ_MUTEX);
@@ -1479,14 +1482,19 @@ static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
     return ok;
 }
 
-static WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG max, LPCSTR name)
+static WINAPI HANDLE u8_CreateSemaphore(void *sa, LONG init, LONG max, LPCSTR name)
 {
     if (max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_SEMAPHORE);
     tt_sms(o)->count = init; tt_sms(o)->max = max;
     return create_named(o, name, TT_OBJ_SEMAPHORE, sa);
 }
-static WINAPI HANDLE tt_CreateSemaphoreW(void *sa, LONG init, LONG max, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = tt_CreateSemaphoreA(sa, init, max, n); free(n); return h; }
+static WINAPI HANDLE tt_CreateSemaphoreW(void *sa, LONG init, LONG max, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n); free(n); return h; }
+static WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name) { return u8_OpenEvent(access, inherit, tt::AU(name)); }
+static WINAPI HANDLE tt_CreateMutexA(void *sa, BOOL owned, LPCSTR name) { return u8_CreateMutex(sa, owned, tt::AU(name)); }
+static WINAPI HANDLE tt_OpenMutexA(DWORD a, BOOL i, LPCSTR name) { return u8_OpenMutex(a, i, tt::AU(name)); }
+static WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG max, LPCSTR name) { return u8_CreateSemaphore(sa, init, max, tt::AU(name)); }
+static WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name) { return u8_OpenSemaphore(a, i, tt::AU(name)); }
 static WINAPI HANDLE tt_CreateSemaphoreExW(void *sa, LONG init, LONG max, LPCWSTR name, DWORD f, DWORD a) { (void)f; (void)a; return tt_CreateSemaphoreW(sa, init, max, name); }
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
@@ -1664,7 +1672,7 @@ static WINAPI HANDLE tt_OpenWaitableTimerW(DWORD access, BOOL inherit, LPCWSTR n
     return h;
 }
 static WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inherit, LPCSTR name)
-{ WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_OpenWaitableTimerW(access, inherit, w); free(w); return h; }
+{ WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = tt_OpenWaitableTimerW(access, inherit, w); free(w); return h; }
 /* CREATE_WAITABLE_TIMER_MANUAL_RESET 1, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2 (every timer
  * here is high resolution) */
 static WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
@@ -1674,9 +1682,9 @@ static WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD fla
     return tt_CreateWaitableTimerW(sa, flags & 1, name);
 }
 static WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, LPCSTR name)
-{ WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerW(sa, manual, w); free(w); return h; }
+{ WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerW(sa, manual, w); free(w); return h; }
 static WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerExW(sa, w, flags, access); free(w); return h; }
+{ WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerExW(sa, w, flags, access); free(w); return h; }
 
 /* due: 100 ns units, negative = relative, positive = absolute UTC FILETIME; period in ms */
 static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)

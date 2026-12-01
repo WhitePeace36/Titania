@@ -119,6 +119,11 @@ $(BUILD)/%.d: ;
 $(BUILD)/seh_asm.o: src/seh_asm.S | $(BUILD)
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
 
+# code page tables from Microsoft's best-fit data (gen/codepages/*.txt, see gen/gen_codepages.py)
+$(BUILD)/codepage_tables.inc: gen/gen_codepages.py $(wildcard gen/codepages/*.txt) | $(BUILD)
+	python3 gen/gen_codepages.py $@
+$(BUILD)/codepage.o: $(BUILD)/codepage_tables.inc
+
 # Vulkan bridge thunks are generated from the vendored Vulkan headers (third_party/vulkan)
 VK_CORE := third_party/vulkan/vulkan/vulkan_core.h
 # i386: stdcall thunks with Windows <-> Linux struct layout conversion (gen_vulkan32.py)
@@ -159,7 +164,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check dpi dpi_pm dpi_sys msgqueue
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check dpi dpi_pm dpi_sys msgqueue
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -278,6 +283,10 @@ $(BUILD)/tests/files.exe: tests/files.c $(BUILD)/tests/fakedll.dll | $(BUILD)/te
 $(BUILD)/tests/rtl.exe: tests/rtl.c tests/rtl.rc $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/rtl_rc.o tests/rtl.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/rtl_rc.o $(TEST_LIBS)
+# codepage.exe with a manifest that asks for the UTF-8 ANSI code page
+$(BUILD)/tests/codepage_utf8.exe: tests/codepage.c tests/codepage_utf8.rc tests/codepage_utf8.manifest | $(BUILD)/tests
+	$(WINDRES) -I tests -o $(BUILD)/tests/codepage_utf8_rc.o tests/codepage_utf8.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/codepage_utf8_rc.o $(TEST_LIBS)
 # the VC++ redistributable stand-in (tests/vcredist.sh), with a version resource
 $(BUILD)/tests/vcredist_fake.exe: tests/vcredist_fake.c tests/vcredist_fake.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/vcredist_fake_rc.o tests/vcredist_fake.rc

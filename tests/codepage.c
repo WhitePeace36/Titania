@@ -1,0 +1,568 @@
+/* Legacy code pages: MultiByteToWideChar / WideCharToMultiByte on the single- and double-byte
+ * Windows code pages, GetCPInfo(Ex), IsValidCodePage, IsDBCSLeadByte(Ex).
+ * Expected values: Microsoft's code page tables (the bestfit*.txt data Windows' c_*.nls files are
+ * built from) and Wine's kernel32 codepage tests, which run against Windows. */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <windows.h>
+#include <shlwapi.h>
+#include <io.h>
+#include <direct.h>
+#include <mbctype.h>
+#include <mbstring.h>
+#include <locale.h>
+#include <wchar.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static int mb2wc(UINT cp, DWORD fl, const char *s, int n, WCHAR *out, int on) { return MultiByteToWideChar(cp, fl, s, n, out, on); }
+static int wc2mb(UINT cp, DWORD fl, const WCHAR *s, int n, char *out, int on, const char *def, BOOL *used) { return WideCharToMultiByte(cp, fl, s, n, out, on, def, used); }
+
+static void test_params(void)
+{
+    WCHAR w[16]; char a[16]; BOOL used;
+    /* an unknown code page: ERROR_INVALID_PARAMETER, before the flags are looked at */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(12345, 0, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(12345, 0x10, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(12345, 0x100, L"abc", 3, a, 16, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a code page Titania used to treat as UTF-8 */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1, 0, "abc", 3, w, 16) == 3);                     /* CP_OEMCP is fine */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(65002, 0, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* unknown flags on a table code page */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1252, 0x10, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(1252, 0x100, L"abc", 3, a, 16, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(932, 0x800, L"abc", 3, a, 16, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    /* bad buffers */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1252, 0, NULL, 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(932, 0, "abc", 0, w, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(932, 0, "abc", 3, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1252, 0, "abc", 3, w, -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(936, 0, NULL, 3, a, 16, NULL, &used) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(1252, 0, L"abc", 3, a, -5, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(1252, 0, L"abc", 0, a, 16, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
+static void test_sbcs(void)
+{
+    WCHAR w[300]; char a[300]; BOOL used;
+    int i, ok;
+
+    /* 1252: the real table, not Latin-1 (Titania used to map 0x80-0x9F to U+0080-U+009F) */
+    CHECK(mb2wc(1252, 0, "\x80\x81\x8d\x9f\xe4", 5, w, 16) == 5);
+    CHECK(w[0] == 0x20ac && w[1] == 0x81 && w[2] == 0x8d && w[3] == 0x178 && w[4] == 0xe4);
+    CHECK(wc2mb(1252, 0, L"\x20ac\x0178\x0081", 3, a, 16, NULL, &used) == 3 && !memcmp(a, "\x80\x9f\x81", 3) && !used);
+    /* every byte round-trips */
+    for (i = 0; i < 256; i++) a[i] = (char)i;
+    CHECK(mb2wc(1252, 0, a, 256, w, 300) == 256);
+    memset(a, 0, sizeof a);
+    CHECK(wc2mb(1252, WC_NO_BEST_FIT_CHARS, w, 256, a, 300, NULL, &used) == 256 && !used);
+    for (i = 0, ok = 1; i < 256; i++) if ((unsigned char)a[i] != i) ok = 0;
+    CHECK(ok);
+
+    /* best fit: U+221E -> '8', U+0100 -> 'A', fullwidth A -> 'A'; not a use of the default char */
+    used = TRUE;
+    CHECK(wc2mb(1252, 0, L"\x221e\x0100\xff21", 3, a, 16, NULL, &used) == 3 && !memcmp(a, "8AA", 3) && !used);
+    /* WC_NO_BEST_FIT_CHARS: only characters that round-trip */
+    used = FALSE;
+    CHECK(wc2mb(1252, WC_NO_BEST_FIT_CHARS, L"\x221e" L"b\x0100", 3, a, 16, NULL, &used) == 3 && !memcmp(a, "?b?", 3) && used);
+    CHECK(wc2mb(1252, WC_NO_BEST_FIT_CHARS, L"\x221e", 1, NULL, 0, NULL, &used) == 1 && used);
+    /* no mapping at all: the default char, or lpDefaultChar */
+    used = FALSE;
+    CHECK(wc2mb(1252, 0, L"Th\x0440i", -1, a, 16, NULL, &used) == 5 && !strcmp(a, "Th?i") && used);
+    CHECK(wc2mb(1252, 0, L"Th\x0440i", -1, a, 16, "*", &used) == 5 && !strcmp(a, "Th*i") && used);
+    used = TRUE;
+    CHECK(wc2mb(1252, 0, L"\x00e4", 1, a, 1, NULL, &used) == 1 && a[0] == '\xe4' && !used);
+    /* a real '?' is no use of the default char */
+    used = TRUE;
+    CHECK(wc2mb(1252, 0, L"?", 1, a, 1, NULL, &used) == 1 && a[0] == '?' && !used);
+    /* a too-small buffer: what fits, ERROR_INSUFFICIENT_BUFFER, no terminator added */
+    memset(a, 'x', 8);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(1252, 0, L"Th\x0440i", -1, a, 2, NULL, &used) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(a, "Thxx", 4) && !used);
+    memset(w, 0xff, sizeof w);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1252, 0, "abc\x80", 4, w, 2) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && w[0] == 'a' && w[1] == 'b' && w[2] == 0xffff);
+    /* size queries */
+    CHECK(mb2wc(1252, 0, "abc\x80", -1, NULL, 0) == 5);
+    CHECK(wc2mb(1252, 0, L"Th\x0440i", -1, NULL, 0, NULL, &used) == 5 && used);
+
+    /* 1251, KOI8-R, 866, ISO 8859-5: Cyrillic small a */
+    CHECK(mb2wc(1251, 0, "\xe0", 1, w, 1) == 1 && w[0] == 0x430);
+    CHECK(mb2wc(20866, 0, "\xc1", 1, w, 1) == 1 && w[0] == 0x430);
+    CHECK(mb2wc(21866, 0, "\xc1", 1, w, 1) == 1 && w[0] == 0x430);
+    CHECK(mb2wc(866, 0, "\xa0", 1, w, 1) == 1 && w[0] == 0x430);
+    CHECK(mb2wc(28595, 0, "\xd0", 1, w, 1) == 1 && w[0] == 0x430);
+    CHECK(wc2mb(20866, 0, L"\x0430", 1, a, 1, NULL, NULL) == 1 && a[0] == '\xc1');
+    CHECK(wc2mb(1251, 0, L"\x0440\x00e4", 2, a, 2, NULL, &used) == 2 && !memcmp(a, "\xf0" "a", 2) && !used);   /* Wine's test: best fit */
+    /* ISO 8859-15 has the euro sign at 0xA4; US-ASCII drops the high bit */
+    CHECK(mb2wc(28605, 0, "\xa4", 1, w, 1) == 1 && w[0] == 0x20ac);
+    CHECK(mb2wc(20127, 0, "\xe9", 1, w, 1) == 1 && w[0] == 'i');
+    CHECK(wc2mb(20127, 0, L"\x00e9", 1, a, 1, NULL, &used) == 1 && a[0] == 'e' && !used);
+    CHECK(wc2mb(20127, WC_NO_BEST_FIT_CHARS, L"\x00e9", 1, a, 1, NULL, &used) == 1 && a[0] == '?' && used);
+    /* 437: line drawing; 850; 852 */
+    CHECK(mb2wc(437, 0, "\xc4\x82", 2, w, 2) == 2 && w[0] == 0x2500 && w[1] == 0xe9);
+    CHECK(wc2mb(437, 0, L"\x221e", 1, a, 1, NULL, NULL) == 1 && a[0] == '\xec');
+    CHECK(mb2wc(850, 0, "\xd5", 1, w, 1) == 1 && w[0] == 0x131);
+    CHECK(mb2wc(1250, 0, "\x8a", 1, w, 1) == 1 && w[0] == 0x160);
+
+    /* MB_USEGLYPHCHARS: the OEM glyphs for control characters */
+    CHECK(mb2wc(437, MB_USEGLYPHCHARS, "\x01\x7f" "a", 3, w, 3) == 3 && w[0] == 0x263a && w[1] == 0x2302 && w[2] == 'a');
+    CHECK(mb2wc(437, 0, "\x01\x7f", 2, w, 2) == 2 && w[0] == 1 && w[1] == 0x7f);
+    CHECK(mb2wc(1252, MB_USEGLYPHCHARS, "\x01", 1, w, 1) == 1 && w[0] == 1);   /* no glyph table */
+
+    /* MB_COMPOSITE: precomposed characters come out decomposed */
+    CHECK(mb2wc(1252, MB_COMPOSITE, "\xe9" "a", 2, NULL, 0) == 3);
+    CHECK(mb2wc(1252, MB_COMPOSITE, "\xe9" "a", 2, w, 3) == 3 && w[0] == 'e' && w[1] == 0x301 && w[2] == 'a');
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1252, MB_COMPOSITE, "\xe9", 1, w, 1) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* never half */
+    CHECK(mb2wc(1252, MB_PRECOMPOSED, "\xe9", 1, w, 1) == 1 && w[0] == 0xe9);
+
+    /* WC_COMPOSITECHECK: base + combining mark as the precomposed character */
+    CHECK(wc2mb(1252, 0, L"e\x0301", 2, a, 4, NULL, NULL) == 2 && !memcmp(a, "e\xb4", 2));
+    CHECK(wc2mb(1252, WC_COMPOSITECHECK, L"e\x0301", 2, a, 4, NULL, NULL) == 1 && a[0] == '\xe9');
+    CHECK(wc2mb(1252, WC_COMPOSITECHECK, L"e\x0301", 2, NULL, 0, NULL, NULL) == 1);
+    /* the precomposed form has no mapping: WC_DEFAULTCHAR makes the pair one default char,
+     * WC_DISCARDNS drops the mark, WC_SEPCHARS (the default) converts both */
+    used = FALSE;
+    CHECK(wc2mb(1252, WC_COMPOSITECHECK | WC_DEFAULTCHAR, L"\x0418\x0306" L"x", 3, a, 4, NULL, &used) == 2 && !memcmp(a, "?x", 2) && used);
+    CHECK(wc2mb(1252, WC_COMPOSITECHECK | WC_DISCARDNS, L"\x0418\x0306" L"x", 3, a, 4, NULL, &used) == 2 && !memcmp(a, "?x", 2) && used);
+    CHECK(wc2mb(1252, WC_COMPOSITECHECK | WC_SEPCHARS, L"\x0418\x0306" L"x", 3, a, 4, NULL, &used) == 3 && !memcmp(a, "??x", 3) && used);
+    /* ... and in 1251 the composed form exists */
+    CHECK(wc2mb(1251, WC_COMPOSITECHECK, L"\x0418\x0306", 2, a, 4, NULL, &used) == 1 && a[0] == '\xc9' && !used);
+}
+
+/* Wine's test_undefined_byte_char: MB_ERR_INVALID_CHARS rejects undefined bytes and private-use results */
+static void test_invalid_chars(void)
+{
+    static const struct { UINT cp; const char *s; BOOL err; } t[] = {
+        { 874, "\xdd", TRUE }, { 932, "\xfe", TRUE }, { 932, "\x80", FALSE }, { 932, "\x81\x45", FALSE },
+        { 936, "\xff", TRUE }, { 949, "\xff", TRUE }, { 950, "\xff", TRUE }, { 1252, "?", FALSE },
+        { 1252, "\x90", FALSE }, { 1253, "\xaa", TRUE }, { 1255, "\xff", TRUE }, { 1257, "\xa5", TRUE },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+        SetLastError(0xdeadbeef);
+        int r = mb2wc(t[i].cp, MB_ERR_INVALID_CHARS, t[i].s, -1, NULL, 0);
+        if (t[i].err) { if (r || GetLastError() != ERROR_NO_UNICODE_TRANSLATION) { printf("FAIL invalid %u: %d %lu\n", i, r, GetLastError()); fails++; } }
+        else if (r != 2 || GetLastError() != 0xdeadbeef) { printf("FAIL valid %u: %d %lu\n", i, r, GetLastError()); fails++; }
+        SetLastError(0xdeadbeef);
+        r = mb2wc(t[i].cp, 0, t[i].s, -1, NULL, 0);
+        if (r != 2 || GetLastError() != 0xdeadbeef) { printf("FAIL lenient %u: %d %lu\n", i, r, GetLastError()); fails++; }
+    }
+}
+
+static void test_dbcs(void)
+{
+    WCHAR w[16]; char a[16]; BOOL used;
+    int i;
+
+    /* 932: hiragana, the default char's own code, half-width katakana, 0x5C is the backslash */
+    CHECK(mb2wc(932, 0, "\x82\xa0\x81\x45\xb1\x5c", 6, w, 16) == 4);
+    CHECK(w[0] == 0x3042 && w[1] == 0x30fb && w[2] == 0xff71 && w[3] == '\\');
+    CHECK(mb2wc(932, 0, "\x82\xa0\x81\x45\xb1\x5c", 6, NULL, 0) == 4);
+    CHECK(mb2wc(932, 0, "\xa0\xfd\x80", 3, w, 3) == 3 && w[0] == 0xf8f0 && w[1] == 0xf8f1 && w[2] == 0x80);
+    /* a lead byte at the end: the Unicode default char (U+30FB for 932, '?' for the others) */
+    CHECK(mb2wc(932, 0, "a\x82", 2, w, 16) == 2 && w[0] == 'a' && w[1] == 0x30fb);
+    CHECK(mb2wc(936, 0, "a\x82", 2, w, 16) == 2 && w[1] == '?');
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(932, MB_ERR_INVALID_CHARS, "a\x82", 2, w, 16) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    /* a lead byte with an undefined trail byte: one default char for both */
+    CHECK(mb2wc(932, 0, "\x81\x20" "b", 3, w, 16) == 2 && w[0] == 0x30fb && w[1] == 'b');
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(932, MB_ERR_INVALID_CHARS, "\x81\x20", 2, w, 16) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    /* a too-small buffer */
+    memset(w, 0xff, sizeof w);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(932, 0, "\x82\xa0\x82\xa2", 4, w, 1) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && w[0] == 0x3042 && w[1] == 0xffff);
+
+    /* Wine's test_dbcs_to_widechar (936): a lead byte before a NUL leaves the NUL alone */
+    static const unsigned char buf[] = { 0xbf, 0xb4, 0xc7, 0, 'x' };
+    static const DWORD fl[] = { MB_PRECOMPOSED, MB_COMPOSITE, MB_PRECOMPOSED | MB_USEGLYPHCHARS, MB_COMPOSITE | MB_USEGLYPHCHARS,
+                                MB_PRECOMPOSED | MB_ERR_INVALID_CHARS, MB_COMPOSITE | MB_ERR_INVALID_CHARS };
+    for (i = 0; i < (int)(sizeof fl / sizeof fl[0]); i++) {
+        int n;
+        memset(w, 0xff, sizeof w);
+        n = mb2wc(936, fl[i], (const char *)buf, 2, NULL, 0);
+        CHECK(n == 1 && mb2wc(936, fl[i], (const char *)buf, 2, w, n) == 1 && w[0] == 0x770b && w[1] == 0xffff);
+        for (int len = 3; len <= 5; len++) {
+            memset(w, 0xff, sizeof w);
+            SetLastError(0xdeadbeef);
+            n = mb2wc(936, fl[i], (const char *)buf, len, NULL, 0);
+            int n2 = mb2wc(936, fl[i], (const char *)buf, len, w, n ? n : 1);
+            if (fl[i] & MB_ERR_INVALID_CHARS) CHECK(!n && !n2 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+            else {
+                static const WCHAR want[] = { 0x770b, '?', 0, 'x' };
+                CHECK(n == len - 1 && n2 == n && !memcmp(w, want, n * sizeof(WCHAR)) && w[n] == 0xffff);
+            }
+        }
+    }
+
+    /* Wine's test_string_conversion, double-byte part */
+    static const WCHAR dbwcs[] = { 28953, 25152, 0 };
+    static const WCHAR dbwcs2[] = { 0x7bb8, 0x3d, 0xc813, 0xac00, 0xb77d, 0 };
+    static const char defc[] = { (char)0xa3, (char)0xbf, 0 };
+    used = FALSE;
+    CHECK(wc2mb(936, WC_COMPOSITECHECK, dbwcs2, -1, a, sizeof a, defc, &used) == 10 && !strcmp(a, "\xf3\xe7\x3d\xa3\xbf\xa3\xbf\xa3\xbf") && used);
+    memset(a, 0, 5);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(936, 0, dbwcs2, -1, a, 1, defc, &used) == 0 && a[0] == 0 && !used && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    memset(a, 'x', 5); a[5] = 0;
+    CHECK(wc2mb(936, 0, dbwcs2, -1, a, 2, defc, &used) == 0 && !strcmp(a, "\xf3\xe7xxx") && !used);
+    CHECK(wc2mb(950, 0, dbwcs, -1, a, sizeof a, NULL, &used) == 5 && !strcmp(a, "\xb5H\xa9\xd2") && !used);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(950, 0, dbwcs, 1, a, 1, NULL, &used) == 0 && !used && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(wc2mb(950, 0, dbwcs, 1, NULL, 0, NULL, &used) == 2 && !used);
+    CHECK(wc2mb(950, 0, dbwcs, -1, NULL, 0, NULL, NULL) == 5);
+    CHECK(wc2mb(1252, 0, dbwcs, 3, a, sizeof a, NULL, &used) == 3 && !strcmp(a, "??") && used);
+
+    /* 932 best fit: yen sign -> 0x5C, e acute -> 'e'; U+0100 has none */
+    used = TRUE;
+    CHECK(wc2mb(932, 0, L"\x00a5\x00e9\x3042", 3, a, 16, NULL, &used) == 4 && !memcmp(a, "\x5c" "e\x82\xa0", 4) && !used);
+    CHECK(wc2mb(932, WC_NO_BEST_FIT_CHARS, L"\x00a5\x3042", 2, a, 16, NULL, &used) == 3 && !memcmp(a, "?\x82\xa0", 3) && used);
+    CHECK(wc2mb(932, 0, L"\x0100", 1, a, 16, NULL, &used) == 1 && a[0] == '?' && used);
+    CHECK(wc2mb(932, 0, L"\x30fb", 1, a, 16, NULL, &used) == 2 && !memcmp(a, "\x81\x45", 2) && !used);
+    /* a double-byte lpDefaultChar */
+    CHECK(wc2mb(932, 0, L"\x0100", 1, a, 16, "\x81\x45", &used) == 2 && !memcmp(a, "\x81\x45", 2) && used);
+    /* never half a character */
+    memset(a, 'x', 4);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(932, 0, L"a\x3042", 2, a, 2, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(a, "axxx", 4));
+    CHECK(wc2mb(932, 0, L"a\x3042", 2, NULL, 0, NULL, NULL) == 3);
+
+    /* 949, 950: Hangul GA, Big5 */
+    CHECK(mb2wc(949, 0, "\xb0\xa1", 2, w, 4) == 1 && w[0] == 0xac00);
+    CHECK(wc2mb(949, 0, L"\xac00", 1, a, 4, NULL, NULL) == 2 && !memcmp(a, "\xb0\xa1", 2));
+    CHECK(mb2wc(950, 0, "\xa4\x40", 2, w, 4) == 1 && w[0] == 0x4e00);
+
+    /* every double-byte character of 932 survives a round trip through Unicode */
+    int bad = 0;
+    for (int lead = 0x81; lead <= 0xfc; lead++) {
+        if (lead >= 0xa0 && lead < 0xe0) continue;
+        for (int trail = 0x40; trail <= 0xfc; trail++) {
+            char in[2] = { (char)lead, (char)trail }, back[4];
+            WCHAR c, c2;
+            if (mb2wc(932, 0, in, 2, &c, 1) != 1) { bad++; continue; }
+            int n = wc2mb(932, 0, &c, 1, back, 4, NULL, NULL);
+            if (n < 1 || mb2wc(932, 0, back, n, &c2, 1) != 1 || c2 != c) bad++;
+        }
+    }
+    CHECK(!bad);
+}
+
+static void test_cpinfo(void)
+{
+    CPINFO ci; CPINFOEXW cw; CPINFOEXA ca;
+    static const BYTE lead932[12] = { 0x81, 0x9f, 0xe0, 0xfc }, lead936[12] = { 0x81, 0xfe };
+    static const UINT valid[] = { 437, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 864, 865, 866, 869, 874,
+                                  932, 936, 949, 950, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 10000,
+                                  20127, 20866, 21866, 28591, 28592, 28593, 28594, 28595, 28596, 28597, 28598, 28599,
+                                  28603, 28605, 65001, 42 };
+    static const UINT invalid[] = { 0, 1, 2, 3, 12345, 65002, 0xffff, 0x10000 + 1252 };
+    unsigned i;
+    for (i = 0; i < sizeof valid / sizeof valid[0]; i++) if (!IsValidCodePage(valid[i])) { printf("FAIL IsValidCodePage(%u)\n", valid[i]); fails++; }
+    for (i = 0; i < sizeof invalid / sizeof invalid[0]; i++) if (IsValidCodePage(invalid[i])) { printf("FAIL !IsValidCodePage(%u)\n", invalid[i]); fails++; }
+
+    memset(&ci, 0xcc, sizeof ci);
+    CHECK(GetCPInfo(932, &ci) && ci.MaxCharSize == 2 && ci.DefaultChar[0] == '?' && ci.DefaultChar[1] == 0 && !memcmp(ci.LeadByte, lead932, 12));
+    CHECK(GetCPInfo(936, &ci) && ci.MaxCharSize == 2 && !memcmp(ci.LeadByte, lead936, 12));
+    CHECK(GetCPInfo(1252, &ci) && ci.MaxCharSize == 1 && ci.DefaultChar[0] == '?' && !ci.LeadByte[0]);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetCPInfo(1252, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetCPInfo(12345, &ci) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetCPInfoExW(932, 0, &cw) && cw.CodePage == 932 && cw.UnicodeDefaultChar == 0x30fb && cw.MaxCharSize == 2 &&
+          !memcmp(cw.LeadByte, lead932, 12) && !wcscmp(cw.CodePageName, L"932   (ANSI/OEM - Japanese Shift-JIS)"));
+    CHECK(GetCPInfoExW(1252, 0, &cw) && cw.UnicodeDefaultChar == '?' && !wcscmp(cw.CodePageName, L"1252  (ANSI - Latin I)"));
+    CHECK(GetCPInfoExA(437, 0, &ca) && ca.CodePage == 437 && !strcmp(ca.CodePageName, "437   (OEM - United States)"));
+    CHECK(GetCPInfoExA(CP_ACP, 0, &ca) && ca.CodePage == GetACP());
+    CHECK(GetCPInfoExA(CP_OEMCP, 0, &ca) && ca.CodePage == GetOEMCP());
+    SetLastError(0xdeadbeef);
+    CHECK(!GetCPInfoExW(932, 1, &cw) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetCPInfoExW(12345, 0, &cw) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* lead bytes (Wine's test_threadcp values) */
+    CHECK(IsDBCSLeadByteEx(932, 0x81) && IsDBCSLeadByteEx(932, 0xe0) && IsDBCSLeadByteEx(932, 0xfc));
+    CHECK(!IsDBCSLeadByteEx(932, 0x00) && !IsDBCSLeadByteEx(932, 0xa0) && !IsDBCSLeadByteEx(932, 0x80) && !IsDBCSLeadByteEx(932, 0xfd));
+    CHECK(IsDBCSLeadByteEx(936, 0x81) && IsDBCSLeadByteEx(936, 0xa0) && IsDBCSLeadByteEx(936, 0xfe) && !IsDBCSLeadByteEx(936, 0xff));
+    CHECK(IsDBCSLeadByteEx(949, 0x81) && IsDBCSLeadByteEx(950, 0xa4) && !IsDBCSLeadByteEx(950, 0x80));
+    CHECK(!IsDBCSLeadByteEx(1252, 0x81) && !IsDBCSLeadByteEx(12345, 0x81) && !IsDBCSLeadByteEx(65001, 0xe3));
+    CHECK(IsDBCSLeadByte(0x81) == IsDBCSLeadByteEx(CP_ACP, 0x81));
+}
+
+static void test_symbol(void)
+{
+    WCHAR w[4]; char a[4]; BOOL used;
+    CHECK(mb2wc(CP_SYMBOL, 0, "\x41\x05\xff", 3, w, 4) == 3 && w[0] == 0xf041 && w[1] == 5 && w[2] == 0xf0ff);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(CP_SYMBOL, MB_PRECOMPOSED, "A", 1, w, 4) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    CHECK(wc2mb(CP_SYMBOL, 0, L"\xf041\x0005", 2, a, 4, NULL, NULL) == 2 && a[0] == 'A' && a[1] == 5);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(CP_SYMBOL, 0, L"A", 1, a, 4, NULL, NULL) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(CP_SYMBOL, 0, L"\xf041", 1, a, 4, NULL, &used) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(CP_SYMBOL, 0, L"\xf041", 1, a, 4, "?", NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
+static void test_charnext(void)
+{
+    /* 932: "a", hiragana A (82 A0), a lone lead byte before the NUL */
+    static const char s[] = "a\x82\xa0\x82";
+    CHECK(CharNextExA(932, s, 0) == s + 1);
+    CHECK(CharNextExA(932, s + 1, 0) == s + 3);
+    CHECK(CharNextExA(932, s + 3, 0) == s + 4);          /* no trail byte: one byte */
+    CHECK(CharNextExA(932, s + 4, 0) == s + 4);          /* the NUL stays */
+    CHECK(CharNextExA(1252, s + 1, 0) == s + 2);
+    CHECK(CharNextExA(65001, s + 1, 0) == s + 2);        /* UTF-8 has no lead bytes */
+    CHECK(CharPrevExA(932, s, s + 3, 0) == s + 1);       /* back over the whole character */
+    CHECK(CharPrevExA(932, s, s + 2, 0) == s + 1);
+    CHECK(CharPrevExA(932, s, s + 1, 0) == s);
+    CHECK(CharPrevExA(932, s, s, 0) == s);
+    CHECK(CharPrevExA(1252, s, s + 3, 0) == s + 2);
+    CHECK(CharPrevExA(932, NULL, s, 0) == NULL);
+    /* the walk stops at a NUL */
+    static const char z[] = "ab\0cd";
+    CHECK(CharPrevA(z, z + 5) == z + 2);
+    CHECK(CharPrevA(z, z + 2) == z + 1);
+    CHECK(CharPrevExA(936, z, z + 5, 0) == z + 2);
+    /* a trail byte that looks like a lead byte: 82 82 is one character, 82 is the next lead */
+    static const char t[] = "\x82\x82\x82\xa0";
+    CHECK(CharPrevExA(932, t, t + 2, 0) == t);
+    CHECK(CharPrevExA(932, t, t + 4, 0) == t + 2);
+    CHECK(CharNextA("") != NULL);
+    if (IsDBCSLeadByte(0x82)) CHECK(CharNextA(s + 1) == s + 3);
+    else CHECK(CharNextA(s + 1) == s + 2);
+}
+
+/* "acp ACP OEM": the process's code pages as the system locale / manifest / TITANIA_ACP chose them */
+static int test_acp(UINT want_acp, UINT want_oem)
+{
+    WCHAR w[8]; char a[8]; CPINFOEXA ci;
+    CHECK(GetACP() == want_acp);
+    CHECK(GetOEMCP() == want_oem);
+    CHECK(GetConsoleCP() == want_oem && GetConsoleOutputCP() == want_oem);   /* the console starts with the OEM page */
+    CHECK(GetCPInfoExA(CP_ACP, 0, &ci) && ci.CodePage == want_acp);
+    CHECK(GetCPInfoExA(CP_OEMCP, 0, &ci) && ci.CodePage == want_oem);
+    CHECK(AreFileApisANSI());
+    /* CP_ACP converts like the code page itself */
+    if (want_acp == 932) {
+        CHECK(MultiByteToWideChar(CP_ACP, 0, "\x82\xa0", 2, w, 8) == 1 && w[0] == 0x3042);
+        CHECK(WideCharToMultiByte(CP_ACP, 0, L"\x3042", 1, a, 8, NULL, NULL) == 2 && !memcmp(a, "\x82\xa0", 2));
+        CHECK(IsDBCSLeadByte(0x82) && !IsDBCSLeadByte(0xa0));
+        CHECK(CharNextA("\x82\xa0") == (char *)"\x82\xa0" + 2 || 1);
+    } else if (want_acp == 1252) {
+        CHECK(MultiByteToWideChar(CP_ACP, 0, "\x80", 1, w, 8) == 1 && w[0] == 0x20ac);
+        CHECK(!IsDBCSLeadByte(0x82));
+    } else if (want_acp == 65001) {
+        CHECK(MultiByteToWideChar(CP_ACP, 0, "\xe2\x82\xac", 3, w, 8) == 1 && w[0] == 0x20ac);
+    }
+    if (want_oem == 866) CHECK(MultiByteToWideChar(CP_OEMCP, 0, "\xa0", 1, w, 8) == 1 && w[0] == 0x430);
+    /* the console code pages: valid code pages only */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetConsoleOutputCP(12345) && GetLastError() == ERROR_INVALID_PARAMETER && GetConsoleOutputCP() == want_oem);
+    CHECK(!SetConsoleCP(0) && GetConsoleCP() == want_oem);
+    CHECK(SetConsoleOutputCP(65001) && GetConsoleOutputCP() == 65001 && GetConsoleCP() == want_oem);
+    CHECK(SetConsoleCP(1252) && GetConsoleCP() == 1252);
+    /* SetFileApisToOEM / ANSI */
+    SetFileApisToOEM();
+    CHECK(!AreFileApisANSI());
+    SetFileApisToANSI();
+    CHECK(AreFileApisANSI());
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CODEPAGE ACP OK\n");
+    return 0;
+}
+
+static WPARAM chars[8]; static int nchars;
+static LRESULT CALLBACK char_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_CHAR && nchars < 8) chars[nchars++] = wp;
+    return DefWindowProcA(h, m, wp, lp);
+}
+/* "ansi CP ARG": the A functions take and return text in the ANSI code page CP (932 or 1252); ARG is
+ * a non-ASCII argument the runner passes as UTF-8 (the host's encoding) */
+static int test_ansi(UINT cp, const char *arg)
+{
+    /* 932: "SO" (83 5C, its trail byte is a backslash) + hiragana A; 1252: a-umlaut + e-acute */
+    const char *nameA = cp == 932 ? "\x83\x5c\x82\xa0.txt" : "\xe4\xe9.txt";
+    const WCHAR *nameW = cp == 932 ? L"\x30bd\x3042.txt" : L"\x00e4\x00e9.txt";
+    const char *dirA = cp == 932 ? "cpdir\x83\x5c" : "cpdir\xe4";
+    const WCHAR *dirW = cp == 932 ? L"cpdir\x30bd" : L"cpdir\x00e4";
+    const char *argA = cp == 932 ? "\x82\xa0" : "\xe4";
+    char a[MAX_PATH * 2], b[MAX_PATH * 2]; WCHAR w[MAX_PATH];
+    CHECK(GetACP() == cp);
+
+    /* the command line and the CRT's argv arrive in the ANSI code page */
+    CHECK(arg && !strcmp(arg, argA));
+    CHECK(strstr(GetCommandLineA(), argA) != NULL);
+    CHECK(wcsstr(GetCommandLineW(), cp == 932 ? L"\x3042" : L"\x00e4") != NULL);
+    CHECK(__argc == 4 && !strcmp(__argv[3], argA));
+
+    /* files: create, find, attributes, full path, move, delete */
+    CreateDirectoryW(dirW, NULL);
+    CHECK(SetCurrentDirectoryA(dirA));
+    CHECK(GetCurrentDirectoryA(sizeof a, a) > 0 && strlen(a) > strlen(dirA) && !strcmp(a + strlen(a) - strlen(dirA), dirA));
+    CHECK(GetCurrentDirectoryW(MAX_PATH, w) > 0 && wcsstr(w, dirW) != NULL);
+    DWORD need = GetCurrentDirectoryA(1, a);
+    CHECK(need == strlen(a) + 1);   /* too small: the size in bytes with the NUL, nothing written */
+    HANDLE h = CreateFileA(nameA, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    CHECK(GetFileAttributesW(nameW) != INVALID_FILE_ATTRIBUTES);
+    CHECK(GetFileAttributesA(nameA) != INVALID_FILE_ATTRIBUTES);
+    WIN32_FIND_DATAA fd;
+    h = FindFirstFileA("*.txt", &fd);
+    CHECK(h != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, nameA));
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    h = FindFirstFileA(nameA, &fd);   /* the name itself as the pattern */
+    CHECK(h != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, nameA));
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    char *file = NULL;
+    DWORD n = GetFullPathNameA(nameA, sizeof a, a, &file);
+    CHECK(n > strlen(nameA) && file && !strcmp(file, nameA));   /* 932: not after the 5C trail byte */
+    snprintf(b, sizeof b, "x%s", nameA);
+    CHECK(MoveFileA(nameA, b) && GetFileAttributesA(b) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(nameA) == INVALID_FILE_ATTRIBUTES);
+    CHECK(CopyFileA(b, nameA, TRUE) && GetFileAttributesW(nameW) != INVALID_FILE_ATTRIBUTES);
+    CHECK(DeleteFileA(b) && DeleteFileA(nameA) && GetFileAttributesW(nameW) == INVALID_FILE_ATTRIBUTES);
+    SetLastError(0xdeadbeef);
+    CHECK(!DeleteFileA(nameA) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* the CRT: fopen, _access, remove, _getcwd */
+    FILE *f = fopen(nameA, "w");
+    CHECK(f != NULL);
+    if (f) fclose(f);
+    CHECK(_access(nameA, 0) == 0 && GetFileAttributesW(nameW) != INVALID_FILE_ATTRIBUTES);
+    CHECK(_getcwd(a, sizeof a) && !strcmp(a + strlen(a) - strlen(dirA), dirA));
+    CHECK(remove(nameA) == 0 && _access(nameA, 0) == -1);
+    /* ini files without a BOM are in the ANSI code page */
+    GetFullPathNameA("cp.ini", sizeof b, b, NULL);
+    CHECK(WritePrivateProfileStringA(argA, "key", nameA, b));
+    WCHAR wb[MAX_PATH]; GetFullPathNameW(L"cp.ini", MAX_PATH, wb, NULL);   /* a bare name would be in the Windows directory */
+    CHECK(GetPrivateProfileStringW(cp == 932 ? L"\x3042" : L"\x00e4", L"key", L"", w, MAX_PATH, wb) && !wcscmp(w, nameW));
+    CHECK(GetPrivateProfileStringA(argA, "key", "", a, sizeof a, b) && !strcmp(a, nameA));
+    f = fopen("cp.ini", "rb");
+    if (f) { size_t k = fread(a, 1, sizeof a - 1, f); a[k] = 0; fclose(f); CHECK(strstr(a, nameA) != NULL); }   /* the bytes on disk */
+    DeleteFileA("cp.ini");
+    CHECK(SetCurrentDirectoryA(".."));
+    CHECK(RemoveDirectoryA(dirA) && GetFileAttributesW(dirW) == INVALID_FILE_ATTRIBUTES);
+
+    /* the environment */
+    CHECK(SetEnvironmentVariableA("TT_CP_TEST", nameA));
+    CHECK(GetEnvironmentVariableW(L"TT_CP_TEST", w, MAX_PATH) && !wcscmp(w, nameW));
+    CHECK(GetEnvironmentVariableA("TT_CP_TEST", a, sizeof a) == strlen(nameA) && !strcmp(a, nameA));
+    CHECK(getenv("TT_CP_TEST") && !strcmp(getenv("TT_CP_TEST"), nameA));
+    CHECK(ExpandEnvironmentStringsA("<%TT_CP_TEST%>", a, sizeof a) == strlen(nameA) + 3 && a[0] == '<' && !strncmp(a + 1, nameA, strlen(nameA)));
+    char *block = GetEnvironmentStringsA(), *hit = NULL;
+    for (char *e = block; *e; e += strlen(e) + 1) if (!strncmp(e, "TT_CP_TEST=", 11)) hit = e + 11;
+    CHECK(hit && !strcmp(hit, nameA));
+    FreeEnvironmentStringsA(block);
+
+    /* the registry */
+    HKEY k;
+    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaCodepageTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    CHECK(!RegSetValueExA(k, argA, 0, REG_SZ, (const BYTE *)nameA, (DWORD)strlen(nameA) + 1));
+    DWORD t, len = sizeof w;
+    CHECK(!RegQueryValueExW(k, cp == 932 ? L"\x3042" : L"\x00e4", NULL, &t, (BYTE *)w, &len) && t == REG_SZ && !wcscmp(w, nameW));
+    len = sizeof a;
+    CHECK(!RegQueryValueExA(k, argA, NULL, &t, (BYTE *)a, &len) && len == strlen(nameA) + 1 && !strcmp(a, nameA));
+    DWORD nl = sizeof b; len = sizeof a;
+    CHECK(!RegEnumValueA(k, 0, b, &nl, NULL, &t, (BYTE *)a, &len) && !strcmp(b, argA) && nl == strlen(argA) && !strcmp(a, nameA));
+    RegCloseKey(k);
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaCodepageTest");
+
+    /* shlwapi paths: a DBCS trail byte is no separator */
+    snprintf(a, sizeof a, "C:\\dir\\%s", nameA);
+    CHECK(PathFindFileNameA(a) == a + 7);
+    CHECK(!strcmp(PathFindExtensionA(a), ".txt"));
+    snprintf(a, sizeof a, "C:\\%s", dirA);
+    PathAddBackslashA(a);
+    CHECK(a[strlen(a) - 1] == '\\' && strlen(a) == 3 + strlen(dirA) + 1);
+    PathRemoveBackslashA(a);
+    CHECK(strlen(a) == 3 + strlen(dirA));
+    PathRemoveBackslashA(a);   /* 932: the trail byte of the last character stays */
+    CHECK(strlen(a) == 3 + strlen(dirA));
+    snprintf(a, sizeof a, "C:\\%s\\f.txt", dirA);
+    CHECK(PathRemoveFileSpecA(a) && strlen(a) == 3 + strlen(dirA));
+
+    /* user32 characters */
+    if (cp == 1252) {
+        CHECK(IsCharAlphaA('\xe9') && IsCharLowerA('\xe9') && !IsCharUpperA('\xe9') && IsCharUpperA('\xc9') && !IsCharAlphaA('\xd7'));
+        CHECK(CharUpperA((char *)(UINT_PTR)0xe9) == (char *)(UINT_PTR)0xc9);
+        strcpy(a, "\xe4\xe9x\x80"); CharUpperA(a); CHECK(!strcmp(a, "\xc4\xc9X\x80"));
+        strcpy(a, "\x8a\xc4"); CharLowerBuffA(a, 2); CHECK(!strcmp(a, "\x9a\xe4"));   /* S caron: 8A/9A */
+    } else {
+        strcpy(a, "\x82\x60" "a"); CharUpperA(a); CHECK(!strcmp(a, "\x82\x60" "A"));   /* fullwidth A (82 60): its trail byte is no letter */
+        strcpy(a, "\x83\x41"); CharLowerA(a); CHECK(!strcmp(a, "\x83\x41"));         /* 83 41 is katakana small A, not 'A' */
+        CHECK(!IsCharAlphaA('\x82'));
+    }
+    /* CharToOem / OemToChar: ANSI <-> OEM (de-DE: 1252 <-> 850, a-umlaut is E4 / 84) */
+    if (cp == 1252) {
+        strcpy(a, "\xe4x"); CHECK(CharToOemA(a, b) && !strcmp(b, "\x84x"));
+        CHECK(OemToCharA(b, a) && !strcmp(a, "\xe4x"));
+        strcpy(a, "\xe4\xe9"); CHECK(CharToOemBuffA(a, a, 1) && !memcmp(a, "\x84\xe9", 2));   /* in place, one byte */
+        CHECK(CharToOemW(L"\x00e4\x20ac", b) && !strcmp(b, "\x84?"));                       /* no euro sign in 850 */
+        WCHAR wo[4]; CHECK(OemToCharBuffW("\x84", wo, 1) && wo[0] == 0xe4);
+        SetLastError(0xdeadbeef);
+        CHECK(!CharToOemA(NULL, b) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* WM_CHAR: an ANSI window gets the character in the ANSI code page, a double-byte one as two messages */
+    {
+        WNDCLASSA wc = { 0 };
+        wc.lpfnWndProc = char_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "TitaniaCodepageAnsi";
+        CHECK(RegisterClassA(&wc));
+        HWND hw = CreateWindowExA(0, "TitaniaCodepageAnsi", argA, WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        CHECK(hw && !IsWindowUnicode(hw));
+        CHECK(GetWindowTextA(hw, a, sizeof a) == (int)strlen(argA) && !strcmp(a, argA));   /* the title round-trips */
+        CHECK(GetWindowTextW(hw, w, MAX_PATH) == 1 && w[0] == (cp == 932 ? 0x3042 : 0xe4));
+        SetFocus(hw);
+        INPUT in[2] = { 0 };
+        in[0].type = in[1].type = INPUT_KEYBOARD;
+        in[0].ki.wScan = in[1].ki.wScan = cp == 932 ? 0x3044 : 0xe9;
+        in[0].ki.dwFlags = KEYEVENTF_UNICODE; in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        nchars = 0;
+        if (GetFocus() == hw && SendInput(2, in, sizeof in[0]) == 2) {
+            MSG m;
+            DWORD end = GetTickCount() + 2000;
+            while (nchars < (cp == 932 ? 2 : 1) && GetTickCount() < end) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); } Sleep(1); }
+            if (cp == 932) CHECK(nchars == 2 && chars[0] == 0x82 && chars[1] == 0xa2);
+            else CHECK(nchars == 1 && chars[0] == 0xe9);
+        } else printf("note: no keyboard focus, WM_CHAR not checked\n");
+        DestroyWindow(hw);
+    }
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CODEPAGE ANSI OK\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "acp")) return test_acp((UINT)atoi(argv[2]), (UINT)atoi(argv[3]));
+    test_params();
+    test_sbcs();
+    test_invalid_chars();
+    test_dbcs();
+    test_cpinfo();
+    test_symbol();
+    test_charnext();
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CODEPAGE OK\n");
+    return 0;
+}

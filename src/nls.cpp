@@ -12,8 +12,8 @@
  * the removed characters break ties after the ICU key (a "special weights" section, as in the
  * Windows key format), so memcmp of two keys orders like CompareString.
  *
- * Titania's ANSI and OEM code page is UTF-8 (GetACP() == 65001), so the code-page fields of every
- * locale report 65001 too: they say how the "A" functions convert text.
+ * The code-page fields of a locale are Windows' (codepage.cpp has the table); the process's ANSI
+ * code page comes from the system locale (codepage.cpp's tt_codepage_init).
  */
 #include "nls.h"
 #include <initializer_list>
@@ -583,9 +583,27 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     }
     case 0x07: return upper_ascii(uloc_getISO3Country(full));                    /* SABBREVCTRYNAME */
     case 0x09: return hex4(L->lcid & 0x3FF ? L->lcid & 0xFFFF : 0x409);          /* IDEFAULTLANGUAGE */
-    case 0x0B: case 0x1004: return u"65001";                                     /* IDEFAULTCODEPAGE / ANSICODEPAGE */
-    case 0x1011: return u"10000";                                                /* IDEFAULTMACCODEPAGE */
-    case 0x1012: return u"500";                                                  /* IDEFAULTEBCDICCODEPAGE */
+    case 0x0B: case 0x1004: case 0x1011: case 0x1012: {                          /* IDEFAULT(ANSI/MAC/EBCDIC)CODEPAGE */
+        /* Windows' pairs (codepage.cpp); a Unicode-only locale says CP_ACP / CP_OEMCP / CP_MACCP */
+        char n[90];
+        tt_utf16_to_utf8(L->name, -1, n, sizeof n);
+        unsigned oem = tt_locale_oem_cp(n), r = oem;
+        if (t == 0x1004) {
+            r = oem == 65001 ? 0 : tt_locale_ansi_cp(n);
+        } else if (t == 0x0B) r = oem == 65001 ? 1 : oem;
+        else if (t == 0x1011) {
+            static const unsigned short mac[][2] = { { 437, 10000 }, { 720, 10004 }, { 737, 10006 }, { 775, 10029 }, { 850, 10000 },
+                { 852, 10029 }, { 855, 10007 }, { 857, 10081 }, { 862, 10005 }, { 866, 10007 }, { 874, 10021 }, { 932, 10001 },
+                { 936, 10008 }, { 949, 10003 }, { 950, 10002 }, { 1258, 10000 } };
+            r = 2;
+            for (const auto &m : mac) if (m[0] == oem) r = m[1];
+        } else {
+            static const unsigned short ebcdic[][2] = { { 437, 37 }, { 720, 20420 }, { 737, 20273 }, { 866, 20880 }, { 932, 20290 } };
+            r = 500;
+            for (const auto &m : ebcdic) if (m[0] == oem) r = m[1];
+        }
+        return num(r);
+    }
     case 0x0C: return cached(L, 0x0E) == u"," ? u";" : u",";                     /* SLIST */
     case 0x0D: { UErrorCode e = U_ZERO_ERROR; return ulocdata_getMeasurementSystem(full, &e) == UMS_US ? u"1" : u"0"; }
     case 0x100A: { UErrorCode e = U_ZERO_ERROR; int32_t h = 0, w = 0; ulocdata_getPaperSize(full, &h, &w, &e); return h == 279 ? u"1" : u"9"; }
@@ -1239,7 +1257,7 @@ static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
     std::vector<WCHAR> w((size_t)wn);
     tt_nls_info(l, type, w.data(), wn);
     char tmp[1024];
-    int an = tt_utf16_to_utf8(w.data(), wn, tmp, sizeof tmp);
+    int an = tt_utf16_to_acp(w.data(), wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!n) return an;
     if (n < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -1308,15 +1326,15 @@ static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int
     const tt_nls_locale *l = lcid_or_fail(lcid);
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
 }
-/* the A functions take the ANSI code page: UTF-8 */
+/* the A functions take the ANSI code page */
 struct wide_tmp {
     WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0;
     bool set(const char *s, int len) {
         if (len < 0) len = (int)strlen(s);
-        int need = tt_utf8_to_utf16(s, len, nullptr, 0);
+        int need = tt_acp_to_utf16(s, len, nullptr, 0);
         if (need < 0) return false;
         p = need <= 256 ? sbuf : (heap.resize((size_t)need + 1), heap.data());
-        n = len ? tt_utf8_to_utf16(s, len, p, need) : 0;
+        n = len ? tt_acp_to_utf16(s, len, p, need) : 0;
         return n >= 0;
     }
 };
@@ -1354,10 +1372,10 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     if (!n) return 0;
     std::vector<WCHAR> o((size_t)n);
     lcmap(l, flags, w.p, w.n, o.data(), n);
-    int an = tt_utf16_to_utf8(o.data(), n, nullptr, 0);
+    int an = tt_utf16_to_acp(o.data(), n, nullptr, 0);
     if (!dl) return an;
     if (dl < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    return tt_utf16_to_utf8(o.data(), n, d, dl);
+    return tt_utf16_to_acp(o.data(), n, d, dl);
 }
 
 /* lstrcmp: CompareString in the thread locale (word sort); NULL sorts first */
@@ -1641,7 +1659,7 @@ static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *ou
 }
 static WINAPI BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out) { (void)lcid; return tt_GetStringTypeW(type, s, n, out); }
 
-/* GetStringTypeA: the ANSI page is UTF-8; each byte gets the type of the character it belongs to */
+/* GetStringTypeA: each byte gets the type of the ANSI code page character it belongs to */
 static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
 {
     (void)lcid;
@@ -1650,9 +1668,9 @@ static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, in
     if (n < 0) n = (int)strlen(s) + 1;
     for (int i = 0; i < n;) {
         unsigned char b = (unsigned char)s[i];
-        int len = b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+        int len = !tt_acp_table ? (b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1) : tt_acp_lead(b) ? 2 : 1;
         if (i + len > n) len = n - i;
-        WCHAR w[2]; int wn = tt_utf8_to_utf16(s + i, len, w, 2);
+        WCHAR w[2]; int wn = tt_acp_to_utf16(s + i, len, w, 2);
         WORD t[2] = { 0, 0 };
         if (wn > 0) tt_GetStringTypeW(type, w, wn, t);
         for (int k = 0; k < len; k++) out[i + k] = t[0];
@@ -1756,7 +1774,7 @@ int calendar_info_a(const tt_nls_locale *L, DWORD calid, DWORD type, char *buf, 
     int wn = calendar_info(L, calid, type, w, 256, nullptr);
     if (!wn) return 0;
     char tmp[1024];
-    int an = tt_utf16_to_utf8(w, wn, tmp, sizeof tmp);
+    int an = tt_utf16_to_acp(w, wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!len) return an;
     if (len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -1824,7 +1842,7 @@ template <class F> BOOL enum_formats(const tt_nls_locale *L, bool proc, bool tim
     fn(w.data());
     return TRUE;
 }
-struct a_buf { char s[512]; explicit a_buf(const WCHAR *w) { tt_utf16_to_utf8(w, -1, s, sizeof s); } };
+struct a_buf { char s[512]; explicit a_buf(const WCHAR *w) { if (tt_utf16_to_acp(w, -1, s, sizeof s) < 0) s[sizeof s - 1] = 0; } };   /* the ANSI code page */
 
 /* language groups (LGRPID_*): current Windows has all of them installed */
 const char *const lgrp_names[] = { nullptr, "Western Europe and United States", "Central Europe", "Baltic", "Greek", "Cyrillic",

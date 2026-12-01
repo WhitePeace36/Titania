@@ -436,7 +436,7 @@ static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, i
 static WINAPI void *tt_ImageList_LoadImageA(HINSTANCE inst, const char *name, int cx, int grow, COLORREF mask, UINT type, UINT flags)
 {
     if ((ULONG_PTR)name < 0x10000) return tt_ImageList_LoadImageW(inst, (const WCHAR *)name, cx, grow, mask, type, flags);
-    tt::U16 w(name);
+    tt::A16 w(name);
     return tt_ImageList_LoadImageW(inst, w.c_str(), cx, grow, mask, type, flags);
 }
 static WINAPI void *tt_ImageList_Duplicate(void *h)

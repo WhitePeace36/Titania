@@ -883,7 +883,7 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
 static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, DWORD *size)
 {
     if (!name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    WCHAR *w = tt_u2w(name, -1);
+    WCHAR *w = tt_acp2w(name, -1);
     BOOL ok = tt_GetDefaultCommConfigW(w, cc, size);
     free(w);
     return ok;
@@ -891,7 +891,7 @@ static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, D
 static WINAPI BOOL tt_SetDefaultCommConfigA(const char *name, const COMMCONFIG_ *cc, DWORD size)
 {
     if (!name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    WCHAR *w = tt_u2w(name, -1);
+    WCHAR *w = tt_acp2w(name, -1);
     BOOL ok = tt_SetDefaultCommConfigW(w, cc, size);
     free(w);
     return ok;

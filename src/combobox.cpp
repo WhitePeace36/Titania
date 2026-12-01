@@ -384,7 +384,7 @@ void paint(Combo *c)
                 WCHAR *w = nullptr;
                 if (n >= 0) {
                     if (c->unicode) { w = (WCHAR *)calloc((size_t)n + 1, 2); send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)w); }
-                    else { char *a = (char *)calloc((size_t)n + 1, 1); send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)a); w = tt_u2w(a, -1); free(a); }
+                    else { char *a = (char *)calloc((size_t)n + 1, 1); send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)a); w = tt_acp2w(a, -1); free(a); }
                 }
                 if (w) {
                     HANDLE old = c->font ? SelectObject_(dc, c->font) : nullptr;

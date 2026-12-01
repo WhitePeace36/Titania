@@ -352,11 +352,13 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
 }
 static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, LPSTR path)
 {
-    (void)h; (void)tok;
+    (void)h; (void)tok; char p[MAX_PATH * 4];
     if (!path) return E_INVALIDARG;
     *path = 0;
-    if (f > 1 || !folder_path(csidl, path, MAX_PATH, f == 1)) { *path = 0; return E_INVALIDARG; }
-    if (csidl & 0x8000) ensure_dir(path);
+    if (f > 1 || !folder_path(csidl, p, sizeof p, f == 1)) return E_INVALIDARG;
+    if (csidl & 0x8000) ensure_dir(p);
+    tt::UA a(p);   /* the ANSI code page */
+    snprintf(path, MAX_PATH, "%s", a.c_str());
     return S_OK;
 }
 static WINAPI BOOL tt_SHGetSpecialFolderPathW(HWND h, LPWSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathW(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
@@ -448,7 +450,7 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     int r = mkdir(u, 0755); free(u);
     return r == 0 ? 0 : (errno == EEXIST ? 183 : 3);
 }
-static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa) { WCHAR *w = tt_u2w(p, -1); LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r; }
+static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa) { WCHAR *w = tt_acp2w(p, -1); LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r; }
 static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
     /* Windows rules: backslashes before quotes, "" inside quotes */

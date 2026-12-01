@@ -156,7 +156,7 @@ LRESULT get_text(statusbar *s, int i, void *buf, bool ansi)
     if (!p) return 0;
     if (p->type & SBT_OWNERDRAW) return p->owner_data;
     int len = (int)p->text.size();
-    if (ansi) { tt::U8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); if (buf) memcpy(buf, u.c_str(), (size_t)len + 1); }
+    if (ansi) { tt::A8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); if (buf) memcpy(buf, u.c_str(), (size_t)len + 1); }
     else if (buf) memcpy(buf, p->text.c_str(), (p->text.size() + 1) * 2);
     return (LRESULT)(DWORD)UI_MAKELONG(len, p->type);
 }
@@ -294,7 +294,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         part *p = part_at(s, idx, false);
         if (!p) return 0;
         int len = (p->type & SBT_OWNERDRAW) ? 0 : (int)p->text.size();
-        if (m == 0x0403 && !(p->type & SBT_OWNERDRAW)) { tt::U8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); }
+        if (m == 0x0403 && !(p->type & SBT_OWNERDRAW)) { tt::A8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); }
         return (LRESULT)(DWORD)UI_MAKELONG(len, p->type);
     }
     case 0x0400 + 4: {   /* SB_SETPARTS */
@@ -380,7 +380,7 @@ static WINAPI HWND tt_CreateStatusWindowW(LONG style, const WCHAR *text, HWND pa
 }
 static WINAPI HWND tt_CreateStatusWindowA(LONG style, const char *text, HWND parent, UINT id)
 {
-    tt::U16 w(text ? text : "");
+    tt::A16 w(text ? text : "");
     return tt_CreateStatusWindowW(style, text ? w.c_str() : nullptr, parent, id);
 }
 /* DrawStatusText: one part's frame and text as the status bar draws it */
@@ -404,7 +404,7 @@ static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text,
 }
 static WINAPI void tt_DrawStatusTextA(HDC dc, const RECT *rc, const char *text, UINT flags)
 {
-    tt::U16 w(text ? text : "");
+    tt::A16 w(text ? text : "");
     tt_DrawStatusTextW(dc, rc, text ? w.c_str() : nullptr, flags);
 }
 

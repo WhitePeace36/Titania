@@ -583,9 +583,10 @@ static void test_str_family(void)
     /* SHAnsiToAnsi / SHUnicodeToUnicode / SHAnsiToUnicode / SHUnicodeToAnsi */
     memset(a, '\n', 8); CHECK(pA2A("hello", a, 8) == 6 && !memcmp(a, "hello\0\n\n", 8) && pA2A("hello", a, 3) == 3 && !strcmp(a, "he") && pA2A("x", NULL, 3) == 0);
     CHECK(pU2U(L"hi", w, 8) == 3 && WEQ(w, L"hi") && pU2U(L"hi", w, 0) == 0);
-    CHECK(pA2U("h\xc3\xa4y", w, 8) == 4 && WEQ(w, L"h\x00e4y") && pA2U("abcdef", w, 4) == 4 && WEQ(w, L"abc"));
+    CHECK(pA2U("h\xe4y", w, 8) == 4 && WEQ(w, L"h\x00e4y") && pA2U("abcdef", w, 4) == 4 && WEQ(w, L"abc"));   /* the ANSI page: 1252 */
     CHECK(pA2U(NULL, w, 4) == 0 && !w[0] && pA2UCP(CP_UTF8, "\xe2\x82\xac", w, 4) == 2 && w[0] == 0x20ac);
-    CHECK(pU2A(L"h\x00e4y", a, 8) == 5 && !strcmp(a, "h\xc3\xa4y") && pU2A(L"\x00e4\x00e4", a, 4) == 3 && !strcmp(a, "\xc3\xa4"));   /* cut between characters */
+    CHECK(pU2A(L"h\x00e4y", a, 8) == 4 && !strcmp(a, "h\xe4y") && pU2A(L"\x00e4\x00e4\x00e4", a, 3) == 3 && !strcmp(a, "\xe4\xe4"));
+    CHECK(pU2ACP(CP_UTF8, L"\x00e4\x00e4", a, 4) == 3 && !strcmp(a, "\xc3\xa4"));   /* cut between characters */
     CHECK(pU2ACP(CP_UTF8, L"\xd83d\xde00", a, 5) == 5 && pU2ACP(CP_UTF8, L"\xd83d\xde00", a, 4) == 1 && !a[0] /* bug: the failed conversion left a partial byte */ && pU2A(L"x", NULL, 3) == 0);
 
     /* SHStripMneumonic, DoesStringRoundTrip, GUIDs */
@@ -593,7 +594,7 @@ static void test_str_family(void)
     strcpy(a, "Save && E&xit"); CHECK(pStripA(a) == 'x' && !strcmp(a, "Save && Exit"));
     wcscpy(w, L"Open(&O)"); CHECK(pStripW(w) == 'O' && WEQ(w, L"Open"));
     wcscpy(w, L"plain"); CHECK(pStripW(w) == 0 && WEQ(w, L"plain") && pStripW(NULL) == 0);
-    CHECK(pRoundW(L"h\x00e4", a, sizeof a) && !strcmp(a, "h\xc3\xa4") && !pRoundW(NULL, a, 4));
+    CHECK(pRoundW(L"h\x00e4", a, sizeof a) && !strcmp(a, "h\xe4") && !pRoundW(L"h\x0440", a, sizeof a) && !pRoundW(NULL, a, 4));   /* 1252 has no Cyrillic */
     CHECK(pRoundA("abc", a, sizeof a) && !strcmp(a, "abc") && !pRoundA("abcdef", a, 3));
     {
         static const GUID g = { 0x01020304, 0x0506, 0x0708, { 9, 10, 11, 12, 13, 14, 15, 10 } }; GUID r;

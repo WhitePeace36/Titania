@@ -6,8 +6,8 @@
  * GetShortPathNameA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
  * StrFormatKBSizeA; uxtheme GetThemeSysColor; winspool printers (none exist).
  *
- * The ANSI code page is UTF-8 (GetACP), so single-byte character functions act on ASCII and
- * leave the bytes of multi-byte sequences alone.
+ * Character functions use the ANSI code page (GetACP, codepage.cpp); with UTF-8 they act on ASCII
+ * and leave the bytes of multi-byte sequences alone.
  */
 #include "titania.h"
 #include "user.h"
@@ -18,30 +18,30 @@ template <class F> static F api(const char *dll, const char *n) { return (F)tt_b
 
 /* ------------------------------------------------------------------ characters */
 
-static bool a_lower(unsigned char c) { return c >= 'a' && c <= 'z'; }
-static bool a_upper(unsigned char c) { return c >= 'A' && c <= 'Z'; }
+/* the ANSI code page's characters (codepage.cpp): its case pairs and the classes of the Unicode
+ * characters its bytes decode to */
 static WINAPI DWORD tt_CharUpperBuffA(LPSTR s, DWORD n)
 {
     if (!s) return 0;
-    for (DWORD i = 0; i < n; i++) if (a_lower((unsigned char)s[i])) s[i] = (char)(s[i] - 32);
+    tt_acp_case(s, n, true);
     return n;
 }
 static WINAPI DWORD tt_CharLowerBuffA(LPSTR s, DWORD n)
 {
     if (!s) return 0;
-    for (DWORD i = 0; i < n; i++) if (a_upper((unsigned char)s[i])) s[i] = (char)(s[i] + 32);
+    tt_acp_case(s, n, false);
     return n;
 }
-static WINAPI BOOL tt_IsCharLowerA(char c) { return a_lower((unsigned char)c); }
-static WINAPI BOOL tt_IsCharUpperA(char c) { return a_upper((unsigned char)c); }
-static WINAPI BOOL tt_IsCharAlphaA(char c) { return a_lower((unsigned char)c) || a_upper((unsigned char)c); }
-static WINAPI BOOL tt_IsCharAlphaNumericA(char c) { return tt_IsCharAlphaA(c) || (c >= '0' && c <= '9'); }
+static WINAPI BOOL tt_IsCharLowerA(char c) { return (tt_acp_class((unsigned char)c) & 4) != 0; }
+static WINAPI BOOL tt_IsCharUpperA(char c) { return (tt_acp_class((unsigned char)c) & 2) != 0; }
+static WINAPI BOOL tt_IsCharAlphaA(char c) { return (tt_acp_class((unsigned char)c) & 1) != 0; }
+static WINAPI BOOL tt_IsCharAlphaNumericA(char c) { return (tt_acp_class((unsigned char)c) & 9) != 0; }
 
 /* the W function's UTF-16 result in the caller's ANSI buffer: characters copied, without the NUL */
 static int to_ansi(const WCHAR *w, int wl, LPSTR out, int n)
 {
     if (!out || n <= 0) return 0;
-    int k = tt_utf16_to_utf8(w, wl, out, n - 1);
+    int k = tt_utf16_to_acp(w, wl, out, n - 1);
     if (k < 0) k = 0;
     out[k] = 0;
     return k;
@@ -60,7 +60,7 @@ static WINAPI ULONG_PTR tt_SetClassLongPtrA(HWND h, int idx, LONG_PTR v)
 {
     auto w = api<ULONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetClassLongPtrW");
     if (idx == GCLP_MENUNAME_ && (ULONG_PTR)v >> 16) {   /* a menu name string: kept as UTF-16 */
-        tt::U16 s((const char *)v);
+        tt::A16 s((const char *)v);
         return w(h, idx, (LONG_PTR)s.c_str());
     }
     return w(h, idx, v);
@@ -165,13 +165,13 @@ static WINAPI BOOL tt_WinHelpA(HWND h, LPCSTR file, UINT cmd, ULONG_PTR data) { 
 static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
     if (!s) return 0;
-    tt::U16 w(s, n < 0 ? (int)strlen(s) : n);
+    tt::A16 w(s, n < 0 ? (int)strlen(s) : n);
     return api<LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int)>("user32", "TabbedTextOutW")(dc, x, y, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs, origin);
 }
 static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, const INT *tabs)
 {
     if (!s) return 0;
-    tt::U16 w(s, n < 0 ? (int)strlen(s) : n);
+    tt::A16 w(s, n < 0 ? (int)strlen(s) : n);
     return api<DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *)>("user32", "GetTabbedTextExtentW")(dc, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs);
 }
 
@@ -202,7 +202,7 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
     if (!data) return FALSE;
     std::u16string w;
     if (wide) { const WCHAR *s = (const WCHAR *)data; w.assign((const char16_t *)s, n > 0 ? (size_t)n : tt_wcslen(s)); }
-    else { const char *s = (const char *)data; tt::U16 u(s, n > 0 ? n : (int)strlen(s)); w = (const char16_t *)u.c_str(); }
+    else { const char *s = (const char *)data; tt::A16 u(s, n > 0 ? n : (int)strlen(s)); w = (const char16_t *)u.c_str(); }
     color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_GRAYTEXT_), false, cx, cy);
     return TRUE;
 }
@@ -228,7 +228,7 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         if (!l) return FALSE;
         int n = (int)wp;
         if (wide) { const WCHAR *s = (const WCHAR *)l; w.assign((const char16_t *)s, n > 0 ? (size_t)n : tt_wcslen(s)); }
-        else { const char *s = (const char *)l; tt::U16 u(s, n > 0 ? n : (int)strlen(s)); w = (const char16_t *)u.c_str(); }
+        else { const char *s = (const char *)l; tt::A16 u(s, n > 0 ? n : (int)strlen(s)); w = (const char16_t *)u.c_str(); }
         if (!cx || !cy) {   /* the size from the text */
             SIZE sz = {};
             api<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("gdi32", "GetTextExtentPoint32W")(dc, (LPCWSTR)w.c_str(), (int)w.size(), &sz);
@@ -286,13 +286,13 @@ static WINAPI BOOL tt_DrawStateA(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, W
 static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
 {
     if (!s) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
-    tt::U16 w(s);
+    tt::A16 w(s);
     DWORD need = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW")(w.c_str(), nullptr, 0);
     if (!need) return 0;
     std::vector<WCHAR> b(need + 1);
     DWORD k = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW")(w.c_str(), b.data(), need + 1);
     if (!k) return 0;
-    int al = tt_utf16_to_utf8(b.data(), (int)k, nullptr, 0);
+    int al = tt_utf16_to_acp(b.data(), (int)k, nullptr, 0);
     if (!d || (DWORD)al >= n) return (DWORD)al + 1;
     to_ansi(b.data(), (int)k, d, (int)n);
     return (DWORD)al;
@@ -307,7 +307,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
 {
     SHFILEINFOW_ w = {};
     if (info && n >= sizeof *info) w.dwAttributes = info->dwAttributes;
-    tt::U16 p((flags & SHGFI_PIDL_) || !path ? "" : path);
+    tt::A16 p((flags & SHGFI_PIDL_) || !path ? "" : path);
     LPCWSTR wp = (flags & SHGFI_PIDL_) ? (LPCWSTR)path : path ? p.c_str() : nullptr;
     DWORD_PTR r = api<DWORD_PTR (WINAPI *)(LPCWSTR, DWORD, SHFILEINFOW_ *, UINT, UINT)>("shell32", "SHGetFileInfoW")(wp, attrs, info ? &w : nullptr, info ? sizeof w : 0, flags);
     if (info && n >= sizeof *info) {
@@ -324,7 +324,7 @@ static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
     if (!buf || !cap) return nullptr;
     WCHAR w[64];
     if (!api<WCHAR *(WINAPI *)(LONGLONG, WCHAR *, UINT)>("shlwapi", "StrFormatKBSizeW")(v, w, 64)) return nullptr;
-    int need = tt_utf16_to_utf8(w, -1, nullptr, 0);
+    int need = tt_utf16_to_acp(w, -1, nullptr, 0);
     if (need > (int)cap) return nullptr;
     to_ansi(w, -1, buf, (int)cap);
     return buf;

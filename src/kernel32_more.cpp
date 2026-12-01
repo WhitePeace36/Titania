@@ -69,7 +69,7 @@ static WINAPI HANDLE tt_FindFirstVolumeA(char *out, DWORD n)
     WCHAR w[64];
     HANDLE h = tt_FindFirstVolumeW(w, 64);
     if (h == INVALID_HANDLE_VALUE) return h;
-    char *u = tt_w2u(w, -1);
+    char *u = tt_w2acp(w, -1);
     if (!out || n <= strlen(u)) { free(u); tt_FindVolumeClose(h); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
     strcpy(out, u); free(u);
     return h;
@@ -78,7 +78,7 @@ static WINAPI BOOL tt_FindNextVolumeA(HANDLE h, char *out, DWORD n)
 {
     WCHAR w[64];
     if (!tt_FindNextVolumeW(h, w, 64)) return FALSE;
-    char *u = tt_w2u(w, -1);
+    char *u = tt_w2acp(w, -1);
     if (!out || n <= strlen(u)) { free(u); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
     strcpy(out, u); free(u);
     return TRUE;
@@ -100,7 +100,7 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *out, DWORD n, DWORD *ret)
 {
     if (!vol) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::U16 w(vol); WCHAR buf[8]; DWORD r = 0;
+    tt::A16 w(vol); WCHAR buf[8]; DWORD r = 0;
     if (!tt_GetVolumePathNamesForVolumeNameW(w.c_str(), buf, 8, &r)) { if (ret) *ret = r; return FALSE; }
     if (ret) *ret = 5;
     if (!out || n < 5) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
@@ -127,7 +127,7 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
 }
 static WINAPI DWORD tt_QueryDosDeviceA(const char *name, char *out, DWORD n)
 {
-    tt::U16 w(name ? name : "");
+    tt::A16 w(name ? name : "");
     std::vector<WCHAR> buf(n ? n : 1);
     DWORD r = tt_QueryDosDeviceW(name ? w.c_str() : nullptr, buf.data(), n);
     for (DWORD i = 0; i < r; i++) out[i] = (char)buf[i];

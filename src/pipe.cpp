@@ -495,7 +495,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
 }
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
-    tt::U16 w(name);
+    tt::A16 w(name);
     return tt_CreateNamedPipeW(w, om, pm, mi, os, is, to, sa);
 }
 /* a client came first: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it has gone again (the server
@@ -648,7 +648,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
     ns_release(n);
     return ok;
 }
-static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout) { tt::U16 w(name); return tt_WaitNamedPipeW(w, timeout); }
+static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout) { tt::A16 w(name); return tt_WaitNamedPipeW(w, timeout); }
 
 /* ================================================================== I/O (file.cpp's ReadFile/WriteFile) */
 
@@ -927,7 +927,7 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
 }
 static WINAPI BOOL tt_CallNamedPipeA(const char *name, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, DWORD timeout)
 {
-    tt::U16 w(name);
+    tt::A16 w(name);
     return tt_CallNamedPipeW(w, in, in_len, out, out_len, read, timeout);
 }
 

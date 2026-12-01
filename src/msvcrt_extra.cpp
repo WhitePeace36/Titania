@@ -60,7 +60,7 @@ template <class T, bool big_size, bool big_time> static int stat_to(const char *
     int r;
     if (fd >= 0 || (!p && !w)) r = tt_crt_stat_fd(fd, &s);
     else if (w) r = tt_crt_stat_path(w, &s, ucrt);
-    else { WCHAR *t = tt_u2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
+    else { WCHAR *t = tt_acp2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
     if (r) return -1;
     if ((!big_size && s.size > 0x7FFFFFFF) || (!big_time && (s.mtime_ > 0x7FFFFFFF || s.atime_ > 0x7FFFFFFF || s.ctime_ > 0x7FFFFFFF)))
         return fail(132 /* EOVERFLOW */), -1;
@@ -244,12 +244,12 @@ static CDECL void tt__wsearchenv(const WCHAR *file, const WCHAR *var, WCHAR *buf
 static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, size_t n)
 {
     if (!file || !buf || !n) return fail(EINVAL_);
-    WCHAR *wf = tt_u2w(file, -1), *wv = var ? tt_u2w(var, -1) : nullptr, wb[260];
+    WCHAR *wf = tt_acp2w(file, -1), *wv = var ? tt_acp2w(var, -1) : nullptr, wb[260];
     int r = search_env(wf, wv, wb, 260);
     free(wf); free(wv);
     buf[0] = 0;
     if (r) return r;
-    std::string s = u8(wb);
+    std::string s; { char *a = tt_w2acp(wb, -1); s = a ? a : ""; free(a); }
     if (s.size() + 1 > n) return fail(ERANGE_);
     memcpy(buf, s.c_str(), s.size() + 1);
     return 0;
@@ -323,10 +323,10 @@ static bool tmpnam_next(int kind, std::string &out)
 }
 template <class C> static void put_name(C *d, const std::string &n)
 {
-    if constexpr (sizeof(C) == 1) memcpy(d, n.c_str(), n.size() + 1);
+    if constexpr (sizeof(C) == 1) { tt::UA a(n.c_str()); memcpy(d, a.c_str(), strlen(a) + 1); }   /* the ANSI code page */
     else { int w = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0); tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, w); }
 }
-template <class C> static size_t name_len(const std::string &n) { return sizeof(C) == 1 ? n.size() : (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1; }
+template <class C> static size_t name_len(const std::string &n) { return sizeof(C) == 1 ? strlen(tt::UA(n.c_str())) : (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1; }
 template <class C> static C *tmpnam_impl(C *buf, int kind)
 {
     static __thread C tls[2][262];
@@ -376,10 +376,13 @@ static bool tempnam_u8(const char *dir, const char *prefix, std::string &out)
 static CDECL char *tt__tempnam(const char *dir, const char *prefix)
 {
     std::string n;
-    if (!tempnam_u8(dir, prefix, n)) return nullptr;
+    tt::AU d(dir), p(prefix);   /* the ANSI code page */
+    if (!tempnam_u8(d, p, n)) return nullptr;
+    tt::UA a(n.c_str());
+    size_t l = strlen(a);
     CRT(malloc, void *(CDECL *)(size_t));
-    char *r = (char *)malloc_(n.size() + 1);
-    if (r) memcpy(r, n.c_str(), n.size() + 1);
+    char *r = (char *)malloc_(l + 1);
+    if (r) memcpy(r, a.c_str(), l + 1);
     return r;
 }
 static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)

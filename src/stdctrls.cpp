@@ -621,7 +621,7 @@ std::u16string from_lparam(HWND h, LPARAM lp)
     if (!lp) return {};
     tt_window *w = tt_window_get(h);
     if (w && w->unicode) return std::u16string((const char16_t *)lp);
-    WCHAR *u = tt_u2w((const char *)lp, -1);
+    WCHAR *u = tt_acp2w((const char *)lp, -1);   /* an ANSI window: the ANSI code page */
     std::u16string s((const char16_t *)u);
     free(u);
     return s;
@@ -949,7 +949,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt_window *w = tt_window_get(h);
         if (w && w->unicode) { memcpy((void *)lp, e->text.c_str() + ls0, (size_t)n * 2); return n; }
         std::u16string s = e->text.substr(ls0, le - ls0);
-        char *a = tt_w2u((const WCHAR *)s.c_str(), -1);
+        char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
         int an = (int)strlen(a) < cap ? (int)strlen(a) : cap;
         memcpy((void *)lp, a, (size_t)an);
         free(a);

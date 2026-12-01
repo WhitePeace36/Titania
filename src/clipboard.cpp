@@ -81,6 +81,10 @@ void free_entry(clip_entry &e)
 /* ---- format names and MIME types ---- */
 std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return std::string(u.c_str()); }
 std::u16string utf16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
+/* CF_TEXT is in the ANSI code page, CF_OEMTEXT in the OEM one */
+unsigned text_cp(UINT fmt) { return fmt == 7 /* CF_OEMTEXT */ ? tt_oemcp : tt_acp; }
+std::string to_cp(const std::u16string &s, UINT fmt) { tt::A8 a((const WCHAR *)s.c_str(), -1, text_cp(fmt)); return std::string(a.c_str() ? a.c_str() : ""); }
+std::u16string from_cp(const std::string &s, UINT fmt) { tt::A16 w(s.c_str(), -1, text_cp(fmt)); return std::u16string(w.c_str() ? (const char16_t *)w.c_str() : u""); }
 /* registered formats live in the session's user atom table (atom.cpp), shared with
  * RegisterWindowMessage and the other Titania processes */
 UINT register_name(const std::u16string &n) { return tt_user_atom_add((const WCHAR *)n.c_str()); }
@@ -222,7 +226,7 @@ std::string urilist_from_hdrop(const std::string &d)
     for (size_t p = off; p < d.size();) {
         std::string path;
         if (wide) { std::u16string w; while (p + 1 < d.size() && (d[p] || d[p + 1])) { w += (char16_t)((BYTE)d[p] | (BYTE)d[p + 1] << 8); p += 2; } p += 2; path = utf8(w); }
-        else { while (p < d.size() && d[p]) path += d[p++]; p++; }
+        else { std::string a; while (p < d.size() && d[p]) a += d[p++]; p++; path = utf8(from_cp(a, 1)); }   /* an ANSI DROPFILES: the ANSI code page */
         if (path.empty()) break;
         char *u = tt_win_to_unix(path.c_str());
         if (!u) continue;
@@ -354,10 +358,10 @@ HANDLE synthesize(UINT want)
             HANDLE src = get(from);
             std::string b = global_bytes(src);
             if (b.empty()) continue;
-            std::u16string w = from == CF_UNICODETEXT ? std::u16string((const char16_t *)b.data(), b.size() / 2) : utf16(std::string(b.c_str()));
+            std::u16string w = from == CF_UNICODETEXT ? std::u16string((const char16_t *)b.data(), b.size() / 2) : from_cp(std::string(b.c_str()), from);
             w = std::u16string(w.c_str());
             if (want == CF_UNICODETEXT) out = global_from(w.c_str(), (w.size() + 1) * 2);
-            else { std::string a = utf8(w); out = global_from(a.c_str(), a.size() + 1); }
+            else { std::string a = to_cp(w, want); out = global_from(a.c_str(), a.size() + 1); }
             break;
         }
     } else if (is_image(want)) {
@@ -413,7 +417,7 @@ std::string convert_out(const export_item &x)
 {
     if (is_text_mime(x.mime)) {
         if (x.fmt == CF_UNICODETEXT) return text_out(std::u16string((const char16_t *)x.raw.data(), x.raw.size() / 2));
-        return text_out(utf16(std::string(x.raw.c_str())));
+        return text_out(from_cp(std::string(x.raw.c_str()), x.fmt));
     }
     if (x.mime == "image/bmp") return bmp_from_dib(x.raw);
     if (x.mime == "image/png") return png_from_dib(x.raw);
@@ -526,7 +530,7 @@ std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::ve
 std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &b)
 {
     if (fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); return std::string((const char *)t.c_str(), (t.size() + 1) * 2); }
-    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) { std::string a = utf8(text_in(b)); return std::string(a.c_str(), a.size() + 1); }
+    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) { std::string a = to_cp(text_in(b), fmt); return std::string(a.c_str(), a.size() + 1); }
     if (fmt == CF_DIB) return mime == "image/png" ? dib_from_png(b) : dib_from_bmp(b);
     if (fmt == CF_HDROP) return hdrop_from_urilist(b);
     return b;
@@ -682,7 +686,7 @@ static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)
 {
     if (!name) { tt_set_last_error(87); return 0; }
     if ((uintptr_t)name < 0x10000) return tt_RegisterClipboardFormatW((LPCWSTR)name);
-    tt::U16 w(name); return tt_RegisterClipboardFormatW(w.c_str());
+    tt::A16 w(name); return tt_RegisterClipboardFormatW(w.c_str());
 }
 static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
 {
@@ -693,7 +697,7 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 {
     WCHAR w[256];
     if (!tt_GetClipboardFormatNameW(fmt, w, 256) || !buf || n <= 0) return 0;
-    tt_utf16_to_utf8(w, -1, buf, n);
+    tt_utf16_to_acp(w, -1, buf, n);
     return (int)strlen(buf);
 }
 static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); return clip_seq; }

@@ -484,7 +484,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     if (s.builtin >= 0) return TRUE;
     config c;
     if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
-    auto text = [&](const void *p) { return wide ? w8((const WCHAR *)p) : std::string((const char *)p); };
+    auto text = [&](const void *p) { return wide ? w8((const WCHAR *)p) : std::string(tt::AU((const char *)p).c_str()); };
     switch (level) {
     case 1: { const void *d = *(void *const *)info; if (d) c.description = text(d); break; }
     case 3: c.delayed = *(DWORD *)info; break;
@@ -776,7 +776,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     if (me.empty() || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
     const table_entry<C> *pick = nullptr;
     for (const table_entry<C> *e = table; e->name; e++) {
-        std::string n = wide ? w8((const WCHAR *)e->name) : std::string((const char *)e->name);
+        std::string n = wide ? w8((const WCHAR *)e->name) : std::string(tt::AU((const char *)e->name).c_str());
         if (!strcasecmp(n.c_str(), me.c_str()) || n.empty()) { pick = e; break; }
     }
     if (!pick && table->name) pick = table;   /* own-process services may register any name */
@@ -794,7 +794,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     }
     for (const std::string &a : args) {
         if (wide) { tt::U16 w(a.c_str()); r->argv_store.emplace_back(w.c_str(), w.c_str() + tt_wcslen(w.c_str()) + 1); }
-        else { std::vector<WCHAR> b((a.size() + 2) / 2 + 1, 0); memcpy(b.data(), a.c_str(), a.size() + 1); r->argv_store.push_back(b); }
+        else { tt::UA n(a.c_str()); size_t l = strlen(n); std::vector<WCHAR> b((l + 2) / 2 + 1, 0); memcpy(b.data(), n.c_str(), l + 1); r->argv_store.push_back(b); }
     }
     for (auto &v : r->argv_store) r->argv.push_back(v.data());
     r->argv.push_back(nullptr);

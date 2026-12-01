@@ -265,7 +265,10 @@ bool check_count(void *count)
     if (!count) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return false; }
     return true;
 }
-std::vector<WCHAR> from_ansi(const char *s, size_t n) { std::vector<WCHAR> w(n + 1); int k = tt_utf8_to_utf16(s, (int)n, w.data(), (int)n + 1); w.resize(k > 0 ? (size_t)k : 0); return w; }
+/* a console A function's text, or bytes written to the terminal: the console output code page */
+/* one cell's character for a console A function (a double-byte one does not fit: '?') */
+char to_ansi_cell(WCHAR w) { char b[4]; return w < 0x80 ? (char)w : tt_utf16_to_mb(tt_console_cp(true), &w, 1, b, 4) == 1 ? b[0] : '?'; }
+std::vector<WCHAR> from_ansi(const char *s, size_t n) { std::vector<WCHAR> w(n + 1); int k = n ? tt_mb_to_utf16(tt_console_cp(true), s, (int)n, w.data(), (int)n + 1) : 0; w.resize(k > 0 ? (size_t)k : 0); return w; }
 
 }   /* namespace */
 
@@ -284,7 +287,10 @@ void tt_console_written(int fd, const void *buf, size_t n)
     if (!tty[fd]) return;
     tt::ScopedLock l(lock);
     Buffer *b = primary(fd);
-    std::vector<WCHAR> w = from_ansi((const char *)buf, n);
+    extern __thread bool tt_console_raw;
+    std::vector<WCHAR> w;
+    if (tt_console_raw) { WCHAR *u = tt_u2w((const char *)buf, (int)n); for (WCHAR *p = u; p && *p; p++) w.push_back(*p); free(u); }   /* WriteConsoleW's UTF-8 */
+    else w = from_ansi((const char *)buf, n);
     int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
     put_text(b, w.data(), w.size(), &x0, &y0, &x1, &y1);
 }
@@ -327,7 +333,10 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *wr
     if (!wf) wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
     char *u = tt_w2u(s, (int)n);
     DWORD x;
+    extern __thread bool tt_console_raw;
+    tt_console_raw = true;   /* UTF-8 for the terminal as it is, whatever the console code page */
     BOOL ok = wf(h, u, (DWORD)strlen(u), &x, nullptr);   /* WriteFile updates the model of a terminal */
+    tt_console_raw = false;
     free(u);
     if (ok && written) *written = n;
     return ok;
@@ -509,7 +518,7 @@ static WINAPI BOOL tt_ReadConsoleOutputCharacterA(HANDLE h, char *s, DWORD n, CO
     if (n && !s) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
     std::vector<WCHAR> w(n + 1);
     if (!read_cells(h, w.data(), nullptr, n, c, done)) return FALSE;
-    for (DWORD i = 0; i < *done; i++) s[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    for (DWORD i = 0; i < *done; i++) s[i] = to_ansi_cell(w[i]);
     return TRUE;
 }
 static WINAPI BOOL tt_ReadConsoleOutputAttribute(HANDLE h, WORD *a, DWORD n, COORD_ c, DWORD *done)
@@ -544,7 +553,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
                 if (!wide) { std::vector<WCHAR> w = from_ansi(&c.Char.A, 1); ch = w.empty() ? (WCHAR)(unsigned char)c.Char.A : w[0]; }
                 cell = Cell{ ch, c.Attributes };
             } else {
-                if (wide) c.Char.U = cell.ch; else { c.Char.U = 0; c.Char.A = cell.ch < 0x80 ? (char)cell.ch : '?'; }
+                if (wide) c.Char.U = cell.ch; else { c.Char.U = 0; c.Char.A = to_ansi_cell(cell.ch); }
                 c.Attributes = cell.attr;
             }
         }

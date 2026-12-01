@@ -781,7 +781,7 @@ static WINAPI MMRESULT tt_acmFormatTagDetailsA(HANDLE had, ACMFORMATTAGDETAILSA_
     if (MMRESULT r = tag_details(had, &w, flags)) return r;
     a->dwFormatTagIndex = w.dwFormatTagIndex; a->dwFormatTag = w.dwFormatTag; a->cbFormatSize = w.cbFormatSize;
     a->fdwSupport = w.fdwSupport; a->cStandardFormats = w.cStandardFormats;
-    tt_utf16_to_utf8(w.szFormatTag, -1, a->szFormatTag, 48);
+    tt_utf16_to_acp(w.szFormatTag, -1, a->szFormatTag, 48);
     return MMSYSERR_NOERROR;
 }
 

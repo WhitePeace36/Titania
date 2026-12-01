@@ -57,7 +57,7 @@ static bool ieq(const ws &a, const ws &b)
     return true;
 }
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
-static ws from_a(const char *s) { if (!s) return ws(); WCHAR *w = tt_u2w(s, -1); ws r((const char16_t *)w); free(w); return r; }
+static ws from_a(const char *s) { if (!s) return ws(); WCHAR *w = tt_acp2w(s, -1); ws r((const char16_t *)w); free(w); return r; }   /* the ANSI code page */
 
 /* The file as Windows opens it: writes with GENERIC_READ | GENERIC_WRITE sharing read and write
  * (through kernel32), reads with GENERIC_READ sharing read, write and delete; a program holding the
@@ -129,8 +129,8 @@ static void parse(ini_file &f, const ws &text)
         i = e + eol.size();
     }
 }
-/* an 8-bit file (the ANSI code page, UTF-8 for Titania, or UTF-8 with a BOM): line by line on the
- * bytes, each line decoded on its own and its bytes kept */
+/* an 8-bit file (without a BOM the ANSI code page, as on Windows, or UTF-8 with a BOM): line by line
+ * on the bytes, each line decoded on its own and its bytes kept */
 static void parse_bytes(ini_file &f, const char *d, size_t n)
 {
     f.lines.clear();
@@ -140,9 +140,10 @@ static void parse_bytes(ini_file &f, const char *d, size_t n)
         while (e < n && d[e] != '\r' && d[e] != '\n') e++;
         ws eol;
         if (e < n) eol = d[e] == '\r' && e + 1 < n && d[e + 1] == '\n' ? ws(u"\r\n") : ws(1, (char16_t)d[e]);
-        int m = tt_utf8_to_utf16(d + i, (int)(e - i), nullptr, 0);
+        bool utf8 = f.encoding == ENC_UTF8_BOM;
+        int m = utf8 ? tt_utf8_to_utf16(d + i, (int)(e - i), nullptr, 0) : tt_acp_to_utf16(d + i, (int)(e - i), nullptr, 0);
         ws raw(m > 0 ? m : 0, u'\0');
-        if (m > 0) tt_utf8_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m);
+        if (m > 0) { if (utf8) tt_utf8_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m); else tt_acp_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m); }
         ini_line l = make_line(raw, eol);
         l.keep = true; l.bytes.assign(d + i, e - i); l.orig = raw;
         f.lines.push_back(std::move(l));
@@ -207,11 +208,13 @@ static bool save(HANDLE h, ini_file &f)
         for (char16_t c : text) { out += (char)(c >> 8); out += (char)(c & 0xFF); }
     } else {
         if (f.encoding == ENC_UTF8_BOM) out = "\xEF\xBB\xBF";
-        auto put = [&out](const ws &w) {
-            int n = tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
+        /* a BOM-less file in the ANSI code page, as on Windows */
+        bool utf8 = f.encoding == ENC_UTF8_BOM;
+        auto put = [&out, utf8](const ws &w) {
+            int n = utf8 ? tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), nullptr, 0) : tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
             size_t at = out.size();
             out.resize(at + (n > 0 ? n : 0));
-            if (n > 0) tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), &out[at], n);
+            if (n > 0) { if (utf8) tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), &out[at], n); else tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), &out[at], n); }
         };
         for (auto &l : f.lines) {
             if (l.keep && l.raw == l.orig) out += l.bytes; else put(l.raw);
@@ -520,7 +523,7 @@ static WINAPI BOOL tt_WriteProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR val)
 static WINAPI DWORD tt_GetProfileSectionW(LPCWSTR sec, LPWSTR buf, DWORD size) { return tt_GetPrivateProfileSectionW(sec, buf, size, (LPCWSTR)u"win.ini"); }
 static WINAPI BOOL tt_WriteProfileSectionW(LPCWSTR sec, LPCWSTR list) { return tt_WritePrivateProfileSectionW(sec, list, (LPCWSTR)u"win.ini"); }
 
-/* ------------------------------------------------------------------ exports: ANSI (UTF-8 here, like the other A functions) */
+/* ------------------------------------------------------------------ exports: ANSI (the ANSI code page) */
 
 /* convert a UTF-16 result (possibly a double-NUL list) into the caller's char buffer; same return rules */
 /* the UTF-16 buffer an A call works in: up to 4 UTF-8 bytes per character, without wrapping (review F10) */
@@ -531,7 +534,7 @@ static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list)
     std::string s;
     for (size_t i = 0; i < out.size();) {   /* segment by NULs */
         size_t e = out.find(u'\0', i); if (e == ws::npos) e = out.size();
-        char *u = tt_w2u((const WCHAR *)out.data() + i, (int)(e - i));
+        char *u = tt_w2acp((const WCHAR *)out.data() + i, (int)(e - i));
         s += u; free(u);
         if (e < out.size()) s += '\0';
         i = e + 1;
@@ -607,8 +610,8 @@ static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, D
     ws r = from_a(root);
     WCHAR wn[MAX_PATH + 1] = {}, wf[MAX_PATH + 1] = {};
     if (!gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, serial, maxc, flags, wf, MAX_PATH + 1)) return FALSE;
-    if (name && nl) { char *u = tt_w2u(wn, -1); snprintf(name, nl, "%s", u); free(u); }
-    if (fs && fl) { char *u = tt_w2u(wf, -1); snprintf(fs, fl, "%s", u); free(u); }
+    if (name && nl) { char *u = tt_w2acp(wn, -1); snprintf(name, nl, "%s", u); free(u); }
+    if (fs && fl) { char *u = tt_w2acp(wf, -1); snprintf(fs, fl, "%s", u); free(u); }
     return TRUE;
 }
 static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)

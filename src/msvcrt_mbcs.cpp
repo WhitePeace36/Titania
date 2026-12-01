@@ -77,10 +77,11 @@ bool build_table(int cp)
 UINT acp(void) { static UINT (WINAPI *f)(void); if (!f) f = (UINT (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetACP"); return f(); }
 UINT oemcp(void) { static UINT (WINAPI *f)(void); if (!f) f = (UINT (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetOEMCP"); return f(); }
 BOOL valid_cp(UINT cp) { static BOOL (WINAPI *f)(UINT); if (!f) f = (BOOL (WINAPI *)(UINT))tt_builtin_lookup("kernel32", "IsValidCodePage"); return f(cp); }
-/* the startup page is the ANSI page, CP_UTF8 under Titania (kernel32's GetACP): set before any program
- * code reads _mbctype */
+/* the startup page is the ANSI page: UTF-8 until kernel32 knows the process's code pages, then
+ * tt_crt_mbcs_startup, before any program code reads _mbctype */
 __attribute__((constructor)) void mb_startup(void) { build_table(65001); }
 }
+void tt_crt_mbcs_startup(void) { build_table(acp()); }
 
 /* a lead byte of a double-byte code page (mbrlen in such a locale, src/msvcrt.cpp) */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c)

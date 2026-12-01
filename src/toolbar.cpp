@@ -950,7 +950,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         std::u16string e;
         if (!s) s = &e;
         int len = (int)s->size();
-        if (ansi) { tt::U8 u((const WCHAR *)s->c_str()); len = (int)strlen(u.c_str()); if (lp) memcpy((void *)lp, u.c_str(), (size_t)len + 1); }
+        if (ansi) { tt::A8 u((const WCHAR *)s->c_str()); len = (int)strlen(u.c_str()); if (lp) memcpy((void *)lp, u.c_str(), (size_t)len + 1); }
         else if (lp) memcpy((void *)lp, s->c_str(), (s->size() + 1) * 2);
         return len;
     }

@@ -75,7 +75,7 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
 static WINAPI HANDLE tt_OpenColorProfileA(const PROFILE_ *pr, DWORD access, DWORD share, DWORD create)
 {
     if (!pr || pr->dwType != PROFILE_FILENAME) return tt_OpenColorProfileW(pr, access, share, create);
-    WCHAR *w = tt_u2w((const char *)pr->pProfileData, -1);
+    WCHAR *w = tt_acp2w((const char *)pr->pProfileData, -1);
     PROFILE_ p2 = { PROFILE_FILENAME, w, (DWORD)(tt_wcslen(w) + 1) * 2 };
     HANDLE h = tt_OpenColorProfileW(&p2, access, share, create);
     free(w);

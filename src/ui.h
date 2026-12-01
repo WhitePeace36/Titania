@@ -129,7 +129,7 @@ inline std::u16string text_in(const void *p, bool ansi)
 {
     if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
     if (!ansi) return std::u16string((const char16_t *)p);
-    tt::U16 w((const char *)p);
+    tt::A16 w((const char *)p);   /* the ANSI code page */
     return std::u16string((const char16_t *)w.c_str());
 }
 /* copy into a caller's buffer of n characters; the characters copied (without the terminator) */
@@ -141,7 +141,7 @@ inline int text_out(const std::u16string &s, void *buf, int n, bool ansi)
         memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
         return k;
     }
-    tt::U8 u((const WCHAR *)s.c_str());
+    tt::A8 u((const WCHAR *)s.c_str());
     int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
     memcpy(buf, u.c_str(), (size_t)k); ((char *)buf)[k] = 0;
     return k;
@@ -246,7 +246,7 @@ inline HWND label_edit_create(HWND owner, const std::u16string &text, RECT r, HA
     if (r.bottom - r.top < lh) r.bottom = r.top + lh;
     DWORD st = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
     HWND e;
-    if (ansi) { tt::U8 a((const WCHAR *)text.c_str()); e = CreateWindowExA_(0, "Edit", a.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr); }
+    if (ansi) { tt::A8 a((const WCHAR *)text.c_str()); e = CreateWindowExA_(0, "Edit", a.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr); }
     else e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)text.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr);
     if (!e) return nullptr;
     send(e, 0x0030 /* WM_SETFONT */, (WPARAM)(font ? font : default_font()), FALSE);

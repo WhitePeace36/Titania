@@ -1,6 +1,6 @@
 /*
  * Odds and ends installers need (NSIS, Inno, MSI front ends):
- *   user32: CharPrev(Ex), CharNextExA, MessageBoxIndirect, the dialog-item helpers (GetDlgItem,
+ *   user32: CharPrevW (the A ones are in codepage.cpp), MessageBoxIndirect, the dialog-item helpers (GetDlgItem,
  *           Get/SetDlgItemText/Int, SendDlgItemMessage, CheckDlgButton, IsDlgButtonChecked);
  *   kernel32: GetDiskFreeSpace;
  *   shell32: SHFileOperation (copy/move/delete/rename of double-NUL lists, recursive, wildcards in
@@ -27,24 +27,6 @@ static WINAPI LPWSTR tt_CharPrevW(LPCWSTR start, LPCWSTR cur)
     if (p > start && p[0] >= 0xDC00 && p[0] <= 0xDFFF && p[-1] >= 0xD800 && p[-1] <= 0xDBFF) p--;   /* surrogate pair */
     return (LPWSTR)p;
 }
-/* the ANSI code page is UTF-8: step back over continuation bytes */
-static WINAPI LPSTR tt_CharPrevA(LPCSTR start, LPCSTR cur)
-{
-    if (!start || !cur || cur <= start) return (LPSTR)start;
-    const char *p = cur - 1;
-    while (p > start && ((unsigned char)*p & 0xC0) == 0x80) p--;
-    return (LPSTR)p;
-}
-static WINAPI LPSTR tt_CharPrevExA(WORD cp, LPCSTR start, LPCSTR cur, DWORD flags) { (void)cp; (void)flags; return tt_CharPrevA(start, cur); }
-static WINAPI LPSTR tt_CharNextExA(WORD cp, LPCSTR s, DWORD flags)
-{
-    (void)cp; (void)flags;
-    if (!s || !*s) return (LPSTR)s;
-    const char *p = s + 1;
-    while (*p && ((unsigned char)*p & 0xC0) == 0x80) p++;
-    return (LPSTR)p;
-}
-
 /* ------------------------------------------------------------------ MessageBoxIndirect */
 
 typedef struct { UINT cbSize; HWND hwndOwner; HINSTANCE hInstance; LPCWSTR lpszText, lpszCaption; DWORD dwStyle; LPCWSTR lpszIcon;
@@ -69,8 +51,8 @@ static WINAPI int tt_MessageBoxIndirectA(const MSGBOXPARAMSW_ *p)
 {
     if (!p) return 0;
     MSGBOXPARAMSW_ w = *p;
-    WCHAR *t = (uintptr_t)p->lpszText >> 16 ? tt_u2w((const char *)p->lpszText, -1) : NULL;
-    WCHAR *c = (uintptr_t)p->lpszCaption >> 16 ? tt_u2w((const char *)p->lpszCaption, -1) : NULL;
+    WCHAR *t = (uintptr_t)p->lpszText >> 16 ? tt_acp2w((const char *)p->lpszText, -1) : NULL;
+    WCHAR *c = (uintptr_t)p->lpszCaption >> 16 ? tt_acp2w((const char *)p->lpszCaption, -1) : NULL;
     if (t) w.lpszText = t;
     if (c) w.lpszCaption = c;
     int r = tt_MessageBoxIndirectW(&w);
@@ -160,7 +142,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     return TRUE;
 }
 static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *c, DWORD *d)
-{ WCHAR *w = root ? tt_u2w(root, -1) : NULL; BOOL r = tt_GetDiskFreeSpaceW(w, a, b, c, d); free(w); return r; }
+{ WCHAR *w = root ? tt_acp2w(root, -1) : NULL; BOOL r = tt_GetDiskFreeSpaceW(w, a, b, c, d); free(w); return r; }
 
 /* ------------------------------------------------------------------ SHFileOperation */
 
@@ -288,7 +270,7 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
         n += 2;
         WCHAR *w = (WCHAR *)calloc(n * 2 + 4, 1);
         size_t o = 0;
-        for (const char *p = l; *p; p += strlen(p) + 1) { WCHAR *s = tt_u2w(p, -1); size_t k = tt_wcslen(s); memcpy(w + o, s, k * 2); o += k + 1; free(s); }
+        for (const char *p = l; *p; p += strlen(p) + 1) { WCHAR *s = tt_acp2w(p, -1); size_t k = tt_wcslen(s); memcpy(w + o, s, k * 2); o += k + 1; free(s); }
         return w;
     };
     SHFILEOPSTRUCTW_ w = *op;
@@ -302,7 +284,7 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 /* SHBrowseForFolder: comdlg.cpp (the portal's folder picker) */
 
 TT_EXPORTS("user32", installer_user,
-    TT_X(CharPrevW), TT_X(CharPrevExA), TT_X(CharNextExA), TT_X(MessageBoxIndirectW), TT_X(MessageBoxIndirectA),
+    TT_X(CharPrevW), TT_X(MessageBoxIndirectW), TT_X(MessageBoxIndirectA),
     TT_X(GetDlgItem), TT_X(SendDlgItemMessageW), TT_X(SendDlgItemMessageA), TT_X(SetDlgItemTextW), TT_X(SetDlgItemTextA),
     TT_X(GetDlgItemTextW), TT_X(GetDlgItemTextA), TT_X(GetDlgItemInt), TT_X(SetDlgItemInt), TT_X(CheckDlgButton), TT_X(IsDlgButtonChecked))
 TT_EXPORTS("kernel32", installer_k32, TT_X(GetDiskFreeSpaceW), TT_X(GetDiskFreeSpaceA))

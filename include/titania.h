@@ -804,6 +804,44 @@ WCHAR *tt_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
 size_t tt_wcslen(const WCHAR *w);
 int    tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
 int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
+/* ---- the ANSI and OEM code pages (src/codepage.cpp). Text is UTF-8 inside Titania; "A" functions
+ * take and return it in the ANSI code page (GetACP), the file functions in the OEM one after
+ * SetFileApisToOEM. Every conversion below is an identity (or a plain copy) when that page is UTF-8,
+ * the default for Unicode-only locales and with a manifest's activeCodePage UTF-8. Unmappable
+ * characters get Windows' best fit, else '?' (as RtlUnicodeToMultiByteN). */
+struct cp_table;
+extern unsigned tt_acp, tt_oemcp;                 /* GetACP, GetOEMCP */
+extern const struct cp_table *tt_acp_table;       /* NULL: the ANSI code page is UTF-8 */
+extern bool tt_file_apis_oem;                     /* SetFileApisToOEM */
+static inline unsigned tt_file_cp(void) { return tt_file_apis_oem ? tt_oemcp : tt_acp; }
+static inline bool tt_cp_is_utf8(unsigned cp) { return cp == 65001 || (cp == tt_acp && !tt_acp_table); }
+/* as tt_utf8_to_utf16 / tt_utf16_to_utf8 (slen -1: with the NUL; -1 back: out too small) in code page cp */
+int    tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen);
+int    tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen);
+WCHAR *tt_a2w(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-16 (len -1: NUL-terminated) */
+char  *tt_w2a(const WCHAR *w, int len, unsigned cp);  /* UTF-16 -> malloc'd code page */
+char  *tt_a2u(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-8 */
+char  *tt_u2a(const char *s, int len, unsigned cp);   /* UTF-8 -> malloc'd code page */
+/* a locale's ("ja-JP", "de_DE.UTF-8") OEM and ANSI code page as Windows pairs them: 65001 when Unicode-only */
+unsigned tt_locale_oem_cp(const char *locale);
+unsigned tt_locale_ansi_cp(const char *locale);
+/* a DBCS lead byte of the ANSI code page (IsDBCSLeadByte) */
+bool tt_acp_lead(unsigned char b);
+/* single-byte characters of the ANSI code page: case mapping (only pairs the code page has) and
+ * classes (1 alpha, 2 upper, 4 lower, 8 digit); tt_acp_case maps a string, double-byte characters stay */
+unsigned char tt_acp_upper(unsigned char b);
+unsigned char tt_acp_lower(unsigned char b);
+unsigned tt_acp_class(unsigned char b);
+void tt_acp_case(char *s, size_t n, bool upper);
+/* the console's input / output code page (GetConsoleCP / GetConsoleOutputCP): file.cpp converts terminal I/O */
+unsigned tt_console_cp(bool output);
+/* the next character of an "A" string in code page cp (a DBCS lead byte and its trail are one) */
+const char *tt_cp_next_char(unsigned cp, const char *s);
+/* the ANSI code page's forms of the above */
+static inline WCHAR *tt_acp2w(const char *s, int len) { return tt_a2w(s, len, tt_acp); }
+static inline char *tt_w2acp(const WCHAR *w, int len) { return tt_w2a(w, len, tt_acp); }
+static inline int tt_acp_to_utf16(const char *s, int slen, WCHAR *out, int outlen) { return tt_mb_to_utf16(tt_acp, s, slen, out, outlen); }
+static inline int tt_utf16_to_acp(const WCHAR *w, int wlen, char *out, int outlen) { return tt_utf16_to_mb(tt_acp, w, wlen, out, outlen); }
 char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
 char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 extern char *tt_prefix;                           /* unix path of prefix root */
@@ -948,6 +986,54 @@ public:
     const WCHAR *c_str() const { return w_; }
     operator const WCHAR *() const { return w_; }
     WCHAR *release() { WCHAR *r = w_; w_ = nullptr; return r; }
+};
+
+/* owning UTF-16 copy of an "A" string (ANSI code page, or cp) */
+class A16 {
+    WCHAR *w_;
+public:
+    explicit A16(const char *s, int len = -1, unsigned cp = tt_acp) : w_(s ? tt_a2w(s, len, cp) : nullptr) {}
+    ~A16() { free(w_); }
+    A16(const A16 &) = delete;
+    A16 &operator=(const A16 &) = delete;
+    const WCHAR *c_str() const { return w_; }
+    operator const WCHAR *() const { return w_; }
+    WCHAR *release() { WCHAR *r = w_; w_ = nullptr; return r; }
+};
+/* owning "A" copy (ANSI code page, or cp) of a UTF-16 string */
+class A8 {
+    char *s_;
+public:
+    explicit A8(const WCHAR *w, int len = -1, unsigned cp = tt_acp) : s_(w ? tt_w2a(w, len, cp) : nullptr) {}
+    ~A8() { free(s_); }
+    A8(const A8 &) = delete;
+    A8 &operator=(const A8 &) = delete;
+    const char *c_str() const { return s_; }
+    operator const char *() const { return s_; }
+    char *release() { char *r = s_; s_ = nullptr; return r; }
+};
+/* an "A" string as UTF-8 for Titania's internals: the string itself when the code page is UTF-8,
+ * else a converted copy (NUL-terminated strings only) */
+class AU {
+    const char *p_; char *own_;
+public:
+    explicit AU(const char *s, unsigned cp = tt_acp) : p_(s), own_(nullptr) { if (s && !tt_cp_is_utf8(cp)) p_ = own_ = tt_a2u(s, -1, cp); }
+    ~AU() { free(own_); }
+    AU(const AU &) = delete;
+    AU &operator=(const AU &) = delete;
+    const char *c_str() const { return p_; }
+    operator const char *() const { return p_; }
+};
+/* a UTF-8 string from Titania's internals as an "A" string (ANSI code page, or cp) */
+class UA {
+    const char *p_; char *own_;
+public:
+    explicit UA(const char *s, unsigned cp = tt_acp) : p_(s), own_(nullptr) { if (s && !tt_cp_is_utf8(cp)) p_ = own_ = tt_u2a(s, -1, cp); }
+    ~UA() { free(own_); }
+    UA(const UA &) = delete;
+    UA &operator=(const UA &) = delete;
+    const char *c_str() const { return p_; }
+    operator const char *() const { return p_; }
 };
 
 /* owning malloc'd pointer */

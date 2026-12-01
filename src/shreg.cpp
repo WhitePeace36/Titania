@@ -81,15 +81,15 @@ LONG close_us(USKey *k)
     delete k;
     return ERROR_SUCCESS;
 }
-std::u16string w(const char *s) { if (!s) return std::u16string(); WCHAR *x = tt_u2w(s, -1); std::u16string r((const char16_t *)x); free(x); return r; }
+std::u16string w(const char *s) { if (!s) return std::u16string(); WCHAR *x = tt_acp2w(s, -1); std::u16string r((const char16_t *)x); free(x); return r; }
 const WCHAR *wp(const char *s, const std::u16string &x) { return s ? (const WCHAR *)x.c_str() : nullptr; }
-/* UTF-16 string data as narrow (UTF-8) data, for the A functions */
+/* UTF-16 string data in the ANSI code page, for the A functions */
 void narrow_strings(DWORD type, std::vector<BYTE> &d)
 {
     if (type != REG_SZ_ && type != REG_EXPAND_SZ_ && type != 7) return;
-    int n = tt_utf16_to_utf8((const WCHAR *)d.data(), (int)(d.size() / 2), nullptr, 0);
+    int n = tt_utf16_to_acp((const WCHAR *)d.data(), (int)(d.size() / 2), nullptr, 0);
     std::vector<BYTE> o((size_t)(n > 0 ? n : 0));
-    if (n > 0) tt_utf16_to_utf8((const WCHAR *)d.data(), (int)(d.size() / 2), (char *)o.data(), n);
+    if (n > 0) tt_utf16_to_acp((const WCHAR *)d.data(), (int)(d.size() / 2), (char *)o.data(), n);
     d.swap(o);
 }
 LONG copy_out(const std::vector<BYTE> &d, void *data, DWORD *len)
@@ -246,9 +246,9 @@ static WINAPI LONG tt_SHRegWriteUSValueA(void *h, const char *value, DWORD type,
 {
     std::u16string v = w(value);
     if (type == REG_SZ_ || type == REG_EXPAND_SZ_ || type == 7) {   /* narrow string data */
-        int n = tt_utf8_to_utf16((const char *)data, (int)len, nullptr, 0);
+        int n = tt_acp_to_utf16((const char *)data, (int)len, nullptr, 0);
         std::vector<WCHAR> d((size_t)(n > 0 ? n : 0));
-        if (n > 0) tt_utf8_to_utf16((const char *)data, (int)len, d.data(), n);
+        if (n > 0) tt_acp_to_utf16((const char *)data, (int)len, d.data(), n);
         return tt_SHRegWriteUSValueW(h, wp(value, v), type, d.data(), (DWORD)d.size() * 2, flags);
     }
     return tt_SHRegWriteUSValueW(h, wp(value, v), type, data, len, flags);
@@ -386,7 +386,7 @@ static WINAPI LONG tt_SHRegEnumUSKeyA(void *h, DWORD i, char *name, DWORD *len, 
     WCHAR b[16384]; DWORD n = 16384;
     LONG r = tt_SHRegEnumUSKeyW(h, i, b, &n, flags);
     if (r) return r;
-    char *u = tt_w2u(b, (int)n); DWORD l = (DWORD)strlen(u);
+    char *u = tt_w2acp(b, (int)n); DWORD l = (DWORD)strlen(u);
     if (*len <= l) { free(u); return ERROR_MORE_DATA; }
     memcpy(name, u, l + 1); *len = l; free(u);
     return ERROR_SUCCESS;
@@ -419,7 +419,7 @@ static WINAPI LONG tt_SHRegEnumUSValueA(void *h, DWORD i, char *name, DWORD *nle
     if ((r = tt_SHRegEnumUSValueW(h, i, b, &n, &t, d.data(), &dn, flags))) return r;
     d.resize(dn);
     narrow_strings(t, d);
-    char *u = tt_w2u(b, (int)n); DWORD l = (DWORD)strlen(u);
+    char *u = tt_w2acp(b, (int)n); DWORD l = (DWORD)strlen(u);
     if (*nlen <= l) { free(u); return ERROR_MORE_DATA; }
     memcpy(name, u, l + 1); *nlen = l; free(u);
     if (type) *type = t;
@@ -468,7 +468,7 @@ static WINAPI DWORD tt_SHRegGetPathA(HANDLE k, const char *sub, const char *valu
     std::u16string s = w(sub), v = w(value);
     WCHAR b[260];
     DWORD r = tt_SHRegGetPathW(k, wp(sub, s), wp(value, v), b, flags);
-    if (!r) tt_utf16_to_utf8(b, -1, path, 260);
+    if (!r) tt_utf16_to_acp(b, -1, path, 260);
     return r;
 }
 static WINAPI DWORD tt_SHRegSetPathW(HANDLE k, const WCHAR *sub, const WCHAR *value, const WCHAR *path, DWORD flags)

@@ -225,7 +225,7 @@ static void test_codepage_conv(void)
     SetLastError(0xdeadbeef);
     CHECK(WideCharToMultiByte(CP_UTF8, 0, lone, -1, ab, 32, NULL, NULL) == (int)sizeof lone8 && !memcmp(ab, lone8, sizeof lone8) && GetLastError() == 0xdeadbeef);
     CHECK(WideCharToMultiByte(CP_UTF8, 0, lone, -1, NULL, 0, NULL, NULL) == (int)sizeof lone8);
-    CHECK(WideCharToMultiByte(CP_ACP, 0, lone, 2, ab, 32, NULL, NULL) == 4 && !memcmp(ab, "-\xEF\xBF\xBD", 4));   /* CP_ACP is UTF-8 */
+    CHECK(WideCharToMultiByte(CP_ACP, 0, lone, 2, ab, 32, NULL, NULL) == 2 && !memcmp(ab, "-?", 2));   /* CP_ACP is 1252 for en-US: no mapping */
     /* a high surrogate at the end of the counted input is unpaired even when one follows in memory */
     CHECK(WideCharToMultiByte(CP_UTF8, 0, lone + 8, 1, ab, 32, NULL, NULL) == 3 && !memcmp(ab, "\xEF\xBF\xBD", 3));
     SetLastError(0xdeadbeef);
@@ -381,7 +381,9 @@ static void test_nls(void)
         { L"en-US", LOCALE_SABBREVLANGNAME, L"ENU" }, { L"en-US", LOCALE_SISO639LANGNAME, L"en" }, { L"en-US", LOCALE_SISO3166CTRYNAME, L"US" },
         { L"en-US", LOCALE_SNAME, L"en-US" }, { L"en-US", LOCALE_ILANGUAGE, L"0409" }, { L"en-US", LOCALE_IPAPERSIZE, L"1" },
         { L"en-US", LOCALE_SENGLISHDISPLAYNAME, L"English (United States)" }, { L"en-US", LOCALE_SPARENT, L"en" },
-        { L"en-US", LOCALE_IDEFAULTANSICODEPAGE, L"65001" },   /* Titania's ANSI page is UTF-8 */
+        { L"en-US", LOCALE_IDEFAULTANSICODEPAGE, L"1252" }, { L"en-US", LOCALE_IDEFAULTCODEPAGE, L"437" }, { L"en-US", LOCALE_IDEFAULTMACCODEPAGE, L"10000" },
+        { L"de-DE", LOCALE_IDEFAULTCODEPAGE, L"850" }, { L"ja-JP", LOCALE_IDEFAULTANSICODEPAGE, L"932" }, { L"ru-RU", LOCALE_IDEFAULTCODEPAGE, L"866" },
+        { L"hi-IN", LOCALE_IDEFAULTANSICODEPAGE, L"0" }, { L"hi-IN", LOCALE_IDEFAULTCODEPAGE, L"1" },   /* Unicode-only: CP_ACP / CP_OEMCP */
         { L"de-DE", LOCALE_SDECIMAL, L"," }, { L"de-DE", LOCALE_STHOUSAND, L"." }, { L"de-DE", LOCALE_SCURRENCY, L"\x20ac" },
         { L"de-DE", LOCALE_SSHORTDATE, L"dd.MM.yyyy" }, { L"de-DE", LOCALE_SLONGDATE, L"dddd, d. MMMM yyyy" }, { L"de-DE", LOCALE_STIMEFORMAT, L"HH:mm:ss" },
         { L"de-DE", LOCALE_SDAYNAME1, L"Montag" }, { L"de-DE", LOCALE_SMONTHNAME3, L"M\xe4rz" }, { L"de-DE", LOCALE_IFIRSTDAYOFWEEK, L"0" },
@@ -405,7 +407,7 @@ static void test_nls(void)
     CHECK(GetLocaleInfoW(0x0407, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (WCHAR *)&v, 2) == 2 && v == 0);
     CHECK(GetLocaleInfoW(0x0407, LOCALE_ILANGUAGE | LOCALE_RETURN_NUMBER, (WCHAR *)&v, 2) == 2 && v == 0x0407);
     CHECK(GetLocaleInfoA(0x0407, LOCALE_IMEASURE | LOCALE_RETURN_NUMBER, (char *)&v, 4) == 4 && v == 0);
-    CHECK(GetLocaleInfoA(0x0407, LOCALE_SMONTHNAME3, a, 128) == 6 && !strcmp(a, "M\xc3\xa4rz"));   /* UTF-8: the ANSI page */
+    CHECK(GetLocaleInfoA(0x0407, LOCALE_SMONTHNAME3, a, 128) == 5 && !strcmp(a, "M\xe4rz"));   /* the ANSI page: 1252 for en-US */
     SetLastError(0xdeadbeef);
     CHECK(GetLocaleInfoW(0x0407, LOCALE_SDECIMAL | LOCALE_RETURN_NUMBER, b, 128) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
     SetLastError(0xdeadbeef);
@@ -454,7 +456,7 @@ static void test_nls(void)
     CHECK(cmpw(L"en-US", NORM_IGNOREWIDTH, L"\xff21", L"A") == CSTR_EQUAL && cmpw(L"en-US", 0, L"\xff21", L"A") != CSTR_EQUAL);
     CHECK(cmpw(L"ja-JP", NORM_IGNOREKANATYPE, L"\x30a2", L"\x3042") == CSTR_EQUAL);
     CHECK(CompareStringW(0x0407, 0, L"abcX", 3, L"abcY", 3) == CSTR_EQUAL);
-    CHECK(CompareStringA(0x0407, NORM_IGNORECASE, "\xc3\xa4", -1, "\xc3\x84", -1) == CSTR_EQUAL);
+    CHECK(CompareStringA(0x0407, NORM_IGNORECASE, "\xe4", -1, "\xc4", -1) == CSTR_EQUAL);   /* 1252 */
     SetLastError(0xdeadbeef);
     CHECK(CompareStringEx(L"en-US", 0x40000000 >> 1 /* 0x20000000 */, L"a", -1, L"b", -1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
     SetLastError(0xdeadbeef);
@@ -515,7 +517,7 @@ static void test_nls(void)
     CHECK(LCMapStringEx(L"en-US", NORM_IGNORENONSPACE, L"caf\x00e9", -1, b, 128, NULL, NULL, 0) == 5 && !wcscmp(b, L"cafe"));
     CHECK(LCMapStringEx(L"en-US", NORM_IGNORESYMBOLS, L"a.b c!", -1, b, 128, NULL, NULL, 0) == 4 && !wcscmp(b, L"abc"));
     CHECK(LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, L"\x570b", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 0x56fd);
-    CHECK(LCMapStringA(0x409, LCMAP_UPPERCASE, "abc\xc3\xa9", -1, a, 128) == 6 && !strcmp(a, "ABC\xc3\x89"));
+    CHECK(LCMapStringA(0x409, LCMAP_UPPERCASE, "abc\xe9", -1, a, 128) == 5 && !strcmp(a, "ABC\xc9"));   /* 1252 */
     SetLastError(0xdeadbeef);
     CHECK(LCMapStringEx(L"en-US", LCMAP_HIRAGANA | LCMAP_SIMPLIFIED_CHINESE, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
     SetLastError(0xdeadbeef);
@@ -560,7 +562,7 @@ static void test_nls(void)
         CHECK(EnumSystemLocalesW(enum_w, LCID_SUPPORTED) && enum_lcids > 100 && enum_has_0407);
         WORD ty[4];
         CHECK(GetStringTypeA(0x409, CT_CTYPE1, "a1 ", 3, ty) && (ty[0] & C1_ALPHA) && (ty[1] & C1_DIGIT) && (ty[2] & C1_SPACE));
-        CHECK(GetStringTypeExA(0x409, CT_CTYPE1, "\xc3\xa9", 2, ty) && (ty[0] & C1_ALPHA) && ty[0] == ty[1]);
+        CHECK(GetStringTypeExA(0x409, CT_CTYPE1, "\xe9\x80", 2, ty) && (ty[0] & C1_ALPHA) && (ty[0] & C1_LOWER) && !(ty[1] & C1_ALPHA));   /* 1252: e acute, euro sign */
         /* regression: non-ASCII letters had no C1_ALPHA/C1_LOWER (iswalpha in the C locale) and CT_CTYPE2/3 returned zeros */
         CHECK(GetStringTypeW(CT_CTYPE1, L"\x00e9\x00c9\x0661 \t", 5, ty) && ty[0] == (C1_LOWER | C1_ALPHA | C1_DEFINED) && ty[1] == (C1_UPPER | C1_ALPHA | C1_DEFINED)
               && (ty[2] & C1_DIGIT) && ty[3] == (C1_SPACE | C1_BLANK | C1_DEFINED) && ty[4] == (C1_CNTRL | C1_SPACE | C1_BLANK | C1_DEFINED));

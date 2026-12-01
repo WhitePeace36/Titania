@@ -34,7 +34,7 @@
 
 /* remove/_unlink delete files only (DeleteFile's rules): a directory or a read-only file is EACCES
  * (bug: Linux's remove() deleted read-only files and empty directories) */
-static CDECL int tt_remove(const char *p)
+static CDECL int u8_remove(const char *p)
 {
     if (!p) { errno = EINVAL; return -1; }
     char *u = tt_win_to_unix(p);
@@ -45,20 +45,35 @@ static CDECL int tt_remove(const char *p)
     free(u);
     return r;
 }
-static CDECL int tt__wremove(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = tt_remove(a); free(a); return r; }
-static CDECL int tt__unlink(const char *p) { return tt_remove(p); }
-static CDECL int tt_rename(const char *a, const char *b) { char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r; }
-static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); int r = tt_rename(x, y); free(x); free(y); return r; }
+static CDECL int tt__wremove(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_remove(a); free(a); return r; }
+static CDECL int tt__unlink(const char *p) { return u8_remove(tt::AU(p)); }
+static CDECL int u8_rename(const char *a, const char *b) { char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r; }
+static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); int r = u8_rename(x, y); free(x); free(y); return r; }
 
-static CDECL int tt__access(const char *p, int m) { char *u = tt_win_to_unix(p); int r = access(u, m & 6); free(u); return r; }
-static CDECL int tt__waccess(const WCHAR *p, int m) { char *a = tt_w2u(p, -1); int r = tt__access(a, m); free(a); return r; }
-static CDECL int tt__mkdir(const char *p) { char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
-static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = tt__mkdir(a); free(a); return r; }
-static CDECL int tt__rmdir(const char *p) { char *u = tt_win_to_unix(p); int r = rmdir(u); free(u); return r; }
-static CDECL int tt__chdir(const char *p) { char *u = tt_win_to_unix(p); int r = chdir(u); free(u); return r; }
-static CDECL char *tt__getcwd(char *b, int n) { char c[4096]; if (!getcwd(c, sizeof c)) return NULL; char *w = tt_unix_to_win(c); if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
+static CDECL int u8_access(const char *p, int m) { char *u = tt_win_to_unix(p); int r = access(u, m & 6); free(u); return r; }
+static CDECL int tt__waccess(const WCHAR *p, int m) { char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
+static CDECL int u8_mkdir(const char *p) { char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
+static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_mkdir(a); free(a); return r; }
+static CDECL int tt__rmdir(const char *p) { char *u = tt_win_to_unix(tt::AU(p)); int r = rmdir(u); free(u); return r; }
+static CDECL int u8_chdir(const char *p) { char *u = tt_win_to_unix(p); int r = chdir(u); free(u); return r; }
+static CDECL char *u8_getcwd(char *b, int n) { char c[4096]; if (!getcwd(c, sizeof c)) return NULL; char *w = tt_unix_to_win(c); if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
+/* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
+static CDECL int tt_remove(const char *p) { return u8_remove(tt::AU(p)); }
+static CDECL int tt_rename(const char *a, const char *b) { tt::AU x(a), y(b); return u8_rename(x, y); }
+static CDECL int tt__access(const char *p, int m) { return u8_access(tt::AU(p), m); }
+static CDECL int tt__mkdir(const char *p) { return u8_mkdir(tt::AU(p)); }
+static CDECL int tt__chdir(const char *p) { return u8_chdir(tt::AU(p)); }
+static CDECL char *tt__getcwd(char *b, int n)
+{
+    char *u = u8_getcwd(NULL, 0);
+    if (!u) return NULL;
+    char *a = tt_u2a(u, -1, tt_acp); free(u);
+    if (!b) return a;                                        /* caller frees (malloc) */
+    snprintf(b, n, "%s", a); free(a);
+    return b;
+}
 /* _chmod: only _S_IWRITE matters on Windows (the read-only attribute) */
-static CDECL int tt__chmod(const char *path, int mode)
+static CDECL int u8_chmod(const char *path, int mode)
 {
     char *u = tt_win_to_unix(path);
     struct stat st;
@@ -69,7 +84,8 @@ static CDECL int tt__chmod(const char *path, int mode)
     free(u);
     return r;
 }
-static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = tt__chmod(a, mode); free(a); return r; }
+static CDECL int tt__chmod(const char *path, int mode) { return u8_chmod(tt::AU(path), mode); }
+static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
 /* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2): kept, abort always just ends the process */
 static unsigned crt_abort_flags = 3;
 static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask) { unsigned o = crt_abort_flags; crt_abort_flags = (o & ~mask) | (flags & mask); return o; }
@@ -133,13 +149,13 @@ static WCHAR **argv_w(const char *const *a)
     if (!a) return NULL;
     int n = 0; while (a[n]) n++;
     WCHAR **w = (WCHAR **)calloc((size_t)n + 1, sizeof *w);
-    for (int i = 0; i < n; i++) w[i] = tt_u2w(a[i], -1);
+    for (int i = 0; i < n; i++) w[i] = tt_acp2w(a[i], -1);   /* the ANSI code page */
     return w;
 }
 static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
 static intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search)
 {
-    WCHAR *p = path ? tt_u2w(path, -1) : NULL;
+    WCHAR *p = path ? tt_acp2w(path, -1) : NULL;
     WCHAR **a = argv_w(argv), **e = argv_w(envp);
     intptr_t r = spawn_w(mode, p, a, e, search);
     free(p); argv_w_free(a); argv_w_free(e);
@@ -398,7 +414,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
-static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { errno = EINVAL; return -1; } WCHAR *w = tt_u2w(p, -1); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
+static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { errno = EINVAL; return -1; } WCHAR *w = tt_acp2w(p, -1); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
 static CDECL int tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
 /* _fstat32i64: 32-bit times, 64-bit size */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
@@ -449,7 +465,7 @@ static void build_env(void)
     extern char **tt_env; extern int tt_env_n;
     crt_environ = ((char**)calloc(tt_env_n + 1, sizeof(char *)));
     crt_wenviron = ((WCHAR**)calloc(tt_env_n + 1, sizeof(WCHAR *)));
-    for (int i = 0; i < tt_env_n; i++) { crt_environ[i] = strdup(tt_env[i]); crt_wenviron[i] = tt_u2w(tt_env[i], -1); }
+    for (int i = 0; i < tt_env_n; i++) { crt_environ[i] = tt_u2a(tt_env[i], -1, tt_acp); crt_wenviron[i] = tt_u2w(tt_env[i], -1); }   /* _environ: ANSI */
     crt_initenv = crt_environ; crt_winitenv = crt_wenviron;
 }
 extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descriptors and streams before main */
@@ -462,8 +478,10 @@ static void build_args(void)
     crt_argc = tt_argc;
     crt_argv = ((char**)calloc(tt_argc + 1, sizeof(char *)));
     crt_wargv = ((WCHAR**)calloc(tt_argc + 1, sizeof(WCHAR *)));
-    for (int i = 0; i < tt_argc; i++) { crt_argv[i] = tt_argv[i]; crt_wargv[i] = tt_u2w(tt_argv[i], -1); }
-    crt_acmdln = tt_cmdline_a; crt_wcmdln = tt_cmdline_w;
+    /* argv and _acmdln in the ANSI code page */
+    extern char *tt_cmdline_acp(void);
+    for (int i = 0; i < tt_argc; i++) { crt_argv[i] = tt_cp_is_utf8(tt_acp) ? tt_argv[i] : tt_u2a(tt_argv[i], -1, tt_acp); crt_wargv[i] = tt_u2w(tt_argv[i], -1); }
+    crt_acmdln = tt_cmdline_acp(); crt_wcmdln = tt_cmdline_w;
 }
 
 static CDECL int tt___getmainargs(int *argc, char ***argv, char ***env, int glob, void *si)
@@ -507,7 +525,7 @@ static void build_pgmptr(void)
     if (!w) return;
     DWORD n = ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(NULL, w, 32768);
     w[n < 32768 ? n : 32767] = 0;
-    char *a = tt_w2u(w, -1);
+    char *a = tt_w2acp(w, -1);   /* _pgmptr: the ANSI code page */
     WCHAR *expected = NULL;
     if (__atomic_compare_exchange_n(&crt_wpgmptr, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) __atomic_store_n(&crt_pgmptr, a, __ATOMIC_RELEASE);
     else { free(w); free(a); }
@@ -809,12 +827,16 @@ static CDECL void tt_srand(unsigned s) { rand_state = s; }
 static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
 static CDECL int tt_rand_s(unsigned *v) { return syscall(318 /* getrandom */, v, 4, 0) == 4 ? 0 : 22; }
 
-static CDECL char *tt_getenv(const char *n) { static __thread char *last; free(last); last = tt_env_get(n); return last; }
-static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = tt_env_get(name); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
-static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = tt_env_get(name); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }
+/* names and values in the ANSI code page */
+static char *env_get_a(const char *n) { char *v = tt_env_get(tt::AU(n)); if (v && !tt_cp_is_utf8(tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; } return v; }
+static CDECL char *tt_getenv(const char *n) { static __thread char *last; free(last); last = env_get_a(n); return last; }
+static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = env_get_a(name); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
+static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = env_get_a(name); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }
 static CDECL WCHAR *tt__wgetenv(const WCHAR *n) { static __thread WCHAR *last; free(last); last = NULL; char *a = tt_w2u(n, -1), *v = tt_env_get(a); free(a); if (v) { last = tt_u2w(v, -1); free(v); } return last; }
-static CDECL int tt__putenv(const char *s) { const char *eq = strchr(s, '='); if (!eq) return -1; char *n = strndup(s, eq - s); tt_env_set(n, eq[1] ? eq + 1 : NULL); free(n); return 0; }
-static CDECL int tt__putenv_s(const char *n, const char *v) { tt_env_set(n, *v ? v : NULL); return 0; }
+static CDECL int u8_putenv(const char *s) { const char *eq = strchr(s, '='); if (!eq) return -1; char *n = strndup(s, eq - s); tt_env_set(n, eq[1] ? eq + 1 : NULL); free(n); return 0; }
+static CDECL int u8_putenv_s(const char *n, const char *v) { tt_env_set(n, *v ? v : NULL); return 0; }
+static CDECL int tt__putenv(const char *s) { return u8_putenv(tt::AU(s)); }
+static CDECL int tt__putenv_s(const char *n, const char *v) { tt::AU a(n), b(v); return u8_putenv_s(a, b); }
 
 /* qsort/bsearch with ms_abi comparators */
 typedef int (CDECL *cmp_fn)(const void *, const void *);
@@ -1344,7 +1366,7 @@ static int32_t tz_atol(const char *p)
 }
 static void tz_name(char *dst, const WCHAR *src)
 {
-    char *u = tt_w2u(src, -1);
+    char *u = tt_w2acp(src, -1);
     size_t l = u ? strlen(u) : 0;
     if (u && l < 63) memcpy(dst, u, l + 1); else dst[0] = 0;   /* WideCharToMultiByte into 63 bytes: too long -> empty */
     free(u);
@@ -1975,13 +1997,13 @@ static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
  * "size needed" read as success); now NULL with ERANGE, as _wfullpath */
 static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
 {
-    WCHAR *wp = p ? tt_u2w(p, -1) : NULL, *w = tt__wfullpath(NULL, wp, 0);
+    WCHAR *wp = p ? tt_acp2w(p, -1) : NULL, *w = tt__wfullpath(NULL, wp, 0);
     free(wp);
     if (!w) return NULL;
-    int need = tt_utf16_to_utf8(w, -1, NULL, 0);
+    int need = tt_utf16_to_acp(w, -1, NULL, 0);
     if (!b) { b = (char *)tt_heap_alloc((size_t)need, false); n = (size_t)need; }   /* freed with free() */
     else if (n < (size_t)need) { tt_heap_free(w); errno = ERANGE; return NULL; }
-    tt_utf16_to_utf8(w, -1, b, need);
+    tt_utf16_to_acp(w, -1, b, need);
     tt_heap_free(w);
     return b;
 }
@@ -2108,7 +2130,7 @@ TT_EXPORTS("msvcrt", crt,
 /* sharing flags (_SH_DENYRW ...) have no POSIX equivalent; Windows apps use them on their own files */
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n)
 {
-    char *a = tt__getcwd(NULL, 0);
+    char *a = u8_getcwd(NULL, 0);
     if (!a) return NULL;
     WCHAR *w = tt_u2w(a, -1); free(a);
     if (!b) return w;                                        /* caller frees (malloc) */
@@ -2117,7 +2139,7 @@ static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n)
     memcpy(b, w, (l + 1) * 2); free(w);
     return b;
 }
-static CDECL int tt__wchdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = tt__chdir(a); free(a); return r; }
+static CDECL int tt__wchdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_chdir(a); free(a); return r; }
 /* msvcrt x64 _fstat: struct _stat64i32 (32-bit size, 64-bit times), 48 bytes */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int32_t st_size; ms_i64 st_atime_, st_mtime_, st_ctime_; } ms_stat64i32;
 static_assert(sizeof(ms_stat64i32) == 48, "struct _stat64i32");
@@ -2167,7 +2189,7 @@ static void find_store(void *out, find_layout L, bool wide, const find_fields &f
     default: *(int64_t *)(p + 8) = f.tc; *(int64_t *)(p + 16) = f.ta; *(int64_t *)(p + 24) = f.tw; *(uint64_t *)(p + 32) = f.size; name_off = 40; break;
     }
     if (wide) { size_t n = tt_wcslen(f.name); if (n > 259) n = 259; memcpy(p + name_off, f.name, n * 2); ((WCHAR *)(p + name_off))[n] = 0; }
-    else { char *u = tt_w2u(f.name, -1); snprintf((char *)(p + name_off), 260, "%s", u); free(u); }
+    else { char *u = tt_w2acp(f.name, -1); snprintf((char *)(p + name_off), 260, "%s", u); free(u); }
 }
 static void find_fill(void *out, find_layout L, bool wide, const crt_wfd &w)
 {
@@ -2202,7 +2224,7 @@ static CDECL int tt__findclose(intptr_t h)
     return 0;
 }
 #define FIND_PAIR(suffix, layout)                                                                                         \
-    static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = tt_u2w(s, -1); intptr_t r = find_first(w, o, layout, false); free(w); return r; } \
+    static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = tt_acp2w(s, -1); intptr_t r = find_first(w, o, layout, false); free(w); return r; } \
     static CDECL int tt__findnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, false); }               \
     static CDECL intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first(s, o, layout, true); }    \
     static CDECL int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, true); }
@@ -2266,7 +2288,7 @@ template <class C> static C *after_program(C *s)
     return s;
 }
 static CDECL WCHAR *tt__get_wide_winmain_command_line(void) { return after_program(tt_cmdline_w); }
-static CDECL char *tt__get_narrow_winmain_command_line(void) { return after_program(tt_cmdline_a); }
+static CDECL char *tt__get_narrow_winmain_command_line(void) { extern char *tt_cmdline_acp(void); return after_program(tt_cmdline_acp()); }
 /* FLT_ROUNDS: 0 toward zero, 1 nearest, 2 up, 3 down */
 static CDECL int tt___fpe_flt_rounds(void)
 {
@@ -2276,10 +2298,10 @@ static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
 {
     if (!n || !v) { errno = EINVAL; return EINVAL; }
     char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
-    int r = tt__putenv_s(a, b); free(a); free(b);
+    int r = u8_putenv_s(a, b); free(a); free(b);
     return r;
 }
-static CDECL int tt__wputenv(const WCHAR *s) { char *a = tt_w2u(s, -1); int r = tt__putenv(a); free(a); return r; }
+static CDECL int tt__wputenv(const WCHAR *s) { char *a = tt_w2u(s, -1); int r = u8_putenv(a); free(a); return r; }
 
 TT_EXPORTS("msvcrt", crt_find,
     TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),
