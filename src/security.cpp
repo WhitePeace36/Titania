@@ -2256,13 +2256,16 @@ static HANDLE open_named_key(const char *n, DWORD *err)
 {
     static const struct { const char *p; uintptr_t k; } roots[] = { { "CLASSES_ROOT", 0x80000000 }, { "CURRENT_USER", 0x80000001 }, { "MACHINE", 0x80000002 },
                                                                      { "USERS", 0x80000003 }, { "CURRENT_CONFIG", 0x80000005 } };
-    typedef LONG (WINAPI *open_t)(HANDLE, const char *, DWORD, DWORD, HANDLE *);
-    open_t op = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExA");
+    /* n is UTF-8 (the A entry points converted it): RegOpenKeyExW, never the A function (bug: a
+     * non-ASCII key name was converted from the ANSI code page a second time) */
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    open_t op = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     for (auto &r : roots) {
         size_t l = strlen(r.p);
         if (strncasecmp(n, r.p, l) || (n[l] && n[l] != '\\')) continue;
         HANDLE h = NULL;
-        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, n[l] ? n + l + 1 : "", 0, 0x20019 /* KEY_READ */, &h) : ERROR_INVALID_FUNCTION;
+        tt::U16 sub(n[l] ? n + l + 1 : "");
+        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, sub, 0, 0x20019 /* KEY_READ */, &h) : ERROR_INVALID_FUNCTION;
         if (e) { *err = (DWORD)e; return NULL; }
         return h;
     }

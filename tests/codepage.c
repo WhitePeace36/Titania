@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <windows.h>
 #include <shlwapi.h>
+#include <aclapi.h>
 #include <io.h>
 #include <direct.h>
 #include <mbctype.h>
@@ -484,6 +485,22 @@ static int test_ansi(UINT cp, const char *arg)
     CHECK(!RegQueryValueExA(k, argA, NULL, &t, (BYTE *)a, &len) && len == strlen(nameA) + 1 && !strcmp(a, nameA));
     DWORD nl = sizeof b; len = sizeof a;
     CHECK(!RegEnumValueA(k, 0, b, &nl, NULL, &t, (BYTE *)a, &len) && !strcmp(b, argA) && nl == strlen(argA) && !strcmp(a, nameA));
+    /* GetNamedSecurityInfoA on a key with an ANSI name (bug: the name, already UTF-8, went through
+     * RegOpenKeyExA and was converted from the ANSI code page again: ERROR_FILE_NOT_FOUND) */
+    HKEY sub;
+    CHECK(!RegCreateKeyExA(k, argA, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL));
+    RegCloseKey(sub);
+    {
+        char kn[MAX_PATH]; PSECURITY_DESCRIPTOR sd = NULL; PACL dacl = NULL;
+        snprintf(kn, sizeof kn, "CURRENT_USER\\Software\\TitaniaCodepageTest\\%s", argA);
+        CHECK(GetNamedSecurityInfoA(kn, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) == ERROR_SUCCESS && sd);
+        if (sd) LocalFree(sd);
+        sd = NULL;
+        swprintf(w, MAX_PATH, L"CURRENT_USER\\Software\\TitaniaCodepageTest\\%ls", cp == 932 ? L"\x3042" : L"\x00e4");
+        CHECK(GetNamedSecurityInfoW(w, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) == ERROR_SUCCESS && sd);
+        if (sd) LocalFree(sd);
+    }
+    RegDeleteKeyA(k, argA);
     RegCloseKey(k);
     RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaCodepageTest");
 
