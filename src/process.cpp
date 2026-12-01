@@ -946,11 +946,20 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     }
     if (t->counted) __atomic_add_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a; pthread_attr_init(&a);
-    /* Host code (Vulkan drivers, shader compilers) runs on these stacks too: be generous. A 32-bit process has
-     * no address space for that (2 GiB when not large-address-aware: 8 MiB a thread ended CreateThread after
-     * some 200 threads, terminated ones included): there 2 MiB, twice Windows' default reservation. */
+    /* The reservation: the size given with STACK_SIZE_PARAM_IS_A_RESERVATION, else (size 0, or a commit size) the
+     * program image's SizeOfStackReserve, as on Windows. Host code (Vulkan drivers, shader compilers) runs on
+     * these stacks too, so there is a floor: 8 MiB, on 32-bit 2 MiB (2 GiB of address space: 8 MiB a thread ended
+     * CreateThread after some 200 threads, terminated ones included).
+     * Bug: the image's reservation was never read; the 8 MiB floor hid that, the 2 MiB one did not (a 32-bit
+     * program linked with an 8 MiB stack overflowed it at 2 MiB). */
+    size_t image = 0;
+    if (tt_main_module && tt_main_module->base) {
+        const uint8_t *mb = (const uint8_t *)tt_main_module->base, *oh = mb + *(const uint32_t *)(mb + 0x3C) + 24;
+        image = *(const uint16_t *)oh == 0x20B ? (size_t)*(const uint64_t *)(oh + 72) : *(const uint32_t *)(oh + 72);
+    }
     size_t floor = TT_64 ? (8u << 20) : (2u << 20);
-    size_t ss = stack > floor ? stack : floor;
+    size_t want = (flags & 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? stack : (stack > image ? stack : image);
+    size_t ss = want > floor ? want : floor;
     pthread_attr_setstacksize(&a, ss);
     tt_nosuspend_enter();
     int r = pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */

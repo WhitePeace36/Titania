@@ -241,6 +241,59 @@ static void test_fill(void)
     for (int i = 0; i < n; i++) CHECK(VirtualFree(blocks[i], 0, MEM_RELEASE));
 }
 
+/* A thread created with stack size 0 gets the image's SizeOfStackReserve (addrspace_laa.exe is linked with
+ * 8 MiB). Bug: the reservation in the header was never read; with 2 MiB a thread on 32-bit the 5 MiB used here
+ * overflowed. */
+static __attribute__((noinline)) DWORD deep(volatile char *prev, int left)
+{
+    volatile char block[64 * 1024];
+    block[0] = prev ? prev[0] : 1; block[sizeof block - 1] = block[0];
+    return left ? deep(block, left - 1) + block[sizeof block - 1] - 1 : 0x77;
+}
+static DWORD WINAPI deep_thread(void *p) { return deep(NULL, (int)(ULONG_PTR)p); }
+static void test_stack(void)
+{
+    const BYTE *img = (const BYTE *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(img + *(const LONG *)(img + 0x3C));
+    SIZE_T reserve = nt->OptionalHeader.SizeOfStackReserve;
+    DWORD code = 0;
+    HANDLE t = CreateThread(NULL, 0, deep_thread, (void *)(ULONG_PTR)(reserve >= (6u << 20) ? 80 : 8), 0, NULL);   /* 5 MiB, or 512 KiB of the default 1-2 MiB */
+    CHECK(t && WaitForSingleObject(t, 60000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0x77);
+    CloseHandle(t);
+    /* an explicit reservation is taken as given (and still enough for what the thread uses) */
+    t = CreateThread(NULL, 3u << 20, deep_thread, (void *)(ULONG_PTR)36, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    CHECK(t && WaitForSingleObject(t, 60000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0x77);
+    CloseHandle(t);
+    printf("image stack reservation %lu KiB\n", (unsigned long)(reserve >> 10));
+}
+
+/* Host libraries the program brings in (the Vulkan loader, its drivers, LLVM) do not take a 2 GiB program's
+ * address space: they are loaded before the upper half is reserved. Bug: 204 MiB of them landed below 2 GiB. */
+static int hostlibs(void)
+{
+    HMODULE v = LoadLibraryA("vulkan-1.dll");
+    typedef int (WINAPI *ci_t)(const void *, const void *, void **);
+    typedef int (WINAPI *ep_t)(void *, unsigned *, void **);
+    struct { int sType; const void *pNext; unsigned flags; const void *app; unsigned nl; const void *l; unsigned ne; const void *e; } ci;
+    void *inst = NULL; int r = -1; unsigned nd = 0;
+    memset(&ci, 0, sizeof ci); ci.sType = 1;
+    if (v) { r = ((ci_t)GetProcAddress(v, "vkCreateInstance"))(&ci, NULL, &inst); if (!r) ((ep_t)GetProcAddress(v, "vkEnumeratePhysicalDevices"))(inst, &nd, NULL); }
+    if (r) { printf("ADDRSPACE HOSTLIBS SKIP: no Vulkan instance (%d)\n", r); return 0; }
+    FILE *f = fopen("Z:\\proc\\self\\maps", "r"); char line[600];
+    unsigned long long low = 0, high = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long long a, b;
+        if (sscanf(line, "%llx-%llx", &a, &b) != 2 || !strstr(line, ".so") || !strchr(line, '/')) continue;
+        if (a < 0x7FFF0000ull) low += b - a; else high += b - a;
+    }
+    if (f) fclose(f);
+    printf("host libraries below 2 GiB: %llu MiB, above: %llu MiB (%u devices)\n", low >> 20, high >> 20, nd);
+    CHECK(f != NULL && high > 0);
+    if (max_addr < 0x80000000u) CHECK(low < (32u << 20));
+    printf(fails ? "ADDRSPACE HOSTLIBS FAIL\n" : "ADDRSPACE HOSTLIBS OK\n");
+    return fails != 0;
+}
+
 /* placed allocations, as LuaJIT makes them: zero_bits = 1 (the low 2 GiB) for every block */
 static void bench(void)
 {
@@ -309,6 +362,7 @@ int main(int argc, char **argv)
 #endif
     CHECK(si.lpMinimumApplicationAddress == (void *)0x10000);
     test_pointers();
+    test_stack();
     test_limit();
     test_fill();
     test_pointers();   /* again in whatever the fill left */

@@ -203,9 +203,9 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp tests/msvceh_rtti.h tests/msvceh
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib /safeseh:no $(BUILD)/tests/msvceh32.o $(BUILD)/tests/msvceh32_eha.o \
 	    /usr/i686-w64-mingw32/lib/libmsvcrt.a /usr/i686-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvceh32.exe"; fi
-# the address-space test as a large-address-aware 32-bit program (4 GiB of user space instead of 2)
+# the address-space test as a large-address-aware 32-bit program (4 GiB of user space instead of 2) with an 8 MiB stack reservation
 $(BUILD)/tests/addrspace_laa.exe: tests/addrspace.c | $(BUILD)/tests
-	$(MINGW) -O2 -static -Wl,--large-address-aware -o $@ $<
+	$(MINGW) -O2 -static -Wl,--large-address-aware -Wl,--stack,8388608 -o $@ $<
 $(BUILD)/tests/dsound.exe: TEST_LIBS += -ldsound -lwinmm
 $(BUILD)/tests/msacm.exe: TEST_LIBS += -lmsacm32
 $(BUILD)/tests/crypt32.exe: TEST_LIBS += -lncrypt
