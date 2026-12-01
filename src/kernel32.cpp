@@ -465,7 +465,23 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
             int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
             DWORD wp = (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x40 : 0x20) : (p & PROT_WRITE) ? 0x04 : (p & PROT_READ) ? 0x02 : 0x01;
             if (in_space && hi > top) hi = top;
-            mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)lo; mbi->RegionSize = hi - lo;
+            /* A thread's stack is an allocation of its own. The host's map merges it with whatever private
+             * memory lies next to it, and a program that takes the end of the region around its stack pointer
+             * for the stack's base reads past the stack into the neighbour (the Boehm collector of Unity's Mono:
+             * it faulted in an unmapped page beyond the stack on every collection and never finished the first
+             * one, so Unity games hung at start) */
+            uintptr_t abase = lo;
+            pthread_mutex_lock(&tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if (t->finished || !t->teb || !t->stack_base) continue;
+                uintptr_t slo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), shi = (uintptr_t)t->stack_base;
+                if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
+                if ((uintptr_t)a >= slo && (uintptr_t)a < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; break; }
+                if ((uintptr_t)a >= shi) { if (lo < shi) lo = abase = shi; }
+                else if (hi > slo) hi = slo;
+            }
+            pthread_mutex_unlock(&tt_threads_lock);
+            mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
             mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
             found = true; break;
         }
@@ -476,9 +492,21 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     return found;
 }
 
+/* Windows answers for the page asked about: BaseAddress is that page and RegionSize runs from it to the end of
+ * the pages with the same attributes; the start of the run is not reported. Bug: the start of the run and its
+ * whole size came back, and a program that adds RegionSize to its own page-aligned address overshot by the
+ * distance from the start (the Boehm collector of Unity's Mono finds a thread's stack base as "page of the
+ * stack pointer + RegionSize": it scanned up to 16 MiB past the stack and hung, see query_maps) */
+static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi)
+{
+    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF, base = (uintptr_t)mbi->BaseAddress;
+    if (page <= base || page - base >= mbi->RegionSize) return;
+    mbi->RegionSize -= page - base;
+    mbi->BaseAddress = (void *)page;
+}
 static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
 {
-    if (len < sizeof *mbi) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (len < sizeof *mbi) { tt_set_last_error(24 /* ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH (bug: ERROR_INSUFFICIENT_BUFFER) */); return 0; }
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
     mem_lock_enter();
@@ -488,6 +516,7 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         mbi->BaseAddress = r->base; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
         mbi->RegionSize = r->size; mbi->State = r->state; mbi->Protect = r->state == MEM_COMMIT ? r->prot : 0; mbi->Type = r->type;
         mem_lock_leave();
+        query_from_page(addr, mbi);
         return sizeof *mbi;
     }
     mem_lock_leave();
@@ -501,6 +530,7 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         return sizeof *mbi;
     }
     if (beyond_user_space(addr) || !query_maps(addr, mbi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    query_from_page(addr, mbi);
     return sizeof *mbi;
 }
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l) { (void)p; return tt_VirtualQuery(a, m, l); }

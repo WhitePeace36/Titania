@@ -257,6 +257,54 @@ static __attribute__((noinline)) DWORD deep(volatile char *prev, int left)
     return left ? deep(block, left - 1) + block[sizeof block - 1] - 1 : 0x77;
 }
 static DWORD WINAPI deep_thread(void *p) { return deep(NULL, (int)(ULONG_PTR)p); }
+/* VirtualQuery answers for the page asked about, and a thread's stack is a region of its own. Bug: BaseAddress was
+ * the start of the run and RegionSize its whole size, and the stack was merged with private memory next to it. The
+ * Boehm collector (Unity's Mono) takes "page of the stack pointer + RegionSize" for the stack's base: it scanned far
+ * past the stack, faulted in the first unmapped page on every collection, and Unity games hung at start. */
+static void check_stack_region(void)
+{
+    volatile char local = 0;
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    ULONG_PTR stack_base = *(ULONG_PTR *)(teb + sizeof(void *)), page = (ULONG_PTR)&local & ~(ULONG_PTR)0xFFF;
+    ULONG_PTR dealloc = *(ULONG_PTR *)(teb + (sizeof(void *) == 8 ? 0x1478 : 0xE0C));
+    MEMORY_BASIC_INFORMATION mi;
+    CHECK(VirtualQuery((void *)&local, &mi, sizeof mi) == sizeof mi && (ULONG_PTR)mi.BaseAddress == page);
+    CHECK((ULONG_PTR)mi.BaseAddress + mi.RegionSize == stack_base && (ULONG_PTR)mi.AllocationBase == dealloc);
+    CHECK(mi.State == MEM_COMMIT && mi.Protect == PAGE_READWRITE && mi.Type == MEM_PRIVATE);
+}
+static DWORD WINAPI stack_region_thread(void *p) { (void)p; check_stack_region(); return 0; }
+static void test_query_page(void)
+{
+    MEMORY_BASIC_INFORMATION mi;
+    BYTE *p = VirtualAlloc(NULL, 16 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(p != NULL);
+    if (p) {
+        CHECK(VirtualQuery(p + 5 * 4096 + 123, &mi, sizeof mi) == sizeof mi && mi.BaseAddress == p + 5 * 4096 && mi.RegionSize == 11 * 4096 && mi.AllocationBase == p);
+        CHECK(VirtualQuery(p, &mi, sizeof mi) == sizeof mi && mi.BaseAddress == p && mi.RegionSize == 16 * 4096);
+        CHECK(VirtualQuery(p + 16 * 4096 - 1, &mi, sizeof mi) == sizeof mi && mi.BaseAddress == p + 15 * 4096 && mi.RegionSize == 4096);
+        /* a run of other attributes ends the region; the query never reaches back before its page */
+        DWORD old;
+        CHECK(VirtualProtect(p + 8 * 4096, 2 * 4096, PAGE_READONLY, &old));
+        CHECK(VirtualQuery(p + 6 * 4096, &mi, sizeof mi) == sizeof mi && mi.BaseAddress == p + 6 * 4096 && mi.RegionSize == 2 * 4096 && mi.Protect == PAGE_READWRITE);
+        CHECK(VirtualQuery(p + 9 * 4096 + 1, &mi, sizeof mi) == sizeof mi && mi.BaseAddress == p + 9 * 4096 && mi.RegionSize == 4096 && mi.Protect == PAGE_READONLY && mi.AllocationBase == p);
+        /* freed: the page asked about starts the free region */
+        CHECK(VirtualFree(p, 0, MEM_RELEASE));
+        CHECK(VirtualQuery(p + 3 * 4096 + 7, &mi, sizeof mi) == sizeof mi && mi.State == MEM_FREE && mi.BaseAddress == p + 3 * 4096 && mi.RegionSize >= 13 * 4096 && !mi.AllocationBase);
+    }
+    /* the stack of this thread, with private memory placed right at its base when the address is free (what the
+     * host's map merges with the stack), and of a new thread */
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    void *above = VirtualAlloc(*(void **)(teb + sizeof(void *)), 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    check_stack_region();
+    if (above) VirtualFree(above, 0, MEM_RELEASE);
+    HANDLE t = CreateThread(NULL, 0, stack_region_thread, NULL, 0, NULL);
+    CHECK(t && WaitForSingleObject(t, 60000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    /* misuse: a too-small buffer, a NULL address (the first 64 KiB are never anyone's) */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualQuery(&mi, &mi, sizeof mi - 1) == 0 && GetLastError() == ERROR_BAD_LENGTH);
+    CHECK(VirtualQuery(NULL, &mi, sizeof mi) == sizeof mi && mi.BaseAddress == NULL && mi.State != MEM_COMMIT);
+}
 static void test_stack(void)
 {
     const BYTE *img = (const BYTE *)GetModuleHandleW(NULL);
@@ -369,6 +417,7 @@ int main(int argc, char **argv)
 #endif
     CHECK(si.lpMinimumApplicationAddress == (void *)0x10000);
     test_pointers();
+    test_query_page();
     test_stack();
     test_limit();
     test_fill();
