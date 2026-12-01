@@ -771,8 +771,13 @@ static void *thread_trampoline(void *p)
     thread_bind(t);
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
+    /* ended before it ran: by ExitProcess (it stays parked), or by a TerminateThread that came just after the
+     * load above (it takes the kill path; it used to park here, keeping its stack and TEB) */
+    if (st != START_KILLED && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+        st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
+        if (st != START_KILLED) for (;;) pause();
+    }
     if (st != START_KILLED) {
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) for (;;) pause();   /* ExitProcess came before it ran */
         tt_tls_alloc_for_thread(t);
         apply_pending(t);   /* priority/affinity set before it ran */
         tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
@@ -783,6 +788,9 @@ static void *thread_trampoline(void *p)
         /* to the program it ended when TerminateThread returned (handle signalled with the exit code, no
          * DLL_THREAD_DETACH); holding no lock, the host thread really ends: a mutex its DllMain code took is
          * abandoned here, and its memory is freed */
+        /* TerminateThread holds suspend_lock until the exit code is stored: nobody is told that the thread
+         * ended (tt_thread_finished signals the handle again) while it still reads STILL_ACTIVE */
+        pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
@@ -962,7 +970,12 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
 /* locked: the caller holds suspend_lock (process shutdown: never the calling thread) */
 static DWORD suspend_thread(tt_thread *t, bool locked)
 {
-    if (!locked) pthread_mutex_lock(&suspend_lock);
+    if (!locked) {
+        pthread_mutex_lock(&suspend_lock);
+        /* under the lock: a TerminateThread that killed it on its way to its start routine (it still runs to
+         * its end) must not be followed by a stop that nobody can lift (ResumeThread refuses ended threads) */
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    }
     DWORD prev = (DWORD)t->susp_count + (t->suspended ? 1 : 0);
     if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); tt_set_last_error(156 /* ERROR_SIGNAL_REFUSED */); return (DWORD)-1; }   /* MAXIMUM_SUSPEND_COUNT */
     bool stop = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0 && !t->suspended;

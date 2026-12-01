@@ -271,11 +271,12 @@ typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
  * through Titania's thread start: inside the loader lock (DLL_THREAD_ATTACH and TLS callbacks run under it)
  * every later thread start then blocked for good. The TLS callback holds a new thread there for the test. */
 static volatile LONG tls_hold, tls_attach_seen, tls_start_ran;
-static HANDLE tls_in_attach;
+static HANDLE tls_in_attach, tls_release;
 static void NTAPI tls_callback(void *module, DWORD reason, void *reserved)
 {
     (void)module; (void)reserved;
-    if (reason == DLL_THREAD_ATTACH && tls_hold) { InterlockedIncrement(&tls_attach_seen); SetEvent(tls_in_attach); Sleep(400); }
+    /* held until the test lets go (after TerminateThread returned), not for some time it hopes is enough */
+    if (reason == DLL_THREAD_ATTACH && tls_hold) { InterlockedIncrement(&tls_attach_seen); SetEvent(tls_in_attach); WaitForSingleObject(tls_release, 20000); }
 }
 #ifdef __GNUC__
 static PIMAGE_TLS_CALLBACK tls_callback_entry __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)tls_callback;
@@ -286,6 +287,7 @@ static void test_terminate_starting_thread(void)
 {
     DWORD code = 0;
     tls_in_attach = CreateEventW(NULL, FALSE, FALSE, NULL);
+    tls_release = CreateEventW(NULL, TRUE, FALSE, NULL);
     tls_hold = 1;
     HANDLE th = CreateThread(NULL, 0, tls_start_fn, (void *)5, 0, NULL);
     DWORD w = WaitForSingleObject(tls_in_attach, 5000);
@@ -297,6 +299,7 @@ static void test_terminate_starting_thread(void)
     CHECK(ResumeThread(th) == 0);
     SetLastError(0xdeadbeef); CHECK(SuspendThread(th) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(th);
+    SetEvent(tls_release);   /* the callback may go on now; the thread never reaches its start routine */
     /* the next thread starts and ends (it blocked in the loader lock), and the loader lock is free */
     HANDLE next = CreateThread(NULL, 0, tls_start_fn, (void *)6, 0, NULL);
     w = WaitForSingleObject(next, 10000);
@@ -306,6 +309,7 @@ static void test_terminate_starting_thread(void)
     HMODULE m = LoadLibraryA("version.dll");
     CHECK(m != NULL); if (m) FreeLibrary(m);
     /* suspended while starting, then terminated: it must not stay parked inside the loader lock either */
+    ResetEvent(tls_release);
     tls_hold = 1;
     th = CreateThread(NULL, 0, tls_start_fn, (void *)7, 0, NULL);
     w = WaitForSingleObject(tls_in_attach, 5000);
@@ -313,11 +317,12 @@ static void test_terminate_starting_thread(void)
     CHECK(w == WAIT_OBJECT_0 && SuspendThread(th) == 0 && TerminateThread(th, 9));
     CHECK(WaitForSingleObject(th, 0) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 9);
     CloseHandle(th);
+    SetEvent(tls_release);
     next = CreateThread(NULL, 0, tls_start_fn, (void *)8, 0, NULL);
     w = WaitForSingleObject(next, 10000);
     if (w != WAIT_OBJECT_0) { printf("FAIL line %d: a thread suspended and terminated during its start blocks every later thread\nPROCESS FAIL\n", __LINE__); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
     CHECK(GetExitCodeThread(next, &code) && code == 8 && tls_start_ran == 2);
-    CloseHandle(next); CloseHandle(tls_in_attach);
+    CloseHandle(next); CloseHandle(tls_in_attach); CloseHandle(tls_release);
 }
 
 /* Bug: a thread terminated while it was inside CreateThread stayed parked in the locks a thread start takes
