@@ -9,6 +9,7 @@ static int fails;
  * (VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR); DXVK's present timing and VKD3D-Proton's
  * GetClockCalibration depend on it. Bug: the host's Linux domains were passed through, so neither
  * found a QPC domain (vkd3d-proton: "Failed to calibrate"). */
+static int resume_mode, resume_ran;
 static void test_calibration(VkInstance inst, VkPhysicalDevice pd, const char *name)
 {
     LOAD(inst, vkEnumerateDeviceExtensionProperties); LOAD(inst, vkCreateDevice); LOAD(inst, vkGetDeviceProcAddr);
@@ -65,21 +66,60 @@ static void test_calibration(VkInstance inst, VkPhysicalDevice pd, const char *n
         QueryPerformanceCounter(&a); r = gct(device, 2, ti, ts, &dev_max); QueryPerformanceCounter(&b);
         printf("  QPC %lld <= %llu <= %lld, deviation %llu ns\n", a.QuadPart, (unsigned long long)ts[0], b.QuadPart, (unsigned long long)dev_max);
         CHECKT(r == VK_SUCCESS);
-        CHECKT(ts[0] >= (uint64_t)a.QuadPart - 1 && ts[0] <= (uint64_t)b.QuadPart + 1);   /* +-1: the 100 ns tick rounding */
+        CHECKT(ts[0] + 2 >= (uint64_t)a.QuadPart && ts[0] <= (uint64_t)b.QuadPart);   /* never ahead of QPC; behind by the tick rounding and at most a tick of the suspended time's */
         CHECKT(dev_max > 0 && dev_max < 1000000000ull);   /* nanoseconds, not QPC ticks or garbage */
         CHECKT(ti[0].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR);   /* the caller's array is untouched */
-        if (!dev) CHECKT(ts[1] >= ts[0] && ts[1] <= (uint64_t)b.QuadPart + 1);
+        if (!dev) CHECKT(ts[1] >= ts[0] && ts[1] <= (uint64_t)b.QuadPart);
         /* a single QPC entry, and the EXT alias */
         uint64_t one = 0; QueryPerformanceCounter(&a);
         CHECKT(gct(device, 1, ti, &one, &dev_max) == VK_SUCCESS); QueryPerformanceCounter(&b);
-        CHECKT(one >= (uint64_t)a.QuadPart - 1 && one <= (uint64_t)b.QuadPart + 1);
+        CHECKT(one + 2 >= (uint64_t)a.QuadPart && one <= (uint64_t)b.QuadPart);
         PFN_vkGetCalibratedTimestampsEXT gcte = (PFN_vkGetCalibratedTimestampsEXT)vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsEXT");
         if (gcte) { QueryPerformanceCounter(&a); CHECKT(gcte(device, 1, ti, &one, &dev_max) == VK_SUCCESS); QueryPerformanceCounter(&b);
-                    CHECKT(one >= (uint64_t)a.QuadPart - 1 && one <= (uint64_t)b.QuadPart + 1); }
+                    CHECKT(one + 2 >= (uint64_t)a.QuadPart && one <= (uint64_t)b.QuadPart); }
+    }
+    /* "vkinfo.exe resume" under TITANIA_TEST_SUSPEND_OFFSET_MS=N@T: calibrations across a host resume. QPC
+     * jumps by the suspended time, the driver's CLOCK_MONOTONIC does not: every QPC timestamp still lies
+     * between the two QueryPerformanceCounter readings around its call, in the first call after the resume
+     * too (DXVK recalibrates in the first frame after a resume and keeps that pair for a second), never ahead
+     * of QPC and never backwards.
+     * Bug (an earlier version of the conversion): the suspended time came from the tick updater, and
+     * calibrations until its next tick lay the whole suspend behind QPC. */
+    if (resume_mode && gct) {
+        HMODULE kb = LoadLibraryA("kernelbase.dll");
+        void (WINAPI *quitp)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryUnbiasedInterruptTimePrecise");
+        CHECKT(quitp != NULL);
+        VkCalibratedTimestampInfoKHR ti = { VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, NULL, VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR };
+        ULONGLONG u0 = 0, u = 0, u_jump = 0; LARGE_INTEGER a, b;
+        if (quitp) quitp(&u0);
+        QueryPerformanceCounter(&a);
+        LONGLONG off0 = a.QuadPart - (LONGLONG)u0;
+        char slow[16]; uint64_t slack = 2;   /* TITANIA_TEST_SLOW_CLOCK_US: the suspended time is known to about a clock read */
+        if (GetEnvironmentVariableA("TITANIA_TEST_SLOW_CLOCK_US", slow, sizeof slow)) slack += (uint64_t)atoi(slow) * 20;
+        uint64_t prev = 0, ts = 0, dm = 0; int jumped = 0, behind = 0, ahead = 0, back = 0, failed = 0; long calls = 0, after = 0;
+        while (quitp) {
+            QueryPerformanceCounter(&a); VkResult rr = gct(device, 1, &ti, &ts, &dm); QueryPerformanceCounter(&b);
+            quitp(&u);
+            calls++;
+            if (rr != VK_SUCCESS) { failed++; break; }
+            if (ts + slack < (uint64_t)a.QuadPart) behind++;   /* at most a tick behind (the bias is rounded down), and the tick rounding */
+            if (ts > (uint64_t)b.QuadPart) ahead++;
+            if (ts < prev) back++;
+            prev = ts;
+            if (!jumped && (b.QuadPart - (LONGLONG)u) - off0 >= 3000000000LL) { jumped = 1; u_jump = u; }
+            if (jumped) after++;
+            if (jumped && u - u_jump > 3000000) break;   /* 300 ms after the resume */
+            if (u - u0 > 150000000) break;               /* 15 s: it never came */
+        }
+        printf("  resume: %ld calibrations (%ld after the resume): %d behind QPC, %d ahead, %d backwards\n", calls, after, behind, ahead, back);
+        CHECKT(jumped && after > 100);
+        CHECKT(!failed && behind == 0 && ahead == 0 && back == 0);
+        resume_ran = 1;
     }
     destroy(device, NULL);
 }
-int main(void) {
+int main(int argc, char **argv) {
+    resume_mode = argc > 1 && !strcmp(argv[1], "resume");
     if (!vk_init()) return 1;
     LOAD(NULL, vkEnumerateInstanceVersion); LOAD(NULL, vkEnumerateInstanceExtensionProperties); LOAD(NULL, vkCreateInstance);
     uint32_t v = 0; vkEnumerateInstanceVersion(&v);
@@ -102,6 +142,11 @@ int main(void) {
     }
     printf("vkGetInstanceProcAddr(vkCreateXlibSurfaceKHR) = %p (hidden)\n", (void *)gipa(inst, "vkCreateXlibSurfaceKHR"));
     vkDestroyInstance(inst, NULL);
+    if (resume_mode) {
+        if (!resume_ran) printf("resume: no device with calibrated timestamps, nothing tested\n");
+        printf("%s\n", !fails ? "VKINFO RESUME OK" : "VKINFO RESUME FAIL");
+        return 0;
+    }
     printf("%s\n", win32 && !wl && nd > 0 && !fails ? "VKINFO OK" : "VKINFO FAIL");
     return 0;
 }

@@ -402,9 +402,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSe
 
 /* Windows drivers calibrate against VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR (DXVK and VKD3D-Proton
  * map present timing and GetClockCalibration to QPC with it); Linux drivers offer CLOCK_MONOTONIC(_RAW).
- * Titania's QPC is CLOCK_MONOTONIC in 100 ns ticks (tt_monotonic_100ns), so QPC is offered wherever the
- * driver calibrates CLOCK_MONOTONIC, and its timestamps are the driver's divided by 100. The Linux clock
- * domains are not listed, as on Windows. */
+ * Titania's QPC is CLOCK_BOOTTIME in 100 ns ticks (tt_qpc_100ns): CLOCK_MONOTONIC plus the time the host
+ * spent suspended. QPC is offered wherever the driver calibrates CLOCK_MONOTONIC, and its timestamps are the
+ * driver's plus that time (tt_suspend_bias_ns, constant between suspends, so two calibrations differ by what
+ * the driver's did), divided by 100. Present timing (VK_EXT_present_timing) reaches QPC the same way: its
+ * swapchain and present-stage domains are calibrated against QPC in this call. The Linux clock domains are
+ * not listed, as on Windows. */
 static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_t *, VkTimeDomainKHR *), VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
 {
     uint32_t n = 0;
@@ -437,8 +440,18 @@ static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const
     std::vector<VkCalibratedTimestampInfoKHR> host(info, info + n);   /* pNext chains (swapchain domains) stay as they are */
     for (auto &h : host) if (h.timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) h.timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
     VkResult r = real(dev, n, host.data(), ts, dev_max);
-    if (r == VK_SUCCESS)   /* maxDeviation stays in nanoseconds, as the spec defines it */
-        for (uint32_t i = 0; i < n; i++) if (info[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) ts[i] /= 100;
+    if (r == VK_SUCCESS) {   /* maxDeviation stays in nanoseconds, as the spec defines it */
+        /* bug: the driver's CLOCK_MONOTONIC went out as QPC unshifted: after a host suspend every calibration
+         * (DXVK's and VKD3D-Proton's present timing, GetClockCalibration) lay the suspended time behind QPC */
+        /* the bias is checked against the clocks here, with the first such timestamp as the CLOCK_MONOTONIC
+         * reading of just now: a calibration is never converted with the bias of before a resume (DXVK
+         * recalibrates in the first frame after one and keeps the pair for a second) */
+        uint64_t bias = 0; bool have = false;
+        for (uint32_t i = 0; i < n; i++) if (info[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+            if (!have) { bias = (uint64_t)tt_suspend_bias_ns_at((int64_t)ts[i]); have = true; }
+            ts[i] = (ts[i] + bias) / 100;
+        }
+    }
     return r;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsKHR(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
