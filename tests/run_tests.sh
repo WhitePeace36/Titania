@@ -28,6 +28,7 @@ run() {  # name expected-marker command...
     name=$1; marker=$2; shift 2
     out=$(cd $T && timeout 120 "$@" 2>&1); rc=$?
     if printf '%s\n' "$out" | grep -q "$marker"; then pass=$((pass+1)); printf '  PASS  %s\n' "$name"
+        printf '%s\n' "$out" | grep 'no verdict' | sed 's/^/        NOTE: /'   # a check that could not decide (load)
     else fail=$((fail+1)); printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"; printf '%s\n' "$out" | tail -15 | sed 's/^/        /'; fi
 }
 skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
