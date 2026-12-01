@@ -865,6 +865,8 @@ static inline int tt_utf16_to_acp(const WCHAR *w, int wlen, char *out, int outle
 char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
 extern __thread bool tt_wow64_fsredir_off;      /* this thread turned WOW64 file-system redirection off (32-bit processes; tt_win_to_unix) */
 char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
+void   tt_cwd_set(const char *win, const char *host); /* SetCurrentDirectory of a 32-bit process: the Windows string and the host dir */
+char  *tt_cwd_get(void);                         /* malloc'd: the current directory as Windows names it (src/process.cpp) */
 extern char *tt_prefix;                           /* unix path of prefix root */
 /* shortcuts.cpp: a file was written, deleted or renamed; a .lnk among them (or NULL: maybe) makes
  * this process bring the desktop menu up to date when it exits */

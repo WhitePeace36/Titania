@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <asm/prctl.h>
 #include <asm/ldt.h>
 #include <sys/syscall.h>
@@ -345,24 +346,61 @@ static void normalize_win_path(char *p, bool rooted)
     memcpy(p, r.c_str(), r.size() + 1);   /* never longer than the input */
 }
 /* WOW64 file-system redirection: in a 32-bit process, C:\windows\system32 is SysWOW64 (except the
- * directories Windows exempts: catroot, catroot2, drivers\etc, logfiles, spool) and
+ * directories Windows exempts: catroot, catroot2, driverstore, drivers\etc, logfiles, spool) and
  * C:\windows\Sysnative is the real system32; Wow64DisableWow64FsRedirection turns it off per thread.
- * rest: the path after "C:\", normalised, '/'-separated; true when it was rewritten into out. */
+ * It applies to every form that names C:\windows\system32: drive-absolute, \\?\ and \\.\ (and NT
+ * \??\ paths, which arrive here as drive paths), root-relative (\windows\system32 on drive C:) and
+ * relative paths that the current directory completes into it. As on Windows, another route to the
+ * same directory (Z:\<prefix>\drive_c\...) is not redirected.
+ * rest: the path after "C:\", normalised, '/'-separated; a malloc'd rewritten path, or NULL. */
 __thread bool tt_wow64_fsredir_off;
-static bool wow64_redirect(const char *rest, char *out, size_t n)
+static char *wow64_redirect(const char *rest)
 {
-    if (TT_64 || tt_wow64_fsredir_off || strncasecmp(rest, "windows/", 8)) return false;
+    if (TT_64 || tt_wow64_fsredir_off || strncasecmp(rest, "windows/", 8)) return NULL;
     const char *r = rest + 8;
-    if (!strncasecmp(r, "sysnative", 9) && (!r[9] || r[9] == '/')) { snprintf(out, n, "windows/system32%s", r + 9); return true; }
-    if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return false;
+    size_t n = strlen(rest) + 16;
+    char *out;
+    if (!strncasecmp(r, "sysnative", 9) && (!r[9] || r[9] == '/')) {
+        out = (char *)malloc(n);
+        snprintf(out, n, "windows/system32%s", r + 9);
+        return out;
+    }
+    if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return NULL;
     const char *sub = r[8] ? r + 9 : "";
-    static const char *const exempt[] = { "catroot", "catroot2", "drivers/etc", "logfiles", "spool" };
+    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
     for (const char *e : exempt) {
         size_t l = strlen(e);
-        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return false;
+        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return NULL;
     }
+    out = (char *)malloc(n);
     snprintf(out, n, "windows/SysWOW64%s", r + 8);
-    return true;
+    return out;
+}
+
+/* The current directory of a 32-bit process as SetCurrentDirectory set it (Windows keeps the string:
+ * C:\windows\system32 stays that, while the host directory is SysWOW64 under redirection) and the
+ * host directory it led to. Valid while the host cwd is still that directory (a plain chdir() by
+ * other code makes it stale: the host cwd converted is used then). */
+static pthread_mutex_t cwd_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *cwd_win, *cwd_host;
+void tt_cwd_set(const char *win, const char *host)
+{
+    char *w = strdup(win), *h = strdup(host);
+    pthread_mutex_lock(&cwd_lock);
+    char *ow = cwd_win, *oh = cwd_host;
+    cwd_win = w; cwd_host = h;
+    pthread_mutex_unlock(&cwd_lock);
+    free(ow); free(oh);
+}
+char *tt_cwd_get(void)
+{
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) return NULL;
+    char *r = NULL;
+    pthread_mutex_lock(&cwd_lock);
+    if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
+    pthread_mutex_unlock(&cwd_lock);
+    return r ? r : tt_unix_to_win(cwd);
 }
 
 char *tt_win_to_unix(const char *win)
@@ -379,8 +417,8 @@ char *tt_win_to_unix(const char *win)
         char *rest = s + 2;
         while (*rest == '/') rest++;
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
-        char redir[4096];
-        if (drive == 'c' && wow64_redirect(rest, redir, sizeof redir)) rest = redir;
+        char *redir = drive == 'c' ? wow64_redirect(rest) : NULL;
+        if (redir) rest = redir;
         if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
         else {
             char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);
@@ -390,13 +428,34 @@ char *tt_win_to_unix(const char *win)
             res = ((char*)malloc(strlen(base) + strlen(rest) + 2));
             sprintf(res, "%s/%s", base, rest);
         }
+        free(redir);
     } else if (s[0] == '/' && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
                s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4)) {
         /* "\foo" = root of the current drive (C:) */
         if (!verbatim && s[1] != '/') normalize_win_path(s, true);
-        res = ((char*)malloc(strlen(tt_prefix) + strlen(s) + 16));
-        sprintf(res, "%s/drive_c%s", tt_prefix, s);
+        char *redir = s[1] != '/' ? wow64_redirect(s + 1) : NULL;
+        const char *r = redir ? redir : s + 1;
+        res = ((char*)malloc(strlen(tt_prefix) + strlen(r) + 16));
+        sprintf(res, "%s/drive_c/%s", tt_prefix, r);
+        free(redir);
     } else {
+        /* relative to the current directory. A 32-bit process: one the current directory's Windows
+         * string completes into C:\windows\... is resolved as that full path (redirection applies,
+         * with the thread's state now, as on Windows) */
+        if (!TT_64 && !verbatim && s[0] != '/' && *s) {
+            char *cw = tt_cwd_get();
+            if (cw && (cw[0] == 'C' || cw[0] == 'c') && cw[1] == ':' && cw[2] == '\\') {
+                std::string full = cw;
+                if (full.back() != '\\') full += '\\';
+                full += s;
+                for (char &c : full) if (c == '/') c = '\\';
+                if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
+                    free(cw); free(tmp);
+                    return tt_win_to_unix(full.c_str());
+                }
+            }
+            free(cw);
+        }
         if (!verbatim && s[0] != '/' && *s) normalize_win_path(s, false);   /* relative to the current directory */
         res = strdup(s);
     }
@@ -436,6 +495,114 @@ static const char *user_name(void)
     return u;
 }
 
+/* WOW64 migration, once per prefix. Before WOW64 file-system redirection, a 32-bit program writing
+ * C:\windows\system32\x wrote the real system32; now it finds SysWOW64 there. Files of system32 that
+ * have no counterpart in SysWOW64 and are not 64-bit images (DLLs of non-MSI 32-bit installers, ini
+ * files, licence data) are copied to SysWOW64, with their subdirectories (not the exempt ones, which
+ * redirection leaves alone). Copied, never moved or deleted: 64-bit programs keep seeing them in
+ * system32. A copy lands under a temporary name and is renamed without replacing anything. Symbolic
+ * links, special files and files over 256 MB are left alone. The marker file wow64-migrated in the
+ * prefix records it (with the count); a new prefix only gets the marker. */
+static bool is_64bit_image(int dfd, const char *name)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t h[512];
+    ssize_t n = read(fd, h, sizeof h);
+    close(fd);
+    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
+    uint32_t pe; memcpy(&pe, h + 0x3C, 4);
+    if (pe > (uint32_t)n - 6 || memcmp(h + pe, "PE\0\0", 4)) return false;
+    uint16_t m; memcpy(&m, h + pe + 4, 2);
+    return m == 0x8664 || m == 0xAA64;
+}
+static bool migrate_copy(int from, const char *name, int to, mode_t mode)
+{
+    int in = openat(from, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return false;
+    char tmp[NAME_MAX + 32];
+    snprintf(tmp, sizeof tmp, ".tt-wow64-%d.tmp", (int)getpid());
+    int out = openat(to, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    if (out < 0) { close(in); return false; }
+    bool ok = true;
+    char b[65536];
+    ssize_t r;
+    while ((r = read(in, b, sizeof b)) > 0)
+        for (ssize_t o = 0; o < r; ) { ssize_t w = write(out, b + o, (size_t)(r - o)); if (w <= 0) { ok = false; break; } o += w; }
+    if (r < 0) ok = false;
+    close(in);
+    if (close(out)) ok = false;
+    if (ok && syscall(SYS_renameat2, to, tmp, to, name, 1 /* RENAME_NOREPLACE */) == 0) return true;
+    unlinkat(to, tmp, 0);   /* our own temporary file */
+    return false;
+}
+static int migrate_dir(int from, int to, const std::string &rel, int depth)
+{
+    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
+    /* what the target has, case-folded (a counterpart under another case counts: resolve_ci finds it) */
+    std::vector<std::pair<std::string, std::string>> have;   /* folded, as it is */
+    if (DIR *td = fdopendir(dup(to))) {
+        while (struct dirent *te = readdir(td)) { std::string x = te->d_name; for (char &c : x) c = (char)tolower((unsigned char)c); have.push_back({ x, te->d_name }); }
+        closedir(td);
+    }
+    std::sort(have.begin(), have.end());
+    auto find = [&](const char *n) -> const std::string * {
+        std::string low = n;
+        for (char &c : low) c = (char)tolower((unsigned char)c);
+        auto it = std::lower_bound(have.begin(), have.end(), std::make_pair(low, std::string()));
+        return it != have.end() && it->first == low ? &it->second : nullptr;
+    };
+    DIR *d = fdopendir(dup(from));
+    if (!d) return 0;
+    int copied = 0;
+    while (struct dirent *de = readdir(d)) {
+        const char *n = de->d_name;
+        if (!strcmp(n, ".") || !strcmp(n, "..") || !strncmp(n, ".tt-wow64-", 10)) continue;
+        struct stat st;
+        if (fstatat(from, n, &st, AT_SYMLINK_NOFOLLOW)) continue;
+        std::string r = rel.empty() ? std::string(n) : rel + "/" + n;
+        if (S_ISDIR(st.st_mode)) {
+            bool ex = false;
+            for (const char *e : exempt) ex |= !strcasecmp(r.c_str(), e);
+            if (ex || depth >= 16) continue;
+            const std::string *tn = find(n);
+            if (!tn && mkdirat(to, n, 0755)) continue;
+            int f2 = openat(from, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int t2 = openat(to, tn ? tn->c_str() : n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* a file or link there: no */
+            if (f2 >= 0 && t2 >= 0) copied += migrate_dir(f2, t2, r, depth + 1);
+            if (f2 >= 0) close(f2);
+            if (t2 >= 0) close(t2);
+        } else if (S_ISREG(st.st_mode)) {
+            if (find(n) || st.st_size > (off_t)256 << 20 || is_64bit_image(from, n)) continue;
+            if (migrate_copy(from, n, to, st.st_mode)) copied++;
+        }
+    }
+    closedir(d);
+    return copied;
+}
+static void wow64_migrate(const char *prefix, bool fresh)
+{
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof buf, "%s/wow64-migrated", prefix);
+    if (!access(buf, F_OK)) return;
+    int mfd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (mfd < 0) return;   /* another process has it */
+    int copied = 0;
+    if (!fresh) {
+        snprintf(buf, sizeof buf, "%s/drive_c/windows/system32", prefix);
+        int from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        snprintf(buf, sizeof buf, "%s/drive_c/windows/SysWOW64", prefix);
+        int to = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (from >= 0 && to >= 0) copied = migrate_dir(from, to, "", 0);
+        if (from >= 0) close(from);
+        if (to >= 0) close(to);
+    }
+    char line[64];
+    int l = snprintf(line, sizeof line, "copied=%d\n", copied);
+    ssize_t w = write(mfd, line, (size_t)l); (void)w;
+    close(mfd);
+}
+
 static void prefix_init(void)
 {
     const char *p = getenv("TITANIA_PREFIX");
@@ -451,6 +618,7 @@ static void prefix_init(void)
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
     for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
+    wow64_migrate(tt_prefix, fresh);
     /* win.ini and system.ini as a fresh Windows 10 has them (programs read them through the profile API);
      * created once, never overwritten */
     static const char *const inis[][2] = {

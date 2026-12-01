@@ -1646,8 +1646,8 @@ static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMET
 
 static WINAPI DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
 {
-    char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof cwd)) return 0;
-    char *w = tt_unix_to_win(cwd); DWORD l = (DWORD)strlen(w);
+    char *w = tt_cwd_get(); if (!w) return 0;
+    DWORD l = (DWORD)strlen(w);
     if (l >= n) { free(w); return l + 1; }
     memcpy(buf, w, l + 1); free(w);
     return l;
@@ -1661,7 +1661,26 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
     memcpy(buf, w, (l + 1) * 2); free(w);
     return l;
 }
-static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = set_err(chdir(u) == 0); free(u); return r; }
+static void full_path(const char *in, char *out, size_t n);
+/* a 32-bit process keeps the Windows string (C:\windows\system32 is not reported as the SysWOW64 that
+ * redirection made of it, and relative names resolve through the string with the redirection state
+ * of the moment: tt_win_to_unix) */
+static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char full[PATH_MAX * 2] = "";
+    if (!TT_64) full_path(p, full, sizeof full);
+    char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
+    BOOL r = set_err(u && chdir(u) == 0);
+    free(u);
+    if (r && !TT_64 && full[0] && full[1] == ':') {
+        size_t l = strlen(full);
+        while (l > 3 && full[l - 1] == '\\') full[--l] = 0;
+        char host[PATH_MAX];
+        if (getcwd(host, sizeof host)) tt_cwd_set(full, host);
+    }
+    return r;
+}
 static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_SetCurrentDirectory(a); free(a); return r; }
 
 static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n) return l + 1; memcpy(buf, s, l + 1); return l; }
@@ -1688,9 +1707,7 @@ static WINAPI UINT tt_GetWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w
 static WINAPI UINT tt_GetSystemDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows\\system32", b, n); }
 static WINAPI UINT tt_GetSystemDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows\\system32", b, n); }
 static WINAPI UINT tt_GetSystemWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
-/* 64-bit Windows has a SysWOW64 directory for 32-bit system files (both kinds of process see it). Titania
- * serves system DLLs as builtins for either architecture, so no file-system redirection is needed:
- * the Wow64*FsRedirection calls succeed and change nothing. */
+/* 64-bit Windows has a SysWOW64 directory for 32-bit system files (both kinds of process see it). */
 static WINAPI UINT tt_GetSystemWow64DirectoryW(LPWSTR b, UINT n)
 {
     static const char16_t dir[] = u"C:\\windows\\SysWOW64";
@@ -1708,11 +1725,13 @@ static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
     return len;
 }
 /* WOW64 file-system redirection (tt_win_to_unix): a 32-bit process sees SysWOW64 as system32 unless
- * the thread turned that off. 64-bit processes have nothing to redirect: the calls succeed and change
- * nothing. The "old value" is the previous state (1 = redirection was off). */
+ * the thread turned that off. The "old value" is the previous state (1 = redirection was off). A
+ * 64-bit process is not a WOW64 process: as on Windows (ntdll's STATUS_NOT_IMPLEMENTED), the three
+ * calls fail with ERROR_INVALID_FUNCTION and leave the old value alone; programs take that as "not
+ * WOW64". */
 static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
 {
-    if (TT_64) { if (old) *old = NULL; return TRUE; }
+    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     if (!old) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     *old = (void *)(uintptr_t)tt_wow64_fsredir_off;
     tt_wow64_fsredir_off = true;
@@ -1720,13 +1739,14 @@ static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
 }
 static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old)
 {
-    if (TT_64) return TRUE;
+    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     tt_wow64_fsredir_off = old != NULL;
     return TRUE;
 }
 static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
 {
-    if (!TT_64) tt_wow64_fsredir_off = !on;
+    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    tt_wow64_fsredir_off = !on;
     return TRUE;
 }
 
