@@ -1453,20 +1453,26 @@ void tt_thread_apply_affinity(tt_thread *t) { apply_thread(t); }
  * /proc/<pid>/status show; Titania's service threads; threads of host libraries). Bug: SetProcessAffinityMask
  * reached only the Windows threads; the original thread and everything host code ran stayed on all CPUs.
  * Called with tt_threads_lock held (the listed threads are skipped: apply_thread did them, with their own masks). */
+/* A host thread that pinned itself (a driver's worker policy) keeps its own set: only threads still on the
+ * startup set, or on the set Titania gave them last, are moved. */
 static bool host_affinity_applied;
+static cpu_set_t host_set;   /* what apply_host_threads set last */
 static void apply_host_threads(void)
 {
+    extern const cpu_set_t *tt_startup_affinity(void);
+    const cpu_set_t *startup = tt_startup_affinity();
     uint64_t m = process_mask();
     cpu_set_t set; const cpu_set_t *use;
+    bool had = host_affinity_applied;
+    cpu_set_t last = host_set;
     if (m != system_mask()) {
         CPU_ZERO(&set);
         for (unsigned i = 0; i < 64; i++)
             if (m >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set); }
         if (!CPU_COUNT(&set)) return;
-        use = &set; host_affinity_applied = true;
+        use = &set; host_affinity_applied = true; host_set = set;
     } else {   /* back to every CPU: the startup set, if Titania narrowed it before */
-        extern const cpu_set_t *tt_startup_affinity(void);
-        if (!host_affinity_applied || !(use = tt_startup_affinity())) return;
+        if (!had || !(use = startup)) return;
         host_affinity_applied = false;
     }
     DIR *d = opendir("/proc/self/task");
@@ -1476,7 +1482,11 @@ static void apply_host_threads(void)
         if (tid <= 0) continue;
         bool windows = false;
         for (tt_thread *t = tt_threads; t && !windows; t = t->next) windows = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid;
-        if (!windows) sched_setaffinity(tid, sizeof *use, use);
+        if (windows) continue;
+        cpu_set_t cur;
+        if (sched_getaffinity(tid, sizeof cur, &cur)) continue;
+        bool ours = (had && CPU_EQUAL(&cur, &last)) || (startup && CPU_EQUAL(&cur, startup));
+        if (ours) sched_setaffinity(tid, sizeof *use, use);
     }
     closedir(d);
 }
