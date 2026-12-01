@@ -552,6 +552,12 @@ static int test_ansi(UINT cp, const char *arg)
         SetLastError(0xdeadbeef);
         CHECK(!CharToOemA(NULL, b) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
+    if (cp == 932) {   /* OEM 932: a character from UTF-16 takes two bytes (bug: cut at n bytes, no NUL) */
+        memset(b, 'Z', 16);
+        CHECK(CharToOemW(L"\x3042\x3044", b) && !memcmp(b, "\x82\xa0\x82\xa2", 5));
+        memset(b, 'Z', 16);
+        CHECK(CharToOemBuffW(L"\x3042", b, 1) && !memcmp(b, "\x82\xa0Z", 3));
+    }
     /* WM_CHAR: an ANSI window gets the character in the ANSI code page, a double-byte one as two messages */
     {
         WNDCLASSA wc = { 0 };

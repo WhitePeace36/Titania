@@ -766,7 +766,11 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
     if (to_oem) {
         if (wide) { memcpy(w, s, (size_t)n * sizeof(WCHAR)); wn = (int)n; }
         else wn = tt_mb_to_utf16(tt_acp, (const char *)s, (int)n, w, (int)n);
-        if (wn > 0) { int k = tt_utf16_to_mb(tt_oemcp, w, wn, (char *)d, (int)n); (void)k; }
+        /* from UTF-16 a character may take two bytes (DBCS) or three (UTF-8): the whole conversion, as
+         * Windows writes it (bug: cut at n bytes, the second character and the NUL missing) */
+        int lim = (int)n;
+        if (wide) { const cp_table *ot = tt_cp_is_utf8(tt_oemcp) ? nullptr : tt_cp_find(tt_oemcp); lim = (int)n * (ot ? ot->maxchar : 3); }
+        if (wn > 0) { int k = tt_utf16_to_mb(tt_oemcp, w, wn, (char *)d, lim); (void)k; }
     } else {
         wn = tt_mb_to_utf16(tt_oemcp, (const char *)s, (int)n, w, (int)n);
         if (wn > 0) {
