@@ -943,8 +943,11 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     }
     if (t->counted) __atomic_add_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a; pthread_attr_init(&a);
-    /* Host code (Vulkan drivers, shader compilers) runs on these stacks too: be generous. */
-    size_t ss = stack > (8u << 20) ? stack : (8u << 20);
+    /* Host code (Vulkan drivers, shader compilers) runs on these stacks too: be generous. A 32-bit process has
+     * no address space for that (2 GiB when not large-address-aware: 8 MiB a thread ended CreateThread after
+     * some 200 threads, terminated ones included): there 2 MiB, twice Windows' default reservation. */
+    size_t floor = TT_64 ? (8u << 20) : (2u << 20);
+    size_t ss = stack > floor ? stack : floor;
     pthread_attr_setstacksize(&a, ss);
     tt_nosuspend_enter();
     int r = pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */
