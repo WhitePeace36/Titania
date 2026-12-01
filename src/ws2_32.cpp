@@ -1173,9 +1173,10 @@ static_assert(sizeof(WSAPROTOCOL_INFOW_) == 628, "WSAPROTOCOL_INFOW layout");
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
     (void)g;
-    if (info && af == -1 && type == -1 && proto == -1 && info->dwProviderReserved) {
-        /* FROM_PROTOCOL_INFO: WSADuplicateSocket already made the handle in this process (it goes
-         * with this WSAPROTOCOL_INFO, which can be used once) */
+    if (info && info->dwProviderReserved) {
+        /* WSADuplicateSocket already made the handle in this process (it goes with this
+         * WSAPROTOCOL_INFO, which can be used once), whatever af/type/protocol say: FROM_PROTOCOL_INFO
+         * or 0 (bug: only all -1 took it, WSASocket(0, 0, 0, &info) made nothing) */
         SOCKET h = (SOCKET)info->dwProviderReserved;
         sref r;
         if (!r.get(h)) { set_wsa(WSAEINVAL); return INVALID_SOCKET; }
@@ -1183,7 +1184,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
         info->dwProviderReserved = 0;
         return h;
     }
-    if (info) { if (af == -1) af = info->iAddressFamily; if (type == -1) type = info->iSocketType; if (proto == -1) proto = info->iProtocol; }
+    if (info) { if (af == -1 || !af) af = info->iAddressFamily; if (type == -1 || !type) type = info->iSocketType; if (proto == -1 || !proto) proto = info->iProtocol; }
     int family = family_from_win(af);
     if (!wsa_started) TT_TRACE("socket() before WSAStartup\n");
     int fd = socket(family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
@@ -1196,8 +1197,8 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
 }
 static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
-    (void)info;   /* the A layout differs only in szProtocol: the fields used here are shared */
-    return tt_WSASocketW(af, type, proto, info && af == -1 ? info : nullptr, g, flags);
+    /* the A layout differs only in szProtocol (at the end): the fields used here are shared */
+    return tt_WSASocketW(af, type, proto, info, g, flags);
 }
 static WINAPI SOCKET tt_socket(int af, int type, int proto) { return tt_WSASocketW(af, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED); }
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
@@ -1302,6 +1303,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!a || len < 2 || !user_readable(a, (size_t)len)) return fault();
+    if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     int rc;
     do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
@@ -2079,8 +2081,10 @@ static WINAPI void tt_GetAcceptExSockaddrs(void *buf, DWORD rlen, DWORD llen, DW
 static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *sendbuf, DWORD sendlen, DWORD *sent, WSAOV *ov)
 {
     sref r; if (!r.get(h)) return FALSE;
-    if (!ov || !name) { set_wsa(WSAEFAULT); return FALSE; }
+    if (!name || namelen < 2 || !user_readable(name, (size_t)namelen)) { set_wsa(WSAEFAULT); return FALSE; }
+    if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return FALSE; }
     if (unbound(r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
+    if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: WSAEFAULT */
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     int rc;

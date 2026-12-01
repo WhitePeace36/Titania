@@ -421,6 +421,49 @@ static void buffer_arrays(void)
     closesocket(u); closesocket(srv);
 }
 
+/* ------------------------------------------------------------------ connect, duplicate */
+
+static void connect_checks(void)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    EXPECT_ERR(connect(l, (struct sockaddr *)&a, sizeof a), WSAEINVAL);   /* bug: WSAEISCONN */
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    GUID g = WSAID_CONNECTEX; LPFN_CONNECTEX cx = NULL; DWORD size, sent;
+    CHECK(!WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &cx, sizeof cx, &size, NULL, NULL) && cx);
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+    WSASetLastError(0xdeadbeef);
+    CHECK(!cx(l, (struct sockaddr *)&a, sizeof a, NULL, 0, &sent, &ov) && WSAGetLastError() == WSAEINVAL);
+    WSASetLastError(0xdeadbeef);
+    CHECK(!cx(c, (struct sockaddr *)&a, sizeof a, NULL, 0, &sent, &ov) && WSAGetLastError() == WSAEINVAL);   /* unbound */
+    struct sockaddr_in any = loopback(0);
+    CHECK(!bind(c, (struct sockaddr *)&any, sizeof any));
+    WSASetLastError(0xdeadbeef);
+    CHECK(!cx(c, (struct sockaddr *)&a, sizeof a, NULL, 0, &sent, NULL) && WSAGetLastError() == ERROR_INVALID_PARAMETER);   /* bug: WSAEFAULT */
+    WSASetLastError(0xdeadbeef);
+    CHECK(!cx(c, BAD, sizeof a, NULL, 0, &sent, &ov) && WSAGetLastError() == WSAEFAULT);
+    BOOL r = cx(c, (struct sockaddr *)&a, sizeof a, NULL, 0, &sent, &ov);
+    CHECK(r || WSAGetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0);
+    SOCKET acc = accept(l, NULL, NULL);
+    CHECK(acc != INVALID_SOCKET);
+    WSACloseEvent(ov.hEvent);
+
+    /* WSASocket(0, 0, 0, &info) takes a socket duplicated in this process (bug: only FROM_PROTOCOL_INFO did) */
+    WSAPROTOCOL_INFOA info; memset(&info, 0, sizeof info);
+    CHECK(!WSADuplicateSocketA(acc, GetCurrentProcessId(), &info));
+    SOCKET d = WSASocketA(0, 0, 0, &info, 0, 0);
+    CHECK(d != INVALID_SOCKET && d != acc);
+    CHECK(send(d, "dup", 3, 0) == 3);
+    char buf[8]; CHECK(recv(c, buf, sizeof buf, 0) == 3 && !memcmp(buf, "dup", 3));
+    WSAPROTOCOL_INFOW winfo; memset(&winfo, 0, sizeof winfo);
+    CHECK(!WSADuplicateSocketW(acc, GetCurrentProcessId(), &winfo));
+    SOCKET d2 = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &winfo, 0, 0);
+    CHECK(d2 != INVALID_SOCKET && d2 != d);
+    closesocket(d2); closesocket(d);
+    CHECK(send(acc, "ok", 2, 0) == 2);   /* the original handle still works */
+    closesocket(acc); closesocket(c); closesocket(l);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -434,6 +477,7 @@ int main(void)
     socket_state();
     overlapped_result();
     buffer_arrays();
+    connect_checks();
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;
