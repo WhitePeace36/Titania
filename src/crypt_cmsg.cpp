@@ -1313,6 +1313,7 @@ static WINAPI void *tt_CryptMsgOpenToEncode(DWORD enc, DWORD flags, DWORD type, 
             EVP_PKEY *k = pkey_from_spki(&spki);
             if (!k || EVP_PKEY_get_base_id(k) != EVP_PKEY_RSA) { if (k) EVP_PKEY_free(k); tt_set_last_error(NTE_BAD_ALGID_); return nullptr; }   /* key agreement keys need CMSG_KEY_AGREE */
             r.alg = ka.oid == OID_RSA_OAEP ? ka : algid_t{ OID_RSA, {} };
+            if (ka.oid == OID_RSA_OAEP && r.alg.par.empty()) r.alg.par = { 0x30, 0x00 };   /* RFC 4055: the defaults are an empty SEQUENCE, not NULL */
             bool ok = key_transport(k, r.alg, true, m->ce_key, r.key, &err);
             EVP_PKEY_free(k);
             if (!ok) { tt_set_last_error(err); return nullptr; }
@@ -2203,8 +2204,9 @@ static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const S
 /* CTLs: a signed message with szOID_CTL content */
 static WINAPI BOOL tt_CryptMsgSignCTL(DWORD enc, const BYTE *ctl, DWORD n, const void *sign_info, DWORD flags, BYTE *out, DWORD *len)
 {
-    if (flags & ~0x8u /* CMS_PKCS7 */) return fail(E_INVALIDARG_);
-    void *h = tt_CryptMsgOpenToEncode(enc, 0, M_SIGNED, sign_info, "1.3.6.1.4.1.311.10.1", nullptr);
+    /* CMSG_CMS_ENCAPSULATED_CTL_FLAG (0x8000): the CTL inside an OCTET STRING (CMS, version 3) */
+    if (flags & ~0x8000u) return fail(E_INVALIDARG_);
+    void *h = tt_CryptMsgOpenToEncode(enc, (flags & 0x8000) ? F_CMS_ENCAP : 0, M_SIGNED, sign_info, "1.3.6.1.4.1.311.10.1", nullptr);
     if (!h) return FALSE;
     BOOL r = tt_CryptMsgUpdate(h, ctl, n, TRUE) && tt_CryptMsgGetParam(h, P_CONTENT, 0, out, len);
     DWORD e = tt_get_last_error();
@@ -2214,7 +2216,9 @@ static WINAPI BOOL tt_CryptMsgSignCTL(DWORD enc, const BYTE *ctl, DWORD n, const
 }
 static WINAPI BOOL tt_CryptMsgEncodeAndSignCTL(DWORD enc, const void *ctl_info, const void *sign_info, DWORD flags, BYTE *out, DWORD *len)
 {
-    if (flags & ~0x8u) return fail(E_INVALIDARG_);
+    /* CMSG_ENCODE_SORTED_CTL_FLAG / CMSG_ENCODE_HASHED_SUBJECT_IDENTIFIER_FLAG need the sorted CTL
+     * encoding, which does not exist: refused; CMSG_CMS_ENCAPSULATED_CTL_FLAG as above */
+    if (flags & ~0x8000u) return fail(E_INVALIDARG_);
     bytes der; DWORD err = 0;
     if (!encode(x509_type(37 /* PKCS_CTL */), ctl_info, der, &err)) return fail(err);
     return tt_CryptMsgSignCTL(enc, der.data(), (DWORD)der.size(), sign_info, flags, out, len);

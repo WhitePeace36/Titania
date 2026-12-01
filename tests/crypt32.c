@@ -32,6 +32,15 @@ static int fails, checks;
 #define CHECKERR(call, err) do { SetLastError(0xdeadbeef); BOOL ok_ = (call) != 0; DWORD e_ = GetLastError(); checks++; \
     if (ok_ || e_ != (DWORD)(err)) { printf("FAIL line %d: %s -> %d, error %08lx (want %08lx)\n", __LINE__, #call, ok_, e_, (DWORD)(err)); fails++; } } while (0)
 static int memeq(const void *a, const void *b, size_t n) { return !memcmp(a, b, n); }
+/* the length of the DER element at p (definite lengths), its header size in *hl */
+static DWORD der_len(const BYTE *p, DWORD *hl)
+{
+    if (p[1] < 0x80) { *hl = 2; return p[1]; }
+    DWORD n = p[1] & 0x7f, l = 0;
+    for (DWORD i = 0; i < n; i++) l = l << 8 | p[2 + i];
+    *hl = 2 + n;
+    return l;
+}
 
 /* ================================================================== ASN.1 */
 static const BYTE bin1[] = { 0x02, 0x01, 0x01 }, bin3[] = { 0x02, 0x02, 0x00, 0x80 }, bin5[] = { 0x02, 0x01, 0x80 },
@@ -2401,6 +2410,9 @@ static void test_cmsg_enveloped(PCCERT_CONTEXT leaf)
     CHECK(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 1, buf2, &l2));
     CMSG_CMS_RECIPIENT_INFO *ri2 = (CMSG_CMS_RECIPIENT_INFO *)buf2;
     CHECK(!strcmp(ri2->pKeyTrans->KeyEncryptionAlgorithm.pszObjId, szOID_RSAES_OAEP));
+    /* bug: OAEP without caller parameters was written with NULL parameters (05 00), which RFC 4055
+     * does not allow and OpenSSL refuses; the defaults are an empty SEQUENCE */
+    CHECK(ri2->pKeyTrans->KeyEncryptionAlgorithm.Parameters.cbData == 2 && memeq(ri2->pKeyTrans->KeyEncryptionAlgorithm.Parameters.pbData, "\x30\x00", 2));
     CMSG_CTRL_KEY_TRANS_DECRYPT_PARA kd = { sizeof kd, kh, spec, ri2->pKeyTrans, 1 };
     CHECK(CryptMsgControl(h, 0, CMSG_CTRL_KEY_TRANS_DECRYPT, &kd));
     l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 3 && memeq(buf, "cms", 3));
@@ -2675,6 +2687,23 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     CHECK(ctl != NULL);
     if (ctl) CertFreeCTLContext(ctl);
     CHECKERR(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0x100, msg, &ml), E_INVALIDARG);
+    /* bug: the flag check took 0x8 for CMSG_CMS_ENCAPSULATED_CTL_FLAG (0x8000), which was refused and
+     * never reached the encoding; there is no flag 0x8 */
+    CHECKERR(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0x8, msg, &ml), E_INVALIDARG);
+    CHECKERR(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, CMSG_ENCODE_SORTED_CTL_FLAG, msg, &ml), E_INVALIDARG);   /* sorted CTLs: not supported */
+    ml = sizeof msg;
+    CHECK(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, CMSG_CMS_ENCAPSULATED_CTL_FLAG, msg, &ml));
+    h = dec(msg, ml, 0);
+    l = sizeof buf; CHECK(h && CryptMsgGetParam(h, CMSG_INNER_CONTENT_TYPE_PARAM, 0, buf, &l) && !strcmp((char *)buf, szOID_CTL));
+    CHECK(h && param_dword(h, CMSG_VERSION_PARAM) == CMSG_SIGNED_DATA_V3);   /* CMS-encapsulated */
+    if (h) CryptMsgClose(h);
+    {   /* the CTL sits in an OCTET STRING right after the inner content type */
+        static const BYTE ctl_oid[] = { 0x06, 0x09, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0A, 0x01 };
+        BOOL octets = FALSE;
+        for (DWORD i = 0; i + sizeof ctl_oid + 6 < ml; i++)
+            if (!memcmp(msg + i, ctl_oid, sizeof ctl_oid)) { const BYTE *p = msg + i + sizeof ctl_oid; DWORD hl0; der_len(p, &hl0); octets = p[0] == 0xA0 && p[hl0] == 0x04; break; }
+        CHECK(octets);
+    }
     /* the encode side of CMSG_SIGNER_ENCODE_INFO checks */
     se[0].pCertInfo = NULL;
     CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), E_INVALIDARG);
@@ -2875,15 +2904,6 @@ static void test_simple_messages(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     (void)vp2;
 }
 
-/* the length of the DER element at p (definite lengths), its header size in *hl */
-static DWORD der_len(const BYTE *p, DWORD *hl)
-{
-    if (p[1] < 0x80) { *hl = 2; return p[1]; }
-    DWORD n = p[1] & 0x7f, l = 0;
-    for (DWORD i = 0; i < n; i++) l = l << 8 | p[2 + i];
-    *hl = 2 + n;
-    return l;
-}
 /* PKCS #1 v1.5 SHA-256 signature (big-endian) with a CSP or NCrypt key */
 static DWORD sign_sha256(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh, DWORD spec, const BYTE *data, DWORD n, BYTE *sig, DWORD max)
 {
@@ -3034,39 +3054,57 @@ static void test_cmsg_decode_regressions(PCCERT_CONTEXT leaf)
         0xA0,0x0F,0x30,0x0D,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,
         0xA1,0x1C,0x30,0x1A,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x08,0x30,0x0D,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,
         0xA2,0x10,0x30,0x0E,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x09,0x04,0x01,'L' };
+    /* and the defaults (no parameters from the caller): written as 30 00, decrypted with SHA-1 */
     CMSG_KEY_TRANS_RECIPIENT_ENCODE_INFO kt; memset(&kt, 0, sizeof kt);
     kt.cbSize = sizeof kt; kt.RecipientPublicKey = leaf->pCertInfo->SubjectPublicKeyInfo.PublicKey;
-    kt.KeyEncryptionAlgorithm.pszObjId = (LPSTR)szOID_RSAES_OAEP; kt.KeyEncryptionAlgorithm.Parameters.cbData = sizeof oaep256; kt.KeyEncryptionAlgorithm.Parameters.pbData = oaep256;
+    kt.KeyEncryptionAlgorithm.pszObjId = (LPSTR)szOID_RSAES_OAEP;
     kt.RecipientId.dwIdChoice = CERT_ID_ISSUER_SERIAL_NUMBER;
     kt.RecipientId.IssuerSerialNumber.Issuer = leaf->pCertInfo->Issuer; kt.RecipientId.IssuerSerialNumber.SerialNumber = leaf->pCertInfo->SerialNumber;
     CMSG_RECIPIENT_ENCODE_INFO re = { CMSG_KEY_TRANS_RECIPIENT, { &kt } };
     CMSG_ENVELOPED_ENCODE_INFO ei; memset(&ei, 0, sizeof ei);
     ei.cbSize = sizeof ei; ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC; ei.cRecipients = 1; ei.rgCmsRecipients = &re;
-    h = CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL);
-    ml = sizeof msg;
-    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"oaep", 4, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
-    CryptMsgClose(h);
-    h = dec(msg, ml, 0);
-    l = sizeof es; CHECK(h && CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 0, es, &l));
-    if (h) {
+    CRYPT_DATA_BLOB pfx = { sizeof fx_leaf_pfx, (BYTE *)fx_leaf_pfx };
+    HCERTSTORE cs = PFXImportCertStore(&pfx, L"titania", PKCS12_ALWAYS_CNG_KSP);
+    PCCERT_CONTEXT cl = cs ? CertFindCertificateInStore(cs, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL) : NULL;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE nk = 0; DWORD nspec = 0; BOOL nfr = FALSE;
+    CHECK(cl && CryptAcquireCertificatePrivateKey(cl, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL, &nk, &nspec, &nfr) && nspec == CERT_NCRYPT_KEY_SPEC);
+    for (int v = 0; v < 2; v++) {
+        kt.KeyEncryptionAlgorithm.Parameters.cbData = v ? 0 : sizeof oaep256; kt.KeyEncryptionAlgorithm.Parameters.pbData = v ? NULL : oaep256;
+        h = CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL);
+        ml = sizeof msg;
+        CHECK(h && CryptMsgUpdate(h, (const BYTE *)"oaep", 4, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+        CryptMsgClose(h);
+        h = dec(msg, ml, 0);
+        l = sizeof es; CHECK(h && CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 0, es, &l));
+        if (!h) continue;
         CMSG_KEY_TRANS_RECIPIENT_INFO *ktr = ((CMSG_CMS_RECIPIENT_INFO *)es)->pKeyTrans;
-        CHECK(ktr->KeyEncryptionAlgorithm.Parameters.cbData == sizeof oaep256 && memeq(ktr->KeyEncryptionAlgorithm.Parameters.pbData, oaep256, sizeof oaep256));
-        CRYPT_DATA_BLOB pfx = { sizeof fx_leaf_pfx, (BYTE *)fx_leaf_pfx };
-        HCERTSTORE cs = PFXImportCertStore(&pfx, L"titania", PKCS12_ALWAYS_CNG_KSP);
-        PCCERT_CONTEXT cl = cs ? CertFindCertificateInStore(cs, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL) : NULL;
-        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE nk = 0; DWORD nspec = 0; BOOL nfr = FALSE;
-        CHECK(cl && CryptAcquireCertificatePrivateKey(cl, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL, &nk, &nspec, &nfr) && nspec == CERT_NCRYPT_KEY_SPEC);
-        BCRYPT_OAEP_PADDING_INFO op = { BCRYPT_SHA256_ALGORITHM, (PUCHAR)"L", 1 };
+        if (!v) CHECK(ktr->KeyEncryptionAlgorithm.Parameters.cbData == sizeof oaep256 && memeq(ktr->KeyEncryptionAlgorithm.Parameters.pbData, oaep256, sizeof oaep256));
+        else CHECK(ktr->KeyEncryptionAlgorithm.Parameters.cbData == 2 && memeq(ktr->KeyEncryptionAlgorithm.Parameters.pbData, "\x30\x00", 2));
+        BCRYPT_OAEP_PADDING_INFO op = { v ? BCRYPT_SHA1_ALGORITHM : BCRYPT_SHA256_ALGORITHM, v ? NULL : (PUCHAR)"L", v ? 0 : 1 };
         BYTE ck[64]; DWORD cl2 = 0;
         CHECK(nk && NCryptDecrypt(nk, ktr->EncryptedKey.pbData, ktr->EncryptedKey.cbData, &op, ck, sizeof ck, &cl2, NCRYPT_PAD_OAEP_FLAG) == 0 && cl2 == 16);
-        if (nfr) NCryptFreeObject(nk);
-        CertFreeCertificateContext(cl);
-        if (cs) CertCloseStore(cs, 0);
         CMSG_CTRL_KEY_TRANS_DECRYPT_PARA kd = { sizeof kd, kh, spec, ktr, 0 };
         CHECK(CryptMsgControl(h, 0, CMSG_CTRL_KEY_TRANS_DECRYPT, &kd));
         l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 4 && memeq(buf, "oaep", 4));
         CryptMsgClose(h);
     }
+    /* NULL parameters (05 00, as older encoders write them) are the defaults too */
+    {
+        h = CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL);
+        ml = sizeof msg;
+        CHECK(h && CryptMsgUpdate(h, (const BYTE *)"oaep", 4, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+        CryptMsgClose(h);
+        static const BYTE oaep_oid[] = { 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x07, 0x30, 0x00 };
+        for (DWORD i = 0; i + sizeof oaep_oid <= ml; i++) if (memeq(msg + i, oaep_oid, sizeof oaep_oid)) { msg[i + 11] = 0x05; break; }
+        h = dec(msg, ml, 0);
+        CMSG_CTRL_DECRYPT_PARA dp0 = { sizeof dp0, kh, spec, 0 };
+        CHECK(h && CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp0));
+        l = sizeof buf; CHECK(h && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 4 && memeq(buf, "oaep", 4));
+        if (h) CryptMsgClose(h);
+    }
+    if (nfr) NCryptFreeObject(nk);
+    CertFreeCertificateContext(cl);
+    if (cs) CertCloseStore(cs, 0);
     /* parameters naming a hash that does not exist, and malformed ones */
     BYTE oaep_bad[] = { 0x30,0x08,0xA0,0x06,0x30,0x04,0x06,0x02,0x2A,0x03 };
     kt.KeyEncryptionAlgorithm.Parameters.cbData = sizeof oaep_bad; kt.KeyEncryptionAlgorithm.Parameters.pbData = oaep_bad;
