@@ -3,6 +3,7 @@
  * documented generator, the IPv4 forms Windows accepts, en-US number formats). */
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
@@ -957,6 +958,198 @@ static void test_builtin_export_dir(void)
 #endif
 }
 
+/* ---- RtlIpv6AddressToString(Ex)A/W (src/rtl.cpp): Windows' forms, from Wine's ntdll tests ---- */
+static void test_ipv6_text(void)
+{
+    NTFN(char *, RtlIpv6AddressToStringA, const BYTE *, char *);
+    NTFN(WCHAR *, RtlIpv6AddressToStringW, const BYTE *, WCHAR *);
+    NTFN(NTSTATUS, RtlIpv6AddressToStringExA, const BYTE *, ULONG, USHORT, char *, ULONG *);
+    NTFN(NTSTATUS, RtlIpv6AddressToStringExW, const BYTE *, ULONG, USHORT, WCHAR *, ULONG *);
+    if (!pRtlIpv6AddressToStringA || !pRtlIpv6AddressToStringW || !pRtlIpv6AddressToStringExA || !pRtlIpv6AddressToStringExW) return;
+    static const struct { WORD w[8]; const char *s; } t[] = {
+        { { 0, 0, 0, 0, 0, 0, 0, 0 }, "::" },
+        { { 0, 0, 0, 0, 0, 0, 0, 1 }, "::1" },
+        { { 0x1111, 0, 0, 0, 0, 0, 0, 0 }, "1111::" },
+        { { 0, 0, 1, 0, 0, 0, 0, 0 }, "0:0:1::" },                         /* the longest run, not the first */
+        { { 0x1111, 0, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888 }, "1111:0:3333:4444:5555:6666:7777:8888" },   /* one zero stays */
+        { { 1, 0, 0, 2, 0, 0, 3, 4 }, "1::2:0:0:3:4" },                    /* equal runs: the first */
+        { { 0xabcd, 0xEF01, 0x23, 0x4567, 0x89, 0xab, 0xcd, 0xef }, "abcd:ef01:23:4567:89:ab:cd:ef" },
+        { { 0, 0, 0, 0, 0, 0, 0x0d01, 0x4403 }, "::13.1.68.3" },          /* IPv4-compatible */
+        { { 0, 0, 0, 0, 0, 0, 0, 0xffff }, "::ffff" },                     /* the 7th group 0: not IPv4 */
+        { { 0, 0, 0, 0, 0, 1, 0x0d01, 0x4403 }, "::1:d01:4403" },
+        { { 0, 0, 0, 0, 0, 0xffff, 0x0d01, 0x4403 }, "::ffff:13.1.68.3" },  /* IPv4-mapped */
+        { { 0, 0, 0, 0, 0, 0xffff, 0, 0 }, "::ffff:0.0.0.0" },
+        { { 0, 0, 0, 0, 0xffff, 0, 0x0d01, 0x4403 }, "::ffff:0:13.1.68.3" }, /* IPv4-translated */
+        { { 0, 0, 0, 0, 0, 0x5efe, 0x0d01, 0x4403 }, "::5efe:13.1.68.3" },   /* ISATAP */
+        { { 0x1111, 0x2222, 0x3333, 0x4444, 0, 0x5efe, 0x0d01, 0x4403 }, "1111:2222:3333:4444:0:5efe:13.1.68.3" },
+        { { 0xfe80, 0, 0, 0, 0x200, 0x5efe, 0x0d01, 0x4403 }, "fe80::200:5efe:13.1.68.3" },
+        { { 0xfe80, 0, 0, 0, 0x100, 0x5efe, 0x0d01, 0x4403 }, "fe80::100:5efe:d01:4403" },        /* not ISATAP */
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        BYTE a[16]; char b[64]; WCHAR w[64], ws[64];
+        for (int k = 0; k < 8; k++) { a[2 * k] = (BYTE)(t[i].w[k] >> 8); a[2 * k + 1] = (BYTE)t[i].w[k]; }
+        memset(b, 'x', sizeof b);
+        char *e = pRtlIpv6AddressToStringA(a, b);
+        if (strcmp(b, t[i].s) || e != b + strlen(t[i].s)) { printf("FAIL ipv6 %u: \"%s\" want \"%s\"\n", (unsigned)i, b, t[i].s); fails++; }
+        for (int k = 0; t[i].s[k] || !k; k++) ws[k] = (WCHAR)t[i].s[k], ws[k + 1] = 0;
+        WCHAR *we = pRtlIpv6AddressToStringW(a, w);
+        CHECK(!wcscmp(w, ws) && we == w + wcslen(ws));
+    }
+    BYTE a[16] = { 0 }; a[12] = 13; a[13] = 1; a[14] = 68; a[15] = 3;
+    char b[80]; WCHAR w[80]; ULONG len;
+    CHECK(pRtlIpv6AddressToStringA(NULL, b) == NULL);
+    CHECK(pRtlIpv6AddressToStringA(a, NULL) == NULL);
+    len = sizeof b;
+    CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, b, &len) == ST_OK && !strcmp(b, "::13.1.68.3") && len == 12);
+    len = sizeof b;
+    CHECK(pRtlIpv6AddressToStringExA(a, 1, 0, b, &len) == ST_OK && !strcmp(b, "::13.1.68.3%1") && len == 14);   /* scope: no brackets */
+    len = sizeof b;
+    CHECK(pRtlIpv6AddressToStringExA(a, 0xffffbbbb, 0xeeff, b, &len) == ST_OK && !strcmp(b, "[::13.1.68.3%4294949819]:65518") && len == 31);
+    len = sizeof b;
+    CHECK(pRtlIpv6AddressToStringExA(a, 0, 1, b, &len) == ST_OK && !strcmp(b, "[::13.1.68.3]:256") && len == 18);   /* port in network order */
+    len = sizeof w / sizeof w[0];
+    CHECK(pRtlIpv6AddressToStringExW(a, 0, 1, w, &len) == ST_OK && !wcscmp(w, L"[::13.1.68.3]:256") && len == 18);
+    /* too small: the size needed, nothing written */
+    len = 17; strcpy(b, "keep");
+    CHECK(pRtlIpv6AddressToStringExA(a, 0, 1, b, &len) == ST_INVALID && len == 18 && !strcmp(b, "keep"));
+    len = 0;
+    CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, NULL, &len) == ST_INVALID && len == 12);
+    len = 18;
+    CHECK(pRtlIpv6AddressToStringExA(a, 0, 1, b, &len) == ST_OK && len == 18);   /* exactly enough */
+    CHECK(pRtlIpv6AddressToStringExA(NULL, 0, 0, b, &len) == ST_INVALID);
+    CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, b, NULL) == ST_INVALID);
+    CHECK(pRtlIpv6AddressToStringExW(NULL, 0, 0, w, &len) == ST_INVALID);
+}
+
+/* ---- RtlAcquirePrivilege / RtlReleasePrivilege (src/security.cpp) ---- */
+static BOOL token_priv_on(HANDLE tok, DWORD luid)
+{
+    BYTE buf[1024]; DWORD n;
+    if (!GetTokenInformation(tok, TokenPrivileges, buf, sizeof buf, &n)) return FALSE;
+    TOKEN_PRIVILEGES *tp = (TOKEN_PRIVILEGES *)buf;
+    for (DWORD i = 0; i < tp->PrivilegeCount; i++)
+        if (tp->Privileges[i].Luid.LowPart == luid) return (tp->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) != 0;
+    return FALSE;
+}
+static BOOL token_priv_held(HANDLE tok, DWORD luid)
+{
+    BYTE buf[1024]; DWORD n;
+    if (!GetTokenInformation(tok, TokenPrivileges, buf, sizeof buf, &n)) return FALSE;
+    TOKEN_PRIVILEGES *tp = (TOKEN_PRIVILEGES *)buf;
+    for (DWORD i = 0; i < tp->PrivilegeCount; i++) if (tp->Privileges[i].Luid.LowPart == luid) return TRUE;
+    return FALSE;
+}
+static void test_acquire_privilege(void)
+{
+    NTFN(NTSTATUS, RtlAcquirePrivilege, const ULONG *, ULONG, ULONG, void **);
+    NTFN(void, RtlReleasePrivilege, void *);
+    if (!pRtlAcquirePrivilege || !pRtlReleasePrivilege) return;
+    HANDLE proc, thr;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &proc));
+    /* a privilege the token holds disabled: SeShutdownPrivilege (19) or, elevated, another held one */
+    ULONG priv = 19;
+    if (!token_priv_held(proc, priv) || token_priv_on(proc, priv)) priv = 25;   /* SeUndockPrivilege */
+    CHECK(token_priv_held(proc, priv) && !token_priv_on(proc, priv));
+    void *st = (void *)1;
+    /* thread mode without a thread token: the thread impersonates a copy with the privilege on */
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr) && GetLastError() == ERROR_NO_TOKEN);
+    CHECK(pRtlAcquirePrivilege(&priv, 1, 0, &st) == ST_OK && st && st != (void *)1);
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr));
+    CHECK(token_priv_on(thr, priv));
+    CHECK(!token_priv_on(proc, priv));                         /* the process token is left alone */
+    CloseHandle(thr);
+    pRtlReleasePrivilege(st);
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr) && GetLastError() == ERROR_NO_TOKEN);
+    /* process mode: the process token itself, put back on release */
+    CHECK(pRtlAcquirePrivilege(&priv, 1, 2, &st) == ST_OK);
+    CHECK(token_priv_on(proc, priv));
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr));
+    pRtlReleasePrivilege(st);
+    CHECK(!token_priv_on(proc, priv));
+    /* with a thread token: adjusted in place and restored; REVERT impersonates a fresh copy instead */
+    CHECK(ImpersonateSelf(SecurityImpersonation));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr));
+    CHECK(pRtlAcquirePrivilege(&priv, 1, 0, &st) == ST_OK);
+    CHECK(token_priv_on(thr, priv));
+    pRtlReleasePrivilege(st);
+    CHECK(!token_priv_on(thr, priv));
+    CHECK(pRtlAcquirePrivilege(&priv, 1, 1, &st) == ST_OK);
+    CHECK(!token_priv_on(thr, priv));                          /* the old token is untouched */
+    HANDLE thr2;
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr2) && token_priv_on(thr2, priv));
+    CloseHandle(thr2);
+    pRtlReleasePrivilege(st);
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr2) && !token_priv_on(thr2, priv));   /* the old one is back */
+    CloseHandle(thr2);
+    CloseHandle(thr);
+    RevertToSelf();
+    /* a privilege not held: STATUS_PRIVILEGE_NOT_HELD, nothing changed, no state */
+    ULONG two[2] = { priv, 2 /* SeCreateTokenPrivilege */ };
+    st = (void *)1;
+    CHECK(pRtlAcquirePrivilege(two, 2, 2, &st) == (NTSTATUS)0xC0000061 && st == (void *)1);
+    CHECK(!token_priv_on(proc, priv));                         /* the held one was put back */
+    CHECK(pRtlAcquirePrivilege(two + 1, 1, 0, &st) == (NTSTATUS)0xC0000061);
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr) && GetLastError() == ERROR_NO_TOKEN);
+    /* unknown flags */
+    CHECK(pRtlAcquirePrivilege(&priv, 1, 4, &st) == ST_INVALID);
+    CloseHandle(proc);
+}
+
+#ifndef _WIN64
+/* ---- ntdll's x86 64-bit integer helpers (src/msvcrt_math32.cpp) ---- */
+static long long call_shift(void *fn, long long v, unsigned char n)
+{
+    unsigned lo = (unsigned)v, hi = (unsigned)((unsigned long long)v >> 32);
+    __asm__ volatile("call *%2" : "+a"(lo), "+d"(hi) : "r"(fn), "c"((unsigned)n) : "memory", "cc");
+    return (long long)((unsigned long long)hi << 32 | lo);
+}
+static long long call_dvrm(void *fn, long long a, long long b, long long *rem)
+{
+    unsigned args[4] = { (unsigned)a, (unsigned)((unsigned long long)a >> 32), (unsigned)b, (unsigned)((unsigned long long)b >> 32) };
+    unsigned lo, hi, rlo, rhi;
+    __asm__ volatile("pushl %%ebx\n\tpushl 12(%%esi)\n\tpushl 8(%%esi)\n\tpushl 4(%%esi)\n\tpushl (%%esi)\n\tcall *%%edi\n\tmovl %%ebx, %%esi\n\tpopl %%ebx"
+                     : "=a"(lo), "=d"(hi), "=c"(rlo), "=S"(rhi)
+                     : "S"(args), "D"(fn)
+                     : "memory", "cc");
+    *rem = (long long)((unsigned long long)rhi << 32 | rlo);
+    return (long long)((unsigned long long)hi << 32 | lo);
+}
+static jmp_buf div0_jb;
+static volatile DWORD div0_code;
+static LONG WINAPI div0_veh(EXCEPTION_POINTERS *ep) { div0_code = ep->ExceptionRecord->ExceptionCode; longjmp(div0_jb, 1); }
+static void test_int64_helpers(void)
+{
+    typedef long long (WINAPI *bin_t)(long long, long long);
+    bin_t mul = (bin_t)get("ntdll.dll", "_allmul"), div = (bin_t)get("ntdll.dll", "_alldiv"), rem = (bin_t)get("ntdll.dll", "_allrem");
+    bin_t udiv = (bin_t)get("ntdll.dll", "_aulldiv"), urem = (bin_t)get("ntdll.dll", "_aullrem");
+    void *shl = get("ntdll.dll", "_allshl"), *shr = get("ntdll.dll", "_allshr"), *ushr = get("ntdll.dll", "_aullshr");
+    void *dvrm = get("ntdll.dll", "_alldvrm"), *udvrm = get("ntdll.dll", "_aulldvrm");
+    if (!mul || !div || !rem || !udiv || !urem || !shl || !shr || !ushr || !dvrm || !udvrm) return;
+    CHECK(mul(0x100000001LL, 0x100000001LL) == 0x200000001LL);
+    CHECK(mul(-3, 0x123456789LL) == -0x369d0369bLL);
+    CHECK(div(-7, 2) == -3 && rem(-7, 2) == -1);               /* truncation, the remainder has the dividend's sign */
+    CHECK(div(7, -2) == -3 && rem(7, -2) == 1);
+    CHECK(div(0x7fffffffffffffffLL, 0x100000000LL) == 0x7fffffff);
+    CHECK(div((long long)0x8000000000000000ULL, -1) == (long long)0x8000000000000000ULL && rem((long long)0x8000000000000000ULL, -1) == 0);   /* no overflow fault */
+    CHECK((unsigned long long)udiv(-1LL, 3) == 0x5555555555555555ULL && urem(-1LL, 10) == 5);
+    long long r;
+    CHECK(call_dvrm(dvrm, -100000000007LL, 10, &r) == -10000000000LL && r == -7);
+    CHECK(call_dvrm(udvrm, -1LL, 0x100000000LL, &r) == 0xffffffffLL && r == 0xffffffffLL);
+    CHECK(call_shift(shl, 1, 0) == 1 && call_shift(shl, 1, 31) == 0x80000000LL && call_shift(shl, 1, 32) == 0x100000000LL);
+    CHECK(call_shift(shl, 0x123456789LL, 36) == 0x3456789000000000LL);
+    CHECK(call_shift(shl, 1, 63) == (long long)0x8000000000000000ULL && call_shift(shl, 1, 64) == 0 && call_shift(shl, 1, 200) == 0);   /* not modulo 64 */
+    CHECK(call_shift(shr, -256, 4) == -16 && call_shift(shr, (long long)0x8000000000000000ULL, 40) == -0x800000LL);
+    CHECK(call_shift(shr, -1, 64) == -1 && call_shift(shr, 5, 64) == 0 && call_shift(shr, 0x7fffffffffffffffLL, 62) == 1);
+    CHECK(call_shift(ushr, -1, 4) == 0x0fffffffffffffffLL && call_shift(ushr, -1, 40) == 0xffffffLL && call_shift(ushr, -1, 64) == 0);
+    /* division by zero raises EXCEPTION_INT_DIVIDE_BY_ZERO */
+    void *h = AddVectoredExceptionHandler(1, div0_veh);
+    div0_code = 0;
+    if (!setjmp(div0_jb)) { volatile long long z = 0; div(1, z); CHECK(0); }
+    RemoveVectoredExceptionHandler(h);
+    CHECK(div0_code == EXCEPTION_INT_DIVIDE_BY_ZERO);
+}
+#endif
+
 int main(void)
 {
     test_builtin_export_dir();
@@ -1346,6 +1539,11 @@ int main(void)
     test_trees();
     test_ldr();
     test_env();
+    test_ipv6_text();
+    test_acquire_privilege();
+#ifndef _WIN64
+    test_int64_helpers();
+#endif
 
     if (!fails) printf("RTL OK\n");
     return fails;

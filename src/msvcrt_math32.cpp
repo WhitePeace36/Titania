@@ -95,4 +95,53 @@ TT_EXPORTS("msvcrt", math32,
     { "_libm_sse2_log10_precise", (void *)tt__libm_sse2_log10_precise }, { "_libm_sse2_pow_precise", (void *)tt__libm_sse2_pow_precise },
     { "_libm_sse2_sin_precise", (void *)tt__libm_sse2_sin_precise }, { "_libm_sse2_sqrt_precise", (void *)tt__libm_sse2_sqrt_precise },
     { "_libm_sse2_tan_precise", (void *)tt__libm_sse2_tan_precise })
+/* ntdll's 64-bit integer helpers that 32-bit MSVC code calls for long long arithmetic (ntdll exports them
+ * on x86 only). _allmul/_alldiv/_allrem/_aulldiv/_aullrem: two 64-bit operands on the stack, the callee
+ * pops them (stdcall), result in EDX:EAX; division by zero faults (EXCEPTION_INT_DIVIDE_BY_ZERO) as the
+ * divide instruction does. _alldvrm/_aulldvrm: quotient in EDX:EAX, remainder in EBX:ECX.
+ * _allshl/_allshr/_aullshr: the value in EDX:EAX, the count in CL; counts of 64 and more give 0
+ * (or the sign for _allshr), counts are not taken modulo 64. */
+extern "C" {
+/* the divide fault happens between tt_int64_begin and tt_int64_end: src/seh32.cpp hands faults there to the
+ * program's handlers like faults in its own code */
+void tt_int64_divzero(void);
+__asm__(".text\n.globl tt_int64_begin\n.globl tt_int64_end\n.globl tt_int64_divzero\n"
+        "tt_int64_begin:\ntt_int64_divzero:\n\txorl %ecx, %ecx\n\txorl %edx, %edx\n\tdivl %ecx\n\tret\ntt_int64_end:\n");
+static __attribute__((noinline)) long long sdiv(long long a, long long b) { if (!b) tt_int64_divzero(); return b ? a / b : 0; }
+static __attribute__((noinline)) unsigned long long udiv(unsigned long long a, unsigned long long b) { if (!b) tt_int64_divzero(); return b ? a / b : 0; }
+static __attribute__((noinline)) long long srem(long long a, long long b) { if (!b) return sdiv(a, b); return a % b; }
+static __attribute__((noinline)) unsigned long long urem(unsigned long long a, unsigned long long b) { if (!b) return udiv(a, b); return a % b; }
+WINAPI long long tt__allmul(long long a, long long b) { return (long long)((unsigned long long)a * (unsigned long long)b); }
+WINAPI long long tt__alldiv(long long a, long long b) { return b == -1 ? (long long)(0 - (unsigned long long)a) : sdiv(a, b); }
+WINAPI long long tt__allrem(long long a, long long b) { return b == -1 ? 0 : srem(a, b); }
+WINAPI unsigned long long tt__aulldiv(unsigned long long a, unsigned long long b) { return udiv(a, b); }
+WINAPI unsigned long long tt__aullrem(unsigned long long a, unsigned long long b) { return urem(a, b); }
+__attribute__((cdecl, used)) long long tt_dvrm_s(long long a, long long b, long long *rem) { long long q = tt__alldiv(a, b); *rem = tt__allrem(a, b); return q; }
+__attribute__((cdecl, used)) unsigned long long tt_dvrm_u(unsigned long long a, unsigned long long b, unsigned long long *rem) { unsigned long long q = udiv(a, b); *rem = a - q * b; return q; }
+void tt__alldvrm(void); void tt__aulldvrm(void); void tt__allshl(void); void tt__allshr(void); void tt__aullshr(void);
+/* the four operand dwords are copied below a remainder slot: cdecl (a, b, &rem) */
+#define DVRM(name, helper) \
+    __asm__(".text\n.globl " #name "\n" #name ":\n\t" \
+            "subl $8, %esp\n\tmovl %esp, %eax\n\tpushl %eax\n\t" \
+            "pushl 28(%esp)\n\tpushl 28(%esp)\n\tpushl 28(%esp)\n\tpushl 28(%esp)\n\t" \
+            "call " #helper "\n\taddl $20, %esp\n\tmovl (%esp), %ecx\n\tmovl 4(%esp), %ebx\n\taddl $8, %esp\n\tret $16\n");
+DVRM(tt__alldvrm, tt_dvrm_s)
+DVRM(tt__aulldvrm, tt_dvrm_u)
+__asm__(".text\n.globl tt__allshl\ntt__allshl:\n\t"
+        "cmpb $64, %cl\n\tjae 2f\n\tcmpb $32, %cl\n\tjae 1f\n\tshldl %cl, %eax, %edx\n\tshll %cl, %eax\n\tret\n"
+        "1:\n\tmovl %eax, %edx\n\txorl %eax, %eax\n\tandb $31, %cl\n\tshll %cl, %edx\n\tret\n"
+        "2:\n\txorl %eax, %eax\n\txorl %edx, %edx\n\tret\n");
+__asm__(".text\n.globl tt__allshr\ntt__allshr:\n\t"
+        "cmpb $64, %cl\n\tjae 2f\n\tcmpb $32, %cl\n\tjae 1f\n\tshrdl %cl, %edx, %eax\n\tsarl %cl, %edx\n\tret\n"
+        "1:\n\tmovl %edx, %eax\n\tsarl $31, %edx\n\tandb $31, %cl\n\tsarl %cl, %eax\n\tret\n"
+        "2:\n\tsarl $31, %edx\n\tmovl %edx, %eax\n\tret\n");
+__asm__(".text\n.globl tt__aullshr\ntt__aullshr:\n\t"
+        "cmpb $64, %cl\n\tjae 2f\n\tcmpb $32, %cl\n\tjae 1f\n\tshrdl %cl, %edx, %eax\n\tshrl %cl, %edx\n\tret\n"
+        "1:\n\tmovl %edx, %eax\n\txorl %edx, %edx\n\tandb $31, %cl\n\tshrl %cl, %eax\n\tret\n"
+        "2:\n\txorl %eax, %eax\n\txorl %edx, %edx\n\tret\n");
+}
+TT_EXPORTS("ntdll", int64_32,
+    { "_allmul", (void *)tt__allmul }, { "_alldiv", (void *)tt__alldiv }, { "_allrem", (void *)tt__allrem }, { "_aulldiv", (void *)tt__aulldiv },
+    { "_aullrem", (void *)tt__aullrem }, { "_alldvrm", (void *)tt__alldvrm }, { "_aulldvrm", (void *)tt__aulldvrm },
+    { "_allshl", (void *)tt__allshl }, { "_allshr", (void *)tt__allshr }, { "_aullshr", (void *)tt__aullshr })
 #endif

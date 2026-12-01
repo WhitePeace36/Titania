@@ -3751,7 +3751,68 @@ static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLE
     k->p[i].attrs = na;
     return 0;
 }
-TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege),
+/* RtlAcquirePrivilege / RtlReleasePrivilege: enable privileges for a stretch of code and put everything
+ * back afterwards. RTL_ACQUIRE_PRIVILEGE_PROCESS (2) adjusts the process token; otherwise the thread's
+ * impersonation token is adjusted in place, or, without one or with RTL_ACQUIRE_PRIVILEGE_REVERT (1), the
+ * thread impersonates a copy of the process token (SecurityDelegation) that has them enabled. A privilege
+ * the token does not hold fails the call with STATUS_PRIVILEGE_NOT_HELD and changes nothing. */
+struct acquire_state {
+    token *tok;           /* the token adjusted (a reference) */
+    token *old_imp;       /* the thread's token before (a reference, or NULL) */
+    tt_thread *thread;
+    bool impersonated;    /* tok is a new impersonation copy: release restores old_imp */
+    DWORD prev[1 + 3 * MAX_PRIVS];
+};
+static void acquire_state_free(acquire_state *a)
+{
+    if (a->tok) token_unref(a->tok);
+    if (a->old_imp) token_unref(a->old_imp);
+    free(a);
+}
+static WINAPI NTSTATUS_S tt_RtlAcquirePrivilege(const ULONG *privs, ULONG count, ULONG flags, void **out)
+{
+    if (flags & ~3u) return (NTSTATUS_S)0xC000000D;              /* STATUS_INVALID_PARAMETER */
+    if (!out || (count && !privs)) return (NTSTATUS_S)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    if (count > MAX_PRIVS) return (NTSTATUS_S)0xC0000061;          /* more than any token holds */
+    acquire_state *a = (acquire_state *)calloc(1, sizeof *a);
+    if (!a) return (NTSTATUS_S)0xC000009A;                         /* STATUS_NO_MEMORY */
+    a->thread = tt_current();
+    if (flags & 2) { a->tok = process_token(); token_ref(a->tok); }
+    else {
+        a->old_imp = thread_token(a->thread);
+        if (a->old_imp && !(flags & 1)) { a->tok = a->old_imp; token_ref(a->tok); }
+        else {
+            a->tok = token_copy(process_token(), imp_kind(3 /* SecurityDelegation */));
+            if (!a->tok) { acquire_state_free(a); return (NTSTATUS_S)0xC000009A; }
+            a->impersonated = true;
+        }
+    }
+    DWORD state[1 + 3 * MAX_PRIVS];
+    state[0] = count;
+    for (ULONG i = 0; i < count; i++) { state[1 + 3 * i] = privs[i]; state[2 + 3 * i] = 0; state[3 + 3 * i] = 2 /* SE_PRIVILEGE_ENABLED */; }
+    DWORD retlen = 0;
+    DWORD e = adjust_privileges(a->tok, false, state, sizeof a->prev, a->prev, &retlen);
+    if (e) {
+        if (!a->impersonated && e == ERROR_NOT_ALL_ASSIGNED_) adjust_privileges(a->tok, false, a->prev, 0, nullptr, nullptr);
+        acquire_state_free(a);
+        return e == ERROR_NOT_ALL_ASSIGNED_ ? (NTSTATUS_S)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */ : (NTSTATUS_S)0xC000000D;
+    }
+    if (a->impersonated) { token_ref(a->tok); set_thread_token(a->thread, a->tok); }
+    *out = a;
+    return 0;
+}
+static WINAPI void tt_RtlReleasePrivilege(void *state)
+{
+    acquire_state *a = (acquire_state *)state;
+    if (!a) return;
+    if (a->impersonated) {
+        if (a->old_imp) token_ref(a->old_imp);
+        set_thread_token(a->thread, a->old_imp);
+    }
+    else adjust_privileges(a->tok, false, a->prev, 0, nullptr, nullptr);
+    acquire_state_free(a);
+}
+TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege), TT_X(RtlAcquirePrivilege), TT_X(RtlReleasePrivilege),
     TT_X(NtAccessCheck), TT_X(NtAccessCheckByType), TT_X(NtPrivilegeCheck), TT_X(NtSetSecurityObject), TT_X(NtQuerySecurityObject),
     TT_X(RtlNewSecurityObject), TT_X(RtlNewSecurityObjectEx), TT_X(RtlDeleteSecurityObject),
     { "ZwSetSecurityObject", (void *)tt_NtSetSecurityObject }, { "ZwQuerySecurityObject", (void *)tt_NtQuerySecurityObject }, { "ZwAccessCheck", (void *)tt_NtAccessCheck },

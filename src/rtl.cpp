@@ -695,6 +695,78 @@ template <class C> static NTSTATUS ipv4_to_string_ex(const void *addr, USHORT po
 static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExA(const void *a, USHORT port, char *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
 static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExW(const void *a, USHORT port, WCHAR *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
 
+/* ================================================================== IPv6 text */
+
+/* Windows' format (RtlIpv6AddressToString, also what inet_ntop/WSAAddressToString print): lower-case hex
+ * groups without leading zeros, the first longest run of two or more zero groups as "::", and a dotted
+ * IPv4 tail for IPv4-compatible (::a.b.c.d, the 7th group not 0), IPv4-mapped (::ffff:a.b.c.d),
+ * IPv4-translated (::ffff:0:a.b.c.d) and ISATAP (...:0:5efe:a.b.c.d, also 200:5efe) addresses. */
+static int ipv6_format(const BYTE *a, char *out)
+{
+    WORD w[8];
+    for (int i = 0; i < 8; i++) w[i] = (WORD)(a[2 * i] << 8 | a[2 * i + 1]);
+    char *p = out;
+    auto v4 = [&](void) { p += sprintf(p, "%u.%u.%u.%u", a[12], a[13], a[14], a[15]); };
+    if (!w[0] && !w[1] && !w[2] && !w[3]) {
+        if (!w[4] && !w[5] && w[6]) { p += sprintf(p, "::"); v4(); return (int)(p - out); }
+        if (!w[4] && w[5] == 0xFFFF) { p += sprintf(p, "::ffff:"); v4(); return (int)(p - out); }
+        if (w[4] == 0xFFFF && !w[5]) { p += sprintf(p, "::ffff:0:"); v4(); return (int)(p - out); }
+    }
+    int end = (!w[4] || w[4] == 0x200) && w[5] == 0x5EFE ? 6 : 8;   /* ISATAP: the last 32 bits are an IPv4 address */
+    int gap = -1, gap_len = 1;
+    for (int i = 0; i < end;) {
+        if (w[i]) { i++; continue; }
+        int j = i;
+        while (j < end && !w[j]) j++;
+        if (j - i > gap_len) { gap = i; gap_len = j - i; }
+        i = j;
+    }
+    for (int i = 0; i < end;) {
+        if (i == gap) {
+            p += sprintf(p, "::");
+            i += gap_len;
+            if (i == end) break;
+            continue;
+        }
+        if (i && i != gap + gap_len) *p++ = ':';
+        p += sprintf(p, "%x", w[i]);
+        i++;
+    }
+    if (end == 6) {
+        if (gap + gap_len != 6) *p++ = ':';
+        v4();
+    }
+    *p = 0;
+    return (int)(p - out);
+}
+template <class C> static C *ipv6_to_string(const void *addr, C *buf)
+{
+    if (!addr || !buf) return nullptr;
+    char t[48];
+    int n = ipv6_format((const BYTE *)addr, t);
+    for (int i = 0; i <= n; i++) buf[i] = (C)t[i];
+    return buf + n;
+}
+/* "addr", "addr%scope", "[addr]:port", "[addr%scope]:port"; *len counts the terminator */
+template <class C> static NTSTATUS ipv6_to_string_ex(const void *addr, ULONG scope, USHORT port, C *buf, ULONG *len)
+{
+    if (!addr || !len) return ST_INVALID_PARAMETER;
+    char t[80], *p = t;
+    if (port) *p++ = '[';
+    p += ipv6_format((const BYTE *)addr, p);
+    if (scope) p += sprintf(p, "%%%u", (unsigned)scope);
+    if (port) p += sprintf(p, "]:%u", __builtin_bswap16(port));
+    ULONG need = (ULONG)(p - t) + 1;
+    if (!buf || *len < need) { *len = need; return ST_INVALID_PARAMETER; }
+    for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i];
+    *len = need;
+    return ST_SUCCESS;
+}
+static WINAPI char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf) { return ipv6_to_string(addr, buf); }
+static WINAPI WCHAR *tt_RtlIpv6AddressToStringW(const void *addr, WCHAR *buf) { return ipv6_to_string(addr, buf); }
+static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExA(const void *a, ULONG scope, USHORT port, char *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
+static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExW(const void *a, ULONG scope, USHORT port, WCHAR *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
+
 /* ================================================================== IsTextUnicode */
 
 enum : int {
@@ -866,6 +938,7 @@ TT_EXPORTS("ntdll", rtl,
     TT_X(RtlUniform), TT_X(RtlRandom), TT_X(RtlRandomEx),
     TT_X(RtlIpv4StringToAddressA), TT_X(RtlIpv4StringToAddressW), TT_X(RtlIpv4StringToAddressExA), TT_X(RtlIpv4StringToAddressExW),
     TT_X(RtlIpv4AddressToStringA), TT_X(RtlIpv4AddressToStringW), TT_X(RtlIpv4AddressToStringExA), TT_X(RtlIpv4AddressToStringExW),
+    TT_X(RtlIpv6AddressToStringA), TT_X(RtlIpv6AddressToStringW), TT_X(RtlIpv6AddressToStringExA), TT_X(RtlIpv6AddressToStringExW),
     TT_X(RtlIsTextUnicode))
 TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
 TT_EXPORTS("kernel32", rtl_k32,

@@ -257,6 +257,14 @@ static CDECL ULONG tt_DbgPrintEx(ULONG component, ULONG level, const char *fmt, 
     if (level <= 3 || tt_debug) tt_log("DbgPrintEx: %s", buf);       /* error..info levels, more with TITANIA_DEBUG */
     return 0;
 }
+/* DbgPrompt: the prompt goes to the kernel debugger, which reads the answer from its console; without a
+ * kernel debugger (always, here) nothing is read: 0 characters, the response buffer untouched */
+static WINAPI ULONG tt_DbgPrompt(const char *prompt, char *response, ULONG max)
+{
+    (void)response; (void)max;
+    if (prompt && tt_debug) tt_log("DbgPrompt: %s\n", prompt);
+    return 0;
+}
 static WINAPI void tt_DbgBreakPoint(void)
 {
     typedef void (WINAPI *re_t)(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -421,4 +429,4 @@ TT_EXPORTS("kernel32", kernel32_more,
 TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },
     TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),
-    TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrintEx), TT_X(DbgBreakPoint))
+    TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrintEx), TT_X(DbgBreakPoint), TT_X(DbgPrompt))

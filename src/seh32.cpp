@@ -279,11 +279,13 @@ static struct sigaction prev_actions[32];
 extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
 
 extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: the _ftol family */
+extern "C" char tt_int64_begin[], tt_int64_end[];   /* src/msvcrt_math32.cpp: ntdll's _alldiv family dividing by zero */
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first read */
 static bool in_host_code(uintptr_t pc)
 {
+    if (pc >= (uintptr_t)tt_int64_begin && pc < (uintptr_t)tt_int64_end) return false;
     /* the CRT's float-to-integer helpers run on the program's behalf: an unmasked x87/SSE exception there
      * goes to the program's handlers (bug: SIGFPE in them killed the process as a crash in host code) */
     if (pc >= (uintptr_t)tt_fpconv_begin && pc < (uintptr_t)tt_fpconv_end) return false;
