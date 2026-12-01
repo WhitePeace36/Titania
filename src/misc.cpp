@@ -234,6 +234,45 @@ static void ensure_dir(const char *winpath)
     free(u);
 }
 
+/* a folder redirected or set in ...\Explorer\User Shell Folders (HKCU, or HKLM for the common
+ * folders): the shell resolves through that key, as on Windows (registry.cpp seeds it). RegGetValue
+ * expands the REG_EXPAND_SZ value. */
+static bool shell_folder_value(bool common, const char *name, char *out, size_t n)
+{
+    typedef LONG (WINAPI *rgv_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
+    static rgv_t rgv;
+    if (!rgv) rgv = (rgv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (!rgv) return false;
+    WCHAR *wn = tt_u2w(name, -1), buf[MAX_PATH];
+    DWORD len = sizeof buf;
+    LONG r = rgv((HANDLE)(ULONG_PTR)(common ? 0x80000002 : 0x80000001),
+                 (LPCWSTR)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", wn,
+                 0x6 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf, &len);
+    free(wn);
+    if (r || !buf[0]) return false;
+    char *u = tt_w2u(buf, -1);
+    snprintf(out, n, "%s", u);
+    free(u);
+    return true;
+}
+/* CSIDL -> its User Shell Folders value name (common: in HKLM) */
+static const char *shell_folder_name(int csidl, bool *common)
+{
+    static const struct { int id; bool common; const char *name; } names[] = {
+        { 0x00, false, "Desktop" }, { 0x10, false, "Desktop" }, { 0x02, false, "Programs" }, { 0x05, false, "Personal" },
+        { 0x06, false, "Favorites" }, { 0x07, false, "Startup" }, { 0x08, false, "Recent" }, { 0x09, false, "SendTo" },
+        { 0x0B, false, "Start Menu" }, { 0x0D, false, "My Music" }, { 0x0E, false, "My Video" }, { 0x13, false, "NetHood" },
+        { 0x15, false, "Templates" }, { 0x1A, false, "AppData" }, { 0x1B, false, "PrintHood" }, { 0x1C, false, "Local AppData" },
+        { 0x20, false, "Cache" }, { 0x21, false, "Cookies" }, { 0x22, false, "History" }, { 0x27, false, "My Pictures" },
+        { 0x30, false, "Administrative Tools" }, { 0x3B, false, "CD Burning" },
+        { 0x16, true, "Common Start Menu" }, { 0x17, true, "Common Programs" }, { 0x18, true, "Common Startup" },
+        { 0x19, true, "Common Desktop" }, { 0x23, true, "Common AppData" }, { 0x2D, true, "Common Templates" },
+        { 0x2E, true, "Common Documents" }, { 0x2F, true, "Common Administrative Tools" }, { 0x35, true, "CommonMusic" },
+        { 0x36, true, "CommonPictures" }, { 0x37, true, "CommonVideo" },
+    };
+    for (const auto &e : names) if (e.id == csidl) { *common = e.common; return e.name; }
+    return nullptr;
+}
 /* CSIDL -> default Windows location; base: an environment variable (or a literal path) plus a suffix */
 static bool folder_path(int csidl, char *out, size_t n)
 {
@@ -280,29 +319,42 @@ static bool folder_path(int csidl, char *out, size_t n)
         { 0x36, "C:\\users\\Public", "\\Pictures" },                               /* CSIDL_COMMON_PICTURES */
         { 0x37, "C:\\users\\Public", "\\Videos" },                                 /* CSIDL_COMMON_VIDEO */
         { 0x38, "C:\\windows", "\\Resources" },                                     /* CSIDL_RESOURCES */
-        { 0x3B, "LOCALAPPDATA", "\\Microsoft\\CD Burning" },                         /* CSIDL_CDBURN_AREA */
+        { 0x3B, "LOCALAPPDATA", "\\Microsoft\\Windows\\Burn\\Burn" },                  /* CSIDL_CDBURN_AREA */
     };
     for (const auto &e : map) {
         if (e.id != (csidl & 0xFF)) continue;
-        char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
-        if (!v) return false;
-        snprintf(out, n, "%s%s", v, e.sub);
-        free(v);
+        bool common = false;
+        const char *name = shell_folder_name(e.id, &common);
+        if (!name || !shell_folder_value(common, name, out, n)) {
+            char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
+            if (!v) return false;
+            snprintf(out, n, "%s%s", v, e.sub);
+            free(v);
+        }
         if (e.id == 0x00 || e.id == 0x05 || e.id == 0x10) ensure_dir(out);   /* Desktop and Documents always exist */
         return true;
     }
     return false;
 }
+/* the path is NUL-terminated even on failure; a CSIDL without a file system path (virtual folders,
+ * unknown numbers) and flags other than SHGFP_TYPE_CURRENT/DEFAULT are E_INVALIDARG */
 static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, LPWSTR path)
 {
-    (void)h; (void)tok; (void)f; char p[MAX_PATH];
-    if (!folder_path(csidl, p, sizeof p)) return E_FAIL;
+    (void)h; (void)tok; char p[MAX_PATH];
+    if (path) *path = 0;
+    if (f > 1 || !folder_path(csidl, p, sizeof p)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt_utf8_to_utf16(p, -1, path, MAX_PATH);
     return S_OK;
 }
 static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, LPSTR path)
-{ (void)h; (void)tok; (void)f; if (!folder_path(csidl, path, MAX_PATH)) return E_FAIL; if (csidl & 0x8000) ensure_dir(path); return S_OK; }
+{
+    (void)h; (void)tok;
+    if (path) *path = 0;
+    if (f > 1 || !folder_path(csidl, path, MAX_PATH)) { if (path) *path = 0; return E_INVALIDARG; }
+    if (csidl & 0x8000) ensure_dir(path);
+    return S_OK;
+}
 static WINAPI BOOL tt_SHGetSpecialFolderPathW(HWND h, LPWSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathW(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
 static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathA(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
 static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
@@ -313,18 +365,22 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     case 0x3EB685DB: folder_path(0x1A, p, sizeof p); break;                             /* RoamingAppData */
     case 0xF1B32785: folder_path(0x1C, p, sizeof p); break;                             /* LocalAppData */
     case 0xA520A1A4: snprintf(p, sizeof p, "%s\\AppData\\LocalLow", up); ensure_dir(p); break;
-    case 0xFDD39AD0: snprintf(p, sizeof p, "%s\\Documents", up); ensure_dir(p); break;
-    case 0x4C5C32FF: snprintf(p, sizeof p, "%s\\Saved Games", up); ensure_dir(p); break;
-    case 0x62AB5D82: snprintf(p, sizeof p, "C:\\ProgramData"); break;
+    case 0xFDD39AD0: folder_path(0x05, p, sizeof p); ensure_dir(p); break;                /* Documents */
+    case 0x4C5C32FF:                                                                     /* SavedGames */
+        if (!shell_folder_value(false, "{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}", p, sizeof p)) snprintf(p, sizeof p, "%s\\Saved Games", up);
+        ensure_dir(p); break;
+    case 0x62AB5D82: folder_path(0x23, p, sizeof p); break;                             /* ProgramData */
     case 0x5E6C858F: snprintf(p, sizeof p, "%s", up); break;
-    case 0xB4BFCC3A: snprintf(p, sizeof p, "%s\\Desktop", up); ensure_dir(p); break;
-    case 0x374DE290: snprintf(p, sizeof p, "%s\\Downloads", up); ensure_dir(p); break;
+    case 0xB4BFCC3A: folder_path(0x10, p, sizeof p); ensure_dir(p); break;              /* Desktop */
+    case 0x374DE290:                                                                     /* Downloads */
+        if (!shell_folder_value(false, "{374DE290-123F-4565-9164-39C4925E467B}", p, sizeof p)) snprintf(p, sizeof p, "%s\\Downloads", up);
+        ensure_dir(p); break;
     case 0x905E63B6: snprintf(p, sizeof p, "C:\\Program Files"); break;
     case 0xF38BF404: snprintf(p, sizeof p, "C:\\windows"); break;
     case 0x1AC14E77: snprintf(p, sizeof p, "C:\\windows\\system32"); break;
-    case 0x33E28130: snprintf(p, sizeof p, "%s\\Pictures", up); ensure_dir(p); break;
-    case 0x4BD8D571: snprintf(p, sizeof p, "%s\\Music", up); ensure_dir(p); break;
-    case 0x18989B1D: snprintf(p, sizeof p, "%s\\Videos", up); ensure_dir(p); break;
+    case 0x33E28130: folder_path(0x27, p, sizeof p); ensure_dir(p); break;              /* Pictures */
+    case 0x4BD8D571: folder_path(0x0D, p, sizeof p); ensure_dir(p); break;              /* Music */
+    case 0x18989B1D: folder_path(0x0E, p, sizeof p); ensure_dir(p); break;              /* Videos */
     default: {
         /* the rest through the CSIDL table: { d1, d2, d3, CSIDL or -1 with a fixed path } */
         static const struct { DWORD d1; WORD d2, d3; int csidl; const char *path; } kf[] = {
@@ -361,7 +417,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
             { 0xD9DC8A3B, 0xB784, 0x432E, 0x22, NULL },   /* History */
             { 0x724EF170, 0xA42D, 0x4FEF, 0x30, NULL },   /* AdminTools */
             { 0xD0384E7D, 0xBAC3, 0x4797, 0x2F, NULL },   /* CommonAdminTools */
-            { 0xB94237E7, 0x57AC, 0x4347, 0x15, NULL },   /* CommonTemplates (approximation: user templates) */
+            { 0xB94237E7, 0x57AC, 0x4347, 0x2D, NULL },   /* CommonTemplates */
         };
         bool found = false;
         for (const auto &k : kf) {

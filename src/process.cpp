@@ -567,6 +567,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     snprintf(buf, sizeof buf, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
     tt_env_set("ProgramFiles", "C:\\Program Files"); tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
     tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
+    tt_env_set("PUBLIC", "C:\\users\\Public");
     tt_env_set("USERNAME", u); tt_env_set("COMPUTERNAME", "TITANIA");
     snprintf(buf, sizeof buf, "C:\\users\\%s", u); tt_env_set("USERPROFILE", buf);
     snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Roaming", u); tt_env_set("APPDATA", buf);

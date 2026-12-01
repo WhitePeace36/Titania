@@ -30,6 +30,8 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <pwd.h>
+#include <strings.h>
 #include <errno.h>
 #include <time.h>
 #include <sys/syscall.h>
@@ -813,6 +815,108 @@ void set_dword(Key *k, const char16_t *name, uint32_t d)
     k->values[lower(name)] = std::move(v);
 }
 bool has(Key *k, const char16_t *name) { return k->values.count(lower(name)) != 0; }
+/* a string value as UTF-8; false when missing or not REG_SZ/REG_EXPAND_SZ */
+bool get_sz(Key *k, const char16_t *name, std::string *out, DWORD *type = nullptr)
+{
+    auto it = k->values.find(lower(name));
+    if (it == k->values.end() || (it->second.type != REG_SZ && it->second.type != REG_EXPAND_SZ)) return false;
+    const std::vector<uint8_t> &d = it->second.data;
+    size_t n = d.size() / 2;
+    const char16_t *s = (const char16_t *)d.data();
+    while (n && !s[n - 1]) n--;
+    char *u = tt_w2u((const WCHAR *)s, (int)n);
+    *out = u ? u : "";
+    free(u);
+    if (type) *type = it->second.type;
+    return true;
+}
+
+/* ...\Explorer\User Shell Folders (REG_EXPAND_SZ, what the shell resolves; a user may redirect a
+ * folder there) and ...\Explorer\Shell Folders (REG_SZ, the resolved paths: a cache the shell keeps
+ * up to date for old programs and installers that read it directly), as a fresh Windows 10 profile
+ * has them. shell32's SHGetFolderPath/SHGetKnownFolderPath resolve through User Shell Folders
+ * (misc.cpp), so the two always agree. */
+const char *const user_shell_folders[][2] = {
+    { "AppData", "%USERPROFILE%\\AppData\\Roaming" },
+    { "Cache", "%USERPROFILE%\\AppData\\Local\\Microsoft\\Windows\\INetCache" },
+    { "Cookies", "%USERPROFILE%\\AppData\\Local\\Microsoft\\Windows\\INetCookies" },
+    { "Desktop", "%USERPROFILE%\\Desktop" },
+    { "Favorites", "%USERPROFILE%\\Favorites" },
+    { "History", "%USERPROFILE%\\AppData\\Local\\Microsoft\\Windows\\History" },
+    { "Local AppData", "%USERPROFILE%\\AppData\\Local" },
+    { "My Music", "%USERPROFILE%\\Music" },
+    { "My Pictures", "%USERPROFILE%\\Pictures" },
+    { "My Video", "%USERPROFILE%\\Videos" },
+    { "NetHood", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Network Shortcuts" },
+    { "Personal", "%USERPROFILE%\\Documents" },
+    { "PrintHood", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Printer Shortcuts" },
+    { "Programs", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs" },
+    { "Recent", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Recent" },
+    { "SendTo", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\SendTo" },
+    { "Start Menu", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu" },
+    { "Startup", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" },
+    { "Templates", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Templates" },
+    { "Administrative Tools", "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },
+    { "CD Burning", "%USERPROFILE%\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn" },
+    { "{374DE290-123F-4565-9164-39C4925E467B}", "%USERPROFILE%\\Downloads" },
+    { "{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}", "%USERPROFILE%\\Saved Games" },
+    { "{56784854-C6CB-462B-8169-88E350ACB882}", "%USERPROFILE%\\Contacts" },
+    { "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}", "%USERPROFILE%\\Links" },
+    { "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}", "%USERPROFILE%\\Searches" },
+};
+const char *const common_shell_folders[][2] = {
+    { "Common AppData", "%ProgramData%" },
+    { "Common Desktop", "%PUBLIC%\\Desktop" },
+    { "Common Documents", "%PUBLIC%\\Documents" },
+    { "Common Programs", "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs" },
+    { "Common Start Menu", "%ProgramData%\\Microsoft\\Windows\\Start Menu" },
+    { "Common Startup", "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" },
+    { "Common Templates", "%ProgramData%\\Microsoft\\Windows\\Templates" },
+    { "Common Administrative Tools", "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },
+    { "CommonMusic", "%PUBLIC%\\Music" },
+    { "CommonPictures", "%PUBLIC%\\Pictures" },
+    { "CommonVideo", "%PUBLIC%\\Videos" },
+    { "OEM Links", "%ProgramData%\\OEM Links" },
+};
+/* %VAR% in a folder path: the profile variables from the user name (the registry may load before the
+ * environment is set up; process.cpp sets the same values), the rest from the environment */
+std::string expand_folder(const std::string &s, const std::string &profile)
+{
+    std::string r;
+    for (size_t i = 0; i < s.size();) {
+        size_t e = s[i] == '%' ? s.find('%', i + 1) : std::string::npos;
+        if (e == std::string::npos) { r += s[i++]; continue; }
+        std::string var = s.substr(i + 1, e - i - 1), val;
+        auto is = [&](const char *n) { return !strcasecmp(var.c_str(), n); };
+        if (is("USERPROFILE")) val = profile;
+        else if (is("APPDATA")) val = profile + "\\AppData\\Roaming";
+        else if (is("LOCALAPPDATA")) val = profile + "\\AppData\\Local";
+        else if (is("PUBLIC")) val = "C:\\users\\Public";
+        else if (is("ProgramData") || is("ALLUSERSPROFILE")) val = "C:\\ProgramData";
+        else if (is("SystemRoot") || is("windir")) val = "C:\\windows";
+        else if (is("SystemDrive")) val = "C:";
+        else if (char *v = tt_env_get(var.c_str())) { val = v; free(v); }
+        else { r += s.substr(i, e - i + 1); i = e + 1; continue; }   /* unknown: kept, as ExpandEnvironmentStrings does */
+        r += val;
+        i = e + 1;
+    }
+    return r;
+}
+void seed_shell_folders(Key *root, const char *const (*defs)[2], size_t n, bool user_folders, const std::string &profile)
+{
+    Key *usf = walk(root, u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", true);
+    Key *sf = walk(root, u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", true);
+    for (size_t i = 0; i < n; i++) {
+        u16 name = utf16(defs[i][0]);
+        std::string unexpanded;
+        if (!get_sz(usf, name.c_str(), &unexpanded)) { unexpanded = defs[i][1]; set_sz(usf, name.c_str(), unexpanded, REG_EXPAND_SZ); }
+        /* the cache follows User Shell Folders (a redirected folder, a renamed user), written only when it changed */
+        std::string want = expand_folder(unexpanded, profile), have;
+        if (!get_sz(sf, name.c_str(), &have) || have != want) set_sz(sf, name.c_str(), want);
+    }
+    if (user_folders && !has(sf, u"!Do not use this registry key"))
+        set_sz(sf, u"!Do not use this registry key", "Use the SHGetFolderPath or SHGetKnownFolderPath function instead");
+}
 
 /* volatile hardware information (HKLM\HARDWARE): built from the host by every process, never stored */
 void seed_volatile(Key *m)
@@ -966,6 +1070,12 @@ void seed_defaults()
     walk(reg.current_user, u"Software", true);
     Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
     if (!has(intl, u"LocaleName")) { set_sz(intl, u"LocaleName", "en-US"); set_sz(intl, u"sDecimal", "."); }
+    /* the profile directory process.cpp gives USERPROFILE */
+    const char *user = getenv("USER");
+    if (!user) { struct passwd *pw = getpwuid(getuid()); user = pw ? pw->pw_name : "user"; }
+    std::string profile = std::string("C:\\users\\") + user;
+    seed_shell_folders(reg.current_user, user_shell_folders, sizeof user_shell_folders / sizeof *user_shell_folders, true, profile);
+    seed_shell_folders(m, common_shell_folders, sizeof common_shell_folders / sizeof *common_shell_folders, false, profile);
 }
 
 void ensure_loaded()
