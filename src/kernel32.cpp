@@ -542,7 +542,7 @@ static inline __attribute__((always_inline)) bool peek_inline(const size_t *a, s
 {
     size_t v;
     __asm__ goto("1: mov (%1), %0\n"
-                 ".pushsection tt_peek_table,\"a\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
                  : "=r"(v) : "r"(a) : : fault);
     *out = v;
     return true;
