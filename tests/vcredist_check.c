@@ -26,10 +26,10 @@ static int runtime_key(const wchar_t *arch, REGSAM view)
 }
 
 /* an Uninstall entry whose DisplayName starts with name; its UninstallString into us */
-static int uninstall_entry(const wchar_t *name, wchar_t *us, DWORD usz)
+static int uninstall_entry_in(const wchar_t *name, wchar_t *us, DWORD usz, REGSAM view)
 {
     HKEY root;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ, &root)) return 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ | view, &root)) return 0;
     int found = 0;
     wchar_t sub[256];
     for (DWORD i = 0; !found; i++) {
@@ -43,6 +43,12 @@ static int uninstall_entry(const wchar_t *name, wchar_t *us, DWORD usz)
     }
     RegCloseKey(root);
     return found;
+}
+/* Add/Remove Programs lists both registry views: the Burn bundles (a 32-bit engine) and the x86
+ * packages register in WOW6432Node */
+static int uninstall_entry(const wchar_t *name, wchar_t *us, DWORD usz)
+{
+    return uninstall_entry_in(name, us, usz, KEY_WOW64_64KEY) || uninstall_entry_in(name, us, usz, KEY_WOW64_32KEY);
 }
 
 static int has_file(const wchar_t *dir, const wchar_t *name)
@@ -60,7 +66,8 @@ int main(void)
     if (is64) {
         /* detection keys, as installers query them (both registry views) */
         CHECK(runtime_key(L"x64", 0) && runtime_key(L"X64", KEY_WOW64_64KEY));
-        CHECK(runtime_key(L"x86", 0) && runtime_key(L"x86", KEY_WOW64_32KEY));
+        /* the x86 package's components are 32-bit: its key is in WOW6432Node only, as on Windows */
+        CHECK(runtime_key(L"x86", KEY_WOW64_32KEY) && !runtime_key(L"x86", KEY_WOW64_64KEY));
         CHECK(!runtime_key(L"arm64", 0));
         wchar_t us[512];
         CHECK(uninstall_entry(L"Microsoft Visual C++ 2015-2022 Redistributable (x64)", us, 512) && wcsstr(us, L"/uninstall"));
