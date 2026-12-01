@@ -233,6 +233,14 @@ tt__setjmp:
     .globl tt_longjmp
     .type tt_longjmp, @function
 tt_longjmp:
+    pushq %rcx
+    pushq %rdx
+    subq $8, %rsp                      /* 16-byte aligned for the SysV call */
+    movq 0x10(%rcx), %rdi
+    call tt_seh_frames_left            /* src/seh.cpp: a running top-level filter call is left */
+    addq $8, %rsp
+    popq %rdx
+    popq %rcx
     movl %edx, %eax
     testl %eax, %eax
     jnz 1f

@@ -409,8 +409,10 @@ static WINAPI void tt__seh_longjmp_unwind4(const jump_buffer32 *buf)
     /* UnwindData[0]: the module's security cookie, which the EH4 scope table pointer is XORed with */
     if (buf && buf->Registration && buf->UnwindData[0]) tt__local_unwind4((ULONG_PTR *)buf->UnwindData[0], (seh_frame *)buf->Registration, (int)buf->TryLevel);
 }
+extern "C" void tt_seh_frames_left(uintptr_t sp);   /* src/seh32.cpp */
 extern "C" void tt_longjmp_unwind(const jump_buffer32 *buf)
 {
+    tt_seh_frames_left(buf->Esp);
     DWORD cur;
     __asm__ volatile("movl %%fs:0, %0" : "=r"(cur));
     if (buf->Cookie != JMP_COOKIE) return;

@@ -315,8 +315,10 @@ static __thread int ddepth;
  * dispatcher stack, so an exception from the catch block (a rethrow) unwinds into the target
  * frame as on Windows, where a machine frame links the callback to it. */
 #define STATUS_UNWIND_CONSOLIDATE_ 0x80000029u
+extern "C" void tt_seh_frames_left(uintptr_t sp);
 extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
+    tt_seh_frames_left((uintptr_t)ctx->Rsp);   /* before a consolidated unwind's catch block runs */
     if (rec && rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE_ && rec->NumberParameters >= 1) {
         typedef void *(WINAPI *consolidate_t)(EXCEPTION_RECORD *);
         consolidate_t cb = (consolidate_t)rec->ExceptionInformation[0];
@@ -377,15 +379,31 @@ static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { return __atomic_
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
+/* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
+ * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
+ * call deeper on the stack, which includes most real crashes) */
+static bool on_this_stack(uintptr_t a)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    return !lo || !hi || (a >= lo && a < hi);
+}
+extern "C" void tt_seh_frames_left(uintptr_t sp)
+{
+    uintptr_t f = top_filter_frame;
+    if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
+}
 static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
     veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
     if (!f) return 0;
     uintptr_t here = (uintptr_t)__builtin_frame_address(0), prev = top_filter_frame;
-    if (prev && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
+    /* a guard outside this stack belongs to another fiber of the thread: not a call from inside the filter
+     * (bug: compared across fiber stacks, the filter was skipped on a fiber whose stack lies lower) */
+    bool other_stack = prev && !on_this_stack(prev);
+    if (prev && !other_stack && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
     top_filter_frame = here;             /* (a frame at or above an older one: that call was left by an unwind) */
     LONG r = f(ep);
-    top_filter_frame = 0;
+    top_filter_frame = other_stack ? prev : 0;
     return r;
 }
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)

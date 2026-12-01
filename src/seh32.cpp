@@ -92,15 +92,31 @@ static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { return __atomic_
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
+/* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
+ * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
+ * call deeper on the stack, which includes most real crashes) */
+static bool on_this_stack(uintptr_t a)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    return !lo || !hi || (a >= lo && a < hi);
+}
+extern "C" void tt_seh_frames_left(uintptr_t sp)
+{
+    uintptr_t f = top_filter_frame;
+    if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
+}
 static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
     veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
     if (!f) return 0;
     uintptr_t here = (uintptr_t)__builtin_frame_address(0), prev = top_filter_frame;
-    if (prev && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
+    /* a guard outside this stack belongs to another fiber of the thread: not a call from inside the filter
+     * (bug: compared across fiber stacks, the filter was skipped on a fiber whose stack lies lower) */
+    bool other_stack = prev && !on_this_stack(prev);
+    if (prev && !other_stack && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
     top_filter_frame = here;             /* (a frame at or above an older one: that call was left by an unwind) */
     LONG r = f(ep);
-    top_filter_frame = 0;
+    top_filter_frame = other_stack ? prev : 0;
     return r;
 }
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
@@ -111,8 +127,10 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 
 /* ------------------------------------------------------------------ contexts */
 
+extern "C" void tt_seh_frames_left(uintptr_t sp);
 static void __attribute__((noreturn)) restore_context(CONTEXT *c)
 {
+    tt_seh_frames_left(c->Esp);
     if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS) {
         alignas(16) uint8_t fx[512];
         memcpy(fx, c->ExtendedRegisters, 512);
@@ -242,6 +260,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     EXCEPTION_RECORD local = {};
     if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
+    if (end) tt_seh_frames_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     while (f && f != REG_END && f != end) {
         if (!frame_ok(f)) {

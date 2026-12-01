@@ -6,6 +6,7 @@
 #include <string.h>
 #include <io.h>
 #include <malloc.h>
+#include <setjmp.h>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -1984,6 +1985,30 @@ static int uef_crash_child(void)
     *(volatile int *)(ULONG_PTR)8 = 1;
     return 79;
 }
+/* bug: a filter left by longjmp kept the guard frame set, so every later call deeper on the stack (most real
+ * crashes) skipped the filter; the guard was also compared across fiber stacks */
+static jmp_buf uef_crt_jb;
+static LONG WINAPI uef_crt_escape(EXCEPTION_POINTERS *ep) { (void)ep; uef_calls++; longjmp(uef_crt_jb, 1); return 0; }
+static __attribute__((noinline)) LONG uef_deeper(EXCEPTION_POINTERS *ep, int n)
+{
+    volatile char pad[4096];
+    pad[0] = (char)n;
+    LONG r = n ? uef_deeper(ep, n - 1) : UnhandledExceptionFilter(ep);
+    return r + pad[0] - (char)n;
+}
+static void *uef_main_fiber, *uef_other_fiber;
+static LONG uef_fiber_r;
+static LONG WINAPI uef_fiber_filter(EXCEPTION_POINTERS *ep)
+{
+    (void)ep;
+    if (++uef_calls == 1) SwitchToFiber(uef_other_fiber);   /* the other fiber calls UnhandledExceptionFilter */
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void WINAPI uef_fiber_proc(void *ep)
+{
+    uef_fiber_r = uef_deeper((EXCEPTION_POINTERS *)ep, 2);
+    SwitchToFiber(uef_main_fiber);
+}
 static DWORD run_self(const char *arg, DWORD *pid_out, HANDLE *ph);
 static void test_unhandled_filter(void)
 {
@@ -2010,6 +2035,31 @@ static void test_unhandled_filter(void)
     SetUnhandledExceptionFilter(uef_filter);
     uef_ret = EXCEPTION_CONTINUE_EXECUTION;
     CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 2);
+    /* left by the CRT's longjmp, then called deeper on the stack: the filter runs */
+    SetUnhandledExceptionFilter(uef_crt_escape);
+    uef_calls = 0;
+    if (!setjmp(uef_crt_jb)) UnhandledExceptionFilter(&ep);
+    CHECK(uef_calls == 1);
+    SetUnhandledExceptionFilter(uef_filter);
+    CHECK(uef_deeper(&ep, 4) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 2);
+    /* the filter switches fibers and the other fiber calls UnhandledExceptionFilter: not a recursion */
+    BOOL converted = FALSE;
+    uef_main_fiber = ConvertThreadToFiber(NULL);
+    if (uef_main_fiber) converted = TRUE; else uef_main_fiber = GetCurrentFiber();
+    uef_other_fiber = CreateFiber(256 * 1024, uef_fiber_proc, &ep);
+    CHECK(uef_other_fiber != NULL);
+    if (uef_other_fiber) {
+        SetUnhandledExceptionFilter(uef_fiber_filter);
+        uef_calls = 0; uef_fiber_r = 0;
+        CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION);
+        CHECK(uef_calls == 2 && uef_fiber_r == EXCEPTION_CONTINUE_EXECUTION);
+        DeleteFiber(uef_other_fiber);
+    }
+    if (converted) ConvertFiberToThread();
+    /* the guard still stops a filter calling itself after all this */
+    SetUnhandledExceptionFilter(uef_reentrant);
+    uef_calls = 0;
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 1);
     SetUnhandledExceptionFilter(old);
     CHECK(run_self("uef-crash", NULL, NULL) == 77);
 }
