@@ -1245,6 +1245,8 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     /* bitmaps: rows DWORD-aligned, top row first */
     bool mono = kind == 1;
     int levels = kind == 4 ? 4 : kind == 5 ? 16 : kind == 6 ? 64 : 1;   /* GGO_GRAY2/4/8 */
+    /* the same 4096 x 4096 limit as render(): a 65535 ppem glyph rendered up to 1 GB under the GDI lock */
+    if ((double)(x1 - x0 + 2) * (double)(y1 - y0 + 2) > 4096.0 * 4096.0) return 0xFFFFFFFF;
     if (FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return 0xFFFFFFFF;
     FT_Bitmap &b = s->bitmap;
     int bw = std::max<int>(1, (int)b.width), bh = std::max<int>(1, (int)b.rows);
@@ -2142,8 +2144,11 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
     std::u16string w = acp_to_w(s, n);
     if (!r) return tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, nullptr, flags);
     GCP_RESULTSW_ rw; memcpy(&rw, r, sizeof rw);
+    /* at most one glyph per character: a garbage nGlyphs zero-filled gigabytes (or, 0xFFFFFFFF,
+     * wrapped to an empty buffer the W call wrote through) */
+    rw.nGlyphs = std::min<UINT>(r->nGlyphs, (UINT)w.size());
     std::vector<WCHAR> outw;
-    if (r->lpOutString) { outw.resize(r->nGlyphs + 1); rw.lpOutString = outw.data(); }
+    if (r->lpOutString) { outw.resize((size_t)rw.nGlyphs + 1); rw.lpOutString = outw.data(); }
     DWORD ret = tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, &rw, flags);
     if (r->lpOutString && ret) {
         std::string a = w_to_acp((const char16_t *)outw.data(), (int)std::min<UINT>(rw.nGlyphs, (UINT)w.size()));
