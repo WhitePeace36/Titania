@@ -10,6 +10,7 @@
 #include <setupapi.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -342,7 +343,7 @@ static void test_install(const char *dir)
         "[Unreg]\nHKCU,Software\\TitaniaSetupapiTest,todelete\n"
         "[Regsvr]\nRegisterDlls=Dlls\n[Dlls]\n-1,%s,setupapi_reg.dll,1\n-1,%s,nosuch.dll,1\n"
         "[Reinstall]\nCopyFiles=Files3\n[Files3]\nkeep.txt,,,%u\n",
-        SP_COPY_NOOVERWRITE, dir, dir, SP_COPY_REPLACEONLY);
+        COPYFLG_NO_OVERWRITE, dir, dir, COPYFLG_REPLACEONLY);
     {
         HKEY k;
         RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
@@ -364,7 +365,7 @@ static void test_install(const char *dir)
     CHECK(read_text(T "\\dst\\deep\\er\\two.txt", b, sizeof b) && !strcmp(b, "two"));   /* subdirectory of the disk, made directories */
     CHECK(read_text(T "\\dst\\three.txt", b, sizeof b) && !strcmp(b, "three"));       /* from pack.cab */
     CHECK(!exists(T "\\dst\\other.txt"));
-    CHECK(read_text(T "\\dst\\keep.txt", b, sizeof b) && !strcmp(b, "old"));          /* SP_COPY_NOOVERWRITE */
+    CHECK(read_text(T "\\dst\\keep.txt", b, sizeof b) && !strcmp(b, "old"));          /* COPYFLG_NO_OVERWRITE */
     CHECK(!exists(T "\\dst\\gone.txt"));
     CHECK(read_text(T "\\dst\\new.txt", b, sizeof b) && !strcmp(b, "renamed") && !exists(T "\\dst\\old.txt"));
     CHECK(notes[SPFILENOTIFY_STARTQUEUE] == 1 && notes[SPFILENOTIFY_ENDQUEUE] == 1 && notes[SPFILENOTIFY_STARTSUBQUEUE] == 3);
@@ -385,7 +386,7 @@ static void test_install(const char *dir)
         CHECK(RegQueryValueExA(k, "todelete", NULL, &t, NULL, NULL) == ERROR_FILE_NOT_FOUND);   /* DelReg before AddReg */
         RegCloseKey(k);
     }
-    /* SP_COPY_REPLACEONLY: only files that are there */
+    /* COPYFLG_REPLACEONLY: only files that are there */
     DeleteFileA(T "\\dst\\keep.txt");
     CHECK(SetupInstallFromInfSectionA(NULL, h, "Reinstall", SPINST_FILES, NULL, T "\\src", 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL));
     CHECK(!exists(T "\\dst\\keep.txt"));
@@ -544,6 +545,14 @@ static void test_os_components(void)
     CHECK(unreg(&g));
     CHECK(!query(&g, &c2, &e2));
     CHECK(!unreg(&g));
+    /* Bug: an unterminated FriendlyName (all 64 characters used) was read past its end; at most 63 are kept
+     * and the query terminates them */
+    c.SizeOfStruct = sizeof c;
+    for (int i = 0; i < 64; i++) c.FriendlyName[i] = L'A';
+    memset(&c2, 0x55, sizeof c2); c2.SizeOfStruct = sizeof c2;
+    CHECK(reg(&c, &e));
+    CHECK(query(&g, &c2, &e2) && c2.FriendlyName[63] == 0 && lstrlenW(c2.FriendlyName) == 63 && c2.VersionMajor == 4);
+    CHECK(unreg(&g));
 }
 
 static void test_set_device_property(void)
@@ -646,6 +655,184 @@ static void test_helpers(const char *dir)
     RegCloseKey(k);
 }
 
+/* ------------------------------------------------------------------ COPYFLG_*, DelReg roots, the drive_c rule, hostile INFs */
+
+/* Bug: the CopyFiles flags field (COPYFLG_*) was ORed into SP_COPY_*: COPYFLG_WARN_IF_SKIP (1) became
+ * SP_COPY_DELETESOURCE (the source file was deleted), COPYFLG_NOSKIP (2) became SP_COPY_REPLACEONLY (nothing
+ * installed on a fresh target), COPYFLG_NOVERSIONCHECK (4) a version check. */
+static void test_copyflags(void)
+{
+    char inf[2048], b[64];
+    HINF h;
+    UINT line;
+    static const char *const names[] = { "plain", "warn", "noskip", "nover", "odd", "inuse", "noover", "older", "repl" };
+    CreateDirectoryA(T "\\cf", NULL);
+    CreateDirectoryA(T "\\cf\\src", NULL);
+    CreateDirectoryA(T "\\cf\\dst", NULL);
+    for (int i = 0; i < 9; i++) {
+        char p[MAX_PATH];
+        snprintf(p, sizeof p, T "\\cf\\src\\%s.txt", names[i]); write_text(p, "new");
+        snprintf(p, sizeof p, T "\\cf\\dst\\%s.txt", names[i]); DeleteFileA(p);
+    }
+    write_text(T "\\cf\\dst\\noover.txt", "old");
+    snprintf(inf, sizeof inf, "[Version]\nSignature=\"$Windows NT$\"\n[DestinationDirs]\nDefaultDestDir=-1," T "\\cf\\dst\n"
+        "[Install]\nCopyFiles=F\n[F]\nplain.txt\nwarn.txt,,,1\nnoskip.txt,,,2\nnover.txt,,,4\nodd.txt,,,0x21\ninuse.txt,,,8\n"
+        "noover.txt,,,0x10\nolder.txt,,,0x40\nrepl.txt,,,0x400\n");
+    h = open_text("copyflags.inf", inf, INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) return;
+    /* the caller's SP_COPY_DELETESOURCE does not reach INF copies either (Titania rule: an INF copy never deletes its source) */
+    CHECK(SetupInstallFromInfSectionA(NULL, h, "Install", SPINST_FILES, NULL, T "\\cf\\src", SP_COPY_DELETESOURCE, SetupDefaultQueueCallbackA, NULL, NULL, NULL));
+    for (int i = 0; i < 9; i++) {
+        char p[MAX_PATH];
+        snprintf(p, sizeof p, T "\\cf\\src\\%s.txt", names[i]);
+        if (!exists(p)) { printf("FAIL: source %s deleted\n", names[i]); fails++; }
+        snprintf(p, sizeof p, T "\\cf\\dst\\%s.txt", names[i]);
+        int want = strcmp(names[i], "repl") != 0;   /* COPYFLG_REPLACEONLY: only a target that is there */
+        if (exists(p) != want) { printf("FAIL: target %s.txt there=%d, expected %d\n", names[i], exists(p), want); fails++; }
+    }
+    CHECK(read_text(T "\\cf\\dst\\noover.txt", b, sizeof b) && !strcmp(b, "old"));   /* COPYFLG_NO_OVERWRITE */
+    write_text(T "\\cf\\dst\\repl.txt", "old");
+    CHECK(SetupInstallFromInfSectionA(NULL, h, "Install", SPINST_FILES, NULL, T "\\cf\\src", 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL));
+    CHECK(read_text(T "\\cf\\dst\\repl.txt", b, sizeof b) && !strcmp(b, "new"));     /* there now: replaced */
+    SetupCloseInfFile(h);
+    /* SetupQueueCopy's own SP_COPY_DELETESOURCE (not INF data) still moves a file inside drive_c, as on Windows */
+    {
+        HSPFILEQ q = SetupOpenFileQueue();
+        write_text(T "\\cf\\src\\moved.txt", "m");
+        DeleteFileA(T "\\cf\\dst\\moved.txt");
+        CHECK(SetupQueueCopyA(q, T "\\cf\\src", NULL, "moved.txt", NULL, NULL, T "\\cf\\dst", NULL, SP_COPY_DELETESOURCE));
+        CHECK(SetupCommitFileQueueA(NULL, q, SetupDefaultQueueCallbackA, NULL));
+        CHECK(exists(T "\\cf\\dst\\moved.txt") && !exists(T "\\cf\\src\\moved.txt"));
+        SetupCloseFileQueue(q);
+    }
+}
+
+/* Titania safety rule: setupapi's file queues write, rename and delete only inside the prefix's drive_c. A file
+ * outside (here: next to this program, on Z: = the host) is refused with ERROR_ACCESS_DENIED and stays as it is.
+ * Only scratch files this test made are named, so a broken rule cannot harm anything. */
+static UINT WINAPI err_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    if (n == SPFILENOTIFY_DELETEERROR || n == SPFILENOTIFY_RENAMEERROR || n == SPFILENOTIFY_COPYERROR) { *(UINT *)ctx = ((FILEPATHS_A *)p1)->Win32Error; return FILEOP_SKIP; }
+    return SetupDefaultQueueCallbackA(NULL, n, p1, p2);
+}
+static void test_drive_c_rule(const char *dir)
+{
+    char z[MAX_PATH], zf[MAX_PATH], zs[MAX_PATH], inf[2048];
+    UINT line, err;
+    HINF h;
+    HSPFILEQ q;
+    if (_strnicmp(dir, "Z:", 2)) { printf("test program not on Z: (%s): the drive_c rule's host checks are skipped\n", dir); return; }
+    snprintf(z, sizeof z, "%s\\tt_guard", dir);
+    CreateDirectoryA(z, NULL);
+    snprintf(zf, sizeof zf, "%s\\victim.txt", z);
+    snprintf(zs, sizeof zs, "%s\\src.txt", z);
+    write_text(zf, "keep");
+    write_text(zs, "src");
+    /* DelFiles, RenFiles and CopyFiles into a host directory */
+    snprintf(inf, sizeof inf, "[Version]\nSignature=\"$Windows NT$\"\n[DestinationDirs]\nDefaultDestDir=-1,%s\n"
+        "[Del]\nDelFiles=D\n[D]\nvictim.txt\n[Ren]\nRenFiles=R\n[R]\nrenamed.txt,victim.txt\n[Copy]\nCopyFiles=C\n[C]\ncopied.txt,one.txt\n", z);
+    h = open_text("guard.inf", inf, INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupInstallFromInfSectionA(NULL, h, "Del", SPINST_FILES, NULL, NULL, 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(exists(zf));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupInstallFromInfSectionA(NULL, h, "Ren", SPINST_FILES, NULL, NULL, 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    snprintf(inf, sizeof inf, "%s\\renamed.txt", z);
+    CHECK(exists(zf) && !exists(inf));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupInstallFromInfSectionA(NULL, h, "Copy", SPINST_FILES, NULL, T "\\src", 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    snprintf(inf, sizeof inf, "%s\\copied.txt", z);
+    CHECK(!exists(inf));
+    SetupCloseInfFile(h);
+    /* the queue functions by hand: the error goes to the callback */
+    q = SetupOpenFileQueue();
+    CHECK(SetupQueueDeleteA(q, z, "victim.txt"));
+    err = 0;
+    CHECK(SetupCommitFileQueueA(NULL, q, err_cb, &err) && err == ERROR_ACCESS_DENIED && exists(zf));
+    SetupCloseFileQueue(q);
+    /* a host source with SP_COPY_DELETESOURCE: copied into drive_c, the source stays */
+    q = SetupOpenFileQueue();
+    DeleteFileA(T "\\dst\\zsrc.txt");
+    CHECK(SetupQueueCopyA(q, z, NULL, "src.txt", NULL, NULL, T "\\dst", "zsrc.txt", SP_COPY_DELETESOURCE));
+    CHECK(SetupCommitFileQueueA(NULL, q, SetupDefaultQueueCallbackA, NULL));
+    CHECK(exists(T "\\dst\\zsrc.txt") && exists(zs));
+    SetupCloseFileQueue(q);
+    DeleteFileA(zf); DeleteFileA(zs); RemoveDirectoryA(z);
+}
+
+/* Bug: a DelReg line with a root and no subkey deleted the whole root (HKCU emptied). Nothing is deleted then,
+ * except a value named on the line, from the root itself. */
+static void test_delreg_root(void)
+{
+    HKEY k;
+    HINF h;
+    UINT line;
+    RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest\\Keep", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    RegSetValueExA(k, "v", 0, REG_SZ, (BYTE *)"x", 2);
+    RegCloseKey(k);
+    RegSetValueExA(HKEY_CURRENT_USER, "TitaniaSetupapiRootValue", 0, REG_SZ, (BYTE *)"x", 2);
+    h = open_text("delroot.inf", "[Version]\nSignature=\"$Windows NT$\"\n[Install]\nDelReg=D\n"
+        "[D]\nHKCU\nHKCU,,\nHKCU,\"\",,0x2000\nHKLM,,\nHKCU,,TitaniaSetupapiRootValue\n", INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) return;
+    CHECK(SetupInstallFromInfSectionA(NULL, h, "Install", SPINST_REGISTRY, NULL, NULL, 0, NULL, NULL, NULL, NULL));
+    CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest\\Keep", 0, KEY_READ, &k));
+    RegCloseKey(k);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software", 0, KEY_READ, &k));
+    RegCloseKey(k);
+    CHECK(RegQueryValueExA(HKEY_CURRENT_USER, "TitaniaSetupapiRootValue", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    SetupCloseInfFile(h);
+}
+
+static void test_hostile(void)
+{
+    HINF h;
+    UINT line;
+    INFCONTEXT c;
+    char b[512];
+    /* Bug (i386): the directory-id parse overflowed its 32-bit long: %4294967306% became dirid 10 */
+    h = open_text("dirid.inf", "[Version]\nSignature=\"$Windows NT$\"\n[s]\na=%4294967306%\nb=%2147483648%\nc=%10%\n", INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        CHECK(SetupFindFirstLineA(h, "s", "a", &c) && SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && _stricmp(b, "C:\\windows"));
+        CHECK(SetupFindFirstLineA(h, "s", "b", &c) && SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && _stricmp(b, "C:\\windows"));
+        CHECK(SetupFindFirstLineA(h, "s", "c", &c) && SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && !_stricmp(b, "C:\\windows"));
+        SetupCloseInfFile(h);
+    }
+    /* Bug: a non-regular file was read until it ended (Z:\dev\zero grew without end); only regular files open */
+    SetLastError(0xdeadbeef);
+    h = SetupOpenInfFileA("Z:\\dev\\null", NULL, INF_STYLE_WIN4 | INF_STYLE_OLDNT, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    /* Bug: each section header searched all sections before it (quadratic): 60000 sections and 60000 strings, each
+     * line substituted, open in well under the time the old lookup needed (minutes) */
+    {
+        size_t cap = 8 << 20, n = 0;
+        char *t = malloc(cap);
+        n += sprintf(t + n, "[Version]\nSignature=\"$Windows NT$\"\n[Strings]\n");
+        for (int i = 0; i < 60000; i++) n += sprintf(t + n, "k%d=\"v%d\"\n", i, i);
+        for (int i = 0; i < 60000; i++) n += sprintf(t + n, "[sec%d]\nx=%%k%d%%\n", i, i);
+        write_file(T "\\big.inf", t, n);
+        free(t);
+        DWORD t0 = GetTickCount();
+        h = SetupOpenInfFileA(T "\\big.inf", NULL, INF_STYLE_WIN4, &line);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        if (h != INVALID_HANDLE_VALUE) {
+            for (int i = 0; i < 60000; i += 997) {
+                char sec[32], want[32];
+                snprintf(sec, sizeof sec, "SEC%d", i); snprintf(want, sizeof want, "v%d", i);
+                if (!(SetupFindFirstLineA(h, sec, "x", &c) && SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && !strcmp(b, want))) { printf("FAIL: big.inf %s\n", sec); fails++; break; }
+            }
+            SetupCloseInfFile(h);
+        }
+        DWORD ms = GetTickCount() - t0;
+        if (ms > 5000) { printf("FAIL: 60000 sections took %lu ms\n", ms); fails++; }
+        DeleteFileA(T "\\big.inf");
+    }
+}
+
 /* ------------------------------------------------------------------ WOW64 file-system redirection */
 
 static void test_wow64(void)
@@ -654,9 +841,15 @@ static void test_wow64(void)
     void *old = (void *)0x1234;
     IsWow64Process(GetCurrentProcess(), &wow);
     DeleteFileA("C:\\windows\\SysWOW64\\tt_wow.txt");
-    if (!wow) {   /* 64-bit: nothing is redirected, the calls succeed */
-        CHECK(Wow64DisableWow64FsRedirection(&old));
-        CHECK(Wow64RevertWow64FsRedirection(old));
+    if (!wow) {   /* 64-bit: nothing is redirected; not a WOW64 process, so the calls fail as on Windows (bug: they succeeded) */
+        if (sizeof(void *) == 8) {
+            SetLastError(0xdeadbeef);
+            CHECK(!Wow64DisableWow64FsRedirection(&old) && GetLastError() == ERROR_INVALID_FUNCTION && old == (void *)0x1234);
+            SetLastError(0xdeadbeef);
+            CHECK(!Wow64RevertWow64FsRedirection(NULL) && GetLastError() == ERROR_INVALID_FUNCTION);
+            SetLastError(0xdeadbeef);
+            CHECK(!Wow64EnableWow64FsRedirection(FALSE) && GetLastError() == ERROR_INVALID_FUNCTION);
+        }
         write_text("C:\\windows\\system32\\tt_wow.txt", "64");
         CHECK(!exists("C:\\windows\\SysWOW64\\tt_wow.txt") && !exists("C:\\windows\\Sysnative\\tt_wow.txt"));
         DeleteFileA("C:\\windows\\system32\\tt_wow.txt");
@@ -689,6 +882,52 @@ static void test_wow64(void)
     CHECK(Wow64EnableWow64FsRedirection(FALSE) && !exists("C:\\windows\\system32\\tt_wow.txt"));
     CHECK(Wow64EnableWow64FsRedirection(TRUE) && exists("C:\\windows\\system32\\tt_wow.txt"));
     DeleteFileA("C:\\windows\\Sysnative\\tt_native.txt");
+
+    /* Bug: driverstore was not exempt */
+    CreateDirectoryA("C:\\windows\\Sysnative\\DriverStore", NULL);
+    write_text("C:\\windows\\system32\\DriverStore\\tt_ds.txt", "d");
+    CHECK(exists("C:\\windows\\Sysnative\\DriverStore\\tt_ds.txt") && !exists("C:\\windows\\SysWOW64\\DriverStore\\tt_ds.txt"));
+    DeleteFileA("C:\\windows\\Sysnative\\DriverStore\\tt_ds.txt");
+
+    /* Bug: only drive-absolute paths were redirected; root-relative and relative ones reached the real system32 */
+    {
+        char cwd[MAX_PATH], b[64], cur[MAX_PATH];
+        void *o;
+        GetCurrentDirectoryA(MAX_PATH, cwd);
+        write_text("C:\\windows\\Sysnative\\tt_where.txt", "SYSTEM32");
+        write_text("C:\\windows\\SysWOW64\\tt_where.txt", "SYSWOW64");
+        CHECK(read_text("\\\\?\\C:\\windows\\system32\\tt_where.txt", b, sizeof b) && !strcmp(b, "SYSWOW64"));
+        CHECK(SetCurrentDirectoryA("C:\\windows"));
+        CHECK(read_text("\\windows\\system32\\tt_where.txt", b, sizeof b) && !strcmp(b, "SYSWOW64"));
+        CHECK(read_text("system32\\tt_where.txt", b, sizeof b) && !strcmp(b, "SYSWOW64"));
+        CHECK(read_text("Sysnative\\tt_where.txt", b, sizeof b) && !strcmp(b, "SYSTEM32"));
+        CHECK(read_text(".\\system32\\..\\system32\\tt_where.txt", b, sizeof b) && !strcmp(b, "SYSWOW64"));
+        /* Bug: GetCurrentDirectory reported SysWOW64 after SetCurrentDirectory(system32), and relative names kept
+         * the redirection of the time the directory was set */
+        CHECK(SetCurrentDirectoryA("C:\\windows\\system32"));
+        CHECK(GetCurrentDirectoryA(MAX_PATH, cur) && !_stricmp(cur, "C:\\windows\\system32"));
+        CHECK(read_text("tt_where.txt", b, sizeof b) && !strcmp(b, "SYSWOW64"));
+        CHECK(Wow64DisableWow64FsRedirection(&o));
+        CHECK(read_text("tt_where.txt", b, sizeof b) && !strcmp(b, "SYSTEM32"));
+        CHECK(GetCurrentDirectoryA(MAX_PATH, cur) && !_stricmp(cur, "C:\\windows\\system32"));
+        CHECK(Wow64RevertWow64FsRedirection(o));
+        CHECK(SetCurrentDirectoryA("..\\SysWOW64\\"));
+        CHECK(GetCurrentDirectoryA(MAX_PATH, cur) && !_stricmp(cur, "C:\\windows\\SysWOW64"));
+        CHECK(!SetCurrentDirectoryA("C:\\windows\\system32\\tt_no_such_dir") && GetLastError() == ERROR_FILE_NOT_FOUND);
+        CHECK(GetCurrentDirectoryA(MAX_PATH, cur) && !_stricmp(cur, "C:\\windows\\SysWOW64"));   /* unchanged */
+        CHECK(SetCurrentDirectoryA(cwd));
+        CHECK(GetCurrentDirectoryA(MAX_PATH, cur) && !_stricmp(cur, cwd));
+        /* a redirected path longer than 4096 bytes is not cut short (it names no file here) */
+        {
+            static char lp[9000];
+            int n = sprintf(lp, "\\\\?\\C:\\windows\\system32\\");
+            while (n < 4200) { memcpy(lp + n, "aaaaaaaaa\\", 10); n += 10; }
+            strcpy(lp + n, "tt_where.txt");
+            CHECK(GetFileAttributesA(lp) == INVALID_FILE_ATTRIBUTES);
+        }
+        DeleteFileA("C:\\windows\\Sysnative\\tt_where.txt");
+        DeleteFileA("C:\\windows\\SysWOW64\\tt_where.txt");
+    }
     DeleteFileA("C:\\windows\\system32\\tt_wow.txt");
     CHECK(!exists("C:\\windows\\SysWOW64\\tt_wow.txt"));
 }
@@ -706,6 +945,10 @@ int main(void)
     test_os_components();
     test_set_device_property();
     test_helpers(dir);
+    test_copyflags();
+    test_drive_c_rule(dir);
+    test_delreg_root();
+    test_hostile();
     test_wow64();
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest");
     if (!fails) printf("SETUPAPI OK\n");

@@ -26,6 +26,7 @@
 #include <mutex>
 #include <set>
 #include <sys/stat.h>
+#include <unordered_map>
 #include <unistd.h>
 
 using msi::api;
@@ -46,7 +47,7 @@ constexpr DWORD E_EXPECTED_SECTION_NAME = 0xE0000000, E_BAD_SECTION_NAME_LINE = 
 constexpr DWORD ERR_INVALID_PARAMETER = 87, ERR_INSUFFICIENT_BUFFER = 122, ERR_INVALID_HANDLE = 6, ERR_INVALID_DATA = 13,
                 ERR_FILE_NOT_FOUND = 2, ERR_PATH_NOT_FOUND = 3, ERR_NOT_ENOUGH_MEMORY = 8, ERR_FILE_EXISTS = 80,
                 ERR_NO_MORE_ITEMS = 259, ERR_INVALID_USER_BUFFER = 1784, ERR_CANCELLED = 1223, ERR_NOT_FOUND = 1168,
-                ERR_BAD_FORMAT = 11, ERR_FILE_CORRUPT = 1392, ERR_ALREADY_EXISTS = 183, ERR_INVALID_FUNCTION = 1;
+                ERR_BAD_FORMAT = 11, ERR_FILE_CORRUPT = 1392, ERR_ALREADY_EXISTS = 183, ERR_INVALID_FUNCTION = 1, ERR_ACCESS_DENIED = 5;
 enum : UINT { INF_STYLE_NONE = 0, INF_STYLE_OLDNT = 1, INF_STYLE_WIN4 = 2 };
 enum : UINT { SPFILENOTIFY_STARTQUEUE = 1, SPFILENOTIFY_ENDQUEUE, SPFILENOTIFY_STARTSUBQUEUE, SPFILENOTIFY_ENDSUBQUEUE,
               SPFILENOTIFY_STARTDELETE, SPFILENOTIFY_ENDDELETE, SPFILENOTIFY_DELETEERROR, SPFILENOTIFY_STARTRENAME,
@@ -62,6 +63,11 @@ enum : UINT { SPINST_LOGCONFIG = 1, SPINST_INIFILES = 2, SPINST_REGISTRY = 4, SP
 enum : DWORD { SP_COPY_DELETESOURCE = 1, SP_COPY_REPLACEONLY = 2, SP_COPY_NEWER_OR_SAME = 4, SP_COPY_NOOVERWRITE = 8,
                SP_COPY_SOURCE_ABSOLUTE = 0x40, SP_COPY_SOURCEPATH_ABSOLUTE = 0x80, SP_COPY_FORCE_NOOVERWRITE = 0x1000,
                SP_COPY_FORCE_NEWER = 0x2000, SP_COPY_NEWER_ONLY = 0x10000 };
+/* the flags field of a CopyFiles line (INF syntax): a different bit layout from SP_COPY_* */
+enum : DWORD { COPYFLG_WARN_IF_SKIP = 1, COPYFLG_NOSKIP = 2, COPYFLG_NOVERSIONCHECK = 4, COPYFLG_FORCE_FILE_IN_USE = 8,
+               COPYFLG_NO_OVERWRITE = 0x10, COPYFLG_NO_VERSION_DIALOG = 0x20, COPYFLG_OVERWRITE_OLDER_ONLY = 0x40,
+               COPYFLG_PROTECTED_WINDOWS_DRIVER_FILE = 0x100, COPYFLG_REPLACEONLY = 0x400, COPYFLG_NODECOMP = 0x800,
+               COPYFLG_REPLACE_BOOT_FILE = 0x1000, COPYFLG_NOPRUNE = 0x2000, COPYFLG_IN_USE_RENAME = 0x4000 };
 enum : DWORD { SPOST_NONE = 0, SPOST_PATH = 1, SPOST_URL = 2 };
 enum : DWORD { SUOI_FORCEDELETE = 1 };
 enum : DWORD { INFINFO_INF_SPEC_IS_HINF = 1, INFINFO_INF_NAME_IS_ABSOLUTE, INFINFO_DEFAULT_SEARCH, INFINFO_REVERSE_DEFAULT_SEARCH,
@@ -73,6 +79,7 @@ enum : int { DIRID_ABSOLUTE = -1, DIRID_NULL = 0, DIRID_SRCPATH = 1, DIRID_WINDO
              DIRID_USER = 0x8000, MIN_CSIDL_DIRID = 0x4000, MAX_CSIDL_DIRID = 0x403f };
 constexpr size_t MAX_SECTION_NAME_LEN = 255, MAX_FIELD_LEN = 511, MAX_STRING_LEN = 4097;
 constexpr unsigned MAX_PATH_ = 260;
+constexpr size_t MAX_INF_SIZE = 64u << 20;   /* bigger INF files are refused (the largest Windows ships are a few MB) */
 
 typedef UINT (WINAPI *file_cb)(void *ctx, UINT notif, UINT_PTR p1, UINT_PTR p2);
 
@@ -107,6 +114,13 @@ bool ieq(const ustr &a, const ustr &b)
     }
     return true;
 }
+/* the case-insensitive key ieq compares: ASCII letters lowered */
+ustr fold(const ustr &a)
+{
+    ustr r = a;
+    for (char16_t &c : r) if (c < 128) c = (char16_t)tolower(c);
+    return r;
+}
 bool is_space(char16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v' || c == 0xa0 || c == 0x3000; }
 ustr dir_of(const ustr &p) { size_t s = p.find_last_of(u'\\'); return s == ustr::npos ? ustr() : p.substr(0, s); }
 ustr base_of(const ustr &p) { size_t s = p.find_last_of(u"\\/"); return s == ustr::npos ? p : p.substr(s + 1); }
@@ -133,11 +147,21 @@ struct Inf {
     UINT style = INF_STYLE_WIN4;
     Inf *next = nullptr;             /* appended files */
     std::map<int, ustr> dirids;      /* SetupSetDirectoryId */
+    /* hashed lookups (an INF with many sections or strings stays linear to parse): section name and
+     * [Strings] key, folded; the first line of a key wins */
+    std::unordered_map<ustr, int> section_index;
+    std::unordered_map<ustr, size_t> string_index;
 
     int find(const ustr &n) const
     {
-        for (size_t i = 0; i < sections.size(); i++) if (ieq(sections[i].name, n)) return (int)i;
-        return -1;
+        auto it = section_index.find(fold(n));
+        return it == section_index.end() ? -1 : it->second;
+    }
+    int add_section(const ustr &n)
+    {
+        auto r = section_index.emplace(fold(n), (int)sections.size());
+        if (r.second) sections.push_back({ n, {} });
+        return r.first->second;
     }
     const Line *line(UINT s, UINT l) const { return s < sections.size() && l < sections[s].lines.size() ? &sections[s].lines[l] : nullptr; }
     const ustr *field(UINT s, UINT l, DWORD i) const
@@ -194,10 +218,8 @@ struct Parser {
     bool add_section()
     {
         if (token.size() > MAX_SECTION_NAME_LEN) { error = E_SECTION_NAME_TOO_LONG; return false; }
-        int i = file->find(token);
-        if (i < 0) { file->sections.push_back({ token, {} }); i = (int)file->sections.size() - 1; }
+        cur_section = file->add_section(token);
         token.clear();
-        cur_section = i;
         line = nullptr;
         return true;
     }
@@ -387,6 +409,10 @@ struct Parser {
         }
         if (error) { if (err_line) *err_line = line_pos; return error; }
         file->strings = file->find(u"Strings");
+        if (file->strings >= 0) {
+            const std::vector<Line> &ls = file->sections[file->strings].lines;
+            for (size_t i = 0; i < ls.size(); i++) if (ls[i].has_key && !ls[i].fields.empty()) file->string_index.emplace(fold(ls[i].key), i);
+        }
         if (file->strings == -1 && broken_line) { if (err_line) *err_line = broken_line; return E_EXPECTED_SECTION_NAME; }
         return 0;
     }
@@ -413,11 +439,16 @@ bool read_file(const ustr &win, std::string &out, DWORD &err)
     int fd = open(u, O_RDONLY | O_CLOEXEC);
     free(u);
     if (fd < 0) { err = errno == ENOENT ? ERR_FILE_NOT_FOUND : tt_errno_to_win(errno); return false; }
+    /* only a regular file, and a bounded one (Z:\dev\zero or a FIFO must not grow without end) */
     struct stat st;
-    if (fstat(fd, &st) || S_ISDIR(st.st_mode)) { close(fd); err = 5 /* ERROR_ACCESS_DENIED */; return false; }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); err = 5 /* ERROR_ACCESS_DENIED */; return false; }
+    if (st.st_size > (off_t)MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }
     char b[65536]; ssize_t r;
     out.clear();
-    while ((r = read(fd, b, sizeof b)) > 0) out.append(b, (size_t)r);
+    while ((r = read(fd, b, sizeof b)) > 0) {
+        if (out.size() + (size_t)r > MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }   /* grew meanwhile */
+        out.append(b, (size_t)r);
+    }
     close(fd);
     return true;
 }
@@ -508,19 +539,21 @@ bool dirid_path(const Inf *f, int id, ustr &out)
 bool string_subst(const Inf *f, const ustr &key, bool no_slash, ustr &out)
 {
     if (key.empty()) { out = u"%"; return true; }
+    ustr fk = fold(key);
     for (const Inf *g = f; g; g = g->next) {
         if (g->strings < 0) continue;
-        for (const Line &l : g->sections[g->strings].lines)
-            if (l.has_key && ieq(l.key, key) && !l.fields.empty()) { out = l.fields[0]; return true; }
+        auto it = g->string_index.find(fk);
+        if (it != g->string_index.end()) { out = g->sections[g->strings].lines[it->second].fields[0]; return true; }
     }
-    /* a number: a directory id */
+    /* a number: a directory id (checked before it can overflow: long is 32 bits on i386) */
     size_t i = key[0] == u'-' ? 1 : 0;
     if (i >= key.size()) return false;
     long v = 0;
     for (; i < key.size(); i++) {
         if (key[i] < u'0' || key[i] > u'9') return false;
-        v = v * 10 + (key[i] - u'0');
-        if (v > 0x7fffffff) return false;
+        int d = key[i] - u'0';
+        if (v > (0x7fffffffL - d) / 10) return false;
+        v = v * 10 + d;
     }
     if (key[0] == u'-') v = -v;
     if (!dirid_path(f, (int)v, out)) return false;
@@ -1175,13 +1208,28 @@ ustr dest_dir(Inf *h, const ustr &section)
     if (tt_SetupGetStringFieldW(&c, 2, b, MAX_PATH_, nullptr) && *b) dir = join(dir, wz(b));
     return dir;
 }
-/* one file of an INF: its source location from [SourceDisksFiles/Names] */
+/* one file of an INF: its source location from [SourceDisksFiles/Names]. An INF-driven copy never
+ * deletes its source (Titania safety rule: the source is often the installer's medium, which is
+ * a host directory on Z:), whatever the caller's copy style says. */
 BOOL queue_inf_copy(void *q, Inf *h, Inf *layout, const ustr &src_root, const ustr &dst_dir, const ustr &dst, const ustr &src, DWORD style)
 {
     SourceInfo si = source_info(layout ? layout : h, src);
     ustr root = src_root;
     if (si.found && !si.path.empty()) root = join(root, si.path);
-    return queue_copy(q, root, si.subdir, src, si.desc, si.tag, dst_dir, dst, style);
+    return queue_copy(q, root, si.subdir, src, si.desc, si.tag, dst_dir, dst, style & ~(DWORD)SP_COPY_DELETESOURCE);
+}
+/* a CopyFiles line's COPYFLG_* field applied to the caller's SP_COPY_* style. Translated bit by bit,
+ * never ORed in: COPYFLG_WARN_IF_SKIP (1) is not SP_COPY_DELETESOURCE, COPYFLG_NOSKIP (2) is not
+ * SP_COPY_REPLACEONLY. Flags about prompts, reboots, in-use files, protected files, decompression
+ * and pruning change nothing here (no prompts, no in-use locks, no compressed sources). */
+DWORD copyflg_style(DWORD style, DWORD f)
+{
+    if (f & COPYFLG_NOVERSIONCHECK) style &= ~(DWORD)(SP_COPY_NEWER_OR_SAME | SP_COPY_NEWER_ONLY | SP_COPY_FORCE_NEWER);
+    if (f & COPYFLG_NO_OVERWRITE) style |= SP_COPY_NOOVERWRITE;
+    if (f & COPYFLG_NO_VERSION_DIALOG) style |= SP_COPY_FORCE_NEWER;
+    if (f & COPYFLG_OVERWRITE_OLDER_ONLY) style |= SP_COPY_NEWER_ONLY;
+    if (f & COPYFLG_REPLACEONLY) style |= SP_COPY_REPLACEONLY;
+    return style;
 }
 WINAPI BOOL tt_SetupQueueDefaultCopyW(void *q, void *hinf, const WCHAR *root, const WCHAR *src, const WCHAR *dst, DWORD style)
 {
@@ -1239,7 +1287,7 @@ BOOL queue_copy_section(void *q, const ustr &root, Inf *h, Inf *layout, const us
         if (!tt_SetupGetStringFieldW(&c, 1, dst, MAX_PATH_, nullptr)) continue;
         if (!tt_SetupGetStringFieldW(&c, 2, src, MAX_PATH_, nullptr) || !*src) memcpy(src, dst, sizeof dst);
         if (!tt_SetupGetIntField(&c, 4, &flags)) flags = 0;
-        if (!queue_inf_copy(q, h, layout, root, dir, wz(dst), wz(src), style | (DWORD)flags)) return FALSE;
+        if (!queue_inf_copy(q, h, layout, root, dir, wz(dst), wz(src), copyflg_style(style, (DWORD)flags))) return FALSE;
     } while (tt_SetupFindNextLine(&c, &c));
     set_error(0);
     return TRUE;
@@ -1329,6 +1377,53 @@ bool make_dirs(const ustr &win)
     make_dirs(dir_of(p));
     return k32<BOOL (WINAPI *)(const WCHAR *, void *)>("CreateDirectoryW")(wc(p), nullptr) || exists(p);
 }
+/* Titania safety rule: the file-queue engine (and SetupCopyOEMInf's SP_COPY_DELETESOURCE) writes,
+ * renames and deletes only inside the prefix's drive_c, never on Z: (the host's /) or another drive
+ * mapped to a host directory. An operation elsewhere fails with ERROR_ACCESS_DENIED, as if a sandbox
+ * refused it, and goes to the queue callback's error notification like any failure. An INF or a
+ * path bug must not become a host write or delete. The check resolves symbolic links (a link inside
+ * drive_c pointing out is outside); a program that swaps directories between the check and the
+ * operation is in the prefix's own trust domain. */
+bool in_drive_c(const ustr &win)
+{
+    char *u = tt_win_to_unix(u8(win).c_str());
+    if (!u) return false;
+    std::string p = u;
+    free(u);
+    if (p.empty()) return false;
+    if (p[0] != '/') {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return false;
+        p = std::string(cwd) + "/" + p;
+    }
+    struct stat st;
+    bool link = !lstat(p.c_str(), &st) && S_ISLNK(st.st_mode);
+    std::string rest;
+    char *r;
+    while (!(r = realpath(p.c_str(), nullptr))) {
+        if (link || (errno != ENOENT && errno != ENOTDIR)) return false;   /* a dangling link: its target is unknown */
+        size_t sl = p.find_last_of('/');
+        if (sl == std::string::npos || sl == 0) return false;
+        std::string comp = p.substr(sl + 1);
+        if (comp == "..") return false;
+        if (!comp.empty() && comp != ".") rest = "/" + comp + rest;
+        p.resize(sl);
+    }
+    std::string full = std::string(r) + rest;
+    free(r);
+    char *dc = realpath((std::string(tt_prefix) + "/drive_c").c_str(), nullptr);
+    if (!dc) return false;
+    size_t l = strlen(dc);
+    bool ok = full.size() > l + 1 && !full.compare(0, l, dc) && full[l] == '/';
+    free(dc);
+    return ok;
+}
+BOOL guarded_delete(const ustr &win)
+{
+    if (!in_drive_c(win)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
+    return k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(win));
+}
+
 /* copy with the SP_COPY_* rules; TRUE also when the rules say skip (last error 0) */
 BOOL do_copy(const ustr &src, const ustr &dst, DWORD style)
 {
@@ -1342,7 +1437,7 @@ BOOL do_copy(const ustr &src, const ustr &dst, DWORD style)
     }
     BOOL ok = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE);
     if (!ok) return FALSE;
-    if (style & SP_COPY_DELETESOURCE) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(src));
+    if (style & SP_COPY_DELETESOURCE) guarded_delete(src);   /* only SetupQueueCopy's own flag; INF copies never have it */
     set_error(0);
     return TRUE;
 }
@@ -1396,7 +1491,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             r = cb(ctx, SPFILENOTIFY_STARTDELETE, (UINT_PTR)&paths, FILEOP_DELETE);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
-                if (k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(t))) break;
+                if (guarded_delete(t)) break;
                 paths.Win32Error = last_error();
                 r = cb(ctx, SPFILENOTIFY_DELETEERROR, (UINT_PTR)&paths, 0);
                 if (r == FILEOP_ABORT) goto done;
@@ -1412,7 +1507,8 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             r = cb(ctx, SPFILENOTIFY_STARTRENAME, (UINT_PTR)&paths, FILEOP_RENAME);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
-                if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(s), wc(t))) break;
+                if (!in_drive_c(s) || !in_drive_c(t)) set_error(ERR_ACCESS_DENIED);
+                else if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(s), wc(t))) break;
                 paths.Win32Error = last_error();
                 r = cb(ctx, SPFILENOTIFY_RENAMEERROR, (UINT_PTR)&paths, 0);
                 if (r == FILEOP_ABORT) goto done;
@@ -1445,9 +1541,13 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             if (r == FILEOP_ABORT) goto done;
             if (r == FILEOP_SKIP) continue;
             while (r == FILEOP_DOIT || r == FILEOP_NEWPATH) {
-                make_dirs(op.dst_path);
-                if (do_copy(s, t, op.style)) break;
-                DWORD e = last_error();
+                DWORD e;
+                if (!in_drive_c(t)) e = ERR_ACCESS_DENIED;
+                else {
+                    make_dirs(op.dst_path);
+                    if (do_copy(s, t, op.style)) break;
+                    e = last_error();
+                }
                 if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media, op.src_file, t)) { op.media->cabinet = true; break; }
                 paths.Win32Error = e;
                 WCHAR newpath[MAX_PATH_] = { 0 };
@@ -1655,6 +1755,11 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
     if (!tt_SetupGetIntField(c, 4, &flags)) flags = 0;
     const DWORD KEY_ALL = 0xF003F;
     if (del) {
+        /* no subkey: the key would be the root itself (HKCU, HKLM, or the caller's HKR key). Windows'
+         * setupapi deletes the opened key (NtDeleteKey), which fails on a predefined root; Titania
+         * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
+         * A value named on such a line is deleted from the root, as on Windows. */
+        if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
         if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { adv<deltree_t>("RegDeleteTreeW")(root, wc(sub)); adv<delv_t>("RegDeleteKeyW")(root, wc(sub)); return TRUE; }
         HKEY k;
         if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
@@ -1966,7 +2071,7 @@ BOOL copy_oem_inf(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest)
         }
         tt_SetupCloseInfFile(h);
     }
-    if (style & SP_COPY_DELETESOURCE) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(src));
+    if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
     set_error(0);
     return TRUE;
 }
@@ -2032,6 +2137,22 @@ typedef LONG (WINAPI *rset_t)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, D
 typedef LONG (WINAPI *rquery_t)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *rclose_t)(HKEY);
 const HKEY HKLM_ = (HKEY)(LONG_PTR)(LONG)0x80000002;
+/* a fixed WCHAR[n] of the caller's that need not be terminated: at most n - 1 characters are kept */
+void set_sz(HKEY k, const char16_t *name, const WCHAR *s, size_t n)
+{
+    size_t l = 0;
+    while (l < n - 1 && s[l]) l++;
+    ustr v((const char16_t *)s, l);
+    adv<rset_t>("RegSetValueExW")(k, W(name), 0, 1, (const BYTE *)v.c_str(), (DWORD)(l + 1) * 2);
+}
+/* the reverse: always terminated, empty when the stored value does not fit */
+void get_sz(HKEY k, const char16_t *name, WCHAR *s, size_t n)
+{
+    DWORD sz = (DWORD)(n * 2);
+    s[0] = 0;
+    if (adv<rquery_t>("RegQueryValueExW")(k, W(name), nullptr, nullptr, (BYTE *)s, &sz)) { s[0] = 0; return; }
+    s[sz / 2 < n ? sz / 2 : n - 1] = 0;
+}
 WINAPI BOOL tt_SetupRegisterOsComponent(const SETUP_OS_COMPONENT_DATA *comp, const SETUP_OS_EXCEPTION_DATA *exc)
 {
     if (!comp || !exc || comp->SizeOfStruct != sizeof *comp || exc->SizeOfStruct != sizeof *exc) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
@@ -2039,10 +2160,10 @@ WINAPI BOOL tt_SetupRegisterOsComponent(const SETUP_OS_COMPONENT_DATA *comp, con
     ustr path = ustr(OSC_KEY) + u"\\" + guid_str(comp->ComponentGuid);
     if (LONG e = adv<rcreate_t>("RegCreateKeyExW")(HKLM_, wc(path), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr)) { set_error((DWORD)e); return FALSE; }
     DWORD ver = (DWORD)comp->VersionMajor << 16 | comp->VersionMinor;
-    adv<rset_t>("RegSetValueExW")(k, W(u"FriendlyName"), 0, 1, (const BYTE *)comp->FriendlyName, (DWORD)(tt_wcslen(comp->FriendlyName) + 1) * 2);
+    set_sz(k, u"FriendlyName", comp->FriendlyName, 64);
     adv<rset_t>("RegSetValueExW")(k, W(u"Version"), 0, 4, (const BYTE *)&ver, 4);
-    adv<rset_t>("RegSetValueExW")(k, W(u"ExceptionInfName"), 0, 1, (const BYTE *)exc->ExceptionInfName, (DWORD)(tt_wcslen(exc->ExceptionInfName) + 1) * 2);
-    adv<rset_t>("RegSetValueExW")(k, W(u"CatalogFileName"), 0, 1, (const BYTE *)exc->CatalogFileName, (DWORD)(tt_wcslen(exc->CatalogFileName) + 1) * 2);
+    set_sz(k, u"ExceptionInfName", exc->ExceptionInfName, MAX_PATH_);
+    set_sz(k, u"CatalogFileName", exc->CatalogFileName, MAX_PATH_);
     adv<rclose_t>("RegCloseKey")(k);
     set_error(0);
     return TRUE;
@@ -2057,12 +2178,9 @@ WINAPI BOOL tt_SetupQueryRegisteredOsComponent(const GUID_ *guid, SETUP_OS_COMPO
     adv<rquery_t>("RegQueryValueExW")(k, W(u"Version"), nullptr, nullptr, (BYTE *)&ver, &sz);
     comp->ComponentGuid = *guid;
     comp->VersionMajor = (WORD)(ver >> 16); comp->VersionMinor = (WORD)ver;
-    sz = sizeof comp->FriendlyName; comp->FriendlyName[0] = 0;
-    adv<rquery_t>("RegQueryValueExW")(k, W(u"FriendlyName"), nullptr, nullptr, (BYTE *)comp->FriendlyName, &sz);
-    sz = sizeof exc->ExceptionInfName; exc->ExceptionInfName[0] = 0;
-    adv<rquery_t>("RegQueryValueExW")(k, W(u"ExceptionInfName"), nullptr, nullptr, (BYTE *)exc->ExceptionInfName, &sz);
-    sz = sizeof exc->CatalogFileName; exc->CatalogFileName[0] = 0;
-    adv<rquery_t>("RegQueryValueExW")(k, W(u"CatalogFileName"), nullptr, nullptr, (BYTE *)exc->CatalogFileName, &sz);
+    get_sz(k, u"FriendlyName", comp->FriendlyName, 64);
+    get_sz(k, u"ExceptionInfName", exc->ExceptionInfName, MAX_PATH_);
+    get_sz(k, u"CatalogFileName", exc->CatalogFileName, MAX_PATH_);
     adv<rclose_t>("RegCloseKey")(k);
     set_error(0);
     return TRUE;
