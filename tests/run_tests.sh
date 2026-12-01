@@ -50,15 +50,20 @@ vc_job() {  # a background install still working on prefix $1 (only titania proc
         [ "$(cat /proc/$_p/comm 2>/dev/null)" = titania ] && [ "$(realpath -m "$(tr '\0' '\n' </proc/$_p/cmdline 2>/dev/null | sed -n 3p)")" = "$(realpath -m "$1")" ] && return 0
     done; return 1
 }
+# Only ever deletes exactly the build's own test prefix ($B/test-prefix, after resolving both): never
+# the build directory itself, another directory in it (cred-prefix, a user's prefix) or anything else.
+vc_own_prefix() { [ -n "$1" ] && [ "$(realpath -m -- "$1")" = "$(realpath -m -- "$B/test-prefix")" ]; }
+for _p in "" "$B" "$B/" "$B/." "$B/cred-prefix" "$B/test-prefix/.." "$B/test-prefix2"; do   # self-test of the guard
+    if vc_own_prefix "$_p"; then echo "ERROR: the test prefix guard accepts '$_p'"; exit 1; fi; done
+vc_own_prefix "$B/./test-prefix/" || { echo "ERROR: the test prefix guard rejects $B/test-prefix"; exit 1; }
 if vc_dirty "$TITANIA_PREFIX"; then
-    case "$(realpath -m "$TITANIA_PREFIX")/" in
-    "$(realpath -m "$B")"/*)
+    if vc_own_prefix "$TITANIA_PREFIX"; then
         _i=0; while vc_job "$TITANIA_PREFIX" && [ $_i -lt 600 ]; do sleep 0.2; _i=$((_i+1)); done
         if vc_job "$TITANIA_PREFIX"; then echo "ERROR: a VC++ runtime install into $TITANIA_PREFIX is still running"; exit 1; fi
-        rm -rf "${TITANIA_PREFIX:?}"
-        echo "NOTE: removed $TITANIA_PREFIX: it had Microsoft's VC++ runtime (a run outside the test runner without TITANIA_VCREDIST=0)" ;;
-    *) echo "WARNING: $TITANIA_PREFIX has Microsoft's VC++ runtime: the C++ runtime tests run on Microsoft's DLLs, not the builtins" ;;
-    esac
+        _own=$(realpath -m -- "$B/test-prefix")
+        rm -rf -- "$_own"
+        echo "NOTE: removed $_own: it had Microsoft's VC++ runtime (a run outside the test runner without TITANIA_VCREDIST=0)"
+    else echo "WARNING: $TITANIA_PREFIX has Microsoft's VC++ runtime: the C++ runtime tests run on Microsoft's DLLs, not the builtins"; fi
 fi
 
 echo "== core runtime"
