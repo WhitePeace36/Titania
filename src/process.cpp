@@ -2159,7 +2159,7 @@ static void run_in_other_runtime(char **argv, const char *exe)
         execv(c, argv);
     }
     fprintf(stderr, "titania: %s is a %d-bit program and the %d-bit runtime was not found (make %s; or set %s)\n", exe,
-            TT_64 ? 32 : 64, TT_64 ? 32 : 64, TT_64 ? "all32" : "all", TT_64 ? "TITANIA32" : "TITANIA64");
+            TT_64 ? 32 : 64, TT_64 ? 32 : 64, TT_64 ? "all32" : "runtime", TT_64 ? "TITANIA32" : "TITANIA64");
     exit(2);
 }
 

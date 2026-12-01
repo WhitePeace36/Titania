@@ -76,15 +76,17 @@ PROTO_C     := $(PROTO_NAMES:%=$(BUILD)/proto/%-protocol.c)
 SRCS := $(wildcard src/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 
-all: $(BUILD)/titania $(BUILD)/ntdll.so
+# plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
+.DEFAULT_GOAL := runtime
+runtime: $(BUILD)/titania $(BUILD)/ntdll.so
 all32:
-	$(MAKE) ARCH=i386 all
+	$(MAKE) ARCH=i386 runtime
 
-# everything in one go: 64- and 32-bit runtimes, both test suites' programs, and deps/
+# all in one go: 64- and 32-bit runtimes, both test suites' programs, and deps/
 # (Titania's own DXVK + VKD3D-Proton; skipped when already up to date)
-everything:
-	$(MAKE) ARCH=x86_64 all test-bins
-	$(MAKE) ARCH=i386 all test-bins
+all:
+	$(MAKE) ARCH=x86_64 runtime test-bins
+	$(MAKE) ARCH=i386 runtime test-bins
 	$(MAKE) deps
 
 $(BUILD)/titania: $(OBJS) src/unixlib.dynlist
@@ -350,7 +352,7 @@ $(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
 	  $(MINGW) -o $@ $(BUILD)/tests/seh.o; else echo "clang not found: skipping seh.exe"; fi
 $(BUILD)/tests:
 	mkdir -p $@
-check: all test-bins
+check: runtime test-bins
 	TITANIA_TEST_BUILD=$(BUILD) ./tests/run_tests.sh
 check32:
 	$(MAKE) ARCH=i386 check
@@ -368,11 +370,11 @@ INSTALL_ENV = DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" LIBDIR=
 deps:
 	sh packaging/deps.sh $(DEPS)
 # installs build32/titania too when it exists (make all32 first), and deps/ when it exists (make deps)
-install: all
+install: runtime
 	$(INSTALL_ENV) sh packaging/install.sh install
 uninstall:
 	$(INSTALL_ENV) sh packaging/install.sh uninstall
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all all32 everything clean check check32 test-bins install uninstall deps
+.PHONY: all runtime all32 clean check check32 test-bins install uninstall deps

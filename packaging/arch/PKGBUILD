@@ -83,7 +83,7 @@ build() {
   # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
   # code, signal handlers on Windows stacks), makepkg's hardening flags are not
   cd "$srcdir/titania"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make runtime
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32
 
   # DXVK: the release build script (strips, x64 + x32); makepkg's CFLAGS are for the host, not mingw

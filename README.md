@@ -70,8 +70,8 @@ are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 `make` uses every CPU core by default (`-j$(nproc)`); an explicit `-jN` or `JOBS=N` overrides it.
 
 ```sh
-make everything           # all of it: 64- and 32-bit runtimes, both test suites' programs, deps/
-make                      # -> build/titania
+make all                  # all of it: 64- and 32-bit runtimes, both test suites' programs, deps/
+make                      # -> build/titania (= make runtime: the runtime for one ARCH)
 make deps                 # -> deps/: Titania's own DXVK (patched, built from source) and VKD3D-Proton
 make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpulse, lib32-pixman,
                           #    lib32 Mesa/Vulkan, lib32-wayland ...; titania starts it for 32-bit programs)
@@ -94,7 +94,7 @@ TITANIA_REQUIRE_SYNC=1 ...                   # fail (not skip) when no composito
 ## Install
 
 ```sh
-make everything                       # the 32-bit runtime and deps/ are installed when built
+make all                              # the 32-bit runtime and deps/ are installed when built
 sudo make install                     # PREFIX=/usr/local; also DESTDIR, BINDIR, LIBDIR, DATADIR
 sudo make uninstall                   # same PREFIX/LIBDIR: removes exactly what install listed
 titania --clean-cache                 # delete your caches (images, downloaded VC++ installers)
