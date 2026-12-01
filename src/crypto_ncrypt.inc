@@ -498,6 +498,7 @@ DWORD sig_bytes(cng_akey *a)
 LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
 {
     cng_akey *a = k->k;
+    tt::ScopedLock lk(k->lock);    /* the properties SetProperty changes */
     tt::ScopedLock la(a->lock);
     int kind = a->kind;
     if (kind != AK_RSA && kind != AK_DH && kind != AK_DSA && a->curve < 0 && a->pk) a->curve = curve_from_pkey(a->pk);
@@ -556,7 +557,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
     }
     if (pn(prop, "HWND Handle")) { if (!k->has_hwnd) return NTE_NOT_FOUND__; return put_prop(&k->hwnd, sizeof k->hwnd, out, cb, res); }
     if (pn(prop, "Use Context")) { if (!k->has_use_context) return NTE_NOT_FOUND__; return put_prop(k->use_context.data(), wbytes(k->use_context), out, cb, res); }
-    if (pn(prop, "Certificate")) { if (k->cert.empty()) return NTE_NOT_FOUND__; return put_prop(k->cert.data(), (DWORD)k->cert.size(), out, cb, res); }
+    if (pn(prop, "SmartCardKeyCertificate")) { if (k->cert.empty()) return NTE_NOT_FOUND__; return put_prop(k->cert.data(), (DWORD)k->cert.size(), out, cb, res); }
     if (pn(prop, "UI Policy")) {
         if (!k->has_ui) return NTE_NOT_FOUND__;
         DWORD n = sizeof(nc_ui_policy) + wbytes(k->ui_title) + wbytes(k->ui_friendly) + wbytes(k->ui_desc);
@@ -665,7 +666,7 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
         k->ui_title = str(u.title); k->ui_friendly = str(u.friendly); k->ui_desc = str(u.desc); k->has_ui = true;
         return 0;
     }
-    if (pn(prop, "Certificate")) {
+    if (pn(prop, "SmartCardKeyCertificate")) {
         if (!in || !cb || cb > (1u << 20)) return NTE_INVALID_PARAMETER__;
         std::vector<BYTE> old = k->cert;
         k->cert.assign(in, in + cb);
