@@ -555,6 +555,163 @@ fault:
     return false;
 }
 static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
+/* ---- executable heaps: HeapCreate(HEAP_CREATE_ENABLE_EXECUTE). The process heap is glibc's malloc,
+ * whose memory is not executable, as on Windows with DEP. A program that asks for an executable heap
+ * runs code from its blocks: Mono's JIT puts the code of dynamic methods there (Reflection.Emit,
+ * Expression.Compile; Newtonsoft.Json's property accessors in Unity games). Bug: the flag was ignored,
+ * the first call into such a method faulted, and Mono turned that into a NullReferenceException.
+ * An executable heap owns segments of VirtualAlloc'd PAGE_EXECUTE_READWRITE memory, carved first fit
+ * with boundary tags (dlmalloc's scheme: a chunk's size word says whether it and the chunk before it
+ * are in use; a free chunk's size is repeated at the start of the next chunk). A segment that becomes
+ * free goes back, unless it is the heap's only one. Blocks keep the process heap's [size, magic] words
+ * before the user pointer, with a magic of their own, so HeapSize/HeapFree/HeapReAlloc and the CRT's
+ * free/realloc/_msize take them through the same paths and every block knows its heap. */
+#define HEAP_CREATE_ENABLE_EXECUTE_ 0x40000
+struct xheap;
+struct xchunk { size_t prev_size, size; xheap *heap; xchunk *next_free, *prev_free; };   /* the links only while free */
+struct xseg { xseg *next, *prev; size_t size; };
+struct xheap { pthread_mutex_t lock; xseg *segs; xchunk *free; };
+static const size_t XH_INUSE = 1, XH_PINUSE = 2, XH_FIRST = 4, XH_FLAGS = 15;
+static const size_t XHDR = (5 * sizeof(size_t) + 15) & ~(size_t)15;   /* chunk header; the user block is 16-aligned */
+static const size_t XMIN = XHDR + 16, XSEG = 32, XFENCE = 16, XSEG_MIN = 1u << 20;
+static_assert(sizeof(xseg) <= XSEG && 2 * sizeof(size_t) <= XFENCE, "segment layout");
+static inline size_t xheap_magic(const void *user) { return heap_magic(user) ^ (size_t)0x58484541ul; }
+static inline xchunk *xh_chunk(const void *user) { return (xchunk *)((uint8_t *)user - XHDR); }
+static inline size_t xh_csize(const xchunk *c) { return c->size & ~XH_FLAGS; }
+static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
+/* the live executable heaps: HeapAlloc tells their handles from the others' by value, never reading
+ * through a handle; xheaps_live keeps the scan off the common path while there are none */
+#define XHEAPS_MAX 256
+static xheap *xheaps[XHEAPS_MAX];
+static int xheaps_live;
+static pthread_mutex_t xheaps_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline xheap *xheap_of(HANDLE h)
+{
+    if (__builtin_expect(!__atomic_load_n(&xheaps_live, __ATOMIC_ACQUIRE), 1) || !h) return NULL;
+    for (int i = 0; i < XHEAPS_MAX; i++) if (__atomic_load_n(&xheaps[i], __ATOMIC_ACQUIRE) == (xheap *)h) return (xheap *)h;
+    return NULL;
+}
+static void xh_link(xheap *h, xchunk *c) { c->prev_free = NULL; c->next_free = h->free; if (h->free) h->free->prev_free = c; h->free = c; }
+static void xh_unlink(xheap *h, xchunk *c)
+{
+    if (c->prev_free) c->prev_free->next_free = c->next_free; else h->free = c->next_free;
+    if (c->next_free) c->next_free->prev_free = c->prev_free;
+}
+/* a new segment with room for a chunk of `need` bytes: its one free chunk (lock held) */
+static xchunk *xh_grow(xheap *h, size_t need)
+{
+    if (need > (size_t)-1 / 2) return NULL;
+    size_t want = need + XSEG + XFENCE, sz = want < XSEG_MIN ? XSEG_MIN : (want + 0xFFFF) & ~(size_t)0xFFFF;
+    xseg *s = (xseg *)tt_VirtualAlloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, 0x40 /* PAGE_EXECUTE_READWRITE */);
+    if (!s) return NULL;
+    s->size = sz; s->prev = NULL; s->next = h->segs;
+    if (h->segs) h->segs->prev = s;
+    h->segs = s;
+    xchunk *c = (xchunk *)((uint8_t *)s + XSEG);
+    size_t csz = sz - XSEG - XFENCE;
+    c->size = csz | XH_PINUSE | XH_FIRST;   /* nothing before it to merge with */
+    xchunk *fence = xh_next(c);
+    fence->prev_size = csz; fence->size = XH_INUSE;   /* size 0, in use: nothing after it to merge with */
+    xh_link(h, c);
+    return c;
+}
+/* an in-use chunk keeps `need` bytes; the rest, with a free chunk after it, becomes a free chunk */
+static void xh_split(xheap *h, xchunk *c, size_t need)
+{
+    size_t csz = xh_csize(c);
+    if (csz - need < XMIN) return;
+    xchunk *nx = xh_next(c), *r = (xchunk *)((uint8_t *)c + need);
+    size_t rsz = csz - need;
+    if (!(nx->size & XH_INUSE)) { xh_unlink(h, nx); rsz += xh_csize(nx); }
+    c->size = need | (c->size & XH_FLAGS);
+    r->size = rsz | XH_PINUSE;
+    xchunk *after = xh_next(r);
+    after->prev_size = rsz; after->size &= ~XH_PINUSE;
+    xh_link(h, r);
+}
+static inline size_t xh_need(size_t n) { size_t need = (n + XHDR + 15) & ~(size_t)15; return need < XMIN ? XMIN : need; }
+static void *xh_alloc(xheap *h, size_t n, bool zero)
+{
+    if (n > (size_t)-1 / 4) return NULL;
+    size_t need = xh_need(n);
+    pthread_mutex_lock(&h->lock);
+    xchunk *c = h->free;
+    while (c && xh_csize(c) < need) c = c->next_free;
+    if (!c) c = xh_grow(h, need);
+    if (!c) { pthread_mutex_unlock(&h->lock); return NULL; }
+    xh_unlink(h, c);
+    c->size |= XH_INUSE; xh_next(c)->size |= XH_PINUSE;
+    xh_split(h, c, need);
+    c->heap = h;
+    pthread_mutex_unlock(&h->lock);
+    uint8_t *p = (uint8_t *)c + XHDR;
+    ((size_t *)p)[-2] = n; ((size_t *)p)[-1] = xheap_magic(p);
+    if (zero) memset(p, 0, n);
+    return p;
+}
+static void xh_free(void *p)
+{
+    xchunk *c = xh_chunk(p);
+    xheap *h = c->heap;
+    pthread_mutex_lock(&h->lock);
+    ((size_t *)p)[-1] = 0;   /* the magic goes: a second free is refused */
+    size_t sz = xh_csize(c);
+    xchunk *nx = xh_next(c);
+    if (!(c->size & XH_PINUSE)) { xchunk *pv = (xchunk *)((uint8_t *)c - c->prev_size); xh_unlink(h, pv); sz += xh_csize(pv); c = pv; }
+    if (!(nx->size & XH_INUSE)) { xh_unlink(h, nx); sz += xh_csize(nx); }
+    c->size = sz | (c->size & (XH_PINUSE | XH_FIRST));
+    nx = xh_next(c);
+    nx->prev_size = sz; nx->size &= ~XH_PINUSE;
+    xseg *s = (xseg *)((uint8_t *)c - XSEG);
+    if ((c->size & XH_FIRST) && !xh_csize(nx) && (h->segs != s || s->next || s->size > XSEG_MIN)) {
+        if (s->prev) s->prev->next = s->next; else h->segs = s->next;
+        if (s->next) s->next->prev = s->prev;
+        tt_VirtualFree(s, 0, MEM_RELEASE);
+    } else xh_link(h, c);
+    pthread_mutex_unlock(&h->lock);
+}
+/* resize without moving: shrink, or grow into a free chunk after it */
+static bool xh_resize_in_place(void *p, size_t n)
+{
+    if (n > (size_t)-1 / 4) return false;
+    xchunk *c = xh_chunk(p);
+    xheap *h = c->heap;
+    size_t need = xh_need(n);
+    pthread_mutex_lock(&h->lock);
+    if (need > xh_csize(c)) {
+        xchunk *nx = xh_next(c);
+        if ((nx->size & XH_INUSE) || xh_csize(c) + xh_csize(nx) < need) { pthread_mutex_unlock(&h->lock); return false; }
+        xh_unlink(h, nx);
+        c->size = (xh_csize(c) + xh_csize(nx)) | (c->size & XH_FLAGS);
+        xh_next(c)->size |= XH_PINUSE;
+    }
+    xh_split(h, c, need);
+    ((size_t *)p)[-2] = n;
+    pthread_mutex_unlock(&h->lock);
+    return true;
+}
+static HANDLE xheap_create(void)
+{
+    xheap *h = (xheap *)calloc(1, sizeof *h);
+    if (!h) return NULL;
+    pthread_mutex_init(&h->lock, NULL);
+    pthread_mutex_lock(&xheaps_lock);
+    int i = 0;
+    while (i < XHEAPS_MAX && xheaps[i]) i++;
+    if (i < XHEAPS_MAX) { __atomic_store_n(&xheaps[i], h, __ATOMIC_RELEASE); __atomic_add_fetch(&xheaps_live, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&xheaps_lock);
+    if (i == XHEAPS_MAX) { free(h); return NULL; }
+    return (HANDLE)h;
+}
+static void xheap_destroy(xheap *h)
+{
+    pthread_mutex_lock(&xheaps_lock);
+    for (int i = 0; i < XHEAPS_MAX; i++) if (xheaps[i] == h) { __atomic_store_n(&xheaps[i], (xheap *)NULL, __ATOMIC_RELEASE); __atomic_sub_fetch(&xheaps_live, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&xheaps_lock);
+    for (xseg *s = h->segs, *n; s; s = n) { n = s->next; tt_VirtualFree(s, 0, MEM_RELEASE); }
+    pthread_mutex_destroy(&h->lock);
+    free(h);
+}
 extern "C" const int32_t __start_tt_peek_table[], __stop_tt_peek_table[];
 /* a fault at one of the inline reads: where to resume, or 0 (async-signal-safe) */
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc)
@@ -570,7 +727,7 @@ extern "C" uintptr_t tt_peek_resume(uintptr_t pc)
  * Besides our blocks, a block from glibc's malloc (Titania code that hands out malloc memory) is
  * accepted when its chunk header is consistent: free() of anything else would abort the process
  * (glibc's "free(): invalid pointer", "double free detected in tcache") or corrupt the heap. */
-enum heap_kind { HEAP_OURS, HEAP_GLIBC, HEAP_BAD, HEAP_NOACCESS };
+enum heap_kind { HEAP_OURS, HEAP_GLIBC, HEAP_BAD, HEAP_NOACCESS, HEAP_EXEC };
 static inline bool heap_owned(const void *p) { size_t w; return tt_peek_word((const size_t *)p - 1, &w) && w == heap_magic(p); }
 /* glibc's tcache key (glibc >= 2.29 marks a block in a tcache with it, next to the free-list link):
  * learnt once from a block freed here; 0 = unknown */
@@ -614,6 +771,7 @@ static inline heap_kind heap_classify(const void *p)
     size_t w;
     if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) return HEAP_NOACCESS;
     if (__builtin_expect(w == heap_magic(p), 1)) return HEAP_OURS;
+    if (w == xheap_magic(p)) return HEAP_EXEC;
     return glibc_chunk(p, w);
 }
 static DWORD heap_kind_error(heap_kind k) { return k == HEAP_NOACCESS ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER; }
@@ -623,6 +781,7 @@ void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 __attribute__((noinline)) static DWORD heap_free_other(void *p, heap_kind k)
 {
     if (k == HEAP_GLIBC) { free(p); return 0; }
+    if (k == HEAP_EXEC) { xh_free(p); return 0; }
     static int warned;
     if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
     return heap_kind_error(k);
@@ -641,13 +800,14 @@ size_t tt_heap_size(const void *p)
 {
     if (!p) return 0;
     heap_kind k = heap_classify(p);
-    if (k == HEAP_OURS) return ((const size_t *)p)[-2];
+    if (k == HEAP_OURS || k == HEAP_EXEC) return ((const size_t *)p)[-2];
     return k == HEAP_GLIBC ? malloc_usable_size((void *)p) : (size_t)-1;
 }
 /* resize one of our blocks without moving it: shrinking always works, growing while glibc's
  * chunk has room (HEAP_REALLOC_IN_PLACE_ONLY; LocalReAlloc of a fixed or locked block) */
 bool tt_heap_resize_in_place(void *p, size_t n)
 {
+    if (p && heap_classify(p) == HEAP_EXEC) return xh_resize_in_place(p, n);
     if (!p || !heap_owned(p) || n > (size_t)-1 - 16) return false;
     if (n > heap_hdr(p)[0] && n + 16 > malloc_usable_size(heap_hdr(p))) return false;
     heap_hdr(p)[0] = n;
@@ -666,6 +826,13 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (q) { memcpy(q, p, old < n ? old : n); free(p); }
         return q;
     }
+    if (k == HEAP_EXEC) {                                           /* stays in its executable heap */
+        size_t old = heap_hdr(p)[0];
+        if (xh_resize_in_place(p, n)) { if (zero_new && n > old) memset((uint8_t *)p + old, 0, n - old); return p; }
+        void *q = xh_alloc(xh_chunk(p)->heap, n, zero_new);
+        if (q) { memcpy(q, p, old < n ? old : n); xh_free(p); }
+        return q;
+    }
     if (__builtin_expect(n > (size_t)-1 - 16, 0)) return NULL;
     size_t old = heap_hdr(p)[0];
     size_t *q = (size_t *)realloc(heap_hdr(p), n + 16);
@@ -677,10 +844,23 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
 void *tt_heap_realloc(void *p, size_t n, bool zero_new) { DWORD e; return heap_realloc_status(p, n, zero_new, &e); }
 
 static WINAPI HANDLE tt_GetProcessHeap(void) { return PROCESS_HEAP; }
-static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { (void)f; (void)i; (void)m; static uintptr_t next = 0x20000; return (HANDLE)(next += 0x10000); }
-static WINAPI BOOL tt_HeapDestroy(HANDLE h) { (void)h; return TRUE; }
+/* (a heap without HEAP_CREATE_ENABLE_EXECUTE is the process heap under another handle) */
+static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m)
+{
+    (void)i; (void)m;
+    if (f & HEAP_CREATE_ENABLE_EXECUTE_) { HANDLE h = xheap_create(); if (!h) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return h; }
+    static uintptr_t next = 0x20000; return (HANDLE)__atomic_add_fetch(&next, 0x10000, __ATOMIC_RELAXED);
+}
+static WINAPI BOOL tt_HeapDestroy(HANDLE h) { if (xheap *x = xheap_of(h)) xheap_destroy(x); return TRUE; }
 extern bool tt_proton_heap_zero, tt_proton_force_laa;
-static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n) { (void)h; void *p = heap_alloc(n, (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero); if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return p; }
+static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
+{
+    bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
+    xheap *x = xheap_of(h);
+    void *p = __builtin_expect(!x, 1) ? heap_alloc(n, zero) : xh_alloc(x, n, zero);
+    if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return p;
+}
 static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
 static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p)
 {
@@ -697,7 +877,7 @@ static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
         heap_kind k = heap_classify(p);
         if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return NULL; }
-        size_t old = k == HEAP_OURS ? heap_hdr(p)[0] : 0;
+        size_t old = k == HEAP_OURS || k == HEAP_EXEC ? heap_hdr(p)[0] : 0;
         if (tt_heap_resize_in_place(p, n)) { if ((flags & HEAP_ZERO_MEMORY) && n > old) memset((uint8_t *)p + old, 0, n - old); return p; }
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
@@ -712,7 +892,7 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
     (void)h; (void)f; size_t w;
     if (!p) return TRUE;
     if (!tt_peek_word((const size_t *)p - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    return ((uintptr_t)p & (sizeof(void *) - 1)) == 0 && w == heap_magic(p);
+    return ((uintptr_t)p & (sizeof(void *) - 1)) == 0 && (w == heap_magic(p) || w == xheap_magic(p));
 }
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
 /* (a no-suspend region: malloc_trim works through every arena under its lock, inside libc all the while; a stop
