@@ -794,7 +794,7 @@ DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pi
 |---|---|---|---|---|
 | `vc2005` | 2005 SP1 MFC security update, 8.0.50727.6195 | IExpress + MSI: `/q:a /c:"msiexec /i vcredist.msi /qn"` | Root 2011 | `Microsoft.VC80.CRT` and `.MFC` in `winsxs` |
 | `vc2008` | 2008 SP1 MFC security update, 9.0.30729.6161 | SFX + `install.exe` + MSI: `/q` | Root 2011 | `Microsoft.VC90.CRT` and `.MFC` in `winsxs` |
-| `vc2010` | 2010 SP1 MFC security update, 10.0.40219.325 | VS setup engine: `/q /norestart` | Root 2011 | `10.0\VC\VCRedist\<arch>` `Installed`=1, msvcr100/msvcp100/mfc100 |
+| `vc2010` | 2010 SP1, 10.0.40219.1 (the installer is the MFC security update; its `.msp` patch to .325 is not applied: `msi.dll` has no patch support yet) | VS setup engine: `/q /norestart` | Root 2011 | `10.0\VC\VCRedist\<arch>` `Installed`=1, msvcr100/msvcp100/mfc100 |
 | `vc2012` | 2012 Update 4, 11.0.61030 | Burn: `/install /quiet /norestart /log` | Microsoft Root Certificate Authority (2001), SHA-1 chain | `11.0\VC\Runtimes\<arch>`, msvcr110/msvcp110/mfc110 |
 | `vc2013` | 2013 Update 5, 12.0.40664 | Burn: the same | Root 2001 | `12.0\VC\Runtimes\<arch>`, msvcr120/msvcp120/mfc120 |
 
