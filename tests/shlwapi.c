@@ -1120,6 +1120,21 @@ static void test_url_canon(void)
     n = 512; a[0] = 'x'; CHECK(UrlCanonicalizeA("", a, &n, 0) == S_OK && !a[0]);
     n = 512; CHECK(UrlCanonicalizeW(L"f\xe8ve://./..", w, &n, 0) == S_OK && WEQ(w, L"f\xe8ve:/") && n == 6);   /* ASCII-only schemes */
 
+    /* review L1: a long path-style file URL stays linear (bug: a full '#' search per separator,
+     * 480 ms for 40 KB); a '#' after ".htm" still switches the remaining separators to '/' */
+    {
+        static char big[40016]; static char bigout[40100]; DWORD t0, ms; int i;
+        strcpy(big, "file:///c:/");
+        for (i = 11; i < 40000; i += 2) { big[i] = 'a'; big[i + 1] = '/'; }
+        big[40000] = 0;
+        n = sizeof bigout; t0 = GetTickCount();
+        CHECK(UrlCanonicalizeA(big, bigout, &n, URL_FILE_USE_PATHURL) == S_OK);
+        ms = GetTickCount() - t0;
+        CHECK(ms < 100 && !strncmp(bigout, "file://c:\\a\\a\\a", 15) && n > 39000);
+    }
+    CANON("file:///c:/a/b.htm#x/y/z", URL_WININET_COMPATIBILITY, "file://c:\\a\\b.htm#x/y/z");
+    CANON("file://a/#c/../d/e", URL_FILE_USE_PATHURL, "file://\\\\a\\d\\e");   /* a '#' removed by ".." no longer counts */
+
     /* UrlCombine */
     COMBINE("http://www.winehq.org/tests/", "../tests3", 0, "http://www.winehq.org/tests3");
     COMBINE("http://www.winehq.org/tests/../tests/", "/tests6/..", 0, "http://www.winehq.org/");
@@ -1143,6 +1158,12 @@ static void test_url_canon(void)
     n = 20; strcpy(a, "x"); CHECK(UrlCombineA("http://base/", "relative", a, &n, 0) == E_POINTER && n == 21 && !strcmp(a, "x"));
     n = 21; CHECK(UrlCombineA("http://base/", "relative", a, &n, 0) == S_OK && n == 20 && !strcmp(a, "http://base/relative"));
     n = 20; wcscpy(w, L"x"); CHECK(UrlCombineW(L"http://base/", L"relative", w, &n, 0) == E_POINTER && n == 21 && WEQ(w, L"x"));
+    /* review M1: a zero-length buffer is never written (bug: bumped to 1, S_OK and a NUL stored), and a
+     * NULL buffer with a count is E_POINTER with the size (bug: S_OK, nothing written) */
+    n = 0; w[0] = 'q'; CHECK(UrlCombineW(L"nobase", L"", w, &n, 0) == E_POINTER && n == 1 && w[0] == 'q');
+    n = 0; a[0] = 'q'; CHECK(UrlCombineA("nobase", "", a, &n, 0) == E_POINTER && n == 1 && a[0] == 'q');
+    n = 64; CHECK(UrlCombineW(L"http://a/b", L"c", NULL, &n, 0) == E_POINTER && n == 11);
+    n = 64; CHECK(UrlCombineA("http://a/b", "c", NULL, &n, 0) == E_POINTER && n == 11);
 
     /* HashData: Pearson hash with Windows' table */
     {

@@ -416,8 +416,24 @@ struct Canon {
     WCHAR slash(WCHAR src) const
     {
         if (src && keeps_backslash()) return src;
-        if (scheme == S_FILE && pathurl && out.find('#') == wstr::npos) return '\\';
+        if (scheme == S_FILE && pathurl && !out_has_hash()) return '\\';
         return '/';
+    }
+    /* whether out holds a '#': only the part appended since the last call is searched (out only grows
+     * or shrinks at its end), so long path-style file URLs stay linear (review L1; bug: a full search
+     * per separator) */
+    mutable size_t hash_scanned = 0, hash_at = wstr::npos;
+    /* after out lost its tail: what was scanned or found there is gone */
+    void out_shrunk()
+    {
+        if (hash_at != wstr::npos && hash_at >= out.size()) hash_at = wstr::npos;
+        if (hash_scanned > out.size()) hash_scanned = out.size();
+    }
+    bool out_has_hash() const
+    {
+        if (hash_at == wstr::npos) hash_at = out.find('#', hash_scanned);
+        hash_scanned = out.size();
+        return hash_at != wstr::npos;
     }
     void run(const WCHAR *url);
 };
@@ -563,6 +579,7 @@ void Canon::run(const WCHAR *url)
                 } else {
                     if (out.size() > root) out.pop_back();
                     while (out.size() > root && !sep(out.back())) out.pop_back();
+                    out_shrunk();
                     src += 2;
                     if (is_slash(*src)) src++;
                     continue;
@@ -895,11 +912,13 @@ static WINAPI HRESULT tt_UrlCanonicalizeA(const char *url, char *out, DWORD *len
 }
 
 /* UrlCombine: out may be NULL to ask for the size (E_POINTER) */
-static HRESULT combine_out(const wstr &pre, DWORD flags, wstr &r, DWORD *len)
+/* no buffer counts as zero units: E_POINTER and the size (bug: a zero-length buffer was bumped to
+ * one unit and got a NUL; a NULL buffer with a count "succeeded" with nothing written) */
+static HRESULT combine_out(const wstr &pre, DWORD flags, wstr &r, DWORD *len, bool have_out)
 {
-    if (!*len) *len = 1;
     canonicalize(pre.c_str(), flags & ~F_FILE_USE_PATHURL, r);
-    if (r.size() >= *len) { *len = (DWORD)r.size() + 1; return E_POINTER; }
+    DWORD cap = have_out ? *len : 0;
+    if (r.size() >= cap) { *len = (DWORD)r.size() + 1; return E_POINTER; }
     *len = (DWORD)r.size();
     return S_OK;
 }
@@ -908,8 +927,8 @@ static WINAPI HRESULT tt_UrlCombineW(const WCHAR *base, const WCHAR *rel, WCHAR 
     if (!base || !rel || !len) return E_INVALIDARG;
     wstr pre, r;
     combine(base, rel, flags, pre);
-    HRESULT hr = combine_out(pre, flags, r, len);
-    if (hr == S_OK && out) put(out, r.c_str(), r.size(), r.size() + 1);
+    HRESULT hr = combine_out(pre, flags, r, len, out != nullptr);
+    if (hr == S_OK) put(out, r.c_str(), r.size(), r.size() + 1);
     return hr;
 }
 static WINAPI HRESULT tt_UrlCombineA(const char *base, const char *rel, char *out, DWORD *len, DWORD flags)
@@ -917,8 +936,8 @@ static WINAPI HRESULT tt_UrlCombineA(const char *base, const char *rel, char *ou
     if (!base || !rel || !len) return E_INVALIDARG;
     wstr pre, r;
     combine(bytes_to_w(base).c_str(), bytes_to_w(rel).c_str(), flags, pre);
-    HRESULT hr = combine_out(pre, flags, r, len);
-    if (hr == S_OK && out) { std::string a = w_to_bytes(r); put(out, a.c_str(), a.size(), a.size() + 1); }
+    HRESULT hr = combine_out(pre, flags, r, len, out != nullptr);
+    if (hr == S_OK) { std::string a = w_to_bytes(r); put(out, a.c_str(), a.size(), a.size() + 1); }
     return hr;
 }
 
