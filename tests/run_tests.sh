@@ -311,6 +311,8 @@ rm -rf "$HIDDIR"
 DRMDIR=$(mktemp -d)
 run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
 run "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
+run "dwm resume (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
+run "dwm resume with slow clock reads and without the tick updater (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
 run "pace (commit pacing of GDI frames: the queueing logic on synthetic times, hook misuse, a window without a compositor)" "PACE OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe"
 rm -rf "$DRMDIR"
 # a real kernel HID device through /dev/uhid (HIDIOC* feature/input/output reports); needs access to
@@ -582,7 +584,9 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
     weston --backend=headless --renderer=$WR --width=1280 --height=720 --refresh-rate=144000 --socket=titania-weston144-$$ --idle-time=0 >/dev/null 2>&1 &
     WPID=$!; sleep 2
     if kill -0 $WPID 2>/dev/null; then
-        run "dwm on Weston at 144 Hz (presentation feedback anchors the vblank grid)" "DWM WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe wayland 144
+        # an hour of host suspend before the start: the compositor's CLOCK_MONOTONIC feedback is reported in QPC time (CLOCK_BOOTTIME)
+        run "dwm on Weston at 144 Hz (presentation feedback anchors the vblank grid; after a host suspend)" "DWM WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe wayland 144
+        run "dwm resume on Weston at 144 Hz (a simulated host resume while presenting: feedback, grid and QPC stay consistent)" "DWM RESUME OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe resume wayland 144
         # commit pacing of GDI frames (TITANIA_COMMIT_PACING): off by default, fifo-v1 barriers, commit-timing-v1
         # timestamps, both, and only the bookkeeping; each uses what the compositor has (Weston 15: both protocols)
         run "pace off by default on Weston at 144 Hz (no protocol objects, no bookkeeping)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe wayland 144 off

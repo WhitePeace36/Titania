@@ -10,6 +10,10 @@
  *   dwm.exe multi        two outputs (kwin_wayland --virtual --output-count 2): each VidPn source
  *                        has its own grid (injected 144 Hz on DISPLAY2 next to DISPLAY1's 60 Hz)
  *
+ *   dwm.exe resume [wayland HZ]   under TITANIA_TEST_SUSPEND_OFFSET_MS=N@T: the host "resumes" from a
+ *                        suspend while the test paces on vblanks; QueryPerformanceCounter jumps by it
+ *                        (as on Windows), the vblank grid in QPC time follows, the counter does not jump
+ *
  * Headless and multi also change the output's mode under the running counter and inject feedback
  * no vblank can have (future timestamps, absurd periods, non-vsync presents only): cRefresh never
  * decreases. multi: DwmFlush and DwmGetCompositionTimingInfo follow the focus window's output.
@@ -814,6 +818,161 @@ static void test_reanchor_wait(void)
     CHECK(!"re-anchor test: never in time");
 }
 
+/* ---------------------------------------------------------------- a host resume under the grid
+ * QueryPerformanceCounter counts the time the host was suspended (CLOCK_BOOTTIME), the compositor's
+ * presentation times and the vblank grid do not (CLOCK_MONOTONIC). TITANIA_TEST_SUSPEND_OFFSET_MS=600000@T
+ * lets ten minutes of suspend appear while this loop paces on vblanks. The unbiased interrupt time does
+ * not jump: it measures the waits and the vblank counter's rate.
+ * Bug (with QPC on CLOCK_BOOTTIME): qpcVBlank and qpcCompose stayed on the compositor's clock, the whole
+ * suspend behind QPC, so qpcVBlank + k * qpcRefreshPeriod predicted vblanks ten minutes in the past. */
+static ULONGLONG unbiased(void)
+{
+    static void (WINAPI *quitp)(ULONGLONG *);
+    if (!quitp) {
+        HMODULE kb = GetModuleHandleA("kernelbase.dll"); if (!kb) kb = GetModuleHandleA("kernel32.dll");
+        quitp = (void *)GetProcAddress(kb, "QueryUnbiasedInterruptTimePrecise");
+        if (!quitp) { CHECK(!"QueryUnbiasedInterruptTimePrecise"); ExitProcess(1); }
+    }
+    ULONGLONG t = 0; quitp(&t); return t;
+}
+/* The conversion checks the suspended time against the clocks in the call itself: the first query after the
+ * resume is right, whatever the tick updater has done by then (bug of an earlier version: the updater
+ * published the value at its next tick, and queries until then were converted with the old one). */
+struct resume_st {
+    LONGLONG gap, period, off0, u_start, u_jump, u;   /* u: the unbiased time of the last sample */
+    LONGLONG slack;   /* how far behind QPC a converted time may be: the tick rounding and a tick of the suspended time's */
+    int jumped, bad_vblank, bad_compose;
+    DWM_TIMING_INFO t;
+};
+/* one timing query between two QPC readings; 0: the query failed */
+static int resume_sample(struct resume_st *r)
+{
+    LONGLONG q0 = qpc();
+    int ok = timing(&r->t);
+    LONGLONG q1 = qpc();
+    r->u = (LONGLONG)unbiased();
+    if (!ok) return 0;
+    if (!r->jumped && (q1 - r->u) - r->off0 >= r->gap / 2) { r->jumped = 1; r->u_jump = r->u; }
+    /* the last vblank: at or before now, less than a period ago, on QPC's clock (also when the resume
+     * falls between the two QPC readings: then it is after the first). A converted time is never ahead of
+     * QPC and at most a tick behind. */
+    r->bad_vblank += (LONGLONG)r->t.qpcVBlank > q1 || (LONGLONG)r->t.qpcVBlank <= q0 - r->period - r->slack;
+    /* the last present: not in the future, and no older than this test (plus a second) */
+    r->bad_compose += (LONGLONG)r->t.qpcCompose > q1 || q0 - (LONGLONG)r->t.qpcCompose > (r->u - r->u_start) + 10000000;
+    return 1;
+}
+static void test_resume(int wayland)
+{
+    const LONGLONG gap = 600000LL * 10000, P = 6944444;
+    LONGLONG in[4], out[6];
+    HWND h = NULL; MSG msg;
+    if (wayland) {
+        WNDCLASSA wc = { 0 };
+        wc.lpfnWndProc = paint_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "dwmresume";
+        RegisterClassA(&wc);
+        h = CreateWindowA("dwmresume", "dwm", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
+        CHECK(h != NULL);
+    } else if (p_hook) {   /* a 144 Hz output, its last vblank just now (in QPC time, as every hook time) */
+        in[0] = qpc() * 100 - 1000; in[1] = P; in[2] = 0; in[3] = 1;
+        CHECK(p_hook(0, in, out) && out[4] == 1 && out[0] == P);
+    }
+    DWM_TIMING_INFO t, pt;
+    CHECK(timing(&pt));
+    const LONGLONG period = (LONGLONG)pt.qpcRefreshPeriod;
+    KMT_WAITFORVBLANK w = { adapter, 0, source0 };
+    KMT_GETSCANLINE s = { adapter, source0 };
+    LONGLONG u_start = (LONGLONG)unbiased(), u_prev = u_start, longest = 0, u_end = u_start;
+    struct resume_st r; memset(&r, 0, sizeof r);
+    r.gap = gap; r.period = period; r.u_start = u_start; r.off0 = qpc() - u_start;
+    /* under TITANIA_TEST_SLOW_CLOCK_US (clock reads as slow as hpet's) the suspended time is known to about a clock read */
+    char slow[16]; r.slack = 3;
+    if (GetEnvironmentVariableA("TITANIA_TEST_SLOW_CLOCK_US", slow, sizeof slow)) r.slack += atoi(slow) * 20;
+    ULONGLONG c_start = pt.cRefresh;
+    int n = 0, n_after = 0, back = 0, cjump = 0, early = 0, bad_scan = 0, bad_wait = 0, spun = 0, spin_samples = 0;
+    /* the resume comes 1500 ms after the process started: around then the timing info is queried in a tight
+     * loop instead of once per vblank, so the first queries after the resume are seen */
+    FILETIME fc, fe, fk, fu, fnow;
+    CHECK(GetProcessTimes(GetCurrentProcess(), &fc, &fe, &fk, &fu));
+    GetSystemTimeAsFileTime(&fnow);
+    LONGLONG age0 = (LONGLONG)(((ULONGLONG)fnow.dwHighDateTime << 32 | fnow.dwLowDateTime) - ((ULONGLONG)fc.dwHighDateTime << 32 | fc.dwLowDateTime));
+    for (;;) {
+        LONGLONG age = age0 + ((LONGLONG)unbiased() - u_start);
+        if (!spun && !r.jumped && age >= 13500000 && age < 18000000) {
+            spun = 1;
+            LONGLONG su = (LONGLONG)unbiased(), u = su;
+            while (u - su < 5000000 && !(r.jumped && u - r.u_jump > 300000)) {   /* until 30 ms after the resume */
+                if (!resume_sample(&r)) { CHECK(!"timing info"); break; }
+                spin_samples++;
+                u = (LONGLONG)unbiased();
+            }
+            pt = r.t; u_prev = r.u;
+        }
+        if (wayland) {
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+            InvalidateRect(h, NULL, FALSE);
+            UpdateWindow(h);
+        }
+        LONGLONG ua = (LONGLONG)unbiased();
+        if (n & 1) bad_wait += p_wait(&w) != 0; else bad_wait += DwmFlush() != S_OK;
+        LONGLONG ub = (LONGLONG)unbiased();
+        if (!resume_sample(&r)) { CHECK(!"timing info"); break; }
+        t = r.t;
+        if (ub - ua > longest) longest = ub - ua;
+        /* the counter: never back, at least one more after every wait, and no more than the vblanks that
+         * passed between the two queries */
+        if (t.cRefresh < pt.cRefresh) back++;
+        if (t.cRefresh == pt.cRefresh) early++;
+        if ((LONGLONG)(t.cRefresh - pt.cRefresh) > (r.u - u_prev) / period + 3) cjump++;
+        if (p_scanline(&s) != 0 || s.ScanLine > 0xffff) bad_scan++;
+        pt = t; u_prev = r.u; u_end = ub; n++;
+        if (r.jumped) n_after++;
+        if (r.jumped && ub - r.u_jump > 3000000) break;    /* 300 ms after the resume */
+        if (ub - u_start > 100000000) break;           /* 10 s: it never came */
+    }
+    printf("resume: %d waits (%d after the resume), longest %.2f ms, %llu vblanks in %.1f ms\n", n, n_after, longest / 1e4,
+           (unsigned long long)(pt.cRefresh - c_start), (u_end - u_start) / 1e4);
+    printf("resume: %d queries in the tight loop, %d wrong vblank times, %d wrong present times\n", spin_samples, r.bad_vblank, r.bad_compose);
+    CHECK(r.jumped && n_after >= 5);
+    CHECK(spun && spin_samples > 100);
+    CHECK(bad_wait == 0 && bad_scan == 0);
+    CHECK(r.bad_vblank == 0);    /* never, also not in the first queries after the resume */
+    CHECK(r.bad_compose == 0);
+    CHECK(back == 0 && cjump == 0);
+    /* every wait returns on a vblank the counter had not counted before, also when feedback re-anchors
+     * the grid while it sleeps (bug: a wait could return twice within one counted vblank, see test_reanchor_wait) */
+    CHECK(early == 0);
+    CHECK(longest < 5000000);   /* no wait stalled (0.5 s: load) */
+    /* the counter ran at the refresh rate throughout: ten minutes are 86400 vblanks at 144 Hz */
+    LONGLONG want = (u_end - u_start) / period, got = (LONGLONG)(pt.cRefresh - c_start);
+    CHECK(got >= want - 3 - want / 50 && got <= want + 3 + want / 50);
+    /* QPC and GetTickCount went through the resume together */
+    LONGLONG qa = qpc(); ULONGLONG tick = GetTickCount64(); LONGLONG qb = qpc();
+    CHECK(tick >= (ULONGLONG)qa / 10000 && tick <= (ULONGLONG)qb / 10000);
+    /* feedback after the resume (the hook takes QPC times): the grid is anchored where it says, the timing
+     * info reports that vblank on QPC's clock.
+     * Bug (with QPC on CLOCK_BOOTTIME): a time ten minutes ahead of the compositor's clock is no vblank at all. */
+    if (!wayland && p_hook) {
+        CHECK(p_hook(0, NULL, out));
+        LONGLONG presents = out[3], count = out[2];
+        LONGLONG now = qpc() * 100;
+        in[0] = now - 1000; in[1] = P; in[2] = 0; in[3] = 1;
+        CHECK(p_hook(0, in, out) && out[4] == 1 && out[3] == presents + 1 && out[2] >= count);
+        CHECK(out[1] >= in[0] && (out[1] - in[0]) % P == 0 && qpc() * 100 - out[1] < P + 2000000);
+        CHECK(timing(&t));
+        CHECK(on_grid((LONGLONG)t.qpcVBlank, in[0] / 100, P / 100) && (LONGLONG)t.qpcVBlank <= qpc());
+        CHECK((LONGLONG)t.qpcCompose >= in[0] / 100 - 1 && (LONGLONG)t.qpcCompose <= qpc());
+    }
+    if (wayland) {
+        if (p_hook && p_hook(0, NULL, out)) {
+            printf("feedback: %lld presents, anchored %lld, period %lld ns\n", out[3], out[4], out[0]);
+            CHECK(out[3] > 10 && out[4] == 1);
+            /* the compositor's last present, as the timing info has it: within the last 100 ms of QPC */
+            CHECK(timing(&t) && qpc() - (LONGLONG)t.qpcCompose < 1000000);
+        }
+        DestroyWindow(h);
+    }
+}
+
 /* DwmFlush and DwmGetCompositionTimingInfo describe one monitor: the focus window's.
  * Bug: the timing info was always monitor 0's while DwmFlush waited on the focus window's
  * monitor: with focus on the other output, qpcVBlank + qpcRefreshPeriod predicted another grid
@@ -882,6 +1041,12 @@ int main(int argc, char **argv)
         UINT hz = argc > 2 ? (UINT)atoi(argv[2]) : 60;
         test_wayland(hz);
         if (!fails) printf("DWM WAYLAND OK\n");
+        return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "resume")) {
+        int wayland = argc > 2 && !strcmp(argv[2], "wayland");
+        test_resume(wayland);
+        if (!fails) printf("DWM RESUME OK\n");
         return fails;
     }
     if (argc > 1 && !strcmp(argv[1], "multi")) {

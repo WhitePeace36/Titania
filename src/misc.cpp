@@ -871,8 +871,11 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n) { (void)h; (void)a; (void)v; (void)n; return S_OK; }
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m) { (void)h; (void)m; return S_OK; }
 static WINAPI LONG tt_DwmEnableMMCSS(BOOL e) { (void)e; return S_OK; }
-/* DWM_TIMING_INFO (pack 1, 292 bytes): the vblank grid DwmFlush waits on (dwm_monitor) in QPC
- * units (Titania's QPC is CLOCK_MONOTONIC in 100 ns). Since Windows 8.1 hwnd must be NULL. Integer rates are {Hz, 1} as
+/* DWM_TIMING_INFO (pack 1, 292 bytes): the vblank grid DwmFlush waits on (dwm_monitor) as QPC
+ * values. The grid is kept on CLOCK_MONOTONIC (the compositor's clock, vblank.cpp); QPC is CLOCK_BOOTTIME
+ * and counts host suspend, so the times are shifted by the suspended time (tt_suspend_bias_ns_at: checked
+ * against the clocks in the call, so the first query after a resume is right; bug: after a
+ * resume qpcVBlank and qpcCompose lay the whole suspend behind QueryPerformanceCounter). Since Windows 8.1 hwnd must be NULL. Integer rates are {Hz, 1} as
  * Windows reports them, fractional ones {mHz, 1000}. The composition fields follow the refresh
  * (the compositor composes once per vblank). */
 #pragma pack(push, 1)
@@ -896,22 +899,25 @@ static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
     if (ti->cbSize != sizeof *ti) return (LONG)0x88980090;   /* MILERR_MISMATCHED_SIZE */
     if (h) return E_INVALIDARG;
     tt_vblank_info v;
-    tt_vblank_query(dwm_monitor(), tt_vblank_now(), &v);
+    int64_t now = tt_vblank_now();
+    tt_vblank_query(dwm_monitor(), now, &v);
     memset(ti, 0, sizeof *ti);
     ti->cbSize = sizeof *ti;
     UINT num = v.refresh_mhz % 1000 ? (UINT)v.refresh_mhz : (UINT)(v.refresh_mhz / 1000), den = v.refresh_mhz % 1000 ? 1000 : 1;
     ti->rateRefresh[0] = ti->rateCompose[0] = num;
     ti->rateRefresh[1] = ti->rateCompose[1] = den;
     ti->qpcRefreshPeriod = (ULONGLONG)(v.period_ns / 100);
-    ti->qpcVBlank = (ULONGLONG)(v.last_ns / 100);
+    int64_t bias = tt_suspend_bias_ns_at(now);   /* one reading for both: their distance is the grid's */
+    ti->qpcVBlank = (ULONGLONG)((v.last_ns + bias) / 100);
     ti->cRefresh = v.count;
-    ti->qpcCompose = (ULONGLONG)((v.present_ns > 0 ? v.present_ns : v.last_ns) / 100);
+    ti->qpcCompose = (ULONGLONG)(((v.present_ns > 0 ? v.present_ns : v.last_ns) + bias) / 100);
     ti->cFrame = v.presents;
     return S_OK;
 }
 /* the test hook (TITANIA_TEST_HOOKS=1): feedback for monitor mon as a wp_presentation event would
- * give it (in: CLOCK_MONOTONIC ns, refresh ns, msc, vsync; NULL: none), then that monitor's state
- * now (out: period ns, last vblank ns, count, presents, anchored, refresh mHz).
+ * give it (in: its time in ns, refresh ns, msc, vsync; NULL: none), then that monitor's state
+ * now (out: period ns, last vblank ns, count, presents, anchored, refresh mHz). The times are on the
+ * test's clock, QueryPerformanceCounter (* 100): shifted from and to the compositor's CLOCK_MONOTONIC here.
  * mon | 0x10000: a mode change instead, in[0] the new refresh in mHz as wl_output.mode gives it
  * (-1 restores the mode the monitor had at the first such call); mon | 0x20000: the same, seen
  * by a reader before the event thread told vblank.cpp. mon | 0x40000: out[0] is the monitor
@@ -932,11 +938,11 @@ static WINAPI BOOL tt_TitaniaVblankTest(int mon, const LONGLONG *in, LONGLONG *o
         if (!saved[mon]) { saved[mon] = 1; saved_mhz[mon] = m->refresh_mhz; }
         m->refresh_mhz = in[0] == -1 ? saved_mhz[mon] : (int)in[0];
         if (op == 0x10000) tt_vblank_mode(m->output, m->refresh_mhz);
-    } else if (in) tt_vblank_feedback(m->output, in[0], in[1], (uint64_t)in[2], in[3] != 0);
+    } else if (in) tt_vblank_feedback(m->output, in[0] - tt_suspend_bias_ns(), in[1], (uint64_t)in[2], in[3] != 0);
     if (out) {
         tt_vblank_info v;
         tt_vblank_query(mon, tt_vblank_now(), &v);
-        out[0] = v.period_ns; out[1] = v.last_ns; out[2] = (LONGLONG)v.count; out[3] = (LONGLONG)v.presents;
+        out[0] = v.period_ns; out[1] = v.last_ns + tt_suspend_bias_ns(); out[2] = (LONGLONG)v.count; out[3] = (LONGLONG)v.presents;
         out[4] = v.anchored; out[5] = v.refresh_mhz;
     }
     return TRUE;
