@@ -1146,6 +1146,22 @@ int main(void)
     CHECK(txt == 1 && total == 1);
     CHECK(NtQueryDirectoryFile(d, NULL, NULL, NULL, &io, buf, sizeof buf, 1, FALSE, NULL, FALSE) == (NTSTATUS)0x80000006);   /* STATUS_NO_MORE_FILES */
     NtClose(d);
+    {   /* The enumeration position belongs to the handle, whatever tag bits (the low two) a call passes. Bug: it
+         * was kept under the raw value: h|1 started a second enumeration, and NtClose(h|1) left h's position
+         * behind for the next object that got the slot. */
+        WCHAR first[64], second[64], again[64]; HANDLE d2;
+        CHECK(NtCreateFile(&d, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1, 0x1 | 0x20, NULL, 0) == 0);
+#define ONE_ENTRY(h, out) (NtQueryDirectoryFile(h, NULL, NULL, NULL, &io, buf, sizeof buf, 1, TRUE, NULL, FALSE) == 0 && \
+                           (memset(out, 0, sizeof out), memcpy(out, buf + 64, *(ULONG *)(buf + 60) < 126 ? *(ULONG *)(buf + 60) : 126), 1))
+        CHECK(ONE_ENTRY(d, first));
+        CHECK(ONE_ENTRY((HANDLE)((ULONG_PTR)d | 1), second) && wcscmp(first, second));     /* it goes on, it does not start over */
+        CHECK(NtClose((HANDLE)((ULONG_PTR)d | 3)) == 0);
+        CHECK(NtClose(d) == (NTSTATUS)0xC0000008);                                           /* closed: STATUS_INVALID_HANDLE */
+        CHECK(NtCreateFile(&d2, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1, 0x1 | 0x20, NULL, 0) == 0);
+        CHECK(ONE_ENTRY(d2, again) && !wcscmp(first, again));                                 /* a new handle (the same slot, usually) starts at the beginning */
+        NtClose(d2);
+#undef ONE_ENTRY
+    }
     BOOLEAN del = TRUE;
     CHECK(NtSetInformationFile(f, &io, &del, 1, 13) == 0);
     CHECK(NtClose(f) == 0 && GetFileAttributesW(L"ntdir\\renamed.txt") == INVALID_FILE_ATTRIBUTES);

@@ -310,7 +310,7 @@ static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUT
 static WINAPI NTSTATUS_ tt_NtClose(HANDLE h)
 {
     FN(ch, "kernel32", CloseHandle, BOOL (WINAPI *CloseHandle_t)(HANDLE));
-    if (h) { tt::ScopedLock l(dir_lock); if (dirs) dirs->erase(h); }
+    if (h) { tt::ScopedLock l(dir_lock); if (dirs) dirs->erase(tt_handle_untag(h)); }   /* (bug: NtClose(h|1) left h's cursor for the next object in that slot) */
     return ch(h) ? ST_SUCCESS : ST_INVALID_HANDLE;
 }
 
@@ -554,7 +554,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     switch (cls) { case 1: fixed = 64; break; case 2: fixed = 68; break; case 3: fixed = 94; break; case 12: fixed = 12; break; case 37: fixed = 104; break; case 38: fixed = 80; break; default: return io->Status = ST_INVALID_INFO_CLASS; }
     tt::ScopedLock l(dir_lock);
     if (!dirs) dirs = new std::unordered_map<HANDLE, dir_cursor>();
-    dir_cursor &c = (*dirs)[h];
+    dir_cursor &c = (*dirs)[tt_handle_untag(h)];   /* (bug: h|1 got a second cursor and started over) */
     bool first = !c.started;
     if (!c.started || restart) {
         c = dir_cursor(); c.started = true;

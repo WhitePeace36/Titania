@@ -137,12 +137,18 @@ int main(void)
     CHECK(WaitForSingleObject(cn, 0) == WAIT_TIMEOUT);
     touch(L"d.txt", NULL);
     CHECK(WaitForSingleObject(cn, 2000) == WAIT_OBJECT_0);
-    CHECK(FindNextChangeNotification(cn));
+    /* the low two bits of a handle value are tag bits. Bug: the notification was looked up by the raw value, so
+     * a tagged handle failed with ERROR_INVALID_HANDLE */
+    CHECK(FindNextChangeNotification((HANDLE)((ULONG_PTR)cn | 1)));
     Sleep(100);
     CHECK(WaitForSingleObject(cn, 0) == WAIT_TIMEOUT);
     path(p, L"d.txt"); DeleteFileW(p);
     CHECK(WaitForSingleObject(cn, 2000) == WAIT_OBJECT_0);
-    CHECK(FindCloseChangeNotification(cn));
+    CHECK(FindCloseChangeNotification((HANDLE)((ULONG_PTR)cn | 2)));
+    SetLastError(0xdeadbeef);
+    CHECK(!FindNextChangeNotification(cn) && GetLastError() == ERROR_INVALID_HANDLE);    /* closed */
+    SetLastError(0xdeadbeef);
+    CHECK(!FindCloseChangeNotification(cn) && GetLastError() == ERROR_INVALID_HANDLE);
     path(p, L"nope\\x");
     CHECK(FindFirstChangeNotificationW(p, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME) == INVALID_HANDLE_VALUE);
 

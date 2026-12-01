@@ -679,6 +679,9 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags);   /* child: an in
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
 void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a section handle (0: unrestricted) */
 DWORD tt_handle_access(HANDLE h);
+/* The low two bits of a handle value are tag bits the program may set: h, h|1, h|2, h|3 name one handle.
+ * Code that keys its own tables by handle value uses this (pseudo handles, negative, have no tags). */
+static inline HANDLE tt_handle_untag(HANDLE h) { return (intptr_t)h < 0 ? h : (HANDLE)((uintptr_t)h & ~(uintptr_t)3); }
 void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectoryChangesW state */
 bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
 void tt_named_register(tt_object *o);           /* sync.cpp: index a named object for lookups by name */

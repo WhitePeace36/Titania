@@ -173,7 +173,9 @@ int main(int argc, char **argv)
     SIZE_T sz = 0; InitializeProcThreadAttributeList(NULL, 1, 0, &sz);
     LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, sz);
     CHECK(InitializeProcThreadAttributeList(al, 1, 0, &sz));
-    CHECK(UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &a, sizeof a, NULL, NULL));
+    /* (the handle is listed with a tag bit set: bug, such a handle was skipped and the child did not get it) */
+    HANDLE a_tagged = (HANDLE)((ULONG_PTR)a | 1);
+    CHECK(UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &a_tagged, sizeof a_tagged, NULL, NULL));
     STARTUPINFOEXA six = { 0 }; six.StartupInfo.cb = sizeof six; six.lpAttributeList = al;
     snprintf(args, sizeof args, "list %p %p", a, b);
     DWORD lc = finish(run(args, TRUE, &six, EXTENDED_STARTUPINFO_PRESENT));

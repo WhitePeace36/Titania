@@ -395,7 +395,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         if (!listed) { HANDLE buf[4096]; int n = tt_handle_enum(buf, 4096, true); hs.assign(buf, buf + n); }
         for (HANDLE h : hs) {
             tt_inherit_entry e; int fd; std::string path;
-            if ((uintptr_t)h & 3 || !tt_object_export(h, &e, &fd, &path)) continue;
+            h = tt_handle_untag(h);   /* (bug: a tagged handle in PROC_THREAD_ATTRIBUTE_HANDLE_LIST was skipped) */
+            if ((intptr_t)h < 0 || !tt_object_export(h, &e, &fd, &path)) continue;
             if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
             if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
             inh.push_back(e);

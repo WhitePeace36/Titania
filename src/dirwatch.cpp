@@ -369,7 +369,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationA(const char *path, BOOL subt
 static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
 {
     pthread_mutex_lock(&dw_lock);
-    auto it = notify_handles.find(h);
+    auto it = notify_handles.find(tt_handle_untag(h));   /* (bug: a tagged handle, h|1, was ERROR_INVALID_HANDLE) */
     if (it == notify_handles.end()) { pthread_mutex_unlock(&dw_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_dirwatch *w = it->second;
     if (w->again) w->again = false;   /* changed again since the last wait: stays signaled */
@@ -383,7 +383,7 @@ static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
 static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
 {
     pthread_mutex_lock(&dw_lock);
-    auto it = notify_handles.find(h);
+    auto it = notify_handles.find(tt_handle_untag(h));
     if (it == notify_handles.end()) { pthread_mutex_unlock(&dw_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     watch_free_locked(it->second);
     notify_handles.erase(it);
