@@ -119,6 +119,7 @@ rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
+run "rtl race (16 threads read an unbuilt export directory while being suspended and resumed: built once, nobody stuck)" "RTL RACE OK" env TITANIA_STRICT=1 ../titania rtl.exe race
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
 run "MessageBox (a modal dialog: buttons, icons, default button, modality, topmost, Ctrl+C, Help, timeout, errors)" "MSGBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
 run "MessageBox answered at once without a compositor or with TITANIA_MSGBOX=auto" "MSGBOX AUTO OK" env -u WAYLAND_DISPLAY -u TITANIA_MSGBOX TITANIA_STRICT=1 ../titania dialog.exe msgbox-auto

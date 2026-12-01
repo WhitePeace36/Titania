@@ -1265,8 +1265,41 @@ static void test_int64_helpers(void)
 }
 #endif
 
-int main(void)
+/* review 88 L1: the directory is built in the fault handler of the first reader. 16 threads read kernelbase's
+ * untouched directory at once while the main thread suspends and resumes them: every thread must get the right
+ * function and finish (the builder cannot be left suspended halfway with the others spinning on it) */
+static HANDLE race_go;
+static volatile LONG race_ok;
+static DWORD WINAPI race_reader(void *p)
 {
+    (void)p;
+    WaitForSingleObject(race_go, INFINITE);
+    DWORD d = 1;
+    ULONGLONG (WINAPI *tick)(void) = (ULONGLONG (WINAPI *)(void))export_by_walk(GetModuleHandleA("kernelbase.dll"), "GetTickCount64", &d);
+    if (tick && !d && export_target((void *)tick) == (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "GetTickCount64")
+        && tick() - GetTickCount64() + 1000 <= 2000) InterlockedIncrement(&race_ok);
+    return 0;
+}
+static int export_dir_race(void)
+{
+    HANDLE th[16];
+    race_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    LoadLibraryA("kernelbase.dll");
+    for (int i = 0; i < 16; i++) th[i] = CreateThread(NULL, 0, race_reader, NULL, 0, NULL);
+    SetEvent(race_go);
+    for (int r = 0; r < 200; r++) {
+        HANDLE t = th[r % 16];
+        if (SuspendThread(t) != (DWORD)-1) ResumeThread(t);
+    }
+    CHECK(WaitForMultipleObjects(16, th, TRUE, 20000) == WAIT_OBJECT_0);
+    CHECK(race_ok == 16);
+    if (!fails) printf("RTL RACE OK\n");
+    return fails != 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "race")) return export_dir_race();
     test_builtin_export_dir();
     nt = GetModuleHandleA("ntdll.dll");
     LoadLibraryA("advapi32.dll");

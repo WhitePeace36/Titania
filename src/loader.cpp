@@ -6,6 +6,8 @@
 #include "titania.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <linux/futex.h>
+#include <limits.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -632,8 +634,11 @@ static bool is_code(const void *fn) { return (const char *)fn >= __executable_st
 /* the unix-library and path helpers Proton's components look up by name (__wine_unix_call, wine_get_unix_file_name,
  * ...): GetProcAddress resolves them, a directory of Windows' DLLs does not list them */
 static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7); }
+/* The directory is built in the SIGSEGV handler of the thread that first reads it (on the 64 KiB alternate stack):
+ * no malloc, no STL, no locks (review 88 L1). Scratch memory comes from mmap. */
+struct dir_scratch { const tt_export **ex; size_t n, cap; };
 /* the exports builtin_lookup_scan(dll) finds, in its order (first wins) */
-static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bool (*keep)(const char *))
+static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const char *))
 {
     const char *group = builtin_group(lname);
     for (int pass = 0; pass < 3; pass++)
@@ -642,49 +647,29 @@ static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bo
                       : pass == 1 ? group && strcmp(group, lname) && !strcmp(t->dll, group)
                       : group && builtin_group(t->dll) && !strcmp(builtin_group(t->dll), group);
             if (!take) continue;
-            for (size_t i = 0; i < t->count; i++)
-                if (t->exports[i].name[0] != '#' && t->exports[i].fn && !wine_internal_name(t->exports[i].name) && (!keep || keep(t->exports[i].name))) ex.push_back(&t->exports[i]);
+            for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
+                const tt_export *e = &t->exports[i];
+                if (e->name[0] == '#' || !e->fn || wine_internal_name(e->name) || (keep && !keep(e->name))) continue;
+#ifdef __x86_64__
+                if (!is_code(e->fn)) continue;   /* a thunk cannot stand for data */
+#endif
+                sc.ex[sc.n++] = e;
+            }
         }
 }
 static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n); }
 static bool ntdll_crt_name(const char *n) { return n[0] == '_' || (n[0] >= 'a' && n[0] <= 'z'); }
-/* the directory for RVA `at` with AddressOfFunctions left zero: fns[i] is the address name i resolves to */
-static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at, std::vector<void *> &fns)
+/* by name; equal names keep their scan order (the first is the one GetProcAddress takes): shell sort on (name, position) */
+static bool dir_before(const tt_export *a, size_t ia, const tt_export *b, size_t ib) { int c = strcmp(a->name, b->name); return c < 0 || (!c && ia < ib); }
+static void dir_sort(const tt_export **ex, size_t *pos, size_t n)
 {
-    std::vector<uint8_t> out;
-    if (!has_export_dir(lname)) return out;
-    std::vector<const tt_export *> ex;
-    scan_order(lname, ex, !strcmp(lname, "kernel32") ? not_kernelbase_only : nullptr);
-    if (!strcmp(lname, "ntdll")) scan_order("msvcrt", ex, ntdll_crt_name);
-    if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", ex, nullptr);
-#ifdef __x86_64__
-    ex.erase(std::remove_if(ex.begin(), ex.end(), [](const tt_export *e) { return !is_code(e->fn); }), ex.end());   /* a thunk cannot stand for data */
-#endif
-    if (ex.empty()) return out;
-    /* one entry per name: the one GetProcAddress takes */
-    std::stable_sort(ex.begin(), ex.end(), [](const tt_export *a, const tt_export *b) { return strcmp(a->name, b->name) < 0; });
-    ex.erase(std::unique(ex.begin(), ex.end(), [](const tt_export *a, const tt_export *b) { return !strcmp(a->name, b->name); }), ex.end());
-    size_t n = ex.size(), strings = strlen(lname) + 5;
-    for (const tt_export *e : ex) strings += strlen(e->name) + 1;
-    uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
-    out.resize(str - at + strings);
-    IMAGE_EXPORT_DIRECTORY ed = {};
-    ed.Name = str; ed.Base = 1; ed.NumberOfFunctions = ed.NumberOfNames = (DWORD)n;
-    ed.AddressOfFunctions = funcs; ed.AddressOfNames = names; ed.AddressOfNameOrdinals = ords;
-    memcpy(out.data(), &ed, sizeof ed);
-    size_t so = str - at;
-    so += (size_t)snprintf((char *)out.data() + so, strings, "%s.dll", lname) + 1;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t name_rva = at + (uint32_t)so;
-        uint16_t ord = (uint16_t)i;
-        fns.push_back(ex[i]->fn);
-        memcpy(out.data() + (names - at) + 4 * i, &name_rva, 4);
-        memcpy(out.data() + (ords - at) + 2 * i, &ord, 2);
-        size_t l = strlen(ex[i]->name) + 1;
-        memcpy(out.data() + so, ex[i]->name, l);
-        so += l;
-    }
-    return out;
+    static const size_t gaps[] = { 1750, 701, 301, 132, 57, 23, 10, 4, 1 };
+    for (size_t g : gaps)
+        for (size_t i = g; i < n; i++) {
+            const tt_export *e = ex[i]; size_t p = pos[i], j = i;
+            for (; j >= g && dir_before(e, p, ex[j - g], pos[j - g]); j -= g) { ex[j] = ex[j - g]; pos[j] = pos[j - g]; }
+            ex[j] = e; pos[j] = p;
+        }
 }
 
 /* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), on x86-64 followed by the thunks up to
@@ -693,50 +678,86 @@ enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 16
 struct lazy_dir { uint8_t *base; const char *lname; int state; };   /* state: 0 reserved, 1 building, 2 built */
 static lazy_dir lazy_dirs[3];
 static int lazy_dir_count;
-/* a private mapping with the given contents moves over [at, at + span) in one step: a reader on another thread
- * sees the reservation or all of it */
-static bool lazy_place(uint8_t *at, size_t span, const void *data, size_t n, int prot)
+static uint8_t *scratch_map(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : (uint8_t *)p; }
+/* a private mapping p of `span` bytes, filled by the caller, moves over [at, at + span) in one step: a reader on
+ * another thread sees the reservation or all of it */
+static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
 {
-    uint8_t *p = (uint8_t *)mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return false;
-    if (n) memcpy(p, data, n);
     mprotect(p, span, prot);
     if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED) return true;
     munmap(p, span);
     return false;
 }
+/* the directory at RVA LAZY_DIR_AT into dir (span bytes), on x86-64 the thunks into thunks; false: nothing to list
+ * or it does not fit */
+static bool lazy_dir_fill(const char *lname, const uint8_t *base, uint8_t *dir, size_t span, uint8_t *thunks)
+{
+    size_t cap = 0;
+    for (tt_export_table *t = export_tables; t; t = t->next) cap += t->count;
+    size_t scratch = (cap * (sizeof(void *) + sizeof(size_t)) + 0xFFF) & ~(size_t)0xFFF;
+    uint8_t *mem = cap ? scratch_map(scratch) : NULL;
+    if (!mem) return false;
+    dir_scratch sc = { (const tt_export **)mem, 0, cap };
+    size_t *pos = (size_t *)(mem + cap * sizeof(void *));
+    scan_order(lname, sc, !strcmp(lname, "kernel32") ? not_kernelbase_only : nullptr);
+    if (!strcmp(lname, "ntdll")) scan_order("msvcrt", sc, ntdll_crt_name);
+    if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", sc, nullptr);
+    for (size_t i = 0; i < sc.n; i++) pos[i] = i;
+    dir_sort(sc.ex, pos, sc.n);
+    size_t n = 0;   /* one entry per name: the first */
+    for (size_t i = 0; i < sc.n; i++) if (!n || strcmp(sc.ex[n - 1]->name, sc.ex[i]->name)) sc.ex[n++] = sc.ex[i];
+    const uint32_t at = LAZY_DIR_AT;
+    size_t strings = strlen(lname) + 5;
+    for (size_t i = 0; i < n; i++) strings += strlen(sc.ex[i]->name) + 1;
+    uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
+    bool ok = n && str - at + strings <= span && (!TT_64 || n * LAZY_THUNK <= LAZY_END - LAZY_DIR_END);
+    if (n && !ok) tt_log("%s.dll: export directory of %zu names does not fit its reservation\n", lname, n);
+    if (ok) {
+        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)dir;
+        ed->Name = str; ed->Base = 1; ed->NumberOfFunctions = ed->NumberOfNames = (DWORD)n;
+        ed->AddressOfFunctions = funcs; ed->AddressOfNames = names; ed->AddressOfNameOrdinals = ords;
+        size_t so = str - at, l = strlen(lname);
+        memcpy(dir + so, lname, l); memcpy(dir + so + l, ".dll", 5); so += l + 5;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t name_rva = at + (uint32_t)so, f;
+            uint16_t ord = (uint16_t)i;
+            void *fn = sc.ex[i]->fn;
+#ifdef __x86_64__
+            static const uint8_t jmp[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B };   /* jmp [rip+2]; ud2 */
+            memcpy(thunks + i * LAZY_THUNK, jmp, 8);
+            memcpy(thunks + i * LAZY_THUNK + 8, &fn, 8);
+            f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
+#else
+            (void)thunks;
+            f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
+#endif
+            memcpy(dir + (funcs - at) + 4 * i, &f, 4);
+            memcpy(dir + (names - at) + 4 * i, &name_rva, 4);
+            memcpy(dir + (ords - at) + 2 * i, &ord, 2);
+            size_t nl = strlen(sc.ex[i]->name) + 1;
+            memcpy(dir + so, sc.ex[i]->name, nl);
+            so += nl;
+        }
+    }
+    munmap(mem, scratch);
+    return ok;
+}
 static void lazy_dir_build(lazy_dir &d)
 {
-    size_t span = LAZY_DIR_END - LAZY_DIR_AT;
-    std::vector<void *> fns;
-    std::vector<uint8_t> dir = builtin_export_dir(d.lname, LAZY_DIR_AT, fns);
-    if (dir.size() > span || (TT_64 && fns.size() * LAZY_THUNK > LAZY_END - LAZY_DIR_END)) {
-        tt_log("%s.dll: export directory of %zu bytes and %zu names does not fit its reservation\n", d.lname, dir.size(), fns.size());
-        dir.clear();
-    }
-    if (!dir.empty()) {
-        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir.data();
-        uint32_t *funcs = (uint32_t *)(dir.data() + (ed->AddressOfFunctions - LAZY_DIR_AT));
-#ifdef __x86_64__
-        /* the thunks first: whoever reads an RVA finds its thunk in place */
-        std::vector<uint8_t> thunks(fns.size() * LAZY_THUNK);
-        for (size_t i = 0; i < fns.size(); i++) {
-            static const uint8_t jmp[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B };   /* jmp [rip+2]; ud2 */
-            memcpy(&thunks[i * LAZY_THUNK], jmp, 8);
-            memcpy(&thunks[i * LAZY_THUNK + 8], &fns[i], 8);
-            funcs[i] = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
-        }
-        if (!lazy_place(d.base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, thunks.data(), thunks.size(), PROT_READ | PROT_EXEC)) dir.clear();
-#else
-        for (size_t i = 0; i < fns.size(); i++) funcs[i] = (uint32_t)(uintptr_t)fns[i] - (uint32_t)(uintptr_t)d.base;   /* base + RVA wraps to the function */
-#endif
-    }
-    if (!lazy_place(d.base + LAZY_DIR_AT, span, dir.data(), dir.size(), PROT_READ))
-        mprotect(d.base + LAZY_DIR_AT, span, PROT_READ);   /* an empty directory */
-    if (TT_64 && dir.empty()) mprotect(d.base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, PROT_READ);
+    size_t span = LAZY_DIR_END - LAZY_DIR_AT, tspan = LAZY_END - LAZY_DIR_END;
+    uint8_t *dir = scratch_map(span), *thunks = TT_64 ? scratch_map(tspan) : NULL;
+    bool ok = dir && (!TT_64 || thunks) && lazy_dir_fill(d.lname, d.base, dir, span, thunks);
+    /* the thunks first: whoever reads an RVA finds its thunk in place */
+    if (ok && TT_64) { ok = lazy_place(d.base + LAZY_DIR_END, thunks, tspan, PROT_READ | PROT_EXEC); thunks = NULL; }
+    if (!ok && dir) memset(dir, 0, span);   /* an empty directory */
+    if (!dir || !lazy_place(d.base + LAZY_DIR_AT, dir, span, PROT_READ)) mprotect(d.base + LAZY_DIR_AT, span, PROT_READ);
+    if (thunks) munmap(thunks, tspan);
+    if (TT_64 && !ok) mprotect(d.base + LAZY_DIR_END, tspan, PROT_READ);
 }
 /* [addr, addr + len) touches a directory not built yet: build it (true: the caller may retry the access).
- * Runs in the fault handler of a thread that read the directory: no locks, the export tables are fixed. */
+ * Runs in the fault handler of a thread that read the directory: no locks, the export tables are fixed. The
+ * builder cannot be suspended halfway (SuspendThread waits for it); another thread that reads meanwhile sleeps
+ * on the state (futex), it does not spin. */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
 {
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
@@ -749,9 +770,13 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
         if (st == 2) continue;   /* built: a fault there is a real one (a write) */
         int zero = 0;
         if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_nosuspend_enter();
             lazy_dir_build(d);
             __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
-        } else while (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+            syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+            tt_nosuspend_leave();
+        } else
+            while ((st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE)) != 2) syscall(SYS_futex, &d.state, FUTEX_WAIT_PRIVATE, st, NULL, NULL, 0);
         hit = true;
     }
     return hit;
