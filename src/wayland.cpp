@@ -1713,7 +1713,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     /* a presenter of our own on the content surface: the surface's one syncobj object is its to
      * create (Mesa's WSI does), and a commit of its buffer without points while ours exists would be
      * a protocol error. GL surfaces are never given back, so they count for good. */
-    if (ww->local_presenters++ == 0 && wl.syncobj_mgr && ww->win) tt_xwin_local_presenter(ww->win->hwnd, true);
+    ww->local_presenters++;   /* the channels of other processes on the window see it (xwindow.cpp) */
     if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
@@ -1728,7 +1728,7 @@ void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
-    if (ww->local_presenters > 0 && --ww->local_presenters == 0 && wl.syncobj_mgr && ww->win) tt_xwin_local_presenter(ww->win->hwnd, false);
+    if (ww->local_presenters > 0) ww->local_presenters--;
     tt_wl_unlock();
 }
 

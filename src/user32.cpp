@@ -2210,14 +2210,20 @@ static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? 
  *   what 3: table, size, a, na, nb as for 1, b = uint64_t[2]: a swapchain's modifier and whether the
  *           driver refused the scan-out ones for it -> 1 if a new swapchain would be allocated better
  *           (VK_SUBOPTIMAL_KHR), else 0
- *   what 4: the newest channel another process has to window (HWND)size -> out = uint64_t[3] (max >= 3):
- *           its images' modifier, how often its list was sent again, 1 if explicitly synchronised */
+ *   what 4: the newest channel another process has to window (HWND)size -> out = uint64_t[9] (max >= 9),
+ *           see tt_xp_owner_info
+ *   what 5: 1 if a presenter of this process on window (HWND)size keeps other processes' frames from
+ *           being committed, else 0
+ *   what 6: SO_SNDBUF = na for the live channels to window (HWND)size (a presenter's socket that is
+ *           full soon) */
 static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, const void *a, UINT na, const void *b, UINT nb, void *out, int max)
 {
     if (!test_hooks_on()) return -1;
     if (what == 0) return tt_wl_test_dmabuf_feedback(table, size, a, na, b, nb, (tt_dmabuf_fmt *)out, max);
     if (what == 2) { uint64_t m = 0; if (a && na >= sizeof m) memcpy(&m, a, sizeof m); tt_wl_test_dmabuf_scanout((int)size, m); return 0; }
-    if (what == 4) return out && max >= 3 && tt_xp_owner_info((HWND)(uintptr_t)size, (uint64_t *)out) ? 0 : -1;
+    if (what == 4) return out && max >= 9 && tt_xp_owner_info((HWND)(uintptr_t)size, (uint64_t *)out) ? 0 : -1;
+    if (what == 5) { tt_window *w = tt_window_get((HWND)(uintptr_t)size); return w ? tt_wl_remote_blocked(w) : -1; }
+    if (what == 6) return tt_xp_owner_sndbuf((HWND)(uintptr_t)size, (int)na) ? 0 : -1;
     if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
     static tt_xp_formats f;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;

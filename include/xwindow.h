@@ -49,9 +49,14 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers fo
  *
  * A presenter of the owner's own on the window (Vulkan WSI, EGL) owns the content surface while it
  * is there: with linux-drm-syncobj-v1 in the compositor nothing of another process is committed
- * meanwhile (frames go back after a frame's time), explicit sync is not offered to new swapchains,
- * and XP_SUBOPTIMAL tells the running ones that a new swapchain would do better, when such a
- * presenter appears (theirs have explicit sync) and when the last one goes (theirs have not). */
+ * meanwhile (frames go back after a frame's time, the newest is kept and shown when the presenter
+ * leaves), explicit sync is not offered to new swapchains, and XP_SUBOPTIMAL tells a running one,
+ * once, that a new swapchain would do better: when such a presenter has appeared (it was offered
+ * explicit sync) and when the last one has gone (it was not).
+ *
+ * The owner's messages never block and are never dropped: the presenter only reads its socket when
+ * it acquires, so XP_RELEASE and XP_SUBOPTIMAL wait in the channel while the socket is full, and a
+ * list of formats that does not fit is sent (as it is then) at a later check. */
 enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7 };
 #define XP_TIMELINE_ACQUIRE 0xFFFFFFFFu
 /* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync),
@@ -72,10 +77,13 @@ uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uin
  * device has, or if it offers scan-out modifiers the device has and this is none of them (and the
  * driver did not refuse those when the swapchain was made: scanout_refused). */
 bool tt_xp_suboptimal(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t modifier, bool scanout_refused);
-/* the owner's side, for tests: the modifier of the images of the newest channel to hwnd, how often
- * its list of formats was sent again, whether it has an acquire timeline; false: no channel */
-bool tt_xp_owner_info(HWND hwnd, uint64_t out[3]);
-void tt_xwin_local_presenter(HWND hwnd, bool there);   /* wayland.cpp tells xwindow.cpp, under tt_wl_lock */
+/* the owner's side, for tests. The newest channel to hwnd: [0] the modifier of its images, [1] how
+ * often its list of formats was sent again, [2] whether it has an acquire timeline, [3] frames
+ * committed, [4] whether a frame is parked now, [5] whether a presenter of our own blocks the
+ * window, [6] parked frames sent back, [7] the shortest time one was held (ms), [8] sends that found
+ * the presenter's socket full; false: no channel. tt_xp_owner_sndbuf: SO_SNDBUF of the live channels. */
+bool tt_xp_owner_info(HWND hwnd, uint64_t out[9]);
+bool tt_xp_owner_sndbuf(HWND hwnd, int bytes);
 int  tt_xwin_channel(HWND h, tt_xwin_info *info);   /* connected socket, or -1 */
 bool tt_xp_send(int sock, const void *msg, size_t n, int fd);
 ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms);   /* -1 error/EOF, 0 timeout */

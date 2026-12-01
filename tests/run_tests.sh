@@ -379,10 +379,15 @@ remote_tests() {
     remote_test "remote swapchain: the presenter dies with frames in flight, a second one presents" crash $rs
     remote_test "remote swapchain: the owner presents into the window itself (frames come back, the connection stays), then not any more" local $rs
     remote_test "remote swapchain: the owner starts presenting into the window itself: VK_SUBOPTIMAL_KHR with explicit sync, the new swapchain works" appear any
+    remote_test "remote swapchain: the owner stops presenting into the window itself: VK_SUBOPTIMAL_KHR, the new swapchain has explicit sync" leave $rs
+    remote_test "remote swapchain: the last frame presented while the owner presents itself is kept and shown when the owner stops" lastframe any
+    remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
     remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs
     remote_test "remote swapchain: the driver refuses the scan-out modifiers (the others are tried), or all of them" fallback $rs
-    remote_test "remote swapchain: present fences are not signalled before the frame is rendered" pfence $rs VKCLEAR_LOAD=12
+    rt_expect=; [ $rs = sync ] && rt_expect=VKCLEAR_EXPECT_SYNC=1
+    remote_test "remote swapchain: present fences are not signalled before the frame is rendered (with explicit sync: and pending when the present returns)" pfence $rs VKCLEAR_LOAD=12 $rt_expect
+    if printf '%s\n' "$out" | grep -q 'VKCLEAR SKIP: the device has no VK_EXT_swapchain_maintenance1'; then skip "remote swapchain: present fences were NOT checked" "the device has no VK_EXT_swapchain_maintenance1"; fi
     remote_test "remote swapchain: one present for it and a window of the presenter's own: the present id reaches the own swapchain" mixed any
     remote_test "remote swapchain: the same with the own swapchain first, present fences and present modes" mixed2 any
     remote_test "remote swapchain: the window is destroyed (VK_ERROR_SURFACE_LOST_KHR)" lost $rs

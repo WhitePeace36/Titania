@@ -166,10 +166,13 @@ static void test_dmabuf(void)
     CHECK(hook(3, list, 6, ours, 4, NULL, XR24, NULL, 0) == -1);   /* no swapchain to ask about */
     CHECK(SUBOPT(list, 513, 4, XR24, 0xA, 0) == -1);  /* more entries than a list holds */
     /* no channel to ask about: no window, a window nobody presents into */
-    unsigned long long info[3];
-    CHECK(hook(4, NULL, 0, NULL, 0, NULL, 0, info, 3) == -1);
-    CHECK(hook(4, NULL, 0x7FFF0004, NULL, 0, NULL, 0, info, 3) == -1);
-    CHECK(hook(4, NULL, 0, NULL, 0, NULL, 0, info, 2) == -1 && hook(4, NULL, 0, NULL, 0, NULL, 0, NULL, 3) == -1);
+    unsigned long long info[9];
+    CHECK(hook(4, NULL, 0, NULL, 0, NULL, 0, info, 9) == -1);
+    CHECK(hook(4, NULL, 0x7FFF0004, NULL, 0, NULL, 0, info, 9) == -1);
+    CHECK(hook(4, NULL, 0, NULL, 0, NULL, 0, info, 8) == -1 && hook(4, NULL, 0, NULL, 0, NULL, 0, NULL, 9) == -1);
+    /* nor a window whose presenter could block anything, nor a channel whose socket could be made smaller */
+    CHECK(hook(5, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == -1 && hook(5, NULL, 0x7FFF0004, NULL, 0, NULL, 0, NULL, 0) == -1);
+    CHECK(hook(6, NULL, 0, NULL, 4096, NULL, 0, NULL, 0) == -1 && hook(6, NULL, 0x7FFF0004, NULL, 4096, NULL, 0, NULL, 0) == -1);
 }
 
 int main(int argc, char **argv)

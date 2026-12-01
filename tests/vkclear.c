@@ -27,8 +27,17 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *             not offered explicit sync and its frames come back uncommitted, a frame's time
  *             later, without costing the owner its compositor connection; once the owner's
  *             swapchain and surface are gone, frames with explicit sync again
+ *             (each after the 100 ms a frame is held, not at once)
  *   appear    the owner starts presenting itself while the other process's swapchain runs: with
  *             explicit sync that swapchain reports VK_SUBOPTIMAL_KHR, and the new one works
+ *   leave     the owner stops presenting itself while the other process's swapchain runs: where it
+ *             was not offered explicit sync because of that, it reports VK_SUBOPTIMAL_KHR and the
+ *             new swapchain is explicitly synchronised
+ *   lastframe the presenter shows three frames and then nothing more (a static page) while the
+ *             owner presents itself: the last one is kept and shown when the owner stops
+ *   flood     the presenter stops acquiring while the compositor's list of formats keeps changing
+ *             and its socket fills up: the owner does not block, a second swapchain on the window is
+ *             made and presents, and the idle one goes on afterwards
  *   fullscreen  the window goes fullscreen under the presenter and the compositor offers scan-out
  *             modifiers the swapchain's is not among (the test hook: every pair but its modifier):
  *             the swapchain reports VK_SUBOPTIMAL_KHR, and a new one does not
@@ -155,7 +164,8 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
     DWORD code;
     int WINAPI (*hook)(int, const void *, UINT, const void *, UINT, const void *, UINT, void *, int) =
         (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
-    unsigned long long info[3] = { 0, 0, 0 };
+    unsigned long long info[9] = { 0 };   /* see tt_xp_owner_info */
+    char evname[64]; sprintf(evname, "vkclear-resume-%p", (void *)hwnd);
     if (!strcmp(mode, "lost") || !strcmp(mode, "kill")) {
         HANDLE child = NULL;
         code = remote_child(1000000, hwnd, mode, 1500, &child);
@@ -187,10 +197,83 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         SetWindowPos(hwnd, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, SWP_NOZORDER | SWP_FRAMECHANGED);
         pump(600);
         code = wait_child(child);
-        int have = hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 3);
+        int have = hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
         printf("the list of formats was sent again %llu times\n", info[1]);
         /* without a new list the presenter had nothing to decide: the test would prove nothing */
         if (have != 0 || info[1] < 2) { printf("VKCLEAR REMOTE FAIL (the owner did not send its changed list of formats: %d, %llu times)\n", have, info[1]); return 1; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "leave")) {
+        struct owner_vk o;
+        if (!hook || owner_present(hwnd, &o)) { printf("VKCLEAR REMOTE FAIL (the owner cannot present into its window)\n"); return 1; }
+        int blocked = hook(5, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, NULL, 0);
+        HANDLE child = NULL;
+        code = remote_child(1000000, hwnd, blocked == 1 ? "leave" : "leavequiet", 1500, &child);
+        if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        owner_done(&o);
+        printf("the owner does not present into its window any more\n"); fflush(stdout);
+        code = wait_child(child);
+        /* the swapchain made after VK_SUBOPTIMAL_KHR is the newest channel: it has explicit sync now */
+        if (!code && blocked == 1 && (hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9) != 0 || !info[2])) { printf("the new swapchain is not explicitly synchronised\n"); code = 1; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "lastframe")) {
+        struct owner_vk o;
+        if (!hook || owner_present(hwnd, &o)) { printf("VKCLEAR REMOTE FAIL (the owner cannot present into its window)\n"); return 1; }
+        int blocked = hook(5, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, NULL, 0) == 1, seen = 0;
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, evname), child = NULL;
+        code = remote_child(23, hwnd, "idle", 500, &child);
+        /* until the presenter idles after its three frames: two went back, the newest is held (or,
+         * where the owner's presenter does not block anything, they were shown) */
+        for (int i = 0; i < 200 && !seen; i++) {
+            pump(50);
+            seen = hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9) == 0 && (blocked ? info[4] && info[6] >= 2 : info[3] >= 1);
+        }
+        pump(400);   /* several times the 100 ms: it is still held, not sent back like the two before it */
+        hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
+        printf("lastframe: %s; %llu frames committed, %llu sent back, one held: %llu\n", blocked ? "the owner's presenter blocks the window" : "nothing blocks the window", info[3], info[6], info[4]);
+        if (code || !seen || (blocked && (info[3] != 0 || info[6] != 2 || !info[4]))) { printf("VKCLEAR REMOTE FAIL (expected the last of three frames to be held while the owner presents)\n"); return 1; }
+        owner_done(&o);
+        pump(500);
+        hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
+        printf("lastframe: the owner stopped presenting: %llu frames committed, one held: %llu\n", info[3], info[4]);
+        /* it used to go back to a presenter that had nothing more to draw: the window stayed as the owner left it */
+        if (info[3] < 1 || info[4]) { printf("VKCLEAR REMOTE FAIL (the held frame was not shown when the owner stopped presenting)\n"); return 1; }
+        SetEvent(ev);
+        code = wait_child(child);
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "flood")) {
+        if (!hook) { printf("VKCLEAR REMOTE FAIL (no TitaniaDmabufTest: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, evname), child = NULL;
+        int seen = 0, after = 0;
+        code = remote_child(23, hwnd, "idle", 500, &child);
+        for (int i = 0; i < 200 && !seen; i++) { pump(50); seen = hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9) == 0 && info[3] >= 1; }
+        if (code || !seen) { printf("VKCLEAR REMOTE FAIL (the idle presenter showed no frame)\n"); return 1; }
+        pump(300);
+        /* a socket that is full after a few lists (the default takes hundreds), then list after list */
+        if (hook(6, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 16384, NULL, 0, NULL, 0) != 0) { printf("VKCLEAR REMOTE FAIL (SO_SNDBUF)\n"); return 1; }
+        for (int i = 0; i < 80 && after < 4; i++) {
+            hook(2, NULL, (i & 1) ? 0 : 4, NULL, 0, NULL, 0, NULL, 0);
+            pump(300);
+            hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
+            if (info[8]) after++;
+        }
+        hook(2, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        printf("flood: the list was sent %llu times, %llu sends found the idle presenter's socket full\n", info[1], info[8]);
+        if (!info[8]) { printf("VKCLEAR REMOTE FAIL (the socket never filled up: this proves nothing)\n"); return 1; }
+        /* the owner used to block here, in a send under a lock all channels shared: no new
+         * swapchain on any of its windows got its list of formats (VK_ERROR_SURFACE_LOST_KHR) */
+        code = remote_child(60, hwnd, "", -1, NULL);
+        if (code) { printf("VKCLEAR REMOTE FAIL (a second swapchain while the first one's socket is full: presenting process exit code %lu)\n", code); return 1; }
+        SetEvent(ev);
+        code = wait_child(child);   /* and the idle one goes on: nothing it needed was lost */
         printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
         DestroyWindow(hwnd);
         return code ? 1 : 0;
@@ -213,7 +296,7 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         code = remote_child(1000000, hwnd, mode, 1000, &child);
         if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
         /* scan-out: every pair but those with the swapchain's modifier */
-        if (hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 3) != 0 || hook(2, NULL, 2, &info[0], sizeof info[0], NULL, 0, NULL, 0) != 0) {
+        if (hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9) != 0 || hook(2, NULL, 2, &info[0], sizeof info[0], NULL, 0, NULL, 0) != 0) {
             printf("VKCLEAR REMOTE FAIL (no channel of the presenting process to the window)\n"); return 1;
         }
         printf("the swapchain's images have modifier %#llx\n", info[0]);
@@ -236,6 +319,14 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         /* few frames: where nothing of them may be committed, each takes a frame's time (100 ms) */
         code = remote_child(frames < 24 ? frames : 24, hwnd, "nooffer", -1, NULL);
         if (code) { printf("VKCLEAR REMOTE FAIL (with a swapchain of the owner: presenting process exit code %lu)\n", code); return 1; }
+        /* Where the owner's presenter blocks the window, nothing was committed and every frame was
+         * held for a frame's time before it went back. They used to go back at once (the presenter
+         * spinning); nothing noticed when that came back. */
+        if (hook && hook(5, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, NULL, 0) == 1) {
+            int have = hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9);
+            printf("local: %llu frames committed, %llu sent back, held for at least %llu ms\n", info[3], info[6], info[7]);
+            if (have != 0 || info[3] != 0 || info[6] < 15 || info[7] < 80) { printf("VKCLEAR REMOTE FAIL (expected no frame committed and each held for about 100 ms)\n"); return 1; }
+        }
         owner_done(&o);
         mode = "";
     }
@@ -289,8 +380,9 @@ int main(int argc, char **argv)
     /* "samechoice" and (without explicit sync) "appear" run for quiet_ms and must never be suboptimal;
      * "appear" with explicit sync is told by the owner, like "fullscreen" */
     int samechoice = !strcmp(rmode, "samechoice"), appear = !strcmp(rmode, "appear"), fallback = !strcmp(rmode, "fallback");
-    int want_sub = !strcmp(rmode, "fullscreen") || samechoice || appear, subs = 0, frames_after = -1, sub_late = 0;
-    int expect_sub = !samechoice, after_target = appear ? 15 : 60; DWORD quiet_ms = samechoice ? 4500 : 3000;
+    int leave = !strcmp(rmode, "leave"), leavequiet = !strcmp(rmode, "leavequiet"), idle = !strcmp(rmode, "idle");
+    int want_sub = !strcmp(rmode, "fullscreen") || samechoice || appear || leave || leavequiet, subs = 0, frames_after = -1, sub_late = 0;
+    int expect_sub = !samechoice && !leavequiet, after_target = appear ? 15 : leave ? 30 : 60; DWORD quiet_ms = samechoice ? 4500 : 3000;
     int pfence = !strcmp(rmode, "pfence"), own_first = !strcmp(rmode, "mixed2"), m1 = 0;
     int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
     if (appear) {
@@ -371,7 +463,7 @@ int main(int argc, char **argv)
         if (mixed && have != 2) { printf("mixed: the device has no VK_KHR_present_id/present_wait, not checked\n"); mixed = 0; own_first = 0; }
         m1 = m1 && have_m1;
     }
-    if ((pfence || own_first) && !m1) printf("the device has no VK_EXT_swapchain_maintenance1: present fences not checked\n");
+    if ((pfence || own_first) && !m1) printf("VKCLEAR SKIP: the device has no VK_EXT_swapchain_maintenance1: present fences not checked\n");
     const void *features = NULL;
     if (mixed) { dexts[ndexts++] = "VK_KHR_present_id"; dexts[ndexts++] = "VK_KHR_present_wait"; features = &fid; }
     if (m1) { dexts[ndexts++] = "VK_EXT_swapchain_maintenance1"; fm1.pNext = (void *)features; features = &fm1; }
@@ -516,6 +608,13 @@ int main(int argc, char **argv)
         MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         if (!running) break;
         vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX); vkResetFences(dev, 1, &fence);
+        if (idle && frames == 3) {   /* nothing more to draw (and nothing acquired) until the owner says so */
+            char evname[64]; sprintf(evname, "vkclear-resume-%p", (void *)foreign);
+            HANDLE ev = CreateEventA(NULL, TRUE, FALSE, evname);
+            printf("idle after %d frames\n", frames); fflush(stdout);
+            if (WaitForSingleObject(ev, 60000) != WAIT_OBJECT_0) { printf("idle: the owner never said to go on\n"); bad = 1; break; }
+            idle = 0;
+        }
         if (want_lost && GetTickCount() - started > 30000) break;
         if (recreate && frames == 2 * frames_wanted / 3) {   /* a new swapchain after the old one is gone */
             vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
@@ -646,6 +745,9 @@ int main(int argc, char **argv)
     if (m1) {
         printf("present fences: %d, %d not signalled yet when vkQueuePresentKHR returned, %d signalled before the frame was rendered\n", pf_n, pf_pending, pf_early);
         ok = ok && pf_n == frames && !pf_early && !pf_never;
+        /* with explicit sync and a GPU load the fences must have been pending at least once: if every
+         * one was signalled on return, the present waited after all and "none early" proves nothing */
+        if (pfence && getenv("VKCLEAR_EXPECT_SYNC") && !pf_pending) { printf("no present fence was pending when vkQueuePresentKHR returned (explicit sync, GPU load)\n"); ok = 0; }
     }
     if (unpaced) {
         HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
