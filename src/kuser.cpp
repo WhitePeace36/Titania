@@ -26,8 +26,9 @@
  *    wake-up latency and never leads them.
  *  - Suspend: InterruptTime and TickCount count the time the host spent suspended, as Windows'
  *    count sleep and hibernation (CLOCK_BOOTTIME). InterruptTimeBias holds that time
- *    (CLOCK_BOOTTIME - CLOCK_MONOTONIC, measured at each tick, changed only when it moved by more
- *    than 200 ns), so InterruptTime - InterruptTimeBias is the unbiased interrupt time on
+ *    (CLOCK_BOOTTIME - CLOCK_MONOTONIC: each tick compares the difference of its two clock reads,
+ *    measures precisely only when that moved by more than 100 us, and changes the bias only when
+ *    it moved by more than 200 ns), so InterruptTime - InterruptTimeBias is the unbiased interrupt time on
  *    CLOCK_MONOTONIC. TITANIA_TEST_SUSPEND_OFFSET_MS=N simulates N ms of suspend before the
  *    process started, N@T one that ends T ms after the start (tests only).
  *  - The updater must not starve behind the game's threads: it asks for the shortest EEVDF slice
@@ -108,18 +109,20 @@ static uint64_t tz_updated;                     /* InterruptTime of the last Tim
 static void update_clocks(void)
 {
     tt::ScopedLock l(update_lock);
-    /* the bias of this tick's InterruptTime: measured before and after reading it, so a resume in between
-     * is noticed (then once more) */
-    uint64_t gap = 0, gap2 = 0, it = 0, ub = 0;
-    bool ok = false;
-    for (int i = 0; i < 3 && !ok; i++) {
-        bool m1 = measure_bias(&gap, 8, false);
-        it = tt_tick_100ns(); ub = tt_unbiased_100ns();
-        ok = m1 && measure_bias(&gap2, 8, false) && gap <= gap2 + 2 && gap2 <= gap + 2;
-    }
-    if (ok && (gap > bias_100ns + 2 || gap + 2 < bias_100ns)) {   /* resumed */
-        bias_100ns = gap;
-        __atomic_store_n((uint64_t *)(rw + 0x3B0), gap, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
+    /* the bias of this tick's InterruptTime. The tick's two reads give it - ub, the suspended time give or take
+     * the time between them; only when that moved by more than 100 us (a resume, or a preemption between the
+     * reads) is the bias measured precisely, and when no precise pair can be had (no vDSO clock: every read is a
+     * syscall) the closest of a few is taken, so InterruptTimeBias still follows a resume (bug: up to 78 clock
+     * reads every tick on such hosts, the bias never updated there) */
+    uint64_t it = tt_tick_100ns(), ub = tt_unbiased_100ns();
+    uint64_t est = it > ub ? it - ub : 0;
+    if (est > bias_100ns + 1000 || est + 1000 < bias_100ns) {
+        uint64_t gap = bias_100ns;
+        if (!measure_bias(&gap, 8, false)) measure_bias(&gap, 3, true);
+        if (gap > bias_100ns + 2 || gap + 2 < bias_100ns) {   /* resumed */
+            bias_100ns = gap;
+            __atomic_store_n((uint64_t *)(rw + 0x3B0), gap, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
+        }
     }
     bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
