@@ -823,6 +823,12 @@ static void test_wow64(void)
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\TitaniaWow", KEY_WOW64_32KEY, 64);   /* the shared key */
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\TitaniaWow", KEY_WOW64_64KEY, 0);
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes\\TitaniaWow", KEY_WOW64_32KEY, 64);
+    /* bug: the 32-bit view opened Software\Wow6432Node\Classes itself as Classes\Wow6432Node (only the
+     * redirected subkeys); Windows gives the shared Classes (Wine's test_redirection, Windows 8+) */
+    CHECK(enum_has(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes", KEY_WOW64_32KEY, ".txt"), "32-bit Wow6432Node\\Classes is the shared Classes");
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node", 0, KEY_READ | KEY_WOW64_32KEY, &k32), "open Wow6432Node 32");
+    CHECK(enum_has(k32, "Classes", 0, ".txt") && enum_has(k32, "Classes", 0, "TitaniaWow"), "stepwise 32-bit Wow6432Node\\Classes");
+    RegCloseKey(k32);
     RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaWow", KEY_WOW64_64KEY, 0);
     static const char *const redirected[] = { "CLSID", "Interface", "DirectShow", "Media Type", "MediaFoundation" };
     for (int i = 0; i < 5; i++) {

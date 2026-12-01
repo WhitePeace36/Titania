@@ -1348,10 +1348,11 @@ bool view32(int hive, const Comp *c, size_t nt, size_t *m, Comp *out, size_t *ou
     if (comp_is(c[1], "Wow6432Node")) {
         if (nt == 2) return false;
         if (comp_is(c[2], "Classes")) {
-            /* Software\Wow6432Node\Classes is Software\Classes\Wow6432Node (a link on Windows) */
+            /* Software\Wow6432Node\Classes is Software\Classes\Wow6432Node (a link on Windows), which the
+             * 32-bit view shows as the shared Classes itself, apart from the redirected subkeys */
             out[0] = c[0]; out[1] = c[2];
             *m = 3; *outn = 2;
-            if (nt == 3 || classes_redirected(c[3])) { out[2] = { WOW_NODE, 11 }; *outn = 3; }
+            if (nt > 3 && classes_redirected(c[3])) { out[2] = { WOW_NODE, 11 }; *outn = 3; }
             return true;
         }
         if (!software_shared(c + 2, nt - 2)) return false;
