@@ -1295,7 +1295,21 @@ static WINAPI HWND tt_GetParent(HWND h)
     if (style & WS_CHILD) return parent ? parent : tt_GetDesktopWindow();
     return NULL;
 }
-static WINAPI HWND tt_GetAncestor(HWND h, UINT f) { tt_window *w = tt_window_get(h); if (!w) return NULL; if (f == 3 /* GA_ROOTOWNER */) { while (w->owner && tt_window_get(w->owner)) w = tt_window_get(w->owner); } while (w->parent && tt_window_get(w->parent)) w = tt_window_get(w->parent); return w->hwnd; }
+/* GA_PARENT: the parent (the desktop for a top-level window); GA_ROOT: the top-level window up the parent chain;
+ * GA_ROOTOWNER: that one, then up GetParent (the owners of popups), as Windows does. Bug: GA_PARENT returned the
+ * root, and GA_ROOTOWNER walked the window's own owners before its parents (a child of an owned popup ended at the
+ * popup, not at its owner). */
+static WINAPI HWND tt_GetAncestor(HWND h, UINT f)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { if (h != tt_GetDesktopWindow()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (f == 1 /* GA_PARENT */) return tt_window_get(w->parent) ? w->parent : tt_GetDesktopWindow();
+    if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) return NULL;
+    for (int d = 0; d < 1024 && tt_window_get(w->parent); d++) w = tt_window_get(w->parent);
+    if (f == 3)
+        for (int d = 0; d < 1024; d++) { tt_window *o = tt_window_get(tt_GetParent(w->hwnd)); if (!o || o == w) break; w = o; }
+    return w->hwnd;
+}
 static bool foreign(HWND h, tt_xwin_info *i);
 static WINAPI HWND tt_GetDesktopWindow(void);
 static WINAPI HWND tt_SetParent(HWND h, HWND p)

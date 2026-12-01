@@ -368,6 +368,25 @@ static void test_styles_parents(void)
     SetWindowLongA(ch, GWL_STYLE, WS_CHILD);
     CHECK(GetWindowLongA(ch, GWL_STYLE) == WS_CHILD);
     DestroyWindow(ch);
+    /* GetAncestor (bug: GA_PARENT returned the root window; GA_ROOTOWNER walked the window's own owners before its
+     * parents, so a child of an owned popup ended at the popup). Values as in Wine's test_parent_owner. */
+    {
+        HWND popo = CreateWindowExA(0, "static", "owned", WS_POPUP, 0, 0, 40, 40, main, NULL, NULL, NULL);
+        HWND kid = CreateWindowExA(0, "static", "kid", WS_CHILD, 0, 0, 10, 10, popo, NULL, NULL, NULL);
+        HWND gkid = CreateWindowExA(0, "static", "gkid", WS_CHILD, 0, 0, 5, 5, kid, NULL, NULL, NULL);
+        CHECK(GetAncestor(main, GA_PARENT) == GetDesktopWindow() && GetAncestor(popo, GA_PARENT) == GetDesktopWindow());
+        CHECK(GetAncestor(kid, GA_PARENT) == popo && GetAncestor(gkid, GA_PARENT) == kid);
+        CHECK(GetAncestor(gkid, GA_ROOT) == popo && GetAncestor(popo, GA_ROOT) == popo);
+        CHECK(GetAncestor(gkid, GA_ROOTOWNER) == main && GetAncestor(popo, GA_ROOTOWNER) == main);
+        CHECK(GetAncestor(main, GA_ROOTOWNER) == main);
+        CHECK(GetAncestor(GetDesktopWindow(), GA_PARENT) == NULL && GetAncestor(GetDesktopWindow(), GA_ROOT) == NULL);
+        CHECK(GetAncestor(gkid, 0) == NULL && GetAncestor(gkid, 4) == NULL);   /* unknown flags */
+        SetLastError(0xdeadbeef);
+        CHECK(GetAncestor((HWND)(ULONG_PTR)0xdead0, GA_PARENT) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        SetLastError(0xdeadbeef);
+        CHECK(GetAncestor(NULL, GA_ROOT) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        DestroyWindow(popo);
+    }
     DestroyWindow(main);
 }
 
