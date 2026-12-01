@@ -452,18 +452,20 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     if (!file) return nullptr;
     FT_Face face = file->face;
     /* lfHeight < 0: the em size; > 0: the cell height (ascent + descent); 0: a default */
-    int em;
-    if (lf.lfHeight < 0) em = (int)lround(-lf.lfHeight * sy);
+    /* sizes above 65535 ppem are ignored: the font gets 1 ppem, as on Windows (a garbage lfHeight
+     * must not make glyph bitmaps gigabytes large) */
+    double emd;
+    if (lf.lfHeight < 0) emd = -(double)lf.lfHeight * sy;
     else {
-        int cell = lf.lfHeight ? (int)lround(lf.lfHeight * sy) : 16;
+        double cell = lf.lfHeight ? (double)lf.lfHeight * sy : 16;
         TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
         double units = os2 && os2->usWinAscent + os2->usWinDescent ? os2->usWinAscent + os2->usWinDescent : face->height ? face->height : face->units_per_EM;
-        em = (int)lround(cell * (double)face->units_per_EM / units);
+        emd = cell * (double)face->units_per_EM / units;
     }
-    if (em < 1) em = 1;
+    int em = emd >= 65535.5 || !(emd == emd) ? 1 : std::max(1, (int)lround(emd));
     bool mono = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
     gdi_face *f = get_face(file, em, 1, mono);
-    if (f && lf.lfWidth > 0 && f->main.avg_width > 0) {
+    if (f && lf.lfWidth > 0 && lf.lfWidth * sx <= 65535 && f->main.avg_width > 0) {   /* a width beyond that is ignored, like a height */
         gdi_face *w = get_face(file, em, lf.lfWidth * sx / f->main.avg_width, mono);
         release_face(f);
         f = w;
@@ -1317,6 +1319,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
 static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return text_out(h, x, y, opts, rc, s ? s : (LPCWSTR)u"", s ? (int)n : 0, dx); }
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
+    if (n > 0x7FFFFFFF) return FALSE;   /* a negative count (-1 is no "to the terminator" here) */
     std::string a(s ? s : "", s ? n : 0);
     tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());

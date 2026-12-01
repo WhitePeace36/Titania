@@ -842,6 +842,33 @@ static void test_substitutes(void)
     }
 }
 
+/* sizes above 65535 ppem are ignored (the font gets 1 ppem), as Wine's font.c test_max_height shows
+ * for Windows. A garbage lfHeight (an uninitialised OUTLINETEXTMETRIC) rendered glyphs gigabytes
+ * large and the process was killed for running out of memory. */
+static void test_huge_sizes(void)
+{
+    HDC dc = dib_dc(64, 64, NULL);
+    TEXTMETRICW one, big, tm;
+    HGDIOBJ old = SelectObject(dc, font(-1, 400, FALSE, L"Arial"));
+    CHECK(GetTextMetricsW(dc, &one) && one.tmHeight > 0 && one.tmHeight <= 3);
+    DeleteObject(SelectObject(dc, font(-16383, 400, FALSE, L"Arial")));
+    CHECK(GetTextMetricsW(dc, &big) && big.tmHeight > 16383 && big.tmAveCharWidth > one.tmAveCharWidth);
+    static const LONG bad[] = { -65536, -123456, 123456, -455119606, 2144675796, (LONG)0x80000000 };
+    for (int i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++) {
+        DeleteObject(SelectObject(dc, font(bad[i], 400, FALSE, L"Arial")));
+        CHECK(GetTextMetricsW(dc, &tm) && tm.tmHeight == one.tmHeight && tm.tmAveCharWidth == one.tmAveCharWidth);
+        CHECK(TextOutW(dc, 0, 0, L"Test", 4));   /* nothing huge to render */
+    }
+    /* a huge lfWidth is ignored too */
+    DeleteObject(SelectObject(dc, CreateFontW(-12, 2000000000, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial")));
+    TEXTMETRICW n12; HGDIOBJ f12 = font(-12, 400, FALSE, L"Arial");
+    CHECK(GetTextMetricsW(dc, &tm) && TextOutW(dc, 0, 0, L"Test", 4));
+    DeleteObject(SelectObject(dc, f12));
+    CHECK(GetTextMetricsW(dc, &n12) && tm.tmAveCharWidth == n12.tmAveCharWidth && tm.tmHeight == n12.tmHeight);
+    DeleteObject(SelectObject(dc, old));
+    DeleteDC(dc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) return run_bench();
@@ -859,6 +886,7 @@ int main(int argc, char **argv)
     test_enum_fullname();
     test_text_pixels();
     test_glyph_bitmaps();
+    test_huge_sizes();
     test_substitutes();
     subst_cleanup();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);

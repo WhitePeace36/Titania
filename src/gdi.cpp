@@ -84,7 +84,7 @@ static void init_stock()
     stock[5] = gdi_add(new_brush(1 /* BS_NULL */, 0, 0));
     stock[6] = gdi_add(new_pen(0, 0, 0xFFFFFF));
     stock[7] = gdi_add(new_pen(0, 0, 0));
-    stock[8] = gdi_add(new_pen(5 /* PS_NULL */, 0, 0));
+    stock[8] = gdi_add(new_pen(5 /* PS_NULL */, 1, 0));
     for (int i = 10; i <= 17; i++) {
         if (i == 15) continue;
         gdi_font *f = new gdi_font(); f->type = G_FONT;
@@ -116,19 +116,43 @@ typedef struct { UINT lbStyle; COLORREF lbColor; ULONG_PTR lbHatch; } LOGBRUSH_;
 static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
 {
     ensure_stock();
-    if ((style & 0xF) > 6) style = 0;
-    return gdi_add(new_pen(style & 0xF, width < 0 ? 0 : width, c));
+    if (style < 0 || style > 6 /* PS_INSIDEFRAME */) style = 0;   /* gdi32 turns unknown styles into PS_SOLID */
+    if (style == 5 /* PS_NULL */) return stock[8];
+    return gdi_add(new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c));   /* the width's magnitude */
 }
 static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp) { return lp ? tt_CreatePen((int)lp->lopnStyle, lp->lopnWidth.x, lp->lopnColor) : nullptr; }
+/* ExtCreatePen validates as win32k does: style entries only for PS_USERSTYLE (1..16 of them, for
+ * geometric pens not all zero and none negative), PS_INSIDEFRAME only geometric, PS_ALTERNATE only
+ * cosmetic, cosmetic pens 1 wide with a solid brush; a NULL brush makes a geometric pen PS_NULL. */
 static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ *lb, DWORD nstyle, const DWORD *ustyle)
 {
     ensure_stock();
     if (!lb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    gdi_pen *p = new_pen((int)style, (int)width, lb->lbColor);
+    bool geometric = (style & 0xF0000) == 0x10000 /* PS_GEOMETRIC */;
+    auto invalid = [] { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HGDIOBJ)nullptr; };
+    if ((nstyle || ustyle) && (style & 0xF) != 7 /* PS_USERSTYLE */) return invalid();
+    switch (style & 0xF) {
+    case 5: return stock[8];   /* PS_NULL */
+    case 0: case 1: case 2: case 3: case 4: break;
+    case 7:
+        if ((int)nstyle <= 0) return nullptr;   /* no error code, as on Windows */
+        if (nstyle > 16 || !ustyle) return invalid();
+        if (geometric) {
+            bool all_zero = true;
+            for (DWORD i = 0; i < nstyle; i++) { if ((int)ustyle[i] < 0) return invalid(); if (ustyle[i]) all_zero = false; }
+            if (all_zero) return invalid();
+        }
+        break;
+    case 6: if (!geometric) return invalid(); break;   /* PS_INSIDEFRAME */
+    case 8: if (geometric) return invalid(); break;    /* PS_ALTERNATE */
+    default: return invalid();
+    }
+    if (geometric) { if (lb->lbStyle == 1 /* BS_NULL */) return stock[8]; }
+    else if (width != 1 || lb->lbStyle != 0 /* BS_SOLID */) return invalid();
+    gdi_pen *p = new_pen((int)style, (int)width < 0 ? (int)(0u - width) : (int)width, lb->lbColor);
     p->type = G_EXTPEN; p->ext = true;
     p->brush_style = (int)lb->lbStyle; p->hatch = lb->lbHatch;
-    if ((style & 0xF) == 7 /* PS_USERSTYLE */ && ustyle) p->user_style.assign(ustyle, ustyle + nstyle);
-    if (!(style & 0x10000 /* PS_GEOMETRIC */)) p->width = width > 1 ? 1 : (int)width;
+    if ((style & 0xF) == 7) p->user_style.assign(ustyle, ustyle + nstyle);
     return gdi_add(p);
 }
 static WINAPI HGDIOBJ tt_CreateSolidBrush(COLORREF c) { ensure_stock(); return gdi_add(new_brush(0, c, 0)); }
@@ -595,6 +619,10 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         gdi_pen *p = static_cast<gdi_pen *>(o);
         if (!out) return sizeof(LOGPEN_);
         if (n < (int)sizeof(LOGPEN_)) return 0;
+        if ((p->style & 0xF) == 5 && n == (int)sizeof(EXTLOGPEN_)) {   /* PS_NULL asked for an EXTLOGPEN: one, 0 wide */
+            EXTLOGPEN_ e = { (DWORD)p->style, 0, 0 /* BS_SOLID */, p->color, 0, 0, { 0 } }; memcpy(out, &e, sizeof e);
+            return sizeof e;
+        }
         LOGPEN_ lp = { (UINT)p->style, { p->width, 0 }, p->color }; memcpy(out, &lp, sizeof lp);
         return sizeof lp;
     }

@@ -305,6 +305,86 @@ static void test_linedda_palette(void)
     CHECK(!ResizePalette(GetStockObject(DEFAULT_PALETTE), 8));
     DeleteObject(pal);
 }
+
+/* ---- CreatePen/ExtCreatePen: styles, widths and validation (pen.c of Wine's tests, Windows results) ---- */
+static void test_pens(void)
+{
+    LOGPEN lp; EXTLOGPEN elp; char buf[128]; EXTLOGPEN *ep = (EXTLOGPEN *)buf;
+    /* negative widths keep their magnitude; unknown styles become PS_SOLID (the width used to become 0) */
+    HPEN pen = CreatePen(PS_SOLID, -123, RGB(1, 2, 3));
+    CHECK(pen && GetObjectW(pen, sizeof lp, &lp) == sizeof lp && lp.lopnStyle == PS_SOLID && lp.lopnWidth.x == 123 && lp.lopnWidth.y == 0 && lp.lopnColor == RGB(1, 2, 3));
+    DeleteObject(pen);
+    pen = CreatePen(13, 5, 0);
+    CHECK(pen && GetObjectW(pen, sizeof lp, &lp) == sizeof lp && lp.lopnStyle == PS_SOLID && lp.lopnWidth.x == 5);
+    DeleteObject(pen);
+    pen = CreatePen(PS_USERSTYLE, 5, 0);
+    CHECK(pen && GetObjectW(pen, sizeof lp, &lp) == sizeof lp && lp.lopnStyle == PS_SOLID);
+    DeleteObject(pen);
+    /* PS_NULL is the stock NULL_PEN: 1 wide, black; as an EXTLOGPEN 0 wide */
+    pen = CreatePen(PS_NULL, 77, RGB(9, 9, 9));
+    CHECK(pen == GetStockObject(NULL_PEN));
+    CHECK(GetObjectW(pen, sizeof lp, &lp) == sizeof lp && lp.lopnStyle == PS_NULL && lp.lopnWidth.x == 1 && lp.lopnColor == 0);
+    memset(&elp, 0xb0, sizeof elp);
+    CHECK(GetObjectW(pen, sizeof elp, &elp) == sizeof elp && elp.elpPenStyle == PS_NULL && elp.elpWidth == 0 && elp.elpBrushStyle == BS_SOLID && elp.elpNumEntries == 0);
+    CHECK(GetObjectW(pen, sizeof lp * 4, &lp) == sizeof lp);   /* other large sizes: a LOGPEN */
+    CHECK(GetObjectW(pen, sizeof lp.lopnStyle, &lp) == 0);       /* too small */
+    LOGBRUSH lb = { BS_SOLID, RGB(0, 0, 255), 0 };
+    static DWORD style[17] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+    static DWORD zero[5], neg[5] = { 4, 7, 8, 3, (DWORD)-1 };
+#define BAD_PEN(st, w, n, ent, err) do { SetLastError(0xdeadbeef); HPEN p_ = ExtCreatePen(st, w, &lb, n, ent); CHECK(!p_ && GetLastError() == (err)); if (p_) DeleteObject(p_); } while (0)
+    /* PS_USERSTYLE: 1..16 entries, entries required; ExtCreatePen(.., 17, ..) read past a 16 entry limit,
+     * NULL entries with a count crashed in the vector copy */
+    BAD_PEN(PS_GEOMETRIC | PS_USERSTYLE, 50, 3, NULL, ERROR_INVALID_PARAMETER);
+    BAD_PEN(PS_GEOMETRIC | PS_USERSTYLE, 50, 17, style, ERROR_INVALID_PARAMETER);
+    BAD_PEN(PS_GEOMETRIC | PS_USERSTYLE, 50, (DWORD)-1, style, 0xdeadbeef);   /* fails without an error code */
+    BAD_PEN(PS_GEOMETRIC | PS_USERSTYLE, 50, 0, style, 0xdeadbeef);
+    BAD_PEN(PS_GEOMETRIC | PS_USERSTYLE, 50, 5, zero, ERROR_INVALID_PARAMETER);   /* all zero */
+    BAD_PEN(PS_GEOMETRIC | PS_USERSTYLE, 50, 5, neg, ERROR_INVALID_PARAMETER);    /* a negative entry */
+    /* entries with another style; cosmetic pens other than 1 wide or not solid; style/type mismatches */
+    BAD_PEN(PS_GEOMETRIC | PS_SOLID, 50, 2, style, ERROR_INVALID_PARAMETER);
+    BAD_PEN(PS_COSMETIC | PS_SOLID, 2, 0, NULL, ERROR_INVALID_PARAMETER);
+    BAD_PEN(PS_COSMETIC | PS_INSIDEFRAME, 1, 0, NULL, ERROR_INVALID_PARAMETER);
+    BAD_PEN(PS_GEOMETRIC | PS_ALTERNATE, 5, 0, NULL, ERROR_INVALID_PARAMETER);
+    BAD_PEN(PS_GEOMETRIC | 9, 5, 0, NULL, ERROR_INVALID_PARAMETER);
+    lb.lbStyle = BS_HATCHED;
+    BAD_PEN(PS_COSMETIC | PS_SOLID, 1, 0, NULL, ERROR_INVALID_PARAMETER);
+    lb.lbStyle = BS_NULL;   /* a geometric pen with a NULL brush is NULL_PEN */
+    CHECK(ExtCreatePen(PS_GEOMETRIC | PS_SOLID, 5, &lb, 0, NULL) == GetStockObject(NULL_PEN));
+    lb.lbStyle = BS_SOLID;
+    CHECK(ExtCreatePen(PS_NULL, 123, &lb, 0, NULL) == GetStockObject(NULL_PEN));
+    /* valid ones */
+    pen = ExtCreatePen(PS_COSMETIC | PS_ALTERNATE, 1, &lb, 0, NULL);
+    CHECK(pen && GetObjectType(pen) == OBJ_EXTPEN && GetObjectW(pen, sizeof buf, buf) == (int)offsetof(EXTLOGPEN, elpStyleEntry) && ep->elpPenStyle == PS_ALTERNATE && ep->elpWidth == 1);
+    DeleteObject(pen);
+    pen = ExtCreatePen(PS_GEOMETRIC | PS_USERSTYLE | PS_ENDCAP_FLAT, 7, &lb, 16, style);
+    CHECK(pen && GetObjectW(pen, 0, NULL) == (int)offsetof(EXTLOGPEN, elpStyleEntry[16]));
+    CHECK(GetObjectW(pen, sizeof buf, buf) == (int)offsetof(EXTLOGPEN, elpStyleEntry[16]) && ep->elpNumEntries == 16 && ep->elpStyleEntry[15] == 16 && ep->elpWidth == 7 && ep->elpColor == RGB(0, 0, 255));
+    CHECK(GetObjectW(pen, (int)offsetof(EXTLOGPEN, elpStyleEntry[15]), buf) == 0);   /* too small */
+    DeleteObject(pen);
+#undef BAD_PEN
+}
+
+/* ---- text with bad counts: ExtTextOutA(.., -1, ..) read 4 GB of string and crashed the process ---- */
+static void test_text_counts(void)
+{
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 32, 32, TRUE);
+    clear(p, 32 * 32, 0xFFFFFF);
+    RECT r = { 0, 0, 32, 32 };
+    CHECK(!ExtTextOutA(dc, 1, 1, ETO_OPAQUE, &r, "Test", (UINT)-1, NULL));
+    CHECK(!ExtTextOutA(dc, 1, 1, 0, NULL, "Test", 0x80000000u, NULL));
+    CHECK(!ExtTextOutW(dc, 1, 1, ETO_OPAQUE, &r, L"Test", (UINT)-1, NULL));
+    CHECK(!TextOutA(dc, 1, 1, "Test", -1) && !TextOutW(dc, 1, 1, L"Test", -1));
+    CHECK(PX(p, 32, 0, 0) == 0xFFFFFF);   /* nothing drawn, not even the opaque rectangle */
+    CHECK(ExtTextOutA(dc, 1, 1, 0, NULL, "Test", 0, NULL) && ExtTextOutA(dc, 1, 1, 0, NULL, NULL, 0, NULL));
+    /* a metafile DC records nothing for them */
+    HDC mf = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    CHECK(!ExtTextOutA(mf, 1, 1, ETO_OPAQUE, &r, "Test", (UINT)-1, NULL));
+    HENHMETAFILE emf = CloseEnhMetaFile(mf);
+    CHECK(emf && GetEnhMetaFileBits(emf, 0, NULL) < 200);
+    DeleteEnhMetaFile(emf);
+    DeleteDC(dc); DeleteObject(bm);
+}
 int main(void)
 {
     /* stock objects */
@@ -649,6 +729,8 @@ int main(void)
     test_metafiles();
     test_metafile_edges();
     test_linedda_palette();
+    test_pens();
+    test_text_counts();
     if (!fails) printf("GDI OK\n");
     return fails;
 }
