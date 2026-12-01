@@ -12,6 +12,7 @@
  */
 #include "crt_locale.h"
 #include "nls.h"
+#include "codepage.h"
 #include <string>
 #include <vector>
 #include <type_traits>
@@ -77,6 +78,16 @@ WCHAR *wkeep(const std::string &s)
 }
 WCHAR *wkeepw(const WCHAR *s) { size_t n = tt_wcslen(s); WCHAR *w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR)); memcpy(w, s, (n + 1) * sizeof(WCHAR)); return w; }
 std::string u8(const WCHAR *w) { std::string s; int n = tt_utf16_to_utf8(w, -1, nullptr, 0); if (n > 1) { s.resize((size_t)n); tt_utf16_to_utf8(w, -1, s.data(), n); s.resize((size_t)n - 1); } return s; }
+/* a UTF-8 string in a category's code page, as the narrow forms give it to programs (bug: UTF-8) */
+std::string narrow_in(const std::string &u, unsigned cp)
+{
+    if (cp == 65001) return u;
+    bool ascii = true; for (unsigned char c : u) if (c >= 0x80) { ascii = false; break; }
+    if (ascii) return u;
+    std::u16string w((size_t)tt_utf8_to_utf16(u.c_str(), (int)u.size(), nullptr, 0), u'\0');
+    if (!w.empty()) tt_utf8_to_utf16(u.c_str(), (int)u.size(), (WCHAR *)w.data(), (int)w.size());
+    return crt_to_narrow(cp, (const WCHAR *)w.data(), w.size());
+}
 int info_int(const tt_nls_locale *l, DWORD t) { return (int)strtol(u8(tt_nls_str(l, t)).c_str(), nullptr, 10); }
 /* "3;0" -> "\3", "3;2;0" -> "\3\2", "3" -> "\3\177" (no repeat) */
 std::string grouping(const WCHAR *g)
@@ -106,13 +117,17 @@ std::vector<std::string> time_strings(const tt_nls_locale *l)
     s.push_back(l ? u8(tt_nls_name(l)) : "en-US");
     return s;
 }
-crt_lc_time_data *time_block(const std::vector<std::string> &strs, void *(*alloc)(size_t))
+/* cp: the code page of the narrow strings (65001: the UTF-8 the strftime engine works in) */
+crt_lc_time_data *time_block(const std::vector<std::string> &u8strs, void *(*alloc)(size_t), unsigned cp = 65001)
 {
+    std::vector<std::string> strs;
+    for (const std::string &x : u8strs) strs.push_back(narrow_in(x, cp));
     size_t narrow = 0, wide = 0;
     std::vector<std::u16string> w;
-    for (const std::string &x : strs) {
-        std::u16string u((size_t)tt_utf8_to_utf16(x.c_str(), (int)x.size(), nullptr, 0), u'\0');
-        if (!u.empty()) tt_utf8_to_utf16(x.c_str(), (int)x.size(), (WCHAR *)u.data(), (int)u.size());
+    for (const std::string &x8 : u8strs) {
+        const std::string &x = strs[w.size()];
+        std::u16string u((size_t)tt_utf8_to_utf16(x8.c_str(), (int)x8.size(), nullptr, 0), u'\0');
+        if (!u.empty()) tt_utf8_to_utf16(x8.c_str(), (int)x8.size(), (WCHAR *)u.data(), (int)u.size());
         narrow += x.size() + 1; wide += (u.size() + 1) * 2; w.push_back(u);
     }
     size_t total = sizeof(crt_lc_time_data) + narrow + wide + 8;
@@ -139,6 +154,9 @@ crt_lc_time_data *time_block(const std::vector<std::string> &strs, void *(*alloc
     return d;
 }
 
+/* the "C" locale's code page: 0 (bytes = U+0000..U+00FF, ___lc_codepage_func() 0, as Windows' CRT) unless
+ * the ANSI code page is UTF-8 (bug: always UTF-8, while argv, fopen and the A functions use the ANSI code page) */
+unsigned c_locale_cp() { return tt_cp_is_utf8(tt_acp) ? 65001 : 0; }
 /* one category: the locale (NULL = "C"), its code page and the name setlocale reports */
 struct cat_spec { const tt_nls_locale *loc = nullptr; UINT cp = 65001; std::string name = "C"; };
 
@@ -164,7 +182,7 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     li->lc_category[0].locale = keep(composite); li->lc_category[0].wlocale = wkeep(composite);
     li->lc_category[0].refcount = li->lc_category[0].wrefcount = &immortal;
     for (int i = 1; i < 6; i++) {
-        li->cat[i] = spec[i].loc; li->cp[i] = spec[i].loc ? spec[i].cp : 65001;
+        li->cat[i] = spec[i].loc; li->cp[i] = spec[i].loc ? spec[i].cp : c_locale_cp();
         li->lcid[i] = spec[i].loc ? tt_nls_lcid(spec[i].loc) : 0;
         li->lc_category[i].locale = keep(spec[i].name); li->lc_category[i].wlocale = wkeep(spec[i].name);
         li->lc_category[i].refcount = li->lc_category[i].wrefcount = &immortal;
@@ -182,17 +200,18 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     /* localeconv: numbers from LC_NUMERIC, money from LC_MONETARY */
     crt_lconv &c = li->lc;
     const tt_nls_locale *nl = li->cat[CRT_LC_NUMERIC], *ml = li->cat[CRT_LC_MONETARY];
-    auto both = [](const std::string &s, char **n, WCHAR **w) { *n = keep(s); if (w) *w = wkeep(s); };
-    both(nl ? u8(tt_nls_str(nl, 0x0E)) : ".", &c.decimal_point, &c.W_decimal_point);
-    both(nl ? u8(tt_nls_str(nl, 0x0F)) : "", &c.thousands_sep, &c.W_thousands_sep);
-    both(nl ? grouping(tt_nls_str(nl, 0x10)) : "", &c.grouping, nullptr);
-    both(ml ? u8(tt_nls_str(ml, 0x15)) : "", &c.int_curr_symbol, &c.W_int_curr_symbol);
-    both(ml ? u8(tt_nls_str(ml, 0x14)) : "", &c.currency_symbol, &c.W_currency_symbol);
-    both(ml ? u8(tt_nls_str(ml, 0x16)) : "", &c.mon_decimal_point, &c.W_mon_decimal_point);
-    both(ml ? u8(tt_nls_str(ml, 0x17)) : "", &c.mon_thousands_sep, &c.W_mon_thousands_sep);
-    both(ml ? grouping(tt_nls_str(ml, 0x18)) : "", &c.mon_grouping, nullptr);
-    both(ml ? u8(tt_nls_str(ml, 0x50)) : "", &c.positive_sign, &c.W_positive_sign);
-    both(ml ? u8(tt_nls_str(ml, 0x51)) : "", &c.negative_sign, &c.W_negative_sign);
+    unsigned ncp = li->cp[CRT_LC_NUMERIC], mcp = li->cp[CRT_LC_MONETARY];   /* the narrow strings in their category's code page */
+    auto both = [](const std::string &s, char **n, WCHAR **w, unsigned cp) { *n = keep(narrow_in(s, cp)); if (w) *w = wkeep(s); };
+    both(nl ? u8(tt_nls_str(nl, 0x0E)) : ".", &c.decimal_point, &c.W_decimal_point, ncp);
+    both(nl ? u8(tt_nls_str(nl, 0x0F)) : "", &c.thousands_sep, &c.W_thousands_sep, ncp);
+    both(nl ? grouping(tt_nls_str(nl, 0x10)) : "", &c.grouping, nullptr, ncp);
+    both(ml ? u8(tt_nls_str(ml, 0x15)) : "", &c.int_curr_symbol, &c.W_int_curr_symbol, mcp);
+    both(ml ? u8(tt_nls_str(ml, 0x14)) : "", &c.currency_symbol, &c.W_currency_symbol, mcp);
+    both(ml ? u8(tt_nls_str(ml, 0x16)) : "", &c.mon_decimal_point, &c.W_mon_decimal_point, mcp);
+    both(ml ? u8(tt_nls_str(ml, 0x17)) : "", &c.mon_thousands_sep, &c.W_mon_thousands_sep, mcp);
+    both(ml ? grouping(tt_nls_str(ml, 0x18)) : "", &c.mon_grouping, nullptr, mcp);
+    both(ml ? u8(tt_nls_str(ml, 0x50)) : "", &c.positive_sign, &c.W_positive_sign, mcp);
+    both(ml ? u8(tt_nls_str(ml, 0x51)) : "", &c.negative_sign, &c.W_negative_sign, mcp);
     c.int_frac_digits = ml ? (char)info_int(ml, 0x1A) : CHAR_MAX;
     c.frac_digits = ml ? (char)info_int(ml, 0x19) : CHAR_MAX;
     c.p_cs_precedes = ml ? (char)info_int(ml, 0x54) : CHAR_MAX;
@@ -338,6 +357,70 @@ static CDECL int tt__configthreadlocale(int mode)
 }
 static CDECL void *tt_localeconv(void) { return current()->lconv; }
 unsigned crt_ctype_cp(void *locale) { return crt_locinfo_of(locale)->lc_codepage; }
+unsigned crt_time_cp(void *locale) { return crt_locinfo_of(locale)->lc_time_cp; }
+int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w)
+{
+    if (!n) return -2;
+    unsigned char c = (unsigned char)s[0];
+    if (!c) { *w = 0; return 0; }
+    if (cp == 65001) {
+        size_t len = c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0;
+        if (!len) return -1;
+        for (size_t i = 1; i < len; i++) { if (i >= n) return -2; if (((unsigned char)s[i] & 0xC0) != 0x80) return -1; }
+        WCHAR u[2];
+        if (tt_utf8_to_utf16(s, (int)len, u, 2) < 1) return -1;
+        *w = len == 4 ? 0xFFFD : u[0];   /* beyond the BMP: one wchar_t cannot hold it */
+        return (int)len;
+    }
+    const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
+    if (!t) { *w = c; return 1; }
+    int len = t->maxchar == 2 && tt_cp_lead(t, c) ? 2 : 1;
+    if ((size_t)len > n) return -2;
+    if (len == 2 && !s[1]) return -1;
+    WCHAR x;
+    if (tt_cp_mbstowcs(t, 8 /* MB_ERR_INVALID_CHARS */, s, len, &x, 1) != 1) return -1;
+    *w = x;
+    return len;
+}
+int crt_wc_char(unsigned cp, WCHAR c, char *out)
+{
+    if (cp == 65001) return tt_utf16_to_utf8(&c, 1, out, 4);
+    const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
+    if (!t) { if (c > 0xFF) return -1; out[0] = (char)c; return 1; }
+    BOOL used = FALSE;
+    int k = tt_cp_wcstombs(t, 0, &c, 1, out, 4, nullptr, &used);   /* best fit as Windows' CRT; the default char fails */
+    return k <= 0 || used ? -1 : k;
+}
+std::u16string crt_to_wide(unsigned cp, const char *s, size_t n)
+{
+    std::u16string r;
+    if (!n) return r;
+    if (cp == 65001 || (cp && tt_cp_find(cp))) {
+        int k = cp == 65001 ? tt_utf8_to_utf16(s, (int)n, nullptr, 0) : tt_mb_to_utf16(cp, s, (int)n, nullptr, 0);
+        if (k > 0) {
+            r.resize((size_t)k);
+            if (cp == 65001) tt_utf8_to_utf16(s, (int)n, (WCHAR *)&r[0], k); else tt_mb_to_utf16(cp, s, (int)n, (WCHAR *)&r[0], k);
+            return r;
+        }
+    }
+    for (size_t i = 0; i < n; i++) r.push_back((unsigned char)s[i]);
+    return r;
+}
+std::string crt_to_narrow(unsigned cp, const WCHAR *w, size_t n)
+{
+    std::string r;
+    if (!n) return r;
+    if (cp == 65001 || (cp && tt_cp_find(cp))) {
+        int k = cp == 65001 ? tt_utf16_to_utf8(w, (int)n, nullptr, 0) : tt_utf16_to_mb(cp, w, (int)n, nullptr, 0);
+        if (k > 0) {
+            r.resize((size_t)k);
+            if (cp == 65001) tt_utf16_to_utf8(w, (int)n, &r[0], k); else tt_utf16_to_mb(cp, w, (int)n, &r[0], k);
+        }
+        return r;
+    }
+    for (size_t i = 0; i < n; i++) r.push_back(w[i] > 0xFF ? '?' : (char)w[i]);
+    return r;
+}
 static CDECL unsigned tt____lc_codepage_func(void) { return current()->lc_codepage; }
 static CDECL unsigned tt___lc_codepage_func_dummy(void) { return current()->lc_codepage; }
 static CDECL int tt____mb_cur_max_func(void) { return current()->mb_cur_max; }
@@ -686,7 +769,7 @@ template <class C> static C *names_string(const crt_lc_time_data *td, bool days)
     std::string s;
     int n = days ? 7 : 12;
     for (int i = 0; i < n; i++) { s += ':'; s += days ? td->wday_abbr[i] : td->month_abbr[i]; s += ':'; s += days ? td->wday[i] : td->month[i]; }
-    if (sizeof(C) == 1) { C *r = (C *)tt_heap_alloc(s.size() + 1, false); if (r) memcpy(r, s.c_str(), s.size() + 1); return r; }
+    if (sizeof(C) == 1) { s = narrow_in(s, current()->lc_time_cp); C *r = (C *)tt_heap_alloc(s.size() + 1, false); if (r) memcpy(r, s.c_str(), s.size() + 1); return r; }
     int wn = tt_utf8_to_utf16(s.c_str(), (int)s.size() + 1, nullptr, 0);
     C *r = (C *)tt_heap_alloc((size_t)wn * sizeof(C), false);
     if (r) tt_utf8_to_utf16(s.c_str(), (int)s.size() + 1, (WCHAR *)r, wn);
@@ -698,7 +781,7 @@ static CDECL WCHAR *tt__W_Getdays(void) { return names_string<WCHAR>(crt_time_da
 static CDECL WCHAR *tt__W_Getmonths(void) { return names_string<WCHAR>(crt_time_data(nullptr), false); }
 /* _Gettnames: a copy in CRT-heap memory the caller frees */
 static void *heap_alloc(size_t n) { return tt_heap_alloc(n, false); }
-static CDECL void *tt__Gettnames(void) { return time_block(time_strings(current()->cat[CRT_LC_TIME]), heap_alloc); }
+static CDECL void *tt__Gettnames(void) { return time_block(time_strings(current()->cat[CRT_LC_TIME]), heap_alloc, current()->lc_time_cp); }
 static CDECL void *tt__W_Gettnames(void) { return tt__Gettnames(); }
 
 /* a Windows date/time picture (M/d/yyyy, HH:mm:ss) */

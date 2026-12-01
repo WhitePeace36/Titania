@@ -6,6 +6,7 @@
  */
 #pragma once
 #include "titania.h"
+#include <string>
 
 struct tt_nls_locale;
 struct crt_locinfo;
@@ -21,8 +22,20 @@ enum { CRT_LC_ALL, CRT_LC_COLLATE, CRT_LC_CTYPE, CRT_LC_MONETARY, CRT_LC_NUMERIC
 
 crt_locinfo *crt_locinfo_of(void *locale);                     /* a _locale_t, NULL = the current locale */
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat);    /* NULL: the "C" locale */
-const char *crt_decimal_point(void *locale);
-unsigned crt_ctype_cp(void *locale);                            /* LC_CTYPE's code page (65001: UTF-8, the default) */                    /* LC_NUMERIC's decimal point (UTF-8) */
+const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's decimal point (UTF-8) */
+/* LC_CTYPE's multibyte encoding, which every narrow<->wide conversion of the C runtime uses: a Windows
+ * code page table, 65001 (UTF-8), or 0 for the "C" locale, whose bytes are U+0000..U+00FF (as Windows'
+ * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
+unsigned crt_ctype_cp(void *locale);
+unsigned crt_time_cp(void *locale);                             /* LC_TIME's code page (narrow strftime) */
+/* one character in that encoding: the bytes it took (0 for the NUL), -1 invalid, -2 cut off (n too small) */
+int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w);
+/* one UTF-16 unit as 1-4 bytes of that encoding (out: 4 bytes), -1 when it has no such character */
+int crt_wc_char(unsigned cp, WCHAR c, char *out);
+/* whole strings, lenient (printf, scanf, text streams): an invalid byte becomes the byte's value, an
+ * unrepresentable character the code page's default */
+std::u16string crt_to_wide(unsigned cp, const char *s, size_t n);
+std::string crt_to_narrow(unsigned cp, const WCHAR *w, size_t n);
 const crt_lc_time_data *crt_time_data(void *locale);            /* LC_TIME's names and pictures */
 
 /* strtod in the locale (its decimal point instead of '.') */

@@ -9,6 +9,7 @@
  * type_info's destructor and _adjust_fdiv.
  */
 #include "titania.h"
+#include "crt_locale.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -575,13 +576,20 @@ static CDECL void tt__swab(const char *src, char *dst, int n)
     if (!src || !dst || n < 0) { fail(EINVAL_); return; }
     for (int i = 0; i + 1 < n; i += 2) { char a = src[i], b = src[i + 1]; dst[i] = b; dst[i + 1] = a; }
 }
-/* one WCHAR -> UTF-8 (a high surrogate waits in the state for its partner) */
+/* one WCHAR -> the locale's encoding; UTF-8: a high surrogate waits in the state for its partner */
 static CDECL int tt_wcrtomb_s(size_t *ret, char *dst, size_t n, WCHAR wc, uint32_t *state)
 {
     static __thread uint32_t own;
     uint32_t *st = state ? state : &own;
     if (ret) *ret = (size_t)-1;
     if (!dst && n) return fail(EINVAL_);
+    if (unsigned lcp = crt_ctype_cp(nullptr); lcp != 65001) {   /* bug: always UTF-8 */
+        char b[4]; int k = crt_wc_char(lcp, wc, b);
+        if (k < 0) return fail(EILSEQ_);
+        if (dst) { if ((size_t)k > n) { if (n) dst[0] = 0; return fail(ERANGE_); } memcpy(dst, b, (size_t)k); }
+        if (ret) *ret = (size_t)k;
+        return 0;
+    }
     unsigned cp = wc;
     if (wc >= 0xD800 && wc <= 0xDBFF) { *st = wc; if (ret) *ret = 0; return 0; }
     if (wc >= 0xDC00 && wc <= 0xDFFF) {
@@ -598,31 +606,47 @@ static CDECL int tt_wcrtomb_s(size_t *ret, char *dst, size_t n, WCHAR wc, uint32
     if (ret) *ret = k;
     return 0;
 }
-/* multibyte (UTF-8) -> wide, with _TRUNCATE support */
-static CDECL int tt_mbstowcs_s(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count)
+/* multibyte (the locale's encoding; bug: always UTF-8) -> wide, with _TRUNCATE support */
+static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count, void *loc)
 {
     if (ret) *ret = 0;
     if ((!dst && n) || (dst && !n) || !src) { if (dst && n) dst[0] = 0; return fail(EINVAL_); }
     size_t slen = strnlen(src, count == (size_t)-1 ? (size_t)-1 >> 1 : count);
-    int need = tt_utf8_to_utf16(src, (int)slen, nullptr, 0);
-    if (need < 0) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+    std::u16string w;
+    unsigned cp = crt_ctype_cp(loc);
+    if (cp == 65001) {
+        int k = tt_utf8_to_utf16(src, (int)slen, nullptr, 0);
+        if (k < 0) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+        w.resize((size_t)k);
+        if (k) tt_utf8_to_utf16(src, (int)slen, (WCHAR *)w.data(), k);
+    } else {
+        for (size_t i = 0; i < slen;) {
+            WCHAR c; int l = crt_mb_char(cp, src + i, slen - i, &c);
+            if (l <= 0) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+            w.push_back(c); i += (size_t)l;
+        }
+    }
+    int need = (int)w.size();
     if (!dst) { if (ret) *ret = (size_t)need + 1; return 0; }
     bool trunc = count == (size_t)-1;
     if ((size_t)need + 1 > n && !trunc) { dst[0] = 0; return fail(ERANGE_); }
     size_t out = (size_t)need + 1 > n ? n - 1 : (size_t)need;
-    std::u16string w((size_t)need, u'\0');
-    tt_utf8_to_utf16(src, (int)slen, (WCHAR *)w.data(), need);
     memcpy(dst, w.data(), out * 2);
     dst[out] = 0;
     if (ret) *ret = out + 1;
     return out < (size_t)need ? STRUNCATE_ : 0;
 }
-static CDECL int tt__mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count, void *loc) { (void)loc; return tt_mbstowcs_s(ret, dst, n, src, count); }
+static CDECL int tt_mbstowcs_s(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count) { return mbstowcs_s_l(ret, dst, n, src, count, nullptr); }
+static CDECL int tt__mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count, void *loc) { return mbstowcs_s_l(ret, dst, n, src, count, loc); }
 /* multibyte strings: UTF-8 characters (not a DBCS code page) */
 static CDECL size_t tt__mbstrlen(const char *s)
 {
     if (!s) return fail(EINVAL_), (size_t)-1;
     size_t n = 0;
+    if (unsigned cp = crt_ctype_cp(nullptr); cp != 65001) {   /* the locale's encoding (bug: always UTF-8) */
+        for (size_t i = 0; s[i];) { WCHAR w; int l = crt_mb_char(cp, s + i, 2, &w); if (l <= 0) return fail(EILSEQ_), (size_t)-1; i += (size_t)l; n++; }
+        return n;
+    }
     for (size_t i = 0; s[i];) {
         unsigned char c = (unsigned char)s[i];
         int len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;

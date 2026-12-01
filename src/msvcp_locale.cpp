@@ -15,6 +15,12 @@
  */
 #ifdef __x86_64__
 #include "msvcp.h"
+#include "codepage.h"
+#include <string>
+/* include/crt_locale.h (its CRT_LC_* names clash with this file's) */
+int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w);
+int crt_wc_char(unsigned cp, WCHAR c, char *out);
+std::u16string crt_to_wide(unsigned cp, const char *s, size_t n);
 #include "nls.h"
 #include <errno.h>
 #include <math.h>
@@ -136,11 +142,27 @@ static WINAPI const char16_t *tt_Getwctypes(const char16_t *first, const char16_
     return first;
 }
 static int *crt_errno_ptr() { return MSVCP_API("msvcrt", "_errno", int *(CDECL *)(void))(); }
-/* bytes are code points U+0000..U+00FF in the "C" locale; UTF-8 (state across calls) in a named one */
+/* bytes are code points U+0000..U+00FF in the "C" locale; a named one's code page (a lead byte waits in
+ * the state; bug: Latin-1) or UTF-8 (state across calls) */
 static WINAPI int tt_Mbrtowc(char16_t *dst, const char *src, size_t n, mbstate *st, const cvtvec *cv)
 {
     if (!src) { if (st) st->state = 0; return 0; }
     if (!n) return -2;
+    if (cv && !cv->isclocale && cv->page != 65001 && tt_cp_find(cv->page)) {
+        WCHAR w; int l;
+        if (st && st->state) {
+            char b[2] = { (char)st->wchar, src[0] };
+            st->state = 0;
+            if (crt_mb_char(cv->page, b, 2, &w) != 2) { *crt_errno_ptr() = 42; return -1; }
+            if (dst) *dst = w;
+            return 1;
+        }
+        l = crt_mb_char(cv->page, src, n, &w);
+        if (l == -2) { if (st) { st->wchar = (unsigned char)src[0]; st->state = 1; } return -2; }
+        if (l < 0) { *crt_errno_ptr() = 42; return -1; }
+        if (dst) *dst = w;
+        return l;
+    }
     if (!cv || cv->isclocale || cv->page != 65001) {
         char16_t c = (unsigned char)*src;
         if (dst) *dst = c;
@@ -169,6 +191,12 @@ static WINAPI int tt_Mbrtowc(char16_t *dst, const char *src, size_t n, mbstate *
 static WINAPI int tt_Wcrtomb(char *dst, char16_t c, mbstate *st, const cvtvec *cv)
 {
     (void)st;
+    if (cv && !cv->isclocale && cv->page != 65001 && tt_cp_find(cv->page)) {
+        char b[4]; int l = crt_wc_char(cv->page, c, b);
+        if (l < 0) { *crt_errno_ptr() = 42; return -1; }
+        memcpy(dst, b, (size_t)l);
+        return l;
+    }
     if (!cv || cv->isclocale || cv->page != 65001) {
         if (c > 0xFF) { *crt_errno_ptr() = 42; /* EILSEQ */ return -1; }
         *dst = (char)c;
@@ -192,14 +220,15 @@ template <class C> static int coll(const C *f1, const C *l1, const C *f2, const 
 }
 static const tt_nls_locale *coll_locale(const collvec *cv) { return nls_of(cv ? cv->name : crt_locale_name(CRT_LC_COLLATE)); }
 namespace {
-/* narrow text is UTF-8 (Titania's ANSI page) */
-struct wtext { std::u16string s; wtext(const char *f, const char *l) { int n = tt_utf8_to_utf16(f, (int)(l - f), nullptr, 0); if (n > 0) { s.resize((size_t)n); tt_utf8_to_utf16(f, (int)(l - f), (WCHAR *)s.data(), n); } } };
+/* narrow text in the collation locale's code page (bug: always UTF-8) */
+struct wtext { std::u16string s; wtext(const char *f, const char *l, unsigned cp) : s(crt_to_wide(cp, f, (size_t)(l - f))) {} };
+unsigned coll_cp(const collvec *cv) { return cv ? cv->page : MSVCP_API("msvcrt", "___lc_collate_cp_func", unsigned (CDECL *)(void))(); }
 }
 static WINAPI int tt_Strcoll(const char *f1, const char *l1, const char *f2, const char *l2, const collvec *cv)
 {
     const tt_nls_locale *l = coll_locale(cv);
     if (!l) return coll(f1, l1, f2, l2);
-    wtext a(f1, l1), b(f2, l2);
+    wtext a(f1, l1, coll_cp(cv)), b(f2, l2, coll_cp(cv));
     return tt_nls_compare(l, 0x1000 /* SORT_STRINGSORT */, (const WCHAR *)a.s.data(), (int)a.s.size(), (const WCHAR *)b.s.data(), (int)b.s.size()) - 2;
 }
 static WINAPI int tt_Wcscoll(const char16_t *f1, const char16_t *l1, const char16_t *f2, const char16_t *l2, const collvec *cv)
@@ -226,7 +255,7 @@ static WINAPI size_t tt_Strxfrm(char *d1, char *e1, const char *s2, const char *
     const tt_nls_locale *l = coll_locale(cv);
     size_t n = (size_t)(e2 - s2);
     if (!l) { if (n <= (size_t)(e1 - d1)) memcpy(d1, s2, n); return n; }
-    wtext w(s2, e2);
+    wtext w(s2, e2, coll_cp(cv));
     return xfrm(d1, e1, (const WCHAR *)w.s.data(), (int)w.s.size(), l);
 }
 static WINAPI size_t tt_Wcsxfrm(char16_t *d1, char16_t *e1, const char16_t *s2, const char16_t *e2, const collvec *cv)

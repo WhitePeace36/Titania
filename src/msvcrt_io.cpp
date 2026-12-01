@@ -14,6 +14,7 @@
  * CRT's own Windows error numbers are stored.
  */
 #include "titania.h"
+#include "crt_locale.h"
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -1421,6 +1422,18 @@ static CDECL unsigned short tt__fgetwc_nolock(void *fp)
     }
     int c = tt__fgetc_nolock(f);
     if (c == EOF_) return WEOF_;
+    if (unsigned cp = crt_ctype_cp(nullptr); cp != 65001) {   /* the locale's encoding (bug: always UTF-8) */
+        char mb[2] = { (char)c, 0 }; WCHAR w;
+        int l = crt_mb_char(cp, mb, 1, &w);
+        if (l == -2) {                                     /* a lead byte: its trail byte */
+            int d = tt__fgetc_nolock(f);
+            if (d == EOF_) return WEOF_;
+            mb[1] = (char)d;
+            l = crt_mb_char(cp, mb, 2, &w);
+        }
+        if (l < 0) { errno = 42 /* EILSEQ */; return WEOF_; }
+        return l ? w : 0;
+    }
     int len = utf8_len((unsigned char)c);
     if (c < 0xc2 || c > 0xf4 || len == 1) return (unsigned short)c;   /* not a lead byte: the byte itself */
     char mb[4] = { (char)c };
@@ -1434,6 +1447,7 @@ static CDECL unsigned short tt__fgetwc_nolock(void *fp)
     if (u8_to_u16(mb, len, w, 2) < 1) { errno = 42; return WEOF_; }
     return w[0];   /* a character outside the BMP: its first surrogate (wint_t has 16 bits) */
 }
+static CDECL int tt__fflush_nolock(void *fp);
 static CDECL unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
 {
     FILEm *f = (FILEm *)fp;
@@ -1441,9 +1455,18 @@ static CDECL unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
     if (!wide_raw(f)) {
         char mb[4];
         WCHAR w = wc;
-        if (w >= 0xD800 && w < 0xE000) { errno = 42; return WEOF_; }
-        int n = tt_utf16_to_utf8(&w, 1, mb, 4);
-        if (n <= 0 || tt__fwrite_nolock(mb, (size_t)n, 1, f) != 1) return WEOF_;
+        ioinfo *i = fdinfo(f);
+        if (is_console(i)) {   /* a console: the character itself, as WriteConsoleW (the UCRT writes wide text to it so) */
+            if (tt__fflush_nolock(f)) return WEOF_;
+            DWORD done = 0;
+            return WriteConsoleW_p()(i->handle, &w, 1, &done, nullptr) && done == 1 ? wc : WEOF_;
+        }
+        unsigned cp = crt_ctype_cp(nullptr);
+        int n;
+        if (cp != 65001) n = crt_wc_char(cp, w, mb);   /* the locale's encoding (bug: always UTF-8) */
+        else { if (w >= 0xD800 && w < 0xE000) { errno = 42; return WEOF_; } n = tt_utf16_to_utf8(&w, 1, mb, 4); }
+        if (n <= 0) { errno = 42; return WEOF_; }
+        if (tt__fwrite_nolock(mb, (size_t)n, 1, f) != 1) return WEOF_;
         return wc;
     }
     return tt__fwrite_nolock(&wc, 2, 1, f) == 1 ? wc : WEOF_;
@@ -1456,7 +1479,7 @@ static CDECL unsigned short tt__ungetwc_nolock(unsigned short wc, void *fp)
     unsigned char b[4];
     int n;
     if (wide_raw(f)) { b[0] = (unsigned char)wc; b[1] = (unsigned char)(wc >> 8); n = 2; }
-    else { WCHAR w = wc; n = tt_utf16_to_utf8(&w, 1, (char *)b, 4); if (n <= 0) return WEOF_; }
+    else { WCHAR w = wc; unsigned cp = crt_ctype_cp(nullptr); n = cp != 65001 ? crt_wc_char(cp, w, (char *)b) : tt_utf16_to_utf8(&w, 1, (char *)b, 4); if (n <= 0) return WEOF_; }
     for (int k = n - 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], f) != b[k]) return WEOF_;
     return wc;
 }
@@ -1653,6 +1676,11 @@ extern "C" int tt_crt_write_file_w(void *fp, const WCHAR *s, size_t n)
     if (!f) return fail_pmt(EINVAL_);
     FLock l(f);
     if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, f) == n ? (int)n : -1;
+    if (ioinfo *i = fdinfo(f); !wide_raw(f) && is_console(i)) {   /* a console: the text in one WriteConsoleW (pairs stay together) */
+        if (tt__fflush_nolock(f)) return -1;
+        DWORD done = 0;
+        return n && !WriteConsoleW_p()(i->handle, s, (DWORD)n, &done, nullptr) ? -1 : (int)n;
+    }
     bool tmp = add_std_buffer(f);
     int r = (int)n;
     for (size_t k = 0; k < n; k++) if (tt__fputwc_nolock(s[k], f) == WEOF_) { r = -1; break; }

@@ -601,6 +601,40 @@ static int test_ansi(UINT cp, const char *arg)
         else CHECK(mbtowc(&wc, "\x82\xa0", 2) == 2 && wc == 0x3042);
         CHECK(setlocale(LC_ALL, "C") != NULL);
     }
+    {   /* the C runtime's narrow<->wide conversions use LC_CTYPE's encoding, like argv, fopen and the A
+         * functions (bug: always UTF-8: wcstombs + fopen made a mojibake file, mbstowcs(argv) gave U+FFFD) */
+        const WCHAR *uni = cp == 932 ? L"\x3042" : L"\x00e4";        /* what argA is */
+        WCHAR wb[16]; char nb[32]; wchar_t wc = 1;
+        CHECK(___lc_codepage_func() == 0 && MB_CUR_MAX == 1);       /* the "C" locale: bytes are U+0000..U+00FF */
+        if (cp == 1252) {
+            CHECK(mbstowcs(wb, argA, 16) == 1 && wb[0] == 0xe4);
+            CHECK(wcstombs(nb, L"crt_\x00e4.txt", sizeof nb) == 9 && !strcmp(nb, "crt_\xe4.txt"));
+            FILE *f = fopen(nb, "w"); CHECK(f != NULL); if (f) fclose(f);
+            CHECK(GetFileAttributesW(L"crt_\x00e4.txt") != INVALID_FILE_ATTRIBUTES);
+            DeleteFileW(L"crt_\x00e4.txt");
+            errno = 0;
+            CHECK(wcstombs(nb, L"\x20ac", sizeof nb) == (size_t)-1 && errno == EILSEQ);   /* not a "C" byte */
+            CHECK(wctomb(nb, 0x20ac) == -1 && wctomb(nb, 0xe9) == 1 && (unsigned char)nb[0] == 0xe9);
+        }
+        CHECK(mbtowc(&wc, "a", 0) == 0 && wc == 1);                   /* count 0: 0, nothing stored (bug: -1) */
+        /* setlocale(LC_ALL, ""): the user's locale with the ANSI code page (bug: ".utf8") */
+        char want[16]; snprintf(want, sizeof want, ".%u", cp);
+        const char *r = setlocale(LC_ALL, "");
+        CHECK(r && strstr(r, want) != NULL && ___lc_codepage_func() == cp);
+        CHECK(mbstowcs(wb, argA, 16) == 1 && wb[0] == uni[0]);
+        CHECK(wcstombs(nb, uni, sizeof nb) == strlen(argA) && !strcmp(nb, argA));
+        swprintf(wb, 16, L"%hs", argA); CHECK(wb[0] == uni[0] && !wb[1]);
+        snprintf(nb, sizeof nb, "%ls", uni); CHECK(!strcmp(nb, argA));
+        if (cp == 1252) {
+            CHECK(wcstombs(nb, L"\x20ac", sizeof nb) == 1 && (unsigned char)nb[0] == 0x80);
+            size_t cv = 0; CHECK(wcstombs_s(&cv, nb, sizeof nb, L"\x0444", _TRUNCATE) == EILSEQ);   /* not in 1252 */
+        } else {
+            size_t cv = 0;
+            CHECK(wcstombs_s(&cv, nb, 4, L"a\x3042\x3044", _TRUNCATE) == STRUNCATE && cv == 4 && !strcmp(nb, "a\x82\xa0"));   /* whole characters */
+            CHECK(_mbstrlen("a\x82\xa0") == 2 && btowc(0x82) == WEOF && btowc('a') == L'a');
+        }
+        CHECK(setlocale(LC_ALL, "C") != NULL);
+    }
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CODEPAGE ANSI OK\n");
     return 0;

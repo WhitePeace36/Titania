@@ -88,8 +88,8 @@ static void test_locale(void)
         wchar_t wk1[128], wk2[128];
         CHECK(wcsxfrm(wk1, L"\x00e4pfel", 128) < 128 && wcsxfrm(wk2, L"birne", 128) < 128 && wcscmp(wk1, wk2) < 0);
     }
-    CHECK(strftime(b, sizeof b, "%A %B %x %X", &t) && !strcmp(b, "Sonntag M\xc3\xa4rz 02.03.2003 13:05:09"));
-    CHECK(strftime(b, sizeof b, "%#x", &t) && !strcmp(b, "Sonntag, 2. M\xc3\xa4rz 2003"));
+    CHECK(strftime(b, sizeof b, "%A %B %x %X", &t) && !strcmp(b, "Sonntag M\xe4rz 02.03.2003 13:05:09"));   /* in the locale's 1252 (bug: UTF-8) */
+    CHECK(strftime(b, sizeof b, "%#x", &t) && !strcmp(b, "Sonntag, 2. M\xe4rz 2003"));
     CHECK(strftime(b, sizeof b, "%c|%#d", &t) && !strcmp(b, "02.03.2003 13:05:09|2"));
     CHECK(wcsftime(w, 128, L"%a %b", &t) && !wcscmp(w, L"So. M\x00e4r"));
     CHECK(strftime(b, 5, "%A", &t) == 0);                              /* too small */
@@ -108,12 +108,13 @@ static void test_locale(void)
     CHECK(!strcmp(b, "LC_COLLATE=German_Germany.1252;LC_CTYPE=German_Germany.1252;LC_MONETARY=German_Germany.1252;LC_NUMERIC=German_Germany.1252;LC_TIME=C"));
     CHECK(setlocale(LC_ALL, "C") && setlocale(LC_ALL, b) && !strcmp(setlocale(LC_NUMERIC, NULL), "German_Germany.1252") && !strcmp(setlocale(LC_TIME, NULL), "C"));
     /* other spellings */
-    CHECK(setlocale(LC_ALL, "de-DE") && !strcmp(setlocale(LC_ALL, NULL), "de-DE") && ___lc_codepage_func() == CP_UTF8 && MB_CUR_MAX == 4);
+    CHECK(setlocale(LC_ALL, "de-DE") && !strcmp(setlocale(LC_ALL, NULL), "de-DE") && ___lc_codepage_func() == 1252 && MB_CUR_MAX == 1);   /* its ANSI code page (bug: UTF-8) */
+    CHECK(setlocale(LC_ALL, "de-DE.utf8") && ___lc_codepage_func() == CP_UTF8 && MB_CUR_MAX == 4);
     CHECK(setlocale(LC_ALL, "fr-FR.1252") && !strcmp(setlocale(LC_ALL, NULL), "fr-FR.1252"));
     CHECK(setlocale(LC_ALL, "english_united states.1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
-    CHECK(setlocale(LC_ALL, "american") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.utf8"));
-    CHECK(setlocale(LC_ALL, "deu_deu") && !strcmp(setlocale(LC_ALL, NULL), "German_Germany.utf8"));
-    CHECK(setlocale(LC_ALL, "") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.utf8"));   /* TITANIA_LOCALE=en-US */
+    CHECK(setlocale(LC_ALL, "american") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
+    CHECK(setlocale(LC_ALL, "deu_deu") && !strcmp(setlocale(LC_ALL, NULL), "German_Germany.1252"));
+    CHECK(setlocale(LC_ALL, "") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));   /* TITANIA_LOCALE=en-US: the ANSI code page */   /* TITANIA_LOCALE=en-US */
     CHECK(setlocale(LC_ALL, ".1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(_wsetlocale(LC_ALL, L"Swedish_Sweden.1252") && !wcscmp(_wsetlocale(LC_ALL, NULL), L"Swedish_Sweden.1252"));
     CHECK(strcoll("\xc3\xb6", "z") > 0);                                /* Swedish: o-umlaut after z */
@@ -662,7 +663,7 @@ static void test_textmode(void)
     errno = 0;
     CHECK(fopen(NULL, "r") == NULL && errno == EINVAL);
 
-    /* wide output to a binary stream is raw UTF-16, to an ANSI text stream multibyte (UTF-8 here) */
+    /* wide output to a binary stream is raw UTF-16, to an ANSI text stream multibyte (the "C" locale: the byte) */
     f = fopen("tm.txt", "wb");
     CHECK(f && fputws(L"A\n", f) >= 0);
     fclose(f);
@@ -670,7 +671,7 @@ static void test_textmode(void)
     f = fopen("tm.txt", "wt");
     CHECK(f && fwprintf(f, L"\x00fc\n") == 2);
     fclose(f);
-    CHECK(file_bytes("tm.txt", b, sizeof b) == 4 && !memcmp(b, "\xc3\xbc\r\n", 4));
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 3 && !memcmp(b, "\xfc\r\n", 3));
 
     /* _O_APPEND: every write goes to the end */
     put_bytes("tm.txt", "12", 2);
@@ -1263,6 +1264,8 @@ static void test_conv_case(void)
     CHECK(mbstowcs(w, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 1);
     errno = 0;
     CHECK(wcstombs(a, NULL, 4) == (size_t)-1 && errno == EINVAL && mbsrtowcs(w, NULL, 4, NULL) == (size_t)-1 && wcsrtombs(a, NULL, 4, NULL) == (size_t)-1 && ip_calls == 4);
+    MBF(char *, setlocale, (int, const char *));
+    if (setlocale) setlocale(LC_ALL, ".utf8");   /* UTF-8 (the "C" locale is Windows' bytes) */
     const char *src = "h\xC3\xA9llo", *p = src;
     CHECK(mbsrtowcs(NULL, &p, 0, NULL) == 5 && p == src);
     CHECK(mbsrtowcs(w, &p, 2, NULL) == 2 && w[0] == 'h' && w[1] == 0xE9 && p == src + 3);   /* stopped: *src past what was converted */
@@ -1277,6 +1280,7 @@ static void test_conv_case(void)
     CHECK(wcstombs_s(&r, a, sizeof a, L"a\x20AC", 2) == 0 && r == 2 && !strcmp(a, "a"));    /* count cuts the euro: it goes */
     CHECK(_wcstombs_s_l(&r, a, sizeof a, L"xy", _TRUNCATE, NULL) == 0 && r == 3 && !strcmp(a, "xy"));
     CHECK(_mbstowcs_s_l(&r, w, 8, "xy", _TRUNCATE, NULL) == 0 && r == 3 && !wcscmp(w, L"xy") && _mbstowcs_s_l(&r, w, 8, NULL, 1, NULL) == EINVAL);
+    if (setlocale) setlocale(LC_ALL, "C");
     /* case: only the bytes that change are written (a literal passes), ASCII only */
     CHECK(!strcmp(_strlwr((char *)"already lower"), "already lower") && !strcmp(_strupr((char *)"ALREADY UPPER 1"), "ALREADY UPPER 1"));
     strcpy(a, "MiXed\xC3\x89");
@@ -2014,7 +2018,8 @@ static void test_mbr_stricmp(void)
     if (!mbrlen || !mbrtowc || !setlocale || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     int st = 0; wchar_t w = 0; int *perr = _errno();
-    /* UTF-8 (Titania's multibyte text): a character split over calls (bug: the state was ignored) */
+    /* UTF-8: a character split over calls (bug: the state was ignored) */
+    CHECK(setlocale(LC_ALL, ".utf8") != NULL);
     CHECK(mbrlen("\xe3\x81\x82", 3, &st) == 3 && st == 0);
     CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2 && st != 0);
     CHECK(mbrlen("\x81", 1, &st) == (size_t)-2 && st != 0);
@@ -2566,6 +2571,7 @@ int main(int argc, char **argv)
             CHECK(!wcscmp(ui64tow(18446744073709551615ULL, w, 16), L"ffffffffffffffff"));
             wcscpy(w, L"abc"); CHECK(!wcscmp(wcsrev(w), L"cba"));
             CHECK(mbstowcs_s_(&r, w, 3, "hello", 5) == ERANGE && w[0] == 0);
+            setlocale(LC_ALL, ".utf8");   /* UTF-8; the "C" locale's bytes below */
             CHECK(mbstowcs_s_(&r, w, 40, "h\xC3\xA9", 3) == 0 && r == 3 && w[1] == 0xE9);
             CHECK(mbstowcs_s_(&r, w, 3, "hello", _TRUNCATE) == STRUNCATE && !wcscmp(w, L"he"));
             CHECK(wcrtomb_s_(&r, a, 2, 0x20AC, NULL) == ERANGE);
@@ -2573,6 +2579,10 @@ int main(int argc, char **argv)
             errno = 0;
             CHECK(mbstrlen("a\xFFz") == (size_t)-1 && errno == EILSEQ);
             CHECK(mbstrlen("h\xC3\xA9llo") == 5);
+            setlocale(LC_ALL, "C");
+            CHECK(mbstowcs_s_(&r, w, 40, "h\xC3\xA9", 3) == 0 && r == 4 && w[1] == 0xC3);   /* "C": one byte, one character */
+            errno = 0;
+            CHECK(wcrtomb_s_(&r, a, sizeof a, 0x20AC, NULL) == EILSEQ && wcrtomb_s_(&r, a, sizeof a, 0xE9, NULL) == 0 && r == 1 && (unsigned char)a[0] == 0xE9);
             char s1[4] = "abcd", s2[4];
             swab_(s1, s2, 4); CHECK(!memcmp(s2, "badc", 4));
             int arr[8] = { 5, 3, 9 }; unsigned n = 3; int k = 9, k2 = 4;

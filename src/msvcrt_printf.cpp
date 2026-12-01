@@ -397,31 +397,17 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
 }
 
 /* ---------------------------------------------------------------- strings and characters */
-/* narrow text (the ANSI code page is UTF-8) into C */
+/* narrow text (LC_CTYPE's encoding, bug: always UTF-8) into C */
 template <class C> std::basic_string<C> from_narrow(const char *a, size_t n);
 template <> std::string from_narrow<char>(const char *a, size_t n) { return std::string(a, n); }
 template <> std::basic_string<WCHAR> from_narrow<WCHAR>(const char *a, size_t n)
 {
-    std::basic_string<WCHAR> r;
-    if (!n) return r;
-    int k = tt_utf8_to_utf16(a, (int)n, nullptr, 0);
-    if (k <= 0) { for (size_t i = 0; i < n; i++) r.push_back((unsigned char)a[i]); return r; }
-    r.resize((size_t)k);
-    tt_utf8_to_utf16(a, (int)n, &r[0], k);
-    return r;
+    std::u16string u = crt_to_wide(crt_ctype_cp(nullptr), a, n);
+    return std::basic_string<WCHAR>((const WCHAR *)u.data(), u.size());
 }
 template <class C> std::basic_string<C> from_wide(const WCHAR *w, size_t n);
 template <> std::basic_string<WCHAR> from_wide<WCHAR>(const WCHAR *w, size_t n) { return std::basic_string<WCHAR>(w, n); }
-template <> std::string from_wide<char>(const WCHAR *w, size_t n)
-{
-    std::string r;
-    if (!n) return r;
-    int k = tt_utf16_to_utf8(w, (int)n, nullptr, 0);
-    if (k <= 0) return r;
-    r.resize((size_t)k);
-    tt_utf16_to_utf8(w, (int)n, &r[0], k);
-    return r;
-}
+template <> std::string from_wide<char>(const WCHAR *w, size_t n) { return crt_to_narrow(crt_ctype_cp(nullptr), w, n); }
 /* cut to a precision without splitting a UTF-8 sequence or a surrogate pair */
 template <class C> void cut(std::basic_string<C> &s, int prec)
 {

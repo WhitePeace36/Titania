@@ -792,8 +792,24 @@ void tt_nls_crt_name(const tt_nls_locale *l, char *buf, size_t n)
     snprintf(buf, n, "%s_%s", lang, ctry);
 }
 
-/* "German_Germany.1252", "german", "deu", "de-DE", ".utf8", "" */
+static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok);
+/* "German_Germany.1252", "german", "deu", "de-DE", ".utf8", "". Without a code page: "" the process's
+ * ANSI code page, a named locale its own ANSI code page (UTF-8 for a Unicode-only one), as Windows'
+ * CRT (bug: always UTF-8) */
 const tt_nls_locale *tt_nls_from_crt(const char *s, UINT *cp, bool *ok)
+{
+    const tt_nls_locale *l = from_crt(s, cp, ok);
+    if (l && *ok && !strchr(s, '.')) {
+        if (!*s) *cp = tt_acp;
+        else {
+            char n[90]; tt_utf16_to_utf8(l->name, -1, n, sizeof n);
+            unsigned a = tt_locale_oem_cp(n) == 65001 ? 65001 : tt_locale_ansi_cp(n);
+            *cp = a ? a : 65001;
+        }
+    }
+    return l;
+}
+static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
 {
     *ok = true; *cp = 65001;
     if (!strcmp(s, "C") || !strcmp(s, "POSIX")) { *cp = 0; return nullptr; }

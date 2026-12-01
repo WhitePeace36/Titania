@@ -11,6 +11,7 @@
  * Arguments are read in pointer-sized slots, which matches the variadic ABI of both architectures.
  */
 #include "titania.h"
+#include "crt_locale.h"
 #include <math.h>
 #include <string>
 #include <type_traits>
@@ -50,9 +51,9 @@ struct wfile_src {
 bool is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
 int digit_val(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99; }
 
-/* text converted between widths for %s/%c/%[ stores (the ANSI code page is UTF-8 here) */
-std::u16string to_wide(const std::string &s) { std::u16string w(s.size() + 1, u'\0'); int n = tt_utf8_to_utf16(s.data(), (int)s.size(), (WCHAR *)w.data(), (int)w.size()); w.resize(n > 0 ? (size_t)n : 0); return w; }
-std::string to_narrow(const std::u16string &w) { std::string s(w.size() * 3 + 1, '\0'); int n = tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), s.data(), (int)s.size()); s.resize(n > 0 ? (size_t)n : 0); return s; }
+/* text converted between widths for %s/%c/%[ stores: LC_CTYPE's encoding (bug: always UTF-8) */
+std::u16string to_wide(const std::string &s) { return crt_to_wide(crt_ctype_cp(nullptr), s.data(), s.size()); }
+std::string to_narrow(const std::u16string &w) { return crt_to_narrow(crt_ctype_cp(nullptr), (const WCHAR *)w.data(), w.size()); }
 
 struct set_t { bool neg = false; std::u16string ranges; };   /* pairs lo,hi */
 bool in_set(const set_t &s, int c)

@@ -1699,35 +1699,35 @@ static void test_locale()
         li._Addcats(4, "C");
         CHECK(!strcmp(li._Getname(), "C"));
         li._Addcats(4, "German");                         /* monetary from another locale: a composite name */
-        CHECK_B(!strcmp(li._Getname(), "LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=German_Germany.utf8;LC_NUMERIC=C;LC_TIME=C"));
+        CHECK_B(!strcmp(li._Getname(), "LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=German_Germany.1252;LC_NUMERIC=C;LC_TIME=C"));
         li._Addcats(4, "Klingon");                        /* an unknown name poisons it */
         CHECK(!strcmp(li._Getname(), "*"));
     }
     { std::_Locinfo bad("Klingon_Qo'noS.1252"); CHECK(!strcmp(bad._Getname(), "*")); }   /* the headers throw "bad locale name" */
-    { std::_Locinfo user(""); CHECK(!strcmp(user._Getname(), "English_United States.utf8")); }   /* TITANIA_LOCALE=en-US */
+    { std::_Locinfo user(""); CHECK(!strcmp(user._Getname(), "English_United States.1252")); }   /* TITANIA_LOCALE=en-US: its ANSI code page (bug: .utf8) */
     /* a named locale: _Locinfo switches this thread's C runtime locale until it goes */
     {
         std::_Locinfo de("de-DE");
         CHECK(!strcmp(de._Getname(), "de-DE") && !strcmp(setlocale(0, nullptr), "de-DE"));
-        CHECK(strstr(de._Getdays(), ":Sonntag:") && strstr(de._Getmonths(), ":M\xc3\xa4rz") && de._Getdateorder() == 1 && _Getdateorder() == 1);
+        CHECK(strstr(de._Getdays(), ":Sonntag:") && strstr(de._Getmonths(), ":M\xe4rz") && de._Getdateorder() == 1 && _Getdateorder() == 1);
         void *t = CreateThread(nullptr, 0, locale_thread, nullptr, 0, nullptr);
         WaitForSingleObject(t, 0xFFFFFFFF); CloseHandle(t);
         CHECK_B(other_saw_c);                                /* other threads keep their locale */
         std::_Cvtvec cv = de._Getcvt();
-        CHECK(cv._Page == 65001 && cv._Mbcurmax == 4 && cv._Isclocale == 0);
-        CHECK_B(cv._Isleadbyte[0xC3 >> 3] & (1 << (0xC3 & 7)));
+        /* "de-DE" without a code page: its ANSI code page, 1252, as Windows (bug: UTF-8) */
+        CHECK(cv._Page == 1252 && cv._Mbcurmax == 1 && cv._Isclocale == 0);
+        CHECK_B(!(cv._Isleadbyte[0xC3 >> 3] & (1 << (0xC3 & 7))));
         _Mbstatet st = {}; wchar_t w = 0; char mb[4];
-        CHECK(_Mbrtowc(&w, "\xc3\xa4", 2, &st, &cv) == 2 && w == 0xe4);
-        CHECK_B(_Mbrtowc(&w, "\xe2\x82", 2, &st, &cv) == -2 && _Mbrtowc(&w, "\xac", 1, &st, &cv) == 1 && w == 0x20ac);   /* across calls */
-        CHECK(_Mbrtowc(&w, "\xa4", 1, &st, &cv) == -1);
-        CHECK(_Wcrtomb(mb, 0x20ac, &st, &cv) == 3 && !memcmp(mb, "\xe2\x82\xac", 3));
+        CHECK(_Mbrtowc(&w, "\xe4", 1, &st, &cv) == 1 && w == 0xe4);
+        CHECK_B(_Mbrtowc(&w, "\x80", 1, &st, &cv) == 1 && w == 0x20ac);
+        CHECK(_Wcrtomb(mb, 0x20ac, &st, &cv) == 1 && (unsigned char)mb[0] == 0x80);
         std::_Ctypevec ct = de._Getctype();
-        CHECK(ct._Page == 65001 && _Towupper(0xe9, &ct) == 0xc9 && _Towupper('q', &ct) == 'Q');
+        CHECK(ct._Page == 1252 && _Towupper(0xe9, &ct) == 0xc9 && _Towupper('q', &ct) == 'Q');
         free((void *)ct._Table); free(ct._LocaleName);
         _Collvec co = _Getcoll();
         CHECK(co._LocaleName && co._LocaleName[0] == 'd' && co._LocaleName[2] == '-');
-        const char *a = "a", *B = "B", *ae = "\xc3\xa4", *b = "b";
-        CHECK(_Strcoll(a, a + 1, B, B + 1, &co) < 0 && _Strcoll(ae, ae + 2, b, b + 1, &co) < 0);
+        const char *a = "a", *B = "B", *ae = "\xe4", *b = "b";
+        CHECK(_Strcoll(a, a + 1, B, B + 1, &co) < 0 && _Strcoll(ae, ae + 1, b, b + 1, &co) < 0);
         static const wchar_t wae[] = L"\x00e4", wb[] = L"b", wapple[] = L"apple";
         CHECK(_Wcscoll(wae, wae + 1, wb, wb + 1, &co) < 0);
         _Collvec cc = { 0, nullptr };
@@ -2552,7 +2552,7 @@ static void test_time_get()
     std::locale de(imp);
     const std::locale::facet *dg = nullptr;
     CHECK(time_get_Getcat(&dg, &de) == 5 && dg != nullptr && ((order_fn)(*(void ***)dg)[3])(dg) == 1);   /* dmy */
-    st = tg_run(dg, 7, "M\xc3\xa4rz", &t, is, b); CHECK(!(st & 2) && t.tm_mon == 2);
+    st = tg_run(dg, 7, "M\xe4rz", &t, is, b);   /* 1252 (the locale's ANSI code page) */ CHECK(!(st & 2) && t.tm_mon == 2);
     st = tg_run(dg, 6, "Mittwoch", &t, is, b); CHECK(!(st & 2) && t.tm_wday == 3);
     st = tg_run(dg, 5, "15/03/2024", &t, is, b); CHECK(!(st & 2) && t.tm_mday == 15 && t.tm_mon == 2 && t.tm_year == 124);
     CHECK(!strcmp(setlocale(0, nullptr), "C"));                             /* making the facet left the CRT alone */
