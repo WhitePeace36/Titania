@@ -772,6 +772,15 @@ static int test_editchar(UINT cp, WCHAR ch)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "conwrite")) {   /* on a terminal, console code page 932: the runner checks the bytes */
+        /* a lead byte at the end of one WriteFile and its trail byte in the next stay one character; an
+         * embedded NUL does not cut the write (bugs: two '?', and everything after the NUL lost) */
+        HANDLE o = GetStdHandle(STD_OUTPUT_HANDLE); DWORD n;
+        WriteFile(o, "[\x82", 2, &n, NULL);
+        WriteFile(o, "\xa0]", 2, &n, NULL);
+        BOOL ok = WriteFile(o, "A\0B\n", 4, &n, NULL) && n == 4;
+        return ok ? 0 : 1;
+    }
     if (argc == 4 && !strcmp(argv[1], "editchar")) return test_editchar((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
     if (argc == 4 && !strcmp(argv[1], "acp")) return test_acp((UINT)atoi(argv[2]), (UINT)atoi(argv[3]));

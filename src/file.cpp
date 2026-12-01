@@ -3,6 +3,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "titania.h"
+#include "codepage.h"
 #include "hid.h"
 #include <sys/xattr.h>
 #include <vector>
@@ -260,15 +261,34 @@ static bool console_conv(int fd, bool output)
     if (tty[fd] < 0) tty[fd] = isatty(fd) ? 1 : 0;
     return tty[fd] == 1;
 }
+/* Writes keep a DBCS lead byte that ends one WriteFile for the next one, per handle, as conhost does, and
+ * convert with the length (bugs: an embedded NUL cut the rest of the buffer off while n was reported
+ * written; a lead byte and its trail byte in two writes became two default characters) */
+static pthread_mutex_t console_wlock = PTHREAD_MUTEX_INITIALIZER, console_rlock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char console_lead[3];
 static ssize_t console_write(int fd, const void *buf, DWORD n)
 {
+    tt::ScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
+    unsigned cp = tt_console_cp(true);
+    const cp_table *t = tt_cp_find(cp);
+    std::string in;
+    if (console_lead[fd]) { in += (char)console_lead[fd]; console_lead[fd] = 0; }
+    in.append((const char *)buf, n);
+    if (t && t->maxchar == 2) {   /* a lead byte at the very end waits */
+        size_t i = 0;
+        while (i < in.size()) {
+            if (!tt_cp_lead(t, (unsigned char)in[i])) { i++; continue; }
+            if (i + 1 == in.size()) { console_lead[fd] = (unsigned char)in[i]; in.pop_back(); break; }
+            i += 2;
+        }
+    }
     std::string u;
-    {
-        WCHAR *w = tt_a2w((const char *)buf, (int)n, tt_console_cp(true));
-        char *s = w ? tt_w2u(w, -1) : nullptr;
-        free(w);
-        if (!s) { errno = ENOMEM; return -1; }
-        u = s; free(s);
+    if (!in.empty()) {
+        int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
+        std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
+        if (wn > 0) tt_mb_to_utf16(cp, in.data(), (int)in.size(), w.data(), wn);
+        int un = wn > 0 ? tt_utf16_to_utf8(w.data(), wn, nullptr, 0) : 0;
+        if (un > 0) { u.resize((size_t)un); tt_utf16_to_utf8(w.data(), wn, &u[0], un); }
     }
     for (size_t off = 0; off < u.size();) {
         ssize_t r = write(fd, u.data() + off, u.size() - off);
@@ -277,11 +297,20 @@ static ssize_t console_write(int fd, const void *buf, DWORD n)
     }
     return (ssize_t)n;
 }
-static char console_pending[8];   /* the start of a UTF-8 sequence a read cut off */
+/* Reads: the start of a UTF-8 sequence a read cut off waits, and converted input beyond n is kept for the
+ * next read (bugs: unsynchronised state; the rest of a long line was dropped) */
+static char console_pending[8];
 static size_t console_npending;
+static std::string console_out;
 static ssize_t console_read(int fd, void *buf, DWORD n)
 {
     if (!n) return 0;
+    tt::ScopedLock l(console_rlock);
+    if (!console_out.empty()) {
+        size_t k = std::min<size_t>(n, console_out.size());
+        memcpy(buf, console_out.data(), k); console_out.erase(0, k);
+        return (ssize_t)k;
+    }
     std::vector<char> raw((size_t)n + sizeof console_pending);
     size_t got = console_npending, end = 0;
     memcpy(raw.data(), console_pending, got);
@@ -304,17 +333,18 @@ static ssize_t console_read(int fd, void *buf, DWORD n)
     }
     memcpy(console_pending, raw.data() + end, std::min(got - end, sizeof console_pending)); console_npending = std::min(got - end, sizeof console_pending);
     if (!end) return 0;
-    WCHAR *w = tt_u2w(raw.data(), (int)end);
     unsigned cp = tt_console_cp(false);
-    int k = w ? tt_utf16_to_mb(cp, w, -1, nullptr, 0) - 1 : 0;   /* without the NUL */
-    if (k > (int)n) k = (int)n;   /* what fits (a longer line loses its end, as a short console buffer would) */
-    if (k > 0) {
-        std::vector<char> o((size_t)k + 8);
-        tt_utf16_to_mb(cp, w, -1, o.data(), (int)o.size());   /* a too-small buffer still gets what fits */
-        memcpy(buf, o.data(), (size_t)k);
-    }
-    free(w);
-    return k > 0 ? k : 0;
+    int wn = tt_utf8_to_utf16(raw.data(), (int)end, nullptr, 0);
+    std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
+    if (wn > 0) tt_utf8_to_utf16(raw.data(), (int)end, w.data(), wn);
+    int k = wn > 0 ? tt_utf16_to_mb(cp, w.data(), wn, nullptr, 0) : 0;
+    if (k <= 0) return 0;
+    std::string o((size_t)k, '\0');
+    tt_utf16_to_mb(cp, w.data(), wn, &o[0], k);
+    size_t give = std::min<size_t>(n, o.size());
+    memcpy(buf, o.data(), give);
+    console_out.assign(o, give, std::string::npos);
+    return (ssize_t)give;
 }
 /* Byte-range locks are mandatory for transfers (rules at the lock code below). Testing costs two loads while no
  * process holds a lock: the number of files this process has locks on, and the session's total from the shared
