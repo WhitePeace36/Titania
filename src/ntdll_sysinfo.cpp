@@ -32,6 +32,8 @@
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out);
 
+void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);
+
 namespace {
 
 constexpr DWORD ERROR_PRIVILEGE_NOT_HELD_ = 1314;
@@ -43,10 +45,13 @@ template <class F> F api(const char *dll, const char *name) { return (F)tt_built
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
-/* /proc/meminfo field in kB (-1 if absent) */
+/* /proc/meminfo field in kB (-1 if absent). The test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_MEMINFO
+ * names a file read instead. */
 long long meminfo_kb(const char *field)
 {
-    FILE *f = fopen("/proc/meminfo", "r");
+    const char *path = "/proc/meminfo", *h = getenv("TITANIA_TEST_HOOKS"), *m = getenv("TITANIA_TEST_MEMINFO");
+    if (h && *h == '1' && m && *m) path = m;
+    FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[256]; long long v = -1; size_t n = strlen(field);
     while (fgets(line, sizeof line, f)) if (!strncmp(line, field, n) && line[n] == ':') { v = atoll(line + n + 1); break; }
@@ -120,13 +125,11 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     long hz = sysconf(_SC_CLK_TCK);
     *(LONGLONG *)b = (LONGLONG)((id + io) * (10000000ull / (unsigned long long)(hz > 0 ? hz : 100)));   /* IdleTime */
     ULONG *w = (ULONG *)(b + 32);   /* ReadOperationCount, ... */
-    long long avail = meminfo_kb("MemAvailable"), committed = meminfo_kb("Committed_AS"), total = meminfo_kb("MemTotal"), swap = meminfo_kb("SwapTotal");
+    long long avail = meminfo_kb("MemAvailable");
+    unsigned long long charge, limit; tt_commit_kb(&charge, &limit);
     w[3] = (ULONG)(avail > 0 ? avail / 4 : 0);                                     /* AvailablePages */
-    w[4] = (ULONG)(committed > 0 ? committed / 4 : 0);                             /* TotalCommittedPages */
-    w[5] = (ULONG)((total > 0 ? total : 0) / 4 + (swap > 0 ? swap : 0) / 4);       /* TotalCommitLimit: RAM + swap */
-    /* Linux overcommits (Committed_AS beyond RAM + swap under memory pressure); Windows' limit grows
-     * with the page file and never stands below the commit charge */
-    if (w[5] < w[4]) w[5] = w[4];
+    w[4] = (ULONG)(charge / 4);                                                    /* TotalCommittedPages */
+    w[5] = (ULONG)(limit / 4);                                                     /* TotalCommitLimit (tt_commit_kb) */
     static ULONG peak;
     ULONG p = __atomic_load_n(&peak, __ATOMIC_RELAXED);
     while (w[4] > p && !__atomic_compare_exchange_n(&peak, &p, w[4], false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
@@ -298,6 +301,19 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
 }
 
 } // namespace
+
+/* the commit charge and limit in kB, one definition for SystemPerformanceInformation,
+ * K32GetPerformanceInfo and PDH: the charge is Committed_AS, the limit RAM + swap. Linux overcommits
+ * (Committed_AS beyond RAM + swap under memory pressure); Windows' limit grows with the page file and
+ * never stands below the charge, so neither does this one. */
+void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
+{
+    long long c = meminfo_kb("Committed_AS"), t = meminfo_kb("MemTotal"), sw = meminfo_kb("SwapTotal");
+    unsigned long long cc = c > 0 ? (unsigned long long)c : 0, l = (t > 0 ? (unsigned long long)t : 0) + (sw > 0 ? (unsigned long long)sw : 0);
+    if (l < cc) l = cc;
+    if (charge) *charge = cc;
+    if (limit) *limit = l;
+}
 
 /* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)

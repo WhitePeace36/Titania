@@ -46,6 +46,7 @@ static bool cpu_read(cpu_sample *s)
     s->busy = total - idle; s->total = total;
     return true;
 }
+extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);   /* ntdll_sysinfo.cpp */
 static uint64_t meminfo(const char *key)
 {
     FILE *f = fopen("/proc/meminfo", "re");
@@ -149,8 +150,10 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
             c->prev = c->cur; c->cur = cpu; c->samples++;
             break;
         case K_AVAIL: c->value = (double)meminfo("MemAvailable"); c->samples++; break;
-        case K_COMMITTED: c->value = (double)meminfo("Committed_AS"); c->samples++; break;
-        case K_COMMIT_LIMIT: c->value = (double)meminfo("CommitLimit"); c->samples++; break;
+        /* the charge and limit SystemPerformanceInformation reports (bug: Linux' CommitLimit, an
+         * overcommit-ratio figure that can stand below the charge) */
+        case K_COMMITTED: { unsigned long long ch; tt_commit_kb(&ch, nullptr); c->value = (double)ch * 1024; c->samples++; break; }
+        case K_COMMIT_LIMIT: { unsigned long long li; tt_commit_kb(nullptr, &li); c->value = (double)li * 1024; c->samples++; break; }
         case K_QUEUE: c->value = queue_length(); c->samples++; break;
         }
     }

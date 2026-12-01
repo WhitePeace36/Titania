@@ -649,8 +649,12 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
     pi->cb = sizeof *pi; pi->PageSize = pg;
     pi->PhysicalTotal = si.totalram * unit / pg; pi->PhysicalAvailable = (si.freeram + si.bufferram) * unit / pg;
     pi->SystemCache = si.bufferram * unit / pg;
-    pi->CommitLimit = (si.totalram + si.totalswap) * unit / pg;
-    pi->CommitTotal = pi->CommitPeak = (si.totalram - si.freeram + si.totalswap - si.freeswap) * unit / pg;
+    extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);   /* ntdll_sysinfo.cpp */
+    unsigned long long charge, limit; tt_commit_kb(&charge, &limit);
+    /* the same charge and limit as SystemPerformanceInformation (bug: RAM + swap from sysinfo next to
+     * a charge of its own, the limit could stand below the charge) */
+    pi->CommitLimit = (SIZE_T)(limit * 1024 / pg);
+    pi->CommitTotal = pi->CommitPeak = (SIZE_T)(charge * 1024 / pg);
     pi->ProcessCount = si.procs; pi->ThreadCount = si.procs; pi->HandleCount = 1000;
     return TRUE;
 }

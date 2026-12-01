@@ -1786,6 +1786,33 @@ static void test_global_local_memory(void)
     }
 }
 
+/* "kernelext.exe commit" with TITANIA_TEST_HOOKS=1 and TITANIA_TEST_MEMINFO naming a meminfo of an
+ * overcommitted machine (tests/run_tests.sh: Committed_AS 2000000 kB beyond MemTotal 1000000 + SwapTotal
+ * 500000 kB): SystemPerformanceInformation, K32GetPerformanceInfo and PDH report one charge and one
+ * limit, and the limit never stands below the charge, as on Windows (whose limit grows with the page
+ * file). Bug: the limit was RAM + swap below the charge; GetPerformanceInfo and PDH ("Commit Limit" was
+ * Linux' CommitLimit) each had figures of their own. */
+static void test_commit_figures(void)
+{
+    LONG (WINAPI *nqsi)(int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    BYTE buf[344]; ULONG ret;
+    CHECK(nqsi && nqsi(2, buf, 312, &ret) == 0);
+    ULONG commit = *(ULONG *)(buf + 32 + 16), limit = *(ULONG *)(buf + 32 + 20);
+    printf("commit: %lu of %lu pages\n", commit, limit);
+    CHECK(commit == 2000000 / 4 && limit == commit);
+    PERFORMANCE_INFORMATION pi = { sizeof pi };
+    CHECK(GetPerformanceInfo(&pi, sizeof pi));
+    CHECK(pi.CommitTotal == commit && pi.CommitLimit == limit && pi.PageSize == 4096);
+    PDH_HQUERY q; PDH_HCOUNTER cc, cl; PDH_FMT_COUNTERVALUE v;
+    CHECK(PdhOpenQueryW(NULL, 0, &q) == ERROR_SUCCESS);
+    CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Committed Bytes", 0, &cc) == ERROR_SUCCESS);
+    CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Commit Limit", 0, &cl) == ERROR_SUCCESS);
+    CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
+    CHECK(PdhGetFormattedCounterValue(cc, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.largeValue == 2000000LL * 1024);
+    CHECK(PdhGetFormattedCounterValue(cl, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.largeValue == 2000000LL * 1024);
+    PdhCloseQuery(q);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
@@ -1794,6 +1821,7 @@ int main(int argc, char **argv)
     /* tests/run_tests.sh: TITANIA_TICK_MS=15.625 kernelext.exe tick-coarse */
     if (argc > 1 && !strcmp(argv[1], "tick-coarse")) { test_tick_count(TICK_COARSE); if (!fails) printf("KERNELEXT TICK COARSE OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_TICK_START_MS=4294962296 kernelext.exe tick-wrap; first, before 5 s have passed */
+    if (argc > 1 && !strcmp(argv[1], "commit")) { test_commit_figures(); if (!fails) printf("KERNELEXT COMMIT OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
     if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "tick-gap")) return tick_gap_child(argv[2]);
