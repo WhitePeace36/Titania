@@ -390,13 +390,17 @@ ck "directx: DLLs without (or below) the June 2010 file versions do not count" '
 rm -rf "$C"; P=$T/dx3; oldp "$P"
 env "TITANIA_REDIST_URL_DIRECTX_X86=file://$S/good.exe" "$R" --install-redist directx "$P" >"$T/out" 2>&1; rc=$?
 ck "directx: the pin is in force (another file than Microsoft's June 2010 package is refused)" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$P/drive_c/directxfake.txt" ]'
-# the loader: d3dx9_43 has no builtin (the program could not start): installed at that point; xaudio2_7 and
-# d3dcompiler_43 have builtins: those serve now and the install runs in the background
+# the loader: d3dx9_43 has no builtin: a run-time LoadLibrary fails at once and the install runs in the background
+# (review 73b M2), a load after it finds the file; xaudio2_7 and d3dcompiler_43 have builtins: those serve now
 export TITANIA_REDIST_URL_DIRECTX_X86="file://$S/good.exe" TITANIA_REDIST_SHA256_DIRECTX_X86=-
 P=$T/dxt1; oldp "$P"
 out=$(runp "$P" redist_load.exe D3DX9_43.dll redist_r)
-ck "LoadLibrary(d3dx9_43.dll) without the runtime: installed at that call, then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED D3DX9_43.dll native C:.windows.$ARCHDIR.d3dx9_43.dll" && printf "%s" "$out" | grep -q "redist_r=100" &&
-    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) now" "$T/err" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+ck "run-time LoadLibrary(d3dx9_43.dll) without the runtime: fails at once, the install starts in the background" 'printf "%s" "$out" | grep -q "^FAILED D3DX9_43.dll 126" &&
+    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) into this prefix in the background" "$T/err" || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
+out=$(runp "$P" redist_load.exe D3DX9_43.dll redist_r)
+ck "...then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED D3DX9_43.dll native C:.windows.$ARCHDIR.d3dx9_43.dll" && printf "%s" "$out" | grep -q "redist_r=100" ||
+    { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 P=$T/dxt2; oldp "$P"
 out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe d3dcompiler_43.dll)
 ck "LoadLibrary(d3dcompiler_43.dll): the builtin now, the runtime in the background" 'printf "%s" "$out" | grep -q "^LOADED d3dcompiler_43.dll builtin" &&
@@ -414,15 +418,20 @@ for d in xinput1_3.dll xinput9_1_0.dll xaudio2_7.dll xaudio2_8.dll xaudio2_9.dll
     out=$(runp "$P" redist_load.exe $d)
     ck "$d (a Windows DLL, or XInput and 64-bit XAudio2 2.7: always the builtin) starts no install" '! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ]'
 done
-# Wine's PE d3dx9 (TITANIA_WINE_DLLS) has the name: a fallback below Microsoft's runtime, which installs as if
-# nothing had been found; when the install fails, Wine's copy serves
+# Wine's PE d3dx9 (TITANIA_WINE_DLLS) has the name: a fallback below Microsoft's runtime, whose install starts as if
+# nothing had been found (in the background: Wine's copy serves meanwhile, and when the install fails)
 mkdir -p "$T/winedlls"; cp "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" "$T/winedlls/d3dx9_43.dll"
 P=$T/dxt4; oldp "$P"
 out=$(TITANIA_WINE_DLLS=$T/winedlls VCFAKE_EXIT=247 runp "$P" redist_load.exe d3dx9_43.dll)
+i=0; while [ $i -lt 150 ] && ! lstate "$P" directx failed; do sleep 0.2; i=$((i+1)); done
 ck "Wine's d3dx9_43.dll when the install fails" 'printf "%s" "$out" | grep -q "^LOADED d3dx9_43.dll native .*winedlls" && lstate "$P" directx failed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 P=$T/dxt5; oldp "$P"
 out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe d3dx9_43.dll)
-ck "Wine's d3dx9_43.dll does not stop the install: Microsoft's DLL afterwards" 'printf "%s" "$out" | grep -qi "^LOADED d3dx9_43.dll native C:.windows.$ARCHDIR" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+ck "Wine's d3dx9_43.dll does not stop the install: Wine's copy now, the install in the background" 'printf "%s" "$out" | grep -q "^LOADED d3dx9_43.dll native .*winedlls" &&
+    grep -q "DirectX End-User Runtime (June 2010) into this prefix in the background" "$T/err" || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
+out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe d3dx9_43.dll)
+ck "...Microsoft's DLL afterwards" 'printf "%s" "$out" | grep -qi "^LOADED d3dx9_43.dll native C:.windows.$ARCHDIR" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 # Bug: a load by path read the Wine-fallback flag an earlier search on the same thread left (libvkd3d-utils-1.dll is only
 # in Wine's directory): the program's own d3dx9_43.dll started the install, and then failed to load
 P=$T/dxt6; oldp "$P"; mkdir -p "$P/drive_c/game"
