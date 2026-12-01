@@ -701,6 +701,24 @@ static DWORD WINAPI sl_watchdog(void *p)
 }
 static void WINAPI sl_pool_work(void *p, BOOLEAN fired) { (void)p; (void)fired; }
 static DWORD WINAPI sl_pool_item(void *p) { SetEvent((HANDLE)p); return 0; }
+static volatile LONG cd_started, cd_target_ran;
+static DWORD WINAPI cd_target(void *p) { (void)p; InterlockedIncrement(&cd_target_ran); return 0; }
+static DWORD WINAPI cd_creator(void *p)
+{
+    (void)p;
+    p_region(21, 600);   /* this CreateThread waits 600 ms between listing the new thread and starting it */
+    InterlockedIncrement(&cd_started);
+    HANDLE h = CreateThread(NULL, 0, cd_target, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+    return 0;
+}
+static DWORD WINAPI cd_snapshot(void *p)
+{
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (s != INVALID_HANDLE_VALUE) CloseHandle(s);
+    SetEvent((HANDLE)p);
+    return 0;
+}
 static volatile LONG bind_ran; static volatile DWORD bind_result;
 static DWORD WINAPI bind_target(void *p) { (void)p; InterlockedIncrement(&bind_ran); return 0; }
 static DWORD WINAPI bind_suspender(void *p)
@@ -722,7 +740,7 @@ static void test_regions(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
-    CHECK(p_region(9, 0) == -1 && p_region(21, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
+    CHECK(p_region(9, 0) == -1 && p_region(22, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
 
     /* review F1: a thread bound its TEB only after publishing its thread id. A SuspendThread whose signal landed
      * in between found "no Titania thread" and was never acknowledged: the thread ran on although SuspendThread
@@ -744,6 +762,28 @@ static void test_regions(void)
         CloseHandle(s); CloseHandle(done);
     }
 
+    /* a thread terminated inside CreateThread after the new thread was listed and before it was started left a
+     * listed thread without a tid: every later Toolhelp snapshot (and SuspendThread of it) waited for it for good
+     * (seen as the stop-the-world step of test_suspend_in_locks hanging now and then). Op 21 widens that window. */
+    {
+        cd_started = cd_target_ran = 0;
+        HANDLE c = CreateThread(NULL, 0, cd_creator, NULL, 0, NULL);
+        for (int k = 0; k < 500 && !cd_started; k++) Sleep(10);
+        Sleep(200);   /* inside the window */
+        CHECK(TerminateThread(c, 7) && WaitForSingleObject(c, 5000) == WAIT_OBJECT_0);
+        CloseHandle(c);
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE sn = CreateThread(NULL, 0, cd_snapshot, ev, 0, NULL);
+        DWORD w = WaitForSingleObject(ev, 5000);
+        CHECK(w == WAIT_OBJECT_0);
+        if (w != WAIT_OBJECT_0) { printf("Toolhelp snapshot waits for a thread whose creator was terminated in CreateThread\n"); fflush(stdout); }
+        else {
+            for (int k = 0; k < 300 && !cd_target_ran; k++) Sleep(10);
+            CHECK(cd_target_ran == 1);   /* the thread was created: it runs */
+            CHECK(WaitForSingleObject(sn, 5000) == WAIT_OBJECT_0);
+        }
+        CloseHandle(sn); CloseHandle(ev);
+    }
 
     /* bug: every lock and unlock of a recursive mutex that is no region scanned the table of named regions */
     CHECK(p_region(1, 0) == 0);

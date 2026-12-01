@@ -1028,7 +1028,7 @@ static void reap_threads(tt_thread *ended)
     tt_nosuspend_leave();
 }
 
-static int bind_delay_ms;   /* test hook: the next thread start sleeps this long right after publishing its tid */
+static int bind_delay_ms, create_delay_ms;   /* test hook: the next thread start sleeps this long right after publishing its tid */
 /* bind the calling host thread to t: GS, ids, stack bounds */
 static void thread_bind(tt_thread *t)
 {
@@ -1301,7 +1301,11 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
      * regions: a thread that TerminateThread or ExitProcess stops for good must not be parked inside the heap,
      * the handle table or libc's thread-creation locks, which the next thread start needs. Bug: a thread
      * terminated while it was creating a thread hung every later CreateThread (seen parked in pthread_create).
-     * Not across the thread list lock: ExitProcess holds that while it waits for the threads to stop. */
+     * One region from the allocation to the started host thread: a creator terminated after listing the new
+     * thread and before starting it left a listed thread that never got a tid, and every Toolhelp snapshot
+     * (tt_thread_id) and SuspendThread of it waited for good; it also kept the process alive (counted). The
+     * thread list lock inside the region is safe: a creator blocked on it while ExitProcess holds it counts as
+     * stopped at once (susp_in 4). */
     tt_nosuspend_enter();
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
@@ -1320,8 +1324,12 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
         tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
-    tt_nosuspend_leave();
     tt_thread_list_add(t);
+    if (__builtin_expect(create_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 21): listed, not started yet */
+        int ms = __atomic_exchange_n(&create_delay_ms, 0, __ATOMIC_ACQ_REL);
+        struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+        while (ms > 0 && nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+    }
     /* threads of the program count, Titania's own service threads (start in host code) do not, like
      * Windows' system worker threads */
     {
@@ -1345,7 +1353,6 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     size_t want = (flags & 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? stack : (stack > image ? stack : image);
     size_t ss = want > floor ? want : floor;
     pthread_attr_setstacksize(&a, ss);
-    tt_nosuspend_enter();
     int r = pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */
     tt_nosuspend_leave();
     pthread_attr_destroy(&a);
@@ -2059,7 +2066,8 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
  *       finishes): the watchdog ends it.
  * op 17: the flush of the CRT streams as exit() does it (arg 0) or as TerminateProcess, _exit and abort do (arg 1); 0.
  * op 20: the next thread that starts sleeps arg ms right after publishing its thread id (the window in which a
- *       SuspendThread signal must already find it bound); 0. */
+ *       SuspendThread signal must already find it bound); 0.
+ * op 21: the next CreateThread sleeps arg ms after listing the new thread, before starting it; 0. */
 extern "C" unsigned tt_susp_ret_probe(void);
 extern "C" void tt_susp_ret_plant(uintptr_t ra) { susp_ret_addr = ra; susp_ret_probing = true; }
 extern "C" void tt_susp_ret_planted(void) { susp_ret_probing = false; }
@@ -2195,6 +2203,7 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 16) { extern void tt_exit_stall_for_test(void); tt_exit_stall_for_test(); return 0; }
     if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
     if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
+    if (op == 21) { __atomic_store_n(&create_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
