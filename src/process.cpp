@@ -3042,6 +3042,7 @@ static void *win_main_thread(void *p)
         tt_codepage_init(man, ml);
     }
     { extern void tt_proclist_register(void); tt_proclist_register(); }
+    { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
     tt_process_attach_all();
     extern int (*tt_builtin_program_entry(const void *base))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */

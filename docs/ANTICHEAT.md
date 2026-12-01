@@ -72,6 +72,35 @@ bootstrapper runs in its own directory and gets `UPLAY_ARGUMENTS`/`UPC_GAME_STAR
 Linux environment (as under Proton). EOS-EAC titles need Epic to recognise the runtime; until then they
 are unsupported.
 
+## The Steam client bridge (`src/steam.cpp`, needed by every Steamworks game)
+
+Anti-cheat games are Steam games: `steam_api(64).dll` must reach the running Linux Steam client before
+the game gets anywhere. On Windows it reads `HKCU\Software\Valve\Steam\ActiveProcess`: `pid` (Steam
+must be running: `OpenProcess` + `GetExitCodeProcess == STILL_ACTIVE`) and `SteamClientDll64`
+(`SteamClientDll`), the client it loads. Proton provides that with its prefix (wine.inf values, Steam's
+`legacycompat` client DLLs copied into `C:\Program Files (x86)\Steam`) and its `steam.exe` (the game's
+parent, whose pid it stores). `tt_steam_bridge_setup(unix_exe)` does the same at process start, before
+any DLL or entry point of the program runs (Steam's DRM wrapper reads the key from the entry point):
+
+- only for a Steam game (`SteamAppId`, `SteamGameId` or `SteamOverlayGameId` non-empty, as Steam sets
+  them for a game it starts, or `steam_appid.txt` beside the program), only with a Steam installation
+  (`STEAM_COMPAT_CLIENT_INSTALL_PATH`, `~/.steam/root`, `~/.local/share/Steam`, `~/.steam/steam`; it must
+  have `legacycompat/`), never with `PROTON_DISABLE_LSTEAMCLIENT=1`;
+- `C:\Program Files (x86)\Steam\{steamclient,steamclient64,GameOverlayRenderer,GameOverlayRenderer64}.dll`
+  are symlinks to Steam's `legacycompat` copies (a dangling link is renewed);
+- `Software\Valve\Steam`: `SteamPath`, `SteamExe`; `...\ActiveProcess`: `SteamClientDll`, `SteamClientDll64`,
+  `SteamPath`, and `pid` = the Linux Steam client (`~/.steam/steam.pid`, accepted only if that process's
+  name is `steam`), 0 when Steam is not running (what Windows Steam leaves at exit). Titania's process
+  ids are Linux pids, so `OpenProcess` on it works (pidfd). A pid namespace that hides Steam
+  (`bwrap --unshare-pid`) therefore makes `SteamAPI_Init` fail;
+- values are written only when they differ.
+
+The DLLs then load through the existing redirect (`src/loader.cpp` `steam_redirect`: exports jump into
+Proton's `lsteamclient`, whose Linux half loads `~/.steam/sdk64/steamclient.so`). A DLL the Windows client
+imports that Titania lacks (`imagehlp.dll`) is stubbed, as its code never runs. The Steam package
+(topic 93) reuses the function. Test: `tests/steambridge.sh` (scratch Steam, stand-in `steam` process).
+Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` to "Launching main menu".
+
 ## Risks
 
 - The agreement behind these runtimes is between the anti-cheat vendor, Valve and the game developer,
