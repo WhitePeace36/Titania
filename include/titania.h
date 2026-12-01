@@ -360,6 +360,10 @@ typedef struct tt_thread {
     CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
     bool susp_dirty;                /* SetThreadContext changed susp_ctx: apply on resume */
     bool susp_slow;                 /* a context call waited 250 ms for the real stop of this suspension in vain */
+    CONTEXT *init_ctx;              /* created suspended, not started: the initial context after a SetThreadContext (suspend_lock) */
+    uintptr_t init_sp;              /* the stack pointer its initial context shows */
+    uint32_t term_deferred;         /* declared terminated while still inside a no-suspend region: it unwaits and abandons its
+                                     * mutexes itself when it stops (process.cpp suspend_handler, sync.cpp) */
     WCHAR *description;             /* SetThreadDescription (malloc'd) */
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;

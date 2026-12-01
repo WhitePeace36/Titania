@@ -85,6 +85,7 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_FIND || o->type == TT_OBJ_MAPPING) tt_file_object_destroy(o);
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.destroy) o->u.custom.destroy(o->u.custom.data);
     if (o->type == TT_OBJ_PROCESS) tt_process_object_destroy(o);
+    if (o->type == TT_OBJ_THREAD) { extern void tt_thread_object_destroy(tt_object *o); tt_thread_object_destroy(o); }
     if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
     if (o->type == TT_OBJ_TIMER) { extern void tt_timer_destroy(tt_object *o); tt_timer_destroy(o); }
     if (o->port) tt_object_release(o->port);
@@ -1350,10 +1351,24 @@ void tt_thread_finished(tt_thread *t)
  * process exit code, its mutexes are abandoned and its handle is signalled, so a DLL_PROCESS_DETACH
  * that joins a thread or reads its exit code sees what Windows shows. The stopped thread keeps its
  * own reference (it never runs again). */
+/* the part that takes t's wait blocks and mutexes apart: only once t no longer runs */
+void tt_thread_teardown(tt_thread *t) { cancel_wait(t); abandon_mutexes(t); }
 void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
 {
-    cancel_wait(t);
-    abandon_mutexes(t);
+    /* A thread the suspender gave up waiting for (250 ms inside a no-suspend region, susp_in 2 or 4) still runs
+     * Titania's code until it leaves the region: its wait blocks and its mutex list are its own until then, and it
+     * takes them apart itself when it stops (suspend_handler). (Bug: they were taken apart under the running
+     * thread, and a mutex it owned was handed on while it still ran.) The flag is set before susp_in is read and
+     * the thread reads it after it set susp_in to 1: one of the two always sees the other. */
+    uint32_t in = __atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST);
+    bool own = false;
+    if (in == 2 || in == 4) {
+        __atomic_store_n(&t->term_deferred, 1, __ATOMIC_SEQ_CST);
+        uint32_t one = 1;
+        if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST) != 1 ||
+            !__atomic_compare_exchange_n(&t->term_deferred, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) own = true;
+    }
+    if (!own) tt_thread_teardown(t);
     tt_object *o = t->handle_obj;
     if (!o) { t->exit_code = code; t->finished = 1; return; }
     olock(o);

@@ -518,13 +518,12 @@ static WINAPI BOOL tt_Thread32First(HANDLE h, THREADENTRY32_ *te) { tt::Ref r; s
 static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 {
     (void)access; (void)inherit;
-    tt_object *obj = NULL;
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next)
-        if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); break; }
-    pthread_mutex_unlock(&tt_threads_lock);
+    extern tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: running threads, and ended ones whose object still exists */
+    tt_object *obj = tt_thread_object_by_id(tid);
     if (!obj) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    return tt_handle_alloc(obj);
+    HANDLE h = tt_handle_alloc(obj);
+    if (!h) { tt_object_release(obj); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* the handle table is full (bug: the reference leaked) */
+    return h;
 }
 
 /* ------------------------------------------------------------------ psapi (K32*) */

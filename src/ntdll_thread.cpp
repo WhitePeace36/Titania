@@ -228,7 +228,8 @@ static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int
 
 static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
 {
-    if (!h) return ST_NOT_SUPPORTED;   /* "all other threads": only the process' own exit path does that */
+    /* a NULL handle: every other thread of this process ends, the caller goes on (bug: STATUS_NOT_SUPPORTED) */
+    if (!h) { extern void tt_terminate_other_threads(UINT code); tt_terminate_other_threads((UINT)code); return ST_SUCCESS; }
     API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
     KeepLastError keep;
     return tp(h, (UINT)code) ? ST_SUCCESS : last_status();

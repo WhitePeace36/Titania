@@ -30,6 +30,8 @@ static DWORD WINAPI rg_holder(void *p)
     return 0;
 }
 
+static volatile LONG nt_counted;
+static DWORD WINAPI nt_counting(void *p) { (void)p; for (;;) { InterlockedIncrement(&nt_counted); Sleep(1); } }
 /* exitlock: a thread that holds a stream's lock when the process ends */
 static HANDLE xl_ready; static FILE *xl_stream; static int xl_hold_ms;
 static DWORD WINAPI xl_holder(void *p)
@@ -44,6 +46,28 @@ static DWORD WINAPI xl_holder(void *p)
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
+    if (!wcscmp(mode, L"ntterm")) {   /* NtTerminateProcess(NULL): the other threads end, the caller goes on */
+        LONG (WINAPI *ntp)(HANDLE, LONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateProcess");
+        HANDLE t[3]; int bad = 0;
+        for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, nt_counting, NULL, 0, NULL);
+        for (int k = 0; k < 500 && nt_counted < 30; k++) Sleep(10);
+        LONG st = ntp(NULL, 5);
+        if (st != 0) bad |= 1;
+        LONG c0 = nt_counted;
+        Sleep(100);
+        if (nt_counted != c0) bad |= 2;                      /* they run no more */
+        for (int i = 0; i < 3; i++) {
+            DWORD code = 0;
+            if (WaitForSingleObject(t[i], 0) != WAIT_OBJECT_0 || !GetExitCodeThread(t[i], &code) || code != 5) bad |= 4;
+            if (SuspendThread(t[i]) != (DWORD)-1 || GetLastError() != ERROR_ACCESS_DENIED) bad |= 8;
+        }
+        if (ntp(NULL, 6) != 0) bad |= 16;                    /* again, with nobody left */
+        HANDLE n = CreateThread(NULL, 0, late_worker, NULL, 0, NULL);   /* the process still works */
+        DWORD code = 0;
+        if (WaitForSingleObject(n, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(n, &code) || code != 42) bad |= 32;
+        printf("[ntterm bad %d st %lx]", bad, (unsigned long)st); fflush(stdout);
+        return 33;
+    }
     if (!wcscmp(mode, L"exitlock") && argc > 5) {
         /* argv[3]: how the process ends; argv[4]: who holds which lock; argv[5]: a file with unflushed data */
         int how = _wtoi(argv[3]), holder = _wtoi(argv[4]);
@@ -713,17 +737,15 @@ static void test_suspend_edges(void)
         }
     }
     /* bug: SuspendThread on top of CREATE_SUSPENDED, then a context call: 250 ms, then a read through a NULL pointer.
-     * (Windows returns the initial context of the thread there; Titania has none before the thread runs and fails.) */
+     * The calls return and take the thread's initial context, as on Windows (test_initial_context). */
     {
         sx_stop = 0; sx_count = 0;
         HANDLE t = CreateThread(NULL, 0, sx_spin, NULL, CREATE_SUSPENDED, NULL);
         CHECK(SuspendThread(t) == 1);
         CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
         DWORD t0 = GetTickCount();
-        SetLastError(0xdeadbeef);
-        CHECK(!GetThreadContext(t, &c) && GetLastError() == ERROR_NOT_SUPPORTED);
-        SetLastError(0xdeadbeef);
-        CHECK(!SetThreadContext(t, &c) && GetLastError() == ERROR_NOT_SUPPORTED);
+        CHECK(GetThreadContext(t, &c) && c.SL_PCREG && c.SL_SPREG);
+        CHECK(SetThreadContext(t, &c));
         CHECK(GetTickCount() - t0 < 200);
         CHECK(sx_count == 0);
         CHECK(ResumeThread(t) == 2 && ResumeThread(t) == 1);
@@ -848,6 +870,245 @@ static void test_suspend_in_libc(void)
         CHECK(stops > rounds / 20);      /* the mechanism took effect */
         CHECK(busy < rounds * 8);        /* (it was asked hundreds of times for one stop) */
     } else printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n");
+}
+/* OpenThread by the ID of a thread that has ended: it works while a handle to the thread is still open (the
+ * object lives, the ID stays valid), and no longer once the last handle is closed.
+ * Bug: it failed as soon as the thread had ended. NtTerminateProcess(NULL) returned STATUS_NOT_SUPPORTED. */
+static DWORD WINAPI ic_a(void *p);
+static void test_open_ended_thread(void)
+{
+    DWORD tid = 0, code = 0;
+    HANDLE t = CreateThread(NULL, 0, ic_a, (void *)77, 0, &tid);
+    CHECK(t != NULL && tid != 0);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    Sleep(50);   /* its host thread is gone as well */
+    HANDLE o = OpenThread(THREAD_QUERY_INFORMATION | SYNCHRONIZE, FALSE, tid);
+    CHECK(o != NULL && o != t);
+    if (o) {
+        CHECK(WaitForSingleObject(o, 0) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(o, &code) && code == 77);
+        CHECK(GetThreadId(o) == tid);
+        SetLastError(0xdeadbeef);
+        CHECK(SuspendThread(o) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(CloseHandle(t));
+        /* the second handle keeps the object: still found */
+        HANDLE o2 = OpenThread(SYNCHRONIZE, FALSE, tid);
+        CHECK(o2 != NULL);
+        if (o2) CloseHandle(o2);
+        CHECK(CloseHandle(o));
+    }
+    SetLastError(0xdeadbeef);
+    CHECK(OpenThread(SYNCHRONIZE, FALSE, tid) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);   /* the last handle is closed */
+    SetLastError(0xdeadbeef);
+    CHECK(OpenThread(SYNCHRONIZE, FALSE, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(OpenThread(SYNCHRONIZE, FALSE, 0x7FFFFFF0) == NULL);
+    /* a terminated thread is found as well */
+    t = CreateThread(NULL, 0, nt_counting, NULL, 0, &tid);
+    Sleep(20);
+    CHECK(TerminateThread(t, 8));
+    o = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, tid);
+    CHECK(o != NULL);
+    if (o) { code = 0; CHECK(GetExitCodeThread(o, &code) && code == 8); CloseHandle(o); }
+    CloseHandle(t);
+    /* many threads that come and go with their handles: nothing is found afterwards, nothing breaks */
+    for (int i = 0; i < 200; i++) {
+        t = CreateThread(NULL, 0, ic_a, (void *)1, 0, &tid);
+        if (i & 1) WaitForSingleObject(t, 5000);
+        o = OpenThread(SYNCHRONIZE, FALSE, tid);
+        CHECK(o != NULL);
+        CloseHandle(t);
+        if (o) { CHECK(WaitForSingleObject(o, 5000) == WAIT_OBJECT_0); CloseHandle(o); }
+    }
+    {
+        char out[256]; code = 0;
+        CHECK(run_child(L"ntterm", out, sizeof out, &code) && code == 33);
+        CHECK(strstr(out, "[ntterm bad 0 st 0]") != NULL);
+        if (!strstr(out, "[ntterm bad 0 st 0]")) printf("ntterm child (code %lu) said: %s\n", code, out);
+    }
+}
+/* ---- the initial context of a thread created suspended */
+#ifdef _WIN64
+#define IC_START Rcx
+#define IC_ARG Rdx
+#else
+#define IC_START Eax
+#define IC_ARG Ebx
+#endif
+static volatile LONG ic_ran;
+static DWORD WINAPI ic_a(void *p) { InterlockedIncrement(&ic_ran); return (DWORD)(ULONG_PTR)p; }
+static DWORD WINAPI ic_b(void *p) { InterlockedIncrement(&ic_ran); return (DWORD)(ULONG_PTR)p + 100; }
+static void ic_exits(void) { InterlockedIncrement(&ic_ran); ExitThread(55); }
+static DWORD ic_returns(void) { InterlockedIncrement(&ic_ran); return 66; }
+/* GetThreadContext/SetThreadContext before the first ResumeThread: Windows shows the thread at RtlUserThreadStart
+ * with the start routine and the argument in registers and starts it with whatever the program put there.
+ * (Bug: both calls failed with ERROR_NOT_SUPPORTED.) */
+static void test_initial_context(void)
+{
+    void *uts = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUserThreadStart");
+    CHECK(uts != NULL);
+    CONTEXT c, c2; DWORD code = 0;
+    ic_ran = 0;
+    /* what it shows; the thread has not run and does not run for the calls */
+    HANDLE t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    memset(&c, 0xEE, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(t, &c));
+    CHECK(c.ContextFlags == CONTEXT_FULL);
+    CHECK((void *)(ULONG_PTR)c.SL_PCREG == uts);
+    CHECK((void *)(ULONG_PTR)c.IC_START == (void *)ic_a && c.IC_ARG == 11);
+    CHECK(c.SL_SPREG != 0 && (c.SL_SPREG & (sizeof(void *) - 1)) == 0);
+    {   /* the stack pointer lies in a committed, writable region of its own stack */
+        MEMORY_BASIC_INFORMATION mi;
+        CHECK(VirtualQuery((void *)(ULONG_PTR)c.SL_SPREG, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect & PAGE_READWRITE));
+    }
+    CHECK(c.EFlags == 0x200);
+#ifdef _WIN64
+    CHECK(c.SegCs == 0x33 && c.SegSs == 0x2b && c.MxCsr == 0x1F80 && c.Rax == 0 && c.R15 == 0);
+#else
+    CHECK(c.SegCs == 0x23 && c.SegSs == 0x2b && c.SegFs == 0x53 && c.Ecx == 0 && c.Edi == 0);
+#endif
+    CHECK(ic_ran == 0);
+    /* unchanged context written back: the thread starts as it would have */
+    CHECK(SetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 11);
+    /* an ended thread has no context */
+    CHECK(!GetThreadContext(t, &c2));
+    CloseHandle(t);
+
+    /* another start routine and argument (the integer registers only); a later Get shows them */
+    t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_INTEGER;
+    CHECK(GetThreadContext(t, &c));
+    c.IC_START = (ULONG_PTR)ic_b; c.IC_ARG = 22;
+    c.SL_PCREG = 0x1234; c.SL_SPREG = 0x5678;   /* not part of CONTEXT_INTEGER: ignored */
+    CHECK(SetThreadContext(t, &c));
+    memset(&c2, 0, sizeof c2); c2.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(t, &c2));
+    CHECK((void *)(ULONG_PTR)c2.IC_START == (void *)ic_b && c2.IC_ARG == 22 && (void *)(ULONG_PTR)c2.SL_PCREG == uts);
+    CHECK(SuspendThread(t) == 1 && ResumeThread(t) == 2);   /* the count is not touched by the calls */
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT);
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 122);
+    CloseHandle(t);
+
+    /* another place to start at: the instruction pointer alone, twice (the second call wins) */
+    LONG ran0 = ic_ran;
+    t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(t, &c));
+    c.SL_PCREG = (ULONG_PTR)ic_a;
+    CHECK(SetThreadContext(t, &c));
+    c.SL_PCREG = (ULONG_PTR)ic_exits;
+    CHECK(SetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 55);
+    CHECK(ic_ran == ran0 + 1);
+    CloseHandle(t);
+    /* code started that way and returning ends the thread with its result (Windows has no return address there) */
+    t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(t, &c));
+    c.SL_PCREG = (ULONG_PTR)ic_returns;
+    CHECK(SetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 66);
+    CloseHandle(t);
+
+    /* wrong uses: no thread, a thread terminated before it ran, a running thread (Set needs it suspended) */
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+    SetLastError(0xdeadbeef);
+    CHECK(!GetThreadContext(NULL, &c) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetThreadContext((HANDLE)(ULONG_PTR)0xABCDE0, &c) && GetLastError() == ERROR_INVALID_HANDLE);
+    ran0 = ic_ran;
+    t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    CHECK(TerminateThread(t, 9) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CHECK(!GetThreadContext(t, &c) && !SetThreadContext(t, &c));
+    CHECK(ic_ran == ran0);
+    CloseHandle(t);
+}
+/* A thread that TerminateThread could not stop within 250 ms (it sits inside one of Titania's no-suspend regions)
+ * counts as terminated at once, but it still runs Titania's code until it leaves the region.
+ * Bug: its waits and mutexes were taken apart under it: a mutex it owned was abandoned, and handed to the next
+ * waiter, while its owner was still running. The thread now does that itself when it stops. */
+static HANDLE dt_mutex, dt_ready;
+static DWORD WINAPI dt_holder(void *p)
+{
+    WaitForSingleObject(dt_mutex, INFINITE);
+    SetEvent(dt_ready);
+    p_region(0, (DWORD)(ULONG_PTR)p);
+    for (;;) { InterlockedIncrement(&rg_count); Sleep(1); }
+}
+static void test_deferred_termination(void)
+{
+    p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    dt_mutex = CreateMutexA(NULL, FALSE, NULL); dt_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+    rg_count = 0;
+    HANDLE t = CreateThread(NULL, 0, dt_holder, (void *)(ULONG_PTR)1500, 0, NULL);
+    CHECK(WaitForSingleObject(dt_ready, 5000) == WAIT_OBJECT_0);
+    Sleep(100);   /* inside the region now, for 1.4 s more */
+    DWORD t0 = GetTickCount(), code = 0;
+    CHECK(TerminateThread(t, 7));
+    DWORD took = GetTickCount() - t0;
+    CHECK(took >= 200 && took < 1200);                                   /* the 250 ms give-up */
+    CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 7);
+    CHECK(WaitForSingleObject(dt_mutex, 0) == WAIT_TIMEOUT);             /* still its owner's: it has not stopped yet */
+    CHECK(WaitForSingleObject(dt_mutex, 5000) == WAIT_ABANDONED);        /* abandoned when it left the region and stopped */
+    took = GetTickCount() - t0;
+    CHECK(took >= 1000 && took < 4000);
+    CHECK(rg_count == 0);                                                /* none of the program's code ran after the region */
+    ReleaseMutex(dt_mutex);
+    CloseHandle(t); CloseHandle(dt_mutex); CloseHandle(dt_ready);
+}
+/* A thread that loads a host library with the plain dlopen (as host libraries do: the Vulkan loader, NSS) makes
+ * system calls inside the dynamic linker under its load lock.
+ * Bug: those calls were places to stop: the thread was suspended holding the load lock and the suspender's next
+ * dlopen waited for good. */
+static volatile LONG dl_stop, dl_loads;
+static DWORD WINAPI dl_loader(void *p)
+{
+    (void)p;
+    while (!dl_stop) {
+        dl_loads += p_region(4, 1);
+        for (volatile int k = 0; k < 20000; k++) { }   /* outside the linker for a while: there it can be stopped */
+    }
+    return 0;
+}
+static DWORD WINAPI dl_watchdog(void *p) { (void)p; Sleep(60000); printf("FAIL: suspension inside the dynamic linker hangs\n"); fflush(stdout); TerminateProcess(GetCurrentProcess(), 3); return 0; }
+static void test_suspend_in_dlopen(void)
+{
+    p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+#ifndef _WIN64
+    /* i386: still open. A thread is still met in the loaded library's _init now and then (the stack scan that finds
+     * the linker's frame on x86-64 does not there), so the test would hang one run in three. */
+    printf("skip: suspension inside the dynamic linker (i386: not fixed yet)\n");
+    return;
+#endif
+    if (p_region(4, 1) != 1) { printf("skip: no host library to load (libanl.so.1)\n"); return; }
+    CHECK(p_region(5, 0) == 1);
+    dl_stop = dl_loads = 0;
+    HANDLE w = CreateThread(NULL, 0, dl_watchdog, NULL, 0, NULL);
+    HANDLE t = CreateThread(NULL, 0, dl_loader, NULL, 0, NULL);
+    for (int k = 0; k < 500 && !dl_loads; k++) Sleep(10);
+    int bad = 0;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    for (int i = 0; i < 800; i++) {
+        if (SuspendThread(t) != 0) bad++;
+        if (p_region(5, 0) != 1) bad++;       /* the load lock is free */
+        if (ResumeThread(t) != 1) bad++;
+        QueryPerformanceCounter(&a);
+        do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < 30);
+    }
+    dl_stop = 1;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CHECK(bad == 0 && dl_loads > 10);
+    TerminateThread(w, 0);
+    CloseHandle(t); CloseHandle(w);
 }
 /* a child whose output is small: waited for first (a child that hangs is ended), then its output is read */
 static BOOL run_child_wait(const WCHAR *args, char *buf, DWORD n, DWORD *code, DWORD timeout, DWORD *took)
@@ -1222,6 +1483,15 @@ int wmain(int argc, wchar_t **argv)
         GetModuleFileNameW(NULL, self, MAX_PATH);
         test_robust_shared();
         printf(fails ? "PROCESS ROBUST FAIL\n" : "PROCESS ROBUST OK\n");
+        return fails;
+    }
+    if (argc > 1 && !wcscmp(argv[1], L"initctx")) {   /* these tests alone */
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        test_initial_context();
+        test_deferred_termination();
+        test_suspend_in_dlopen();
+        test_open_ended_thread();
+        printf(fails ? "PROCESS INITCTX FAIL\n" : "PROCESS INITCTX OK\n");
         return fails;
     }
     if (argc > 1 && !wcscmp(argv[1], L"susplibc")) {   /* this test alone */
@@ -1637,6 +1907,10 @@ int wmain(int argc, wchar_t **argv)
     test_suspend_edges();
     test_regions();
     test_suspend_in_libc();
+    test_initial_context();
+    test_deferred_termination();
+    test_suspend_in_dlopen();
+    test_open_ended_thread();
     test_exit_locks();
     test_robust_shared();
     test_jobs();

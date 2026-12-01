@@ -697,11 +697,50 @@ void tt_thread_list_add(tt_thread *t)
     pthread_mutex_unlock(&tt_threads_lock);
 }
 
+/* Threads that have ended and whose thread object still exists (open handles, waits): OpenThread finds them by
+ * ID until the object goes, as on Windows, where the ID stays valid while the thread object lives. (Bug:
+ * OpenThread on a thread that had exited failed although the program still held a handle to it.) */
+static tt_thread *ended_threads;   /* tt_threads_lock */
 static void thread_list_remove(tt_thread *t)
 {
     pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
+    for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
+        *pp = t->next;
+        t->next = NULL;
+        if (t->handle_obj) { t->next = ended_threads; ended_threads = t; }
+        break;
+    }
     pthread_mutex_unlock(&tt_threads_lock);
+}
+/* the thread object is being destroyed (its last reference went): nothing names it through the thread any more */
+void tt_thread_object_destroy(tt_object *o)
+{
+    tt_thread *t = o->u.thread.t;
+    if (!t) return;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->next = NULL; break; }
+    if (t->handle_obj == o) t->handle_obj = NULL;
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+/* OpenThread: the object of the thread with this ID, with a reference; NULL: no such thread */
+tt_object *tt_thread_object_by_id(DWORD tid)
+{
+    tt_object *obj = NULL;
+    if (!tid) return NULL;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t && !obj; t = t->next)
+        if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); }
+    /* an ended one (a running thread may have its ID again: that one was found above). Its object may be on its
+     * way out: a reference only while one is left (the object is not reused before tt_thread_object_destroy
+     * has taken this lock). */
+    for (tt_thread *t = ended_threads; t && !obj; t = t->next) {
+        if ((DWORD)t->tid != tid || !t->handle_obj) continue;
+        int n = __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE);
+        while (n > 0 && !__atomic_compare_exchange_n(&t->handle_obj->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+        if (n > 0) obj = t->handle_obj;
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return obj;
 }
 
 /* A thread's memory is one mapping, [signal alt stack][TEB] (an overflowing alt stack runs off the mapping,
@@ -759,6 +798,7 @@ static void thread_free_memory(tt_thread *t)
     uint8_t *blk = t->teb - ALTSTACK_SIZE;
     free(*(void **)(t->teb + TEB_TlsExpansionSlots));
     if (t->tls_blocks) { for (int i = 0; i < 64; i++) free(t->tls_blocks[i]); free(t->tls_blocks); t->tls_blocks = NULL; }
+    free(t->init_ctx); t->init_ctx = NULL;
     dead_lock_enter();
     if (block_pool_n < (int)(sizeof block_pool / sizeof block_pool[0])) { block_pool[block_pool_n++] = blk; blk = NULL; }
     dead_lock_leave();
@@ -867,9 +907,75 @@ static void drop_live(tt_thread *t, DWORD code)
  * parked for good inside one blocked every later thread start. Bug: terminating a thread right after
  * CreateThread did that now and then (tests/process.c does it 50 times; under load the next thread hung). */
 enum { START_SUSPENDED = 0, START_GO = 1, START_RUNNING = 2, START_KILLED = 3 };
+/* ---- the initial context of a thread that was created suspended and has not run yet. Windows shows it at
+ * RtlUserThreadStart with the start routine and its argument in rcx and rdx (x86: eax and ebx) and lets the
+ * program change it before the first ResumeThread: another routine or argument, or another place to start at
+ * altogether. */
+#ifdef __x86_64__
+#define TT_CTX_SP Rsp
+#else
+#define TT_CTX_SP Esp
+#endif
+static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
+static WINAPI void __attribute__((noreturn)) tt_RtlUserThreadStart(DWORD (WINAPI *start)(void *), void *arg) { tt_ExitThread(start(arg)); }
+extern "C" WINAPI void __attribute__((noreturn)) tt_thread_exit_thunk(DWORD code) { tt_ExitThread(code); }
+/* where code started through a changed instruction pointer returns to: the thread ends with what it returned */
+extern "C" char tt_thread_start_ret[];
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    movl %eax, %ecx\n    subq $32, %rsp\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
+#else
+__asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    pushl %eax\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
+#endif
+static void initial_context(const tt_thread *t, CONTEXT *c)
+{
+    memset(c, 0, sizeof *c);
+#ifdef __x86_64__
+    c->ContextFlags = CONTEXT_FULL | CONTEXT_AMD64 | 0x4 | 0x10;   /* with the segments and the debug registers */
+    c->Rip = (DWORD64)(uintptr_t)tt_RtlUserThreadStart; c->Rsp = t->init_sp;
+    c->Rcx = (DWORD64)(uintptr_t)t->start; c->Rdx = (DWORD64)(uintptr_t)t->arg;
+    c->SegCs = 0x33; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;
+    c->EFlags = 0x200; c->MxCsr = 0x1F80;
+    c->FltSave.ControlWord = 0x27F; c->FltSave.MxCsr = 0x1F80;
+#else
+    c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT | 0x10 | 0x20;
+    c->Eip = (DWORD)(uintptr_t)tt_RtlUserThreadStart; c->Esp = t->init_sp;
+    c->Eax = (DWORD)(uintptr_t)t->start; c->Ebx = (DWORD)(uintptr_t)t->arg;
+    c->SegCs = 0x23; c->SegDs = c->SegEs = c->SegSs = 0x2b; c->SegFs = 0x53;
+    c->EFlags = 0x200;
+    c->FloatSave.ControlWord = 0xFFFF027F; c->FloatSave.StatusWord = 0xFFFF0000; c->FloatSave.TagWord = 0xFFFFFFFF;
+#endif
+}
+/* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
+ * new threads have it) */
+static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
+{
+#ifdef __x86_64__
+    __asm__ volatile("movq %c[sp](%%rax), %%rsp\n    pushq %c[ip](%%rax)\n"
+                     "movq %c[cx](%%rax), %%rcx\n    movq %c[dx](%%rax), %%rdx\n    movq %c[bx](%%rax), %%rbx\n    movq %c[bp](%%rax), %%rbp\n"
+                     "movq %c[si](%%rax), %%rsi\n    movq %c[di](%%rax), %%rdi\n    movq %c[r8](%%rax), %%r8\n    movq %c[r9](%%rax), %%r9\n"
+                     "movq %c[r10](%%rax), %%r10\n    movq %c[r11](%%rax), %%r11\n    movq %c[r12](%%rax), %%r12\n    movq %c[r13](%%rax), %%r13\n"
+                     "movq %c[r14](%%rax), %%r14\n    movq %c[r15](%%rax), %%r15\n    movq %c[ax](%%rax), %%rax\n    ret"
+                     : : "a"(c), [sp] "i"(offsetof(CONTEXT, Rsp)), [ip] "i"(offsetof(CONTEXT, Rip)), [cx] "i"(offsetof(CONTEXT, Rcx)),
+                     [dx] "i"(offsetof(CONTEXT, Rdx)), [bx] "i"(offsetof(CONTEXT, Rbx)), [bp] "i"(offsetof(CONTEXT, Rbp)), [si] "i"(offsetof(CONTEXT, Rsi)),
+                     [di] "i"(offsetof(CONTEXT, Rdi)), [r8] "i"(offsetof(CONTEXT, R8)), [r9] "i"(offsetof(CONTEXT, R9)), [r10] "i"(offsetof(CONTEXT, R10)),
+                     [r11] "i"(offsetof(CONTEXT, R11)), [r12] "i"(offsetof(CONTEXT, R12)), [r13] "i"(offsetof(CONTEXT, R13)), [r14] "i"(offsetof(CONTEXT, R14)),
+                     [r15] "i"(offsetof(CONTEXT, R15)), [ax] "i"(offsetof(CONTEXT, Rax)));
+#else
+    __asm__ volatile("movl %c[sp](%%eax), %%esp\n    pushl %c[ip](%%eax)\n"
+                     "movl %c[cx](%%eax), %%ecx\n    movl %c[dx](%%eax), %%edx\n    movl %c[bx](%%eax), %%ebx\n    movl %c[bp](%%eax), %%ebp\n"
+                     "movl %c[si](%%eax), %%esi\n    movl %c[di](%%eax), %%edi\n    movl %c[ax](%%eax), %%eax\n    ret"
+                     : : "a"(c), [sp] "i"(offsetof(CONTEXT, Esp)), [ip] "i"(offsetof(CONTEXT, Eip)), [cx] "i"(offsetof(CONTEXT, Ecx)),
+                     [dx] "i"(offsetof(CONTEXT, Edx)), [bx] "i"(offsetof(CONTEXT, Ebx)), [bp] "i"(offsetof(CONTEXT, Ebp)), [si] "i"(offsetof(CONTEXT, Esi)),
+                     [di] "i"(offsetof(CONTEXT, Edi)), [ax] "i"(offsetof(CONTEXT, Eax)));
+#endif
+    __builtin_unreachable();
+}
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
+    /* what its initial context shows as the stack pointer: below everything this function uses, placed as at the
+     * entry of a function */
+    t->init_sp = (((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)15) - sizeof(void *);
     thread_bind(t);
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
@@ -903,7 +1009,24 @@ static void *thread_trampoline(void *p)
     sigjmp_buf jb;
     t->exit_jmp = &jb;
     DWORD code;
-    if (!sigsetjmp(jb, 0)) code = t->start(t->arg);
+    if (!sigsetjmp(jb, 0)) {
+        DWORD (WINAPI *start)(void *) = t->start; void *arg = t->arg;
+        if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
+#ifdef __x86_64__
+            bool moved = ic->Rip != (DWORD64)(uintptr_t)tt_RtlUserThreadStart || ic->Rsp != t->init_sp;
+            start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Rcx; arg = (void *)(uintptr_t)ic->Rdx;
+#else
+            bool moved = ic->Eip != (DWORD)(uintptr_t)tt_RtlUserThreadStart || ic->Esp != t->init_sp;
+            start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax; arg = (void *)(uintptr_t)ic->Ebx;
+#endif
+            if (moved) {
+                /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
+                if ((uintptr_t)ic->TT_CTX_SP == t->init_sp) *(void **)t->init_sp = (void *)tt_thread_start_ret;
+                thread_start_at(ic);
+            }
+        }
+        code = start(arg);
+    }
     else code = t->exit_code;
     t->exit_code = code;
     drop_live(t, code);
@@ -1012,8 +1135,8 @@ static long futex_op(void *a, int op, int v, const struct timespec *t) { return 
  *    munmap, mremap, brk, madvise, mprotect): there it is busy.
  * (The string and memory functions cannot be stop points: realloc copies under its arena's lock.) */
 struct pc_range { uintptr_t lo, hi; };
-static pc_range nostop[24], memcalls[16], libc_text[4];
-static int nlibc_text;
+static pc_range nostop[24], memcalls[16], libc_text[4], ldso_text[4];
+static int nlibc_text, nldso_text;
 #ifndef __x86_64__
 static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
 #endif
@@ -1031,6 +1154,7 @@ static int nostop_collect(struct dl_phdr_info *info, size_t, void *)
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
         nostop[nnostop].lo = info->dlpi_addr + ph->p_vaddr; nostop[nnostop].hi = nostop[nnostop].lo + ph->p_memsz; nnostop++;
         if (!strncmp(b, "libc.so", 7) && nlibc_text < (int)(sizeof libc_text / sizeof libc_text[0])) libc_text[nlibc_text++] = nostop[nnostop - 1];
+        if (!strncmp(b, "ld-linux", 8) && nldso_text < (int)(sizeof ldso_text / sizeof ldso_text[0])) ldso_text[nldso_text++] = nostop[nnostop - 1];
     }
     return 0;
 }
@@ -1070,6 +1194,18 @@ static void nostop_init(void)
         void *a = dlsym(libc_handle ? libc_handle : RTLD_DEFAULT, n);
         if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a) && nret_fns < (int)(sizeof ret_fns / sizeof ret_fns[0])) ret_fns[nret_fns++] = (uintptr_t)a;
     }
+#ifndef __x86_64__
+    /* at_syscall knows libc's helper for system calls with six arguments by its code ("call *%gs:0x10; pop %ebp;
+     * pop %edi; pop %ebx; ret"). A libc built differently would silently make malloc's mmap2 a place to stop:
+     * say so. */
+    {
+        static const uint8_t helper[] = { 0x65, 0xFF, 0x15, 0x10, 0x00, 0x00, 0x00, 0x5D, 0x5F, 0x5B, 0xC3 };
+        bool found = false;
+        for (int i = 0; i < nlibc_text && !found; i++)
+            found = memmem((const void *)libc_text[i].lo, libc_text[i].hi - libc_text[i].lo, helper, sizeof helper) != NULL;
+        if (nlibc_text && !found) tt_log("libc's six-argument system call helper is not the one known: a thread may be suspended inside malloc's mmap\n");
+    }
+#endif
     /* every function libc exports, sorted: its .dynsym, counted through the GNU hash table */
     struct link_map *lm = NULL;
     if (!libc_handle || dlinfo(libc_handle, RTLD_DI_LINKMAP, &lm) || !lm || !lm->l_ld) return;
@@ -1152,7 +1288,11 @@ static bool at_syscall(void *uc, uintptr_t *caller)
 static bool pc_no_stop(void *uc)
 {
     uintptr_t pc = UC_PC(uc), caller;
-    if (at_syscall(uc, &caller)) return in_ranges(nostop, nnostop, caller) && in_ranges(memcalls, nmemcalls, caller);
+    /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
+     * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
+     * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
+     * Still open: the constructors of the library being loaded run under that lock with the PC in the library. */
+    if (at_syscall(uc, &caller)) return in_ranges(nostop, nnostop, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
 #ifndef __x86_64__
     /* in the vDSO's system-call stub, before or after the call itself (its pushes and pops): whoever called it
      * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
@@ -1317,7 +1457,13 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
     int saved_errno = errno;
     if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* (dirty: SetThreadContext came while it was on its way here) */
-    __atomic_store_n(&t->susp_in, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
+    /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
+     * its own stop, outside every lock), it leaves its waits and abandons its mutexes itself */
+    if (__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
+        extern void tt_thread_teardown(tt_thread *t);
+        tt_thread_teardown(t);
+    }
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
     for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
@@ -1434,16 +1580,17 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
             pthread_mutex_unlock(&suspend_lock);
             return prev_all;
         }
+        /* (still under the lock: a context call on a thread that has not started sees it started or not) */
+        DWORD prev = t->suspended ? 1 : 0;
+        if (t->suspended) {
+            t->suspended = 0;
+            uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
+            __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            tt_futex_wake(&t->resume_futex, 1);
+        }
         pthread_mutex_unlock(&suspend_lock);
+        return prev;
     }
-    DWORD prev = t->suspended ? 1 : 0;
-    if (t->suspended) {
-        t->suspended = 0;
-        uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
-        __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        tt_futex_wake(&t->resume_futex, 1);
-    }
-    return prev;
 }
 static DWORD suspend_thread(tt_thread *t, bool locked);
 static WINAPI DWORD tt_SuspendThread(HANDLE h)
@@ -1566,6 +1713,32 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
     bool temp = false;
+    /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
+     * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
+     * on top, they waited 250 ms and read a context that was never allocated.) */
+    if (t->suspended) {
+        tt_thread_id(t);   /* it has bound: its stack is known */
+        pthread_mutex_lock(&suspend_lock);
+        bool unstarted = t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED;
+        if (unstarted) {
+            CONTEXT init, *s = t->init_ctx;
+            if (!s) { initial_context(t, &init); s = &init; }
+            DWORD f = c->ContextFlags;
+            if (!set) { memcpy(c, s, sizeof *c); c->ContextFlags = f; }
+            else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
+            else {
+                extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+                if (s == &init) *t->init_ctx = init;
+                DWORD all = t->init_ctx->ContextFlags;
+                tt_context_copy(t->init_ctx, c, f);
+                t->init_ctx->ContextFlags = all;
+            }
+        }
+        pthread_mutex_unlock(&suspend_lock);
+        if (unstarted) return TRUE;
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* terminated before it ran */
+        if (t->suspended) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
         if (set || t->suspended) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* not started, or not suspended */
         if (tt_SuspendThread(h) == (DWORD)-1) return FALSE;
@@ -2040,6 +2213,7 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     (void)tt_log_fd();   /* opened now: the handler only reads it */
     alarm(5);
 }
+static void terminate_other_threads(UINT code);
 void __attribute__((noreturn)) tt_process_shutdown(UINT code)
 {
     pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
@@ -2051,6 +2225,28 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     shutdown_watchdog_arm(code, true);
     pthread_mutex_lock(&tt_loader_lock);
+    terminate_other_threads(code);
+    tt_fls_thread_exit(tt_current());
+    extern void tt_loader_process_detach(void);
+    tt_loader_process_detach();
+    tt_exit_process((int)code);
+}
+/* NtTerminateProcess(NULL, code): every thread but the caller ends with that code; the caller goes on (it is the
+ * first step of RtlExitUserProcess, and programs that end themselves through ntdll make it too). */
+void tt_terminate_other_threads(UINT code)
+{
+    pthread_mutex_lock(&tt_loader_lock);   /* as the shutdown: no thread is stopped holding it */
+    terminate_other_threads(code);
+    pthread_mutex_unlock(&tt_loader_lock);
+    /* they no longer keep the process alive: it ends when the caller does */
+    pthread_mutex_lock(&tt_threads_lock);
+    tt_thread *self = tt_current();
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (t != self && t->finished && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL)) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+static void terminate_other_threads(UINT code)
+{
     {   /* stop the other threads; the list lock keeps them listed (and allocated) meanwhile */
         tt_thread *self = tt_current();
         pthread_mutex_lock(&suspend_lock);
@@ -2078,11 +2274,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
             if (t != self && !t->finished) tt_thread_terminated_at_exit(t, code);
         pthread_mutex_unlock(&tt_threads_lock);
         pthread_mutex_unlock(&suspend_lock);
-        tt_fls_thread_exit(self);
     }
-    extern void tt_loader_process_detach(void);
-    tt_loader_process_detach();
-    tt_exit_process((int)code);
 }
 static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_process_shutdown(code); }
 static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
@@ -2532,7 +2724,7 @@ static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *c
     *cur = 5000;
     return st;
 }
-TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
+TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlUserThreadStart), TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
 
 /* TITANIA_DEBUG: catch unmaps (from Titania code: libc's internal ones are not interposed) that
  * would take a live thread's TEB with them */
