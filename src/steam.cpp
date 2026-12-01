@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <string>
 
 namespace {
@@ -118,22 +119,41 @@ void tt_steam_bridge_setup(const char *unix_exe)
     if ((off && *off && strcmp(off, "0")) || !tt_steam_game(unix_exe)) return;
     std::string root = steam_root();
     if (root.empty() || !tt_prefix) return;
-    /* C:\Program Files (x86)\Steam with Steam's Windows client DLLs (Proton copies them; links follow updates) */
-    std::string dir = std::string(tt_prefix) + "/drive_c/Program Files (x86)";
-    mkdir(dir.c_str(), 0755);
-    dir += "/Steam";
-    mkdir(dir.c_str(), 0755);
+    /* C:\Program Files (x86)\Steam with Steam's Windows client DLLs (Proton copies them; links follow updates). Every
+     * component is opened without following links: a prefix whose "Program Files (x86)" or "Steam" is a link to
+     * a directory elsewhere gets nothing created or removed there (re-check N1) */
+    int dfd = open(tt_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (const char *c : { "drive_c", "Program Files (x86)", "Steam" }) {
+        if (dfd < 0) break;
+        mkdirat(dfd, c, 0755);
+        int n = openat(dfd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dfd);
+        dfd = n;
+    }
     for (const char *f : { "steamclient.dll", "steamclient64.dll", "GameOverlayRenderer.dll", "GameOverlayRenderer64.dll" }) {
-        std::string src = root + "/legacycompat/" + f, dst = dir + "/" + f;
+        if (dfd < 0) break;
+        std::string src = root + "/legacycompat/" + f;
         struct stat st;
         if (stat(src.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
-        if (!stat(dst.c_str(), &st)) continue;              /* there (a link that resolves, or a copy) */
-        struct stat lst;
-        if (!lstat(dst.c_str(), &lst) && S_ISLNK(lst.st_mode)) unlink(dst.c_str());   /* a link Steam's move left dangling */
-        if (symlink(src.c_str(), dst.c_str())) TT_TRACE("steam: cannot link %s: %s\n", dst.c_str(), strerror(errno));
+        if (!fstatat(dfd, f, &st, 0)) continue;              /* there (a link that resolves, or a copy) */
+        if (!fstatat(dfd, f, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) unlinkat(dfd, f, 0);   /* a link Steam's move left dangling */
+        if (symlinkat(src.c_str(), dfd, f)) TT_TRACE("steam: cannot link %s: %s\n", f, strerror(errno));
     }
+    if (dfd >= 0) close(dfd);
     const char *wdir = "C:\\Program Files (x86)\\Steam";
     if (HANDLE k = open_key("Software\\Valve\\Steam")) {
+        /* a Windows Steam client installed in this prefix (SteamExe names a file that exists) keeps its values
+         * (re-check N2) */
+        WCHAR exe[MAX_PATH]; DWORD t = 0, n = sizeof exe - 2;
+        if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"SteamExe", NULL, &t, (BYTE *)exe, &n) && t == 1 /* REG_SZ */) {
+            exe[n / 2] = 0;
+            tt::U8 w(exe);
+            char *u = w.c_str() ? tt_win_to_unix(w.c_str()) : NULL;
+            struct stat st;
+            bool windows_steam = u && !stat(u, &st) && S_ISREG(st.st_mode);
+            free(u);
+            if (windows_steam) { api<close_t>("RegCloseKey")(k); return; }
+        }
         set_sz(k, "SteamPath", wdir);
         set_sz(k, "SteamExe", "C:\\Program Files (x86)\\Steam\\steam.exe");
         api<close_t>("RegCloseKey")(k);

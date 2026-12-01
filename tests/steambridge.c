@@ -9,7 +9,7 @@
 #include <string.h>
 
 static int fails;
-#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf("%s ", #c); printf("" __VA_ARGS__); printf("\n"); } } while (0)
 
 static int get_sz(HKEY k, const wchar_t *name, wchar_t *out, DWORD bytes)
 {
@@ -67,6 +67,29 @@ int main(int argc, char **argv)
             CHECK(get_sz(k, L"SteamExe", v, sizeof v) && !wcscmp(v, L"C:\\Program Files (x86)\\Steam\\steam.exe"), "SteamExe");
             RegCloseKey(k);
         }
+    } else if (!strcmp(argv[1], "preset") && argc > 2) {
+        /* re-check N2: a Windows Steam client's own values (written without a Steam game running) */
+        HKEY a;
+        CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+        CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &a, NULL));
+        wchar_t exe[MAX_PATH]; DWORD pid = 1234;
+        MultiByteToWideChar(CP_ACP, 0, argv[2], -1, exe, MAX_PATH);
+        CHECK(!RegSetValueExW(k, L"SteamExe", 0, REG_SZ, (BYTE *)exe, (DWORD)(wcslen(exe) + 1) * 2));
+        CHECK(!RegSetValueExW(a, L"pid", 0, REG_DWORD, (BYTE *)&pid, 4));
+        CHECK(!RegSetValueExW(a, L"SteamClientDll64", 0, REG_SZ, (BYTE *)L"C:\\Steam2\\steamclient64.dll", 29 * 2));
+        RegCloseKey(k); RegCloseKey(a);
+    } else if (!strcmp(argv[1], "kept")) {
+        CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k));
+        DWORD pid = 0, t, n = 4; wchar_t v[MAX_PATH];
+        CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &n) && pid == 1234);
+        CHECK(get_sz(k, L"SteamClientDll64", v, sizeof v) && !wcscmp(v, L"C:\\Steam2\\steamclient64.dll"));
+        RegCloseKey(k);
+    } else if (!strcmp(argv[1], "load-fails") && argc > 2) {
+        /* re-check N3: a Windows Steam client that could not be redirected (no lsteamclient) keeps failing on an import
+         * DLL Titania lacks instead of running its real code on stubs */
+        SetLastError(0xdeadbeef);
+        HMODULE m = LoadLibraryA(argv[2]);
+        CHECK(!m && GetLastError() != 0xdeadbeef);
     } else return 2;
     if (!fails) printf("STEAMBRIDGE OK\n");
     return fails != 0;

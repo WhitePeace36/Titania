@@ -80,4 +80,24 @@ ck "PROTON_DISABLE_LSTEAMCLIENT=1: nothing" 'printf "%s" "$out" | grep -q "^STEA
 # 6. STEAM_COMPAT_CLIENT_INSTALL_PATH (Steam's compat-tool launch) names the installation
 np; out=$(run "$T/nosteam" SteamAppId=4000 STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0)
 ck "STEAM_COMPAT_CLIENT_INSTALL_PATH" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steamclient.dll" ]'
+# 7. re-check N1: links in the prefix are not followed: nothing is created or removed outside it
+np; mkdir -p "$P/drive_c" "$T/outside"; ln -s "$T/outside" "$P/drive_c/Program Files (x86)"
+out=$(run "$H" SteamAppId=4000 -- steambridge.exe none)
+ck "\"Program Files (x86)\" a link out of the prefix: nothing created there" '[ -z "$(ls -A "$T/outside")" ]'
+np; mkdir -p "$P/drive_c/Program Files (x86)" "$T/outside2"; ln -s "$T/outside2" "$P/drive_c/Program Files (x86)/Steam"; ln -s "$T/gone" "$T/outside2/steamclient64.dll"
+out=$(run "$H" SteamAppId=4000 -- steambridge.exe none)
+ck "\"Steam\" a link out of the prefix: nothing created or removed there" '[ "$(ls -A "$T/outside2")" = steamclient64.dll ] && [ -L "$T/outside2/steamclient64.dll" ]'
+# 8. re-check N2: a Windows Steam client installed in the prefix keeps its values; a SteamExe that names nothing does not
+np; mkdir -p "$P/drive_c/Steam2"; echo x >"$P/drive_c/Steam2/steam.exe"
+out=$(run "$H" -- steambridge.exe preset 'C:\Steam2\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe kept)
+ck "a Windows Steam in the prefix keeps its registry values" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+np; out=$(run "$H" -- steambridge.exe preset 'C:\Nowhere\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID")
+ck "a SteamExe naming no file is replaced" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+# 9. re-check N3 (x86-64: the stand-in imports imagehlp.dll): without lsteamclient the client is not redirected and its
+#    load fails on the missing DLL instead of running on stubs
+if [ "$SC" = steamclient64.dll ]; then
+    mkdir -p "$T/nols"; command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/nols/"
+    np; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
+    ck "an unredirected Windows Steam client does not get stubs" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "lsteamclient.dll not found" "$T/err"'
+fi
 [ $fails -eq 0 ] && echo "STEAMBRIDGE SH OK"
