@@ -365,8 +365,17 @@ suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick w
   itself (Vulkan WSI, EGL), that presenter owns the content surface and its one syncobj object:
   with `linux-drm-syncobj-v1` in the compositor nothing of another process is committed meanwhile
   (a commit without points would be the protocol error `no_acquire_point`); its frames go back
-  after a frame's time, new swapchains are not offered explicit sync, and running ones report
-  `VK_SUBOPTIMAL_KHR` when such a presenter appears or the last one goes.
+  after a frame's time (the newest is kept and shown when the presenter leaves), new swapchains
+  are not offered explicit sync, and a running one reports `VK_SUBOPTIMAL_KHR` once such a
+  presenter has appeared or the last one has gone for 200 ms. Known limitation: a Vulkan surface
+  gives the window back when it is destroyed, but OpenGL never does (`surface_for` in
+  `src/opengl.cpp` counts a presenter for any GL surface on the top-level or a child, even when
+  creating the EGL surface fails): after one GL probe on a window, a compositor with
+  `linux-drm-syncobj-v1` shows no frames of other processes on it for the rest of the session
+  (their presenter runs at 10 fps). Giving the count back with the GL surface, or a subsurface per
+  channel so that nobody shares a surface, would lift it. The owner's messages to a presenter
+  never block and are not dropped (the presenter only reads its socket when it acquires): releases
+  wait in the channel while the socket is full, a list of formats is sent at a later check.
   `TITANIA_EXPLICIT_SYNC=0` turns explicit sync off. The formats offered come from the
   `linux-dmabuf` v4 feedback of the content surface; while the window is fullscreen the presenter
   allocates with the scan-out tranche's modifiers first (all common ones if the driver refuses
