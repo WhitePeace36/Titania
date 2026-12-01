@@ -1051,6 +1051,14 @@ static UINT act_create_folders(Package *p, bool remove)
 
 /* ------------------------------------------------------------------ registry */
 
+bool package_64bit(Package *p)
+{
+    ustr tmpl = p->db && p->db->suminfo ? p->db->suminfo->str(7) : ustr();
+    return tmpl.compare(0, 3, u"x64") == 0 || tmpl.compare(0, 7, u"Intel64") == 0 || tmpl.compare(0, 5, u"Arm64") == 0 || tmpl.compare(0, 5, u"AMD64") == 0;
+}
+/* the registry view a component's keys go to: the 64-bit one for msidbComponentAttributes64bit, else
+ * the 32-bit one (as Windows Installer: a 32-bit package's keys land in WOW6432Node) */
+static DWORD comp_view(const Comp &c) { return c.attrs & 0x100 ? REG_VIEW64 : REG_VIEW32; }
 /* Registry.Root -1: HKCU for per-user installs, HKLM for per-machine ones */
 static HKEY_ registry_root(Package *p, int root)
 {
@@ -1108,29 +1116,30 @@ static UINT act_write_registry(Package *p)
         auto c = p->comps.find(r->str(5));
         if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
         HKEY_ root = registry_root(p, r->integer(1));
+        DWORD view = comp_view(c->second);
         ustr key = p->format(r->str(2)), name = p->format(r->str(3));
         bool has_value = !r->null(4);
         ustr value = p->format(r->str(4));
         if (!has_value && (name == u"+" || name == u"-" || name == u"*" || name.empty())) {
             if (name == u"-") continue;
-            schedule(p, [root, key]() { reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1); return (UINT)ERROR_SUCCESS; });
+            schedule(p, [root, key, view]() { reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view); return (UINT)ERROR_SUCCESS; });
             continue;
         }
         DWORD type; std::vector<uint8_t> data;
         registry_value(value, type, data);
         p->log("Registry: %s\\%s = %s", u8(key).c_str(), u8(name).c_str(), u8(value).c_str());
-        schedule(p, [root, key, name, type, data]() { reg_set(root, key, name, type, data.data(), (DWORD)data.size()); return (UINT)ERROR_SUCCESS; });
+        schedule(p, [root, key, name, type, data, view]() { reg_set(root, key, name, type, data.data(), (DWORD)data.size(), view); return (UINT)ERROR_SUCCESS; });
     }
     return ERROR_SUCCESS;
 }
 
 /* a key left empty goes, and so do its parents that become empty (never the first two levels,
  * such as Software\Vendor's parent) */
-static void delete_key_if_empty(HKEY_ root, ustr key)
+static void delete_key_if_empty(HKEY_ root, ustr key, DWORD view)
 {
     for (int i = 0; i < 16 && std::count(key.begin(), key.end(), u'\\') >= (i ? 2 : 1); i++) {
-        if (!reg_key_exists(root, key) || !reg_subkeys(root, key).empty() || !reg_values(root, key).empty()) return;
-        reg_delete_tree(root, key);
+        if (!reg_key_exists(root, key, view) || !reg_subkeys(root, key, view).empty() || !reg_values(root, key, view).empty()) return;
+        reg_delete_tree(root, key, view);
         size_t s = key.find_last_of(u'\\');
         if (s == ustr::npos) return;
         key = key.substr(0, s);
@@ -1146,10 +1155,11 @@ static UINT act_remove_registry(Package *p)
             auto c = p->comps.find(r->str(5));
             if (c == p->comps.end() || !really_remove(p, c->second)) continue;
             HKEY_ root = registry_root(p, r->integer(1));
+            DWORD view = comp_view(c->second);
             ustr key = p->format(r->str(2)), name = p->format(r->str(3));
-            if (r->null(4) && (name == u"-" || name == u"*")) { schedule(p, [root, key]() { reg_delete_tree(root, key); return (UINT)ERROR_SUCCESS; }); continue; }
-            if (r->null(4) && (name == u"+" || name.empty())) { schedule(p, [root, key]() { delete_key_if_empty(root, key); return (UINT)ERROR_SUCCESS; }); continue; }
-            schedule(p, [root, key, name]() { reg_delete_value(root, key, name); delete_key_if_empty(root, key); return (UINT)ERROR_SUCCESS; });
+            if (r->null(4) && (name == u"-" || name == u"*")) { schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
+            if (r->null(4) && (name == u"+" || name.empty())) { schedule(p, [root, key, view]() { delete_key_if_empty(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
+            schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); delete_key_if_empty(root, key, view); return (UINT)ERROR_SUCCESS; });
         }
     }
     /* RemoveRegistry: deleted when the component is installed */
@@ -1159,9 +1169,10 @@ static UINT act_remove_registry(Package *p)
             auto c = p->comps.find(r->str(4));
             if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
             HKEY_ root = registry_root(p, r->integer(1));
+            DWORD view = comp_view(c->second);
             ustr key = p->format(r->str(2)), name = p->format(r->str(3));
-            if (name == u"-") schedule(p, [root, key]() { reg_delete_tree(root, key); return (UINT)ERROR_SUCCESS; });
-            else schedule(p, [root, key, name]() { reg_delete_value(root, key, name); return (UINT)ERROR_SUCCESS; });
+            if (name == u"-") schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; });
+            else schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); return (UINT)ERROR_SUCCESS; });
         }
     }
     return ERROR_SUCCESS;
@@ -1347,11 +1358,11 @@ static UINT act_shortcuts(Package *p, bool remove)
 
 /* ------------------------------------------------------------------ searches and conditions */
 
-static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &found)
+static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &found, DWORD view)
 {
     found = false;
     void *h = nullptr;
-    if (api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019, &h)) return ustr();
+    if (api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return ustr();
     DWORD type = 0, size = 0;
     LONG e = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
     std::vector<uint8_t> d(size + 4);
@@ -1424,7 +1435,8 @@ static ustr app_search_one(Package *p, const ustr &sig)
     if (has_table(p, "RegLocator") && !p->db->run(u"SELECT `Root`, `Key`, `Name`, `Type` FROM `RegLocator` WHERE `Signature_` = ?", prm.get(), &rows) && !rows.empty()) {
         Record &r = *rows[0].get();
         bool found;
-        ustr v = reg_raw_value(reg_root(r.integer(1)), p->format(r.str(2)), p->format(r.str(3)), found);
+        /* msidbLocatorType64bit: the 64-bit registry view, else the 32-bit one */
+        ustr v = reg_raw_value(reg_root(r.integer(1)), p->format(r.str(2)), p->format(r.str(3)), found, (r.integer(4) & 0x10) ? REG_VIEW64 : REG_VIEW32);
         if (!found) return ustr();
         int type = r.integer(4) & 0xF;
         if (type == 2) return v;   /* msidbLocatorTypeRawValue */
@@ -1924,7 +1936,7 @@ static void system_properties(Package *p)
 {
     auto set = [p](const char *n, const ustr &v) { p->props[S(n)] = v; };
     ustr tmpl = p->db->suminfo ? p->db->suminfo->str(7) : ustr();
-    bool pkg64 = tmpl.compare(0, 3, u"x64") == 0 || tmpl.compare(0, 7, u"Intel64") == 0 || tmpl.compare(0, 5, u"Arm64") == 0 || tmpl.compare(0, 5, u"AMD64") == 0;
+    bool pkg64 = package_64bit(p);
     set("VersionNT", u"603"); set("VersionNT64", u"603"); set("WindowsBuild", u"9600"); set("ServicePackLevel", u"0"); set("ServicePackLevelMinor", u"0");
     set("VersionMsi", u"5.00"); set("VersionDatabase", itos(p->db->suminfo ? p->db->suminfo->integer(14, 500) : 500));
     set("MsiNTProductType", u"1"); set("Msix64", u"6"); set("MsiAMD64", u"6");

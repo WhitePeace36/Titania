@@ -30,23 +30,23 @@ typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
 typedef LONG (WINAPI *close_t)(HKEY_);
 static LONG close_key(HKEY_ h) { return api<close_t>("advapi32", "RegCloseKey")(h); }
 
-bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size)
+bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view)
 {
     HKEY_ h = nullptr;
-    if (api<create_t>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 0, 0xF003F, nullptr, &h, nullptr)) return false;
+    if (api<create_t>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
     LONG e = 0;
     if (size != (DWORD)-1)
         e = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, name.empty() ? nullptr : wc(name), 0, type, data, size);
     close_key(h);
     return !e;
 }
-bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v) { return reg_set(root, key, name, 1, v.c_str(), (DWORD)(v.size() + 1) * 2); }
-bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v) { return reg_set(root, key, name, 4, &v, 4); }
-bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v)
+bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v, DWORD view) { return reg_set(root, key, name, 1, v.c_str(), (DWORD)(v.size() + 1) * 2, view); }
+bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v, DWORD view) { return reg_set(root, key, name, 4, &v, 4, view); }
+bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view)
 {
     v.clear();
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019, &h)) return false;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return false;
     typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
@@ -59,30 +59,34 @@ bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v)
     while (!v.empty() && !v.back()) v.pop_back();
     return true;
 }
-bool reg_key_exists(HKEY_ root, const ustr &key)
+bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
 {
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019, &h)) return false;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return false;
     close_key(h);
     return true;
 }
-void reg_delete_tree(HKEY_ root, const ustr &key)
-{
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(root, wc(key));
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteKeyW")(root, wc(key));
-}
-void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name)
+/* the key in that view: its contents through a handle of the view, then the key (RegDeleteTree has no view) */
+void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F, &h)) return;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
+    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, nullptr);
+    close_key(h);
+    api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
+}
+void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
+{
+    HKEY_ h = nullptr;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteValueW")(h, name.empty() ? nullptr : wc(name));
     close_key(h);
 }
-std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key)
+std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view)
 {
     std::vector<ustr> out;
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019, &h)) return out;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
     typedef LONG (WINAPI *ek_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     for (DWORD i = 0;; i++) {
         WCHAR b[512]; DWORD n = 512;
@@ -92,11 +96,11 @@ std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key)
     close_key(h);
     return out;
 }
-std::vector<ustr> reg_values(HKEY_ root, const ustr &key)
+std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view)
 {
     std::vector<ustr> out;
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019, &h)) return out;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
     typedef LONG (WINAPI *ev_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     for (DWORD i = 0;; i++) {
         WCHAR b[512]; DWORD n = 512;
@@ -304,30 +308,33 @@ void register_product(Package *p)
     time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
     char date[16]; snprintf(date, sizeof date, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     for (const ustr &key : { props_key(m, sq), UNINSTALL + pc }) {
-        HKEY_ r = key[0] == u'S' && key.compare(0, UNINSTALL.size(), UNINSTALL) == 0 ? root : root;
-        if (key == props_key(m, sq)) reg_set_str(r, key, u"LocalPackage", local);
-        reg_set_str(r, key, u"DisplayName", name);
-        reg_set_str(r, key, u"DisplayVersion", ver);
-        reg_set_str(r, key, u"Publisher", p->prop(u"Manufacturer"));
-        reg_set_str(r, key, u"InstallDate", S(date));
-        reg_set_str(r, key, u"InstallLocation", p->prop(u"ARPINSTALLLOCATION"));
-        reg_set_str(r, key, u"InstallSource", srcdir);
-        reg_set_str(r, key, u"ModifyPath", u"MsiExec.exe /I" + pc);
-        reg_set_str(r, key, u"UninstallString", u"MsiExec.exe /X" + pc);
-        reg_set_dword(r, key, u"Version", version_dword(ver));
-        reg_set_dword(r, key, u"VersionMajor", version_dword(ver) >> 24);
-        reg_set_dword(r, key, u"VersionMinor", (version_dword(ver) >> 16) & 0xFF);
-        reg_set_dword(r, key, u"Language", (DWORD)lang);
-        reg_set_dword(r, key, u"WindowsInstaller", 1);
-        reg_set_dword(r, key, u"EstimatedSize", 0);
+        HKEY_ r = root;
+        /* the Uninstall key is the package's (Add/Remove Programs lists a 32-bit package's in the 32-bit
+         * view); InstallProperties is Windows Installer's own data */
+        DWORD view = key.compare(0, UNINSTALL.size(), UNINSTALL) == 0 && !package_64bit(p) ? REG_VIEW32 : REG_VIEW64;
+        if (key == props_key(m, sq)) reg_set_str(r, key, u"LocalPackage", local, view);
+        reg_set_str(r, key, u"DisplayName", name, view);
+        reg_set_str(r, key, u"DisplayVersion", ver, view);
+        reg_set_str(r, key, u"Publisher", p->prop(u"Manufacturer"), view);
+        reg_set_str(r, key, u"InstallDate", S(date), view);
+        reg_set_str(r, key, u"InstallLocation", p->prop(u"ARPINSTALLLOCATION"), view);
+        reg_set_str(r, key, u"InstallSource", srcdir, view);
+        reg_set_str(r, key, u"ModifyPath", u"MsiExec.exe /I" + pc, view);
+        reg_set_str(r, key, u"UninstallString", u"MsiExec.exe /X" + pc, view);
+        reg_set_dword(r, key, u"Version", version_dword(ver), view);
+        reg_set_dword(r, key, u"VersionMajor", version_dword(ver) >> 24, view);
+        reg_set_dword(r, key, u"VersionMinor", (version_dword(ver) >> 16) & 0xFF, view);
+        reg_set_dword(r, key, u"Language", (DWORD)lang, view);
+        reg_set_dword(r, key, u"WindowsInstaller", 1, view);
+        reg_set_dword(r, key, u"EstimatedSize", 0, view);
         static const char *const arp[][2] = { { "ARPHELPLINK", "HelpLink" }, { "ARPURLINFOABOUT", "URLInfoAbout" }, { "ARPURLUPDATEINFO", "URLUpdateInfo" },
             { "ARPCONTACT", "Contact" }, { "ARPCOMMENTS", "Comments" }, { "ARPHELPTELEPHONE", "HelpTelephone" }, { "ARPREADME", "Readme" } };
-        for (auto &a : arp) { ustr v = p->prop(S(a[0])); if (!v.empty()) reg_set_str(r, key, S(a[1]), v); }
-        if (!p->prop(u"ARPNOMODIFY").empty()) reg_set_dword(r, key, u"NoModify", 1);
-        if (!p->prop(u"ARPNOREPAIR").empty()) reg_set_dword(r, key, u"NoRepair", 1);
-        if (!p->prop(u"ARPNOREMOVE").empty()) reg_set_dword(r, key, u"NoRemove", 1);
-        if (!p->prop(u"ARPSYSTEMCOMPONENT").empty()) reg_set_dword(r, key, u"SystemComponent", 1);
-        if (!p->prop(u"ARPPRODUCTICON").empty()) reg_set_str(r, key, u"DisplayIcon", u"C:\\windows\\Installer\\" + pc + u"\\" + p->prop(u"ARPPRODUCTICON"));
+        for (auto &a : arp) { ustr v = p->prop(S(a[0])); if (!v.empty()) reg_set_str(r, key, S(a[1]), v, view); }
+        if (!p->prop(u"ARPNOMODIFY").empty()) reg_set_dword(r, key, u"NoModify", 1, view);
+        if (!p->prop(u"ARPNOREPAIR").empty()) reg_set_dword(r, key, u"NoRepair", 1, view);
+        if (!p->prop(u"ARPNOREMOVE").empty()) reg_set_dword(r, key, u"NoRemove", 1, view);
+        if (!p->prop(u"ARPSYSTEMCOMPONENT").empty()) reg_set_dword(r, key, u"SystemComponent", 1, view);
+        if (!p->prop(u"ARPPRODUCTICON").empty()) reg_set_str(r, key, u"DisplayIcon", u"C:\\windows\\Installer\\" + pc + u"\\" + p->prop(u"ARPPRODUCTICON"), view);
     }
     p->log("RegisterProduct: %s (%s) registered %s", u8(pc).c_str(), u8(name).c_str(), m ? "per machine" : "per user");
 }
@@ -342,7 +349,7 @@ void unregister_product(Package *p)
     reg_delete_tree(root, products_key(m) + sq);
     reg_delete_tree(root, features_key(m) + sq);
     reg_delete_tree(root, userdata(m) + u"Products\\" + sq);
-    reg_delete_tree(root, UNINSTALL + pc);
+    reg_delete_tree(root, UNINSTALL + pc, package_64bit(p) ? REG_VIEW64 : REG_VIEW32);
     ustr uc = squash_guid(p->prop(u"UpgradeCode"));
     if (!uc.empty()) {
         reg_delete_value(root, upgrade_key(m) + uc, sq);

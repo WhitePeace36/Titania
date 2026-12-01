@@ -71,6 +71,25 @@ static BOOL reg_str(HKEY root, const char *key, const char *name, char *out, DWO
 {
     return RegGetValueA(root, key, name, RRF_RT_ANY, NULL, out, &n) == ERROR_SUCCESS;
 }
+/* in one WOW64 registry view: the test package's components are 32-bit (no msidbComponentAttributes64bit),
+ * so their Registry rows land in the 32-bit view even from an x64 package; the x64 package's Uninstall key
+ * is in the 64-bit view (as Windows Installer does) */
+static BOOL reg_str32(HKEY root, const char *key, const char *name, char *out, DWORD n)
+{
+    return RegGetValueA(root, key, name, RRF_RT_ANY | RRF_SUBKEY_WOW6432KEY, NULL, out, &n) == ERROR_SUCCESS;
+}
+static BOOL reg_str64(HKEY root, const char *key, const char *name, char *out, DWORD n)
+{
+    return RegGetValueA(root, key, name, RRF_RT_ANY | RRF_SUBKEY_WOW6464KEY, NULL, out, &n) == ERROR_SUCCESS;
+}
+static void reg_delete_tree32(const char *key)
+{
+    HKEY k;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &k)) return;
+    RegDeleteTreeA(k, NULL);
+    RegCloseKey(k);
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, key, KEY_WOW64_32KEY, 0);
+}
 static void copy_fixture(const char *name)
 {
     char from[MAX_PATH], to[MAX_PATH];
@@ -461,6 +480,7 @@ static void write_package(const char *p, int v2)
     sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CMain', '" COMP_MAIN "', 'INSTALLDIR', 0, 'f_big')");
     sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CSub', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9002}', 'SUBDIR', 0, 'f_small')");
     sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CReg', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9003}', 'INSTALLDIR', 4, 'r_main')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CReg64', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9007}', 'INSTALLDIR', 260, 'r_64')");
     sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('CShort', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9004}', 'MENUDIR', 0)");
     sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, `KeyPath`) VALUES ('CCond', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9005}', 'INSTALLDIR', 0, 'MYPROP=\"never\"', 'f_dup')");
     sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CExtra', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9006}', 'INSTALLDIR', 0, 'f_empty')");
@@ -469,6 +489,7 @@ static void write_package(const char *p, int v2)
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CMain')");
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CSub')");
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CReg')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CReg64')");
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CShort')");
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CCond')");
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Extra', 'CExtra')");
@@ -495,6 +516,8 @@ static void write_package(const char *p, int v2)
     sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_dir', -1, 'Software\\TitaniaMsiTest', 'InstallDir', '[INSTALLDIR]', 'CReg')");
     sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_prop', 2, 'Software\\TitaniaMsiTest', 'Prop', '[MYPROP]/[SETBYCA]/[FOUNDVAL]', 'CReg')");
     sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_file', 2, 'Software\\TitaniaMsiTest', 'BigFile', '[#f_big]', 'CReg')");
+    /* a 64-bit component (msidbComponentAttributes64bit): its rows go to the 64-bit registry view */
+    sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_64', 2, 'Software\\TitaniaMsiTest', 'Bits', '64', 'CReg64')");
     sql(db, "INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `WkDir`) VALUES ('s1', 'MENUDIR', 'TTREAD|Read me', 'CShort', '[#f_text]', '/x', 'The readme', 'INSTALLDIR')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('SetByCA', 51, 'SETBYCA', 'ca-[MYPROP]')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('FailIfAsked', 19, '', 'Failure requested: [MYPROP]')");
@@ -638,8 +661,13 @@ static void test_install(const char *pkg, const char *pkg2)
     char menu[MAX_PATH];
     DWORD n;
     cleanup_product(PRODUCT); cleanup_product(PRODUCT2);
-    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest");
-    RegSetKeyValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre", "Val", REG_SZ, "found", 6);
+    reg_delete_tree32("Software\\TitaniaMsiTest");
+    {   /* where the RegLocator (no msidbLocatorType64bit) looks: the 32-bit view */
+        HKEY k;
+        CHECK(!RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre", 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, NULL, &k, NULL));
+        RegSetValueExA(k, "Val", 0, REG_SZ, (const BYTE *)"found", 6);
+        RegCloseKey(k);
+    }
     SHGetFolderPathA(NULL, 0x17 /* CSIDL_COMMON_PROGRAMS */, NULL, 0, menu);
     strcat(menu, "\\Titania MSI Test\\Read me.lnk");
 
@@ -704,12 +732,16 @@ static void test_install(const char *pkg, const char *pkg2)
     CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "marker"));
     DeleteFileA(f);
     /* registry */
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "1.0.0"));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "1.0.0"));
+    /* each component's rows in its view (bug: one view for all, the 64-bit one from the 64-bit runtime) */
+    CHECK(reg_str64(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Bits", buf, sizeof buf) && !strcmp(buf, "64"));
+    CHECK(!reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Bits", buf, sizeof buf));
+    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf));
     DWORD dw = 0; n = 4;
-    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Count", RRF_RT_REG_DWORD, NULL, &dw, &n) && dw == 42);
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "InstallDir", buf, sizeof buf) && !_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\"));
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strcmp(buf, "from cmdline/ca-from cmdline/found"));
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "BigFile", buf, sizeof buf) && !_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\big.dat"));
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Count", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY, NULL, &dw, &n) && dw == 42);
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "InstallDir", buf, sizeof buf) && !_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\"));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strcmp(buf, "from cmdline/ca-from cmdline/found"));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "BigFile", buf, sizeof buf) && !_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\big.dat"));
     /* the shortcut, through CLSID_ShellLink */
     CHECK(exists(menu));
     /* product registration */
@@ -734,8 +766,8 @@ static void test_install(const char *pkg, const char *pkg2)
     n = sizeof buf;
     CHECKR(MsiGetProductInfoExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, INSTALLPROPERTY_VERSIONSTRING, buf, &n), 0);
     CHECKR(MsiGetProductInfoExA(PRODUCT, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, INSTALLPROPERTY_VERSIONSTRING, buf, &n), ERROR_UNKNOWN_PRODUCT);
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf) && !strcmp(buf, "Titania MSI Test"));
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "UninstallString", buf, sizeof buf) && !strcmp(buf, "MsiExec.exe /X" PRODUCT));
+    CHECK(reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf) && !strcmp(buf, "Titania MSI Test"));
+    CHECK(reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "UninstallString", buf, sizeof buf) && !strcmp(buf, "MsiExec.exe /X" PRODUCT));
     char code[39];
     int found = 0;
     for (DWORD i = 0; !MsiEnumProductsA(i, code); i++) if (!strcmp(code, PRODUCT)) found++;
@@ -789,7 +821,7 @@ static void test_install(const char *pkg, const char *pkg2)
     CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "Titania MSI test file, version 2\r\n"));
     snprintf(f, MAX_PATH, "%s\\big.dat", inst);
     CHECK(!exists(f));
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "2.0.0"));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "2.0.0"));
     CHECKR(MsiEnumRelatedProductsA(UPGRADE, 0, 0, code), 0);
     CHECK(!strcmp(code, PRODUCT2));
 
@@ -803,13 +835,14 @@ static void test_install(const char *pkg, const char *pkg2)
     CHECK(ec == 0);
     CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_UNKNOWN);
     CHECK(!exists(inst));                                    /* empty folders go */
-    CHECK(!reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf));
+    CHECK(!reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf));
+    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Bits", buf, sizeof buf));   /* removed in its view */
     snprintf(cmd, sizeof cmd, "msiexec /i \"%s\" /qn /norestart MYPROP=\"via msiexec\" /l*v \"%s\"", pkg, log);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
     WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     CHECK(ec == 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strcmp(buf, "via msiexec/ca-via msiexec/found"));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strcmp(buf, "via msiexec/ca-via msiexec/found"));
     CHECK(file_size(log) > 0);
     snprintf(cmd, sizeof cmd, "msiexec /x \"%s\" /qn", pkg);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
@@ -834,17 +867,16 @@ static void test_install(const char *pkg, const char *pkg2)
     if (se.hProcess) { WaitForSingleObject(se.hProcess, 60000); GetExitCodeProcess(se.hProcess, &ec); CloseHandle(se.hProcess); }
     CHECK(ec == 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
-    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strncmp(buf, "shell/", 6));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strncmp(buf, "shell/", 6));
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     /* uninstall through the API */
     CHECKR(MsiInstallProductA(pkg, NULL), 0);
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
     CHECK(!exists(inst));
-    CHECK(!reg_str(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
+    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
     MsiEnableLogA(0, NULL, 0);
-    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre");
-    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre");
+    reg_delete_tree32("Software\\TitaniaMsiTestPre");
 }
 
 static void test_files(void)
@@ -1104,7 +1136,8 @@ int main(int argc, char **argv)
         CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_DEFAULT);
         CHECK(exists("C:\\Program Files\\TitaniaWixl\\hello.txt") || exists("C:\\Program Files (x86)\\TitaniaWixl\\hello.txt"));
         char buf[64];
-        CHECK(reg_str(HKEY_CURRENT_USER, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf) || reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf));
+        CHECK(reg_str(HKEY_CURRENT_USER, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf) || reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf) ||
+              reg_str64(HKEY_LOCAL_MACHINE, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf));
         CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
         CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_UNKNOWN);
         CHECK(!exists("C:\\Program Files\\TitaniaWixl\\hello.txt") && !exists("C:\\Program Files (x86)\\TitaniaWixl\\hello.txt"));

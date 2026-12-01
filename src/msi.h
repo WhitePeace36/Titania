@@ -363,18 +363,23 @@ void register_component(Package *p, const Comp &c, const ustr &keypath, bool add
 int component_client_count(const ustr &comp_id, const ustr &except_product);
 int feature_registered_state(const ustr &product, const ustr &feature);
 ustr user_sid();
-/* registry helpers (Windows API through the builtins) */
+/* registry helpers (Windows API through the builtins). view: the WOW64 registry view, KEY_WOW64_64KEY
+ * (Windows Installer's own data: its service is 64-bit, so 32- and 64-bit msi clients share it) or
+ * KEY_WOW64_32KEY (what a 32-bit component or package writes, see reg_view) */
 typedef void *HKEY_;
+constexpr DWORD REG_VIEW64 = 0x100, REG_VIEW32 = 0x200;
 HKEY_ reg_root(int root);                         /* 0 HKCR, 1 HKCU, 2 HKLM, 3 HKU */
-bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size);
-bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v);
-bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v);
-bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v);
-bool reg_key_exists(HKEY_ root, const ustr &key);
-void reg_delete_tree(HKEY_ root, const ustr &key);
-void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name);
-std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key);
-std::vector<ustr> reg_values(HKEY_ root, const ustr &key);
+bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view = REG_VIEW64);
+bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v, DWORD view = REG_VIEW64);
+bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v, DWORD view = REG_VIEW64);
+bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view = REG_VIEW64);
+bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view = REG_VIEW64);
+std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* whether the package is a 64-bit one (its Template summary property names a 64-bit platform) */
+bool package_64bit(Package *p);
 /* host paths */
 std::string unix_path(const ustr &win);
 
