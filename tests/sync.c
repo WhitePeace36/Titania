@@ -23,11 +23,24 @@ static DWORD WINAPI wait_thread(void *p)
     if (a->result == WAIT_OBJECT_0 || a->result == WAIT_ABANDONED_0) InterlockedIncrement(a->woken);
     return 0;
 }
-/* n threads block on h; returns after they are (very likely) asleep */
+/* Returns once thread t has n entries on wait lists (it is queued on its n objects), or has ended. Titania's
+ * test hook (TITANIA_TEST_HOOKS=1) tells; elsewhere (Windows) a pause has to do. */
+static void wait_queued(HANDLE t, int n)
+{
+    static int (WINAPI *queued)(HANDLE); static int looked;
+    if (!looked) { queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued"); looked = 1; if (queued && queued(GetCurrentThread()) < 0) queued = NULL; }
+    if (!queued) { Sleep(150); return; }
+    for (int i = 0; i < 20000; i++) {
+        if (queued(t) >= n || WaitForSingleObject(t, 0) == WAIT_OBJECT_0) return;
+        Sleep(i < 200 ? 0 : 1);
+    }
+    printf("FAIL: thread never queued its wait\n"); fails++;
+}
+/* n threads block on h; returns after they are queued (or done) */
 static void start_waiters(HANDLE h, int n, DWORD timeout, volatile LONG *woken, struct waiter_arg *args, HANDLE *ts)
 {
     for (int i = 0; i < n; i++) { args[i].h = h; args[i].timeout = timeout; args[i].woken = woken; args[i].result = 0xdead; ts[i] = thread(wait_thread, &args[i]); }
-    Sleep(150);
+    for (int i = 0; i < n; i++) wait_queued(ts[i], 1);
 }
 
 static void test_events(void)
@@ -512,17 +525,17 @@ static void test_terminated_waiter(void)
     /* wait-all and wait-any over several objects, and SignalObjectAndWait */
     HANDLE e2 = CreateEventA(NULL, FALSE, FALSE, NULL);
     struct multi_arg ma = { { e, e2, s }, 3, TRUE, NULL };
-    t = thread(multi_wait_thread, &ma); Sleep(150);
+    t = thread(multi_wait_thread, &ma); wait_queued(t, 3);
     kill_thread(t, 4);
     CHECK(SetEvent(e) && SetEvent(e2) && ReleaseSemaphore(s, 1, NULL));
     CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
     ma.all = FALSE;
-    t = thread(multi_wait_thread, &ma); Sleep(150);
+    t = thread(multi_wait_thread, &ma); wait_queued(t, 3);
     kill_thread(t, 5);
     CHECK(ReleaseSemaphore(s, 1, NULL) && SetEvent(e2) && SetEvent(e));
     CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
     ma.sig = e2; ma.h[0] = e;
-    t = thread(multi_wait_thread, &ma); Sleep(150);
+    t = thread(multi_wait_thread, &ma); wait_queued(t, 1);
     kill_thread(t, 6);
     CHECK(WaitForSingleObject(e2, 0) == WAIT_OBJECT_0);             /* its signal happened */
     CHECK(SetEvent(e) && WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
@@ -651,7 +664,7 @@ static void test_apcs(void)
     CloseHandle(t);
     /* an APC from another thread interrupts a blocked alertable wait */
     HANDLE sems[1] = { CreateSemaphoreW(NULL, 0, 1, NULL) };
-    t = thread(alertable_waiter, sems); Sleep(150);
+    t = thread(alertable_waiter, sems); wait_queued(t, 1);
     CHECK(QueueUserAPC(count_apc, t, (ULONG_PTR)sems[0]));
     DWORD code = 0; WaitForSingleObject(t, 10000); GetExitCodeThread(t, &code); CloseHandle(t);
     CHECK(code == 1);

@@ -1163,6 +1163,18 @@ DWORD tt_wait(DWORD count, const HANDLE *hs, bool wait_all, DWORD timeout, bool 
 /* NtWaitForSingleObject: pseudo handles yes, std handles no */
 DWORD tt_wait_single(HANDLE h, DWORD timeout, bool alertable) { return wait_single(h, timeout, alertable, false); }
 
+/* test hook (TITANIA_TEST_HOOKS=1): how many wait-list entries the thread has queued in its innermost wait
+ * (0: not in a queued wait); -1 without the hook or for a bad handle. Tests wait for "the waiter is queued"
+ * with it instead of sleeping. The count is read from the other thread's wait block: for tests only. */
+static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
+    if (!o) return -1;
+    tt_wait_q *q = (tt_wait_q *)__atomic_load_n(&o->u.thread.t->wait_q, __ATOMIC_ACQUIRE);
+    return q ? (int)q->nlinked : 0;
+}
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return wait_single(h, ms, false, true); }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return wait_single(h, ms, alertable, true); }
 static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return wait_multi(n, h, all, ms, false, NULL, true); }
@@ -2264,7 +2276,7 @@ static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_
 #endif
 static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_first(raw_load(h)); }
 
-TT_EXPORTS("kernel32", sync,
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued),
     TT_X(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),

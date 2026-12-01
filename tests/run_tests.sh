@@ -517,7 +517,7 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
         && ffmpeg -loglevel error -y -i xwma.wma -map 0:a -c copy -f data xwma.raw)
     run "xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)" "XAUDIO2 XWMA OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe xwma
 else skip "xaudio2 xWMA" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
-run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env TITANIA_STRICT=1 ../titania sync.exe 3
+run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
 # the same programs with the working directory on tmpfs, wherever the build lives (bug: tmpfs has no
