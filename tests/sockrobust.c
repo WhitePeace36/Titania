@@ -14,6 +14,7 @@
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 static int fails;
+#define ADDR_PORT(ss) (((struct sockaddr_in *)(ss))->sin_port)   /* the same offset in sockaddr_in6 */
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d)\n", __LINE__, #c, WSAGetLastError()); fails++; } } while (0)
 static void *volatile bad_ptr = (void *)1, *volatile null_ptr;   /* volatile: keeps GCC from flagging the deliberate misuse */
 #define BAD bad_ptr
@@ -134,6 +135,18 @@ static void address_pointers(void)
     len = sizeof a;
     CHECK(!getsockname(s, (struct sockaddr *)&a, &len) && len == sizeof a && a.sin_port);
     closesocket(s);
+    /* bug: an unbound datagram socket said 0.0.0.0:0; Windows fails with WSAEINVAL (Wine's sock.c test_UDP) */
+    for (int v6 = 0; v6 < 2; v6++) {
+        SOCKADDR_STORAGE ss; memset(&ss, 0x55, sizeof ss);
+        SOCKET u = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+        len = sizeof ss;
+        EXPECT_ERR(getsockname(u, (struct sockaddr *)&ss, &len), WSAEINVAL);
+        CHECK(len == sizeof ss && ((unsigned char *)&ss)[0] == 0x55);
+        if (v6) { struct sockaddr_in6 b6 = { 0 }; b6.sin6_family = AF_INET6; b6.sin6_addr = in6addr_loopback; CHECK(!bind(u, (struct sockaddr *)&b6, sizeof b6)); }
+        else { a = loopback(0); CHECK(!bind(u, (struct sockaddr *)&a, sizeof a)); }
+        CHECK(!getsockname(u, (struct sockaddr *)&ss, &len) && ss.ss_family == (v6 ? AF_INET6 : AF_INET) && ADDR_PORT(&ss));
+        closesocket(u);
+    }
 
     /* accept checks the address buffer before it takes a connection */
     SOCKET l = listener(&a), c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -272,6 +285,91 @@ static void hook_thread_exit(void)
     closesocket(c);
     WSACleanup();
     CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0);
+}
+
+/* bug (topic 81 review follow-up): the last close closed the host descriptor while another thread's
+ * call was between taking the socket and its system call; a socket made right then got the same
+ * number and the call acted on it (here: a sendto on the old socket bound and sent from the new one).
+ * Both threads share one CPU, so the closing thread runs exactly where its Sleep wakes it, which
+ * often is inside the sender's window. */
+static volatile SOCKET reuse_sock;
+static volatile LONG reuse_sent;
+static DWORD WINAPI reuse_sender(void *p)
+{
+    struct sockaddr_in *to = p;
+    for (;;) {
+        if (sendto(reuse_sock, "old", 3, 0, (struct sockaddr *)to, sizeof *to) == SOCKET_ERROR) break;
+        InterlockedIncrement(&reuse_sent);
+    }
+    return WSAGetLastError();
+}
+static void close_fd_reuse(void)
+{
+    SOCKET rcv = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in ra = loopback(0); int n = sizeof ra;
+    CHECK(!bind(rcv, (struct sockaddr *)&ra, sizeof ra)); getsockname(rcv, (struct sockaddr *)&ra, &n);
+    DWORD_PTR old_mask = SetThreadAffinityMask(GetCurrentThread(), 1);
+    int foreign = 0, iters = 0;
+    for (int i = 0; i < 300 && !foreign; i++, iters++) {
+        reuse_sock = socket(AF_INET, SOCK_DGRAM, 0);
+        reuse_sent = 0;
+        HANDLE t = CreateThread(NULL, 0, reuse_sender, &ra, CREATE_SUSPENDED, NULL);
+        SetThreadAffinityMask(t, 1);
+        ResumeThread(t);
+        while (!reuse_sent) Sleep(0);
+        Sleep(1);   /* the timer wakes this thread anywhere in the sender's loop */
+        SOCKET old = reuse_sock;
+        closesocket(old);
+        HANDLE keep = CreateEventW(NULL, FALSE, FALSE, NULL);   /* takes the freed handle value, so the sender's next call fails */
+        SOCKET fresh = socket(AF_INET, SOCK_DGRAM, 0);           /* takes the freed descriptor number */
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        GetExitCodeThread(t, &code); CloseHandle(t);
+        CHECK(code == WSAENOTSOCK);
+        struct sockaddr_in fa; int fl = sizeof fa;
+        WSASetLastError(0);
+        if (!getsockname(fresh, (struct sockaddr *)&fa, &fl)) { printf("close/reuse: iteration %d: the old socket's sendto bound the new socket (port %u)\n", i, ntohs(fa.sin_port)); foreign = 1; }
+        else CHECK(WSAGetLastError() == WSAEINVAL);   /* never bound */
+        closesocket(fresh); CloseHandle(keep);
+    }
+    CHECK(!foreign);
+    SetThreadAffinityMask(GetCurrentThread(), old_mask);
+    closesocket(rcv);
+}
+/* bug (topic 81 review follow-up): with SIO_UDP_CONNRESET off, an error other than port unreachable
+ * that select took from the host socket was readable once; a second select before the receive that
+ * reports it said not readable. (No loopback way makes such an ICMP error: the test hook stashes one
+ * as select does.) */
+static void stashed_error_readable(void)
+{
+    int (WINAPI *stash)(SOCKET, int) = (void *)GetProcAddress(GetModuleHandleA("ws2_32.dll"), "TitaniaTestSockStashError");
+    CHECK(stash != NULL);
+    if (!stash) return;
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = loopback(0);
+    BOOL off = FALSE; DWORD size;
+    CHECK(!bind(u, (struct sockaddr *)&a, sizeof a));
+    CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &size, NULL, NULL));
+    CHECK(stash(u, 113) == 0);   /* EHOSTUNREACH */
+    for (int i = 0; i < 2; i++) {
+        fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 2, 0 };
+        DWORD t0 = GetTickCount();
+        CHECK(select(0, &rs, NULL, NULL, &tv) == 1 && rs.fd_count == 1);
+        CHECK(GetTickCount() - t0 < 1000);   /* at once, not after the timeout */
+        WSAPOLLFD pf = { u, POLLRDNORM, 0 };
+        CHECK(WSAPoll(&pf, 1, 2000) == 1 && (pf.revents & POLLERR));
+    }
+    u_long one = 1; char buf[8];
+    CHECK(!ioctlsocket(u, FIONBIO, &one));
+    EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAEHOSTUNREACH);   /* reported once */
+    EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAEWOULDBLOCK);
+    fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 50000 };
+    CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
+    /* not a datagram socket, a bad handle: the hook refuses */
+    SOCKET t = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(stash(t, 113) == -1);
+    CHECK(stash((SOCKET)0xdead0, 113) == -1);
+    closesocket(t); closesocket(u);
 }
 
 /* ------------------------------------------------------------------ UDP and ICMP port unreachable */
@@ -719,6 +817,8 @@ int main(void)
     last_close_wakes_blocked();
     close_race();
     udp_port_unreachable();
+    close_fd_reuse();
+    stashed_error_readable();
     address_text();
     socket_state();
     overlapped_result();

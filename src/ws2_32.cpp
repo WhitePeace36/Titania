@@ -290,6 +290,8 @@ struct tt_sock {
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
     struct sock_waiter *waiters = nullptr;    /* threads blocked in wait_fd on this socket (m) */
+    int inflight = 0;                          /* srefs using the fd now (atomic) */
+    int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     int udp_err = 0;                           /* a socket error udp_drop_icmp took that the next receive reports */
@@ -585,6 +587,26 @@ static bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
     return true;
 }
 
+/* s->m held: the socket stops using fd. A call in flight (an sref taken before) still uses that
+ * number, so it is closed only when the last sref drops; closing it now let a new descriptor take the
+ * number and the call act on a foreign file (topic 81 review follow-up). sref::get raises inflight
+ * before it reads the fd and sref_drop lowers it before it looks at nretired; this side publishes
+ * the replacement fd and nretired before it reads inflight (all seq_cst), so either the call sees
+ * the new state or this side sees the call. */
+static void close_retired_locked(tt_sock *s)
+{
+    for (int fd : s->retired) close(fd);
+    s->retired.clear();
+    __atomic_store_n(&s->nretired, 0, __ATOMIC_SEQ_CST);
+}
+static void retire_fd_locked(tt_sock *s, int fd)
+{
+    if (fd < 0) return;
+    if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) { close(fd); return; }
+    s->retired.push_back(fd);
+    __atomic_store_n(&s->nretired, (int)s->retired.size(), __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);   /* the last sref dropped meanwhile */
+}
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
 static void abort_waiters_locked(tt_sock *s);
 static bool reuse_locked(tt_sock *s)
@@ -595,8 +617,8 @@ static bool reuse_locked(tt_sock *s)
     int old = s->o->u.file.fd;
     abort_waiters_locked(s);   /* their fd closes below */
     if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->armed = 0; defer_release(s->o); }
-    s->o->u.file.fd = nfd;
-    if (old >= 0) close(old);
+    __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
+    retire_fd_locked(s, old);
     s->state = ST_FRESH; s->rd_eof = s->dead = s->quiet = false; s->connected_at = 0;
     s->enabled = 0x3FF; s->recorded = 0; s->wr_shut = false;
     return true;
@@ -749,8 +771,8 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         tt_sock *as = op->acc->u.file.sock;
         pthread_mutex_lock(&as->m);
         int old = op->acc->u.file.fd;
-        op->acc->u.file.fd = nfd;   /* the accept socket was never connected: it takes over the new connection */
-        if (old >= 0) close(old);
+        __atomic_store_n(&op->acc->u.file.fd, nfd, __ATOMIC_SEQ_CST);   /* the accept socket was never connected: it takes over the new connection */
+        retire_fd_locked(as, old);
         as->state = ST_CONNECTED; as->connected_at = time(nullptr);
         as->family = s->family; as->type = s->type; as->proto = s->proto;
         pthread_mutex_unlock(&as->m);
@@ -995,14 +1017,36 @@ static tt_sock *adopt(tt_object *o)
     return s;
 }
 namespace {
+static __attribute__((noinline)) void sref_close_retired(tt_sock *s)
+{
+    tt::ScopedLock l(s->m);
+    if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);
+}
+/* a socket in use by a call: the object, its Winsock state and the fd, which stays open (and its
+ * number unused by anything else) until the sref drops, even when the socket is closed meanwhile */
 struct sref {
-    tt::Ref o; tt_sock *s = nullptr; int fd = -1;
+    tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
+    sref() = default;
+    sref(const sref &) = delete; sref &operator=(const sref &) = delete;
+    ~sref()
+    {
+        if (pin && !__atomic_sub_fetch(&pin->inflight, 1, __ATOMIC_SEQ_CST) && __atomic_load_n(&pin->nretired, __ATOMIC_SEQ_CST))
+            sref_close_retired(pin);
+    }
+    /* o and s set: take the fd */
+    bool hold()
+    {
+        pin = s;
+        __atomic_add_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST);
+        fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+        return fd >= 0;
+    }
     bool get(SOCKET h)
     {
         if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
         o = tt::handle((HANDLE)h, TT_OBJ_FILE);
-        if (o) { s = o->u.file.sock ? o->u.file.sock : adopt(o.get()); fd = o->u.file.fd; }
-        if (!s || fd < 0) { set_wsa(WSAENOTSOCK); return false; }
+        if (o) s = o->u.file.sock ? o->u.file.sock : adopt(o.get());
+        if (!s || !hold()) { set_wsa(WSAENOTSOCK); return false; }
         return true;
     }
 };
@@ -1078,13 +1122,15 @@ static void abort_waiters_locked(tt_sock *s)
 {
     for (sock_waiter *w = s->waiters; w; w = w->next) { __atomic_store_n(&w->aborted, true, __ATOMIC_RELEASE); syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
 }
-/* the socket's current fd with w registered, or -1 (errno EINTR) when the socket is closed */
-static int waiter_add(tt_sock *s, sock_waiter *w)
+/* registers w to sleep on fd, the caller's (an sref's) descriptor; -1 (errno EINTR) when the socket
+ * was closed or moved to another descriptor (TF_REUSE_SOCKET) since: the caller's I/O would go to the
+ * old one (bug: it polled the new fd and then received on the old) */
+static int waiter_add(tt_sock *s, sock_waiter *w, int fd)
 {
     tt::ScopedLock l(s->m);
-    if (s->closed || s->o->u.file.fd < 0) { errno = EINTR; return -1; }
+    if (s->closed || s->o->u.file.fd != fd || fd < 0) { errno = EINTR; return -1; }
     w->next = s->waiters; s->waiters = w;
-    return s->o->u.file.fd;
+    return fd;
 }
 static void waiter_remove(tt_sock *s, sock_waiter *w)
 {
@@ -1092,11 +1138,11 @@ static void waiter_remove(tt_sock *s, sock_waiter *w)
     for (sock_waiter **pp = &s->waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
 }
 /* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, the socket
- * was closed). The fd is taken from the socket at registration, never from a copy made earlier. The
+ * was closed). The caller's fd is polled only while it is still the socket's (checked at registration). The
  * waiter node lives on this stack only while no Windows code runs (the blocking hook is called
  * unregistered), so an ExitThread or unwind from the hook cannot leave it linked (bug: closesocket
  * then wrote through a dead stack pointer). */
-static bool wait_fd(tt_sock *s, short ev, DWORD ms)
+static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
 {
     int r;
     sockwake_prepare();
@@ -1112,7 +1158,7 @@ static bool wait_fd(tt_sock *s, short ev, DWORD ms)
         for (;;) {
             while (((BOOL (WINAPI *)(void))blocking_hook)()) if (cancel_blocking) break;
             if (cancel_blocking) { errno = EINTR; break; }
-            int fd = waiter_add(s, &w);
+            int fd = waiter_add(s, &w, cfd);
             if (fd < 0) break;
             pollfd p = { fd, ev, 0 };
             timespec one = { 0, 1000000 };
@@ -1125,7 +1171,7 @@ static bool wait_fd(tt_sock *s, short ev, DWORD ms)
         in_blocking = cancel_blocking = false;
         return ok;
     }
-    int fd = waiter_add(s, &w);
+    int fd = waiter_add(s, &w, cfd);
     if (fd < 0) return false;
     struct unreg { tt_sock *s; sock_waiter *w; ~unreg() { waiter_remove(s, w); } } un = { s, &w };
     pollfd p = { fd, ev, 0 };
@@ -1150,7 +1196,7 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.s, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
+        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
     }
     int e = errno;
     if (n >= 0 && r.s->state == ST_CONNECTING) set_state(r.s, ST_CONNECTED);
@@ -1180,7 +1226,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
         if (errno == EINTR || udp_icmp_send(r.s, errno)) continue;
         if (errno == EAGAIN) {
             if (r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE); errno = EAGAIN; return -1; }
-            if (!wait_fd(r.s, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
+            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
             continue;
         }
         if (sent) break;
@@ -1194,7 +1240,8 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write)
 {
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    sref r; r.o = tt::Ref(o); r.s = o->u.file.sock; r.fd = o->u.file.fd;
+    sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
+    if (!r.hold()) { set_wsa(WSAENOTSOCK); return 0; }
     if (done) *done = 0;
     if (ovp) {
         sock_op *op = new_op(o, (WSAOV *)ovp, nullptr);
@@ -1275,8 +1322,8 @@ static void sock_teardown(tt_object *o)
     int fd = o->u.file.fd;
     if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->armed = 0; defer_release(o); }
     tt_object *ev = s->ev; s->ev = nullptr; s->mask = 0; s->hwnd = nullptr;
-    o->u.file.fd = -1;
-    if (fd >= 0) close(fd);
+    __atomic_store_n(&o->u.file.fd, -1, __ATOMIC_SEQ_CST);
+    retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
     if (ev) tt_object_release(ev);
@@ -1331,7 +1378,7 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
         if (fd >= 0) break;
         if (errno == EINTR || errno == ECONNABORTED) continue;
         if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.s, POLLIN, 0)) break;
+        if (!wait_fd(r.s, r.fd, POLLIN, 0)) break;
     }
     int e = errno;
     reenable(r.s, WS_FD_ACCEPT);
@@ -1371,7 +1418,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE);
     if (tt_debug) TT_TRACE("connect(%p fd %d family %d): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, (unsigned)r.s->mask, r.s->armed);
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
-    if (!wait_fd(r.s, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
+    if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
     if (err) { set_state(r.s, ST_FRESH); set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
     set_connected(r.s);
@@ -1449,8 +1496,11 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
     sockaddr_storage ss; socklen_t n = sizeof ss;
     if (getsockname(r.fd, (sockaddr *)&ss, &n)) return fail();
     if (!addr_buf_ok(a, len, r.s->family)) return fault();
-    if (ss.ss_family == AF_INET && n >= 8 && !((sockaddr_in *)&ss)->sin_port && r.s->state == ST_FRESH && r.s->type == SOCK_STREAM && !((sockaddr_in *)&ss)->sin_addr.s_addr) {
-        set_wsa(WSAEINVAL); return SOCKET_ERROR;   /* not bound yet */
+    /* not bound yet (a TCP or UDP port is never 0 once bound): WSAEINVAL, for datagram sockets too
+       (bug: an unbound UDP socket said 0.0.0.0:0; Wine's sock.c test_UDP checks it on Windows) */
+    if ((r.s->type == SOCK_STREAM || r.s->type == SOCK_DGRAM) &&
+        ((ss.ss_family == AF_INET && n >= 4 && !((sockaddr_in *)&ss)->sin_port) || (ss.ss_family == AF_INET6 && n >= 4 && !((sockaddr_in6 *)&ss)->sin6_port))) {
+        set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
     addr_out(&ss, n, a, len);
     return 0;
@@ -1864,13 +1914,22 @@ typedef struct { LONG tv_sec, tv_usec; } WS_TIMEVAL;
 static int poll_sockets(pollfd *p, tt_sock *const *socks, size_t n, int ms)
 {
     uint64_t end = ms > 0 ? mono_ms() + (uint64_t)ms : 0;
+    /* an error udp_drop_icmp took from the host socket stays readiness until a receive reports it
+       (bug: the second select before that receive no longer saw the socket readable) */
+    bool stashed = false;
+    for (size_t i = 0; i < n; i++) if (socks[i] && __atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED)) { stashed = true; break; }
+    if (stashed) ms = 0;
     for (;;) {
         int r;
         do r = poll(p, n, ms); while (r < 0 && errno == EINTR);
+        if (r < 0) return r;
+        if (stashed)
+            for (size_t i = 0; i < n; i++)
+                if (socks[i] && __atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED)) { if (!p[i].revents) r++; p[i].revents |= POLLERR; }
         if (r <= 0) return r;
         int dropped = 0;
         for (size_t i = 0; i < n; i++)
-            if ((p[i].revents & (POLLERR | POLLIN)) == POLLERR && socks[i] && udp_drop_icmp(socks[i], p[i].fd)) {
+            if ((p[i].revents & (POLLERR | POLLIN)) == POLLERR && socks[i] && !__atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED) && udp_drop_icmp(socks[i], p[i].fd)) {
                 p[i].revents &= ~POLLERR;
                 if (!p[i].revents) dropped++;
             }
@@ -2219,7 +2278,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             set_wsa(0);
             return TRUE;
         }
-        if (!wait_fd(r.s, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
+        if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)
@@ -4274,6 +4333,17 @@ static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
 static WINAPI int tt_EnumProtocolsA(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, false); }
 static WINAPI int tt_EnumProtocolsW(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, true); }
 
+/* the test hook (TITANIA_TEST_HOOKS=1): a datagram socket error as udp_drop_icmp stashes it when a poll
+ * finds the host socket in error with SIO_UDP_CONNRESET off (no loopback way makes such an ICMP error) */
+static WINAPI int tt_TitaniaTestSockStashError(SOCKET h, int host_errno)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    sref r; if (!r.get(h) || r.s->type != SOCK_DGRAM) return -1;
+    __atomic_store_n(&r.s->udp_err, host_errno, __ATOMIC_RELAXED);
+    return 0;
+}
+TT_EXPORTS("ws2_32", ws2_32_testhooks, TT_X(TitaniaTestSockStashError))
 TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSAStartup), TT_X(WSACleanup), TT_X(WSAGetLastError), TT_X(WSASetLastError), TT_X(socket), TT_X(WSASocketW), TT_X(WSASocketA),
     TT_X(closesocket), TT_X(shutdown), TT_X(bind), TT_X(listen), TT_X(accept), TT_X(WSAAccept), TT_X(connect), TT_X(WSAConnect), TT_X(send), TT_X(recv), TT_X(sendto),

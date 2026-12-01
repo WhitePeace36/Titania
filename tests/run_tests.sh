@@ -281,7 +281,7 @@ run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania soc
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockmsg.exe
 run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
-run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockrobust.exe
+run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 run "IP helper (adapters, interface tables, LUIDs, notifications; DnsQuery against a loopback responder)" "IPHLPAPI OK" env TITANIA_TEST_HOOKS=1 ../titania iphlpapi.exe
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
