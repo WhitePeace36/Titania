@@ -33,8 +33,5 @@ TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositi
     { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
 TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow))
 /* structured storage (compound files) is not implemented */
-static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, void **out) { (void)hg; (void)del; if (out) *out = NULL; return E_NOTIMPL; }
-static WINAPI HRESULT tt_GetHGlobalFromILockBytes(void *lb, void **out) { (void)lb; if (out) *out = NULL; return E_NOTIMPL; }
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD r, void **out) { (void)lb; (void)mode; (void)r; if (out) *out = NULL; return E_NOTIMPL; }
-TT_EXPORTS("ole32", hresult_ole32, TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes),
-    TT_X(StgCreateDocfileOnILockBytes))
+TT_EXPORTS("ole32", hresult_ole32, TT_X(StgCreateDocfileOnILockBytes))   /* ILockBytes on HGLOBAL: src/ole32_lockbytes.cpp */

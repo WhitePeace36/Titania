@@ -776,6 +776,84 @@ static void test_ole_duplicate_data(void)
         GlobalFree(src); DeleteMetaFile(mf);
     }
 }
+/* CreateILockBytesOnHGlobal / GetHGlobalFromILockBytes: bug: E_NOTIMPL with no object */
+static HRESULT WINAPI flb_qi(ILockBytes *t, REFIID iid, void **out) { if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ILockBytes)) { *out = t; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI flb_ref(ILockBytes *t) { (void)t; return 2; }
+static void test_lockbytes(void)
+{
+    ILockBytes *lb = NULL; HGLOBAL hg = NULL, got = (HGLOBAL)1;
+    CHECK_HR(CreateILockBytesOnHGlobal(NULL, TRUE, NULL), E_INVALIDARG);
+    CHECK_HR(CreateILockBytesOnHGlobal(NULL, TRUE, &lb), S_OK);
+    CHECK(lb != NULL);
+    if (!lb) return;
+    STATSTG st;
+    CHECK_HR(ILockBytes_Stat(lb, &st, STATFLAG_NONAME), S_OK);
+    CHECK(st.type == STGTY_LOCKBYTES && st.cbSize.QuadPart == 0 && st.pwcsName == NULL);
+    CHECK_HR(ILockBytes_Stat(lb, NULL, 0), STG_E_INVALIDPOINTER);
+    CHECK_HR(GetHGlobalFromILockBytes(lb, &hg), S_OK);
+    CHECK(hg != NULL && GlobalSize(hg) == 0);
+    CHECK_HR(GetHGlobalFromILockBytes(lb, NULL), E_INVALIDARG);
+    /* writes grow the array; the handle stays (moveable) and holds the bytes */
+    ULARGE_INTEGER off; ULONG n = 0; char buf[32];
+    off.QuadPart = 0;
+    CHECK_HR(ILockBytes_WriteAt(lb, off, "hello", 5, &n), S_OK);
+    CHECK(n == 5);
+    off.QuadPart = 8;
+    CHECK_HR(ILockBytes_WriteAt(lb, off, "xy", 2, &n), S_OK);                      /* past the end: a zero gap */
+    CHECK_HR(GetHGlobalFromILockBytes(lb, &got), S_OK);
+    CHECK(got == hg && GlobalSize(hg) >= 10);
+    char *p = GlobalLock(hg);
+    CHECK(p && !memcmp(p, "hello\0\0\0xy", 10));
+    GlobalUnlock(hg);
+    CHECK_HR(ILockBytes_Stat(lb, &st, STATFLAG_NONAME), S_OK);
+    CHECK(st.cbSize.QuadPart == 10);
+    /* reads: up to the end, nothing at or past it */
+    off.QuadPart = 3; memset(buf, 0, sizeof buf);
+    CHECK_HR(ILockBytes_ReadAt(lb, off, buf, sizeof buf, &n), S_OK);
+    CHECK(n == 7 && !memcmp(buf, "lo\0\0\0xy", 7));
+    off.QuadPart = 10;
+    CHECK_HR(ILockBytes_ReadAt(lb, off, buf, 4, &n), S_OK);
+    CHECK(n == 0);
+    off.QuadPart = 0;
+    CHECK_HR(ILockBytes_ReadAt(lb, off, NULL, 4, &n), STG_E_INVALIDPOINTER);
+    /* SetSize */
+    ULARGE_INTEGER sz; sz.QuadPart = 4;
+    CHECK_HR(ILockBytes_SetSize(lb, sz), S_OK);
+    CHECK_HR(ILockBytes_Stat(lb, &st, STATFLAG_NONAME), S_OK);
+    CHECK(st.cbSize.QuadPart == 4);
+    off.QuadPart = 0;
+    CHECK_HR(ILockBytes_ReadAt(lb, off, buf, sizeof buf, &n), S_OK);
+    CHECK(n == 4 && !memcmp(buf, "hell", 4));
+    CHECK_HR(ILockBytes_Flush(lb), S_OK);
+    CHECK_HR(ILockBytes_LockRegion(lb, off, sz, LOCK_EXCLUSIVE), STG_E_INVALIDFUNCTION);
+    IUnknown *unk = NULL;
+    CHECK_HR(ILockBytes_QueryInterface(lb, &IID_IUnknown, (void **)&unk), S_OK);
+    CHECK(unk == (IUnknown *)lb);
+    IUnknown_Release(unk);
+    IStream *bad = (IStream *)1;
+    CHECK_HR(ILockBytes_QueryInterface(lb, &IID_IStream, (void **)&bad), E_NOINTERFACE);
+    CHECK(bad == NULL);
+    CHECK(ILockBytes_Release(lb) == 0);                                              /* fDeleteOnRelease: the block is freed */
+    /* a caller's block: its size is the array's, it survives without fDeleteOnRelease */
+    HGLOBAL mine = GlobalAlloc(GMEM_MOVEABLE, 6);
+    p = GlobalLock(mine); memcpy(p, "abcdef", 6); GlobalUnlock(mine);
+    CHECK_HR(CreateILockBytesOnHGlobal(mine, FALSE, &lb), S_OK);
+    CHECK_HR(ILockBytes_Stat(lb, &st, 0), S_OK);
+    CHECK(st.cbSize.QuadPart == 6);
+    off.QuadPart = 2;
+    CHECK_HR(ILockBytes_ReadAt(lb, off, buf, 3, &n), S_OK);
+    CHECK(n == 3 && !memcmp(buf, "cde", 3));
+    ILockBytes_Release(lb);
+    CHECK(GlobalSize(mine) == 6);
+    GlobalFree(mine);
+    /* another ILockBytes implementation has no HGLOBAL */
+    ILockBytesVtbl fv = { 0 }; fv.QueryInterface = flb_qi; fv.AddRef = flb_ref; fv.Release = flb_ref;
+    ILockBytes foreign = { &fv };
+    got = (HGLOBAL)1;
+    CHECK_HR(GetHGlobalFromILockBytes(&foreign, &got), E_INVALIDARG);
+    CHECK(got == NULL);
+}
+
 int main(void)
 {
     DWORD c;
@@ -792,6 +870,7 @@ int main(void)
     CoUninitialize();
     test_ole_document_helpers();
     test_ole_duplicate_data();
+    test_lockbytes();
     if (!fails) printf("COMRT OK\n");
     return fails;
 }
