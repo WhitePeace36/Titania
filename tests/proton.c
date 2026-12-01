@@ -24,6 +24,7 @@ typedef struct { HANDLE UniqueProcess, UniqueThread; } CID;
 #define ST_NO_SUCH_FILE ((NTSTATUS)0xC000000F)
 #define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)
 #define ST_INVALID_CID ((NTSTATUS)0xC000000B)
+#define ST_ACCESS_DENIED ((NTSTATUS)0xC0000022)
 
 static void *fn(const char *dll, const char *n)
 {
@@ -62,6 +63,18 @@ int main(void)
         CHECK(set_env("TT_PROTON_TEST", NULL) == ST_SUCCESS);
         CHECK(get_env("TT_PROTON_TEST", buf, sizeof buf) == ST_VARIABLE_NOT_FOUND);
         CHECK(get_env(NULL, buf, sizeof buf) == ST_INVALID_PARAMETER);
+        /* bug: a program switched Titania's test hooks on (TITANIA_TEST_HOOKS, TITANIA_TEST_* knobs that
+         * later code reads with getenv, inherited by child processes): Titania's own knobs are refused */
+        NTSTATUS hooks_before = get_env("TITANIA_TEST_HOOKS", buf, sizeof buf);
+        CHECK(set_env("TITANIA_TEST_HOOKS", "1") == ST_ACCESS_DENIED);
+        CHECK(get_env("TITANIA_TEST_HOOKS", buf, sizeof buf) == hooks_before);   /* unset in this test: stays unset */
+        CHECK(set_env("TITANIA_TEST_DNS_SERVER", "10.0.0.1:53") == ST_ACCESS_DENIED);
+        CHECK(get_env("TITANIA_TEST_DNS_SERVER", buf, sizeof buf) == ST_VARIABLE_NOT_FOUND);
+        CHECK(set_env("titania_test_hooks", "1") == ST_ACCESS_DENIED);
+        CHECK(get_env("TITANIA_STRICT", buf, sizeof buf) == ST_SUCCESS && !strcmp(buf, "1"));
+        CHECK(set_env("TITANIA_STRICT", NULL) == ST_ACCESS_DENIED);   /* nor switch a knob off */
+        CHECK(get_env("TITANIA_STRICT", buf, sizeof buf) == ST_SUCCESS && !strcmp(buf, "1"));
+        CHECK(set_env("DXVK_HUD", "0") == ST_SUCCESS && set_env("DXVK_HUD", NULL) == ST_SUCCESS);   /* Proton's own still work */
     }
 
     /* ---- wine_nt_to_unix_file_name ---- */

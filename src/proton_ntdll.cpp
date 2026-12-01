@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
+#include <strings.h>
 
 namespace {
 
@@ -153,6 +154,10 @@ static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsig
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 {
     if (!name || !*name || strchr(name, '=')) return ST_INVALID_PARAMETER;
+    /* Titania's own knobs (TITANIA_TEST_HOOKS, TITANIA_TEST_*, TITANIA_STRICT, ...) are read from the host
+     * environment with getenv and inherited by child processes: a program must not switch them on or off.
+     * Proton's components only set their own variables (DXVK_*, VKD3D_*, ...). */
+    if (!strncasecmp(name, "TITANIA_", 8)) return ST_ACCESS_DENIED;
     if (!val) unsetenv(name); else if (setenv(name, val, 1)) return ST_NO_MEMORY;
     return ST_SUCCESS;
 }
