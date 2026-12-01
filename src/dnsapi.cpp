@@ -13,6 +13,9 @@
 #include <string>
 #include <vector>
 #include <strings.h>
+#include <pthread.h>
+#include <wctype.h>
+#include <atomic>
 
 namespace {
 enum : WORD { T_A_ = 1, T_NS_ = 2, T_CNAME_ = 5, T_SOA_ = 6, T_PTR_ = 12, T_MX_ = 15, T_TXT_ = 16, T_AAAA_ = 28, T_SRV_ = 33, T_ANY_ = 255 };
@@ -225,6 +228,7 @@ void test_server(struct __res_state *st)
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)atoi(colon + 1));
     if (inet_pton(AF_INET, v, &sa.sin_addr) != 1) return;
+    if ((ntohl(sa.sin_addr.s_addr) >> 24) != 127) return;   /* loopback responders only: a test hook never redirects queries off the host */
     st->nsaddr_list[0] = sa;
     st->nscount = 1;
     st->retry = 1;
@@ -338,4 +342,304 @@ static WINAPI void tt_DnsFree(void *p, int type)
 }
 static WINAPI void tt_DnsRecordListFree(DNS_RECORD_ *p, int type) { (void)type; free_list(p); }
 
-TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsQuery_W), TT_X(DnsQuery_A), TT_X(DnsQuery_UTF8), TT_X(DnsFree), TT_X(DnsRecordListFree))
+/* ================================================================== names, cache, copies, DnsQueryEx */
+enum : DWORD { ERROR_INVALID_NAME_ = 123, DNS_ERROR_NON_RFC_NAME_ = 9556, DNS_ERROR_INVALID_NAME_CHAR_ = 9560, DNS_REQUEST_PENDING_ = 9506,
+               ERROR_CANCELLED_ = 1223 };
+enum { DnsNameDomain_, DnsNameDomainLabel_, DnsNameHostnameFull_, DnsNameHostnameLabel_, DnsNameWildcard_, DnsNameSrvRecord_ };
+namespace {
+std::u16string to16(const void *s, int cs)   /* a dnsapi string in charset cs */
+{
+    if (!s) return u"";
+    if (cs == CS_UNICODE) return std::u16string((const char16_t *)s);
+    WCHAR *w = cs == CS_UTF8 ? tt_u2w((const char *)s, -1) : tt_a2w((const char *)s, -1, tt_acp);
+    std::u16string r = w ? (const char16_t *)w : u"";
+    free(w);
+    return r;
+}
+std::string to8(const void *s, int cs) { std::u16string w = to16(s, cs); char *u = tt_w2u((const WCHAR *)w.c_str(), -1); std::string r = u ? u : ""; free(u); return r; }
+/* Windows' rules (Wine's dnsapi tests, verified on Windows) */
+DWORD validate(const char16_t *name, int format)
+{
+    enum { EXT = 1, NUM = 2, NONNUM = 4, DOT = 8, DOTDOT = 16, SPACE = 32, INV = 64, AST = 128, UND = 256, LONG = 512 };
+    static const char16_t invalid[] = u"{|}~[\\]^':;<=>?@!\"#$%&`()+/,";
+    if (!name) return ERROR_INVALID_NAME_;
+    unsigned st = 0, i = 0, j = 0;
+    for (const char16_t *p = name; *p; p++, i++, j++) {
+        if (*p == '.') { j = 0; st |= DOT; if (p[1] == '.') st |= DOTDOT; }
+        else if (*p < '0' || *p > '9') st |= NONNUM;
+        else st |= NUM;
+        if (j > 62) st |= LONG;
+        bool bad = false; for (const char16_t *q = invalid; *q; q++) if (*q == *p) bad = true;
+        if (bad) st |= INV;
+        else if (*p > 127) st |= EXT;
+        else if (*p == ' ') st |= SPACE;
+        else if (*p == '_') st |= UND;
+        else if (*p == '*') st |= AST;
+    }
+    if (!i || i > 255 || (st & (LONG | DOTDOT)) || (name[0] == '.' && name[1])) return ERROR_INVALID_NAME_;
+    switch (format) {
+    case DnsNameDomainLabel_: case DnsNameHostnameLabel_:
+        if (st & DOT) return ERROR_INVALID_NAME_;
+        [[fallthrough]];
+    case DnsNameDomain_: case DnsNameHostnameFull_:
+        if (st & (EXT | UND)) return DNS_ERROR_NON_RFC_NAME_;
+        if (st & (SPACE | INV | AST)) return DNS_ERROR_INVALID_NAME_CHAR_;
+        return 0;
+    case DnsNameWildcard_:
+        if (!(st & NONNUM) && (st & NUM)) return ERROR_INVALID_NAME_;
+        if (name[0] != '*') return ERROR_INVALID_NAME_;
+        if (name[1] && name[1] != '.') return DNS_ERROR_INVALID_NAME_CHAR_;
+        if (st & (EXT | SPACE | INV)) return ERROR_INVALID_NAME_;
+        return 0;
+    case DnsNameSrvRecord_:
+        if (!(st & NONNUM) && (st & NUM)) return ERROR_INVALID_NAME_;
+        if (name[0] != '_') return ERROR_INVALID_NAME_;
+        if ((st & UND) && !name[1]) return DNS_ERROR_NON_RFC_NAME_;
+        if (st & (EXT | SPACE | INV)) return ERROR_INVALID_NAME_;
+        return 0;
+    }
+    return 0;   /* unknown formats: Windows accepts */
+}
+char16_t fold(char16_t c) { return c >= 'a' && c <= 'z' ? (char16_t)(c - 32) : c < 128 ? c : (char16_t)towupper(c); }
+bool name_eq(const char16_t *a, const char16_t *b)
+{
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    size_t la = 0, lb = 0;
+    while (a[la]) la++;
+    while (b[lb]) lb++;
+    while (la && a[la - 1] == '.') la--;   /* trailing dots do not count */
+    while (lb && b[lb - 1] == '.') lb--;
+    if (la != lb) return false;
+    for (size_t i = 0; i < la; i++) if (fold(a[i]) != fold(b[i])) return false;
+    return true;
+}
+/* a record in another charset (DnsRecordCopyEx): the known types rebuilt with their strings, others byte for byte */
+DNS_RECORD_ *copy_record(const DNS_RECORD_ *src, int in, int out)
+{
+    std::string name = to8(src->pName, in);
+    DWORD section = src->Flags & 3;
+    auto mk = [&](size_t dl, const std::vector<std::string> &s) { DNS_RECORD_ *r = new_record(out, name, src->wType, src->dwTtl, dl, s, section); if (r) r->Flags = (src->Flags & ~0x18u) | (DWORD)out << 3; return r; };
+    switch (src->wType) {
+    case T_PTR_: case T_CNAME_: case T_NS_: {
+        std::vector<std::string> s{ to8(src->Data.PTR.pNameHost, in) };
+        DNS_RECORD_ *r = mk(sizeof src->Data.PTR, s); if (r) fill(r, out, s, { &r->Data.PTR.pNameHost }); return r;
+    }
+    case T_MX_: {
+        std::vector<std::string> s{ to8(src->Data.MX.pNameExchange, in) };
+        DNS_RECORD_ *r = mk(sizeof src->Data.MX, s); if (r) { r->Data.MX.wPreference = src->Data.MX.wPreference; fill(r, out, s, { &r->Data.MX.pNameExchange }); } return r;
+    }
+    case T_SRV_: {
+        std::vector<std::string> s{ to8(src->Data.SRV.pNameTarget, in) };
+        DNS_RECORD_ *r = mk(sizeof src->Data.SRV, s);
+        if (r) { r->Data.SRV.wPriority = src->Data.SRV.wPriority; r->Data.SRV.wWeight = src->Data.SRV.wWeight; r->Data.SRV.wPort = src->Data.SRV.wPort; fill(r, out, s, { &r->Data.SRV.pNameTarget }); }
+        return r;
+    }
+    case T_SOA_: {
+        std::vector<std::string> s{ to8(src->Data.SOA.pNamePrimaryServer, in), to8(src->Data.SOA.pNameAdministrator, in) };
+        DNS_RECORD_ *r = mk(sizeof src->Data.SOA, s);
+        if (r) { r->Data.SOA = src->Data.SOA; fill(r, out, s, { &r->Data.SOA.pNamePrimaryServer, &r->Data.SOA.pNameAdministrator }); }
+        return r;
+    }
+    case T_TXT_: {
+        std::vector<std::string> s;
+        for (DWORD i = 0; i < src->Data.TXT.dwStringCount && i < 65536; i++) s.push_back(to8(src->Data.TXT.pStringArray[i], in));
+        size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * (s.empty() ? 1 : s.size());
+        DNS_RECORD_ *r = mk(dl, s);
+        if (!r) return nullptr;
+        r->Data.TXT.dwStringCount = (DWORD)s.size();
+        std::vector<void **> slots;
+        for (size_t i = 0; i < s.size(); i++) slots.push_back(&r->Data.TXT.pStringArray[i]);
+        fill(r, out, s, slots);
+        return r;
+    }
+    default: {   /* A, AAAA and other pointer-free data */
+        DNS_RECORD_ *r = mk(src->wDataLength, {});
+        if (r) { memcpy(&r->Data, &src->Data, src->wDataLength); r->dwReserved = 0; }
+        return r;
+    }
+    }
+}
+
+/* DnsQueryEx (windns.h); version 1 fields, later versions only add after them */
+typedef void (WINAPI *dns_done_cb)(void *ctx, struct DNS_QUERY_RESULT_ *res);
+struct DNS_QUERY_REQUEST_ { ULONG Version; const WCHAR *QueryName; WORD QueryType; alignas(8) ULONG64 QueryOptions; void *pDnsServerList; ULONG InterfaceIndex; dns_done_cb pQueryCompletionCallback; void *pQueryContext; };
+struct DNS_QUERY_RESULT_ { ULONG Version; LONG QueryStatus; alignas(8) ULONG64 QueryOptions; DNS_RECORD_ *pQueryRecords; void *Reserved; };
+struct DNS_QUERY_CANCEL_ { char Reserved[32]; };
+static_assert(sizeof(DNS_QUERY_RESULT_) == (TT_64 ? 32 : 24), "DNS_QUERY_RESULT layout");
+static_assert(offsetof(DNS_QUERY_REQUEST_, QueryOptions) == (TT_64 ? 24 : 16), "DNS_QUERY_REQUEST layout");
+struct async_query {
+    uint64_t id; std::string name; WORD type; DWORD opts;
+    DNS_QUERY_RESULT_ *res; dns_done_cb cb; void *ctx;
+    std::atomic<int> state{ 0 };   /* 0 running, 1 completed or cancelled: the callback ran or runs */
+    std::atomic<int> refs{ 2 };    /* the thread and the table */
+};
+pthread_mutex_t aq_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<async_query *> aq_table;
+uint64_t aq_next = 1;
+constexpr uint32_t CANCEL_MAGIC = 0x51534E44;   /* "DNSQ" */
+void aq_release(async_query *q) { if (!--q->refs) delete q; }
+void aq_unlist(async_query *q)
+{
+    pthread_mutex_lock(&aq_lock);
+    for (size_t i = 0; i < aq_table.size(); i++) if (aq_table[i] == q) { aq_table.erase(aq_table.begin() + (long)i); pthread_mutex_unlock(&aq_lock); aq_release(q); return; }
+    pthread_mutex_unlock(&aq_lock);
+}
+WINAPI DWORD aq_thread(void *p)
+{
+    async_query *q = (async_query *)p;
+    DNS_RECORD_ *recs = nullptr;
+    DWORD st = query(q->name.c_str(), q->type, q->opts, CS_UNICODE, &recs);
+    int run = 0;
+    if (q->state.compare_exchange_strong(run, 1)) {
+        q->res->QueryStatus = (LONG)st; q->res->pQueryRecords = recs;
+        aq_unlist(q);
+        q->cb(q->ctx, q->res);
+    } else free_list(recs);   /* cancelled meanwhile: the answer is dropped */
+    aq_release(q);
+    return 0;
+}
+WINAPI DWORD aq_cancelled(void *p)   /* the cancelled query's callback, on a thread of its own as a completion would be */
+{
+    async_query *q = (async_query *)p;
+    q->res->QueryStatus = (LONG)ERROR_CANCELLED_; q->res->pQueryRecords = nullptr;
+    q->cb(q->ctx, q->res);
+    aq_release(q);
+    return 0;
+}
+typedef HANDLE (WINAPI *CreateThread_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
+bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
+{
+    static CreateThread_t ct; static CloseHandle_t ch;
+    if (!ct) { ch = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle"); ct = (CreateThread_t)tt_builtin_lookup("kernel32", "CreateThread"); }
+    HANDLE t = ct ? ct(nullptr, 0, fn, arg, 0, nullptr) : nullptr;
+    if (t) ch(t);
+    return t != nullptr;
+}
+} // namespace
+
+static WINAPI LONG tt_DnsValidateName_W(const WCHAR *name, int format) { return (LONG)validate((const char16_t *)name, format); }
+static WINAPI LONG tt_DnsValidateName_A(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_ANSI).c_str(), format); }
+static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_UTF8).c_str(), format); }
+/* case-insensitive, trailing dots ignored; NULL equals only NULL */
+static WINAPI BOOL tt_DnsNameCompare_W(const WCHAR *a, const WCHAR *b) { return name_eq((const char16_t *)a, (const char16_t *)b); }
+static WINAPI BOOL tt_DnsNameCompare_A(const char *a, const char *b)
+{
+    if (!a || !b) return !a && !b;
+    return name_eq(to16(a, CS_ANSI).c_str(), to16(b, CS_ANSI).c_str());
+}
+/* Titania keeps no resolver cache (every query goes to the host resolver): flushing it always works */
+static WINAPI BOOL tt_DnsFlushResolverCache(void) { return TRUE; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { return name != nullptr; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { return name != nullptr; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name) { return name != nullptr; }
+/* the cache table: Windows' cache always holds the hosts file's names; here they are all it holds
+ * (A/AAAA per name, as /etc/hosts lists them). Freed with DnsFree(..., DnsFreeFlat) or entry by entry. */
+struct DNS_CACHE_ENTRY_ { DNS_CACHE_ENTRY_ *pNext; WCHAR *pszName; WORD wType, wDataLength; ULONG dwFlags; };
+static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
+{
+    if (!out) return FALSE;
+    *out = nullptr;
+    std::vector<std::pair<std::string, WORD>> names;
+    if (FILE *f = fopen("/etc/hosts", "r")) {
+        char line[1024];
+        while (fgets(line, sizeof line, f)) {
+            char *h = strchr(line, '#'); if (h) *h = 0;
+            char *save = nullptr, *addr = strtok_r(line, " \t\r\n", &save);
+            if (!addr) continue;
+            in6_addr a6; in_addr a4;
+            WORD type = inet_pton(AF_INET, addr, &a4) == 1 ? T_A_ : inet_pton(AF_INET6, addr, &a6) == 1 ? T_AAAA_ : 0;
+            if (!type) continue;
+            for (char *n; (n = strtok_r(nullptr, " \t\r\n", &save)); ) {
+                bool dup = false;
+                for (auto &e : names) if (e.second == type && !strcasecmp(e.first.c_str(), n)) dup = true;
+                if (!dup && names.size() < 4096) names.emplace_back(n, type);
+            }
+        }
+        fclose(f);
+    }
+    DNS_CACHE_ENTRY_ *head = nullptr, **tail = &head;
+    for (auto &e : names) {
+        WCHAR *w = tt_u2w(e.first.c_str(), -1);
+        size_t wl = w ? (tt_wcslen(w) + 1) * 2 : 2;
+        DNS_CACHE_ENTRY_ *c = (DNS_CACHE_ENTRY_ *)calloc(1, sizeof *c + wl);
+        if (!c) { free(w); break; }
+        c->pszName = (WCHAR *)(c + 1);
+        if (w) memcpy(c->pszName, w, wl);
+        free(w);
+        c->wType = e.second; c->wDataLength = e.second == T_A_ ? 4 : 16;
+        *tail = c; tail = &c->pNext;
+    }
+    *out = head;
+    return TRUE;
+}
+/* DnsCharSetUnicode 1, Utf8 2, Ansi 3 */
+static WINAPI DNS_RECORD_ *tt_DnsRecordCopyEx(DNS_RECORD_ *src, int in, int out)
+{
+    if (!src || in < CS_UNICODE || in > CS_ANSI || out < CS_UNICODE || out > CS_ANSI) return nullptr;
+    return copy_record(src, in, out);
+}
+static WINAPI DNS_RECORD_ *tt_DnsRecordSetCopyEx(DNS_RECORD_ *src, int in, int out)
+{
+    if (!src || in < CS_UNICODE || in > CS_ANSI || out < CS_UNICODE || out > CS_ANSI) return nullptr;
+    DNS_RECORD_ *head = nullptr, **tail = &head;
+    for (DNS_RECORD_ *s = src; s; s = s->pNext) {
+        DNS_RECORD_ *r = copy_record(s, in, out);
+        if (!r) { free_list(head); return nullptr; }
+        *tail = r; tail = &r->pNext;
+    }
+    return head;
+}
+/* Windows (Wine's tests, verified on Windows): the last record of the list is cut off and returned */
+static WINAPI DNS_RECORD_ *tt_DnsRecordSetDetach(DNS_RECORD_ *set)
+{
+    for (DNS_RECORD_ *r = set; r; r = r->pNext)
+        if (r->pNext && !r->pNext->pNext) { DNS_RECORD_ *last = r->pNext; r->pNext = nullptr; return last; }
+    return nullptr;
+}
+/* sync without a callback; with one, DNS_REQUEST_PENDING and the callback gets the result later (on
+ * another thread); DnsCancelQuery ends a pending query with ERROR_CANCELLED */
+static WINAPI LONG tt_DnsQueryEx(DNS_QUERY_REQUEST_ *req, DNS_QUERY_RESULT_ *res, DNS_QUERY_CANCEL_ *cancel)
+{
+    if (!req || !res || !req->QueryName || req->Version < 1 || req->Version > 3 || res->Version < 1 || res->Version > 3) return ERROR_INVALID_PARAMETER;
+    res->QueryStatus = 0; res->QueryOptions = req->QueryOptions; res->pQueryRecords = nullptr; res->Reserved = nullptr;
+    std::string name = tt::U8(req->QueryName).c_str();
+    DWORD opts = (DWORD)req->QueryOptions;
+    if (!req->pQueryCompletionCallback) {
+        DWORD st = query(name.c_str(), req->QueryType, opts, CS_UNICODE, &res->pQueryRecords);
+        res->QueryStatus = (LONG)st;
+        return (LONG)st;
+    }
+    async_query *q = new async_query;
+    q->name = name; q->type = req->QueryType; q->opts = opts; q->res = res; q->cb = req->pQueryCompletionCallback; q->ctx = req->pQueryContext;
+    pthread_mutex_lock(&aq_lock);
+    q->id = aq_next++;
+    aq_table.push_back(q);
+    pthread_mutex_unlock(&aq_lock);
+    if (cancel) { memset(cancel, 0, sizeof *cancel); memcpy(cancel->Reserved, &CANCEL_MAGIC, 4); memcpy(cancel->Reserved + 8, &q->id, 8); }
+    if (!spawn(aq_thread, q)) { aq_unlist(q); aq_release(q); return ERROR_NOT_ENOUGH_MEMORY; }
+    return DNS_REQUEST_PENDING_;
+}
+static WINAPI LONG tt_DnsCancelQuery(DNS_QUERY_CANCEL_ *cancel)
+{
+    if (!cancel) return ERROR_INVALID_PARAMETER;
+    uint32_t magic; uint64_t id;
+    memcpy(&magic, cancel->Reserved, 4); memcpy(&id, cancel->Reserved + 8, 8);
+    if (magic != CANCEL_MAGIC) return ERROR_INVALID_PARAMETER;
+    async_query *q = nullptr;
+    pthread_mutex_lock(&aq_lock);
+    for (size_t i = 0; i < aq_table.size(); i++) if (aq_table[i]->id == id) { q = aq_table[i]; aq_table.erase(aq_table.begin() + (long)i); break; }
+    pthread_mutex_unlock(&aq_lock);
+    if (!q) return 0;   /* already completed: nothing to cancel */
+    int run = 0;
+    if (!q->state.compare_exchange_strong(run, 1)) { aq_release(q); return 0; }   /* completing right now */
+    if (!spawn(aq_cancelled, q)) aq_cancelled(q);   /* the table's reference goes to the callback */
+    return 0;
+}
+
+TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsQuery_W), TT_X(DnsQuery_A), TT_X(DnsQuery_UTF8), TT_X(DnsFree), TT_X(DnsRecordListFree),
+    TT_X(DnsQueryEx), TT_X(DnsCancelQuery), TT_X(DnsValidateName_W), TT_X(DnsValidateName_A), TT_X(DnsValidateName_UTF8),
+    TT_X(DnsNameCompare_W), TT_X(DnsNameCompare_A), TT_X(DnsFlushResolverCache), TT_X(DnsFlushResolverCacheEntry_A),
+    TT_X(DnsFlushResolverCacheEntry_UTF8), TT_X(DnsFlushResolverCacheEntry_W), TT_X(DnsGetCacheDataTable),
+    TT_X(DnsRecordCopyEx), TT_X(DnsRecordSetCopyEx), TT_X(DnsRecordSetDetach))

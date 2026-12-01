@@ -340,6 +340,7 @@ static DWORD WINAPI dns_responder(void *arg)
         a[2] = 0x81; a[3] = 0x80;                                /* QR, RD, RA */
         a[6] = a[7] = 0; a[8] = a[9] = a[10] = a[11] = 0;        /* answer, authority, additional counts */
         int o = p;
+        if (!_stricmp(name, "titania-silent.example")) continue;   /* never answered: a query that stays pending */
         if (_stricmp(name, "titania-test.example")) a[3] |= 3;   /* NXDOMAIN */
         else if (qtype == DNS_TYPE_A) {
             static const unsigned char cname[] = { 0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, 15, 5, 'a', 'l', 'i', 'a', 's', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
@@ -357,6 +358,7 @@ static DWORD WINAPI dns_responder(void *arg)
 }
 static int dns_responder_start(void)
 {
+    if (dns_sock != INVALID_SOCKET) return 1;
     dns_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     struct sockaddr_in sa = { 0 };
     sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -434,6 +436,138 @@ static void test_dns_query(void)
         CHECK(dns_queries >= 3);
     }
     dfree(NULL, DnsFreeRecordList);                              /* no-op */
+}
+
+/* ---- dnsapi beyond DnsQuery (round 2): names, cache, copies, DnsQueryEx sync/async/cancel ---- */
+typedef struct { ULONG Version; PCWSTR QueryName; WORD QueryType; ULONG64 QueryOptions; void *pDnsServerList; ULONG InterfaceIndex; void *pQueryCompletionCallback; PVOID pQueryContext; } QREQ;
+typedef struct { ULONG Version; DNS_STATUS QueryStatus; ULONG64 QueryOptions; PDNS_RECORD pQueryRecords; PVOID Reserved; } QRES;
+typedef struct { CHAR Reserved[32]; } QCANCEL;
+typedef struct CACHE_ENTRY_ { struct CACHE_ENTRY_ *pNext; PWSTR pszName; WORD wType, wDataLength; ULONG dwFlags; } CACHE_ENTRY, *PCACHE_ENTRY;   /* DNS_CACHE_ENTRY (not in mingw's windns.h) */
+static HANDLE qex_done; static volatile LONG qex_calls; static volatile DWORD qex_tid; static void *volatile qex_ctx; static QRES *volatile qex_res;
+static void WINAPI qex_cb(PVOID ctx, QRES *res) { InterlockedIncrement(&qex_calls); qex_ctx = ctx; qex_res = res; qex_tid = GetCurrentThreadId(); SetEvent(qex_done); }
+static void test_dnsapi_more(void)
+{
+    HMODULE d = LoadLibraryA("dnsapi.dll");
+    DNS_STATUS (WINAPI *vA)(PCSTR, DNS_NAME_FORMAT) = (void *)GetProcAddress(d, "DnsValidateName_A");
+    DNS_STATUS (WINAPI *vW)(PCWSTR, DNS_NAME_FORMAT) = (void *)GetProcAddress(d, "DnsValidateName_W");
+    DNS_STATUS (WINAPI *vU)(PCSTR, DNS_NAME_FORMAT) = (void *)GetProcAddress(d, "DnsValidateName_UTF8");
+    BOOL (WINAPI *cA)(PCSTR, PCSTR) = (void *)GetProcAddress(d, "DnsNameCompare_A");
+    BOOL (WINAPI *cW)(PCWSTR, PCWSTR) = (void *)GetProcAddress(d, "DnsNameCompare_W");
+    BOOL (WINAPI *flush)(void) = (void *)GetProcAddress(d, "DnsFlushResolverCache");
+    BOOL (WINAPI *flushA)(PCSTR) = (void *)GetProcAddress(d, "DnsFlushResolverCacheEntry_A");
+    BOOL (WINAPI *cache)(PCACHE_ENTRY *) = (void *)GetProcAddress(d, "DnsGetCacheDataTable");
+    PDNS_RECORD (WINAPI *copy)(PDNS_RECORD, DNS_CHARSET, DNS_CHARSET) = (void *)GetProcAddress(d, "DnsRecordCopyEx");
+    PDNS_RECORD (WINAPI *setcopy)(PDNS_RECORD, DNS_CHARSET, DNS_CHARSET) = (void *)GetProcAddress(d, "DnsRecordSetCopyEx");
+    PDNS_RECORD (WINAPI *detach)(PDNS_RECORD) = (void *)GetProcAddress(d, "DnsRecordSetDetach");
+    DNS_STATUS (WINAPI *qex)(QREQ *, QRES *, QCANCEL *) = (void *)GetProcAddress(d, "DnsQueryEx");
+    DNS_STATUS (WINAPI *qcancel)(QCANCEL *) = (void *)GetProcAddress(d, "DnsCancelQuery");
+    void (WINAPI *dfree)(PVOID, DNS_FREE_TYPE) = (void *)GetProcAddress(d, "DnsFree");
+    CHECK(vA && vW && vU && cA && cW && flush && flushA && cache && copy && setcopy && detach && qex && qcancel && dfree);   /* bug: none existed */
+    if (!(vA && vW && vU && cA && cW && flush && flushA && cache && copy && setcopy && detach && qex && qcancel && dfree)) return;
+
+    /* DnsValidateName: Windows' answers (Wine's dnsapi name.c tests) */
+    static const struct { const char *n; DNS_NAME_FORMAT f; DNS_STATUS st; } vt[] = {
+        { "", DnsNameDomain, ERROR_INVALID_NAME }, { ".", DnsNameDomain, 0 }, { "..", DnsNameDomain, ERROR_INVALID_NAME },
+        { ".a", DnsNameDomain, ERROR_INVALID_NAME }, { "a.", DnsNameDomain, 0 }, { "a.?", DnsNameDomain, DNS_ERROR_INVALID_NAME_CHAR },
+        { "a ", DnsNameDomain, DNS_ERROR_INVALID_NAME_CHAR }, { "a._b", DnsNameDomain, DNS_ERROR_NON_RFC_NAME }, { "123.456", DnsNameDomain, 0 },
+        { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", DnsNameDomain, ERROR_INVALID_NAME },   /* a 64-character label */
+        { "c.d", DnsNameDomainLabel, ERROR_INVALID_NAME }, { "456", DnsNameDomainLabel, 0 }, { "_c", DnsNameDomainLabel, DNS_ERROR_NON_RFC_NAME },
+        { "e.f", DnsNameHostnameFull, 0 }, { "g.h", DnsNameHostnameLabel, ERROR_INVALID_NAME }, { "*", DnsNameHostnameLabel, DNS_ERROR_INVALID_NAME_CHAR },
+        { "*", DnsNameWildcard, 0 }, { "*.j", DnsNameWildcard, 0 }, { "*j", DnsNameWildcard, DNS_ERROR_INVALID_NAME_CHAR }, { "i.*", DnsNameWildcard, ERROR_INVALID_NAME },
+        { "123", DnsNameWildcard, ERROR_INVALID_NAME }, { "_k.l", DnsNameSrvRecord, 0 }, { "_", DnsNameSrvRecord, DNS_ERROR_NON_RFC_NAME },
+        { "k._l", DnsNameSrvRecord, ERROR_INVALID_NAME }, { "a.b", (DNS_NAME_FORMAT)77, 0 },
+    };
+    for (int i = 0; i < (int)(sizeof vt / sizeof *vt); i++) {
+        DNS_STATUS st = vA(vt[i].n, vt[i].f);
+        if (st != vt[i].st) { printf("FAIL DnsValidateName_A(\"%s\", %d) = %lu, want %lu\n", vt[i].n, vt[i].f, st, vt[i].st); fails++; }
+    }
+    CHECK(vA(NULL, DnsNameDomain) == ERROR_INVALID_NAME && vW(NULL, DnsNameDomain) == ERROR_INVALID_NAME);
+    CHECK(vW(L"x\x00e9.example", DnsNameDomain) == DNS_ERROR_NON_RFC_NAME);   /* non-ASCII */
+    CHECK(vU("x\xc3\xa9.example", DnsNameHostnameFull) == DNS_ERROR_NON_RFC_NAME);
+    char long_name[300]; memset(long_name, 'a', sizeof long_name); for (int i = 50; i < 299; i += 51) long_name[i] = '.'; long_name[299] = 0;
+    CHECK(vA(long_name, DnsNameDomain) == ERROR_INVALID_NAME);   /* over 255 characters */
+    /* DnsNameCompare: case-insensitive, trailing dots ignored */
+    CHECK(cA(NULL, NULL) && !cA("", NULL) && !cA(NULL, ""));
+    CHECK(cA("", ".") && cA(".", "..") && cA("a.b", "A.B") && cA("a.b.", "a.b..") && cA("a.b", "a.b."));
+    CHECK(!cA("a.b", "b.a") && !cA("a", "b") && !cA("a.b", "a.a") && !cA("a.b", "a.bb"));
+    CHECK(cW(L"Example.COM.", L"example.com") && !cW(L"example.com", L"example.co"));
+
+    CHECK(flush() && flushA("localhost") && !flushA(NULL));
+    /* the cache table: the hosts file's names (localhost always there on Linux) */
+    PCACHE_ENTRY ce = (PCACHE_ENTRY)1;
+    CHECK(!cache(NULL));
+    CHECK(cache(&ce));
+    int found = 0;
+    for (PCACHE_ENTRY e = ce; e; e = e->pNext) if (!_wcsicmp(e->pszName, L"localhost") && (e->wType == DNS_TYPE_A || e->wType == DNS_TYPE_AAAA)) found = 1;
+    CHECK(ce != (PCACHE_ENTRY)1 && (found || !ce));
+    dfree(ce, DnsFreeFlat);
+
+    /* copies between charsets */
+    WCHAR wname[] = L"h\x00f6st.example", target[] = L"srv.example";
+    DNS_RECORDW src[3]; memset(src, 0, sizeof src);
+    src[0].pName = wname; src[0].wType = DNS_TYPE_A; src[0].wDataLength = 4; src[0].dwTtl = 30; src[0].Data.A.IpAddress = 0x0100007f; src[0].pNext = &src[1];
+    src[0].Flags.S.CharSet = DnsCharSetUnicode;
+    src[1].pName = wname; src[1].wType = DNS_TYPE_SRV; src[1].wDataLength = sizeof(DNS_SRV_DATAW); src[1].Data.SRV.pNameTarget = target; src[1].Data.SRV.wPort = 443; src[1].pNext = &src[2];
+    src[2].pName = wname; src[2].wType = DNS_TYPE_AAAA; src[2].wDataLength = 16; src[2].Data.AAAA.Ip6Address.IP6Byte[15] = 1;
+    PDNS_RECORD c8 = copy((PDNS_RECORD)&src[1], DnsCharSetUnicode, DnsCharSetUtf8);
+    CHECK(c8 && !c8->pNext && c8->wType == DNS_TYPE_SRV && c8->Data.SRV.wPort == 443 && !strcmp((char *)c8->pName, "h\xc3\xb6st.example") &&
+          !strcmp((char *)c8->Data.SRV.pNameTarget, "srv.example") && c8->Flags.S.CharSet == DnsCharSetUtf8);
+    PDNS_RECORD cw = c8 ? copy(c8, DnsCharSetUtf8, DnsCharSetUnicode) : NULL;
+    CHECK(cw && !wcscmp((WCHAR *)cw->pName, wname) && !wcscmp((WCHAR *)cw->Data.SRV.pNameTarget, target));
+    dfree(c8, DnsFreeRecordList); dfree(cw, DnsFreeRecordList);
+    PDNS_RECORD set = setcopy((PDNS_RECORD)src, DnsCharSetUnicode, DnsCharSetUnicode);
+    CHECK(set && set->Data.A.IpAddress == 0x0100007f && set->dwTtl == 30 && set->pNext && set->pNext->pNext && set->pNext->pNext->Data.AAAA.Ip6Address.IP6Byte[15] == 1 && !set->pNext->pNext->pNext);
+    CHECK(set && (void *)set->pName != (void *)src[0].pName);   /* a deep copy */
+    PDNS_RECORD last = set ? detach(set) : NULL;   /* Windows: the last record comes off */
+    CHECK(last && last->wType == DNS_TYPE_AAAA && set->pNext && !set->pNext->pNext);
+    dfree(set, DnsFreeRecordList); dfree(last, DnsFreeRecordList);
+    CHECK(!copy(NULL, DnsCharSetUnicode, DnsCharSetUtf8) && !copy((PDNS_RECORD)src, (DNS_CHARSET)9, DnsCharSetUtf8) && !detach(NULL));
+
+    /* DnsQueryEx: argument checks, sync, async, cancel */
+    QREQ rq = { 1, L"localhost", DNS_TYPE_A, 0 };
+    QRES rs = { 1 };
+    CHECK(qex(NULL, &rs, NULL) == ERROR_INVALID_PARAMETER && qex(&rq, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    rq.Version = 0; CHECK(qex(&rq, &rs, NULL) == ERROR_INVALID_PARAMETER); rq.Version = 1;
+    rs.Version = 0; CHECK(qex(&rq, &rs, NULL) == ERROR_INVALID_PARAMETER); rs.Version = 1;
+    rq.QueryName = NULL; CHECK(qex(&rq, &rs, NULL) == ERROR_INVALID_PARAMETER); rq.QueryName = L"localhost";
+    CHECK(qex(&rq, &rs, NULL) == 0 && rs.QueryStatus == 0 && rs.pQueryRecords && rs.pQueryRecords->Data.A.IpAddress == htonl(INADDR_LOOPBACK) &&
+          rs.pQueryRecords->Flags.S.CharSet == DnsCharSetUnicode);
+    dfree(rs.pQueryRecords, DnsFreeRecordList);
+    rq.QueryType = DNS_TYPE_MX;
+    CHECK(qex(&rq, &rs, NULL) == DNS_INFO_NO_RECORDS && rs.QueryStatus == DNS_INFO_NO_RECORDS && !rs.pQueryRecords);
+    qex_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    rq.QueryType = DNS_TYPE_AAAA; rq.pQueryCompletionCallback = qex_cb; rq.pQueryContext = (void *)0x77;
+    QCANCEL qc;
+    qex_calls = 0;
+    CHECK(qex(&rq, &rs, &qc) == DNS_REQUEST_PENDING);
+    CHECK(WaitForSingleObject(qex_done, 5000) == WAIT_OBJECT_0 && qex_calls == 1 && qex_ctx == (void *)0x77 && qex_res == (QRES *)&rs && qex_tid != GetCurrentThreadId());
+    CHECK(rs.QueryStatus == 0 && rs.pQueryRecords && rs.pQueryRecords->wType == DNS_TYPE_AAAA);
+    dfree(rs.pQueryRecords, DnsFreeRecordList);
+    CHECK(qcancel(&qc) == 0 && qex_calls == 1);   /* completed: nothing to cancel, no second callback */
+    QCANCEL junk; memset(&junk, 0x11, sizeof junk);
+    CHECK(qcancel(&junk) == ERROR_INVALID_PARAMETER && qcancel(NULL) == ERROR_INVALID_PARAMETER);
+    char hooks[8];
+    if (GetEnvironmentVariableA("TITANIA_TEST_HOOKS", hooks, sizeof hooks) && hooks[0] == '1' && dns_responder_start()) {
+        /* a query the responder never answers stays pending; DnsCancelQuery ends it at once with ERROR_CANCELLED */
+        rq.QueryName = L"titania-silent.example"; rq.QueryType = DNS_TYPE_A;
+        qex_calls = 0;
+        CHECK(qex(&rq, &rs, &qc) == DNS_REQUEST_PENDING);
+        Sleep(100);
+        CHECK(qex_calls == 0);
+        DWORD t0 = GetTickCount();
+        CHECK(qcancel(&qc) == 0);
+        CHECK(WaitForSingleObject(qex_done, 1000) == WAIT_OBJECT_0 && qex_calls == 1 && rs.QueryStatus == ERROR_CANCELLED && !rs.pQueryRecords);
+        CHECK(GetTickCount() - t0 < 1000);
+        CHECK(qcancel(&qc) == 0);   /* twice */
+        /* a wire answer through the async path */
+        rq.QueryName = L"titania-test.example";
+        CHECK(qex(&rq, &rs, NULL) == DNS_REQUEST_PENDING);
+        CHECK(WaitForSingleObject(qex_done, 5000) == WAIT_OBJECT_0 && rs.QueryStatus == 0 && rs.pQueryRecords && rs.pQueryRecords->wType == DNS_TYPE_CNAME);
+        dfree(rs.pQueryRecords, DnsFreeRecordList);
+        Sleep(4000);   /* the cancelled query's own answer (its timeout) must not call back again */
+        CHECK(qex_calls == 2);
+    }
+    CloseHandle(qex_done);
 }
 
 int main(void)
@@ -643,8 +777,9 @@ int main(void)
     statistics();
     conversions();
     icmp();
-    WSACleanup();
     test_dns_query();
+    test_dnsapi_more();
+    WSACleanup();   /* after the DNS tests: their loopback responder is a Winsock socket (it ran after WSACleanup, which Windows refuses) */
     if (!fails) printf("IPHLPAPI OK\n");
     return fails;
 }
