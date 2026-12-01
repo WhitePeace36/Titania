@@ -1032,7 +1032,7 @@ void seed_defaults()
     }
     walk(m, u"Software\\Classes", true);
     /* HKCR\.ext PerceivedType as a fresh Windows has it (AssocGetPerceivedType's "softcoded" types; the
-     * hard-coded ones live in shlwapi). Only the type, no handlers: nothing gets an association. Once,
+     * hard-coded ones live in shlwapi). Only the type (the default handlers follow below). Once,
      * keyed on .txt, so types the user removed stay removed. */
     Key *txt = walk(m, u"Software\\Classes\\.txt", true);
     if (!has(txt, u"PerceivedType")) {
@@ -1055,6 +1055,42 @@ void seed_defaults()
                 if (!has(k, u"PerceivedType")) set_sz(k, u"PerceivedType", p.type);
                 e = *end ? end + 1 : end;
             }
+    }
+    /* default handlers as a fresh Windows has them for text, web pages, Internet shortcuts, web and mail
+     * URLs and common documents, with the builtin hostopen.exe (the Linux desktop's handler, xdg-open)
+     * where Windows has Notepad, Edge or Photos. Once (keyed on HKLM\Software\Titania), and only where
+     * nothing is registered: a program's own association stays, and handlers removed later stay removed. */
+    Key *tk = walk(m, u"Software\\Titania", true);
+    if (!has(tk, u"DefaultHandlers")) {
+        set_dword(tk, u"DefaultHandlers", 1);
+        const char *open = "\"C:\\windows\\system32\\hostopen.exe\" \"%1\"";
+        static const struct { const char *cls, *name; bool url; } classes[] = {
+            { "txtfile", "Text Document", false }, { "htmlfile", "HTML Document", false },
+            { "InternetShortcut", "Internet Shortcut", false }, { "pdffile", "PDF Document", false },
+            { "pngfile", "PNG File", false }, { "jpegfile", "JPEG Image", false }, { "giffile", "GIF Image", false },
+            { "Paint.Picture", "Bitmap Image", false },
+            { "http", "URL:HyperText Transfer Protocol", true }, { "https", "URL:HyperText Transfer Protocol with Privacy", true },
+            { "mailto", "URL:MailTo Protocol", true }, { "ftp", "URL:File Transfer Protocol", true },
+        };
+        for (auto &c : classes) {
+            Key *k = walk(m, utf16(("Software\\Classes\\" + std::string(c.cls)).c_str()).c_str(), true);
+            if (walk(k, u"shell", false)) continue;   /* a handler is registered */
+            if (!has(k, u"")) set_sz(k, u"", c.name);
+            if (c.url && !has(k, u"URL Protocol")) set_sz(k, u"URL Protocol", "");
+            if (!strcmp(c.cls, "InternetShortcut") && !has(k, u"IsShortcut")) set_sz(k, u"IsShortcut", "");
+            set_sz(walk(k, u"shell\\open\\command", true), u"", open);
+        }
+        static const struct { const char *ext, *cls, *type; } exts[] = {
+            { ".txt", "txtfile", "text/plain" }, { ".htm", "htmlfile", "text/html" }, { ".html", "htmlfile", "text/html" },
+            { ".url", "InternetShortcut", nullptr }, { ".pdf", "pdffile", "application/pdf" },
+            { ".png", "pngfile", "image/png" }, { ".jpg", "jpegfile", "image/jpeg" }, { ".jpeg", "jpegfile", "image/jpeg" },
+            { ".gif", "giffile", "image/gif" }, { ".bmp", "Paint.Picture", "image/bmp" },
+        };
+        for (auto &x : exts) {
+            Key *k = walk(m, utf16(("Software\\Classes\\" + std::string(x.ext)).c_str()).c_str(), true);
+            if (!has(k, u"")) set_sz(k, u"", x.cls);
+            if (x.type && !has(k, u"Content Type")) set_sz(k, u"Content Type", x.type);
+        }
     }
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
     walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */

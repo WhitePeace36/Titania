@@ -11,9 +11,13 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <knownfolders.h>
+#include <shellapi.h>
+#include <shlwapi.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static int check_ok(int c, int line, const char *t) { if (!c) { printf("FAIL line %d: %s\n", line, t); fails++; } return c; }
+#define CHECK_OK(c) check_ok(!!(c), __LINE__, #c)
 
 #define USF L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
 #define SF L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders"
@@ -158,14 +162,352 @@ static int verify_cache(void)
     return 0;
 }
 
+/* ---- default handlers (HKCR) and ShellExecute through them */
+
+#define HOSTOPEN_CMD L"\"C:\\windows\\system32\\hostopen.exe\" \"%1\""
+#define NOASSOC_HR ((HRESULT)0x80070483)   /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
+
+/* what a fresh Windows has (with hostopen.exe as the program): extension -> class, class verbs, URL protocols
+ * (bug: no handler was registered, so programs that read HKCR found nothing and AssocQueryString failed) */
+static void test_default_handlers(void)
+{
+    static const struct { const WCHAR *ext, *cls; } exts[] = {
+        { L".txt", L"txtfile" }, { L".htm", L"htmlfile" }, { L".html", L"htmlfile" }, { L".url", L"InternetShortcut" },
+        { L".pdf", L"pdffile" }, { L".png", L"pngfile" }, { L".jpg", L"jpegfile" }, { L".jpeg", L"jpegfile" },
+        { L".gif", L"giffile" }, { L".bmp", L"Paint.Picture" },
+    };
+    WCHAR v[MAX_PATH], key[MAX_PATH];
+    DWORD type, n;
+    for (size_t i = 0; i < sizeof exts / sizeof *exts; i++) {
+        if (!get_value(HKEY_CLASSES_ROOT, exts[i].ext, NULL, &type, v, MAX_PATH) || type != REG_SZ || wcscmp(v, exts[i].cls)) {
+            printf("  HKCR\\%ls: '%ls'\n", exts[i].ext, v); fails++; continue;
+        }
+        swprintf(key, MAX_PATH, L"%ls\\shell\\open\\command", exts[i].cls);
+        if (!get_value(HKEY_CLASSES_ROOT, key, NULL, &type, v, MAX_PATH) || wcscmp(v, HOSTOPEN_CMD)) { printf("  HKCR\\%ls: '%ls'\n", key, v); fails++; }
+        n = MAX_PATH;
+        HRESULT hr = AssocQueryStringW(0, ASSOCSTR_COMMAND, exts[i].ext, NULL, v, &n);
+        if (hr != S_OK || wcscmp(v, HOSTOPEN_CMD) || n != wcslen(HOSTOPEN_CMD) + 1) { printf("  AssocQueryString %ls: %#lx '%ls'\n", exts[i].ext, hr, v); fails++; }
+    }
+    CHECK(get_value(HKEY_CLASSES_ROOT, L".txt", L"Content Type", &type, v, MAX_PATH) && !wcscmp(v, L"text/plain"));
+    CHECK(get_value(HKEY_CLASSES_ROOT, L".png", L"Content Type", &type, v, MAX_PATH) && !wcscmp(v, L"image/png"));
+    CHECK(get_value(HKEY_CLASSES_ROOT, L"txtfile", NULL, &type, v, MAX_PATH) && !wcscmp(v, L"Text Document"));
+    CHECK(get_value(HKEY_CLASSES_ROOT, L"InternetShortcut", L"IsShortcut", &type, v, MAX_PATH) && type == REG_SZ && !v[0]);
+    static const WCHAR *const protos[] = { L"http", L"https", L"mailto", L"ftp" };
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(get_value(HKEY_CLASSES_ROOT, protos[i], L"URL Protocol", &type, v, MAX_PATH) && type == REG_SZ && !v[0]);
+        swprintf(key, MAX_PATH, L"%ls\\shell\\open\\command", protos[i]);
+        CHECK(get_value(HKEY_CLASSES_ROOT, key, NULL, &type, v, MAX_PATH) && !wcscmp(v, HOSTOPEN_CMD));
+    }
+    CHECK(get_value(HKEY_CLASSES_ROOT, L"http", NULL, &type, v, MAX_PATH) && !wcscmp(v, L"URL:HyperText Transfer Protocol"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L"http", L"open", v, &n) == S_OK && !lstrcmpiW(v, L"C:\\windows\\system32\\hostopen.exe"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".txt", NULL, v, &n) == S_OK && !wcscmp(v, L"Text Document"));
+    /* the program the handlers run exists (a builtin stub, as msiexec.exe) */
+    CHECK(GetFileAttributesW(L"C:\\windows\\system32\\hostopen.exe") != INVALID_FILE_ATTRIBUTES);
+    /* failing: nothing registered for an unknown extension or verb */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".tt-none-registered", NULL, v, &n) == NOASSOC_HR);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".txt", L"tt-noverb", v, &n) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+}
+
+/* the handlers are seeded once: a handler removed later stays removed in new processes (and a
+ * program's own association is never overwritten) */
+static void test_handlers_once(const char *exe)
+{
+    WCHAR v[MAX_PATH];
+    DWORD type;
+    CHECK(RegDeleteTreeW(HKEY_CLASSES_ROOT, L"giffile\\shell") == ERROR_SUCCESS);
+    CHECK(RegSetValueW(HKEY_CLASSES_ROOT, L".gif", REG_SZ, L"TitaniaTest.gif", 0) == ERROR_SUCCESS);
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof cmd, "\"%s\" noop", exe);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
+        WaitForSingleObject(pi.hProcess, 30000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    CHECK(!get_value(HKEY_CLASSES_ROOT, L"giffile\\shell\\open\\command", NULL, &type, v, MAX_PATH));
+    CHECK(get_value(HKEY_CLASSES_ROOT, L".gif", NULL, &type, v, MAX_PATH) && !wcscmp(v, L"TitaniaTest.gif"));
+    /* put them back for the next run */
+    CHECK(RegSetValueW(HKEY_CLASSES_ROOT, L".gif", REG_SZ, L"giffile", 0) == ERROR_SUCCESS);
+    CHECK(RegSetValueW(HKEY_CLASSES_ROOT, L"giffile\\shell\\open\\command", REG_SZ, HOSTOPEN_CMD, 0) == ERROR_SUCCESS);
+}
+
+/* "record": the child half of the ShellExecute tests, saves its command line */
+static WCHAR record_path[MAX_PATH];
+static void init_record_path(void) { GetTempPathW(MAX_PATH, record_path); wcscat(record_path, L"tt_shx_cmdline.txt"); }
+static int record_main(void)
+{
+    init_record_path();
+    HANDLE f = CreateFileW(record_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 1;
+    const WCHAR *c = GetCommandLineW();
+    DWORD w;
+    WriteFile(f, c, (DWORD)(wcslen(c) * sizeof(WCHAR)), &w, NULL);
+    CloseHandle(f);
+    return 0;
+}
+static WCHAR selfw[MAX_PATH];
+static void set_verb(const WCHAR *cls, const WCHAR *verb, const WCHAR *args)
+{
+    WCHAR key[MAX_PATH], cmd[2 * MAX_PATH];
+    swprintf(key, MAX_PATH, L"%ls\\shell\\%ls\\command", cls, verb);
+    swprintf(cmd, 2 * MAX_PATH, L"\"%ls\" record %ls", selfw, args);
+    RegSetValueW(HKEY_CLASSES_ROOT, key, REG_SZ, cmd, 0);
+}
+/* ShellExecuteEx and the command line the handler got (from the verb word on); rc: hInstApp */
+static const WCHAR *run_verb(ULONG mask, const WCHAR *verb, const WCHAR *file, const WCHAR *params, const WCHAR *cls, INT_PTR *rc, DWORD *err)
+{
+    static WCHAR got[4096];
+    got[0] = 0;
+    DeleteFileW(record_path);
+    SHELLEXECUTEINFOW se = { sizeof se };
+    se.fMask = mask | SEE_MASK_NOCLOSEPROCESS; se.lpVerb = verb; se.lpFile = file; se.lpParameters = params; se.lpClass = cls; se.nShow = SW_SHOWNORMAL;
+    SetLastError(0xdeadbeef);
+    BOOL ok = ShellExecuteExW(&se);
+    *err = ok ? 0 : GetLastError();
+    *rc = (INT_PTR)se.hInstApp;
+    if (!ok) return NULL;
+    if (se.hProcess) { WaitForSingleObject(se.hProcess, 30000); CloseHandle(se.hProcess); }
+    HANDLE f = CreateFileW(record_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD r = 0;
+    ReadFile(f, got, sizeof got - 2, &r, NULL);
+    got[r / 2] = 0;
+    CloseHandle(f);
+    WCHAR *p = wcsstr(got, L" record ");
+    return p ? p + 8 : got;
+}
+
+/* ShellExecute runs the verb's command from HKCR with the directives replaced as Windows does (the
+ * argify cases of Wine's shell32 tests, which pass on Windows). Bug: ShellExecute ignored the registry
+ * (documents went to xdg-open, unknown verbs failed) */
+static void test_shellexecute_verbs(void)
+{
+    static const struct { const WCHAR *verb, *params, *want; } argify[] = {
+        { L"ParamsS", L"p2 p3 \"p4 ", L"ParamsS p2 p3 \"p4 " },
+        { L"Params232S", L"p2 p3 p4 ", L"Params232S p2 p3 \"p2\" \"p2 p3 p4 \"" },
+        { L"Params232S", L"\"p two\" p3 p4  ", L"Params232S p two p3 \"p two\" \"\"p two\" p3 p4  \"" },
+        { L"Params20", L"p", L"Params20 \"p0\"" },
+        { L"Params23456", L"'p2 p3` p4\\ $even", L"Params23456 \"'p2\" \"p3`\" \"p4\\\" \"$even\" \"\"" },
+        { L"Params23456", L"p=2 p-3 p4\tp4\rp4\np4", L"Params23456 \"p=2\" \"p-3\" \"p4\tp4\rp4\np4\" \"\" \"\"" },
+        { L"Params23456789", L"one\"quote \"p four\" one\"quote p7", L"Params23456789 \"one\" \"quote\" \"p four\" \"one\" \"quote\" \"p7\" \"\" \"\"" },
+        { L"Params23456789", L"two\"\"quotes \"p three\" two\"\"quotes p5", L"Params23456789 \"two\"quotes\" \"p three\" \"two\"quotes\" \"p5\" \"\" \"\" \"\" \"\"" },
+        { L"Params23456789", L"three\"\"\"quotes \"p four\" three\"\"\"quotes p6", L"Params23456789 \"three\"\" \"quotes\" \"p four\" \"three\"\" \"quotes\" \"p6\" \"\" \"\"" },
+        { L"Params23456", L"\"p two\"p3 \"p four\"p5 p6", L"Params23456 \"p two\" \"p3\" \"p four\" \"p5\" \"p6\"" },
+        { L"Params23456789", L"\"two \"\" quotes\" \"p three\" \"two \"\" quotes\" p5", L"Params23456789 \"two \" quotes\" \"p three\" \"two \" quotes\" \"p5\" \"\" \"\" \"\" \"\"" },
+        { L"Params23456789", L"\"\"twoquotes \"p four\" \"\"twoquotes p7", L"Params23456789 \"\" \"twoquotes\" \"p four\" \"\" \"twoquotes\" \"p7\" \"\" \"\"" },
+        { L"Params23456789", L"\"\"\"three quotes\" \"p three\" \"\"\"three quotes\" p5", L"Params23456789 \"\"three quotes\" \"p three\" \"\"three quotes\" \"p5\" \"\" \"\" \"\" \"\"" },
+        { L"Params23456", L"p2 \"p3\" \"p4 is lost", L"Params23456 \"p2\" \"p3\" \"\" \"\" \"\"" },
+        { L"Params23456", L"\\\"p\\three \"pfour\\\" pfive", L"Params23456 \"\\\" \"p\\three\" \"pfour\\\" \"pfive\" \"\"" },
+        { L"Params23456", L"%TMPDIR% %t %c", L"Params23456 \"%TMPDIR%\" \"%t\" \"%c\" \"\" \"\"" },
+        { L"Params2345Etc", L"p2  p3 \"p4\"  p5 p6 ", L"Params2345Etc ~2=\"p2  p3 \"p4\"  p5 p6 \" ~3=\"  p3 \"p4\"  p5 p6 \" ~4=\" \"p4\"  p5 p6 \" ~5=  p5 p6 " },
+        { L"Params9Etc", L"p2 p3 p4 p5 p6 p7 p8   ", L"Params9Etc ~9=\"   \"" },
+        { L"Params9Etc", L"p2 p3 p4 p5 p6 p7   ", L"Params9Etc ~9=\"\"" },
+        { L"Params9Etc", L"p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 and beyond!", L"Params9Etc ~9=\" p9 p10 p11 and beyond!\"" },
+        { L"ParamsBad", L"p2 p3 p4 p5", L"ParamsBad \"% - %~ %~0 %~1 %~a %~* a b c TMPDIR\"" },
+    };
+    GetModuleFileNameW(NULL, selfw, MAX_PATH);
+    init_record_path();
+    RegSetValueW(HKEY_CLASSES_ROOT, L".ttshx", REG_SZ, L"TitaniaShx.File", 0);
+    set_verb(L"TitaniaShx.File", L"ParamsS", L"ParamsS %*");
+    set_verb(L"TitaniaShx.File", L"Params232S", L"Params232S %2 %3 \"%2\" \"%*\"");
+    set_verb(L"TitaniaShx.File", L"Params23456", L"Params23456 \"%2\" \"%3\" \"%4\" \"%5\" \"%6\"");
+    set_verb(L"TitaniaShx.File", L"Params23456789", L"Params23456789 \"%2\" \"%3\" \"%4\" \"%5\" \"%6\" \"%7\" \"%8\" \"%9\"");
+    set_verb(L"TitaniaShx.File", L"Params2345Etc", L"Params2345Etc ~2=\"%~2\" ~3=\"%~3\" ~4=\"%~4\" ~5=%~5");
+    set_verb(L"TitaniaShx.File", L"Params9Etc", L"Params9Etc ~9=\"%~9\"");
+    set_verb(L"TitaniaShx.File", L"Params20", L"Params20 \"%20\"");
+    set_verb(L"TitaniaShx.File", L"ParamsBad", L"ParamsBad \"%% %- %~ %~0 %~1 %~a %~* %a %b %c %TMPDIR%\"");
+    set_verb(L"TitaniaShx.File", L"Open", L"Open \"%1\"");
+    set_verb(L"TitaniaShx.File", L"NoQuotes", L"NoQuotes %1");
+    set_verb(L"TitaniaShx.File", L"Long", L"Long %L|%l|%0");
+    set_verb(L"TitaniaShx.File", L"NoFile", L"NoFile x");
+    WCHAR file[MAX_PATH], want[2 * MAX_PATH];
+    GetTempPathW(MAX_PATH, file);
+    wcscat(file, L"test file.ttshx");
+    HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
+    INT_PTR rc; DWORD err;
+    const WCHAR *got;
+    for (size_t i = 0; i < sizeof argify / sizeof *argify; i++) {
+        got = run_verb(0, argify[i].verb, file, argify[i].params, NULL, &rc, &err);
+        if (!got || wcscmp(got, argify[i].want)) { printf("  argify %zu %ls(%ls): rc %Id '%ls' want '%ls'\n", i, argify[i].verb, argify[i].params, rc, got ? got : L"(none)", argify[i].want); fails++; }
+    }
+    /* %1 is the file as given, quoted or not as the command has it; %L %l %0 the same */
+    swprintf(want, 2 * MAX_PATH, L"Open \"%ls\"", file);
+    got = run_verb(0, L"open", file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want) && rc > 32);
+    swprintf(want, 2 * MAX_PATH, L"NoQuotes %ls", file);
+    got = run_verb(0, L"NoQuotes", file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
+    swprintf(want, 2 * MAX_PATH, L"Long %ls|%ls|%ls", file, file, file);
+    got = run_verb(0, L"Long", file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
+    /* no %1: the file is not appended */
+    got = run_verb(0, L"NoFile", file, L"p", NULL, &rc, &err); CHECK(got && !wcscmp(got, L"NoFile x"));
+    /* no verb: the shell key's default verb, then "open", then the first verb */
+    RegSetValueW(HKEY_CLASSES_ROOT, L"TitaniaShx.File\\shell", REG_SZ, L"missing,NoQuotes", 0);
+    swprintf(want, 2 * MAX_PATH, L"NoQuotes %ls", file);
+    got = run_verb(0, NULL, file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
+    RegSetValueW(HKEY_CLASSES_ROOT, L"TitaniaShx.File\\shell", REG_SZ, L"", 0);
+    swprintf(want, 2 * MAX_PATH, L"Open \"%ls\"", file);
+    got = run_verb(0, NULL, file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
+    swprintf(want, 2 * MAX_PATH, L"\"%ls\" record Only %%1", selfw);
+    RegSetValueW(HKEY_CLASSES_ROOT, L"TitaniaShy\\shell\\only\\command", REG_SZ, want, 0);
+    swprintf(want, 2 * MAX_PATH, L"Only %ls", file);
+    got = run_verb(SEE_MASK_CLASSNAME, NULL, file, NULL, L"TitaniaShy", &rc, &err); CHECK(got && !wcscmp(got, want));
+    /* SEE_MASK_CLASSKEY: the class from an open key */
+    HKEY ck;
+    if (CHECK_OK(RegOpenKeyExW(HKEY_CLASSES_ROOT, L"TitaniaShy", 0, KEY_READ, &ck) == ERROR_SUCCESS)) {
+        SHELLEXECUTEINFOW se = { sizeof se };
+        se.fMask = SEE_MASK_CLASSKEY | SEE_MASK_NOCLOSEPROCESS; se.lpFile = file; se.hkeyClass = ck; se.nShow = SW_SHOWNORMAL;
+        DeleteFileW(record_path);
+        CHECK(ShellExecuteExW(&se) && se.hProcess);
+        if (se.hProcess) { WaitForSingleObject(se.hProcess, 30000); CloseHandle(se.hProcess); }
+        CHECK(GetFileAttributesW(record_path) != INVALID_FILE_ATTRIBUTES);
+        RegCloseKey(ck);
+    }
+    /* the extension key's own verbs when it names no class */
+    swprintf(want, 2 * MAX_PATH, L"\"%ls\" record ExtVerb \"%%1\"", selfw);
+    RegSetValueW(HKEY_CLASSES_ROOT, L".ttshy\\shell\\open\\command", REG_SZ, want, 0);
+    WCHAR file2[MAX_PATH];
+    GetTempPathW(MAX_PATH, file2); wcscat(file2, L"tt.ttshy");
+    h = CreateFileW(file2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+    swprintf(want, 2 * MAX_PATH, L"ExtVerb \"%ls\"", file2);
+    got = run_verb(0, NULL, file2, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
+    /* a URL: its scheme's class, %1 the URL */
+    swprintf(want, 2 * MAX_PATH, L"\"%ls\" record Proto \"%%1\"", selfw);
+    RegSetValueW(HKEY_CLASSES_ROOT, L"ttproto\\shell\\open\\command", REG_SZ, want, 0);
+    got = run_verb(0, NULL, L"ttproto:some/thing?a=b", NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, L"Proto \"ttproto:some/thing?a=b\""));
+    /* the narrow entry points go the same way */
+    DeleteFileW(record_path);
+    char fa[MAX_PATH];
+    WideCharToMultiByte(CP_ACP, 0, file, -1, fa, MAX_PATH, NULL, NULL);
+    CHECK((INT_PTR)ShellExecuteA(NULL, "NoQuotes", fa, NULL, NULL, SW_SHOWNORMAL) > 32);
+    for (int i = 0; i < 300 && GetFileAttributesW(record_path) == INVALID_FILE_ATTRIBUTES; i++) Sleep(10);
+    CHECK(GetFileAttributesW(record_path) != INVALID_FILE_ATTRIBUTES);
+    Sleep(100);
+    /* failing: a verb the class does not have, a missing file, an empty class name */
+    got = run_verb(0, L"tt-noverb", file, NULL, NULL, &rc, &err); CHECK(!got && rc == SE_ERR_NOASSOC && err == ERROR_NO_ASSOCIATION);
+    CHECK((INT_PTR)ShellExecuteW(NULL, L"tt-noverb", file, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    WCHAR missing[MAX_PATH];
+    GetTempPathW(MAX_PATH, missing); wcscat(missing, L"tt-missing-file.ttshx");
+    got = run_verb(0, NULL, missing, NULL, NULL, &rc, &err); CHECK(!got && rc == SE_ERR_FNF && err == ERROR_FILE_NOT_FOUND);
+    got = run_verb(SEE_MASK_CLASSNAME, NULL, file, NULL, L"TitaniaNoSuchClass", &rc, &err); CHECK(!got && rc == SE_ERR_NOASSOC && err == ERROR_NO_ASSOCIATION);
+    got = run_verb(0, L"tt-noverb", L"ttproto:x", NULL, NULL, &rc, &err); CHECK(!got && rc == SE_ERR_NOASSOC);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".ttshx"); RegDeleteTreeW(HKEY_CLASSES_ROOT, L"TitaniaShx.File");
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".ttshy"); RegDeleteTreeW(HKEY_CLASSES_ROOT, L"TitaniaShy"); RegDeleteTreeW(HKEY_CLASSES_ROOT, L"ttproto");
+    DeleteFileW(file); DeleteFileW(file2); DeleteFileW(record_path);
+}
+
+/* the default handlers open in the Linux desktop's handler (hostopen.exe -> xdg-open). Only with the
+ * runner's stand-in xdg-open (TT_FAKE_XDG_LOG: it appends its arguments there), never the desktop's. */
+static char xdg_log[MAX_PATH];
+static int xdg_lines(char *last, size_t n)
+{
+    FILE *f = fopen(xdg_log, "rb");
+    int c = 0;
+    char line[1024];
+    if (last) *last = 0;
+    while (f && fgets(line, sizeof line, f)) { c++; line[strcspn(line, "\r\n")] = 0; if (last) snprintf(last, n, "%s", line); }
+    if (f) fclose(f);
+    return c;
+}
+/* waits for the stand-in to log one more line; its argument then */
+static BOOL xdg_wait(int before, char *last, size_t n)
+{
+    for (int i = 0; i < 500; i++) { if (xdg_lines(last, n) > before) return TRUE; Sleep(10); }
+    return FALSE;
+}
+static BOOL ends_with(const char *s, const char *t) { size_t a = strlen(s), b = strlen(t); return a >= b && !strcmp(s + a - b, t); }
+static void test_hostopen(void)
+{
+    char unix_log[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("TT_FAKE_XDG_LOG", unix_log, MAX_PATH);
+    if (!n || n >= MAX_PATH || unix_log[0] != '/') { printf("  NOTE: no stand-in xdg-open (TT_FAKE_XDG_LOG), hostopen not tested\n"); return; }
+    snprintf(xdg_log, sizeof xdg_log, "Z:%s", unix_log);
+    for (char *p = xdg_log; *p; p++) if (*p == '/') *p = '\\';
+    if (GetFileAttributesA(xdg_log) == INVALID_FILE_ATTRIBUTES) { printf("FAIL: stand-in log %s missing\n", xdg_log); fails++; return; }
+    char last[1024], dir[MAX_PATH], path[MAX_PATH];
+    int c;
+    GetTempPathA(MAX_PATH, dir);
+    /* a text document: hostopen gets it, xdg-open the host path */
+    snprintf(path, sizeof path, "%stt_hostopen doc.txt", dir);
+    FILE *f = fopen(path, "wb"); if (f) { fputs("hello\r\n", f); fclose(f); }
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) > 32);
+    CHECK(xdg_wait(c, last, sizeof last) && last[0] == '/' && ends_with(last, "/tt_hostopen doc.txt"));
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, "open", path, NULL, NULL, SW_SHOWNORMAL) > 32);
+    CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_hostopen doc.txt"));
+    /* URLs: http, https, mailto through their classes */
+    static const char *const urls[] = { "http://example.invalid/a?b=c", "https://example.invalid/s", "mailto:someone@example.invalid", "ftp://example.invalid/f" };
+    for (int i = 0; i < 4; i++) {
+        c = xdg_lines(NULL, 0);
+        SHELLEXECUTEINFOA se = { sizeof se };
+        se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpFile = urls[i]; se.nShow = SW_SHOWNORMAL;
+        CHECK(ShellExecuteExA(&se) && (INT_PTR)se.hInstApp > 32 && !se.hProcess);
+        CHECK(xdg_wait(c, last, sizeof last) && !strcmp(last, urls[i]));
+    }
+    /* an Internet shortcut opens its URL */
+    snprintf(path, sizeof path, "%stt_hostopen.url", dir);
+    f = fopen(path, "wb"); if (f) { fputs("[Other]\r\nURL=https://example.invalid/wrong\r\n[InternetShortcut]\r\nURL=https://example.invalid/shortcut\r\n", f); fclose(f); }
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) > 32);
+    CHECK(xdg_wait(c, last, sizeof last) && !strcmp(last, "https://example.invalid/shortcut"));
+    /* an Internet shortcut without a URL: no association, nothing opened */
+    f = fopen(path, "wb"); if (f) { fputs("[InternetShortcut]\r\nIconIndex=0\r\n", f); fclose(f); }
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    DeleteFileA(path);
+    /* nothing registered: the desktop's handler all the same */
+    snprintf(path, sizeof path, "%stt_hostopen.tt-unregistered", dir);
+    f = fopen(path, "wb"); if (f) fclose(f);
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) > 32);
+    CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_hostopen.tt-unregistered"));
+    /* ... but not for a verb other than opening */
+    CHECK((INT_PTR)ShellExecuteA(NULL, "print", path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    DeleteFileA(path);
+    /* hostopen.exe as a program (what a program that reads the command from HKCR runs) */
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 0xdeadbeef;
+    char cmd[512] = "\"C:\\windows\\system32\\hostopen.exe\" \"https://example.invalid/program\"";
+    c = xdg_lines(NULL, 0);
+    if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
+        WaitForSingleObject(pi.hProcess, 30000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        if (code) printf("  hostopen exit %lu err %lu\n", code, GetLastError());
+        CHECK(code == 0);
+        CHECK(xdg_wait(c, last, sizeof last) && !strcmp(last, "https://example.invalid/program"));
+    }
+    /* failing: a document that does not exist (ERROR_FILE_NOT_FOUND), no argument (ERROR_INVALID_PARAMETER) */
+    snprintf(cmd, sizeof cmd, "\"C:\\windows\\system32\\hostopen.exe\" \"%stt-missing.txt\"", dir);
+    if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
+        WaitForSingleObject(pi.hProcess, 30000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        CHECK(code == ERROR_FILE_NOT_FOUND);
+    }
+    strcpy(cmd, "C:\\windows\\system32\\hostopen.exe");
+    if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
+        WaitForSingleObject(pi.hProcess, 30000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        CHECK(code == ERROR_INVALID_PARAMETER);
+    }
+    snprintf(path, sizeof path, "%stt-missing.txt", dir);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_FNF);
+    Sleep(200);
+    CHECK(xdg_lines(NULL, 0) == c + 1);   /* nothing opened for the failures */
+    snprintf(path, sizeof path, "%stt_hostopen doc.txt", dir);
+    DeleteFileA(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "verify-cache")) return verify_cache();
+    if (argc > 1 && !strcmp(argv[1], "record")) return record_main();
+    if (argc > 1 && !strcmp(argv[1], "noop")) return 0;
     CoInitialize(NULL);
     test_shell_folders();
     char exe[MAX_PATH];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     test_redirect(exe);
+    test_default_handlers();
+    test_handlers_once(exe);
+    test_shellexecute_verbs();
+    test_hostopen();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("SHELLDEFAULTS OK\n");
     return 0;

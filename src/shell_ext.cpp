@@ -12,6 +12,7 @@
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <strings.h>
 #include <wctype.h>
 #include <string>
 #include <vector>
@@ -76,41 +77,243 @@ static bool is_url(const std::u16string &f)
     for (size_t i = 0; i < c; i++) { char16_t ch = f[i]; if (!((ch >= u'a' && ch <= u'z') || (ch >= u'A' && ch <= u'Z') || (ch >= u'0' && ch <= u'9') || ch == u'+' || ch == u'-' || ch == u'.')) return false; }
     return true;
 }
+/* ---- HKCR verbs: what a document or URL opens with (registry.cpp seeds Windows' handlers, with the
+ * builtin hostopen.exe as the program: the Linux desktop's handler) */
+typedef LONG (WINAPI *rgv_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
+typedef LONG (WINAPI *rok_t)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *rek_t)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
+typedef LONG (WINAPI *rck_t)(HANDLE);
+template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
+#define HKCR_ ((HANDLE)(ULONG_PTR)0x80000000)
+/* a string value of root\sub (REG_EXPAND_SZ expanded, as ShellExecute does); false when missing */
+static bool reg_str(HANDLE root, const std::u16string &sub, const char16_t *name, std::u16string *out)
+{
+    std::vector<WCHAR> buf(512);
+    for (int tries = 0; tries < 4; tries++) {
+        DWORD len = (DWORD)(buf.size() * sizeof(WCHAR));
+        LONG r = adv<rgv_t>("RegGetValueW")(root, sub.empty() ? nullptr : (LPCWSTR)sub.c_str(), (LPCWSTR)name, 0x6 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf.data(), &len);
+        if (r == 234 /* ERROR_MORE_DATA */) { buf.resize(len / sizeof(WCHAR) + 64); continue; }
+        if (r) return false;
+        *out = (const char16_t *)buf.data();
+        return true;
+    }
+    return false;
+}
+/* the verb a class runs: the one asked for, else the shell key's default (the first of a list that
+ * exists), else "open", else the first verb (Windows' order) */
+static bool class_verb(HANDLE root, const std::u16string &base, const std::u16string &verb, std::u16string *cmd)
+{
+    std::u16string shell = base.empty() ? u"shell" : base + u"\\shell";
+    if (!verb.empty()) return reg_str(root, shell + u"\\" + verb + u"\\command", nullptr, cmd);
+    std::u16string def;
+    if (reg_str(root, shell, nullptr, &def))
+        for (size_t s = 0; s < def.size();) {
+            size_t e = def.find_first_of(u", ", s);
+            if (e == std::u16string::npos) e = def.size();
+            if (e > s && reg_str(root, shell + u"\\" + def.substr(s, e - s) + u"\\command", nullptr, cmd)) return true;
+            s = e + 1;
+        }
+    if (reg_str(root, shell + u"\\open\\command", nullptr, cmd)) return true;
+    HANDLE k;
+    if (adv<rok_t>("RegOpenKeyExW")(root, (LPCWSTR)shell.c_str(), 0, 0x20019, &k)) return false;
+    bool found = false;
+    for (DWORD i = 0; !found; i++) {
+        WCHAR name[256]; DWORD n = 256;
+        if (adv<rek_t>("RegEnumKeyExW")(k, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
+        found = reg_str(root, shell + u"\\" + std::u16string((const char16_t *)name) + u"\\command", nullptr, cmd);
+    }
+    adv<rck_t>("RegCloseKey")(k);
+    return found;
+}
+
+/* ShellExecute's parameter string split as Windows splits it for %2..%9 (Windows-observed, see
+ * Wine's shell32 argify tests): only spaces separate; in an unquoted parameter 2n quotes are n quotes
+ * and 2n+1 also end the parameter; a quoted parameter (its opening quote not counted) ends at an odd
+ * run of quotes; an unclosed quoted parameter is dropped. end[i]: where parameter i ends (for %~n). */
+static void split_params(const std::u16string &p, std::vector<std::u16string> *out, std::vector<size_t> *end)
+{
+    size_t i = 0, n = p.size();
+    while (i < n) {
+        while (i < n && p[i] == u' ') i++;
+        if (i >= n) break;
+        std::u16string cur;
+        bool quoted = p[i] == u'"', closed = !quoted;
+        if (quoted) i++;
+        while (i < n) {
+            if (p[i] == u'"') {
+                size_t k = 0;
+                while (i < n && p[i] == u'"') { k++; i++; }
+                cur.append(k / 2, u'"');
+                if (k & 1) { closed = true; break; }
+                continue;
+            }
+            if (!quoted && p[i] == u' ') break;
+            cur += p[i++];
+        }
+        if (!closed) break;   /* "p4 is lost */
+        out->push_back(cur);
+        end->push_back(i);
+    }
+}
+/* a verb's command with its directives replaced: %1 %0 %L file, %2..%9 parameters, %* and %~2 the
+ * whole parameter string, %~3..%~9 the rest after the previous parameter, %% a percent sign; %I
+ * (no item id list) nothing; any other % is dropped, %~ followed by anything else stays. The file is
+ * not appended when the command has no %1 (Windows). */
+static std::u16string argify(const std::u16string &fmt, const std::u16string &file, const std::u16string &params)
+{
+    std::vector<std::u16string> pv; std::vector<size_t> pe;
+    split_params(params, &pv, &pe);
+    std::u16string r;
+    for (size_t i = 0; i < fmt.size(); i++) {
+        if (fmt[i] != u'%') { r += fmt[i]; continue; }
+        if (++i >= fmt.size()) break;
+        char16_t c = fmt[i];
+        if (c == u'1' || c == u'0' || c == u'l' || c == u'L') r += file;
+        else if (c >= u'2' && c <= u'9') { size_t k = c - u'2'; if (k < pv.size()) r += pv[k]; }
+        else if (c == u'*') r += params;
+        else if (c == u'i' || c == u'I') {}
+        else if (c == u'~') {
+            char16_t d = i + 1 < fmt.size() ? fmt[i + 1] : 0;
+            if (d >= u'2' && d <= u'9') {
+                size_t k = d - u'2';
+                if (!k) r += params;
+                else if (k - 1 < pe.size()) r += params.substr(pe[k - 1]);
+                i++;
+            } else r += u"%~";
+        }
+        else r += c;   /* %% -> %, a bad directive loses its % */
+    }
+    return r;
+}
+/* hostopen: open each argument (a URL, or a Windows path) in the Linux desktop's handler. An Internet
+ * shortcut (.url) opens its URL. 0, ERROR_FILE_NOT_FOUND (a path that does not exist) or
+ * ERROR_NO_ASSOCIATION (no xdg-open). */
+static int host_open(const std::u16string &arg)
+{
+    tt::U8 a8((const WCHAR *)arg.c_str());
+    if (is_url(arg)) return xdg_open(a8.c_str()) ? 0 : 1155;
+    char *u = tt_win_to_unix(a8.c_str());
+    struct stat st;
+    if (!u || stat(u, &st)) { free(u); return 2; }
+    std::string target = u;
+    size_t dot = target.rfind('.');
+    if (S_ISREG(st.st_mode) && dot != std::string::npos && !strcasecmp(target.c_str() + dot, ".url")) {
+        /* [InternetShortcut] URL=... */
+        FILE *f = fopen(u, "rb");
+        char line[4096]; bool sect = false; std::string url;
+        while (f && fgets(line, sizeof line, f)) {
+            char *s = line; while (*s == ' ' || *s == '\t') s++;
+            size_t n = strcspn(s, "\r\n"); s[n] = 0;
+            if (*s == '[') { sect = !strncasecmp(s, "[InternetShortcut]", 18); continue; }
+            if (sect && !strncasecmp(s, "URL=", 4)) { url = s + 4; break; }
+        }
+        if (f) fclose(f);
+        free(u);
+        tt::U16 w(url.c_str());
+        if (url.empty() || !is_url((const char16_t *)w.c_str())) return 1155;
+        return xdg_open(url) ? 0 : 1155;
+    }
+    free(u);
+    return xdg_open(target) ? 0 : 1155;
+}
+/* system32\hostopen.exe (builtin_programs.cpp): the program Titania's default handlers run */
+int tt_hostopen_main(void)
+{
+    if (tt_argc < 2) return 87;   /* ERROR_INVALID_PARAMETER */
+    int rc = 0;
+    for (int i = 1; i < tt_argc; i++) {
+        tt::U16 w(tt_argv[i]);
+        if (int r = host_open((const char16_t *)w.c_str())) rc = r;
+    }
+    return rc;
+}
+/* the program a command line runs (its first word) is hostopen.exe */
+static bool runs_hostopen(const std::u16string &cmd, std::vector<std::u16string> *args)
+{
+    size_t i = 0;
+    while (i < cmd.size() && cmd[i] == u' ') i++;
+    std::u16string exe;
+    if (i < cmd.size() && cmd[i] == u'"') { size_t e = cmd.find(u'"', i + 1); exe = cmd.substr(i + 1, e == std::u16string::npos ? std::u16string::npos : e - i - 1); }
+    else exe = cmd.substr(i, cmd.find(u' ', i) - i);
+    size_t sl = exe.find_last_of(u"\\/");
+    std::u16string base = sl == std::u16string::npos ? exe : exe.substr(sl + 1);
+    if (!ieq(base, "hostopen.exe") && !ieq(base, "hostopen")) return false;
+    typedef WCHAR **(WINAPI *c2a_t)(LPCWSTR, int *);
+    int n = 0;
+    WCHAR **av = ((c2a_t)tt_builtin_lookup("shell32", "CommandLineToArgvW"))((LPCWSTR)cmd.c_str(), &n);
+    for (int k = 1; av && k < n; k++) args->push_back((const char16_t *)av[k]);
+    if (av) k32<void *(WINAPI *)(void *)>("LocalFree")(av);
+    return true;
+}
+#define SEE_MASK_CLASSNAME 0x1
+#define SEE_MASK_CLASSKEY 0x3
+/* run a verb's command: hostopen.exe in this process (the Linux desktop's handler), anything else as
+ * a Windows process */
+static int run_command(SEIW *e, const std::u16string &cmd, const std::u16string &verb)
+{
+    std::vector<std::u16string> hargs;
+    if (runs_hostopen(cmd, &hargs)) {
+        if (hargs.empty()) return 31;
+        int rc = 0;
+        for (auto &a : hargs) if (int r = host_open(a)) rc = r;
+        return rc == 0 ? 42 : rc == 2 ? 2 : 31;
+    }
+    struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+    si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)e->nShow;
+    struct { HANDLE p, t; DWORD pid, tid; } pi = {};
+    typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
+    std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+    tt_spawn_elevate = ieq(verb, "runas");   /* UAC: the child runs elevated */
+    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, e->lpDirectory, &si, &pi);
+    tt_spawn_elevate = false;
+    if (!ok) return 2;
+    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
+    if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
+    return 42;
+}
 static int shell_execute(SEIW *e)
 {
     if (!e->lpFile || !*e->lpFile) return 2;   /* SE_ERR_FNF */
     std::u16string verb = e->lpVerb ? (const char16_t *)e->lpVerb : u"", file = (const char16_t *)e->lpFile;
-    if (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "explore") && !ieq(verb, "runas") && !ieq(verb, "edit")) return 31;   /* SE_ERR_NOASSOC */
-    tt::U8 f8(e->lpFile);
-    if (is_url(file)) return xdg_open(f8.c_str()) ? 42 : 31;
-    /* a path: programs run as Windows processes, everything else opens in the desktop's handler */
+    std::u16string params = e->lpParameters ? (const char16_t *)e->lpParameters : u"";
+    bool url = is_url(file);
+    /* a path: programs run as Windows processes */
     std::u16string ext; size_t dot = file.rfind(u'.'), sl = file.find_last_of(u"\\/");
     if (dot != std::u16string::npos && (sl == std::u16string::npos || dot > sl)) ext = file.substr(dot);
-    bool msi = ieq(ext, ".msi");
-    if (ieq(ext, ".exe") || ieq(ext, ".com") || ieq(ext, ".bat") || ieq(ext, ".cmd") || msi) {
+    bool msi = ieq(ext, ".msi"), cls = (e->fMask & SEE_MASK_CLASSNAME) != 0;
+    if (!url && !cls && (ieq(ext, ".exe") || ieq(ext, ".com") || ieq(ext, ".bat") || ieq(ext, ".cmd") || msi)) {
+        if (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "runas")) return 31;   /* SE_ERR_NOASSOC */
         /* a Windows Installer package opens in msiexec.exe /i (HKCR\Msi.Package\shell\Open) */
         std::u16string cmd = msi ? u"\"C:\\windows\\system32\\msiexec.exe\" /i \"" + file + u"\"" : u"\"" + file + u"\"";
-        if (e->lpParameters && *e->lpParameters) cmd += u" " + std::u16string((const char16_t *)e->lpParameters);
-        struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
-        si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)e->nShow;
-        struct { HANDLE p, t; DWORD pid, tid; } pi = {};
-        typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
-        std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
-        tt_spawn_elevate = ieq(verb, "runas");   /* UAC: the child runs elevated */
-        BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, e->lpDirectory, &si, &pi);
-        tt_spawn_elevate = false;
-        if (!ok) return 2;
-        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
-        if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
-        return 42;
+        if (!params.empty()) cmd += u" " + params;
+        return run_command(e, cmd, verb);
     }
-    char *u = tt_win_to_unix(f8.c_str());
-    if (!u) return 2;
-    struct stat st;
-    bool ok = !stat(u, &st) && xdg_open(u);
-    int missing = stat(u, &st) ? 2 : 31;
-    free(u);
-    return ok ? 42 : missing;
+    if (!url) {
+        tt::U8 f8(e->lpFile);
+        char *u = tt_win_to_unix(f8.c_str());
+        struct stat st;
+        bool there = u && !stat(u, &st);
+        free(u);
+        if (!there) return 2;
+    }
+    /* the class: given (SEE_MASK_CLASSNAME/CLASSKEY), the URL's scheme, or the extension's ProgID
+     * with the extension key itself as the fallback */
+    std::u16string cmd;
+    bool found = false;
+    if ((e->fMask & SEE_MASK_CLASSKEY) == SEE_MASK_CLASSKEY) found = e->hkeyClass && class_verb(e->hkeyClass, u"", verb, &cmd);
+    else if (cls) found = e->lpClass && *e->lpClass && class_verb(HKCR_, (const char16_t *)e->lpClass, verb, &cmd);
+    else if (url) found = class_verb(HKCR_, file.substr(0, file.find(u':')), verb, &cmd);
+    else if (!ext.empty()) {
+        std::u16string progid;
+        found = (reg_str(HKCR_, ext, nullptr, &progid) && !progid.empty() && class_verb(HKCR_, progid, verb, &cmd)) ||
+                class_verb(HKCR_, ext, verb, &cmd);
+    }
+    if (found) return run_command(e, argify(cmd, file, params), verb);
+    /* nothing registered: the Linux desktop's handler for opening, Windows' "no association" for
+     * other verbs and for a class the program named */
+    if (cls || (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "explore") && !ieq(verb, "edit"))) return 31;
+    int r = host_open(file);
+    return r == 0 ? 42 : r == 2 ? 2 : 31;
 }
 static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
 {

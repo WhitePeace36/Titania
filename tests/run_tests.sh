@@ -765,7 +765,11 @@ else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit F
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
 run "shelllink (IShellLinkW/A, IPersistFile, IPersistStream on real .lnk files; links from other writers; SHGetFileInfo, ExtractIcon)" "SHELLLINK OK" env TITANIA_STRICT=1 ../titania shelllink.exe
-run "shelldefaults (Explorer\\Shell Folders and User Shell Folders as on a fresh Windows, consistent with SHGetFolderPath/SHGetKnownFolderPath; redirection)" "SHELLDEFAULTS OK" env TITANIA_STRICT=1 ../titania shelldefaults.exe
+# ShellExecute opens documents and URLs in the desktop's handler: a stand-in xdg-open that logs its
+# arguments comes first on PATH (the tests never start the real one)
+FAKEXDG=$(mktemp -d) && printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$TT_FAKE_XDG_LOG"\n' >"$FAKEXDG/xdg-open" && chmod +x "$FAKEXDG/xdg-open" && : >"$FAKEXDG/log" &&
+run "shelldefaults (Explorer\\Shell Folders and User Shell Folders as on a fresh Windows, consistent with SHGetFolderPath/SHGetKnownFolderPath; redirection; HKCR default handlers, ShellExecute through HKCR verbs, hostopen.exe)" "SHELLDEFAULTS OK" env PATH="$FAKEXDG:$PATH" TT_FAKE_XDG_LOG="$FAKEXDG/log" TITANIA_STRICT=1 ../titania shelldefaults.exe
+[ -d "$FAKEXDG" ] && rm -f "$FAKEXDG/xdg-open" "$FAKEXDG/log" && rmdir "$FAKEXDG"
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
