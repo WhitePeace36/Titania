@@ -46,9 +46,20 @@ best of 15 x 200k, pinned, nice 5, load 8-20, alternated before/after):
 | SetFilePointer + WriteFile | 718-765 | 741-760 | 2233-2326 | 2292-2381 |
 | WriteFile, positioned | 848-868 | 858-859 | 2422-3672 | 2515-2608 |
 
-Within noise. With a lock held anywhere in the process (another handle, an unrelated range) a transfer takes
-the slow path: x86-64 +330-360 ns (fstat, the file pointer, the process's lock list; plus one F_OFD_GETLK
-when another process may hold locks on a file with the same hint counter).
+Within noise. Review fix: a file object caches its hint counter, so a transfer on a file nobody holds locks
+on returns after two more loads even while locks are held elsewhere (before: fstat, lseek and the
+process-wide mutex for every transfer of every process). One lock held by another process on an unrelated
+file, 16-byte ReadFile, load ~37 on 14 vCPUs, best of 7, before -> after the fix:
+
+| ns/call, x86-64 | no lock anywhere | lock held elsewhere |
+|---|---|---|
+| 1 thread, before | 417-429 | 589-606 |
+| 1 thread, after | 576-688 (634-689 vs 654-688 re-measured alone, alternated) | 672-688 |
+| 4 threads, before | 736-740 | 1900-2187 (the mutex serialises the threads) |
+| 4 threads, after | 757-1012 | 785-873 |
+
+A file that does have locks (in this process or, per the hint counter, maybe in another) still takes the
+slow path: fstat, the file pointer, the lock list under the mutex, one F_OFD_GETLK.
 
 ## 2026-11-30 (later): the tick count and interrupt time on CLOCK_BOOTTIME
 
