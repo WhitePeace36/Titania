@@ -11,14 +11,14 @@ fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DL
 
 Same VM (14 vCPUs, load 11-25 from other agents), private `kwin_wayland --virtual` per run, a
 fullscreen popup with 8 child windows (`rv.exe perf` of the topic-56 review), x86-64 before/after
-alternated, 3 runs each, ranges.
+alternated, 3 runs each, ranges; i386 one run before (same load) and two after, not alternated.
 
-| SetCursorPos | before the review fixes | after | i386 after |
-|---|---|---|---|
-| same place (early return, the cost of every call before the warp) | 30-41 ns | 31-46 ns | 35-51 ns |
-| moved, cursor visible (warp + sync + flush + WM_MOUSEMOVE) | 35-44 us | 19-29 us | 20-21 us |
-| moved, pointer locked (mouse-look recentring: lock hint + WM_MOUSEMOVE) | 25-27 us | 9-16 us | 12 us |
-| WindowFromPoint (for reference) | 15 us | 15-17 us | 16 us |
+| SetCursorPos | x86-64 before the review fixes | x86-64 after | i386 before | i386 after |
+|---|---|---|---|---|
+| same place (early return, the cost of every call before the warp) | 30-41 ns | 31-46 ns | 32 ns | 35-51 ns |
+| moved, cursor visible (warp + sync + flush + WM_MOUSEMOVE) | 35-44 us | 19-29 us | 45-49 us | 20-21 us |
+| moved, pointer locked (mouse-look recentring: lock hint + WM_MOUSEMOVE) | 25-27 us | 9-16 us | 40 us | 12 us |
+| WindowFromPoint (for reference) | 15 us | 15-17 us | 16 us | 16 us |
 
 - A moving SetCursorPos looked its window up with `window_from_point`: two scans and sorts of the
   16384-slot window table. The locked pointer's window, the capture's and the window the pointer
@@ -26,6 +26,9 @@ alternated, 3 runs each, ranges.
 - What is left is mostly `post_mouse` -> `deepest_child`, one more table scan for the WM_MOUSEMOVE
   target (the same scan every pointer motion pays, ~10 us). An O(1) child lookup is user32 work
   (round 2); with it a locked recentre would be a few us (the Wayland requests and the flush).
+- Under heavier load (40+ on 14 vCPUs) single runs of `wlhints.exe wayland` print 25-38 us locked
+  and 45-80 us with a warp on both architectures: the table scans and the Wayland flush are what a
+  busy machine stretches; compare alternated runs only.
 - Once per frame this is noise; a game that recentres in every WM_MOUSEMOVE pays it per mouse report
   (1000 Hz: ~1% of its message thread, was ~2.6%).
 

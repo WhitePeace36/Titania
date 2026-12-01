@@ -26,10 +26,11 @@ static hints_t hints;
 static HWND win;
 static int moves, inputs;
 static POINT last_move;
+static HWND last_move_hwnd;
 static LONG raw_dx, raw_dy;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_MOUSEMOVE) { moves++; last_move.x = (short)LOWORD(lp); last_move.y = (short)HIWORD(lp); }
+    if (m == WM_MOUSEMOVE) { moves++; last_move.x = (short)LOWORD(lp); last_move.y = (short)HIWORD(lp); last_move_hwnd = h; }
     if (m == WM_INPUT) {
         RAWINPUT ri; UINT n = sizeof ri;
         if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &n, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE) {
@@ -67,7 +68,7 @@ static BOOL wait_warps_done(DWORD ms)
         Sleep(1);
     }
 }
-static void reset_counts(void) { pump_for(50); moves = inputs = 0; raw_dx = raw_dy = 0; last_move.x = last_move.y = -1; }
+static void reset_counts(void) { pump_for(50); moves = inputs = 0; raw_dx = raw_dy = 0; last_move.x = last_move.y = -1; last_move_hwnd = NULL; }
 
 static void test_cursor_api(void)
 {
@@ -103,6 +104,54 @@ static void test_cursor_api(void)
     CHECK(SetCursorPos(150, 150) && pos_is(150, 150));
     CHECK(ClipCursor(NULL));
     CHECK(SetCursorPos(1000, 700) && pos_is(1000, 700));   /* free again */
+}
+
+/* SetWindowLongPtr(GWLP_HWNDPARENT): a new owner that is the window or owned by it is refused (0,
+ * ERROR_INVALID_PARAMETER, the owner stays: Windows, Wine's server); on a child window it is SetParent */
+static void test_owner_api(void)
+{
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND a = CreateWindowExW(0, L"WlHints", L"oa", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, hi, NULL);
+    HWND b = CreateWindowExW(0, L"WlHints", L"ob", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, a, NULL, hi, NULL);
+    HWND c = CreateWindowExW(0, L"WlHints", L"oc", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, b, NULL, hi, NULL);
+    CHECK(GetWindow(b, GW_OWNER) == a && GetWindow(c, GW_OWNER) == b);
+    SetLastError(0xdeadbeef);
+    CHECK(SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)a) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && GetWindow(a, GW_OWNER) == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)b) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && GetWindow(a, GW_OWNER) == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)c) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && GetWindow(a, GW_OWNER) == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(SetWindowLongPtrA(b, GWLP_HWNDPARENT, (LONG_PTR)c) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && GetWindow(b, GW_OWNER) == a);
+    CHECK(SetWindowLongPtrW(c, GWLP_HWNDPARENT, (LONG_PTR)a) == (LONG_PTR)b && GetWindow(c, GW_OWNER) == a);   /* allowed: the old owner */
+    CHECK(SetWindowLongPtrW(c, GWLP_HWNDPARENT, (LONG_PTR)b) == (LONG_PTR)a && GetWindow(c, GW_OWNER) == b);
+    CHECK(SetWindowLongPtrW(b, GWLP_HWNDPARENT, 0) == (LONG_PTR)a && GetWindow(b, GW_OWNER) == NULL);
+    CHECK(SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)b) == 0 && GetWindow(a, GW_OWNER) == b);   /* no longer a cycle */
+    CHECK(SetWindowLongPtrW(a, GWLP_HWNDPARENT, 0) == (LONG_PTR)b && GetWindow(a, GW_OWNER) == NULL);
+    /* a child window: the index is SetParent (the old parent back, no owner) */
+    HWND ch = CreateWindowExW(0, L"WlHints", L"", WS_CHILD, 0, 0, 10, 10, a, NULL, hi, NULL);
+    CHECK(SetWindowLongPtrW(ch, GWLP_HWNDPARENT, (LONG_PTR)c) == (LONG_PTR)a);
+    CHECK(GetParent(ch) == c && GetWindow(ch, GW_OWNER) == NULL);
+    DestroyWindow(c);
+    CHECK(!IsWindow(ch));                                    /* it went with its new parent */
+    DestroyWindow(b); DestroyWindow(a);
+}
+
+/* the window the pointer is on is destroyed and SetCursorPos comes before any other window reports the
+ * pointer: the move goes to the live window under the cursor (it went to the dead one). Headless: the
+ * pointer's entering is the test hook's, nothing else can report one */
+static void test_dead_pointer_window(void)
+{
+    RECT r; GetWindowRect(win, &r);
+    HWND cover = CreateWindowExW(0, L"WlHints", L"cover", WS_POPUP | WS_VISIBLE, r.left, r.top, r.right - r.left, r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(50);
+    CHECK(hints(cover, 0x30) == 0);
+    SetCursorPos(r.left + 5, r.top + 5);
+    reset_counts();
+    DestroyWindow(cover);
+    CHECK(SetCursorPos(r.left + 20, r.top + 15));
+    pump_for(100);
+    CHECK(moves == 1 && last_move_hwnd == win && last_move.x == 20 && last_move.y == 15);
 }
 
 /* WM_MOUSEMOVE: one per real move, to the window under the cursor; none for the same place; no raw
@@ -195,6 +244,9 @@ static void test_warp(void)
     double t = now_us();
     for (int i = 0; i < 2000; i++) SetCursorPos(cx + (i & 1), cy);
     double warp_us = (now_us() - t) / 2000;
+    CHECK(wait_warps_done(3000));                 /* the 2000 warps' syncs and echoes are through */
+    pump_for(100);
+    CHECK(pos_is(cx + 1, cy));                    /* the last one's place: no older echo moved it back */
     t = now_us();
     for (int i = 0; i < 100000; i++) SetCursorPos(cx, cy);
     double same_ns = (now_us() - t) * 1000 / 100000;
@@ -308,6 +360,56 @@ static void test_content_type(void)
     pump_for(100);
 }
 
+/* a window with a content subsurface (an OpenGL window surface; Vulkan alike): the warp and the place
+ * after an unlock (the lock is on the content surface). nowarp (TITANIA_TEST_NO_POINTER_WARP=1, as on
+ * compositors without pointer-warp): only the locked pointer's hint can put the pointer back, it must
+ * reach the content surface before the lock goes */
+static void test_gl_pointer(BOOL nowarp)
+{
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND g = CreateWindowExW(0, L"WlHints", L"glwin", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HDC dc = GetDC(g);
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int pf = ChoosePixelFormat(dc, &pfd);
+    SetPixelFormat(dc, pf, &pfd);
+    HGLRC rc = wglCreateContext(dc);
+    if (!rc || !wglMakeCurrent(dc, rc)) { printf("SKIP content-surface pointer: no OpenGL (err %lu)\n", GetLastError()); ReleaseDC(g, dc); DestroyWindow(g); return; }
+    glClearColor(0, 0.5f, 1, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);
+    pump_for(300);
+    SetForegroundWindow(g);
+    CHECK(fake(0, 100, 100));
+    CHECK(wait_pos(100, 100, 3000));
+    if (!nowarp) {   /* a plain warp onto the window */
+        CHECK(SetCursorPos(300, 200) && wait_warps_done(2000));
+        pump_for(100);
+        CHECK(fake(1, 5, 5));
+        CHECK(wait_pos(305, 205, 2000));
+        CHECK(SetCursorPos(300, 200) && wait_warps_done(2000));
+        pump_for(100);
+    } else {
+        CHECK(fake(0, 300, 200));
+        CHECK(wait_pos(300, 200, 2000));
+    }
+    /* hidden cursor + ClipCursor: locked on the content surface; the user moves; shown again */
+    RECT all = { 0, 0, sw, sh };
+    ShowCursor(FALSE);
+    CHECK(ClipCursor(&all));
+    pump_for(200);
+    CHECK(fake(1, 150, 80));
+    CHECK(wait_pos(450, 280, 2000));
+    glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);   /* frames go on while locked */
+    ClipCursor(NULL);
+    ShowCursor(TRUE);
+    if (!nowarp) CHECK(wait_warps_done(2000));
+    pump_for(200);
+    CHECK(pos_is(450, 280));
+    CHECK(fake(1, 1, 1));
+    CHECK(wait_pos(451, 281, 2000));
+    wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(g, dc);
+    DestroyWindow(g);
+    pump_for(100);
+}
+
 /* pump until hints(h, what) == v, at most ms */
 static BOOL wait_hint(HWND h, int what, int v, DWORD ms)
 {
@@ -374,6 +476,14 @@ static void test_inhibit(void)
     CHECK(wait_hint(win, 1, 0, 3000));
     SetWindowPos(win, NULL, 0, 0, sw, sh, SWP_NOZORDER);
     CHECK(wait_hint(win, 1, 2, 3000));                  /* a new fullscreen session */
+    /* a deactivation in the same read as the keyboard's leave (a compositor may send it on a focus
+     * change, before the leave) is the focus change, not the user's choice: back with the keyboard */
+    CHECK(hints(win, 0x11) != 3);
+    b = CreateWindowExW(0, L"WlHints", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    DestroyWindow(b);
+    SetForegroundWindow(win);
+    CHECK(wait_hint(win, 1, 2, 3000));
 }
 
 /* a size x size icon of one ARGB colour (straight alpha) */
@@ -612,22 +722,36 @@ static void test_proto_owned(void)
     EnableWindow(a, TRUE); pump_for(100);
     expect("ctlowned parent=owner modal=0");
     DestroyWindow(d);
-    /* a cycle: a owned by b while b is owned by a (Windows allows it); the link that closes it is left out */
-    SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)b);
+    /* SetWindowLongPtr(GWLP_HWNDPARENT) on a shown window: its xdg parent follows at once */
+    HWND o2 = CreateWindowExW(0, L"WlHints", L"owner2", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 400, 40, 200, 120, NULL, NULL, hi, NULL);
+    pump_for(400);
+    SetWindowLongPtrW(b, GWLP_HWNDPARENT, (LONG_PTR)o2); pump_for(100);
+    expect("owned mapped=1 parent=owner2");
+    SetWindowLongPtrW(b, GWLP_HWNDPARENT, 0); pump_for(100);
+    expect("owned mapped=1 parent=none");
+    SetWindowLongPtrW(b, GWLP_HWNDPARENT, (LONG_PTR)a); pump_for(100);
+    expect("owned mapped=1 parent=owner");
+    DestroyWindow(o2);
+    /* user32 refuses owner cycles (Windows does), but an owner given as a child control still makes one
+     * between the toplevels: b owned by a control of a, a owned by b. The link that would close it is
+     * left out, and sent once the chain no longer cycles. */
+    HWND ctl2 = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE, 60, 5, 50, 20, a, NULL, hi, NULL);
+    SetWindowLongPtrW(b, GWLP_HWNDPARENT, (LONG_PTR)ctl2); pump_for(100);
+    expect("owned mapped=1 parent=owner");
+    CHECK(SetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)b) == 0 && GetWindow(a, GW_OWNER) == b);   /* no cycle for user32 */
     pump_for(200);
     expect("owner mapped=1 parent=none");
     expect("owned mapped=1 parent=owner");
     EnableWindow(b, FALSE); pump_for(100); EnableWindow(b, TRUE); pump_for(100);
     EnableWindow(a, FALSE); pump_for(100); EnableWindow(a, TRUE); pump_for(100);
-    ShowWindow(a, SW_HIDE); pump_for(200); ShowWindow(a, SW_SHOW); pump_for(400);
-    /* now a is mapped after b: b lost its parent with a's old toplevel, so a may take b */
-    expect("owner mapped=1 parent=owned");
+    expect("owner parent=none");
+    SetWindowLongPtrW(b, GWLP_HWNDPARENT, 0); pump_for(200);   /* no cycle any more: a's link is sent */
     expect("owned mapped=1 parent=none");
-    /* b shown again: a lost b as parent with b's old toplevel, so b takes a now */
-    ShowWindow(b, SW_HIDE); pump_for(200); ShowWindow(b, SW_SHOW); pump_for(400);
-    expect("owned mapped=1 parent=owner");
-    expect("owner mapped=1 parent=none");
-    DestroyWindow(a);                             /* takes b with it, once (it recursed forever) */
+    expect("owner mapped=1 parent=owned");
+    SetWindowLongPtrW(b, GWLP_HWNDPARENT, (LONG_PTR)ctl2); pump_for(200);   /* again: now b's link is left out */
+    expect("owned mapped=1 parent=none");
+    expect("owner mapped=1 parent=owned");
+    DestroyWindow(a);   /* its control takes b, b takes a again: once (it recursed forever) */
     CHECK(!IsWindow(a) && !IsWindow(b));
     pump_for(100);
 }
@@ -643,7 +767,7 @@ static void test_no_backend(void)
 int main(int argc, char **argv)
 {
     BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
-    BOOL proto = argc > 1 && !strcmp(argv[1], "proto");
+    BOOL proto = argc > 1 && !strcmp(argv[1], "proto"), glptr = argc > 1 && !strcmp(argv[1], "glptr");
     HMODULE u = GetModuleHandleW(L"user32.dll");
     fake = (fake_t)GetProcAddress(u, "TitaniaWlTestFakePointer");
     warps = (warps_t)GetProcAddress(u, "TitaniaWlTestWarps");
@@ -652,6 +776,7 @@ int main(int argc, char **argv)
     wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHints"; wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
     test_cursor_api();
+    test_owner_api();
     test_icon_messages();
     if (content) {   /* only the content type (run with each TITANIA_CONTENT_TYPE) */
         if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
@@ -663,6 +788,14 @@ int main(int argc, char **argv)
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
         pump_for(300);
         test_inhibit();
+    } else if (glptr) {   /* the pointer on a content-surface window (run with and without TITANIA_TEST_NO_POINTER_WARP) */
+        char nw[4] = "";
+        GetEnvironmentVariableA("TITANIA_TEST_NO_POINTER_WARP", nw, sizeof nw);
+        if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
+        win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
+        pump_for(300);
+        if (!fake(0, 50, 50)) printf("SKIP content-surface pointer: the compositor has no fake input (KWin)\n");
+        else test_gl_pointer(nw[0] == '1');
     } else if (proto) {   /* WAYLAND_DEBUG=1 ... | tests/wlproto.py */
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
         pump_for(300);
@@ -692,7 +825,7 @@ int main(int argc, char **argv)
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);
         test_mousemove();
-        if (warps && warps(NULL, NULL) >= 0) test_no_backend();
+        if (warps && warps(NULL, NULL) >= 0) { test_no_backend(); test_dead_pointer_window(); }
     }
     DestroyWindow(win);
     if (fails) { printf("%d failures\n", fails); return 1; }

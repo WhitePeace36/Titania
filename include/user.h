@@ -152,7 +152,7 @@ int   tt_wl_test_warps(int *hints, int *pending);   /* test hooks: warps and loc
 bool  tt_wl_test_fake_pointer(int op, double x, double y);   /* test hooks: pointer input through the compositor (KWin fake input) */
 int   tt_wl_test_content_type(struct tt_wl_window *ww);     /* test hooks: the content-type-v1 type sent (0 none) */
 int   tt_wl_test_inhibit(struct tt_wl_window *ww);        /* test hooks: 0 no shortcuts inhibitor, 1 inactive, 2 active, 3 user-deactivated */
-int   tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww);   /* test hook: the compositor deactivates it, then the state */
+int   tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave);   /* test hook: the compositor deactivates it (leave: and the keyboard leaves in the same read), then the state */
 /* the window icon (xdg-toplevel-icon-v1): square premultiplied ARGB images, none = the default icon */
 struct tt_wl_icon_image { int size; std::vector<uint32_t> px; };
 bool  tt_wl_icon_supported(void);

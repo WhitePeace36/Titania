@@ -514,6 +514,10 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
             run "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct (content-type-v1 on swapchain windows)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_CONTENT_TYPE=$ct TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe content
         done
+        for nw in 0 1; do
+            run "wlhints on KWin, pointer on a content-surface (OpenGL) window, TITANIA_TEST_NO_POINTER_WARP=$nw (warp; unlock place through the warp / the content surface's lock hint)" "WLHINTS OK" \
+                env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_NO_POINTER_WARP=$nw TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe glptr
+        done
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null

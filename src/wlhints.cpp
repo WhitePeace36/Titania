@@ -199,19 +199,23 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
 
 /* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none), 1 its shortcuts
  * inhibitor (0 none, 1 inactive, 2 active, 3 none: the user deactivated it; 0x10: the compositor
- * deactivates it now, as its escape shortcut would, then the state), 2 the images of its icon (0 the default icon), 3 its set_icon
+ * deactivates it now, as its escape shortcut would, then the state; 0x11: the same with the keyboard
+ * leaving in the same read, as a compositor may send it on a focus change), 2 the images of its icon (0 the default icon), 3 its set_icon
  * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 0x20 (any h): the icon
- * image sets alive in the process, 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
+ * image sets alive in the process, 0x30: the pointer enters h (as the backend reports it; also
+ * without a Wayland surface), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
     if (what == 0x20) return hooks_on() ? tt_wl_test_icon(nullptr, 2) : -1;
     tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
+    if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
     if (!w || !w->wl) return -1;
     switch (what) {
     case 0: return tt_wl_test_content_type(w->wl);
     case 1: return tt_wl_test_inhibit(w->wl);
-    case 0x10: return tt_wl_test_inhibit_deactivate(w->wl);
+    case 0x10: return tt_wl_test_inhibit_deactivate(w->wl, false);
+    case 0x11: return tt_wl_test_inhibit_deactivate(w->wl, true);
     case 2: return tt_wl_test_icon(w->wl, 0);
     case 3: return tt_wl_test_icon(w->wl, 1);
     case 4: return tt_wl_test_dialog(w->wl);

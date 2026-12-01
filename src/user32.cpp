@@ -1006,6 +1006,7 @@ static void overlay_uncover(tt_window *ov)
     pthread_mutex_unlock(&win_lock);
     for (HWND h : todo) tt_window_redraw_frame(h);
 }
+static tt_window *pointer_window;   /* the top-level window the Wayland pointer is on */
 static WINAPI BOOL tt_DestroyWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
@@ -1035,6 +1036,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (active_hwnd == h) active_hwnd = NULL;
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
+    if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
@@ -1657,7 +1659,14 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v)
     switch (idx) {
     case GWL_WNDPROC: w->proc = (WNDPROC)v; break;
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
-    case GWLP_HWNDPARENT: w->owner = (HWND)v; if (!(w->style & WS_CHILD)) tt_wlhints_owner_changed(w); break;
+    case GWLP_HWNDPARENT:
+        if (w->style & WS_CHILD) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
+        if (v && !tt_window_get((HWND)v)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        /* the new owner must not be owned by the window, nor be it (Windows and Wine's server walk the
+         * owner chain): such an owner is refused and the old one stays */
+        { int n = 0; for (tt_window *o = tt_window_get((HWND)v); o; o = tt_window_get(o->owner))
+            if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
+        w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
     case GWL_ID: w->id = v; break;
     case GWL_STYLE: w->style = (DWORD)v; update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
     case GWL_EXSTYLE: w->exstyle = (DWORD)v; break;
@@ -2523,7 +2532,6 @@ static WPARAM mouse_keys(void)
     if (key_state[0x11] & 0x80) k |= 8; if (key_state[0x04] & 0x80) k |= 0x10; if (key_state[0x05] & 0x80) k |= 0x20; if (key_state[0x06] & 0x80) k |= 0x40;
     return k;
 }
-static tt_window *pointer_window;
 static bool pointer_locked;
 
 static void clamp_clip(void)
@@ -2815,16 +2823,18 @@ static WINAPI BOOL tt_GetCursorPos(POINT *p)
     return TRUE;
 }
 static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
-/* the top-level window under the cursor, cheaply: the locked pointer's window, the capture's, the one
- * the pointer is on, when the cursor is inside it; only else the full lookup (window_from_point
+/* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
+ * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point
  * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */
 static tt_window *cursor_root(void)
 {
-    auto holds = [](tt_window *w) { return w && w->visible && !w->minimized && pt_in(w->rect, cursor_pos) ? w : nullptr; };
+    auto holds = [](tt_window *w) { return w && !w->destroyed && w->visible && !w->minimized && pt_in(w->rect, cursor_pos) ? w : nullptr; };
     tt_window *t = nullptr;
+    /* the pointer's window first: the compositor only takes a warp on the surface that has the pointer
+     * (menu tracking: the capture on the owner, the pointer on the popup) */
     if (pointer_locked) t = holds(pointer_window ? pointer_window : tt_window_get(active_hwnd));
-    if (!t && capture_hwnd) t = holds(tt_window_get(tt_GetAncestor(capture_hwnd, 2 /* GA_ROOT */)));
     if (!t) t = holds(pointer_window);
+    if (!t && capture_hwnd) t = holds(tt_window_get(tt_GetAncestor(capture_hwnd, 2 /* GA_ROOT */)));
     if (!t) t = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
     return t;
 }

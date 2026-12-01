@@ -52,6 +52,7 @@
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include "xdg-dialog-v1-client-protocol.h"
 #include <algorithm>
+#include <deque>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
 
@@ -96,6 +97,7 @@ struct tt_wl_window {
     struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
     bool ksi_active;                                   /* the compositor's last word: active or inactive */
     bool ksi_revoked;                                  /* deactivated by the user in this fullscreen session */
+    unsigned ksi_revoke_batch;                         /* the event-thread read that brought the deactivation */
     /* xdg-toplevel-icon-v1: the images user32 made (kept for every mapping), the icon object and its
      * buffers (alive until the next icon replaces them), whether this toplevel carries one */
     std::vector<tt_wl_icon_image> *icon_images;
@@ -152,6 +154,7 @@ static struct {
     struct zwp_relative_pointer_v1 *relptr;
     struct zwp_pointer_constraints_v1 *constraints;
     struct zwp_locked_pointer_v1 *locked;
+    unsigned batch;                 /* event-thread reads so far (events of one read came together) */
     struct zwp_confined_pointer_v1 *confined;
     struct wl_surface *locked_surface, *confined_surface;   /* what they were made for (replace_surface) */
     struct wp_cursor_shape_manager_v1 *cursor_mgr;
@@ -799,8 +802,9 @@ static void ksi_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
     if (!ww) return;
     tt_wl_lock();
     if (ww->ksi == i) {
-        /* taken back while active and focused: the user's deactivation (not the initial state) */
-        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) ww->ksi_revoked = true;
+        /* taken back while active and focused: the user's deactivation (not the initial state); a
+         * leave in the same read makes it the focus change instead (ksi_focus_lost) */
+        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = wl.batch; }
         ww->ksi_active = false;
         update_inhibit(ww);
     }
@@ -834,12 +838,20 @@ static void update_inhibit(struct tt_wl_window *ww)
 /* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not activated (yet), 2 active, 3 none: the
  * user deactivated it in this fullscreen session */
 int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww ? 0 : ww->ksi ? (ww->ksi_active ? 2 : 1) : ww->ksi_revoked ? 3 : 0; }
-/* test hook: the compositor deactivates ww's inhibitor (what its escape shortcut does), then the state */
-int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww)
+/* under the lock: ww lost the keyboard. A deactivation that came in the same read was part of the
+ * focus change (a compositor may send it before the leave), not the user's choice */
+static void ksi_focus_lost(struct tt_wl_window *ww)
+{
+    if (ww && ww->ksi_revoked && ww->ksi_revoke_batch == wl.batch) ww->ksi_revoked = false;
+}
+/* test hook: the compositor deactivates ww's inhibitor (what its escape shortcut does), then the state;
+ * leave: and the keyboard leaves ww in the same read */
+int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
 {
     if (!ww) return 0;
     tt_wl_lock();
     if (ww->ksi) ksi_inactive(ww, ww->ksi);
+    if (leave) { ksi_focus_lost(ww); update_inhibit(ww); }
     tt_wl_unlock();
     return tt_wl_test_inhibit(ww);
 }
@@ -938,21 +950,25 @@ int tt_wl_test_icon(struct tt_wl_window *ww, int what)
 static struct { struct xdg_wm_dialog_v1 *mgr; std::vector<struct tt_wl_window *> owned; } dlg;
 /* a toplevel that can be a parent: xdg-shell takes a parent that is not mapped for none */
 static bool toplevel_mapped(struct tt_wl_window *p) { return p && p->top && !p->is_popup && p->shown && p->configured; }
+static void apply_left_out(void);
 /* under the lock: the parent and dialog state on ww's current toplevel */
 static void apply_dialog(struct tt_wl_window *ww)
 {
     if (!ww->top || ww->is_popup) return;
     bool changed = false;
     struct tt_wl_window *p = ww->owner_ww != ww && toplevel_mapped(ww->owner_ww) ? ww->owner_ww : NULL;
-    /* never a cycle (the fatal invalid_parent): Windows tolerates owner chains that come back to the
-     * window, the link that would close one is left out. The chain is what the compositor has now. */
+    /* never a cycle (the fatal invalid_parent). user32 refuses owner cycles as Windows does, but an owner
+     * given as a child control still makes one here (B owned by a control of A, A owned by B): the
+     * link that would close it is left out, and sent once the chain no longer cycles. The chain is
+     * what the compositor has now. */
     int depth = 0;
     for (struct tt_wl_window *a = p; a; a = a->parent_sent)
         if (a == ww || ++depth > 64) { p = NULL; break; }
     unsigned gen = p ? p->map_gen : 0;
+    bool reparented = false;
     if (p != ww->parent_sent || gen != ww->parent_gen) {   /* by mapping, not by proxy address (reused) */
         xdg_toplevel_set_parent(ww->top, p ? p->top : NULL);
-        ww->parent_sent = p; ww->parent_gen = gen; changed = true;
+        ww->parent_sent = p; ww->parent_gen = gen; changed = reparented = true;
     }
     bool want = dlg.mgr && (ww->want_dialog || ww->want_modal) && p;
     if (want && !ww->dialog) { ww->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dlg.mgr, ww->top); ww->modal_sent = false; changed = true; }
@@ -962,6 +978,25 @@ static void apply_dialog(struct tt_wl_window *ww)
         ww->modal_sent = ww->want_modal; changed = true;
     }
     if (changed && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    if (reparented) apply_left_out();
+}
+/* under the lock: a parent changed, so a link left out for a cycle may be possible now */
+static void apply_left_out(void)
+{
+    static bool busy;
+    if (busy) return;
+    busy = true;
+    for (int round = 0; round < 8; round++) {
+        bool any = false;
+        for (struct tt_wl_window *c : dlg.owned)
+            if (c->top && c->owner_ww != c && toplevel_mapped(c->owner_ww) && c->parent_sent != c->owner_ww) {
+                struct tt_wl_window *was = c->parent_sent;
+                apply_dialog(c);
+                any |= c->parent_sent != was;
+            }
+        if (!any) break;
+    }
+    busy = false;
 }
 /* under the lock: the toplevel goes (hidden, destroyed); the dialog object must go first */
 static void drop_dialog(struct tt_wl_window *ww)
@@ -1118,7 +1153,8 @@ static void create_roles(struct tt_wl_window *ww)
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
         xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
-    } else if (ww->maximized) xdg_toplevel_set_maximized(ww->top);
+    }
+    if (ww->maximized) xdg_toplevel_set_maximized(ww->top);   /* also under fullscreen: back to it after */
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
     apply_icon(ww);
     ww->parent_sent = NULL; ww->parent_gen = 0; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
@@ -1324,11 +1360,12 @@ static void stop_repeat(void);
  * on KWin), and letting go of the lock meanwhile let a concurrent show slip in. So the window gets
  * a fresh wl_surface with its own objects and role objects, ready for the next show; the queued
  * commits go with the old surface. Mapped state that hangs off the surface moves along: the
- * content subsurface, a pointer lock or confinement, an idle inhibitor. The window loses pointer
+ * content subsurface, a pointer lock or confinement, an idle inhibitor, the content type. The window loses pointer
  * and keyboard focus here, not by the compositor's leave events (they may come after the old
  * surface is gone, naming no surface); the old surface names no window from now on, so late
  * events for it change nothing. Returns what focus was lost: 1 pointer, 2 keyboard (the caller
  * tells user32 once it has let go of the lock). */
+static void content_type_swapchain(struct tt_wl_window *ww);
 static int replace_surface(struct tt_wl_window *ww)
 {
     struct wl_surface *old = ww->surface;
@@ -1363,6 +1400,7 @@ static int replace_surface(struct tt_wl_window *ww)
     }
     if (wl.locked && wl.locked_surface == old) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; wl.locked_surface = NULL; }
     update_lock();   /* follows the focus (and the lock's surface) */
+    if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; content_type_swapchain(ww); }   /* the content type moves too */
     wl_callback_add_listener(wl_display_sync(wl.display), &old_surface_listener, o);
     return lost;
 }
@@ -1850,7 +1888,9 @@ static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_lo
  * The compositor answers a warp with a motion event to the new place, and motion it sent before it
  * handled the warp is still on its way: either would move user32's cursor back (a mouse-look game
  * recentring every frame would see that as movement). So after a warp, motion is dropped until the
- * warp's own motion came or a wl_display.sync sent behind the warp returns. The syncs come on a queue
+ * last warp's own motion came or a wl_display.sync sent behind the warp returns. Warps in flight are
+ * matched in order: a motion to an older warp's place only ends that one (alternating warps between
+ * two places would otherwise take the echo of the one before last for the last one's). The syncs come on a queue
  * of their own, dispatched under the Wayland lock, so a reply can never beat its listener.
  * That queue is dispatched after the default queue of the same read, so real motion that arrived in
  * the same batch behind the sync is dropped too (the order between the two queues is lost after the
@@ -1864,19 +1904,26 @@ static struct {
     struct wl_display *wrapper;       /* the display on that queue */
     int pending;                      /* warps whose sync has not returned (atomic) */
     bool seen;                        /* the last warp's own motion came (atomic) */
-    struct tt_wl_window *target;      /* the last warp: window and application coordinates */
-    double tx, ty;
+    struct warp_rec { struct tt_wl_window *ww; double x, y; };
+    std::deque<warp_rec> fifo;        /* the warps in flight, oldest first (window, application coordinates) */
+    size_t echoed;                    /* the first `echoed` of them had their motion */
     struct tt_wl_window *lock_ww;     /* the locked pointer's window, whether it locks the content surface */
     bool lock_vk;
     struct tt_wl_window *hint_ww;     /* the cursor position while locked: where the pointer goes on unlock */
     double hint_x, hint_y;
+    bool hint_vk_pending;             /* a hint on the content surface not committed by us */
     int warps, hints;                 /* test hooks: requests sent */
 } pw;
 static void warp_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)d; (void)t;
     wl_callback_destroy(cb);
-    if (__atomic_sub_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL) <= 0) { __atomic_store_n(&pw.pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE); }
+    /* under the lock (warp_dispatch): the oldest warp is over */
+    if (!pw.fifo.empty()) { pw.fifo.pop_front(); if (pw.echoed) pw.echoed--; }
+    if (__atomic_sub_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL) <= 0) {
+        __atomic_store_n(&pw.pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE);
+        pw.fifo.clear(); pw.echoed = 0;
+    }
 }
 static const struct wl_callback_listener warp_done_listener = { warp_done };
 /* application coordinates of a window's surface -> surface-local coordinates of its surface (vk:
@@ -1898,7 +1945,7 @@ static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
     wp_pointer_warp_v1_warp_pointer(pw.mgr, ww->surface, wl.pointer, wl_fixed_from_double(sx), wl_fixed_from_double(sy), wl.pointer_serial);
     struct wl_callback *cb = wl_display_sync(pw.wrapper);
     wl_callback_add_listener(cb, &warp_done_listener, NULL);
-    pw.target = ww; pw.tx = ax; pw.ty = ay;
+    pw.fifo.push_back({ ww, ax, ay });
     __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE);
     __atomic_add_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL);
     pw.warps++;
@@ -1920,6 +1967,7 @@ bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
                 /* double-buffered: the content surface's next frame applies it (Mesa's WSI owns its
                  * commits); our own surface is committed here */
                 if (!pw.lock_vk && ww->configured && ww->shown) wl_surface_commit(ww->surface);
+                else if (pw.lock_vk) pw.hint_vk_pending = true;
                 pw.hints++;
                 sent = true;
             }
@@ -1935,7 +1983,12 @@ static bool warp_swallow(struct tt_wl_window *ww, wl_fixed_t x, wl_fixed_t y)
     if (!__atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&pw.seen, __ATOMIC_ACQUIRE)) return false;
     double ax, ay; map_pointer(ww, x, y, &ax, &ay);
     tt_wl_lock();
-    if (ww == pw.target && fabs(ax - pw.tx) < 1.0 && fabs(ay - pw.ty) < 1.0) __atomic_store_n(&pw.seen, true, __ATOMIC_RELEASE);   /* the warp's own motion */
+    for (size_t i = pw.echoed; i < pw.fifo.size(); i++)   /* the motion of warp i (the ones before it gave none) */
+        if (pw.fifo[i].ww == ww && fabs(ax - pw.fifo[i].x) < 1.0 && fabs(ay - pw.fifo[i].y) < 1.0) {
+            pw.echoed = i + 1;
+            if (pw.echoed == pw.fifo.size()) __atomic_store_n(&pw.seen, true, __ATOMIC_RELEASE);   /* the last warp's own motion */
+            break;
+        }
     tt_wl_unlock();
     return true;
 }
@@ -1948,7 +2001,7 @@ static void warp_dispatch(void)
 }
 static void warp_forget(struct tt_wl_window *ww)
 {
-    if (pw.target == ww) pw.target = NULL;
+    for (decltype(pw.fifo)::value_type &r : pw.fifo) if (r.ww == ww) r.ww = NULL;
     if (pw.lock_ww == ww) pw.lock_ww = NULL;
     if (pw.hint_ww == ww) pw.hint_ww = NULL;
 }
@@ -1965,12 +2018,17 @@ static void update_lock(void)
      * closed the connection: KWin's virtual backend has no pointer) */
     bool want = wl.want_lock && f && f->surface && wl.constraints && wl.pointer;
     if (want && !wl.locked) {
-        pw.lock_ww = f; pw.lock_vk = f->vk_surface != NULL; pw.hint_ww = NULL;
+        pw.lock_ww = f; pw.lock_vk = f->vk_surface != NULL; pw.hint_ww = NULL; pw.hint_vk_pending = false;
         wl.locked_surface = f->vk_surface ? f->vk_surface : f->surface;
         wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, wl.locked_surface, wl.pointer, NULL,
                                                           ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);
     } else if (!want && wl.locked) {
+        /* a hint on the content surface waits for its next commit, which Mesa's WSI makes with the next
+         * frame: without pointer-warp nothing else puts the pointer there, so it is committed now (desync
+         * subsurface: only pending state, a frame Mesa attached is shown a moment earlier at most) */
+        if (pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface) wl_surface_commit(pw.lock_ww->vk_surface);
+        pw.hint_vk_pending = false;
         zwp_locked_pointer_v1_destroy(wl.locked);
         wl.locked = NULL;
         /* the hint may never have been committed (no frame since): the warp puts the pointer there */
@@ -2129,6 +2187,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ngrab) { keyboard_grabbed_away = true; return; }   /* to our own menu: the window stays active */
     if (ww && ww->win) tt_user_on_focus(ww->win, false);
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    tt_wl_lock(); ksi_focus_lost(ww); tt_wl_unlock();
     update_inhibit(ww);
     update_lock();
 }
@@ -2675,7 +2734,10 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
         wl.pace_avail |= TT_PACE_TIME;
         if ((wl.pace_modes & TT_PACE_TIME) || wl.pace_track) wl.timing_mgr = BIND(wp_commit_timing_manager_v1_interface, 1);
     }
-    else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
+    else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_POINTER_WARP");   /* tests: a compositor without it */
+        if (!(h && h[0] == '1' && n && n[0] == '1')) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
+    }
     else if (!strcmp(iface, wp_content_type_manager_v1_interface.name)) ct.mgr = BIND(wp_content_type_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name)) ks.mgr = BIND(zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
     else if (!strcmp(iface, xdg_wm_dialog_v1_interface.name)) dlg.mgr = BIND(xdg_wm_dialog_v1_interface, 1);
@@ -2694,6 +2756,7 @@ static void *event_thread(void *p)
     pthread_setname_np(pthread_self(), "tt-wayland");
     int fd = wl_display_get_fd(wl.display);
     for (;;) {
+        tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
         while (wl_display_prepare_read(wl.display) != 0) wl_display_dispatch_pending(wl.display);
         warp_dispatch();   /* replies another thread's read put on the warp queue (nobody reads without us now) */
         wl_display_flush(wl.display);
