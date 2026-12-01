@@ -160,10 +160,38 @@ static void cmd_eos_boot(int on, int own_dir)
     if (status != 42 << 8) printf("  the game process ended with wait status %#x\n", status);
 }
 
+/* wine_get_version (DECISION 19): ntdll resolves it only with TITANIA_ANTICHEAT=1, the string says "Titania", and
+ * no export directory lists it (programs that scan the table for Wine names must not see it) */
+static int listed(HMODULE m, const char *name)
+{
+    BYTE *b = (BYTE *)m;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *d = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!d->VirtualAddress) return -1;
+    IMAGE_EXPORT_DIRECTORY *e = (IMAGE_EXPORT_DIRECTORY *)(b + d->VirtualAddress);
+    DWORD *names = (DWORD *)(b + e->AddressOfNames);
+    for (DWORD i = 0; i < e->NumberOfNames; i++) if (!strcmp((char *)b + names[i], name)) return 1;
+    return 0;
+}
+static void cmd_winever(int on)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll"), k32 = GetModuleHandleA("kernel32.dll");
+    SetLastError(0xdeadbeef);
+    const char *(__cdecl *f)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_version");
+    if (on) CHECK(f && !strcmp(f(), "10.0 (Titania)"));
+    else CHECK(!f && GetLastError() == ERROR_PROC_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetProcAddress(k32, "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);   /* ntdll only */
+    CHECK(!GetProcAddress(nt, "WINE_GET_VERSION"));                                               /* names are case-sensitive */
+    CHECK(listed(nt, "wine_get_version") == 0 && listed(nt, "NtClose") == 1);
+    CHECK(listed(k32, "wine_get_version") == 0);
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "load") && i + 2 < argc) { cmd_load(argv[i + 1], argv[i + 2]); i += 2; }
+        else if (!strcmp(argv[i], "winever") && i + 1 < argc) { cmd_winever(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }
         else if (!strcmp(argv[i], "eos-parent") && i + 2 < argc) {
             SetEnvironmentVariableA("UPLAY_ARGUMENTS", "-upc_arg \"x y\"");

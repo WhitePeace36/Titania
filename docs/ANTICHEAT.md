@@ -61,9 +61,11 @@ Newer EAC titles use the EOS variant: the game starts through "Easy Anti-Cheat B
 (`start_protected_game.exe`, usually renamed to the game's name) and ships `EOSSDK-Win64-Shipping.dll`;
 there is no `EasyAntiCheat_x64.dll` and no `.so` in the game directory, and the Proton runtime's
 bridge is not involved. The bootstrapper and the EOS SDK decide by themselves whether they run on Wine:
-both look for ntdll's `wine_get_version`. Titania does not export it, because Titania is not Wine and
-does not claim to be. So on Titania the bootstrapper takes its Windows path, which needs the EAC
-Windows service and kernel driver, and that cannot work.
+both look for ntdll's `wine_get_version`. Without it the bootstrapper takes its Windows path, which needs
+the EAC Windows service and kernel driver, and that cannot work. So with `TITANIA_ANTICHEAT=1` (and only
+then; maintainer decision 19) `GetProcAddress(ntdll, "wine_get_version")` resolves to a function that
+returns `"10.0 (Titania)"`; it is never listed in an export directory and kernel32 does not resolve it.
+Whether Epic's runtime path then works on Titania is not verified.
 
 What Titania does for the bootstrapper (it is detected by product name or file name) is only what is
 true of Titania anyway: Linux system calls issued by Windows code run as Linux system calls, a game the

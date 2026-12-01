@@ -50,6 +50,13 @@ out=$(run "$H" TITANIA_ANTICHEAT=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe loa
 ck "TITANIA_ANTICHEAT=0 is off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$H" TITANIA_ANTICHEAT=yes PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
 ck "only TITANIA_ANTICHEAT=1 turns it on" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 1b. wine_get_version (DECISION 19): absent when off, "10.0 (Titania)" when on, never in an export directory
+for v in "" TITANIA_ANTICHEAT=0 TITANIA_ANTICHEAT=yes; do
+    out=$(run "$EMPTY" $v -- anticheat.exe winever 0)
+    ck "wine_get_version absent with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+done
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe winever 1)
+ck "wine_get_version with TITANIA_ANTICHEAT=1 (ntdll only, not listed)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 # 2. on, runtime from PROTON_EAC_RUNTIME: the bridge, its Linux half beside it, the game's Linux library through it
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_EAC_RUNTIME="$RT/" -- anticheat.exe load "$DLL" bridge)
 ck "bridge from PROTON_EAC_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton EasyAntiCheat Runtime" "$T/err"'

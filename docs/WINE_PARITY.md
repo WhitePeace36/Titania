@@ -130,7 +130,8 @@ Fixed on the way: the marshal functions called Titania's own IStream implementat
 streams (the interface had internal linkage, so GCC devirtualised the calls; now `src/istream.h`).
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
-behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
+behaviour); only with `TITANIA_ANTICHEAT=1` does ntdll's GetProcAddress resolve it, for EOS Easy Anti-Cheat
+(docs/ANTICHEAT.md). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
 between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan windows itself.
 
 ## Next, by census weight (import references / missing functions)
