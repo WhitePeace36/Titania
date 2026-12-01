@@ -1040,6 +1040,22 @@ int main(int argc, char **argv)
         el = GetTickCount() - t0;
         CHECK(el >= 200 && el < 2000);                                                      /* SND_SYNC: played to the end */
         CHECK(!PlaySoundW(L"no_such_file.wav", NULL, SND_FILENAME | SND_NODEFAULT));
+        /* SND_ALIAS falls back to a file of that name; a file name without an extension gets ".wav", one
+         * ending with a dot does not (Wine's wave.c; bugs: no fallback, not found). Started and stopped. */
+        {
+            WCHAR full[MAX_PATH], *dot;
+            GetFullPathNameW(L"winmm_tone.wav", MAX_PATH, full, NULL);
+            CHECK(PlaySoundW(full, NULL, SND_ALIAS | SND_ASYNC | SND_NODEFAULT));
+            PlaySoundW(NULL, NULL, 0);
+            dot = wcsrchr(full, '.');
+            *dot = 0;
+            CHECK(PlaySoundW(full, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT));
+            PlaySoundW(NULL, NULL, 0);
+            CHECK(PlaySoundW(L"winmm_tone", NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT));   /* relative, too */
+            PlaySoundW(NULL, NULL, 0);
+            dot[0] = '.'; dot[1] = 0;
+            CHECK(!PlaySoundW(full, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT));
+        }
         CHECK(!PlaySoundW(L"NoSuchAlias", NULL, SND_ALIAS | SND_NODEFAULT));
         CHECK(!PlaySoundW((LPCWSTR)SND_ALIAS_SYSTEMASTERISK, NULL, SND_ALIAS_ID | SND_NODEFAULT));   /* no sound scheme in the prefix */
         CHECK(!PlaySoundW(L"NOSUCH", GetModuleHandleW(NULL), SND_RESOURCE | SND_NODEFAULT));

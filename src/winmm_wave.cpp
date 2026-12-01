@@ -1131,7 +1131,10 @@ bool read_file(const WCHAR *name, std::vector<BYTE> &out)
     HANDLE h = create(name, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) {   /* not in the current directory: the search path, like Windows */
         WCHAR path[1024];
-        if (!api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, nullptr, 1024, path, nullptr))
+        /* a name without an extension gets ".wav" (Windows; Wine's wave.c; bug: not found); one that
+         * ends with a dot has an (empty) extension and does not */
+        const WCHAR wav[] = { '.', 'w', 'a', 'v', 0 };
+        if (!api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, wav, 1024, path, nullptr))
             return false;
         h = create(path, 0x80000000, 1, nullptr, 3, 0, nullptr);
         if (h == (HANDLE)(LONG_PTR)-1) return false;
@@ -1199,7 +1202,7 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, std::vector<BYTE> &
         return false;
     }
     if ((ULONG_PTR)name < 0x10000) return false;   /* an id without SND_ALIAS_ID/SND_RESOURCE names nothing (it crashed) */
-    if (flags & SND_ALIAS) return read_alias(name, out);
+    if (flags & SND_ALIAS) return read_alias(name, out) || read_file(name, out);   /* an alias, else a file (Windows; bug: no fallback) */
     if (flags & SND_FILENAME) return read_file(name, out);
     return read_alias(name, out) || read_file(name, out);   /* neither: an alias, else a file name */
 }
