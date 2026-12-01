@@ -544,31 +544,52 @@ tt_module *tt_find_module_by_addr(const void *addr)
     return NULL;
 }
 
-/* The export directory of the 32-bit builtin ntdll, kernel32 and kernelbase: every name
- * GetProcAddress resolves for the DLL from the export tables (its own, its group host's, then its
- * group's: the order of builtin_lookup_scan), sorted as the format wants, each with that address.
- * Programs that walk a base DLL's export table themselves find their way: Microsoft's Layer for
- * Unicode (unicows.lib, linked into installers of the 2000s such as the VC++ 2008
- * redistributable's install.exe) decides "Windows NT" by finding LdrUnloadDll in ntdll's export
- * directory and otherwise loads unicows.dll (bug: without a directory every W function of such a
- * program failed, its CRT with R6009); packers look LoadLibraryA and GetProcAddress up in
- * kernel32's. The other builtins stay headers only (a directory costs its build time and pages in
- * every process). An RVA holds 32 bits: on x86-64 the functions (the Linux binary's text) are out
- * of an image's reach, so 64-bit builtins have no directory. Ordinal-only exports ("#N") are left
- * out; numbers are positions. */
+/* The export directory of the 32-bit builtin ntdll, kernel32 and kernelbase: the names GetProcAddress
+ * resolves for the DLL through the export tables, in the order builtin_lookup_uncached tries them
+ * (the DLL's own tables, its group host's, its group's; kernel32 without the kernelbase-only names
+ * GetProcAddress refuses; ntdll's C-runtime subset from msvcrt; kernelbase's shlwapi names), sorted as
+ * the format wants, each with the address GetProcAddress returns. Programs that walk a base DLL's
+ * export table themselves find their way: Microsoft's Layer for Unicode (unicows.lib, linked into
+ * installers of the 2000s such as the VC++ 2008 redistributable's install.exe) decides "Windows NT"
+ * by finding LdrUnloadDll in ntdll's export directory and otherwise loads unicows.dll (bug: without a
+ * directory every W function of such a program failed, its CRT with R6009); packers look
+ * LoadLibraryA and GetProcAddress up in kernel32's. Almost no program reads it, so it is built on
+ * first access (review 73b M1: built eagerly it cost every 32-bit process ~2.5 ms and 210 KB): the
+ * pages are reserved PROT_NONE, and the first read faults into tt_lazy_export_dir (seh32.cpp's fault
+ * handler; VirtualQuery, VirtualProtect, IsBadReadPtr and ReadProcessMemory build it first too).
+ * The other builtins stay headers only. An RVA holds 32 bits: on x86-64 the functions (the Linux
+ * binary's text) are out of an image's reach, so 64-bit builtins have no directory. Ordinal-only
+ * exports ("#N") and the "_o_" aliases are left out; ordinals are positions (Base 1) and
+ * GetProcAddress by ordinal does not resolve them (Windows' numbers differ per build anyway). */
+static bool is_kernelbase_only(const char *name);
+static bool has_export_dir(const char *lname)
+{
+    return !TT_64 && (!strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase"));
+}
+/* the exports builtin_lookup_scan(dll) finds, in its order (first wins) */
+static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bool (*keep)(const char *))
+{
+    const char *group = builtin_group(lname);
+    for (int pass = 0; pass < 3; pass++)
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            bool take = pass == 0 ? !strcmp(t->dll, lname)
+                      : pass == 1 ? group && strcmp(group, lname) && !strcmp(t->dll, group)
+                      : group && builtin_group(t->dll) && !strcmp(builtin_group(t->dll), group);
+            if (!take) continue;
+            for (size_t i = 0; i < t->count; i++)
+                if (t->exports[i].name[0] != '#' && t->exports[i].fn && (!keep || keep(t->exports[i].name))) ex.push_back(&t->exports[i]);
+        }
+}
+static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n); }
+static bool ntdll_crt_name(const char *n) { return n[0] == '_' || (n[0] >= 'a' && n[0] <= 'z'); }
 static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
 {
     std::vector<uint8_t> out;
-    if (TT_64 || (strcmp(lname, "ntdll") && strcmp(lname, "kernel32") && strcmp(lname, "kernelbase"))) return out;
-    const char *group = builtin_group(lname);
+    if (!has_export_dir(lname)) return out;
     std::vector<const tt_export *> ex;
-    for (int pass = 0; pass < 3; pass++)   /* stable: a name keeps the first pass (and table) that has it */
-        for (tt_export_table *t = export_tables; t; t = t->next) {
-            const char *tg = builtin_group(t->dll);
-            bool take = pass == 0 ? !strcmp(t->dll, lname) : pass == 1 ? group && !strcmp(t->dll, group) : group && tg && !strcmp(tg, group);
-            if (!take) continue;
-            for (size_t i = 0; i < t->count; i++) if (t->exports[i].name[0] != '#' && t->exports[i].fn) ex.push_back(&t->exports[i]);
-        }
+    scan_order(lname, ex, !strcmp(lname, "kernel32") ? not_kernelbase_only : nullptr);
+    if (!strcmp(lname, "ntdll")) scan_order("msvcrt", ex, ntdll_crt_name);
+    if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", ex, nullptr);
     if (ex.empty()) return out;
     /* one entry per name: the one GetProcAddress takes */
     std::stable_sort(ex.begin(), ex.end(), [](const tt_export *a, const tt_export *b) { return strcmp(a->name, b->name) < 0; });
@@ -586,7 +607,7 @@ static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
     for (size_t i = 0; i < n; i++) {
         uint32_t name_rva = at + (uint32_t)so;
         uint16_t ord = (uint16_t)i;
-        uint32_t fn = (uint32_t)(uintptr_t)ex[i]->fn;   /* absolute: builtin_module makes it an RVA */
+        uint32_t fn = (uint32_t)(uintptr_t)ex[i]->fn;   /* absolute: the builder makes it an RVA */
         memcpy(out.data() + (funcs - at) + 4 * i, &fn, 4);
         memcpy(out.data() + (names - at) + 4 * i, &name_rva, 4);
         memcpy(out.data() + (ords - at) + 2 * i, &ord, 2);
@@ -595,6 +616,53 @@ static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
         so += l;
     }
     return out;
+}
+
+/* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), built once */
+enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000 };
+struct lazy_dir { uint8_t *base; const char *lname; int state; };   /* state: 0 reserved, 1 building, 2 built */
+static lazy_dir lazy_dirs[3];
+static int lazy_dir_count;
+static void lazy_dir_build(lazy_dir &d)
+{
+    size_t span = LAZY_DIR_END - LAZY_DIR_AT;
+    std::vector<uint8_t> dir = builtin_export_dir(d.lname, LAZY_DIR_AT);
+    if (dir.size() > span) { tt_log("%s.dll: export directory of %zu bytes does not fit its %zu reserved\n", d.lname, dir.size(), span); dir.clear(); }
+    uint8_t *p = (uint8_t *)mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) { mprotect(d.base + LAZY_DIR_AT, span, PROT_READ); return; }   /* an empty directory */
+    if (!dir.empty()) {
+        memcpy(p, dir.data(), dir.size());
+        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)p;
+        uint32_t *funcs = (uint32_t *)(p + (ed->AddressOfFunctions - LAZY_DIR_AT));
+        for (DWORD i = 0; i < ed->NumberOfFunctions; i++) funcs[i] -= (uint32_t)(uintptr_t)d.base;   /* base + RVA wraps to the function */
+    }
+    mprotect(p, span, PROT_READ);
+    /* into place in one step: a reader on another thread sees the reservation or the whole directory */
+    if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, d.base + LAZY_DIR_AT) == MAP_FAILED) {
+        munmap(p, span);
+        mprotect(d.base + LAZY_DIR_AT, span, PROT_READ);
+    }
+}
+/* [addr, addr + len) touches a directory not built yet: build it (true: the caller may retry the access).
+ * Runs in the fault handler of a thread that read the directory: no locks, the export tables are fixed. */
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
+{
+    int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+    const uint8_t *a = (const uint8_t *)addr;
+    bool hit = false;
+    for (int i = 0; i < n; i++) {
+        lazy_dir &d = lazy_dirs[i];
+        if (a >= d.base + LAZY_DIR_END || (len ? a + len : a + 1) <= d.base + LAZY_DIR_AT || a + len < a) continue;
+        int st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE);
+        if (st == 2) continue;   /* built: a fault there is a real one (a write) */
+        int zero = 0;
+        if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lazy_dir_build(d);
+            __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
+        } else while (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+        hit = true;
+    }
+    return hit;
 }
 
 /* A builtin module gets a small fake image (valid MZ/PE headers; the 32-bit base DLLs an export
@@ -606,10 +674,10 @@ static tt_module *builtin_module(const char *lname_noext)
     snprintf(m->name, sizeof m->name, "%s.dll", lname_noext);
     m->builtin = true;
     m->builtin_group = builtin_group(lname_noext);
-    const uint32_t dir_at = 0x400;
-    std::vector<uint8_t> dir = builtin_export_dir(lname_noext, dir_at);
-    m->size = dir.empty() ? 0x1000 : (dir_at + dir.size() + 0xFFF) & ~(size_t)0xFFF;
-    m->base = ((uint8_t*)mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    bool dir = has_export_dir(lname_noext) && lazy_dir_count < 3;
+    m->size = dir ? (size_t)LAZY_DIR_END : 0x1000;
+    m->base = ((uint8_t*)mmap(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (dir ? MAP_NORESERVE : 0), -1, 0));
+    if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
     dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;
     IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(m->base + 0x40));
@@ -617,16 +685,15 @@ static tt_module *builtin_module(const char *lname_noext)
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
     nt->OptionalHeader.Magic = PE_MAGIC; nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)(uintptr_t)m->base;
     nt->OptionalHeader.SizeOfImage = (DWORD)m->size; nt->OptionalHeader.MajorOperatingSystemVersion = 10;
-    if (!dir.empty()) {
-        memcpy(m->base + dir_at, dir.data(), dir.size());
-        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(m->base + dir_at);
-        uint32_t *funcs = (uint32_t *)(m->base + ed->AddressOfFunctions);
-        for (DWORD i = 0; i < ed->NumberOfFunctions; i++) funcs[i] -= (uint32_t)(uintptr_t)m->base;   /* base + RVA wraps to the function */
+    if (dir) {   /* the directory's size is the reservation: its end is zeros */
         nt->OptionalHeader.NumberOfRvaAndSizes = 16;
-        nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = dir_at;
-        nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (DWORD)dir.size();
+        nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
+        nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = LAZY_DIR_END - LAZY_DIR_AT;
+        lazy_dirs[lazy_dir_count].base = m->base;
+        lazy_dirs[lazy_dir_count].lname = !strcmp(lname_noext, "ntdll") ? "ntdll" : !strcmp(lname_noext, "kernel32") ? "kernel32" : "kernelbase";
+        __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
     }
-    mprotect(m->base, m->size, PROT_READ);
+    mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
     snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s", m->name);
     m->win_path = tt_u2w(wp, -1);

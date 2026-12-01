@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 #include <sys/mman.h>
 #include <time.h>
 #include <wctype.h>
@@ -675,6 +676,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     if (!pid) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+    if (got != (ssize_t)n && pid == getpid() && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
     if (got != (ssize_t)n) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
@@ -1182,7 +1184,8 @@ bool tt_mem_readable(const void *p, size_t n)
     for (size_t off = 0; off < n; ) {
         size_t k = n - off < sizeof buf ? n - off : sizeof buf;
         struct iovec l = { buf, k }, r = { (void *)((const char *)p + off), k };
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k) return false;
+        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k &&
+            (!tt_lazy_export_dir(r.iov_base, k) || process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k)) return false;   /* a builtin's export directory: built on first read */
         off += k;
     }
     return true;

@@ -881,9 +881,40 @@ static void *export_by_walk(HMODULE m, const char *name, DWORD *in_dir)
     }
     return NULL;
 }
+/* review 73b L1: every name in the directory is one GetProcAddress resolves, to the same address */
+static void export_dir_matches_getprocaddress(HMODULE m)
+{
+    BYTE *b = (BYTE *)m;
+    IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    DWORD bad = 0;
+    const char *first = NULL;
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+        const char *n = (const char *)b + names[i];
+        if ((void *)GetProcAddress(m, n) != (void *)(b + funcs[ords[i]])) { bad++; if (!first) first = n; }
+    }
+    CHECK(ed->NumberOfNames > 500 && !bad);
+    if (bad) printf("  %lu names of the directory differ from GetProcAddress, first %s\n", bad, first);
+}
 static void test_builtin_export_dir(void)
 {
 #ifndef _WIN64
+    /* review 73b M1: the directory is built on first access. Before any read it must not look unreadable to
+     * VirtualQuery or IsBadReadPtr (both build it first) */
+    {
+        BYTE *b = (BYTE *)LoadLibraryA("kernelbase.dll");
+        IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+        DWORD va = h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(va && VirtualQuery(b + va, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READONLY);
+        BYTE *n = (BYTE *)GetModuleHandleA("ntdll.dll");
+        h = (IMAGE_NT_HEADERS *)(n + ((IMAGE_DOS_HEADER *)n)->e_lfanew);
+        va = h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        CHECK(va && !IsBadReadPtr(n + va, sizeof(IMAGE_EXPORT_DIRECTORY)));
+    }
     static const struct { const char *dll, *name; } want[] = { { "ntdll.dll", "LdrUnloadDll" }, { "ntdll.dll", "RtlInitUnicodeString" },
         { "ntdll.dll", "NtClose" }, { "kernel32.dll", "GetEnvironmentStringsW" }, { "kernel32.dll", "CreateFileW" }, { "kernel32.dll", "LoadLibraryA" },
         { "kernel32.dll", "GetProcAddress" }, { "kernelbase.dll", "CreateFileW" } };
@@ -908,6 +939,19 @@ static void test_builtin_export_dir(void)
     int sorted = 1;
     for (DWORD i = 1; i < ed->NumberOfNames; i++) if (strcmp((const char *)b + names[i - 1], (const char *)b + names[i]) >= 0) sorted = 0;
     CHECK(sorted);
+    /* review 73b L1: kernel32's directory lacked nothing GetProcAddress refuses (kernelbase-only names), ntdll's
+     * lacked the C-runtime subset and kernelbase's the shlwapi names that GetProcAddress resolves */
+    CHECK(!GetProcAddress(k, "AccessCheck") && !export_by_walk(k, "AccessCheck", &in_dir));
+    static const struct { const char *dll, *name; } extra[] = { { "ntdll.dll", "memcpy" }, { "ntdll.dll", "_vsnprintf" },
+        { "ntdll.dll", "strlen" }, { "ntdll.dll", "_wcsicmp" }, { "kernelbase.dll", "PathFileExistsW" }, { "kernelbase.dll", "StrCmpIW" } };
+    for (unsigned i = 0; i < sizeof extra / sizeof extra[0]; i++) {
+        HMODULE m = GetModuleHandleA(extra[i].dll);
+        void *p = m ? export_by_walk(m, extra[i].name, &in_dir) : NULL;
+        CHECK(p && p == (void *)GetProcAddress(m, extra[i].name));
+    }
+    export_dir_matches_getprocaddress(GetModuleHandleA("ntdll.dll"));
+    export_dir_matches_getprocaddress(k);
+    export_dir_matches_getprocaddress(GetModuleHandleA("kernelbase.dll"));
     CHECK(GetModuleHandleA("user32.dll") || LoadLibraryA("user32.dll"));   /* other builtins: headers only, and that must not crash a walker */
     CHECK(!export_by_walk(GetModuleHandleA("user32.dll"), "MessageBoxW", &in_dir));
 #endif

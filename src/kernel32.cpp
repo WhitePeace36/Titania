@@ -398,8 +398,10 @@ static DWORD host_prot(const void *a)
     fclose(f);
     return r;
 }
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
+    tt_lazy_export_dir(addr, size ? size : 1);   /* a builtin's export directory not built yet: its real contents first */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
@@ -478,6 +480,7 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
 {
     if (len < sizeof *mbi) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     memset(mbi, 0, sizeof *mbi);
+    tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
     mem_lock_enter();
     int i = region_find(addr);
     if (i >= 0) {

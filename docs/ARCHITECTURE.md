@@ -154,10 +154,15 @@ resolves imports, applies section protections, and handles:
 - **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
   answer per `dll!name`; ordinals only resolve in their own DLL's tables.
 - **Builtin images.** A builtin module is a small fake image (MZ/PE headers). The 32-bit ntdll,
-  kernel32 and kernelbase also carry an export directory with every name GetProcAddress resolves
-  for them, for code that walks a base DLL's export table itself (Microsoft's Layer for Unicode
-  decides "NT or 9x" by looking `LdrUnloadDll` up in ntdll's; packers look up `LoadLibraryA`). On
-  x86-64 an RVA cannot reach the builtin functions, so 64-bit builtins have none.
+  kernel32 and kernelbase also carry an export directory with the names GetProcAddress resolves
+  for them through the export tables (kernel32 without the kernelbase-only names, ntdll with its
+  C-runtime subset, kernelbase with the shlwapi names; not the ordinal-only exports, and ordinals are
+  positions that GetProcAddress does not resolve), for code that walks a base DLL's export table
+  itself (Microsoft's Layer for Unicode decides "NT or 9x" by looking `LdrUnloadDll` up in ntdll's;
+  packers look up `LoadLibraryA`). It is built on first access: its pages are reserved no-access and
+  the first read faults into the builder (VirtualQuery, VirtualProtect, IsBadReadPtr and
+  ReadProcessMemory build it first), so a process that never reads it pays nothing. On x86-64 an
+  RVA cannot reach the builtin functions, so 64-bit builtins have none.
 - **Side-by-side assemblies** (`src/actctx.cpp`). A manifest's `dependentAssembly` entries bind
   DLL names to assemblies. An activation context (the program's `RT_MANIFEST` 1 or
   `<exe>.manifest`, a DLL's resource 2, `CreateActCtx`) resolves each dependency: the newest
