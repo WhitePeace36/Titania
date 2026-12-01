@@ -461,7 +461,8 @@ bool read_task(const WCHAR *name, Task *t)
     auto query = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
     auto close = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
     HANDLE k;
-    if (open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, (LPCWSTR)path.c_str(), 0, 0x20019 /* KEY_READ */, &k)) return false;
+    /* the 64-bit view in a 32-bit process too: Windows' MMCSS service reads it */
+    if (open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, (LPCWSTR)path.c_str(), 0, 0x20019 /* KEY_READ */ | 0x100 /* KEY_WOW64_64KEY */, &k)) return false;
     WCHAR cat[16] = {};
     DWORD type, size = sizeof cat - sizeof(WCHAR), prio = 0;
     t->category = CAT_MEDIUM;
@@ -610,7 +611,7 @@ static WINAPI BOOL tt_AvQuerySystemResponsiveness(HANDLE h, ULONG *value)
     DWORD v = 20, size = sizeof v, type = 0;
     auto get = api<LONG (WINAPI *)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
     if (get((HANDLE)(LONG_PTR)(LONG)0x80000002, (LPCWSTR)u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
-            (LPCWSTR)u"SystemResponsiveness", 0x10 /* RRF_RT_REG_DWORD */, &type, &v, &size)) v = 20;
+            (LPCWSTR)u"SystemResponsiveness", 0x10 /* RRF_RT_REG_DWORD */ | 0x10000 /* RRF_SUBKEY_WOW6464KEY: the service's view */, &type, &v, &size)) v = 20;
     *value = v < 10 || v > 100 ? 20 : v / 10 * 10;
     return TRUE;
 }

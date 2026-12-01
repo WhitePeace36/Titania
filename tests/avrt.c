@@ -191,7 +191,9 @@ static void test_handles(void)
 static void test_responsiveness(void)
 {
     HKEY k;
-    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", 0, KEY_ALL_ACCESS, &k));
+    /* MMCSS reads the 64-bit registry view, also for a 32-bit process (bug: a 32-bit process read its own
+     * WOW6432Node copy, so changes to the service's key went unseen) */
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k));
     DWORD old = 0, size = sizeof old;
     CHECK(!RegQueryValueExW(k, L"SystemResponsiveness", NULL, NULL, (BYTE *)&old, &size) && old == 20);
     DWORD idx = 0;
@@ -213,13 +215,21 @@ static void test_registry_tasks(void)
 {
     HKEY k;
     const WCHAR *path = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Titania Test";
-    CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    DWORD idx = 0;
+    /* a task in the 32-bit view only is no task: MMCSS reads the 64-bit one */
+    CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, NULL, &k, NULL));
+    RegSetValueExW(k, L"Scheduling Category", 0, REG_SZ, (const BYTE *)L"High", 10);
+    RegCloseKey(k);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvSetMmThreadCharacteristicsW(L"Titania Test", &idx) && GetLastError() == ERROR_INVALID_TASK_NAME);
+    CHECK(!RegDeleteKeyExW(HKEY_LOCAL_MACHINE, path, KEY_WOW64_32KEY, 0));
+    CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &k, NULL));
     RegSetValueExW(k, L"Scheduling Category", 0, REG_SZ, (const BYTE *)L"High", 10);
     DWORD prio = 4;
     RegSetValueExW(k, L"Priority", 0, REG_DWORD, (const BYTE *)&prio, 4);
     RegCloseKey(k);
     struct sched before = my_sched();
-    DWORD idx = 0;
+    idx = 0;
     HANDLE h = AvSetMmThreadCharacteristicsW(L"titania test", &idx);
     CHECK(h != NULL && idx == 1);
     if (!*mode && rt_allowed()) {   /* category High: realtime */
@@ -229,7 +239,7 @@ static void test_registry_tasks(void)
     CHECK(AvRevertMmThreadCharacteristics(h));
     struct sched after = my_sched();
     CHECK(after.policy == before.policy && after.nice == before.nice);
-    CHECK(!RegDeleteKeyW(HKEY_LOCAL_MACHINE, path));
+    CHECK(!RegDeleteKeyExW(HKEY_LOCAL_MACHINE, path, KEY_WOW64_64KEY, 0));
     SetLastError(0xdeadbeef);
     CHECK(!AvSetMmThreadCharacteristicsW(L"Titania Test", &idx) && GetLastError() == ERROR_INVALID_TASK_NAME);
     /* the defaults Windows 10 ships */
