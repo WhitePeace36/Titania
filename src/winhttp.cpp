@@ -795,9 +795,12 @@ static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reaso
         if (w->recv_pending.load()) return ERROR_INVALID_OPERATION;   /* a receive runs on another thread */
         return run();
     }
+    /* our close goes out now (a pending receive must not hold it back: the peer answers it, which
+       ends that receive); the wait for the peer's close queues behind the receive */
+    DWORD sent = prev == WS_OPEN ? ws_send_close(w, status, r.data(), (DWORD)r.size()) : 0;
     if (!w->rworker) w->rworker = new tt_http_worker;
-    w->rworker->post([h, run] {   /* after a pending receive, which ends with the peer's close or our own */
-        DWORD e = run();
+    w->rworker->post([h, w, sent] {
+        DWORD e = sent ? sent : ws_close_wait(w);
         if (h->closed) return;
         if (e) ws_error(h, 2 /* CLOSE */, e);
         else notify(h, 0x02000000 /* CLOSE_COMPLETE */, nullptr, 0);

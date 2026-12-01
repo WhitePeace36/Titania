@@ -282,16 +282,18 @@ static void close_ends_receive(void)
 
 /* ---- async ---- */
 static HANDLE ev;
-static volatile DWORD last_status, last_bytes, last_type, last_err, last_op, closing;
+static volatile DWORD last_status, last_bytes, last_type, last_err, last_op, closing, close_reads, close_completes;
 static void CALLBACK cb(HINTERNET h, DWORD_PTR ctx, DWORD status, void *info, DWORD len)
 {
     (void)h; (void)ctx; (void)len;
     if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) { closing++; return; }
     if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE || status == WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE) {
         WINHTTP_WEB_SOCKET_STATUS *s = info; last_bytes = s->dwBytesTransferred; last_type = s->eBufferType;
+        if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE && s->eBufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) close_reads++;
     } else if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
         WINHTTP_WEB_SOCKET_ASYNC_RESULT *r = info; last_err = r->AsyncResult.dwError; last_op = r->Operation;
-    } else if (status != WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE && status != WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE) return;
+    } else if (status == WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE) close_completes++;
+    else if (status != WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE && status != WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE) return;
     last_status = status;
     SetEvent(ev);
 }
@@ -331,8 +333,14 @@ static void async_tests(void)
     DWORD dummy, t2;
     CHECK(WinHttpWebSocketReceive(ws, buf, sizeof buf, &dummy, (WINHTTP_WEB_SOCKET_BUFFER_TYPE *)&t2) == ERROR_INVALID_OPERATION, "second pending receive");
     CHECK(wait_cb() == WINHTTP_CALLBACK_STATUS_READ_COMPLETE && last_bytes == 6 && !memcmp(buf, "async!", 6), "read complete %lx %lu", last_status, last_bytes);
+    /* bug: with a receive pending, the async close queued its close frame behind that receive, which
+       waited for the server, which waited for the close: neither ever came */
+    close_reads = close_completes = 0;
+    CHECK(!WinHttpWebSocketReceive(ws, buf, sizeof buf, NULL, NULL), "pending receive");
+    Sleep(100);
     CHECK(!WinHttpWebSocketClose(ws, 1000, "x", 1), "async close");
-    CHECK(wait_cb() == WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE, "close complete %lx", last_status);
+    for (int i = 0; i < 300 && !close_completes; i++) Sleep(10);
+    CHECK(close_reads == 1 && close_completes == 1, "close with a receive pending: reads %lu completes %lu", close_reads, close_completes);
     USHORT st; DWORD rl;
     CHECK(!WinHttpWebSocketQueryCloseStatus(ws, &st, buf, sizeof buf, &rl) && st == 1000 && rl == 1, "async close status");
     closing = 0;
