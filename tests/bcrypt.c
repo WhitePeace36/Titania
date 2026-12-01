@@ -772,7 +772,20 @@ static void test_ecc_full(void)
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
     memcpy(blob, blob2, n2); blob[n2 - 1] ^= 1;   /* d does not match Q */
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, 0) == STATUS_INVALID_PARAMETER);
-    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, BCRYPT_NO_KEY_VALIDATION)); BCryptDestroyKey(k2);
+    CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, blob, n2, BCRYPT_NO_KEY_VALIDATION));
+    /* without validation the public point is d*G, as for ECCPRIVATEBLOB (bug: the blob's Q was kept, so
+     * the key's own signatures did not verify and its public blob was the wrong point) */
+    CHECK(!BCryptSignHash(k2, NULL, hash, 32, sig, sizeof sig, &sl, 0) && !BCryptVerifySignature(k2, NULL, hash, 32, sig, sl, 0));
+    {
+        BYTE pb1[128], pb2[128]; ULONG l1 = 0, l2 = 0;
+        CHECK(!BCryptExportKey(k2, NULL, BCRYPT_ECCPUBLIC_BLOB, pb1, sizeof pb1, &l1, 0) && !BCryptExportKey(k, NULL, BCRYPT_ECCPUBLIC_BLOB, pb2, sizeof pb2, &l2, 0));
+        CHECK(l1 == 72 && l2 == 72 && memcmp(pb1 + 8, pb2 + 8, 64));   /* d changed: not the blob's Q */
+        BCRYPT_KEY_HANDLE k4 = NULL;   /* the exported private blob is consistent and validates */
+        CHECK(!BCryptExportKey(k2, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, blob, sizeof blob, &n, 0) && n == n2);
+        CHECK(!BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k4, blob, n, 0));
+        BCryptDestroyKey(k4);
+    }
+    BCryptDestroyKey(k2);
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCFULLPRIVATE_BLOB, &k2, NULL, n2, 0) == STATUS_INVALID_PARAMETER);
     BCryptDestroyKey(k);
     /* a curve of no name: sign, verify, export again */
