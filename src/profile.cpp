@@ -18,6 +18,7 @@
  * Parsed files are cached per path and revalidated by size and mtime.
  */
 #include "titania.h"
+#include "codepage.h"
 #include <sys/stat.h>
 #include <wctype.h>
 #include <mutex>
@@ -28,7 +29,23 @@
 typedef std::u16string ws;
 
 namespace {
-enum enc { ENC_ANSI, ENC_UTF8_BOM, ENC_UTF16, ENC_UTF16BE };
+enum enc { ENC_ANSI, ENC_UTF8_BOM, ENC_UTF16, ENC_UTF16BE, ENC_UTF8 };   /* ENC_UTF8: no BOM, written by an earlier Titania */
+/* valid UTF-8 with at least one multi-byte sequence (overlongs, surrogates and > U+10FFFF are not) */
+static bool utf8_nonascii(const std::string &d)
+{
+    bool multi = false;
+    for (size_t i = 0; i < d.size();) {
+        unsigned char c = (unsigned char)d[i];
+        if (c < 0x80) { i++; continue; }
+        size_t n = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        if (!n || i + n > d.size()) return false;
+        for (size_t k = 1; k < n; k++) if (((unsigned char)d[i + k] & 0xC0) != 0x80) return false;
+        unsigned char c1 = (unsigned char)d[i + 1];
+        if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0) || (c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) return false;
+        multi = true; i += n;
+    }
+    return multi;
+}
 /* kind: 0 other, 1 [section], 2 key=value; eol: the line's own end ("\r\n", "\n", or none on a last line
  * without one), kept so that a write changes nothing but the lines it is about */
 struct ini_line {
@@ -140,7 +157,7 @@ static void parse_bytes(ini_file &f, const char *d, size_t n)
         while (e < n && d[e] != '\r' && d[e] != '\n') e++;
         ws eol;
         if (e < n) eol = d[e] == '\r' && e + 1 < n && d[e + 1] == '\n' ? ws(u"\r\n") : ws(1, (char16_t)d[e]);
-        bool utf8 = f.encoding == ENC_UTF8_BOM;
+        bool utf8 = f.encoding == ENC_UTF8_BOM || f.encoding == ENC_UTF8;
         int m = utf8 ? tt_utf8_to_utf16(d + i, (int)(e - i), nullptr, 0) : tt_acp_to_utf16(d + i, (int)(e - i), nullptr, 0);
         ws raw(m > 0 ? m : 0, u'\0');
         if (m > 0) { if (utf8) tt_utf8_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m); else tt_acp_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m); }
@@ -190,6 +207,10 @@ static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
     } else {
         size_t off = 0;
         if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) { f.encoding = ENC_UTF8_BOM; off = 3; }
+        /* Migration: Titania wrote BOM-less files as UTF-8 before the ANSI code page followed the locale; a
+         * file that is entirely valid UTF-8 with non-ASCII text, under a single-byte ANSI code page, is such
+         * a file (genuine 1252/1251 text is practically never valid UTF-8) and stays UTF-8 when written back */
+        if (!off && tt_acp_table && tt_acp_table->maxchar == 1 && utf8_nonascii(data)) f.encoding = ENC_UTF8;
         /* by length: NUL bytes in the file are kept (written back as they were) */
         parse_bytes(f, data.data() + off, data.size() - off);
     }
@@ -209,7 +230,7 @@ static bool save(HANDLE h, ini_file &f)
     } else {
         if (f.encoding == ENC_UTF8_BOM) out = "\xEF\xBB\xBF";
         /* a BOM-less file in the ANSI code page, as on Windows */
-        bool utf8 = f.encoding == ENC_UTF8_BOM;
+        bool utf8 = f.encoding == ENC_UTF8_BOM || f.encoding == ENC_UTF8;
         auto put = [&out, utf8](const ws &w) {
             int n = utf8 ? tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), nullptr, 0) : tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
             size_t at = out.size();

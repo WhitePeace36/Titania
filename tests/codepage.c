@@ -485,6 +485,16 @@ static int test_ansi(UINT cp, const char *arg)
     f = fopen("cp.ini", "rb");
     if (f) { size_t k = fread(a, 1, sizeof a - 1, f); a[k] = 0; fclose(f); CHECK(strstr(a, nameA) != NULL); }   /* the bytes on disk */
     DeleteFileA("cp.ini");
+    if (cp == 1252) {   /* migration: a BOM-less file an earlier Titania wrote in UTF-8 reads as UTF-8 and stays so */
+        f = fopen("cp8.ini", "wb");
+        if (f) { fputs("[s]\r\nk=Caf\xc3\xa9\r\n", f); fclose(f); }
+        GetFullPathNameA("cp8.ini", sizeof b, b, NULL);
+        CHECK(GetPrivateProfileStringA("s", "k", "", a, sizeof a, b) == 4 && !strcmp(a, "Caf\xe9"));
+        CHECK(WritePrivateProfileStringA("s", "j", "\xe4", b));
+        f = fopen("cp8.ini", "rb");
+        if (f) { size_t k = fread(a, 1, sizeof a - 1, f); a[k] = 0; fclose(f); CHECK(strstr(a, "j=\xc3\xa4") && strstr(a, "k=Caf\xc3\xa9")); }
+        DeleteFileA("cp8.ini");
+    }
     CHECK(SetCurrentDirectoryA(".."));
     CHECK(RemoveDirectoryA(dirA) && GetFileAttributesW(dirW) == INVALID_FILE_ATTRIBUTES);
 
