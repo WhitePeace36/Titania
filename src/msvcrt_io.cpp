@@ -1890,6 +1890,58 @@ static CDECL int tt__fflush_nolock(void *fp)
 static CDECL int tt_fflush(void *f) { if (!f) { flush_all(IOWRT); return 0; } FLock l(f); return tt__fflush_nolock(f); }
 static CDECL int tt__flushall(void) { return flush_all(IOWRT | IOREAD); }
 void tt_crt_flush_all(void) { if (__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) flush_all(IOWRT); }
+/* The flush when the process ends (tt_exit_process). It must not wait for a lock that is never released: a
+ * thread that was suspended or terminated inside printf, fputs, fclose or _write keeps the stream's or the
+ * descriptor's lock, and TerminateProcess(GetCurrentProcess()), _exit, abort and the end of ExitProcess hung
+ * in flush_all (Windows flushes nothing in TerminateProcess and ends a process that meets an orphaned lock
+ * while it shuts down). Every lock is tried: held by a stopped thread, the stream is left out at once; held by
+ * a running thread (a printf in progress), it is waited for, 250 ms in all, so that nothing is lost in the
+ * normal case. others_stopped: ExitProcess has stopped every other thread, nobody will release anything. */
+extern "C" bool tt_crt_trylock(int n, pid_t *owner);
+extern bool tt_thread_tid_stopped(pid_t tid);
+namespace {
+template <class Try> bool exit_lock(uint64_t deadline, Try try_lock)
+{
+    for (;;) {
+        pid_t owner = 0;
+        if (try_lock(&owner)) return true;
+        if (tt_monotonic_100ns() >= deadline || tt_thread_tid_stopped(owner)) return false;
+        struct timespec nap = { 0, 100000 };
+        nanosleep(&nap, NULL);
+    }
+}
+bool exit_lock_cs(uint64_t deadline, cs_t *cs)
+{
+    return exit_lock(deadline, [cs](pid_t *owner) {
+        if (KCALL(TryEnterCriticalSection, cs)) return true;
+        *owner = (pid_t)(uintptr_t)__atomic_load_n(&cs->owner, __ATOMIC_RELAXED);
+        return false;
+    });
+}
+}
+void tt_crt_flush_all_exit(bool others_stopped)
+{
+    if (!__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) return;
+    uint64_t deadline = tt_monotonic_100ns() + (others_stopped ? 0 : 2500000);
+    /* the table lock is a no-suspend region: only a thread that blocks inside it can keep it */
+    if (!exit_lock(deadline, [](pid_t *) { return pthread_mutex_trylock(&files_mutex) == 0; })) return;
+    for (int k = 0; k < stream_idx && k < max_streams; k++) {
+        FILEm *f = get_file(k);
+        if (!f || !(f->_flag & IOWRT)) continue;
+        int ik = iob_index(f);
+        file_crit *e = ik < 0 ? ext_of(f) : nullptr;
+        if (ik >= 0 ? !exit_lock(deadline, [ik](pid_t *owner) { return tt_crt_trylock(STREAM_LOCKS + ik, owner); })
+                    : e && !exit_lock_cs(deadline, &e->crit)) continue;
+        /* the descriptor's lock, which the write takes: kept across the flush (it is recursive) */
+        ioinfo *i = (f->_flag & IOWRT) ? get_ioinfo_nolock(f->_file) : &badioinfo;
+        bool io = false;
+        if (i != &badioinfo) { init_cs(i); io = exit_lock_cs(deadline, &i->crit); }
+        if (io || i == &badioinfo) tt__fflush_nolock(f);
+        if (io) LeaveCriticalSection_p()(&i->crit);
+        if (ik >= 0) crt_unlock_n(STREAM_LOCKS + ik); else if (e) LeaveCriticalSection_p()(&e->crit);
+    }
+    pthread_mutex_unlock(&files_mutex);
+}
 
 /* ---- open and close */
 namespace {

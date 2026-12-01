@@ -30,9 +30,46 @@ static DWORD WINAPI rg_holder(void *p)
     return 0;
 }
 
+/* exitlock: a thread that holds a stream's lock when the process ends */
+static HANDLE xl_ready; static FILE *xl_stream; static int xl_hold_ms;
+static DWORD WINAPI xl_holder(void *p)
+{
+    (void)p;
+    _lock_file(xl_stream);
+    SetEvent(xl_ready);
+    if (xl_hold_ms) { Sleep(xl_hold_ms); _unlock_file(xl_stream); }
+    for (;;) Sleep(1000);
+}
+
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
+    if (!wcscmp(mode, L"exitlock") && argc > 5) {
+        /* argv[3]: how the process ends; argv[4]: who holds which lock; argv[5]: a file with unflushed data */
+        int how = _wtoi(argv[3]), holder = _wtoi(argv[4]);
+        setvbuf(stdout, NULL, _IOFBF, 4096);
+        FILE *g = _wfopen(argv[5], L"w"), *h = fopen("NUL", "w");
+        if (!g || !h) return 96;
+        fputs("kept", g);
+        fputs("[buffered]", stdout);
+        fputs("x", h);
+        xl_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+        xl_stream = holder == 1 ? h : stdout;
+        xl_hold_ms = holder == 2 ? 100 : 0;
+        HANDLE t = CreateThread(NULL, 0, xl_holder, NULL, 0, NULL);
+        if (WaitForSingleObject(xl_ready, 5000) != WAIT_OBJECT_0) return 95;
+        if (holder == 0 && SuspendThread(t) != 0) return 94;       /* stdout's lock, the holder suspended */
+        if (holder == 1 && !TerminateThread(t, 0)) return 93;      /* an fopen stream's lock, the holder terminated */
+        if (holder == 3) { }                                       /* stdout's lock, the holder runs and never lets go */
+        switch (how) {
+        case 0: TerminateProcess(GetCurrentProcess(), 21); break;
+        case 1: _exit(21);
+        case 2: abort();
+        case 3: ExitProcess(21);
+        case 4: exit(21);
+        }
+        return 92;
+    }
     if (!wcscmp(mode, L"echo")) {
         /* the command line arrives exactly; argv follows the MSVC quoting rules */
         WCHAR env[64] = L"";
@@ -155,6 +192,7 @@ static BOOL run_child(const WCHAR *args, char *buf, DWORD n, DWORD *code)
     CloseHandle(rd);
     if (!ok) return FALSE;
     ok = WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, code);
+    if (!ok) TerminateProcess(pi.hProcess, 99);   /* a child that hangs must not outlive the test */
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return ok;
 }
@@ -717,6 +755,67 @@ static void test_suspend_edges(void)
         if (code != 13 || !strstr(o, "[fopensusp bad 0]")) printf("fopensusp child (code %lu) said: %s\n", code, o);
     }
 }
+/* a child whose output is small: waited for first (a child that hangs is ended), then its output is read */
+static BOOL run_child_wait(const WCHAR *args, char *buf, DWORD n, DWORD *code, DWORD timeout, DWORD *took)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr; PROCESS_INFORMATION pi;
+    buf[0] = 0;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return FALSE;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD t0 = GetTickCount();
+    BOOL ok = spawn(args, 0, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (!ok) { CloseHandle(rd); return FALSE; }
+    ok = WaitForSingleObject(pi.hProcess, timeout) == WAIT_OBJECT_0;
+    *took = GetTickCount() - t0;
+    if (!ok) { TerminateProcess(pi.hProcess, 99); WaitForSingleObject(pi.hProcess, 5000); }
+    ok = GetExitCodeProcess(pi.hProcess, code) && ok;
+    DWORD avail = 0, got = 0;
+    if (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail) { if (avail > n - 1) avail = n - 1; if (!ReadFile(rd, buf, avail, &got, NULL)) got = 0; }
+    buf[got] = 0;
+    CloseHandle(rd); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return ok;
+}
+/* The end of a process while a thread that will never run again holds a CRT stream's lock.
+ * Bug: TerminateProcess(GetCurrentProcess()), _exit and abort flushed every stream under its lock and had no
+ * watchdog: with a thread suspended or terminated inside printf/fputs/fclose the process never ended (ExitProcess
+ * was ended by its 5 s watchdog). Windows' TerminateProcess waits for nothing. */
+static void test_exit_locks(void)
+{
+    static const struct { int how, holder; DWORD code; } cases[] = {
+        /* stdout's lock, its holder suspended. (Not exit: it flushes under the stream locks and waits, on Windows
+         * too, and mingw's startup code registers an fflush with atexit.) */
+        { 0, 0, 21 }, { 1, 0, 21 }, { 2, 0, 3 }, { 3, 0, 21 },
+        { 0, 1, 21 }, { 3, 1, 21 },                                            /* an fopen stream's lock, its holder terminated */
+        { 0, 2, 21 }, { 4, 2, 21 },                                            /* a running holder that lets go after 100 ms */
+        { 0, 3, 21 },                                                          /* a running holder that never lets go */
+    };
+    for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        WCHAR args[128], name[64]; char o[256], data[16] = ""; DWORD code = 0, took = 0, n = 0;
+        swprintf(name, 64, L"exitlock_%lu_%u.tmp", GetCurrentProcessId(), k);
+        swprintf(args, 128, L"exitlock %d %d %ls", cases[k].how, cases[k].holder, name);
+        BOOL ok = run_child_wait(args, o, sizeof o, &code, 8000, &took);
+        CHECK(ok && code == cases[k].code);
+        /* at once when the holder is stopped; a running holder is waited for, 250 ms at most */
+        CHECK(took < 2500);
+        if (cases[k].holder == 3) CHECK(took >= 200);
+        /* The other streams are still written. (exit and ExitProcess flush on Windows too; for TerminateProcess,
+         * _exit and abort Windows writes nothing, Titania what it can reach.) */
+        HANDLE f = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        if (f != INVALID_HANDLE_VALUE) { if (!ReadFile(f, data, 15, &n, NULL)) n = 0; CloseHandle(f); }
+        data[n] = 0;
+        CHECK(!strcmp(data, "kept"));
+        /* nothing is lost when the holder is merely busy: its stream is flushed once it lets go */
+        if (cases[k].holder == 2) CHECK(strstr(o, "[buffered]") != NULL);
+        if (!ok || code != cases[k].code || took >= 2500 || strcmp(data, "kept"))
+            printf("exitlock how %d holder %d: ok %d code %lu after %lu ms, file \"%s\", output \"%s\"\n", cases[k].how, cases[k].holder, ok, code, took, data, o);
+        DeleteFileW(name);
+    }
+}
 static void test_suspend_in_locks(void)
 {
     LONG step = 0;
@@ -1029,6 +1128,12 @@ int wmain(int argc, wchar_t **argv)
         GetModuleFileNameW(NULL, self, MAX_PATH);
         test_robust_shared();
         printf(fails ? "PROCESS ROBUST FAIL\n" : "PROCESS ROBUST OK\n");
+        return fails;
+    }
+    if (argc > 1 && !wcscmp(argv[1], L"exitlock")) {   /* this test alone */
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        test_exit_locks();
+        printf(fails ? "PROCESS EXITLOCK FAIL\n" : "PROCESS EXITLOCK OK\n");
         return fails;
     }
     if (argc > 1 && !wcscmp(argv[1], L"suspend")) {   /* this test alone */
@@ -1432,6 +1537,7 @@ int wmain(int argc, wchar_t **argv)
     test_suspend_in_locks();
     test_suspend_edges();
     test_regions();
+    test_exit_locks();
     test_robust_shared();
     test_jobs();
 

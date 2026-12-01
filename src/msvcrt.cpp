@@ -453,6 +453,14 @@ static CDECL void tt__lock(int n) { pthread_mutex_lock(&crt_locks[n & 63]); }
 static CDECL void tt__unlock(int n) { pthread_mutex_unlock(&crt_locks[n & 63]); }
 extern "C" void tt_crt_lock(int n) { tt__lock(n); }
 extern "C" void tt_crt_unlock(int n) { tt__unlock(n); }
+/* for the flush at process exit: no waiting; *owner: the Linux thread that holds it (0: none seen) */
+extern "C" bool tt_crt_trylock(int n, pid_t *owner)
+{
+    pthread_mutex_t *m = &crt_locks[n & 63];
+    if (pthread_mutex_trylock(m) == 0) return true;
+    *owner = (pid_t)__atomic_load_n(&m->__data.__owner, __ATOMIC_RELAXED);
+    return false;
+}
 
 static char **crt_environ, **crt_initenv;
 static WCHAR **crt_wenviron, **crt_winitenv;
@@ -598,7 +606,9 @@ static void run_exit_fns(void)
 }
 static CDECL void tt__cexit(void) { run_exit_fns(); fflush(NULL); }
 static CDECL void tt__c_exit(void) { fflush(NULL); }
-static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); tt_exit_process(c); }
+/* exit flushes the streams and waits for a slow reader as long as it takes, as on Windows; everything after
+ * that is under the exit watchdog */
+static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); { extern void tt_crt_flush_all_exit(bool); tt_crt_flush_all_exit(false); } tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt__exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_abort(void) { tt_log("abort() called by application\n"); tt_exit_process(3); }
