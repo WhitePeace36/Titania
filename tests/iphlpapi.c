@@ -314,6 +314,60 @@ static void icmp(void)
     CHECK(!IcmpCloseHandle(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
+/* ---- dnsapi DnsQuery (it was unresolved: SuperTuxKart and Superposition import DnsQuery_W/DnsFree) ---- */
+static void test_dns_query(void)
+{
+    HMODULE d = LoadLibraryA("dnsapi.dll");
+    CHECK(d != NULL);
+    if (!d) return;
+    DNS_STATUS (WINAPI *qw)(PCWSTR, WORD, DWORD, PVOID, PDNS_RECORD *, PVOID *) = (void *)GetProcAddress(d, "DnsQuery_W");
+    DNS_STATUS (WINAPI *qa)(PCSTR, WORD, DWORD, PVOID, PDNS_RECORD *, PVOID *) = (void *)GetProcAddress(d, "DnsQuery_A");
+    DNS_STATUS (WINAPI *qu)(PCSTR, WORD, DWORD, PVOID, PDNS_RECORD *, PVOID *) = (void *)GetProcAddress(d, "DnsQuery_UTF8");
+    void (WINAPI *dfree)(PVOID, DNS_FREE_TYPE) = (void *)GetProcAddress(d, "DnsFree");
+    void (WINAPI *lfree)(PDNS_RECORD, DNS_FREE_TYPE) = (void *)GetProcAddress(d, "DnsRecordListFree");
+    CHECK(qw && qa && qu && dfree && lfree);
+    if (!qw || !qa || !qu || !dfree || !lfree) return;
+    PDNS_RECORD r = (PDNS_RECORD)1;
+    CHECK(qw(NULL, DNS_TYPE_A, 0, NULL, &r, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(qw(L"localhost", DNS_TYPE_A, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    /* localhost and literals: answered without a query */
+    r = NULL;
+    CHECK(qw(L"localhost", DNS_TYPE_A, 0, NULL, &r, NULL) == 0);
+    CHECK(r && r->wType == DNS_TYPE_A && r->wDataLength == 4 && r->Data.A.IpAddress == htonl(INADDR_LOOPBACK) && !r->pNext);
+    CHECK(r && !wcscmp((WCHAR *)r->pName, L"localhost") && r->Flags.S.Section == DnsSectionAnswer && r->Flags.S.CharSet == DnsCharSetUnicode);
+    dfree(r, DnsFreeRecordList);
+    r = NULL;
+    CHECK(qw(L"LOCALHOST.", DNS_TYPE_AAAA, 0, NULL, &r, NULL) == 0);
+    IN6_ADDR lo6 = IN6ADDR_LOOPBACK_INIT;
+    CHECK(r && r->wType == DNS_TYPE_AAAA && r->wDataLength == 16 && !memcmp(&r->Data.AAAA.Ip6Address, &lo6, 16));
+    lfree(r, DnsFreeRecordList);
+    r = (PDNS_RECORD)1;
+    CHECK(qw(L"localhost", DNS_TYPE_MX, 0, NULL, &r, NULL) == DNS_INFO_NO_RECORDS && r == NULL);
+    r = NULL;
+    CHECK(qa("10.1.2.3", DNS_TYPE_A, 0, NULL, &r, NULL) == 0);
+    CHECK(r && r->Data.A.IpAddress == inet_addr("10.1.2.3") && !strcmp((char *)r->pName, "10.1.2.3") && r->Flags.S.CharSet == DnsCharSetAnsi);
+    dfree(r, DnsFreeRecordList);
+    r = NULL;
+    CHECK(qu("fe80::1", DNS_TYPE_AAAA, 0, NULL, &r, NULL) == 0);
+    CHECK(r && r->Flags.S.CharSet == DnsCharSetUtf8 && r->Data.AAAA.Ip6Address.IP6Byte[0] == 0xfe && r->Data.AAAA.Ip6Address.IP6Byte[15] == 1);
+    dfree(r, DnsFreeRecordList);
+    r = (PDNS_RECORD)1;
+    CHECK(qa("10.1.2.3", DNS_TYPE_AAAA, 0, NULL, &r, NULL) == DNS_INFO_NO_RECORDS && r == NULL);   /* an IPv4 literal has no AAAA */
+    /* bad names */
+    r = (PDNS_RECORD)1;
+    CHECK(qa("", DNS_TYPE_A, 0, NULL, &r, NULL) == DNS_ERROR_INVALID_NAME && r == NULL);
+    char longname[300]; memset(longname, 'a', sizeof longname - 1); longname[sizeof longname - 1] = 0;
+    CHECK(qa(longname, DNS_TYPE_A, 0, NULL, &r, NULL) == DNS_ERROR_INVALID_NAME && r == NULL);
+    /* DNS_QUERY_NO_WIRE_QUERY: nothing in the cache */
+    CHECK(qa("titania-nocache.example", DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &r, NULL) == DNS_ERROR_RCODE_NAME_ERROR && r == NULL);
+    /* a real query for a name that cannot exist: NXDOMAIN with a network, some error without; never records */
+    r = (PDNS_RECORD)1;
+    DNS_STATUS st = qw(L"titania-no-such-host.invalid", DNS_TYPE_A, 0, NULL, &r, NULL);
+    CHECK(st != 0 && r == NULL);
+    if (st != DNS_ERROR_RCODE_NAME_ERROR) printf("    (no DNS answer here: status %ld)\n", (long)st);
+    dfree(NULL, DnsFreeRecordList);                              /* no-op */
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -522,6 +576,7 @@ int main(void)
     conversions();
     icmp();
     WSACleanup();
+    test_dns_query();
     if (!fails) printf("IPHLPAPI OK\n");
     return fails;
 }
