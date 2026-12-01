@@ -450,6 +450,7 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     int r = mkdir(u, 0755); free(u);
     return r == 0 ? 0 : (errno == EEXIST ? 183 : 3);
 }
+static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p) { return (int)tt_SHCreateDirectoryExW(h, p, NULL); }   /* shell32 #165 */
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa) { WCHAR *w = tt_acp2w(p, -1); LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r; }
 static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
@@ -478,7 +479,7 @@ static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }
 
 TT_EXPORTS("shell32", shell32,
     TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetSpecialFolderPathW), TT_X(SHGetSpecialFolderPathA), TT_X(SHGetKnownFolderPath),
-    TT_X(SHCreateDirectoryExW), TT_X(SHCreateDirectoryExA), TT_X(CommandLineToArgvW), TT_X(IsUserAnAdmin))
+    TT_X(SHCreateDirectoryExW), TT_X(SHCreateDirectoryExA), TT_X(SHCreateDirectory), { "#165", (void *)tt_SHCreateDirectory }, TT_X(CommandLineToArgvW), TT_X(IsUserAnAdmin))
 
 /* ------------------------------------------------------------------ ole32 */
 

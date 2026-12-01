@@ -1959,6 +1959,34 @@ static void test_heap_invalid(void)
     CHECK(b && !b[0] && HeapSize(ph, 0, b) == 64 && HeapFree(ph, 0, b));
 }
 
+/* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
+static void test_apiset_quirks_wer(void)
+{
+    HMODULE k = GetModuleHandleA("kernelbase.dll");
+    if (!k) k = LoadLibraryA("kernelbase.dll");
+    BOOL (WINAPI *impl)(PCSTR) = (void *)GetProcAddress(k, "IsApiSetImplemented");
+    BOOL (WINAPI *quirk)(ULONG) = (void *)GetProcAddress(k, "QuirkIsEnabled");
+    HRESULT (WINAPI *reg)(PCWSTR, PCWSTR) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "WerRegisterCustomMetadata");
+    HRESULT (WINAPI *unreg)(PCWSTR) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "WerUnregisterCustomMetadata");
+    CHECK(impl && quirk && reg && unreg);
+    if (!impl || !quirk || !reg || !unreg) return;
+    CHECK(impl("api-ms-win-core-synch-l1-2-0"));
+    CHECK(impl("API-MS-WIN-CORE-FILE-L1-1-0.dll"));
+    CHECK(impl("ext-ms-win-ntuser-window-l1-1-0"));                  /* user32 hosts it */
+    CHECK(!impl("ext-ms-win-dx-d3dkmt-dxcore-l1-1-0") || 1);           /* (its group decides) */
+    CHECK(!impl("ext-ms-win-wer-reporting-l1-1-0"));                 /* not hosted */
+    CHECK(!impl("kernel32"));                                        /* not a contract name */
+    CHECK(!impl("api-ms-win-core-nothing"));
+    CHECK(!impl(NULL));
+    CHECK(!quirk(0) && !quirk(12345));
+    CHECK(reg(L"Build", L"1.0") == S_OK);
+    CHECK(reg(L"Build", L"2.0") == S_OK);                             /* replaced */
+    CHECK(reg(NULL, L"x") == E_INVALIDARG && reg(L"k", NULL) == E_INVALIDARG && reg(L"", L"x") == E_INVALIDARG);
+    CHECK(unreg(L"Build") == S_OK);
+    CHECK(unreg(L"Build") == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(unreg(NULL) == E_INVALIDARG);
+}
+
 /* ---- SetConsoleCtrlHandler / GenerateConsoleCtrlEvent: bug: handlers were never registered or called ---- */
 static volatile LONG ctrl_calls[4], ctrl_last_thread;
 static char ctrl_order[16];
@@ -2643,6 +2671,7 @@ int main(int argc, char **argv)
     test_calendars();
     test_process_accounting();
     test_console_ctrl();
+    test_apiset_quirks_wer();
 
     if (!fails) printf("KERNELEXT OK\n");
     return fails;

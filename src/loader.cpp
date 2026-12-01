@@ -281,6 +281,22 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     fn = builtin_lookup_name(dll, name);
     return fn || !shlwapi ? fn : shlwapi_wrap_alias(name);
 }
+/* IsApiSetImplemented: an API contract set Titania hosts. Core sets (api-ms-win-*) are on every Windows and
+ * all map to a builtin; extension sets (ext-ms-win-*) may be absent on Windows too, and only the ones
+ * the user32 group hosts (user, GDI, shell, COM) are implemented here: programs that check skip the rest. */
+static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
+{
+    if (!name) return FALSE;
+    char lname[64];
+    base_name_lower(name, lname, sizeof lname, true);
+    const char *l = strstr(lname, "-l");
+    if (!l || !isdigit((unsigned char)l[2])) return FALSE;   /* not a contract name */
+    if (!strncmp(lname, "api-ms-win-", 11)) return TRUE;
+    if (!strncmp(lname, "ext-ms-win-", 11)) return !strcmp(builtin_group(lname), "user32");
+    return FALSE;
+}
+TT_EXPORTS("kernel32", loader_apiset, TT_X(IsApiSetImplemented))
+
 void *tt_builtin_lookup(const char *dll, const char *func)
 {
     char lname[64];

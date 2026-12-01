@@ -2219,6 +2219,36 @@ static void test_review_r2(void)
     CloseHandle(imp); CloseHandle(proc);
 }
 
+/* GetExplicitEntriesFromAclA/W: the explicit ACEs as EXPLICIT_ACCESS with SID trustees (A was unresolved) */
+static void test_explicit_entries(void)
+{
+    SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY;
+    PSID everyone = NULL;
+    CHECK(AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone));
+    EXPLICIT_ACCESS_W ea = { 0 };
+    ea.grfAccessPermissions = GENERIC_READ; ea.grfAccessMode = DENY_ACCESS; ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID; ea.Trustee.ptstrName = (LPWSTR)everyone;
+    PACL acl = NULL;
+    CHECK(SetEntriesInAclW(1, &ea, NULL, &acl) == ERROR_SUCCESS && acl);
+    ULONG n = 99; EXPLICIT_ACCESS_A *ea_a = NULL;
+    CHECK(GetExplicitEntriesFromAclA(acl, &n, &ea_a) == ERROR_SUCCESS && n == 1 && ea_a);
+    if (ea_a && n == 1) {
+        CHECK(ea_a[0].grfAccessMode == DENY_ACCESS && ea_a[0].grfInheritance == SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+        CHECK(ea_a[0].Trustee.TrusteeForm == TRUSTEE_IS_SID && EqualSid((PSID)ea_a[0].Trustee.ptstrName, everyone));
+        CHECK(ea_a[0].grfAccessPermissions != 0);
+    }
+    LocalFree(ea_a);
+    EXPLICIT_ACCESS_W *ea_w = NULL;
+    CHECK(GetExplicitEntriesFromAclW(acl, &n, &ea_w) == ERROR_SUCCESS && n == 1 && ea_w && EqualSid((PSID)ea_w[0].Trustee.ptstrName, everyone));
+    LocalFree(ea_w);
+    ea_a = (void *)1;
+    CHECK(GetExplicitEntriesFromAclA(NULL, &n, &ea_a) == ERROR_SUCCESS && n == 0 && ea_a == NULL);   /* a NULL DACL: none */
+    CHECK(GetExplicitEntriesFromAclA(acl, NULL, &ea_a) == ERROR_INVALID_PARAMETER);
+    CHECK(GetExplicitEntriesFromAclA(acl, &n, NULL) == ERROR_INVALID_PARAMETER);
+    LocalFree(acl);
+    FreeSid(everyone);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
@@ -2634,6 +2664,7 @@ int main(int argc, char **argv)
         CHECK(dacl && IsValidAcl(dacl) && dacl->AceCount == 3);
         for (int i = 0; i < 16; i++) LocalFree(reuse[i]);
     }
+    test_explicit_entries();
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

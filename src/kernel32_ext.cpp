@@ -1097,6 +1097,31 @@ static WINAPI LONG tt_WerSetFlags(DWORD f) { (void)f; return 0; }
 static WINAPI LONG tt_WerRegisterMemoryBlock(void *p, DWORD n) { (void)p; (void)n; return 0; }
 static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p) { (void)p; return 0; }
 static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl) { (void)f; (void)t; (void)fl; return 0; }
+/* WerRegisterCustomMetadata: key/value pairs a report would carry; kept (no report is ever made).
+ * Keys are unique (a second registration replaces the value); removing an unknown key is ERROR_NOT_FOUND */
+static pthread_mutex_t wer_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<std::u16string, std::u16string>> *wer_meta;
+static WINAPI LONG tt_WerRegisterCustomMetadata(const WCHAR *key, const WCHAR *value)
+{
+    if (!key || !*key || !value) return (LONG)0x80070057;   /* E_INVALIDARG */
+    std::u16string k((const char16_t *)key), v((const char16_t *)value);
+    tt::ScopedLock l(wer_meta_lock);
+    if (!wer_meta) wer_meta = new std::vector<std::pair<std::u16string, std::u16string>>;
+    for (auto &e : *wer_meta) if (e.first == k) { e.second = v; return 0; }
+    if (wer_meta->size() >= 8) return (LONG)0x8007000E;   /* E_OUTOFMEMORY: Windows keeps at most 8 pairs */
+    wer_meta->emplace_back(k, v);
+    return 0;
+}
+static WINAPI LONG tt_WerUnregisterCustomMetadata(const WCHAR *key)
+{
+    if (!key) return (LONG)0x80070057;
+    std::u16string k((const char16_t *)key);
+    tt::ScopedLock l(wer_meta_lock);
+    if (wer_meta) for (size_t i = 0; i < wer_meta->size(); i++) if ((*wer_meta)[i].first == k) { wer_meta->erase(wer_meta->begin() + (long)i); return 0; }
+    return (LONG)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+}
+/* QuirkIsEnabled: Titania applies no app-compat quirks */
+static WINAPI BOOL tt_QuirkIsEnabled(ULONG quirk) { (void)quirk; return FALSE; }
 
 /* ------------------------------------------------------------------ memory resource notifications */
 
@@ -1239,6 +1264,7 @@ TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
     TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx),
     TT_X(VirtualAllocExNuma), TT_X(WerRegisterRuntimeExceptionModule), TT_X(WerUnregisterRuntimeExceptionModule), TT_X(WerSetFlags),
+    TT_X(WerRegisterCustomMetadata), TT_X(WerUnregisterCustomMetadata), TT_X(QuirkIsEnabled),
     TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(CreateMemoryResourceNotification),
     TT_X(QueryMemoryResourceNotification), TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
     TT_X(CopyContext), TT_X(LocateXStateFeature), TT_X(SetXStateFeaturesMask), TT_X(GetXStateFeaturesMask))

@@ -656,6 +656,18 @@ int main(void)
     test_foreign();
     test_persist_stream();
     test_file_info();
+    /* SHCreateDirectory (shell32 #165, unresolved before): the whole path, ERROR_ALREADY_EXISTS the second time */
+    {
+        int (WINAPI *shcd)(HWND, LPCWSTR) = (void *)GetProcAddress(GetModuleHandleW(L"shell32.dll"), (LPCSTR)165);
+        CHECK(shcd != NULL && (void *)shcd == (void *)GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHCreateDirectory"));
+        WCHAR d1[MAX_PATH], d2[MAX_PATH];
+        swprintf(d1, MAX_PATH, L"%s\\shcd", tmpdir); swprintf(d2, MAX_PATH, L"%s\\shcd\\inner", tmpdir);
+        if (shcd) {
+            CHECK(shcd(NULL, d2) == ERROR_SUCCESS && (GetFileAttributesW(d2) & FILE_ATTRIBUTE_DIRECTORY) && GetFileAttributesW(d2) != INVALID_FILE_ATTRIBUTES);
+            CHECK(shcd(NULL, d2) == ERROR_ALREADY_EXISTS);
+        }
+        RemoveDirectoryW(d2); RemoveDirectoryW(d1);
+    }
 
     WCHAR p[MAX_PATH];
     swprintf(p, MAX_PATH, L"%s\\test link.lnk", tmpdir);
