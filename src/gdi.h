@@ -142,6 +142,8 @@ void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, i
 void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop);
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o);
 void tt_mf_object_deleted(HGDIOBJ h);
+/* EMR_GRADIENTFILL (vert: TRIVERTEX[nvert], idx: 2 or 3 indexes per mesh); false for an old-style metafile */
+bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode);
 void gdi_lock(void);
 void gdi_unlock(void);
 struct gdi_guard { gdi_guard() { gdi_lock(); } ~gdi_guard() { gdi_unlock(); } };
@@ -192,6 +194,8 @@ void gdi_rasterize(const double *x, const double *y, const int *counts, int npol
 /* the spans of an ellipse inscribed in [x0,x1) x [y0,y1) */
 void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn fn, void *ctx);
 void gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans);
+/* false (ERROR_NOT_ENOUGH_MEMORY set) when a polygon region with these y coordinates has more rows than memory allows */
+bool gdi_region_rows_ok(const double *y, size_t n);
 
 /* ---- window surfaces (gdi.cpp) and their presentation (wayland.cpp) */
 gdi_bitmap *gdi_window_surface(tt_window *top, bool create);

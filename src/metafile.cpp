@@ -311,6 +311,34 @@ void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, 
     if (bmp) DeleteObject_(bmp);
     if (mem) DeleteDC_(mem);
 }
+/* EMR_GRADIENTFILL as Windows writes it: the bounds of the vertices the meshes use (inclusive, so
+ * right and bottom minus 1), every vertex, then the indexes (two per rectangle, Wine's layout; Windows
+ * reserves three and leaves the third uninitialised). WMF has no such record. */
+bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode)
+{
+    gdi_mf *m = dc->mf;
+    if (!m->emf) return false;
+    struct tv { int32_t x, y; uint16_t c[4]; };
+    const tv *v = (const tv *)vert;
+    unsigned long long npts = (unsigned long long)ngrad * (mode == 2 ? 3 : 2);
+    if (36 + (unsigned long long)nvert * 16 + npts * 4 > 0x7FFFFFFF) return false;
+    RECT b = { v[idx[0]].x, v[idx[0]].y, v[idx[0]].x, v[idx[0]].y };
+    for (unsigned long long i = 1; i < npts; i++) {
+        const tv &p = v[idx[i]];
+        b.left = std::min<LONG>(b.left, p.x); b.right = std::max<LONG>(b.right, p.x);
+        b.top = std::min<LONG>(b.top, p.y); b.bottom = std::max<LONG>(b.bottom, p.y);
+    }
+    b.right--; b.bottom--;
+    size_t s;
+    begin(m, 118, 0, &s);
+    for (LONG c : { b.left, b.top, b.right, b.bottom }) put32(m->d, (uint32_t)c);
+    put32(m->d, nvert); put32(m->d, ngrad); put32(m->d, mode);
+    const uint8_t *q = (const uint8_t *)vert; m->d.insert(m->d.end(), q, q + (size_t)nvert * 16);
+    for (unsigned long long i = 0; i < npts; i++) put32(m->d, idx[i]);
+    end(m, s);
+    grow(dc, b.left, b.top); grow(dc, b.right, b.bottom);
+    return true;
+}
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
 {
     gdi_mf *m = dc->mf; size_t s;
@@ -643,6 +671,7 @@ struct gdi_fns {
     F(CombineTransform, BOOL (WINAPI *)(XFORM_ *, const XFORM_ *, const XFORM_ *)); F(SetMapperFlags, DWORD (WINAPI *)(HDC, DWORD));
     F(BeginPath, BOOL (WINAPI *)(HDC)); F(EndPath, BOOL (WINAPI *)(HDC)); F(CloseFigure, BOOL (WINAPI *)(HDC)); F(FillPath, BOOL (WINAPI *)(HDC));
     F(StrokePath, BOOL (WINAPI *)(HDC)); F(StrokeAndFillPath, BOOL (WINAPI *)(HDC)); F(AbortPath, BOOL (WINAPI *)(HDC));
+    F(GdiGradientFill, BOOL (WINAPI *)(HDC, void *, ULONG, void *, ULONG, ULONG));
     F(SetBrushOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *)); F(ExtCreatePen, HGDIOBJ (WINAPI *)(DWORD, DWORD, const void *, DWORD, const DWORD *));
 #undef F
 };
@@ -860,6 +889,12 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 46: g.Chord(h, L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7)); break;
     case 47: g.Pie(h, L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7)); break;
     case 15: g.SetPixel(h, L(0), L(1), (COLORREF)L(2)); break;
+    case 118: {   /* EMR_GRADIENTFILL: rclBounds, nVer, nTri, ulMode, the vertices, the indexes */
+        uint32_t nv = (uint32_t)L(4), nt = (uint32_t)L(5), mode = (uint32_t)L(6);
+        unsigned long long need = 36 + (unsigned long long)nv * 16 + (unsigned long long)nt * (mode == 2 ? 3 : 2) * 4;
+        if (mode > 2 || need > size) return FALSE;
+        return g.GdiGradientFill(h, (void *)(p + 28), nv, (void *)(p + 28 + (size_t)nv * 16), nt, mode);
+    }
     case 59: g.BeginPath(h); break;
     case 60: g.EndPath(h); break;
     case 61: g.CloseFigure(h); break;

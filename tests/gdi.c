@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <limits.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -716,6 +718,173 @@ static void test_huge_shapes(void)
     CHECK(GetTickCount() - t0 < 6000);
     DeleteDC(dc); DeleteObject(bm);
 }
+/* ---- review fixes (topic 87 round 2): sizes, ranges and fixed-point limits that overflowed ---- */
+static int CALLBACK grad_rec_cb(HDC h, HANDLETABLE *t, const ENHMETARECORD *r, int n, LPARAM l)
+{
+    (void)h; (void)t; (void)n;
+    if (r->iType == EMR_GRADIENTFILL) { const EMRGRADIENTFILL *g = (const EMRGRADIENTFILL *)r; *(RECTL *)l = g->rclBounds; ((RECTL *)l)[1].left = (LONG)g->nVer; ((RECTL *)l)[1].top = (LONG)g->nTri; }
+    return 1;
+}
+static void test_robust_r2(void)
+{
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 32, 32, TRUE);
+    BITMAP info;
+    /* F1: bitmap size math in 64 bits. w * bpp wrapped the int stride (a 4-byte buffer for a bitmap
+     * 134217729 pixels wide; PatBlt overflowed the heap); i386 wrapped stride * h. */
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateBitmap(0x8000001, 1, 1, 32, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateBitmap(0x7ffffff + 1, 1, 1, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* Wine's test, as Windows */
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateCompatibleBitmap(dc, 100000, 100000) && GetLastError() == ERROR_INVALID_PARAMETER);   /* 40 GB */
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateBitmap(0x40000, 0x10000, 1, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* 2 GB: over 31 bits */
+    HBITMAP wide = CreateBitmap(0x4000000, 1, 1, 32, NULL);   /* w * bpp = 2^31: the stride must not wrap */
+    CHECK(wide && GetObjectA(wide, sizeof info, &info) == sizeof info && info.bmWidthBytes == 0x10000000);
+    if (wide) {
+        HDC m = CreateCompatibleDC(NULL); SelectObject(m, wide);
+        CHECK(PatBlt(m, 0x3FFFFF0, 0, 16, 1, WHITENESS) && GetPixel(m, 0x3FFFFFF, 0) == 0xFFFFFF && GetPixel(m, 0, 0) == 0);
+        BYTE buf[8]; CHECK(GetBitmapBits(wide, sizeof buf, buf) == sizeof buf);
+        DeleteDC(m); DeleteObject(wide);
+    }
+    BITMAPINFOHEADER bih = { sizeof bih, 0x7FFFFFF, 0x7FFFFFF, 1, 32 };
+    CHECK(!CreateDIBitmap(NULL, &bih, 0, NULL, NULL, DIB_RGB_COLORS));
+    /* F2: SetDIBits sized its row buffer by biWidth (0x7FFFFFFF at 1 bpp aborted on i386, 8 GB on x64) */
+    HBITMAP mono = CreateBitmap(8, 8, 1, 1, NULL);
+    struct { BITMAPINFOHEADER h; RGBQUAD c[2]; } bi1 = { { sizeof bi1.h, 0x7FFFFFFF, 1, 1, 1 }, { { 0 }, { 255, 255, 255, 0 } } };
+    BYTE *bits = calloc(1, 4096); bits[0] = 0xF0;
+    DWORD t0 = GetTickCount();
+    CHECK(SetDIBits(dc, mono, 0, 1, bits, (BITMAPINFO *)&bi1, DIB_RGB_COLORS) == 1);
+    CHECK(GetTickCount() - t0 < 1000);
+    BYTE got[16] = { 0 }; CHECK(GetBitmapBits(mono, sizeof got, got) == 16 && got[0] == 0xF0 && got[2] == 0);   /* scan line 0 of a one-line DIB is bitmap row 0 */
+    free(bits); DeleteObject(mono);
+    /* F3: a polygon wholly beyond device row 2^31 ran 2^31 rows under the GDI lock (8 s) */
+    clear(p, 1024, 0xFFFFFF);
+    SelectObject(dc, GetStockObject(BLACK_BRUSH));
+    POINT tri[3] = { { 0, 0 }, { 30, 0 }, { 0, 30 } };
+    t0 = GetTickCount();
+    SetViewportOrgEx(dc, 7, 0x7FFFFFFF, NULL); CHECK(Polygon(dc, tri, 3));
+    SetViewportOrgEx(dc, 7, INT_MIN, NULL); CHECK(Polygon(dc, tri, 3));
+    SetViewportOrgEx(dc, 0, 0, NULL);
+    CHECK(GetTickCount() - t0 < 1000 && PX(p, 32, 7, 0) == 0xFFFFFF && PX(p, 32, 10, 5) == 0xFFFFFF);
+    /* F5: polygon and path regions go through the row guard (a triangle 2^26 rows tall aborted on i386) */
+    POINT tall[3] = { { 0, -0x2000000 }, { 100, 0 }, { 0, 0x2000000 } };
+    t0 = GetTickCount();
+    SetLastError(0xdeadbeef);
+    CHECK(!CreatePolygonRgn(tall, 3, ALTERNATE) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    BeginPath(dc); Polygon(dc, tall, 3); EndPath(dc);
+    SetLastError(0xdeadbeef);
+    CHECK(!PathToRegion(dc) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    BeginPath(dc); Polygon(dc, tall, 3); EndPath(dc);
+    CHECK(!SelectClipPath(dc, RGN_COPY));
+    CHECK(GetTickCount() - t0 < 2000);
+    POINT small[3] = { { 0, 0 }, { 10, 0 }, { 0, 10 } };
+    HRGN rg = CreatePolygonRgn(small, 3, ALTERNATE); CHECK(rg && PtInRegion(rg, 1, 1)); DeleteObject(rg);
+    /* F9: the dash pattern continues after a long (clipped) segment: the steps past the visible part
+     * were not counted, the next segment started at the wrong phase */
+    clear(p, 1024, 0xFFFFFF);
+    HPEN dot = CreatePen(PS_DOT, 1, RGB(255, 0, 0)), oldp = SelectObject(dc, dot);
+    POINT pl[3] = { { 0, 5 }, { 70001, 5 }, { 0, 10 } };
+    CHECK(Polyline(dc, pl, 3));
+    int bad = 0;   /* global step k draws when k % 6 < 3; row 10 pixel x is step 140002 - x */
+    for (int x = 1; x < 32; x++) bad += (PX(p, 32, x, 10) == 0xFF0000) != (((140002 - x) % 6) < 3);
+    CHECK(bad == 0);
+    DeleteObject(SelectObject(dc, oldp));
+    /* F12: rectangles scaled beyond 32 bits saturate (x = 2^32 wrapped to 0 and drew in view) */
+    clear(p, 1024, 0xFFFFFF);
+    SetMapMode(dc, MM_ANISOTROPIC); SetWindowExtEx(dc, 1, 1, NULL); SetViewportExtEx(dc, 0x10000, 0x10000, NULL);
+    PatBlt(dc, 0x10000, 0, 1, 1, BLACKNESS);
+    RECT fr = { 0x10000, 0, 0x10001, 1 }; FillRect(dc, &fr, GetStockObject(BLACK_BRUSH));
+    SetMapMode(dc, MM_TEXT);
+    CHECK(PX(p, 32, 0, 0) == 0xFFFFFF);
+    /* F8: MaskBlt returns the inner blit's result (an invalid source DC returned TRUE) */
+    HBITMAP mask = CreateBitmap(8, 8, 1, 1, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!MaskBlt(dc, 0, 0, 8, 8, (HDC)0xdead, 0, 0, mask, 0, 0, MAKEROP4(SRCCOPY, SRCCOPY)));
+    CHECK(MaskBlt(dc, 0, 0, 8, 8, NULL, 0, 0, mask, 0, 0, MAKEROP4(BLACKNESS, WHITENESS)));
+    DeleteObject(mask);
+    DeleteDC(dc); DeleteObject(bm);
+
+    /* F4: HALFTONE stretches more than 32767 pixels into the destination (pixman's 16.16 offsets
+     * overflowed: black where COLORONCOLOR gave the right colour) */
+    HDC s, d; HBITMAP sb, db;
+    DWORD *S = dib(&s, &sb, 100, 100, TRUE), *D = dib(&d, &db, 64, 64, TRUE);
+    for (int y = 0; y < 100; y++) for (int x = 0; x < 100; x++) S[y * 100 + x] = (x * 2) << 16 | (y * 2) << 8;
+    static const int offs[] = { 1000, 40000, 70000 };
+    for (int i = 0; i < 3; i++) {
+        DWORD ref[2];
+        for (int mode = COLORONCOLOR; mode <= HALFTONE; mode++) {
+            clear(D, 64 * 64, 0xDEADBEEF);
+            SetStretchBltMode(d, mode);
+            CHECK(StretchBlt(d, -offs[i], -offs[i], 80000, 80000, s, 0, 0, 100, 100, SRCCOPY));
+            if (mode == COLORONCOLOR) { ref[0] = D[0] & 0xFFFFFF; ref[1] = D[63 * 64 + 63] & 0xFFFFFF; continue; }
+            for (int k = 0; k < 2; k++) {
+                DWORD h = (k ? D[63 * 64 + 63] : D[0]) & 0xFFFFFF;
+                int dr = (int)(h >> 16) - (int)(ref[k] >> 16), dg = (int)((h >> 8) & 0xFF) - (int)((ref[k] >> 8) & 0xFF);
+                if (abs(dr) > 2 || abs(dg) > 2 || ref[k] == 0) { printf("FAIL halftone offset %d px %d: %06lx vs %06lx\n", offs[i], k, h, ref[k]); fails++; }
+            }
+        }
+    }
+    /* a downscale by more than pixman can express samples the nearest pixels instead of nothing */
+    SetStretchBltMode(d, HALFTONE); clear(D, 64 * 64, 0xDEADBEEF);
+    CHECK(StretchBlt(d, 0, 0, 1, 1, s, 0, 0, 100, 100, SRCCOPY) && (D[0] & 0xFFFFFF) != 0xADBEEF);
+    DeleteDC(s); DeleteObject(sb); DeleteDC(d); DeleteObject(db);
+
+    /* F6/F7: GradientFill. Enhanced metafiles record EMR_GRADIENTFILL (bounds of the used vertices,
+     * right/bottom inclusive) and play it back; old-style metafile DCs fail (Wine's tests, Windows) */
+    TRIVERTEX gv[3] = { { 1, 2, 0xff00, 0, 0, 0 }, { 9, 6, 0, 0, 0xff00, 0 }, { 50, 50, 0, 0, 0, 0 } };
+    GRADIENT_RECT gr = { 0, 1 };
+    HDC emf = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    CHECK(GdiGradientFill(emf, gv, 3, &gr, 1, GRADIENT_FILL_RECT_H));
+    HENHMETAFILE he = CloseEnhMetaFile(emf);
+    RECTL rec[2] = { { 0 } };
+    CHECK(he && EnumEnhMetaFile(NULL, he, grad_rec_cb, rec, NULL));
+    CHECK(rec[0].left == 1 && rec[0].top == 2 && rec[0].right == 8 && rec[0].bottom == 5 && rec[1].left == 3 && rec[1].top == 1);
+    DWORD *q = dib(&dc, &bm, 16, 16, TRUE);
+    clear(q, 256, 0x123456);
+    RECT all = { 0, 0, 16, 16 };
+    ENHMETAHEADER hdr; GetEnhMetaFileHeader(he, sizeof hdr, &hdr);
+    /* played 1:1 into its own frame: the record draws the gradient again */
+    RECT fb = { hdr.rclBounds.left, hdr.rclBounds.top, hdr.rclBounds.right + 1, hdr.rclBounds.bottom + 1 };
+    CHECK(PlayEnhMetaFile(dc, he, &fb) && PX(q, 16, 1, 2) == 0xFF0000 && PX(q, 16, 0, 0) == 0x123456);
+    (void)all;
+    DeleteEnhMetaFile(he);
+    HDC wmf = CreateMetaFileW(NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!GdiGradientFill(wmf, gv, 3, &gr, 1, GRADIENT_FILL_RECT_H) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DeleteMetaFile(CloseMetaFile(wmf));
+    /* a triangle with corners near 2^30 (products overflowed 64 bits into garbage colours) */
+    clear(q, 256, 0x123456);
+    TRIVERTEX huge[3] = { { -0x40000000, -0x40000000, 0xff00, 0x8000, 0, 0 }, { 0x40000000, -0x40000000, 0xff00, 0x8000, 0, 0 }, { 0, 0x40000000, 0xff00, 0x8000, 0, 0 } };
+    GRADIENT_TRIANGLE gt = { 0, 1, 2 };
+    CHECK(GradientFill(dc, huge, 3, &gt, 1, GRADIENT_FILL_TRIANGLE) && PX(q, 16, 0, 0) == 0xFF8000 && PX(q, 16, 15, 15) == 0xFF8000);
+    /* a horizontal gradient over many rows: every row the same (one row computed, then copied) */
+    TRIVERTEX hv[2] = { { 0, 0, 0, 0, 0, 0 }, { 16, 16, 0xff00, 0xff00, 0xff00, 0 } };
+    CHECK(GradientFill(dc, hv, 2, &gr, 1, GRADIENT_FILL_RECT_H) && PX(q, 16, 8, 0) == 0x7F7F7F && PX(q, 16, 8, 15) == 0x7F7F7F && PX(q, 16, 15, 9) == PX(q, 16, 15, 3));
+    DeleteDC(dc); DeleteObject(bm);
+
+    /* F10: GetCharacterPlacementA trusted nGlyphs (0xFFFFFFFF wrapped to an empty buffer, the
+     * glyph string never came back) */
+    dc = CreateCompatibleDC(NULL);
+    char outs[8] = { 0 };
+    GCP_RESULTSA gcp = { sizeof gcp }; gcp.lpOutString = outs; gcp.nGlyphs = 0xFFFFFFFF;
+    CHECK(GetCharacterPlacementA(dc, "abc", 3, 0, &gcp, 0) && !memcmp(outs, "abc", 3) && gcp.nGlyphs == 3);
+    /* F11: GetGlyphOutline's bitmap formats have render()'s 4096 x 4096 limit (a 30000 ppem glyph
+     * rendered ~1 GB under the GDI lock) */
+    LOGFONTA lf = { -30000 }; strcpy(lf.lfFaceName, "Arial");
+    HFONT big = CreateFontIndirectA(&lf), oldf = SelectObject(dc, big);
+    GLYPHMETRICS gm; MAT2 mat = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    t0 = GetTickCount();
+    CHECK(GetGlyphOutlineW(dc, 'W', GGO_GRAY8_BITMAP, &gm, 0, NULL, &mat) == GDI_ERROR);
+    CHECK(GetGlyphOutlineW(dc, 'W', GGO_METRICS, &gm, 0, NULL, &mat) != GDI_ERROR && gm.gmBlackBoxX > 4096);
+    CHECK(GetTickCount() - t0 < 2000);
+    DeleteObject(SelectObject(dc, oldf));
+    lf.lfHeight = -20; big = CreateFontIndirectA(&lf); oldf = SelectObject(dc, big);
+    CHECK(GetGlyphOutlineW(dc, 'W', GGO_GRAY8_BITMAP, &gm, 0, NULL, &mat) != GDI_ERROR);
+    DeleteObject(SelectObject(dc, oldf));
+    DeleteDC(dc);
+}
 int main(void)
 {
     /* stock objects */
@@ -1069,6 +1238,7 @@ int main(void)
     test_gradient();
     test_gdi_odds();
     test_huge_shapes();
+    test_robust_r2();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

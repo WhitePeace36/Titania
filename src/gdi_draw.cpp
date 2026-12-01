@@ -105,19 +105,25 @@ void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, c
         long long a0 = xm ? x0 : y0, s = xm ? sx : sy;
         long long t0 = s > 0 ? lo - a0 : a0 - hi, t1 = s > 0 ? hi - a0 : a0 - lo;   /* step range */
         t0 = std::max(t0, 0LL); t1 = std::min(t1, major - 1);
-        if (!pi.dashes.empty() && t0 > 0) {   /* the dash pattern where the visible part starts */
+        auto skip = [&](long long n) {   /* the dash pattern n steps on, whole dashes at a time */
+            if (pi.dashes.empty() || n <= 0) return;
             long long cycle = 0; for (int d : pi.dashes) cycle += d;
-            for (long long rem = cycle > 0 ? t0 % cycle : 0; rem > 0; ) {   /* whole dashes at a time */
+            for (long long rem = cycle > 0 ? n % cycle : 0; rem > 0; ) {
                 if (ds.left <= 0) { ds.left = pi.dashes[ds.i]; ds.on = (ds.i % 2) == 0; ds.i = (ds.i + 1) % pi.dashes.size(); if (ds.left <= 0) break; }
                 long long take = std::min<long long>(rem, ds.left);
                 ds.left -= (int)take; rem -= take;
             }
-        }
+        };
+        long long done = std::min(t0, major);
+        skip(done);   /* where the visible part starts */
         long long minor_len = xm ? ady : adx;
         for (long long t = t0; t <= t1; t++) {
             long long m = (long long)floor((long double)t * minor_len / major + 0.5L);
             if (xm) plot(x0 + sx * t, y0 + sy * m); else plot(x0 + sx * m, y0 + sy * t);
         }
+        /* and the steps after it, so the next segment of a polyline continues the pattern (it
+         * started where the visible part ended) */
+        skip(major - std::max(done, t1 + 1));
     } else {
         long long dx = adx, dy = -ady, err = dx + dy, x = x0, y = y0;
         while (x != x1 || y != y1) {   /* the end point is not drawn */
@@ -616,7 +622,8 @@ static WINAPI BOOL tt_WidenPath(HDC h)
     return TRUE;
 }
 namespace { void region_span(void *c, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)c)->push_back({ x0, y, x1, y + 1 }); } }
-static void path_region(gdi_dc *dc, const figures &figs, bool widened, pixman_region32_t *r)
+/* false (ERROR_NOT_ENOUGH_MEMORY) for a path of more rows than a region can hold in memory */
+static bool path_region(gdi_dc *dc, const figures &figs, bool widened, pixman_region32_t *r)
 {
     std::vector<pixman_box32_t> spans;
     std::vector<double> X, Y; std::vector<int> counts;
@@ -632,12 +639,12 @@ static void path_region(gdi_dc *dc, const figures &figs, bool widened, pixman_re
                 double qx[4] = { f.x[i] + nx, f.x[j] + nx, f.x[j] - nx, f.x[i] - nx }, qy[4] = { f.y[i] + ny, f.y[j] + ny, f.y[j] - ny, f.y[i] - ny };
                 add_poly(X, Y, counts, qx, qy, 4);
             }
-        gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, region_span, &spans);
-    } else {
+    } else
         for (const figure &f : figs) { if (f.x.size() < 3) continue; X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end()); counts.push_back((int)f.x.size()); }
-        gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), dc->s.polyfill == 2, region_span, &spans);
-    }
+    if (!gdi_region_rows_ok(Y.data(), Y.size())) return false;
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), widened || dc->s.polyfill == 2, region_span, &spans);
     gdi_region_from_spans(r, spans);
+    return true;
 }
 static WINAPI HGDIOBJ tt_PathToRegion(HDC h)
 {
@@ -646,7 +653,7 @@ static WINAPI HGDIOBJ tt_PathToRegion(HDC h)
     figures figs; bool widened;
     if (!take_path(dc, &figs, &widened)) return nullptr;
     gdi_region *r = new gdi_region(); r->type = G_REGION;
-    path_region(dc, figs, widened, &r->r);
+    if (!path_region(dc, figs, widened, &r->r)) { delete r; return nullptr; }
     return gdi_add(r);
 }
 static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
@@ -656,7 +663,7 @@ static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
     figures figs; bool widened;
     if (!take_path(dc, &figs, &widened)) return FALSE;
     gdi_region *t = new gdi_region(); t->type = G_REGION;
-    path_region(dc, figs, widened, &t->r);
+    if (!path_region(dc, figs, widened, &t->r)) { delete t; return FALSE; }
     HGDIOBJ tmp = gdi_add(t);
     typedef int (WINAPI *esc_t)(HDC, HGDIOBJ, int);
     static esc_t esc = (esc_t)tt_builtin_lookup("gdi32", "ExtSelectClipRgn");
