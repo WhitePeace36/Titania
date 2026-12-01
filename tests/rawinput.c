@@ -98,6 +98,41 @@ static void test_register(void)
     CHECK(!RegisterRawInputDevices(bad, 2, sizeof bad[0]) && GetLastError() == ERROR_INVALID_PARAMETER);
     n = 4;
     CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 2 && out[0].usUsage == 4 && out[1].usUsage == 5);
+    /* the documented RAWINPUTDEVICE rules (bug: only the two above were checked; (1, 0, NOLEGACY) was
+     * taken and then did nothing): usage page 0, RIDEV_PAGEONLY with a usage, RIDEV_EXCLUDE with a
+     * target, RIDEV_NOLEGACY on a device that is no mouse or keyboard, RIDEV_EXINPUTSINK without a
+     * target are ERROR_INVALID_PARAMETER; unknown flags, RIDEV_CAPTUREMOUSE or RIDEV_APPKEYS without
+     * RIDEV_NOLEGACY ERROR_INVALID_FLAGS; nothing is applied */
+    static const struct { RAWINPUTDEVICE d; DWORD err; } inval[] = {
+        { { 0, 2, 0, NULL }, ERROR_INVALID_PARAMETER },
+        { { 1, 2, RIDEV_PAGEONLY, NULL }, ERROR_INVALID_PARAMETER },
+        { { 1, 2, RIDEV_EXCLUDE, (HWND)1 }, ERROR_INVALID_PARAMETER },
+        { { 1, 5, RIDEV_NOLEGACY, NULL }, ERROR_INVALID_PARAMETER },
+        { { 1, 0, RIDEV_NOLEGACY, NULL }, ERROR_INVALID_PARAMETER },
+        { { 0x0C, 1, RIDEV_NOLEGACY, NULL }, ERROR_INVALID_PARAMETER },
+        { { 1, 2, RIDEV_EXINPUTSINK, NULL }, ERROR_INVALID_PARAMETER },
+        { { 1, 2, 0x8000, NULL }, ERROR_INVALID_FLAGS },
+        { { 1, 2, RIDEV_CAPTUREMOUSE, NULL }, ERROR_INVALID_FLAGS },
+        { { 1, 6, RIDEV_APPKEYS, NULL }, ERROR_INVALID_FLAGS },
+        { { 1, 2, RIDEV_APPKEYS | RIDEV_NOLEGACY, NULL }, ERROR_INVALID_FLAGS },
+    };
+    for (size_t i = 0; i < sizeof inval / sizeof inval[0]; i++) {
+        RAWINPUTDEVICE two[2] = { { 1, 6, 0, NULL }, inval[i].d };
+        if (two[1].hwndTarget) two[1].hwndTarget = win;
+        SetLastError(0xdeadbeef);
+        BOOL r = RegisterRawInputDevices(two, 2, sizeof two[0]);
+        CHECK(!r && GetLastError() == inval[i].err);
+        if (r || GetLastError() != inval[i].err) printf("  entry %u: %d err %lu\n", (unsigned)i, r, GetLastError());
+    }
+    n = 4;
+    CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 2 && out[0].usUsage == 4 && out[1].usUsage == 5);
+    /* the allowed combinations: NOLEGACY with CAPTUREMOUSE (mouse) or APPKEYS (keyboard), NOHOTKEYS
+     * (the same bit as CAPTUREMOUSE) on a keyboard without NOLEGACY */
+    RAWINPUTDEVICE okd[2] = { { 1, 2, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE, NULL }, { 1, 6, RIDEV_NOHOTKEYS, NULL } };
+    CHECK(RegisterRawInputDevices(okd, 2, sizeof okd[0]));
+    okd[1].dwFlags = RIDEV_NOLEGACY | RIDEV_APPKEYS;
+    CHECK(RegisterRawInputDevices(okd, 2, sizeof okd[0]));
+    unreg(2); unreg(6);
 
     /* registering a usage again replaces its entry; another page sorts after page 1 */
     d[0] = (RAWINPUTDEVICE){ 1, 4, RIDEV_INPUTSINK, win };
@@ -256,6 +291,40 @@ static void test_buffer(void)
     }
     CHECK(got == 3000 && bad == 0);
     if (got != 3000 || bad) printf("  burst: got %u, out of order %u\n", got, bad);
+
+    /* a UI stall longer than the queue (9000 events, 4096 entries): the queued WM_INPUTs keep their data,
+     * the moves that found the queue full are added to the newest queued move, so no motion is lost
+     * (bug: every dropped event still took a ring entry, overwriting the data of a queued one: after
+     * the stall GetRawInputData failed for every queued WM_INPUT and GetRawInputBuffer returned
+     * nothing of it) */
+    pump();
+    for (int i = 0; i < 9000; i++) move(1, 0, (ULONG_PTR)i);
+    CHECK(PeekMessageW(&m, win, WM_INPUT, WM_INPUT, PM_NOREMOVE) && m.message == WM_INPUT);
+    sz = sizeof ri; memset(&ri, 0, sizeof ri);
+    CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+          ri.data.mouse.lLastX == 1 && ri.data.mouse.ulExtraInformation == 0);
+    LONG sum = 0; ULONG last_extra = 0; got = bad = next = 0;
+    for (;;) {
+        size = sizeof buf;
+        UINT c = GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER));
+        if (c == 0 || c == (UINT)-1) break;
+        for (UINT i = 0; i < c; i++) {
+            RAW64 *r = (RAW64 *)(buf + i * MOUSE_BLOCK);
+            if (got && r->data.mouse.ulExtraInformation <= last_extra) bad++;
+            last_extra = r->data.mouse.ulExtraInformation;
+            sum += r->data.mouse.lLastX;
+            got++;
+        }
+    }
+    CHECK(sum == 9000 && bad == 0 && last_extra == 8999 && got > 1000 && got < 4096);
+    if (sum != 9000 || bad || last_extra != 8999) printf("  stall: %u blocks, sum %ld, last extra %lu, out of order %u\n", got, sum, last_extra, bad);
+    /* a button on a full queue is dropped, but never overwrites queued data */
+    for (int i = 0; i < 5000; i++) move(1, 0, (ULONG_PTR)i);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0); mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    CHECK(PeekMessageW(&m, win, WM_INPUT, WM_INPUT, PM_NOREMOVE));
+    sz = sizeof ri;
+    CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.data.mouse.ulExtraInformation == 0);
+    for (;;) { size = sizeof buf; UINT c = GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER)); if (c == 0 || c == (UINT)-1) break; }
     unreg(2);
 }
 
@@ -370,11 +439,29 @@ static void test_nolegacy(void)
     keybd_event('A', 0, KEYEVENTF_KEYUP, 0);
     pump();
     CHECK(n_input == 2 && n_key == 0 && n_char == 0);
+    /* the SendInput keys without a physical key: KEYEVENTF_UNICODE (VK_PACKET) and a virtual key no
+     * layout key has (VK_BROWSER_BACK) make raw input and no window messages either (bug: they queued
+     * WM_KEYDOWN/UP directly) */
+    INPUT in[2] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
+    in[0].ki.wScan = 0x20AC; in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+    in[1].ki.wScan = 0x20AC; in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    reset();
+    CHECK(SendInput(2, in, sizeof in[0]) == 2);
+    pump();
+    CHECK(n_input == 2 && n_key == 0 && n_char == 0 && last_raw.data.keyboard.VKey == VK_PACKET && last_raw.data.keyboard.Flags == RI_KEY_BREAK);
+    reset();
+    keybd_event(VK_BROWSER_BACK, 0, 0, 0); keybd_event(VK_BROWSER_BACK, 0, KEYEVENTF_KEYUP, 0);
+    pump();
+    CHECK(n_input == 2 && n_key == 0 && last_raw.data.keyboard.VKey == VK_BROWSER_BACK);
     unreg(6);
     reset();
     keybd_event('A', 0, 0, 0); keybd_event('A', 0, KEYEVENTF_KEYUP, 0);
     pump();
     CHECK(n_input == 0 && n_key == 2 && n_char == 1);
+    reset();
+    CHECK(SendInput(2, in, sizeof in[0]) == 2);
+    pump();
+    CHECK(n_input == 0 && n_key == 2);                            /* without the registration: the messages */
 }
 
 /* RIDEV_DEVNOTIFY: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL) for the devices there already, only with a target */

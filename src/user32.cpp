@@ -273,6 +273,8 @@ static tt_class *classes;
 static ATOM next_atom = 0xC000;
 static int64_t zorder_top, zorder_bottom;   /* window z-order keys handed out so far (under win_lock) */
 static HWND focus_hwnd, active_hwnd, capture_hwnd;
+static HWND wl_focus_hwnd;                 /* our window with the compositor's keyboard focus (tt_user_on_focus), raw_foreground */
+static bool wl_focus_seen;                 /* a focus event came: from now on the compositor decides */
 static int show_cursor_count = 0;
 static HCURSOR current_cursor = (HCURSOR)(uintptr_t)32512;
 static RECT clip_rect; static bool clip_active;
@@ -1129,6 +1131,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     tt_wlhints_destroyed(w);
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (active_hwnd == h) active_hwnd = NULL;
+    if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
     if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
     /* the slot is reused later; keep the struct for in-flight backend events */
@@ -2838,6 +2841,8 @@ void tt_user_on_focus(tt_window *w, bool focused)
         tt_window *f = tt_window_get(focus_hwnd);
         HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
         active_hwnd = w->hwnd; focus_hwnd = keep;
+        __atomic_store_n(&wl_focus_hwnd, w->hwnd, __ATOMIC_RELAXED);
+        __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
         queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 1, 0);
         queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
     }
@@ -2847,17 +2852,22 @@ void tt_user_on_focus(tt_window *w, bool focused)
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
         if (active_hwnd == w->hwnd) active_hwnd = NULL;
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
+        if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
     }
 }
 
 
 /* raw input ring: an HRAWINPUT is 0x52000000 | a 24-bit sequence number whose low bits index this ring
- * (so GetRawInputData works from WM_INPUT). The ring is as large as a message queue; an entry
- * remembers its sequence number, so a handle whose data was overwritten, or taken out by
- * GetRawInputBuffer, is ERROR_INVALID_HANDLE (bug: 1024 entries, no check: after a burst of
- * high-rate mouse input an old WM_INPUT read a newer event's data) */
+ * (so GetRawInputData works from WM_INPUT). An entry remembers its sequence number, so a handle whose
+ * data was overwritten, or taken out by GetRawInputBuffer, is ERROR_INVALID_HANDLE (bug: 1024 entries,
+ * no check: after a burst of high-rate mouse input an old WM_INPUT read a newer event's data). The ring
+ * holds four full message queues: an entry is only made for a WM_INPUT that is queued (queue_raw), so
+ * one flooded thread cannot overwrite its own queued events, and it takes four flooded queues to reach
+ * another thread's. */
 typedef struct { DWORD dwType, dwSize; HANDLE hDevice; WPARAM wParam; union { struct { USHORT usFlags, pad; USHORT usButtonFlags, usButtonData; ULONG ulRawButtons; LONG lLastX, lLastY; ULONG ulExtraInformation; } mouse; struct { USHORT MakeCode, Flags, Reserved, VKey; UINT Message; ULONG ExtraInformation; } kb; } d; } RAWINPUT;
-#define RAW_RING 4096                                       /* divides 1 << 24 */
+#define RAW_RING (4 * QMAX)                                 /* divides 1 << 24 */
+static_assert((1u << 24) % RAW_RING == 0, "the sequence numbers wrap with the ring");
 static RAWINPUT raw_ring[RAW_RING];
 static uint32_t raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
 static uint32_t raw_next = 1;
@@ -2865,46 +2875,121 @@ static pthread_mutex_t raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static double raw_acc_x, raw_acc_y;
 static __thread bool in_send_input;                         /* raw input from SendInput carries its dwExtraInfo */
 
-static HANDLE raw_push(const RAWINPUT *ri)
+static HANDLE raw_push_locked(const RAWINPUT *ri)           /* raw_lock held */
 {
-    pthread_mutex_lock(&raw_lock);
     uint32_t seq = raw_next++ & 0xFFFFFF;
     if (!seq) seq = raw_next++ & 0xFFFFFF;
     uint32_t i = seq % RAW_RING;
     raw_ring[i] = *ri;
     raw_tag[i] = seq;
-    pthread_mutex_unlock(&raw_lock);
     return (HANDLE)(uintptr_t)(0x52000000u | seq);
+}
+/* the ring index of a live HRAWINPUT, -1 if the handle is not (or no longer) valid (raw_lock held) */
+static int raw_index_locked(uintptr_t v)
+{
+    if ((v & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(v & 0xFFFFFF)) return -1;
+    uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
+    return raw_tag[i] == seq ? (int)i : -1;
 }
 /* the data of an HRAWINPUT; false if the handle is not (or no longer) valid */
 static bool raw_get(HANDLE h, RAWINPUT *out)
 {
-    uintptr_t v = (uintptr_t)h;
-    if ((v & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(v & 0xFFFFFF)) return false;
-    uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
     pthread_mutex_lock(&raw_lock);
-    bool ok = raw_tag[i] == seq;
-    if (ok) *out = raw_ring[i];
+    int i = raw_index_locked((uintptr_t)h);
+    if (i >= 0) *out = raw_ring[i];
     pthread_mutex_unlock(&raw_lock);
-    return ok;
+    return i >= 0;
 }
 
 enum : DWORD { RIDEV_REMOVE = 0x1, RIDEV_EXCLUDE = 0x10, RIDEV_PAGEONLY = 0x20, RIDEV_NOLEGACY = 0x30, RIDEV_INPUTSINK = 0x100,
                RIDEV_CAPTUREMOUSE = 0x200, RIDEV_NOHOTKEYS = 0x200, RIDEV_APPKEYS = 0x400, RIDEV_EXINPUTSINK = 0x1000, RIDEV_DEVNOTIFY = 0x2000 };
-/* where raw mouse / keyboard input goes (from the registrations, RegisterRawInputDevices) */
+/* where raw mouse / keyboard input goes (from the registrations, RegisterRawInputDevices), each one
+ * word so every reader gets a consistent route without a lock: bit 63 registered, bits 32-62 the
+ * RIDEV_* flags, the low 32 bits the target HWND (handles are 32-bit values; tt_window_get compares
+ * those). Bug: a struct read unlocked by most readers, under raw_lock by post_raw (a lock round trip
+ * per event, and contention with the app's GetRawInputData) */
 struct raw_route { bool on; DWORD flags; HWND target; };
-static raw_route raw_mouse_rt, raw_kbd_rt;
+static uint64_t raw_mouse_rt __attribute__((aligned(8))), raw_kbd_rt __attribute__((aligned(8)));
+static uint64_t raw_route_word(const raw_route &r)
+{
+    return r.on ? (1ull << 63) | ((uint64_t)(r.flags & 0x7FFFFFFF) << 32) | (uint32_t)(uintptr_t)r.target : 0;
+}
+static raw_route raw_route_get(const uint64_t &w)
+{
+    uint64_t v = __atomic_load_n(&w, __ATOMIC_ACQUIRE);
+    return raw_route{ (v >> 63) != 0, (DWORD)(v >> 32) & 0x7FFFFFFF, (HWND)(uintptr_t)(uint32_t)v };
+}
+static bool raw_on(const uint64_t &w) { return __atomic_load_n(&w, __ATOMIC_RELAXED) >> 63; }
+
+/* the process has the keyboard focus (a surface of it has wl_keyboard focus): raw input without
+ * RIDEV_(EX)INPUTSINK needs it. Set only from the compositor's focus events (tt_user_on_focus); until
+ * one came (no compositor, no seat), the active window decides (bug: active_hwnd, which the program
+ * writes itself: SetActiveWindow(NULL) or the destruction of the active window dropped all raw input
+ * while another window kept the focus, and ShowWindow made an unfocused process "foreground") */
+static bool raw_foreground(void)
+{
+    if (__atomic_load_n(&wl_focus_seen, __ATOMIC_ACQUIRE)) return __atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED) != NULL;
+    return tt_window_get(active_hwnd) != NULL;
+}
+
+/* queue a WM_INPUT with its data: the ring entry is made only when the queue has room (bug: it was made
+ * first, so every event the full queue dropped overwrote the data of a queued one, and after a long UI
+ * stall every queued WM_INPUT had lost its data, button and key events included). On a full queue a
+ * relative mouse move is added to the newest queued WM_INPUT when that is a relative move of the same
+ * device too, so no motion is lost; other events are dropped. Lock order: queue, then ring. */
+static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
+{
+    struct tt_msgq *q = queue_of(t);
+    const uint16_t qs = QS_RAWINPUT_;
+    pthread_mutex_lock(&q->lock);
+    int next = (q->tail + 1) % QMAX;
+    if (next == q->head) {
+        bool merged = false;
+        if (ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
+            for (int r = q->tail; r != q->head; ) {
+                r = (r + QMAX - 1) % QMAX;
+                if (q->ring[r].message != WM_INPUT || !(q->qs[r] & QS_RAWINPUT_)) continue;
+                pthread_mutex_lock(&raw_lock);
+                int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
+                if (i >= 0 && q->ring[r].wParam == ri->wParam) {
+                    RAWINPUT &o = raw_ring[i];
+                    if (o.dwType == 0 && o.hDevice == ri->hDevice && !(o.d.mouse.usFlags & 1) && !o.d.mouse.usButtonFlags) {
+                        o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
+                        o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
+                        q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos;
+                        merged = true;
+                    }
+                }
+                pthread_mutex_unlock(&raw_lock);
+                break;                                       /* only the newest WM_INPUT: events stay in order */
+            }
+        }
+        pthread_mutex_unlock(&q->lock);
+        if (!merged) TT_FIXME("message queue overflow: raw input dropped\n");
+        return merged;
+    }
+    pthread_mutex_lock(&raw_lock);
+    HANDLE hr = raw_push_locked(ri);
+    pthread_mutex_unlock(&raw_lock);
+    q->ring[q->tail] = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos };
+    q->hw[q->tail] = false;
+    q->qs[q->tail] = qs;
+    q->xc[q->tail] = 0;
+    __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&q->lock);
+    tt_thread_wake(t);
+    return true;
+}
 
 /* WM_INPUT to the registration's target (the focus window without one). A process without the
  * foreground gets raw input only with RIDEV_(EX)INPUTSINK, as RIM_INPUTSINK (bug: one target for every
  * device, the last one registered, and always RIM_INPUT) */
 static void post_raw(RAWINPUT *ri)
 {
-    pthread_mutex_lock(&raw_lock);                           /* a consistent copy (RegisterRawInputDevices writes it) */
-    raw_route rt = ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt;
-    pthread_mutex_unlock(&raw_lock);
+    raw_route rt = raw_route_get(ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt);
     if (!rt.on) return;
-    bool fg = tt_window_get(active_hwnd) != NULL;
+    bool fg = raw_foreground();
     if (!fg && !(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
     tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
     if (!t) t = tt_window_get(focus_hwnd);
@@ -2912,12 +2997,11 @@ static void post_raw(RAWINPUT *ri)
     if (!t) return;
     ri->wParam = fg ? 0 /* RIM_INPUT */ : 1 /* RIM_INPUTSINK */;
     if (in_send_input) { if (ri->dwType == 0) ri->d.mouse.ulExtraInformation = (ULONG)injected_extra; else ri->d.kb.ExtraInformation = (ULONG)injected_extra; }
-    HANDLE h = raw_push(ri);
-    queue_input(t->thread, t->hwnd, WM_INPUT, ri->wParam, (LPARAM)h);
+    queue_raw(t->thread, t->hwnd, ri);
 }
 /* RIDEV_NOLEGACY: the device makes no window messages (WM_KEY*, WM_CHAR; WM_MOUSEMOVE, buttons, wheel,
  * also the WM_MOUSEMOVE of SetCursorPos), as in Wine's Windows-verified tests (bug: they all came) */
-static bool raw_nolegacy(const raw_route &r) { return r.on && (r.flags & 0x30) == RIDEV_NOLEGACY; }
+static bool raw_nolegacy(const uint64_t &w) { raw_route r = raw_route_get(w); return r.on && (r.flags & 0x30) == RIDEV_NOLEGACY; }
 
 void tt_dinput_keyboard(unsigned dik, bool down);                     /* dinput.cpp */
 void tt_dinput_mouse_move(double dx, double dy);
@@ -3042,14 +3126,14 @@ static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, b
         if (!repeat) tt_dinput_keyboard(0x1D, down);
         set_key_state(0xA2, down);
         altgr_ctrl = down;
-        if (raw_kbd_rt.on) post_raw_key(0x1D, false, 0x11, down);
+        if (raw_on(raw_kbd_rt)) post_raw_key(0x1D, false, 0x11, down);
         post_key(w, 0xA2, 0x1D, false, down, cwas);
     }
     if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
     if (!vk) return;
     bool was = key_state[vk] & 0x80;
     set_key_state(vk, down);
-    if (raw_kbd_rt.on) post_raw_key(scan, ext, generic_vk(vk), down);
+    if (raw_on(raw_kbd_rt)) post_raw_key(scan, ext, generic_vk(vk), down);
     if (!w) return;
     bool sys = key_is_sys(vk, down);
     post_key_msg(w, vk, scan, ext, down, was, sys, down ? key_chars(evdev, vk, utf32, sys) : 0);
@@ -3130,7 +3214,7 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
 {
     note_input();
     tt_dinput_mouse_move(udx, udy);                                    /* DirectInput reports unaccelerated motion */
-    if (raw_mouse_rt.on) {
+    if (raw_on(raw_mouse_rt)) {
         /* raw input is unaccelerated, integer counts; keep fractional remainders */
         raw_acc_x += udx; raw_acc_y += udy;
         LONG ix = (LONG)raw_acc_x, iy = (LONG)raw_acc_y;
@@ -3163,14 +3247,14 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
     }
     if (down) key_state[vk] |= 0x80; else key_state[vk] &= ~0x80;
     tt_dinput_mouse_button((int)(button - 0x110), down);
-    if (raw_mouse_rt.on) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = raw_flag; post_raw(&ri); }
+    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = raw_flag; post_raw(&ri); }
     post_mouse(w, msg, extra);
 }
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 {
     note_input();
     if (!horizontal) tt_dinput_mouse_wheel(value120);
-    if (raw_mouse_rt.on) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
+    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
     if (!t || raw_nolegacy(raw_mouse_rt)) return;
     LPARAM lp = (LPARAM)(((cursor_pos.y & 0xFFFF) << 16) | (cursor_pos.x & 0xFFFF));   /* wheel uses screen coords */
@@ -3607,6 +3691,7 @@ static raw_route raw_route_of(USHORT u)
 }
 static std::vector<tt_joy_info> raw_joysticks(void);
 static USHORT raw_joy_usage(const tt_joy_info &j) { return tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4; }
+#define RAW_JOY_BASE 0x100
 /* RIDEV_DEVNOTIFY with a target: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL) for every device of the usage
  * that is there already, posted to the target */
 static void raw_notify_present(const RAWINPUTDEVICE &d)
@@ -3617,37 +3702,103 @@ static void raw_notify_present(const RAWINPUTDEVICE &d)
     else if (d.usUsage == 6) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)2);
     else if (d.usUsage == 4 || d.usUsage == 5)
         for (const tt_joy_info &j : raw_joysticks())
-            if (raw_joy_usage(j) == d.usUsage) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)(uintptr_t)(0x100 + j.id));
+            if (raw_joy_usage(j) == d.usUsage) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)(uintptr_t)(RAW_JOY_BASE + j.id));
 }
-/* RegisterRawInputDevices as Wine's Windows-verified tests have it: every entry is checked before any
- * is applied (RIDEV_INPUTSINK needs a target, RIDEV_REMOVE must not have one), a usage registered
- * again replaces its entry, RIDEV_REMOVE drops it (bug: no checks, nothing kept per usage, the last
- * target for every device, no RIDEV_NOLEGACY / RIDEV_DEVNOTIFY / RIDEV_PAGEONLY / RIDEV_EXCLUDE) */
+/* controllers that come or go later: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL / GIDC_REMOVAL) to the target
+ * of the joystick (4) or gamepad (5) registration with RIDEV_DEVNOTIFY (bug: only the devices present at
+ * registration were reported; SDL's raw input joystick driver missed every hotplug). The mouse and the
+ * keyboard are one device each that never comes or goes. The routes are words like raw_mouse_rt; the
+ * listener runs on the input thread with the joystick lock held, so it only reads them and posts. */
+static uint64_t raw_joy_rt[2] __attribute__((aligned(8)));   /* usage 4, 5 */
+static pthread_mutex_t raw_dev_lock = PTHREAD_MUTEX_INITIALIZER;   /* inside the joystick lock, never around tt_joy_* */
+static struct { uint32_t id; uint8_t usage; } raw_dev_known[32];   /* which usage a controller had, for its removal */
+static int raw_dev_n;
+static bool raw_joy_listening;
+static void raw_dev_remember(uint32_t id, uint8_t usage)   /* raw_dev_lock held */
+{
+    for (int i = 0; i < raw_dev_n; i++) if (raw_dev_known[i].id == id) return;
+    if (raw_dev_n < 32) { raw_dev_known[raw_dev_n].id = id; raw_dev_known[raw_dev_n].usage = usage; raw_dev_n++; }
+}
+static void raw_on_joy(void *, uint32_t id, int type, int code, int)
+{
+    if (type != TT_JOY_ADDED && type >= 0) return;           /* the device's input events */
+    uint8_t usage = 0;
+    pthread_mutex_lock(&raw_dev_lock);
+    if (type == TT_JOY_ADDED) { usage = code ? 5 : 4; raw_dev_remember(id, usage); }
+    else for (int i = 0; i < raw_dev_n; i++)
+        if (raw_dev_known[i].id == id) { usage = raw_dev_known[i].usage; raw_dev_known[i] = raw_dev_known[--raw_dev_n]; break; }
+    pthread_mutex_unlock(&raw_dev_lock);
+    if (!usage) return;
+    raw_route r = raw_route_get(raw_joy_rt[usage - 4]);
+    tt_window *w = r.on && (r.flags & RIDEV_DEVNOTIFY) && r.target ? tt_window_get(r.target) : NULL;
+    if (w) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, type == TT_JOY_ADDED ? 1 /* GIDC_ARRIVAL */ : 2 /* GIDC_REMOVAL */,
+                      (LPARAM)(uintptr_t)(RAW_JOY_BASE + id));
+}
+static void raw_joy_listen(void)                             /* no lock held */
+{
+    if (__atomic_exchange_n(&raw_joy_listening, true, __ATOMIC_ACQ_REL)) return;
+    tt_joy_listen(raw_on_joy, nullptr);
+    std::vector<tt_joy_info> js = raw_joysticks();           /* the ones there already (outside raw_dev_lock: lock order) */
+    pthread_mutex_lock(&raw_dev_lock);
+    for (const tt_joy_info &j : js) raw_dev_remember(j.id, (uint8_t)raw_joy_usage(j));
+    pthread_mutex_unlock(&raw_dev_lock);
+}
+/* RegisterRawInputDevices: every entry is checked before any is applied, a usage registered again
+ * replaces its entry, RIDEV_REMOVE drops it. The checks are the documented RAWINPUTDEVICE rules (Wine
+ * checks only the first two, the rest is from the docs, not verified on Windows): RIDEV_INPUTSINK and
+ * RIDEV_EXINPUTSINK need a target, RIDEV_REMOVE and RIDEV_EXCLUDE must not have one, usage page 0,
+ * RIDEV_PAGEONLY with a usage, RIDEV_NOLEGACY on anything but the mouse or the keyboard are
+ * ERROR_INVALID_PARAMETER; unknown flags, RIDEV_CAPTUREMOUSE (mouse) or RIDEV_APPKEYS without
+ * RIDEV_NOLEGACY are ERROR_INVALID_FLAGS (bug: no checks, nothing kept per usage, the last target for
+ * every device, no RIDEV_NOLEGACY / RIDEV_DEVNOTIFY / RIDEV_PAGEONLY / RIDEV_EXCLUDE; (1, 0, NOLEGACY)
+ * was taken and then silently did nothing). The entries are copied before raw_lock is taken: a
+ * caller's buffer that faults must not leave the lock held (all raw input would stop). */
+static DWORD raw_check(const RAWINPUTDEVICE &d)
+{
+    DWORD f = d.dwFlags, mode = f & 0x30;
+    bool mouse = d.usUsagePage == 1 && d.usUsage == 2, kbd = d.usUsagePage == 1 && d.usUsage == 6;
+    if (f & ~(DWORD)0x3731) return 1004 /* ERROR_INVALID_FLAGS */;
+    if (f & RIDEV_REMOVE) return d.hwndTarget || !d.usUsagePage ? ERROR_INVALID_PARAMETER : 0;
+    if ((f & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK)) && !d.hwndTarget) return ERROR_INVALID_PARAMETER;
+    if (!d.usUsagePage) return ERROR_INVALID_PARAMETER;
+    if (mode == RIDEV_PAGEONLY && d.usUsage) return ERROR_INVALID_PARAMETER;
+    if (mode == RIDEV_EXCLUDE && d.hwndTarget) return ERROR_INVALID_PARAMETER;
+    if (mode == RIDEV_NOLEGACY && !mouse && !kbd) return ERROR_INVALID_PARAMETER;
+    if ((f & RIDEV_CAPTUREMOUSE) && mouse && mode != RIDEV_NOLEGACY) return 1004;   /* 0x200 is RIDEV_NOHOTKEYS for a keyboard */
+    if ((f & RIDEV_APPKEYS) && !(kbd && mode == RIDEV_NOLEGACY)) return 1004;
+    return 0;
+}
 static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, UINT sz)
 {
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && !d) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    for (UINT i = 0; i < n; i++) {
-        if ((d[i].dwFlags & RIDEV_INPUTSINK) && !d[i].hwndTarget) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if ((d[i].dwFlags & RIDEV_REMOVE) && d[i].hwndTarget) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    }
+    if (n > 0x10000 || (n && !tt_mem_readable(d, (size_t)n * sizeof *d))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    std::vector<RAWINPUTDEVICE> in(d, d + n);
+    for (const RAWINPUTDEVICE &e : in)
+        if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
     std::vector<RAWINPUTDEVICE> notify;
+    bool joy_notify = false;
     pthread_mutex_lock(&raw_lock);
-    for (UINT i = 0; i < n; i++) {
+    for (const RAWINPUTDEVICE &e : in) {
         size_t pos = 0;
-        while (pos < raw_regs.size() && (raw_regs[pos].usUsagePage < d[i].usUsagePage ||
-               (raw_regs[pos].usUsagePage == d[i].usUsagePage && raw_regs[pos].usUsage < d[i].usUsage))) pos++;
-        bool same = pos < raw_regs.size() && raw_regs[pos].usUsagePage == d[i].usUsagePage && raw_regs[pos].usUsage == d[i].usUsage;
-        if (d[i].dwFlags & RIDEV_REMOVE) { if (same) raw_regs.erase(raw_regs.begin() + (ptrdiff_t)pos); continue; }
-        if ((d[i].dwFlags & RIDEV_DEVNOTIFY) && d[i].hwndTarget) notify.push_back(d[i]);
-        if (same) raw_regs[pos] = d[i];
-        else raw_regs.insert(raw_regs.begin() + (ptrdiff_t)pos, d[i]);
+        while (pos < raw_regs.size() && (raw_regs[pos].usUsagePage < e.usUsagePage ||
+               (raw_regs[pos].usUsagePage == e.usUsagePage && raw_regs[pos].usUsage < e.usUsage))) pos++;
+        bool same = pos < raw_regs.size() && raw_regs[pos].usUsagePage == e.usUsagePage && raw_regs[pos].usUsage == e.usUsage;
+        if (e.dwFlags & RIDEV_REMOVE) { if (same) raw_regs.erase(raw_regs.begin() + (ptrdiff_t)pos); continue; }
+        if ((e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) notify.push_back(e);
+        if (same) raw_regs[pos] = e;
+        else raw_regs.insert(raw_regs.begin() + (ptrdiff_t)pos, e);
     }
-    raw_mouse_rt = raw_route_of(2);
-    raw_kbd_rt = raw_route_of(6);
+    raw_route mouse = raw_route_of(2), kbd = raw_route_of(6), joy = raw_route_of(4), pad = raw_route_of(5);
+    __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_joy_rt[1], raw_route_word(pad), __ATOMIC_RELEASE);
+    joy_notify = (joy.on && (joy.flags & RIDEV_DEVNOTIFY)) || (pad.on && (pad.flags & RIDEV_DEVNOTIFY));
     pthread_mutex_unlock(&raw_lock);
+    if (joy_notify) raw_joy_listen();
     for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r);
-    TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", raw_mouse_rt.on, (unsigned)raw_mouse_rt.flags, raw_kbd_rt.on, (unsigned)raw_kbd_rt.flags);
+    TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", mouse.on, (unsigned)mouse.flags, kbd.on, (unsigned)kbd.flags);
     return TRUE;
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
@@ -3689,7 +3840,12 @@ static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size
  * it, even when blocks were copied, which are gone then; when everything was copied, *size must
  * exceed sizeof(RAWINPUT) of 64-bit Windows (48), the same quirk; GetMessageTime becomes the last
  * block's time (bug: a stub that returned nothing, so SDL3's raw input thread and other batched
- * readers never saw mouse input) */
+ * readers never saw mouse input). The blocks are gathered in a per-thread buffer under the queue and
+ * ring locks and copied to the caller's buffer after both are released: a bad buffer faults in the
+ * caller's code without leaving them held (bug: copied under both locks, a fault the program's SEH
+ * swallowed stopped all input for good). */
+static __thread uint8_t *rib_buf;
+static __thread UINT rib_cap;
 static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
 {
     if (hdr != (UINT)offsetof(RAWINPUT, d) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
@@ -3697,6 +3853,13 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
     struct tt_msgq *q = my_queue();
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }   /* the polling case */
     UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
+    if (room > QMAX * big) room = QMAX * big;                /* more than a full queue never comes */
+    if (data && room > rib_cap) {
+        UINT cap = room < 4096 ? 4096 : room;
+        uint8_t *nb = (uint8_t *)realloc(rib_buf, cap);
+        if (!nb) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
+        rib_buf = nb; rib_cap = cap;
+    }
     DWORD time = 0;
     bool found = false;
     pthread_mutex_lock(&q->lock);
@@ -3705,18 +3868,16 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
     for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
         bool keep = true;
         if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
-            uintptr_t v = (uintptr_t)q->ring[r].lParam;
-            uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
-            bool valid = (v & ~(uintptr_t)0xFFFFFF) == 0x52000000u && seq && raw_tag[i] == seq;
+            int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
             if (!data) {                                     /* the size of the first block only */
-                if (valid) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
-            } else if (!valid) keep = false;                 /* its data is gone: drop it */
+                if (i >= 0) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
+            } else if (i < 0) keep = false;                  /* its data is gone: drop it */
             else {
                 const RAWINPUT &ri = raw_ring[i];
                 UINT bsize = ohdr + raw_data_size(ri);
                 if (total + bsize > room) next = bsize;
                 else {
-                    uint8_t *o = (uint8_t *)data + total;
+                    uint8_t *o = rib_buf + total;
                     DWORD hd[2] = { ri.dwType, bsize };
                     uint64_t dev = (uint64_t)(uintptr_t)ri.hDevice, wp = (uint64_t)ri.wParam;
                     memcpy(o, hd, 8); memcpy(o + 8, &dev, 8); memcpy(o + 16, &wp, 8);
@@ -3739,6 +3900,7 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
     if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
     pthread_mutex_unlock(&q->lock);
     if (!data) { *size = found ? next : 0; return 0; }
+    if (total) memcpy(data, rib_buf, total);
     if (count) last_msg_time = time;
     if (!next) {
         if (!count) { *size = 0; return 0; }
@@ -3749,8 +3911,7 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
 }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
- * (0x100 + its joystick id), named like Windows names them (XInput pads with "IG_") */
-#define RAW_JOY_BASE 0x100
+ * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
 static std::vector<tt_joy_info> raw_joysticks(void)
 {
     tt_joy_info js[16];
@@ -3937,8 +4098,11 @@ static void inject_key(const KEYBDINPUT_ &k)
     bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
     tt_window *w = tt_window_get(focus_hwnd);
     if (!w) w = tt_window_get(active_hwnd);
+    /* the two paths without a physical key make raw input too and no window messages under a
+     * RIDEV_NOLEGACY keyboard (bug: they queued WM_KEYDOWN/UP directly, past both) */
     if (k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) {       /* VK_PACKET carrying a UTF-16 unit */
-        if (!w) return;
+        if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, !up);
+        if (!w || raw_nolegacy(raw_kbd_rt)) return;
         LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
         WCHAR ch = (WCHAR)k.wScan;
         queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp, false, up ? 0 : key_chars_pack(&ch, 1, false, false));
@@ -3959,7 +4123,8 @@ static void inject_key(const KEYBDINPUT_ &k)
     }
     if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
         if (k.wVk && k.wVk < 256) { if (up) key_state[k.wVk] &= ~0x80; else key_state[k.wVk] |= 0x80; }
-        if (w && k.wVk) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
+        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, !up);
+        if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
         return;
     }
     uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, (uint32_t)evdev);
@@ -3985,7 +4150,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
         else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; track_motion(); }
         tt_dinput_mouse_move(ddx, ddy);
-        if (raw_mouse_rt.on && (ddx || ddy)) {
+        if (raw_on(raw_mouse_rt) && (ddx || ddy)) {
             RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
             ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
             ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;

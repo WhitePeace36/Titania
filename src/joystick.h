@@ -29,7 +29,7 @@ bool tt_joy_info_of(uint32_t id, tt_joy_info *out);
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
 
 /* type EV_KEY / EV_ABS / EV_SYN (SYN_REPORT), TT_JOY_ADDED when a device connects (after the listener
- * registered), or -1 when the device disconnects */
+ * registered; code 1 if it is a gamepad, BTN_GAMEPAD), or -1 when the device disconnects */
 #define TT_JOY_ADDED 0x100
 typedef void (*tt_joy_listener)(void *ctx, uint32_t id, int type, int code, int value);
 void tt_joy_listen(tt_joy_listener fn, void *ctx);

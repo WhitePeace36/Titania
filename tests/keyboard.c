@@ -356,6 +356,19 @@ static void test_messages(void)
         IDirectInputDevice8_Release(kb);
     }
     if (di) IDirectInput8_Release(di);
+    /* on a compositor, raw input follows its keyboard focus, not the program's active window: after
+     * SetActiveWindow(NULL) the focused process still gets WM_INPUT (bug: active_hwnd decided, so all
+     * raw input without RIDEV_INPUTSINK stopped until the next focus change) */
+    if (GetEnvironmentVariableA("WAYLAND_DISPLAY", NULL, 0)) {
+        pump();
+        SetActiveWindow(NULL);
+        nraw = 0;
+        tap(K_A);
+        pump();
+        CHECK(nraw == 2 && raw_[0].Flags == RI_KEY_MAKE && raw_[1].Flags == RI_KEY_BREAK);
+        SetActiveWindow(top);
+        pump();
+    }
     rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
     CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
 

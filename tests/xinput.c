@@ -16,6 +16,20 @@ static get_state_fn get_state_ex;
     CHECK(hit_, "timeout waiting for %s (buttons %04x LX %d LY %d LT %d)", what, st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, st.Gamepad.bLeftTrigger); \
     if (hit_) printf("ok: %s\n", what); } while (0)
 
+/* RIDEV_DEVNOTIFY: WM_INPUT_DEVICE_CHANGE for controllers that come and go after the registration */
+static HANDLE arrived[8], removed[8];
+static int n_arrived, n_removed;
+static LRESULT CALLBACK devproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_INPUT_DEVICE_CHANGE) {
+        if (wp == GIDC_ARRIVAL && n_arrived < 8) arrived[n_arrived++] = (HANDLE)lp;
+        if (wp == GIDC_REMOVAL && n_removed < 8) removed[n_removed++] = (HANDLE)lp;
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void pump_dev(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
+
 /* XInputGetCapabilitiesEx (#108): XINPUT_CAPABILITIES followed by vendor/product/revision */
 typedef struct { XINPUT_CAPABILITIES Capabilities; WORD VendorId, ProductId, VersionNumber, unk1; DWORD unk2; } caps_ex;
 typedef DWORD (WINAPI *get_caps_ex_fn)(DWORD, DWORD, DWORD, caps_ex *);
@@ -95,8 +109,23 @@ int main(int argc, char **argv) {
     XINPUT_STATE st = { 0 };
     CHECK(XInputGetState(4, &st) == ERROR_BAD_ARGUMENTS, "index 4");
     CHECK(XInputGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "no pad yet");
+    WNDCLASSW wc = { 0, devproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xidev" };
+    RegisterClassW(&wc);
+    HWND devwin = CreateWindowExW(0, L"xidev", L"dev", 0, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL);
+    RAWINPUTDEVICE rid[2] = { { 1, 4, RIDEV_DEVNOTIFY, devwin }, { 1, 5, RIDEV_DEVNOTIFY, devwin } };
+    CHECK(devwin && RegisterRawInputDevices(rid, 2, sizeof rid[0]), "RIDEV_DEVNOTIFY registration");
 
     WAIT(0, st, 1, "pad 0 hotplugged");
+    /* the hotplugged pad: GIDC_ARRIVAL with its raw input handle, a HID gamepad (bug: only devices
+     * present at registration were reported) */
+    {
+        DWORD t0 = GetTickCount();
+        while (!n_arrived && GetTickCount() - t0 < 3000) { pump_dev(); Sleep(5); }
+        RID_DEVICE_INFO info = { sizeof info }; UINT sz = sizeof info;
+        CHECK(n_arrived >= 1 && GetRawInputDeviceInfoW(arrived[0], RIDI_DEVICEINFO, &info, &sz) == sizeof info && info.dwType == RIM_TYPEHID &&
+              info.hid.usUsagePage == 1 && info.hid.usUsage == 5, "WM_INPUT_DEVICE_CHANGE arrival of pad 0 (%d)", n_arrived);
+        CHECK(n_removed == 0, "no removal yet");
+    }
     XINPUT_CAPABILITIES caps;
     CHECK(XInputGetCapabilities(0, XINPUT_FLAG_GAMEPAD, &caps) == 0 && caps.Type == XINPUT_DEVTYPE_GAMEPAD && (caps.Flags & XINPUT_CAPS_FFB_SUPPORTED), "capabilities");
     /* XInputGetBatteryInformation: no power supply (no TITANIA_SYSFS here): wired and full; a headset
@@ -152,6 +181,11 @@ int main(int argc, char **argv) {
     while (GetTickCount() - t0 < 5000 && (r = XInputGetState(0, &st)) == 0) Sleep(5);
     CHECK(r == ERROR_DEVICE_NOT_CONNECTED, "pad 0 unplugged");
     CHECK(XInputGetState(1, &st) == 0, "pad 1 keeps its user index");
+    /* GIDC_REMOVAL with the handle the arrival had; pad 1 arrived too */
+    pump_dev();
+    CHECK(n_removed == 1 && n_arrived >= 2 && removed[0] == arrived[0], "WM_INPUT_DEVICE_CHANGE removal of pad 0 (%d removals, %d arrivals)", n_removed, n_arrived);
+    rid[0].dwFlags = rid[1].dwFlags = RIDEV_REMOVE; rid[0].hwndTarget = rid[1].hwndTarget = NULL;
+    CHECK(RegisterRawInputDevices(rid, 2, sizeof rid[0]), "unregister");
     printf("%s\n", ok ? "XINPUT OK" : "XINPUT FAIL");
     return !ok;
 }

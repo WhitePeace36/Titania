@@ -369,7 +369,7 @@ void open_device(const std::string &path)
     commit(*p);
     publish(p->slot);   /* commit publishes only a change */
     xi.pads.push_back(p);
-    notify(*p, TT_JOY_ADDED, 0, 0);
+    notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
     pthread_mutex_unlock(&xi.lock);
     tt_log("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
 }
