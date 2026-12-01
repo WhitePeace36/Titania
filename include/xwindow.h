@@ -54,10 +54,15 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers fo
  * once, that a new swapchain would do better: when such a presenter has appeared (it was offered
  * explicit sync) and when the last one has gone (it was not).
  *
+ * The frame kept for that is not kept from a presenter that needs it: one that has waited a
+ * quarter of a second for an image says XP_UNPARK and gets it back (with the frame on screen it
+ * would otherwise pin two of three images, and an application that acquires a second image before
+ * it presents the first would wait for good).
+ *
  * The owner's messages never block and are never dropped: the presenter only reads its socket when
  * it acquires, so XP_RELEASE and XP_SUBOPTIMAL wait in the channel while the socket is full, and a
  * list of formats that does not fit is sent (as it is then) at a later check. */
-enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7 };
+enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7, XP_UNPARK = 8 };
 #define XP_TIMELINE_ACQUIRE 0xFFFFFFFFu
 /* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync),
  *             stamp = CLOCK_MONOTONIC ns at vkQueuePresentKHR when TITANIA_XP_STATS measures (else 0);

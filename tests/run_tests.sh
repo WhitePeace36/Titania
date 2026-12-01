@@ -380,6 +380,8 @@ remote_tests() {
     remote_test "remote swapchain: the owner presents into the window itself (frames come back, the connection stays), then not any more" local $rs
     remote_test "remote swapchain: the owner starts presenting into the window itself: VK_SUBOPTIMAL_KHR with explicit sync, the new swapchain works" appear any
     remote_test "remote swapchain: the owner stops presenting into the window itself: VK_SUBOPTIMAL_KHR, the new swapchain has explicit sync" leave $rs
+    remote_test "remote swapchain: an image acquired before the last one is presented, three images, the owner's surface never commits: no acquire hangs" ahead any
+    remote_test "remote swapchain: a surface the owner makes and destroys at once (a capability query) costs no VK_SUBOPTIMAL_KHR" probe $rs
     remote_test "remote swapchain: the last frame presented while the owner presents itself is kept and shown when the owner stops" lastframe any
     remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs

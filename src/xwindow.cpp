@@ -263,6 +263,7 @@ struct channel {
     /* XP_RELEASE and XP_SUBOPTIMAL the presenter's socket had no room for: it only reads when it
      * acquires, and a release that got lost would lose the image for good */
     std::deque<tt_xp_msg> outq;
+    bool broken = false;        /* too much waiting to go out: the channel thread closes it */
     bool had_acquire = false;   /* an acquire timeline arrived: the swapchain is explicitly synchronised */
     bool told = false; uint64_t tell_since = 0;   /* XP_SUBOPTIMAL was said (a swapchain stays suboptimal: once is enough); since when there is a reason to */
     /* for tests (tt_xp_owner_info): frames committed, parked frames sent back and the shortest time
@@ -281,13 +282,22 @@ void flush_out(channel *c)
         if (send(c->sock, &c->outq.front(), sizeof(tt_xp_msg), MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { c->send_full++; return; }
-            c->outq.clear();   /* the presenter is gone */
-            return;
+            if (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN) c->outq.clear();   /* the presenter is gone */
+            return;   /* anything else (no memory for it now): again later, nothing is dropped */
         }
         c->outq.pop_front();
     }
 }
-void post(channel *c, const tt_xp_msg &m) { if (c->closed) return; c->outq.push_back(m); flush_out(c); }
+/* a presenter that makes us answer and never reads (not ours: it reads with every acquire) must
+ * not make the queue grow for good: at this many waiting messages the channel is given up */
+enum { OUTQ_MAX = 4096 };
+void post(channel *c, const tt_xp_msg &m)
+{
+    if (c->closed || c->broken) return;
+    c->outq.push_back(m);
+    flush_out(c);
+    if (c->outq.size() > OUTQ_MAX) { c->broken = true; c->outq.clear(); }
+}
 
 /* the compositor gave a buffer back (Wayland event thread) */
 void buffer_released(void *data)
@@ -371,7 +381,15 @@ void advance(channel *c)
 }
 /* the compositor wants the next frame (Wayland event thread, under tt_wl_lock); the channel
  * struct is never freed, so a late callback is harmless */
-void frame_done(void *data) { advance((channel *)data); }
+void frame_done(void *data)
+{
+    channel *c = (channel *)data;
+    /* a parked frame was not committed and has no callback: this one is a late one of an earlier
+     * commit (given up after 100 ms), and must not send back the frame kept for when the window is
+     * free again */
+    if (c->has_parked) return;
+    advance(c);
+}
 void present(channel *c, const frame &f, uint32_t mode)
 {
     tt_wl_lock();
@@ -480,7 +498,7 @@ void *channel_thread(void *arg)
             if (!tt_window_get(c->hwnd)) break;
             continue;
         }
-        if (n != (ssize_t)sizeof m) { if (fd >= 0) close(fd); break; }
+        if (n != (ssize_t)sizeof m || c->broken) { if (fd >= 0) close(fd); break; }
         if (!tt_window_get(c->hwnd)) { if (fd >= 0) close(fd); break; }   /* the window is gone: the presenter sees the channel close */
         switch (m.op) {
         case XP_BUFFER: {
@@ -505,6 +523,11 @@ void *channel_thread(void *arg)
         }
         case XP_PRESENT:
             present(c, frame{ m.id, m.point, m.stamp }, m.flags);
+            break;
+        case XP_UNPARK:   /* the presenter has waited for an image: it gets the frame kept for it back */
+            tt_wl_lock();
+            if (c->has_parked) advance(c);
+            tt_wl_unlock();
             break;
         case XP_FREE: {
             tt_wl_lock();

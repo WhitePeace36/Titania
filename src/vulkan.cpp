@@ -918,7 +918,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, V
 static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
     if (r->lost || !drain(r, 0)) return VK_ERROR_SURFACE_LOST_KHR;
-    uint64_t start = (tt_monotonic_100ns() * 100);
+    uint64_t start = (tt_monotonic_100ns() * 100), asked = 0;
     for (;;) {
         if (r->sync) sync_collect(r);
         uint32_t k = (uint32_t)r->images.size();
@@ -935,7 +935,17 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         uint64_t spent = (tt_monotonic_100ns() * 100) - start;
         if (timeout != UINT64_MAX && spent >= timeout) return VK_TIMEOUT;
         int ms = timeout == UINT64_MAX ? 1000 : (int)((timeout - spent + 999999) / 1000000);
-        if (ms > 1000) ms = 1000;
+        if (ms > 250) ms = 250;
+        /* The owner may be keeping this swapchain's newest frame for when its own presenter leaves
+         * the window. With the frame on screen that pins two of three images: an application that
+         * acquires a second image before presenting the first waited here for good. After a quarter
+         * of a second without an image the owner is asked for the frame (it then is not shown when
+         * the window becomes free: better than a hang). */
+        if (spent >= asked + 250000000ull) {
+            tt_xp_msg um = {}; um.op = XP_UNPARK;
+            if (!tt_xp_send(r->sock, &um, sizeof um, -1)) { r->lost = true; return VK_ERROR_SURFACE_LOST_KHR; }
+            asked = spent;
+        }
         if (tt_debug > 1) TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
         if (!(r->sync ? sync_wait(r, ms) : drain(r, ms))) return VK_ERROR_SURFACE_LOST_KHR;
         if (!tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) { r->lost = true; return VK_ERROR_SURFACE_LOST_KHR; }
@@ -1190,7 +1200,9 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
  *   what 3: what the last such vkCreateSwapchainKHR did: allocation attempts, modifiers << 8,
  *           scan-out ones << 16, 1 << 24 if the scan-out ones were refused, 1 << 25 if it worked,
  *           1 << 26 if with every modifier both sides take.
- *   what 4: the messages a swapchain gets from the owner (drain), wrong and late ones included. */
+ *   what 4: the messages a swapchain gets from the owner (drain), wrong and late ones included.
+ *   what 5: a presenter that makes the owner of `hwnd` answer for ever and never reads: 1 if the
+ *           owner gave the channel up, 0 if it kept queueing. */
 int tt_xp_test(HWND hwnd, int what)
 {
     if (what == 2) { test_fail_images = (int)((uintptr_t)hwnd & 0xFF); test_scan_first = ((uintptr_t)hwnd & 0x100) != 0; return 0; }
@@ -1243,6 +1255,21 @@ int tt_xp_test(HWND hwnd, int what)
         close(sv[0]);
         delete s;
         return r;
+    }
+    if (what == 5) {
+        int sock = tt_xwin_channel(hwnd, NULL);
+        if (sock < 0) return -1;
+        tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = 77; m.flags = 2;   /* no such image: an XP_RELEASE each */
+        bool gone = false;
+        for (int i = 0; i < 400000 && !gone; i++) gone = send(sock, &m, sizeof m, MSG_NOSIGNAL) < 0;   /* the owner reads; we never do */
+        static char buf[sizeof(tt_xp_formats)];
+        for (int i = 0; i < 400000 && !gone; i++) {   /* what it sent before it gave up, then the end */
+            pollfd p = { sock, POLLIN, 0 };
+            if (poll(&p, 1, 3000) <= 0) break;
+            gone = recv(sock, buf, sizeof buf, 0) <= 0;
+        }
+        close(sock);
+        return gone;
     }
     int drm = sync_drm(), r = 0;
     if (what == 1) {
