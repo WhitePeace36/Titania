@@ -3221,6 +3221,62 @@ static void test_cmsg_decode_regressions(PCCERT_CONTEXT leaf)
         if (h) CryptMsgClose(h);
         free(a);
     }
+
+    /* bug: CryptSignMessage signed afresh for the size query and for the real call; DER ECDSA
+     * signatures vary in length, so the real call was often longer than the size it had given and
+     * failed with ERROR_MORE_DATA (CryptSignAndEncryptMessage, which does both, failed outright). The
+     * size query is an upper bound now and the real call sets the actual size. */
+    {
+        NCRYPT_PROV_HANDLE np = 0; NCRYPT_KEY_HANDLE ek = 0;
+        CHECK(NCryptOpenStorageProvider(&np, MS_KEY_STORAGE_PROVIDER, 0) == 0);
+        NCRYPT_KEY_HANDLE old = 0;
+        if (NCryptOpenKey(np, &old, L"titania-cmsg-ecdsa", 0, 0) == 0) NCryptDeleteKey(old, 0);
+        CHECK(NCryptCreatePersistedKey(np, &ek, NCRYPT_ECDSA_P256_ALGORITHM, L"titania-cmsg-ecdsa", 0, 0) == 0 && NCryptFinalizeKey(ek, 0) == 0);
+        if (ek) NCryptFreeObject(ek);
+        BYTE nb[64]; DWORD nl = sizeof nb;
+        CHECK(CertStrToNameW(X509_ASN_ENCODING, L"CN=Titania ECDSA", CERT_X500_NAME_STR, NULL, nb, &nl, NULL));
+        CERT_NAME_BLOB subj = { nl, nb };
+        CRYPT_KEY_PROV_INFO kpi = { (LPWSTR)L"titania-cmsg-ecdsa", (LPWSTR)MS_KEY_STORAGE_PROVIDER, 0, 0, 0, NULL, 0 };
+        PCCERT_CONTEXT ec = CertCreateSelfSignCertificate(0, &subj, 0, &kpi, NULL, NULL, NULL, NULL);
+        CHECK(ec && !strcmp(ec->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY));
+        if (ec) {
+            CRYPT_SIGN_MESSAGE_PARA esp; memset(&esp, 0, sizeof esp);
+            esp.cbSize = sizeof esp; esp.dwMsgEncodingType = ENC; esp.pSigningCert = ec; esp.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+            esp.cMsgCert = 1; esp.rgpMsgCert = &ec;
+            const BYTE *it[1] = { (const BYTE *)"ecd" }; DWORD isz[1] = { 3 };
+            CRYPT_VERIFY_MESSAGE_PARA evp = { sizeof evp, ENC };
+            int bad = 0, varied = 0; DWORD first = 0;
+            for (int i = 0; i < 64; i++) {
+                DWORD q = 0;
+                if (!CryptSignMessage(&esp, FALSE, 1, it, isz, NULL, &q)) { bad++; continue; }
+                BYTE *mb = malloc(q); DWORD got = q;
+                if (!CryptSignMessage(&esp, FALSE, 1, it, isz, mb, &got) || got > q) bad++;
+                else {
+                    if (!first) first = got; else if (got != first) varied = 1;
+                    BYTE dec2[16]; DWORD dl2 = sizeof dec2;
+                    if (!CryptVerifyMessageSignature(&evp, 0, mb, got, dec2, &dl2, NULL) || dl2 != 3 || !memeq(dec2, "ecd", 3)) bad++;
+                }
+                free(mb);
+            }
+            CHECK(bad == 0);
+            CHECK(varied);   /* the real sizes do vary (DER ECDSA), the query covered each */
+            /* CryptSignAndEncryptMessage: the signed message inside an envelope for leaf */
+            CRYPT_ENCRYPT_MESSAGE_PARA eep; memset(&eep, 0, sizeof eep);
+            eep.cbSize = sizeof eep; eep.dwMsgEncodingType = ENC; eep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC;
+            int bad2 = 0;
+            for (int i = 0; i < 32; i++) {
+                DWORD q = 0;
+                if (!CryptSignAndEncryptMessage(&esp, &eep, 1, &leaf, (const BYTE *)"ecd", 3, NULL, &q)) { bad2++; continue; }
+                BYTE *mb = malloc(q); DWORD got = q;
+                if (!CryptSignAndEncryptMessage(&esp, &eep, 1, &leaf, (const BYTE *)"ecd", 3, mb, &got) || got > q) bad2++;
+                free(mb);
+            }
+            CHECK(bad2 == 0);
+            CertFreeCertificateContext(ec);
+        }
+        if (NCryptOpenKey(np, &old, L"titania-cmsg-ecdsa", 0, 0) == 0) NCryptDeleteKey(old, 0);
+        if (np) NCryptFreeObject(np);
+    }
     if (fr) { if (spec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(kh); else CryptReleaseContext(kh, 0); }
 }
 static void test_messages(void)

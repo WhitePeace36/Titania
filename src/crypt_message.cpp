@@ -156,7 +156,9 @@ static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, 
     if (has_flags && (para->dwFlags & 1 /* CRYPT_MESSAGE_BARE_CONTENT_OUT_FLAG */)) mflags |= 1;
     if (has_flags && (para->dwFlags & 2 /* CRYPT_MESSAGE_ENCAPSULATED_CONTENT_OUT_FLAG */)) mflags |= 0x40;
     const char *inner = has_flags ? inner_oid(para->dwInnerContentType) : nullptr;
-    void *h = api<open_enc_t>("CryptMsgOpenToEncode")(para->dwMsgEncodingType, mflags, 2 /* CMSG_SIGNED */, &si, inner, nullptr);
+    /* the size query is an upper bound (as on Windows): DER ECDSA signatures vary in length, so the
+     * signature is sized as the key's longest, and nothing is signed */
+    void *h = msg_open_encode(para->dwMsgEncodingType, mflags, 2 /* CMSG_SIGNED */, &si, inner, !out);
     BOOL ok = h && update_pieces(h, count, items, sizes) && param(h, (mflags & 1) ? 3 : 2, 0, out, len);
     if (h) close_keep_error(h);
     if (free_prov) {
@@ -332,9 +334,10 @@ static WINAPI BOOL tt_CryptSignAndEncryptMessage(SIGN_MESSAGE_PARA_ *sp, ENCRYPT
     if (!sp || !ep || !len) return fail(E_INVALIDARG_);
     const BYTE *items[1] = { data }; DWORD sizes[1] = { dl };
     DWORD sl = 0;
-    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { *len = 0; return FALSE; }
+    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { *len = 0; return FALSE; }   /* an upper bound */
     std::vector<BYTE> sig(sl);
-    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig.data(), &sl)) { *len = 0; return FALSE; }
+    /* the size query: an envelope of the longest signed message; otherwise signed once, then enveloped */
+    if (out && !tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig.data(), &sl)) { *len = 0; return FALSE; }
     sig.resize(sl);
     return encrypt_message(ep, n, certs, sig.data(), sl, out, len, "1.2.840.113549.1.7.2");
 }

@@ -228,7 +228,9 @@ bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out);
 void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err);   /* a decoded HCRYPTMSG, nullptr and *err on failure */
 BOOL msg_get_param(void *h, DWORD type, DWORD index, void *buf, DWORD *len);
 void msg_close(void *h);
-bool msg_has_content(void *h);   /* a decoded message carried its content (not detached) */
+bool msg_has_content(void *h);
+/* CryptMsgOpenToEncode; length_only: for a size, signatures are placeholders of the longest one */
+void *msg_open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, bool length_only);   /* a decoded message carried its content (not detached) */
 
 /* ---- hashes ---- */
 const EVP_MD *md_of_oid(const char *oid);                       /* hash or signature algorithm OID -> digest */

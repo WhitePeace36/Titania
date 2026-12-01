@@ -563,7 +563,7 @@ enum state_t { S_INIT, S_UPDATED, S_DATA_FINAL, S_FINAL };
 
 struct msg_t {
     DWORD magic = 0x4D534732; LONG refs = 1;
-    bool encode = false, streamed = false; DWORD flags = 0, type = 0, open_type = 0; state_t st = S_INIT;
+    bool encode = false, streamed = false, length_only = false; DWORD flags = 0, type = 0, open_type = 0; state_t st = S_INIT;
     STREAM_INFO_ si{};
     ULONG_PTR release_prov = 0;   /* CMSG_CRYPT_RELEASE_CONTEXT_FLAG: released at close */
     std::vector<ULONG_PTR> release_provs;
@@ -1096,6 +1096,13 @@ bool sign_signer(msg_t *m, signer_t &s, bool counter = false)
     }
     EVP_PKEY *k = private_key(s.prov, s.spec, 2 /* AT_SIGNATURE */);
     if (!k) return fail(NTE_NO_KEY_);
+    if (m->length_only) {   /* sizing only: the longest signature the key can make (DER ECDSA varies), unsigned */
+        int n = EVP_PKEY_get_size(k);
+        EVP_PKEY_free(k);
+        if (n <= 0) return fail(NTE_BAD_KEY_);
+        s.sig.assign((size_t)n, 0);
+        return true;
+    }
     bool ok = pkey_sign(k, md, tbs_digest, s.sig);
     EVP_PKEY_free(k);
     return ok || fail(NTE_BAD_KEY_);
@@ -1271,12 +1278,19 @@ void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err);
 }
 
 /* ================================================================== CryptMsgOpenToEncode */
+static void *open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, void *stream, bool length_only);
 static WINAPI void *tt_CryptMsgOpenToEncode(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, void *stream)
+{
+    return open_encode(enc, flags, type, info, inner, stream, false);
+}
+/* length_only: for sizes (CryptMsgCalculateEncodedLength, CryptSignMessage's size query): signers
+ * put a placeholder of the key's longest signature, nothing is signed */
+static void *open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, void *stream, bool length_only)
 {
     if ((enc & 0xFFFF0000) != 0x10000) { tt_set_last_error(E_INVALIDARG_); return nullptr; }   /* PKCS_7_ASN_ENCODING */
     if (type != M_DATA && type != M_SIGNED && type != M_ENVELOPED && type != M_HASHED) { tt_set_last_error(E_INVALID_MSG_TYPE); return nullptr; }
     std::unique_ptr<msg_t> m(new msg_t);
-    m->encode = true; m->flags = flags; m->type = type;
+    m->encode = true; m->flags = flags; m->type = type; m->length_only = length_only;
     if (stream) { m->streamed = true; m->si = *(const STREAM_INFO_ *)stream; }
     if (inner && type != M_DATA) {
         if (!oid_ok(inner)) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
@@ -2251,17 +2265,17 @@ static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **
     return TRUE;
 }
 /* CryptMsgCalculateEncodedLength: the size of the message for cbData bytes of content, from an
- * encoding of that many zero bytes. ECDSA signatures vary by a few bytes: an upper bound for them. */
+ * encoding of that many zero bytes. Nothing is signed: signatures are placeholders of the key's
+ * longest signature (an upper bound for ECDSA, whose DER signatures vary by a few bytes). */
 static WINAPI DWORD tt_CryptMsgCalculateEncodedLength(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, DWORD n)
 {
-    void *h = tt_CryptMsgOpenToEncode(enc, flags & ~(F_BARE | 2 /* LENGTH_ONLY */), type, info, inner, nullptr);
+    void *h = open_encode(enc, flags & ~(F_BARE | 2 /* LENGTH_ONLY */), type, info, inner, nullptr, true);
     if (!h) return 0;
     msg_t *m = as_msg(h);
     std::vector<BYTE> zero(n);
     DWORD len = 0;
     bool ok = encode_update(m, zero.data(), n, TRUE) && encode_get_param(m, (flags & F_BARE) ? P_BARE : P_CONTENT, 0, nullptr, &len);
     DWORD err = ok ? 0 : tt_get_last_error();
-    if (ok) for (auto &s : m->signers) if (!s.enc.oid.compare(0, 14, "1.2.840.10045.")) len += 8;
     tt_CryptMsgClose(h);
     if (!ok) { tt_set_last_error(err); return 0; }
     return len;
@@ -2393,6 +2407,10 @@ void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err)
 BOOL msg_get_param(void *h, DWORD type, DWORD index, void *buf, DWORD *len) { return tt_CryptMsgGetParam(h, type, index, buf, len); }
 void msg_close(void *h) { tt_CryptMsgClose(h); }
 bool msg_has_content(void *h) { msg_t *m = as_msg(h); return m && m->has_content; }
+void *msg_open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, bool length_only)
+{
+    return open_encode(enc, flags, type, info, inner, nullptr, length_only);
+}
 }
 
 TT_EXPORTS("crypt32", crypt32_cmsg,
