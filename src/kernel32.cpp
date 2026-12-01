@@ -1898,16 +1898,14 @@ static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n) { const char *c = "TI
 static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { (void)t; return tt_GetComputerNameW(b, n); }
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
-    const char *e = getenv("USER");
-    tt::UA u(e ? e : "user");   /* the ANSI code page */
+    tt::UA u(tt_user_name());   /* the ANSI code page */
     DWORD l = (DWORD)strlen(u) + 1;
     if (*n < l) { *n = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(b, u.c_str(), l); *n = l; return TRUE;
 }
 static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 {
-    const char *u = getenv("USER"); if (!u) u = "user";
-    WCHAR *w = tt_u2w(u, -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
+    WCHAR *w = tt_u2w(tt_user_name(), -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
     if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(b, w, l * 2); *n = l; free(w); return TRUE;
 }

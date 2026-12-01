@@ -112,8 +112,7 @@ std::string self_exe()
 }
 std::string user_name()
 {
-    const char *u = getenv("USER");
-    return u && *u ? u : "user";
+    return tt_user_name();
 }
 /* desktop entry string values: escapes of the spec */
 std::string de_value(const std::string &s)

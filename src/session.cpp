@@ -14,7 +14,7 @@
 
 /* ------------------------------------------------------------------ secur32 */
 
-static std::string user_name() { const char *u = getenv("USER"); if (u && *u) return u; struct passwd *p = getpwuid(getuid()); return p ? p->pw_name : "user"; }
+static std::string user_name() { return tt_user_name(); }
 static std::string full_name()
 {
     struct passwd *p = getpwuid(getuid());

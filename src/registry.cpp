@@ -1134,8 +1134,7 @@ void seed_defaults()
     Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
     if (!has(intl, u"LocaleName")) { set_sz(intl, u"LocaleName", "en-US"); set_sz(intl, u"sDecimal", "."); }
     /* the profile directory process.cpp gives USERPROFILE */
-    const char *user = getenv("USER");
-    if (!user) { struct passwd *pw = getpwuid(getuid()); user = pw ? pw->pw_name : "user"; }
+    const char *user = tt_user_name();
     std::string profile = std::string("C:\\users\\") + user;
     seed_shell_folders(reg.current_user, user_shell_folders, sizeof user_shell_folders / sizeof *user_shell_folders, true, profile);
     seed_shell_folders(m, common_shell_folders, sizeof common_shell_folders / sizeof *common_shell_folders, false, profile);

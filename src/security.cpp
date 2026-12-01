@@ -1252,7 +1252,7 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
     (void)sys;
     if (!sid_valid(sid) || !nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char user[256] = "user", host[256] = "TITANIA";
-    const char *u = getenv("USER"); if (u) snprintf(user, sizeof user, "%s", u);
+    snprintf(user, sizeof user, "%s", tt_user_name());
     if (!gethostname(host, sizeof host)) for (char *p = host; *p; p++) *p = (char)toupper((unsigned char)*p);
     const char *n = NULL, *d = NULL; int t = 0;
     sid_buf us = user_sid(), ng = none_group_sid();
@@ -1285,7 +1285,7 @@ static WINAPI BOOL tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, vo
     if (!acct || !slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
     const char *name = bs ? bs + 1 : a;
-    const char *u = getenv("USER");
+    const char *u = tt_user_name();
     sid_buf s; const char *d = "TITANIA"; int t = 1; bool ok = false;
     if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
     else for (const wk &w : known) if (!strcasecmp(name, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }

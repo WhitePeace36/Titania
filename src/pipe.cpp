@@ -744,7 +744,7 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
         *cur = 1;
         if (p && p->n) { guard(p->n); *cur = (DWORD)live_count(p->n); unguard(p->n); }
     }
-    if (want_user) { struct passwd *pw = getpwuid(getuid()); *user = pw ? pw->pw_name : "user"; }   /* the client is this user */
+    if (want_user) *user = tt_user_name();   /* the client is this user */
     return TRUE;
 }
 static WINAPI BOOL tt_GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, WCHAR *user, DWORD user_len)

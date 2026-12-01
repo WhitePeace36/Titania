@@ -869,6 +869,9 @@ char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 void   tt_cwd_set(const char *win, const char *host); /* SetCurrentDirectory of a 32-bit process: the Windows string and the host dir */
 char  *tt_cwd_get(void);                         /* malloc'd: the current directory as Windows names it (src/process.cpp) */
 extern char *tt_prefix;                           /* unix path of prefix root */
+/* the Windows user name (C:\users\<name>, USERNAME, GetUserName): TITANIA_USERNAME when it is a valid
+ * name (letters, digits, . _ -, at most 20, not starting or ending with .), else $USER (process.cpp) */
+const char *tt_user_name(void);
 /* shortcuts.cpp: a file was written, deleted or renamed; a .lnk among them (or NULL: maybe) makes
  * this process bring the desktop menu up to date when it exits */
 void   tt_shortcuts_changed_unix(const char *unix_path);

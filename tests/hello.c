@@ -13,5 +13,10 @@ int main(int argc, char **argv) {
     LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); printf("qpf=%lld\n", f.QuadPart);
     printf("tick>0: %d\n", GetTickCount64() > 0);
     HMODULE k = GetModuleHandleA("kernel32.dll"); printf("kernel32=%s GetProcAddress(Sleep)=%s missing=%p\n", k?"yes":"no", GetProcAddress(k,"Sleep")?"yes":"no", (void*)GetProcAddress(k,"NoSuchFunctionXYZ"));
+    /* the Windows user (TITANIA_USERNAME; tests/steam_tool.sh checks steamuser under the Steam tool) */
+    char un[64] = "?", prof[MAX_PATH] = "?"; DWORD unl = sizeof un;
+    if (!GetUserNameA(un, &unl)) strcpy(un, "?");
+    GetEnvironmentVariableA("USERPROFILE", prof, sizeof prof);
+    printf("user=%s profile=%s\n", un, prof);
     return 7;
 }

@@ -488,12 +488,33 @@ static void mkdirs(const char *path)
     mkdir(tmp, 0755);
 }
 
-static const char *user_name(void)
+/* TITANIA_USERNAME: the Steam tool sets it to steamuser, the name Proton prefixes have and Steam
+ * Cloud's paths (compatdata/<id>/pfx/drive_c/users/steamuser/...) expect */
+bool tt_user_name_valid(const char *n)
 {
-    const char *u = getenv("USER");
-    if (!u) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : "user"; }
-    return u;
+    size_t l = n ? strlen(n) : 0;
+    if (!l || l > 20 || n[0] == '.' || n[l - 1] == '.') return false;
+    for (size_t i = 0; i < l; i++) if (!isalnum((unsigned char)n[i]) && !strchr("._-", n[i])) return false;
+    return true;
 }
+const char *tt_user_name(void)
+{
+    static std::atomic<const char *> cached;   /* constant-initialised: no guard needed */
+    const char *c = cached.load(std::memory_order_acquire);
+    if (c) return c;
+    const char *u = getenv("TITANIA_USERNAME");
+    if (u && !tt_user_name_valid(u)) {
+        fprintf(stderr, "titania: TITANIA_USERNAME '%s' ignored (letters, digits, . _ -, at most 20 characters)\n", u);
+        u = NULL;
+    }
+    if (!u || !*u) u = getenv("USER");
+    if (!u || !*u) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : "user"; }
+    char *d = strdup(u);
+    const char *expect = NULL;
+    if (!cached.compare_exchange_strong(expect, d, std::memory_order_acq_rel)) { free(d); return expect; }
+    return d;
+}
+static const char *user_name(void) { return tt_user_name(); }
 
 /* WOW64 migration, once per prefix. Before WOW64 file-system redirection, a 32-bit program writing
  * C:\windows\system32\x wrote the real system32; now it finds SysWOW64 there. Files of system32 that
@@ -3078,6 +3099,21 @@ int main(int argc, char **argv)
             extern int tt_check_exports(void);
             return tt_check_exports();
         }
+        else if (!strcmp(argv[ai], "--native-path")) {
+            /* the Linux path of a Windows path in TITANIA_PREFIX, case resolved as a program's file
+             * calls do; creates nothing (the Steam tool's getnativepath and run with C:\... paths) */
+            if (ai + 1 >= argc) { fprintf(stderr, "titania: --native-path needs a path\n"); return 2; }
+            const char *p = getenv("TITANIA_PREFIX");
+            char buf[PATH_MAX];
+            if (!p || !*p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+            char *rp = realpath(p, NULL);
+            tt_prefix = rp ? rp : strdup(p);
+            char *r = tt_win_to_unix(argv[ai + 1]);
+            if (!r) return 1;
+            printf("%s\n", r);
+            free(r);
+            return 0;
+        }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
             char line[512];
@@ -3098,6 +3134,7 @@ int main(int argc, char **argv)
     if (ai >= argc) {
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
+                        "       titania --native-path WINPATH (the Linux path of a Windows path in TITANIA_PREFIX)\n"
                         "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
                         "       titania --check-exports         (list names two builtin tables export for one DLL)\n"
                         "       titania --clean-cache           (delete the image cache and cached installers, ~/.cache/titania)\n"

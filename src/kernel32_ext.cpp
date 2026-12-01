@@ -1491,7 +1491,7 @@ static WINAPI DWORD tt_NetUserGetInfo(const WCHAR *server, const WCHAR *user, DW
     if (!buf) return ERROR_INVALID_PARAMETER;
     *buf = NULL;
     char me[256] = "user";   /* UTF-8, as GetUserName has it */
-    if (const char *e = getenv("USER")) snprintf(me, sizeof me, "%s", e);
+    snprintf(me, sizeof me, "%s", tt_user_name());
     char *u = user ? tt_w2u(user, -1) : NULL;
     bool self = !u || !strcasecmp(u, me);
     free(u);

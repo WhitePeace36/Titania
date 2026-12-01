@@ -181,6 +181,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | Variable | Meaning |
 |---|---|
 | `TITANIA_PREFIX` | prefix directory (default `~/.local/share/titania/default`); `C:` is `$PREFIX/drive_c`, `Z:` is `/` |
+| `TITANIA_USERNAME` | the Windows user name (`C:\users\<name>`, `USERNAME`, `GetUserName`; default `$USER`): letters, digits, `. _ -`, at most 20 characters; the Steam tool sets `steamuser` |
 | `TITANIA_RELAY` | `1`: ring of recent builtin calls, printed on crashes (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
 | `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables); before Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton |
