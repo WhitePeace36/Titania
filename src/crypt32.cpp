@@ -18,6 +18,7 @@
  * store (AuthRoot) inside ROOT.
  */
 #include "crypt_int.h"
+#include "ms_roots.h"
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
 #include <fcntl.h>
@@ -700,7 +701,7 @@ std::string unix_of(const std::string &win) { char *u = tt_win_to_unix(win.c_str
 /* ================================================================== system stores */
 pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 store *host_roots;
-/* the host's CA bundle, read once: the third-party root store (read only) */
+/* the host's CA bundle and Microsoft's roots, read once: the root store (read only) */
 store *host_root_store()
 {
     tt::ScopedLock l(host_lock);
@@ -717,6 +718,17 @@ store *host_root_store()
         load_any(s, f, &fmt, &err);
         s->loading = false;
         break;
+    }
+    /* Microsoft's own roots, which every Windows has there and no Linux CA bundle does: chains of
+     * Microsoft-signed files end at them. Programs that verify what they install look for exactly
+     * that (the VC++ 2010 setup engine walks its cabinet's chain to the root and fails on a partial
+     * one; bug: without these the chain stopped at the intermediate certificate). */
+    for (const char *pem : { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 }) {
+        std::vector<BYTE> f(pem, pem + strlen(pem));
+        int fmt; DWORD err;
+        s->loading = true;
+        load_any(s, f, &fmt, &err);
+        s->loading = false;
     }
     host_roots = s;
     return s;

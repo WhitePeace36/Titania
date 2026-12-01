@@ -132,9 +132,14 @@ DWORD issuer_match(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
     if (!a) {
         AKI *a1 = decode_ext<AKI>(find_ext(subject->pCertInfo, "2.5.29.1"), 9);
         if (!a1) return I_NAME;
+        /* the old identifier (2.5.29.1) names the issuer's issuer and serial number, and often a key
+         * identifier too: the issuer and serial decide, as in the current form below. Microsoft's
+         * certificates of 1997-2011 carry a 16-byte key identifier (an MD5) that no certificate has as
+         * its own (bug: it was compared first, so "Microsoft Code Signing PCA" never found its issuer
+         * "Microsoft Root Authority" and those chains stayed partial). */
         DWORD r = I_NAME;
-        if (a1->KeyId.cbData) { std::vector<BYTE> k = key_id(cand); r = k.size() == a1->KeyId.cbData && !memcmp(k.data(), a1->KeyId.pbData, k.size()) ? (DWORD)I_KEY : 0u; }
-        else if (a1->CertSerialNumber.cbData) r = int_eq(a1->CertSerialNumber, cand->pCertInfo->SerialNumber) && blob_eq(a1->CertIssuer, cand->pCertInfo->Issuer) ? (DWORD)I_EXACT : 0u;
+        if (a1->CertSerialNumber.cbData) r = int_eq(a1->CertSerialNumber, cand->pCertInfo->SerialNumber) && blob_eq(a1->CertIssuer, cand->pCertInfo->Issuer) ? (DWORD)I_EXACT : 0u;
+        else if (a1->KeyId.cbData) { std::vector<BYTE> k = key_id(cand); r = k.size() == a1->KeyId.cbData && !memcmp(k.data(), a1->KeyId.pbData, k.size()) ? (DWORD)I_KEY : 0u; }
         tt_heap_free(a1);
         return r;
     }
@@ -331,7 +336,10 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
         bool ca = bc ? bc->fCA : false;
         if (!bce) {
             if (BASIC1 *b1 = decode_ext<BASIC1>(find_ext(c->pCertInfo, "2.5.29.10"), 13)) { ca = b1->SubjectType.cbData && (b1->SubjectType.pbData[0] & 0x80); tt_heap_free(b1); }
-            else ca = c->pCertInfo->dwVersion < 2 && is_root;   /* v1/v2 roots act as CAs */
+            /* a root without basic constraints acts as a CA, whatever its version: the roots of the
+             * 1990s are v1, or v3 without the extension (bug: only v1/v2 counted, so every chain to
+             * "Microsoft Root Authority", a v3 certificate of 1997, had invalid basic constraints) */
+            else ca = is_root;
         }
         if (bce && !bc) errs[k] |= T_INVALID_BASIC_CONSTRAINTS;
         else if (!ca) errs[k] |= T_INVALID_BASIC_CONSTRAINTS;
@@ -431,7 +439,9 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
 {
     if (out) *out = nullptr;
     if (!leaf || !out || !para || res) return fail(E_INVALIDARG_);
-    if (para->cbSize < offsetof(CHAIN_PARA, RequestedIssuancePolicy)) return fail(E_INVALIDARG_);
+    /* cbSize is not validated on Windows: a zeroed CHAIN_PARA (cbSize 0) asks for no usage (bug: it was
+     * E_INVALIDARG, and the VC++ 2010 setup engine, which passes one, refused its own signed cabinet);
+     * build_chain reads only the members cbSize covers */
     DWORD err = 0;
     engine *e = get_engine(eng, flags & 8, &err);
     if (!e) return fail(err);
