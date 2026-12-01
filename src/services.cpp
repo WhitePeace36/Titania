@@ -391,6 +391,10 @@ template <class C> static C *put_text(BYTE *&p, const std::string &s)
     return r;
 }
 static size_t utf16_len(const std::string &s) { tt::U16 w(s.c_str()); return tt_wcslen(w.c_str()) + 1; }
+/* the real layouts (bug: their x64 alignment padding was left out, 36/20 bytes for 40/24, and the
+ * upper half of lpsaActions was not written) */
+struct failure_actions_ { DWORD reset; void *reboot, *command; DWORD count; void *actions; };
+struct trigger_info_ { DWORD count; void *triggers; BYTE *reserved; };
 template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, DWORD size, DWORD *need)
 {
     svc_handle s; view v;
@@ -399,14 +403,14 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     size_t total;
     switch (level) {
     case 1: total = P + (v.description.empty() ? 0 : utf16_len(v.description) * 2); break;    /* SERVICE_DESCRIPTION */
-    case 2: total = 4 + 3 * P + P; break;                                                      /* SERVICE_FAILURE_ACTIONS: no actions */
+    case 2: total = sizeof(failure_actions_); break;                                           /* SERVICE_FAILURE_ACTIONS: no actions */
     case 3: case 4: case 5: case 7: case 12: total = 4; break;                                 /* delayed auto-start, failure flag, SID type, preshutdown, launch protected */
     case 6: {                                                                                  /* SERVICE_REQUIRED_PRIVILEGES_INFO: a double-NUL list */
         size_t n = 1; std::string p = v.privileges; size_t a = 0;
         while (a < p.size()) { size_t e = p.find(';', a); if (e == std::string::npos) e = p.size(); if (e > a) n += utf16_len(p.substr(a, e - a)); a = e + 1; }
         total = P + n * 2; break;
     }
-    case 8: total = 4 + P + P; break;                                                          /* SERVICE_TRIGGER_INFO: none */
+    case 8: total = sizeof(trigger_info_); break;                                              /* SERVICE_TRIGGER_INFO: none */
     case 9: total = 4; break;                                                                  /* SERVICE_PREFERRED_NODE_INFO */
     default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
     }

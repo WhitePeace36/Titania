@@ -56,6 +56,7 @@ static DWORD wait_state(SC_HANDLE svc, DWORD want)
  * handle and returned nothing when the buffer was short; QueryServiceConfig2 treated level 7 as
  * delayed auto-start, wrote an empty description instead of NULL, had no ERROR_INVALID_ADDRESS;
  * ChangeServiceConfig2 kept nothing but the description. */
+typedef struct { DWORD cTriggers; void *pTriggers; BYTE *pReserved; } trigger_info_t;   /* SERVICE_TRIGGER_INFO (not in mingw's headers) */
 static void test_enum_config(SC_HANDLE svc)
 {
     DWORD need = 0xdeadbeef, count = 0xdeadbeef, resume = 0, total, all;
@@ -123,6 +124,20 @@ static void test_enum_config(SC_HANDLE svc)
     rp = *(SERVICE_REQUIRED_PRIVILEGES_INFOW *)cb;
     CHECK(!wcscmp(rp.pmszRequiredPrivileges, L"SeChangeNotifyPrivilege") && !wcscmp(rp.pmszRequiredPrivileges + 24, L"SeImpersonatePrivilege") && !rp.pmszRequiredPrivileges[24 + 23]);
     SetLastError(0xdeadbeef); CHECK(!ChangeServiceConfig2W(svc, 10, &di) && GetLastError() == ERROR_INVALID_LEVEL);
+    /* levels 2 and 8: the real (pointer-aligned) structure sizes, every byte written (review of round 2:
+     * x64 reported 36/20 and left the upper half of lpsaActions alone) */
+    {
+        BYTE fb[64]; DWORD fn = 0;
+        memset(fb, 0xcc, sizeof fb);
+        CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, fb, sizeof fb, &fn) && fn == sizeof(SERVICE_FAILURE_ACTIONSW));
+        SERVICE_FAILURE_ACTIONSW *fa = (SERVICE_FAILURE_ACTIONSW *)fb;
+        CHECK(!fa->lpsaActions && !fa->cActions && !fa->lpRebootMsg && !fa->lpCommand && fb[sizeof(SERVICE_FAILURE_ACTIONSW)] == 0xcc);
+        for (DWORD i = 0; i < sizeof(SERVICE_FAILURE_ACTIONSW); i++) if (fb[i]) { CHECK(!"failure actions byte left unwritten"); break; }
+        SetLastError(0xdeadbeef); CHECK(!QueryServiceConfig2A(svc, SERVICE_CONFIG_FAILURE_ACTIONS, fb, sizeof(SERVICE_FAILURE_ACTIONSA) - 1, &fn) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && fn == sizeof(SERVICE_FAILURE_ACTIONSA));
+        memset(fb, 0xcc, sizeof fb);
+        CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_TRIGGER_INFO, fb, sizeof fb, &fn) && fn == sizeof(trigger_info_t));
+        for (DWORD i = 0; i < sizeof(trigger_info_t); i++) if (fb[i]) { CHECK(!"trigger info byte left unwritten"); break; }
+    }
     /* QueryServiceStatusEx */
     SERVICE_STATUS_PROCESS sp;
     SetLastError(0xdeadbeef); CHECK(!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, NULL) && GetLastError() == ERROR_INVALID_ADDRESS);
