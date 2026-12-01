@@ -106,6 +106,26 @@ struct {
     uint32_t next_id = 0;
     std::vector<std::pair<tt_joy_listener, void *>> listeners;
 } xi;
+/* what XInputGetState(Ex) reads, per user index, published under xi.lock with a sequence count
+ * (odd while written) so a poll takes no lock: games poll all four slots every frame, and the
+ * input thread holds xi.lock while it applies a batch of events (a lock per poll was ~40-50 ns
+ * and could wait behind that batch) */
+struct Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
+Snap snap[4];
+void publish(int i)   /* xi.lock held */
+{
+    if (i < 0 || i >= 4) return;
+    Snap &s = snap[i];
+    Pad *p = xi.xinput_off ? nullptr : xi.slot[i];
+    uint32_t q = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&s.seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    s.connected = p != nullptr;
+    s.packet = p ? p->packet : 0;
+    s.guide = p && xi.enabled && p->guide;
+    if (p && xi.enabled) s.pad = p->cur; else memset(&s.pad, 0, sizeof s.pad);   /* XInputEnable(FALSE): neutral state */
+    __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
+}
 void notify(Pad &p, int type, int code, int v) { for (auto &l : xi.listeners) l.first(l.second, p.id, type, code, v); }
 
 UINT64 now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 1000 + (UINT64)t.tv_nsec / 1000000; }
@@ -207,6 +227,7 @@ void commit(Pad &p)
     p.cur = n;
     p.guide = p.guide_pend;
     p.packet++;
+    publish(p.slot);
 }
 
 /* ------------------------------------------------------------------ rumble */
@@ -346,6 +367,7 @@ void open_device(const std::string &path)
     for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
     p->id = ++xi.next_id;
     commit(*p);
+    publish(p->slot);   /* commit publishes only a change */
     xi.pads.push_back(p);
     notify(*p, TT_JOY_ADDED, 0, 0);
     pthread_mutex_unlock(&xi.lock);
@@ -356,7 +378,7 @@ void close_device(Pad *p)   /* xi.lock held */
 {
     tt_log("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
     notify(*p, -1, 0, 0);
-    if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); }
+    if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); publish(p->slot); }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
     if (p->fflog) fclose(p->fflog);
     close(p->fd);
@@ -477,18 +499,21 @@ void synth_log(Pad &p, const char *fmt, ...)
 DWORD get_state(DWORD i, XINPUT_STATE *s, bool ex)
 {
     if (i >= 4 || !s) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) {
-        s->dwPacketNumber = p->packet;
-        if (xi.enabled) {
-            s->Gamepad = p->cur;
-            if (ex && p->guide) s->Gamepad.wButtons |= GUIDE;
-        } else memset(&s->Gamepad, 0, sizeof s->Gamepad);   /* XInputEnable(FALSE): neutral state */
-        r = 0;
+    pthread_once(&xi.once, start);
+    const Snap &sn = snap[i];
+    Snap c;
+    for (;;) {
+        uint32_t q = __atomic_load_n(&sn.seq, __ATOMIC_ACQUIRE);
+        if (q & 1) { __builtin_ia32_pause(); continue; }
+        c.connected = sn.connected; c.guide = sn.guide; c.packet = sn.packet; c.pad = sn.pad;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&sn.seq, __ATOMIC_RELAXED) == q) break;
     }
-    pthread_mutex_unlock(&xi.lock);
-    return r;
+    if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    s->dwPacketNumber = c.packet;
+    s->Gamepad = c.pad;
+    if (ex && c.guide) s->Gamepad.wButtons |= GUIDE;
+    return 0;
 }
 
 } // namespace
@@ -656,6 +681,7 @@ static WINAPI void tt_XInputEnable(BOOL e)
 {
     pad_locked(0);
     xi.enabled = e;
+    for (int i = 0; i < 4; i++) publish(i);
     for (Pad *p : xi.pads) rumble(*p);   /* disabling stops motors; enabling restores the last vibration */
     pthread_mutex_unlock(&xi.lock);
 }

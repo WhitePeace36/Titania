@@ -402,10 +402,16 @@ static double now_us(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); 
 static void bench(void)
 {
     static char __attribute__((aligned(8))) buf[256 * sizeof(RAW64)];
-    CHECK(reg(2, RIDEV_INPUTSINK, win));
+    CHECK(reg(2, RIDEV_NOLEGACY | RIDEV_INPUTSINK, win));
     pump();
     const int N = 1000000;
     double t0 = now_us();
+    for (int i = 0; i < N; i++) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); }
+    printf("BENCH PeekMessage empty queue: %.1f ns/call\n", (now_us() - t0) * 1000.0 / N);
+    t0 = now_us();
+    for (int i = 0; i < N; i++) GetMessageTime();
+    printf("BENCH GetMessageTime (call overhead): %.1f ns/call\n", (now_us() - t0) * 1000.0 / N);
+    t0 = now_us();
     for (int i = 0; i < N; i++) { UINT size = sizeof buf; GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER)); }
     printf("BENCH GetRawInputBuffer empty queue: %.1f ns/call\n", (now_us() - t0) * 1000.0 / N);
     double cost = 0, send = 0; int events = 0;

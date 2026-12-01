@@ -101,6 +101,17 @@ int main(int argc, char **argv) {
     CHECK(XInputGetCapabilities(0, XINPUT_FLAG_GAMEPAD, &caps) == 0 && caps.Type == XINPUT_DEVTYPE_GAMEPAD && (caps.Flags & XINPUT_CAPS_FFB_SUPPORTED), "capabilities");
     /* XInputGetBatteryInformation: no power supply (no TITANIA_SYSFS here): wired and full; a headset
      * is never there; bad index / NULL: ERROR_BAD_ARGUMENTS; an empty slot: not connected */
+    {   /* cost of a poll: a connected pad and an empty slot (games poll all four every frame) */
+        LARGE_INTEGER f, a, b, c; QueryPerformanceFrequency(&f);
+        XINPUT_STATE bs; const int N = 1000000;
+        QueryPerformanceCounter(&a);
+        for (int k = 0; k < N; k++) XInputGetState(0, &bs);
+        QueryPerformanceCounter(&b);
+        for (int k = 0; k < N; k++) XInputGetState(3, &bs);
+        QueryPerformanceCounter(&c);
+        printf("BENCH XInputGetState: %.1f ns/call connected, %.1f ns/call empty slot\n",
+               (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N, (double)(c.QuadPart - b.QuadPart) * 1e9 / f.QuadPart / N);
+    }
     XINPUT_BATTERY_INFORMATION bat = { 0xcc, 0xcc };
     CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &bat) == 0 && bat.BatteryType == BATTERY_TYPE_WIRED && bat.BatteryLevel == BATTERY_LEVEL_FULL, "battery: wired");
     CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &bat) == 0 && bat.BatteryType == BATTERY_TYPE_WIRED, "battery: wired (cached)");
@@ -120,6 +131,15 @@ int main(int argc, char **argv) {
     CHECK(st.Gamepad.wButtons & 0x0400, "guide button in XInputGetStateEx");
     XINPUT_STATE plain; XInputGetState(0, &plain);
     CHECK(!(plain.Gamepad.wButtons & 0x0400), "guide button hidden from XInputGetState");
+    /* XInputEnable(FALSE): neutral state, also no guide button in XInputGetStateEx (the state is now
+     * published for lock-free polls: an XInputEnable must republish it) */
+    XInputEnable(FALSE);
+    XINPUT_STATE off = { 0 }; memset(&off.Gamepad, 0xcc, sizeof off.Gamepad);
+    CHECK(get_state_ex(0, &off) == 0 && off.Gamepad.wButtons == 0 && off.Gamepad.sThumbLX == 0 && off.Gamepad.bLeftTrigger == 0, "XInputEnable(FALSE): neutral");
+    DWORD off_pkt = off.dwPacketNumber;
+    XInputEnable(TRUE);
+    XINPUT_STATE on = { 0 };   /* the held d-pad and guide again, unless the fake pad already let go (a newer packet) */
+    CHECK(get_state_ex(0, &on) == 0 && (((on.Gamepad.wButtons & 0x0400) && (on.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT)) || on.dwPacketNumber != off_pkt), "XInputEnable(TRUE): the state again");
     WAIT(0, st, st.Gamepad.wButtons == 0 && st.Gamepad.sThumbLX == 0, "neutral");
 
     WAIT(1, st, 1, "pad 1 (DualSense) hotplugged");

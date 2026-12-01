@@ -2876,15 +2876,15 @@ static HANDLE raw_push(const RAWINPUT *ri)
     pthread_mutex_unlock(&raw_lock);
     return (HANDLE)(uintptr_t)(0x52000000u | seq);
 }
-/* the data of an HRAWINPUT (take: GetRawInputBuffer removes it); false if the handle is not (or no longer) valid */
-static bool raw_get(HANDLE h, RAWINPUT *out, bool take)
+/* the data of an HRAWINPUT; false if the handle is not (or no longer) valid */
+static bool raw_get(HANDLE h, RAWINPUT *out)
 {
     uintptr_t v = (uintptr_t)h;
     if ((v & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(v & 0xFFFFFF)) return false;
     uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
     pthread_mutex_lock(&raw_lock);
     bool ok = raw_tag[i] == seq;
-    if (ok) { *out = raw_ring[i]; if (take) raw_tag[i] = 0; }
+    if (ok) *out = raw_ring[i];
     pthread_mutex_unlock(&raw_lock);
     return ok;
 }
@@ -3669,7 +3669,7 @@ static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size
      * unknown command after the header size (Wine's order; bug: any command was RID_INPUT) */
     const UINT hsize = (UINT)offsetof(RAWINPUT, d);
     RAWINPUT ri;
-    if (!raw_get(h, &ri, false)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    if (!raw_get(h, &ri)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     if (hdr != hsize || (cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     UINT full = hsize + raw_data_size(ri), need = cmd == 0x10000005 ? hsize : full;
@@ -3698,27 +3698,28 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
     DWORD time = 0;
     bool found = false;
     pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
     int w = q->head;
     for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
         bool keep = true;
         if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
-            RAWINPUT ri;
+            uintptr_t v = (uintptr_t)q->ring[r].lParam;
+            uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
+            bool valid = (v & ~(uintptr_t)0xFFFFFF) == 0x52000000u && seq && raw_tag[i] == seq;
             if (!data) {                                     /* the size of the first block only */
-                if (!raw_get((HANDLE)q->ring[r].lParam, &ri, false)) goto copy;
-                next = ohdr + raw_data_size(ri); found = true;
-                goto copy;
-            }
-            if (!raw_get((HANDLE)q->ring[r].lParam, &ri, false)) keep = false;   /* its data is gone: drop it */
+                if (valid) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
+            } else if (!valid) keep = false;                 /* its data is gone: drop it */
             else {
+                const RAWINPUT &ri = raw_ring[i];
                 UINT bsize = ohdr + raw_data_size(ri);
                 if (total + bsize > room) next = bsize;
                 else {
-                    raw_get((HANDLE)q->ring[r].lParam, &ri, true);
                     uint8_t *o = (uint8_t *)data + total;
                     DWORD hd[2] = { ri.dwType, bsize };
                     uint64_t dev = (uint64_t)(uintptr_t)ri.hDevice, wp = (uint64_t)ri.wParam;
                     memcpy(o, hd, 8); memcpy(o + 8, &dev, 8); memcpy(o + 16, &wp, 8);
                     memcpy(o + ohdr, &ri.d, bsize - ohdr);
+                    raw_tag[i] = 0;                          /* taken: GetRawInputData no longer finds it */
                     total += (bsize + 7) & ~7u;
                     time = q->ring[r].time;
                     count++;
@@ -3726,12 +3727,12 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
                 }
             }
         }
-    copy:
         if (keep) {
             if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; }
             w = (w + 1) % QMAX;
         }
     }
+    pthread_mutex_unlock(&raw_lock);
     __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
     pthread_mutex_unlock(&q->lock);

@@ -367,7 +367,13 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   compositor the keymap comes from `XKB_DEFAULT_*`. Scancodes are exact. Generic and left/right
   modifier states, `WM_SYSKEY*` for Alt, Caps/Num Lock from the compositor's locked modifiers,
   and key repeat from `wl_keyboard.repeat_info` via a timerfd are all handled. The pointer uses `axis_value120` (1:1 with `WHEEL_DELTA`).
-  **Raw input** (`WM_INPUT`) comes from `zwp_relative_pointer` unaccelerated deltas.
+  **Raw input** (`WM_INPUT`) comes from `zwp_relative_pointer` unaccelerated deltas. Registrations
+  are kept per usage (`GetRegisteredRawInputDevices`), each with its own target; `RIDEV_NOLEGACY`
+  drops the legacy mouse/keyboard messages, `RIDEV_DEVNOTIFY` posts `WM_INPUT_DEVICE_CHANGE`
+  arrivals, `RIDEV_PAGEONLY`/`RIDEV_EXCLUDE` select usages, and without the foreground only
+  `RIDEV_(EX)INPUTSINK` registrations get input (`RIM_INPUTSINK`). `GetRawInputBuffer` takes the
+  thread's `WM_INPUT` messages out of its queue as 64-bit blocks (also for 32-bit processes, which
+  are WOW64 ones); `HRAWINPUT`s carry a sequence number, so a taken or overwritten one is invalid.
   **Mouse-look:** Wayland clients can't warp the pointer, so when an app hides the cursor
   and clips or warps it, Titania takes a `zwp_locked_pointer` and runs a virtual cursor
   driven by relative motion. `GetCursorPos`/`SetCursorPos` stay consistent.
@@ -1148,8 +1154,11 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
 - **winmm joysticks** (`src/winmm_joy.cpp`): 16 ids, a controller keeps the lowest free one while
   connected; `joyGetPosEx` with every flag (raw data, dead zone, four-way and continuous POV),
   `joyGetDevCaps` A/W, thresholds, and `joySetCapture` posting `MM_JOY1/2*` messages from a window timer.
-- **Roadmap:** battery levels for XInput (`XInputGetBatteryInformation`), DirectInput
-  custom forces (`FF_CUSTOM`) and action mapping.
+- **Polling cost:** `XInputGetState(Ex)` reads a per-slot snapshot published under a sequence
+  count, without a lock. `XInputGetBatteryInformation` uses the controller's power supply (as WGI's
+  battery report; NiMH with a level from the charge, wired without one), re-read once a second.
+- **Roadmap:** DirectInput custom forces (`FF_CUSTOM`) and action mapping; raw input HID reports
+  (`WM_INPUT` of type `RIM_TYPEHID`) and hotplug `WM_INPUT_DEVICE_CHANGE` for controllers.
 
 **Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller
 tools) talks to `/dev/hidraw*`.
