@@ -2343,6 +2343,74 @@ static void test_sec_image(void)
     CHECK(CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* VirtualAlloc(MEM_WRITE_WATCH), GetWriteWatch, ResetWriteWatch (the .NET garbage collector).
+ * Bug: GetWriteWatch was unresolved: it "succeeded" without touching *count. */
+static int ww_has(void **a, ULONG_PTR n, void *p) { for (ULONG_PTR i = 0; i < n; i++) if (a[i] == p) return 1; return 0; }
+static void test_write_watch(void)
+{
+    void *addrs[32];
+    ULONG_PTR n;
+    ULONG gran = 0;
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);   /* no reservation */
+    BYTE *m = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (!m) { CHECK(GetLastError() == ERROR_NOT_SUPPORTED); printf("write watch: not supported by this kernel (needs userfaultfd WP_ASYNC, PAGEMAP_SCAN)\n"); return; }
+    n = 32;
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && n == 0 && gran == 0x1000);   /* nothing written yet */
+    m[0x3000] = 1; m[0x7123] = 2;
+    n = 32;
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && n == 2 && addrs[0] == m + 0x3000 && addrs[1] == m + 0x7000);
+    n = 1;   /* room for one */
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && n == 1 && addrs[0] == m + 0x3000);
+    n = 32;   /* a sub-range */
+    CHECK(GetWriteWatch(0, m + 0x5000, 0x5000, addrs, &n, &gran) == 0 && n == 1 && addrs[0] == m + 0x7000);
+    n = 32;
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, m, 0x10000, addrs, &n, &gran) == 0 && n == 2);
+    n = 32;
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && n == 0);   /* reset */
+    m[0x9000] = 3;
+    CHECK(ResetWriteWatch(m, 0x10000) == 0);
+    n = 32;
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && n == 0);
+    /* a write by the kernel (ReadFile into the buffer) counts */
+    char self[MAX_PATH];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    HANDLE f = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD rd = 0;
+    CHECK(ReadFile(f, m + 0xB000, 16, &rd, NULL) && rd == 16 && m[0xB000] == 'M');
+    CloseHandle(f);
+    n = 32;
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && n == 1 && addrs[0] == m + 0xB000);
+    /* decommitted and committed again: still watched */
+    CHECK(ResetWriteWatch(m, 0x10000) == 0);
+    CHECK(VirtualFree(m + 0x4000, 0x1000, MEM_DECOMMIT));
+    CHECK(VirtualAlloc(m + 0x4000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == m + 0x4000);
+    m[0x4000] = 4;
+    n = 32;
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == 0 && ww_has(addrs, n, m + 0x4000));
+    /* wrong use */
+    n = 32;
+    SetLastError(0xdeadbeef);
+    CHECK(GetWriteWatch(2, m, 0x10000, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);   /* unknown flag */
+    SetLastError(0xdeadbeef);
+    CHECK(GetWriteWatch(0, m, 0, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);         /* no size */
+    SetLastError(0xdeadbeef);
+    CHECK(GetWriteWatch(0, m, 0x20000, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);   /* beyond the watch */
+    SetLastError(0xdeadbeef);
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, NULL, &gran) == ~0u && GetLastError() == ERROR_NOACCESS);
+    BYTE *plain = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    n = 32;
+    SetLastError(0xdeadbeef);
+    CHECK(GetWriteWatch(0, plain, 0x10000, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);   /* not watched */
+    SetLastError(0xdeadbeef);
+    CHECK(ResetWriteWatch(plain, 0x10000) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);
+    VirtualFree(plain, 0, MEM_RELEASE);
+    CHECK(VirtualFree(m, 0, MEM_RELEASE));
+    n = 32;
+    SetLastError(0xdeadbeef);
+    CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);   /* released */
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
@@ -2936,6 +3004,7 @@ int main(int argc, char **argv)
     test_apiset_quirks_wer();
     test_unhandled_filter();
     test_sec_image();
+    test_write_watch();
 
     test_expand_for_user();
     if (!fails) printf("KERNELEXT OK\n");

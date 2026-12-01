@@ -735,6 +735,14 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
     void *res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, align);
     if (res) {
         if (type & MEM_LARGE_PAGES) madvise(res, size, MADV_HUGEPAGE);
+        /* MEM_WRITE_WATCH (src/writewatch.cpp): without kernel support the allocation fails, as Windows does where
+         * the memory manager cannot watch (callers such as the .NET GC then work without) */
+        extern bool tt_write_watch_add(void *base, size_t size);
+        if ((type & 0x200000) && !tt_write_watch_add(res, size)) {
+            vm_unmap_locked(res, size, true);
+            errno = ENOTSUP;
+            return NULL;
+        }
         region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE) });
     }
     return res;
@@ -762,6 +770,8 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
     if (addr && beyond_limit(addr, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
+    if ((type & 0x200000) && !(type & MEM_RESERVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     mem_lock_enter();
     void *res = NULL;
     if (addr && !(type & MEM_RESERVE)) {
@@ -779,7 +789,7 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
     mem_lock_leave();
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
      * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */
-    if (!res) tt_set_last_error(addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : ERROR_NOT_ENOUGH_MEMORY);
+    if (!res) tt_set_last_error(addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
     return res;
 }
 static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr) { (void)p; return tt_VirtualAlloc(a, s, t, pr); }
@@ -803,6 +813,8 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         for (int k = 0; k < nregions; k++) if (regions[k].alloc_base == ab) { uint8_t *e = regions[k].base + regions[k].size; if ((size_t)(e - ab) > total) total = e - ab; }
         if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, regions[i].base, regions[i].size, regions[i].type);
         vm_unmap_locked(ab, total, true);
+        extern void tt_write_watch_remove(void *base);
+        tt_write_watch_remove(ab);
         for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
     } else {
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
@@ -814,6 +826,8 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         } else size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
         if (!range_in_allocation(i, a, size, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
         mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        extern void tt_write_watch_rearm(void *addr, size_t size);
+        tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
     }
     mem_lock_leave();
