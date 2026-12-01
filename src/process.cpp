@@ -32,6 +32,7 @@
 #include <ucontext.h>
 #include <fcntl.h>
 #include <sys/prctl.h>
+#include <unwind.h>
 
 uint8_t *tt_peb;
 int tt_debug;
@@ -1011,7 +1012,8 @@ static long futex_op(void *a, int op, int v, const struct timespec *t) { return 
  *    munmap, mremap, brk, madvise, mprotect): there it is busy.
  * (The string and memory functions cannot be stop points: realloc copies under its arena's lock.) */
 struct pc_range { uintptr_t lo, hi; };
-static pc_range nostop[24], memcalls[16];
+static pc_range nostop[24], memcalls[16], libc_text[4];
+static int nlibc_text;
 #ifndef __x86_64__
 static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
 #endif
@@ -1028,6 +1030,7 @@ static int nostop_collect(struct dl_phdr_info *info, size_t, void *)
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
         nostop[nnostop].lo = info->dlpi_addr + ph->p_vaddr; nostop[nnostop].hi = nostop[nnostop].lo + ph->p_memsz; nnostop++;
+        if (!strncmp(b, "libc.so", 7) && nlibc_text < (int)(sizeof libc_text / sizeof libc_text[0])) libc_text[nlibc_text++] = nostop[nnostop - 1];
     }
     return 0;
 }
@@ -1041,6 +1044,10 @@ static bool sym_range(const char *name, pc_range *r)
     r->lo = (uintptr_t)a; r->hi = r->lo + sym->st_size;
     return true;
 }
+static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc);
+static uintptr_t ret_fns[40], *libc_exports;
+static int nret_fns;
+static size_t nlibc_exports;
 static void nostop_init(void)
 {
     dl_iterate_phdr(nostop_collect, NULL);
@@ -1055,6 +1062,41 @@ static void nostop_init(void)
                            "malloc_trim", "malloc_usable_size", "mallopt", "mallinfo2", "malloc_info", "malloc_stats" })
         if (sym_range(n, &r)) { if (r.lo < m.lo) m.lo = r.lo; if (r.hi > m.hi) m.hi = r.hi; }
     if (m.hi && m.hi - m.lo < (1u << 20)) memcalls[nmemcalls++] = m;
+    /* the exported functions whose return is a place to stop (suspend_at_return) */
+    for (const char *n : { "malloc", "calloc", "realloc", "free", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc",
+                           "malloc_usable_size", "memset", "memcpy", "memmove", "mempcpy", "memcmp", "bcmp", "memchr", "memrchr",
+                           "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
+                           "strdup", "wcslen", "wmemset", "wmemcpy", "wmemmove", "wcscmp", "wcscpy", "wcschr" }) {
+        void *a = dlsym(libc_handle ? libc_handle : RTLD_DEFAULT, n);
+        if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a) && nret_fns < (int)(sizeof ret_fns / sizeof ret_fns[0])) ret_fns[nret_fns++] = (uintptr_t)a;
+    }
+    /* every function libc exports, sorted: its .dynsym, counted through the GNU hash table */
+    struct link_map *lm = NULL;
+    if (!libc_handle || dlinfo(libc_handle, RTLD_DI_LINKMAP, &lm) || !lm || !lm->l_ld) return;
+    const ElfW(Sym) *symtab = NULL; const uint32_t *gnu = NULL;
+    for (const ElfW(Dyn) *d = lm->l_ld; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = d->d_un.d_ptr; if (v < lm->l_addr) v += lm->l_addr;
+        if (d->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
+        if (d->d_tag == DT_GNU_HASH) gnu = (const uint32_t *)v;
+    }
+    if (!symtab || !gnu) return;
+    uint32_t nbuckets = gnu[0], symoffset = gnu[1], bloom_size = gnu[2], nsyms = 0;
+    const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(gnu + 4) + bloom_size), *chain = buckets + nbuckets;
+    for (uint32_t i = 0; i < nbuckets; i++) {
+        uint32_t k = buckets[i];
+        if (k < symoffset) continue;
+        while (!(chain[k - symoffset] & 1)) k++;
+        if (k + 1 > nsyms) nsyms = k + 1;
+    }
+    uintptr_t *tab = nsyms ? (uintptr_t *)malloc(nsyms * sizeof *tab) : NULL;
+    if (!tab) return;
+    size_t n = 0;
+    for (uint32_t i = 0; i < nsyms; i++) {
+        int type = ELF64_ST_TYPE(symtab[i].st_info);   /* (the same macro for both classes) */
+        if ((type == STT_FUNC || type == STT_GNU_IFUNC) && symtab[i].st_shndx != SHN_UNDEF && symtab[i].st_value) tab[n++] = lm->l_addr + symtab[i].st_value;
+    }
+    qsort(tab, n, sizeof *tab, [](const void *x, const void *y) { uintptr_t p = *(const uintptr_t *)x, q = *(const uintptr_t *)y; return p < q ? -1 : p > q; });
+    libc_exports = tab; nlibc_exports = n;
 }
 static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc) { for (int i = 0; i < n; i++) if (pc >= r[i].lo && pc < r[i].hi) return true; return false; }
 #ifdef __x86_64__
@@ -1119,6 +1161,121 @@ static bool pc_no_stop(void *uc)
     return in_ranges(nostop, nnostop, pc);
 }
 static bool in_waiting_syscall(void *uc) { uintptr_t caller; return at_syscall(uc, &caller); }
+/* A thread that lives inside libc (a loop of large zeroed allocations spends 99 % of its time in calloc's
+ * memset) is hardly ever met outside it by asking again: SuspendThread took 11-170 ms at worst there. So the
+ * handler, when it answers "busy" from inside libc itself, arranges for the stop to happen when the libc call
+ * returns: it walks the libc frames with their unwind tables up to the first frame outside libc and puts a
+ * trampoline in place of that return address. Back out of libc no libc lock is held, and the thread stops
+ * there before it runs any more of its caller. Only for calls of functions that return once and do not look at
+ * who called them: the allocator and the memory and string functions (ret_fns), and what they jump to at their
+ * end: the function of the outermost libc frame is one of those, or it is none that libc exports (glibc's
+ * calloc ends in a jump to an internal function; the memory functions' implementations are internal too). Any
+ * other exported function may be setjmp, vfork or dlsym: there the suspender keeps asking, as before. A fault
+ * inside the unwinder (wrong tables) comes back through tt_unwind_guard. */
+extern "C" char tt_susp_ret_tramp[];
+extern "C" uintptr_t tt_susp_ret_stop(void);
+__thread sigjmp_buf *tt_unwind_guard;   /* the fault handlers (seh.cpp, seh32.cpp) jump here when set */
+static __thread uintptr_t susp_ret_addr, *susp_ret_slot;
+static uint32_t susp_ret_stops, susp_busy_answers;   /* statistics (test hook) */
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.globl tt_susp_ret_tramp\n.type tt_susp_ret_tramp,@function\n"
+        "tt_susp_ret_tramp:\n"
+        "    subq $8, %rsp\n"                     /* the return address goes here */
+        "    pushq %rax\n    pushq %rdx\n"       /* the libc function's result */
+        "    pushq %rbp\n    movq %rsp, %rbp\n    andq $-16, %rsp\n"
+        "    call tt_susp_ret_stop\n"
+        "    movq %rbp, %rsp\n    popq %rbp\n"
+        "    movq %rax, 16(%rsp)\n"
+        "    popq %rdx\n    popq %rax\n"
+        "    ret\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
+#else
+__asm__(".pushsection .text\n.globl tt_susp_ret_tramp\n.type tt_susp_ret_tramp,@function\n"
+        "tt_susp_ret_tramp:\n"
+        "    subl $4, %esp\n"
+        "    pushl %eax\n    pushl %edx\n"
+        "    pushl %ebp\n    movl %esp, %ebp\n    andl $-16, %esp\n"
+        "    call tt_susp_ret_stop\n"
+        "    movl %ebp, %esp\n    popl %ebp\n"
+        "    movl %eax, 8(%esp)\n"
+        "    popl %edx\n    popl %eax\n"
+        "    ret\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
+#endif
+static void stop_signal(pid_t tid, bool force);
+/* the libc call has returned: stop if the suspension still stands; the address to go on at */
+extern "C" uintptr_t tt_susp_ret_stop(void)
+{
+    uintptr_t ra = susp_ret_addr;
+    susp_ret_addr = 0; susp_ret_slot = NULL;
+    if (!ra) { static const char msg[] = "titania: return trampoline without a return address\n"; if (write(2, msg, sizeof msg - 1) < 0) { } abort(); }
+    tt_thread *t = tt_current();
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0) {
+        int e = errno;   /* the libc function's */
+        __atomic_add_fetch(&susp_ret_stops, 1, __ATOMIC_RELAXED);
+        if (tt_nosuspend > 0) tt_suspend_pending = 1;   /* (never: the handler defers inside a region itself) */
+        else stop_signal((pid_t)syscall(SYS_gettid), true);
+        errno = e;
+    }
+    return ra;
+}
+struct ret_walk { uintptr_t pc, fn, ra, *slot; bool started, sigframe; int frames; };
+static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
+{
+    ret_walk *w = (ret_walk *)arg;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    if (++w->frames > 24 || !ip) return _URC_END_OF_STACK;
+    if (!w->started) {   /* the handler's own frames, up to the interrupted one */
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true;
+    } else {
+        int before = 0;
+        _Unwind_GetIPInfo(uc, &before);
+        if (before) { w->sigframe = true; return _URC_END_OF_STACK; }   /* a signal handler inside libc: no call to return from */
+    }
+    bool inside = in_ranges(libc_text, nlibc_text, ip);
+#ifndef __x86_64__
+    if (ip - vsyscall_stub < 32) inside = true;
+#endif
+    if (inside) { w->fn = (uintptr_t)_Unwind_GetRegionStart(uc); return _URC_NO_REASON; }
+    w->ra = ip;
+    w->slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* where the frame below keeps this address */
+    return _URC_END_OF_STACK;
+}
+static void suspend_at_return(void *uc)
+{
+    uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
+    if (susp_ret_slot) {
+        if ((uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) return;   /* in place already */
+        susp_ret_slot = NULL; susp_ret_addr = 0;   /* left behind by a call that never returned */
+    }
+    bool inside = in_ranges(libc_text, nlibc_text, pc);
+#ifndef __x86_64__
+    if (pc - vsyscall_stub < 32) inside = true;
+#endif
+    if (!inside || !nret_fns) return;
+    ret_walk w = { pc, 0, 0, NULL, false, false, 0 };
+    sigjmp_buf jb;
+    volatile bool ok = false;
+    if (sigsetjmp(jb, 1) == 0) {
+        tt_unwind_guard = &jb;
+        _Unwind_Backtrace(ret_frame, &w);
+        ok = true;
+    }
+    tt_unwind_guard = NULL;
+    if (!ok || w.sigframe || !w.slot || !w.fn) return;
+    /* a live slot of this stack that holds the address the walk reported, of a caller outside libc and its companions */
+    if ((uintptr_t)w.slot < sp || (uintptr_t)w.slot - sp > (64u << 20) || ((uintptr_t)w.slot & (sizeof(void *) - 1))) return;
+    if (*w.slot != w.ra || in_ranges(nostop, nnostop, w.ra) || w.ra == (uintptr_t)tt_susp_ret_tramp) return;
+    bool listed = false;
+    for (int i = 0; i < nret_fns; i++) if (ret_fns[i] == w.fn) listed = true;
+    if (!listed) {   /* not exported at all? */
+        if (!nlibc_exports) return;
+        size_t lo = 0, hi = nlibc_exports;
+        while (lo < hi) { size_t mid = (lo + hi) / 2; if (libc_exports[mid] < w.fn) lo = mid + 1; else hi = mid; }
+        if (lo < nlibc_exports && libc_exports[lo] == w.fn) return;
+    }
+    susp_ret_addr = w.ra; susp_ret_slot = w.slot;
+    *w.slot = (uintptr_t)tt_susp_ret_tramp;
+}
 #define SUSP_FORCE 0x5454   /* si_value of a stop that is taken wherever the thread is (its own, or the last resort) */
 static void stop_signal(pid_t tid, bool force)
 {
@@ -1150,6 +1307,10 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             return;
         }
     } else if (!force && pc_no_stop(ucv)) {
+        int saved_errno = errno;
+        suspend_at_return(ucv);
+        errno = saved_errno;
+        __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         return;
@@ -1321,6 +1482,7 @@ static void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t se
         uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
         uint64_t now = tt_monotonic_100ns();
         if (st == 3) {
+            /* (woken at once when it stops at the return from the libc call it was in) */
             struct timespec nap = { 0, now - start > 2500000 ? 1000000 : 30000 };
             futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &nap);
             if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0) break;
@@ -1357,7 +1519,8 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
 /* The test hook (TITANIA_TEST_HOOKS=1) for the no-suspend regions; -1: hooks off or unknown op.
  * op 0: the calling thread stays inside a region for arg ms (what blocking I/O under a lock would do); 0.
  * op 1: locks and unlocks a recursive mutex that is no region arg times; the number of lookups in the table of
- *       named regions that took (0: the filter in tt_mutex_is_region kept them all away). */
+ *       named regions that took (0: the filter in tt_mutex_is_region kept them all away).
+ * op 2: how many stops were taken at the return from a libc call; op 3: how often a thread answered "busy". */
 static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -1385,6 +1548,8 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
         for (DWORD k = 0; k < arg; k++) { pthread_mutex_lock(m); pthread_mutex_lock(m); pthread_mutex_unlock(m); pthread_mutex_unlock(m); }
         return (LONG)(region_scans - before);
     }
+    if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
+    if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)

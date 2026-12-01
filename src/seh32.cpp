@@ -21,6 +21,7 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include <sys/uio.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <dlfcn.h>
@@ -323,6 +324,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_EIP];
+    /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
+    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }

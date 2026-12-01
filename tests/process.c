@@ -640,7 +640,7 @@ static void test_regions(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
-    CHECK(p_region(2, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
+    CHECK(p_region(9, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
     /* bug: every lock and unlock of a recursive mutex that is no region scanned the table of named regions */
     CHECK(p_region(1, 0) == 0);
     CHECK(p_region(1, 10000) == 0);
@@ -754,6 +754,100 @@ static void test_suspend_edges(void)
         CHECK(strstr(o, "[fopensusp bad 0]") != NULL);
         if (code != 13 || !strstr(o, "[fopensusp bad 0]")) printf("fopensusp child (code %lu) said: %s\n", code, o);
     }
+}
+/* A thread that spends nearly all its time inside the host's libc: large zeroed allocations (calloc's memset),
+ * copies, string scans. Every result is checked: the thread is stopped at the return from the libc call it is in,
+ * through a trampoline in place of the return address, which must hand the result and the registers on unchanged. */
+static volatile LONG sr_stop, sr_count, sr_bad;
+static DWORD WINAPI sr_worker(void *p)
+{
+    (void)p;
+    HANDLE heap = GetProcessHeap();
+    static char src[70000], dst[70000];
+    memset(src, 'a', sizeof src - 1);
+    /* a block that stays above the one that comes and goes: the allocator hands the same block out again and
+     * clears it inside calloc each time (nothing goes back to the system, nothing is fresh) */
+    void *low = HeapAlloc(heap, 0, 300000), *guard = HeapAlloc(heap, 0, 300000);
+    HeapFree(heap, 0, low);
+    for (unsigned k = 0; !sr_stop; k++) {
+        size_t n = 300000;
+        unsigned char *m = HeapAlloc(heap, HEAP_ZERO_MEMORY, n);
+        if (!m || m[0] || m[n / 2] || m[n - 1] || HeapSize(heap, 0, m) != n) sr_bad++;
+        if (m) m[0] = m[n / 2] = m[n - 1] = 0x5A;
+        if (!HeapFree(heap, 0, m)) sr_bad++;
+        if (k & 255) { sr_count++; continue; }
+        m = HeapAlloc(heap, 0, n);
+        if (m && memset(m, 0x5A, n) != (void *)m) sr_bad++;
+        unsigned char *m2 = m ? HeapReAlloc(heap, 0, m, n + 100000) : NULL;
+        if (!m2 || m2[0] != 0x5A || m2[n - 1] != 0x5A) sr_bad++;
+        if (!HeapFree(heap, 0, m2 ? m2 : m)) sr_bad++;
+        if (memcpy(dst, src, sizeof src) != (void *)dst || dst[sizeof src - 2] != 'a') sr_bad++;
+        if (strlen(dst) != sizeof src - 1) sr_bad++;
+        if (memcmp(dst, src, sizeof src) != 0 || memchr(dst, 0, sizeof dst) != (void *)(dst + sizeof src - 1)) sr_bad++;
+        char *d = _strdup(dst);
+        if (!d || strcmp(d, src)) sr_bad++;
+        free(d);
+        void *c = calloc(3, 100000);
+        if (!c || ((char *)c)[299999]) sr_bad++;
+        free(c);
+        sr_count++;
+    }
+    HeapFree(heap, 0, guard);
+    return 0;
+}
+/* bug: such a thread was hardly ever met outside libc by signalling it again and again: SuspendThread took
+ * 11-170 ms at worst (0.1-0.8 ms before threads were kept from stopping inside libc) */
+static void test_suspend_in_libc(void)
+{
+    p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    BOOL hooks = p_region && p_region(0, 0) == 0;
+    LONG stops0 = hooks ? p_region(2, 0) : 0, busy0 = hooks ? p_region(3, 0) : 0;
+    if (hooks) CHECK(stops0 >= 0 && busy0 >= 0);
+    sr_stop = sr_count = sr_bad = 0;
+    HANDLE t = CreateThread(NULL, 0, sr_worker, NULL, 0, NULL);
+    CHECK(t != NULL);
+    for (int k = 0; k < 500 && !sr_count; k++) Sleep(10);
+    const int rounds = 3000;
+    int moved = 0, ctx_bad = 0;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    double worst = 0, sum = 0;
+    for (int i = 0; i < rounds; i++) {
+        QueryPerformanceCounter(&a);
+        DWORD r = SuspendThread(t);
+        QueryPerformanceCounter(&b);
+        double us = (double)(b.QuadPart - a.QuadPart) * 1e6 / (double)f.QuadPart;
+        sum += us; if (us > worst) worst = us;
+        if (r != 0) { CHECK(r == 0); break; }
+        LONG c0 = sr_count;
+        if (i % 3 == 0) {   /* the context of a thread stopped there can be read and written back */
+            CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+            if (!GetThreadContext(t, &c) || !c.SL_PCREG || !c.SL_SPREG) ctx_bad++;
+            else if (i % 9 == 0 && !SetThreadContext(t, &c)) ctx_bad++;
+        }
+        void *m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 5000);   /* the allocator is not held by the stopped thread */
+        HeapFree(GetProcessHeap(), 0, m);
+        for (volatile int k = 0; k < 2000; k++) { }
+        if (sr_count != c0) moved++;
+        if (ResumeThread(t) != 1) { CHECK(!"ResumeThread"); break; }
+        /* let it run on: a signal that follows the resume at once finds it where it was stopped the last time */
+        QueryPerformanceCounter(&a);
+        do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < 40);
+        if (!(i & 15)) Sleep(0);
+    }
+    sr_stop = 1;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    CHECK(moved == 0);      /* it did not run while suspended */
+    CHECK(ctx_bad == 0);
+    CHECK(sr_bad == 0);     /* every result and every byte arrived */
+    CHECK(sr_count > 0);
+    printf("suspend in libc: %d rounds, avg %.1f us, worst %.1f us, %ld iterations\n", rounds, sum / rounds, worst, (long)sr_count);
+    if (hooks) {
+        LONG stops = p_region(2, 0) - stops0, busy = p_region(3, 0) - busy0;
+        printf("suspend in libc: %ld stops at a return from libc, %ld busy answers\n", (long)stops, (long)busy);
+        CHECK(stops > rounds / 20);      /* the mechanism took effect */
+        CHECK(busy < rounds * 8);        /* (it was asked hundreds of times for one stop) */
+    } else printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n");
 }
 /* a child whose output is small: waited for first (a child that hangs is ended), then its output is read */
 static BOOL run_child_wait(const WCHAR *args, char *buf, DWORD n, DWORD *code, DWORD timeout, DWORD *took)
@@ -1128,6 +1222,11 @@ int wmain(int argc, wchar_t **argv)
         GetModuleFileNameW(NULL, self, MAX_PATH);
         test_robust_shared();
         printf(fails ? "PROCESS ROBUST FAIL\n" : "PROCESS ROBUST OK\n");
+        return fails;
+    }
+    if (argc > 1 && !wcscmp(argv[1], L"susplibc")) {   /* this test alone */
+        test_suspend_in_libc();
+        printf(fails ? "PROCESS SUSPLIBC FAIL\n" : "PROCESS SUSPLIBC OK\n");
         return fails;
     }
     if (argc > 1 && !wcscmp(argv[1], L"exitlock")) {   /* this test alone */
@@ -1537,6 +1636,7 @@ int wmain(int argc, wchar_t **argv)
     test_suspend_in_locks();
     test_suspend_edges();
     test_regions();
+    test_suspend_in_libc();
     test_exit_locks();
     test_robust_shared();
     test_jobs();
