@@ -858,7 +858,18 @@ static void test_env(void)
 /* A system DLL's export directory, read from its image as programs do that look names up themselves. Bug: the
  * builtin images had headers only, so Microsoft's Layer for Unicode (unicows.lib; the VC++ 2008 redistributable's
  * install.exe) did not find LdrUnloadDll in ntdll, took the system for Windows 9x and failed every W function.
- * ntdll, kernel32 and kernelbase have one; 32-bit only: an RVA cannot reach the builtin functions from a 64-bit image. */
+ * ntdll, kernel32 and kernelbase have one. In a 32-bit process an RVA leads to the function GetProcAddress returns; a
+ * 64-bit image cannot reach the functions with an RVA, so there it leads to a thunk inside the image that jumps to it. */
+static void *export_target(void *p)
+{
+#ifdef _WIN64
+    static const BYTE jmp[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B };   /* jmp [rip+2]; ud2; then the address */
+    if (!p || memcmp(p, jmp, 8)) return NULL;
+    return *(void **)((BYTE *)p + 8);
+#else
+    return p;
+#endif
+}
 static void *export_by_walk(HMODULE m, const char *name, DWORD *in_dir)
 {
     BYTE *b = (BYTE *)m;
@@ -895,14 +906,13 @@ static void export_dir_matches_getprocaddress(HMODULE m)
     const char *first = NULL;
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
         const char *n = (const char *)b + names[i];
-        if ((void *)GetProcAddress(m, n) != (void *)(b + funcs[ords[i]])) { bad++; if (!first) first = n; }
+        if ((void *)GetProcAddress(m, n) != export_target(b + funcs[ords[i]])) { bad++; if (!first) first = n; }
     }
     CHECK(ed->NumberOfNames > 500 && !bad);
     if (bad) printf("  %lu names of the directory differ from GetProcAddress, first %s\n", bad, first);
 }
 static void test_builtin_export_dir(void)
 {
-#ifndef _WIN64
     /* review 73b M1: the directory is built on first access. Before any read it must not look unreadable to
      * VirtualQuery or IsBadReadPtr (both build it first) */
     {
@@ -923,7 +933,30 @@ static void test_builtin_export_dir(void)
         HMODULE m = LoadLibraryA(want[i].dll);
         DWORD in_dir = 1;
         void *p = m ? export_by_walk(m, want[i].name, &in_dir) : NULL;
-        CHECK(p && !in_dir && p == (void *)GetProcAddress(m, want[i].name));
+        CHECK(p && !in_dir && export_target(p) == (void *)GetProcAddress(m, want[i].name));
+#ifdef _WIN64
+        /* the thunk is code of the image: inside it, executable, outside the export data directory */
+        IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)((BYTE *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
+        MEMORY_BASIC_INFORMATION ti;
+        CHECK(p && (BYTE *)p > (BYTE *)m && (BYTE *)p + 16 <= (BYTE *)m + nh->OptionalHeader.SizeOfImage);
+        CHECK(p && VirtualQuery(p, &ti, sizeof ti) == sizeof ti && ti.State == MEM_COMMIT && ti.Protect == PAGE_EXECUTE_READ);
+#endif
+    }
+    {   /* a function called through its directory entry, as a program that resolved it by hand calls it */
+        DWORD d = 1;
+        DWORD (WINAPI *pid)(void) = (DWORD (WINAPI *)(void))export_by_walk(GetModuleHandleA("kernel32.dll"), "GetCurrentProcessId", &d);
+        HMODULE (WINAPI *gmh)(const char *) = (HMODULE (WINAPI *)(const char *))export_by_walk(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA", &d);
+        CHECK(pid && pid() == GetCurrentProcessId());
+        CHECK(gmh && gmh("ntdll.dll") == GetModuleHandleA("ntdll.dll") && !gmh("nosuchmodule.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+        /* a data export: the 32-bit directory has it; a 64-bit thunk cannot stand for data, so it is left out there
+         * (GetProcAddress resolves it on both) */
+        void *disp = export_by_walk(GetModuleHandleA("ntdll.dll"), "__wine_unix_call_dispatcher", &d);
+        CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_unix_call_dispatcher") != NULL);
+#ifdef _WIN64
+        CHECK(!disp);
+#else
+        CHECK(disp == (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_unix_call_dispatcher"));
+#endif
     }
     HMODULE k = GetModuleHandleA("kernel32.dll");
     DWORD in_dir = 0;
@@ -948,14 +981,13 @@ static void test_builtin_export_dir(void)
     for (unsigned i = 0; i < sizeof extra / sizeof extra[0]; i++) {
         HMODULE m = GetModuleHandleA(extra[i].dll);
         void *p = m ? export_by_walk(m, extra[i].name, &in_dir) : NULL;
-        CHECK(p && p == (void *)GetProcAddress(m, extra[i].name));
+        CHECK(p && export_target(p) == (void *)GetProcAddress(m, extra[i].name));
     }
     export_dir_matches_getprocaddress(GetModuleHandleA("ntdll.dll"));
     export_dir_matches_getprocaddress(k);
     export_dir_matches_getprocaddress(GetModuleHandleA("kernelbase.dll"));
     CHECK(GetModuleHandleA("user32.dll") || LoadLibraryA("user32.dll"));   /* other builtins: headers only, and that must not crash a walker */
     CHECK(!export_by_walk(GetModuleHandleA("user32.dll"), "MessageBoxW", &in_dir));
-#endif
 }
 
 /* ---- RtlIpv6AddressToString(Ex)A/W (src/rtl.cpp): Windows' forms, from Wine's ntdll tests ---- */

@@ -590,7 +590,7 @@ static void *module_base_by_addr(const void *addr)
     return m ? m->base : NULL;
 }
 
-/* The export directory of the 32-bit builtin ntdll, kernel32 and kernelbase: the names GetProcAddress
+/* The export directory of the builtin ntdll, kernel32 and kernelbase: the names GetProcAddress
  * resolves for the DLL through the export tables, in the order builtin_lookup_uncached tries them
  * (the DLL's own tables, its group host's, its group's; kernel32 without the kernelbase-only names
  * GetProcAddress refuses; ntdll's C-runtime subset from msvcrt; kernelbase's shlwapi names), sorted as
@@ -603,15 +603,26 @@ static void *module_base_by_addr(const void *addr)
  * first access (review 73b M1: built eagerly it cost every 32-bit process ~2.5 ms and 210 KB): the
  * pages are reserved PROT_NONE, and the first read faults into tt_lazy_export_dir (seh32.cpp's fault
  * handler; VirtualQuery, VirtualProtect, IsBadReadPtr and ReadProcessMemory build it first too).
- * The other builtins stay headers only. An RVA holds 32 bits: on x86-64 the functions (the Linux
- * binary's text) are out of an image's reach, so 64-bit builtins have no directory. Ordinal-only
+ * The other builtins stay headers only. An RVA holds 32 bits. In a 32-bit process base + RVA wraps
+ * around to the function itself: the directory gives GetProcAddress's address. On x86-64 the functions
+ * (the Linux binary's text) are out of an image's reach, so each name's RVA is a 16-byte thunk inside
+ * the image, "jmp [rip+2]; ud2; <address>", that jumps to the address GetProcAddress returns; the thunks
+ * (reserved after the directory, outside the data directory's range: an RVA inside it means a forwarder
+ * string to every parser) are built together with the directory. A thunk is code only: data exports
+ * (ntdll's __wine_unix_call_dispatcher, the CRT's variables) are left out of the 64-bit directory, and
+ * GetProcAddress and import resolution keep returning the functions themselves (no extra jump on any
+ * call path, nothing built at start-up). Ordinal-only
  * exports ("#N") and the "_o_" aliases are left out; ordinals are positions (Base 1) and
  * GetProcAddress by ordinal does not resolve them (Windows' numbers differ per build anyway). */
 static bool is_kernelbase_only(const char *name);
 static bool has_export_dir(const char *lname)
 {
-    return !TT_64 && (!strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase"));
+    return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase");
 }
+#ifdef __x86_64__
+extern "C" char __executable_start[], etext[];   /* the Linux binary's code */
+static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
+#endif
 /* the exports builtin_lookup_scan(dll) finds, in its order (first wins) */
 static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bool (*keep)(const char *))
 {
@@ -628,7 +639,8 @@ static void scan_order(const char *lname, std::vector<const tt_export *> &ex, bo
 }
 static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n); }
 static bool ntdll_crt_name(const char *n) { return n[0] == '_' || (n[0] >= 'a' && n[0] <= 'z'); }
-static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
+/* the directory for RVA `at` with AddressOfFunctions left zero: fns[i] is the address name i resolves to */
+static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at, std::vector<void *> &fns)
 {
     std::vector<uint8_t> out;
     if (!has_export_dir(lname)) return out;
@@ -636,6 +648,9 @@ static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
     scan_order(lname, ex, !strcmp(lname, "kernel32") ? not_kernelbase_only : nullptr);
     if (!strcmp(lname, "ntdll")) scan_order("msvcrt", ex, ntdll_crt_name);
     if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", ex, nullptr);
+#ifdef __x86_64__
+    ex.erase(std::remove_if(ex.begin(), ex.end(), [](const tt_export *e) { return !is_code(e->fn); }), ex.end());   /* a thunk cannot stand for data */
+#endif
     if (ex.empty()) return out;
     /* one entry per name: the one GetProcAddress takes */
     std::stable_sort(ex.begin(), ex.end(), [](const tt_export *a, const tt_export *b) { return strcmp(a->name, b->name) < 0; });
@@ -653,8 +668,7 @@ static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
     for (size_t i = 0; i < n; i++) {
         uint32_t name_rva = at + (uint32_t)so;
         uint16_t ord = (uint16_t)i;
-        uint32_t fn = (uint32_t)(uintptr_t)ex[i]->fn;   /* absolute: the builder makes it an RVA */
-        memcpy(out.data() + (funcs - at) + 4 * i, &fn, 4);
+        fns.push_back(ex[i]->fn);
         memcpy(out.data() + (names - at) + 4 * i, &name_rva, 4);
         memcpy(out.data() + (ords - at) + 2 * i, &ord, 2);
         size_t l = strlen(ex[i]->name) + 1;
@@ -664,30 +678,53 @@ static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
     return out;
 }
 
-/* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), built once */
-enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000 };
+/* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), on x86-64 followed by the thunks up to
+ * base + LAZY_END; built once */
+enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 16, LAZY_END = TT_64 ? 0x200000 : LAZY_DIR_END };
 struct lazy_dir { uint8_t *base; const char *lname; int state; };   /* state: 0 reserved, 1 building, 2 built */
 static lazy_dir lazy_dirs[3];
 static int lazy_dir_count;
+/* a private mapping with the given contents moves over [at, at + span) in one step: a reader on another thread
+ * sees the reservation or all of it */
+static bool lazy_place(uint8_t *at, size_t span, const void *data, size_t n, int prot)
+{
+    uint8_t *p = (uint8_t *)mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    if (n) memcpy(p, data, n);
+    mprotect(p, span, prot);
+    if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED) return true;
+    munmap(p, span);
+    return false;
+}
 static void lazy_dir_build(lazy_dir &d)
 {
     size_t span = LAZY_DIR_END - LAZY_DIR_AT;
-    std::vector<uint8_t> dir = builtin_export_dir(d.lname, LAZY_DIR_AT);
-    if (dir.size() > span) { tt_log("%s.dll: export directory of %zu bytes does not fit its %zu reserved\n", d.lname, dir.size(), span); dir.clear(); }
-    uint8_t *p = (uint8_t *)mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) { mprotect(d.base + LAZY_DIR_AT, span, PROT_READ); return; }   /* an empty directory */
+    std::vector<void *> fns;
+    std::vector<uint8_t> dir = builtin_export_dir(d.lname, LAZY_DIR_AT, fns);
+    if (dir.size() > span || (TT_64 && fns.size() * LAZY_THUNK > LAZY_END - LAZY_DIR_END)) {
+        tt_log("%s.dll: export directory of %zu bytes and %zu names does not fit its reservation\n", d.lname, dir.size(), fns.size());
+        dir.clear();
+    }
     if (!dir.empty()) {
-        memcpy(p, dir.data(), dir.size());
-        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)p;
-        uint32_t *funcs = (uint32_t *)(p + (ed->AddressOfFunctions - LAZY_DIR_AT));
-        for (DWORD i = 0; i < ed->NumberOfFunctions; i++) funcs[i] -= (uint32_t)(uintptr_t)d.base;   /* base + RVA wraps to the function */
+        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir.data();
+        uint32_t *funcs = (uint32_t *)(dir.data() + (ed->AddressOfFunctions - LAZY_DIR_AT));
+#ifdef __x86_64__
+        /* the thunks first: whoever reads an RVA finds its thunk in place */
+        std::vector<uint8_t> thunks(fns.size() * LAZY_THUNK);
+        for (size_t i = 0; i < fns.size(); i++) {
+            static const uint8_t jmp[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B };   /* jmp [rip+2]; ud2 */
+            memcpy(&thunks[i * LAZY_THUNK], jmp, 8);
+            memcpy(&thunks[i * LAZY_THUNK + 8], &fns[i], 8);
+            funcs[i] = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
+        }
+        if (!lazy_place(d.base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, thunks.data(), thunks.size(), PROT_READ | PROT_EXEC)) dir.clear();
+#else
+        for (size_t i = 0; i < fns.size(); i++) funcs[i] = (uint32_t)(uintptr_t)fns[i] - (uint32_t)(uintptr_t)d.base;   /* base + RVA wraps to the function */
+#endif
     }
-    mprotect(p, span, PROT_READ);
-    /* into place in one step: a reader on another thread sees the reservation or the whole directory */
-    if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, d.base + LAZY_DIR_AT) == MAP_FAILED) {
-        munmap(p, span);
-        mprotect(d.base + LAZY_DIR_AT, span, PROT_READ);
-    }
+    if (!lazy_place(d.base + LAZY_DIR_AT, span, dir.data(), dir.size(), PROT_READ))
+        mprotect(d.base + LAZY_DIR_AT, span, PROT_READ);   /* an empty directory */
+    if (TT_64 && dir.empty()) mprotect(d.base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, PROT_READ);
 }
 /* [addr, addr + len) touches a directory not built yet: build it (true: the caller may retry the access).
  * Runs in the fault handler of a thread that read the directory: no locks, the export tables are fixed. */
@@ -698,7 +735,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     bool hit = false;
     for (int i = 0; i < n; i++) {
         lazy_dir &d = lazy_dirs[i];
-        if (a >= d.base + LAZY_DIR_END || (len ? a + len : a + 1) <= d.base + LAZY_DIR_AT || a + len < a) continue;
+        if (a >= d.base + LAZY_END || (len ? a + len : a + 1) <= d.base + LAZY_DIR_AT || a + len < a) continue;
         int st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE);
         if (st == 2) continue;   /* built: a fault there is a real one (a write) */
         int zero = 0;
@@ -711,7 +748,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     return hit;
 }
 
-/* A builtin module gets a small fake image (valid MZ/PE headers; the 32-bit base DLLs an export
+/* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
  * served from the registry. */
 static tt_module *builtin_module(const char *lname_noext)
@@ -721,7 +758,7 @@ static tt_module *builtin_module(const char *lname_noext)
     m->builtin = true;
     m->builtin_group = builtin_group(lname_noext);
     bool dir = has_export_dir(lname_noext) && lazy_dir_count < 3;
-    m->size = dir ? (size_t)LAZY_DIR_END : 0x1000;
+    m->size = dir ? (size_t)LAZY_END : 0x1000;
     m->base = ((uint8_t*)mmap(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (dir ? MAP_NORESERVE : 0), -1, 0));
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;

@@ -673,6 +673,7 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 static struct sigaction prev_actions[32];
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -683,6 +684,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
+    if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
