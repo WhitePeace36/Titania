@@ -429,6 +429,7 @@ void tt_pipe_release(tt_object *o)
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
     if (!wname) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     tt::U8 u(wname);
     const char *name = strip_prefix(u);
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_NAME_); return INVALID_HANDLE_VALUE; }
@@ -488,6 +489,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;
     o->u.file.access = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0);
+    tt_object_created(o, sa);
     tt_set_last_error(0);
     return tt_handle_alloc_sa(o, sa);
 }

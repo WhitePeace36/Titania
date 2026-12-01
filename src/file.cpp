@@ -204,12 +204,26 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     return tt_handle_alloc(o);
 }
 
-static HANDLE inherit_from(HANDLE h, const void *sa) { if (h != INVALID_HANDLE_VALUE && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1); return h; }
-static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; DWORD e; HANDLE h = create_file(n, a, s, d, f); e = tt_get_last_error(); inherit_from(h, sa); tt_set_last_error(e); return h; }
-static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file(p, a, s, d, f); free(p); DWORD e = tt_get_last_error(); inherit_from(h, sa); tt_set_last_error(e); return h; }
+/* CreateFile with SECURITY_ATTRIBUTES: the inherit flag, and a new file keeps the descriptor (an
+ * existing one ignores it, as on Windows); an invalid descriptor fails before anything is made */
+static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f)
+{
+    if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
+        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    }
+    HANDLE h = create_file(n, a, s, d, f);
+    if (h == INVALID_HANDLE_VALUE || !sa) return h;
+    DWORD e = tt_get_last_error();
+    if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    if (d == CREATE_NEW || ((d == CREATE_ALWAYS || d == OPEN_ALWAYS) && e != ERROR_ALREADY_EXISTS)) tt_file_created(h, sa);
+    tt_set_last_error(e);
+    return h;
+}
+static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; return create_file_sa(n, a, s, sa, d, f); }
+static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, sa, d, f); free(p); return h; }
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;
 static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATEFILE2_EXTENDED_PARAMETERS *ep)
-{ char *p = tt_w2u(n, -1); HANDLE h = create_file(p, a, s, d, ep ? ep->dwFileFlags : 0); free(p); return h; }
+{ char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? ep->dwFileFlags : 0); free(p); return h; }
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED;
 
@@ -988,7 +1002,16 @@ PATH_API_A(DeleteFile, delete_path(u, false))
 PATH_API_W(DeleteFile)
 PATH_API_A(RemoveDirectory, delete_path(u, true))
 PATH_API_W(RemoveDirectory)
-static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { (void)sa; char *u = tt_win_to_unix(p); BOOL r = mkdir(u, 0755) == 0; if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno)); free(u); return r; }
+static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa)
+{
+    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
+    char *u = tt_win_to_unix(p);
+    BOOL r = mkdir(u, 0755) == 0;
+    if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno));
+    else tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
+    free(u);
+    return r;
+}
 static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = tt_CreateDirectoryA(a, sa); free(a); return r; }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
 
@@ -1416,6 +1439,7 @@ static WINAPI BOOL tt_FindClose(HANDLE h) { return tt_handle_close(h); }
 
 static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
+    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
     uint64_t size = ((uint64_t)hi << 32) | lo;
     int fd;
     bool existed = false;
@@ -1427,6 +1451,7 @@ static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DW
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
         o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
         o->name = strdup(name); tt_named_register(o);
+        if (!existed) tt_object_created(o, sa);
         HANDLE h = tt_handle_alloc_sa(o, sa);
         tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
         return h;
@@ -1445,6 +1470,7 @@ static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DW
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
+    tt_object_created(o, sa);
     tt_set_last_error(0);
     return tt_handle_alloc_sa(o, sa);   /* file-backed sections keep any name process-private */
 }

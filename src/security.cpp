@@ -20,6 +20,16 @@
 struct SD_ { BYTE Revision, Sbz1; WORD Control; void *Owner, *Group, *Sacl, *Dacl; };
 struct ACL_ { BYTE AclRevision, Sbz1; WORD AclSize, AceCount, Sbz2; };
 struct LUID_ { DWORD lo; LONG hi; };
+typedef LONG NTSTATUS_S;
+struct GENERIC_MAPPING_ { DWORD GenericRead, GenericWrite, GenericExecute, GenericAll; };
+static DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g)
+{
+    if (m & 0x80000000) m |= g->GenericRead;
+    if (m & 0x40000000) m |= g->GenericWrite;
+    if (m & 0x20000000) m |= g->GenericExecute;
+    if (m & 0x10000000) m |= g->GenericAll;
+    return m & 0x0FFFFFFF;
+}
 #ifndef ERROR_NO_TOKEN
 #define ERROR_NO_TOKEN 1008
 #endif
@@ -1480,7 +1490,7 @@ static std::vector<BYTE> build_sd(const sd_view &v, DWORD what)
  * struct security_descriptor { DWORD control, owner_len, group_len, sacl_len, dacl_len }, then the
  * owner, group, SACL and DACL back to back. The attribute is untrusted input: every length and
  * every part is checked before use. Returns the descriptor self-relative, or empty. */
-static std::vector<BYTE> parse_wine_sd(const BYTE *b, size_t n)
+static std::vector<BYTE> parse_wine_sd(const BYTE *b, size_t n, bool *dyn = nullptr)
 {
     if (n < 22 || b[0] != 1 || b[1] != 0) return {};
     DWORD hdr[5]; memcpy(hdr, b + 2, sizeof hdr);
@@ -1500,13 +1510,14 @@ static std::vector<BYTE> parse_wine_sd(const BYTE *b, size_t n)
     }
     if (!(v.ctrl & 0x10)) v.part[2] = NULL;
     if (!(v.ctrl & 0x4)) v.part[3] = NULL;
+    if (dyn) *dyn = (hdr[0] & 0x10000u /* TT_SD_DYNAMIC */) && (v.ctrl & 0x4);
     return build_sd(v, 0xF);
 }
-static std::vector<BYTE> wine_sd_bytes(const sd_view &v)
+static std::vector<BYTE> wine_sd_bytes(const sd_view &v, bool dyn)
 {
     std::vector<BYTE> out(22, 0);
     out[0] = 1;
-    DWORD hdr[5] = { (DWORD)(v.ctrl & ~0x8000u) };
+    DWORD hdr[5] = { (DWORD)(v.ctrl & ~0x8000u) | (dyn ? 0x10000u /* TT_SD_DYNAMIC: Titania's own bit above Windows' 16 */ : 0) };
     for (int i = 0; i < 4; i++) {
         const BYTE *p = v.part[i];
         if (!p) continue;
@@ -1517,34 +1528,237 @@ static std::vector<BYTE> wine_sd_bytes(const sd_view &v)
     memcpy(&out[2], hdr, sizeof hdr);
     return out;
 }
-/* what a file has stored (empty: nothing) */
-static std::vector<BYTE> stored_sd(int fd, const char *upath)
+/* ---- descriptors of new objects and inheritance (SeAssignSecurity)
+ * An object made with a descriptor gets the creator's owner and group (else the token's), the
+ * creator's DACL when it is present and not defaulted (generic rights mapped to the object's
+ * rights), else the ACEs it inherits from its parent, else the token's default DACL. Inheritance
+ * as Windows computes it: a non-container child takes the OBJECT_INHERIT ACEs as effective ACEs;
+ * a container takes CONTAINER_INHERIT ACEs as effective and still inheritable ones (only effective
+ * with NO_PROPAGATE_INHERIT), OBJECT_INHERIT-only ACEs as inherit-only ones; an ACE for CREATOR
+ * OWNER / CREATOR GROUP or with generic rights is split into an effective ACE (the owner/group SID,
+ * mapped rights) and an inherit-only ACE that keeps passing the original on. Inherited ACEs carry
+ * INHERITED_ACE and follow the explicit ones.
+ * Files, directories and keys keep their inherited part live: a DACL a program set through
+ * SetSecurityInfo/SetNamedSecurityInfo (TT_SD_DYNAMIC in the stored control) or one never set
+ * at all is its explicit ACEs plus what the parent passes on now, so a change to a directory's
+ * DACL reaches its children as SetNamedSecurityInfo's propagation does on Windows. A DACL set
+ * through SetFileSecurity/SetKernelObjectSecurity, protected, or given at creation stays as it was
+ * set. Above the topmost stored descriptor a drive looks like a Windows user profile: SYSTEM,
+ * Administrators and the user with full control, inherited by everything below. */
+#define TT_SD_DYNAMIC 0x10000u
+static const GENERIC_MAPPING_ file_mapping = { 0x120089, 0x120116, 0x1200A0, 0x1F01FF };
+static const GENERIC_MAPPING_ key_mapping = { 0x20019, 0x20006, 0x20019, 0xF003F };
+/* the generic mapping of a kernel object type */
+static const GENERIC_MAPPING_ *object_mapping(const tt_object *o)
 {
-    std::vector<BYTE> b(4096);
-    ssize_t n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b.data(), b.size()) : getxattr(upath, SD_XATTR, b.data(), b.size());
+    static const GENERIC_MAPPING_ event = { 0x20001, 0x20002, 0x120000, 0x1F0003 }, mutant = { 0x20001, 0x20000, 0x120000, 0x1F0001 },
+        sem = { 0x20001, 0x20002, 0x120000, 0x1F0003 }, timer = { 0x20001, 0x20002, 0x120000, 0x1F0003 },
+        section = { 0x20005, 0x20002, 0x20008, 0xF001F }, process = { 0x20410, 0x20B2A, 0x121000, 0x1FFFFF },
+        thread = { 0x20048, 0x20037, 0x121800, 0x1FFFFF }, job = { 0x20004, 0x2000B, 0x120000, 0x1F003F }, token = { 0x20008, 0x200E0, 0x20000, 0xF01FF },
+        generic = { 0x20000, 0x20000, 0x20000, 0x1F0000 };
+    if (!o) return &generic;
+    switch (o->type) {
+    case TT_OBJ_FILE: return &file_mapping;
+    case TT_OBJ_EVENT: return &event;
+    case TT_OBJ_MUTEX: return &mutant;
+    case TT_OBJ_SEMAPHORE: return &sem;
+    case TT_OBJ_TIMER: return &timer;
+    case TT_OBJ_MAPPING: return &section;
+    case TT_OBJ_PROCESS: return &process;
+    case TT_OBJ_THREAD: return &thread;
+    case TT_OBJ_KEY: return &key_mapping;
+    case TT_OBJ_CUSTOM: return o->u.custom.kind == 'K' ? &token : o->u.custom.kind == 'J' ? &job : &generic;
+    default: return &generic;
+    }
+}
+/* where an ACE keeps its SID (0: a type without one) */
+static size_t ace_sid_at(const BYTE *ace)
+{
+    BYTE t = ace[0];
+    if (t <= 3 || t == 9 || t == 0xA || t == 0xD || t == 0xE || (t >= 0x11 && t <= 0x14)) return 8;
+    if ((t >= 5 && t <= 8) || t == 0xB || t == 0xC || t == 0xF || t == 0x10) {   /* object ACEs: flags, then the GUIDs they announce */
+        DWORD of; memcpy(&of, ace + 8, 4);
+        return 12 + ((of & 1) ? 16 : 0) + ((of & 2) ? 16 : 0);
+    }
+    return 0;
+}
+/* an ACE like `ace` with other flags, mask and (sid: non-NULL) SID */
+static void ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid)
+{
+    WORD len = *(const WORD *)(ace + 2);
+    size_t at = ace_sid_at(ace);
+    if (!at || !sid) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; memcpy(&out[o + 4], &mask, 4); n++; return; }
+    const BYTE *old = ace + at;
+    size_t tail = len - at - sid_len(old);   /* callback ACEs: application data after the SID */
+    size_t nl = (at + sid_len(sid) + tail + 3) & ~(size_t)3;
+    size_t o = out.size();
+    out.resize(o + nl, 0);
+    memcpy(&out[o], ace, at);
+    out[o + 1] = flags; *(WORD *)&out[o + 2] = (WORD)nl; memcpy(&out[o + 4], &mask, 4);
+    memcpy(&out[o + at], sid, sid_len(sid));
+    memcpy(&out[o + at + sid_len(sid)], old + sid_len(old), tail);
+    n++;
+}
+static std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2)
+{
+    std::vector<BYTE> acl(8, 0);
+    acl.insert(acl.end(), aces.begin(), aces.end());
+    acl[0] = rev; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = n;
+    return acl;
+}
+static BYTE acl_rev(const ACL_ *a) { return a && a->AclRevision > 2 ? a->AclRevision : 2; }
+/* ACL copy with generic rights mapped in the ACEs that apply to the object (inherit-only ones keep
+ * them for their children); drop_inherited: without the INHERITED_ACE ones; clear_inherited: those
+ * become explicit */
+static std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false)
+{
+    std::vector<BYTE> aces; WORD n = 0;
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2)) {
+        BYTE f = p[1];
+        if ((f & 0x10) && drop_inherited) continue;
+        if (clear_inherited) f &= ~0x10;
+        DWORD m = *(const DWORD *)(p + 4);
+        if (!(f & 0x08) && ace_sid_at(p) && p[0] != 0x11) m = map_generic(m, map) | (m & 0x0FFFFFFF);
+        ace_put(aces, n, p, f, m, nullptr);
+    }
+    return make_acl(aces, n, acl_rev(acl));
+}
+/* the ACEs a child inherits from its parent's ACL */
+static void inherit_aces(const ACL_ *parent, bool container, const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map,
+                         std::vector<BYTE> &out, WORD &n)
+{
+    sid_buf co = make_sid(3, { 0 }), cg = make_sid(3, { 1 });
+    const BYTE *p = (const BYTE *)(parent + 1);
+    for (WORD i = 0; i < parent->AceCount; i++, p += *(const WORD *)(p + 2)) {
+        BYTE f = p[1];
+        size_t at = ace_sid_at(p);
+        if (!(f & 0x03 /* OBJECT_INHERIT | CONTAINER_INHERIT */) || !at) continue;
+        BYTE keep = f & 0xC0;   /* SUCCESSFUL_ACCESS / FAILED_ACCESS of audit ACEs */
+        const BYTE *sid = p + at;
+        bool creator = sid_eq(sid, co.b) || sid_eq(sid, cg.b);
+        const BYTE *sub = sid_eq(sid, co.b) ? owner : sid_eq(sid, cg.b) ? group : sid;
+        if (!sub) sub = sid;
+        DWORD mask = *(const DWORD *)(p + 4), mapped = p[0] == 0x11 ? mask : map_generic(mask, map) | (mask & 0x0FFFFFFF);
+        if (!container) {
+            if (f & 0x01) ace_put(out, n, p, keep | 0x10, mapped, sub);
+            continue;
+        }
+        if (!(f & 0x02)) {   /* OBJECT_INHERIT only: inherit-only on a container, for its objects */
+            if (!(f & 0x04 /* NO_PROPAGATE */)) ace_put(out, n, p, (f & (0x01 | 0xC0)) | 0x08 | 0x10, mask, nullptr);
+            continue;
+        }
+        if (f & 0x04) { ace_put(out, n, p, keep | 0x10, mapped, sub); continue; }
+        if (creator || (mask & 0xF0000000)) {
+            ace_put(out, n, p, keep | 0x10, mapped, sub);
+            ace_put(out, n, p, (f & (0x03 | 0xC0)) | 0x08 | 0x10, mask, nullptr);
+        } else ace_put(out, n, p, (f & (0x03 | 0xC0)) | 0x10, mask, nullptr);
+    }
+}
+/* a DACL as an object has it: NULL DACL, or an ACL; ctrl: its SE_DACL_AUTO_INHERITED/PROTECTED */
+struct eff_dacl { bool null = false; std::vector<BYTE> acl; WORD ctrl = 0; };
+/* the token's default DACL with the object's rights */
+static eff_dacl default_dacl(const GENERIC_MAPPING_ *map)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    std::vector<BYTE> d = token_default_dacl(t.t);
+    eff_dacl e;
+    if (d.empty()) { e.null = true; return e; }
+    e.acl = mapped_acl((const ACL_ *)d.data(), map);
+    return e;
+}
+/* the DACL of an object from what it has stored and (when that is not final) its parent's */
+static bool dacl_final(const BYTE *dacl, bool present, WORD ctrl, bool dyn) { return present && (!dacl || !dyn || (ctrl & 0x1000)); }
+static eff_dacl compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dyn, const eff_dacl *parent, bool container,
+                             const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map)
+{
+    eff_dacl e;
+    if (dacl_final(dacl, present, ctrl, dyn)) {
+        e.ctrl = ctrl & 0x1400;
+        if (!dacl) e.null = true; else e.acl.assign(dacl, dacl + ((const ACL_ *)dacl)->AclSize);
+        return e;
+    }
+    std::vector<BYTE> aces; WORD n = 0;
+    if (present) {   /* the explicit part of a DACL set with SetSecurityInfo */
+        const ACL_ *a = (const ACL_ *)dacl; const BYTE *p = (const BYTE *)(a + 1);
+        for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2)) if (!(p[1] & 0x10)) ace_put(aces, n, p, p[1], *(const DWORD *)(p + 4), nullptr);
+    }
+    WORD explicit_n = n;
+    if (parent && !parent->null && !parent->acl.empty()) inherit_aces((const ACL_ *)parent->acl.data(), container, owner, group, map, aces, n);
+    if (!present && n == explicit_n) return default_dacl(map);   /* nothing inherited: the creator's default */
+    e.acl = make_acl(aces, n, present ? acl_rev((const ACL_ *)dacl) : 2);
+    e.ctrl = 0x0400 /* SE_DACL_AUTO_INHERITED */;
+    return e;
+}
+/* the top of every drive: what a Windows user profile directory has */
+static eff_dacl profile_root(void)
+{
+    sid_buf sids[3] = { make_sid(5, { 18 }), make_sid(5, { 32, 544 }), user_sid() };
+    std::vector<BYTE> aces; WORD n = 0;
+    for (const sid_buf &s : sids) {
+        BYTE ace[8 + 68] = { 0, 0x03 /* OBJECT_INHERIT | CONTAINER_INHERIT */ };
+        DWORD l = sid_len(s.b), m = 0x1F01FF;
+        *(WORD *)(ace + 2) = (WORD)(8 + l); memcpy(ace + 4, &m, 4); memcpy(ace + 8, s.b, l);
+        ace_put(aces, n, ace, 0x03, m, nullptr);
+    }
+    eff_dacl e; e.acl = make_acl(aces, n); e.ctrl = 0x1000;
+    return e;
+}
+/* what a file has stored (empty: nothing); dyn: its DACL's inherited part is live (TT_SD_DYNAMIC) */
+struct stored_t { std::vector<BYTE> sd; bool dyn = false; };
+static stored_t stored_sd(int fd, const char *upath)
+{
+    stored_t r;
+    BYTE small[512];
+    std::vector<BYTE> big;
+    BYTE *b = small; size_t cap = sizeof small;
+    ssize_t n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap);
     if (n < 0 && errno == ERANGE) {
         n = fd >= 0 ? fgetxattr(fd, SD_XATTR, NULL, 0) : getxattr(upath, SD_XATTR, NULL, 0);
-        if (n > 0 && n <= 65536) { b.resize((size_t)n); n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b.data(), b.size()) : getxattr(upath, SD_XATTR, b.data(), b.size()); }
+        if (n > 0 && n <= 65536) { big.resize((size_t)n); b = big.data(); cap = big.size(); n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap); }
     }
-    if (n <= 0 || (size_t)n > b.size()) return {};
-    return parse_wine_sd(b.data(), (size_t)n);
+    if (n <= 0 || (size_t)n > cap) return r;
+    r.sd = parse_wine_sd(b, (size_t)n, &r.dyn);
+    return r;
 }
-/* the descriptor of an object: stored parts (files) over the defaults, the parts in `what` */
-/* LABEL_SECURITY_INFORMATION (0x10) without the SACL: a SACL of only the mandatory label ACEs, or
- * none; `label` gives the label of a token (its integrity level, NO_WRITE_UP) */
-static std::vector<BYTE> object_sd(int fd, const char *upath, DWORD what, const sid_buf *label = nullptr)
+/* writes a file's descriptor in Wine's layout; 0 or the error (a file system that cannot keep it:
+ * 0, nothing kept, an older stored descriptor dropped) */
+static DWORD write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 {
-    sid_buf owner = user_sid(), group = none_group_sid();
-    sd_view v = { { owner.b, group.b, NULL, NULL }, 0x4 /* DACL present, NULL */ };
-    std::vector<BYTE> st = (fd >= 0 || upath) ? stored_sd(fd, upath) : std::vector<BYTE>();
-    if (!st.empty()) {
-        sd_view s; view_sd((const SD_ *)st.data(), st.size(), s);
-        WORD sc = ((const SD_ *)st.data())->Control;
-        for (int i = 0; i < 4; i++) {
-            bool has = i == 2 ? (sc & 0x10) : i == 3 ? (sc & 0x4) : s.part[i] != NULL;
-            if (has) { v.part[i] = s.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sc & part_ctrl[i])); }
+    std::vector<BYTE> out = wine_sd_bytes(v, dyn);
+    auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
+    int r = put();
+    if (r && errno == EACCES) {
+        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops
+         * the w bits) lacks; on Windows READONLY does not stop WRITE_DAC. The owner lends itself u+w. */
+        struct stat st;
+        if (!(fd >= 0 ? fstat(fd, &st) : stat(upath, &st)) && st.st_uid == geteuid() && S_ISREG(st.st_mode) && !(st.st_mode & S_IWUSR)) {
+            mode_t m = st.st_mode & 07777;
+            if (!(fd >= 0 ? fchmod(fd, m | S_IWUSR) : chmod(upath, m | S_IWUSR))) {
+                r = put();
+                int e = errno;
+                if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
+                errno = e;
+            }
         }
     }
+    if (!r) return 0;
+    int e = errno;
+    switch (e) {
+    case ENOTSUP: case EPERM: case EACCES: case ENOSPC: case E2BIG: case ERANGE: case EROFS: case EDQUOT: {
+        static int warned;
+        if (!warned++) tt_log("security: cannot keep a file's security descriptor (%s); it is not stored\n", strerror(e));
+        if (fd >= 0) fremovexattr(fd, SD_XATTR); else removexattr(upath, SD_XATTR);
+        return 0;
+    }
+    }
+    return tt_errno_to_win(e);
+}
+/* the final descriptor from its parts: only those in `what`. LABEL_SECURITY_INFORMATION (0x10)
+ * without the SACL: a SACL of only the mandatory label ACEs, or none; `label` gives the label of a
+ * token (its creator's integrity, NO_WRITE_UP) */
+static std::vector<BYTE> finish_sd(sd_view v, DWORD what, const sid_buf *label)
+{
     std::vector<BYTE> lab;
     if ((what & 0x10) && (!(what & 8) || label)) {
         lab.assign(8, 0);
@@ -1566,6 +1780,86 @@ static std::vector<BYTE> object_sd(int fd, const char *upath, DWORD what, const 
     }
     return build_sd(v, what);
 }
+/* ---- files and directories */
+static std::string parent_dir(const std::string &p)
+{
+    size_t s = p.find_last_of('/');
+    if (s == std::string::npos || p == "/") return "";
+    return s ? p.substr(0, s) : "/";
+}
+static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth);
+/* a directory's DACL as its children see it */
+static eff_dacl dir_dacl(const std::string &path, int depth)
+{
+    stored_t st = stored_sd(-1, path.c_str());
+    sid_buf u = user_sid(), g = none_group_sid();
+    const BYTE *owner = u.b, *group = g.b;
+    sd_view v;
+    if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { if (v.part[0]) owner = v.part[0]; if (v.part[1]) group = v.part[1]; }
+    return file_dacl(path, true, st, owner, group, depth);
+}
+static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth)
+{
+    const BYTE *dacl = nullptr; bool present = false; WORD ctrl = 0;
+    sd_view v;
+    if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { ctrl = v.ctrl; present = ctrl & 4; dacl = v.part[3]; }
+    if (dacl_final(dacl, present, ctrl, st.dyn)) return compose_dacl(dacl, present, ctrl, st.dyn, nullptr, container, owner, group, &file_mapping);
+    std::string up = parent_dir(path);
+    eff_dacl parent = up.empty() || depth > 64 ? profile_root() : dir_dacl(up, depth + 1);
+    return compose_dacl(dacl, present, ctrl, st.dyn, &parent, container, owner, group, &file_mapping);
+}
+/* the Unix path of an open file */
+static std::string fd_path(int fd, const char *known)
+{
+    if (known) return known;
+    char l[64], buf[4096];
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(l, buf, sizeof buf - 1);
+    return n > 0 ? std::string(buf, (size_t)n) : std::string();
+}
+/* a file's descriptor: what it stored over the defaults (the user owns it, the group is the user's
+ * primary group), the DACL computed as described above, the parts in `what` */
+static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what)
+{
+    stored_t st = stored_sd(fd, upath);
+    sid_buf owner = user_sid(), group = none_group_sid();
+    sd_view v = { { owner.b, group.b, NULL, NULL }, 0x4 };
+    sd_view s;
+    bool have = !st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), s);
+    if (have) {
+        if (s.part[0]) v.part[0] = s.part[0];
+        if (s.part[1]) v.part[1] = s.part[1];
+        if (s.ctrl & 0x10) { v.part[2] = s.part[2]; v.ctrl |= s.ctrl & part_ctrl[2]; }
+    }
+    eff_dacl d;
+    if (what & 4) {
+        std::string path = fd_path(fd, upath);
+        struct stat sb;
+        bool dir = fd >= 0 ? !fstat(fd, &sb) && S_ISDIR(sb.st_mode) : !stat(path.c_str(), &sb) && S_ISDIR(sb.st_mode);
+        d = file_dacl(path, dir, st, v.part[0], v.part[1], 0);
+        v.part[3] = d.null ? NULL : d.acl.data();
+        v.ctrl |= d.ctrl;
+    }
+    return finish_sd(v, what, nullptr);
+}
+/* is the owner one a token may give an object: its user, a group it holds with SE_GROUP_OWNER
+ * (Administrators, enabled), or anyone with SeRestorePrivilege enabled */
+static bool owner_allowed(const void *sid)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return true;
+    sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
+    if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
+    return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
+}
+/* a SACL of only mandatory labels needs no SeSecurityPrivilege */
+static bool sacl_needs_privilege(const ACL_ *sacl)
+{
+    if (!sacl) return false;
+    const BYTE *p = (const BYTE *)(sacl + 1);
+    for (WORD i = 0; i < sacl->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[0] != 0x11) return true;
+    return false;
+}
 /* checks a descriptor a program sets; 0 or the error */
 static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_view &v)
 {
@@ -1573,50 +1867,164 @@ static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_view &v)
     if ((what & 1) && !v.part[0]) return ERROR_INVALID_OWNER;
     if ((what & 2) && !v.part[1]) return ERROR_INVALID_PRIMARY_GROUP;
     if ((what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
+    if ((what & 1) && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;   /* bug: any owner was taken */
     return 0;
 }
+/* the DACL and SACL as they are stored: generic rights mapped; auto (SetSecurityInfo,
+ * SetNamedSecurityInfo): the inherited ACEs of the given DACL dropped and the inherited part made
+ * live, unless it is protected (then the given ACEs all become explicit) */
+struct set_parts { sd_view v; std::vector<BYTE> dacl, sacl; bool dyn = false; };
+static void prepare_parts(const sd_view &in, DWORD what, const GENERIC_MAPPING_ *map, bool autoinh, set_parts &out)
+{
+    out.v = in;
+    if ((what & 4) && in.part[3]) {
+        bool prot = in.ctrl & 0x1000;
+        out.dacl = mapped_acl((const ACL_ *)in.part[3], map, autoinh && !prot, autoinh && prot);
+        out.v.part[3] = out.dacl.data();
+        if (autoinh) { out.v.ctrl |= 0x0400; out.dyn = !prot; }
+    }
+    if ((what & 8) && in.part[2]) { out.sacl = mapped_acl((const ACL_ *)in.part[2], map); out.v.part[2] = out.sacl.data(); }
+}
 /* merges the parts in `what` into what the file has stored */
-static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd)
+static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool autoinh)
 {
     sd_view in;
     what &= 0xF;
     if (DWORD e = check_set_sd(sd, what, in)) return e;
     if (!what) return 0;
-    std::vector<BYTE> st = stored_sd(fd, upath);
+    set_parts sp; prepare_parts(in, what, &file_mapping, autoinh, sp);
+    stored_t st = stored_sd(fd, upath);
     sd_view v = { { NULL, NULL, NULL, NULL }, 0 };
-    if (!st.empty()) view_sd((const SD_ *)st.data(), st.size(), v), v.ctrl = ((const SD_ *)st.data())->Control;
-    for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = in.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (in.ctrl & part_ctrl[i])); }
-    std::vector<BYTE> out = wine_sd_bytes(v);
-    auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
-    int r = put();
-    if (r && errno == EACCES) {
-        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops
-         * the w bits) lacks; on Windows READONLY does not stop WRITE_DAC. The owner lends itself u+w. */
-        struct stat st;
-        if (!(fd >= 0 ? fstat(fd, &st) : stat(upath, &st)) && st.st_uid == geteuid() && S_ISREG(st.st_mode) && !(st.st_mode & S_IWUSR)) {
-            mode_t m = st.st_mode & 07777;
-            if (!(fd >= 0 ? fchmod(fd, m | S_IWUSR) : chmod(upath, m | S_IWUSR))) {
-                r = put();
-                int e = errno;
-                if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
-                errno = e;
-            }
+    bool dyn = st.dyn;
+    if (!st.sd.empty()) view_sd((const SD_ *)st.sd.data(), st.sd.size(), v), v.ctrl = ((const SD_ *)st.sd.data())->Control;
+    for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    if (what & 4) dyn = sp.dyn;
+    return write_sd(fd, upath, v, dyn);
+}
+/* ---- kernel objects: tt_object::sd (self-relative, malloc), else the token's defaults */
+static pthread_mutex_t objsd_lock = PTHREAD_MUTEX_INITIALIZER;
+static const GENERIC_MAPPING_ *pseudo_mapping(HANDLE h, const tt_object *o)
+{
+    static const GENERIC_MAPPING_ process = { 0x20410, 0x20B2A, 0x121000, 0x1FFFFF }, thread = { 0x20048, 0x20037, 0x121800, 0x1FFFFF };
+    if (h == (HANDLE)(LONG_PTR)-1) return &process;
+    if (h == (HANDLE)(LONG_PTR)-2) return &thread;
+    return object_mapping(o);
+}
+static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWORD what, const sid_buf *label)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    sid_buf owner = token_owner_sid(t.t), group;
+    { tt::ScopedLock l(t->lock); group = t->group; }
+    eff_dacl d = default_dacl(map);
+    sd_view v = { { owner.b, group.b, NULL, d.null ? NULL : d.acl.data() }, 0x4 };
+    std::vector<BYTE> st;
+    if (o) { tt::ScopedLock l(objsd_lock); if (o->sd) { DWORD n; memcpy(&n, o->sd, 4); st.assign((BYTE *)o->sd + 4, (BYTE *)o->sd + 4 + n); } }
+    sd_view s;
+    if (!st.empty() && view_sd((const SD_ *)st.data(), st.size(), s)) {
+        for (int i = 0; i < 4; i++) {
+            bool has = i == 2 ? (s.ctrl & 0x10) : i == 3 ? (s.ctrl & 0x4) : s.part[i] != NULL;
+            if (has) { v.part[i] = s.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (s.ctrl & part_ctrl[i])); }
         }
     }
-    if (!r) return 0;
-    int e = errno;
-    switch (e) {
-    case ENOTSUP: case EPERM: case EACCES: case ENOSPC: case E2BIG: case ERANGE: case EROFS: case EDQUOT: {
-        /* the file system cannot keep it (no user xattrs, a descriptor larger than its xattr limit,
-         * read-only, someone else's file): the call succeeds as on Windows, nothing is kept, and an
-         * older stored descriptor is dropped rather than reported as current */
-        static int warned;
-        if (!warned++) tt_log("security: cannot keep a file's security descriptor (%s); it is not stored\n", strerror(e));
-        if (fd >= 0) fremovexattr(fd, SD_XATTR); else removexattr(upath, SD_XATTR);
-        return 0;
+    return finish_sd(v, what, label);
+}
+/* replaces o->sd with v (self-relative copy) */
+static void kobj_put(tt_object *o, const sd_view &v)
+{
+    std::vector<BYTE> b = build_sd(v, 0xF);
+    BYTE *n = (BYTE *)malloc(4 + b.size());   /* the length, then the descriptor */
+    if (!n) return;
+    DWORD sz = (DWORD)b.size(); memcpy(n, &sz, 4); memcpy(n + 4, b.data(), b.size());
+    tt::ScopedLock l(objsd_lock);
+    free(o->sd);
+    o->sd = n;
+}
+static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd)
+{
+    sd_view in;
+    what &= 0xF;
+    if (DWORD e = check_set_sd(sd, what, in)) return e;
+    if (!what || !o) return 0;
+    const GENERIC_MAPPING_ *map = object_mapping(o);
+    set_parts sp; prepare_parts(in, what, map, false, sp);
+    std::vector<BYTE> cur = kobj_sd(o, map, 0xF, nullptr);
+    sd_view v; view_sd((const SD_ *)cur.data(), cur.size(), v);
+    for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    kobj_put(o, v);
+    return 0;
+}
+/* ---- creation: the SECURITY_ATTRIBUTES of CreateFile, CreateDirectory, CreateEvent & co */
+struct SA_ { DWORD nLength; SD_ *sd; BOOL inherit; };
+static const SD_ *sa_sd(const void *sa) { return sa ? ((const SA_ *)sa)->sd : nullptr; }
+/* checks the descriptor a creation call got before anything is made; 0 or the error */
+DWORD tt_sa_check(const void *sa)
+{
+    const SD_ *sd = sa_sd(sa);
+    if (!sd) return 0;
+    sd_view v;
+    if (!view_sd(sd, (size_t)-1, v)) return ERROR_INVALID_SECURITY_DESCR;
+    if (v.part[0] && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;
+    if (sacl_needs_privilege((const ACL_ *)v.part[2]) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
+    return 0;
+}
+/* what a new file, directory or key keeps of its creator's descriptor: the owner and group it
+ * names, its DACL unless defaulted while the parent passes ACEs on (generic rights mapped;
+ * SE_DACL_AUTO_INHERIT_REQ: explicit ACEs plus a live inherited part), its SACL. False: nothing. */
+static bool creation_parts(const SD_ *sd, const GENERIC_MAPPING_ *map, bool parent_inherits, set_parts &out)
+{
+    sd_view in;
+    if (!sd || !view_sd(sd, (size_t)-1, in)) return false;
+    DWORD what = (in.part[0] ? 1 : 0) | (in.part[1] ? 2 : 0) | ((in.ctrl & 0x10) ? 8 : 0);
+    if ((in.ctrl & 4) && !((in.ctrl & 8) && parent_inherits)) what |= 4;
+    bool autoinh = (what & 4) && (in.ctrl & 0x0100 /* SE_DACL_AUTO_INHERIT_REQ */) && !(in.ctrl & 0x1000);
+    prepare_parts(in, what, map, autoinh, out);
+    sd_view &v = out.v;
+    WORD keep = 0;
+    for (int i = 0; i < 4; i++) { if (!(what & info_bit(i))) v.part[i] = NULL; else keep |= part_ctrl[i]; }
+    v.ctrl &= keep;
+    v.ctrl &= ~0x0123;   /* not defaulted, no AUTO_INHERIT_REQ */
+    return what != 0;
+}
+static bool inherits_any(const eff_dacl &d, bool container)
+{
+    if (d.null || d.acl.empty()) return false;
+    const ACL_ *a = (const ACL_ *)d.acl.data(); const BYTE *p = (const BYTE *)(a + 1);
+    for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[1] & (container ? 0x03 : 0x01)) return true;
+    return false;
+}
+static void file_created(int fd, const std::string &path, bool dir, const void *sa)
+{
+    const SD_ *sd = sa_sd(sa);
+    if (!sd || path.empty()) return;
+    std::string up = parent_dir(path);
+    bool pi = (sd->Control & 0xC) == 0xC && inherits_any(up.empty() ? profile_root() : dir_dacl(up, 0), dir);
+    set_parts sp;
+    if (!creation_parts(sd, &file_mapping, pi, sp)) return;
+    write_sd(fd, fd >= 0 ? nullptr : path.c_str(), sp.v, sp.dyn);
+}
+/* CreateFile made a new file: it keeps what the creator's descriptor says */
+void tt_file_created(HANDLE h, const void *sa)
+{
+    if (!sa_sd(sa)) return;
+    tt::Ref r = tt::handle(h, TT_OBJ_FILE);
+    if (!r || r->u.file.fd < 0 || r->u.file.pipe || r->u.file.sock) return;
+    file_created(r->u.file.fd, fd_path(r->u.file.fd, r->u.file.path), r->u.file.is_dir, sa);
+}
+void tt_dir_created(const char *upath, const void *sa) { if (sa_sd(sa) && upath) file_created(-1, upath, true, sa); }
+/* a new kernel object: the creator's descriptor over the token's defaults */
+void tt_object_created(tt_object *o, const void *sa)
+{
+    const SD_ *sd = sa_sd(sa);
+    if (!o || !sd) return;
+    set_parts sp;
+    if (!creation_parts(sd, object_mapping(o), false, sp)) return;
+    std::vector<BYTE> cur = kobj_sd(nullptr, object_mapping(o), 0xF, nullptr);
+    sd_view v; view_sd((const SD_ *)cur.data(), cur.size(), v);
+    for (int i = 0; i < 4; i++) {
+        bool has = i == 2 ? (sp.v.ctrl & 0x10) : i == 3 ? (sp.v.ctrl & 0x4) : sp.v.part[i] != NULL;
+        if (has) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     }
-    }
-    return tt_errno_to_win(e);
+    kobj_put(o, v);
 }
 /* a Windows path's file: the Unix path, or the error */
 static DWORD file_path(const char *path, char **u)
@@ -1638,7 +2046,85 @@ static DWORD file_path(const char *path, char **u)
     *u = p;
     return 0;
 }
-static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err);
+/* ---- registry keys (registry.cpp keeps each key's stored descriptor; not written to the hive) */
+bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn);   /* registry.cpp: the key's, then its ancestors' */
+bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn);
+/* a key's descriptor: stored parts over the defaults of tt_key_security; the DACL inherits from
+ * the nearest ancestor with a stored DACL (keys are containers), else it is the default */
+std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
+{
+    *err = 0;
+    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn;
+    if (!tt_key_sd_chain(k, &chain, &dyn)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    std::vector<BYTE> def = tt_key_security(7);
+    sd_view v; view_sd((const SD_ *)def.data(), def.size(), v);
+    sd_view own = {};
+    bool have_own = !chain.empty() && !chain[0].empty() && view_sd((const SD_ *)chain[0].data(), chain[0].size(), own);
+    if (have_own) {
+        if (own.part[0]) v.part[0] = own.part[0];
+        if (own.part[1]) v.part[1] = own.part[1];
+        if (own.ctrl & 0x10) { v.part[2] = own.part[2]; v.ctrl |= own.ctrl & part_ctrl[2]; }
+    }
+    eff_dacl d;
+    int top = -1;
+    for (size_t i = 0; i < chain.size(); i++) if (!chain[i].empty() && (((const SD_ *)chain[i].data())->Control & 4)) top = (int)i;
+    if (top >= 0 && (what & 4)) {
+        eff_dacl parent; parent.acl.assign(v.part[3], v.part[3] + ((const ACL_ *)v.part[3])->AclSize);
+        for (int i = top; i >= 0; i--) {
+            sd_view s = {}; bool h = !chain[i].empty() && view_sd((const SD_ *)chain[i].data(), chain[i].size(), s);
+            const BYTE *o = h && s.part[0] ? s.part[0] : v.part[0], *g = h && s.part[1] ? s.part[1] : v.part[1];
+            parent = compose_dacl(h ? s.part[3] : NULL, h && (s.ctrl & 4), h ? s.ctrl : 0, dyn[i], &parent, true, o, g, &key_mapping);
+        }
+        d = parent;
+        v.part[3] = d.null ? NULL : d.acl.data();
+        v.ctrl = (WORD)((v.ctrl & ~part_ctrl[3]) | 0x4 | d.ctrl);
+    }
+    return finish_sd(v, what, nullptr);
+}
+/* merges the parts in `what` into what the key has stored; autoinh as store_sd */
+DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
+{
+    const SD_ *sd = (const SD_ *)sdp;
+    sd_view in;
+    what &= 0xF;
+    if (DWORD e = check_set_sd(sd, what, in)) return e;
+    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn;
+    if (!tt_key_sd_chain(k, &chain, &dyn)) return ERROR_INVALID_HANDLE;
+    if (!what) return 0;
+    set_parts sp; prepare_parts(in, what, &key_mapping, autoinh, sp);
+    sd_view v = {};
+    bool d = !dyn.empty() && dyn[0];
+    if (!chain[0].empty()) view_sd((const SD_ *)chain[0].data(), chain[0].size(), v), v.ctrl = ((const SD_ *)chain[0].data())->Control;
+    for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    if (what & 4) d = sp.dyn;
+    tt_key_sd_put(k, build_sd(v, 0xF), d);
+    return 0;
+}
+/* RegCreateKeyEx made a new key */
+void tt_key_created(HANDLE k, const void *sa)
+{
+    set_parts sp;
+    if (!creation_parts(sa_sd(sa), &key_mapping, true, sp)) return;
+    tt_key_sd_put(k, build_sd(sp.v, 0xF), sp.dyn);
+}
+/* "MACHINE\Software", "CURRENT_USER\...", "CLASSES_ROOT\...", "USERS\..." (GetNamedSecurityInfo's key names) */
+static HANDLE open_named_key(const char *n, DWORD *err)
+{
+    static const struct { const char *p; uintptr_t k; } roots[] = { { "CLASSES_ROOT", 0x80000000 }, { "CURRENT_USER", 0x80000001 }, { "MACHINE", 0x80000002 },
+                                                                     { "USERS", 0x80000003 }, { "CURRENT_CONFIG", 0x80000005 } };
+    typedef LONG (WINAPI *open_t)(HANDLE, const char *, DWORD, DWORD, HANDLE *);
+    open_t op = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExA");
+    for (auto &r : roots) {
+        size_t l = strlen(r.p);
+        if (strncasecmp(n, r.p, l) || (n[l] && n[l] != '\\')) continue;
+        HANDLE h = NULL;
+        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, n[l] ? n + l + 1 : "", 0, 0x20019 /* KEY_READ */, &h) : ERROR_INVALID_FUNCTION;
+        if (e) { *err = (DWORD)e; return NULL; }
+        return h;
+    }
+    *err = ERROR_INVALID_PARAMETER;
+    return NULL;
+}
 /* a handle security calls accept: kernel objects, the pseudo-handles, window stations and desktops */
 static bool known_handle(HANDLE h)
 {
@@ -1662,9 +2148,26 @@ static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, voi
     return 0;
 }
 static bool is_registry_type(int type) { return type == 4 /* SE_REGISTRY_KEY */ || type == 12 /* SE_REGISTRY_WOW64_32KEY */ || type == 13 /* SE_REGISTRY_WOW64_64KEY */; }
+static bool is_file_object(const tt::Ref &r) { return r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock; }
+/* the descriptor of a handle's object */
+static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err)
+{
+    *err = 0;
+    if (is_registry_type(type)) return tt_key_sd(h, what, err);
+    tt::Ref r = tt::handle(h);
+    if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (is_file_object(r)) return file_sd(r->u.file.fd, r->u.file.path, what);
+    if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
+    if (is_token(h)) { sid_buf il = token_integrity(process_token()); return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
+    return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, nullptr);
+}
+/* the object types GetSecurityInfo/SetSecurityInfo take for a handle (the WOW64 key views and the
+ * directory-service types only by name) */
+static bool handle_type_ok(int type) { return (type >= 1 && type <= 7) || type == 11 /* SE_WMIGUID_OBJECT */; }
 static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)
 {
-    if (is_registry_type(type)) return return_sd(tt_key_security(what & 7), what, owner, group, dacl, sacl, sd);
+    if (!h) return ERROR_INVALID_HANDLE;
+    if (!handle_type_ok(type)) return ERROR_INVALID_PARAMETER;
     if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
     DWORD err = 0;
     std::vector<BYTE> k = sd_for_handle(h, type, what & 0x1F, &err);
@@ -1674,12 +2177,22 @@ static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **ow
 static DWORD named_security(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
 {
     if (!n) return ERROR_INVALID_PARAMETER;
-    if (is_registry_type(type)) return return_sd(tt_key_security(what & 7), what, o, g, d, s, sd);
     if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
-    char *u = nullptr;
-    if (type == 1 /* SE_FILE_OBJECT */) { if (DWORD e = file_path(n, &u)) return e; }
-    std::vector<BYTE> k = object_sd(-1, u, what & 0x1F);
-    free(u);
+    std::vector<BYTE> k;
+    if (is_registry_type(type)) {
+        DWORD e = 0;
+        HANDLE key = open_named_key(n, &e);
+        if (!key) return e;
+        k = tt_key_sd(key, what & 0x1F, &e);
+        typedef LONG (WINAPI *close_t)(HANDLE);
+        ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(key);
+        if (e) return e;
+    } else if (type == 1 /* SE_FILE_OBJECT */) {
+        char *u = nullptr;
+        if (DWORD e = file_path(n, &u)) return e;
+        k = file_sd(-1, u, what & 0x1F);
+        free(u);
+    } else k = kobj_sd(nullptr, object_mapping(nullptr), what & 0x1F, nullptr);
     return return_sd(k, what, o, g, d, s, sd);
 }
 static WINAPI DWORD tt_GetNamedSecurityInfoW(const WCHAR *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
@@ -1697,25 +2210,43 @@ static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
     if (what & 0x40000000) sd.Control |= 0x2000;   /* PROTECTED_SACL_SECURITY_INFORMATION */
     return sd;
 }
-static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, void *g, void *d, void *s)
+/* SetSecurityInfo/SetNamedSecurityInfo (autoinh: they manage inheritance) and
+ * SetKernelObjectSecurity/SetFileSecurity (the descriptor as given) on a handle */
+static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool autoinh)
 {
-    if (is_registry_type(type)) { (void)h; return 0; }   /* keys are not access-controlled */
-    SD_ sd = sd_from_parts(what, o, g, d, s);
+    if (!h) return ERROR_INVALID_HANDLE;
+    if (is_registry_type(type)) return tt_key_store(h, what, sd, autoinh);
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
-    if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) return store_sd(r->u.file.fd, NULL, what, &sd);
-    sd_view v;
-    return check_set_sd(&sd, what & 0xF, v);
+    if (is_file_object(r)) return store_sd(r->u.file.fd, NULL, what, sd, autoinh);
+    if (r && r->type == TT_OBJ_KEY) return tt_key_store(h, what, sd, autoinh);
+    if (is_token(h)) { sd_view v; return check_set_sd(sd, what & 0xF, v); }   /* a token's descriptor does not change (Windows: success) */
+    return kobj_store(r.get(), what, sd);
+}
+static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, void *g, void *d, void *s)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    if (!handle_type_ok(type)) return ERROR_INVALID_PARAMETER;
+    SD_ sd = sd_from_parts(what, o, g, d, s);
+    return set_handle_sd(h, type, what, &sd, true);
 }
 static DWORD set_named_security(const char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     if (!n) return ERROR_INVALID_PARAMETER;
-    if (is_registry_type(type)) return 0;
     SD_ sd = sd_from_parts(what, o, g, d, s);
+    if (is_registry_type(type)) {
+        DWORD e = 0;
+        HANDLE key = open_named_key(n, &e);
+        if (!key) return e;
+        e = tt_key_store(key, what, &sd, true);
+        typedef LONG (WINAPI *close_t)(HANDLE);
+        ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(key);
+        return e;
+    }
     if (type != 1) { sd_view v; return check_set_sd(&sd, what & 0xF, v); }
     char *u;
     if (DWORD e = file_path(n, &u)) return e;
-    DWORD e = store_sd(-1, u, what, &sd);
+    DWORD e = store_sd(-1, u, what, &sd, true);
     free(u);
     return e;
 }
@@ -1727,7 +2258,7 @@ static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
 {
     char *u;
     DWORD e = file_path(f, &u);
-    if (!e) { e = store_sd(-1, u, what, sd); free(u); }
+    if (!e) { e = store_sd(-1, u, what, sd, false); free(u); }
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
@@ -1735,23 +2266,41 @@ static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { ret
 static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
-    tt::Ref r = tt::handle(h);
-    DWORD e;
-    if (!r && !known_handle(h)) e = ERROR_INVALID_HANDLE;
-    else if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) e = store_sd(r->u.file.fd, NULL, what, sd);
-    else { sd_view v; e = check_set_sd(sd, what & 0xF, v); }
+    DWORD e = set_handle_sd(h, 6 /* SE_KERNEL_OBJECT */, what, sd, false);
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-/* the descriptor of a handle's object */
-static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err)
+/* NtSetSecurityObject / NtQuerySecurityObject */
+static NTSTATUS_S win_to_nt(DWORD e)
 {
-    (void)type;
-    tt::Ref r = tt::handle(h);
-    if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
-    if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) return object_sd(r->u.file.fd, NULL, what);
-    if (is_token(h)) { sid_buf il = token_integrity(process_token()); return object_sd(-1, NULL, what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
-    return object_sd(-1, NULL, what);
+    switch (e) {
+    case 0: return 0;
+    case ERROR_INVALID_HANDLE: return (NTSTATUS_S)0xC0000008;
+    case ERROR_INVALID_OWNER: return (NTSTATUS_S)0xC000005A;
+    case ERROR_INVALID_PRIMARY_GROUP: return (NTSTATUS_S)0xC000005B;
+    case ERROR_PRIVILEGE_NOT_HELD: return (NTSTATUS_S)0xC0000061;
+    case ERROR_INVALID_SECURITY_DESCR: return (NTSTATUS_S)0xC0000079;
+    case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS_S)0xC0000023;
+    case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
+    default: return (NTSTATUS_S)0xC000000D;
+    }
+}
+static WINAPI NTSTATUS_S tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd)
+{
+    if (!sd) return (NTSTATUS_S)0xC0000005;
+    return win_to_nt(set_handle_sd(h, 6, what, sd, false));
+}
+static WINAPI NTSTATUS_S tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *sd, ULONG len, ULONG *need)
+{
+    if ((what & 8) && !priv_enabled(8)) return (NTSTATUS_S)0xC0000061;
+    DWORD err = 0;
+    std::vector<BYTE> k = sd_for_handle(h, 6, what & 0x1F, &err);
+    if (err) return win_to_nt(err);
+    if (!need) return (NTSTATUS_S)0xC0000005;
+    *need = (ULONG)k.size();
+    if (!sd || len < k.size()) return (NTSTATUS_S)0xC0000023;
+    memcpy(sd, k.data(), k.size());
+    return 0;
 }
 /* GetFileSecurity/GetKernelObjectSecurity: copy into the caller's buffer, *need the size */
 static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need)
@@ -1767,7 +2316,7 @@ static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWO
     char *u;
     if (DWORD e = file_path(path, &u)) { tt_set_last_error(e); return FALSE; }
     if ((what & 8) && !priv_enabled(8)) { free(u); tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
-    std::vector<BYTE> k = object_sd(-1, u, what & 0x1F);
+    std::vector<BYTE> k = file_sd(-1, u, what & 0x1F);
     free(u);
     return copy_sd(k, sd, len, need);
 }
@@ -1782,6 +2331,109 @@ static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DW
     if (err) { tt_set_last_error(err); return FALSE; }
     return copy_sd(k, sd, len, need);
 }
+/* ---- private object security (CreatePrivateObjectSecurity & co, RtlNewSecurityObject): the
+ * descriptor of a new object of a program's own from its parent's and its creator's */
+#define SEF_DACL_AUTO_INHERIT 0x01
+#define SEF_SACL_AUTO_INHERIT 0x02
+#define SEF_AVOID_PRIVILEGE_CHECK 0x08
+#define SEF_AVOID_OWNER_CHECK 0x10
+static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DWORD flags, HANDLE token, const GENERIC_MAPPING_ *map, std::vector<BYTE> &out)
+{
+    sd_view p = {}, c = {};
+    if (parent && !view_sd(parent, (size_t)-1, p)) return ERROR_INVALID_SECURITY_DESCR;
+    if (creator && !view_sd(creator, (size_t)-1, c)) return ERROR_INVALID_SECURITY_DESCR;
+    if (!map) return ERROR_INVALID_PARAMETER;
+    TokRef t(token ? token : (HANDLE)(LONG_PTR)-6, 0x8);
+    if (!t && (!c.part[0] || !c.part[1])) return t.err ? t.err : ERROR_NO_TOKEN;
+    sid_buf to, tg;
+    if (t) { to = token_owner_sid(t.t); tt::ScopedLock l(t->lock); tg = t->group; }
+    sd_view v = { { c.part[0] ? c.part[0] : to.b, c.part[1] ? c.part[1] : tg.b, NULL, NULL }, 0 };
+    if (c.part[0] && !(flags & SEF_AVOID_OWNER_CHECK) && !owner_allowed(c.part[0])) return ERROR_INVALID_OWNER;
+    /* the DACL */
+    eff_dacl pd; bool pinh = false;
+    if (parent && (p.ctrl & 4) && p.part[3]) { pd.acl.assign(p.part[3], p.part[3] + ((const ACL_ *)p.part[3])->AclSize); pinh = inherits_any(pd, container); }
+    std::vector<BYTE> dacl, sacl;
+    bool cdacl = c.ctrl & 4, cdef = c.ctrl & 8;
+    if (cdacl && (!cdef || !pinh)) {
+        if (!c.part[3]) v.ctrl |= 4;
+        else if ((flags & SEF_DACL_AUTO_INHERIT) && !(c.ctrl & 0x1000) && pinh) {
+            eff_dacl e = compose_dacl(c.part[3], true, c.ctrl, true, &pd, container, v.part[0], v.part[1], map);
+            std::vector<BYTE> m = mapped_acl((const ACL_ *)e.acl.data(), map);
+            dacl = m; v.ctrl |= 4 | 0x400;
+        } else { dacl = mapped_acl((const ACL_ *)c.part[3], map); v.ctrl |= 4 | (c.ctrl & 0x1000); if (flags & SEF_DACL_AUTO_INHERIT) v.ctrl |= 0x400; }
+    } else if (pinh) {
+        std::vector<BYTE> aces; WORD n = 0;
+        inherit_aces((const ACL_ *)pd.acl.data(), container, v.part[0], v.part[1], map, aces, n);
+        dacl = make_acl(aces, n); v.ctrl |= 4 | ((flags & SEF_DACL_AUTO_INHERIT) ? 0x400 : 0);
+    } else if (t) {
+        std::vector<BYTE> d = token_default_dacl(t.t);
+        if (!d.empty()) { dacl = mapped_acl((const ACL_ *)d.data(), map); v.ctrl |= 4; }
+    }
+    if (!dacl.empty()) v.part[3] = dacl.data();
+    /* the SACL */
+    bool psinh = false; eff_dacl ps;
+    if (parent && (p.ctrl & 0x10) && p.part[2]) { ps.acl.assign(p.part[2], p.part[2] + ((const ACL_ *)p.part[2])->AclSize); psinh = inherits_any(ps, container); }
+    if ((c.ctrl & 0x10) && (!(c.ctrl & 0x20) || !psinh)) {
+        if (c.part[2] && sacl_needs_privilege((const ACL_ *)c.part[2]) && !(flags & SEF_AVOID_PRIVILEGE_CHECK) && !(t && token_priv_enabled(t.t, 8))) return ERROR_PRIVILEGE_NOT_HELD;
+        if (c.part[2]) { sacl = mapped_acl((const ACL_ *)c.part[2], map); v.part[2] = sacl.data(); }
+        v.ctrl |= 0x10 | (c.ctrl & 0x2000);
+    } else if (psinh) {
+        std::vector<BYTE> aces; WORD n = 0;
+        inherit_aces((const ACL_ *)ps.acl.data(), container, v.part[0], v.part[1], map, aces, n);
+        sacl = make_acl(aces, n); v.part[2] = sacl.data(); v.ctrl |= 0x10 | ((flags & SEF_SACL_AUTO_INHERIT) ? 0x800 : 0);
+    }
+    out = build_sd(v, 0xF);
+    return 0;
+}
+static BYTE *heap_copy(const std::vector<BYTE> &b) { BYTE *p = (BYTE *)tt_heap_alloc(b.size(), false); if (p) memcpy(p, b.data(), b.size()); return p; }
+static WINAPI BOOL tt_CreatePrivateObjectSecurityEx(SD_ *parent, SD_ *creator, void **out, GUID *type, BOOL container, ULONG flags, HANDLE token, GENERIC_MAPPING_ *map)
+{
+    (void)type;
+    if (!out) { tt_set_last_error(998); return FALSE; }
+    std::vector<BYTE> b;
+    if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) { tt_set_last_error(e); return FALSE; }
+    if (!(*out = heap_copy(b))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_CreatePrivateObjectSecurity(SD_ *parent, SD_ *creator, void **out, BOOL container, HANDLE token, GENERIC_MAPPING_ *map)
+{ return tt_CreatePrivateObjectSecurityEx(parent, creator, out, NULL, container, 0, token, map); }
+static WINAPI BOOL tt_CreatePrivateObjectSecurityWithMultipleInheritance(SD_ *parent, SD_ *creator, void **out, GUID **types, ULONG ntypes, BOOL container, ULONG flags, HANDLE token, GENERIC_MAPPING_ *map)
+{ (void)types; (void)ntypes; return tt_CreatePrivateObjectSecurityEx(parent, creator, out, NULL, container, flags, token, map); }
+static WINAPI BOOL tt_DestroyPrivateObjectSecurity(void **sd) { if (sd && *sd) { tt_heap_free(*sd); *sd = NULL; } return TRUE; }
+static WINAPI BOOL tt_GetPrivateObjectSecurity(SD_ *obj, DWORD what, BYTE *out, DWORD len, DWORD *need)
+{
+    sd_view v;
+    if (!obj || !view_sd(obj, (size_t)-1, v)) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    std::vector<BYTE> k = build_sd(v, what & 0xF);
+    return copy_sd(k, out, len, need);
+}
+static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **obj, ULONG flags, GENERIC_MAPPING_ *map, HANDLE token)
+{
+    (void)flags; (void)token;
+    sd_view in, cur;
+    if (!obj || !*obj || !view_sd((const SD_ *)*obj, (size_t)-1, cur)) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    if (DWORD e = check_set_sd(mod, what & 0xF, in)) { tt_set_last_error(e); return FALSE; }
+    set_parts sp; prepare_parts(in, what & 0xF, map ? map : object_mapping(nullptr), false, sp);
+    for (int i = 0; i < 4; i++) if (what & info_bit(i)) { cur.part[i] = sp.v.part[i]; cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    BYTE *n = heap_copy(build_sd(cur, 0xF));
+    if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt_heap_free(*obj);
+    *obj = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetPrivateObjectSecurity(DWORD what, SD_ *mod, void **obj, GENERIC_MAPPING_ *map, HANDLE token)
+{ return tt_SetPrivateObjectSecurityEx(what, mod, obj, 0, map, token); }
+static WINAPI NTSTATUS_S tt_RtlNewSecurityObjectEx(SD_ *parent, SD_ *creator, void **out, GUID *type, BOOLEAN container, ULONG flags, HANDLE token, GENERIC_MAPPING_ *map)
+{
+    (void)type;
+    if (!out) return (NTSTATUS_S)0xC0000005;
+    std::vector<BYTE> b;
+    if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) return e == ERROR_NO_TOKEN ? (NTSTATUS_S)0xC000007C : win_to_nt(e);
+    return (*out = heap_copy(b)) ? 0 : (NTSTATUS_S)0xC0000017;
+}
+static WINAPI NTSTATUS_S tt_RtlNewSecurityObject(SD_ *parent, SD_ *creator, void **out, BOOLEAN container, HANDLE token, GENERIC_MAPPING_ *map)
+{ return tt_RtlNewSecurityObjectEx(parent, creator, out, NULL, container, 0, token, map); }
+static WINAPI NTSTATUS_S tt_RtlDeleteSecurityObject(void **sd) { tt_DestroyPrivateObjectSecurity(sd); return 0; }
 /* EFS: Titania's drives are Linux directories without the Encrypting File System, so no file is ever
  * encrypted. DecryptFile on a file or directory that exists succeeds with nothing to do, as on an
  * unencrypted NTFS file (WiX Burn calls it on every file it caches); FileEncryptionStatus reports
@@ -1856,7 +2508,10 @@ static WINAPI BOOL tt_GetSecurityDescriptorControl(SD_ *sd, WORD *control, DWORD
 }
 static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits)
 {
-    if (!sd || (mask & 0x8000)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* only the inheritance bits (and 0x40/0x80, RM bits Windows lets through) change; asking for any
+     * other bit, in the mask or among the bits to set, is ERROR_INVALID_PARAMETER (bug: everything
+     * but SE_SELF_RELATIVE could be changed) */
+    if (!sd || ((mask | bits) & ~0x3FC0u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     sd->Control = (WORD)((sd->Control & ~mask) | (bits & mask));
     return TRUE;
 }
@@ -2289,16 +2944,7 @@ static WINAPI BOOL tt_GetWindowsAccountDomainSid(const void *sid, void *dom, DWO
 #define ST_ACCESS_DENIED_ ((NTSTATUS_S)0xC0000022)
 #define ST_PRIVILEGE_NOT_HELD_ ((NTSTATUS_S)0xC0000061)
 typedef LONG NTSTATUS_S;
-struct GENERIC_MAPPING_ { DWORD GenericRead, GenericWrite, GenericExecute, GenericAll; };
 struct OBJECT_TYPE_LIST_ { WORD Level, Sbz; GUID *ObjectType; };
-static DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g)
-{
-    if (m & 0x80000000) m |= g->GenericRead;
-    if (m & 0x40000000) m |= g->GenericWrite;
-    if (m & 0x20000000) m |= g->GenericExecute;
-    if (m & 0x10000000) m |= g->GenericAll;
-    return m & 0x0FFFFFFF;
-}
 struct ac_out { DWORD granted; NTSTATUS_S status; int nused; DWORD used[2]; };
 /* the ACE applies to the object type being checked: an object ACE naming an ObjectType counts only
  * for that type (types: the GUIDs of the node and its ancestors in an OBJECT_TYPE_LIST, none in a
@@ -2702,7 +3348,9 @@ static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLE
     return 0;
 }
 TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege),
-    TT_X(NtAccessCheck), TT_X(NtAccessCheckByType), TT_X(NtPrivilegeCheck), { "ZwAccessCheck", (void *)tt_NtAccessCheck },
+    TT_X(NtAccessCheck), TT_X(NtAccessCheckByType), TT_X(NtPrivilegeCheck), TT_X(NtSetSecurityObject), TT_X(NtQuerySecurityObject),
+    TT_X(RtlNewSecurityObject), TT_X(RtlNewSecurityObjectEx), TT_X(RtlDeleteSecurityObject),
+    { "ZwSetSecurityObject", (void *)tt_NtSetSecurityObject }, { "ZwQuerySecurityObject", (void *)tt_NtQuerySecurityObject }, { "ZwAccessCheck", (void *)tt_NtAccessCheck },
     { "ZwAccessCheckByType", (void *)tt_NtAccessCheckByType }, { "ZwPrivilegeCheck", (void *)tt_NtPrivilegeCheck },
     { "ZwDuplicateToken", (void *)tt_NtDuplicateToken }, { "ZwAdjustPrivilegesToken", (void *)tt_NtAdjustPrivilegesToken })
 
@@ -2936,7 +3584,7 @@ TT_EXPORTS("advapi32", etw_control,
     TT_X(TraceQueryInformation), TT_X(TraceMessage), TT_X(TraceMessageVa))
 
 TT_EXPORTS("advapi32", security,
-    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
+    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(CreatePrivateObjectSecurity), TT_X(CreatePrivateObjectSecurityEx), TT_X(CreatePrivateObjectSecurityWithMultipleInheritance), TT_X(DestroyPrivateObjectSecurity), TT_X(GetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurityEx), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
     TT_X(CheckTokenMembership), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),

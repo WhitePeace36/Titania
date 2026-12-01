@@ -83,6 +83,8 @@ struct Key {
     uint64_t write_time = 0;
     bool deleted = false;
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
+    std::vector<uint8_t> sd;             /* the security descriptor set on it (security.cpp), this process only; empty: the defaults */
+    bool sd_dyn = false;                 /* its DACL's inherited part follows the parent (TT_SD_DYNAMIC) */
     int hive = 0;                        /* 0 = HKLM, 1 = HKU (contains HKCU) */
 };
 
@@ -1596,6 +1598,26 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
 
 } /* namespace */
 
+/* security.cpp: the stored descriptors of a key and its ancestors (the key's first, up to its hive's
+ * root) and whether each inherits live; false: not an open key */
+bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn)
+{
+    tt::ScopedLock l(reg.lock);
+    Key *key = key_of(k);
+    if (!key) return false;
+    for (Key *a = key; a; a = a->parent) { sds->push_back(a->sd); dyn->push_back(a->sd_dyn); }
+    return true;
+}
+bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
+{
+    tt::ScopedLock l(reg.lock);
+    Key *key = key_of(k);
+    if (!key) return false;
+    key->sd = sd; key->sd_dyn = dyn;
+    notify(key, 8 /* REG_NOTIFY_CHANGE_SECURITY */);
+    return true;
+}
+
 /* whether a log holds changes the snapshot lacks (more than its header, the volatile keys carried
  * over and the "#" line after them) */
 static bool log_has_changes(int hive)
@@ -1641,10 +1663,22 @@ static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
     if (!sub || !*sub) { *out = k; return ERROR_SUCCESS; }
     return tt_RegOpenKeyExA(k, sub, 0, 0, out);
 }
+/* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
+static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, void *sa, HANDLE *out, DWORD *disp)
+{
+    if (DWORD e = tt_sa_check(sa)) return (LONG)e;
+    DWORD d = 0;
+    LONG r = open_key(k, sub, true, out, &d, opt & REG_OPTION_VOLATILE);
+    if (disp) *disp = d;
+    if (r || !out || !*out || !sa) return r;
+    if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
+    if (d == 1 /* REG_CREATED_NEW_KEY */) tt_key_created(*out, sa);
+    return r;
+}
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ (void)r; (void)cls; (void)sam; (void)sa; return open_key(k, (const char16_t *)sub, true, out, disp, opt & REG_OPTION_VOLATILE); }
+{ (void)r; (void)cls; (void)sam; return create_key_sa(k, (const char16_t *)sub, opt, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ (void)r; (void)cls; (void)sam; (void)sa; u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, disp, opt & REG_OPTION_VOLATILE); }
+{ (void)r; (void)cls; (void)sam; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), opt, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { return open_key(k, (const char16_t *)sub, true, out, nullptr); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
@@ -1855,20 +1889,20 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
     return ERROR_SUCCESS;
 }
 
-/* key security: keys have no access control here (one user owns the prefix), so RegGetKeySecurity
- * reports what Windows reports for HKLM\SOFTWARE (security.cpp's tt_key_security: owner
- * Administrators, group SYSTEM, SYSTEM/Administrators full control, Users read), only the parts
- * asked for; RegSetKeySecurity checks its arguments and accepts the descriptor */
+/* key security (security.cpp tt_key_sd/tt_key_store): a key reports what was set on it, what it
+ * inherits from an ancestor that has a descriptor set, and otherwise what Windows reports for
+ * HKLM\SOFTWARE (owner Administrators, group SYSTEM). Keys are not access-controlled; the
+ * descriptors live in this process's tree (they are not written to the hive files). RegSetKeySecurity
+ * stores the descriptor as given (no inheritance processing, as NtSetSecurityObject). */
 static WINAPI LONG tt_RegGetKeySecurity(HANDLE k, DWORD what, void *sd, DWORD *len)
 {
     if (!len) return ERROR_INVALID_PARAMETER;   /* NOACCESS on Windows (the pointer is probed) */
-    {
-        tt::ScopedLock l(reg.lock);
-        Key *key = key_of(k);
-        if (!key) return ERROR_INVALID_HANDLE;
-    }
-    extern std::vector<BYTE> tt_key_security(DWORD what);   /* security.cpp */
-    std::vector<BYTE> d = tt_key_security(what & 7);
+    extern std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err);   /* security.cpp */
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((what & 8) && !tt_privilege_enabled(8)) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    DWORD err = 0;
+    std::vector<BYTE> d = tt_key_sd(k, what & 0x1F, &err);
+    if (err) return (LONG)err;
     DWORD need = (DWORD)d.size();
     if (!sd || *len < need) { *len = need; return ERROR_INSUFFICIENT_BUFFER; }
     memcpy(sd, d.data(), need);
@@ -1879,8 +1913,8 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 {
     if (!(what & 0xF)) return ERROR_INVALID_PARAMETER;
     if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
-    tt::ScopedLock l(reg.lock);
-    return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    extern DWORD tt_key_store(HANDLE k, DWORD what, const void *sd, bool autoinh);   /* security.cpp */
+    return (LONG)tt_key_store(k, what, sd, false);
 }
 
 /* whole trees and hive files */

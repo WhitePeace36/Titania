@@ -89,6 +89,7 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_TIMER) { extern void tt_timer_destroy(tt_object *o); tt_timer_destroy(o); }
     if (o->port) tt_object_release(o->port);
     if (o->sh) tt_shobj_destroy(o);
+    free(o->sd);
     free(o->name);
     object_recycle(o);
 }
@@ -1369,7 +1370,8 @@ void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
  * processes of the prefix; one name has one type (another type: ERROR_INVALID_HANDLE). */
 static HANDLE create_named(tt_object *o, const char *name, int type, const void *sa)
 {
-    if (!name || !*name) { tt_set_last_error(0); return tt_handle_alloc_sa(o, sa); }
+    if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_error(e); return NULL; }
+    if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return tt_handle_alloc_sa(o, sa); }
     tt_object *ex = named_find(name, 0);
     if (ex && ex->type != type) { tt_object_release(ex); tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     if (ex) { tt_object_release(o); HANDLE h = tt_handle_alloc_sa(ex, sa); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
@@ -1377,6 +1379,7 @@ static HANDLE create_named(tt_object *o, const char *name, int type, const void 
     tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err);
     tt_object_release(o);
     if (!sh) { tt_set_last_error(err); return NULL; }
+    if (!existed) tt_object_created(sh, sa);   /* an existing object keeps its descriptor (this process's view) */
     HANDLE h = tt_handle_alloc_sa(sh, sa);
     tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
@@ -1614,6 +1617,7 @@ static void *timer_main(void *)
  * ERROR_ALREADY_EXISTS */
 static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
 {
+    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
     tt::U8 n(name && *name ? name : NULL);
     tt_object *ex = NULL;
     if (n) {
@@ -1635,6 +1639,7 @@ static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name
         tt_set_last_error(ERROR_ALREADY_EXISTS);
         return h;
     }
+    tt_object_created(o, sa);
     HANDLE h = tt_handle_alloc_sa(o, sa);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_set_last_error(0);

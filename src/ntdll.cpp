@@ -288,12 +288,15 @@ static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIB
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
+    /* ObjectAttributes' security descriptor: what a new file or directory keeps */
+    struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & 2 /* OBJ_INHERIT */) };
     if ((opts & 0x1) && !exists && (disp == 2 || disp == 3)) {   /* create a directory */
         FN(cd, "kernel32", CreateDirectoryW, BOOL (WINAPI *CreateDirectoryW_t)(const WCHAR *, void *));
-        if (!cd((const WCHAR *)path.c_str(), NULL)) return io->Status = win32_to_status(tt_get_last_error());
+        if (!cd((const WCHAR *)path.c_str(), sa.sd ? &sa : NULL)) return io->Status = win32_to_status(tt_get_last_error());
         disp = 1;
+        sa.sd = NULL;   /* kept already */
     }
-    HANDLE h = cf((const WCHAR *)path.c_str(), access, share, NULL, win_disp[disp], flags, NULL);
+    HANDLE h = cf((const WCHAR *)path.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, NULL);
     if (h == (HANDLE)(LONG_PTR)-1) return io->Status = win32_to_status(tt_get_last_error());
     *out = h;
     io->Status = ST_SUCCESS;

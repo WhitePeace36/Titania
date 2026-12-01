@@ -834,9 +834,9 @@ static void test_object_security(void)
     CHECK(f != INVALID_HANDLE_VALUE);
     CloseHandle(f);
 
-    /* defaults: the user owns it, a NULL DACL; only the parts asked for (bug: the owner and the DACL
-     * came back whatever was asked) */
-    sprintf(want, "O:%sD:NO_ACCESS_CONTROL", me);
+    /* defaults: the user owns it, the DACL a user profile passes on (round 2; was a NULL DACL); only
+     * the parts asked for (bug: the owner and the DACL came back whatever was asked) */
+    sprintf(want, "O:%sD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;%s)", me, me);
     CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
     CHECK(!strcmp(file_sd_str(path, 0), ""));
     CHECK(GetFileSecurityA(path, 0, buf, sizeof buf, &need) && need == sizeof(SECURITY_DESCRIPTOR_RELATIVE));
@@ -848,14 +848,17 @@ static void test_object_security(void)
     CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
     sprintf(want, "O:%sD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)", me);   /* the owner was not part of the call */
     CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
-    CHECK(SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd));
-    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
+    /* Administrators as owner: what an elevated administrator may give; UAC's filtered token may not */
+    if (uac) { SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_OWNER); }
+    else CHECK(SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd));
+    sprintf(want, "O:%sD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)", uac ? me : "BA");
+    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
     LocalFree(sd);
     /* GetNamedSecurityInfo, and a handle's GetSecurityInfo/GetKernelObjectSecurity, see the same descriptor */
     {
         PSID owner = NULL; PACL dacl = NULL; PSECURITY_DESCRIPTOR nsd = NULL;
         CHECK(GetNamedSecurityInfoA(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &dacl, NULL, &nsd) == ERROR_SUCCESS);
-        CHECK(owner && !strcmp(sid_str(owner), "S-1-5-32-544") && dacl && dacl->AceCount == 2);
+        CHECK(owner && !strcmp(sid_str(owner), uac ? me : "S-1-5-32-544") && dacl && dacl->AceCount == 2);
         LocalFree(nsd);
         f = CreateFileA(path, GENERIC_READ | WRITE_DAC | WRITE_OWNER | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(f != INVALID_HANDLE_VALUE);
@@ -872,7 +875,7 @@ static void test_object_security(void)
         CHECK((sd = sddl_sd("D:(A;;FR;;;WD)")) != NULL);
         PACL d2 = NULL; BOOL pr, df; GetSecurityDescriptorDacl(sd, &pr, &d2, &df);
         CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, d2, NULL) == ERROR_SUCCESS);
-        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:P(A;;FR;;;WD)"));
+        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:PAI(A;;FR;;;WD)"));
         /* SetKernelObjectSecurity on the file handle */
         LocalFree(sd); CHECK((sd = sddl_sd("D:(A;;FA;;;BU)")) != NULL);
         CHECK(SetKernelObjectSecurity(f, DACL_SECURITY_INFORMATION, sd));
@@ -1190,7 +1193,7 @@ static void test_impersonation(void)
  * xattr write failures, CreateRestrictedToken, labels, the ntdll token calls, argument corner cases */
 static void test_sdxattr(const char *dir)
 {
-    char path[MAX_PATH], me[128], def[256];
+    char path[MAX_PATH], me[128], def[512];
     HANDLE tok; BYTE tu[256]; DWORD l;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, tu, sizeof tu, &l));
     CloseHandle(tok);
@@ -1200,7 +1203,7 @@ static void test_sdxattr(const char *dir)
     CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAG:SYD:(A;;FA;;;SY)(D;;FW;;;WD)"));
     /* malformed attributes are ignored (bug class: offsets that wrap in 32 bits, SIDs past their ACE) */
     static const char *const bad[] = { "bad_wrap.txt", "bad_len.txt", "short.txt", "bad_version.txt", "bad_sid.txt", "bad_ace.txt", "bad_aclsize.txt", "bad_acecount.txt" };
-    sprintf(def, "O:%sD:NO_ACCESS_CONTROL", me);
+    sprintf(def, "O:%sD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;%s)", me, me);   /* the inherited default (round 2) */
     for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
         sprintf(path, "%s\\%s", dir, bad[i]);
         const char *got = file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
@@ -1258,7 +1261,7 @@ static void test_review_fixes(void)
         BYTE *buf = malloc(65536); DWORD need = 0;
         CHECK(GetFileSecurityA(path, DACL_SECURITY_INFORMATION, buf, 65536, &need));
         PACL got = NULL; BOOL pr, df; GetSecurityDescriptorDacl(buf, &pr, &got, &df);
-        CHECK(pr && (!got || got->AceCount == n));   /* kept whole, or not at all: never the old one ACE */
+        CHECK(pr && got && (got->AceCount == n || got->AceCount == 3));   /* kept whole, or not at all (the inherited default): never the old one ACE */
         free(buf); free(big);
     }
     CHECK(DeleteFileA(path));
@@ -1708,6 +1711,268 @@ static void test_accesscheck_r2(void)
     CloseHandle(imp); CloseHandle(proc);
 }
 
+/* ---- creation-time descriptors and inheritance (round 2). Bugs: CreateFile, CreateDirectory,
+ * NtCreateFile, RegCreateKeyEx, CreateEvent & co ignored lpSecurityAttributes' descriptor; nothing
+ * was inherited from a parent; a file without a stored descriptor reported a NULL DACL (Windows:
+ * what the user profile passes on); SetSecurityInfo/SetNamedSecurityInfo stored GENERIC_* rights
+ * unmapped and merged nothing inherited; SetKernelObjectSecurity kept nothing; any owner was taken;
+ * CreatePrivateObjectSecurity, GetPrivateObjectSecurity, NtQuerySecurityObject did not exist. */
+static int sddl_is(const char *got, const char *want, int line)
+{
+    if (!strcmp(got, want)) return 1;
+    printf("  line %d: got  %s\n  line %d: want %s\n", line, got, line, want);
+    return 0;
+}
+#define SDDL_IS(got, want) sddl_is(got, want, __LINE__)
+static const char *expand_me(const char *t, const char *me)   /* "U" in the template: the user's SID */
+{
+    static char b[1024]; char *o = b;
+    for (const char *p = t; *p; p++) {
+        if (p[0] == ';' && p[1] == 'U' && p[2] == ')') { o += sprintf(o, ";%s)", me); p += 2; }
+        else if (!strncmp(p, "O:U", 3) && (p[3] == 'G' || p[3] == 'D' || !p[3])) { o += sprintf(o, "O:%s", me); p += 2; }
+        else *o++ = *p;
+    }
+    *o = 0;
+    return b;
+}
+static const char *handle_sd_str(HANDLE h, SE_OBJECT_TYPE type, SECURITY_INFORMATION what)
+{
+    static char b[1024]; PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD e = GetSecurityInfo(h, type, what, NULL, NULL, NULL, NULL, &sd);
+    if (e) { snprintf(b, sizeof b, "<error %lu>", e); return b; }
+    snprintf(b, sizeof b, "%s", sd_str(sd, what));
+    LocalFree(sd);
+    return b;
+}
+static void test_creation_sd_r2(void)
+{
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && strcmp(uacv, "0");
+    char me[128], dir[MAX_PATH], sub[MAX_PATH], f[MAX_PATH], g[MAX_PATH];
+    { HANDLE t; BYTE b[256]; DWORD l; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t) && GetTokenInformation(t, TokenUser, b, sizeof b, &l)); strcpy(me, sid_str(((TOKEN_USER *)b)->User.Sid)); CloseHandle(t); }
+#define ME(t) expand_me(t, me)
+    char tmp[MAX_PATH]; GetTempPathA(MAX_PATH, tmp);
+    /* a directory and a file made without a descriptor: what the profile passes on */
+    sprintf(dir, "%stt_inh_%lu", tmp, GetCurrentProcessId());
+    CHECK(CreateDirectoryA(dir, NULL));
+    CHECK(SDDL_IS(file_sd_str(dir, DACL_SECURITY_INFORMATION), ME("D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;U)")));
+    sprintf(f, "%s\\plain.txt", dir);
+    HANDLE h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(SDDL_IS(handle_sd_str(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION), ME("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;U)")));
+    CHECK(SDDL_IS(file_sd_str(f, OWNER_SECURITY_INFORMATION), ME("O:U")));
+    CloseHandle(h); DeleteFileA(f);
+    /* a directory with a descriptor: generic rights mapped in place, no AI; children inherit as Windows computes it */
+    sprintf(sub, "%s\\withsd", dir);
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("D:(A;OICIIO;GA;;;CO)(A;CI;FR;;;BU)(A;OI;FR;;;WD)(A;OICINP;FW;;;AU)(A;OICIIO;FX;;;IU)(A;;GA;;;SY)");
+        SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+        CHECK(CreateDirectoryA(sub, &sa));
+        LocalFree(sd);
+    }
+    CHECK(SDDL_IS(file_sd_str(sub, DACL_SECURITY_INFORMATION), "D:(A;OICIIO;GA;;;CO)(A;CI;FR;;;BU)(A;OI;FR;;;WD)(A;OICINP;FW;;;AU)(A;OICIIO;FX;;;IU)(A;;FA;;;SY)"));
+    sprintf(f, "%s\\child.txt", sub);
+    h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
+    CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), ME("D:AI(A;ID;FA;;;U)(A;ID;FR;;;WD)(A;ID;FW;;;AU)(A;ID;FX;;;IU)")));
+    sprintf(g, "%s\\childdir", sub);
+    CHECK(CreateDirectoryA(g, NULL));
+    CHECK(SDDL_IS(file_sd_str(g, DACL_SECURITY_INFORMATION), ME("D:AI(A;ID;FA;;;U)(A;OICIIOID;GA;;;CO)(A;CIID;FR;;;BU)(A;OIIOID;FR;;;WD)(A;ID;FW;;;AU)(A;OICIID;FX;;;IU)")));
+    /* a grandchild: NO_PROPAGATE stopped one level down, OI-only reaches the file through the inherit-only ACE */
+    char gg[MAX_PATH]; sprintf(gg, "%s\\g.txt", g);
+    h = CreateFileA(gg, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
+    CHECK(SDDL_IS(file_sd_str(gg, DACL_SECURITY_INFORMATION), ME("D:AI(A;ID;FA;;;U)(A;ID;FR;;;WD)(A;ID;FX;;;IU)")));
+    DeleteFileA(gg); RemoveDirectoryA(g);
+    /* CreateFile with an empty DACL: kept as given (no inheritance); by handle and by name */
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("D:"); SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+        DeleteFileA(f);
+        h = CreateFileA(f, GENERIC_WRITE, 0, &sa, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE);
+        CHECK(SDDL_IS(handle_sd_str(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION), "D:"));
+        CloseHandle(h);
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:"));
+        /* an existing file ignores the descriptor (CREATE_ALWAYS, OPEN_ALWAYS) */
+        LocalFree(sd); sd = sddl_sd("D:(A;;GA;;;WD)"); sa.lpSecurityDescriptor = sd;
+        h = CreateFileA(f, GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE && GetLastError() == ERROR_ALREADY_EXISTS); CloseHandle(h);
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:"));
+        LocalFree(sd);
+        /* an owner the token may not give: ERROR_INVALID_OWNER, nothing made; an invalid descriptor too */
+        sd = sddl_sd("O:SYD:(A;;GA;;;WD)"); sa.lpSecurityDescriptor = sd;
+        char f2[MAX_PATH]; sprintf(f2, "%s\\owner.txt", sub);
+        SetLastError(0xdeadbeef); h = CreateFileA(f2, GENERIC_WRITE, 0, &sa, CREATE_NEW, 0, NULL);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_OWNER && GetFileAttributesA(f2) == INVALID_FILE_ATTRIBUTES);
+        LocalFree(sd);
+        SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, SECURITY_DESCRIPTOR_REVISION); bad.Revision = 7; sa.lpSecurityDescriptor = &bad;
+        SetLastError(0xdeadbeef); h = CreateFileA(f2, GENERIC_WRITE, 0, &sa, CREATE_NEW, 0, NULL);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_SECURITY_DESCR && GetFileAttributesA(f2) == INVALID_FILE_ATTRIBUTES);
+        SetLastError(0xdeadbeef); CHECK(!CreateDirectoryA(f2, &sa) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        if (!uac) {   /* Administrators may own what an elevated administrator makes */
+            sd = sddl_sd("O:BAD:(A;;FA;;;WD)"); sa.lpSecurityDescriptor = sd;
+            h = CreateFileA(f2, GENERIC_WRITE, 0, &sa, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
+            CHECK(SDDL_IS(file_sd_str(f2, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAD:(A;;FA;;;WD)"));
+            DeleteFileA(f2); LocalFree(sd);
+        }
+    }
+    DeleteFileA(f);
+    /* SetNamedSecurityInfo: explicit ACEs (mapped) plus what the parent passes on, AI; SetFileSecurity: as given;
+     * PROTECTED_DACL_SECURITY_INFORMATION: as given, P */
+    h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("D:(A;;GA;;;BG)(A;ID;FA;;;LS)"); BOOL p, d; PACL acl = NULL;
+        CHECK(GetSecurityDescriptorDacl(sd, &p, &acl, &d));
+        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL) == ERROR_SUCCESS);
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), ME("D:AI(A;;FA;;;BG)(A;ID;FA;;;U)(A;ID;FR;;;WD)(A;ID;FW;;;AU)(A;ID;FX;;;IU)")));
+        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL) == ERROR_SUCCESS);
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:PAI(A;;FA;;;BG)(A;;FA;;;LS)"));
+        CHECK(SetFileSecurityA(f, DACL_SECURITY_INFORMATION, sd));
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:(A;;FA;;;BG)(A;ID;FA;;;LS)"));
+        /* a NULL DACL stays NULL */
+        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
+        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL) == ERROR_SUCCESS);
+        /* a change of the directory reaches the file's live inherited part */
+        PSECURITY_DESCRIPTOR dsd = sddl_sd("D:(A;OI;FR;;;RD)"); PACL dacl = NULL;
+        CHECK(GetSecurityDescriptorDacl(dsd, &p, &dacl, &d));
+        CHECK(SetNamedSecurityInfoA(sub, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL) == ERROR_SUCCESS);
+        CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:AI(A;;FA;;;BG)(A;ID;FR;;;RD)"));
+        /* the owner: the user, else ERROR_INVALID_OWNER (SetFileSecurity and SetNamedSecurityInfo) */
+        BYTE sys[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sys; CHECK(CreateWellKnownSid(WinLocalSystemSid, NULL, sys, &sl));
+        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sys, NULL, NULL, NULL) == ERROR_INVALID_OWNER);
+        LocalFree(dsd); LocalFree(sd);
+    }
+    DeleteFileA(f);
+    /* NtCreateFile: ObjectAttributes' descriptor */
+    {
+        NTSTATUS (WINAPI *ntcf)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateFile");
+        WCHAR wp[MAX_PATH + 8] = L"\\??\\"; MultiByteToWideChar(CP_ACP, 0, f, -1, wp + 4, MAX_PATH);
+        UNICODE_STRING us = { (USHORT)(wcslen(wp) * 2), (USHORT)(wcslen(wp) * 2 + 2), wp };
+        PSECURITY_DESCRIPTOR sd = sddl_sd("D:(A;;GR;;;WD)");
+        OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io;
+        memset(&oa, 0, sizeof oa); oa.Length = sizeof oa; oa.ObjectName = &us; oa.Attributes = OBJ_CASE_INSENSITIVE; oa.SecurityDescriptor = sd;
+        CHECK(ntcf && ntcf(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, 0, 0, 2 /* FILE_CREATE */, 0x20 /* SYNCHRONOUS_IO_NONALERT */, NULL, 0) == 0);
+        CHECK(SDDL_IS(handle_sd_str(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;FR;;;WD)"));
+        CloseHandle(h); LocalFree(sd); DeleteFileA(f);
+    }
+    RemoveDirectoryA(sub);
+    RemoveDirectoryA(dir);
+    /* kernel objects: the creator's descriptor (mapped to the object's rights), else the token's defaults */
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("D:(A;;GA;;;WD)(A;;GR;;;BU)"); SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+        HANDLE e = CreateEventA(&sa, TRUE, FALSE, NULL); CHECK(e != NULL);
+        CHECK(SDDL_IS(handle_sd_str(e, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0003;;;WD)(A;;CCRC;;;BU)"));
+        CHECK(SDDL_IS(handle_sd_str(e, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION), ME(uac ? "O:U" : "O:U")));
+        HANDLE m = CreateMutexA(&sa, FALSE, NULL); CHECK(SDDL_IS(handle_sd_str(m, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0001;;;WD)(A;;CCRC;;;BU)"));
+        HANDLE s = CreateSemaphoreA(&sa, 0, 1, NULL); CHECK(SDDL_IS(handle_sd_str(s, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0003;;;WD)(A;;CCRC;;;BU)"));
+        HANDLE fm = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL); CHECK(SDDL_IS(handle_sd_str(fm, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;CCDCLCSWRPSDRCWDWO;;;WD)(A;;CCLCRC;;;BU)"));
+        HANDLE nt = CreateEventA(&sa, TRUE, FALSE, "tt_sd_named_event"); CHECK(SDDL_IS(handle_sd_str(nt, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0003;;;WD)(A;;CCRC;;;BU)"));
+        CloseHandle(m); CloseHandle(s); CloseHandle(fm); CloseHandle(nt);
+        /* SetKernelObjectSecurity keeps it */
+        LocalFree(sd); sd = sddl_sd("D:(A;;0x1;;;AU)");
+        CHECK(SetKernelObjectSecurity(e, DACL_SECURITY_INFORMATION, sd));
+        CHECK(SDDL_IS(handle_sd_str(e, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;CC;;;AU)"));
+        CloseHandle(e);
+        /* no descriptor: owner and group of the token, its default DACL with the object's rights */
+        e = CreateEventA(NULL, TRUE, FALSE, NULL);
+        { const char *got = handle_sd_str(e, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);   /* + the logon SID's read/execute */
+          const char *want = ME("O:UD:(A;;0x1f0003;;;U)(A;;0x1f0003;;;SY)(A;;0x120001;;;S-1-5-5-");
+          CHECK(!strncmp(got, want, strlen(want))); }
+        { PSECURITY_DESCRIPTOR x = NULL; PACL d = NULL; CHECK(GetSecurityInfo(e, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &d, NULL, &x) == 0 && d && d->AceCount == 3); LocalFree(x); }
+        CloseHandle(e);
+        /* invalid descriptors fail the creation */
+        SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, SECURITY_DESCRIPTOR_REVISION); bad.Revision = 7; sa.lpSecurityDescriptor = &bad;
+        SetLastError(0xdeadbeef); CHECK(!CreateEventA(&sa, TRUE, FALSE, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!CreateMutexA(&sa, FALSE, "tt_sd_bad_mutex") && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!CreateWaitableTimerA(&sa, TRUE, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        LocalFree(sd);
+    }
+    /* registry keys: RegCreateKeyEx's descriptor, inherited by subkeys; RegSetKeySecurity; GetSecurityInfo/GetNamedSecurityInfo */
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("D:(A;CI;GA;;;WD)(A;;GR;;;BU)"); SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+        HKEY k, c; DWORD disp; BYTE buf[512]; DWORD len;
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdTest");
+        CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSdTest", 0, NULL, 0, KEY_ALL_ACCESS, &sa, &k, &disp) == 0 && disp == REG_CREATED_NEW_KEY);
+        len = sizeof buf; CHECK(RegGetKeySecurity(k, DACL_SECURITY_INFORMATION, buf, &len) == 0 && SDDL_IS(sd_str(buf, DACL_SECURITY_INFORMATION), "D:(A;CI;KA;;;WD)(A;;KR;;;BU)"));
+        CHECK(RegCreateKeyExA(k, "child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &c, &disp) == 0);
+        CHECK(SDDL_IS(handle_sd_str(c, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION), "D:AI(A;CIID;KA;;;WD)"));
+        CHECK(SDDL_IS(handle_sd_str(c, SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION), "O:BA"));
+        { PSECURITY_DESCRIPTOR x = NULL; PACL d = NULL;
+          CHECK(GetNamedSecurityInfoA("CURRENT_USER\\Software\\TitaniaSdTest\\child", SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &d, NULL, &x) == 0);
+          CHECK(SDDL_IS(sd_str(x, DACL_SECURITY_INFORMATION), "D:AI(A;CIID;KA;;;WD)")); LocalFree(x);
+          CHECK(GetNamedSecurityInfoA("CURRENT_USER\\Software\\TitaniaSdTest\\nope", SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &d, NULL, &x) == ERROR_FILE_NOT_FOUND); }
+        /* an existing key ignores the descriptor */
+        HKEY k2; CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSdTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k2, &disp) == 0 && disp == REG_OPENED_EXISTING_KEY);
+        len = sizeof buf; CHECK(RegGetKeySecurity(k2, DACL_SECURITY_INFORMATION, buf, &len) == 0 && SDDL_IS(sd_str(buf, DACL_SECURITY_INFORMATION), "D:(A;CI;KA;;;WD)(A;;KR;;;BU)"));
+        RegCloseKey(k2);
+        LocalFree(sd); sd = sddl_sd("D:(A;;KR;;;AU)");
+        CHECK(RegSetKeySecurity(c, DACL_SECURITY_INFORMATION, sd) == 0);
+        CHECK(SDDL_IS(handle_sd_str(c, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION), "D:(A;;KR;;;AU)"));
+        /* a key handle only (Windows: ERROR_INVALID_HANDLE for other objects) */
+        HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL); PSECURITY_DESCRIPTOR x = NULL;
+        CHECK(GetSecurityInfo(e, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &x) == ERROR_INVALID_HANDLE);
+        CloseHandle(e);
+        /* SetSecurityInfo on a key: explicit plus inherited */
+        { BOOL p, d; PACL acl = NULL; LocalFree(sd); sd = sddl_sd("D:(A;;GR;;;IU)"); CHECK(GetSecurityDescriptorDacl(sd, &p, &acl, &d));
+          CHECK(SetSecurityInfo(c, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL) == 0);
+          CHECK(SDDL_IS(handle_sd_str(c, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION), "D:AI(A;;KR;;;IU)(A;CIID;KA;;;WD)")); }
+        RegCloseKey(c); RegCloseKey(k);
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdTest");
+        LocalFree(sd);
+    }
+    /* CreatePrivateObjectSecurity & co */
+    {
+        GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+        PSECURITY_DESCRIPTOR parent = sddl_sd("O:BAG:SYD:(A;OICI;GA;;;WD)(A;CI;GR;;;BU)"), creator = sddl_sd("D:(A;;GW;;;AU)"), out = NULL;
+        HANDLE tok; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
+        CHECK(CreatePrivateObjectSecurity(parent, NULL, &out, FALSE, tok, &map));
+        CHECK(SDDL_IS(sd_str(out, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), ME("O:UD:(A;ID;FA;;;WD)")));
+        CHECK(DestroyPrivateObjectSecurity(&out));
+        CHECK(CreatePrivateObjectSecurity(parent, NULL, &out, TRUE, tok, &map));
+        CHECK(SDDL_IS(sd_str(out, DACL_SECURITY_INFORMATION), "D:(A;ID;FA;;;WD)(A;OICIIOID;GA;;;WD)(A;ID;FR;;;BU)(A;CIIOID;GR;;;BU)"));
+        DestroyPrivateObjectSecurity(&out);
+        CHECK(CreatePrivateObjectSecurity(parent, creator, &out, FALSE, tok, &map));
+        CHECK(SDDL_IS(sd_str(out, DACL_SECURITY_INFORMATION), "D:(A;;FW;;;AU)"));
+        DestroyPrivateObjectSecurity(&out);
+        CHECK(CreatePrivateObjectSecurityEx(parent, creator, &out, NULL, FALSE, SEF_DACL_AUTO_INHERIT, tok, &map));
+        CHECK(SDDL_IS(sd_str(out, DACL_SECURITY_INFORMATION), "D:AI(A;;FW;;;AU)(A;ID;FA;;;WD)"));
+        BYTE buf[512]; DWORD need = 0;
+        CHECK(GetPrivateObjectSecurity(out, GROUP_SECURITY_INFORMATION, buf, sizeof buf, &need) && SDDL_IS(sd_str(buf, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), sd_str(out, GROUP_SECURITY_INFORMATION)));
+        SetLastError(0xdeadbeef); CHECK(!GetPrivateObjectSecurity(out, DACL_SECURITY_INFORMATION, buf, 5, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 5);
+        PSECURITY_DESCRIPTOR mod = sddl_sd("D:(A;;GA;;;LS)");
+        CHECK(SetPrivateObjectSecurity(DACL_SECURITY_INFORMATION, mod, &out, &map, tok));
+        CHECK(SDDL_IS(sd_str(out, DACL_SECURITY_INFORMATION), "D:(A;;FA;;;LS)"));
+        DestroyPrivateObjectSecurity(&out);
+        PSECURITY_DESCRIPTOR sys = sddl_sd("O:SYD:");
+        SetLastError(0xdeadbeef); CHECK(!CreatePrivateObjectSecurity(NULL, sys, &out, FALSE, tok, &map) && GetLastError() == ERROR_INVALID_OWNER);
+        CHECK(CreatePrivateObjectSecurityEx(NULL, sys, &out, NULL, FALSE, SEF_AVOID_OWNER_CHECK, tok, &map) && SDDL_IS(sd_str(out, OWNER_SECURITY_INFORMATION), "O:SY"));
+        DestroyPrivateObjectSecurity(&out);
+        LocalFree(sys); LocalFree(mod); LocalFree(parent); LocalFree(creator); CloseHandle(tok);
+    }
+    /* SetSecurityDescriptorControl changes only the inheritance bits (bug: SE_DACL_PRESENT etc. could be set) */
+    {
+        SECURITY_DESCRIPTOR a; SECURITY_DESCRIPTOR_CONTROL c; DWORD rev;
+        InitializeSecurityDescriptor(&a, SECURITY_DESCRIPTOR_REVISION);
+        SetLastError(0xdeadbeef); CHECK(!SetSecurityDescriptorControl(&a, SE_DACL_PRESENT, SE_DACL_PRESENT) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!SetSecurityDescriptorControl(&a, SE_DACL_PROTECTED, SE_DACL_PROTECTED | SE_OWNER_DEFAULTED) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetSecurityDescriptorControl(&a, &c, &rev) && c == 0);
+        SetLastError(0xdeadbeef); CHECK(SetSecurityDescriptorControl(&a, SE_DACL_PROTECTED | SE_SACL_AUTO_INHERITED, SE_DACL_PROTECTED) && GetLastError() == 0xdeadbeef);
+        CHECK(GetSecurityDescriptorControl(&a, &c, &rev) && c == SE_DACL_PROTECTED);
+    }
+    /* GetSecurityInfo/SetSecurityInfo: a NULL handle first, then the object type */
+    {
+        PSECURITY_DESCRIPTOR x = NULL; HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(GetSecurityInfo(NULL, SE_DS_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &x) == ERROR_INVALID_HANDLE);
+        CHECK(GetSecurityInfo(e, SE_DS_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &x) == ERROR_INVALID_PARAMETER);
+        CHECK(GetSecurityInfo(e, SE_REGISTRY_WOW64_32KEY, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &x) == ERROR_INVALID_PARAMETER);
+        CHECK(SetSecurityInfo(e, (SE_OBJECT_TYPE)0, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(GetSecurityInfo(e, SE_WMIGUID_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &x) == 0); LocalFree(x);
+        /* NtQuerySecurityObject: the same descriptor, NTSTATUS sizes */
+        NTSTATUS (WINAPI *nq)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySecurityObject");
+        BYTE b[512]; ULONG need = 0;
+        CHECK(nq && nq(e, DACL_SECURITY_INFORMATION, b, 4, &need) == (NTSTATUS)0xC0000023 && need > 20);
+        CHECK(nq(e, DACL_SECURITY_INFORMATION, b, sizeof b, &need) == 0 && !strncmp(sd_str(b, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0003;;;", 17));
+        CloseHandle(e);
+    }
+#undef ME
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
@@ -1823,6 +2088,7 @@ int main(int argc, char **argv)
     test_review_fixes();
     test_tokens_r2();
     test_accesscheck_r2();
+    test_creation_sd_r2();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");

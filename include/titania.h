@@ -536,6 +536,7 @@ typedef struct tt_object {
     ULONG_PTR port_key;
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2) */
     struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
+    void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */
 } tt_object;
 
 /* ---- kernel objects shared between processes (shobj.cpp) ----
@@ -610,7 +611,13 @@ DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rig
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 
 HANDLE tt_handle_alloc(tt_object *o);
-HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);   /* with its granted rights (tt_handle_access) */
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);
+/* security.cpp: SECURITY_ATTRIBUTES descriptors of creation calls (tt_sa_check before anything is made) */
+DWORD tt_sa_check(const void *sa);
+void tt_object_created(tt_object *o, const void *sa);
+void tt_file_created(HANDLE h, const void *sa);
+void tt_dir_created(const char *unix_path, const void *sa);
+void tt_key_created(HANDLE k, const void *sa);   /* with its granted rights (tt_handle_access) */
 tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
 void tt_object_release(tt_object *o);
 tt_object *tt_object_new(int type);
