@@ -2900,7 +2900,9 @@ static raw_route raw_mouse_rt, raw_kbd_rt;
  * device, the last one registered, and always RIM_INPUT) */
 static void post_raw(RAWINPUT *ri)
 {
+    pthread_mutex_lock(&raw_lock);                           /* a consistent copy (RegisterRawInputDevices writes it) */
     raw_route rt = ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt;
+    pthread_mutex_unlock(&raw_lock);
     if (!rt.on) return;
     bool fg = tt_window_get(active_hwnd) != NULL;
     if (!fg && !(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
