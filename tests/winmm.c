@@ -829,6 +829,62 @@ static int kuser_child(void)
     return fails != 0;
 }
 
+/* waveOutMessage/waveInMessage: the driver messages programs send to device IDs, WAVE_MAPPER and
+ * handles (bug: MMSYSERR_INVALHANDLE for IDs and WAVE_MAPPER; Wine's wave.c/capture.c), and
+ * waveOutGetID on a WAVE_MAPPER handle (bug: the default device's ID instead of WAVE_MAPPER) */
+#define DRV_QUERYMAPPABLE_ 0x805
+#define DRV_QUERYDEVICEINTERFACE_ 0x80C
+#define DRV_QUERYDEVICEINTERFACESIZE_ 0x80D
+#define DRV_QUERYFUNCTIONINSTANCEID_ 0x811
+#define DRV_QUERYFUNCTIONINSTANCEIDSIZE_ 0x812
+#define DRVM_MAPPER_PREFERRED_GET_ 0x2015
+static void test_wave_messages(void)
+{
+    DWORD pref = 0x55, st = 0x55; ULONG size = 0; WCHAR buf[512], *mmid = NULL;
+    UINT nout = waveOutGetNumDevs(), nin = waveInGetNumDevs(), id = 77;
+    CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) ==
+          (nout ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER) && (nout ? pref < nout : pref == (DWORD)-1) && st == 0);
+    CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, 0, (DWORD_PTR)&st) == MMSYSERR_INVALPARAM);
+    CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, 0) == MMSYSERR_INVALPARAM);
+    pref = 0x55;
+    CHECK(waveInMessage((HWAVEIN)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) ==
+          (nin ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER) && (nin ? pref < nin : pref == (DWORD)-1));
+    CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)0x1234, DRV_QUERYMAPPABLE_, 0, 0) == MMSYSERR_INVALHANDLE);   /* neither a device nor a handle */
+    CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, 0x4000, 0, 0) == MMSYSERR_NOTSUPPORTED);
+    if (!nout) return;
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYMAPPABLE_, 0, 0) == MMSYSERR_NOERROR);
+    CHECK(waveOutMessage((HWAVEOUT)0, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) == MMSYSERR_NOTSUPPORTED);   /* only the mapper */
+    /* the function instance ID is the endpoint ID of the MMDevice with the same index */
+    IMMDeviceEnumerator *en = NULL; IMMDeviceCollection *col = NULL; IMMDevice *d = NULL;
+    CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en);
+    if (en && IMMDeviceEnumerator_EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &col) == S_OK && IMMDeviceCollection_Item(col, 0, &d) == S_OK)
+        IMMDevice_GetId(d, &mmid);
+    CHECK(mmid != NULL);
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYFUNCTIONINSTANCEIDSIZE_, (DWORD_PTR)&size, 0) == MMSYSERR_NOERROR && mmid && size == (lstrlenW(mmid) + 1) * sizeof(WCHAR));
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYFUNCTIONINSTANCEIDSIZE_, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYFUNCTIONINSTANCEID_, (DWORD_PTR)buf, size - 1) == MMSYSERR_INVALPARAM);   /* too small */
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYFUNCTIONINSTANCEID_, (DWORD_PTR)buf, sizeof buf) == MMSYSERR_NOERROR && mmid && !lstrcmpW(buf, mmid));
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYDEVICEINTERFACESIZE_, (DWORD_PTR)&size, 0) == MMSYSERR_NOERROR && size > 8 && size <= sizeof buf);
+    CHECK(waveOutMessage((HWAVEOUT)0, DRV_QUERYDEVICEINTERFACE_, (DWORD_PTR)buf, sizeof buf) == MMSYSERR_NOERROR && !wcsncmp(buf, L"\\\\?\\", 4) && mmid && wcsstr(buf, mmid));
+    /* on a handle; a handle opened on WAVE_MAPPER answers for the mapper and its ID is WAVE_MAPPER */
+    WAVEFORMATEX f = { WAVE_FORMAT_PCM, 1, 11025, 22050, 2, 16, 0 };
+    HWAVEOUT h;
+    if (waveOutOpen(&h, WAVE_MAPPER, &f, 0, 0, 0) == MMSYSERR_NOERROR) {
+        CHECK(waveOutGetID(h, &id) == MMSYSERR_NOERROR && id == WAVE_MAPPER);
+        CHECK(waveOutMessage(h, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) == MMSYSERR_NOERROR && pref < nout);
+        waveOutClose(h);
+    } else CHECK(0);
+    if (waveOutOpen(&h, 0, &f, 0, 0, 0) == MMSYSERR_NOERROR) {
+        CHECK(waveOutGetID(h, &id) == MMSYSERR_NOERROR && id == 0);
+        CHECK(waveOutMessage(h, DRV_QUERYFUNCTIONINSTANCEID_, (DWORD_PTR)buf, sizeof buf) == MMSYSERR_NOERROR && mmid && !lstrcmpW(buf, mmid));
+        waveOutClose(h);
+    } else CHECK(0);
+    CoTaskMemFree(mmid);
+    if (d) IMMDevice_Release(d);
+    if (col) IMMDeviceCollection_Release(col);
+    if (en) IMMDeviceEnumerator_Release(en);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "exitdetach")) return exit_child();
@@ -935,7 +991,7 @@ int main(int argc, char **argv)
     CHECK(waveOutSetVolume(h, 0x40008000) == MMSYSERR_NOERROR && waveOutGetVolume(h, &vol) == MMSYSERR_NOERROR && vol == 0x40008000);
     CHECK(waveOutSetVolume(0, 0x11112222) == MMSYSERR_NOERROR && waveOutGetVolume(0, &vol) == MMSYSERR_NOERROR && vol == 0x11112222);
     CHECK(waveOutGetID((HWAVEOUT)(ULONG_PTR)0xdead0, (UINT *)&id) == MMSYSERR_INVALHANDLE);
-    CHECK(waveOutGetID(h, (UINT *)&id) == MMSYSERR_NOERROR && id < nout);                  /* the mapper's handle: the default device */
+    CHECK(waveOutGetID(h, (UINT *)&id) == MMSYSERR_NOERROR && id == WAVE_MAPPER);          /* the mapper's handle: WAVE_MAPPER (Windows, Wine's wave.c) */
     CHECK(waveOutGetPitch((HWAVEOUT)(ULONG_PTR)0xdead0, &pitch) == MMSYSERR_INVALHANDLE && waveOutGetPitch(h, &pitch) == MMSYSERR_NOTSUPPORTED);
     CHECK(waveOutSetPlaybackRate(h, 0x10000) == MMSYSERR_NOTSUPPORTED);
     char text[256]; WCHAR wtext[256];
@@ -1056,6 +1112,7 @@ int main(int argc, char **argv)
     test_extensible();
     test_mixer();
     test_codecs();
+    test_wave_messages();
     /* timeGetDevCaps: NULL or a short size is TIMERR_NOCANDO (bug: NULL crashed) */
     TIMECAPS tc = { 0 };
     CHECK(timeGetDevCaps(&tc, sizeof tc) == MMSYSERR_NOERROR && tc.wPeriodMin == 1 && tc.wPeriodMax >= 1000);

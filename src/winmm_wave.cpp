@@ -27,6 +27,7 @@
 #include "mmcss.h"
 #include "acm.h"
 #include <deque>
+#include <string>
 #include <mutex>
 #include <condition_variable>
 #include <vector>
@@ -662,19 +663,70 @@ static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
     if (w->simple) w->simple->SetMasterVolume((float)(left > right ? left : right) / 65535.0f, nullptr);
     return MMSYSERR_NOERROR;
 }
+/* a handle opened on WAVE_MAPPER reports WAVE_MAPPER (Windows; Wine's wave.c; bug: the default
+ * device's ID) */
 static WINAPI MMRESULT tt_waveOutGetID(HANDLE h, UINT *id)
 {
     wave_out *w = from_handle(h);
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!id) return MMSYSERR_INVALPARAM;
-    *id = w->dev == WAVE_MAPPER ? default_id(eRender_) : w->dev;
+    *id = w->dev;
     return MMSYSERR_NOERROR;
+}
+/* waveOutMessage/waveInMessage on a device ID, WAVE_MAPPER or a handle: the driver messages programs
+ * send (bug: MMSYSERR_INVALHANDLE for device IDs and WAVE_MAPPER, MMSYSERR_NOTSUPPORTED otherwise):
+ *   DRVM_MAPPER_PREFERRED_GET (WAVE_MAPPER): the preferred device ID (-1 without devices) and flags;
+ *   DRV_QUERYFUNCTIONINSTANCEID(SIZE): the MMDevice endpoint ID (how programs and DirectSound match
+ *   a winmm device to an IMMDevice); DRV_QUERYDEVICEINTERFACE(SIZE): its device interface path;
+ *   DRV_QUERYMAPPABLE: yes. */
+MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
+{
+    constexpr UINT DRV_QUERYMAPPABLE = 0x805, DRV_QUERYDEVICEINTERFACE = 0x80C, DRV_QUERYDEVICEINTERFACESIZE = 0x80D,
+        DRV_QUERYFUNCTIONINSTANCEID = 0x811, DRV_QUERYFUNCTIONINSTANCEIDSIZE = 0x812, DRVM_MAPPER_PREFERRED_GET = 0x2015;
+    switch (m) {
+    case DRVM_MAPPER_PREFERRED_GET: {
+        if (dev != WAVE_MAPPER) return MMSYSERR_NOTSUPPORTED;
+        if (!a || !b) return MMSYSERR_INVALPARAM;
+        UINT n = num_devs(flow);
+        *(DWORD *)a = n ? default_id(flow) : 0xFFFFFFFF;
+        *(DWORD *)b = 0;
+        return n ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER;
+    }
+    case DRV_QUERYMAPPABLE: return MMSYSERR_NOERROR;
+    case DRV_QUERYDEVICEINTERFACE: case DRV_QUERYDEVICEINTERFACESIZE:
+    case DRV_QUERYFUNCTIONINSTANCEID: case DRV_QUERYFUNCTIONINSTANCEIDSIZE: {
+        if (!a) return MMSYSERR_INVALPARAM;
+        IMMDevice_ *d = get_dev(flow, dev);
+        WCHAR *id = nullptr;
+        if (!d || d->GetId(&id) != S_OK || !id) { if (d) d->Release(); return MMSYSERR_NODRIVER; }
+        d->Release();
+        std::u16string s;
+        bool iface = m == DRV_QUERYDEVICEINTERFACE || m == DRV_QUERYDEVICEINTERFACESIZE;
+        if (iface) s = u"\\\\?\\SWD#MMDEVAPI#";
+        s += (const char16_t *)id;
+        free(id);
+        if (iface) s += flow == eRender_ ? u"#{e6327cad-dcec-4949-ae8a-991e976a79d2}" : u"#{2eef81be-33fa-4800-9670-1cd474972c3f}";
+        ULONG need = (ULONG)((s.size() + 1) * sizeof(WCHAR));
+        if (m == DRV_QUERYDEVICEINTERFACESIZE || m == DRV_QUERYFUNCTIONINSTANCEIDSIZE) { *(ULONG *)a = need; return MMSYSERR_NOERROR; }
+        if (b < need) return MMSYSERR_INVALPARAM;
+        memcpy((void *)a, s.c_str(), need);
+        return MMSYSERR_NOERROR;
+    }
+    }
+    return MMSYSERR_NOTSUPPORTED;
 }
 static WINAPI MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutSetPitch(HANDLE h, DWORD p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutSetPlaybackRate(HANDLE h, DWORD p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)m; (void)a; (void)b; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
+{
+    UINT dev;
+    if (wave_out *w = from_handle(h)) dev = w->dev;
+    else if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eRender_)) dev = (UINT)(ULONG_PTR)h;
+    else return MMSYSERR_INVALHANDLE;
+    return dev_message(eRender_, dev, m, a, b);
+}
 static WINAPI MMRESULT tt_waveOutGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_waveOutGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
@@ -992,10 +1044,17 @@ static WINAPI MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
     wave_in *w = in_from_handle(h);
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!id) return MMSYSERR_INVALPARAM;
-    *id = w->dev == WAVE_MAPPER ? default_id(eCapture_) : w->dev;
+    *id = w->dev;   /* WAVE_MAPPER for a handle opened on it, as waveOutGetID */
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)m; (void)a; (void)b; return in_from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
+{
+    UINT dev;
+    if (wave_in *w = in_from_handle(h)) dev = w->dev;
+    else if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eCapture_)) dev = (UINT)(ULONG_PTR)h;
+    else return MMSYSERR_INVALHANDLE;
+    return dev_message(eCapture_, dev, m, a, b);
+}
 static WINAPI MMRESULT tt_waveInGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_waveInGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
