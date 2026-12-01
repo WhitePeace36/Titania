@@ -2051,19 +2051,29 @@ static BOOL WINAPI ctrl_a(DWORD ev) { ctrl_order[InterlockedIncrement(&ctrl_orde
 static BOOL WINAPI ctrl_b(DWORD ev) { ctrl_order[InterlockedIncrement(&ctrl_order_n) - 1] = 'b'; (void)ev; return FALSE; }
 static BOOL WINAPI ctrl_exit42(DWORD ev) { ExitProcess(ev == CTRL_BREAK_EVENT ? 43 : 42); return TRUE; }
 static BOOL WINAPI ctrl_never(DWORD ev) { (void)ev; return TRUE; }
-static DWORD run_self(const char *arg, DWORD *pid_out, HANDLE *ph)
+static DWORD run_self_flags(const char *arg, DWORD flags, DWORD *pid_out, HANDLE *ph)
 {
     char exe[MAX_PATH], cmd[MAX_PATH + 64];
     GetModuleFileNameA(NULL, exe, sizeof exe);
     snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, arg);
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0xFFFFFFFF;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi)) return 0xFFFFFFFF;
     CloseHandle(pi.hThread);
     if (pid_out) { *pid_out = pi.dwProcessId; *ph = pi.hProcess; return 0; }
     DWORD code = 0xFFFFFFFF;
     if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     return code;
+}
+static DWORD run_self(const char *arg, DWORD *pid_out, HANDLE *ph) { return run_self_flags(arg, 0, pid_out, ph); }
+static BOOL WINAPI ctrl_false(DWORD ev) { (void)ev; return FALSE; }
+static BOOL WINAPI ctrl_slow(DWORD ev)
+{
+    (void)ev;
+    HANDLE f = CreateFileA("ctrl-slow-busy", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    Sleep(10000);
+    return TRUE;
 }
 static int ctrl_child(const char *mode)
 {
@@ -2073,13 +2083,45 @@ static int ctrl_child(const char *mode)
         return 7;
     }
     if (!strcmp(mode, "fatal")) { FatalAppExitA(0, "fatal test message"); return 10; }
-    if (!strcmp(mode, "handler")) {           /* waits for a signal from the parent */
+    if (!strcmp(mode, "handler-false")) {     /* a handler that declines: the default handler ends the process */
+        SetConsoleCtrlHandler(ctrl_false, TRUE);
+        GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+        Sleep(10000);
+        return 7;
+    }
+    if (!strncmp(mode, "handler", 7)) {       /* waits for a signal from the parent; "handlerN": ready event N */
         SetConsoleCtrlHandler(ctrl_exit42, TRUE);
-        printf("ready\n"); fflush(stdout);
-        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, "titania_ctrl_ready");
+        char name[64]; snprintf(name, sizeof name, "titania_ctrl_ready%s", mode + 7);
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
         if (ev) { SetEvent(ev); CloseHandle(ev); }
         Sleep(10000);
         return 8;
+    }
+    if (!strcmp(mode, "spawner")) {           /* starts a grandchild in a new group, ends with its pid */
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, "titania_ctrl_ready2"), ph = NULL;
+        DWORD pid = 0;
+        if (run_self_flags("ctrl handler2", CREATE_NEW_PROCESS_GROUP, &pid, &ph) || WaitForSingleObject(ev, 10000)) return 0;
+        CloseHandle(ph);
+        return pid;
+    }
+    if (!strcmp(mode, "slow")) {              /* run_tests.sh: a second host SIGINT while the handler hangs */
+        SetConsoleCtrlHandler(ctrl_slow, TRUE);
+        HANDLE f = CreateFileA("ctrl-slow-ready", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        Sleep(15000);
+        return 8;
+    }
+    if (!strcmp(mode, "new-group")) {         /* CREATE_NEW_PROCESS_GROUP: Ctrl+C starts disabled, Break works */
+        SetConsoleCtrlHandler(ctrl_a, TRUE);
+        ctrl_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+        GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+        if (WaitForSingleObject(ctrl_done, 500) != WAIT_TIMEOUT) return 1;
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0);
+        if (WaitForSingleObject(ctrl_done, 5000) != WAIT_OBJECT_0) return 2;
+        SetConsoleCtrlHandler(NULL, FALSE);   /* enabled again */
+        GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+        if (WaitForSingleObject(ctrl_done, 5000) != WAIT_OBJECT_0) return 3;
+        return 5;
     }
     return 9;
 }
@@ -2123,16 +2165,53 @@ static void test_console_ctrl(void)
     CHECK(run_self("ctrl default", NULL, NULL) == STATUS_CONTROL_C_EXIT);
     /* FatalAppExit ends the process with STATUS_FATAL_APP_EXIT (it was unresolved) */
     CHECK(run_self("ctrl fatal", NULL, NULL) == 0x40000015);
-    /* another process' group: its handler runs there (a signal) */
-    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "titania_ctrl_ready"), ph = NULL;
+    /* the default handler after a handler that returned FALSE: STATUS_CONTROL_C_EXIT (run_tests.sh checks the
+     * host sees a SIGINT death) */
+    CHECK(run_self("ctrl handler-false", NULL, NULL) == STATUS_CONTROL_C_EXIT);
+    /* CREATE_NEW_PROCESS_GROUP: Ctrl+C disabled in the child until SetConsoleCtrlHandler(NULL, FALSE) */
+    CHECK(run_self_flags("ctrl new-group", CREATE_NEW_PROCESS_GROUP, NULL, NULL) == 5);
+    /* another process group (a child started with CREATE_NEW_PROCESS_GROUP): its handler runs there */
+    HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "titania_ctrl_ready1"), ph = NULL;
     DWORD pid = 0, code = 0;
-    CHECK(run_self("ctrl handler", &pid, &ph) == 0);
+    CHECK(run_self_flags("ctrl handler1", CREATE_NEW_PROCESS_GROUP, &pid, &ph) == 0);
     if (ph) {
         CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
         CHECK(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid));
         CHECK(WaitForSingleObject(ph, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(ph, &code) && code == 43);
         CloseHandle(ph);
     }
+    /* bug: any id went to kill(), so a wrong one signalled an arbitrary host process. A child in our own group
+     * is not a group id of its own: refused, and it lives on; group 0 reaches it (and us). */
+    ph = NULL;
+    CHECK(run_self("ctrl handler1", &pid, &ph) == 0);
+    if (ph) {
+        CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+        SetLastError(0xdeadbeef);
+        CHECK(!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(WaitForSingleObject(ph, 500) == WAIT_TIMEOUT);
+        CHECK(SetConsoleCtrlHandler(ctrl_a, TRUE));
+        CHECK(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0));
+        CHECK(WaitForSingleObject(ctrl_done, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(ph, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(ph, &code) && code == 43);
+        CHECK(SetConsoleCtrlHandler(ctrl_a, FALSE));
+        CloseHandle(ph);
+    }
+    /* a process that is not our child (a grandchild that leads its own group) is refused and not signalled */
+    DWORD gpid = run_self("ctrl spawner", NULL, NULL);
+    CHECK(gpid && gpid != 0xFFFFFFFF);
+    HANDLE gh = gpid && gpid != 0xFFFFFFFF ? OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, gpid) : NULL;
+    CHECK(gh != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, gpid) && GetLastError() == ERROR_INVALID_PARAMETER);
+    if (gh) {
+        CHECK(WaitForSingleObject(gh, 500) == WAIT_TIMEOUT);
+        TerminateProcess(gh, 1);
+        WaitForSingleObject(gh, 5000);
+        CloseHandle(gh);
+    }
+    /* an id no process has */
+    SetLastError(0xdeadbeef);
+    CHECK(!GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0x7FFFFFF0) && GetLastError() == ERROR_INVALID_PARAMETER);
     CloseHandle(ready);
     CloseHandle(ctrl_done);
 }

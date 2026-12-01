@@ -425,30 +425,53 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
 /* SetConsoleCtrlHandler keeps a list of handlers called last-added first, ending with the default one
  * (ExitProcess(STATUS_CONTROL_C_EXIT)). Ctrl+C in the terminal (SIGINT) is CTRL_C_EVENT, Ctrl+\ (SIGQUIT)
  * CTRL_BREAK_EVENT. As on Windows each event runs the handlers on a new thread. The signal handler only
- * writes the event to a pipe; a service thread (started with the first SetConsoleCtrlHandler call) starts
- * the handler threads. Before that, a signal has its Linux default effect, which ends the process as the
- * default handler would (the parent sees STATUS_CONTROL_C_EXIT). */
+ * writes the event to a pipe (non-blocking: a full pipe drops the event); a service thread (started with
+ * the first SetConsoleCtrlHandler call; a CreateThread thread, so the program sees it like any other)
+ * starts the handler threads. Before that, a signal has its Linux default effect, which ends the process
+ * as the default handler would (the parent sees STATUS_CONTROL_C_EXIT).
+ * The default handler runs the normal exit (DLL_PROCESS_DETACH etc.) and then ends the process by SIGINT
+ * (default action): a Titania parent sees STATUS_CONTROL_C_EXIT, a host shell a SIGINT death, as before any
+ * handler was registered (bug: a plain exit with status 0x3A, so bash loops ran on). A second Ctrl+C/Ctrl+\
+ * from the terminal or kill(1) while an earlier one is still being handled ends the process at once
+ * (a hung handler or loader lock cannot make it unkillable); events from GenerateConsoleCtrlEvent never
+ * escalate. */
 namespace {
 pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<BOOL (WINAPI *)(DWORD)> ctrl_handlers;
-bool ctrl_ignore_c;            /* SetConsoleCtrlHandler(NULL, TRUE) */
+int ctrl_ignore_c;             /* SetConsoleCtrlHandler(NULL, TRUE); read by the signal handler */
 int ctrl_pipe[2] = { -1, -1 };
 int ctrl_ready;                /* the service thread runs: signals go to the pipe */
+int ctrl_pending;              /* host signals written to the pipe whose handlers have not finished */
+enum { CTRL_EV_COUNTED = 0x80 };
 
-void ctrl_signal(int sig)
+void ctrl_default_end(void)    /* async-signal-safe */
+{
+    signal(SIGINT, SIG_DFL);   /* SIGINT for both events: the parent's STATUS_CONTROL_C_EXIT, no core dump */
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGINT);
+    pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
+    raise(SIGINT);
+}
+void ctrl_signal(int sig, siginfo_t *si, void *)
 {
     int e = errno;
     char ev = sig == SIGQUIT ? 1 : 0;
-    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && write(ctrl_pipe[1], &ev, 1) == 1) { errno = e; return; }
-    signal(SIGINT, SIG_DFL);   /* no service thread: the default end (SIGINT for both, the parent's STATUS_CONTROL_C_EXIT) */
-    raise(SIGINT);
+    bool generated = si && si->si_code == SI_QUEUE && si->si_value.sival_int == TT_CTRL_SIGVAL;
+    if (!ev && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE)) { errno = e; return; }   /* Ctrl+C disabled */
+    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE)) {
+        if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0) ctrl_default_end();   /* escalation */
+        if (!generated) ev |= CTRL_EV_COUNTED;
+        if (write(ctrl_pipe[1], &ev, 1) != 1 && !generated) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);   /* full: dropped */
+        errno = e;
+        return;
+    }
+    ctrl_default_end();        /* no service thread: the default end */
     errno = e;
 }
 __attribute__((constructor)) void ctrl_signals_init(void)
 {
     struct sigaction sa = {};
-    sa.sa_handler = ctrl_signal;
-    sa.sa_flags = SA_RESTART;
+    sa.sa_sigaction = ctrl_signal;
+    sa.sa_flags = SA_RESTART | SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     struct sigaction old;
     /* a signal the parent ignored (nohup, background jobs) stays ignored */
@@ -458,13 +481,18 @@ __attribute__((constructor)) void ctrl_signals_init(void)
 /* one event: the handlers in turn until one returns TRUE, else the default handler */
 WINAPI DWORD ctrl_event_thread(void *arg)
 {
-    DWORD ev = (DWORD)(ULONG_PTR)arg;
+    DWORD raw = (DWORD)(ULONG_PTR)arg, ev = raw & 1;
     pthread_mutex_lock(&ctrl_lock);
-    bool ignore = ev == 0 && ctrl_ignore_c;
+    bool ignore = ev == 0 && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE);
     std::vector<BOOL (WINAPI *)(DWORD)> hs(ctrl_handlers);
     pthread_mutex_unlock(&ctrl_lock);
-    if (ignore) return 0;
-    for (size_t i = hs.size(); i--; ) if (hs[i](ev)) return 0;
+    bool handled = ignore;
+    for (size_t i = hs.size(); !handled && i--; ) handled = hs[i](ev) != FALSE;
+    if (handled) {
+        if (raw & CTRL_EV_COUNTED) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);
+        return 0;
+    }
+    __atomic_store_n(&tt_exit_signal, SIGINT, __ATOMIC_RELEASE);   /* after the cleanup: a SIGINT death */
     api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0xC000013A);   /* STATUS_CONTROL_C_EXIT */
     return 0;
 }
@@ -473,11 +501,12 @@ void ctrl_raise(DWORD ev)
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_event_thread, (void *)(ULONG_PTR)ev, 0, nullptr);
     if (h) tt_handle_close(h);
+    else if (ev & CTRL_EV_COUNTED) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);
 }
 WINAPI DWORD ctrl_service_thread(void *)
 {
     for (;;) {
-        char ev;
+        unsigned char ev;
         ssize_t n = read(ctrl_pipe[0], &ev, 1);
         if (n == 1) ctrl_raise((DWORD)ev);
         else if (n < 0 && errno != EINTR) return 0;
@@ -488,6 +517,7 @@ bool ctrl_start_locked(void)
 {
     if (ctrl_pipe[0] >= 0) return true;
     if (pipe2(ctrl_pipe, O_CLOEXEC)) { ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
+    fcntl(ctrl_pipe[1], F_SETFL, O_NONBLOCK);   /* the signal handler must never block */
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_service_thread, nullptr, 0, nullptr);
     if (!h) { close(ctrl_pipe[0]); close(ctrl_pipe[1]); ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
@@ -497,10 +527,13 @@ bool ctrl_start_locked(void)
 }
 } // namespace
 
+bool tt_ctrl_c_ignored(void) { return __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE) != 0; }
+void tt_ctrl_c_set_ignored(bool on) { __atomic_store_n(&ctrl_ignore_c, on ? 1 : 0, __ATOMIC_RELEASE); }
+
 static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
 {
     tt::ScopedLock l(ctrl_lock);
-    if (!h) { ctrl_ignore_c = add != FALSE; ctrl_start_locked(); return TRUE; }
+    if (!h) { tt_ctrl_c_set_ignored(add != FALSE); return TRUE; }
     if (add) {
         if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctrl_handlers.push_back(h);
@@ -511,21 +544,23 @@ static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
-/* GenerateConsoleCtrlEvent: group 0 (every process on the console) and this process' own id raise the
- * event here; the id of another process (a child started with CREATE_NEW_PROCESS_GROUP) gets the
- * matching signal. CTRL_C_EVENT and CTRL_BREAK_EVENT only. */
+/* GenerateConsoleCtrlEvent reaches the processes of a console process group on this console: group 0 is
+ * every one of them (this process and its children on the console), this process' group raises the event
+ * here and in the children that joined it, the id of a child started with CREATE_NEW_PROCESS_GROUP that
+ * child. Any other id is ERROR_INVALID_PARAMETER: a foreign or stale id never reaches a host process (bug:
+ * it was passed to kill(), so a wrong id SIGINT/SIGQUIT-ed any process of the user). CTRL_C_EVENT and
+ * CTRL_BREAK_EVENT only. Not reached yet: grandchildren and the parent (follow-up). */
 static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
 {
     if (ev > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!group || group == (DWORD)getpid()) {
-        {
-            tt::ScopedLock l(ctrl_lock);
-            if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        }
-        ctrl_raise(ev);
-        return TRUE;
+    bool self = !group || group == tt_console_ctrl_group();
+    if (self) {
+        tt::ScopedLock l(ctrl_lock);
+        if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    if ((int)group <= 0 || kill((pid_t)group, ev ? SIGQUIT : SIGINT)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int n = tt_spawn_ctrl_signal(group, ev ? SIGQUIT : SIGINT);
+    if (!self && !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (self) ctrl_raise(ev);
     return TRUE;
 }
 

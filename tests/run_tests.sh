@@ -169,6 +169,18 @@ run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mou
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
+# Ctrl+C: after a declining handler the default handler ends the process by SIGINT for a host parent (bug: exit
+# status 0x3A, so shell loops ran on); a second SIGINT while a handler hangs ends it at once (bug: queued forever).
+# set -m: a background job of a non-interactive shell would start with SIGINT ignored.
+run "kernelext ctrl (Ctrl+C default handler ends by SIGINT, a second SIGINT while a handler hangs escalates)" "CTRL SIGINT OK" bash -c '
+    env TITANIA_STRICT=1 ../titania kernelext.exe ctrl handler-false; r=$?; [ $r = 130 ] || { echo "default handler: status $r, want 130 (SIGINT)"; exit 1; }
+    set -m; rm -f ctrl-slow-ready ctrl-slow-busy
+    env TITANIA_STRICT=1 ../titania kernelext.exe ctrl slow & p=$!
+    i=0; while [ ! -e ctrl-slow-ready ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+    kill -INT $p; i=0; while [ ! -e ctrl-slow-busy ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+    s=$(date +%s); kill -INT $p; wait $p; r=$?; e=$(( $(date +%s) - s ))
+    rm -f ctrl-slow-ready ctrl-slow-busy
+    if [ $r = 130 ] && [ $e -lt 5 ]; then echo CTRL SIGINT OK; else echo "second SIGINT: status $r after ${e}s"; fi'
 run "kernelext tz (GetTimeZoneInformation rules and names for Europe/Berlin)" "KERNELEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania kernelext.exe tz
 run "kernelext tick-coarse (TITANIA_TICK_MS=15.625: KUSER_SHARED_DATA at Windows' 15.6 ms tick, timeBeginPeriod; GetTickCount stays 1 ms)" "KERNELEXT TICK COARSE OK" env TITANIA_TICK_MS=15.625 TITANIA_STRICT=1 ../titania kernelext.exe tick-coarse
 printf 'MemTotal:        1000000 kB\nMemAvailable:     400000 kB\nSwapTotal:        500000 kB\nCommitted_AS:    2000000 kB\n' >"$B/fake-meminfo"

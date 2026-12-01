@@ -154,6 +154,7 @@ void tt_spawn_child_init(void)
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
     if (tt_spawn_info->flags & TT_SPAWN_ELEVATED) tt_elevated = true;
+    if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
 
     TT_TRACE("started by CreateProcess: %u inherited handles\n", tt_spawn_info->inherit_count);
@@ -357,6 +358,35 @@ std::vector<tt_object *> children;   /* for OpenProcess on our own children */
 pthread_mutex_t children_lock = PTHREAD_MUTEX_INITIALIZER;
 } // namespace
 
+/* Console process groups (GenerateConsoleCtrlEvent). A process started from the host is the root of its own
+ * group (id = its pid); CreateProcess children join the parent's group unless CREATE_NEW_PROCESS_GROUP. */
+DWORD tt_console_ctrl_group(void)
+{
+    if (tt_spawn_info && tt_spawn_info->ctrl_group) return tt_spawn_info->ctrl_group;
+    return (DWORD)getpid();
+}
+/* Only our own live children, through their pidfds: a stale or foreign id can never reach a host process
+ * (bug: GenerateConsoleCtrlEvent passed any id to kill()). The signal carries TT_CTRL_SIGVAL so the child
+ * treats it as a generated event (no Ctrl+C escalation). Grandchildren are not reached (follow-up). */
+int tt_spawn_ctrl_signal(DWORD group, int sig)
+{
+    int matched = 0;
+    siginfo_t si; memset(&si, 0, sizeof si);
+    si.si_signo = sig; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid();
+    si.si_value.sival_int = TT_CTRL_SIGVAL;
+    tt::ScopedLock l(children_lock);
+    for (tt_object *c : children) {
+        if (!c->u.process.ctrl_console || (group && c->u.process.ctrl_group != group)) continue;
+        tt_obj_lock(c);
+        bool live = !c->u.process.exited;
+        tt_obj_unlock(c);
+        if (!live || c->u.process.pidfd < 0) continue;
+        matched++;
+        syscall(SYS_pidfd_send_signal, c->u.process.pidfd, sig, &si, 0);
+    }
+    return matched;
+}
+
 static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const WCHAR *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
@@ -423,6 +453,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     memcpy((BYTE *)sh + sh->env_off, envb.data(), envb.size() * 2);
     sh->inherit_off = inh_off; sh->inherit_count = (uint32_t)inh.size();
     sh->flags = (tt_elevated || tt_spawn_elevate) ? TT_SPAWN_ELEVATED : 0;
+    /* console process group: CREATE_NEW_PROCESS_GROUP makes the child the root of a new one (its id is the
+     * child's, Ctrl+C starts disabled there); else it joins ours. The Ctrl+C-ignored state is inherited. */
+    bool new_group = flags & 0x200 /* CREATE_NEW_PROCESS_GROUP */;
+    sh->ctrl_group = new_group ? 0 : tt_console_ctrl_group();
+    if (new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));
@@ -473,6 +508,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = pid; o->u.process.pidfd = pidfd_open(pid); o->u.process.shared = sh;
     o->u.process.status = STILL_ACTIVE_;
+    o->u.process.ctrl_group = new_group ? (uint32_t)pid : tt_console_ctrl_group();
+    o->u.process.ctrl_console = !(flags & (0x8 /* DETACHED_PROCESS */ | 0x10 /* CREATE_NEW_CONSOLE */));
     monitor_add(o);
     __atomic_add_fetch(&o->refs, 2, __ATOMIC_ACQ_REL);   /* the thread handle and the children list */
     {

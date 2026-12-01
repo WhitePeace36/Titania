@@ -1777,6 +1777,18 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
     return TRUE;
 }
 
+int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */
+static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) */
+{
+    int sig = __atomic_load_n(&tt_exit_signal, __ATOMIC_ACQUIRE);
+    struct sigaction old;
+    /* a signal the parent made us ignore (nohup) was never replaced: keep it, the caller's _exit follows */
+    if (!sig || sigaction(sig, NULL, &old) || old.sa_handler == SIG_IGN) return;
+    signal(sig, SIG_DFL);   /* a host parent sees the signal death; a Titania parent the exit code already claimed */
+    sigset_t s; sigemptyset(&s); sigaddset(&s, sig);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+    raise(sig);
+}
 void tt_exit_process(int code)
 {
     { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
@@ -1788,6 +1800,7 @@ void tt_exit_process(int code)
     extern void tt_crt_flush_all(void);
     tt_crt_flush_all();
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
+    exit_by_signal();
     _exit(code);
 }
 /* ExitProcess (RtlExitUserProcess, LdrShutdownProcess): with the loader lock held, the other threads are
@@ -1812,6 +1825,7 @@ static void shutdown_watchdog(int sig)
     struct stat st;
     if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (fd >= 0 && write(fd, msg, sizeof msg - 1) < 0) { /* dropped */ }
+    exit_by_signal();
     syscall(SYS_exit_group, (int)shutdown_code);
 }
 static void shutdown_watchdog_arm(void)

@@ -542,7 +542,8 @@ typedef struct tt_object {
         struct { tt_thread *t; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
-        struct { int pidfd; pid_t pid; DWORD status; bool exited; struct tt_spawn_shared *shared; uint32_t job_id; } process;   /* spawn.cpp */
+        struct { int pidfd; pid_t pid; DWORD status; bool exited; struct tt_spawn_shared *shared; uint32_t job_id;
+                 uint32_t ctrl_group; bool ctrl_console; } process;   /* spawn.cpp; ctrl_*: our child's console process group, attached to our console */
         struct { void *node; } key;           /* registry key (registry.cpp) */
         struct { void *data; void (*destroy)(void *); int kind; } custom;
         struct { void *port; } iocp;          /* iocp.cpp */
@@ -755,8 +756,18 @@ struct tt_spawn_shared {
     uint32_t inherit_off, inherit_count;      /* tt_inherit_entry[]: handles the child gets at the same values */
     uint32_t flags;                           /* TT_SPAWN_ELEVATED */
     uint32_t reserved2_off, reserved2_size;   /* STARTUPINFO.lpReserved2: the C runtime's inherited descriptor table */
+    uint32_t ctrl_group, pad;                 /* console process group (GenerateConsoleCtrlEvent); 0: the child's own id */
 };
 #define TT_SPAWN_ELEVATED 1
+#define TT_SPAWN_CTRL_C_OFF 2                 /* Ctrl+C starts ignored (SetConsoleCtrlHandler(NULL, TRUE), CREATE_NEW_PROCESS_GROUP) */
+DWORD tt_console_ctrl_group(void);            /* this process' console process group id (spawn.cpp) */
+/* GenerateConsoleCtrlEvent's reach into our children: signals (pidfd, never a bare pid) every live child on our
+ * console in `group` (0: all of them); returns how many children are in that group (spawn.cpp) */
+int tt_spawn_ctrl_signal(DWORD group, int sig);
+bool tt_ctrl_c_ignored(void);                 /* SetConsoleCtrlHandler(NULL, TRUE) state (kernel32_more.cpp) */
+void tt_ctrl_c_set_ignored(bool on);
+extern int tt_exit_signal;                    /* tt_exit_process ends with this signal (default action) after the cleanup */
+#define TT_CTRL_SIGVAL 0x54744374             /* si_value of a GenerateConsoleCtrlEvent signal ('TtCt') */
 /* the first end of a child (its own exit, TerminateProcess, a job) publishes the exit code; later ones
  * leave it (exited: 0 running, 2 being written, 1 written). False: another end came first. */
 static inline bool tt_spawn_claim_exit(struct tt_spawn_shared *sh, uint32_t code)
