@@ -555,12 +555,27 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
     }
     return map_aligned(addr, size, prot, 0);   /* no pools, or an address outside them: wherever the kernel has room */
 }
-/* give memory from vm_map_locked back (all of it) */
-static void vm_unmap_locked(void *addr, size_t size)
+/* give memory from vm_map_locked back (all of it). anon: nothing but the anonymous memory of vm_map_locked was
+ * ever mapped there (no view, no image). */
+static int vm_test_remap_fail;   /* TITANIA_VM_TEST=remapfail (tests): the re-reservation below fails as it does at vm.max_map_count */
+static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
 {
     uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
     if (vm_npool && vm_pool_of(a, e) >= 0) {
-        mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        /* A free range of a pool must be a fresh reservation: vm_map_locked only changes its protection. Bug: a
+         * failed re-reservation (ENOMEM: the kernel's limit on the number of mappings, when the range has to be cut
+         * out of a larger one) was ignored, and the range went back to the pool with its old contents and access:
+         * the next VirtualAlloc there returned memory that was not zero, a reservation there was accessible. */
+        if (__builtin_expect(vm_test_remap_fail, 0) || mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+            /* anonymous memory: dropping the pages and the access gives the same, without a new mapping */
+            bool ok = anon && madvise(addr, e - a, MADV_DONTNEED) == 0 && mprotect(addr, e - a, PROT_NONE) == 0;
+            if (!ok) {   /* neither: the range is never handed out again (the address space is lost, not the program's data integrity) */
+                mprotect(addr, e - a, PROT_NONE);
+                static int said;
+                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) tt_log("vm: %#lx-%#lx could not be reserved again: the range stays unused\n", (unsigned long)a, (unsigned long)e);
+                return;
+            }
+        }
         vm_give(a, e);
     } else munmap(addr, size);
 }
@@ -669,7 +684,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         size_t total = 0;
         for (int k = 0; k < nregions; k++) if (regions[k].alloc_base == ab) { uint8_t *e = regions[k].base + regions[k].size; if ((size_t)(e - ab) > total) total = e - ab; }
         if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, regions[i].base, regions[i].size, regions[i].type);
-        vm_unmap_locked(ab, total);
+        vm_unmap_locked(ab, total, true);
         for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
     } else {
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
@@ -916,7 +931,17 @@ static inline size_t heap_magic(const void *user) { return (size_t)0x48434C4E544
 #ifdef __x86_64__
 __attribute__((noinline, cold)) static size_t *heap_low_retry(size_t *p, size_t total, bool zero)
 {
-    for (int i = 0; tt_vm_low && i < 64 && p && (uintptr_t)p >= VM_HOST_HI; i++) p = (size_t *)(zero ? calloc(1, total) : malloc(total));
+    /* until malloc has no such block left: what the old heap holds is bounded (it cannot grow), and so is this
+     * loop, by more than that heap can hold. Bug: after 64 high blocks of one size the 65th was returned, a
+     * pointer above 8 TB, silently. Should the bound ever be reached the allocation fails, with a log line. */
+    int i = 0;
+    for (; tt_vm_low && i < 400000 && p && (uintptr_t)p >= VM_HOST_HI; i++) p = (size_t *)(zero ? calloc(1, total) : malloc(total));
+    if (tt_vm_low && p && (uintptr_t)p >= VM_HOST_HI) {
+        static int once;
+        if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) tt_log("heap: malloc keeps returning blocks above 8 TB (%p, %zu bytes): the allocation fails\n", (void *)p, total);
+        free(p);
+        return NULL;
+    }
     return p;
 }
 #define HEAP_LOW(p, total, zero) do { if (__builtin_expect((uintptr_t)(p) >= VM_HOST_HI, 0)) (p) = heap_low_retry((p), (total), (zero)); } while (0)
@@ -1272,7 +1297,11 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
 #ifdef __x86_64__
     if (__builtin_expect((uintptr_t)q >= VM_HOST_HI && tt_vm_low, 0)) {   /* moved to a block above 8 TB: see heap_low_retry */
         size_t *l = heap_low_retry((size_t *)malloc(n + 16), n + 16, false);
-        if (l && (uintptr_t)l < VM_HOST_HI) { memcpy(l, q, (old < n ? old : n) + 16); q = l; } else free(l);
+        if (l) { memcpy(l, q, (old < n ? old : n) + 16); q = l; }   /* (the high block is kept, not freed: see heap_low_retry) */
+        else {   /* no low block: realloc has moved the data already, so the high block is what there is. Said, not silent. */
+            static int once;
+            if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) tt_log("heap: HeapReAlloc returns a block above 8 TB (%p): no memory below it\n", (void *)q);
+        }
     }
 #endif
     q[0] = n; q[1] = heap_magic(q + 2);
@@ -2093,8 +2122,11 @@ void tt_address_space_init(const char *exe, char **argv)
     const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
     /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
      * kernel put the PEB into such a sliver, above 8 TB) */
+    static uintptr_t resv[4096][2]; static int nresv;   /* every reservation made, to take them back (below) */
     auto reserve = [](uintptr_t a, uintptr_t e, bool pool) {
-        if (e <= a || mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
+        if (e <= a || nresv == (int)(sizeof resv / sizeof resv[0])) return false;
+        if (mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
+        resv[nresv][0] = a; resv[nresv++][1] = e;
         uintptr_t pa = up64k(a), pe = e & ~(uintptr_t)0xFFFF;
         if (pool && pa < pe && vm_npool < (int)(sizeof vm_pool / sizeof vm_pool[0])) vm_pool[vm_npool++] = (vm_range){ pa, pe };
         return true;
@@ -2123,6 +2155,25 @@ void tt_address_space_init(const char *exe, char **argv)
         cur = hi;
     }
     gap(cur, (uintptr_t)0x7FFFFFFFF000ull);
+    /* The layout stands on one assumption: the kernel puts what it places itself (malloc, thread stacks, host
+     * libraries) into the window left free. Checked, not assumed. Bug: with the kernel's bottom-up layout
+     * (setarch -L / ADDR_COMPAT_LAYOUT, vm.legacy_va_layout=1: the search starts at 42 TB, above the window) and
+     * wherever else the window is out of the kernel's reach (valgrind, qemu-user), every mmap without an address
+     * failed from here on and the process died at startup (SIGSEGV). Then: everything is given back and the
+     * process runs in the legacy layout. */
+    if (nresv) {
+        const size_t probe_size = (size_t)64 << 20;
+        void *probe = mmap(NULL, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        bool ok = probe != MAP_FAILED && (uintptr_t)probe >= VM_HOST_LO && (uintptr_t)probe + probe_size <= VM_HOST_HI;
+        if (probe != MAP_FAILED) munmap(probe, probe_size);
+        if (!ok) {
+            for (int i = 0; i < nresv; i++) munmap((void *)resv[i][0], resv[i][1] - resv[i][0]);
+            nresv = 0; vm_npool = 0; tt_kuser_reserved = false;
+            tt_log("vm: the kernel does not place mappings in [6 TB, 8 TB) here (%s): legacy address-space layout\n",
+                   probe == MAP_FAILED ? "no room for a mapping without an address" : "a mapping without an address landed elsewhere");
+            return;
+        }
+    }
     if (!vm_npool) return;
     vm_capfree = vm_npool + 256;
     vm_free = (vm_range *)malloc(sizeof(vm_range) * vm_capfree);
@@ -2132,6 +2183,7 @@ void tt_address_space_init(const char *exe, char **argv)
     for (int i = 0; i < vm_npool; i++) total += vm_pool[i].hi - vm_pool[i].lo;
     __atomic_store_n(&vm_free_bytes, total, __ATOMIC_RELAXED);
     tt_vm_low = true;
+    { const char *tm = getenv("TITANIA_VM_TEST"); vm_test_remap_fail = tm && !strcmp(tm, "remapfail"); }
     drain_high_heap();
     /* Where bottom-up placement starts. Windows: low, right above 64 KiB; for an executable linked
      * /HIGHENTROPYVA (IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) a random 64 KiB boundary with 24 bits of

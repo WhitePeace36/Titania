@@ -113,7 +113,19 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
   - the heap glibc started after the executable (above 8 TB) is used up at start and a block from above
     8 TB is never handed out by `HeapAlloc`/`malloc` (`heap_low_retry`);
   - `TITANIA_VM_LAYOUT=legacy` turns the pools off (the kernel places everything, as before), as does an
-    `RLIMIT_AS` (reservations count against it); `TITANIA_ASLR=0` turns the random start off.
+    `RLIMIT_AS` (reservations count against it); `TITANIA_ASLR=0` turns the random start off;
+  - the layout is verified, not assumed: after the reservations one `mmap` without an address must land in
+    the window. Where it does not (the kernel's bottom-up layout: `setarch -L`, `vm.legacy_va_layout=1`;
+    valgrind, qemu-user: their address space ends below the window) every reservation is given back and
+    the process runs in the legacy layout, with one log line;
+  - a released range is mapped afresh (`MAP_FIXED`), which is what makes "a free range is untouched
+    `PROT_NONE`" true (an allocation there only changes the protection). If the kernel refuses
+    (`vm.max_map_count`), anonymous memory is dropped and closed in place instead; a range for which that
+    is not possible (a view, an image) is never handed out again;
+  - glibc's main arena cannot grow by `brk` any more (the reservation follows the old heap): it becomes
+    non-contiguous (1 MiB `mmap` steps, one failing `brk` per step) and no longer trims its top by itself.
+    Only the initial thread and threads sharing arena 0 are affected; `malloc_trim` (`HeapCompact`) still
+    returns the pages.
   32-bit processes have no pools (the kernel places top-down below the limit above).
 - **Guard pages and the end of a stack**: `PAGE_GUARD` pages have no host access; the fault handlers ask
   `tt_vm_fault` (kernel32.cpp) before anything else. It lifts the guard of the page and the program gets

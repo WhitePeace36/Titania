@@ -236,6 +236,14 @@ if [ -f vm_lowva.exe ]; then
     run "vm without /HIGHENTROPYVA (allocations start below 4 GiB)" "VM OK" env TITANIA_STRICT=1 ../titania vm_lowva.exe
     run "vm with TITANIA_ASLR=0 (no random start)" "VM OK" env TITANIA_STRICT=1 TITANIA_ASLR=0 ../titania vm_lowva.exe
 fi
+if [ "$B" = build ]; then
+    # the kernel's bottom-up mmap layout (ADDR_COMPAT_LAYOUT): the window left to the host is out of the kernel's reach
+    if command -v setarch >/dev/null 2>&1 && setarch -L true 2>/dev/null; then
+        run "vm under setarch -L (bottom-up kernel layout: starts, in the legacy layout)" "VM COMPAT OK legacy" env TITANIA_STRICT=1 setarch -L ../titania vm.exe compat
+    else skip "vm under setarch -L" "no setarch"; fi
+    run "vm compat in the normal layout" "VM COMPAT OK low" env TITANIA_STRICT=1 ../titania vm.exe compat
+    run "vm when a released range cannot be mapped afresh (as at vm.max_map_count)" "VM REMAPFAIL OK" env TITANIA_STRICT=1 TITANIA_VM_TEST=remapfail ../titania vm.exe remapfail
+fi
 run "addrspace (nothing above lpMaximumApplicationAddress: heaps, stacks, TEBs, views, DLLs, a full address space; the limit itself)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace.exe
 if [ "$B" = build32 ]; then
     run "addrspace, large-address-aware (4 GiB: the upper half is used)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace_laa.exe

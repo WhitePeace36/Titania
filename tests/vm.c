@@ -4,6 +4,8 @@
  *   vm_lowva.exe      the same program linked without /HIGHENTROPYVA: allocations start below 4 GiB
  *   vm.exe bench      cost of VirtualAlloc + VirtualFree
  *   vm.exe overflow   child: runs a thread off the end of its stack, expects STATUS_STACK_OVERFLOW
+ *   vm.exe compat     starts, allocates, runs a thread, says which layout it got (run under setarch -L)
+ *   vm.exe remapfail  (TITANIA_VM_TEST=remapfail) released memory is never handed out with its old contents
  *
  * Bug (layout): every address a 64-bit program got lay above 8 TB (VirtualAlloc 0x7F12'34560000, the heap,
  * views, stacks), where Windows only places MEM_TOP_DOWN memory and relocated images. Programs that keep a
@@ -409,6 +411,78 @@ static void test_stack_overflow(const char *self)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
+/* ---- vm.exe compat: the process starts and works whatever the kernel's mmap layout ----
+ * Bug: under the kernel's bottom-up layout (setarch -L, vm.legacy_va_layout=1) the 64-bit runtime died at
+ * startup with SIGSEGV: nothing the kernel placed itself fitted anywhere. It now runs in the legacy layout. */
+static DWORD WINAPI compat_thread(void *arg) { volatile char big[0x8000]; big[0] = 1; big[sizeof big - 1] = 2; return (DWORD)(ULONG_PTR)arg + big[0] + big[sizeof big - 1]; }
+static int compat_main(void)
+{
+    BYTE *a = VirtualAlloc(NULL, 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(a != NULL);
+    if (a) { a[0] = 1; a[0x1FFFF] = 2; CHECK(a[0] + a[0x1FFFF] == 3); }
+    void *h[64];
+    for (int i = 0; i < 64; i++) { h[i] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x40000); CHECK(h[i] != NULL); if (h[i]) ((BYTE *)h[i])[0x3FFFF] = 1; }
+    for (int i = 0; i < 64; i++) HeapFree(GetProcessHeap(), 0, h[i]);
+    HANDLE th = CreateThread(NULL, 0, compat_thread, (void *)(ULONG_PTR)40, 0, NULL);
+    CHECK(th != NULL);
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    DWORD code = 0; GetExitCodeThread(th, &code); CHECK_EQ(code, 43);
+    CloseHandle(th);
+    CHECK(LoadLibraryA("user32.dll") != NULL);
+    const char *layout = "32-bit";
+#ifdef _WIN64
+    layout = (ULONG_PTR)a < LOW_LIMIT ? "low" : "legacy";
+#endif
+    if (a) CHECK(VirtualFree(a, 0, MEM_RELEASE));
+    if (fails) printf("VM COMPAT FAILED (%d)\n", fails); else printf("VM COMPAT OK %s\n", layout);
+    return fails != 0;
+}
+
+/* ---- vm.exe remapfail, with TITANIA_VM_TEST=remapfail: the runtime cannot map a released range afresh (what
+ * happens at the kernel's limit on the number of mappings, vm.max_map_count) ----
+ * Bug: the failure was ignored and the range went back to the free address space as it was: the next VirtualAlloc
+ * there returned the old contents instead of zeroes, and released memory stayed readable. */
+static int remapfail_main(void)
+{
+    BYTE *a = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(a != NULL);
+    if (!a) return 1;
+    memset(a, 0xA5, 0x10000);
+    CHECK(VirtualFree(a, 0, MEM_RELEASE));
+    CHECK(IsBadReadPtr(a, 1));   /* released: no access */
+    MEMORY_BASIC_INFORMATION mbi;
+    BYTE *r = VirtualAlloc(a, 0x10000, MEM_RESERVE, PAGE_READWRITE);   /* the same range again, reserved only: no access either */
+    if (r) { CHECK(IsBadReadPtr(r, 1)); CHECK(VirtualQuery(r, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE); CHECK(VirtualFree(r, 0, MEM_RELEASE)); }
+    /* whatever address comes next: committed memory is zero */
+    for (int round = 0; round < 200; round++) {
+        BYTE *b = VirtualAlloc(round & 1 ? a : NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!b && (round & 1)) continue;   /* the range may be out of use for good: allowed */
+        CHECK(b != NULL);
+        if (!b) break;
+        int dirty = 0;
+        for (int i = 0; i < 0x10000; i += 0x400) dirty |= b[i];
+        if (dirty) { printf("FAIL line %d: fresh memory at %p is not zero (round %d)\n", __LINE__, b, round); fails++; break; }
+        memset(b, 0x5A, 0x10000);
+        CHECK(VirtualFree(b, 0, MEM_RELEASE));
+        CHECK(IsBadReadPtr(b, 1));
+    }
+    /* a view: its range is not anonymous memory, the runtime gives it up; views go on working */
+    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+    CHECK(m != NULL);
+    for (int round = 0; m && round < 8; round++) {
+        BYTE *v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+        CHECK(v != NULL);
+        if (!v) break;
+        CHECK(v[0] == (round ? 0x77 : 0));
+        v[0] = 0x77;
+        CHECK(UnmapViewOfFile(v));
+        CHECK(IsBadReadPtr(v, 1));
+    }
+    if (m) CloseHandle(m);
+    printf(fails ? "VM REMAPFAIL FAILED (%d)\n" : "VM REMAPFAIL OK\n", fails);
+    return fails != 0;
+}
+
 /* ---- images: MEM_IMAGE regions, the file behind an address, NtQueryVirtualMemory's classes ---- */
 static NTSTATUS (WINAPI *pNtQueryVirtualMemory)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
 static int data_var = 5; static const int rdata_var = 7;
@@ -564,6 +638,8 @@ int main(int argc, char **argv)
     pNtQueryVirtualMemory = (void *)GetProcAddress(ntdll, "NtQueryVirtualMemory");
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child();
+    if (argc > 1 && !strcmp(argv[1], "compat")) return compat_main();
+    if (argc > 1 && !strcmp(argv[1], "remapfail")) return remapfail_main();
     test_layout();
     test_guard();
     test_ranges();
