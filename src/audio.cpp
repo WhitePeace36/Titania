@@ -2181,9 +2181,10 @@ public:
         o->Release();
         return hr;
     }
-    HRESULT WINAPI OpenPropertyStore(DWORD, IPropertyStore **out) override
+    HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore **out) override
     {
         if (!out) return E_POINTER;
+        if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;   /* *out untouched (Windows; Wine's propstore.c; bug: S_OK) */
         *out = new PropertyStore(d_);
         return S_OK;
     }
@@ -2250,7 +2251,11 @@ public:
         for (int f = 0; f < 2; f++)
             for (Device *d : be.devs[f])
                 if (!strcasecmp(d->id.c_str(), s.c_str())) { *out = new MMDevice(d, false); return S_OK; }
-        return E_NOTFOUND;
+        /* an endpoint ID ("{0.0.F.00000000}.{GUID}") that is not here: not found; anything else is not
+         * an ID at all: E_INVALIDARG (Windows; Wine's mmdevenum.c; bug: E_NOTFOUND for both) */
+        const char *p = s.c_str();
+        bool idlike = strlen(p) == 55 && !strncmp(p, "{0.0.", 5) && (p[5] == '0' || p[5] == '1') && !strncmp(p + 6, ".00000000}.{", 12) && p[54] == '}';
+        return idlike ? E_NOTFOUND : E_INVALIDARG;
     }
     HRESULT WINAPI RegisterEndpointNotificationCallback(IMMNotificationClient *cb) override
     {

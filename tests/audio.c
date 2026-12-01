@@ -941,6 +941,17 @@ int main(int argc, char **argv) {
     IMMDevice *dev2 = NULL;
     CHECK(IMMDeviceEnumerator_GetDevice(en, id, &dev2) == S_OK, "GetDevice(id)");
     if (dev2) IMMDevice_Release(dev2);
+    /* not an endpoint ID: E_INVALIDARG; a well-formed ID of no endpoint: not found (bug: E_NOTFOUND for both) */
+    dev2 = (void *)1;
+    CHECK(IMMDeviceEnumerator_GetDevice(en, L"notadevice", &dev2) == E_INVALIDARG && !dev2, "GetDevice(notadevice)");
+    CHECK(IMMDeviceEnumerator_GetDevice(en, L"{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}", &dev2) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "GetDevice(unknown ID)");
+    CHECK(IMMDeviceEnumerator_GetDevice(en, NULL, &dev2) == E_POINTER && IMMDeviceEnumerator_GetDevice(en, id, NULL) == E_POINTER, "GetDevice(NULL)");
+    /* OpenPropertyStore: an unknown access mode is E_INVALIDARG, the output untouched (bug: S_OK) */
+    {
+        IPropertyStore *bad = (void *)0x1234;
+        CHECK(IMMDevice_OpenPropertyStore(dev, 3, &bad) == E_INVALIDARG && bad == (void *)0x1234, "OpenPropertyStore(3)");
+        CHECK(IMMDevice_OpenPropertyStore(dev, STGM_READ, NULL) == E_POINTER, "OpenPropertyStore(NULL)");
+    }
     IMMEndpoint *ep; EDataFlow flow = 9;
     CHECK(IMMDevice_QueryInterface(dev, &IID_IMMEndpoint, (void **)&ep) == S_OK && IMMEndpoint_GetDataFlow(ep, &flow) == S_OK && flow == eRender, "IMMEndpoint");
     IMMEndpoint_Release(ep);
