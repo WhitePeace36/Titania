@@ -189,7 +189,7 @@ ioinfo *get_ioinfo_nolock(int fd)
     return b ? b + fd % FD_BLOCK : &badioinfo;
 }
 /* A descriptor's lock is created when it is first used. The mutex guarding that is a leaf lock (nothing is
- * taken while it is held): with the files lock (IOB_SCAN_LOCK) here, a thread holding a stream lock and
+ * taken while it is held): with the files lock (FilesLock) here, a thread holding a stream lock and
  * initialising its descriptor would wait for flush_all/_fcloseall, which hold the files lock and wait
  * for that stream. */
 pthread_mutex_t cs_init_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1155,7 +1155,17 @@ struct FLock {
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };
-struct FilesLock { FilesLock() { crt_lock_n(IOB_SCAN_LOCK); } ~FilesLock() { crt_unlock_n(IOB_SCAN_LOCK); } };
+/* The stream table's lock: a mutex of its own and a no-suspend region, as it is held across the open of the
+ * file. (Bug: it was the CRT's _lock(1), no region: a thread suspended inside fopen kept it, and the first
+ * fopen, fclose or fflush(NULL) of the thread that had suspended it waited for good.) */
+pthread_mutex_t files_mutex;
+__attribute__((constructor)) void files_mutex_init(void)
+{
+    pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&files_mutex, &a); pthread_mutexattr_destroy(&a);
+    tt_mutex_region(&files_mutex);
+}
+struct FilesLock { FilesLock() { pthread_mutex_lock(&files_mutex); } ~FilesLock() { pthread_mutex_unlock(&files_mutex); } };
 
 /* a free stream; the files lock is held */
 FILEm *alloc_fp(void)

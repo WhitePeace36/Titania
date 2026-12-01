@@ -1056,7 +1056,23 @@ static inline bool syscall_insn(const uint8_t *p) { return (p[0] == 0x0F && (p[1
 static bool at_syscall(void *uc, uintptr_t *caller)
 {
     const uint8_t *pc = (const uint8_t *)UC_PC(uc);
-    if (!syscall_insn(pc) && !syscall_insn(pc - 2)) return false;
+    /* Only where system calls are made is the code looked at: libc and its companions, and on i386 the vDSO's
+     * stub. Anywhere else the thread is not on one. (Bug: the two bytes before any interrupted PC were read:
+     * SuspendThread on a thread running at the first byte of a page with an unreadable page below it, JIT code
+     * or a trampoline, crashed the process in the signal handler.) */
+    bool lib = in_ranges(nostop, nnostop, (uintptr_t)pc) && in_ranges(nostop, nnostop, (uintptr_t)pc + 1);
+    bool before = lib && in_ranges(nostop, nnostop, (uintptr_t)pc - 2);
+#ifdef __x86_64__
+    if (!lib) return false;
+    /* after one: "syscall" leaves its return address in rcx (the bytes alone can be the tail of another instruction) */
+    if (before && syscall_insn(pc - 2) && (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RCX] != (uintptr_t)pc) before = false;
+#else
+    if (!lib) {
+        if ((uintptr_t)pc - vsyscall_stub >= 32) return false;
+        before = (uintptr_t)pc - vsyscall_stub >= 2;
+    }
+#endif
+    if (!syscall_insn(pc) && !(before && syscall_insn(pc - 2))) return false;
     *caller = (uintptr_t)pc;
 #ifndef __x86_64__
     /* __kernel_vsyscall: "int $0x80; ret", or "push %ecx; push %edx; push %ebp; mov %esp,%ebp; sysenter|syscall; int $0x80; pop %ebp; ..." */
@@ -1268,6 +1284,7 @@ static bool suspend_begin(tt_thread *t, uint32_t *gen)
 {
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
     if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
     return true;
@@ -1374,12 +1391,15 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
         if (tt_SuspendThread(h) == (DWORD)-1) return FALSE;
         temp = true;
     }
+    /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
+     * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
+    if (t->suspended || !t->susp_ctx) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
      * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
      * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
      * stops. Bug: SetThreadContext failed with ERROR_NOT_SUPPORTED for such a thread. */
-    for (uint64_t start = tt_monotonic_100ns(); __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
-        if (tt_monotonic_100ns() - start > 2500000) break;
+    for (uint64_t start = tt_monotonic_100ns(); !t->susp_slow && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
+        if (tt_monotonic_100ns() - start > 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
         struct timespec nap = { 0, 50000 };
         nanosleep(&nap, NULL);
     }
@@ -1387,8 +1407,10 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     else {
         DWORD f = c->ContextFlags; CONTEXT *s = t->susp_ctx;
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        DWORD had = t->susp_dirty ? s->ContextFlags : 0;
         tt_context_copy(s, c, f);
-        s->ContextFlags = f;
+        /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
+        s->ContextFlags = had | f;
         t->susp_dirty = true;
     }
     if (temp) { typedef DWORD (WINAPI *rt_t)(HANDLE); ((rt_t)tt_builtin_lookup("kernel32", "ResumeThread"))(h); }

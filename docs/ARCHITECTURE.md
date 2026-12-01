@@ -67,8 +67,8 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
     runtime is such a region (`titania.h` redirects `pthread_mutex_lock` & co.; uncontended cost: one
     increment and one decrement of a thread-local), so are module-list reads, the atom tables' and
     completion ports' locks, opening named objects, `pthread_create`, `dlopen` and `malloc_trim`. Not
-    regions: recursive mutexes other than the loader lock, the unwinder's function tables, the registry
-    and the console (their holders call into the program), and `std::mutex`. A thread that waits for a
+    regions: recursive mutexes other than the loader lock, the unwinder's function tables, the registry,
+    the console and the CRT's stream table (their holders call into the program), and `std::mutex`. A thread that waits for a
     region lock sleeps in the kernel holding nothing and is stopped right there. Condition variables are
     Titania's own (`tt_cond_wait`, futexes; `pthread_cond_*` are redirected): the wait releases its mutex,
     so an idle worker is outside every region, stops like any sleeping thread and takes context calls.

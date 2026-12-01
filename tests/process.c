@@ -17,9 +17,11 @@ static DWORD WINAPI late_worker(void *p) { (void)p; Sleep(300); out("[worker don
 static HANDLE main_handle;
 static DWORD WINAPI main_killer(void *p) { (void)p; Sleep(50); if (!TerminateThread(main_handle, 3)) return 97; Sleep(200); out("[killer done]"); return 43; }
 
+static volatile LONG rg_count, rg_stop, rg_started;
+static DWORD WINAPI fs_opener(void *p) { (void)p; while (!rg_stop) { FILE *f = fopen("NUL", "w"); if (f) fclose(f); InterlockedIncrement(&rg_count); } return 0; }
+static DWORD WINAPI fs_watchdog(void *p) { (void)p; Sleep(20000); TerminateProcess(GetCurrentProcess(), 3); return 0; }
 /* the test hook for no-suspend regions (TITANIA_TEST_HOOKS=1): op 0 keeps the caller inside one for arg ms */
 static LONG (WINAPI *p_region)(int op, DWORD arg);
-static volatile LONG rg_count, rg_stop, rg_started;
 static DWORD WINAPI rg_holder(void *p)
 {
     InterlockedIncrement(&rg_started);
@@ -67,6 +69,23 @@ static int child(int argc, wchar_t **argv)
         if (!m) return 98;
         ((void (*)(void))GetProcAddress(m, "start_worker"))();
         ExitProcess(10);
+    }
+    if (!wcscmp(mode, L"fopensusp")) {   /* fopen in a thread that has suspended another one inside fopen */
+        CreateThread(NULL, 0, fs_watchdog, NULL, 0, NULL);
+        HANDLE t = CreateThread(NULL, 0, fs_opener, NULL, 0, NULL);
+        Sleep(50);
+        int bad = 0;
+        for (int i = 0; i < 20000; i++) {
+            if (SuspendThread(t) == (DWORD)-1) bad++;
+            FILE *f = fopen("NUL", "w");
+            if (f) fclose(f); else bad++;
+            if (ResumeThread(t) != 1) bad++;
+            if (!(i & 15)) Sleep(0);
+        }
+        rg_stop = 1;
+        if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !rg_count) bad++;
+        printf("[fopensusp bad %d]", bad); fflush(stdout);
+        return 13;
     }
     if (!wcscmp(mode, L"exitregions")) {   /* ExitProcess with 24 threads that sit inside no-suspend regions */
         p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
@@ -619,6 +638,83 @@ static void test_regions(void)
         CHECK(strstr(o, "[dll detach exit]") != NULL);
         CHECK(took < 3500);
         if (code != 12 || took >= 3500 || !strstr(o, "[dll detach exit]")) printf("exitregions child (%lu ms, code %lu) said: %s\n", took, code, o);
+    }
+}
+#ifdef _WIN64
+#define SL_PCREG Rip
+#define SL_SPREG Rsp
+#else
+#define SL_PCREG Eip
+#define SL_SPREG Esp
+#endif
+static volatile LONG sx_stop, sx_count;
+static DWORD WINAPI sx_spin(void *p) { (void)p; while (!sx_stop) sx_count++; return 0; }
+static void sx_alt(void) { ExitThread(77); }
+/* suspension and context calls at unusual places */
+static void test_suspend_edges(void)
+{
+    /* bug: the stop signal's handler read the two bytes before the interrupted PC: a thread running at the first
+     * byte of a page with an unreadable page below it (JIT code, a trampoline) crashed the process when suspended */
+    {
+        unsigned char *base = VirtualAlloc(NULL, 0x20000, MEM_RESERVE, PAGE_NOACCESS);
+        unsigned char *code = base ? VirtualAlloc(base + 0x10000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE) : NULL;
+        CHECK(code != NULL);
+        if (code) {
+            code[0] = 0xEB; code[1] = 0xFE;   /* jmp self */
+            HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)code, NULL, 0, NULL);
+            CHECK(t != NULL);
+            Sleep(100);
+            for (int i = 0; i < 5; i++) {
+                CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+                CHECK(SuspendThread(t) == 0);
+                CHECK(GetThreadContext(t, &c) && (void *)(ULONG_PTR)c.SL_PCREG == (void *)code);
+                CHECK(ResumeThread(t) == 1);
+            }
+            CHECK(TerminateThread(t, 5) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+            CloseHandle(t);
+        }
+    }
+    /* bug: SuspendThread on top of CREATE_SUSPENDED, then a context call: 250 ms, then a read through a NULL pointer.
+     * (Windows returns the initial context of the thread there; Titania has none before the thread runs and fails.) */
+    {
+        sx_stop = 0; sx_count = 0;
+        HANDLE t = CreateThread(NULL, 0, sx_spin, NULL, CREATE_SUSPENDED, NULL);
+        CHECK(SuspendThread(t) == 1);
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+        DWORD t0 = GetTickCount();
+        SetLastError(0xdeadbeef);
+        CHECK(!GetThreadContext(t, &c) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetThreadContext(t, &c) && GetLastError() == ERROR_NOT_SUPPORTED);
+        CHECK(GetTickCount() - t0 < 200);
+        CHECK(sx_count == 0);
+        CHECK(ResumeThread(t) == 2 && ResumeThread(t) == 1);
+        for (int k = 0; k < 500 && !sx_count; k++) Sleep(10);
+        CHECK(sx_count > 0);
+        /* bug: a second SetThreadContext with other ContextFlags replaced the first one's flags: the first call's
+         * registers were not applied on resume */
+        CONTEXT full; memset(&full, 0, sizeof full); full.ContextFlags = CONTEXT_FULL;
+        CHECK(SuspendThread(t) == 0 && GetThreadContext(t, &full));
+        c = full; c.ContextFlags = CONTEXT_CONTROL;
+        c.SL_PCREG = (ULONG_PTR)sx_alt;
+        c.SL_SPREG = (c.SL_SPREG & ~(ULONG_PTR)15) - 512 - sizeof(void *);
+        CHECK(SetThreadContext(t, &c));
+        full.ContextFlags = CONTEXT_INTEGER;
+        CHECK(SetThreadContext(t, &full));
+        CHECK(ResumeThread(t) == 1);
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 77);
+        sx_stop = 1;
+        if (code != 77) { WaitForSingleObject(t, 5000); }
+        CloseHandle(t);
+    }
+    /* bug: the CRT's stream-table lock is held across the open of the file and was no no-suspend region: a thread
+     * suspended inside fopen kept it and the suspender's own fopen waited for good */
+    {
+        char o[512]; DWORD code = 0;
+        CHECK(run_child(L"fopensusp", o, sizeof o, &code) && code == 13);
+        CHECK(strstr(o, "[fopensusp bad 0]") != NULL);
+        if (code != 13 || !strstr(o, "[fopensusp bad 0]")) printf("fopensusp child (code %lu) said: %s\n", code, o);
     }
 }
 static void test_suspend_in_locks(void)
@@ -1334,6 +1430,7 @@ int wmain(int argc, wchar_t **argv)
     test_terminate_thread_creator();
     test_thread_memory();
     test_suspend_in_locks();
+    test_suspend_edges();
     test_regions();
     test_robust_shared();
     test_jobs();

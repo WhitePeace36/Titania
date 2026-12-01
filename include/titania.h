@@ -359,6 +359,7 @@ typedef struct tt_thread {
     uint32_t susp_in;               /* 1 while the thread sits in the suspend handler with susp_ctx saved */
     CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
     bool susp_dirty;                /* SetThreadContext changed susp_ctx: apply on resume */
+    bool susp_slow;                 /* a context call waited 250 ms for the real stop of this suspension in vain */
     WCHAR *description;             /* SetThreadDescription (malloc'd) */
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;
