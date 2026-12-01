@@ -31,6 +31,7 @@
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
 #include <sys/uio.h>
+#include <linux/errqueue.h>
 #include <linux/futex.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -38,6 +39,7 @@
 #include <time.h>
 #include <algorithm>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -314,7 +316,6 @@ struct tt_sock {
     int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
-    int udp_err = 0;                           /* a socket error udp_drop_icmp took that the next receive reports */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
     std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
@@ -676,70 +677,100 @@ static int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
     *st = 0;
     return 1;
 }
-/* UDP and ICMP port unreachable: Linux fails the next send or receive with ECONNREFUSED (connected
- * sockets always; unconnected ones only with IP_RECVERR, which Titania sets while SIO_UDP_CONNRESET is
- * on, because Windows reports it for unconnected sockets too: bug: a server socket never saw it).
- * Windows never fails the send (the datagram goes out); the next receive fails once with
- * WSAECONNRESET, or not at all after SIO_UDP_CONNRESET FALSE (bug: send failed with WSAECONNREFUSED,
- * which game netcode takes for a dead socket, and receives said WSAECONNREFUSED). IP_RECVERR also
- * queues each ICMP error on the error queue, which keeps poll reporting POLLERR: whoever consumes an
- * error drains it. */
-static void udp_drain_errq(int fd)
+/* UDP and ICMP errors. Linux fails the next send or receive with an ICMP error (connected sockets: the
+ * hard ones; unconnected ones only with IP_RECVERR, which Titania sets while SIO_UDP_CONNRESET is on,
+ * because Windows reports port unreachable for unconnected sockets too: bug: a server socket never saw
+ * it). Windows never fails the send (the datagram goes out); the next receive fails once with
+ * WSAECONNRESET for a port unreachable, or not at all after SIO_UDP_CONNRESET FALSE; every other ICMP
+ * error (host/net unreachable, TTL exceeded, fragmentation needed) is no error of the socket (bug: with
+ * IP_RECVERR the kernel sets them all as the socket error, so one host unreachable for peer A failed the
+ * next sendto to peer B or the next recvfrom with WSAEHOSTUNREACH). IP_RECVERR also queues every error,
+ * local ones (a too large datagram) too, on the error queue, and poll reports POLLERR while that is not
+ * empty: whoever sees an error on a UDP socket drains it (bug: a failed sendto of 65530 bytes left the
+ * socket in error for good: a blocking recv spun, select said readable and in error on every call). */
+static bool is_udp(const tt_sock *s) { return s->type == SOCK_DGRAM && (s->family == AF_INET || s->family == AF_INET6); }
+enum { UE_RESET = 1, UE_ICMP = 2, UE_LOCAL = 4 };
+/* one error-queue entry: ICMP(v6) port unreachable is Windows' reset, any other ICMP error one Windows
+ * ignores, anything else a local error (the copy of what the failed call returned itself) */
+static int udp_ee_class(int origin, int type, int code)
+{
+    if (origin == SO_EE_ORIGIN_ICMP) return type == 3 && code == 3 ? UE_RESET : UE_ICMP;
+    if (origin == SO_EE_ORIGIN_ICMP6) return type == 1 && code == 4 ? UE_RESET : UE_ICMP;
+    return UE_LOCAL;
+}
+struct udp_errs { int cls; bool icmp_match, local_match; };
+/* drains the error queue and the socket error; match: the errno a call failed with (which of them it was) */
+static udp_errs udp_errq_take(int fd, int match)
 {
     int e = errno;
-    struct restore { int &e; ~restore() { errno = e; } } keep = { e };
+    udp_errs r = {};
     for (int i = 0; i < 256; i++) {
-        char b[8], c[256]; iovec v = { b, sizeof b };
+        alignas(cmsghdr) char c[256]; char b[1]; iovec v = { b, sizeof b };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
         if (recvmsg(fd, &m, MSG_ERRQUEUE | MSG_DONTWAIT) < 0) break;
+        for (cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+            if (!((h->cmsg_level == SOL_IP && h->cmsg_type == IP_RECVERR) || (h->cmsg_level == SOL_IPV6 && h->cmsg_type == IPV6_RECVERR))) continue;
+            if (h->cmsg_len < CMSG_LEN(sizeof(sock_extended_err))) continue;
+            sock_extended_err ee; memcpy(&ee, CMSG_DATA(h), sizeof ee);
+            int k = udp_ee_class(ee.ee_origin, ee.ee_type, ee.ee_code);
+            r.cls |= k;
+            if (match && (int)ee.ee_errno == match) (k == UE_LOCAL ? r.local_match : r.icmp_match) = true;
+        }
     }
+    /* an ICMP error whose queue entry did not fit, or one without IP_RECVERR (SIO_UDP_CONNRESET off): by errno */
+    int se = 0; socklen_t l = sizeof se;
+    if (!getsockopt(fd, SOL_SOCKET, SO_ERROR, &se, &l) && se) { r.cls |= se == ECONNREFUSED ? UE_RESET : UE_ICMP; if (se == match) r.icmp_match = true; }
+    errno = e;
+    return r;
+}
+static void udp_note(tt_sock *s, int cls)
+{
+    if ((cls & UE_RESET) && __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) __atomic_store_n(&s->udp_reset_pending, true, __ATOMIC_RELAXED);
 }
 static void udp_recverr(int fd, int family, bool on)
 {
     int v = on;
     setsockopt(fd, IPPROTO_IP, IP_RECVERR, &v, sizeof v);   /* also IPv4-mapped traffic of an IPv6 socket */
     if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &v, sizeof v);
-    if (!on) udp_drain_errq(fd);
+    if (!on) udp_errq_take(fd, 0);
 }
+/* a send failed with err: true to send again (an ICMP error the call took, the datagram was not sent) */
 static bool udp_icmp_send(tt_sock *s, int fd, int err)
 {
-    if (s->type != SOCK_DGRAM || err != ECONNREFUSED) return false;
-    udp_drain_errq(fd);
-    if (__atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) __atomic_store_n(&s->udp_reset_pending, true, __ATOMIC_RELAXED);
-    return true;   /* send again: the error was consumed, the datagram was not sent */
+    if (!is_udp(s) || err == EAGAIN || err == EINTR) return false;
+    udp_errs u = udp_errq_take(fd, err);
+    udp_note(s, u.cls);
+    return err == ECONNREFUSED || (u.icmp_match && !u.local_match);
 }
 /* before a receive: true with errno ECONNRESET when a reset is to be reported now */
 static bool udp_icmp_recv_pending(tt_sock *s)
 {
     if (s->type != SOCK_DGRAM) return false;
-    if (__atomic_load_n(&s->udp_err, __ATOMIC_RELAXED)) if (int e = __atomic_exchange_n(&s->udp_err, 0, __ATOMIC_RELAXED)) { errno = e; return true; }
     if (!__atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED)) return false;
     __atomic_store_n(&s->udp_reset_pending, false, __ATOMIC_RELAXED);
     if (!__atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) return false;
     errno = ECONNRESET;
     return true;
 }
-/* select, WSAPoll or the reactor saw an error without data on a datagram socket. With SIO_UDP_CONNRESET
- * FALSE a port unreachable is nothing on Windows: the socket is not readable for it (bug: select said
- * readable, and the blocking recv that followed ate the error and slept). True when it was such an
- * error (consumed, not to be reported) or none any more; another error stays for the next receive. */
-static bool udp_drop_icmp(tt_sock *s, int fd)
+/* select, WSAPoll, a blocking wait or the reactor saw POLLERR without data on a UDP socket: drained;
+ * true when a reset is to be reported (the socket is readable for it), false when it was nothing
+ * (bug: with SIO_UDP_CONNRESET FALSE select said readable and the blocking recv that followed slept) */
+static bool udp_poll_err(tt_sock *s, int fd)
 {
-    if (s->type != SOCK_DGRAM || __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) return false;
-    int err = 0; socklen_t l = sizeof err;
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l)) return false;
-    udp_drain_errq(fd);
-    if (!err || err == ECONNREFUSED) return true;
-    __atomic_store_n(&s->udp_err, err, __ATOMIC_RELAXED);
-    return false;
+    udp_note(s, udp_errq_take(fd, 0).cls);
+    return __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED) && __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED);
+}
+static bool udp_readable_pending(const tt_sock *s)
+{
+    return __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED) && __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED);
 }
 /* a receive failed with err: 1 report ECONNRESET, 0 ignore it and receive again, -1 a real error */
 static int udp_icmp_recv(tt_sock *s, int fd, int err)
 {
-    if (s->type != SOCK_DGRAM || err == EAGAIN || err == EINTR) return -1;
-    udp_drain_errq(fd);   /* an ICMP error was taken (sk_err): its error-queue copy goes too */
-    if (err != ECONNREFUSED) return -1;
-    return __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED) ? 1 : 0;
+    if (!is_udp(s) || err == EAGAIN || err == EINTR) return -1;
+    udp_errs u = udp_errq_take(fd, err);   /* an ICMP error was taken (sk_err): its error-queue copy goes too */
+    if (err == ECONNREFUSED || (u.cls & UE_RESET)) { __atomic_store_n(&s->udp_reset_pending, false, __ATOMIC_RELAXED); return __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED) ? 1 : 0; }
+    return u.icmp_match && !u.local_match ? 0 : -1;
 }
 /* one attempt: 0 not ready, 1 finished (*st set), 2 moved to another socket's queue */
 static int attempt(tt_sock *s, sock_op *op, DWORD *st)
@@ -885,7 +916,7 @@ static void post_connected(tt_sock *s)
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
 {
     int fd = s->o->u.file.fd;
-    if ((e & EPOLLERR) && !(e & EPOLLIN) && udp_drop_icmp(s, fd)) e &= ~(uint32_t)EPOLLERR;   /* not an event (and not a reason to go quiet) */
+    if ((e & EPOLLERR) && !(e & EPOLLIN) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
     if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, out);
     if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) run_queue(s, s->wq, out);
     LONG fire = 0;
@@ -1061,6 +1092,16 @@ static tt_sock *adopt(tt_object *o)
     s->state = acc ? ST_LISTENING : !getpeername(fd, (sockaddr *)&ss, &sl) ? ST_CONNECTED : ST_FRESH;
     return s;
 }
+static tt_thread *tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
+/* the calling thread's tt_thread, looked up once per host thread (tt_thread_has_teb makes two system
+ * calls: every sref paid them) */
+static __thread tt_thread *sock_me;
+static __thread bool sock_me_known;
+static inline tt_thread *sock_thread()
+{
+    if (__builtin_expect(!sock_me_known, 0)) { sock_me = tt_current_or_null(); sock_me_known = true; }
+    return sock_me;
+}
 namespace {
 static __attribute__((noinline)) void sref_close_retired(tt_sock *s)
 {
@@ -1068,21 +1109,34 @@ static __attribute__((noinline)) void sref_close_retired(tt_sock *s)
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);
 }
 /* a socket in use by a call: the object, its Winsock state and the fd, which stays open (and its
- * number unused by anything else) until the sref drops, even when the socket is closed meanwhile */
+ * number unused by anything else) until the sref drops, even when the socket is closed meanwhile.
+ * The pin is also on the thread's list: a thread terminated or ended with ExitThread inside the call
+ * never runs the destructor, and tt_sock_thread_gone drops it (bug: the fd stayed open for good, so a
+ * closesocket after TerminateThread sent no FIN and a listening port stayed bound). */
 struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
+    sref *pnext = nullptr; tt_thread *owner = nullptr;
     sref() = default;
     sref(const sref &) = delete; sref &operator=(const sref &) = delete;
-    ~sref()
+    ~sref() { if (pin) unpin(); }
+    void unpin()
     {
-        if (pin && !__atomic_sub_fetch(&pin->inflight, 1, __ATOMIC_SEQ_CST) && __atomic_load_n(&pin->nretired, __ATOMIC_SEQ_CST))
-            sref_close_retired(pin);
+        tt_nosuspend_enter();   /* list and count change together, as one step for a TerminateThread */
+        if (owner) for (sref **pp = (sref **)&owner->sock_pins; *pp; pp = &(*pp)->pnext) if (*pp == this) { *pp = pnext; break; }
+        if (!__atomic_sub_fetch(&pin->inflight, 1, __ATOMIC_SEQ_CST) && __atomic_load_n(&pin->nretired, __ATOMIC_SEQ_CST))
+            sref_close_retired(pin);   /* (inside: a thread stopped between the count and the close left the fds open) */
+        tt_nosuspend_leave();
+        pin = nullptr;
     }
     /* o and s set: take the fd */
     bool hold()
     {
         pin = s;
+        owner = sock_thread();
+        tt_nosuspend_enter();
         __atomic_add_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST);
+        if (owner) { pnext = (sref *)owner->sock_pins; owner->sock_pins = this; }
+        tt_nosuspend_leave();
         fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
         return fd >= 0;
     }
@@ -1168,8 +1222,7 @@ static uint64_t mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); retu
  * closed (or reused) descriptor. Every thread that waits keeps the signal blocked except inside the
  * ppoll below, so it never interrupts anything else. A closesocket of one of several handles leaves
  * the socket and its waiters alone. */
-struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; };
-static tt_thread *tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
+struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; sock_waiter *tnext; tt_thread *t; };
 /* runs the calling thread's queued user APCs (an alertable zero wait), outside the ms_abi callers' hot path */
 static __attribute__((noinline)) void run_user_apcs() { tt_wait_single((HANDLE)(LONG_PTR)-1, 0, true); }
 #define SIG_SOCKWAKE (SIGRTMIN + 7)
@@ -1198,19 +1251,40 @@ static int waiter_add(tt_sock *s, sock_waiter *w, int fd)
     tt::ScopedLock l(s->m);
     if (s->closed || s->o->u.file.fd != fd || fd < 0) { errno = EINTR; return -1; }
     w->next = s->waiters; s->waiters = w;
+    w->s = s;
+    if (w->t) { w->tnext = (sock_waiter *)w->t->sock_waiters; w->t->sock_waiters = w; }   /* (under s->m: a region, never half done when the thread is stopped) */
     return fd;
 }
 static void waiter_remove(tt_sock *s, sock_waiter *w)
 {
     tt::ScopedLock l(s->m);
     for (sock_waiter **pp = &s->waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
+    if (w->t) for (sock_waiter **pp = (sock_waiter **)&w->t->sock_waiters; *pp; pp = &(*pp)->tnext) if (*pp == w) { *pp = w->tnext; break; }
+}
+/* t was stopped for good by TerminateThread, or calls ExitThread (from an APC or a hook inside a
+ * Winsock call): its waits are unregistered and its calls' pins and object references dropped, as
+ * their destructors would have. The nodes live on its stack, intact: a terminated thread's stack is
+ * kept, and ExitThread runs above the frames it abandons. */
+void tt_sock_thread_gone(tt_thread *t)
+{
+    while (sock_waiter *w = (sock_waiter *)t->sock_waiters) waiter_remove(w->s, w);
+    sref *list = (sref *)t->sock_pins;
+    t->sock_pins = nullptr;
+    for (sref *r = list; r; r = r->pnext) { r->owner = nullptr; if (r->pin) r->unpin(); }
+    for (sref *r = list; r; r = r->pnext) if (tt_object *o = r->o.release()) tt_object_release(o);
 }
 /* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, the socket
  * was closed). The caller's fd is polled only while it is still the socket's (checked at registration). The
  * waiter node lives on this stack only while no Windows code runs (the blocking hook is called
  * unregistered), so an ExitThread or unwind from the hook cannot leave it linked (bug: closesocket
  * then wrote through a dead stack pointer). */
-static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
+/* POLLERR without the awaited readiness on a UDP socket: drained; true when that was all and the wait goes on */
+static bool udp_err_nothing(tt_sock *s, const pollfd &p, short ev)
+{
+    return (p.revents & POLLERR) && !(p.revents & ev) && is_udp(s) && !udp_poll_err(s, p.fd);
+}
+/* alertable: a Winsock call (Windows runs APCs in them); ReadFile/WriteFile on a socket are not */
+static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true)
 {
     int r;
     sockwake_prepare();
@@ -1218,7 +1292,7 @@ static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
        (bug: a wake sent before the ppoll was delivered at once and lost) */
     sigset_t open, m; sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE);
     pthread_sigmask(SIG_BLOCK, &m, &open); sigdelset(&open, SIG_SOCKWAKE);
-    sock_waiter w = { nullptr, sockwake_tid, false };
+    sock_waiter w = { nullptr, sockwake_tid, false, s, nullptr, sock_thread() };
     if (blocking_hook && !winsock2_caller() && !in_blocking) {
         uint64_t end = ms ? mono_ms() + ms : 0;
         in_blocking = true; cancel_blocking = false;
@@ -1233,7 +1307,7 @@ static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
             r = ppoll(&p, 1, &one, &open);
             waiter_remove(s, &w);
             if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; break; }
-            if (r > 0) { ok = true; break; }
+            if (r > 0 && !udp_err_nothing(s, p, ev)) { ok = true; break; }
             if (end && mono_ms() >= end) { errno = ETIMEDOUT; break; }
         }
         in_blocking = cancel_blocking = false;
@@ -1242,7 +1316,7 @@ static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
     /* alertable, as Windows' blocking calls are: queued user APCs run (unregistered: they may close
        the socket or end the thread) and the wait goes on for the rest of its time (bug: APCs waited
        until the call returned, so an accept that an APC was to satisfy hung) */
-    tt_thread *me = tt_current_or_null();
+    tt_thread *me = alertable ? w.t : nullptr;
     uint64_t end = ms ? mono_ms() + ms : 0;
     for (;;) {
         int fd = waiter_add(s, &w, cfd);
@@ -1257,9 +1331,9 @@ static bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms)
         if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
         waiter_remove(s, &w);
         if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; return false; }
-        if (r > 0) return true;
-        if (r == 0 || e != EINTR) { errno = ETIMEDOUT; return false; }
-        if (me && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
+        if (r > 0) { if (!udp_err_nothing(s, p, ev)) return true; }
+        else if (r == 0 || e != EINTR) { errno = ETIMEDOUT; return false; }
+        else if (me && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
         if (end && mono_ms() >= end) { errno = ETIMEDOUT; return false; }
     }
 }
@@ -1270,7 +1344,7 @@ void tt_sock_apc_kick(tt_thread *t)
     if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
 }
 /* blocking or non-blocking receive into an iovec list */
-static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
+static ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true)
 {
     ssize_t n;
     if (udp_icmp_recv_pending(r.s)) { int e = errno; reenable(r.s, WS_FD_READ | WS_FD_OOB); errno = e; return -1; }
@@ -1279,8 +1353,8 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
         if (n >= 0) break;
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
-        if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
+        if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || r.s->nonblock) break;   /* a reset a wait or poll found */
+        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) break;
     }
     int e = errno;
     if (n >= 0 && r.s->state == ST_CONNECTING) set_state(r.s, ST_CONNECTED);
@@ -1289,7 +1363,7 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
     return n;
 }
 /* blocking stream sends return once everything is buffered */
-static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr)
+static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr, bool alertable = true)
 {
     size_t total = 0, sent = 0;
     for (int i = 0; i < niov; i++) total += iov[i].iov_len;
@@ -1310,7 +1384,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
         if (errno == EINTR || udp_icmp_send(r.s, r.fd, errno)) continue;
         if (errno == EAGAIN) {
             if (r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE); errno = EAGAIN; return -1; }
-            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
+            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }
             continue;
         }
         if (sent) break;
@@ -1337,8 +1411,9 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     }
     iovec v = { buf, n };
     ssize_t k;
-    if (write) k = do_sendmsg(r, &v, 1, nullptr, 0, 0);
-    else { msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; k = do_recvmsg(r, &m, 0); }
+    /* a synchronous ReadFile/WriteFile is not alertable on Windows: APCs wait */
+    if (write) k = do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false);
+    else { msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; k = do_recvmsg(r, &m, 0, false); }
     if (k < 0) { fail(); return 0; }
     if (done) *done = (DWORD)k;
     return 1;
@@ -1888,7 +1963,10 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     case K_RAW: { socklen_t n = (socklen_t)*len; if (getsockopt(s, hl, ho, val, &n)) return fail(); *len = (int)n; return 0; }
     case K_INT: {
-        if (host_int(hl, ho, &v)) return SOCKET_ERROR;
+        /* a UDP socket's ICMP errors are no socket error on Windows (a port unreachable is the next
+           receive's reset): taken with the error queue (bug: the read left the queue, POLLERR for good) */
+        if (ho == SO_ERROR && hl == SOL_SOCKET && is_udp(r.s)) { udp_note(r.s, udp_errq_take(s, 0).cls); v = 0; }
+        else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_ERROR && hl == SOL_SOCKET && v) v = errno_to_wsa(v);
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF)) v /= 2;   /* Linux reports doubled buffer sizes */
@@ -1995,26 +2073,44 @@ static WINAPI int tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
 typedef struct { UINT fd_count; SOCKET fd_array[64]; } WS_FD_SET;
 typedef struct { LONG tv_sec, tv_usec; } WS_TIMEVAL;
 
-/* poll() for select/WSAPoll: an ignored UDP port unreachable (udp_drop_icmp) is no readiness, and
- * the wait goes on for the rest of the timeout when nothing else is ready */
-static int poll_sockets(pollfd *p, tt_sock *const *socks, size_t n, int ms)
+/* a small array of srefs: on the stack up to 8 */
+struct sref_array {
+    sref small[8]; std::unique_ptr<sref[]> big; sref *p;
+    explicit sref_array(size_t n) : p(small) { if (n > 8) { big.reset(new sref[n]); p = big.get(); } }
+};
+/* poll() for select/WSAPoll. The sockets stay pinned (their fds open, the numbers unused) and, while it
+ * sleeps, registered as waiters: a closesocket from another thread or from an APC ends the wait, and
+ * gone[i] reports that socket (bug: the pin dropped right after the fd was copied, so poll slept on a
+ * dead descriptor or reported a reused one's readiness for the closed socket). A UDP error that is
+ * nothing on Windows (udp_poll_err) is no readiness, and the wait goes on for the rest of the timeout
+ * when nothing else is ready. */
+static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
 {
+    auto sk = [&](size_t i) -> tt_sock * { return p[i].fd >= 0 ? refs[i].s : nullptr; };
     uint64_t end = ms > 0 ? mono_ms() + (uint64_t)ms : 0;
-    /* an error udp_drop_icmp took from the host socket stays readiness until a receive reports it
-       (bug: the second select before that receive no longer saw the socket readable) */
-    bool stashed = false;
-    for (size_t i = 0; i < n; i++) if (socks[i] && __atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED)) { stashed = true; break; }
-    if (stashed) ms = 0;
+    /* a reset found before (by a send, a wait) is readiness until a receive reports it (bug: select said
+       not readable while recv failed) */
+    bool pend = false;
+    for (size_t i = 0; i < n; i++) if (tt_sock *s = sk(i); s && (p[i].events & POLLIN) && is_udp(s) && udp_readable_pending(s)) { pend = true; break; }
+    if (pend) ms = 0;
     /* alertable like wait_fd: APCs run while it waits and the wait goes on (Wine sock.c test_select:
        an APC queued before a select that times out runs, one before a select that is ready at once
        does not) */
-    tt_thread *me = ms ? tt_current_or_null() : nullptr;
+    tt_thread *me = ms ? sock_thread() : nullptr;
     sigset_t open, m;
-    if (me) { sockwake_prepare(); sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE); pthread_sigmask(SIG_BLOCK, &m, &open); sigdelset(&open, SIG_SOCKWAKE); }
+    sock_waiter wsmall[8]; std::unique_ptr<sock_waiter[]> wbig; sock_waiter *w = wsmall;
+    if (me) {
+        sockwake_prepare(); sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE); pthread_sigmask(SIG_BLOCK, &m, &open); sigdelset(&open, SIG_SOCKWAKE);
+        if (n > 8) { wbig.reset(new sock_waiter[n]); w = wbig.get(); }
+    }
+    auto unregister = [&](size_t k) { for (size_t i = 0; i < k; i++) if (sk(i)) waiter_remove(sk(i), &w[i]); };
     for (;;) {
         int r;
         for (;;) {
             if (!me) { r = poll(p, n, ms); if (r < 0 && errno == EINTR) continue; break; }
+            size_t k = 0;
+            for (; k < n; k++) if (tt_sock *s = sk(k)) { w[k] = { nullptr, sockwake_tid, false, s, nullptr, me }; if (waiter_add(s, &w[k], p[k].fd) < 0) break; }
+            if (k < n) { unregister(k); r = 0; break; }   /* closed meanwhile: gone below */
             timespec ts, *tp = nullptr;
             if (ms >= 0) { ts = { ms / 1000, (long)(ms % 1000) * 1000000 }; tp = &ts; }
             __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
@@ -2022,19 +2118,29 @@ static int poll_sockets(pollfd *p, tt_sock *const *socks, size_t n, int ms)
             else r = ppoll(p, n, tp, &open);
             int e = errno;
             __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
+            unregister(n);   /* before APCs run: they may close a socket or end the thread */
+            bool aborted = false;
+            for (size_t i = 0; i < n; i++) if (sk(i) && __atomic_load_n(&w[i].aborted, __ATOMIC_ACQUIRE)) aborted = true;
+            if (aborted) { r = 0; break; }
             if (r >= 0 || e != EINTR) { errno = e; break; }
             if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
             if (ms > 0) { uint64_t now = mono_ms(); if (now >= end) { r = 0; break; } ms = (int)(end - now); }
         }
         if (r < 0) return r;
-        if (stashed)
+        /* a socket closed while it was polled (its fd retired, still ours: no foreign readiness) */
+        bool any_gone = false;
+        for (size_t i = 0; i < n; i++)
+            if (tt_sock *s = sk(i); s && __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE) != p[i].fd) { gone[i] = true; any_gone = true; p[i].revents = 0; }
+        if (any_gone) { int c = 0; for (size_t i = 0; i < n; i++) c += gone[i] || p[i].revents; return c; }
+        if (pend)
             for (size_t i = 0; i < n; i++)
-                if (socks[i] && __atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED)) { if (!p[i].revents) r++; p[i].revents |= POLLERR; }
+                if (tt_sock *s = sk(i); s && is_udp(s) && udp_readable_pending(s) && (p[i].events & POLLIN) && !(p[i].revents & POLLIN)) { if (!p[i].revents) r++; p[i].revents |= POLLIN; }
         if (r <= 0) return r;
         int dropped = 0;
         for (size_t i = 0; i < n; i++)
-            if ((p[i].revents & (POLLERR | POLLIN)) == POLLERR && socks[i] && !__atomic_load_n(&socks[i]->udp_err, __ATOMIC_RELAXED) && udp_drop_icmp(socks[i], p[i].fd)) {
+            if ((p[i].revents & (POLLERR | POLLIN)) == POLLERR && sk(i) && is_udp(sk(i))) {
                 p[i].revents &= ~POLLERR;
+                if (udp_poll_err(sk(i), p[i].fd) && (p[i].events & POLLIN)) p[i].revents |= POLLIN;
                 if (!p[i].revents) dropped++;
             }
         if (dropped < r) return r - dropped;
@@ -2050,36 +2156,44 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         if (set && (!user_writable(set, sizeof set->fd_count) || !user_writable(set, sizeof set->fd_count + std::min<UINT>(set->fd_count, 64) * sizeof(SOCKET)))) return fault();
     if (tv && !user_readable(tv, sizeof *tv)) return fault();
     /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
-    std::vector<pollfd> pfd;
-    std::vector<SOCKET> sock;
-    std::vector<int> owner;   /* bitmask of which sets the socket came from */
-    std::vector<tt::Ref> refs;
-    std::vector<tt_sock *> socks;
+    size_t cap = 0;
+    for (WS_FD_SET *set : { rs, ws, es }) if (set) cap += std::min<UINT>(set->fd_count, 64);
+    pollfd psmall[8]; std::vector<pollfd> pbig;
+    SOCKET ssmall[8]; std::vector<SOCKET> sbig;
+    int osmall[8]; std::vector<int> obig;
+    bool gsmall[8] = {}; std::vector<char> gbig;
+    pollfd *pfd = psmall; SOCKET *sock = ssmall; int *owner = osmall; bool *gone = gsmall;   /* owner: bitmask of which sets the socket came from */
+    if (cap > 8) { pbig.resize(cap); sbig.resize(cap); obig.resize(cap); gbig.assign(cap, 0); pfd = pbig.data(); sock = sbig.data(); owner = obig.data(); gone = (bool *)gbig.data(); }
+    sref_array refs(cap);
+    size_t cnt = 0;
     bool bad = false;
     auto add = [&](WS_FD_SET *set, int bit, short ev) {
         if (!set) return;
         for (UINT i = 0; i < set->fd_count && i < 64; i++) {
             SOCKET s = set->fd_array[i];
             size_t k = 0;
-            for (; k < sock.size(); k++) if (sock[k] == s) break;
-            if (k == sock.size()) {
-                sref r;
-                if (!r.get(s)) { bad = true; return; }
-                pfd.push_back({ r.fd, 0, 0 }); sock.push_back(s); owner.push_back(0); socks.push_back(r.s); refs.push_back(std::move(r.o));
+            for (; k < cnt; k++) if (sock[k] == s) break;
+            if (k == cnt) {
+                if (!refs.p[k].get(s)) { bad = true; return; }
+                pfd[k] = { refs.p[k].fd, 0, 0 }; sock[k] = s; owner[k] = 0; cnt++;
             }
             pfd[k].events |= ev; owner[k] |= bit;
         }
     };
     add(rs, 1, POLLIN); add(ws, 2, POLLOUT); add(es, 4, POLLPRI);
     if (bad) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-    if (pfd.empty()) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no sockets at all, also with a timeout (bug: it slept) */
+    if (!cnt) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no sockets at all, also with a timeout (bug: it slept) */
     int ms = tv ? (int)(tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000) : -1;
-    if (poll_sockets(pfd.data(), socks.data(), pfd.size(), ms) < 0) return fail();
+    if (poll_sockets(pfd, refs.p, cnt, ms, gone) < 0) return fail();
+    /* a socket closed during the select: readable when it is in the read set, else the select fails
+       with WSAENOTSOCK (Windows, Wine sock.c test_select "close the socket currently being selected") */
+    for (size_t i = 0; i < cnt; i++)
+        if (gone[i]) { if (owner[i] & 1) pfd[i].revents = POLLIN; else { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; } }
     int total = 0;
     auto rebuild = [&](WS_FD_SET *set, int bit, short mask) {
         if (!set) return;
         UINT k = 0;
-        for (size_t i = 0; i < pfd.size(); i++)
+        for (size_t i = 0; i < cnt; i++)
             if ((owner[i] & bit) && (pfd[i].revents & mask)) { set->fd_array[k++] = sock[i]; total++; }
         set->fd_count = k;
     };
@@ -2111,13 +2225,11 @@ static WINAPI int tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: an empty array slept for the timeout and succeeded */
     if ((size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, n * sizeof *fds, SIZE_MAX)) return fault();
     std::vector<pollfd> p(n);
-    std::vector<tt::Ref> refs(n);
-    std::vector<tt_sock *> socks(n);
+    std::vector<char> gone(n);
+    sref_array refs(n);
     for (ULONG i = 0; i < n; i++) {
-        sref r;
+        sref &r = refs.p[i];
         p[i].fd = fds[i].fd != INVALID_SOCKET && r.get(fds[i].fd) ? r.fd : -1;
-        socks[i] = p[i].fd >= 0 ? r.s : nullptr;
-        refs[i] = std::move(r.o);
         short ev = 0;
         if (fds[i].events & WP_RDNORM) ev |= POLLIN;
         if (fds[i].events & WP_RDBAND) ev |= POLLRDBAND;
@@ -2126,12 +2238,12 @@ static WINAPI int tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (fds[i].events & WP_WRBAND) ev |= POLLWRBAND;
         p[i].events = ev;
     }
-    int r = poll_sockets(p.data(), socks.data(), n, timeout);
+    int r = poll_sockets(p.data(), refs.p, n, timeout, (bool *)gone.data());
     if (r < 0) return fail();
     r = 0;
     for (ULONG i = 0; i < n; i++) {
         short re = 0, h = p[i].revents;
-        if (fds[i].fd != INVALID_SOCKET && p[i].fd < 0) re |= WP_NVAL;
+        if (fds[i].fd != INVALID_SOCKET && (p[i].fd < 0 || gone[i])) re |= WP_NVAL;   /* closed during the poll too (Wine sock.c test_poll) */
         if (h & POLLIN) re |= WP_RDNORM;
         if (h & POLLRDBAND) re |= WP_RDBAND;
         if (h & POLLPRI) re |= WP_PRI;
@@ -4515,17 +4627,6 @@ static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
 static WINAPI int tt_EnumProtocolsA(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, false); }
 static WINAPI int tt_EnumProtocolsW(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, true); }
 
-/* the test hook (TITANIA_TEST_HOOKS=1): a datagram socket error as udp_drop_icmp stashes it when a poll
- * finds the host socket in error with SIO_UDP_CONNRESET off (no loopback way makes such an ICMP error) */
-static WINAPI int tt_TitaniaTestSockStashError(SOCKET h, int host_errno)
-{
-    const char *e = getenv("TITANIA_TEST_HOOKS");
-    if (!e || e[0] != '1') return -1;
-    sref r; if (!r.get(h) || r.s->type != SOCK_DGRAM) return -1;
-    __atomic_store_n(&r.s->udp_err, host_errno, __ATOMIC_RELAXED);
-    return 0;
-}
-TT_EXPORTS("ws2_32", ws2_32_testhooks, TT_X(TitaniaTestSockStashError))
 TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSAStartup), TT_X(WSACleanup), TT_X(WSAGetLastError), TT_X(WSASetLastError), TT_X(socket), TT_X(WSASocketW), TT_X(WSASocketA),
     TT_X(closesocket), TT_X(shutdown), TT_X(bind), TT_X(listen), TT_X(accept), TT_X(WSAAccept), TT_X(connect), TT_X(WSAConnect), TT_X(send), TT_X(recv), TT_X(sendto),

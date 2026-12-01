@@ -2316,6 +2316,7 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
     tt_thread *t = tt_current();
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->exit_jmp) siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */
@@ -2856,7 +2857,10 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     } else {
         suspend_thread(t, true);
         /* it may have ended by itself meanwhile (its exit code stays) */
-        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) tt_thread_terminated_at_exit(t, code);
+        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            tt_thread_terminated_at_exit(t, code);
+            if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
+        }
     }
     pthread_mutex_unlock(&suspend_lock);
     drop_live(t, code);

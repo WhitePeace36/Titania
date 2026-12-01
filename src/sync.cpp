@@ -837,6 +837,9 @@ void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     __atomic_store_n(pp, a, __ATOMIC_RELEASE);
     unlk(&t->apc_lock);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* pairs with the waiter's sock_wait store before it looks at apcs */
+    /* (The kick may land after the waiter cleared sock_wait: SIG_SOCKWAKE stays blocked outside the
+       Winsock ppolls, so it costs one spurious EINTR in the thread's next Winsock wait, which retries.
+       Nothing may unblock that signal elsewhere.) */
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }

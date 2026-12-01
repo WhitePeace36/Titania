@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -336,42 +337,6 @@ static void close_fd_reuse(void)
     SetThreadAffinityMask(GetCurrentThread(), old_mask);
     closesocket(rcv);
 }
-/* bug (topic 81 review follow-up): with SIO_UDP_CONNRESET off, an error other than port unreachable
- * that select took from the host socket was readable once; a second select before the receive that
- * reports it said not readable. (No loopback way makes such an ICMP error: the test hook stashes one
- * as select does.) */
-static void stashed_error_readable(void)
-{
-    int (WINAPI *stash)(SOCKET, int) = (void *)GetProcAddress(GetModuleHandleA("ws2_32.dll"), "TitaniaTestSockStashError");
-    CHECK(stash != NULL);
-    if (!stash) return;
-    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in a = loopback(0);
-    BOOL off = FALSE; DWORD size;
-    CHECK(!bind(u, (struct sockaddr *)&a, sizeof a));
-    CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &size, NULL, NULL));
-    CHECK(stash(u, 113) == 0);   /* EHOSTUNREACH */
-    for (int i = 0; i < 2; i++) {
-        fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 2, 0 };
-        DWORD t0 = GetTickCount();
-        CHECK(select(0, &rs, NULL, NULL, &tv) == 1 && rs.fd_count == 1);
-        CHECK(GetTickCount() - t0 < 1000);   /* at once, not after the timeout */
-        WSAPOLLFD pf = { u, POLLRDNORM, 0 };
-        CHECK(WSAPoll(&pf, 1, 2000) == 1 && (pf.revents & POLLERR));
-    }
-    u_long one = 1; char buf[8];
-    CHECK(!ioctlsocket(u, FIONBIO, &one));
-    EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAEHOSTUNREACH);   /* reported once */
-    EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAEWOULDBLOCK);
-    fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 50000 };
-    CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
-    /* not a datagram socket, a bad handle: the hook refuses */
-    SOCKET t = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(stash(t, 113) == -1);
-    CHECK(stash((SOCKET)0xdead0, 113) == -1);
-    closesocket(t); closesocket(u);
-}
-
 /* bug (round 2): blocking Winsock calls were not alertable; Windows runs queued user APCs while
  * accept/recv/connect/select wait and then goes on waiting (Wine sock.c test_accept, test_select) */
 struct apc_accept { HANDLE go; struct sockaddr_in a; SOCKET c; LONG calls; DWORD tid; };
@@ -598,6 +563,231 @@ static void udp_unconnected_unreachable(void)
     CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
     EXPECT_ERR(recv(u, b, sizeof b, 0), WSAEWOULDBLOCK);
     closesocket(u);
+}
+
+/* CPU time this thread used, in ms */
+static DWORD thread_cpu_ms(void)
+{
+    FILETIME c, e, k, u; GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+    ULONGLONG t = ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
+    return (DWORD)(t / 10000);
+}
+/* the socket has nothing to report: select and WSAPoll say so, and a blocking recv sleeps its timeout */
+static void udp_quiet(SOCKET u, int line)
+{
+    fd_set rs, es; FD_ZERO(&rs); FD_ZERO(&es); FD_SET(u, &rs); FD_SET(u, &es); struct timeval tv = { 0, 100000 };
+    int r = select(0, &rs, NULL, &es, &tv);
+    if (r) printf("line %d: select %d\n", line, r);
+    CHECK(r == 0);
+    WSAPOLLFD pf = { u, POLLRDNORM, 0 };
+    r = WSAPoll(&pf, 1, 50);
+    if (r) printf("line %d: WSAPoll %d revents %#x\n", line, r, pf.revents);
+    CHECK(r == 0);
+    u_long zero = 0; DWORD to = 300; char b[8];
+    CHECK(!ioctlsocket(u, FIONBIO, &zero));
+    CHECK(!setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to));
+    DWORD t0 = GetTickCount(), c0 = thread_cpu_ms();
+    r = recv(u, b, sizeof b, 0);
+    DWORD el = GetTickCount() - t0, cpu = thread_cpu_ms() - c0;
+    if (r != SOCKET_ERROR || WSAGetLastError() != WSAETIMEDOUT || el < 250 || cpu > 150) printf("line %d: recv %d error %d after %lu ms, cpu %lu ms\n", line, r, WSAGetLastError(), el, cpu);
+    CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT);
+    CHECK(el >= 250);
+    CHECK(cpu < 150);   /* slept (bug: spun on POLLERR at 100 % of a core) */
+    to = 0; setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to);
+}
+/* bug (round 2 review F1): IP_RECVERR queues every error on the host socket's error queue, and poll
+ * reports POLLERR while that is not empty; a failed sendto of a too large datagram, or the program's
+ * getsockopt(SO_ERROR) after a port unreachable, left it there: a blocking recv spun, select said
+ * readable and in error on every call */
+static void udp_errors_drained(void)
+{
+    for (int v6 = 0; v6 < 2; v6++) {
+        SOCKET u = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+        SOCKADDR_STORAGE to; int tl;
+        memset(&to, 0, sizeof to);
+        if (v6) { struct sockaddr_in6 *a6 = (void *)&to; a6->sin6_family = AF_INET6; a6->sin6_addr = in6addr_loopback; a6->sin6_port = htons(unused_udp_port()); tl = sizeof *a6; }
+        else { *(struct sockaddr_in *)&to = loopback(unused_udp_port()); tl = sizeof(struct sockaddr_in); }
+        static char big[65530];
+        EXPECT_ERR(sendto(u, big, v6 ? 65530 : 65508, 0, (struct sockaddr *)&to, tl), WSAEMSGSIZE);
+        udp_quiet(u, __LINE__);
+        /* the program reads SO_ERROR after a port unreachable: the reset is still the next receive's */
+        CHECK(sendto(u, "ping", 4, 0, (struct sockaddr *)&to, tl) == 4);
+        Sleep(50);
+        int err = 0xdead, len = sizeof err;
+        CHECK(!getsockopt(u, SOL_SOCKET, SO_ERROR, (char *)&err, &len) && len == 4);
+        char b[8];
+        EXPECT_ERR(recv(u, b, sizeof b, 0), WSAECONNRESET);
+        udp_quiet(u, __LINE__);
+        /* the same with SIO_UDP_CONNRESET off: nothing at all */
+        BOOL off = FALSE; DWORD size;
+        CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &size, NULL, NULL));
+        EXPECT_ERR(sendto(u, big, v6 ? 65530 : 65508, 0, (struct sockaddr *)&to, tl), WSAEMSGSIZE);
+        udp_quiet(u, __LINE__);
+        closesocket(u);
+    }
+}
+
+static USHORT ip_csum(const void *p, int n)
+{
+    const UCHAR *b = p; ULONG s = 0;
+    for (int i = 0; i + 1 < n; i += 2) s += (ULONG)b[i] << 8 | b[i + 1];
+    if (n & 1) s += (ULONG)b[n - 1] << 8;
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return htons((USHORT)~s);
+}
+/* an ICMP error about a datagram from port sport to dport on 127.0.0.1, as a router would send it */
+static void send_icmp_error(SOCKET raw, UCHAR type, UCHAR code, USHORT sport, USHORT dport)
+{
+    UCHAR pkt[36] = { 0 };
+    pkt[0] = type; pkt[1] = code;
+    if (type == 3 && code == 4) { pkt[6] = 0x05; pkt[7] = 0xdc; }   /* next-hop MTU 1500 */
+    UCHAR *ip = pkt + 8;
+    ip[0] = 0x45; ip[3] = 28 + 4; ip[8] = 64; ip[9] = IPPROTO_UDP;
+    ip[12] = 127; ip[15] = 1; ip[16] = 127; ip[19] = 1;
+    *(USHORT *)(ip + 10) = ip_csum(ip, 20);
+    UCHAR *udp = ip + 20;
+    *(USHORT *)udp = htons(sport); *(USHORT *)(udp + 2) = htons(dport); udp[5] = 12;
+    *(USHORT *)(pkt + 2) = ip_csum(pkt, sizeof pkt);
+    struct sockaddr_in a = loopback(0);
+    CHECK(sendto(raw, (char *)pkt, sizeof pkt, 0, (struct sockaddr *)&a, sizeof a) == sizeof pkt);
+}
+/* bug (round 2 review F2): with IP_RECVERR every ICMP error became the socket's error, so one host
+ * unreachable (or TTL exceeded, fragmentation needed) failed the next sendto to another peer, or the
+ * next recvfrom, with WSAEHOSTUNREACH; Windows reports only port unreachable (the reset). Needs a raw
+ * socket (CAP_NET_RAW) to make the ICMP errors on loopback: skipped without one. */
+static void udp_soft_icmp(void)
+{
+    SOCKET raw = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (raw == INVALID_SOCKET) { printf("udp_soft_icmp: no raw socket (error %d), skipped\n", WSAGetLastError()); return; }
+    static const UCHAR soft[][2] = { { 3, 0 }, { 3, 1 }, { 3, 4 }, { 3, 13 }, { 11, 0 } };   /* net, host unreachable, frag needed, prohibited, TTL exceeded */
+    u_long one = 1; char b[8];
+    for (int connreset = 1; connreset >= 0; connreset--) {
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, 0), peer = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in ua = loopback(0), pa = loopback(0); int n = sizeof ua;
+        CHECK(!bind(u, (struct sockaddr *)&ua, sizeof ua)); getsockname(u, (struct sockaddr *)&ua, &n);
+        n = sizeof pa; CHECK(!bind(peer, (struct sockaddr *)&pa, sizeof pa)); getsockname(peer, (struct sockaddr *)&pa, &n);
+        BOOL on = connreset; DWORD size;
+        if (!connreset) CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &on, sizeof on, NULL, 0, &size, NULL, NULL));
+        CHECK(!ioctlsocket(u, FIONBIO, &one));
+        for (size_t i = 0; i < sizeof soft / sizeof *soft; i++) {
+            send_icmp_error(raw, soft[i][0], soft[i][1], ntohs(ua.sin_port), 9);
+            Sleep(30);
+            /* the next sendto to another peer goes out */
+            int r = sendto(u, "x", 1, 0, (struct sockaddr *)&pa, sizeof pa);
+            if (r != 1) printf("ICMP %d/%d: sendto %d error %d\n", soft[i][0], soft[i][1], r, WSAGetLastError());
+            CHECK(r == 1);
+            CHECK(recv(peer, b, sizeof b, 0) == 1);
+            send_icmp_error(raw, soft[i][0], soft[i][1], ntohs(ua.sin_port), 9);
+            Sleep(30);
+            /* nothing to receive: WSAEWOULDBLOCK, and nothing readable */
+            r = recv(u, b, sizeof b, 0);
+            if (r != SOCKET_ERROR || WSAGetLastError() != WSAEWOULDBLOCK) printf("ICMP %d/%d: recv %d error %d\n", soft[i][0], soft[i][1], r, WSAGetLastError());
+            CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+            fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 50000 };
+            CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
+            CHECK(!ioctlsocket(u, FIONBIO, &one));
+        }
+        /* a port unreachable is the reset (once), with SIO_UDP_CONNRESET on */
+        send_icmp_error(raw, 3, 3, ntohs(ua.sin_port), 9);
+        Sleep(30);
+        if (connreset) EXPECT_ERR(recv(u, b, sizeof b, 0), WSAECONNRESET);
+        EXPECT_ERR(recv(u, b, sizeof b, 0), WSAEWOULDBLOCK);
+        closesocket(u); closesocket(peer);
+    }
+    closesocket(raw);
+}
+
+/* bug (round 2 review F3): a thread terminated (or ended with ExitThread from an APC) inside a
+ * blocking call kept the socket's fd pinned for good: closesocket sent no FIN and a listening port
+ * stayed bound until the process ended */
+static DWORD WINAPI blocked_recv(void *p) { char b[4]; recv((SOCKET)p, b, sizeof b, 0); return 0; }
+static DWORD WINAPI blocked_accept(void *p) { accept((SOCKET)p, NULL, NULL); return 0; }
+static void WINAPI exit_apc(ULONG_PTR p) { ExitThread((DWORD)p); }
+static void terminate_in_call(void)
+{
+    for (int how = 0; how < 2; how++) {
+        SOCKET c, srv; tcp_pair(&c, &srv);
+        HANDLE t = CreateThread(NULL, 0, blocked_recv, (void *)srv, 0, NULL);
+        Sleep(100);
+        if (how == 0) CHECK(TerminateThread(t, 7));
+        else CHECK(QueueUserAPC(exit_apc, t, 7));
+        CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+        DWORD code = 0; CHECK(GetExitCodeThread(t, &code) && code == 7);
+        CloseHandle(t);
+        CHECK(!closesocket(srv));
+        DWORD to = 2000; char b[4];
+        CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to));
+        int r = recv(c, b, sizeof b, 0);
+        if (r) printf("terminate_in_call %d: peer recv %d error %d\n", how, r, WSAGetLastError());
+        CHECK(r == 0);   /* the FIN */
+        closesocket(c);
+        /* a listening socket: its port is free again after closesocket */
+        struct sockaddr_in a; SOCKET l = listener(&a);
+        t = CreateThread(NULL, 0, blocked_accept, (void *)l, 0, NULL);
+        Sleep(100);
+        if (how == 0) CHECK(TerminateThread(t, 7));
+        else CHECK(QueueUserAPC(exit_apc, t, 7));
+        CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        CHECK(!closesocket(l));
+        SOCKET l2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        r = bind(l2, (struct sockaddr *)&a, sizeof a);
+        if (r) printf("terminate_in_call %d: bind again %d error %d\n", how, r, WSAGetLastError());
+        CHECK(!r && !listen(l2, 1));
+        closesocket(l2);
+    }
+}
+
+/* bug (round 2 review F7): a synchronous ReadFile on a socket ran queued APCs while it waited; on
+ * Windows only the Winsock calls are alertable */
+static DWORD WINAPI send_later(void *p) { Sleep(200); send((SOCKET)p, "r", 1, 0); return 0; }
+static void readfile_not_alertable(void)
+{
+    SOCKET c, srv; tcp_pair(&c, &srv);
+    LONG calls = 0; char b[4]; DWORD n = 0;
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), (ULONG_PTR)&calls));
+    HANDLE t = CreateThread(NULL, 0, send_later, (void *)srv, 0, NULL);
+    CHECK(ReadFile((HANDLE)c, b, sizeof b, &n, NULL) && n == 1 && b[0] == 'r');
+    CHECK(calls == 0);
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && calls == 1);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    closesocket(c); closesocket(srv);
+}
+
+/* bug (round 2 review F4): select and WSAPoll dropped their hold on the sockets before they slept, so a
+ * closesocket from another thread or an APC left them polling a dead (or reused) descriptor until the
+ * timeout. Windows: a socket closed during select is readable when it is in the read set, else the
+ * select fails with WSAENOTSOCK; WSAPoll reports POLLNVAL (Wine sock.c test_select, test_poll). */
+static DWORD WINAPI close_after(void *p) { Sleep(200); closesocket((SOCKET)p); return 0; }
+static void WINAPI close_apc(ULONG_PTR p) { closesocket((SOCKET)p); }
+static void select_close(void)
+{
+    for (int mode = 0; mode < 6; mode++) {   /* select read+except, select except, WSAPoll; closed by a thread, then by an APC */
+        SOCKET c, srv; tcp_pair(&c, &srv);
+        HANDLE t = NULL;
+        if (mode < 3) t = CreateThread(NULL, 0, close_after, (void *)c, 0, NULL);
+        else CHECK(QueueUserAPC(close_apc, GetCurrentThread(), (ULONG_PTR)c));
+        DWORD t0 = GetTickCount();
+        int r, kind = mode % 3;
+        if (kind < 2) {
+            fd_set rs, es; FD_ZERO(&rs); FD_ZERO(&es); FD_SET(c, &es);
+            if (!kind) FD_SET(c, &rs);
+            struct timeval tv = { 5, 0 };
+            WSASetLastError(0xdeadbeef);
+            r = select(0, kind ? NULL : &rs, NULL, &es, &tv);
+            if (!kind) { CHECK(r == 1); CHECK(rs.fd_count == 1 && rs.fd_array[0] == c); CHECK(es.fd_count == 0); }
+            else { CHECK(r == SOCKET_ERROR); CHECK(WSAGetLastError() == WSAENOTSOCK); }
+        } else {
+            WSAPOLLFD pf = { c, POLLRDNORM, (SHORT)0xdead };
+            r = WSAPoll(&pf, 1, 5000);
+            CHECK(r == 1); CHECK(pf.revents == POLLNVAL);
+        }
+        DWORD el = GetTickCount() - t0;
+        if (el >= 2000) printf("select_close %d: %d after %lu ms\n", mode, r, el);
+        CHECK(el < 2000);   /* at the close, not at the timeout */
+        if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
+        closesocket(srv);
+    }
 }
 
 /* ------------------------------------------------------------------ address text, host name */
@@ -1104,31 +1294,39 @@ static void ioctl_completion(void)
     closesocket(s);
 }
 
+/* SOCKROBUST_ONLY=name runs that test alone (after the setup) */
+#define RUN(f) do { if (!only || !strcmp(only, #f)) f(); } while (0)
 int main(void)
 {
-    not_initialised();
+    const char *only = getenv("SOCKROBUST_ONLY");
+    setvbuf(stdout, NULL, _IONBF, 0);   /* the lines so far also when a hang is killed */
+    RUN(not_initialised);
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
-    option_pointers();
-    ioctl_pointers();
-    poll_select_pointers();
-    address_pointers();
-    close_wakes_blocked();
-    last_close_wakes_blocked();
-    close_race();
-    udp_port_unreachable();
-    udp_unconnected_unreachable();
-    close_fd_reuse();
-    blocking_calls_alertable();
-    stashed_error_readable();
-    address_text();
-    address_text_windows();
-    socket_state();
-    overlapped_result();
-    overlapped_result_race();
-    buffer_arrays();
-    connect_checks();
-    ioctl_completion();
-    hook_thread_exit();
+    RUN(option_pointers);
+    RUN(ioctl_pointers);
+    RUN(poll_select_pointers);
+    RUN(address_pointers);
+    RUN(close_wakes_blocked);
+    RUN(last_close_wakes_blocked);
+    RUN(close_race);
+    RUN(udp_port_unreachable);
+    RUN(udp_unconnected_unreachable);
+    RUN(close_fd_reuse);
+    RUN(blocking_calls_alertable);
+    RUN(udp_errors_drained);
+    RUN(udp_soft_icmp);
+    RUN(terminate_in_call);
+    RUN(select_close);
+    RUN(readfile_not_alertable);
+    RUN(address_text);
+    RUN(address_text_windows);
+    RUN(socket_state);
+    RUN(overlapped_result);
+    RUN(overlapped_result_race);
+    RUN(buffer_arrays);
+    RUN(connect_checks);
+    RUN(ioctl_completion);
+    RUN(hook_thread_exit);
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

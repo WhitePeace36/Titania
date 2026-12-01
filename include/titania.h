@@ -374,6 +374,8 @@ typedef struct tt_thread {
     struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
     int in_alertable;
     uint32_t sock_wait;             /* 1 while in a blocking Winsock wait (ws2_32.cpp): an APC kicks it with a signal */
+    void *sock_pins;                /* Winsock calls in flight on this thread (ws2_32.cpp sref) and its registered waits: */
+    void *sock_waiters;             /* released when it is terminated or exits from inside one (tt_sock_thread_gone) */
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
@@ -696,6 +698,7 @@ static inline int tt_dlclose_ns(void *h) { tt_nosuspend_enter(); int r = dlclose
 #define dlclose(h) tt_dlclose_ns(h)
 /* sockets (ws2_32.cpp): SOCKET values are handles of TT_OBJ_FILE objects with u.file.sock set */
 void tt_sock_destroy(tt_object *o);
+void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop its Winsock pins and waits */
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
 /* CancelIo(Ex): true if an operation was cancelled; only: just those that thread issued (CancelIo) */
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
