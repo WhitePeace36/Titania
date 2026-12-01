@@ -266,7 +266,8 @@ static void address_text(void)
         { "3.4.5.6 ", 0x06050403 }, { "1.2.3", 0x03000201 }, { ".1.2.3", 0xffffffff }, { "1.2.3.0a", 0xffffffff },
         { "1.1.1.-2", 0xffffffff }, { "203569230", 0x4e38220c }, { "0x2134", 0x34210000 }, { "1234BEEF", 0xffffffff },
         { "017700000001", 0x0100007f }, { "0777", 0xff010000 }, { "::1", 0xffffffff }, { "1.2.3.256", 0xffffffff },
-        { "255.255.255.255", 0xffffffff }, { "", 0xffffffff },
+        { "255.255.255.255", 0xffffffff }, { "", 0xffffffff }, { " ", 0 }, { "\t", 0xffffffff }, { "1.2.3\t", 0x03000201 },
+        { "1.2.3\n9", 0x03000201 }, { "1.2.3\x01", 0xffffffff },
     };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
         WSASetLastError(0xdeadbeef);

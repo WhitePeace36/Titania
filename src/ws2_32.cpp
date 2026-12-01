@@ -2805,14 +2805,15 @@ static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
     return &serv_buf;
 }
 
-/* RtlIpv4StringToAddressA (not strict) up to a NUL or a space: "1.2.3 .4" is 1.2.0.3, " 1.2.3.4" and
+/* RtlIpv4StringToAddressA (not strict) up to a NUL or white space: "1.2.3 .4" is 1.2.0.3, " 1.2.3.4" and
    "1.2.3.4x" are INADDR_NONE (bug: inet_aton allowed leading blanks and NULL crashed) */
 NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr);   /* rtl.cpp */
 static WINAPI ULONG tt_inet_addr(const char *s)
 {
     if (!s) { set_wsa(WSAEFAULT); return 0xFFFFFFFFu; }
+    if (s[0] == ' ' && !s[1]) return 0;   /* Windows: a lone space is 0.0.0.0 */
     const char *t; uint32_t a;
-    if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && *t != ' ')) return 0xFFFFFFFFu;
+    if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
     return a;
 }
 static __thread char ntoa_buf[16];
