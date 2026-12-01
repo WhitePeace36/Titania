@@ -46,7 +46,9 @@ struct tt_lzx {
     tt_lzx &operator=(const tt_lzx &) = delete;
     bool init(int window_bits);   /* 15..21, from the folder's compression type (bits 8-12) */
     /* the block's n compressed bytes -> exactly ulen (<= 32768) bytes; false: corrupt data */
-    bool frame(const uint8_t *in, size_t n, uint8_t *out, size_t ulen);
+    bool frame(const uint8_t *in, size_t n, uint8_t *out, size_t ulen);   /* after a false: false for good */
+private:
+    bool frame_impl(const uint8_t *in, size_t n, uint8_t *out, size_t ulen);
 };
 
 /* a cabinet in memory */

@@ -35,9 +35,9 @@ struct Tree {
         int maxl = 0;
         for (int i = 0; i < n; i++) maxl = std::max<int>(maxl, len[i]);
         empty = maxl == 0;
-        bits = maxl;
-        if (empty) return true;
-        if (maxl > 16) return false;
+        if (empty) { bits = 0; return true; }
+        if (maxl > 16) { empty = true; bits = 0; table.clear(); return false; }
+        bits = maxl;   /* after the checks: bits and the table's size always agree */
         table.assign((size_t)1 << maxl, 0);
         uint32_t pos = 0, full = 1u << maxl;
         for (int l = 1; l <= maxl; l++)
@@ -85,6 +85,7 @@ struct Bits {
 } // namespace
 
 struct tt_lzx::state {
+    bool bad = false;   /* a frame failed */
     std::vector<uint8_t> win;
     uint32_t wsize = 0, wpos = 0;
     uint32_t R0 = 1, R1 = 1, R2 = 1;
@@ -152,7 +153,16 @@ static bool read_lengths(Bits &b, uint8_t *lens, int first, int last)
     return true;
 }
 
+/* review 73a F9: a frame that failed leaves the state half-updated (block size and type set, trees
+ * half built): every later frame of the folder fails too */
 bool tt_lzx::frame(const uint8_t *in, size_t n, uint8_t *out, size_t ulen)
+{
+    if (!s || s->bad) return false;
+    bool ok = frame_impl(in, n, out, ulen);
+    if (!ok) s->bad = true;
+    return ok;
+}
+bool tt_lzx::frame_impl(const uint8_t *in, size_t n, uint8_t *out, size_t ulen)
 {
     if (!s || !ulen || ulen > FRAME) return false;
     state &st = *s;
