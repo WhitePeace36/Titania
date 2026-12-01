@@ -230,7 +230,7 @@ private:
             v.freq = d.f0; v.f1 = d.f1; v.fcoef = expf(-(float)BLOCK / (d.sweep * rate_));
             v.tone = d.tone; v.noise = d.noise; v.hpa = 1.0f - d.bright; v.rng = 0x9E3779B9u ^ (note * 2654435761u) ^ age_;
             v.gain = 1.0f;
-            channel_gains(ch, &v.gl, &v.gr);
+            start_gains(v);
             return;
         }
         for (auto &v : v_) if (v.on && !v.drum && v.ch == c && v.note == note && !v.released) { v.released = true; v.stage = 2; v.rcoef = coef(0.015f); }
@@ -246,7 +246,17 @@ private:
         v.ratio = p.ratio;
         v.idx = p.index * (1.0f + 0.5f * velg) * (4294967296.0f / TWO_PI);
         v.icoef = p.itime > 0.0f ? coef(p.itime) : 1.0f;
-        channel_gains(ch, &v.gl, &v.gr);
+        start_gains(v);
+    }
+    /* a new voice starts at the gain voice_block ramps to (bug: it started at the bare channel gain,
+     * without velocity and the 0.25 headroom, so its first block ramped down from up to 4.4x: a click
+     * whose size depended on where the render calls split, which hid drum onsets behind the previous
+     * hit's tail) */
+    void start_gains(Voice &v) const
+    {
+        channel_gains(c_[v.ch], &v.gl, &v.gr);
+        float g = v.vel * v.gain * 0.25f;
+        v.gl *= g; v.gr *= g;
     }
     void note_off(unsigned c, unsigned note)
     {

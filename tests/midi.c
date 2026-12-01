@@ -738,6 +738,36 @@ static int test_jitter(int server)
     CHECK(off <= (server ? 4 : 2));
     return 0;
 }
+/* a drum hit starts at its own level (bug: a new voice's first block ramped down from the bare channel
+ * gain, up to 4.4x too loud for up to 0.7 ms: a click whose size depended on where the render calls
+ * split, which hid side-stick onsets behind the previous hit's tail in test_jitter) */
+static void test_attack_gain(void)
+{
+    HMIDIOUT h;
+    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    Sleep(100);
+    for (int i = 0; i < 6; i++) { midiOutShortMsg(h, 0x7F2599); Sleep(450); }   /* side stick, each after the last one died away */
+    midiOutClose(h);
+    CHECK(load_dump());
+    int hits = 0, bad = 0, from = 0, B = 32, W = pcm_rate / 1000;   /* B: the engine's block */
+    printf("midi: side stick, rms of its first %d frames / of the next %d:", B, 2 * W);
+    while (hits < 6) {
+        int on = -1;
+        for (int i = from; i < pcm_frames; i++) if (pcm[2 * i] != 0) { on = i; break; }
+        if (on < 0 || on + B + 2 * W > pcm_frames) break;
+        double a = 0, b = 0;
+        for (int i = on; i < on + B; i++) a += pcm[2 * i] * pcm[2 * i];
+        for (int i = on + B; i < on + B + 2 * W; i++) b += pcm[2 * i] * pcm[2 * i];
+        double r = b > 0 ? sqrt(a / B) / sqrt(b / (2 * W)) : 99;
+        printf(" %.2f", r);
+        if (r > 1.8) bad++;   /* the envelope decays 6 % in 2.7 ms; with the bug the first block averaged ~2.9x */
+        hits++;
+        from = on + pcm_rate * 2 / 5;   /* past this hit (its voice ends after 0.37 s), before the next one */
+    }
+    printf("\n");
+    CHECK(hits == 6);
+    CHECK(bad == 0);
+}
 /* M1: midiStreamPause ends the stream's sounding notes (bug: a held organ chord kept sounding) */
 static void test_pause_notes(void)
 {
@@ -898,7 +928,7 @@ int main(int argc, char **argv)
     else { test_caps(); test_open_close(); test_messages(); test_threads(); test_stream(); }
     if (GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path)) {
         test_sound();
-        if (!fluid) { test_jitter(0); test_pause_notes(); test_two_handles(); test_callback_stall(); }
+        if (!fluid) { test_attack_gain(); test_jitter(0); test_pause_notes(); test_two_handles(); test_callback_stall(); }
     } else printf("midi: TITANIA_MIDI_DUMP not set, rendered output not checked\n");
     test_tempo0();
     test_long_sysex();
