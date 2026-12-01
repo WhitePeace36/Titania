@@ -1028,15 +1028,24 @@ static void reap_threads(tt_thread *ended)
     tt_nosuspend_leave();
 }
 
+static int bind_delay_ms;   /* test hook: the next thread start sleeps this long right after publishing its tid */
 /* bind the calling host thread to t: GS, ids, stack bounds */
 static void thread_bind(tt_thread *t)
 {
     set_gs(t->teb);
+    /* Bound before the tid is published (review F1): SuspendThread signals as soon as it sees the tid, and a
+     * suspend_handler that finds no bound thread returns without acknowledging, so the suspender waited forever
+     * holding suspend_lock (and ExitProcess with it). tt_current() is valid once GS is set. */
+    bound_thread = t;
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
     stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
     sigaltstack(&ss, NULL);
     __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
-    bound_thread = t;
+    if (__builtin_expect(bind_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 20): widen the window after the tid store */
+        int ms = __atomic_exchange_n(&bind_delay_ms, 0, __ATOMIC_ACQ_REL);
+        struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+        while (ms > 0 && nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+    }
     tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);   /* tt_thread_id() callers waiting for a new thread to start */
     t->pthread = pthread_self();
     *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
@@ -2048,7 +2057,9 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
  * op 15: the size of that table.
  * op 16: from now on the end of the process stalls after the CRT streams were flushed (a registry save that never
  *       finishes): the watchdog ends it.
- * op 17: the flush of the CRT streams as exit() does it (arg 0) or as TerminateProcess, _exit and abort do (arg 1); 0. */
+ * op 17: the flush of the CRT streams as exit() does it (arg 0) or as TerminateProcess, _exit and abort do (arg 1); 0.
+ * op 20: the next thread that starts sleeps arg ms right after publishing its thread id (the window in which a
+ *       SuspendThread signal must already find it bound); 0. */
 extern "C" unsigned tt_susp_ret_probe(void);
 extern "C" void tt_susp_ret_plant(uintptr_t ra) { susp_ret_addr = ra; susp_ret_probing = true; }
 extern "C" void tt_susp_ret_planted(void) { susp_ret_probing = false; }
@@ -2183,6 +2194,7 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 15) return nret_adm;
     if (op == 16) { extern void tt_exit_stall_for_test(void); tt_exit_stall_for_test(); return 0; }
     if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
+    if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)

@@ -701,13 +701,50 @@ static DWORD WINAPI sl_watchdog(void *p)
 }
 static void WINAPI sl_pool_work(void *p, BOOLEAN fired) { (void)p; (void)fired; }
 static DWORD WINAPI sl_pool_item(void *p) { SetEvent((HANDLE)p); return 0; }
+static volatile LONG bind_ran; static volatile DWORD bind_result;
+static DWORD WINAPI bind_target(void *p) { (void)p; InterlockedIncrement(&bind_ran); return 0; }
+static DWORD WINAPI bind_suspender(void *p)
+{
+    if (p_region(20, 300) != 0) { bind_result = 98; SetEvent((HANDLE)p); return 0; }   /* the next thread start: the target's */
+    HANDLE h = CreateThread(NULL, 0, bind_target, NULL, 0, NULL);
+    DWORD r = SuspendThread(h);   /* its signal lands while the new thread sleeps after publishing its tid */
+    if (r == 0 && bind_ran) r = 99;   /* it ran its start routine although suspended */
+    bind_result = r;
+    SetEvent((HANDLE)p);
+    ResumeThread(h);
+    WaitForSingleObject(h, 5000);
+    CloseHandle(h);
+    return 0;
+}
 /* A thread that stays inside one of Titania's no-suspend regions (blocking I/O under a lock): the suspender
  * gives up waiting after 250 ms, and the thread stops itself when it comes out, before any program code. */
 static void test_regions(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
-    CHECK(p_region(9, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
+    CHECK(p_region(9, 0) == -1 && p_region(21, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
+
+    /* review F1: a thread bound its TEB only after publishing its thread id. A SuspendThread whose signal landed
+     * in between found "no Titania thread" and was never acknowledged: the thread ran on although SuspendThread
+     * returned, or (a thread that does not end) the suspender waited forever holding the suspend lock, and every
+     * later SuspendThread/ResumeThread and ExitProcess with it. Op 20 widens that window to 300 ms. */
+    {
+        bind_ran = 0;
+        HANDLE done = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE s = CreateThread(NULL, 0, bind_suspender, done, 0, NULL);
+        DWORD w = WaitForSingleObject(done, 5000);
+        CHECK(w == WAIT_OBJECT_0);
+        if (w != WAIT_OBJECT_0) { printf("SuspendThread of a thread that is just binding its TEB never returned\n"); fflush(stdout); }
+        else {
+            CHECK(bind_result == 0);   /* previous count 0, stopped, resumed */
+            if (bind_result) printf("bind suspend result %lu\n", bind_result);
+            CHECK(WaitForSingleObject(s, 5000) == WAIT_OBJECT_0);
+            CHECK(bind_ran == 1);
+        }
+        CloseHandle(s); CloseHandle(done);
+    }
+
+
     /* bug: every lock and unlock of a recursive mutex that is no region scanned the table of named regions */
     CHECK(p_region(1, 0) == 0);
     CHECK(p_region(1, 10000) == 0);
