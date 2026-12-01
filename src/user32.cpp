@@ -582,11 +582,11 @@ void tt_user_on_monitors_changed(void) { tt_devenum_kick(); }   /* monitor devic
 /* The frame outside the area Titania draws. Toplevels: the compositor draws caption and borders
  * (server-side decorations), so this is not part of their Wayland surface. Children: the frame
  * user32 draws itself in WM_NCPAINT (nonclient.cpp), sized as Windows sizes it. */
-static void frame_insets(DWORD style, DWORD exstyle, RECT *ins)
+static void frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
 {
     memset(ins, 0, sizeof *ins);
     int b = 0, cap = 0;
-    if (tt_is_child_style(style)) {
+    if (child) {
         if (style & WS_THICKFRAME) b = 8;
         else if ((exstyle & 0x1 /* WS_EX_DLGMODALFRAME */) || (style & WS_DLGFRAME)) b = 3;
         else if (style & WS_BORDER) b = 1;
@@ -598,15 +598,18 @@ static void frame_insets(DWORD style, DWORD exstyle, RECT *ins)
     }
     ins->left = b; ins->right = b; ins->top = b + cap; ins->bottom = b;
 }
+/* a window's frame: an embedded popup (review R1) has a child's */
+static void frame_insets(DWORD style, DWORD exstyle, RECT *ins) { frame_insets(style, exstyle, ins, tt_is_child_style(style)); }
+static void frame_insets(const tt_window *w, RECT *ins) { frame_insets(w->style, w->exstyle, ins, tt_is_child(w)); }
 
 /* DefWindowProc's WM_NCCALCSIZE: window rectangle in, client rectangle out (both in the parent's
  * coordinates). Inside the frame come the menu bar, the client edge and the scroll bars. */
 static void nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r)
 {
-    RECT ins; frame_insets(style, ex, &ins);
+    RECT ins; frame_insets(style, ex, &ins, w ? tt_is_child(w) : tt_is_child_style(style));
     if (w && w->fullscreen) memset(&ins, 0, sizeof ins);
     r->left += ins.left; r->top += ins.top; r->right -= ins.right; r->bottom -= ins.bottom;
-    if (w && !(tt_is_child_style(style)) && w->menu && r->bottom > r->top) {
+    if (w && !tt_is_child(w) && w->menu && r->bottom > r->top) {
         int mh = tt_menu_bar_height(w->hwnd, r->right - r->left);
         r->top += mh;
         if (r->top > r->bottom) r->top = r->bottom;
@@ -625,14 +628,14 @@ void tt_nc_layout(tt_window *w, tt_nc_parts *p)
 {
     memset(p, 0, sizeof *p);
     int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
-    RECT ins; frame_insets(w->style, w->exstyle, &ins);
+    RECT ins; frame_insets(w, &ins);
     if (w->fullscreen) memset(&ins, 0, sizeof ins);
     RECT r = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
     if (r.right < r.left) r.right = r.left;
     if (r.bottom < r.top) r.bottom = r.top;
     p->frame = r; p->border = ins.left;
-    if ((tt_is_child_style(w->style)) && ins.top > ins.left) p->caption = (RECT){ ins.left, ins.left, ww - ins.right, ins.top };
-    if (!(tt_is_child_style(w->style)) && w->menu && r.bottom > r.top) {
+    if ((tt_is_child(w)) && ins.top > ins.left) p->caption = (RECT){ ins.left, ins.left, ww - ins.right, ins.top };
+    if (!(tt_is_child(w)) && w->menu && r.bottom > r.top) {
         int mh = tt_menu_bar_height(w->hwnd, r.right - r.left);
         if (r.top + mh > r.bottom) mh = r.bottom - r.top;
         p->menu = (RECT){ r.left, r.top, r.right, r.top + mh };
@@ -656,8 +659,8 @@ void tt_nc_layout(tt_window *w, tt_nc_parts *p)
  * what the Wayland surface shows, for children the whole window */
 static RECT surface_of(tt_window *w)
 {
-    RECT ins; frame_insets(w->style, w->exstyle, &ins);
-    if (w->fullscreen || (tt_is_child_style(w->style))) memset(&ins, 0, sizeof ins);
+    RECT ins; frame_insets(w, &ins);
+    if (w->fullscreen || (tt_is_child(w))) memset(&ins, 0, sizeof ins);
     int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
     RECT s = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
     if (s.right < s.left) s.right = s.left;
@@ -672,7 +675,7 @@ static void update_client(tt_window *w, bool ask = false)
 {
     RECT r = w->rect;
     if (ask && !w->destroyed) {
-        if (tt_is_child_style(w->style)) {   /* the NCCALCSIZE_PARAMS form, as SetWindowPos sends it */
+        if (tt_is_child(w)) {   /* the NCCALCSIZE_PARAMS form, as SetWindowPos sends it */
             struct { RECT rgrc[3]; void *lppos; } p = { { r, r, r }, nullptr };
             p.rgrc[2] = { w->rect.left + w->client.left, w->rect.top + w->client.top, w->rect.left + w->client.right, w->rect.top + w->client.bottom };
             send_message(w->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
@@ -694,7 +697,7 @@ static void update_client(tt_window *w, bool ask = false)
  * calls fullscreen optimizations; DXVK/VKD3D's exclusive fullscreen ends up here too). */
 static bool covers_monitor(tt_window *w, int *mon)
 {
-    if (tt_is_child_style(w->style)) return false;
+    if (tt_is_child(w)) return false;
     if ((w->style & WS_CAPTION) == WS_CAPTION || (w->style & WS_THICKFRAME)) return false;
     int i = monitor_from_rect(&w->rect);
     RECT m = monitor_rect(i);
@@ -934,14 +937,14 @@ static bool shown_on_screen(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
         if (!w->visible || w->no_redraw) return false;
-        if (!(tt_is_child_style(w->style))) return true;
+        if (!(tt_is_child(w))) return true;
         w = tt_window_get(w->parent);
     }
     return w == nullptr || w->visible;
 }
 static bool is_descendant(const tt_window *c, HWND root)
 {
-    for (int d = 0; c && d < 64 && (tt_is_child_style(c->style)); d++) { if (c->parent == root) return true; c = tt_window_get(c->parent); }
+    for (int d = 0; c && d < 64 && (tt_is_child(c)); d++) { if (c->parent == root) return true; c = tt_window_get(c->parent); }
     return false;
 }
 
@@ -990,7 +993,7 @@ static std::vector<tt_window *> visible_children(tt_window *w)
 {
     std::vector<tt_window *> kids;
     pthread_mutex_lock(&win_lock);
-    FOR_WINDOWS(c) if (!c->destroyed && c->visible && (tt_is_child_style(c->style)) && c->parent == w->hwnd) kids.push_back(c);
+    FOR_WINDOWS(c) if (!c->destroyed && c->visible && (tt_is_child(c)) && c->parent == w->hwnd) kids.push_back(c);
     pthread_mutex_unlock(&win_lock);
     std::sort(kids.begin(), kids.end(), [](tt_window *a, tt_window *b) { return a->zorder < b->zorder; });
     return kids;
@@ -1060,7 +1063,7 @@ static void redraw_tree(tt_window *root)
  * the siblings that were under it */
 static void redraw_parent_area(tt_window *child, RECT r)
 {
-    tt_window *p = (tt_is_child_style(child->style)) ? tt_window_get(child->parent) : nullptr;
+    tt_window *p = (tt_is_child(child)) ? tt_window_get(child->parent) : nullptr;
     if (!p || r.right <= r.left || r.bottom <= r.top) return;
     pixman_region32_t g; pixman_region32_init_rect(&g, r.left, r.top, (unsigned)(r.right - r.left), (unsigned)(r.bottom - r.top));
     redraw_locked(p, &g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
@@ -1090,7 +1093,7 @@ static void client_origin(tt_window *w, LONG *x, LONG *y);
 static RECT screen_window_rect(tt_window *w)
 {
     RECT r = w->rect;
-    if (tt_window *p = (tt_is_child_style(w->style)) ? tt_window_get(w->parent) : nullptr) { LONG x, y; client_origin(p, &x, &y); r.left += x; r.right += x; r.top += y; r.bottom += y; }
+    if (tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : nullptr) { LONG x, y; client_origin(p, &x, &y); r.left += x; r.right += x; r.top += y; r.bottom += y; }
     return r;
 }
 static RECT screen_client_rect(tt_window *w)
@@ -1122,7 +1125,7 @@ void tt_window_visible_region(tt_window *w, bool whole, bool clip_children, bool
     pixman_region32_init_rect(out, r.left, r.top, (unsigned)std::max(0L, (long)(r.right - r.left)), (unsigned)std::max(0L, (long)(r.bottom - r.top)));
     if (clip_children) sub_windows(out, w, nullptr);
     tt_window *c = w, *top = w;
-    for (int d = 0; d < 64 && (tt_is_child_style(c->style)); d++) {
+    for (int d = 0; d < 64 && (tt_is_child(c)); d++) {
         tt_window *p = tt_window_get(c->parent);
         if (!p) break;
         if (d == 0 ? clip_siblings : (c->style & 0x04000000 /* WS_CLIPSIBLINGS */) != 0) sub_windows(out, p, c);
@@ -1142,7 +1145,7 @@ static void overlay_uncover(tt_window *ov)
 {
     if (!ov || !ov->overlay || !ov->visible) return;
     tt_window *o = tt_window_get(ov->owner);
-    while (o && (tt_is_child_style(o->style)) && o->parent) o = tt_window_get(o->parent);
+    while (o && (tt_is_child(o)) && o->parent) o = tt_window_get(o->parent);
     if (!o) return;
     std::vector<HWND> todo;
     pthread_mutex_lock(&win_lock);
@@ -1151,8 +1154,8 @@ static void overlay_uncover(tt_window *ov)
         tt_window *r = c;   /* the toplevel whose surface c draws into */
         for (int d = 0; r && d < 64; d++) {
             if (r == o) break;
-            if (r->overlay && !(tt_is_child_style(r->style))) r = tt_window_get(r->owner);
-            else if ((tt_is_child_style(r->style)) && r->parent) r = tt_window_get(r->parent);
+            if (r->overlay && !(tt_is_child(r))) r = tt_window_get(r->owner);
+            else if ((tt_is_child(r)) && r->parent) r = tt_window_get(r->parent);
             else { r = NULL; break; }
         }
         if (r == o) todo.push_back(c->hwnd);
@@ -1190,7 +1193,7 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
         destroy_children(h);   /* created by its WM_DESTROY handler: Windows destroys them with it (they survived it) */
     }
     call_wndproc(w, WM_NCDESTROY, 0, 0);
-    bool uncover = w->visible && (tt_is_child_style(w->style));
+    bool uncover = w->visible && (tt_is_child(w));
     w->destroyed = true;
     if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
@@ -1244,9 +1247,9 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         tt_wl_show(w->wl, show);
     }
     if (show && !was) redraw_tree(w);                                      /* it and its children */
-    if (!show && was && (tt_is_child_style(w->style))) redraw_parent_area(w, w->rect);   /* what it uncovers */
+    if (!show && was && (tt_is_child(w))) redraw_parent_area(w, w->rect);   /* what it uncovers */
     bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay && !w->wl_popup;
-    if (show && !was && !(tt_is_child_style(w->style)) && activate) {
+    if (show && !was && !(tt_is_child(w)) && activate) {
         HWND prev = active_hwnd;
         active_hwnd = h; focus_hwnd = h;
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
@@ -1335,7 +1338,7 @@ static tt_window *sibling_edge(HWND parent, bool top)
 {
     tt_window *best = NULL;
     FOR_WINDOWS(c) {
-        if (c->destroyed || c->parent != parent || (!parent && (tt_is_child_style(c->style)))) continue;
+        if (c->destroyed || c->parent != parent || (!parent && (tt_is_child(c)))) continue;
         if (!best || (top ? c->zorder < best->zorder : c->zorder > best->zorder)) best = c;
     }
     return best;
@@ -1344,7 +1347,7 @@ static tt_window *sibling_step(tt_window *w, bool next)
 {
     tt_window *best = NULL;
     FOR_WINDOWS(c) {
-        if (c == w || c->destroyed || c->parent != w->parent || (!w->parent && (tt_is_child_style(c->style)))) continue;
+        if (c == w || c->destroyed || c->parent != w->parent || (!w->parent && (tt_is_child(c)))) continue;
         if (next ? c->zorder > w->zorder && (!best || c->zorder < best->zorder) : c->zorder < w->zorder && (!best || c->zorder > best->zorder)) best = c;
     }
     return best;
@@ -1361,7 +1364,7 @@ static void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only =
     std::vector<tt_window *> v;
     FOR_WINDOWS(c) {
         if (c->destroyed) continue;
-        if (parent ? c->parent == parent : (!c->parent && !(tt_is_child_style(c->style)) && c->message_only == msg_only)) v.push_back(c);
+        if (parent ? c->parent == parent : (!c->parent && !(tt_is_child(c)) && c->message_only == msg_only)) v.push_back(c);
     }
     std::sort(v.begin(), v.end(), z_above);
     for (tt_window *c : v) out.push_back(c->hwnd);
@@ -1374,7 +1377,7 @@ template <class F> static tt_window *topmost_child(HWND parent, F take)
     tt_window *best = NULL;
     pthread_mutex_lock(&win_lock);
     FOR_WINDOWS(c) {
-        if (c->destroyed || (parent ? c->parent != parent : (c->parent || (tt_is_child_style(c->style)) || c->message_only))) continue;
+        if (c->destroyed || (parent ? c->parent != parent : (c->parent || (tt_is_child(c)) || c->message_only))) continue;
         if ((!best || z_above(c, best)) && take(c)) best = c;
     }
     pthread_mutex_unlock(&win_lock);
@@ -1699,7 +1702,7 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
     if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
     bool moved = old.left != w->rect.left || old.top != w->rect.top;
-    if (changed && (tt_is_child_style(w->style)) && w->visible && !(flags & SWP_NOREDRAW)) {
+    if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
         redraw_parent_area(w, old);                                    /* its old place */
         if (moved || resized) redraw_tree(w);                          /* no bits are copied: it paints at the new place */
     }
@@ -1925,7 +1928,7 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     case GWL_WNDPROC: w->proc = (WNDPROC)v; w->proc_unicode = unicode; w->ansi_lead = 0; break;
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
     case GWLP_HWNDPARENT:
-        if (tt_is_child_style(w->style)) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
+        if (tt_is_child(w)) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
         if (v && !tt_window_get((HWND)v)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
         /* the new owner must not be owned by the window, nor be it (Windows and Wine's server walk the
          * owner chain): such an owner is refused and the old one stays */
@@ -1956,7 +1959,7 @@ static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_w
 
 static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if (h == (HWND)(LONG_PTR)0xFFFF) { FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child_style(c->style))) send_message(c->hwnd, m, w, l); return 0; }
+    if (h == (HWND)(LONG_PTR)0xFFFF) { FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c))) send_message(c->hwnd, m, w, l); return 0; }
     return send_message(h, m, w, l);
 }
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_message(h, m, w, l); if (r) *r = (DWORD_PTR)x; return 1; }
@@ -1978,7 +1981,7 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
 {
     if ((uintptr_t)h == 0xFFFF) {                   /* HWND_BROADCAST: every top-level window */
         FOR_WINDOWS(t) {
-            if (!t->destroyed && !(tt_is_child_style(t->style))) send_async(t->hwnd, m, w, l, cb, data, kind);
+            if (!t->destroyed && !(tt_is_child(t))) send_async(t->hwnd, m, w, l, cb, data, kind);
         }
         return TRUE;
     }
@@ -2164,7 +2167,7 @@ paint:
             if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
                 hit = true;   /* the hint stays set while any window still needs painting */
                 if (!hwnd_matches(filter, w->hwnd)) continue;
-                for (tt_window *p = w; (tt_is_child_style(p->style)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
+                for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
                     if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
                 *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
@@ -2598,7 +2601,7 @@ static void clear_mouse_buttons(void) { key_state[1] &= ~0x80; key_state[2] &= ~
 void tt_user_on_pointer_buttons_lost(void) { clear_mouse_buttons(); }
 static tt_window *top_window(tt_window *w)
 {
-    for (int d = 0; w && d < 64 && (tt_is_child_style(w->style)); d++) { tt_window *p = tt_window_get(w->parent); if (!p) break; w = p; }
+    for (int d = 0; w && d < 64 && (tt_is_child(w)); d++) { tt_window *p = tt_window_get(w->parent); if (!p) break; w = p; }
     return w;
 }
 static HWND drag_capture;            /* drag_by_setwindowpos: the window that tracked the mouse */
@@ -2649,7 +2652,7 @@ static void move_size_loop(HWND h, int wmsz)
  * button is down (an application dragging its borderless window by hand) */
 static bool drag_by_setwindowpos(tt_window *w)
 {
-    if (!w->wl || (tt_is_child_style(w->style))) return false;
+    if (!w->wl || (tt_is_child(w))) return false;
     if (drag_capture) return tt_wl_grab_active(w->wl);   /* moves queued before the compositor took over */
     if (!(key_state[1] & 0x80)) return false;
     tt_window *c = tt_window_get(capture_hwnd);
@@ -2680,7 +2683,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_SETCURSOR: {
         /* a child asks its parent first, except over a sizing border */
         short hit = (short)LOWORD_(lp);
-        if (w && (tt_is_child_style(w->style)) && (hit < 10 /* HTSIZEFIRST */ || hit > 17 /* HTSIZELAST */) && tt_window_get(w->parent)
+        if (w && (tt_is_child(w)) && (hit < 10 /* HTSIZEFIRST */ || hit > 17 /* HTSIZELAST */) && tt_window_get(w->parent)
             && send_message(w->parent, WM_SETCURSOR, wp, lp)) return TRUE;
         extern HCURSOR tt_set_cursor_internal(HCURSOR c);
         UINT id = 32512;   /* IDC_ARROW */
@@ -2744,7 +2747,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x00A5 /* WM_NCRBUTTONUP */: send_message(h, 0x007B, (WPARAM)h, lp); return 0;
     case 0x007B /* WM_CONTEXTMENU */:   /* not handled by a child: its parent may */
-        if (w && (tt_is_child_style(w->style)) && w->parent) send_message(w->parent, 0x007B, wp, lp);
+        if (w && (tt_is_child(w)) && w->parent) send_message(w->parent, 0x007B, wp, lp);
         return 0;
     case 0x010F: {   /* WM_IME_COMPOSITION: a result becomes WM_IME_CHAR, one per character */
         if (!(lp & 0x800 /* GCS_RESULTSTR */)) return 0;
@@ -2771,7 +2774,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_NCACTIVATE: return TRUE;
     case WM_MOUSEACTIVATE_: {
         /* a child lets its parent decide; caption clicks do not activate here (the frame does) */
-        if (w && (tt_is_child_style(w->style)) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
+        if (w && (tt_is_child(w)) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
         return HIWORD_(lp) == WM_LBUTTONDOWN && LOWORD_(lp) == 2 /* HTCAPTION */ ? 3 /* MA_NOACTIVATE */ : 1 /* MA_ACTIVATE */;
     }
     case WM_WINDOWPOSCHANGED: return 0;
@@ -2848,7 +2851,7 @@ static void handle_internal(MSG *m)
     w->maximized = mx;
     RECT sr = surface_of(w);   /* the configured size is the surface's: client area, menu bar and scroll bars */
     if (cw > 0 && ch > 0 && (cw != sr.right - sr.left || ch != sr.bottom - sr.top)) {
-        RECT ins; frame_insets(w->style, w->exstyle, &ins);
+        RECT ins; frame_insets(w, &ins);
         if (fs || w->fullscreen) memset(&ins, 0, sizeof ins);
         if (fs) { RECT mr = monitor_rect(w->fs_monitor); w->rect.left = mr.left; w->rect.top = mr.top; }
         w->rect.right = w->rect.left + cw + ins.left + ins.right;
@@ -4566,7 +4569,7 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     TT_TRACE("display mode on %s: %dx%d (emulated via viewport)\n", m->name, w ? w : nw, hh ? hh : nh);
     /* notify all top-level windows */
     RECT r = monitor_rect(mon);
-    FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child_style(c->style)))
+    FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c)))
         tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, 32, (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
 }
@@ -5630,7 +5633,7 @@ HWND tt_user_drop_target(tt_window *top, double sx, double sy)
     if (!top) return NULL;
     RECT sr; tt_window_surface_rect(top, &sr);
     POINT pt = { sr.left + (LONG)sx, sr.top + (LONG)sy };
-    for (tt_window *w = deepest_child(top, pt); w; w = (tt_is_child_style(w->style)) ? tt_window_get(w->parent) : NULL)
+    for (tt_window *w = deepest_child(top, pt); w; w = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL)
         if (w->exstyle & 0x10 /* WS_EX_ACCEPTFILES */) return w->hwnd;
     return NULL;
 }
@@ -5655,7 +5658,7 @@ static void retarget(MSG *m, tt_window *w)
 static void send_parent_notify(tt_window *w, UINT event, POINT spt)
 {
     for (int depth = 0; w && depth < 64; depth++) {
-        if (!(tt_is_child_style(w->style)) || (w->exstyle & 0x4 /* WS_EX_NOPARENTNOTIFY */)) break;
+        if (!(tt_is_child(w)) || (w->exstyle & 0x4 /* WS_EX_NOPARENTNOTIFY */)) break;
         tt_window *p = tt_window_get(w->parent);
         if (!p) break;
         LONG ox, oy; client_origin(p, &ox, &oy);
@@ -5697,7 +5700,7 @@ static bool hit_test_input(MSG *m, bool remove)
     for (int depth = 0;; depth++) {
         if (depth >= 64) return false;
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
-        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child_style(w->style)) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
+        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
         break;
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
@@ -5733,7 +5736,7 @@ static bool hit_test_input(MSG *m, bool remove)
         if (!tt_window_get(w->hwnd)) return false;
         if (w->hwnd != active_hwnd) {
             tt_window *top = w;
-            while ((tt_is_child_style(top->style)) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
+            while ((tt_is_child(top)) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
             if ((top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
                 LRESULT ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
                 switch (ma) {

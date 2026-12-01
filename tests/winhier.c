@@ -368,6 +368,43 @@ static void test_styles_parents(void)
     SetWindowLongA(ch, GWL_STYLE, WS_CHILD);
     CHECK(GetWindowLongA(ch, GWL_STYLE) == WS_CHILD);
     DestroyWindow(ch);
+    /* review R1: a popup embedded at run time (WS_CHILD added, WS_POPUP left set, then SetParent) is a child of
+     * its new parent: placed in its client area, IsChild, GA_PARENT/GA_ROOT through it; GetParent still goes by
+     * WS_POPUP (the owner: none), as Windows does (Wine's test_parent_owner). The style-only child test made
+     * it a top-level window that had a parent (screen coordinates, not IsChild). */
+    {
+        HWND host = CreateWindowExA(0, "static", "host", WS_CHILD | WS_VISIBLE, 10, 20, 60, 60, main, NULL, NULL, NULL);
+        HWND emb = CreateWindowExA(0, "static", "emb", WS_POPUP, 0, 0, 20, 20, NULL, NULL, NULL, NULL);
+        POINT po = { 0, 0 }, ph = { 0, 0 };
+        RECT r;
+        SetWindowLongA(emb, GWL_STYLE, GetWindowLongA(emb, GWL_STYLE) | WS_CHILD);
+        CHECK(SetParent(emb, host) == GetDesktopWindow());
+        CHECK(GetAncestor(emb, GA_PARENT) == host && GetAncestor(emb, GA_ROOT) == main);
+        CHECK(GetParent(emb) == NULL && GetWindow(emb, GW_OWNER) == NULL);
+        CHECK(IsChild(host, emb) && IsChild(main, emb));
+        SetWindowPos(emb, NULL, 5, 7, 20, 20, SWP_NOZORDER | SWP_NOACTIVATE);
+        ClientToScreen(host, &ph); ClientToScreen(emb, &po);
+        CHECK(GetWindowRect(emb, &r) && r.left == ph.x + 5 && r.top == ph.y + 7);
+        CHECK(po.x == ph.x + 5 && po.y == ph.y + 7);
+        po.x = po.y = 0; MapWindowPoints(emb, host, &po, 1);
+        CHECK(po.x == 5 && po.y == 7);
+        /* a child's frame: WS_BORDER is one pixel inside the window (a top-level frame is the compositor's) */
+        SetWindowLongA(emb, GWL_STYLE, GetWindowLongA(emb, GWL_STYLE) | WS_BORDER);
+        SetWindowPos(emb, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        CHECK(GetClientRect(emb, &r) && r.right == 18 && r.bottom == 18);
+        /* hit-testing goes through the host to the embedded window */
+        ShowWindow(main, SW_SHOWNA); ShowWindow(emb, SW_SHOWNA);
+        po.x = ph.x + 5 + 9; po.y = ph.y + 7 + 9;
+        CHECK(WindowFromPoint(po) == emb);
+        po.x = 5 + 9; po.y = 7 + 9;
+        CHECK(ChildWindowFromPoint(host, po) == emb);
+        nseen = 0; EnumWindows(collect, 0);
+        CHECK(pos(emb) < 0);
+        nseen = 0; EnumChildWindows(main, collect, 0);
+        CHECK(pos(host) >= 0 && pos(emb) >= 0);
+        DestroyWindow(host);
+        CHECK(!IsWindow(emb));   /* destroyed with its parent */
+    }
     /* GetAncestor (bug: GA_PARENT returned the root window; GA_ROOTOWNER walked the window's own owners before its
      * parents, so a child of an owned popup ended at the popup). Values as in Wine's test_parent_owner. */
     {

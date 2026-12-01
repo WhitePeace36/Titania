@@ -2045,8 +2045,8 @@ std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC / CS_CLASSDC windows ke
 static tt_window *toplevel_of(tt_window *w)
 {
     for (int i = 0; w && i < 64; i++) {
-        if (w->overlay && !tt_is_child_style(w->style)) { tt_window *o = tt_window_get(w->owner); if (!o) return w; w = o; continue; }   /* menus draw into their owner's surface */
-        if (!tt_is_child_style(w->style) || !w->parent) return w;
+        if (w->overlay && !tt_is_child(w)) { tt_window *o = tt_window_get(w->owner); if (!o) return w; w = o; continue; }   /* menus draw into their owner's surface */
+        if (!tt_is_child(w) || !w->parent) return w;
         tt_window *p = tt_window_get(w->parent);
         if (!p) return w;
         w = p;
@@ -2123,7 +2123,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     }
     if (!dc->visrgn) { dc->visrgn = new pixman_region32_t; pixman_region32_init(dc->visrgn); }
     pixman_region32_fini(dc->visrgn);
-    if (w->overlay && !tt_is_child_style(w->style)) {   /* a menu drawn into its owner's surface: its own rectangle */
+    if (w->overlay && !tt_is_child(w)) {   /* a menu drawn into its owner's surface: its own rectangle */
         pixman_region32_init_rect(dc->visrgn, dc->origin.x + dc->vis.left, dc->origin.y + dc->vis.top, (unsigned)std::max(0L, (long)(dc->vis.right - dc->vis.left)), (unsigned)std::max(0L, (long)(dc->vis.bottom - dc->vis.top)));
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */

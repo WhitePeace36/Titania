@@ -147,7 +147,7 @@ static tt_window *owner_top(tt_window *w)
 }
 static void update_owner(tt_window *w)
 {
-    if (!w || !w->wl || w->wl_popup || tt_is_child_style(w->style)) return;
+    if (!w || !w->wl || w->wl_popup || tt_is_child(w)) return;
     tt_window *o = owner_top(w);
     struct tt_wl_window *ow = o && o != w && o->wl && !o->wl_popup ? o->wl : nullptr;
     if (ow) o->owns_windows = true;
@@ -166,7 +166,7 @@ static BOOL WINAPI owned_cb(HWND h, LPARAM lp)
  * EnumWindows scans the window table) */
 void tt_wlhints_enabled_changed(tt_window *w)
 {
-    if (!w || tt_is_child_style(w->style) || !w->owns_windows || !tt_wl_available()) return;
+    if (!w || tt_is_child(w) || !w->owns_windows || !tt_wl_available()) return;
     u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(owned_cb, (LPARAM)w);
 }
 void tt_wlhints_owner_changed(tt_window *w)

@@ -75,6 +75,14 @@ typedef struct tt_window {
     uint8_t ansi_lead;         /* CallWindowProcA to a builtin procedure: a DBCS lead byte waiting for its trail byte */
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
+/* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup
+ * embedded at run time does (SetWindowLong(GWL_STYLE, style | WS_CHILD) + SetParent with WS_POPUP left set;
+ * review R1: style-only made it a top-level window with a parent). Only creation (WS_CHILD | WS_POPUP is a
+ * top-level window), GetParent and the owner walk look at the style alone, as on Windows. */
+static inline bool tt_is_child(const tt_window *w)
+{
+    return tt_is_child_style(w->style) || ((w->style & 0x40000000u /* WS_CHILD */) && w->parent);
+}
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
 bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase);   /* BeginPaint: the update region, now validated */
