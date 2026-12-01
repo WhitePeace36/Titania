@@ -104,6 +104,8 @@ static void run_seh(void)
 
 unsigned get_esp(void);
 unsigned get_esp(void) { unsigned r; __asm__ volatile("movl %%esp, %0" : "=r"(r)); return r; }
+#include "msvceh_rtti.h"
+extern "C" int eha_tests(void);
 int main(void)
 {
     unsigned e0 = get_esp();
@@ -111,6 +113,9 @@ int main(void)
     unsigned e1 = get_esp();
     run_seh();
     unsigned e2 = get_esp();
+    rtti_throw_tests();
+    class_export_tests();
+    fails += eha_tests();
     CHECK(e0 == e1 && e1 == e2);   /* every unwind restores the stack pointer */
     if (e0 != e1 || e1 != e2) printf("  esp %x %x %x\n", e0, e1, e2);
     if (fails) { printf("%d failures\n", fails); return 1; }

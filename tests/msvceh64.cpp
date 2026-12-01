@@ -130,12 +130,17 @@ static void run_rtti(void)
     (void)o;
 }
 
+#include "msvceh_rtti.h"
+extern "C" int eha_tests(void);
 int main(void)
 {
     CHECK(GetModuleHandleA("vcruntime140.dll") != 0);    /* served by Titania: no file next to the program */
     run();
     CHECK(run_seh() == (int)0xC0000005);
     run_rtti();
+    rtti_throw_tests();
+    class_export_tests();
+    fails += eha_tests();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("MSVCEH64 OK\n");
     return 0;

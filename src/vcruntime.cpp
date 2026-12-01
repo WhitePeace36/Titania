@@ -10,6 +10,9 @@
  * from the vtable at obj + vfdelta, so classes whose vfptr is not at offset 0 cast correctly.
  */
 #include "titania.h"
+#ifdef __x86_64__
+#include "msvcp.h"
+#endif
 #include <mutex>
 #include <string>
 #include <vector>
@@ -38,7 +41,6 @@ void *this_pointer(const this_ptr_offsets *off, void *obj)
     if (off->vbase_descr >= 0) { int *vbt = *(int **)(p + off->vbase_descr); p += off->vbase_descr + vbt[off->vbase_offset / (int)sizeof(int)]; }
     return p + off->this_offset;
 }
-const col_t *locator(const void *vfptr_at) { return ((const col_t *const *)*(void *const *)vfptr_at)[-1]; }
 const type_info_ *col_type(const col_t *c)
 {
 #ifdef __x86_64__
@@ -161,23 +163,56 @@ std::vector<cached_name> name_cache;                          /* for __std_type_
 
 } // namespace
 
-/* ---- RTTI ---- */
-static CDECL const type_info_ *tt___RTtypeid(void *obj)
+/* ---- RTTI ----
+ * Failures throw as on Windows: typeid of a NULL pointer bad_typeid, a failed dynamic_cast to a reference
+ * bad_cast, an object without RTTI data __non_rtti_object (src/msvcrt_cxx.cpp). msvcrt.dll throws its
+ * global-namespace classes, vcruntime140 and msvcr80+ the std:: ones (bug: all of them terminated the
+ * process). On x64 the exports are guarded (msvcp.h): the throw is raised from the program's frame. */
+#ifdef __x86_64__
+void tt_rt_throw(bool std_ns, int what, const char *msg);
+#else
+void __attribute__((noreturn)) tt_rt_throw(bool std_ns, int what, const char *msg);
+#endif
+enum { RT_TYPEID, RT_CAST, RT_NONRTTI };
+namespace {
+/* the locator of a polymorphic object, NULL when the object has none (no vftable or no RTTI in it:
+ * Windows reads through the pointers and turns the access violation into __non_rtti_object) */
+const col_t *locator_checked(const void *vfptr_at)
 {
-    if (!obj) { tt_log("__RTtypeid on a null pointer (std::bad_typeid)\n"); terminate_now(); }
-    return col_type(locator(obj));
+    const void *const *vt = *(const void *const *const *)vfptr_at;
+    if ((ULONG_PTR)vt < 0x10000) return nullptr;
+    const col_t *c = (const col_t *)vt[-1];
+#ifdef __x86_64__
+    if (!c) { msvcp::init(); c = (const col_t *)vt[-1]; }          /* Titania's own classes: descriptors filled on first use */
+#endif
+    return (ULONG_PTR)c < 0x10000 ? nullptr : c;
 }
-static CDECL void *tt___RTCastToVoid(void *obj)
+#ifdef __x86_64__
+#define RT_FAIL(std_ns, what, msg, ret) do { tt_rt_throw(std_ns, what, msg); return ret; } while (0)
+#else
+#define RT_FAIL(std_ns, what, msg, ret) tt_rt_throw(std_ns, what, msg)
+#endif
+template <bool STD> WINAPI const type_info_ *rt_typeid(void *obj)
+{
+    if (!obj) RT_FAIL(STD, RT_TYPEID, STD ? "Attempted a typeid of nullptr pointer!" : "Attempted a typeid of NULL pointer!", nullptr);
+    const col_t *c = locator_checked(obj);
+    if (!c) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", nullptr);
+    return col_type(c);
+}
+template <bool STD> WINAPI void *rt_cast_to_void(void *obj)
 {
     if (!obj) return nullptr;
-    return (char *)obj - locator(obj)->offset;
+    const col_t *c = locator_checked(obj);
+    if (!c) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", nullptr);
+    return (char *)obj - c->offset;
 }
-static CDECL void *tt___RTDynamicCast(void *obj, long vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
+template <bool STD> WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
 {
     (void)src;
     if (!obj) return nullptr;
     char *vfp = (char *)obj + vfdelta;
-    const col_t *c = locator(vfp);
+    const col_t *c = locator_checked(vfp);
+    if (!c) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", nullptr);
     char *complete = vfp - c->offset;
 #ifdef __x86_64__
     ULONG_PTR base = col_base(c);
@@ -194,9 +229,38 @@ static CDECL void *tt___RTDynamicCast(void *obj, long vfdelta, const type_info_ 
         if (same_type(b->type_descriptor, dst)) return this_pointer(&b->where, complete);
     }
 #endif
-    if (is_ref) { tt_log("dynamic_cast to a reference failed (std::bad_cast)\n"); terminate_now(); }
+    if (is_ref) RT_FAIL(STD, RT_CAST, "Bad dynamic_cast!", nullptr);
     return nullptr;
 }
+} // namespace
+#ifdef __x86_64__
+/* one or five arguments: the fifth (is_ref) is on the stack, copied into the impl's argument area */
+#define RT_GUARD1(sym, impl) MSVCP_GUARDED(sym, impl)
+#define RT_GUARD5(sym, impl)                                                                     \
+    extern "C" WINAPI void sym(void);                                                            \
+    __asm__(".text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"               \
+            "subq $0x38, %rsp\n\tmovq 0x60(%rsp), %rax\n\tmovq %rax, 0x20(%rsp)\n\t"              \
+            "call " impl "\n\tmovq %rax, 0x28(%rsp)\n\t"                                        \
+            "call tt_msvcp_take_pending\n\ttestq %rax, %rax\n\tjnz 1f\n\t"                       \
+            "movq 0x28(%rsp), %rax\n\taddq $0x38, %rsp\n\tret\n"                                  \
+            "1:\n\taddq $0x38, %rsp\n\tjmp tt_msvcp_throw_entry\n");
+extern "C" WINAPI const type_info_ *tt_rt_typeid_m(void *o) { return rt_typeid<false>(o); }
+extern "C" WINAPI const type_info_ *tt_rt_typeid_s(void *o) { return rt_typeid<true>(o); }
+extern "C" WINAPI void *tt_rt_cast_to_void_m(void *o) { return rt_cast_to_void<false>(o); }
+extern "C" WINAPI void *tt_rt_cast_to_void_s(void *o) { return rt_cast_to_void<true>(o); }
+extern "C" WINAPI void *tt_rt_dynamic_cast_m(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<false>(o, d, s, t, r); }
+extern "C" WINAPI void *tt_rt_dynamic_cast_s(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<true>(o, d, s, t, r); }
+RT_GUARD1(tt___RTtypeid, tt_rt_typeid_m) RT_GUARD1(tt_std___RTtypeid, tt_rt_typeid_s)
+RT_GUARD1(tt___RTCastToVoid, tt_rt_cast_to_void_m) RT_GUARD1(tt_std___RTCastToVoid, tt_rt_cast_to_void_s)
+RT_GUARD5(tt___RTDynamicCast, "tt_rt_dynamic_cast_m") RT_GUARD5(tt_std___RTDynamicCast, "tt_rt_dynamic_cast_s")
+#else
+static CDECL const type_info_ *tt___RTtypeid(void *o) { return rt_typeid<false>(o); }
+static CDECL const type_info_ *tt_std___RTtypeid(void *o) { return rt_typeid<true>(o); }
+static CDECL void *tt___RTCastToVoid(void *o) { return rt_cast_to_void<false>(o); }
+static CDECL void *tt_std___RTCastToVoid(void *o) { return rt_cast_to_void<true>(o); }
+static CDECL void *tt___RTDynamicCast(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<false>(o, d, s, t, r); }
+static CDECL void *tt_std___RTDynamicCast(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<true>(o, d, s, t, r); }
+#endif
 
 /* ---- type_info ---- */
 static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
@@ -322,12 +386,31 @@ static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flag
     type_info_dtor(self);
     return self;
 }
-static struct { const void *col; const void *fn[1]; } type_info_vtable = { nullptr, { (const void *)type_info_deleting_dtor } };
+/* [0]: the (absent) locator, [1]: the vftable proper; src/msvcrt_cxx.cpp's type descriptors point at it */
+extern "C" const void *const tt_type_info_vtable[2] = { nullptr, (const void *)type_info_deleting_dtor };
+
+/* msvcrt's type_info members: names compare without their leading '.', as Windows' */
+static TI_THISCALL const char *ti_raw_name(const type_info_ *ti) { return ti->data.decorated; }
+static TI_THISCALL const char *ti_name(type_info_ *ti) { return tt___std_type_info_name(&ti->data, nullptr); }
+static TI_THISCALL int ti_eq(const type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->data.decorated + 1, b->data.decorated + 1); }
+static TI_THISCALL int ti_ne(const type_info_ *a, const type_info_ *b) { return !ti_eq(a, b); }
+static TI_THISCALL int ti_before(const type_info_ *a, const type_info_ *b) { return strcmp(a->data.decorated + 1, b->data.decorated + 1) < 0; }
 
 TT_EXPORTS("msvcrt", vcruntime,
     TT_X(__RTtypeid), TT_X(__RTCastToVoid), TT_X(__RTDynamicCast), TT_X(__std_type_info_name), TT_X(__std_type_info_destroy_list),
     TT_X(__std_type_info_compare), TT_X(__std_type_info_hash), TT_X(__unDNameEx), TT_X(__unDName), TT_X(__std_exception_copy),
     TT_X(__std_exception_destroy), TT_X(__std_terminate), TT_X(set_unexpected), TT_X(_get_unexpected), TT_X(unexpected),
+    { "?set_unexpected@@YAP6AXXZP6AXXZ@Z", (void *)tt_set_unexpected }, { "?unexpected@@YAXXZ", (void *)tt_unexpected },
     TT_X(_SetWinRTOutOfMemoryExceptionCallback), TT_X(__telemetry_main_invoke_trigger), TT_X(__telemetry_main_return_trigger),
     TT_X(__vcrt_GetModuleFileNameW), TT_X(__vcrt_GetModuleHandleW), TT_X(__vcrt_LoadLibraryExW), TT_X(__vcrt_InitializeCriticalSectionEx),
-    { "??_7type_info@@6B@", (void *)type_info_vtable.fn }, { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)type_info_dtor })
+    { "??_7type_info@@6B@", (void *)&tt_type_info_vtable[1] }, { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)type_info_dtor },
+    { TT_64 ? "?raw_name@type_info@@QEBAPEBDXZ" : "?raw_name@type_info@@QBEPBDXZ", (void *)ti_raw_name },
+    { TT_64 ? "?name@type_info@@QEBAPEBDXZ" : "?name@type_info@@QBEPBDXZ", (void *)ti_name },
+    { TT_64 ? "??8type_info@@QEBAHAEBV0@@Z" : "??8type_info@@QBEHABV0@@Z", (void *)ti_eq },
+    { TT_64 ? "??9type_info@@QEBAHAEBV0@@Z" : "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
+    { TT_64 ? "?before@type_info@@QEBAHAEBV1@@Z" : "?before@type_info@@QBEHABV1@@Z", (void *)ti_before })
+/* vcruntime140 and msvcr80+ throw the std:: classes */
+#define STD_RTTI(dll, tag) TT_EXPORTS(dll, tag, { "__RTtypeid", (void *)tt_std___RTtypeid }, { "__RTCastToVoid", (void *)tt_std___RTCastToVoid }, \
+                                      { "__RTDynamicCast", (void *)tt_std___RTDynamicCast })
+STD_RTTI("vcruntime140", rtti_vcrt) STD_RTTI("msvcr80", rtti_80) STD_RTTI("msvcr90", rtti_90) STD_RTTI("msvcr100", rtti_100)
+STD_RTTI("msvcr110", rtti_110) STD_RTTI("msvcr120", rtti_120)

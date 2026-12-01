@@ -191,6 +191,11 @@ typedef void (__attribute__((thiscall)) *dtor_t)(void *obj);
 /* the exception being handled by a running catch block of this thread (for "throw;") */
 static __thread EXCEPTION_RECORD *cur_rec;
 static __thread bool cur_rethrown;
+/* C++ exceptions between their throw and their catch block (__uncaught_exception) */
+static __thread int processing_throw;
+/* _set_se_translator: called for non-C++ exceptions in frames with try blocks (/EHa) */
+typedef void (CDECL *se_translator_t)(unsigned, EXCEPTION_POINTERS *);
+static __thread se_translator_t se_translator;
 
 static void *get_this_pointer(const this_ptr_offsets *off, void *object)
 {
@@ -261,6 +266,12 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
     const cxx_exception_type *exc = cxx ? (const cxx_exception_type *)rec->ExceptionInformation[2] : NULL;
     if (cxx && !exc) return ExceptionContinueSearch;
     if (!cxx && magic >= CXX_MAGIC_3 && (d->flags & FUNC_DESCR_SYNCHRONOUS)) return ExceptionContinueSearch;   /* /EHs */
+    /* a structured exception: the translator may turn it into a C++ exception. Its throw is dispatched
+     * from the original registration chain, which reaches this frame again with the C++ exception. */
+    if (!cxx && se_translator && rec->ExceptionCode != 0x80000003 /* STATUS_BREAKPOINT */) {
+        EXCEPTION_POINTERS ep = { rec, ctx };
+        se_translator(rec->ExceptionCode, &ep);
+    }
     int trylevel = f->trylevel;
     for (UINT i = 0; i < d->tryblock_count; i++) {
         const tryblock_info *tb = &d->tryblock[i];
@@ -272,8 +283,10 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             else if (cb->type_info) continue;   /* SEH exceptions: only catch(...) */
             void *object = cxx ? (void *)rec->ExceptionInformation[1] : NULL;
             if (cxx) copy_exception(object, f, cb, t);
+            if (cxx) processing_throw++;
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             cxx_local_unwind(f, d, tb->start_level);
+            if (cxx) processing_throw--;
             f->trylevel = tb->end_level + 1;
             /* the record lives in this (abandoned) dispatch frame: keep a copy for "throw;" */
             EXCEPTION_RECORD saved = *rec;
@@ -327,41 +340,20 @@ static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info
     return 1;   /* EXCEPTION_EXECUTE_HANDLER */
 }
 static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION_RECORD) + sizeof(void *); }
-static CDECL BOOL tt___uncaught_exception(void) { return FALSE; }
-
-/* ------------------------------------------------------------------ type_info (msvcrt exports) */
-
-/* the vtable and destructor are src/vcruntime.cpp's (one owner for the cached name) */
-static const char *__attribute__((thiscall)) ti_raw_name(type_info_ *ti) { return ti->mangled; }
-/* undecorated name: ".?AVFoo@@" -> "class Foo", ".?AUBar@@" -> "struct Bar"; others as stored */
-static const char *__attribute__((thiscall)) ti_name(type_info_ *ti)
-{
-    if (ti->name) return ti->name;
-    const char *m = ti->mangled;
-    char buf[256];
-    if (!strncmp(m, ".?AV", 4) || !strncmp(m, ".?AU", 4)) {
-        const char *e = strstr(m + 4, "@@");
-        int n = e ? (int)(e - (m + 4)) : (int)strlen(m + 4);
-        snprintf(buf, sizeof buf, "%s %.*s", m[3] == 'V' ? "class" : "struct", n, m + 4);
-    } else snprintf(buf, sizeof buf, "%s", m);
-    size_t len = strlen(buf) + 1;
-    char *s = (char *)tt_heap_alloc(len, false);   /* freed by the type_info destructor (tt_heap_free) */
-    memcpy(s, buf, len);
-    char *expected = NULL;
-    if (!__atomic_compare_exchange_n(&ti->name, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) tt_heap_free(s);
-    return ti->name;
-}
-static int __attribute__((thiscall)) ti_eq(type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->mangled, b->mangled); }
-static int __attribute__((thiscall)) ti_ne(type_info_ *a, const type_info_ *b) { return !ti_eq(a, b); }
-static int __attribute__((thiscall)) ti_before(type_info_ *a, const type_info_ *b) { return strcmp(a->mangled, b->mangled) < 0; }
+/* exceptions thrown and not yet caught: true while destructors run during unwinding (bug: always FALSE) */
+static CDECL BOOL tt___uncaught_exception(void) { return processing_throw > 0; }
+static CDECL int tt___uncaught_exceptions(void) { return processing_throw; }
+static CDECL int *tt___processing_throw(void) { return &processing_throw; }
+static CDECL se_translator_t tt__set_se_translator(se_translator_t f) { se_translator_t o = se_translator; se_translator = f; return o; }
+/* a throw from Titania's own code (src/msvcrt_cxx.cpp): the dispatch walks the registration chain, so
+ * the host frames in between are simply abandoned */
+extern "C" void tt_cxx_throw32(void *obj, const void *throw_info) { tt__CxxThrowException(obj, (const cxx_exception_type *)throw_info); }
 
 TT_EXPORTS("msvcrt", eh32,
     TT_X(_except_handler3), { "_except_handler2", (void *)tt__except_handler3 }, TT_X(_except_handler4_common),
     TT_X(_local_unwind2), TT_X(_local_unwind4), TT_X(_global_unwind2), TT_X(_abnormal_termination), TT_X(_EH_prolog),
     TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
     { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
-    TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception),
-    { "?raw_name@type_info@@QBEPBDXZ", (void *)ti_raw_name }, { "?name@type_info@@QBEPBDXZ", (void *)ti_name },
-    { "??8type_info@@QBEHABV0@@Z", (void *)ti_eq }, { "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
-    { "?before@type_info@@QBEHABV1@@Z", (void *)ti_before })
+    TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__processing_throw),
+    TT_X(_set_se_translator), { "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void *)tt__set_se_translator })
 #endif

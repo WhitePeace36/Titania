@@ -81,6 +81,20 @@ __thread int processing_throw;
 __thread EXCEPTION_RECORD *cur_rec;
 __thread CONTEXT *cur_ctx;
 __thread void *se_translator;
+/* _set_se_translator: a structured exception reaching a frame with try blocks goes to the translator
+ * first (as vcruntime's FindHandlerForForeignException). A throw from it is dispatched as a nested
+ * exception: the walk reaches this handler's host frame, resumes at the original raise point and finds
+ * this frame again, now with the C++ exception (bug: the translator was stored and never called). As on
+ * Windows, a structured exception inside the translator goes to the translator again. */
+void call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    void *t = se_translator;
+    if (!t || rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == 0x80000003 /* STATUS_BREAKPOINT */ ||
+        rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP)
+        return;
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    ((void (WINAPI *)(unsigned, EXCEPTION_POINTERS *))t)(rec->ExceptionCode, &ep);
+}
 
 void set_current()
 {
@@ -318,6 +332,7 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         return ExceptionContinueSearch;
     }
     resolve_rethrow(rec);
+    call_se_translator(rec, ctx);
     const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
     find_catch3(rec, ctx, frame, dc, d, info, orig_frame);
     return ExceptionContinueSearch;
@@ -517,6 +532,7 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         return ExceptionContinueSearch;
     }
     resolve_rethrow(rec);
+    call_se_translator(rec, ctx);
     const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
     find_catch4(rec, ctx, frame, dc, &d, info, orig_frame, level);
     if (!(d.header & F4_IS_CATCH) && rec->ExceptionCode == CXX_EXCEPTION && (d.header & F4_NO_EXCEPT)) terminate_now();
@@ -643,7 +659,7 @@ TT_EXPORTS("msvcrt", cxx_eh64,
     TT_X(__CxxFrameHandler3), TT_X(__CxxFrameHandler4), TT_X(__current_exception), TT_X(__current_exception_context), TT_X(__processing_throw),
     TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__CxxExceptionFilter), TT_X(__CxxDetectRethrow), TT_X(__CxxQueryExceptionSize),
     TT_X(__DestructExceptionObject), TT_X(__AdjustPointer), TT_X(_IsExceptionObjectToBeDestroyed), TT_X(_CreateFrameInfo), TT_X(_FindAndUnlinkFrame),
-    TT_X(__CxxRegisterExceptionObject), TT_X(__CxxUnregisterExceptionObject), TT_X(_set_se_translator), TT_X(_is_exception_typeof),
+    TT_X(__CxxRegisterExceptionObject), TT_X(__CxxUnregisterExceptionObject), TT_X(_set_se_translator), { "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void *)tt__set_se_translator }, TT_X(_is_exception_typeof),
     TT_X(__C_specific_handler_noexcept), TT_X(__NLG_Dispatch2), TT_X(__NLG_Return2), { "_NLG_Dispatch2", (void *)tt___NLG_Dispatch2 },
     { "_NLG_Return2", (void *)tt___NLG_Return2 }, TT_X(_local_unwind))
 #endif
