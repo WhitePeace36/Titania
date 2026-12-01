@@ -2079,6 +2079,31 @@ static void test_review_r2(void)
         CHECK(GetTokenInformation(r, TokenRestrictedSids, rb, sizeof rb, &l) && ((TOKEN_GROUPS *)rb)->GroupCount == n && EqualSid(((TOKEN_GROUPS *)rb)->Groups[n - 1].Sid, res[n - 1].Sid));
         CloseHandle(r);
     }
+    /* M2: a condition token whose length would wrap a 32-bit bounds check */
+    {
+        BYTE acl[64]; PACL a = (PACL)acl; BYTE wd[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd;
+        CHECK(CreateWellKnownSid(WinWorldSid, NULL, wd, &sl) && InitializeAcl(a, sizeof acl, ACL_REVISION));
+        BYTE *c = (BYTE *)(a + 1); c[0] = ACCESS_ALLOWED_CALLBACK_ACE_TYPE; c[1] = 0; *(WORD *)(c + 2) = 8 + 12 + 12; *(DWORD *)(c + 4) = FILE_ALL_ACCESS;
+        memcpy(c + 8, wd, 12); memcpy(c + 20, "artx", 4); c[24] = 0x10; *(DWORD *)(c + 25) = 0xFFFFFFFE; c[29] = c[30] = c[31] = 0;
+        a->AceCount = 1; a->AclSize = sizeof(ACL) + 32;
+        SECURITY_DESCRIPTOR sd; InitializeSecurityDescriptor(&sd, 1); SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE);
+        char *str = NULL;
+        SetLastError(0xdeadbeef); CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorA(&sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &str, NULL) && GetLastError() == ERROR_INVALID_ACL);
+        c[24] = 0x18;   /* an octet string with the same length */
+        SetLastError(0xdeadbeef); CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorA(&sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &str, NULL) && GetLastError() == ERROR_INVALID_ACL);
+    }
+    /* L2, L3: condition integers beyond 64 bits and unbounded nesting are refused */
+    {
+        PSECURITY_DESCRIPTOR sd = NULL;
+        SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(XA;;FA;;;WD;(@User.x == 0x9999999999999999999999910))", 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(XA;;FA;;;WD;(@User.x == -9223372036854775808))", 1, &sd, NULL)); LocalFree(sd);
+        static char deep[4096]; char *p = deep; p += sprintf(p, "D:(XA;;FA;;;WD;");
+        for (int i = 0; i < 400; i++) *p++ = '(';
+        p += sprintf(p, "@User.x");
+        for (int i = 0; i < 400; i++) *p++ = ')';
+        strcpy(p, ")");
+        SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA(deep, 1, &sd, NULL) && GetLastError() == ERROR_INVALID_ACL);
+    }
     /* L1: a thread that has ended keeps no token */
     {
         HANDLE th = CreateThread(NULL, 0, quick_thread, NULL, 0, NULL), t = NULL;

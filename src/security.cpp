@@ -2702,6 +2702,8 @@ struct parser {
     const char *p, *e;
     std::vector<BYTE> out;
     bool fail = false;
+    int depth = 0;   /* nesting of parentheses, '!' and composites: at most 128 (bug: unbounded recursion) */
+    bool deeper() { if (++depth > 128) { fail = true; return false; } return true; }
     void sp() { while (p < e && (*p == ' ' || *p == '\t')) p++; }
     bool lit(const char *s) { size_t l = strlen(s); sp(); if ((size_t)(e - p) >= l && !strncmp(p, s, l)) { p += l; return true; } return false; }
     bool word(const char *s)   /* a keyword not followed by a name character */
@@ -2748,6 +2750,7 @@ struct parser {
             return true;
         }
         if (*p == '{') {
+            if (!deeper()) return false;
             p++;
             std::vector<BYTE> items;
             sp();
@@ -2760,6 +2763,7 @@ struct parser {
                 fail = true; return false;
             }
             v.push_back(0x50); put32(v, (DWORD)items.size()); v.insert(v.end(), items.begin(), items.end());
+            depth--;
             return true;
         }
         if (isdigit((unsigned char)*p) || ((*p == '-' || *p == '+') && p + 1 < e && isdigit((unsigned char)p[1]))) {
@@ -2772,8 +2776,10 @@ struct parser {
             while (p < e && isxdigit((unsigned char)*p)) {
                 int d = isdigit((unsigned char)*p) ? *p - '0' : tolower(*p) - 'a' + 10;
                 if (d >= b) break;
+                if (val > (UINT64_MAX - (uint64_t)d) / (uint64_t)b) { fail = true; return false; }   /* bug: wrapped silently */
                 val = val * b + d; p++;
             }
+            if (val > (sign == 2 ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX)) { fail = true; return false; }
             int64_t sv = sign == 2 ? -(int64_t)val : (int64_t)val;
             v.push_back(0x04); v.insert(v.end(), (BYTE *)&sv, (BYTE *)&sv + 8); v.push_back(sign); v.push_back(base);
             return true;
@@ -2796,7 +2802,7 @@ struct parser {
     bool primary()
     {
         sp();
-        if (lit("(")) { if (!expr()) return false; if (!lit(")")) { fail = true; return false; } return true; }
+        if (lit("(")) { if (!deeper() || !expr()) return false; if (!lit(")")) { fail = true; return false; } depth--; return true; }
         for (const opdef &o : ops) if (o.kind == 1 && word(o.name)) {
             if (!operand(out)) { fail = true; return false; }
             out.push_back(o.tok); return true;
@@ -2808,7 +2814,7 @@ struct parser {
         }
         return true;   /* a bare attribute: its truth value */
     }
-    bool unary() { if (lit("!")) { if (!unary()) return false; out.push_back(0xa2); return true; } return primary(); }
+    bool unary() { if (lit("!")) { if (!deeper() || !unary()) return false; out.push_back(0xa2); depth--; return true; } return primary(); }
     bool and_expr() { if (!unary()) return false; while (lit("&&")) { if (!unary()) return false; out.push_back(0xa0); } return true; }
     bool expr() { if (!and_expr()) return false; while (lit("||")) { if (!and_expr()) return false; out.push_back(0xa1); } return !fail; }
 };
@@ -2825,14 +2831,15 @@ bool compile(const char *&p, const char *e, std::vector<BYTE> &bin)
     p = ps.p;
     return true;
 }
-static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s)
+static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s, int depth = 0)
 {
-    auto u32 = [&](DWORD *v) { if (i + 4 > n) return false; memcpy(v, b + i, 4); i += 4; return true; };
+    if (depth > 128) return false;   /* nested composites */
+    auto u32 = [&](DWORD *v) { if (n - i < 4) return false; memcpy(v, b + i, 4); i += 4; return true; };
     if (i >= n) return false;
     BYTE t = b[i++];
     DWORD l;
     if (t >= 1 && t <= 4) {
-        if (i + 10 > n) return false;
+        if (n - i < 10) return false;
         int64_t v; memcpy(&v, b + i, 8); BYTE sign = b[i + 8], base = b[i + 9]; i += 10;
         char buf[48]; uint64_t mag = v < 0 ? (uint64_t)-v : (uint64_t)v;
         const char *sg = sign == 2 || v < 0 ? "-" : sign == 1 ? "+" : "";
@@ -2841,7 +2848,7 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s)
         else snprintf(buf, sizeof buf, "%s%llu", sg, (unsigned long long)mag);
         s = buf; return true;
     }
-    if (!u32(&l) || i + l > n) return false;
+    if (!u32(&l) || l > n - i) return false;   /* not i + l: it wraps on i386 (a string length of 0xFFFFFFFE) */
     const BYTE *d = b + i; i += l;
     if (t == 0x10 || (t >= 0xf8 && t <= 0xfb)) {
         if (l & 1) return false;
@@ -2856,7 +2863,7 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s)
         size_t end = i, save = i - l; i = save;
         s = "{";
         bool first = true;
-        while (i < end) { std::string one; if (!lit_at(b, n, i, one)) return false; if (!first) s += ", "; s += one; first = false; }
+        while (i < end) { std::string one; if (!lit_at(b, n, i, one, depth + 1)) return false; if (!first) s += ", "; s += one; first = false; }
         s += "}";
         return i == end;
     }
