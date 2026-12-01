@@ -528,7 +528,11 @@ static WINAPI LONG tt_NCryptDeleteKey(ULONG_PTR h, DWORD flags)
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    if (!k->name.empty()) { unlink(nc_path(k->name, k->machine).c_str()); unlink(nc_old_path(k->name, k->machine).c_str()); }
+    /* an unfinalized key owns no file yet: a key created with NCRYPT_OVERWRITE_KEY_FLAG over a stored
+     * name leaves the stored key alone (bug: it was deleted) */
+    bool stored;
+    { tt::ScopedLock l(k->lock); stored = k->finalized; }
+    if (stored && !k->name.empty()) { unlink(nc_path(k->name, k->machine).c_str()); unlink(nc_old_path(k->name, k->machine).c_str()); }
     nc_close(h);   /* the handle goes away too (a second NCryptDeleteKey/FreeObject fails) */
     return 0;
 }
