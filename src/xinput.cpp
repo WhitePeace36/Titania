@@ -27,6 +27,8 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <poll.h>
 #include <dirent.h>
 #include <limits.h>
@@ -88,9 +90,16 @@ struct Pad {
     XINPUT_GAMEPAD cur = {};
     bool guide = false;
     DWORD packet = 0;
-    /* XInputGetBatteryInformation: the last power supply reading (percent, -1: none) and when */
-    int bat_pct = -1;
-    UINT64 bat_ms = 0;
+    uint16_t bus = BUS_VIRTUAL;      /* EVIOCGID's bus type (synthetic devices: "bus N", else virtual) */
+    /* XInputGetBatteryInformation: the power supply is found by the input thread (bat_resolve_at: when
+     * to look, 0: done; a second look 3 s later, as some drivers add the supply after the input node),
+     * read by the battery thread (bat_req: a reading is wanted); never on the caller's thread */
+    std::string bat_dir;
+    int bat_tries = 0;
+    UINT64 bat_resolve_at = 0;
+    bool bat_req = false;
+    BYTE bat_type = 1, bat_level = 3; /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL until a reading says otherwise */
+    UINT64 bat_ms = 0;               /* when it was read */
 };
 
 struct {
@@ -281,7 +290,7 @@ bool probe_evdev(Pad &p)
         if (ioctl(p.fd, EVIOCGEFFECTS, &n) >= 0) p.ff_max = n;
     }
     struct input_id id;
-    if (ioctl(p.fd, EVIOCGID, &id) >= 0) { p.vendor = id.vendor; p.product = id.product; p.version = id.version; }
+    if (ioctl(p.fd, EVIOCGID, &id) >= 0) { p.vendor = id.vendor; p.product = id.product; p.version = id.version; p.bus = id.bustype; }
     char name[128] = "";
     ioctl(p.fd, EVIOCGNAME(sizeof name - 1), name);
     p.name = name;
@@ -324,6 +333,7 @@ bool probe_synthetic(Pad &p)
         unsigned a, b; int lo, hi;
         if (!line.compare(0, 5, "name ")) p.name = line.substr(5);
         else if (sscanf(line.c_str(), "id %x %x", &a, &b) == 2) { p.vendor = (uint16_t)a; p.product = (uint16_t)b; }
+        else if (sscanf(line.c_str(), "bus %i", (int *)&a) == 1) p.bus = (uint16_t)a;
         else if (sscanf(line.c_str(), "abs %i %i %i", (int *)&a, &lo, &hi) == 3 && a < ABS_CNT) { p.abs[a].min = lo; p.abs[a].max = hi; p.abs[a].present = true; }
         else if (!line.compare(0, 4, "key ")) {
             const char *s = line.c_str() + 4; char *end;
@@ -363,6 +373,7 @@ void open_device(const std::string &path)
     p->analog_lt = p->abs[ABS_Z].present || p->abs[ABS_HAT2Y].present;
     p->analog_rt = p->abs[ABS_RZ].present || p->abs[ABS_HAT2X].present;
     if (!p->synthetic) sync_evdev(*p);
+    if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     pthread_mutex_lock(&xi.lock);
     for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
     p->id = ++xi.next_id;
@@ -395,19 +406,44 @@ void scan_dir()
     for (auto &n : names) open_device(xi.dir + "/" + n);
 }
 
+bool find_supply(const char *dev_path, std::string *dir);
+void bat_kick();
+/* find the power supplies of new pads (outside xi.lock: sysfs directory scans) */
+void resolve_batteries(const std::vector<std::pair<uint32_t, std::string>> &todo)
+{
+    std::vector<std::string> dirs(todo.size());
+    std::vector<bool> found(todo.size());
+    for (size_t k = 0; k < todo.size(); k++) found[k] = find_supply(todo[k].second.c_str(), &dirs[k]);
+    bool kick = false;
+    pthread_mutex_lock(&xi.lock);
+    UINT64 now = now_ms();
+    for (size_t k = 0; k < todo.size(); k++) {
+        Pad *p = nullptr;
+        for (Pad *q : xi.pads) if (q->id == todo[k].first) p = q;
+        if (!p) continue;
+        if (found[k]) { p->bat_dir = dirs[k]; p->bat_resolve_at = 0; p->bat_req = kick = true; }
+        else p->bat_resolve_at = ++p->bat_tries < 2 ? now + 3000 : 0;   /* wired: one more look, then never again */
+    }
+    pthread_mutex_unlock(&xi.lock);
+    if (kick) bat_kick();
+}
+
 void *input_thread(void *)
 {
     std::vector<pollfd> pf;
     std::vector<Pad *> who;
+    std::vector<std::pair<uint32_t, std::string>> resolve;
     for (;;) {
-        pf.clear(); who.clear();
+        pf.clear(); who.clear(); resolve.clear();
         if (xi.ino >= 0) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
         pthread_mutex_lock(&xi.lock);
         for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
         /* keep vibration going: effects are uploaded with a 65 s duration */
         UINT64 now = now_ms();
         for (Pad *p : xi.pads) if (p->ff_armed_at && now - p->ff_armed_at > 30000) rumble(*p);
+        for (Pad *p : xi.pads) if (p->bat_resolve_at && now >= p->bat_resolve_at) resolve.push_back({ p->id, p->path });
         pthread_mutex_unlock(&xi.lock);
+        if (!resolve.empty()) resolve_batteries(resolve);
 
         if (poll(pf.data(), pf.size(), 250) <= 0) continue;
         for (size_t i = 0; i < pf.size(); i++) {
@@ -480,7 +516,7 @@ void fill_info(const Pad &p, tt_joy_info *o)
     snprintf(o->name, sizeof o->name, "%s", p.name.c_str());
     snprintf(o->path, sizeof o->path, "%s", p.path.c_str());
     o->vendor = p.vendor; o->product = p.product; o->version = p.version;
-    o->bustype = p.synthetic ? BUS_VIRTUAL : BUS_USB;
+    o->bustype = p.bus;
     for (int a = 0; a < ABS_CNT; a++) { o->abs[a].min = p.abs[a].min; o->abs[a].max = p.abs[a].max; o->abs[a].present = p.abs[a].present; }
     for (int k = 0; k < KEY_CNT; k++) if (p.keys.test((size_t)k)) o->keys[k / 8] |= (uint8_t)(1 << (k % 8));
     memcpy(o->ff_bits, p.ffbits, sizeof o->ff_bits);
@@ -496,18 +532,47 @@ void synth_log(Pad &p, const char *fmt, ...)
     fflush(p.fflog);
 }
 
-DWORD get_state(DWORD i, XINPUT_STATE *s, bool ex)
+/* XInputGetState(Ex) takes no lock and calls no SysV code on its path (an ms_abi function that may
+ * call SysV code saves xmm6-15 on every call): the first call starts discovery and a reader that
+ * keeps finding the snapshot half-written (its writer preempted in the middle) reads it under the
+ * lock, both through ms_abi trampolines (bug: pthread_once on every poll, the xmm spills, and an
+ * unbounded spin) */
+uint8_t xi_started;
+WINAPI __attribute__((noinline, cold)) void start_slow()
+{
+    pthread_once(&xi.once, start);
+    __atomic_store_n(&xi_started, 1, __ATOMIC_RELEASE);
+}
+WINAPI __attribute__((noinline, cold)) DWORD state_locked(DWORD i, XINPUT_STATE *s, bool ex)
+{
+    pthread_mutex_lock(&xi.lock);                            /* publish() runs under it: never half-written here */
+    Snap c = snap[i];
+    pthread_mutex_unlock(&xi.lock);
+    if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    s->dwPacketNumber = c.packet;
+    s->Gamepad = c.pad;
+    if (ex && c.guide) s->Gamepad.wButtons |= GUIDE;
+    return 0;
+}
+inline __attribute__((always_inline)) DWORD get_state(DWORD i, XINPUT_STATE *s, bool ex)
 {
     if (i >= 4 || !s) return ERROR_BAD_ARGUMENTS;
-    pthread_once(&xi.once, start);
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
     const Snap &sn = snap[i];
     Snap c;
-    for (;;) {
+    for (int spin = 0;; spin++) {
         uint32_t q = __atomic_load_n(&sn.seq, __ATOMIC_ACQUIRE);
-        if (q & 1) { __builtin_ia32_pause(); continue; }
-        c.connected = sn.connected; c.guide = sn.guide; c.packet = sn.packet; c.pad = sn.pad;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&sn.seq, __ATOMIC_RELAXED) == q) break;
+        if (!(q & 1)) {
+            /* the data loads stay between the two loads of seq (the kernel's seqlock barriers): the
+             * fields are plain, so without them only today's codegen kept them there */
+            __asm__ __volatile__("" ::: "memory");
+            c.connected = sn.connected; c.guide = sn.guide; c.packet = sn.packet; c.pad = sn.pad;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            __asm__ __volatile__("" ::: "memory");
+            if (__atomic_load_n(&sn.seq, __ATOMIC_RELAXED) == q) break;
+        }
+        if (spin >= 100) return state_locked(i, s, ex);   /* no local's address escapes: no stack protector call either */
+        __builtin_ia32_pause();
     }
     if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
     s->dwPacketNumber = c.packet;
@@ -583,9 +648,10 @@ bool read_line(const std::string &path, std::string *out)
     return ok;
 }
 bool read_num(const std::string &path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }
-}
 
-bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out)
+/* the power supply of a controller (its evdev node path): a battery whose device is the input device or
+ * one of its ancestors, not the system's own; only static attributes are read (type, scope, links) */
+bool find_supply(const char *dev_path, std::string *out)
 {
     const char *base = strrchr(dev_path, '/');
     base = base ? base + 1 : dev_path;
@@ -603,62 +669,122 @@ bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out)
         if (!realpath((dir + "device").c_str(), ps)) continue;
         size_t n = strlen(ps);
         if (strncmp(in, ps, n) || (in[n] && in[n] != '/')) continue;
-        tt_joy_battery_info r = {};
-        std::string st;
-        read_line(dir + "status", &st);
-        r.status = st == "Charging" ? 3 : st == "Discharging" ? 1 : 2;   /* BatteryStatus: Full, Not charging, unknown: idle */
-        long long now, full, design, power, cap;
-        if (read_num(dir + "energy_now", &now) && read_num(dir + "energy_full", &full)) {   /* uWh */
-            r.remaining = (int)(now / 1000); r.full = (int)(full / 1000);
-            r.design = read_num(dir + "energy_full_design", &design) ? (int)(design / 1000) : r.full;
-            if (read_num(dir + "power_now", &power)) { r.rate = (int)((r.status == 1 ? -power : power) / 1000); r.has_rate = true; }
-        } else {   /* most controllers only give a percentage (or a level) */
-            std::string level;
-            if (read_num(dir + "capacity", &cap)) r.remaining = (int)cap;
-            else if (read_line(dir + "capacity_level", &level))
-                r.remaining = level == "Full" ? 100 : level == "High" ? 75 : level == "Normal" ? 50 : level == "Low" ? 25 : level == "Critical" ? 5 : 0;
-            else continue;
-            r.full = r.design = 100;
-        }
-        *out = r;
+        *out = dir;
         found = true;
         break;
     }
     closedir(d);
     return found;
 }
+/* a reading of a power supply directory; status_text: its status as the driver says it. The
+ * properties may be slow (the generic HID battery asks the device with a GET_REPORT until it sent a
+ * battery report itself): never on a game's thread */
+bool read_supply(const std::string &dir, tt_joy_battery_info *out, std::string *status_text = nullptr)
+{
+    tt_joy_battery_info r = {};
+    std::string st;
+    read_line(dir + "status", &st);
+    if (status_text) *status_text = st;
+    r.status = st == "Charging" ? 3 : st == "Discharging" ? 1 : 2;   /* BatteryStatus: Full, Not charging, unknown: idle */
+    long long now, full, design, power, cap;
+    if (read_num(dir + "energy_now", &now) && read_num(dir + "energy_full", &full)) {   /* uWh */
+        r.remaining = (int)(now / 1000); r.full = (int)(full / 1000);
+        r.design = read_num(dir + "energy_full_design", &design) ? (int)(design / 1000) : r.full;
+        if (read_num(dir + "power_now", &power)) { r.rate = (int)((r.status == 1 ? -power : power) / 1000); r.has_rate = true; }
+    } else {   /* most controllers only give a percentage (or a level) */
+        std::string level;
+        if (read_num(dir + "capacity", &cap)) r.remaining = (int)cap;
+        else if (read_line(dir + "capacity_level", &level))
+            r.remaining = level == "Full" ? 100 : level == "High" ? 75 : level == "Normal" ? 50 : level == "Low" ? 25 : level == "Critical" ? 5 : 0;
+        else return false;
+        r.full = r.design = 100;
+    }
+    *out = r;
+    return true;
+}
+}
 
-/* XInputGetBatteryInformation: a controller with a battery (its power supply, see tt_joy_battery) is
- * BATTERY_TYPE_NIMH with the level from its charge (<= 5% empty, <= 33% low, <= 66% medium, else
- * full); without one it is wired and full. Readings are kept for a second: games poll this every
- * frame and each reading scans sysfs (bug: always wired and full, so wireless pads never showed
- * a low battery). A headset (BATTERY_DEVTYPE_HEADSET) is never there. */
+bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out)
+{
+    std::string dir;
+    return find_supply(dev_path, &dir) && read_supply(dir, out);
+}
+
+namespace {
+/* the battery thread: reads the power supplies of the pads that want a reading, at low priority, so a
+ * slow property read stalls neither a game thread nor the input thread. Started with the first pad
+ * that has a battery (wired pads never start it). */
+struct { pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t cond = PTHREAD_COND_INITIALIZER; bool started = false, wake = false; } bat;
+void *battery_thread(void *)
+{
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+    std::vector<std::pair<uint32_t, std::string>> todo;
+    for (;;) {
+        pthread_mutex_lock(&bat.lock);
+        while (!bat.wake) pthread_cond_wait(&bat.cond, &bat.lock);
+        bat.wake = false;
+        pthread_mutex_unlock(&bat.lock);
+        todo.clear();
+        pthread_mutex_lock(&xi.lock);
+        for (Pad *p : xi.pads) if (p->bat_req && !p->bat_dir.empty()) todo.push_back({ p->id, p->bat_dir });
+        pthread_mutex_unlock(&xi.lock);
+        for (auto &t : todo) {
+            tt_joy_battery_info bi; std::string st;
+            bool ok = read_supply(t.second, &bi, &st) && bi.full > 0;
+            int pct = ok ? (int)((long long)bi.remaining * 100 / bi.full) : -1;
+            pthread_mutex_lock(&xi.lock);
+            Pad *p = by_id_locked(t.first);
+            if (p) {
+                /* a pad charging (or full) on a USB cable is a wired one to XInput, as on Windows */
+                bool cabled = p->bus == BUS_USB && (st == "Charging" || st == "Full");
+                if (pct < 0 || cabled) { p->bat_type = 1; p->bat_level = 3; }   /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL */
+                else {
+                    p->bat_type = 3;                                             /* BATTERY_TYPE_NIMH */
+                    p->bat_level = pct <= 5 ? 0 : pct <= 33 ? 1 : pct <= 66 ? 2 : 3;   /* EMPTY, LOW, MEDIUM, FULL */
+                }
+                UINT64 now = now_ms();
+                p->bat_ms = now ? now : 1;
+                p->bat_req = false;
+            }
+            pthread_mutex_unlock(&xi.lock);
+        }
+    }
+    return nullptr;
+}
+void bat_kick()   /* no lock held */
+{
+    pthread_mutex_lock(&bat.lock);
+    bat.wake = true;
+    if (!bat.started) {
+        pthread_t th;
+        if (!pthread_create(&th, nullptr, battery_thread, nullptr)) { pthread_detach(th); bat.started = true; }
+    }
+    pthread_cond_signal(&bat.cond);
+    pthread_mutex_unlock(&bat.lock);
+}
+}
+
+/* XInputGetBatteryInformation: a controller with a battery (its power supply) is BATTERY_TYPE_NIMH with
+ * the level from its charge (<= 5% empty, <= 33% low, <= 66% medium, else full), or wired and full
+ * while it charges on a USB cable; without one it is wired and full. The call only returns the last
+ * reading; one older than a second asks the battery thread for a new one (bug: the caller's thread
+ * scanned sysfs and read the properties, which can block on the device; earlier still: always wired
+ * and full). A headset (BATTERY_DEVTYPE_HEADSET) is never there. */
 static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
 {
     if (i >= 4 || !b) return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
     if (!p) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
-    if (type != 0) { b->BatteryType = 0; b->BatteryLevel = 0; pthread_mutex_unlock(&xi.lock); return 0; }   /* a headset: BATTERY_TYPE_DISCONNECTED */
-    UINT64 now = now_ms();
-    int pct = p->bat_pct;
-    if (!p->bat_ms || now - p->bat_ms >= 1000) {           /* read outside the lock: the pad may go meanwhile */
-        uint32_t id = p->id;
-        std::string path = p->path;
-        bool synthetic = p->synthetic;
-        pthread_mutex_unlock(&xi.lock);
-        tt_joy_battery_info bi;
-        pct = -1;
-        if (!path.empty() && (!synthetic || getenv("TITANIA_SYSFS")) && tt_joy_battery(path.c_str(), &bi) && bi.full > 0)
-            pct = (int)((long long)bi.remaining * 100 / bi.full);
-        pthread_mutex_lock(&xi.lock);
-        p = by_id_locked(id);
-        if (!p || p->slot != (int)i) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
-        p->bat_pct = pct; p->bat_ms = now ? now : 1;
+    BYTE bt = 0, bl = 0;                                     /* a headset: BATTERY_TYPE_DISCONNECTED */
+    bool kick = false;
+    if (type == 0) {
+        bt = p->bat_type; bl = p->bat_level;
+        UINT64 now = now_ms();
+        if (!p->bat_dir.empty() && !p->bat_req && now - p->bat_ms >= 1000) p->bat_req = kick = true;
     }
     pthread_mutex_unlock(&xi.lock);
-    if (pct < 0) { b->BatteryType = 1; b->BatteryLevel = 3; return 0; }   /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL */
-    b->BatteryType = 3;                                                     /* BATTERY_TYPE_NIMH */
-    b->BatteryLevel = pct <= 5 ? 0 : pct <= 33 ? 1 : pct <= 66 ? 2 : 3;    /* EMPTY, LOW, MEDIUM, FULL */
+    if (kick) bat_kick();
+    b->BatteryType = bt; b->BatteryLevel = bl;
     return 0;
 }
 

@@ -18,8 +18,8 @@ def wait_file(name, secs=30):
     while time.time() < end and not os.path.exists(name):
         time.sleep(0.05)
 
-def plug(node, name, vid, pid, keys, absr, ff):
-    h = f"TITANIA-PAD 1\nname {name}\nid {vid:04x} {pid:04x}\nkey {' '.join(hex(k) for k in keys)}\n"
+def plug(node, name, vid, pid, keys, absr, ff, bus=None):
+    h = f"TITANIA-PAD 1\nname {name}\nid {vid:04x} {pid:04x}\n" + (f"bus {bus}\n" if bus else "") + f"key {' '.join(hex(k) for k in keys)}\n"
     h += "".join(f"abs {c} {lo} {hi}\n" for c, lo, hi in absr) + ("ff\n" if ff else "") + "end\n"
     path = os.path.join(d, node)
     os.mkfifo(path)
@@ -62,7 +62,7 @@ for k, v in (("type", "Battery"), ("scope", "System"), ("capacity", "10"), ("sta
 pad = plug("event10", "Microsoft X-Box 360 pad", 0x045E, 0x028E,
            [BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR],
            [(ABS_X, -32768, 32767), (ABS_Y, -32768, 32767), (ABS_RX, -32768, 32767), (ABS_RY, -32768, 32767),
-            (ABS_Z, 0, 255), (ABS_RZ, 0, 255), (ABS_HAT0X, -1, 1), (ABS_HAT0Y, -1, 1)], True)
+            (ABS_Z, 0, 255), (ABS_RZ, 0, 255), (ABS_HAT0X, -1, 1), (ABS_HAT0Y, -1, 1)], True, bus=3)   # BUS_USB
 time.sleep(0.3)
 send(pad, (EV_KEY, BTN_SOUTH, 1), (EV_KEY, BTN_START, 1), (EV_ABS, ABS_X, 32767), (EV_ABS, ABS_Y, -32768),
      (EV_ABS, ABS_Z, 255), (EV_ABS, ABS_HAT0X, -1))

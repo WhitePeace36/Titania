@@ -262,13 +262,20 @@ static void test_gamepad(void)
         IGameControllerBatteryInfo_Release(bi);
     }
     /* the same battery through XInput: a rechargeable at 73% is BATTERY_TYPE_NIMH, full (bug: always
-     * wired and full); once the reading is a second old a new charge shows (20%: low) */
+     * wired and full). The reading comes from a battery thread: the call returns the last one and
+     * asks for a new one when it is a second old, so a changed charge (20%: low) shows on a later
+     * call, never on the one that asked (bug: that call read sysfs itself, on the game's thread,
+     * where a controller's battery property can block on a device round trip) */
     {
         XINPUT_BATTERY_INFORMATION xb = { 0xcc, 0xcc };
-        CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryType == BATTERY_TYPE_NIMH && xb.BatteryLevel == BATTERY_LEVEL_FULL);
-        char cap[MAX_PATH]; const char *root = getenv("TITANIA_SYSFS");
+        DWORD t0 = GetTickCount();
+        while ((XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) != 0 || xb.BatteryType != BATTERY_TYPE_NIMH) && GetTickCount() - t0 < 3000) Sleep(10);
+        CHECK(xb.BatteryType == BATTERY_TYPE_NIMH && xb.BatteryLevel == BATTERY_LEVEL_FULL);
+        char cap[MAX_PATH], stp[MAX_PATH]; const char *root = getenv("TITANIA_SYSFS");
         snprintf(cap, sizeof cap, "Z:%s/sys/class/power_supply/pad-battery/capacity", root ? root : "/nonexistent");
+        snprintf(stp, sizeof stp, "Z:%s/sys/class/power_supply/pad-battery/status", root ? root : "/nonexistent");
         for (char *c = cap; *c; c++) if (*c == '/') *c = '\\';
+        for (char *c = stp; *c; c++) if (*c == '/') *c = '\\';
         FILE *f = fopen(cap, "w");
         CHECK(f != NULL);
         if (!f) printf("  cannot write %s (errno %d)\n", cap, errno);
@@ -276,7 +283,19 @@ static void test_gamepad(void)
             fputs("20\n", f); fclose(f);
             CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryLevel == BATTERY_LEVEL_FULL);   /* kept for a second */
             Sleep(1100);
-            CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryType == BATTERY_TYPE_NIMH && xb.BatteryLevel == BATTERY_LEVEL_LOW);
+            CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryLevel == BATTERY_LEVEL_FULL);   /* asks, gets the old one */
+            t0 = GetTickCount();
+            while (XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryLevel != BATTERY_LEVEL_LOW && GetTickCount() - t0 < 3000) Sleep(10);
+            CHECK(xb.BatteryType == BATTERY_TYPE_NIMH && xb.BatteryLevel == BATTERY_LEVEL_LOW);
+            /* charging on its USB cable (the fake pad's bus): wired and full, as XInput on Windows
+             * reports a cabled pad (bug: NiMH with its charge) */
+            if ((f = fopen(stp, "wb"))) { fputs("Charging\n", f); fclose(f); }
+            Sleep(1100);
+            t0 = GetTickCount();
+            while (XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryType != BATTERY_TYPE_WIRED && GetTickCount() - t0 < 3000) Sleep(10);
+            CHECK(xb.BatteryType == BATTERY_TYPE_WIRED && xb.BatteryLevel == BATTERY_LEVEL_FULL);
+            if (xb.BatteryType != BATTERY_TYPE_WIRED) printf("  charging on USB: type %u level %u\n", xb.BatteryType, xb.BatteryLevel);
+            if ((f = fopen(stp, "wb"))) { fputs("Discharging\n", f); fclose(f); }
             if ((f = fopen(cap, "w"))) { fputs("73\n", f); fclose(f); }
         }
     }
