@@ -232,7 +232,7 @@ static int system_w(const WCHAR *cmd)
     return r;
 }
 static CDECL int tt__wsystem(const WCHAR *c) { return system_w(c); }
-static CDECL int tt_system(const char *c) { WCHAR *w = c ? tt_u2w(c, -1) : NULL; int r = system_w(w); free(w); return r; }
+static CDECL int tt_system(const char *c) { WCHAR *w = c ? tt_acp2w(c, -1) : NULL; int r = system_w(w); free(w); return r; }   /* the ANSI code page */
 
 struct popen_ent { void *file; HANDLE proc; };
 static std::vector<popen_ent> popen_list;
@@ -291,7 +291,7 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode)
 static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m); }
 static CDECL void *tt__popen(const char *c, const char *m)
 {
-    WCHAR *wc = c ? tt_u2w(c, -1) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;
+    WCHAR *wc = c ? tt_acp2w(c, -1) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;   /* the command: the ANSI code page */
     void *f = popen_w(wc, wm);
     free(wc); free(wm);
     return f;

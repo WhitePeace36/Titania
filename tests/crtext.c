@@ -2087,6 +2087,10 @@ static int comspec_child(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[2], "echo")) { for (int i = 3; i < argc; i++) printf(i > 3 ? " %s" : "%s", argv[i]); printf("\n"); return 0; }
     if (argc >= 4 && !strcmp(argv[2], "exit")) return atoi(argv[3]);
+    if (argc == 4 && !strcmp(argv[2], "wcheck")) {                     /* the argument as UTF-16: U+00E9? */
+        int n = 0; wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+        return n == 4 && !wcscmp(w[3], L"\xe9") ? 0 : 1;
+    }
     if (argc == 3 && !strcmp(argv[2], "count")) { int n = 0; char b[64]; int r; _setmode(0, _O_BINARY); while ((r = _read(0, b, sizeof b)) > 0) n += r; return n; }
     if (argc == 4 && !strcmp(argv[2], "exec")) {                       /* _execv of "/c later <file>" */
         intptr_t (__cdecl *ex)(const char *, const char *const *) = (intptr_t (__cdecl *)(const char *, const char *const *))crt("_execv");
@@ -2129,6 +2133,13 @@ static void test_system_popen(const char *self)
     CHECK(f && _pclose(f) == 3);
     f = _popen("count", "w");                                          /* the child reads what we write */
     CHECK(f && fputs("abcd", f) >= 0 && _pclose(f) == 4);
+    /* the command is in the ANSI code page (bug: system and _popen read it as UTF-8, so "\xe9" in 1252
+     * reached the program as U+FFFD) */
+    if (GetACP() == 1252) {
+        CHECK(system("wcheck \xe9") == 0);
+        f = _popen("wcheck \xe9", "r");
+        CHECK(f && _pclose(f) == 0);
+    }
     f = _wpopen(L"echo w", L"rt");
     CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "w\n") && _pclose(f) == 0);
     /* _execv: the caller ends at once with 0 while the new program runs on (bug: it waited for the

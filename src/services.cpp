@@ -47,6 +47,9 @@ template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("ad
 
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
+/* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
+std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str(); }
+std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
 
 /* ---- the standard services ---- */
@@ -275,9 +278,9 @@ static HANDLE open_service(HANDLE scm, const std::string &name)
     return new_handle('V', new svc_handle{ b >= 0 ? builtins[b].name : c.name, b }, destroy_svc);
 }
 static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access) { (void)access; return open_service(scm, w8(name)); }
-static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { (void)access; return open_service(scm, name ? name : ""); }
+static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { (void)access; return open_service(scm, a8(name)); }
 static std::string multi_sz(const WCHAR *p) { std::string r; while (p && *p) { r += w8(p) + ";"; p += tt_wcslen(p) + 1; } return r; }
-static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += std::string(p) + ";"; p += strlen(p) + 1; } return r; }
+static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += a8(p) + ";"; p += strlen(p) + 1; } return r; }
 static HANDLE create_service(HANDLE scm, config c)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -303,8 +306,8 @@ static WINAPI HANDLE tt_CreateServiceA(HANDLE scm, const char *n, const char *d,
 {
     (void)a; (void)pw;
     if (tag) *tag = 0;
-    config c; c.name = n ? n : ""; c.display = d ? d : ""; c.type = t; c.start = s; c.error = e; c.binary = p ? p : ""; c.group = g ? g : "";
-    c.deps = multi_sz_a(dep); c.account = u ? u : "";
+    config c; c.name = a8(n); c.display = a8(d); c.type = t; c.start = s; c.error = e; c.binary = a8(p); c.group = a8(g);
+    c.deps = multi_sz_a(dep); c.account = a8(u);
     return create_service(scm, c);
 }
 static WINAPI BOOL tt_DeleteService(HANDLE h)
@@ -359,9 +362,11 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
     size_t total = sizeof(qsc);
     std::vector<std::vector<C>> enc(5);
     for (int k = 0; k < 5; k++) {
-        if (sizeof(C) == 1) enc[k].assign(strs[k].begin(), strs[k].end());
-        else { size_t a = 0; while (a <= strs[k].size()) { size_t e = strs[k].find('\0', a); std::string part = strs[k].substr(a, e == std::string::npos ? std::string::npos : e - a);
-                   tt::U16 w(part.c_str()); for (const WCHAR *q = w.c_str(); q && *q; q++) enc[k].push_back((C)*q); if (e == std::string::npos) break; enc[k].push_back(0); a = e + 1; } }
+        size_t a = 0;   /* each part of a list on its own: UTF-16, or the ANSI code page for the A call */
+        while (a <= strs[k].size()) { size_t e = strs[k].find('\0', a); std::string part = strs[k].substr(a, e == std::string::npos ? std::string::npos : e - a);
+            if (sizeof(C) == 1) { std::string x = ua(part); enc[k].insert(enc[k].end(), x.begin(), x.end()); }
+            else { tt::U16 w(part.c_str()); for (const WCHAR *q = w.c_str(); q && *q; q++) enc[k].push_back((C)*q); }
+            if (e == std::string::npos) break; enc[k].push_back(0); a = e + 1; }
         enc[k].push_back(0);
         if (k == 2) enc[k].push_back(0);
         total += enc[k].size() * sizeof(C);
@@ -386,7 +391,7 @@ static WINAPI BOOL tt_QueryServiceConfigA(HANDLE h, BYTE *buf, DWORD size, DWORD
 template <class C> static C *put_text(BYTE *&p, const std::string &s)
 {
     C *r = (C *)p;
-    if (sizeof(C) == 1) { memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; }
+    if (sizeof(C) == 1) { std::string a = ua(s); memcpy(p, a.c_str(), a.size() + 1); p += a.size() + 1; }
     else { tt::U16 w(s.c_str()); size_t n = tt_wcslen(w.c_str()) + 1; memcpy(p, w.c_str(), n * 2); p += n * 2; }
     return r;
 }
@@ -468,7 +473,7 @@ static WINAPI BOOL tt_ChangeServiceConfigW(HANDLE h, DWORD t, DWORD s, DWORD e, 
 static WINAPI BOOL tt_ChangeServiceConfigA(HANDLE h, DWORD t, DWORD s, DWORD e, const char *p, const char *g, DWORD *tag, const char *dep, const char *u, const char *pw, const char *d)
 {
     (void)pw; if (tag) *tag = 0;
-    std::string bp = p ? p : "", gp = g ? g : "", dp = multi_sz_a(dep), up = u ? u : "", dn = d ? d : "";
+    std::string bp = a8(p), gp = a8(g), dp = multi_sz_a(dep), up = a8(u), dn = a8(d);
     return change_config(h, t, s, e, p ? &bp : nullptr, g ? &gp : nullptr, dep ? &dp : nullptr, u ? &up : nullptr, d ? &dn : nullptr);
 }
 /* ChangeServiceConfig2: the description (NULL: unchanged, "": none), delayed auto-start (TRUE/FALSE
@@ -484,7 +489,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     if (s.builtin >= 0) return TRUE;
     config c;
     if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
-    auto text = [&](const void *p) { return wide ? w8((const WCHAR *)p) : std::string(tt::AU((const char *)p).c_str()); };
+    auto text = [&](const void *p) { return wide ? w8((const WCHAR *)p) : a8((const char *)p); };
     switch (level) {
     case 1: { const void *d = *(void *const *)info; if (d) c.description = text(d); break; }
     case 3: c.delayed = *(DWORD *)info; break;
@@ -579,7 +584,7 @@ static WINAPI BOOL tt_StartServiceW(HANDLE h, DWORD argc, const WCHAR **argv)
 static WINAPI BOOL tt_StartServiceA(HANDLE h, DWORD argc, const char **argv)
 {
     std::vector<std::string> a;
-    for (DWORD i = 0; i < argc && argv; i++) a.push_back(argv[i] ? argv[i] : "");
+    for (DWORD i = 0; i < argc && argv; i++) a.push_back(a8(argv[i]));
     return start_service(h, a);
 }
 static BOOL control(HANDLE h, DWORD code, DWORD *out)
@@ -653,15 +658,18 @@ template <class C> static BOOL name_lookup(HANDLE scm, const std::string &in, C 
     }
     if (r.empty()) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return FALSE; }
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!out || *len < r.size() + 1) { *len = (DWORD)r.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-    for (size_t k = 0; k <= r.size(); k++) out[k] = (C)(unsigned char)r[k];
-    *len = (DWORD)r.size();
+    std::vector<C> o;   /* UTF-16, or the ANSI code page for the A call (bug: UTF-8 bytes widened one by one) */
+    if (sizeof(C) == 1) { std::string a = ua(r); o.assign(a.begin(), a.end()); }
+    else { tt::U16 w(r.c_str()); o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str())); }
+    if (!out || *len < o.size() + 1) { *len = (DWORD)o.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    memcpy(out, o.data(), o.size() * sizeof(C)); out[o.size()] = 0;
+    *len = (DWORD)o.size();
     return TRUE;
 }
 static WINAPI BOOL tt_GetServiceDisplayNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, w8(n), out, len, true); }
-static WINAPI BOOL tt_GetServiceDisplayNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, n ? n : "", out, len, true); }
+static WINAPI BOOL tt_GetServiceDisplayNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, a8(n), out, len, true); }
 static WINAPI BOOL tt_GetServiceKeyNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, w8(n), out, len, false); }
-static WINAPI BOOL tt_GetServiceKeyNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, n ? n : "", out, len, false); }
+static WINAPI BOOL tt_GetServiceKeyNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, a8(n), out, len, false); }
 /* EnumServicesStatus(Ex)(A/W): the services of a type and state (and group) in name order. Checks
  * as Windows: the handle, the two output pointers (ERROR_INVALID_ADDRESS, untouched), type and state
  * (ERROR_INVALID_PARAMETER), SC_MANAGER_ENUMERATE_SERVICE (ERROR_ACCESS_DENIED), an unknown group
@@ -671,7 +679,7 @@ static WINAPI BOOL tt_GetServiceKeyNameA(HANDLE scm, const char *n, char *out, D
 template <class C> static void put_str(C *&p, const std::string &s, C **slot)
 {
     *slot = p;
-    if (sizeof(C) == 1) { memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; return; }
+    if (sizeof(C) == 1) { std::string a = ua(s); memcpy(p, a.c_str(), a.size() + 1); p += a.size() + 1; return; }
     tt::U16 w(s.c_str()); size_t n = tt_wcslen(w.c_str()) + 1;
     memcpy(p, w.c_str(), n * sizeof(C)); p += n;
 }
@@ -705,7 +713,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     size_t entry = ((ex ? 2 * P + 36 : 2 * P + 28) + P - 1) & ~(P - 1);   /* ENUM_SERVICE_STATUS(_PROCESS) */
     size_t start = resume ? *resume : 0;
     if (start > pick.size()) start = pick.size();
-    auto clen = [](const std::string &s) { return sizeof(C) == 1 ? s.size() + 1 : wlen(s); };
+    auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
     size_t used = 0, n = 0;
     for (size_t i = start; i < pick.size(); i++) {
         size_t add = entry + (clen(pick[i].name) + clen(pick[i].display)) * sizeof(C);
@@ -734,7 +742,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     if (resume) *resume = 0;
     return TRUE;
 }
-static std::string group_a(const char *g) { return g ? g : ""; }
+static std::string group_a(const char *g) { return a8(g); }
 static WINAPI BOOL tt_EnumServicesStatusExW(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const WCHAR *group)
 { std::string g = w8(group); return enum_services<WCHAR>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr); }
 static WINAPI BOOL tt_EnumServicesStatusExA(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const char *group)
@@ -776,7 +784,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     if (me.empty() || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
     const table_entry<C> *pick = nullptr;
     for (const table_entry<C> *e = table; e->name; e++) {
-        std::string n = wide ? w8((const WCHAR *)e->name) : std::string(tt::AU((const char *)e->name).c_str());
+        std::string n = wide ? w8((const WCHAR *)e->name) : a8((const char *)e->name);
         if (!strcasecmp(n.c_str(), me.c_str()) || n.empty()) { pick = e; break; }
     }
     if (!pick && table->name) pick = table;   /* own-process services may register any name */
@@ -794,7 +802,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     }
     for (const std::string &a : args) {
         if (wide) { tt::U16 w(a.c_str()); r->argv_store.emplace_back(w.c_str(), w.c_str() + tt_wcslen(w.c_str()) + 1); }
-        else { tt::UA n(a.c_str()); size_t l = strlen(n); std::vector<WCHAR> b((l + 2) / 2 + 1, 0); memcpy(b.data(), n.c_str(), l + 1); r->argv_store.push_back(b); }
+        else { std::string n = ua(a); std::vector<WCHAR> b((n.size() + 2) / 2 + 1, 0); memcpy(b.data(), n.c_str(), n.size() + 1); r->argv_store.push_back(b); }
     }
     for (auto &v : r->argv_store) r->argv.push_back(v.data());
     r->argv.push_back(nullptr);
@@ -838,9 +846,9 @@ static void *register_handler(const std::string &name, handler_ex hex, handler_p
     return current;
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx) { return register_handler(w8(n), h, nullptr, ctx); }
-static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx) { return register_handler(n ? n : "", h, nullptr, ctx); }
+static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx) { return register_handler(a8(n), h, nullptr, ctx); }
 static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain h) { return register_handler(w8(n), nullptr, h, nullptr); }
-static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h) { return register_handler(n ? n : "", nullptr, h, nullptr); }
+static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h) { return register_handler(a8(n), nullptr, h, nullptr); }
 static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
 {
     running *r = (running *)h;

@@ -176,6 +176,25 @@ int main(int argc, char **argv)
     QUERY_SERVICE_CONFIGW *qc = (QUERY_SERVICE_CONFIGW *)cfgbuf;
     CHECK(QueryServiceConfigW(svc, qc, sizeof cfgbuf, &need) && qc->dwStartType == SERVICE_DEMAND_START && !wcscmp(qc->lpBinaryPathName, cmd) &&
           !wcscmp(qc->lpDisplayName, L"Titania Test Service"));
+    /* the A functions take and return the ANSI code page (1252 for the runner's en-US) while the SCM keeps
+     * UTF-8 (bugs: they passed their bytes on as UTF-8, so A and W disagreed for non-ASCII text, and
+     * GetServiceDisplayNameW/GetServiceKeyNameW widened the UTF-8 bytes one by one) */
+    if (GetACP() == 1252) {
+        BYTE qb[512]; SERVICE_DESCRIPTIONA *qa = (SERVICE_DESCRIPTIONA *)qb; SERVICE_DESCRIPTIONW *qw = (SERVICE_DESCRIPTIONW *)qb;
+        SERVICE_DESCRIPTIONA sa = { (char *)"Caf\xe9" };
+        CHECK(ChangeServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, &sa));
+        CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, qb, sizeof qb, &need) && !wcscmp(qw->lpDescription, L"Caf\xe9"));
+        CHECK(QueryServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, qb, sizeof qb, &need) && !strcmp(qa->lpDescription, "Caf\xe9"));
+        CHECK(ChangeServiceConfigA(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, "Dienst \xe4"));
+        WCHAR dw8[64]; char da8[64]; DWORD dl = 64;
+        CHECK(GetServiceDisplayNameW(scm, NAME, dw8, &dl) && !wcscmp(dw8, L"Dienst \xe4") && dl == 8);
+        dl = 64; CHECK(GetServiceDisplayNameA(scm, "TitaniaTestSvc", da8, &dl) && !strcmp(da8, "Dienst \xe4") && dl == 8);
+        dl = 64; CHECK(GetServiceKeyNameA(scm, "Dienst \xe4", da8, &dl) && !strcmp(da8, "TitaniaTestSvc"));
+        dl = 64; CHECK(GetServiceKeyNameW(scm, L"Dienst \xe4", dw8, &dl) && !wcscmp(dw8, NAME));
+        BYTE cb2[4096]; QUERY_SERVICE_CONFIGA *qca = (QUERY_SERVICE_CONFIGA *)cb2;
+        CHECK(QueryServiceConfigA(svc, qca, sizeof cb2, &need) && !strcmp(qca->lpDisplayName, "Dienst \xe4"));
+        CHECK(ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Titania Test Service"));
+    } else printf("note: ANSI code page %u, the 1252 service strings are not checked\n", GetACP());
     SERVICE_DESCRIPTIONW desc = { (WCHAR *)L"started by tests/services.c" };
     CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc));
     test_enum_config(svc);
