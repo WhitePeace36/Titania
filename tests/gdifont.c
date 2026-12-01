@@ -859,6 +859,10 @@ static void test_huge_sizes(void)
         CHECK(GetTextMetricsW(dc, &tm) && tm.tmHeight == one.tmHeight && tm.tmAveCharWidth == one.tmAveCharWidth);
         CHECK(TextOutW(dc, 0, 0, L"Test", 4));   /* nothing huge to render */
     }
+    /* the largest size: metrics, no gigabyte glyph bitmaps (a 32-bit process ran out of address space) */
+    DeleteObject(SelectObject(dc, font(-65000, 400, FALSE, L"Arial")));
+    SIZE big_sz;
+    CHECK(GetTextExtentPoint32W(dc, L"MW", 2, &big_sz) && big_sz.cx > 65000 && big_sz.cy > 65000 && TextOutW(dc, 0, 0, L"MW", 2));
     /* a huge lfWidth is ignored too */
     DeleteObject(SelectObject(dc, CreateFontW(-12, 2000000000, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial")));
     TEXTMETRICW n12; HGDIOBJ f12 = font(-12, 400, FALSE, L"Arial");

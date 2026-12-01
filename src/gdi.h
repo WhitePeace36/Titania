@@ -186,7 +186,9 @@ void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1);   /* surface pi
 /* ---- scanline rasteriser: polygons (device or surface coordinates, doubles) to pixel spans.
  * A pixel is inside when its centre is; spans are [x0, x1). ALTERNATE (winding = false) or WINDING. */
 typedef void (*gdi_span_fn)(void *ctx, int y, int x0, int x1);
-void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx);
+/* rows outside [clip_y0, clip_y1) are skipped (a huge polygon only costs its visible rows) */
+void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx,
+                   double clip_y0 = -(double)(1 << 27), double clip_y1 = (double)(1 << 27));
 /* the spans of an ellipse inscribed in [x0,x1) x [y0,y1) */
 void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn fn, void *ctx);
 void gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans);

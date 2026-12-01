@@ -11,6 +11,7 @@
  * and bottom, which the outline then covers.
  */
 #include "gdi.h"
+#include <limits.h>
 #include <math.h>
 #include <algorithm>
 
@@ -77,27 +78,57 @@ pen_info pen_of(gdi_dc *dc)
 
 /* ---- cosmetic lines */
 struct dash_state { size_t i = 0; int left = 0; bool on = true; };
-void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, const pen_info &pi, dash_state &ds, int x0, int y0, int x1, int y1)
+void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, const pen_info &pi, dash_state &ds, long long x0, long long y0, long long x1, long long y1)
 {
     int ox = pt.dc->origin.x, oy = pt.dc->origin.y;
-    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
-    int x = x0, y = y0;
-    while (x != x1 || y != y1) {   /* the end point is not drawn */
+    long long adx = x1 > x0 ? x1 - x0 : x0 - x1, ady = y1 > y0 ? y1 - y0 : y0 - y1;
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    auto plot = [&](long long x, long long y) {
         bool draw = true;
         if (!pi.dashes.empty()) {
             if (ds.left <= 0) { ds.left = pi.dashes[ds.i]; ds.on = (ds.i % 2) == 0; ds.i = (ds.i + 1) % pi.dashes.size(); }
             draw = ds.on;
             ds.left--;
         }
-        if (draw) gdi_paint_pixel(&pt.v, &pt.clip, &pen, x + ox, y + oy);
-        else if (gap) gdi_paint_pixel(&pt.v, &pt.clip, gap, x + ox, y + oy);
-        int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x += sx; }
-        if (e2 <= dx) { err += dx; y += sy; }
+        long long px = x + ox, py = y + oy;
+        if (px < INT_MIN / 2 || px > INT_MAX / 2 || py < INT_MIN / 2 || py > INT_MAX / 2) return;
+        if (draw) gdi_paint_pixel(&pt.v, &pt.clip, &pen, (int)px, (int)py);
+        else if (gap) gdi_paint_pixel(&pt.v, &pt.clip, gap, (int)px, (int)py);
+    };
+    long long major = std::max(adx, ady);
+    if (major > 65536) {
+        /* a line far longer than any surface: only the steps near the clip region, the minor
+         * coordinate rounded on the line (it walked billions of steps) */
+        pixman_box32_t *e = pixman_region32_extents(&pt.clip);
+        bool xm = adx >= ady;
+        long long lo = xm ? e->x1 - ox - 1 : e->y1 - oy - 1, hi = xm ? e->x2 - ox + 1 : e->y2 - oy + 1;   /* major coordinates to visit */
+        long long a0 = xm ? x0 : y0, s = xm ? sx : sy;
+        long long t0 = s > 0 ? lo - a0 : a0 - hi, t1 = s > 0 ? hi - a0 : a0 - lo;   /* step range */
+        t0 = std::max(t0, 0LL); t1 = std::min(t1, major - 1);
+        if (!pi.dashes.empty() && t0 > 0) {   /* the dash pattern where the visible part starts */
+            long long cycle = 0; for (int d : pi.dashes) cycle += d;
+            for (long long k = 0; cycle > 0 && k < t0 % cycle; k++) { if (ds.left <= 0) { ds.left = pi.dashes[ds.i]; ds.on = (ds.i % 2) == 0; ds.i = (ds.i + 1) % pi.dashes.size(); } ds.left--; }
+        }
+        long long minor_len = xm ? ady : adx;
+        for (long long t = t0; t <= t1; t++) {
+            long long m = (long long)floor((long double)t * minor_len / major + 0.5L);
+            if (xm) plot(x0 + sx * t, y0 + sy * m); else plot(x0 + sx * m, y0 + sy * t);
+        }
+    } else {
+        long long dx = adx, dy = -ady, err = dx + dy, x = x0, y = y0;
+        while (x != x1 || y != y1) {   /* the end point is not drawn */
+            plot(x, y);
+            long long e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x += sx; }
+            if (e2 <= dx) { err += dx; y += sy; }
+        }
     }
-    pt.touch(std::min(x0, x1) + ox, std::min(y0, y1) + oy, std::max(x0, x1) + ox + 1, std::max(y0, y1) + oy + 1);
+    auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
+    pt.touch(clampi(std::min(x0, x1) + ox), clampi(std::min(y0, y1) + oy), clampi(std::max(x0, x1) + ox + 1), clampi(std::max(y0, y1) + oy + 1));
 }
 long rnd(double v) { return (long)floor(v + 0.5); }
+/* a coordinate for the line walker: rounded, within 2^40 (doubles from extreme transforms stay finite) */
+long long llrnd(double v) { if (!(v == v)) return 0; return (long long)floor(std::max(-1099511627776.0, std::min(1099511627776.0, v)) + 0.5); }
 
 /* ---- wide lines: polygons, all counter-clockwise so WINDING unites them */
 void add_poly(std::vector<double> &X, std::vector<double> &Y, std::vector<int> &counts, const double *x, const double *y, int n)
@@ -144,7 +175,8 @@ void wide_stroke(painter &pt, const gdi_paint &pen, const pen_info &pi, const fi
     for (double &v : X) v += 0.5;
     for (double &v : Y) v += 0.5;
     span_ctx c = { &pt, &pen };
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, paint_span_cb, &c);
+    pixman_box32_t *e = pixman_region32_extents(&pt.clip);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y);
 }
 void stroke(gdi_dc *dc, painter &pt, const figures &figs)
 {
@@ -162,7 +194,7 @@ void stroke(gdi_dc *dc, painter &pt, const figures &figs)
         size_t segs = f.closed ? n : n - 1;
         for (size_t i = 0; i < segs; i++) {
             size_t j = (i + 1) % n;
-            cosmetic_segment(pt, pen, gp, pi, ds, (int)rnd(f.x[i]), (int)rnd(f.y[i]), (int)rnd(f.x[j]), (int)rnd(f.y[j]));
+            cosmetic_segment(pt, pen, gp, pi, ds, llrnd(f.x[i]), llrnd(f.y[i]), llrnd(f.x[j]), llrnd(f.y[j]));
         }
     }
 }
@@ -177,7 +209,8 @@ void fill(gdi_dc *dc, painter &pt, const figures &figs, bool winding)
         counts.push_back((int)f.x.size());
     }
     span_ctx c = { &pt, &br };
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c);
+    pixman_box32_t *e = pixman_region32_extents(&pt.clip);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y);
 }
 
 /* ---- geometry */

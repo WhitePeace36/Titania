@@ -1619,7 +1619,7 @@ static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
 
 /* ------------------------------------------------------------------ the scanline rasteriser */
 
-void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx)
+void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx, double clip_y0, double clip_y1)
 {
     struct edge { double x0, y0, x1, y1; int dir; };
     std::vector<edge> edges;
@@ -1639,6 +1639,7 @@ void gdi_rasterize(const double *x, const double *y, const int *counts, int npol
     }
     if (edges.empty()) return;
     std::vector<std::pair<double, int>> xs;
+    ymin = std::max(ymin, std::max(clip_y0, -(double)(1 << 27))); ymax = std::min(ymax, std::min(clip_y1, (double)(1 << 27)));
     for (int py = (int)ceil(ymin - 0.5); py + 0.5 < ymax; py++) {
         double cy = py + 0.5;
         xs.clear();
@@ -1650,7 +1651,8 @@ void gdi_rasterize(const double *x, const double *y, const int *counts, int npol
             wind += xs[i].second;
             bool in = winding ? wind != 0 : (i % 2) == 0;
             if (!in) continue;
-            int x0 = (int)ceil(xs[i].first - 0.5), x1 = (int)ceil(xs[i + 1].first - 0.5);
+            double fx0 = std::max(-(double)(1 << 27), std::min((double)(1 << 27), xs[i].first)), fx1 = std::max(-(double)(1 << 27), std::min((double)(1 << 27), xs[i + 1].first));
+            int x0 = (int)ceil(fx0 - 0.5), x1 = (int)ceil(fx1 - 0.5);
             if (x1 > x0) fn(ctx, py, x0, x1);
         }
     }
@@ -1659,11 +1661,12 @@ void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn f
 {
     double cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
     if (rx <= 0 || ry <= 0) return;
-    for (int py = (int)ceil(y0 - 0.5); py + 0.5 < y1; py++) {
+    double lim = (double)(1 << 27);   /* Windows' coordinate space */
+    for (int py = (int)ceil(std::max(y0, -lim) - 0.5); py + 0.5 < std::min(y1, lim); py++) {
         double t = (py + 0.5 - cy) / ry;
         if (t <= -1 || t >= 1) continue;
         double hw = rx * sqrt(1 - t * t);
-        int a = (int)ceil(cx - hw - 0.5), b = (int)ceil(cx + hw - 0.5);
+        int a = (int)ceil(std::max(cx - hw, -lim) - 0.5), b = (int)ceil(std::min(cx + hw, lim) - 0.5);
         if (b > a) fn(ctx, py, a, b);
     }
 }
@@ -1693,8 +1696,16 @@ static WINAPI HGDIOBJ tt_CreateRectRgn(int l, int t, int r, int b)
     return gdi_add(g);
 }
 static WINAPI HGDIOBJ tt_CreateRectRgnIndirect(const RECT *r) { return r ? tt_CreateRectRgn(r->left, r->top, r->right, r->bottom) : nullptr; }
+/* a region of one rectangle per row: more rows than this fail instead of exhausting memory */
+static bool region_rows_ok(long long t, long long b)
+{
+    if ((b > t ? b - t : t - b) <= (1 << 22)) return true;
+    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return false;
+}
 static WINAPI HGDIOBJ tt_CreateEllipticRgn(int l, int t, int r, int b)
 {
+    if (!region_rows_ok(t, b)) return nullptr;
     gdi_region *g = new_region();
     std::vector<pixman_box32_t> spans;
     gdi_ellipse_spans(std::min(l, r), std::min(t, b), std::max(l, r), std::max(t, b), push_span, &spans);
@@ -1706,7 +1717,11 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
 {
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
+    if ((long long)r - l > INT_MAX || (long long)b - t > INT_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (ew == INT_MIN) ew = INT_MAX;
+    if (eh == INT_MIN) eh = INT_MAX;
     ew = std::min(abs(ew), r - l); eh = std::min(abs(eh), b - t);
+    if (ew >= 2 && eh >= 2 && !region_rows_ok(0, eh)) return nullptr;
     gdi_region *g = new_region();
     std::vector<pixman_box32_t> spans;
     if (ew < 2 || eh < 2) { if (r > l && b > t) spans.push_back({ l, t, r, b }); }
@@ -1730,11 +1745,17 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
 static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *counts, int n, int mode)
 {
     if (!pts || !counts || n <= 0) return nullptr;
-    int total = 0;
-    for (int i = 0; i < n; i++) total += counts[i];
-    std::vector<double> x(total), y(total);
-    for (int i = 0; i < total; i++) { x[i] = pts[i].x; y[i] = pts[i].y; }
+    long long total = 0;
+    for (int i = 0; i < n; i++) { if (counts[i] < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } total += counts[i]; }
+    if (total > (1 << 26)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    std::vector<double> x((size_t)total), y((size_t)total);
+    bool outside = false;   /* points beyond Windows' 27-bit coordinate space give an empty region */
+    for (long long i = 0; i < total; i++) {
+        x[i] = pts[i].x; y[i] = pts[i].y;
+        if (pts[i].x < -(1 << 27) || pts[i].x > (1 << 27) || pts[i].y < -(1 << 27) || pts[i].y > (1 << 27)) outside = true;
+    }
     gdi_region *g = new_region();
+    if (outside) return gdi_add(g);
     std::vector<pixman_box32_t> spans;
     gdi_rasterize(x.data(), y.data(), counts, n, mode == 2, push_span, &spans);
     gdi_region_from_spans(&g->r, spans);

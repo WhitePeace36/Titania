@@ -676,6 +676,46 @@ static void test_gdi_odds(void)
     CHECK(!CreateDIBPatternBrush(NULL, DIB_RGB_COLORS));
     DeleteDC(t); DeleteObject(tb); DeleteObject(br); GlobalFree(g); DeleteDC(mem);
 }
+
+/* ---- shapes and regions with extreme coordinates: only the visible part costs anything (a line
+ * to x = 2^30 walked a billion steps, a polygon 2^31 rows tall hung, region sizes overflowed) ---- */
+static void test_huge_shapes(void)
+{
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 32, 32, TRUE);
+    DWORD t0 = GetTickCount();
+    clear(p, 1024, 0xFFFFFF);
+    SelectObject(dc, GetStockObject(BLACK_PEN));
+    MoveToEx(dc, 0, 5, NULL); CHECK(LineTo(dc, 0x3FFFFFFF, 5));
+    CHECK(PX(p, 32, 0, 5) == 0 && PX(p, 32, 31, 5) == 0 && PX(p, 32, 31, 4) == 0xFFFFFF);
+    MoveToEx(dc, -0x3FFFFFFF, -0x3FFFFFFF, NULL); CHECK(LineTo(dc, 0x3FFFFFFF, 0x3FFFFFFF));   /* the diagonal through the bitmap */
+    CHECK(PX(p, 32, 10, 10) == 0 && PX(p, 32, 20, 20) == 0 && PX(p, 32, 10, 11) == 0xFFFFFF);
+    HPEN dash = CreatePen(PS_DOT, 1, RGB(255, 0, 0)), old = SelectObject(dc, dash);
+    MoveToEx(dc, 0x3FFFFFF0, 20, NULL); CHECK(LineTo(dc, -0x3FFFFFF0, 20));
+    DeleteObject(SelectObject(dc, old));
+    SelectObject(dc, GetStockObject(GRAY_BRUSH));
+    POINT tall[3] = { { 0, -0x7FFFFFF }, { 31, 0x7FFFFFF }, { 0, 0x7FFFFFF } };
+    CHECK(Polygon(dc, tall, 3) && PX(p, 32, 5, 30) == 0x808080 && PX(p, 32, 0, 30) == 0);
+    CHECK(Ellipse(dc, -0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF) && PX(p, 32, 16, 16) == 0x808080);
+    CHECK(GetTickCount() - t0 < 3000);
+    /* regions */
+    POINT over[3] = { { 0, 0 }, { 1, 0 }, { 0, (LONG)0x80000000 } };
+    INT cnt = 3, neg[2] = { 3, -1 };
+    HRGN r = CreatePolyPolygonRgn(over, &cnt, 1, ALTERNATE);
+    RECT box;
+    CHECK(r && GetRgnBox(r, &box) == NULLREGION);
+    DeleteObject(r);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreatePolyPolygonRgn(over, neg, 2, ALTERNATE));   /* a negative count (summed into a huge allocation) */
+    r = CreateEllipticRgn(-0x7FFFF, -0x7FFFF, 0x7FFFF, 0x7FFFF);
+    CHECK(r && GetRgnBox(r, &box) == COMPLEXREGION && box.top == -0x7FFFF && PtInRegion(r, 0, 0));
+    DeleteObject(r);
+    SetLastError(0xdeadbeef);   /* a region of more rows than memory allows fails instead of aborting */
+    CHECK(!CreateEllipticRgn(-0x7FFFFFF, -0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(!CreateRoundRectRgn(0, -0x7FFFFFF, 10, 0x7FFFFFF, 0x7FFFFFF, 0x7FFFFFF));
+    CHECK(GetTickCount() - t0 < 6000);
+    DeleteDC(dc); DeleteObject(bm);
+}
 int main(void)
 {
     /* stock objects */
@@ -1028,6 +1068,7 @@ int main(void)
     test_palette_objects();
     test_gradient();
     test_gdi_odds();
+    test_huge_shapes();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

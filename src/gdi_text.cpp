@@ -608,6 +608,9 @@ const glyph &render(gdi_face_impl &f, FT_UInt gi)
     if (FT_Load_Glyph(face, gi, flags)) return g;
     FT_GlyphSlot s = face->glyph;
     g.adv = (int)((s->advance.x + 32) >> 6);
+    /* glyph bitmaps beyond 4096 x 4096 pixels (a 65535 ppem font, or one scaled up by a world
+     * transform) are not rendered: the metrics stay, the memory does not run out (it aborted) */
+    if ((double)((s->metrics.width >> 6) + 2) * (double)((s->metrics.height >> 6) + 2) > 4096.0 * 4096.0) return g;
     if (FT_Render_Glyph(s, f.mono_render ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return g;
     FT_Bitmap &b = s->bitmap;
     g.left = s->bitmap_left; g.top = s->bitmap_top; g.w = (int)b.width; g.h = (int)b.rows;
