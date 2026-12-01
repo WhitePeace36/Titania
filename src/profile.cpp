@@ -31,7 +31,13 @@ namespace {
 enum enc { ENC_ANSI, ENC_UTF8_BOM, ENC_UTF16, ENC_UTF16BE };
 /* kind: 0 other, 1 [section], 2 key=value; eol: the line's own end ("\r\n", "\n", or none on a last line
  * without one), kept so that a write changes nothing but the lines it is about */
-struct ini_line { ws raw; int kind; ws name, value; ws eol = u"\r\n"; bool has_eq = true; };
+struct ini_line {
+    ws raw; int kind; ws name, value; ws eol = u"\r\n"; bool has_eq = true;
+    /* an 8-bit file: the line's bytes as read and what they decoded to; written back byte for byte
+     * while the line is unchanged (review F6: bytes that are no valid UTF-8 were replaced on the first
+     * write of an unrelated key) */
+    bool keep = false; std::string bytes; ws orig;
+};
 struct ini_file { std::vector<ini_line> lines; enc encoding = ENC_ANSI; off_t size = -1; time_t mtime = 0; long mtime_ns = 0; ino_t ino = 0; bool exists = false; };
 }
 static std::mutex ini_lock;
@@ -92,6 +98,22 @@ static std::string cache_key(const ws &full)
     return r;
 }
 
+static ini_line make_line(const ws &raw, const ws &eol)
+{
+    ini_line l{ raw, 0, {}, {}, eol };
+    ws t = trim(l.raw);
+    if (!t.empty() && t[0] == u'[') {
+        size_t close = t.find(u']');
+        l.kind = 1; l.name = trim(t.substr(1, close == ws::npos ? ws::npos : close - 1));
+    } else if (!t.empty() && t[0] != u';') {
+        size_t eq = t.find(u'=');
+        l.kind = 2;
+        l.name = trim(eq == ws::npos ? t : t.substr(0, eq));
+        l.value = eq == ws::npos ? ws() : trim(t.substr(eq + 1));
+        l.has_eq = eq != ws::npos;
+    }
+    return l;
+}
 static void parse(ini_file &f, const ws &text)
 {
     f.lines.clear();
@@ -103,19 +125,27 @@ static void parse(ini_file &f, const ws &text)
         if (e == ws::npos) e = text.size();
         else if (text[e] == u'\r' && e + 1 < text.size() && text[e + 1] == u'\n') eol = u"\r\n";
         else eol = ws(1, text[e]);
-        ini_line l{ text.substr(i, e - i), 0, {}, {}, eol };
-        ws t = trim(l.raw);
-        if (!t.empty() && t[0] == u'[') {
-            size_t close = t.find(u']');
-            l.kind = 1; l.name = trim(t.substr(1, close == ws::npos ? ws::npos : close - 1));
-        } else if (!t.empty() && t[0] != u';') {
-            size_t eq = t.find(u'=');
-            l.kind = 2;
-            l.name = trim(eq == ws::npos ? t : t.substr(0, eq));
-            l.value = eq == ws::npos ? ws() : trim(t.substr(eq + 1));
-            l.has_eq = eq != ws::npos;
-        }
-        f.lines.push_back(l);
+        f.lines.push_back(make_line(text.substr(i, e - i), eol));
+        i = e + eol.size();
+    }
+}
+/* an 8-bit file (the ANSI code page, UTF-8 for Titania, or UTF-8 with a BOM): line by line on the
+ * bytes, each line decoded on its own and its bytes kept */
+static void parse_bytes(ini_file &f, const char *d, size_t n)
+{
+    f.lines.clear();
+    size_t i = 0;
+    while (i < n) {
+        size_t e = i;
+        while (e < n && d[e] != '\r' && d[e] != '\n') e++;
+        ws eol;
+        if (e < n) eol = d[e] == '\r' && e + 1 < n && d[e + 1] == '\n' ? ws(u"\r\n") : ws(1, (char16_t)d[e]);
+        int m = tt_utf8_to_utf16(d + i, (int)(e - i), nullptr, 0);
+        ws raw(m > 0 ? m : 0, u'\0');
+        if (m > 0) tt_utf8_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m);
+        ini_line l = make_line(raw, eol);
+        l.keep = true; l.bytes.assign(d + i, e - i); l.orig = raw;
+        f.lines.push_back(std::move(l));
         i = e + eol.size();
     }
 }
@@ -160,11 +190,9 @@ static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
         size_t off = 0;
         if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) { f.encoding = ENC_UTF8_BOM; off = 3; }
         /* by length: NUL bytes in the file are kept (written back as they were) */
-        int n = tt_utf8_to_utf16(data.data() + off, (int)(data.size() - off), nullptr, 0);
-        text.assign(n > 0 ? n : 0, u'\0');
-        if (n > 0) tt_utf8_to_utf16(data.data() + off, (int)(data.size() - off), (WCHAR *)&text[0], n);
+        parse_bytes(f, data.data() + off, data.size() - off);
     }
-    parse(f, text);
+    if (f.encoding == ENC_UTF16 || f.encoding == ENC_UTF16BE) parse(f, text);
     f.exists = true; f.size = st.st_size; f.mtime = st.st_mtim.tv_sec; f.mtime_ns = st.st_mtim.tv_nsec; f.ino = st.st_ino;
     return f;
 }
@@ -179,10 +207,16 @@ static bool save(HANDLE h, ini_file &f)
         for (char16_t c : text) { out += (char)(c >> 8); out += (char)(c & 0xFF); }
     } else {
         if (f.encoding == ENC_UTF8_BOM) out = "\xEF\xBB\xBF";
-        int n = tt_utf16_to_utf8((const WCHAR *)text.data(), (int)text.size(), nullptr, 0);
-        size_t at = out.size();
-        out.resize(at + (n > 0 ? n : 0));
-        if (n > 0) tt_utf16_to_utf8((const WCHAR *)text.data(), (int)text.size(), &out[at], n);
+        auto put = [&out](const ws &w) {
+            int n = tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
+            size_t at = out.size();
+            out.resize(at + (n > 0 ? n : 0));
+            if (n > 0) tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), &out[at], n);
+        };
+        for (auto &l : f.lines) {
+            if (l.keep && l.raw == l.orig) out += l.bytes; else put(l.raw);
+            put(l.eol);
+        }
     }
     f.exists = false;   /* re-read on next access */
     DWORD put = 0;
@@ -265,6 +299,7 @@ static DWORD copy_keys(const std::vector<ws> &items, ws *out, DWORD size)
 {
     out->clear();
     if (!size) return 0;
+    if (size == 1) { *out = ws(1, u'\0'); return 0; }   /* review F10: size - 2 wrapped to 0xFFFFFFFF */
     DWORD len = size;
     for (auto &s : items) {
         if (len <= 2) break;
@@ -304,7 +339,7 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
         return copy_keys(keys, out, size);
     }
     if (b >= 0) for (int i = b; i < e; i++)
-        if (f.lines[i].kind == 2 && ieq(f.lines[i].name, *key)) return copy_value(unquote(f.lines[i].value), out, size);
+        if (f.lines[i].kind == 2 && f.lines[i].has_eq && ieq(f.lines[i].name, *key)) return copy_value(unquote(f.lines[i].value), out, size);   /* a line without '=' is no key: the default (review F10) */
     ws d = def ? *def : ws();
     while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -488,6 +523,8 @@ static WINAPI BOOL tt_WriteProfileSectionW(LPCWSTR sec, LPCWSTR list) { return t
 /* ------------------------------------------------------------------ exports: ANSI (UTF-8 here, like the other A functions) */
 
 /* convert a UTF-16 result (possibly a double-NUL list) into the caller's char buffer; same return rules */
+/* the UTF-16 buffer an A call works in: up to 4 UTF-8 bytes per character, without wrapping (review F10) */
+static DWORD a_size(DWORD size) { return size >= 0x3FFFFFFF ? 0xFFFFFFFF : size * 4 + 2; }
 static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list)
 {
     if (!buf || !size) return 0;
@@ -511,7 +548,7 @@ static WINAPI DWORD tt_GetPrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR d
 {
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     ws s = from_a(sec), k = from_a(key), d = from_a(def), out;
-    DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, size * 4 + 2, file ? from_a(file) : u"win.ini");
+    DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, a_size(size), file ? from_a(file) : u"win.ini");
     return put_a(out, r, buf, size, !sec || !key);
 }
 static WINAPI UINT tt_GetPrivateProfileIntA(LPCSTR sec, LPCSTR key, INT def, LPCSTR file)
@@ -527,7 +564,7 @@ static WINAPI BOOL tt_WritePrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR 
 static WINAPI DWORD tt_GetPrivateProfileSectionA(LPCSTR sec, LPSTR buf, DWORD size, LPCSTR file)
 {
     if (!sec || !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    ws out; DWORD r = get_section(from_a(sec), &out, size * 4 + 2, file ? from_a(file) : u"win.ini");
+    ws out; DWORD r = get_section(from_a(sec), &out, a_size(size), file ? from_a(file) : u"win.ini");
     return put_a(out, r, buf, size, true);
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCSTR file)
@@ -542,7 +579,7 @@ static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCST
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesA(LPSTR buf, DWORD size, LPCSTR file)
 {
     if (!buf) return 0;
-    ws out; DWORD r = get_string(nullptr, nullptr, nullptr, &out, size * 4 + 2, file ? from_a(file) : u"win.ini");
+    ws out; DWORD r = get_string(nullptr, nullptr, nullptr, &out, a_size(size), file ? from_a(file) : u"win.ini");
     return put_a(out, r, buf, size, true);
 }
 static WINAPI BOOL tt_GetPrivateProfileStructA(LPCSTR sec, LPCSTR key, void *data, UINT size, LPCSTR file)

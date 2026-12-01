@@ -261,6 +261,26 @@ static void test_ini_write(void)
     /* NUL bytes before the first section stay */
     PUT_FILE(path, "a\0b\r\n[s]\r\n");
     CHECK(WritePrivateProfileStringA("s", "k", "v", path) && file_is(path, "a\0b\r\n[s]\r\nk=v\r\n", 15));
+    /* review F6: bytes that are no UTF-8 (a CP1252/CP932 file) stay byte for byte when another key is
+     * written (bug: the blank was eaten and U+FFFD written) */
+    PUT_FILE(path, "[s]\r\nname=caf\xe9 \x82\xa0\r\nbare\r\nk=1\r\n[e]\r\n");
+    CHECK(WritePrivateProfileStringA("s", "k", "2", path) && FILE_IS(path, "[s]\r\nname=caf\xe9 \x82\xa0\r\nbare\r\nk=2\r\n[e]\r\n"));
+    PUT_FILE(path, "[s]\nx=\xff\xfe\x80\n[t]\ny=1\n");
+    CHECK(WritePrivateProfileStringA("t", "z", "3", path) && FILE_IS(path, "[s]\nx=\xff\xfe\x80\n[t]\ny=1\nz=3\r\n"));
+    /* review F10: a line without '=' is no key (the default), lists and sections with size 1 return 0 */
+    {
+        WCHAR wpath[MAX_PATH], wbuf[16];
+        char abuf[16];
+        MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH);
+        PUT_FILE(path, "[s]\r\nbare\r\nk=1\r\n");
+        CHECK(GetPrivateProfileStringA("s", "bare", "DEF", abuf, sizeof abuf, path) == 3 && !strcmp(abuf, "DEF"));
+        wbuf[0] = 'x'; CHECK(GetPrivateProfileSectionW(L"s", wbuf, 1, wpath) == 0 && !wbuf[0]);
+        wbuf[0] = 'x'; CHECK(GetPrivateProfileStringW(L"s", NULL, L"", wbuf, 1, wpath) == 0 && !wbuf[0]);
+        abuf[0] = 'x'; CHECK(GetPrivateProfileStringA("s", NULL, "", abuf, 1, path) == 0 && !abuf[0]);
+        /* a size of 2^30 (more than the buffer, but the value fits) does not wrap the internal size */
+        PUT_FILE(path, "[s]\r\nk=abcdefgh\r\n");
+        CHECK(GetPrivateProfileStringA("s", "k", "", abuf, 0x40000000, path) == 8 && !strcmp(abuf, "abcdefgh"));
+    }
     DeleteFileA(path);
 }
 
