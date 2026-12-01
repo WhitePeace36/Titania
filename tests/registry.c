@@ -99,6 +99,7 @@ static int child_mode(int argc, char **argv)
         if (r || type != REG_SZ || len != sizeof zeroed_str || memcmp(buf, zeroed_str, len)) { printf("child-nul: r=%ld len=%lu\n", r, len); return 1; }
         return 0;
     }
+    if (!strcmp(argv[1], "child-nop")) { HKEY k; RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ, &k); RegCloseKey(k); return 0; }   /* loads (and seeds) the registry */
     if (!strcmp(argv[1], "child-write")) { swprintf(name, 64, L"%hs", argv[2]); set_shared(name, 1); return 0; }   /* saved at exit */
     if (!strcmp(argv[1], "child-hold")) {   /* loads the registry, waits for the go file, then changes something else */
         swprintf(name, 64, L"%hs", argv[2]);
@@ -467,8 +468,11 @@ static void test_crashed_writer(void)
     if (!prefix_file("system.reg.log", log, sizeof log)) { CHECK(0, "TITANIA_PREFIX not set"); return; }
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
     set_shared(L"Before", 1);
-    append_log(log, "S 1 \"Software\\\\TitaniaShared\" \"Ghost\"=dword:00000007\n");   /* complete, no counter bump */
-    append_log(log, "S 1 \"Software\\\\TitaniaShared\" \"Cut\"=dwo");              /* cut short */
+    /* the stored path: a 32-bit process's HKLM\Software\TitaniaShared is Software\Wow6432Node\TitaniaShared */
+    const char *phys = sizeof(void *) == 4 ? "Software\\\\Wow6432Node\\\\TitaniaShared" : "Software\\\\TitaniaShared";
+    char rec[160];
+    snprintf(rec, sizeof rec, "S 1 \"%s\" \"Ghost\"=dword:00000007\n", phys); append_log(log, rec);   /* complete, no counter bump */
+    snprintf(rec, sizeof rec, "S 1 \"%s\" \"Cut\"=dwo", phys); append_log(log, rec);                  /* cut short */
     set_shared(L"After", 1);
     CHECK(run_self("child-check Before After Ghost") == 0, "records around a dead writer's are kept");
     CHECK(has_shared(L"Ghost"), "this process took the dead writer's complete record");
@@ -695,9 +699,290 @@ static void test_override(void)
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaOverride"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaOverride");
 }
 
+/* ---- WOW64 registry views (Windows 7+): HKLM\Software is Software\Wow6432Node for 32-bit programs,
+ * apart from the shared keys; Classes is shared apart from CLSID, Interface, DirectShow, Media Type and
+ * MediaFoundation. Before, both architectures shared one view: a 32-bit program read the 64-bit
+ * keys (and .NET's 64-bit InstallRoot), and installers registered in the wrong place. ---- */
+#define PTR (int)(sizeof(void *) * 8)
+static DWORD view_value(HKEY root, const char *name, DWORD flags)
+{
+    HKEY k; DWORD v = 0, l = 4;
+    if (RegOpenKeyExA(root, name, 0, flags | KEY_READ, &k)) return 0;
+    if (RegQueryValueExA(k, "value", NULL, NULL, (BYTE *)&v, &l)) v = 0;
+    RegCloseKey(k);
+    return v;
+}
+#define CHECK_VIEW(root, name, flags, want) do { DWORD got_ = view_value(root, name, flags); \
+    CHECK(got_ == (DWORD)(want), "view %s flags %#lx: %lu, want %lu", name, (unsigned long)(flags), got_, (unsigned long)(want)); } while (0)
+static BOOL enum_has(HKEY root, const char *sub, DWORD flags, const char *want)
+{
+    HKEY k; char n[256]; BOOL found = FALSE;
+    if (RegOpenKeyExA(root, sub, 0, flags | KEY_READ, &k)) return FALSE;
+    for (DWORD i = 0; !RegEnumKeyA(k, i, n, sizeof n); i++) if (!lstrcmpiA(n, want)) found = TRUE;
+    RegCloseKey(k);
+    return found;
+}
+static void put_view(HKEY root, const char *sub, DWORD flags, DWORD v)
+{
+    HKEY k;
+    CHECK(!RegCreateKeyExA(root, sub, 0, NULL, 0, KEY_ALL_ACCESS | flags, NULL, &k, NULL), "create %s flags %#lx", sub, (unsigned long)flags);
+    RegSetValueExA(k, "value", 0, REG_DWORD, (BYTE *)&v, 4);
+    RegCloseKey(k);
+}
+static void test_wow64(void)
+{
+    HKEY k, k32, k64; LONG r; DWORD n;
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow"); RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWow"); RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    /* the two views of one path are two keys (Wine's test_redirection) */
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_64KEY, 64);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_32KEY, 32);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", 0, PTR);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_64KEY, 64);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_32KEY, 32);
+    /* an explicit Wow6432Node is the 32-bit key in every view, never redirected twice */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWow\\Test", 0, 32);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWow\\Test", KEY_WOW64_64KEY, 32);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432NODE\\TitaniaWow\\Test", KEY_WOW64_32KEY, 32);
+    /* relative opens: the full path is redirected, also below a 64-bit handle */
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software", 0, KEY_READ, &k), "open Software");
+    CHECK_VIEW(k, "TitaniaWow\\Test", 0, PTR);
+    CHECK_VIEW(k, "TitaniaWow\\Test", KEY_WOW64_32KEY, 32);
+    CHECK_VIEW(k, "Wow6432Node\\TitaniaWow\\Test", 0, PTR == 32 ? 0 : 32);   /* 32-bit: k is Wow6432Node already */
+    RegCloseKey(k);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software", 0, KEY_READ | KEY_WOW64_64KEY, &k64), "open Software 64");
+    CHECK_VIEW(k64, "TitaniaWow\\Test", 0, 64);   /* a handle's view is inherited (Windows 8+) */
+    CHECK_VIEW(k64, "TitaniaWow\\Test", KEY_WOW64_32KEY, 32);
+    CHECK_VIEW(k64, "Wow6432Node\\TitaniaWow\\Test", 0, 32);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow", 0, KEY_READ | KEY_WOW64_64KEY, &k), "open 64 subkey");
+    CHECK_VIEW(k, "Test", KEY_WOW64_32KEY, 32);   /* below a 64-bit key that is not Software itself */
+    CHECK_VIEW(k, "Test", 0, 64);
+    RegCloseKey(k);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software", 0, KEY_READ | KEY_WOW64_32KEY, &k32), "open Software 32");
+    CHECK_VIEW(k32, "TitaniaWow\\Test", 0, 32);
+    CHECK_VIEW(k32, "TitaniaWow\\Test", KEY_WOW64_64KEY, 32);   /* k32 is Wow6432Node: nothing to undo */
+    CHECK_VIEW(k32, "Wow6432Node\\TitaniaWow\\Test", 0, 0);
+    /* RegEnumKey of HKLM\Software: Wow6432Node in the 64-bit view only */
+    CHECK(enum_has(HKEY_LOCAL_MACHINE, "Software", KEY_WOW64_64KEY, "Wow6432Node"), "64-bit view lists Wow6432Node");
+    CHECK(!enum_has(HKEY_LOCAL_MACHINE, "Software", KEY_WOW64_32KEY, "Wow6432Node"), "32-bit view does not list Wow6432Node");
+    CHECK(enum_has(HKEY_LOCAL_MACHINE, "Software", 0, "Wow6432Node") == (PTR == 64), "native view of Software");
+    CHECK(enum_has(k32, NULL, 0, "TitaniaWow") && enum_has(k64, NULL, 0, "TitaniaWow"), "both views list their own key");
+    n = 0; CHECK(!RegQueryInfoKeyA(k32, NULL, NULL, NULL, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL) && n >= 1, "32-bit Software subkeys %lu", n);
+    RegCloseKey(k32); RegCloseKey(k64);
+    /* RegGetValue: RRF_SUBKEY_WOW6432KEY / WOW6464KEY pick the view; both are invalid (Windows 10) */
+    n = 4; DWORD v = 0;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", "value", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY, NULL, &v, &n) && v == 32, "RegGetValue 32: %lu", v);
+    n = 4; v = 0;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", "value", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &v, &n) && v == 64, "RegGetValue 64: %lu", v);
+    n = 4; v = 7;
+    CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", "value", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY | RRF_SUBKEY_WOW6464KEY, NULL, &v, &n) == ERROR_INVALID_PARAMETER && v == 7, "RegGetValue both views");
+    CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, NULL, "value", RRF_RT_ANY | RRF_SUBKEY_WOW6432KEY | RRF_SUBKEY_WOW6464KEY, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER, "RegGetValue both views, no subkey");
+    /* failures stay failures in either view */
+    k = (HKEY)0x1234;
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Missing", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_FILE_NOT_FOUND && !k, "missing 32-bit key");
+    CHECK(RegOpenKeyExA((HKEY)(ULONG_PTR)0xDEAD0, "Software", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_INVALID_HANDLE, "bad handle, 32-bit view");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software", 0, KEY_READ | KEY_WOW64_64KEY, NULL) == ERROR_INVALID_PARAMETER, "no result pointer, 64-bit view");
+    /* RegDeleteKeyEx deletes the key of its view only */
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_32KEY, 0) == 0, "delete 32-bit key");
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_32KEY, 0);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_64KEY, 64);
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_32KEY, 0) == ERROR_FILE_NOT_FOUND, "delete 32-bit key again");
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow", KEY_WOW64_64KEY, 0) == ERROR_ACCESS_DENIED, "delete 64-bit key with a subkey");
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow\\Test", KEY_WOW64_64KEY, 0) == 0, "delete 64-bit key");
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow", KEY_WOW64_64KEY, 0) == 0 &&
+          RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow", KEY_WOW64_32KEY, 0) == 0, "delete both roots");
+    /* a key created through a 32-bit handle without flags stays in its view (RegDeleteKey on the handle) */
+    CHECK(!RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow2", 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, NULL, &k, NULL), "create 32");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWow2", 0, KEY_READ | KEY_WOW64_64KEY, &k64) == ERROR_FILE_NOT_FOUND, "not in the 64-bit view");
+    CHECK(RegDeleteKeyA(k, "") == 0, "RegDeleteKey(handle, \"\")");
+    RegCloseKey(k);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWow2", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "deleted from Wow6432Node");
+
+    /* shared keys: one key in both views, also through an explicit Wow6432Node in the 32-bit view */
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWow", KEY_WOW64_32KEY, 5);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWow", KEY_WOW64_64KEY, 5);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Policies\\TitaniaWow", KEY_WOW64_32KEY, 5);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Policies\\TitaniaWow", KEY_WOW64_64KEY, 0);   /* literal there */
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWow", KEY_WOW64_32KEY, 0);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\\TitaniaWow", KEY_WOW64_64KEY, 6);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\\TitaniaWow", KEY_WOW64_32KEY, 6);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ | KEY_WOW64_32KEY, &k), "NT CurrentVersion 32");
+    CHECK_VIEW(k, "Fonts\\TitaniaWow", 0, 6);   /* relative below the 32-bit CurrentVersion: back to the shared key */
+    RegCloseKey(k);
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    /* not shared: a sibling whose name only starts like a shared key */
+    put_view(HKEY_LOCAL_MACHINE, "Software\\PoliciesX\\TitaniaWow", KEY_WOW64_32KEY, 8);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\PoliciesX\\TitaniaWow", KEY_WOW64_64KEY, 8);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\PoliciesX"); RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\PoliciesX", KEY_WOW64_64KEY, 0);
+
+    /* Classes: shared, except the redirected keys (Wine's test_redirection, Classes part) */
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaWow", KEY_WOW64_64KEY, 64);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaWow", KEY_WOW64_32KEY, 64);
+    CHECK_VIEW(HKEY_CLASSES_ROOT, "TitaniaWow", KEY_WOW64_32KEY, 64);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\TitaniaWow", KEY_WOW64_32KEY, 64);   /* the shared key */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Classes\\TitaniaWow", KEY_WOW64_32KEY, 64);
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    static const char *const redirected[] = { "CLSID", "Interface", "DirectShow", "Media Type", "MediaFoundation" };
+    for (int i = 0; i < 5; i++) {
+        char p32[128], p64[128], lit[128];
+        snprintf(p64, sizeof p64, "%s\\TitaniaWow", redirected[i]);
+        snprintf(lit, sizeof lit, "Wow6432Node\\%s\\TitaniaWow", redirected[i]);
+        snprintf(p32, sizeof p32, "Software\\Wow6432Node\\Classes\\%s\\TitaniaWow", redirected[i]);
+        put_view(HKEY_CLASSES_ROOT, p64, KEY_WOW64_64KEY, 64);
+        put_view(HKEY_CLASSES_ROOT, p64, KEY_WOW64_32KEY, 32);
+        CHECK_VIEW(HKEY_CLASSES_ROOT, p64, 0, PTR);
+        CHECK_VIEW(HKEY_CLASSES_ROOT, lit, KEY_WOW64_64KEY, 32);
+        CHECK_VIEW(HKEY_LOCAL_MACHINE, p32, KEY_WOW64_32KEY, 32);   /* Software\Wow6432Node\Classes is Classes\Wow6432Node */
+        CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, redirected[i], 0, KEY_READ | KEY_WOW64_32KEY, &k) == 0, "HKCR\\%s exists in the 32-bit view", redirected[i]);
+        CHECK_VIEW(k, "TitaniaWow", KEY_WOW64_64KEY, 32);
+        RegCloseKey(k);
+        CHECK(RegDeleteKeyExA(HKEY_CLASSES_ROOT, p64, KEY_WOW64_32KEY, 0) == 0 && RegDeleteKeyExA(HKEY_CLASSES_ROOT, p64, KEY_WOW64_64KEY, 0) == 0, "delete %s", p64);
+    }
+    /* HKCU: Software is shared, Software\Classes\CLSID is redirected */
+    put_view(HKEY_CURRENT_USER, "Software\\TitaniaWow", KEY_WOW64_32KEY, 9);
+    CHECK_VIEW(HKEY_CURRENT_USER, "Software\\TitaniaWow", KEY_WOW64_64KEY, 9);
+    RegDeleteKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    put_view(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\TitaniaWow", KEY_WOW64_32KEY, 32);
+    CHECK_VIEW(HKEY_CURRENT_USER, "Software\\Classes\\Wow6432Node\\CLSID\\TitaniaWow", KEY_WOW64_64KEY, 32);
+    CHECK_VIEW(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\TitaniaWow", KEY_WOW64_64KEY, 0);
+    RegDeleteKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\TitaniaWow", KEY_WOW64_32KEY, 0);
+
+    /* NtCreateKey/NtOpenKey honour the flags too (the kernel redirects for WOW64 processes) */
+    {
+        typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } US;
+        typedef struct { ULONG Length; HANDLE RootDirectory; US *ObjectName; ULONG Attributes; void *SD, *SQOS; } OA;
+        LONG (WINAPI *pNtCreateKey)(HANDLE *, ACCESS_MASK, OA *, ULONG, US *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateKey");
+        LONG (WINAPI *pNtOpenKey)(HANDLE *, ACCESS_MASK, OA *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenKey");
+        LONG (WINAPI *pNtDeleteKey)(HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDeleteKey");
+        static WCHAR path[] = L"\\Registry\\Machine\\Software\\TitaniaWowNt";
+        US us = { sizeof path - 2, sizeof path, path };
+        OA oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL };
+        HANDLE h = NULL, h2 = NULL; ULONG disp = 0;
+        CHECK(pNtCreateKey && pNtOpenKey && pNtDeleteKey, "Nt key functions");
+        if (pNtCreateKey && pNtOpenKey && pNtDeleteKey) {
+            CHECK(pNtCreateKey(&h, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &oa, 0, NULL, 0, &disp) == 0 && disp == REG_CREATED_NEW_KEY, "NtCreateKey 32");
+            CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowNt", 0, KEY_READ | KEY_WOW64_64KEY, &k) == 0, "NtCreateKey 32 went to Wow6432Node");
+            RegCloseKey(k);
+            CHECK(pNtOpenKey(&h2, KEY_READ | KEY_WOW64_64KEY, &oa) == (LONG)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */, "NtOpenKey 64: not there");
+            CHECK(pNtOpenKey(&h2, KEY_READ | KEY_WOW64_32KEY, &oa) == 0, "NtOpenKey 32");
+            if (PTR == 32) { HANDLE h3 = NULL; CHECK(pNtOpenKey(&h3, KEY_READ, &oa) == 0, "NtOpenKey native in a 32-bit process"); CloseHandle(h3); }
+            CHECK(pNtDeleteKey(h) == 0, "NtDeleteKey");
+            CloseHandle(h); CloseHandle(h2);
+        }
+    }
+
+    /* default content: what each view reports, as on Windows */
+    char buf[MAX_PATH];
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "ProgramFilesDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
+          !strcmp(buf, "C:\\Program Files (x86)"), "32-bit ProgramFilesDir '%s'", buf);
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "ProgramFilesDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &n) &&
+          !strcmp(buf, "C:\\Program Files"), "64-bit ProgramFilesDir '%s'", buf);
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "CommonFilesDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
+          !strcmp(buf, "C:\\Program Files (x86)\\Common Files"), "32-bit CommonFilesDir '%s'", buf);
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "ProgramW6432Dir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
+          !strcmp(buf, "C:\\Program Files"), "32-bit ProgramW6432Dir '%s'", buf);
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
+          !strcmp(buf, "19045"), "32-bit CurrentBuildNumber '%s'", buf);
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\DirectX", "Version", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n), "32-bit DirectX version");
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", "Common AppData", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
+          !strcmp(buf, "C:\\ProgramData"), "32-bit Common AppData '%s'", buf);
+    n = 4; v = 0;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", "SystemResponsiveness", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY, NULL, &v, &n), "32-bit MMCSS profile");
+    /* the font substitutes are shared: GDI's table is the same for both */
+    n = sizeof buf;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", "MS Shell Dlg 2", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
+          !strcmp(buf, "Tahoma"), "32-bit font substitutes '%s'", buf);
+}
+
+/* An existing prefix (one view before) is migrated once: its HKLM\Software keys are copied into the
+ * 32-bit view where it lacks them; nothing is deleted, nothing it has is overwritten. */
+static void test_wow64_migration(void)
+{
+    HKEY k; DWORD v, n;
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_64KEY, 1);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_64KEY, 64);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_32KEY, 32);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Classes\\CLSID\\{7174A001-0000-0000-0000-000000000092}", KEY_WOW64_64KEY, 3);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 4);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\TitaniaWowInst", KEY_WOW64_64KEY, 5);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", KEY_WOW64_64KEY, 6);
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), "Titania key");
+    n = 4; v = 0;
+    CHECK(!RegQueryValueExA(k, "Wow64Views", NULL, NULL, (BYTE *)&v, &n) && v == 1, "migration marker set: %lu", v);
+    RegDeleteValueA(k, "Wow64Views");   /* as a prefix from before the views */
+    RegCloseKey(k);
+    CHECK(run_self("child-nop x") == 0, "child (migrates)");
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 1);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_64KEY, 1);    /* never deleted */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_32KEY, 32);       /* never overwritten */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", KEY_WOW64_32KEY, 6);
+    CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000092}", KEY_WOW64_32KEY, 3);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 0);   /* shared: not copied */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Installer\\TitaniaWowInst", KEY_WOW64_64KEY, 0);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Wow6432Node", KEY_WOW64_64KEY, 0);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Wow6432Node", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "Wow6432Node not copied into itself");
+    n = sizeof v;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Titania", "Wow64Views", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &v, &n) && v == 1, "marker set again");
+    /* once only: what a 32-bit program deletes later stays deleted */
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 0) == 0, "delete copied key");
+    CHECK(run_self("child-nop x") == 0, "child (nothing to do)");
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 0);
+    for (int i = 0; i < 2; i++) {
+        DWORD f = i ? KEY_WOW64_64KEY : KEY_WOW64_32KEY;
+        RegDeleteTreeA(HKEY_LOCAL_MACHINE, i ? "Software\\TitaniaWowOld" : "Software\\Wow6432Node\\TitaniaWowOld");
+        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld", f, 0);
+        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", f, 0);
+        RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000092}", f, 0);
+        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", f, 0);
+    }
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 0);
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\TitaniaWowInst", KEY_WOW64_64KEY, 0);
+}
+
+/* registry.exe bench: ns per RegOpenKeyEx+RegCloseKey (HKLM path, and relative below an open key) and
+ * per RegQueryValueEx (best of 5 rounds) */
+static int bench(void)
+{
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    const int N = 100000;
+    double best_open = 1e30, best_rel = 1e30, best_query = 1e30;
+    HKEY sw, nt;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ, &sw) ||
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &nt)) { printf("bench: open failed\n"); return 1; }
+    for (int round = 0; round < 5; round++) {
+        HKEY k;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < N; i++) { if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &k)) RegCloseKey(k); }
+        QueryPerformanceCounter(&b);
+        double t = (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N; if (t < best_open) best_open = t;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < N; i++) { if (!RegOpenKeyExW(sw, L"Microsoft", 0, KEY_READ, &k)) RegCloseKey(k); }
+        QueryPerformanceCounter(&b);
+        t = (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N; if (t < best_rel) best_rel = t;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < N; i++) { WCHAR v[64]; DWORD n = sizeof v, type; RegQueryValueExW(nt, L"ProductName", NULL, &type, (BYTE *)v, &n); }
+        QueryPerformanceCounter(&b);
+        t = (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N; if (t < best_query) best_query = t;
+    }
+    printf("BENCH %d-bit: RegOpenKeyEx(HKLM\\...\\CurrentVersion)+Close %.0f ns, relative open+Close %.0f ns, RegQueryValueEx %.0f ns\n",
+           (int)(sizeof(void *) * 8), best_open, best_rel, best_query);
+    RegCloseKey(sw); RegCloseKey(nt);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "bench")) return bench();
     if (argc > 2 && !strncmp(argv[1], "child-", 6)) return child_mode(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "verify")) {   /* second process: values written by the first must persist */
         r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k);
@@ -805,6 +1090,8 @@ int main(int argc, char **argv) {
     test_rules();
     test_trees();
     test_override();
+    test_wow64();
+    test_wow64_migration();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

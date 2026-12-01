@@ -899,7 +899,30 @@ epoch is older than its snapshot (a crash between the two renames) is ignored. V
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
 records the boot it belongs to, so they are gone after a reboot.
 `HKCR` is `HKLM\Software\Classes`, `HKCU` is `HKU\.Default`; sign-extended predefined
-handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised. The hive is
+handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
+**WOW64 views** as on Windows 7 and later: a 32-bit process sees `HKLM\Software` through
+`Software\Wow6432Node`, except the keys Microsoft lists as shared (Policies, Clients, Fonts,
+FontSubstitutes, Image File Execution Options, SystemCertificates, ...); `Software\Classes` is shared
+except `CLSID`, `Interface`, `DirectShow`, `Media Type` and `MediaFoundation`, which a 32-bit process
+finds in `Classes\Wow6432Node` (HKLM and `HKCU\Software\Classes`). `KEY_WOW64_32KEY`/`64KEY` pick
+the view in every open, create and delete (`RegOpenKeyEx`, `RegCreateKeyEx`, `RegDeleteKeyEx`,
+`RegGetValue`'s `RRF_SUBKEY_WOW64*`, `NtOpenKey`/`NtCreateKey`); a handle keeps its view, and an open
+without a flag uses its parent handle's. The redirection works on the key's full path, like the
+kernel's: a relative open below a 64-bit handle is redirected too, an explicit `Wow6432Node` is the
+32-bit key in every view (and the shared key, for a shared one, in the 32-bit view), and the 64-bit
+view is the tree as stored, so 64-bit processes pay nothing for it. Both views are seeded where Windows
+has both (Windows NT `CurrentVersion`, the program folders, with Program Files (x86) for 32-bit
+programs, DirectX, MMCSS, the common shell folders); `MachineGuid` is 64-bit only, as on Windows.
+A prefix from before the views (one view: 32-bit programs wrote into the 64-bit one) is migrated once
+(`HKLM\Software\Titania` `Wow64Views`): its `HKLM\Software` keys, apart from the shared ones,
+Windows Installer's own data and Titania's, and the redirected Classes keys are copied into the 32-bit
+view where it lacks them; nothing is deleted or overwritten. Not modelled: the 64-bit view's link
+`Software\Wow6432Node\Classes` -> `Software\Classes\Wow6432Node` (the 32-bit view resolves it), and
+the shared keys under `Wow6432Node` are not listed by `RegEnumKey` in the 32-bit view unless they exist
+there. Windows Installer keeps its own data (`Installer\UserData`, products, features) in the 64-bit
+view from both architectures, writes a 32-bit package's Uninstall key and every component's Registry
+rows in the component's view (`msidbComponentAttributes64bit`), and searches `RegLocator` in the view
+`msidbLocatorType64bit` names; avrt reads the MMCSS tasks in the 64-bit view, as the service does. The hive is
 seeded with what games and launchers probe: Windows 10 22H2 `CurrentVersion` (build 19045),
 `HARDWARE\DESCRIPTION\System\CentralProcessor` from `/proc/cpuinfo` (volatile, rebuilt
 every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel defaults.

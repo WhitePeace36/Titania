@@ -548,7 +548,7 @@ typedef struct tt_object {
         struct { int fd; uint64_t size; DWORD prot; } mapping;
         struct { int pidfd; pid_t pid; DWORD status; bool exited; struct tt_spawn_shared *shared; uint32_t job_id;
                  uint32_t ctrl_group; bool ctrl_console; } process;   /* spawn.cpp; ctrl_*: our child's console process group, attached to our console */
-        struct { void *node; } key;           /* registry key (registry.cpp) */
+        struct { void *node; int view; } key; /* registry key (registry.cpp): its node and WOW64 view (32/64) */
         struct { void *data; void (*destroy)(void *); int kind; } custom;
         struct { void *port; } iocp;          /* iocp.cpp */
     } u;

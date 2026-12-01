@@ -12,6 +12,8 @@
  *   the log they are in belongs to one boot.
  * - HKCR is HKLM\Software\Classes (the per-user merge is not modelled), and HKCU maps
  *   to HKEY_USERS\.Default.
+ * - WOW64 views: 32-bit processes see HKLM\Software through Software\Wow6432Node (shared keys
+ *   apart), as on Windows 7+; see "WOW64 registry views".
  * - Open keys are real kernel-object handles (TT_OBJ_KEY), so CloseHandle works too.
  * - A versions convert REG_SZ/REG_EXPAND_SZ/REG_MULTI_SZ data between UTF-16 and the ANSI
  *   code page (UTF-8), as Windows does.
@@ -902,10 +904,11 @@ std::string expand_folder(const std::string &s, const std::string &profile)
     }
     return r;
 }
-void seed_shell_folders(Key *root, const char *const (*defs)[2], size_t n, bool user_folders, const std::string &profile)
+/* below root's "<software>\Microsoft\Windows\CurrentVersion\Explorer" (software "": root is Software\Wow6432Node) */
+void seed_shell_folders(Key *root, const char *const (*defs)[2], size_t n, bool user_folders, const std::string &profile, const char16_t *software = u"Software\\")
 {
-    Key *usf = walk(root, u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", true);
-    Key *sf = walk(root, u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", true);
+    Key *usf = walk(root, (u16(software) + u"Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders").c_str(), true);
+    Key *sf = walk(root, (u16(software) + u"Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders").c_str(), true);
     for (size_t i = 0; i < n; i++) {
         u16 name = utf16(defs[i][0]);
         std::string unexpanded;
@@ -951,12 +954,24 @@ void seed_volatile(Key *m)
     }
     reg.loading = was;
 }
+void migrate_wow64();
 /* persistent defaults: only written when missing so users/games can change them */
 void seed_defaults()
 {
     Key *m = &reg.machine;
-    Key *nt = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion", true);
-    if (!has(nt, u"ProductName")) {
+    /* an existing prefix (seeded before) that has no 32-bit registry view yet: see migrate_wow64 */
+    Key *tk = walk(m, u"Software\\Titania", true);
+    bool migrate = !has(tk, u"Wow64Views") && has(walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion", true), u"ProductName");
+    /* the 32-bit view's root (WOW64 registry views) and its Classes keys, as on Windows */
+    walk(m, u"Software\\Wow6432Node", true);
+    for (const char16_t *k : { u"Software\\Classes\\Wow6432Node\\CLSID", u"Software\\Classes\\Wow6432Node\\Interface",
+                              u"Software\\Classes\\Wow6432Node\\DirectShow", u"Software\\Classes\\Wow6432Node\\Media Type",
+                              u"Software\\Classes\\Wow6432Node\\MediaFoundation" })
+        walk(m, k, true);
+    /* Windows NT\CurrentVersion: the same in both views */
+    for (const char16_t *path : { u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion" }) {
+        Key *nt = walk(m, path, true);
+        if (has(nt, u"ProductName")) continue;
         set_sz(nt, u"ProductName", "Windows 10 Pro");
         set_sz(nt, u"EditionID", "Professional");
         set_sz(nt, u"InstallationType", "Client");
@@ -993,14 +1008,23 @@ void seed_defaults()
             if (!has(fs, e[0])) set_sz(fs, e[0], v);   /* never overwrite a value the user changed */
         }
     }
-    Key *win = walk(m, u"Software\\Microsoft\\Windows\\CurrentVersion", true);
-    if (!has(win, u"ProgramFilesDir")) {
-        set_sz(win, u"ProgramFilesDir", "C:\\Program Files");
-        set_sz(win, u"ProgramFilesDir (x86)", "C:\\Program Files (x86)");
-        set_sz(win, u"CommonFilesDir", "C:\\Program Files\\Common Files");
+    /* the program folders as each view reports them: a 32-bit program's ProgramFilesDir is Program Files (x86) */
+    for (int v32 = 0; v32 < 2; v32++) {
+        Key *win = walk(m, v32 ? u"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion" : u"Software\\Microsoft\\Windows\\CurrentVersion", true);
+        const char *const dirs[][2] = {
+            { "ProgramFilesDir", v32 ? "C:\\Program Files (x86)" : "C:\\Program Files" },
+            { "ProgramFilesDir (x86)", "C:\\Program Files (x86)" },
+            { "ProgramW6432Dir", "C:\\Program Files" },
+            { "CommonFilesDir", v32 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files" },
+            { "CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files" },
+            { "CommonW6432Dir", "C:\\Program Files\\Common Files" },
+        };
+        for (auto &d : dirs) { u16 n = utf16(d[0]); if (!has(win, n.c_str())) set_sz(win, n.c_str(), d[1]); }
     }
-    Key *dx = walk(m, u"Software\\Microsoft\\DirectX", true);
-    if (!has(dx, u"Version")) set_sz(dx, u"Version", "4.09.00.0904");
+    for (const char16_t *path : { u"Software\\Microsoft\\DirectX", u"Software\\Wow6432Node\\Microsoft\\DirectX" }) {
+        Key *dx = walk(m, path, true);
+        if (!has(dx, u"Version")) set_sz(dx, u"Version", "4.09.00.0904");
+    }
     Key *crypt = walk(m, u"Software\\Microsoft\\Cryptography", true);
     if (!has(crypt, u"MachineGuid")) {
         uint8_t g[16]; if (getentropy(g, 16)) memset(g, 0x42, 16);
@@ -1009,7 +1033,9 @@ void seed_defaults()
         set_sz(crypt, u"MachineGuid", s);
     }
     /* MMCSS (avrt.cpp reads the tasks): Windows 10's defaults, once, so tasks removed later stay removed */
-    Key *mm = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", true);
+    for (const char16_t *path : { u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+                                  u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" }) {
+    Key *mm = walk(m, path, true);
     if (!has(mm, u"SystemResponsiveness")) {
         set_dword(mm, u"SystemResponsiveness", 20);
         set_dword(mm, u"NetworkThrottlingIndex", 10);
@@ -1029,6 +1055,7 @@ void seed_defaults()
             set_sz(k, u"Scheduling Category", t.cat);
             set_sz(k, u"SFIO Priority", t.sfio);
         }
+    }
     }
     walk(m, u"Software\\Classes", true);
     /* HKCR\.ext PerceivedType as a fresh Windows has it (AssocGetPerceivedType's "softcoded" types; the
@@ -1060,7 +1087,6 @@ void seed_defaults()
      * URLs and common documents, with the builtin hostopen.exe (the Linux desktop's handler, xdg-open)
      * where Windows has Notepad, Edge or Photos. Once (keyed on HKLM\Software\Titania), and only where
      * nothing is registered: a program's own association stays, and handlers removed later stay removed. */
-    Key *tk = walk(m, u"Software\\Titania", true);
     if (!has(tk, u"DefaultHandlers")) {
         set_dword(tk, u"DefaultHandlers", 1);
         const char *open = "\"C:\\windows\\system32\\hostopen.exe\" \"%1\"";
@@ -1112,6 +1138,9 @@ void seed_defaults()
     std::string profile = std::string("C:\\users\\") + user;
     seed_shell_folders(reg.current_user, user_shell_folders, sizeof user_shell_folders / sizeof *user_shell_folders, true, profile);
     seed_shell_folders(m, common_shell_folders, sizeof common_shell_folders / sizeof *common_shell_folders, false, profile);
+    seed_shell_folders(walk(m, u"Software\\Wow6432Node", true), common_shell_folders, sizeof common_shell_folders / sizeof *common_shell_folders, false, profile, u"");
+    if (migrate) migrate_wow64();
+    if (!has(tk, u"Wow64Views")) set_dword(tk, u"Wow64Views", 1);
 }
 
 void ensure_loaded()
@@ -1179,22 +1208,225 @@ Key *root_key(HANDLE h)
     return nullptr;
 }
 
-/* resolve an HKEY (predefined or opened) to a node; caller holds reg.lock */
-Key *key_of(HANDLE h)
+/* ---- WOW64 registry views ------------------------------------------------------------------
+ * As on Windows 7 and later: a 32-bit process sees HKLM\Software through Software\Wow6432Node,
+ * except the keys Microsoft lists as shared ("Registry Keys Affected by WOW64"); Software\Classes is
+ * shared except CLSID, DirectShow, Interface, Media Type and MediaFoundation, which live in
+ * Classes\Wow6432Node (HKLM and HKCU\Software\Classes). The redirection works on the key's full path,
+ * like the kernel's: a relative open below a 64-bit handle is redirected too, an explicit
+ * Wow6432Node in the path is the 32-bit key in every view, and in the 32-bit view it names the
+ * shared key when the key is shared. A handle remembers its view: an open without KEY_WOW64_32KEY/
+ * KEY_WOW64_64KEY uses its parent handle's view, else the process's (i386 runtime: 32). The 64-bit
+ * view is the tree as stored, so 64-bit processes pay nothing for this. */
+#define KEY_WOW64_64KEY 0x0100
+#define KEY_WOW64_32KEY 0x0200
+#ifdef __i386__
+const int NATIVE_VIEW = 32;
+#else
+const int NATIVE_VIEW = 64;
+#endif
+
+/* resolve an HKEY (predefined or opened) to a node and its view; caller holds reg.lock */
+Key *key_of(HANDLE h, int *view = nullptr)
 {
     refresh_all();   /* other processes' changes first */
-    if (Key *r = root_key(h)) return r;
+    if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
     tt::Ref o = tt::handle(h, TT_OBJ_KEY);
     if (!o) return nullptr;
     Key *k = (Key *)o->u.key.node;
+    if (view) *view = o->u.key.view ? o->u.key.view : NATIVE_VIEW;
     return k->deleted ? nullptr : k;
 }
 
-HANDLE new_handle(Key *k)
+HANDLE new_handle(Key *k, int view = NATIVE_VIEW)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     o->u.key.node = k;
+    o->u.key.view = view;
     return tt_handle_alloc(o);
+}
+
+/* the view of an open: its own KEY_WOW64_* flag, else the parent's. Both flags: the one that is not
+ * the process's own (as Wine) */
+int open_view(DWORD sam, int parent_view)
+{
+    DWORD w = sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY);
+    if (!w) return parent_view;
+    if (w == KEY_WOW64_32KEY) return 32;
+    if (w == KEY_WOW64_64KEY) return 64;
+    return NATIVE_VIEW == 64 ? 32 : 64;
+}
+
+struct Comp { const char16_t *s; size_t n; };
+const char16_t WOW_NODE[] = u"Wow6432Node";
+/* ASCII case-insensitive comparison of a key name with a plain ASCII name of len characters */
+bool comp_is(const Comp &c, const char *name, size_t len)
+{
+    if (c.n != len) return false;
+    for (size_t i = 0; i < len; i++) {
+        char16_t a = c.s[i], b = (char16_t)(unsigned char)name[i];
+        if (a >= u'A' && a <= u'Z') a = (char16_t)(a + 32);
+        if (b >= u'A' && b <= u'Z') b = (char16_t)(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+bool comp_is(const Comp &c, const char *name) { return comp_is(c, name, strlen(name)); }
+/* the subkeys of Software\Classes that 32-bit programs see in Classes\Wow6432Node */
+bool classes_redirected(const Comp &c)
+{
+    return comp_is(c, "CLSID") || comp_is(c, "Interface") || comp_is(c, "DirectShow") || comp_is(c, "Media Type") || comp_is(c, "MediaFoundation");
+}
+/* HKLM\Software\... keys both views share (Windows 7+, "Registry Keys Affected by WOW64"), as a tree
+ * below Software: a node with no children is a shared key (and everything below it) */
+struct SharedNode { const char *name; size_t len; const SharedNode *kids; size_t nkids; };
+#define SN(n) { n, sizeof n - 1, nullptr, 0 }
+#define SNK(n, k) { n, sizeof n - 1, k, sizeof k / sizeof *k }
+const SharedNode sh_calais[] = { SN("Current"), SN("Readers") };
+const SharedNode sh_crypto[] = { SNK("Calais", sh_calais), SN("Services") };
+const SharedNode sh_ctf[] = { SN("SystemShared"), SN("TIP") };
+const SharedNode sh_notepad[] = { SN("DefaultFonts") };
+const SharedNode sh_tools[] = { SN("MSInfo") };
+const SharedNode sh_cursors[] = { SN("Schemes") };
+const SharedNode sh_cpanel[] = { SNK("Cursors", sh_cursors) };
+const SharedNode sh_explorer[] = { SN("AutoplayHandlers"), SN("DriveIcons"), SN("KindMap") };
+const SharedNode sh_telephony[] = { SN("Locations") };
+const SharedNode sh_win_cv[] = { SN("App Paths"), SNK("Control Panel", sh_cpanel), SNK("Explorer", sh_explorer), SN("Group Policy"),
+                                 SN("Policies"), SN("PreviewHandlers"), SN("Setup"), SNK("Telephony", sh_telephony) };
+const SharedNode sh_win[] = { SNK("CurrentVersion", sh_win_cv) };
+const SharedNode sh_nt_cv[] = { SN("Console"), SN("FontDpi"), SN("FontLink"), SN("FontMapper"), SN("Fonts"), SN("FontSubstitutes"),
+                                SN("Gre_Initialize"), SN("Image File Execution Options"), SN("Language Pack"), SN("NetworkCards"),
+                                SN("Perflib"), SN("Ports"), SN("Print"), SN("ProfileList"), SN("Time Zones") };
+const SharedNode sh_nt[] = { SNK("CurrentVersion", sh_nt_cv) };
+const SharedNode sh_ms[] = { SN("COM3"), SNK("Cryptography", sh_crypto), SNK("CTF", sh_ctf), SN("DFS"), SN("Driver Signing"),
+                             SN("EnterpriseCertificates"), SN("EventSystem"), SN("MSMQ"), SN("Non-Driver Signing"), SNK("Notepad", sh_notepad),
+                             SN("OLE"), SN("RAS"), SN("RPC"), SNK("Shared Tools", sh_tools), SN("SystemCertificates"), SN("TermServLicensing"),
+                             SN("Transaction Server"), SNK("Windows", sh_win), SNK("Windows NT", sh_nt) };
+const SharedNode sh_software[] = { SN("Clients"), SNK("Microsoft", sh_ms), SN("Policies"), SN("RegisteredApplications") };
+#undef SN
+#undef SNK
+/* how the path c[0..n) below Software relates to the shared keys: 1 it is one or lies below one, 2 it
+ * lies above one (a parent of a shared key), 0 neither */
+int shared_rel(const Comp *c, size_t n)
+{
+    const SharedNode *level = sh_software;
+    size_t count = sizeof sh_software / sizeof *sh_software;
+    for (size_t i = 0; i < n; i++) {
+        const SharedNode *hit = nullptr;
+        for (size_t j = 0; j < count && !hit; j++) if (comp_is(c[i], level[j].name, level[j].len)) hit = &level[j];
+        if (!hit) return 0;
+        if (!hit->kids) return 1;
+        level = hit->kids; count = hit->nkids;
+    }
+    return n ? 2 : 0;
+}
+bool software_shared(const Comp *c, size_t n) { return shared_rel(c, n) == 1; }
+/* the 32-bit view of the top of a path below a hive root (hive 0 HKLM, 1 HKCU): replace c[0..*m)
+ * by out[0..*outn); false when the path stays as it is. c has nt <= 8 entries. */
+const size_t TOP = 8;
+bool classes_view(const Comp *c, size_t nt, size_t b, size_t *m, Comp *out, size_t *outn)
+{
+    /* c[b - 1] is Classes */
+    if (nt <= b) return false;
+    if (comp_is(c[b], "Wow6432Node")) {
+        if (nt == b + 1 || classes_redirected(c[b + 1])) return false;
+        for (size_t i = 0; i < b; i++) out[i] = c[i];   /* a shared key: the explicit Wow6432Node goes */
+        *m = b + 1; *outn = b;
+        return true;
+    }
+    if (!classes_redirected(c[b])) return false;
+    for (size_t i = 0; i < b; i++) out[i] = c[i];
+    out[b] = { WOW_NODE, 11 };
+    *m = b; *outn = b + 1;
+    return true;
+}
+bool view32(int hive, const Comp *c, size_t nt, size_t *m, Comp *out, size_t *outn)
+{
+    if (nt < 1 || !comp_is(c[0], "Software")) return false;
+    if (hive == 1) return nt >= 2 && comp_is(c[1], "Classes") && classes_view(c, nt, 2, m, out, outn);
+    if (nt == 1) { out[0] = c[0]; out[1] = { WOW_NODE, 11 }; *m = 1; *outn = 2; return true; }
+    if (comp_is(c[1], "Wow6432Node")) {
+        if (nt == 2) return false;
+        if (comp_is(c[2], "Classes")) {
+            /* Software\Wow6432Node\Classes is Software\Classes\Wow6432Node (a link on Windows) */
+            out[0] = c[0]; out[1] = c[2];
+            *m = 3; *outn = 2;
+            if (nt == 3 || classes_redirected(c[3])) { out[2] = { WOW_NODE, 11 }; *outn = 3; }
+            return true;
+        }
+        if (!software_shared(c + 2, nt - 2)) return false;
+        out[0] = c[0]; *m = 2; *outn = 1;   /* a shared key: the explicit Wow6432Node goes */
+        return true;
+    }
+    if (comp_is(c[1], "Classes")) return classes_view(c, nt, 2, m, out, outn);
+    if (software_shared(c + 1, nt - 1)) return false;
+    out[0] = c[0]; out[1] = { WOW_NODE, 11 }; *m = 1; *outn = 2;
+    return true;
+}
+/* where an open of sub below p in a view starts and the path it walks from there (buf holds a
+ * rewritten path). The 64-bit view and an empty subkey (a reopen) use p and sub as they are. */
+void resolve(Key *p, const char16_t *sub, int view, Key **start, const char16_t **rest, u16 &buf)
+{
+    *start = p; *rest = sub;
+    if (view != 32 || !sub || !*sub) return;
+    size_t d = 0;
+    Key *a = p;
+    for (; a && a != &reg.machine && a != reg.current_user; a = a->parent) d++;
+    if (!a) return;   /* not below HKLM or HKCU: nothing is redirected */
+    int hive = a == &reg.machine ? 0 : 1;
+    Key *small[33];
+    std::vector<Key *> big;
+    Key **anc = small;   /* anc[i]: the key at depth i (anc[0] the hive root, anc[d] p) */
+    if (d >= 33) { big.resize(d + 1); anc = big.data(); }
+    { Key *b = p; for (size_t i = d + 1; i-- > 0; ) { anc[i] = b; b = b->parent; } }
+    /* the top components: the ancestors' names, then the subkey's */
+    Comp c[TOP];
+    size_t nt = 0;
+    for (; nt < d && nt < TOP; nt++) c[nt] = { anc[nt + 1]->name.data(), anc[nt + 1]->name.size() };
+    const char16_t *s = sub;
+    while (nt < TOP) {
+        while (*s == u'\\') s++;
+        if (!*s) break;
+        const char16_t *e = s;
+        while (*e && *e != u'\\') e++;
+        c[nt++] = { s, (size_t)(e - s) };
+        s = e;
+    }
+    Comp out[TOP + 1];
+    size_t m = 0, outn = 0;
+    if (!view32(hive, c, nt, &m, out, &outn)) return;
+    size_t k = 0;   /* the first component that changes */
+    while (k < m && k < outn && out[k].s == c[k].s && out[k].n == c[k].n) k++;
+    /* the usual case, without building a path: walk the rewritten top components from the deepest key
+     * both paths share; the rest is sub from component m on (or all of sub after the ancestors) */
+    if (m < nt || nt < TOP) {
+        size_t from = k <= d ? k : d;
+        Key *cur = anc[from];
+        for (size_t i = from; i < outn && cur; i++) cur = child(cur, u16(out[i].s, out[i].n), false);
+        for (size_t i = m; i < d && cur; i++) cur = child(cur, anc[i + 1]->name, false);
+        if (cur) {
+            *start = cur;
+            *rest = m >= d ? (m < nt ? c[m].s : u"") : sub;
+            return;
+        }
+    }
+    /* a key on the way is missing (a create makes it): the whole rewritten path from that key */
+    buf.clear();
+    auto add = [&](const char16_t *str, size_t n) { if (!buf.empty()) buf += u'\\'; buf.append(str, n); };
+    for (size_t i = k; i < outn; i++) add(out[i].s, out[i].n);
+    for (size_t i = m; i < nt; i++) add(c[i].s, c[i].n);
+    if (nt == TOP) {   /* components past the top ones: more ancestors, then the rest of sub */
+        for (size_t i = TOP; i < d; i++) add(anc[i + 1]->name.data(), anc[i + 1]->name.size());
+        while (*s == u'\\') s++;
+        if (*s) add(s, tt_wcslen((const WCHAR *)s));
+    }
+    *start = anc[k <= d ? k : d];
+    if (k > d) {   /* the change lies inside sub: keep the subkey components before it */
+        u16 head;
+        for (size_t i = d; i < k; i++) { if (!head.empty()) head += u'\\'; head.append(c[i].s, c[i].n); }
+        if (!head.empty()) buf = buf.empty() ? head : head + u'\\' + buf;
+    }
+    *rest = buf.c_str();
 }
 
 /* A-version helpers */
@@ -1259,23 +1491,27 @@ bool is_predefined(HANDLE h) { return ((ULONG_PTR)predefined(h) & 0xFFFFFFF0u) =
 /* RegOpenKeyEx/RegCreateKeyEx. A subkey starting with a backslash is ERROR_BAD_PATHNAME (HKCR, a
  * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
  * predefined key itself; a non-volatile key cannot be created below a volatile one. */
-LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false)
+LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false, DWORD sam = 0)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
-    Key *p = key_of(parent);
+    int pview;
+    Key *p = key_of(parent, &pview);
     if (!p) { *out = nullptr; return ERROR_INVALID_HANDLE; }
+    int view = open_view(sam, pview);
     if (sub && *sub == u'\\') {
         if (predefined(parent) != HKEY_CLASSES_ROOT) { *out = nullptr; return ERROR_BAD_PATHNAME; }
         while (*sub == u'\\') sub++;
-        if (!*sub && !create) { *out = new_handle(p); return ERROR_SUCCESS; }
+        if (!*sub && !create) { *out = new_handle(p, view); return ERROR_SUCCESS; }
     }
     if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
+    u16 buf;
+    resolve(p, sub, view, &p, &sub, buf);   /* the 32-bit view: where the path really leads */
     Key *k = walk(p, sub, false);
     if (k || !create) {
         if (!k) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
-        *out = new_handle(k);
+        *out = new_handle(k, view);
         return ERROR_SUCCESS;
     }
     Txn t(p->hive);
@@ -1297,8 +1533,67 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
     if (!k) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
     if (created) touch(k);
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
-    *out = new_handle(k);
+    *out = new_handle(k, view);
     return ERROR_SUCCESS;
+}
+
+/* ---- the migration of an existing prefix to two views ----
+ * A prefix from before the WOW64 views had one view: 32-bit programs wrote their keys into the 64-bit
+ * one and read everything there. Once (HKLM\Software\Titania Wow64Views marks it done), the keys
+ * of HKLM\Software are copied into the 32-bit view where it lacks them (values it has are kept), so
+ * 32-bit programs keep finding what they wrote; nothing is deleted, so 64-bit programs do too. Not
+ * copied: what the views share anyway (Classes apart from its redirected keys, the shared keys),
+ * Windows Installer's own data (msi uses the 64-bit view from both architectures) and Titania's
+ * key. A write (Txn held). */
+void merge_missing(Key *dst, const Key *src)
+{
+    for (auto &v : src->values)
+        if (!dst->values.count(v.first)) { record(OP_SET, dst, &v.second); dst->values[v.first] = v.second; }
+    for (auto &c : src->children) if (!c.second->vol) merge_missing(child(dst, c.second->name, true), c.second);
+}
+void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
+{
+    for (auto &c : src->children) {
+        Key *k = c.second;
+        if (k->vol) continue;
+        path.push_back({ k->name.data(), k->name.size() });
+        int rel = shared_rel(path.data(), path.size());
+        /* Microsoft\Windows\CurrentVersion\Installer: 1 it or below, 2 one of its parents */
+        static const char *const inst_path[] = { "Microsoft", "Windows", "CurrentVersion", "Installer" };
+        int inst = 2;
+        for (size_t i = 0; i < path.size() && inst; i++) if (i >= 4 || !comp_is(path[i], inst_path[i])) inst = i >= 4 ? 1 : 0;
+        if (inst == 2 && path.size() >= 4) inst = 1;
+        bool installer = inst == 1;
+        bool skip = rel == 1 || installer ||
+                    (path.size() == 1 && (comp_is(path[0], "Wow6432Node") || comp_is(path[0], "Classes") || comp_is(path[0], "Titania")));
+        if (!skip) {
+            Key *d = child(dst, k->name, true);
+            if (rel == 2 || inst == 2) {
+                /* a parent of a shared key or of Installer: its values, then its children one by one */
+                for (auto &v : k->values) if (!d->values.count(v.first)) { record(OP_SET, d, &v.second); d->values[v.first] = v.second; }
+                migrate_below(k, d, path);
+            } else merge_missing(d, k);
+        }
+        path.pop_back();
+    }
+}
+void migrate_wow64()
+{
+    Key *sw = walk(&reg.machine, u"Software", true);
+    std::vector<Comp> path;
+    migrate_below(sw, walk(sw, u"Wow6432Node", true), path);
+    for (const char16_t *name : { u"CLSID", u"Interface", u"DirectShow", u"Media Type", u"MediaFoundation" }) {
+        Key *src = walk(sw, (u16(u"Classes\\") + name).c_str(), false);
+        if (src) merge_missing(walk(sw, (u16(u"Classes\\Wow6432Node\\") + name).c_str(), true), src);
+    }
+}
+
+/* an existing key below p in a view (nullptr: none) */
+Key *sub_key(Key *p, int view, const char16_t *sub)
+{
+    u16 buf;
+    resolve(p, sub, view, &p, &sub, buf);
+    return walk(p, sub, false);
 }
 
 LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD *len, bool ansi)
@@ -1352,7 +1647,11 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
 {
     HANDLE k = h;
     HANDLE opened = nullptr;
-    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr); if (r) return r; k = opened; }
+    /* RRF_SUBKEY_WOW6464KEY / RRF_SUBKEY_WOW6432KEY: the view of sub; both at once is invalid (Windows 10) */
+    DWORD wow = flags & 0x30000;
+    if (wow == 0x30000) return ERROR_INVALID_PARAMETER;
+    DWORD sam = wow == 0x10000 ? KEY_WOW64_64KEY : wow == 0x20000 ? KEY_WOW64_32KEY : 0;
+    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr, false, sam); if (r) return r; k = opened; }
     if (data && !len) { if (opened) tt_handle_close(opened); return ERROR_INVALID_PARAMETER; }
     /* the whole value first: strings get a terminator (stored data may lack one) and expansion */
     DWORD t = 0, n = 0;
@@ -1449,14 +1748,15 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     return copy_out(d, v.type, type, data, dlen);
 }
 
-LONG delete_key(HANDLE h, const char16_t *sub, bool tree)
+LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 {
     tt::ScopedLock l(reg.lock);
-    Key *p = key_of(h);
+    int view;
+    Key *p = key_of(h, &view);
     if (!p) return ERROR_INVALID_HANDLE;
     Txn t(p->hive);
     if (p->deleted) return ERROR_KEY_DELETED;
-    Key *k = sub && *sub ? walk(p, sub, false) : p;
+    Key *k = sub && *sub ? sub_key(p, open_view(sam, view), sub) : p;
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (!tree && !k->children.empty()) return ERROR_ACCESS_DENIED;   /* RegDeleteKey requires no subkeys */
     if (tree && k == p) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
@@ -1570,9 +1870,10 @@ void save_mounts()
 LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
 {
     tt::ScopedLock l(reg.lock);
-    Key *s = key_of(hsrc);
+    int view;
+    Key *s = key_of(hsrc, &view);
     if (!s) return ERROR_INVALID_HANDLE;
-    if (sub && *sub && !(s = walk(s, sub, false))) return ERROR_FILE_NOT_FOUND;
+    if (sub && *sub && !(s = sub_key(s, view, sub))) return ERROR_FILE_NOT_FOUND;
     Key *d = key_of(hdst);
     if (!d) return ERROR_INVALID_HANDLE;
     Key *copy = clone(s);   /* the destination may lie inside the source */
@@ -1588,11 +1889,12 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
 {
     if (!h && !sub && !to) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
-    Key *p = key_of(h);
+    int view;
+    Key *p = key_of(h, &view);
     if (!p) return ERROR_INVALID_HANDLE;
     Txn t(p->hive);
     if (p->deleted) return ERROR_KEY_DELETED;
-    Key *k = sub && *sub ? walk(p, sub, false) : p;
+    Key *k = sub && *sub ? sub_key(p, view, sub) : p;
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (!to || !*to) return ERROR_INVALID_PARAMETER;
     for (const char16_t *c = to; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;
@@ -1842,8 +2144,8 @@ void tt_registry_save(void)
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { (void)opt; (void)sam; return open_key(k, (const char16_t *)sub, false, out, nullptr); }
-static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { (void)opt; (void)sam; u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr); }
+static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { (void)opt; return open_key(k, (const char16_t *)sub, false, out, nullptr, false, sam); }
+static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { (void)opt; u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, false, sam); }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
 {
@@ -1858,11 +2160,11 @@ static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
     return tt_RegOpenKeyExA(k, sub, 0, 0, out);
 }
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
-static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, void *sa, HANDLE *out, DWORD *disp)
+static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 {
     if (DWORD e = tt_sa_check(sa)) return (LONG)e;
     DWORD d = 0;
-    LONG r = open_key(k, sub, true, out, &d, opt & REG_OPTION_VOLATILE);
+    LONG r = open_key(k, sub, true, out, &d, opt & REG_OPTION_VOLATILE, sam);
     if (disp) *disp = d;
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
@@ -1870,9 +2172,9 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, void *sa, HA
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ (void)r; (void)cls; (void)sam; return create_key_sa(k, (const char16_t *)sub, opt, sa, out, disp); }
+{ (void)r; (void)cls; return create_key_sa(k, (const char16_t *)sub, opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ (void)r; (void)cls; (void)sam; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), opt, sa, out, disp); }
+{ (void)r; (void)cls; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { return open_key(k, (const char16_t *)sub, true, out, nullptr); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
@@ -1973,8 +2275,8 @@ static WINAPI LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n)
 static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { u16 s = from_a(sub), nn = from_a(n); return tt_RegDeleteKeyValueW(k, sub ? (LPCWSTR)s.c_str() : nullptr, n ? (LPCWSTR)nn.c_str() : nullptr); }
 static WINAPI LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { return delete_key(k, (const char16_t *)sub, false); }
 static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
-static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { (void)sam; (void)r; return delete_key(k, (const char16_t *)sub, false); }
-static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { (void)sam; (void)r; u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
+static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { (void)r; return delete_key(k, (const char16_t *)sub, false, sam); }
+static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { (void)r; u16 s = from_a(sub); return delete_key(k, s.c_str(), false, sam); }
 static WINAPI LONG tt_RegDeleteTreeW(HANDLE k, LPCWSTR sub) { return delete_key(k, (const char16_t *)sub, true); }
 static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { u16 s = from_a(sub); return delete_key(k, sub ? s.c_str() : nullptr, true); }
 
@@ -2196,7 +2498,8 @@ static WINAPI LONG tt_RegOpenUserClassesRoot(HANDLE token, DWORD opt, DWORD sam,
     if (opt) return ERROR_INVALID_PARAMETER;
     return open_key(HKEY_CURRENT_USER, u"Software\\Classes", true, out, nullptr);
 }
-/* registry reflection between the 32- and 64-bit views ended with Windows 7; there is one view here */
+/* registry reflection between the 32- and 64-bit views ended with Windows 7: the views are kept apart (see
+ * "WOW64 registry views"), nothing is reflected */
 static LONG reflection_key(HANDLE k) { tt::ScopedLock l(reg.lock); return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
 static WINAPI LONG tt_RegDisableReflectionKey(HANDLE k) { return reflection_key(k); }
 static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { return reflection_key(k); }
