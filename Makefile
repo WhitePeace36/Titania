@@ -166,7 +166,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt ncrypt xwindow msi builtinprog wic richedit keyboard rawinput wlhints vcredist_fake vcredist_check redist_load redist_import redist_dx setupapi sxs redist_sxs dpi dpi_pm dpi_sys msgqueue heapexec
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt ncrypt xwindow msi builtinprog wic richedit keyboard rawinput wlhints vcredist_fake vcredist_check redist_load redist_import redist_dx setupapi sxs redist_sxs dpi dpi_pm dpi_sys msgqueue anticheat heapexec
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -234,6 +234,18 @@ $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(UNIXCC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
+# anti-cheat runtimes (tests/anticheat.sh lays the files out): stand-ins for a game's client DLL and Linux library,
+# the Proton runtime's bridge (PE + Linux half), and the program with the launchers' version resources
+ACFIX := $(BUILD)/tests/anticheat_fix
+$(BUILD)/tests/anticheat.exe: tests/anticheat.c tests/anticheat_dll.c tests/anticheat_unix.c tests/anticheat_launcher.rc tests/anticheat_eos.rc tests/anticheat_other.rc tests/anticheat_belauncher.rc $(BUILD)/ntdll.so | $(BUILD)/tests
+	mkdir -p $(ACFIX)
+	$(MINGW) -O2 -shared -static -DROLE=1 -o $(ACFIX)/game.dll tests/anticheat_dll.c
+	$(MINGW) -O2 -shared -static -DROLE=2 -o $(ACFIX)/bridge.dll tests/anticheat_dll.c
+	$(UNIXCC) -O2 -shared -fPIC -DROLE=1 -o $(ACFIX)/client.so tests/anticheat_unix.c
+	$(UNIXCC) -O2 -shared -fPIC -DROLE=2 -DCLIENT_SO='"easyanticheat_$(if $(filter i386,$(ARCH)),x86,x64).so"' -o $(ACFIX)/bridge.so tests/anticheat_unix.c -L$(BUILD) -l:ntdll.so -ldl
+	$(UNIXCC) -O2 -shared -fPIC -DROLE=3 -DCLIENT_SO='"BEClient$(if $(filter i386,$(ARCH)),,_x64).so"' -o $(ACFIX)/be_bridge.so tests/anticheat_unix.c -L$(BUILD) -l:ntdll.so -ldl
+	for r in launcher eos other belauncher; do $(WINDRES) -o $(ACFIX)/$${r}_rc.o tests/anticheat_$$r.rc && $(MINGW) -O2 -static -o $(ACFIX)/anticheat_$$r.exe $< $(ACFIX)/$${r}_rc.o || exit 1; done
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/dbghelp.exe: tests/dbghelp.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldbghelp
 # icons and cursors: generated .ico/.cur/.ani files as resources and for LR_LOADFROMFILE

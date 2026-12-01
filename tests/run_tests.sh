@@ -90,6 +90,7 @@ run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLO
 # was too short on a loaded machine (filedlg: the portal was not on the bus yet, ~15 checks failed)
 # Microsoft's VC++ redistributable: the download/verify/cache/install logic on signed fixtures, then the real
 # installers (cached in ~/.cache/titania/redist) and MSVC-ABI C++ on Microsoft's msvcp140/vcruntime140
+run "anticheat (Proton EasyAntiCheat/BattlEye runtimes with stand-ins: off by default, opt-in rule, runtime discovery, launchers, EOS bootstrapper)" "ANTICHEAT SH OK" sh ../../tests/anticheat.sh "$PWD/$B"
 run "sxs (side-by-side assemblies: winsxs lookup with publisher policy, private assemblies, a DLL's own manifest, FindActCtxSectionString; fixtures)" "SXS OK" sh ../../tests/sxs.sh "$PWD/$B"
 if [ "$B" = build ]; then
     run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"

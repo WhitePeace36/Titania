@@ -1,0 +1,205 @@
+/* Anti-cheat runtimes (src/anticheat.cpp), driven by tests/anticheat.sh with stand-ins built from
+ * tests/anticheat_dll.c and tests/anticheat_unix.c: no anti-cheat file is involved. The arguments are commands:
+ *   load DLL native|bridge|none   LoadLibrary DLL and say which one came: the game's own DLL (CreateGameClient
+ *                                 returns 1), the runtime's bridge (2, and its Linux half must reach the game's
+ *                                 Linux library), or nothing
+ *   launch CMDLINE                CreateProcess, wait; its exit code must be 0
+ *   eos-parent EXE DIR            set the two variables Wine keeps for the EOS bootstrapper, start EXE in DIR
+ *   eos-boot 0|1                  (the stand-in bootstrapper) expect the handling off/on; then start the "game"
+ *                                 as the real one does: Linux system calls issued from this Windows program
+ *   eos-game 0|1                  (started that way) expect the variables absent/present
+ *   be-game ARG...                (a game behind a BattlEye launcher) say how it was started: by the builtin
+ *                                 belauncher ("BE GAME via belauncher": the original launcher's path in
+ *                                 PROTON_ORIG_LAUNCHER_NAME, BELauncher.ini's BEArg after the launcher's own
+ *                                 arguments) or as the launcher program itself ("BE GAME direct")
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+/* ---- Linux system calls from Windows code */
+#ifdef _WIN64
+enum { NR_getpid = 39, NR_fork = 57, NR_execve = 59, NR_wait4 = 61, NR_mmap = 9, NR_exit_group = 231, NR_open = 2, NR_dup2 = 33, NR_fcntl = 72 };
+static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f)
+{
+    register intptr_t r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
+    intptr_t ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return ret;
+}
+#else
+enum { NR_getpid = 20, NR_fork = 2, NR_execve = 11, NR_wait4 = 114, NR_exit_group = 252, NR_open = 5, NR_dup2 = 63, NR_fcntl = 55 };
+static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f)
+{
+    intptr_t ret; (void)e; (void)f;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(nr), "b"(a), "c"(b), "d"(c), "S"(d) : "memory");
+    return ret;
+}
+#endif
+
+static char *slurp(const char *path, DWORD *len)   /* a /proc file through Z: */
+{
+    static char buf[2][65536];
+    static int which;
+    char *b = buf[which++ & 1];
+    HANDLE f = CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    *len = 0;
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD got = 0, n;
+    while (got < 65535 && ReadFile(f, b + got, 65535 - got, &n, NULL) && n) got += n;
+    CloseHandle(f);
+    b[got] = 0;
+    *len = got;
+    return b;
+}
+static const char *linux_env(const char *name)
+{
+    DWORD len; char *e = slurp("Z:\\proc\\self\\environ", &len);
+    size_t l = strlen(name);
+    for (char *p = e; p && p < e + len; p += strlen(p) + 1) if (!strncmp(p, name, l) && p[l] == '=') return p + l + 1;
+    return NULL;
+}
+
+static int cmd_load(const char *dll, const char *expect)
+{
+    HMODULE h = LoadLibraryA(dll);
+    if (!strcmp(expect, "none")) { CHECK(!h && GetLastError() == ERROR_MOD_NOT_FOUND); return 0; }
+    CHECK(h != NULL);
+    if (!h) return 0;
+    int (*create)(void) = (int (*)(void))GetProcAddress(h, "CreateGameClient");
+    CHECK(create != NULL);
+    int kind = create ? create() : 0;
+    if (!strcmp(expect, "native")) CHECK(kind == 1);
+    else {
+        CHECK(kind == 2);
+        /* the bridge is the game's DLL to the program: its path is the one asked for, not the runtime's, and its
+         * Linux half found the game's Linux library through that path */
+        char path[MAX_PATH], full[MAX_PATH];
+        CHECK(GetModuleFileNameA(h, path, MAX_PATH) && GetFullPathNameA(dll, MAX_PATH, full, NULL) && !_stricmp(path, full));
+        int (*client)(void) = (int (*)(void))GetProcAddress(h, "bridge_client");
+        CHECK(client != NULL);
+        int id = client ? client() : 0;
+        CHECK(id == 77);
+        if (id != 77) printf("  bridge_client() = %d (%#x)\n", id, id);
+    }
+    const char *base = strrchr(dll, '\\'); base = base ? base + 1 : dll;
+    CHECK(GetModuleHandleA(base) == h && LoadLibraryA(dll) == h);   /* one module under the name the game uses */
+    FreeLibrary(h);
+    FreeLibrary(h);
+    return 0;
+}
+static int run(char *cmdline, const char *dir)
+{
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, dir, &si, &pi)) { printf("  CreateProcess(%s): %lu\n", cmdline, GetLastError()); return -1; }
+    DWORD code = 99;
+    WaitForSingleObject(pi.hProcess, 60000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return (int)code;
+}
+static void cmd_eos_boot(int on)
+{
+    char exe[MAX_PATH], cwd[MAX_PATH];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    *strrchr(exe, '\\') = 0;
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    size_t l = strlen(cwd); if (l > 3 && cwd[l - 1] == '\\') cwd[l - 1] = 0;
+    /* on: started in its own directory whatever the caller asked for, the two variables in the Linux environment */
+    CHECK(!_stricmp(exe, cwd) == !!on);
+    const char *v = linux_env("UPLAY_ARGUMENTS"), *r = linux_env("UPC_GAME_STARTER_RUNNING");
+    if (on) CHECK(v && !strcmp(v, "-upc_arg \"x y\"") && r && !strcmp(r, "1"));
+    else CHECK(!v && !r);
+    /* /proc/self/environ is the environment this process was started with, CreateProcess's own variable included:
+     * the game below inherits it, with some other file at that descriptor number */
+    CHECK(linux_env("TITANIA_SPAWN_FD") && atoi(linux_env("TITANIA_SPAWN_FD")) == 3);
+    /* a Linux system call from this Windows code runs as one */
+    CHECK((DWORD)raw(NR_getpid, 0, 0, 0, 0, 0, 0) == GetCurrentProcessId());
+#ifdef _WIN64
+    /* ... and from a page the program maps for it high in the address space, as the real bootstrapper does */
+    uint8_t *page = (uint8_t *)raw(NR_mmap, 0x700100000000, 4096, 7 /* RWX */, 0x22 | 0x100000 /* PRIVATE|ANONYMOUS|FIXED_NOREPLACE */, -1, 0);
+    CHECK(page == (uint8_t *)0x700100000000);
+    if (page == (uint8_t *)0x700100000000) {
+        static const uint8_t stub[] = { 0x57, 0x56, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xD7, 0x4C, 0x89, 0xC6, 0x4C, 0x89, 0xCA, 0x0F, 0x05, 0x5E, 0x5F, 0xC3 };
+        memcpy(page, stub, sizeof stub);   /* push rdi; push rsi; mov rax,rcx; mov rdi,rdx; mov rsi,r8; mov rdx,r9; syscall; pop rsi; pop rdi; ret */
+        intptr_t (*high)(intptr_t, intptr_t, intptr_t, intptr_t) = (void *)page;
+        CHECK((DWORD)high(NR_getpid, 0, 0, 0) == GetCurrentProcessId());
+        CHECK(high(NR_wait4, -1, 0, 0) == -10);   /* ECHILD: the kernel's own answer */
+    }
+#endif
+    /* the game, started without CreateProcess: fork + execve of this process's Linux program with the Linux
+     * environment; argv[1] is this program's Linux path */
+    DWORD clen, elen;
+    char *cmdl = slurp("Z:\\proc\\self\\cmdline", &clen), *env = slurp("Z:\\proc\\self\\environ", &elen);
+    CHECK(cmdl && env && clen > strlen(cmdl) + 1);
+    if (!cmdl || !env) return;
+    static char mode[] = "eos-game", flag[2];
+    flag[0] = on ? '1' : '0';
+    char *argv[] = { cmdl, cmdl + strlen(cmdl) + 1, mode, flag, NULL };
+    static char *envp[1024]; int n = 0;
+    for (char *p = env; p < env + elen && n < 1023; p += strlen(p) + 1) envp[n++] = p;
+    envp[n] = NULL;
+    fflush(stdout);
+    intptr_t pid = raw(NR_fork, 0, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        intptr_t fd = raw(NR_open, (intptr_t)"/proc/self/exe", 0, 0, 0, 0, 0);
+        if (fd != 3) raw(NR_dup2, fd, 3, 0, 0, 0, 0);
+        raw(NR_execve, (intptr_t)"/proc/self/exe", (intptr_t)argv, (intptr_t)envp, 0, 0, 0);
+        raw(NR_exit_group, 127, 0, 0, 0, 0, 0);
+    }
+    CHECK(pid > 0);
+    int status = -1;
+    CHECK(raw(NR_wait4, pid, (intptr_t)&status, 0, 0, 0, 0) == pid);
+    CHECK((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 42);
+    if (status != 42 << 8) printf("  the game process ended with wait status %#x\n", status);
+}
+
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "load") && i + 2 < argc) { cmd_load(argv[i + 1], argv[i + 2]); i += 2; }
+        else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }
+        else if (!strcmp(argv[i], "eos-parent") && i + 2 < argc) {
+            SetEnvironmentVariableA("UPLAY_ARGUMENTS", "-upc_arg \"x y\"");
+            SetEnvironmentVariableA("UPC_GAME_STARTER_RUNNING", "1");
+            CHECK(!linux_env("UPLAY_ARGUMENTS"));   /* the Windows environment is not the Linux one */
+            CHECK(run(argv[i + 1], argv[i + 2]) == 0);
+            i += 2;
+        }
+        else if (!strcmp(argv[i], "eos-boot") && i + 1 < argc) { cmd_eos_boot(argv[i + 1][0] == '1'); i++; }
+        else if (!strcmp(argv[i], "eos-game") && i + 1 < argc) {
+            /* a fresh Titania process: its Windows environment comes from the Linux one */
+            char v[64] = "";
+            DWORD n = GetEnvironmentVariableA("UPLAY_ARGUMENTS", v, sizeof v);
+            int ok = argv[i + 1][0] == '1' ? (n && !strcmp(v, "-upc_arg \"x y\"")) : (!n && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+            if (!ok) printf("FAIL eos-game: UPLAY_ARGUMENTS=%s\n", v);
+            /* bug: the inherited TITANIA_SPAWN_FD=3 made this process map and close descriptor 3, a file of the
+             * program that started it (F_GETFD: still open) */
+            if (raw(NR_fcntl, 3, 1, 0, 0, 0, 0) < 0) { printf("FAIL eos-game: descriptor 3 was closed\n"); ok = 0; }
+            return ok ? 42 : 1;
+        }
+        else if (!strcmp(argv[i], "be-game")) {
+            char orig[MAX_PATH] = "", self[MAX_PATH];
+            GetModuleFileNameA(NULL, self, MAX_PATH);
+            if (!GetEnvironmentVariableA("PROTON_ORIG_LAUNCHER_NAME", orig, MAX_PATH)) printf("BE GAME direct %s\n", strrchr(self, '\\') + 1);
+            else {
+                const char *base = strrchr(orig, '\\');
+                CHECK(base && !_stricmp(base + 1, "be_launcher.exe") && GetFileAttributesA(orig) != INVALID_FILE_ATTRIBUTES);
+                CHECK(!_stricmp(strrchr(self, '\\') + 1, "be_game.exe"));
+                /* the launcher's arguments, then BEArg */
+                CHECK(argc == i + 5 && !strcmp(argv[i + 1], "one") && !strcmp(argv[i + 2], "two words") && !strcmp(argv[i + 3], "-be") && !strcmp(argv[i + 4], "7"));
+                if (!fails) printf("BE GAME via belauncher\n");
+            }
+            fflush(stdout);
+            return fails;
+        }
+        else { printf("FAIL: bad command %s\n", argv[i]); fails++; }
+    }
+    if (!fails) printf("ANTICHEAT OK\n");
+    fflush(stdout);
+    return fails;
+}

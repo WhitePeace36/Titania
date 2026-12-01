@@ -1,0 +1,19 @@
+/* tests/anticheat.sh: a program whose version resource names it "BattlEye Launcher" (a stand-in, not that program) */
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Titania tests"
+      VALUE "FileDescription", "anti-cheat launcher stand-in"
+      VALUE "ProductName", "BattlEye Launcher"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

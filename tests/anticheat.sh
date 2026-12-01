@@ -1,0 +1,154 @@
+#!/bin/sh
+# Anti-cheat runtimes (src/anticheat.cpp) without any anti-cheat file: a scratch "game" with stand-in client DLLs, a
+# scratch Steam installation with a stand-in "Proton EasyAntiCheat Runtime" laid out like the real one
+# (steamapps/libraryfolders.vdf, appmanifest_1826330.acf, common/<installdir>/v2/lib64|lib32), a stand-in BattlEye
+# runtime, and tests/anticheat.c for the checks. What must hold: nothing happens without TITANIA_ANTICHEAT=1; the
+# bridge replaces the game's DLL only when the game ships the Linux library next to it and a valid runtime is found;
+# the legacy launcher keeps the game's DLL; the EOS bootstrapper starts in its directory with the two variables.
+# Run from the repository root: tests/anticheat.sh [build-dir]. Prints ANTICHEAT SH OK.
+cd "$(dirname "$0")/.." || exit 1
+B=${1:-build}
+R=$(cd "$B" && pwd)/titania
+T=$(mktemp -d "$(cd "$B" && pwd)/anticheat-test.XXXXXX") || exit 1
+trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+fails=0
+ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
+export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto
+unset WAYLAND_DISPLAY TITANIA_DLL_PATH TITANIA_ANTICHEAT PROTON_EAC_RUNTIME PROTON_BATTLEYE_RUNTIME PROTON_EAC_LAUNCHER_PROCESS TITANIA_DLLOVERRIDES UPLAY_ARGUMENTS UPC_GAME_STARTER_RUNNING
+export TITANIA_PREFIX="$T/prefix"; mkdir -p "$TITANIA_PREFIX"
+FIX=$(cd "$B" && pwd)/tests/anticheat_fix
+X=x64; LIB=lib64; WARCH=x86_64; BE=BEClient_x64; BELIB=lib64
+[ "$("$R" --version | grep -c i386)" -eq 1 ] && { X=x86; LIB=lib32; WARCH=i386; BE=BEClient; BELIB=lib; }
+w() { printf 'Z:%s' "$1" | tr / '\\'; }
+# run HOME-DIR [VAR=value...] -- program args...: in the tests directory, with that home and those variables
+run() { _h=$1; shift; _e=; while [ "$1" != -- ]; do _e="$_e $1"; shift; done; shift
+    (cd "$B/tests" && env HOME="$_h" $_e "$R" "$@" 2>"$T/err"); }
+
+# ---- the game: EasyAntiCheat/EasyAntiCheat_<arch>.dll with the Linux library (the opt-in); another without it
+G=$T/game/EasyAntiCheat; N=$T/game-no-optin/EasyAntiCheat; mkdir -p "$G" "$N" "$T/elsewhere"
+cp "$FIX/game.dll" "$G/EasyAntiCheat_$X.dll"; cp "$FIX/client.so" "$G/easyanticheat_$X.so"
+cp "$FIX/game.dll" "$N/EasyAntiCheat_$X.dll"
+cp "$FIX/game.dll" "$T/game/$BE.dll"
+DLL=$(w "$G/EasyAntiCheat_$X.dll"); NDLL=$(w "$N/EasyAntiCheat_$X.dll"); BEDLL=$(w "$T/game/$BE.dll")
+# ---- a runtime directory laid out like Steam app 1826330
+runtime() { mkdir -p "$1/v2/$LIB"; cp "$FIX/bridge.dll" "$1/v2/$LIB/easyanticheat_$X.dll"; cp "$FIX/bridge.so" "$1/v2/$LIB/easyanticheat_$X.so"; }
+RT=$T/runtime; runtime "$RT"
+# ---- Steam: the first library holds only the list, the runtime is installed in a second library
+steam() {  # HOME STATEFLAGS INSTALLDIR
+    _s=$1/.local/share/Steam/steamapps; _l=$1/library2/steamapps; mkdir -p "$_s" "$_l/common"
+    printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"apps"\n\t\t{\n\t\t\t"228980"\t\t"0"\n\t\t}\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"label"\t\t"a \\"quoted\\" label"\n\t}\n}\n' \
+        "$1/.local/share/Steam" "$1/library2" >"$_s/libraryfolders.vdf"
+    printf '"AppState"\n{\n\t"appid"\t\t"1826330"\n\t"name"\t\t"Proton EasyAntiCheat Runtime"\n\t"StateFlags"\t\t"%s"\n\t"installdir"\t\t"%s"\n\t"UserConfig"\n\t{\n\t\t"installdir"\t\t"nested keys are not the app\x27s"\n\t}\n}\n' \
+        "$2" "$3" >"$_l/appmanifest_1826330.acf"; }
+H=$T/home; steam "$H" 4 "Proton EasyAntiCheat Runtime"; runtime "$H/library2/steamapps/common/Proton EasyAntiCheat Runtime"
+EMPTY=$T/home-empty; mkdir -p "$EMPTY"
+
+# 1. off by default: the game's own DLL, whatever is installed; the log says how to turn the support on
+out=$(run "$H" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
+ck "without TITANIA_ANTICHEAT=1 nothing is redirected" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "TITANIA_ANTICHEAT=1" "$T/err" && ! grep -q "is served by" "$T/err"'
+out=$(run "$H" TITANIA_ANTICHEAT=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
+ck "TITANIA_ANTICHEAT=0 is off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$H" TITANIA_ANTICHEAT=yes PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
+ck "only TITANIA_ANTICHEAT=1 turns it on" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 2. on, runtime from PROTON_EAC_RUNTIME: the bridge, its Linux half beside it, the game's Linux library through it
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_EAC_RUNTIME="$RT/" -- anticheat.exe load "$DLL" bridge)
+ck "bridge from PROTON_EAC_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton EasyAntiCheat Runtime" "$T/err"'
+# 3. on, runtime found in the Steam libraries (second library, through libraryfolders.vdf and the app manifest)
+out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" bridge)
+ck "bridge from the Steam library" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "library2/steamapps/common/Proton EasyAntiCheat Runtime" "$T/err"'
+# 4. the developer did not opt in (no Linux library next to the DLL): the game's own DLL, as on Windows
+out=$(run "$H" TITANIA_ANTICHEAT=1 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$NDLL" native)
+ck "no Linux library next to the game's DLL: no bridge" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err"'
+# 5. opted in but no runtime anywhere: the game's own DLL and a hint
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" native)
+ck "no runtime: no bridge, a hint" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "Proton EasyAntiCheat Runtime not found" "$T/err"'
+# 6. runtimes that are not accepted
+mkdir -p "$T/not-a-runtime/v2/$LIB"; echo "not a PE file" >"$T/not-a-runtime/v2/$LIB/easyanticheat_$X.dll"
+for bad in "$T/not-a-runtime" "$T/nowhere" "relative/path" "$G"; do
+    out=$(run "$H" TITANIA_ANTICHEAT=1 PROTON_EAC_RUNTIME="$bad" -- anticheat.exe load "$DLL" native)
+    ck "PROTON_EAC_RUNTIME=$bad is not a runtime (and the Steam copy is not taken instead)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is not a Proton EasyAntiCheat Runtime" "$T/err"'
+done
+H2=$T/home-partial; steam "$H2" 1026 "Proton EasyAntiCheat Runtime"; runtime "$H2/library2/steamapps/common/Proton EasyAntiCheat Runtime"
+out=$(run "$H2" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" native)
+ck "a runtime Steam has not fully installed (StateFlags without 4)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+H3=$T/home-escape; steam "$H3" 4 "../../../outside"; runtime "$H3/outside"
+out=$(run "$H3" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" native)
+ck "an installdir that is a path out of steamapps/common" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+H4=$T/home-nofiles; steam "$H4" 4 "Proton EasyAntiCheat Runtime"; mkdir -p "$H4/library2/steamapps/common/Proton EasyAntiCheat Runtime/v2"
+out=$(run "$H4" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" native)
+ck "a manifest whose directory holds no bridge" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "has no Proton EasyAntiCheat Runtime" "$T/err"'
+H5=$T/home-garbage; steam "$H5" 4 "Proton EasyAntiCheat Runtime"; printf '"AppState" { "appid" "1826330" "StateFlags" "4" "installdir" "unterminated' >"$H5/library2/steamapps/appmanifest_1826330.acf"
+head -c 3000 /dev/urandom >"$H5/.local/share/Steam/steamapps/libraryfolders.vdf"
+out=$(run "$H5" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" native)
+ck "damaged Steam files" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 7. TITANIA_DLLOVERRIDES=...=n keeps the game's own DLL
+out=$(run "$H" TITANIA_ANTICHEAT=1 TITANIA_DLLOVERRIDES="easyanticheat_$X=n" -- anticheat.exe load "$DLL" native)
+ck "a native override wins" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 8. the legacy launcher (by its version resource) runs the game's own DLL; the game it starts gets the bridge.
+#    Another launcher's name changes nothing; PROTON_EAC_LAUNCHER_PROCESS in the environment marks a launcher too
+cp "$FIX/anticheat_launcher.exe" "$FIX/anticheat_other.exe" "$T/game/"; cp "$B/tests/anticheat.exe" "$T/game/game.exe"
+out=$(run "$H" TITANIA_ANTICHEAT=1 -- "$T/game/anticheat_launcher.exe" load "$DLL" native launch "game.exe load $DLL bridge")
+ck "EasyAntiCheat Launcher: own DLL in the launcher, bridge in the game" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+out=$(run "$H" TITANIA_ANTICHEAT=1 -- "$T/game/anticheat_other.exe" load "$DLL" bridge)
+ck "another product name is not the launcher" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$H" TITANIA_ANTICHEAT=1 PROTON_EAC_LAUNCHER_PROCESS=1 -- anticheat.exe load "$DLL" native)
+ck "PROTON_EAC_LAUNCHER_PROCESS in the environment" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 9. the EOS bootstrapper, by file name and by version resource: its own directory, the two variables in its Linux
+#    environment, Linux system calls from its code, the game started by fork+execve sees the variables. Off: none of it
+cp "$B/tests/anticheat.exe" "$T/game/start_protected_game.exe"; cp "$FIX/anticheat_eos.exe" "$T/game/eos_by_resource.exe"
+for boot in start_protected_game.exe eos_by_resource.exe; do
+    out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/$boot")\" eos-boot 1" "$(w "$T/elsewhere")")
+    ck "EOS bootstrapper $boot" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+done
+out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0" "$(w "$T/elsewhere")")
+ck "EOS bootstrapper with the switch off: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/anticheat_other.exe")\" eos-boot 0" "$(w "$T/elsewhere")")
+ck "another program is not the bootstrapper" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+# 10. BattlEye: the runtime's beclient bridge (laid out like Steam app 1161040: v1/lib64/wine/beclient_x64.dll and
+#     .so, the Linux client at the top) is preferred whenever the runtime is there (Proton's beclient=b,n); its Linux
+#     half finds the client through PROTON_BATTLEYE_RUNTIME, which Titania sets when it found the runtime in Steam
+BEL=$(printf %s "$BE" | tr A-Z a-z)
+beruntime() { mkdir -p "$1/v1/$BELIB/wine"; cp "$FIX/bridge.dll" "$1/v1/$BELIB/wine/$BEL.dll"; cp "$FIX/be_bridge.so" "$1/v1/$BELIB/wine/$BEL.so"; cp "$FIX/client.so" "$1/$BE.so"; }
+BR=$T/be-runtime; beruntime "$BR"
+HB=$T/home-be; mkdir -p "$HB/.local/share/Steam/steamapps/common"
+printf '"AppState"\n{\n\t"appid"\t\t"1161040"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"Proton BattlEye Runtime"\n}\n' >"$HB/.local/share/Steam/steamapps/appmanifest_1161040.acf"
+beruntime "$HB/.local/share/Steam/steamapps/common/Proton BattlEye Runtime"
+out=$(run "$HB" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" native)
+ck "BattlEye: off without the switch" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" bridge)
+ck "BattlEye: the bridge of PROTON_BATTLEYE_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton BattlEye Runtime" "$T/err"'
+out=$(run "$HB" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$BEDLL" bridge)
+ck "BattlEye: the runtime in the Steam library (no manifest list: the default library)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "steamapps/common/Proton BattlEye Runtime" "$T/err"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$BEDLL" native)
+ck "BattlEye: no runtime, the game's DLL" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" TITANIA_DLLOVERRIDES="beclient*=n" -- anticheat.exe load "$BEDLL" native)
+ck "BattlEye: a native override wins" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$(w "$T/elsewhere/$BE.dll")" none)
+ck "BattlEye: a DLL the game does not have stays not found" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 11. a game's "BattlEye Launcher" (by version resource): the builtin belauncher runs in its place, reads
+#     BattlEye/BELauncher.ini, starts the game with the launcher's arguments and BEArg, writes the status bytes 3 and 9;
+#     the original launcher never runs. Without the switch or without a runtime the game's launcher runs as it is
+mkdir -p "$T/game/BattlEye"; cp "$FIX/anticheat_belauncher.exe" "$T/game/be_launcher.exe"; cp "$B/tests/anticheat.exe" "$T/game/be_game.exe"
+printf '32BitExe=be_game.exe\r\n64BitExe=be_game.exe\r\nBEArg=-be 7\r\n' >"$T/game/BattlEye/BELauncher.ini"
+LCMD="\"$(w "$T/game/be_launcher.exe")\" be-game one \"two words\""
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
+ck "BattlEye launcher: builtin belauncher starts the game" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && ! printf "%s" "$out" | grep -q "BE GAME direct" && [ "$(printf "%s" "$out" | tr -d "\n" | tr "\003\011" "ST" | grep -c "S.*T.*BE GAME")" -eq 1 ] && [ "$(printf "%s" "$out" | grep -c "ANTICHEAT OK")" -eq 1 ]'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
+ck "BattlEye launcher as the program Titania is started with (Steam's launch option)" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && ! printf "%s" "$out" | grep -q "BE GAME direct"'
+out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
+ck "... and untouched without the switch" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
+out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
+ck "BattlEye launcher: untouched without the switch" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe launch "$LCMD")
+ck "BattlEye launcher: untouched without a runtime" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
+printf 'BEArg=-be 7\r\n' >"$T/game/BattlEye/BELauncher.ini"
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
+ck "belauncher: an ini that names no game: status 4, nothing started" '! printf "%s" "$out" | grep -q "BE GAME" && printf "%s" "$out" | tr "\004" "F" | grep -q "F" && grep -q "names no game executable" "$T/err"'
+printf '64BitExe=missing.exe\r\n32BitExe=missing.exe\r\n' >"$T/game/BattlEye/BELauncher.ini"
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD"); 
+ck "belauncher: a game that is not there: the launch fails, the error is the exit code" '! printf "%s" "$out" | grep -q "BE GAME" && grep -q "cannot start" "$T/err"'
+mv "$T/game/BattlEye" "$T/game/BattlEye.away"
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
+ck "belauncher: no BELauncher.ini: status 4" '! printf "%s" "$out" | grep -q "BE GAME" && grep -q "BELauncher.ini not found" "$T/err"'
+
+[ $fails -eq 0 ] && echo "ANTICHEAT SH OK"

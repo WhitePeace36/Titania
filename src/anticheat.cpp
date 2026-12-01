@@ -1,0 +1,399 @@
+/*
+ * Anti-cheat runtimes: Easy Anti-Cheat and BattlEye through the official Proton runtimes.
+ * EXPERIMENTAL and off unless TITANIA_ANTICHEAT=1 is set.
+ *
+ * How the vendors designed it for Linux (Steamworks "Proton" documentation; Valve's Wine,
+ * dlls/ntdll/unix/loadorder.c and loader.c):
+ *   EAC       The game developer opts in by shipping the Linux EAC client library next to the Windows one:
+ *             EasyAntiCheat_x64.dll + easyanticheat_x64.so (EasyAntiCheat_x86.dll + easyanticheat_x86.so;
+ *             a plain EasyAntiCheat.dll looks for easyanticheat_x64.so). Only then is the Windows DLL
+ *             replaced by the bridge of the "Proton EasyAntiCheat Runtime" (Steam app 1826330):
+ *             <runtime>/v2/lib64/easyanticheat_x64.dll (lib32: easyanticheat_x86.dll), a PE DLL with a
+ *             Linux half of the same name beside it (hosted by src/unixlib.cpp), which loads the game's
+ *             .so. Without the game's .so the game's own Windows DLL loads, as on Windows.
+ *   BattlEye  Enabled per title on BattlEye's side; locally the bridge of the "Proton BattlEye Runtime"
+ *             (Steam app 1161040), <runtime>/v1/lib64/wine/beclient_x64.dll (lib/wine/beclient.dll) with
+ *             its Linux half beside it, is preferred over the game's BEClient DLL whenever the runtime
+ *             is installed (Proton's "beclient=b,n"). The Linux half loads BattlEye's Linux client,
+ *             <runtime>/BEClient_x64.so (BEClient.so), which it finds through PROTON_BATTLEYE_RUNTIME.
+ *   Runtime   PROTON_EAC_RUNTIME / PROTON_BATTLEYE_RUNTIME (the variables Steam's Proton sets; a user may
+ *             set them), else the user's Steam installation: every library of
+ *             steamapps/libraryfolders.vdf, appmanifest_<id>.acf (fully installed), its installdir
+ *             under steamapps/common. Titania never ships or downloads a runtime.
+ *             A game's "BattlEye Launcher" (BEService's front end, by its version resource) is replaced by
+ *             the builtin system32\belauncher.exe below, which does what Proton's open-source belauncher
+ *             does: read BattlEye\BELauncher.ini, start the game with BEArg appended, report the
+ *             status bytes BattlEye's launcher writes (also when the launcher is the program Titania
+ *             is started with: process.cpp). The original's path travels in
+ *             PROTON_ORIG_LAUNCHER_NAME, the name the runtime's interface gives it.
+ *   Launchers Inside the legacy "EasyAntiCheat Launcher" process (the program's version resource says
+ *             so, or PROTON_EAC_LAUNCHER_PROCESS is in its environment) the game's own Windows DLL is
+ *             used; the game the launcher starts gets the bridge. The EOS bootstrapper
+ *             (start_protected_game.exe, "Easy Anti-Cheat Bootstrapper (EOS)") starts the game with Linux
+ *             system calls of its own, not CreateProcess: see tt_anticheat_launcher's caller in spawn.cpp.
+ *
+ * What this file does not do, on purpose: Titania does not present itself as Wine or Proton to anyone
+ * (no wine_get_version, no Wine registry keys or files), does not modify, hook or inspect anti-cheat
+ * code, and does not decide for the developer: without the developer's opt-in nothing is redirected.
+ * Whether the anti-cheat services accept a runtime that is not Proton is their decision; online use is
+ * at the user's own risk (docs/ANTICHEAT.md).
+ */
+#include "titania.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out);   /* version.cpp */
+
+namespace {
+
+enum { AC_EAC, AC_BATTLEYE, AC_COUNT };
+const struct runtime_desc { const char *env; const char *appid; const char *what; const char *dirs[2]; const char *probe[2]; } descs[AC_COUNT] = {
+    { "PROTON_EAC_RUNTIME", "1826330", "Proton EasyAntiCheat Runtime", { "/v2/lib32", "/v2/lib64" },
+      { "easyanticheat_x86.dll", "easyanticheat_x64.dll" } },
+    { "PROTON_BATTLEYE_RUNTIME", "1161040", "Proton BattlEye Runtime", { "/v1/lib/wine", "/v1/lib64/wine" },
+      { "beclient.dll", "beclient_x64.dll" } },
+};
+const char *const arch_windows = TT_64 ? "x86_64-windows" : "i386-windows";
+
+bool is_file(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
+bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
+/* the entry of dir whose name equals name without regard to case (the names come from Windows programs) */
+bool find_ci(const std::string &dir, const std::string &name, std::string &out)
+{
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    bool hit = false;
+    while (dirent *e = readdir(d)) if (!strcasecmp(e->d_name, name.c_str())) { out = dir + "/" + e->d_name; hit = true; break; }
+    closedir(d);
+    return hit && is_file(out);
+}
+/* a PE image for this architecture (the runtimes hold both; a wrong one is not a candidate) */
+bool pe_for_this_arch(const std::string &path)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t h[0x40]; uint8_t pe[6];
+    bool ok = pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z';
+    uint32_t off = 0;
+    if (ok) memcpy(&off, h + 0x3C, 4);
+    ok = ok && off < (1u << 28) && pread(fd, pe, sizeof pe, off) == (ssize_t)sizeof pe && !memcmp(pe, "PE\0\0", 4);
+    uint16_t machine = 0;
+    if (ok) memcpy(&machine, pe + 4, 2);
+    close(fd);
+    return ok && machine == (TT_64 ? 0x8664 : 0x014C);
+}
+/* the bridge DLL `file` in a runtime: Wine's builtin search over the runtime's directories
+ * (<dir>/<arch>-windows/<file>, <dir>/<file>) */
+bool bridge_in(const std::string &root, int kind, const std::string &file, std::string &out)
+{
+    for (const char *d : descs[kind].dirs)
+        for (const std::string &dir : { root + d + "/" + arch_windows, root + d })
+            if (find_ci(dir, file, out) && pe_for_this_arch(out)) return true;
+    return false;
+}
+/* a runtime directory is one that holds a bridge for this architecture */
+bool valid_runtime(const std::string &root, int kind)
+{
+    std::string p;
+    return !root.empty() && root[0] == '/' && is_dir(root) && bridge_in(root, kind, descs[kind].probe[TT_64 ? 1 : 0], p);
+}
+
+/* ---- Valve's text KeyValues (libraryfolders.vdf, appmanifest_*.acf): "key" "value" pairs and "key" { ... } */
+struct kv_pair { int depth; std::string key, value; };
+bool read_text(const std::string &path, std::string &out)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20);   /* these files are a few KiB */
+    if (ok) {
+        out.resize((size_t)st.st_size);
+        size_t got = 0;
+        while (got < out.size()) { ssize_t r = read(fd, &out[got], out.size() - got); if (r <= 0) break; got += (size_t)r; }
+        ok = got == out.size();
+    }
+    close(fd);
+    return ok;
+}
+std::vector<kv_pair> parse_kv(const std::string &s)
+{
+    std::vector<kv_pair> r;
+    int depth = 0;
+    std::string pending; bool have_key = false;
+    for (size_t i = 0; i < s.size();) {
+        char c = s[i];
+        if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') { while (i < s.size() && s[i] != '\n') i++; continue; }
+        if (c == '{') { depth++; have_key = false; i++; continue; }
+        if (c == '}') { if (depth) depth--; have_key = false; i++; continue; }
+        if (c != '"') { i++; continue; }
+        std::string tok;
+        for (i++; i < s.size() && s[i] != '"'; i++) {
+            if (s[i] == '\\' && i + 1 < s.size()) { char n = s[++i]; tok += n == 'n' ? '\n' : n == 't' ? '\t' : n; }
+            else tok += s[i];
+        }
+        if (i < s.size()) i++;                      /* the closing quote */
+        if (!have_key) { pending = tok; have_key = true; }
+        else { r.push_back({ depth, pending, tok }); have_key = false; }
+    }
+    return r;
+}
+/* the install directory of a Steam app in the user's Steam libraries, "" if it is not (fully) installed */
+std::string steam_app_dir(const char *appid, int kind)
+{
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/') return "";
+    std::string h = home;
+    std::vector<std::string> libs;
+    auto add = [&libs](const std::string &l) { for (auto &x : libs) if (x == l) return; libs.push_back(l); };
+    for (const std::string &steam : { h + "/.local/share/Steam", h + "/.steam/root", h + "/.steam/steam", h + "/.var/app/com.valvesoftware.Steam/data/Steam" }) {
+        std::string text;
+        if (!is_dir(steam + "/steamapps")) continue;
+        add(steam);
+        if (read_text(steam + "/steamapps/libraryfolders.vdf", text))
+            for (const kv_pair &p : parse_kv(text))
+                if (p.depth == 2 && !strcasecmp(p.key.c_str(), "path") && !p.value.empty() && p.value[0] == '/') add(p.value);
+    }
+    for (const std::string &lib : libs) {
+        std::string text, dir; bool installed = false;
+        if (!read_text(lib + "/steamapps/appmanifest_" + appid + ".acf", text)) continue;
+        for (const kv_pair &p : parse_kv(text)) {
+            if (p.depth != 1) continue;
+            if (!strcasecmp(p.key.c_str(), "installdir")) dir = p.value;
+            else if (!strcasecmp(p.key.c_str(), "StateFlags")) installed = atoi(p.value.c_str()) & 4;   /* k_EAppStateFullyInstalled */
+            else if (!strcasecmp(p.key.c_str(), "appid") && p.value != appid) { dir.clear(); break; }
+        }
+        /* a directory name, not a path: nothing outside steamapps/common */
+        if (!installed || dir.empty() || dir == "." || dir == ".." || dir.find('/') != std::string::npos) continue;
+        std::string root = lib + "/steamapps/common/" + dir;
+        if (valid_runtime(root, kind)) return root;
+        tt_log("anticheat: %s has no %s for this architecture\n", root.c_str(), descs[kind].what);
+    }
+    return "";
+}
+
+struct runtime_state { int state; std::string root; };   /* state: 0 not looked for, 1 found, -1 none (loader lock) */
+runtime_state runtimes[AC_COUNT];
+const std::string &runtime_root(int kind)
+{
+    runtime_state &r = runtimes[kind];
+    if (r.state) return r.root;
+    r.state = -1;
+    const runtime_desc &d = descs[kind];
+    const char *env = getenv(d.env);
+    if (env && *env) {
+        std::string root = env;
+        while (root.size() > 1 && root.back() == '/') root.pop_back();
+        if (valid_runtime(root, kind)) { r.root = root; r.state = 1; }
+        else tt_log("anticheat: %s=%s is not a %s (no bridge for this architecture there)\n", d.env, env, d.what);
+    } else {
+        r.root = steam_app_dir(d.appid, kind);
+        if (!r.root.empty()) r.state = 1;
+    }
+    if (r.state > 0) tt_log("anticheat: %s at %s (experimental)\n", d.what, r.root.c_str());
+    return r.root;
+}
+
+const char16_t product_name[] = u"ProductName";
+/* this process is the legacy EAC launcher: it runs the game's own Windows EAC DLL (loader lock) */
+bool eac_launcher_process(void)
+{
+    static int state;
+    if (state) return state > 0;
+    state = -1;
+    char *v = tt_env_get("PROTON_EAC_LAUNCHER_PROCESS");
+    if (v) { free(v); state = 1; return true; }
+    std::string name;
+    if (tt_main_module && tt_main_module->unix_path && tt_pe_version_string(tt_main_module->unix_path, product_name, name)
+        && name == "EasyAntiCheat Launcher") state = 1;
+    return state > 0;
+}
+void once(bool &flag, const char *fmt, const char *a, const char *b)
+{
+    if (flag) return;
+    flag = true;
+    tt_log(fmt, a, b);
+}
+
+} // namespace
+
+/* TITANIA_ANTICHEAT=1: the switch for everything in this file */
+bool tt_anticheat_enabled(void)
+{
+    static int state;   /* benign race: the same value every time */
+    if (!state) { const char *v = getenv("TITANIA_ANTICHEAT"); state = v && !strcmp(v, "1") ? 1 : -1; }
+    return state > 0;
+}
+
+/* process start (proton.cpp, single-threaded): with the switch on, the runtimes found in the Steam libraries are
+ * named in the Linux environment as Steam's Proton names them. The BattlEye bridge's Linux half reads
+ * PROTON_BATTLEYE_RUNTIME to find the BattlEye client library (<runtime>/BEClient_x64.so); child processes
+ * inherit both and skip the search. */
+void tt_anticheat_process_init(void)
+{
+    if (!tt_anticheat_enabled()) return;
+    tt::ScopedLock l(tt_loader_lock);
+    for (int kind = 0; kind < AC_COUNT; kind++) {
+        const std::string &root = runtime_root(kind);
+        if (!root.empty()) setenv(descs[kind].env, root.c_str(), 1);
+    }
+}
+
+/* loader.cpp (loader lock held): the bridge to load in place of an anti-cheat client DLL.
+ * lname: the DLL's lowercase name without .dll; found: the file the search found for it (the game's
+ * own DLL) or NULL. True with the bridge's path in out. */
+bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t n)
+{
+    bool eac = !strcmp(lname, "easyanticheat_x64") || !strcmp(lname, "easyanticheat_x86") || !strcmp(lname, "easyanticheat");
+    bool be = !eac && (!strcmp(lname, "beclient") || !strcmp(lname, "beclient_x64"));
+    if (!eac && !be) return false;
+    static bool hint_off, hint_runtime[AC_COUNT];
+    std::string bridge;
+    if (!found) return false;   /* a bridge stands in for a DLL the game has, never for a missing one */
+    if (eac) {
+        /* the developer's opt-in: the Linux EAC library next to the Windows one */
+        std::string dir = found, so;
+        size_t sl = dir.find_last_of('/');
+        dir = sl == std::string::npos ? "." : dir.substr(0, sl);
+        if (!find_ci(dir, std::string(!strcmp(lname, "easyanticheat") ? "easyanticheat_x64" : lname) + ".so", so)) return false;
+        if (!tt_anticheat_enabled()) {
+            once(hint_off, "anticheat: %s is next to %s: this game supports Easy Anti-Cheat on Linux through the Proton EasyAntiCheat Runtime. "
+                 "TITANIA_ANTICHEAT=1 turns Titania's experimental support on (see docs/ANTICHEAT.md first)\n", so.c_str(), found);
+            return false;
+        }
+        if (eac_launcher_process()) return false;
+    } else if (!tt_anticheat_enabled()) return false;
+    int kind = eac ? AC_EAC : AC_BATTLEYE;
+    const std::string &root = runtime_root(kind);
+    if (root.empty()) {
+        if (eac) once(hint_runtime[kind], "anticheat: %s not found: install it with Steam (app %s) or set its directory in the runtime's environment variable\n",
+                      descs[kind].what, descs[kind].appid);
+        return false;
+    }
+    if (!bridge_in(root, kind, std::string(lname) + ".dll", bridge)) return false;
+    if (bridge.size() >= n) return false;
+    memcpy(out, bridge.c_str(), bridge.size() + 1);
+    tt_log("anticheat: %s.dll is served by the %s (%s)\n", lname, descs[kind].what, bridge.c_str());
+    return true;
+}
+
+/* spawn.cpp: what kind of anti-cheat launcher a program about to be started is.
+ * 0 none (or the switch is off), 1 the legacy EAC launcher, 2 the EOS bootstrapper, 3 a BattlEye launcher
+ * (only when a BattlEye runtime is installed: without one the game's own launcher runs, as it always did) */
+int tt_anticheat_launcher(const char *unix_exe)
+{
+    if (!tt_anticheat_enabled() || !unix_exe) return 0;
+    const char *base = strrchr(unix_exe, '/');
+    base = base ? base + 1 : unix_exe;
+    if (!strcasecmp(base, "start_protected_game.exe")) return 2;
+    std::string name;
+    if (!tt_pe_version_string(unix_exe, product_name, name)) return 0;
+    if (name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
+    if (name == "EasyAntiCheat Launcher") return 1;
+    if (name == "BattlEye Launcher") {
+        tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
+        return runtime_root(AC_BATTLEYE).empty() ? 0 : 3;
+    }
+    return 0;
+}
+
+/* ---- system32\belauncher.exe (builtin_programs.cpp): stands in for a game's BattlEye launcher */
+namespace {
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+struct be_startup { DWORD cb; void *r[3]; DWORD d[8]; WORD w[2]; void *r2; HANDLE h[3]; };
+struct be_procinfo { HANDLE process, thread; DWORD pid, tid; };
+typedef BOOL (WINAPI *create_process_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, be_startup *, be_procinfo *);
+void be_status(unsigned char code) { if (write(1, &code, 1) < 0) { /* nobody listens */ } }
+std::u16string widen(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
+/* a value of BELauncher.ini: "Key=value" at the start of a line */
+bool ini_value(const std::string &text, const char *key, std::string &out)
+{
+    size_t kl = strlen(key);
+    for (size_t a = 0; a < text.size();) {
+        size_t e = text.find('\n', a);
+        if (e == std::string::npos) e = text.size();
+        if (!text.compare(a, kl, key)) {
+            out = text.substr(a + kl, e - a - kl);
+            while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+            return true;
+        }
+        a = e + 1;
+    }
+    return false;
+}
+}
+
+int tt_belauncher_main(void)
+{
+    be_status(0x3);                                             /* starting */
+    std::string orig, dir, text;
+    if (char *v = tt_env_get("PROTON_ORIG_LAUNCHER_NAME")) { orig = v; free(v); }
+    size_t sl = orig.find_last_of('\\');
+    if (sl != std::string::npos) dir = orig.substr(0, sl + 1);
+    /* BattlEye\BELauncher.ini next to the original launcher, else in the current directory */
+    bool have = false;
+    for (int pass = 0; pass < 2 && !have; pass++) {
+        if (pass) dir.clear();
+        char *u = tt_win_to_unix((dir + "Battleye\\BELauncher.ini").c_str());
+        have = u && read_text(u, text);
+        free(u);
+    }
+    if (!have) { tt_log("belauncher: BattlEye\\BELauncher.ini not found\n"); be_status(0x4); return 0; }
+    std::string exe32, exe64, be_arg, game;
+    bool has32 = ini_value(text, "32BitExe=", exe32), has64 = ini_value(text, "64BitExe=", exe64);
+    ini_value(text, "BEArg=", be_arg);
+    /* the launcher's arguments: "1 ..." installs and "4 ..." uninstalls the BattlEye service (nothing to do
+     * here), "-exe NAME" names the game */
+    for (int i = 1; i < tt_argc; i++) {
+        if (i == 1 && tt_argv[i][0] >= '0' && tt_argv[i][0] <= '9' && (atoi(tt_argv[i]) == 4 || atoi(tt_argv[i]) == 1)) return 0;
+        if (!strcmp(tt_argv[i], "-exe") && i + 1 < tt_argc) { game = tt_argv[i + 1]; break; }
+    }
+    if (game.empty()) game = has64 && !exe64.empty() ? exe64 : has32 ? exe32 : "";
+    if (game.empty()) { tt_log("belauncher: BELauncher.ini names no game executable\n"); be_status(0x4); return 0; }
+    auto create = k32<create_process_t>("CreateProcessW");
+    auto terminate = k32<BOOL (WINAPI *)(HANDLE, UINT)>("TerminateProcess");
+    auto close_handle = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
+    auto last_error = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    be_startup si = {}; si.cb = sizeof si;
+    be_procinfo pi = {};
+    HANDLE orig_process = nullptr;
+    if (!orig.empty()) {   /* the original launcher exists as a process while the game runs, suspended: it never runs */
+        std::u16string o = widen(orig);
+        if (!create((const WCHAR *)o.c_str(), nullptr, nullptr, nullptr, FALSE, 0x4 /* CREATE_SUSPENDED */, nullptr, nullptr, &si, &pi)) {
+            DWORD err = last_error();
+            tt_log("belauncher: cannot start the original launcher %s: error %u\n", orig.c_str(), (unsigned)err);
+            return (int)err;
+        }
+        close_handle(pi.thread);
+        orig_process = pi.process;
+    }
+    be_status(0x9);                                             /* launching the game */
+    /* the game's command line: its path (relative to the launcher's directory), this program's arguments, BEArg */
+    bool relative = !(game.size() > 1 && game[1] == ':') && game[0] != '\\' && game[0] != '/';
+    std::u16string cmd = u"\"" + widen((relative ? dir : std::string()) + game) + u"\"";
+    const char16_t *args = (const char16_t *)k32<const WCHAR *(WINAPI *)(void)>("GetCommandLineW")();
+    if (args) {                                                 /* past this program's own name */
+        if (*args == u'"') { for (args++; *args && *args != u'"'; args++) {} if (*args) args++; }
+        else while (*args && *args != u' ' && *args != u'\t') args++;
+        while (*args == u' ' || *args == u'\t') args++;
+        if (*args) { cmd += u' '; cmd += args; }
+    }
+    if (!be_arg.empty()) { cmd += u' '; cmd += widen(be_arg); }
+    std::vector<char16_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+    if (!create(nullptr, (WCHAR *)buf.data(), nullptr, nullptr, FALSE, 0x10 /* CREATE_NEW_CONSOLE */, nullptr, nullptr, &si, &pi)) {
+        DWORD err = last_error();
+        tt::U8 c((const WCHAR *)cmd.c_str());
+        tt_log("belauncher: cannot start %s: error %u\n", c.c_str(), (unsigned)err);
+        if (orig_process) terminate(orig_process, err);
+        be_status(0xA);                                         /* launch failed */
+        return (int)err;
+    }
+    close_handle(pi.thread);
+    k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.process, 0xFFFFFFFF);
+    close_handle(pi.process);
+    if (orig_process) { terminate(orig_process, 0); close_handle(orig_process); }
+    return 0;
+}

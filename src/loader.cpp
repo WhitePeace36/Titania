@@ -877,6 +877,7 @@ extern "C" void tt_sxs_flush(void);
 static __thread tt_module *sxs_importer;   /* the module whose imports are being resolved (its manifest names assemblies) */
 /* a bare DLL name: the assembly file an activation context redirects it to, else the search order */
 static bool find_dll(const char *name, char *out, size_t outsz);
+bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t n);   /* src/anticheat.cpp */
 extern int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block);   /* src/redist.cpp */
 extern int tt_redist_same_entry(const char *lname, const char *other);
 /* the program's static imports are being resolved (tt_load_exe): only then may a redistributable's
@@ -1394,9 +1395,25 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (find_dll(name, again, sizeof again)) snprintf(path, sizeof path, "%s", again);
         }
     }
+    /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; off without TITANIA_ANTICHEAT=1) */
+    char *stands_for = NULL;   /* the game's DLL a bridge is loaded for */
+    if (!only_builtin && ovr != 'n' && (lname[0] == 'e' || lname[0] == 'b')) {
+        char bridge[4096];
+        if (tt_anticheat_bridge(lname, have_file ? path : NULL, bridge, sizeof bridge)) {
+            if (have_file) stands_for = strdup(path);
+            snprintf(path, sizeof path, "%s", bridge);
+            have_file = true;
+        }
+    }
     if (have_file) {
         TT_TRACE("loading native %s from %s\n", name, path);
         m = map_pe(path, err);
+        if (m && stands_for) {
+            /* the module is the game's DLL to the program (GetModuleFileName: the bridge finds the game's Linux
+             * library next to that name); its file, and with it its Linux half, is the runtime's */
+            if (char *wp = tt_unix_to_win(stands_for)) { free(m->win_path); m->win_path = tt_u2w(wp, -1); free(wp); }
+        }
+        free(stands_for);
         if (m) {
             module_link(m);
             bool skip_imports = steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */

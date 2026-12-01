@@ -3,7 +3,7 @@
  *
  * CreateProcessW starts another titania (/proc/self/exe) with posix_spawn. The child gets:
  *   - the exact command line and the complete environment block through a shared page (memfd at
- *     fd 3, TITANIA_SPAWN_FD=3); it writes its 32-bit exit code back there
+ *     fd 3, TITANIA_SPAWN_FD=3:<inode of the page>); it writes its 32-bit exit code back there
  *   - stdin/stdout/stderr from STARTUPINFO's handles (STARTF_USESTDHANDLES) or the parent's
  *   - the working directory (Titania's current directory is the host's)
  * Every other descriptor is closed in the child: Titania handle values are per process, so
@@ -43,6 +43,7 @@ extern pthread_mutex_t tt_env_lock;
 
 tt_spawn_shared *tt_spawn_info;
 extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size);
+int tt_anticheat_launcher(const char *unix_exe);   /* src/anticheat.cpp: 2 = Easy Anti-Cheat's EOS bootstrapper */
 static bool need_crt_fds;   /* the C runtime descriptor table is restored after the inherited handles */
 constexpr uint32_t SPAWN_MAGIC = 0x54545350;   /* "PSTT" */
 constexpr DWORD STILL_ACTIVE_ = 259;
@@ -146,9 +147,15 @@ void tt_spawn_child_init(void)
     const char *fd_s = getenv("TITANIA_SPAWN_FD");
     if (!fd_s) return;
     int fd = atoi(fd_s);
+    const char *ino_s = strchr(fd_s, ':');
+    unsigned long long ino = ino_s ? strtoull(ino_s + 1, NULL, 10) : 0;
     unsetenv("TITANIA_SPAWN_FD");   /* not for our own children */
     struct stat st;
-    if (fstat(fd, &st) || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
+    /* "<fd>:<inode of the page>": only the page CreateProcess made for this process. A program that starts a
+     * process itself with the environment it was started with (the EOS anti-cheat bootstrapper: fork + execve
+     * with /proc/self/environ, which unsetenv does not change) passes the variable on; whatever is at that
+     * descriptor number there is not ours (bug: it was mapped and closed) */
+    if (!ino_s || fstat(fd, &st) || (unsigned long long)st.st_ino != ino || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
@@ -405,6 +412,30 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
         cwd = x; free(x);
     }
+    /* Easy Anti-Cheat's EOS bootstrapper (start_protected_game.exe; only with TITANIA_ANTICHEAT=1, src/anticheat.cpp)
+     * starts the game with Linux system calls of its own instead of CreateProcess, from the directory it runs in
+     * and with its Linux environment. So it runs in its own directory (the game's), as under Proton, and the two
+     * variables Ubisoft's launcher sets for the game in the Windows environment go into its Linux environment. */
+    int ac_launcher = tt_anticheat_launcher(exe.c_str());
+    bool eos_bootstrapper = ac_launcher == 2;
+    ws envb = env ? env_block_from(env, flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) : env_block_of_parent();
+    /* a game's BattlEye launcher: the builtin belauncher.exe runs in its place (src/anticheat.cpp) and gets the
+     * original's path in PROTON_ORIG_LAUNCHER_NAME; belauncher itself and what it starts already have the variable */
+    if (ac_launcher == 3) {
+        static const char16_t var[] = u"PROTON_ORIG_LAUNCHER_NAME=";
+        bool from_belauncher = false;
+        for (const char16_t *p = envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1)
+            if (!std::char_traits<char16_t>::compare(p, var, sizeof var / 2 - 1)) from_belauncher = true;
+        std::string stub = std::string(tt_prefix) + "/drive_c/windows/system32/belauncher.exe";
+        char *orig = from_belauncher ? NULL : tt_unix_to_win(exe.c_str());
+        if (orig && is_pe(stub)) {
+            envb.insert(envb.size() - 1, ws(var) + Wu(orig) + ws(1, u'\0'));
+            if (envb.size() > 1 && envb[0] == u'\0') envb.erase(0, 1);   /* the block was empty: no leading terminator */
+            exe = stub;
+        }
+        free(orig);
+    }
+    if (eos_bootstrapper) { size_t sl = exe.find_last_of('/'); if (sl != std::string::npos && sl) cwd = exe.substr(0, sl); }
 
     /* inherited handles: the explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST or every inheritable one */
     std::vector<tt_inherit_entry> inh;
@@ -434,7 +465,6 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     }
 
     /* the shared page */
-    ws envb = env ? env_block_from(env, flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) : env_block_of_parent();
     uint32_t hdr = (sizeof(tt_spawn_shared) + 15) & ~15u;
     uint32_t inh_off = (hdr + (uint32_t)(cmd.size() + 1) * 2 + (uint32_t)envb.size() * 2 + 7) & ~7u;
     uint32_t r2_size = si && si->cbReserved2 && si->lpReserved2 ? si->cbReserved2 : 0;
@@ -488,8 +518,33 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
 
     std::vector<char *> envp;
-    for (char **e = environ; *e; e++) if (strncmp(*e, "TITANIA_SPAWN_FD=", 17)) envp.push_back(*e);
-    char spawn_fd[] = "TITANIA_SPAWN_FD=3";
+    std::vector<std::string> synced;   /* owns the strings added for the EOS bootstrapper */
+    static const char *const eos_vars[] = { "UPLAY_ARGUMENTS", "UPC_GAME_STARTER_RUNNING" };
+    if (eos_bootstrapper)
+        for (const char *name : eos_vars) {
+            ws key = Wu(name);
+            for (const char16_t *p = envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1) {
+                size_t n = std::char_traits<char16_t>::length(p);
+                if (n <= key.size() || p[key.size()] != u'=') continue;
+                size_t i = 0;
+                auto up = [](char16_t c) { return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c; };   /* names are case-insensitive */
+                for (; i < key.size(); i++) if (up(p[i]) != up(key[i])) break;
+                if (i < key.size()) continue;
+                tt::U8 val((const WCHAR *)(p + key.size() + 1));
+                synced.push_back(std::string(name) + "=" + val.c_str());
+                break;
+            }
+        }
+    auto is_eos_var = [&](const char *e) {
+        if (!eos_bootstrapper) return false;
+        for (const char *name : eos_vars) { size_t l = strlen(name); if (!strncmp(e, name, l) && e[l] == '=') return true; }
+        return false;
+    };
+    for (char **e = environ; *e; e++) if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && !is_eos_var(*e)) envp.push_back(*e);
+    for (std::string &v : synced) envp.push_back(v.data());
+    char spawn_fd[64];
+    struct stat mst;
+    snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);
     envp.push_back(spawn_fd); envp.push_back(NULL);
     char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
     if (sl <= 0) { close_std_tmp(); tt_set_last_error(ERROR_FILE_NOT_FOUND); munmap(sh, size); close(mfd); return FALSE; }

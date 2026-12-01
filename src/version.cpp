@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <wctype.h>
 #include <algorithm>
@@ -32,9 +33,18 @@ bool read_file(const char *path, std::vector<uint8_t> &out)
     close(fd);
     return got == out.size();
 }
-template <class T> bool rd(const std::vector<uint8_t> &f, size_t off, T *v) { if (off + sizeof(T) > f.size()) return false; memcpy(v, f.data() + off, sizeof(T)); return true; }
+/* a file's bytes: read into memory, or mapped */
+struct bytes {
+    const uint8_t *p; size_t n;
+    bytes(const std::vector<uint8_t> &v) : p(v.data()), n(v.size()) {}
+    bytes(const uint8_t *p_, size_t n_) : p(p_), n(n_) {}
+    size_t size() const { return n; }
+    const uint8_t *data() const { return p; }
+    uint8_t operator[](size_t i) const { return p[i]; }
+};
+template <class T> bool rd(const bytes &f, size_t off, T *v) { if (off > f.size() || sizeof(T) > f.size() - off) return false; memcpy(v, f.data() + off, sizeof(T)); return true; }
 /* the file offset of an RVA */
-bool rva_to_off(const std::vector<uint8_t> &f, uint32_t sec_off, int nsec, uint32_t rva, size_t *off)
+bool rva_to_off(const bytes &f, uint32_t sec_off, int nsec, uint32_t rva, size_t *off)
 {
     for (int i = 0; i < nsec; i++) {
         uint32_t vaddr, vsize, raw, rawsize;
@@ -45,7 +55,7 @@ bool rva_to_off(const std::vector<uint8_t> &f, uint32_t sec_off, int nsec, uint3
     }
     return false;
 }
-bool version_resource(const std::vector<uint8_t> &f, std::vector<uint8_t> &out)
+bool version_resource(const bytes &f, std::vector<uint8_t> &out)
 {
     uint32_t pe; uint16_t nsec, optsize, magic;
     if (f.size() < 64 || f[0] != 'M' || f[1] != 'Z' || !rd(f, 0x3C, &pe) || !rd(f, pe + 6, &nsec) || !rd(f, pe + 20, &optsize) || !rd(f, pe + 24, &magic)) return false;
@@ -72,8 +82,8 @@ bool version_resource(const std::vector<uint8_t> &f, std::vector<uint8_t> &out)
     if (!find(root, true, 16, &t) || !find(t, false, 0, &n) || !find(n, false, 0, &l)) return false;
     uint32_t data_rva, data_size;
     size_t data_off;
-    if (!rd(f, l, &data_rva) || !rd(f, l + 4, &data_size) || !rva_to_off(f, sec_off, nsec, data_rva, &data_off) || data_off + data_size > f.size()) return false;
-    out.assign(f.begin() + (long)data_off, f.begin() + (long)(data_off + data_size));
+    if (!rd(f, l, &data_rva) || !rd(f, l + 4, &data_size) || !rva_to_off(f, sec_off, nsec, data_rva, &data_off) || data_off > f.size() || data_size > f.size() - data_off) return false;
+    out.assign(f.data() + data_off, f.data() + data_off + data_size);
     return true;
 }
 
@@ -203,6 +213,49 @@ bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val
     *val = v.value; *len = v.vlen; *text = v.type == 1;
     return true;
 }
+}
+
+/* anticheat.cpp: a string of the first string table of a PE file's version resource ("ProductName"), as
+ * GetFileVersionInfo + VerQueryValue("\\StringFileInfo\\<first translation>\\<key>") give it. The file is
+ * mapped, not read: programs can be large. False: no such file, resource or string. */
+bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out)
+{
+    out.clear();
+    int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 64) { close(fd); return false; }
+    size_t n = (size_t)st.st_size;
+    void *m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return false;
+    std::vector<uint8_t> block;
+    bool ok = version_resource(bytes((const uint8_t *)m, n), block);
+    munmap(m, n);
+    uint16_t total = 0;
+    if (ok && block.size() >= 6) memcpy(&total, block.data(), 2);
+    if (!ok || total < 6 || total > block.size()) return false;
+    view root, sfi, table, str;
+    const uint8_t *end = block.data() + total;
+    if (!parse(block.data(), end, &root)) return false;
+    auto child = [](const view &parent, const char16_t *want, view *found) {   /* want NULL: the first child */
+        const uint8_t *c = parent.children, *cend = parent.p + parent.len;
+        while (c + 6 <= cend) {
+            view cv;
+            if (!parse(c, cend, &cv)) return false;
+            if (!want || key_eq(cv.key, want)) { *found = cv; return true; }
+            c += (cv.len + 3) & ~3;
+        }
+        return false;
+    };
+    if (!child(root, u"StringFileInfo", &sfi) || !child(sfi, nullptr, &table) || !child(table, key, &str) || str.type != 1 || str.value > str.p + str.len) return false;
+    const char16_t *v = (const char16_t *)str.value;
+    size_t max = (size_t)(str.p + str.len - str.value) / 2, len = 0;
+    while (len < max && len < str.vlen && v[len]) len++;
+    std::u16string w(v, len);
+    tt::U8 u((const WCHAR *)w.c_str());
+    out = u.c_str();
+    return true;
 }
 
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)

@@ -3202,6 +3202,34 @@ int main(int argc, char **argv)
         return 2;
     }
     if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
+    /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
+     * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; only with TITANIA_ANTICHEAT=1
+     * and a BattlEye runtime). The original's path goes along as a Z: path */
+    {
+        extern int tt_anticheat_launcher(const char *unix_exe);
+        extern void tt_builtin_programs_install(const char *prefix);
+        char real[PATH_MAX];
+        if (!getenv("PROTON_ORIG_LAUNCHER_NAME") && !getenv("TITANIA_SPAWN_FD") && tt_anticheat_launcher(exe_path) == 3 && realpath(exe_path, real)) {
+            const char *p = getenv("TITANIA_PREFIX");
+            char buf[PATH_MAX], stub[PATH_MAX + 64];
+            if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+            mkdirs(p);
+            snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
+            mkdirs(stub);
+            tt_builtin_programs_install(p);
+            snprintf(stub, sizeof stub, "%s/drive_c/windows/system32/belauncher.exe", p);
+            std::string orig = std::string("Z:") + real;
+            for (char &c : orig) if (c == '/') c = '\\';
+            setenv("PROTON_ORIG_LAUNCHER_NAME", orig.c_str(), 1);
+            std::vector<char *> nargv;
+            nargv.push_back(argv[0]); nargv.push_back((char *)"--"); nargv.push_back(stub);
+            for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
+            nargv.push_back(nullptr);
+            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
+        }
+    }
     run_in_other_runtime(argv, exe_path);
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
