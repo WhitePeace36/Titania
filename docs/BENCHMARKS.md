@@ -7,6 +7,44 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-01: QueryPerformanceCounter on CLOCK_BOOTTIME
+
+QPC moved from CLOCK_MONOTONIC to CLOCK_BOOTTIME (it counts host suspend, as on Windows; §5
+"Clocks" in ARCHITECTURE.md). Both are vDSO clocks here. Where a CLOCK_MONOTONIC time stamp goes
+out as a QPC value (DwmGetCompositionTimingInfo, calibrated Vulkan timestamps) the suspended time
+is added, and the cached value is checked against the clocks in the call: one more vDSO read.
+
+Minimum of 15 rounds (2M calls each) per run, pinned to one CPU, SCHED_OTHER nice 0, load 11-16 on
+14 vCPUs (other agents building), base (origin/main b28927f) and new alternated four times per row
+group (three or two for the converted calls); ranges are the per-run minimums. One i386 run of the
+new binary had a slow median on every row (another agent's burst); its minimums are in range.
+
+| ns/call | x86-64 before | x86-64 after | i386 before | i386 after |
+|---|---|---|---|---|
+| QueryPerformanceCounter | 25.5-26.5 | 24.7-25.0 | 34.7-34.9 | 34.1-34.4 |
+| GetTickCount64 | 26.2-27.1 | 26.2-26.5 | 38.4-38.6 | 35.9-36.3 |
+| QueryInterruptTime (page) | 2.2 | 2.2 | 3.4 | 3.4 |
+| QueryInterruptTimePrecise | 25.6-26.1 | 25.1-26.2 | 35.5-35.6 | 34.1-34.3 |
+| DwmGetCompositionTimingInfo | 43.1-43.4 | 64.9-66.2 | 98.1-98.5 | 136.0-137.5 |
+| vkGetCalibratedTimestampsKHR, QPC domain (RADV) | 91.2-91.6 | 115.3-115.4 | 167.7-169.2 | 207.1-208.0 |
+
+(A third x86-64 pair of the converted calls ran under a load burst on both sides, 52.7 -> 65.7 and
+101.0 -> 118.9 ns, and is left out.)
+
+QPC costs the same on its new clock (the vDSO serves both alike); the tick count and the interrupt
+time were already on CLOCK_BOOTTIME and do not change (the i386 GetTickCount64 gain is reproducible
+here but not explained by this series). The two converted calls pay +22 ns (x86-64)
+and +38 ns (i386) for the check (one CLOCK_BOOTTIME read through the vDSO, compared against the
+cached bias). They are made at most a few times per frame, and the check is what makes the first
+conversion after a resume right: a variant in which the tick updater published the value and
+conversions only loaded it measured the same as before the series (39.6-41.9 and 83.1-87.9 ns on
+x86-64) but converted with the old value for up to a tick after a resume (0.5-0.9 ms at the 1 ms
+tick, hundreds to thousands of calibrations in a tight loop), and never recovered when clock reads
+are slow (hpet). Earlier runs (another harness, best of 21) for rows that do not convert:
+NtQueryPerformanceCounter 23.4-25.1 -> 23.8-24.9, RtlQueryPerformanceCounter 25.3-27.2 ->
+25.5-26.5, MFGetSystemTime 23.3-24.5 -> 23.3-24.3 ns: within noise. IAudioClock positions and
+Windows.Gaming.Input time stamps swap one clock read for another (not measured separately).
+
 ## 2026-12-01: SetCursorPos with the pointer warp
 
 Same VM (14 vCPUs, load 11-25 from other agents), private `kwin_wayland --virtual` per run, a
