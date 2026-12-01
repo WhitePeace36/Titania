@@ -117,6 +117,7 @@ run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; Pl
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
 run "mci (mciSendString/Command: waveaudio, sequencer, mpegvideo, cdaudio; parser errors, notifications, auto-open, sysinfo)" "MCI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin ../titania mci.exe
 run "midi with a stalled server (due events leave the ring: senders never wait, close/reset at once)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=500:4000 ../titania midi.exe stall
+run "midi dump across a stalled server (lost time is silence in it: hits keep their distance)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=600:500 TITANIA_MIDI_DUMP=midi_dump_stall.wav ../titania midi.exe stalldump
 if [ "$B" = build32 ]; then FSL="/usr/lib32/libfluidsynth.so.3 /usr/lib/i386-linux-gnu/libfluidsynth.so.3"; else FSL="/usr/lib/libfluidsynth.so.3 /usr/lib/x86_64-linux-gnu/libfluidsynth.so.3"; fi
 fsl=; for f in $FSL; do [ -e "$f" ] && fsl=$f; done
 if [ -n "$fsl" ]; then

@@ -13,7 +13,7 @@
  * server's quantum is larger) and starts at 50 ms latency, growing it if an event arrives late.
  * When nothing has sounded for 2 s the stream stops until the next event. SysEx GM/GS/XG
  * resets and master volume are handled here (at their frame), other SysEx goes to the engine.
- * midiOutSetVolume scales the output (left/right words, ramped); the mapper reports 0xFFFFFFFF
+ * midiOutSetVolume scales the output (left/right words, ramped over 5 ms while notes sound); the mapper reports 0xFFFFFFFF
  * until set, as Windows' does. A lost device is reopened on the new default endpoint.
  *
  * midiOutLongMsg is synchronous: the header is DONE (MOM_DONE) when the call returns.
@@ -178,13 +178,15 @@ struct Clock {
     bool valid = false;
     double t0 = 0, ema = 0;
     uint64_t last = 0;
-    void update(uint64_t now, uint64_t consumed, unsigned rate)
+    /* returns the frames the server lost when a stall snaps the clock (time that passed without the
+     * server taking anything: underrun silence, or a process that was not scheduled), else 0 */
+    double update(uint64_t now, uint64_t consumed, unsigned rate)
     {
         double err = valid ? ((double)now - t0) * rate / 1e7 - (double)consumed : 0;   /* frames ahead of the server */
         double stall = rate * 0.25;   /* (not -rate: unsigned) */
         if (!valid || err > stall || err < -stall) {
             t0 = (double)now - (double)consumed * 1e7 / rate; ema = 0; last = now; valid = true;
-            return;
+            return err > 0 ? err : 0;
         }
         ema += (err - ema) * 0.02;
         double max_step = (double)(now - last) * 0.002, band = rate / 1000.0;   /* 2 ms/s, 1 ms */
@@ -196,6 +198,7 @@ struct Clock {
             t0 += step;
             ema -= step * rate / 1e7;
         }
+        return 0;
     }
     double frame_of(uint64_t stamp, unsigned rate) const { return ((double)stamp - t0) * rate / 1e7; }
 };
@@ -252,16 +255,12 @@ DWORD WINAPI render_thread(void *)
         for (unsigned done = 0; done < g.rate / 20; done += 512) g.engine->render(discard, 512);
         g.r.store(g.w.load());   /* nothing from an earlier session */
     }
-    {
-        std::lock_guard<std::mutex> l(g.life);
-        g.init_hr = hr;
-        g.ready = true;
-    }
-    g.cv.notify_all();
-    if (hr != S_OK) return 1;
-    void *mmcss = tt_mmcss_begin("Pro Audio");   /* realtime only now, after the SoundFont load */
+    /* realtime only after the SoundFont load, and before midiOutOpen returns: the scheduling broker
+     * (a D-Bus round trip) and the dump file run before midiOutOpen returns, so the notes an
+     * application sends right after the open do not wait behind them */
+    void *mmcss = hr == S_OK ? tt_mmcss_begin("Pro Audio") : nullptr;
     int dump = -1;
-    if (const char *path = getenv("TITANIA_MIDI_DUMP")) {
+    if (const char *path = hr == S_OK ? getenv("TITANIA_MIDI_DUMP") : nullptr) {
         dump = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (dump >= 0) {   /* a WAV header with open-ended sizes: float stereo at the stream's rate */
             uint8_t h[44] = { 'R', 'I', 'F', 'F', 0xFF, 0xFF, 0xFF, 0xFF, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 3, 0, 2, 0 };
@@ -272,11 +271,30 @@ DWORD WINAPI render_thread(void *)
             if (write(dump, h, 44) != 44) { close(dump); dump = -1; }
         }
     }
+    uint32_t vol_cur = g.volume.load();   /* midiOutSetVolume: from here on its events, applied at their frames */
+    {
+        std::lock_guard<std::mutex> l(g.life);
+        g.init_hr = hr;
+        g.ready = true;
+    }
+    g.cv.notify_all();
+    if (hr != S_OK) return 1;
+    /* the dump is a timeline: time the server lost (a stall, an underrun, a process that was not
+     * scheduled, a stopped idle stream) is written as silence, so dump frame n is heard n / rate
+     * after the session's first block (bug: lost time was missing, and tests that compare the dump
+     * with the times they sent events at failed after any process stall) */
+    auto dump_gap = [&](double frames) {
+        static const float zero[2 * 512] = {};
+        for (uint64_t left = frames > 0 ? (uint64_t)frames : 0; left && dump >= 0;) {
+            uint32_t k = left < 512 ? (uint32_t)left : 512;
+            if (write(dump, zero, (size_t)k * 8) < 0) { close(dump); dump = -1; }
+            left -= k;
+        }
+    };
     bool stats_on = getenv("TITANIA_MIDI_STATS") != nullptr;
     Stats st;
     static uint8_t scratch[MAX_SYSEX];
-    float master = 1.0f, gl_prev = 1.0f, gr_prev = 1.0f;
-    uint32_t vol_cur = g.volume.load();   /* midiOutSetVolume, applied at its event's frame */
+    float master = 1.0f;
     tt_midi::Engine *e = g.engine;
     const unsigned rate = g.rate;
     /* fill: how far ahead the thread keeps the stream queued. It starts at 20 ms and grows by 5 ms
@@ -294,16 +312,26 @@ DWORD WINAPI render_thread(void *)
     float *out = nullptr;
     uint32_t pos = 0, seg = 0;
     bool in_block = false;
-    /* gains: midiOutSetVolume ramps across a segment (no zipper noise on fades); a master volume
-     * SysEx steps at its own frame */
+    /* the output gain (midiOutSetVolume x master volume). midiOutSetVolume ramps over 5 ms from its
+     * own frame while voices sound (no zipper noise on fades) and steps when nothing sounds; a master
+     * volume SysEx steps at its frame. (bug: the ramp ran from the volume event to the end of the
+     * render block, so notes sent right after midiOutSetVolume(0) still sounded at up to the old
+     * level; the tests only passed when the render thread happened to read the new volume first) */
+    struct { float l = 1, r = 1, dl = 0, dr = 0, tl = 1, tr = 1; uint32_t left = 0; } gv;
+    auto set_gain = [&](bool ramp) {
+        gv.tl = (float)(vol_cur & 0xFFFF) / 65535.0f * master; gv.tr = (float)(vol_cur >> 16) / 65535.0f * master;
+        if (ramp && (gv.tl != gv.l || gv.tr != gv.r)) {
+            gv.left = rate / 200;
+            gv.dl = (gv.tl - gv.l) / gv.left; gv.dr = (gv.tr - gv.r) / gv.left;
+        } else { gv.l = gv.tl; gv.r = gv.tr; gv.left = 0; }
+    };
+    set_gain(false);
     auto gain = [&](uint32_t from, uint32_t to) {
-        uint32_t vol = vol_cur;
-        float gl = (float)(vol & 0xFFFF) / 65535.0f * master, gr = (float)(vol >> 16) / 65535.0f * master;
-        if (to > from && (gl != 1.0f || gr != 1.0f || gl_prev != 1.0f || gr_prev != 1.0f)) {
-        float dl = (gl - gl_prev) / (to - from), dr = (gr - gr_prev) / (to - from), a = gl_prev, b = gr_prev;
-        for (UINT32 i = from; i < to; i++) { a += dl; b += dr; out[2 * i] *= a; out[2 * i + 1] *= b; }
+        if (!gv.left && gv.l == 1.0f && gv.r == 1.0f) return;
+        for (uint32_t i = from; i < to; i++) {
+            if (gv.left) { gv.l += gv.dl; gv.r += gv.dr; if (!--gv.left) { gv.l = gv.tl; gv.r = gv.tr; } }
+            out[2 * i] *= gv.l; out[2 * i + 1] *= gv.r;
         }
-        gl_prev = gl; gr_prev = gr;
     };
     auto apply_event = [&](uint8_t type, uint32_t r, uint32_t len) {
         switch (type) {
@@ -312,10 +340,9 @@ DWORD WINAPI render_thread(void *)
             ring_get(r + EV_HDR, scratch, len);
             float before = master;
             apply_sysex(e, scratch, len, &master);
-            if (master != before && in_block) {
-                float now_m = master;
-                master = before; gain(seg, pos); seg = pos; master = now_m;
-                gl_prev = (float)(vol_cur & 0xFFFF) / 65535.0f * master; gr_prev = (float)(vol_cur >> 16) / 65535.0f * master;
+            if (master != before) {
+                if (in_block) { gain(seg, pos); seg = pos; }
+                set_gain(false);
             }
             break;
         }
@@ -323,6 +350,7 @@ DWORD WINAPI render_thread(void *)
         case EV_VOLUME:
             if (in_block) { gain(seg, pos); seg = pos; }
             ring_get(r + EV_HDR, &vol_cur, 4);
+            set_gain(in_block && e->active_voices());
             break;
         case EV_RELEASE: {
             uint8_t bits[16 * 16 + 2];
@@ -370,6 +398,7 @@ DWORD WINAPI render_thread(void *)
             g.idle.store(false);
             clk.valid = false;
             ss.client->Start();
+            dump_gap((double)(tt_monotonic_100ns() - idle_since) * rate / 1e7);   /* idle_since: when it stopped */
             idle_since = 0;
         } else wait(g.event, 20);
         uint64_t t0 = tt_monotonic_100ns();
@@ -401,7 +430,7 @@ DWORD WINAPI render_thread(void *)
             continue;
         }
         noroom_since = 0; last_discard = t0;
-        clk.update(t0, written - pad, rate);
+        dump_gap(clk.update(t0, written - pad, rate));
         out = (float *)buf;
         pos = 0; seg = 0; in_block = true;
         bool any = false;
@@ -440,7 +469,7 @@ DWORD WINAPI render_thread(void *)
         if (!silent) { if (room > pos) e->render(out + 2 * pos, room - pos); }
         uint64_t sdt = tt_monotonic_100ns() - s0;
         if (!silent) gain(seg, room);
-        else { uint32_t vol = vol_cur; gl_prev = (float)(vol & 0xFFFF) / 65535.0f * master; gr_prev = (float)(vol >> 16) / 65535.0f * master; }
+        else set_gain(false);
         uint64_t dt = tt_monotonic_100ns() - t0;   /* the dump (a debug aid) is not counted */
         if (dump >= 0) {
             if (silent) memset(out, 0, (size_t)room * 8);
@@ -457,7 +486,7 @@ DWORD WINAPI render_thread(void *)
             else if (t0 - idle_since > 20000000) {
                 g.idle.store(true);
                 if (g.r.load() != g.w.load()) g.idle.store(false);   /* an event raced in */
-                else ss.client->Stop();
+                else { ss.client->Stop(); idle_since = t0 + (uint64_t)pad * 10000000 / rate; }   /* silent from here (dump_gap) */
             }
         } else idle_since = 0;
     }

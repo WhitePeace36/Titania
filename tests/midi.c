@@ -14,8 +14,42 @@
 #include <windows.h>
 #include <mmsystem.h>
 
-static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+/* ------------------------------------------------------------------ process stalls */
+/* a watcher thread wakes every 5 ms and records the largest gap between its wake-ups: a process the
+ * scheduler held back (a loaded machine) renders and sends late, and a short sound test cannot
+ * judge what it then hears (the synthesiser resumes where it stopped, the senders' Sleeps end at
+ * once). The sound tests are repeated (up to 3 runs) when one failed in a run during which the
+ * process stood still for 40 ms or more; a wrong result without such a stall fails as before. */
+static volatile LONG stall_max_ms;
+static DWORD WINAPI stall_watch(void *arg)
+{
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    for (;;) {
+        Sleep(5);
+        QueryPerformanceCounter(&b);
+        LONG gap = (LONG)((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart) - 5;
+        if (gap > stall_max_ms) stall_max_ms = gap;
+        a = b;
+    }
+    return 0;
+}
+static int fails;
+static void retry_on_stall(void (*fn)(void), const char *what)
+{
+    static HANDLE watcher;
+    if (!watcher) { timeBeginPeriod(1); watcher = CreateThread(NULL, 0, stall_watch, NULL, 0, NULL); Sleep(20); }
+    for (int run = 1; ; run++) {
+        int before = fails;
+        stall_max_ms = 0;
+        fn();
+        if (fails == before || stall_max_ms < 40 || run == 3) return;
+        printf("midi: %s run %d void: the process was held back %ld ms; repeated\n", what, run, (long)stall_max_ms);
+        fails = before;
+    }
+}
 
 /* ------------------------------------------------------------------ callbacks */
 static volatile LONG cb_open, cb_close, cb_done, cb_pos;
@@ -113,7 +147,9 @@ static const BYTE vol_full[] = { 0xF0, 0x7F, 0x7F, 0x04, 0x01, 0x7F, 0x7F, 0xF7 
 
 static HMIDIOUT open0(void) { HMIDIOUT h = NULL; CHECK(midiOutOpen(&h, 0, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && h); return h; }
 
-static void test_sound(void)
+static void test_sound_once(void);
+static void test_sound(void) { retry_on_stall(test_sound_once, "sound"); }
+static void test_sound_once(void)
 {
     HMIDIOUT h;
     static const double cands[] = { 392.0, 415.3, 440.0, 466.2, 493.9, 523.3 };
@@ -192,6 +228,50 @@ static void test_sound(void)
         CHECK(load_dump());
         for (int i = 0; i < pcm_frames; i++) { l += fabs(pcm[2 * i]); r += fabs(pcm[2 * i + 1]); }
         CHECK(l > 1.0 && r == 0.0);
+    }
+    /* the same on a synthesiser that is already running: a note sent right after midiOutSetVolume
+     * starts at the new volume (bug: the volume ramped from the old value to the end of the render
+     * block, so the note sounded at up to the old level; the checks above passed only when the
+     * render thread happened to read the new volume before its first block) */
+    h = open0();
+    Sleep(100);
+    CHECK(midiOutSetVolume(h, 0) == MMSYSERR_NOERROR);
+    midiOutShortMsg(h, 0x007F4590);
+    Sleep(250);
+    midiOutClose(h);
+    CHECK(load_dump());
+    printf("midi: volume 0 on a running synth: peak %.5f\n", peak(0, pcm_frames));
+    CHECK(peak(0, pcm_frames) == 0.0);
+    h = open0();
+    Sleep(100);
+    CHECK(midiOutSetVolume(h, 0x0000FFFF) == MMSYSERR_NOERROR);
+    midiOutShortMsg(h, 0x007F4590);
+    Sleep(250);
+    midiOutClose(h);
+    {
+        double l = 0, r = 0;
+        CHECK(load_dump());
+        for (int i = 0; i < pcm_frames; i++) { l += fabs(pcm[2 * i]); r += fabs(pcm[2 * i + 1]); }
+        CHECK(l > 1.0 && r == 0.0);
+    }
+    /* a volume change while a note sounds ramps (5 ms): no step in the waveform. A step from full
+     * volume to 0 jumps by up to the note's peak; the note itself moves at most ~2 pi f / rate x
+     * peak per frame */
+    h = open0();
+    CHECK(midiOutSetVolume(h, 0xFFFFFFFF) == MMSYSERR_NOERROR);
+    midiOutShortMsg(h, 0x007F4590);
+    Sleep(150);
+    midiOutSetVolume(h, 0);
+    Sleep(100);
+    midiOutSetVolume(h, 0xFFFFFFFF);
+    midiOutClose(h);
+    {
+        double jump = 0, pk;
+        CHECK(load_dump());
+        pk = peak(0, pcm_frames) / 2;
+        for (int i = 1; i < pcm_frames; i++) { double d = fabs(pcm[2 * i] - pcm[2 * i - 2]); if (d > jump) jump = d; }
+        printf("midi: volume ramp: largest step %.4f (peak %.4f)\n", jump, pk);
+        CHECK(pk > 0.05 && jump < pk * 0.25);
     }
     h = open0();
     midiOutSetVolume(h, 0xFFFFFFFF);
@@ -769,7 +849,9 @@ static void test_attack_gain(void)
     CHECK(bad == 0);
 }
 /* M1: midiStreamPause ends the stream's sounding notes (bug: a held organ chord kept sounding) */
-static void test_pause_notes(void)
+static void test_pause_notes_once(void);
+static void test_pause_notes(void) { retry_on_stall(test_pause_notes_once, "pause notes"); }
+static void test_pause_notes_once(void)
 {
     HMIDISTRM s; UINT dev = 0; MIDIHDR hdr = { 0 };
     DWORD ev[] = { 0, 0, 0x000010C0, 0, 0, 0x007F4590, 2000, 0, 0x00004580 };
@@ -790,7 +872,9 @@ static void test_pause_notes(void)
     CHECK(rms(a + pcm_rate * 6 / 10, a + pcm_rate * 8 / 10) < 1e-3);   /* silent while paused */
 }
 /* M3: one handle's close or reset does not end another handle's notes (bug: they share the synth) */
-static void test_two_handles(void)
+static void test_two_handles_once(void);
+static void test_two_handles(void) { retry_on_stall(test_two_handles_once, "two handles"); }
+static void test_two_handles_once(void)
 {
     HMIDIOUT a, b;
     CHECK(midiOutOpen(&a, 0, 0, 0, 0) == MMSYSERR_NOERROR);
@@ -852,7 +936,9 @@ static void CALLBACK stall_cb(HMIDIOUT h, UINT msg, DWORD_PTR inst, DWORD_PTR p1
 {
     if (msg == MOM_POSITIONCB && !InterlockedExchange(&stall_once, 1)) Sleep(1000);
 }
-static void test_callback_stall(void)
+static void test_callback_stall_once(void);
+static void test_callback_stall(void) { retry_on_stall(test_callback_stall_once, "callback stall"); }
+static void test_callback_stall_once(void)
 {
     HMIDIOUT h; HMIDISTRM s; UINT dev = 0; MIDIHDR hdr = { 0 };
     DWORD ev[] = { 0, 0, (MEVT_NOP << 24) | MEVT_F_CALLBACK, 0, 0, 0x000010C0, 0, 0, 0x007F4590, 12, 0, 0x00004580 };
@@ -908,6 +994,32 @@ static void test_server_stall(void)
     midiOutOpen(&h, 0, 0, 0, 0); midiOutSetVolume(h, 0xFFFFFFFF); midiOutClose(h);
 }
 
+/* the dump is a timeline: time the server lost (here a null endpoint that takes nothing for 500 ms,
+ * TITANIA_TEST_AUDIO_STALL=600:500; the same as a process the scheduler held back) is silence in it,
+ * so two hits keep in the dump the distance they were sent at (bug: the lost time was missing, the
+ * second hit came 500 ms early, and every test comparing the dump with its send times failed after
+ * a process stall: "piano 0 frames", GM reset before the reset, the callback stall marker) */
+static void test_stall_timeline(void)
+{
+    HMIDIOUT h; LARGE_INTEGER f, t0, a, b;
+    QueryPerformanceFrequency(&f);
+    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    QueryPerformanceCounter(&t0);
+    Sleep(150);
+    QueryPerformanceCounter(&a);
+    midiOutShortMsg(h, 0x7F2599);   /* side stick, before the stall */
+    do { Sleep(5); QueryPerformanceCounter(&b); } while ((b.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < 1500);
+    midiOutShortMsg(h, 0x7F2599);   /* after it */
+    Sleep(300);
+    midiOutClose(h);
+    CHECK(load_dump());
+    int on1 = first_sound(), on2 = -1;
+    for (int i = on1 < 0 ? pcm_frames : on1 + pcm_rate / 2; i < pcm_frames; i++) if (fabs(pcm[2 * i]) + fabs(pcm[2 * i + 1]) > 1e-3) { on2 = i; break; }
+    double sent = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart, got = on2 < 0 ? -1 : (on2 - on1) * 1000.0 / pcm_rate;
+    printf("midi: stall timeline: hits sent %.1f ms apart, %.1f ms apart in the dump\n", sent, got);
+    CHECK(on1 >= 0 && on2 > on1 && fabs(got - sent) < 25);
+}
+
 int main(int argc, char **argv)
 {
     char synth[32] = "";
@@ -916,6 +1028,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "jitter")) {   /* the sound-server run (tests/audio_devices.sh) */
         GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path);
         test_jitter(1);
+        if (!fails) printf("MIDI OK\n");
+        return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "stalldump")) {   /* TITANIA_TEST_AUDIO_STALL=600:500 with a dump */
+        GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path);
+        test_stall_timeline();
         if (!fails) printf("MIDI OK\n");
         return fails;
     }
