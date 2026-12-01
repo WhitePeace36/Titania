@@ -16,6 +16,9 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <pthread.h>
 #include <string>
 #include <vector>
 
@@ -417,6 +420,114 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
     api<ch_t>("kernel32", "CloseHandle")(pi.thread); api<ch_t>("kernel32", "CloseHandle")(pi.proc);
     return 33;
 }
+/* ------------------------------------------------------------------ console control handlers */
+/* SetConsoleCtrlHandler keeps a list of handlers called last-added first, ending with the default one
+ * (ExitProcess(STATUS_CONTROL_C_EXIT)). Ctrl+C in the terminal (SIGINT) is CTRL_C_EVENT, Ctrl+\ (SIGQUIT)
+ * CTRL_BREAK_EVENT. As on Windows each event runs the handlers on a new thread. The signal handler only
+ * writes the event to a pipe; a service thread (started with the first SetConsoleCtrlHandler call) starts
+ * the handler threads. Before that, a signal has its Linux default effect, which ends the process as the
+ * default handler would (the parent sees STATUS_CONTROL_C_EXIT). */
+namespace {
+pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<BOOL (WINAPI *)(DWORD)> ctrl_handlers;
+bool ctrl_ignore_c;            /* SetConsoleCtrlHandler(NULL, TRUE) */
+int ctrl_pipe[2] = { -1, -1 };
+int ctrl_ready;                /* the service thread runs: signals go to the pipe */
+
+void ctrl_signal(int sig)
+{
+    int e = errno;
+    char ev = sig == SIGQUIT ? 1 : 0;
+    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && write(ctrl_pipe[1], &ev, 1) == 1) { errno = e; return; }
+    signal(SIGINT, SIG_DFL);   /* no service thread: the default end (SIGINT for both, the parent's STATUS_CONTROL_C_EXIT) */
+    raise(SIGINT);
+    errno = e;
+}
+__attribute__((constructor)) void ctrl_signals_init(void)
+{
+    struct sigaction sa = {};
+    sa.sa_handler = ctrl_signal;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    struct sigaction old;
+    /* a signal the parent ignored (nohup, background jobs) stays ignored */
+    if (!sigaction(SIGINT, nullptr, &old) && old.sa_handler != SIG_IGN) sigaction(SIGINT, &sa, nullptr);
+    if (!sigaction(SIGQUIT, nullptr, &old) && old.sa_handler != SIG_IGN) sigaction(SIGQUIT, &sa, nullptr);
+}
+/* one event: the handlers in turn until one returns TRUE, else the default handler */
+WINAPI DWORD ctrl_event_thread(void *arg)
+{
+    DWORD ev = (DWORD)(ULONG_PTR)arg;
+    pthread_mutex_lock(&ctrl_lock);
+    bool ignore = ev == 0 && ctrl_ignore_c;
+    std::vector<BOOL (WINAPI *)(DWORD)> hs(ctrl_handlers);
+    pthread_mutex_unlock(&ctrl_lock);
+    if (ignore) return 0;
+    for (size_t i = hs.size(); i--; ) if (hs[i](ev)) return 0;
+    api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0xC000013A);   /* STATUS_CONTROL_C_EXIT */
+    return 0;
+}
+void ctrl_raise(DWORD ev)
+{
+    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+    HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_event_thread, (void *)(ULONG_PTR)ev, 0, nullptr);
+    if (h) tt_handle_close(h);
+}
+WINAPI DWORD ctrl_service_thread(void *)
+{
+    for (;;) {
+        char ev;
+        ssize_t n = read(ctrl_pipe[0], &ev, 1);
+        if (n == 1) ctrl_raise((DWORD)ev);
+        else if (n < 0 && errno != EINTR) return 0;
+    }
+}
+/* the service thread, once (called with ctrl_lock held) */
+bool ctrl_start_locked(void)
+{
+    if (ctrl_pipe[0] >= 0) return true;
+    if (pipe2(ctrl_pipe, O_CLOEXEC)) { ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
+    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+    HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_service_thread, nullptr, 0, nullptr);
+    if (!h) { close(ctrl_pipe[0]); close(ctrl_pipe[1]); ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
+    tt_handle_close(h);
+    __atomic_store_n(&ctrl_ready, 1, __ATOMIC_RELEASE);
+    return true;
+}
+} // namespace
+
+static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
+{
+    tt::ScopedLock l(ctrl_lock);
+    if (!h) { ctrl_ignore_c = add != FALSE; ctrl_start_locked(); return TRUE; }
+    if (add) {
+        if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        ctrl_handlers.push_back(h);
+        return TRUE;
+    }
+    for (size_t i = ctrl_handlers.size(); i--; )   /* the most recent registration of it */
+        if (ctrl_handlers[i] == h) { ctrl_handlers.erase(ctrl_handlers.begin() + (ptrdiff_t)i); return TRUE; }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+/* GenerateConsoleCtrlEvent: group 0 (every process on the console) and this process' own id raise the
+ * event here; the id of another process (a child started with CREATE_NEW_PROCESS_GROUP) gets the
+ * matching signal. CTRL_C_EVENT and CTRL_BREAK_EVENT only. */
+static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
+{
+    if (ev > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!group || group == (DWORD)getpid()) {
+        {
+            tt::ScopedLock l(ctrl_lock);
+            if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        }
+        ctrl_raise(ev);
+        return TRUE;
+    }
+    if ((int)group <= 0 || kill((pid_t)group, ev ? SIGQUIT : SIGINT)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+
 TT_EXPORTS("kernel32", kernel32_more_files, TT_X(GetFinalPathNameByHandleW), TT_X(GetFinalPathNameByHandleA), TT_X(ReOpenFile),
     TT_X(SetFileValidData), TT_X(WinExec))
 
@@ -425,7 +536,7 @@ TT_EXPORTS("kernel32", kernel32_more,
     TT_X(GetVolumePathNamesForVolumeNameW), TT_X(GetVolumePathNamesForVolumeNameA), TT_X(QueryDosDeviceW), TT_X(QueryDosDeviceA),
     TT_X(_lopen), TT_X(_lcreat), TT_X(_lread), { "_hread", (void *)tt__lread }, TT_X(_lwrite), { "_hwrite", (void *)tt__lwrite },
     TT_X(_llseek), TT_X(_lclose), TT_X(GetProcessIdOfThread), TT_X(GetSystemWow64Directory2W), TT_X(GetSystemWow64Directory2A),
-    TT_X(SetSystemTime), TT_X(SetLocalTime))
+    TT_X(SetSystemTime), TT_X(SetLocalTime), TT_X(SetConsoleCtrlHandler), TT_X(GenerateConsoleCtrlEvent))
 TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },
     TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),

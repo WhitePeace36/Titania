@@ -1959,8 +1959,101 @@ static void test_heap_invalid(void)
     CHECK(b && !b[0] && HeapSize(ph, 0, b) == 64 && HeapFree(ph, 0, b));
 }
 
+/* ---- SetConsoleCtrlHandler / GenerateConsoleCtrlEvent: bug: handlers were never registered or called ---- */
+static volatile LONG ctrl_calls[4], ctrl_last_thread;
+static char ctrl_order[16];
+static volatile LONG ctrl_order_n;
+static HANDLE ctrl_done;
+static BOOL WINAPI ctrl_a(DWORD ev) { ctrl_order[InterlockedIncrement(&ctrl_order_n) - 1] = 'a'; InterlockedIncrement(&ctrl_calls[ev & 3]); ctrl_last_thread = (LONG)GetCurrentThreadId(); SetEvent(ctrl_done); return TRUE; }
+static BOOL WINAPI ctrl_b(DWORD ev) { ctrl_order[InterlockedIncrement(&ctrl_order_n) - 1] = 'b'; (void)ev; return FALSE; }
+static BOOL WINAPI ctrl_exit42(DWORD ev) { ExitProcess(ev == CTRL_BREAK_EVENT ? 43 : 42); return TRUE; }
+static BOOL WINAPI ctrl_never(DWORD ev) { (void)ev; return TRUE; }
+static DWORD run_self(const char *arg, DWORD *pid_out, HANDLE *ph)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 64];
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, arg);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0xFFFFFFFF;
+    CloseHandle(pi.hThread);
+    if (pid_out) { *pid_out = pi.dwProcessId; *ph = pi.hProcess; return 0; }
+    DWORD code = 0xFFFFFFFF;
+    if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    return code;
+}
+static int ctrl_child(const char *mode)
+{
+    if (!strcmp(mode, "default")) {           /* no handler: the default one ends the process */
+        GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+        Sleep(10000);
+        return 7;
+    }
+    if (!strcmp(mode, "handler")) {           /* waits for a signal from the parent */
+        SetConsoleCtrlHandler(ctrl_exit42, TRUE);
+        printf("ready\n"); fflush(stdout);
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, "titania_ctrl_ready");
+        if (ev) { SetEvent(ev); CloseHandle(ev); }
+        Sleep(10000);
+        return 8;
+    }
+    return 9;
+}
+static void test_console_ctrl(void)
+{
+    ctrl_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetConsoleCtrlHandler(ctrl_never, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER);   /* not registered */
+    CHECK(SetConsoleCtrlHandler(ctrl_a, TRUE));
+    CHECK(SetConsoleCtrlHandler(ctrl_b, TRUE));
+    /* last added first: b returns FALSE, then a */
+    CHECK(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0));
+    CHECK(WaitForSingleObject(ctrl_done, 5000) == WAIT_OBJECT_0);
+    CHECK(ctrl_order_n == 2 && ctrl_order[0] == 'b' && ctrl_order[1] == 'a' && ctrl_calls[CTRL_C_EVENT] == 1);
+    CHECK(ctrl_last_thread && ctrl_last_thread != (LONG)GetCurrentThreadId());   /* on a thread of its own */
+    /* this process' id is its group too; CTRL_BREAK_EVENT */
+    ctrl_order_n = 0;
+    CHECK(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, GetCurrentProcessId()));
+    CHECK(WaitForSingleObject(ctrl_done, 5000) == WAIT_OBJECT_0 && ctrl_calls[CTRL_BREAK_EVENT] == 1);
+    /* removed handlers are not called */
+    CHECK(SetConsoleCtrlHandler(ctrl_b, FALSE));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetConsoleCtrlHandler(ctrl_b, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER);   /* twice */
+    ctrl_order_n = 0;
+    CHECK(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0));
+    CHECK(WaitForSingleObject(ctrl_done, 5000) == WAIT_OBJECT_0 && ctrl_order_n == 1 && ctrl_order[0] == 'a');
+    /* NULL, TRUE: CTRL_C_EVENT is ignored, CTRL_BREAK_EVENT is not */
+    CHECK(SetConsoleCtrlHandler(NULL, TRUE));
+    CHECK(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0));
+    CHECK(WaitForSingleObject(ctrl_done, 500) == WAIT_TIMEOUT && ctrl_calls[CTRL_C_EVENT] == 2);
+    CHECK(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0));
+    CHECK(WaitForSingleObject(ctrl_done, 5000) == WAIT_OBJECT_0 && ctrl_calls[CTRL_BREAK_EVENT] == 2);
+    CHECK(SetConsoleCtrlHandler(NULL, FALSE));
+    CHECK(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0));
+    CHECK(WaitForSingleObject(ctrl_done, 5000) == WAIT_OBJECT_0 && ctrl_calls[CTRL_C_EVENT] == 3);
+    CHECK(SetConsoleCtrlHandler(ctrl_a, FALSE));
+    /* only CTRL_C_EVENT and CTRL_BREAK_EVENT can be generated */
+    SetLastError(0xdeadbeef);
+    CHECK(!GenerateConsoleCtrlEvent(CTRL_CLOSE_EVENT, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* no handler left: the default handler ends the process with STATUS_CONTROL_C_EXIT */
+    CHECK(run_self("ctrl default", NULL, NULL) == STATUS_CONTROL_C_EXIT);
+    /* another process' group: its handler runs there (a signal) */
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "titania_ctrl_ready"), ph = NULL;
+    DWORD pid = 0, code = 0;
+    CHECK(run_self("ctrl handler", &pid, &ph) == 0);
+    if (ph) {
+        CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+        CHECK(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid));
+        CHECK(WaitForSingleObject(ph, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(ph, &code) && code == 43);
+        CloseHandle(ph);
+    }
+    CloseHandle(ready);
+    CloseHandle(ctrl_done);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */
     if (argc > 1 && !strcmp(argv[1], "nls-de")) return nls_german_user();
@@ -2546,6 +2639,7 @@ int main(int argc, char **argv)
     test_binary_type();
     test_calendars();
     test_process_accounting();
+    test_console_ctrl();
 
     if (!fails) printf("KERNELEXT OK\n");
     return fails;

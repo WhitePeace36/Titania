@@ -2363,7 +2363,6 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_debug) { char *a = 
 static WINAPI BOOL tt_IsDebuggerPresent(void) { return FALSE; }
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p) { (void)h; *p = FALSE; return TRUE; }
 static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
-static WINAPI BOOL tt_SetConsoleCtrlHandler(void *h, BOOL add) { (void)h; (void)add; return TRUE; }
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
@@ -2531,7 +2530,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA),
     TT_X(lstrlenA), TT_X(lstrlenW), TT_X(lstrcpyA), TT_X(lstrcpyW), TT_X(lstrcpynA), TT_X(lstrcpynW), TT_X(lstrcatA), TT_X(lstrcatW),
     TT_X(OutputDebugStringA), TT_X(OutputDebugStringW), TT_X(IsDebuggerPresent), TT_X(CheckRemoteDebuggerPresent), TT_X(DebugBreak),
-    TT_X(SetConsoleCtrlHandler), TT_X(GetConsoleMode), TT_X(SetConsoleMode),
+    TT_X(GetConsoleMode), TT_X(SetConsoleMode),
     TT_X(GetConsoleWindow), TT_X(AllocConsole), TT_X(FreeConsole), TT_X(AttachConsole),
     TT_X(GetConsoleSelectionInfo),
     TT_X(EncodePointer), TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
