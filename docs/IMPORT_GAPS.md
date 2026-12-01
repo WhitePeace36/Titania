@@ -1,5 +1,56 @@
 # Import gaps: what real programs import that Titania does not resolve
 
+## Census of 2026-12-01 (round 83, `gen/import_gaps.py`)
+
+`gen/import_gaps.py [-o OUT] LABEL=DIR ...` does the whole census in one run: it parses every PE of the
+corpora statically (imports and delay imports, x86 and x64), asks `build/titania --resolve` or
+`build32/titania --resolve` by bitness, marks resolved exports whose body ignores all arguments
+(`gen/stub_scan.py`) as stubs, drops imports of DLLs the program ships itself and of natively
+replaced DLLs (VC++ runtime, MFC, D3D through DXVK/VKD3D-Proton, D3DX/XACT, .NET, MSXML), and
+weights every gap by distinct programs and binaries (`gaps.tsv`, `summary.txt`). Corpus: 800 PE
+files with imports (638 x64, 162 x86) of 18 programs: 7-Zip, Chromium, Notepad++, paint.net, Python,
+SuperTuxKart, SumatraPDF, Chop Chop, Unity Hub, VLC (unpacked from `titania-games/corpus/dl`), the VC++
+redistributable DLLs, Godot, .NET, Heaven, Superposition, Steam, Battle.net, 4Classic and the
+4Classic/Battle.net/GIMP installers. (GIMP 3.2's Inno Setup 6.7 installer cannot be unpacked by
+innoextract; its files are not in this census.)
+
+**475 gaps before the round, 431 after** (missing 312 -> 275, argument-ignoring stubs 163 -> 156;
+`ext-ms-win-dx-d3dkmt-dxcore` (89, the D3D12 Agility SDK's D3D12Core.dll in 4Classic, replaced by
+VKD3D-Proton) not counted below).
+
+| DLL | missing before -> after | stubs before -> after | done this round |
+|---|---:|---:|---|
+| ntdll | 7 -> 1 | 0 | RtlIpv6AddressToString(Ex)A/W, RtlAcquirePrivilege/RtlReleasePrivilege, DbgPrompt, x86 `_allmul` `_alldiv` `_allrem` `_aulldiv` `_aullrem` `_alldvrm` `_aulldvrm` `_allshl` `_allshr` `_aullshr` |
+| kernel32 | 18 -> 13 | 25 -> 21 | GetDriveTypeA/W (was DRIVE_FIXED for everything) + GetLogicalDrives (dosdevices), SetConsoleCtrlHandler (was a no-op) + GenerateConsoleCtrlEvent, UnhandledExceptionFilter (ignored the top-level filter), FindFirstStreamW/FindNextStreamW, GetCurrentConsoleFont(Ex), GetConsoleFontSize, GetConsoleDisplayMode, FatalAppExitA/W, IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata |
+| user32 | 14 -> 7 | 32 | CloseWindow, DragDetect, SetDoubleClickTime, SetLastErrorEx, OpenDesktopA, EnumDesktopWindows, ShutdownBlockReasonCreate/Destroy/Query; SM_CXDRAG/SM_CYDRAG were 0 |
+| ole32 / combase | 16 -> 16, WinRT sets 15 -> 1 | 6 -> 4 | CreateILockBytesOnHGlobal, GetHGlobalFromILockBytes; RoOriginateError(W), RoTransformError(W), Set/GetRestrictedErrorInfo, RoRegister/RevokeActivationFactories, RoGetApartmentIdentifier, Ro(Un)RegisterForApartmentShutdown, WindowsStringHasEmbeddedNull |
+| dnsapi | 2 -> 0 | 0 | DnsQuery_W/_A/_UTF8, DnsFree, DnsRecordListFree (dnsapi exported nothing) |
+| msimg32 | 1 -> 0 | 0 | GradientFill (also gdi32 GdiGradientFill) |
+| advapi32, shell32 | 4 -> 3, 5 -> 4 | | GetExplicitEntriesFromAclA, SHCreateDirectory (#165) |
+
+### Ranked open base-layer gaps (programs importing)
+
+| # | gap | programs | notes / suggested topic |
+|---:|---|---:|---|
+| 1 | kernel32 HeapDestroy keeps the heap (12), HeapLock/HeapUnlock no-ops (3) | 12 | heap internals (ntdll/kernel32 owner) |
+| 2 | user32 SetWindowRgn/GetWindowRgn(Box) (9/5), SetLayeredWindowAttributes (8), MessageBeep (10), NotifyWinEvent/UnhookWinEvent (7/3) | 9 | window regions as Wayland input/opaque regions + alpha (wp_alpha_modifier_v1): a user32 topic |
+| 3 | shell32 Shell_NotifyIconW returns FALSE (9), Shell_NotifyIconGetRect/A, SHAppBarMessage, SHChangeNotify (7), SHAddToRecentDocs (4) | 9 | tray icons need a StatusNotifierItem host: separate topic |
+| 4 | advapi32 event log: RegisterEventSourceW returns a fake handle (7), DeregisterEventSource, ReportEvent, OpenEventLogA/ReadEventLogW/CloseEventLog; ETW EventWrite/EventSetInformation/TraceEvent... (6) | 8 | an event log store (per prefix) + ETW consumer API: separate topic |
+| 5 | gdi32 printing: StartPage/EndPage/EndDoc/AbortDoc/SetAbortProc (7), winspool EnumPrintersW/GetPrinterW/DeviceCapabilitiesW (6), comdlg32 PrintDlgExW (5) | 7 | printing subsystem (CUPS or print-to-PDF): separate topic |
+| 6 | kernel32 debug API: DebugActiveProcess(Stop), WaitForDebugEvent, ContinueDebugEvent; ntdll NtGetNextThread | 3 | needs a debug-event channel between processes: separate topic (ntdll/kernel32 owner) |
+| 7 | ole32 structured storage: StgCreateDocfile(OnILockBytes), StgOpenStorage(OnILockBytes), StgIsStorageFile, monikers, OleCreate*/OleLoad/OleSave (ILockBytes on HGLOBAL now exists) | 4 | compound-file implementation: separate topic |
+| 8 | setupapi driver installation (SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, ...) | 2 | no drivers to install; honest errors would do |
+| 9 | iphlpapi GetIpNetEntry2/ResolveIpNetEntry2 (neighbour table), IpReleaseAddress/IpRenewAddress | 3 | netlink; Winsock/network owner |
+| 10 | kernel32 PssCaptureSnapshot family (Python), thread-pool I/O (Create/Start/Cancel/CloseThreadpoolIo: Unity Hub), DeleteVolumeMountPointW, SetSystemPowerState | 1-2 | thread-pool I/O sits on the completion ports |
+| 11 | oleaut32 GetRecordInfoFromTypeInfo (#323), OleCreateFontIndirect (#420), OleCreatePictureIndirect, OleCreatePropertyFrame, type libraries (LoadTypeLib fails, RegisterTypeLib does nothing) | 2-4 | type library loader: separate topic |
+| 12 | user32 touch/gestures (GetGestureInfo, GetTouchInputInfo, SetGestureConfig), SetDisplayConfig, DdeFreeDataHandle | 1-3 | |
+
+Owned elsewhere: CharToOemA, IsDBCSLeadByte(Ex), GetUserGeoID, SetConsoleCP/OutputCP (code pages);
+FlashWindowEx (user32 round 2, in flight); ws2_32 inet_ntop prints IPv6 with glibc's rules, not
+RtlIpv6AddressToString's (ISATAP and IPv4-compatible forms differ: Winsock owner); user32 coalesces
+*posted* WM_MOUSEMOVE messages (queue_post), Windows only coalesces mouse input (user32 owner).
+
+
 Census of 2026-11-30 (`gen/import_census.py` per binary + `build/titania --resolve` /
 `build32/titania --resolve` by PE bitness). Corpus: 3,086 distinct PE files (46,886 distinct
 `dll!function` imports): the gen/corpus.sh apps (Python 3.14, 7-Zip, Notepad++, SumatraPDF,
