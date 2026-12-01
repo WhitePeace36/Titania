@@ -659,22 +659,28 @@ static void test_stream(void)
 }
 
 /* ------------------------------------------------------------------ review fixes */
-/* onsets in the dump (0.5 ms windows); returns how many, intervals in ms into iv */
+/* onsets in the dump: where the energy of the next 2 ms is more than 2.5x that of the last 2 ms (the
+ * best point of each rise, 0.25 ms steps, 10 ms apart); returns how many, intervals in ms into iv.
+ * A side stick re-struck every 37 ms rises ~4.8x in energy over its own tail (it decays with 40 ms);
+ * within a hit the ratio stays below ~1.25. (The earlier detector, peaks of 0.5 ms windows above 2.5x
+ * the last 2 ms, sat at the edge: 2.5x is the amplitude step itself, and it missed hits) */
+static double onset_ratio(const double *e, int t, int N) { return (e[t + N] - e[t] + 1e-12 * N) / (e[t] - e[t - N] + 1e-12 * N); }
 static int onsets(double *iv, int max)
 {
-    int W = pcm_rate / 2000, n = pcm_frames / W, cnt = 0; double last = -1;
-    double *pk = malloc(sizeof(double) * (n + 1));
-    for (int i = 0; i < n; i++) { double m = 0; for (int j = i * W; j < (i + 1) * W; j++) { double a = fabs(pcm[2 * j]) + fabs(pcm[2 * j + 1]); if (a > m) m = a; } pk[i] = m; }
-    int prev_on = -100;
-    for (int i = 4; i < n; i++) {
-        double p = 0; for (int k = i - 4; k < i; k++) if (pk[k] > p) p = pk[k];
-        if (pk[i] > 2.5 * p + 1e-6 && i - prev_on > 20) {
-            double t = i * 0.5;
-            if (last >= 0 && cnt <= max) iv[cnt - 1] = t - last;
-            last = t; prev_on = i; cnt++;
-        }
+    int N = pcm_rate / 500, S = pcm_rate / 4000, cnt = 0; double last = -1;
+    double *e = malloc(sizeof(double) * (pcm_frames + 1));   /* prefix sums of the energy */
+    e[0] = 0;
+    for (int i = 0; i < pcm_frames; i++) e[i + 1] = e[i] + pcm[2 * i] * pcm[2 * i] + pcm[2 * i + 1] * pcm[2 * i + 1];
+    for (int t = N; t + N <= pcm_frames; t += S) {
+        if (onset_ratio(e, t, N) <= 2.5) continue;
+        int best = t;   /* the rise peaks where the window before ends at the onset */
+        for (int u = t + S; u < t + N && u + N <= pcm_frames; u += S) if (onset_ratio(e, u, N) > onset_ratio(e, best, N)) best = u;
+        double ms = best * 1000.0 / pcm_rate;
+        if (last >= 0 && cnt <= max) iv[cnt - 1] = ms - last;
+        last = ms; cnt++;
+        t = best + pcm_rate / 100;   /* 10 ms on */
     }
-    free(pk);
+    free(e);
     return cnt;
 }
 /* H1: events play at the spacing they were sent with, not on the render callbacks' grid (bug: all
@@ -682,26 +688,49 @@ static int onsets(double *iv, int max)
  * 37 ms pattern on PipeWire, a 5 ms grid on the null endpoint). Also run on the sound server. */
 static int test_jitter(int server)
 {
-    HMIDIOUT h; LARGE_INTEGER f, t0, t; double iv[64];
+    HMIDIOUT h; LARGE_INTEGER f, t0, t, a, b; double iv[64], sent[40], dsent, worst;
+    int n = 0, off = 0, attempt, late;
+    QueryPerformanceFrequency(&f);
     timeBeginPeriod(1);
-    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
-    midiOutSetVolume(h, 0x04000400);   /* quiet on a real sink */
-    Sleep(200);
-    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < 40; i++) {
-        for (;;) { QueryPerformanceCounter(&t); LONGLONG us = (t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart; if (us >= i * 37000LL) break; if (us < i * 37000LL - 2000) Sleep(1); }
-        midiOutShortMsg(h, 0x7F2599);   /* side stick */
+    /* the intervals are compared with those the events were really sent at: a sender that the
+     * scheduler holds back (a loaded machine) changes the pattern, not what the synthesiser owes it.
+     * A sender held back so far that two events come closer than 30 ms (their onsets merge) or one
+     * call that took over 1 ms (its time stamp is unknown) makes the run void; up to 3 runs */
+    for (attempt = 1; attempt <= 3; attempt++) {
+        CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+        midiOutSetVolume(h, 0x04000400);   /* quiet on a real sink */
+        Sleep(200);
+        QueryPerformanceCounter(&t0);
+        late = 0; worst = 0;
+        for (int i = 0; i < 40; i++) {
+            for (;;) { QueryPerformanceCounter(&t); LONGLONG us = (t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart; if (us >= i * 37000LL) break; if (us < i * 37000LL - 2000) Sleep(1); }
+            QueryPerformanceCounter(&a);
+            midiOutShortMsg(h, 0x7F2599);   /* side stick */
+            QueryPerformanceCounter(&b);
+            sent[i] = (a.QuadPart - t0.QuadPart) * 1e3 / f.QuadPart;
+            if ((b.QuadPart - a.QuadPart) * 1e3 / f.QuadPart > 1) late++;
+            if (i && (sent[i] - sent[i - 1] < 30 || sent[i] - sent[i - 1] > 44)) late++;
+            if (sent[i] - i * 37.0 > worst) worst = sent[i] - i * 37.0;
+        }
+        Sleep(300);
+        midiOutSetVolume(h, 0xFFFFFFFF);
+        midiOutClose(h);
+        if (!late) break;
+        printf("midi: run %d void: the sender was held back (%d sends off the pattern, up to %.1f ms late)\n", attempt, late, worst);
     }
-    Sleep(300);
-    midiOutSetVolume(h, 0xFFFFFFFF);
-    midiOutClose(h);
     timeEndPeriod(1);
+    CHECK(!late);
     CHECK(load_dump());
-    int n = onsets(iv, 64), off = 0;
+    n = onsets(iv, 64);
     double lo = 1e9, hi = 0;
-    for (int i = 0; i < n - 1 && i < 39; i++) { if (fabs(iv[i] - 37) > 1.5) off++; if (iv[i] < lo) lo = iv[i]; if (iv[i] > hi) hi = iv[i]; }
-    printf("midi: onsets %d, intervals %.1f..%.1f ms (37 sent), %d off by more than 1.5 ms:", n, lo, hi, off);
-    for (int i = 0; i < n - 1 && i < 39; i++) printf(" %.1f", iv[i]);
+    for (int i = 0; i < n - 1 && i < 39; i++) {
+        dsent = sent[i + 1] - sent[i];
+        if (fabs(iv[i] - dsent) > 1.5) off++;
+        if (iv[i] - dsent < lo) lo = iv[i] - dsent;
+        if (iv[i] - dsent > hi) hi = iv[i] - dsent;
+    }
+    printf("midi: onsets %d, intervals %+.2f..%+.2f ms from the sent ones (37 ms pattern, sender up to %.1f ms late), %d off by more than 1.5 ms:", n, lo, hi, worst, off);
+    for (int i = 0; i < n - 1 && i < 39; i++) printf(" %.2f", iv[i]);
     printf("\n");
     CHECK(n == 40);
     /* a late event (a server stall, a loaded machine) shifts one onset and grows the latency once:
