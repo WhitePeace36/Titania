@@ -375,12 +375,15 @@ static void run_jitter(HWND h, LONGLONG p100, int frames)
 static void test_hide_minimised(UINT hz, int modes);
 static LONGLONG wl_replaced(HWND h);
 static LONGLONG wl_state(HWND h);
-struct hid { int replaced; LONGLONG waiting, stale0, deco; };
+struct hid { int replaced; LONGLONG waiting, stale0, deco, wait_sent; };
 static void hide_checked(HWND h, int modes, struct hid *r);
 static void show_checked(HWND h, int modes, const struct hid *r, int covered);
 static void test_show_hide_race(UINT hz, int modes);
 static void test_hide_with_content(UINT hz, int modes);
 static void test_constraints(int modes);
+static void hook(HWND h, LONGLONG *v);
+static int presenting(HWND h, int frames, int shown, int covered, LONGLONG *c, LONGLONG *c2);
+static void test_sticky_wait(UINT hz, int modes);
 static void test_wayland(UINT hz, const char *want)
 {
     int modes = !strcmp(want, "fifo") ? FIFO : !strcmp(want, "time") ? TIME : !strcmp(want, "both") ? FIFO | TIME : 0;
@@ -476,11 +479,7 @@ static void test_wayland(UINT hz, const char *want)
      * the minimised test below has frames that stay queued) */
     if (!modes) CHECK(wl_replaced(h) == rep0);
     /* still alive and presenting */
-    counters(h, c);
-    for (int k = 0; k < 10; k++) { draw(h); pump_for(30); }
-    settle(h);
-    counters(h, c2);
-    if (modes) CHECK(c2[1] >= c[1] + 10 && c2[4] > c[4]);
+    if (modes) CHECK(presenting(h, 10, 3, 0, c, c2));   /* (3 presented, as check_mapped_ex: not one and stalled) */
     /* a hide, a show and a queued frame pair at once, then the next hide: the old surface's
      * feedback may come while the new frames wait, and must not count for them (the second hide
      * then took the plain path with a frame queued: protocol error on Weston) */
@@ -493,11 +492,13 @@ static void test_wayland(UINT hz, const char *want)
         draw(h); spin_until(qpc() + p100 * 6 / 10); draw(h);
         hide_checked(h, modes, &r2);
         ShowWindow(h, SW_SHOW);
-        pump_for(300);   /* (KWin hands the buffers back slowly right after two quick maps) */
         show_checked(h, modes, &r2, 0);
-        LONGLONG v[16];
-        CHECK(p_pace(h, 0, v, 16, NULL, NULL) == 16);
-        CHECK(v[15] - r.stale0 == r.waiting + r2.waiting);   /* every constrained commit of both old surfaces, as stale */
+        /* every constrained commit of both old surfaces, as stale (once all their feedback is in) */
+        LONGLONG v[17];
+        hook(h, v);
+        for (LONGLONG t0 = qpc(); v[15] - r.stale0 < r.waiting + r2.waiting && qpc() - t0 < 10 * 10000000LL; ) { pump_for(10); hook(h, v); }
+        pump_for(50); hook(h, v);   /* (a surplus that comes late is still seen) */
+        CHECK(v[15] - r.stale0 == r.waiting + r2.waiting);
     }
     /* the log hook: a buffer for less than one entry takes nothing, misuse is refused */
     LONGLONG small[2];
@@ -539,28 +540,57 @@ static void test_wayland(UINT hz, const char *want)
     test_show_hide_race(hz, modes);
     test_hide_with_content(hz, modes);
     test_constraints(modes);
+    test_sticky_wait(hz, modes);
 }
 
 /* the window state the hook reports: 1 shown, 2 configured, 4 role objects, 8 content subsurface,
  * 16 decoration object, 32/64 pointer/keyboard focus */
-static void hook(HWND h, LONGLONG *v) { memset(v, 0, 16 * sizeof *v); CHECK(p_pace(h, 0, v, 16, NULL, NULL) == 16); }
-static LONGLONG wl_state(HWND h) { LONGLONG v[16]; hook(h, v); return v[10]; }
-static LONGLONG wl_replaced(HWND h) { LONGLONG v[16]; hook(h, v); return v[9]; }
+static void hook(HWND h, LONGLONG *v) { memset(v, 0, 17 * sizeof *v); CHECK(p_pace(h, 0, v, 17, NULL, NULL) == 17); }
+static LONGLONG wl_state(HWND h) { LONGLONG v[17]; hook(h, v); return v[10]; }
+static LONGLONG wl_replaced(HWND h) { LONGLONG v[17]; hook(h, v); return v[9]; }
+/* Waiting for the compositor: for the event itself, with a timeout far beyond any round trip (a
+ * loaded machine delays them by seconds; a lost event still fails). Shown and configured: */
+static LONGLONG wait_mapped(HWND h)
+{
+    LONGLONG t0 = qpc(), st = 0;
+    while (((st = wl_state(h)) & 7) != 7 && qpc() - t0 < 10 * 10000000LL) pump_for(5);
+    return st;
+}
+/* draw a frame every 30 ms until at least `frames` commits and `shown` more presented (or, covered,
+ * answered) frames: a window that presents a frame and then stalls fails. Gives up after 10 s or
+ * 300 frames. (Under load the compositor hands buffers back late and frames are merged: how many
+ * draws that takes is not what is tested.) */
+static int presenting(HWND h, int frames, int shown, int covered, LONGLONG *c, LONGLONG *c2)
+{
+    counters(h, c);
+    LONGLONG t0 = qpc();
+    for (int k = 0; k < 300 && qpc() - t0 < 10 * 10000000LL; k++) {
+        draw(h); pump_for(30);
+        counters(h, c2);
+        LONGLONG got = covered ? c2[4] + c2[5] - c[4] - c[5] : c2[4] - c[4];
+        if (c2[1] >= c[1] + frames && got >= shown) break;
+    }
+    settle(h);
+    counters(h, c2);
+    return c2[1] >= c[1] + frames && (covered ? c2[4] + c2[5] >= c[4] + c[5] + shown : c2[4] >= c[4] + shown);
+}
 /* ShowWindow(SW_HIDE) and what it did: the window gets a fresh surface exactly when paced commits
  * still waited (without the knob never), and then it has lost pointer and keyboard focus at once
  * (not by leave events that may come later) and the new surface has nothing queued and no opaque
  * region yet */
 static void hide_checked(HWND h, int modes, struct hid *r)
 {
-    LONGLONG a[16], b[16];
+    LONGLONG a[17], b[17];
     hook(h, a);
     ShowWindow(h, SW_HIDE);
     hook(h, b);
     r->replaced = (int)(b[9] - a[9]);
     r->waiting = b[14];
+    r->wait_sent = b[16];
     r->stale0 = a[15];
     r->deco = a[10] & 16;
-    CHECK(r->replaced == (b[14] > 0));
+    /* (or a wait_barrier went out on that surface at all: Weston keeps it, see test_sticky_wait) */
+    CHECK(r->replaced == (b[14] > 0 || b[16]));
     if (!modes) CHECK(r->replaced == 0 && b[14] == 0);
     CHECK((b[10] & 7) == 4);
     if (r->replaced) CHECK((b[10] & 96) == 0 && b[11] == 0 && b[12] == 0);
@@ -576,8 +606,9 @@ static void show_checked(HWND h, int modes, const struct hid *r, int covered)
      * title, size limits: one helper makes all role objects) */
     CHECK((wl_state(h) & 16) == r->deco);
     if (!r->replaced) return;
-    LONGLONG v[16];
+    LONGLONG v[17];
     hook(h, v);
+    for (LONGLONG t0 = qpc(); v[15] - r->stale0 < r->waiting && qpc() - t0 < 10 * 10000000LL; ) { pump_for(10); hook(h, v); }
     CHECK(v[15] - r->stale0 >= r->waiting);   /* (an earlier replacement's may come in too) */
     CHECK(v[11] == 0);
     CHECK(v[12] >= 1);
@@ -586,15 +617,10 @@ static void show_checked(HWND h, int modes, const struct hid *r, int covered)
  * subsurface has its frames discarded: then only that they are committed and answered) */
 static void check_mapped_ex(HWND h, int modes, int covered)
 {
-    LONGLONG st = 0, c[7], c2[7];
-    for (int i = 0; i < 100 && ((st = wl_state(h)) & 7) != 7; i++) pump_for(10);
+    LONGLONG st = wait_mapped(h), c[7], c2[7];
     CHECK((st & 7) == 7);
-    counters(h, c);
-    for (int k = 0; k < 10; k++) { draw(h); pump_for(30); }
-    settle(h);
-    counters(h, c2);
-    /* (KWin holds buffers longer: a frame that finds all three busy goes out with a later one) */
-    int ok = c2[1] >= c[1] + 5 && (covered ? c2[4] + c2[5] >= c[4] + c[5] + 3 : c2[4] >= c[4] + 3);   /* not shown once and stalled */
+    if (!modes) { for (int k = 0; k < 5; k++) { draw(h); pump_for(20); } return; }   /* (nothing is counted) */
+    int ok = presenting(h, 5, 3, covered, c, c2);
     if (modes && !ok) printf("check_mapped: commits %lld -> %lld, presented %lld -> %lld, discarded %lld -> %lld\n", c[1], c2[1], c[4], c2[4], c[5], c2[5]);
     if (modes) CHECK(ok);
 }
@@ -621,12 +647,12 @@ static void test_hide_minimised(UINT hz, int modes)
         hide_checked(h, modes, &r);   /* hidden, waiting for a show, role objects ready */
         double ms = (double)(qpc() - t) / 10000;
         if (ms > worst) worst = ms;
-        if (r.waiting) queued++;
+        if (r.waiting || r.wait_sent) queued++;
         pump_for(it % 2 ? 0 : 40);
         ShowWindow(h, SW_SHOWNORMAL);
         show_checked(h, modes, &r, 0);
     }
-    printf("hide while minimised: worst %.1f ms, %d hides found frames queued, %lld surfaces replaced\n", worst, queued, wl_replaced(h) - rep0);
+    printf("hide while minimised: worst %.1f ms, %d hides found frames queued (or a wait sent), %lld surfaces replaced\n", worst, queued, wl_replaced(h) - rep0);
     CHECK(worst < 30);
     /* KWin keeps a minimised window's frames waiting: every such hide found them and replaced */
     CHECK(wl_replaced(h) - rep0 == queued);
@@ -656,7 +682,7 @@ static void test_show_hide_race(UINT hz, int modes)
         int main_hides = !(it & 1);
         /* start state: shown and configured (main hides) or hidden (main shows) */
         ShowWindow(h, SW_HIDE); ShowWindow(h, SW_SHOWNORMAL);
-        for (int i = 0; i < 100 && (wl_state(h) & 7) != 7; i++) pump_for(5);
+        CHECK((wait_mapped(h) & 7) == 7);
         if (it % 10 == 5) { ShowWindow(h, SW_MINIMIZE); pump_for(50); }
         draw(h); spin_until(qpc() + p100 * 6 / 10); draw(h);
         if (!main_hides) ShowWindow(h, SW_HIDE);
@@ -670,7 +696,7 @@ static void test_show_hide_race(UINT hz, int modes)
         CloseHandle(t);
         LONGLONG st = wl_state(h);
         if (st & 1) {
-            for (int i = 0; i < 100 && ((st = wl_state(h)) & 7) != 7; i++) pump_for(10);
+            st = wait_mapped(h);
             CHECK((st & 7) == 7);
             shown_end++;
         } else { CHECK((st & 7) == 4); hidden_end++; }
@@ -727,9 +753,9 @@ static void test_constraints(int modes)
     SetForegroundWindow(a);
     ClipCursor(&clip);
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
-    pump_for(50);
-    LONGLONG v[16];
+    LONGLONG v[17];
     hook(a, v);
+    for (LONGLONG t0 = qpc(); !(v[13] & 3) && qpc() - t0 < 3 * 10000000LL; ) { pump_for(10); hook(a, v); }   /* (focus first) */
     LONGLONG have = v[13] & 3;
     printf("constraints: window has %lld (1 confinement, 2 idle inhibitor)\n", have);
     if (have && modes) {
@@ -751,8 +777,8 @@ static void test_constraints(int modes)
     SetForegroundWindow(b);
     ClipCursor(&clip);
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
-    pump_for(50);
     hook(b, v);
+    for (LONGLONG t0 = qpc(); (v[13] & 3) != have && qpc() - t0 < 10 * 10000000LL; ) { pump_for(10); SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED); hook(b, v); }
     CHECK((v[13] & 3) == have);   /* a's ended with it: b got its own */
     ClipCursor(NULL);
     SetThreadExecutionState(ES_CONTINUOUS);
@@ -760,6 +786,43 @@ static void test_constraints(int modes)
     hook(b, v);
     CHECK((v[13] & 3) == 0);
     DestroyWindow(b);
+    pump_for(50);
+}
+
+/* Weston 15 keeps a wait_barrier for every later commit of a surface once a commit carrying it was
+ * applied at once (its barrier already clear): weston_surface_apply_state resets fifo_barrier but
+ * not fifo_wait. A hide shortly after a frame (which sets a barrier) then had its unmapping commit
+ * queued behind that barrier although Titania counted nothing waiting, and the new xdg_surface met
+ * the surface's buffer: "xdg_surface must not have a buffer at creation", the connection ended (or
+ * a show's first commit sat behind a barrier no repaint cleared: shown, never configured). Seen
+ * under load only, as timing decides whether a waited frame finds its barrier clear; here waited
+ * frames are sent until some surely did (frames 0.6 periods apart, many of them), the queue is
+ * left to drain completely (nothing counted as waiting), then one frame and the hide at once. */
+static void test_sticky_wait(UINT hz, int modes)
+{
+    if (!(modes & FIFO)) return;
+    HWND h = make_window();
+    LONGLONG p100 = period_100ns(), c[7], c2[7];
+    int sticky = 0, rounds = 0;
+    for (int it = 0; it < 10; it++) {
+        counters(h, c);
+        for (int k = 0; k < 30; k++) { spin_until(qpc() + p100 * 6 / 10); draw(h); if ((k & 7) == 0) pump(); }
+        settle(h);
+        pump_for(1000 / hz * 4 + 20);   /* every barrier cleared, every frame resolved */
+        counters(h, c2);
+        CHECK(c2[6] == 0);
+        int waited = c2[2] > c[2];   /* (under load a round may find nothing to queue behind) */
+        draw(h);               /* a frame that sets a barrier, waits for nothing */
+        struct hid r;
+        hide_checked(h, modes, &r);
+        if (waited) { CHECK(r.replaced == 1); rounds++; }   /* a wait_barrier went out on this surface */
+        if (r.replaced) sticky++;
+        ShowWindow(h, SW_SHOWNORMAL);
+        show_checked(h, modes, &r, 0);
+    }
+    printf("sticky wait: %d of 10 hides replaced the surface, %d rounds with waited frames\n", sticky, rounds);
+    CHECK(rounds >= 1);
+    DestroyWindow(h);
     pump_for(50);
 }
 

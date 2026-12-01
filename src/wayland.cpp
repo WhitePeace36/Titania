@@ -139,6 +139,12 @@ struct tt_wl_window {
     unsigned pace_nlog;
     unsigned pace_replaced;        /* toplevel surfaces given up on hide because a frame was still queued */
     int pace_hide_waiting;         /* test hook: pace_waiting as the last hide found it */
+    /* a wait_barrier went out on this surface. Weston 15 keeps it for every later commit of the
+     * surface whenever such a commit was applied at once (the barrier was clear):
+     * weston_surface_apply_state resets fifo_barrier but not fifo_wait. Any later commit, the
+     * unmapping one of a hide included, then queues behind the next barrier, which nothing that
+     * pace_waiting counts tells (replace_surface) */
+    bool pace_wait_sent, pace_hide_wait_sent;
     unsigned pace_stale;           /* test hook: constrained feedback that came for a replaced surface */
 };
 
@@ -393,7 +399,7 @@ static bool pace_commit(struct tt_wl_window *ww)
     tt_pace_commit(&ww->pace, now, v.period_ns, v.last_ns + v.period_ns, v.anchored, mon < 0 ? 0 : modes, &plan);
     if (ww->fifo && (modes & TT_PACE_FIFO)) {
         wp_fifo_v1_set_barrier(ww->fifo);
-        if (plan.wait) wp_fifo_v1_wait_barrier(ww->fifo);
+        if (plan.wait) { wp_fifo_v1_wait_barrier(ww->fifo); ww->pace_wait_sent = true; }
     }
     if (ww->timer && plan.target_ns) {
         int64_t t = plan.target_ns;
@@ -429,8 +435,8 @@ static void pace_detach(struct tt_wl_window *ww)
  * bound, toplevel surfaces replaced on hide, state (1 shown, 2 configured, 4 role objects, 8 content
  * subsurface, 16 decoration object, 32 pointer focus, 64 keyboard focus), commits waiting now, opaque regions declared on this surface,
  * made for this surface (1 confinement, 2 idle inhibitor, 4 pointer lock), commits waiting as the
- * last hide found them, constrained feedback for a replaced surface }; op 2: send a request that is
- * a protocol error; op 1: the frames
+ * last hide found them, constrained feedback for a replaced surface, whether the last hide found a
+ * wait_barrier sent on its surface }; op 2: send a request that is a protocol error; op 1: the frames
  * resolved since the last call, oldest first, three values each (commit ns, present ns or 0 for discarded, flags: 1 waited, 2 timestamp); returns the
  * number of values written, -1 on misuse */
 int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
@@ -448,7 +454,7 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
     }
     if (op == 0) {
         const tt_pace &p = ww->pace;
-        int64_t v[16] = { (int64_t)(wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0))), (int64_t)p.commits, (int64_t)p.waits,
+        int64_t v[17] = { (int64_t)(wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0))), (int64_t)p.commits, (int64_t)p.waits,
                          (int64_t)p.stamps, (int64_t)p.presented, (int64_t)p.discarded, p.outstanding,
                          (int64_t)(wl.presentation ? wl.pace_avail : 0),
                          (int64_t)((wl.fifo_mgr ? TT_PACE_FIFO : 0) | (wl.timing_mgr ? TT_PACE_TIME : 0)), (int64_t)ww->pace_replaced,
@@ -458,8 +464,8 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
                          (int64_t)((wl.confined && wl.confined_surface && wl.confined_surface == ww->surface ? 1 : 0) |
                                    (wl.idle_inhibitor && wl.inhibit_surface && wl.inhibit_surface == ww->surface ? 2 : 0) |
                                    (wl.locked && wl.locked_surface && (wl.locked_surface == ww->surface || wl.locked_surface == ww->vk_surface) ? 4 : 0)),
-                         ww->pace_hide_waiting, (int64_t)ww->pace_stale };
-        for (; n < 16 && n < max; n++) out[n] = v[n];
+                         ww->pace_hide_waiting, (int64_t)ww->pace_stale, (int64_t)ww->pace_hide_wait_sent };
+        for (; n < 17 && n < max; n++) out[n] = v[n];
     } else {
         unsigned have = !ww->pace_log ? 0 : ww->pace_nlog < 256 ? ww->pace_nlog : 256, take = (unsigned)max / 3 < have ? (unsigned)max / 3 : have;
         for (unsigned i = 0; i < take; i++) {
@@ -1378,7 +1384,9 @@ static void stop_repeat(void);
  * protocol error on Weston ("xdg_surface must not have a buffer at creation"). Waiting for it is no
  * answer: a minimised window's frames wait for a refresh that may never take them (100 ms per hide
  * on KWin), and letting go of the lock meanwhile let a concurrent show slip in. So the window gets
- * a fresh wl_surface with its own objects and role objects, ready for the next show; the queued
+ * a fresh wl_surface with its own objects and role objects, ready for the next show (also once a
+ * wait_barrier went out on the surface at all: Weston 15 may keep it for every later commit, see
+ * pace_wait_sent; a hide then met its own unmapping commit queued, under load); the queued
  * commits go with the old surface. Mapped state that hangs off the surface moves along: the
  * content subsurface, a pointer lock or confinement, an idle inhibitor, the content type. The window loses pointer
  * and keyboard focus here, not by the compositor's leave events (they may come after the old
@@ -1399,6 +1407,7 @@ static int replace_surface(struct tt_wl_window *ww)
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
     ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
     ww->pace_waiting = 0; ww->pace_gen++;      /* nothing of the new surface is queued */
+    ww->pace_wait_sent = false;
     tt_pace_restart(&ww->pace);
     ww->pace_replaced++;
     /* the content surface stays the same wl_surface (only its subsurface role object is made anew
@@ -1452,8 +1461,9 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
         update_inhibit(ww);
-        bool queued = ww->surface && ww->pace_waiting > 0;
+        bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent);
         ww->pace_hide_waiting = ww->pace_waiting;
+        ww->pace_hide_wait_sent = ww->pace_wait_sent;
         if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
         /* xdg requires re-creating the role objects to map again (destroying the toplevel unmaps) */
         drop_dialog(ww);
