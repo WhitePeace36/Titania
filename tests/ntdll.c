@@ -426,9 +426,9 @@ static void test_sections(void)
     /* pagefile-backed, named */
     us(&name, L"\\BaseNamedObjects\\tt_nt_section");
     sz.QuadPart = 0x30000;
-    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, NULL, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC00000F0);   /* no size */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, NULL, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC00000F2);   /* no size: STATUS_INVALID_PARAMETER_4 (bug: the STATUS_INVALID_PARAMETER_n values here were two too low, _3 was _1's 0xC00000EF) */
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_NOACCESS, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000045);
-    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, 0, NULL) == (NTSTATUS)0xC00000F2);
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, 0, NULL) == (NTSTATUS)0xC00000F4);
     CHECK(pNtCreateSection(NULL, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000005);
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == 0 && s);
     CHECK(pNtCreateSection(&s2, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION);
@@ -449,7 +449,7 @@ static void test_sections(void)
     off.QuadPart = 0x20000; vs3 = 0x20000;
     CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000001F);   /* past the end */
     vs3 = 0;
-    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 3, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F4);   /* no such inheritance */
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 3, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F6);   /* no such inheritance */
     CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_EXECUTE_READ) == (NTSTATUS)0xC000004E); /* STATUS_SECTION_PROTECTION */
     CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_NOACCESS) == (NTSTATUS)0xC0000045);
     CHECK(pNtMapViewOfSection((HANDLE)0xdead0, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == ST_INVALID_HANDLE);
@@ -1328,10 +1328,10 @@ int main(void)
         CHECK(NtAllocateVirtualMemory(self, &a2, 21, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC0000017 && !a2);   /* 21 never succeeds: STATUS_NO_MEMORY */
         for (ULONG_PTR zb = 22; zb < 32; zb += 3) {
             a2 = NULL; sz = 0x1000;
-            CHECK(NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000EF && !a2);   /* STATUS_INVALID_PARAMETER_3 */
+            CHECK(NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000F1 && !a2);   /* STATUS_INVALID_PARAMETER_3 */
         }
         a2 = NULL; sz = 0x1000;
-        CHECK(NtAllocateVirtualMemory(self, &a2, 0x1234, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000EF);     /* a mask below the granularity */
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0x1234, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000F1);     /* a mask below the granularity */
         /* 32 and more: a mask, only its leading zeroes matter (x64 and WOW64) */
         a2 = NULL; sz = 0x1000;
         st = NtAllocateVirtualMemory(self, &a2, 0x1aaaaaaa, &sz, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
@@ -1339,8 +1339,8 @@ int main(void)
         if (st == 0) { sz = 0; CHECK(NtFreeVirtualMemory(self, &a2, &sz, MEM_RELEASE) == 0); }
         /* flags, protection, handles, pointers */
         a2 = NULL; sz = 0x1000;
-        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT | 0x40000000 /* AT_ROUND_TO_PAGE */, PAGE_READWRITE) == (NTSTATUS)0xC00000F1);   /* STATUS_INVALID_PARAMETER_5 */
-        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F1);
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT | 0x40000000 /* AT_ROUND_TO_PAGE */, PAGE_READWRITE) == (NTSTATUS)0xC00000F3);   /* STATUS_INVALID_PARAMETER_5 */
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F3);
         CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT, 0) == (NTSTATUS)0xC0000045 && !a2);              /* STATUS_INVALID_PAGE_PROTECTION */
         CHECK(NtAllocateVirtualMemory((HANDLE)0xdead0, &a2, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == ST_INVALID_HANDLE);
         CHECK(NtAllocateVirtualMemory(self, NULL, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC0000005);
