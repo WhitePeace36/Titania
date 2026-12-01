@@ -636,6 +636,13 @@ static bool spdrp_key(DWORD prop, DEVPROPKEY *k)
     k->fmtid = DEVPKEY_DEVICE; k->pid = map[prop];
     return true;
 }
+/* properties written with SetupDiSetDeviceRegistryProperty, by device instance id and SPDRP_* (the
+ * device's registry key on Windows; Titania's devices come from the host, so this process keeps them):
+ * the registry type and the data (strings as UTF-16) */
+struct SetProp { std::string id; DWORD prop, type; std::vector<uint8_t> d; };
+pthread_mutex_t setprops_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<SetProp> setprops;
+static bool reg_is_string(DWORD t) { return t == 1 || t == 2 || t == 7; }
 static BOOL registry_property(HANDLE h, SP_DEVINFO_DATA *dev, DWORD prop, DWORD *type, BYTE *buf, DWORD size, DWORD *req, bool wide)
 {
     DevSet *s = get_set(h);
@@ -644,10 +651,20 @@ static BOOL registry_property(HANDLE h, SP_DEVINFO_DATA *dev, DWORD prop, DWORD 
     if (ni < 0) return FALSE;
     if (prop >= 0x25 /* SPDRP_MAXIMUM_PROPERTY */) { tt_set_last_error(ERROR_INVALID_REG_PROPERTY); return FALSE; }
     DEVPROPKEY k; Prop p;
-    if (!spdrp_key(prop, &k) || !node_prop(ni, k, p)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    DWORD rtype = p.type == DEVPROP_TYPE_STRING_LIST ? 7 /* REG_MULTI_SZ */ : 1 /* REG_SZ */;
+    DWORD rtype = 0;
+    bool have = false;
+    {
+        std::string id = node_copy(ni).id;
+        tt::ScopedLock l(setprops_lock);
+        for (const SetProp &sp : setprops)
+            if (sp.prop == prop && !strcasecmp(sp.id.c_str(), id.c_str())) { rtype = sp.type; p.d = sp.d; have = true; break; }
+    }
+    if (!have) {
+        if (!spdrp_key(prop, &k) || !node_prop(ni, k, p)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+        rtype = p.type == DEVPROP_TYPE_STRING_LIST ? 7 /* REG_MULTI_SZ */ : 1 /* REG_SZ */;
+    }
     std::vector<uint8_t> data = p.d;
-    if (!wide) {
+    if (!wide && reg_is_string(rtype)) {
         std::string a;
         for (size_t i = 0; i + 1 < data.size(); i += 2) a.push_back((char)(data[i] < 0x80 && !data[i + 1] ? data[i] : '?'));
         data.assign(a.begin(), a.end());
@@ -660,6 +677,40 @@ static BOOL registry_property(HANDLE h, SP_DEVINFO_DATA *dev, DWORD prop, DWORD 
 }
 static WINAPI BOOL tt_SetupDiGetDeviceRegistryPropertyW(HANDLE h, SP_DEVINFO_DATA *d, DWORD p, DWORD *t, BYTE *b, DWORD n, DWORD *r) { return registry_property(h, d, p, t, b, n, r, true); }
 static WINAPI BOOL tt_SetupDiGetDeviceRegistryPropertyA(HANDLE h, SP_DEVINFO_DATA *d, DWORD p, DWORD *t, BYTE *b, DWORD n, DWORD *r) { return registry_property(h, d, p, t, b, n, r, false); }
+/* SetupDiSetDeviceRegistryProperty: the properties Windows lets setup programs write (descriptions,
+ * ids, filters, flags, security); the others are ERROR_INVALID_REG_PROPERTY. No data (NULL, 0)
+ * removes the value. Administrators only, as the device keys are. */
+static BOOL set_registry_property(HANDLE h, SP_DEVINFO_DATA *dev, DWORD prop, const BYTE *buf, DWORD size, bool wide)
+{
+    DevSet *s = get_set(h);
+    if (!s) return FALSE;
+    int ni = devinfo_node(s, dev);
+    if (ni < 0) return FALSE;
+    static const DWORD types[0x25] = {
+        /* DEVICEDESC */ 1, /* HARDWAREID */ 7, /* COMPATIBLEIDS */ 7, 0, 0, 0, 0, 0, 0, 0, /* CONFIGFLAGS */ 4, 0,
+        /* FRIENDLYNAME */ 1, /* LOCATION_INFORMATION */ 1, 0, 0, 0, /* UPPERFILTERS */ 7, /* LOWERFILTERS */ 7, 0, 0, 0, 0,
+        /* SECURITY */ 3, /* SECURITY_SDS */ 1, /* DEVTYPE */ 4, /* EXCLUSIVE */ 4, /* CHARACTERISTICS */ 4, 0, 0,
+        /* UI_NUMBER_DESC_FORMAT */ 1, 0, 0, /* REMOVAL_POLICY_OVERRIDE */ 4, 0, 0, 0 };
+    if (prop >= 0x25 || !types[prop]) { tt_set_last_error(ERROR_INVALID_REG_PROPERTY); return FALSE; }
+    if (!buf && size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_elevated) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    DWORD type = types[prop];
+    if (type == 4 && buf && size != 4) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    std::vector<uint8_t> d(buf, buf + (buf ? size : 0));
+    if (buf && reg_is_string(type) && !wide) {   /* ANSI strings are kept as UTF-16, as the registry does */
+        std::vector<uint8_t> w;
+        for (uint8_t c : d) { w.push_back(c); w.push_back(0); }
+        d.swap(w);
+    }
+    std::string id = node_copy(ni).id;
+    tt::ScopedLock l(setprops_lock);
+    for (size_t i = 0; i < setprops.size(); i++)
+        if (setprops[i].prop == prop && !strcasecmp(setprops[i].id.c_str(), id.c_str())) { setprops.erase(setprops.begin() + (long)i); break; }
+    if (buf) setprops.push_back({ id, prop, type, d });
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupDiSetDeviceRegistryPropertyW(HANDLE h, SP_DEVINFO_DATA *d, DWORD p, const BYTE *b, DWORD n) { return set_registry_property(h, d, p, b, n, true); }
+static WINAPI BOOL tt_SetupDiSetDeviceRegistryPropertyA(HANDLE h, SP_DEVINFO_DATA *d, DWORD p, const BYTE *b, DWORD n) { return set_registry_property(h, d, p, b, n, false); }
 
 static BOOL return_prop(bool found, Prop &p, DEVPROPTYPE *type, BYTE *buf, DWORD size, DWORD *req, DWORD flags)
 {
@@ -1298,7 +1349,7 @@ TT_EXPORTS("setupapi", setupapi,
     TT_X(SetupDiCreateDeviceInfoList), TT_X(SetupDiCreateDeviceInfoListExW), TT_X(SetupDiDestroyDeviceInfoList),
     TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW),
     TT_X(SetupDiGetDeviceInterfaceDetailA), TT_X(SetupDiGetDeviceInstanceIdW), TT_X(SetupDiGetDeviceInstanceIdA),
-    TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(SetupDiGetDeviceRegistryPropertyA), TT_X(SetupDiGetDevicePropertyW),
+    TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(SetupDiGetDeviceRegistryPropertyA), TT_X(SetupDiSetDeviceRegistryPropertyW), TT_X(SetupDiSetDeviceRegistryPropertyA), TT_X(SetupDiGetDevicePropertyW),
     TT_X(SetupDiGetDeviceInterfacePropertyW), TT_X(SetupDiOpenDeviceInfoW), TT_X(SetupDiOpenDeviceInfoA),
     TT_X(SetupDiOpenDeviceInterfaceW), TT_X(SetupDiOpenDeviceInterfaceA), TT_X(SetupDiGetDeviceInterfaceAlias),
     TT_X(SetupDiOpenDevRegKey), TT_X(SetupDiClassGuidsFromNameW), TT_X(SetupDiClassGuidsFromNameA),
