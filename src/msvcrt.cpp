@@ -1054,6 +1054,23 @@ static CDECL int64_t tt__strtoi64(const char *s, char **e, int b) { return wto_s
 static CDECL uint64_t tt__strtoui64(const char *s, char **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
 static CDECL long long tt_strtoll(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
 static CDECL unsigned long long tt_strtoull(const char *s, char **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
+/* The UCRT's unsigned forms differ on negative overflow: its parse_integer stores the maximum with ERANGE
+ * and negates only a value that fits, so strtoul("-4294967296") is ULONG_MAX there and 1 in msvcrt.dll
+ * (whose strtoxl clamps, then negates; Wine's msvcrt tests). From the UCRT source (corecrt_internal_strtox.h). */
+template <class T, class C> static T ucrt_unsigned(const C *s, std::type_identity_t<C> **e, int b)
+{
+    wparse r = wparse_int(s, e, b);
+    if (r.over || r.mag > std::numeric_limits<T>::max()) { errno = ERANGE; return std::numeric_limits<T>::max(); }
+    return r.neg ? (T)(0 - (T)r.mag) : (T)r.mag;
+}
+static CDECL ULONG ucrt_strtoul(const char *s, char **e, int b) { return ucrt_unsigned<uint32_t>(s, e, b); }
+static CDECL uint64_t ucrt_strtoull(const char *s, char **e, int b) { return ucrt_unsigned<uint64_t>(s, e, b); }
+static CDECL ULONG ucrt_wcstoul(const WCHAR *s, WCHAR **e, int b) { return ucrt_unsigned<uint32_t>(s, e, b); }
+static CDECL uint64_t ucrt_wcstoull(const WCHAR *s, WCHAR **e, int b) { return ucrt_unsigned<uint64_t>(s, e, b); }
+static CDECL ULONG ucrt_strtoul_l(const char *s, char **e, int b, void *) { return ucrt_unsigned<uint32_t>(s, e, b); }
+static CDECL uint64_t ucrt_strtoull_l(const char *s, char **e, int b, void *) { return ucrt_unsigned<uint64_t>(s, e, b); }
+static CDECL ULONG ucrt_wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *) { return ucrt_unsigned<uint32_t>(s, e, b); }
+static CDECL uint64_t ucrt_wcstoull_l(const WCHAR *s, WCHAR **e, int b, void *) { return ucrt_unsigned<uint64_t>(s, e, b); }
 /* msvcrt.dll's _wtoi/_wtol/_wtoi64 (and atoi/atol): no range check, the value wraps, errno is not touched;
  * the UCRT's (and the _l forms) clamp with ERANGE */
 template <class T> static T wto_wrap(const WCHAR *s)
@@ -1565,7 +1582,12 @@ static CDECL int ucrt_strncmp(const char *a, const char *b, size_t n)
     return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
 }
 TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (void *)ucrt__wtoi }, { "_wtoi64", (void *)ucrt__wtoi64 },
-    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi }, { "_atoi64", (void *)tt_atoll })
+    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi }, { "_atoi64", (void *)tt_atoll },
+    { "strtoul", (void *)ucrt_strtoul }, { "strtoull", (void *)ucrt_strtoull }, { "_strtoui64", (void *)ucrt_strtoull },
+    { "wcstoul", (void *)ucrt_wcstoul }, { "wcstoull", (void *)ucrt_wcstoull }, { "_wcstoui64", (void *)ucrt_wcstoull },
+    { "_strtoul_l", (void *)ucrt_strtoul_l }, { "_strtoull_l", (void *)ucrt_strtoull_l }, { "_strtoui64_l", (void *)ucrt_strtoull_l },
+    { "_wcstoul_l", (void *)ucrt_wcstoul_l }, { "_wcstoull_l", (void *)ucrt_wcstoull_l }, { "_wcstoui64_l", (void *)ucrt_wcstoull_l },
+    { "strtoumax", (void *)ucrt_strtoull }, { "wcstoumax", (void *)ucrt_wcstoull })
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);

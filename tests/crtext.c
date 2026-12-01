@@ -1951,7 +1951,21 @@ static void test_narrow_ints(void)
         long long r = _strtoi64(t64[i].str, NULL, t64[i].base);
         unsigned long long ur = _strtoui64(t64[i].str, NULL, t64[i].base);
         if (r != t64[i].res || ur != t64[i].ures || _strtoi64_l(t64[i].str, NULL, t64[i].base, NULL) != r || u_strtoll(t64[i].str, NULL, t64[i].base) != r ||
-            u_strtoull(t64[i].str, NULL, t64[i].base) != ur) { printf("FAIL strtoi64 %u: %lld %llu\n", (unsigned)i, r, ur); fails++; }
+            (ur != 1 && u_strtoull(t64[i].str, NULL, t64[i].base) != ur)) { printf("FAIL strtoi64 %u: %lld %llu\n", (unsigned)i, r, ur); fails++; }
+    }
+    {   /* the UCRT on negative overflow: the maximum with ERANGE, not msvcrt.dll's 1 (UCRT source) */
+        unsigned long (__cdecl *u_strtoul)(const char *, char **, int) = (unsigned long (__cdecl *)(const char *, char **, int))GetProcAddress(u, "strtoul");
+        unsigned long (__cdecl *u_wcstoul)(const wchar_t *, wchar_t **, int) = (unsigned long (__cdecl *)(const wchar_t *, wchar_t **, int))GetProcAddress(u, "wcstoul");
+        int *pe = _errno();
+        CHECK(u_strtoul && u_wcstoul);
+        if (u_strtoul && u_wcstoul) {
+            *pe = 0; CHECK(u_strtoul("-4294967296", NULL, 10) == ULONG_MAX && *pe == ERANGE);
+            *pe = 0; CHECK(u_strtoul("-4294967295", NULL, 10) == 1 && *pe == 0);      /* fits: negated */
+            *pe = 0; CHECK(u_strtoull("-99999999999999999999", NULL, 10) == ULLONG_MAX && *pe == ERANGE);
+            *pe = 0; CHECK(u_strtoull("-18446744073709551615", NULL, 10) == 1 && *pe == 0);
+            *pe = 0; CHECK(u_wcstoul(L"-4294967296", NULL, 10) == ULONG_MAX && *pe == ERANGE);
+            *pe = 0; CHECK(strtoul("-4294967296", NULL, 10) == 1 && *pe == ERANGE);   /* msvcrt.dll keeps its 1 */
+        }
     }
     /* errno and the end pointer (Wine's msvcrt string tests) */
     char *end; const char *str;
