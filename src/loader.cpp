@@ -2068,6 +2068,17 @@ void tt_loader_process_detach(void)
     loader_mirror_leave();
 }
 
+/* The start of a .NET program (src/process.cpp): its mscoree.dll is what a static import is for a native
+ * program (it cannot start without it), so a missing framework may be installed now, bounded (review 73b M2) */
+tt_module *tt_load_library_at_start(const char *name, DWORD *err)
+{
+    tt::ScopedLock l(tt_loader_lock);   /* recursive; the flag is read under it */
+    loading_exe_imports = true;
+    tt_module *m = tt_load_library(name, err);
+    loading_exe_imports = false;
+    return m;
+}
+
 tt_module *tt_load_exe(const char *unix_path)
 {
     DWORD err = 0;

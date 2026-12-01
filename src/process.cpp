@@ -3206,6 +3206,48 @@ static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { tt_GetStartupInfoA(si)
 static const char *exe_path;
 static int exit_status;
 
+/* A .NET Framework executable (an IL-only image: the loader mapped it without imports or entry point)
+ * starts as on Windows, in the shim mscoree.dll's _CorExeMain, which picks the runtime the program
+ * asks for (its metadata version, <supportedRuntime> in its .config) and runs it. mscoree.dll and the
+ * runtime are Microsoft's: the .NET Framework installed into the prefix. Titania has no builtin
+ * mscoree, so a prefix without the framework gets it installed now (src/redist.cpp, entry dotnet48,
+ * trigger "mscoree"); without it the program cannot run. */
+static const char *clr_metadata_version(const uint8_t *base, size_t size, uint32_t cor_rva, char *out, size_t n)
+{
+    out[0] = 0;
+    if ((uint64_t)cor_rva + 16 > size) return out;
+    const uint8_t *cor = base + cor_rva;
+    uint32_t md = *(const uint32_t *)(cor + 8);   /* IMAGE_COR20_HEADER.MetaData.VirtualAddress */
+    if (!md || (uint64_t)md + 16 > size) return out;   /* a header pointing outside the image: no version to name */
+    const uint8_t *root = base + md;
+    if (*(const uint32_t *)root != 0x424A5342 /* BSJB */) return out;
+    uint32_t len = *(const uint32_t *)(root + 12);
+    if (len > 255 || (uint64_t)md + 16 + len > size) return out;
+    snprintf(out, n, "%.*s", (int)len, (const char *)root + 16);
+    return out;
+}
+static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
+{
+    char ver[256];
+    clr_metadata_version(base, size, cor_rva, ver, sizeof ver);
+    TT_TRACE("%s is a .NET Framework program (runtime %s)\n", exe_path, ver[0] ? ver : "?");
+    DWORD err = 0;
+    extern tt_module *tt_load_library_at_start(const char *name, DWORD *err);   /* src/loader.cpp */
+    tt_module *ee = tt_load_library_at_start("mscoree.dll", &err);
+    if (!ee) {
+        tt_log("%s is a .NET Framework program (runtime %s) and the .NET Framework is not installed in this prefix: it cannot run "
+               "(titania --install-redist dotnet48 installs it)\n", exe_path, ver[0] ? ver : "?");
+        return (int)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
+    }
+    tt_process_attach_all();
+    int (WINAPI *cor_exe_main)(void) = (int (WINAPI *)(void))tt_get_proc_address(ee, "_CorExeMain", 0);
+    if (!cor_exe_main) {
+        tt_log("%s: mscoree.dll has no _CorExeMain\n", exe_path);
+        return (int)0xC0000139;   /* STATUS_ENTRYPOINT_NOT_FOUND */
+    }
+    return cor_exe_main();
+}
+
 static void *win_main_thread(void *p)
 {
     (void)p;
@@ -3235,14 +3277,12 @@ static void *win_main_thread(void *p)
     extern int (*tt_builtin_program_entry(const void *base))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
     if (!m->entry) {
-        /* a .NET Framework executable starts in mscoree!_CorExeMain, i.e. the CLR: Titania has none yet */
         const uint8_t *b = (const uint8_t *)m->base;
         const uint8_t *nt = b + *(const uint32_t *)(b + 0x3C);
         bool pe64 = *(const uint16_t *)(nt + 24) == 0x20B;
         const uint32_t *clr = (const uint32_t *)(nt + 24 + (pe64 ? 112 : 96) + 14 * 8);
-        if (clr[0]) tt_log("%s is a .NET Framework program: Titania has no CLR (mscoree/Mono) yet, so it cannot run\n", exe_path);
-        else tt_log("%s has no entry point\n", exe_path);
-        tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */);
+        if (!clr[0]) { tt_log("%s has no entry point\n", exe_path); tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */); }
+        tt_exit_process((UINT)clr_exe_main(b, m->size, clr[0]));
     }
     TT_TRACE("calling entry point %p\n", m->entry);
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))m->entry);
@@ -3265,8 +3305,28 @@ static void run_in_other_runtime(char **argv, const char *exe)
     if (pe + 24 + 0xE0 > (uint32_t)n || memcmp(h + pe, "PE\0\0", 4)) return;
     uint16_t machine = *(uint16_t *)(h + pe + 4);
     const uint8_t *oh = h + pe + 24;
-    bool managed = machine == 0x14C && *(uint16_t *)oh == 0x10B && *(uint32_t *)(oh + 96 + 14 * 8) != 0;   /* CLR header */
-    bool other = TT_64 ? (machine == 0x14C && !managed) : machine == 0x8664;
+    /* an IL-only PE32 image (AnyCPU) runs as 64-bit; one that requires 32 bits (COMIMAGE_FLAGS_32BITREQUIRED,
+     * also set for "prefer 32-bit") or has native code (no COMIMAGE_FLAGS_ILONLY) runs in the 32-bit runtime */
+    bool managed = false;
+    uint32_t cor_rva = machine == 0x14C && *(uint16_t *)oh == 0x10B ? *(uint32_t *)(oh + 96 + 14 * 8) : 0;
+    if (cor_rva) {
+        uint16_t nsec = *(uint16_t *)(h + pe + 6), opt = *(uint16_t *)(h + pe + 20);
+        uint32_t flags = 0;
+        for (uint32_t i = 0, sec = pe + 24 + opt; i < nsec && sec + 40 * (i + 1) <= (uint32_t)n; i++) {
+            const uint8_t *sh = h + sec + 40 * i;
+            uint32_t va = *(uint32_t *)(sh + 12), vs = *(uint32_t *)(sh + 8), raw = *(uint32_t *)(sh + 20);
+            if (!vs) vs = *(uint32_t *)(sh + 16);
+            if (cor_rva < va || cor_rva - va >= vs) continue;
+            int f = open(exe, O_RDONLY | O_CLOEXEC);
+            if (f >= 0 && pread(f, &flags, 4, (off_t)raw + (cor_rva - va) + 16) != 4) flags = 0;
+            if (f >= 0) close(f);
+            break;
+        }
+        managed = (flags & 1) && !(flags & 2);
+    }
+    /* in the 32-bit runtime an AnyCPU program goes to the 64-bit one, as on 64-bit Windows; without a 64-bit
+     * runtime it stays (as on 32-bit Windows) */
+    bool other = TT_64 ? (machine == 0x14C && !managed) : (machine == 0x8664 || managed);
     if (!other) return;
     const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
     char self[PATH_MAX], cand[4][PATH_MAX];
@@ -3290,6 +3350,7 @@ static void run_in_other_runtime(char **argv, const char *exe)
         argv[0] = c;
         execv(c, argv);
     }
+    if (!TT_64 && managed) return;
     fprintf(stderr, "titania: %s is a %d-bit program and the %d-bit runtime was not found (make %s; or set %s)\n", exe,
             TT_64 ? 32 : 64, TT_64 ? 32 : 64, TT_64 ? "all32" : "runtime", TT_64 ? "TITANIA32" : "TITANIA64");
     exit(2);
