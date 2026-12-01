@@ -67,7 +67,7 @@ static WINAPI void tt_InitMUILanguage(WORD lang) { (void)lang; }
 
 namespace {
 struct subclass { SUBCLASSPROC_ proc; UINT_PTR id; DWORD_PTR ref; };
-struct subclass_chain { WNDPROC_ original; std::vector<subclass> procs; };   /* procs.back() runs first */
+struct subclass_chain { WNDPROC_ original; std::vector<subclass> procs; bool ansi; };   /* procs.back() runs first; ansi: the window's kind before */
 pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, subclass_chain> *chains;
 /* DefSubclassProc continues from the subclass currently running on this thread */
@@ -108,17 +108,20 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 static void install(HWND h)
 {
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static swl_t swl = u32<swl_t>("SetWindowLongPtrW");
+    static swl_t swl = u32<swl_t>("SetWindowLongPtrW"), swla = u32<swl_t>("SetWindowLongPtrA");
+    static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
+    /* installed with the window's own kind, so the window stays ANSI or Unicode (as Windows' comctl32) */
     subclass_chain &c = (*chains)[h];
-    c.original = (WNDPROC_)swl(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
+    c.ansi = !is_unicode(h);
+    c.original = (WNDPROC_)(c.ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
 }
 static void remove_all(HWND h)
 {
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static swl_t swl = u32<swl_t>("SetWindowLongPtrW");
-    WNDPROC_ orig = NULL;
-    { tt::ScopedLock lk(sub_lock); auto it = chains->find(h); if (it == chains->end()) return; orig = it->second.original; chains->erase(it); }
-    swl(h, -4, (LONG_PTR)orig);
+    static swl_t swl = u32<swl_t>("SetWindowLongPtrW"), swla = u32<swl_t>("SetWindowLongPtrA");
+    WNDPROC_ orig = NULL; bool ansi = false;
+    { tt::ScopedLock lk(sub_lock); auto it = chains->find(h); if (it == chains->end()) return; orig = it->second.original; ansi = it->second.ansi; chains->erase(it); }
+    (ansi ? swla : swl)(h, -4, (LONG_PTR)orig);
 }
 static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR ref)
 {

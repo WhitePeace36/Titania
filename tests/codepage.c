@@ -755,21 +755,29 @@ static void test_utf7(void)
 
 /* "editchar <cp> <hex>": a character typed into an EDIT made by CreateWindowExA, plain and under an ANSI
  * subclass (bug: TranslateMessage posted the ANSI bytes to the builtin control, which took them as
- * UTF-16 codes: 1252 lost the euro sign, 1251 'ya' became 'y', 932 hiragana became "??") */
+ * UTF-16 codes: 1252 lost the euro sign, 1251 'ya' became 'y', 932 hiragana became "??").
+ * Modes 2 and 3: the procedure's API decides the window's kind, not the creating one (bug: SetWindowLong(Ptr)A/W
+ * left it alone): 2 = a SetWindowLongPtrW subclass of the ANSI-made EDIT sees the UTF-16 character (it
+ * saw the ANSI bytes and passed them on, 1251 'ya' became 'y'); 3 = a SetWindowLongPtrA subclass of an
+ * EDIT made by CreateWindowExW (like a combo box's) sees the ANSI bytes and CallWindowProcA converts them once */
 static WPARAM sub_seen[4]; static int sub_n; static WNDPROC sub_old;
 static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_CHAR && sub_n < 4) sub_seen[sub_n++] = w; return CallWindowProcA(sub_old, h, m, w, l); }
+static LRESULT CALLBACK sub_procw(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_CHAR && sub_n < 4) sub_seen[sub_n++] = w; return CallWindowProcW(sub_old, h, m, w, l); }
 static int test_editchar(UINT cp, WCHAR ch)
 {
     CHECK(GetACP() == cp);
     char want[4]; BOOL used = FALSE;
     int wn = WideCharToMultiByte(CP_ACP, 0, &ch, 1, want, sizeof want, NULL, &used);
     CHECK(wn >= 1 && !used);
-    for (int subclass = 0; subclass < 2; subclass++) {
+    for (int subclass = 0; subclass < 4; subclass++) {
         HWND top = CreateWindowExA(0, "STATIC", "t", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
-        HWND e = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, top, NULL, GetModuleHandleA(NULL), NULL);
-        CHECK(top && e && !IsWindowUnicode(e));
+        HWND e = subclass == 3 ? CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, top, NULL, GetModuleHandleA(NULL), NULL)
+                               : CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, top, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(top && e && !IsWindowUnicode(e) == (subclass != 3));
         sub_n = 0;
-        if (subclass) sub_old = (WNDPROC)SetWindowLongPtrA(e, GWLP_WNDPROC, (LONG_PTR)sub_proc);
+        if (subclass == 1 || subclass == 3) sub_old = (WNDPROC)SetWindowLongPtrA(e, GWLP_WNDPROC, (LONG_PTR)sub_proc);
+        if (subclass == 2) sub_old = (WNDPROC)SetWindowLongPtrW(e, GWLP_WNDPROC, (LONG_PTR)sub_procw);
+        if (subclass) CHECK(sub_old && !IsWindowUnicode(e) == (subclass != 2));
         MSG m;
         SetForegroundWindow(top); SetFocus(e);
         INPUT in[2] = { 0 };
@@ -780,10 +788,11 @@ static int test_editchar(UINT cp, WCHAR ch)
         DWORD end = GetTickCount() + 3000;
         while (GetTickCount() < end && !(n = GetWindowTextW(e, w, 8))) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); } Sleep(2); }
         CHECK(n == 1 && w[0] == ch);
-        if (subclass) {   /* the ANSI subclass sees the ANSI bytes, lead byte first */
+        if (subclass == 1 || subclass == 3) {   /* the ANSI subclass sees the ANSI bytes, lead byte first */
             CHECK(sub_n == wn);
             for (int i = 0; i < sub_n && i < wn; i++) CHECK(sub_seen[i] == (unsigned char)want[i]);
         }
+        if (subclass == 2) CHECK(sub_n == 1 && sub_seen[0] == ch);   /* the Unicode subclass: the UTF-16 character */
         DestroyWindow(top);
     }
     if (fails) { printf("%d failures\n", fails); return 1; }

@@ -798,7 +798,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = hwnd;
     w->cls = cls; w->proc = cls->proc; w->style = style; w->exstyle = ex; w->thread = me; w->inst = inst; w->menu = menu;
-    w->unicode = unicode; w->enabled = true;
+    w->unicode = w->proc_unicode = unicode; w->enabled = true;
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     if (style & WS_CHILD) { w->parent = parent; w->id = (LONG_PTR)menu; } else w->owner = parent;
@@ -1194,7 +1194,7 @@ static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e)
 }
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }
 static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized; }
-static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->unicode; }
+static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->proc_unicode; }
 static WINAPI BOOL tt_IsChild(HWND p, HWND c) { tt_window *w = tt_window_get(c); while (w) { if (w->parent == p) return TRUE; w = tt_window_get(w->parent); } return FALSE; }
 static WINAPI HWND tt_GetParent(HWND h)
 {
@@ -1516,7 +1516,7 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     if (!w) return false;
     memset(i, 0, sizeof *i);
     i->tid = (uint32_t)w->thread->tid; i->style = w->style; i->exstyle = w->exstyle; i->visible = shown_on_screen(w);
-    i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized; i->unicode = w->unicode;
+    i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized; i->unicode = w->proc_unicode;
     i->window = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&i->window, x, y); }
     LONG x, y; client_origin(w, &x, &y);
@@ -1776,12 +1776,16 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
         tt_set_last_error(1413); return 0;
     }
 }
-static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v)
+/* unicode: the W function. A new window procedure makes the window Unicode or ANSI by the API that
+ * installed it, as on Windows: typed characters reach it as UTF-16 or in the ANSI code page (bug: the
+ * window kept its creating API's kind, an SetWindowLongPtrW subclass of an ANSI-made EDIT got ANSI
+ * bytes, an SetWindowLongPtrA subclass of a runtime-made one UTF-16 codes) */
+static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
 {
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     LONG_PTR old = tt_GetWindowLongPtrW(h, idx);
     switch (idx) {
-    case GWL_WNDPROC: w->proc = (WNDPROC)v; break;
+    case GWL_WNDPROC: w->proc = (WNDPROC)v; w->proc_unicode = unicode; w->ansi_lead = 0; break;
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
     case GWLP_HWNDPARENT:
         if (w->style & WS_CHILD) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
@@ -1802,8 +1806,11 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v)
     }
     return old;
 }
+static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, true); }
+static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
 static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)tt_GetWindowLongPtrW(h, i); }
-static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)tt_SetWindowLongPtrW(h, i, v); }
+static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true); }
+static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false); }
 
 /* ------------------------------------------------------------------ messages */
 
@@ -2961,7 +2968,7 @@ static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
  * UTF-8 ANSI code page keep the UTF-16 code */
 static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
-    if (!w->unicode && !tt_cp_is_utf8(tt_acp) && !runtime_proc((const void *)w->proc)) {
+    if (!w->proc_unicode && !tt_cp_is_utf8(tt_acp) && !runtime_proc((const void *)w->proc)) {
         char a[16];
         int k = tt_utf16_to_acp(c, n, a, sizeof a);
         for (int i = 0; i < k; i++) queue_post(w->thread, w->hwnd, msg, (unsigned char)a[i], lp);
@@ -5228,8 +5235,8 @@ TT_EXPORTS("user32", user32,
     TT_X(BringWindowToTop), TT_X(SetForegroundWindow), TT_X(GetForegroundWindow), TT_X(GetActiveWindow), TT_X(SetActiveWindow),
     TT_X(GetFocus), TT_X(SetFocus), TT_X(SetCapture), TT_X(ReleaseCapture), TT_X(GetCapture), TT_X(FlashWindow), TT_X(FlashWindowEx),
     TT_X(UpdateWindow), TT_X(InvalidateRect), TT_X(ValidateRect), TT_X(RedrawWindow), TT_X(GetWindowPlacement), TT_X(SetWindowPlacement),
-    TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW), { "GetWindowLongPtrA", (void *)tt_GetWindowLongPtrW }, { "SetWindowLongPtrA", (void *)tt_SetWindowLongPtrW },
-    TT_X(GetWindowLongW), TT_X(SetWindowLongW), { "GetWindowLongA", (void *)tt_GetWindowLongW }, { "SetWindowLongA", (void *)tt_SetWindowLongW },
+    TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW), { "GetWindowLongPtrA", (void *)tt_GetWindowLongPtrW }, TT_X(SetWindowLongPtrA),
+    TT_X(GetWindowLongW), TT_X(SetWindowLongW), { "GetWindowLongA", (void *)tt_GetWindowLongW }, TT_X(SetWindowLongA),
     TT_X(SendMessageW), { "SendMessageA", (void *)tt_SendMessageW }, TT_X(SendMessageTimeoutW), { "SendMessageTimeoutA", (void *)tt_SendMessageTimeoutW },
     TT_X(SendNotifyMessageW), TT_X(SendMessageCallbackW), TT_X(SendMessageCallbackA), TT_X(PostMessageW), { "PostMessageA", (void *)tt_PostMessageW }, TT_X(PostThreadMessageW),
     { "PostThreadMessageA", (void *)tt_PostThreadMessageW }, TT_X(PostQuitMessage),

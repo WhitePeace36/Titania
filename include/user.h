@@ -64,6 +64,10 @@ typedef struct tt_window {
     bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */
+    /* the kind of the current window procedure (IsWindowUnicode, typed characters): the creating API,
+     * then the API that installed the procedure (SetWindowLong(Ptr)A/W). `unicode` stays the creating
+     * API's: builtin controls read text parameters by it, as SendMessageA does not convert */
+    bool proc_unicode;
     uint8_t ansi_lead;         /* CallWindowProcA to a builtin procedure: a DBCS lead byte waiting for its trail byte */
 } tt_window;
 
