@@ -284,6 +284,63 @@ static void test_window_table(void)
     flush();
 }
 
+/* The styles Windows corrects at creation and on SetWindowLong, and GetParent's rules (Wine's
+ * Windows-verified test_parent_owner / msgbox exstyle checks). Bugs: no WS_EX_WINDOWEDGE on overlapped
+ * windows (nor WS_CAPTION/WS_CLIPSIBLINGS), WS_CHILD without a parent created, GetParent returning the
+ * owner of an owned overlapped window and not of a WS_CHILD | WS_POPUP one. */
+static void test_styles_parents(void)
+{
+    HWND main = CreateWindowExA(0, "static", "main", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    HWND ov = CreateWindowExA(0, "static", "ov", 0, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    CHECK((GetWindowLongA(ov, GWL_STYLE) & (WS_CAPTION | WS_CLIPSIBLINGS)) == (WS_CAPTION | WS_CLIPSIBLINGS));
+    CHECK(GetWindowLongA(ov, GWL_EXSTYLE) & WS_EX_WINDOWEDGE);
+    CHECK(GetWindowLongA(main, GWL_EXSTYLE) & WS_EX_WINDOWEDGE);
+    SetWindowLongA(ov, GWL_EXSTYLE, 0);
+    CHECK(GetWindowLongA(ov, GWL_EXSTYLE) == WS_EX_WINDOWEDGE);   /* it follows the dialog frame of the caption */
+    SetWindowLongA(ov, GWL_STYLE, WS_POPUP);
+    CHECK(!(GetWindowLongA(ov, GWL_EXSTYLE) & WS_EX_WINDOWEDGE));
+    DestroyWindow(ov);
+    HWND pop = CreateWindowExA(WS_EX_WINDOWEDGE, "static", "pop", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    CHECK(GetWindowLongA(pop, GWL_STYLE) == (LONG)(WS_POPUP | WS_CLIPSIBLINGS) && !(GetWindowLongA(pop, GWL_EXSTYLE) & WS_EX_WINDOWEDGE));
+    DestroyWindow(pop);
+    pop = CreateWindowExA(0, "static", "pop", WS_POPUP | WS_DLGFRAME, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    CHECK(GetWindowLongA(pop, GWL_EXSTYLE) & WS_EX_WINDOWEDGE);
+    DestroyWindow(pop);
+    pop = CreateWindowExA(WS_EX_STATICEDGE, "static", "pop", WS_POPUP | WS_THICKFRAME, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    CHECK(!(GetWindowLongA(pop, GWL_EXSTYLE) & WS_EX_WINDOWEDGE));
+    DestroyWindow(pop);
+    pop = CreateWindowExA(WS_EX_DLGMODALFRAME, "static", "pop", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    CHECK(GetWindowLongA(pop, GWL_EXSTYLE) & WS_EX_WINDOWEDGE);
+    DestroyWindow(pop);
+    HWND ch = CreateWindowExA(0, "static", "ch", WS_CHILD, 0, 0, 10, 10, main, NULL, NULL, NULL);
+    CHECK(GetWindowLongA(ch, GWL_STYLE) == WS_CHILD && !(GetWindowLongA(ch, GWL_EXSTYLE) & WS_EX_WINDOWEDGE));
+    CHECK(GetParent(ch) == main);
+    SetWindowLongA(ch, GWL_STYLE, 0);
+    CHECK(GetParent(ch) == NULL);
+    SetWindowLongA(ch, GWL_STYLE, WS_POPUP | WS_CHILD);
+    CHECK(GetParent(ch) == NULL);   /* a popup: its owner, and it has none */
+    SetWindowLongA(ch, GWL_STYLE, WS_CHILD);
+    CHECK(GetParent(ch) == main);
+    DestroyWindow(ch);
+    SetLastError(0xdead);
+    CHECK(!CreateWindowExA(0, "static", "orphan", WS_CHILD, 0, 0, 10, 10, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_TLW_WITH_WSCHILD);
+    /* owned overlapped: no parent, an owner */
+    HWND own = CreateWindowExA(0, "static", "owned", 0, 0, 0, 10, 10, main, NULL, NULL, NULL);
+    CHECK(GetParent(own) == NULL && GetWindow(own, GW_OWNER) == main && (HWND)GetWindowLongPtrA(own, GWLP_HWNDPARENT) == main);
+    SetWindowLongA(own, GWL_STYLE, WS_POPUP);
+    CHECK(GetParent(own) == main);
+    SetWindowLongA(own, GWL_STYLE, WS_CHILD);
+    CHECK(GetParent(own) == GetDesktopWindow());
+    DestroyWindow(own);
+    own = CreateWindowExA(0, "static", "owned popup", WS_POPUP, 0, 0, 10, 10, main, NULL, NULL, NULL);
+    CHECK(GetParent(own) == main && GetWindow(own, GW_OWNER) == main);
+    DestroyWindow(own);
+    own = CreateWindowExA(0, "static", "child popup", WS_POPUP | WS_CHILD, 0, 0, 10, 10, main, NULL, NULL, NULL);
+    CHECK(own && GetParent(own) == main && GetWindow(own, GW_OWNER) == main);
+    DestroyWindow(own);
+    DestroyWindow(main);
+}
+
 int main(void)
 {
     create();
@@ -293,6 +350,7 @@ int main(void)
     test_enable();
     test_capture_destroyed();
     test_window_table();
+    test_styles_parents();
     DestroyWindow(A); DestroyWindow(B); DestroyWindow(M);
     if (!fails) printf("WINHIER OK\n");
     return fails;

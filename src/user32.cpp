@@ -799,6 +799,26 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
     return n ? n->fn(c, w, l) : 0;
 }
 static WINAPI HWND tt_GetAncestor(HWND h, UINT f);
+/* the styles a window really gets, as Windows corrects them: a top-level window clips its siblings,
+ * an overlapped one has a caption; WS_EX_WINDOWEDGE follows the frame (Wine's fix_exstyle, Windows-
+ * verified in its tests: every overlapped window has it, a popup only with a dialog frame) */
+static DWORD fix_exstyle(DWORD style, DWORD ex)
+{
+    if ((ex & 0x1 /* WS_EX_DLGMODALFRAME */) || (!(ex & 0x20000 /* WS_EX_STATICEDGE */) && (style & (WS_DLGFRAME | WS_THICKFRAME))))
+        return ex | 0x100 /* WS_EX_WINDOWEDGE */;
+    return ex & ~0x100u;
+}
+static DWORD window_style(DWORD style)
+{
+    if ((style & (WS_CHILD | WS_POPUP)) != WS_CHILD) { style |= 0x04000000 /* WS_CLIPSIBLINGS */; if (!(style & WS_POPUP)) style |= WS_CAPTION; }
+    return style;
+}
+static DWORD window_exstyle(DWORD style, DWORD ex)
+{
+    ex = fix_exstyle(style, ex);
+    if ((window_style(style) & (WS_DLGFRAME | WS_THICKFRAME)) && !(style & (WS_CHILD | WS_POPUP))) ex |= 0x100;
+    return ex;
+}
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode)
 {
@@ -810,6 +830,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (!register_class(&wc, unicode)) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }
         cls = find_class(cls_name, unicode);
     }
+    if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
     pthread_mutex_lock(&win_lock);
     int idx = -1;
     HWND hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);   /* unique in the session */
@@ -820,11 +841,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (idx < 0) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = hwnd;
-    w->cls = cls; w->proc = cls->proc; w->style = style; w->exstyle = ex; w->thread = me; w->inst = inst; w->menu = menu;
+    w->cls = cls; w->proc = cls->proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
     w->unicode = w->proc_unicode = unicode; w->enabled = true;
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     if (style & WS_CHILD) { w->parent = parent; w->id = (LONG_PTR)menu; } else w->owner = parent;
+    if ((style & (WS_CHILD | WS_POPUP)) == (WS_CHILD | WS_POPUP)) w->owner = parent;   /* GetParent and GW_OWNER report it as the owner */
     {   /* DPI context: a child takes its parent's, anything else the creating thread's */
         tt_window *pw = (style & WS_CHILD) ? tt_window_get(parent) : nullptr;
         w->dpi_ctx = pw ? pw->dpi_ctx : current_dpi_ctx();
@@ -1227,11 +1249,16 @@ static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwi
 static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized; }
 static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->proc_unicode; }
 static WINAPI BOOL tt_IsChild(HWND p, HWND c) { tt_window *w = tt_window_get(c); while (w) { if (w->parent == p) return TRUE; w = tt_window_get(w->parent); } return FALSE; }
+static WINAPI HWND tt_GetDesktopWindow(void);
 static WINAPI HWND tt_GetParent(HWND h)
 {
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) return foreign(h, &xi) ? (HWND)(uintptr_t)(xi.parent ? xi.parent : xi.owner) : NULL;
-    return w->parent ? w->parent : w->owner;
+    /* Windows: a popup's owner, a child's parent (the desktop for a top-level window styled WS_CHILD),
+     * nothing for an overlapped window, owned or not (bug: the owner of any owned window) */
+    if (w->style & WS_POPUP) return w->owner;
+    if (w->style & WS_CHILD) return w->parent ? w->parent : tt_GetDesktopWindow();
+    return NULL;
 }
 static WINAPI HWND tt_GetAncestor(HWND h, UINT f) { tt_window *w = tt_window_get(h); if (!w) return NULL; if (f == 3 /* GA_ROOTOWNER */) { while (w->owner && tt_window_get(w->owner)) w = tt_window_get(w->owner); } while (w->parent && tt_window_get(w->parent)) w = tt_window_get(w->parent); return w->hwnd; }
 static bool foreign(HWND h, tt_xwin_info *i);
@@ -1837,8 +1864,8 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
             if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
         w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
     case GWL_ID: w->id = v; break;
-    case GWL_STYLE: w->style = (DWORD)v; update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
-    case GWL_EXSTYLE: w->exstyle = (DWORD)v; break;
+    case GWL_STYLE: w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
+    case GWL_EXSTYLE: w->exstyle = fix_exstyle(w->style, (DWORD)v); break;
     case GWLP_USERDATA: w->userdata = v; break;
     default:
         if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) *(LONG_PTR *)(w->extra + idx) = v;
