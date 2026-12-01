@@ -983,6 +983,23 @@ static DWORD WINAPI ic_a(void *p) { InterlockedIncrement(&ic_ran); return (DWORD
 static DWORD WINAPI ic_b(void *p) { InterlockedIncrement(&ic_ran); return (DWORD)(ULONG_PTR)p + 100; }
 static void ic_exits(void) { InterlockedIncrement(&ic_ran); ExitThread(55); }
 static DWORD ic_returns(void) { InterlockedIncrement(&ic_ran); return 66; }
+/* a stub the thread is started at instead: it counts and jumps on to where the thread would have started, the
+ * registers untouched (what an injector or a hooking library does with a thread created suspended) */
+volatile LONG ic_stub_ran; void *volatile ic_saved_ip;
+void ic_stub(void);
+#ifdef _WIN64
+__asm__(".text\n.globl ic_stub\nic_stub:\n    lock incl ic_stub_ran(%rip)\n    jmp *ic_saved_ip(%rip)\n");
+#else
+__asm__(".text\n.globl _ic_stub\n_ic_stub:\n    lock incl _ic_stub_ran\n    jmp *_ic_saved_ip\n");
+#endif
+/* code started through a changed instruction pointer that finds its arguments on the stack above the initial
+ * stack pointer, where the program put them */
+static unsigned char *volatile ic_stack_data;
+static DWORD ic_check_stack(void)
+{
+    for (unsigned i = 0; i < 8192; i++) if (ic_stack_data[i] != (unsigned char)(i * 7 + 1)) return 67;
+    return 66;
+}
 /* GetThreadContext/SetThreadContext before the first ResumeThread: Windows shows the thread at RtlUserThreadStart
  * with the start routine and the argument in registers and starts it with whatever the program put there.
  * (Bug: both calls failed with ERROR_NOT_SUPPORTED.) */
@@ -1060,6 +1077,56 @@ static void test_initial_context(void)
     code = 0;
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 66);
     CloseHandle(t);
+
+    /* Started at a stub that jumps on to the initial instruction pointer: the thread starts as it would have.
+     * Bug (x86): RtlUserThreadStart read its two arguments from the stack, the context shows them in eax and ebx. */
+    t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(t, &c));
+    ic_saved_ip = (void *)(ULONG_PTR)c.SL_PCREG; ic_stub_ran = 0; ran0 = ic_ran;
+    c.SL_PCREG = (ULONG_PTR)ic_stub;
+    CHECK(SetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 11);
+    CHECK(ic_stub_ran == 1 && ic_ran == ran0 + 1);
+    CloseHandle(t);
+    /* Only the parts ContextFlags names are written. Bug: the whole context was copied. */
+    t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+    memset(&c, 0xEE, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(t, &c));
+    CHECK(c.ContextFlags == CONTEXT_CONTROL && (void *)(ULONG_PTR)c.SL_PCREG == uts);
+    CHECK(c.IC_START == (ULONG_PTR)0xEEEEEEEEEEEEEEEEull && c.IC_ARG == (ULONG_PTR)0xEEEEEEEEEEEEEEEEull);
+    memset(&c, 0xEE, sizeof c); c.ContextFlags = CONTEXT_INTEGER;
+    CHECK(GetThreadContext(t, &c));
+    CHECK((void *)(ULONG_PTR)c.IC_START == (void *)ic_a && c.SL_PCREG == (ULONG_PTR)0xEEEEEEEEEEEEEEEEull && c.SL_SPREG == (ULONG_PTR)0xEEEEEEEEEEEEEEEEull);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_SEGMENTS;
+    CHECK(GetThreadContext(t, &c));
+    CHECK(c.SegDs == 0x2b && c.SegEs == 0x2b && c.SegFs == 0x53 && c.SegGs == 0x2b);   /* (bug, x86: SegGs was 0) */
+    CHECK(c.SL_PCREG == 0);
+    CHECK(TerminateThread(t, 0));
+    CloseHandle(t);
+    /* What the program writes to the stack above the initial stack pointer is still there when the code it starts
+     * the thread at runs, although a DllMain used 48 KiB of stack for DLL_THREAD_ATTACH in between.
+     * Bug: the attach calls ran in the 32 KiB above the initial stack pointer, on top of that data. */
+    {
+        SetEnvironmentVariableA("TT_UNLOAD_STACK", "1");
+        HMODULE m = LoadLibraryA("unload_dll.dll");
+        CHECK(m != NULL);
+        t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+        memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+        CHECK(GetThreadContext(t, &c));
+        ic_stack_data = (unsigned char *)(ULONG_PTR)c.SL_SPREG + 64;
+        for (unsigned i = 0; i < 8192; i++) ic_stack_data[i] = (unsigned char)(i * 7 + 1);
+        c.SL_PCREG = (ULONG_PTR)ic_check_stack;
+        CHECK(SetThreadContext(t, &c));
+        CHECK(ResumeThread(t) == 1);
+        code = 0;
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 66);
+        CloseHandle(t);
+        SetEnvironmentVariableA("TT_UNLOAD_STACK", NULL);
+        if (m) FreeLibrary(m);
+    }
 
     /* wrong uses: no thread, a thread terminated before it ran, a running thread (Set needs it suspended) */
     memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;

@@ -38,6 +38,11 @@ __attribute__((section(".CRT$XLF"), used)) PIMAGE_TLS_CALLBACK unload_tls_cb = t
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
 {
     (void)inst; (void)reserved;
+    /* TT_UNLOAD_STACK set (tests/process.c, initial context): a thread attach that uses a lot of stack */
+    if (reason == DLL_THREAD_ATTACH && GetEnvironmentVariableA("TT_UNLOAD_STACK", NULL, 0)) {
+        volatile char deep[48000];
+        for (unsigned i = 0; i < sizeof deep; i++) deep[i] = (char)0xCC;
+    }
     /* TT_UNLOAD_FAIL set: DllMain fails its attach (LoadLibrary must fail with ERROR_DLL_INIT_FAILED) */
     if (reason == DLL_PROCESS_ATTACH && GetEnvironmentVariableA("TT_UNLOAD_FAIL", NULL, 0)) { SetEnvironmentVariableA("TT_UNLOAD_MAIN", "failed"); return FALSE; }
     if (reason == DLL_PROCESS_ATTACH) { SetEnvironmentVariableA("TT_UNLOAD_MAIN", "attached"); atexit(on_exit_handler); }

@@ -917,7 +917,18 @@ enum { START_SUSPENDED = 0, START_GO = 1, START_RUNNING = 2, START_KILLED = 3 };
 #define TT_CTX_SP Esp
 #endif
 static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
+#ifdef __x86_64__
 static WINAPI void __attribute__((noreturn)) tt_RtlUserThreadStart(DWORD (WINAPI *start)(void *), void *arg) { tt_ExitThread(start(arg)); }
+#else
+/* x86: Windows' RtlUserThreadStart takes the start routine in eax and its argument in ebx, as the initial context
+ * shows them. (Bug: it was a stdcall function of two arguments. A program that saves the initial Eip, points Eip
+ * at a stub of its own and lets the stub end in a jump to the saved address, eax and ebx untouched, started a
+ * function that read its arguments from a stack that held none.) */
+extern "C" WINAPI void __attribute__((noreturn, used)) tt_rtl_user_thread_start(DWORD (WINAPI *start)(void *), void *arg) { tt_ExitThread(start(arg)); }
+extern "C" void tt_RtlUserThreadStart(void);
+__asm__(".pushsection .text\n.globl tt_RtlUserThreadStart\n.type tt_RtlUserThreadStart,@function\ntt_RtlUserThreadStart:\n"
+        "    pushl %ebx\n    pushl %eax\n    call tt_rtl_user_thread_start\n    ud2\n.size tt_RtlUserThreadStart,.-tt_RtlUserThreadStart\n.popsection\n");
+#endif
 extern "C" WINAPI void __attribute__((noreturn)) tt_thread_exit_thunk(DWORD code) { tt_ExitThread(code); }
 /* where code started through a changed instruction pointer returns to: the thread ends with what it returned */
 extern "C" char tt_thread_start_ret[];
@@ -940,7 +951,7 @@ static void initial_context(const tt_thread *t, CONTEXT *c)
     c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT | 0x10 | 0x20;
     c->Eip = (DWORD)(uintptr_t)tt_RtlUserThreadStart; c->Esp = t->init_sp;
     c->Eax = (DWORD)(uintptr_t)t->start; c->Ebx = (DWORD)(uintptr_t)t->arg;
-    c->SegCs = 0x23; c->SegDs = c->SegEs = c->SegSs = 0x2b; c->SegFs = 0x53;
+    c->SegCs = 0x23; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;   /* (gs: what a 32-bit thread shows under WoW64) */
     c->EFlags = 0x200;
     c->FloatSave.ControlWord = 0xFFFF027F; c->FloatSave.StatusWord = 0xFFFF0000; c->FloatSave.TagWord = 0xFFFFFFFF;
 #endif
@@ -970,6 +981,27 @@ static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
 #endif
     __builtin_unreachable();
 }
+/* What a thread does before its start routine: TLS, pending priority and affinity, DLL_THREAD_ATTACH. */
+static void thread_attach_calls(void *p)
+{
+    tt_thread *t = (tt_thread *)p;
+    tt_tls_alloc_for_thread(t);
+    apply_pending(t);   /* priority/affinity set before it ran */
+    tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+}
+/* fn(arg) with the stack pointer at sp (16-byte aligned) */
+extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    .cfi_startproc\n"
+        "    pushq %rbp\n    .cfi_def_cfa_offset 16\n    .cfi_offset %rbp, -16\n    movq %rsp, %rbp\n    .cfi_def_cfa_register %rbp\n"
+        "    movq %rdx, %rsp\n    movq %rdi, %rax\n    movq %rsi, %rdi\n    call *%rax\n"
+        "    movq %rbp, %rsp\n    popq %rbp\n    .cfi_def_cfa %rsp, 8\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
+#else
+__asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    .cfi_startproc\n"
+        "    pushl %ebp\n    .cfi_def_cfa_offset 8\n    .cfi_offset %ebp, -8\n    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n"
+        "    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n    movl 16(%ebp), %esp\n    subl $12, %esp\n    pushl %ecx\n    call *%eax\n"
+        "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
+#endif
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -986,9 +1018,12 @@ static void *thread_trampoline(void *p)
         if (st != START_KILLED) for (;;) pause();
     }
     if (st != START_KILLED) {
-        tt_tls_alloc_for_thread(t);
-        apply_pending(t);   /* priority/affinity set before it ran */
-        tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+        /* With a context set before it ran, they run below the stack pointer that context was given, as Windows'
+         * thread initialisation runs below the initial context: what the program put on the stack above it (the
+         * arguments of the code it starts the thread at) is still there when that code runs. (Bug: they ran in
+         * the 32 KiB above it, and a DllMain that used enough stack overwrote it.) */
+        if (t->init_ctx) tt_call_at_sp(thread_attach_calls, t, (t->init_sp - 1024) & ~(uintptr_t)15);
+        else thread_attach_calls(t);
         st = START_GO;
         __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
@@ -1724,10 +1759,11 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
             CONTEXT init, *s = t->init_ctx;
             if (!s) { initial_context(t, &init); s = &init; }
             DWORD f = c->ContextFlags;
-            if (!set) { memcpy(c, s, sizeof *c); c->ContextFlags = f; }
+            extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+            /* only the parts asked for. (Bug: the whole context was copied whatever ContextFlags said.) */
+            if (!set) { tt_context_copy(c, s, f & ~(DWORD)0x40 /* no XSTATE part in it */); c->ContextFlags = f; }
             else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
             else {
-                extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
                 tt_context_copy(t->init_ctx, c, f);
