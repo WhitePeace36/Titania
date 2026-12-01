@@ -166,7 +166,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS :=   hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt ncrypt xwindow msi builtinprog wic richedit keyboard rawinput wlhints vcredist_fake vcredist_check redist_load redist_import redist_dx sxs redist_sxs dpi dpi_pm dpi_sys msgqueue
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt ncrypt xwindow msi builtinprog wic richedit keyboard rawinput wlhints vcredist_fake vcredist_check redist_load redist_import redist_dx setupapi sxs redist_sxs dpi dpi_pm dpi_sys msgqueue
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -260,6 +260,10 @@ $(BUILD)/tests/pace.exe: tests/pace.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldwmapi
 $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcomdlg32 -lshell32
+# setupapi INF engine, advpack, sfc, regsvr32, WOW64 redirection; a DLL with DllRegisterServer/DllInstall next to it
+$(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/setupapi_reg.dll tests/setupapi_reg.c -ladvapi32
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi
 # Windows Installer: cabinet fixtures (tests/make_cab.py)
 $(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py | $(BUILD)/tests
 	python3 -I tests/make_cab.py $(BUILD)/tests

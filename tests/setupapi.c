@@ -1,0 +1,713 @@
+/* setupapi INF engine and the helpers DirectX setup needs (src/setupapi_inf.cpp, src/advpack.cpp, src/regsvr32.cpp,
+ * WOW64 redirection in src/process.cpp, SetupDiSetDeviceRegistryProperty in src/devenum.cpp):
+ *   INF parsing and queries, string and directory-id substitution, appended INFs, UTF-16 files, SetupGetInfInformation;
+ *   file queues and their callbacks, SetupInstallFromInfSection (CopyFiles from files and from the cabinet a tag file
+ *   names, DelFiles, RenFiles, AddReg, DelReg, RegisterDlls), SetupIterateCabinet, SetupCopyOEMInf, OS components;
+ *   advpack (IsNTAdmin, GetVersionFromFileEx), sfc, regsvr32.exe, WOW64 file-system redirection.
+ * It writes only under C:\setupapi_test, %windir%\inf\oem*.inf it made, and HKCU\Software\TitaniaSetupapiTest.
+ * Prints SETUPAPI OK. */
+#include <windows.h>
+#include <setupapi.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+
+#define T "C:\\setupapi_test"
+static void write_file(const char *path, const void *data, size_t n)
+{
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w;
+    WriteFile(h, data, (DWORD)n, &w, NULL);
+    CloseHandle(h);
+}
+static void write_text(const char *path, const char *s) { write_file(path, s, strlen(s)); }
+static int read_text(const char *path, char *out, size_t n)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD r = 0;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(h, out, (DWORD)n - 1, &r, NULL);
+    out[r] = 0;
+    CloseHandle(h);
+    return 1;
+}
+static int exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+static HINF open_text(const char *name, const char *text, DWORD style, UINT *errline)
+{
+    char p[MAX_PATH];
+    snprintf(p, sizeof p, T "\\%s", name);
+    write_text(p, text);
+    return SetupOpenInfFileA(p, NULL, style, errline);
+}
+
+/* a cabinet with stored (uncompressed) files, one folder, one data block */
+static size_t make_cab(BYTE *out, const char *const *names, const char *const *datas, int n)
+{
+    size_t hdr = 36, fold = 8, files = 0, total = 0;
+    for (int i = 0; i < n; i++) { files += 16 + strlen(names[i]) + 1; total += strlen(datas[i]); }
+    size_t data_off = hdr + fold + files, size = data_off + 8 + total;
+    memset(out, 0, size);
+    BYTE *p = out;
+    memcpy(p, "MSCF", 4);
+    *(DWORD *)(p + 8) = (DWORD)size;
+    *(DWORD *)(p + 16) = (DWORD)(hdr + fold);
+    p[24] = 3; p[25] = 1;
+    *(WORD *)(p + 26) = 1; *(WORD *)(p + 28) = (WORD)n; *(WORD *)(p + 32) = 0x1234;
+    p += hdr;
+    *(DWORD *)p = (DWORD)data_off; *(WORD *)(p + 4) = 1; *(WORD *)(p + 6) = 0;
+    p += fold;
+    DWORD off = 0;
+    for (int i = 0; i < n; i++) {
+        *(DWORD *)p = (DWORD)strlen(datas[i]); *(DWORD *)(p + 4) = off;
+        *(WORD *)(p + 10) = 0x5A21 /* 2025-01-01 */; *(WORD *)(p + 12) = 0x6000; *(WORD *)(p + 14) = 0x20;
+        strcpy((char *)p + 16, names[i]);
+        off += (DWORD)strlen(datas[i]);
+        p += 16 + strlen(names[i]) + 1;
+    }
+    *(WORD *)(p + 4) = (WORD)total; *(WORD *)(p + 6) = (WORD)total;
+    p += 8;
+    for (int i = 0; i < n; i++) { memcpy(p, datas[i], strlen(datas[i])); p += strlen(datas[i]); }
+    return size;
+}
+
+/* ------------------------------------------------------------------ parsing */
+
+static void test_parse(void)
+{
+    UINT line = 0;
+    HINF h;
+    INFCONTEXT c;
+    char b[512];
+    WCHAR w[512];
+    DWORD need;
+    INT iv;
+
+    /* ---- SetupOpenInfFile ---- */
+    SetLastError(0xdeadbeef);
+    h = SetupOpenInfFileA(T "\\nosuch.inf", NULL, INF_STYLE_WIN4, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    h = open_text("nosig.inf", "[a]\nx=1\n", INF_STYLE_WIN4, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_WRONG_INF_STYLE);
+    h = open_text("nosig.inf", "[a]\nx=1\n", INF_STYLE_OLDNT, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) SetupCloseInfFile(h);
+    line = 77;
+    h = open_text("before.inf", "[Version]\nSignature=\"$Chicago$\"\n", INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) SetupCloseInfFile(h);
+    /* a line before the first section (no [Strings]): ERROR_EXPECTED_SECTION_NAME with its line */
+    line = 0;
+    h = open_text("bad1.inf", "\nfoo\n[Version]\nSignature=\"$Chicago$\"\n", INF_STYLE_WIN4, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_EXPECTED_SECTION_NAME && line == 2);
+    line = 0;
+    h = open_text("bad2.inf", "[Version]\nSignature=\"$Chicago$\"\n[unterminated\n", INF_STYLE_WIN4, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_BAD_SECTION_NAME_LINE && line == 3);
+    {
+        char big[600] = "[Version]\nSignature=\"$Chicago$\"\n[";
+        memset(big + strlen(big), 'a', 300); strcat(big, "]\n");
+        h = open_text("bad3.inf", big, INF_STYLE_WIN4, &line);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SECTION_NAME_TOO_LONG);
+    }
+    SetupCloseInfFile(NULL);                    /* harmless */
+    SetupCloseInfFile(INVALID_HANDLE_VALUE);
+
+    h = open_text("main.inf",
+        "; a comment\n"
+        "[Version]\nSignature = \"$Windows NT$\"\nProvider=%MSFT%\nLayoutFile=layout.inf\n"
+        "[Strings]\nMSFT = \"Microsoft\"\nQuoted=\"a \"\"b\"\" c\"\nfile=\"x.dll\"\n"
+        "[Sect]\n"
+        "Key1 = Field1 , \"Field 2\",  %MSFT% ; trailing comment\n"
+        "Single\n"
+        "a,b,c\n"
+        "Pct = 100%%, %11%\\x.dll, %1%, %unknown%, %Quoted%\n"
+        "Long = one,\\\n   two\n"
+        "Num = 0x10, 022, , abc, 7\n"
+        "Bin = 0,11,022,0xaA,0x0Ff\n"
+        "Multi = s1,s2,,s3\n"
+        "[Sect]\n"
+        "Key2 = merged\n"
+        "[empty]\n",
+        INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    /* ---- SetupFindFirstLine / NextLine / NextMatchLine ---- */
+    SetLastError(0xdeadbeef);
+    CHECK(SetupFindFirstLineA(h, "Sect", NULL, &c) && GetLastError() == 0 && c.Line == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupFindFirstLineA(h, "nosect", NULL, &c) && GetLastError() == ERROR_LINE_NOT_FOUND);
+    CHECK(!SetupFindFirstLineA(h, "empty", NULL, &c) && GetLastError() == ERROR_LINE_NOT_FOUND);
+    CHECK(!SetupFindFirstLineA(h, "Sect", "nokey", &c) && GetLastError() == ERROR_LINE_NOT_FOUND);
+    CHECK(SetupFindFirstLineA(h, "sect", "KEY1", &c));   /* case-insensitive */
+    CHECK(SetupFindNextMatchLineA(&c, "key2", &c) && c.Line == 8);   /* the second [Sect] merged into the first */
+    CHECK(!SetupFindNextLine(&c, &c) && GetLastError() == ERROR_LINE_NOT_FOUND);
+    CHECK(SetupFindFirstLineW(h, L"Sect", L"Single", &c));   /* a lone field is its own key */
+    CHECK(SetupGetFieldCount(&c) == 1);
+    CHECK(SetupGetStringFieldA(&c, 0, b, sizeof b, NULL) && !strcmp(b, "Single"));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupFindFirstLineA(INVALID_HANDLE_VALUE, "Sect", NULL, &c) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* ---- SetupGetStringField ---- */
+    CHECK(SetupFindFirstLineA(h, "Sect", "Key1", &c));
+    CHECK(SetupGetFieldCount(&c) == 3);
+    CHECK(SetupGetStringFieldA(&c, 0, b, sizeof b, &need) && !strcmp(b, "Key1") && need == 5);
+    CHECK(SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && !strcmp(b, "Field1"));
+    CHECK(SetupGetStringFieldA(&c, 2, b, sizeof b, NULL) && !strcmp(b, "Field 2"));
+    CHECK(SetupGetStringFieldA(&c, 3, b, sizeof b, NULL) && !strcmp(b, "Microsoft"));
+    CHECK(SetupGetStringFieldW(&c, 3, w, 512, NULL) && !lstrcmpW(w, L"Microsoft"));
+    need = 0; SetLastError(0xdeadbeef);
+    CHECK(!SetupGetStringFieldA(&c, 3, b, 9, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 10);
+    CHECK(SetupGetStringFieldA(&c, 3, NULL, 0, &need) && need == 10);   /* size query */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupGetStringFieldA(&c, 4, b, sizeof b, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* no such field */
+    CHECK(SetupFindFirstLineA(h, "Sect", "Pct", &c));
+    CHECK(SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && !strcmp(b, "100%"));
+    CHECK(SetupGetStringFieldA(&c, 2, b, sizeof b, NULL) && !_stricmp(b, "C:\\windows\\system32\\x.dll"));
+    CHECK(SetupGetStringFieldA(&c, 3, b, sizeof b, NULL) && !_stricmp(b, T));   /* %1%: the INF's directory */
+    CHECK(SetupGetStringFieldA(&c, 4, b, sizeof b, NULL) && !strcmp(b, "%unknown%"));
+    CHECK(SetupGetStringFieldA(&c, 5, b, sizeof b, NULL) && !strcmp(b, "a \"b\" c"));
+    CHECK(SetupFindFirstLineA(h, "Sect", "Long", &c));   /* backslash continues the line */
+    CHECK(SetupGetFieldCount(&c) == 2 && SetupGetStringFieldA(&c, 2, b, sizeof b, NULL) && !strcmp(b, "two"));
+
+    /* ---- SetupGetLineText ---- */
+    CHECK(SetupFindFirstLineA(h, "Sect", "Key1", &c));
+    CHECK(SetupGetLineTextA(&c, NULL, NULL, NULL, b, sizeof b, &need) && !strcmp(b, "Field1,Field 2,Microsoft") && need == 25);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupGetLineTextA(&c, NULL, NULL, NULL, b, 10, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 25);
+    CHECK(SetupGetLineByIndexA(h, "Sect", 2, &c) && SetupGetLineTextA(&c, NULL, NULL, NULL, b, sizeof b, NULL) && !strcmp(b, "a,b,c"));
+    CHECK(!SetupGetLineTextA(NULL, h, "Sect", "a", b, sizeof b, NULL) && GetLastError() == ERROR_LINE_NOT_FOUND);   /* several fields, no '=': no key */
+    CHECK(SetupGetLineTextW(NULL, h, L"Sect", L"Key2", w, 512, NULL) && !lstrcmpW(w, L"merged"));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupGetLineTextA(NULL, h, "Sect", "nokey", b, sizeof b, NULL) && GetLastError() == ERROR_LINE_NOT_FOUND);
+
+    /* ---- SetupGetIntField ---- */
+    CHECK(SetupFindFirstLineA(h, "Sect", "Num", &c));
+    CHECK(SetupGetIntField(&c, 1, &iv) && iv == 16);
+    CHECK(SetupGetIntField(&c, 2, &iv) && iv == 18);   /* C rules: octal */
+    iv = -1;
+    CHECK(SetupGetIntField(&c, 3, &iv) && iv == 0);   /* an empty field is 0 */
+    iv = -1; SetLastError(0xdeadbeef);
+    CHECK(!SetupGetIntField(&c, 4, &iv) && GetLastError() == ERROR_INVALID_DATA && iv == -1);
+    CHECK(!SetupGetIntField(&c, 0, &iv) && GetLastError() == ERROR_INVALID_DATA);   /* the key "Num" */
+
+    /* ---- SetupGetBinaryField ---- */
+    {
+        BYTE bin[8];
+        memset(bin, 0xcc, sizeof bin);
+        CHECK(SetupFindFirstLineA(h, "Sect", "Bin", &c));
+        need = 0; SetLastError(0xdeadbeef);
+        CHECK(!SetupGetBinaryField(&c, 2, bin, 3, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 4 && bin[0] == 0xcc);
+        CHECK(SetupGetBinaryField(&c, 2, bin, 4, &need) && need == 4 && bin[0] == 0x11 && bin[1] == 0x22 && bin[2] == 0xaa && bin[3] == 0xff);
+        CHECK(SetupFindFirstLineA(h, "Sect", "Num", &c));
+        need = 0xdeadbeef; SetLastError(0xdeadbeef);
+        CHECK(!SetupGetBinaryField(&c, 4, bin, sizeof bin, &need) && GetLastError() == ERROR_INVALID_DATA && need == 0xdeadbeef);
+    }
+
+    /* ---- SetupGetMultiSzField ---- */
+    CHECK(SetupFindFirstLineA(h, "Sect", "Multi", &c));
+    CHECK(SetupGetMultiSzFieldA(&c, 1, b, sizeof b, &need) && need == 7 && !memcmp(b, "s1\0s2\0\0", 7));   /* an empty field ends it */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupGetMultiSzFieldA(&c, 1, b, 3, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(SetupGetMultiSzFieldW(&c, 4, w, 512, &need) && need == 4 && !memcmp(w, L"s3\0", 8));
+    CHECK(!SetupGetMultiSzFieldA(&c, 0, b, sizeof b, &need) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* ---- SetupGetLineCount / SetupGetLineByIndex / SetupEnumInfSections ---- */
+    SetLastError(0xdeadbeef);
+    CHECK(SetupGetLineCountA(h, "Sect") == 9 && GetLastError() == 0);
+    CHECK(SetupGetLineCountA(h, "empty") == 0);
+    CHECK(SetupGetLineCountA(h, "nosect") == -1 && GetLastError() == ERROR_SECTION_NOT_FOUND);
+    CHECK(SetupGetLineByIndexA(h, "Sect", 8, &c) && SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && !strcmp(b, "merged"));
+    CHECK(!SetupGetLineByIndexA(h, "Sect", 9, &c) && GetLastError() == ERROR_LINE_NOT_FOUND);
+    CHECK(!SetupGetLineByIndexA(h, "nosect", 0, &c) && GetLastError() == ERROR_LINE_NOT_FOUND);
+    {
+        UINT i, n = 0, sz = 0;
+        int sawsect = 0;
+        for (i = 0; SetupEnumInfSectionsA(h, i, b, sizeof b, &sz); i++) { n++; sawsect |= !strcmp(b, "Sect"); }
+        CHECK(n == 4 && sawsect && GetLastError() == ERROR_NO_MORE_ITEMS);
+        CHECK(!SetupEnumInfSectionsA(h, 0, b, 3, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz == 8);
+    }
+
+    /* ---- SetupSetDirectoryId: user ids (>= 0x8000) in %ids% ---- */
+    CHECK(SetupSetDirectoryIdA(h, 32768, "D:\\games") );
+    CHECK(!SetupSetDirectoryIdA(h, 10, "D:\\x") && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        HINF h2 = open_text("dirid.inf", "[Version]\nSignature=\"$Chicago$\"\n[s]\nk=%32768%\\sub\n", INF_STYLE_WIN4, &line);
+        CHECK(SetupSetDirectoryIdA(h2, 32768, "D:\\games"));
+        CHECK(SetupFindFirstLineA(h2, "s", "k", &c) && SetupGetStringFieldA(&c, 1, b, sizeof b, NULL) && !strcmp(b, "D:\\games\\sub"));
+        SetupCloseInfFile(h2);
+    }
+
+    /* ---- SetupGetInfInformation / SetupQueryInfFileInformation / SetupQueryInfVersionInformation ---- */
+    {
+        BYTE ib[2048];
+        SP_INF_INFORMATION *info = (SP_INF_INFORMATION *)ib;
+        CHECK(SetupGetInfInformationA(h, INFINFO_INF_SPEC_IS_HINF, NULL, 0, &need) && need > 8);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetupGetInfInformationA(h, INFINFO_INF_SPEC_IS_HINF, info, 8, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        CHECK(SetupGetInfInformationA(h, INFINFO_INF_SPEC_IS_HINF, info, sizeof ib, &need) && info->InfStyle == INF_STYLE_WIN4 && info->InfCount == 1);
+        CHECK(SetupQueryInfFileInformationA(info, 0, b, sizeof b, NULL) && !_stricmp(b, T "\\main.inf"));
+        CHECK(!SetupQueryInfFileInformationA(info, 1, b, sizeof b, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(SetupQueryInfVersionInformationA(info, 0, "provider", b, sizeof b, NULL) && !strcmp(b, "Microsoft"));
+        CHECK(!SetupQueryInfVersionInformationA(info, 0, "nokey", b, sizeof b, NULL));
+        CHECK(SetupGetInfInformationA(T "\\main.inf", INFINFO_INF_NAME_IS_ABSOLUTE, info, sizeof ib, NULL) && info->InfCount == 1);
+        CHECK(!SetupGetInfInformationA(T "\\nosuch.inf", INFINFO_INF_NAME_IS_ABSOLUTE, info, sizeof ib, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        CHECK(!SetupGetInfInformationA(h, 99, info, sizeof ib, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* ---- SetupOpenAppendInfFile: NULL = the LayoutFile entries; the sections of all files in order ---- */
+    write_text(T "\\layout.inf", "[Version]\nSignature=\"$Chicago$\"\n[Sect]\nFromLayout=yes\n[Strings]\nLay=\"L\"\n");
+    CHECK(SetupOpenAppendInfFileA(NULL, h, NULL));
+    CHECK(SetupGetLineCountA(h, "Sect") == 10);
+    CHECK(SetupFindFirstLineA(h, "Sect", "Key2", &c) && SetupFindNextLine(&c, &c) && SetupGetStringFieldA(&c, 0, b, sizeof b, NULL) && !strcmp(b, "FromLayout"));
+    CHECK(SetupFindFirstLineA(h, "Sect", "FromLayout", &c));
+    CHECK(!SetupOpenAppendInfFileA(T "\\nosuch.inf", h, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!SetupOpenAppendInfFileA(T "\\layout.inf", INVALID_HANDLE_VALUE, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetupCloseInfFile(h);
+
+    /* a UTF-16 file with a BOM, non-ASCII text */
+    {
+        static const WCHAR text[] = L"\xfeff[Version]\r\nSignature=\"$Windows NT$\"\r\n[s]\r\nk=\x00e4\x00f6\x00fc\r\n";
+        write_file(T "\\utf16.inf", text, sizeof text - 2);
+        h = SetupOpenInfFileA(T "\\utf16.inf", NULL, INF_STYLE_WIN4, &line);
+        CHECK(h != INVALID_HANDLE_VALUE && SetupFindFirstLineA(h, "s", "k", &c) && SetupGetStringFieldW(&c, 1, w, 512, NULL) && !lstrcmpW(w, L"\x00e4\x00f6\x00fc"));
+        if (h != INVALID_HANDLE_VALUE) SetupCloseInfFile(h);
+    }
+}
+
+/* ------------------------------------------------------------------ queues, installs, cabinets */
+
+static int notes[0x30];
+static UINT WINAPI count_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    if (n < 0x30) notes[n]++;
+    if (n == SPFILENOTIFY_STARTCOPY && ctx == (void *)1) return FILEOP_ABORT;
+    if (n == SPFILENOTIFY_STARTCOPY && ctx == (void *)2) return FILEOP_SKIP;
+    return SetupDefaultQueueCallbackA(NULL, n, p1, p2);
+}
+static UINT WINAPI count_cbW(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    if (n < 0x30) notes[n]++;
+    return SetupDefaultQueueCallbackW(ctx, n, p1, p2);
+}
+static DWORD reg_fail;
+static UINT WINAPI reg_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    if (n == SPFILENOTIFY_ENDREGISTRATION) reg_fail = ((SP_REGISTER_CONTROL_STATUSA *)p1)->FailureCode;
+    if (n < 0x30) notes[n]++;
+    return SetupDefaultQueueCallbackA(ctx, n, p1, p2);
+}
+
+static void test_install(const char *dir)
+{
+    char b[512], inf[4096];
+    UINT line;
+    HINF h;
+    HSPFILEQ q;
+    UINT cnt;
+    void *ctx;
+
+    static const char *const leftovers[] = { T "\\dst\\new.txt", T "\\dst\\one.txt", T "\\dst\\renamed1.txt", T "\\dst\\three.txt",
+        T "\\dst\\q3.txt", T "\\dst\\deep\\er\\two.txt", T "\\dst2\\q1.txt", T "\\dst2\\two.txt", T "\\dst2\\two-renamed.txt" };
+    for (size_t i = 0; i < sizeof leftovers / sizeof *leftovers; i++) DeleteFileA(leftovers[i]);   /* a run before */
+    CreateDirectoryA(T "\\src", NULL);
+    CreateDirectoryA(T "\\src\\sub", NULL);
+    write_text(T "\\src\\one.txt", "one");
+    write_text(T "\\src\\sub\\two.txt", "two");
+    write_text(T "\\src\\keep.txt", "new");
+    CreateDirectoryA(T "\\dst", NULL);
+    write_text(T "\\dst\\keep.txt", "old");
+    write_text(T "\\dst\\gone.txt", "x");
+    write_text(T "\\dst\\old.txt", "renamed");
+    {   /* the cabinet a tag file names: three.txt is only in there */
+        static BYTE cab[1024];
+        const char *names[] = { "three.txt", "other.txt" }, *datas[] = { "three", "other" };
+        write_file(T "\\src\\pack.cab", cab, make_cab(cab, names, datas, 2));
+    }
+    snprintf(inf, sizeof inf,
+        "[Version]\nSignature=\"$Windows NT$\"\n"
+        "[SourceDisksNames]\n1=\"disk\",,,\n2=\"disk2\",,,sub\n3=\"cab disk\",pack.cab,,\n"
+        "[SourceDisksFiles]\none.txt=1\ntwo.txt=2\nthree.txt=3\nkeep.txt=1\n"
+        "[DestinationDirs]\nDefaultDestDir=-1," T "\\dst\nFiles2=-1," T "\\dst\\deep\\er\n"
+        "[Install]\nCopyFiles=Files1,Files2\nCopyFiles=@one.txt\nDelFiles=Del\nRenFiles=Ren\nAddReg=Reg\nDelReg=Unreg\n"
+        "[Files1]\none.txt\nrenamed1.txt,one.txt\nkeep.txt,,,%u\nthree.txt\n"
+        "[Files2]\ntwo.txt\n"
+        "[Del]\ngone.txt\nnever-there.txt\n"
+        "[Ren]\nnew.txt,old.txt\n"
+        "[Reg]\nHKCU,Software\\TitaniaSetupapiTest,sz,,\"text\"\nHKCU,Software\\TitaniaSetupapiTest,dw,0x10001,0x1234\n"
+        "HKCU,Software\\TitaniaSetupapiTest,ms,0x10000,a,b\nHKCU,Software\\TitaniaSetupapiTest,ms,0x10008,b,c\n"
+        "HKCU,Software\\TitaniaSetupapiTest,keepme,2,\"new\"\nHKCU,Software\\TitaniaSetupapiTest,bin,1,de,ad\n"
+        "HKCU,Software\\TitaniaSetupapiTest,exp,0x20000,\"%%%%windir%%%%\"\n"
+        "[Unreg]\nHKCU,Software\\TitaniaSetupapiTest,todelete\n"
+        "[Regsvr]\nRegisterDlls=Dlls\n[Dlls]\n-1,%s,setupapi_reg.dll,1\n-1,%s,nosuch.dll,1\n"
+        "[Reinstall]\nCopyFiles=Files3\n[Files3]\nkeep.txt,,,%u\n",
+        SP_COPY_NOOVERWRITE, dir, dir, SP_COPY_REPLACEONLY);
+    {
+        HKEY k;
+        RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+        RegSetValueExA(k, "keepme", 0, REG_SZ, (BYTE *)"old", 4);
+        RegSetValueExA(k, "todelete", 0, REG_SZ, (BYTE *)"y", 2);
+        RegCloseKey(k);
+    }
+    h = open_text("install.inf", inf, INF_STYLE_WIN4, &line);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    /* ---- SetupInstallFromInfSection: files, registry ---- */
+    memset(notes, 0, sizeof notes);
+    ctx = SetupInitDefaultQueueCallback(NULL);
+    CHECK(SetupInstallFromInfSectionA(NULL, h, "Install", SPINST_FILES | SPINST_REGISTRY, NULL, T "\\src", 0, count_cb, ctx, NULL, NULL));
+    SetupTermDefaultQueueCallback(ctx);
+    CHECK(read_text(T "\\dst\\one.txt", b, sizeof b) && !strcmp(b, "one"));
+    CHECK(read_text(T "\\dst\\renamed1.txt", b, sizeof b) && !strcmp(b, "one"));
+    CHECK(read_text(T "\\dst\\deep\\er\\two.txt", b, sizeof b) && !strcmp(b, "two"));   /* subdirectory of the disk, made directories */
+    CHECK(read_text(T "\\dst\\three.txt", b, sizeof b) && !strcmp(b, "three"));       /* from pack.cab */
+    CHECK(!exists(T "\\dst\\other.txt"));
+    CHECK(read_text(T "\\dst\\keep.txt", b, sizeof b) && !strcmp(b, "old"));          /* SP_COPY_NOOVERWRITE */
+    CHECK(!exists(T "\\dst\\gone.txt"));
+    CHECK(read_text(T "\\dst\\new.txt", b, sizeof b) && !strcmp(b, "renamed") && !exists(T "\\dst\\old.txt"));
+    CHECK(notes[SPFILENOTIFY_STARTQUEUE] == 1 && notes[SPFILENOTIFY_ENDQUEUE] == 1 && notes[SPFILENOTIFY_STARTSUBQUEUE] == 3);
+    CHECK(notes[SPFILENOTIFY_STARTCOPY] == 6 && notes[SPFILENOTIFY_ENDCOPY] == 6 && notes[SPFILENOTIFY_STARTDELETE] == 2 && notes[SPFILENOTIFY_STARTRENAME] == 1);
+    CHECK(notes[SPFILENOTIFY_NEEDMEDIA] == 3);   /* once per source medium */
+    CHECK(notes[SPFILENOTIFY_DELETEERROR] == 1);  /* never-there.txt: the default callback skips it */
+    {
+        HKEY k;
+        char v[64];
+        DWORD t, n = sizeof v, dw = 0;
+        CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest", 0, KEY_READ, &k));
+        CHECK(!RegQueryValueExA(k, "sz", NULL, &t, (BYTE *)v, &n) && t == REG_SZ && !strcmp(v, "text"));
+        n = 4; CHECK(!RegQueryValueExA(k, "dw", NULL, &t, (BYTE *)&dw, &n) && t == REG_DWORD && dw == 0x1234);
+        n = sizeof v; CHECK(!RegQueryValueExA(k, "ms", NULL, &t, (BYTE *)v, &n) && t == REG_MULTI_SZ && n == 7 && !memcmp(v, "a\0b\0c\0\0", 7));   /* APPEND adds c only */
+        n = sizeof v; CHECK(!RegQueryValueExA(k, "keepme", NULL, &t, (BYTE *)v, &n) && !strcmp(v, "old"));   /* NOCLOBBER */
+        n = sizeof v; CHECK(!RegQueryValueExA(k, "bin", NULL, &t, (BYTE *)v, &n) && t == REG_BINARY && n == 2 && (BYTE)v[0] == 0xde && (BYTE)v[1] == 0xad);
+        n = sizeof v; CHECK(!RegQueryValueExA(k, "exp", NULL, &t, (BYTE *)v, &n) && t == REG_EXPAND_SZ && !strcmp(v, "%windir%"));
+        CHECK(RegQueryValueExA(k, "todelete", NULL, &t, NULL, NULL) == ERROR_FILE_NOT_FOUND);   /* DelReg before AddReg */
+        RegCloseKey(k);
+    }
+    /* SP_COPY_REPLACEONLY: only files that are there */
+    DeleteFileA(T "\\dst\\keep.txt");
+    CHECK(SetupInstallFromInfSectionA(NULL, h, "Reinstall", SPINST_FILES, NULL, T "\\src", 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL));
+    CHECK(!exists(T "\\dst\\keep.txt"));
+    /* a source that is nowhere: the default callback ends the queue with the error */
+    {
+        HINF h2;
+        snprintf(inf, sizeof inf, "[Version]\nSignature=\"$Chicago$\"\n[DestinationDirs]\nDefaultDestDir=-1," T "\\dst\n[i]\nCopyFiles=f\n[f]\nmissing.txt\n");
+        h2 = open_text("missing.inf", inf, INF_STYLE_WIN4, &line);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetupInstallFromInfSectionA(NULL, h2, "i", SPINST_FILES, NULL, T "\\src", 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND);
+        SetupCloseInfFile(h2);
+    }
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupInstallFromInfSectionA(NULL, h, "NoSuchSection", SPINST_FILES, NULL, NULL, 0, SetupDefaultQueueCallbackA, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_SECTION_NOT_FOUND);
+    CHECK(!SetupInstallFromInfSectionA(NULL, h, "Install", SPINST_FILES, NULL, NULL, 0, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetupInstallFromInfSectionA(NULL, INVALID_HANDLE_VALUE, "Install", SPINST_REGISTRY, NULL, NULL, 0, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* ---- RegisterDlls: DllRegisterServer; a DLL that does not load is reported to a callback-aware caller ---- */
+    memset(notes, 0, sizeof notes);
+    reg_fail = 0xdead;
+    CHECK(SetupInstallFromInfSectionA(NULL, h, "Regsvr", SPINST_REGSVR | SPINST_REGISTERCALLBACKAWARE, NULL, NULL, 0, reg_cb, NULL, NULL, NULL));
+    CHECK(notes[SPFILENOTIFY_STARTREGISTRATION] == 2 && notes[SPFILENOTIFY_ENDREGISTRATION] == 2 && reg_fail == SPREG_LOADLIBRARY);
+    {
+        HKEY k; DWORD v = 0, n = 4;
+        RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest", 0, KEY_ALL_ACCESS, &k);
+        CHECK(!RegQueryValueExA(k, "reg", NULL, NULL, (BYTE *)&v, &n) && v == 1);
+        RegDeleteValueA(k, "reg");
+        RegCloseKey(k);
+    }
+
+    /* ---- file queues by hand ---- */
+    q = SetupOpenFileQueue();
+    CHECK(q != INVALID_HANDLE_VALUE && q);
+    memset(notes, 0, sizeof notes);
+    CHECK(SetupCommitFileQueueA(NULL, q, count_cb, NULL) && notes[SPFILENOTIFY_STARTQUEUE] == 0);   /* empty: nothing, no callbacks */
+    CHECK(SetupQueueCopyA(q, T "\\src", NULL, "one.txt", "desc", NULL, T "\\dst2", "q1.txt", 0));
+    CHECK(SetupQueueCopyA(q, T "\\src", "sub", "two.txt", NULL, NULL, T "\\dst2", NULL, 0));
+    CHECK(SetupQueueDefaultCopyA(q, h, T "\\src", "one.txt", "q3.txt", 0));   /* DefaultDestDir */
+    CHECK(SetupGetFileQueueCount(q, FILEOP_COPY, &cnt) && cnt == 3);
+    CHECK(SetupGetFileQueueCount(q, FILEOP_DELETE, &cnt) && cnt == 0);
+    CHECK(!SetupGetFileQueueCount(q, 7, &cnt) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetupQueueCopyA(q, T "\\src", NULL, NULL, NULL, NULL, T "\\dst2", NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a callback that aborts at the first copy: FALSE, ENDQUEUE still comes */
+    memset(notes, 0, sizeof notes);
+    CHECK(!SetupCommitFileQueueA(NULL, q, count_cb, (void *)1) && notes[SPFILENOTIFY_ENDQUEUE] == 1 && !exists(T "\\dst2\\q1.txt"));
+    /* skipping each copy: TRUE, nothing copied */
+    CHECK(SetupCommitFileQueueA(NULL, q, count_cb, (void *)2) && !exists(T "\\dst2\\q1.txt"));
+    memset(notes, 0, sizeof notes);
+    CHECK(SetupCommitFileQueueW(NULL, q, count_cbW, NULL));
+    CHECK(read_text(T "\\dst2\\q1.txt", b, sizeof b) && !strcmp(b, "one") && read_text(T "\\dst2\\two.txt", b, sizeof b) && read_text(T "\\dst\\q3.txt", b, sizeof b));
+    CHECK(!SetupCommitFileQueueA(NULL, q, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SetupCloseFileQueue(q));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupCloseFileQueue(q) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed twice */
+    CHECK(!SetupQueueCopyA(q, T "\\src", NULL, "one.txt", NULL, NULL, T "\\dst2", NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    q = SetupOpenFileQueue();
+    CHECK(SetupQueueDeleteA(q, T "\\dst2", "q1.txt") && SetupQueueRenameA(q, T "\\dst2", "two.txt", NULL, "two-renamed.txt"));
+    CHECK(SetupGetFileQueueCount(q, FILEOP_DELETE, &cnt) && cnt == 1 && SetupGetFileQueueCount(q, FILEOP_RENAME, &cnt) && cnt == 1);
+    CHECK(SetupCommitFileQueueA(NULL, q, SetupDefaultQueueCallbackA, NULL));
+    CHECK(!exists(T "\\dst2\\q1.txt") && exists(T "\\dst2\\two-renamed.txt"));
+    SetupCloseFileQueue(q);
+    SetupCloseInfFile(h);
+}
+
+static int cab_files, cab_info;
+static char cab_target[MAX_PATH];
+static UINT WINAPI cab_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    if (n == SPFILENOTIFY_CABINETINFO) { CABINET_INFO_A *ci = (CABINET_INFO_A *)p1; cab_info += ci->SetId == 0x1234 && !strcmp(ci->CabinetFile, "it.cab"); return 0; }
+    if (n == SPFILENOTIFY_FILEINCABINET) {
+        FILE_IN_CABINET_INFO_A *fi = (FILE_IN_CABINET_INFO_A *)p1;
+        cab_files++;
+        if (ctx == (void *)1) { fi->Win32Error = ERROR_ACCESS_DENIED; return FILEOP_ABORT; }
+        if (strcmp(fi->NameInCabinet, "b.txt") || fi->FileSize != 2 || strcmp((const char *)p2, T "\\it.cab")) return FILEOP_SKIP;
+        strcpy(fi->FullTargetName, cab_target);
+        return FILEOP_DOIT;
+    }
+    if (n == SPFILENOTIFY_FILEEXTRACTED) return ((FILEPATHS_A *)p1)->Win32Error;
+    return 0;
+}
+static void test_cabinet(void)
+{
+    static BYTE cab[1024];
+    const char *names[] = { "a.txt", "b.txt", "c.txt" }, *datas[] = { "a", "bb", "ccc" };
+    char b[64];
+    write_file(T "\\it.cab", cab, make_cab(cab, names, datas, 3));
+    write_text(T "\\notacab.cab", "this is not a cabinet");
+    write_file(T "\\empty.cab", "", 0);
+    snprintf(cab_target, sizeof cab_target, T "\\b-extracted.txt");
+    /* ---- SetupIterateCabinet ---- */
+    CHECK(SetupIterateCabinetA(T "\\it.cab", 0, cab_cb, NULL) && cab_files == 3 && cab_info == 1);
+    CHECK(read_text(cab_target, b, sizeof b) && !strcmp(b, "bb") && !exists(T "\\a.txt"));
+    cab_files = 0; SetLastError(0xdeadbeef);
+    CHECK(!SetupIterateCabinetA(T "\\it.cab", 0, cab_cb, (void *)1) && cab_files == 1 && GetLastError() == ERROR_ACCESS_DENIED);   /* abort */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupIterateCabinetA(NULL, 0, cab_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetupIterateCabinetA(T "\\nosuch.cab", 0, NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);   /* the file before the callback */
+    CHECK(!SetupIterateCabinetA(T "\\empty.cab", 0, NULL, NULL) && GetLastError() == ERROR_INVALID_DATA);
+    CHECK(!SetupIterateCabinetA(T "\\notacab.cab", 0, cab_cb, NULL) && GetLastError() == ERROR_INVALID_DATA);
+    CHECK(!SetupIterateCabinetA("", 0, cab_cb, NULL) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(!SetupIterateCabinetW(NULL, 0, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
+static void test_copy_oem_inf(void)
+{
+    char dest[MAX_PATH], *comp = NULL, b[256];
+    DWORD need = 0;
+    write_text(T "\\oemsrc.inf", "[Version]\nSignature=\"$Windows NT$\"\nCatalogFile=oemsrc.cat\n; titania setupapi test\n");
+    write_text(T "\\oemsrc.cat", "catalog");
+    /* ---- SetupCopyOEMInf ---- */
+    CHECK(SetupCopyOEMInfA(T "\\oemsrc.inf", NULL, SPOST_NONE, 0, dest, sizeof dest, &need, &comp));
+    CHECK(!_strnicmp(dest, "C:\\windows\\inf\\oem", 18) && need == strlen(dest) + 1 && comp && !_strnicmp(comp, "oem", 3));
+    CHECK(read_text(dest, b, sizeof b) && strstr(b, "titania setupapi test"));
+    {
+        char cat[MAX_PATH];
+        snprintf(cat, sizeof cat, "C:\\windows\\system32\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\%.*s.cat", (int)(strlen(comp) - 4), comp);
+        CHECK(exists(cat));
+    }
+    char again[MAX_PATH];
+    CHECK(SetupCopyOEMInfA(T "\\oemsrc.inf", NULL, SPOST_NONE, 0, again, sizeof again, NULL, NULL) && !strcmp(again, dest));   /* the same file: its name again */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupCopyOEMInfA(T "\\oemsrc.inf", NULL, SPOST_NONE, SP_COPY_NOOVERWRITE, again, sizeof again, NULL, NULL) && GetLastError() == ERROR_FILE_EXISTS && !strcmp(again, dest));
+    CHECK(!SetupCopyOEMInfA(T "\\oemsrc.inf", NULL, SPOST_NONE, 0, again, 5, &need, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == strlen(dest) + 1);
+    CHECK(!SetupCopyOEMInfA(T "\\oemsrc.inf", NULL, SPOST_NONE, 0, NULL, 5, NULL, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+    CHECK(!SetupCopyOEMInfA(T "\\nosuch.inf", NULL, SPOST_NONE, 0, again, sizeof again, NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!SetupCopyOEMInfA(NULL, NULL, SPOST_NONE, 0, again, sizeof again, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetupCopyOEMInfA(T "\\oemsrc.inf", NULL, 7, 0, again, sizeof again, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DeleteFileA(dest);
+}
+
+typedef struct { DWORD SizeOfStruct; GUID ComponentGuid; WCHAR FriendlyName[64]; WORD VersionMajor, VersionMinor; } OSC;
+typedef struct { DWORD SizeOfStruct; WCHAR ExceptionInfName[MAX_PATH]; WCHAR CatalogFileName[MAX_PATH]; } OSE;
+static void test_os_components(void)
+{
+    BOOL (WINAPI *reg)(OSC *, OSE *) = (void *)GetProcAddress(GetModuleHandleA("setupapi.dll"), "SetupRegisterOsComponent");
+    BOOL (WINAPI *query)(const GUID *, OSC *, OSE *) = (void *)GetProcAddress(GetModuleHandleA("setupapi.dll"), "SetupQueryRegisteredOsComponent");
+    BOOL (WINAPI *unreg)(const GUID *) = (void *)GetProcAddress(GetModuleHandleA("setupapi.dll"), "SetupUnRegisterOsComponent");
+    static const GUID g = { 0x12345678, 0x1234, 0x5678, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    OSC c = { sizeof c }, c2 = { sizeof c2 };
+    OSE e = { sizeof e }, e2 = { sizeof e2 };
+    CHECK(reg && query && unreg);
+    if (!reg) return;
+    c.ComponentGuid = g; lstrcpyW(c.FriendlyName, L"Titania test component"); c.VersionMajor = 4; c.VersionMinor = 9;
+    lstrcpyW(e.ExceptionInfName, L"C:\\windows\\inf\\test.inf"); lstrcpyW(e.CatalogFileName, L"C:\\windows\\inf\\test.cat");
+    /* ---- SetupRegisterOsComponent / SetupQueryRegisteredOsComponent / SetupUnRegisterOsComponent ---- */
+    CHECK(reg(&c, &e));
+    CHECK(query(&g, &c2, &e2) && c2.VersionMajor == 4 && c2.VersionMinor == 9 && !lstrcmpW(c2.FriendlyName, L"Titania test component") &&
+          !lstrcmpW(e2.CatalogFileName, L"C:\\windows\\inf\\test.cat") && !memcmp(&c2.ComponentGuid, &g, sizeof g));
+    c.SizeOfStruct = 4;
+    SetLastError(0xdeadbeef);
+    CHECK(!reg(&c, &e) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!query(&g, &c, &e2) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(unreg(&g));
+    CHECK(!query(&g, &c2, &e2));
+    CHECK(!unreg(&g));
+}
+
+static void test_set_device_property(void)
+{
+    HDEVINFO set = SetupDiGetClassDevsA(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    SP_DEVINFO_DATA d = { sizeof d };
+    char b[256];
+    DWORD t, need;
+    CHECK(set != INVALID_HANDLE_VALUE);
+    if (!SetupDiEnumDeviceInfo(set, 0, &d)) { printf("no device: SetupDiSetDeviceRegistryProperty untested\n"); SetupDiDestroyDeviceInfoList(set); return; }
+    /* ---- SetupDiSetDeviceRegistryProperty ---- */
+    CHECK(SetupDiSetDeviceRegistryPropertyA(set, &d, SPDRP_FRIENDLYNAME, (const BYTE *)"Titania Friendly", 17));
+    CHECK(SetupDiGetDeviceRegistryPropertyA(set, &d, SPDRP_FRIENDLYNAME, &t, (BYTE *)b, sizeof b, &need) && t == REG_SZ && !strcmp(b, "Titania Friendly"));
+    {
+        WCHAR w[64];
+        CHECK(SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_FRIENDLYNAME, &t, (BYTE *)w, sizeof w, NULL) && !lstrcmpW(w, L"Titania Friendly"));
+    }
+    DWORD flags = 0x400;
+    CHECK(SetupDiSetDeviceRegistryPropertyW(set, &d, SPDRP_CONFIGFLAGS, (const BYTE *)&flags, 4));
+    CHECK(!SetupDiSetDeviceRegistryPropertyW(set, &d, SPDRP_CONFIGFLAGS, (const BYTE *)&flags, 2) && GetLastError() == ERROR_INVALID_DATA);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetupDiSetDeviceRegistryPropertyA(set, &d, SPDRP_CLASS, (const BYTE *)"x", 2) && GetLastError() == ERROR_INVALID_REG_PROPERTY);   /* read-only */
+    CHECK(!SetupDiSetDeviceRegistryPropertyA(set, &d, SPDRP_MAXIMUM_PROPERTY, (const BYTE *)"x", 2) && GetLastError() == ERROR_INVALID_REG_PROPERTY);
+    CHECK(!SetupDiSetDeviceRegistryPropertyA(set, &d, SPDRP_FRIENDLYNAME, NULL, 5) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetupDiSetDeviceRegistryPropertyA(INVALID_HANDLE_VALUE, &d, SPDRP_FRIENDLYNAME, (const BYTE *)"x", 2) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(SetupDiSetDeviceRegistryPropertyA(set, &d, SPDRP_FRIENDLYNAME, NULL, 0));   /* removes it */
+    {
+        BOOL r = SetupDiGetDeviceRegistryPropertyA(set, &d, SPDRP_FRIENDLYNAME, &t, (BYTE *)b, sizeof b, NULL);
+        CHECK(!r || strcmp(b, "Titania Friendly"));
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+/* ------------------------------------------------------------------ advpack, sfc, regsvr32 */
+
+static DWORD run(const char *cmd)
+{
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    char c[1024];
+    DWORD code = 0xdead;
+    snprintf(c, sizeof c, "%s", cmd);
+    if (!CreateProcessA(NULL, c, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0xbad;
+    WaitForSingleObject(pi.hProcess, 30000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return code;
+}
+static void test_helpers(const char *dir)
+{
+    HMODULE adv = LoadLibraryA("advpack.dll"), sfc = LoadLibraryA("sfc.dll");
+    char c[1024], v[64];
+    HKEY k;
+    DWORD n, val;
+    CHECK(adv && sfc);
+    if (!adv || !sfc) return;
+    /* ---- IsNTAdmin (Titania runs programs elevated by default) ---- */
+    BOOL (WINAPI *IsNTAdmin)(DWORD, DWORD *) = (void *)GetProcAddress(adv, "IsNTAdmin");
+    CHECK(IsNTAdmin && IsNTAdmin(0, NULL));
+    /* ---- GetVersionFromFileEx ---- */
+    HRESULT (WINAPI *gvA)(const char *, DWORD *, DWORD *, BOOL) = (void *)GetProcAddress(adv, "GetVersionFromFileEx");
+    HRESULT (WINAPI *gvW)(const WCHAR *, DWORD *, DWORD *, BOOL) = (void *)GetProcAddress(adv, "GetVersionFromFileExW");
+    DWORD ms = 1, ls = 1;
+    CHECK(gvA && gvW);
+    snprintf(c, sizeof c, "%s\\vcredist_fake.exe", dir);
+    CHECK(gvA(c, &ms, &ls, TRUE) == S_OK && ms == MAKELONG(99, 14) && ls == MAKELONG(0, 12345));
+    CHECK(gvA(c, &ms, &ls, FALSE) == S_OK && ms == 0x409 && ls == 1200);   /* language and code page */
+    ms = ls = 1;
+    CHECK(gvW(L"C:\\nosuch.dll", &ms, &ls, TRUE) == S_OK && ms == 0 && ls == 0);   /* S_OK and zeros, as Windows */
+    /* ---- sfc ---- */
+    BOOL (WINAPI *prot)(HANDLE, const WCHAR *) = (void *)GetProcAddress(sfc, "SfcIsFileProtected");
+    CHECK(prot);
+    SetLastError(0xdeadbeef);
+    CHECK(!prot(NULL, L"C:\\windows\\system32\\d3dx9_43.dll") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!prot(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* ---- regsvr32.exe ---- */
+    RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    RegDeleteValueA(k, "reg"); RegDeleteValueA(k, "fail"); RegDeleteValueA(k, "install");
+    snprintf(c, sizeof c, "regsvr32.exe /s \"%s\\setupapi_reg.dll\"", dir);
+    CHECK(run(c) == 0);
+    n = 4; CHECK(!RegQueryValueExA(k, "reg", NULL, NULL, (BYTE *)&val, &n) && val == 1);
+    snprintf(c, sizeof c, "regsvr32.exe /u /s \"%s\\setupapi_reg.dll\"", dir);
+    CHECK(run(c) == 0 && RegQueryValueExA(k, "reg", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    snprintf(c, sizeof c, "regsvr32 /s /n /i:hello \"%s\\setupapi_reg.dll\"", dir);
+    CHECK(run(c) == 0);
+    n = sizeof v; CHECK(!RegQueryValueExA(k, "install", NULL, NULL, (BYTE *)v, &n) && !strcmp(v, "1:hello") && RegQueryValueExA(k, "reg", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    snprintf(c, sizeof c, "regsvr32 /s /u /i \"%s\\setupapi_reg.dll\"", dir);
+    CHECK(run(c) == 0);
+    n = sizeof v; CHECK(!RegQueryValueExA(k, "install", NULL, NULL, (BYTE *)v, &n) && !strcmp(v, "0:"));
+    RegSetValueExA(k, "fail", 0, REG_DWORD, (BYTE *)&val, 4);
+    snprintf(c, sizeof c, "regsvr32 /s \"%s\\setupapi_reg.dll\"", dir);
+    CHECK(run(c) == 5);                                    /* DllRegisterServer failed */
+    RegDeleteValueA(k, "fail");
+    CHECK(run("regsvr32 /s C:\\nosuch\\x.dll") == 3);      /* did not load */
+    CHECK(run("regsvr32 /s version.dll") == 4);            /* no DllRegisterServer */
+    CHECK(run("regsvr32 /s") == 1);                        /* no DLL */
+    CHECK(run("regsvr32 /s /n x.dll") == 1);               /* /n without /i */
+    CHECK(run("regsvr32 /s /q x.dll") == 1);               /* unknown flag */
+    RegCloseKey(k);
+}
+
+/* ------------------------------------------------------------------ WOW64 file-system redirection */
+
+static void test_wow64(void)
+{
+    BOOL wow = FALSE;
+    void *old = (void *)0x1234;
+    IsWow64Process(GetCurrentProcess(), &wow);
+    DeleteFileA("C:\\windows\\SysWOW64\\tt_wow.txt");
+    if (!wow) {   /* 64-bit: nothing is redirected, the calls succeed */
+        CHECK(Wow64DisableWow64FsRedirection(&old));
+        CHECK(Wow64RevertWow64FsRedirection(old));
+        write_text("C:\\windows\\system32\\tt_wow.txt", "64");
+        CHECK(!exists("C:\\windows\\SysWOW64\\tt_wow.txt") && !exists("C:\\windows\\Sysnative\\tt_wow.txt"));
+        DeleteFileA("C:\\windows\\system32\\tt_wow.txt");
+        return;
+    }
+    /* ---- 32-bit: system32 is SysWOW64 ---- */
+    write_text("C:\\windows\\system32\\tt_wow.txt", "32");
+    CHECK(exists("C:\\windows\\SysWOW64\\tt_wow.txt") && !exists("C:\\windows\\Sysnative\\tt_wow.txt"));
+    CHECK(exists("C:\\WINDOWS\\SYSTEM32\\TT_WOW.TXT") && exists("C:\\windows\\system32\\..\\system32\\tt_wow.txt"));   /* case, normalisation */
+    /* the exempt directories */
+    CreateDirectoryA("C:\\windows\\Sysnative\\drivers", NULL);   /* the real system32\drivers\etc (Windows has it) */
+    CreateDirectoryA("C:\\windows\\Sysnative\\drivers\\etc", NULL);
+    write_text("C:\\windows\\system32\\drivers\\etc\\tt_hosts", "h");
+    CHECK(exists("C:\\windows\\Sysnative\\drivers\\etc\\tt_hosts") && !exists("C:\\windows\\SysWOW64\\drivers\\etc\\tt_hosts"));
+    DeleteFileA("C:\\windows\\system32\\drivers\\etc\\tt_hosts");
+    /* ---- Wow64DisableWow64FsRedirection / Wow64RevertWow64FsRedirection ---- */
+    CHECK(Wow64DisableWow64FsRedirection(&old));
+    CHECK(!exists("C:\\windows\\system32\\tt_wow.txt"));
+    write_text("C:\\windows\\system32\\tt_native.txt", "n");
+    {
+        void *old2;
+        CHECK(Wow64DisableWow64FsRedirection(&old2));   /* nested */
+        CHECK(Wow64RevertWow64FsRedirection(old2));
+        CHECK(!exists("C:\\windows\\system32\\tt_wow.txt"));   /* still off: the inner revert restored "off" */
+    }
+    CHECK(Wow64RevertWow64FsRedirection(old));
+    CHECK(exists("C:\\windows\\system32\\tt_wow.txt") && !exists("C:\\windows\\system32\\tt_native.txt") && exists("C:\\windows\\Sysnative\\tt_native.txt"));
+    SetLastError(0xdeadbeef);
+    CHECK(!Wow64DisableWow64FsRedirection(NULL) && GetLastError() == ERROR_NOACCESS);
+    CHECK(Wow64EnableWow64FsRedirection(FALSE) && !exists("C:\\windows\\system32\\tt_wow.txt"));
+    CHECK(Wow64EnableWow64FsRedirection(TRUE) && exists("C:\\windows\\system32\\tt_wow.txt"));
+    DeleteFileA("C:\\windows\\Sysnative\\tt_native.txt");
+    DeleteFileA("C:\\windows\\system32\\tt_wow.txt");
+    CHECK(!exists("C:\\windows\\SysWOW64\\tt_wow.txt"));
+}
+
+int main(void)
+{
+    char dir[MAX_PATH], *s;
+    GetModuleFileNameA(NULL, dir, MAX_PATH);
+    if ((s = strrchr(dir, '\\'))) *s = 0;
+    CreateDirectoryA(T, NULL);
+    test_parse();
+    test_install(dir);
+    test_cabinet();
+    test_copy_oem_inf();
+    test_os_components();
+    test_set_device_property();
+    test_helpers(dir);
+    test_wow64();
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest");
+    if (!fails) printf("SETUPAPI OK\n");
+    return fails != 0;
+}

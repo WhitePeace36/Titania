@@ -815,6 +815,7 @@ run "shelllink (IShellLinkW/A, IPersistFile, IPersistStream on real .lnk files; 
 FAKEXDG=$(mktemp -d) && printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$TT_FAKE_XDG_LOG"\n' >"$FAKEXDG/xdg-open" && chmod +x "$FAKEXDG/xdg-open" && : >"$FAKEXDG/log" && : >"$FAKEXDG/a\" --inject \"b.ttshx" &&
 run "shelldefaults (Explorer\\Shell Folders and User Shell Folders as on a fresh Windows, consistent with SHGetFolderPath/SHGetKnownFolderPath; redirection; HKCR default handlers, ShellExecute through HKCR verbs, hostopen.exe)" "SHELLDEFAULTS OK" env PATH="$FAKEXDG:$PATH" TT_FAKE_XDG_LOG="$FAKEXDG/log" TT_QUOTE_FILE="$FAKEXDG/a\" --inject \"b.ttshx" TITANIA_STRICT=1 ../titania shelldefaults.exe
 [ -d "$FAKEXDG" ] && rm -f "$FAKEXDG/xdg-open" "$FAKEXDG/log" "$FAKEXDG/a\" --inject \"b.ttshx" && rmdir "$FAKEXDG"
+run "setupapi (INF parsing and queries, file queues, INF section installs from files and cabinets, SetupIterateCabinet, SetupCopyOEMInf, OS components, SetupDiSetDeviceRegistryProperty; advpack, sfc, regsvr32, WOW64 redirection)" "SETUPAPI OK" env TITANIA_STRICT=1 ../titania setupapi.exe
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
