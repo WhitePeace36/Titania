@@ -223,22 +223,25 @@ static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *ca
 }
 
 /* ShellMessageBox: text and caption may be string resource IDs of hInst; the text is a FormatMessage
- * template for the variable arguments; no caption takes the owner window's title */
+ * template for the variable arguments; no caption takes the owner window's title. The A version
+ * formats with FormatMessageA on the ANSI template, so its %1 inserts are char strings (review M2;
+ * bug: it went through FormatMessageW, which read them as WCHAR strings). */
+static const WCHAR *caption_or_title(HWND h, const WCHAR *c, WCHAR *title)
+{
+    if (c && *c) return c;
+    title[0] = 0;
+    if (h) U32(GetWindowTextW, int, HWND, WCHAR *, int)(h, title, 256);
+    return title;
+}
 static int shell_message_box(HINSTANCE inst, HWND h, const WCHAR *text, const WCHAR *caption, UINT type, tt_va_list ap)
 {
-    WCHAR tbuf[1024], cbuf[256];
+    WCHAR tbuf[1024], cbuf[256], title[256];
     auto load = [&](const WCHAR *s, WCHAR *buf, int cap) -> const WCHAR * {
         if (!s || !is_intres(s)) return s;
         if (U32(LoadStringW, int, HINSTANCE, UINT, WCHAR *, int)(inst, (UINT)(ULONG_PTR)s, buf, cap) <= 0) buf[0] = 0;
         return buf;
     };
-    const WCHAR *t = load(text, tbuf, 1024), *c = load(caption, cbuf, 256);
-    WCHAR title[256];
-    if (!c || !*c) {
-        title[0] = 0;
-        if (h) U32(GetWindowTextW, int, HWND, WCHAR *, int)(h, title, 256);
-        c = title;
-    }
+    const WCHAR *t = load(text, tbuf, 1024), *c = caption_or_title(h, load(caption, cbuf, 256), title);
     WCHAR *msg = nullptr;
     if (t) SHL_API("kernel32", FormatMessageW, DWORD, DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, tt_va_list *)(
         0x500 /* FORMAT_MESSAGE_FROM_STRING | ALLOCATE_BUFFER */, t, 0, 0, (WCHAR *)&msg, 0, &ap);
@@ -255,13 +258,22 @@ static CDECL int tt_ShellMessageBoxW(HINSTANCE inst, HWND h, const WCHAR *text, 
 }
 static CDECL int tt_ShellMessageBoxA(HINSTANCE inst, HWND h, const char *text, const char *caption, UINT type, ...)
 {
-    wstr t = text && !is_intres(text) ? to_w(text) : wstr(), c = caption && !is_intres(caption) ? to_w(caption) : wstr();
-    const WCHAR *tw = !text ? nullptr : is_intres(text) ? (const WCHAR *)text : t.c_str();
-    const WCHAR *cw = !caption ? nullptr : is_intres(caption) ? (const WCHAR *)caption : c.c_str();
+    char tbuf[1024], cbuf[256];
+    auto load = [&](const char *s, char *buf, int cap) -> const char * {
+        if (!s || !is_intres(s)) return s;
+        if (U32(LoadStringA, int, HINSTANCE, UINT, char *, int)(inst, (UINT)(ULONG_PTR)s, buf, cap) <= 0) buf[0] = 0;
+        return buf;
+    };
+    const char *t = load(text, tbuf, 1024), *c = load(caption, cbuf, 256);
+    char *msg = nullptr;
     tt_va_list ap; tt_va_start(ap, type);
-    int r = shell_message_box(inst, h, tw, cw, type, ap);
+    if (t) SHL_API("kernel32", FormatMessageA, DWORD, DWORD, const void *, DWORD, DWORD, char *, DWORD, tt_va_list *)(
+        0x500 /* FORMAT_MESSAGE_FROM_STRING | ALLOCATE_BUFFER */, t, 0, 0, (char *)&msg, 0, &ap);
     tt_va_end(ap);
-    return r;
+    wstr tw = to_w(msg ? msg : t), cw = to_w(c);
+    if (msg) SHL_API("kernel32", LocalFree, void *, void *)(msg);
+    WCHAR title[256];
+    return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, t ? tw.c_str() : nullptr, caption_or_title(h, c ? cw.c_str() : nullptr, title), type);
 }
 
 /* SHGetRestriction: a policy DWORD from HKLM (else HKCU) ...\Policies\<sub>\<value>; 0 if unset */
@@ -352,7 +364,8 @@ static WINAPI DWORD tt_SHGetObjectCompatFlags(IUnknown *obj, const GUID *clsid)
         WCHAR name[64]; DWORD n = 64;
         LONG e = ADV(RegEnumValueW, LONG, HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)(k, i, name, &n, nullptr, nullptr, nullptr, nullptr);
         if (e == 259 /* ERROR_NO_MORE_ITEMS */) break;
-        if (e) continue;
+        if (e == 234 /* ERROR_MORE_DATA: a name we do not know anyway */) continue;
+        if (e) break;   /* any other error ends the walk (review L5; bug: it went on through every index) */
         for (auto &f : names) if (!sicmp(name, to_w(f.name).c_str())) { flags |= f.flag; break; }
     }
     ADV(RegCloseKey, LONG, HANDLE)(k);

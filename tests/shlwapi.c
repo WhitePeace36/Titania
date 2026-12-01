@@ -2221,9 +2221,25 @@ static void test_hglobal_streams(void)
     CHECK(IStream_Release(fs) == 0);
 }
 
-int main(void)
+/* "msgbox": ShellMessageBoxA/W with string and number inserts; Titania's MessageBox logs
+ * "MessageBox [caption]: text", which tests/run_tests.sh checks (review M2: the A version read its
+ * char* inserts as WCHAR strings) */
+static int msgbox_mode(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    int (WINAPIV *pA)(HINSTANCE, HWND, const char *, const char *, UINT, ...) = (void *)GetProcAddress(shl, "ShellMessageBoxA");
+    int (WINAPIV *pW)(HINSTANCE, HWND, const WCHAR *, const WCHAR *, UINT, ...) = (void *)GetProcAddress(shl, "ShellMessageBoxW");
+    if (!pA || !pW) { printf("no ShellMessageBox\n"); return 1; }
+    pA(NULL, NULL, "ansi %1 n=%2!d!", "CapA", MB_OK, "abcdef", 42);
+    pW(NULL, NULL, L"wide %1 n=%2!d!", L"CapW", MB_OK, L"uvwxyz", 7);
+    printf("MSGBOX DONE\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     WCHAR buf[MAX_PATH];
+    if (argc > 1 && !strcmp(argv[1], "msgbox")) return msgbox_mode();
 
     /* PathCombine / PathAppend / PathCanonicalize */
     CHECK(PathCombineW(buf, L"C:\\dir", L"file.txt") && WEQ(buf, L"C:\\dir\\file.txt"));
