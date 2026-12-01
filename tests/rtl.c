@@ -1079,7 +1079,7 @@ static void test_ipv6_text(void)
     BYTE a[16] = { 0 }; a[12] = 13; a[13] = 1; a[14] = 68; a[15] = 3;
     char b[80]; WCHAR w[80]; ULONG len;
     CHECK(pRtlIpv6AddressToStringA(NULL, b) == NULL);
-    CHECK(pRtlIpv6AddressToStringA(a, NULL) == NULL);
+    CHECK(pRtlIpv6AddressToStringA(a, NULL) == (char *)~(ULONG_PTR)0);   /* Windows (Wine's tests): buffer - 1 */
     len = sizeof b;
     CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, b, &len) == ST_OK && !strcmp(b, "::13.1.68.3") && len == 12);
     len = sizeof b;
@@ -1354,6 +1354,14 @@ int main(int argc, char **argv)
     NTFN(WCHAR *, RtlIpv4AddressToStringW, const BYTE *, WCHAR *);
     NTFN(NTSTATUS, RtlIpv4AddressToStringExA, const BYTE *, USHORT, char *, ULONG *);
     NTFN(NTSTATUS, RtlIpv4AddressToStringExW, const BYTE *, USHORT, WCHAR *, ULONG *);
+    NTFN(NTSTATUS, RtlIpv6StringToAddressA, const char *, const char **, BYTE *);
+    NTFN(NTSTATUS, RtlIpv6StringToAddressW, const WCHAR *, const WCHAR **, BYTE *);
+    NTFN(NTSTATUS, RtlIpv6StringToAddressExA, const char *, BYTE *, ULONG *, USHORT *);
+    NTFN(NTSTATUS, RtlIpv6StringToAddressExW, const WCHAR *, BYTE *, ULONG *, USHORT *);
+    NTFN(char *, RtlIpv6AddressToStringA, const BYTE *, char *);
+    NTFN(WCHAR *, RtlIpv6AddressToStringW, const BYTE *, WCHAR *);
+    NTFN(NTSTATUS, RtlIpv6AddressToStringExA, const BYTE *, ULONG, USHORT, char *, ULONG *);
+    NTFN(NTSTATUS, RtlIpv6AddressToStringExW, const BYTE *, ULONG, USHORT, WCHAR *, ULONG *);
     NTFN(BOOLEAN, RtlIsTextUnicode, const void *, INT, INT *);
     typedef BOOL (WINAPI *IsTextUnicode_t)(const void *, INT, INT *); IsTextUnicode_t pIsTextUnicode = (IsTextUnicode_t)get("advapi32.dll", "IsTextUnicode");
     K32FN(BOOL, FileTimeToDosDateTime, const FILETIME *, WORD *, WORD *);
@@ -1528,6 +1536,9 @@ int main(int argc, char **argv)
             { "1.2.", 0, ST_INVALID, 4 }, { "1..2", 0, ST_INVALID, 3 }, { "1000.2000", 0, ST_INVALID, 9 },
             { "203569230", 0, ST_OK, 9, { 12, 34, 56, 78 } }, { "1.223756", 0, ST_OK, 8, { 1, 3, 106, 12 } }, { "3.4.756", 0, ST_OK, 7, { 3, 4, 2, 244 } },
             { "3.4.65536", 0, ST_INVALID, 9 },
+            /* bugs (Wine's Windows-verified ntdll tests): a fifth part fails at its dot; a 32-bit part wraps
+               silently like Windows' parser does ("0x123456789" is 0x23456789) */
+            { "3.4.5.6.7", 0, ST_INVALID, 7 }, { "0.1.2.3.", 0, ST_INVALID, 7 }, { "0x123456789", 0, ST_OK, 11, { 0x23, 0x45, 0x67, 0x89 } },
         };
         for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
             memset(a, 0xEE, 4); t = NULL;
@@ -1555,6 +1566,102 @@ int main(int argc, char **argv)
         len = 32;
         CHECK(pRtlIpv4AddressToStringExW(ip, 0, wout, &len) == ST_OK && len == 12 && !wcscmp(wout, L"192.168.0.1"));
         CHECK(pRtlIpv4AddressToStringExW(NULL, 0, wout, &len) == ST_INVALID);
+    }
+    {
+        /* bugs: Ex wrote nothing when trailing text or the port failed; Windows writes the address first */
+        BYTE a[4]; USHORT port;
+        memset(a, 0xAB, 4); port = 0xdead;
+        CHECK(pRtlIpv4StringToAddressExA("1.1.1.008", FALSE, a, &port) == ST_INVALID && a[0] == 1 && a[3] == 0 && port == 0xdead);
+        memset(a, 0xAB, 4);
+        CHECK(pRtlIpv4StringToAddressExA("0.0.0.0:0", FALSE, a, &port) == ST_INVALID && a[0] == 0 && port == 0xdead);   /* port 0 */
+        CHECK(pRtlIpv4StringToAddressExA("1.1.1.1:", FALSE, a, &port) == ST_INVALID && port == 0xdead);
+        CHECK(pRtlIpv4StringToAddressExA("1.1.1.1", FALSE, a, NULL) == ST_INVALID);
+        CHECK(pRtlIpv4StringToAddressExA(NULL, FALSE, a, &port) == ST_INVALID);
+        char out[20]; WCHAR wout[20];
+        CHECK(pRtlIpv4AddressToStringA(a, NULL) == (char *)~(ULONG_PTR)0);   /* Windows: buffer - 1 */
+        (void)wout; (void)out;
+    }
+
+    /* ---- IPv6 text (bug: none of these existed) ---- */
+    {
+        BYTE a[16]; const char *t; const WCHAR *tw; ULONG scope; USHORT port;
+        static const struct { const char *s; NTSTATUS st; int term; USHORT w[8]; } cases[] = {   /* w: host-order groups, 0xabab untouched */
+            { "::", ST_OK, 2, { 0 } },
+            { "1111:2222:3333:4444:5555:6666:7777:8888", ST_OK, 39, { 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888 } },
+            { "1::1.2.3.4", ST_OK, 10, { 1, 0, 0, 0, 0, 0, 0x0102, 0x0304 } },
+            { "2001:db8:85a3::8a2e:370:7334", ST_OK, 28, { 0x2001, 0xdb8, 0x85a3, 0, 0, 0x8a2e, 0x370, 0x7334 } },
+            { "1111:2222:3333:4444:5555::0x88", ST_OK, 27, { 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0, 0, 0x88 } },   /* the "x" is the terminator */
+            { "::0x80000000", ST_OK, 3, { 0, 0, 0, 0, 0, 0, 0, 0xffff } },
+            { "1111:2222:", ST_INVALID, 10, { 0x1111, 0x2222, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab } },   /* written as parsed */
+            { "2001::FFD3::57ab", ST_OK, 10, { 0x2001, 0, 0, 0, 0, 0, 0, 0xffd3 } },
+            { "1::1.2.3.256", ST_INVALID, 12, { 1, 0x0102, 0x03ab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab } },
+            { "1.2.3.4", ST_INVALID, 7, { 0x0102, 0x03ab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab } },
+            { "[::1]", ST_INVALID, 0, { 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab } },
+            { "::1%16", ST_OK, 3, { 0, 0, 0, 0, 0, 0, 0, 1 } },
+            { ":1", ST_INVALID, 0, { 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab, 0xabab } },
+        };
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            memset(a, 0xAB, 16); t = NULL;
+            NTSTATUS st = pRtlIpv6StringToAddressA(cases[i].s, &t, a);
+            int bad = st != cases[i].st || t != cases[i].s + cases[i].term;
+            for (int k = 0; k < 8; k++) bad |= (a[2 * k] << 8 | a[2 * k + 1]) != cases[i].w[k];
+            if (bad) { printf("FAIL ipv6 case %u \"%s\": st %lx term %d\n", i, cases[i].s, (unsigned long)st, t ? (int)(t - cases[i].s) : -1); fails++; }
+        }
+        CHECK(pRtlIpv6StringToAddressW(L"::1x", &tw, a) == ST_OK && *tw == 'x' && a[15] == 1);
+        CHECK(pRtlIpv6StringToAddressA(NULL, &t, a) == ST_INVALID);
+        /* Ex: brackets, port (never 0), scope; the whole string */
+        scope = port = 0xdead;
+        CHECK(pRtlIpv6StringToAddressExA("[::1]:65535", a, &scope, &port) == ST_OK && a[15] == 1 && port == 0xffff && scope == 0);
+        CHECK(pRtlIpv6StringToAddressExA("[fe80::1%4]:0x50", a, &scope, &port) == ST_OK && a[0] == 0xfe && scope == 4 && port == 0x5000);
+        CHECK(pRtlIpv6StringToAddressExW(L"fe80::2%7", a, &scope, &port) == ST_OK && a[15] == 2 && scope == 7 && port == 0);
+        scope = port = 0xdead;
+        CHECK(pRtlIpv6StringToAddressExA("[::1]:0", a, &scope, &port) == ST_INVALID && scope == 0xdead && port == 0xdead);
+        CHECK(pRtlIpv6StringToAddressExA("::1]:80", a, &scope, &port) == ST_INVALID);
+        CHECK(pRtlIpv6StringToAddressExA("::1x", a, &scope, &port) == ST_INVALID);
+        CHECK(pRtlIpv6StringToAddressExA("::0x88", a, &scope, &port) == ST_INVALID);
+        CHECK(pRtlIpv6StringToAddressExA("::1", a, NULL, &port) == ST_INVALID);
+        CHECK(pRtlIpv6StringToAddressExA("::1", a, &scope, NULL) == ST_INVALID);
+
+        /* to text: Windows' forms (bug: glibc differs on ISATAP and IPv4-compatible addresses) */
+        static const struct { USHORT w[8]; const char *s; } out[] = {
+            { { 0 }, "::" }, { { 0, 0, 0, 0, 0, 0, 0, 1 }, "::1" },
+            { { 0, 0, 0, 0, 0, 0xffff, 0x0102, 0x0304 }, "::ffff:1.2.3.4" },
+            { { 0, 0, 0, 0, 0, 0, 0x0102, 0x0304 }, "::1.2.3.4" },
+            { { 0, 0, 0, 0, 0, 0, 0, 0x0102 }, "::102" },
+            { { 0xfe80, 0, 0, 0, 0, 0x5efe, 0x0a00, 0x0001 }, "fe80::5efe:10.0.0.1" },   /* ISATAP */
+            { { 0xfe80, 0, 0, 0, 0x0200, 0x5efe, 0x0a00, 0x0001 }, "fe80::200:5efe:10.0.0.1" },
+            { { 0, 0, 0, 0, 0, 0x5efe, 0x0102, 0x0304 }, "::5efe:1.2.3.4" },
+            { { 1, 0, 0, 2, 0, 0, 3, 4 }, "1::2:0:0:3:4" },   /* equal runs: the first */
+            { { 1, 0, 0, 2, 0, 0, 0, 3 }, "1:0:0:2::3" },
+            { { 1, 0, 2, 3, 4, 5, 6, 7 }, "1:0:2:3:4:5:6:7" },   /* one zero group stays */
+            { { 0xABCD, 0, 0, 0, 0, 0, 0, 0 }, "abcd::" },
+            { { 0, 0, 0, 0, 0xffff, 0, 0x0102, 0x0304 }, "::ffff:0:1.2.3.4" },   /* SIIT */
+            { { 0, 0, 0, 0xffff, 0, 0, 0x0102, 0x0304 }, "::ffff:0:0:102:304" },
+        };
+        for (unsigned i = 0; i < sizeof out / sizeof out[0]; i++) {
+            char buf[64]; WCHAR wbuf[64]; char want[64];
+            for (int k = 0; k < 8; k++) { a[2 * k] = (BYTE)(out[i].w[k] >> 8); a[2 * k + 1] = (BYTE)out[i].w[k]; }
+            char *e = pRtlIpv6AddressToStringA(a, buf);
+            WCHAR *we = pRtlIpv6AddressToStringW(a, wbuf);
+            size_t n = strlen(out[i].s);
+            int bad = strcmp(buf, out[i].s) || e != buf + n || we != wbuf + n;
+            for (size_t k = 0; k <= n && !bad; k++) bad |= wbuf[k] != (WCHAR)out[i].s[k];
+            if (bad) { printf("FAIL ipv6 text %u: \"%s\", want \"%s\"\n", i, buf, out[i].s); fails++; }
+            snprintf(want, sizeof want, "[%s%%3]:80", out[i].s);
+            ULONG len = sizeof buf;
+            CHECK(pRtlIpv6AddressToStringExA(a, 3, 0x5000, buf, &len) == ST_OK && !strcmp(buf, want) && len == strlen(want) + 1);
+        }
+        ULONG len = 4; char buf[64]; WCHAR wbuf[64];
+        memset(a, 0, 16); a[15] = 1;
+        CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, buf, &len) == ST_OK && len == 4 && !strcmp(buf, "::1"));
+        len = 3;
+        CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, buf, &len) == ST_INVALID && len == 4);   /* too small: the size needed */
+        len = 64;
+        CHECK(pRtlIpv6AddressToStringExW(a, 9, 0, wbuf, &len) == ST_OK && len == 6 && !wcscmp(wbuf, L"::1%9"));
+        CHECK(pRtlIpv6AddressToStringExA(NULL, 0, 0, buf, &len) == ST_INVALID);
+        CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, NULL, &len) == ST_INVALID);
+        CHECK(pRtlIpv6AddressToStringExA(a, 0, 0, buf, NULL) == ST_INVALID);
+        CHECK(pRtlIpv6AddressToStringA(NULL, buf) == NULL);
     }
 
     /* ---- IsTextUnicode ---- */

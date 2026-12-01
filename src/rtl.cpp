@@ -301,64 +301,211 @@ int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, c
     return give(s, out, n);
 }
 
-/* ---- IPv4 text ---- */
-/* one number of an IPv4 address or port: decimal, 0x hex or 0 octal (strict: decimal only; a prefix
- * fails with the terminator just after it). An octal number needs a digit after its 0. */
-template <class C> int ipv4_number(const C *&p, bool strict, uint64_t *out)   /* 1 ok, 0 nothing read, -1 invalid */
+/* ---- IPv4 and IPv6 text ----
+ * Windows' parsers, quirks included, as Wine's Windows-verified ntdll tests (rtl.c test_RtlIpv4*,
+ * test_RtlIpv6*) and ws2_32 tests (inet_pton, WSAStringToAddress) pin them down: the address is
+ * written as soon as its parts are read (also when trailing text or a bad port fails the call
+ * afterwards; IPv6 groups even while the rest is still unparsed), a 32-bit IPv4 part wraps
+ * silently ("0x123456789"), a fifth part fails. */
+template <class C> int hex_digit(C c)   /* only the characters Windows' table knows: 0-9 A-F a-f */
 {
-    int base = 10;
-    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { p += 2; if (strict) return -1; base = 16; }
-    else if (p[0] == '0' && p[1] >= '0' && p[1] <= '9') { p++; if (strict) return -1; base = 8; }
-    uint64_t v = 0; int digits = 0;
-    for (;; p++, digits++) {
-        int d;
-        if (*p >= '0' && *p <= '9') d = *p - '0';
-        else if (base == 16 && *p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
-        else if (base == 16 && *p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
-        else break;
-        if (d >= base) break;
-        v = v * base + d;
-        if (v > 0xFFFFFFFFull) return -1;                        /* the terminator stays on the digit that overflowed */
-    }
-    *out = v;
-    return digits ? 1 : base == 10 ? 0 : -1;
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
 }
-template <class C> NTSTATUS ipv4_parse(const C *s, bool strict, const C **term, uint32_t *addr /* network order */)
+/* one IPv4 part or port: decimal, or (not strict) 0x hex / 0 octal */
+template <class C> bool ipv4_component(const C *&p, bool strict, uint32_t *out)
 {
-    uint64_t parts[4]; int np = 0;
-    const C *p = s;
-    while (true) {
-        int r = ipv4_number(p, strict, &parts[np]);
-        if (r <= 0) {
-            if (!r && *p == '.') p++;                               /* "1..2": Windows stops after the dot of an empty part */
-            *term = p;
-            return ST_INVALID_PARAMETER;
-        }
-        np++;
-        if (*p != '.' || np == 4) break;
+    if (*p == '.') { p++; return false; }   /* "1..2": the terminator is after the empty part's dot */
+    int base = 10;
+    if (p[0] == '0') {
+        if (p[1] == 'x' || p[1] == 'X') { p += 2; if (strict) return false; base = 16; }
+        else if (p[1] >= '0' && p[1] <= '9') { p++; if (strict) return false; base = 8; }
+    }
+    uint32_t v = 0, prev = 0; bool any = false;
+    for (; *p; p++) {
+        int d = hex_digit(*p);
+        if (d < 0 || d >= base) break;
+        v = v * (uint32_t)base + (uint32_t)d;
+        any = true;
+        if (v < prev) return false;   /* Windows' overflow check: misses most wraps, on purpose here */
+        prev = v;
+    }
+    if (any) *out = v;
+    return any;
+}
+/* term: null for the Ex forms (then trailing text fails); port: null when no port is wanted */
+template <class C> NTSTATUS ipv4_to_addr(const C *p, bool strict, const C **term, BYTE *addr, USHORT *port)
+{
+    uint32_t f[4]; int n = 0;
+    for (;;) {
+        if (!ipv4_component(p, strict, &f[n])) goto fail;
+        n++;
+        if (*p != '.') break;
+        if (n == 4) goto fail;
         p++;
     }
-    *term = p;
-    if (strict && np != 4) return ST_INVALID_PARAMETER;
-    uint32_t a = 0;
-    for (int i = 0; i < np - 1; i++) { if (parts[i] > 255) return ST_INVALID_PARAMETER; a |= (uint32_t)parts[i] << (24 - 8 * i); }
-    uint64_t last = parts[np - 1], lim = np == 1 ? 0xFFFFFFFFull : (1ull << (8 * (5 - np))) - 1;
-    if (last > lim) return ST_INVALID_PARAMETER;
-    a |= (uint32_t)last;
-    *addr = __builtin_bswap32(a);
+    if (strict && n < 4) goto fail;
+    switch (n) {
+    case 4: if (f[0] > 0xFF || f[1] > 0xFF || f[2] > 0xFF || f[3] > 0xFF) goto fail;
+            addr[0] = (BYTE)f[0]; addr[1] = (BYTE)f[1]; addr[2] = (BYTE)f[2]; addr[3] = (BYTE)f[3]; break;
+    case 3: if (f[0] > 0xFF || f[1] > 0xFF || f[2] > 0xFFFF) goto fail;
+            addr[0] = (BYTE)f[0]; addr[1] = (BYTE)f[1]; addr[2] = (BYTE)(f[2] >> 8); addr[3] = (BYTE)f[2]; break;
+    case 2: if (f[0] > 0xFF || f[1] > 0xFFFFFF) goto fail;
+            addr[0] = (BYTE)f[0]; addr[1] = (BYTE)(f[1] >> 16); addr[2] = (BYTE)(f[1] >> 8); addr[3] = (BYTE)f[1]; break;
+    default: addr[0] = (BYTE)(f[0] >> 24); addr[1] = (BYTE)(f[0] >> 16); addr[2] = (BYTE)(f[0] >> 8); addr[3] = (BYTE)f[0]; break;
+    }
+    if (term) *term = p;
+    if (*p == ':') {
+        p++;
+        uint32_t v;
+        if (!ipv4_component(p, false, &v) || !v || v > 0xFFFF || *p) goto fail;   /* ports may be hex or octal, never 0 */
+        if (port) { *port = __builtin_bswap16((uint16_t)v); if (term) *term = p; }
+    } else if (port && !*p) *port = 0;   /* no port: 0, as the IPv6 form does */
+    if (!term && *p) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
+fail:
+    if (term) *term = p;
+    return ST_INVALID_PARAMETER;
 }
-template <class C> C *ipv4_format(const BYTE *a, C *buf)
+/* what Windows' wcstoul does for an IPv6 group (the first character is a hex digit): base 16 takes a
+ * 0x prefix, the value saturates and is capped at 0x7FFFFFFF; "0x" with no digit reads as the 0 */
+template <class C> bool ipv6_component(const C *&p, int base, uint32_t *out)
 {
-    char t[16];
-    int n = snprintf(t, sizeof t, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
-    for (int i = 0; i <= n; i++) buf[i] = (C)t[i];
-    return buf + n;
+    if (hex_digit(*p) < 0) return false;
+    const C *q = p;
+    if (base == 16 && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+    uint64_t v = 0; bool any = false;
+    for (int d; (d = hex_digit(*q)) >= 0 && d < base; q++) { v = v * (uint64_t)base + (uint64_t)d; if (v > 0xFFFFFFFFull) v = 0xFFFFFFFFull; any = true; }
+    *out = v > 0x7FFFFFFF ? 0x7FFFFFFF : (uint32_t)v;
+    if (!any) { if (*p != '0') return false; p++; return true; }
+    p = q;
+    return true;
+}
+template <class C> NTSTATUS ipv6_to_addr(const C *p, bool ex, const C **term, BYTE *a, ULONG *scope, USHORT *port)
+{
+    bool want_port = false, has_0x = false, too_big = false;
+    int nb = 0, n4 = 0, gap = -1;
+    uint32_t v, sc = 0, pt = 0;
+    const C *prev;
+    auto word = [&](int i, uint32_t x) { a[2 * i] = (BYTE)(x >> 8); a[2 * i + 1] = (BYTE)x; };
+    if (p[0] == '[') { if (!ex) goto fail; want_port = true; p++; }
+    if (p[0] == ':') { if (p[1] != ':') goto fail; p++; word(0, 0); }
+    for (;;) {
+        if (!n4 && *p == ':') {   /* "::" */
+            if (gap != -1) goto fail;
+            p++; prev = p; gap = nb;
+            if (nb == 14 || !ipv6_component(p, 16, &v)) break;
+            p = prev;
+        } else prev = p;
+        if (!n4 && nb <= (gap != -1 ? 10 : 12)) {
+            if (ipv6_component(p, 10, &v) && *p == '.') n4 = 1;
+            p = prev;
+        }
+        if (n4) {   /* a dotted IPv4 tail */
+            if (!ipv6_component(p, 10, &v)) goto fail;
+            if (p - prev > 3 || v > 255) too_big = true;
+            else {
+                if (*p != '.' && (n4 < 4 || (nb < 15 && gap == -1))) goto fail;
+                a[nb++] = (BYTE)v;
+            }
+            if (n4 == 4 || *p != '.') break;
+            n4++;
+        } else {
+            if (!ipv6_component(p, 16, &v)) goto fail;
+            if (prev[0] == '0' && (prev[1] == 'x' || prev[1] == 'X')) {
+                /* Windows: the last group may be 0x-prefixed and longer; the terminator is the "x" */
+                if (term) *term = prev + 1;
+                if (nb < 14 && gap == -1) return ST_INVALID_PARAMETER;
+                word(nb / 2, v); nb += 2; has_0x = true;
+                goto fill;
+            }
+            if (*p != ':' && nb < 14 && gap == -1) goto fail;
+            if (p - prev > 4) too_big = true; else word(nb / 2, v);
+            nb += 2;
+            if (*p != ':' || (gap != -1 && p[1] == ':')) break;
+        }
+        if (nb == (gap != -1 ? 14 : 16)) break;
+        if (too_big) return ST_INVALID_PARAMETER;
+        p++;
+    }
+    if (term) *term = p;
+    if (too_big) return ST_INVALID_PARAMETER;
+fill:
+    if (gap == -1) { if (nb < 16) goto fail; }
+    else { memmove(a + 16 - (nb - gap), a + gap, (size_t)(nb - gap)); memset(a + gap, 0, (size_t)(16 - nb)); }
+    if (ex) {
+        if (has_0x) goto fail;
+        if (*p == '%') { p++; if (!ipv4_component(p, true, &sc)) goto fail; }
+        if (want_port) {
+            if (*p != ']') goto fail;
+            p++;
+            if (*p == ':') {
+                p++;
+                if (!ipv4_component(p, false, &pt) || !pt || pt > 0xFFFF || *p) goto fail;
+                pt = __builtin_bswap16((uint16_t)pt);
+            }
+        }
+    }
+    if (!term && *p) return ST_INVALID_PARAMETER;
+    if (scope) *scope = sc;
+    if (port) *port = (USHORT)pt;
+    return ST_SUCCESS;
+fail:
+    if (term) *term = p;
+    return ST_INVALID_PARAMETER;
+}
+/* ISATAP (::0:5efe:a.b.c.d, also with the universal/local bit), IPv4-compatible (::a.b.c.d, not ::0.0.x.y)
+ * and IPv4-mapped (::ffff:a.b.c.d) addresses end in dotted IPv4, as Windows prints them (glibc differs
+ * for ISATAP and some compatible ones) */
+static bool ipv4_in_ipv6(const BYTE *a)
+{
+    auto w = [&](int i) { return (unsigned)(a[2 * i] << 8 | a[2 * i + 1]); };
+    if (w(5) == 0x5efe && (w(4) & ~0x0200u) == 0) return true;
+    for (int i = 0; i < 4; i++) if (w(i)) return false;
+    if (w(4) != 0 && w(4) != 0xffff) return false;
+    if (w(4) == 0 && w(5) != 0 && w(5) != 0xffff) return false;
+    if (w(4) == 0xffff && w(5) != 0) return false;
+    return w(6) != 0;
+}
+/* Windows' text for an IPv6 address: the longest run of two or more zero groups (the first of equal
+ * runs) becomes "::", lower-case hex without leading zeros, the IPv4 forms above, %scope, [..]:port */
+static int ipv6_format(const BYTE *a, ULONG scope, USHORT port, char *out /* 64 */)
+{
+    auto w = [&](int i) { return (unsigned)(a[2 * i] << 8 | a[2 * i + 1]); };
+    int end = ipv4_in_ipv6(a) ? 6 : 8, gap = -1, gap_len = 1;
+    for (int i = 0; i < end; i++) {
+        int len = 0;
+        while (i < end && !w(i)) { i++; len++; }
+        if (len > gap_len) { gap = i - len; gap_len = len; }
+    }
+    char *p = out;
+    if (port) *p++ = '[';
+    for (int i = 0; i < end;) {
+        if (i == gap) { *p++ = ':'; i += gap_len; if (i == end) *p++ = ':'; continue; }
+        if (i > 0) *p++ = ':';
+        p += snprintf(p, 8, "%x", w(i));
+        i++;
+    }
+    if (end == 6) {
+        if (p[-1] != ':') *p++ = ':';
+        p += snprintf(p, 16, "%u.%u.%u.%u", a[12], a[13], a[14], a[15]);
+    }
+    if (scope) p += snprintf(p, 16, "%%%u", (unsigned)scope);
+    if (port) p += snprintf(p, 16, "]:%u", __builtin_bswap16(port));
+    *p = 0;
+    return (int)(p - out);
 }
 
 } // namespace
 /* ws2_32's inet_addr: the same parser (Windows' inet_addr is RtlIpv4StringToAddressA, not strict) */
-NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr) { return ipv4_parse(s, strict, term, addr); }
+NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr) { return ipv4_to_addr(s, strict, term, (BYTE *)addr, nullptr); }
+/* ws2_32's inet_pton, inet_ntop, WSAStringToAddress, WSAAddressToString: Windows builds them on these */
+NTSTATUS tt_ipv6_parse_a(const char *s, const char **term, void *addr) { return ipv6_to_addr(s, false, term, (BYTE *)addr, nullptr, nullptr); }
+NTSTATUS tt_ipv4_parse_ex_a(const char *s, void *addr, USHORT *port) { return ipv4_to_addr(s, false, (const char **)nullptr, (BYTE *)addr, port); }
+NTSTATUS tt_ipv6_parse_ex_a(const char *s, void *addr, ULONG *scope, USHORT *port) { return ipv6_to_addr(s, true, (const char **)nullptr, (BYTE *)addr, scope, port); }
+int tt_ipv6_format(const void *addr, ULONG scope, USHORT port, char *out) { return ipv6_format((const BYTE *)addr, scope, port, out); }
 
 /* ================================================================== Ldr */
 
@@ -643,130 +790,96 @@ static WINAPI ULONG tt_RtlRandom(ULONG *seed) { return tt_RtlRandomEx(seed); }
 
 /* ================================================================== IPv4 text */
 
+/* NULL strings, addresses or ports fail with STATUS_INVALID_PARAMETER (Windows crashes on some) */
 static WINAPI NTSTATUS tt_RtlIpv4StringToAddressA(const char *s, BOOLEAN strict, const char **term, void *addr)
 {
-    if (!s || !term || !addr) return ST_INVALID_PARAMETER;
-    return ipv4_parse(s, strict, term, (uint32_t *)addr);
+    if (!s || !addr) return ST_INVALID_PARAMETER;
+    return ipv4_to_addr(s, strict, term, (BYTE *)addr, nullptr);
 }
 static WINAPI NTSTATUS tt_RtlIpv4StringToAddressW(const WCHAR *s, BOOLEAN strict, const WCHAR **term, void *addr)
 {
-    if (!s || !term || !addr) return ST_INVALID_PARAMETER;
-    return ipv4_parse(s, strict, term, (uint32_t *)addr);
+    if (!s || !addr) return ST_INVALID_PARAMETER;
+    return ipv4_to_addr(s, strict, term, (BYTE *)addr, nullptr);
 }
-template <class C> static NTSTATUS ipv4_string_ex(const C *s, BOOLEAN strict, void *addr, USHORT *port)
+static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExA(const char *s, BOOLEAN strict, void *addr, USHORT *port)
 {
     if (!s || !addr || !port) return ST_INVALID_PARAMETER;
-    const C *t;
-    uint32_t a;
-    NTSTATUS st = ipv4_parse(s, strict, &t, &a);
-    if (st) return st;
-    USHORT p = 0;
-    if (*t == ':') {
-        t++;
-        uint64_t v;
-        if (ipv4_number(t, false, &v) <= 0 || v > 0xFFFF) return ST_INVALID_PARAMETER;   /* ports may be hex or octal */
-        p = (USHORT)__builtin_bswap16((uint16_t)v);
-    }
-    if (*t) return ST_INVALID_PARAMETER;
-    memcpy(addr, &a, 4);
-    *port = p;
-    return ST_SUCCESS;
+    return ipv4_to_addr(s, strict, (const char **)nullptr, (BYTE *)addr, port);
 }
-static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExA(const char *s, BOOLEAN strict, void *addr, USHORT *port) { return ipv4_string_ex(s, strict, addr, port); }
-static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExW(const WCHAR *s, BOOLEAN strict, void *addr, USHORT *port) { return ipv4_string_ex(s, strict, addr, port); }
-static WINAPI char *tt_RtlIpv4AddressToStringA(const void *addr, char *buf) { return addr && buf ? ipv4_format((const BYTE *)addr, buf) : nullptr; }
-static WINAPI WCHAR *tt_RtlIpv4AddressToStringW(const void *addr, WCHAR *buf) { return addr && buf ? ipv4_format((const BYTE *)addr, buf) : nullptr; }
+static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExW(const WCHAR *s, BOOLEAN strict, void *addr, USHORT *port)
+{
+    if (!s || !addr || !port) return ST_INVALID_PARAMETER;
+    return ipv4_to_addr(s, strict, (const WCHAR **)nullptr, (BYTE *)addr, port);
+}
 template <class C> static NTSTATUS ipv4_to_string_ex(const void *addr, USHORT port, C *buf, ULONG *len)
 {
-    if (!addr || !len) return ST_INVALID_PARAMETER;
-    C t[32];
-    C *e = ipv4_format((const BYTE *)addr, t);
-    if (port) {
-        char p[8]; int n = snprintf(p, sizeof p, ":%u", __builtin_bswap16(port));
-        for (int i = 0; i <= n; i++) e[i] = (C)p[i];
-        e += n;
-    }
-    ULONG need = (ULONG)(e - t) + 1;
-    if (!buf || *len < need) { *len = need; return ST_INVALID_PARAMETER; }
-    memcpy(buf, t, need * sizeof(C));
+    if (!addr || !buf || !len) return ST_INVALID_PARAMETER;
+    char t[32];
+    const BYTE *a = (const BYTE *)addr;
+    int n = snprintf(t, sizeof t, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    if (port) n += snprintf(t + n, sizeof t - (size_t)n, ":%u", __builtin_bswap16(port));
+    ULONG need = (ULONG)n + 1;
+    if (*len < need) { *len = need; return ST_INVALID_PARAMETER; }
+    for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i];
     *len = need;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExA(const void *a, USHORT port, char *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
 static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExW(const void *a, USHORT port, WCHAR *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
+/* the end of the text; a NULL buffer gives buffer - 1 ((char *)~0 as on Windows), a NULL address NULL (Windows crashes) */
+static WINAPI char *tt_RtlIpv4AddressToStringA(const void *addr, char *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return buf + n - 1; }
+static WINAPI WCHAR *tt_RtlIpv4AddressToStringW(const void *addr, WCHAR *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return buf + n - 1; }
 
-/* ================================================================== IPv6 text */
-
-/* Windows' format (RtlIpv6AddressToString, also what inet_ntop/WSAAddressToString print): lower-case hex
- * groups without leading zeros, the first longest run of two or more zero groups as "::", and a dotted
- * IPv4 tail for IPv4-compatible (::a.b.c.d, the 7th group not 0), IPv4-mapped (::ffff:a.b.c.d),
- * IPv4-translated (::ffff:0:a.b.c.d) and ISATAP (...:0:5efe:a.b.c.d, also 200:5efe) addresses. */
-static int ipv6_format(const BYTE *a, char *out)
+static WINAPI NTSTATUS tt_RtlIpv6StringToAddressA(const char *s, const char **term, void *addr)
 {
-    WORD w[8];
-    for (int i = 0; i < 8; i++) w[i] = (WORD)(a[2 * i] << 8 | a[2 * i + 1]);
-    char *p = out;
-    auto v4 = [&](void) { p += sprintf(p, "%u.%u.%u.%u", a[12], a[13], a[14], a[15]); };
-    if (!w[0] && !w[1] && !w[2] && !w[3]) {
-        if (!w[4] && !w[5] && w[6]) { p += sprintf(p, "::"); v4(); return (int)(p - out); }
-        /* mapped and translated forms only with a non-zero 7th group, as Windows (Wine's tests): ::ffff:0:102 */
-        if (!w[4] && w[5] == 0xFFFF && w[6]) { p += sprintf(p, "::ffff:"); v4(); return (int)(p - out); }
-        if (w[4] == 0xFFFF && !w[5] && w[6]) { p += sprintf(p, "::ffff:0:"); v4(); return (int)(p - out); }
-    }
-    int end = (!w[4] || w[4] == 0x200) && w[5] == 0x5EFE ? 6 : 8;   /* ISATAP: the last 32 bits are an IPv4 address */
-    int gap = -1, gap_len = 1;
-    for (int i = 0; i < end;) {
-        if (w[i]) { i++; continue; }
-        int j = i;
-        while (j < end && !w[j]) j++;
-        if (j - i > gap_len) { gap = i; gap_len = j - i; }
-        i = j;
-    }
-    for (int i = 0; i < end;) {
-        if (i == gap) {
-            p += sprintf(p, "::");
-            i += gap_len;
-            if (i == end) break;
-            continue;
-        }
-        if (i && i != gap + gap_len) *p++ = ':';
-        p += sprintf(p, "%x", w[i]);
-        i++;
-    }
-    if (end == 6) {
-        if (gap + gap_len != 6) *p++ = ':';
-        v4();
-    }
-    *p = 0;
-    return (int)(p - out);
+    if (!s || !addr) return ST_INVALID_PARAMETER;
+    return ipv6_to_addr(s, false, term, (BYTE *)addr, nullptr, nullptr);
 }
-template <class C> static C *ipv6_to_string(const void *addr, C *buf)
+static WINAPI NTSTATUS tt_RtlIpv6StringToAddressW(const WCHAR *s, const WCHAR **term, void *addr)
 {
-    if (!addr || !buf) return nullptr;
-    char t[48];
-    int n = ipv6_format((const BYTE *)addr, t);
-    for (int i = 0; i <= n; i++) buf[i] = (C)t[i];
-    return buf + n;
+    if (!s || !addr) return ST_INVALID_PARAMETER;
+    return ipv6_to_addr(s, false, term, (BYTE *)addr, nullptr, nullptr);
 }
-/* "addr", "addr%scope", "[addr]:port", "[addr%scope]:port"; *len counts the terminator */
+static WINAPI NTSTATUS tt_RtlIpv6StringToAddressExA(const char *s, void *addr, ULONG *scope, USHORT *port)
+{
+    if (!s || !addr || !scope || !port) return ST_INVALID_PARAMETER;
+    return ipv6_to_addr(s, true, (const char **)nullptr, (BYTE *)addr, scope, port);
+}
+static WINAPI NTSTATUS tt_RtlIpv6StringToAddressExW(const WCHAR *s, void *addr, ULONG *scope, USHORT *port)
+{
+    if (!s || !addr || !scope || !port) return ST_INVALID_PARAMETER;
+    return ipv6_to_addr(s, true, (const WCHAR **)nullptr, (BYTE *)addr, scope, port);
+}
 template <class C> static NTSTATUS ipv6_to_string_ex(const void *addr, ULONG scope, USHORT port, C *buf, ULONG *len)
 {
     if (!addr || !len) return ST_INVALID_PARAMETER;
-    char t[80], *p = t;
-    if (port) *p++ = '[';
-    p += ipv6_format((const BYTE *)addr, p);
-    if (scope) p += sprintf(p, "%%%u", (unsigned)scope);
-    if (port) p += sprintf(p, "]:%u", __builtin_bswap16(port));
-    ULONG need = (ULONG)(p - t) + 1;
-    if (!buf || *len < need) { *len = need; return ST_INVALID_PARAMETER; }
-    for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i];
-    *len = need;
-    return ST_SUCCESS;
+    char t[64];
+    ULONG need = (ULONG)ipv6_format((const BYTE *)addr, scope, port, t) + 1;
+    NTSTATUS st = ST_INVALID_PARAMETER;
+    if (buf && *len >= need) { for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i]; st = ST_SUCCESS; }
+    *len = need;   /* also for a NULL or short buffer: the size needed */
+    return st;
 }
-static WINAPI char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf) { return ipv6_to_string(addr, buf); }
-static WINAPI WCHAR *tt_RtlIpv6AddressToStringW(const void *addr, WCHAR *buf) { return ipv6_to_string(addr, buf); }
 static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExA(const void *a, ULONG scope, USHORT port, char *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
 static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExW(const void *a, ULONG scope, USHORT port, WCHAR *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
+/* the end of the text; Windows also sets buf[45] (the longest text is 45 characters). One Ipv6 implementation
+ * (topics 83 and 91): Wine's full Windows-verified tables pass on it. */
+static WINAPI char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf)
+{
+    if (!addr) return nullptr;   /* Windows crashes */
+    if (!buf) return buf - 1;    /* Windows: (char *)~0 */
+    ULONG n = 46; buf[45] = 0;
+    ipv6_to_string_ex(addr, 0, 0, buf, &n);
+    return buf + n - 1;
+}
+static WINAPI WCHAR *tt_RtlIpv6AddressToStringW(const void *addr, WCHAR *buf)
+{
+    if (!addr) return nullptr;
+    if (!buf) return buf;
+    ULONG n = 46; buf[45] = 0;
+    if (ipv6_to_string_ex(addr, 0, 0, buf, &n)) return buf;
+    return buf + n - 1;
+}
 
 /* ================================================================== IsTextUnicode */
 
@@ -939,6 +1052,7 @@ TT_EXPORTS("ntdll", rtl,
     TT_X(RtlUniform), TT_X(RtlRandom), TT_X(RtlRandomEx),
     TT_X(RtlIpv4StringToAddressA), TT_X(RtlIpv4StringToAddressW), TT_X(RtlIpv4StringToAddressExA), TT_X(RtlIpv4StringToAddressExW),
     TT_X(RtlIpv4AddressToStringA), TT_X(RtlIpv4AddressToStringW), TT_X(RtlIpv4AddressToStringExA), TT_X(RtlIpv4AddressToStringExW),
+    TT_X(RtlIpv6StringToAddressA), TT_X(RtlIpv6StringToAddressW), TT_X(RtlIpv6StringToAddressExA), TT_X(RtlIpv6StringToAddressExW),
     TT_X(RtlIpv6AddressToStringA), TT_X(RtlIpv6AddressToStringW), TT_X(RtlIpv6AddressToStringExA), TT_X(RtlIpv6AddressToStringExW),
     TT_X(RtlIsTextUnicode))
 TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
