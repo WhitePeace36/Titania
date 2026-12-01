@@ -681,6 +681,23 @@ static void test_proto_reshow(void)
     RECT r; GetWindowRect(f, &r);
     CHECK(r.left == 0 && r.top == 0 && r.right == sw && r.bottom == sh);
     DestroyWindow(f);
+    /* Style 0 gets WS_CAPTION as on Windows, so a monitor-sized style-0 window is a decorated window, not
+     * fullscreen; created hidden, made WS_POPUP with SetWindowLong and then shown (what games do), it is
+     * borderless fullscreen (coordinator decision 17). SetWindowLong keeps WS_CLIPSIBLINGS (review F4). */
+    HWND d0 = CreateWindowExW(0, L"WlHints", L"deco0", WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(400);
+    CHECK((GetWindowLongW(d0, GWL_STYLE) & WS_CAPTION) == WS_CAPTION);
+    expect("deco0 mapped=1 fs=0");
+    DestroyWindow(d0);
+    HWND g = CreateWindowExW(0, L"WlHints", L"fsstyle0", 0, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SetWindowLongW(g, GWL_STYLE, WS_POPUP);
+    CHECK(GetWindowLongW(g, GWL_STYLE) == (LONG)(WS_POPUP | WS_CLIPSIBLINGS));
+    ShowWindow(g, SW_SHOW);
+    pump_for(400);
+    expect("fsstyle0 mapped=1 fs=1");
+    RECT c; GetClientRect(g, &c);
+    CHECK(c.right == sw && c.bottom == sh);
+    DestroyWindow(g);
     pump_for(100);
 }
 

@@ -47,7 +47,7 @@ LRESULT tt_nc_hittest(HWND h, POINT pt)
     tt_nc_parts n; tt_nc_layout(w, &n);
     if (pt_in(n.caption, p)) return HTCAPTION;
     if (!pt_in(n.frame, p)) {
-        if (!(w->style & WS_CHILD_) && p.y < n.frame.top && p.y >= n.border && p.x >= n.border && p.x < wr.right - n.border) return HTCAPTION;
+        if (!tt_is_child_style(w->style) && p.y < n.frame.top && p.y >= n.border && p.x >= n.border && p.x < wr.right - n.border) return HTCAPTION;
         if (w->style & WS_THICKFRAME_) {   /* sizing borders, corners a caption-height long */
             int c = 16;
             bool l = p.x < n.frame.left, r = p.x >= n.frame.right, t = p.y < n.border, b = p.y >= n.frame.bottom;
@@ -68,7 +68,7 @@ void tt_nc_paint(HWND h)
     tt_window *w = tt_window_get(h);
     if (!w || !w->visible) return;
     tt_nc_parts n; tt_nc_layout(w, &n);
-    bool child = w->style & WS_CHILD_;
+    bool child = tt_is_child_style(w->style);
     if (!(child && n.border > 0) && rect_empty(n.caption) && rect_empty(n.menu) && rect_empty(n.edge) && rect_empty(n.vscroll) && rect_empty(n.hscroll)) return;
     window_dc d(h, true);
     if (!d.dc) return;
@@ -150,7 +150,7 @@ bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0106:   /* WM_SYSCHAR */
         alt_alone = false;
         if (!(lp & (1 << 29)) || !wp || wp == '\t' || wp == 0x1B) return false;
-        if (wp == ' ' && (style_of(h) & WS_CHILD_)) { if (HWND p = parent_of(h)) send(p, 0x0106, wp, lp); return true; }
+        if (wp == ' ' && tt_is_child_style(style_of(h))) { if (HWND p = parent_of(h)) send(p, 0x0106, wp, lp); return true; }
         send(h, 0x0112, 0xF100, (LPARAM)wp);
         return true;
     }

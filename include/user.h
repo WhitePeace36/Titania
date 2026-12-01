@@ -30,6 +30,10 @@ typedef struct tt_class {
 
 struct tt_wl_window;
 
+/* a child window: WS_CHILD without WS_POPUP. WS_CHILD | WS_POPUP is a top-level window, as on Windows
+ * (its TestwndChild looks at both bits). */
+static inline bool tt_is_child_style(DWORD style) { return (style & 0xC0000000u) == 0x40000000u; }
+
 typedef struct tt_window {
     HWND hwnd;
     tt_class *cls;

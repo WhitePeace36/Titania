@@ -338,6 +338,36 @@ static void test_styles_parents(void)
     own = CreateWindowExA(0, "static", "child popup", WS_POPUP | WS_CHILD, 0, 0, 10, 10, main, NULL, NULL, NULL);
     CHECK(own && GetParent(own) == main && GetWindow(own, GW_OWNER) == main);
     DestroyWindow(own);
+    /* review F5: WS_CHILD | WS_POPUP is a top-level window owned by the given window's top-level window, as is
+     * a popup given a child as its owner (it was a child of the given window, inside its clipping) */
+    {
+        HWND kid = CreateWindowExA(0, "static", "kid", WS_CHILD, 0, 0, 10, 10, main, NULL, NULL, NULL);
+        own = CreateWindowExA(0, "static", "child popup 2", WS_POPUP | WS_CHILD, 0, 0, 10, 10, kid, NULL, NULL, NULL);
+        CHECK(own && GetWindow(own, GW_OWNER) == main && GetParent(own) == main);
+        CHECK(GetAncestor(own, GA_ROOT) == own && !IsChild(main, own) && !IsChild(kid, own));
+        CHECK(GetWindowLongA(own, GWL_STYLE) & WS_CLIPSIBLINGS);
+        nseen = 0; EnumChildWindows(main, collect, 0);
+        CHECK(pos(kid) >= 0 && pos(own) < 0);
+        nseen = 0; EnumWindows(collect, 0);
+        CHECK(pos(own) >= 0);
+        DestroyWindow(own);
+        own = CreateWindowExA(0, "static", "popup of a child", WS_POPUP, 0, 0, 10, 10, kid, NULL, NULL, NULL);
+        CHECK(own && GetWindow(own, GW_OWNER) == main && GetParent(own) == main);
+        DestroyWindow(kid);
+        CHECK(IsWindow(own));   /* owned by main, not by the child */
+        DestroyWindow(own);
+    }
+    /* review F4: a top-level window keeps WS_CLIPSIBLINGS through SetWindowLong(GWL_STYLE); a child does not */
+    pop = CreateWindowExA(0, "static", "pop", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    SetWindowLongA(pop, GWL_STYLE, WS_POPUP);
+    CHECK(GetWindowLongA(pop, GWL_STYLE) == (LONG)(WS_POPUP | WS_CLIPSIBLINGS));
+    SetWindowLongA(pop, GWL_STYLE, 0);
+    CHECK(GetWindowLongA(pop, GWL_STYLE) == WS_CLIPSIBLINGS);   /* WS_CAPTION is not forced here */
+    DestroyWindow(pop);
+    ch = CreateWindowExA(0, "static", "ch", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, main, NULL, NULL, NULL);
+    SetWindowLongA(ch, GWL_STYLE, WS_CHILD);
+    CHECK(GetWindowLongA(ch, GWL_STYLE) == WS_CHILD);
+    DestroyWindow(ch);
     DestroyWindow(main);
 }
 
