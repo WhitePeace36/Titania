@@ -429,14 +429,23 @@ static void pace_detach(struct tt_wl_window *ww)
  * bound, toplevel surfaces replaced on hide, state (1 shown, 2 configured, 4 role objects, 8 content
  * subsurface, 16 decoration object, 32 pointer focus, 64 keyboard focus), commits waiting now, opaque regions declared on this surface,
  * made for this surface (1 confinement, 2 idle inhibitor, 4 pointer lock), commits waiting as the
- * last hide found them, constrained feedback for a replaced surface }; op 1: the frames
+ * last hide found them, constrained feedback for a replaced surface }; op 2: send a request that is
+ * a protocol error; op 1: the frames
  * resolved since the last call, oldest first, three values each (commit ns, present ns or 0 for discarded, flags: 1 waited, 2 timestamp); returns the
  * number of values written, -1 on misuse */
 int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 {
-    if (!ww || !out || max < 0 || (op != 0 && op != 1)) return -1;
+    if (!ww || !out || max < 0 || op < 0 || op > 2) return -1;
     tt_wl_lock();
     int n = 0;
+    if (op == 2) {   /* a protocol error on purpose (a second role for the toplevel surface): the process must end */
+        /* (a sync first: its reply comes in the same batch as the error and is still queued when
+         * the error is dispatched, which is what made the event thread spin) */
+        if (ww->surface && wl.wm_base) { wl_display_sync(wl.display); xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface); n = 0; } else n = -1;
+        tt_wl_unlock();
+        flush();
+        return n;
+    }
     if (op == 0) {
         const tt_pace &p = ww->pace;
         int64_t v[16] = { (int64_t)(wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0))), (int64_t)p.commits, (int64_t)p.waits,
@@ -3021,7 +3030,11 @@ static void *event_thread(void *p)
     int fd = wl_display_get_fd(wl.display);
     for (;;) {
         tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
-        while (wl_display_prepare_read(wl.display) != 0) wl_display_dispatch_pending(wl.display);
+        /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
+         * this loop spun on them, and the process went on with windows that never got a configure */
+        bool dead = false;
+        while (wl_display_prepare_read(wl.display) != 0) if (wl_display_dispatch_pending(wl.display) < 0) { dead = true; break; }
+        if (dead) break;
         warp_dispatch();   /* replies another thread's read put on the warp queue (nobody reads without us now) */
         wl_display_flush(wl.display);
         struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };
@@ -3035,7 +3048,16 @@ static void *event_thread(void *p)
             uint64_t n; if (read(wl.repeat_fd, &n, sizeof n) == sizeof n && wl.repeat_key) key_event(wl.repeat_key, true, true);
         }
     }
-    tt_log("Wayland connection lost\n");
+    /* the cause libwayland printed only to stderr, through TITANIA_LOG too */
+    int err = wl_display_get_error(wl.display);
+    const struct wl_interface *pi = NULL;
+    uint32_t pid = 0, code = err == EPROTO ? wl_display_get_protocol_error(wl.display, &pi, &pid) : 0;
+    if (err == EPROTO)
+        tt_log("Wayland connection lost: protocol error %u on %s@%u\n", code, pi ? pi->name : "(unknown)", pid);
+    else if (err)
+        tt_log("Wayland connection lost: %s\n", strerror(err));
+    else
+        tt_log("Wayland connection lost\n");
     tt_exit_process(1);
 }
 

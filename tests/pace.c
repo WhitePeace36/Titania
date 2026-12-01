@@ -763,6 +763,17 @@ static void test_constraints(int modes)
     pump_for(50);
 }
 
+/* pace.exe protoerr: a protocol error on purpose; the process must end (rc 1 from the event thread)
+ * instead of spinning on the dead connection with windows that never get a configure */
+static void test_protocol_error(void)
+{
+    HWND h = make_window();
+    CHECK(p_pace(h, 2, (LONGLONG[1]){ 0 }, 1, NULL, NULL) == 0);
+    pump_for(10000);
+    printf("FAIL: still running 10 s after a protocol error\n");
+    fails++;
+}
+
 /* pace.exe content MS: for a compositor screenshot (tests/run_tests.sh). OpenGL clears the content
  * subsurface to red once; then a GDI frame pair, a hide (replacing the surface when the pair is
  * still queued), a show and blue GDI frames, and no further swap: the red content must be on
@@ -809,6 +820,7 @@ static void test_measure(UINT hz)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* what was printed survives a timeout or a lost connection */
     p_pace = (void *)GetProcAddress(LoadLibraryA("user32.dll"), "TitaniaWlTestPace");
     if (!p_pace) { printf("FAIL: no TitaniaWlTestPace (TITANIA_TEST_HOOKS=1?)\n"); return 1; }
     UINT hz = argc > 2 ? (UINT)atoi(argv[2]) : 60;
@@ -819,6 +831,7 @@ int main(int argc, char **argv)
         return fails;
     }
     if (argc > 1 && !strcmp(argv[1], "measure")) { test_measure(hz); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "protoerr")) { test_protocol_error(); return fails ? 3 : 0; }
     if (argc > 1 && !strcmp(argv[1], "content")) {
         test_content_shot(argc > 2 ? atoi(argv[2]) : 3000);
         if (!fails) printf("PACE CONTENT OK\n");
