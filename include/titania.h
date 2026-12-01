@@ -863,6 +863,7 @@ static inline char *tt_w2acp(const WCHAR *w, int len) { return tt_w2a(w, len, tt
 static inline int tt_acp_to_utf16(const char *s, int slen, WCHAR *out, int outlen) { return tt_mb_to_utf16(tt_acp, s, slen, out, outlen); }
 static inline int tt_utf16_to_acp(const WCHAR *w, int wlen, char *out, int outlen) { return tt_utf16_to_mb(tt_acp, w, wlen, out, outlen); }
 char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
+extern __thread bool tt_wow64_fsredir_off;      /* this thread turned WOW64 file-system redirection off (32-bit processes; tt_win_to_unix) */
 char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 extern char *tt_prefix;                           /* unix path of prefix root */
 /* shortcuts.cpp: a file was written, deleted or renamed; a .lnk among them (or NULL: maybe) makes

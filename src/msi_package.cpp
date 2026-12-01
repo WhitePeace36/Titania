@@ -1655,11 +1655,22 @@ static ustr binary_to_temp(Package *p, const ustr &key, const char *ext)
 }
 
 static UINT custom_action(Package *p, const ustr &action, bool &handled);
+/* Windows Installer's own work happens in the (64-bit) service: the paths it computes (SystemFolder is
+ * SysWOW64, System64Folder system32) are the real ones, also when msi.dll runs in a 32-bit process here
+ * (WiX Burn installs its packages in process). So the standard actions run with WOW64 file-system
+ * redirection off; custom actions, which run in msiexec processes of their package's architecture on
+ * Windows, see the process's normal redirection. */
+struct Wow64Redir {
+    bool saved;
+    explicit Wow64Redir(bool off) : saved(tt_wow64_fsredir_off) { tt_wow64_fsredir_off = off; }
+    ~Wow64Redir() { tt_wow64_fsredir_off = saved; }
+};
 
 /* resolved: Target is formatted and a property/directory Source is resolved already (deferred
  * actions get both when they are scheduled, as on Windows) */
 static UINT run_custom(Package *p, const ustr &action, int type, const ustr &source, const ustr &target, bool resolved = false)
 {
+    Wow64Redir redir(false);
     int base = type & 0x3F;
     auto F = [&](const ustr &t) { return resolved ? t : p->format(t); };
     bool ignore = type & 0x40, async = type & 0x80;
@@ -1809,6 +1820,7 @@ static UINT act_register_product(Package *p)
 
 UINT Package::do_action(const ustr &a)
 {
+    Wow64Redir redir(true);
     static const char *const nothing[] = {
         "CostInitialize", "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
         "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",

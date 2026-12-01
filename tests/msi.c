@@ -1112,6 +1112,23 @@ static void test_assemblies(void)
 
 /* ------------------------------------------------------------------ main */
 
+/* Bug: msi.dll in a 32-bit process (WiX Burn installs its packages in process) had its file operations redirected
+ * by WOW64, so the x64 VC++ 2012/2013 runtimes' system32 files landed in SysWOW64. Windows Installer works in its
+ * 64-bit service: a path under system32 is the real system32. */
+static void test_wow64_install(const char *pkg)
+{
+    BOOL wow = FALSE;
+    IsWow64Process(GetCurrentProcess(), &wow);
+    if (!wow) return;
+    cleanup_product(PRODUCT);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECKR(MsiInstallProductA(pkg, "INSTALLDIR=C:\\windows\\system32\\TitaniaMsiWow\\"), 0);
+    CHECK(exists("C:\\windows\\Sysnative\\TitaniaMsiWow\\readme.txt") && !exists("C:\\windows\\SysWOW64\\TitaniaMsiWow\\readme.txt"));
+    /* removal with the same directory (Titania does not yet take directories from the registered key paths) */
+    CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL INSTALLDIR=C:\\windows\\system32\\TitaniaMsiWow\\"), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN && !exists("C:\\windows\\Sysnative\\TitaniaMsiWow\\readme.txt"));
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -1164,6 +1181,7 @@ int main(int argc, char **argv)
     write_package(pkg2, 1);
     test_package(pkg);
     test_install(pkg, pkg2);
+    test_wow64_install(pkg);
     test_files();
     test_fdi();
     test_assemblies();

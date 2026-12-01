@@ -344,6 +344,27 @@ static void normalize_win_path(char *p, bool rooted)
     if (trailing_sep && !out.empty()) r += '/';
     memcpy(p, r.c_str(), r.size() + 1);   /* never longer than the input */
 }
+/* WOW64 file-system redirection: in a 32-bit process, C:\windows\system32 is SysWOW64 (except the
+ * directories Windows exempts: catroot, catroot2, drivers\etc, logfiles, spool) and
+ * C:\windows\Sysnative is the real system32; Wow64DisableWow64FsRedirection turns it off per thread.
+ * rest: the path after "C:\", normalised, '/'-separated; true when it was rewritten into out. */
+__thread bool tt_wow64_fsredir_off;
+static bool wow64_redirect(const char *rest, char *out, size_t n)
+{
+    if (TT_64 || tt_wow64_fsredir_off || strncasecmp(rest, "windows/", 8)) return false;
+    const char *r = rest + 8;
+    if (!strncasecmp(r, "sysnative", 9) && (!r[9] || r[9] == '/')) { snprintf(out, n, "windows/system32%s", r + 9); return true; }
+    if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return false;
+    const char *sub = r[8] ? r + 9 : "";
+    static const char *const exempt[] = { "catroot", "catroot2", "drivers/etc", "logfiles", "spool" };
+    for (const char *e : exempt) {
+        size_t l = strlen(e);
+        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return false;
+    }
+    snprintf(out, n, "windows/SysWOW64%s", r + 8);
+    return true;
+}
+
 char *tt_win_to_unix(const char *win)
 {
     if (!win) return NULL;
@@ -358,6 +379,8 @@ char *tt_win_to_unix(const char *win)
         char *rest = s + 2;
         while (*rest == '/') rest++;
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
+        char redir[4096];
+        if (drive == 'c' && wow64_redirect(rest, redir, sizeof redir)) rest = redir;
         if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
         else {
             char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);

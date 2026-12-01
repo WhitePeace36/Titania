@@ -1707,9 +1707,28 @@ static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
     memcpy(b, dir, sizeof dir);
     return len;
 }
-static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old) { if (old) *old = NULL; return TRUE; }
-static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old) { (void)old; return TRUE; }
-static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on) { (void)on; return TRUE; }
+/* WOW64 file-system redirection (tt_win_to_unix): a 32-bit process sees SysWOW64 as system32 unless
+ * the thread turned that off. 64-bit processes have nothing to redirect: the calls succeed and change
+ * nothing. The "old value" is the previous state (1 = redirection was off). */
+static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
+{
+    if (TT_64) { if (old) *old = NULL; return TRUE; }
+    if (!old) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    *old = (void *)(uintptr_t)tt_wow64_fsredir_off;
+    tt_wow64_fsredir_off = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old)
+{
+    if (TT_64) return TRUE;
+    tt_wow64_fsredir_off = old != NULL;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
+{
+    if (!TT_64) tt_wow64_fsredir_off = !on;
+    return TRUE;
+}
 
 static void full_path(const char *in, char *out, size_t n)
 {
