@@ -1894,18 +1894,24 @@ void tt_crt_flush_all(void) { if (__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) 
  * thread that was suspended or terminated inside printf, fputs, fclose or _write keeps the stream's or the
  * descriptor's lock, and TerminateProcess(GetCurrentProcess()), _exit, abort and the end of ExitProcess hung
  * in flush_all (Windows flushes nothing in TerminateProcess and ends a process that meets an orphaned lock
- * while it shuts down). Every lock is tried: held by a stopped thread, the stream is left out at once; held by
- * a running thread (a printf in progress), it is waited for, 250 ms in all, so that nothing is lost in the
- * normal case. others_stopped: ExitProcess has stopped every other thread, nobody will release anything. */
+ * while it shuts down). Every lock is tried: held by a thread that has ended, the stream is left out at once;
+ * held by a running thread (a printf in progress), it is waited for, 250 ms in all, so that nothing is lost in
+ * the normal case. A holder that is suspended:
+ *   mode 0, exit(): waited for like a running one. Windows' exit waits for the stream lock, and a thread inside
+ *     printf that a garbage collector or a sampler has stopped for a moment is resumed again. (Bug: its stream
+ *     was left out at once and stdout's buffer was lost.)
+ *   mode 1, TerminateProcess on itself, _exit, abort: left out at once (Windows flushes nothing there).
+ *   mode 2: ExitProcess has stopped every other thread, nobody will release anything: no waiting at all. */
 extern "C" bool tt_crt_trylock(int n, pid_t *owner);
-extern bool tt_thread_tid_stopped(pid_t tid);
+extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 namespace {
+bool exit_suspended_gone;
 template <class Try> bool exit_lock(uint64_t deadline, Try try_lock)
 {
     for (;;) {
         pid_t owner = 0;
         if (try_lock(&owner)) return true;
-        if (tt_monotonic_100ns() >= deadline || tt_thread_tid_stopped(owner)) return false;
+        if (tt_monotonic_100ns() >= deadline || tt_thread_tid_stopped(owner, exit_suspended_gone)) return false;
         struct timespec nap = { 0, 100000 };
         nanosleep(&nap, NULL);
     }
@@ -1919,10 +1925,11 @@ bool exit_lock_cs(uint64_t deadline, cs_t *cs)
     });
 }
 }
-void tt_crt_flush_all_exit(bool others_stopped)
+void tt_crt_flush_all_exit(int mode)
 {
     if (!__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) return;
-    uint64_t deadline = tt_monotonic_100ns() + (others_stopped ? 0 : 2500000);
+    uint64_t deadline = tt_monotonic_100ns() + (mode == 2 ? 0 : 2500000);
+    exit_suspended_gone = mode != 0;
     /* the table lock is a no-suspend region: only a thread that blocks inside it can keep it */
     if (!exit_lock(deadline, [](pid_t *) { return pthread_mutex_trylock(&files_mutex) == 0; })) return;
     for (int k = 0; k < stream_idx && k < max_streams; k++) {

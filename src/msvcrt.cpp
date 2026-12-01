@@ -453,7 +453,9 @@ static CDECL void tt__lock(int n) { pthread_mutex_lock(&crt_locks[n & 63]); }
 static CDECL void tt__unlock(int n) { pthread_mutex_unlock(&crt_locks[n & 63]); }
 extern "C" void tt_crt_lock(int n) { tt__lock(n); }
 extern "C" void tt_crt_unlock(int n) { tt__unlock(n); }
-/* for the flush at process exit: no waiting; *owner: the Linux thread that holds it (0: none seen) */
+/* for the flush at process exit: no waiting; *owner: the Linux thread that holds it (0: none seen). The owner is
+ * read from glibc's mutex layout (__data.__owner, the holder's tid for every mutex kind since NPTL), like the
+ * mutex kinds process.cpp's region filter reads: fine on glibc, the only libc Titania builds against. */
 extern "C" bool tt_crt_trylock(int n, pid_t *owner)
 {
     pthread_mutex_t *m = &crt_locks[n & 63];
@@ -608,7 +610,7 @@ static CDECL void tt__cexit(void) { run_exit_fns(); fflush(NULL); }
 static CDECL void tt__c_exit(void) { fflush(NULL); }
 /* exit flushes the streams and waits for a slow reader as long as it takes, as on Windows; everything after
  * that is under the exit watchdog */
-static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); { extern void tt_crt_flush_all_exit(bool); tt_crt_flush_all_exit(false); } tt_exit_process(c); }
+static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit(0); } tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt__exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_abort(void) { tt_log("abort() called by application\n"); tt_exit_process(3); }

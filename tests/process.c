@@ -33,15 +33,17 @@ static DWORD WINAPI rg_holder(void *p)
 static volatile LONG nt_counted;
 static DWORD WINAPI nt_counting(void *p) { (void)p; for (;;) { InterlockedIncrement(&nt_counted); Sleep(1); } }
 /* exitlock: a thread that holds a stream's lock when the process ends */
-static HANDLE xl_ready; static FILE *xl_stream; static int xl_hold_ms;
+static HANDLE xl_ready, xl_go; static FILE *xl_stream; static int xl_hold_ms;
 static DWORD WINAPI xl_holder(void *p)
 {
     (void)p;
     _lock_file(xl_stream);
     SetEvent(xl_ready);
+    if (xl_go) { WaitForSingleObject(xl_go, INFINITE); _unlock_file(xl_stream); return 0; }
     if (xl_hold_ms) { Sleep(xl_hold_ms); _unlock_file(xl_stream); }
     for (;;) Sleep(1000);
 }
+static DWORD WINAPI xl_resumer(void *p) { Sleep(20); ResumeThread((HANDLE)p); return 0; }
 
 static volatile LONG ut_count;
 static DWORD WINAPI ut_lookups(void *p)
@@ -116,6 +118,11 @@ static int child(int argc, wchar_t **argv)
         xl_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
         xl_stream = holder == 1 ? h : stdout;
         xl_hold_ms = holder == 2 ? 100 : 0;
+        if (holder == 5) {   /* nobody holds a lock; the steps after the stream flush never finish (test hook) */
+            LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+            if (!region || region(16, 0) != 0) return 91;
+            ExitProcess(21);
+        }
         HANDLE t = CreateThread(NULL, 0, xl_holder, NULL, 0, NULL);
         if (WaitForSingleObject(xl_ready, 5000) != WAIT_OBJECT_0) return 95;
         if (holder == 0 && SuspendThread(t) != 0) return 94;       /* stdout's lock, the holder suspended */
@@ -1362,15 +1369,22 @@ static void test_exit_locks(void)
         { 0, 1, 21 }, { 3, 1, 21 },                                            /* an fopen stream's lock, its holder terminated */
         { 0, 2, 21 }, { 4, 2, 21 },                                            /* a running holder that lets go after 100 ms */
         { 0, 3, 21 },                                                          /* a running holder that never lets go */
+        /* ExitProcess, nobody holds anything, but the registry save never finishes (hook) and the watchdog ends the
+         * process after 5 s. Bug: the CRT streams were flushed after the save, so they were lost. */
+        { 3, 5, 21 },
     };
+    LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    BOOL hooks = region && region(0, 0) == 0;
     for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
         WCHAR args[128], name[64]; char o[256], data[16] = ""; DWORD code = 0, took = 0, n = 0;
         swprintf(name, 64, L"exitlock_%lu_%u.tmp", GetCurrentProcessId(), k);
         swprintf(args, 128, L"exitlock %d %d %ls", cases[k].how, cases[k].holder, name);
-        BOOL ok = run_child_wait(args, o, sizeof o, &code, 8000, &took);
+        if (cases[k].holder == 5 && !hooks) { printf("skip: exit stall case (TITANIA_TEST_HOOKS=1)\n"); continue; }
+        BOOL ok = run_child_wait(args, o, sizeof o, &code, cases[k].holder == 5 ? 20000 : 8000, &took);
         CHECK(ok && code == cases[k].code);
         /* at once when the holder is stopped; a running holder is waited for, 250 ms at most */
-        CHECK(took < 2500);
+        if (cases[k].holder == 5) CHECK(took >= 4000);   /* (the watchdog's 5 s) */
+        else CHECK(took < 2500);
         if (cases[k].holder == 3) CHECK(took >= 200);
         /* The other streams are still written. (exit and ExitProcess flush on Windows too; for TerminateProcess,
          * _exit and abort Windows writes nothing, Titania what it can reach.) */
@@ -1380,11 +1394,60 @@ static void test_exit_locks(void)
         data[n] = 0;
         CHECK(!strcmp(data, "kept"));
         /* nothing is lost when the holder is merely busy: its stream is flushed once it lets go */
-        if (cases[k].holder == 2) CHECK(strstr(o, "[buffered]") != NULL);
-        if (!ok || code != cases[k].code || took >= 2500 || strcmp(data, "kept"))
+        if (cases[k].holder == 2 || cases[k].holder == 5) CHECK(strstr(o, "[buffered]") != NULL);
+        if (!ok || code != cases[k].code || (took >= 2500 && cases[k].holder != 5) || strcmp(data, "kept") || (cases[k].holder == 5 && !strstr(o, "[buffered]")))
             printf("exitlock how %d holder %d: ok %d code %lu after %lu ms, file \"%s\", output \"%s\"\n", cases[k].how, cases[k].holder, ok, code, took, data, o);
         DeleteFileW(name);
     }
+}
+/* The flush of exit() while the holder of a stream's lock is suspended for a moment by another thread (a garbage
+ * collector, a sampler): Windows' exit waits for the lock. Bug: a suspended holder counted as gone for good, the
+ * stream was left out at once and its buffer was lost. (Through the hook: in a mingw program exit() first runs
+ * the startup code's atexit fflush, which waits for the lock itself and hid this.) TerminateProcess, _exit and
+ * abort do not wait for a suspended holder. */
+static DWORD file_size_now(const char *name)
+{
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    return GetFileAttributesExA(name, GetFileExInfoStandard, &d) ? d.nFileSizeLow : (DWORD)-1;
+}
+static void test_exit_flush_suspended_holder(void)
+{
+    LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    if (!region || region(0, 0) != 0) { printf("skip: exit flush with a suspended holder (TITANIA_TEST_HOOKS=1)\n"); return; }
+    for (int mode = 1; mode >= 0; mode--) {
+        char name[64]; sprintf(name, "exitflush_%lu_%d.tmp", GetCurrentProcessId(), mode);
+        FILE *g = fopen(name, "w");
+        CHECK(g != NULL);
+        if (!g) continue;
+        setvbuf(g, NULL, _IOFBF, 4096);
+        fputs("kept", g);
+        xl_ready = CreateEventA(NULL, TRUE, FALSE, NULL); xl_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+        xl_stream = g; xl_hold_ms = 0;
+        HANDLE t = CreateThread(NULL, 0, xl_holder, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(xl_ready, 5000) == WAIT_OBJECT_0);
+        CHECK(SuspendThread(t) == 0);
+        SetEvent(xl_go);   /* it lets go as soon as it runs again */
+        CHECK(file_size_now(name) == 0);
+        DWORD t0 = GetTickCount();
+        if (mode == 1) {   /* TerminateProcess & co.: the stream is left out at once */
+            CHECK(region(17, 1) == 0);
+            CHECK(GetTickCount() - t0 < 200);
+            CHECK(file_size_now(name) == 0);
+            CHECK(ResumeThread(t) == 1);
+        } else {           /* exit(): the holder, resumed 20 ms later, is waited for and the stream is written */
+            HANDLE r = CreateThread(NULL, 0, xl_resumer, t, 0, NULL);
+            CHECK(region(17, 0) == 0);
+            CHECK(file_size_now(name) == 4);
+            WaitForSingleObject(r, 5000); CloseHandle(r);
+        }
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);   /* the holder has let go */
+        CloseHandle(t);
+        CloseHandle(xl_ready); CloseHandle(xl_go); xl_go = NULL;
+        fclose(g);
+        DeleteFileA(name);
+    }
+    /* wrong use: a mode the hook does not know */
+    CHECK(region(17, 7) == -1);
 }
 static void test_suspend_in_locks(void)
 {
@@ -1718,6 +1781,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc > 1 && !wcscmp(argv[1], L"exitlock")) {   /* this test alone */
         GetModuleFileNameW(NULL, self, MAX_PATH);
         test_exit_locks();
+        test_exit_flush_suspended_holder();
         printf(fails ? "PROCESS EXITLOCK FAIL\n" : "PROCESS EXITLOCK OK\n");
         return fails;
     }
@@ -2129,6 +2193,7 @@ int wmain(int argc, wchar_t **argv)
     test_suspend_in_dlopen();
     test_open_ended_thread();
     test_exit_locks();
+    test_exit_flush_suspended_holder();
     test_robust_shared();
     test_jobs();
 

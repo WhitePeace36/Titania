@@ -1844,7 +1844,10 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
  *       behind in memory that is gone; 0. 13 in memset on the signal stack, with a trampoline in place on the thread's
  *       stack; 1 when that one's state was lost, else 0. 14 in a memset that was entered by a jump, its return
  *       address pushed by hand (no call instruction in front of it); 0.
- * op 15: the size of that table. */
+ * op 15: the size of that table.
+ * op 16: from now on the end of the process stalls after the CRT streams were flushed (a registry save that never
+ *       finishes): the watchdog ends it.
+ * op 17: the flush of the CRT streams as exit() does it (arg 0) or as TerminateProcess, _exit and abort do (arg 1); 0. */
 extern "C" unsigned tt_susp_ret_probe(void);
 extern "C" void tt_susp_ret_plant(uintptr_t ra) { susp_ret_addr = ra; susp_ret_probing = true; }
 extern "C" void tt_susp_ret_planted(void) { susp_ret_probing = false; }
@@ -1977,6 +1980,8 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 10) return tt_current()->susp_ctx ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
     if (op >= 11 && op <= 14) return susp_test_spin(op, arg);
     if (op == 15) return nret_adm;
+    if (op == 16) { extern void tt_exit_stall_for_test(void); tt_exit_stall_for_test(); return 0; }
+    if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
@@ -2411,16 +2416,19 @@ static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) 
 }
 static void shutdown_watchdog_arm(UINT code, bool detach);
 static pid_t shutdown_tid;
-/* The owner of a lock that will not let go of it: a thread that is suspended, terminated or gone (tid: the
- * Linux thread id; 0: no owner known). */
-bool tt_thread_tid_stopped(pid_t tid)
+static bool exit_stall_test;   /* the test hook: the step after the streams never finishes */
+void tt_exit_stall_for_test(void) { exit_stall_test = true; }
+/* The owner of a lock that will not let go of it: a thread that is terminated or gone, or (suspended_too)
+ * suspended (tid: the Linux thread id; 0: no owner known). A thread that is not in the list counts as gone:
+ * that is also a native thread of a host library that holds the lock, which is not waited for. */
+bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
 {
     if (tid <= 0) return false;
     bool stopped = true;   /* no such thread any more: it ended holding the lock */
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid) {
-            stopped = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0;
+            stopped = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || (suspended_too && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0);
             break;
         }
     pthread_mutex_unlock(&tt_threads_lock);
@@ -2432,19 +2440,23 @@ bool tt_thread_tid_stopped(pid_t tid)
  * terminated inside printf, fputs or fclose, TerminateProcess(GetCurrentProcess()), _exit and abort never
  * returned and the process stayed for good.) The streams are flushed with try-locks (a stream whose lock a
  * stopped thread holds is left out, a running holder is waited for), and the watchdog ends the process if any
- * step blocks. */
+ * step blocks. The streams come first: what the program wrote must not depend on the steps after it. (Bug:
+ * they came last, behind the registry save, which waits for the hive's file lock and compacts with fsync:
+ * with a slow disk or several processes ending together the watchdog's 5 s ran out there and ExitProcess lost
+ * the CRT buffers.) */
 void tt_exit_process(int code)
 {
     shutdown_watchdog_arm((UINT)code, false);
+    for (FILE *f : { stdout, stderr })   /* the runtime's own streams: not while a stopped thread is inside one */
+        if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
+    extern void tt_crt_flush_all_exit(int mode);
+    tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid) ? 2 : 1);   /* 2: ExitProcess stopped the others */
+    if (exit_stall_test) for (;;) pause();
     { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
-    for (FILE *f : { stdout, stderr })   /* the runtime's own streams: not while a stopped thread is inside one */
-        if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
-    extern void tt_crt_flush_all_exit(bool others_stopped);
-    tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid));   /* ExitProcess stopped the others */
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
     exit_by_signal();
     _exit(code);
