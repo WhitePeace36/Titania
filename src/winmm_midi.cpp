@@ -196,8 +196,7 @@ struct Clock {
         last = now;
         if (ema > snap || ema < -snap) {   /* moved for good: jump by the quick average, steer the rest */
             t0 += fast * 1e7 / rate;
-            ema -= fast;
-            fast = 0;
+            ema = fast = 0;   /* both averages restart from the new clock (review 89 F1: a stale ema made 79 small jumps in ~1 s) */
         } else if (ema > band || ema < -band) {
             double step = ema * 1e7 / rate;   /* 100 ns */
             if (step > max_step) step = max_step;
