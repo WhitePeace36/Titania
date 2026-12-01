@@ -828,7 +828,7 @@ static NTSTATUS_ export_ecc_full(cng_akey *k, bool priv, std::vector<unsigned ch
     EC_GROUP *g = EC_GROUP_new_from_params(prm, NULL, NULL);
     OSSL_PARAM_free(prm);
     if (!g) { ERR_clear_error(); return ST_INTERNAL_ERROR; }
-    bn_guard p, a, b, x, y;
+    bn_guard p, a, b;
     p.b = BN_new(); a.b = BN_new(); b.b = BN_new();
     const BIGNUM *n = EC_GROUP_get0_order(g), *h = EC_GROUP_get0_cofactor(g);
     NTSTATUS_ st = ST_OK;
