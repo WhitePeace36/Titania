@@ -52,6 +52,24 @@ int main(void) {
     UINT_PTR tid = SetTimer(NULL, 0, 600000, NULL);   /* a timer that is not due: no lock per call */
     t = now_ns(); for (int i = 0; i < N / 10; i++) PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE); printf("PeekMessage (timer not due)   %7.1f ns\n", (now_ns() - t) / (N / 10));
     KillTimer(NULL, tid);
+    /* user32 calls with windows around (a game's window and a launcher's worth of children): the
+     * handle lookup and the window walks must not cost per slot of the session's handle table */
+    {
+        HWND top = CreateWindowExA(0, "STATIC", "bench", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 640, 480, NULL, NULL, NULL, NULL), kid = NULL;
+        for (int i = 0; i < 32; i++) kid = CreateWindowExA(0, "STATIC", "", WS_CHILD | WS_VISIBLE, i * 4, i * 4, 16, 16, top, NULL, NULL, NULL);
+        HWND stale = CreateWindowExA(0, "STATIC", "", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL); DestroyWindow(stale);
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        volatile LONG_PTR sink = 0;
+        t = now_ns(); for (int i = 0; i < N; i++) sink += IsWindow(kid); printf("IsWindow (valid)              %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N; i++) sink += IsWindow(stale); printf("IsWindow (stale)              %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N; i++) sink += GetWindowLongPtrA(kid, GWL_STYLE); printf("GetWindowLongPtr              %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N / 100; i++) sink += (LONG_PTR)GetWindow(kid, GW_HWNDPREV); printf("GetWindow(GW_HWNDPREV)        %7.1f ns\n", (now_ns() - t) / (N / 100));
+        t = now_ns(); for (int i = 0; i < N / 100; i++) { SetCursorPos(100 + (i & 63), 100); } printf("SetCursorPos                  %7.1f ns\n", (now_ns() - t) / (N / 100));
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE); printf("PeekMessage (empty, windows)  %7.1f ns\n", (now_ns() - t) / (N / 10));
+        DestroyWindow(top);
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    }
     t = now_ns(); for (int i = 0; i < N / 10; i++) { SetEvent(e); ResetEvent(e); } printf("SetEvent+ResetEvent           %7.1f ns\n", (now_ns() - t) / (N / 10));
     HANDLE mtx = CreateMutexA(NULL, FALSE, NULL); t = now_ns(); for (int i = 0; i < N / 10; i++) { WaitForSingleObject(mtx, INFINITE); ReleaseMutex(mtx); } printf("Mutex wait+release            %7.1f ns\n", (now_ns() - t) / (N / 10));
 

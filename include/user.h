@@ -69,6 +69,7 @@ typedef struct tt_window {
      * API's: builtin controls read text parameters by it, as SendMessageA does not convert */
     bool proc_unicode;
     uint8_t ansi_lead;         /* CallWindowProcA to a builtin procedure: a DBCS lead byte waiting for its trail byte */
+    struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */

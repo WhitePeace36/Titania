@@ -219,6 +219,71 @@ static void test_capture_destroyed(void)
     DestroyWindow(w);
 }
 
+/* The window table: handles found through their index and generation, walks over this process's live
+ * windows only. Bugs: a creation refused by WM_NCCREATE or WM_CREATE kept its handle slot, so after
+ * 16384 refusals CreateWindow failed for good; and GetWindow / WindowFromPoint / SetCursorPos walked
+ * every slot of the session's 16384-entry table (GetWindow ~8 us, SetCursorPos ~24 us per call). */
+static HWND refused_hwnd; static int refuse_how;
+static LRESULT CALLBACK refuse_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NCCREATE) { refused_hwnd = h; if (refuse_how == 0) return FALSE; }
+    if (m == WM_CREATE && refuse_how == 1) return -1;
+    return DefWindowProcA(h, m, w, l);
+}
+static double now_us(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e6 / f.QuadPart; }
+static void test_window_table(void)
+{
+    WNDCLASSA wc = { 0, refuse_proc, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierRefuse" };
+    RegisterClassA(&wc);
+    int created = 0, valid = 0;
+    for (int i = 0; i < 17000; i++) {
+        refuse_how = i & 1; refused_hwnd = NULL;
+        if (CreateWindowExA(0, "WinHierRefuse", "r", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL)) created++;
+        if (refused_hwnd && IsWindow(refused_hwnd)) valid++;
+    }
+    CHECK(created == 0 && valid == 0);
+    refuse_how = 2;
+    HWND ok = CreateWindowExA(0, "WinHierRefuse", "ok", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(ok != NULL);   /* the refused ones gave their handles back */
+    DestroyWindow(ok);
+
+    /* a stale handle never reaches the window that reuses its slot */
+    HWND old = CreateWindowExA(0, "static", "old", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(DestroyWindow(old));
+    HWND neu = CreateWindowExA(0, "static", "new", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(neu && neu != old && IsWindow(neu) && !IsWindow(old));
+    SetLastError(0xdead);
+    CHECK(GetWindowLongPtrA(old, GWL_STYLE) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdead);
+    CHECK(DestroyWindow(old) == FALSE && GetLastError() == ERROR_INVALID_WINDOW_HANDLE && IsWindow(neu));
+    DestroyWindow(neu);
+
+    /* 64 children: GW_HWNDNEXT visits them all in z-order (new children go to the bottom), and the walks
+     * cost per window of the process, not per slot of the table */
+    HWND top = CreateWindowExA(0, "static", "top", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, NULL, NULL, NULL, NULL), kids[64];
+    for (int i = 0; i < 64; i++) kids[i] = CreateWindowExA(0, "static", "", WS_CHILD | WS_VISIBLE, i * 8, 0, 8, 8, top, NULL, NULL, NULL);
+    int n = 0, inorder = 1;
+    for (HWND c = GetWindow(top, GW_CHILD); c && n < 70; c = GetWindow(c, GW_HWNDNEXT), n++) if (n < 64 && c != kids[n]) inorder = 0;
+    CHECK(n == 64 && inorder);
+    POINT p0 = { 0 }; GetCursorPos(&p0);
+    double t = now_us();
+    for (int i = 0; i < 2000; i++) GetWindow(kids[i & 63], (i & 1) ? GW_HWNDNEXT : GW_HWNDPREV);
+    double gw = (now_us() - t) / 2000;
+    t = now_us();
+    for (int i = 0; i < 2000; i++) SetCursorPos(4 + (i & 255), 4);
+    double sc = (now_us() - t) / 2000;
+    POINT pt = { 4 + 8 * 10, 4 };
+    CHECK(WindowFromPoint(pt) == kids[10]);
+    printf("GetWindow %.2f us, SetCursorPos %.2f us\n", gw, sc);
+    CHECK(gw < 3.0 && sc < 6.0);
+    SetCursorPos(p0.x, p0.y);
+    flush();
+    CHECK(DestroyWindow(top));
+    int alive = 0; for (int i = 0; i < 64; i++) alive += IsWindow(kids[i]) != 0;
+    CHECK(alive == 0);   /* the children went with it, while the walk removed them from the list */
+    flush();
+}
+
 int main(void)
 {
     create();
@@ -227,6 +292,7 @@ int main(void)
     test_track();
     test_enable();
     test_capture_destroyed();
+    test_window_table();
     DestroyWindow(A); DestroyWindow(B); DestroyWindow(M);
     if (!fails) printf("WINHIER OK\n");
     return fails;

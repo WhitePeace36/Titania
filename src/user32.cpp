@@ -283,6 +283,27 @@ static uint32_t current_dpi_ctx(void);
 static __thread int thread_dpi_hosting;
 static int proc_dpi_aware(void);   /* the process DPI awareness (0 unaware, 1 system, 2 per monitor): the coordinate space */
 
+/* This process's live windows, in creation order: every walk over "all windows" (children, siblings,
+ * paint, hit-testing) visits these, never each slot of the session's handle table (it walked all
+ * 16384 slots: SetCursorPos and pointer motion spent ~20 us in window_from_point, GetWindow and every
+ * WM_PAINT scan as much). The handle itself is found through its index (tt_window_get, O(1)). Links
+ * change under win_lock; windows are never freed, so a walk without the lock (the paint scan) stays
+ * safe: a removed window keeps its next link and is marked destroyed. */
+static tt_window *win_first, *win_last;
+static void win_link(tt_window *w)   /* win_lock held */
+{
+    w->lprev = win_last; w->lnext = NULL;
+    __atomic_store_n(win_last ? &win_last->lnext : &win_first, w, __ATOMIC_RELEASE);
+    win_last = w;
+}
+static void win_unlink(tt_window *w)   /* win_lock held; w keeps its own next link for walks standing on it */
+{
+    if (w != win_first && !w->lprev) return;   /* not linked */
+    __atomic_store_n(w->lprev ? &w->lprev->lnext : &win_first, w->lnext, __ATOMIC_RELEASE);
+    if (w->lnext) w->lnext->lprev = w->lprev; else win_last = w->lprev;
+    w->lprev = NULL;
+}
+#define FOR_WINDOWS(c) for (tt_window *c = __atomic_load_n(&win_first, __ATOMIC_ACQUIRE); c; c = __atomic_load_n(&c->lnext, __ATOMIC_ACQUIRE))
 #define HWND_FROM_INDEX(i) ((HWND)(uintptr_t)(0x10000 + (i) * 4))   /* generation 1 */
 #define DESKTOP_INDEX 4   /* GetDesktopWindow() is HWND_FROM_INDEX(4) (0x10010) everywhere: that slot never holds a window */
 static int hwnd_index(HWND h) { return tt_xwin_index(h); }
@@ -820,6 +841,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->rect = (RECT){ x, y, x + cx, y + cy };
     update_client(w);
     windows[idx] = w;
+    win_link(w);
     pthread_mutex_unlock(&win_lock);
 
     w->in_create = true;
@@ -830,19 +852,27 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (call_hooks(5 /* WH_CBT */, 3 /* HCBT_CREATEWND */, (WPARAM)w->hwnd, (LPARAM)&cbt)) {
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
             w->destroyed = true;
-            pthread_mutex_lock(&win_lock); windows[idx] = NULL; pthread_mutex_unlock(&win_lock);
+            pthread_mutex_lock(&win_lock); windows[idx] = NULL; win_unlink(w); pthread_mutex_unlock(&win_lock);
             tt_xwin_free(w->hwnd);
             return NULL;
         }
     }
     MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
     call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+    /* a refused creation gives the handle back (bug: the slot stayed taken; 16384 refused creations
+     * and CreateWindow failed for good) */
+    auto abandon = [&]() {
+        w->destroyed = true;
+        pthread_mutex_lock(&win_lock); if (windows[idx] == w) windows[idx] = NULL; win_unlink(w); pthread_mutex_unlock(&win_lock);
+        tt_xwin_free(w->hwnd);
+        return (HWND)NULL;
+    };
     if (!call_wndproc(w, WM_NCCREATE, 0, (LPARAM)&cs)) {
         TT_TRACE("WM_NCCREATE returned FALSE\n");
-        w->destroyed = true; return NULL;
+        return abandon();
     }
     update_client(w, true);
-    if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { w->destroyed = true; return NULL; }
+    if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) return abandon();
     w->in_create = false;
     if (!(style & WS_CHILD) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
         /* a menu or a tooltip: an xdg_popup of its owner's surface when that is on screen (menus grab the
@@ -928,10 +958,7 @@ static std::vector<tt_window *> visible_children(tt_window *w)
 {
     std::vector<tt_window *> kids;
     pthread_mutex_lock(&win_lock);
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *c = windows[i];
-        if (c && !c->destroyed && c->visible && (c->style & WS_CHILD) && c->parent == w->hwnd) kids.push_back(c);
-    }
+    FOR_WINDOWS(c) if (!c->destroyed && c->visible && (c->style & WS_CHILD) && c->parent == w->hwnd) kids.push_back(c);
     pthread_mutex_unlock(&win_lock);
     std::sort(kids.begin(), kids.end(), [](tt_window *a, tt_window *b) { return a->zorder < b->zorder; });
     return kids;
@@ -1087,9 +1114,8 @@ static void overlay_uncover(tt_window *ov)
     if (!o) return;
     std::vector<HWND> todo;
     pthread_mutex_lock(&win_lock);
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        tt_window *c = windows[i];
-        if (!c || c->destroyed || c == ov || !c->visible) continue;
+    FOR_WINDOWS(c) {
+        if (c->destroyed || c == ov || !c->visible) continue;
         tt_window *r = c;   /* the toplevel whose surface c draws into */
         for (int d = 0; r && d < 64; d++) {
             if (r == o) break;
@@ -1111,7 +1137,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     w->destroying = true;
     overlay_uncover(w);
     /* children first */
-    for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && (windows[i]->parent == h || windows[i]->owner == h)) tt_DestroyWindow(windows[i]->hwnd);
+    FOR_WINDOWS(c) if (!c->destroyed && (c->parent == h || c->owner == h)) tt_DestroyWindow(c->hwnd);
     if (call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
     call_wndproc(w, WM_DESTROY, 0, 0);
@@ -1137,6 +1163,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
+    win_unlink(w);
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
     return TRUE;
@@ -1229,9 +1256,8 @@ static WINAPI HWND tt_GetShellWindow(void) { return NULL; }
 static tt_window *sibling_edge(HWND parent, bool top)
 {
     tt_window *best = NULL;
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *c = windows[i];
-        if (!c || c->destroyed || c->parent != parent || (!parent && (c->style & WS_CHILD))) continue;
+    FOR_WINDOWS(c) {
+        if (c->destroyed || c->parent != parent || (!parent && (c->style & WS_CHILD))) continue;
         if (!best || (top ? c->zorder < best->zorder : c->zorder > best->zorder)) best = c;
     }
     return best;
@@ -1239,9 +1265,8 @@ static tt_window *sibling_edge(HWND parent, bool top)
 static tt_window *sibling_step(tt_window *w, bool next)
 {
     tt_window *best = NULL;
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *c = windows[i];
-        if (!c || c == w || c->destroyed || c->parent != w->parent || (!w->parent && (c->style & WS_CHILD))) continue;
+    FOR_WINDOWS(c) {
+        if (c == w || c->destroyed || c->parent != w->parent || (!w->parent && (c->style & WS_CHILD))) continue;
         if (next ? c->zorder > w->zorder && (!best || c->zorder < best->zorder) : c->zorder < w->zorder && (!best || c->zorder > best->zorder)) best = c;
     }
     return best;
@@ -1256,13 +1281,26 @@ static bool z_above(const tt_window *a, const tt_window *b)
 static void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only = false)
 {
     std::vector<tt_window *> v;
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *c = windows[i];
-        if (!c || c->destroyed || i == DESKTOP_INDEX) continue;
+    FOR_WINDOWS(c) {
+        if (c->destroyed) continue;
         if (parent ? c->parent == parent : (!c->parent && !(c->style & WS_CHILD) && c->message_only == msg_only)) v.push_back(c);
     }
     std::sort(v.begin(), v.end(), z_above);
     for (tt_window *c : v) out.push_back(c->hwnd);
+}
+/* the topmost of parent's children (NULL: the top-level windows, without message-only ones) that
+ * take() accepts: the first sorted_children would list, without building and sorting the list (hit
+ * tests run per mouse move and per SetCursorPos) */
+template <class F> static tt_window *topmost_child(HWND parent, F take)
+{
+    tt_window *best = NULL;
+    pthread_mutex_lock(&win_lock);
+    FOR_WINDOWS(c) {
+        if (c->destroyed || (parent ? c->parent != parent : (c->parent || (c->style & WS_CHILD) || c->message_only))) continue;
+        if ((!best || z_above(c, best)) && take(c)) best = c;
+    }
+    pthread_mutex_unlock(&win_lock);
+    return best;
 }
 static void descendants(HWND parent, std::vector<HWND> &out)   /* depth-first, parents before their children; win_lock held */
 {
@@ -1303,9 +1341,8 @@ static void set_zorder(tt_window *w, HWND after)
     if (after == (HWND)0 || after == (HWND)(LONG_PTR)-1 || after == (HWND)(LONG_PTR)-2) w->zorder = --zorder_top;
     else if (after == (HWND)1) w->zorder = ++zorder_bottom;
     else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent) {
-        for (int i = 1; i < MAX_WINDOWS; i++) {                    /* make room below 'after' */
-            tt_window *c = windows[i];
-            if (c && c != w && c->parent == w->parent && c->zorder > a->zorder) c->zorder++;
+        FOR_WINDOWS(c) {                                          /* make room below 'after' */
+            if (c != w && c->parent == w->parent && c->zorder > a->zorder) c->zorder++;
         }
         w->zorder = a->zorder + 1;
         if (w->zorder > zorder_bottom) zorder_bottom = w->zorder;
@@ -1818,7 +1855,7 @@ static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_w
 
 static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if (h == (HWND)(LONG_PTR)0xFFFF) { for (int i = 1; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && !(windows[i]->style & WS_CHILD)) send_message(windows[i]->hwnd, m, w, l); return 0; }
+    if (h == (HWND)(LONG_PTR)0xFFFF) { FOR_WINDOWS(c) if (!c->destroyed && !(c->style & WS_CHILD)) send_message(c->hwnd, m, w, l); return 0; }
     return send_message(h, m, w, l);
 }
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_message(h, m, w, l); if (r) *r = (DWORD_PTR)x; return 1; }
@@ -1839,9 +1876,8 @@ static bool pointer_message(UINT m)
 static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind)
 {
     if ((uintptr_t)h == 0xFFFF) {                   /* HWND_BROADCAST: every top-level window */
-        for (int i = 1; i < MAX_WINDOWS; i++) {
-            tt_window *t = windows[i];
-            if (t && !t->destroyed && !(t->style & WS_CHILD)) send_async(t->hwnd, m, w, l, cb, data, kind);
+        FOR_WINDOWS(t) {
+            if (!t->destroyed && !(t->style & WS_CHILD)) send_async(t->hwnd, m, w, l, cb, data, kind);
         }
         return TRUE;
     }
@@ -2023,9 +2059,8 @@ paint:
      * on a hit, so a window invalidated meanwhile is never missed. */
     if ((mask & QS_PAINT_) && filter != (HWND)(LONG_PTR)-1 && range_matches(fmin, fmax, WM_PAINT) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
         bool hit = false;
-        for (int i = 1; i < MAX_WINDOWS; i++) {
-            tt_window *w = windows[i];
-            if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
+        FOR_WINDOWS(w) {
+            if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
                 hit = true;   /* the hint stays set while any window still needs painting */
                 if (!hwnd_matches(filter, w->hwnd)) continue;
                 for (tt_window *p = w; (p->style & WS_CHILD) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
@@ -2060,10 +2095,7 @@ static __thread bool paint_batch;
 static bool paint_pending(struct tt_msgq *q)
 {
     if (!__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) return false;
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *w = windows[i];
-        if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
-    }
+    FOR_WINDOWS(w) if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
     return false;
 }
 static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0)
@@ -4328,8 +4360,8 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     TT_TRACE("display mode on %s: %dx%d (emulated via viewport)\n", m->name, w ? w : nw, hh ? hh : nh);
     /* notify all top-level windows */
     RECT r = monitor_rect(mon);
-    for (int i = 1; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && !(windows[i]->style & WS_CHILD))
-        tt_PostMessageW(windows[i]->hwnd, WM_DISPLAYCHANGE, 32, (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
+    FOR_WINDOWS(c) if (!c->destroyed && !(c->style & WS_CHILD))
+        tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, 32, (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
 }
 static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f) { return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL); }
@@ -5369,27 +5401,19 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
 }
 static HWND window_from_point(POINT pt)
 {
-    std::vector<HWND> tops;
-    pthread_mutex_lock(&win_lock); sorted_children(NULL, tops); pthread_mutex_unlock(&win_lock);
-    for (HWND h : tops) {
-        tt_window *w = tt_window_get(h);
-        if (!w || !w->visible || w->minimized || !pt_in(w->rect, pt)) continue;
-        if ((w->exstyle & 0x20 /* WS_EX_TRANSPARENT */) && (w->exstyle & 0x80000 /* WS_EX_LAYERED */)) continue;   /* click-through */
-        HWND cur = h;
-        for (;;) {                                         /* the deepest visible, enabled child under the point */
-            tt_window *cw = tt_window_get(cur);
-            LONG ox, oy; client_origin(cw, &ox, &oy);
-            POINT cp = { pt.x - ox, pt.y - oy };
-            HWND next = NULL;
-            std::vector<HWND> kids;
-            pthread_mutex_lock(&win_lock); sorted_children(cur, kids); pthread_mutex_unlock(&win_lock);
-            for (HWND k : kids) { tt_window *c = tt_window_get(k); if (c && c->visible && pt_in(c->rect, cp)) { next = c->enabled ? k : NULL; break; } }
-            if (!next) break;
-            cur = next;
-        }
-        return cur;
+    tt_window *w = topmost_child(NULL, [&](tt_window *c) {
+        return c->visible && !c->minimized && pt_in(c->rect, pt) &&
+               !((c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) && (c->exstyle & 0x80000 /* WS_EX_LAYERED */));   /* click-through */
+    });
+    if (!w) return NULL;
+    for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
+        LONG ox, oy; client_origin(w, &ox, &oy);
+        POINT cp = { pt.x - ox, pt.y - oy };
+        tt_window *next = topmost_child(w->hwnd, [&](tt_window *c) { return c->visible && pt_in(c->rect, cp); });
+        if (!next || !next->enabled) break;
+        w = next;
     }
-    return NULL;
+    return w->hwnd;
 }
 static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
 /* the deepest visible, enabled descendant of w (or w) whose client area holds pt (screen coordinates) */
@@ -5400,11 +5424,8 @@ static tt_window *deepest_child(tt_window *w, POINT pt)
         LONG ox, oy; client_origin(cur, &ox, &oy);
         POINT cp = { pt.x - ox, pt.y - oy };
         if (cp.x < 0 || cp.y < 0 || cp.x >= cur->client.right - cur->client.left || cp.y >= cur->client.bottom - cur->client.top) break;
-        std::vector<HWND> kids;
-        pthread_mutex_lock(&win_lock); sorted_children(cur->hwnd, kids); pthread_mutex_unlock(&win_lock);
-        tt_window *next = NULL;
-        for (HWND k : kids) { tt_window *c = tt_window_get(k); if (c && c->visible && pt_in(c->rect, cp)) { next = c->enabled ? c : NULL; break; } }
-        if (!next) break;
+        tt_window *next = topmost_child(cur->hwnd, [&](tt_window *c) { return c->visible && pt_in(c->rect, cp); });
+        if (!next || !next->enabled) break;
         cur = next;
     }
     return cur;
