@@ -387,6 +387,40 @@ static void overlapped_result(void)
     closesocket(c); closesocket(srv); closesocket(s);
 }
 
+/* ------------------------------------------------------------------ buffer arrays and source addresses */
+
+static void buffer_arrays(void)
+{
+    SOCKET srv = socket(AF_INET, SOCK_DGRAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = loopback(0); int n = sizeof sa;
+    bind(srv, (struct sockaddr *)&sa, sizeof sa); getsockname(srv, (struct sockaddr *)&sa, &n);
+    CHECK(!connect(u, (struct sockaddr *)&sa, sizeof sa));
+    DWORD sent = 0, got = 0, flags = 0; char buf[64];
+    EXPECT_ERR(WSASend(u, null_ptr, 1, &sent, 0, NULL, NULL), WSAEFAULT);
+    WSABUF one = { 4, "abcd" };
+    EXPECT_ERR(WSASend(u, &one, 0x7fffffff, &sent, 0, NULL, NULL), WSAENOBUFS);   /* bug: the vector allocation aborted */
+    /* more buffers than the small array: one datagram, in order */
+    WSABUF many[20]; char parts[20][2];
+    for (int i = 0; i < 20; i++) { parts[i][0] = (char)('a' + i); many[i].buf = parts[i]; many[i].len = 1; }
+    CHECK(!WSASend(u, many, 20, &sent, 0, NULL, NULL) && sent == 20);
+    struct sockaddr_in from; int fl = sizeof from;
+    CHECK(recvfrom(srv, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) == 20 && !memcmp(buf, "abcdefghijklmnopqrst", 20));
+    /* a source buffer smaller than an address fails before the datagram is taken (bug: negative lengths overwrote memory) */
+    CHECK(send(u, "data", 4, 0) == 4);
+    Sleep(20);
+    char tiny[32]; memset(tiny, 'A', sizeof tiny); fl = 1;
+    EXPECT_ERR(recvfrom(srv, buf, sizeof buf, 0, (struct sockaddr *)tiny, &fl), WSAEFAULT);
+    CHECK(tiny[0] == 'A' && fl == 1);
+    fl = -1;
+    EXPECT_ERR(recvfrom(srv, buf, sizeof buf, 0, (struct sockaddr *)tiny, &fl), WSAEFAULT);
+    WSABUF wb = { sizeof buf, buf }; fl = 4;
+    EXPECT_ERR(WSARecvFrom(srv, &wb, 1, &got, &flags, (struct sockaddr *)tiny, &fl, NULL, NULL), WSAEFAULT);
+    CHECK(tiny[0] == 'A');
+    fl = sizeof from; flags = 0;
+    CHECK(!WSARecvFrom(srv, &wb, 1, &got, &flags, (struct sockaddr *)&from, &fl, NULL, NULL) && got == 4 && !memcmp(buf, "data", 4) && fl == sizeof from);
+    closesocket(u); closesocket(srv);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -399,6 +433,7 @@ int main(void)
     address_text();
     socket_state();
     overlapped_result();
+    buffer_arrays();
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

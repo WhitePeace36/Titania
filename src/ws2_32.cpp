@@ -1366,9 +1366,11 @@ static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const v
     ssize_t k = do_sendmsg(r, &v, 1, n ? (sockaddr *)&ss : nullptr, n, flags);
     return k < 0 ? fail() : (int)k;
 }
+static bool from_ok(const tt_sock *s, void *from, const int *fromlen);
 static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, int *alen)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (!from_ok(r.s, a, alen)) return SOCKET_ERROR;
     sockaddr_storage ss; iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
     ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
@@ -1896,20 +1898,47 @@ static WINAPI int tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 
 /* ------------------------------------------------------------------ WSASend/WSARecv */
 
+/* a WSABUF array as host iovecs: up to 16 on the stack, so a send or receive allocates nothing
+ * (bug: every WSASend/WSARecv(From) built a std::vector; a huge count aborted the process) */
+struct iov_list {
+    iovec small[16]; std::vector<iovec> big; iovec *p = small;
+    bool set(const WSABUF *b, DWORD n)
+    {
+        if (n && !b) { set_wsa(WSAEFAULT); return false; }
+        if (n > 16) {
+            if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
+            big.resize(n); p = big.data();
+        }
+        for (DWORD i = 0; i < n; i++) p[i] = { b[i].buf, b[i].len };
+        return true;
+    }
+};
+/* a source-address buffer smaller than an address of the family fails with WSAEFAULT before anything
+ * is received (bug: a negative length copied the whole address over the caller's memory) */
+static bool from_ok(const tt_sock *s, void *from, const int *fromlen)
+{
+    if (!from) return true;
+    int need = s->family == AF_INET6 ? 28 : s->family == AF_INET ? 16 : 2;
+    if (fromlen && *fromlen >= need) return true;
+    set_wsa(WSAEFAULT);
+    return false;
+}
+
 static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     sockaddr_storage ss; socklen_t tl = to ? addr_in(to, tolen, &ss) : 0;
     if (ov) {
+        if (n && !bufs) return fault();
+        if (n > 1024) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         sock_op *op = new_op(r.o.get(), ov, cb);
         op->kind = OP_SEND; op->flags = (int)(flags & 1);
         set_bufs(op, bufs, n);
         if (tl) { op->to = ss; op->tolen = tl; }
         return submit(r.s, op, false, sent);
     }
-    std::vector<iovec> v(n);
-    for (DWORD i = 0; i < n; i++) v[i] = { bufs[i].buf, bufs[i].len };
-    ssize_t k = do_sendmsg(r, v.data(), (int)n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags);
+    iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
+    ssize_t k = do_sendmsg(r, v.p, (int)n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;
     return 0;
@@ -1920,7 +1949,10 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int hf = host_rflags(flags ? (int)*flags : 0) & ~MSG_WAITALL;
+    if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
     if (ov) {
+        if (n && !bufs) return fault();
+        if (n > 1024) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         sock_op *op = new_op(r.o.get(), ov, cb);
         op->kind = OP_RECV; op->flags = hf;
         set_bufs(op, bufs, n);
@@ -1928,10 +1960,9 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
         if (flags) *flags = 0;
         return submit(r.s, op, true, recvd);
     }
-    std::vector<iovec> v(n);
-    for (DWORD i = 0; i < n; i++) v[i] = { bufs[i].buf, bufs[i].len };
+    iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
-    msghdr m = {}; m.msg_iov = v.data(); m.msg_iovlen = n;
+    msghdr m = {}; m.msg_iov = v.p; m.msg_iovlen = n;
     if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
     ssize_t k = do_recvmsg(r, &m, hf);
     if (k < 0) return fail();
@@ -1960,10 +1991,9 @@ static WINAPI int tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, v
         op->msg = m;
         return submit(r.s, op, true, recvd);
     }
-    std::vector<iovec> v(m->dwBufferCount);
-    for (DWORD i = 0; i < m->dwBufferCount; i++) v[i] = { m->lpBuffers[i].buf, m->lpBuffers[i].len };
+    iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
-    msghdr hm = {}; hm.msg_iov = v.data(); hm.msg_iovlen = v.size();
+    msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = m->dwBufferCount;
     if (m->name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
     hm.msg_control = cbuf; hm.msg_controllen = sizeof cbuf;
     ssize_t k = do_recvmsg(r, &hm, hf);
@@ -1992,9 +2022,8 @@ static WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, 
         op->ctl = std::move(ctl);
         return submit(r.s, op, false, sent);
     }
-    std::vector<iovec> v(m->dwBufferCount);
-    for (DWORD i = 0; i < m->dwBufferCount; i++) v[i] = { m->lpBuffers[i].buf, m->lpBuffers[i].len };
-    ssize_t k = do_sendmsg(r, v.data(), (int)v.size(), tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, &ctl);
+    iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
+    ssize_t k = do_sendmsg(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, &ctl);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;
     return 0;
