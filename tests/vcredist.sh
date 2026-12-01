@@ -357,7 +357,7 @@ export XDG_CACHE_HOME=$T/dxcache; C=$XDG_CACHE_HOME/titania/redist   # a cache o
 mkdir -p "$T/nowine"; export TITANIA_WINE_DLLS=$T/nowine   # no system Wine's d3dx9 in the way
 rm -rf "$C"; P=$T/dx1; oldp "$P"
 dx "$P"; rc=$?
-ck "directx installs both architectures from one installer" '[ $rc -eq 0 ] && grep -q "DirectX End-User Runtime is installed (x64 9.29.1962, x86 9.29.1962)" "$T/out" && lstate "$P" directx installed && dxdlls "$P" || cat "$T/out"'
+ck "directx installs both architectures from one installer" '[ $rc -eq 0 ] && grep -q "DirectX End-User Runtime is installed (x64 9.29.1962, x86 9.29.1962)" "$T/out" && lstate "$P" directx installed && dxdlls "$P" || { cat "$T/out"; false; }'
 ck "directx: the archive unpacks into C:\windows\temp, DXSETUP.exe /silent runs, the unpacked files go" 'grep -q "^directx_Jun2010_redist.x86.exe: /Q /T:C:.windows.temp.redist-directx /C .$" "$P/drive_c/directxfake.txt" &&
     grep -q "^DXSETUP.exe: /silent .$" "$P/drive_c/directxfake.txt" && [ ! -e "$P/drive_c/windows/temp/redist-directx" ] && [ -f "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$C/directx_Jun2010_redist.x64.exe" ]'
 ck "directx: one download, one install (no x64 installer)" '[ "$(grep -c "downloading" "$T/out")" -eq 1 ] && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 1 ]'
@@ -366,6 +366,20 @@ ck "directx: a second run finds both architectures and installs nothing" '[ $rc 
 rm -f "$P/drive_c/windows/SysWOW64/d3dx11_43.dll"
 dx "$P"; rc=$?
 ck "directx: one DLL of one architecture missing: installed again" '[ $rc -eq 0 ] && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 2 ] && dxdlls "$P"'
+# Bug: a symbolic link (or a file) at the unpack directory survived the clean-up, and the archive unpacked through it
+# into the link's target. It is removed, never followed, and a fresh private directory takes its place.
+mkdir -p "$T/dxout" "$P/drive_c/windows/temp"; rm -f "$P/drive_c/windows/SysWOW64/d3dx11_43.dll"; ln -s "$T/dxout" "$P/drive_c/windows/temp/redist-directx"
+dx "$P"; rc=$?
+ck "directx: a link at the unpack directory is removed, not followed" '[ $rc -eq 0 ] && [ -d "$T/dxout" ] && [ -z "$(ls -A "$T/dxout")" ] &&
+    [ ! -e "$P/drive_c/windows/temp/redist-directx" ] && [ ! -L "$P/drive_c/windows/temp/redist-directx" ] && dxdlls "$P" || { cat "$T/out"; false; }'
+rm -f "$P/drive_c/windows/SysWOW64/d3dx11_43.dll"; printf x >"$P/drive_c/windows/temp/redist-directx"
+dx "$P"; rc=$?
+ck "directx: a file at the unpack directory is replaced" '[ $rc -eq 0 ] && [ ! -e "$P/drive_c/windows/temp/redist-directx" ] && dxdlls "$P" || { cat "$T/out"; false; }'
+# C:\windows\temp itself a link out of the prefix: nothing is unpacked there, the install is refused
+rm -f "$P/drive_c/windows/SysWOW64/d3dx11_43.dll"; mkdir -p "$T/dxout2"; mv "$P/drive_c/windows/temp" "$P/drive_c/windows/temp.real"; ln -s "$T/dxout2" "$P/drive_c/windows/temp"
+dx "$P"; rc=$?
+ck "directx: C:\\windows\\temp as a link out of the prefix: refused" '[ $rc -ne 0 ] && grep -q "could not be made" "$T/out" && [ ! -e "$T/dxout2/redist-directx" ] || { cat "$T/out"; false; }'
+rm "$P/drive_c/windows/temp"; mv "$P/drive_c/windows/temp.real" "$P/drive_c/windows/temp"
 P=$T/dx2; oldp "$P"
 dx "$P" DXFAKE_NOSETUP=1; rc=$?
 ck "directx: an archive without DXSETUP.exe is a failure with its reason" '[ $rc -ne 0 ] && grep -q "x86 installer did not unpack DXSETUP.exe" "$T/out" && lstate "$P" directx failed && [ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
@@ -409,8 +423,41 @@ ck "Wine's d3dx9_43.dll when the install fails" 'printf "%s" "$out" | grep -q "^
 P=$T/dxt5; oldp "$P"
 out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe d3dx9_43.dll)
 ck "Wine's d3dx9_43.dll does not stop the install: Microsoft's DLL afterwards" 'printf "%s" "$out" | grep -qi "^LOADED d3dx9_43.dll native C:.windows.$ARCHDIR" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+# Bug: a load by path read the Wine-fallback flag an earlier search on the same thread left (libvkd3d-utils-1.dll is only
+# in Wine's directory): the program's own d3dx9_43.dll started the install, and then failed to load
+P=$T/dxt6; oldp "$P"; mkdir -p "$P/drive_c/game"
+cp "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" "$P/drive_c/game/d3dx9_43.dll"
+cp "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" "$T/winedlls/libvkd3d-utils-1.dll"
+out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe 'libvkd3d-utils-1.dll|C:\game\d3dx9_43.dll')
+ck "a by-path load of a DLL that is there starts no install" 'printf "%s" "$out" | grep -q "^LOADED libvkd3d-utils-1.dll" &&
+    printf "%s" "$out" | grep -qi "^LOADED C:.game.d3dx9_43.dll native C:.game.d3dx9_43.dll" && ! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ] ||
+    { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 unset TITANIA_REDIST_URL_DIRECTX_X86 TITANIA_REDIST_SHA256_DIRECTX_X86
 export XDG_CACHE_HOME=$T/cache; C=$XDG_CACHE_HOME/titania/redist; unset TITANIA_WINE_DLLS
+
+# WOW64 migration of a prefix from before WOW64 redirection: what 32-bit programs wrote into the real system32 is
+# copied (never moved) to SysWOW64 once; 64-bit images, files SysWOW64 has, links, exempt directories stay as they are
+P=$T/wowmig; oldp "$P"; S32=$P/drive_c/windows/system32; W64=$P/drive_c/windows/SysWOW64
+mkdir -p "$S32/sub" "$S32/spool" "$W64"
+python3 -I -c "
+import sys
+def pe(m):
+    d = bytearray(512); d[0:2] = b'MZ'; d[0x3c] = 0x40; d[0x40:0x44] = b'PE\\0\\0'; d[0x44:0x46] = m.to_bytes(2, 'little'); return bytes(d)
+open(sys.argv[1] + '/old32.dll', 'wb').write(pe(0x14c)); open(sys.argv[1] + '/new64.dll', 'wb').write(pe(0x8664))" "$S32"
+printf lic >"$S32/licence.dat"; printf sub >"$S32/sub/inner.ini"; printf sp >"$S32/spool/job.txt"
+printf mine >"$S32/both.ini"; printf theirs >"$W64/BOTH.ini"; ln -s /etc/hostname "$S32/link.txt"
+out=$(runp "$P" redist_load.exe kernel32.dll)
+ck "WOW64 migration: 32-bit and non-PE files copied, the originals stay" 'cmp -s "$S32/old32.dll" "$W64/old32.dll" && [ "$(cat "$W64/licence.dat")" = lic ] &&
+    [ "$(cat "$W64/sub/inner.ini")" = sub ] && [ -f "$S32/old32.dll" ] && [ -f "$S32/licence.dat" ] && [ -f "$S32/sub/inner.ini" ]'
+ck "WOW64 migration: 64-bit images, existing files (any case), links and exempt directories are left alone" '[ ! -e "$W64/new64.dll" ] &&
+    [ "$(cat "$W64/BOTH.ini")" = theirs ] && [ ! -e "$W64/both.ini" ] && [ ! -e "$W64/link.txt" ] && [ ! -L "$W64/link.txt" ] && [ ! -e "$W64/spool" ] &&
+    grep -qx "copied=3" "$P/wow64-migrated"'
+rm "$W64/licence.dat"
+out=$(runp "$P" redist_load.exe kernel32.dll)
+ck "WOW64 migration: once per prefix" '[ ! -e "$W64/licence.dat" ]'
+P=$T/wowfresh
+out=$(TITANIA_VCREDIST=0 runp "$P" redist_load.exe kernel32.dll)
+ck "WOW64 migration: a new prefix only gets the marker" 'grep -qx "copied=0" "$P/wow64-migrated"'
 
 # a DLL no entry knows, and names that only look like a trigger: nothing starts
 P=$T/trig7; oldp "$P"

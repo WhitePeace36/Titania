@@ -24,7 +24,7 @@ rm -rf "${P:?}"
 out=$("$R" --install-redist directx "$P" 2>&1); rc=$?
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
-ck "silent install of both architectures" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "DirectX End-User Runtime is installed (x64 9.29.952, x86 9.29.952)" || printf "%s\n" "$out" | tail -5'
+ck "silent install of both architectures" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "DirectX End-User Runtime is installed (x64 9.29.952, x86 9.29.952)" || { printf "%s\n" "$out" | tail -5; false; }'
 ck "DXSETUP says so in its log" 'grep -q "Installation ended with value 0 = Installation succeeded" "$P/drive_c/windows/Logs/DirectX.log"'
 ck "the unpacked package is gone" '[ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
 ck "XAudio2 2.7 is registered (COM, by regsvr32 and the 32-bit setup)" 'grep -qi "InProcServer32.*" "$P/system.reg" && grep -qi "XAudio2_7.dll" "$P/system.reg"'
