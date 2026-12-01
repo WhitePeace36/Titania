@@ -132,6 +132,11 @@ resolves imports, applies section protections, and handles:
   or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in. 32-bit
   processes search the prefix's `SysWOW64` instead and get `SysWOW64\x.dll` for
   `C:\windows\system32\x.dll` (WOW64's redirection; Microsoft's x86 runtime lives there).
+  The file system redirects the same way (`tt_win_to_unix`): in a 32-bit process
+  `C:\windows\system32` is `SysWOW64` except `catroot`, `catroot2`, `drivers\etc`, `logfiles` and
+  `spool`, `C:\windows\Sysnative` is the real `system32`, and `Wow64DisableWow64FsRedirection`/
+  `Revert`/`Enable` switch it per thread (64-bit processes: nothing to redirect, the calls succeed).
+  Unix paths and Titania's own prefix code are not redirected.
   `TITANIA_DLLOVERRIDES` (WINEDLLOVERRIDES syntax, `msvcp140*,vcruntime140=b;d3d11=n`) forces the
   builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
 - **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
@@ -790,7 +795,9 @@ redistributable and holds everything that is specific to it.
 | `triggers` | DLL names (`msvcp100`, `mfc100*`): the loader not finding one starts the install |
 | `new_prefix` | install into every new prefix |
 | `args`, `log_opt`, `burn` | the silent command line, the option taking a log file, whether the log is Burn's (it has the 32-bit exit code; a Linux exit status keeps 8 bits) |
-| `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`) |
+| `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a file there with at least a given FileVersion (`CHK_FILEVER`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`) |
+| `all_archs` | one installer (`src[x86]`, a 32-bit program) installs both architectures: it runs once and the checks must hold for x64 and x86 |
+| `tmpdir`, `then` | an installer that only unpacks: `%TMP%` in `args` is `C:\windows\temp\<tmpdir>` (removed before and after), and `then` is the setup program in it with its arguments |
 | `cache_stem`, `state_stem` | file names in the cache and in the prefix |
 
 Adding a redistributable (DirectX, .NET, MSXML, ...) is adding a row (and a root, when its signer chains
@@ -854,6 +861,44 @@ base layer: Authenticode of `.msi` and `.cab` payloads and chains to Microsoft's
 2010 setup engine), LZX cabinets (2005, 2008, 2010), `MsiPublishAssemblies` and side-by-side binding
 (2005, 2008), an export directory in the 32-bit builtin ntdll (the 2008 x86 `install.exe`).
 
+The DirectX End-User Runtime (June 2010, the last one) is the entry `directx`:
+`download.microsoft.com/.../directx_Jun2010_redist.exe`, 96 MB, re-signed by Microsoft in 2025 (SHA-2,
+Root 2011; the pin is that file, not the 2010 one other tools know). It is a 32-bit WEXTRACT archive
+whose `RUNPROGRAM` is `<None>`: `/Q /C:"cmd"` alone opens the folder dialog, so it runs as
+`/Q /T:C:\windows\temp\redist-directx /C` and then `DXSETUP.exe /silent` from there (`tmpdir`, `then`).
+DXSETUP (dsetup32, dxupdate) runs once for both architectures (`all_archs`): it checks each component
+cabinet's Authenticode signature (wintrust), unpacks it with `SetupIterateCabinet`, installs the x86
+INFs' `x64_Install` sections (`DirectX_SysWOW64 = 10,SysWOW64`) with `SetupInstallFromInfSection`, runs
+each x64 cabinet's 64-bit `infinst.exe`, and registers XAudio2/XACT with `regsvr32.exe` (64-bit, with
+WOW64 redirection turned off) and in process (32-bit, where `%11%` is `SysWOW64`). It needed from the
+base layer: setupapi's INF engine (§10a), `SetupDiSetDeviceRegistryProperty`, advpack (`IsNTAdmin`),
+sfc, `regsvr32.exe` and WOW64 file-system redirection (§3). Checks: the June 2010 FileVersions of
+`d3dx9_43`, `d3dx10_43`, `d3dx11_43`, `d3dcompiler_43` (9.29.952.3111), `xaudio2_7` and `xactengine3_7`
+(9.29.1962.0) in `system32` and `SysWOW64`; `HKLM\SOFTWARE\Microsoft\DirectX` `Version` is
+`4.09.00.0904` afterwards, as on Windows. A full install takes about ten seconds.
+
+Its triggers are the D3DX names (`d3dx9_*`, `d3dx10*`, `d3dx11_*`, `d3dcsx_42/43`), `d3dcompiler_33`
+to `_43`, XACT (`xactengine2_*`, `xactengine3_*`), XAudio2 2.0-2.7, X3DAudio 1.0-1.7 and XAPOFX 1.0-1.5;
+not the names Windows itself has (`d3dcompiler_47`, `xaudio2_8/9`, `x3daudio1_8`, `xinput1_4`,
+`xinput9_1_0`). How the installed DLLs and Titania's builtins share the names:
+- `d3dx9/10/11_*`, `d3dcsx`, `xactengine*`: no builtin; Microsoft's DLL, or Wine's PE copy of a system
+  Wine as the last fallback. That copy no longer hides the name from the trigger: the install runs
+  first (in the foreground, as there is no builtin) and Wine's copy serves only if it fails.
+- `d3dcompiler_33..43`, `x3daudio1_*`, `xapofx1_*`: the installed DLL wins over the builtin (which
+  serves until the background install is done).
+- XAudio2 2.0-2.7 (COM, `CLSID_XAudio2`): Windows 10 has these only from the redistributable, so
+  Microsoft's DLL wins in 32-bit processes (the builtin class factory hands over to it, and
+  `CoCreateInstance` finds the `InprocServer32` the setup registered). Microsoft's 64-bit `xaudio2_7`
+  keeps heap pointers in 43 bits in its lock-free lists (Windows 7's 8 TB user space); Titania's
+  64-bit allocations lie above 8 TB and it crashes at its first voice list, so 64-bit processes get the
+  builtin for `xaudio2_0`..`xaudio2_7` (`TITANIA_DLLOVERRIDES=xaudio2_7=n` still forces the file).
+- XInput 1.1-1.3 stay builtin-only and are no trigger: Microsoft's `xinput1_3` talks to the XUSB
+  kernel driver through `DeviceIoControl` on `\\.\` device paths Titania does not emulate; the
+  builtin reads the pads through Titania's input layer (§13) for every XInput name.
+`tests/redist_dx_native.sh` installs the real package (from the cache or `TITANIA_TEST_DIRECTX_REDIST`,
+never the network) and runs `tests/redist_dx.c` on it: D3DX math and `D3DCompile` on Microsoft's
+`d3dx9_43`/`d3dcompiler_43` in both architectures, XAudio2 2.7 on Microsoft's `xaudio2_7` in 32-bit.
+
 The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
 lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name
 (`msvcr100`) the program continues on it and the install is a background job, as for new prefixes.
@@ -881,6 +926,42 @@ a throwing export is an assembly entry that raises with its caller's context; ex
 sometimes run behind generated guard stubs that raise after the call returns. Only the "C" locale
 exists. `tests/msvcp.cpp` is compiled by clang for `x86_64-pc-windows-msvc` against declarations
 modelled on Microsoft's headers, so decorated names, vtable order and layouts come from the compiler.
+
+## 10a. setupapi INF engine (`src/setupapi_inf.cpp`), advpack and sfc (`src/advpack.cpp`)
+
+- **INF files**: the parser follows Windows' grammar (sections merge by name; `key = f1, f2` or bare
+  fields, a lone field being its own key; quotes with `""`; `;` comments; `\` continues a line;
+  511-character fields; ANSI, UTF-8 with BOM and UTF-16 files) and the error codes and lines of
+  `SetupOpenInfFile` (`ERROR_EXPECTED_SECTION_NAME`, `ERROR_BAD_SECTION_NAME_LINE`,
+  `ERROR_SECTION_NAME_TOO_LONG`, `ERROR_WRONG_INF_STYLE` for a file without a Windows 4 signature).
+  Values substitute `%strkey%` from `[Strings]` of any appended file, `%%`, and directory ids (`%10%`,
+  `%11%`, `%1%` the INF's directory, CSIDL ids, user ids from `SetupSetDirectoryId`). The query API
+  (`SetupFindFirstLine`/`NextLine`/`NextMatchLine`, `SetupGetLineText`, `SetupGet{String,Int,MultiSz,
+  Binary}Field`, `SetupGetLineCount`/`ByIndex`, `SetupEnumInfSections`, `SetupOpenAppendInfFile`
+  with `LayoutFile`, `SetupGetInfInformation` and `SetupQueryInf{File,Version}Information`). Handles
+  are checked: a bad HINF or queue is `ERROR_INVALID_HANDLE` instead of a crash.
+- **File queues**: copy/delete/rename operations (by hand, from INF sections, `SetupQueueDefaultCopy`
+  via `[SourceDisksFiles]`/`[SourceDisksNames]` with `.amd64`/`.x86` decoration) committed with the
+  `SPFILENOTIFY_*` protocol (`NEEDMEDIA` once per medium, `COPYERROR`/`DELETEERROR`/`RENAMEERROR`,
+  `ENDQUEUE` always); a source file that is not on disk comes from the cabinet its medium's tag file
+  names; `SP_COPY_NOOVERWRITE`, `REPLACEONLY`, `NEWER_OR_SAME`/`NEWER_ONLY` (FileVersion),
+  `DELETESOURCE`. A/W callbacks are bridged. The default callback does everything and ends the queue
+  at an error (no dialog: installs run unattended); a file missing for `DelFiles` is skipped.
+- **`SetupInstallFromInfSection`**: `CopyFiles` (sections and `@file`), `DelFiles`, `RenFiles` into
+  `[DestinationDirs]`, `DelReg` then `AddReg` (the `FLG_ADDREG_*` types and flags, `HKR` = the
+  caller's key), `RegisterDlls`/`UnregisterDlls` (`DllRegisterServer`, `DllInstall`; reported to a
+  `SPINST_REGISTERCALLBACKAWARE` callback). `UpdateInis`, `BitReg`, `ProfileItems` and the like are
+  logged and skipped.
+- `SetupIterateCabinet` (src/cab.cpp, Windows' order of errors), `SetupCopyOEMInf` (`%windir%\inf\oem<n>
+  .inf`, an identical file reused, the catalog into `catroot`), `SetupRegisterOsComponent` and its query
+  and removal (the exception-package registry under `HKLM\SYSTEM\...\Setup\Exception Components`),
+  and `SetupDiSetDeviceRegistryProperty` (src/devenum.cpp: the writable SPDRP properties, kept per
+  device for the process; administrators only).
+- advpack: `IsNTAdmin` (membership in Administrators through `CheckTokenMembership`, so a UAC-filtered
+  token is not), `NeedRebootInit`/`NeedReboot` (never), `GetVersionFromFile(Ex)`. sfc:
+  `SfcIsFileProtected`/`SfcIsKeyProtected` say "not protected" (Titania has no Resource Protection).
+- Not yet: device installs (`SetupDiInstallDevice`, class installers), `SetupScanFileQueue`, disk-space
+  lists, `InstallHinfSection`, INF signature checks against catalogs.
 
 ## 10. Registry (`src/registry.cpp`)
 
@@ -950,10 +1031,14 @@ queue operations on a script that runs at `InstallFinalize`, interleaved with de
 actions (no rollback). Custom actions: DLL (Binary table or installed file, `msi.dll` ordinals
 resolve), EXE (four source kinds), set property/directory, error; scripts fail clearly. A package
 whose Binary-table DLL custom actions are all of the other architecture (WiX's x86 CAs under the
-64-bit msiexec) is handed to that architecture's msiexec. Products register in the Windows layout
+64-bit msiexec) is handed to that architecture's msiexec. The standard actions run with WOW64
+file-system redirection off, as Windows Installer's 64-bit service does (`SystemFolder` is already
+`SysWOW64`; WiX Burn installs x64 packages with msi.dll in its 32-bit process); custom actions see
+the process's normal redirection. Products register in the Windows layout
 (`Classes\Installer\Products`, `UserData\<SID>\Products\...\InstallProperties`, `Uninstall`,
 `UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer`.
-`msiexec.exe` is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
+`msiexec.exe` (like `netsh.exe`, `hostopen.exe` and `regsvr32.exe`, `src/regsvr32.cpp`: `/s /u /n
+/i[:cmdline]` with Windows' exit codes) is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
 in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
 CreateProcess, ShellExecute and existence checks find it; `titania foo.msi` and `--open` run it.
 `MsiPublishAssemblies`/`MsiUnpublishAssemblies` publish global Win32 side-by-side assemblies
