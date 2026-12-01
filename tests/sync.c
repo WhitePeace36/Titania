@@ -224,6 +224,14 @@ static void test_semaphores(void)
 
 /* ------------------------------------------------------------------ waits */
 
+static DWORD WINAPI delayed_set(void *p) { Sleep(150); SetEvent(p); return 0; }
+static DWORD WINAPI delay_forever(void *p)
+{
+    NTSTATUS (WINAPI *pNtDelayExecution)(BOOLEAN, const LARGE_INTEGER *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
+    LARGE_INTEGER v; v.QuadPart = -0x7FFFFFFFFFFFFFFFll;
+    (void)p;
+    return pNtDelayExecution ? (DWORD)pNtDelayExecution(FALSE, &v) : 0;
+}
 static void test_wait_single(void)
 {
     HANDLE sig = CreateEventW(NULL, TRUE, TRUE, NULL), non = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -260,6 +268,21 @@ static void test_wait_single(void)
         CHECK(pNtWaitForSingleObject(GetCurrentProcess(), FALSE, &zero) == STATUS_TIMEOUT);
         CHECK(pNtWaitForSingleObject(sig, FALSE, &zero) == STATUS_WAIT_0);
         CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)STD_OUTPUT_HANDLE, FALSE, &zero) == (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */);
+        /* bug: very long NT timeouts were cut down: the millisecond count to 32 bits (2^32 + 5 ms waited 5 ms),
+         * INT64_MIN ("forever") negated to itself. They wait until the object is signaled. */
+        static const LONGLONG longs[] = { -(LONGLONG)0x100000005ll * 10000, (LONGLONG)0x8000000000000000ull, 0x7FFFFFFFFFFFFFFFll };
+        for (unsigned k = 0; k < sizeof longs / sizeof longs[0]; k++) {
+            HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+            HANDLE t = thread(delayed_set, ev);
+            LARGE_INTEGER tmo; tmo.QuadPart = longs[k];
+            DWORD t1 = GetTickCount();
+            CHECK(pNtWaitForSingleObject(ev, FALSE, &tmo) == STATUS_WAIT_0 && GetTickCount() - t1 >= 100);
+            join(t); CloseHandle(ev);
+        }
+        /* NtDelayExecution with such an interval sleeps (i386: the seconds wrapped and it returned at once) */
+        HANDLE sl = thread(delay_forever, NULL);
+        CHECK(WaitForSingleObject(sl, 300) == WAIT_TIMEOUT);
+        TerminateThread(sl, 0); CloseHandle(sl);
     }
     /* bug: a handle value with its low two bits set was invalid. They are tag bits Windows ignores in every
      * handle call (Wine kernel32/tests/sync.c test_WaitForSingleObject) */
@@ -949,6 +972,17 @@ static void test_condvars(void)
         cmp64 = 1; CHECK(pRtlWaitOnAddress(&word64, &cmp64, 8, NULL) == STATUS_WAIT_0);
         cmp64 = 0x100; CHECK(pRtlWaitOnAddress(&word64, &cmp64, 1, &tmo) == STATUS_TIMEOUT); /* size 1 compares the low byte only */
         CHECK(GetLastError() == 0xdeadbeef);                                               /* no last error from ntdll */
+        /* bug (i386): a timeout longer than a 32-bit time_t holds ("forever": INT64_MIN and its neighbours, a
+         * far-future absolute time) wrapped and returned at once, so the caller's wait loop spun a core */
+        static const LONGLONG forever[] = { (LONGLONG)0x8000000000000000ull, -0x7FFFFFFFFFFFFFFFll, 0x7FFFFFFFFFFFFFFFll, -(LONGLONG)0x100000000ll * 10000000 };
+        for (unsigned k = 0; k < sizeof forever / sizeof forever[0]; k++) {
+            addr_word = 0; tmo.QuadPart = forever[k];
+            HANDLE t = thread(addr_setter, (void *)(ULONG_PTR)150);
+            NTSTATUS st = STATUS_WAIT_0; int calls = 0;
+            while (addr_word == 0 && st == STATUS_WAIT_0 && calls < 1000000) { st = pRtlWaitOnAddress(&addr_word, &cmp, sizeof cmp, &tmo); calls++; }
+            CHECK(st == STATUS_WAIT_0 && addr_word == 1 && calls < 100);   /* it blocked until the wake (a few spurious returns are allowed) */
+            join(t);
+        }
         for (int delay = 0; delay <= 100; delay += 100) {                                  /* a wake, without a timeout */
             addr_word = 0;
             HANDLE t = thread(addr_setter, (void *)(ULONG_PTR)delay);

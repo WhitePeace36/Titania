@@ -67,6 +67,12 @@ static void *ntfn(const char *n) { void *p = (void *)GetProcAddress(GetModuleHan
 typedef NTSTATUS (WINAPI *keyed_t)(HANDLE, void *, BOOLEAN, LARGE_INTEGER *);
 static keyed_t pWaitKeyed, pReleaseKeyed;
 static volatile LONG keyed_progress;
+static DWORD WINAPI keyed_late_release(void *arg)
+{
+    LARGE_INTEGER two_s; two_s.QuadPart = -20000000;
+    Sleep(150);
+    return (DWORD)pReleaseKeyed(arg, (void *)0x40, FALSE, &two_s);   /* 0 when it met the waiter */
+}
 static DWORD WINAPI keyed_thread(void *arg)
 {
     HANDLE h = arg;
@@ -980,6 +986,22 @@ static void test_sync_objects(void)
         CHECK(pNtWaitForMultipleObjects(65, hs, 1, FALSE, &z) == (NTSTATUS)0xC00000EF);
         CHECK(GetLastError() == 0xdeadbeef);
         CloseHandle(ev);
+    }
+    /* bug: a "forever" timeout (INT64_MIN has no positive counterpart; a far-future time overflowed the
+     * nanosecond deadline) timed out at once. It waits for its partner. */
+    {
+        static const LONGLONG forever[] = { (LONGLONG)0x8000000000000000ull, -0x7FFFFFFFFFFFFFFFll, 0x7FFFFFFFFFFFFFFFll };
+        CHECK(pNtCreateKeyedEvent(&h, 0xF0003, NULL, 0) == 0);
+        for (unsigned i = 0; i < sizeof forever / sizeof forever[0]; i++) {
+            LARGE_INTEGER f; f.QuadPart = forever[i];
+            HANDLE rt = CreateThread(NULL, 0, keyed_late_release, h, 0, NULL);
+            DWORD t0 = GetTickCount();
+            CHECK(pNtWaitForKeyedEvent(h, (void *)0x40, FALSE, &f) == 0 && GetTickCount() - t0 >= 100);
+            DWORD code = 1;
+            CHECK(WaitForSingleObject(rt, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(rt, &code) && code == 0);
+            CloseHandle(rt);
+        }
+        CloseHandle(h);
     }
     HANDLE plain = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(pNtWaitForKeyedEvent(plain, (void *)8, FALSE, &tmo) == ST_TYPE_MISMATCH);

@@ -912,10 +912,17 @@ static DWORD timeout_ms(const LONGLONG *t)
 {
     if (!t) return 0xFFFFFFFF;
     int64_t v = *t;
-    if (v < 0) return (DWORD)((-v + 9999) / 10000);
-    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-    int64_t d = v - to_ft(now);
-    return d <= 0 ? 0 : (DWORD)((d + 9999) / 10000);
+    uint64_t d;   /* 100 ns units, unsigned: INT64_MIN ("forever") has no positive counterpart */
+    if (v < 0) d = 0 - (uint64_t)v;
+    else {
+        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+        int64_t rel = v - to_ft(now);
+        if (rel <= 0) return 0;
+        d = (uint64_t)rel;
+    }
+    /* bug: the millisecond count was cut to 32 bits, so a very long timeout became some short one */
+    uint64_t ms = (d + 9999) / 10000;
+    return ms >= 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)ms;
 }
 /* a failed wait (the wait core reports Win32 codes) as the NT status; the caller's last error stays.
  * Bug: every failure was STATUS_INVALID_HANDLE and the last error was overwritten. */

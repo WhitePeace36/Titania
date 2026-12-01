@@ -147,17 +147,23 @@ int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); r
 DWORD timeout_ms(const LONGLONG *t)
 {
     if (!t) return INFINITE;
-    LONGLONG v = *t, d = v < 0 ? -v : v - (LONGLONG)realtime_100ns();
-    if (d <= 0) return 0;
-    LONGLONG ms = (d + 9999) / 10000;
-    return ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
+    LONGLONG v = *t;
+    if (v >= 0 && v <= (LONGLONG)realtime_100ns()) return 0;
+    uint64_t d = v < 0 ? 0 - (uint64_t)v : (uint64_t)v - realtime_100ns();   /* unsigned: INT64_MIN */
+    uint64_t ms = (d + 9999) / 10000;
+    return ms >= INFINITE ? INFINITE : (DWORD)ms;   /* more than 49 days: no timeout */
 }
 /* ... -> an absolute CLOCK_MONOTONIC deadline in ns (-1: none) */
 int64_t deadline_ns(const LONGLONG *t)
 {
     if (!t) return -1;
-    LONGLONG v = *t, d = v < 0 ? -v : v - (LONGLONG)realtime_100ns();
-    return mono_ns() + (d > 0 ? d * 100 : 0);
+    LONGLONG v = *t;
+    if (v >= 0 && v <= (LONGLONG)realtime_100ns()) return mono_ns();
+    uint64_t d = v < 0 ? 0 - (uint64_t)v : (uint64_t)v - realtime_100ns();   /* unsigned: INT64_MIN */
+    /* beyond what the clock holds (the deadline's seconds must fit a 32-bit time_t on i386, and d * 100
+     * overflowed before that): no deadline */
+    if (d / 10000000 >= 0x40000000) return -1;
+    return mono_ns() + (int64_t)(d * 100);
 }
 /* futex wait on *word while it equals val, up to an absolute monotonic deadline; false: timed out */
 bool futex_wait_until(uint32_t *word, uint32_t val, int64_t deadline)

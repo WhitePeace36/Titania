@@ -1246,8 +1246,8 @@ static __attribute__((noinline)) NTSTATUS delay_alertable(const LONGLONG *interv
             v -= (LONGLONG)now.tv_sec * 10000000 + now.tv_nsec / 100 + 116444736000000000LL;
             v = v > 0 ? -v : 0;
         }
-        LONGLONG r = (-v + 9999) / 10000;
-        ms = r >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)r;
+        uint64_t r = (0 - (uint64_t)v + 9999) / 10000;   /* unsigned: INT64_MIN */
+        ms = r >= INFINITE ? INFINITE : (DWORD)r;          /* more than 49 days: no timeout */
     }
     DWORD err;
     return wait_core(NULL, 0, false, ms, true, NULL, NULL, &err) == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : 0;
@@ -1259,10 +1259,18 @@ static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *in
     LONGLONG v = *interval;
     if (v == 0) { sched_yield(); return 0; }
     struct timespec ts;
-    if (v < 0) { v = -v; ts.tv_sec = v / 10000000; ts.tv_nsec = (v % 10000000) * 100; while (clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &ts) == EINTR) {} }
-    else {
+    /* an interval the clock cannot hold (INT64_MIN, a far-future time) is "forever": on i386 its seconds
+     * wrapped in the 32-bit time_t and the sleep ended at once or after some unrelated time */
+    if (v < 0) {
+        uint64_t u = 0 - (uint64_t)v;
+        if (u / 10000000 >= 0x7FFFFFFF) for (;;) pause();
+        ts.tv_sec = (time_t)(u / 10000000); ts.tv_nsec = (long)(u % 10000000) * 100;
+        while (clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &ts) == EINTR) {}
+    } else {
         LONGLONG unix100 = v - 116444736000000000LL;
-        ts.tv_sec = unix100 / 10000000; ts.tv_nsec = (unix100 % 10000000) * 100;
+        if (unix100 / 10000000 >= 0x7FFFFFFF) for (;;) pause();
+        if (unix100 < 0) return 0;
+        ts.tv_sec = (time_t)(unix100 / 10000000); ts.tv_nsec = (long)(unix100 % 10000000) * 100;
         while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
     }
     return 0;
@@ -1974,9 +1982,13 @@ static WINAPI NTSTATUS tt_RtlWaitOnAddress(volatile void *addr, void *cmp, SIZE_
     if (size != 1 && size != 2 && size != 4 && size != 8) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     struct timespec ts = { 0, 0 };
     if (timeout) {
-        int64_t rel = *timeout < 0 ? -*timeout : *timeout - (int64_t)filetime_now();   /* 100 ns units */
-        if (rel < 0) rel = 0;
-        ts.tv_sec = (time_t)(rel / 10000000); ts.tv_nsec = (long)(rel % 10000000) * 100;
+        /* 100 ns units; unsigned: INT64_MIN has no positive counterpart */
+        uint64_t rel = *timeout < 0 ? 0 - (uint64_t)*timeout : (uint64_t)*timeout > filetime_now() ? (uint64_t)*timeout - filetime_now() : 0;
+        /* "forever" (programs pass INT64_MIN or a far-future time): beyond what the clock holds there is no
+         * timeout. Bug: on i386 the seconds wrapped in the 32-bit time_t, the wait returned at once and the
+         * caller's loop spun a core. */
+        if (rel / 10000000 >= 0x7FFFFFFF) timeout = NULL;
+        else { ts.tv_sec = (time_t)(rel / 10000000); ts.tv_nsec = (long)(rel % 10000000) * 100; }
     }
     return wait_on_address(addr, cmp, size, timeout ? &ts : NULL) ? 0 : 0x102 /* STATUS_TIMEOUT */;
 }
