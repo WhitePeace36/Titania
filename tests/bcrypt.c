@@ -980,6 +980,29 @@ static void test_review_aead(void)
     BYTE junk[16]; memset(junk, 0x5a, 16); a1.pbMacContext = junk;
     CHECK(BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
     BCryptDestroyKey(dup);
+    /* at most 64 abandoned chains per key, the least recently used goes first: a long-running message
+     * that keeps being continued survives 64 abandoned ones */
+    {
+        static BYTE ctxs[65][16]; BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO ab[65]; BYTE tb[65][16], cb[16];
+        BYTE lc[32], lt[16]; BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO la;
+        BYTE lm[16] = { 0 };
+        auth_init(&la, n1, 12, NULL, 0, lt, 16); la.pbMacContext = lm; la.cbMacContext = 16; la.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+        CHECK(!BCryptEncrypt(key, pt, 8, &la, NULL, 0, lc, 8, &n, 0));
+        for (int i = 0; i < 65; i++) {
+            memset(ctxs[i], 0, 16);
+            auth_init(&ab[i], n2, 12, NULL, 0, tb[i], 16); ab[i].pbMacContext = ctxs[i]; ab[i].cbMacContext = 16; ab[i].dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+            CHECK(!BCryptEncrypt(key, pt, 16, &ab[i], NULL, 0, cb, 16, &n, 0));
+            if (i == 31) CHECK(!BCryptEncrypt(key, pt + 8, 8, &la, NULL, 0, lc + 8, 8, &n, 0));   /* the long message goes on */
+        }
+        /* 66 chains were started: the two least recently used abandoned ones (0 and 1) are gone */
+        ab[0].dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+        CHECK(BCryptEncrypt(key, pt, 16, &ab[0], NULL, 0, cb, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+        ab[2].dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+        CHECK(!BCryptEncrypt(key, pt + 16, 16, &ab[2], NULL, 0, cb, 16, &n, 0) && !memcmp(cb, ref2 + 16, 16) && !memcmp(tb[2], rt2, 16));
+        /* bug: eviction went by creation order and dropped the long-running message */
+        la.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+        CHECK(!BCryptEncrypt(key, pt + 16, 16, &la, NULL, 0, lc + 16, 16, &n, 0) && !memcmp(lc, ref1, 32) && !memcmp(lt, rt1, 16));
+    }
     /* the cached GCM context: another nonce length and a failed decryption do not leak into the next call */
     auth_init(&r, n1, 12, NULL, 0, rt1, 16); memcpy(rt1, t1, 16); rt1[0] ^= 1;
     CHECK(BCryptDecrypt(key, ref1, 32, &r, NULL, 0, xc, 32, &n, 0) == STATUS_AUTH_TAG_MISMATCH);
@@ -1082,8 +1105,13 @@ static void test_review_asym(void)
     BCryptBuffer pb[3] = { kbuf(KDF_HASH_ALGORITHM, L"SHA1XYZ", 8), kbuf(KDF_SALT, "salt", 4), kbuf(KDF_ITERATION_COUNT, &iter, 8) };
     BCryptBufferDesc pd = { BCRYPTBUFFER_VERSION, 3, pb };
     CHECK(!BCryptKeyDerivation(k, &pd, out, 20, &n, 0) && n == 20 && hexeq(out, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"));
-    pb[0] = kbuf(KDF_HASH_ALGORITHM, L"SHA1", 0);   /* an empty name (not verified on Windows) */
+    /* cbBuffer 0: the NUL-terminated name, as main and Wine took it (sloppy callers) */
+    pb[0] = kbuf(KDF_HASH_ALGORITHM, L"SHA1", 0);
+    CHECK(!BCryptKeyDerivation(k, &pd, out, 20, &n, 0) && n == 20 && hexeq(out, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"));
+    pb[0] = kbuf(KDF_HASH_ALGORITHM, L"SHA1", 1);   /* too short for one character */
     CHECK(BCryptKeyDerivation(k, &pd, out, 20, &n, 0) == STATUS_INVALID_PARAMETER);
+    pb[0] = kbuf(KDF_HASH_ALGORITHM, L"SHA1", 4);   /* "SH" */
+    CHECK(BCryptKeyDerivation(k, &pd, out, 20, &n, 0) == STATUS_NOT_SUPPORTED);
     BCryptDestroyKey(k);
 }
 

@@ -335,8 +335,10 @@ NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
         if (b.BufferType < 21) k->seen[b.BufferType] = true;
         switch (b.BufferType) {
         case KDF_HASH_ALGORITHM:
-            if (!p || b.cbBuffer < 2) return ST_INVALID_PARAMETER;
-            k->hash = hash_from_wname((const WCHAR *)p, b.cbBuffer); k->hash_set = true;   /* bug: read past cbBuffer up to a NUL */
+            /* read within cbBuffer (bug: up to a NUL past it); cbBuffer 0: a NUL-terminated name of at most
+             * 64 characters, as main and Wine took it from sloppy callers */
+            if (!p || b.cbBuffer == 1) return ST_INVALID_PARAMETER;
+            k->hash = hash_from_wname((const WCHAR *)p, b.cbBuffer ? b.cbBuffer : 128); k->hash_set = true;
             if (!k->hash) return ST_NOT_SUPPORTED;
             break;
         case KDF_SECRET_PREPEND: add(k->prepend); break;

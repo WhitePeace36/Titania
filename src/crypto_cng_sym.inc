@@ -48,7 +48,7 @@ struct auth_chain {
     std::vector<unsigned char> data, aad, nonce;  /* CCM: the payload so far (the CBC-MAC needs its length first) */
     ~auth_chain() { if (c) EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(data.data(), data.size()); OPENSSL_cleanse(ks, sizeof ks); }
 };
-constexpr size_t MAX_CHAINS = 64;              /* abandoned chains beyond this are dropped, oldest first */
+constexpr size_t MAX_CHAINS = 64;              /* abandoned chains beyond this are dropped, least recently used first */
 struct cng_key : cng_obj, pooled<cng_key> {
     cng_alg *alg = nullptr;                    /* a reference: BCRYPT_PROVIDER_HANDLE, and the provider outlives its keys */
     const alg_desc *d = nullptr;
@@ -61,7 +61,7 @@ struct cng_key : cng_obj, pooled<cng_key> {
     EVP_CIPHER_CTX *ctx[2] = {};               /* decrypt, encrypt: the key schedule for ctx_slot */
     int ctx_slot[2] = { -1, -1 };
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
-    std::vector<auth_chain *> chains;          /* chained authenticated messages in progress, oldest first */
+    std::vector<auth_chain *> chains;          /* chained authenticated messages in progress, least recently used first */
     /* KDF keys */
     int hkdf_hash = H_NONE; bool hkdf_final = false; std::vector<unsigned char> prk;
     ~cng_key()
@@ -321,7 +321,13 @@ NTSTATUS_ aead_finish(EVP_CIPHER_CTX *c, bool enc, auth_info *ai)
     if (enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, (int)ai->cbTag, ai->pbTag) <= 0) return ST_INTERNAL_ERROR;
     return ST_OK;
 }
-std::atomic<uint64_t> next_chain_id { 0 };
+/* a random, non-zero chain id: a stale or uninitialised pbMacContext practically never names a live chain */
+uint64_t new_chain_id()
+{
+    uint64_t id = 0;
+    while (!id) if (RAND_bytes((unsigned char *)&id, sizeof id) != 1) id = ((uint64_t)rand() << 32) ^ (uint64_t)rand() ^ (uint64_t)(uintptr_t)&id;
+    return id;
+}
 /* the chain id in the caller's pbMacContext (0: none) */
 uint64_t mac_id(const auth_info *ai)
 {
@@ -357,13 +363,17 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
     if (cont) {   /* the next part of the message the caller's pbMacContext names */
         ch = chain_find(k, mac_id(ai));
         if (!ch || ch->enc != enc) return ST_INVALID_PARAMETER;
+        /* most recently used last: eviction drops abandoned chains, not a long-running one */
+        auto it = std::find(k->chains.begin(), k->chains.end(), ch);
+        k->chains.erase(it); k->chains.push_back(ch);
     } else if (chained) {
         /* bug: the chain state lived in the key, so a second chained message on the same key silently
          * took over the first one's state */
         if (auth_chain *old = chain_find(k, mac_id(ai))) chain_drop(k, old);   /* the buffer starts a new message */
         if (k->chains.size() >= MAX_CHAINS) chain_drop(k, k->chains.front());
         ch = new auth_chain();
-        ch->id = ++next_chain_id; ch->enc = enc;
+        do ch->id = new_chain_id(); while (chain_find(k, ch->id));
+        ch->enc = enc;
         k->chains.push_back(ch);
     }
     NTSTATUS_ st = ST_OK;
