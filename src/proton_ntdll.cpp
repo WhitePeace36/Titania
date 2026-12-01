@@ -9,8 +9,10 @@
  * and Windows functions Proton's components import that Titania lacked:
  *   RtlUTF8ToUnicodeN / RtlUnicodeToUTF8N        with Windows' replacement and status rules
  *   NtQueryInformationToken, NtOpenProcess
- * Titania does not export wine_get_version: it is not Wine, and programs that test for Wine change
- * behaviour (or refuse to run) on it.
+ * wine_get_version is NOT a normal export: programs that test for Wine change behaviour on it. Only with the
+ * anti-cheat support enabled (TITANIA_ANTICHEAT) does ntdll resolve it (loader.cpp), because Epic's EOS Easy
+ * Anti-Cheat bootstrapper/SDK take their Linux/Proton runtime path only when it exists (maintainer decision
+ * 2026-12-01, DECISION 19). The string says what it is: "10.0 (Titania)". It is never listed in export directories.
  */
 #include "titania.h"
 #include <errno.h>
@@ -270,6 +272,8 @@ static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_
     return ST_SUCCESS;
 }
 
+static WINAPI const char *tt_wine_get_version(void) { return "10.0 (Titania)"; }
+void *tt_anticheat_wine_get_version(void) { return (void *)tt_wine_get_version; }
 TT_EXPORTS("ntdll", proton_ntdll,
     TT_X(__wine_get_unix_env), TT_X(__wine_set_unix_env), TT_X(wine_nt_to_unix_file_name), TT_X(__wine_dbg_ftrace),
     TT_X(RtlUTF8ToUnicodeN), TT_X(RtlUnicodeToUTF8N), TT_X(NtQueryInformationToken), TT_X(NtOpenProcess),

@@ -262,6 +262,12 @@ static void *shlwapi_wrap_alias(const char *func)
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
+    /* wine_get_version only with the anti-cheat support enabled (proton_ntdll.cpp, DECISION 19) */
+    if (!fn && !strcmp(lname, "ntdll") && !strcmp(func, "wine_get_version")) {
+        extern bool tt_anticheat_enabled(void);
+        extern void *tt_anticheat_wine_get_version(void);
+        if (tt_anticheat_enabled()) fn = tt_anticheat_wine_get_version();
+    }
     /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
      * which Titania keeps in the user32 group */
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#') fn = builtin_lookup_name("shlwapi", func);
