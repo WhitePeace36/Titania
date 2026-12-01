@@ -742,6 +742,17 @@ static void test_drivers(void)
     CHECK(acmDriverPriority((HACMDRIVERID)1, 0, ACM_DRIVERPRIORITYF_DISABLE) == MMSYSERR_INVALHANDLE);
     CHECK(acmDriverPriority(NULL, 0, ACM_DRIVERPRIORITYF_BEGIN) == 0 && acmDriverPriority(NULL, 0, ACM_DRIVERPRIORITYF_END) == 0);
     CHECK(acmDriverPriority(ids[1], 0, ACM_DRIVERPRIORITYF_DISABLE) == 0);
+    /* a disabled driver converts nothing, also without a driver handle (bug: still used) */
+    {
+        WAVEFORMATEX p16 = { WAVE_FORMAT_PCM, 1, 11025, 22050, 2, 16, 0 }; BYTE ima[64];
+        HACMDRIVER h2; acmDriverOpen(&h2, ids[3], 0); acmDriverClose(h2, 0);
+        memset(ima, 0, sizeof ima); ((WAVEFORMATEX *)ima)->wFormatTag = WAVE_FORMAT_IMA_ADPCM;
+        CHECK(acmFormatSuggest(NULL, &p16, (WAVEFORMATEX *)ima, sizeof ima, ACM_FORMATSUGGESTF_WFORMATTAG) == ACMERR_NOTPOSSIBLE);
+        acmDriverPriority(ids[1], 0, ACM_DRIVERPRIORITYF_ENABLE);
+        CHECK(acmFormatSuggest(NULL, &p16, (WAVEFORMATEX *)ima, sizeof ima, ACM_FORMATSUGGESTF_WFORMATTAG) == 0);
+        acmDriverPriority(ids[1], 0, ACM_DRIVERPRIORITYF_DISABLE);
+        CHECK(acmStreamOpen(NULL, NULL, &p16, (WAVEFORMATEX *)ima, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+    }
     nids = 0; acmDriverEnum(drv_cb, 0, 0); CHECK(nids == 3);
     nids = 0; acmDriverEnum(drv_cb, 0, ACM_DRIVERENUMF_DISABLED); CHECK(nids == 4 && (id_support[1] & ACMDRIVERDETAILS_SUPPORTF_DISABLED));
     CHECK(acmDriverPriority(ids[1], 0, ACM_DRIVERPRIORITYF_ENABLE) == 0);

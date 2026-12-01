@@ -556,6 +556,7 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     Kind k;
     if (!parse(wsrc, &s) || !parse(wdst, &d) || !pick(s, d, &k)) return ACMERR_NOTPOSSIBLE;
     if (drv && drv_for(k, s.tag, d.tag) != drv) return ACMERR_NOTPOSSIBLE;   /* not this driver's conversion */
+    if (Drv *by = drv_for(k, s.tag, d.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;   /* bug: disabled drivers still converted */
     if (filter || (flags & OPEN_ASYNC)) return ACMERR_NOTPOSSIBLE;   /* the built-in drivers are synchronous, without filters */
     if (flags & OPEN_QUERY) return MMSYSERR_NOERROR;
     Stream *st = new Stream;
@@ -693,6 +694,7 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
         if (drv && drv->support != SUPPORT_CONVERTER) return ACMERR_NOTPOSSIBLE;   /* codecs do not convert PCM to PCM */
     } else if (!parse(out, &fd) || !pick(fs, fd, &k)) return drv ? ACMERR_NOTPOSSIBLE : MMSYSERR_NODRIVER;
     else if (drv && drv_for(k, fs.tag, fd.tag) != drv) return ACMERR_NOTPOSSIBLE;
+    else if (Drv *by = drv_for(k, fs.tag, fd.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;
     memcpy(wdst, out, need);
     return MMSYSERR_NOERROR;
 }
