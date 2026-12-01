@@ -162,9 +162,12 @@ struct capi_key {
     capi_prov *prov = nullptr;
 };
 struct capi_hash { DWORD magic = 0x48534843; DWORD algid; capi_key *key; hasher h; bool started = false; DWORD hmac_algid = 0; capi_prov *prov = nullptr; };
-capi_prov *as_prov(ULONG_PTR h) { capi_prov *p = (capi_prov *)h; return p && p->magic == 0x50524f56 ? p : nullptr; }
-capi_hash *as_chash(ULONG_PTR h) { capi_hash *p = (capi_hash *)h; return p && p->magic == 0x48534843 ? p : nullptr; }
-capi_key *as_ckey(ULONG_PTR h) { capi_key *p = (capi_key *)h; return p && p->magic == 0x4b455943 ? p : nullptr; }
+/* handles below 64 KiB or misaligned are never objects (bug: NCryptTranslateHandle with a small bogus
+ * HCRYPTPROV read address 0x1234) */
+bool capi_bogus(ULONG_PTR h) { return h < 0x10000 || (h & 3); }
+capi_prov *as_prov(ULONG_PTR h) { capi_prov *p = (capi_prov *)h; return !capi_bogus(h) && p->magic == 0x50524f56 ? p : nullptr; }
+capi_hash *as_chash(ULONG_PTR h) { capi_hash *p = (capi_hash *)h; return !capi_bogus(h) && p->magic == 0x48534843 ? p : nullptr; }
+capi_key *as_ckey(ULONG_PTR h) { capi_key *p = (capi_key *)h; return !capi_bogus(h) && p->magic == 0x4b455943 ? p : nullptr; }
 BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
 bool capi_start(capi_hash *h)
 {
