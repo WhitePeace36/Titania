@@ -13,22 +13,30 @@
 # Environment from Steam or umu: STEAM_COMPAT_DATA_PATH (required: the game's compatdata
 # directory), SteamAppId / SteamGameId / STEAM_COMPAT_* / UMU_ID (passed through unchanged; the
 # runtime sets up the Steam bridge for Steam games, src/steam.cpp).
-# The prefix is $STEAM_COMPAT_DATA_PATH/pfx (umu makes pfx a link to the prefix itself). A pfx that
-# already holds a Wine/Proton prefix is left alone: Titania then uses $STEAM_COMPAT_DATA_PATH/titania-pfx
-# (both keep their registry in system.reg/user.reg, in different formats).
+# The prefix is $STEAM_COMPAT_DATA_PATH/pfx (umu makes pfx a link to the prefix itself), where Steam
+# Cloud looks for saves; a pfx Titania made carries the marker .titania-prefix. A pfx that already
+# holds a Wine/Proton prefix is left alone: Titania then uses $STEAM_COMPAT_DATA_PATH/titania-pfx
+# (both keep their registry in system.reg/user.reg, in different formats), which Steam Cloud does not
+# sync. The Windows user is steamuser, as in Proton (Steam Cloud's paths are drive_c/users/steamuser/...).
 #
 # Knobs (Steam launch options such as `PROTON_LOG=1 %command%`, or umu's environment):
 #   PROTON_LOG=1                   Titania's log goes to $PROTON_LOG_DIR (default $HOME)/steam-<appid>.log
 #   TITANIA_PREFIX                 use this prefix instead of the one under compatdata
 #   TITANIA_STEAM_KEEP_LDPATH=1    keep the Steam runtime's LD_LIBRARY_PATH (default: the host's)
 #   TITANIA_SHORTCUTS=1            menu entries for the prefix's Windows shortcuts (default 0 here, as Proton)
+#   TITANIA_USERNAME               the Windows user (default steamuser; an older prefix keeps its $USER one)
+#   TITANIA_STEAM_WAIT=SECONDS     how long waitforexitandrun waits for earlier programs (default 120, 0 = forever)
 #   any TITANIA_* / PROTON_* variable the runtime reads (README.md, docs/STEAM.md)
 set -u
 
-tool=$(cd "$(dirname "$0")" && pwd)
+tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 titania=$tool/titania/x86_64/titania
 
-log() { printf 'titania-proton: %s\n' "$*" >&2; }
+log() {   # stderr (Steam's console log) and, with PROTON_LOG=1 / TITANIA_LOG, Titania's log
+    printf 'titania-proton: %s\n' "$*" >&2
+    [ -n "${TITANIA_LOG:-}" ] && printf 'titania-proton: %s\n' "$*" >>"$TITANIA_LOG" 2>/dev/null
+    return 0
+}
 
 verb=${1:-}
 [ $# -gt 0 ] && shift
@@ -43,19 +51,56 @@ if [ ! -x "$titania" ]; then
     exit 1
 fi
 
+if [ -n "${PROTON_LOG:-}" ] && [ "$PROTON_LOG" != 0 ] && [ -z "${TITANIA_LOG:-}" ]; then
+    id=${SteamGameId:-${SteamAppId:-${STEAM_COMPAT_APP_ID:-0}}}
+    export TITANIA_LOG="${PROTON_LOG_DIR:-${HOME:-/tmp}}/steam-$id.log"
+    { echo "======================="; echo "Titania $(cat "$tool/version" 2>/dev/null): $(date)"; echo "SteamGameId: $id"; echo "Command: $verb $*"; } >>"$TITANIA_LOG" 2>/dev/null
+fi
+
 # ---- the prefix ----
 wine_prefix() {   # dir: a prefix Wine or Proton made (its registry files have Wine's header)
     [ -f "$1/system.reg" ] && head -c 64 "$1/system.reg" 2>/dev/null | grep -q '^WINE REGISTRY' && return 0
     [ -f "$1/.update-timestamp" ] && return 0
     return 1
 }
+marker=.titania-prefix   # in a pfx Titania made: Proton converting it later is then recognisable
+case $verb in waitforexitandrun|run|runinprefix) launch=1 ;; *) launch=0 ;; esac
+own_pfx=0
 if [ -z "${TITANIA_PREFIX:-}" ]; then
     pfx=$STEAM_COMPAT_DATA_PATH/pfx
-    if wine_prefix "$pfx"; then pfx=$STEAM_COMPAT_DATA_PATH/titania-pfx; fi
+    if wine_prefix "$pfx"; then
+        if [ $launch = 1 ]; then
+            if [ -e "$pfx/$marker" ]; then
+                log "warning: $pfx was made by Titania and has since been converted by Proton/Wine; using $STEAM_COMPAT_DATA_PATH/titania-pfx (a fresh prefix: Titania's earlier state stays in pfx, changed by Proton)"
+            else
+                log "$pfx holds a Wine/Proton prefix: Titania uses $STEAM_COMPAT_DATA_PATH/titania-pfx"
+            fi
+            log "Steam Cloud does not sync saves in titania-pfx (it only looks at pfx)"
+        fi
+        pfx=$STEAM_COMPAT_DATA_PATH/titania-pfx
+    else
+        own_pfx=1
+    fi
     TITANIA_PREFIX=$pfx
 fi
 export TITANIA_PREFIX
-mkdir -p "$TITANIA_PREFIX/drive_c" || { log "cannot create the prefix $TITANIA_PREFIX"; exit 1; }
+[ "$verb" = destroyprefix ] && exit 0   # accepted, does nothing (Steam deletes compatdata itself)
+if [ $launch = 1 ]; then   # the path verbs only read the prefix (Proton's would create it; nothing needs that)
+    mkdir -p "$TITANIA_PREFIX/drive_c" || { log "cannot create the prefix $TITANIA_PREFIX"; exit 1; }
+    [ $own_pfx = 1 ] && [ ! -e "$TITANIA_PREFIX/$marker" ] && { printf 'titania prefix\n' >"$TITANIA_PREFIX/$marker"; } 2>/dev/null
+fi
+# the Windows user: steamuser, as Proton's prefixes have it and Steam Cloud's paths expect. A prefix an
+# earlier version of this tool made under the login name keeps that name (its saves and registry point
+# there; docs/STEAM.md: moving it to steamuser).
+if [ -z "${TITANIA_USERNAME:-}" ]; then
+    TITANIA_USERNAME=steamuser
+    if [ -n "${USER:-}" ] && [ "$USER" != steamuser ] && [ -d "$TITANIA_PREFIX/drive_c/users/$USER" ] \
+            && [ ! -d "$TITANIA_PREFIX/drive_c/users/steamuser" ]; then
+        TITANIA_USERNAME=$USER
+        [ $launch = 1 ] && log "this prefix's Windows user is $USER (made before steamuser): Steam Cloud does not see its saves (docs/STEAM.md)"
+    fi
+fi
+export TITANIA_USERNAME
 # the 32-bit runtime of this tool, also when the 64-bit one is started through a symlink
 [ -x "$tool/titania/i386/titania" ] && export TITANIA32="$tool/titania/i386/titania"
 
@@ -69,17 +114,14 @@ if [ "${TITANIA_STEAM_KEEP_LDPATH:-0}" = 0 ] && [ -n "${STEAM_RUNTIME:-}" ] && [
         if [ -n "$SYSTEM_LD_LIBRARY_PATH" ]; then export LD_LIBRARY_PATH="$SYSTEM_LD_LIBRARY_PATH"; else unset LD_LIBRARY_PATH; fi
     fi
     [ -n "${SYSTEM_PATH:-}" ] && export PATH="$SYSTEM_PATH"
+    [ -z "${SYSTEM_LD_LIBRARY_PATH+x}" ] && [ -n "${LD_LIBRARY_PATH:-}" ] && [ $launch = 1 ] &&
+        log "STEAM_RUNTIME is set but SYSTEM_LD_LIBRARY_PATH is not: keeping LD_LIBRARY_PATH=$LD_LIBRARY_PATH (the Steam runtime's libraries may shadow the host's)"
 fi
 # no menu entries for the shortcuts games and their installers save (Proton disables winemenubuilder)
 [ -z "${TITANIA_SHORTCUTS+x}" ] && export TITANIA_SHORTCUTS=0
 # umu without Steam: no Steam client to bridge to (Proton: WINEDLLOVERRIDES=lsteamclient=d)
 if [ -n "${UMU_ID:-}" ] && [ "${UMU_USE_STEAM:-}" != 1 ] && [ -z "${PROTON_DISABLE_LSTEAMCLIENT+x}" ]; then
     export PROTON_DISABLE_LSTEAMCLIENT=1
-fi
-if [ -n "${PROTON_LOG:-}" ] && [ "$PROTON_LOG" != 0 ] && [ -z "${TITANIA_LOG:-}" ]; then
-    id=${SteamGameId:-${SteamAppId:-${STEAM_COMPAT_APP_ID:-0}}}
-    export TITANIA_LOG="${PROTON_LOG_DIR:-${HOME:-/tmp}}/steam-$id.log"
-    { echo "======================="; echo "Titania $(cat "$tool/version" 2>/dev/null): $(date)"; echo "SteamGameId: $id"; echo "Command: $verb $*"; } >>"$TITANIA_LOG" 2>/dev/null
 fi
 
 # ---- paths ----
@@ -95,31 +137,63 @@ to_windows() {   # Linux path -> C:\... inside the prefix's drive_c, else Z:\...
         *) printf 'Z:%s\n' "$p" | tr / '\\' ;;
     esac
 }
-to_native() {   # Windows path (X:\..., X:/...) -> Linux path; a Linux path stays as it is
+ci_path() {   # absolute Linux path: components that do not exist are matched case-insensitively
+    [ -e "$1" ] && { printf '%s\n' "$1"; return 0; }
+    out=; rest=${1#/}
+    while [ -n "$rest" ]; do
+        comp=${rest%%/*}
+        case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+        [ -z "$comp" ] && continue
+        if [ ! -e "$out/$comp" ] && [ ! -L "$out/$comp" ] && [ -d "${out:-/}" ]; then
+            lc=$(printf '%s' "$comp" | tr 'A-Z' 'a-z')
+            for e in "$out"/* "$out"/.[!.]*; do
+                [ -e "$e" ] || [ -L "$e" ] || continue
+                n=${e##*/}
+                if [ "$(printf '%s' "$n" | tr 'A-Z' 'a-z')" = "$lc" ]; then comp=$n; break; fi
+            done
+        fi
+        out=$out/$comp
+    done
+    printf '%s\n' "${out:-/}"
+}
+to_native() {   # Windows path (X:\..., X:/...) -> Linux path, case resolved; a Linux path stays as it is
     p=$1
     case $p in
         [A-Za-z]:|[A-Za-z]:[\\/]*) ;;
         *) printf '%s\n' "$p"; return 0 ;;
     esac
     letter=$(printf '%s' "$p" | cut -c1 | tr 'A-Z' 'a-z')
+    case $letter in
+        c|z) ;;
+        *) [ -e "$TITANIA_PREFIX/dosdevices/$letter:" ] || { log "no drive $letter: in $TITANIA_PREFIX"; return 1; } ;;
+    esac
+    # the runtime's own mapping (dot segments, case as a program's file calls resolve it)
+    "$titania" --native-path "$p" 2>/dev/null && return 0
     rest=$(printf '%s' "$p" | cut -c3- | tr '\\' /)
     case $letter in
         c) base=$drive_c ;;
         z) base= ;;
-        *) if [ -e "$TITANIA_PREFIX/dosdevices/$letter:" ]; then base=$TITANIA_PREFIX/dosdevices/$letter:
-           else log "no drive $letter: in $TITANIA_PREFIX"; return 1; fi ;;
+        *) base=$TITANIA_PREFIX/dosdevices/$letter: ;;
     esac
     case $rest in /*) ;; *) rest=/$rest ;; esac
-    if [ -z "$base" ]; then printf '%s\n' "$rest"; else printf '%s%s\n' "$base" "${rest%/}"; fi
+    rest=${rest%/}
+    if [ -n "$base$rest" ]; then ci_path "$base$rest"; else printf '/\n'; fi
 }
 
 # ---- sessions: waitforexitandrun waits for every program an earlier verb of this prefix started ----
 lock=$TITANIA_PREFIX/.titania-steam.lock
 session() {   # shared: one more program of this prefix; exclusive first: wait for the others
     command -v flock >/dev/null 2>&1 || return 0
-    exec 9>>"$lock" || return 0
-    if [ "${1:-}" = wait ]; then flock -x 9; fi
-    flock -s 9
+    # `command`: a failed redirection of the special builtin exec would end the script; the group's
+    # 2>/dev/null is undone after it (on exec itself it would silence the script for good)
+    { command exec 9>>"$lock"; } 2>/dev/null || { log "cannot open $lock: running without waiting for earlier programs"; return 0; }
+    w=${TITANIA_STEAM_WAIT:-120}
+    case $w in ''|*[!0-9]*) w=120 ;; esac
+    if [ "${1:-}" = wait ] && ! flock -x -n 9; then
+        log "waiting for the earlier programs of this prefix to exit (${w}s at most, 0 = no limit; TITANIA_STEAM_WAIT)"
+        if [ "$w" = 0 ]; then flock -x 9; else flock -x -w "$w" 9 || log "still running after ${w}s: starting anyway"; fi
+    fi
+    if [ "$w" = 0 ]; then flock -s 9; else flock -s -w "$w" 9 || log "cannot share the prefix lock: starting anyway"; fi
 }
 
 run() {
@@ -134,6 +208,5 @@ case $verb in
     run|runinprefix) session; run "$@" ;;
     getcompatpath) [ $# -ge 1 ] || { log "getcompatpath: no path"; exit 1; }; to_windows "$1" ;;
     getnativepath) [ $# -ge 1 ] || { log "getnativepath: no path"; exit 1; }; to_native "$1" ;;
-    destroyprefix) exit 0 ;;
     *) log "Need a verb."; exit 1 ;;
 esac
