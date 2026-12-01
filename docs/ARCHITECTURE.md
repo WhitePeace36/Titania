@@ -936,8 +936,9 @@ DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pi
 | `vc2010` | 2010 SP1, 10.0.40219.1 (the installer is the MFC security update; its `.msp` patch to .325 is not applied: `msi.dll` has no patch support yet) | VS setup engine: `/q /norestart` | Root 2011 | `10.0\VC\VCRedist\<arch>` `Installed`=1, msvcr100/msvcp100/mfc100 |
 | `vc2012` | 2012 Update 4, 11.0.61030 | Burn: `/install /quiet /norestart /log` | Microsoft Root Certificate Authority (2001), SHA-1 chain | `11.0\VC\Runtimes\<arch>`, msvcr110/msvcp110/mfc110 |
 | `vc2013` | 2013 Update 5, 12.0.40664 | Burn: the same | Root 2001 | `12.0\VC\Runtimes\<arch>`, msvcr120/msvcp120/mfc120 |
+| `dotnet48` | .NET Framework 4.8 (4.8.03761) | the offline installer (`NDP48-x86-x64-AllOS-ENU.exe`) only unpacks (`/x:%DIR% /q`); its `netfx_Full_x64.msi` (+ `netfx_Full.mzz`), signature-checked like the installer, is installed with `/qn /norestart` | Root 2011 | `NDP\v4\Full` `Install`=1, `mscoreei.dll` and `clr.dll` in `Framework64` and `Framework\v4.0.30319` |
 
-All five were installed from Microsoft's files in a sandbox (x64 and x86). What they needed from the
+The five VC++ runtimes were installed from Microsoft's files in a sandbox (x64 and x86). What they needed from the
 base layer: Authenticode of `.msi` and `.cab` payloads and chains to Microsoft's roots (Burn 3.7, the
 2010 setup engine), LZX cabinets (2005, 2008, 2010), `MsiPublishAssemblies` and side-by-side binding
 (2005, 2008), an export directory in the 32-bit builtin ntdll (the 2008 x86 `install.exe`).
@@ -997,6 +998,37 @@ MSXML 6.0 has no entry. Windows Vista and later ship it as an operating system c
 gone from Microsoft's servers, and the only ones still served, the 6.0 SP2 security update KB2758696 for Windows XP and
 Server 2003, end at their first action (`SkipInstallCA`, "This package is not supported on this operating system")
 on any `VersionNT > 502`, so also on the Windows 10 Titania reports. MSXML 6.0 is Titania's builtin.
+
+**.NET Framework** (`dotnet48`, `src/mscoree.cpp`). On the Windows Titania reports (10.0.19045) the
+framework is part of the OS: the offline installer's chainer (`ParameterInfo.xml`) answers "already
+installed" for Windows 10 above build 17763, and its Windows 8-10 packages are servicing-stack `.cab`s.
+The entry therefore uses the installer only to unpack (`/x:C:\windows\temp\redist-dotnet48 /q`,
+`tmpdir`), the unpacked package and cabinet (`then_verify`) pass the installer's signature check, and
+`then` installs the Windows Installer package the chainer applies on Windows 7 (with the entry's log
+option, `then_log`); the directory is removed. The shim `mscoree.dll` is an OS file on Vista and later and in no redistributable;
+Titania's builtin is a set of tail jumps to the same exports of the installed `mscoreei.dll`
+(`Framework64`, or `Framework` in the 32-bit runtime, `\v4.0.30319`), present only while the framework is
+installed (`builtin_group`), so that before the install `mscoree.dll` is a missing DLL that triggers it;
+a native `mscoree.dll` still wins. The registry gets the shim's `.NETFramework\InstallRoot`. A .NET
+executable (CLR header, mapped without entry point) starts in `mscoree!_CorExeMain` like on Windows; at
+that point the missing framework is installed in the foreground (bounded as above). IL-only AnyCPU images
+run 64-bit (the 32-bit runtime hands them over), 32-bit-required/prefer-32-bit or mixed images 32-bit.
+`system32\mscoree.dll` and `SysWOW64\mscoree.dll` are stub files with a version resource (the
+framework's NGEN custom action checks it), never mapped as code: the loader serves the builtin for them.
+The package mixes x86 and x64 DLL custom actions: the other architecture's run in `msiexec`'s custom action
+server (`src/msi_remote.cpp`). Status (real installer, sandboxed): the install takes about 45 s; NGEN's
+custom actions fail (`CO_E_OBJNOTCONNECTED`, the framework runs without native images, everything is
+jitted), `lodctr.exe` and `mofcomp.exe` are missing (performance counters, WMI: not needed to run). Hello
+world starts in about 110 ms (both architectures); console, globalization, `System.Security.Cryptography`
+(SHA-2, AES, CNG, RSA), sockets, file IO and WinForms (with Wine's PE `gdiplus.dll`) run on x64 and x86.
+Open: `HttpListener` (needs the http.sys request queue: `HttpCreateServerSession` and the rest of
+`httpapi`), the 64-bit `csc.exe /platform:x86` (`CS1577`, the 32-bit `csc.exe` works), .NET 3.5 SP1
+(`dotnetfx35.exe`: its packages are RTM `.msi`s plus `.msp` patches, which Titania's `msiexec` cannot apply
+yet; on Windows 8 and later it is a Windows feature from Windows Update) is no entry.
+
+.NET assemblies that a Windows Installer package registers in the global assembly cache (`MsiAssembly`
+Attributes 0, as the XNA Framework 4.0's) go there: `C:\Windows\Microsoft.NET\assembly\GAC_<32|64|MSIL>`
+for runtime 4, `C:\Windows\assembly\GAC_*` for older runtimes (`src/msi_package.cpp`, `net_assembly`).
 
 The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
 lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name

@@ -57,6 +57,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode | ✅ (64-bit; media session, sink writer, MFTs: roadmap) |
 | MSVC C++ runtime: Microsoft's redistributable installed into new prefixes (verified download, silent install); builtin `msvcp140` (x86-64, STL exceptions, threads, locales, iostreams) as the fallback | ✅ (builtin: `time_get`, named locales, 32-bit: roadmap) |
 | DirectX End-User Runtime (June 2010: D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.7, XACT): Microsoft's package installed when a program asks for one of its DLLs (`titania --install-redist directx`) | ✅ (64-bit XAudio2 2.0-2.7 stay builtin) |
+| .NET Framework 4.8: .NET programs and CLR hosts start through `mscoree.dll` (Titania's shim, forwarding to the framework's `mscoreei.dll`); Microsoft's framework is installed on demand from its offline installer (`titania --install-redist dotnet48`); console, crypto, sockets, WinForms programs run on x64 and x86 | ✅ (no NGEN images, `HttpListener` and .NET 3.5: roadmap) |
 | IME, Wayland clipboard | ❌ roadmap |
 
 ## Build
