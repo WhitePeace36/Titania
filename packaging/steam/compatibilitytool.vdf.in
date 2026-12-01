@@ -1,0 +1,14 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "@NAME@"
+    {
+      // this file sits in the tool's own directory under compatibilitytools.d
+      "install_path" "."
+      "display_name" "@DISPLAY@"
+      "from_oslist"  "windows"
+      "to_oslist"    "linux"
+    }
+  }
+}

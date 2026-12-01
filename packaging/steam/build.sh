@@ -1,0 +1,119 @@
+#!/bin/sh
+# Titania as a Steam compatibility tool (`make steam-tool`, `make steam-tool-install`).
+#
+#   packaging/steam/build.sh build [OUTDIR]     assemble Titania-<version>/ under OUTDIR (build/steam)
+#   packaging/steam/build.sh install [TOOLSDIR] copy it into TOOLSDIR (default
+#                                               ~/.local/share/Steam/compatibilitytools.d)
+#   packaging/steam/build.sh uninstall [TOOLSDIR] remove the Titania-<version> directory install made
+#
+# The tool directory is self-contained, so removing it removes everything (Steam then falls back to
+# its default tool for games that used it; their compatdata stays):
+#   Titania-<version>/proton                       entry point (Steam verbs, also umu-launcher)
+#   Titania-<version>/compatibilitytool.vdf        registers the tool with Steam ("Titania")
+#   Titania-<version>/toolmanifest.vdf             "/proton %verb%", no Steam Linux Runtime (docs/STEAM.md)
+#   Titania-<version>/titania/x86_64/{titania,ntdll.so}   the runtimes (the layout of make install,
+#   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
+#   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
+#   Titania-<version>/version, LICENSE, VERSIONS-d3d
+#
+# Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
+# DEPS (deps), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
+# DISPLAY_NAME (Titania: what Steam's compatibility menu shows).
+set -eu
+
+top=$(cd "$(dirname "$0")/../.." && pwd)
+here=$top/packaging/steam
+BUILD=${BUILD:-build}
+BUILD32=${BUILD32:-build32}
+DEPS=${DEPS:-deps}
+die() { echo "steam-tool: $*" >&2; exit 1; }
+
+if [ -z "${VERSION:-}" ]; then
+    VERSION=$(sed -n 's/.*"titania \([0-9][0-9.]*\) (%s.*/\1/p' "$top/src/process.cpp" | head -n1)
+    [ -n "$VERSION" ] || die "cannot read the version from src/process.cpp (set VERSION)"
+    rev=$(git -C "$top" rev-parse --short=7 HEAD 2>/dev/null || true)
+    [ -n "$rev" ] && VERSION=$VERSION-g$rev
+fi
+case $VERSION in *[!A-Za-z0-9._+-]*|"") die "VERSION '$VERSION': only letters, digits and . _ + -" ;; esac
+NAME=${NAME:-Titania-$VERSION}
+case $NAME in *[!A-Za-z0-9._+-]*|""|.*) die "NAME '$NAME': only letters, digits and . _ + -, not starting with ." ;; esac
+DISPLAY_NAME=${DISPLAY_NAME:-Titania}
+case $DISPLAY_NAME in *[\"\\]*) die "DISPLAY_NAME must not contain \" or \\" ;; esac
+
+abs() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$top" "$1" ;; esac; }
+cpf() { command cp -f -- "$1" "$2"; chmod "$3" "$2"; }
+
+do_build() {
+    out=$(abs "${1:-$BUILD/steam}")
+    b=$(abs "$BUILD"); b32=$(abs "$BUILD32"); d=$(abs "$DEPS")
+    [ -x "$b/titania" ] && [ -f "$b/ntdll.so" ] || die "$b/titania missing: run make first"
+    dst=$out/$NAME
+    tmp=$out/.$NAME.tmp
+    rm -rf "$tmp"
+    mkdir -p "$tmp/titania/x86_64"
+    cpf "$b/titania" "$tmp/titania/x86_64/titania" 755
+    cpf "$b/ntdll.so" "$tmp/titania/x86_64/ntdll.so" 755
+    if [ -x "$b32/titania" ] && [ -f "$b32/ntdll.so" ]; then
+        mkdir -p "$tmp/titania/i386"
+        cpf "$b32/titania" "$tmp/titania/i386/titania" 755
+        cpf "$b32/ntdll.so" "$tmp/titania/i386/ntdll.so" 755
+    else
+        echo "steam-tool: $b32/titania not built (make all32): 32-bit games will not run" >&2
+    fi
+    if [ -d "$d/dxvk/x64" ] && [ -d "$d/vkd3d-proton/x64" ]; then
+        for c in dxvk vkd3d-proton; do
+            command cp -rf -- "$d/$c" "$tmp/titania/$c"
+            find "$tmp/titania/$c" -name '.*' -exec rm -rf {} + 2>/dev/null || true
+        done
+        [ -f "$d/VERSIONS" ] && cpf "$d/VERSIONS" "$tmp/VERSIONS-d3d" 644
+    else
+        echo "steam-tool: $d/dxvk or $d/vkd3d-proton missing (make deps): Direct3D falls back to an installed Proton's" >&2
+    fi
+    cpf "$here/proton" "$tmp/proton" 755
+    cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
+    sed -e "s|@NAME@|$NAME|" -e "s|@DISPLAY@|$DISPLAY_NAME|" "$here/compatibilitytool.vdf.in" >"$tmp/compatibilitytool.vdf"
+    cpf "$top/LICENSE" "$tmp/LICENSE" 644
+    printf '%s\n' "$VERSION" >"$tmp/version"
+    # marks the directory as made by this script: install/uninstall replace or remove only such ones
+    printf 'titania-steam-tool %s\n' "$VERSION" >"$tmp/.titania-steam-tool"
+    rm -rf "$dst"
+    mv "$tmp" "$dst"
+    echo "built $dst"
+}
+
+ours() { [ -f "$1/.titania-steam-tool" ] && [ -f "$1/compatibilitytool.vdf" ] && [ -x "$1/proton" ]; }
+tools_dir() { printf '%s' "${1:-${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d}"; }
+
+do_install() {
+    src=$(abs "$BUILD/steam")/$NAME
+    ours "$src" || die "$src: not built (make steam-tool)"
+    td=$(tools_dir "${1:-}")
+    case $td in /*) ;; *) die "$td: TOOLSDIR must be absolute" ;; esac
+    mkdir -p "$td"
+    dst=$td/$NAME
+    if [ -e "$dst" ] && ! ours "$dst"; then die "$dst exists and is not a Titania tool directory: not touching it"; fi
+    tmp=$td/.$NAME.tmp
+    rm -rf "$tmp"
+    command cp -a -- "$src" "$tmp"
+    rm -rf "$dst"
+    mv "$tmp" "$dst"
+    echo "installed $dst (restart Steam, then pick \"$DISPLAY_NAME\" under a game's Properties > Compatibility)"
+}
+
+do_uninstall() {
+    td=$(tools_dir "${1:-}")
+    dst=$td/$NAME
+    [ -e "$dst" ] || die "$dst: not installed"
+    ours "$dst" || die "$dst is not a Titania tool directory: not touching it"
+    rm -rf "$dst"
+    echo "removed $dst (games that used it fall back to Steam's default; their compatdata stays)"
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+    build) do_build "$@" ;;
+    install) do_install "$@" ;;
+    uninstall) do_uninstall "$@" ;;
+    *) die "usage: build.sh build [OUTDIR] | install [TOOLSDIR] | uninstall [TOOLSDIR]" ;;
+esac

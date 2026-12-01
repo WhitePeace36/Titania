@@ -411,7 +411,17 @@ install: runtime
 	$(INSTALL_ENV) sh packaging/install.sh install
 uninstall:
 	$(INSTALL_ENV) sh packaging/install.sh uninstall
+# Steam compatibility tool (packaging/steam/build.sh, docs/STEAM.md): build/steam/Titania-<version>/ from
+# build/, build32/ and deps/ (run make runtime, make all32 and make deps first); STEAM_TOOLS_DIR defaults
+# to ~/.local/share/Steam/compatibilitytools.d
+STEAM_ENV = BUILD=build BUILD32=build32 DEPS="$(DEPS)"
+steam-tool:
+	$(STEAM_ENV) sh packaging/steam/build.sh build
+steam-tool-install:
+	$(STEAM_ENV) sh packaging/steam/build.sh install $(STEAM_TOOLS_DIR)
+steam-tool-uninstall:
+	$(STEAM_ENV) sh packaging/steam/build.sh uninstall $(STEAM_TOOLS_DIR)
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all runtime all32 clean check check32 test-bins install uninstall deps
+.PHONY: all runtime all32 clean check check32 test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
