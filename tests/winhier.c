@@ -341,6 +341,60 @@ static void test_styles_parents(void)
     DestroyWindow(main);
 }
 
+/* Review F2: a creation refused by WM_CREATE (-1) or WM_NCCREATE (FALSE) is a destruction, as on Windows:
+ * WM_DESTROY + WM_NCDESTROY (WM_NCDESTROY only for WM_NCCREATE), children created in WM_CREATE destroyed,
+ * hot keys, properties freed. Before, the handle was only given back: the children stayed alive with a dead
+ * parent (adopted by the next window that got the handle), the hot key stayed taken, no message was sent. */
+static HWND fc_child; static int fc_destroy, fc_ncdestroy, fc_how, fc_child_destroyed;
+static LRESULT CALLBACK fc_child_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_DESTROY) fc_child_destroyed++;
+    return DefWindowProcA(h, m, w, l);
+}
+static LRESULT CALLBACK failcreate_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_DESTROY) fc_destroy++;
+    if (m == WM_NCDESTROY) fc_ncdestroy++;
+    if (m == WM_NCCREATE && fc_how == 0) return FALSE;
+    if (m == WM_CREATE) {
+        fc_child = CreateWindowExA(0, "WinHierFcChild", "kid", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, h, NULL, NULL, NULL);
+        RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'Z');
+        SetPropA(h, "fc", (HANDLE)1);
+        return -1;
+    }
+    return DefWindowProcA(h, m, w, l);
+}
+/* Review F7: a child created by the parent's WM_DESTROY handler went on living after its parent */
+static HWND wd_late;
+static LRESULT CALLBACK late_child_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_DESTROY) wd_late = CreateWindowExA(0, "static", "late", WS_CHILD, 0, 0, 5, 5, h, NULL, NULL, NULL);
+    return DefWindowProcA(h, m, w, l);
+}
+static void test_refused_creation(void)
+{
+    WNDCLASSA wc = { 0, failcreate_proc, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierFailCreate" };
+    RegisterClassA(&wc);
+    WNDCLASSA kc = { 0, fc_child_proc, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierFcChild" };
+    RegisterClassA(&kc);
+    fc_how = 1; fc_child = NULL; fc_destroy = fc_ncdestroy = fc_child_destroyed = 0;
+    CHECK(CreateWindowExA(0, "WinHierFailCreate", "f", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL) == NULL);
+    CHECK(fc_child != NULL && !IsWindow(fc_child) && fc_child_destroyed == 1);
+    CHECK(fc_destroy == 1 && fc_ncdestroy == 1);
+    CHECK(RegisterHotKey(NULL, 2, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'Z'));   /* the refused window's went with it */
+    UnregisterHotKey(NULL, 2);
+    fc_how = 0; fc_child = NULL; fc_destroy = fc_ncdestroy = 0;
+    CHECK(CreateWindowExA(0, "WinHierFailCreate", "f", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL) == NULL);
+    CHECK(fc_destroy == 0 && fc_ncdestroy == 1 && fc_child == NULL);
+
+    WNDCLASSA lc = { 0, late_child_proc, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierLateChild" };
+    RegisterClassA(&lc);
+    wd_late = NULL;
+    HWND p = CreateWindowExA(0, "WinHierLateChild", "p", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    CHECK(p && DestroyWindow(p));
+    CHECK((!wd_late || !IsWindow(wd_late)) && !IsWindow(p));   /* (whether Windows lets it be created at all is unverified; it must not outlive p) */
+}
+
 int main(void)
 {
     create();
@@ -351,6 +405,7 @@ int main(void)
     test_capture_destroyed();
     test_window_table();
     test_styles_parents();
+    test_refused_creation();
     DestroyWindow(A); DestroyWindow(B); DestroyWindow(M);
     if (!fails) printf("WINHIER OK\n");
     return fails;

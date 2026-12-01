@@ -819,6 +819,11 @@ static DWORD window_exstyle(DWORD style, DWORD ex)
     if ((window_style(style) & (WS_DLGFRAME | WS_THICKFRAME)) && !(style & (WS_CHILD | WS_POPUP))) ex |= 0x100;
     return ex;
 }
+/* how a window goes: DestroyWindow; a creation whose WM_CREATE returned -1 (WM_DESTROY and WM_NCDESTROY as
+ * Windows sends them, no veto); one whose WM_NCCREATE returned FALSE (WM_NCDESTROY only) */
+enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED };
+static BOOL destroy_window(tt_window *w, destroy_how how);
+static WINAPI BOOL tt_DestroyWindow(HWND h);
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode)
 {
@@ -875,6 +880,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (call_hooks(5 /* WH_CBT */, 3 /* HCBT_CREATEWND */, (WPARAM)w->hwnd, (LPARAM)&cbt)) {
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
             w->destroyed = true;
+            { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             pthread_mutex_lock(&win_lock); windows[idx] = NULL; win_unlink(w); pthread_mutex_unlock(&win_lock);
             tt_xwin_free(w->hwnd);
             return NULL;
@@ -882,20 +888,17 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
     call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
-    /* a refused creation gives the handle back (bug: the slot stayed taken; 16384 refused creations
-     * and CreateWindow failed for good) */
-    auto abandon = [&]() {
-        w->destroyed = true;
-        pthread_mutex_lock(&win_lock); if (windows[idx] == w) windows[idx] = NULL; win_unlink(w); pthread_mutex_unlock(&win_lock);
-        tt_xwin_free(w->hwnd);
-        return (HWND)NULL;
-    };
+    /* A refused creation destroys the window as Windows does (review F2: before, the handle was only freed;
+     * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle
+     * adopted the orphans) and gives the handle back (bug: the slot stayed taken; 16384 refused creations
+     * and CreateWindow failed for good). */
     if (!call_wndproc(w, WM_NCCREATE, 0, (LPARAM)&cs)) {
         TT_TRACE("WM_NCCREATE returned FALSE\n");
-        return abandon();
+        destroy_window(w, DESTROY_NCCREATE_FAILED);
+        return NULL;
     }
     update_client(w, true);
-    if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) return abandon();
+    if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
     if (!(style & WS_CHILD) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
         /* a menu or a tooltip: an xdg_popup of its owner's surface when that is on screen (menus grab the
@@ -1152,18 +1155,34 @@ static void overlay_uncover(tt_window *ov)
     for (HWND h : todo) tt_window_redraw_frame(h);
 }
 static tt_window *pointer_window;   /* the top-level window the Wayland pointer is on */
-static WINAPI BOOL tt_DestroyWindow(HWND h)
+/* Destroys h's children and owned windows. The walk runs without the lock while each destroy runs program
+ * code, and a window may be created meanwhile (another thread, a WM_DESTROY handler) behind a node the walk
+ * stands on: walk again until a pass destroys nothing (review F7). A child whose destruction a CBT hook vetoes
+ * counts as nothing, so the passes end. */
+static void destroy_children(HWND h)
 {
-    tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    for (bool again = true; again; ) {
+        again = false;
+        FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && (c->parent == h || c->owner == h)) {
+            tt_DestroyWindow(c->hwnd);
+            if (c->destroyed) again = true;
+        }
+    }
+}
+static BOOL destroy_window(tt_window *w, destroy_how how)
+{
+    HWND h = w->hwnd;
     if (w->destroying) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
     w->destroying = true;
     overlay_uncover(w);
-    /* children first */
-    FOR_WINDOWS(c) if (!c->destroyed && (c->parent == h || c->owner == h)) tt_DestroyWindow(c->hwnd);
-    if (call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
-    if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
-    call_wndproc(w, WM_DESTROY, 0, 0);
+    destroy_children(h);   /* children and owned windows first */
+    if (how == DESTROY_CALL && call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
+    w->in_create = false;
+    if (how != DESTROY_NCCREATE_FAILED) {
+        if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
+        call_wndproc(w, WM_DESTROY, 0, 0);
+        destroy_children(h);   /* created by its WM_DESTROY handler: Windows destroys them with it (they survived it) */
+    }
     call_wndproc(w, WM_NCDESTROY, 0, 0);
     bool uncover = w->visible && (w->style & WS_CHILD);
     w->destroyed = true;
@@ -1191,6 +1210,12 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
     return TRUE;
+}
+static WINAPI BOOL tt_DestroyWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return destroy_window(w, DESTROY_CALL);
 }
 
 static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
