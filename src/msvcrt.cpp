@@ -830,10 +830,42 @@ static CDECL int tt_rand_s(unsigned *v) { return syscall(318 /* getrandom */, v,
 
 /* names and values in the ANSI code page */
 static char *env_get_a(const char *n) { char *v = tt_env_get(tt::AU(n)); if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; } return v; }
-static CDECL char *tt_getenv(const char *n) { static __thread char *last; free(last); last = env_get_a(n); return last; }
+/* getenv/_wgetenv: Windows returns a pointer into the CRT's environment table, valid until that
+   variable changes, so `a = getenv("A"), b = getenv("B")` keeps both. Keep one copy per name and
+   value; a replaced value stays allocated because a caller may still hold it. */
+struct EnvIntern { EnvIntern *next; char *name; void *val; size_t bytes; };
+static EnvIntern *env_intern_a, *env_intern_w;
+static pthread_mutex_t env_intern_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *env_intern(EnvIntern **list, const char *name, const void *val, size_t bytes)
+{
+    tt::ScopedLock l(env_intern_lock);
+    for (EnvIntern *e = *list; e; e = e->next)
+        if (!strcasecmp(e->name, name)) { if (e->bytes == bytes && !memcmp(e->val, val, bytes)) return e->val; break; }
+    EnvIntern *e = (EnvIntern *)malloc(sizeof(*e));
+    char *nm = strdup(name); void *v = malloc(bytes);
+    if (!e || !nm || !v) { free(e); free(nm); free(v); return nullptr; }
+    memcpy(v, val, bytes); *e = { *list, nm, v, bytes }; *list = e;   /* newest first: the lookup finds it */
+    return v;
+}
+static CDECL char *tt_getenv(const char *n)
+{
+    if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    char *v = env_get_a(n);
+    if (!v) return nullptr;
+    char *r = (char *)env_intern(&env_intern_a, n, v, strlen(v) + 1);
+    free(v); return r;
+}
 static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = env_get_a(name); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
 static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = env_get_a(name); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }
-static CDECL WCHAR *tt__wgetenv(const WCHAR *n) { static __thread WCHAR *last; free(last); last = NULL; char *a = tt_w2u(n, -1), *v = tt_env_get(a); free(a); if (v) { last = tt_u2w(v, -1); free(v); } return last; }
+static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
+static CDECL WCHAR *tt__wgetenv(const WCHAR *n)
+{
+    if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    char *a = tt_w2u(n, -1), *v = tt_env_get(a);
+    WCHAR *r = nullptr;
+    if (v) { WCHAR *w = tt_u2w(v, -1); r = (WCHAR *)env_intern(&env_intern_w, a, w, (wcslen16(w) + 1) * sizeof(WCHAR)); free(w); free(v); }
+    free(a); return r;
+}
 static CDECL int u8_putenv(const char *s) { const char *eq = strchr(s, '='); if (!eq) return -1; char *n = strndup(s, eq - s); tt_env_set(n, eq[1] ? eq + 1 : NULL); free(n); return 0; }
 static CDECL int u8_putenv_s(const char *n, const char *v) { tt_env_set(n, *v ? v : NULL); return 0; }
 static CDECL int tt__putenv(const char *s) { return u8_putenv(tt::AU(s)); }

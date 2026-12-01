@@ -2456,6 +2456,24 @@ int main(int argc, char **argv)
         CHECK(fscanf(f, "%d", &a) == EOF);
         fclose(f); remove("scan.txt");
     }
+    /* ---- getenv/_wgetenv pointers stay valid across later calls (bug: each call freed the previous
+       result, so `a = getenv("A"), b = getenv("B")` left `a` dangling) ---- */
+    {
+        CHECK(_putenv("CRTEXT_ENV_A=alpha") == 0 && _putenv("CRTEXT_ENV_B=beta") == 0);
+        const char *a = getenv("CRTEXT_ENV_A"), *b = getenv("CRTEXT_ENV_B"), *a2 = getenv("crtext_env_a");
+        CHECK(a && b && !strcmp(a, "alpha") && !strcmp(b, "beta"));
+        CHECK(a2 == a);                                  /* same entry, names are case-insensitive */
+        for (int i = 0; i < 64; i++) getenv(i & 1 ? "CRTEXT_ENV_B" : "PATH");
+        CHECK(!strcmp(a, "alpha") && !strcmp(b, "beta"));
+        const wchar_t *wa = _wgetenv(L"CRTEXT_ENV_A"), *wb = _wgetenv(L"CRTEXT_ENV_B");
+        CHECK(wa && wb && !wcscmp(wa, L"alpha") && !wcscmp(wb, L"beta"));
+        CHECK(_putenv("CRTEXT_ENV_A=gamma") == 0);
+        const char *a3 = getenv("CRTEXT_ENV_A");
+        CHECK(a3 && !strcmp(a3, "gamma") && !strcmp(b, "beta") && !wcscmp(wb, L"beta"));
+        CHECK(_putenv("CRTEXT_ENV_A=") == 0 && getenv("CRTEXT_ENV_A") == NULL && _wgetenv(L"CRTEXT_ENV_A") == NULL);
+        CHECK(getenv("CRTEXT_ENV_NONE") == NULL);
+        _putenv("CRTEXT_ENV_B=");
+    }
     /* ---- msvcrt.dll's legacy exports: sscanf_s sizes, %S in narrow, swscanf's %s is wide ---- */
     {
         int (*ms_sscanf)(const char *, const char *, ...) = crt("sscanf");
