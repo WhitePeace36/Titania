@@ -1336,14 +1336,14 @@ static void cancel_wait(tt_thread *t)
 void tt_thread_finished(tt_thread *t)
 {
     abandon_mutexes(t);
-    extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token */
-    tt_token_thread_exit(t);
+    extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
     tt_object *o = t->handle_obj;
-    if (!o) { t->finished = 1; return; }
+    if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); return; }
     olock(o);
-    t->finished = 1;
+    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
+    tt_token_thread_exit(t);
     tt_object_release(o);
 }
 /* ExitProcess stopped t for good (Windows terminates the other threads there): it ends with the

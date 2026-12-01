@@ -216,8 +216,8 @@ struct token {
     int nprivs;
     struct { DWORD luid, attrs; } p[MAX_PRIVS];
     uint32_t deny_only;          /* CreateRestrictedToken SidsToDisable: bit i the group i of base_groups(), bit 31 the user */
-    int nrestrict;               /* restricting SIDs */
-    sid_buf restrict_sids[8];
+    int nrestrict;               /* restricting SIDs (any number: Chromium's sandbox restricts by every SID of its token) */
+    std::vector<sid_buf> restrict_sids;
     bool filtered;               /* made by CreateRestrictedToken (TokenHasRestrictions) */
     bool elevated;               /* the full administrator token (else UAC's filtered one): groups, integrity, elevation */
     bool owner_admins;           /* TokenOwner is BUILTIN\Administrators (SetTokenInformation), else the user */
@@ -246,7 +246,7 @@ token *token_copy(token *src, DWORD kind)
     token *t = token_new(kind);
     tt::ScopedLock l(src->lock);
     t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
-    t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; memcpy(t->restrict_sids, src->restrict_sids, sizeof t->restrict_sids);
+    t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
     t->filtered = src->filtered; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group;
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
@@ -283,7 +283,13 @@ void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's refer
 {
     if (!t) { token_unref(k); return; }
     token *old;
-    { tt::ScopedLock l(imp_lock); old = (token *)t->imp_token; __atomic_store_n(&t->imp_token, (void *)k, __ATOMIC_RELEASE); }
+    {
+        tt::ScopedLock l(imp_lock);
+        old = (token *)t->imp_token;
+        /* a thread that has ended keeps no token (bug: SetThreadToken parked a reference on it for good) */
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && k) { token *drop = k; k = nullptr; token_unref(drop); }
+        __atomic_store_n(&t->imp_token, (void *)k, __ATOMIC_RELEASE);
+    }
     token_unref(old);
 }
 
@@ -504,8 +510,11 @@ static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
 /* ImpersonateLoggedOnUser: a primary token is impersonated through a SecurityImpersonation copy */
 static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
 {
-    TokRef k(t);
+    TokRef k(t, 0x8 /* TOKEN_QUERY */);
     if (k.fail()) return FALSE;
+    /* and TOKEN_DUPLICATE for a primary token, TOKEN_IMPERSONATE for an impersonation one (bug: any handle) */
+    DWORD granted = tt_handle_access(t), need = token_type_imp(k.t) ? 0x4 : 0x2;
+    if (granted && (granted & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     token *imp;
     if (token_type_imp(k.t)) { imp = k.t; token_ref(imp); }
     else imp = token_copy(k.t, imp_kind(2) | (k->kind & IMP_ANONYMOUS));
@@ -565,10 +574,10 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         return TRUE;
     }
     case 2: case 28: case 11: {   /* TokenGroups / TokenLogonSid / TokenRestrictedSids: { count, SID_AND_ATTRIBUTES[] } */
-        group_def g[MAX_GROUPS]; int n = 0;
-        if (cls == 2) n = token_groups(tk, g);
+        std::vector<group_def> g(MAX_GROUPS); int n = 0;
+        if (cls == 2) n = token_groups(tk, g.data());
         else if (cls == 28) { group_def all[MAX_GROUPS]; int k = token_groups(tk, all); for (int i = 0; i < k; i++) if (all[i].attrs & 0xC0000000) g[n++] = all[i]; }
-        else { tt::ScopedLock l(tk->lock); for (int i = 0; i < tk->nrestrict; i++) g[n++] = { tk->restrict_sids[i], 7 }; }
+        else { tt::ScopedLock l(tk->lock); g.resize(tk->nrestrict + 1); for (int i = 0; i < tk->nrestrict; i++) g[n++] = { tk->restrict_sids[i], 7 }; }
         /* { DWORD count; SID_AND_ATTRIBUTES { PSID; DWORD } [] } at pointer alignment: 8 + 16n on x64, 4 + 8n on x86 */
         DWORD *count = (DWORD *)reserve(o, sizeof(void *) + 2 * sizeof(void *) * n);
         void **slots = count ? (void **)((BYTE *)count + sizeof(void *)) : nullptr;
@@ -684,7 +693,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
      * fits or nothing (TokenLinkedToken opens its handle only when it fits) */
     const DWORD P = sizeof(void *), SA = 2 * P + 4 + 68;   /* a SID_AND_ATTRIBUTES and the largest SID, aligned */
     DWORD bound = cls == 1 || cls == 25 ? SA : cls == 4 || cls == 5 ? P + 4 + 68 : cls == 28 ? P + SA : cls == 2 ? P + 10 * (2 * P + 28) /* base_groups: 10 SIDs of at most 28 bytes */ :
-                  cls == 11 ? P + 8 * SA : cls == 6 ? 0xFFFFFFFF : 0;
+                  cls == 11 || cls == 6 ? 0xFFFFFFFF : 0;
     out_buf o = { (uint8_t *)info, info ? len : 0, 0 };
     if (bound && len < bound) {
         out_buf m = { nullptr, 0, 0 };
@@ -3521,8 +3530,9 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     const size_t sa = 2 * sizeof(void *);   /* SID_AND_ATTRIBUTES */
     for (DWORD i = 0; i < nres; i++) {
         const void *sid = *(void *const *)((const BYTE *)res + i * sa);
-        if (!sid_valid(sid) || n->nrestrict >= 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(n->restrict_sids[n->nrestrict++].b, sid, sid_len(sid));
+        if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        sid_buf b = {}; memcpy(b.b, sid, sid_len(sid));   /* bug: more than 8 failed with ERROR_INVALID_PARAMETER */
+        n->restrict_sids.push_back(b); n->nrestrict++;
     }
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
     group_def g[MAX_GROUPS]; int ng = base_groups(g, n->elevated);

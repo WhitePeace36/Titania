@@ -2058,6 +2058,46 @@ static void test_sddl_r2(void)
     }
 }
 
+/* ---- review of round 2 (each check names its finding) */
+static DWORD WINAPI quick_thread(void *p) { (void)p; return 0; }
+static void test_review_r2(void)
+{
+    HANDLE proc, imp; DWORD l;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp));
+    /* H1: any number of restricting SIDs (Chromium's sandbox passes the user and every group) */
+    {
+        BYTE b[2048], u[256]; TOKEN_GROUPS *g = (TOKEN_GROUPS *)b; SID_AND_ATTRIBUTES res[40]; DWORD n = 0; HANDLE r;
+        CHECK(GetTokenInformation(proc, TokenUser, u, sizeof u, &l)); res[n].Sid = ((TOKEN_USER *)u)->User.Sid; res[n++].Attributes = 0;
+        CHECK(GetTokenInformation(proc, TokenGroups, b, sizeof b, &l));
+        for (DWORD i = 0; i < g->GroupCount && n < 40; i++) if (!(g->Groups[i].Attributes & SE_GROUP_INTEGRITY)) { res[n].Sid = g->Groups[i].Sid; res[n++].Attributes = 0; }
+        for (DWORD i = 0; i < g->GroupCount && n < 40; i++) if (!(g->Groups[i].Attributes & SE_GROUP_INTEGRITY)) { res[n].Sid = g->Groups[i].Sid; res[n++].Attributes = 0; }   /* twice: 19 */
+        CHECK(n > 16);
+        CHECK(CreateRestrictedToken(imp, 0, 0, NULL, 0, NULL, n, res, &r));
+        BYTE rb[4096]; DWORD need = 0;
+        CHECK(!GetTokenInformation(r, TokenRestrictedSids, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need <= sizeof rb);
+        CHECK(GetTokenInformation(r, TokenRestrictedSids, rb, sizeof rb, &l) && ((TOKEN_GROUPS *)rb)->GroupCount == n && EqualSid(((TOKEN_GROUPS *)rb)->Groups[n - 1].Sid, res[n - 1].Sid));
+        CloseHandle(r);
+    }
+    /* L1: a thread that has ended keeps no token */
+    {
+        HANDLE th = CreateThread(NULL, 0, quick_thread, NULL, 0, NULL), t = NULL;
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        SetThreadToken(&th, imp);
+        SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(th, TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN);
+        CloseHandle(th);
+    }
+    /* L7: ImpersonateLoggedOnUser wants TOKEN_QUERY and TOKEN_DUPLICATE/IMPERSONATE */
+    {
+        HANDLE q; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &q));
+        SetLastError(0xdeadbeef); CHECK(!ImpersonateLoggedOnUser(q) && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(q);
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &q) && ImpersonateLoggedOnUser(q) && RevertToSelf());
+        CloseHandle(q);
+    }
+    CloseHandle(imp); CloseHandle(proc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
@@ -2175,6 +2215,7 @@ int main(int argc, char **argv)
     test_accesscheck_r2();
     test_creation_sd_r2();
     test_sddl_r2();
+    test_review_r2();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
