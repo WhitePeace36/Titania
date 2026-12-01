@@ -25,6 +25,7 @@
 #include <openssl/kdf.h>
 #include <openssl/param_build.h>
 #include <openssl/provider.h>
+#include <openssl/err.h>
 #include <wctype.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -36,6 +37,38 @@
 #include <algorithm>
 #include <deque>
 #include <memory>
+
+/* RC2, RC4, single DES, DESX and MD4 live in OpenSSL's legacy provider: loaded on first need into a private
+ * library context, so the rest of the process keeps OpenSSL's default algorithm set */
+namespace cr {
+static pthread_once_t legacy_once = PTHREAD_ONCE_INIT;
+static OSSL_LIB_CTX *legacy_ctx;
+static void legacy_load()
+{
+    OSSL_LIB_CTX *c = OSSL_LIB_CTX_new();
+    if (c && OSSL_PROVIDER_load(c, "legacy") && OSSL_PROVIDER_load(c, "default")) legacy_ctx = c;
+    else OSSL_LIB_CTX_free(c);
+}
+OSSL_LIB_CTX *legacy_libctx() { pthread_once(&legacy_once, legacy_load); return legacy_ctx; }
+EVP_CIPHER *cipher_fetch(const char *name)
+{
+    if (EVP_CIPHER *ci = EVP_CIPHER_fetch(NULL, name, NULL)) return ci;
+    ERR_clear_error();
+    OSSL_LIB_CTX *c = legacy_libctx();
+    EVP_CIPHER *ci = c ? EVP_CIPHER_fetch(c, name, NULL) : nullptr;
+    if (!ci) ERR_clear_error();
+    return ci;
+}
+EVP_MD *md_fetch(const char *name)
+{
+    if (EVP_MD *m = EVP_MD_fetch(NULL, name, NULL)) return m;
+    ERR_clear_error();
+    OSSL_LIB_CTX *c = legacy_libctx();
+    EVP_MD *m = c ? EVP_MD_fetch(c, name, NULL) : nullptr;
+    if (!m) ERR_clear_error();
+    return m;
+}
+}
 
 namespace {
 
@@ -1231,12 +1264,6 @@ constexpr DWORD CALG_RC4_ = 0x6801, CALG_DES_ = 0x6601, CALG_3DES_ = 0x6603, CAL
     CALG_AES_192_ = 0x660f, CALG_AES_256_ = 0x6610, CALG_AES_ = 0x6611;
 constexpr DWORD NTE_BAD_DATA_ = 0x80090005, NTE_BAD_LEN_ = 0x80090004, NTE_BAD_KEY_STATE_ = 0x8009000B, NTE_FAIL_ = 0x80090020;
 constexpr DWORD CRYPT_EXPORTABLE_ = 1, CRYPT_CREATE_SALT_ = 4, CRYPT_NO_SALT_ = 0x10;
-static pthread_once_t legacy_once = PTHREAD_ONCE_INIT;
-static void legacy_load()   /* single DES lives in OpenSSL's legacy provider */
-{
-    OSSL_PROVIDER_load(NULL, "legacy");
-    OSSL_PROVIDER_load(NULL, "default");
-}
 static bool sym_alg(DWORD a) { return a == CALG_RC4_ || a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ || a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_; }
 static unsigned sym_block(DWORD a) { return a == CALG_RC4_ ? 0 : a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ ? 8 : 16; }
 /* key length in bytes from the flags' upper word (bits; 0 = the provider's default), 0 when invalid */
@@ -1303,8 +1330,7 @@ static EVP_CIPHER *sym_cipher(const capi_key *k)
     case CALG_AES_256_: n = ecb ? "AES-256-ECB" : "AES-256-CBC"; break;
     default: return nullptr;
     }
-    pthread_once(&legacy_once, legacy_load);
-    return EVP_CIPHER_fetch(NULL, n, NULL);
+    return cr::cipher_fetch(n);   /* single DES: the legacy provider's private library context (bug: loaded it into the global default context) */
 }
 /* whole blocks through the cipher with the key's chaining state */
 static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)

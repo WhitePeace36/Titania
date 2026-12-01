@@ -179,23 +179,8 @@ bytes keyid_name(const bytes &keyid)
 }
 
 /* ---- hashing and keys ---- */
-/* RC2, RC4 and single DES live in OpenSSL's legacy provider: loaded on first need into a private library
- * context, so the rest of the process keeps OpenSSL's default algorithm set */
-pthread_once_t legacy_once = PTHREAD_ONCE_INIT;
-OSSL_LIB_CTX *legacy_ctx;
-void legacy_load()
-{
-    OSSL_LIB_CTX *c = OSSL_LIB_CTX_new();
-    if (c && OSSL_PROVIDER_load(c, "legacy") && OSSL_PROVIDER_load(c, "default")) legacy_ctx = c;
-    else OSSL_LIB_CTX_free(c);
-}
-EVP_CIPHER *cipher_fetch(const char *name)
-{
-    if (EVP_CIPHER *ci = EVP_CIPHER_fetch(NULL, name, NULL)) return ci;
-    ERR_clear_error();
-    pthread_once(&legacy_once, legacy_load);
-    return legacy_ctx ? EVP_CIPHER_fetch(legacy_ctx, name, NULL) : nullptr;
-}
+/* RC2, RC4 and single DES: OpenSSL's legacy provider in a private library context (cr::cipher_fetch) */
+EVP_CIPHER *cipher_fetch(const char *name) { return cr::cipher_fetch(name); }
 struct hasher {
     EVP_MD_CTX *c = nullptr; const EVP_MD *md = nullptr; bytes value; bool done = false;
     hasher() = default;

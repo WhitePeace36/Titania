@@ -19,6 +19,12 @@
 
 namespace cr {
 
+/* OpenSSL's legacy provider (RC2, RC4, DES, DESX, MD4) in a private library context, loaded on first
+ * need; the fetchers try the default context first (crypto.cpp) */
+OSSL_LIB_CTX *legacy_libctx();
+EVP_CIPHER *cipher_fetch(const char *name);
+EVP_MD *md_fetch(const char *name);
+
 /* ---- wincrypt.h structures ---- */
 struct BLOB { DWORD cbData; BYTE *pbData; };
 struct BITBLOB { DWORD cbData; BYTE *pbData; DWORD cUnusedBits; };
