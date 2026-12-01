@@ -1928,7 +1928,7 @@ static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD siz
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
     char *v = tt_env_get(tt::AU(name));
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
-    if (!tt_cp_is_utf8(tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }
+    if (!tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
     DWORD n = (DWORD)strlen(v);
     if (n + 1 > size) { free(v); return n + 1; }
     memcpy(buf, v, n + 1); free(v);

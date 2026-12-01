@@ -829,7 +829,7 @@ static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; ret
 static CDECL int tt_rand_s(unsigned *v) { return syscall(318 /* getrandom */, v, 4, 0) == 4 ? 0 : 22; }
 
 /* names and values in the ANSI code page */
-static char *env_get_a(const char *n) { char *v = tt_env_get(tt::AU(n)); if (v && !tt_cp_is_utf8(tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; } return v; }
+static char *env_get_a(const char *n) { char *v = tt_env_get(tt::AU(n)); if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; } return v; }
 static CDECL char *tt_getenv(const char *n) { static __thread char *last; free(last); last = env_get_a(n); return last; }
 static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = env_get_a(name); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
 static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = env_get_a(name); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }

@@ -815,6 +815,11 @@ extern const struct cp_table *tt_acp_table;       /* NULL: the ANSI code page is
 extern bool tt_file_apis_oem;                     /* SetFileApisToOEM */
 static inline unsigned tt_file_cp(void) { return tt_file_apis_oem ? tt_oemcp : tt_acp; }
 static inline bool tt_cp_is_utf8(unsigned cp) { return cp == 65001 || (cp == tt_acp && !tt_acp_table); }
+extern bool tt_acp_ascii;                          /* the ANSI code page maps 0x00-0x7F to themselves */
+bool tt_cp_ascii(unsigned cp);                     /* the same for any code page (UTF-8 too) */
+bool tt_str_ascii(const char *s);                  /* no byte >= 0x80 before the NUL (16 bytes at a time) */
+/* AU/UA need no copy: the code page is UTF-8, or s is ASCII and the code page keeps ASCII */
+static inline bool tt_au_same(const char *s, unsigned cp) { return tt_cp_is_utf8(cp) || ((cp == tt_acp ? tt_acp_ascii : tt_cp_ascii(cp)) && tt_str_ascii(s)); }
 /* as tt_utf8_to_utf16 / tt_utf16_to_utf8 (slen -1: with the NUL; -1 back: out too small) in code page cp */
 int    tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen);
 int    tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen);
@@ -1012,12 +1017,13 @@ public:
     operator const char *() const { return s_; }
     char *release() { char *r = s_; s_ = nullptr; return r; }
 };
-/* an "A" string as UTF-8 for Titania's internals: the string itself when the code page is UTF-8,
- * else a converted copy (NUL-terminated strings only) */
+/* an "A" string as UTF-8 for Titania's internals: the string itself when the code page is UTF-8 or the
+ * string ASCII (no allocation: these sit on every A file and object call), else a converted copy
+ * (NUL-terminated strings only) */
 class AU {
     const char *p_; char *own_;
 public:
-    explicit AU(const char *s, unsigned cp = tt_acp) : p_(s), own_(nullptr) { if (s && !tt_cp_is_utf8(cp)) p_ = own_ = tt_a2u(s, -1, cp); }
+    explicit AU(const char *s, unsigned cp = tt_acp) : p_(s), own_(nullptr) { if (s && !tt_au_same(s, cp)) p_ = own_ = tt_a2u(s, -1, cp); }
     ~AU() { free(own_); }
     AU(const AU &) = delete;
     AU &operator=(const AU &) = delete;
@@ -1028,7 +1034,7 @@ public:
 class UA {
     const char *p_; char *own_;
 public:
-    explicit UA(const char *s, unsigned cp = tt_acp) : p_(s), own_(nullptr) { if (s && !tt_cp_is_utf8(cp)) p_ = own_ = tt_u2a(s, -1, cp); }
+    explicit UA(const char *s, unsigned cp = tt_acp) : p_(s), own_(nullptr) { if (s && !tt_au_same(s, cp)) p_ = own_ = tt_u2a(s, -1, cp); }
     ~UA() { free(own_); }
     UA(const UA &) = delete;
     UA &operator=(const UA &) = delete;

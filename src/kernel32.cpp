@@ -2204,7 +2204,7 @@ static WINAPI __attribute__((noinline)) int mb2wc_other(UINT cp, DWORD flags, co
     }
     const cp_table *t = tt_cp_find(cp);
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (flags & ~0xFu) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if ((flags & ~0xFu) || (flags & 3) == 3) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }   /* MB_PRECOMPOSED with MB_COMPOSITE too (bug: accepted) */
     int k = tt_cp_mbstowcs(t, flags, s, n, out, outlen);
     if (k == -1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (k == -2) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
@@ -2217,7 +2217,7 @@ static WINAPI int tt_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR s, int sle
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp != CP_UTF8) {
         if (const cp_table *t = cp == tt_acp ? tt_acp_table : nullptr) {   /* the ANSI code page: no lookup */
-            if (flags & ~0xFu) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+            if ((flags & ~0xFu) || (flags & 3) == 3) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }   /* MB_PRECOMPOSED with MB_COMPOSITE too */
             int k = tt_cp_mbstowcs(t, flags, s, n, out, outlen);
             if (k >= 0) return k;
             tt_set_last_error(k == -1 ? ERROR_INSUFFICIENT_BUFFER : ERROR_NO_UNICODE_TRANSLATION);
@@ -2260,7 +2260,7 @@ static WINAPI __attribute__((noinline)) int wc2mb_other(UINT cp, DWORD flags, LP
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     int k = tt_cp_wcstombs(t, flags, w, n, out, outlen, def, used);
-    if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (k < 0) { tt_set_last_error(k == -3 ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : ERROR_INSUFFICIENT_BUFFER); return 0; }
     return k;
 }
 static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wlen, LPSTR out, int outlen, LPCSTR def, BOOL *used)
@@ -2273,7 +2273,7 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
             if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
             int k = tt_cp_wcstombs(t, flags, w, n, out, outlen, def, used);
             if (k >= 0) return k;
-            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            tt_set_last_error(k == -3 ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
         return wc2mb_other(cp, flags, w, n, out, outlen, def, used);

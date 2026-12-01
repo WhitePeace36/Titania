@@ -52,6 +52,25 @@ WINAPI const cp_table *tt_cp_find(unsigned cp)
 
 unsigned tt_acp = 65001, tt_oemcp = 65001;
 const cp_table *tt_acp_table;
+bool tt_acp_ascii = true;
+bool tt_cp_ascii(unsigned cp)
+{
+    if (cp == 65001) return true;
+    const cp_table *t = tt_cp_find(cp);
+    return t && t->ascii;
+}
+bool tt_str_ascii(const char *s)
+{
+    /* aligned 16-byte loads never cross into an unmapped page; bytes before s are masked off */
+    uintptr_t a = (uintptr_t)s & ~(uintptr_t)15;
+    unsigned mask = ~0u << (unsigned)((uintptr_t)s - a);
+    for (const __m128i *p = (const __m128i *)a;; p++, mask = ~0u) {
+        __m128i v = _mm_load_si128(p);
+        unsigned hi = (unsigned)_mm_movemask_epi8(v) & mask, zero = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) & mask;
+        if (zero) return !(hi & ((zero & -zero) - 1));
+        if (hi) return false;
+    }
+}
 bool tt_file_apis_oem;
 static unsigned console_cp = 65001, console_out_cp = 65001;
 
@@ -337,7 +356,7 @@ WINAPI int tt_cp_wcstombs(const cp_table *t, DWORD flags, const WCHAR *src, int 
                    const char *defchar, BOOL *used)
 {
     const void *wt = wc_table(t);
-    if (!wt) return -1;
+    if (!wt) return -3;   /* the reverse table could not be built: out of memory */
     if (flags & ~(DWORD)WC_SEPCHARS || defchar || used)
         return wcstombs_slow(t, wt, flags, src, srclen, dst, dstlen, defchar, used);
     return t->maxchar == 1 ? wcstombs_sbcs_fast(t, (const uint8_t *)wt, src, srclen, dst, dstlen)
@@ -438,10 +457,10 @@ int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
     const cp_table *t = conv_table(cp);
     if (!t) return tt_utf16_to_utf8(w, wlen, out, outlen);
     int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
-    if (!out) return tt_cp_wcstombs(t, 0, w, n, nullptr, 0, nullptr, nullptr);
     if (!n) return 0;
-    if (outlen <= 0) return -1;
-    return tt_cp_wcstombs(t, 0, w, n, out, outlen, nullptr, nullptr);
+    if (out && outlen <= 0) return -1;
+    int k = tt_cp_wcstombs(t, 0, w, n, out, out ? outlen : 0, nullptr, nullptr);
+    return k < 0 ? -1 : k;
 }
 WCHAR *tt_a2w(const char *s, int len, unsigned cp)
 {
@@ -469,6 +488,12 @@ char *tt_a2u(const char *s, int len, unsigned cp)
 {
     if (!s) return nullptr;
     if (!conv_table(cp)) { size_t n = len < 0 ? strlen(s) : (size_t)len; char *r = (char *)malloc(n + 1); if (r) { memcpy(r, s, n); r[n] = 0; } return r; }
+    size_t n = len < 0 ? strlen(s) : (size_t)len;
+    if (n < 256) {   /* one allocation: the UTF-16 step on the stack */
+        WCHAR w[256];
+        int k = n ? tt_mb_to_utf16(cp, s, (int)n, w, 256) : 0;
+        if (k >= 0) return tt_w2u(w, k);
+    }
     WCHAR *w = tt_a2w(s, len, cp);
     char *r = w ? tt_w2u(w, -1) : nullptr;
     free(w);
@@ -629,6 +654,7 @@ void tt_codepage_init(const char *manifest, size_t manifest_len)
     tt_acp = acp;
     tt_oemcp = oem;
     tt_acp_table = acp == 65001 ? nullptr : tt_cp_find(acp);
+    tt_acp_ascii = !tt_acp_table || tt_acp_table->ascii;
     console_cp = console_out_cp = oem;
     extern void tt_crt_mbcs_startup(void);   /* msvcrt_mbcs.cpp: _mbctype follows the ANSI code page */
     tt_crt_mbcs_startup();
@@ -688,7 +714,7 @@ unsigned tt_console_cp(bool output) { return output ? console_out_cp : console_c
 static WINAPI BOOL tt_IsValidCodePage(UINT cp)
 {
     /* the pseudo code pages CP_ACP etc. are not code pages */
-    return cp == 65001 || cp == 65000 || cp == 42 || tt_cp_find(cp) != nullptr;
+    return cp == 65001 || cp == 65000 || tt_cp_find(cp) != nullptr;   /* CP_SYMBOL converts but is no installed code page (bug: TRUE) */
 }
 static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO_ *out)
 {
@@ -737,9 +763,10 @@ static inline const char *cp_prev(const cp_table *t, const char *start, const ch
     if (!start) return nullptr;
     /* a byte may be a lead or a trail byte: only walking from the start tells (and the walk stops
      * at a NUL); without lead bytes that is the first NUL before ptr - 1, else ptr - 1 */
-    if (!t || t->maxchar == 1) {
-        while (start + 1 < ptr && *start) start++;
-        return start;
+    if (!t || t->maxchar == 1) {   /* O(1) unless a NUL lies before (bug: a walk from start on every call) */
+        if (start + 1 >= ptr) return start;
+        const char *z = (const char *)memchr(start, 0, (size_t)(ptr - 1 - start));
+        return z ? z : ptr - 1;
     }
     while (*start && start < ptr) {
         const char *next = cp_next(t, start);

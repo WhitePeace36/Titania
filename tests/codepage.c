@@ -37,6 +37,11 @@ static void test_params(void)
     CHECK(mb2wc(1, 0, "abc", 3, w, 16) == 3);                     /* CP_OEMCP is fine */
     SetLastError(0xdeadbeef);
     CHECK(mb2wc(65002, 0, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* MB_PRECOMPOSED and MB_COMPOSITE together contradict each other (bug: accepted), on the ANSI code page too */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(1252, MB_PRECOMPOSED | MB_COMPOSITE, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(CP_ACP, MB_PRECOMPOSED | MB_COMPOSITE, "abc", 3, w, 16) == (GetACP() == 65001 ? 3 : 0) && (GetACP() == 65001 || GetLastError() == ERROR_INVALID_FLAGS));
     /* unknown flags on a table code page */
     SetLastError(0xdeadbeef);
     CHECK(mb2wc(1252, 0x10, "abc", 3, w, 16) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
@@ -274,8 +279,8 @@ static void test_cpinfo(void)
     static const UINT valid[] = { 437, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 864, 865, 866, 869, 874,
                                   932, 936, 949, 950, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 10000,
                                   20127, 20866, 21866, 28591, 28592, 28593, 28594, 28595, 28596, 28597, 28598, 28599,
-                                  28603, 28605, 65001, 42 };
-    static const UINT invalid[] = { 0, 1, 2, 3, 12345, 65002, 0xffff, 0x10000 + 1252 };
+                                  28603, 28605, 65001 };
+    static const UINT invalid[] = { 0, 1, 2, 3, 12345, 65002, 0xffff, 0x10000 + 1252, 42 /* CP_SYMBOL converts, but is no code page */ };
     unsigned i;
     for (i = 0; i < sizeof valid / sizeof valid[0]; i++) if (!IsValidCodePage(valid[i])) { printf("FAIL IsValidCodePage(%u)\n", valid[i]); fails++; }
     for (i = 0; i < sizeof invalid / sizeof invalid[0]; i++) if (IsValidCodePage(invalid[i])) { printf("FAIL !IsValidCodePage(%u)\n", invalid[i]); fails++; }
