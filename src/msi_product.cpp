@@ -349,7 +349,10 @@ void unregister_product(Package *p)
     reg_delete_tree(root, products_key(m) + sq);
     reg_delete_tree(root, features_key(m) + sq);
     reg_delete_tree(root, userdata(m) + u"Products\\" + sq);
-    reg_delete_tree(root, UNINSTALL + pc, package_64bit(p) ? REG_VIEW64 : REG_VIEW32);
+    /* in both views: a prefix migrated to the WOW64 views keeps a copy of a 32-bit package's key in the
+     * 64-bit view, and a ProductCode's key belongs to this product alone */
+    reg_delete_tree(root, UNINSTALL + pc, REG_VIEW64);
+    reg_delete_tree(root, UNINSTALL + pc, REG_VIEW32);
     ustr uc = squash_guid(p->prop(u"UpgradeCode"));
     if (!uc.empty()) {
         reg_delete_value(root, upgrade_key(m) + uc, sq);

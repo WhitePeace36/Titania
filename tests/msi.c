@@ -871,10 +871,20 @@ static void test_install(const char *pkg, const char *pkg2)
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     /* uninstall through the API */
     CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    /* bug: a prefix migrated to the WOW64 views has a stale copy of the Uninstall key in the other view;
+     * uninstall removed only the one in the package's view. A ProductCode's key belongs to that product. */
+    for (int i = 0; i < 2; i++) {
+        HKEY k;
+        CHECK(!RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, 0, NULL, 0,
+                               KEY_ALL_ACCESS | (i ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL));
+        RegSetValueExA(k, "TitaniaStale", 0, REG_SZ, (const BYTE *)"x", 2);
+        RegCloseKey(k);
+    }
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
     CHECK(!exists(inst));
-    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
+    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "TitaniaStale", buf, sizeof buf));
+    CHECK(!reg_str32(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "TitaniaStale", buf, sizeof buf));
     MsiEnableLogA(0, NULL, 0);
     reg_delete_tree32("Software\\TitaniaMsiTestPre");
 }
