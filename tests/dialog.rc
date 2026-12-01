@@ -19,3 +19,8 @@ CAPTION "No font"
 BEGIN
     PUSHBUTTON      "OK", IDOK, 25, 30, 50, 14
 END
+STRINGTABLE
+BEGIN
+    200 "Resource text"
+    201 "Resource caption"
+END

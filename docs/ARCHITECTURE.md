@@ -471,6 +471,13 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal
   dialog would. Without a portal the dialogs fail (CDERR_DIALOGFAILURE, E_FAIL).
+- **Message boxes** (`src/msgbox.cpp`): `MessageBox(Ex/Timeout/Indirect)` is a modal dialog (#32770)
+  built from a template like Windows' own (text static 0xFFFF, icon static 20, the MB_TYPEMASK buttons
+  with their IDs, MB_DEFBUTTONn, MB_HELP, Ctrl+C copies the box as text, IDTIMEOUT), so it gets the
+  dialog's xdg_dialog_v1 modality. Policy for runs nobody can answer, shared with SHMessageBoxCheck
+  (`tt_msgbox_auto`): without a compositor or with `TITANIA_MSGBOX=auto` the box is logged and
+  answered at once (IDOK/IDYES/IDIGNORE/IDCANCEL for retry-cancel/IDCONTINUE); `TITANIA_MSGBOX=dialog`
+  shows it anyway. The test runner sets `auto`.
 - **Atoms** (`src/atom.cpp`): local atom tables (`AddAtom`, `RtlCreateAtomTable`) belong to the
   process; the global atom table (`GlobalAddAtom`, `NtAddAtom`) and the user atom table
   (`RegisterWindowMessage`, `RegisterClipboardFormat`) belong to the session, as on Windows: both

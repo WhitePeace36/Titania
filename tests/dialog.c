@@ -109,9 +109,194 @@ static LRESULT CALLBACK count_settext(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return CallWindowProcW(old_static, h, m, wp, lp);
 }
 
-int main(void)
+/* ---- MessageBox: a real modal dialog (TITANIA_MSGBOX=dialog), driven from a thread timer that runs
+ * in the box's modal loop. Bug: MessageBox was a stub that logged and answered IDOK/IDYES at once. ---- */
+static struct {
+    const WCHAR *caption;
+    int action;                /* 0: click `button`, 1: WM_CLOSE then click `button`, 2: WM_CLOSE only, 3: Help, then `button` */
+    int button;
+    HWND owner;                /* expected disabled while the box is up */
+    HWND box, focus;
+    int focus_id;              /* the focused control's ID (-1: not one of the box's) */
+    BOOL seen, owner_disabled, open_after_close;
+    DWORD exstyle, style;
+    WCHAR text[256], cls[32], icon_seen;
+    int has[12];               /* IDOK..IDCONTINUE present */
+    WCHAR clip[512];
+} mb;
+static int help_seen;
+static LRESULT CALLBACK help_owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_HELP && ((HELPINFO *)lp)->iCtrlId == IDHELP) help_seen++;
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void CALLBACK mb_timer(HWND h, UINT msg, UINT_PTR id, DWORD t)
+{
+    HWND d = FindWindowW(L"#32770", mb.caption);
+    if (!d || mb.seen) return;
+    KillTimer(NULL, id);
+    mb.seen = TRUE; mb.box = d;
+    mb.focus = GetFocus();
+    mb.focus_id = mb.focus && GetParent(mb.focus) == d ? GetDlgCtrlID(mb.focus) : -1;
+    mb.owner_disabled = mb.owner && !IsWindowEnabled(mb.owner);
+    mb.exstyle = GetWindowLongW(d, GWL_EXSTYLE); mb.style = GetWindowLongW(d, GWL_STYLE);
+    GetClassNameW(d, mb.cls, 32);
+    mb.text[0] = 0; GetWindowTextW(GetDlgItem(d, 0xFFFF), mb.text, 256);
+    mb.icon_seen = GetDlgItem(d, 20) != NULL;
+    for (int i = 1; i < 12; i++) mb.has[i] = GetDlgItem(d, i) != NULL;
+    if (mb.action == 4) {   /* Ctrl+C on the focused button, then OK */
+        OpenClipboard(NULL); EmptyClipboard(); CloseClipboard();
+        keybd_event(VK_CONTROL, 0x1D, 0, 0);
+        SendMessageW(GetFocus(), WM_KEYDOWN, 'C', 0x002E0001);
+        keybd_event(VK_CONTROL, 0x1D, KEYEVENTF_KEYUP, 0);
+        mb.clip[0] = 0;
+        if (OpenClipboard(NULL)) {
+            HANDLE g = GetClipboardData(CF_UNICODETEXT);
+            WCHAR *p = g ? GlobalLock(g) : NULL;
+            if (p) { lstrcpynW(mb.clip, p, 512); GlobalUnlock(g); }
+            CloseClipboard();
+        }
+    }
+    if (mb.action == 1 || mb.action == 2) { SendMessageW(d, WM_CLOSE, 0, 0); SendMessageW(d, WM_KEYDOWN, VK_ESCAPE, 0); pump(); mb.open_after_close = IsWindow(d) && IsWindowVisible(d); }
+    if (mb.action == 3) SendMessageW(GetDlgItem(d, IDHELP), BM_CLICK, 0, 0);
+    if (mb.action != 2) SendMessageW(GetDlgItem(d, mb.button), BM_CLICK, 0, 0);
+}
+static int mb_run(const WCHAR *text, const WCHAR *caption, UINT type, HWND owner, int action, int button)
+{
+    memset(&mb, 0, sizeof mb);
+    mb.caption = caption; mb.action = action; mb.button = button; mb.owner = owner;
+    SetTimer(NULL, 0, 20, mb_timer);
+    return MessageBoxW(owner, text, caption, type);
+}
+static int refuse_create(int c, WPARAM w, LPARAM l) { return c == HCBT_CREATEWND; }
+static LRESULT CALLBACK cbt_refuse(int c, WPARAM w, LPARAM l) { return refuse_create(c, w, l) ? 1 : CallNextHookEx(NULL, c, w, l); }
+static int creates;
+static LRESULT CALLBACK cbt_count(int c, WPARAM w, LPARAM l) { if (c == HCBT_CREATEWND) creates++; return CallNextHookEx(NULL, c, w, l); }
+static void test_msgbox_auto(void)
+{
+    /* TITANIA_MSGBOX=auto: logged and answered at once, nothing created; the errors stay */
+    HHOOK hk = SetWindowsHookExW(WH_CBT, cbt_count, NULL, GetCurrentThreadId());
+    creates = 0;
+    CHECK(MessageBoxW(NULL, L"t", L"auto", MB_OK) == IDOK);
+    CHECK(MessageBoxW(NULL, L"t", L"auto", MB_OKCANCEL | MB_DEFBUTTON2) == IDOK);
+    CHECK(MessageBoxW(NULL, L"t", L"auto", MB_ABORTRETRYIGNORE) == IDIGNORE);
+    CHECK(MessageBoxW(NULL, L"t", L"auto", MB_YESNOCANCEL) == IDYES);
+    CHECK(MessageBoxW(NULL, L"t", L"auto", MB_YESNO) == IDYES);
+    CHECK(MessageBoxW(NULL, L"t", L"auto", MB_RETRYCANCEL) == IDCANCEL);   /* a retry loop ends */
+    CHECK(MessageBoxA(NULL, "t", "auto", MB_CANCELTRYCONTINUE) == IDCONTINUE);
+    CHECK(creates == 0);
+    UnhookWindowsHookEx(hk);
+    SetLastError(0);
+    CHECK(MessageBoxW(NULL, L"t", L"auto", 7) == 0 && GetLastError() == ERROR_INVALID_MSGBOX_STYLE);
+    SetLastError(0);
+    CHECK(MessageBoxW((HWND)(ULONG_PTR)0xdead0, L"t", L"auto", MB_OK) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    if (!fails) printf("MSGBOX AUTO OK\n");
+}
+static void test_msgbox(void)
+{
+    WNDCLASSW wc = { 0, help_owner_proc, 0, 0, inst, NULL, NULL, NULL, NULL, L"MbOwner" };
+    RegisterClassW(&wc);
+    HWND owner = CreateWindowExW(0, L"MbOwner", L"mb owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, NULL, NULL, inst, NULL);
+    const DWORD considered = WS_EX_CONTROLPARENT | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+
+    /* MB_OKCANCEL with an icon and an owner: the controls, IDs and styles Windows has; the owner is
+     * disabled while it is up; Cancel gives IDCANCEL */
+    CHECK(mb_run(L"Text", L"MB one", MB_OKCANCEL | MB_ICONQUESTION, owner, 0, IDCANCEL) == IDCANCEL);
+    CHECK(mb.seen && !wcscmp(mb.cls, L"#32770") && !wcscmp(mb.text, L"Text") && mb.icon_seen);
+    CHECK(mb.has[IDOK] && mb.has[IDCANCEL] && !mb.has[IDYES] && !mb.has[IDNO] && !mb.has[IDABORT] && !mb.has[IDHELP]);
+    CHECK((mb.exstyle & considered) == (WS_EX_CONTROLPARENT | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME));
+    CHECK((mb.style & (WS_POPUP | WS_CAPTION | WS_SYSMENU)) == (WS_POPUP | WS_CAPTION | WS_SYSMENU));
+    CHECK(mb.owner_disabled && IsWindowEnabled(owner) && !IsWindow(mb.box));
+    CHECK(mb.focus_id == IDOK);   /* MB_DEFBUTTON1 */
+    /* the default button has the focus: MB_DEFBUTTON2 on MB_YESNO is No; no icon without MB_ICON* */
+    memset(&mb, 0, sizeof mb);
+    {
+        mb.caption = L"MB two"; mb.action = 0; mb.button = IDYES;
+        SetTimer(NULL, 0, 20, mb_timer);
+        int r = MessageBoxW(NULL, L"Second", L"MB two", MB_YESNO | MB_DEFBUTTON2);
+        CHECK(r == IDYES && mb.seen && !mb.icon_seen && mb.has[IDYES] && mb.has[IDNO] && !mb.has[IDCANCEL] && !mb.has[IDOK]);
+        CHECK(mb.focus_id == IDNO);
+    }
+    /* no Cancel button: the close box and Escape do nothing (MB_YESNO, MB_ABORTRETRYIGNORE) */
+    CHECK(mb_run(L"t", L"MB three", MB_YESNO, NULL, 1, IDNO) == IDNO && mb.open_after_close);
+    CHECK(mb_run(L"t", L"MB ari", MB_ABORTRETRYIGNORE | MB_DEFBUTTON3, NULL, 1, IDRETRY) == IDRETRY && mb.open_after_close);
+    CHECK(mb.has[IDABORT] && mb.has[IDRETRY] && mb.has[IDIGNORE] && mb.focus_id == IDIGNORE);
+    /* a lone OK button: closing gives IDOK; with Cancel: IDCANCEL */
+    CHECK(mb_run(L"t", L"MB ok", MB_OK, NULL, 2, 0) == IDOK);
+    CHECK(mb_run(L"t", L"MB ync", MB_YESNOCANCEL, NULL, 2, 0) == IDCANCEL);
+    CHECK(mb_run(L"t", L"MB rc", MB_RETRYCANCEL, NULL, 0, IDRETRY) == IDRETRY && mb.has[IDRETRY] && mb.has[IDCANCEL]);
+    CHECK(mb_run(L"t", L"MB ctc", MB_CANCELTRYCONTINUE, NULL, 0, IDTRYAGAIN) == IDTRYAGAIN && mb.has[IDCONTINUE] && mb.has[IDCANCEL]);
+    /* MB_DEFBUTTON4 beyond the buttons: the first */
+    CHECK(mb_run(L"t", L"MB def4", MB_OKCANCEL | MB_DEFBUTTON4, NULL, 0, IDOK) == IDOK && mb.focus_id == IDOK);
+    /* topmost: MB_SYSTEMMODAL (no WS_EX_DLGMODALFRAME) and MB_TOPMOST */
+    CHECK(mb_run(L"t", L"MB sys", MB_OKCANCEL | MB_SYSTEMMODAL, NULL, 0, IDCANCEL) == IDCANCEL);
+    CHECK((mb.exstyle & considered) == (WS_EX_CONTROLPARENT | WS_EX_WINDOWEDGE | WS_EX_TOPMOST));
+    CHECK(mb_run(L"t", L"MB top", MB_OKCANCEL | MB_TOPMOST, NULL, 0, IDCANCEL) == IDCANCEL);
+    CHECK((mb.exstyle & considered) == (WS_EX_CONTROLPARENT | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_TOPMOST));
+    /* MB_TASKMODAL without an owner: the thread's windows are disabled meanwhile */
+    CHECK(mb_run(L"t", L"MB task", MB_OK | MB_TASKMODAL, NULL, 0, IDOK) == IDOK);
+    mb.owner = owner;
+    memset(&mb, 0, sizeof mb); mb.caption = L"MB task2"; mb.button = IDOK; mb.owner = owner;
+    SetTimer(NULL, 0, 20, mb_timer);
+    CHECK(MessageBoxW(NULL, L"t", L"MB task2", MB_OK | MB_TASKMODAL) == IDOK && mb.owner_disabled && IsWindowEnabled(owner));
+    /* MB_HELP: a Help button that sends WM_HELP to the owner and does not close the box */
+    help_seen = 0;
+    CHECK(mb_run(L"t", L"MB help", MB_OK | MB_HELP, owner, 3, IDOK) == IDOK && mb.has[IDHELP] && help_seen == 1);
+    /* Ctrl+C: Windows' text form on the clipboard */
+    CHECK(mb_run(L"Line one\nLine two", L"MB copy", MB_YESNOCANCEL, NULL, 4, IDNO) == IDNO);
+    CHECK(!wcscmp(mb.clip, L"---------------------------\r\nMB copy\r\n---------------------------\r\nLine one\r\nLine two\r\n"
+                           L"---------------------------\r\nYes   No   Cancel   \r\n---------------------------\r\n"));
+    /* no caption: "Error"; the narrow and Ex entry points */
+    CHECK(mb_run(NULL, L"Error", MB_OK, NULL, 0, IDOK) == IDOK && mb.seen && mb.text[0] == 0);
+    memset(&mb, 0, sizeof mb); mb.caption = L"MB narrow"; mb.button = IDCANCEL;
+    SetTimer(NULL, 0, 20, mb_timer);
+    {
+        WCHAR want[32]; MultiByteToWideChar(CP_ACP, 0, "Narrow \xe4", -1, want, 32);   /* the ANSI code page, as MessageBoxA's */
+        CHECK(MessageBoxExA(NULL, "Narrow \xe4", "MB narrow", MB_OKCANCEL, 0) == IDCANCEL && mb.seen && !wcscmp(mb.text, want));
+    }
+    /* MessageBoxIndirect: text and caption from string resources, MB_USERICON */
+    {
+        MSGBOXPARAMSW p = { sizeof p, NULL, inst, MAKEINTRESOURCEW(200), MAKEINTRESOURCEW(201), MB_OK | MB_USERICON, (LPCWSTR)IDI_APPLICATION, 0, NULL, 0 };
+        memset(&mb, 0, sizeof mb); mb.caption = L"Resource caption"; mb.button = IDOK;
+        SetTimer(NULL, 0, 20, mb_timer);
+        CHECK(MessageBoxIndirectW(&p) == IDOK && mb.seen && !wcscmp(mb.text, L"Resource text"));
+        MSGBOXPARAMSA pa = { sizeof pa, NULL, NULL, "Indirect A", "MB indA", MB_OKCANCEL, NULL, 0, NULL, 0 };
+        memset(&mb, 0, sizeof mb); mb.caption = L"MB indA"; mb.button = IDCANCEL;
+        SetTimer(NULL, 0, 20, mb_timer);
+        CHECK(MessageBoxIndirectA(&pa) == IDCANCEL && mb.seen && !wcscmp(mb.text, L"Indirect A"));
+    }
+    /* MessageBoxTimeout: IDTIMEOUT when nobody answers */
+    {
+        int (WINAPI *pTimeoutW)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "MessageBoxTimeoutW");
+        int (WINAPI *pTimeoutA)(HWND, LPCSTR, LPCSTR, UINT, WORD, DWORD) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "MessageBoxTimeoutA");
+        CHECK(pTimeoutW && pTimeoutA);
+        if (pTimeoutW && pTimeoutA) {
+            DWORD t0 = GetTickCount();
+            CHECK(pTimeoutW(NULL, L"t", L"MB timeout", MB_OK, 0, 150) == 32000 /* IDTIMEOUT */);
+            CHECK(GetTickCount() - t0 >= 100);
+            memset(&mb, 0, sizeof mb); mb.caption = L"MB timeoutA"; mb.button = IDOK;
+            SetTimer(NULL, 0, 20, mb_timer);
+            CHECK(pTimeoutA(NULL, "t", "MB timeoutA", MB_OK, 0, 60000) == IDOK && mb.seen);
+        }
+    }
+    /* errors: an unknown type, an owner that is no window, a box a CBT hook refuses */
+    SetLastError(0);
+    CHECK(MessageBoxW(NULL, L"t", L"bad", 7) == 0 && GetLastError() == ERROR_INVALID_MSGBOX_STYLE);
+    SetLastError(0);
+    CHECK(MessageBoxW((HWND)(ULONG_PTR)0xdead0, L"t", L"bad", MB_OK) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    HHOOK hk = SetWindowsHookExW(WH_CBT, cbt_refuse, NULL, GetCurrentThreadId());
+    CHECK(MessageBoxW(NULL, L"t", L"refused", MB_OK) == 0);
+    UnhookWindowsHookEx(hk);
+    CHECK(MessageBoxIndirectW(NULL) == 0);
+    DestroyWindow(owner);
+    if (!fails) printf("MSGBOX OK\n");
+}
+
+int main(int argc, char **argv)
 {
     inst = GetModuleHandleW(NULL);
+    if (argc > 1 && !strcmp(argv[1], "msgbox")) { test_msgbox(); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "msgbox-auto")) { test_msgbox_auto(); return fails; }
     HWND top = CreateWindowExW(0, L"STATIC", L"owner", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, inst, NULL);
     CHECK(top != NULL);
 

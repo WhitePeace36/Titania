@@ -598,8 +598,7 @@ static void test_icon_wayland(void)
 }
 
 /* owned windows: the owner's toplevel is the xdg parent; dialogs and windows with a disabled owner get
- * an xdg_dialog_v1, modal while the owner is disabled (DialogBox; Titania's MessageBox is still a stub
- * that only logs, a real one built on DialogBox gets the same) */
+ * an xdg_dialog_v1, modal while the owner is disabled (DialogBox, and MessageBox, which is built on it) */
 static HWND dlg_owner;
 static int dlg_seen = -1;
 static INT_PTR CALLBACK dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)

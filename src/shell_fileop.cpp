@@ -1,6 +1,6 @@
 /*
  * Odds and ends installers need (NSIS, Inno, MSI front ends):
- *   user32: CharPrevW (the A ones are in codepage.cpp), MessageBoxIndirect, the dialog-item helpers (GetDlgItem,
+ *   user32: CharPrevW (the A ones are in codepage.cpp), the dialog-item helpers (GetDlgItem,
  *           Get/SetDlgItemText/Int, SendDlgItemMessage, CheckDlgButton, IsDlgButtonChecked);
  *   kernel32: GetDiskFreeSpace;
  *   shell32: SHFileOperation (copy/move/delete/rename of double-NUL lists, recursive, wildcards in
@@ -26,38 +26,6 @@ static WINAPI LPWSTR tt_CharPrevW(LPCWSTR start, LPCWSTR cur)
     const WCHAR *p = cur - 1;
     if (p > start && p[0] >= 0xDC00 && p[0] <= 0xDFFF && p[-1] >= 0xD800 && p[-1] <= 0xDBFF) p--;   /* surrogate pair */
     return (LPWSTR)p;
-}
-/* ------------------------------------------------------------------ MessageBoxIndirect */
-
-typedef struct { UINT cbSize; HWND hwndOwner; HINSTANCE hInstance; LPCWSTR lpszText, lpszCaption; DWORD dwStyle; LPCWSTR lpszIcon;
-                 DWORD_PTR dwContextHelpId; void *lpfnMsgBoxCallback; DWORD dwLanguageId; } MSGBOXPARAMSW_;
-static const WCHAR *res_string(HINSTANCE inst, LPCWSTR s, WCHAR *buf, int n)
-{
-    if ((uintptr_t)s >> 16 || !s) return s;
-    typedef int (WINAPI *ls_t)(HINSTANCE, UINT, LPWSTR, int);
-    buf[0] = 0;
-    api<ls_t>("user32", "LoadStringW")(inst, (UINT)(uintptr_t)s, buf, n);
-    return buf;
-}
-static WINAPI int tt_MessageBoxIndirectW(const MSGBOXPARAMSW_ *p)
-{
-    if (!p) return 0;
-    WCHAR t[1024], c[256];
-    typedef int (WINAPI *mb_t)(HWND, LPCWSTR, LPCWSTR, UINT);
-    return api<mb_t>("user32", "MessageBoxW")(p->hwndOwner, res_string(p->hInstance, p->lpszText, t, 1024),
-                                               res_string(p->hInstance, p->lpszCaption, c, 256), p->dwStyle & ~0x80u /* MB_USERICON */);
-}
-static WINAPI int tt_MessageBoxIndirectA(const MSGBOXPARAMSW_ *p)
-{
-    if (!p) return 0;
-    MSGBOXPARAMSW_ w = *p;
-    WCHAR *t = (uintptr_t)p->lpszText >> 16 ? tt_acp2w((const char *)p->lpszText, -1) : NULL;
-    WCHAR *c = (uintptr_t)p->lpszCaption >> 16 ? tt_acp2w((const char *)p->lpszCaption, -1) : NULL;
-    if (t) w.lpszText = t;
-    if (c) w.lpszCaption = c;
-    int r = tt_MessageBoxIndirectW(&w);
-    free(t); free(c);
-    return r;
 }
 
 /* ------------------------------------------------------------------ dialog items */
@@ -284,7 +252,7 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 /* SHBrowseForFolder: comdlg.cpp (the portal's folder picker) */
 
 TT_EXPORTS("user32", installer_user,
-    TT_X(CharPrevW), TT_X(MessageBoxIndirectW), TT_X(MessageBoxIndirectA),
+    TT_X(CharPrevW),
     TT_X(GetDlgItem), TT_X(SendDlgItemMessageW), TT_X(SendDlgItemMessageA), TT_X(SetDlgItemTextW), TT_X(SetDlgItemTextA),
     TT_X(GetDlgItemTextW), TT_X(GetDlgItemTextA), TT_X(GetDlgItemInt), TT_X(SetDlgItemInt), TT_X(CheckDlgButton), TT_X(IsDlgButtonChecked))
 TT_EXPORTS("kernel32", installer_k32, TT_X(GetDiskFreeSpaceW), TT_X(GetDiskFreeSpaceA))

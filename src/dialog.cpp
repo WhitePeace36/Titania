@@ -402,6 +402,11 @@ HWND create(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM pa
     if (send(h, WM_INITDIALOG_, (WPARAM)first, param) && is_window(h)) {
         HWND f = next_tab(h, nullptr, false);
         if (f && is_window(f)) focus_control(h, f);
+    } else if (is_window(h)) {
+        /* FALSE: the procedure set the focus itself; it is the control activation restores (bug: the
+         * first tab stop got it back when the dialog was shown: MessageBox's MB_DEFBUTTON2 lost) */
+        HWND f = get_focus();
+        if (f && is_child(h, f)) d->focus = f;
     }
     if (!is_window(h)) return nullptr;
     if (show && !d->ended) show_window(h, 5 /* SW_SHOW */);

@@ -19,7 +19,8 @@ export TITANIA_BUNDLED=0
 export TITANIA_SHORTCUTS=0
 # no automatic VC++ redistributable install into the test prefixes (tests/vcredist.sh tests it)
 export TITANIA_VCREDIST=0
-# message boxes answer themselves (src/user32.cpp tt_msgbox_auto): no test waits on a box, with or without a compositor
+# message boxes answer themselves (src/user32.cpp tt_msgbox_auto, MessageBox and SHMessageBoxCheck alike): no test
+# waits on a box, with or without a compositor; the msgbox tests ask for the dialog with TITANIA_MSGBOX=dialog
 export TITANIA_MSGBOX=auto
 # the locale tests expect an en-US user (the default locale otherwise follows LC_ALL/LC_TIME/LANG)
 export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
@@ -118,6 +119,8 @@ rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
+run "MessageBox (a modal dialog: buttons, icons, default button, modality, topmost, Ctrl+C, Help, timeout, errors)" "MSGBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
+run "MessageBox answered at once without a compositor or with TITANIA_MSGBOX=auto" "MSGBOX AUTO OK" env -u WAYLAND_DISPLAY -u TITANIA_MSGBOX TITANIA_STRICT=1 ../titania dialog.exe msgbox-auto
 run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details, drivers, format/tag/filter enumeration)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input/aux without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
@@ -476,6 +479,8 @@ remote_tests() {
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
+    run "MessageBox on Wayland (a modal xdg dialog of its owner)" "MSGBOX OK" env TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
+    run "MessageBox with TITANIA_MSGBOX=auto on Wayland: answered at once" "MSGBOX AUTO OK" env TITANIA_STRICT=1 TITANIA_MSGBOX=auto ../titania dialog.exe msgbox-auto
     run "combobox on Wayland (the drop-down list as an xdg_popup)" "COMBOBOX OK" env TITANIA_STRICT=1 ../titania combobox.exe
     run "windows shown, hidden and shown again, painted at once (no buffer before the configure)" "^RESHOW CLEAN" sh -c 'o=$(../titania repaint.exe reshow 2>&1); echo "$o"; echo "$o" | grep -q "RESHOW OK" && ! echo "$o" | grep -q "error 3\|connection lost\|never been configured" && echo RESHOW CLEAN'
     run "repaint on Wayland (invalidation, keys to the focus window)" "REPAINT OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe

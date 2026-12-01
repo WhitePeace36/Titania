@@ -5135,19 +5135,6 @@ bool tt_msgbox_auto(void)
     free(k);
     return v >= 0 ? v == 1 : !tt_wl_available();
 }
-static WINAPI int tt_MessageBoxW(HWND h, LPCWSTR text, LPCWSTR cap, UINT type)
-{
-    (void)h;
-    char *t = tt_w2u(text ? text : (LPCWSTR)u"", -1), *c = tt_w2u(cap ? cap : (LPCWSTR)u"", -1);
-    tt_log("MessageBox [%s]: %s\n", c, t);
-    if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(300); }   /* the calls that led to the message */
-    free(t); free(c);
-    /* return the affirmative default: IDOK / IDYES */
-    switch (type & 0xF) { case 4: case 3: return 6; case 2: return 5; default: return 1; }
-}
-static WINAPI int tt_MessageBoxA(HWND h, LPCSTR text, LPCSTR cap, UINT type) { WCHAR *t = tt_acp2w(text ? text : "", -1), *c = tt_acp2w(cap ? cap : "", -1); int r = tt_MessageBoxW(h, t, c, type); free(t); free(c); return r; }
-static WINAPI int tt_MessageBoxExW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, WORD l) { (void)l; return tt_MessageBoxW(h, t, c, ty); }
-static WINAPI int tt_MessageBoxTimeoutW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, WORD l, DWORD ms) { (void)l; (void)ms; return tt_MessageBoxW(h, t, c, ty); }
 static WINAPI BOOL tt_MessageBeep(UINT t) { (void)t; return TRUE; }
 static WINAPI HANDLE tt_SetWinEventHook(DWORD a, DWORD b, HMODULE m, void *f, DWORD p, DWORD t, DWORD fl) { (void)a; (void)b; (void)m; (void)f; (void)p; (void)t; (void)fl; return (HANDLE)(uintptr_t)0x4B01; }
 static WINAPI BOOL tt_UnhookWinEvent(HANDLE h) { (void)h; return TRUE; }
@@ -5637,7 +5624,7 @@ TT_EXPORTS("user32", user32,
     TT_X(GetWindowDpiHostingBehavior), TT_X(LogicalToPhysicalPointForPerMonitorDPI), TT_X(PhysicalToLogicalPointForPerMonitorDPI),
     TT_X(LogicalToPhysicalPoint), TT_X(PhysicalToLogicalPoint),
     TT_X(GetSystemMetrics), TT_X(GetSystemMetricsForDpi), TT_X(SystemParametersInfoW), TT_X(SystemParametersInfoA), TT_X(SystemParametersInfoForDpi),
-    TT_X(MessageBoxW), TT_X(MessageBoxA), TT_X(MessageBoxExW), TT_X(MessageBoxTimeoutW), TT_X(MessageBeep),
+    TT_X(MessageBeep),
     TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx), TT_X(SetWinEventHook), TT_X(UnhookWinEvent),
     TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
    
