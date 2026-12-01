@@ -1296,7 +1296,24 @@ static CDECL int tt_wctob(WCHAR c) { return c < 0x80 ? c : -1; }
 
 static CDECL int64_t tt__time64(int64_t *t) { int64_t v = time(NULL); if (t) *t = v; return v; }
 static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)time(NULL); if (t) *t = v; return v; }
-static CDECL int32_t tt_clock(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); static int64_t start; int64_t ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; if (!start) start = ms; return (int32_t)(ms - start); }
+/* clock(): milliseconds (CLOCKS_PER_SEC is 1000) of QueryPerformanceCounter's clock since the first call. The
+ * UCRT's is QPC since the CRT started, msvcrt.dll's the system time since the process started: both keep
+ * counting while the machine is suspended, like QPC and GetTickCount (bug: CLOCK_MONOTONIC, which stops; a
+ * program timing with clock() and QPC disagreed by the suspended time after a resume). One function serves
+ * both CRTs here; neither follows wall clock changes.
+ * Bug: the start was a plain static written without synchronisation (two first calls from two threads could
+ * take different starts). */
+static CDECL int32_t tt_clock(void)
+{
+    static uint64_t start;   /* 0: not taken yet; QPC is never 0 */
+    uint64_t now = tt_qpc_100ns(), s = __atomic_load_n(&start, __ATOMIC_RELAXED);
+    if (__builtin_expect(!s, 0)) {
+        uint64_t expect = 0;
+        s = __atomic_compare_exchange_n(&start, &expect, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? now : expect;
+        if (now < s) now = s;
+    }
+    return (int32_t)((now - s) / 10000);
+}
 /* ---- the time zone, as the Windows CRT keeps it ----
  * Until the first _tzset (or the first conversion that needs it: localtime, mktime, strftime %Z, _ftime)
  * the globals hold the CRT's built-in Pacific defaults, as in msvcrt.dll and the UCRT. _tzset reads TZ

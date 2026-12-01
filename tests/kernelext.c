@@ -1,6 +1,7 @@
 /* kernel32 additions found by scanning real software: heap/CRT interop, toolhelp, psapi, thread
  * pool, date/time formatting, time zones, links, process memory, CRT directory enumeration. */
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <io.h>
@@ -1290,6 +1291,8 @@ static void test_tick_suspend(int live)
     /* before the "resume": no gap */
     CHECK(check_suspend_gap(0, 1) == 0);
     LARGE_INTEGER c, c_start;
+    /* the CRT's clock() counts the suspend too (the UCRT's is QPC, msvcrt's the system time; bug: CLOCK_MONOTONIC) */
+    clock_t ck_start = clock();
     QueryPerformanceCounter(&c_start);
     /* across it: the interrupt-time clocks and QPC jump by ten minutes at once, together (GetTickCount64 read
      * between two QPC readings is never outside them, also in the iteration the resume falls into) and never
@@ -1325,6 +1328,12 @@ static void test_tick_suspend(int live)
     CHECK(back == 0 && jumped_t == 1 && jumped_page == 1 && jumped_qit == 1 && jumped_ub == 0);
     CHECK(jumped_q == 1 && apart == 0);
     CHECK((ULONGLONG)(c.QuadPart - c_start.QuadPart) >= gap);
+    {
+        LARGE_INTEGER q0, q1; QueryPerformanceCounter(&q0); clock_t ck = clock(); QueryPerformanceCounter(&q1);
+        LONGLONG ms = (LONGLONG)(ck - ck_start) * 1000 / CLOCKS_PER_SEC;
+        CHECK(CLOCKS_PER_SEC == 1000 && ck_start >= 0);
+        CHECK(ms >= 600000 && ms + 2 >= (q0.QuadPart - c_start.QuadPart) / 10000 && ms <= (q1.QuadPart - c_start.QuadPart) / 10000 + 2);
+    }
     if (back || jumped_t != 1 || jumped_page != 1 || jumped_qit != 1 || jumped_ub || jumped_q != 1 || apart)
         printf("back %d, jumps: tick %d page %d qit %d qpc %d unbiased %d (largest unbiased step %llu), tick outside QPC %d times\n", back, jumped_t, jumped_page, jumped_qit, jumped_q, jumped_ub, max_ub_step, apart);
     /* after it: every clock agrees with the gap (the updater measures the new bias at its next tick) */
