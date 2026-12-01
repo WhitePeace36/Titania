@@ -75,6 +75,26 @@ rm -rf "$C"; urls missing.exe; P=$T/offline
 inst "$P"; rc=$?
 ck "offline without cache" '[ $rc -ne 0 ] && grep -q "the download failed (offline?" "$T/out" && state "$P" failed'
 
+# review 73a F7: vc2015 (an unpinned "latest" link) takes no installer older than 14.0, downloaded or cached. old.exe is
+# the fake with FileVersion 9.0.30729.0, signed like good.exe.
+python3 -I -c "
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+o = d.find(bytes.fromhex('bd04effe'))
+struct.pack_into('<IIII', d, o + 8, 9 << 16, 30729 << 16, 9 << 16, 30729 << 16)
+open(sys.argv[2], 'wb').write(d)" "$F" "$T/old_unsigned.exe" && sign "$T/old_unsigned.exe" "$S/old.exe" --ca "$T/ca"
+rm -rf "$C"; urls old.exe; P=$T/floor1
+inst "$P"; rc=$?
+ck "a downloaded installer older than the floor is refused" '[ $rc -ne 0 ] && grep -q "the downloaded installer is version 9.0.30729.0, older than 14.0" "$T/out" && [ ! -e "$C/vc_redist.x64.exe" ] && [ ! -e "$P/drive_c/vcfake_x64.txt" ]'
+# the floor-bypass bug: a cached installer was taken on its signature and .meta checksum alone
+mkdir -p "$C"; for a in x64 x86; do cp "$S/old.exe" "$C/vc_redist.$a.exe"
+    printf 'sha256=%s\nversion=14.99.12345.0\nchecked=%s\nurl=x\n' "$(sha256sum "$S/old.exe" | cut -c1-64)" "$(date +%s)" >"$C/vc_redist.$a.exe.meta"; done
+urls missing.exe; P=$T/floor2
+inst "$P"; rc=$?
+ck "a cached installer older than the floor is refused and removed" '[ $rc -ne 0 ] && grep -q "x64: the cached installer is version 9.0.30729.0, older than 14.0; removing it" "$T/out" &&
+    [ ! -e "$C/vc_redist.x64.exe" ] && [ ! -e "$P/drive_c/vcfake_x64.txt" ] && ! grep -q "using the cached installer" "$T/out"'
+rm -rf "$C"
+
 # an installer that fails: its exit code is the reason
 urls good.exe; P=$T/fail
 VCFAKE_EXIT=1603 "$R" --install-vcredist "$P" >"$T/out" 2>&1; rc=$?

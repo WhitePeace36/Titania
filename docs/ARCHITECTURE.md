@@ -790,7 +790,7 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
   pin (`-` drops the pin of an overridden URL only; every override is logged); `TITANIA_VCREDIST_TEST_ROOT`
   replaces the roots for the tests' fixtures, only with `TITANIA_TEST_HOOKS=1`. The signer's O and CN
   must equal the entry's signer exactly and its certificate must list code signing in its extended key
-  usage; an unpinned entry has a version floor (`min_version`). curl runs with `-q` (no `~/.curlrc`),
+  usage; an unpinned entry has a version floor (`min_version`), for a download and a cached file alike. curl runs with `-q` (no `~/.curlrc`),
   `--url`, at most 5 https redirects and 300 MiB, `file:` only for an overridden URL.
 - *Install*: `titania <installer> <args>` in the prefix with `TITANIA_VCREDIST=0`, x64 then x86, run
   from a private copy (`C:\windows\temp\titania-redist.*`) made from one read of the cached file and

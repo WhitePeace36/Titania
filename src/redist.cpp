@@ -627,6 +627,16 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
             unlink(file.c_str()); unlink(metaf.c_str());
             return false;
         }
+        /* review 73a F7: the floor holds for a cached installer too (one cached before the floor existed, or
+         * whose .meta names another version than the file has): the file's own version decides */
+        if (e.min_version) {
+            std::string v = pe_version(file);
+            if (v.empty() || version_cmp(v, e.min_version) < 0) {
+                out.say("%s: the cached installer is version %s, older than %s; removing it", arch, v.empty() ? "(none)" : v.c_str(), e.min_version);
+                unlink(file.c_str()); unlink(metaf.c_str());
+                return false;
+            }
+        }
         inst.path = file; inst.version = kv_get(meta, "version"); inst.sha256 = kv_get(meta, "sha256"); inst.from_cache = true;
         out.say("%s: using the cached installer %s (version %s%s)", arch, file.c_str(), inst.version.c_str(), note);
         return true;
@@ -656,9 +666,11 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         latest = rc == 0 ? url_sha256(eff) : "";
         if (rc != 0) {
             if (use_cache(", not re-checked: Microsoft's site is unreachable")) return true;
+            cached = false;
         } else if (!latest.empty() && latest == kv_get(meta, "sha256")) {
             touch_meta();
-            return use_cache(", still the current one");
+            if (use_cache(", still the current one")) return true;
+            cached = false;   /* thrown away: fetch it again */
         }
     }
     std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + ".part-" + std::to_string(getpid());
