@@ -374,7 +374,7 @@ $(BUILD)/tests/steamclient.exe: tests/steamclient.c $(BUILD)/tests/$(SC_NAME).dl
 $(BUILD)/tests/$(SC_NAME).dll: tests/steamclient_dll.c | $(BUILD)/tests
 	printf 'LIBRARY tier0_s64.dll\nEXPORTS\nPlat_DebugString\n' > $(BUILD)/tests/tier0_s64.def
 	$(DLLTOOL) -d $(BUILD)/tests/tier0_s64.def -l $(BUILD)/tests/libtier0_s64.a
-	$(MINGW) -O2 -shared -static -o $@ $< $(if $(filter i386,$(ARCH)),,$(BUILD)/tests/libtier0_s64.a)
+	$(MINGW) -O2 -shared -static -o $@ $< $(if $(filter i386,$(ARCH)),,$(BUILD)/tests/libtier0_s64.a -limagehlp)
 $(BUILD)/tests/lsteamclient.dll: tests/lsteamclient_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/dialog.exe: tests/dialog.c tests/dialog.rc | $(BUILD)/tests

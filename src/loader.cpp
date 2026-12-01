@@ -1729,9 +1729,10 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 /* ------------------------------------------------------------------ imports */
 
 /* the DLL an import descriptor names, as resolve_imports loads it */
+static bool steam_redirected(tt_module *m) { return lsteamclient_enabled() && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll")); }
 static const char *import_dll_name(tt_module *m, const char *dll)
 {
-    bool steam64 = lsteamclient_enabled() && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll"));
+    bool steam64 = steam_redirected(m);
     if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) return "ntdll.dll";
     return dll;
 }
@@ -1771,17 +1772,21 @@ static bool resolve_imports(tt_module *m)
             }
             continue;
         }
-        if (!dep) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
+        /* the redirected Windows Steam client's own code does not run (its exports jump into lsteamclient, no DllMain):
+         * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
+         * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
+        bool stub_all = !dep && steam_redirected(m);
+        if (!dep && !stub_all) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
             if (*ilt >> ord_bit) {
                 WORD ord = (WORD)(*ilt & 0xFFFF);
                 snprintf(fname, sizeof fname, "#%u", ord);
-                fn = find_export(dep, NULL, ord, 0);
+                fn = stub_all ? NULL : find_export(dep, NULL, ord, 0);
             } else {
                 const char *n = (const char *)rva(m, (DWORD)*ilt) + 2;
                 snprintf(fname, sizeof fname, "%s", n);
-                fn = find_export(dep, n, 0, 0);
+                fn = stub_all ? NULL : find_export(dep, n, 0, 0);
             }
             if (!fn) {
                 TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
