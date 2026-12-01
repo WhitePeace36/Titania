@@ -318,7 +318,7 @@ static void test_shellexecute_verbs(void)
     set_verb(L"TitaniaShx.File", L"Open", L"Open \"%1\"");
     set_verb(L"TitaniaShx.File", L"NoQuotes", L"NoQuotes %1");
     set_verb(L"TitaniaShx.File", L"Long", L"Long %L|%l|%0");
-    set_verb(L"TitaniaShx.File", L"NoFile", L"NoFile x");
+    set_verb(L"TitaniaShx.File", L"Dirs", L"Dirs V=%V W=%W S=%S H=%H D=%D v=%v");
     WCHAR file[MAX_PATH], want[2 * MAX_PATH];
     GetTempPathW(MAX_PATH, file);
     wcscat(file, L"test file.ttshx");
@@ -337,8 +337,6 @@ static void test_shellexecute_verbs(void)
     got = run_verb(0, L"NoQuotes", file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
     swprintf(want, 2 * MAX_PATH, L"Long %ls|%ls|%ls", file, file, file);
     got = run_verb(0, L"Long", file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
-    /* no %1: the file is not appended */
-    got = run_verb(0, L"NoFile", file, L"p", NULL, &rc, &err); CHECK(got && !wcscmp(got, L"NoFile x"));
     /* no verb: the shell key's default verb, then "open", then the first verb */
     RegSetValueW(HKEY_CLASSES_ROOT, L"TitaniaShx.File\\shell", REG_SZ, L"missing,NoQuotes", 0);
     swprintf(want, 2 * MAX_PATH, L"NoQuotes %ls", file);
@@ -373,6 +371,69 @@ static void test_shellexecute_verbs(void)
     swprintf(want, 2 * MAX_PATH, L"\"%ls\" record Proto \"%%1\"", selfw);
     RegSetValueW(HKEY_CLASSES_ROOT, L"ttproto\\shell\\open\\command", REG_SZ, want, 0);
     got = run_verb(0, NULL, L"ttproto:some/thing?a=b", NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, L"Proto \"ttproto:some/thing?a=b\""));
+    /* %V %D the file, %W the working directory, %S the show command, %H 0 (review F7: they lost
+     * only their % sign) */
+    {
+        WCHAR dir[MAX_PATH];
+        GetTempPathW(MAX_PATH, dir);
+        SHELLEXECUTEINFOW se = { sizeof se };
+        se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"Dirs"; se.lpFile = file; se.lpDirectory = dir; se.nShow = SW_SHOWMINIMIZED;
+        DeleteFileW(record_path);
+        CHECK(ShellExecuteExW(&se) && se.hProcess);
+        if (se.hProcess) { WaitForSingleObject(se.hProcess, 30000); CloseHandle(se.hProcess); }
+        WCHAR got2[2048] = L"";
+        HANDLE f = CreateFileW(record_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        DWORD r = 0;
+        if (f != INVALID_HANDLE_VALUE) { ReadFile(f, got2, sizeof got2 - 2, &r, NULL); got2[r / 2] = 0; CloseHandle(f); }
+        swprintf(want, 2 * MAX_PATH, L"Dirs V=%ls W=%ls S=%d H=0 D=%ls v=%ls", file, dir, SW_SHOWMINIMIZED, file, file);
+        WCHAR *p = wcsstr(got2, L" record ");
+        if (!p || wcscmp(p + 8, want)) { printf("  Dirs: '%ls' want '%ls'\n", p ? p + 8 : got2, want); fails++; }
+        /* a relative name is looked up in lpDirectory and %1 is the full path (review F7/F8: not found;
+         * the handler got the bare name) */
+        se.lpVerb = L"open"; se.lpFile = L"test file.ttshx"; se.nShow = SW_SHOWNORMAL;
+        DeleteFileW(record_path);
+        CHECK(ShellExecuteExW(&se) && se.hProcess);
+        if (se.hProcess) { WaitForSingleObject(se.hProcess, 30000); CloseHandle(se.hProcess); }
+        r = 0; got2[0] = 0;
+        f = CreateFileW(record_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) { ReadFile(f, got2, sizeof got2 - 2, &r, NULL); got2[r / 2] = 0; CloseHandle(f); }
+        swprintf(want, 2 * MAX_PATH, L"Open \"%ls\"", file);
+        p = wcsstr(got2, L" record ");
+        CHECK(p && !wcscmp(p + 8, want));
+    }
+    /* a URL with quotes and blanks stays one argument: percent-encoded (review F2: `" --injected "`
+     * became separate arguments of the handler) */
+    swprintf(want, 2 * MAX_PATH, L"\"%ls\" record Proto \"%%1\"", selfw);
+    RegSetValueW(HKEY_CLASSES_ROOT, L"ttproto\\shell\\open\\command", REG_SZ, want, 0);
+    got = run_verb(0, NULL, L"ttproto:x\" --injected \"y", NULL, NULL, &rc, &err);
+    CHECK(got && !wcscmp(got, L"Proto \"ttproto:x%22%20--injected%20%22y\""));
+    /* HKCU\Software\Classes is part of HKCR and wins over HKLM (review F5: per-user handlers ignored) */
+    swprintf(want, 2 * MAX_PATH, L"\"%ls\" record UserProto \"%%1\"", selfw);
+    RegSetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\ttuproto\\shell\\open\\command", REG_SZ, want, 0);
+    got = run_verb(0, NULL, L"ttuproto:abc", NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, L"UserProto \"ttuproto:abc\""));
+    swprintf(want, 2 * MAX_PATH, L"\"%ls\" record UserFile \"%%1\"", selfw);
+    RegSetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\.ttshx", REG_SZ, L"TitaniaShxUser.File", 0);
+    RegSetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\TitaniaShxUser.File\\shell\\open\\command", REG_SZ, want, 0);
+    swprintf(want, 2 * MAX_PATH, L"UserFile \"%ls\"", file);
+    got = run_verb(0, NULL, file, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\.ttshx"); RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\TitaniaShxUser.File");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\ttuproto");
+    /* SEE_MASK_CLASSNAME "exefile" / ".exe": the file runs as a program whatever its extension (review
+     * F4: regression, nothing ran) */
+    {
+        WCHAR prog[MAX_PATH];
+        GetTempPathW(MAX_PATH, prog); wcscat(prog, L"tt_prog.ttbin");
+        CHECK(CopyFileW(selfw, prog, FALSE));
+        static const WCHAR *const classes[] = { L"exefile", L".exe" };
+        for (int i = 0; i < 2; i++) {
+            got = run_verb(SEE_MASK_CLASSNAME, NULL, prog, L"record ClassExe", classes[i], &rc, &err);
+            if (!got || !wcsstr(got, L"ClassExe")) { printf("  class %ls: rc %Id err %lu '%ls'\n", classes[i], rc, err, got ? got : L"(none)"); fails++; }
+        }
+        DeleteFileW(prog);
+    }
+    /* a program's own hostopen.exe is a program like any other (review F9: taken over by its name) */
+    RegSetValueW(HKEY_CLASSES_ROOT, L"ttproto\\shell\\open\\command", REG_SZ, L"\"C:\\tt-no-such-dir\\hostopen.exe\" \"%1\"", 0);
+    got = run_verb(0, NULL, L"ttproto:abc", NULL, NULL, &rc, &err); CHECK(!got && rc == SE_ERR_FNF);
     /* the narrow entry points go the same way */
     DeleteFileW(record_path);
     char fa[MAX_PATH];
@@ -463,6 +524,41 @@ static void test_hostopen(void)
     /* ... but not for a verb other than opening */
     CHECK((INT_PTR)ShellExecuteA(NULL, "print", path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
     DeleteFileA(path);
+    /* review F2: one URL is one target, quotes and blanks percent-encoded */
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, "http://example.invalid/a\" \"file:///etc/passwd", NULL, NULL, SW_SHOWNORMAL) > 32);
+    CHECK(xdg_wait(c, last, sizeof last) && !strcmp(last, "http://example.invalid/a%22%20%22file:///etc/passwd"));
+    Sleep(200);
+    CHECK(xdg_lines(NULL, 0) == c + 1);
+    /* review F3: schemes without a class are no association (no host handler), file: URLs are their
+     * Windows path, host paths and option-like names never reach xdg-open, .url targets follow the same
+     * rules, .desktop files are not opened */
+    c = xdg_lines(NULL, 0);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, "ssh://attacker.invalid/-oProxyCommand=x", NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, "javascript:alert(1)", NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, "--version:x", NULL, NULL, SW_SHOWNORMAL) <= 32);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, "file:///etc/passwd", NULL, NULL, SW_SHOWNORMAL) == SE_ERR_FNF);
+    snprintf(path, sizeof path, "%stt_hostopen.url", dir);
+    f = fopen(path, "wb"); if (f) { fputs("[InternetShortcut]\r\nURL=file:///usr/bin/id\r\n", f); fclose(f); }
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    f = fopen(path, "wb"); if (f) { fputs("[InternetShortcut]\r\nURL=ssh://attacker.invalid/x\r\n", f); fclose(f); }
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    DeleteFileA(path);
+    snprintf(path, sizeof path, "%stt_hostopen.desktop", dir);
+    f = fopen(path, "wb"); if (f) { fputs("[Desktop Entry]\nExec=id\n", f); fclose(f); }
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    DeleteFileA(path);
+    Sleep(200);
+    CHECK(xdg_lines(NULL, 0) == c);
+    /* a file: URL of a document opens that document */
+    {
+        char url[MAX_PATH * 3]; DWORD un = sizeof url;
+        snprintf(path, sizeof path, "%stt_hostopen doc.txt", dir);
+        CHECK(UrlCreateFromPathA(path, url, &un, 0) == S_OK);
+        c = xdg_lines(NULL, 0);
+        CHECK((INT_PTR)ShellExecuteA(NULL, NULL, url, NULL, NULL, SW_SHOWNORMAL) > 32);
+        CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_hostopen doc.txt"));
+    }
     /* hostopen.exe as a program (what a program that reads the command from HKCR runs) */
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi;
@@ -480,6 +576,11 @@ static void test_hostopen(void)
     if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
         WaitForSingleObject(pi.hProcess, 30000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
         CHECK(code == ERROR_FILE_NOT_FOUND);
+    }
+    strcpy(cmd, "\"C:\\windows\\system32\\hostopen.exe\" ssh://attacker.invalid/x");
+    if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
+        WaitForSingleObject(pi.hProcess, 30000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        CHECK(code == ERROR_NO_ASSOCIATION);
     }
     strcpy(cmd, "C:\\windows\\system32\\hostopen.exe");
     if (CHECK_OK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) {
