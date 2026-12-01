@@ -201,7 +201,8 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
  * inhibitor (0 none, 1 inactive, 2 active, 3 none: the user deactivated it; 0x10: the compositor
  * deactivates it now, as its escape shortcut would, then the state; 0x11: the same with the keyboard
  * leaving in the same read, as a compositor may send it on a focus change), 2 the images of its icon (0 the default icon), 3 its set_icon
- * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 0x20 (any h): the icon
+ * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 5 FlashWindow attention requests,
+ * 6 xdg_activation activate requests sent for them (the token arrived), 7 the compositor has xdg_activation_v1, 0x20 (any h): the icon
  * image sets alive in the process, 0x30: the pointer enters h (as the backend reports it; also
  * without a Wayland surface), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
@@ -219,6 +220,9 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 2: return tt_wl_test_icon(w->wl, 0);
     case 3: return tt_wl_test_icon(w->wl, 1);
     case 4: return tt_wl_test_dialog(w->wl);
+    case 5: return tt_wl_test_attention(w->wl, 0);
+    case 6: return tt_wl_test_attention(w->wl, 1);
+    case 7: return tt_wl_test_attention(w->wl, 2);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;

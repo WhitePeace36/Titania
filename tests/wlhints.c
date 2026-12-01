@@ -763,6 +763,51 @@ static void test_no_backend(void)
     CHECK(warps(NULL, NULL) == w);
 }
 
+/* FlashWindow(Ex): an attention request (xdg_activation_v1 without a serial) for a window that is not
+ * active; errors as Windows' (Wine's test_FlashWindow(Ex)). Bug: both returned TRUE and did nothing. */
+static void test_flash(void)
+{
+    BOOL (WINAPI *pFlashEx)(FLASHWINFO *) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "FlashWindowEx");
+    HWND a = CreateWindowExW(0, L"WlHints", L"flash a", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    HWND b = CreateWindowExW(0, L"WlHints", L"flash b", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);   /* active now */
+    pump_for(300);
+    FLASHWINFO fi = { sizeof fi, NULL, FLASHW_TIMER, 3, 200 };
+    SetLastError(0xdead);
+    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!pFlashEx(NULL) && GetLastError() == ERROR_NOACCESS);
+    fi.hwnd = a; fi.cbSize = sizeof fi - 1;
+    SetLastError(0xdead);
+    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_PARAMETER);
+    fi.cbSize = sizeof fi + 1;
+    SetLastError(0xdead);
+    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_PARAMETER);
+    fi.cbSize = sizeof fi;
+    SetLastError(0xdead);
+    CHECK(!FlashWindow(NULL, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    /* the inactive window: FALSE (not drawn active), an attention request; the active one: TRUE, none */
+    int before = hints ? hints(a, 5) : -1;
+    fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+    CHECK(pFlashEx(&fi) == FALSE);
+    CHECK(FlashWindow(b, TRUE) == TRUE);
+    fi.dwFlags = FLASHW_STOP;
+    CHECK(pFlashEx(&fi) == FALSE);
+    CHECK(fi.cbSize == sizeof fi && fi.hwnd == a && fi.dwFlags == FLASHW_STOP && fi.uCount == 3 && fi.dwTimeout == 200);   /* untouched */
+    if (before >= 0) {   /* a Wayland toplevel (hooks on) */
+        CHECK(hints(a, 5) == before + 1 && hints(b, 5) == 0);
+        if (hints(a, 7) == 1) {   /* the compositor has xdg_activation_v1: the token comes, activate is asked */
+            for (int i = 0; i < 40 && hints(a, 6) < 1; i++) pump_for(50);
+            CHECK(hints(a, 6) == 1);
+        } else printf("SKIP FlashWindow activation: no xdg_activation_v1 (%d)\n", hints(a, 7));
+    }
+    DestroyWindow(a);
+    fi.hwnd = a; fi.dwFlags = FLASHW_ALL;
+    SetLastError(0xdead);
+    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    DestroyWindow(b);
+    pump_for(50);
+}
+
 int main(int argc, char **argv)
 {
     BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
@@ -777,6 +822,7 @@ int main(int argc, char **argv)
     test_cursor_api();
     test_owner_api();
     test_icon_messages();
+    test_flash();
     if (content) {   /* only the content type (run with each TITANIA_CONTENT_TYPE) */
         if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);

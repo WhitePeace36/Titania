@@ -145,6 +145,8 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w);
 void  tt_wl_destroy(struct tt_wl_window *ww);
 void  tt_wl_show(struct tt_wl_window *ww, bool show);
 void  tt_wl_set_title(struct tt_wl_window *ww, const char *title);
+bool  tt_wl_request_attention(struct tt_wl_window *ww);   /* FlashWindow: xdg_activation without a serial; false: not possible */
+int   tt_wl_test_attention(struct tt_wl_window *ww, int what);
 void  tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable);
 void  tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor);
 void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);

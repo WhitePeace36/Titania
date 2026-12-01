@@ -58,8 +58,11 @@
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "xwindow.h"
 
+struct attention;
 struct tt_wl_window {
     tt_window *win;
+    struct attention *attn;    /* an xdg_activation token on its way for FlashWindow (NULL: none) */
+    int attn_requests, attn_sent;   /* test hooks: FlashWindow requests, activate requests made from them */
     struct wl_surface *surface;
     struct xdg_surface *xdg;
     struct xdg_toplevel *top;
@@ -1065,6 +1068,52 @@ int tt_wl_test_dialog(struct tt_wl_window *ww)
     return r;
 }
 
+/* ------------------------------------------------------------------ attention (FlashWindow)
+ * Asking for activation with a token that carries no input serial is how a Wayland client asks for
+ * attention: the compositor does not raise the window, it marks it as demanding attention (the
+ * task bar entry flashes) until the user goes to it. The token arrives later; a window gone by then
+ * gets nothing. */
+struct attention { struct tt_wl_window *ww; struct xdg_activation_token_v1 *token; };
+static void attn_done(void *d, struct xdg_activation_token_v1 *t, const char *token)
+{
+    attention *a = (attention *)d;
+    tt_wl_lock();
+    if (a->ww && a->ww->surface && wl.activation) { xdg_activation_v1_activate(wl.activation, token, a->ww->surface); a->ww->attn_sent++; }
+    if (a->ww) a->ww->attn = NULL;
+    tt_wl_unlock();
+    xdg_activation_token_v1_destroy(t);
+    delete a;
+    flush();
+}
+static const struct xdg_activation_token_v1_listener attn_listener = { attn_done };
+bool tt_wl_request_attention(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    ww->attn_requests++;
+    bool ok = wl.activation && ww->surface && ww->top;
+    if (ok && !ww->attn) {   /* one token at a time: the window demands attention already */
+        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation) };
+        ww->attn = a;
+        xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
+        xdg_activation_token_v1_set_surface(a->token, ww->surface);
+        xdg_activation_token_v1_set_app_id(a->token, "titania");   /* the toplevels' app_id */
+        xdg_activation_token_v1_commit(a->token);
+    }
+    tt_wl_unlock();
+    flush();
+    return ok;
+}
+/* test hook: [0] requests, [1] activate requests sent with a token, [2] the compositor has xdg_activation_v1 */
+int tt_wl_test_attention(struct tt_wl_window *ww, int what)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = what == 0 ? ww->attn_requests : what == 1 ? ww->attn_sent : wl.activation != NULL;
+    tt_wl_unlock();
+    return r;
+}
+
 /* ------------------------------------------------------------------ xdg shell */
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
@@ -1489,6 +1538,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     tt_wl_lock();
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
     warp_forget(ww);
     /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */

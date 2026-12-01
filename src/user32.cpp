@@ -1700,8 +1700,28 @@ static HWND set_capture(HWND h);
 static WINAPI HWND tt_SetCapture(HWND h) { return set_capture(tt_window_get(h) ? h : NULL); }
 static WINAPI BOOL tt_ReleaseCapture(void) { set_capture(NULL); return TRUE; }
 static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
-static WINAPI BOOL tt_FlashWindow(HWND h, BOOL b) { (void)h; (void)b; return TRUE; }
-static WINAPI BOOL tt_FlashWindowEx(void *f) { (void)f; return TRUE; }
+/* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
+ * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the
+ * user goes to the window; it cannot be stopped from here (FLASHW_STOP does nothing) and the count and
+ * rate are the compositor's. Nothing is asked for the active window. Returns whether the window was
+ * drawn active before the call (Windows: the caption state). */
+struct FLASHWINFO_ { UINT cbSize; HWND hwnd; DWORD dwFlags; UINT uCount; DWORD dwTimeout; };
+static BOOL flash(HWND h, bool on)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *top = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
+    bool active = top && active_hwnd == top->hwnd;
+    if (on && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
+    return active;
+}
+static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert != FALSE); }
+static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
+{
+    if (!f) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (f->cbSize != sizeof *f) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return flash(f->hwnd, (f->dwFlags & 3 /* FLASHW_ALL */) != 0);
+}
 /* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
  * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released
  * meanwhile present once at the end: the screen never shows the parent drawn over its children
