@@ -335,23 +335,28 @@ static WINAPI UINT tt_mmioDescend(HANDLE h, MMCKINFO_ *ck, const MMCKINFO_ *pare
     if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
     LONG end = parent ? (LONG)(parent->dwDataOffset + parent->cksize) : 0x7FFFFFFF;
     FOURCC want_id = ck->ckid, want_type = ck->fccType;
+    const LONG old = tt_mmioSeek(h, 0, SEEK_CUR);
+    /* not found: the position is back where the search started (Windows, Wine's mmio.c) */
+    auto not_found = [&]() -> UINT { if (old >= 0) tt_mmioSeek(h, old, SEEK_SET); return MMIOERR_CHUNKNOTFOUND; };
     for (;;) {
         LONG start = tt_mmioSeek(h, 0, SEEK_CUR);
-        if (start < 0 || start + 8 > end) return MMIOERR_CHUNKNOTFOUND;
+        if (start < 0 || start + 8 > end) return not_found();
         DWORD hdr[2];
-        if (!rd(h, hdr, 8)) return MMIOERR_CHUNKNOTFOUND;
+        if (!rd(h, hdr, 8)) return not_found();
         ck->ckid = hdr[0]; ck->cksize = hdr[1];
         ck->dwDataOffset = (DWORD)start + 8;
         ck->fccType = 0; ck->dwFlags = 0;
         bool container = ck->ckid == FOURCC_RIFF || ck->ckid == FOURCC_LIST;
-        if (container && !rd(h, &ck->fccType, 4)) return MMIOERR_CHUNKNOTFOUND;
+        if (container && !rd(h, &ck->fccType, 4)) return not_found();
+        /* a zero ckid (MMIO_FINDCHUNK) or form type (MMIO_FINDRIFF/FINDLIST) matches any (Windows,
+         * Wine's mmio.c test_mmioDescend; bug: only chunks with ID or type 0) */
         bool match;
-        if (flags & MMIO_FINDCHUNK) match = ck->ckid == want_id;
-        else if (flags & MMIO_FINDRIFF) match = ck->ckid == FOURCC_RIFF && ck->fccType == want_type;
-        else if (flags & MMIO_FINDLIST) match = ck->ckid == FOURCC_LIST && ck->fccType == want_type;
+        if (flags & MMIO_FINDCHUNK) match = !want_id || ck->ckid == want_id;
+        else if (flags & MMIO_FINDRIFF) match = ck->ckid == FOURCC_RIFF && (!want_type || ck->fccType == want_type);
+        else if (flags & MMIO_FINDLIST) match = ck->ckid == FOURCC_LIST && (!want_type || ck->fccType == want_type);
         else match = true;
         if (match) return 0;   /* positioned at the data (after the form type for RIFF/LIST) */
-        if (tt_mmioSeek(h, (LONG)(ck->dwDataOffset + ((ck->cksize + 1) & ~1u)), SEEK_SET) < 0) return MMIOERR_CHUNKNOTFOUND;
+        if (tt_mmioSeek(h, (LONG)(ck->dwDataOffset + ((ck->cksize + 1) & ~1u)), SEEK_SET) < 0) return not_found();
     }
 }
 static WINAPI UINT tt_mmioAscend(HANDLE h, MMCKINFO_ *ck, UINT flags)
