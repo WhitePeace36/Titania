@@ -43,6 +43,7 @@
 #include "tearing-control-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
+#include "ext-idle-notify-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "fifo-v1-client-protocol.h"
 #include "commit-timing-v1-client-protocol.h"
@@ -172,6 +173,8 @@ static struct {
     struct wl_data_device_manager *data_device_mgr;
     struct wl_data_device *data_device;      /* the clipboard (selection) */
     struct kde_output_order_v1 *kde_order;   /* KDE-specific: user's primary output */
+    struct ext_idle_notifier_v1 *idle_notifier;   /* optional: the seat's input idle/resume (GetLastInputInfo) */
+    struct ext_idle_notification_v1 *idle_note;
     struct wp_presentation *presentation;    /* vblank timing (vblank.cpp) */
     struct wp_fifo_manager_v1 *fifo_mgr;     /* commit pacing (pace.cpp) */
     struct wp_commit_timing_manager_v1 *timing_mgr;
@@ -2703,6 +2706,22 @@ static const struct kde_output_order_v1_listener order_listener = { order_output
 
 /* registry binds return void*; convert to whatever the destination pointer type is */
 struct AnyPtr { void *p; template <typename T> operator T *() const { return static_cast<T *>(p); } };
+/* GetLastInputInfo sees input to native windows too: the seat's idle notifier (ext_idle_notifier_v1, optional)
+ * reports "idled" after a second without input anywhere on the seat and "resumed" with the next input; that
+ * resume is input now (user32.cpp). Version 2's input notification ignores idle inhibitors (a video player's
+ * inhibitor is no input). */
+extern void tt_user_note_input(void);
+static void idle_idled(void *, struct ext_idle_notification_v1 *) {}
+static void idle_resumed(void *, struct ext_idle_notification_v1 *) { tt_user_note_input(); }
+static const struct ext_idle_notification_v1_listener idle_note_listener = { idle_idled, idle_resumed };
+static void ensure_idle_note(void)
+{
+    if (wl.idle_note || !wl.idle_notifier || !wl.seat) return;
+    wl.idle_note = ext_idle_notifier_v1_get_version(wl.idle_notifier) >= 2
+        ? ext_idle_notifier_v1_get_input_idle_notification(wl.idle_notifier, 1000, wl.seat)
+        : ext_idle_notifier_v1_get_idle_notification(wl.idle_notifier, 1000, wl.seat);
+    if (wl.idle_note) ext_idle_notification_v1_add_listener(wl.idle_note, &idle_note_listener, NULL);
+}
 #define BIND(iface, ver) (AnyPtr{ wl_registry_bind(r, name, &iface, version < (ver) ? version : (ver)) })
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
 {
@@ -2711,7 +2730,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wl_shm_interface.name)) wl.shm = BIND(wl_shm_interface, 1);
     else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name)) { wl.ti_mgr = BIND(zwp_text_input_manager_v3_interface, 1); ensure_text_input(); }
     else if (!strcmp(iface, wl_data_device_manager_interface.name)) { wl.data_device_mgr = BIND(wl_data_device_manager_interface, 3); ensure_data_device(); }
-    else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); }
+    else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); ensure_idle_note(); }
+    else if (!strcmp(iface, ext_idle_notifier_v1_interface.name)) { wl.idle_notifier = BIND(ext_idle_notifier_v1_interface, 2); ensure_idle_note(); }
     else if (!strcmp(iface, xdg_wm_base_interface.name)) { wl.wm_base = BIND(xdg_wm_base_interface, 5); xdg_wm_base_add_listener(wl.wm_base, &wm_base_listener, NULL); }
     else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) wl.deco_mgr = BIND(zxdg_decoration_manager_v1_interface, 1);
     else if (!strcmp(iface, wp_viewporter_interface.name)) wl.viewporter = BIND(wp_viewporter_interface, 1);

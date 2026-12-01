@@ -56,6 +56,7 @@ PROTOCOLS := \
   staging/tearing-control/tearing-control-v1.xml \
   staging/fifo/fifo-v1.xml \
   staging/commit-timing/commit-timing-v1.xml \
+  staging/ext-idle-notify/ext-idle-notify-v1.xml \
   unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml \
   staging/xdg-activation/xdg-activation-v1.xml \
   unstable/text-input/text-input-unstable-v3.xml \

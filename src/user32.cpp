@@ -17,8 +17,6 @@
 #include <array>
 #include <sys/syscall.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
 #include <algorithm>
 #include <vector>
 
@@ -166,37 +164,36 @@ static struct tt_msgq *queue_of(tt_thread *t)
 static struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 
 static DWORD msg_time(void) { return (DWORD)tt_tick_ms(); }   /* GetTickCount's clock */
-/* GetLastInputInfo: the tick count of the session's last keyboard or mouse input (Wayland events, SendInput),
- * kept in a word every Titania process of the user maps (/dev/shm/titania-<uid>-input; this process's own word
- * without it). Before any input it is when the word was made, as Windows reports the session start. The word is
+/* GetLastInputInfo: the tick count of the session's last keyboard or mouse input (Wayland events, SendInput, the
+ * compositor's idle notifier when it has one: ext_idle_notifier_v1, wayland.cpp), kept in a word every Titania
+ * process of the user maps (/dev/shm/titania-<uid>-input; this process's own word without it). A process start
+ * counts as input (someone started it): a program launched from a native window long after the last input to a
+ * Titania window must not see hours of idle at its first call (bug). The word is
  * in CLOCK_BOOTTIME milliseconds without the test offsets of tt_tick_ms (TITANIA_TICK_START_MS, ...), which
  * differ between processes; a reader adds its own. */
 static uint64_t input_clock_ms(void) { struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 static volatile uint64_t input_local __attribute__((aligned(8)));
 static volatile uint64_t *input_word;            /* the shared word, or &input_local */
+static void raise_word(volatile uint64_t *w)     /* to now, never back (processes race) */
+{
+    uint64_t now = input_clock_ms(), old = __atomic_load_n(w, __ATOMIC_RELAXED);
+    while (old < now && !__atomic_compare_exchange_n(w, &old, now, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
 static volatile uint64_t *last_input_word(void)
 {
     volatile uint64_t *w = __atomic_load_n(&input_word, __ATOMIC_ACQUIRE);
     if (w) return w;
     char name[64]; snprintf(name, sizeof name, "/titania-%u-input", (unsigned)getuid());
-    int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    void *p = MAP_FAILED;
-    struct stat st;
-    if (fd >= 0 && !fstat(fd, &st) && (st.st_size >= 4096 || !ftruncate(fd, 4096))) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (fd >= 0) close(fd);
-    w = p == MAP_FAILED ? &input_local : (volatile uint64_t *)p;
-    uint64_t zero = 0;
-    __atomic_compare_exchange_n(w, &zero, input_clock_ms(), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);   /* the first user */
+    extern void *tt_session_page(const char *name, int *fd_out);   /* file.cpp: ours only, a whole page */
+    void *p = tt_session_page(name, nullptr);
+    w = p ? (volatile uint64_t *)p : &input_local;
+    raise_word(w);                                          /* the process start counts as input */
     volatile uint64_t *expected = nullptr;
-    if (!__atomic_compare_exchange_n(&input_word, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && p != MAP_FAILED) munmap(p, 4096);
+    if (!__atomic_compare_exchange_n(&input_word, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && p) munmap(p, 4096);
     return __atomic_load_n(&input_word, __ATOMIC_ACQUIRE);
 }
-static void note_input(void)   /* raises the word to now (never back: processes race) */
-{
-    volatile uint64_t *w = last_input_word();
-    uint64_t now = input_clock_ms(), old = __atomic_load_n(w, __ATOMIC_RELAXED);
-    while (old < now && !__atomic_compare_exchange_n(w, &old, now, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-}
+static void note_input(void) { raise_word(last_input_word()); }
+void tt_user_note_input(void) { note_input(); }   /* wayland.cpp: the seat's idle notifier resumed */
 static POINT cursor_pos;                   /* virtual cursor in screen coordinates */
 static double vcur_x, vcur_y;
 

@@ -75,8 +75,24 @@ static void test_async_send(void)
     DestroyWindow(an_wnd);
 }
 /* ---- GetLastInputInfo: the time of the last input, not of the call (bug: dwTime was GetTickCount()) ---- */
+/* a process started long after the last input reports its start as the last input (bug: hours of idle at once) */
+static DWORD idle_of_child(void)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 32]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" lastinput-child", self);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0xFFFFFFFF;
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD code = 0xFFFFFFFE; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
 static void test_last_input(void)
 {
+    /* first, before this process raises the word: 1.5 s without input, then a new process */
+    Sleep(1500);
+    DWORD child_idle = idle_of_child();
+    CHECK(child_idle < 1000);
     LASTINPUTINFO li = { sizeof li }, li2 = { sizeof li };
     CHECK(GetLastInputInfo(&li) && li.dwTime <= GetTickCount());
     int same = 0;   /* other processes of the session may inject input meanwhile: one quiet try is enough */
@@ -107,6 +123,11 @@ static void test_last_input(void)
 
 int main(void)
 {
+    if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
+        LASTINPUTINFO li = { sizeof li };
+        if (!GetLastInputInfo(&li)) return 0xFFFFFFF0;
+        return (int)(GetTickCount() - li.dwTime);
+    }
     HINSTANCE inst = GetModuleHandleW(NULL);
     test_last_input();
     /* strings */
