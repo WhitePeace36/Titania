@@ -133,10 +133,19 @@ resolves imports, applies section protections, and handles:
   processes search the prefix's `SysWOW64` instead and get `SysWOW64\x.dll` for
   `C:\windows\system32\x.dll` (WOW64's redirection; Microsoft's x86 runtime lives there).
   The file system redirects the same way (`tt_win_to_unix`): in a 32-bit process
-  `C:\windows\system32` is `SysWOW64` except `catroot`, `catroot2`, `drivers\etc`, `logfiles` and
-  `spool`, `C:\windows\Sysnative` is the real `system32`, and `Wow64DisableWow64FsRedirection`/
-  `Revert`/`Enable` switch it per thread (64-bit processes: nothing to redirect, the calls succeed).
-  Unix paths and Titania's own prefix code are not redirected.
+  `C:\windows\system32` is `SysWOW64` except `catroot`, `catroot2`, `driverstore`, `drivers\etc`,
+  `logfiles` and `spool`, `C:\windows\Sysnative` is the real `system32`, and
+  `Wow64DisableWow64FsRedirection`/`Revert`/`Enable` switch it per thread (64-bit processes are not
+  WOW64: the calls fail with `ERROR_INVALID_FUNCTION`, as on Windows). Drive-absolute, `\\?\`, `\\.\`,
+  NT, root-relative (`\windows\system32`) and relative paths are redirected: a 32-bit process keeps
+  the Windows string of its current directory (`GetCurrentDirectory` says `C:\windows\system32` after
+  `SetCurrentDirectory` to it), and a relative name the current directory completes into
+  `C:\windows\...` resolves as that full path, with the thread's redirection state at that moment.
+  Unix paths, `Z:\<prefix>\drive_c\...` and Titania's own prefix code are not redirected. A prefix
+  from before redirection is migrated once (marker `wow64-migrated`): files of `system32` that
+  `SysWOW64` lacks (any case) and that are not 64-bit images are copied there with their
+  subdirectories, never moved or deleted; links, special files, exempt directories and files over
+  256 MB are left alone.
   `TITANIA_DLLOVERRIDES` (WINEDLLOVERRIDES syntax, `msvcp140*,vcruntime140=b;d3d11=n`) forces the
   builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
 - **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
@@ -797,7 +806,7 @@ redistributable and holds everything that is specific to it.
 | `args`, `log_opt`, `burn` | the silent command line, the option taking a log file, whether the log is Burn's (it has the 32-bit exit code; a Linux exit status keeps 8 bits) |
 | `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a file there with at least a given FileVersion (`CHK_FILEVER`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`) |
 | `all_archs` | one installer (`src[x86]`, a 32-bit program) installs both architectures: it runs once and the checks must hold for x64 and x86 |
-| `tmpdir`, `then` | an installer that only unpacks: `%TMP%` in `args` is `C:\windows\temp\<tmpdir>` (removed before and after), and `then` is the setup program in it with its arguments |
+| `tmpdir`, `then` | an installer that only unpacks: `%TMP%` in `args` is `C:\windows\temp\<tmpdir>` (a fresh private directory: whatever is there, a link or a file too, is removed without being followed, and `drive_c\windows\temp` is opened one component at a time without following links, else the install is refused; removed after), and `then` is the setup program in it with its arguments |
 | `cache_stem`, `state_stem` | file names in the cache and in the prefix |
 
 Adding a redistributable (DirectX, .NET, MSXML, ...) is adding a row (and a root, when its signer chains
@@ -945,7 +954,20 @@ modelled on Microsoft's headers, so decorated names, vtable order and layouts co
   `SPFILENOTIFY_*` protocol (`NEEDMEDIA` once per medium, `COPYERROR`/`DELETEERROR`/`RENAMEERROR`,
   `ENDQUEUE` always); a source file that is not on disk comes from the cabinet its medium's tag file
   names; `SP_COPY_NOOVERWRITE`, `REPLACEONLY`, `NEWER_OR_SAME`/`NEWER_ONLY` (FileVersion),
-  `DELETESOURCE`. A/W callbacks are bridged. The default callback does everything and ends the queue
+  `DELETESOURCE`. A `CopyFiles` line's flags field holds `COPYFLG_*` values, translated bit by bit
+  (`NO_OVERWRITE`, `REPLACEONLY`, `OVERWRITE_OLDER_ONLY`, `NO_VERSION_DIALOG`, `NOVERSIONCHECK`; the
+  prompt/reboot/in-use/protection/decompression flags change nothing), never ORed into `SP_COPY_*`.
+  A/W callbacks are bridged.
+- **Titania safety rule**: the queue engine writes, renames and deletes only inside the prefix's
+  `drive_c` (resolved with symbolic links followed); anything else, `Z:` (the host's `/`) included,
+  fails with `ERROR_ACCESS_DENIED` through the queue's error callback, as a sandbox would. An
+  INF-driven copy never deletes its source (the installer's medium is often a host directory), even
+  when the caller's copy style says `SP_COPY_DELETESOURCE`; `SetupQueueCopy`'s own
+  `SP_COPY_DELETESOURCE` and `SetupCopyOEMInf`'s delete only inside `drive_c`. A `DelReg` line with
+  a root and no subkey deletes no key (on Windows it would try the root itself); a value named on
+  it goes from the root. Hostile input stays bounded: only regular files up to 64 MB open as INFs,
+  section and string lookups are hashed, directory ids are parsed without overflow, and the OS
+  component strings are cut to their fixed arrays. The default callback does everything and ends the queue
   at an error (no dialog: installs run unattended); a file missing for `DelFiles` is skipped.
 - **`SetupInstallFromInfSection`**: `CopyFiles` (sections and `@file`), `DelFiles`, `RenFiles` into
   `[DestinationDirs]`, `DelReg` then `AddReg` (the `FLG_ADDREG_*` types and flags, `HKR` = the
@@ -1033,8 +1055,10 @@ resolve), EXE (four source kinds), set property/directory, error; scripts fail c
 whose Binary-table DLL custom actions are all of the other architecture (WiX's x86 CAs under the
 64-bit msiexec) is handed to that architecture's msiexec. The standard actions run with WOW64
 file-system redirection off, as Windows Installer's 64-bit service does (`SystemFolder` is already
-`SysWOW64`; WiX Burn installs x64 packages with msi.dll in its 32-bit process); custom actions see
-the process's normal redirection. Products register in the Windows layout
+`SysWOW64`; WiX Burn installs x64 packages with msi.dll in its 32-bit process); custom actions get
+the redirection state the calling thread had when the install started, and the hand-over from a
+32-bit process starts the real (64-bit) `system32\msiexec.exe`, never the redirected one. The
+verbose log names the installing process's image (`Calling process:`). Products register in the Windows layout
 (`Classes\Installer\Products`, `UserData\<SID>\Products\...\InstallProperties`, `Uninstall`,
 `UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer`.
 `msiexec.exe` (like `netsh.exe`, `hostopen.exe` and `regsvr32.exe`, `src/regsvr32.cpp`: `/s /u /n
