@@ -737,7 +737,76 @@ uint64_t rsa_blob_size(const BYTE *d, DWORD n)
     else if (h.magic != 0x31415352) return 0;
     return need;
 }
-std::string utf8_secret(const nc_buffer *b) { return param_wstr(b); }
+/* the UTF-8 form of a UTF-16 password buffer, made without intermediate copies (bug: the UTF-16 copy
+ * and the converter's buffer were freed with the password in them); the caller cleanses it */
+std::string utf8_secret(const nc_buffer *b)
+{
+    std::string s;
+    if (!b || !b->pvBuffer || b->cbBuffer < 2) return s;
+    const BYTE *p = (const BYTE *)b->pvBuffer;
+    size_t n = b->cbBuffer / 2;
+    s.reserve(n * 3 + 1);   /* at most 3 bytes per UTF-16 unit: no reallocation leaves a copy behind */
+    for (size_t i = 0; i < n; i++) {
+        WCHAR c; memcpy(&c, p + 2 * i, 2);
+        if (!c) break;
+        uint32_t u = c;
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n) {
+            WCHAR d; memcpy(&d, p + 2 * i + 2, 2);
+            if (d >= 0xDC00 && d < 0xE000) { u = 0x10000 + ((uint32_t)(c - 0xD800) << 10) + (d - 0xDC00); i++; }
+            else u = 0xFFFD;
+        } else if (c >= 0xD800 && c < 0xE000) u = 0xFFFD;   /* unpaired surrogate, as WideCharToMultiByte(CP_UTF8) */
+        if (u < 0x80) s += (char)u;
+        else if (u < 0x800) { s += (char)(0xC0 | u >> 6); s += (char)(0x80 | (u & 0x3F)); }
+        else if (u < 0x10000) { s += (char)(0xE0 | u >> 12); s += (char)(0x80 | ((u >> 6) & 0x3F)); s += (char)(0x80 | (u & 0x3F)); }
+        else { s += (char)(0xF0 | u >> 18); s += (char)(0x80 | ((u >> 12) & 0x3F)); s += (char)(0x80 | ((u >> 6) & 0x3F)); s += (char)(0x80 | (u & 0x3F)); }
+    }
+    return s;
+}
+void wipe(std::string &s) { if (!s.empty()) OPENSSL_cleanse(&s[0], s.size()); s.clear(); }
+/* the PBKDF iteration limit of an encrypted PKCS#8 import: .NET's (PasswordBasedEncryption.IterationLimit)
+ * (bug: no limit, so a blob stating 2^31-1 iterations held NCryptImportKey for many minutes) */
+constexpr long NC_PBE_ITER_LIMIT = 600000;
+size_t asn1_len(const ASN1_STRING *a)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_get_length(a);
+#else
+    return (size_t)ASN1_STRING_length(a);
+#endif
+}
+/* a SEQUENCE parameter of an algorithm identifier, decoded as T */
+template <class T> T *algor_param(const X509_ALGOR *alg, T *(*d2i)(T **, const unsigned char **, long))
+{
+    const ASN1_OBJECT *o; int t; const void *v;
+    X509_ALGOR_get0(&o, &t, &v, alg);
+    if (t != V_ASN1_SEQUENCE || !v) return nullptr;
+    const unsigned char *q = ASN1_STRING_get0_data((const ASN1_STRING *)v);
+    return q ? d2i(NULL, &q, (long)asn1_len((const ASN1_STRING *)v)) : nullptr;
+}
+int algor_nid(const X509_ALGOR *alg) { const ASN1_OBJECT *o; int t; const void *v; X509_ALGOR_get0(&o, &t, &v, alg); return OBJ_obj2nid(o); }
+/* checks the key derivation of an EncryptedPrivateKeyInfo before any work is done on it */
+LONG pkcs8_kdf_ok(const X509_SIG *es)
+{
+    const X509_ALGOR *alg = nullptr;
+    X509_SIG_get0(es, &alg, nullptr);
+    if (!alg) return NTE_BAD_DATA___;
+    long iter = -1;
+    if (algor_nid(alg) == NID_pbes2) {
+        PBE2PARAM *p2 = algor_param<PBE2PARAM>(alg, d2i_PBE2PARAM);
+        if (!p2 || !p2->keyfunc) { PBE2PARAM_free(p2); return NTE_BAD_DATA___; }
+        int kdf = algor_nid(p2->keyfunc);
+        PBKDF2PARAM *kp = kdf == NID_id_pbkdf2 ? algor_param<PBKDF2PARAM>(p2->keyfunc, d2i_PBKDF2PARAM) : nullptr;
+        if (kp && kp->iter) iter = ASN1_INTEGER_get(kp->iter);
+        PBKDF2PARAM_free(kp); PBE2PARAM_free(p2);
+        if (kdf != NID_id_pbkdf2) return NTE_NOT_SUPPORTED__;   /* scrypt: not a Windows key derivation */
+    } else {
+        PBEPARAM *pp = algor_param<PBEPARAM>(alg, d2i_PBEPARAM);   /* PKCS#5 v1.5 / PKCS#12 PBE */
+        if (pp && pp->iter) iter = ASN1_INTEGER_get(pp->iter);
+        PBEPARAM_free(pp);
+    }
+    ERR_clear_error();
+    return iter > 0 && iter <= NC_PBE_ITER_LIMIT ? 0 : NTE_BAD_DATA___;
+}
 /* the blob types that carry no private key material; NCryptExportKey treats every other type
  * (known or not) as private and checks the export policy for it (bug: the list of private types
  * held the SDK macro names LEGACY_DSA_PRIVATE_BLOB etc. instead of "CAPIDSAPRIVATEBLOB", so a DSA
@@ -785,11 +854,12 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         PKCS8_PRIV_KEY_INFO *p8 = nullptr;
         if (sec) {   /* EncryptedPrivateKeyInfo with the password in the parameters */
             X509_SIG *es = d2i_X509_SIG(NULL, &q, (long)n);
-            std::string pw = utf8_secret(sec);
-            if (es) p8 = PKCS8_decrypt(es, pw.c_str(), (int)pw.size());
-            OPENSSL_cleanse(&pw[0], pw.size());
-            X509_SIG_free(es);
             if (!es) { ERR_clear_error(); return NTE_BAD_DATA___; }
+            if (LONG r = pkcs8_kdf_ok(es)) { X509_SIG_free(es); return r; }
+            std::string pw = utf8_secret(sec);
+            p8 = PKCS8_decrypt(es, pw.c_str(), (int)pw.size());
+            wipe(pw);
+            X509_SIG_free(es);
             if (!p8) { ERR_clear_error(); return NTE_BAD_DATA___; }
         } else p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &q, (long)n);
         pk = p8 ? EVP_PKCS82PKEY(p8) : nullptr;
@@ -867,35 +937,37 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
         PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(a->pk);
         unsigned char *der = NULL; int l = 0;
         if (sec) {
-            /* EncryptedPrivateKeyInfo: the PBE algorithm OID and its parameters (PKCS#12 pbeParams: salt,
-             * iterations) from the caller, as .NET passes them (pbeWithSHAAnd3-KeyTripleDES-CBC) */
-            std::string oid = param_wstr(param_find(params, NCB_PKCS_ALG_OID));
-            const nc_buffer *prm = param_find(params, NCB_PKCS_ALG_PARAM);
-            int nid = oid.empty() ? NID_pbe_WithSHA1And3_Key_TripleDES_CBC : OBJ_txt2nid(oid.c_str());
+            /* EncryptedPrivateKeyInfo as .NET asks for it (CngHelpers.ExportPkcs8KeyBlob): NCRYPTBUFFER_PKCS_ALG_OID
+             * a NUL-terminated ANSI OID string, NCRYPTBUFFER_PKCS_ALG_PARAM a CRYPT_PKCS12_PBE_PARAMS
+             * { int iIterations; ULONG cbSalt; } followed by the salt (bug: the OID was read as UTF-16 and the
+             * parameters as a DER PBEParameter, so .NET's ExportEncryptedPkcs8PrivateKey failed). The KSP
+             * encrypts with the PKCS#12 3DES schemes. */
+            int nid = NID_pbe_WithSHA1And3_Key_TripleDES_CBC;
+            if (const nc_buffer *ob = param_find(params, NCB_PKCS_ALG_OID)) {
+                if (!ob->pvBuffer || !ob->cbBuffer || ob->cbBuffer > 128) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
+                std::string oid((const char *)ob->pvBuffer, strnlen((const char *)ob->pvBuffer, ob->cbBuffer));
+                ASN1_OBJECT *o = oid.empty() || oid.find_first_not_of("0123456789.") != std::string::npos ? nullptr : OBJ_txt2obj(oid.c_str(), 1);
+                nid = o ? OBJ_obj2nid(o) : NID_undef;
+                ASN1_OBJECT_free(o); ERR_clear_error();
+                if (nid != NID_pbe_WithSHA1And3_Key_TripleDES_CBC && nid != NID_pbe_WithSHA1And2_Key_TripleDES_CBC) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_NOT_SUPPORTED__; }
+            }
             std::vector<unsigned char> salt(8); int iter = 2048;
-            PBEPARAM *pp = nullptr;
-            if (prm && prm->pvBuffer && prm->cbBuffer) {
-                const unsigned char *q = (const unsigned char *)prm->pvBuffer;
-                if (!(pp = d2i_PBEPARAM(NULL, &q, (long)prm->cbBuffer))) { PKCS8_PRIV_KEY_INFO_free(p8); ERR_clear_error(); return NTE_INVALID_PARAMETER__; }
-#if OPENSSL_VERSION_NUMBER >= 0x40100000L
-                size_t sl = ASN1_STRING_get_length(pp->salt);
-#else
-                size_t sl = (size_t)ASN1_STRING_length(pp->salt);
-#endif
-                const unsigned char *sd = ASN1_STRING_get0_data(pp->salt);
-                if (!sd || !sl || sl > 64) { PBEPARAM_free(pp); PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
-                salt.assign(sd, sd + sl);
-                long it = ASN1_INTEGER_get(pp->iter);
-                if (it <= 0 || it > 10000000) { PBEPARAM_free(pp); PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
-                iter = (int)it;
+            if (const nc_buffer *prm = param_find(params, NCB_PKCS_ALG_PARAM)) {
+                struct { int iIterations; ULONG cbSalt; } pp;
+                if (!prm->pvBuffer || prm->cbBuffer < sizeof pp) { PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__; }
+                memcpy(&pp, prm->pvBuffer, sizeof pp);
+                if (pp.iIterations <= 0 || pp.iIterations > 10000000 || !pp.cbSalt || pp.cbSalt > 64 || prm->cbBuffer - sizeof pp < pp.cbSalt) {
+                    PKCS8_PRIV_KEY_INFO_free(p8); return NTE_INVALID_PARAMETER__;
+                }
+                salt.assign((const BYTE *)prm->pvBuffer + sizeof pp, (const BYTE *)prm->pvBuffer + sizeof pp + pp.cbSalt);
+                iter = pp.iIterations;
             } else RAND_bytes(salt.data(), (int)salt.size());
             std::string pw = utf8_secret(sec);
-            X509_SIG *es = p8 && nid != NID_undef ? PKCS8_encrypt(nid, NULL, pw.c_str(), (int)pw.size(), salt.data(), (int)salt.size(), iter, p8) : nullptr;
-            OPENSSL_cleanse(&pw[0], pw.size());
-            PBEPARAM_free(pp);
+            X509_SIG *es = p8 ? PKCS8_encrypt(nid, NULL, pw.c_str(), (int)pw.size(), salt.data(), (int)salt.size(), iter, p8) : nullptr;
+            wipe(pw);
             l = es ? i2d_X509_SIG(es, &der) : 0;
             X509_SIG_free(es);
-            if (l <= 0) { PKCS8_PRIV_KEY_INFO_free(p8); ERR_clear_error(); return nid == NID_undef ? NTE_NOT_SUPPORTED__ : NTE_FAIL__; }
+            if (l <= 0) { PKCS8_PRIV_KEY_INFO_free(p8); ERR_clear_error(); return NTE_FAIL__; }
         } else l = p8 ? i2d_PKCS8_PRIV_KEY_INFO(p8, &der) : 0;
         PKCS8_PRIV_KEY_INFO_free(p8);
         ERR_clear_error();
