@@ -836,6 +836,89 @@ static void test_kdf(void)
     BCryptDestroyHash(h);
 }
 
+/* ---- properties, pseudo-handles, providers */
+static void test_properties(void)
+{
+    static const struct { BCRYPT_ALG_HANDLE h; const WCHAR *name; } ph[] = {
+        { BCRYPT_MD2_ALG_HANDLE, L"MD2" }, { BCRYPT_MD4_ALG_HANDLE, L"MD4" }, { BCRYPT_AES_CMAC_ALG_HANDLE, L"AES-CMAC" }, { BCRYPT_AES_GMAC_ALG_HANDLE, L"AES-GMAC" },
+        { BCRYPT_HMAC_MD2_ALG_HANDLE, L"MD2" }, { BCRYPT_HMAC_MD4_ALG_HANDLE, L"MD4" }, { BCRYPT_3DES_CBC_ALG_HANDLE, L"3DES" }, { BCRYPT_3DES_112_CFB_ALG_HANDLE, L"3DES_112" },
+        { BCRYPT_DES_CFB_ALG_HANDLE, L"DES" }, { BCRYPT_DESX_ECB_ALG_HANDLE, L"DESX" }, { BCRYPT_RC2_CFB_ALG_HANDLE, L"RC2" }, { BCRYPT_RC4_ALG_HANDLE, L"RC4" },
+        { BCRYPT_DH_ALG_HANDLE, L"DH" }, { BCRYPT_DSA_ALG_HANDLE, L"DSA" }, { BCRYPT_CAPI_KDF_ALG_HANDLE, L"CAPI_KDF" }, { BCRYPT_PBKDF2_ALG_HANDLE, L"PBKDF2" },
+        { BCRYPT_SP800108_CTR_HMAC_ALG_HANDLE, L"SP800_108_CTR_HMAC" }, { BCRYPT_SP80056A_CONCAT_ALG_HANDLE, L"SP800_56A_CONCAT" },
+        { BCRYPT_TLS1_1_KDF_ALG_HANDLE, L"TLS1_1_KDF" }, { BCRYPT_TLS1_2_KDF_ALG_HANDLE, L"TLS1_2_KDF" }, { BCRYPT_XTS_AES_ALG_HANDLE, L"XTS-AES" },
+        { BCRYPT_HKDF_ALG_HANDLE, L"HKDF" }, { BCRYPT_CHACHA20_POLY1305_ALG_HANDLE, L"CHACHA20_POLY1305" } };
+    for (size_t i = 0; i < sizeof ph / sizeof ph[0]; i++) {
+        if (!alg_name_is(ph[i].h, ph[i].name)) { printf("  pseudo-handle %p\n", ph[i].h); fails++; }
+    }
+    BYTE buf[256]; ULONG n; DWORD v; WCHAR mode[40];
+    /* the pseudo-handles are shared and fixed: Windows answers STATUS_ACCESS_DENIED */
+    CHECK(BCryptSetProperty(BCRYPT_AES_CBC_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == STATUS_ACCESS_DENIED);
+    CHECK(BCryptSetProperty((BCRYPT_ALG_HANDLE)0x5551, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == STATUS_INVALID_HANDLE);
+    CHECK(!BCryptGetProperty(BCRYPT_3DES_CFB_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)mode, sizeof mode, &n, 0) && !wcscmp(mode, BCRYPT_CHAIN_MODE_CFB) && n == 64);
+    CHECK(BCryptGetProperty(BCRYPT_3DES_CFB_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)mode, 63, &n, 0) == STATUS_BUFFER_TOO_SMALL && n == 64);
+    /* the size protocol */
+    CHECK(BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_HASH_LENGTH, buf, 4, NULL, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, NULL, buf, 4, &n, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(!BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_HASH_LENGTH, NULL, 0, &n, 0) && n == 4);
+    memset(buf, 0xcc, 4);
+    CHECK(BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_HASH_LENGTH, buf, 3, &n, 0) == STATUS_BUFFER_TOO_SMALL && n == 4 && buf[0] == 0xcc);
+    CHECK(BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, L"NoSuchProperty", buf, 4, &n, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptGetProperty(NULL, BCRYPT_HASH_LENGTH, buf, 4, &n, 0) == STATUS_INVALID_HANDLE);
+    /* hashes: OIDs, keyed, reusable */
+    CHECK(!BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_HASH_OID_LIST, buf, sizeof buf, &n, 0));
+    BCRYPT_OID_LIST *ol = (BCRYPT_OID_LIST *)buf;
+    CHECK(ol->dwOIDCount == 1 && ol->pOIDs[0].cbOID == 11 && hexeq(ol->pOIDs[0].pbOID, 11, "0609608648016503040201"));
+    CHECK(!BCryptGetProperty(BCRYPT_SHA1_ALG_HANDLE, BCRYPT_HASH_OID_LIST, buf, sizeof buf, &n, 0) && ((BCRYPT_OID_LIST *)buf)->dwOIDCount == 2);
+    CHECK(!BCryptGetProperty(BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_IS_KEYED_HASH, (UCHAR *)&v, 4, &n, 0) && v == 1);
+    CHECK(!BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_IS_KEYED_HASH, (UCHAR *)&v, 4, &n, 0) && v == 0);
+    CHECK(!BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_IS_REUSABLE_HASH, (UCHAR *)&v, 4, &n, 0) && v == 1);
+    CHECK(!BCryptGetProperty(BCRYPT_SHA512_ALG_HANDLE, BCRYPT_OBJECT_LENGTH, (UCHAR *)&v, 4, &n, 0) && v);
+    /* ciphers */
+    BCRYPT_KEY_LENGTHS_STRUCT kl; BCRYPT_AUTH_TAG_LENGTHS_STRUCT tl;
+    CHECK(!BCryptGetProperty(BCRYPT_AES_CCM_ALG_HANDLE, BCRYPT_AUTH_TAG_LENGTH, (UCHAR *)&tl, sizeof tl, &n, 0) && tl.dwMinLength == 4 && tl.dwMaxLength == 16 && tl.dwIncrement == 2);
+    CHECK(!BCryptGetProperty(BCRYPT_AES_GCM_ALG_HANDLE, BCRYPT_AUTH_TAG_LENGTH, (UCHAR *)&tl, sizeof tl, &n, 0) && tl.dwMinLength == 12 && tl.dwMaxLength == 16);
+    CHECK(BCryptGetProperty(BCRYPT_AES_CBC_ALG_HANDLE, BCRYPT_AUTH_TAG_LENGTH, (UCHAR *)&tl, sizeof tl, &n, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(!BCryptGetProperty(BCRYPT_RC2_CBC_ALG_HANDLE, BCRYPT_KEY_LENGTHS, (UCHAR *)&kl, sizeof kl, &n, 0) && kl.dwMinLength == 16 && kl.dwMaxLength == 128 && kl.dwIncrement == 8);
+    CHECK(!BCryptGetProperty(BCRYPT_3DES_112_CBC_ALG_HANDLE, BCRYPT_KEY_LENGTHS, (UCHAR *)&kl, sizeof kl, &n, 0) && kl.dwMinLength == 128 && kl.dwMaxLength == 128);
+    CHECK(!BCryptGetProperty(BCRYPT_AES_ECB_ALG_HANDLE, BCRYPT_BLOCK_SIZE_LIST, (UCHAR *)&v, 4, &n, 0) && v == 16 && n == 4);
+    CHECK(!BCryptGetProperty(BCRYPT_DES_CBC_ALG_HANDLE, BCRYPT_KEY_OBJECT_LENGTH, (UCHAR *)&v, 4, &n, 0) && v);
+    CHECK(!BCryptGetProperty(BCRYPT_HKDF_ALG_HANDLE, BCRYPT_KEY_LENGTHS, (UCHAR *)&kl, sizeof kl, &n, 0) && kl.dwMaxLength == 16384);
+    CHECK(BCryptGetProperty(BCRYPT_HKDF_ALG_HANDLE, BCRYPT_BLOCK_LENGTH, (UCHAR *)&v, 4, &n, 0) == STATUS_NOT_SUPPORTED);
+    BCRYPT_KEY_HANDLE key = sym_key(BCRYPT_AES_GCM_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f");
+    CHECK(BCryptGetProperty(key, BCRYPT_AUTH_TAG_LENGTH, (UCHAR *)&tl, sizeof tl, &n, 0) == STATUS_NOT_SUPPORTED);   /* only on the provider */
+    CHECK(!BCryptSetProperty(key, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_CCM, sizeof BCRYPT_CHAIN_MODE_CCM, 0));
+    CHECK(BCryptSetProperty(key, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_NA, sizeof BCRYPT_CHAIN_MODE_NA, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptSetProperty(key, NULL, NULL, 0, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(key);
+    /* asymmetric providers */
+    CHECK(!BCryptGetProperty(BCRYPT_RSA_ALG_HANDLE, BCRYPT_PADDING_SCHEMES, (UCHAR *)&v, 4, &n, 0) && (v & BCRYPT_SUPPORTED_PAD_OAEP) && (v & BCRYPT_SUPPORTED_PAD_PSS));
+    CHECK(BCryptGetProperty(BCRYPT_DSA_ALG_HANDLE, BCRYPT_PADDING_SCHEMES, (UCHAR *)&v, 4, &n, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(!BCryptGetProperty(BCRYPT_DH_ALG_HANDLE, BCRYPT_KEY_LENGTHS, (UCHAR *)&kl, sizeof kl, &n, 0) && kl.dwMinLength == 512 && kl.dwMaxLength == 4096 && kl.dwIncrement == 64);
+    /* opening providers */
+    BCRYPT_ALG_HANDLE alg;
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, L"Some Other Provider", 0) == STATUS_NOT_FOUND);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptOpenAlgorithmProvider(NULL, BCRYPT_SHA1_ALGORITHM, NULL, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, NULL, NULL, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, L"NOPE", NULL, 0) == STATUS_NOT_FOUND);
+    CHECK(!BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, MS_PRIMITIVE_PROVIDER, BCRYPT_HASH_REUSABLE_FLAG));
+    BCRYPT_HASH_HANDLE h; BYTE d1[20];
+    CHECK(!BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) && !BCryptFinishHash(h, d1, 20, 0) && !BCryptHashData(h, (UCHAR *)"x", 1, 0));   /* reusable from the provider */
+    CHECK(BCryptCreateHash(alg, &h, buf, 8, NULL, 0, 0) == STATUS_BUFFER_TOO_SMALL);   /* the caller's object buffer is too small */
+    BCryptDestroyHash(h);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    /* BCryptEnumAlgorithms */
+    ULONG count = 0; BCRYPT_ALGORITHM_IDENTIFIER *list = NULL; int rc2 = 0, sha = 0;
+    CHECK(!BCryptEnumAlgorithms(BCRYPT_CIPHER_OPERATION, &count, &list, 0) && count >= 8);
+    for (ULONG i = 0; i < count; i++) { rc2 |= !wcscmp(list[i].pszName, L"RC2"); sha |= !wcscmp(list[i].pszName, L"SHA256"); CHECK(list[i].dwClass == BCRYPT_CIPHER_INTERFACE); }
+    CHECK(rc2 && !sha);
+    BCryptFreeBuffer(list);
+    CHECK(BCryptEnumAlgorithms(0x80, &count, &list, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptEnumAlgorithms(0, NULL, &list, 0) == STATUS_INVALID_PARAMETER);
+    /* BCryptGenRandom flags */
+    CHECK(!BCryptGenRandom(BCRYPT_RNG_ALG_HANDLE, buf, 16, BCRYPT_RNG_USE_ENTROPY_IN_BUFFER));
+}
+
 int main(void)
 {
     test_lifetime();
@@ -850,6 +933,7 @@ int main(void)
     test_ecc();
     test_rsa();
     test_kdf();
+    test_properties();
     printf(fails ? "BCRYPT FAILED (%d)\n" : "BCRYPT OK\n", fails);
     return fails != 0;
 }
