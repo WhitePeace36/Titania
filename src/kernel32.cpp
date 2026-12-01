@@ -11,6 +11,7 @@
 #include <termios.h>
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/personality.h>
 #include <sys/utsname.h>
@@ -272,6 +273,110 @@ void tt_memory_unregister(void *base)
     mem_lock_leave();
 }
 
+/* ---- the address-space layout of a 64-bit process (tt_address_space_init) ----
+ * Windows hands out addresses bottom-up: VirtualAlloc, views and stacks of a 64-bit process lie low (below
+ * 4 GiB, or at 1-3 TB for /HIGHENTROPYVA programs), far below 8 TB, and only MEM_TOP_DOWN and relocated images
+ * go to the top. Linux places mappings top-down from 128 TB. Bug: every address Titania returned was above
+ * 8 TB (0x7F..), which programs that pack a pointer into 43 or 44 bits (the lock-free lists of Microsoft's
+ * 64-bit xaudio2_7.dll) do not survive.
+ *
+ * So the address space is divided at start, before anything is mapped for the program: every free range in
+ * [64 KiB, 6 TB) and [8 TB, 128 TB) is reserved (PROT_NONE) and becomes a pool that only the functions below
+ * allocate from, with their own bookkeeping (vm_free, under mem_lock) and MAP_FIXED over the reservation.
+ * What is left free, [6 TB, 8 TB), is where the kernel puts every mapping it places itself: glibc's malloc
+ * (the Windows heap), host libraries and drivers, thread stacks, TEBs. Nothing of the host can land in the
+ * low range, and everything the program sees as data lies below 8 TB. Freed memory goes back to the
+ * reservation. Without pools (32-bit, TITANIA_VM_LAYOUT=legacy, RLIMIT_AS) the kernel places everything. */
+struct vm_range { uintptr_t lo, hi; };
+constexpr uintptr_t VM_HOST_LO = (uintptr_t)(0x60000000000ull), VM_HOST_HI = (uintptr_t)(0x80000000000ull);
+static vm_range vm_pool[2048]; static int vm_npool;        /* what was reserved at start: sorted, fixed after it */
+static vm_range *vm_free; static int vm_nfree, vm_capfree; /* the unallocated parts of the pools, sorted (mem_lock) */
+static uintptr_t vm_start = 0x10000;                       /* where bottom-up placement begins */
+static uint64_t vm_free_bytes;                             /* atomic: reserved and not allocated */
+bool tt_vm_low;                                            /* pools are in use: program memory lies below 8 TB */
+static inline uintptr_t up64k(uintptr_t v) { return (v + 0xFFFF) & ~(uintptr_t)0xFFFF; }
+
+/* [a, e) against the pools: the index of the pool that holds all of it, -1 if it touches none, -2 if it
+ * lies partly inside one */
+static int vm_pool_of(uintptr_t a, uintptr_t e)
+{
+    int lo = 0, hi = vm_npool;
+    while (lo < hi) { int m = (lo + hi) / 2; if (vm_pool[m].hi <= a) lo = m + 1; else hi = m; }
+    if (lo == vm_npool || vm_pool[lo].lo >= e) return -1;
+    return vm_pool[lo].lo <= a && e <= vm_pool[lo].hi ? lo : -2;
+}
+/* the first free range that ends above a */
+static int vm_free_at(uintptr_t a)
+{
+    int lo = 0, hi = vm_nfree;
+    while (lo < hi) { int m = (lo + hi) / 2; if (vm_free[m].hi <= a) lo = m + 1; else hi = m; }
+    return lo;
+}
+static bool vm_free_room(void)
+{
+    if (vm_nfree < vm_capfree) return true;
+    int cap = vm_capfree ? vm_capfree * 2 : 256;
+    vm_range *n = (vm_range *)realloc(vm_free, sizeof(vm_range) * cap);
+    if (!n) return false;
+    vm_free = n; vm_capfree = cap;
+    return true;
+}
+/* take [a, e) out of free range i, which holds it */
+static bool vm_cut(int i, uintptr_t a, uintptr_t e)
+{
+    vm_range r = vm_free[i];
+    if (r.lo < a && e < r.hi) {
+        if (!vm_free_room()) return false;
+        memmove(&vm_free[i + 2], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1));
+        vm_free[i].hi = a; vm_free[i + 1] = (vm_range){ e, r.hi }; vm_nfree++;
+    } else if (r.lo < a) vm_free[i].hi = a;
+    else if (e < r.hi) vm_free[i].lo = e;
+    else { memmove(&vm_free[i], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1)); vm_nfree--; }
+    __atomic_fetch_sub(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
+    return true;
+}
+/* [a, e), inside one pool, is free again. A range that is (partly) free already is a caller's bug: left alone. */
+static void vm_give(uintptr_t a, uintptr_t e)
+{
+    int i = vm_free_at(a);
+    if (i < vm_nfree && vm_free[i].lo < e) { tt_log("vm: %#lx-%#lx freed twice\n", (unsigned long)a, (unsigned long)e); return; }
+    bool prev = i > 0 && vm_free[i - 1].hi == a, next = i < vm_nfree && vm_free[i].lo == e;
+    if (prev && next) { vm_free[i - 1].hi = vm_free[i].hi; memmove(&vm_free[i], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1)); vm_nfree--; }
+    else if (prev) vm_free[i - 1].hi = e;
+    else if (next) vm_free[i].lo = a;
+    else {
+        if (!vm_free_room()) return;   /* out of memory for the list: the range stays reserved, unused */
+        memmove(&vm_free[i + 1], &vm_free[i], sizeof(vm_range) * (vm_nfree - i));
+        vm_free[i] = (vm_range){ a, e }; vm_nfree++;
+    }
+    __atomic_fetch_add(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
+}
+/* a free place for span bytes that starts at lo or above and ends at hi or below, aligned: the lowest
+ * (Windows' default) or, top_down, the highest. 0: none. *idx: the free range it lies in. */
+static uintptr_t vm_place(size_t span, uintptr_t lo, uintptr_t hi, size_t align, bool top_down, int *idx)
+{
+    if (!vm_nfree || !span || hi < lo) return 0;
+    if (hi > vm_free[vm_nfree - 1].hi - 1) hi = vm_free[vm_nfree - 1].hi - 1;
+    if (!top_down) {
+        for (int i = vm_free_at(lo); i < vm_nfree; i++) {
+            uintptr_t c = vm_free[i].lo > lo ? vm_free[i].lo : lo;
+            c = (c + align - 1) & ~(uintptr_t)(align - 1);
+            if (c < lo || c + span < c || c + span - 1 > hi) break;   /* nothing higher fits either */
+            if (c + span <= vm_free[i].hi) { *idx = i; return c; }
+        }
+        return 0;
+    }
+    int i = vm_free_at(hi);
+    if (i == vm_nfree) i--;
+    for (; i >= 0 && vm_free[i].hi > lo; i--) {
+        uintptr_t top = vm_free[i].hi - 1 > hi ? hi + 1 : vm_free[i].hi;
+        if (top < span) break;
+        uintptr_t c = (top - span) & ~(uintptr_t)(align - 1);
+        if (c >= vm_free[i].lo && c >= lo) { *idx = i; return c; }
+    }
+    return 0;
+}
+
 uintptr_t tt_max_app_address(void);
 static bool beyond_user_space(const void *a);
 /* [addr, addr+size) reaches beyond the highest user address */
@@ -307,6 +412,103 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
     return al;
 }
 
+/* Anonymous private memory for the program, mem_lock held: size bytes (pages) at addr (a 64 KiB boundary), or,
+ * without one, placed inside [lo, hi] on an align boundary. An allocation owns the rest of its last 64 KiB
+ * unit, as on Windows. NULL: errno is EEXIST when the address is taken, else ENOMEM. */
+static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uintptr_t lo = 0, uintptr_t hi = 0, size_t align = 0x10000)
+{
+    uintptr_t a = (uintptr_t)addr, span = up64k(size);
+    bool bounded = lo || hi;
+    if (span < size) { errno = ENOMEM; return NULL; }
+    if (vm_npool) {
+        int i = -1;
+        if (a) {
+            int p = a + span < a ? -2 : vm_pool_of(a, a + span);
+            if (p == -2) { errno = EEXIST; return NULL; }
+            if (p >= 0) {
+                i = vm_free_at(a);
+                if (i == vm_nfree || vm_free[i].lo > a || a + span > vm_free[i].hi) { errno = EEXIST; return NULL; }
+            }
+        } else {
+            uintptr_t max = tt_max_app_address();
+            if (!hi || hi > max) hi = max;
+            if (!bounded && !top_down) a = vm_place(span, vm_start, hi, align, false, &i);   /* below the start only when all above is taken */
+            if (!a) a = vm_place(span, lo > 0x10000 ? lo : 0x10000, hi, align, top_down, &i);
+            if (!a) { errno = ENOMEM; return NULL; }
+        }
+        if (i >= 0) {
+            if (!vm_cut(i, a, a + span)) { errno = ENOMEM; return NULL; }
+            void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) { int e = errno; vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+            return p;
+        }
+    }
+    return map_aligned(addr, size, prot, 0);   /* no pools, or an address outside them: wherever the kernel has room */
+}
+/* give memory from vm_map_locked back (all of it) */
+static void vm_unmap_locked(void *addr, size_t size)
+{
+    uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
+    if (vm_npool && vm_pool_of(a, e) >= 0) {
+        mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        vm_give(a, e);
+    } else munmap(addr, size);
+}
+/* for the loader and file views: address space for an image or a view (TT_VM_TOP_DOWN: from the top, where
+ * Windows puts relocated images). The caller maps what it likes over it and gives all of it back. */
+void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
+{
+    size = (size + 0xFFF) & ~(size_t)0xFFF;
+    if (!size || ((uintptr_t)addr & 0xFFFF)) { errno = EINVAL; return NULL; }
+    mem_lock_enter();
+    void *p = vm_map_locked(addr, size, prot, flags & 1 /* TT_VM_TOP_DOWN */);
+    int e = errno;
+    mem_lock_leave();
+    errno = e;
+    return p;
+}
+void tt_vm_unmap(void *addr, size_t size)
+{
+    mem_lock_enter();
+    vm_unmap_locked(addr, (size + 0xFFF) & ~(size_t)0xFFF);
+    mem_lock_leave();
+}
+
+/* a free address for size bytes inside [lo, hi] (not taken: the caller maps there and retries when another
+ * thread was faster). 0: none; (uintptr_t)-1: no pools. */
+uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
+{
+    if (!vm_npool) return (uintptr_t)-1;
+    uintptr_t max = tt_max_app_address(); int i;
+    mem_lock_enter();
+    uintptr_t a = vm_place(up64k(size), lo > 0x10000 ? lo : 0x10000, !hi || hi > max ? max : hi, align < 0x10000 ? 0x10000 : align, top_down, &i);
+    mem_lock_leave();
+    return a;
+}
+/* a new allocation (mem_lock held): at hint, or placed in [lo, hi] */
+static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
+{
+    int p = (type & MEM_COMMIT) ? win_to_prot(prot) : PROT_NONE;
+    void *res = vm_map_locked(hint, size, p, type & MEM_TOP_DOWN, lo, hi, align);
+    if (res) {
+        if (type & MEM_LARGE_PAGES) madvise(res, size, MADV_HUGEPAGE);
+        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE) });
+    }
+    return res;
+}
+/* VirtualAlloc of new memory that lies inside [lo, hi] on an align boundary (NtAllocateVirtualMemory's
+ * zero_bits, VirtualAlloc2's address requirements), from the pools' bookkeeping: no search through the
+ * kernel's list of mappings, no race with other threads. (void *)-1 without pools: the caller searches. */
+void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
+{
+    if (!vm_npool) return (void *)-1;
+    size = (size + 0xFFF) & ~0xFFFul;
+    if (!size) return NULL;
+    mem_lock_enter();
+    void *res = alloc_new_locked(NULL, size, type, prot, lo, hi, align < 0x10000 ? 0x10000 : align);
+    mem_lock_leave();
+    return res;
+}
 static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
 {
     if (!size || size > tt_max_app_address() + 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
@@ -326,15 +528,7 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
             res = a;
             region_set(a, size, prot, MEM_COMMIT);   /* the range may span regions split earlier */
         }
-    } else {
-        void *hint = addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL;
-        int p = (type & MEM_COMMIT) ? win_to_prot(prot) : PROT_NONE;
-        res = map_aligned(hint, size, p, (type & MEM_LARGE_PAGES) ? 0 : 0);
-        if (res) {
-            if (type & MEM_LARGE_PAGES) madvise(res, size, MADV_HUGEPAGE);
-            region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE) });
-        }
-    }
+    } else res = alloc_new_locked(addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL, size, type, prot, 0, 0, 0x10000);
     mem_lock_leave();
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
      * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */
@@ -361,7 +555,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         size_t total = 0;
         for (int k = 0; k < nregions; k++) if (regions[k].alloc_base == ab) { uint8_t *e = regions[k].base + regions[k].size; if ((size_t)(e - ab) > total) total = e - ab; }
         if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, regions[i].base, regions[i].size, regions[i].type);
-        munmap(ab, total);
+        vm_unmap_locked(ab, total);
         for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
     } else {
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
@@ -519,6 +713,17 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         query_from_page(addr, mbi);
         return sizeof *mbi;
     }
+    /* inside a pool and no region: free, up to the next region or the pool's end. (Bug while writing the pools:
+     * the reservation showed as committed PAGE_NOACCESS memory, 6 TB of it, from /proc/self/maps.) */
+    if (int pi = vm_npool ? vm_pool_of((uintptr_t)addr, (uintptr_t)addr + 1) : -1; pi >= 0) {
+        uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF, e = vm_pool[pi].hi;
+        int lo = 0, hi = nregions;
+        while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= a) lo = m + 1; else hi = m; }
+        if (lo < nregions && (uintptr_t)regions[lo].base < e) e = (uintptr_t)regions[lo].base;
+        mem_lock_leave();
+        mbi->BaseAddress = (void *)a; mbi->RegionSize = e - a; mbi->State = MEM_FREE; mbi->Protect = 0x01;
+        return sizeof *mbi;
+    }
     mem_lock_leave();
     /* Bug: addresses beyond user space were answered from the host's mappings (the reservation that keeps a
      * 32-bit program below 2 GiB showed as committed memory); Windows fails with ERROR_INVALID_PARAMETER, which
@@ -530,6 +735,15 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         return sizeof *mbi;
     }
     if (beyond_user_space(addr) || !query_maps(addr, mbi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (vm_npool) {   /* the kernel lists a pool's reservation and what borders it as one mapping: the pools are answered above */
+        uintptr_t a = (uintptr_t)addr, b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
+        int lo = 0, hi = vm_npool;
+        while (lo < hi) { int m = (lo + hi) / 2; if (vm_pool[m].hi <= a) lo = m + 1; else hi = m; }
+        if (lo < vm_npool && vm_pool[lo].lo < e) e = vm_pool[lo].lo;
+        if (lo > 0 && vm_pool[lo - 1].hi > b) b = vm_pool[lo - 1].hi;
+        if (mbi->AllocationBase == mbi->BaseAddress) mbi->AllocationBase = (void *)b;
+        mbi->BaseAddress = (void *)b; mbi->RegionSize = e - b;
+    }
     query_from_page(addr, mbi);
     return sizeof *mbi;
 }
@@ -550,10 +764,24 @@ static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
 #define PROCESS_HEAP ((HANDLE)0x10000)
 static inline size_t heap_magic(const void *user) { return (size_t)0x48434C4E5449544Eull ^ (size_t)(uintptr_t)user; }
 
+/* A block from above 8 TB (64-bit, see the address-space layout above): the only memory malloc has up there is
+ * what was left of the heap glibc started after the executable, a bounded amount. Such a block is kept, never
+ * handed out, and another one is taken. */
+#ifdef __x86_64__
+__attribute__((noinline, cold)) static size_t *heap_low_retry(size_t *p, size_t total, bool zero)
+{
+    for (int i = 0; tt_vm_low && i < 64 && p && (uintptr_t)p >= VM_HOST_HI; i++) p = (size_t *)(zero ? calloc(1, total) : malloc(total));
+    return p;
+}
+#define HEAP_LOW(p, total, zero) do { if (__builtin_expect((uintptr_t)(p) >= VM_HOST_HI, 0)) (p) = heap_low_retry((p), (total), (zero)); } while (0)
+#else
+#define HEAP_LOW(p, total, zero) do { } while (0)
+#endif
 static inline void *heap_alloc(size_t n, bool zero)
 {
     if (__builtin_expect(n > (size_t)-1 - 16, 0)) return NULL;   /* (bug: n + 16 wrapped: a tiny block of "size" n) */
     size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));
+    HEAP_LOW(p, n + 16, zero);
     if (!p) return NULL;
     p[0] = n; p[1] = heap_magic(p + 2);
     return p + 2;
@@ -895,6 +1123,12 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     size_t old = heap_hdr(p)[0];
     size_t *q = (size_t *)realloc(heap_hdr(p), n + 16);
     if (!q) return NULL;
+#ifdef __x86_64__
+    if (__builtin_expect((uintptr_t)q >= VM_HOST_HI && tt_vm_low, 0)) {   /* moved to a block above 8 TB: see heap_low_retry */
+        size_t *l = heap_low_retry((size_t *)malloc(n + 16), n + 16, false);
+        if (l && (uintptr_t)l < VM_HOST_HI) { memcpy(l, q, (old < n ? old : n) + 16); q = l; } else free(l);
+    }
+#endif
     q[0] = n; q[1] = heap_magic(q + 2);
     if (zero_new && n > old) memset((uint8_t *)(q + 2) + old, 0, n - old);
     return q + 2;
@@ -1365,6 +1599,10 @@ static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
     int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) { ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; pages = strtoul(buf, NULL, 10); } }
     ULONGLONG total = (ULONGLONG)pages * 4096;
+    {   /* the pools' reservation is address space the program can still have */
+        uint64_t reserved = __atomic_load_n(&vm_free_bytes, __ATOMIC_RELAXED);
+        total = total > reserved ? total - reserved : 0;
+    }
 #ifndef __x86_64__
     static uint64_t above_plus1;   /* atomic; bytes mapped at hi and above, +1 */
     uint64_t above = __atomic_load_n(&above_plus1, __ATOMIC_RELAXED);
@@ -1654,13 +1892,114 @@ int tt_ncpus(void) { return topo_count(); }
  * mapping below it: VirtualAlloc, glibc's malloc under the heap and the CRT, thread stacks and TEBs, images,
  * file views, and what host libraries (Vulkan drivers: mapped buffers the program sees) map. What ld.so loaded
  * before stays where it is. Large-address-aware programs keep all 4 GiB. */
+bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
-void tt_address_space_init(const char *exe, char **argv) { (void)exe; (void)argv; }
 static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
+/* the initial thread's stack grows on demand, and only into free address space: let it grow now */
+__attribute__((noinline)) static void grow_initial_stack(size_t n)
+{
+    volatile char *p = (volatile char *)alloca(n);
+    for (size_t o = n; o >= 4096; o -= 4096) p[o - 1] = 0;
+}
+/* The heap glibc made before the pools existed lies after the executable (0x55.., above 8 TB) and can no
+ * longer grow (the reservation follows it), but its free memory would still be handed out: use it up. What
+ * the runtime frees into it later is caught where the heap hands out blocks (heap_low_retry). */
+static void drain_high_heap(void)
+{
+    int n = 0;
+    for (size_t sz = 0x10000; sz >= 16 && n < 200000; sz /= 2)
+        for (;; n++) { void *q = malloc(sz); __asm__ volatile("" : "+r"(q)); if (!q) break; if ((uintptr_t)q < VM_HOST_HI) { free(q); break; } }
+    for (size_t sz = 24; sz <= 1032 && n < 200000; sz += 16)   /* the thread cache's size classes */
+        for (;; n++) { void *q = malloc(sz); __asm__ volatile("" : "+r"(q)); if (!q) break; if ((uintptr_t)q < VM_HOST_HI) { free(q); break; } }
+}
+void tt_address_space_init(const char *exe, char **argv)
+{
+    (void)argv;
+    const char *mode = getenv("TITANIA_VM_LAYOUT");
+    if (mode && !strcmp(mode, "legacy")) return;
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_AS, &rl) && rl.rlim_cur != RLIM_INFINITY) return;   /* reservations count against the limit */
+    uintptr_t min_addr = 0x10000;
+    int fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char b[32]; ssize_t r = read(fd, b, sizeof b - 1); close(fd);
+        if (r > 0) { b[r] = 0; uintptr_t v = up64k(strtoul(b, NULL, 10)); if (v > min_addr) min_addr = v; }
+    }
+    grow_initial_stack(1u << 20);
+    /* the free ranges, from the kernel's list (raw reads into static memory: nothing here may map anything,
+     * and the whole list is read before the first reservation changes it) */
+    fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    static char buf[1 << 20];
+    size_t n = 0; ssize_t r;
+    while (n < sizeof buf - 1 && (r = read(fd, buf + n, sizeof buf - 1 - n)) > 0) n += (size_t)r;
+    close(fd);
+    if (n >= sizeof buf - 1) return;
+    buf[n] = 0;
+    const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
+    /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
+     * kernel put the PEB into such a sliver, above 8 TB) */
+    auto reserve = [](uintptr_t a, uintptr_t e, bool pool) {
+        if (e <= a || mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
+        uintptr_t pa = up64k(a), pe = e & ~(uintptr_t)0xFFFF;
+        if (pool && pa < pe && vm_npool < (int)(sizeof vm_pool / sizeof vm_pool[0])) vm_pool[vm_npool++] = (vm_range){ pa, pe };
+        return true;
+    };
+    /* a free range, cut at the layout's borders: pool | KUSER_SHARED_DATA | pool | host | pool | beyond user space */
+    auto gap = [&](uintptr_t a, uintptr_t e) {
+        const struct { uintptr_t lo, hi; int kind; } part[] = {
+            { min_addr, kuser, 1 }, { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, VM_HOST_LO, 1 }, { VM_HOST_HI, top, 1 }, { top, ~(uintptr_t)0, 0 } };
+        for (auto &pt : part) {
+            uintptr_t lo = a > pt.lo ? a : pt.lo, hi = e < pt.hi ? e : pt.hi;
+            if (lo >= hi) continue;
+            bool ok = reserve(lo, hi, pt.kind == 1);
+            if (pt.kind == 2 && ok && lo == kuser && hi == kuser + 0x10000) tt_kuser_reserved = true;
+        }
+    };
+    uintptr_t cur = 0;
+    for (char *l = buf, *nl; (nl = strchr(l, '\n')); l = nl + 1) {
+        *nl = 0;
+        char *end; uintptr_t lo = strtoul(l, &end, 16), hi = *end == '-' ? strtoul(end + 1, NULL, 16) : 0;
+        if (hi <= cur) continue;
+        if (lo >= (uintptr_t)0x800000000000ull) break;   /* [vsyscall] */
+        /* below the initial stack: room to grow that is smaller than the kernel's stack guard gap, so that
+         * nothing else is ever mapped into it */
+        uintptr_t stop = strstr(l, "[stack]") && lo > cur + 0x80000 ? lo - 0x80000 : lo;
+        if (lo > cur) gap(cur, stop);
+        cur = hi;
+    }
+    gap(cur, (uintptr_t)0x7FFFFFFFF000ull);
+    if (!vm_npool) return;
+    vm_capfree = vm_npool + 256;
+    vm_free = (vm_range *)malloc(sizeof(vm_range) * vm_capfree);
+    if (!vm_free) { vm_npool = 0; return; }
+    memcpy(vm_free, vm_pool, sizeof(vm_range) * vm_npool); vm_nfree = vm_npool;
+    uint64_t total = 0;
+    for (int i = 0; i < vm_npool; i++) total += vm_pool[i].hi - vm_pool[i].lo;
+    __atomic_store_n(&vm_free_bytes, total, __ATOMIC_RELAXED);
+    tt_vm_low = true;
+    drain_high_heap();
+    /* Where bottom-up placement starts. Windows: low, right above 64 KiB; for an executable linked
+     * /HIGHENTROPYVA (IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) a random 64 KiB boundary with 24 bits of
+     * entropy, which puts data at 1 TB and above and leaves the low 4 GiB to images and to allocations that
+     * ask for them (zero_bits). TITANIA_ASLR=0: always low, the same addresses in every run. */
+    const char *aslr = getenv("TITANIA_ASLR");
+    if (aslr && !strcmp(aslr, "0")) return;
+    fd = open(exe, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
+    if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
+        pread(fd, nt, sizeof nt, pe) == (ssize_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && *(uint16_t *)(nt + 24) == 0x20B &&
+        (*(uint16_t *)(nt + 24 + 70) & 0x20)) {
+        uint32_t rnd = 0;
+        if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) rnd = (uint32_t)getpid() * 2654435761u;
+        vm_start = (uintptr_t)0x10000000000ull + ((uintptr_t)(rnd & 0xFFFFFF) << 16);
+    }
+    close(fd);
+}
 #else
 static uintptr_t user_limit = 0x7FFEFFFFu;
-bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
 static uintptr_t beyond[128][2]; static int nbeyond;   /* what tt_address_space_init reserved: no memory, to the program */
 uintptr_t tt_max_app_address(void) { return user_limit; }
 /* The legacy mmap layout (ulimit -s unlimited, personality ADDR_COMPAT_LAYOUT, vm.legacy_va_layout): the

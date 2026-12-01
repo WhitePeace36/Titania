@@ -2124,19 +2124,16 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     if (access & 0x2 /* FILE_MAP_WRITE */) prot |= PROT_WRITE;
     else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
     if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
-    void *p;
-    if (addr) p = mmap(addr, n, prot, flags | MAP_FIXED_NOREPLACE, o->u.mapping.fd, off);
-    else {   /* views start on the 64 KiB allocation granularity, as on Windows (Chromium rounds down to find them) */
-        size_t span = ((n + 0xFFF) & ~0xFFFul) + 0x10000;
-        uint8_t *raw = (uint8_t *)mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (raw == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        uint8_t *al = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~0xFFFFul);
-        p = mmap(al, n, prot, flags | MAP_FIXED, o->u.mapping.fd, off);
-        uint8_t *vend = al + ((n + 0xFFF) & ~0xFFFul);
-        if (al > raw) munmap(raw, (size_t)(al - raw));
-        if (raw + span > vend) munmap(vend, (size_t)(raw + span - vend));
-        if (p == MAP_FAILED) munmap(al, (size_t)(vend - al));
-    }
+    /* address space from the runtime's allocator (kernel32.cpp: bottom-up from low addresses, as Windows places
+     * views; on the 64 KiB allocation granularity, Chromium rounds down to find them), the file over it.
+     * Bug: an address off the granularity was mapped; Windows: ERROR_MAPPED_ALIGNMENT. */
+    extern void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
+    extern void tt_vm_unmap(void *addr, size_t size);
+    if ((uintptr_t)addr & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
+    void *space = tt_vm_map(addr, n, PROT_NONE, 0);
+    if (!space) { tt_set_last_error(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    void *p = mmap(space, n, prot, flags | MAP_FIXED, o->u.mapping.fd, off);
+    if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); errno = e; }
     if (p == MAP_FAILED) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
     tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, (prot & PROT_WRITE) ? 0x04 : 0x02, 0x40000 /* MEM_MAPPED */, p);
     if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
@@ -2150,8 +2147,8 @@ static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
     extern bool tt_memory_view_size(const void *p, size_t *size);
     size_t n = 0;
     if (!tt_memory_view_size(p, &n)) { TT_TRACE("UnmapViewOfFile(%p): not a view\n", p); { static int n; extern void tt_relay_dump(int); if (getenv("TITANIA_RELAY") && n++ < 2) tt_relay_dump(60); } tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
-    munmap((void *)p, n);
     tt_memory_unregister((void *)p);
+    { extern void tt_vm_unmap(void *addr, size_t size); tt_vm_unmap((void *)p, n); }
     return TRUE;
 }
 static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f) { (void)f; return tt_UnmapViewOfFile(p); }

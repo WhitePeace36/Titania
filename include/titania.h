@@ -958,6 +958,14 @@ extern WCHAR *tt_cmdline_w;
 void tt_seh_init(void);
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base);
 void tt_memory_unregister(void *base);
+/* Address space for the program (kernel32.cpp): anonymous private memory of size bytes at addr (a 64 KiB
+ * boundary; NULL: errno EEXIST when it is taken) or, with addr NULL, placed as Windows places allocations
+ * (bottom-up from low addresses; TT_VM_TOP_DOWN: from the top). The caller may map files over it; it gives
+ * all of it back with tt_vm_unmap (same address and size). Use these, not mmap, for anything a program sees
+ * at an address it chose or that should lie where Windows puts it. */
+#define TT_VM_TOP_DOWN 1u
+void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
+void tt_vm_unmap(void *addr, size_t size);
 int  tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);
 int  tt_futex_wake(uint32_t *addr, int n);
 

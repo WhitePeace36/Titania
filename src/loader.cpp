@@ -1080,11 +1080,8 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     size_t new_hdr_end = (size_t)dos->e_lfanew + 24 + 240 + (size_t)fh->NumberOfSections * 40;
     if (new_hdr_end > oh->SizeOfHeaders) return NULL;           /* no room for the wider header */
     size_t size = ((size_t)oh->SizeOfImage + 0xFFF) & ~(size_t)0xFFF;
-    uint8_t *raw = (uint8_t *)mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-    uint8_t *base = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~(uintptr_t)0xFFFF);
-    if (base > raw) munmap(raw, base - raw);
-    munmap(base + size, (raw + size + 0x10000) - (base + size));
+    uint8_t *base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+    if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     memcpy(base, file, dos->e_lfanew + 24);                     /* DOS header, stub, signature, file header */
     for (int i = 0; i < fh->NumberOfSections; i++) {
         size_t raw_sz = sec[i].SizeOfRawData;
@@ -1318,21 +1315,18 @@ static tt_module *map_pe(const char *path, DWORD *err)
             if ((size_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return bad(); }
         }
     }
-    uint8_t *base = ((uint8_t*)mmap((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0));
-    if (base == MAP_FAILED || base != (void *)oh->ImageBase) {
-        if (base != MAP_FAILED) munmap(base, size);
+    /* address space from the runtime's allocator (kernel32.cpp tt_vm_map: the preferred base may lie in its pools) */
+    uint8_t *base = (oh->ImageBase & 0xFFFF) || !oh->ImageBase ? NULL : (uint8_t *)tt_vm_map((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, 0);
+    if (!base) {
         /* Windows refuses only images marked RELOCS_STRIPPED; one without that flag and without fixups
          * (forwarder-only DLLs such as python3.dll) has nothing to patch and maps anywhere */
         if (nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */) {
             tt_log("%s: preferred base %#llx unavailable and image has no relocations\n", path, (unsigned long long)oh->ImageBase);
             return bad();
         }
-        /* 64 KiB alignment like Windows allocation granularity */
-        uint8_t *raw = ((uint8_t*)mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-        if (raw == MAP_FAILED) return bad();
-        base = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~0xFFFFul);
-        if (base > raw) munmap(raw, base - raw);
-        munmap(base + size, (raw + size + 0x10000) - (base + size));
+        /* on the 64 KiB allocation granularity, from the top of the address space: where Windows relocates images */
+        base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+        if (!base) return bad();
     }
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
     std::vector<img_sec> secs;
@@ -2230,7 +2224,7 @@ static void unload_module(tt_module *m)
     tt_memory_unregister(c.base);
     extern void tt_share_image_remove(const void *key);
     tt_share_image_remove(c.base);
-    munmap(c.base, c.size);
+    tt_vm_unmap(c.base, c.size);
     free(c.ldr);
     free(c.unix_path);
     free(c.win_path);

@@ -231,6 +231,11 @@ run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ig
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
 run "msxml (DOMDocument60 on libxml2: parse, XPath, edit, save, errors)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
+run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe
+if [ -f vm_lowva.exe ]; then
+    run "vm without /HIGHENTROPYVA (allocations start below 4 GiB)" "VM OK" env TITANIA_STRICT=1 ../titania vm_lowva.exe
+    run "vm with TITANIA_ASLR=0 (no random start)" "VM OK" env TITANIA_STRICT=1 TITANIA_ASLR=0 ../titania vm_lowva.exe
+fi
 run "addrspace (nothing above lpMaximumApplicationAddress: heaps, stacks, TEBs, views, DLLs, a full address space; the limit itself)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace.exe
 if [ "$B" = build32 ]; then
     run "addrspace, large-address-aware (4 GiB: the upper half is used)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace_laa.exe

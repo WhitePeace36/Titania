@@ -23,6 +23,8 @@
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
+void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
+uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
 namespace {
 
@@ -218,6 +220,9 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     if (constrained) {
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
+        /* from the runtime's own bookkeeping where it places the program's memory (64-bit), else searched */
+        void *placed = tt_virtual_alloc_placed(n, type | MEM_RESERVE_, prot, lo, hi, align);
+        if (placed != (void *)-1) { if (!placed) return ST_NO_MEMORY; r = placed; }
         for (int tries = 0; tries < 9 && !r; tries++) {   /* another thread may take the gap first */
             bool top_down = type & 0x100000;   /* MEM_TOP_DOWN (bug: ignored here, always the lowest gap) */
             uintptr_t at = tries || top_down ? 0 : gap_hint(lo, hi, n, align);
@@ -395,8 +400,8 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = 0x10000;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
-            uintptr_t at = tries ? 0 : gap_hint(lo, hi, n, align);
-            if (!at) at = find_gap(lo, hi, n, align);
+            uintptr_t at = tt_vm_find(n, lo, hi, align, false);
+            if (at == (uintptr_t)-1) { at = tries ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align); }
             if (!at) return ST_NO_MEMORY;
             void *b = (void *)at; SIZE_T sz = *size;
             NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
