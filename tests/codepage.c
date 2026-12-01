@@ -567,6 +567,92 @@ static int test_ansi(UINT cp, const char *arg)
     return 0;
 }
 
+/* UTF-7 (65000), RFC 2152 the way Windows writes and reads it (bug: both directions failed with
+ * ERROR_INVALID_PARAMETER once the code page tables came, and before that 65000 was read as UTF-8) */
+static void test_utf7(void)
+{
+    WCHAR w[32]; char a[32]; BOOL used;
+    /* encoding: set D, space, tab, CR, LF as themselves; '+' as "+-"; everything else base64, closed by '-' */
+    memset(a, 'x', sizeof a);
+    CHECK(wc2mb(65000, 0, L"Hi, (you)? 1-2/3:4.\t\r\n", -1, a, 32, NULL, NULL) == 23 && !strcmp(a, "Hi, (you)? 1-2/3:4.\t\r\n"));
+    CHECK(wc2mb(65000, 0, L"a+b", 3, a, 32, NULL, NULL) == 4 && !memcmp(a, "a+-b", 4));
+    CHECK(wc2mb(65000, 0, L"a+b", 3, NULL, 0, NULL, NULL) == 4);              /* the size alone */
+    CHECK(wc2mb(65000, 0, L"\x4f60\x597d\x5417", 3, a, 32, NULL, NULL) == 10 && !memcmp(a, "+T2BZfVQX-", 10));
+    CHECK(wc2mb(65000, 0, L"\xd83d\xde00", 2, a, 32, NULL, NULL) == 8 && !memcmp(a, "+2D3eAA-", 8));   /* a surrogate pair as two units */
+    /* RFC 2152's optional characters are base64 too, and a '+' inside a run joins it */
+    CHECK(wc2mb(65000, 0, L"!a!", 3, a, 32, NULL, NULL) == 11 && !memcmp(a, "+ACE-a+ACE-", 11));
+    CHECK(wc2mb(65000, 0, L"~", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+AH4-", 5));
+    CHECK(wc2mb(65000, 0, L"\\", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+AFw-", 5));
+    CHECK(wc2mb(65000, 0, L";", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+ADs-", 5));
+    CHECK(wc2mb(65000, 0, L"\x4f60+", 2, a, 32, NULL, NULL) == 8 && !memcmp(a, "+T2AAKw-", 8));
+    CHECK(wc2mb(65000, 0, L"\xe4", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+AOQ-", 5));
+    /* a too small buffer: what fits is written; the last, padded sextet only when the '-' fits too */
+    memset(a, 'x', sizeof a);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, L"\x4f60\x597d\x5417", 3, a, 9, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(!memcmp(a, "+T2BZfVQXx", 10));                                     /* 48 bits: no padding, only the '-' is missing */
+    memset(a, 'x', sizeof a);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, L"\x4f60\x597d", 2, a, 32, NULL, NULL) == 8 && !memcmp(a, "+T2BZfQ-", 8));
+    memset(a, 'x', sizeof a);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, L"\x4f60\x597d", 2, a, 7, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(!memcmp(a, "+T2BZfx", 7));                                         /* the padded 'Q' fits, but not with its '-' */
+    memset(a, 'x', sizeof a);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, L"a+b", 3, a, 2, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(a, "a+x", 3));
+    /* no default character, no flags */
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, L"a", 1, a, 32, "?", NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, L"a", 1, a, 32, NULL, &used) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0x400 /* WC_NO_BEST_FIT_CHARS */, L"a", 1, a, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0x80 /* WC_ERR_INVALID_CHARS */, L"a", 1, a, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(wc2mb(65000, 0, NULL, 1, a, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* decoding */
+    CHECK(mb2wc(65000, 0, "+T2BZfVQX-", -1, w, 32) == 4 && w[0] == 0x4f60 && w[1] == 0x597d && w[2] == 0x5417 && !w[3]);
+    CHECK(mb2wc(65000, 0, "+T2BZfVQX-", -1, NULL, 0) == 4);
+    CHECK(mb2wc(65000, 0, "A+-B", 4, w, 32) == 3 && !memcmp(w, L"A+B", 6));
+    CHECK(mb2wc(65000, 0, "+2D3eAA-", 8, w, 32) == 2 && w[0] == 0xd83d && w[1] == 0xde00);
+    CHECK(mb2wc(65000, 0, "!~\\", 3, w, 32) == 3 && !memcmp(w, L"!~\\", 6));   /* any byte outside a run as itself */
+    CHECK(mb2wc(65000, 0, "\xe4\xff", 2, w, 32) == 2 && w[0] == 0xe4 && w[1] == 0xff);
+    CHECK(mb2wc(65000, 0, "a+", 2, w, 32) == 1 && w[0] == 'a');               /* a '+' at the end is dropped */
+    CHECK(mb2wc(65000, 0, "a+", -1, w, 32) == 2 && w[0] == 'a' && !w[1]);
+    CHECK(mb2wc(65000, 0, "+!", 2, w, 32) == 1 && w[0] == '!');               /* a '+' before a non-base64 character too */
+    /* a run ends at '-' (taken) or another non-base64 character (kept); unfinished bits are dropped */
+    CHECK(mb2wc(65000, 0, "+ACE-!", 6, w, 32) == 2 && !memcmp(w, L"!!", 4));
+    CHECK(mb2wc(65000, 0, "+ACE!", 5, w, 32) == 2 && !memcmp(w, L"!!", 4));
+    CHECK(mb2wc(65000, 0, "+ACEx", 5, w, 32) == 1 && w[0] == '!');           /* 'x' is base64: 8 bits left over, dropped */
+    CHECK(mb2wc(65000, 0, "+AC!+E-", 7, w, 32) == 1 && w[0] == '!');
+    /* Windows' quirk: a byte >= 0x80 ends the run but keeps the unfinished bits for the next run */
+    CHECK(mb2wc(65000, 0, "+AC\x80+E-", 7, w, 32) == 2 && w[0] == 0x80 && w[1] == '!');
+    /* a too small buffer: what fits is written */
+    memset(w, 0x55, sizeof w);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(65000, 0, "+T2BZfVQX-", -1, w, 2) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(w[0] == 0x4f60 && w[1] == 0x597d && w[2] == 0x5555);
+    /* flags must be 0: not even MB_PRECOMPOSED or MB_ERR_INVALID_CHARS */
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(65000, MB_PRECOMPOSED, "a", 1, w, 32) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(65000, MB_ERR_INVALID_CHARS, "a", 1, w, 32) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(mb2wc(65000, 0, "a", 0, w, 32) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* round trip of every BMP unit */
+    {
+        static WCHAR all[0x10000], back[0x10000];
+        static char enc[0x30000];
+        for (int i = 0; i < 0x10000; i++) all[i] = (WCHAR)(i ? i : 1);
+        int n = wc2mb(65000, 0, all, 0x10000, enc, sizeof enc, NULL, NULL);
+        CHECK(n > 0 && mb2wc(65000, 0, enc, n, back, 0x10000) == 0x10000 && !memcmp(all, back, sizeof all));
+    }
+    CHECK(IsValidCodePage(65000));
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
@@ -578,6 +664,7 @@ int main(int argc, char **argv)
     test_cpinfo();
     test_symbol();
     test_charnext();
+    test_utf7();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CODEPAGE OK\n");
     return 0;

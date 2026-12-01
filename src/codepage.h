@@ -48,5 +48,8 @@ static inline unsigned tt_cp_resolve(unsigned cp)
  * written), -2 for an invalid sequence under MB_ERR_INVALID_CHARS */
 WINAPI int tt_cp_mbstowcs(const cp_table *t, DWORD flags, const char *src, int srclen, WCHAR *dst, int dstlen);
 /* WideCharToMultiByte on a table code page: the length or -1 (too small) */
+/* UTF-7 (65000) as Windows converts it: -1 when dst (dstlen > 0) is too small, after writing what fits */
+int tt_utf7_mbstowcs(const char *src, int srclen, WCHAR *dst, int dstlen);
+int tt_utf7_wcstombs(const WCHAR *src, int srclen, char *dst, int dstlen);
 WINAPI int tt_cp_wcstombs(const cp_table *t, DWORD flags, const WCHAR *src, int srclen, char *dst, int dstlen,
                    const char *defchar, BOOL *used);

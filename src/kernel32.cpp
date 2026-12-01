@@ -2196,6 +2196,12 @@ static WINAPI __attribute__((noinline)) int mb2wc_other(UINT cp, DWORD flags, co
         if (k < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
         return k;
     }
+    if (cp == 65000) {   /* UTF-7: no flags at all, not even MB_PRECOMPOSED */
+        if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+        int k = tt_utf7_mbstowcs(s, n, out, outlen);
+        if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        return k;
+    }
     const cp_table *t = tt_cp_find(cp);
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & ~0xFu) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
@@ -2241,6 +2247,13 @@ static WINAPI __attribute__((noinline)) int wc2mb_other(UINT cp, DWORD flags, LP
             else { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
         }
         if (k < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        return k;
+    }
+    if (cp == 65000) {   /* UTF-7: no default character, no flags */
+        if (def || used) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+        int k = tt_utf7_wcstombs(w, n, out, outlen);
+        if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
         return k;
     }
     const cp_table *t = tt_cp_find(cp);

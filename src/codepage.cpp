@@ -344,6 +344,78 @@ WINAPI int tt_cp_wcstombs(const cp_table *t, DWORD flags, const WCHAR *src, int 
                            : wcstombs_dbcs_fast(t, (const uint16_t *)wt, src, srclen, dst, dstlen);
 }
 
+/* ---------------------------------------------------------------- UTF-7 (RFC 2152) as Windows does it */
+
+/* Windows writes only RFC 2152's set D, space, tab, CR, LF and NUL as themselves; the optional
+ * characters (set O: !"#$%&*;<=>@[]^_`{|}) and everything else are base64-encoded */
+static bool utf7_direct(WCHAR c)
+{
+    static const uint8_t direct[0x7B] = {
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
+        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    return c < 0x7B && direct[c];
+}
+static int utf7_sextet(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+         : c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+/* Decoding, with Windows' quirks: "+-" is '+'; a '+' at the very end is dropped; a base64 run ends at
+ * '-' (taken) or at any other non-base64 character (kept), and the bits of an unfinished UTF-16 unit
+ * are dropped; but a byte >= 0x80 ends the run keeping those bits, so the next run continues them.
+ * Bytes outside base64 runs become U+0000..U+00FF unchanged (no MB_ERR_INVALID_CHARS: flags are 0). */
+int tt_utf7_mbstowcs(const char *src, int srclen, WCHAR *dst, int dstlen)
+{
+    const unsigned char *s = (const unsigned char *)src, *e = s + srclen;
+    int k = 0;
+    uint32_t bits = 0; int nbits = 0;
+    auto put = [&](WCHAR c) { if (dstlen) { if (k >= dstlen) return false; dst[k] = c; } k++; return true; };
+    while (s < e) {
+        if (*s != '+') { if (!put(*s++)) return -1; continue; }
+        if (++s >= e) break;
+        if (*s == '-') { if (!put('+')) return -1; s++; continue; }
+        while (s < e) {
+            unsigned char c = *s;
+            if (c == '-') { s++; nbits = 0; break; }
+            if (c >= 0x80) break;                       /* Windows keeps the unfinished unit here */
+            int v = utf7_sextet(c);
+            if (v < 0) { nbits = 0; break; }
+            bits = bits << 6 | (uint32_t)v; nbits += 6;
+            if (nbits >= 16) { nbits -= 16; if (!put((WCHAR)(bits >> nbits))) return -1; }
+            s++;
+        }
+    }
+    return k;
+}
+/* Encoding: '+' alone is "+-"; a run of other characters is one base64 run (a '+' inside it too),
+ * always closed with '-' even where RFC 2152 lets it out. Windows writes the last, padded sextet
+ * only when the '-' fits as well. */
+int tt_utf7_wcstombs(const WCHAR *src, int srclen, char *dst, int dstlen)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const WCHAR *s = src, *e = src + srclen;
+    int k = 0;
+    auto put = [&](char c) { if (dstlen) { if (k >= dstlen) return false; dst[k] = c; } k++; return true; };
+    while (s < e) {
+        if (*s == '+') { if (!put('+') || !put('-')) return -1; s++; continue; }
+        if (utf7_direct(*s)) { if (!put((char)*s++)) return -1; continue; }
+        if (!put('+')) return -1;
+        uint32_t bits = 0; int nbits = 0;
+        for (; s < e && !utf7_direct(*s); s++) {
+            bits = bits << 16 | *s; nbits += 16;
+            while (nbits >= 6) { nbits -= 6; if (!put(b64[(bits >> nbits) & 0x3F])) return -1; }
+        }
+        if (nbits) {
+            if (dstlen && k + 1 >= dstlen) return -1;
+            if (!put(b64[(bits << (6 - nbits)) & 0x3F])) return -1;
+        }
+        if (!put('-')) return -1;
+    }
+    return k;
+}
+
 /* ---------------------------------------------------------------- Titania's "A" conversions */
 
 static inline const cp_table *conv_table(unsigned cp)
