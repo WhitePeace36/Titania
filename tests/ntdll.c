@@ -180,7 +180,7 @@ static void test_sysinfo(void)
     BOOL (WINAPI *pSetProcessDefaultCpuSets)(HANDLE, const ULONG *, ULONG) = (void *)GetProcAddress(k, "SetProcessDefaultCpuSets");
     BOOL (WINAPI *pGetProcessDefaultCpuSets)(HANDLE, ULONG *, ULONG, ULONG *) = (void *)GetProcAddress(k, "GetProcessDefaultCpuSets");
     CHECK(pGetSystemCpuSetInformation && pSetThreadSelectedCpuSets && pGetThreadSelectedCpuSets && pSetProcessDefaultCpuSets && pGetProcessDefaultCpuSets);
-    if (fails) return;
+    if (!(pGetSystemCpuSetInformation && pSetThreadSelectedCpuSets && pGetThreadSelectedCpuSets && pSetProcessDefaultCpuSets && pGetProcessDefaultCpuSets)) return;   /* only for what this function needs: earlier failures must not hide later ones */
     SYSTEM_INFO si; GetSystemInfo(&si);
     ULONG ret = 0; BYTE buf[4096]; NTSTATUS st;
 
@@ -417,7 +417,7 @@ static void test_sections(void)
     void *(WINAPI *pMapViewOfFileExNuma)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *, DWORD) = (void *)GetProcAddress(k, "MapViewOfFileExNuma");
     HANDLE (WINAPI *pCreateFileMappingFromApp)(HANDLE, void *, ULONG, ULONG64, const WCHAR *) = (void *)GetProcAddress(k, "CreateFileMappingFromApp");
     CHECK(pMapViewOfFile3 && pVirtualAlloc2 && pMapViewOfFileExNuma && pCreateFileMappingFromApp);
-    if (fails) return;
+    if (!(pMapViewOfFile3 && pVirtualAlloc2 && pMapViewOfFileExNuma && pCreateFileMappingFromApp)) return;
     USTR name; OA oa = { sizeof oa, NULL, &name, 0 }; HANDLE s = NULL, s2 = NULL; LARGE_INTEGER sz; NTSTATUS st;
     HANDLE self = GetCurrentProcess();
 
@@ -718,7 +718,7 @@ static void test_sync_objects(void)
     typedef NTSTATUS (WINAPI *bgnod_t)(HANDLE *); bgnod_t pBaseGetNamedObjectDirectory = (bgnod_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "BaseGetNamedObjectDirectory");
     typedef HANDLE (WINAPI *owt_t)(DWORD, BOOL, const WCHAR *); owt_t pOpenWaitableTimerW = (owt_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "OpenWaitableTimerW");
     CHECK(pBaseGetNamedObjectDirectory && pOpenWaitableTimerW);
-    if (fails) return;
+    if (!(pBaseGetNamedObjectDirectory && pOpenWaitableTimerW)) return;
 
     USTR name; OA oa = { sizeof oa, NULL, &name, 0 }; HANDLE h = NULL, h2 = NULL; LONG prev = 77; NTSTATUS st;
     struct { int type; LONG state; } ei;
