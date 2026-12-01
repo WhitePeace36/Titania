@@ -71,6 +71,7 @@ fi
 echo "== core runtime"
 run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hello.exe a "b c"
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
+[ "$B" = build ] && run "steam tool (make steam-tool: .vdf files, proton verbs/env, Wine-prefix guard, install/uninstall, a program through it)" "STEAM TOOL OK" sh ../../tests/steam_tool.sh "$PWD/$B"
 [ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
 run "builtin export tables (no name exported twice for one DLL)" "no duplicate exports" ../titania --check-exports
