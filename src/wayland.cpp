@@ -80,6 +80,7 @@ struct tt_wl_window {
     bool pend_full;
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
+    unsigned opaque_decls;  /* test hook: opaque regions declared on the current surface */
     /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
     struct xdg_popup *popup;
     struct tt_wl_window *parent;
@@ -106,6 +107,8 @@ struct tt_wl_window {
     struct pace_frame { int64_t commit_ns, present_ns; int flags; } *pace_log;
     unsigned pace_nlog;
     unsigned pace_replaced;        /* toplevel surfaces given up on hide because a frame was still queued */
+    int pace_hide_waiting;         /* test hook: pace_waiting as the last hide found it */
+    unsigned pace_stale;           /* test hook: constrained feedback that came for a replaced surface */
 };
 
 static struct {
@@ -318,7 +321,8 @@ static void pace_done(pace_req *r, struct wp_presentation_feedback *f, int64_t p
     tt_wl_lock();
     struct tt_wl_window *ww = r->ww;
     tt_pace_resolved(&ww->pace, r->epoch, present_ns != 0);
-    if (r->flags && r->gen == ww->pace_gen && ww->pace_waiting > 0) ww->pace_waiting--;
+    if (r->flags && r->gen != ww->pace_gen) ww->pace_stale++;   /* its surface is gone: nothing of it is queued */
+    else if (r->flags && ww->pace_waiting > 0) ww->pace_waiting--;
     /* (not after tt_wl_destroy, which freed the log: the surface is gone then) */
     if (!ww->pace_log && wl.test_hooks && ww->surface) ww->pace_log = (tt_wl_window::pace_frame *)calloc(256, sizeof *ww->pace_log);
     if (ww->pace_log) ww->pace_log[ww->pace_nlog++ % 256] = { r->commit_ns, present_ns, r->flags };
@@ -384,7 +388,10 @@ static void pace_detach(struct tt_wl_window *ww)
 }
 /* test hook. op 0: out = { TT_PACE_* in use on this window, commits, waits, timestamps, presented,
  * discarded, outstanding, TT_PACE_* the compositor has (with wp_presentation), TT_PACE_* managers
- * bound, toplevel surfaces replaced on hide, state (1 shown, 2 configured, 4 role objects) }; op 1: the frames
+ * bound, toplevel surfaces replaced on hide, state (1 shown, 2 configured, 4 role objects, 8 content
+ * subsurface, 16 decoration object, 32 pointer focus, 64 keyboard focus), commits waiting now, opaque regions declared on this surface,
+ * made for this surface (1 confinement, 2 idle inhibitor, 4 pointer lock), commits waiting as the
+ * last hide found them, constrained feedback for a replaced surface }; op 1: the frames
  * resolved since the last call, oldest first, three values each (commit ns, present ns or 0 for discarded, flags: 1 waited, 2 timestamp); returns the
  * number of values written, -1 on misuse */
 int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
@@ -394,12 +401,18 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
     int n = 0;
     if (op == 0) {
         const tt_pace &p = ww->pace;
-        int64_t v[11] = { (int64_t)(wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0))), (int64_t)p.commits, (int64_t)p.waits,
+        int64_t v[16] = { (int64_t)(wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0))), (int64_t)p.commits, (int64_t)p.waits,
                          (int64_t)p.stamps, (int64_t)p.presented, (int64_t)p.discarded, p.outstanding,
                          (int64_t)(wl.presentation ? wl.pace_avail : 0),
                          (int64_t)((wl.fifo_mgr ? TT_PACE_FIFO : 0) | (wl.timing_mgr ? TT_PACE_TIME : 0)), (int64_t)ww->pace_replaced,
-                         (int64_t)((ww->shown ? 1 : 0) | (ww->configured ? 2 : 0) | (ww->xdg && ww->top ? 4 : 0)) };
-        for (; n < 11 && n < max; n++) out[n] = v[n];
+                         (int64_t)((ww->shown ? 1 : 0) | (ww->configured ? 2 : 0) | (ww->xdg && ww->top ? 4 : 0) | (ww->vk_sub ? 8 : 0) | (ww->deco ? 16 : 0) |
+                                   (wl.pointer_focus == ww ? 32 : 0) | (wl.keyboard_focus == ww ? 64 : 0)),
+                         ww->pace_waiting, (int64_t)ww->opaque_decls,
+                         (int64_t)((wl.confined && wl.confined_surface && wl.confined_surface == ww->surface ? 1 : 0) |
+                                   (wl.idle_inhibitor && wl.inhibit_surface && wl.inhibit_surface == ww->surface ? 2 : 0) |
+                                   (wl.locked && wl.locked_surface && (wl.locked_surface == ww->surface || wl.locked_surface == ww->vk_surface) ? 4 : 0)),
+                         ww->pace_hide_waiting, (int64_t)ww->pace_stale };
+        for (; n < 16 && n < max; n++) out[n] = v[n];
     } else {
         unsigned have = !ww->pace_log ? 0 : ww->pace_nlog < 256 ? ww->pace_nlog : 256, take = (unsigned)max / 3 < have ? (unsigned)max / 3 : have;
         for (unsigned i = 0; i < take; i++) {
@@ -489,6 +502,7 @@ static void declare_opaque(struct tt_wl_window *ww, bool alpha)
     int want = alpha ? 0 : 1;
     if (ww->opaque_state == want || !ww->surface) return;
     ww->opaque_state = want;
+    ww->opaque_decls++;
     if (alpha) { wl_surface_set_opaque_region(ww->surface, NULL); return; }
     struct wl_region *r = wl_compositor_create_region(wl.compositor);
     wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
@@ -1017,7 +1031,7 @@ static int replace_surface(struct tt_wl_window *ww)
     ww->surface = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
     ww->out_mask = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
-    ww->opaque_state = -1;                     /* the new surface has no opaque region yet */
+    ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
     ww->pace_waiting = 0; ww->pace_gen++;      /* nothing of the new surface is queued */
     tt_pace_restart(&ww->pace);
     ww->pace_replaced++;
@@ -1068,6 +1082,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
         bool queued = ww->surface && ww->pace_waiting > 0;
+        ww->pace_hide_waiting = ww->pace_waiting;
         if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
         /* xdg requires re-creating the role objects to map again (destroying the toplevel unmaps) */
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }

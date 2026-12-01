@@ -338,6 +338,18 @@ wayland_tests() {  # compositor-label
             rm -rf "$sd"
         done
     fi
+    # commit pacing: a hide with a queued GDI frame gives the window a fresh surface; the OpenGL
+    # content (red, swapped once before) must come along and stay on screen after the show
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && exec env TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=fifo ../titania pace.exe content 3500 >"$sd/out.txt" 2>&1) & gp=$!
+        sleep 2.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "pace: content subsurface on screen after a hide that replaced the surface (TITANIA_COMMIT_PACING=fifo)" "^ok" sh -c "cat '$sd/out.txt'; grep -q 'PACE CONTENT OK' '$sd/out.txt' && python3 ../../gen/png_colors.py '$png' ff0000:20000 && echo ok"
+        else skip "pace: content subsurface on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
     # the clipboard between two processes through wl_data_device (needs a seat with a keyboard: KWin, not headless Weston)
     if command -v wayland-info >/dev/null && wayland-info 2>/dev/null | grep -A1 "'wl_seat'" | grep -q keyboard && wayland-info 2>/dev/null | grep -q wl_data_device_manager; then
         (cd $T && exec ../titania clipboard.exe serve 8000 >/dev/null 2>&1) & cp=$!
