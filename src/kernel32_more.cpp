@@ -282,8 +282,10 @@ std::string current_win_path(tt_object *o)
     std::string unix_path;
     if (n > 0 && target[0] == '/') { target[n] = 0; unix_path = target; }
     else if (o->u.file.path) unix_path = o->u.file.path;
-    const char del[] = " (deleted)";
-    if (unix_path.size() > sizeof del - 1 && !unix_path.compare(unix_path.size() - (sizeof del - 1), sizeof del - 1, del)) unix_path.resize(unix_path.size() - (sizeof del - 1));
+    const char del[] = " (deleted)";   /* the kernel's mark for an unlinked file; a real name may end so too (bug) */
+    struct stat st;
+    if (unix_path.size() > sizeof del - 1 && !unix_path.compare(unix_path.size() - (sizeof del - 1), sizeof del - 1, del) &&
+        !fstat(o->u.file.fd, &st) && st.st_nlink == 0) unix_path.resize(unix_path.size() - (sizeof del - 1));
     if (unix_path.empty()) return std::string();
     char *w = tt_unix_to_win(unix_path.c_str());
     std::string r = w ? w : "";
@@ -370,9 +372,10 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     return tt_handle_alloc(n);
 }
 /* SetFileValidData: needs SeManageVolumePrivilege enabled (ERROR_PRIVILEGE_NOT_HELD) and write access. Linux
- * files have no valid data length apart from their size (the kernel zero-fills), so the only length a call can
- * set is the file size (success); a smaller or larger one is ERROR_INVALID_PARAMETER, as Windows answers a
- * length below the valid data or beyond the end. */
+ * files have no valid data length apart from their size (unwritten parts read as zeros), so any length up to the
+ * size succeeds without changing anything: preallocating with SetEndOfFile and then raising the valid length as
+ * the writes go works as on Windows (bug: only the size itself was accepted). Beyond the end (Windows does not
+ * extend the file) and 0 or below are ERROR_INVALID_PARAMETER. */
 extern bool tt_privilege_enabled(DWORD luid);
 static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
 {
@@ -384,7 +387,7 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
     if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
     struct stat st;
     if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    if (len != (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (len <= 0 || len > (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 /* WinExec: CreateProcess with the show command; 33 on success, else the error (below 32), as Windows */

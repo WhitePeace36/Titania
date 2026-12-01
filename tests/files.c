@@ -880,6 +880,19 @@ static int test_more_file_calls(void)
     RCHECK(GetFinalPathNameByHandleW(INVALID_HANDLE_VALUE, out, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0);
     RCHECK(GetFinalPathNameByHandleA((HANDLE)(ULONG_PTR)0xdead0, aout, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    /* a name that really ends in " (deleted)" keeps it (bug: cut off); an unlinked file keeps its old name */
+    {
+        HANDLE d = CreateFileW(L"save (deleted)", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        WCHAR dfull[MAX_PATH]; GetFullPathNameW(L"save (deleted)", MAX_PATH, dfull, NULL);
+        RCHECK(d != INVALID_HANDLE_VALUE && GetFinalPathNameByHandleW(d, out, MAX_PATH, VOLUME_NAME_NONE) && !lstrcmpiW(out, dfull + 2));
+        CloseHandle(d);
+        DeleteFileW(L"save (deleted)");
+        d = CreateFileW(L"gone.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        GetFullPathNameW(L"gone.bin", MAX_PATH, dfull, NULL);
+        RCHECK(d != INVALID_HANDLE_VALUE && DeleteFileW(L"gone.bin"));
+        RCHECK(GetFinalPathNameByHandleW(d, out, MAX_PATH, VOLUME_NAME_NONE) && !lstrcmpiW(out, dfull + 2));
+        CloseHandle(d);
+    }
     /* ReOpenFile: a new open of the same file (renamed since), with its own access, checked like CreateFile */
     HANDLE r = ReOpenFile(h, GENERIC_WRITE, 7, 0);
     DWORD n;
@@ -938,7 +951,13 @@ static int test_more_file_calls(void)
         SetLastError(0);
         RCHECK(!SetFileValidData(h, 8192) && GetLastError() == ERROR_INVALID_PARAMETER);   /* beyond the end */
         SetLastError(0);
-        RCHECK(!SetFileValidData(h, 100) && GetLastError() == ERROR_INVALID_PARAMETER);    /* below the valid data */
+        /* preallocate, then raise the valid length as the writes go (bug: only the size itself was accepted) */
+        RCHECK(SetFilePointer(h, 1 << 20, NULL, FILE_BEGIN) == 1 << 20 && SetEndOfFile(h));
+        RCHECK(SetFileValidData(h, 64 << 10) && SetFileValidData(h, 512 << 10) && SetFileValidData(h, 1 << 20));
+        SetLastError(0);
+        RCHECK(!SetFileValidData(h, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        RCHECK(!SetFileValidData(h, -5) && GetLastError() == ERROR_INVALID_PARAMETER);
         HANDLE rd = CreateFileW(L"vdl.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
         SetLastError(0);
         RCHECK(!SetFileValidData(rd, 4096) && GetLastError() == ERROR_ACCESS_DENIED);
