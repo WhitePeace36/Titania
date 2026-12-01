@@ -785,7 +785,14 @@ static bool hint_byte(short type, uint32_t b, uint32_t n = 1)
 }
 /* a locker's shared lock on its counter's byte. A sweep holds the byte exclusively for a few system calls while
  * it clears the counter (hint_sweep): that is waited out, 50 ms at most (a sweeper stopped right there), so the
- * count that follows is never the one a sweep is about to clear. */
+ * count that follows is never the one a sweep is about to clear.
+ * Known limit: after the 50 ms the locker counts anyway. A sweeper stopped for longer between its three system
+ * calls (SIGSTOP, a starved process) that was clearing a dead process's stale count on this very byte then
+ * erases the live count with its exchange: until that locker's unlock other processes are not told of its lock
+ * on files of this counter (1 of 1023). It needs the stale count, the same counter and the stall at once. The
+ * unlock's decrement then wraps counter and total below zero, on purpose not saturating: a wrapped counter
+ * reads as "locks exist" (the safe side), and the next sweep that clears it subtracts the same wrapped value
+ * from the total, which is exact again. */
 static void hint_byte_shared(uint32_t b)
 {
     for (int i = 0; i < 500 && !hint_byte(F_RDLCK, b); i++) {
