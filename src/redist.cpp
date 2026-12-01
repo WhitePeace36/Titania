@@ -326,7 +326,8 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
     if (o.capture) {
         close(pfd[1]);
         char b[4096]; ssize_t n;
-        while ((n = read(pfd[0], b, sizeof b)) > 0) o.capture->append(b, (size_t)n);
+        /* review 73b N1: SIGUSR1 (fg_detach) may interrupt the read; the capture goes on */
+        while ((n = read(pfd[0], b, sizeof b)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) o.capture->append(b, (size_t)n);
         close(pfd[0]);
     }
     time_t start = time(nullptr);
@@ -908,6 +909,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         sa.sa_handler = fg_stop;
         sigaction(SIGINT, &sa, nullptr); sigaction(SIGTERM, &sa, nullptr); sigaction(SIGHUP, &sa, nullptr);
         sa.sa_handler = fg_detach;
+        sa.sa_flags = SA_RESTART;   /* review 73b N1: the detach must not end a wait (flock, read) half-way */
         sigaction(SIGUSR1, &sa, nullptr);
     }
     int lk = open(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -915,7 +917,15 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     if (flock(lk, LOCK_EX | LOCK_NB)) {
         time_t since = time(nullptr);
         if (fg) fprintf(stderr, "titania: %s waits for the runtime install that is running in %s\n", e.name, prefix.c_str());
-        flock(lk, LOCK_EX);
+        /* review 73b N1: SIGUSR1 at the loader's limit interrupted this wait (EINTR) and the install went on
+         * without the lock, beside the install that held it. Never install without it. */
+        int lr;
+        while ((lr = flock(lk, LOCK_EX)) && errno == EINTR) {}
+        if (lr) {
+            fprintf(stderr, "titania: cannot lock %s: %s\n", lock_path(prefix).c_str(), strerror(errno));
+            close(lk);
+            return 1;
+        }
         if (!fg) {   /* a background job that had to wait: another job of this entry may have done (or failed at) it meanwhile */
             State s = load_state(e, prefix);
             if (s.state == "installed" || (s.state == "failed" && s.time >= since)) { close(lk); return s.state == "installed" ? 0 : 1; }

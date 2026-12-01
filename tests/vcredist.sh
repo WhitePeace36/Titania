@@ -252,6 +252,20 @@ ck "a slow foreground install: the program stops waiting after the limit" '[ $rc
 i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2010 installed; do sleep 0.2; i=$((i+1)); done
 out=$(runp "$P" redist_import.exe)
 ck "...the install finished in the background, the next start runs" 'lstate "$P" vc2010 installed && printf "%s" "$out" | grep -q "REDIST IMPORT OK" && grep -q "x86: installed" "$P/redist-vc2010.log"'
+# review 73b N1: the limit hit while the install still waited for the prefix lock (another install holds it): SIGUSR1
+# interrupted flock and the install went on without the lock, beside the other one. It must keep waiting.
+if command -v flock >/dev/null; then
+    P=$T/trig12; oldp "$P"; : >"$P/vcredist.lock"
+    flock -x "$P/vcredist.lock" sleep 6 & H=$!
+    sleep 0.5
+    out=$(TITANIA_REDIST_FG_WAIT=1 runp "$P" redist_import.exe); rc=$?
+    sleep 1.5
+    ck "the limit during the lock wait: the install does not start while another holds the lock" '[ $rc -ne 0 ] && kill -0 $H 2>/dev/null &&
+        grep -q "waits for the runtime install" "$T/err" && ! grep -q "foreground install" "$P/redist-vc2010.log" 2>/dev/null && [ ! -e "$P/drive_c/vc2010fake_x64.txt" ] || { cat "$T/err"; cat "$P/redist-vc2010.log"; false; }'
+    wait $H
+    i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2010 installed; do sleep 0.2; i=$((i+1)); done
+    ck "...and installs once the lock is free" 'lstate "$P" vc2010 installed && [ "$(grep -c "foreground install" "$P/redist-vc2010.log")" -eq 1 ]'
+fi
 # review 73b L6: Ctrl-C (SIGINT to the terminal's process group) ends the foreground install with the program
 P=$T/trig11; oldp "$P"
 VCFAKE_SLEEP=8000 setsid sh -c 'cd "$1/tests" && TITANIA_PREFIX=$2 "$3" redist_import.exe >/dev/null 2>"$4" & sleep 3; kill -INT -$$; wait' sh "$B" "$P" "$R" "$T/err"
