@@ -1,0 +1,308 @@
+/* The user address space of a process: nothing a program gets lies above lpMaximumApplicationAddress.
+ *
+ *   addrspace.exe             64-bit: 0x7FFFFFFEFFFF. 32-bit: not large-address-aware, 0x7FFEFFFF: 2 GiB
+ *   addrspace_laa.exe         32-bit, linked --large-address-aware: 0xFFFEFFFF, memory above 2 GiB is used
+ *   addrspace.exe forced      32-bit under PROTON_FORCE_LARGE_ADDRESS_AWARE=1: as the large-address-aware one
+ *   addrspace.exe bench       time of placed allocations (NtAllocateVirtualMemory with zero_bits)
+ *
+ * Bug: a 32-bit program that is not large-address-aware was handed memory above 2 GiB by every allocator
+ * (VirtualAlloc 0xE2E00000, the heap 0xF2E1AE98, stacks, TEBs, views, DLLs). */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+typedef LONG NTSTATUS;
+static NTSTATUS (WINAPI *pNtAllocateVirtualMemory)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+static NTSTATUS (WINAPI *pNtFreeVirtualMemory)(HANDLE, void **, SIZE_T *, ULONG);
+static NTSTATUS (WINAPI *pNtMapViewOfSection)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG);
+
+static ULONG_PTR max_addr;
+static int above;   /* pointers seen above 2 GiB (32-bit) */
+static void in_space_(int line, const char *what, const void *p, SIZE_T size)
+{
+    if (!p) { printf("FAIL line %d: %s is NULL\n", line, what); fails++; return; }
+    if ((ULONG_PTR)p > max_addr || size - 1 > max_addr - (ULONG_PTR)p) { printf("FAIL line %d: %s %p+%#Ix lies above %p\n", line, what, p, size, (void *)max_addr); fails++; }
+    if ((ULONG_PTR)p + size - 1 >= 0x80000000u) above++;
+}
+#define IN_SPACE(p, size) in_space_(__LINE__, #p, p, size)
+
+struct thread_ptrs { void *stack, *teb, *heap, *big, *crt, *tls; };
+static __thread int tls_var = 5;
+static DWORD WINAPI thread_main(void *arg)
+{
+    struct thread_ptrs *t = arg;
+    int local = 0;
+    t->stack = &local; t->teb = NtCurrentTeb();
+    /* a second thread's allocations: glibc gives every thread its own arena, mapped separately */
+    t->heap = HeapAlloc(GetProcessHeap(), 0, 100);
+    t->big = HeapAlloc(GetProcessHeap(), 0, 3 << 20);
+    t->crt = malloc(70000);
+    t->tls = &tls_var;
+    return 0;
+}
+static void *fiber_stack;
+static void *main_fiber;
+static void WINAPI fiber_main(void *arg) { int local = 0; (void)arg; fiber_stack = &local; SwitchToFiber(main_fiber); }
+
+static void test_pointers(void)
+{
+    int local = 0;
+    IN_SPACE(&local, sizeof local);                                   /* the main thread's stack */
+    IN_SPACE(NtCurrentTeb(), 0x1000);
+#ifdef _WIN64
+    void *peb = *(void **)((char *)NtCurrentTeb() + 0x60);
+#else
+    void *peb = *(void **)((char *)NtCurrentTeb() + 0x30);
+#endif
+    IN_SPACE(peb, 0x1000);
+    IN_SPACE(&tls_var, sizeof tls_var);
+    IN_SPACE(GetCommandLineW(), 2); IN_SPACE(GetCommandLineA(), 1);
+    WCHAR *env = GetEnvironmentStringsW(); IN_SPACE(env, 2); FreeEnvironmentStringsW(env);
+    /* modules: this program, a builtin DLL's image and one of its functions, a native DLL */
+    IN_SPACE(GetModuleHandleW(NULL), 0x1000);
+    IN_SPACE(GetModuleHandleW(L"kernel32.dll"), 0x1000);
+    IN_SPACE(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "VirtualAlloc"), 1);
+    HMODULE dll = LoadLibraryA("fakedll.dll");
+    IN_SPACE(dll, 0x1000);
+    /* heaps: the process heap (small, large, huge blocks), a private heap, the CRT, Local/Global */
+    HANDLE ph = GetProcessHeap();
+    void *h[64]; int nh = 0;
+    for (SIZE_T n = 16; n <= (32u << 20); n *= 4) { void *p = HeapAlloc(ph, 0, n); IN_SPACE(p, n); h[nh++] = p; }
+    HANDLE heap = HeapCreate(0, 0x10000, 0);
+    CHECK(heap != NULL);
+    void *hp = HeapAlloc(heap, HEAP_ZERO_MEMORY, 5000); IN_SPACE(hp, 5000);
+    void *m1 = malloc(10), *m2 = malloc(1 << 20), *m3 = calloc(1, 20 << 20);
+    IN_SPACE(m1, 10); IN_SPACE(m2, 1 << 20); IN_SPACE(m3, 20 << 20);
+    void *loc = LocalAlloc(LMEM_FIXED, 300); IN_SPACE(loc, 300);
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 70000); void *gp = GlobalLock(g); IN_SPACE(gp, 70000);
+    /* virtual memory: small, large, reserved only, top-down */
+    void *v1 = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); IN_SPACE(v1, 0x1000);
+    void *v2 = VirtualAlloc(NULL, 64 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); IN_SPACE(v2, 64 << 20);
+    void *v3 = VirtualAlloc(NULL, 256 << 20, MEM_RESERVE, PAGE_NOACCESS); IN_SPACE(v3, 256 << 20);
+    void *v4 = VirtualAlloc(NULL, 0x20000, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE); IN_SPACE(v4, 0x20000);
+    void *v5 = NULL; SIZE_T s5 = 0x30000;
+    CHECK(pNtAllocateVirtualMemory(GetCurrentProcess(), &v5, 0, &s5, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == 0); IN_SPACE(v5, s5);
+    /* views: pagefile-backed and of a file */
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 8 << 20, NULL);
+    void *view = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0); IN_SPACE(view, 8 << 20);
+    WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+    HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE fsec = CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0, NULL);
+    void *fview = MapViewOfFile(fsec, FILE_MAP_READ, 0, 0, 0); IN_SPACE(fview, 0x1000);
+    void *nview = NULL; SIZE_T nsize = 0;
+    CHECK(pNtMapViewOfSection(sec, GetCurrentProcess(), &nview, 0, 0, NULL, &nsize, 1, 0, PAGE_READWRITE) == 0); IN_SPACE(nview, nsize);
+    /* threads: stack, TEB, TLS, their heap blocks; a fiber's stack */
+    struct thread_ptrs tp[4]; HANDLE th[4];
+    memset(tp, 0, sizeof tp);
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, i == 3 ? 32 << 20 : 0, thread_main, &tp[i], 0, NULL);
+    WaitForMultipleObjects(4, th, TRUE, INFINITE);
+    for (int i = 0; i < 4; i++) {
+        IN_SPACE(tp[i].stack, 4); IN_SPACE(tp[i].teb, 0x1000); IN_SPACE(tp[i].heap, 100); IN_SPACE(tp[i].big, 3 << 20);
+        IN_SPACE(tp[i].crt, 70000); IN_SPACE(tp[i].tls, 4);
+        HeapFree(ph, 0, tp[i].heap); HeapFree(ph, 0, tp[i].big); free(tp[i].crt); CloseHandle(th[i]);
+    }
+    main_fiber = ConvertThreadToFiber(NULL);
+    void *fib = CreateFiber(0x100000, fiber_main, NULL);
+    IN_SPACE(fib, 16);
+    SwitchToFiber(fib);
+    IN_SPACE(fiber_stack, 4);
+    DeleteFiber(fib); ConvertFiberToThread();
+
+    UnmapViewOfFile(view); UnmapViewOfFile(fview); UnmapViewOfFile(nview); CloseHandle(sec); CloseHandle(fsec); CloseHandle(f);
+    VirtualFree(v1, 0, MEM_RELEASE); VirtualFree(v2, 0, MEM_RELEASE); VirtualFree(v3, 0, MEM_RELEASE); VirtualFree(v4, 0, MEM_RELEASE); VirtualFree(v5, 0, MEM_RELEASE);
+    GlobalUnlock(g); GlobalFree(g); LocalFree(loc); free(m1); free(m2); free(m3); HeapFree(heap, 0, hp); HeapDestroy(heap);
+    for (int i = 0; i < nh; i++) HeapFree(ph, 0, h[i]);
+    FreeLibrary(dll);
+}
+
+/* the limit itself: explicit addresses beyond it, queries beyond it */
+static void test_limit(void)
+{
+    HANDLE self = GetCurrentProcess();
+    /* past the 64 KiB no-access zone that ends user space (a large-address-aware 32-bit program's ends at 4 GiB:
+     * the zone itself then) */
+    int top = max_addr == 0xFFFEFFFFu;
+    char *beyond = (char *)(max_addr + 1) + (top ? 0 : 0x10000);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc((void *)(max_addr + 1), 0x10000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+#ifndef _WIN64
+    if (max_addr < 0x80000000u) {   /* these addresses exist in a 32-bit process on Linux: they must not be given out */
+        for (ULONG_PTR a = 0x80000000u; a < 0xF0000000u; a += 0x8000000u) {
+            SetLastError(0xdeadbeef);
+            CHECK(VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+    }
+#endif
+    /* a range that starts inside and ends beyond */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc((void *)(max_addr + 1 - 0x10000), 0x20000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    void *b = (void *)(max_addr + 1); SIZE_T n = 0x10000;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0);   /* STATUS_INVALID_PARAMETER_2 */
+    b = beyond; n = 0x1000;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0 && b == beyond);
+    b = (void *)(max_addr + 1 - 0x10000); n = 0x20000;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F2);   /* STATUS_INVALID_PARAMETER_4 */
+    /* a size no address space holds */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, max_addr, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, ~(SIZE_T)0, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, 0, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* the last 64 KiB unit of user space can be had (when free), the one below the limit address too */
+    void *last = VirtualAlloc((void *)(max_addr + 1 - 0x10000), 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (last) { CHECK(last == (void *)(max_addr + 1 - 0x10000)); ((char *)last)[0xFFFF] = 1; VirtualFree(last, 0, MEM_RELEASE); }
+    else CHECK(GetLastError() == ERROR_INVALID_ADDRESS);   /* taken */
+    /* a taken address: ERROR_INVALID_ADDRESS (bug: ERROR_NOT_ENOUGH_MEMORY) */
+    void *v = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(v, 0x10000, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);
+    VirtualFree(v, 0, MEM_RELEASE);
+
+    /* KUSER_SHARED_DATA is at its address whatever was mapped before it (bug while fixing the above: with every
+     * mapping below 2 GiB the first heap arena took 0x7FFE0000, and readers of the page's tick count spun) */
+    CHECK(!IsBadReadPtr((void *)0x7FFE0000, 0x1000) && *(volatile ULONG *)0x7FFE026C == 10 /* NtMajorVersion */);
+    {
+        volatile ULONG *tick = (volatile ULONG *)0x7FFE0320; ULONG t0 = tick[0];
+        Sleep(50);
+        CHECK(tick[0] != t0 && tick[1] == tick[2]);
+    }
+
+    /* views */
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x20000, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, beyond) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    b = beyond; n = 0;
+    CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F1 && b == beyond);   /* STATUS_INVALID_PARAMETER_3 */
+    CloseHandle(sec);
+
+    /* VirtualQuery: the no-access zone is a reserved region, beyond it there is no address to ask about.
+     * Bug: it answered from the host's mappings up there. */
+    MEMORY_BASIC_INFORMATION mi;
+    memset(&mi, 0x55, sizeof mi);
+    CHECK(VirtualQuery((void *)(max_addr + 1), &mi, sizeof mi) == sizeof mi && mi.BaseAddress == (void *)(max_addr + 1) && mi.RegionSize == 0x10000 &&
+          mi.State == MEM_RESERVE && mi.Protect == 0 && mi.AllocationProtect == PAGE_NOACCESS && mi.Type == MEM_PRIVATE && mi.AllocationBase == mi.BaseAddress);
+    CHECK(VirtualQuery((void *)(max_addr + 0x8000), &mi, sizeof mi) == sizeof mi && mi.BaseAddress == (void *)((max_addr + 0x8000) & ~(ULONG_PTR)0xFFF) && mi.RegionSize == 0x10000 - 0x8000 + 0x1000 &&
+          mi.AllocationBase == (void *)(max_addr + 1));
+    if (!top) {
+        SetLastError(0xdeadbeef);
+        CHECK(VirtualQuery(beyond, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(VirtualQuery(beyond + 0x10000000, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(VirtualQuery((void *)~(ULONG_PTR)0xFFF, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* walking the address space with VirtualQuery ends at the limit and covers it without holes */
+    ULONG_PTR a = 0x10000; int regions = 0;
+    while (a <= max_addr && VirtualQuery((void *)a, &mi, sizeof mi) == sizeof mi && mi.RegionSize && regions < 1000000) {
+        if ((ULONG_PTR)mi.BaseAddress > a) break;
+        a = (ULONG_PTR)mi.BaseAddress + mi.RegionSize; regions++;
+        if (mi.State != MEM_FREE && (ULONG_PTR)mi.BaseAddress + mi.RegionSize - 1 > max_addr) { printf("FAIL: region %p+%#Ix above the limit\n", mi.BaseAddress, mi.RegionSize); fails++; }
+    }
+    CHECK(a == max_addr + 1);
+}
+
+/* fill the address space: every block lies inside it, and nearly all of it can be had */
+static void test_fill(void)
+{
+    enum { BLOCK = 4 << 20, MAXB = 4096 };
+    static void *blocks[MAXB]; int n = 0; ULONG_PTR highest = 0;
+    MEMORYSTATUSEX before = { sizeof before }; GlobalMemoryStatusEx(&before);
+    while (n < MAXB) {
+        void *p = VirtualAlloc(NULL, BLOCK, MEM_RESERVE, PAGE_NOACCESS);
+        if (!p) { CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY); break; }
+        if ((ULONG_PTR)p + BLOCK - 1 > max_addr) { printf("FAIL: block %d at %p lies above %p\n", n, p, (void *)max_addr); fails++; VirtualFree(p, 0, MEM_RELEASE); break; }
+        if ((ULONG_PTR)p > highest) highest = (ULONG_PTR)p;
+        blocks[n++] = p;
+#ifdef _WIN64
+        if (n == 1024) break;   /* 4 GiB: enough to see nothing goes wrong */
+#endif
+    }
+    ULONGLONG got = (ULONGLONG)n * BLOCK;
+#ifndef _WIN64
+    MEMORYSTATUSEX full = { sizeof full };
+    Sleep(80); GlobalMemoryStatusEx(&full);
+    /* what the program was told is free could be had (4 MiB blocks: fragmentation leaves some unused), and when
+     * the space is full it is reported so */
+    CHECK(got + (400u << 20) > before.ullAvailVirtual);
+    CHECK(full.ullAvailVirtual < (400u << 20));
+    if (max_addr < 0x80000000u) CHECK(got > (1200u << 20) && highest < 0x80000000u);
+    else CHECK(got > (2600u << 20) && highest >= 0x80000000u);   /* large-address-aware: the upper half is used */
+    /* with the space full, small allocations still work or fail cleanly */
+    void *small = HeapAlloc(GetProcessHeap(), 0, 64);
+    if (small) { IN_SPACE(small, 64); HeapFree(GetProcessHeap(), 0, small); }
+#endif
+    printf("filled %llu MiB in %d blocks, highest %p\n", got >> 20, n, (void *)highest);
+    for (int i = 0; i < n; i++) CHECK(VirtualFree(blocks[i], 0, MEM_RELEASE));
+}
+
+/* placed allocations, as LuaJIT makes them: zero_bits = 1 (the low 2 GiB) for every block */
+static void bench(void)
+{
+    enum { N = 2000 };
+    static void *p[N]; SIZE_T sz;
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+    for (int zb = 0; zb < 2; zb++) {
+        double best = 1e9;
+        for (int round = 0; round < 5; round++) {
+            QueryPerformanceCounter(&t0);
+            for (int i = 0; i < N; i++) { p[i] = NULL; sz = 0x20000; pNtAllocateVirtualMemory(GetCurrentProcess(), &p[i], zb, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+            QueryPerformanceCounter(&t1);
+            for (int i = 0; i < N; i++) if (p[i]) { if (zb && (ULONG_PTR)p[i] + 0x20000 > 0x80000000u) fails++; sz = 0; pNtFreeVirtualMemory(GetCurrentProcess(), &p[i], &sz, MEM_RELEASE); } else fails++;
+            double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / N;
+            if (ns < best) best = ns;
+        }
+        printf("NtAllocateVirtualMemory zero_bits=%d: %.0f ns per 128 KiB allocation\n", zb, best);
+    }
+    /* alternating allocate/free of one block: the free address is the first gap again */
+    double best = 1e9;
+    for (int round = 0; round < 5; round++) {
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < N; i++) { void *q = NULL; sz = 0x20000; pNtAllocateVirtualMemory(GetCurrentProcess(), &q, 1, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); sz = 0; pNtFreeVirtualMemory(GetCurrentProcess(), &q, &sz, MEM_RELEASE); }
+        QueryPerformanceCounter(&t1);
+        double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / N;
+        if (ns < best) best = ns;
+    }
+    printf("zero_bits=1 allocate+free: %.0f ns\n", best);
+    double vbest = 1e9;
+    for (int round = 0; round < 5; round++) {
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < N; i++) { void *q = VirtualAlloc(NULL, 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); VirtualFree(q, 0, MEM_RELEASE); }
+        QueryPerformanceCounter(&t1);
+        double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / N;
+        if (ns < vbest) vbest = ns;
+    }
+    printf("VirtualAlloc+VirtualFree: %.0f ns\n", vbest);
+}
+
+int main(int argc, char **argv)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    pNtAllocateVirtualMemory = (void *)GetProcAddress(nt, "NtAllocateVirtualMemory");
+    pNtFreeVirtualMemory = (void *)GetProcAddress(nt, "NtFreeVirtualMemory");
+    pNtMapViewOfSection = (void *)GetProcAddress(nt, "NtMapViewOfSection");
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); printf(fails ? "ADDRSPACE BENCH FAIL\n" : "ADDRSPACE BENCH OK\n"); return fails != 0; }
+    int forced = argc > 1 && !strcmp(argv[1], "forced");
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    max_addr = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    const BYTE *img = (const BYTE *)GetModuleHandleW(NULL);
+    int laa = (*(const WORD *)(img + *(const LONG *)(img + 0x3C) + 4 + 18) & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
+#ifdef _WIN64
+    CHECK(max_addr == 0x7FFFFFFEFFFFull && laa);
+#else
+    CHECK(max_addr == (laa || forced ? 0xFFFEFFFFu : 0x7FFEFFFFu));
+#endif
+    CHECK(si.lpMinimumApplicationAddress == (void *)0x10000);
+    test_pointers();
+    test_limit();
+    test_fill();
+    test_pointers();   /* again in whatever the fill left */
+    printf("max %p, %s, %d pointers above 2 GiB\n", (void *)max_addr, laa ? "large-address-aware" : forced ? "forced large-address-aware" : "not large-address-aware", above);
+    printf(fails ? "ADDRSPACE FAIL (%d)\n" : "ADDRSPACE OK\n", fails);
+    return fails != 0;
+}

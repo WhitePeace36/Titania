@@ -245,7 +245,13 @@ void tt_kuser_init(void)
     }
     int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, 4096)) { if (fd >= 0) close(fd); return; }
-    void *ro = mmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+#ifdef __x86_64__
+    const bool reserved = false;
+#else
+    extern bool tt_kuser_reserved;   /* kernel32.cpp: a 32-bit process below 2 GiB keeps the address free for us */
+    const bool reserved = tt_kuser_reserved;
+#endif
+    void *ro = mmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
     rw = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (ro != (void *)KUSER || rw == MAP_FAILED) {

@@ -231,9 +231,9 @@ static void test_sysinfo(void)
         Sleep(80);
         MEMORYSTATUSEX after = { sizeof after };
         CHECK(GlobalMemoryStatusEx(&after) && after.ullTotalVirtual == ms.ullTotalVirtual);
-        /* (open issue: a 32-bit program that is not large-address-aware still gets allocations above its 2 GiB
-         * limit from Titania; those do not count against its address space) */
-        if (res && (ULONG_PTR)res + big - 1 <= (ULONG_PTR)si.lpMaximumApplicationAddress) CHECK(after.ullAvailVirtual + big / 2 < ms.ullAvailVirtual);
+        /* (every allocation lies inside the address space: tests/addrspace.c) */
+        CHECK(res && (ULONG_PTR)res + big - 1 <= (ULONG_PTR)si.lpMaximumApplicationAddress);
+        CHECK(after.ullAvailVirtual + big / 2 < ms.ullAvailVirtual);
         /* GlobalMemoryStatus: SIZE_T values; a 32-bit program that is not large-address-aware sees at most 2 GiB */
         MEMORYSTATUS old; memset(&old, 0, sizeof old);
         GlobalMemoryStatus(&old);

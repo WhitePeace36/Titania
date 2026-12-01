@@ -159,9 +159,9 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check dpi dpi_pm dpi_sys msgqueue
+TESTS   := hello ansicompat appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman crypt32 bcrypt xwindow msi builtinprog wic richedit keyboard wlhints vcredist_fake vcredist_check dpi dpi_pm dpi_sys msgqueue
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
-test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
+test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
 # MSVC-ABI C++ on x64 through the builtin vcruntime140.dll: clang for x86_64-pc-windows-msvc + lld-link
 $(BUILD)/tests/msvceh64.exe: tests/msvceh64.cpp tests/msvceh_rtti.h tests/msvceh_eha.cpp | $(BUILD)/tests
@@ -203,6 +203,9 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp tests/msvceh_rtti.h tests/msvceh
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib /safeseh:no $(BUILD)/tests/msvceh32.o $(BUILD)/tests/msvceh32_eha.o \
 	    /usr/i686-w64-mingw32/lib/libmsvcrt.a /usr/i686-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvceh32.exe"; fi
+# the address-space test as a large-address-aware 32-bit program (4 GiB of user space instead of 2)
+$(BUILD)/tests/addrspace_laa.exe: tests/addrspace.c | $(BUILD)/tests
+	$(MINGW) -O2 -static -Wl,--large-address-aware -o $@ $<
 $(BUILD)/tests/dsound.exe: TEST_LIBS += -ldsound -lwinmm
 $(BUILD)/tests/msacm.exe: TEST_LIBS += -lmsacm32
 $(BUILD)/tests/crypt32.exe: TEST_LIBS += -lncrypt

@@ -13,6 +13,7 @@
  */
 #include "titania.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -88,27 +89,56 @@ NTSTATUS from_error(DWORD e)
     }
 }
 
-/* a free range of size bytes, aligned, inside [lo, hi] (from /proc/self/maps); 0 if none */
+/* A free range of size bytes, aligned, inside [lo, hi]; 0 if none. From the kernel's list of mappings, the
+ * one place that knows about every mapping (host libraries, stacks, malloc); read with plain read() and parsed
+ * by hand, lowest gap first. That costs a few dozen microseconds per call (it grows with the number of
+ * mappings), so placed allocations first try where the last one with the same limits ended (gap_hint): a
+ * program that allocates all its memory with a limit (LuaJIT: zero_bits = 1) pays one mmap per allocation,
+ * like an unplaced one, and reads the list only when that address is taken. */
 uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align)
 {
-    FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
-    std::vector<std::pair<uintptr_t, uintptr_t>> used;
-    char line[512];
-    while (fgets(line, sizeof line, f)) { unsigned long a, b; if (sscanf(line, "%lx-%lx", &a, &b) == 2) used.push_back({ a, b }); }
-    fclose(f);
-    uintptr_t cur = lo < 0x10000 ? 0x10000 : lo;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
     auto up = [&](uintptr_t v) { return (v + align - 1) & ~(uintptr_t)(align - 1); };
-    cur = up(cur);
-    for (size_t i = 0; i <= used.size(); i++) {
-        uintptr_t gap_end = i < used.size() ? used[i].first : ~(uintptr_t)0;
-        if (i < used.size() && used[i].second <= cur) continue;
-        if (cur + size >= cur && cur + size <= gap_end && cur + size - 1 <= hi) return cur;
-        if (i == used.size()) break;
-        cur = up(used[i].second);
-        if (cur > hi) break;
+    uintptr_t cur = up(lo < 0x10000 ? 0x10000 : lo), found = 0;
+    char buf[8192]; size_t have = 0; ssize_t r; bool done = false;
+    auto fits = [&](uintptr_t gap_end) { return cur >= lo && cur + size >= cur && cur + size <= gap_end && cur + size - 1 <= hi; };
+    while (!done && (r = read(fd, buf + have, sizeof buf - have)) > 0) {
+        have += (size_t)r;
+        char *l = buf, *end = buf + have, *nl;
+        while ((nl = (char *)memchr(l, '\n', (size_t)(end - l)))) {   /* "start-end perms ..." */
+            uintptr_t a = 0, b = 0; const char *c = l;
+            auto hex = [&](uintptr_t *v) { for (;; c++) { unsigned d = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : 16; if (d > 15) break; *v = *v << 4 | d; } };
+            hex(&a); if (*c == '-') { c++; hex(&b); }
+            l = nl + 1;
+            if (b <= cur) continue;
+            if (fits(a)) { found = cur; done = true; break; }
+            cur = up(b);
+            if (cur > hi || cur < b) { done = true; break; }
+        }
+        have = (size_t)(end - l);
+        memmove(buf, l, have);
+        if (have == sizeof buf) break;   /* a line longer than the buffer: not a maps file */
     }
-    return 0;
+    close(fd);
+    if (!done && fits(~(uintptr_t)0)) found = cur;   /* above the last mapping */
+    return found;
+}
+/* where the last placed allocation ended, and its limits: three words, read and written without a lock (a
+ * mixed set is only a wrong guess: the address is checked against the caller's limits and mapped without
+ * replacing anything) */
+uintptr_t hint_lo, hint_hi, hint_next;
+uintptr_t gap_hint(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align)
+{
+    if (__atomic_load_n(&hint_lo, __ATOMIC_RELAXED) != lo || __atomic_load_n(&hint_hi, __ATOMIC_RELAXED) != hi) return 0;
+    uintptr_t at = __atomic_load_n(&hint_next, __ATOMIC_RELAXED);
+    at = (at + align - 1) & ~(uintptr_t)(align - 1);
+    return at && at >= lo && at + size > at && at + size - 1 <= hi ? at : 0;
+}
+void gap_used(uintptr_t lo, uintptr_t hi, uintptr_t end)
+{
+    __atomic_store_n(&hint_lo, lo, __ATOMIC_RELAXED); __atomic_store_n(&hint_hi, hi, __ATOMIC_RELAXED);
+    __atomic_store_n(&hint_next, (end + 0xFFFF) & ~(uintptr_t)0xFFFF, __ATOMIC_RELAXED);
 }
 /* the MEM_EXTENDED_PARAMETERs NtAllocateVirtualMemoryEx/VirtualAlloc2/MapViewOfFile3 know; each type
  * at most once, MemExtendedParameterInvalidType (0) and unknown types are invalid */
@@ -165,6 +195,9 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     KeepLastError keep;
     /* the pages the range touches: from the start of base's page (a new reservation: of its 64 KiB unit) */
     uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)((type & MEM_RESERVE_) ? 0xFFFF : 0xFFF);
+    /* beyond user space (bug: tried like any address, and reported as a conflict) */
+    if (want > tt_max_app_address()) return ST_INVALID_PARAMETER_2;
+    if (want && *size > tt_max_app_address() - want + 1) return ST_INVALID_PARAMETER_4;
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
     if (!*size || !n) return ST_INVALID_PARAMETER;
@@ -175,10 +208,12 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     if (constrained) {
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
-        for (int tries = 0; tries < 8 && !r; tries++) {   /* another thread may take the gap first */
-            uintptr_t at = find_gap(lo, hi, n, align);
+        for (int tries = 0; tries < 9 && !r; tries++) {   /* another thread may take the gap first */
+            uintptr_t at = tries ? 0 : gap_hint(lo, hi, n, align);
+            if (!at) at = find_gap(lo, hi, n, align);
             if (!at) return ST_NO_MEMORY;
             r = va((void *)at, n, type | MEM_RESERVE_, prot);
+            if (r == (void *)at) gap_used(lo, hi, at + n);
             if (r && r != (void *)at) {   /* never outside the requirements */
                 API(vf, "kernel32", VirtualFree, BOOL (WINAPI *VirtualFree_t)(void *, SIZE_T, DWORD));
                 vf(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
@@ -223,6 +258,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     DWORD access;
     if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
+    if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return ST_INVALID_PARAMETER_3;   /* beyond user space */
     API(mv, "kernel32", MapViewOfFileEx, void *(WINAPI *MapViewOfFileEx_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *));
     KeepLastError keep;
     void *p = mv(sec, access, (DWORD)(offset >> 32), (DWORD)offset, n, *base);
@@ -347,11 +383,13 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = 0x10000;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
-            uintptr_t at = find_gap(lo, hi, n, align);
+            uintptr_t at = tries ? 0 : gap_hint(lo, hi, n, align);
+            if (!at) at = find_gap(lo, hi, n, align);
             if (!at) return ST_NO_MEMORY;
             void *b = (void *)at; SIZE_T sz = *size;
             NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
-            if (st != ST_CONFLICTING_ADDRESSES || tries == 7) { if (!st) { *base = b; *size = sz; } return st; }
+            if (!st) gap_used(lo, hi, at + n);
+            if (st != ST_CONFLICTING_ADDRESSES || tries == 8) { if (!st) { *base = b; *size = sz; } return st; }
         }
     }
     return map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);

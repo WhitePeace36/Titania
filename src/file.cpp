@@ -1814,6 +1814,11 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     off_t off = ((off_t)hi << 32) | lo;
     if (!n) n = o->u.mapping.size - off;
+    {   /* Bug: a view address beyond user space was tried like any other. Windows: STATUS_INVALID_PARAMETER_3 */
+        extern uintptr_t tt_max_app_address(void);
+        uintptr_t max = tt_max_app_address();
+        if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
     DWORD granted = tt_handle_access(h);   /* a handle duplicated with fewer rights maps only what it may */
     if (granted && (((access & 0x2) && !(granted & 0x2)) || ((access & 0x4) && !(granted & 0x4)) || ((access & 0x20) && !(granted & 0x8)))) {
         tt_set_last_error(ERROR_ACCESS_DENIED); return NULL;

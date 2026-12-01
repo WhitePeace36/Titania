@@ -197,6 +197,11 @@ run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ig
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
 run "msxml (DOMDocument60 on libxml2: parse, XPath, edit, save, errors)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
+run "addrspace (nothing above lpMaximumApplicationAddress: heaps, stacks, TEBs, views, DLLs, a full address space; the limit itself)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace.exe
+if [ "$B" = build32 ]; then
+    run "addrspace, large-address-aware (4 GiB: the upper half is used)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace_laa.exe
+    run "addrspace under PROTON_FORCE_LARGE_ADDRESS_AWARE" "ADDRSPACE OK" env TITANIA_STRICT=1 PROTON_FORCE_LARGE_ADDRESS_AWARE=1 ../titania addrspace.exe forced
+fi
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox

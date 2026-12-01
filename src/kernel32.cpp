@@ -269,12 +269,20 @@ void tt_memory_unregister(void *base)
     mem_lock_leave();
 }
 
+uintptr_t tt_max_app_address(void);
+static bool beyond_user_space(const void *a);
+/* [addr, addr+size) reaches beyond the highest user address */
+static bool beyond_limit(const void *addr, size_t size)
+{
+    uintptr_t max = tt_max_app_address();
+    return (uintptr_t)addr > max || size > max - (uintptr_t)addr + 1;
+}
 static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
 {
     if (hint) {
         void *p = mmap(hint, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE | flags_extra, -1, 0);
         if (p == hint) return p;
-        if (p != MAP_FAILED) munmap(p, size);
+        if (p != MAP_FAILED) { munmap(p, size); errno = EEXIST; }   /* a kernel without MAP_FIXED_NOREPLACE */
         return NULL;
     }
     /* Linux's top-down allocator often lands on a 64 KiB boundary already (Windows-style 64 KiB
@@ -298,8 +306,11 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
 
 static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
 {
+    if (!size || size > tt_max_app_address() + 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
     size = (size + 0xFFF) & ~0xFFFul;
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
+     * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
+    if (addr && beyond_limit(addr, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     mem_lock_enter();
     void *res = NULL;
     if (addr && !(type & MEM_RESERVE)) {
@@ -322,7 +333,9 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
         }
     }
     mem_lock_leave();
-    if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
+     * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */
+    if (!res) tt_set_last_error(addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : ERROR_NOT_ENOUGH_MEMORY);
     return res;
 }
 static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr) { (void)p; return tt_VirtualAlloc(a, s, t, pr); }
@@ -422,25 +435,31 @@ typedef struct {
 } MEMORY_BASIC_INFORMATION;
 static_assert(sizeof(MEMORY_BASIC_INFORMATION) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION");
 
-/* fall back to /proc/self/maps for memory we did not allocate (host libraries, stacks) */
+/* fall back to /proc/self/maps for memory we did not allocate (host libraries, stacks). Regions end with user
+ * space (bug: a free range ran on to the next host mapping beyond it, and an address above the last mapping
+ * was an error instead of free). */
 static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
 {
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return false;
-    char line[512]; uintptr_t lo, hi, prev_hi = 0; char perms[8];
-    bool found = false;
+    char line[512]; uintptr_t lo, hi, prev_hi = 0, top = tt_max_app_address() + 1; char perms[8];
+    bool found = false, in_space = (uintptr_t)a < top;
+    auto hole = [&](uintptr_t end) {
+        if (in_space && end > top) end = top;
+        mbi->BaseAddress = (void *)prev_hi; mbi->AllocationBase = NULL; mbi->RegionSize = end - prev_hi;
+        mbi->State = MEM_FREE; mbi->Protect = 0x01; mbi->Type = 0; mbi->AllocationProtect = 0;
+        found = true;
+    };
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo_, hi_;
         if (sscanf(line, "%llx-%llx %7s", &lo_, &hi_, perms) != 3) continue;
         lo = (uintptr_t)lo_; hi = (uintptr_t)hi_;
-        if ((uintptr_t)a < lo) { /* in a hole */
-            mbi->BaseAddress = (void *)prev_hi; mbi->AllocationBase = NULL; mbi->RegionSize = lo - prev_hi;
-            mbi->State = MEM_FREE; mbi->Protect = 0x01; mbi->Type = 0; mbi->AllocationProtect = 0;
-            found = true; break;
-        }
+        if (hi_ > (unsigned long long)~(uintptr_t)0) hi = ~(uintptr_t)0xFFF;
+        if ((uintptr_t)a < lo) { hole(lo); break; }
         if ((uintptr_t)a < hi) {
             int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
             DWORD wp = (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x40 : 0x20) : (p & PROT_WRITE) ? 0x04 : (p & PROT_READ) ? 0x02 : 0x01;
+            if (in_space && hi > top) hi = top;
             mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)lo; mbi->RegionSize = hi - lo;
             mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
             found = true; break;
@@ -448,6 +467,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
         prev_hi = hi;
     }
     fclose(f);
+    if (!found && in_space) hole(top);   /* above the last mapping */
     return found;
 }
 
@@ -465,7 +485,16 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         return sizeof *mbi;
     }
     mem_lock_leave();
-    if (!query_maps(addr, mbi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* Bug: addresses beyond user space were answered from the host's mappings (the reservation that keeps a
+     * 32-bit program below 2 GiB showed as committed memory); Windows fails with ERROR_INVALID_PARAMETER, which
+     * is how programs that walk their address space with VirtualQuery find its end. */
+    uintptr_t max = tt_max_app_address();
+    if ((uintptr_t)addr > max && (uintptr_t)addr - max <= 0x10000) {   /* the 64 KiB no-access zone that ends user space: reserved */
+        mbi->BaseAddress = (void *)((uintptr_t)addr & ~(uintptr_t)0xFFF); mbi->AllocationBase = (void *)(max + 1); mbi->AllocationProtect = 0x01;
+        mbi->RegionSize = max + 1 + 0x10000 - (uintptr_t)mbi->BaseAddress; mbi->State = MEM_RESERVE; mbi->Protect = 0; mbi->Type = MEM_PRIVATE;
+        return sizeof *mbi;
+    }
+    if (beyond_user_space(addr) || !query_maps(addr, mbi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return sizeof *mbi;
 }
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l) { (void)p; return tt_VirtualQuery(a, m, l); }
@@ -968,7 +997,6 @@ static WINAPI void tt_GlobalMemoryStatus(MEMORYSTATUS_ *m)
     /* a 32-bit program that is not large-address-aware never sees more than 2 GiB of physical or free
      * virtual memory here (its size math is signed); the page file values are not limited.
      * Bug: dwAvailVirtual was half of dwTotalVirtual whatever was mapped. */
-    extern uintptr_t tt_max_app_address(void);
     if (tt_max_app_address() < 0x80000000u) {
         if (m->dwTotalPhys > 0x7FFFFFFFu) m->dwTotalPhys = 0x7FFFFFFFu;
         if (m->dwAvailPhys > 0x7FFFFFFFu) m->dwAvailPhys = 0x7FFFFFFFu;
@@ -1022,7 +1050,6 @@ static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
     m->dwMemoryLoad = tot ? (DWORD)(100 - avail * 100 / tot) : 0;
     m->ullTotalPhys = tot; m->ullAvailPhys = avail;
     m->ullTotalPageFile = tot + (ULONGLONG)si.totalswap * si.mem_unit; m->ullAvailPageFile = avail + (ULONGLONG)si.freeswap * si.mem_unit;
-    extern uintptr_t tt_max_app_address(void);
     uintptr_t lo = 0x10000, hi = tt_max_app_address() + 1;
     m->ullTotalVirtual = hi - lo;
     ULONGLONG used = mapped_bytes(lo, hi);
@@ -1263,18 +1290,82 @@ typedef struct {
  * the calling thread's current affinity (SetThreadAffinityMask and CPU sets narrow that) */
 static int topo_count(void);
 int tt_ncpus(void) { return topo_count(); }
-/* highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
- * executables, else 0x7FFEFFFF */
-uintptr_t tt_max_app_address(void)
-{
+/* Highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
+ * executables (and PROTON_FORCE_LARGE_ADDRESS_AWARE), else 0x7FFEFFFF.
+ *
+ * Bug: a 32-bit program that is not large-address-aware was told 0x7FFEFFFF and then handed memory above it
+ * (VirtualAlloc 0xE2E00000, the heap 0xF2E1AE98, thread stacks, TEBs, DLLs, views): Linux places mappings from
+ * the top of the 4 GiB a 32-bit process has on a 64-bit kernel. Programs that treat such pointers as signed, or
+ * use the top bit as a tag, broke. Windows gives such a process nothing above 2 GiB, whoever allocates.
+ * tt_address_space_init (first thing in main, before anything is mapped for the program) therefore takes the
+ * upper half away: every free range from 0x7FFF0000 up is reserved PROT_NONE, so the kernel places every later
+ * mapping below it: VirtualAlloc, glibc's malloc under the heap and the CRT, thread stacks and TEBs, images,
+ * file views, and what host libraries (Vulkan drivers: mapped buffers the program sees) map. What ld.so loaded
+ * before stays where it is. Large-address-aware programs keep all 4 GiB. */
 #ifdef __x86_64__
-    return (uintptr_t)0x7FFFFFFEFFFFull;
+uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
+void tt_address_space_init(const char *exe) { (void)exe; }
+static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
 #else
-    const uint8_t *b = tt_main_module ? (const uint8_t *)tt_main_module->base : nullptr;
-    bool laa = b && (*(const WORD *)(b + *(const DWORD *)(b + 0x3C) + 4 + 18) & 0x20 /* IMAGE_FILE_LARGE_ADDRESS_AWARE */);
-    return laa || tt_proton_force_laa ? 0xFFFEFFFFu : 0x7FFEFFFFu;
-#endif
+static uintptr_t user_limit = 0x7FFEFFFFu;
+bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
+static uintptr_t beyond[128][2]; static int nbeyond;   /* what tt_address_space_init reserved: no memory, to the program */
+uintptr_t tt_max_app_address(void) { return user_limit; }
+void tt_address_space_init(const char *exe)
+{
+    const char *force = getenv("PROTON_FORCE_LARGE_ADDRESS_AWARE");
+    bool laa = force && *force && strcmp(force, "0");
+    int fd = laa ? -1 : open(exe, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        uint8_t h[0x40]; uint32_t pe; uint8_t fh[24];
+        if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
+            pread(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4))
+            laa = *(uint16_t *)(fh + 4 + 18) & 0x20;   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+        close(fd);
+    }
+    if (laa) { user_limit = 0xFFFEFFFFu; return; }
+    /* mappings now start right below 0x7FFF0000: keep the 64 KiB of KUSER_SHARED_DATA (0x7FFE0000: one page of
+     * data, the rest reserved, as on Windows) for tt_kuser_init. Bug while writing this: the first malloc arena
+     * landed there, the page was not mapped, and programs reading the tick count from it spun forever. */
+    tt_kuser_reserved = mmap((void *)0x7FFE0000, 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)0x7FFE0000;
+    /* the free ranges above the limit, from the kernel's list (raw reads: nothing here may map memory up there) */
+    fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    static char buf[1 << 18];   /* the whole list is read before anything is mapped: reserving changes it */
+    size_t n = 0; ssize_t r;
+    while (n < sizeof buf - 1 && (r = read(fd, buf + n, sizeof buf - 1 - n)) > 0) n += (size_t)r;
+    close(fd);
+    buf[n] = 0;
+    uintptr_t cur = user_limit + 1;
+    auto reserve = [](uintptr_t a, uintptr_t e) {
+        if (e <= a || mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
+        if (nbeyond < (int)(sizeof beyond / sizeof beyond[0])) { beyond[nbeyond][0] = a; beyond[nbeyond][1] = e; nbeyond++; }
+        return true;
+    };
+    for (char *l = buf, *nl; (nl = strchr(l, '\n')); l = nl + 1) {
+        *nl = 0;
+        char *end; uintptr_t lo = strtoul(l, &end, 16), hi = *end == '-' ? strtoul(end + 1, NULL, 16) : 0;
+        if (hi <= cur) continue;
+        /* the initial thread's stack grows down on demand: leave it room (less than the kernel's stack guard
+         * gap, where nothing else can be mapped; an inaccessible mapping below does not stop the growth) */
+        uintptr_t stop = strstr(l, "[stack]") && lo > cur + 0x80000 ? lo - 0x80000 : lo;
+        if (lo > cur) reserve(cur, stop);
+        cur = hi;
+    }
+    /* beyond the last mapping, as far as the kernel lets a 32-bit process map (0xFFFFE000 on a 64-bit kernel,
+     * 0xC0000000 on a 32-bit one) */
+    for (uintptr_t top : { 0xFFFFF000u, 0xFFFFE000u, 0xFFFFD000u, 0xFFFF0000u, 0xC0000000u })
+        if (cur < top && reserve(cur, top)) break;
 }
+/* an address above the user limit that holds nothing the program can have: free, or reserved above. (Host
+ * libraries ld.so mapped up there before main stay visible: programs query the functions they import.) */
+static bool beyond_user_space(const void *a)
+{
+    if ((uintptr_t)a <= user_limit) return false;
+    for (int i = 0; i < nbeyond; i++) if ((uintptr_t)a >= beyond[i][0] && (uintptr_t)a < beyond[i][1]) return true;
+    return false;
+}
+#endif
 static void system_info(SYSTEM_INFO *si, bool native)
 {
     memset(si, 0, sizeof *si);
