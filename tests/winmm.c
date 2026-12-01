@@ -707,6 +707,21 @@ static void test_mmtimer(void)
     CHECK(timeSetEvent(10, 0, mmt_kill_self, (DWORD_PTR)ev, TIME_PERIODIC | TIME_KILL_SYNCHRONOUS) != 0);
     CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && mmt_kill_rc == TIMERR_NOERROR);
 
+    /* a one-shot timer killed from its own callback: its ID is valid until the callback returns
+     * (bug: TIMERR_NOCANDO; Wine's timer.c test_timer_lifetime), then gone */
+    mmt_kill_rc = -1;
+    id = timeSetEvent(10, 0, mmt_kill_self, (DWORD_PTR)ev, TIME_ONESHOT);
+    CHECK(id && WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && mmt_kill_rc == TIMERR_NOERROR);
+    Sleep(20);
+    CHECK(timeKillEvent(id) == TIMERR_NOCANDO);
+    mmt_kill_rc = -1;
+    id = timeSetEvent(10, 0, mmt_kill_self, (DWORD_PTR)ev, TIME_ONESHOT | TIME_KILL_SYNCHRONOUS);
+    CHECK(id && WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && mmt_kill_rc == TIMERR_NOERROR);
+    /* a one-shot timer that fired is gone: its slot is free again (16 timers can be set) */
+    Sleep(20);
+    for (int i = 0; i < 16; i++) many[i] = timeSetEvent(10000, 0, (LPTIMECALLBACK)ev, 0, TIME_CALLBACK_EVENT_SET);
+    for (int i = 0; i < 16; i++) { CHECK(many[i] != 0); timeKillEvent(many[i]); }
+
     /* TIME_KILL_SYNCHRONOUS from another thread: no callback runs once timeKillEvent returned */
     mmt_count = 0;
     id = timeSetEvent(1, 0, mmt_tick, 0, TIME_PERIODIC | TIME_KILL_SYNCHRONOUS);

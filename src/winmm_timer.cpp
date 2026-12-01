@@ -38,6 +38,7 @@ struct MmTimer {
     void *func = nullptr;
     DWORD_PTR user = 0;
     UINT period = 0;   /* the timeBeginPeriod reference it holds (0: none) */
+    bool firing = false;   /* a one-shot timer in its callback: still valid (it may kill itself), never due again */
 };
 
 std::mutex lock;
@@ -65,12 +66,16 @@ DWORD WINAPI timer_thread(void *)
     for (;;) {
         MmTimer *next = nullptr;
         for (MmTimer &t : timers)
-            if (t.id && (!next || t.due < next->due)) next = &t;
+            if (t.id && !t.firing && (!next || t.due < next->due)) next = &t;
         if (!next) { wake.wait(l); continue; }
         if (clk::now() < next->due) { wake.wait_until(l, next->due); continue; }   /* re-evaluated: timers may have changed */
         MmTimer t = *next;
         if (t.flags & TIME_PERIODIC) next->due += std::chrono::milliseconds(t.delay);
-        else { next->id = 0; next->period = 0; }   /* a one-shot timer is gone once it fires */
+        /* a one-shot timer is gone once its callback returns: during the callback its ID is still
+         * valid, so timeKillEvent from the callback succeeds, as on Windows (bug: TIMERR_NOCANDO,
+         * Wine's timer.c test_timer_lifetime) */
+        else if (t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)) { next->id = 0; next->period = 0; }   /* gone before the event wakes anyone */
+        else next->firing = true;
         /* TIME_KILL_SYNCHRONOUS: cb_lock is taken before the timer lock goes, so a timeKillEvent that
          * finds the timer still set waits for this callback (bug in the first version: taken after,
          * a kill in between returned and the callback still ran) */
@@ -82,8 +87,15 @@ DWORD WINAPI timer_thread(void *)
         else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
         else ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
         if (c.owns_lock()) c.unlock();
-        if (!(t.flags & TIME_PERIODIC)) period_ref(t.period, false);
         l.lock();
+        if (!(t.flags & TIME_PERIODIC) && !fn) { l.unlock(); period_ref(t.period, false); l.lock(); }
+        else if (!(t.flags & TIME_PERIODIC) && next->id == t.id) {   /* not killed by its callback (which released it) */
+            UINT p = next->period;
+            next->id = 0; next->period = 0; next->firing = false;
+            l.unlock();
+            period_ref(p, false);
+            l.lock();
+        }
     }
     return 0;
 }
@@ -107,7 +119,7 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
         /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
         do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
         MmTimer &t = timers[i];
-        t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user;
+        t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user; t.firing = false;
         t.period = down ? 0 : period;
         t.due = clk::now() + std::chrono::milliseconds(delay);
         if (!thread) {
@@ -132,7 +144,7 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
         MmTimer &t = timers[id % MAX_TIMERS];
         if (!id || t.id != id) return TIMERR_NOCANDO;
         flags = t.flags; period = t.period;
-        t.id = 0; t.period = 0;
+        t.id = 0; t.period = 0; t.firing = false;
     }
     wake.notify_one();
     /* during shutdown the timer thread is frozen, maybe inside a callback holding cb_lock: no wait
