@@ -95,14 +95,21 @@ NTSTATUS from_error(DWORD e)
  * mappings), so placed allocations first try where the last one with the same limits ended (gap_hint): a
  * program that allocates all its memory with a limit (LuaJIT: zero_bits = 1) pays one mmap per allocation,
  * like an unplaced one, and reads the list only when that address is taken. */
-uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align)
+uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool top_down = false)
 {
     int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     auto up = [&](uintptr_t v) { return (v + align - 1) & ~(uintptr_t)(align - 1); };
     uintptr_t cur = up(lo < 0x10000 ? 0x10000 : lo), found = 0;
     char buf[8192]; size_t have = 0; ssize_t r; bool done = false;
-    auto fits = [&](uintptr_t gap_end) { return cur >= lo && cur + size >= cur && cur + size <= gap_end && cur + size - 1 <= hi; };
+    auto fits = [&](uintptr_t gap_end) {
+        if (!(cur >= lo && cur + size >= cur && cur + size <= gap_end && cur + size - 1 <= hi)) return false;
+        if (!top_down) return true;
+        /* MEM_TOP_DOWN: the highest place in the highest gap; keep looking */
+        uintptr_t end = gap_end - 1 > hi ? hi + 1 : gap_end;
+        found = (end - size) & ~(uintptr_t)(align - 1);
+        return false;
+    };
     while (!done && (r = read(fd, buf + have, sizeof buf - have)) > 0) {
         have += (size_t)r;
         char *l = buf, *end = buf + have, *nl;
@@ -204,16 +211,20 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     /* a new allocation (no base: MEM_COMMIT alone reserves too) is placed by the requirements */
     bool constrained = req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress;
     if (*base && constrained) return ST_INVALID_PARAMETER;
+    /* MEM_RESET/MEM_RESET_UNDO work on existing memory: without an address there is none. Bug: with zero_bits or
+     * requirements this reserved new memory (MEM_RESERVE was or'ed in); without them VirtualAlloc mapped some. */
+    if (!want && !(type & (MEM_COMMIT_ | MEM_RESERVE_))) return ST_CONFLICTING_ADDRESSES;
     void *r = NULL;
     if (constrained) {
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
         for (int tries = 0; tries < 9 && !r; tries++) {   /* another thread may take the gap first */
-            uintptr_t at = tries ? 0 : gap_hint(lo, hi, n, align);
-            if (!at) at = find_gap(lo, hi, n, align);
+            bool top_down = type & 0x100000;   /* MEM_TOP_DOWN (bug: ignored here, always the lowest gap) */
+            uintptr_t at = tries || top_down ? 0 : gap_hint(lo, hi, n, align);
+            if (!at) at = find_gap(lo, hi, n, align, top_down);
             if (!at) return ST_NO_MEMORY;
             r = va((void *)at, n, type | MEM_RESERVE_, prot);
-            if (r == (void *)at) gap_used(lo, hi, at + n);
+            if (r == (void *)at && !top_down) gap_used(lo, hi, at + n);
             if (r && r != (void *)at) {   /* never outside the requirements */
                 API(vf, "kernel32", VirtualFree, BOOL (WINAPI *VirtualFree_t)(void *, SIZE_T, DWORD));
                 vf(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
@@ -221,8 +232,9 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
         }
         if (!r) return ST_NO_MEMORY;
     } else r = va(want ? (void *)start : NULL, n, type, prot);
-    /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit */
-    if (!r) return want ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
+    /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit.
+     * Bug: every failure at an address read as that conflict, a commit the system has no memory for too. */
+    if (!r) return want && tt_get_last_error() == ERROR_INVALID_ADDRESS ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
     *base = r; *size = n;
     return ST_SUCCESS;
 }

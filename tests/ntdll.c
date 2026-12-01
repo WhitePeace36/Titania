@@ -1352,6 +1352,27 @@ int main(void)
         st = NtAllocateVirtualMemory(self, &a2, 0x1aaaaaaa, &sz, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
         CHECK(st == 0 && a2 && !((ULONG_PTR)a2 & ~(ULONG_PTR)0x1fffffff));
         if (st == 0) { sz = 0; CHECK(NtFreeVirtualMemory(self, &a2, &sz, MEM_RELEASE) == 0); }
+        /* MEM_TOP_DOWN with a limit: the highest place below it. Bug: ignored, always the lowest gap. */
+        {
+            void *lowp = NULL, *highp = NULL; SIZE_T s1 = 0x10000, s2 = 0x10000;
+            CHECK(NtAllocateVirtualMemory(self, &lowp, 1, &s1, MEM_RESERVE, PAGE_READWRITE) == 0 && lowp);
+            CHECK(NtAllocateVirtualMemory(self, &highp, 1, &s2, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE) == 0 && highp);
+            CHECK((ULONG_PTR)highp + s2 <= 0x80000000u && (ULONG_PTR)highp > (ULONG_PTR)lowp && (ULONG_PTR)highp >= 0x40000000u);
+            s1 = 0; NtFreeVirtualMemory(self, &lowp, &s1, MEM_RELEASE); s2 = 0; NtFreeVirtualMemory(self, &highp, &s2, MEM_RELEASE);
+        }
+        /* MEM_RESET needs existing memory. Bug: without an address it reserved new memory (with zero_bits) or mapped
+         * some (without); at an address that holds nothing it is a conflict, at a committed one it works. */
+        a2 = NULL; sz = 0x1000;
+        CHECK(NtAllocateVirtualMemory(self, &a2, 1, &sz, MEM_RESET, PAGE_READWRITE) == (NTSTATUS)0xC0000018 && !a2);   /* STATUS_CONFLICTING_ADDRESSES */
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESET, PAGE_READWRITE) == (NTSTATUS)0xC0000018 && !a2);
+        a2 = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); sz = 0x1000;
+        { void *at = a2; CHECK(NtAllocateVirtualMemory(self, &at, 0, &sz, MEM_RESET, PAGE_READWRITE) == 0 && at == a2); }
+        VirtualFree(a2, 0, MEM_RELEASE);
+        /* an address that is taken: STATUS_CONFLICTING_ADDRESSES; one beyond user space is not a conflict
+         * (STATUS_INVALID_PARAMETER_2, tests/addrspace.c) */
+        a2 = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+        { void *at = a2; sz = 0x10000; CHECK(NtAllocateVirtualMemory(self, &at, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC0000018); }
+        VirtualFree(a2, 0, MEM_RELEASE);
         /* flags, protection, handles, pointers */
         a2 = NULL; sz = 0x1000;
         CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT | 0x40000000 /* AT_ROUND_TO_PAGE */, PAGE_READWRITE) == (NTSTATUS)0xC00000F3);   /* STATUS_INVALID_PARAMETER_5 */
