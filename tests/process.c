@@ -712,6 +712,16 @@ static DWORD WINAPI cd_creator(void *p)
     if (h) CloseHandle(h);
     return 0;
 }
+static volatile LONG cf_started;
+static DWORD WINAPI cf_creator(void *p)
+{
+    (void)p;
+    p_region(22, 600);   /* this CreateThread's host thread fails to start; it waits 600 ms before cleaning up */
+    InterlockedIncrement(&cf_started);
+    HANDLE h = CreateThread(NULL, 0, cd_target, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+    return 0;
+}
 static DWORD WINAPI cd_snapshot(void *p)
 {
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -740,7 +750,7 @@ static void test_regions(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
-    CHECK(p_region(9, 0) == -1 && p_region(22, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
+    CHECK(p_region(9, 0) == -1 && p_region(23, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
 
     /* review F1: a thread bound its TEB only after publishing its thread id. A SuspendThread whose signal landed
      * in between found "no Titania thread" and was never acknowledged: the thread ran on although SuspendThread
@@ -783,6 +793,34 @@ static void test_regions(void)
             CHECK(WaitForSingleObject(sn, 5000) == WAIT_OBJECT_0);
         }
         CloseHandle(sn); CloseHandle(ev);
+    }
+
+    /* review R2: when the host thread failed to start, CreateThread left the region before taking the new thread
+     * off the list: a creator terminated there left the same listed thread without a tid. Op 22 fails the start
+     * and widens the window before the cleanup. */
+    {
+        cf_started = cd_target_ran = 0;
+        HANDLE c = CreateThread(NULL, 0, cf_creator, NULL, 0, NULL);
+        for (int k = 0; k < 500 && !cf_started; k++) Sleep(10);
+        Sleep(200);   /* inside the window */
+        CHECK(TerminateThread(c, 7) && WaitForSingleObject(c, 5000) == WAIT_OBJECT_0);
+        CloseHandle(c);
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE sn = CreateThread(NULL, 0, cd_snapshot, ev, 0, NULL);
+        DWORD w = WaitForSingleObject(ev, 5000);
+        CHECK(w == WAIT_OBJECT_0);
+        if (w != WAIT_OBJECT_0) { printf("Toolhelp snapshot waits for a thread whose start failed in a terminated creator\n"); fflush(stdout); }
+        else CHECK(WaitForSingleObject(sn, 5000) == WAIT_OBJECT_0);
+        CHECK(cd_target_ran == 0);   /* the start failed: it never ran */
+        CloseHandle(sn); CloseHandle(ev);
+        /* op 22 with no delay: CreateThread fails with ERROR_NOT_ENOUGH_MEMORY, a later one works */
+        p_region(22, 0);
+        SetLastError(0xdeadbeef);
+        HANDLE f = CreateThread(NULL, 0, cd_target, NULL, 0, NULL);
+        CHECK(!f && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        f = CreateThread(NULL, 0, cd_target, NULL, 0, NULL);
+        CHECK(f && WaitForSingleObject(f, 5000) == WAIT_OBJECT_0 && cd_target_ran == 1);
+        if (f) CloseHandle(f);
     }
 
     /* bug: every lock and unlock of a recursive mutex that is no region scanned the table of named regions */
