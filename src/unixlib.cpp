@@ -8,7 +8,8 @@
  *             The handle is the address of the library's __wine_unix_call_funcs table; a call
  *             runs funcs[code](args) directly on the calling thread (Titania has no separate unix
  *             stack or syscall frame to switch to).
- *   Library   x86_64-windows/foo.dll -> x86_64-unix/foo.so next to it, else the unix directories of
+ *   Library   x86_64-windows/foo.dll -> x86_64-unix/foo.so next to it, else foo.so in the DLL's own
+ *             directory (the anti-cheat runtimes, src/anticheat.cpp), else the unix directories of
  *             an installed Proton or Wine. The .so needs "ntdll.so": Titania's own empty ntdll.so
  *             (built next to the titania binary, soname ntdll.so) is loaded first so the dependency
  *             is satisfied, and the functions Wine's unix ntdll provides are exported by the titania
@@ -18,8 +19,10 @@
  *             threads of the library get a TEB on their first call.
  *   Callbacks KeUserModeCallback runs PEB->KernelCallbackTable[id]; the callback returns through
  *             NtCallbackReturn, whose result buffer is copied before the callback's stack goes away.
- * 64-bit only: the 32-bit runtime cannot load the 64-bit .so files of a WoW64 Proton, so there these
- * calls report STATUS_DLL_NOT_FOUND.
+ * Both architectures: a 32-bit Titania process is a 32-bit Linux process and loads i386 libraries
+ * (i386-unix/foo.so, the 32-bit anti-cheat bridge). The 64-bit .so files of a WoW64 Proton cannot be
+ * loaded into it: dlopen refuses them and the call reports STATUS_DLL_NOT_FOUND, as do the WoW64
+ * classes (1001, 1003), which have no meaning here.
  */
 #include "titania.h"
 #include <dlfcn.h>
@@ -103,7 +106,7 @@ const unixlib_entry_t *load_lib(const std::string &path)
 
 std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
 
-[[maybe_unused]] const unixlib_entry_t *lib_for_module(const void *base)
+const unixlib_entry_t *lib_for_module(const void *base)
 {
     tt_module *m = tt_find_module_by_addr(base);
     if (!m || !m->unix_path || m->base != base) return nullptr;
@@ -113,6 +116,7 @@ std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned
     std::vector<std::string> cands;
     size_t w = dir.rfind("-windows");
     if (w != std::string::npos) cands.push_back(dir.substr(0, w) + "-unix/" + so);
+    cands.push_back(dir + "/" + so);                        /* beside the PE file: the Proton EasyAntiCheat Runtime's v2/lib64 */
     for (auto &d : unix_dirs()) cands.push_back(d + "/" + so);
     for (auto &c : cands) if (exists(c)) return load_lib(c);
     return nullptr;
@@ -137,7 +141,6 @@ __thread size_t cb_buf_size;
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
 NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE_T *ret)
 {
-#ifdef __x86_64__
     std::lock_guard<std::mutex> l(libs_lock);
     switch (cls) {
     case 1000: {                                                   /* MemoryWineLoadUnixLib: addr is the module */
@@ -174,13 +177,9 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         for (auto &lib : libs) if ((UINT64)(ULONG_PTR)lib.so == id) return ST_SUCCESS;   /* stays mapped: tables may still be referenced */
         return ST_INVALID_PARAMETER;
     }
-    case 1001: case 1003: return ST_DLL_NOT_FOUND;                 /* WoW64 variants: no 32-bit PE on a 64-bit unix side here */
+    case 1001: case 1003: return ST_DLL_NOT_FOUND;                 /* WoW64 variants: the unix side has the process's own architecture */
     }
     return ST_INVALID_INFO_CLASS;
-#else
-    (void)addr; (void)buf; (void)len; (void)ret;
-    return cls >= 1000 && cls <= 1004 ? ST_DLL_NOT_FOUND : ST_INVALID_INFO_CLASS;
-#endif
 }
 
 static WINAPI NTSTATUS tt___wine_unix_call(UINT64 handle, unsigned int code, void *args) { return unix_call_dispatcher(handle, code, args); }

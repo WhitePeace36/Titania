@@ -225,13 +225,15 @@ $(BUILD)/tests/gameinput.exe: TEST_LIBS += -lruntimeobject
 $(BUILD)/tests/redist_dx.exe: TEST_LIBS += -ld3dx9_43 -ld3dcompiler_43
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
-# a Wine-style split DLL for the unix-library host (64-bit only)
-$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(if $(filter i386,$(ARCH)),,$(BUILD)/tests/x86_64-windows/unixtest.dll $(BUILD)/tests/x86_64-unix/unixtest.so) | $(BUILD)/tests
+# a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
+UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
+UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
+$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
-$(BUILD)/tests/x86_64-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/tests
+$(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
-$(BUILD)/tests/x86_64-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
-	mkdir -p $(dir $@) && $(CC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
+$(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
+	mkdir -p $(dir $@) && $(UNIXCC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
 $(BUILD)/tests/dbghelp.exe: tests/dbghelp.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldbghelp
 # icons and cursors: generated .ico/.cur/.ani files as resources and for LR_LOADFROMFILE

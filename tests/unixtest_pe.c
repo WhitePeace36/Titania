@@ -62,7 +62,11 @@ __declspec(dllexport) int run_unix_tests(void)
     CHECK(wine_unix_call && wine_unix_call(handle, 0, &ap) == 0 && ap.sum == 42);
 
     /* the host functions, and a callback into PE code through PEB->KernelCallbackTable */
+#ifdef _WIN64
     void **peb_table = (void **)(*(BYTE **)((BYTE *)NtCurrentTeb() + 0x60) + 0x58);   /* TEB.ProcessEnvironmentBlock, PEB.KernelCallbackTable */
+#else
+    void **peb_table = (void **)(*(BYTE **)((BYTE *)NtCurrentTeb() + 0x30) + 0x2C);
+#endif
     void *saved = *peb_table;
     static void *table[2] = { (void *)cb_ping, (void *)cb_plain };
     *peb_table = table;
