@@ -729,6 +729,35 @@ uint64_t rsa_blob_size(const BYTE *d, DWORD n)
     return need;
 }
 std::string utf8_secret(const nc_buffer *b) { return param_wstr(b); }
+/* the blob types that carry no private key material; NCryptExportKey treats every other type
+ * (known or not) as private and checks the export policy for it (bug: the list of private types
+ * held the SDK macro names LEGACY_DSA_PRIVATE_BLOB etc. instead of "CAPIDSAPRIVATEBLOB", so a DSA
+ * key left through CAPIDSAPRIVATEBLOB / V2CAPIDSAPRIVATEBLOB despite Export Policy 0) */
+bool public_blob(const WCHAR *type)
+{
+    static const char *const pub[] = { "PUBLICBLOB", "RSAPUBLICBLOB", "ECCPUBLICBLOB", "ECCFULLPUBLICBLOB", "DHPUBLICBLOB", "DSAPUBLICBLOB",
+                                       "CAPIPUBLICBLOB", "CAPIDSAPUBLICBLOB", "V2CAPIDSAPUBLICBLOB", "CAPIDHPUBLICBLOB" };
+    for (const char *t : pub) if (wieq(type, t)) return true;
+    return false;
+}
+/* the private blob types an export can produce: a key without its private half has nothing to give */
+bool known_private_blob(const WCHAR *type)
+{
+    static const char *const priv[] = { "PRIVATEBLOB", "RSAPRIVATEBLOB", "RSAFULLPRIVATEBLOB", "ECCPRIVATEBLOB", "ECCFULLPRIVATEBLOB", "DHPRIVATEBLOB",
+                                        "DSAPRIVATEBLOB", "CAPIPRIVATEBLOB", "CAPIDSAPRIVATEBLOB", "V2CAPIDSAPRIVATEBLOB", "CAPIDHPRIVATEBLOB",
+                                        "PKCS8_PRIVATEKEY" };
+    for (const char *t : priv) if (wieq(type, t)) return true;
+    return false;
+}
+/* the export policy check of NCryptExportKey for every blob type (0: allowed); encrypted: a
+ * password-encrypted PKCS#8 export, which NCRYPT_ALLOW_EXPORT_FLAG suffices for */
+LONG export_allowed(const nc_key *k, const WCHAR *type, bool encrypted)
+{
+    if (public_blob(type)) return 0;
+    if (known_private_blob(type) && !k->k->priv) return NTE_BAD_KEY_STATE___;
+    DWORD need = encrypted ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : NC_ALLOW_PLAINTEXT_EXPORT;
+    return k->export_policy & need ? 0 : NTE_NOT_SUPPORTED__;
+}
 } // namespace
 static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WCHAR *type, nc_buffer_desc *params, ULONG_PTR *out, BYTE *data, DWORD n, DWORD flags)
 {
@@ -759,7 +788,8 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         ERR_clear_error();
         if (!pk) return NTE_BAD_DATA___;
         alg = alg_for(pk, AK_ECDSA, false);
-    } else if (wieq(type, "CAPIPUBLICBLOB") || wieq(type, "CAPIPRIVATEBLOB") || wieq(type, "LEGACY_RSAPUBLIC_BLOB") || wieq(type, "LEGACY_RSAPRIVATE_BLOB")) {
+        if (alg.empty()) { EVP_PKEY_free(pk); return NTE_NOT_SUPPORTED__; }   /* a key type the KSP does not have */
+    } else if (wieq(type, "CAPIPUBLICBLOB") || wieq(type, "CAPIPRIVATEBLOB")) {   /* LEGACY_RSAPUBLIC_BLOB / LEGACY_RSAPRIVATE_BLOB */
         DWORD err = 0;
         if (n < 20) return NTE_BAD_DATA___;
         pk = data[0] == 7 ? from_private_blob(data, n, &err) : data[0] == 6 ? cr::rsa_from_pubkeyblob(data, n) : nullptr;
@@ -821,15 +851,7 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     cng_akey *a = k->k;
     bool pkcs8 = wieq(type, "PKCS8_PRIVATEKEY");
     const nc_buffer *sec = pkcs8 ? param_find(params, NCB_PKCS_SECRET) : nullptr;
-    bool priv = pkcs8 || wieq(type, "PRIVATEBLOB") || wieq(type, "RSAPRIVATEBLOB") || wieq(type, "RSAFULLPRIVATEBLOB") || wieq(type, "ECCPRIVATEBLOB") ||
-                wieq(type, "ECCFULLPRIVATEBLOB") || wieq(type, "DHPRIVATEBLOB") || wieq(type, "DSAPRIVATEBLOB") || wieq(type, "CAPIPRIVATEBLOB") ||
-                wieq(type, "LEGACY_RSAPRIVATE_BLOB") || wieq(type, "LEGACY_DH_PRIVATE_BLOB") || wieq(type, "LEGACY_DSA_PRIVATE_BLOB") || wieq(type, "LEGACY_DSA_V2_PRIVATE_BLOB");
-    /* plaintext private blobs need NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG; a password-encrypted PKCS#8 export
-     * needs NCRYPT_ALLOW_EXPORT_FLAG */
-    if (priv) {
-        if (!a->priv) return NTE_BAD_KEY_STATE___;
-        if (sec ? !(k->export_policy & (NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT)) : !(k->export_policy & NC_ALLOW_PLAINTEXT_EXPORT)) return NTE_NOT_SUPPORTED__;
-    }
+    if (LONG r = export_allowed(k.get(), type, sec != nullptr)) return r;
     std::vector<BYTE> b;
     if (pkcs8) {
         PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(a->pk);
@@ -869,10 +891,10 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
         ERR_clear_error();
         if (l <= 0) return NTE_BAD_KEY_STATE___;
         b.assign(der, der + l); OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der);
-    } else if (wieq(type, "CAPIPUBLICBLOB") || wieq(type, "LEGACY_RSAPUBLIC_BLOB")) {
+    } else if (wieq(type, "CAPIPUBLICBLOB")) {
         if (a->kind != AK_RSA) return NTE_NOT_SUPPORTED__;
         b = cr::rsa_pubkeyblob(a->pk, CALG_RSA_KEYX_);
-    } else if (wieq(type, "CAPIPRIVATEBLOB") || wieq(type, "LEGACY_RSAPRIVATE_BLOB")) {
+    } else if (wieq(type, "CAPIPRIVATEBLOB")) {
         if (a->kind != AK_RSA) return NTE_NOT_SUPPORTED__;
         b = private_blob(a->pk, CALG_RSA_KEYX_);
     } else {
