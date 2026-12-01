@@ -546,9 +546,11 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
         }
         if (i >= 0) {
             if (!vm_cut(i, a, a + span)) { errno = ENOMEM; return NULL; }
-            void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-            if (p == MAP_FAILED) { int e = errno; vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
-            return p;
+            /* a free range of a pool is a fresh reservation (never touched, no access: tt_address_space_init and
+             * vm_unmap_locked map it so): a reservation costs no system call, a commit one mprotect. (Mapping
+             * over it measured 0.4-1 us more per VirtualAlloc/VirtualFree pair than the kernel's own placement.) */
+            if (prot != PROT_NONE && mprotect((void *)a, size, prot) != 0) { int e = errno; vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+            return (void *)a;
         }
     }
     return map_aligned(addr, size, prot, 0);   /* no pools, or an address outside them: wherever the kernel has room */
@@ -2072,7 +2074,12 @@ void tt_address_space_init(const char *exe, char **argv)
         char b[32]; ssize_t r = read(fd, b, sizeof b - 1); close(fd);
         if (r > 0) { b[r] = 0; uintptr_t v = up64k(strtoul(b, NULL, 10)); if (v > min_addr) min_addr = v; }
     }
-    grow_initial_stack(2u << 20);
+    {   /* 2 MiB, or what a small stack limit leaves (growing past RLIMIT_STACK is a fault) */
+        struct rlimit sl;
+        size_t room = 2u << 20;
+        if (!getrlimit(RLIMIT_STACK, &sl) && sl.rlim_cur != RLIM_INFINITY && sl.rlim_cur / 2 < room) room = (size_t)(sl.rlim_cur / 2) & ~(size_t)0xFFF;
+        if (room >= 0x10000) grow_initial_stack(room);
+    }
     /* the free ranges, from the kernel's list (raw reads into static memory: nothing here may map anything,
      * and the whole list is read before the first reservation changes it) */
     fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
