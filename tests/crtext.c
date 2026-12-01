@@ -1405,6 +1405,10 @@ static void test_ftol(void)
             }
         }
         RemoveVectoredExceptionHandler(h);
+        /* an x87 instruction that faults with the exception unmasked leaves its operand on the stack, as the
+         * hardware does: empty it (bug in this test: three leaked registers made later x87 code overflow) */
+        __asm__ volatile("fninit");
+        set_cw(cw0);
     }
     /* ntdll exports the same functions */
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -2051,6 +2055,178 @@ static void test_mbr_stricmp(void)
     _set_invalid_parameter_handler(old_ip);
 }
 
+/* a stand-in command interpreter for system/_popen (ComSpec points at this program): "/c echo X",
+ * "/c exit N", "/c count" (stdin's byte count as exit code), "/c exec N" (_execv of "/c exit N") */
+static int comspec_child(int argc, char **argv)
+{
+    if (argc >= 4 && !strcmp(argv[2], "echo")) { for (int i = 3; i < argc; i++) printf(i > 3 ? " %s" : "%s", argv[i]); printf("\n"); return 0; }
+    if (argc >= 4 && !strcmp(argv[2], "exit")) return atoi(argv[3]);
+    if (argc == 3 && !strcmp(argv[2], "count")) { int n = 0; char b[64]; int r; _setmode(0, _O_BINARY); while ((r = _read(0, b, sizeof b)) > 0) n += r; return n; }
+    if (argc == 4 && !strcmp(argv[2], "exec")) {
+        intptr_t (__cdecl *ex)(const char *, const char *const *) = (intptr_t (__cdecl *)(const char *, const char *const *))crt("_execv");
+        const char *args[] = { argv[0], "/c", "exit", argv[3], NULL };
+        ex(argv[0], args);
+        return 99;                                                    /* not reached */
+    }
+    return 98;
+}
+
+/* ---- system, _wsystem, _popen, _pclose, _exec* through %ComSpec% (src/msvcrt.cpp) ---- */
+static void test_system_popen(const char *self)
+{
+    MBF(int, system, (const char *)); MBF(int, _wsystem, (const wchar_t *)); MBF(FILE *, _popen, (const char *, const char *));
+    MBF(FILE *, _wpopen, (const wchar_t *, const wchar_t *)); MBF(int, _pclose, (FILE *)); MBF(int, _putenv, (const char *));
+    MBF(char *, fgets, (char *, int, FILE *)); MBF(int, fputs, (const char *, FILE *)); MBF(int *, _errno, (void));
+    MBF(void *, _set_invalid_parameter_handler, (void *)); MBF(intptr_t, _spawnv, (int, const char *, const char *const *));
+    MBF(intptr_t, _execv, (const char *, const char *const *)); MBF(intptr_t, _wexecvp, (const wchar_t *, const wchar_t *const *));
+    if (!system || !_wsystem || !_popen || !_wpopen || !_pclose || !_putenv || !fgets || !fputs || !_errno || !_set_invalid_parameter_handler ||
+        !_spawnv || !_execv || !_wexecvp) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    int *perr = _errno();
+    char full[MAX_PATH], env[MAX_PATH + 16], line[64];
+    GetFullPathNameA(self, sizeof full, full, NULL);
+    snprintf(env, sizeof env, "ComSpec=%s", full);
+    _putenv(env);
+    /* bug: system was a stub returning -1 */
+    CHECK(system(NULL) != 0);
+    CHECK(system("exit 7") == 7 && system("echo hi") == 0 && _wsystem(L"exit 5") == 5);
+    FILE *f = _popen("echo hello world", "r");
+    CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "hello world\n"));
+    CHECK(f && !fgets(line, sizeof line, f) && _pclose(f) == 0);
+    f = _popen("exit 3", "rb");
+    CHECK(f && _pclose(f) == 3);
+    f = _popen("count", "w");                                          /* the child reads what we write */
+    CHECK(f && fputs("abcd", f) >= 0 && _pclose(f) == 4);
+    f = _wpopen(L"echo w", L"rt");
+    CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "w\n") && _pclose(f) == 0);
+    /* _execv ends the process with the new program's exit code */
+    const char *args[] = { full, "/c", "exec", "9", NULL };
+    CHECK(_spawnv(_P_WAIT, full, args) == 9);
+    *perr = 0; CHECK(_execv("C:\\no\\such\\program.exe", args) == -1 && *perr == ENOENT);   /* fails: returns */
+    const wchar_t *wargs[] = { L"no-such-program-xyz", NULL };
+    *perr = 0; CHECK(_wexecvp(L"no-such-program-xyz", wargs) == -1 && *perr == ENOENT);
+    /* misuse: bad modes, NULL, a stream that is not from _popen */
+    ip_calls = 0;
+    *perr = 0; CHECK(!_popen(NULL, "r") && *perr == EINVAL && ip_calls == 1);
+    *perr = 0; CHECK(!_popen("exit 0", "rw") && *perr == EINVAL && ip_calls == 2);
+    *perr = 0; CHECK(!_popen("exit 0", "") && *perr == EINVAL && ip_calls == 3);
+    *perr = 0; CHECK(!_popen("exit 0", "x") && *perr == EINVAL && ip_calls == 4);
+    *perr = 0; CHECK(_pclose(NULL) == -1 && *perr == EINVAL && ip_calls == 5);
+    *perr = 0; CHECK(_pclose(stdout) == -1 && *perr == EINVAL);
+    /* no interpreter: system(NULL) 0, the others -1/NULL with ENOENT */
+    _putenv("ComSpec=C:\\nonexistent\\cmd.exe");
+    *perr = 0; CHECK(system(NULL) == 0 && *perr == ENOENT);
+    *perr = 0; CHECK(system("exit 1") == -1 && *perr == ENOENT);
+    *perr = 0; CHECK(!_popen("exit 1", "r") && *perr == ENOENT);
+    _putenv("ComSpec=");
+    _set_invalid_parameter_handler(old_ip);
+}
+
+/* ---- msvcr100/120's kernel32 wrappers, _realloc_crt, vcruntime's __FrameUnwindFilter/__GetPlatformExceptionInfo ---- */
+static void test_crt_wrappers(void)
+{
+    HMODULE m = LoadLibraryA("msvcr120.dll"), v = LoadLibraryA("vcruntime140.dll");
+    WORD (__cdecl *show)(void) = (WORD (__cdecl *)(void))GetProcAddress(m, "__crtGetShowWindowMode");
+    void (__cdecl *slp)(DWORD) = (void (__cdecl *)(DWORD))GetProcAddress(m, "__crtSleep");
+    DWORD (__cdecl *falloc)(void *) = (DWORD (__cdecl *)(void *))GetProcAddress(m, "__crtFlsAlloc");
+    BOOL (__cdecl *fset)(DWORD, void *) = (BOOL (__cdecl *)(DWORD, void *))GetProcAddress(m, "__crtFlsSetValue");
+    void *(__cdecl *fget)(DWORD) = (void *(__cdecl *)(DWORD))GetProcAddress(m, "__crtFlsGetValue");
+    BOOL (__cdecl *ffree)(DWORD) = (BOOL (__cdecl *)(DWORD))GetProcAddress(m, "__crtFlsFree");
+    BOOL (__cdecl *pkg)(void) = (BOOL (__cdecl *)(void))GetProcAddress(m, "__crtIsPackagedApp");
+    void *(__cdecl *seuf)(void *) = (void *(__cdecl *)(void *))GetProcAddress(m, "__crtSetUnhandledExceptionFilter");
+    BOOL (__cdecl *ics)(CRITICAL_SECTION *, DWORD, DWORD) = (BOOL (__cdecl *)(CRITICAL_SECTION *, DWORD, DWORD))GetProcAddress(m, "__crtInitializeCriticalSectionEx");
+    int (__cdecl *gli)(const wchar_t *, DWORD, wchar_t *, int) = (int (__cdecl *)(const wchar_t *, DWORD, wchar_t *, int))GetProcAddress(m, "__crtGetLocaleInfoEx");
+    void *(__cdecl *rc)(void *, size_t) = (void *(__cdecl *)(void *, size_t))GetProcAddress(m, "_realloc_crt");
+    int (__cdecl *fuf)(EXCEPTION_POINTERS *) = (int (__cdecl *)(EXCEPTION_POINTERS *))GetProcAddress(v, "__FrameUnwindFilter");
+    void *(__cdecl *gpei)(int *) = (void *(__cdecl *)(int *))GetProcAddress(v, "__GetPlatformExceptionInfo");
+    if (!show || !slp || !falloc || !fset || !fget || !ffree || !pkg || !seuf || !ics || !gli || !rc || !fuf || !gpei) { printf("FAIL missing crt wrappers\n"); fails++; return; }
+    STARTUPINFOW si; GetStartupInfoW(&si);
+    CHECK(show() == ((si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : SW_SHOWDEFAULT));
+    DWORD t0 = GetTickCount(); slp(20); CHECK(GetTickCount() - t0 >= 15);
+    DWORD i = falloc(NULL);
+    CHECK(i != FLS_OUT_OF_INDEXES && fset(i, (void *)0x1234) && fget(i) == (void *)0x1234 && ffree(i));
+    SetLastError(0); CHECK(!ffree(0xFFFFFF) && GetLastError() == ERROR_INVALID_PARAMETER);   /* errors as kernel32's */
+    CHECK(!pkg());                                                     /* a desktop program */
+    void *old = seuf(NULL); CHECK(seuf(old) == NULL);
+    CRITICAL_SECTION cs; CHECK(ics(&cs, 100, 0)); DeleteCriticalSection(&cs);
+    wchar_t b[16]; CHECK(gli(L"en-US", LOCALE_SISO639LANGNAME, b, 16) == 3 && !wcscmp(b, L"en"));
+    char *p = (char *)rc(NULL, 8); CHECK(p != NULL); p = (char *)rc(p, 4096); CHECK(p != NULL); free(p);
+    {   /* msvcrt.dll's LCID-based wrappers */
+        HMODULE c = GetModuleHandleA("msvcrt.dll");
+        int (__cdecl *cmpa)(LCID, DWORD, const char *, int, const char *, int) = (int (__cdecl *)(LCID, DWORD, const char *, int, const char *, int))GetProcAddress(c, "__crtCompareStringA");
+        int (__cdecl *cmpw)(LCID, DWORD, const wchar_t *, int, const wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, const wchar_t *, int))GetProcAddress(c, "__crtCompareStringW");
+        int (__cdecl *mapa)(LCID, DWORD, const char *, int, char *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const char *, int, char *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringA");
+        int (__cdecl *mapw)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringW");
+        int (__cdecl *gliw)(LCID, DWORD, wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, wchar_t *, int))GetProcAddress(c, "__crtGetLocaleInfoW");
+        BOOL (__cdecl *gst)(DWORD, DWORD, const wchar_t *, int, WORD *) = (BOOL (__cdecl *)(DWORD, DWORD, const wchar_t *, int, WORD *))GetProcAddress(c, "__crtGetStringTypeW");
+        CHECK(cmpa && cmpw && mapa && mapw && gliw && gst);
+        if (cmpa && cmpw && mapa && mapw && gliw && gst) {
+            char ob[8]; wchar_t ow[8]; WORD ty[2];
+            CHECK(cmpa(0x409, NORM_IGNORECASE, "abc", -1, "ABC", -1) == CSTR_EQUAL && cmpw(0x409, 0, L"a", -1, L"b", -1) == CSTR_LESS_THAN);
+            CHECK(mapa(0x409, LCMAP_UPPERCASE, "abc", -1, ob, 8, CP_ACP, 0) == 4 && !strcmp(ob, "ABC"));
+            CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 8, 0, 0) == 4 && !wcscmp(ow, L"abc"));
+            SetLastError(0); CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 2, 0, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+            CHECK(gliw(0x409, LOCALE_SISO639LANGNAME, ow, 8) == 3 && !wcscmp(ow, L"en"));
+            CHECK(gst(0, CT_CTYPE1, L"a1", 2, ty) && (ty[0] & C1_LOWER) && (ty[1] & C1_DIGIT));
+        }
+    }
+    /* outside a catch: no current exception */
+    int bad = -1; CHECK(gpei(&bad) == NULL && bad == 0);
+    EXCEPTION_RECORD r = { 0xC0000005 }; EXCEPTION_POINTERS ep = { &r, NULL };
+    CHECK(fuf(&ep) == 0 /* EXCEPTION_CONTINUE_SEARCH */);
+}
+
+/* ---- smaller exports: ctype _l, __iscsym, _memccpy, _strset family, rotates, _cabs, Bessel, bsearch_s, _lfind_s ---- */
+static int __cdecl cmp_ctx(void *ctx, const void *a, const void *b) { (*(int *)ctx)++; return *(const int *)a - *(const int *)b; }
+static void test_small_exports(void)
+{
+    MBF(int, _isalpha_l, (int, void *)); MBF(int, _isspace_l, (int, void *)); MBF(int, _isxdigit_l, (int, void *)); MBF(int, _iswalnum_l, (wint_t, void *));
+    MBF(int, _iswctype_l, (wint_t, wctype_t, void *)); MBF(int, __iscsym, (int)); MBF(int, __iscsymf, (int)); MBF(int, __toascii, (int));
+    MBF(void *, _memccpy, (void *, const void *, int, size_t)); MBF(char *, _strset, (char *, int)); MBF(char *, _strnset, (char *, int, size_t));
+    MBF(wchar_t *, _wcsset, (wchar_t *, wchar_t)); MBF(wchar_t *, _wcsnset, (wchar_t *, wchar_t, size_t)); MBF(int, _strnset_s, (char *, size_t, int, size_t));
+    MBF(int, _wcsset_s, (wchar_t *, size_t, wchar_t)); MBF(unsigned long, _lrotl, (unsigned long, int)); MBF(unsigned long, _lrotr, (unsigned long, int));
+    MBF(unsigned long long, _rotr64, (unsigned long long, int)); MBF(double, _cabs, (struct _complex)); MBF(double, _j0, (double)); MBF(double, _y0, (double));
+    MBF(double, _jn, (int, double)); MBF(int, _wcsicmp_l, (const wchar_t *, const wchar_t *, void *)); MBF(int, _memicmp_l, (const void *, const void *, size_t, void *));
+    MBF(void *, bsearch_s, (const void *, const void *, size_t, size_t, void *, void *)); MBF(void *, _lfind_s, (const void *, const void *, unsigned *, size_t, void *, void *));
+    MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
+    if (!_isalpha_l || !_isspace_l || !_isxdigit_l || !_iswalnum_l || !_iswctype_l || !__iscsym || !__iscsymf || !__toascii || !_memccpy || !_strset ||
+        !_strnset || !_wcsset || !_wcsnset || !_strnset_s || !_wcsset_s || !_lrotl || !_lrotr || !_rotr64 || !_cabs || !_j0 || !_y0 || !_jn ||
+        !_wcsicmp_l || !_memicmp_l || !bsearch_s || !_lfind_s || !_errno || !_set_invalid_parameter_handler) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    int *perr = _errno();
+    CHECK(_isalpha_l('a', NULL) && !_isalpha_l('1', NULL) && _isspace_l('\t', NULL) && !_isspace_l(0xa0, NULL) && _isxdigit_l('F', NULL));
+    CHECK(_iswalnum_l(0x0660, NULL) && !_iswalnum_l(' ', NULL) && _iswctype_l(L'5', _DIGIT, NULL) && !_iswctype_l(L'x', _DIGIT, NULL));
+    CHECK(__iscsym('_') && __iscsym('9') && !__iscsym('-') && __iscsymf('_') && !__iscsymf('9') && __toascii(0x1c1) == 0x41);
+    char d[16] = "zzzzzzzzzz";
+    CHECK(_memccpy(d, "abc;def", ';', 7) == d + 4 && !memcmp(d, "abc;zz", 6));
+    CHECK(_memccpy(d, "abcdef", '#', 3) == NULL && !memcmp(d, "abc;", 4));        /* c not within n */
+    char s1[] = "hello"; CHECK(_strset(s1, 'x') == s1 && !strcmp(s1, "xxxxx"));
+    char s2[] = "hello"; CHECK(_strnset(s2, 'y', 2) == s2 && !strcmp(s2, "yyllo") && _strnset(s2, 'q', 99) == s2 && !strcmp(s2, "qqqqq"));
+    wchar_t w1[] = L"abc"; CHECK(_wcsset(w1, L'z') == w1 && !wcscmp(w1, L"zzz") && _wcsnset(w1, L'a', 1) == w1 && !wcscmp(w1, L"azz"));
+    char s3[8] = "abc"; CHECK(_strnset_s(s3, 8, 'k', 2) == 0 && !strcmp(s3, "kkc"));
+    wchar_t w2[8] = L"abc"; CHECK(_wcsset_s(w2, 8, L'm') == 0 && !wcscmp(w2, L"mmm"));
+    ip_calls = 0;
+    CHECK(_strnset_s(NULL, 0, 'a', 0) == 0 && ip_calls == 0);                       /* nothing to do */
+    *perr = 0; CHECK(_strnset_s(NULL, 4, 'a', 1) == EINVAL && *perr == EINVAL && ip_calls == 1);
+    char s4[3] = { 'a', 'b', 'c' }; *perr = 0; CHECK(_strnset_s(s4, 3, 'x', 1) == EINVAL && s4[0] == 0 && ip_calls == 2);   /* not terminated */
+    CHECK(_lrotl(0x80000001ul, 1) == 3 && _lrotr(3, 1) == 0x80000001ul && _rotr64(1, 1) == 0x8000000000000000ull && _rotr64(5, 64) == 5);
+    struct _complex z = { 3, 4 }; CHECK(_cabs(z) == 5.0);
+    { double j = _j0(0); CHECK(j == 1.0); }
+    { double j = _jn(1, 1.0); CHECK(fabs(j - 0.4400505857) < 1e-9); }
+    *perr = 0; CHECK(isnan(_y0(-1.0)) && *perr == EDOM);
+    CHECK(_wcsicmp_l(L"ABC", L"abc", NULL) == 0 && _memicmp_l("AbC", "aBc", 3, NULL) == 0);
+    int arr[] = { 1, 3, 5, 7, 9 }, key = 7, calls = 0;
+    CHECK(bsearch_s(&key, arr, 5, sizeof *arr, (void *)cmp_ctx, &calls) == &arr[3] && calls > 0);
+    key = 4; CHECK(bsearch_s(&key, arr, 5, sizeof *arr, (void *)cmp_ctx, &calls) == NULL);
+    unsigned num = 5; key = 9; calls = 0;
+    CHECK(_lfind_s(&key, arr, &num, sizeof *arr, (void *)cmp_ctx, &calls) == &arr[4] && calls == 5);
+    ip_calls = 0;
+    *perr = 0; CHECK(bsearch_s(NULL, arr, 5, 4, (void *)cmp_ctx, &calls) == NULL && *perr == EINVAL && ip_calls == 1);
+    *perr = 0; CHECK(_lfind_s(&key, arr, NULL, 4, (void *)cmp_ctx, &calls) == NULL && *perr == EINVAL && ip_calls == 2);
+    *perr = 0; CHECK(_lfind_s(&key, arr, &num, 4, NULL, &calls) == NULL && *perr == EINVAL && ip_calls == 3);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 /* ---- the new handler and new mode: _callnewh, _set_new_mode, malloc under new mode 1 (src/msvcrt.cpp) ---- */
 static int newh_calls, newh_give;
 static size_t newh_size;
@@ -2159,6 +2335,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "lockorder")) return lockorder_child();
     if (argc == 2 && !strcmp(argv[1], "tz")) return test_tz_child();
     if (argc == 2 && !strcmp(argv[1], "ftimedst")) return test_ftime_dst_child();
+    if (argc >= 3 && !strcmp(argv[1], "/c")) return comspec_child(argc, argv);
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
     {
         int a = 0, b = 0, c = 0, n = -1; double d = 0; char s[16] = "", set[16] = "", ch[4] = "";
@@ -2417,6 +2594,9 @@ int main(int argc, char **argv)
     test_new_handler();
     test_narrow_ints();
     test_mbr_stricmp();
+    test_system_popen(argv[0]);
+    test_crt_wrappers();
+    test_small_exports();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

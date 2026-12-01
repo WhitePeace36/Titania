@@ -167,6 +167,132 @@ static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
     return h;
 }
 
+/* ---- the command interpreter: system, _wsystem, _popen, _wpopen, _pclose ----
+ * As the CRT: "%ComSpec% /c command" (cmd.exe on the search path without ComSpec). system(NULL) says
+ * whether the interpreter exists (0 and ENOENT if not); system returns the interpreter's exit code, or
+ * -1 with errno when it cannot run. _popen connects the child's stdout ("r") or stdin ("w") to a pipe
+ * and returns the other end as a stream; _pclose closes it, waits and returns the exit code.
+ * (bugs: system was a stub returning -1; _wsystem, _popen, _wpopen and _pclose did not exist) */
+extern "C" void tt_crt_invalid_parameter(void);
+static std::u16string crt_comspec(void)
+{
+    char *v = tt_env_get("ComSpec");
+    std::u16string r = u"cmd.exe";
+    if (v && *v) { WCHAR *w = tt_u2w(v, -1); r = (const char16_t *)w; free(w); }
+    free(v);
+    return r;
+}
+static bool crt_comspec_exists(const std::u16string &cs)
+{
+    typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    WCHAR b[4];
+    return ((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(NULL, (const WCHAR *)cs.c_str(), NULL, 4, b, NULL) != 0;
+}
+static int system_w(const WCHAR *cmd)
+{
+    std::u16string cs = crt_comspec();
+    if (!cmd) { if (crt_comspec_exists(cs)) return 1; errno = ENOENT; return 0; }
+    const WCHAR *argv[] = { (const WCHAR *)cs.c_str(), (const WCHAR *)u"/c", cmd, NULL };
+    return (int)spawn_w(0 /* _P_WAIT */, argv[0], argv, NULL, true);
+}
+static CDECL int tt__wsystem(const WCHAR *c) { return system_w(c); }
+static CDECL int tt_system(const char *c) { WCHAR *w = c ? tt_u2w(c, -1) : NULL; int r = system_w(w); free(w); return r; }
+
+struct popen_ent { void *file; HANDLE proc; };
+static std::vector<popen_ent> popen_list;
+static pthread_mutex_t popen_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *popen_w(const WCHAR *cmd, const WCHAR *mode)
+{
+    if (!cmd || !mode) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    int rd = 0, wr = 0, bin = 0, txt = 0;
+    for (const WCHAR *m = mode; *m; m++) {
+        if (*m == 'r') rd++; else if (*m == 'w') wr++; else if (*m == 'b') bin++; else if (*m == 't') txt++;
+        else if (*m != ' ') { rd = wr = 0; break; }
+    }
+    if (rd + wr != 1 || bin + txt > 1) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    typedef BOOL (WINAPI *cpipe_t)(HANDLE *, HANDLE *, void *, DWORD);
+    typedef BOOL (WINAPI *shi_t)(HANDLE, DWORD, DWORD);
+    typedef HANDLE (WINAPI *gsh_t)(DWORD);
+    HANDLE r, w;
+    if (!((cpipe_t)tt_builtin_lookup("kernel32", "CreatePipe"))(&r, &w, NULL, 0)) { errno = EMFILE; return NULL; }
+    HANDLE child = rd ? w : r, parent = rd ? r : w;
+    ((shi_t)tt_builtin_lookup("kernel32", "SetHandleInformation"))(child, 1 /* HANDLE_FLAG_INHERIT */, 1);
+    gsh_t gsh = (gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle");
+    struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+    si.cb = sizeof si;
+    si.flags = 0x100 /* STARTF_USESTDHANDLES */;
+    si.in = rd ? gsh((DWORD)-10) : child; si.out = rd ? child : gsh((DWORD)-11); si.err = gsh((DWORD)-12);
+    std::u16string cs = crt_comspec(), line = cs + u" /c " + (const char16_t *)cmd;
+    std::vector<char16_t> buf(line.begin(), line.end()); buf.push_back(0);
+    bool has_sep = cs.find_first_of(u"\\/:") != std::u16string::npos;
+    struct { HANDLE p, t; DWORD pid, tid; } pi = {};
+    crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    BOOL ok = cp(has_sep ? (LPCWSTR)cs.c_str() : NULL, (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
+    tt_CloseHandle(child);
+    if (!ok) { tt_CloseHandle(parent); errno = ENOENT; return NULL; }
+    tt_CloseHandle(pi.t);
+    int fd = ((int (CDECL *)(intptr_t, int))tt_builtin_lookup("msvcrt", "_open_osfhandle"))((intptr_t)parent, (rd ? 0 : 1) | (bin ? 0x8000 : 0x4000));
+    void *f = fd < 0 ? NULL : ((void *(CDECL *)(int, const char *))tt_builtin_lookup("msvcrt", "_fdopen"))(fd, rd ? (bin ? "rb" : "rt") : (bin ? "wb" : "wt"));
+    if (!f) {
+        if (fd >= 0) ((int (CDECL *)(int))tt_builtin_lookup("msvcrt", "_close"))(fd); else tt_CloseHandle(parent);
+        tt_CloseHandle(pi.p);
+        errno = EMFILE;
+        return NULL;
+    }
+    pthread_mutex_lock(&popen_lock);
+    popen_list.push_back({ f, pi.p });
+    pthread_mutex_unlock(&popen_lock);
+    return f;
+}
+static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m); }
+static CDECL void *tt__popen(const char *c, const char *m)
+{
+    WCHAR *wc = c ? tt_u2w(c, -1) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;
+    void *f = popen_w(wc, wm);
+    free(wc); free(wm);
+    return f;
+}
+static CDECL int tt__pclose(void *f)
+{
+    if (!f) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+    HANDLE proc = NULL;
+    pthread_mutex_lock(&popen_lock);
+    for (size_t i = 0; i < popen_list.size(); i++) if (popen_list[i].file == f) { proc = popen_list[i].proc; popen_list.erase(popen_list.begin() + (long)i); break; }
+    pthread_mutex_unlock(&popen_lock);
+    if (!proc) { errno = EINVAL; return -1; }                                  /* not a _popen stream */
+    ((int (CDECL *)(void *))tt_builtin_lookup("msvcrt", "fclose"))(f);
+    ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(proc, 0xFFFFFFFF);
+    DWORD code = 0;
+    ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))(proc, &code);
+    tt_CloseHandle(proc);
+    return (int)code;
+}
+/* _exec*: _spawn* with _P_OVERLAY (the process ends with the child's exit code); -1 and errno when the
+ * program cannot be started (bug: none existed) */
+static CDECL intptr_t tt__execv(const char *p, const char *const *a) { return spawn_a(2, p, a, NULL, false); }
+static CDECL intptr_t tt__execve(const char *p, const char *const *a, const char *const *e) { return spawn_a(2, p, a, e, false); }
+static CDECL intptr_t tt__execvp(const char *p, const char *const *a) { return spawn_a(2, p, a, NULL, true); }
+static CDECL intptr_t tt__execvpe(const char *p, const char *const *a, const char *const *e) { return spawn_a(2, p, a, e, true); }
+static CDECL intptr_t tt__wexecv(const WCHAR *p, const WCHAR *const *a) { return spawn_w(2, p, a, NULL, false); }
+static CDECL intptr_t tt__wexecve(const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(2, p, a, e, false); }
+static CDECL intptr_t tt__wexecvp(const WCHAR *p, const WCHAR *const *a) { return spawn_w(2, p, a, NULL, true); }
+static CDECL intptr_t tt__wexecvpe(const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(2, p, a, e, true); }
+#define EXEC_L(name, C, fn, search, env)                                                               \
+    static CDECL intptr_t name(const C *p, const C *a0, ...)                                           \
+    {                                                                                                  \
+        const C *args[256]; int n = 0; args[n++] = a0;                                                 \
+        tt_va_list ap; tt_va_start(ap, a0);                                                            \
+        if (a0) while (n < 255 && (args[n] = __builtin_va_arg(ap, const C *))) n++;                    \
+        args[n] = NULL;                                                                                \
+        const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
+        tt_va_end(ap);                                                                                 \
+        return fn(2, p, args, e, search);                                                              \
+    }
+EXEC_L(tt__execl, char, spawn_a, false, false) EXEC_L(tt__execle, char, spawn_a, false, true)
+EXEC_L(tt__execlp, char, spawn_a, true, false) EXEC_L(tt__execlpe, char, spawn_a, true, true)
+EXEC_L(tt__wexecl, WCHAR, spawn_w, false, false) EXEC_L(tt__wexecle, WCHAR, spawn_w, false, true)
+EXEC_L(tt__wexeclp, WCHAR, spawn_w, true, false) EXEC_L(tt__wexeclpe, WCHAR, spawn_w, true, true)
+
 /* MS struct _stat64. MSVC aligns 64-bit members to 8 bytes on i386 too (GCC would use 4). */
 typedef int64_t ms_i64 __attribute__((aligned(8)));
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size, st_atime_, st_mtime_, st_ctime_; } ms_stat64;
@@ -1449,6 +1575,43 @@ static CDECL void tt_type_info_dtor_internal(void *self) { (void)self; }   /* th
 static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { (void)ptrs; return code == 0xE06D7363 ? 1 /* EXECUTE_HANDLER */ : 0 /* CONTINUE_SEARCH */; }
 static CDECL LONG tt___crtUnhandledException(void *ptrs) { return ((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ptrs); }
 static CDECL void tt___crtTerminateProcess(UINT code) { tt_exit_process(code); }
+/* msvcr100/msvcr120's kernel32 wrappers (the CRT's own downlevel layer; programs built against those
+ * runtimes import them): the kernel32 functions themselves */
+template <class F> static F k32f(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+static CDECL void *tt___crtSetUnhandledExceptionFilter(void *f) { return k32f<void *(WINAPI *)(void *)>("SetUnhandledExceptionFilter")(f); }
+/* the nCmdShow the program was started with: STARTUPINFO's wShowWindow when STARTF_USESHOWWINDOW, else SW_SHOWDEFAULT */
+static CDECL WORD tt___crtGetShowWindowMode(void)
+{
+    struct { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+    si.cb = sizeof si;
+    k32f<void (WINAPI *)(void *)>("GetStartupInfoW")(&si);
+    return (si.flags & 1 /* STARTF_USESHOWWINDOW */) ? si.show : 10 /* SW_SHOWDEFAULT */;
+}
+static CDECL void tt___crtSleep(DWORD ms) { k32f<void (WINAPI *)(DWORD)>("Sleep")(ms); }
+static CDECL DWORD tt___crtFlsAlloc(void *cb) { return k32f<DWORD (WINAPI *)(void *)>("FlsAlloc")(cb); }
+static CDECL BOOL tt___crtFlsFree(DWORD i) { return k32f<BOOL (WINAPI *)(DWORD)>("FlsFree")(i); }
+static CDECL void *tt___crtFlsGetValue(DWORD i) { return k32f<void *(WINAPI *)(DWORD)>("FlsGetValue")(i); }
+static CDECL BOOL tt___crtFlsSetValue(DWORD i, void *v) { return k32f<BOOL (WINAPI *)(DWORD, void *)>("FlsSetValue")(i, v); }
+static CDECL BOOL tt___crtInitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return k32f<BOOL (WINAPI *)(void *, DWORD, DWORD)>("InitializeCriticalSectionEx")(cs, spin, fl); }
+static CDECL BOOL tt___crtGetFileInformationByHandleEx(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("GetFileInformationByHandleEx")(h, c, b, n); }
+static CDECL BOOL tt___crtSetFileInformationByHandle(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("SetFileInformationByHandle")(h, c, b, n); }
+static CDECL BOOLEAN tt___crtCreateSymbolicLinkW(const WCHAR *l, const WCHAR *t, DWORD f) { return k32f<BOOLEAN (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("CreateSymbolicLinkW")(l, t, f); }
+static CDECL int tt___crtGetLocaleInfoEx(const WCHAR *n, DWORD t, WCHAR *b, int c) { return k32f<int (WINAPI *)(const WCHAR *, DWORD, WCHAR *, int)>("GetLocaleInfoEx")(n, t, b, c); }
+/* msvcrt.dll's LCID-based NLS wrappers (the code page argument of __crtLCMapStringA is the ANSI page's:
+ * Titania's multibyte text is UTF-8 whatever it says) */
+static CDECL int tt___crtCompareStringA(DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb) { return k32f<int (WINAPI *)(DWORD, DWORD, const char *, int, const char *, int)>("CompareStringA")(lcid, fl, a, na, b, nb); }
+static CDECL int tt___crtCompareStringW(DWORD lcid, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb) { return k32f<int (WINAPI *)(DWORD, DWORD, const WCHAR *, int, const WCHAR *, int)>("CompareStringW")(lcid, fl, a, na, b, nb); }
+static CDECL int tt___crtLCMapStringA(DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<int (WINAPI *)(DWORD, DWORD, const char *, int, char *, int)>("LCMapStringA")(lcid, fl, s, ns, d, nd); }
+static CDECL int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<int (WINAPI *)(DWORD, DWORD, const WCHAR *, int, WCHAR *, int)>("LCMapStringW")(lcid, fl, s, ns, d, nd); }
+static CDECL int tt___crtGetLocaleInfoW(DWORD lcid, DWORD t, WCHAR *b, int n) { return k32f<int (WINAPI *)(DWORD, DWORD, WCHAR *, int)>("GetLocaleInfoW")(lcid, t, b, n); }
+static CDECL BOOL tt___crtGetStringTypeW(DWORD unk, DWORD t, const WCHAR *s, int n, WORD *out) { (void)unk; return k32f<BOOL (WINAPI *)(DWORD, const WCHAR *, int, WORD *)>("GetStringTypeW")(t, s, n, out); }
+/* a packaged (Store) app: GetCurrentPackageId knows its package */
+static CDECL BOOL tt___crtIsPackagedApp(void)
+{
+    auto f = k32f<LONG (WINAPI *)(UINT32 *, BYTE *)>("GetCurrentPackageId");
+    UINT32 n = 0;
+    return f && f(&n, nullptr) != 15700 /* APPMODEL_ERROR_NO_PACKAGE */;
+}
 static CDECL void tt___crtCaptureCurrentContext(void *ctx) { ((void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(ctx); }
 static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
@@ -1610,6 +1773,76 @@ static CDECL int tt__dpcomp(double x, double y) { return x < y ? 1 : x == y ? 2 
 static CDECL int tt__fdpcomp(float x, float y) { return tt__dpcomp(x, y); }
 static double crt_huge = HUGE_VAL;
 
+/* ---- smaller msvcrt.dll exports Wine has and Titania lacked (src/msvcrt.cpp's ctype: the "C" table in every
+ * locale, so the _l forms are the plain functions) ---- */
+static CDECL int tt__isalnum_l(int c, void *) { return tt_isalnum(c); }
+static CDECL int tt__isalpha_l(int c, void *) { return tt_isalpha(c); }
+static CDECL int tt__iscntrl_l(int c, void *) { return tt_iscntrl(c); }
+static CDECL int tt__isdigit_l(int c, void *) { return tt_isdigit(c); }
+static CDECL int tt__isgraph_l(int c, void *) { return tt_isgraph(c); }
+static CDECL int tt__islower_l(int c, void *) { return tt_islower(c); }
+static CDECL int tt__isprint_l(int c, void *) { return tt_isprint(c); }
+static CDECL int tt__isspace_l(int c, void *) { return tt_isspace(c); }
+static CDECL int tt__isupper_l(int c, void *) { return tt_isupper(c); }
+static CDECL int tt__isxdigit_l(int c, void *) { return tt_isxdigit(c); }
+static CDECL int tt__iswalnum_l(WCHAR c, void *) { return tt_iswalnum(c); }
+static CDECL int tt__iswgraph_l(WCHAR c, void *) { return tt_iswgraph(c); }
+static CDECL int tt__iswctype_l(WCHAR c, WORD m, void *) { return tt_iswctype(c, m); }
+static CDECL int tt___iscsym(int c) { return c == '_' || tt_isalnum(c); }
+static CDECL int tt___iscsymf(int c) { return c == '_' || tt_isalpha(c); }
+static CDECL int tt___toascii(int c) { return c & 0x7f; }
+static CDECL int tt__memicmp_l(const void *a, const void *b, size_t n, void *) { return tt__memicmp(a, b, n); }
+static CDECL int tt__wcsicmp_l(const WCHAR *a, const WCHAR *b, void *) { return tt__wcsicmp(a, b); }
+static CDECL int tt__wcsnicmp_l(const WCHAR *a, const WCHAR *b, size_t n, void *) { return tt__wcsnicmp(a, b, n); }
+/* _memccpy: copies up to n bytes, stopping after the first c; the byte after it in dst, or NULL */
+static CDECL void *tt__memccpy(void *d, const void *s, int c, size_t n) { return memccpy(d, s, c, n); }
+/* _strset/_strnset and the wide forms: the first n (all) characters become c */
+static CDECL char *tt__strset(char *s, int c) { for (char *p = s; *p; p++) *p = (char)c; return s; }
+static CDECL char *tt__strnset(char *s, int c, size_t n) { for (char *p = s; n && *p; p++, n--) *p = (char)c; return s; }
+static CDECL WCHAR *tt__wcsset(WCHAR *s, WCHAR c) { for (WCHAR *p = s; *p; p++) *p = c; return s; }
+static CDECL WCHAR *tt__wcsnset(WCHAR *s, WCHAR c, size_t n) { for (WCHAR *p = s; n && *p; p++, n--) *p = c; return s; }
+/* the _s forms: the string must end within size (else it is emptied: invalid parameter, EINVAL) */
+template <class C> static int strnset_s(C *s, size_t size, C c, size_t n)
+{
+    if (!s && !size && !n) return 0;
+    if (!s || !size) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t len = 0; while (len < size && s[len]) len++;
+    if (len == size) { s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    for (size_t i = 0; i < len && i < n; i++) s[i] = c;
+    return 0;
+}
+static CDECL int tt__strnset_s(char *s, size_t size, int c, size_t n) { return strnset_s<char>(s, size, (char)c, n); }
+static CDECL int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n) { return strnset_s<WCHAR>(s, size, c, n); }
+static CDECL int tt__wcsset_s(WCHAR *s, size_t size, WCHAR c) { return strnset_s<WCHAR>(s, size, c, (size_t)-1); }
+static CDECL ULONG tt__lrotl(ULONG v, int s) { s &= 31; return (v << s) | (v >> ((32 - s) & 31)); }
+static CDECL ULONG tt__lrotr(ULONG v, int s) { s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
+static CDECL uint64_t tt__rotr64(uint64_t v, int s) { s &= 63; return (v >> s) | (v << ((64 - s) & 63)); }
+struct crt_complex { double x, y; };
+static CDECL double tt__cabs(crt_complex z) { return hypot(z.x, z.y); }
+/* Bessel functions: the C library's, EDOM for the second kind at x < 0 (and NaN) */
+static CDECL double tt__j0(double x) { return j0(x); }
+static CDECL double tt__j1(double x) { return j1(x); }
+static CDECL double tt__jn(int n, double x) { return jn(n, x); }
+static double bessel2(double x, double r) { if (!(x >= 0)) { errno = EDOM; return NAN; } return r; }
+static CDECL double tt__y0(double x) { return bessel2(x, y0(x)); }
+static CDECL double tt__y1(double x) { return bessel2(x, y1(x)); }
+static CDECL double tt__yn(int n, double x) { return bessel2(x, yn(n, x)); }
+/* the _s searches: the comparison gets the context first; NULL arguments are invalid parameters */
+typedef int (CDECL *cmp_ctx_fn)(void *, const void *, const void *);
+static CDECL void *tt_bsearch_s(const void *k, const void *b, size_t n, size_t sz, cmp_ctx_fn f, void *ctx)
+{
+    if (!k || !f || (n && (!b || !sz))) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    size_t lo = 0, hi = n;
+    while (lo < hi) { size_t mid = lo + (hi - lo) / 2; const void *e = (const char *)b + mid * sz; int c = f(ctx, k, e); if (!c) return (void *)e; if (c < 0) hi = mid; else lo = mid + 1; }
+    return NULL;
+}
+static CDECL void *tt__lfind_s(const void *k, const void *b, unsigned *num, size_t sz, cmp_ctx_fn f, void *ctx)
+{
+    if (!k || !num || !f || !sz || (*num && !b)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    for (unsigned i = 0; i < *num; i++) { const char *e = (const char *)b + (size_t)i * sz; if (!f(ctx, k, e)) return (void *)e; }
+    return NULL;
+}
+
 /* misc */
 static CDECL unsigned tt__rotl(unsigned v, int s) { s &= 31; return (v << s) | (v >> ((32 - s) & 31)); }
 static CDECL unsigned tt__rotr(unsigned v, int s) { s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
@@ -1619,7 +1852,6 @@ static CDECL ULONG tt__byteswap_ulong(ULONG v) { return __builtin_bswap32(v); }
 static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { return __builtin_bswap64(v); }
 static CDECL int tt__getpid(void) { return getpid(); }
 static CDECL unsigned tt__getdrive(void) { return 3; }
-static CDECL int tt_system(const char *c) { TT_FIXME("system(\"%s\") not supported\n", c ? c : ""); return -1; }
 static CDECL void tt__sleep(ULONG ms) { usleep(ms * 1000); }
 static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
 /* bug: a buffer too small for the full path was filled anyway and returned (GetFullPathNameA's
@@ -1666,7 +1898,11 @@ TT_EXPORTS("msvcrt", crt,
     { TT_64 ? "??3@YAXPEAX@Z" : "??3@YAXPAX@Z", (void *)tt_operator_delete }, { TT_64 ? "??_V@YAXPEAX@Z" : "??_V@YAXPAX@Z", (void *)tt_operator_delete },
     { "_malloc_crt", (void *)tt_malloc }, TT_X(_calloc_crt), TT_X(_encoded_null), TT_X(__clean_type_info_names_internal),
     { TT_64 ? "?_type_info_dtor_internal_method@type_info@@QEAAXXZ" : "?_type_info_dtor_internal_method@type_info@@QAEXXZ", (void *)tt_type_info_dtor_internal },
-    TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtCaptureCurrentContext),
+    TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtSetUnhandledExceptionFilter), TT_X(__crtGetShowWindowMode),
+    TT_X(__crtSleep), TT_X(__crtFlsAlloc), TT_X(__crtFlsFree), TT_X(__crtFlsGetValue), TT_X(__crtFlsSetValue), TT_X(__crtInitializeCriticalSectionEx),
+    TT_X(__crtGetFileInformationByHandleEx), TT_X(__crtSetFileInformationByHandle), TT_X(__crtCreateSymbolicLinkW), TT_X(__crtGetLocaleInfoEx),
+    TT_X(__crtIsPackagedApp), { "_realloc_crt", (void *)tt_realloc }, TT_X(__crtCompareStringA), TT_X(__crtCompareStringW), TT_X(__crtLCMapStringA),
+    TT_X(__crtLCMapStringW), TT_X(__crtGetLocaleInfoW), TT_X(__crtGetStringTypeW), TT_X(__crtCaptureCurrentContext),
     { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l), { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 },
     TT_X(remove), TT_X(_wremove), TT_X(_unlink), TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_chdir), TT_X(_getcwd),
     TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64),
@@ -1683,7 +1919,9 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv), TT_X(_initialize_narrow_environment), TT_X(_initialize_wide_environment),
     TT_X(_get_initial_narrow_environment), TT_X(_get_initial_wide_environment), TT_X(_set_new_mode),
     TT_X(_set_error_mode), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp), TT_X(_wspawnvpe), TT_X(_spawnv),
-    TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_chmod), TT_X(_wchmod), TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler), TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo), TT_X(_invalid_parameter_noinfo_noreturn),
+    TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_wsystem), TT_X(_popen), TT_X(_wpopen), TT_X(_pclose),
+    TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve), TT_X(_wexecvp), TT_X(_wexecvpe),
+    TT_X(_execl), TT_X(_execle), TT_X(_execlp), TT_X(_execlpe), TT_X(_wexecl), TT_X(_wexecle), TT_X(_wexeclp), TT_X(_wexeclpe), TT_X(_chmod), TT_X(_wchmod), TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler), TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo), TT_X(_invalid_parameter_noinfo_noreturn),
     TT_X(_invoke_watson), TT_X(_crt_debugger_hook),
     TT_X(_fpclass), TT_X(_isnan), TT_X(_finite),
     TT_X(_onexit), TT_X(atexit), TT_X(_crt_atexit), TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit),
@@ -1737,7 +1975,12 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(llround), TT_X(llrint), TT_X(lroundf), TT_X(lrintf), TT_X(_copysign), TT_X(_chgsign), TT_X(_hypot), TT_X(_hypotf), TT_X(_logb), TT_X(_nextafter),
     TT_X(_dclass), TT_X(_fdclass), TT_X(_dsign), TT_X(_fdsign), { "_ldclass", (void *)tt__dclass }, { "_ldsign", (void *)tt__dsign },
     TT_X(_dtest), TT_X(_fdtest), { "_ldtest", (void *)tt__dtest }, TT_X(_dpcomp), TT_X(_fdpcomp), { "_ldpcomp", (void *)tt__dpcomp }, { "_HUGE", (void *)&crt_huge },
-    TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_byteswap_ushort), TT_X(_byteswap_ulong), TT_X(_byteswap_uint64),
+    TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_rotr64), TT_X(_lrotl), TT_X(_lrotr), TT_X(_isalnum_l), TT_X(_isalpha_l), TT_X(_iscntrl_l),
+    TT_X(_isdigit_l), TT_X(_isgraph_l), TT_X(_islower_l), TT_X(_isprint_l), TT_X(_isspace_l), TT_X(_isupper_l), TT_X(_isxdigit_l),
+    TT_X(_iswalnum_l), TT_X(_iswgraph_l), TT_X(_iswctype_l), TT_X(__iscsym), TT_X(__iscsymf), TT_X(__toascii), TT_X(_memicmp_l),
+    TT_X(_wcsicmp_l), TT_X(_wcsnicmp_l), TT_X(_memccpy), TT_X(_strset), TT_X(_strnset), TT_X(_wcsset), TT_X(_wcsnset), TT_X(_strnset_s),
+    TT_X(_wcsnset_s), TT_X(_wcsset_s), TT_X(_cabs), TT_X(_j0), TT_X(_j1), TT_X(_jn), TT_X(_y0), TT_X(_y1), TT_X(_yn), TT_X(bsearch_s),
+    TT_X(_lfind_s), TT_X(_byteswap_ushort), TT_X(_byteswap_ulong), TT_X(_byteswap_uint64),
     TT_X(_getpid), TT_X(_getdrive), TT_X(system), TT_X(_sleep), TT_X(_fullpath), TT_X(_splitpath), TT_X(_splitpath_s),
     TT_X(_Znwm), TT_X(_ZdlPv),
     { "__initenv", (void *)&crt_initenv }, { "__winitenv", (void *)&crt_winitenv }, { "_environ", (void *)&crt_environ },
