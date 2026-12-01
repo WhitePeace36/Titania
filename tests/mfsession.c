@@ -202,7 +202,7 @@ static double tone_hz(const float *p, int n, int rate)
 
 /* ------------------------------------------------------------------ a clock state sink */
 
-typedef struct { IMFClockStateSink iface; LONG ref; int start, stop, pause, restart, rate; LONGLONG offset; float last_rate; } ClockSink;
+typedef struct { IMFClockStateSink iface; LONG ref; int start, stop, pause, restart, rate; LONGLONG offset; float last_rate; MFTIME sys; } ClockSink;
 static HRESULT WINAPI cs_qi(IMFClockStateSink *i, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFClockStateSink)) { *out = i; IMFClockStateSink_AddRef(i); return S_OK; }
@@ -210,9 +210,9 @@ static HRESULT WINAPI cs_qi(IMFClockStateSink *i, REFIID iid, void **out)
 }
 static ULONG WINAPI cs_addref(IMFClockStateSink *i) { return InterlockedIncrement(&((ClockSink *)i)->ref); }
 static ULONG WINAPI cs_release(IMFClockStateSink *i) { return InterlockedDecrement(&((ClockSink *)i)->ref); }
-static HRESULT WINAPI cs_start(IMFClockStateSink *i, MFTIME s, LONGLONG o) { (void)s; ((ClockSink *)i)->start++; ((ClockSink *)i)->offset = o; return S_OK; }
-static HRESULT WINAPI cs_stop(IMFClockStateSink *i, MFTIME s) { (void)s; ((ClockSink *)i)->stop++; return S_OK; }
-static HRESULT WINAPI cs_pause(IMFClockStateSink *i, MFTIME s) { (void)s; ((ClockSink *)i)->pause++; return S_OK; }
+static HRESULT WINAPI cs_start(IMFClockStateSink *i, MFTIME s, LONGLONG o) { ((ClockSink *)i)->sys = s; ((ClockSink *)i)->start++; ((ClockSink *)i)->offset = o; return S_OK; }
+static HRESULT WINAPI cs_stop(IMFClockStateSink *i, MFTIME s) { ((ClockSink *)i)->sys = s; ((ClockSink *)i)->stop++; return S_OK; }
+static HRESULT WINAPI cs_pause(IMFClockStateSink *i, MFTIME s) { ((ClockSink *)i)->sys = s; ((ClockSink *)i)->pause++; return S_OK; }
 static HRESULT WINAPI cs_restart(IMFClockStateSink *i, MFTIME s) { (void)s; ((ClockSink *)i)->restart++; return S_OK; }
 static HRESULT WINAPI cs_rate(IMFClockStateSink *i, MFTIME s, float r) { (void)s; ((ClockSink *)i)->rate++; ((ClockSink *)i)->last_rate = r; return S_OK; }
 static IMFClockStateSinkVtbl cs_vtbl = { cs_qi, cs_addref, cs_release, cs_start, cs_stop, cs_pause, cs_restart, cs_rate };
@@ -507,6 +507,12 @@ static void test_clock(void)
     MFTIME s1 = MFGetSystemTime();
     Sleep(20);
     CHECK(MFGetSystemTime() - s1 >= 150000);   /* 100 ns units, monotonic */
+    /* the system time is QueryPerformanceCounter in 100 ns units: the same clock, also after the host was
+     * suspended (the runner simulates an hour of it). Bug: CLOCK_MONOTONIC, behind QPC by the suspended time. */
+    LARGE_INTEGER qf, qa, qb;
+    CHECK(QueryPerformanceFrequency(&qf) && qf.QuadPart == 10000000);
+    QueryPerformanceCounter(&qa); s1 = MFGetSystemTime(); QueryPerformanceCounter(&qb);
+    CHECK(s1 >= qa.QuadPart && s1 <= qb.QuadPart);
 
     CHECK(MFCreateSystemTimeSource(NULL) == E_POINTER);
     CHECK(MFCreateSystemTimeSource(&ts) == S_OK);
@@ -538,11 +544,21 @@ static void test_clock(void)
     CHECK(IMFPresentationClock_GetState(clock, 0, &state) == S_OK && state == MFCLOCK_STATE_INVALID);
     CHECK(IMFPresentationClock_Pause(clock) == MF_E_INVALIDREQUEST);
     CHECK(IMFPresentationClock_Stop(clock) == MF_E_CLOCK_STATE_ALREADY_SET);
+    QueryPerformanceCounter(&qa);
     CHECK(IMFPresentationClock_Start(clock, 10000000) == S_OK && sink.start == 1 && sink.offset == 10000000);
+    QueryPerformanceCounter(&qb);
+    CHECK(sink.sys >= qa.QuadPart && sink.sys <= qb.QuadPart);   /* hnsSystemTime of the state change: QPC */
     CHECK(IMFPresentationClock_GetState(clock, 0, &state) == S_OK && state == MFCLOCK_STATE_RUNNING);
     Sleep(50);
     CHECK(IMFPresentationClock_GetTime(clock, &t1) == S_OK && t1 >= 10000000 + 300000 && t1 < 10000000 + 5000000);
+    QueryPerformanceCounter(&qa);
     CHECK(IMFPresentationClock_GetCorrelatedTime(clock, 0, &t2, &sys) == S_OK && t2 >= t1);
+    QueryPerformanceCounter(&qb);
+    CHECK(sys >= qa.QuadPart && sys <= qb.QuadPart);   /* the correlated system time: QPC */
+    QueryPerformanceCounter(&qa); sys = 0;
+    CHECK(IMFPresentationTimeSource_GetCorrelatedTime(ts, 0, &t2, &sys) == S_OK);
+    QueryPerformanceCounter(&qb);
+    CHECK(sys >= qa.QuadPart && sys <= qb.QuadPart);
     CHECK(IMFPresentationClock_Pause(clock) == S_OK && sink.pause == 1);
     CHECK(IMFPresentationClock_Pause(clock) == MF_E_CLOCK_STATE_ALREADY_SET);
     IMFPresentationClock_GetTime(clock, &t1);

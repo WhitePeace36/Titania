@@ -35,7 +35,7 @@ TT_GUID(TT_TOPONODE_ACTIVATE, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31
 constexpr HRESULT MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED = (HRESULT)0xC00D5219, MF_E_THINNING_UNSUPPORTED = (HRESULT)0xC00D36D1, MF_E_REVERSE_UNSUPPORTED = (HRESULT)0xC00D36D2,
     MF_E_END_OF_STREAM_ = (HRESULT)0xC00D3E84, E_ABORT_ = (HRESULT)0x80004004;
 
-static LONGLONG system_time(void) { return (LONGLONG)tt_monotonic_100ns(); }   /* the QueryPerformanceCounter clock */
+static LONGLONG system_time(void) { return (LONGLONG)tt_qpc_100ns(); }   /* MFGetSystemTime is QueryPerformanceCounter in 100 ns: it counts host suspend (bug: CLOCK_MONOTONIC) */
 static WINAPI LONGLONG tt_MFGetSystemTime(void) { return system_time(); }
 
 /* ================================================================== topologies */

@@ -263,6 +263,13 @@ static void test_gamepad(void)
     DWORD t0 = GetTickCount();
     memset(&r, 0, sizeof r);
     while (GetTickCount() - t0 < 5000 && !(r.Buttons & GamepadButtons_A)) { IGamepad_GetCurrentReading(gamepad, &r); Sleep(10); }
+    {   /* the reading's time stamp: microseconds on QueryPerformanceCounter's clock, also after the host was
+         * suspended (the runner simulates an hour of it; bug: CLOCK_MONOTONIC, behind by the suspended time) */
+        LARGE_INTEGER qa, qb; GamepadReading r2;
+        QueryPerformanceCounter(&qa); IGamepad_GetCurrentReading(gamepad, &r2); QueryPerformanceCounter(&qb);
+        CHECK(r2.Timestamp >= (UINT64)qa.QuadPart / 10 && r2.Timestamp <= (UINT64)qb.QuadPart / 10);
+        CHECK(r2.Timestamp >= r.Timestamp);
+    }
     CHECK_HR(IGamepad_GetCurrentReading(gamepad, NULL), E_POINTER);
     printf("gamepad: buttons %#x lx %.3f ly %.3f lt %.3f\n", r.Buttons, r.LeftThumbstickX, r.LeftThumbstickY, r.LeftTrigger);
     CHECK(r.Buttons == (GamepadButtons_A | GamepadButtons_Menu | GamepadButtons_DPadLeft));

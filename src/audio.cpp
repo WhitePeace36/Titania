@@ -256,6 +256,7 @@ WAVEFORMATEXTENSIBLE *make_float_format(unsigned rate, unsigned ch, DWORD mask)
     return x;
 }
 
+/* internal deadlines (CLOCK_MONOTONIC); QPC values for the application come from tt_qpc_100ns */
 UINT64 now_100ns() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 10000000 + (UINT64)t.tv_nsec / 100; }
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -985,7 +986,7 @@ public:
             pkt_valid_ = true;
             pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
             discont_ = false;
-            pkt_qpc_ = now_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded */
+            pkt_qpc_ = tt_qpc_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
         }
         getbuf_pending_ = true; getbuf_frames_ = n;
         *data = getbuf_ptr_; *frames = n; *flags = pkt_flags_;
@@ -1018,7 +1019,7 @@ public:
     void position(UINT64 *pos, UINT64 *qpc, bool frames)
     {
         tt::ScopedLock l(lock_);
-        UINT64 now = now_100ns(), p;
+        UINT64 now = tt_qpc_100ns(), p;   /* the position's QPC time (bug: CLOCK_MONOTONIC, behind QPC after a host suspend) */
         if (capture_) p = captured_;
         else {
             p = consumed_;

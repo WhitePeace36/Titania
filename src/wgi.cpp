@@ -167,7 +167,8 @@ TT_GUID(IID_IR_Haptics, 0x3C501BA4, 0xEDA4, 0x5238, 0xBD, 0xB7, 0xD1, 0x0B, 0xA3
 TT_GUID(IID_TtWgiDevice, 0x7174A001, 0x5767, 0x4900, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01);
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-ULONGLONG now_us() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (ULONGLONG)t.tv_sec * 1000000 + (ULONGLONG)t.tv_nsec / 1000; }
+/* reading time stamps: QueryPerformanceCounter's clock in microseconds (it counts host suspend; bug: CLOCK_MONOTONIC) */
+ULONGLONG now_us() { return tt_qpc_100ns() / 10; }
 
 /* ------------------------------------------------------------------ IInspectable helpers */
 

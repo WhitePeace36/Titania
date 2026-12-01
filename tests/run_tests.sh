@@ -286,12 +286,12 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     else skip "audio on native PipeWire" "the sound server is not PipeWire"; fi
     kill $REC $KEEP 2>/dev/null; wait $REC $KEEP 2>/dev/null
     run "audio on the PulseAudio protocol (render, capture, loopback, endpoint volume, sessions, hotplug)" "AUDIO DEVICES OK" \
-        env TITANIA_AUDIO=pulse sh ../../tests/audio_devices.sh ../titania audio.exe
+        env TITANIA_AUDIO=pulse TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 sh ../../tests/audio_devices.sh ../titania audio.exe   # after an hour of host suspend: QPC positions
     run "midi on the server (onsets keep the spacing they were sent with, whatever the server's quantum)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump_srv.wav sh ../../tests/audio_devices.sh --mic-only ../titania midi.exe jitter
     run "winmm on the server (waveOut on the default sink, waveIn records a test source)" "AUDIO DEVICES OK" env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania winmm.exe
     run "audio reached the sink (monitor capture has the tone)" "TONE OK" python3 -I ../../tests/tone_check.py ../audio-capture.raw
 else
-    run "audio (null endpoint, no sound server)" "AUDIO OK" env TITANIA_AUDIO=null ../titania audio.exe
+    run "audio (null endpoint, no sound server)" "AUDIO OK" env TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania audio.exe
 fi
 # a forced backend whose server is unreachable leaves the null endpoint: the program still runs
 run "audio: TITANIA_AUDIO=pipewire without a PipeWire server -> null endpoint" "null endpoint" \
@@ -724,7 +724,7 @@ if [ -d /dev/shm ] && SHM=$(mktemp -d /dev/shm/titania-iocp.XXXXXX); then
 else skip "iocp on tmpfs" "no /dev/shm"; fi
 GIDIR=$(mktemp -d)
 run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight stick, events, vibration; winmm joysticks and capture)" "GAMEINPUT OK" \
-    sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
+    sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
 rm -rf "$GIDIR"
 run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile; the OLE clipboard)" "CLIPBOARD OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania clipboard.exe
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
@@ -736,7 +736,7 @@ run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, V
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
-run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 ../titania mfsession.exe
+run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania mfsession.exe
 # playback decodes with FFmpeg: clips made by ffmpeg(1) (H.264/AAC MP4 with keyframes every 0.5 s, VP9/Opus WebM, WMV2/WMA2 ASF, HEVC/MP3 MKV), 64-bit runtime only
 if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfsess.mp4 \

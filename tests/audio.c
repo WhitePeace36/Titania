@@ -363,6 +363,11 @@ static int read_packets(IAudioCaptureClient *cc, float *out, int max_frames, int
         BYTE *data = NULL; UINT32 frames = 0; DWORD flags = 0; UINT64 pos = 0, qpc = 0;
         HRESULT hr = IAudioCaptureClient_GetBuffer(cc, &data, &frames, &flags, &pos, &qpc);
         if (hr != S_OK) { CHECK(0, "capture GetBuffer hr=%lx", hr); return got; }
+        {   /* the packet's QPC position: when its first frame was recorded, on QueryPerformanceCounter's clock
+             * (also after the host was suspended; bug: CLOCK_MONOTONIC, behind QPC by the suspended time) */
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            CHECK(qpc <= (UINT64)now.QuadPart && (UINT64)now.QuadPart - qpc < 50000000, "capture QPC position %llu, QPC now %lld", (unsigned long long)qpc, now.QuadPart);
+        }
         CHECK(frames == next, "GetBuffer frames %u != GetNextPacketSize %u", frames, next);
         if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) { if (pkt_n) pkt_discont_later = 1; else pkt_discont_first = 1; }
         pkt_n++;
@@ -968,7 +973,25 @@ int main(int argc, char **argv) {
     DWORD t1 = GetTickCount();
     double el = (t1 - t0) / 1000.0, elw = (t1 - tw) / 1000.0;
     UINT32 padn; IAudioClient_GetCurrentPadding(ac, &padn);
-    IAudioClock_GetPosition(clk, &pos, &qpc);
+    LARGE_INTEGER qa, qb;
+    QueryPerformanceCounter(&qa); IAudioClock_GetPosition(clk, &pos, &qpc); QueryPerformanceCounter(&qb);
+    /* the position's time: a QueryPerformanceCounter value (10 MHz), also after the host was suspended
+     * (bug: CLOCK_MONOTONIC, behind QPC by the suspended time) */
+    CHECK(qpc >= (UINT64)qa.QuadPart && qpc <= (UINT64)qb.QuadPart, "IAudioClock QPC position %llu outside [%lld, %lld]", (unsigned long long)qpc, qa.QuadPart, qb.QuadPart);
+    {   /* IAudioClock2::GetDevicePosition: frames, with the same QPC time; no position pointer: E_POINTER */
+        IAudioClock2 *clk2 = NULL; UINT64 dpos = 0, dq = 0;
+        CHECK(IAudioClock_QueryInterface(clk, &IID_IAudioClock2, (void **)&clk2) == S_OK && clk2, "QI IAudioClock2");
+        if (clk2) {
+            QueryPerformanceCounter(&qa);
+            CHECK(IAudioClock2_GetDevicePosition(clk2, &dpos, &dq) == S_OK, "GetDevicePosition");
+            QueryPerformanceCounter(&qb);
+            CHECK(dq >= (UINT64)qa.QuadPart && dq <= (UINT64)qb.QuadPart, "IAudioClock2 QPC position %llu outside [%lld, %lld]", (unsigned long long)dq, qa.QuadPart, qb.QuadPart);
+            CHECK(IAudioClock2_GetDevicePosition(clk2, &dpos, NULL) == S_OK, "GetDevicePosition without a QPC pointer");
+            dq = 77;
+            CHECK(IAudioClock2_GetDevicePosition(clk2, NULL, &dq) == E_POINTER && dq == 77, "GetDevicePosition(NULL)");
+            IAudioClock2_Release(clk2);
+        }
+    }
     double rate = ((double)(pos - pw) / freq) / elw, taken = (double)(written - padn) / mix->nSamplesPerSec;
     double crate = ((double)(written - padn - taken_w) / mix->nSamplesPerSec) / elw;
     printf("event mode: buffer %u frames, period %.1f ms, latency %.0f ms, %d events in %.2fs, consume rate %.3f, clock rate %.3f\n",
