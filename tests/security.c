@@ -1116,6 +1116,10 @@ static void test_impersonation(void)
         SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, proc, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
         CHECK(AccessCheck(sd, imp2, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && ok && granted == FILE_READ_DATA);
         LocalFree(sd);
+        /* bug: a descriptor without a group was evaluated; Windows wants owner and group */
+        sd = sddl_sd("O:BAD:(A;;FA;;;WD)");
+        SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, imp2, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        LocalFree(sd);
     }
     /* SetThreadToken: impersonation tokens only, on this or another thread */
     SetLastError(0xdeadbeef); CHECK(!SetThreadToken(NULL, prim) && GetLastError() == ERROR_BAD_TOKEN_TYPE);
@@ -1559,6 +1563,151 @@ static void test_tokens_r2(void)
     CloseHandle(proc);
 }
 
+/* ---- AccessCheck parity (round 2). Bugs: GENERIC_* in the desired mask was mapped instead of
+ * failing with ERROR_GENERIC_NOT_MAPPED; NULL PRIVILEGE_SET/length gave ERROR_INVALID_PARAMETER or
+ * nothing; the PRIVILEGE_SET was never filled; ACCESS_SYSTEM_SECURITY was denied even with
+ * SeSecurityPrivilege; anonymous-level tokens were accepted; the descriptor's group was not
+ * required; OWNER RIGHTS, deny-only groups, restricting SIDs, mandatory labels and object ACEs were
+ * ignored; AccessCheckByType(ResultList) did not exist. */
+static void test_accesscheck_r2(void)
+{
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && strcmp(uacv, "0");
+    GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    HANDLE proc, imp, anon;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp));
+    char me[128]; { BYTE b[256]; DWORD l; CHECK(GetTokenInformation(proc, TokenUser, b, sizeof b, &l)); strcpy(me, sid_str(((TOKEN_USER *)b)->User.Sid)); }
+    char s[512];
+    BYTE psb[64]; PRIVILEGE_SET *ps = (PRIVILEGE_SET *)psb; DWORD len, granted; BOOL ok;
+#define AC(sd, tok, want) (len = sizeof(PRIVILEGE_SET), granted = 0x1abe11ed, ok = 0x1abe11ed, AccessCheck(sd, tok, want, &map, ps, &len, &granted, &ok))
+    PSECURITY_DESCRIPTOR sd = sddl_sd("O:SYG:BAD:(A;;FR;;;WD)");
+    /* argument checks, in Windows' order; outputs untouched */
+    SetLastError(0xdeadbeef); len = 64; granted = ok = 0x1abe11ed;
+    CHECK(!AccessCheck(sd, imp, GENERIC_READ, &map, ps, &len, &granted, &ok) && GetLastError() == ERROR_GENERIC_NOT_MAPPED && granted == 0x1abe11ed && ok == 0x1abe11ed);
+    SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, imp, GENERIC_READ, &map, NULL, &len, &granted, &ok) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, imp, FILE_READ_DATA, &map, ps, NULL, &granted, &ok) && GetLastError() == ERROR_NOACCESS);
+    len = 0; SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, imp, FILE_READ_DATA, &map, NULL, &len, &granted, &ok) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(PRIVILEGE_SET));
+    len = 1; SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, imp, FILE_READ_DATA, &map, NULL, &len, &granted, &ok) && GetLastError() == ERROR_NOACCESS && len == 1);
+    len = 1; ps->PrivilegeCount = 0xdeadbeef; SetLastError(0xdeadbeef);
+    CHECK(!AccessCheck(sd, imp, FILE_READ_DATA, &map, ps, &len, &granted, &ok) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(PRIVILEGE_SET) && ps->PrivilegeCount == 0xdeadbeef);
+    CHECK(DuplicateToken(proc, SecurityAnonymous, &anon));
+    SetLastError(0xdeadbeef); CHECK(!AC(sd, anon, MAXIMUM_ALLOWED) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+    CloseHandle(anon);
+    /* granted: the last error is left alone, PrivilegeCount 0, the length as it was */
+    memset(psb, 0xcc, sizeof psb); SetLastError(0xdeadbeef); len = sizeof(PRIVILEGE_SET) + 1; granted = 0;
+    CHECK(AccessCheck(sd, imp, FILE_READ_DATA, &map, ps, &len, &granted, &ok) && ok && granted == FILE_READ_DATA && GetLastError() == 0xdeadbeef);
+    CHECK(ps->PrivilegeCount == 0 && len == sizeof(PRIVILEGE_SET) + 1);
+    /* nothing asked: denied */
+    SetLastError(0xdeadbeef); CHECK(AC(sd, imp, 0) && !ok && granted == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(AC(sd, imp, MAXIMUM_ALLOWED) && ok && granted == FILE_GENERIC_READ);
+    LocalFree(sd);
+    /* no DACL / NULL DACL: everything (MAXIMUM_ALLOWED: GenericAll) */
+    sd = sddl_sd("O:BAG:BAD:NO_ACCESS_CONTROL");
+    CHECK(AC(sd, imp, MAXIMUM_ALLOWED) && ok && granted == FILE_ALL_ACCESS);
+    LocalFree(sd);
+    /* the owner: READ_CONTROL | WRITE_DAC from an empty DACL; an OWNER RIGHTS ACE replaces that */
+    sprintf(s, "O:%sG:BAD:", me); sd = sddl_sd(s);
+    CHECK(AC(sd, imp, MAXIMUM_ALLOWED) && ok && granted == (READ_CONTROL | WRITE_DAC));
+    SetLastError(0xdeadbeef); CHECK(AC(sd, imp, FILE_READ_DATA) && !ok && granted == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+    LocalFree(sd);
+    sprintf(s, "O:%sG:BAD:(A;;0x1;;;OW)", me); sd = sddl_sd(s);
+    CHECK(AC(sd, imp, MAXIMUM_ALLOWED) && ok && granted == FILE_READ_DATA);
+    LocalFree(sd);
+    /* ACE order: the first ACE for a right decides */
+    sd = sddl_sd("O:BAG:BAD:(A;;FR;;;WD)(D;;FR;;;WD)");
+    CHECK(AC(sd, imp, FILE_READ_DATA) && ok && granted == FILE_READ_DATA);
+    LocalFree(sd);
+    sd = sddl_sd("O:SYG:BAD:(D;;0x1;;;WD)(A;;FR;;;WD)");
+    SetLastError(0xdeadbeef); CHECK(AC(sd, imp, FILE_READ_DATA) && !ok && granted == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(AC(sd, imp, MAXIMUM_ALLOWED) && ok && granted == (FILE_GENERIC_READ & ~FILE_READ_DATA));
+    CHECK(AC(sd, imp, FILE_READ_ATTRIBUTES) && ok && granted == FILE_READ_ATTRIBUTES);
+    LocalFree(sd);
+    /* inherit-only ACEs do not apply */
+    sd = sddl_sd("O:BAG:BAD:(A;OIIO;FA;;;WD)");
+    CHECK(AC(sd, imp, FILE_READ_DATA) && !ok);
+    LocalFree(sd);
+    /* ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege, enabled; it is reported as used */
+    sd = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)");
+    SetLastError(0xdeadbeef); CHECK(AC(sd, imp, ACCESS_SYSTEM_SECURITY) && !ok && granted == 0 && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    if (!uac) {
+        TOKEN_PRIVILEGES tp = { 1 }; tp.Privileges[0].Luid.LowPart = 8; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        HANDLE imp2; CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp2));
+        CHECK(AdjustTokenPrivileges(imp2, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS);
+        memset(psb, 0xcc, sizeof psb); SetLastError(0xdeadbeef);
+        CHECK(AC(sd, imp2, ACCESS_SYSTEM_SECURITY | FILE_READ_DATA) && ok && granted == (ACCESS_SYSTEM_SECURITY | FILE_READ_DATA) && GetLastError() == 0xdeadbeef);
+        CHECK(ps->PrivilegeCount == 1 && ps->Privilege[0].Luid.LowPart == 8 && ps->Privilege[0].Attributes == SE_PRIVILEGE_USED_FOR_ACCESS);
+        CHECK(AC(sd, imp, ACCESS_SYSTEM_SECURITY) && !ok);   /* the other token is not changed */
+        CloseHandle(imp2);
+    }
+    LocalFree(sd);
+    /* deny ACEs match deny-only groups; allow ACEs do not */
+    {
+        BYTE wd[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd; HANDLE r;
+        CHECK(CreateWellKnownSid(WinWorldSid, NULL, wd, &sl));
+        SID_AND_ATTRIBUTES dis = { wd, 0 };
+        CHECK(CreateRestrictedToken(imp, 0, 1, &dis, 0, NULL, 0, NULL, &r));
+        sd = sddl_sd("O:BAG:BAD:(A;;FR;;;WD)");
+        CHECK(AC(sd, r, FILE_READ_DATA) && !ok && granted == 0);
+        LocalFree(sd);
+        sprintf(s, "O:BAG:BAD:(D;;0x1;;;WD)(A;;FR;;;%s)", me); sd = sddl_sd(s);
+        CHECK(AC(sd, r, FILE_READ_DATA) && !ok);
+        CHECK(AC(sd, imp, FILE_READ_ATTRIBUTES) && ok);
+        LocalFree(sd);
+        CloseHandle(r);
+        /* restricting SIDs: a second pass, only what both grant */
+        BYTE bu[SECURITY_MAX_SID_SIZE]; sl = sizeof bu; CHECK(CreateWellKnownSid(WinBuiltinUsersSid, NULL, bu, &sl));
+        SID_AND_ATTRIBUTES res = { bu, 0 };
+        CHECK(CreateRestrictedToken(imp, 0, 0, NULL, 0, NULL, 1, &res, &r));
+        sprintf(s, "O:BAG:BAD:(A;;FA;;;%s)(A;;0x1;;;BU)", me); sd = sddl_sd(s);
+        CHECK(AC(sd, r, MAXIMUM_ALLOWED) && ok && granted == FILE_READ_DATA);
+        CHECK(AC(sd, r, FILE_WRITE_DATA) && !ok);
+        CHECK(AC(sd, imp, FILE_WRITE_DATA) && ok);
+        LocalFree(sd);
+        CloseHandle(r);
+    }
+    /* a mandatory label above the token's level: no write-up */
+    sd = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;SI)");
+    CHECK(AC(sd, imp, FILE_WRITE_DATA) && !ok);
+    CHECK(AC(sd, imp, FILE_READ_DATA) && ok);
+    LocalFree(sd);
+    sd = sddl_sd("O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)");
+    CHECK(AC(sd, imp, FILE_WRITE_DATA) && ok);
+    LocalFree(sd);
+    /* object ACEs: only for their object type (AccessCheckByType) */
+    {
+        GUID g1 = { 0x11111111, 0x2222, 0x3333, { 4, 4, 5, 5, 6, 6, 7, 7 } }, g2 = { 0x99999999, 0x2222, 0x3333, { 4, 4, 5, 5, 6, 6, 7, 7 } };
+        sd = sddl_sd("O:BAG:BAD:(OA;;CC;11111111-2222-3333-0404-050506060707;;WD)(OA;;DC;99999999-2222-3333-0404-050506060707;;WD)");
+        CHECK(AC(sd, imp, ADS_RIGHT_DS_CREATE_CHILD) && !ok);   /* no object type: object ACEs with a type do not apply */
+        OBJECT_TYPE_LIST list[2] = { { ACCESS_OBJECT_GUID, 0, &g1 }, { ACCESS_PROPERTY_SET_GUID, 0, &g2 } };
+        len = sizeof(PRIVILEGE_SET);
+        CHECK(AccessCheckByType(sd, NULL, imp, ADS_RIGHT_DS_CREATE_CHILD, list, 2, &map, ps, &len, &granted, &ok) && ok && granted == ADS_RIGHT_DS_CREATE_CHILD);
+        len = sizeof(PRIVILEGE_SET);
+        CHECK(AccessCheckByType(sd, NULL, imp, ADS_RIGHT_DS_DELETE_CHILD, list, 2, &map, ps, &len, &granted, &ok) && !ok);
+        DWORD gl[2], sl2[2]; len = sizeof(PRIVILEGE_SET);
+        CHECK(AccessCheckByTypeResultList(sd, NULL, imp, ADS_RIGHT_DS_DELETE_CHILD, list, 2, &map, ps, &len, gl, sl2));
+        CHECK(gl[0] == 0 && sl2[0] == ERROR_ACCESS_DENIED && gl[1] == ADS_RIGHT_DS_DELETE_CHILD && sl2[1] == 0);
+        list[0].Level = 1; len = sizeof(PRIVILEGE_SET); SetLastError(0xdeadbeef);
+        CHECK(!AccessCheckByType(sd, NULL, imp, ADS_RIGHT_DS_CREATE_CHILD, list, 2, &map, ps, &len, &granted, &ok) && GetLastError() == ERROR_INVALID_PARAMETER);
+        LocalFree(sd);
+    }
+    /* NtAccessCheck: NTSTATUS, the last error untouched */
+    {
+        NTSTATUS (WINAPI *nac)(PSECURITY_DESCRIPTOR, HANDLE, ACCESS_MASK, PGENERIC_MAPPING, PPRIVILEGE_SET, PULONG, PACCESS_MASK, PNTSTATUS) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtAccessCheck");
+        NTSTATUS st = 0x1abe11ed; ULONG nl = sizeof(PRIVILEGE_SET);
+        sd = sddl_sd("O:BAG:BAD:(A;;FR;;;WD)");
+        SetLastError(0xdeadbeef);
+        CHECK(nac && nac(sd, imp, FILE_READ_DATA, &map, NULL, &nl, &granted, &st) == (NTSTATUS)0xC0000005 && GetLastError() == 0xdeadbeef && st == 0x1abe11ed);
+        nl = 0; CHECK(nac(sd, imp, GENERIC_READ, &map, ps, &nl, &granted, &st) == (NTSTATUS)0xC00000E6 && nl == 0);
+        nl = 0; CHECK(nac(sd, imp, FILE_READ_DATA, &map, ps, &nl, &granted, &st) == (NTSTATUS)0xC0000023 && nl == sizeof(PRIVILEGE_SET));
+        nl = sizeof(PRIVILEGE_SET); CHECK(nac(sd, imp, FILE_WRITE_DATA, &map, ps, &nl, &granted, &st) == 0 && st == (NTSTATUS)0xC0000022 && granted == 0);
+        CHECK(nac(sd, imp, FILE_READ_DATA, &map, ps, &nl, &granted, &st) == 0 && st == 0 && granted == FILE_READ_DATA);
+        LocalFree(sd);
+    }
+#undef AC
+    CloseHandle(imp); CloseHandle(proc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
@@ -1673,6 +1822,7 @@ int main(int argc, char **argv)
     test_impersonation();
     test_review_fixes();
     test_tokens_r2();
+    test_accesscheck_r2();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");

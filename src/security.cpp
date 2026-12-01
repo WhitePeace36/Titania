@@ -2273,51 +2273,283 @@ static WINAPI BOOL tt_GetWindowsAccountDomainSid(const void *sid, void *dom, DWO
 
 /* ------------------------------------------------------------------ access checks */
 
+/* ---- the access check (SeAccessCheck)
+ * Order of argument checks as Windows (Wine's conformance tests): the PRIVILEGE_SET length pointer
+ * and the buffer it describes are probed first (STATUS_ACCESS_VIOLATION: a NULL set with a zero
+ * length passes the probe), then the token (an impersonation token at SecurityIdentification or
+ * above), the descriptor (owner and group required), generic rights left in the desired mask
+ * (STATUS_GENERIC_NOT_MAPPED) and a length below one PRIVILEGE_SET (STATUS_BUFFER_TOO_SMALL).
+ * The evaluation: ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege and WRITE_OWNER may come from
+ * SeTakeOwnershipPrivilege (both are reported in the PRIVILEGE_SET), the owner gets READ_CONTROL
+ * and WRITE_DAC unless an OWNER RIGHTS ACE says otherwise, no DACL grants everything, then the ACEs
+ * in order (deny ACEs match deny-only groups too; inherit-only ACEs do not apply); a restricted
+ * token is checked a second time against its restricting SIDs and gets what both passes grant;
+ * a mandatory label above the token's integrity takes the write (read, execute) rights its policy
+ * names. MAXIMUM_ALLOWED collects every right the descriptor grants. */
+#define ST_ACCESS_DENIED_ ((NTSTATUS_S)0xC0000022)
+#define ST_PRIVILEGE_NOT_HELD_ ((NTSTATUS_S)0xC0000061)
+typedef LONG NTSTATUS_S;
 struct GENERIC_MAPPING_ { DWORD GenericRead, GenericWrite, GenericExecute, GenericAll; };
+struct OBJECT_TYPE_LIST_ { WORD Level, Sbz; GUID *ObjectType; };
+static DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g)
+{
+    if (m & 0x80000000) m |= g->GenericRead;
+    if (m & 0x40000000) m |= g->GenericWrite;
+    if (m & 0x20000000) m |= g->GenericExecute;
+    if (m & 0x10000000) m |= g->GenericAll;
+    return m & 0x0FFFFFFF;
+}
+struct ac_out { DWORD granted; NTSTATUS_S status; int nused; DWORD used[2]; };
+/* the ACE applies to the object type being checked: an object ACE naming an ObjectType counts only
+ * for that type (types: the GUIDs of the node and its ancestors in an OBJECT_TYPE_LIST, none in a
+ * plain AccessCheck) */
+static bool ace_type_applies(const BYTE *ace, const GUID *const *types, int ntypes, const BYTE **sid)
+{
+    BYTE t = ace[0];
+    if (t == 5 || t == 6) {   /* ACCESS_ALLOWED/DENIED_OBJECT_ACE: mask, flags, [ObjectType], [InheritedObjectType], SID */
+        DWORD of; memcpy(&of, ace + 8, 4);
+        const BYTE *p = ace + 12;
+        bool match = true;
+        if (of & 1) { match = false; for (int i = 0; i < ntypes; i++) if (!memcmp(p, types[i], 16)) match = true; p += 16; }
+        if (of & 2) p += 16;
+        *sid = p;
+        return match;
+    }
+    *sid = ace + 8;
+    return true;
+}
+/* one pass over the DACL; restricted: match the restricting SIDs instead of the user and groups */
+static DWORD dacl_pass(const ACL_ *acl, const token *tk, bool is_owner, bool restricted, const void *self, DWORD want, bool max,
+                       const GENERIC_MAPPING_ *map, const GUID *const *types, int ntypes, DWORD granted, bool *denied_out)
+{
+    sid_buf ownr = make_sid(3, { 4 }) /* OWNER RIGHTS */, ps = make_sid(5, { 10 }) /* PRINCIPAL SELF */;
+    DWORD remaining = want & ~granted, denied = 0;
+    const BYTE *p = (const BYTE *)(acl + 1);
+    auto matches = [&](const BYTE *sid, bool deny) {
+        if (sid_eq(sid, ownr.b)) return is_owner;
+        if (self && sid_eq(sid, ps.b)) sid = (const BYTE *)self;
+        if (!restricted) return token_has_sid(tk, sid, deny);
+        for (int i = 0; i < tk->nrestrict; i++) if (sid_eq(sid, tk->restrict_sids[i].b)) return true;
+        return false;
+    };
+    for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2)) {
+        if (p[1] & 0x08 /* INHERIT_ONLY_ACE */) continue;
+        BYTE t = p[0];
+        if (t != 0 && t != 1 && t != 5 && t != 6) continue;   /* audit, alarm, label, callback ACEs grant nothing */
+        const BYTE *sid;
+        if (!ace_type_applies(p, types, ntypes, &sid) || !matches(sid, t == 1 || t == 6)) continue;
+        DWORD m = map_generic(*(const DWORD *)(p + 4), map);
+        if (t == 1 || t == 6) {
+            if (!max && (m & remaining)) { *denied_out = true; return granted; }
+            denied |= m & ~granted;
+        } else {
+            granted |= m & ~denied;
+            remaining &= ~m;
+            if (!max && !remaining) break;
+        }
+    }
+    *denied_out = !max && remaining;
+    return granted;
+}
+static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
+                         const GUID *const *types, int ntypes, ac_out &r)
+{
+    r = { 0, 0, 0, { 0, 0 } };
+    bool max = desired & 0x02000000;
+    DWORD want = desired & ~0x02000000u, granted = 0;
+    void *owner, *group, *sacl, *dacl; sd_parts(sd, &owner, &group, &sacl, &dacl);
+    if (!(sd->Control & 0x10)) sacl = NULL;
+    auto priv = [&](DWORD luid) { return token_priv_enabled(const_cast<token *>(tk), luid); };
+    if (want & 0x01000000 /* ACCESS_SYSTEM_SECURITY */) {
+        if (!priv(8)) { r.status = ST_PRIVILEGE_NOT_HELD_; return; }
+        granted |= 0x01000000; r.used[r.nused++] = 8;
+    }
+    if ((want & 0x00080000 /* WRITE_OWNER */) && priv(9 /* SeTakeOwnershipPrivilege */)) { granted |= 0x00080000; r.used[r.nused++] = 9; }
+    bool is_owner = owner && token_has_sid(tk, owner, false);
+    const ACL_ *acl = (sd->Control & 0x4) ? (const ACL_ *)dacl : NULL;
+    if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
+    else {
+        /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass
+         * the owner must be one of the restricting SIDs */
+        sid_buf ownr = make_sid(3, { 4 });
+        bool has_ownr = false;
+        const BYTE *p = (const BYTE *)(acl + 1);
+        for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2))
+            if (!(p[1] & 0x08) && (p[0] == 0 || p[0] == 1) && sid_eq(p + 8, ownr.b)) has_ownr = true;
+        DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
+        bool denied = false;
+        DWORD g1 = dacl_pass(acl, tk, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied);
+        if (denied) { r.status = ST_ACCESS_DENIED_; return; }
+        if (tk->nrestrict) {
+            bool r_owner = false;
+            for (int i = 0; i < tk->nrestrict && owner; i++) if (sid_eq(owner, tk->restrict_sids[i].b)) r_owner = true;
+            DWORD g2 = dacl_pass(acl, tk, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied);
+            if (denied) { r.status = ST_ACCESS_DENIED_; return; }
+            g1 &= g2;
+        }
+        granted = g1;
+    }
+    /* mandatory integrity: a label above the token's level takes the rights its policy forbids
+     * (no label: medium, no write-up) */
+    DWORD label = 8192, policy = 1;
+    if (const ACL_ *s = (const ACL_ *)sacl) {
+        const BYTE *p = (const BYTE *)(s + 1);
+        for (WORD i = 0; i < s->AceCount; i++, p += *(const WORD *)(p + 2))
+            if (p[0] == 0x11 && !(p[1] & 0x08) && ((const BYTE *)p)[9] >= 1) { memcpy(&policy, p + 4, 4); memcpy(&label, p + 8 + 8 + 4 * (p[9] - 1), 4); break; }
+    }
+    DWORD level = tk->elevated ? 12288 : 8192;
+    if (tk->kind & IMP_ANONYMOUS) level = 0;
+    if (label > level) {
+        DWORD no = 0;
+        if (policy & 1) no |= map->GenericWrite;
+        if (policy & 2) no |= map->GenericRead;
+        if (policy & 4) no |= map->GenericExecute;
+        no &= ~(0x00020000 | 0x00100000);   /* READ_CONTROL and SYNCHRONIZE stay (Windows) */
+        granted &= ~no;
+    }
+    if (want & ~granted) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
+    r.granted = max ? granted : want;
+    if (!r.granted) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
+}
+static bool sd_has_owner_group(const SD_ *sd)
+{
+    if (!sd || sd->Revision != 1) return false;
+    void *o, *g; sd_parts(sd, &o, &g, NULL, NULL);
+    return sid_valid(o) && sid_valid(g);
+}
+/* the checks before the evaluation; 0 or the NTSTATUS. *tk gets the token (+ a reference). */
+static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk)
+{
+    *tk = nullptr;
+    if (!privlen || (!privs && *privlen)) return (NTSTATUS_S)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    DWORD err;
+    token *t = token_of(token_h, 0x8 /* TOKEN_QUERY */, &err);
+    if (!t) return err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED_ : (NTSTATUS_S)0xC0000008;   /* STATUS_INVALID_HANDLE */
+    if (!token_type_imp(t)) { token_unref(t); return (NTSTATUS_S)0xC000005C; }   /* STATUS_NO_IMPERSONATION_TOKEN */
+    if ((t->kind & 0xFF) < 1) { token_unref(t); return (NTSTATUS_S)0xC00000A5; }   /* STATUS_BAD_IMPERSONATION_LEVEL */
+    *tk = t;
+    if (!map) return (NTSTATUS_S)0xC0000005;
+    if (!sd_has_owner_group(sd)) return (NTSTATUS_S)0xC0000079;   /* STATUS_INVALID_SECURITY_DESCR */
+    if (desired & 0xF0000000) return (NTSTATUS_S)0xC00000E6;     /* STATUS_GENERIC_NOT_MAPPED */
+    if (*privlen < 20 /* sizeof(PRIVILEGE_SET) */) { *privlen = 20; return (NTSTATUS_S)0xC0000023; }   /* STATUS_BUFFER_TOO_SMALL */
+    return 0;
+}
+/* the PRIVILEGE_SET of the privileges used; false: it does not fit (*privlen gets the size) */
+static bool put_privs(const ac_out &r, DWORD *privs, DWORD *privlen)
+{
+    DWORD need = 8 + 12 * (DWORD)(r.nused ? r.nused : 1);
+    if (*privlen < need) { *privlen = need; return false; }
+    privs[0] = (DWORD)r.nused; privs[1] = 0;
+    for (int i = 0; i < r.nused; i++) { privs[2 + 3 * i] = r.used[i]; privs[3 + 3 * i] = 0; privs[4 + 3 * i] = 0x80000000u /* SE_PRIVILEGE_USED_FOR_ACCESS */; }
+    return true;
+}
+static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
+                                  const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status)
+{
+    token *tk;
+    NTSTATUS_S st = access_check_args(sd, token_h, desired, map, privs, privlen, &tk);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { tk };
+    if (st) return st;
+    if (!granted || !status || (nlist && !list)) return (NTSTATUS_S)0xC0000005;
+    const GUID *types[1] = {};
+    int ntypes = 0;
+    if (nlist) {
+        if (list[0].Level != 0 || !list[0].ObjectType) return (NTSTATUS_S)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+        for (DWORD i = 1; i < nlist; i++) if (!list[i].ObjectType || list[i].Level < 1 || list[i].Level > 4 || list[i].Level > list[i - 1].Level + 1) return (NTSTATUS_S)0xC000000D;
+        types[0] = list[0].ObjectType; ntypes = 1;   /* the result is the root's */
+    }
+    ac_out r;
+    access_check(sd, tk, desired, map, self, types, ntypes, r);
+    if (!put_privs(r, (DWORD *)privs, privlen)) return (NTSTATUS_S)0xC0000023;
+    *granted = r.granted;
+    *status = r.status;
+    return 0;
+}
+static DWORD nt_to_win(NTSTATUS_S st)
+{
+    switch ((DWORD)st) {
+    case 0xC0000005: return 998;   /* ERROR_NOACCESS */
+    case 0xC0000008: return ERROR_INVALID_HANDLE;
+    case 0xC000005C: return 1309;  /* ERROR_NO_IMPERSONATION_TOKEN */
+    case 0xC00000A5: return 1346;  /* ERROR_BAD_IMPERSONATION_LEVEL */
+    case 0xC0000079: return 1338;  /* ERROR_INVALID_SECURITY_DESCR */
+    case 0xC00000E6: return 1360;  /* ERROR_GENERIC_NOT_MAPPED */
+    case 0xC0000023: return ERROR_INSUFFICIENT_BUFFER;
+    case 0xC0000022: return ERROR_ACCESS_DENIED;
+    case 0xC0000061: return 1314;  /* ERROR_PRIVILEGE_NOT_HELD */
+    case 0xC000000D: return ERROR_INVALID_PARAMETER;
+    default: return 317;
+    }
+}
+/* AccessCheck & co: FALSE for argument errors; TRUE with *status FALSE and the reason in
+ * GetLastError when access is denied; the last error is left alone when it is granted */
+static BOOL access_check_win(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
+                             const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, BOOL *status)
+{
+    DWORD g; NTSTATUS_S s;
+    NTSTATUS_S st = nt_access_check(sd, token_h, desired, map, self, list, nlist, privs, privlen, &g, &s);
+    if (st) { tt_set_last_error(nt_to_win(st)); return FALSE; }
+    *granted = s ? 0 : g;
+    *status = !s;
+    if (s) tt_set_last_error(nt_to_win(s));
+    return TRUE;
+}
 static WINAPI void tt_MapGenericMask(DWORD *mask, const GENERIC_MAPPING_ *m)
 {
     if (!mask || !m) return;
-    if (*mask & 0x80000000) *mask |= m->GenericRead;
-    if (*mask & 0x40000000) *mask |= m->GenericWrite;
-    if (*mask & 0x20000000) *mask |= m->GenericExecute;
-    if (*mask & 0x10000000) *mask |= m->GenericAll;
-    *mask &= 0x0FFFFFFF;
+    *mask = map_generic(*mask, m);
 }
-/* DACL evaluation in ACE order against the token's user and groups (CheckTokenMembership) */
 static WINAPI BOOL tt_AccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
                                   DWORD *granted, BOOL *status)
 {
-    (void)privs;
-    DWORD kind = token_kind(token);
-    if (!kind) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if ((kind >> 8 & 0xFF) != 2) { tt_set_last_error(1309 /* ERROR_NO_IMPERSONATION_TOKEN */); return FALSE; }
-    if (!sd || !map || !granted || !status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (privlen && *privlen < 20) { *privlen = 20; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    void *owner = NULL, *dacl = NULL; sd_parts(sd, &owner, NULL, NULL, &dacl);
-    if (!owner) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return FALSE; }
-    bool max = desired & 0x02000000;
-    tt_MapGenericMask(&desired, map);
-    desired &= ~0x02000000u;
-    DWORD allowed = 0, denied = 0;
-    if (!(sd->Control & 0x4) || !dacl) allowed = map->GenericAll | 0x001F0000;   /* no DACL: everything */
-    else {
-        ACL_ *acl = (ACL_ *)dacl; BYTE *p = (BYTE *)(acl + 1);
-        for (WORD i = 0; i < acl->AceCount; i++, p += *(WORD *)(p + 2)) {
-            if (p[1] & 0x08 /* INHERIT_ONLY_ACE */) continue;
-            if (p[0] != 0 && p[0] != 1) continue;
-            BOOL member = FALSE;
-            if (!tt_CheckTokenMembership(token, p + 8, &member) || !member) continue;
-            DWORD m = *(DWORD *)(p + 4); tt_MapGenericMask(&m, map);
-            if (p[0] == 1) denied |= m & ~allowed; else allowed |= m & ~denied;
-        }
+    return access_check_win(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status);
+}
+static WINAPI BOOL tt_AccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
+                                        const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, BOOL *status)
+{
+    return access_check_win(sd, token, desired, map, self, list, nlist, privs, privlen, granted, status);
+}
+/* one result per element of the type list; an ACE for an element applies to the elements below it */
+static WINAPI BOOL tt_AccessCheckByTypeResultList(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
+                                                  const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, DWORD *status)
+{
+    if (!list || !nlist) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD g; BOOL s;
+    if (!access_check_win(sd, token, desired, map, self, list, nlist, privs, privlen, &g, &s)) return FALSE;
+    if (!granted || !status) { tt_set_last_error(998); return FALSE; }
+    TokRef tk(token);
+    for (DWORD i = 0; i < nlist; i++) {
+        const GUID *types[5]; int n = 0;
+        for (DWORD j = i + 1, lvl = list[i].Level + 1; j-- > 0 && n < 5; )   /* the element and its ancestors */
+            if (list[j].Level < lvl) { types[n++] = list[j].ObjectType; lvl = list[j].Level; }
+        ac_out r;
+        access_check(sd, tk.t, desired, map, self, types, n, r);
+        granted[i] = r.status ? 0 : r.granted;
+        status[i] = r.status ? nt_to_win(r.status) : 0;
     }
-    /* the owner may always read and change the DACL */
-    BOOL is_owner = FALSE;
-    if (tt_CheckTokenMembership(token, owner, &is_owner) && is_owner) allowed |= 0x00060000 /* READ_CONTROL | WRITE_DAC */ & ~denied;
-    if (max) { *granted = allowed; *status = allowed != 0; }
-    else { *granted = (desired & ~allowed) ? 0 : desired; *status = !(desired & ~allowed); }
-    if (!*status) tt_set_last_error(ERROR_ACCESS_DENIED);
     return TRUE;
+}
+static WINAPI NTSTATUS_S tt_NtAccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
+                                          DWORD *granted, NTSTATUS_S *status)
+{
+    return nt_access_check(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status);
+}
+static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
+                                                const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status)
+{
+    return nt_access_check(sd, token, desired, map, self, list, nlist, privs, privlen, granted, status);
+}
+/* NtPrivilegeCheck: PrivilegeCheck's NTSTATUS form */
+static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token, DWORD *set, BOOLEAN *result)
+{
+    BOOL r = FALSE;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_PrivilegeCheck(token, set, &r);
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (!ok) return e == ERROR_INVALID_HANDLE ? (NTSTATUS_S)0xC0000008 : e == 1346 ? (NTSTATUS_S)0xC00000A5 : e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED_ : (NTSTATUS_S)0xC0000005;
+    if (result) *result = (BOOLEAN)r;
+    return 0;
 }
 /* conditional ACEs need the binary condition encoding, which is not implemented */
 static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR type, DWORD mask, void *sid, WCHAR *cond, DWORD *rlen)
@@ -2470,6 +2702,8 @@ static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLE
     return 0;
 }
 TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege),
+    TT_X(NtAccessCheck), TT_X(NtAccessCheckByType), TT_X(NtPrivilegeCheck), { "ZwAccessCheck", (void *)tt_NtAccessCheck },
+    { "ZwAccessCheckByType", (void *)tt_NtAccessCheckByType }, { "ZwPrivilegeCheck", (void *)tt_NtPrivilegeCheck },
     { "ZwDuplicateToken", (void *)tt_NtDuplicateToken }, { "ZwAdjustPrivilegesToken", (void *)tt_NtAdjustPrivilegesToken })
 
 /* ------------------------------------------------------------------ hardware profile, shutdown */
@@ -2702,7 +2936,7 @@ TT_EXPORTS("advapi32", etw_control,
     TT_X(TraceQueryInformation), TT_X(TraceMessage), TT_X(TraceMessageVa))
 
 TT_EXPORTS("advapi32", security,
-    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
+    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
     TT_X(CheckTokenMembership), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),
