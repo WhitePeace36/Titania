@@ -942,7 +942,7 @@ static void test_fdi(void)
 /* ------------------------------------------------------------------ side-by-side assemblies */
 
 #define PRODUCT_ASM "{9A000000-0000-0000-0000-0000000000A1}"
-static void write_asm_package(const char *p)
+static void write_asm_package(const char *p, int evil)
 {
     MSIHANDLE db;
     char cab[MAX_PATH];
@@ -991,6 +991,11 @@ static void write_asm_package(const char *p)
         { "CPriv", "name", "Titania.Msi.Private" }, { "CPriv", "version", "1.0.0.0" }, { "CPriv", "type", "win32" }, { "CPriv", "processorArchitecture", "x86" } };
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
         sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', '%s', '%s')", names[i][0], names[i][1], names[i][2]);
+    if (evil) {   /* review 73b L3: a name that climbs out of WinSxS: C:\windows\winsxs\x86_x\..\..\..\ttevil_... is C:\windows\ttevil_... */
+        static const char *const ev[][2] = { { "name", "x\\..\\..\\..\\TTEVIL" }, { "version", "1.0.0.0" }, { "type", "win32" }, { "processorArchitecture", "x86" } };
+        for (unsigned i = 0; i < sizeof ev / sizeof ev[0]; i++)
+            sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('CNoName', '%s', '%s')", ev[i][0], ev[i][1]);
+    }
     for (int i = 0; sequence[i][0]; i++)
         if (strcmp(sequence[i][0], "SetByCA") && strcmp(sequence[i][0], "FailIfAsked") && strcmp(sequence[i][0], "SetMarkerData") && strcmp(sequence[i][0], "WriteMarker"))
             sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
@@ -1018,7 +1023,7 @@ static void test_assemblies(void)
 {
     char pkg[MAX_PATH], win[MAX_PATH], sxs[MAX_PATH], man[MAX_PATH], pf[MAX_PATH], p[MAX_PATH], name[MAX_PATH], text[512];
     path(pkg, "msi_asm.msi");
-    write_asm_package(pkg);
+    write_asm_package(pkg, 0);
     GetWindowsDirectoryA(win, MAX_PATH);
     snprintf(sxs, MAX_PATH, "%s\\winsxs", win); snprintf(man, MAX_PATH, "%s\\Manifests", sxs);
     ExpandEnvironmentStringsA("%ProgramFiles(x86)%\\TTASM", pf, MAX_PATH);
@@ -1052,6 +1057,14 @@ static void test_assemblies(void)
     CHECK(!find_one(sxs, "x86_titania.msi.assembly_*", NULL));
     snprintf(p, MAX_PATH, "%s\\x86_titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_1122334455667788\\ttup.dll", sxs); CHECK(!exists(p));
     snprintf(p, MAX_PATH, "%s\\ttnet.dll", pf); CHECK(!exists(p));
+    /* review 73b L3: identity values with path separators are not published (nor unpublished: deletes) anywhere */
+    write_asm_package(pkg, 1);
+    CHECKR(MsiInstallProductA(pkg, ""), 0);
+    char drive[4]; snprintf(drive, sizeof drive, "%.2s", win);   /* its files' directory climbs one more: C:\ttevil_... */
+    CHECK(!find_one(win, "ttevil*", NULL) && !find_one(drive, "ttevil*", NULL) && !find_one(man, "*ttevil*", NULL) && !find_one(sxs, "*ttevil*", NULL));
+    snprintf(p, MAX_PATH, "%s\\ttnoname.dll", pf); CHECK(exists(p));   /* an ordinary file, as without names */
+    CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
+    CHECK(!find_one(win, "ttevil*", NULL));
     DeleteFileA(pkg);
 }
 

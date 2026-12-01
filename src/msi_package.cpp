@@ -941,12 +941,23 @@ static UINT act_duplicate_files(Package *p, bool remove)
  * lookups match the identity. .NET assemblies (Attributes 0: the GAC) and private ones
  * (File_Application) are left to InstallFiles. */
 static ustr lower_ascii(ustr s) { for (auto &c : s) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32); return s; }
+/* review 73b L3: identity values become parts of WinSxS paths that are written and, at uninstall,
+ * deleted: letters, digits, '.', '_' and '-' only ('*' too for the language), and no "." or ".." */
+static bool asm_value_ok(const ustr &v, bool star)
+{
+    if (v == u"." || v == u"..") return false;
+    for (char16_t c : v)
+        if (!((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9') || c == u'.' || c == u'_' || c == u'-' || (star && c == u'*'))) return false;
+    return true;
+}
 static UINT act_assemblies(Package *p, bool remove)
 {
     if (!has_table(p, "MsiAssembly") || !has_table(p, "MsiAssemblyName")) return ERROR_SUCCESS;
     std::vector<Ptr<Record>> rows;
     query(p, "SELECT `Component_`, `File_Manifest`, `File_Application`, `Attributes` FROM `MsiAssembly`", rows);
-    ustr sxs = with_bs(p->prop(u"WindowsFolder")) + u"winsxs\\";
+    ustr win = p->prop(u"WindowsFolder");
+    if (win.empty()) { if (!rows.empty()) p->log("No WindowsFolder: side-by-side assemblies not published"); return ERROR_SUCCESS; }
+    ustr sxs = with_bs(win) + u"winsxs\\";
     for (auto &r : rows) {
         auto c = p->comps.find(r->str(1));
         if (c == p->comps.end() || !r->null(3) || r->null(4) || r->integer(4) != 1) continue;
@@ -958,6 +969,12 @@ static UINT act_assemblies(Package *p, bool remove)
         if (p->db->run(u"SELECT `Name`, `Value` FROM `MsiAssemblyName` WHERE `Component_` = ?", prm.get(), &names)) continue;
         for (auto &n : names) id[lower_ascii(n->str(1))] = n->str(2);
         if (id[u"name"].empty() || id[u"version"].empty()) { p->log("Assembly of component %s has no name or version: not published", u8(c->first).c_str()); continue; }
+        if (!asm_value_ok(id[u"name"], false) || !asm_value_ok(id[u"version"], false) || !asm_value_ok(id[u"publickeytoken"], false) ||
+            !asm_value_ok(id[u"processorarchitecture"], false) || !asm_value_ok(id[u"language"], true)) {
+            p->log("Assembly of component %s: its identity (%s) has characters a WinSxS name cannot have: not %s", u8(c->first).c_str(),
+                   u8(id[u"name"]).c_str(), remove ? "unpublished" : "published");
+            continue;
+        }
         ustr lang = id[u"language"].empty() || id[u"language"] == u"*" || lower_ascii(id[u"language"]) == u"neutral" ? ustr(u"none") : id[u"language"];
         ustr stem = lower_ascii(id[u"processorarchitecture"].empty() ? ustr(u"x86") : id[u"processorarchitecture"]) + u"_" + lower_ascii(id[u"name"]) + u"_" +
                     lower_ascii(id[u"publickeytoken"].empty() ? ustr(u"none") : id[u"publickeytoken"]) + u"_" + id[u"version"] + u"_" + lower_ascii(lang) + u"_";
