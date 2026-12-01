@@ -5,6 +5,7 @@
 extern "C" {
 __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
 __declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *, decltype(sizeof 0), unsigned long, unsigned long);
 int __cdecl strcmp(const char *, const char *);
 void *__cdecl malloc(decltype(sizeof 0));
 }
@@ -40,8 +41,45 @@ struct Poly { virtual ~Poly() {} int x = 1; };
 struct PolyD : Poly { int y = 2; };
 static Poly *volatile null_poly;
 
+/* objects whose vftable or locator lies in an unreadable page (stale pointers): __non_rtti_object, also
+ * inside __try (bug: the process died with SIGSEGV) */
+/* compilers treat typeid of a non-null object and pointer dynamic_casts as not throwing and set up no
+ * catch around them, so the helpers are called through pointers here */
+typedef const void *(__cdecl *rt_typeid_t)(void *);
+typedef void *(__cdecl *rt_dyn_t)(void *, long, const void *, const void *, int);
+static rt_typeid_t p_typeid, p_cast_void;
+static rt_dyn_t p_dyn;
+__declspec(noinline) static int typeid_of(Poly *p) { int r = 0; try { r = p_typeid(p) ? 1 : 5; } catch (RT_NS __non_rtti_object &e) { r = !strcmp(e.what(), "Access violation - no RTTI data!") ? 2 : 3; } catch (...) { r = 4; } return r; }
+__declspec(noinline) static int dyn_of(Poly *p) { int r = 0; try { r = p_dyn(p, 0, &typeid(Poly), &typeid(PolyD), 0) ? 1 : 5; } catch (RT_NS __non_rtti_object &) { r = 2; } return r; }
+__declspec(noinline) static int void_of(Poly *p) { int r = 0; try { r = p_cast_void(p) ? 1 : 5; } catch (RT_NS __non_rtti_object &) { r = 2; } return r; }
+__declspec(noinline) static int typeid_seh(Poly *p) { int r = 0; __try { r = typeid_of(p); } __except (1) { r = 100; } return r; }
+static void unreadable_rtti_tests(void)
+{
+#ifdef _WIN64
+    void *rt = GetModuleHandleA("vcruntime140.dll");
+#else
+    void *rt = GetModuleHandleA("msvcrt.dll");
+#endif
+    p_typeid = (rt_typeid_t)GetProcAddress(rt, "__RTtypeid"); p_cast_void = (rt_typeid_t)GetProcAddress(rt, "__RTCastToVoid");
+    p_dyn = (rt_dyn_t)GetProcAddress(rt, "__RTDynamicCast");
+    char *na = (char *)VirtualAlloc(nullptr, 0x10000, 0x3000, 1 /* PAGE_NOACCESS */);
+    CHECK(na != nullptr);
+    if (!na) return;
+    struct { void *vt; int x; } bad_vt = { na + 0x8000, 0 };            /* the vftable is unreadable */
+    static void *vt_bad_col[2]; vt_bad_col[0] = na + 0x100;              /* the locator is unreadable */
+    struct { void *vt; int x; } bad_col = { &vt_bad_col[1], 0 };
+    struct { void *vt; int x; } *gone = (decltype(gone))(na + 0x40);     /* the object itself is gone */
+    PolyD good;
+    CHECK(typeid_of(&good) == 1 && dyn_of(&good) == 1 && void_of(&good) == 1);
+    CHECK(typeid_of((Poly *)&bad_vt) == 2 && typeid_seh((Poly *)&bad_vt) == 2);
+    CHECK(typeid_of((Poly *)&bad_col) == 2 && dyn_of((Poly *)&bad_col) == 2 && void_of((Poly *)&bad_col) == 2);
+    CHECK(dyn_of((Poly *)&bad_vt) == 2 && void_of((Poly *)&bad_vt) == 2);
+    CHECK(typeid_of((Poly *)gone) == 2 && dyn_of((Poly *)gone) == 2);
+}
+
 static void rtti_throw_tests(void)
 {
+    unreadable_rtti_tests();
     int r = 0;                                            /* bug: these terminated the process */
     try { Poly *np = null_poly; (void)typeid(*np); } catch (RT_NS bad_typeid &e) { r = !strcmp(e.what(), TYPEID_NULL_MSG); }
     CHECK(r == 1);

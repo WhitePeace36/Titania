@@ -28,27 +28,12 @@ struct col_t { UINT signature; int offset; UINT cd_offset; UINT type_descriptor;
 struct hierarchy_t { UINT signature, attributes, count; UINT bases; };
 struct base_desc_t { UINT type_descriptor, num_contained; this_ptr_offsets where; UINT attributes; UINT hierarchy; };
 template <class T> const T *R(ULONG_PTR base, UINT v) { return (const T *)(base + v); }
-ULONG_PTR col_base(const col_t *c) { return (ULONG_PTR)c - c->self; }
 #else
 struct col_t { UINT signature; int offset; UINT cd_offset; const type_info_ *type_descriptor; const struct hierarchy_t *hierarchy; };
 struct hierarchy_t { UINT signature, attributes, count; const struct base_desc_t *const *bases; };
 struct base_desc_t { const type_info_ *type_descriptor; UINT num_contained; this_ptr_offsets where; UINT attributes; };
 #endif
 
-void *this_pointer(const this_ptr_offsets *off, void *obj)
-{
-    char *p = (char *)obj;
-    if (off->vbase_descr >= 0) { int *vbt = *(int **)(p + off->vbase_descr); p += off->vbase_descr + vbt[off->vbase_offset / (int)sizeof(int)]; }
-    return p + off->this_offset;
-}
-const type_info_ *col_type(const col_t *c)
-{
-#ifdef __x86_64__
-    return R<type_info_>(col_base(c), c->type_descriptor);
-#else
-    return c->type_descriptor;
-#endif
-}
 bool same_type(const type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->data.decorated, b->data.decorated); }
 
 void __attribute__((noreturn)) terminate_now()
@@ -175,60 +160,132 @@ void __attribute__((noreturn)) tt_rt_throw(bool std_ns, int what, const char *ms
 #endif
 enum { RT_TYPEID, RT_CAST, RT_NONRTTI };
 namespace {
-/* the locator of a polymorphic object, NULL when the object has none (no vftable or no RTTI in it:
- * Windows reads through the pointers and turns the access violation into __non_rtti_object) */
-const col_t *locator_checked(const void *vfptr_at)
+/* Fault-safe reads (tt_peek_word: no cost when the read succeeds, the fault handlers resume a faulting
+ * read in its fixup): typeid and dynamic_cast on a stale pointer, or on an object whose vftable or
+ * locator is unreadable, throw __non_rtti_object as Windows does from its __except around the reads
+ * (bug: such objects killed the process with SIGSEGV; only pointers below 64 KiB were caught). Called
+ * through inline assembly so the ms_abi callers do not save xmm6-15 for a SysV call. */
+inline bool peek_word(const void *p, size_t *out)
 {
-    const void *const *vt = *(const void *const *const *)vfptr_at;
-    if ((ULONG_PTR)vt < 0x10000) return nullptr;
-    const col_t *c = (const col_t *)vt[-1];
+    unsigned r;
 #ifdef __x86_64__
-    if (!c) { msvcp::init(); c = (const col_t *)vt[-1]; }          /* Titania's own classes: descriptors filled on first use */
+    const void *a = p; size_t *o = out;
+    __asm__ volatile("leaq -128(%%rsp), %%rsp\n\tcall tt_peek_word\n\tleaq 128(%%rsp), %%rsp" : "=a"(r), "+D"(a), "+S"(o) : : "memory", "cc");
+#else
+    __asm__ volatile("pushl %2\n\tpushl %1\n\tcall tt_peek_word\n\taddl $8, %%esp" : "=a"(r) : "r"(p), "r"(out) : "memory", "cc", "edx");
 #endif
-    return (ULONG_PTR)c < 0x10000 ? nullptr : c;
+    return r != 0;
+}
+/* n bytes at p into out (the last word overlaps instead of reading past the end) */
+bool peek_bytes(const void *p, void *out, size_t n)
+{
+    if ((ULONG_PTR)p < 0x10000) return false;
+    const char *s = (const char *)p; char *d = (char *)out;
+    size_t w;
+    for (size_t off = 0; off < n; off += sizeof w) {
+        size_t at = off + sizeof w <= n ? off : n - sizeof w;
+        if (!peek_word(s + at, &w)) return false;
+        memcpy(d + at, &w, sizeof w);
+    }
+    return true;
+}
+template <class T> bool peek(const void *p, T *out) { static_assert(sizeof(T) >= sizeof(size_t), ""); return peek_bytes(p, out, sizeof(T)); }
+bool peek_ptr(const void *p, const void **out) { size_t w; if ((ULONG_PTR)p < 0x10000 || !peek_word(p, &w)) return false; *out = (const void *)w; return true; }
+/* a type descriptor that can be compared: its first word and the start of its name are readable */
+bool td_readable(const type_info_ *t)
+{
+    size_t w;
+    return (ULONG_PTR)t >= 0x10000 && peek_word(t, &w) && peek_word(t->data.decorated, &w);
+}
+/* the object's locator, copied; false when the object has none or it cannot be read */
+bool locator_checked(const void *vfptr_at, col_t *c, ULONG_PTR *col_addr)
+{
+    const void *vt, *cp;
+    if (!peek_ptr(vfptr_at, &vt) || !peek_ptr((const void *const *)vt - 1, &cp)) return false;
+#ifdef __x86_64__
+    if (!cp) { msvcp::init(); if (!peek_ptr((const void *const *)vt - 1, &cp)) return false; }   /* Titania's own classes: filled on first use */
+#endif
+    if (!peek(cp, c)) return false;
+    *col_addr = (ULONG_PTR)cp;
+    return true;
+}
+const type_info_ *checked_col_type(const col_t *c, ULONG_PTR col_addr)
+{
+#ifdef __x86_64__
+    const type_info_ *t = R<type_info_>(col_addr - c->self, c->type_descriptor);
+#else
+    (void)col_addr;
+    const type_info_ *t = c->type_descriptor;
+#endif
+    return td_readable(t) ? t : nullptr;
+}
+/* this_pointer through a virtual base table that may be unreadable */
+bool checked_this_pointer(const this_ptr_offsets *off, char *complete, void **out)
+{
+    char *p = complete;
+    if (off->vbase_descr >= 0) {
+        const void *vbt; int disp[2];
+        if (!peek_ptr(p + off->vbase_descr, &vbt)) return false;
+        if (!peek_bytes((const char *)vbt + off->vbase_offset, disp, sizeof(size_t) > sizeof(int) ? sizeof(size_t) : sizeof(int))) return false;
+        p += off->vbase_descr + disp[0];
+    }
+    *out = p + off->this_offset;
+    return true;
 }
 #ifdef __x86_64__
 #define RT_FAIL(std_ns, what, msg, ret) do { tt_rt_throw(std_ns, what, msg); return ret; } while (0)
 #else
 #define RT_FAIL(std_ns, what, msg, ret) tt_rt_throw(std_ns, what, msg)
 #endif
+#define NONRTTI(STD, ret) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", ret)
 template <bool STD> WINAPI const type_info_ *rt_typeid(void *obj)
 {
     if (!obj) RT_FAIL(STD, RT_TYPEID, STD ? "Attempted a typeid of nullptr pointer!" : "Attempted a typeid of NULL pointer!", nullptr);
-    const col_t *c = locator_checked(obj);
-    if (!c) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", nullptr);
-    return col_type(c);
+    col_t c; ULONG_PTR ca;
+    const type_info_ *t = locator_checked(obj, &c, &ca) ? checked_col_type(&c, ca) : nullptr;
+    if (!t) NONRTTI(STD, nullptr);
+    return t;
 }
 template <bool STD> WINAPI void *rt_cast_to_void(void *obj)
 {
     if (!obj) return nullptr;
-    const col_t *c = locator_checked(obj);
-    if (!c) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", nullptr);
-    return (char *)obj - c->offset;
+    col_t c; ULONG_PTR ca;
+    if (!locator_checked(obj, &c, &ca)) NONRTTI(STD, nullptr);
+    return (char *)obj - c.offset;
 }
 template <bool STD> WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
 {
     (void)src;
     if (!obj) return nullptr;
     char *vfp = (char *)obj + vfdelta;
-    const col_t *c = locator_checked(vfp);
-    if (!c) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", nullptr);
-    char *complete = vfp - c->offset;
+    col_t c; ULONG_PTR ca;
+    if (!locator_checked(vfp, &c, &ca)) NONRTTI(STD, nullptr);
+    char *complete = vfp - c.offset;
+    hierarchy_t h;
 #ifdef __x86_64__
-    ULONG_PTR base = col_base(c);
-    const hierarchy_t *h = R<hierarchy_t>(base, c->hierarchy);
-    const UINT *bases = R<UINT>(base, h->bases);
-    for (UINT i = 0; i < h->count; i++) {
-        const base_desc_t *b = R<base_desc_t>(base, bases[i]);
-        if (same_type(R<type_info_>(base, b->type_descriptor), dst)) return this_pointer(&b->where, complete);
-    }
+    ULONG_PTR base = ca - c.self;
+    if (!peek(R<hierarchy_t>(base, c.hierarchy), &h)) NONRTTI(STD, nullptr);
+    const UINT *bases = R<UINT>(base, h.bases);
 #else
-    const hierarchy_t *h = c->hierarchy;
-    for (UINT i = 0; i < h->count; i++) {
-        const base_desc_t *b = h->bases[i];
-        if (same_type(b->type_descriptor, dst)) return this_pointer(&b->where, complete);
-    }
+    if (!peek(c.hierarchy, &h)) NONRTTI(STD, nullptr);
 #endif
+    for (UINT i = 0; i < h.count; i++) {
+        base_desc_t b; const type_info_ *t;
+#ifdef __x86_64__
+        UINT rv[2];
+        if (!peek_bytes(bases + i, rv, sizeof(size_t)) || !peek(R<base_desc_t>(base, rv[0]), &b)) NONRTTI(STD, nullptr);
+        t = R<type_info_>(base, b.type_descriptor);
+#else
+        const void *bp;
+        if (!peek_ptr(h.bases + i, &bp) || !peek(bp, &b)) NONRTTI(STD, nullptr);
+        t = b.type_descriptor;
+#endif
+        if (t != dst && !td_readable(t)) NONRTTI(STD, nullptr);
+        if (!same_type(t, dst)) continue;
+        void *r;
+        if (!checked_this_pointer(&b.where, complete, &r)) NONRTTI(STD, nullptr);
+        return r;
+    }
     if (is_ref) RT_FAIL(STD, RT_CAST, "Bad dynamic_cast!", nullptr);
     return nullptr;
 }
