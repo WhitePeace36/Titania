@@ -965,6 +965,18 @@ static void test_sync_objects(void)
             CHECK(st == (denied[i] == 0 ? ST_ACCESS_DENIED : 0x102));
             CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));   /* a same-access duplicate cannot wait either */
             SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(dup, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(dup);
+            /* bug: a duplicate made with an explicit access mask lost the restriction and could be waited on */
+            dup = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0xF0003, FALSE, 0));
+            SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(dup, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pNtWaitForKeyedEvent(dup, (void *)8, FALSE, &tmo) == 0x102);                     /* the mask asked for: wait and wake */
+            CloseHandle(dup); dup = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 2 /* KEYEDEVENT_WAKE */, FALSE, 0));
+            CHECK(pNtWaitForKeyedEvent(dup, (void *)8, FALSE, &tmo) == ST_ACCESS_DENIED && pNtReleaseKeyedEvent(dup, (void *)8, FALSE, &tmo) == 0x102);
+            CloseHandle(dup); dup = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0xF0003 | SYNCHRONIZE, FALSE, 0));
+            CHECK(WaitForSingleObject(dup, 0) == WAIT_OBJECT_0);                                   /* with SYNCHRONIZE asked for it waits */
             CloseHandle(dup); CloseHandle(h);
         }
         static const ACCESS_MASK allowed[] = { 0xF0003 | SYNCHRONIZE, SYNCHRONIZE, GENERIC_ALL | SYNCHRONIZE };

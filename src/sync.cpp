@@ -267,7 +267,13 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = tt_file_access(access);
         return true;
     }
-    if (o->type == TT_OBJ_CUSTOM && (opts & 2)) { *want = granted; return true; }   /* keyed events: DUPLICATE_SAME_ACCESS keeps the rights */
+    if (o->type == TT_OBJ_CUSTOM && granted) {   /* keyed events (the custom objects with tracked rights) */
+        extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
+        /* the same rights, or the requested mask by the type's mapping. Bug: a duplicate with an explicit mask
+         * was unrestricted, so it could be waited on without SYNCHRONIZE */
+        *want = (opts & 2) ? granted : tt_keyed_rights(access);
+        return true;
+    }
     if (o->type != TT_OBJ_MAPPING) return true;
     DWORD have = granted ? granted : 0xF001F;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }

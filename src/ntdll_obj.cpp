@@ -532,6 +532,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
 }
 } // namespace
 
+DWORD tt_keyed_rights(DWORD access) { return keyed_rights(access); }   /* DuplicateHandle (sync.cpp) */
 static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags)
 {
     if (!out) return ST_ACCESS_VIOLATION;
