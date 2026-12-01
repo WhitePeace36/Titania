@@ -764,7 +764,8 @@ static void test_robust_r2(void)
     SelectObject(dc, GetStockObject(BLACK_BRUSH));
     POINT tri[3] = { { 0, 0 }, { 30, 0 }, { 0, 30 } };
     t0 = GetTickCount();
-    SetViewportOrgEx(dc, 7, 0x7FFFFFFF, NULL); CHECK(Polygon(dc, tri, 3));
+    POINT low[3] = { { 0, 10 }, { 30, 10 }, { 0, 40 } };   /* device rows from 2^31 + 9 */
+    SetViewportOrgEx(dc, 7, 0x7FFFFFFF, NULL); CHECK(Polygon(dc, low, 3));
     SetViewportOrgEx(dc, 7, INT_MIN, NULL); CHECK(Polygon(dc, tri, 3));
     SetViewportOrgEx(dc, 0, 0, NULL);
     CHECK(GetTickCount() - t0 < 1000 && PX(p, 32, 7, 0) == 0xFFFFFF && PX(p, 32, 10, 5) == 0xFFFFFF);
@@ -1100,7 +1101,10 @@ int main(void)
         GRADIENT_RECT bad = { 0, 2 };
         clear(p, 64 * 64, 0);
         CHECK(!GradientFill(dc, tv, 2, &bad, 1, GRADIENT_FILL_RECT_H) && PX(p, 64, 0, 0) == 0);
-        CHECK(GradientFill(dc, tv, 2, &gr, 0, GRADIENT_FILL_RECT_H) && PX(p, 64, 0, 0) == 0);   /* nothing to fill */
+        /* no meshes: FALSE with ERROR_INVALID_PARAMETER, as Windows (Wine's gdi32 test_GdiGradientFill,
+         * which passes on Windows; this check expected TRUE before topic 87 reconciled the two) */
+        SetLastError(0xdeadbeef);
+        CHECK(!GradientFill(dc, tv, 2, &gr, 0, GRADIENT_FILL_RECT_H) && GetLastError() == ERROR_INVALID_PARAMETER && PX(p, 64, 0, 0) == 0);
         CHECK(!GradientFill(NULL, tv, 2, &gr, 1, GRADIENT_FILL_RECT_H));
         /* clipping: only the clip region */
         HRGN cr = CreateRectRgn(0, 0, 3, 3);
