@@ -375,7 +375,7 @@ static void run_jitter(HWND h, LONGLONG p100, int frames)
 static void test_hide_minimised(UINT hz, int modes);
 static LONGLONG wl_replaced(HWND h);
 static LONGLONG wl_state(HWND h);
-struct hid { int replaced; LONGLONG waiting, stale0; };
+struct hid { int replaced; LONGLONG waiting, stale0, deco; };
 static void hide_checked(HWND h, int modes, struct hid *r);
 static void show_checked(HWND h, int modes, const struct hid *r, int covered);
 static void test_show_hide_race(UINT hz, int modes);
@@ -559,6 +559,7 @@ static void hide_checked(HWND h, int modes, struct hid *r)
     r->replaced = (int)(b[9] - a[9]);
     r->waiting = b[14];
     r->stale0 = a[15];
+    r->deco = a[10] & 16;
     CHECK(r->replaced == (b[14] > 0));
     if (!modes) CHECK(r->replaced == 0 && b[14] == 0);
     CHECK((b[10] & 7) == 4);
@@ -571,6 +572,9 @@ static void check_mapped_ex(HWND h, int modes, int covered);
 static void show_checked(HWND h, int modes, const struct hid *r, int covered)
 {
     check_mapped_ex(h, modes, covered);
+    /* shown again as before, whichever way the hide went: the decoration object (with app_id,
+     * title, size limits: one helper makes all role objects) */
+    CHECK((wl_state(h) & 16) == r->deco);
     if (!r->replaced) return;
     LONGLONG v[16];
     hook(h, v);

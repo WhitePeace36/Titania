@@ -789,6 +789,7 @@ static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_
 static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120) { struct tt_wl_window *ww = ((tt_wl_window*)d); ww->scale = scale120 / 120.0; }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
+static void create_roles(struct tt_wl_window *ww);
 static void create_surfaces(struct tt_wl_window *ww)
 {
     if (ww->surface || !wl.ok) return;
@@ -797,6 +798,15 @@ static void create_surfaces(struct tt_wl_window *ww)
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
     pace_attach(ww);
+    create_roles(ww);
+    tt_milestone(TT_MS_WINDOW, "window");
+}
+/* The role objects of a toplevel surface, with everything they carry: app_id, title, the
+ * decoration mode, fixed size limits, fullscreen. At the first show and again after each hide
+ * (xdg needs new role objects to map again), whichever way the hide went (replace_surface or the
+ * same surface), so a window shown again looks as before. Under the lock. */
+static void create_roles(struct tt_wl_window *ww)
+{
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
     ww->top = xdg_surface_get_toplevel(ww->xdg);
@@ -808,7 +818,6 @@ static void create_surfaces(struct tt_wl_window *ww)
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
-    tt_milestone(TT_MS_WINDOW, "window");
     if (!ww->resizable) { xdg_toplevel_set_min_size(ww->top, ww->app_w, ww->app_h); xdg_toplevel_set_max_size(ww->top, ww->app_w, ww->app_h); }
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
@@ -1089,12 +1098,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
         if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
         if (queued) lost = replace_surface(ww);
-        else if (ww->surface) {
-            ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
-            xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
-            ww->top = xdg_surface_get_toplevel(ww->xdg);
-            xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
-        }
+        else if (ww->surface) create_roles(ww);
     }
     tt_window *w = ww->win;
     tt_wl_unlock();
