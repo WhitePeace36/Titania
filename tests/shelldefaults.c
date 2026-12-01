@@ -136,6 +136,23 @@ static void test_redirect(const char *exe)
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     CHECK(code == 0);
+    /* SHGFP_TYPE_DEFAULT: the default location, not the redirection (review F12) */
+    {
+        WCHAR prof[MAX_PATH], dflt[MAX_PATH], longp[MAX_PATH];
+        GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
+        swprintf(dflt, MAX_PATH, L"%ls\\Music", prof);
+        CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_DEFAULT, path) == S_OK && !wcscmp(path, dflt));
+        char pa[MAX_PATH];
+        CHECK(SHGetFolderPathA(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_DEFAULT, pa) == S_OK && strstr(pa, "\\Music") && !strstr(pa, "Redirected"));
+        /* NULL path: E_INVALIDARG, not a crash */
+        CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_CURRENT, NULL) == E_INVALIDARG);
+        CHECK(SHGetFolderPathA(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_CURRENT, NULL) == E_INVALIDARG);
+        /* a redirected path of 200 non-ASCII characters (more than 260 UTF-8 bytes) comes back whole */
+        wcscpy(longp, L"C:\\");
+        for (int i = 0; i < 200; i++) wcscat(longp, L"\x00e4");
+        CHECK(RegSetValueExW(k, L"My Music", 0, REG_SZ, (const BYTE *)longp, (DWORD)(wcslen(longp) + 1) * 2) == ERROR_SUCCESS);
+        CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_CURRENT, path) == S_OK && !wcscmp(path, longp));
+    }
     /* misuse: a DWORD where the path should be is not a path; the default applies */
     DWORD d = 5;
     CHECK(RegSetValueExW(k, L"My Music", 0, REG_DWORD, (const BYTE *)&d, 4) == ERROR_SUCCESS);

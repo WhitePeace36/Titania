@@ -274,7 +274,8 @@ static const char *shell_folder_name(int csidl, bool *common)
     return nullptr;
 }
 /* CSIDL -> default Windows location; base: an environment variable (or a literal path) plus a suffix */
-static bool folder_path(int csidl, char *out, size_t n)
+/* def: the default location (SHGFP_TYPE_DEFAULT), not a redirection in User Shell Folders */
+static bool folder_path(int csidl, char *out, size_t n, bool def = false)
 {
     static const struct { int id; const char *base, *sub; } map[] = {
         { 0x00, "USERPROFILE", "\\Desktop" },                                       /* CSIDL_DESKTOP */
@@ -325,7 +326,7 @@ static bool folder_path(int csidl, char *out, size_t n)
         if (e.id != (csidl & 0xFF)) continue;
         bool common = false;
         const char *name = shell_folder_name(e.id, &common);
-        if (!name || !shell_folder_value(common, name, out, n)) {
+        if (!name || def || !shell_folder_value(common, name, out, n)) {
             char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
             if (!v) return false;
             snprintf(out, n, "%s%s", v, e.sub);
@@ -340,18 +341,21 @@ static bool folder_path(int csidl, char *out, size_t n)
  * unknown numbers) and flags other than SHGFP_TYPE_CURRENT/DEFAULT are E_INVALIDARG */
 static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, LPWSTR path)
 {
-    (void)h; (void)tok; char p[MAX_PATH];
-    if (path) *path = 0;
-    if (f > 1 || !folder_path(csidl, p, sizeof p)) return E_INVALIDARG;
+    (void)h; (void)tok; char p[MAX_PATH * 4];   /* UTF-8: up to MAX_PATH characters (review F12: cut at 260 bytes) */
+    if (!path) return E_INVALIDARG;              /* review F12: wrote through NULL */
+    *path = 0;
+    if (f > 1 || !folder_path(csidl, p, sizeof p, f == 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt_utf8_to_utf16(p, -1, path, MAX_PATH);
+    path[MAX_PATH - 1] = 0;
     return S_OK;
 }
 static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, LPSTR path)
 {
     (void)h; (void)tok;
-    if (path) *path = 0;
-    if (f > 1 || !folder_path(csidl, path, MAX_PATH)) { if (path) *path = 0; return E_INVALIDARG; }
+    if (!path) return E_INVALIDARG;
+    *path = 0;
+    if (f > 1 || !folder_path(csidl, path, MAX_PATH, f == 1)) { *path = 0; return E_INVALIDARG; }
     if (csidl & 0x8000) ensure_dir(path);
     return S_OK;
 }
