@@ -418,7 +418,7 @@ static void prefix_init(void)
     if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
     mkdirs(p);
     tt_prefix = realpath(p, NULL);
-    bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/vcredist.cpp) */
+    bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/redist.cpp) */
     for (const char *f : { "system.reg", "user.reg", "registry.gen", "vcredist.state" }) {
         snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);
         if (!access(buf, F_OK)) fresh = false;
@@ -444,7 +444,7 @@ static void prefix_init(void)
     tt_fonts_dir_sync();
     extern void tt_builtin_programs_install(const char *prefix);
     tt_builtin_programs_install(tt_prefix);
-    extern void tt_vcredist_prefix_hook(const char *prefix, bool fresh);   /* src/vcredist.cpp */
+    extern void tt_vcredist_prefix_hook(const char *prefix, bool fresh);   /* src/redist.cpp */
     tt_vcredist_prefix_hook(tt_prefix, fresh);
 }
 
@@ -2175,7 +2175,8 @@ int main(int argc, char **argv)
             tt_vcredist_cache_clean();
             return tt_image_cache_clean();
         }
-        else if (!strcmp(argv[ai], "--install-vcredist") || !strcmp(argv[ai], "--vcredist-job")) {
+        else if (!strcmp(argv[ai], "--install-vcredist") || !strcmp(argv[ai], "--vcredist-job") || !strcmp(argv[ai], "--install-redist") ||
+                 !strcmp(argv[ai], "--list-redist")) {
             extern int tt_vcredist_main(int argc, char **argv, int ai);
             return tt_vcredist_main(argc, argv, ai);
         }
@@ -2211,6 +2212,8 @@ int main(int argc, char **argv)
                         "       titania --check-exports         (list names two builtin tables export for one DLL)\n"
                         "       titania --clean-cache           (delete the image cache and cached installers, ~/.cache/titania)\n"
                         "       titania --install-vcredist [PFX] (install Microsoft's Visual C++ runtime into PFX)\n"
+                        "       titania --install-redist IDS|all [PFX] (install the named redistributables into PFX)\n"
+                        "       titania --list-redist [PFX]     (the redistributables Titania can install, and their state in PFX)\n"
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
                         "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"

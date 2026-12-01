@@ -734,29 +734,58 @@ shipped with the program (or in `TITANIA_DLL_PATH`, the prefix) still loads as a
 `ucrtbase` stays builtin: the base layer (ntdll, kernel32, ucrtbase, SEH) is what Microsoft's C++
 runtime runs on.
 
-**Microsoft's redistributable** (`src/vcredist.cpp`). Titania installs the real VC++ 2015-2022 runtime
-into prefixes and never ships it: once per new prefix (no registry hive yet) `prefix_init` starts a
-detached job (`titania --vcredist-job`, double fork, its own session; the program does not wait), and
-`titania --install-vcredist [prefix]` runs the same in the foreground. The job fetches
-`aka.ms/vs/17/release/vc_redist.{x64,x86}.exe` with the host's `curl` (https only, generic User-Agent)
-into `$XDG_CACHE_HOME/titania/redist`, and nothing runs before `tt_authenticode_check_file`
-(`src/crypto.cpp`: WinVerifyTrust's image-hash and signer checks plus a chain that must end at the
-compiled-in Microsoft Root Certificate Authority 2011, code-signing usage, signer Microsoft
-Corporation; validity periods are not checked because the signatures are timestamped) accepts the
-file. Cached installers are reused across prefixes, re-verified before every run, compared with
-Microsoft's link after a week (its redirect names the file's SHA-256, so a HEAD request tells whether a
-newer one exists) and used as they are when offline. The installers then run in the prefix as on
-Windows: `vc_redist.<arch>.exe /install /quiet /norestart /log C:\windows\temp\vcredist_<arch>.log`, a
-WiX Burn bundle (32-bit, so the 32-bit runtime is needed) that caches itself in `C:\ProgramData\Package
-Cache`, registers the bundle and runs its Windows Installer packages through Titania's `msi.dll`. The
-result is checked the way installers check it: the exit code (Burn's log has all 32 bits; a Linux
-exit status keeps 8), `HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{x64,x86}` with
-`Installed`=1 and the DLLs in `system32` and `SysWOW64`. `<prefix>/vcredist.state` records
-pending/installed/failed with the reason (flock on `vcredist.lock` keeps one job per prefix); a failed
-automatic install prints one line and is retried at a later start (after a day, five attempts at most);
-`TITANIA_VCREDIST=0` turns the automatic install off. Without it (offline, no curl, refused signature)
-programs keep using the builtins. The registry has a single view (no `WOW6432Node` redirection), so the
-x86 and x64 keys and both bundles' uninstall entries sit side by side in it.
+**Redistributables** (`src/redist.cpp`). Titania installs Microsoft's real runtimes into prefixes and
+never ships them. The code is one generic installer driven by a table: each row of `ENTRIES` is one
+redistributable and holds everything that is specific to it.
+
+| field | meaning |
+|---|---|
+| `id`, `label`, `version` | the name on the command line and in file and variable names; a pinned installer's version (NULL: the file version of whatever the link serves) |
+| `src[x64, x86]` | URL and SHA-256 per architecture (no URL: not for that architecture; no SHA-256: a link to the latest build) |
+| `roots`, `signer` | the compiled-in roots its Authenticode chain may end at, and what the signer's subject must contain |
+| `triggers` | DLL names (`msvcp100`, `mfc100*`): the loader not finding one starts the install |
+| `new_prefix` | install into every new prefix |
+| `args`, `log_opt`, `burn` | the silent command line, the option taking a log file, whether the log is Burn's (it has the 32-bit exit code; a Linux exit status keeps 8 bits) |
+| `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`) |
+| `cache_stem`, `state_stem` | file names in the cache and in the prefix |
+
+Adding a redistributable (DirectX, .NET, MSXML, ...) is adding a row (and a root, when its signer chains
+elsewhere); nothing below the table knows an entry by name. What the generic part does, for any entry:
+
+- *Obtain*: the host's `curl` (https only, generic User-Agent) fetches the URL into
+  `$XDG_CACHE_HOME/titania/redist/<cache_stem>.<arch>.exe`. Nothing runs before the file has the pinned
+  SHA-256 (when the entry has one) and `tt_authenticode_check_file` (`src/crypt_msg.cpp`: WinVerifyTrust's
+  image-hash and signer checks plus a chain that must end at one of the entry's roots, code-signing
+  usage; validity periods are not checked because the signatures are timestamped) accepts it and names
+  the entry's signer. Cached installers are shared by all prefixes and re-verified before every run. A
+  pinned file is final; an unpinned one is compared with Microsoft's link after a week (its redirect
+  names the file's SHA-256, so a HEAD request tells whether a newer one exists) and used as it is when
+  offline. `TITANIA_REDIST_URL_<ID>_<X64|X86>` and `TITANIA_REDIST_SHA256_<ID>_<ARCH>` replace URL and
+  pin (the tests' fixtures; `TITANIA_VCREDIST_TEST_ROOT` replaces the roots).
+- *Install*: `titania <installer> <args>` in the prefix with `TITANIA_VCREDIST=0`, x64 then x86; an
+  architecture whose checks already hold at the installer's version is skipped. Success is an exit
+  code of 0/3010/1641/1638 and the entry's checks.
+- *State*: `<prefix>/<state_stem>.state` records pending/installed/failed with attempts and the reason,
+  `<state_stem>.log` the job's output; flock on `<prefix>/vcredist.lock` serialises all installs of a
+  prefix (installers do not run side by side). A failed automatic install is retried after a day, five
+  attempts at most.
+- *When*: `titania --install-redist ID[,ID...]|all [prefix]` in the foreground (`--list-redist` shows ids
+  and state); entries with `new_prefix` once per new prefix (no registry hive yet) from `prefix_init`, as
+  a detached job (`titania --vcredist-job PREFIX [ID]`, double fork, its own session; the program does
+  not wait); entries with `triggers` when the loader misses one of their DLLs (`tt_redist_dll_missing`).
+  `TITANIA_VCREDIST=0` turns everything automatic off.
+
+The VC++ 2015-2022 runtime is the entry `vc2015` (`new_prefix`; `titania --install-vcredist [prefix]`,
+`vcredist.state`, `vcredist.log` and `TITANIA_VCREDIST_URL_X64/_X86` are its names from before the
+table): `aka.ms/vs/17/release/vc_redist.{x64,x86}.exe`, signed under Microsoft Root Certificate
+Authority 2011, run as `vc_redist.<arch>.exe /install /quiet /norestart /log
+C:\windows\temp\vcredist_<arch>.log`, a WiX Burn bundle (32-bit, so the 32-bit runtime is needed) that
+caches itself in `C:\ProgramData\Package Cache`, registers the bundle and runs its Windows Installer
+packages through Titania's `msi.dll`. Its checks are
+`HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{x64,x86}` with `Installed`=1 and the DLLs in
+`system32` and `SysWOW64`. Without it (offline, no curl, refused signature) programs keep using the
+builtins. The registry has a single view (no `WOW6432Node` redirection), so the x86 and x64 keys and
+both bundles' uninstall entries sit side by side in it.
 
 The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
 msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C

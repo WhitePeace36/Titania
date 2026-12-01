@@ -1,5 +1,5 @@
 #!/bin/sh
-# The VC++ redistributable logic of src/vcredist.cpp without network: download (file:// URLs),
+# The redistributable framework of src/redist.cpp (with its VC++ 2015-2022 entry) without network: download (file:// URLs),
 # Authenticode check against a test root (TITANIA_VCREDIST_TEST_ROOT), cache, install, state,
 # the automatic background install of a new prefix, retries and --clean-cache. The installers are
 # tests/vcredist_fake.c signed by tests/authenticode_sign.py. Run from the repository root:
@@ -107,6 +107,38 @@ out=$(TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" 2>&1)
 ck "old failure: retried" 'printf "%s" "$out" | grep -q "retrying the install"'
 i=0; while [ $i -lt 150 ] && ! state "$P" installed 2>/dev/null; do sleep 0.2; i=$((i+1)); done
 ck "retry installs" 'state "$P" installed && grep -q "^attempts=2$" "$P/vcredist.state"'
+
+# the table behind it (src/redist.cpp): entries by id, the generic URL and SHA-256 variables
+out=$("$R" --list-redist "$T/p1" 2>&1); rc=$?
+ck "--list-redist names the entries and their state" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "^vc2015 *Microsoft Visual C++ 2015-2022 runtime: installed x64 14.99.12345, x86 14.99.12345$"'
+out=$("$R" --list-redist "$T/nosuchprefix" 2>&1)
+ck "--list-redist of a prefix without it (and it creates nothing)" 'printf "%s" "$out" | grep -q "^vc2015 .*: not installed$" && [ ! -e "$T/nosuchprefix" ]'
+out=$("$R" --install-redist nosuch "$T/pn" 2>&1); rc=$?
+ck "--install-redist with an unknown id: usage error, nothing touched" '[ $rc -eq 2 ] && printf "%s" "$out" | grep -q "no redistributable is called \"nosuch\"" && [ ! -e "$T/pn" ]'
+out=$("$R" --install-redist vc2015,nosuch "$T/pn" 2>&1); rc=$?
+ck "one unknown id in a list: nothing is installed" '[ $rc -eq 2 ] && [ ! -e "$T/pn" ]'
+out=$("$R" --install-redist 2>&1); rc=$?
+ck "--install-redist without an id" '[ $rc -eq 2 ] && printf "%s" "$out" | grep -q "usage: titania --install-redist"'
+rm -rf "$C"; unset TITANIA_VCREDIST_URL_X64 TITANIA_VCREDIST_URL_X86
+export TITANIA_REDIST_URL_VC2015_X64="file://$S/good.exe" TITANIA_REDIST_URL_VC2015_X86="file://$S/good.exe"
+sum=$(sha256sum "$S/good.exe" | cut -c1-64)
+P=$T/g1; "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
+ck "--install-redist vc2015 with TITANIA_REDIST_URL_VC2015_*" '[ $rc -eq 0 ] && grep -q "runtime is installed (x64 14.99.12345, x86 14.99.12345)" "$T/out" && state "$P" installed && reg "$P" X86'
+# a pinned SHA-256: the wrong file is refused before the signature is even looked at, the right one passes
+rm -rf "$C"; P=$T/g2
+TITANIA_REDIST_SHA256_VC2015_X64=$(printf %064d 0) "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
+ck "a file that does not have the pinned SHA-256 is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/vc_redist.x64.exe" ] && [ ! -e "$P/drive_c/vcfake_x64.txt" ] && state "$P" failed'
+TITANIA_REDIST_SHA256_VC2015_X64=$sum TITANIA_REDIST_SHA256_VC2015_X86=$sum "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
+ck "the pinned file installs" '[ $rc -eq 0 ] && state "$P" installed && grep -q "^attempts=2$" "$P/vcredist.state"'
+# a pinned cache entry is never re-checked against the link (its file cannot change), however old it is
+sed -i 's/^checked=.*/checked=1000/' "$C/vc_redist.x64.exe.meta" "$C/vc_redist.x86.exe.meta"
+P=$T/g3; TITANIA_REDIST_URL_VC2015_X64="file://$S/missing.exe" TITANIA_REDIST_SHA256_VC2015_X64=$sum TITANIA_REDIST_SHA256_VC2015_X86=$sum \
+    "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
+ck "pinned cache: used without a re-check" '[ $rc -eq 0 ] && grep -q "x64: using the cached installer .*(version 14.99.12345.0)$" "$T/out" && ! grep -q "not re-checked" "$T/out"'
+# a cached file that no longer matches a (new) pin is thrown away and fetched again
+P=$T/g4; TITANIA_REDIST_SHA256_VC2015_X64=$(printf %064d 1) "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
+ck "cache against the pin" '[ $rc -ne 0 ] && grep -q "x64: the cached installer is damaged (the file does not have the expected SHA-256" "$T/out" && [ ! -e "$P/drive_c/vcfake_x64.txt" ]'
+urls good.exe; unset TITANIA_REDIST_URL_VC2015_X64 TITANIA_REDIST_URL_VC2015_X86
 
 # --clean-cache removes the installers too
 [ -f "$C/vc_redist.x64.exe" ] || inst "$T/p5"

@@ -37,7 +37,7 @@ skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 
 # The shared test prefix runs the builtin C++ runtime. A titania started outside this runner (no
 # TITANIA_VCREDIST=0) on a fresh test prefix installs Microsoft's msvcp140/vcruntime140 into it in
-# the background (src/vcredist.cpp), and every later run tested those instead: crtext, crtconf and
+# the background (src/redist.cpp), and every later run tested those instead: crtext, crtconf and
 # msvcp failed on Microsoft's DLLs. A test prefix under the build directory is thrown away then
 # (after the background install, if one is still running, has finished); any other prefix is
 # only reported. The vcredist tests use prefixes of their own.

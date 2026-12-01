@@ -1,6 +1,6 @@
 #!/bin/sh
 # Host processes Titania leaves running after the program ends are detached from the program's
-# terminal and pipes: the background VC++ redistributable install of a new prefix (src/vcredist.cpp)
+# terminal and pipes: the background VC++ redistributable install of a new prefix (src/redist.cpp)
 # and the desktop handler ShellExecute starts for URLs and documents (xdg-open, src/shell_ext.cpp).
 # Bug: both inherited stdout/stderr, so `titania app.exe | cat` lasted until they ended and their
 # output came after the shell prompt. The install uses tests/vcredist_fake.c (slow, then failing:

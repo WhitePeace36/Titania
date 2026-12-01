@@ -1,38 +1,47 @@
 /*
- * Microsoft's Visual C++ 2015-2022 redistributable in Titania prefixes.
+ * Redistributables: Microsoft's own runtime installers, run in Titania prefixes on demand.
  *
- * MSVC-built programs run on Microsoft's own msvcp140/vcruntime140/concrt140 when the prefix has
- * them (the loader prefers native files for these, src/loader.cpp); Titania's builtin C++ runtime
- * is the fallback. Titania never ships Microsoft's files: it downloads the official installers at
- * run time and runs them in the prefix as Windows would.
+ * Titania never ships Microsoft's files. Where a program is better off on the real runtime (the
+ * loader prefers native files for these DLLs, src/loader.cpp), Titania downloads the official
+ * installer at run time, verifies it and runs it silently in the prefix, as on Windows. Everything
+ * about one redistributable is a row of ENTRIES below (id, label, version, per-architecture URL and
+ * SHA-256, trusted roots and signer, the DLL names that ask for it, the silent command line, what
+ * must be in the prefix afterwards, whether new prefixes get it): a new redistributable is a new
+ * row, the code under the table does not know any of them.
  *
- *   titania --install-vcredist [PREFIX]   download (or take from the cache), verify and install the
- *                                         x64 and x86 runtimes into PREFIX (default: TITANIA_PREFIX
- *                                         or the default prefix), in the foreground with progress
- *   automatically                         once per new prefix (no system.reg yet), in the background:
- *                                         the program starts at once and uses the builtins until
- *                                         the install is done. A failed attempt is retried at a
- *                                         later start (a day later, at most 5 attempts)
- *   TITANIA_VCREDIST=0                    no automatic install
+ *   titania --install-vcredist [PREFIX]   the VC++ 2015-2022 runtime (entry vc2015) into PREFIX
+ *                                         (default: TITANIA_PREFIX or the default prefix), in the
+ *                                         foreground with progress
+ *   titania --install-redist ID[,ID...]|all [PREFIX]   the same for any entries
+ *   titania --list-redist [PREFIX]        the entries and their state in PREFIX
+ *   automatically                         entries marked for new prefixes: once per new prefix (no
+ *                                         system.reg yet), in the background: the program starts at
+ *                                         once and uses the builtins until the install is done. A
+ *                                         failed attempt is retried at a later start (a day later,
+ *                                         at most 5 attempts)
+ *   TITANIA_VCREDIST=0                    no automatic install of anything
  *
- * Download: the host's curl fetches https://aka.ms/vs/17/release/vc_redist.{x64,x86}.exe (generic
- * User-Agent, https only; TITANIA_VCREDIST_URL_X64/_X86 name another location). Before anything
- * runs, the file's Authenticode signature must check out and chain to Microsoft's code-signing root
- * (Microsoft Root Certificate Authority 2011, compiled in; tt_authenticode_check_file in
- * src/crypto.cpp) with Microsoft Corporation as the signer. Verified installers are cached in
- * $XDG_CACHE_HOME/titania/redist (with a .meta file: sha256, version, last check) and shared by all
- * prefixes; a cached file is re-checked against Microsoft's link after a week (the link redirects to
- * a URL naming the file's SHA-256, so a HEAD request is enough) and used as it is when offline.
+ * Download: the host's curl fetches the entry's URL (generic User-Agent, https only;
+ * TITANIA_REDIST_URL_<ID>_<X64|X86> names another location, for vc2015 also
+ * TITANIA_VCREDIST_URL_X64/_X86). Before anything runs, the file must have the entry's SHA-256
+ * (entries whose file never changes pin it; TITANIA_REDIST_SHA256_<ID>_<ARCH> replaces the pin, "-"
+ * drops it) and its Authenticode signature must check out, chain to one of the entry's roots
+ * (Microsoft's code-signing roots, compiled in; tt_authenticode_check_file in src/crypt_msg.cpp) and
+ * name the entry's signer. Verified installers are cached in $XDG_CACHE_HOME/titania/redist (with a
+ * .meta file: sha256, version, last check) and shared by all prefixes. An unpinned entry (vc2015: a
+ * link to the latest build) is re-checked against Microsoft's link after a week (the link redirects
+ * to a URL naming the file's SHA-256, so a HEAD request is enough) and used as it is when offline.
  * `titania --clean-cache` removes them.
  *
- * Install: `titania vc_redist.<arch>.exe /install /quiet /norestart /log ...` in the prefix (a WiX
- * Burn bundle running Windows Installer packages), x64 first; a prefix whose runtime is already at
- * least the cached version is skipped. Success means exit code 0/3010/1641/1638, the DLLs in
- * system32 (x64) and SysWOW64 (x86) and HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>
- * with Installed=1. State: <prefix>/vcredist.state (state=pending|installed|failed, time, attempts,
- * version, reason), serialised by flock on <prefix>/vcredist.lock; the log is <prefix>/vcredist.log,
- * the installers' own logs are C:\windows\temp\vcredist_<arch>.log. The background job is detached
- * from the program's terminal and pipes (spawn_job): everything it says goes to vcredist.log.
+ * Install: `titania <installer> <the entry's arguments>` in the prefix, x64 first; an architecture
+ * whose checks already hold (at the installer's version or newer) is skipped. Success means exit
+ * code 0/3010/1641/1638 and the entry's checks: registry keys with a value of 1 (the detection keys
+ * installers look at), files in system32 (x64) / SysWOW64 (x86). State per entry:
+ * <prefix>/<state>.state (state=pending|installed|failed, time, attempts, version, reason; vc2015
+ * keeps the name vcredist.state), all installs of a prefix serialised by flock on
+ * <prefix>/vcredist.lock; the log is <prefix>/<state>.log, the installers' own logs are
+ * C:\windows\temp\<state>_<arch>.log. A background job is detached from the program's terminal and
+ * pipes (spawn_job): everything it says goes to the log.
  */
 #include "titania.h"
 #include <openssl/evp.h>
@@ -60,7 +69,7 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
 
 namespace {
 
-constexpr time_t RECHECK_SECS = 7 * 86400;   /* a cached installer is compared with Microsoft's link after a week */
+constexpr time_t RECHECK_SECS = 7 * 86400;   /* an unpinned cached installer is compared with Microsoft's link after a week */
 constexpr time_t RETRY_SECS = 86400;         /* a failed automatic install is retried a day later */
 constexpr time_t STALE_PENDING_SECS = 2 * 3600;   /* "pending" without a running job: the job died */
 constexpr int MAX_ATTEMPTS = 5;
@@ -377,23 +386,100 @@ const char *trust_text(long r)
     }
     return "its signature is not valid";
 }
-/* the Authenticode signature chains to Microsoft's root and names Microsoft Corporation as signer.
- * TITANIA_VCREDIST_TEST_ROOT (a PEM file) replaces the root, for the tests' fixtures. */
-bool verify(const std::string &path, std::string &why)
+
+/* ------------------------------------------------------------------ the table */
+
+enum : unsigned { ROOT_MS_2011 = 1, ROOT_MS_2001 = 2 };
+struct Root { unsigned bit; const char *pem; size_t len; };
+const Root ROOTS[] = {
+    { ROOT_MS_2011, MS_ROOT_2011, sizeof MS_ROOT_2011 - 1 },
+};
+
+/* what an installed entry leaves in the prefix, per architecture (%ARCH% is x64 or x86):
+ *   CHK_REG   a = key under HKLM, b = a DWORD value that must be 1; the key's "Version" string, when
+ *             it has one, is the installed version
+ *   CHK_FILE  a = a file in the architecture's system directory (system32 / SysWOW64)
+ *   CHK_SXS   a = a side-by-side assembly ("microsoft.vc90.crt") of at least the entry's version in
+ *             C:\windows\winsxs, with its manifest in winsxs\Manifests; b = a file it must hold */
+enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS };
+struct Check { CheckKind kind; const char *a, *b; };
+struct Source { const char *url, *sha256; };   /* sha256: NULL for a link whose target changes */
+
+struct Entry {
+    const char *id;          /* "vc2015": the command line, environment variable and file names */
+    const char *label;       /* "Microsoft Visual C++ 2015-2022 runtime" */
+    const char *name;        /* in a sentence: "the Microsoft Visual C++ runtime" */
+    const char *poss;        /* "Microsoft's Visual C++ runtime" */
+    const char *version;     /* of a pinned installer; NULL: the installer's own file version */
+    Source src[2];           /* x64, x86; a NULL url: not for this architecture */
+    unsigned roots;          /* ROOT_* the signature may chain to */
+    const char *signer;      /* must be in the signer's subject */
+    const char *triggers;    /* DLL names (lowercase, no extension, a trailing * matches the rest), space separated:
+                                a program asking for one that is not in the prefix starts the install */
+    const char *args;        /* the silent command line */
+    const char *log_opt;     /* the option that takes a log file, or NULL */
+    bool burn;               /* a WiX Burn bundle: its log has the whole exit code */
+    bool new_prefix;         /* installed into every new prefix */
+    Check checks[6];
+    const char *cache_stem;  /* cache file: <stem>.<arch>.exe */
+    const char *state_stem;  /* <prefix>/<stem>.state, .log; C:\windows\temp\<stem>_<arch>.log */
+    const char *fallback;    /* what programs do without it (the failure message) */
+    const char *retry;       /* the command that retries, before the prefix */
+};
+
+const Entry ENTRIES[] = {
+    { "vc2015", "Microsoft Visual C++ 2015-2022 runtime", "the Microsoft Visual C++ runtime", "Microsoft's Visual C++ runtime", nullptr,
+      { { "https://aka.ms/vs/17/release/vc_redist.x64.exe", nullptr }, { "https://aka.ms/vs/17/release/vc_redist.x86.exe", nullptr } },
+      ROOT_MS_2011, "/O=Microsoft Corporation", nullptr, "/install /quiet /norestart", "/log", true, true,
+      { { CHK_REG, "software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcp140.dll", nullptr },
+        { CHK_FILE, "vcruntime140.dll", nullptr } },
+      "vc_redist", "vcredist", "Programs use Titania's builtin C++ runtime", "titania --install-vcredist" },
+};
+constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
+
+const Entry *entry_by_id(const char *id)
 {
-    std::vector<unsigned char> root;
+    for (const Entry &e : ENTRIES) if (!strcasecmp(e.id, id)) return &e;
+    return nullptr;
+}
+bool trigger_match(const char *triggers, const char *lname)
+{
+    for (const char *p = triggers; p && *p;) {
+        const char *e = strchr(p, ' ');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n && p[n - 1] == '*' ? !strncmp(lname, p, n - 1) : (strlen(lname) == n && !strncmp(lname, p, n))) return true;
+        p = e ? e + 1 : nullptr;
+    }
+    return false;
+}
+std::string upper(std::string s) { for (char &c : s) c = (char)toupper((unsigned char)c); return s; }
+
+/* ------------------------------------------------------------------ verification */
+
+/* the entry's SHA-256 pin, then the Authenticode signature: it chains to one of the entry's roots and
+ * names the entry's signer. TITANIA_VCREDIST_TEST_ROOT (a PEM file) replaces the roots, for the
+ * tests' fixtures. sum: the file's SHA-256 when the caller has it already. */
+bool verify(const Entry &e, const std::string &path, const std::string &pin, const std::string &sum, std::string &why)
+{
+    if (!pin.empty() && strcasecmp((sum.empty() ? sha256_file(path) : sum).c_str(), pin.c_str())) {
+        why = "the file does not have the expected SHA-256 (" + pin + ")";
+        return false;
+    }
+    std::vector<std::vector<unsigned char>> ders;
     if (const char *t = getenv("TITANIA_VCREDIST_TEST_ROOT")) {
         std::string pem;
-        if (read_text(t, pem)) root = pem_to_der(pem.data(), pem.size());
-    } else root = pem_to_der(MS_ROOT_2011, sizeof MS_ROOT_2011 - 1);
-    if (root.empty()) { why = "the trusted root certificate could not be read"; return false; }
-    const unsigned char *roots[1] = { root.data() };
-    size_t lens[1] = { root.size() };
+        if (read_text(t, pem)) ders.push_back(pem_to_der(pem.data(), pem.size()));
+    } else
+        for (const Root &r : ROOTS) if (e.roots & r.bit) ders.push_back(pem_to_der(r.pem, r.len));
+    std::vector<const unsigned char *> roots; std::vector<size_t> lens;
+    for (const auto &d : ders) if (!d.empty()) { roots.push_back(d.data()); lens.push_back(d.size()); }
+    if (roots.empty()) { why = "the trusted root certificate could not be read"; return false; }
     char subject[512];
-    long r = tt_authenticode_check_file(path.c_str(), roots, lens, 1, subject, sizeof subject);
+    long r = tt_authenticode_check_file(path.c_str(), roots.data(), lens.data(), (int)roots.size(), subject, sizeof subject);
     if (r) { why = std::string("the signature check failed: ") + trust_text(r); return false; }
-    if (!strstr(subject, "/O=Microsoft Corporation")) {
-        why = std::string("the signature check failed: the signer is not Microsoft Corporation (") + subject + ")";
+    if (!strstr(subject, e.signer)) {
+        const char *who = strstr(e.signer, "/O=") == e.signer ? e.signer + 3 : e.signer;
+        why = std::string("the signature check failed: the signer is not ") + who + " (" + subject + ")";
         return false;
     }
     return true;
@@ -401,11 +487,28 @@ bool verify(const std::string &path, std::string &why)
 
 /* ------------------------------------------------------------------ download and cache */
 
-std::string url_for(const char *arch)
+std::string env_for(const Entry &e, const char *what, int ai)
 {
-    const char *e = getenv(!strcmp(arch, "x64") ? "TITANIA_VCREDIST_URL_X64" : "TITANIA_VCREDIST_URL_X86");
-    if (e && *e) return e;
-    return std::string("https://aka.ms/vs/17/release/vc_redist.") + arch + ".exe";
+    std::string n = "TITANIA_REDIST_" + std::string(what) + "_" + upper(e.id) + "_" + upper(ARCHS[ai]);
+    const char *v = getenv(n.c_str());
+    return v ? v : "";
+}
+std::string url_for(const Entry &e, int ai)
+{
+    std::string v = env_for(e, "URL", ai);
+    if (!v.empty()) return v;
+    if (!strcmp(e.id, "vc2015")) {   /* the names from before the table */
+        const char *o = getenv(ai == 0 ? "TITANIA_VCREDIST_URL_X64" : "TITANIA_VCREDIST_URL_X86");
+        if (o && *o) return o;
+    }
+    return e.src[ai].url;
+}
+std::string pin_for(const Entry &e, int ai)
+{
+    std::string v = env_for(e, "SHA256", ai);
+    if (v == "-") return "";
+    if (!v.empty()) return v;
+    return e.src[ai].sha256 ? e.src[ai].sha256 : "";
 }
 /* the 64-hex-digit path component Microsoft's download URLs carry (the file's SHA-256), lowercase */
 std::string url_sha256(const std::string &url)
@@ -430,19 +533,20 @@ std::vector<std::string> curl_base()
 
 struct Installer { std::string path, version, sha256; bool from_cache = false; };
 
-/* a verified installer for arch: the cache when it is recent (or Microsoft's link still names it, or
- * we are offline), else a fresh download */
-bool obtain(const char *arch, Out &out, Installer &inst, std::string &why)
+/* a verified installer of e for ARCHS[ai]: the cache when it is pinned or recent (or Microsoft's link
+ * still names it, or we are offline), else a fresh download */
+bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
 {
+    const char *arch = ARCHS[ai];
     std::string dir = cache_dir();
     if (dir.empty()) { why = "no cache directory (neither XDG_CACHE_HOME nor HOME is set)"; return false; }
     mkdirs(dir);
-    std::string file = dir + "/vc_redist." + arch + ".exe", metaf = file + ".meta", url = url_for(arch), meta;
+    std::string file = dir + "/" + e.cache_stem + "." + arch + ".exe", metaf = file + ".meta", url = url_for(e, ai), pin = pin_for(e, ai), meta;
     bool cached = is_file(file) && read_text(metaf, meta) && !kv_get(meta, "sha256").empty();
     time_t now = time(nullptr), checked = cached ? (time_t)strtoll(kv_get(meta, "checked").c_str(), nullptr, 10) : 0;
     auto use_cache = [&](const char *note) {
-        std::string w;
-        if (sha256_file(file) != kv_get(meta, "sha256") || !verify(file, w)) {
+        std::string w, sum = sha256_file(file);
+        if (sum != kv_get(meta, "sha256") || !verify(e, file, pin, sum, w)) {
             out.say("%s: the cached installer is damaged (%s); removing it", arch, w.empty() ? "checksum mismatch" : w.c_str());
             unlink(file.c_str()); unlink(metaf.c_str());
             return false;
@@ -455,7 +559,11 @@ bool obtain(const char *arch, Out &out, Installer &inst, std::string &why)
         std::string m = "sha256=" + kv_get(meta, "sha256") + "\nversion=" + kv_get(meta, "version") + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\n";
         write_atomic(metaf, m);
     };
-    if (cached && now - checked < RECHECK_SECS && now >= checked) return use_cache("");
+    /* a pinned file cannot have a newer build: the cached copy is the one, whatever its age */
+    if (cached && (!pin.empty() || (now - checked < RECHECK_SECS && now >= checked))) {
+        if (use_cache("")) return true;
+        cached = false;   /* thrown away: fetch it again */
+    }
     if (!have_curl()) {
         if (cached && use_cache(", not re-checked: curl is not installed")) return true;
         why = "curl is not installed (Titania downloads Microsoft's installer with it)";
@@ -477,7 +585,7 @@ bool obtain(const char *arch, Out &out, Installer &inst, std::string &why)
             return use_cache(", still the current one");
         }
     }
-    std::string tmp = dir + "/.vc_redist." + std::string(arch) + ".part-" + std::to_string(getpid());
+    std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + ".part-" + std::to_string(getpid());
     out.say("%s: downloading %s", arch, url.c_str());
     std::vector<std::string> a = curl_base();
     a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, url });
@@ -493,24 +601,26 @@ bool obtain(const char *arch, Out &out, Installer &inst, std::string &why)
     std::string sum = sha256_file(tmp);
     std::string want = url_sha256(url);   /* a direct download.visualstudio.microsoft.com link names its checksum */
     if (!want.empty() && sum != want) { unlink(tmp.c_str()); why = "the downloaded file does not have the SHA-256 its URL names"; return false; }
-    if (!verify(tmp, why)) { unlink(tmp.c_str()); return false; }
-    std::string ver = pe_version(tmp);
+    if (!verify(e, tmp, pin, sum, why)) { unlink(tmp.c_str()); return false; }
+    std::string ver = e.version ? e.version : pe_version(tmp);
     if (rename(tmp.c_str(), file.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
     write_atomic(metaf, "sha256=" + sum + "\nversion=" + ver + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\n");
     inst.path = file; inst.version = ver; inst.sha256 = sum; inst.from_cache = false;
-    out.say("%s: signature OK (Microsoft Corporation), version %s, cached in %s", arch, ver.c_str(), dir.c_str());
+    const char *who = strstr(e.signer, "/O=") == e.signer ? e.signer + 3 : e.signer;
+    out.say("%s: signature OK (%s), version %s, cached in %s", arch, who, ver.c_str(), dir.c_str());
     return true;
 }
 
 /* ------------------------------------------------------------------ the prefix */
 
-/* HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\<arch> in <prefix>/system.reg: its Version
- * when Installed=1, else "" */
-std::string installed_version(const std::string &prefix, const char *arch)
+/* HKLM\<key> in <prefix>/system.reg (a single registry view: no WOW6432Node): the key's Version
+ * string when its DWORD value `flag` is 1 ("0" without a Version), else "" */
+std::string reg_installed(const std::string &reg, const std::string &key, const char *flag)
 {
-    std::string reg;
-    if (!read_text(prefix + "/system.reg", reg)) return "";
-    std::string want = std::string("[software\\\\microsoft\\\\visualstudio\\\\14.0\\\\vc\\\\runtimes\\\\") + arch + "]";
+    std::string want = "[";
+    for (char c : key) { want += c; if (c == '\\') want += c; }
+    want += "]";
+    std::string fl = std::string("\"") + flag + "\"=dword:";
     size_t p = 0;
     while (p < reg.size()) {
         size_t e = reg.find('\n', p);
@@ -521,7 +631,7 @@ std::string installed_version(const std::string &prefix, const char *arch)
                 size_t qe = reg.find('\n', q);
                 if (qe == std::string::npos) qe = reg.size();
                 std::string line = reg.substr(q, qe - q);
-                if (!strncasecmp(line.c_str(), "\"Installed\"=dword:", 18)) installed = strtoul(line.c_str() + 18, nullptr, 16) == 1;
+                if (!strncasecmp(line.c_str(), fl.c_str(), fl.size())) installed = strtoul(line.c_str() + fl.size(), nullptr, 16) == 1;
                 if (!strncasecmp(line.c_str(), "\"Version\"=sz:\"", 14) && line.size() > 15) ver = line.substr(14, line.size() - 15);
                 q = qe + 1;
             }
@@ -544,118 +654,192 @@ std::string sysdir(const std::string &prefix, const char *arch)
 {
     return prefix + (!strcmp(arch, "x64") ? "/drive_c/windows/system32" : "/drive_c/windows/SysWOW64");
 }
+/* C:\windows\winsxs\<amd64|x86>_<name>_<token>_<version>_<lang>_<hash> with `file` in it and its
+ * manifest in winsxs\Manifests: the highest version found, "" when there is none */
+std::string sxs_installed(const std::string &prefix, const char *arch, const char *name, const char *file)
+{
+    std::string root = prefix + "/drive_c/windows", sxs, best;
+    DIR *d = opendir(root.c_str());
+    if (!d) return "";
+    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, "winsxs")) sxs = root + "/" + de->d_name;
+    closedir(d);
+    if (sxs.empty() || !(d = opendir(sxs.c_str()))) return "";
+    std::string pre = std::string(!strcmp(arch, "x64") ? "amd64_" : "x86_") + name + "_";
+    std::string mdir;
+    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, "manifests")) mdir = sxs + "/" + de->d_name;
+    rewinddir(d);
+    while (struct dirent *de = readdir(d)) {
+        if (strncasecmp(de->d_name, pre.c_str(), pre.size())) continue;
+        const char *tok = de->d_name + pre.size(), *v = strchr(tok, '_');   /* <token>_<version>_... */
+        if (!v) continue;
+        const char *ve = strchr(++v, '_');
+        std::string ver(v, ve ? (size_t)(ve - v) : strlen(v));
+        if (!file_ci(sxs + "/" + de->d_name, file) || mdir.empty() || !file_ci(mdir, (std::string(de->d_name) + ".manifest").c_str())) continue;
+        if (best.empty() || version_cmp(ver, best) > 0) best = ver;
+    }
+    closedir(d);
+    return best;
+}
+/* do the entry's checks hold for this architecture; version: what is installed ("" unknown) */
+bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &version)
+{
+    version.clear();
+    std::string reg; bool reg_read = false;
+    for (const Check &c : e.checks) {
+        if (c.kind == CHK_END) break;
+        if (c.kind == CHK_REG) {
+            if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
+            std::string key = c.a;
+            size_t at = key.find("%ARCH%");
+            if (at != std::string::npos) key.replace(at, 6, ARCHS[ai]);
+            std::string v = reg_installed(reg, key, c.b);
+            if (v.empty()) return false;
+            if (v != "0") version = v;
+        } else if (c.kind == CHK_FILE) {
+            if (!file_ci(sysdir(prefix, ARCHS[ai]), c.a)) return false;
+        } else if (c.kind == CHK_SXS) {
+            std::string v = sxs_installed(prefix, ARCHS[ai], c.a, c.b);
+            if (v.empty() || (e.version && version_cmp(v, e.version) < 0)) return false;
+            if (version.empty()) version = v;
+        }
+    }
+    if (version.empty() && e.version) version = e.version;
+    return true;
+}
 
 /* run the installer in the prefix; true when Windows would call it installed */
-bool install_one(const std::string &prefix, const char *arch, const Installer &inst, Out &out, bool background, std::string &why)
+bool install_one(const Entry &e, const std::string &prefix, int ai, const Installer &inst, Out &out, bool background, std::string &why)
 {
+    const char *arch = ARCHS[ai];
     std::string self = self_exe();
-    std::string winlog = std::string("C:\\windows\\temp\\vcredist_") + arch + ".log";
-    std::vector<std::string> a = { self, "--", inst.path, "/install", "/quiet", "/norestart", "/log", winlog };
+    std::string logname = std::string(e.state_stem) + "_" + arch + ".log";
+    std::string winlog = "C:\\windows\\temp\\" + logname, unixlog = prefix + "/drive_c/windows/temp/" + logname;
+    std::vector<std::string> a = { self, "--", inst.path };
+    for (const char *p = e.args; *p;) {
+        const char *sp = strchr(p, ' ');
+        size_t n = sp ? (size_t)(sp - p) : strlen(p);
+        if (n) a.emplace_back(p, n);
+        p += n + (sp ? 1 : 0);
+    }
+    if (e.log_opt) { a.push_back(e.log_opt); a.push_back(winlog); }
     RunOpts o;
     o.set_env = { "TITANIA_PREFIX=" + prefix, "TITANIA_VCREDIST=0" };
     if (background) o.unset_env = { "WAYLAND_DISPLAY" };   /* quiet: no window should appear anyway */
     if (out.log) o.out_fd = fileno(out.log);
     o.timeout = INSTALL_TIMEOUT;
-    out.say("%s: installing (%s /install /quiet /norestart)", arch, inst.path.c_str());
-    unlink((prefix + "/drive_c/windows/temp/vcredist_" + arch + ".log").c_str());
+    out.say("%s: installing (%s %s)", arch, inst.path.c_str(), e.args);
+    unlink(unixlog.c_str());
     int rc = run(a, o);
     /* a Linux exit status keeps 8 bits of the Windows exit code (1603, 3010...): Burn's log has all of it */
     std::string blog;
-    if (rc >= 0 && rc < 128 + SIGKILL && read_text(prefix + "/drive_c/windows/temp/vcredist_" + arch + ".log", blog)) {
+    if (e.burn && rc >= 0 && rc < 128 + SIGKILL && read_text(unixlog, blog)) {
         size_t at = blog.rfind("]i007: Exit code: 0x");
         if (at != std::string::npos) {
             unsigned long code = strtoul(blog.c_str() + at + 20, nullptr, 16);
             if ((code & 255) == (unsigned long)rc) rc = (int)code;
         }
     }
-    std::string iv = installed_version(prefix, arch);
-    bool files = file_ci(sysdir(prefix, arch), "msvcp140.dll") && file_ci(sysdir(prefix, arch), "vcruntime140.dll");
-    if (rc != 0 && rc != 3010 && rc != 1641 && rc != 1638) {
+    /* without such a log the low 8 bits are all there is: 3010, 1641 and 1638 arrive as 194, 105 and 102 */
+    bool ok_code = rc == 0 || rc == 3010 || rc == 1641 || rc == 1638 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255) || rc == (1638 & 255)));
+    std::string iv;
+    bool there = checks_ok(e, prefix, ai, iv);
+    if (!ok_code) {
         if (rc == 128 + SIGKILL) why = std::string(arch) + " installer timed out";
         else if (rc == 2) why = std::string(arch) + " installer could not start (it is a 32-bit program: is Titania's 32-bit runtime installed?)";
         else why = std::string(arch) + " installer failed with exit code " + std::to_string(rc) + (rc < 256 ? " (low 8 bits)" : "");
-        why += "; see " + prefix + "/drive_c/windows/temp/vcredist_" + arch + ".log";
+        if (e.log_opt) why += "; see " + unixlog;
         return false;
     }
-    if (iv.empty() || !files) {
+    if (!there) {
         why = std::string(arch) + " installer exited with " + std::to_string(rc) + " but the runtime is not registered in the prefix";
         return false;
     }
-    out.say("%s: installed %s%s", arch, short_version(iv).c_str(), rc == 3010 || rc == 1641 ? " (the installer asked for a restart; not needed here)" : "");
+    bool restart = rc == 3010 || rc == 1641 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255)));
+    out.say("%s: installed %s%s", arch, short_version(iv).c_str(), restart ? " (the installer asked for a restart; not needed here)" : "");
     return true;
 }
 
 /* ------------------------------------------------------------------ state */
 
-std::string state_path(const std::string &prefix) { return prefix + "/vcredist.state"; }
-std::string lock_path(const std::string &prefix) { return prefix + "/vcredist.lock"; }
+std::string state_path(const Entry &e, const std::string &prefix) { return prefix + "/" + e.state_stem + ".state"; }
+std::string log_path(const Entry &e, const std::string &prefix) { return prefix + "/" + e.state_stem + ".log"; }
+std::string lock_path(const std::string &prefix) { return prefix + "/vcredist.lock"; }   /* one for all entries: installers do not run side by side */
 struct State { std::string state, reason, version; time_t time = 0; int attempts = 0; };
-State load_state(const std::string &prefix)
+State load_state(const Entry &e, const std::string &prefix)
 {
     State s; std::string t;
-    if (!read_text(state_path(prefix), t)) return s;
+    if (!read_text(state_path(e, prefix), t)) return s;
     s.state = kv_get(t, "state"); s.reason = kv_get(t, "reason"); s.version = kv_get(t, "version");
     s.time = (time_t)strtoll(kv_get(t, "time").c_str(), nullptr, 10);
     s.attempts = atoi(kv_get(t, "attempts").c_str());
     return s;
 }
-void save_state(const std::string &prefix, const State &s)
+void save_state(const Entry &e, const std::string &prefix, const State &s)
 {
     std::string reason = s.reason;
     for (char &c : reason) if (c == '\n') c = ' ';
-    write_atomic(state_path(prefix), "state=" + s.state + "\ntime=" + std::to_string((long long)s.time) + "\nattempts=" +
-                                         std::to_string(s.attempts) + "\nversion=" + s.version + "\nreason=" + reason + "\n");
+    write_atomic(state_path(e, prefix), "state=" + s.state + "\ntime=" + std::to_string((long long)s.time) + "\nattempts=" +
+                                            std::to_string(s.attempts) + "\nversion=" + s.version + "\nreason=" + reason + "\n");
+}
+/* a failed install is due again a day later (five attempts at most), a "pending" one when its job died */
+bool retry_due(const State &s, time_t now)
+{
+    return (s.state == "failed" && s.attempts < MAX_ATTEMPTS && (now - s.time >= RETRY_SECS || now < s.time)) ||
+           (s.state == "pending" && (now - s.time >= STALE_PENDING_SECS || now < s.time));
 }
 
-/* the whole install for one prefix; 0 = installed (or already there) */
-int install_prefix(std::string prefix, bool fg)
+/* the whole install of one entry for one prefix; 0 = installed (or already there) */
+int install_entry(const Entry &e, std::string prefix, bool fg)
 {
     mkdirs(prefix);
     if (char *r = realpath(prefix.c_str(), nullptr)) { prefix = r; free(r); }
     int lk = open(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lk < 0) { fprintf(stderr, "titania: cannot write to the prefix %s: %s\n", prefix.c_str(), strerror(errno)); return 1; }
     if (flock(lk, LOCK_EX | LOCK_NB)) {
-        if (!fg) { close(lk); return 0; }   /* another job is at it */
-        fprintf(stderr, "titania: waiting for the Visual C++ runtime install that is running in %s\n", prefix.c_str());
+        time_t since = time(nullptr);
+        if (fg) fprintf(stderr, "titania: waiting for the runtime install that is running in %s\n", prefix.c_str());
         flock(lk, LOCK_EX);
+        if (!fg) {   /* a background job that had to wait: another job of this entry may have done (or failed at) it meanwhile */
+            State s = load_state(e, prefix);
+            if (s.state == "installed" || (s.state == "failed" && s.time >= since)) { close(lk); return s.state == "installed" ? 0 : 1; }
+        }
     }
     Out out; out.fg = fg;
-    std::string logp = prefix + "/vcredist.log";
+    std::string logp = log_path(e, prefix);
     struct stat ls;
     out.log = fopen(logp.c_str(), !stat(logp.c_str(), &ls) && ls.st_size > (1 << 20) ? "we" : "ae");
-    if (fg) fprintf(stderr, "titania: Microsoft Visual C++ 2015-2022 runtime for %s\n", prefix.c_str());
+    if (fg) fprintf(stderr, "titania: %s for %s\n", e.label, prefix.c_str());
     if (out.log) { out.fg = false; out.say("---- %s install into %s", fg ? "foreground" : "background", prefix.c_str()); out.fg = fg; }
-    State st = load_state(prefix);
+    State st = load_state(e, prefix);
     st.attempts++;
     st.state = "pending"; st.time = time(nullptr); st.reason.clear();
-    save_state(prefix, st);
+    save_state(e, prefix, st);
 
     std::string why;
     Installer inst[2];
     bool ok = true;
-    for (int i = 0; i < 2 && ok; i++) ok = obtain(ARCHS[i], out, inst[i], why);
+    for (int i = 0; i < 2 && ok; i++) if (e.src[i].url) ok = obtain(e, i, out, inst[i], why);
     std::string versions;
     for (int i = 0; i < 2 && ok; i++) {
-        std::string have = installed_version(prefix, ARCHS[i]);
-        if (!have.empty() && !inst[i].version.empty() && version_cmp(have, inst[i].version) >= 0 &&
-            file_ci(sysdir(prefix, ARCHS[i]), "msvcp140.dll")) {
+        if (!e.src[i].url) continue;
+        std::string have;
+        if (checks_ok(e, prefix, i, have) && !have.empty() && !inst[i].version.empty() && version_cmp(have, inst[i].version) >= 0) {
             out.say("%s: %s is already installed", ARCHS[i], short_version(have).c_str());
-        } else ok = install_one(prefix, ARCHS[i], inst[i], out, !fg, why);
-        if (ok) versions += std::string(versions.empty() ? "" : ", ") + ARCHS[i] + " " + short_version(installed_version(prefix, ARCHS[i]));
+        } else ok = install_one(e, prefix, i, inst[i], out, !fg, why);
+        if (ok) { checks_ok(e, prefix, i, have); versions += std::string(versions.empty() ? "" : ", ") + ARCHS[i] + " " + short_version(have); }
     }
     st.time = time(nullptr);
     if (ok) {
         st.state = "installed"; st.version = versions; st.reason.clear();
-        save_state(prefix, st);
-        if (fg) fprintf(stderr, "titania: the Microsoft Visual C++ runtime is installed (%s)\n", versions.c_str());
+        save_state(e, prefix, st);
+        if (fg) fprintf(stderr, "titania: %s is installed (%s)\n", e.name, versions.c_str());
         else { out.say("installed (%s)", versions.c_str()); }
     } else {
         st.state = "failed"; st.reason = why;
-        save_state(prefix, st);
+        save_state(e, prefix, st);
         out.say("failed: %s", why.c_str());
         /* the background job's stderr is the log, which has the line above */
-        if (fg) fprintf(stderr, "titania: the Microsoft Visual C++ runtime was not installed: %s. Programs use Titania's builtin C++ runtime "
-                                "(retry: titania --install-vcredist %s)\n", why.c_str(), prefix.c_str());
+        if (fg) fprintf(stderr, "titania: %s was not installed: %s. %s (retry: %s %s)\n", e.name, why.c_str(), e.fallback, e.retry, prefix.c_str());
     }
     if (out.log) fclose(out.log);
     close(lk);
@@ -671,23 +855,24 @@ bool job_running(const std::string &prefix)
     return busy;
 }
 
-/* `titania --vcredist-job PREFIX`, detached from this process and from whatever it runs in: it
+/* `titania --vcredist-job PREFIX [ID]`, detached from this process and from whatever it runs in: it
  * outlives the program, so it must not hold the program's terminal or pipes (bug: it inherited
  * stdout/stderr, so its output came after the shell prompt and `titania app.exe | tee log` did not
  * end before the install did). A double fork with its own session (no controlling terminal, no
  * SIGHUP or job control from the caller's shell), stdin from /dev/null, stdout and stderr appended
- * to <prefix>/vcredist.log, no other descriptor; the intermediate child exits at once, so nothing
- * waits for the job. */
-void spawn_job(const std::string &prefix, const char *notice)
+ * to the entry's log in the prefix, no other descriptor; the intermediate child exits at once, so
+ * nothing waits for the job. */
+void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
 {
     std::string self = self_exe();
     if (self.empty()) return;
-    std::string logp = prefix + "/vcredist.log";
+    std::string logp = log_path(e, prefix);
     int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (nullfd < 0) return;
     int logfd = open(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (logfd < 0) logfd = nullfd;   /* an unwritable prefix: the job fails there anyway */
-    const char *argv[] = { self.c_str(), "--vcredist-job", prefix.c_str(), nullptr };
+    /* vc2015 keeps the two-argument form (tools look for "--vcredist-job PREFIX" at the end) */
+    const char *argv[] = { self.c_str(), "--vcredist-job", prefix.c_str(), strcmp(e.id, "vc2015") ? e.id : nullptr, nullptr };
     fprintf(stderr, "titania: %s\n", notice);
     int pfd[2];   /* the job's pid, for the trace */
     if (pipe2(pfd, O_CLOEXEC)) pfd[0] = pfd[1] = -1;
@@ -717,38 +902,86 @@ void spawn_job(const std::string &prefix, const char *notice)
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
     if (pfd[0] >= 0) close(pfd[0]);
-    if (job > 0) TT_TRACE("vcredist: background install started (pid %d, own session, detached), log: %s\n", (int)job, logp.c_str());
-    else TT_TRACE("vcredist: the background install could not be started\n");
+    if (job > 0) TT_TRACE("redist %s: background install started (pid %d, own session, detached), log: %s\n", e.id, (int)job, logp.c_str());
+    else TT_TRACE("redist %s: the background install could not be started\n", e.id);
 }
+
+bool automatic() { const char *v = getenv("TITANIA_VCREDIST"); return !(v && !strcmp(v, "0")); }
+
+unsigned char dll_asked[N_ENTRIES];   /* tt_redist_dll_missing: once per process and entry */
 
 } // namespace
 
 /* prefix_init (src/process.cpp): a new prefix (fresh: no registry hive and no state yet) gets the
- * runtime in the background, once; a failed attempt is retried at a later start. Cheap otherwise:
- * one small file read. */
+ * entries marked for new prefixes in the background, once; a failed attempt is retried at a later
+ * start. Cheap otherwise: one small file read per such entry. */
 void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
 {
-    const char *e = getenv("TITANIA_VCREDIST");
-    if (e && !strcmp(e, "0")) return;
+    if (!automatic()) return;
     std::string p = prefix;
-    if (fresh) {
-        int fd = open(state_path(p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd < 0) return;   /* another process of this new prefix got there first */
-        std::string s = "state=pending\ntime=" + std::to_string((long long)time(nullptr)) + "\nattempts=0\n";
-        if (write(fd, s.data(), s.size()) < 0) {}
-        close(fd);
-        spawn_job(p, "installing Microsoft's Visual C++ runtime into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)");
-        return;
+    for (const Entry &e : ENTRIES) {
+        if (!e.new_prefix) continue;
+        if (fresh) {
+            int fd = open(state_path(e, p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (fd < 0) continue;   /* another process of this new prefix got there first */
+            std::string s = "state=pending\ntime=" + std::to_string((long long)time(nullptr)) + "\nattempts=0\n";
+            if (write(fd, s.data(), s.size()) < 0) {}
+            close(fd);
+            std::string n = std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)";
+            spawn_job(e, p, n.c_str());
+            continue;
+        }
+        if (!exists(state_path(e, p))) continue;   /* prefixes from before: titania --install-vcredist */
+        State s = load_state(e, p);
+        time_t now = time(nullptr);
+        if (!retry_due(s, now) || job_running(p)) continue;
+        s.time = now;   /* other processes starting now do not retry as well */
+        save_state(e, p, s);
+        std::string n = std::string("retrying the install of ") + e.poss + " into this prefix in the background";
+        spawn_job(e, p, n.c_str());
     }
-    if (!exists(state_path(p))) return;   /* prefixes from before: titania --install-vcredist */
-    State s = load_state(p);
+}
+
+/* The loader (src/loader.cpp) did not find `lname` (lowercase, no extension) as a file. When an
+ * entry lists it as a trigger and the prefix does not have that entry yet, the install starts, once
+ * per process and entry:
+ *   has_builtin  the program goes on with Titania's builtin: a background job, as for new prefixes;
+ *   otherwise    the program cannot start without the DLL: the install runs now, with its progress
+ *                on stderr, and 1 tells the loader to search again.
+ * A failed install is retried as for new prefixes (a day later, five attempts at most). */
+int tt_redist_dll_missing(const char *lname, int has_builtin)
+{
+    const Entry *e = nullptr;
+    for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) { e = &c; break; }
+    if (!e || !automatic() || !tt_prefix) return 0;
+    if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
+    std::string p = tt_prefix;
+    State s = load_state(*e, p);
     time_t now = time(nullptr);
-    bool retry = (s.state == "failed" && s.attempts < MAX_ATTEMPTS && (now - s.time >= RETRY_SECS || now < s.time)) ||
-                 (s.state == "pending" && (now - s.time >= STALE_PENDING_SECS || now < s.time));
-    if (!retry || job_running(p)) return;
-    s.time = now;   /* other processes starting now do not retry as well */
-    save_state(p, s);
-    spawn_job(p, "retrying the install of Microsoft's Visual C++ runtime into this prefix in the background");
+    if (s.state == "installed") return 0;   /* the entry does not have this DLL after all */
+    bool running = s.state == "pending" && !retry_due(s, now);
+    if (s.state == "failed" && !retry_due(s, now)) {
+        if (!has_builtin)
+            fprintf(stderr, "titania: %s.dll is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", lname, e->name,
+                    s.reason.c_str(), e->retry, p.c_str());
+        return 0;
+    }
+    if (has_builtin) {
+        if (running) return 0;
+        s.state = "pending"; s.time = now;   /* other processes starting now do not start a job as well */
+        save_state(*e, p, s);
+        std::string n = std::string("installing ") + e->poss + " into this prefix in the background: " + lname +
+                        ".dll is wanted and not there (TITANIA_VCREDIST=0 turns this off)";
+        spawn_job(*e, p, n.c_str());
+        return 0;
+    }
+    fprintf(stderr, "titania: %s.dll is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)\n", lname, e->poss);
+    std::string self = self_exe();
+    if (self.empty()) return 0;
+    RunOpts o;
+    o.out_fd = 2;   /* nothing of the install goes to the program's stdout */
+    o.err_inherit = true;
+    return run({ self, "--install-redist", e->id, p }, o) == 0;
 }
 
 /* `titania --clean-cache`: the cached installers (before the image cache, which removes
@@ -762,13 +995,17 @@ void tt_vcredist_cache_clean(void)
     unsigned n = 0; uint64_t bytes = 0;
     while (struct dirent *de = readdir(dp)) {
         const char *s = de->d_name;
-        bool ours = !strncmp(s, "vc_redist.", 10) || !strncmp(s, ".vc_redist.", 11);
+        bool ours = false;
+        for (const Entry &e : ENTRIES) {
+            size_t l = strlen(e.cache_stem);
+            ours |= (!strncmp(s, e.cache_stem, l) && s[l] == '.') || (s[0] == '.' && !strncmp(s + 1, e.cache_stem, l) && s[l + 1] == '.');
+        }
         if (!ours) continue;
         struct stat st;
         if (fstatat(dirfd(dp), s, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;
         if (unlinkat(dirfd(dp), s, 0)) continue;
         bytes += (uint64_t)st.st_blocks * 512;
-        if (!strcmp(s + strlen(s) - 4, ".exe")) n++;
+        if (strlen(s) > 4 && !strcmp(s + strlen(s) - 4, ".exe")) n++;
     }
     closedir(dp);
     bool gone = !rmdir(d.c_str());
@@ -776,13 +1013,42 @@ void tt_vcredist_cache_clean(void)
            gone ? "" : " (the directory holds other files and was kept)");
 }
 
-/* main(): --install-vcredist [PREFIX] (foreground) and --vcredist-job PREFIX (the background job) */
+/* main(): --install-vcredist [PREFIX], --install-redist IDS [PREFIX], --list-redist [PREFIX] (foreground)
+ * and --vcredist-job PREFIX [ID] (the background job) */
 int tt_vcredist_main(int argc, char **argv, int ai)
 {
-    const char *arg = ai + 1 < argc ? argv[ai + 1] : nullptr;
+    const char *arg = ai + 1 < argc ? argv[ai + 1] : nullptr, *arg2 = ai + 2 < argc ? argv[ai + 2] : nullptr;
     if (!strcmp(argv[ai], "--vcredist-job")) {
         if (!arg) return 2;
-        return install_prefix(arg, false);
+        const Entry *e = entry_by_id(arg2 ? arg2 : "vc2015");
+        return e ? install_entry(*e, arg, false) : 2;
     }
-    return install_prefix(arg ? arg : default_prefix(), true);
+    if (!strcmp(argv[ai], "--list-redist")) {
+        std::string prefix = arg ? arg : default_prefix();
+        for (const Entry &e : ENTRIES) {
+            State s = load_state(e, prefix);
+            printf("%-8s %s%s%s: %s%s%s\n", e.id, e.label, e.version ? " " : "", e.version ? e.version : "",
+                   s.state.empty() ? "not installed" : s.state.c_str(), s.version.empty() ? "" : " ", s.version.c_str());
+        }
+        return 0;
+    }
+    if (!strcmp(argv[ai], "--install-redist")) {
+        if (!arg) { fprintf(stderr, "usage: titania --install-redist ID[,ID...]|all [PREFIX] (titania --list-redist names the IDs)\n"); return 2; }
+        std::vector<const Entry *> todo;
+        std::string ids = arg;
+        for (size_t s = 0; s <= ids.size();) {
+            size_t c = ids.find(',', s);
+            if (c == std::string::npos) c = ids.size();
+            std::string id = ids.substr(s, c - s);
+            s = c + 1;
+            if (id == "all") { for (const Entry &e : ENTRIES) todo.push_back(&e); continue; }
+            const Entry *e = entry_by_id(id.c_str());
+            if (!e) { fprintf(stderr, "titania: no redistributable is called \"%s\" (titania --list-redist names them)\n", id.c_str()); return 2; }
+            todo.push_back(e);
+        }
+        int rc = 0;
+        for (const Entry *e : todo) rc |= install_entry(*e, arg2 ? arg2 : default_prefix(), true);
+        return rc;
+    }
+    return install_entry(ENTRIES[0], arg ? arg : default_prefix(), true);
 }

@@ -463,7 +463,7 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
 }
 } // namespace
 
-/* Authenticode check of a file Titania itself runs (the VC++ redistributable, src/vcredist.cpp): the
+/* Authenticode check of a file Titania itself runs (the VC++ redistributable, src/redist.cpp): the
  * WinVerifyTrust checks above, then the signer's chain built from the signature's certificates must
  * end at one of the given roots (DER) and only there, and the signer must allow code signing. The
  * host CA store plays no part. Validity periods are not checked: the signatures are timestamped and
