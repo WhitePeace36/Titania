@@ -2047,7 +2047,11 @@ int main(int argc, char **argv)
         PDH_FMT_COUNTERVALUE v;
         CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
         CHECK(PdhGetFormattedCounterValue(cpu, PDH_FMT_DOUBLE, NULL, &v) == PDH_INVALID_DATA);
-        CHECK(PdhGetFormattedCounterValue(mem, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.CStatus == 0 && v.largeValue > 0);
+        /* at most the machine's memory; under 1 MB (0) only when memory is nearly exhausted (a loaded
+         * machine on zram), which GlobalMemoryStatusEx a moment later sees too */
+        MEMORYSTATUSEX ms = { sizeof ms }; GlobalMemoryStatusEx(&ms);
+        CHECK(PdhGetFormattedCounterValue(mem, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.CStatus == 0
+              && (v.largeValue > 0 || ms.ullAvailPhys < (64ull << 20)) && (ULONGLONG)v.largeValue <= ms.ullTotalPhys >> 20);
         volatile double spin = 0; for (int i = 0; i < 20000000; i++) spin += i;
         Sleep(50);
         CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);

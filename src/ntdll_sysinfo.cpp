@@ -124,6 +124,9 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     w[3] = (ULONG)(avail > 0 ? avail / 4 : 0);                                     /* AvailablePages */
     w[4] = (ULONG)(committed > 0 ? committed / 4 : 0);                             /* TotalCommittedPages */
     w[5] = (ULONG)((total > 0 ? total : 0) / 4 + (swap > 0 ? swap : 0) / 4);       /* TotalCommitLimit: RAM + swap */
+    /* Linux overcommits (Committed_AS beyond RAM + swap under memory pressure); Windows' limit grows
+     * with the page file and never stands below the commit charge */
+    if (w[5] < w[4]) w[5] = w[4];
     static ULONG peak;
     ULONG p = __atomic_load_n(&peak, __ATOMIC_RELAXED);
     while (w[4] > p && !__atomic_compare_exchange_n(&peak, &p, w[4], false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}

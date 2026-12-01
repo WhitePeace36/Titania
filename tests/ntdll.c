@@ -244,7 +244,9 @@ static void test_sysinfo(void)
         VirtualFree(res, 0, MEM_RELEASE);
     }
     ULONG avail = *(ULONG *)(buf + 32 + 12), commit = *(ULONG *)(buf + 32 + 16), limit = *(ULONG *)(buf + 32 + 20);
-    CHECK(*(LONGLONG *)buf > 0 && avail > 0 && (ULONGLONG)avail * 4096 <= ms.ullTotalPhys && commit > 0 && limit >= commit);
+    /* no available page at all only when memory is nearly exhausted (a loaded machine on zram):
+     * then GlobalMemoryStatusEx, a moment later, sees little available too */
+    CHECK(*(LONGLONG *)buf > 0 && (avail > 0 || ms.ullAvailPhys < (64ull << 20)) && (ULONGLONG)avail * 4096 <= ms.ullTotalPhys && commit > 0 && limit >= commit);
     /* SystemTimeAdjustmentInformation */
     struct { ULONG adj, inc; BOOLEAN disabled; } ta;
     CHECK(pNtQuerySystemInformation(28, &ta, sizeof ta, &ret) == 0 && ta.inc == 156250 && ta.disabled == TRUE);
