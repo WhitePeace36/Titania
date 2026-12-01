@@ -110,6 +110,13 @@ static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
     return hr;
 }
 
+/* registration cookies: a counter, never reused (bug: freed malloc(1) addresses came back for new
+ * registrations, so a stale cookie revoked someone else's) */
+static void *new_cookie(void)
+{
+    static uintptr_t next = 0x10000;   /* away from small integers a program may test for */
+    return (void *)__atomic_add_fetch(&next, 16, __ATOMIC_RELAXED);
+}
 static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory_t *fns, uint32_t n, void **cookie)
 {
     if (!cookie) return E_POINTER;
@@ -124,8 +131,7 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
         std::u16string name = hstring_u16(ids[i]);
         for (auto &r : *registered) if (r.name == name) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
     }
-    void *c = malloc(1);   /* a unique cookie */
-    if (!c) return E_OUTOFMEMORY;
+    void *c = new_cookie();
     for (uint32_t i = 0; i < n; i++) registered->push_back({ hstring_u16(ids[i]), fns[i], c, apt });
     *cookie = c;
     return S_OK;
@@ -140,7 +146,7 @@ static WINAPI void tt_RoRevokeActivationFactories(void *cookie)
             for (size_t i = 0; i < registered->size(); )
                 { if ((*registered)[i].cookie == cookie) { registered->erase(registered->begin() + (long)i); found = true; } else i++; }
     }
-    if (found) free(cookie);
+    (void)found;
 }
 
 /* ---- restricted error info (IRestrictedErrorInfo): RoOriginateError & co. ---- */
@@ -356,8 +362,7 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
     if (!cb || !id || !cookie) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;
-    void *c = malloc(1);
-    if (!c) return E_OUTOFMEMORY;
+    void *c = new_cookie();
     cb->AddRef();
     tt::ScopedLock l(reg_lock);
     if (!shutdowns) shutdowns = new std::vector<shutdown_reg>;
@@ -378,7 +383,6 @@ static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
     }
     if (!cb) return E_INVALIDARG;
     cb->Release();
-    free(cookie);
     return S_OK;
 }
 /* src/com_runtime.cpp: the apartment ends (its last CoUninitialize): its shutdown callbacks run, its
@@ -395,7 +399,7 @@ void tt_winrt_apartment_ended(long apt)
             for (size_t i = 0; i < registered->size(); )
                 { if ((*registered)[i].apt == apt) registered->erase(registered->begin() + (long)i); else i++; }
     }
-    for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); r.cb->Release(); free(r.cookie); }
+    for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); r.cb->Release(); }
 }
 
 TT_EXPORTS("kernel32", winrt, TT_X(RoGetActivationFactory), TT_X(RoActivateInstance), TT_X(RoOriginateLanguageException),

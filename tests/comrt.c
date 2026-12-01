@@ -1109,6 +1109,25 @@ static void test_winrt_runtime(void)
     CHECK_HR(pRoRegisterForApartmentShutdown(NULL, &sid, &sc2), E_INVALIDARG);
     CoUninitialize();
     CHECK(sd.calls == 1 && sd.got == id && sd.refs == 1 && sd2.calls == 0);
+    /* bug: cookies were freed addresses, so a stale one matched a later registration that got the same
+     * address back and unregistered it */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    FakeShutdown sd3 = { fs_vtbl, 1, 0, 0 };
+    void *sc3 = NULL;
+    CHECK_HR(pRoRegisterForApartmentShutdown(&sd3, &sid, &sc3), S_OK);
+    CHECK(sc3 != sc && sc3 != sc2);
+    CHECK_HR(pRoUnregisterForApartmentShutdown(sc), E_INVALIDARG);       /* ended with its apartment */
+    CHECK_HR(pRoUnregisterForApartmentShutdown(sc2), E_INVALIDARG);
+    CHECK(sd3.refs == 2);                                               /* still registered */
+    void *cookie3 = NULL;
+    CHECK_HR(pRoRegisterActivationFactories(&cls, &fn, 1, &cookie3), S_OK);
+    CHECK(cookie3 && cookie3 != cookie);
+    pRoRevokeActivationFactories(cookie);                               /* stale: revokes nothing */
+    CHECK_HR(pRoGetActivationFactory(cls, &IID_IActivationFactoryC, &f), S_OK);
+    if (f) ff_release(f);
+    pRoRevokeActivationFactories(cookie3);
+    CoUninitialize();
+    CHECK(sd3.calls == 1 && sd3.refs == 1);
     pWindowsDeleteString(b);
     pWindowsDeleteString(cls);
 }
