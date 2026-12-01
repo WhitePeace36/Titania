@@ -50,6 +50,86 @@ static DWORD wait_state(SC_HANDLE svc, DWORD want)
     return st.dwCurrentState;
 }
 
+/* ---- enumeration and configuration queries (round 2). Bugs: EnumServicesStatusA/W and
+ * EnumServicesStatusExA did not exist; EnumServicesStatusExW reported ERROR_INVALID_HANDLE for NULL
+ * output pointers, took any type/state, ignored the SCM handle's rights and the group, had no resume
+ * handle and returned nothing when the buffer was short; QueryServiceConfig2 treated level 7 as
+ * delayed auto-start, wrote an empty description instead of NULL, had no ERROR_INVALID_ADDRESS;
+ * ChangeServiceConfig2 kept nothing but the description. */
+static void test_enum_config(SC_HANDLE svc)
+{
+    DWORD need = 0xdeadbeef, count = 0xdeadbeef, resume = 0, total, all;
+    SC_HANDLE weak = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT), scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusW(NULL, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusW(scm, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, NULL, &count, NULL) && GetLastError() == ERROR_INVALID_ADDRESS && count == 0xdeadbeef);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusA(scm, 0, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && need == 0 && count == 0);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusA(scm, SERVICE_WIN32, 7, NULL, 0, &need, &count, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusW(weak, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL) && GetLastError() == ERROR_ACCESS_DENIED && need == 0);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusExW(scm, 1, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL, NULL) && GetLastError() == ERROR_INVALID_LEVEL);
+    SetLastError(0xdeadbeef); CHECK(!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL, L"no such group") && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+    /* the size, then everything; the A call reports the same size */
+    DWORD needA = 0;
+    CHECK(!EnumServicesStatusW(scm, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL) && GetLastError() == ERROR_MORE_DATA && need > 0 && count == 0);
+    CHECK(!EnumServicesStatusA(scm, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &needA, &count, NULL) && GetLastError() == ERROR_MORE_DATA && needA == need);
+    total = need;
+    BYTE *buf = malloc(total);
+    CHECK(EnumServicesStatusW(scm, SERVICE_WIN32, SERVICE_STATE_ALL, (ENUM_SERVICE_STATUSW *)buf, total, &need, &count, NULL) && need == 0 && count > 2);
+    all = count;
+    ENUM_SERVICE_STATUSW *e = (ENUM_SERVICE_STATUSW *)buf; int mine = 0;
+    for (DWORD i = 0; i < count; i++) { if (!wcscmp(e[i].lpServiceName, NAME)) mine++; if (i) CHECK(_wcsicmp(e[i - 1].lpServiceName, e[i].lpServiceName) < 0); }
+    CHECK(mine == 1);
+    CHECK(EnumServicesStatusA(scm, SERVICE_WIN32, SERVICE_STATE_ALL, (ENUM_SERVICE_STATUSA *)buf, total, &need, &count, NULL) && count == all &&
+          ((ENUM_SERVICE_STATUSA *)buf)[0].lpServiceName[0]);
+    /* a short buffer: part of them, the rest through the resume handle */
+    DWORD part = 2 * sizeof(ENUM_SERVICE_STATUS_PROCESSW) + 200;
+    resume = 0;
+    CHECK(!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, part, &need, &count, &resume, NULL) && GetLastError() == ERROR_MORE_DATA);
+    DWORD got = count;
+    CHECK(count >= 1 && count < all && resume == count && need > 0);
+    CHECK(EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, total * 2 > part ? total : part, &need, &count, &resume, NULL) || GetLastError() == ERROR_MORE_DATA);
+    CHECK(got + count == all && resume == 0 && need == 0);
+    /* the group filter: "" is the services without one */
+    CHECK(!EnumServicesStatusExA(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count, NULL, "") && GetLastError() == ERROR_MORE_DATA && need > 0);
+    free(buf);
+    CloseServiceHandle(weak); CloseServiceHandle(scm);
+
+    /* QueryServiceConfig2 */
+    BYTE cb[512]; SERVICE_DESCRIPTIONA *da = (SERVICE_DESCRIPTIONA *)cb; SERVICE_DESCRIPTIONW *dw = (SERVICE_DESCRIPTIONW *)cb;
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceConfig2A(svc, 0xfff0, cb, sizeof cb, NULL) && GetLastError() == ERROR_INVALID_LEVEL);
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, cb, sizeof cb, NULL) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SERVICE_DESCRIPTIONA set = { (char *)"" };
+    CHECK(ChangeServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, &set));
+    da->lpDescription = (char *)1;
+    CHECK(QueryServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, cb, sizeof cb, &need) && !da->lpDescription && need == sizeof(SERVICE_DESCRIPTIONA));
+    set.lpDescription = (char *)"Description";
+    CHECK(ChangeServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, &set));
+    set.lpDescription = NULL;   /* NULL: unchanged */
+    CHECK(ChangeServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, &set));
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, cb, sizeof(SERVICE_DESCRIPTIONA), &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+                                    need == sizeof(SERVICE_DESCRIPTIONA) + 12 * sizeof(WCHAR));   /* UTF-16 size in the A call, as Windows */
+    CHECK(QueryServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, cb, need, &need) && !strcmp(da->lpDescription, "Description"));
+    CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, cb, sizeof cb, &need) && !wcscmp(dw->lpDescription, L"Description"));
+    SERVICE_PRESHUTDOWN_INFO pi = { 0 }; SERVICE_DELAYED_AUTO_START_INFO di = { 5 };
+    CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, (BYTE *)&pi, sizeof pi, &need) && need == sizeof pi && pi.dwPreshutdownTimeout == 180000);
+    pi.dwPreshutdownTimeout = 1234; CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &pi));
+    pi.dwPreshutdownTimeout = 0; CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, (BYTE *)&pi, sizeof pi, &need) && pi.dwPreshutdownTimeout == 1234);
+    CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE *)&di, sizeof di, &need) && need == sizeof di && di.fDelayedAutostart == 0);
+    di.fDelayedAutostart = 3; SetLastError(0xdeadbeef); CHECK(!ChangeServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &di) && GetLastError() == ERROR_INVALID_PARAMETER);
+    di.fDelayedAutostart = 1; CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &di));
+    di.fDelayedAutostart = 7; CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE *)&di, sizeof di, &need) && di.fDelayedAutostart == 1);
+    SERVICE_REQUIRED_PRIVILEGES_INFOW rp = { (WCHAR *)L"SeChangeNotifyPrivilege\0SeImpersonatePrivilege\0" };
+    CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &rp));
+    CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, cb, sizeof cb, &need));
+    rp = *(SERVICE_REQUIRED_PRIVILEGES_INFOW *)cb;
+    CHECK(!wcscmp(rp.pmszRequiredPrivileges, L"SeChangeNotifyPrivilege") && !wcscmp(rp.pmszRequiredPrivileges + 24, L"SeImpersonatePrivilege") && !rp.pmszRequiredPrivileges[24 + 23]);
+    SetLastError(0xdeadbeef); CHECK(!ChangeServiceConfig2W(svc, 10, &di) && GetLastError() == ERROR_INVALID_LEVEL);
+    /* QueryServiceStatusEx */
+    SERVICE_STATUS_PROCESS sp;
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, NULL) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp - 1, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == sizeof sp);
+    CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwCurrentState == SERVICE_STOPPED && sp.dwProcessId == 0);
+}
+
 int main(int argc, char **argv)
 {
     GetTempPathA(MAX_PATH, marker); strcat(marker, "titania-svc-test.txt");
@@ -83,6 +163,7 @@ int main(int argc, char **argv)
           !wcscmp(qc->lpDisplayName, L"Titania Test Service"));
     SERVICE_DESCRIPTIONW desc = { (WCHAR *)L"started by tests/services.c" };
     CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc));
+    test_enum_config(svc);
     SERVICE_STATUS st;
     CHECK(QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED);
     CHECK(!ControlService(svc, SERVICE_CONTROL_STOP, &st) && GetLastError() == ERROR_SERVICE_NOT_ACTIVE);
