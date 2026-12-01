@@ -11,9 +11,18 @@
 # Only sources are added: a new sink would become the desktop's default sink on PipeWire.
 # usage: audio_devices.sh [--mic-only] COMMAND...    (cwd: the test directory)
 here=$(cd "$(dirname "$0")" && pwd)
-# one run at a time on this machine: test runs of parallel checkouts share the sound server, and the
-# tests find their source by its description (TitaniaTestMic) and check the default sink's output
-if command -v flock >/dev/null; then exec 9>"${XDG_RUNTIME_DIR:-/tmp}/titania-audio-devices.lock"; flock -w 600 9; fi
+# one run at a time per sound server: test runs of parallel checkouts share the server, and the tests
+# find their source by its description (TitaniaTestMic) and record the default sink's output. The
+# lock is the server's socket directory, which every run reaches, also sandboxed ones with a private
+# XDG_RUNTIME_DIR (bug: the lock file lived in XDG_RUNTIME_DIR, so sandboxed runs never waited for
+# each other and recorded each other's tones). flock works on a directory opened read-only.
+lockdir=
+case "$PULSE_SERVER" in unix:/*) lockdir=$(dirname "${PULSE_SERVER#unix:}") ;; esac
+[ -z "$lockdir" ] && lockdir=$(readlink -f "${PULSE_RUNTIME_PATH:-${XDG_RUNTIME_DIR:-/tmp}/pulse}" 2>/dev/null)
+if command -v flock >/dev/null; then
+    if [ -n "$lockdir" ] && [ -d "$lockdir" ]; then exec 9<"$lockdir"; else exec 9>"${XDG_RUNTIME_DIR:-/tmp}/titania-audio-devices.lock"; fi
+    flock -w 600 9
+fi
 full=1; [ "$1" = --mic-only ] && { full=0; shift; }
 # the sources are named per run (other test runs may share the server): remove only those whose run is gone
 pactl list short modules 2>/dev/null | sed -n 's/^\([0-9]*\).*source_name=titania_\(test_mic\|hotplug\)_\([0-9]*\) .*/\1 \3/p' | while read -r m pid; do

@@ -2035,6 +2035,21 @@ static void test_mix_loopback(IDirectSound8 *ds)
     WAVEFORMATEX w;
     double l, r, l0, r0;
     if (!rec_start()) { printf("FAIL: no WASAPI loopback recording\n"); fails++; return; }
+    /* the loopback records the whole sink: other audio at the test's frequencies (the desktop, a test
+     * run that does not share our lock) would decide the checks. Wait up to 10 s for it to end */
+    for (int i = 0; ; i++) {
+        double q = 0, x, y;
+        static const double fq[] = { 1000, 1111, 1500, 2000 };
+        rec_pump(300, 1);
+        for (int k = 0; k < 4; k++) {
+            x = goertzel(rec.buf, rec.n, rec.ch, fq[k], rec.rate); y = goertzel(rec.buf + 1, rec.n, rec.ch, fq[k], rec.rate);
+            if (x > q) q = x;
+            if (y > q) q = y;
+        }
+        if (q < 0.003) break;
+        if (i == 10) { printf("dsound loopback: no verdict: the sink plays other audio at the test frequencies (%.4f)\n", q); return; }
+        Sleep(1000);
+    }
     make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 1);
     CHECK_HR(create_buf(ds, DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY | DSBCAPS_GLOBALFOCUS, &w, 44100 * 2, &b), DS_OK);
     if (!b) return;
