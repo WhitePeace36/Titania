@@ -872,6 +872,8 @@ run "msi (Windows Installer: database API and SQL, packages, conditions, formatt
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
     run "msi with a package built by wixl (msitools): query, install, remove" "MSI WIXL OK" env TITANIA_STRICT=1 ../titania msi.exe wixl msi_wixl.msi
+    (cd $T && wixl -o msi_ca.msi ../../tests/msi_ca.wxs)
+    run "msi custom action server (DLL actions of the other architecture in a server process: session, database and record calls over the pipe; failures, a crash, nested and deferred actions)" "MSI CASERVER OK" env TITANIA_STRICT=1 ../titania msi.exe caserver msi_ca.msi
 else skip "msi with a wixl package" "msitools (wixl) not installed"; fi
 if command -v msiinfo >/dev/null 2>&1; then
     run "msi: a database Titania writes reads back in msitools" "Weight" sh -c "../titania msi.exe write msi_written.msi && msiinfo tables msi_written.msi | grep -qx Blob && msiinfo streams msi_written.msi | grep -qx rawstream && msiinfo export msi_written.msi Fruit"

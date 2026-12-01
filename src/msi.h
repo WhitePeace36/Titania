@@ -92,7 +92,7 @@ struct Field {
 
 /* ------------------------------------------------------------------ handle objects */
 
-enum ObjType { O_DB = 1, O_VIEW, O_RECORD, O_SUMINFO, O_PACKAGE };
+enum ObjType { O_DB = 1, O_VIEW, O_RECORD, O_SUMINFO, O_PACKAGE, O_REMOTE /* a handle of the installer, in a custom action server (src/msi_remote.cpp) */ };
 struct Obj {
     ObjType type;
     std::atomic<int> refs{1};
@@ -126,6 +126,7 @@ struct Record : Obj {
     struct Row *row = nullptr;
     std::shared_ptr<struct Row> row_keep;
     struct Table *table = nullptr;
+    DWORD host = 0;                       /* custom action server: the installer's handle of the fetched record */
     explicit Record(size_t n = 0) : Obj(O_RECORD), f(n + 1) {}
     UINT count() const { return (UINT)f.size() - 1; }
     bool in(UINT i) const { return i < f.size(); }
@@ -382,6 +383,46 @@ std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW6
 bool package_64bit(Package *p);
 /* host paths */
 std::string unix_path(const ustr &win);
+
+/* the custom action server (src/msi_remote.cpp). remote_of: the installer's handle when h is a
+ * remote handle of that kind (O_DB also takes a session), else 0; the r_* functions make the call
+ * in the installer */
+DWORD remote_of(DWORD h, ObjType kind);
+int ca_server_main(void *rd, void *wr);
+bool ca_server_call(Package *p, DWORD hinst, const ustr &dll, const ustr &entry, WORD machine, UINT *result);
+UINT r_get_property(DWORD rh, const ustr &name, ustr &v);
+UINT r_set_property(DWORD rh, const ustr &name, const ustr &v);
+int r_evaluate(DWORD rh, const ustr &c);
+UINT r_do_action(DWORD rh, const ustr &act);
+UINT r_sequence(DWORD rh, const ustr &t, int mode);
+UINT r_get_target(DWORD rh, const ustr &dir, ustr &v, bool source);
+UINT r_set_target(DWORD rh, const ustr &dir, const ustr &path);
+UINT r_comp_state(DWORD rh, const ustr &c, int *inst, int *act, bool feature);
+UINT r_set_state(DWORD rh, const ustr &c, int state, bool feature);
+UINT r_install_level(DWORD rh, int level);
+BOOL r_get_mode(DWORD rh, int mode);
+UINT r_set_mode(DWORD rh, int mode, BOOL on);
+WORD r_language(DWORD rh);
+int r_process_message(DWORD rh, int type, const Record *rec);
+UINT r_feature_cost(DWORD rh, const ustr &f, int tree, int state, int *cost);
+DWORD r_active_db(DWORD rh);
+UINT r_open_view(DWORD rh, const ustr &sql, DWORD *ph);
+UINT r_view_execute(DWORD rh, const Record *params);
+UINT r_view_fetch(DWORD rh, DWORD *phrec);
+UINT r_view_close(DWORD rh);
+UINT r_view_colinfo(DWORD rh, int kind, DWORD *phrec);
+UINT r_view_modify(DWORD rh, int mode, Record *rec);
+int r_view_error(DWORD rh, ustr &col);
+UINT r_primary_keys(DWORD rh, const ustr &table, DWORD *phrec);
+int r_table_persistent(DWORD rh, const ustr &table);
+int r_db_state(DWORD rh);
+UINT r_db_commit(DWORD rh);
+UINT r_format_record(DWORD rh, const Record *rec, ustr &out);
+UINT r_suminfo(DWORD rh, UINT updates, DWORD *ph);
+UINT r_si_count(DWORD rh, UINT *count);
+UINT r_si_get(DWORD rh, UINT pid, UINT *type, int *iv, DWORD ft[2], ustr *s, bool &is_str);
+UINT r_si_set(DWORD rh, UINT pid, UINT type, int iv, const DWORD *ft, const ustr *s);
+UINT r_si_persist(DWORD rh);
 
 /* MSI-internal: the last error record of this thread (MsiGetLastErrorRecord) */
 void set_last_error_record(int code, const std::vector<ustr> &args);

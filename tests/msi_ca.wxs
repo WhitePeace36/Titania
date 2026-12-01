@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- tests/msi.c (msi.exe caserver): DLL custom actions of both architectures (tests/msi_ca.c); the installer runs the
+     other architecture's DLL in a custom action server. Results land in properties and, for the install, in the registry. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{6E4F2B31-8C5D-4A22-9D3B-7F8091A2B3C4}" Name="Titania CA Server Test" Language="1033" Version="1.0.0"
+           Manufacturer="Titania" UpgradeCode="{6E4F2B31-8C5D-4A22-9D3B-7F8091A2AAAA}">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" />
+    <Media Id="1" Cabinet="ca.cab" EmbedCab="yes" />
+    <Binary Id="CA32" SourceFile="msi_ca32.dll" />
+    <Binary Id="CA64" SourceFile="msi_ca64.dll" />
+    <Property Id="CAINPUT" Value="hello" />
+    <Property Id="CALONG" Value="012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789" />
+    <CustomAction Id="Probe32" BinaryKey="CA32" DllEntry="CaProbe" Execute="immediate" Return="check" />
+    <CustomAction Id="Probe64" BinaryKey="CA64" DllEntry="CaProbe" Execute="immediate" Return="check" />
+    <CustomAction Id="Fail32" BinaryKey="CA32" DllEntry="CaFail" Execute="immediate" Return="check" />
+    <CustomAction Id="Fail64" BinaryKey="CA64" DllEntry="CaFail" Execute="immediate" Return="check" />
+    <CustomAction Id="Skip32" BinaryKey="CA32" DllEntry="CaSkip" Execute="immediate" Return="check" />
+    <CustomAction Id="Skip64" BinaryKey="CA64" DllEntry="CaSkip" Execute="immediate" Return="check" />
+    <CustomAction Id="Crash32" BinaryKey="CA32" DllEntry="CaCrash" Execute="immediate" Return="check" />
+    <CustomAction Id="Crash64" BinaryKey="CA64" DllEntry="CaCrash" Execute="immediate" Return="check" />
+    <CustomAction Id="CrashIgnored32" BinaryKey="CA32" DllEntry="CaCrash" Execute="immediate" Return="ignore" />
+    <CustomAction Id="NoExport32" BinaryKey="CA32" DllEntry="NoSuchExport" Execute="immediate" Return="check" />
+    <CustomAction Id="NoExport64" BinaryKey="CA64" DllEntry="NoSuchExport" Execute="immediate" Return="check" />
+    <CustomAction Id="Nested32" BinaryKey="CA32" DllEntry="CaNested" Execute="immediate" Return="check" />
+    <CustomAction Id="Nested64" BinaryKey="CA64" DllEntry="CaNested" Execute="immediate" Return="check" />
+    <CustomAction Id="SetNested" Property="NESTED" Value="nested-[CAINPUT]" />
+    <CustomAction Id="SetDef32" Property="Def32" Value="[TempFolder]msica_def32.txt" />
+    <CustomAction Id="SetDef64" Property="Def64" Value="[TempFolder]msica_def64.txt" />
+    <CustomAction Id="Def32" BinaryKey="CA32" DllEntry="CaDeferred" Execute="deferred" Return="check" />
+    <CustomAction Id="Def64" BinaryKey="CA64" DllEntry="CaDeferred" Execute="deferred" Return="check" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLDIR" Name="TitaniaCaTest">
+          <Component Id="CMain" Guid="{6E4F2B31-8C5D-4A22-9D3B-7F8091A2C001}">
+            <RegistryValue Root="HKLM" Key="Software\TitaniaCaTest" Name="Result32" Type="string" Value="[CARESULT32]" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="Software\TitaniaCaTest" Name="Result64" Type="string" Value="[CARESULT64]" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1"><ComponentRef Id="CMain" /></Feature>
+    <InstallExecuteSequence>
+      <Custom Action="Probe32" After="CostFinalize" />
+      <Custom Action="Probe64" After="Probe32" />
+      <Custom Action="SetDef32" After="InstallInitialize" />
+      <Custom Action="SetDef64" After="SetDef32" />
+      <Custom Action="Def32" After="SetDef64" />
+      <Custom Action="Def64" After="Def32" />
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

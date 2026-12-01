@@ -981,6 +981,11 @@ int tt_msiexec_main(void)
     ustr cl = wz(tt_cmdline_w);
     std::vector<ustr> args = split_args(cl);
     if (!args.empty()) args.erase(args.begin());   /* the program */
+    /* a custom action server for an installer of the other architecture (src/msi_remote.cpp) */
+    if (args.size() == 3 && args[0] == u"/titania-ca-server") {
+        unsigned long rd = strtoul(u8(args[1]).c_str(), nullptr, 16), wr = strtoul(u8(args[2]).c_str(), nullptr, 16);
+        return ca_server_main((void *)(uintptr_t)rd, (void *)(uintptr_t)wr);
+    }
     enum { NONE, INSTALL, REMOVE, REPAIR } mode = NONE;
     ustr package, props, repair = u"omus";
     int ui_level = 5;   /* full UI: basic progress here */

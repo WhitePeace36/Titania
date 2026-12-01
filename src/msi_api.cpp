@@ -119,6 +119,7 @@ static WINAPI UINT tt_MsiOpenDatabaseA(const char *path, const char *persist, DW
 }
 static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
 {
+    if (DWORD rh = remote_of(h, O_DB)) return r_db_commit(rh);
     Ptr<Database> db = get<Database>(h, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
     tt::ScopedLock l(db->lock);
@@ -126,6 +127,7 @@ static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
 }
 static WINAPI int tt_MsiGetDatabaseState(DWORD h)
 {
+    if (DWORD rh = remote_of(h, O_DB)) return r_db_state(rh);
     Ptr<Database> db = get<Database>(h, O_DB);
     if (!db) return -1;   /* MSIDBSTATE_ERROR */
     return db->read_only ? 0 : 1;
@@ -147,6 +149,7 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
     *ph = 0;
+    if (DWORD rh = remote_of(hdb, O_DB)) return r_open_view(rh, q, ph);
     Ptr<Database> db = db_of(hdb);
     if (!db) return ERROR_INVALID_HANDLE;
     Ptr<View> v(new View());
@@ -175,6 +178,11 @@ static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 
 static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
 {
+    if (DWORD rh = remote_of(hv, O_VIEW)) {
+        Ptr<Record> params;
+        if (hrec) { params = get<Record>(hrec, O_RECORD); if (!params) return ERROR_INVALID_HANDLE; }
+        return r_view_execute(rh, params.get());
+    }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
     Ptr<Record> params;
@@ -189,6 +197,7 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
     *phrec = 0;
+    if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_fetch(rh, phrec);
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
     if (!v->executed) return E_FUNCTION_FAILED;
@@ -198,6 +207,7 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
 }
 static WINAPI UINT tt_MsiViewClose(DWORD hv)
 {
+    if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_close(rh);
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
     v->results.clear();
@@ -210,6 +220,7 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
     if (!phrec) return ERROR_INVALID_PARAMETER;
     *phrec = 0;
     if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_colinfo(rh, kind, phrec);
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
     std::vector<ustr> names, types;
@@ -224,17 +235,25 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
 }
 static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
 {
+    DWORD rh = remote_of(hv, O_VIEW);
     Ptr<View> v = get<View>(hv, O_VIEW);
-    if (!v) return ERROR_INVALID_HANDLE;
+    if (!v && !rh) return ERROR_INVALID_HANDLE;
     Ptr<Record> rec = get<Record>(hrec, O_RECORD);
     if (!rec) return ERROR_INVALID_HANDLE;
     if (mode < -1 || mode > 11) return ERROR_INVALID_DATA;
+    if (rh) return r_view_modify(rh, mode, rec.get());
     if ((mode == 0 || mode == 2) && !rec->row) return E_FUNCTION_FAILED;   /* not a fetched record */
     return view_modify(v.get(), mode, rec.get());
 }
 static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
 {
     if (!len) return -3;   /* MSIDBERROR_INVALIDARG */
+    if (DWORD rh = remote_of(hv, O_VIEW)) {
+        ustr col;
+        int e = r_view_error(rh, col);
+        if (e < 0) return e;
+        return copy_out_w(col, buf, len) == ERROR_MORE_DATA ? -1 : e;
+    }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return -2;     /* MSIDBERROR_FUNCTIONERROR */
     if (copy_out_w(ustr(), buf, len) == ERROR_MORE_DATA) return -1;   /* MSIDBERROR_MOREDATA */
@@ -243,6 +262,12 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
 static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 {
     if (!len) return -3;
+    if (DWORD rh = remote_of(hv, O_VIEW)) {
+        ustr col;
+        int e = r_view_error(rh, col);
+        if (e < 0) return e;
+        return copy_out_a(col, buf, len) == ERROR_MORE_DATA ? -1 : e;
+    }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return -2;
     if (copy_out_a(ustr(), buf, len) == ERROR_MORE_DATA) return -1;
@@ -253,6 +278,7 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
     *phrec = 0;
+    if (DWORD rh = remote_of(hdb, O_DB)) return r_primary_keys(rh, table, phrec);
     Ptr<Database> db = db_of(hdb);
     if (!db) return ERROR_INVALID_HANDLE;
     tt::ScopedLock l(db->lock);
@@ -278,6 +304,7 @@ static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysA(DWORD hdb, const char *table, D
 /* MSICONDITION: FALSE 0, TRUE 1, NONE 2, ERROR 3 */
 static int table_persistent(DWORD hdb, const ustr &table)
 {
+    if (DWORD rh = remote_of(hdb, O_DB)) return r_table_persistent(rh, table);
     Ptr<Database> db = db_of(hdb);
     if (!db) return 3;
     tt::ScopedLock l(db->lock);
@@ -292,7 +319,7 @@ static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table)
 static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, int cond)
 {
     Ptr<Database> db = db_of(hdb);
-    if (!db) return ERROR_INVALID_HANDLE;
+    if (!db && !remote_of(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     TT_FIXME("msi: transforms (.mst) are not supported yet\n");
     return E_INSTALL_TRANSFORM_FAILURE;
 }
@@ -438,6 +465,13 @@ static WINAPI UINT tt_MsiFormatRecordW(DWORD hinst, DWORD hrec, WCHAR *buf, DWOR
 {
     Ptr<Record> r = get<Record>(hrec, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    if (DWORD rh = remote_of(hinst, O_PACKAGE)) {
+        ustr s;
+        UINT e = r_format_record(rh, r.get(), s);
+        if (e) return e;
+        if (buf && !len) return ERROR_INVALID_PARAMETER;
+        return copy_out_w(s, buf, len);
+    }
     Package *p = hinst ? package_of(hinst) : nullptr;
     if (hinst && !p) return ERROR_INVALID_HANDLE;
     ustr s = format_record(p, *r.get());
@@ -449,6 +483,13 @@ static WINAPI UINT tt_MsiFormatRecordA(DWORD hinst, DWORD hrec, char *buf, DWORD
 {
     Ptr<Record> r = get<Record>(hrec, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    if (DWORD rh = remote_of(hinst, O_PACKAGE)) {
+        ustr s;
+        UINT e = r_format_record(rh, r.get(), s);
+        if (e) return e;
+        if (buf && !len) return ERROR_INVALID_PARAMETER;
+        return copy_out_a(s, buf, len);
+    }
     Package *p = hinst ? package_of(hinst) : nullptr;
     if (hinst && !p) return ERROR_INVALID_HANDLE;
     ustr s = format_record(p, *r.get());
@@ -477,6 +518,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
     *ph = 0;
     Ptr<SumInfoObj> s(new SumInfoObj());
     s->updates = updates;
+    if (DWORD rh = remote_of(hdb, O_DB)) return r_suminfo(rh, updates, ph);
     if (hdb) {
         Ptr<Database> db = db_of(hdb);
         if (!db) return ERROR_INVALID_HANDLE;
@@ -500,6 +542,7 @@ static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UI
 static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph) { return get_suminfo(hdb, ansi_to_u16(path), updates, ph); }
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyCount(DWORD h, UINT *count)
 {
+    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_count(rh, count);
     Ptr<SumInfoObj> s = get<SumInfoObj>(h, O_SUMINFO);
     if (!s) return ERROR_INVALID_HANDLE;
     if (count) *count = (UINT)s->si->props.size();
@@ -509,6 +552,7 @@ struct FILETIME_ { DWORD lo, hi; };
 static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, ustr *s, bool &is_str)
 {
     is_str = false;
+    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_get(rh, pid, type, iv, (DWORD *)ft, s, is_str);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
     auto it = si->si->props.find(pid);
@@ -535,6 +579,7 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyA(DWORD h, UINT pid, UINT *type, 
 }
 static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *ft, const ustr *s)
 {
+    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_set(rh, pid, type, iv, (const DWORD *)ft, s);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
     UINT want = suminfo_type(pid);
@@ -567,6 +612,7 @@ static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, i
 }
 static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
 {
+    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_persist(rh);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
     if (!si->updates) return E_FUNCTION_FAILED;

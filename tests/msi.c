@@ -7,7 +7,9 @@
  *   msi.exe                    the tests
  *   msi.exe write PATH         write the query test database to PATH (cross-checked with msiinfo)
  *   msi.exe wixl PATH          query, install and remove a package built by wixl (msitools)
- *   msi.exe camarker PATH      (deferred custom action) write PATH */
+ *   msi.exe camarker PATH      (deferred custom action) write PATH
+ *   msi.exe caserver PATH      DLL custom actions of both architectures (tests/msi_ca.c, tests/msi_ca.wxs):
+ *                              the other architecture's run in a custom action server */
 #define _WIN32_WINNT 0x0A00
 #define _WIN32_MSI 500
 #include <stdio.h>
@@ -1191,6 +1193,89 @@ static void test_wow64_install(const char *pkg)
     }
 }
 
+/* the custom action server: DLL actions of the other architecture (x86 in a 64-bit process, x64 in a
+ * 32-bit one) run in a server process of theirs and reach this session over MSI calls */
+static void caprop(MSIHANDLE h, const char *name, char *buf, DWORD size)
+{
+    DWORD n = size;
+    buf[0] = 0;
+    if (MsiGetPropertyA(h, name, buf, &n)) buf[0] = 0;
+}
+static void test_caserver(const char *msi)
+{
+    MSIHANDLE h = 0;
+    char buf[600], code[64] = "{6E4F2B31-8C5D-4A22-9D3B-7F8091A2B3C4}";
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECKR(MsiOpenPackageA(msi, &h), 0);
+    if (!h) return;
+    CHECKR(MsiDoActionA(h, "CostInitialize"), 0);
+    CHECKR(MsiDoActionA(h, "CostFinalize"), 0);
+    /* both architectures: one runs here, the other in the server; the same checks pass in both */
+    for (int bits = 32; bits <= 64; bits += 32) {
+        char act[32], prop[32];
+        snprintf(act, sizeof act, "Probe%d", bits);
+        CHECKR(MsiDoActionA(h, act), 0);
+        snprintf(prop, sizeof prop, "CARESULT%d", bits);
+        caprop(h, prop, buf, sizeof buf);
+        if (strcmp(buf, "ok")) printf("  %s: %s\n", prop, buf);
+        CHECK(!strcmp(buf, "ok"));
+        caprop(h, "CABITS", buf, sizeof buf);   /* it really ran in a process of that architecture */
+        CHECK(atoi(buf) == bits);
+        caprop(h, "CASET", buf, sizeof buf);    /* MsiSetProperty in the server reached this session */
+        CHECK(!strcmp(buf, "set-by-ca"));
+        MsiSetPropertyA(h, "CASET", "");
+        /* the temporary row the action inserted is in this session's database */
+        MSIHANDLE db = MsiGetActiveDatabase(h), v = 0, r = 0;
+        char q[128];
+        snprintf(q, sizeof q, "SELECT `Value` FROM `Property` WHERE `Property` = 'CATEMP%d'", bits);
+        CHECKR(MsiDatabaseOpenViewA(db, q, &v), 0);
+        CHECKR(MsiViewExecute(v, 0), 0);
+        CHECKR(MsiViewFetch(v, &r), 0);
+        DWORD n = sizeof buf;
+        buf[0] = 0;
+        if (r) MsiRecordGetStringA(r, 1, buf, &n);
+        CHECK(!strcmp(buf, "temporary"));
+        MsiCloseHandle(r); MsiCloseHandle(v); MsiCloseHandle(db);
+        /* the action's own result codes */
+        snprintf(act, sizeof act, "Fail%d", bits);
+        CHECKR(MsiDoActionA(h, act), ERROR_INSTALL_FAILURE);
+        snprintf(act, sizeof act, "Skip%d", bits);
+        CHECKR(MsiDoActionA(h, act), ERROR_NO_MORE_ITEMS);
+        snprintf(act, sizeof act, "NoExport%d", bits);
+        CHECKR(MsiDoActionA(h, act), ERROR_INSTALL_FAILURE);
+        /* a nested action from the action (a type 51 action, run by the installer) */
+        MsiSetPropertyA(h, "NESTED", "");
+        snprintf(act, sizeof act, "Nested%d", bits);
+        CHECKR(MsiDoActionA(h, act), 0);
+        caprop(h, "CANESTEDRESULT", buf, sizeof buf);
+        CHECK(!strcmp(buf, "0"));
+        caprop(h, "NESTED", buf, sizeof buf);
+        CHECK(!strcmp(buf, "nested-hello"));
+    }
+    /* a crash in the server process fails the action; this process and the session go on */
+    CHECKR(MsiDoActionA(h, sizeof(void *) == 8 ? "Crash32" : "Crash64"), ERROR_INSTALL_FAILURE);
+    if (sizeof(void *) == 8) CHECKR(MsiDoActionA(h, "CrashIgnored32"), 0);
+    caprop(h, "CAINPUT", buf, sizeof buf);
+    CHECK(!strcmp(buf, "hello"));
+    CHECKR(MsiCloseHandle(h), 0);
+
+    /* the whole install: immediate results in the registry, deferred actions of both architectures */
+    char t[MAX_PATH], f32[MAX_PATH], f64[MAX_PATH];
+    GetTempPathA(MAX_PATH, t);
+    snprintf(f32, sizeof f32, "%smsica_def32.txt", t);
+    snprintf(f64, sizeof f64, "%smsica_def64.txt", t);
+    DeleteFileA(f32); DeleteFileA(f64);
+    CHECKR(MsiInstallProductA(msi, NULL), 0);
+    /* a 32-bit package's component: its registry values are in the 32-bit view */
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaCaTest", "Result32", buf, sizeof buf) && !strcmp(buf, "ok"));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaCaTest", "Result64", buf, sizeof buf) && !strcmp(buf, "ok"));
+    CHECK(file_text(f32, buf, sizeof buf) && !strcmp(buf, "deferred32 scheduled 1"));
+    CHECK(file_text(f64, buf, sizeof buf) && !strcmp(buf, "deferred64 scheduled 1"));
+    CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_UNKNOWN);
+    DeleteFileA(f32); DeleteFileA(f64);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -1231,6 +1316,11 @@ int main(int argc, char **argv)
         CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_UNKNOWN);
         CHECK(!exists("C:\\Program Files\\TitaniaWixl\\hello.txt") && !exists("C:\\Program Files (x86)\\TitaniaWixl\\hello.txt"));
         printf(fails ? "MSI WIXL FAILED (%d)\n" : "MSI WIXL OK\n", fails);
+        return fails != 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "caserver")) {
+        test_caserver(argv[2]);
+        printf(fails ? "MSI CASERVER FAILED (%d)\n" : "MSI CASERVER OK\n", fails);
         return fails != 0;
     }
     char pkg[MAX_PATH], pkg2[MAX_PATH];

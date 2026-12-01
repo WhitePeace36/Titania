@@ -1608,12 +1608,42 @@ static UINT run_exe(Package *p, const ustr &cmdline, const ustr &dir, bool async
     return ERROR_SUCCESS;
 }
 
+/* the machine of a PE file (0 when it is not one) */
+static WORD pe_machine(const ustr &path)
+{
+    std::string u = unix_path(path);
+    int fd = u.empty() ? -1 : open(u.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint8_t h[0x40];
+    uint32_t pe = 0;
+    uint8_t sig[6];
+    WORD m = 0;
+    if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z') {
+        memcpy(&pe, h + 0x3C, 4);
+        if (pread(fd, sig, 6, pe) == 6 && !memcmp(sig, "PE\0\0", 4)) m = (WORD)(sig[4] | sig[5] << 8);
+    }
+    close(fd);
+    return m;
+}
+
 static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
+    /* a DLL of the other architecture runs in a custom action server of its architecture */
+    WORD machine = pe_machine(dll_path);
+    if ((machine == 0x14C || machine == 0x8664) && machine != (TT_64 ? 0x8664 : 0x14C)) {
+        UINT r = E_INSTALL_FAILURE;
+        DWORD hi = handle_new(p);
+        bool ran = ca_server_call(p, hi, dll_path, entry, machine, &r);
+        handle_close(hi);
+        if (ran) p->log("Custom action: %s!%s returned %u", u8(dll_path).c_str(), u8(entry).c_str(), r);
+        if (ignore) return ERROR_SUCCESS;
+        if (r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS || r == E_INSTALL_USEREXIT || r == ERROR_SUCCESS) return r;
+        return E_INSTALL_FAILURE;
+    }
     typedef void *(WINAPI *ll_t)(const WCHAR *);
     void *h = k32<ll_t>("LoadLibraryW")(wc(dll_path));
     if (!h) {
-        p->log("Custom action: cannot load %s (a DLL of the other architecture needs a custom action server, not implemented yet)", u8(dll_path).c_str());
+        p->log("Custom action: cannot load %s", u8(dll_path).c_str());
         return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     }
     std::string e = u8(entry);
@@ -2206,6 +2236,7 @@ static WINAPI UINT tt_MsiOpenPackageExW(const WCHAR *path, DWORD opts, DWORD *ph
 static WINAPI UINT tt_MsiOpenPackageExA(const char *path, DWORD opts, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(ansi_to_u16(path), ph, opts & 1); }
 static WINAPI DWORD tt_MsiGetActiveDatabase(DWORD h)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_active_db(rh);
     Ptr<Package> p = pkg(h);
     if (!p) return 0;
     return handle_new(p->db.get());
@@ -2213,6 +2244,7 @@ static WINAPI DWORD tt_MsiGetActiveDatabase(DWORD h)
 
 static UINT get_property(DWORD h, const ustr &name, ustr &v)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_get_property(rh, name, v);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     v = p->prop(name);
@@ -2239,6 +2271,7 @@ static WINAPI UINT tt_MsiGetPropertyA(DWORD h, const char *name, char *buf, DWOR
 static UINT set_property(DWORD h, const ustr &name, const ustr &v)
 {
     if (name.empty()) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_property(rh, name, v);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (p->in_deferred) return E_FUNCTION_FAILED;
@@ -2250,6 +2283,7 @@ static WINAPI UINT tt_MsiSetPropertyA(DWORD h, const char *name, const char *v) 
 
 static int evaluate(DWORD h, const ustr &c)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_evaluate(rh, c);
     Ptr<Package> p = pkg(h);
     if (!p) return 3;   /* MSICONDITION_ERROR */
     return p->eval_condition(c);
@@ -2260,6 +2294,7 @@ static WINAPI int tt_MsiEvaluateConditionA(DWORD h, const char *c) { return c ? 
 static UINT do_action(DWORD h, const ustr &a)
 {
     if (a.empty()) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_do_action(rh, a);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (a == u"INSTALL") return p->sequence(u"InstallExecuteSequence");
@@ -2270,6 +2305,7 @@ static WINAPI UINT tt_MsiDoActionA(DWORD h, const char *a) { if (!a) return ERRO
 static WINAPI UINT tt_MsiSequenceW(DWORD h, const WCHAR *t, int mode)
 {
     if (!t) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_sequence(rh, wz(t), mode);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     return p->sequence(wz(t));
@@ -2278,6 +2314,7 @@ static WINAPI UINT tt_MsiSequenceA(DWORD h, const char *t, int mode) { if (!t) r
 
 static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_get_target(rh, dir, v, source);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (!p->dirs.count(dir)) return E_DIRECTORY;
@@ -2311,6 +2348,7 @@ static WINAPI UINT tt_MsiGetSourcePathA(DWORD h, const char *d, char *buf, DWORD
 static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
 {
     if (dir.empty() || path.empty()) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_target(rh, dir, path);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (!p->dirs.count(dir)) return E_DIRECTORY;
@@ -2327,6 +2365,7 @@ static WINAPI UINT tt_MsiSetTargetPathA(DWORD h, const char *d, const char *path
 
 static UINT comp_state(DWORD h, const ustr &c, int *inst, int *act, bool feature)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_comp_state(rh, c, inst, act, feature);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (feature) {
@@ -2348,6 +2387,7 @@ static WINAPI UINT tt_MsiGetFeatureStateW(DWORD h, const WCHAR *c, int *i, int *
 static WINAPI UINT tt_MsiGetFeatureStateA(DWORD h, const char *c, int *i, int *a) { if (!c) return ERROR_INVALID_PARAMETER; return comp_state(h, ansi_to_u16(c), i, a, true); }
 static UINT set_state(DWORD h, const ustr &c, int state, bool feature)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_state(rh, c, state, feature);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (state != IS_LOCAL && state != IS_ABSENT && state != IS_SOURCE && state != IS_ADVERTISED && state != IS_UNKNOWN && state != IS_DEFAULT) return ERROR_INVALID_PARAMETER;
@@ -2372,6 +2412,7 @@ static WINAPI UINT tt_MsiSetFeatureStateW(DWORD h, const WCHAR *c, int s) { if (
 static WINAPI UINT tt_MsiSetFeatureStateA(DWORD h, const char *c, int s) { if (!c) return ERROR_INVALID_PARAMETER; return set_state(h, ansi_to_u16(c), s, true); }
 static WINAPI UINT tt_MsiSetInstallLevel(DWORD h, int level)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_install_level(rh, level);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     p->set_prop(u"INSTALLLEVEL", itos(level));
@@ -2380,6 +2421,7 @@ static WINAPI UINT tt_MsiSetInstallLevel(DWORD h, int level)
 }
 static WINAPI BOOL tt_MsiGetMode(DWORD h, int mode)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_get_mode(rh, mode);
     Ptr<Package> p = pkg(h);
     if (!p) return FALSE;
     switch (mode) {
@@ -2397,6 +2439,7 @@ static WINAPI BOOL tt_MsiGetMode(DWORD h, int mode)
 }
 static WINAPI UINT tt_MsiSetMode(DWORD h, int mode, BOOL on)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_mode(rh, mode, on);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (mode == 6) { p->reboot = on ? std::max(p->reboot, 1) : 0; return ERROR_SUCCESS; }
@@ -2405,6 +2448,7 @@ static WINAPI UINT tt_MsiSetMode(DWORD h, int mode, BOOL on)
 }
 static WINAPI WORD tt_MsiGetLanguage(DWORD h)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_language(rh);
     Ptr<Package> p = pkg(h);
     if (!p) return 0;
     int v = 0;
@@ -2413,6 +2457,11 @@ static WINAPI WORD tt_MsiGetLanguage(DWORD h)
 }
 static WINAPI int tt_MsiProcessMessage(DWORD h, int type, DWORD hrec)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) {
+        Ptr<Record> r(static_cast<Record *>(handle_get(hrec, O_RECORD)));
+        if (!r && (type & 0xFF000000) != 0x0C000000 && (type & 0xFF000000) != 0x0D000000) return -1;
+        return r_process_message(rh, type, r.get());
+    }
     Ptr<Package> p = pkg(h);
     if (!p) return -1;
     Ptr<Record> r(static_cast<Record *>(handle_get(hrec, O_RECORD)));
@@ -2421,6 +2470,7 @@ static WINAPI int tt_MsiProcessMessage(DWORD h, int type, DWORD hrec)
 }
 static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int state, int *cost)
 {
+    if (DWORD rh = remote_of(h, O_PACKAGE)) { if (!f || !cost) return ERROR_INVALID_PARAMETER; return r_feature_cost(rh, wz(f), tree, state, cost); }
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (!f || !cost) return ERROR_INVALID_PARAMETER;
@@ -2431,7 +2481,7 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
 static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx, int state, WCHAR *drive, DWORD *len, int *cost, int *temp)
 {
     Ptr<Package> p = pkg(h);
-    if (!p) return ERROR_INVALID_HANDLE;
+    if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
     if (idx) return ERROR_NO_MORE_ITEMS;
     if (cost) *cost = 0;
     if (temp) *temp = 0;

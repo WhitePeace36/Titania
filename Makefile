@@ -105,7 +105,7 @@ $(BUILD)/ntdll.so: | $(BUILD)
 
 $(BUILD)/audio.o $(BUILD)/audio_pulse.o $(BUILD)/audio_pw.o: src/audio_be.h
 $(BUILD)/loader.o: src/ordinals.inc
-$(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o: src/msi.h src/cab.h
+$(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o $(BUILD)/msi_remote.o: src/msi.h src/cab.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
 $(BUILD)/crypto.o: src/crypto_capi_rsa.inc src/crypto_ncrypt.inc src/crypto_cng.inc src/crypto_cng_sym.inc src/crypto_cng_asym.inc src/crypto_cng_props.inc
 $(BUILD)/crypto.o $(BUILD)/crypt32.o $(BUILD)/crypt_asn1.o $(BUILD)/crypt_cert.o $(BUILD)/crypt_chain.o $(BUILD)/crypt_keys.o $(BUILD)/crypt_msg.o $(BUILD)/crypt_cmsg.o $(BUILD)/crypt_message.o: src/crypt_int.h
@@ -284,8 +284,11 @@ $(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c | $(BUILD)/te
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/setupapi_reg.dll tests/setupapi_reg.c -ladvapi32
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi
 # Windows Installer: cabinet fixtures (tests/make_cab.py)
-$(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py | $(BUILD)/tests
+# custom action DLLs of both architectures (msi.exe caserver: the other one runs in a custom action server)
+$(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py tests/msi_ca.c | $(BUILD)/tests
 	python3 -I tests/make_cab.py $(BUILD)/tests
+	i686-w64-mingw32-gcc -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/msi_ca32.dll tests/msi_ca.c -lmsi
+	x86_64-w64-mingw32-gcc -O2 -shared -static -o $(BUILD)/tests/msi_ca64.dll tests/msi_ca.c -lmsi
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lmsi -lcabinet
 # FormatMessage: a message table in two languages (windmc)
 $(BUILD)/tests/formatmsg.exe: tests/formatmsg.c tests/formatmsg.mc | $(BUILD)/tests
