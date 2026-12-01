@@ -1,5 +1,6 @@
 /*
- * shlwapi file streams (SHCreateStreamOnFile, SHCreateStreamOnFileEx) and the IStream_* helpers.
+ * shlwapi file streams (SHCreateStreamOnFile, SHCreateStreamOnFileEx), the IStream_* helpers and the
+ * data block lists (SHAddDataBlock & co., ordinals 17-22).
  * File streams sit on a kernel32 file handle, so sharing modes, attributes and error codes are
  * Windows'; the method results follow Windows as Wine's istream tests observe them (writes to a
  * read-only stream fail with STG_E_ACCESSDENIED, Revert/Clone are E_NOTIMPL, a bad seek origin is
@@ -7,6 +8,7 @@
  */
 #include "shlwapi_int.h"
 #include "istream.h"
+#include <vector>
 
 using namespace shl;
 
@@ -235,6 +237,103 @@ static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
     return FALSE;
 }
 
+/* ------------------------------------------------------------------ data block lists (shell links' extra data)
+ * A list is one LocalAlloc'd block of { DWORD cbSize; DWORD dwSignature; data } items ending in a
+ * zero DWORD. An item whose size is not a multiple of 4 is stored inside a container item
+ * (signature ~0) rounded up to 4 bytes, as Windows does; Find and Remove look through containers. */
+namespace {
+struct DBH { DWORD size, sig; };
+constexpr DWORD DB_CONTAINER = ~0u;
+inline DBH *db_next(DBH *p) { return (DBH *)((BYTE *)p + p->size); }
+/* the bytes in use up to (not including) the terminator */
+size_t db_used(DBH *l) { size_t n = 0; for (DBH *p = l; p->size; p = db_next(p)) n += p->size; return n; }
+bool db_matches(DBH *p, DWORD sig) { return p->sig == sig || (p->sig == DB_CONTAINER && p[1].sig == sig); }
+} // namespace
+
+static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
+{
+    if (!list || !item || item->size < sizeof(DBH) || item->sig == DB_CONTAINER) return FALSE;
+    if (item->size > 0x7fffff00) return FALSE;   /* size math must not wrap */
+    DWORD size = item->size & 3 ? ((item->size + 3) & ~3u) + (DWORD)sizeof(DBH) : item->size;
+    size_t used = *list ? db_used(*list) : 0;
+    if (used + size + 4 > 0xffffffffu) return FALSE;
+    DBH *l = *list
+        ? (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, used + size + 4, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
+        : (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, size + 4);
+    if (!l) return FALSE;
+    *list = l;
+    DBH *at = (DBH *)((BYTE *)l + used), *dst = at;
+    memset(at, 0, size + 4);
+    if (size != item->size) { at->size = size; at->sig = DB_CONTAINER; dst = at + 1; }
+    memcpy(dst, item, item->size);
+    return TRUE;
+}
+static WINAPI DBH *tt_SHFindDataBlock(DBH *list, DWORD sig)
+{
+    if (!list) return nullptr;
+    for (DBH *p = list; p->size; p = db_next(p))
+        if (db_matches(p, sig)) return p->sig == DB_CONTAINER ? p + 1 : p;
+    return nullptr;
+}
+/* removes the first item with that signature; the list is freed (and NULL) when it becomes empty */
+static WINAPI BOOL tt_SHRemoveDataBlock(DBH **list, DWORD sig)
+{
+    if (!list || !*list) return FALSE;
+    DBH *p = *list;
+    while (p->size && !db_matches(p, sig)) p = db_next(p);
+    if (!p->size) return FALSE;
+    size_t used = db_used(*list), gone = p->size;
+    BYTE *next = (BYTE *)db_next(p);
+    memmove(p, next, (size_t)((BYTE *)*list + used + 4 - next));
+    if (used - gone == 0) { K32(LocalFree, void *, void *)(*list); *list = nullptr; return TRUE; }
+    if (DBH *l = (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, used - gone + 4, 0x42)) *list = l;
+    return TRUE;
+}
+static WINAPI void tt_SHFreeDataBlockList(DBH *list) { if (list) K32(LocalFree, void *, void *)(list); }
+/* each item as is (a contained item without its container), then a zero DWORD; a short write is STG_E_MEDIUMFULL */
+static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
+{
+    if (!s) return E_INVALIDARG;
+    ULONG put_ = 0;
+    if (list)
+        for (DBH *p = list; p->size; p = db_next(p)) {
+            DBH *it = p->sig == DB_CONTAINER ? p + 1 : p;
+            HRESULT hr = s->Write(it, it->size, &put_);
+            if (FAILED(hr)) return hr;
+            if (put_ != it->size) return STG_E_MEDIUMFULL_;
+        }
+    DWORD zero = 0;
+    return s->Write(&zero, sizeof zero, &put_);
+}
+/* reads items up to a zero size, a short read or an item over 64 KB (the stream is put back before
+ * its size, which is left for the caller); a read error is returned. Any list in *list is freed. */
+static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
+{
+    if (!s || !list) return E_INVALIDARG;
+    if (*list) { K32(LocalFree, void *, void *)(*list); *list = nullptr; }
+    std::vector<BYTE> buf;
+    HRESULT hr = S_OK;
+    for (;;) {
+        DWORD size = 0;
+        ULONG got = 0;
+        hr = s->Read(&size, sizeof size, &got);
+        if (FAILED(hr) || got != sizeof size || !size) break;
+        if (size > 0xffff) {
+            uint64_t pos;
+            if (SUCCEEDED(s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos))) s->Seek((int64_t)pos - 4, 0 /* STREAM_SEEK_SET */, nullptr);
+            break;
+        }
+        if (size < sizeof(DBH)) continue;
+        buf.resize(size);
+        ((DBH *)buf.data())->size = size;
+        hr = s->Read(buf.data() + 4, size - 4, &got);
+        if (FAILED(hr) || got != size - 4) break;
+        tt_SHAddDataBlock(list, (DBH *)buf.data());
+    }
+    return hr;
+}
+
 TT_EXPORTS("shlwapi", shlwapi_stream,
     TT_X(SHCreateStreamOnFileEx), TT_X(SHCreateStreamOnFileW), TT_X(SHCreateStreamOnFileA), TT_X(IStream_Read), TT_X(IStream_Write),
-    TT_X(IStream_Reset), TT_X(IStream_Size), TT_X(SHIsEmptyStream))
+    TT_X(IStream_Reset), TT_X(IStream_Size), TT_X(SHIsEmptyStream),
+    TT_X(SHAddDataBlock), TT_X(SHFindDataBlock), TT_X(SHRemoveDataBlock), TT_X(SHFreeDataBlockList), TT_X(SHWriteDataBlockList), TT_X(SHReadDataBlockList))

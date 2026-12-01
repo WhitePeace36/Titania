@@ -1246,6 +1246,67 @@ static void test_reg_streams(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, key); RegDeleteKeyW(HKEY_CURRENT_USER, key);
 }
 
+/* data block lists, shlwapi ordinals 17-22 (missing before: GetProcAddress by ordinal failed) */
+typedef struct { DWORD cbSize, dwSignature; } DBH_;
+static void test_data_blocks(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    HRESULT (WINAPI *pWriteList)(IStream *, DBH_ *) = (void *)GetProcAddress(shl, (const char *)17);
+    HRESULT (WINAPI *pReadList)(IStream *, DBH_ **) = (void *)GetProcAddress(shl, (const char *)18);
+    void (WINAPI *pFreeList)(DBH_ *) = (void *)GetProcAddress(shl, (const char *)19);
+    BOOL (WINAPI *pAdd)(DBH_ **, const DBH_ *) = (void *)GetProcAddress(shl, (const char *)20);
+    BOOL (WINAPI *pRemove)(DBH_ **, DWORD) = (void *)GetProcAddress(shl, (const char *)21);
+    DBH_ *(WINAPI *pFind)(DBH_ *, DWORD) = (void *)GetProcAddress(shl, (const char *)22);
+    BYTE buf[64]; DBH_ *it = (DBH_ *)buf, *list = NULL, *f; IStream *st; ULONG got; LARGE_INTEGER zero = { 0 }; DWORD d;
+    CHECK(pWriteList && pReadList && pFreeList && pAdd && pRemove && pFind);
+    if (!pWriteList || !pReadList || !pFreeList || !pAdd || !pRemove || !pFind) return;
+    /* an aligned item is stored as is; an odd-sized one inside a container (signature ~0) */
+    for (int i = 0; i < 64; i++) buf[i] = (BYTE)i;
+    it->cbSize = 16; it->dwSignature = 7;
+    CHECK(pAdd(&list, it) && list && list->cbSize == 16 && list->dwSignature == 7);
+    it->cbSize = 13; it->dwSignature = 9;
+    CHECK(pAdd(&list, it));
+    f = pFind(list, 9);
+    CHECK(f && f->cbSize == 13 && f->dwSignature == 9 && f[-1].dwSignature == ~0u && f[-1].cbSize == 24 && ((BYTE *)f)[12] == 12);
+    f = pFind(list, 7);
+    CHECK(f == list && *(DWORD *)((BYTE *)list + 16 + 24) == 0 && LocalSize(list) >= 44);   /* terminated */
+    CHECK(pFind(list, 8) == NULL && pFind(NULL, 7) == NULL);
+    /* bad items: too small, the container signature, NULL */
+    it->cbSize = 7; CHECK(!pAdd(&list, it) && pFind(list, 9)->cbSize == 13);
+    it->cbSize = 44; it->dwSignature = ~0u; CHECK(!pAdd(&list, it));
+    CHECK(!pAdd(NULL, it) && !pAdd(&list, NULL));
+    it->cbSize = 0xfffffff0; it->dwSignature = 3; CHECK(!pAdd(&list, it));   /* size math must not wrap */
+    /* write: each item without its container, then a zero DWORD; read it back */
+    st = SHCreateMemStream(NULL, 0);
+    CHECK(pWriteList(st, list) == S_OK);
+    ULARGE_INTEGER sz; CHECK(IStream_Size(st, &sz) == S_OK && sz.QuadPart == 16 + 13 + 4);
+    IStream_Reset(st);
+    {
+        DBH_ *l2 = NULL;
+        CHECK(pReadList(st, &l2) == S_OK && l2 && pFind(l2, 7) && pFind(l2, 9) && pFind(l2, 9)->cbSize == 13 && ((BYTE *)pFind(l2, 9))[12] == 12);
+        /* reading again into a list frees it first; at the end of the stream the result is empty and
+         * the stream's short-read result (S_FALSE for a memory stream) comes back */
+        CHECK(pReadList(st, &l2) == S_FALSE && l2 == NULL);
+    }
+    /* an item over 64 KB ends the list; the stream is put back before its size */
+    IStream_Seek(st, zero, STREAM_SEEK_SET, NULL);
+    d = 0x10000; IStream_Write(st, &d, 4, &got);
+    IStream_Seek(st, zero, STREAM_SEEK_SET, NULL);
+    {
+        DBH_ *l2 = NULL; ULARGE_INTEGER pos;
+        CHECK(pReadList(st, &l2) == S_OK && l2 == NULL);
+        CHECK(IStream_Seek(st, zero, STREAM_SEEK_CUR, &pos) == S_OK && pos.QuadPart == 0);
+    }
+    IStream_Release(st);
+    CHECK(pWriteList(NULL, list) == E_INVALIDARG && pReadList(NULL, &list) == E_INVALIDARG);
+    /* remove: the first match; removing the last item frees the list */
+    CHECK(pRemove(&list, 7) && pFind(list, 7) == NULL && pFind(list, 9) && !pRemove(&list, 7));
+    CHECK(pRemove(&list, 9) && list == NULL && !pRemove(&list, 9) && !pRemove(NULL, 9));
+    pFreeList(NULL);
+    it->cbSize = 8; it->dwSignature = 1; pAdd(&list, it);
+    pFreeList(list);
+}
+
 static void test_streams_and_com(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
@@ -1997,6 +2058,7 @@ int main(void)
     test_url_family();
     test_url_canon();
     test_reg_streams();
+    test_data_blocks();
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();
