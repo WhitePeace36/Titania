@@ -1116,7 +1116,7 @@ While bringing up DXVK 3.2, Titania's fast thread start exposed a data race in D
 read 0, treats the first submission as a GPU hang, and releases command buffers that are
 still executing. The driver then crashes reading freed memory. Wine's slower thread
 creation usually hides it. Fix: declare the field before the threads
-(`docs/dxvk-submission-timeout-race.patch`); it is worth reporting upstream.
+(`packaging/patches/dxvk/submission-timeout-race.patch`); it is worth reporting upstream.
 
 ## 17. Status and roadmap
 

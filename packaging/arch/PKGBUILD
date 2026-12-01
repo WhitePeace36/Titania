@@ -2,7 +2,7 @@
 #
 # Titania from git, with its own pinned Direct3D layers (the same pins as packaging/deps.sh:
 # change both together):
-#   - DXVK 3.2 built from source with docs/dxvk-submission-timeout-race.patch (no DXVK release has
+#   - DXVK 3.2 built from source with packaging/patches/dxvk/submission-timeout-race.patch (no DXVK release has
 #     the fix); its submodules are separate sources so every byte is checksummed;
 #   - VKD3D-Proton 3.1, the release build.
 # Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton}. Per-user data
@@ -76,7 +76,7 @@ prepare() {
   git -C subprojects/dxbc-spirv submodule init
   git -C subprojects/dxbc-spirv config submodule.submodules/spirv_headers.url "$srcdir/SPIRV-Headers"
   git -C subprojects/dxbc-spirv -c protocol.file.allow=always submodule update
-  git apply "$srcdir/titania/docs/dxvk-submission-timeout-race.patch"
+  git apply "$srcdir/titania/packaging/patches/dxvk/submission-timeout-race.patch"
 }
 
 build() {
@@ -98,7 +98,7 @@ build() {
   mkdir -p "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton"
   for a in x64 x32; do cp -r "$srcdir/dxvk-out/dxvk-$_dxvk_version-titania/$a" "$srcdir/deps/dxvk/$a"; done
   for a in x64 x86; do cp -r "$srcdir/vkd3d-proton-$_vkd3d_version/$a" "$srcdir/deps/vkd3d-proton/$a"; done
-  printf 'DXVK %s (%s) + docs/dxvk-submission-timeout-race.patch\nVKD3D-Proton %s\n' \
+  printf 'DXVK %s (%s) + packaging/patches/dxvk/submission-timeout-race.patch\nVKD3D-Proton %s\n' \
     "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" >"$srcdir/deps/VERSIONS"
 }
 

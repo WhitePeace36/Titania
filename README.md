@@ -143,7 +143,7 @@ build/titania game.exe [args...]
 ```
 
 Direct3D runs on Titania's own pinned DXVK and VKD3D-Proton: `make deps` builds DXVK 3.2 from
-source with `docs/dxvk-submission-timeout-race.patch` (no DXVK release has that fix yet; without
+source with `packaging/patches/dxvk/submission-timeout-race.patch` (no DXVK release has that fix yet; without
 it the first submission can be misreported as a GPU hang) and fetches the VKD3D-Proton 3.1
 release (sha256-checked) into `deps/`; `make install` installs them under
 `$LIBDIR/titania/{dxvk,vkd3d-proton}`. Search order for these DLLs: next to the game,
@@ -258,7 +258,7 @@ VKD3D-Proton (LGPL-2.1-or-later; source at
 
 - `docs/ANALYSIS_PROMPT.md` is a prompt for an AI agent to audit Wine upstream and Proton-GE
   for performance and compatibility improvements. Its findings feed the roadmap.
-- `docs/dxvk-submission-timeout-race.patch` fixes a DXVK 3.2 initialization race that this
+- `packaging/patches/dxvk/submission-timeout-race.patch` fixes a DXVK 3.2 initialization race that this
   runtime exposed. See ARCHITECTURE.md §16.
 - Third-party: Vulkan headers (Apache-2.0/MIT, `third_party/vulkan`), `kde-output-order-v1.xml`
   (MIT-CMU, `third_party/protocols`).

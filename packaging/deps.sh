@@ -1,7 +1,7 @@
 #!/bin/sh
 # Titania's own Direct3D translation layers (`make deps`), installed by `make install` under
 # <libdir>/titania and used before an installed Proton's copies (src/proton.cpp):
-#   - DXVK 3.2 built from source with docs/dxvk-submission-timeout-race.patch (no DXVK release
+#   - DXVK 3.2 built from source with packaging/patches/dxvk/submission-timeout-race.patch (no DXVK release
 #     has the fix yet: upstream master still starts the queue threads before
 #     m_submissionTimeout is initialised);
 #   - VKD3D-Proton 3.1, the release build (sha256-checked).
@@ -22,7 +22,7 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)   # package-release.sh runs from the DXVK tree
 work=$out/.work
 mkdir -p "$work"
-patch=$top/docs/dxvk-submission-timeout-race.patch
+patch=$top/packaging/patches/dxvk/submission-timeout-race.patch
 
 # ---- DXVK ----
 if [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/null)" != "$DXVK_COMMIT+$(sha256sum <"$patch" | cut -c1-16)" ]; then
@@ -54,6 +54,6 @@ if [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.sh
     echo "$VKD3D_SHA256" >"$out/vkd3d-proton/.sha256"
 fi
 
-printf 'DXVK %s (%s) + docs/dxvk-submission-timeout-race.patch\nVKD3D-Proton %s (sha256 %s)\n' \
+printf 'DXVK %s (%s) + packaging/patches/dxvk/submission-timeout-race.patch\nVKD3D-Proton %s (sha256 %s)\n' \
     "$DXVK_VERSION" "$DXVK_COMMIT" "$VKD3D_VERSION" "$VKD3D_SHA256" >"$out/VERSIONS"
 echo "deps: $(cat "$out/VERSIONS" | tr '\n' ';') in $out"

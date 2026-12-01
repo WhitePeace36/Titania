@@ -79,7 +79,7 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
   mistakes); check HRESULT values against the SDK headers.
 - Full run on a machine with a GPU:
   `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
-  - DXVK 3.2 needs `docs/dxvk-submission-timeout-race.patch`.
+  - DXVK 3.2 needs `packaging/patches/dxvk/submission-timeout-race.patch`.
   - The runner prefers Weston's GL renderer: hardware Vulkan drivers need `linux-dmabuf` to
     present, which pixman Weston lacks (`TITANIA_WESTON_RENDERER=pixman` forces it).
   - DXVK's `Present` returns S_OK even when nothing is presented. D3D tests must check pacing
