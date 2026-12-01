@@ -2006,7 +2006,12 @@ static void test_mbr_stricmp(void)
     CHECK(mbrlen("\x81", 1, &st) == (size_t)-2 && st != 0);
     CHECK(mbrlen("\x82z", 2, &st) == 1 && st == 0);                       /* the byte that completes it */
     CHECK(mbrtowc(&w, "\xc3", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa4", 1, &st) == 1 && w == 0xe4 && st == 0);
-    CHECK(mbrtowc(&w, "\xf0\x9f", 2, &st) == (size_t)-2 && mbrtowc(&w, "\x98\x80", 2, &st) == 2 && w == 0xd83d);   /* beyond the BMP: high surrogate */
+    CHECK(mbrtowc(&w, "\xf0\x9f", 2, &st) == (size_t)-2 && mbrtowc(&w, "\x98\x80", 2, &st) == 2 && w == 0xfffd);   /* beyond the BMP: U+FFFD, as the UCRT */
+    /* a state that is not one of ours: EILSEQ, cleared (bug: trusted, an uninitialised byte decoded) */
+    st = 0x03000041; *perr = 0; CHECK(mbrtowc(&w, "\x80", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);
+    st = 0x01000041; *perr = 0; CHECK(mbrlen("\x80", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* 'A' leads nothing */
+    st = 0x050000e3; *perr = 0; CHECK(mbrlen("\x80", 1, &st) == (size_t)-1 && st == 0);
+    st = 0x80000082; *perr = 0; CHECK(mbrtowc(&w, "\xa0", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* a DBCS state in UTF-8 */
     CHECK(mbrtowc(&w, "a", 1, &st) == 1 && w == 'a' && mbrtowc(&w, "", 1, &st) == 0 && w == 0);
     /* misuse: invalid bytes, interrupted sequences, zero length, NULL string/state */
     *perr = 0; CHECK(mbrlen("\xff", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* bug: "incomplete" */
@@ -2021,8 +2026,15 @@ static void test_mbr_stricmp(void)
     if (setlocale(LC_ALL, "Japanese_Japan.932")) {
         st = 0;
         CHECK(mbrlen("\x82\xa0", 2, &st) == 2 && st == 0);
-        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st == 0x82);
+        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st != 0);
         CHECK(mbrlen("\xa0", 1, &st) == 1 && st == 0);
+        /* mbrtowc agrees with mbrlen (bug: it decoded UTF-8): the same state, U+FFFD for a double-byte
+         * character (no DBCS tables), half-width katakana mapped */
+        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa0", 1, &st) == 1 && w == 0xfffd && st == 0);
+        CHECK(mbrtowc(&w, "\x82", 1, &st) == (size_t)-2 && mbrlen("\xa0", 1, &st) == 1 && st == 0);
+        CHECK(mbrtowc(&w, "\x82\xa0", 2, &st) == 2 && w == 0xfffd && mbrtowc(&w, "\xb1", 1, &st) == 1 && w == 0xff71);
+        CHECK(mbrtowc(&w, "A", 1, &st) == 1 && w == 'A');
+        st = 0x80000041; *perr = 0; CHECK(mbrlen("\xa0", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* 'A' is no lead byte */
         CHECK(mbrlen("a\x82", 2, &st) == 1 && mbrlen("\xa5", 1, &st) == 1);        /* half-width katakana: single byte */
         *perr = 0; CHECK(mbrlen("\x82", 2, &st) == (size_t)-1 && *perr == 42);       /* lead byte, then the end */
         CHECK(mbrlen("", 1, &st) == 0);
@@ -2313,6 +2325,9 @@ static void test_new_handler(void)
     _set_new_handler(count_newh);
     newh_calls = 0; newh_give = 2; *_errno() = 0;
     CHECK(malloc(huge) == NULL && newh_calls == 3 && newh_size == huge && *_errno() == ENOMEM);
+    newh_calls = 0; newh_give = 1000; *_errno() = 0;                            /* above _HEAP_MAXREQ: no handler */
+    CHECK(malloc((size_t)-1) == NULL && newh_calls == 0 && *_errno() == ENOMEM);
+    CHECK(malloc((size_t)-1 - 0x1F + 1) == NULL && newh_calls == 0);
     newh_calls = 0; newh_give = 0;
     CHECK(calloc(huge / 2, 2) == NULL && newh_calls == 1);
     void *p = malloc(16);

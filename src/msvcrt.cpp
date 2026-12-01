@@ -613,7 +613,10 @@ static CDECL new_handler_t tt__query_new_handler(void) { return __atomic_load_n(
 /* the cold path of a failed allocation: the new handler under new mode 1, else ENOMEM */
 static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, bool zero)
 {
-    while (__atomic_load_n(&new_mode, __ATOMIC_RELAXED) && tt__callnewh(n)) {
+    /* sizes above _HEAP_MAXREQ fail without the handler, as in the UCRT (bug: a handler that always
+     * returns nonzero turned malloc(-1) into an endless loop) */
+    const size_t heap_maxreq = (size_t)-1 & ~(size_t)0x1F;
+    while (n <= heap_maxreq && __atomic_load_n(&new_mode, __ATOMIC_RELAXED) && tt__callnewh(n)) {
         void *p = old ? tt_heap_realloc(old, n, false) : tt_heap_alloc(n ? n : 1, zero);
         if (p) return p;
     }
@@ -1098,31 +1101,40 @@ static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n) { if (!s) { t
 static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) *d = 0; return 0; } WCHAR w[2]; int k = 1; unsigned char c = (unsigned char)*s; if (c >= 0xC0) k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2; if ((size_t)k > n) return -1; tt_utf8_to_utf16(s, k, w, 2); if (d) *d = w[0]; return k; }
 static CDECL int tt_wctomb(char *d, WCHAR c) { if (!d) return 0; return tt_utf16_to_utf8(&c, 1, d, 4); }
 /* mbrtowc/mbrlen with their state: a character split over calls continues where the last call stopped (the
- * pending bytes and their count live in the first 4 bytes of mbstate_t, msvcrt.dll's int). UTF-8, Titania's
- * multibyte encoding; mbrlen in a locale with a double-byte code page counts by its lead bytes, a lead byte
- * alone waiting in the state as Windows does. Invalid sequences: EILSEQ, -1. (bugs: the state was ignored,
- * so a split character was lost, invalid bytes said "incomplete", and DBCS locales counted UTF-8) */
+ * first 4 bytes of mbstate_t, msvcrt.dll's int, hold it: UTF-8 bytes pending as count << 24 | bytes, a
+ * double-byte lead byte as 0x80000000 | lead). UTF-8 is Titania's multibyte encoding; in a locale with a
+ * double-byte code page both count by its lead bytes, a lead byte alone waiting in the state as Windows
+ * does (Titania has no DBCS conversion tables: mbrtowc stores U+FFFD for a double-byte character, the
+ * half-width katakana of 932 as U+FF61..U+FF9F). Invalid sequences and a state that is not one of ours:
+ * EILSEQ, -1, the state cleared (bugs: the state was ignored, so a split character was lost, invalid bytes
+ * said "incomplete"; then a garbage state was trusted, and mbrlen and mbrtowc disagreed in DBCS locales).
+ * A character beyond the BMP does not fit one wchar_t: U+FFFD, as the UCRT's mbrtowc (pairs are
+ * mbrtoc16's job); msvcrt.dll has no UTF-8 at all, so it gets the same. */
 static __thread uint32_t mbr_internal_state;
 constexpr int CRT_EILSEQ = 42;                         /* Windows' value (the host's is 84) */
 static int utf8_seq_len(unsigned char c) { return c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0; }
+static size_t mbr_fail(uint32_t *st) { *st = 0; errno = CRT_EILSEQ; return (size_t)-1; }
 static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st)
 {
     if (!s) { *st = 0; return 0; }                       /* mbrtowc(d, NULL, n, st): mbrtowc(NULL, "", 1, st) */
     if (!n) return (size_t)-2;
     unsigned char b[4];
-    int have = (int)(*st >> 24) & 3;
+    int have = (int)(*st >> 24);
+    if (*st && (have < 1 || have > 3)) return mbr_fail(st);
     for (int i = 0; i < have; i++) b[i] = (unsigned char)(*st >> (8 * i));
+    if (have && (utf8_seq_len(b[0]) <= have)) return mbr_fail(st);   /* not a lead byte, or nothing missing */
+    for (int i = 1; i < have; i++) if ((b[i] & 0xC0) != 0x80) return mbr_fail(st);
     size_t used = 0;
     if (!have) {
         unsigned char c = (unsigned char)s[0];
         if (c < 0x80) { if (d) *d = c; return c ? 1 : 0; }
-        if (!utf8_seq_len(c)) { errno = CRT_EILSEQ; return (size_t)-1; }
+        if (!utf8_seq_len(c)) return mbr_fail(st);
         b[have++] = c; used = 1;
     }
     int need = utf8_seq_len(b[0]);
     while (have < need && used < n) {
         unsigned char c = (unsigned char)s[used];
-        if ((c & 0xC0) != 0x80) { *st = 0; errno = CRT_EILSEQ; return (size_t)-1; }
+        if ((c & 0xC0) != 0x80) return mbr_fail(st);
         b[have++] = c; used++;
     }
     if (have < need) {                                   /* all n bytes taken: the rest comes with the next call */
@@ -1132,32 +1144,49 @@ static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st)
     uint32_t cp = need == 2 ? (b[0] & 0x1Fu) << 6 | (b[1] & 0x3F) : need == 3 ? (b[0] & 0x0Fu) << 12 | (b[1] & 0x3Fu) << 6 | (b[2] & 0x3F)
                 : (b[0] & 0x07u) << 18 | (b[1] & 0x3Fu) << 12 | (b[2] & 0x3Fu) << 6 | (b[3] & 0x3F);
     *st = 0;
-    if ((need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp < 0xE000))) || (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) { errno = CRT_EILSEQ; return (size_t)-1; }
-    if (d) *d = (WCHAR)(cp > 0xFFFF ? 0xD800 + ((cp - 0x10000) >> 10) : cp);   /* beyond the BMP: the high surrogate */
+    if ((need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp < 0xE000))) || (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return mbr_fail(st);
+    if (d) *d = (WCHAR)(cp > 0xFFFF ? 0xFFFD : cp);
     return used;
 }
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);   /* src/msvcrt_mbcs.cpp */
-static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return utf8_mbr(d, s, n, st ? (uint32_t *)st : &mbr_internal_state); }
 static unsigned crt_ctype_cp(void)
 {
     static unsigned (CDECL *f)(void);
     if (!f) f = (unsigned (CDECL *)(void))tt_builtin_lookup("msvcrt", "___lc_codepage_func");
     return f ? f() : 65001;
 }
-static CDECL size_t tt_wcrtomb(char *d, WCHAR c, void *st) { (void)st; return (size_t)tt_wctomb(d, c); }
-static CDECL size_t tt_mbrlen(const char *s, size_t n, void *stp)
+static size_t dbcs_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st, unsigned cp)
+{
+    if (!s) { *st = 0; return 0; }
+    if (!n) return (size_t)-2;
+    unsigned char c = (unsigned char)s[0];
+    if (*st) {                                           /* the trail byte of a waiting lead byte */
+        if ((*st & 0xFFFFFF00u) != 0x80000000u || !tt_crt_cp_lead(cp, (unsigned char)*st)) return mbr_fail(st);
+        *st = 0;
+        if (!c) return mbr_fail(st);
+        if (d) *d = 0xFFFD;
+        return 1;
+    }
+    if (!tt_crt_cp_lead(cp, c)) {
+        if (d) *d = c < 0x80 ? c : (cp == 932 && c >= 0xA1 && c <= 0xDF) ? (WCHAR)(0xFF61 + (c - 0xA1)) : 0xFFFD;
+        return c ? 1 : 0;
+    }
+    if (n == 1) { *st = 0x80000000u | c; return (size_t)-2; }
+    if (!s[1]) return mbr_fail(st);
+    if (d) *d = 0xFFFD;
+    return 2;
+}
+static size_t mbr(WCHAR *d, const char *s, size_t n, void *stp)
 {
     uint32_t *st = stp ? (uint32_t *)stp : &mbr_internal_state;
     unsigned cp = crt_ctype_cp();
-    if (cp == 65001 || !s || !tt_crt_cp_lead(cp, 0x81)) return utf8_mbr(nullptr, s, n, st);   /* every DBCS page leads with 0x81 */
-    if (!n) return (size_t)-2;
-    unsigned char c = (unsigned char)s[0];
-    if (*st) { *st = 0; if (!c) { errno = CRT_EILSEQ; return (size_t)-1; } return 1; }   /* the trail byte of a waiting lead byte */
-    if (!tt_crt_cp_lead(cp, c)) return c ? 1 : 0;
-    if (n == 1) { *st = c; return (size_t)-2; }
-    if (!s[1]) { errno = CRT_EILSEQ; return (size_t)-1; }
-    return 2;
+    if (cp != 65001 && tt_crt_cp_lead(cp, 0x81)) return dbcs_mbr(d, s, n, st, cp);   /* every DBCS page leads with 0x81 */
+    if (*st & 0x80000000u) return mbr_fail(st);          /* a double-byte state outside such a locale */
+    return utf8_mbr(d, s, n, st);
 }
+static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return mbr(d, s, n, st); }
+static CDECL size_t tt_mbrlen(const char *s, size_t n, void *st) { return mbr(nullptr, s, n, st); }
+static CDECL size_t tt_wcrtomb(char *d, WCHAR c, void *st) { (void)st; return (size_t)tt_wctomb(d, c); }
 static CDECL int tt_mblen(const char *s, size_t n) { return tt_mbtowc(NULL, s, n); }
 /* the _l variants: the locale argument is ignored (Titania's C runtime is UTF-8 throughout) */
 static CDECL int tt__mbtowc_l(WCHAR *d, const char *s, size_t n, void *loc) { (void)loc; return tt_mbtowc(d, s, n); }
