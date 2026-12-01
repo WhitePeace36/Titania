@@ -445,6 +445,12 @@ static int test_ansi(UINT cp, const char *arg)
     CloseHandle(h);
     CHECK(GetFileAttributesW(nameW) != INVALID_FILE_ATTRIBUTES);
     CHECK(GetFileAttributesA(nameA) != INVALID_FILE_ATTRIBUTES);
+    {   /* GetFileTitleA: the ANSI name (bug: read as UTF-8, a 1252 name came back as "?.txt") */
+        short (WINAPI *gft)(LPCSTR, LPSTR, WORD) = (short (WINAPI *)(LPCSTR, LPSTR, WORD))GetProcAddress(LoadLibraryA("comdlg32.dll"), "GetFileTitleA");
+        char in[MAX_PATH], t[MAX_PATH];
+        snprintf(in, sizeof in, "C:\\dir\\%s", nameA);
+        CHECK(gft && gft(in, t, sizeof t) == 0 && !strcmp(t, nameA));
+    }
     DWORD es = 0;   /* bug: FileEncryptionStatusA took the ANSI name as UTF-8 (ERROR_FILE_NOT_FOUND) */
     CHECK(FileEncryptionStatusA(nameA, &es) && es == FILE_SYSTEM_NOT_SUPPORT);
     WIN32_FIND_DATAA fd;

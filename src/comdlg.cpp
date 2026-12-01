@@ -556,7 +556,7 @@ static short file_title(const wstr &file, void *buf, WORD n, bool wide)
     return 0;
 }
 static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n) { return file ? file_title(file, buf, n, true) : -1; }
-static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n) { return file ? file_title(to_w(file), buf, n, false) : -1; }
+static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n) { return file ? file_title(to_wa(file), buf, n, false) : -1; }   /* the ANSI code page (bug: UTF-8) */
 
 /* ================================================================== SHBrowseForFolder */
 
