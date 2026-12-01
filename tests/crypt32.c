@@ -214,6 +214,16 @@ static void test_names(void)
     CHECK(la == 10 && strlen(sa) == 9 && !strncmp(sa, "C=US + CN", 9));
     CHECK(CertNameToStrW(X509_ASN_ENCODING, &nb, CERT_X500_NAME_STR, NULL, 0) == wcslen(L"C=US + CN=localhost + S=Minnesota + L=Minneapolis + O=CodeWeavers + OU=Wine Development + E=aric@codeweavers.com") + 1);
     CHECK(CertNameToStrW(X509_ASN_ENCODING, NULL, CERT_X500_NAME_STR, s, 256) == 1 && !s[0]);   /* no name: an empty string */
+    /* the A forms are in the ANSI code page, 1252 for the runner's en-US (bug: UTF-8) */
+    if (GetACP() == 1252) {
+        BYTE ew[64], ea[64]; DWORD lw = sizeof ew, lA = sizeof ea; char an[64]; LPCSTR aerr = NULL;
+        CHECK(CertStrToNameW(X509_ASN_ENCODING, L"CN=Caf\x00e9", CERT_X500_NAME_STR, NULL, ew, &lw, NULL));
+        CHECK(CertStrToNameA(X509_ASN_ENCODING, "CN=Caf\xe9", CERT_X500_NAME_STR, NULL, ea, &lA, NULL) && lA == lw && !memcmp(ea, ew, lw));
+        CERT_NAME_BLOB cb = { lw, ew };
+        CHECK(CertNameToStrA(X509_ASN_ENCODING, &cb, CERT_X500_NAME_STR, an, sizeof an) == 8 && !strcmp(an, "CN=Caf\xe9"));
+        lA = sizeof ea;
+        CHECK(!CertStrToNameA(X509_ASN_ENCODING, "CN=\xe9\xe9, BOGUS=y", CERT_X500_NAME_STR, NULL, ea, &lA, &aerr) && aerr && !strncmp(aerr, "BOGUS", 5));
+    }
     BYTE enc[256]; DWORD el = sizeof enc; LPCWSTR err = NULL;
     CHECK(CertStrToNameW(X509_ASN_ENCODING, L"CN=Juan Lang, O=\"Wine, Inc.\", C=US", CERT_X500_NAME_STR, NULL, enc, &el, &err));
     CERT_NAME_BLOB eb = { el, enc };

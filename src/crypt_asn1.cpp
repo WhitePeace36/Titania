@@ -1921,7 +1921,7 @@ static DWORD out_wstr(const std::vector<WCHAR> &s, WCHAR *out, DWORD cch)
 static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
 {
     std::vector<WCHAR> w = s; w.push_back(0);
-    std::string a = w2u(w.data());   /* CP_ACP is UTF-8 here */
+    tt::A8 a8(w.data()); std::string a = a8.c_str() ? a8.c_str() : "";   /* the ANSI code page (bug: UTF-8) */
     DWORD n = (DWORD)a.size();
     if (!out || !cch) return n + 1;
     if (n >= cch) n = cch - 1;
@@ -2060,12 +2060,12 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
     (void)res;
     if (err) *err = nullptr;
     if (!x500) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> w = u2w(x500);
+    tt::A16 w(x500);   /* the ANSI code page (bug: UTF-8) */
     const WCHAR *e = nullptr;
-    BOOL r = str_to_name(enc, w.data(), type, out, len, &e);
+    BOOL r = str_to_name(enc, w.c_str(), type, out, len, &e);
     if (!r && err && e) {   /* map the error position back to the narrow string */
-        std::vector<WCHAR> pre((const WCHAR *)w.data(), e); pre.push_back(0);
-        *err = x500 + w2u(pre.data()).size();
+        tt::A8 pre(w.c_str(), (int)(e - w.c_str()));
+        *err = x500 + strlen(pre.c_str() ? pre.c_str() : "");
     }
     return r;
 }

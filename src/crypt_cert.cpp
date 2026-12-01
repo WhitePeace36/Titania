@@ -407,7 +407,7 @@ static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWO
     size_t st = 0;
     for (size_t i = 0; i <= w.size(); i++) if (i == w.size() || !w[i]) {
         std::vector<WCHAR> part(w.begin() + (long)st, w.begin() + (long)i); part.push_back(0);
-        a += w2u(part.data()); if (i < w.size()) a += '\0';
+        tt::A8 pa(part.data()); a += pa.c_str() ? pa.c_str() : ""; if (i < w.size()) a += '\0';   /* the ANSI code page (bug: UTF-8) */
         st = i + 1;
     }
     a += '\0';
@@ -702,9 +702,10 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
     case 5: return para && get_prop(c, *(const DWORD *)para, v);
     case 6: return para && tt_CertComparePublicKeyInfo(1, &ci->SubjectPublicKeyInfo, (const SPKI *)para);
     case 7: case 8: {   /* NAME_STR_A / NAME_STR_W: a case-insensitive part of the name */
-        std::vector<WCHAR> needle = cmp == 7 ? u2w(para ? (const char *)para : "") : std::vector<WCHAR>();
-        if (cmp == 8) { const WCHAR *w = (const WCHAR *)para; while (w && *w) needle.push_back(*w++); }
-        else needle.pop_back();
+        std::vector<WCHAR> needle;   /* NAME_STR_A: the ANSI code page (bug: UTF-8) */
+        tt::A16 na(cmp == 7 ? (para ? (const char *)para : "") : nullptr);
+        const WCHAR *w = cmp == 8 ? (const WCHAR *)para : na.c_str();
+        while (w && *w) needle.push_back(*w++);
         std::vector<WCHAR> hay = name_to_str(name, 1 /* CERT_SIMPLE_NAME_STR */);
         if (wcontains(lower(hay), lower(needle))) return true;
         hay = name_to_str(name, 3 | 0x10000000);

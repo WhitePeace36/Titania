@@ -871,7 +871,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         if (!para) { *err = E_INVALIDARG_; return nullptr; }
         /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is a CERT_SYSTEM_STORE_RELOCATE_PARA, not a name (unsupported) */
         if (flags & 0x80000000u) { *err = E_INVALIDARG_; return nullptr; }
-        std::string name = id == 9 || id == 12 ? std::string((const char *)para) : w2u((const WCHAR *)para);
+        std::string name = id == 9 || id == 12 ? std::string(tt::AU((const char *)para).c_str()) : w2u((const WCHAR *)para);   /* A: the ANSI code page */
         if (loc > LOC_LM_ENT || loc == 3) { *err = E_INVALIDARG_; return nullptr; }
         return system_store(loc, name, flags & ~0x00FF0000u, err);
     }
@@ -939,7 +939,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             s->hfile = dup;
             read_handle(dup, f);
         } else {
-            std::string win = id == 7 ? std::string((const char *)para) : w2u((const WCHAR *)para);
+            std::string win = id == 7 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para);
             s->path = unix_of(win);
             if (flags & OPEN_DELETE) { *err = unlink(s->path.c_str()) ? ERROR_FILE_NOT_FOUND : 0; store_release(s); return nullptr; }
             struct stat stt;
@@ -1459,7 +1459,7 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
         return TRUE;
     }
     case 3: case 4: {                                                                /* FILENAME_A / FILENAME_W */
-        std::string path = unix_of(to == 3 ? std::string((const char *)para) : w2u((const WCHAR *)para));
+        std::string path = unix_of(to == 3 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para));
         if (path.empty() || !write_unix(path, d)) return fail(ERROR_PATH_NOT_FOUND);
         return TRUE;
     }
