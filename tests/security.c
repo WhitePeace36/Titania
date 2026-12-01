@@ -1876,6 +1876,11 @@ static void test_creation_sd_r2(void)
           CHECK(!strncmp(got, want, strlen(want))); }
         { PSECURITY_DESCRIPTOR x = NULL; PACL d = NULL; CHECK(GetSecurityInfo(e, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &d, NULL, &x) == 0 && d && d->AceCount == 3); LocalFree(x); }
         CloseHandle(e);
+        /* DuplicateTokenEx keeps the descriptor on the new token (bug: ignored) */
+        { HANDLE pt, dt; PSECURITY_DESCRIPTOR tsd = sddl_sd("D:(A;NP;GA;;;SU)"); SECURITY_ATTRIBUTES tsa = { sizeof tsa, tsd, FALSE };
+          CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &pt) && DuplicateTokenEx(pt, MAXIMUM_ALLOWED, &tsa, SecurityImpersonation, TokenImpersonation, &dt));
+          CHECK(SDDL_IS(handle_sd_str(dt, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;NP;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SU)"));
+          CloseHandle(dt); CloseHandle(pt); LocalFree(tsd); }
         /* invalid descriptors fail the creation */
         SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, SECURITY_DESCRIPTOR_REVISION); bad.Revision = 7; sa.lpSecurityDescriptor = &bad;
         SetLastError(0xdeadbeef); CHECK(!CreateEventA(&sa, TRUE, FALSE, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);

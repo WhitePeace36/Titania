@@ -611,13 +611,13 @@ DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rig
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 
 HANDLE tt_handle_alloc(tt_object *o);
-HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);   /* with its granted rights (tt_handle_access) */
 /* security.cpp: SECURITY_ATTRIBUTES descriptors of creation calls (tt_sa_check before anything is made) */
 DWORD tt_sa_check(const void *sa);
 void tt_object_created(tt_object *o, const void *sa);
 void tt_file_created(HANDLE h, const void *sa);
 void tt_dir_created(const char *unix_path, const void *sa);
-void tt_key_created(HANDLE k, const void *sa);   /* with its granted rights (tt_handle_access) */
+void tt_key_created(HANDLE k, const void *sa);
 tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
 void tt_object_release(tt_object *o);
 tt_object *tt_object_new(int type);

@@ -464,9 +464,14 @@ static DWORD duplicate_token(HANDLE src, DWORD access, int level, int type, bool
 }
 static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int level, int type, HANDLE *out)
 {
-    (void)sa;
-    DWORD e = duplicate_token(src, access, level, type, false, out);
+    DWORD e = tt_sa_check(sa);
+    if (!e) e = duplicate_token(src, access, level, type, false, out);
     if (e) { tt_set_last_error(e); return FALSE; }
+    if (sa) {   /* the new token object keeps the descriptor (bug: it was ignored) */
+        tt::Ref r = tt::handle(*out, TT_OBJ_CUSTOM);
+        tt_object_created(r.get(), sa);
+        if (tt_sa_inherit(sa)) tt_handle_set_flags(*out, 1, 1);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out)
