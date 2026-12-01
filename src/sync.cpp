@@ -527,6 +527,7 @@ struct tt_wait_q {
     tt_object **objs;
     tt_wait_entry *ents;      /* its entries: ents[0 .. nlinked-1] were queued */
     DWORD nlinked;
+    tt_wait_q *outer;         /* the wait this one runs inside (a sent message's window procedure waiting during MsgWaitForMultipleObjects) */
 };
 /* A signaller claims a wait block with Q_CLAIMING, consumes the object(s), unlinks the entries
  * whose objects it holds locked and only then publishes the result (release): the waiter needs
@@ -914,7 +915,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
 {
     tt_thread *me = tt_current();
     tt_wait_q q;
-    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0;
+    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
     all_locks al;
     bool poll = false;   /* a shared mutex: its owner may die in another process without telling us */
     for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll = true;
@@ -952,7 +953,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         }
         tt_wait_entry ents[64];
         q.ents = ents;
-        /* from here until the entries are off the lists again TerminateThread finds the wait block (cancel_wait) */
+        /* from here until the entries are off the lists again TerminateThread finds the wait block (cancel_wait).
+         * Waits nest: `extra` runs sent messages, whose window procedures wait themselves, while this wait's
+         * entries stay queued. The blocks form a chain, innermost first. Bug: the inner wait cleared wait_q,
+         * so a thread terminated after it (any message-pump thread) kept its entries queued. */
+        q.outer = (tt_wait_q *)me->wait_q;
         __atomic_store_n(&me->wait_q, (void *)&q, __ATOMIC_RELEASE);
         bool failed = false;
         if (sig) {
@@ -984,7 +989,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (b != a) ounlock(b);
             ounlock(a);
             if (freed) oref_drop(sig);
-            if (failed) { __atomic_store_n(&me->wait_q, (void *)NULL, __ATOMIC_RELEASE); return WAIT_FAILED; }
+            if (failed) { __atomic_store_n(&me->wait_q, (void *)q.outer, __ATOMIC_RELEASE); return WAIT_FAILED; }
         } else {
             for (DWORD i = 0; i < count; i++) {
                 /* wait-any: once satisfied (by an object found here or by a signaller through an
@@ -1053,7 +1058,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (ents[i].linked) entry_unlink(objs[i], &ents[i]);
             ounlock(objs[i]);
         }
-        __atomic_store_n(&me->wait_q, (void *)NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&me->wait_q, (void *)q.outer, __ATOMIC_RELEASE);
     }
 done:
     int s = q.signaled;
@@ -1295,18 +1300,19 @@ static void abandon_mutexes(tt_thread *t)
  * and mutex ownership (never abandoned) from the live waiters behind it. */
 static void cancel_wait(tt_thread *t)
 {
-    tt_wait_q *q = (tt_wait_q *)__atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);
-    if (!q) return;
-    /* nobody satisfies it from now on. A signaller that claimed it first finishes under its object lock
-     * (never a stopped thread: object locks are no-suspend regions): what it consumed went to the thread
-     * just before it died, and a mutex it handed over is on t's list for abandon_mutexes */
-    q_claim(q, Q_TIMEOUT);
-    while (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_CLAIMING) __builtin_ia32_pause();
-    for (DWORD i = 0; i < q->nlinked; i++) {
-        tt_object *o = q->objs[i];
-        olock(o);
-        if (q->ents[i].linked) entry_unlink(o, &q->ents[i]);
-        ounlock(o);
+    /* every wait it is in: the innermost and the ones that wait around it */
+    for (tt_wait_q *q = (tt_wait_q *)__atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE); q; q = q->outer) {
+        /* nobody satisfies it from now on. A signaller that claimed it first finishes under its object lock
+         * (never a stopped thread: object locks are no-suspend regions): what it consumed went to the thread
+         * just before it died, and a mutex it handed over is on t's list for abandon_mutexes */
+        q_claim(q, Q_TIMEOUT);
+        while (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_CLAIMING) __builtin_ia32_pause();
+        for (DWORD i = 0; i < q->nlinked; i++) {
+            tt_object *o = q->objs[i];
+            olock(o);
+            if (q->ents[i].linked) entry_unlink(o, &q->ents[i]);
+            ounlock(o);
+        }
     }
     __atomic_store_n(&t->wait_q, (void *)NULL, __ATOMIC_RELEASE);
 }

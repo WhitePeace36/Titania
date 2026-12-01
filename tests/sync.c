@@ -558,6 +558,69 @@ static void test_terminated_waiter(void)
     CloseHandle(e); CloseHandle(e2); CloseHandle(s); CloseHandle(m); CloseHandle(ob[1]);
 }
 
+/* bug: a wait inside a wait (a sent message's window procedure waiting while its thread sits in
+ * MsgWaitForMultipleObjects) made the thread forget the outer wait: terminated afterwards, or inside the inner
+ * wait, it kept the outer entries queued and took the next signal. */
+static HANDLE mw_ev, mw_inner, mw_ready;
+static HWND mw_hwnd;
+static volatile LONG mw_in_handler;
+static LRESULT CALLBACK mw_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_APP) {
+        InterlockedIncrement(&mw_in_handler);
+        HANDLE two[2] = { mw_inner, mw_ready };              /* the nested wait (two objects: the test can tell it from the outer one) */
+        WaitForMultipleObjects(2, two, FALSE, w ? INFINITE : 50);
+        return 7;
+    }
+    return DefWindowProcA(h, m, w, l);
+}
+static DWORD WINAPI mw_thread(void *p)
+{
+    (void)p;
+    mw_hwnd = CreateWindowExA(0, "tt_sync_msgwait", "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    SetEvent(mw_ready);
+    for (;;) {
+        DWORD r = MsgWaitForMultipleObjects(1, &mw_ev, FALSE, INFINITE, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0) return 1;
+        MSG msg; while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    }
+}
+static void test_terminated_nested_waiter(void)
+{
+    WNDCLASSA wc; memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = mw_proc; wc.lpszClassName = "tt_sync_msgwait"; wc.hInstance = GetModuleHandleA(NULL);
+    CHECK(RegisterClassA(&wc));
+    mw_ev = CreateEventA(NULL, FALSE, FALSE, NULL); mw_inner = CreateEventA(NULL, FALSE, FALSE, NULL); mw_ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    for (int inside = 0; inside <= 1; inside++) {
+        mw_hwnd = NULL; mw_in_handler = 0;
+        HANDLE t = thread(mw_thread, NULL);
+        CHECK(WaitForSingleObject(mw_ready, 10000) == WAIT_OBJECT_0 && mw_hwnd != NULL);
+        wait_queued(t, 1);
+        if (!inside) {   /* terminated after the nested wait ended: back in the outer wait */
+            CHECK(SendMessageA(mw_hwnd, WM_APP, 0, 0) == 7 && mw_in_handler == 1);
+            wait_queued(t, 1);
+        } else {         /* terminated inside the nested wait */
+            CHECK(SendNotifyMessageA(mw_hwnd, WM_APP, 1, 0));
+            for (int i = 0; i < 5000 && !mw_in_handler; i++) Sleep(1);
+            CHECK(mw_in_handler == 1);
+            wait_queued(t, 2);
+        }
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);
+        kill_thread(t, 20 + inside);
+        /* neither wait of the dead thread takes a signal */
+        CHECK(SetEvent(mw_ev) && SetEvent(mw_inner));
+        CHECK(WaitForSingleObject(mw_ev, 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(mw_inner, 0) == WAIT_OBJECT_0);
+        /* and a live waiter behind it gets the next one */
+        volatile LONG woken = 0; struct waiter_arg live; HANDLE lt;
+        start_waiters(mw_ev, 1, 5000, &woken, &live, &lt);
+        CHECK(SetEvent(mw_ev));
+        join(lt);
+        CHECK(live.result == WAIT_OBJECT_0 && WaitForSingleObject(mw_ev, 0) == WAIT_TIMEOUT);
+    }
+    CloseHandle(mw_ev); CloseHandle(mw_inner); CloseHandle(mw_ready);
+}
+
 static void test_signal_and_wait(void)
 {
     SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(NULL, NULL, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
@@ -1390,6 +1453,7 @@ int main(int argc, char **argv)
     test_wait_all_close_race();
     test_name_ends_with_last_handle();
     test_terminated_waiter();
+    test_terminated_nested_waiter();
     test_signal_and_wait();
     test_apcs();
     test_timers();
