@@ -784,27 +784,31 @@ static void test_sync_objects(void)
     {
         static const WCHAR base[] = L"\\BaseNamedObjects\\tt_nul_name";
         WCHAR mid[64]; memcpy(mid, base, sizeof base); mid[22] = 0;            /* ...\tt_n\0l_name */
-        USTR plain, term, inner;
+        /* a real U+FFFF is a character too. Bug: NUL travelled as a bare U+FFFF inside Titania, so "name\xFFFF" and
+         * "name\0" were one object and NtQueryObject returned a NUL for the U+FFFF. */
+        static WCHAR ffff[] = L"\\BaseNamedObjects\\tt_nul_name\xFFFF";
+        USTR plain, term, inner, real;
+        us(&real, ffff);
         us(&plain, base);
         term = plain; term.Length += 2;                                         /* the terminator counted in */
         inner = plain; inner.Buffer = mid;
-        OA oplain = { sizeof oplain, NULL, &plain, 0 }, oterm = { sizeof oterm, NULL, &term, 0 }, oinner = { sizeof oinner, NULL, &inner, 0 };
+        OA oplain = { sizeof oplain, NULL, &plain, 0 }, oterm = { sizeof oterm, NULL, &term, 0 }, oinner = { sizeof oinner, NULL, &inner, 0 }, oreal = { sizeof oreal, NULL, &real, 0 };
         NTSTATUS (WINAPI *pQueryObject)(HANDLE, int, void *, ULONG, ULONG *) = ntfn("NtQueryObject");
         for (int kind = 0; kind < 4; kind++) {   /* event, mutant, semaphore, keyed event */
-            HANDLE hp = NULL, ht = NULL, hi = NULL, ho = NULL;
-            OA *oas[3] = { &oplain, &oterm, &oinner }; HANDLE *hs3[3] = { &hp, &ht, &hi };
-            for (int i = 0; i < 3; i++) {   /* three names, three objects, all alive at once */
+            HANDLE hp = NULL, ht = NULL, hi = NULL, hr = NULL, ho = NULL;
+            OA *oas[4] = { &oplain, &oterm, &oinner, &oreal }; HANDLE *hs3[4] = { &hp, &ht, &hi, &hr };
+            for (int i = 0; i < 4; i++) {   /* four names, four objects, all alive at once */
                 st = kind == 0 ? pNtCreateEvent(hs3[i], EVENT_ALL_ACCESS, oas[i], 0, FALSE) : kind == 1 ? pNtCreateMutant(hs3[i], MUTANT_ALL_ACCESS, oas[i], FALSE)
                    : kind == 2 ? pNtCreateSemaphore(hs3[i], SEMAPHORE_ALL_ACCESS, oas[i], 1, 2) : pNtCreateKeyedEvent(hs3[i], 0xF0003, oas[i], 0);
                 CHECK(st == 0 && *hs3[i]);
             }
-            for (int i = 0; i < 3; i++) {   /* each name opens its own object */
+            for (int i = 0; i < 4; i++) {   /* each name opens its own object */
                 st = kind == 0 ? pNtOpenEvent(&ho, EVENT_ALL_ACCESS, oas[i]) : kind == 1 ? pNtOpenMutant(&ho, MUTANT_ALL_ACCESS, oas[i])
                    : kind == 2 ? pNtOpenSemaphore(&ho, SEMAPHORE_ALL_ACCESS, oas[i]) : pNtOpenKeyedEvent(&ho, 0xF0003, oas[i]);
                 CHECK(st == 0);
                 if (st == 0 && kind == 0) {   /* the same object: a signal through one handle shows in the other, and in no other name's */
                     CHECK(pNtSetEvent(ho, NULL) == 0);
-                    for (int k = 0; k < 3; k++) CHECK(WaitForSingleObject(*hs3[k], 0) == (k == i ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
+                    for (int k = 0; k < 4; k++) CHECK(WaitForSingleObject(*hs3[k], 0) == (k == i ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
                     CHECK(ResetEvent(ho));
                 }
                 if (st == 0) {   /* NtQueryObject reports the name with its NULs */
@@ -816,6 +820,7 @@ static void test_sync_objects(void)
                     CloseHandle(ho);
                 }
             }
+            CloseHandle(hr);
             CloseHandle(ht);   /* with "name\0" gone, "name" does not stand in for it */
             st = kind == 0 ? pNtOpenEvent(&ho, EVENT_ALL_ACCESS, &oterm) : kind == 1 ? pNtOpenMutant(&ho, MUTANT_ALL_ACCESS, &oterm)
                : kind == 2 ? pNtOpenSemaphore(&ho, SEMAPHORE_ALL_ACCESS, &oterm) : pNtOpenKeyedEvent(&ho, 0xF0003, &oterm);

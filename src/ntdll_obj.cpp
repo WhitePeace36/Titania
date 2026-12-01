@@ -99,8 +99,12 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
     out.assign((const char16_t *)s, n);
     /* A NUL is a character like any other in an NT object name: "name" and "name\0" (a Length that counts the
      * terminator) are two objects, "wine\0test" is a valid name. The namespace below keeps C strings, so a NUL
-     * travels as U+FFFF (not a character; NtQueryObject turns it back). Bug: the name ended at the first NUL. */
-    for (char16_t &c : out) if (!c) c = 0xFFFF;
+     * travels as U+FFFF U+0001 and a real U+FFFF as U+FFFF U+FFFF (NtQueryObject turns both back). Bug: the name
+     * ended at the first NUL; then: NUL was a bare U+FFFF, one object with a real U+FFFF in that place.
+     * (kernel32's Create*W pass a U+FFFF through unescaped: such a name is not the Nt call's object of that name.) */
+    for (size_t i = 0; i < out.size(); i++)
+        if (!out[i]) { out[i] = 0xFFFF; out.insert(++i, 1, (char16_t)1); }
+        else if (out[i] == 0xFFFF) out.insert(++i, 1, (char16_t)0xFFFF);
     return ST_SUCCESS;
 }
 /* a kernel32 Create* result: name exists -> OBJECT_NAME_EXISTS with OBJ_OPENIF, else a collision */
