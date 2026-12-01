@@ -26,11 +26,13 @@
  *    wake-up latency and never leads them.
  *  - Suspend: InterruptTime and TickCount count the time the host spent suspended, as Windows'
  *    count sleep and hibernation (CLOCK_BOOTTIME). InterruptTimeBias holds that time
- *    (CLOCK_BOOTTIME - CLOCK_MONOTONIC: each tick compares the difference of its two clock reads,
- *    measures precisely only when that moved by more than 100 us, and changes the bias only when
- *    it moved by more than 200 ns), so InterruptTime - InterruptTimeBias is the unbiased interrupt time on
- *    CLOCK_MONOTONIC. TITANIA_TEST_SUSPEND_OFFSET_MS=N simulates N ms of suspend before the
- *    process started, N@T one that ends T ms after the start (tests only).
+ *    (CLOCK_BOOTTIME - CLOCK_MONOTONIC, at least 0: each tick compares the difference of its two clock
+ *    reads with it and asks tt_suspend_bias_ns, the validated cache QPC conversions use, only when that
+ *    moved by more than 100 us; so a resume is noticed whatever a clock read costs, and a normal tick makes
+ *    no extra clock read), so InterruptTime - InterruptTimeBias is the unbiased interrupt time on CLOCK_MONOTONIC.
+ *    TITANIA_TEST_SUSPEND_OFFSET_MS=N simulates N ms of suspend before the process started, N@T one that
+ *    ends T ms after the start; TITANIA_TEST_SLOW_CLOCK_US=N makes the bias' clock reads take N us;
+ *    TITANIA_TEST_NO_TICK_UPDATER=1 starts no updater thread (tests only).
  *  - The updater must not starve behind the game's threads: it asks for the shortest EEVDF slice
  *    (0.1 ms: an early deadline at each wake-up, it runs for microseconds) and follows the most
  *    favourable nice value SetPriorityClass/SetThreadPriority gave any thread
@@ -77,26 +79,6 @@ static void ks_store(volatile uint32_t *k, uint64_t v)
     __atomic_store_n((uint64_t *)k, v, __ATOMIC_RELEASE);
 }
 static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
-/* CLOCK_BOOTTIME - CLOCK_MONOTONIC in 100 ns (the time spent suspended), from a BOOTTIME read between two
- * MONOTONIC reads less than 200 ns apart (the error is at most half that). If this thread kept being
- * interrupted between the reads: false, or with force the reading of the closest pair. */
-static bool measure_bias(uint64_t *out, int tries, bool force)
-{
-    int64_t best_spread = INT64_MAX, best_gap = 0;
-    for (int i = 0; i < tries; i++) {
-        struct timespec m1, b, m2;
-        clock_gettime(CLOCK_MONOTONIC, &m1); clock_gettime(CLOCK_BOOTTIME, &b); clock_gettime(CLOCK_MONOTONIC, &m2);
-        int64_t n1 = (int64_t)m1.tv_sec * 1000000000 + m1.tv_nsec, n2 = (int64_t)m2.tv_sec * 1000000000 + m2.tv_nsec;
-        int64_t nb = (int64_t)b.tv_sec * 1000000000 + b.tv_nsec + (int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 1000000;
-        int64_t spread = n2 - n1, gap = nb - n1 - spread / 2;
-        if (spread < best_spread) { best_spread = spread; best_gap = gap; }
-        if (spread <= 200) break;
-    }
-    if (best_spread > 200 && !force) return false;
-    *out = best_gap <= 0 ? 0 : (uint64_t)(best_gap + 50) / 100;
-    return true;
-}
-
 static uint64_t filetime_now(void)
 {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -110,18 +92,20 @@ static void update_clocks(void)
 {
     tt::ScopedLock l(update_lock);
     /* the bias of this tick's InterruptTime. The tick's two reads give it - ub, the suspended time give or take
-     * the time between them; only when that moved by more than 100 us (a resume, or a preemption between the
-     * reads) is the bias measured precisely, and when no precise pair can be had (no vDSO clock: every read is a
-     * syscall) the closest of a few is taken, so InterruptTimeBias still follows a resume (bug: up to 78 clock
-     * reads every tick on such hosts, the bias never updated there) */
+     * the time between them: a normal tick reads no other clock. Only when that moved by more than 100 us (a
+     * resume, or a preemption between the reads) is the bias asked for, from the cache every QPC conversion
+     * validates (tt_suspend_bias_ns: a resume is noticed whatever a clock read costs; it measures again only
+     * when the cache disagrees with the clocks). Bugs: the check needed two MONOTONIC/BOOTTIME/MONOTONIC
+     * readings within 200 ns each, which a clocksource that is a system call never delivers (the bias then
+     * kept its value of before the suspend for good), and made up to 78 clock reads every tick there. */
     uint64_t it = tt_tick_100ns(), ub = tt_unbiased_100ns();
     uint64_t est = it > ub ? it - ub : 0;
     if (est > bias_100ns + 1000 || est + 1000 < bias_100ns) {
-        uint64_t gap = bias_100ns;
-        if (!measure_bias(&gap, 8, false)) measure_bias(&gap, 3, true);
-        if (gap > bias_100ns + 2 || gap + 2 < bias_100ns) {   /* resumed */
-            bias_100ns = gap;
-            __atomic_store_n((uint64_t *)(rw + 0x3B0), gap, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
+        int64_t bias = tt_suspend_bias_ns();
+        uint64_t b100 = bias > 0 ? (uint64_t)bias / 100 : 0;   /* the page's bias is unsigned (a time namespace may make it negative) */
+        if (b100 != bias_100ns) {   /* resumed */
+            bias_100ns = b100;
+            __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
         }
     }
     bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
@@ -232,6 +216,11 @@ static bool parse_ms(const char *s, const char *end, uint32_t *out)   /* digits 
 }
 static void suspend_test_init(void)
 {
+    if (const char *slow = getenv("TITANIA_TEST_SLOW_CLOCK_US")) {   /* 1..10000 us per bias clock read */
+        uint32_t us = 0;
+        if (parse_ms(slow, slow + strlen(slow), &us) && us >= 1 && us <= 10000) tt_test_clock_slow_ns = us * 1000;
+        else tt_log("TITANIA_TEST_SLOW_CLOCK_US=%s ignored (1..10000)\n", slow);
+    }
     const char *e = getenv("TITANIA_TEST_SUSPEND_OFFSET_MS");
     if (!e) return;
     const char *at = strchr(e, '@'), *end = e + strlen(e);
@@ -270,7 +259,7 @@ void tt_kuser_init(void)
         if (end != e && v >= 1 && v <= 1000) default_us = v >= 15 ? 15625 : (uint32_t)(v * 1000 + 0.5);
     }
     period_us = default_us;   /* no timeBeginPeriod can have run yet */
-    measure_bias(&bias_100ns, 1000, true);          /* a suspend before the start */
+    { int64_t bias = tt_suspend_bias_ns(); bias_100ns = bias > 0 ? (uint64_t)bias / 100 : 0; }   /* a suspend before the start */
     __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias */
     put<uint32_t>(0x004, 1u << 24);                 /* TickCountMultiplier: TickCountQuad is in ms */
     put<uint16_t>(0x02C, 0x8664); put<uint16_t>(0x02E, 0x8664);   /* ImageNumberLow/High */
@@ -302,7 +291,9 @@ void tt_kuser_init(void)
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     /* without the updater the page keeps its constants (version, features) but its clocks stand still:
      * the API then reads the clock itself (tt_kuser_mapped stays false) */
-    if (!pthread_create(&t, &a, updater, nullptr)) tt_kuser_mapped = true;
+    const char *no = getenv("TITANIA_TEST_NO_TICK_UPDATER");   /* tests: the paths that cannot rely on the updater */
+    if (no && no[0] == '1' && !no[1]) TT_TRACE("KUSER_SHARED_DATA: TITANIA_TEST_NO_TICK_UPDATER\n");
+    else if (!pthread_create(&t, &a, updater, nullptr)) tt_kuser_mapped = true;
     else TT_TRACE("KUSER_SHARED_DATA: no updater thread, the clocks in the page are not kept current\n");
     pthread_attr_destroy(&a);
 }

@@ -671,7 +671,7 @@ static volatile LONG kuser_stop;
  * GetTickCount, GetTickCount64 and timeGetTime are one millisecond counter read from the interrupt-time
  * clock itself (src/kernel32.cpp: CLOCK_BOOTTIME, which QueryInterruptTimePrecise reads), so they cannot
  * fall behind when the thread that refreshes the page is late. They count time spent suspended, as on
- * Windows; QPC and the unbiased interrupt time do not (InterruptTimeBias is the difference): see
+ * Windows, and so does QPC; the unbiased interrupt time does not (InterruptTimeBias is the difference): see
  * test_tick_suspend, which runs under TITANIA_TEST_SUSPEND_OFFSET_MS. The page at 0x7FFE0000 (src/kuser.cpp:
  * TickCount, InterruptTime, SystemTime) and QueryInterruptTime tick at the timer period and trail
  * the functions by at most that. The period is 1 ms by default, on purpose finer than Windows,
@@ -937,17 +937,24 @@ static void test_tick_count(int mode)
         }
         CHECK(bracket);
     }
-    /* QPC is the unbiased interrupt time: a QPC read lies between two QueryUnbiasedInterruptTimePrecise
-     * reads (not under TITANIA_TICK_START_MS, which shifts the interrupt times only) */
+    /* QPC is the interrupt time's clock (it counts host suspend, as on Windows): a QPC read lies between two
+     * QueryInterruptTimePrecise reads. The unbiased interrupt time trails it by the page's InterruptTimeBias
+     * (to the 1 us the bias is known to), whatever this host has spent suspended. Not under
+     * TITANIA_TICK_START_MS, which shifts the interrupt times only.
+     * Bug: QPC was the unbiased clock (CLOCK_MONOTONIC), behind the interrupt time by the suspended time. */
     if (mode != TICK_WRAP) {
         void (WINAPI *QueryUnbiasedInterruptTimePrecise)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryUnbiasedInterruptTimePrecise");
         CHECK(QueryUnbiasedInterruptTimePrecise != NULL);
-        int bracket = 1;
+        int bracket = 1, trails = 1;
+        ULONGLONG bias = *(const volatile ULONGLONG *)(0x7FFE0000 + 0x3B0);
         for (int i = 0; QueryUnbiasedInterruptTimePrecise && i < 100000; i++) {
-            ULONGLONG u0, u1; QueryUnbiasedInterruptTimePrecise(&u0); QueryPerformanceCounter(&c0); QueryUnbiasedInterruptTimePrecise(&u1);
-            if ((ULONGLONG)c0.QuadPart < u0 || (ULONGLONG)c0.QuadPart > u1) bracket = 0;
+            ULONGLONG q0, q1, u; LARGE_INTEGER c1;
+            QueryInterruptTimePrecise(&q0); QueryPerformanceCounter(&c0); QueryUnbiasedInterruptTimePrecise(&u); QueryPerformanceCounter(&c1); QueryInterruptTimePrecise(&q1);
+            if ((ULONGLONG)c0.QuadPart < q0 || (ULONGLONG)c1.QuadPart > q1) bracket = 0;
+            if (u + bias + 10 < (ULONGLONG)c0.QuadPart || u + bias > (ULONGLONG)c1.QuadPart + 10) trails = 0;
         }
         CHECK(bracket);
+        CHECK(trails);
     }
     /* 1 ms steps whatever the timer period is (also under TITANIA_TICK_MS=15.625).
      * bug: 15.6 ms steps without timeBeginPeriod: 4Classic TClient moves its camera by GetTickCount
@@ -1012,8 +1019,9 @@ static void test_tick_count(int mode)
         if (mode != TICK_WRAP) {
             ok = 0;
             for (int tries = 0; tries < 10 && !ok; tries++) {
+                /* QPC is the interrupt time's clock: the unbiased tick plus the bias trails it by at most a period */
                 QueryUnbiasedInterruptTime(&ub); QueryPerformanceCounter(&c1);
-                ok = ub <= (ULONGLONG)c1.QuadPart && (ULONGLONG)c1.QuadPart - ub < (coarse ? 400000u : 30000u);
+                ok = ub + bias <= (ULONGLONG)c1.QuadPart + 10 && (ULONGLONG)c1.QuadPart - (ub + bias) + 10 < (coarse ? 400000u : 30000u);
                 if (!ok) Sleep(1);
             }
             CHECK(ok);
@@ -1124,22 +1132,23 @@ static void test_tick_count(int mode)
     if (mode == TICK_DEFAULT) test_kuser_updater_sched();
 }
 /* tests/run_tests.sh: "kernelext.exe tick-child <lo> <hi>" checks that GetTickCount64 is in [lo, hi]
- * (hi 0: equal to QPC plus InterruptTimeBias in ms, no TITANIA_TICK_START_MS in effect); exit code 0
+ * (hi 0: equal to QPC in ms, no TITANIA_TICK_START_MS in effect); exit code 0
  * if so. The runner starts it with valid and invalid values of the knob. */
 static int tick_child(const char *lo_s, const char *hi_s)
 {
     ULONGLONG lo = _strtoui64(lo_s, NULL, 10), hi = _strtoui64(hi_s, NULL, 10);
-    ULONGLONG bias = *(const volatile ULONGLONG *)(0x7FFE0000 + 0x3B0);
     LARGE_INTEGER c0, c1; QueryPerformanceCounter(&c0); ULONGLONG t = GetTickCount64(); QueryPerformanceCounter(&c1);
-    if (!hi) return t >= (c0.QuadPart + bias) / 10000 && t <= (c1.QuadPart + bias) / 10000 ? 0 : 3;
+    if (!hi) return t >= (ULONGLONG)c0.QuadPart / 10000 && t <= (ULONGLONG)c1.QuadPart / 10000 ? 0 : 3;
     return t >= lo && t <= hi ? 0 : 4;
 }
 /* ---- suspend: TITANIA_TEST_SUSPEND_OFFSET_MS simulates time the host spent suspended (CLOCK_BOOTTIME ahead
  * of CLOCK_MONOTONIC). Windows counts sleep and hibernation in GetTickCount(64), timeGetTime, the interrupt
  * time (QueryInterruptTime(Precise), the page's InterruptTime and TickCount) and so in message times, and
  * leaves it out of the unbiased interrupt time (QueryUnbiasedInterruptTime(Precise),
- * RtlQueryUnbiasedInterruptTime). InterruptTimeBias (0x3B0) is the difference. Titania's QPC leaves it out
- * too (it is CLOCK_MONOTONIC; see docs/ARCHITECTURE.md, "Clocks"). Waits do not count it (Windows 8+). */
+ * RtlQueryUnbiasedInterruptTime). InterruptTimeBias (0x3B0) is the difference. QueryPerformanceCounter
+ * counts it as well (CLOCK_BOOTTIME; docs/ARCHITECTURE.md, "Clocks"): QPC and GetTickCount stay in step
+ * across a suspend (bug: QPC was CLOCK_MONOTONIC and fell behind by the suspended time). Waits do not count
+ * it (Windows 8+). */
 static ULONGLONG page_bias(void) { return *(const volatile ULONGLONG *)(0x7FFE0000 + 0x3B0); }
 struct clk_fns {
     void (WINAPI *qitp)(ULONGLONG *), (WINAPI *quitp)(ULONGLONG *), (WINAPI *qit)(ULONGLONG *);
@@ -1158,6 +1167,36 @@ static struct clk_fns clk_fns(void)
     f.nt_tick = (void *)GetProcAddress(nt, "NtGetTickCount");
     return f;
 }
+/* QueryPerformanceCounter/Frequency, NtQueryPerformanceCounter, RtlQueryPerformanceCounter: one 10 MHz clock */
+static void test_qpc_api(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *ntqpc)(LARGE_INTEGER *, LARGE_INTEGER *) = (void *)GetProcAddress(nt, "NtQueryPerformanceCounter");
+    BOOLEAN (WINAPI *rtlqpc)(LARGE_INTEGER *) = (void *)GetProcAddress(nt, "RtlQueryPerformanceCounter");
+    BOOLEAN (WINAPI *rtlqpf)(LARGE_INTEGER *) = (void *)GetProcAddress(nt, "RtlQueryPerformanceFrequency");
+    CHECK(ntqpc && rtlqpc && rtlqpf);
+    if (!ntqpc || !rtlqpc || !rtlqpf) return;
+    LARGE_INTEGER a, b, c, d, fq, f2, f3;
+    fq.QuadPart = f2.QuadPart = f3.QuadPart = 0;
+    CHECK(QueryPerformanceFrequency(&fq) && fq.QuadPart == 10000000);
+    CHECK(rtlqpf(&f3) == TRUE && f3.QuadPart == 10000000);
+    int ok = 1;
+    for (int i = 0; i < 1000; i++) {
+        f2.QuadPart = 0;
+        if (!QueryPerformanceCounter(&a) || ntqpc(&b, &f2) != 0 || rtlqpc(&c) != TRUE || !QueryPerformanceCounter(&d)) ok = 0;
+        if (a.QuadPart <= 0 || b.QuadPart < a.QuadPart || c.QuadPart < b.QuadPart || d.QuadPart < c.QuadPart || f2.QuadPart != 10000000) ok = 0;
+    }
+    CHECK(ok);
+    /* the frequency is optional */
+    QueryPerformanceCounter(&a);
+    b.QuadPart = 0;
+    CHECK(ntqpc(&b, NULL) == 0 && b.QuadPart >= a.QuadPart);
+    /* misuse: no counter. NtQueryPerformanceCounter probes its pointers (bug: it crashed); the frequency is
+     * left alone. QueryPerformanceCounter(NULL) and RtlQueryPerformanceCounter(NULL) fault on Windows 10. */
+    f2.QuadPart = 0x1234;
+    CHECK(ntqpc(NULL, &f2) == (LONG)0xC0000005 && f2.QuadPart == 0x1234);
+    CHECK(ntqpc(NULL, NULL) == (LONG)0xC0000005);
+}
 /* every clock against QPC with a simulated suspend of gap_ms; 0 if all agree */
 static int check_suspend_gap(ULONGLONG gap_ms, int verbose)
 {
@@ -1170,35 +1209,40 @@ static int check_suspend_gap(ULONGLONG gap_ms, int verbose)
     LARGE_INTEGER c0, c1;
     /* the page's InterruptTimeBias is the suspended time (to 200 ns: it is measured) */
     ULONGLONG bias = page_bias();
-    GAPCHECK(bias + 2 >= gap && bias <= gap + 2);
-    /* GetTickCount(64), timeGetTime, NtGetTickCount: QPC plus the gap, to the millisecond */
+    /* never more than the suspended time (rounded down to the tick); under TITANIA_TEST_SLOW_CLOCK_US (clock
+     * reads as slow as hpet's) it is known to about a clock read */
+    char slow[16]; ULONGLONG bslack = 2;
+    if (GetEnvironmentVariableA("TITANIA_TEST_SLOW_CLOCK_US", slow, sizeof slow)) bslack += (ULONGLONG)atoi(slow) * 20;
+    GAPCHECK(bias + bslack >= gap && bias <= gap);
+    /* GetTickCount(64), timeGetTime, NtGetTickCount: QPC to the millisecond (one clock: no tolerance) */
     int ok = 1;
     for (int i = 0; i < 20000; i++) {
         QueryPerformanceCounter(&c0);
         ULONGLONG t = GetTickCount64(); DWORD t32 = GetTickCount(), g = timeGetTime(), n = f.nt_tick();
         QueryPerformanceCounter(&c1);
-        ULONGLONG lo = (c0.QuadPart + gap) / 10000, hi = (c1.QuadPart + gap) / 10000 + 1;   /* + 1: the bias' 200 ns */
-        if (t + 1 < lo || t > hi || (DWORD)(t32 - (DWORD)lo) > (DWORD)(hi - lo + 1) || (DWORD)(g - (DWORD)lo) > (DWORD)(hi - lo + 1) || (DWORD)(n - (DWORD)lo) > (DWORD)(hi - lo + 1)) ok = 0;
+        ULONGLONG lo = (ULONGLONG)c0.QuadPart / 10000, hi = (ULONGLONG)c1.QuadPart / 10000;
+        if (t < lo || t > hi || (DWORD)(t32 - (DWORD)lo) > (DWORD)(hi - lo) || (DWORD)(g - (DWORD)lo) > (DWORD)(hi - lo) || (DWORD)(n - (DWORD)lo) > (DWORD)(hi - lo)) ok = 0;
     }
     GAPCHECK(ok);
-    /* QueryInterruptTimePrecise: QPC plus the gap; QueryUnbiasedInterruptTimePrecise: QPC */
+    /* QueryInterruptTimePrecise: QPC; QueryUnbiasedInterruptTimePrecise: QPC minus the gap (to the 1 us the
+     * bias is known to) */
     ok = 1;
     for (int i = 0; i < 20000; i++) {
         ULONGLONG it, ub;
         QueryPerformanceCounter(&c0); f.qitp(&it); f.quitp(&ub); QueryPerformanceCounter(&c1);
-        if (it + 10 < c0.QuadPart + gap || it > c1.QuadPart + gap + 10 || ub < (ULONGLONG)c0.QuadPart || ub > (ULONGLONG)c1.QuadPart) ok = 0;
+        if (it < (ULONGLONG)c0.QuadPart || it > (ULONGLONG)c1.QuadPart || ub + gap + 10 < (ULONGLONG)c0.QuadPart || ub + gap > (ULONGLONG)c1.QuadPart + 10) ok = 0;
     }
     GAPCHECK(ok);
-    /* the tick functions: QueryInterruptTime (and the page) with the gap, QueryUnbiasedInterruptTime and
-     * RtlQueryUnbiasedInterruptTime without, each behind the precise clock by at most the period */
+    /* the tick functions: QueryInterruptTime (and the page) with the gap, as QPC; QueryUnbiasedInterruptTime
+     * and RtlQueryUnbiasedInterruptTime without, each behind the precise clock by at most the period */
     ok = 0;
     for (int tries = 0; tries < 20 && !ok; tries++) {
         ULONGLONG it, ub = 0, rub = 0, pit = page_it(), ptc = page_tick();
         f.qit(&it); BOOL r1 = QueryUnbiasedInterruptTime(&ub); BOOLEAN r2 = f.rtl_unbiased(&rub);
         QueryPerformanceCounter(&c1);
         ULONGLONG now = c1.QuadPart, lim = 30000;
-        ok = r1 && r2 && it + lim > now + gap && it <= now + gap + 10 && ub + lim > now && ub <= now && rub + lim > now && rub <= now
-          && pit <= it && pit + lim > now + gap && ptc * 10000 + lim + 10000 > now + gap && ptc * 10000 <= now + gap + 10;
+        ok = r1 && r2 && it + lim > now && it <= now && ub + gap + lim > now && ub + gap <= now + 10 && rub + gap + lim > now && rub + gap <= now + 10
+          && pit <= it && pit + lim > now && ptc * 10000 + lim + 10000 > now && ptc * 10000 <= now;
         if (!ok) Sleep(1);
     }
     GAPCHECK(ok);
@@ -1227,13 +1271,14 @@ static void test_tick_suspend(int live)
     if (!f.qitp || !f.quitp || !f.qit || !f.rtl_unbiased) return;
     if (!live) {
         CHECK(check_suspend_gap(3600000, 1) == 0);
-        /* waits and QPC do not count the suspended time: a 50 ms sleep is 50 ms on every clock */
+        /* waits do not count the suspended time: a 50 ms sleep is 50 ms on every clock */
         LARGE_INTEGER c0, c1; ULONGLONG ub0, ub1;
         QueryPerformanceCounter(&c0); ULONGLONG a = GetTickCount64(); f.quitp(&ub0);
         Sleep(50);
         ULONGLONG b = GetTickCount64(); f.quitp(&ub1); QueryPerformanceCounter(&c1);
         LONGLONG qms = (c1.QuadPart - c0.QuadPart) / 10000;
         CHECK(b - a >= 49 && (LONGLONG)(b - a) <= qms + 1 && (ub1 - ub0) / 10000 <= (ULONGLONG)qms + 1);
+        test_qpc_api();
         /* misuse: NULL out pointers. Windows faults in the two *Precise functions (void); here they are
          * ignored. QueryUnbiasedInterruptTime fails with ERROR_INVALID_PARAMETER, the Rtl function with FALSE */
         f.qitp(NULL); f.quitp(NULL);
@@ -1246,18 +1291,25 @@ static void test_tick_suspend(int live)
     CHECK(check_suspend_gap(0, 1) == 0);
     LARGE_INTEGER c, c_start;
     QueryPerformanceCounter(&c_start);
-    /* across it: the interrupt-time clocks jump by ten minutes at once and never step back; the unbiased
-     * clocks, QPC and the waits do not jump */
+    /* across it: the interrupt-time clocks and QPC jump by ten minutes at once, together (GetTickCount64 read
+     * between two QPC readings is never outside them, also in the iteration the resume falls into) and never
+     * step back; the unbiased clocks and the waits do not jump.
+     * Bug: QPC did not jump (CLOCK_MONOTONIC), so after the resume it trailed GetTickCount by ten minutes. */
     const ULONGLONG gap = 600000ull * 10000;
-    ULONGLONG p_t = 0, p_it = 0, p_itp = 0, p_ub = 0, p_ubp = 0, p_pt = 0, p_pi = 0, p_q = 0, max_ub_step = 0;
+    ULONGLONG p_t = 0, p_it = 0, p_itp = 0, p_ub = 0, p_ubp = 0, p_pt = 0, p_pi = 0, p_q = 0, max_ub_step = 0, ub_start = 0;
     DWORD p_32 = GetTickCount();
-    int back = 0, jumped_t = 0, jumped_page = 0, jumped_qit = 0, jumped_ub = 0;
+    int back = 0, jumped_t = 0, jumped_page = 0, jumped_qit = 0, jumped_ub = 0, jumped_q = 0, apart = 0;
     ULONGLONG start = GetTickCount64();
+    f.quitp(&ub_start);
     for (;;) {
+        LARGE_INTEGER q0;
+        QueryPerformanceCounter(&q0);
         ULONGLONG t = GetTickCount64(), it, itp, ub = 0, ubp, pt = page_tick(), pi = page_it();
         DWORD t32 = GetTickCount();
         f.qit(&it); f.qitp(&itp); QueryUnbiasedInterruptTime(&ub); f.quitp(&ubp); QueryPerformanceCounter(&c);
+        if (t < (ULONGLONG)q0.QuadPart / 10000 || t > (ULONGLONG)c.QuadPart / 10000 || itp < (ULONGLONG)q0.QuadPart || itp > (ULONGLONG)c.QuadPart) apart++;
         if (p_t) {
+            if ((ULONGLONG)c.QuadPart - p_q >= gap) jumped_q++;
             if (t < p_t || it < p_it || itp < p_itp || ub < p_ub || ubp < p_ubp || pt < p_pt || pi < p_pi || (ULONGLONG)c.QuadPart < p_q || (LONG)(t32 - p_32) < 0) back++;
             if (t - p_t >= 600000) jumped_t++;
             if (pt - p_pt >= 600000) jumped_page++;
@@ -1267,11 +1319,14 @@ static void test_tick_suspend(int live)
         }
         p_t = t; p_it = it; p_itp = itp; p_ub = ub; p_ubp = ubp; p_pt = pt; p_pi = pi; p_q = c.QuadPart; p_32 = t32;
         if (jumped_t && jumped_page && jumped_qit) break;
-        if (c.QuadPart - c_start.QuadPart > 100000000) break;   /* 10 s: the simulated resume never came */
+        if (ubp - ub_start > 100000000) break;   /* 10 s: the simulated resume never came */
         if (t - start > 1000000) break;
     }
     CHECK(back == 0 && jumped_t == 1 && jumped_page == 1 && jumped_qit == 1 && jumped_ub == 0);
-    if (back || jumped_t != 1 || jumped_page != 1 || jumped_qit != 1 || jumped_ub) printf("back %d, jumps: tick %d page %d qit %d unbiased %d (largest unbiased step %llu)\n", back, jumped_t, jumped_page, jumped_qit, jumped_ub, max_ub_step);
+    CHECK(jumped_q == 1 && apart == 0);
+    CHECK((ULONGLONG)(c.QuadPart - c_start.QuadPart) >= gap);
+    if (back || jumped_t != 1 || jumped_page != 1 || jumped_qit != 1 || jumped_ub || jumped_q != 1 || apart)
+        printf("back %d, jumps: tick %d page %d qit %d qpc %d unbiased %d (largest unbiased step %llu), tick outside QPC %d times\n", back, jumped_t, jumped_page, jumped_qit, jumped_q, jumped_ub, max_ub_step, apart);
     /* after it: every clock agrees with the gap (the updater measures the new bias at its next tick) */
     int ok = 0;
     for (int tries = 0; tries < 20 && !ok; tries++) { ok = check_suspend_gap(600000, tries == 19) == 0; if (!ok) Sleep(2); }

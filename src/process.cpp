@@ -85,11 +85,95 @@ uint64_t tt_monotonic_100ns(void)
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100;
 }
 uint32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
+/* a simulated suspend of N ms lasts N ms and 51 ns: a real one is no multiple of QPC's 100 ns tick either, and
+ * the tests should see how CLOCK_MONOTONIC times convert then (never ahead of QPC) */
+enum { suspend_test_sub_ns = 51 };
 uint64_t tt_boottime_100ns(void)
 {
     struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts);
-    return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + (uint64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000;
+    uint32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
+    return (uint64_t)ts.tv_sec * 10000000ull + ((uint32_t)ts.tv_nsec + (ms ? suspend_test_sub_ns : 0)) / 100 + (uint64_t)ms * 10000;
 }
+
+/* CLOCK_BOOTTIME - CLOCK_MONOTONIC in ns (include/titania.h). The kernel keeps the difference constant between
+ * two suspends, so it is measured once and cached: converted time stamps then differ by exactly what the
+ * originals did. Every call checks the cache against one reading of both clocks (the caller's CLOCK_MONOTONIC
+ * reading and a CLOCK_BOOTTIME read): a suspend lasts milliseconds at least, so a disagreement of more than
+ * 0.5 ms is a resume (or a reading that is not fresh, the thread was preempted in between) and measures again.
+ * The check does not depend on how fast the clocks are read: with a clocksource that is a system call (hpet,
+ * acpi_pm, what the kernel falls back to when it marks the TSC unstable, often at a resume) the pair is a few
+ * us apart, far below the threshold. The KUSER_SHARED_DATA updater (kuser.cpp) calls it for the page's
+ * InterruptTimeBias when its tick's own two clock reads say the difference moved. */
+uint32_t tt_test_clock_slow_ns;   /* TITANIA_TEST_SLOW_CLOCK_US (tests, kuser.cpp): the bias' clock reads take that long, as with hpet */
+static __attribute__((noinline, cold)) void clock_spin(uint32_t ns)
+{
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC_RAW, &a);
+    do { __builtin_ia32_pause(); clock_gettime(CLOCK_MONOTONIC_RAW, &b); } while ((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec) < (long long)ns);
+}
+static inline int64_t clock_ns(clockid_t id)
+{
+    uint32_t slow = tt_test_clock_slow_ns;
+    struct timespec ts;
+    if (__builtin_expect(slow != 0, 0)) clock_spin(slow / 2);   /* the reading falls somewhere inside the slow call */
+    clock_gettime(id, &ts);
+    if (__builtin_expect(slow != 0, 0)) clock_spin(slow / 2);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static inline int64_t boot_ns(void)
+{
+    uint32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
+    return clock_ns(CLOCK_BOOTTIME) + (int64_t)ms * 1000000 + (ms ? suspend_test_sub_ns : 0);
+}
+static int64_t suspend_bias = INT64_MIN;   /* INT64_MIN: not measured yet */
+/* The bias lies in [b - m2, b - m1] for every BOOTTIME reading b between two MONOTONIC readings m1 <= m2: the
+ * intersection of a few such intervals (a few ns wide with vDSO clocks; as wide as a clock read otherwise, or
+ * when the thread keeps being preempted). A resume between two tries moves the bias: the intervals no longer
+ * intersect and the measurement starts over.
+ * The result is the interval's lower end rounded down to QPC's tick (100 ns), or 0 when the interval holds 0:
+ *  - never more than the true difference (but for the width of the interval when it holds 0), so a converted
+ *    time is never ahead of what QueryPerformanceCounter reads at that instant (at most one tick plus the
+ *    interval's width behind);
+ *  - a multiple of the tick, so a grid of CLOCK_MONOTONIC times rounds in QPC ticks as it did unconverted;
+ *  - exactly 0 on a host that never suspended (the difference is 0 there, the interval starts a few ns below);
+ *  - negative, with its sign, when CLOCK_BOOTTIME is behind CLOCK_MONOTONIC: a time namespace can set them so
+ *    (unshare -T, CRIU restores). Bug: that was clamped to 0, so converted times ran ahead of QPC by the
+ *    difference and every conversion took the measuring path (the cache never agreed with the clocks). Only
+ *    the page's unsigned InterruptTimeBias is clamped (kuser.cpp). */
+static int64_t suspend_bias_measure(void)
+{
+    int64_t lo = INT64_MIN, hi = INT64_MAX;
+    for (int i = 0; i < 8 || hi - lo > 1000; i++) {
+        int64_t m1 = clock_ns(CLOCK_MONOTONIC), b = boot_ns(), m2 = clock_ns(CLOCK_MONOTONIC);
+        if (b - m2 > hi || b - m1 < lo) { lo = b - m2; hi = b - m1; i = 0; continue; }
+        if (b - m2 > lo) lo = b - m2;
+        if (b - m1 < hi) hi = b - m1;
+        if (i >= 24) break;   /* slow clock reads, or preempted every time: the best there is */
+    }
+    if (lo > 0) return lo - lo % 100;
+    if (hi >= 0) return 0;
+    return lo - (lo % 100 + 100) % 100;   /* rounded down, also below 0 */
+}
+static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen)
+{
+    int64_t bias = suspend_bias_measure();
+    /* no resume, the caller's readings were only far apart: the cached value stays, to the ns */
+    if (seen != INT64_MIN && bias - seen > -500000 && bias - seen < 500000) return seen;
+    /* several threads may notice a resume at once: the first to store wins, so all convert alike */
+    if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return bias;
+    int64_t d = seen - bias;
+    return d > -500000 && d < 500000 ? seen : bias;   /* seen: what the other thread stored (unless there was another resume) */
+}
+int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
+{
+    int64_t b = boot_ns();
+    int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_RELAXED);
+    if (__builtin_expect(cached != INT64_MIN, 1)) {   /* the sentinel is tested first: b - mono_ns - INT64_MIN overflows */
+        int64_t d = b - mono_ns - cached;
+        if (__builtin_expect(d > -500000 && d < 500000, 1)) return cached;
+    }
+    return suspend_bias_refresh(cached);
+}
+int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_MONOTONIC)); }
 
 /* ------------------------------------------------------------------ unicode */
 

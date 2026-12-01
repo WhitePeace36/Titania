@@ -198,20 +198,62 @@ Which host clock serves which Windows clock (`include/titania.h`, `src/kuser.cpp
 | QueryInterruptTime(Precise), `KUSER_SHARED_DATA` InterruptTime/TickCount | CLOCK_BOOTTIME (page: as of the updater's last tick) | yes, as on Windows |
 | QueryUnbiasedInterruptTime(Precise), RtlQueryUnbiasedInterruptTime | CLOCK_MONOTONIC | no, as on Windows |
 | `KUSER_SHARED_DATA` InterruptTimeBias | CLOCK_BOOTTIME - CLOCK_MONOTONIC | it *is* the suspended time |
-| QueryPerformanceCounter | CLOCK_MONOTONIC | **no** (Windows: yes) |
+| QueryPerformanceCounter, Nt/RtlQueryPerformanceCounter (10 MHz), and every QPC value an API hands out: `DWM_TIMING_INFO` qpcVBlank/qpcCompose, `VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR` timestamps, IAudioClock/IAudioCaptureClient QPC positions, MFGetSystemTime and the presentation clock's system time, Windows.Gaming.Input reading time stamps | CLOCK_BOOTTIME (vDSO), 100 ns | yes, as on Windows |
 | relative waits, `Sleep`, relative waitable timers, `timeSetEvent` periods | CLOCK_MONOTONIC | no, as Windows 8+ timeouts |
 | GetSystemTime*, absolute waitable timers | CLOCK_REALTIME | wall clock |
 
-After a suspend of N seconds, GetTickCount has advanced by N s more than QPC, and
-`InterruptTime - InterruptTimeBias` equals the unbiased interrupt time again. QPC is the one
-deliberate deviation: it is the time domain Titania shares with the Vulkan drivers
-(`VK_KHR_calibrated_timestamps`, `VK_EXT_present_timing`), the compositor (`wp_presentation`
-feedback) and the vblank grid (§8), and those are all CLOCK_MONOTONIC. Programs that convert
-present or GPU timestamps with QPC stay exact; a frame loop that spans a suspend sees one long
-frame from GetTickCount but not from QPC (on Windows both jump). Wine reads CLOCK_MONOTONIC(_RAW)
-for all of them and leaves InterruptTimeBias at 0.
+After a suspend of N seconds GetTickCount, the interrupt time and QPC have all advanced by N s
+(they are one clock: GetTickCount64 read between two QPC readings is never outside them), the
+unbiased interrupt time has not, and `InterruptTime - InterruptTimeBias` equals it again. A frame
+loop that spans a suspend sees one long frame from every clock, as on Windows. Wine reads
+CLOCK_MONOTONIC(_RAW) for all of them and leaves InterruptTimeBias at 0.
+
+**QPC and the host's CLOCK_MONOTONIC.** The compositor (`wp_presentation` feedback,
+commit-timing targets), the Vulkan drivers (`VK_KHR_calibrated_timestamps`,
+`VK_EXT_present_timing`), futex and `clock_nanosleep` deadlines all count on CLOCK_MONOTONIC.
+Titania therefore keeps everything *internal* on CLOCK_MONOTONIC (the vblank grid of §8, its
+waiters, wait and timer deadlines, the audio engine's period thread, frame pacing) and converts
+only where a program sees a QPC value, by adding `tt_suspend_bias_ns()` (`include/titania.h`):
+CLOCK_BOOTTIME - CLOCK_MONOTONIC (no Windows API implemented here takes an absolute QPC time; one
+that does subtracts it).
+The kernel keeps that difference constant between two suspends, so it is measured once and cached:
+converted time stamps differ by exactly what the originals did, and two calibrations of a driver
+clock against QPC agree to the tick. The measurement intersects several
+BOOTTIME-between-two-MONOTONIC readings (a few ns wide with vDSO clocks) and takes the lower end,
+rounded down to QPC's 100 ns tick: a converted time is never ahead of what QPC reads at that
+instant (at most a tick behind), sub-tick positions on a grid survive, and a host that never
+suspended converts with exactly 0.
+Every conversion checks the cache against one reading of both clocks (the CLOCK_MONOTONIC reading
+it already has and one vDSO call for CLOCK_BOOTTIME, ~20 ns): a suspend lasts milliseconds, so a
+disagreement of more than 0.5 ms is a resume and measures again. The first conversion after a
+resume is right, on whatever thread, and the check does not care what a clock read costs (with
+hpet or acpi_pm as clocksource, what the kernel falls back to when it marks the TSC unstable,
+often at a resume, every read is a system call). The `KUSER_SHARED_DATA` updater runs the same
+check at every tick for the page's InterruptTimeBias. An earlier design let the updater publish
+the value and conversions only load it; that saved the clock read but left conversions wrong by
+the whole suspend until the updater's next tick, and DXVK keeps a calibration made in that window
+for a second (it recalibrates in the first frame after every resume). What follows:
+
+- A resume moves QPC but not the vblank grid: `DwmFlush` and `D3DKMTWaitForVerticalBlankEvent`
+  keep their cadence, `cRefresh` does not jump (the display was off), and qpcVBlank lands on QPC's
+  new values with the first query after the resume.
+- Calibrated timestamps: the driver's CLOCK_MONOTONIC value plus the bias, divided by 100. Present
+  timing is calibrated against QPC through the same call, so DXVK's and VKD3D-Proton's frame
+  statistics stay on QPC after a suspend.
+- Media Foundation: MFGetSystemTime and the system time source are QPC and leap with a resume. A
+  media session whose topology has an audio renderer plays by that renderer's time source instead
+  (as on Windows, where the streaming audio renderer is the presentation clock's time source): it
+  advances on the audio device's time base (CLOCK_MONOTONIC here; it does not follow the device
+  position sample by sample), which stands still during a suspend, so playback continues where it
+  stopped. A session without audio runs on the system time source and skips the suspended time.
+- The CRT's `clock()` is QPC since its first call (the UCRT's is QPC since the CRT started,
+  msvcrt.dll's the system time since the process started; both count suspend).
+- Code that needs a QPC value *now* reads `tt_qpc_100ns()`; code that needs a deadline or an
+  interval reads CLOCK_MONOTONIC and never mixes the two.
+
 `TITANIA_TEST_SUSPEND_OFFSET_MS=N` (or `N@T`: the gap appears T ms after the start) simulates a
-suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
+suspend of N ms and 51 ns for the tests (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
+N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
 
 ## 6. Window manager on Wayland (`src/user32.cpp`, `src/wayland.cpp`)
 
@@ -998,7 +1040,7 @@ Design choices that matter more than microbenchmarks:
 - **Coalesced mouse moves** and per-thread wake words (no polling loops).
 
 - **A 1 ms tick count**: GetTickCount(64) and timeGetTime read CLOCK_BOOTTIME through the vDSO
-  (QueryPerformanceCounter's clock plus host suspend, §5 "Clocks"; ~25 ns), so a frame loop
+  (QueryPerformanceCounter's clock, §5 "Clocks"; ~25 ns), so a frame loop
   that moves things by tick deltas gets a new value every millisecond however busy the process is. On Windows GetTickCount
   steps by ~15.6 ms even under `timeBeginPeriod(1)` (only timeGetTime and InterruptTime get
   1 ms), and Wine's wineserver refreshes the tick count on a 16 ms timeout and at every server
