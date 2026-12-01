@@ -429,6 +429,8 @@ static int test_ansi(UINT cp, const char *arg)
     CloseHandle(h);
     CHECK(GetFileAttributesW(nameW) != INVALID_FILE_ATTRIBUTES);
     CHECK(GetFileAttributesA(nameA) != INVALID_FILE_ATTRIBUTES);
+    DWORD es = 0;   /* bug: FileEncryptionStatusA took the ANSI name as UTF-8 (ERROR_FILE_NOT_FOUND) */
+    CHECK(FileEncryptionStatusA(nameA, &es) && es == FILE_SYSTEM_NOT_SUPPORT);
     WIN32_FIND_DATAA fd;
     h = FindFirstFileA("*.txt", &fd);
     CHECK(h != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, nameA));

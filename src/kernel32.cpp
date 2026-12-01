@@ -2348,15 +2348,15 @@ static WINAPI LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { tt_lstrcpyW(d + tt_wcsle
 
 /* ------------------------------------------------------------------ debugging / console */
 
-static WINAPI void tt_OutputDebugStringA(LPCSTR s)
+static void debug_string(const char *u)   /* UTF-8 */
 {
-    if (!tt_debug) return;
-    tt::AU u(s);   /* the ANSI code page, logged as UTF-8 */
-    tt_log("OutputDebugString: %s%s", u.c_str(), (s && *s && s[strlen(s) - 1] == '\n') ? "" : "\n");
+    tt_log("OutputDebugString: %s%s", u ? u : "(null)", (u && *u && u[strlen(u) - 1] == '\n') ? "" : "\n");
     static int dumps;
     if (getenv("TITANIA_RELAY") && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
 }
-static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_debug) { char *a = tt_w2u(s, -1); tt_OutputDebugStringA(a); free(a); } }
+static WINAPI void tt_OutputDebugStringA(LPCSTR s) { if (tt_debug) debug_string(tt::AU(s)); }   /* the ANSI code page, logged as UTF-8 */
+/* bug: the UTF-8 copy went through the A function and was converted from the ANSI code page again */
+static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_debug) { char *a = s ? tt_w2u(s, -1) : nullptr; debug_string(a); free(a); } }
 static WINAPI BOOL tt_IsDebuggerPresent(void) { return FALSE; }
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p) { (void)h; *p = FALSE; return TRUE; }
 static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }

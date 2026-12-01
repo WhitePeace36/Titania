@@ -2605,18 +2605,19 @@ static BOOL efs_target(const char *f)
     if (!ok) { tt_set_last_error(errno == ENOTDIR ? 3 : 2 /* ERROR_FILE_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(tt::AU(f)); }
+static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(tt::AU(f, tt_file_cp())); }
 static WINAPI BOOL tt_DecryptFileW(const WCHAR *f, DWORD reserved)
 { char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = efs_target(p); free(p); (void)reserved; return r; }
-static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status)
+static BOOL encryption_status(const char *f, DWORD *status)   /* f: UTF-8 */
 {
     if (!status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!efs_target(f)) return FALSE;
     *status = 6;   /* FILE_SYSTEM_NOT_SUPPORT */
     return TRUE;
 }
+static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status) { return encryption_status(tt::AU(f, tt_file_cp()), status); }   /* bug: the ANSI name was taken as UTF-8 */
 static WINAPI BOOL tt_FileEncryptionStatusW(const WCHAR *f, DWORD *status)
-{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = tt_FileEncryptionStatusA(p, status); free(p); return r; }
+{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = encryption_status(p, status); free(p); return r; }
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
 
 static void sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, void **dacl)
