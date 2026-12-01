@@ -543,8 +543,16 @@ static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { const uns
 
 static CDECL size_t tt_strlen(const char *s) { return strlen(s); }
 static CDECL size_t tt_strnlen(const char *s, size_t n) { return strnlen(s, n); }
-static CDECL int tt__stricmp(const char *a, const char *b) { return strcasecmp(a, b); }
-static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n); }
+/* _stricmp/_strnicmp: ASCII case folding on unsigned bytes in every locale -- Titania's narrow ctype is the
+ * "C" one in every locale (multibyte text is UTF-8, whose bytes above 0x7F have no case), which is what the
+ * CRT's per-byte _tolower_l gives a UTF-8 locale on Windows. glibc's strcasecmp in the host's "C" locale
+ * does exactly that. NULL: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: it crashed). */
+constexpr int NLSCMPERROR = 2147483647;
+static __attribute__((noinline)) CDECL int stricmp_null(void) { tt_crt_invalid_parameter(); errno = EINVAL; return NLSCMPERROR; }
+static CDECL int tt__stricmp(const char *a, const char *b) { if (__builtin_expect(!a || !b, 0)) return stricmp_null(); return strcasecmp(a, b); }
+static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { if (__builtin_expect(!a || !b, 0)) return stricmp_null(); return strncasecmp(a, b, n); }
+static CDECL int tt__stricmp_l(const char *a, const char *b, void *l) { (void)l; return tt__stricmp(a, b); }
+static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l) { (void)l; return tt__strnicmp(a, b, n); }
 static CDECL char *tt_strcpy(char *d, const char *s) { return strcpy(d, s); }
 static CDECL char *tt_strncpy(char *d, const char *s, size_t n) { return strncpy(d, s, n); }
 static CDECL char *tt_strcat(char *d, const char *s) { return strcat(d, s); }
@@ -961,9 +969,67 @@ static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n) { if (!s) { t
 static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; } int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
 static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) *d = 0; return 0; } WCHAR w[2]; int k = 1; unsigned char c = (unsigned char)*s; if (c >= 0xC0) k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2; if ((size_t)k > n) return -1; tt_utf8_to_utf16(s, k, w, 2); if (d) *d = w[0]; return k; }
 static CDECL int tt_wctomb(char *d, WCHAR c) { if (!d) return 0; return tt_utf16_to_utf8(&c, 1, d, 4); }
-static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { (void)st; int r = tt_mbtowc(d, s, n); return r < 0 ? (size_t)-2 : (size_t)r; }
+/* mbrtowc/mbrlen with their state: a character split over calls continues where the last call stopped (the
+ * pending bytes and their count live in the first 4 bytes of mbstate_t, msvcrt.dll's int). UTF-8, Titania's
+ * multibyte encoding; mbrlen in a locale with a double-byte code page counts by its lead bytes, a lead byte
+ * alone waiting in the state as Windows does. Invalid sequences: EILSEQ, -1. (bugs: the state was ignored,
+ * so a split character was lost, invalid bytes said "incomplete", and DBCS locales counted UTF-8) */
+static __thread uint32_t mbr_internal_state;
+constexpr int CRT_EILSEQ = 42;                         /* Windows' value (the host's is 84) */
+static int utf8_seq_len(unsigned char c) { return c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0; }
+static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st)
+{
+    if (!s) { *st = 0; return 0; }                       /* mbrtowc(d, NULL, n, st): mbrtowc(NULL, "", 1, st) */
+    if (!n) return (size_t)-2;
+    unsigned char b[4];
+    int have = (int)(*st >> 24) & 3;
+    for (int i = 0; i < have; i++) b[i] = (unsigned char)(*st >> (8 * i));
+    size_t used = 0;
+    if (!have) {
+        unsigned char c = (unsigned char)s[0];
+        if (c < 0x80) { if (d) *d = c; return c ? 1 : 0; }
+        if (!utf8_seq_len(c)) { errno = CRT_EILSEQ; return (size_t)-1; }
+        b[have++] = c; used = 1;
+    }
+    int need = utf8_seq_len(b[0]);
+    while (have < need && used < n) {
+        unsigned char c = (unsigned char)s[used];
+        if ((c & 0xC0) != 0x80) { *st = 0; errno = CRT_EILSEQ; return (size_t)-1; }
+        b[have++] = c; used++;
+    }
+    if (have < need) {                                   /* all n bytes taken: the rest comes with the next call */
+        *st = (uint32_t)have << 24 | (uint32_t)b[0] | (uint32_t)(have > 1 ? b[1] : 0) << 8 | (uint32_t)(have > 2 ? b[2] : 0) << 16;
+        return (size_t)-2;
+    }
+    uint32_t cp = need == 2 ? (b[0] & 0x1Fu) << 6 | (b[1] & 0x3F) : need == 3 ? (b[0] & 0x0Fu) << 12 | (b[1] & 0x3Fu) << 6 | (b[2] & 0x3F)
+                : (b[0] & 0x07u) << 18 | (b[1] & 0x3Fu) << 12 | (b[2] & 0x3Fu) << 6 | (b[3] & 0x3F);
+    *st = 0;
+    if ((need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp < 0xE000))) || (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) { errno = CRT_EILSEQ; return (size_t)-1; }
+    if (d) *d = (WCHAR)(cp > 0xFFFF ? 0xD800 + ((cp - 0x10000) >> 10) : cp);   /* beyond the BMP: the high surrogate */
+    return used;
+}
+extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);   /* src/msvcrt_mbcs.cpp */
+static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return utf8_mbr(d, s, n, st ? (uint32_t *)st : &mbr_internal_state); }
+static unsigned crt_ctype_cp(void)
+{
+    static unsigned (CDECL *f)(void);
+    if (!f) f = (unsigned (CDECL *)(void))tt_builtin_lookup("msvcrt", "___lc_codepage_func");
+    return f ? f() : 65001;
+}
 static CDECL size_t tt_wcrtomb(char *d, WCHAR c, void *st) { (void)st; return (size_t)tt_wctomb(d, c); }
-static CDECL size_t tt_mbrlen(const char *s, size_t n, void *st) { return tt_mbrtowc(NULL, s, n, st); }
+static CDECL size_t tt_mbrlen(const char *s, size_t n, void *stp)
+{
+    uint32_t *st = stp ? (uint32_t *)stp : &mbr_internal_state;
+    unsigned cp = crt_ctype_cp();
+    if (cp == 65001 || !s || !tt_crt_cp_lead(cp, 0x81)) return utf8_mbr(nullptr, s, n, st);   /* every DBCS page leads with 0x81 */
+    if (!n) return (size_t)-2;
+    unsigned char c = (unsigned char)s[0];
+    if (*st) { *st = 0; if (!c) { errno = CRT_EILSEQ; return (size_t)-1; } return 1; }   /* the trail byte of a waiting lead byte */
+    if (!tt_crt_cp_lead(cp, c)) return c ? 1 : 0;
+    if (n == 1) { *st = c; return (size_t)-2; }
+    if (!s[1]) { errno = CRT_EILSEQ; return (size_t)-1; }
+    return 2;
+}
 static CDECL int tt_mblen(const char *s, size_t n) { return tt_mbtowc(NULL, s, n); }
 /* the _l variants: the locale argument is ignored (Titania's C runtime is UTF-8 throughout) */
 static CDECL int tt__mbtowc_l(WCHAR *d, const char *s, size_t n, void *loc) { (void)loc; return tt_mbtowc(d, s, n); }
@@ -1227,12 +1293,25 @@ static bool local_breakdown(int64_t t, ms_tm *o)
 /* localtime_s (src/msvcrt_extra.cpp): the same conversion as localtime */
 extern "C" void tt_crt_local_breakdown(int64_t t, void *out) { local_breakdown(t, (ms_tm *)out); }
 /* _ftime's zone fields: minutes west in standard time, and whether t is summer time */
+/* _ftime's zone fields: minutes west in standard time (_timezone, so TZ counts), and the summer-time flag,
+ * which the Windows CRT takes from GetTimeZoneInformation (the system zone, whatever TZ says: daylight
+ * now, with a DST rule and bias), asked again once a minute (bug: TZ's rules were applied) */
+static int64_t ftime_dst_cache;                       /* (minute + 1) << 1 | flag */
 extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst)
 {
-    ms_tm m;
-    local_breakdown(t, &m);
+    tz_lazy();
     *tz = (int16_t)(crt_timezone / 60);
-    *dst = (int16_t)(m.tm_isdst > 0);
+    int64_t key = (t / 60 + 1) << 1, v = __atomic_load_n(&ftime_dst_cache, __ATOMIC_RELAXED);
+    if ((v & ~(int64_t)1) != key) {
+        typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
+        static gtzi_t gtzi;
+        if (!gtzi) gtzi = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation");
+        crt_tzi z;
+        DWORD id = gtzi ? gtzi(&z) : 0xFFFFFFFF;
+        v = key | (id == 2 /* TIME_ZONE_ID_DAYLIGHT */ && z.DaylightDate.wMonth && z.DaylightBias);
+        __atomic_store_n(&ftime_dst_cache, v, __ATOMIC_RELAXED);
+    }
+    *dst = (int16_t)(v & 1);
 }
 static __thread ms_tm tm_buf;
 static ms_tm *crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)
@@ -1615,7 +1694,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_aligned_malloc), TT_X(_aligned_free), TT_X(_aligned_realloc), TT_X(_aligned_msize),
     TT_X(_malloc_base), TT_X(_free_base), TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode), TT_X(_heapchk), TT_X(_resetstkoflw),
     TT_X(memcpy), TT_X(memmove), TT_X(memset), TT_X(memcmp), TT_X(memchr), TT_X(memcpy_s), TT_X(memmove_s), TT_X(_memicmp),
-    TT_X(strlen), TT_X(strnlen), TT_X(strcmp), TT_X(strncmp), TT_X(_stricmp), TT_X(_strnicmp), { "_strcmpi", (void *)tt__stricmp },
+    TT_X(strlen), TT_X(strnlen), TT_X(strcmp), TT_X(strncmp), TT_X(_stricmp), TT_X(_strnicmp), TT_X(_stricmp_l), TT_X(_strnicmp_l), { "_strcmpi", (void *)tt__stricmp },
     { "stricmp", (void *)tt__stricmp }, { "strcasecmp", (void *)tt__stricmp }, { "strncasecmp", (void *)tt__strnicmp },
     TT_X(strcpy), TT_X(strncpy), TT_X(strcat), TT_X(strncat), TT_X(strcpy_s), TT_X(strcat_s), TT_X(strncpy_s), TT_X(strncat_s),
     TT_X(strchr), TT_X(strrchr), TT_X(strstr), TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), TT_X(strtok_s), TT_X(_strdup),

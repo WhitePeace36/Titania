@@ -1524,8 +1524,9 @@ static int test_tz_child(void)
     {   /* _ftime: minutes west in standard time, the CRT's summer-time flag */
         struct __timeb64 tb; memset(&tb, 0x55, sizeof tb);
         ft64(&tb);
-        TM9 *now = lt64(tb.time);
-        CHECK(tb.timezone == 480 && now && tb.dstflag == now->tm_isdst);
+        TIME_ZONE_INFORMATION z;                                     /* the flag is the system zone's (test_ftime_dst_child) */
+        DWORD id = GetTimeZoneInformation(&z);
+        CHECK(tb.timezone == 480 && tb.dstflag == (id == TIME_ZONE_ID_DAYLIGHT && z.DaylightDate.wMonth && z.DaylightBias));
     }
     /* the globals are read on each conversion: a program's own store counts (bug on x64: _timezone was a
      * 64-bit long, so this 4-byte store over a negative value left 0xffffffff in the upper half) */
@@ -1590,6 +1591,7 @@ static int test_tz_child(void)
 
 /* ---- temporary names (src/msvcrt_extra.cpp): msvcrt.dll's and the UCRT's tmpnam, _tempnam, _mktemp ---- */
 static void b32s(unsigned v, char *o) { char t[16]; int n = 0; for (; v; v >>= 5) t[n++] = "0123456789abcdefghijklmnopqrstuv"[v & 31]; for (int i = 0; i < n; i++) o[i] = t[n - 1 - i]; o[n] = 0; }
+static void b36s(unsigned v, char *o) { char t[16]; int n = 0; for (; v; v /= 36) t[n++] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % 36]; for (int i = 0; i < n; i++) o[i] = t[n - 1 - i]; o[n] = 0; }
 static void touch(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h); }
 static char mt_thread_name[16];
 static DWORD WINAPI mktemp_thread(void *p) { char *(__cdecl *mk)(char *) = (char *(__cdecl *)(char *))p; strcpy(mt_thread_name, "qXXXXXX"); return mk(mt_thread_name) ? GetCurrentThreadId() : 0; }
@@ -1610,8 +1612,9 @@ static void test_tempnames(void)
     char *(__cdecl *utn)(char *) = (char *(__cdecl *)(char *))GetProcAddress(ucrt, "tmpnam");
     wchar_t *(__cdecl *uwtn)(wchar_t *) = (wchar_t *(__cdecl *)(wchar_t *))GetProcAddress(ucrt, "_wtmpnam");
     int (__cdecl *utns)(char *, size_t) = (int (__cdecl *)(char *, size_t))GetProcAddress(ucrt, "tmpnam_s");
+    int (__cdecl *uwtns)(wchar_t *, size_t) = (int (__cdecl *)(wchar_t *, size_t))GetProcAddress(ucrt, "_wtmpnam_s");
     char *(__cdecl *umk)(char *) = (char *(__cdecl *)(char *))GetProcAddress(ucrt, "_mktemp");
-    if (!tn || !wtn || !tns || !wtns || !tpn || !wtpn || !mk || !wmk || !mks || !wmks || !penv || !utn || !uwtn || !utns || !umk) { CHECK(0); return; }
+    if (!tn || !wtn || !tns || !wtns || !tpn || !wtpn || !mk || !wmk || !mks || !wmks || !penv || !utn || !uwtn || !utns || !uwtns || !umk) { CHECK(0); return; }
     char pid[16], exp[64], buf[64], cwd[MAX_PATH]; wchar_t wbuf[64], wexp[64];
     b32s(GetCurrentProcessId(), pid);
     GetCurrentDirectoryA(sizeof cwd, cwd);
@@ -1630,32 +1633,44 @@ static void test_tempnames(void)
     sprintf(exp, "\\s%s.4", pid);
     CHECK(tn(buf) == buf && !strcmp(buf, exp));
     sprintf(exp, "C:\\s%s.3", pid); DeleteFileA(exp);
-    swprintf(wexp, 64, L"\\s%hs.5", pid);                       /* _wtmpnam shares tmpnam's counter */
+    swprintf(wexp, 64, L"\\s%hs.", pid);                        /* _wtmpnam: its own counter */
     CHECK(wtn(wbuf) == wbuf && !wcscmp(wbuf, wexp));
-    for (int i = 6; i < 0x40; i++) tn(buf);
+    for (int i = 5; i < 0x40; i++) tn(buf);
     sprintf(exp, "\\s%s.20", pid);                               /* 0x40 in base 32 */
     CHECK(!strcmp(tn(NULL), exp));
-    /* tmpnam_s: its own counter, sizes checked */
-    sprintf(exp, "\\s%s.", pid);
+    /* tmpnam_s: "\u", its own counter, sizes checked (bug: "\s" like tmpnam) */
+    sprintf(exp, "\\u%s.", pid);
     CHECK(tns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
-    swprintf(wexp, 64, L"\\s%hs.1", pid);
+    sprintf(exp, "\\u%s.1", pid);
+    CHECK(tns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
+    swprintf(wexp, 64, L"\\u%hs.", pid);
     CHECK(wtns(wbuf, 64) == 0 && !wcscmp(wbuf, wexp));
     errno = 0; CHECK(tns(NULL, 10) == EINVAL && errno == EINVAL);
     strcpy(buf, "x"); errno = 0; CHECK(tns(buf, 0) == EINVAL && errno == EINVAL && buf[0] == 'x');
     strcpy(buf, "xyz"); errno = 0; CHECK(tns(buf, 3) == ERANGE && errno == ERANGE && buf[0] == 0);
+    sprintf(exp, "\\u%s.3", pid);                                /* the refused call used up its number */
+    CHECK(tns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
     errno = 0; CHECK(wtns(NULL, 10) == EINVAL && errno == EINVAL);
-    /* the UCRT: in GetTempPath, "s" for tmpnam, "u" for tmpnam_s, the first extension ".0" */
-    char tp[MAX_PATH]; GetTempPathA(sizeof tp, tp);
-    sprintf(exp, "%ss%s.0", tp, pid);
+    /* the UCRT: in GetTempPath, pid and number in base 36, one letter and counter per function: tmpnam "s",
+     * tmpnam_s "u", _wtmpnam "v", _wtmpnam_s "x", the first extension ".0" (Wine's ucrtbase file test;
+     * bug: base 32, and the wide functions used the narrow letters and counters) */
+    char tp[MAX_PATH], pid36[16]; GetTempPathA(sizeof tp, tp);
+    b36s(GetCurrentProcessId(), pid36);
+    sprintf(exp, "%ss%s.0", tp, pid36);
     r = utn(NULL);
     CHECK(r && !strcmp(r, exp));
-    sprintf(exp, "%ss%s.1", tp, pid);
+    sprintf(exp, "%ss%s.1", tp, pid36);
     CHECK(utn(buf) == buf && !strcmp(buf, exp));
-    swprintf(wexp, 64, L"%hss%hs.2", tp, pid);
+    swprintf(wexp, 64, L"%hsv%hs.0", tp, pid36);
     CHECK(uwtn(wbuf) == wbuf && !wcscmp(wbuf, wexp));
-    sprintf(exp, "%su%s.0", tp, pid);
+    swprintf(wexp, 64, L"%hsx%hs.0", tp, pid36);
+    CHECK(uwtns(wbuf, 64) == 0 && !wcscmp(wbuf, wexp));
+    sprintf(exp, "%su%s.0", tp, pid36);
     CHECK(utns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
     errno = 0; CHECK(utns(buf, 5) == ERANGE && errno == ERANGE && buf[0] == 0);
+    for (int i = 2; i < 36; i++) utns(buf, sizeof buf);
+    sprintf(exp, "%su%s.10", tp, pid36);                          /* 36 in base 36 */
+    CHECK(utns(buf, sizeof buf) == 0 && !strcmp(buf, exp));
 
     /* _tempnam: TMP first (when it exists), then dir, then the root; prefix + a decimal number */
     char tmpv[MAX_PATH]; DWORD tl = GetEnvironmentVariableA("TMP", tmpv, sizeof tmpv);
@@ -1764,7 +1779,7 @@ static void test_tempnames(void)
     while ((r = tn(buf)) && n < 40000) { last = r; n++; }
     sprintf(exp, "\\s%s.vvu", pid);
     CHECK(!r && last && !strcmp(buf, exp));
-    CHECK(wtn(wbuf) == NULL);                                    /* shared with _wtmpnam */
+    CHECK(wtn(wbuf) == wbuf);                                    /* _wtmpnam counts on its own */
     SetCurrentDirectoryA(cwd);
 }
 
@@ -1971,6 +1986,71 @@ static void test_narrow_ints(void)
     _set_invalid_parameter_handler(old_ip);
 }
 
+/* ---- mbrtowc/mbrlen with their state, mbrlen in a double-byte locale; _stricmp in "C" and a set locale (src/msvcrt.cpp) ---- */
+static void test_mbr_stricmp(void)
+{
+    MBF(size_t, mbrlen, (const char *, size_t, int *)); MBF(size_t, mbrtowc, (wchar_t *, const char *, size_t, int *));
+    MBF(char *, setlocale, (int, const char *)); MBF(int, _stricmp, (const char *, const char *)); MBF(int, _strnicmp, (const char *, const char *, size_t));
+    MBF(int, _stricmp_l, (const char *, const char *, void *)); MBF(int, _strnicmp_l, (const char *, const char *, size_t, void *));
+    MBF(int, tolower, (int)); MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
+    if (!mbrlen || !mbrtowc || !setlocale || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    int st = 0; wchar_t w = 0; int *perr = _errno();
+    /* UTF-8 (Titania's multibyte text): a character split over calls (bug: the state was ignored) */
+    CHECK(mbrlen("\xe3\x81\x82", 3, &st) == 3 && st == 0);
+    CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2 && st != 0);
+    CHECK(mbrlen("\x81", 1, &st) == (size_t)-2 && st != 0);
+    CHECK(mbrlen("\x82z", 2, &st) == 1 && st == 0);                       /* the byte that completes it */
+    CHECK(mbrtowc(&w, "\xc3", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa4", 1, &st) == 1 && w == 0xe4 && st == 0);
+    CHECK(mbrtowc(&w, "\xf0\x9f", 2, &st) == (size_t)-2 && mbrtowc(&w, "\x98\x80", 2, &st) == 2 && w == 0xd83d);   /* beyond the BMP: high surrogate */
+    CHECK(mbrtowc(&w, "a", 1, &st) == 1 && w == 'a' && mbrtowc(&w, "", 1, &st) == 0 && w == 0);
+    /* misuse: invalid bytes, interrupted sequences, zero length, NULL string/state */
+    *perr = 0; CHECK(mbrlen("\xff", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* bug: "incomplete" */
+    *perr = 0; CHECK(mbrlen("\xc0\x80", 2, &st) == (size_t)-1 && *perr == 42);         /* overlong lead */
+    *perr = 0; CHECK(mbrlen("\xed\xa0\x80", 3, &st) == (size_t)-1 && *perr == 42);     /* a surrogate */
+    CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2);
+    *perr = 0; CHECK(mbrlen("a", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);     /* the sequence broken off */
+    CHECK(mbrlen("a", 0, &st) == (size_t)-2 && st == 0);
+    CHECK(mbrlen("\xe3", 1, &st) == (size_t)-2 && mbrlen(NULL, 5, &st) == 0 && st == 0);   /* NULL resets the state */
+    CHECK(mbrlen("\xe3\x81", 2, NULL) == (size_t)-2 && mbrlen("\x82", 1, NULL) == 1);     /* the internal state */
+    /* a double-byte locale: its lead bytes (bug: counted as UTF-8) */
+    if (setlocale(LC_ALL, "Japanese_Japan.932")) {
+        st = 0;
+        CHECK(mbrlen("\x82\xa0", 2, &st) == 2 && st == 0);
+        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st == 0x82);
+        CHECK(mbrlen("\xa0", 1, &st) == 1 && st == 0);
+        CHECK(mbrlen("a\x82", 2, &st) == 1 && mbrlen("\xa5", 1, &st) == 1);        /* half-width katakana: single byte */
+        *perr = 0; CHECK(mbrlen("\x82", 2, &st) == (size_t)-1 && *perr == 42);       /* lead byte, then the end */
+        CHECK(mbrlen("", 1, &st) == 0);
+    } else { printf("FAIL setlocale Japanese_Japan.932\n"); fails++; }
+    setlocale(LC_ALL, "C");
+
+    /* _stricmp: in "C", ASCII folding on unsigned bytes (Wine's msvcrt string test) */
+    CHECK(_stricmp("test", "TEST") == 0 && _stricmp("a", "Z") < 0 && _stricmp("z", "A") > 0 && _stricmp("_", "A") < 0);   /* folds to lower case */
+    CHECK(_stricmp("\xa5", "\xb9") < 0 && _stricmp("abc\xa5\xa1", "abc") > 0 && _stricmp("\xc4", "\xe4") < 0);
+    CHECK(_strnicmp("abcX", "ABCy", 3) == 0 && _strnicmp("abcX", "ABCy", 4) < 0 && _strnicmp(NULL + 0, "x", 0) != 0);
+    CHECK(_stricmp_l("Wine", "wINE", NULL) == 0 && _strnicmp_l("wine", "win", 4, NULL) > 0);
+    /* a set locale: the same per-byte folding as the CRT's own tolower in that locale */
+    if (setlocale(LC_ALL, "German_Germany.1252")) {
+        int bad = 0;
+        for (int a = 1; a < 256 && !bad; a++)
+            for (int b = 1; b < 256; b++) {
+                char sa[2] = { (char)a, 0 }, sb[2] = { (char)b, 0 };
+                int r = _stricmp(sa, sb), want = tolower(a) - tolower(b);
+                if ((r < 0) != (want < 0) || (r > 0) != (want > 0)) { printf("FAIL _stricmp %02x %02x: %d\n", a, b, r); bad = 1; break; }
+            }
+        CHECK(!bad && _stricmp("Stra\xc3\x9f" "E", "STRA\xc3\x9f" "e") == 0);
+    } else { printf("FAIL setlocale German_Germany.1252\n"); fails++; }
+    setlocale(LC_ALL, "C");
+    /* misuse: NULL strings: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: crashed) */
+    ip_calls = 0;
+    *perr = 0; CHECK(_stricmp(NULL, "a") == 2147483647 && *perr == EINVAL && ip_calls == 1);
+    *perr = 0; CHECK(_stricmp("a", NULL) == 2147483647 && *perr == EINVAL && ip_calls == 2);
+    *perr = 0; CHECK(_strnicmp(NULL, "a", 3) == 2147483647 && *perr == EINVAL && ip_calls == 3);
+    *perr = 0; CHECK(_strnicmp_l("a", NULL, 3, NULL) == 2147483647 && ip_calls == 4);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 /* ---- the new handler and new mode: _callnewh, _set_new_mode, malloc under new mode 1 (src/msvcrt.cpp) ---- */
 static int newh_calls, newh_give;
 static size_t newh_size;
@@ -2044,6 +2124,31 @@ static void test_new_handler(void)
     _set_invalid_parameter_handler(old_ip);
 }
 
+/* _ftime's dstflag follows GetTimeZoneInformation (the system zone), not TZ's rules: run with host zones whose
+ * summer times together cover the year (Sydney, New York), and a Windows TZ without summer time */
+static int test_ftime_dst_child(void)
+{
+    int (__cdecl *penv)(const char *) = (int (__cdecl *)(const char *))crt("_putenv");
+    void (__cdecl *tzs)(void) = (void (__cdecl *)(void))crt("_tzset");
+    void (__cdecl *ft64)(struct __timeb64 *) = (void (__cdecl *)(struct __timeb64 *))crt("_ftime64");
+    void (__cdecl *ft32)(struct __timeb32 *) = (void (__cdecl *)(struct __timeb32 *))crt("_ftime32");
+    if (!penv || !tzs || !ft64 || !ft32) return 1;
+    TIME_ZONE_INFORMATION z;
+    DWORD id = GetTimeZoneInformation(&z);
+    short want = id == TIME_ZONE_ID_DAYLIGHT && z.DaylightDate.wMonth && z.DaylightBias;
+    struct __timeb64 tb; struct __timeb32 tb32;
+    memset(&tb, 0x55, sizeof tb); ft64(&tb);
+    CHECK(tb.dstflag == want && tb.timezone == (short)((z.Bias + (z.StandardDate.wMonth ? z.StandardBias : 0))));
+    penv("TZ=UTC0"); tzs();                                           /* no summer time in TZ (bug: dstflag was TZ's) */
+    memset(&tb, 0x55, sizeof tb); ft64(&tb);
+    CHECK(tb.timezone == 0 && tb.dstflag == want);
+    penv("TZ=JST-9"); tzs();
+    memset(&tb32, 0x55, sizeof tb32); ft32(&tb32);
+    CHECK(tb32.timezone == -540 && tb32.dstflag == want);
+    if (!fails) printf("CRTEXT FTIME OK\n");
+    return fails;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -2053,6 +2158,7 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "lockorder")) return lockorder_child();
     if (argc == 2 && !strcmp(argv[1], "tz")) return test_tz_child();
+    if (argc == 2 && !strcmp(argv[1], "ftimedst")) return test_ftime_dst_child();
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
     {
         int a = 0, b = 0, c = 0, n = -1; double d = 0; char s[16] = "", set[16] = "", ch[4] = "";
@@ -2310,6 +2416,7 @@ int main(int argc, char **argv)
     test_wide_ints();
     test_new_handler();
     test_narrow_ints();
+    test_mbr_stricmp();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

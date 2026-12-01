@@ -258,15 +258,20 @@ static CDECL void tt__searchenv(const char *file, const char *var, char *buf) { 
 
 /* ---- temporary names, as the Windows CRTs form them ----
  * tmpnam: msvcrt.dll "\s<pid>." then "\s<pid>.1" ... (base 32, names in the current drive's root, TMP_MAX
- * 32767 names); the UCRT "<GetTempPath>s<pid>.0", ".1", ... ("u" for tmpnam_s, INT_MAX names). Each
- * function has its own counter, the narrow and wide forms share it. _tempnam: TMP if it names an existing
- * directory, else dir, else the root; prefix plus a decimal sequence number, no extension. _mktemp: the
- * last five X's become the thread id's last five digits, the X before them a letter 'a'..'z' for the
- * first name that does not exist.
+ * 32767 names), tmpnam_s "\u<pid>." ... (TMP_MAX_S names); the UCRT "<GetTempPath>s<pid>.0", ".1", ...
+ * with the process id and the number in base 36, one letter per function: tmpnam 's', tmpnam_s 'u',
+ * _wtmpnam 'v', _wtmpnam_s 'x' (Wine's ucrtbase file test). Each function has its own counter, the wide
+ * ones too (msvcrt.dll compiles its tmpfile.c once per character type). _tempnam: TMP if it names an
+ * existing directory, else dir, else the root; prefix plus a decimal sequence number, no extension.
+ * _mktemp: the last five X's become the thread id's last five digits, the X before them a letter 'a'..'z'
+ * for the first name that does not exist.
  * (bugs: tmpnam returned "<temp>\s<hex>.tmp" in every CRT; _tempnam preferred dir over TMP and put
- * "tt" before the number when prefix was NULL; _mktemp(_s), _wmktemp(_s), _wtmpnam(_s) did not exist) */
+ * "tt" before the number when prefix was NULL; _mktemp(_s), _wmktemp(_s), _wtmpnam(_s) did not exist;
+ * msvcrt.dll's tmpnam_s used tmpnam's "\s", the UCRT's names were base 32, and the wide functions shared
+ * the narrow ones' letters and counters) */
 constexpr int EEXIST_ = 17;
 std::string b32(unsigned v) { std::string s; for (; v; v >>= 5) s.insert(s.begin(), "0123456789abcdefghijklmnopqrstuv"[v & 31]); return s; }
+std::string b36(unsigned v) { std::string s; for (; v; v /= 36) s.insert(s.begin(), "0123456789abcdefghijklmnopqrstuvwxyz"[v % 36]); return s; }
 /* _access(name, 0) fails, and not with EACCES; the thread's last error is left alone */
 static bool name_free(const std::string &n)
 {
@@ -288,26 +293,31 @@ static bool path_exists(const char *p)
     sle(saved);
     return r;
 }
-enum { TN_MS, TN_MS_S, TN_UCRT, TN_UCRT_S };
-static unsigned tn_counter[4];
+enum { TN_MS, TN_MS_S, TN_UCRT, TN_UCRT_S, TN_WIDE = 4 };   /* | TN_WIDE for the wide functions */
+static unsigned tn_counter[8];
 /* the next free name of a kind; false once its counter has run out */
 static bool tmpnam_next(int kind, std::string &out)
 {
-    bool s = kind == TN_MS_S || kind == TN_UCRT_S, ucrt = kind >= TN_UCRT;
+    int k = kind & 3;
+    bool s = k == TN_MS_S || k == TN_UCRT_S, ucrt = k >= TN_UCRT, wide = kind & TN_WIDE;
     unsigned max = s ? 2147483647u : 32767u;
+    DWORD pid = k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId")();
     std::string base;
     if (ucrt) {
         char tmp[262];
         DWORD n = k32<DWORD (WINAPI *)(DWORD, char *)>("GetTempPathA")(sizeof tmp, tmp);
         if (!n || n >= sizeof tmp) return false;
         base = tmp;
-        base += s ? 'u' : 's';
-    } else base = "\\s";
-    base += b32(k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId")()) + ".";
+        base += wide ? (s ? 'x' : 'v') : (s ? 'u' : 's');
+        base += b36(pid) + ".";
+    } else {
+        base = s ? "\\u" : "\\s";
+        base += b32(pid) + ".";
+    }
     for (;;) {
         unsigned n = __atomic_load_n(&tn_counter[kind], __ATOMIC_RELAXED);
         do { if (n >= max) return false; } while (!__atomic_compare_exchange_n(&tn_counter[kind], &n, n + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-        out = base + (n || !ucrt ? b32(n) : "0");     /* msvcrt.dll's first name has an empty extension */
+        out = base + (ucrt ? (n ? b36(n) : "0") : b32(n));    /* msvcrt.dll's first name has an empty extension */
         if (name_free(out)) return true;
     }
 }
@@ -321,7 +331,7 @@ template <class C> static C *tmpnam_impl(C *buf, int kind)
 {
     static __thread C tls[2][262];
     std::string n;
-    if (!tmpnam_next(kind, n)) return nullptr;
+    if (!tmpnam_next(kind | (sizeof(C) == 1 ? 0 : TN_WIDE), n)) return nullptr;
     C *d = buf ? buf : tls[kind >= TN_UCRT];
     if (!buf && name_len<C>(n) >= 262) return nullptr;
     put_name(d, n);
@@ -331,7 +341,7 @@ template <class C> static int tmpnam_s_impl(C *buf, size_t size, int kind)
 {
     if (!buf || !size) return fail(EINVAL_);
     std::string n;
-    if (!tmpnam_next(kind, n)) { buf[0] = 0; return fail(EEXIST_); }
+    if (!tmpnam_next(kind | (sizeof(C) == 1 ? 0 : TN_WIDE), n)) { buf[0] = 0; return fail(EEXIST_); }
     if (name_len<C>(n) + 1 > size) { buf[0] = 0; return fail(ERANGE_); }
     put_name(buf, n);
     return 0;

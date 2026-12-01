@@ -82,6 +82,17 @@ BOOL valid_cp(UINT cp) { static BOOL (WINAPI *f)(UINT); if (!f) f = (BOOL (WINAP
 __attribute__((constructor)) void mb_startup(void) { build_table(65001); }
 }
 
+/* a lead byte of a double-byte code page (mbrlen in such a locale, src/msvcrt.cpp) */
+extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c)
+{
+    for (auto &p : dbcs_pages)
+        if (p.cp == (int)cp) {
+            for (int k = 0; k < 8 && p.lead[k]; k += 2) if (c >= p.lead[k] && c <= p.lead[k + 1]) return true;
+            return false;
+        }
+    return false;
+}
+
 /* ---- the code page */
 static CDECL int tt__setmbcp(int cp)
 {
