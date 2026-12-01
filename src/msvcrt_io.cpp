@@ -111,6 +111,7 @@ extern "C" unsigned long *tt_crt_doserrno(void);   /* msvcrt.cpp */
 extern "C" void tt_crt_invalid_parameter(void);
 extern "C" void tt_crt_lock(int n);
 extern "C" void tt_crt_unlock(int n);
+extern "C" bool tt_crt_lock_busy(int n);
 
 namespace {
 int crt_lock_n(int n) { tt_crt_lock(n); return 0; }
@@ -1168,6 +1169,13 @@ __attribute__((constructor)) void files_mutex_init(void)
 }
 struct FilesLock { FilesLock() { pthread_mutex_lock(&files_mutex); } ~FilesLock() { pthread_mutex_unlock(&files_mutex); } };
 
+/* the stream's critical section is free (entered and left again at once) */
+bool try_crit(cs_t *c)
+{
+    if (!TryEnterCriticalSection_p()(c)) return false;
+    LeaveCriticalSection_p()(c);
+    return true;
+}
 /* a free stream; the files lock is held */
 FILEm *alloc_fp(void)
 {
@@ -1176,6 +1184,12 @@ FILEm *alloc_fp(void)
         FILEm *f = get_file(k);
         if (!f) return nullptr;
         if (!f->_flag) {
+            /* A free stream whose lock another thread still holds: that thread is in fclose after the stream was
+             * freed and before it unlocks it, maybe suspended right there. Handed out, the new owner's first
+             * locked call waited for that lock, for good if the holder stayed suspended (bug: fopen and fclose
+             * in a thread that had suspended another one inside fclose hung; process.c fopensusp). */
+            if (k < IOB_ENTRIES ? tt_crt_lock_busy(STREAM_LOCKS + k)
+                                : k < stream_idx && !try_crit(&fstreams[k - IOB_ENTRIES].crit)) continue;
             if (k >= stream_idx) {
                 for (int t = stream_idx > IOB_ENTRIES ? stream_idx : IOB_ENTRIES; t <= k; t++)
                     InitializeCriticalSection_p()(&fstreams[t - IOB_ENTRIES].crit);

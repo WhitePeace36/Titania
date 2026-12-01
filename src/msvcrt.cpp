@@ -463,6 +463,13 @@ extern "C" bool tt_crt_trylock(int n, pid_t *owner)
     *owner = (pid_t)__atomic_load_n(&m->__data.__owner, __ATOMIC_RELAXED);
     return false;
 }
+/* another thread holds lock n (it may be stopped there); the calling thread does not wait */
+extern "C" bool tt_crt_lock_busy(int n)
+{
+    if (pthread_mutex_trylock(&crt_locks[n & 63])) return true;
+    pthread_mutex_unlock(&crt_locks[n & 63]);
+    return false;
+}
 
 static char **crt_environ, **crt_initenv;
 static WCHAR **crt_wenviron, **crt_winitenv;
