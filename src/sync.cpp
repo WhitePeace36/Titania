@@ -145,13 +145,14 @@ tt_object *tt_handle_get(HANDLE h, int type)
     }
 }
 
-bool tt_handle_close(HANDLE h)
+/* expect: close h only while it still refers to that object (a sweep that found it earlier) */
+bool tt_handle_close_if(HANDLE h, tt_object *expect)
 {
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return false;
     pthread_mutex_lock(&handle_lock);
     tt_object *o = handles[v / 4];
-    if (handle_flags[v / 4] & 2) o = NULL;   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
+    if ((handle_flags[v / 4] & 2) || (expect && o != expect)) o = NULL;   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
     else __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&handle_lock);
     if (!o) return false;
@@ -165,6 +166,7 @@ bool tt_handle_close(HANDLE h)
     tt_object_release(o);
     return true;
 }
+bool tt_handle_close(HANDLE h) { return tt_handle_close_if(h, nullptr); }
 
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {

@@ -1123,9 +1123,9 @@ static void close_all_sockets()
         tt_object *o = tt_handle_get(hs[i], TT_OBJ_FILE);
         if (!o) continue;
         tt_sock *s = o->u.file.sock;
-        bool mine = s && s->provider;
+        /* by object: a thread that closed this socket and opened a file meanwhile keeps its file (bug: closed by value) */
+        if (s && s->provider) tt_handle_close_if(hs[i], o);
         tt_object_release(o);
-        if (mine) tt_handle_close(hs[i]);
     }
     free(hs);
 }
