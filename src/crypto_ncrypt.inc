@@ -167,15 +167,22 @@ nc_lengths lengths_of(int kind, int bits)
     default: if (bits) return { (DWORD)bits, (DWORD)bits, 0, (DWORD)bits }; return { 160, 521, 0, 256 };
     }
 }
-/* the algorithm name of a key loaded from a PKCS#8/SPKI key */
+/* the algorithm name of a key loaded from a PKCS#8/SPKI key; empty for key types the KSP does not
+ * have (bug: anything not RSA/DSA/DH became "ECDSA", so Ed25519, X448, ML-DSA, SM2 or binary-curve
+ * keys imported, and an SM2 signature went out as ECDSA). EC keys must be on a prime curve of the
+ * curve table (named); RSA-PSS keys (restricted to PSS) are not the KSP's RSA. */
 std::string alg_for(EVP_PKEY *pk, int kind_hint, bool generic)
 {
-    if (EVP_PKEY_is_a(pk, "RSA") || EVP_PKEY_is_a(pk, "RSA-PSS")) return "RSA";
-    if (EVP_PKEY_is_a(pk, "DSA")) return "DSA";
-    if (EVP_PKEY_is_a(pk, "DH") || EVP_PKEY_is_a(pk, "DHX")) return "DH";
-    bool ecdh = kind_hint == AK_ECDH || EVP_PKEY_is_a(pk, "X25519");
+    if (!pk) return "";
+    if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_RSA) return "RSA";
+    if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_DSA) return "DSA";
+    if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_DH || EVP_PKEY_get_base_id(pk) == EVP_PKEY_DHX) return "DH";
+    bool x25519 = EVP_PKEY_get_base_id(pk) == EVP_PKEY_X25519;
+    if (!x25519 && EVP_PKEY_get_base_id(pk) != EVP_PKEY_EC) return "";   /* SM2 has its own id */
     int c = curve_from_pkey(pk);
-    if (generic || c < 0 || c > 2) return ecdh ? "ECDH" : "ECDSA";
+    if (c < 0) return "";
+    bool ecdh = kind_hint == AK_ECDH || x25519;
+    if (generic || c > 2) return ecdh ? "ECDH" : "ECDSA";
     char b[24]; snprintf(b, sizeof b, "%s_P%d", ecdh ? "ECDH" : "ECDSA", curve_bits(c));
     return b;
 }
@@ -322,10 +329,11 @@ nc_key *nc_load(const std::string &name, bool machine, nc_prov *prov)
         if (!(f.pk = cr::pkey_load_file(nc_old_path(name, machine), &hdr))) return nullptr;
         f.policy = hdr & 0xFFFF; f.keyspec = (hdr >> 20) & 0xF; f.name = name; f.flags = 1;
         f.alg = alg_for(f.pk, (int)((hdr >> 16) & 0xF), false);
+        if (f.alg.empty()) return nullptr;
     }
     nc_key *k = new nc_key();
     k->prov = nc_prov_ref(prov);
-    k->name = f.name.empty() ? name : f.name; k->machine = machine; k->finalized = true;
+    k->name = f.name; k->machine = machine; k->finalized = true;
     k->export_policy = f.policy; k->usage = f.usage; k->keyspec = f.keyspec; k->cert = f.cert;
     k->alg = f.alg;
     k->k = akey_of(f.pk, k->alg);
@@ -378,6 +386,7 @@ bool ncrypt_store_pkey(const WCHAR *provider, const WCHAR *name, EVP_PKEY *pk, b
     if (provider && *provider && cr::w2u(provider) != KSP) { *err = (DWORD)NTE_DEVICE_NOT_FOUND__; return false; }
     nc_key k;
     k.name = cr::w2u(name); k.machine = machine; k.alg = alg_for(pk, AK_ECDSA, false); k.finalized = true;
+    if (k.alg.empty()) { *err = (DWORD)NTE_NOT_SUPPORTED__; return false; }
     k.export_policy = exportable ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : 0;
     k.k = akey_of(pk, k.alg);
     if (!nc_persist(&k)) { *err = (DWORD)NTE_PERM___; return false; }
@@ -822,6 +831,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         pk = ak->pk; EVP_PKEY_up_ref(pk);
         alg = alg_for(pk, ak->kind, ak->generic);
         obj_put(ak);   /* never published */
+        if (alg.empty()) { EVP_PKEY_free(pk); return NTE_NOT_SUPPORTED__; }   /* explicit parameters of a curve outside the table */
     }
     nc_key *k = new nc_key();
     k->prov = nc_prov_ref(p.get());
@@ -1087,8 +1097,9 @@ std::vector<std::pair<std::string, std::string>> list_keys(bool machine)
             DWORD hdr = 0;
             EVP_PKEY *pk = cr::pkey_load_file(dir + "/" + f, &hdr);
             if (!pk) continue;
-            v.emplace_back(name, alg_for(pk, (int)((hdr >> 16) & 0xF), false));
+            std::string alg = alg_for(pk, (int)((hdr >> 16) & 0xF), false);
             EVP_PKEY_free(pk);
+            if (!alg.empty()) v.emplace_back(name, alg);
         }
         closedir(d);
     }
