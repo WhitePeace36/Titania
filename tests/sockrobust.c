@@ -541,6 +541,65 @@ static void udp_port_unreachable(void)
     closesocket(u); closesocket(srv);
 }
 
+/* bug (round 2): an unconnected UDP socket never saw ICMP port unreachable; Windows fails its next
+ * receive once with WSAECONNRESET (what SIO_UDP_CONNRESET FALSE turns off: the classic UDP server
+ * pitfall) */
+static void udp_unconnected_unreachable(void)
+{
+    char buf[16]; u_long one = 1;
+    for (int connreset = 1; connreset >= 0; connreset--) {
+        for (int v6 = 0; v6 < 2; v6++) {
+            SOCKET u = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+            SOCKADDR_STORAGE to; int tl;
+            memset(&to, 0, sizeof to);
+            if (v6) { struct sockaddr_in6 *a6 = (void *)&to; a6->sin6_family = AF_INET6; a6->sin6_addr = in6addr_loopback; a6->sin6_port = htons(unused_udp_port()); tl = sizeof *a6; }
+            else { *(struct sockaddr_in *)&to = loopback(unused_udp_port()); tl = sizeof(struct sockaddr_in); }
+            DWORD size; BOOL on = connreset;
+            if (!connreset) CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &on, sizeof on, NULL, 0, &size, NULL, NULL));
+            CHECK(!ioctlsocket(u, FIONBIO, &one));
+            CHECK(sendto(u, "ping", 4, 0, (struct sockaddr *)&to, tl) == 4);
+            Sleep(50);
+            fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 50000 };
+            if (connreset) {
+                CHECK(select(0, &rs, NULL, NULL, &tv) == 1);   /* readable: the receive reports the reset */
+                SOCKADDR_STORAGE from; int fl = sizeof from;
+                int r = recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+                if (r != SOCKET_ERROR || WSAGetLastError() != WSAECONNRESET) printf("unconnected UDP%s: recvfrom %d error %d\n", v6 ? "v6" : "", r, WSAGetLastError());
+                CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET);
+            }
+            /* reported once, and the socket is not readable for it any more (the host error queue drained) */
+            EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAEWOULDBLOCK);
+            FD_ZERO(&rs); FD_SET(u, &rs);
+            CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
+            WSAPOLLFD pf = { u, POLLRDNORM, 0 };
+            CHECK(WSAPoll(&pf, 1, 0) == 0);
+            /* the next send works, and real datagrams still arrive */
+            CHECK(sendto(u, "ping", 4, 0, (struct sockaddr *)&to, tl) == 4);
+            Sleep(20);
+            if (connreset) EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAECONNRESET);
+            SOCKET peer = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+            SOCKADDR_STORAGE ua; int ul = sizeof ua;
+            CHECK(!getsockname(u, (struct sockaddr *)&ua, &ul));
+            if (v6) ((struct sockaddr_in6 *)&ua)->sin6_addr = in6addr_loopback; else ((struct sockaddr_in *)&ua)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            CHECK(sendto(peer, "data", 4, 0, (struct sockaddr *)&ua, ul) == 4);
+            Sleep(20);
+            CHECK(recv(u, buf, sizeof buf, 0) == 4 && !memcmp(buf, "data", 4));
+            closesocket(peer); closesocket(u);
+        }
+    }
+    /* switching SIO_UDP_CONNRESET off drops what is queued */
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = loopback(unused_udp_port()); BOOL off = FALSE; DWORD size; char b[8];
+    CHECK(!ioctlsocket(u, FIONBIO, &one));
+    CHECK(sendto(u, "ping", 4, 0, (struct sockaddr *)&to, sizeof to) == 4);
+    Sleep(50);
+    CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &size, NULL, NULL));
+    fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 50000 };
+    CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
+    EXPECT_ERR(recv(u, b, sizeof b, 0), WSAEWOULDBLOCK);
+    closesocket(u);
+}
+
 /* ------------------------------------------------------------------ address text, host name */
 
 static void address_text(void)
@@ -1057,6 +1116,7 @@ int main(void)
     last_close_wakes_blocked();
     close_race();
     udp_port_unreachable();
+    udp_unconnected_unreachable();
     close_fd_reuse();
     blocking_calls_alertable();
     stashed_error_readable();

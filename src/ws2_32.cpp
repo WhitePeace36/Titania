@@ -676,13 +676,35 @@ static int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
     *st = 0;
     return 1;
 }
-/* UDP and ICMP port unreachable: Linux fails the next send or receive of a connected socket with
- * ECONNREFUSED. Windows never fails the send (the datagram goes out); the next receive fails once with
+/* UDP and ICMP port unreachable: Linux fails the next send or receive with ECONNREFUSED (connected
+ * sockets always; unconnected ones only with IP_RECVERR, which Titania sets while SIO_UDP_CONNRESET is
+ * on, because Windows reports it for unconnected sockets too: bug: a server socket never saw it).
+ * Windows never fails the send (the datagram goes out); the next receive fails once with
  * WSAECONNRESET, or not at all after SIO_UDP_CONNRESET FALSE (bug: send failed with WSAECONNREFUSED,
- * which game netcode takes for a dead socket, and receives said WSAECONNREFUSED). */
-static bool udp_icmp_send(tt_sock *s, int err)
+ * which game netcode takes for a dead socket, and receives said WSAECONNREFUSED). IP_RECVERR also
+ * queues each ICMP error on the error queue, which keeps poll reporting POLLERR: whoever consumes an
+ * error drains it. */
+static void udp_drain_errq(int fd)
+{
+    int e = errno;
+    struct restore { int &e; ~restore() { errno = e; } } keep = { e };
+    for (int i = 0; i < 256; i++) {
+        char b[8], c[256]; iovec v = { b, sizeof b };
+        msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
+        if (recvmsg(fd, &m, MSG_ERRQUEUE | MSG_DONTWAIT) < 0) break;
+    }
+}
+static void udp_recverr(int fd, int family, bool on)
+{
+    int v = on;
+    setsockopt(fd, IPPROTO_IP, IP_RECVERR, &v, sizeof v);   /* also IPv4-mapped traffic of an IPv6 socket */
+    if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &v, sizeof v);
+    if (!on) udp_drain_errq(fd);
+}
+static bool udp_icmp_send(tt_sock *s, int fd, int err)
 {
     if (s->type != SOCK_DGRAM || err != ECONNREFUSED) return false;
+    udp_drain_errq(fd);
     if (__atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) __atomic_store_n(&s->udp_reset_pending, true, __ATOMIC_RELAXED);
     return true;   /* send again: the error was consumed, the datagram was not sent */
 }
@@ -706,14 +728,17 @@ static bool udp_drop_icmp(tt_sock *s, int fd)
     if (s->type != SOCK_DGRAM || __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) return false;
     int err = 0; socklen_t l = sizeof err;
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l)) return false;
+    udp_drain_errq(fd);
     if (!err || err == ECONNREFUSED) return true;
     __atomic_store_n(&s->udp_err, err, __ATOMIC_RELAXED);
     return false;
 }
 /* a receive failed with err: 1 report ECONNRESET, 0 ignore it and receive again, -1 a real error */
-static int udp_icmp_recv(tt_sock *s, int err)
+static int udp_icmp_recv(tt_sock *s, int fd, int err)
 {
-    if (s->type != SOCK_DGRAM || err != ECONNREFUSED) return -1;
+    if (s->type != SOCK_DGRAM || err == EAGAIN || err == EINTR) return -1;
+    udp_drain_errq(fd);   /* an ICMP error was taken (sk_err): its error-queue copy goes too */
+    if (err != ECONNREFUSED) return -1;
     return __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED) ? 1 : 0;
 }
 /* one attempt: 0 not ready, 1 finished (*st set), 2 moved to another socket's queue */
@@ -731,7 +756,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         for (;;) {
             do r = recvmsg(fd, &m, op->flags | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r >= 0) break;
-            int u = udp_icmp_recv(s, errno);
+            int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
             if (u) break;
         }
@@ -767,7 +792,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
             if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
             ssize_t r;
-            do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, errno)));
+            do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
             if (r < 0 && errno == EAGAIN) return 0;
             if (r < 0) { *st = errno_status(errno == EPIPE && s->wr_shut ? ESHUTDOWN : errno); return 1; }
             op->done += (size_t)r;
@@ -1253,7 +1278,7 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
         n = recvmsg(r.fd, m, flags | MSG_DONTWAIT);
         if (n >= 0) break;
         if (errno == EINTR) continue;
-        if (int u = udp_icmp_recv(r.s, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
+        if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || r.s->nonblock) break;
         if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
     }
@@ -1282,7 +1307,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
             if (sent >= total || r.s->type != SOCK_STREAM || r.s->nonblock) break;
             continue;
         }
-        if (errno == EINTR || udp_icmp_send(r.s, errno)) continue;
+        if (errno == EINTR || udp_icmp_send(r.s, r.fd, errno)) continue;
         if (errno == EAGAIN) {
             if (r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE); errno = EAGAIN; return -1; }
             if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
@@ -1356,6 +1381,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (fd < 0) { fail(); return INVALID_SOCKET; }
     if (family == AF_INET6) { int on = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }   /* Windows sockets are v6-only by default */
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
+    if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     SOCKET s = sock_handle(fd, family, type, proto, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     if (s == INVALID_SOCKET) close(fd);
     return s;
@@ -2551,7 +2577,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     }
     case 0x9800000C:   /* SIO_UDP_CONNRESET: whether ICMP port unreachable fails the next receive */
         if (!in || inl < sizeof(BOOL)) return fault();
-        if (r.s->type == SOCK_DGRAM) __atomic_store_n(&r.s->udp_connreset, *(const BOOL *)in != 0, __ATOMIC_RELAXED);
+        if (r.s->type == SOCK_DGRAM) { bool on = *(const BOOL *)in != 0; __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED); if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on); }
         return done(0);
     case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
         return done(0);
