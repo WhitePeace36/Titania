@@ -460,13 +460,35 @@ tt__setjmp3:
     movl $-1, 28(%ecx)
     movl $0x56433230, 32(%ecx)
     movl $0, 36(%ecx)
-    xorl %eax, %eax
+    movl $0, 40(%ecx)
+    /* the compiler's arguments: UnwindFunc, TryLevel, UnwindData[0..] (__CxxLongjmpUnwind, the state,
+     * the FuncInfo for C++ frames; _seh_longjmp_unwind and the try level for SEH frames) */
+    movl 8(%esp), %edx
+    cmpl $1, %edx
+    jl 2f
+    movl 12(%esp), %eax
+    movl %eax, 36(%ecx)
+    cmpl $2, %edx
+    jl 2f
+    movl 16(%esp), %eax
+    movl %eax, 28(%ecx)
+    cmpl $3, %edx
+    jl 2f
+    movl 20(%esp), %eax
+    movl %eax, 40(%ecx)
+2:  xorl %eax, %eax
     ret
 
-/* void longjmp(jmp_buf, int): back to the setjmp frame; SEH frames registered since are dropped */
+/* void longjmp(jmp_buf, int): back to the setjmp frame. The frames registered since are unwound
+ * (__finally blocks, destructors) and the setjmp frame's own objects through the buffer's UnwindFunc
+ * (tt_longjmp_unwind, src/msvcrt_eh32.cpp), as Windows' longjmp does */
     .globl tt_longjmp
     .type tt_longjmp, @function
 tt_longjmp:
+    movl 4(%esp), %ecx
+    pushl %ecx
+    call tt_longjmp_unwind
+    popl %ecx
     movl 4(%esp), %ecx
     movl 8(%esp), %eax
     testl %eax, %eax

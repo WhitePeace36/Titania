@@ -82,18 +82,40 @@ __thread EXCEPTION_RECORD *cur_rec;
 __thread CONTEXT *cur_ctx;
 __thread void *se_translator;
 /* _set_se_translator: a structured exception reaching a frame with try blocks goes to the translator
- * first (as vcruntime's FindHandlerForForeignException). A throw from it is dispatched as a nested
- * exception: the walk reaches this handler's host frame, resumes at the original raise point and finds
- * this frame again, now with the C++ exception (bug: the translator was stored and never called). As on
- * Windows, a structured exception inside the translator goes to the translator again. */
-void call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+ * first (as vcruntime's FindHandlerForForeignException; not breakpoints, not managed exceptions). A throw
+ * from it is dispatched as a nested exception: the walk reaches this handler's host frame, resumes at the
+ * original raise point and finds this frame again, now with the C++ exception (bug: the translator was
+ * stored and never called). A structured exception the translator does not handle itself ends in
+ * terminate(), once, as Windows' guard around the translator call does ("translator threw something
+ * unintelligible"): while the translator runs, the frames from the faulting one up to this one are
+ * marked [host stack pointer, frame]; one of them seeing a structured exception means the translator
+ * raised it. Frames of the translator itself lie below the mark and handle their own exceptions as
+ * usual, where the translator is called again (bug: such a fault re-entered the translator endlessly). */
+struct translator_mark { ULONG64 lo, hi; };
+__thread translator_mark tmark;
+bool is_managed(DWORD code) { return code == 0xE0434F4D || code == 0xE0434352; }
+void call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame)
 {
     void *t = se_translator;
     if (!t || rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == 0x80000003 /* STATUS_BREAKPOINT */ ||
-        rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP)
+        rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP || is_managed(rec->ExceptionCode))
         return;
     EXCEPTION_POINTERS ep = { rec, ctx };
+    translator_mark prev = tmark;
+    tmark = { (ULONG64)__builtin_frame_address(0), frame };
     ((void (WINAPI *)(unsigned, EXCEPTION_POINTERS *))t)(rec->ExceptionCode, &ep);
+    tmark = prev;
+}
+/* a structured exception raised inside the translator, reaching a marked frame (the translator's own
+ * frames are below the mark) */
+void check_translator_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
+{
+    if (!tmark.hi || frame <= tmark.lo || frame > tmark.hi) return;
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) { if (frame == tmark.hi) tmark = {}; return; }   /* the frame is left */
+    if (rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE) return;
+    tt_log("structured exception %#x raised in an exception translator: terminate\n", rec->ExceptionCode);
+    tmark = {};
+    terminate_now();
 }
 
 void set_current()
@@ -195,6 +217,7 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     int catch_level = fh4 ? (int)rec->ExceptionInformation[2] : (int)(rec->ExceptionInformation[9] >> 32);
     int end = fh4 ? (int)rec->ExceptionInformation[9] : (int)(int32_t)(rec->ExceptionInformation[9] & 0xFFFFFFFF);
     retire_dead(frame, start);
+    if (tmark.hi && frame >= tmark.hi) tmark = {};                         /* caught at or above the translator's frame: it was left */
     if (cdepth >= MAX_CATCH) terminate_now();
     catch_entry &e = cstack[cdepth++];
     e.rec = *orig;
@@ -321,10 +344,16 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         for (UINT j = 0; j < t.catchblock_count; j++)
             if (rva<void>(dc->ImageBase, cb[j].handler) == funclet) { unwind_level = t.end_level; orig_frame = *(ULONG64 *)(frame + cb[j].frame); }
     }
+    check_translator_mark(rec, frame);
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
+        /* destructors run by an unwind see __uncaught_exception TRUE, also for __except and longjmp unwinds
+         * (bug: only a C++ catch counted); find_catch3 counts the throw of its own consolidated unwind */
+        bool count = !is_consolidate(rec, CB_FH3);
+        if (count) processing_throw++;
         if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND)
             local_unwind3(orig_frame, dc, d, is_consolidate(rec, CB_FH3) ? (int)rec->ExceptionInformation[3] : level);
         else local_unwind3(orig_frame, dc, d, unwind_level);
+        if (count) processing_throw--;
         return ExceptionContinueSearch;
     }
     if (!d->tryblock_count) {
@@ -332,7 +361,7 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         return ExceptionContinueSearch;
     }
     resolve_rethrow(rec);
-    call_se_translator(rec, ctx);
+    call_se_translator(rec, ctx, frame);
     const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
     find_catch3(rec, ctx, frame, dc, d, info, orig_frame);
     return ExceptionContinueSearch;
@@ -517,14 +546,18 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
     else if (catch_entry *e = active_for(frame); e && e->fh4) {               /* leaving one of this frame's catch blocks */
         level = (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) ? e->start_level : e->catch_level;
     }
+    check_translator_mark(rec, frame);
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
+        bool count = !is_consolidate(rec, CB_FH4);
         int last = -1;
         if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && is_consolidate(rec, CB_FH4)) last = (int)rec->ExceptionInformation[3];
         else if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && rec->ExceptionCode == STATUS_LONGJUMP) {
             DISPATCHER_CONTEXT t = *dc; t.ControlPc = dc->TargetIp;
             last = ip_to_state4(&d, &t, dc->TargetIp);
         }
+        if (count) processing_throw++;
         local_unwind4(orig_frame, dc, &d, level, last);
+        if (count) processing_throw--;
         return ExceptionContinueSearch;
     }
     if (!d.tryblock_map) {
@@ -532,7 +565,7 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         return ExceptionContinueSearch;
     }
     resolve_rethrow(rec);
-    call_se_translator(rec, ctx);
+    call_se_translator(rec, ctx, frame);
     const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
     find_catch4(rec, ctx, frame, dc, &d, info, orig_frame, level);
     if (!(d.header & F4_IS_CATCH) && rec->ExceptionCode == CXX_EXCEPTION && (d.header & F4_NO_EXCEPT)) terminate_now();

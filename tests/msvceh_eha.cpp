@@ -6,6 +6,14 @@ int __cdecl printf(const char *, ...);
 __declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
 __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
 __declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long, unsigned long, const unsigned long *);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
+__declspec(dllimport) char *__stdcall GetCommandLineA(void);
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *, char *, unsigned long);
+__declspec(dllimport) int __stdcall CreateProcessA(const char *, char *, void *, void *, int, unsigned long, void *, const char *, void *, void *);
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+__declspec(dllimport) int __stdcall GetExitCodeProcess(void *, unsigned long *);
+__declspec(dllimport) int __stdcall CloseHandle(void *);
+int __cdecl sprintf(char *, const char *, ...);
 }
 #define GetExceptionCode _exception_code
 #define EXCEPTION_EXECUTE_HANDLER 1
@@ -51,6 +59,40 @@ static void __cdecl faults_inside(unsigned code, EXCEPTION_POINTERS_ *)
     throw SehErr{ code, inner };
 }
 
+/* a translator that faults without a handler of its own: Windows calls terminate(), once (bug: endless
+ * re-entry until the stack ran out) */
+static void __cdecl faults_unhandled(unsigned, EXCEPTION_POINTERS_ *) { translations++; if (translations > 20) ExitProcess(77); fault(); }
+static void __cdecl term_handler(void) { ExitProcess(40 + (unsigned)translations); }
+static int unhandled_child(set_translator_t set)
+{
+    typedef void (__cdecl *term_t)(void);
+    term_t (__cdecl *set_term)(term_t) = (term_t (__cdecl *)(term_t))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "set_terminate");
+    if (!set_term) return 2;
+    set_term(term_handler);
+    set(faults_unhandled);
+    try { fault(); } catch (...) { return 3; }                                  /* catch(...) does not see it either */
+    return 4;
+}
+static unsigned long run_child(const char *arg)
+{
+    char exe[260], cmd[400];
+    GetModuleFileNameA(nullptr, exe, sizeof exe);
+    sprintf(cmd, "\"%s\" %s", exe, arg);
+    struct { unsigned long cb; void *r[3]; unsigned long d[8]; unsigned short w[2]; void *h[4]; } si = { sizeof si };
+    struct { void *p, *t; unsigned long pid, tid; } pi = {};
+    if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, 0, 0, nullptr, nullptr, &si, &pi)) return 1000;
+    WaitForSingleObject(pi.p, 0xFFFFFFFF);
+    unsigned long code = 0;
+    GetExitCodeProcess(pi.p, &code);
+    CloseHandle(pi.p); CloseHandle(pi.t);
+    return code;
+}
+static int g_unc = -1;
+struct G { ~G() { g_unc = uncaught(); } };
+__declspec(noinline) static void fault_g(void) { G g; fault(); }
+__declspec(noinline) static void seh_g(void) { __try { fault_g(); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
+__declspec(noinline) static void raise_managed(void) { raise_code(0xE0434352); }
+
 __declspec(noinline) static int seh_code_of_fault(void)
 {
     int r = 0;
@@ -77,6 +119,10 @@ extern "C" int eha_tests(void)
     uncaught = (uncaught_t)GetProcAddress(crt, "__uncaught_exception");   /* the runtime the frame handlers belong to */
     CHECK(set && set_dec && uncaught);
     if (!set || !set_dec || !uncaught) return fails;
+    {   /* "translator-unhandled" child mode: see unhandled_child */
+        const char *c = GetCommandLineA(); unsigned long n = 0; while (c[n]) n++;
+        if (n > 20 && !__builtin_memcmp(c + n - 20, "translator-unhandled", 20)) ExitProcess((unsigned)unhandled_child(set));
+    }
 
     /* no translator: catch(...) catches the fault under /EHa, typed catches do not */
     int r = 0;
@@ -119,10 +165,28 @@ extern "C" int eha_tests(void)
     CHECK(r == 2 && translations == 1);
     CHECK(seh_code_of_fault() == (int)0xC0000005);
 
-    /* a fault inside the translator goes to the translator again */
+    /* a fault the translator handles in its own frame goes to the translator again (Windows re-enters it) */
     set(faults_inside); translations = 0; r = 0;
     try { fault(); } catch (SehErr &e) { r = e.ctx_ok; }
     CHECK(r == 1 && translations == 2);
+
+    /* a structured exception the translator raises and does not handle: terminate(), entered once */
+    CHECK(run_child("translator-unhandled") == 41);
+
+    /* not for managed exception codes (as Windows; bug: the translator was called) */
+    set(to_seherr); translations = 0; r = 0;
+    try { raise_managed(); } catch (SehErr &) { r = 1; } catch (...) { r = 2; }
+    CHECK(r == 2 && translations == 0);
+    set(nullptr);
+
+    /* __uncaught_exception is TRUE in destructors run by any unwind: a structured exception caught by
+     * catch(...), and an __except (bug: FALSE on i386 for both, on x64 for __except) */
+    g_unc = -1;
+    try { fault_g(); } catch (...) { }
+    CHECK(g_unc == 1 && !uncaught());
+    g_unc = -1;
+    seh_g();
+    CHECK(g_unc == 1 && !uncaught());
 
     /* many translations: the translator stays usable after each catch */
     set(to_seherr); translations = 0; r = 0;

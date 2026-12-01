@@ -241,6 +241,9 @@ static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb
 }
 static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
 {
+    /* destructors run by any unwind (C++ catch, catch(...) of a structured exception, __except, longjmp)
+     * see __uncaught_exception TRUE, as Windows counts in __FrameUnwindToState (bug: only C++ catches) */
+    processing_throw++;
     int level = f->trylevel;
     while (level != last && level >= 0 && (UINT)level < d->unwind_count) {
         const unwind_info *u = &d->unwind_table[level];
@@ -249,6 +252,16 @@ static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last
         if (u->handler) call_ebp_func(u->handler, &f->ebp);
     }
     f->trylevel = last;
+    processing_throw--;
+}
+/* the translator's mark (see src/cxx_eh64.cpp): registration frames from the host stack pointer of the
+ * translator call up to the frame whose handler called it */
+static __thread uintptr_t tmark_lo, tmark_hi;
+static void __attribute__((noreturn)) crt_terminate(void)
+{
+    void (CDECL *t)(void) = (void (CDECL *)(void))tt_builtin_lookup("msvcrt", "terminate");
+    if (t) t();
+    tt_exit_process(3);
 }
 
 extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_frame *f, CONTEXT *ctx, void *dispatch,
@@ -257,6 +270,14 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
     (void)ctx; (void)dispatch;
     UINT magic = d->magic & 0x1FFFFFFF;
     if (magic < CXX_MAGIC_1 || magic > CXX_MAGIC_3) return ExceptionContinueSearch;
+    if (tmark_hi && (uintptr_t)f > tmark_lo && (uintptr_t)f <= tmark_hi) {
+        if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { if ((uintptr_t)f == tmark_hi) tmark_hi = 0; }
+        else if (!is_cxx(rec)) {   /* a structured exception out of the translator: terminate, once */
+            tt_log("structured exception %#x raised in an exception translator: terminate\n", (unsigned)rec->ExceptionCode);
+            tmark_hi = 0;
+            crt_terminate();
+        }
+    }
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
         if (d->unwind_count) cxx_local_unwind(f, d, -1);
         return ExceptionContinueSearch;
@@ -267,10 +288,15 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
     if (cxx && !exc) return ExceptionContinueSearch;
     if (!cxx && magic >= CXX_MAGIC_3 && (d->flags & FUNC_DESCR_SYNCHRONOUS)) return ExceptionContinueSearch;   /* /EHs */
     /* a structured exception: the translator may turn it into a C++ exception. Its throw is dispatched
-     * from the original registration chain, which reaches this frame again with the C++ exception. */
-    if (!cxx && se_translator && rec->ExceptionCode != 0x80000003 /* STATUS_BREAKPOINT */) {
+     * from the original registration chain, which reaches this frame again with the C++ exception. Not
+     * for breakpoints and managed exceptions, as Windows. */
+    if (!cxx && se_translator && rec->ExceptionCode != 0x80000003 /* STATUS_BREAKPOINT */ &&
+        rec->ExceptionCode != 0xE0434F4Du && rec->ExceptionCode != 0xE0434352u) {
         EXCEPTION_POINTERS ep = { rec, ctx };
+        uintptr_t plo = tmark_lo, phi = tmark_hi;
+        tmark_lo = (uintptr_t)__builtin_frame_address(0); tmark_hi = (uintptr_t)f;
         se_translator(rec->ExceptionCode, &ep);
+        tmark_lo = plo; tmark_hi = phi;
     }
     int trylevel = f->trylevel;
     for (UINT i = 0; i < d->tryblock_count; i++) {
@@ -283,10 +309,9 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             else if (cb->type_info) continue;   /* SEH exceptions: only catch(...) */
             void *object = cxx ? (void *)rec->ExceptionInformation[1] : NULL;
             if (cxx) copy_exception(object, f, cb, t);
-            if (cxx) processing_throw++;
+            if (tmark_hi && (uintptr_t)f >= tmark_hi) tmark_hi = 0;   /* caught at or above the translator's frame */
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             cxx_local_unwind(f, d, tb->start_level);
-            if (cxx) processing_throw--;
             f->trylevel = tb->end_level + 1;
             /* the record lives in this (abandoned) dispatch frame: keep a copy for "throw;" */
             EXCEPTION_RECORD saved = *rec;
@@ -362,11 +387,35 @@ static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
         if (!strcmp(t->type_info_table->info[i]->type_info->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
     return NULL;
 }
-/* longjmp out of a function with C++ objects: its destructors down to the jump buffer's try level */
+/* longjmp out of frames with C++ objects or __finally blocks (bug: longjmp only dropped the registration
+ * records, _setjmp3 ignored the compiler's unwind arguments, and __CxxLongjmpUnwind was never called):
+ * the frames registered after setjmp are unwound globally, then the buffer's UnwindFunc unwinds the
+ * setjmp frame itself to the try level it had at setjmp (__CxxLongjmpUnwind for C++ frames,
+ * _seh_longjmp_unwind(4) for __try frames). Buffers without the "VC20" cookie (_setjmp) only drop the
+ * records, as before. */
 struct jump_buffer32 { DWORD Ebp, Ebx, Edi, Esi, Esp, Eip, Registration, TryLevel, Cookie, UnwindFunc, UnwindData[6]; };
+constexpr DWORD JMP_COOKIE = 0x56433230;   /* "VC20" */
 static WINAPI void tt___CxxLongjmpUnwind(const jump_buffer32 *buf)
 {
+    if (!buf || buf->Cookie != JMP_COOKIE || !buf->Registration || !buf->UnwindData[0]) return;
     cxx_local_unwind((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
+}
+static WINAPI void tt__seh_longjmp_unwind(const jump_buffer32 *buf)
+{
+    if (buf && buf->Registration) tt__local_unwind2((seh_frame *)buf->Registration, (int)buf->TryLevel);
+}
+static WINAPI void tt__seh_longjmp_unwind4(const jump_buffer32 *buf)
+{
+    /* UnwindData[0]: the module's security cookie, which the EH4 scope table pointer is XORed with */
+    if (buf && buf->Registration && buf->UnwindData[0]) tt__local_unwind4((ULONG_PTR *)buf->UnwindData[0], (seh_frame *)buf->Registration, (int)buf->TryLevel);
+}
+extern "C" void tt_longjmp_unwind(const jump_buffer32 *buf)
+{
+    DWORD cur;
+    __asm__ volatile("movl %%fs:0, %0" : "=r"(cur));
+    if (buf->Cookie != JMP_COOKIE) return;
+    if (buf->Registration && cur != buf->Registration) tt_RtlUnwind((void *)buf->Registration, NULL, NULL, NULL);
+    if (buf->Registration && buf->UnwindFunc) ((void (WINAPI *)(const jump_buffer32 *))buf->UnwindFunc)(buf);
 }
 /* a throw from Titania's own code (src/msvcrt_cxx.cpp): the dispatch walks the registration chain, so
  * the host frames in between are simply abandoned */
@@ -378,6 +427,8 @@ TT_EXPORTS("msvcrt", eh32,
     TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
     { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
     TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__processing_throw),
-    TT_X(__FrameUnwindFilter), TT_X(__GetPlatformExceptionInfo), TT_X(__CxxLongjmpUnwind),
+    TT_X(__FrameUnwindFilter), TT_X(__GetPlatformExceptionInfo), TT_X(__CxxLongjmpUnwind), { "__CxxLongjmpUnwind@4", (void *)tt___CxxLongjmpUnwind },
+    TT_X(_seh_longjmp_unwind), { "_seh_longjmp_unwind@4", (void *)tt__seh_longjmp_unwind }, TT_X(_seh_longjmp_unwind4),
+    { "_seh_longjmp_unwind4@4", (void *)tt__seh_longjmp_unwind4 },
     TT_X(_set_se_translator), { "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void *)tt__set_se_translator })
 #endif

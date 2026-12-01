@@ -102,6 +102,29 @@ static void run_seh(void)
     CHECK(finally_ran == 11);
 }
 
+/* longjmp across frames with destructors and __finally blocks: unwound as Windows does (clang passes
+ * __CxxLongjmpUnwind or _seh_longjmp_unwind to _setjmp3; bug: longjmp only dropped the records) */
+extern "C" int __cdecl _setjmp(void *);
+extern "C" __declspec(noreturn) void __cdecl longjmp(void *, int);
+static int jb[16], finally_runs;
+__declspec(noinline) static void jumper(void) { Guard g; longjmp(jb, 3); }
+__declspec(noinline) static void seh_middle(void) { __try { jumper(); } __finally { finally_runs++; } }
+__declspec(noinline) static int jump_over_objects(void)
+{
+    int r = _setjmp(jb);
+    if (r) return r;
+    Guard g;                                              /* constructed after setjmp: destroyed by __CxxLongjmpUnwind */
+    seh_middle();
+    return -1;
+}
+static void run_longjmp(void)
+{
+    raii = 0; finally_runs = 0;
+    CHECK(jump_over_objects() == 3);
+    CHECK(raii == 2 && finally_runs == 1);
+    raii = 0;                                             /* again: the records were left consistent */
+    CHECK(jump_over_objects() == 3 && raii == 2 && finally_runs == 2);
+}
 unsigned get_esp(void);
 unsigned get_esp(void) { unsigned r; __asm__ volatile("movl %%esp, %0" : "=r"(r)); return r; }
 #include "msvceh_rtti.h"
@@ -113,6 +136,7 @@ int main(void)
     unsigned e1 = get_esp();
     run_seh();
     unsigned e2 = get_esp();
+    run_longjmp();
     rtti_throw_tests();
     class_export_tests();
     fails += eha_tests();
