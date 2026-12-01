@@ -1760,7 +1760,8 @@ static WINAPI DWORD tt_GetLogicalDrives(void)
 }
 /* the type of the volume a host directory is on: network file systems are DRIVE_REMOTE, optical ones
  * DRIVE_CDROM, a file system on a block device the kernel marks removable (USB sticks, SD cards)
- * DRIVE_REMOVABLE, anything else DRIVE_FIXED (tmpfs too: Windows has no RAM disks by default) */
+ * DRIVE_REMOVABLE, anything else DRIVE_FIXED (tmpfs too: Windows has no RAM disks by default; file systems
+ * without a block device of their own, such as btrfs subvolumes, overlay or fuse, are fixed) */
 static UINT unix_drive_type(const char *u)
 {
     struct statfs fs; struct stat st;
@@ -1771,6 +1772,7 @@ static UINT unix_drive_type(const char *u)
     case 0x9660: case 0x15013346:
         return 5;   /* ISO 9660, UDF */
     }
+    if (!major(st.st_dev)) return 3;   /* anonymous device: no block device behind it */
     char sys[96], val[8] = "";
     for (int up = 0; up < 2; up++) {   /* a partition's flag is on its disk */
         snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
@@ -1783,8 +1785,12 @@ static UINT unix_drive_type(const char *u)
     }
     return 3;
 }
-/* GetDriveType: DRIVE_NO_ROOT_DIR (1) for a drive letter without a drive or a directory that does not
- * exist; NULL is the current directory's drive; "C:" counts as "C:\" */
+/* GetDriveType takes a root directory: "X:\", "X:" or "\" (the current drive). DRIVE_NO_ROOT_DIR (1) for a
+ * drive letter without a drive and for anything that is not a root ("C:\Windows", relative paths, "C",
+ * "") as on Windows (bug: a directory returned its volume's type); NULL is the current directory's drive.
+ * C: (the prefix, Windows' system drive) and Z: (the host's /) are always DRIVE_FIXED: no Windows has a
+ * removable or network system drive, and installers refuse one (bug: a prefix on NFS or a USB stick made
+ * C: DRIVE_REMOTE/DRIVE_REMOVABLE). The other drives (dosdevices links) get their volume's type. */
 static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 {
     WCHAR cur[MAX_PATH * 4];
@@ -1796,23 +1802,22 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
     }
     const WCHAR *p = r;
     if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') p += 4;
-    if (!p[0]) return 1;
-    if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {
-        if (!drive_present((p[0] | 0x20) - 'a')) return 1;
-        if (!p[2] || ((p[2] == '\\' || p[2] == '/') && !p[3])) {   /* the root itself */
-            char root[] = "C:\\";
-            root[0] = (char)p[0];
-            char *u = tt_win_to_unix(root);
-            UINT t = u ? unix_drive_type(u) : 1;
-            free(u);
-            return t;
-        }
+    WCHAR here[4];
+    if ((p[0] == '\\' || p[0] == '/') && !p[1]) {   /* the current drive's root */
+        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
+        if (!n || n >= MAX_PATH * 4 || cur[1] != ':') return 1;
+        here[0] = cur[0]; here[1] = ':'; here[2] = '\\'; here[3] = 0;
+        p = here;
     }
-    else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) return 1;   /* UNC: no network shares */
-    char *a = tt_w2u(p, -1), *u = tt_win_to_unix(a);
-    free(a);
-    struct stat st;
-    UINT t = u && !stat(u, &st) && S_ISDIR(st.st_mode) ? unix_drive_type(u) : 1;
+    bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
+    if (!letter || !(!p[2] || ((p[2] == '\\' || p[2] == '/') && !p[3]))) return 1;   /* not a root directory */
+    int d = (p[0] | 0x20) - 'a';
+    if (!drive_present(d)) return 1;
+    if (d == 2 || d == 25) return 3;   /* C:, Z: */
+    char root[] = "C:\\";
+    root[0] = (char)('A' + d);
+    char *u = tt_win_to_unix(root);
+    UINT t = u ? unix_drive_type(u) : 1;
     free(u);
     return t;
 }

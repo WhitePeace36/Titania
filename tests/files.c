@@ -1656,8 +1656,16 @@ static int test_drive_types(void)
     DCHECK(GetDriveTypeW(L"C:\\") == DRIVE_FIXED);
     DCHECK(GetDriveTypeW(L"\\\\?\\C:\\") == DRIVE_FIXED);
     DCHECK(GetDriveTypeA(NULL) == DRIVE_FIXED);                 /* the current directory's drive */
-    DCHECK(GetDriveTypeA("C:\\windows\\") == DRIVE_FIXED);      /* a directory: its volume */
-    DCHECK(GetDriveTypeA("Z:\\dev\\shm\\") == DRIVE_FIXED);     /* tmpfs is no RAM disk */
+    DCHECK(GetDriveTypeA("Z:\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeA("\\") == DRIVE_FIXED);                 /* the current drive's root */
+    /* bug: a directory returned its volume's type; Windows wants a root (DRIVE_NO_ROOT_DIR otherwise) */
+    DCHECK(GetDriveTypeA("C:\\windows\\") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("C:\\windows") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("Z:\\dev\\shm\\") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA(".") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("C") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("C?") == DRIVE_NO_ROOT_DIR);
+    DCHECK(GetDriveTypeA("?") == DRIVE_NO_ROOT_DIR);
     DCHECK(GetDriveTypeA(missing) == DRIVE_NO_ROOT_DIR);         /* no such drive */
     missing[2] = 0;
     DCHECK(GetDriveTypeA(missing) == DRIVE_NO_ROOT_DIR);
