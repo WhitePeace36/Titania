@@ -726,7 +726,9 @@ static CDECL void tt__free_base(void *p) { free(p); }
 static CDECL void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
 static CDECL void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
 static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
-static CDECL int tt__resetstkoflw(void) { return 1; }
+/* _resetstkoflw: puts the stack's guard back after a handled stack overflow (kernel32.cpp); 0 while still too deep */
+extern int tt_stack_guard_reset(void);
+static CDECL int tt__resetstkoflw(void) { return tt_stack_guard_reset(); }
 
 static CDECL void *tt_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 static CDECL void *tt_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }

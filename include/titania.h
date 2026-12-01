@@ -382,6 +382,7 @@ typedef struct tt_thread {
     void *imp_token;                /* impersonation token (security.cpp: a token object with a reference), NULL: none */
     void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
     struct tt_thread *reap_next;    /* ended CreateThread threads whose TEB block is still to be freed (process.cpp) */
+    void *stack_guard, *stack_zone; /* the zone at the end of the stack whose first touch is STATUS_STACK_OVERFLOW (kernel32.cpp): armed / where it is */
     struct tt_thread *next;
 } tt_thread;
 

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -173,6 +174,222 @@ static void test_layout(void)
 static void test_layout(void) { }
 #endif
 
+/* ---- PAGE_GUARD ----
+ * Bug: PAGE_GUARD was ignored: the pages were plain memory, no exception, VirtualQuery showed no guard. */
+static volatile LONG veh_count, veh_code, veh_expect;
+static volatile ULONG_PTR veh_info0, veh_info1;
+static LONG CALLBACK guard_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != (DWORD)veh_expect) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh_count);
+    veh_code = (LONG)ep->ExceptionRecord->ExceptionCode;
+    if (ep->ExceptionRecord->NumberParameters >= 2) { veh_info0 = ep->ExceptionRecord->ExceptionInformation[0]; veh_info1 = ep->ExceptionRecord->ExceptionInformation[1]; }
+    return EXCEPTION_CONTINUE_EXECUTION;   /* the guard is gone: the access is retried and succeeds */
+}
+static volatile LONG race_go;
+static DWORD WINAPI race_thread(void *p) { while (!race_go) YieldProcessor(); return *(volatile BYTE *)p; }
+static void test_guard(void)
+{
+    MEMORY_BASIC_INFORMATION mbi; DWORD old;
+    void *veh = AddVectoredExceptionHandler(1, guard_veh);
+    veh_expect = (LONG)STATUS_GUARD_PAGE_VIOLATION;
+    volatile BYTE *g = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+    CHECK(g != NULL);
+    CHECK(VirtualQuery((void *)g, &mbi, sizeof mbi) == sizeof mbi);
+    CHECK_EQ(mbi.Protect, PAGE_READWRITE | PAGE_GUARD); CHECK_EQ(mbi.RegionSize, 0x3000); CHECK_EQ(mbi.AllocationProtect, PAGE_READWRITE | PAGE_GUARD);
+    /* the first touch: one STATUS_GUARD_PAGE_VIOLATION (write, the address), then the page is plain memory */
+    veh_count = 0;
+    g[0x1004] = 7;
+    CHECK_EQ(veh_count, 1); CHECK_EQ((DWORD)veh_code, STATUS_GUARD_PAGE_VIOLATION); CHECK_EQ(veh_info0, 1); CHECK_EQ(veh_info1, (ULONG_PTR)g + 0x1004);
+    CHECK(g[0x1004] == 7); g[0x1FFF] = 1;
+    CHECK_EQ(veh_count, 1);
+    /* only that page lost its guard: three runs now */
+    CHECK(VirtualQuery((void *)(g + 0x1800), &mbi, sizeof mbi));
+    CHECK(mbi.BaseAddress == (void *)(g + 0x1000)); CHECK_EQ(mbi.Protect, PAGE_READWRITE); CHECK_EQ(mbi.RegionSize, 0x1000); CHECK(mbi.AllocationBase == (void *)g);
+    CHECK(VirtualQuery((void *)g, &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE | PAGE_GUARD); CHECK_EQ(mbi.RegionSize, 0x1000);
+    CHECK(VirtualQuery((void *)(g + 0x2000), &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE | PAGE_GUARD); CHECK_EQ(mbi.RegionSize, 0x1000);
+    /* a read: ExceptionInformation[0] = 0 */
+    veh_count = 0;
+    CHECK(g[0x2010] == 0);
+    CHECK_EQ(veh_count, 1); CHECK_EQ(veh_info0, 0); CHECK_EQ(veh_info1, (ULONG_PTR)g + 0x2010);
+    /* VirtualProtect: sets a guard on plain memory (old: no guard), takes one off without a touch (old: with guard) */
+    old = 0; CHECK(VirtualProtect((void *)(g + 0x1000), 0x1000, PAGE_READONLY | PAGE_GUARD, &old)); CHECK_EQ(old, PAGE_READWRITE);
+    veh_count = 0;
+    CHECK(g[0x1004] == 7);
+    CHECK_EQ(veh_count, 1);
+    CHECK(VirtualQuery((void *)(g + 0x1000), &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READONLY);
+    old = 0; CHECK(VirtualProtect((void *)g, 0x1000, PAGE_READWRITE, &old)); CHECK_EQ(old, PAGE_READWRITE | PAGE_GUARD);
+    veh_count = 0; g[0] = 1; CHECK_EQ(veh_count, 0);
+    /* PAGE_GUARD needs an access to guard */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS | PAGE_GUARD) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualProtect((void *)g, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualProtect((void *)g, 0x1000, PAGE_READWRITE | PAGE_GUARD, NULL) && GetLastError() == ERROR_NOACCESS);
+    CHECK(VirtualQuery((void *)g, &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE);   /* nothing changed */
+    /* IsBadReadPtr touches the page under a handler: "bad", and the guard is used up (Windows' well-known trap) */
+    CHECK(VirtualProtect((void *)g, 0x3000, PAGE_READWRITE | PAGE_GUARD, &old));
+    veh_expect = 0x12345;   /* IsBadReadPtr's own handler takes the exception: a first-chance handler may see it, the program not */
+    CHECK(IsBadReadPtr((void *)(g + 0x1000), 16));
+    veh_expect = (LONG)STATUS_GUARD_PAGE_VIOLATION;
+    CHECK(VirtualQuery((void *)(g + 0x1000), &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE); CHECK_EQ(mbi.RegionSize, 0x1000);
+    CHECK(!IsBadReadPtr((void *)(g + 0x1000), 16));
+    veh_count = 0; g[0x1000] = 3; CHECK_EQ(veh_count, 0);
+    CHECK(VirtualQuery((void *)g, &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE | PAGE_GUARD);   /* the neighbours keep theirs */
+    /* a system DLL's code writes into a guard page (msvcrt's memset): the data arrives, the guard is gone.
+     * (Windows raises the exception inside msvcrt; Titania's builtin code just goes on: no count checked.) */
+    {
+        void *(__cdecl *crt_memset)(void *, int, size_t) = (void *)GetProcAddress(LoadLibraryA("msvcrt.dll"), "memset");
+        CHECK(crt_memset != NULL);
+        CHECK(VirtualQuery((void *)(g + 0x2000), &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE | PAGE_GUARD);
+        if (crt_memset) crt_memset((void *)(g + 0x2000), 0x5A, 64);
+        veh_count = 0;
+        CHECK(g[0x2000] == 0x5A && g[0x203F] == 0x5A);
+        CHECK_EQ(veh_count, 0);
+        CHECK(VirtualQuery((void *)(g + 0x2000), &mbi, sizeof mbi)); CHECK_EQ(mbi.Protect, PAGE_READWRITE);
+    }
+    /* several threads touch one guard page at once: exactly one exception */
+    CHECK(VirtualProtect((void *)g, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
+    veh_count = 0; race_go = 0;
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, race_thread, (void *)g, 0, NULL);
+    Sleep(20); race_go = 1;
+    WaitForMultipleObjects(4, th, TRUE, INFINITE);
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    CHECK_EQ(veh_count, 1);
+    /* decommitted and committed again: no guard left behind */
+    CHECK(VirtualProtect((void *)g, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
+    CHECK(VirtualFree((void *)g, 0x1000, MEM_DECOMMIT));
+    CHECK(VirtualAlloc((void *)g, 0x1000, MEM_COMMIT, PAGE_READWRITE) == (void *)g);
+    veh_count = 0; g[0] = 1; CHECK_EQ(veh_count, 0);
+    CHECK(VirtualFree((void *)g, 0, MEM_RELEASE));
+    RemoveVectoredExceptionHandler(veh);
+}
+
+/* ---- ranges: VirtualQuery's runs, operations that may not leave their allocation ---- */
+static void test_ranges(void)
+{
+    MEMORY_BASIC_INFORMATION mbi; DWORD old;
+    BYTE *a = VirtualAlloc(NULL, 0x40000, MEM_RESERVE, PAGE_READWRITE);   /* room for two neighbours, with a free 64 KiB in front */
+    CHECK(a != NULL && VirtualFree(a, 0, MEM_RELEASE));
+    a = VirtualAlloc(a + 0x10000, 0x20000, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(a != NULL);
+    BYTE *b = VirtualAlloc(a + 0x20000, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);   /* the neighbour */
+    CHECK(b == a + 0x20000);
+    if (!a || !b) return;
+    memset(b, 0xB7, 0x10000);
+    /* a commit takes the pages its range touches */
+    CHECK(VirtualAlloc(a + 0x1FFF, 2, MEM_COMMIT, PAGE_READWRITE) == a + 0x1000);
+    a[0x1000] = 1; a[0x2FFF] = 2;
+    /* VirtualQuery: from the page asked about to the end of the run */
+    CHECK(VirtualQuery(a + 0x2800, &mbi, sizeof mbi) == sizeof mbi);
+    CHECK(mbi.BaseAddress == a + 0x2000 && mbi.AllocationBase == a && mbi.RegionSize == 0x1000 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.Type == MEM_PRIVATE);
+    CHECK(VirtualQuery(a + 0x800, &mbi, sizeof mbi) && mbi.BaseAddress == a && mbi.RegionSize == 0x1000 && mbi.State == MEM_RESERVE && mbi.Protect == 0);
+    CHECK(VirtualQuery(a + 0x5000, &mbi, sizeof mbi) && mbi.BaseAddress == a + 0x5000 && mbi.RegionSize == 0x1B000 && mbi.State == MEM_RESERVE);   /* ends with the allocation */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualQuery(a, &mbi, sizeof mbi - 1) == 0 && GetLastError() == ERROR_BAD_LENGTH);
+    /* a protection change splits a run, changing it back joins it */
+    CHECK(VirtualAlloc(a, 0x8000, MEM_COMMIT, PAGE_READWRITE) == a);
+    CHECK(a[0x1000] == 1 && a[0x2FFF] == 2);   /* committing committed pages keeps them */
+    CHECK(VirtualProtect(a + 0x3000, 0x1000, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+    CHECK(VirtualQuery(a, &mbi, sizeof mbi) && mbi.RegionSize == 0x3000);
+    CHECK(VirtualQuery(a + 0x3000, &mbi, sizeof mbi) && mbi.RegionSize == 0x1000 && mbi.Protect == PAGE_READONLY);
+    CHECK(VirtualProtect(a + 0x3000, 0x1000, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+    CHECK(VirtualQuery(a + 0x1000, &mbi, sizeof mbi) && mbi.BaseAddress == a + 0x1000 && mbi.RegionSize == 0x7000);
+    /* VirtualProtect: committed pages of one allocation only */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualProtect(a + 0x7000, 0x2000, PAGE_READONLY, &old) && GetLastError() == ERROR_INVALID_ADDRESS);   /* runs into reserved pages */
+    CHECK(VirtualQuery(a + 0x7000, &mbi, sizeof mbi) && mbi.Protect == PAGE_READWRITE);
+    CHECK(VirtualAlloc(a + 0x1F000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a + 0x1F000);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualProtect(a + 0x1F000, 0x2000, PAGE_READONLY, &old) && GetLastError() == ERROR_INVALID_ADDRESS);  /* into the next allocation */
+    CHECK(VirtualQuery(b, &mbi, sizeof mbi) && mbi.Protect == PAGE_READWRITE && mbi.AllocationBase == b);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualProtect(a - 0x10000 + 0xF000, 0x2000, PAGE_READONLY, &old) && GetLastError() == ERROR_INVALID_ADDRESS);   /* starts in free memory */
+    /* a commit may not leave the reservation */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(a + 0x1E000, 0x3000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);
+    /* nor a decommit. Bug: it replaced the pages of whatever followed (here: the neighbour's data). */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualFree(a + 0x1F000, 0x2000, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_ADDRESS);
+    CHECK(b[0] == 0xB7 && b[0xFFF] == 0xB7);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualFree(a + 0x1000, 0, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_ADDRESS);   /* size 0: only from the base */
+    CHECK(a[0x1000] == 1);
+    CHECK(VirtualFree(a, 0, MEM_DECOMMIT));                                                         /* ... and then all of it */
+    CHECK(VirtualQuery(a, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE && mbi.RegionSize == 0x20000);
+    CHECK(b[0] == 0xB7);
+    CHECK(VirtualFree(a, 0, MEM_RELEASE)); CHECK(VirtualFree(b, 0, MEM_RELEASE));
+}
+
+/* ---- the end of a stack: STATUS_STACK_OVERFLOW, once, with room to handle it; _resetstkoflw re-arms ----
+ * Bug: a thread that ran off its stack killed the process with the host's SIGSEGV (no exception at all). */
+static volatile LONG overflows;
+static CONTEXT recover_ctx;
+static volatile ULONG_PTR deepest;
+static void overflow_phase(void);
+static LONG CALLBACK overflow_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&overflows);
+    ULONG_PTR *tib = (ULONG_PTR *)NtCurrentTeb();
+    /* the fault lies inside the stack's reservation, at or below StackLimit */
+    ULONG_PTR addr = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    if (!(addr < tib[1] && addr >= tib[1] - (64 << 20))) { printf("FAIL: overflow address %#Ix outside the stack (base %#Ix)\n", addr, tib[1]); ExitProcess(3); }
+    /* back to the top of the thread's stack */
+#ifdef _WIN64
+    ep->ContextRecord->Rsp = recover_ctx.Rsp; ep->ContextRecord->Rip = (ULONG_PTR)overflow_phase;
+#else
+    ep->ContextRecord->Esp = recover_ctx.Esp; ep->ContextRecord->Eip = (ULONG_PTR)overflow_phase;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static __attribute__((noinline)) int recurse(volatile int n)
+{
+    volatile char pad[512];
+    pad[0] = (char)n; deepest = (ULONG_PTR)&pad[0];
+    return recurse(n + 1) + pad[0];
+}
+static void overflow_phase(void)
+{
+    if (overflows == 1) {
+        if (_resetstkoflw() != 1) { printf("FAIL: _resetstkoflw\n"); ExitProcess(4); }
+        recurse(0);   /* again: the guard is back */
+    }
+    if (overflows == 2) { printf("OVERFLOW OK\n"); fflush(stdout); ExitProcess(42); }
+    ExitProcess(5);
+}
+static DWORD WINAPI overflow_thread(void *arg)
+{
+    (void)arg;
+    RtlCaptureContext(&recover_ctx);
+#ifdef _WIN64
+    recover_ctx.Rsp = (recover_ctx.Rsp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Rsp -= 8;
+#else
+    recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
+#endif
+    return (DWORD)recurse(0);
+}
+static int overflow_child(void)
+{
+    AddVectoredExceptionHandler(1, overflow_veh);
+    HANDLE th = CreateThread(NULL, 0, overflow_thread, NULL, 0, NULL);
+    WaitForSingleObject(th, INFINITE);
+    return 6;
+}
+static void test_stack_overflow(const char *self)
+{
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof cmd, "\"%s\" overflow", self);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0);
+    DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
+    CHECK_EQ(code, 42);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 static void bench(void)
 {
     LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
@@ -216,7 +433,11 @@ int main(int argc, char **argv)
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     pNtAllocateVirtualMemory = (void *)GetProcAddress(ntdll, "NtAllocateVirtualMemory");
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child();
     test_layout();
+    test_guard();
+    test_ranges();
+    test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;
 }

@@ -1186,6 +1186,7 @@ static void thread_bind(tt_thread *t)
         *(void **)(t->teb + TEB_StackBase) = t->stack_base;
         *(void **)(t->teb + TEB_StackLimit) = t->stack_limit;
         *(void **)(t->teb + TEB_DeallocationStack) = lo;
+        { extern void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size); tt_stack_guard_arm(t, lo, sz); }   /* STATUS_STACK_OVERFLOW at the end */
     }
 }
 

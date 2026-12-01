@@ -346,12 +346,17 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uintptr_t pc = (uintptr_t)g[REG_EIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
+    bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
+    /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
+    extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);
+    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0) : 0;
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
-    bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
+    if (vm == 3) return;
     if (!pe_thread || in_host_code(pc)) {
+        if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
         if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
@@ -372,7 +377,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     rec->ExceptionAddress = (void *)pc;
     switch (sig) {
     case SIGSEGV: case SIGBUS:
-        rec->ExceptionCode = 0xC0000005u;
+        rec->ExceptionCode = vm == 1 ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u;
         rec->NumberParameters = 2;
         rec->ExceptionInformation[0] = (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
         rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;

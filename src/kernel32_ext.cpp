@@ -1214,8 +1214,19 @@ bool tt_mem_readable(const void *p, size_t n)
     }
     return true;
 }
-static WINAPI BOOL tt_IsBadReadPtr(const void *p, UINT_PTR n) { return !readable(p, n); }
-static WINAPI BOOL tt_IsBadWritePtr(void *p, UINT_PTR n) { return !readable(p, n); }   /* read-only pages are not detected */
+/* Windows touches the pages under an exception handler: on a guard page that raises (and swallows)
+ * STATUS_GUARD_PAGE_VIOLATION, so the pointer is "bad" and the guard is gone. The first page that fails is it. */
+extern bool tt_vm_guard_consume(const void *addr);
+static bool bad_ptr(const void *p, size_t n)
+{
+    if (readable(p, n)) return false;
+    if (p && n)
+        for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)0xFFF, e = (uintptr_t)p + n - 1; a <= e && a >= ((uintptr_t)p & ~(uintptr_t)0xFFF); a += 0x1000)
+            if (!readable((const void *)(a > (uintptr_t)p ? a : (uintptr_t)p), 1)) { tt_vm_guard_consume((const void *)a); break; }
+    return true;
+}
+static WINAPI BOOL tt_IsBadReadPtr(const void *p, UINT_PTR n) { return bad_ptr(p, n); }
+static WINAPI BOOL tt_IsBadWritePtr(void *p, UINT_PTR n) { return bad_ptr(p, n); }   /* read-only pages are not detected */
 static WINAPI BOOL tt_IsBadCodePtr(void *p) { return !readable(p, 1); }
 static WINAPI BOOL tt_IsBadStringPtrA(const char *s, UINT_PTR max)
 {

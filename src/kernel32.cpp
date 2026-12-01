@@ -158,8 +158,10 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
 typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; } region;
 static region *regions; static int nregions, capregions;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
-static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); }
-static inline void mem_lock_leave(void) { pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave(); }
+static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers must not wait for their own thread) */
+static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED); }
+static inline void mem_lock_leave(void) { __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave(); }
+static int vm_guards;         /* atomic, stays set: PAGE_GUARD was used, the fault handlers ask tt_vm_fault */
 
 #define MEM_COMMIT  0x1000
 #define MEM_RESERVE 0x2000
@@ -175,6 +177,8 @@ static inline void mem_lock_leave(void) { pthread_mutex_unlock(&mem_lock); tt_no
 
 static int win_to_prot(DWORD p)
 {
+    /* PAGE_GUARD: no access until the first touch has been reported (tt_vm_fault lifts it) */
+    if (p & 0x100) { __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED); return PROT_NONE; }
     switch (p & 0xFF) {
     case 0x01: return PROT_NONE;
     case 0x02: return PROT_READ;
@@ -223,6 +227,103 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
         if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state };
     }
     for (int k = 0; k < nadd; k++) region_insert(add[k]);
+}
+
+/* [a, a+len) lies inside the allocation of region i (which holds a), all of it committed if asked. The ranges
+ * VirtualAlloc(MEM_COMMIT), VirtualFree(MEM_DECOMMIT) and VirtualProtect work on may not leave their allocation.
+ * Bug: they were applied to whatever followed: a decommit that ran past its allocation replaced the neighbours'
+ * pages (other allocations, host memory), a commit or VirtualProtect made the address space behind it accessible. */
+static bool range_in_allocation(int i, uint8_t *a, size_t len, bool committed)
+{
+    uint8_t *end = a + len, *ab = regions[i].alloc_base, *cur = a;
+    if (end < a) return false;
+    for (int k = i; k < nregions && cur < end; k++) {
+        if (regions[k].alloc_base != ab || regions[k].base > cur) return false;
+        if (committed && regions[k].state != MEM_COMMIT) return false;
+        cur = regions[k].base + regions[k].size;
+    }
+    return cur >= end;
+}
+/* PAGE_GUARD (mem_lock held): the page at a is a guard page: the guard is lifted (one page, as on Windows) */
+static bool guard_consume_locked(uintptr_t a)
+{
+    int i = region_find((void *)a);
+    if (i < 0 || regions[i].state != MEM_COMMIT || !(regions[i].prot & 0x100)) return false;
+    uint8_t *page = (uint8_t *)(a & ~(uintptr_t)0xFFF);
+    DWORD np = regions[i].prot & ~0x100u;
+    mprotect(page, 4096, win_to_prot(np));
+    region_set(page, 4096, np, 0);
+    return true;
+}
+/* a probe that Windows makes in kernel mode or under an exception handler (IsBadReadPtr & co.) found addr
+ * inaccessible: if that is a guard page, the probe has used the guard up, as on Windows, and still fails */
+bool tt_vm_guard_consume(const void *addr)
+{
+    if (!__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return false;
+    mem_lock_enter();
+    bool r = guard_consume_locked((uintptr_t)addr);
+    mem_lock_leave();
+    return r;
+}
+/* The end of a thread's stack. Windows raises STATUS_STACK_OVERFLOW when a thread reaches the last pages of its
+ * stack, while there is still room to handle it (once: _resetstkoflw re-arms it). Here the last 64 KiB of a
+ * thread stack are set aside (StackLimit lies above them): no access from 8 KiB up, the zone. A fault in it
+ * opens it and is reported as the overflow; the handlers run in the zone. Below it is glibc's guard: fatal. */
+static bool vm_touches_pool(uintptr_t a, uintptr_t e);
+#define STACK_ZONE_OFF 0x2000
+#define STACK_ZONE_SIZE 0xE000
+void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
+{
+    uint8_t *z = (uint8_t *)lo + STACK_ZONE_OFF;
+    if (size < 0x40000 || ((uintptr_t)lo & 0xFFF)) return;
+    /* only a stack the host mapped for this thread: the initial thread's "stack" reaches into reserved address space */
+    if (vm_touches_pool((uintptr_t)lo, (uintptr_t)lo + 0x10000)) return;
+    if ((uint8_t *)__builtin_frame_address(0) < (uint8_t *)lo + 0x20000 || (uint8_t *)__builtin_frame_address(0) >= (uint8_t *)lo + size) return;
+    if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) t->stack_guard = t->stack_zone = z;
+}
+/* _resetstkoflw: 1 when the guard is (again) in place; 0 while the stack pointer is still inside the zone */
+int tt_stack_guard_reset(void)
+{
+    tt_thread *t = tt_current();
+    if (!t || t->stack_guard) return 1;
+    uint8_t *lim = (uint8_t *)t->stack_zone;
+    if (!lim) return 1;   /* no zone on this stack */
+    if ((uint8_t *)__builtin_frame_address(0) < lim + STACK_ZONE_SIZE + 0x1000) return 0;
+    if (mprotect(lim, STACK_ZONE_SIZE, PROT_NONE) != 0) return 0;
+    t->stack_guard = lim;
+    return 1;
+}
+/* From the fault handlers (seh.cpp, seh32.cpp), before anything else, for an access fault at addr (t: the
+ * Windows thread, or NULL):
+ *   1  a guard page: the guard is lifted. The program gets STATUS_GUARD_PAGE_VIOLATION; a fault-safe probe of
+ *      the runtime (tt_peek_word & co.) reports failure; an access from the runtime's own code is retried.
+ *   2  the end of the thread's stack: the zone is open, the program gets STATUS_STACK_OVERFLOW
+ *   3  the page is accessible by now (another thread used the guard up first): the access is retried
+ *   0  anything else */
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
+{
+    if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+        mem_lock_enter();
+        bool g = guard_consume_locked((uintptr_t)addr), now_ok = false;
+        if (!g) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
+            int i = region_find(addr);
+            DWORD acc = i >= 0 && regions[i].state == MEM_COMMIT && !(regions[i].prot & 0x100) ? regions[i].prot & 0xFF : 0x01;
+            now_ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
+        }
+        mem_lock_leave();
+        if (g) return 1;
+        if (now_ok) {   /* the access is retried; not forever, should the pages not be what the table says */
+            static __thread uintptr_t last; static __thread int n;
+            if (last != ((uintptr_t)addr | (uintptr_t)write)) { last = (uintptr_t)addr | (uintptr_t)write; n = 0; }
+            if (++n <= 3) return 3;
+        }
+    }
+    if (t && t->stack_guard && (uintptr_t)addr - (uintptr_t)t->stack_guard < STACK_ZONE_SIZE) {
+        uint8_t *z = (uint8_t *)t->stack_guard;
+        t->stack_guard = NULL;
+        if (mprotect(z, STACK_ZONE_SIZE, PROT_READ | PROT_WRITE) == 0) return 2;
+    }
+    return 0;
 }
 
 /* the size of the mapped view that starts at p (all its pieces, VirtualProtect may have split it);
@@ -305,6 +406,7 @@ static int vm_pool_of(uintptr_t a, uintptr_t e)
     if (lo == vm_npool || vm_pool[lo].lo >= e) return -1;
     return vm_pool[lo].lo <= a && e <= vm_pool[lo].hi ? lo : -2;
 }
+static bool vm_touches_pool(uintptr_t a, uintptr_t e) { return vm_npool && vm_pool_of(a, e) != -1; }
 /* the first free range that ends above a */
 static int vm_free_at(uintptr_t a)
 {
@@ -516,13 +618,16 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
     if (addr && beyond_limit(addr, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
+    if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     mem_lock_enter();
     void *res = NULL;
     if (addr && !(type & MEM_RESERVE)) {
         /* commit (part of) an existing reservation */
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         int i = region_find(a);
-        if (i < 0) { mem_lock_leave(); tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
+        if (i < 0 || !range_in_allocation(i, a, size, false)) { mem_lock_leave(); tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (mprotect(a, size, win_to_prot(prot)) == 0) {
             res = a;
@@ -559,7 +664,13 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
     } else {
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
-        size = size ? ((((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a) : (size_t)(regions[i].base + regions[i].size - a);
+        if (!size) {   /* size 0: the whole allocation, and only from its base (Windows; bug: to the end of one region) */
+            uint8_t *ab = regions[i].alloc_base, *e = a;
+            if (a != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }   /* STATUS_FREE_VM_NOT_AT_BASE */
+            for (int k = i; k < nregions && regions[k].alloc_base == ab; k++) e = regions[k].base + regions[k].size;
+            size = (size_t)(e - a);
+        } else size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
+        if (!range_in_allocation(i, a, size, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
         mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
     }
@@ -604,7 +715,9 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
         /* host code: programs patch exported functions in place (crash reporters hook
          * SetUnhandledExceptionFilter, overlays hook Present) and may ask for PAGE_READWRITE. The
          * rest of the page is still Titania's code, so it stays executable. */
+        bool free_pool = vm_touches_pool((uintptr_t)a, (uintptr_t)a + (len ? len : 1));   /* no region there: free address space (reserved by the runtime) */
         mem_lock_leave();
+        if (free_pool) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
         DWORD cur = host_prot(a);
         if (old) *old = cur;
         if ((cur & 0xF0) && prot != 0x01 /* PAGE_NOACCESS */ && !(prot & 0xF0))
@@ -613,13 +726,17 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
         if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
         return TRUE;
     }
+    /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go
+     * with PAGE_NOACCESS, and the old protection must have somewhere to go (ERROR_NOACCESS) */
+    DWORD bad = !old ? 998 /* ERROR_NOACCESS */ : (prot & 0x100) && (prot & 0xFF) == 0x01 ? ERROR_INVALID_PARAMETER :
+                !range_in_allocation(i, a, len, true) ? 487 /* ERROR_INVALID_ADDRESS */ : 0;
+    if (bad) { mem_lock_leave(); tt_set_last_error(bad); return FALSE; }
     if (old) *old = regions[i].prot;
     if (i >= 0 && tt_debug && regions[i].prot != 0x04 && regions[i].prot != 0x08)
         TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, regions[i].prot, regions[i].base, regions[i].size, regions[i].state, regions[i].type);
-    mem_lock_leave();
-    if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    mem_lock_enter();
-    if (i >= 0) region_set(a, len, prot, 0);
+    /* under the lock: the table and the pages change together (a guard fault on another thread reads both) */
+    if (mprotect(a, len, win_to_prot(prot)) != 0) { int e = errno; mem_lock_leave(); tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
+    region_set(a, len, prot, 0);
     mem_lock_leave();
     return TRUE;
 }
@@ -706,9 +823,15 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     mem_lock_enter();
     int i = region_find(addr);
     if (i >= 0) {
+        /* Windows: from the page asked about to the end of the run of pages with the same attributes in this
+         * allocation. Bug: the table's entry was reported: its start as BaseAddress, and one piece of a run
+         * that VirtualProtect or a guard fault had split. */
         region *r = &regions[i];
-        mbi->BaseAddress = r->base; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
-        mbi->RegionSize = r->size; mbi->State = r->state; mbi->Protect = r->state == MEM_COMMIT ? r->prot : 0; mbi->Type = r->type;
+        uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF), *end = r->base + r->size;
+        for (int k = i + 1; k < nregions && regions[k].base == end && regions[k].alloc_base == r->alloc_base && regions[k].state == r->state &&
+                            regions[k].type == r->type && (r->state != MEM_COMMIT || regions[k].prot == r->prot); k++) end = regions[k].base + regions[k].size;
+        mbi->BaseAddress = page; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
+        mbi->RegionSize = (SIZE_T)(end - page); mbi->State = r->state; mbi->Protect = r->state == MEM_COMMIT ? r->prot : 0; mbi->Type = r->type;
         mem_lock_leave();
         query_from_page(addr, mbi);
         return sizeof *mbi;

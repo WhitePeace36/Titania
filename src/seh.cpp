@@ -682,6 +682,7 @@ static struct sigaction prev_actions[32];
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -689,16 +690,21 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
-    /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
-    if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-    if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
-    if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
+    /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection. That comes
+     * first: a fault-safe read below then fails having used the guard up, as a probe of the Windows kernel does. */
+    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0) : 0;
+    if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
+    if (vm == 3) return;
+    /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
+    if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+    if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
     DWORD64 b; bool known = false;
     if (pe_thread) lookup_entry(pc, &b, &known);
     if (!pe_thread || !known) {
+        if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
         /* fault in host code: fall back to the previous/default behaviour (crash with core) */
         if (pe_thread && tt_debug) {
             tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
@@ -737,7 +743,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     rec->ExceptionAddress = (void *)pc;
     switch (sig) {
     case SIGSEGV: case SIGBUS:
-        rec->ExceptionCode = (DWORD)STATUS_ACCESS_VIOLATION;
+        rec->ExceptionCode = vm == 1 ? 0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FD /* STATUS_STACK_OVERFLOW */ : (DWORD)STATUS_ACCESS_VIOLATION;
         rec->NumberParameters = 2;
         {
             greg_t err = uc->uc_mcontext.gregs[REG_ERR];
