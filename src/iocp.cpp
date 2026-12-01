@@ -236,11 +236,17 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
     HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
     tt::Ref e;
     if (ev) e = tt::handle(ev, TT_OBJ_EVENT);
+    /* the port too: a port the handle is associated with once the program has seen the completion gets
+     * no packet for it (bug: read after the event was set, a CancelIoEx'd lock wait that completed on
+     * the waiter thread could post its packet to a port associated right after GetOverlappedResult
+     * returned; tests/files.c line 277 failed now and then) */
+    tt_object *port = o && !no_port && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
+    ULONG_PTR key = port ? o->port_key : 0;
     ov->InternalHigh = bytes;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
     syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
     if (e) tt_event_set(e.get());
-    if (o && o->port && !no_port && !(sync_success && (o->port_flags & 1))) tt_iocp_post(o->port, o->port_key, ov, status, bytes);
+    if (port) tt_iocp_post(port, key, ov, status, bytes);
 }
 
 void tt_overlapped_start(void *ovp)
