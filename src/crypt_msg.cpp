@@ -582,13 +582,15 @@ bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
     return true;
 }
 /* the signer's chain as CertGetCertificateChain builds it (the Root store, the signature's certificates)
- * ends in a self-signed certificate that the Root store does not hold; a partial chain is not this */
-bool untrusted_root(const std::vector<unsigned char> &sig)
+ * against the Root store, mapped as the Authenticode policy does: 0, CERT_E_UNTRUSTEDROOT (it ends in a
+ * self-signed certificate the Root store does not hold) or CERT_E_CHAINING (partial: an issuer is in
+ * neither the signature nor the stores; or cyclic) */
+long chain_verdict(const std::vector<unsigned char> &sig)
 {
     DWORD derr;
     void *m = msg_decode(sig.data(), sig.size(), true, &derr);
-    if (!m) return false;
-    bool bad = false;
+    if (!m) return 0;
+    long bad = 0;
     void *store = msg_cert_store(m);
     DWORD l = 0;
     std::vector<unsigned char> sib;
@@ -607,7 +609,9 @@ bool untrusted_root(const std::vector<unsigned char> &sig)
                 struct TS { DWORD e, i; };
                 struct CC { DWORD cbSize; TS ts; };
                 DWORD e = ((const CC *)chain)->ts.e;
-                bad = (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) && !(e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */);
+                if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
+                else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = 0x800B0109; /* CERT_E_UNTRUSTEDROOT */
+                else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = 0x800B010A;
                 ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
             }
             cert_free(signer);
@@ -633,10 +637,11 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
     /* the chain against the Root store. Packages and cabinets (DECISION 18): a chain that ends in a
-     * self-signed certificate the Root store does not hold is CERT_E_UNTRUSTEDROOT, as on Windows; a
-     * chain whose issuer is not in the signature at all (vendor roots Titania does not ship) stays
-     * accepted for now. PE images: reported, not enforced (see above). */
-    if (!r && root_store && (is_cfb(f) || is_cab(f)) && untrusted_root(sig)) r = 0x800B0109;   /* CERT_E_UNTRUSTEDROOT */
+     * self-signed certificate the Root store does not hold is CERT_E_UNTRUSTEDROOT, one that reaches no
+     * root (an issuer left out of the signature and not in the stores: a partial chain) CERT_E_CHAINING,
+     * as on Windows (Wine's wintrust tests: CERT_E_CHAINING for such a signature). PE images: reported,
+     * not enforced (see above). */
+    if (!r && root_store && (is_cfb(f) || is_cab(f))) r = chain_verdict(sig);
     if (!r && signer && tt_debug) {
         X509_STORE *trust = X509_STORE_new();
         void *root = system_store_open("Root");

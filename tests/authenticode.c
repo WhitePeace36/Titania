@@ -228,6 +228,32 @@ static int packages(void)
     DWORD t0 = GetTickCount();
     r = verify(L"pkg_dag.msi");
     CHECK(r == TRUST_E_BAD_DIGEST && GetTickCount() - t0 < 5000, "shared storages: %#lx in %lu ms", r, GetTickCount() - t0);
+    /* DECISION 18 bug: a signature whose leaf's issuer is neither in it nor in the stores (a partial chain) was
+     * ERROR_SUCCESS; Windows' Authenticode policy says CERT_E_CHAINING (Wine's wintrust tests: test_wintrust_digest).
+     * With the issuer in the Root store it verifies; removed again, it fails again. */
+    static const WCHAR *partial[] = { L"pkg_partial.msi", L"pkg_partial.cab" };
+    for (unsigned i = 0; i < 2; i++) {
+        r = verify(partial[i]);
+        CHECK(r == CERT_E_CHAINING, "%ls, issuer not in the signature: %#lx, expected CERT_E_CHAINING", partial[i], r);
+    }
+    {
+        BYTE der[4096]; DWORD len = 0;
+        HANDLE cf = CreateFileW(L"pkg_partial_root.cer", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(cf != INVALID_HANDLE_VALUE && ReadFile(cf, der, sizeof der, &len, NULL) && len > 0, "pkg_partial_root.cer read");
+        if (cf != INVALID_HANDLE_VALUE) CloseHandle(cf);
+        HCERTSTORE root = CertOpenSystemStoreW(0, L"Root");
+        PCCERT_CONTEXT added = NULL;
+        BOOL ok = root && CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, len, CERT_STORE_ADD_REPLACE_EXISTING, &added);
+        CHECK(ok && added, "the partial fixtures' issuer added to the Root store (%lu)", GetLastError());
+        for (unsigned i = 0; i < 2; i++) {
+            r = verify(partial[i]);
+            CHECK(r == 0, "%ls, issuer in the Root store: %#lx", partial[i], r);
+        }
+        if (added) CHECK(CertDeleteCertificateFromStore(added), "the partial fixtures' issuer removed from the Root store");
+        if (root) CertCloseStore(root, 0);
+        r = verify(L"pkg_partial.cab");
+        CHECK(r == CERT_E_CHAINING, "issuer removed from Root again: %#lx", r);
+    }
     for (unsigned i = 0; i < ntrusted; i++) CHECK(CertDeleteCertificateFromStore(trusted[i]), "test signer %u removed from the Root store", i);
     r = verify(L"pkg_signed.cab");
     CHECK(r == CERT_E_UNTRUSTEDROOT, "removed from Root again: %#lx", r);

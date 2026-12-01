@@ -13,12 +13,17 @@ images). Usage: authenticode_pkg.py OUTDIR. Writes into OUTDIR:
   pkg_reserve.cab     pkg_signed.cab with the unsigned reserve sizes cbCFFolder/cbCFData changed
   pkg_unsigned.cab    no reserve, no signature
   pkg_dag.msi         storages that share children (2^40 paths), signed over a wrong digest
+  pkg_partial.msi, pkg_partial.cab  signed by a leaf whose issuer (a throwaway test root) is not in the signature
+  pkg_partial_root.cer  that issuer (DER), for the Root store
 The compound file writer is minimal (512-byte sectors, each storage's entries chained as right siblings in
 directory order): what Titania's reader needs. Certificates: a throwaway self-signed signer (authenticode_sign.py)."""
 import hashlib
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from authenticode_sign import pkcs7  # noqa: E402
@@ -169,7 +174,7 @@ def write_cfb(root):
     return bytes(out)
 
 
-def package(extended, signed=True, rename=False, tamper=False):
+def package(extended, signed=True, rename=False, tamper=False, ca=None):
     def tree():
         return Node("", children=[
             Node("Table.Big", data=bytes((i * 7 + 3) & 0xFF for i in range(9000)), times=b"\1" * 16),
@@ -181,7 +186,7 @@ def package(extended, signed=True, rename=False, tamper=False):
     root = tree()
     if signed:
         d, pre = digest(root, extended)
-        root.children.append(Node(SIG, data=pkcs7(d, subject="/CN=Titania Test Signer/O=Titania")))
+        root.children.append(Node(SIG, data=pkcs7(d, ca, subject="/CN=Titania Test Signer/O=Titania")))
         if extended:
             root.children.append(Node(SIGEX, data=pre))
     if rename:
@@ -191,7 +196,7 @@ def package(extended, signed=True, rename=False, tamper=False):
     return write_cfb(root)
 
 
-def cabinet(signed, tamper=False):
+def cabinet(signed, tamper=False, ca=None):
     payload = b"a file in a stored cabinet folder\r\n" * 20
     name = b"file.txt\0"
     res = 24 if signed else 0
@@ -205,7 +210,7 @@ def cabinet(signed, tamper=False):
                     struct.pack("<IHH", 0, len(payload), len(payload)) + payload)
     if not signed:
         return bytes(cab)
-    sig = pkcs7(hashlib.sha256(bytes(cab[0:4]) + bytes(cab[8:34]) + bytes(cab[56:])).digest(), subject="/CN=Titania Test Signer/O=Titania")
+    sig = pkcs7(hashlib.sha256(bytes(cab[0:4]) + bytes(cab[8:34]) + bytes(cab[56:])).digest(), ca, subject="/CN=Titania Test Signer/O=Titania")
     struct.pack_into("<I", cab, 48, len(sig))
     if tamper:
         cab[-5] ^= 1
@@ -259,6 +264,16 @@ def main():
     cab = bytearray(open(os.path.join(out, "pkg_signed.cab"), "rb").read())
     cab[38], cab[39] = 7, 4
     open(os.path.join(out, "pkg_reserve.cab"), "wb").write(bytes(cab))
+    # DECISION 18: the signature holds the leaf only (openssl cms adds no issuer): a partial chain unless the Root
+    # store has the issuer
+    ca = tempfile.mkdtemp()
+    try:
+        open(os.path.join(out, "pkg_partial.msi"), "wb").write(package(True, ca=ca))
+        open(os.path.join(out, "pkg_partial.cab"), "wb").write(cabinet(True, ca=ca))
+        subprocess.run(["openssl", "x509", "-in", os.path.join(ca, "root.pem"), "-outform", "DER", "-out",
+                        os.path.join(out, "pkg_partial_root.cer")], check=True, capture_output=True)
+    finally:
+        shutil.rmtree(ca)
 
 
 if __name__ == "__main__":

@@ -931,8 +931,8 @@ order, with the metadata hash of `\5MsiDigitalSignatureEx` first when present) a
 they run them. The Root store holds Microsoft's root certificates (1997, 2001, 2010, 2011;
 `src/ms_roots.h`) next to the host's CA bundle, as every Windows does, so those chains are complete.
 For packages and cabinets a chain that ends in a self-signed certificate the Root store does not hold
-is `CERT_E_UNTRUSTEDROOT`, as on Windows; a chain whose issuer is missing altogether is still accepted
-(vendor roots Titania does not ship), and for PE images the chain is not enforced yet. Signed cabinets
+is `CERT_E_UNTRUSTEDROOT` and one whose issuer is in neither the signature nor the stores (a partial
+chain) `CERT_E_CHAINING`, as on Windows; for PE images the chain is not enforced yet. Signed cabinets
 must have Microsoft's reserve layout (`cbCFHeader` 20, `cbCFFolder` and `cbCFData` 0, first field
 `00 00 10 00`): those bytes lie outside the digest, and other reserve sizes would move what the
 extractor reads.
