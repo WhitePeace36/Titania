@@ -209,6 +209,117 @@ static void test_more_user32(void)
     CHECK(!ShutdownBlockReasonQuery(w, NULL, &len) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);   /* a destroyed window */
 }
 
+/* ---- RegisterHotKey / UnregisterHotKey / WM_HOTKEY (bug: RegisterHotKey always failed with
+ * ERROR_HOTKEY_ALREADY_REGISTERED and no WM_HOTKEY ever came) ---- */
+static struct { int hotkeys, keydown, keyup, sysup, altup_keyup; HWND hk_hwnd; WPARAM hk_id; LPARAM hk_lp; UINT vk_down; } hk;
+static void hk_drain(void)
+{
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        if (m.message == WM_HOTKEY) { hk.hotkeys++; hk.hk_hwnd = m.hwnd; hk.hk_id = m.wParam; hk.hk_lp = m.lParam; }
+        if ((m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) && m.wParam != VK_CONTROL && m.wParam != VK_SHIFT && m.wParam != VK_MENU) { hk.keydown++; hk.vk_down = (UINT)m.wParam; }
+        if ((m.message == WM_KEYUP || m.message == WM_SYSKEYUP) && m.wParam != VK_CONTROL && m.wParam != VK_SHIFT && m.wParam != VK_MENU) hk.keyup++;
+        if (m.message == WM_SYSKEYUP && m.wParam == VK_MENU) hk.sysup++;
+        if (m.message == WM_KEYUP && m.wParam == VK_MENU) hk.altup_keyup++;
+        DispatchMessageW(&m);
+    }
+}
+static void key(BYTE vk, BOOL up) { keybd_event(vk, 0, up ? KEYEVENTF_KEYUP : 0, 0); }
+static HWND other_wnd; static HANDLE other_ready, other_go;
+static DWORD WINAPI other_thread(void *p)
+{
+    other_wnd = CreateWindowExW(0, L"STATIC", L"other", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    SetEvent(other_ready);
+    WaitForSingleObject(other_go, 10000);
+    DestroyWindow(other_wnd);
+    return 0;
+}
+static void test_hotkeys(void)
+{
+    HWND w = CreateWindowExW(0, L"STATIC", L"hotkeys", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    SetFocus(w);
+    pump();
+    SetLastError(0xdead);
+    CHECK(!UnregisterHotKey(NULL, 0) && GetLastError() == ERROR_HOTKEY_NOT_REGISTERED);
+    SetLastError(0xdead);
+    CHECK(!UnregisterHotKey(w, 0) && GetLastError() == ERROR_HOTKEY_NOT_REGISTERED);
+    CHECK(RegisterHotKey(w, 5, MOD_CONTROL | MOD_SHIFT, 'K'));
+    /* the combination belongs to one registration: another id, the thread, the same one again */
+    SetLastError(0xdead);
+    CHECK(!RegisterHotKey(w, 4, MOD_CONTROL | MOD_SHIFT, 'K') && GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED);
+    SetLastError(0xdead);
+    CHECK(!RegisterHotKey(NULL, 5, MOD_CONTROL | MOD_SHIFT, 'K') && GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED);
+    SetLastError(0xdead);
+    CHECK(!RegisterHotKey(w, 5, MOD_CONTROL | MOD_SHIFT, 'K') && GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED);
+    /* no window, another thread's window */
+    SetLastError(0xdead);
+    CHECK(!RegisterHotKey((HWND)(ULONG_PTR)0xdead0, 1, MOD_ALT, 'Q') && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!UnregisterHotKey((HWND)(ULONG_PTR)0xdead0, 1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    other_ready = CreateEventW(NULL, TRUE, FALSE, NULL); other_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, other_thread, NULL, 0, NULL);
+    WaitForSingleObject(other_ready, 10000);
+    SetLastError(0xdead);
+    CHECK(!RegisterHotKey(other_wnd, 1, MOD_ALT, 'Q') && GetLastError() == ERROR_WINDOW_OF_OTHER_THREAD);
+    SetEvent(other_go); WaitForSingleObject(th, 10000); CloseHandle(th);
+
+    /* Ctrl+Shift+K: WM_HOTKEY to the window, the key-down eaten, the key-up delivered, the key down */
+    memset(&hk, 0, sizeof hk);
+    key(VK_CONTROL, FALSE); key(VK_SHIFT, FALSE); key('K', FALSE);
+    CHECK(HIWORD(GetQueueStatus(QS_HOTKEY)) & QS_HOTKEY);
+    CHECK(GetAsyncKeyState('K') & 0x8000);
+    hk_drain();
+    CHECK(hk.hotkeys == 1 && hk.hk_hwnd == w && hk.hk_id == 5 && hk.hk_lp == MAKELPARAM(MOD_CONTROL | MOD_SHIFT, 'K') && hk.keydown == 0);
+    key('K', TRUE); hk_drain();
+    CHECK(hk.keyup == 1);
+    /* other modifiers: no hot key (exact match), the key arrives */
+    memset(&hk, 0, sizeof hk);
+    key(VK_SHIFT, TRUE); key('K', FALSE); key('K', TRUE); key(VK_CONTROL, TRUE); hk_drain();
+    CHECK(hk.hotkeys == 0 && hk.keydown == 1 && hk.vk_down == 'K');
+    /* auto-repeat fires again, unless MOD_NOREPEAT */
+    CHECK(RegisterHotKey(w, 6, MOD_CONTROL | MOD_NOREPEAT, 'L'));
+    memset(&hk, 0, sizeof hk);
+    key(VK_CONTROL, FALSE); key('L', FALSE); key('L', FALSE); key('L', TRUE); hk_drain();
+    CHECK(hk.hotkeys == 1 && hk.hk_id == 6 && hk.hk_lp == MAKELPARAM(MOD_CONTROL, 'L') && hk.keydown == 0);
+    memset(&hk, 0, sizeof hk);
+    key(VK_SHIFT, FALSE); key('K', FALSE); key('K', FALSE); key('K', TRUE); key(VK_SHIFT, TRUE); key(VK_CONTROL, TRUE); hk_drain();
+    CHECK(hk.hotkeys == 2 && hk.hk_id == 5);
+    /* a posted WM_HOTKEY sets QS_HOTKEY as well */
+    pump();
+    PostMessageW(w, WM_HOTKEY, 0, 0);
+    CHECK(HIWORD(GetQueueStatus(QS_HOTKEY)) & QS_HOTKEY);
+    pump();
+    /* the same window and id with another combination: replaced, the old one is free */
+    CHECK(RegisterHotKey(w, 5, MOD_CONTROL | MOD_ALT, 'K'));
+    memset(&hk, 0, sizeof hk);
+    key(VK_CONTROL, FALSE); key(VK_SHIFT, FALSE); key('K', FALSE); key('K', TRUE); key(VK_SHIFT, TRUE); key(VK_CONTROL, TRUE); hk_drain();
+    CHECK(hk.hotkeys == 0 && hk.keydown == 1);
+    CHECK(RegisterHotKey(w, 9, MOD_CONTROL | MOD_SHIFT, 'K') && UnregisterHotKey(w, 9));
+    CHECK(UnregisterHotKey(w, 5));
+    SetLastError(0xdead);
+    CHECK(!UnregisterHotKey(w, 5) && GetLastError() == ERROR_HOTKEY_NOT_REGISTERED);
+    /* a thread hot key: WM_HOTKEY without a window; Alt released after it is WM_KEYUP, not the
+     * WM_SYSKEYUP of an Alt pressed alone (which would open the menu) */
+    CHECK(RegisterHotKey(NULL, 7, MOD_ALT, 'J'));
+    memset(&hk, 0, sizeof hk);
+    key(VK_MENU, FALSE); key('J', FALSE); key('J', TRUE); key(VK_MENU, TRUE); hk_drain();
+    CHECK(hk.hotkeys == 1 && hk.hk_hwnd == NULL && hk.hk_id == 7 && hk.hk_lp == MAKELPARAM(MOD_ALT, 'J'));
+    CHECK(hk.altup_keyup == 1 && hk.sysup == 0);
+    SetLastError(0xdead);
+    CHECK(!UnregisterHotKey(w, 7) && GetLastError() == ERROR_HOTKEY_NOT_REGISTERED);   /* the thread's, not the window's */
+    CHECK(UnregisterHotKey(NULL, 7));
+    /* unknown modifier bits */
+    SetLastError(0xdead);
+    CHECK(!RegisterHotKey(w, 8, 0x100, 'M') && GetLastError() == ERROR_INVALID_FLAGS);
+    /* a destroyed window's hot keys go with it */
+    CHECK(RegisterHotKey(w, 6 + 100, MOD_SHIFT | MOD_ALT, 'P'));
+    DestroyWindow(w);
+    CHECK(RegisterHotKey(NULL, 8, MOD_SHIFT | MOD_ALT, 'P') && UnregisterHotKey(NULL, 8));
+    CHECK(RegisterHotKey(NULL, 9, MOD_CONTROL | MOD_NOREPEAT, 'L'));   /* id 6's too */
+    UnregisterHotKey(NULL, 9);
+    pump();
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -218,6 +329,7 @@ int main(void)
     }
     HINSTANCE inst = GetModuleHandleW(NULL);
     test_last_input();
+    test_hotkeys();
     /* strings */
     WCHAR buf[64];
     CHECK(LoadStringW(inst, 1, buf, 64) == 5 && !wcscmp(buf, L"Hello"));

@@ -245,7 +245,7 @@ run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop)" "DWRITE OK" env TITANIA_STRICT=1 ../titania dwrite.exe
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
-run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads" "USER32EXT OK" ../titania user32ext.exe
+run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads, RegisterHotKey/WM_HOTKEY" "USER32EXT OK" ../titania user32ext.exe
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
 run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe

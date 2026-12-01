@@ -208,8 +208,6 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r) { (void)h; (void)r; return
 static WINAPI BOOL tt_IsWindowArranged(HWND h) { (void)h; return FALSE; }
 static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child) { (void)ev; (void)h; (void)obj; (void)child; }
 /* Wayland has no global hotkeys */
-static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk) { (void)h; (void)id; (void)mods; (void)vk; tt_set_last_error(1409 /* ERROR_HOTKEY_ALREADY_REGISTERED */); return FALSE; }
-static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id) { (void)h; (void)id; tt_set_last_error(1419 /* ERROR_HOTKEY_NOT_REGISTERED */); return FALSE; }
 /* OEM code page conversions: ASCII passes through, the rest becomes '?' (CP437 tables are not built in) */
 /* DDE: no other DDE applications exist */
 static WINAPI UINT tt_DdeInitializeW(DWORD *inst, void *cb, DWORD cmd, DWORD res) { (void)cb; (void)cmd; (void)res; if (!inst) return 0x4006; /* DMLERR_INVALIDPARAMETER */ *inst = 1; return 0; }
@@ -258,7 +256,6 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
-    TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
-   
+    TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent),
     TT_X(DdeInitializeW), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError), TT_X(DdeCreateStringHandleW),
     TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))

@@ -222,7 +222,7 @@ static bool key_class(uint16_t qs, UINT msg)
 static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0)
 {
     struct tt_msgq *q = queue_of(t);
-    if (!qs) qs = m == TT_WM_CONFIGURE || m == TT_WM_CALL ? QS_INTERNAL_ : QS_POSTED_;
+    if (!qs) qs = m == TT_WM_CONFIGURE || m == TT_WM_CALL ? QS_INTERNAL_ : m == 0x0312 /* WM_HOTKEY */ ? QS_POSTED_ | QS_HOTKEY_ : QS_POSTED_;
     /* `changed` is set only once the entry is in: a PeekMessage that clears it afterwards finds the
      * entry (bug: set first, a PeekMessage in between cleared it, missed the entry, and a following
      * MsgWaitForMultipleObjects slept through the message) */
@@ -296,6 +296,7 @@ static void win_link(tt_window *w)   /* win_lock held */
     __atomic_store_n(win_last ? &win_last->lnext : &win_first, w, __ATOMIC_RELEASE);
     win_last = w;
 }
+static void hotkeys_window_destroyed(HWND h);
 static void win_unlink(tt_window *w)   /* win_lock held; w keeps its own next link for walks standing on it */
 {
     if (w != win_first && !w->lprev) return;   /* not linked */
@@ -1160,6 +1161,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
     if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
+    hotkeys_window_destroyed(h);
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
@@ -3138,6 +3140,98 @@ void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp)
     if (tt_window *w = tt_window_get(h)) post_chars(w, msg, c, n, lp);
     else for (int i = 0; i < n; i++) tt_PostMessageW(h, msg, c[i], lp);
 }
+/* ------------------------------------------------------------------ hot keys
+ * RegisterHotKey: a key going down with exactly the registered modifiers (either Alt/Ctrl/Shift/Win
+ * key) becomes WM_HOTKEY (wParam = id, lParam = MAKELPARAM(modifiers, vk)) for the window or, with
+ * none, the registering thread; the key-down itself is not delivered (its key-up is), the key state
+ * changes as usual. A combination belongs to one registration in the process. Keys reach the process
+ * only while one of its windows has the keyboard focus (Wayland gives no global keyboard), so hot keys
+ * fire then; system-wide shortcuts would need the desktop portal's GlobalShortcuts. */
+enum { MOD_ALT_ = 1, MOD_CONTROL_ = 2, MOD_SHIFT_ = 4, MOD_WIN_ = 8, MOD_NOREPEAT_ = 0x4000 };
+struct tt_hotkey { HWND hwnd; tt_thread *thread; int id; UINT mods, vk; };
+static std::vector<tt_hotkey> hotkeys;
+static pthread_mutex_t hotkey_lock = PTHREAD_MUTEX_INITIALIZER;
+static int hotkey_count;   /* read without the lock: no registrations, no lookup per key */
+static UINT current_mods(void)
+{
+    UINT m = 0;
+    if (key_state[0x12] & 0x80) m |= MOD_ALT_;
+    if (key_state[0x11] & 0x80) m |= MOD_CONTROL_;
+    if (key_state[0x10] & 0x80) m |= MOD_SHIFT_;
+    if ((key_state[0x5B] | key_state[0x5C]) & 0x80) m |= MOD_WIN_;
+    return m;
+}
+/* a key-down: a registered combination posts WM_HOTKEY and eats the key */
+static bool hotkey_pressed(uint8_t vk, bool repeat)
+{
+    if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return false;
+    UINT mods = current_mods(), g = generic_vk(vk);
+    pthread_mutex_lock(&hotkey_lock);
+    for (const tt_hotkey &k : hotkeys) {
+        if ((k.mods & 0xF) != mods || (k.vk != vk && k.vk != g)) continue;
+        tt_hotkey hit = k;
+        pthread_mutex_unlock(&hotkey_lock);
+        if (!(repeat && (hit.mods & MOD_NOREPEAT_)))
+            queue_post(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)), false, QS_POSTED_ | QS_HOTKEY_);
+        return true;
+    }
+    pthread_mutex_unlock(&hotkey_lock);
+    return false;
+}
+static void hotkeys_window_destroyed(HWND h)
+{
+    if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&hotkey_lock);
+    for (size_t i = hotkeys.size(); i-- > 0;) if (hotkeys[i].hwnd == h) hotkeys.erase(hotkeys.begin() + (long)i);
+    __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&hotkey_lock);
+}
+/* the window's owner check: NULL is the thread, else a window of this thread */
+static bool hotkey_owner(HWND h)
+{
+    if (!h) return true;
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? 1408 /* ERROR_WINDOW_OF_OTHER_THREAD */ : ERROR_INVALID_WINDOW_HANDLE); return false; }
+    if (w->thread != tt_ensure_thread()) { tt_set_last_error(1408); return false; }
+    return true;
+}
+static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
+{
+    if (!hotkey_owner(h)) return FALSE;
+    if (vk > 0xFF || (mods & ~(UINT)(0xF | MOD_NOREPEAT_))) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
+    tt_thread *me = tt_ensure_thread();
+    pthread_mutex_lock(&hotkey_lock);
+    tt_hotkey *same = nullptr;
+    for (tt_hotkey &k : hotkeys) if (k.hwnd == h && k.id == id && (h || k.thread == me)) same = &k;
+    for (tt_hotkey &k : hotkeys)
+        if ((k.mods & 0xF) == (mods & 0xF) && k.vk == vk) {   /* the combination is taken (by this registration too) */
+            pthread_mutex_unlock(&hotkey_lock);
+            tt_set_last_error(1409 /* ERROR_HOTKEY_ALREADY_REGISTERED */);
+            return FALSE;
+        }
+    if (same) { same->mods = mods; same->vk = vk; }   /* the same window and id: a new combination */
+    else hotkeys.push_back({ h, me, id, mods, vk });
+    __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&hotkey_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
+{
+    if (!hotkey_owner(h)) return FALSE;
+    tt_thread *me = tt_ensure_thread();
+    pthread_mutex_lock(&hotkey_lock);
+    for (size_t i = 0; i < hotkeys.size(); i++)
+        if (hotkeys[i].hwnd == h && hotkeys[i].id == id && (h || hotkeys[i].thread == me)) {
+            hotkeys.erase(hotkeys.begin() + (long)i);
+            __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&hotkey_lock);
+            return TRUE;
+        }
+    pthread_mutex_unlock(&hotkey_lock);
+    tt_set_last_error(1419 /* ERROR_HOTKEY_NOT_REGISTERED */);
+    return FALSE;
+}
+
 /* a key from the compositor (or SendInput): virtual key and characters from the active layout.
  * force_vk: SendInput's own virtual key (VK_NUMPAD5 stays VK_NUMPAD5 without Num Lock) */
 static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, bool repeat, uint8_t force_vk)
@@ -3166,8 +3260,9 @@ static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, b
     bool was = key_state[vk] & 0x80;
     set_key_state(vk, down);
     if (raw_on(raw_kbd_rt)) post_raw_key(scan, ext, generic_vk(vk), down);
+    bool sys = key_is_sys(vk, down);   /* also for an eaten hot key: Alt was not pressed alone */
+    if (down && hotkey_pressed(vk, repeat)) return;
     if (!w) return;
-    bool sys = key_is_sys(vk, down);
     post_key_msg(w, vk, scan, ext, down, was, sys, down ? key_chars(evdev, vk, utf32, sys) : 0);
 }
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
@@ -5624,7 +5719,7 @@ TT_EXPORTS("user32", user32,
     TT_X(GetWindowDpiHostingBehavior), TT_X(LogicalToPhysicalPointForPerMonitorDPI), TT_X(PhysicalToLogicalPointForPerMonitorDPI),
     TT_X(LogicalToPhysicalPoint), TT_X(PhysicalToLogicalPoint),
     TT_X(GetSystemMetrics), TT_X(GetSystemMetricsForDpi), TT_X(SystemParametersInfoW), TT_X(SystemParametersInfoA), TT_X(SystemParametersInfoForDpi),
-    TT_X(MessageBeep),
+    TT_X(MessageBeep), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
     TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx), TT_X(SetWinEventHook), TT_X(UnhookWinEvent),
     TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
    
