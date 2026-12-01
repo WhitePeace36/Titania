@@ -930,6 +930,92 @@ static UINT act_duplicate_files(Package *p, bool remove)
     return ERROR_SUCCESS;
 }
 
+/* MsiPublishAssemblies / MsiUnpublishAssemblies: Win32 side-by-side assemblies (MsiAssembly rows with
+ * Attributes 1) that name no application are global: Windows hands them to SxS, which keeps each in
+ * C:\Windows\WinSxS\<key>\ with its manifest in WinSxS\Manifests\<key>.manifest, where the loader
+ * looks dependencies up (src/actctx.cpp). <key> is <arch>_<name>_<token>_<version>_<language>_<hash>,
+ * lowercase; publisher policies (type win32-policy) are assemblies too, their manifest the .policy
+ * file. Packages for Vista and later (the VC++ 2005/2008 runtimes' "uplevel" components) already
+ * place the files in a directory with Microsoft's key name: that name is kept. Otherwise the
+ * files move from the component's directory into one with a hash of our own, which nothing reads:
+ * lookups match the identity. .NET assemblies (Attributes 0: the GAC) and private ones
+ * (File_Application) are left to InstallFiles. */
+static ustr lower_ascii(ustr s) { for (auto &c : s) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32); return s; }
+static UINT act_assemblies(Package *p, bool remove)
+{
+    if (!has_table(p, "MsiAssembly") || !has_table(p, "MsiAssemblyName")) return ERROR_SUCCESS;
+    std::vector<Ptr<Record>> rows;
+    query(p, "SELECT `Component_`, `File_Manifest`, `File_Application`, `Attributes` FROM `MsiAssembly`", rows);
+    ustr sxs = with_bs(p->prop(u"WindowsFolder")) + u"winsxs\\";
+    for (auto &r : rows) {
+        auto c = p->comps.find(r->str(1));
+        if (c == p->comps.end() || !r->null(3) || r->null(4) || r->integer(4) != 1) continue;
+        if (remove ? !really_remove(p, c->second) : c->second.action != IS_LOCAL) continue;
+        std::map<ustr, ustr> id;
+        std::vector<Ptr<Record>> names;
+        Ptr<Record> prm(new Record(1));
+        prm->f[1] = Field::of(c->first);
+        if (p->db->run(u"SELECT `Name`, `Value` FROM `MsiAssemblyName` WHERE `Component_` = ?", prm.get(), &names)) continue;
+        for (auto &n : names) id[lower_ascii(n->str(1))] = n->str(2);
+        if (id[u"name"].empty() || id[u"version"].empty()) { p->log("Assembly of component %s has no name or version: not published", u8(c->first).c_str()); continue; }
+        ustr lang = id[u"language"].empty() || id[u"language"] == u"*" || lower_ascii(id[u"language"]) == u"neutral" ? ustr(u"none") : id[u"language"];
+        ustr stem = lower_ascii(id[u"processorarchitecture"].empty() ? ustr(u"x86") : id[u"processorarchitecture"]) + u"_" + lower_ascii(id[u"name"]) + u"_" +
+                    lower_ascii(id[u"publickeytoken"].empty() ? ustr(u"none") : id[u"publickeytoken"]) + u"_" + id[u"version"] + u"_" + lower_ascii(lang) + u"_";
+        /* the component's own directory, when the package names it as WinSxS does */
+        ustr cdir = p->target_path(c->second.dir), key;
+        {
+            ustr d = cdir;
+            while (ends_with_bs(d)) d.pop_back();
+            size_t bs = d.rfind(u'\\');
+            ustr leaf = bs == ustr::npos ? d : d.substr(bs + 1);
+            if (leaf.size() > stem.size() && lower_ascii(leaf.substr(0, stem.size())) == stem && lower_ascii(with_bs(d.substr(0, bs == ustr::npos ? 0 : bs))) == lower_ascii(sxs)) key = leaf;
+        }
+        bool in_place = !key.empty();
+        if (!in_place) {
+            uint64_t h = 1469598103934665603ull;
+            for (char16_t ch : stem) { h ^= ch; h *= 1099511628211ull; }
+            char hex[20]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+            key = stem + S(hex);
+        }
+        ustr adir = sxs + key + u"\\", manifest = sxs + u"Manifests\\" + key + u".manifest";
+        ustr mkey = r->str(2);
+        std::vector<std::pair<ustr, ustr>> copies;   /* installed file -> its place in the assembly directory */
+        ustr msrc;
+        for (auto &f : p->files) {
+            if (f.comp != c->first) continue;
+            if (f.key == mkey) msrc = f.target;
+            if (!in_place) copies.emplace_back(f.target, adir + f.name);
+        }
+        if (remove) {
+            schedule(p, [p, manifest, copies, adir]() {
+                delete_file(p, manifest);
+                for (auto &cp : copies) delete_file(p, cp.second);
+                if (!copies.empty()) { std::string u = unix_path(adir); if (!u.empty()) rmdir(u.c_str()); }
+                return (UINT)ERROR_SUCCESS;
+            });
+            continue;
+        }
+        if (msrc.empty()) { p->log("Assembly %s: no manifest file (%s): not published", u8(key).c_str(), u8(mkey).c_str()); continue; }
+        schedule(p, [p, sxs, adir, manifest, copies, msrc, key]() {
+            auto copy = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
+            auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
+            make_dirs(sxs + u"Manifests\\");
+            if (!file_exists(msrc)) return (UINT)ERROR_SUCCESS;   /* InstallFiles kept what is there (same version): published before */
+            if (!copy(wc(msrc), wc(manifest), FALSE)) { p->log("Assembly %s: cannot write its manifest %s", u8(key).c_str(), u8(manifest).c_str()); return (UINT)E_FUNCTION_FAILED; }
+            /* a global assembly's files live in WinSxS only: they leave the component's directory */
+            if (!copies.empty()) make_dirs(adir);
+            for (auto &cp : copies)
+                if (file_exists(cp.first) && !move(wc(cp.first), wc(cp.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+                    p->log("Assembly %s: cannot move %s", u8(key).c_str(), u8(cp.first).c_str());
+                    return (UINT)E_FUNCTION_FAILED;
+                }
+            p->log("Assembly %s published", u8(key).c_str());
+            return (UINT)ERROR_SUCCESS;
+        });
+    }
+    return ERROR_SUCCESS;
+}
+
 static UINT act_create_folders(Package *p, bool remove)
 {
     if (!has_table(p, "CreateFolder")) return ERROR_SUCCESS;
@@ -1697,11 +1783,11 @@ UINT Package::do_action(const ustr &a)
     static const char *const nothing[] = {
         "CostInitialize", "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
         "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
-        "InstallSFPCatalogFile", "BindImage", "MsiPublishAssemblies", "MsiUnpublishAssemblies", "PublishComponents", "UnpublishComponents", "DisableRollback",
+        "InstallSFPCatalogFile", "BindImage", "PublishComponents", "UnpublishComponents", "DisableRollback",
         "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC", "InstallServices", "StartServices", "StopServices", "DeleteServices",
         "MsiConfigureServices", "RegisterComPlus", "UnregisterComPlus", "RegisterClassInfo", "UnregisterClassInfo", "RegisterProgIdInfo", "UnregisterProgIdInfo",
         "RegisterExtensionInfo", "UnregisterExtensionInfo", "RegisterMIMEInfo", "UnregisterMIMEInfo", "RegisterTypeLibraries", "UnregisterTypeLibraries",
-        "SelfRegModules", "SelfUnregModules", "MoveFiles", "PatchFiles", "InstallFiles_", "MsiUnpublishAssemblies", "CreateRegistryValues", "SetODBCFolders",
+        "SelfRegModules", "SelfUnregModules", "MoveFiles", "PatchFiles", "InstallFiles_", "CreateRegistryValues", "SetODBCFolders",
         "LaunchConditions_", "MsiProcessDrivers", "MsiRemoveDrivers", "ScheduleReboot_", "Rollback", "RollbackCleanup", "ForceReboot_", "SelfRegModules_",
         "RemoveDuplicateFiles_", "InstallExecuteAgain_", "SxsInstallCA", nullptr };
     ustr pc;
@@ -1727,6 +1813,8 @@ UINT Package::do_action(const ustr &a)
     if (a == u"RemoveFiles") return act_remove_files(this);
     if (a == u"DuplicateFiles") return act_duplicate_files(this, false);
     if (a == u"RemoveDuplicateFiles") return act_duplicate_files(this, true);
+    if (a == u"MsiPublishAssemblies") return act_assemblies(this, false);
+    if (a == u"MsiUnpublishAssemblies") return act_assemblies(this, true);
     if (a == u"CreateFolders") return act_create_folders(this, false);
     if (a == u"RemoveFolders") return act_create_folders(this, true);
     if (a == u"WriteRegistryValues") return act_write_registry(this);

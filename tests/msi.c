@@ -876,7 +876,9 @@ static void *DIAMONDAPI fdi_alloc(ULONG n) { return HeapAlloc(GetProcessHeap(), 
 static void DIAMONDAPI fdi_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
 static INT_PTR DIAMONDAPI fdi_open(char *name, int flags, int mode) { return _open(name, _O_BINARY | _O_RDONLY); }
 static UINT DIAMONDAPI fdi_read(INT_PTR h, void *b, UINT n) { return (UINT)_read((int)h, b, n); }
-static UINT DIAMONDAPI fdi_write(INT_PTR h, void *b, UINT n) { if (h >= 1000) { fdi_sizes[h - 1000] += n; return n; } return (UINT)_write((int)h, b, n); }
+static unsigned fdi_sums[64];   /* FNV-1a of what each file got */
+static unsigned fnv(unsigned h, const void *b, UINT n) { const unsigned char *p = b; while (n--) { h ^= *p++; h *= 16777619u; } return h; }
+static UINT DIAMONDAPI fdi_write(INT_PTR h, void *b, UINT n) { if (h >= 1000) { fdi_sizes[h - 1000] += n; fdi_sums[h - 1000] = fnv(fdi_sums[h - 1000], b, n); return n; } return (UINT)_write((int)h, b, n); }
 static int DIAMONDAPI fdi_close(INT_PTR h) { return h >= 1000 ? 0 : _close((int)h); }
 static LONG DIAMONDAPI fdi_seek(INT_PTR h, LONG d, int t) { return _lseek((int)h, d, t); }
 static INT_PTR DIAMONDAPI fdi_notify(FDINOTIFICATIONTYPE t, PFDINOTIFICATION n)
@@ -914,7 +916,143 @@ static void test_fdi(void)
     CHECK(!strcmp(fdi_out[4], "f_small") && fdi_sizes[4] == 33);
     CHECK(!FDICopy(h, "no_such.cab", pathbuf, 0, fdi_notify, NULL, NULL));
     CHECK(erf.fError && erf.erfOper == FDIERROR_CABINET_NOT_FOUND);
+    /* an LZX folder (bug: "not supported"; the cabinets of the VC++ 2005-2010 redistributables are LZX): verbatim,
+     * aligned-offset and uncompressed blocks over four frames, with E8 translation; byte for byte the original */
+    fdi_files = fdi_closed = 0; memset(fdi_sizes, 0, sizeof fdi_sizes);
+    for (int i = 0; i < 64; i++) fdi_sums[i] = 2166136261u;
+    memset(&erf, 0, sizeof erf);
+    CHECK(FDICopy(h, "msi_lzx.cab", pathbuf, 0, fdi_notify, NULL, NULL));
+    CHECK(fdi_files == 2 && !strcmp(fdi_out[0], "f_lzx_big") && fdi_sizes[0] == 100000 && !strcmp(fdi_out[1], "f_lzx_small") && fdi_sizes[1] == 30);
+    {
+        char ref[MAX_PATH]; snprintf(ref, MAX_PATH, "%s\\msi_lzx.bin", dir);
+        static char buf[100000];
+        int rf = _open(ref, _O_BINARY | _O_RDONLY);
+        int got = rf >= 0 ? _read(rf, buf, sizeof buf) : -1;
+        if (rf >= 0) _close(rf);
+        CHECK(got == 100000 && fnv(2166136261u, buf, 100000) == fdi_sums[0]);
+        CHECK(fnv(2166136261u, "small file after the big one\r\n", 30) == fdi_sums[1]);
+    }
+    /* its last data block cut short: an error, not invented data */
+    memset(&erf, 0, sizeof erf);
+    CHECK(!FDICopy(h, "msi_lzx_bad.cab", pathbuf, 0, fdi_notify, NULL, NULL));
+    CHECK(erf.fError && erf.erfOper == FDIERROR_CORRUPT_CABINET);
     CHECK(FDIDestroy(h));
+}
+
+/* ------------------------------------------------------------------ side-by-side assemblies */
+
+#define PRODUCT_ASM "{9A000000-0000-0000-0000-0000000000A1}"
+static void write_asm_package(const char *p)
+{
+    MSIHANDLE db;
+    char cab[MAX_PATH];
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sql(db, "CREATE TABLE `MsiAssembly` (`Component_` CHAR(72) NOT NULL, `Feature_` CHAR(38) NOT NULL, `File_Manifest` CHAR(72), `File_Application` CHAR(72), `Attributes` SHORT PRIMARY KEY `Component_`)");
+    sql(db, "CREATE TABLE `MsiAssemblyName` (`Component_` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Value` CHAR(255) NOT NULL PRIMARY KEY `Component_`, `Name`)");
+    static const char *const props[][2] = { { "ProductCode", PRODUCT_ASM }, { "ProductName", "Titania MSI Assembly Test" }, { "ProductVersion", "1.0.0" },
+        { "Manufacturer", "Titania" }, { "ProductLanguage", "1033" }, { "ALLUSERS", "1" }, { "ARPSYSTEMCOMPONENT", "1" } };
+    for (unsigned i = 0; i < sizeof props / sizeof props[0]; i++) sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('%s', '%s')", props[i][0], props[i][1]);
+    static const char *const dirs[][3] = { { "TARGETDIR", "", "SourceDir" }, { "ProgramFilesFolder", "TARGETDIR", "." }, { "ASMDIR", "ProgramFilesFolder", "TTASM" },
+        { "WindowsFolder", "TARGETDIR", "." }, { "WINSXS", "WindowsFolder", "winsxs" },
+        { "UPDIR", "WINSXS", "x86_titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_1122334455667788" },
+        { "POLDIR", "WINSXS", "x86_policy.2.0.titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_8877665544332211" } };
+    for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++)
+        sqlf(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('%s', '%s', '%s')", dirs[i][0], dirs[i][1], dirs[i][2]);
+    static const char *const comps[][2] = { { "CAsm", "ASMDIR" }, { "CUp", "UPDIR" }, { "CPol", "POLDIR" }, { "CNet", "ASMDIR" }, { "CPriv", "ASMDIR" }, { "CNoName", "ASMDIR" } };
+    sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+    for (unsigned i = 0; i < sizeof comps / sizeof comps[0]; i++) {
+        sqlf(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('%s', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8AA0%02u}', '%s', 0)", comps[i][0], i, comps[i][1]);
+        sqlf(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', '%s')", comps[i][0]);
+    }
+    static const char *const files[][3] = { { "a_dll", "CAsm", "ttasm.dll" }, { "a_man", "CAsm", "ttasm.manifest" }, { "u_dll", "CUp", "ttup.dll" }, { "u_man", "CUp", "ttup.manifest" },
+        { "p_pol", "CPol", "2.0.0.0.policy" }, { "n_dll", "CNet", "ttnet.dll" }, { "pr_dll", "CPriv", "ttpriv.dll" }, { "pr_man", "CPriv", "ttpriv.manifest" }, { "x_dll", "CNoName", "ttnoname.dll" } };
+    for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++)
+        sqlf(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('%s', '%s', '%s', 100, %u)", files[i][0], files[i][1], files[i][2], i + 1);
+    sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 9, '#msi_asm.cab')");
+    snprintf(cab, MAX_PATH, "%s\\msi_asm.cab", dir);
+    CHECKR(stream_insert(db, "msi_asm.cab", cab), 0);
+    /* global Win32 assemblies: one in an ordinary directory, one already in a WinSxS-named directory, a policy; then
+     * what is not published: a .NET assembly (Attributes 0), a private one (File_Application), one without names */
+    sql(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `Attributes`) VALUES ('CAsm', 'Main', 'a_man', 1)");
+    sql(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `Attributes`) VALUES ('CUp', 'Main', 'u_man', 1)");
+    sql(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `Attributes`) VALUES ('CPol', 'Main', 'p_pol', 1)");
+    sql(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `Attributes`) VALUES ('CNet', 'Main', 0)");
+    sql(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `File_Application`, `Attributes`) VALUES ('CPriv', 'Main', 'pr_man', 'pr_dll', 1)");
+    sql(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `Attributes`) VALUES ('CNoName', 'Main', 'x_dll', 1)");
+    static const char *const names[][3] = {
+        { "CAsm", "name", "Titania.Msi.Assembly" }, { "CAsm", "version", "1.2.3.4" }, { "CAsm", "type", "win32" }, { "CAsm", "processorArchitecture", "x86" },
+        { "CAsm", "publicKeyToken", "0123456789ABCDEF" },
+        { "CUp", "name", "Titania.Msi.Uplevel" }, { "CUp", "version", "2.0.0.0" }, { "CUp", "type", "win32" }, { "CUp", "processorArchitecture", "x86" }, { "CUp", "publicKeyToken", "0123456789abcdef" },
+        { "CPol", "name", "policy.2.0.Titania.Msi.Uplevel" }, { "CPol", "version", "2.0.0.0" }, { "CPol", "type", "win32-policy" }, { "CPol", "processorArchitecture", "x86" },
+        { "CPol", "publicKeyToken", "0123456789abcdef" },
+        { "CNet", "name", "Titania.Msi.Net" }, { "CNet", "version", "1.0.0.0" },
+        { "CPriv", "name", "Titania.Msi.Private" }, { "CPriv", "version", "1.0.0.0" }, { "CPriv", "type", "win32" }, { "CPriv", "processorArchitecture", "x86" } };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+        sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', '%s', '%s')", names[i][0], names[i][1], names[i][2]);
+    for (int i = 0; sequence[i][0]; i++)
+        if (strcmp(sequence[i][0], "SetByCA") && strcmp(sequence[i][0], "FailIfAsked") && strcmp(sequence[i][0], "SetMarkerData") && strcmp(sequence[i][0], "WriteMarker"))
+            sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiUnpublishAssemblies', '', 3400)");
+    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiPublishAssemblies', '', 4100)");
+    set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000A2}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+}
+/* the one entry of dir that matches pattern; its name into out */
+static int find_one(const char *dirp, const char *pattern, char *out)
+{
+    char pat[MAX_PATH]; snprintf(pat, MAX_PATH, "%s\\%s", dirp, pattern);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int n = 0;
+    do { if (!n++ && out) strcpy(out, fd.cFileName); } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
+/* MsiPublishAssemblies / MsiUnpublishAssemblies (bug: no-ops, so the VC++ 2005/2008 runtimes' assemblies had no
+ * manifest in WinSxS\Manifests and nothing could bind to them). The package's cabinet is LZX. */
+static void test_assemblies(void)
+{
+    char pkg[MAX_PATH], win[MAX_PATH], sxs[MAX_PATH], man[MAX_PATH], pf[MAX_PATH], p[MAX_PATH], name[MAX_PATH], text[512];
+    path(pkg, "msi_asm.msi");
+    write_asm_package(pkg);
+    GetWindowsDirectoryA(win, MAX_PATH);
+    snprintf(sxs, MAX_PATH, "%s\\winsxs", win); snprintf(man, MAX_PATH, "%s\\Manifests", sxs);
+    ExpandEnvironmentStringsA("%ProgramFiles(x86)%\\TTASM", pf, MAX_PATH);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECKR(MsiInstallProductA(pkg, ""), 0);
+    /* an assembly from an ordinary directory: its files moved into WinSxS\<key>, the manifest into Manifests\<key>.manifest;
+     * the key is lowercase with the token as given and a 16-digit hash */
+    CHECK(find_one(sxs, "x86_titania.msi.assembly_0123456789abcdef_1.2.3.4_none_*", name) == 1 && strlen(name) == strlen("x86_titania.msi.assembly_0123456789abcdef_1.2.3.4_none_") + 16);
+    snprintf(p, MAX_PATH, "%s\\%s\\ttasm.dll", sxs, name); CHECK(exists(p));
+    snprintf(p, MAX_PATH, "%s\\%s.manifest", man, name); CHECK(file_text(p, text, sizeof text) && strstr(text, "name=\"Titania.Msi.Assembly\""));
+    snprintf(p, MAX_PATH, "%s\\ttasm.dll", pf); CHECK(!exists(p));   /* not left in the component's directory */
+    /* one whose directory the package already names as WinSxS does: in place, under that name */
+    snprintf(p, MAX_PATH, "%s\\x86_titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_1122334455667788\\ttup.dll", sxs); CHECK(exists(p));
+    snprintf(p, MAX_PATH, "%s\\x86_titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_1122334455667788.manifest", man);
+    CHECK(file_text(p, text, sizeof text) && strstr(text, "name=\"Titania.Msi.Uplevel\""));
+    CHECK(find_one(sxs, "x86_titania.msi.uplevel_*", NULL) == 1);
+    /* a publisher policy is an assembly whose manifest is the .policy file */
+    snprintf(p, MAX_PATH, "%s\\x86_policy.2.0.titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_8877665544332211.manifest", man);
+    CHECK(file_text(p, text, sizeof text) && strstr(text, "win32-policy"));
+    /* not global Win32 assemblies: installed as ordinary files, nothing in Manifests */
+    snprintf(p, MAX_PATH, "%s\\ttnet.dll", pf); CHECK(exists(p));
+    snprintf(p, MAX_PATH, "%s\\ttpriv.dll", pf); CHECK(exists(p));
+    snprintf(p, MAX_PATH, "%s\\ttnoname.dll", pf); CHECK(exists(p));
+    CHECK(!find_one(man, "*titania.msi.net*", NULL) && !find_one(man, "*titania.msi.private*", NULL) && !find_one(sxs, "*titania.msi.net*", NULL));
+    /* installing again (the same version is there): still published, nothing duplicated */
+    CHECKR(MsiInstallProductA(pkg, ""), 0);
+    CHECK(find_one(sxs, "x86_titania.msi.assembly_*", NULL) == 1 && find_one(man, "x86_titania.msi.assembly_*", NULL) == 1);
+    /* removal: manifests and moved files go, the in-place files with RemoveFiles */
+    CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
+    CHECK(!find_one(man, "*titania.msi.*", NULL));
+    CHECK(!find_one(sxs, "x86_titania.msi.assembly_*", NULL));
+    snprintf(p, MAX_PATH, "%s\\x86_titania.msi.uplevel_0123456789abcdef_2.0.0.0_none_1122334455667788\\ttup.dll", sxs); CHECK(!exists(p));
+    snprintf(p, MAX_PATH, "%s\\ttnet.dll", pf); CHECK(!exists(p));
+    DeleteFileA(pkg);
 }
 
 /* ------------------------------------------------------------------ main */
@@ -972,6 +1110,7 @@ int main(int argc, char **argv)
     test_install(pkg, pkg2);
     test_files();
     test_fdi();
+    test_assemblies();
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;
