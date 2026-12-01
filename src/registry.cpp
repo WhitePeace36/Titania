@@ -951,6 +951,9 @@ void seed_defaults()
     }
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
     walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */
+    /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */
+    Key *fips = walk(m, u"System\\CurrentControlSet\\Control\\Lsa\\FipsAlgorithmPolicy", true);
+    if (!has(fips, u"Enabled")) set_dword(fips, u"Enabled", 0);
     /* present on every Windows; Chromium's DNS config watcher refuses to start without them */
     walk(m, u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", true);
     walk(m, u"System\\CurrentControlSet\\Services\\Tcpip6\\Parameters", true);
