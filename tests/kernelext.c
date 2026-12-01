@@ -2291,6 +2291,56 @@ static void test_expand_for_user(void)
     CHECK(!fa(NULL, "x%TTXENV%y", a, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(fa(NULL, "x%TTXENV%y", a, 6) && !strcmp(a, "xabcy"));
     SetEnvironmentVariableW(L"TTXENV", NULL);
+/* CreateFileMapping(SEC_IMAGE): views of a PE file laid out as an image.
+ * Bug: SEC_IMAGE was ignored and the view was the flat file; the .NET runtime read garbage metadata
+ * from mscorlib.dll at its RVAs ("mscorlib.dll could not be opened"). */
+static const char sec_image_marker[] = "sec-image-marker-5309";
+static const char *const sec_image_ptr = sec_image_marker;   /* a relocated pointer in the image */
+static void test_sec_image(void)
+{
+    char self[MAX_PATH];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    HANDLE f = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    SetLastError(0xdeadbeef);
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
+    CHECK(m != NULL && GetLastError() == 0);
+    CloseHandle(f);   /* the section keeps the file */
+    BYTE *mod = (BYTE *)GetModuleHandleA(NULL);
+    BYTE *v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    CHECK(v != NULL && v != mod);
+    if (v) {
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(v + ((IMAGE_DOS_HEADER *)v)->e_lfanew);
+        CHECK(nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.SizeOfImage == ((IMAGE_NT_HEADERS *)(mod + ((IMAGE_DOS_HEADER *)mod)->e_lfanew))->OptionalHeader.SizeOfImage);
+        /* data at its RVA, not at its file offset */
+        size_t rva = (size_t)((const BYTE *)sec_image_marker - mod);
+        CHECK(!memcmp(v + rva, sec_image_marker, sizeof sec_image_marker));
+        /* relocated for the view's base */
+        size_t prva = (size_t)((const BYTE *)&sec_image_ptr - mod);
+        if (!(nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) && v != (BYTE *)(ULONG_PTR)nt->OptionalHeader.ImageBase)
+            CHECK(*(BYTE *const *)(v + prva) == v + rva);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(v, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == v && mbi.Protect == PAGE_READONLY);
+        CHECK(VirtualQuery(v + rva, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == v);
+        CHECK(UnmapViewOfFile(v));
+        SetLastError(0xdeadbeef);
+        CHECK(!UnmapViewOfFile(v) && GetLastError() == ERROR_INVALID_ADDRESS);   /* unmapped already */
+    }
+    CloseHandle(m);
+    /* not a PE file */
+    char tmp[MAX_PATH], name[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    GetTempFileNameA(tmp, "sim", 0, name);
+    f = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    DWORD w;
+    char junk[4096] = "MZ but nothing else";
+    WriteFile(f, junk, sizeof junk, &w, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileMappingA(f, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) == NULL && GetLastError() == ERROR_BAD_EXE_FORMAT);
+    CloseHandle(f);
+    /* no file */
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
 int main(int argc, char **argv)
@@ -2885,6 +2935,7 @@ int main(int argc, char **argv)
     test_console_ctrl();
     test_apiset_quirks_wer();
     test_unhandled_filter();
+    test_sec_image();
 
     test_expand_for_user();
     if (!fails) printf("KERNELEXT OK\n");
