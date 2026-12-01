@@ -3038,6 +3038,11 @@ static void *event_thread(void *p)
 {
     pthread_setname_np(pthread_self(), "tt-wayland");
     int fd = wl_display_get_fd(wl.display);
+    /* tests: a slow event thread (TITANIA_TEST_WL_SLOW_POLL_MS, a loaded machine): the compositor's
+     * last events and its hangup arrive in the same poll */
+    unsigned slow_poll_ms = 0;
+    if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
+        if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
     for (;;) {
         tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
@@ -3047,12 +3052,17 @@ static void *event_thread(void *p)
         if (dead) break;
         warp_dispatch();   /* replies another thread's read put on the warp queue (nobody reads without us now) */
         wl_display_flush(wl.display);
+        if (slow_poll_ms) usleep(slow_poll_ms * 1000);
         struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };
         if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, -1) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl.display) < 0) break; }
         else wl_display_cancel_read(wl.display);
-        if (fds[0].revents & (POLLERR | POLLHUP)) break;
-        wl_display_dispatch_pending(wl.display);
+        /* the compositor's last events (a protocol error is sent just before the hangup) are
+         * dispatched before leaving: the error is only set when its event is dispatched (bug: a
+         * hangup in the same poll as the error event left "Wayland connection lost" without the
+         * cause, wl_display_get_error() 0) */
+        int pending = wl_display_dispatch_pending(wl.display);
+        if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
             uint64_t n; if (read(wl.repeat_fd, &n, sizeof n) == sizeof n && wl.repeat_key) key_event(wl.repeat_key, true, true);
