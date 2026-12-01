@@ -296,9 +296,11 @@ $(BUILD)/tests/vcredist_fake.exe: tests/vcredist_fake.c tests/vcredist_fake.rc |
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/vcredist_fake_rc.o $(TEST_LIBS)
 # the loader asking for a redistributable (tests/vcredist.sh): a program importing msvcr100.dll and msvcp100.dll, and
 # the DLL the stand-in installer installs under those names (in a directory of its own: not found next to the program)
-$(BUILD)/tests/redist_import.exe: tests/redist_import.c tests/redist_fix.c | $(BUILD)/tests
+$(BUILD)/tests/redist_import.exe: tests/redist_import.c tests/redist_fix.c tests/redist_fix_dx.rc | $(BUILD)/tests
 	mkdir -p $(BUILD)/tests/redist_fix
 	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_fix/redist_fix.dll tests/redist_fix.c
+	$(WINDRES) -o $(BUILD)/tests/redist_fix/redist_fix_dx_rc.o tests/redist_fix_dx.rc
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_fix/redist_fix_dx.dll tests/redist_fix.c $(BUILD)/tests/redist_fix/redist_fix_dx_rc.o
 	printf 'LIBRARY msvcr100.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/msvcr100.def
 	printf 'LIBRARY msvcp100.dll\nEXPORTS\nredist_p\n' > $(BUILD)/tests/redist_fix/msvcp100.def
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcr100.def -l $(BUILD)/tests/redist_fix/libredist_r.a

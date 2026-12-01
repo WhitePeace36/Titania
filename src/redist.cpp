@@ -88,6 +88,28 @@ void mkdirs(const std::string &p)
     for (size_t i = 1; i < p.size(); i++) if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
     mkdir(p.c_str(), 0755);
 }
+/* a directory tree Titania made inside a prefix (an unpacked installer): unlinkat without following
+ * symbolic links, refusing anything outside drive_c/windows/temp */
+void remove_tree_at(int dfd, const char *name)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        if (DIR *d = fdopendir(fd)) {
+            while (struct dirent *de = readdir(d)) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                if (unlinkat(fd, de->d_name, 0)) remove_tree_at(fd, de->d_name);
+            }
+            closedir(d);
+        } else close(fd);
+    }
+    unlinkat(dfd, name, AT_REMOVEDIR);
+}
+void remove_tree(const std::string &path)
+{
+    size_t at = path.find("/drive_c/windows/temp/");
+    if (at == std::string::npos || path.find("/..") != std::string::npos || path.size() <= at + 22) return;
+    remove_tree_at(AT_FDCWD, path.c_str());
+}
 bool read_text(const std::string &path, std::string &out)
 {
     out.clear();
@@ -412,8 +434,10 @@ const Root ROOTS[] = {
  *             it has one, is the installed version
  *   CHK_FILE  a = a file in the architecture's system directory (system32 / SysWOW64)
  *   CHK_SXS   a = a side-by-side assembly ("microsoft.vc90.crt") of at least the entry's version in
- *             C:\windows\winsxs, with its manifest in winsxs\Manifests; b = a file it must hold */
-enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS };
+ *             C:\windows\winsxs, with its manifest in winsxs\Manifests; b = a file it must hold
+ *   CHK_FILEVER a = a file in the architecture's system directory with a FileVersion of at least b; the
+ *             first such check's file version is the installed version */
+enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER };
 struct Check { CheckKind kind; const char *a, *b; };
 struct Source { const char *url, *sha256; };   /* sha256: NULL for a link whose target changes */
 
@@ -438,6 +462,9 @@ struct Entry {
     const char *fallback;    /* what programs do without it (the failure message) */
     const char *retry;       /* the command that retries, before the prefix */
     const char *min_version = nullptr;   /* an unpinned installer must be at least this version */
+    bool all_archs = false;  /* the one installer (src[1], a 32-bit program) installs both architectures: run once, checked for x64 and x86 */
+    const char *tmpdir = nullptr;   /* an archive that only unpacks: its directory under C:\windows\temp (%TMP% in args), removed before and after */
+    const char *then = nullptr;     /* and the setup program in it to run next, with its arguments ("DXSETUP.exe /silent") */
 };
 
 const Entry ENTRIES[] = {
@@ -497,6 +524,24 @@ const Entry ENTRIES[] = {
       { { CHK_REG, "software\\microsoft\\visualstudio\\12.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr120.dll", nullptr },
         { CHK_FILE, "msvcp120.dll", nullptr }, { CHK_FILE, "mfc120.dll", nullptr } },
       "vc2013", "redist-vc2013", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2013" },
+    /* The DirectX End-User Runtime (June 2010, the last one): D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.0-2.7, XACT,
+     * X3DAudio, XAPOFX, XInput 1.1-1.3. One 32-bit package (a WEXTRACT archive around DXSETUP.exe) installs the x64 and
+     * the x86 DLLs. Microsoft re-signed the file in 2025 (SHA-2, Root 2011); the pin is that file. XInput is not a
+     * trigger: Titania's builtin xinput serves those names (src/loader.cpp, builtin-only), see ARCHITECTURE.md. */
+    { "directx", "Microsoft DirectX End-User Runtime (June 2010)", "the Microsoft DirectX End-User Runtime", "Microsoft's DirectX End-User Runtime (June 2010)", "9.29.952.3111",
+      { { nullptr, nullptr },
+        { "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe",
+          "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b" } },
+      ROOT_MS_2011, "/O=Microsoft Corporation",
+      "d3dx9_* d3dx10 d3dx10_* d3dx11_* d3dcsx_42 d3dcsx_43 d3dcompiler_33 d3dcompiler_34 d3dcompiler_35 d3dcompiler_36 d3dcompiler_37 "
+      "d3dcompiler_38 d3dcompiler_39 d3dcompiler_40 d3dcompiler_41 d3dcompiler_42 d3dcompiler_43 xactengine2_* xactengine3_* "
+      "xaudio2_0 xaudio2_1 xaudio2_2 xaudio2_3 xaudio2_4 xaudio2_5 xaudio2_6 xaudio2_7 x3daudio1_0 x3daudio1_1 x3daudio1_2 x3daudio1_3 "
+      "x3daudio1_4 x3daudio1_5 x3daudio1_6 x3daudio1_7 xapofx1_0 xapofx1_1 xapofx1_2 xapofx1_3 xapofx1_4 xapofx1_5",
+      "/Q /T:%TMP% /C", nullptr, false, false,
+      { { CHK_FILEVER, "d3dx9_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "d3dx10_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "d3dx11_43.dll", "9.29.952.3111" },
+        { CHK_FILEVER, "d3dcompiler_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "xaudio2_7.dll", "9.29.1962.0" }, { CHK_FILEVER, "xactengine3_7.dll", "9.29.1962.0" } },
+      "directx_Jun2010_redist", "redist-directx", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist directx", nullptr, true,
+      "redist-directx", "DXSETUP.exe /silent" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -740,15 +785,17 @@ std::string reg_installed(const std::string &reg, const std::string &key, const 
     }
     return "";
 }
-bool file_ci(const std::string &dir, const char *name)
+/* name in dir, in any case: the file's real name, "" when there is none */
+std::string file_ci_name(const std::string &dir, const char *name)
 {
     DIR *d = opendir(dir.c_str());
-    if (!d) return false;
-    bool found = false;
-    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, name)) { found = true; break; }
+    if (!d) return "";
+    std::string found;
+    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, name)) { found = de->d_name; break; }
     closedir(d);
     return found;
 }
+bool file_ci(const std::string &dir, const char *name) { return !file_ci_name(dir, name).empty(); }
 std::string sysdir(const std::string &prefix, const char *arch)
 {
     return prefix + (!strcmp(arch, "x64") ? "/drive_c/windows/system32" : "/drive_c/windows/SysWOW64");
@@ -799,6 +846,11 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             if (v != "0") version = v;
         } else if (c.kind == CHK_FILE) {
             if (!file_ci(sysdir(prefix, ARCHS[ai]), c.a)) return false;
+        } else if (c.kind == CHK_FILEVER) {
+            std::string dir = sysdir(prefix, ARCHS[ai]), n = file_ci_name(dir, c.a);
+            std::string v = n.empty() ? "" : pe_version(dir + "/" + n);
+            if (v.empty() || version_cmp(v, c.b) < 0) return false;
+            if (version.empty()) version = v;
         } else if (c.kind == CHK_SXS) {
             std::string v = sxs_installed(prefix, ARCHS[ai], c.a, c.b);
             if (v.empty() || (e.version && version_cmp(v, e.version) < 0)) return false;
@@ -850,10 +902,15 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     std::string logname = std::string(e.state_stem) + "_" + arch + ".log";
     std::string winlog = "C:\\windows\\temp\\" + logname, unixlog = prefix + "/drive_c/windows/temp/" + logname;
     std::vector<std::string> a = { self, "--", inst.path };
+    std::string wtmp = e.tmpdir ? std::string("C:\\windows\\temp\\") + e.tmpdir : "", utmp = e.tmpdir ? prefix + "/drive_c/windows/temp/" + e.tmpdir : "";
+    if (e.tmpdir) remove_tree(utmp);
     for (const char *p = e.args; *p;) {
         const char *sp = strchr(p, ' ');
         size_t n = sp ? (size_t)(sp - p) : strlen(p);
-        if (n) a.emplace_back(p, n);
+        std::string arg(p, n);
+        size_t at = arg.find("%TMP%");
+        if (at != std::string::npos) arg.replace(at, 5, wtmp);
+        if (n) a.push_back(arg);
         p += n + (sp ? 1 : 0);
     }
     if (e.log_opt) { a.push_back(e.log_opt); a.push_back(winlog); }
@@ -903,10 +960,32 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
             if ((code & 255) == (unsigned long)rc) rc = (int)code;
         }
     }
+    /* an archive that unpacked: now the setup program in it, then the files go */
+    if (e.then && rc == 0) {
+        std::string t = e.then, exe = t.substr(0, t.find(' '));
+        std::vector<std::string> b = { self, "--", utmp + "/" + exe };
+        for (size_t p = t.find(' '); p != std::string::npos;) {
+            size_t q = t.find(' ', p + 1);
+            std::string arg = t.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+            if (!arg.empty()) b.push_back(arg);
+            p = q;
+        }
+        if (!is_file(b[2])) {
+            remove_tree(utmp);
+            why = std::string(arch) + " installer did not unpack " + exe;
+            return false;
+        }
+        out.say("%s: running %s", arch, e.then);
+        RunOpts o2 = o;   /* the archive's verbatim command line is not the setup program's */
+        o2.set_env.erase(std::remove_if(o2.set_env.begin(), o2.set_env.end(), [](const std::string &v) { return !v.compare(0, 17, "TITANIA_RAW_ARGS="); }), o2.set_env.end());
+        rc = run(b, o2);
+    }
+    if (e.tmpdir) remove_tree(utmp);
     /* without such a log the low 8 bits are all there is: 3010, 1641 and 1638 arrive as 194, 105 and 102 */
     bool ok_code = rc == 0 || rc == 3010 || rc == 1641 || rc == 1638 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255) || rc == (1638 & 255)));
     std::string iv;
     bool there = checks_ok(e, prefix, ai, iv);
+    if (there && e.all_archs) { std::string iv2; there = checks_ok(e, prefix, 1 - ai, iv2); }   /* one installer for both: both must be there */
     if (!ok_code) {
         if (rc == 128 + SIGKILL) why = std::string(arch) + " installer timed out";
         else if (rc == 2) why = std::string(arch) + " installer could not start (it is a 32-bit program: is Titania's 32-bit runtime installed?)";
@@ -1008,11 +1087,16 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     std::string versions;
     for (int i = 0; i < 2 && ok; i++) {
         if (!e.src[i].url) continue;
-        std::string have;
-        if (checks_ok(e, prefix, i, have) && !have.empty() && !inst[i].version.empty() && version_cmp(have, inst[i].version) >= 0) {
-            out.say("%s: %s is already installed", ARCHS[i], short_version(have).c_str());
-        } else ok = install_one(e, prefix, i, inst[i], out, !fg, why);
-        if (ok) { checks_ok(e, prefix, i, have); versions += std::string(versions.empty() ? "" : ", ") + ARCHS[i] + " " + short_version(have); }
+        std::string have, have2;
+        bool there = checks_ok(e, prefix, i, have) && !have.empty() && !inst[i].version.empty() && version_cmp(have, inst[i].version) >= 0;
+        if (there && e.all_archs) there = checks_ok(e, prefix, 1 - i, have2) && !have2.empty() && version_cmp(have2, inst[i].version) >= 0;
+        if (there) out.say("%s: %s is already installed", e.all_archs ? "x64 and x86" : ARCHS[i], short_version(have).c_str());
+        else ok = install_one(e, prefix, i, inst[i], out, !fg, why);
+        for (int a = 0; a < 2 && ok; a++) {
+            if (a != i && !e.all_archs) continue;
+            checks_ok(e, prefix, a, have);
+            versions += std::string(versions.empty() ? "" : ", ") + ARCHS[a] + " " + short_version(have);
+        }
     }
     st.time = time(nullptr);
     if (ok) {

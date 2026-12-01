@@ -8,6 +8,10 @@
  *   vc2005/vc2008.<arch>  the Microsoft.VC80/VC90.CRT and .MFC side-by-side assemblies in C:\windows\winsxs with their
  *                         manifests in winsxs\Manifests; vc2008 wants /q, vc2005 /q:a /c:"msiexec /i vcredist.msi /qn"
  * The DLLs are copies of VCFAKE_DLL (a Windows path) when that is set, else of this program.
+ *   directx_Jun2010_redist.x86.exe  the DirectX June 2010 package (a WEXTRACT archive): wants /Q /T:<dir> /C and puts
+ *                         itself into <dir> as DXSETUP.exe; that one wants /silent and puts d3dx9_43, d3dx10_43,
+ *                         d3dx11_43, d3dcompiler_43, xaudio2_7 and xactengine3_7 into system32 (redirection off, as
+ *                         DXSETUP does from its 32-bit process) and SysWOW64. DXFAKE_NOSETUP=1: unpack nothing.
  * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
  * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
  * (C:\<id>fake_<arch>.txt for the others).
@@ -29,6 +33,43 @@ int main(int argc, char **argv)
     char self[MAX_PATH], src[MAX_PATH], cl[1024] = "";
     GetModuleFileNameA(NULL, self, MAX_PATH);
     const char *base = strrchr(self, '\\') ? strrchr(self, '\\') + 1 : self;
+    if (!_strnicmp(base, "directx_Jun2010_redist", 22) || !_stricmp(base, "DXSETUP.exe")) {
+        FILE *f;
+        char ev[16];
+        for (int i = 1; i < argc; i++) { strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " "); }
+        if ((f = fopen("C:\\directxfake.txt", "a"))) { fprintf(f, "%s: %s\n", base, cl); fclose(f); }
+        if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
+        if (_stricmp(base, "DXSETUP.exe")) {   /* the archive: /Q /T:<dir> /C */
+            const char *dir = NULL;
+            int q = 0, c = 0;
+            for (int i = 1; i < argc; i++) {
+                q |= !strcmp(argv[i], "/Q"); c |= !strcmp(argv[i], "/C");
+                if (!strncmp(argv[i], "/T:", 3)) dir = argv[i] + 3;
+            }
+            if (!q || !c || !dir) return 1;
+            if (GetEnvironmentVariableA("DXFAKE_NOSETUP", ev, sizeof ev)) return 0;
+            char dst[MAX_PATH];
+            CreateDirectoryA(dir, NULL);
+            snprintf(dst, sizeof dst, "%s\\DXSETUP.exe", dir);
+            return CopyFileA(self, dst, FALSE) ? 0 : 2;
+        }
+        if (argc != 2 || strcmp(argv[1], "/silent")) return -9 & 255;
+        if (!GetEnvironmentVariableA("VCFAKE_DLL", src, sizeof src)) strcpy(src, self);
+        static const char *const dlls[] = { "d3dx9_43.dll", "d3dx10_43.dll", "d3dx11_43.dll", "D3DCompiler_43.dll", "XAudio2_7.dll", "xactengine3_7.dll" };
+        BOOL (WINAPI *dis)(void **) = (BOOL (WINAPI *)(void **))GetProcAddress(GetModuleHandleA("kernel32"), "Wow64DisableWow64FsRedirection");
+        BOOL (WINAPI *rev)(void *) = (BOOL (WINAPI *)(void *))GetProcAddress(GetModuleHandleA("kernel32"), "Wow64RevertWow64FsRedirection");
+        for (int d = 0; d < 2; d++)
+            for (int i = 0; i < 6; i++) {
+                char dst[MAX_PATH];
+                void *old = NULL;
+                snprintf(dst, sizeof dst, "C:\\windows\\%s\\%s", d ? "SysWOW64" : "system32", dlls[i]);
+                if (!d && dis) dis(&old);
+                BOOL ok = CopyFileA(src, dst, FALSE);
+                if (!d && dis) rev(old);
+                if (!ok) return -9 & 255;
+            }
+        return 0;
+    }
     const char *arch = strstr(base, "x86") ? "x86" : "x64";
     int year = !strncmp(base, "vc20", 4) ? atoi(base + 2) : 2015;
     int ver = year == 2005 ? 80 : year == 2008 ? 90 : year == 2010 ? 100 : year == 2012 ? 110 : year == 2013 ? 120 : 140;
@@ -105,6 +146,10 @@ int main(int argc, char **argv)
     RegSetValueExA(k, "Version", 0, REG_SZ, (BYTE *)vs, (DWORD)strlen(vs) + 1);
     RegCloseKey(k);
     const char *dir = !strcmp(arch, "x64") ? "C:\\windows\\system32" : "C:\\windows\\SysWOW64";
+    /* a 32-bit build of this program installing the x64 runtime: Windows Installer writes the real system32 */
+    void *wow_old = NULL;
+    BOOL (WINAPI *wow_dis)(void **) = (BOOL (WINAPI *)(void **))GetProcAddress(GetModuleHandleA("kernel32"), "Wow64DisableWow64FsRedirection");
+    if (!strcmp(arch, "x64") && wow_dis) wow_dis(&wow_old);
     const char *dlls[3] = { ver == 140 ? "msvcp140.dll" : "msvcp%d.dll", ver == 140 ? "vcruntime140.dll" : "msvcr%d.dll", ver == 140 ? NULL : "mfc%d.dll" };
     for (int i = 0; i < 3 && dlls[i]; i++) {
         char n[32], dst[MAX_PATH]; snprintf(n, sizeof n, dlls[i], ver);

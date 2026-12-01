@@ -228,7 +228,7 @@ for id in vc2005 vc2008 vc2010 vc2012 vc2013; do
     ck "$id: another file than the pinned one is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/$id.x64.exe" ] && [ ! -e "$P2/drive_c/${id}fake_x64.txt" ]'
 done
 out=$("$R" --list-redist "$P" 2>&1)
-ck "--list-redist: all six, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 6 ] && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
+ck "--list-redist: all seven, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 7 ] && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
     printf "%s" "$out" | grep -q "^vc2015 .*: not installed$"'
 leg vc2010 "$T/leg5"
 
@@ -346,6 +346,66 @@ out=$(runp "$P" redist_sxs.exe msvcr90.dll redist_r)
 ck "msvcr90.dll through the manifest: the assembly's file, not the builtin" 'printf "%s" "$out" | grep -qi "^LOADED msvcr90.dll native C:.windows.winsxs" && printf "%s" "$out" | grep -q "redist_r=100"'
 out=$(runp "$P" redist_load.exe msvcr90.dll)
 ck "msvcr90.dll without a manifest: the builtin" 'printf "%s" "$out" | grep -q "^LOADED msvcr90.dll builtin"'
+
+# the DirectX End-User Runtime (entry directx): one 32-bit package for both architectures, an archive that unpacks
+# (/Q /T:<dir> /C) and the DXSETUP.exe in it (/silent); checked by the file versions of its DLLs in both directories
+export VCFAKE_DLL="Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix_dx.dll" | tr / '\\')"
+dx() { _p=$1; shift; env "TITANIA_REDIST_URL_DIRECTX_X86=file://$S/good.exe" TITANIA_REDIST_SHA256_DIRECTX_X86=- "$@" "$R" --install-redist directx "$_p" >"$T/out" 2>&1; }
+dxdlls() { for _d in system32 SysWOW64; do for _f in d3dx9_43.dll d3dx10_43.dll d3dx11_43.dll D3DCompiler_43.dll XAudio2_7.dll xactengine3_7.dll; do
+    [ -f "$1/drive_c/windows/$_d/$_f" ] || return 1; done; done; }
+export XDG_CACHE_HOME=$T/dxcache; C=$XDG_CACHE_HOME/titania/redist   # a cache of its own: the counts at the end stay
+mkdir -p "$T/nowine"; export TITANIA_WINE_DLLS=$T/nowine   # no system Wine's d3dx9 in the way
+rm -rf "$C"; P=$T/dx1; oldp "$P"
+dx "$P"; rc=$?
+ck "directx installs both architectures from one installer" '[ $rc -eq 0 ] && grep -q "DirectX End-User Runtime is installed (x64 9.29.1962, x86 9.29.1962)" "$T/out" && lstate "$P" directx installed && dxdlls "$P" || cat "$T/out"'
+ck "directx: the archive unpacks into C:\windows\temp, DXSETUP.exe /silent runs, the unpacked files go" 'grep -q "^directx_Jun2010_redist.x86.exe: /Q /T:C:.windows.temp.redist-directx /C .$" "$P/drive_c/directxfake.txt" &&
+    grep -q "^DXSETUP.exe: /silent .$" "$P/drive_c/directxfake.txt" && [ ! -e "$P/drive_c/windows/temp/redist-directx" ] && [ -f "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$C/directx_Jun2010_redist.x64.exe" ]'
+ck "directx: one download, one install (no x64 installer)" '[ "$(grep -c "downloading" "$T/out")" -eq 1 ] && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 1 ]'
+dx "$P"; rc=$?
+ck "directx: a second run finds both architectures and installs nothing" '[ $rc -eq 0 ] && grep -q "x64 and x86: 9.29.1962 is already installed" "$T/out" && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 1 ]'
+rm -f "$P/drive_c/windows/SysWOW64/d3dx11_43.dll"
+dx "$P"; rc=$?
+ck "directx: one DLL of one architecture missing: installed again" '[ $rc -eq 0 ] && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 2 ] && dxdlls "$P"'
+P=$T/dx2; oldp "$P"
+dx "$P" DXFAKE_NOSETUP=1; rc=$?
+ck "directx: an archive without DXSETUP.exe is a failure with its reason" '[ $rc -ne 0 ] && grep -q "x86 installer did not unpack DXSETUP.exe" "$T/out" && lstate "$P" directx failed && [ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
+dx "$P" VCFAKE_EXIT=247; rc=$?
+ck "directx: DXSETUP failing (-9) is a failure" '[ $rc -ne 0 ] && grep -q "x86 installer failed with exit code 247" "$T/out" && ! dxdlls "$P"'
+dx "$P" "VCFAKE_DLL=Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" | tr / '\\')"; rc=$?
+ck "directx: DLLs without (or below) the June 2010 file versions do not count" '[ $rc -ne 0 ] && grep -q "installer exited with 0 but the runtime is not registered" "$T/out"'
+rm -rf "$C"; P=$T/dx3; oldp "$P"
+env "TITANIA_REDIST_URL_DIRECTX_X86=file://$S/good.exe" "$R" --install-redist directx "$P" >"$T/out" 2>&1; rc=$?
+ck "directx: the pin is in force (another file than Microsoft's June 2010 package is refused)" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$P/drive_c/directxfake.txt" ]'
+# the loader: d3dx9_43 has no builtin (the program could not start): installed at that point; xaudio2_7 and
+# d3dcompiler_43 have builtins: those serve now and the install runs in the background
+export TITANIA_REDIST_URL_DIRECTX_X86="file://$S/good.exe" TITANIA_REDIST_SHA256_DIRECTX_X86=-
+P=$T/dxt1; oldp "$P"
+out=$(runp "$P" redist_load.exe D3DX9_43.dll redist_r)
+ck "LoadLibrary(d3dx9_43.dll) without the runtime: installed at that call, then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED D3DX9_43.dll native C:.windows.$ARCHDIR.d3dx9_43.dll" && printf "%s" "$out" | grep -q "redist_r=100" &&
+    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) now" "$T/err" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+P=$T/dxt2; oldp "$P"
+out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe xaudio2_7.dll)
+ck "LoadLibrary(xaudio2_7.dll): the builtin now, the runtime in the background" 'printf "%s" "$out" | grep -q "^LOADED xaudio2_7.dll builtin" &&
+    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) into this prefix in the background: xaudio2_7.dll is wanted" "$T/err"'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
+out=$(runp "$P" redist_load.exe xaudio2_7.dll redist_p)
+ck "after it: Microsoft's xaudio2_7.dll wins over the builtin" 'lstate "$P" directx installed && printf "%s" "$out" | grep -qi "^LOADED xaudio2_7.dll native C:.windows.$ARCHDIR.xaudio2_7.dll" && printf "%s" "$out" | grep -q "redist_p=101"'
+P=$T/dxt3; oldp "$P"
+for d in xinput1_3.dll xinput9_1_0.dll xaudio2_8.dll xaudio2_9.dll d3dcompiler_47.dll d3dcompiler_46.dll x3daudio1_8.dll d3dx9.dll; do
+    out=$(runp "$P" redist_load.exe $d)
+    ck "$d (a Windows DLL, or XInput: always the builtin) starts no install" '! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ]'
+done
+# Wine's PE d3dx9 (TITANIA_WINE_DLLS) has the name: a fallback below Microsoft's runtime, which installs as if
+# nothing had been found; when the install fails, Wine's copy serves
+mkdir -p "$T/winedlls"; cp "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" "$T/winedlls/d3dx9_43.dll"
+P=$T/dxt4; oldp "$P"
+out=$(TITANIA_WINE_DLLS=$T/winedlls VCFAKE_EXIT=247 runp "$P" redist_load.exe d3dx9_43.dll)
+ck "Wine's d3dx9_43.dll when the install fails" 'printf "%s" "$out" | grep -q "^LOADED d3dx9_43.dll native .*winedlls" && lstate "$P" directx failed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+P=$T/dxt5; oldp "$P"
+out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe d3dx9_43.dll)
+ck "Wine's d3dx9_43.dll does not stop the install: Microsoft's DLL afterwards" 'printf "%s" "$out" | grep -qi "^LOADED d3dx9_43.dll native C:.windows.$ARCHDIR" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+unset TITANIA_REDIST_URL_DIRECTX_X86 TITANIA_REDIST_SHA256_DIRECTX_X86
+export XDG_CACHE_HOME=$T/cache; C=$XDG_CACHE_HOME/titania/redist; unset TITANIA_WINE_DLLS
 
 # a DLL no entry knows, and names that only look like a trigger: nothing starts
 P=$T/trig7; oldp "$P"
