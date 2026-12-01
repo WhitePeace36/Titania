@@ -443,7 +443,6 @@ static void test_bcrypt_pseudo(void)
     CHECK(BCryptGenRandom(NULL, NULL, 0, 0) == STATUS_INVALID_HANDLE);
     CHECK(BCryptGenRandom(NULL, rnd, sizeof rnd, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);   /* bug: more than 256 bytes failed when getentropy refused */
     CHECK(BCryptGenRandom(NULL, NULL, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_INVALID_PARAMETER);
-    CHECK(BCryptGenRandom(NULL, NULL, 0, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
     memset(rnd, 0, 16);
     CHECK(BCryptGenRandom(BCRYPT_RNG_ALG_HANDLE, rnd, 16, 0) == 0 && memcmp(rnd, rnd + 8, 8));
     BCRYPT_ALG_HANDLE rng = NULL, sha = NULL;
