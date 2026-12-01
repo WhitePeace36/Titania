@@ -993,6 +993,19 @@ static WINAPI NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE
 
 /* ================================================================== registry */
 
+/* KEY_WOW64_32KEY/64KEY belong to advapi32/kernelbase in a native process: the kernel ignores them
+ * there (Windows' ntdll tests), and a key handle names the key it is, so a relative open below a
+ * handle of the 32-bit view is not redirected again. Only a WOW64 (here: 32-bit) process gets the
+ * redirection at the Nt level. */
+static DWORD nt_key_access(DWORD access)
+{
+#ifdef __x86_64__
+    return (access & ~(DWORD)0x0200 /* KEY_WOW64_32KEY */) | 0x0100 /* KEY_WOW64_64KEY */;
+#else
+    return access;
+#endif
+}
+
 static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, ULONG *disp)
 {
     (void)title; (void)cls;
@@ -1002,7 +1015,7 @@ static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBU
     if (st) return st;
     FN(rck, "advapi32", RegCreateKeyExW, LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
     DWORD d = 0;
-    LONG e = rck(root, (const WCHAR *)sub.c_str(), 0, NULL, opts & 1 /* REG_OPTION_VOLATILE */, access, NULL, out, &d);
+    LONG e = rck(root, (const WCHAR *)sub.c_str(), 0, NULL, opts & 1 /* REG_OPTION_VOLATILE */, nt_key_access(access), NULL, out, &d);
     if (disp) *disp = d;
     return reg_status(e);
 }
@@ -1016,9 +1029,9 @@ static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBU
     FN(rok, "advapi32", RegOpenKeyExW, LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *));
     if (sub.empty()) {   /* a handle of its own, also for a root key (RegOpenKeyEx gives back the predefined key) */
         FN(rck, "advapi32", RegCreateKeyExW, LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
-        return reg_status(rck(root, (const WCHAR *)sub.c_str(), 0, NULL, 0, access, NULL, out, NULL));
+        return reg_status(rck(root, (const WCHAR *)sub.c_str(), 0, NULL, 0, nt_key_access(access), NULL, out, NULL));
     }
-    return reg_status(rok(root, (const WCHAR *)sub.c_str(), 0, access, out));
+    return reg_status(rok(root, (const WCHAR *)sub.c_str(), 0, nt_key_access(access), out));
 }
 static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa) { return tt_NtOpenKeyEx(out, access, oa, 0); }
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)

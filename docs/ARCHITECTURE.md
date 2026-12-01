@@ -906,7 +906,8 @@ FontSubstitutes, Image File Execution Options, SystemCertificates, ...); `Softwa
 except `CLSID`, `Interface`, `DirectShow`, `Media Type` and `MediaFoundation`, which a 32-bit process
 finds in `Classes\Wow6432Node` (HKLM and `HKCU\Software\Classes`). `KEY_WOW64_32KEY`/`64KEY` pick
 the view in every open, create and delete (`RegOpenKeyEx`, `RegCreateKeyEx`, `RegDeleteKeyEx`,
-`RegGetValue`'s `RRF_SUBKEY_WOW64*`, `NtOpenKey`/`NtCreateKey`); a handle keeps its view, and an open
+`RegGetValue`'s `RRF_SUBKEY_WOW64*`, and `NtOpenKey`/`NtCreateKey` in 32-bit processes only: a 64-bit
+process's kernel ignores them, as on Windows); a handle keeps its view, and an open
 without a flag uses its parent handle's. The redirection works on the key's full path, like the
 kernel's: a relative open below a 64-bit handle is redirected too, an explicit `Wow6432Node` is the
 32-bit key in every view (and the shared key, for a shared one, in the 32-bit view), and the 64-bit

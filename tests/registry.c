@@ -872,7 +872,9 @@ static void test_wow64(void)
     CHECK_VIEW(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\TitaniaWow", KEY_WOW64_64KEY, 0);
     RegDeleteKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\TitaniaWow", KEY_WOW64_32KEY, 0);
 
-    /* NtCreateKey/NtOpenKey honour the flags too (the kernel redirects for WOW64 processes) */
+    /* NtCreateKey/NtOpenKey: the kernel redirects for WOW64 (here 32-bit) processes only; a native
+     * 64-bit process's KEY_WOW64_32KEY is kernelbase's and ignored at the Nt level (Windows' ntdll tests).
+     * Bug: a 64-bit NtCreateKey with KEY_WOW64_32KEY created the key in Wow6432Node. */
     {
         typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } US;
         typedef struct { ULONG Length; HANDLE RootDirectory; US *ObjectName; ULONG Attributes; void *SD, *SQOS; } OA;
@@ -886,13 +888,40 @@ static void test_wow64(void)
         CHECK(pNtCreateKey && pNtOpenKey && pNtDeleteKey, "Nt key functions");
         if (pNtCreateKey && pNtOpenKey && pNtDeleteKey) {
             CHECK(pNtCreateKey(&h, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &oa, 0, NULL, 0, &disp) == 0 && disp == REG_CREATED_NEW_KEY, "NtCreateKey 32");
-            CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowNt", 0, KEY_READ | KEY_WOW64_64KEY, &k) == 0, "NtCreateKey 32 went to Wow6432Node");
-            RegCloseKey(k);
-            CHECK(pNtOpenKey(&h2, KEY_READ | KEY_WOW64_64KEY, &oa) == (LONG)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */, "NtOpenKey 64: not there");
+            r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowNt", 0, KEY_READ | KEY_WOW64_64KEY, &k);
+            CHECK(PTR == 32 ? r == 0 : r == ERROR_FILE_NOT_FOUND, "NtCreateKey 32 in Wow6432Node: %ld", r);
+            if (!r) RegCloseKey(k);
+            r = pNtOpenKey(&h2, KEY_READ | KEY_WOW64_64KEY, &oa);
+            CHECK(PTR == 32 ? r == (LONG)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */ : r == 0, "NtOpenKey 64: %#lx", r);
+            if (!r) CloseHandle(h2);
+            h2 = NULL;
             CHECK(pNtOpenKey(&h2, KEY_READ | KEY_WOW64_32KEY, &oa) == 0, "NtOpenKey 32");
+            CloseHandle(h2);
             if (PTR == 32) { HANDLE h3 = NULL; CHECK(pNtOpenKey(&h3, KEY_READ, &oa) == 0, "NtOpenKey native in a 32-bit process"); CloseHandle(h3); }
             CHECK(pNtDeleteKey(h) == 0, "NtDeleteKey");
-            CloseHandle(h); CloseHandle(h2);
+            CloseHandle(h);
+            /* Classes\Wow6432Node\<shared>: 32-bit is the shared Classes key, 64-bit the literal one */
+            static WCHAR cpath[] = L"\\Registry\\Machine\\Software\\Classes\\Wow6432Node\\TitaniaWowNt";
+            US cus = { sizeof cpath - 2, sizeof cpath, cpath };
+            OA coa = { sizeof coa, NULL, &cus, 0x40, NULL, NULL };
+            h = NULL;
+            CHECK(pNtCreateKey(&h, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &coa, 0, NULL, 0, &disp) == 0, "NtCreateKey Classes\\Wow6432Node 32");
+            r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaWowNt", 0, KEY_READ | KEY_WOW64_64KEY, &k);
+            CHECK(PTR == 32 ? r == 0 : r == ERROR_FILE_NOT_FOUND, "NtCreateKey Classes\\Wow6432Node 32: shared key %ld", r);
+            if (!r) RegCloseKey(k);
+            CHECK(pNtDeleteKey(h) == 0, "NtDeleteKey Classes");
+            CloseHandle(h);
+            /* a handle of the 32-bit view (RegOpenKeyEx) names Wow6432Node: a relative Nt open is not redirected again */
+            CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software", 0, KEY_READ | KEY_WOW64_32KEY, &k32), "open Software 32");
+            put_view(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowNt", KEY_WOW64_64KEY, 32);
+            static WCHAR rel[] = L"TitaniaWowNt";
+            US rus = { sizeof rel - 2, sizeof rel, rel };
+            OA roa = { sizeof roa, k32, &rus, 0x40, NULL, NULL };
+            h2 = NULL;
+            CHECK(pNtOpenKey(&h2, KEY_READ, &roa) == 0, "relative NtOpenKey below a 32-bit handle");
+            CloseHandle(h2);
+            RegCloseKey(k32);
+            RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowNt", KEY_WOW64_64KEY, 0);
         }
     }
 
