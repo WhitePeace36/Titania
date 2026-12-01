@@ -723,6 +723,119 @@ static void test_rsa(void)
     BCryptDestroyKey(k);
 }
 
+/* ---- key derivation */
+static BCryptBuffer kbuf(ULONG type, const void *p, ULONG n) { BCryptBuffer b = { n, type, (void *)p }; return b; }
+static void test_kdf(void)
+{
+    BCRYPT_KEY_HANDLE k = NULL;
+    BYTE out[64]; ULONG n;
+    ULONGLONG iter = 1;
+    /* PBKDF2 (RFC 6070 #1); bug: BCryptKeyDerivation did not exist */
+    CHECK(!BCryptGenerateSymmetricKey(BCRYPT_PBKDF2_ALG_HANDLE, &k, NULL, 0, (UCHAR *)"password", 8, 0));
+    BCryptBuffer pb[3] = { kbuf(KDF_HASH_ALGORITHM, BCRYPT_SHA1_ALGORITHM, sizeof BCRYPT_SHA1_ALGORITHM), kbuf(KDF_SALT, "salt", 4), kbuf(KDF_ITERATION_COUNT, &iter, 8) };
+    BCryptBufferDesc pd = { BCRYPTBUFFER_VERSION, 3, pb };
+    CHECK(!BCryptKeyDerivation(k, &pd, out, 20, &n, 0) && n == 20 && hexeq(out, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"));
+    CHECK(BCryptKeyDerivation(k, &pd, NULL, 0, &n, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptKeyDerivation(k, &pd, out, 20, NULL, 0) == STATUS_INVALID_PARAMETER);
+    pd.cBuffers = 2;   /* no iteration count */
+    CHECK(BCryptKeyDerivation(k, &pd, out, 20, &n, 0) == STATUS_INVALID_PARAMETER);
+    pb[0] = kbuf(KDF_HASH_ALGORITHM, L"NOPE", 10); pd.cBuffers = 3;
+    CHECK(BCryptKeyDerivation(k, &pd, out, 20, &n, 0) == STATUS_NOT_SUPPORTED);
+    BCryptDestroyKey(k);
+    CHECK(BCryptKeyDerivation(NULL, &pd, out, 20, &n, 0) == STATUS_INVALID_HANDLE);
+    k = sym_key(BCRYPT_AES_ECB_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f");
+    CHECK(BCryptKeyDerivation(k, &pd, out, 20, &n, 0) == STATUS_INVALID_HANDLE);   /* not a KDF key */
+    BCryptDestroyKey(k);
+    /* SP 800-108 counter mode HMAC */
+    k = sym_key(BCRYPT_SP800108_CTR_HMAC_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f");
+    BCryptBuffer sb[3] = { kbuf(KDF_HASH_ALGORITHM, BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM), kbuf(KDF_LABEL, "label", 5), kbuf(KDF_CONTEXT, "context", 7) };
+    BCryptBufferDesc sd = { BCRYPTBUFFER_VERSION, 3, sb };
+    CHECK(!BCryptKeyDerivation(k, &sd, out, 32, &n, 0) && hexeq(out, 32, "f8bd45f9279c1bf8c75b06cf7ae23bf1756306dc1e3e7db1e7dc2f89f4974977"));
+    BCryptDestroyKey(k);
+    /* SP 800-56A concatenation: OtherInfo = AlgorithmID || PartyUInfo || PartyVInfo */
+    k = sym_key(BCRYPT_SP80056A_CONCAT_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f");
+    BCryptBuffer cb[4] = { kbuf(KDF_HASH_ALGORITHM, BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM), kbuf(KDF_ALGORITHMID, "\x01\x02\x03\x04", 4),
+                           kbuf(KDF_PARTYUINFO, "\x05\x06", 2), kbuf(KDF_PARTYVINFO, "\x07\x08", 2) };
+    BCryptBufferDesc cd = { BCRYPTBUFFER_VERSION, 4, cb };
+    CHECK(!BCryptKeyDerivation(k, &cd, out, 40, &n, 0) && hexeq(out, 40, "af53c729e39da95f33862a9c971c326538781b18ed1ce61eafefc42834cd076400c68199c03b20c2"));
+    cd.cBuffers = 3;   /* PartyVInfo is required */
+    CHECK(BCryptKeyDerivation(k, &cd, out, 40, &n, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(k);
+    /* HKDF (RFC 5869 A.1) */
+    BYTE ikm[22]; memset(ikm, 0x0b, 22);
+    CHECK(!BCryptGenerateSymmetricKey(BCRYPT_HKDF_ALG_HANDLE, &k, NULL, 0, ikm, 22, 0));
+    BYTE salt[13]; unhex("000102030405060708090a0b0c", salt);
+    BYTE info[10]; unhex("f0f1f2f3f4f5f6f7f8f9", info);
+    BCryptBuffer hb[1] = { kbuf(KDF_HKDF_INFO, info, 10) };
+    BCryptBufferDesc hd = { BCRYPTBUFFER_VERSION, 1, hb };
+    CHECK(BCryptKeyDerivation(k, &hd, out, 42, &n, 0) == STATUS_INVALID_PARAMETER);   /* not finalized */
+    CHECK(BCryptSetProperty(k, BCRYPT_HKDF_SALT_AND_FINALIZE, salt, 13, 0) == STATUS_INVALID_PARAMETER);   /* no hash yet */
+    CHECK(BCryptSetProperty(k, BCRYPT_HKDF_HASH_ALGORITHM, (UCHAR *)L"NOPE", 10, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(!BCryptSetProperty(k, BCRYPT_HKDF_HASH_ALGORITHM, (UCHAR *)BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM, 0));
+    CHECK(!BCryptSetProperty(k, BCRYPT_HKDF_SALT_AND_FINALIZE, salt, 13, 0));
+    CHECK(BCryptSetProperty(k, BCRYPT_HKDF_SALT_AND_FINALIZE, salt, 13, 0) == STATUS_INVALID_PARAMETER);   /* twice */
+    CHECK(!BCryptKeyDerivation(k, &hd, out, 42, &n, 0) && n == 42 &&
+          hexeq(out, 42, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+    CHECK(BCryptKeyDerivation(k, &hd, out, 255 * 32 + 1 > 64 ? 64 : 64, &n, 0) == 0);
+    BCryptDestroyKey(k);
+    /* TLS 1.2 PRF (SHA-384) and TLS 1.0/1.1 (MD5 + SHA-1); the label is optional */
+    BCryptBuffer tb[3] = { kbuf(KDF_HASH_ALGORITHM, BCRYPT_SHA384_ALGORITHM, sizeof BCRYPT_SHA384_ALGORITHM), kbuf(KDF_TLS_PRF_LABEL, "label", 5),
+                           kbuf(KDF_TLS_PRF_SEED, "seedseedseed", 12) };
+    BCryptBufferDesc td = { BCRYPTBUFFER_VERSION, 3, tb };
+    k = sym_key(BCRYPT_TLS1_2_KDF_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f");
+    CHECK(!BCryptKeyDerivation(k, &td, out, 48, &n, 0) && hexeq(out, 48, "6c64c9bbe29cd79b2b3018f84b4d8d95f701fc6470d8286a743d4c8f8b5db49943cba10bbff80a984cf23577f2ad5a51"));
+    BCryptDestroyKey(k);
+    k = sym_key(BCRYPT_TLS1_1_KDF_ALG_HANDLE, "000102030405060708090a0b0c0d0e0f");
+    td.pBuffers = tb + 1; td.cBuffers = 2;
+    CHECK(!BCryptKeyDerivation(k, &td, out, 36, &n, 0) && hexeq(out, 36, "8419035df29e5942490af9a0acbd771fca4de1a6cf0baf2c058a9f29bc5d90956e586057"));
+    BCryptDestroyKey(k);
+    /* CAPI_KDF: up to the hash size the hash of the key */
+    k = sym_key(BCRYPT_CAPI_KDF_ALG_HANDLE, "74657374");
+    BCryptBuffer ab[1] = { kbuf(KDF_HASH_ALGORITHM, BCRYPT_SHA1_ALGORITHM, sizeof BCRYPT_SHA1_ALGORITHM) };
+    BCryptBufferDesc ad = { BCRYPTBUFFER_VERSION, 1, ab };
+    CHECK(!BCryptKeyDerivation(k, &ad, out, 20, &n, 0) && hexeq(out, 20, "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"));
+    CHECK(BCryptKeyDerivation(k, &ad, out, 41, &n, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(k);
+    /* BCryptDeriveKeyPBKDF2 with HMAC-MD4 (bug: only the OpenSSL default digests worked) */
+    CHECK(!BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_MD4_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 2, out, 16, 0) && hexeq(out, 16, "772c04936c276847314479e43a575a38"));
+    CHECK(BCryptDeriveKeyPBKDF2(BCRYPT_MD4_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 2, out, 16, 0) == STATUS_INVALID_HANDLE);   /* not HMAC */
+    CHECK(BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA1_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 0, out, 16, 0) == STATUS_INVALID_PARAMETER);
+    /* BCryptDeriveKey's SP800_108_CTR_HMAC and HKDF match the KDF keys on the raw secret */
+    BCRYPT_KEY_HANDLE a = NULL, b = NULL; BCRYPT_SECRET_HANDLE s = NULL;
+    BYTE z[32], zb[32], o2[32];
+    CHECK(!BCryptGenerateKeyPair(BCRYPT_ECDH_P256_ALG_HANDLE, &a, 256, 0) && !BCryptFinalizeKeyPair(a, 0));
+    CHECK(!BCryptGenerateKeyPair(BCRYPT_ECDH_P256_ALG_HANDLE, &b, 256, 0) && !BCryptFinalizeKeyPair(b, 0));
+    CHECK(!BCryptSecretAgreement(a, b, &s, 0));
+    CHECK(!BCryptDeriveKey(s, BCRYPT_KDF_RAW_SECRET, NULL, z, 32, &n, 0));
+    for (int i = 0; i < 32; i++) zb[i] = z[31 - i];   /* raw is little-endian; the KDFs take Z big-endian */
+    CHECK(!BCryptDeriveKey(s, BCRYPT_KDF_SP800108_CTR_HMAC, &sd, out, 32, &n, 0) && n == 32);
+    CHECK(!BCryptGenerateSymmetricKey(BCRYPT_SP800108_CTR_HMAC_ALG_HANDLE, &k, NULL, 0, zb, 32, 0) && !BCryptKeyDerivation(k, &sd, o2, 32, &n, 0) && !memcmp(out, o2, 32));
+    BCryptDestroyKey(k);
+    BCryptBuffer hb2[3] = { kbuf(KDF_HASH_ALGORITHM, BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM), kbuf(KDF_HKDF_SALT, salt, 13), kbuf(KDF_HKDF_INFO, info, 10) };
+    BCryptBufferDesc hd2 = { BCRYPTBUFFER_VERSION, 3, hb2 };
+    CHECK(!BCryptDeriveKey(s, BCRYPT_KDF_HKDF, &hd2, out, 32, &n, 0) && n == 32);
+    CHECK(!BCryptGenerateSymmetricKey(BCRYPT_HKDF_ALG_HANDLE, &k, NULL, 0, zb, 32, 0) &&
+          !BCryptSetProperty(k, BCRYPT_HKDF_HASH_ALGORITHM, (UCHAR *)BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM, 0) &&
+          !BCryptSetProperty(k, BCRYPT_HKDF_SALT_AND_FINALIZE, salt, 13, 0) && !BCryptKeyDerivation(k, &hd, o2, 32, &n, 0) && !memcmp(out, o2, 32));
+    BCryptDestroyKey(k);
+    CHECK(BCryptDeriveKey(s, L"NOPE", NULL, out, 32, &n, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptDeriveKey(s, BCRYPT_KDF_HASH, NULL, out, 32, NULL, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroySecret(s); BCryptDestroyKey(a); BCryptDestroyKey(b);
+    /* BCryptDeriveKeyCapi spends the hash: afterwards only BCryptDestroyHash works (Windows) */
+    BCRYPT_HASH_HANDLE h = NULL;
+    CHECK(!BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &h, NULL, 0, NULL, 0, 0));
+    CHECK(!BCryptDeriveKeyCapi(h, NULL, out, 20, 0) && hexeq(out, 20, "da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+    CHECK(BCryptDeriveKeyCapi(h, NULL, out, 20, 0) == STATUS_INVALID_HANDLE);
+    CHECK(BCryptHashData(h, (UCHAR *)"x", 1, 0) == STATUS_INVALID_HANDLE);
+    CHECK(!BCryptDestroyHash(h));
+    CHECK(!BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &h, NULL, 0, NULL, 0, 0));
+    CHECK(BCryptDeriveKeyCapi(h, NULL, out, 41, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptDeriveKeyCapi(h, BCRYPT_SHA1_ALG_HANDLE, out, 20, 0) == STATUS_INVALID_HANDLE);   /* the target is a cipher */
+    CHECK(!BCryptDeriveKeyCapi(h, BCRYPT_DES_ECB_ALG_HANDLE, out, 8, 0));
+    for (int i = 0; i < 8; i++) CHECK(__builtin_popcount(out[i]) & 1);   /* DES targets get odd parity */
+    BCryptDestroyHash(h);
+}
+
 int main(void)
 {
     test_lifetime();
@@ -736,6 +849,7 @@ int main(void)
     test_dsa();
     test_ecc();
     test_rsa();
+    test_kdf();
     printf(fails ? "BCRYPT FAILED (%d)\n" : "BCRYPT OK\n", fails);
     return fails != 0;
 }
