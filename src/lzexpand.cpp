@@ -11,15 +11,19 @@
  * name (packed names end in '_'), the expanded length (32-bit little endian), then LZSS data: a flag byte whose
  * bits (lowest first) say literal byte (1) or a two-byte reference (0) into a 4096-byte window that starts
  * filled with spaces at 0xFF0: position b1 | (b2 & 0xF0) << 4, length (b2 & 0x0F) + 3.
- *  - LZInit takes over a plain handle of a packed file and returns an LZ handle (0x400 + slot, 16 slots, as
- *    on Windows); a handle of a file that is not packed comes back unchanged, rewound.
+ *  - LZInit takes over a plain handle of a packed file and returns an LZ handle; a handle of a file that is not
+ *    packed comes back unchanged, rewound. 16 slots as on Windows, but the values are 0x401 + 4 * slot rather than
+ *    0x400 + slot: real handles are multiples of 4, so one can never be taken for an LZ handle (Windows has that
+ *    ambiguity). One recursive lock covers each call, so LZClose on another thread cannot free a state in use.
  *  - LZRead expands from the current LZ position (a seek backwards restarts the expansion); at the end of the
  *    data a read that returns nothing is LZERROR_READ. LZSeek moves only the expanded position (SEEK_END
  *    counts from the expanded length, a position outside [0, length] is LZERROR_BADVALUE).
  *  - LZCopy/CopyLZFile expand (or copy) a whole file and give the target the source's write time; a plain
  *    source handle stays the caller's (only an LZ state LZCopy made for it is freed).
  *  - LZOpenFile opens with OpenFile, then the packed name (the last character of the extension replaced by
- *    '_', "._" appended to a name without one) and calls LZInit for OF_READ.
+ *    '_', "._" appended to a name without one) and calls LZInit for OF_READ. The extension is what follows the
+ *    last dot of the file name, as COMPRESS.EXE -r and EXPAND name files ("a.bcd.txt" -> "a.bcd.tx_"; bug: the
+ *    first dot, Wine's rule).
  *  - GetExpandedName names the expanded file: the '_' at the end of a packed file's extension becomes the
  *    stored last character, in the case of the name's last letter.
  * Handles of other processes' LZ files are not shared (the state lives in the process, as on Windows).
@@ -69,7 +73,7 @@ LONG seek(HANDLE h, LONG off, DWORD origin)
 
 /* ---- the expander */
 const BYTE magic[8] = { 'S', 'Z', 'D', 'D', 0x88, 0xF0, 0x27, 0x33 };
-constexpr int HEADER = 14, SLOTS = 16, LZ_BASE = 0x400;
+constexpr int HEADER = 14, SLOTS = 16, LZ_BASE = 0x401, LZ_STEP = 4;
 struct lzstate {
     int fd;                       /* the packed file's handle (owned unless borrowed) */
     char lastchar;
@@ -82,13 +86,13 @@ struct lzstate {
     bool eof;
 };
 lzstate *slots[SLOTS];
-pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
-
-lzstate *state(int h)
+pthread_mutex_t slots_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+struct LZLock { LZLock() { pthread_mutex_lock(&slots_lock); } ~LZLock() { pthread_mutex_unlock(&slots_lock); } };
+int slot_of(int h) { return h >= LZ_BASE && h < LZ_BASE + SLOTS * LZ_STEP && (h - LZ_BASE) % LZ_STEP == 0 ? (h - LZ_BASE) / LZ_STEP : -1; }
+lzstate *state(int h)   /* slots_lock held (an LZLock in the calling export) */
 {
-    if (h < LZ_BASE || h >= LZ_BASE + SLOTS) return nullptr;
-    tt::ScopedLock l(slots_lock);
-    return slots[h - LZ_BASE];
+    int i = slot_of(h);
+    return i < 0 ? nullptr : slots[i];
 }
 void restart(lzstate *s)
 {
@@ -237,6 +241,7 @@ static WINAPI int tt_LZStart(void) { return 1; }
 static WINAPI void tt_LZDone(void) {}
 static WINAPI int tt_LZInit(int fd)
 {
+    LZLock g;
     if (state(fd)) return LZERROR_BADINHANDLE;              /* already an LZ handle */
     char last = 0; DWORD len = 0;
     int r = read_header(fd, &last, &len);
@@ -247,37 +252,35 @@ static WINAPI int tt_LZInit(int fd)
     lzstate *s = (lzstate *)calloc(1, sizeof *s);
     if (!s) return LZERROR_GLOBALLOC;
     s->fd = fd; s->lastchar = last; s->length = len;
-    tt::ScopedLock l(slots_lock);
     for (int i = 0; i < SLOTS; i++)
         if (!slots[i]) {
             slots[i] = s;
             memset(s->window, ' ', sizeof s->window);
             s->wpos = 0xFF0;                                 /* the reader is right after the header */
-            return LZ_BASE + i;
+            return LZ_BASE + i * LZ_STEP;
         }
     free(s);
     return LZERROR_GLOBALLOC;
 }
 /* frees the LZ state; close: the packed file's handle too */
-static void lz_free(int h, bool close)
+static void lz_free(int h, bool close)   /* slots_lock held */
 {
-    lzstate *s;
-    {
-        tt::ScopedLock l(slots_lock);
-        s = slots[h - LZ_BASE];
-        slots[h - LZ_BASE] = nullptr;
-    }
+    int i = slot_of(h);
+    lzstate *s = slots[i];
+    slots[i] = nullptr;
     if (close) api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(s->fd));
     free(s);
 }
 static WINAPI void tt_LZClose(int h)
 {
+    LZLock g;
     if (state(h)) lz_free(h, true);
     else api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(h));
 }
-static WINAPI int tt_LZRead(int h, char *buf, int n) { return lz_read(h, buf, n); }
+static WINAPI int tt_LZRead(int h, char *buf, int n) { LZLock g; return lz_read(h, buf, n); }
 static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
 {
+    LZLock g;
     lzstate *s = state(h);
     if (!s) {
         if (origin < 0 || origin > 2) return LZERROR_BADVALUE;
@@ -298,6 +301,7 @@ static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
 }
 static WINAPI LONG tt_LZCopy(int src, int dst)
 {
+    LZLock g;
     bool made = false;
     if (!state(src)) {
         int r = tt_LZInit(src);
@@ -337,8 +341,8 @@ static std::string packed_name(const char *fn)
     std::string m = fn;
     size_t base = m.find_last_of("\\/:");
     base = base == std::string::npos ? 0 : base + 1;
-    size_t dot = m.find('.', base);
-    if (dot == std::string::npos) m += "._";
+    size_t dot = m.rfind('.');
+    if (dot == std::string::npos || dot < base) m += "._";
     else if (m.size() - dot - 1 < 3) m += '_';
     else m.back() = '_';
     return m;
@@ -379,8 +383,8 @@ static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
         bool lower = true;                                  /* the case of the name's last letter */
         for (size_t i = name.size(); i > base; i--) if (isalpha((unsigned char)name[i - 1])) { lower = islower((unsigned char)name[i - 1]); break; }
         if (isalpha((unsigned char)last)) last = (char)(lower ? tolower((unsigned char)last) : toupper((unsigned char)last));
-        size_t dot = name.find('.', base);
-        if (dot != std::string::npos) {
+        size_t dot = name.rfind('.');
+        if (dot != std::string::npos && dot >= base) {
             if (dot + 1 == name.size()) name.erase(dot);
             else if (name.back() == '_') {
                 if (last) name.back() = last;
