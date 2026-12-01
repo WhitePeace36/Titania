@@ -812,8 +812,8 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
 - **MCI** (`src/winmm_mci.cpp`): `mciSendString`/`mciSendCommand` A/W on builtin drivers:
   waveaudio (WAV files through waveOut and the ACM mapper), sequencer (standard MIDI files on the
   MIDI mapper, tempo map, controller chase on seek), mpegvideo/avivideo (the audio of anything
-  FFmpeg reads, decoded at open; no video window), cdaudio answers `MCIERR_CANNOT_LOAD_DRIVER` (no
-  drive). One lock serialises commands; asynchronous plays run on a player thread and post
+  FFmpeg reads, decoded while it plays; setaudio volume; no video window), cdaudio answers `MCIERR_CANNOT_LOAD_DRIVER` (no
+  drive). One lock serialises commands (released while `play ... wait` waits); plays run on a player thread and post
   `MM_MCINOTIFY` (successful/aborted/superseded). The string parser maps to the binary commands and
   follows Windows' error codes; auto-open ("play file.wav") closes the device when playback ends.
   Not yet: recording to a file, video windows, installable MCI drivers.

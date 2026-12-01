@@ -7,11 +7,14 @@
  *              record/save answer as Windows does without a capture device.
  *   sequencer  standard MIDI files (format 0/1, PPQN or SMPTE division, tempo map) played on the
  *              MIDI mapper (src/winmm_midi.cpp); controller/program state is chased on seek.
- *   mpegvideo, avivideo  the audio of any file FFmpeg reads (MP3 music is the common case), decoded
- *              at open and played like waveaudio, plus "play ... repeat"; no video window.
+ *   mpegvideo, avivideo  the audio of any file FFmpeg reads (MP3 music is the common case), probed at
+ *              open and decoded by the player a buffer at a time (memory stays bounded), played like
+ *              waveaudio, plus "play ... repeat" and "setaudio ... volume/left/right/on/off"; no
+ *              video window.
  *   cdaudio    no drive: MCIERR_CANNOT_LOAD_DRIVER, as Windows without a CD-ROM.
  *
- * Commands run under one lock; a play without "wait" runs on a player thread and posts
+ * Commands run under one lock, which "play ... wait" releases while it waits (a stop or close from
+ * another thread ends the wait); a play runs on a player thread and posts
  * MM_MCINOTIFY (successful, aborted by stop/seek/close/another play, superseded by another notify
  * command) to the window given with "notify". "play file.wav" auto-opens the file under its own
  * name and closes it when playback ends or stops. The string parser follows Windows' error codes
@@ -28,6 +31,8 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 
 namespace {
 
@@ -56,7 +61,8 @@ enum : MCIERROR {
 constexpr UINT MCI_OPEN = 0x803, MCI_CLOSE = 0x804, MCI_ESCAPE = 0x805, MCI_PLAY = 0x806, MCI_SEEK = 0x807, MCI_STOP = 0x808, MCI_PAUSE = 0x809,
     MCI_INFO = 0x80A, MCI_GETDEVCAPS = 0x80B, MCI_SPIN = 0x80C, MCI_SET = 0x80D, MCI_STEP = 0x80E, MCI_RECORD = 0x80F, MCI_SYSINFO = 0x810,
     MCI_BREAK = 0x811, MCI_SAVE = 0x813, MCI_STATUS = 0x814, MCI_CUE = 0x830, MCI_REALIZE = 0x840, MCI_WINDOW = 0x841, MCI_PUT = 0x842,
-    MCI_WHERE = 0x843, MCI_FREEZE = 0x844, MCI_UNFREEZE = 0x845, MCI_LOAD = 0x850, MCI_RESUME = 0x855, MCI_DELETE = 0x856, MCI_SOUND = 0x812;
+    MCI_WHERE = 0x843, MCI_FREEZE = 0x844, MCI_UNFREEZE = 0x845, MCI_LOAD = 0x850, MCI_RESUME = 0x855, MCI_DELETE = 0x856, MCI_SOUND = 0x812,
+    MCI_SETAUDIO = 0x873;
 constexpr DWORD MCI_NOTIFY = 1, MCI_WAIT = 2, MCI_FROM = 4, MCI_TO = 8, MCI_TRACK = 0x10, MCI_OPEN_SHAREABLE = 0x100, MCI_OPEN_ELEMENT = 0x200,
     MCI_OPEN_ALIAS = 0x400, MCI_OPEN_ELEMENT_ID = 0x800, MCI_OPEN_TYPE_ID = 0x1000, MCI_OPEN_TYPE = 0x2000, MCI_SEEK_TO_START = 0x100,
     MCI_SEEK_TO_END = 0x200, MCI_STATUS_ITEM = 0x100, MCI_STATUS_START = 0x200, MCI_INFO_PRODUCT = 0x100, MCI_INFO_FILE = 0x200,
@@ -67,7 +73,8 @@ constexpr DWORD MCI_NOTIFY = 1, MCI_WAIT = 2, MCI_FROM = 4, MCI_TO = 8, MCI_TRAC
     MCI_DGV_PLAY_REPEAT = 0x10000, MCI_WAVE_OPEN_BUFFER = 0x10000, MCI_SOUND_NAME = 0x100, MCI_WAVE_SET_FORMATTAG = 0x10000,
     MCI_WAVE_SET_CHANNELS = 0x20000, MCI_WAVE_SET_SAMPLESPERSEC = 0x40000, MCI_WAVE_SET_AVGBYTESPERSEC = 0x80000,
     MCI_WAVE_SET_BLOCKALIGN = 0x100000, MCI_WAVE_SET_BITSPERSAMPLE = 0x200000, MCI_WAVE_INPUT = 0x400000, MCI_WAVE_OUTPUT = 0x800000,
-    MCI_WAVE_SET_ALL = 0x3F0000;
+    MCI_WAVE_SET_ALL = 0x3F0000, MCI_DGV_SETAUDIO_LEFT = 0x200000, MCI_DGV_SETAUDIO_RIGHT = 0x400000, MCI_DGV_SETAUDIO_ITEM = 0x800000,
+    MCI_DGV_SETAUDIO_VALUE = 0x1000000, MCI_DGV_SETAUDIO_VOLUME = 0x4002;
 constexpr DWORD MCI_STATUS_LENGTH = 1, MCI_STATUS_POSITION = 2, MCI_STATUS_NUMBER_OF_TRACKS = 3, MCI_STATUS_MODE = 4,
     MCI_STATUS_MEDIA_PRESENT = 5, MCI_STATUS_TIME_FORMAT = 6, MCI_STATUS_READY = 7, MCI_STATUS_CURRENT_TRACK = 8,
     MCI_WAVE_STATUS_FORMATTAG = 0x4001, MCI_WAVE_STATUS_CHANNELS = 0x4002, MCI_WAVE_STATUS_SAMPLESPERSEC = 0x4003,
@@ -97,6 +104,7 @@ struct SEQ_SET_PARMS { DWORD_PTR dwCallback; DWORD dwTimeFormat, dwAudio, dwTemp
 struct WAVE_SET_PARMS { DWORD_PTR dwCallback; DWORD dwTimeFormat, dwAudio, dwInput, dwOutput; WORD wFormatTag, wReserved2, nChannels, wReserved3;
                         DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wReserved4, wBitsPerSample, wReserved5; };
 struct RECORD_PARMS { DWORD_PTR dwCallback; DWORD dwFrom, dwTo; };
+struct SETAUDIO_PARMS { DWORD_PTR dwCallback; DWORD dwItem, dwValue, dwOver; const void *lpstrAlgorithm, *lpstrQuality; };
 struct SOUND_PARMS { DWORD_PTR dwCallback; const void *lpstrSoundName; };
 struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
 struct WAVEHDR_ { char *lpData; DWORD dwBufferLength, dwBytesRecorded; DWORD_PTR dwUser; DWORD dwFlags, dwLoops; WAVEHDR_ *lpNext; DWORD_PTR reserved; };
@@ -168,52 +176,184 @@ const char *type_by_ext(const str &e)
 
 /* ------------------------------------------------------------------ media */
 struct MidiEv { double ms; uint32_t tick; uint8_t kind; uint32_t msg; std::vector<uint8_t> sysex; };   /* kind 0 short, 1 sysex, 2 tempo */
+
+/* ------------------------------------------------------------------ PCM sources: read by the player
+ * thread a buffer at a time, never whole files (bug: mpegvideo decoded a whole file into memory at
+ * open, ~10 MB a minute, aborting the process when an allocation failed) */
+struct Source {
+    virtual ~Source() {}
+    virtual bool seek(uint64_t byte) = 0;              /* the next read starts at this PCM byte */
+    virtual uint32_t read(BYTE *dst, uint32_t n) = 0;  /* bytes; 0 at the end */
+};
+auto k32_read = [](HANDLE f, uint64_t at, void *dst, DWORD n) -> DWORD {
+    LONG hi = (LONG)(at >> 32);
+    if (K32(DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD), "SetFilePointer")(f, (LONG)(DWORD)at, &hi, 0) == 0xFFFFFFFF &&
+        K32(DWORD (WINAPI *)(void), "GetLastError")()) return 0;
+    DWORD got = 0;
+    K32(BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *), "ReadFile")(f, dst, n, &got, nullptr);
+    return got;
+};
+/* the data chunk of a WAV file */
+struct WavSource : Source {
+    HANDLE f; uint64_t off, len, pos = 0;
+    WavSource(HANDLE h, uint64_t o, uint64_t l) : f(h), off(o), len(l) {}
+    ~WavSource() override { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); }
+    bool seek(uint64_t byte) override { pos = byte < len ? byte : len; return true; }
+    uint32_t read(BYTE *dst, uint32_t n) override
+    {
+        if (pos >= len) return 0;
+        if (n > len - pos) n = (uint32_t)(len - pos);
+        DWORD got = k32_read(f, off + pos, dst, n);
+        pos += got;
+        return got;
+    }
+};
+/* silence for a video without sound: it plays for its duration */
+struct SilentSource : Source {
+    bool seek(uint64_t) override { return true; }
+    uint32_t read(BYTE *dst, uint32_t n) override { memset(dst, 0, n); return n; }
+};
+#ifdef TT_HAVE_FFMPEG
+/* the audio stream of a media file, decoded on demand to 16-bit PCM (stereo at most) */
+struct AvSource : Source {
+    AVFormatContext *fc = nullptr; AVIOContext *io = nullptr; AVCodecContext *cc = nullptr; SwrContext *swr = nullptr;
+    AVPacket *pkt = nullptr; AVFrame *fr = nullptr;
+    int si = -1, ch = 2, rate = 44100;
+    std::vector<uint8_t> pend;    /* decoded, not yet read: one frame's worth */
+    size_t pend_off = 0;
+    uint64_t pos = 0, skip_to = 0;   /* the PCM byte at pend[pend_off]; bytes before skip_to are dropped */
+    bool eof = false;
+    ~AvSource() override
+    {
+        if (swr) av.swr_free(&swr);
+        if (cc) av.avcodec_free_context(&cc);
+        if (fr) av.av_frame_free(&fr);
+        if (pkt) av.av_packet_free(&pkt);
+        tt_av_close(&fc, &io);
+    }
+    bool make_swr()
+    {
+        if (swr) av.swr_free(&swr);
+        AVChannelLayout out = {};
+        av.av_channel_layout_default(&out, ch);
+        bool ok = av.swr_alloc_set_opts2(&swr, &out, AV_SAMPLE_FMT_S16, rate, &cc->ch_layout, cc->sample_fmt, rate, 0, nullptr) >= 0 && av.swr_init(swr) >= 0;
+        av.av_channel_layout_uninit(&out);
+        return ok;
+    }
+    bool seek(uint64_t byte) override
+    {
+        AVStream *st = fc->streams[si];
+        double secs = (double)(byte / (2 * ch)) / rate;
+        int64_t ts = (int64_t)(secs * st->time_base.den / (st->time_base.num ? st->time_base.num : 1));
+        if (av.av_seek_frame(fc, si, ts, AVSEEK_FLAG_BACKWARD) < 0) av.av_seek_frame(fc, si, 0, AVSEEK_FLAG_BACKWARD);
+        av.avcodec_flush_buffers(cc);
+        make_swr();
+        pend.clear(); pend_off = 0; eof = false;
+        pos = (uint64_t)-1;   /* known again with the next frame's timestamp */
+        skip_to = byte;
+        return true;
+    }
+    bool decode_more()
+    {
+        for (;;) {
+            int r = av.avcodec_receive_frame(cc, fr);
+            if (r >= 0) {
+                if (pos == (uint64_t)-1) {
+                    int64_t pts = fr->best_effort_timestamp;
+                    AVStream *st = fc->streams[si];
+                    double t = pts == AV_NOPTS_VALUE ? 0 : (double)pts * st->time_base.num / st->time_base.den;
+                    pos = (uint64_t)(t > 0 ? t * rate : 0) * 2 * ch;
+                }
+                int max = av.swr_get_out_samples(swr, fr->nb_samples);
+                pend.resize(max > 0 ? (size_t)max * 2 * ch : 0);
+                uint8_t *o = pend.data();
+                int got = max > 0 ? av.swr_convert(swr, &o, max, (const uint8_t **)fr->extended_data, fr->nb_samples) : 0;
+                pend.resize((size_t)(got > 0 ? got : 0) * 2 * ch);
+                pend_off = 0;
+                av.av_frame_unref(fr);
+                if (!pend.empty()) return true;
+                continue;
+            }
+            if (eof) return false;
+            if (av.av_read_frame(fc, pkt) < 0) { av.avcodec_send_packet(cc, nullptr); eof = true; continue; }
+            if (pkt->stream_index == si) av.avcodec_send_packet(cc, pkt);
+            av.av_packet_unref(pkt);
+        }
+    }
+    uint32_t read(BYTE *dst, uint32_t n) override
+    {
+        uint32_t done = 0;
+        while (done < n) {
+            if (pend_off >= pend.size() && !decode_more()) break;
+            size_t avail = pend.size() - pend_off;
+            if (pos < skip_to) {   /* before the seek target: drop */
+                uint64_t drop = std::min<uint64_t>(avail, skip_to - pos);
+                pend_off += (size_t)drop; pos += drop;
+                continue;
+            }
+            uint32_t k = (uint32_t)std::min<size_t>(avail, n - done);
+            memcpy(dst + done, pend.data() + pend_off, k);
+            pend_off += k; pos += k; done += k;
+        }
+        return done;
+    }
+};
+#endif
+
 struct Device {
     UINT id = 0;
     str alias, type, element;
     UINT devtype = 0;
-    bool auto_open = false, zombie = false, is_new = false;
+    bool auto_open = false, zombie = false, is_new = false, closed = false;
+    int waiters = 0;              /* threads in "play ... wait" (they hold no lock while waiting) */
     DWORD time_format = MCI_FORMAT_MILLISECONDS;
     /* PCM (waveaudio, mpegvideo, avivideo) */
     std::vector<BYTE> fmt;        /* WAVEFORMATEX (+ extra) */
-    std::vector<BYTE> data;
+    Source *src = nullptr;
+    uint64_t data_len = 0;        /* PCM bytes */
     /* sequencer */
     std::vector<MidiEv> events;
     WORD division = 24;
     DWORD tempo = 500000;         /* the file's first tempo (status tempo) */
+    DWORD tempo_bpm = 0;          /* MCI_SEQ_SET_TEMPO (0: the file's) */
     double length_ms = 0;
-    bool muted = false;
+    /* audio: set audio on/off and setaudio volume, applied by the player while it plays */
+    std::atomic<bool> muted{false};
+    std::atomic<DWORD> vol_l{1000}, vol_r{1000};
     /* playback: a player thread owns the output device while it runs */
     std::mutex lock;
     std::condition_variable cv;
     HANDLE thread = nullptr;
+    HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut handle, opened before the thread starts */
     bool stop_req = false, running = false, paused = false, repeat = false;
     double pos_ms = 0, from_ms = 0, to_ms = 0;
     uint64_t started_at = 0;      /* 100 ns clock when the thread started playing at pos_ms */
-    HANDLE done_event = nullptr;  /* set when a play ends by itself */
+    HANDLE end_event = nullptr;   /* manual reset: set when the player thread ends (any reason) */
     HWND notify_hwnd = nullptr;   /* a pending play notification */
     bool notify_pending = false;
 
+    ~Device() { delete src; if (end_event) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(end_event); }
     const WAVEFORMATEX_ *wfx() const { return fmt.size() >= 16 ? (const WAVEFORMATEX_ *)fmt.data() : nullptr; }
     bool pcm() const { return devtype != MCI_DEVTYPE_SEQUENCER; }
+    double speed() const { return !pcm() && tempo_bpm && tempo ? tempo_bpm / (60000000.0 / tempo) : 1.0; }
     double length() const
     {
         if (!pcm()) return length_ms;
         const WAVEFORMATEX_ *f = wfx();
-        return f && f->nAvgBytesPerSec ? (double)data.size() * 1000.0 / f->nAvgBytesPerSec : 0.0;
+        return f && f->nAvgBytesPerSec ? (double)data_len * 1000.0 / f->nAvgBytesPerSec : 0.0;
     }
     double position()
     {
         std::lock_guard<std::mutex> l(lock);
         if (running && !paused) {
-            double p = pos_ms + (double)(tt_monotonic_100ns() - started_at) / 10000.0;
+            double p = pos_ms + (double)(tt_monotonic_100ns() - started_at) / 10000.0 * speed();
             return p < to_ms ? p : to_ms;
         }
         return pos_ms;
     }
 };
 
-std::recursive_mutex cmd_lock;   /* every command; the player threads never take it */
+std::mutex cmd_lock;   /* every command (released while "play ... wait" waits); the player threads never take it */
 std::vector<Device *> devices;
 
 void post_notify(HWND h, WPARAM status, UINT id)
@@ -221,50 +361,50 @@ void post_notify(HWND h, WPARAM status, UINT id)
     if (h) api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(h, MM_MCINOTIFY, status, id);
 }
 
-/* reads a whole file through the Windows file API */
-MCIERROR read_file(const str &path, std::vector<BYTE> *out)
+HANDLE open_read(const str &path)
 {
     std::vector<WCHAR> w = to_w(path);
-    HANDLE f = K32(HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "CreateFileW")(w.data(), 0x80000000, 1, nullptr, 3, 0, nullptr);
-    if (f == (HANDLE)(LONG_PTR)-1) return MCIERR_FILE_NOT_FOUND;
-    DWORD hi = 0, lo = K32(DWORD (WINAPI *)(HANDLE, DWORD *), "GetFileSize")(f, &hi), got = 0;
-    MCIERROR r = 0;
-    if (hi || lo > 0x40000000) r = MCIERR_OUT_OF_MEMORY;
-    else {
-        out->resize(lo);
-        if (lo && !K32(BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *), "ReadFile")(f, out->data(), lo, &got, nullptr)) r = MCIERR_FILE_READ;
-        out->resize(got);
-    }
-    K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f);
-    return r;
+    return K32(HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "CreateFileW")(w.data(), 0x80000000, 1, nullptr, 3, 0, nullptr);
 }
+uint64_t file_size(HANDLE f) { DWORD hi = 0, lo = K32(DWORD (WINAPI *)(HANDLE, DWORD *), "GetFileSize")(f, &hi); return (uint64_t)hi << 32 | lo; }
 
+/* a WAV file's format and data chunk; chunk sizes are checked against the file in 64 bits (bug: on
+ * i386 a huge chunk length wrapped the cursor and the walk never ended), the fmt chunk's cbSize
+ * against the chunk (bug: trusted, read past the buffer) */
 MCIERROR load_wave(Device *d)
 {
-    std::vector<BYTE> b;
-    if (MCIERROR r = read_file(d->element, &b)) return r;
-    if (b.size() < 12 || memcmp(b.data(), "RIFF", 4) || memcmp(b.data() + 8, "WAVE", 4)) return MCIERR_INVALID_FILE;
-    size_t p = 12;
+    HANDLE f = open_read(d->element);
+    if (f == (HANDLE)(LONG_PTR)-1) return MCIERR_FILE_NOT_FOUND;
+    uint64_t size = file_size(f), p = 12, data_off = 0, data_len = 0;
+    BYTE h[12];
     bool have_fmt = false, have_data = false;
-    while (p + 8 <= b.size()) {
-        DWORD len; memcpy(&len, b.data() + p + 4, 4);
-        size_t body = p + 8, n = std::min<size_t>(len, b.size() - body);
-        if (!memcmp(b.data() + p, "fmt ", 4) && n >= 16) {
-            d->fmt.assign(b.data() + body, b.data() + body + n);
-            if (d->fmt.size() < 18) d->fmt.resize(18, 0);   /* PCMWAVEFORMAT: cbSize 0 */
+    MCIERROR r = 0;
+    if (size < 12 || k32_read(f, 0, h, 12) != 12 || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) r = MCIERR_INVALID_FILE;
+    while (!r && p + 8 <= size && !(have_fmt && have_data)) {
+        BYTE ch[8];
+        if (k32_read(f, p, ch, 8) != 8) break;
+        DWORD len; memcpy(&len, ch + 4, 4);
+        uint64_t body = p + 8, n = std::min<uint64_t>(len, size - body);
+        if (!memcmp(ch, "fmt ", 4) && !have_fmt) {
+            if (n < 16 || n > 4096) { r = MCIERR_INVALID_FILE; break; }
+            d->fmt.assign((size_t)n, 0);
+            if (k32_read(f, body, d->fmt.data(), (DWORD)n) != n) { r = MCIERR_INVALID_FILE; break; }
+            if (n < 18) d->fmt.resize(18, 0);   /* PCMWAVEFORMAT: cbSize 0 */
+            else { WORD cb; memcpy(&cb, d->fmt.data() + 16, 2); if (18u + cb > n) { r = MCIERR_INVALID_FILE; break; } d->fmt.resize(18u + cb); }
             have_fmt = true;
-        } else if (!memcmp(b.data() + p, "data", 4)) {
-            d->data.assign(b.data() + body, b.data() + body + n);
-            have_data = true;
-        }
-        p = body + len + (len & 1);
+        } else if (!memcmp(ch, "data", 4) && !have_data) { data_off = body; data_len = n; have_data = true; }
+        uint64_t next = body + len + (len & 1);
+        if (next <= p) break;
+        p = next;
     }
-    if (!have_fmt || !have_data || !d->wfx()->nAvgBytesPerSec || !d->wfx()->nBlockAlign) return MCIERR_INVALID_FILE;
-    d->data.resize(d->data.size() / d->wfx()->nBlockAlign * d->wfx()->nBlockAlign);
+    if (!r && (!have_fmt || !have_data || !d->wfx()->nAvgBytesPerSec || !d->wfx()->nBlockAlign)) r = MCIERR_INVALID_FILE;
+    if (r) { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); return r; }
+    d->data_len = data_len / d->wfx()->nBlockAlign * d->wfx()->nBlockAlign;
+    d->src = new WavSource(f, data_off, d->data_len);
     return 0;
 }
 
-/* the audio of a media file, decoded to 16-bit PCM (stereo at most) */
+/* a media file's audio: probed at open (format, duration), decoded by the player */
 MCIERROR load_media(Device *d)
 {
 #ifdef TT_HAVE_FFMPEG
@@ -274,90 +414,74 @@ MCIERROR load_media(Device *d)
     if (K32(DWORD (WINAPI *)(const WCHAR *), "GetFileAttributesW")(full.data()) == 0xFFFFFFFF) return MCIERR_FILE_NOT_FOUND;
     char *upath = tt_win_to_unix(from_w(full.data()).c_str());
     if (!upath) return MCIERR_FILE_NOT_FOUND;
-    AVFormatContext *fc = nullptr; AVIOContext *io = nullptr;
-    HRESULT hr = tt_av_open(upath, nullptr, &fc, &io);
+    AvSource *a = new AvSource;
+    HRESULT hr = tt_av_open(upath, nullptr, &a->fc, &a->io);
     free(upath);
-    if (hr != S_OK) { tt_av_close(&fc, &io); return MCIERR_INVALID_FILE; }
-    int si = -1;
-    for (unsigned i = 0; i < fc->nb_streams; i++) if (fc->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) { si = (int)i; break; }
-    MCIERROR r = 0;
-    AVCodecContext *cc = nullptr; SwrContext *swr = nullptr; AVPacket *pkt = av.av_packet_alloc(); AVFrame *fr = av.av_frame_alloc();
-    if (si < 0) {   /* a video without sound plays silently for its duration */
+    if (hr != S_OK) { delete a; return MCIERR_INVALID_FILE; }
+    for (unsigned i = 0; i < a->fc->nb_streams; i++) if (a->fc->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) { a->si = (int)i; break; }
+    double secs = a->fc->duration > 0 ? a->fc->duration / 1e6 : 0;
+    if (a->si < 0) {   /* a video without sound plays silently for its duration */
+        delete a;
+        if (secs <= 0) return MCIERR_INVALID_FILE;
         WAVEFORMATEX_ f = { 1, 2, 44100, 44100 * 4, 4, 16, 0 };
         d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
-        double secs = fc->duration > 0 ? fc->duration / 1e6 : 0;
-        d->data.assign((size_t)(secs * 44100) * 4, 0);
-        goto done;
+        d->data_len = (uint64_t)(secs * 44100) * 4;
+        d->src = new SilentSource;
+        return 0;
     }
-    {
-        AVCodecParameters *par = fc->streams[si]->codecpar;
-        const AVCodec *codec = av.avcodec_find_decoder(par->codec_id);
-        if (!codec || !(cc = av.avcodec_alloc_context3(codec)) || av.avcodec_parameters_to_context(cc, par) < 0 || av.avcodec_open2(cc, codec, nullptr) < 0) { r = MCIERR_INVALID_FILE; goto done; }
-        int ch = cc->ch_layout.nb_channels >= 2 ? 2 : 1, rate = cc->sample_rate;
-        AVChannelLayout out_layout = {};
-        av.av_channel_layout_default(&out_layout, ch);
-        if (av.swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_S16, rate, &cc->ch_layout, cc->sample_fmt, rate, 0, nullptr) < 0 || av.swr_init(swr) < 0) { r = MCIERR_INVALID_FILE; goto done; }
-        WAVEFORMATEX_ f = { 1, (WORD)ch, (DWORD)rate, (DWORD)(rate * ch * 2), (WORD)(ch * 2), 16, 0 };
-        d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
-        auto take = [&](AVFrame *in) {
-            int max = av.swr_get_out_samples(swr, in ? in->nb_samples : 0);
-            if (max <= 0) return;
-            size_t at = d->data.size();
-            d->data.resize(at + (size_t)max * ch * 2);
-            uint8_t *outp = d->data.data() + at;
-            int got = av.swr_convert(swr, &outp, max, in ? (const uint8_t **)in->extended_data : nullptr, in ? in->nb_samples : 0);
-            d->data.resize(at + (size_t)(got > 0 ? got : 0) * ch * 2);
-        };
-        while (av.av_read_frame(fc, pkt) >= 0) {
-            if (pkt->stream_index == si && av.avcodec_send_packet(cc, pkt) >= 0)
-                while (av.avcodec_receive_frame(cc, fr) >= 0) { take(fr); av.av_frame_unref(fr); }
-            av.av_packet_unref(pkt);
-        }
-        av.avcodec_send_packet(cc, nullptr);
-        while (av.avcodec_receive_frame(cc, fr) >= 0) { take(fr); av.av_frame_unref(fr); }
-        take(nullptr);
-        av.av_channel_layout_uninit(&out_layout);
-    }
-done:
-    if (swr) av.swr_free(&swr);
-    if (cc) av.avcodec_free_context(&cc);
-    av.av_frame_free(&fr);
-    av.av_packet_free(&pkt);
-    tt_av_close(&fc, &io);
-    return r;
+    AVStream *st = a->fc->streams[a->si];
+    if (st->duration > 0 && st->time_base.den) secs = (double)st->duration * st->time_base.num / st->time_base.den;
+    const AVCodec *codec = av.avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec || !(a->cc = av.avcodec_alloc_context3(codec)) || av.avcodec_parameters_to_context(a->cc, st->codecpar) < 0 ||
+        av.avcodec_open2(a->cc, codec, nullptr) < 0 || secs <= 0) { delete a; return MCIERR_INVALID_FILE; }
+    a->ch = a->cc->ch_layout.nb_channels >= 2 ? 2 : 1;
+    a->rate = a->cc->sample_rate;
+    if (a->rate <= 0 || !a->make_swr() || !(a->pkt = av.av_packet_alloc()) || !(a->fr = av.av_frame_alloc())) { delete a; return MCIERR_INVALID_FILE; }
+    WAVEFORMATEX_ f = { 1, (WORD)a->ch, (DWORD)a->rate, (DWORD)(a->rate * a->ch * 2), (WORD)(a->ch * 2), 16, 0 };
+    d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
+    d->data_len = (uint64_t)(secs * a->rate) * f.nBlockAlign;
+    d->src = a;
+    return 0;
 #else
     (void)d;
     return MCIERR_CANNOT_LOAD_DRIVER;
 #endif
 }
 
-/* a standard MIDI file: every track's events merged by tick, with times from the tempo map */
+/* a standard MIDI file (or RMID): every track's events merged by tick, with times from the tempo
+ * map; offsets in 64 bits, the file at most 64 MiB, allocation failures answered */
 MCIERROR load_midi(Device *d)
 {
-    std::vector<BYTE> b;
-    if (MCIERROR r = read_file(d->element, &b)) return r;
-    size_t p = 0;
-    if (b.size() >= 12 && !memcmp(b.data(), "RIFF", 4) && !memcmp(b.data() + 8, "RMID", 4)) {   /* RMID: the SMF in its 'data' chunk */
-        size_t q = 12;
-        for (; q + 8 <= b.size(); ) {
-            DWORD len; memcpy(&len, b.data() + q + 4, 4);
-            if (!memcmp(b.data() + q, "data", 4)) { p = q + 8; break; }
+    HANDLE f = open_read(d->element);
+    if (f == (HANDLE)(LONG_PTR)-1) return MCIERR_FILE_NOT_FOUND;
+    uint64_t fsz = file_size(f);
+    if (fsz > (64u << 20)) { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); return MCIERR_INVALID_FILE; }
+    BYTE *b = (BYTE *)malloc(fsz ? (size_t)fsz : 1);
+    if (!b) { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); return MCIERR_OUT_OF_MEMORY; }
+    uint64_t size = k32_read(f, 0, b, (DWORD)fsz);
+    K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f);
+    uint64_t p = 0;
+    auto le32 = [&](uint64_t at) { DWORD v; memcpy(&v, b + at, 4); return v; };
+    auto be32 = [&](uint64_t at) { return (DWORD)b[at] << 24 | (DWORD)b[at + 1] << 16 | (DWORD)b[at + 2] << 8 | b[at + 3]; };
+    if (size >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "RMID", 4)) {   /* RMID: the SMF in its 'data' chunk */
+        for (uint64_t q = 12; q + 8 <= size; ) {
+            uint64_t len = le32(q + 4);
+            if (!memcmp(b + q, "data", 4)) { p = q + 8; break; }
             q += 8 + len + (len & 1);
         }
     }
-    auto be32 = [&](size_t at) { return (DWORD)b[at] << 24 | (DWORD)b[at + 1] << 16 | (DWORD)b[at + 2] << 8 | b[at + 3]; };
-    if (p + 14 > b.size() || memcmp(b.data() + p, "MThd", 4) || be32(p + 4) < 6) return MCIERR_INVALID_FILE;
+    if (p + 14 > size || memcmp(b + p, "MThd", 4) || be32(p + 4) < 6) { free(b); return MCIERR_INVALID_FILE; }
     unsigned ntracks = (unsigned)b[p + 10] << 8 | b[p + 11];
     d->division = (WORD)(b[p + 12] << 8 | b[p + 13]);
-    if (!d->division) return MCIERR_INVALID_FILE;
-    p += 8 + be32(p + 4);
+    if (!d->division) { free(b); return MCIERR_INVALID_FILE; }
+    p += 8 + (uint64_t)be32(p + 4);
     std::vector<MidiEv> evs;
-    for (unsigned t = 0; t < ntracks && p + 8 <= b.size(); t++) {
-        DWORD len = be32(p + 4);
-        size_t q = p + 8, end = std::min<size_t>(q + len, b.size());
-        bool track = !memcmp(b.data() + p, "MTrk", 4);
+    for (unsigned t = 0; t < ntracks && p + 8 <= size; ) {
+        uint64_t len = be32(p + 4), q = p + 8, end = std::min<uint64_t>(q + len, size);
+        bool track = !memcmp(b + p, "MTrk", 4);
         p = q + len;
-        if (!track) { t--; continue; }
+        if (!track) continue;   /* unknown chunks are skipped; p only grows */
+        t++;
         uint32_t tick = 0;
         uint8_t running = 0;
         auto varlen = [&](uint32_t *v) { *v = 0; for (int i = 0; i < 4 && q < end; i++) { uint8_t c = b[q++]; *v = *v << 7 | (c & 0x7F); if (!(c & 0x80)) return true; } return false; };
@@ -372,22 +496,22 @@ MCIERROR load_midi(Device *d)
                 if (q >= end) break;
                 uint8_t type = b[q++];
                 uint32_t n;
-                if (!varlen(&n) || q + n > end) break;
+                if (!varlen(&n) || n > end - q) break;
                 if (type == 0x51 && n == 3) { MidiEv e{}; e.tick = tick; e.kind = 2; e.msg = (uint32_t)b[q] << 16 | b[q + 1] << 8 | b[q + 2]; evs.push_back(e); }
-                if (type == 0x2F) { q = end; MidiEv e{}; e.tick = tick; e.kind = 3; evs.push_back(e); break; }
+                if (type == 0x2F) { MidiEv e{}; e.tick = tick; e.kind = 3; evs.push_back(e); break; }
                 q += n;
             } else if (st == 0xF0 || st == 0xF7) {
                 uint32_t n;
-                if (!varlen(&n) || q + n > end) break;
+                if (!varlen(&n) || n > end - q) break;
                 MidiEv e{}; e.tick = tick; e.kind = 1;
                 if (st == 0xF0) e.sysex.push_back(0xF0);
-                e.sysex.insert(e.sysex.end(), b.begin() + q, b.begin() + q + n);
+                e.sysex.insert(e.sysex.end(), b + q, b + q + n);
                 evs.push_back(std::move(e));
                 q += n;
             } else if (st >= 0x80 && st < 0xF0) {
                 running = st;
                 int nd = (st & 0xF0) == 0xC0 || (st & 0xF0) == 0xD0 ? 1 : 2;
-                if (q + nd > end) break;
+                if ((uint64_t)nd > end - q) break;
                 MidiEv e{}; e.tick = tick; e.kind = 0;
                 e.msg = st | (uint32_t)b[q] << 8 | (nd == 2 ? (uint32_t)b[q + 1] << 16 : 0);
                 q += nd;
@@ -395,17 +519,18 @@ MCIERROR load_midi(Device *d)
             } else break;   /* corrupt */
         }
     }
-    std::stable_sort(evs.begin(), evs.end(), [](const MidiEv &a, const MidiEv &b) { return a.tick < b.tick; });
-    /* ticks to milliseconds */
+    free(b);
+    std::stable_sort(evs.begin(), evs.end(), [](const MidiEv &x, const MidiEv &y) { return x.tick < y.tick; });
+    /* ticks to milliseconds; a tempo of 0 is ignored */
     double ms = 0; uint32_t last = 0; DWORD tempo = 500000;
     bool smpte = d->division & 0x8000, first_tempo = true;
     int fps = -(signed char)(d->division >> 8), tpf = d->division & 0xFF;
     for (auto &e : evs) {
-        double us_tick = smpte ? 1e6 / ((fps == 29 ? 29.97 : fps) * (tpf ? tpf : 1)) : (double)tempo / d->division;
+        double us_tick = smpte ? 1e6 / ((fps == 29 ? 29.97 : fps > 0 ? fps : 25) * (tpf ? tpf : 1)) : (double)tempo / d->division;
         ms += (e.tick - last) * us_tick / 1000.0;
         last = e.tick;
         e.ms = ms;
-        if (e.kind == 2) { tempo = e.msg; if (first_tempo) { d->tempo = tempo; first_tempo = false; } }
+        if (e.kind == 2 && e.msg) { tempo = e.msg; if (first_tempo) { d->tempo = tempo; first_tempo = false; } }
     }
     d->length_ms = ms;
     d->events = std::move(evs);
@@ -413,77 +538,99 @@ MCIERROR load_midi(Device *d)
 }
 
 /* ------------------------------------------------------------------ playback */
+auto wapi = [](const char *n) { return tt_builtin_lookup("winmm", n); };
+typedef UINT (WINAPI *HDRFN)(HANDLE, WAVEHDR_ *, UINT);
+
+/* the output device, opened on the commanding thread so a failure is the command's error (bug: the
+ * player thread failed silently and the play "succeeded" with a notification) */
+MCIERROR open_output(Device *d)
+{
+    if (d->pcm()) {
+        d->out_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        if (((UINT (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD))wapi("waveOutOpen"))(&d->out, 0xFFFFFFFF, d->wfx(), (DWORD_PTR)d->out_event, 0, 0x50000)) {
+            K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event);
+            d->out = d->out_event = nullptr;
+            return MCIERR_WAVE_OUTPUTSUNSUITABLE;
+        }
+        return 0;
+    }
+    return ((UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD))wapi("midiOutOpen"))(&d->out, 0xFFFFFFFF, 0, 0, 0) ? (MCIERROR)MCIERR_SEQ_NOMIDIPRESENT : (MCIERROR)0;
+}
+
 void wave_play(Device *d)
 {
     const WAVEFORMATEX_ *f = d->wfx();
-    HANDLE ev = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-    HANDLE wo = nullptr;
-    auto wopen = api<UINT (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "waveOutOpen");
-    auto wprep = api<UINT (WINAPI *)(HANDLE, WAVEHDR_ *, UINT)>("winmm", "waveOutPrepareHeader");
-    auto wunprep = api<UINT (WINAPI *)(HANDLE, WAVEHDR_ *, UINT)>("winmm", "waveOutUnprepareHeader");
-    auto wwrite = api<UINT (WINAPI *)(HANDLE, WAVEHDR_ *, UINT)>("winmm", "waveOutWrite");
+    HANDLE wo = d->out;
+    auto wprep = (HDRFN)wapi("waveOutPrepareHeader"), wunprep = (HDRFN)wapi("waveOutUnprepareHeader"), wwrite = (HDRFN)wapi("waveOutWrite");
+    auto wvol = (UINT (WINAPI *)(HANDLE, DWORD))wapi("waveOutSetVolume");
     auto wait = K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject");
-    if (wopen(&wo, 0xFFFFFFFF, f, (DWORD_PTR)ev, 0, 0x50000 /* CALLBACK_EVENT */)) {
-        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
-        return;
-    }
-    if (d->muted) api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "waveOutSetVolume")(wo, 0);
     const DWORD align = f->nBlockAlign, chunk = std::max<DWORD>(f->nAvgBytesPerSec / 10 / align, 1) * align;
+    BYTE *mem = (BYTE *)malloc((size_t)chunk * 3);
     WAVEHDR_ hdr[3] = {};
-    auto byte_of = [&](double ms) { uint64_t bpos = (uint64_t)(ms * f->nAvgBytesPerSec / 1000.0); bpos -= bpos % align; return std::min<uint64_t>(bpos, d->data.size()); };
+    auto byte_of = [&](double ms) { uint64_t bpos = (uint64_t)(ms * f->nAvgBytesPerSec / 1000.0); bpos -= bpos % align; return std::min<uint64_t>(bpos, d->data_len); };
     uint64_t cur, end;
     {
         std::lock_guard<std::mutex> l(d->lock);
         cur = byte_of(d->pos_ms); end = byte_of(d->to_ms);
         d->started_at = tt_monotonic_100ns();
     }
-    for (;;) {
+    d->src->seek(cur);
+    DWORD applied = 0xFFFFFFFF;
+    while (mem) {
         bool stop;
         { std::lock_guard<std::mutex> l(d->lock); stop = d->stop_req; }
         if (stop) break;
+        DWORD vol = d->muted ? 0 : (d->vol_l * 65535 / 1000) | (d->vol_r * 65535 / 1000) << 16;   /* set audio / setaudio, at once */
+        if (vol != applied) { wvol(wo, vol); applied = vol; }
         bool busy = false;
-        for (auto &h : hdr) {
+        for (int i = 0; i < 3; i++) {
+            WAVEHDR_ &h = hdr[i];
             if (h.dwFlags & 0x10 /* INQUEUE */) { busy = true; continue; }
             if (h.dwFlags & 2) wunprep(wo, &h, sizeof h);
             if (cur >= end && d->repeat) {
                 std::lock_guard<std::mutex> l(d->lock);
                 cur = byte_of(d->from_ms);
+                d->src->seek(cur);
                 d->pos_ms = d->from_ms; d->started_at = tt_monotonic_100ns();   /* approximate: earlier buffers may still play */
             }
             if (cur >= end) continue;
-            DWORD n = (DWORD)std::min<uint64_t>(chunk, end - cur);
+            DWORD want = (DWORD)std::min<uint64_t>(chunk, end - cur);
+            DWORD n = d->src->read(mem + (size_t)chunk * i, want);
+            n -= n % align;
+            if (!n) { cur = end; continue; }   /* the decoder ended before the reported length */
             h = {};
-            h.lpData = (char *)d->data.data() + cur; h.dwBufferLength = n;
+            h.lpData = (char *)mem + (size_t)chunk * i; h.dwBufferLength = n;
             wprep(wo, &h, sizeof h);
             wwrite(wo, &h, sizeof h);
             cur += n;
             busy = true;
         }
         if (!busy) break;   /* everything played */
-        wait(ev, 50);
+        wait(d->out_event, 50);
     }
-    api<UINT (WINAPI *)(HANDLE)>("winmm", "waveOutReset")(wo);
+    ((UINT (WINAPI *)(HANDLE))wapi("waveOutReset"))(wo);
     for (auto &h : hdr) if (h.dwFlags & 2) wunprep(wo, &h, sizeof h);
-    api<UINT (WINAPI *)(HANDLE)>("winmm", "waveOutClose")(wo);
-    K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+    ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(wo);
+    K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event);
+    d->out = d->out_event = nullptr;
+    free(mem);
 }
 
 void midi_play(Device *d)
 {
-    HANDLE mo = nullptr;
-    auto mopen = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiOutOpen");
-    auto mshort = api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutShortMsg");
+    HANDLE mo = d->out;
+    auto mshort = (UINT (WINAPI *)(HANDLE, DWORD))wapi("midiOutShortMsg");
     auto mlong = [&](const std::vector<uint8_t> &s) {
         MIDIHDR_ h = {};
         h.lpData = (char *)s.data(); h.dwBufferLength = (DWORD)s.size();
-        api<UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT)>("winmm", "midiOutPrepareHeader")(mo, &h, sizeof h);
-        api<UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT)>("winmm", "midiOutLongMsg")(mo, &h, sizeof h);
-        api<UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT)>("winmm", "midiOutUnprepareHeader")(mo, &h, sizeof h);
+        ((UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT))wapi("midiOutPrepareHeader"))(mo, &h, sizeof h);
+        ((UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT))wapi("midiOutLongMsg"))(mo, &h, sizeof h);
+        ((UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT))wapi("midiOutUnprepareHeader"))(mo, &h, sizeof h);
     };
-    if (mopen(&mo, 0xFFFFFFFF, 0, 0, 0)) return;
+    auto notes_off = [&] { for (unsigned c = 0; c < 16; c++) mshort(mo, 0xB0 | c | 123 << 8); };
     std::unique_lock<std::mutex> l(d->lock);
     for (;;) {
-        double from = d->pos_ms, to = d->to_ms;
+        double from = d->pos_ms, to = d->to_ms, sp = d->speed();
         size_t i = 0;
         /* chase: controller, program and pitch state and SysEx before the start, without notes */
         for (; i < d->events.size() && d->events[i].ms < from; i++) {
@@ -493,11 +640,14 @@ void midi_play(Device *d)
         }
         uint64_t t0 = tt_monotonic_100ns();
         d->started_at = t0;
+        bool was_muted = d->muted;
+        auto now_ms = [&] { return from + (double)(tt_monotonic_100ns() - t0) / 10000.0 * sp; };
         for (; i < d->events.size() && d->events[i].ms <= to && !d->stop_req; ) {
-            double now = from + (double)(tt_monotonic_100ns() - t0) / 10000.0;
+            if (d->muted != was_muted) { was_muted = d->muted; if (was_muted) notes_off(); }   /* set audio all off: at once */
             const MidiEv &e = d->events[i];
+            double now = now_ms();
             if (e.ms > now) {
-                d->cv.wait_for(l, std::chrono::microseconds((int64_t)((e.ms - now) * 1000.0) + 1));
+                d->cv.wait_for(l, std::chrono::microseconds((int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1));
                 continue;
             }
             if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
@@ -508,16 +658,17 @@ void midi_play(Device *d)
         }
         /* wait out the end position (the last notes' time) */
         while (!d->stop_req) {
-            double now = from + (double)(tt_monotonic_100ns() - t0) / 10000.0;
+            double now = now_ms();
             if (now >= to) break;
-            d->cv.wait_for(l, std::chrono::microseconds((int64_t)((to - now) * 1000.0) + 1));
+            d->cv.wait_for(l, std::chrono::microseconds((int64_t)((to - now) * 1000.0 / sp) + 1));
         }
         if (d->stop_req || !d->repeat) break;
         d->pos_ms = d->from_ms;
     }
     l.unlock();
-    api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutReset")(mo);
-    api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutClose")(mo);
+    ((UINT (WINAPI *)(HANDLE))wapi("midiOutReset"))(mo);
+    ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(mo);
+    d->out = nullptr;
 }
 
 DWORD WINAPI player(void *arg)
@@ -533,8 +684,8 @@ DWORD WINAPI player(void *arg)
             d->pos_ms = d->to_ms;
             if (d->notify_pending) { notify = d->notify_hwnd; d->notify_pending = false; }
             if (d->auto_open) d->zombie = true;   /* auto-opened: closed when it is done (cleaned up by the next command) */
-            if (d->done_event) K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(d->done_event);
         }
+        K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(d->end_event);
     }
     d->cv.notify_all();
     if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
@@ -548,12 +699,12 @@ void stop_player(Device *d, bool abort_notify = true)
     {
         std::lock_guard<std::mutex> l(d->lock);
         if (!d->thread) return;
-        if (d->running && !d->paused) d->pos_ms = std::min(d->to_ms, d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0);
+        if (d->running && !d->paused) d->pos_ms = std::min(d->to_ms, d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed());
         d->stop_req = true;
         t = d->thread;
     }
     d->cv.notify_all();
-    K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 10000);
+    K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);   /* joined: never freed under it */
     K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
     std::lock_guard<std::mutex> l(d->lock);
     d->thread = nullptr;
@@ -561,26 +712,38 @@ void stop_player(Device *d, bool abort_notify = true)
     d->stop_req = false;
     if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
 }
-void start_player(Device *d)
+MCIERROR start_player(Device *d)
 {
+    if (MCIERROR r = open_output(d)) return r;
     std::lock_guard<std::mutex> l(d->lock);
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
+    if (!d->end_event) d->end_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+    K32(BOOL (WINAPI *)(HANDLE), "ResetEvent")(d->end_event);
     d->thread = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, player, d, 0, nullptr);
+    if (!d->thread) {
+        d->running = false;
+        if (d->pcm()) { ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(d->out); K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event); }
+        else ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(d->out);
+        d->out = d->out_event = nullptr;
+        return MCIERR_OUT_OF_MEMORY;
+    }
+    return 0;
 }
 
+/* closes a device; a thread waiting in "play ... wait" frees it when it wakes */
 void destroy(Device *d)
 {
     stop_player(d);
-    if (d->done_event) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->done_event);
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
+    if (d->waiters) { d->closed = true; return; }
     delete d;
 }
 /* auto-opened devices whose playback ended */
 void reap()
 {
     std::vector<Device *> z;
-    for (auto *d : devices) { std::lock_guard<std::mutex> l(d->lock); if (d->zombie) z.push_back(d); }
+    for (auto *d : devices) { std::lock_guard<std::mutex> l(d->lock); if (d->zombie && !d->waiters) z.push_back(d); }
     for (auto *d : z) destroy(d);
 }
 Device *by_id(UINT id) { for (auto *d : devices) if (d->id == id) return d; return nullptr; }
@@ -619,6 +782,7 @@ DWORD from_ms(Device *d, double ms)
 struct Ctx {
     bool wide;                   /* string buffers in the parameter blocks are WCHAR */
     str *ret = nullptr;          /* mciSendString: the textual result instead of the parameter block's buffer */
+    std::unique_lock<std::mutex> *lk = nullptr;   /* cmd_lock, released while "play ... wait" waits */
 };
 
 /* where a notification goes, and what pending one it replaces */
@@ -762,6 +926,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_PLAY: {
         PLAY_PARMS *p = (PLAY_PARMS *)param;
         if (d->element.empty() && !d->is_new) return MCIERR_UNSUPPORTED_FUNCTION;   /* a device without a file */
+        if (d->pcm() && !d->src) {   /* a "new" recording device with nothing recorded: nothing to play */
+            if ((flags & MCI_NOTIFY) && p) post_notify((HWND)p->dwCallback, MCI_NOTIFY_SUCCESSFUL, id);
+            return 0;
+        }
         double len = d->length(), from = d->position(), to = len;
         if ((flags & MCI_FROM) && p) { from = to_ms(d, p->dwFrom); if (from > len + 0.5) return MCIERR_OUTOFRANGE; }
         if ((flags & MCI_TO) && p) { to = to_ms(d, p->dwTo); if (to > len + 0.5) return MCIERR_OUTOFRANGE; }
@@ -773,16 +941,25 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             d->pos_ms = d->from_ms = from; d->to_ms = to;
             d->repeat = flags & MCI_DGV_PLAY_REPEAT && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO;
             if ((flags & MCI_NOTIFY) && p) { d->notify_hwnd = (HWND)p->dwCallback; d->notify_pending = true; }
-            if (!d->done_event) d->done_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
-            K32(BOOL (WINAPI *)(HANDLE), "ResetEvent")(d->done_event);
         }
-        start_player(d);
+        if (MCIERROR r2 = start_player(d)) {
+            std::lock_guard<std::mutex> l(d->lock);
+            d->notify_pending = false;
+            return r2;
+        }
         if (flags & MCI_WAIT) {
-            HANDLE t = d->thread;
-            K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);
-            stop_player(d, false);
-            bool z;
-            { std::lock_guard<std::mutex> l(d->lock); z = d->zombie; }
+            /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
+             * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
+            HANDLE ev = d->end_event;
+            d->waiters++;
+            if (cx.lk) cx.lk->unlock();
+            K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(ev, 0xFFFFFFFF);
+            if (cx.lk) cx.lk->lock();
+            d->waiters--;
+            if (d->closed) { if (!d->waiters) delete d; return 0; }   /* closed meanwhile by another thread */
+            bool z, paused;
+            { std::lock_guard<std::mutex> l(d->lock); z = d->zombie; paused = d->paused; }
+            if (!paused) stop_player(d, false);
             if (z) destroy(d);
         }
         return 0;
@@ -808,7 +985,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         bool p;
         { std::lock_guard<std::mutex> l(d->lock); p = d->paused; }
-        if (p) start_player(d);
+        if (p) if (MCIERROR r2 = start_player(d)) return r2;
         break;
     }
     case MCI_SEEK: {
@@ -872,7 +1049,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 }
             } else if (d->devtype == MCI_DEVTYPE_SEQUENCER) {
                 switch (p->dwItem) {
-                case MCI_SEQ_STATUS_TEMPO: v = d->division & 0x8000 ? (DWORD)(-(signed char)(d->division >> 8)) : (DWORD)(60000000 / (d->tempo ? d->tempo : 500000)); break;
+                case MCI_SEQ_STATUS_TEMPO: v = d->division & 0x8000 ? (DWORD)(-(signed char)(d->division >> 8)) : d->tempo_bpm ? d->tempo_bpm : (DWORD)(60000000 / (d->tempo ? d->tempo : 500000)); break;
                 case MCI_SEQ_STATUS_PORT: v = 0xFFFFFFFF; break;   /* MIDI_MAPPER */
                 case MCI_SEQ_STATUS_DIVTYPE: {   /* MCI_SEQ_DIV_PPQN, _SMPTE_24, _25, _30DROP, _30 */
                     int fps = d->division & 0x8000 ? -(signed char)(d->division >> 8) : 0;
@@ -881,6 +1058,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 }
                 default: return MCIERR_UNRECOGNIZED_KEYWORD;
                 }
+            } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x4019 /* MCI_DGV_STATUS_VOLUME */) {
+                v = flags & 0x80000 /* LEFT */ ? d->vol_l.load() : flags & 0x100000 /* RIGHT */ ? d->vol_r.load() : (d->vol_l + d->vol_r) / 2;
             } else return MCIERR_UNRECOGNIZED_KEYWORD;
         }
         }
@@ -929,7 +1108,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     }
     case MCI_SET: {
         SEQ_SET_PARMS *p = (SEQ_SET_PARMS *)param;
-        if (!p && (flags & (MCI_SET_TIME_FORMAT | MCI_SET_AUDIO | MCI_SEQ_SET_TEMPO))) return MCIERR_NULL_PARAMETER_BLOCK;
+        /* (bug: the wave format flags read a null block) */
+        if (!p && (flags & (MCI_SET_TIME_FORMAT | MCI_SET_AUDIO | MCI_SEQ_SET_TEMPO | MCI_WAVE_SET_ALL))) return MCIERR_NULL_PARAMETER_BLOCK;
         if (!(flags & (MCI_SET_TIME_FORMAT | MCI_SET_AUDIO | MCI_SET_VIDEO | MCI_SET_DOOR_OPEN | MCI_SET_DOOR_CLOSED | MCI_SEQ_SET_TEMPO | MCI_SET_ON | MCI_SET_OFF | MCI_WAVE_SET_ALL)))
             return MCIERR_MISSING_PARAMETER;
         if ((flags & MCI_SET_ON) && (flags & MCI_SET_OFF)) return MCIERR_FLAGS_NOT_COMPATIBLE;
@@ -940,13 +1120,21 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         }
         if (flags & MCI_SET_AUDIO) {
             if (!(flags & (MCI_SET_ON | MCI_SET_OFF))) return MCIERR_MISSING_PARAMETER;
-            d->muted = flags & MCI_SET_OFF;   /* takes effect at the next play */
+            d->muted = flags & MCI_SET_OFF;   /* the player applies it at once (bug: only at the next play) */
+        }
+        if ((flags & MCI_SEQ_SET_TEMPO) && d->devtype == MCI_DEVTYPE_SEQUENCER) {   /* beats per minute (bug: accepted and ignored) */
+            if (!p->dwTempo || p->dwTempo > 10000) return MCIERR_OUTOFRANGE;
+            bool was;
+            { std::lock_guard<std::mutex> l(d->lock); was = d->running && !d->paused; }
+            if (was) stop_player(d, false);
+            d->tempo_bpm = p->dwTempo;
+            if (was) if (MCIERROR r2 = start_player(d)) return r2;
         }
         /* device-specific flags share bits: MCI_SEQ_SET_TEMPO is MCI_WAVE_SET_CHANNELS */
         if ((flags & MCI_WAVE_SET_ALL) && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_KEYWORD;
         if ((flags & MCI_WAVE_SET_ALL) && d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO) {   /* the recording format of a "new" waveaudio device */
             const WAVE_SET_PARMS *w = (const WAVE_SET_PARMS *)param;
-            if (!d->is_new || !d->data.empty()) return MCIERR_NONAPPLICABLE_FUNCTION;
+            if (!d->is_new || d->src) return MCIERR_NONAPPLICABLE_FUNCTION;
             WAVEFORMATEX_ f = *d->wfx();
             if (flags & MCI_WAVE_SET_FORMATTAG) { if (w->wFormatTag != 1) return MCIERR_OUTOFRANGE; f.wFormatTag = w->wFormatTag; }
             if (flags & MCI_WAVE_SET_CHANNELS) { if (w->nChannels < 1 || w->nChannels > 2) return MCIERR_OUTOFRANGE; f.nChannels = w->nChannels; }
@@ -958,6 +1146,23 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (!(flags & MCI_WAVE_SET_AVGBYTESPERSEC)) f.nAvgBytesPerSec = f.nBlockAlign * f.nSamplesPerSec;
             memcpy(d->fmt.data(), &f, sizeof f);
         }
+        break;
+    }
+    case MCI_SETAUDIO: {   /* digital video: volume 0..1000 per side, audio on/off */
+        if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
+        const SETAUDIO_PARMS *p = (const SETAUDIO_PARMS *)param;
+        if (!p && (flags & (MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE))) return MCIERR_NULL_PARAMETER_BLOCK;
+        if ((flags & MCI_SET_ON) && (flags & MCI_SET_OFF)) return MCIERR_FLAGS_NOT_COMPATIBLE;
+        if (!(flags & (MCI_DGV_SETAUDIO_ITEM | MCI_SET_ON | MCI_SET_OFF))) return MCIERR_MISSING_PARAMETER;
+        if (flags & MCI_DGV_SETAUDIO_ITEM) {
+            if (p->dwItem != MCI_DGV_SETAUDIO_VOLUME) return MCIERR_UNSUPPORTED_FUNCTION;   /* treble, bass, sources */
+            if (!(flags & MCI_DGV_SETAUDIO_VALUE)) return MCIERR_MISSING_PARAMETER;
+            if (p->dwValue > 1000) return MCIERR_OUTOFRANGE;
+            bool l = !(flags & MCI_DGV_SETAUDIO_RIGHT) || (flags & MCI_DGV_SETAUDIO_LEFT), r = !(flags & MCI_DGV_SETAUDIO_LEFT) || (flags & MCI_DGV_SETAUDIO_RIGHT);
+            if (l) d->vol_l = p->dwValue;
+            if (r) d->vol_r = p->dwValue;
+        }
+        if (flags & (MCI_SET_ON | MCI_SET_OFF)) d->muted = flags & MCI_SET_OFF;
         break;
     }
     case MCI_WINDOW: case MCI_PUT: case MCI_WHERE: case MCI_REALIZE: case MCI_FREEZE: case MCI_UNFREEZE:
@@ -978,8 +1183,9 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 /* mciSendCommand: MCI_OPEN's strings come from the parameter block */
 MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide)
 {
-    std::lock_guard<std::recursive_mutex> l(cmd_lock);
+    std::unique_lock<std::mutex> l(cmd_lock);
     Ctx cx{ wide };
+    cx.lk = &l;
     if (msg == MCI_OPEN) {
         reap();
         OPEN_PARMS *p = (OPEN_PARMS *)param;
@@ -1068,7 +1274,7 @@ const char *format_name(DWORD f)
 
 MCIERROR send_string(const str &cmd, str *result, HWND cb)
 {
-    std::lock_guard<std::recursive_mutex> l(cmd_lock);
+    std::unique_lock<std::mutex> l(cmd_lock);
     reap();
     Parser ps{};
     if (MCIERROR r = tokenize(cmd, &ps.t)) return r;
@@ -1081,17 +1287,18 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
         { "info", MCI_INFO }, { "sysinfo", MCI_SYSINFO }, { "cue", MCI_CUE }, { "record", MCI_RECORD }, { "save", MCI_SAVE },
         { "sound", MCI_SOUND }, { "break", MCI_BREAK }, { "window", MCI_WINDOW }, { "put", MCI_PUT }, { "where", MCI_WHERE },
         { "realize", MCI_REALIZE }, { "freeze", MCI_FREEZE }, { "unfreeze", MCI_UNFREEZE }, { "delete", MCI_DELETE },
-        { "step", MCI_STEP }, { "spin", MCI_SPIN }, { "escape", MCI_ESCAPE }, { "load", MCI_LOAD },
+        { "step", MCI_STEP }, { "setaudio", MCI_SETAUDIO }, { "spin", MCI_SPIN }, { "escape", MCI_ESCAPE }, { "load", MCI_LOAD },
     };
     UINT msg = 0;
     for (auto &v : verbs) if (verb == v.v) msg = v.m;
     if (!msg) return MCIERR_UNRECOGNIZED_COMMAND;
     union { GENERIC_PARMS gen; OPEN_PARMS open; PLAY_PARMS play; SEEK_PARMS seek; STATUS_PARMS status; INFO_PARMS info; GETDEVCAPS_PARMS caps;
-            SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SOUND_PARMS sound; } pb;
+            SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SETAUDIO_PARMS sa; SOUND_PARMS sound; } pb;
     memset(&pb, 0, sizeof pb);
     pb.gen.dwCallback = (DWORD_PTR)cb;
     DWORD flags = 0;
     Ctx cx{ true };
+    cx.lk = &l;
 
     if (msg == MCI_SOUND) {
         str name;
@@ -1207,10 +1414,12 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
                 { "samplespersec", nullptr, nullptr, MCI_WAVE_STATUS_SAMPLESPERSEC, R_INT }, { "bytespersec", nullptr, nullptr, MCI_WAVE_STATUS_AVGBYTESPERSEC, R_INT },
                 { "alignment", nullptr, nullptr, MCI_WAVE_STATUS_BLOCKALIGN, R_INT }, { "bitspersample", nullptr, nullptr, MCI_WAVE_STATUS_BITSPERSAMPLE, R_INT },
                 { "level", nullptr, nullptr, MCI_WAVE_STATUS_LEVEL, R_INT }, { "tempo", nullptr, nullptr, MCI_SEQ_STATUS_TEMPO, R_INT },
-                { "port", nullptr, nullptr, MCI_SEQ_STATUS_PORT, R_INT },
+                { "port", nullptr, nullptr, MCI_SEQ_STATUS_PORT, R_INT }, { "volume", nullptr, nullptr, 0x4019, R_INT },
             };
             if (ps.is("track")) { if ((r = num_arg(&pb.status.dwTrack))) break; flags |= MCI_TRACK; break; }
             if (ps.is("start")) { flags |= MCI_STATUS_START; ps.i++; break; }
+            if (d && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && ps.is("left")) { flags |= 0x80000; ps.i++; break; }
+            if (d && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && ps.is("right")) { flags |= 0x100000; ps.i++; break; }
             bool hit = false;
             for (auto &it : items) {
                 size_t n = it.c ? 3 : it.b ? 2 : 1;
@@ -1302,6 +1511,21 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             else if (ps.is("open")) { flags |= MCI_SYSINFO_OPEN; ps.i++; }
             else if (ps.is("installname")) { flags |= MCI_SYSINFO_INSTALLNAME; ps.i++; }
             else if (ps.is("name")) { if ((r = num_arg(&pb.sys.dwNumber))) break; flags |= MCI_SYSINFO_NAME; }
+            else r = MCIERR_UNRECOGNIZED_KEYWORD;
+            break;
+        case MCI_SETAUDIO:
+            if (ps.is("volume")) {
+                ps.i++;
+                if (ps.is("to")) ps.i++;
+                if (!ps.more() || !parse_int(ps.t[ps.i].s, &pb.sa.dwValue)) { r = MCIERR_BAD_INTEGER; break; }
+                ps.i++;
+                pb.sa.dwItem = MCI_DGV_SETAUDIO_VOLUME; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE;
+            } else if (ps.is("left")) { flags |= MCI_DGV_SETAUDIO_LEFT; ps.i++; }
+            else if (ps.is("right")) { flags |= MCI_DGV_SETAUDIO_RIGHT; ps.i++; }
+            else if (ps.is("on")) { flags |= MCI_SET_ON; ps.i++; }
+            else if (ps.is("off")) { flags |= MCI_SET_OFF; ps.i++; }
+            else if (ps.is("over")) { if ((r = num_arg(&pb.sa.dwOver))) break; flags |= 0x10000; }
+            else if (ps.is("treble") || ps.is("bass")) { ps.i++; if (ps.is("to")) ps.i++; if (ps.more()) ps.i++; pb.sa.dwItem = 1; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE; }
             else r = MCIERR_UNRECOGNIZED_KEYWORD;
             break;
         case MCI_RECORD:
@@ -1485,7 +1709,7 @@ static UINT device_id(const str &name)
 {
     if (name.empty()) return 0;
     if (ieq(name, "all")) return MCI_ALL_DEVICE_ID;
-    std::lock_guard<std::recursive_mutex> l(cmd_lock);
+    std::unique_lock<std::mutex> l(cmd_lock);
     reap();
     Device *d = by_alias(name);
     return d ? d->id : 0;
@@ -1497,21 +1721,21 @@ static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type)
 static void *yield_proc;
 static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 {
-    std::lock_guard<std::recursive_mutex> l(cmd_lock);
+    std::unique_lock<std::mutex> l(cmd_lock);
     if (!by_id(id)) return FALSE;
     yield_proc = proc;
     return TRUE;
 }
 static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
 {
-    std::lock_guard<std::recursive_mutex> l(cmd_lock);
+    std::unique_lock<std::mutex> l(cmd_lock);
     if (!by_id(id)) return nullptr;
     if (data) *data = 0;
     return yield_proc;
 }
 static WINAPI HANDLE tt_mciGetCreatorTask(UINT id)
 {
-    std::lock_guard<std::recursive_mutex> l(cmd_lock);
+    std::unique_lock<std::mutex> l(cmd_lock);
     return by_id(id) ? (HANDLE)(ULONG_PTR)K32(DWORD (WINAPI *)(void), "GetCurrentThreadId")() : nullptr;
 }
 static WINAPI BOOL tt_mciExecute(const char *cmd)

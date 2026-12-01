@@ -8,6 +8,8 @@
 #include <math.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <digitalv.h>
+#include <psapi.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -394,6 +396,172 @@ static void test_threads(void)
     CHECK(S("close t", buf) == 0);
 }
 
+/* ------------------------------------------------------------------ review fixes */
+static volatile LONG wait_rc = -1; static volatile DWORD wait_took;
+static DWORD WINAPI play_waiter(void *p)
+{
+    char buf[64]; DWORD t0 = GetTickCount();
+    wait_rc = mciSendStringA((const char *)p, buf, sizeof buf, NULL);
+    wait_took = GetTickCount() - t0;
+    return 0;
+}
+/* H2: "play ... wait" holds no lock while it waits: other threads' commands run, and a stop or close
+ * of the waiting device ends the wait (bug: every MCI call blocked for the whole play) */
+static void test_wait_unlocked(void)
+{
+    char buf[64]; HANDLE t; DWORD t0;
+    CHECK(S("open mci_tone.wav alias pa", buf) == 0 && S("open mci_tone.wav alias pb", buf) == 0);
+    t = CreateThread(NULL, 0, play_waiter, (void *)"play pa from 0 wait", 0, NULL);
+    Sleep(150);
+    t0 = GetTickCount();
+    CHECK(S("status pb mode", buf) == 0 && !strcmp(buf, "stopped"));
+    CHECK(S("status pa mode", buf) == 0 && !strcmp(buf, "playing"));
+    CHECK(GetTickCount() - t0 < 100);
+    CHECK(S("stop pa", buf) == 0);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && wait_rc == 0 && wait_took < 700);
+    CloseHandle(t);
+    /* "repeat wait" never ends by itself: a close from another thread ends it */
+    CHECK(S("open mci_tone.wav type mpegvideo alias pr", buf) == 0 || 1);
+    t = CreateThread(NULL, 0, play_waiter, (void *)"play pa from 0 wait", 0, NULL);
+    Sleep(100);
+    CHECK(S("close pa", buf) == 0);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && wait_rc == 0);
+    CloseHandle(t);
+    if (mciGetDeviceIDA("pr")) {
+        t = CreateThread(NULL, 0, play_waiter, (void *)"play pr from 0 to 100 repeat wait", 0, NULL);
+        Sleep(400);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);   /* still repeating */
+        CHECK(S("stop pr", buf) == 0);
+        CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        S("close pr", buf);
+    }
+    CHECK(S("close pb", buf) == 0);
+}
+/* M4: media files are decoded while they play, not at open (bug: a whole file into memory per open) */
+static void test_memory_bound(void)
+{
+    char buf[64]; PROCESS_MEMORY_COUNTERS_EX pm0, pm1;
+    DWORD rate = 44100, secs = 120, bytes = rate * 4 * secs, riff = 36 + bytes, sixteen = 16, avg = rate * 4;
+    WORD pcm = 1, ch = 2, align = 4, bits = 16;
+    BYTE hdr[44];
+    memcpy(hdr, "RIFF", 4); memcpy(hdr + 4, &riff, 4); memcpy(hdr + 8, "WAVEfmt ", 8); memcpy(hdr + 16, &sixteen, 4);
+    memcpy(hdr + 20, &pcm, 2); memcpy(hdr + 22, &ch, 2); memcpy(hdr + 24, &rate, 4); memcpy(hdr + 28, &avg, 4);
+    memcpy(hdr + 32, &align, 2); memcpy(hdr + 34, &bits, 2); memcpy(hdr + 36, "data", 4); memcpy(hdr + 40, &bytes, 4);
+    HANDLE f = CreateFileA("mci_long.wav", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w; WriteFile(f, hdr, 44, &w, NULL);
+    BYTE *chunk = calloc(1, 1 << 20);
+    for (DWORD i = 0; i < bytes; i += 1 << 20) WriteFile(f, chunk, (bytes - i) < (1u << 20) ? bytes - i : 1u << 20, &w, NULL);
+    CloseHandle(f); free(chunk);
+    memset(&pm0, 0, sizeof pm0); pm0.cb = sizeof pm0; pm1 = pm0;
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm0, sizeof pm0);
+    DWORD r = S("open mci_long.wav type mpegvideo alias l1", buf);
+    if (r == MCIERR_CANNOT_LOAD_DRIVER) { DeleteFileA("mci_long.wav"); return; }
+    CHECK(r == 0 && S("open mci_long.wav type mpegvideo alias l2", buf) == 0 && S("open mci_long.wav type mpegvideo alias l3", buf) == 0);
+    CHECK(S("status l1 length", buf) == 0 && abs(atoi(buf) - 120000) < 50);
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm1, sizeof pm1);
+    printf("mci: three opens of a 2-minute file: %+ld KiB private memory\n", (long)((LONG_PTR)pm1.PrivateUsage - (LONG_PTR)pm0.PrivateUsage) / 1024);
+    CHECK(pm1.PrivateUsage < pm0.PrivateUsage + (16u << 20));   /* 3 x 21 MB before */
+    /* and it plays from the middle (the decoder seeks) */
+    DWORD t0 = GetTickCount();
+    CHECK(S("play l1 from 60000 to 60300 wait", buf) == 0 && GetTickCount() - t0 >= 250);
+    S("close all", buf);
+    DeleteFileA("mci_long.wav");
+}
+/* M6, L2: corrupt files fail cleanly (bug: on i386 a huge chunk length wrapped and the walk never
+ * ended; the fmt chunk's cbSize was trusted), and a brief fuzz of the WAV and MIDI loaders */
+static void test_corrupt(void)
+{
+    char buf[64];
+    static BYTE loop[] = { 'R','I','F','F', 0,1,0,0, 'W','A','V','E', 'J','U','N','K', 0xF0,0xFF,0xFF,0xFF, 0,0,0,0 };
+    write_file("mci_bad.wav", loop, sizeof loop);
+    DWORD t0 = GetTickCount();
+    CHECK(S("open mci_bad.wav alias b", buf) == MCIERR_INVALID_FILE && GetTickCount() - t0 < 2000);
+    static BYTE cb[] = { 'R','I','F','F', 46,0,0,0, 'W','A','V','E', 'f','m','t',' ', 18,0,0,0, 2,0,1,0, 0x40,0x1F,0,0, 0,0x10,0,0, 0,1, 4,0, 32,0,
+                         'd','a','t','a', 2,0,0,0, 0,0 };   /* MS ADPCM claiming 32 extra bytes in an 18-byte chunk */
+    write_file("mci_bad.wav", cb, sizeof cb);
+    CHECK(S("open mci_bad.wav alias b", buf) == MCIERR_INVALID_FILE);
+    static BYTE mid[] = { 'M','T','h','d', 0,0,0,6, 0,1, 0xFF,0xFF, 0,96, 'X','X','X','X', 0xFF,0xFF,0xFF,0xF0, 'M','T','r','k', 0xFF,0xFF,0xFF,0xFF, 0,0x90,0x40 };
+    write_file("mci_bad.mid", mid, sizeof mid);
+    t0 = GetTickCount();
+    DWORD r = S("open mci_bad.mid alias b", buf);
+    CHECK(GetTickCount() - t0 < 2000);
+    if (!r) S("close b", buf);
+    /* fuzz: mutated copies of a valid WAV and MIDI file */
+    BYTE wav[44 + 64], song[64];
+    make_wav("mci_fz.wav"); make_mid("mci_fz.mid");
+    HANDLE f = CreateFileA("mci_fz.wav", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); DWORD n; ReadFile(f, wav, sizeof wav, &n, NULL); CloseHandle(f);
+    f = CreateFileA("mci_fz.mid", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); DWORD ns; ReadFile(f, song, sizeof song, &ns, NULL); CloseHandle(f);
+    srand(65);
+    t0 = GetTickCount();
+    for (int i = 0; i < 300; i++) {
+        BYTE m[sizeof wav]; memcpy(m, wav, sizeof m);
+        for (int k = 0; k < 4; k++) m[rand() % sizeof m] = (BYTE)rand();
+        write_file("mci_fz2.wav", m, sizeof m);
+        if (!S("open mci_fz2.wav alias fz", buf)) S("close fz", buf);
+        BYTE q[sizeof song]; memcpy(q, song, ns);
+        for (int k = 0; k < 3; k++) q[rand() % ns] = (BYTE)rand();
+        write_file("mci_fz2.mid", q, ns);
+        if (!S("open mci_fz2.mid alias fz", buf)) { S("play fz from 0 to 10 wait", buf); S("close fz", buf); }
+    }
+    printf("mci: 600 fuzzed opens in %lu ms\n", GetTickCount() - t0);
+    CHECK(S("sysinfo all quantity open", buf) == 0 && !strcmp(buf, "0"));
+    DeleteFileA("mci_bad.wav"); DeleteFileA("mci_bad.mid"); DeleteFileA("mci_fz.wav"); DeleteFileA("mci_fz.mid"); DeleteFileA("mci_fz2.wav"); DeleteFileA("mci_fz2.mid");
+}
+/* L1, L9, L10, setaudio */
+static void test_misc_fixes(void)
+{
+    char buf[64];
+    /* L1: wave format flags with a null block (bug: crashed) */
+    CHECK(S("open new type waveaudio alias n", buf) == 0);
+    CHECK(mciSendCommandA(mciGetDeviceIDA("n"), MCI_SET, MCI_WAVE_SET_CHANNELS, 0) == MCIERR_NULL_PARAMETER_BLOCK);
+    CHECK(mciSendCommandA(mciGetDeviceIDA("n"), MCI_SET, MCI_WAVE_SET_BITSPERSAMPLE, 0) == MCIERR_NULL_PARAMETER_BLOCK);
+    CHECK(S("play n wait", buf) == 0);   /* nothing recorded: nothing to play */
+    S("close n", buf);
+    /* L9: a format waveOut cannot play is the play's error (bug: the player failed silently, play "succeeded") */
+    static BYTE mp3[] = { 'R','I','F','F', 38,0,0,0, 'W','A','V','E', 'f','m','t',' ', 18,0,0,0, 0x55,0, 1,0, 0x40,0x1F,0,0, 0xE8,3,0,0, 1,0, 0,0, 0,0,
+                          'd','a','t','a', 2,0,0,0, 0,0 };
+    write_file("mci_mp3.wav", mp3, sizeof mp3);
+    CHECK(S("open mci_mp3.wav alias m3", buf) == 0);
+    CHECK(S("play m3 wait", buf) == MCIERR_WAVE_OUTPUTSUNSUITABLE);
+    CHECK(S("status m3 mode", buf) == 0 && !strcmp(buf, "stopped"));
+    S("close m3", buf); DeleteFileA("mci_mp3.wav");
+    /* L10: the sequencer's tempo (bug: accepted and ignored): 600 ms of song at 200 instead of 100 bpm */
+    make_mid("mci_song.mid");
+    CHECK(S("open mci_song.mid alias s", buf) == 0);
+    CHECK(S("set s tempo 200", buf) == 0 && S("status s tempo", buf) == 0 && !strcmp(buf, "200"));
+    DWORD t0 = GetTickCount();
+    CHECK(S("play s from 1800 wait", buf) == 0);
+    DWORD took = GetTickCount() - t0;
+    CHECK(took >= 250 && took < 500);
+    CHECK(S("set s tempo 0", buf) == MCIERR_OUTOFRANGE);
+    CHECK(S("set s audio all off", buf) == 0);
+    S("close s", buf);
+    /* setaudio: digital video volume 0..1000 per side */
+    if (S("open mci_tone.wav type mpegvideo alias v", buf) == 0) {
+        CHECK(S("status v volume", buf) == 0 && !strcmp(buf, "1000"));
+        CHECK(S("setaudio v volume to 500", buf) == 0 && S("status v volume", buf) == 0 && !strcmp(buf, "500"));
+        CHECK(S("setaudio v left volume to 250", buf) == 0 && S("status v left volume", buf) == 0 && !strcmp(buf, "250"));
+        CHECK(S("status v right volume", buf) == 0 && !strcmp(buf, "500") && S("status v volume", buf) == 0 && !strcmp(buf, "375"));
+        CHECK(S("setaudio v volume to 1001", buf) == MCIERR_OUTOFRANGE);
+        CHECK(S("setaudio v volume to", buf) == MCIERR_BAD_INTEGER);
+        CHECK(S("setaudio v off", buf) == 0 && S("setaudio v on", buf) == 0);
+        CHECK(S("setaudio v on off", buf) == MCIERR_FLAGS_NOT_COMPATIBLE);
+        CHECK(S("setaudio v", buf) == MCIERR_MISSING_PARAMETER);
+        MCI_DGV_SETAUDIO_PARMSA sa = { 0 };
+        sa.dwItem = MCI_DGV_SETAUDIO_VOLUME; sa.dwValue = 800;
+        CHECK(mciSendCommandA(mciGetDeviceIDA("v"), MCI_SETAUDIO, MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE, (DWORD_PTR)&sa) == 0);
+        CHECK(mciSendCommandA(mciGetDeviceIDA("v"), MCI_SETAUDIO, MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE, 0) == MCIERR_NULL_PARAMETER_BLOCK);
+        CHECK(S("status v volume", buf) == 0 && !strcmp(buf, "800"));
+        DWORD t1 = GetTickCount();
+        CHECK(S("play v from 0 to 200 wait", buf) == 0 && GetTickCount() - t1 >= 150);
+        S("close v", buf);
+    }
+    CHECK(S("open mci_tone.wav alias t", buf) == 0);
+    CHECK(S("setaudio t volume to 500", buf) == MCIERR_UNRECOGNIZED_COMMAND);   /* not a digital video device */
+    S("close t", buf);
+}
+
 int main(void)
 {
     win = CreateWindowExA(0, "static", "mci", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
@@ -404,6 +572,11 @@ int main(void)
     test_mpegvideo();
     test_errors();
     test_threads();
+    make_wav("mci_tone.wav");
+    test_wait_unlocked();
+    test_memory_bound();
+    test_corrupt();
+    test_misc_fixes();
     DeleteFileA("mci_tone.wav"); DeleteFileA("mci_song.mid");
     if (!fails) printf("MCI OK\n");
     return fails;
