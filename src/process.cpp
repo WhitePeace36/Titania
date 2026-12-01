@@ -2097,7 +2097,7 @@ int main(int argc, char **argv)
     }
     if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
     run_in_other_runtime(argv, exe_path);
-    { extern void tt_address_space_init(const char *exe); tt_address_space_init(exe_path); }   /* before anything is mapped for the program */
+    { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
      * (module+offset frames) and dump core (host stacks through coredumpctl; gdb cannot attach) */

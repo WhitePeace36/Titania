@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/resource.h>
+#include <sys/personality.h>
 #include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1314,15 +1315,82 @@ int tt_ncpus(void) { return topo_count(); }
  * before stays where it is. Large-address-aware programs keep all 4 GiB. */
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
-void tt_address_space_init(const char *exe) { (void)exe; }
+void tt_address_space_init(const char *exe, char **argv) { (void)exe; (void)argv; }
 static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
 #else
 static uintptr_t user_limit = 0x7FFEFFFFu;
 bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
 static uintptr_t beyond[128][2]; static int nbeyond;   /* what tt_address_space_init reserved: no memory, to the program */
 uintptr_t tt_max_app_address(void) { return user_limit; }
-void tt_address_space_init(const char *exe)
+/* The legacy mmap layout (ulimit -s unlimited, personality ADDR_COMPAT_LAYOUT, vm.legacy_va_layout): the
+ * kernel places mappings bottom-up from a third of the address space and never looks below it, so a third of
+ * a 32-bit program's memory is out of reach (1212 of 1956 MiB could be had). The first two are this process's
+ * own settings: give the stack a limit, clear the personality bit and start again. */
+static void leave_legacy_layout(char **argv)
 {
+    struct rlimit rl;
+    bool unlimited = !getrlimit(RLIMIT_STACK, &rl) && rl.rlim_cur == RLIM_INFINITY;
+    int pers = personality(0xFFFFFFFF);
+    bool compat = pers != -1 && (pers & ADDR_COMPAT_LAYOUT);
+    if (getenv("TITANIA_VA_LAYOUT")) { unsetenv("TITANIA_VA_LAYOUT"); unlimited = compat = false; }   /* started again already */
+    if (unlimited || compat) {
+        if (unlimited) { rl.rlim_cur = 8u << 20; setrlimit(RLIMIT_STACK, &rl); }
+        if (compat) personality(pers & ~ADDR_COMPAT_LAYOUT);
+        setenv("TITANIA_VA_LAYOUT", "1", 1);
+        execv("/proc/self/exe", argv);
+        unsetenv("TITANIA_VA_LAYOUT");
+    }
+    char c = '0';
+    int fd = open("/proc/sys/vm/legacy_va_layout", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { if (read(fd, &c, 1) != 1) c = '0'; close(fd); }
+    if (c != '0') tt_log("vm.legacy_va_layout is set: about a third of this 32-bit program's address space cannot be used\n");
+}
+/* Host libraries a program brings in later take its address space when they are mapped after the reservation
+ * below: the Vulkan loader and its drivers (Mesa with LLVM: 204 MiB of a 2 GiB program measured). Loading
+ * them now, while everything still maps above 2 GiB, keeps them there. For programs that import a graphics
+ * API (TITANIA_PRELOAD_GPU=1: always, 0: never); what a program loads on its own later (OpenGL drivers, a
+ * Direct3D DLL loaded by name) still lands below. */
+static void preload_host_libraries(void)
+{
+    void *vk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!vk) return;
+    typedef int (*enum_t)(const char *, uint32_t *, void *);
+    if (enum_t e = (enum_t)dlsym(vk, "vkEnumerateInstanceExtensionProperties")) { uint32_t n = 0; e(NULL, &n, NULL); }   /* loads the drivers */
+}
+/* the program's import table names a graphics DLL (read from the file: nothing is mapped yet) */
+static bool imports_graphics(int fd)
+{
+    uint8_t h[0x40]; uint8_t nt[24 + 240]; 
+    if (pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return false;
+    uint32_t pe = *(uint32_t *)(h + 0x3C);
+    if (pread(fd, nt, sizeof nt, pe) < 24 + 0x70) return false;
+    unsigned nsec = *(uint16_t *)(nt + 6), ohsz = *(uint16_t *)(nt + 20);
+    bool plus = *(uint16_t *)(nt + 24) == 0x20B;
+    uint32_t imp_rva = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 8), imp_size = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 12);
+    if (!imp_rva || nsec > 96) return false;
+    uint8_t sec[96 * 40];
+    if (pread(fd, sec, nsec * 40, pe + 24 + ohsz) != (ssize_t)(nsec * 40)) return false;
+    auto off = [&](uint32_t rva) -> off_t {
+        for (unsigned i = 0; i < nsec; i++) {
+            uint32_t va = *(uint32_t *)(sec + i * 40 + 12), raw = *(uint32_t *)(sec + i * 40 + 16), ptr = *(uint32_t *)(sec + i * 40 + 20);
+            if (rva >= va && rva < va + raw) return (off_t)(ptr + (rva - va));
+        }
+        return -1;
+    };
+    static const char *const gfx[] = { "d3d8", "d3d9", "d3d10", "d3d11", "d3d12", "dxgi", "ddraw", "opengl32", "vulkan-1", "d3dx", "d2d1" };
+    for (uint32_t i = 0; i < 512 && (i + 1) * 20 <= (imp_size ? imp_size : 512 * 20); i++) {
+        uint8_t d[20]; char name[32] = "";
+        off_t o = off(imp_rva + i * 20);
+        if (o < 0 || pread(fd, d, 20, o) != 20 || !*(uint32_t *)(d + 12)) break;
+        off_t no = off(*(uint32_t *)(d + 12));
+        if (no < 0 || pread(fd, name, sizeof name - 1, no) <= 0) continue;
+        for (const char *g : gfx) if (!strncasecmp(name, g, strlen(g))) return true;
+    }
+    return false;
+}
+void tt_address_space_init(const char *exe, char **argv)
+{
+    leave_legacy_layout(argv);
     const char *force = getenv("PROTON_FORCE_LARGE_ADDRESS_AWARE");
     bool laa = force && *force && strcmp(force, "0");
     int fd = laa ? -1 : open(exe, O_RDONLY | O_CLOEXEC);
@@ -1331,6 +1399,8 @@ void tt_address_space_init(const char *exe)
         if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
             pread(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4))
             laa = *(uint16_t *)(fh + 4 + 18) & 0x20;   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+        const char *pre = getenv("TITANIA_PRELOAD_GPU");
+        if (!laa && (pre ? !strcmp(pre, "1") : imports_graphics(fd))) preload_host_libraries();
         close(fd);
     }
     if (laa) { user_limit = 0xFFFEFFFFu; return; }

@@ -231,7 +231,13 @@ static void test_fill(void)
      * the space is full it is reported so */
     CHECK(got + (400u << 20) > before.ullAvailVirtual);
     CHECK(full.ullAvailVirtual < (400u << 20));
-    if (max_addr < 0x80000000u) CHECK(got > (1200u << 20) && highest < 0x80000000u);
+    /* (vm.legacy_va_layout: the kernel maps bottom-up from a third of the address space; Titania cannot change a
+     * system-wide setting, unlike ulimit -s unlimited, which it leaves by starting again) */
+    char legacy = '0';
+    FILE *lf = fopen("Z:\\proc\\sys\\vm\\legacy_va_layout", "r");
+    if (lf) { if (fread(&legacy, 1, 1, lf) != 1) legacy = '0'; fclose(lf); }
+    if (legacy != '0') printf("SKIP: vm.legacy_va_layout=%c, the amount of usable address space is not checked\n", legacy);
+    else if (max_addr < 0x80000000u) CHECK(got > (1200u << 20) && highest < 0x80000000u);
     else CHECK(got > (2600u << 20) && highest >= 0x80000000u);   /* large-address-aware: the upper half is used */
     /* with the space full, small allocations still work or fail cleanly */
     void *small = HeapAlloc(GetProcessHeap(), 0, 64);
@@ -353,6 +359,7 @@ int main(int argc, char **argv)
     int forced = argc > 1 && !strcmp(argv[1], "forced");
     SYSTEM_INFO si; GetSystemInfo(&si);
     max_addr = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    if (argc > 1 && !strcmp(argv[1], "hostlibs")) return hostlibs();
     const BYTE *img = (const BYTE *)GetModuleHandleW(NULL);
     int laa = (*(const WORD *)(img + *(const LONG *)(img + 0x3C) + 4 + 18) & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
 #ifdef _WIN64
