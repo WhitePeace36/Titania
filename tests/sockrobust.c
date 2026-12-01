@@ -526,6 +526,171 @@ static void address_text(void)
     CHECK(!GetHostNameW(wname, 256) && (int)wcslen(wname) == len);
 }
 
+/* bugs (round 2): inet_pton/inet_ntop and WSAStringToAddress/WSAAddressToString used glibc rules and
+ * atoi ports; Windows builds them on RtlIpv4/RtlIpv6 (expected values from Wine's protocol.c, which
+ * runs on Windows) */
+static void address_text_windows(void)
+{
+    /* inet_pton writes the address as far as it parses, even when it returns 0 */
+    DWORD v4 = 0xdeadbeef;
+    WSASetLastError(0xdeadbeef);
+    CHECK(inet_pton(AF_INET, "1.1.1.0a", &v4) == 0 && v4 == 0x00010101 && WSAGetLastError() == 0xdeadbeef);
+    v4 = 0xdeadbeef;
+    CHECK(inet_pton(AF_INET, "127.127.127.255:123", &v4) == 0 && v4 == 0xff7f7f7f);
+    v4 = 0xdeadbeef;
+    CHECK(inet_pton(AF_INET, "1.1.1.010", &v4) == 0 && v4 == 0xdeadbeef);   /* strict: no octal */
+    USHORT w[8];
+    memset(w, 0xab, sizeof w);
+    CHECK(inet_pton(AF_INET6, "1111:2222:3333:4444:5555::0x88", w) == 0 && w[4] == 0x5555 && w[5] == 0 && w[7] == 0x8800);
+    memset(w, 0xab, sizeof w);
+    CHECK(inet_pton(AF_INET6, "1111:2222:", w) == 0 && w[0] == 0x1111 && w[1] == 0x2222 && w[2] == 0xabab);
+    memset(w, 0xab, sizeof w);
+    CHECK(inet_pton(AF_INET6, "1::001.2.3.4", w) == 1 && w[0] == 0x100 && w[6] == 0x201 && w[7] == 0x403);   /* glibc refused */
+    memset(w, 0xab, sizeof w);
+    CHECK(inet_pton(AF_INET6, "::0:a:b:c:d:e:f", w) == 1 && w[1] == 0 && w[2] == 0xa00 && w[7] == 0xf00);
+    WSASetLastError(0xdeadbeef);
+    CHECK(InetPtonW(AF_INET6, L"2001::FFD3::57ab", w) == 0 && WSAGetLastError() == WSAEINVAL);
+    EXPECT_ERR(inet_pton(AF_INET6, "::1", null_ptr), WSAEFAULT);
+
+    /* inet_ntop: ISATAP, IPv4-compatible and -mapped like Windows (glibc: fe80::5efe:a00:1) */
+    static const struct { USHORT w[8]; const char *s; } nt[] = {
+        { { 0x80fe, 0, 0, 0, 0, 0xfe5e, 0x000a, 0x0100 }, "fe80::5efe:10.0.0.1" },
+        { { 0, 0, 0, 0, 0, 0, 0x0201, 0x0403 }, "::1.2.3.4" },
+        { { 0, 0, 0, 0, 0, 0xffff, 0x0201, 0x0403 }, "::ffff:1.2.3.4" },
+        { { 0, 0, 0, 0, 0xffff, 0, 0x0201, 0x0403 }, "::ffff:0:1.2.3.4" },
+        { { 0x0100, 0, 0, 0x0200, 0, 0, 0x0300, 0x0400 }, "1::2:0:0:3:4" },
+    };
+    char buf[64]; WCHAR wbuf[64];
+    for (int i = 0; i < (int)(sizeof nt / sizeof *nt); i++) {
+        CHECK(inet_ntop(AF_INET6, (void *)nt[i].w, buf, sizeof buf) == buf && !strcmp(buf, nt[i].s));
+        CHECK(InetNtopW(AF_INET6, (void *)nt[i].w, wbuf, 64) == wbuf && wbuf[0] == (WCHAR)nt[i].s[0] && wcslen(wbuf) == strlen(nt[i].s));
+        if (strcmp(buf, nt[i].s)) printf("inet_ntop %d: %s, want %s\n", i, buf, nt[i].s);
+    }
+    CHECK(inet_ntop(AF_INET6, (void *)nt[0].w, buf, strlen(nt[0].s)) == NULL && WSAGetLastError() == (int)0xC000000D);
+    CHECK(inet_ntop(AF_INET6, (void *)nt[0].w, buf, strlen(nt[0].s) + 1) == buf);
+
+    /* WSAStringToAddress: ports never 0, hex/octal allowed, the sockaddr zeroed and partly filled on failure */
+    static const struct { const char *s; ULONG addr; USHORT port; int err; } st[] = {
+        { "127.127.127.127:0", 0x7f7f7f7f, 0, WSAEINVAL }, { "127.127.127.127:", 0x7f7f7f7f, 0, WSAEINVAL },
+        { "127.127.127.127:65537", 0x7f7f7f7f, 0, WSAEINVAL }, { "127.127.127.127:0xAbCd", 0x7f7f7f7f, 43981, 0 },
+        { "127.127.127.127:010", 0x7f7f7f7f, 8, 0 }, { "1.1.1.008", 0x01010100, 0, WSAEINVAL }, { "1:1", 1, 1, 0 },
+        { "0x123456789", 0x23456789, 0, 0 }, { "", 0, 0, WSAEINVAL }, { "3.4.5.6 ", 0x03040506, 0, WSAEINVAL },
+    };
+    for (int i = 0; i < (int)(sizeof st / sizeof *st); i++) {
+        SOCKADDR_IN sa; int len = sizeof sa + 10;
+        memset(&sa, 0xab, sizeof sa);
+        WSASetLastError(0xdeadbeef);
+        int r = WSAStringToAddressA((char *)st[i].s, AF_INET, NULL, (SOCKADDR *)&sa, &len);
+        int ok = r == (st[i].err ? SOCKET_ERROR : 0) && (!st[i].err || WSAGetLastError() == st[i].err) &&
+                 sa.sin_family == (st[i].err ? 0 : AF_INET) && sa.sin_addr.s_addr == htonl(st[i].addr) && sa.sin_port == htons(st[i].port) &&
+                 len == (st[i].err ? (int)sizeof sa + 10 : (int)sizeof sa);
+        if (!ok) { printf("WSAStringToAddressA(\"%s\") = %d (%d) family %u addr %08lx port %u len %d\n", st[i].s, r, WSAGetLastError(), sa.sin_family, sa.sin_addr.s_addr, ntohs(sa.sin_port), len); fails++; }
+    }
+    SOCKADDR_IN6 s6; int len6 = sizeof s6;
+    memset(&s6, 0xab, sizeof s6);
+    CHECK(!WSAStringToAddressW(L"[fe80::1%4]:65535", AF_INET6, NULL, (SOCKADDR *)&s6, &len6) && len6 == sizeof s6 &&
+          s6.sin6_family == AF_INET6 && s6.sin6_port == 0xffff && s6.sin6_scope_id == 4 && s6.sin6_flowinfo == 0 && s6.sin6_addr.s6_bytes[0] == 0xfe);
+    memset(&s6, 0xab, sizeof s6); len6 = sizeof s6;
+    EXPECT_ERR(WSAStringToAddressA("::1]:65535", AF_INET6, NULL, (SOCKADDR *)&s6, &len6), WSAEINVAL);
+    CHECK(s6.sin6_family == 0 && s6.sin6_port == 0 && s6.sin6_addr.s6_bytes[15] == 1);
+    len6 = 4;
+    EXPECT_ERR(WSAStringToAddressA("::1", AF_INET6, NULL, (SOCKADDR *)&s6, &len6), WSAEFAULT);
+    CHECK(len6 == sizeof s6);
+    len6 = sizeof s6;
+    EXPECT_ERR(WSAStringToAddressA(null_ptr, AF_INET6, NULL, (SOCKADDR *)&s6, &len6), WSAEINVAL);
+    EXPECT_ERR(WSAStringToAddressA("::1", AF_INET6, NULL, null_ptr, &len6), WSAEFAULT);
+    EXPECT_ERR(WSAStringToAddressA("1.2.3.4", AF_UNIX, NULL, (SOCKADDR *)&s6, &len6), WSAEINVAL);
+
+    /* WSAAddressToString: IPv6 with scope and port, Windows' IPv6 forms, Bluetooth */
+    memset(&s6, 0, sizeof s6);
+    s6.sin6_family = AF_INET6; s6.sin6_port = htons(80); s6.sin6_scope_id = 3;
+    memcpy(&s6.sin6_addr, nt[0].w, 16);
+    DWORD n = sizeof buf;
+    CHECK(!WSAAddressToStringA((SOCKADDR *)&s6, sizeof s6, NULL, buf, &n) && !strcmp(buf, "[fe80::5efe:10.0.0.1%3]:80") && n == strlen(buf) + 1);
+    n = 5;
+    EXPECT_ERR(WSAAddressToStringW((SOCKADDR *)&s6, sizeof s6, NULL, wbuf, &n), WSAEFAULT);
+    CHECK(n == strlen("[fe80::5efe:10.0.0.1%3]:80") + 1);
+    EXPECT_ERR(WSAAddressToStringA((SOCKADDR *)&s6, sizeof s6 - 1, NULL, buf, &n), WSAEFAULT);   /* too short for its family */
+#pragma pack(push, 1)
+    struct { USHORT fam; ULONGLONG bt; GUID svc; ULONG port; } bth = { 32, 0xdeadbeefcafeULL, { 0 }, 200 };
+#pragma pack(pop)
+    n = sizeof buf;
+    CHECK(!WSAAddressToStringA((SOCKADDR *)&bth, sizeof bth, NULL, buf, &n) && !strcmp(buf, "(DE:AD:BE:EF:CA:FE):200"));
+    n = 64;
+    CHECK(!WSAAddressToStringW((SOCKADDR *)&bth, sizeof bth, NULL, wbuf, &n) && !wcscmp(wbuf, L"(DE:AD:BE:EF:CA:FE):200") && n == 24);
+    bth.fam = 99; n = sizeof buf;
+    EXPECT_ERR(WSAAddressToStringA((SOCKADDR *)&bth, sizeof bth, NULL, buf, &n), WSAEINVAL);
+}
+
+/* bug (round 2): Winsock worked before WSAStartup and after the last WSACleanup, and WSACleanup
+ * without WSAStartup succeeded; Windows fails with WSANOTINITIALISED (Wine sock.c test_WithoutWSAStartup,
+ * protocol.c test_startup) */
+static void not_initialised(void)
+{
+    struct sockaddr_in a = loopback(0); char buf[64]; DWORD n = sizeof buf; int len = sizeof a;
+    struct addrinfo *ai = NULL; fd_set rs; FD_ZERO(&rs); struct timeval tv = { 0, 0 };
+    EXPECT_ERR(WSACleanup(), WSANOTINITIALISED);
+    WSASetLastError(0xdeadbeef);
+    CHECK(socket(AF_INET, SOCK_STREAM, 0) == INVALID_SOCKET && WSAGetLastError() == WSANOTINITIALISED);
+    WSASetLastError(0xdeadbeef);
+    CHECK(WSASocketA(0, 0, 0, NULL, 0, 0) == INVALID_SOCKET && WSAGetLastError() == WSANOTINITIALISED);
+    WSASetLastError(0xdeadbeef);
+    CHECK(gethostbyname("localhost") == NULL && WSAGetLastError() == WSANOTINITIALISED);
+    CHECK(getaddrinfo("127.0.0.1", NULL, NULL, &ai) == WSANOTINITIALISED && !ai);
+    EXPECT_ERR(gethostname(buf, sizeof buf), WSANOTINITIALISED);
+    EXPECT_ERR(select(0, &rs, NULL, NULL, &tv), WSANOTINITIALISED);
+    EXPECT_ERR(WSAStringToAddressA("1.2.3.4", AF_INET, NULL, (SOCKADDR *)&a, &len), WSANOTINITIALISED);
+    EXPECT_ERR(WSAAddressToStringA((SOCKADDR *)&a, sizeof a, NULL, buf, &n), WSANOTINITIALISED);
+    WSASetLastError(0xdeadbeef);
+    CHECK(getservbyname("http", "tcp") == NULL && WSAGetLastError() == WSANOTINITIALISED);
+    /* the byte-order and address helpers need no WSAStartup */
+    CHECK(htons(1) == 0x100 && inet_addr("1.2.3.4") == 0x04030201);
+    DWORD v4; CHECK(inet_pton(AF_INET, "1.2.3.4", &v4) == 1);
+
+    /* WSAStartup: versions, data, error order */
+    static const struct { WORD ver, agreed; } vt[] = {
+        { MAKEWORD(0, 0), MAKEWORD(2, 2) }, { MAKEWORD(0, 1), MAKEWORD(2, 2) }, { MAKEWORD(1, 0), MAKEWORD(1, 0) },
+        { MAKEWORD(1, 2), MAKEWORD(1, 1) }, { MAKEWORD(1, 0xff), MAKEWORD(1, 1) }, { MAKEWORD(2, 1), MAKEWORD(2, 1) },
+        { MAKEWORD(2, 3), MAKEWORD(2, 2) }, { MAKEWORD(3, 0), MAKEWORD(2, 2) }, { MAKEWORD(0xff, 0), MAKEWORD(2, 2) },
+    };
+    for (int i = 0; i < (int)(sizeof vt / sizeof *vt); i++) {
+        WSADATA d; memset(&d, 0xcc, sizeof d); d.lpVendorInfo = (void *)0xdeadbeef;
+        int major = LOBYTE(vt[i].ver);
+        int r = WSAStartup(vt[i].ver, &d);
+        CHECK(r == (major ? 0 : WSAVERNOTSUPPORTED));
+        CHECK(d.wVersion == vt[i].agreed && d.wHighVersion == 0x202 && d.lpVendorInfo == (void *)0xdeadbeef);
+        CHECK(!strcmp(d.szDescription, "WinSock 2.0") && !strcmp(d.szSystemStatus, "Running"));
+        CHECK(d.iMaxSockets == (major == 1 ? 32767 : 0) && d.iMaxUdpDg == (major == 1 ? 65467 : 0));
+        if (!r) {
+            CHECK(!WSAStartup(vt[i].ver, &d));
+            WSASetLastError(0xdeadbeef);
+            CHECK(!WSACleanup() && WSAGetLastError() == 0);
+            CHECK(!WSACleanup());
+        }
+        EXPECT_ERR(WSACleanup(), WSANOTINITIALISED);
+        CHECK(WSAStartup(vt[i].ver, NULL) == (major ? WSAEFAULT : WSAVERNOTSUPPORTED));
+    }
+    /* after the last WSACleanup an open socket's calls are refused, and the socket (every handle of it)
+       is gone once Winsock starts again; an inner WSACleanup leaves sockets alone */
+    WSADATA d; CHECK(!WSAStartup(MAKEWORD(2, 2), &d));
+    CHECK(!WSAStartup(MAKEWORD(2, 2), &d));
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0), dup = INVALID_SOCKET;
+    CHECK(s != INVALID_SOCKET);
+    CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)s, GetCurrentProcess(), (HANDLE *)&dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(!WSACleanup());
+    CHECK(!bind(s, (struct sockaddr *)&a, sizeof a));   /* still started once */
+    CHECK(!WSACleanup());
+    EXPECT_ERR(getsockname(s, (struct sockaddr *)&a, &len), WSANOTINITIALISED);
+    EXPECT_ERR(closesocket(s), WSANOTINITIALISED);
+    CHECK(!WSAStartup(MAKEWORD(2, 2), &d));
+    len = sizeof a;
+    EXPECT_ERR(getsockname(s, (struct sockaddr *)&a, &len), WSAENOTSOCK);
+    EXPECT_ERR(send(dup, "x", 1, 0), WSAENOTSOCK);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT && CloseHandle(ev));   /* other handles stay */
+    CHECK(!WSACleanup());
+}
+
 /* ------------------------------------------------------------------ socket state */
 
 static void socket_state(void)
@@ -808,6 +973,7 @@ static void ioctl_completion(void)
 
 int main(void)
 {
+    not_initialised();
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
     option_pointers();
     ioctl_pointers();
@@ -820,6 +986,7 @@ int main(void)
     close_fd_reuse();
     stashed_error_readable();
     address_text();
+    address_text_windows();
     socket_state();
     overlapped_result();
     overlapped_result_race();
