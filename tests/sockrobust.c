@@ -300,6 +300,35 @@ static void udp_port_unreachable(void)
         Sleep(50);
         if (connreset) {
             EXPECT_ERR(recv(u, buf, sizeof buf, 0), WSAECONNRESET);
+        } else {
+            /* the ignored port unreachable makes nothing readable (bug: select said readable and the
+               blocking recv that followed slept) */
+            fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 100000 };
+            CHECK(send(u, buf, sizeof buf, 0) == sizeof buf); Sleep(50);
+            CHECK(select(0, &rs, NULL, NULL, &tv) == 0 && rs.fd_count == 0);
+            CHECK(send(u, buf, sizeof buf, 0) == sizeof buf); Sleep(50);
+            WSAPOLLFD pf = { u, POLLRDNORM, 0 };
+            CHECK(WSAPoll(&pf, 1, 100) == 0 && pf.revents == 0);
+            WSAEVENT ev = WSACreateEvent();
+            CHECK(!WSAEventSelect(u, ev, FD_READ));
+            CHECK(send(u, buf, sizeof buf, 0) == sizeof buf);
+            CHECK(WaitForSingleObject(ev, 200) == WAIT_TIMEOUT);
+            WSANETWORKEVENTS ne; CHECK(!WSAEnumNetworkEvents(u, ev, &ne) && !(ne.lNetworkEvents & FD_READ));
+            /* a real datagram afterwards still is: from a peer the socket connects to now */
+            SOCKET peer = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in pa = loopback(0), ua; int pl = sizeof pa, ul = sizeof ua;
+            bind(peer, (struct sockaddr *)&pa, sizeof pa); getsockname(peer, (struct sockaddr *)&pa, &pl);
+            getsockname(u, (struct sockaddr *)&ua, &ul);
+            CHECK(!connect(u, (struct sockaddr *)&pa, sizeof pa));
+            CHECK(sendto(peer, "late", 4, 0, (struct sockaddr *)&ua, ul) == 4);
+            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+            CHECK(!WSAEnumNetworkEvents(u, ev, &ne) && (ne.lNetworkEvents & FD_READ));
+            CHECK(!WSAEventSelect(u, NULL, 0)); WSACloseEvent(ev);
+            FD_ZERO(&rs); FD_SET(u, &rs);
+            CHECK(select(0, &rs, NULL, NULL, &tv) == 1);
+            CHECK(recv(u, buf, sizeof buf, 0) == 4 && !memcmp(buf, "late", 4));
+            closesocket(peer);
+            CHECK(!connect(u, (struct sockaddr *)&a, sizeof a));
         }
         /* no datagram arrived: then only WSAEWOULDBLOCK (one reset at a time, none with SIO_UDP_CONNRESET off) */
         for (int i = 0; i < 4; i++) { int r = recv(u, buf, sizeof buf, 0); int e = WSAGetLastError(); if (r == SOCKET_ERROR && e == WSAECONNRESET && connreset) continue; CHECK(r == SOCKET_ERROR && e == WSAEWOULDBLOCK); break; }
@@ -557,7 +586,55 @@ static void buffer_arrays(void)
     CHECK(tiny[0] == 'A');
     fl = sizeof from; flags = 0;
     CHECK(!WSARecvFrom(srv, &wb, 1, &got, &flags, (struct sockaddr *)&from, &fl, NULL, NULL) && got == 4 && !memcmp(buf, "data", 4) && fl == sizeof from);
+    /* an unreadable length pointer is WSAEFAULT (bug: read unprobed) */
+    EXPECT_ERR(recvfrom(srv, buf, sizeof buf, 0, (struct sockaddr *)&from, BAD), WSAEFAULT);
+    fl = sizeof from;
+    EXPECT_ERR(recvfrom(srv, buf, sizeof buf, 0, BAD, &fl), WSAEFAULT);
+    /* the overlapped forms check the buffer array like the others (bug: WSASendMsg/WSARecvMsg did not) */
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+    WSAMSG msg = { 0 }; msg.lpBuffers = null_ptr; msg.dwBufferCount = 1;
+    EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAEFAULT);
+    msg.lpBuffers = &one; msg.dwBufferCount = 2000;
+    EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAENOBUFS);
+    GUID rg = WSAID_WSARECVMSG; LPFN_WSARECVMSG precvmsg = NULL; DWORD sz;
+    CHECK(!WSAIoctl(srv, SIO_GET_EXTENSION_FUNCTION_POINTER, &rg, sizeof rg, &precvmsg, sizeof precvmsg, &sz, NULL, NULL));
+    if (precvmsg) {
+        msg.lpBuffers = null_ptr; msg.dwBufferCount = 1;
+        EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAEFAULT);
+        msg.lpBuffers = &wb; msg.dwBufferCount = 5000;
+        EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAENOBUFS);
+    }
+    WSACloseEvent(ov.hEvent);
     closesocket(u); closesocket(srv);
+
+    /* stream sockets ignore from and fromlen, as on Windows (bug: a TCP recvfrom with fromlen 0 failed
+       with WSAEFAULT; code that shares one receive helper for TCP and UDP passes such lengths) */
+    SOCKET c, s; tcp_pair(&c, &s);
+    CHECK(send(c, "hi", 2, 0) == 2); Sleep(20);
+    memset(tiny, 'A', sizeof tiny); fl = 0;
+    CHECK(recvfrom(s, buf, sizeof buf, 0, (struct sockaddr *)tiny, &fl) == 2 && !memcmp(buf, "hi", 2));
+    CHECK(tiny[0] == 'A' && fl == 0);   /* untouched */
+    CHECK(send(c, "yo", 2, 0) == 2); Sleep(20);
+    fl = -5; flags = 0; got = 0;
+    CHECK(!WSARecvFrom(s, &wb, 1, &got, &flags, (struct sockaddr *)tiny, &fl, NULL, NULL) && got == 2 && fl == -5 && tiny[0] == 'A');
+    ov.hEvent = WSACreateEvent(); fl = 1; flags = 0; got = 0;
+    int r = WSARecvFrom(s, &wb, 1, &got, &flags, (struct sockaddr *)tiny, &fl, &ov, NULL);
+    CHECK(r == 0 || WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(send(c, "ov", 2, 0) == 2);
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAGetOverlappedResult(s, &ov, &got, FALSE, &flags) && got == 2 && fl == 1 && tiny[0] == 'A');
+    WSACloseEvent(ov.hEvent);
+    /* SIOCATMARK with SO_OOBINLINE: FALSE while urgent data is ahead (bug: TRUE before the mark) */
+    BOOL on = TRUE; u_long mark = 7;
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_OOBINLINE, (char *)&on, sizeof on));
+    CHECK(!ioctlsocket(s, SIOCATMARK, &mark) && mark == TRUE);
+    CHECK(send(c, "ab", 2, 0) == 2 && send(c, "c", 1, MSG_OOB) == 1); Sleep(50);
+    CHECK(!ioctlsocket(s, SIOCATMARK, &mark) && mark == FALSE);
+    char in[8]; int k = 0;
+    for (int i = 0; i < 10 && k < 3; i++) { int n2 = recv(s, in + k, 3 - k, 0); if (n2 <= 0) break; k += n2; }
+    CHECK(k == 3 && !memcmp(in, "abc", 3));
+    CHECK(!ioctlsocket(s, SIOCATMARK, &mark) && mark == TRUE);
+    closesocket(c); closesocket(s);
 }
 
 /* ------------------------------------------------------------------ connect, duplicate */
