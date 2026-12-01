@@ -63,10 +63,13 @@ __attribute__((noinline)) void port_lock_slow(port *p)
         uint32_t z = 0;
         if (__atomic_load_n(&p->lock, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
+    tt_ns_blocked++;   /* waiting for it, holding nothing */
     while (__atomic_exchange_n(&p->lock, 2, __ATOMIC_ACQUIRE)) tt_futex_wait(&p->lock, 2, NULL);
+    tt_ns_blocked--;
 }
-inline void port_lock(port *p) { uint32_t z = 0; if (!__atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) port_lock_slow(p); }
-inline void port_unlock(port *p) { if (__atomic_exchange_n(&p->lock, 0, __ATOMIC_RELEASE) == 2) tt_futex_wake(&p->lock, 1); }
+/* (a no-suspend region, titania.h: a thread stopped or terminated with the port's lock blocked the port) */
+inline void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (!__atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) port_lock_slow(p); }
+inline void port_unlock(port *p) { if (__atomic_exchange_n(&p->lock, 0, __ATOMIC_RELEASE) == 2) tt_futex_wake(&p->lock, 1); tt_nosuspend_leave(); }
 /* lock held */
 __attribute__((noinline)) void ring_grow(port *p)
 {

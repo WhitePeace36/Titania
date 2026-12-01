@@ -978,12 +978,13 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
     if (tt_nosuspend > 0) {   /* stops when it leaves the region */
         tt_suspend_pending = 1;
+        tt_thread *t = tt_current();
+        if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* what GetThreadContext shows until it has stopped */
+        __atomic_store_n(&t->susp_in, 2, __ATOMIC_RELEASE);             /* the request is seen, the stop comes when it leaves the region */
         if (tt_ns_blocked) {
             /* blocked in the region (a contended lock, a condition wait): it holds nothing of what it waits for
              * and runs none of the program's code before it stops itself, so it counts as stopped now. The
              * suspender may hold the very lock this thread waits for. */
-            tt_thread *t = tt_current();
-            if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);
             __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         }
@@ -1051,8 +1052,9 @@ int tt_cond_wait_region(pthread_cond_t *c, pthread_mutex_t *m, const struct time
  * collector does) waited for it forever. These definitions take the place of glibc's for the whole process
  * (the executable's symbols come first) and call its allocator under the counter. */
 extern "C" {
-void *__libc_malloc(size_t), *__libc_calloc(size_t, size_t), *__libc_realloc(void *, size_t), *__libc_memalign(size_t, size_t);
-void __libc_free(void *);
+#define TT_LIBC __attribute__((noplt))   /* called through the GOT: no PLT stub on the allocation path */
+TT_LIBC void *__libc_malloc(size_t); TT_LIBC void *__libc_calloc(size_t, size_t); TT_LIBC void *__libc_realloc(void *, size_t);
+TT_LIBC void *__libc_memalign(size_t, size_t); TT_LIBC void __libc_free(void *);
 void *malloc(size_t n) { tt_nosuspend_enter(); void *p = __libc_malloc(n); tt_nosuspend_leave(); return p; }
 void *calloc(size_t n, size_t m) { tt_nosuspend_enter(); void *p = __libc_calloc(n, m); tt_nosuspend_leave(); return p; }
 void *realloc(void *q, size_t n) { tt_nosuspend_enter(); void *p = __libc_realloc(q, n); tt_nosuspend_leave(); return p; }
@@ -1157,9 +1159,15 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
         if (t == tt_current()) { pthread_mutex_unlock(&suspend_lock); syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND); return prev; }   /* sleeps here until resumed */
         while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
         if (syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0) {
+            /* Until it has stopped; at most 250 ms: a thread that stays in a no-suspend region longer (blocking
+             * I/O under one of Titania's locks) is left to stop itself when it comes out. It runs none of the
+             * program's code until then, and the suspender is not held up by it for good. */
             struct timespec ts = { 0, 50 * 1000000 };
-            for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; )
+            int rounds = 0;   /* counted once the thread has seen the request (susp_in 2): before that it may still run the program */
+            for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished && rounds < 5; ) {
                 futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
+                if (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == 2) rounds++;
+            }
         }
     }
     if (!locked) pthread_mutex_unlock(&suspend_lock);
@@ -1179,7 +1187,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
     bool temp = false;
-    if (!__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
+    if (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
         if (set || t->suspended) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* not started, or not suspended */
         if (tt_SuspendThread(h) == (DWORD)-1) return FALSE;
         temp = true;

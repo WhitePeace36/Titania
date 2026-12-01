@@ -445,7 +445,7 @@ static void test_thread_memory(void)
  * modules). Windows stops a thread only outside its kernel's locks. Each kind of work below runs on a worker
  * that is suspended (or terminated) at arbitrary points while this thread does the same work. */
 #include <tlhelp32.h>
-static volatile LONG sl_stop, sl_iter, sl_phase;
+static volatile LONG sl_stop, sl_iter, sl_phase, sl_started;
 static DWORD WINAPI sl_nop(void *p) { return (DWORD)(ULONG_PTR)p; }
 enum { SL_KINDS = 8 };
 static const char *const sl_names[SL_KINDS] = { "handle table", "heap", "loader", "virtual memory", "environment/TLS/atoms", "thread start", "registry", "named objects" };
@@ -511,6 +511,7 @@ static void sl_work(int kind, unsigned i)
 static DWORD WINAPI sl_worker(void *p)
 {
     int kind = (int)(ULONG_PTR)p; unsigned i = 0;
+    InterlockedIncrement(&sl_started);
     while (!sl_stop) { sl_work(kind, i++); InterlockedIncrement(&sl_iter); }
     return 0x55;
 }
@@ -591,9 +592,13 @@ static void test_suspend_in_locks(void)
         CHECK(QueueUserWorkItem(sl_pool_item, ev, 0) && WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0);
         CHECK(CreateTimerQueueTimer(&tq, NULL, sl_pool_work, NULL, 3600000, 0, 0));
         sl_stop = 0;
+        LONG started_before = sl_started;
         /* (no worker that starts threads: a thread stopped in its DLL_THREAD_ATTACH callbacks holds the loader lock,
          * on Windows too, and the LoadLibrary below would wait for it) */
         for (int kind = 0; kind < SL_KINDS; kind++) w[kind] = CreateThread(NULL, 0, sl_worker, (void *)(ULONG_PTR)(kind == 5 ? 0 : kind), 0, NULL);
+        /* all of them in their start routines: a thread stopped in its DLL_THREAD_ATTACH/TLS callbacks holds the
+         * loader lock (on Windows too) */
+        for (int k = 0; sl_started - started_before < SL_KINDS && k < 1000; k++) Sleep(10);
         DWORD me = GetCurrentThreadId(), wdid = GetThreadId(wd);
         for (int r = 0; r < 30; r++) {
             sl_phase = (++step << 16) | 2;

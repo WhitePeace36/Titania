@@ -287,12 +287,15 @@ shared_file *shared_map()
 }
 bool pid_alive(uint32_t pid) { return kill((pid_t)pid, 0) == 0 || errno != ESRCH; }
 
-/* the lock word holds the owner's pid; a dead owner's lock is taken over */
+/* the lock word holds the owner's pid; a dead owner's lock is taken over. A no-suspend region (titania.h): a
+ * thread stopped by SuspendThread, or ended by TerminateThread, while it held the word blocked the atom tables
+ * of every process of the session (its pid is alive: nobody takes the lock over). */
 struct shared_lock {
     shared_file *f;
     explicit shared_lock(shared_file *file) : f(file)
     {
         uint32_t me = (uint32_t)getpid();
+        tt_nosuspend_enter();
         for (int spin = 0;; spin++) {
             uint32_t cur = 0;
             if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
@@ -302,13 +305,16 @@ struct shared_lock {
             }
             if (spin < 64) { __builtin_ia32_pause(); continue; }
             struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
+            tt_ns_blocked++;                        /* waiting, holding nothing: it may be stopped meanwhile */
             syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
+            tt_ns_blocked--;
         }
     }
     ~shared_lock()
     {
         __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
+        tt_nosuspend_leave();
     }
 };
 

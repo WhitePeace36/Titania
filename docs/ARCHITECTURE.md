@@ -69,7 +69,9 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
   Not regions: recursive mutexes other than the loader lock and the unwinder's function-table lock
   (their holders call into the program), `std::mutex`, locks inside host libraries. A thread that
   *blocks* inside a region (a contended lock, a condition wait) holds nothing of what it waits for: it
-  answers the suspender at once and stops itself when it comes back. Calls into the program made under
+  answers the suspender at once and stops itself when it comes back. A thread that stays in a region
+  for more than 250 ms after it has seen the request (blocking I/O under a lock) is likewise left to stop
+  itself when it comes out: it runs none of the program's code until then. Calls into the program made under
   a region lock (`DllMain`, TLS callbacks, loader notifications) are `tt::AppCall`: there the thread
   can be stopped, lock held, as on Windows.
   `TerminateThread` on a thread that has not reached its start routine does not stop it at all
