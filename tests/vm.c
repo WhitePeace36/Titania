@@ -4,6 +4,8 @@
  *   vm_lowva.exe      the same program linked without /HIGHENTROPYVA: allocations start below 4 GiB
  *   vm.exe bench      cost of VirtualAlloc + VirtualFree
  *   vm.exe overflow   child: runs a thread off the end of its stack, expects STATUS_STACK_OVERFLOW
+ *   vm.exe overflow_api   the same with an API call at each level of the recursion
+ *   vm.exe nearzone   child: a thread a few bytes above the end of its stack is suspended and resumed
  *   vm.exe compat     starts, allocates, runs a thread, says which layout it got (run under setarch -L)
  *   vm.exe remapfail  (TITANIA_VM_TEST=remapfail) released memory is never handed out with its old contents
  *
@@ -418,6 +420,45 @@ static void test_host_guard(void)
     RemoveVectoredExceptionHandler(veh);
 }
 
+/* ---- a thread that ends leaves nothing without access on its stack ----
+ * Bug: the zone at the end of the stack (below StackLimit, see the overflow test) stayed without access when the
+ * thread ended; the host hands such a stack to its next thread, which then had 56 KiB less than it was told.
+ * The same for a guard page the thread had put on its own stack. (Windows frees the stack: MEM_FREE.) */
+static void *exit_stack_lo, *exit_stack_guarded;
+static DWORD WINAPI exit_zone_thread(void *arg)
+{
+    (void)arg;
+    DWORD old;
+#ifdef _WIN64
+    exit_stack_lo = *(void **)((BYTE *)NtCurrentTeb() + 0x1478);   /* DeallocationStack */
+#else
+    exit_stack_lo = *(void **)((BYTE *)NtCurrentTeb() + 0xE0C);
+#endif
+    volatile char *room = alloca(0x6000);   /* committed stack below this frame */
+    room[0] = 1; room[0x5FFF] = 1;
+    exit_stack_guarded = (void *)(((ULONG_PTR)room + 0x1FFF) & ~(ULONG_PTR)0xFFF);
+    return VirtualProtect(exit_stack_guarded, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old) ? 1 : 0;
+}
+static void test_thread_exit_stack(void)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    HANDLE th = CreateThread(NULL, 0, exit_zone_thread, NULL, 0, NULL);
+    CHECK(th != NULL);
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    DWORD code = 0; CHECK(GetExitCodeThread(th, &code)); CHECK_EQ(code, 1);
+    CloseHandle(th);
+    CHECK(exit_stack_lo != NULL);
+    /* the last 64 KiB of the stack and the guarded page: free, or plain memory again */
+    for (ULONG_PTR off = 0x2000; exit_stack_lo && off < 0x10000; off += 0x1000) {
+        memset(&mbi, 0, sizeof mbi);
+        CHECK(VirtualQuery((BYTE *)exit_stack_lo + off, &mbi, sizeof mbi));
+        if (!(mbi.State == MEM_FREE || mbi.Protect == PAGE_READWRITE)) { printf("FAIL line %d: stack end +%#Ix after the thread ended: state %#lx protect %#lx\n", __LINE__, off, mbi.State, mbi.Protect); fails++; break; }
+    }
+    memset(&mbi, 0, sizeof mbi);
+    CHECK(VirtualQuery(exit_stack_guarded, &mbi, sizeof mbi));
+    CHECK(mbi.State == MEM_FREE || mbi.Protect == PAGE_READWRITE);
+}
+
 /* ---- the end of a stack: STATUS_STACK_OVERFLOW, once, with room to handle it; _resetstkoflw re-arms ----
  * Bug: a thread that ran off its stack killed the process with the host's SIGSEGV (no exception at all). */
 static volatile LONG overflows;
@@ -446,11 +487,23 @@ static __attribute__((noinline)) int recurse(volatile int n)
     pad[0] = (char)n; deepest = (ULONG_PTR)&pad[0];
     return recurse(n + 1) + pad[0];
 }
+/* The same with an API call at each level, the way a recursive parser or a directory walk overflows: the
+ * system's code is what reaches the end of the stack first (its frames are the deepest).
+ * Bug: no exception at all then: the process died with the host's SIGSEGV. */
+static __attribute__((noinline)) int recurse_api(volatile int n)
+{
+    SYSTEMTIME st; char buf[32];
+    GetLocalTime(&st);
+    wsprintfA(buf, "%d", n);
+    deepest = (ULONG_PTR)&st;
+    return recurse_api(n + 1) + buf[0];
+}
+static int (*recurse_fn)(volatile int) = recurse;
 static void overflow_phase(void)
 {
     if (overflows == 1) {
         if (_resetstkoflw() != 1) { printf("FAIL: _resetstkoflw\n"); ExitProcess(4); }
-        recurse(0);   /* again: the guard is back */
+        recurse_fn(0);   /* again: the guard is back */
     }
     if (overflows == 2) { printf("OVERFLOW OK\n"); fflush(stdout); ExitProcess(42); }
     ExitProcess(5);
@@ -464,25 +517,75 @@ static DWORD WINAPI overflow_thread(void *arg)
 #else
     recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
 #endif
-    return (DWORD)recurse(0);
+    return (DWORD)recurse_fn(0);
 }
-static int overflow_child(void)
+static int overflow_child(int api)
 {
+    if (api) recurse_fn = recurse_api;
     AddVectoredExceptionHandler(1, overflow_veh);
     HANDLE th = CreateThread(NULL, 0, overflow_thread, NULL, 0, NULL);
     WaitForSingleObject(th, INFINITE);
     return 6;
 }
-static void test_stack_overflow(const char *self)
+/* ---- a thread whose stack pointer is right above the end of its stack is suspended ----
+ * Bug: the runtime stopped a thread by a signal whose frame went onto the thread's own stack; with less room
+ * than that frame left above the end (the zone below StackLimit) the delivery itself faulted: the program got
+ * an access violation it never caused and SuspendThread never returned. */
+static volatile LONG near_ready, near_stop;
+static volatile ULONG_PTR near_sp, near_limit;
+static DWORD WINAPI near_thread(void *arg)
+{
+    (void)arg;
+    ULONG_PTR limit = ((ULONG_PTR *)NtCurrentTeb())[2];   /* NT_TIB.StackLimit */
+    volatile char here = 0;
+    SIZE_T room = (ULONG_PTR)&here - limit;
+    if (room < 0x2000) return 7;
+    volatile char *p = alloca(room - 0x180);   /* the stack pointer ends up some 200 bytes above StackLimit */
+    p[0] = here;
+    near_limit = limit; near_sp = (ULONG_PTR)p;
+    near_ready = 1;
+    while (!near_stop) YieldProcessor();   /* no call: the stack pointer stays there */
+    return 43;
+}
+static int nearzone_child(void)
+{
+    HANDLE th = CreateThread(NULL, 0, near_thread, NULL, 0, NULL);
+    for (int i = 0; i < 5000 && !near_ready; i++) Sleep(1);
+    if (!near_ready || near_sp - near_limit > 0x200) { printf("FAIL: nearzone setup (sp %#Ix limit %#Ix)\n", (ULONG_PTR)near_sp, (ULONG_PTR)near_limit); return 8; }
+    for (int i = 0; i < 20; i++) {
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+        if (SuspendThread(th) == (DWORD)-1) { printf("FAIL: SuspendThread %lu\n", GetLastError()); return 9; }
+        if (!GetThreadContext(th, &c)) { printf("FAIL: GetThreadContext %lu\n", GetLastError()); return 10; }
+#ifdef _WIN64
+        ULONG_PTR sp = c.Rsp;
+#else
+        ULONG_PTR sp = c.Esp;
+#endif
+        if (sp < near_limit || sp > near_limit + 0x200) { printf("FAIL: suspended at sp %#Ix, StackLimit %#Ix\n", sp, (ULONG_PTR)near_limit); return 11; }
+        if (ResumeThread(th) != 1) { printf("FAIL: ResumeThread\n"); return 12; }
+        Sleep(1);
+    }
+    near_stop = 1;
+    if (WaitForSingleObject(th, 10000) != WAIT_OBJECT_0) return 13;
+    DWORD code = 0; GetExitCodeThread(th, &code);
+    return (int)code;
+}
+static void run_child(const char *self, const char *mode, DWORD expect, int line)
 {
     char cmd[MAX_PATH + 32];
-    snprintf(cmd, sizeof cmd, "\"%s\" overflow", self);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, mode);
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
-    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("FAIL line %d: CreateProcess %s\n", line, mode); fails++; return; }
     CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0);
     DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
-    CHECK_EQ(code, 42);
+    if (code != expect) { printf("FAIL line %d: child \"%s\" ended with %#lx, expected %lu\n", line, mode, code, expect); fails++; }
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+static void test_stack_overflow(const char *self)
+{
+    run_child(self, "overflow", 42, __LINE__);
+    run_child(self, "overflow_api", 42, __LINE__);
+    run_child(self, "nearzone", 43, __LINE__);
 }
 
 /* ---- vm.exe compat: the process starts and works whatever the kernel's mmap layout ----
@@ -711,12 +814,15 @@ int main(int argc, char **argv)
     pNtAllocateVirtualMemory = (void *)GetProcAddress(ntdll, "NtAllocateVirtualMemory");
     pNtQueryVirtualMemory = (void *)GetProcAddress(ntdll, "NtQueryVirtualMemory");
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
-    if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child();
+    if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child(0);
+    if (argc > 1 && !strcmp(argv[1], "overflow_api")) return overflow_child(1);
+    if (argc > 1 && !strcmp(argv[1], "nearzone")) return nearzone_child();
     if (argc > 1 && !strcmp(argv[1], "compat")) return compat_main();
     if (argc > 1 && !strcmp(argv[1], "remapfail")) return remapfail_main();
     test_layout();
     test_guard();
     test_host_guard();
+    test_thread_exit_stack();
     test_ranges();
     test_image();
     test_stack_overflow(argv[0]);

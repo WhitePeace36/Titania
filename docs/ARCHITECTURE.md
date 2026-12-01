@@ -133,9 +133,21 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
   reads) that hits a guard page fails *and* has used the guard up, like a probe by the Windows kernel;
   `IsBadReadPtr` does the same; a plain access from the runtime's own code is retried and goes through
   (Windows would raise the exception inside the system DLL). System calls made on a guard page fail with
-  `EFAULT` and leave the guard in place (Windows: the call fails and the guard is gone). The last 64 KiB
-  of a thread stack (below `StackLimit`) are a zone without access: the first touch opens it and raises
-  `STATUS_STACK_OVERFLOW`, the handlers run in the zone, `_resetstkoflw` closes it again.
+  `EFAULT` and leave the guard in place (Windows: the call fails and the guard is gone). `PAGE_GUARD` on
+  memory without a region (a heap block, a thread or fiber stack: `VirtualProtect` on host memory) is kept
+  in a small table (`host_guard`) with the same one-shot behaviour; with the table full the guard bit is
+  dropped, a page is never left without access. The last 64 KiB
+  of a thread stack (below `StackLimit`) are a zone without access: the first touch from the program's
+  code opens it and raises `STATUS_STACK_OVERFLOW`, the handlers run in the zone, `_resetstkoflw` closes it
+  again. When the runtime's own code touches the zone first (an API called at each level of a recursion),
+  only the pages it needs are opened, and the fault handler replaces the call's return address into the
+  program (found by a CFI walk of the host frames) with an address that cannot be executed: the fault at
+  the return is delivered as the `STATUS_STACK_OVERFLOW`, at the real return address with the call's
+  results. Consequences for other code: signal handlers that may interrupt program code run on the
+  thread's signal stack (`SA_ONSTACK`; the suspend, stack-dump and `SIGXCPU` handlers do), because there
+  may be no room for a signal frame above the zone; nothing may write below a thread's stack pointer
+  assuming the 64 KiB under `StackLimit` are writable; the zone is opened again when the thread ends
+  (glibc reuses the stack).
 
 ### Calling-convention bridging
 

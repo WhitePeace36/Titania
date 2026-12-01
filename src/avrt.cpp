@@ -213,7 +213,7 @@ bool ensure_rttime(long long max_hard)
     if (!rttime_soft) {
         struct sigaction sa = {};
         sa.sa_sigaction = xcpu_handler;
-        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* (a realtime thread may be at the end of its stack) */
         sigemptyset(&sa.sa_mask);
         sigaction(SIGXCPU, &sa, &xcpu_prev);
         sigset_t s; sigemptyset(&s); sigaddset(&s, SIGXCPU);

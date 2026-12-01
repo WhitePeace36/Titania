@@ -683,6 +683,35 @@ extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
+extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" bool tt_stack_zone_open(tt_thread *t);
+extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot);
+extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
+/* The runtime's code touched the zone at the end of the stack (kernel32.cpp): where the return address into the
+ * program's code lies, found by walking the host frames with their CFI from the fault handler. NULL: no such
+ * frame (a thread's own start, code without CFI). */
+struct ret_walk { void **slot; int frames; };
+static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
+{
+    ret_walk *w = (ret_walk *)arg;
+    DWORD64 ip = (DWORD64)_Unwind_GetIP(uc);
+    if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
+    DWORD64 base; bool known = false;
+    lookup_entry(ip, &base, &known);
+    /* ip: the return address into this frame; the CFA here is still the callee's, right above that address */
+    if (known) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    return _URC_NO_REASON;
+}
+static void **program_return_slot(tt_thread *t, DWORD64 sp)
+{
+    ret_walk w = { NULL, 0 };
+    _Unwind_Backtrace(ret_frame, &w);
+    /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
+    if (!w.slot || (DWORD64)w.slot < sp || (uint8_t *)w.slot >= (uint8_t *)t->stack_base || ((DWORD64)w.slot & 7)) return NULL;
+    DWORD64 base; bool known = false;
+    lookup_entry((DWORD64)*w.slot, &base, &known);
+    return known ? w.slot : NULL;
+}
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -693,18 +722,32 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
+    void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection. That comes
      * first: a fault-safe read below then fails having used the guard up, as a probe of the Windows kernel does. */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0) : 0;
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     if (vm == 3) return;
+    bool overflow_return = false;
+    if (sig == SIGSEGV && pe_thread && pc && pc == tt_stack_overflow_magic()) {
+        /* a call of the runtime that touched the end of the stack has returned: STATUS_STACK_OVERFLOW, at the
+         * program's real return address, with the registers the call left */
+        if (void *ret = tt_stack_zone_return(tt_current(), &fault_addr)) {
+            pc = (DWORD64)(uintptr_t)ret;
+            uc->uc_mcontext.gregs[REG_RIP] = (greg_t)pc;
+            vm = 2; overflow_return = true;
+        }
+    }
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
     DWORD64 b; bool known = false;
     if (pe_thread) lookup_entry(pc, &b, &known);
     if (!pe_thread || !known) {
-        if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
+            tt_thread *t = tt_current();
+            if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
+        } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
         /* fault in host code: fall back to the previous/default behaviour (crash with core) */
         if (pe_thread && tt_debug) {
             tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
@@ -735,6 +778,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         }
         _exit((int)0xC0000409);
     }
+    if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
     fault_frame *ff = (fault_frame *)(((rsp - 256 - sizeof(fault_frame)) & ~63ul));
     memset(&ff->rec, 0, sizeof ff->rec);
@@ -747,9 +791,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 2;
         {
             greg_t err = uc->uc_mcontext.gregs[REG_ERR];
-            rec->ExceptionInformation[0] = (err & 0x10) ? 8 : (err & 2) ? 1 : 0;
+            rec->ExceptionInformation[0] = overflow_return ? 1 : (err & 0x10) ? 8 : (err & 2) ? 1 : 0;
         }
-        rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
+        rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
         break;
     case SIGILL: rec->ExceptionCode = (DWORD)STATUS_ILLEGAL_INSTRUCTION; break;
     case SIGFPE:   /* the cause decides the code; SIMD faults (#XM) carry the MXCSR (as on Windows x64) */
@@ -858,7 +902,7 @@ void tt_seh_init(void)
     done = true;
     {
         struct sigaction sd; memset(&sd, 0, sizeof sd);
-        sd.sa_sigaction = stackdump_handler; sd.sa_flags = SA_SIGINFO | SA_RESTART;
+        sd.sa_sigaction = stackdump_handler; sd.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* not on a stack that may be at its end */
         sigaction(SIG_STACKDUMP, &sd, NULL);
     }
     struct sigaction sa;

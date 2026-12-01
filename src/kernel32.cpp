@@ -309,10 +309,22 @@ bool tt_vm_guard_consume(const void *addr)
 /* The end of a thread's stack. Windows raises STATUS_STACK_OVERFLOW when a thread reaches the last pages of its
  * stack, while there is still room to handle it (once: _resetstkoflw re-arms it). Here the last 64 KiB of a
  * thread stack are set aside (StackLimit lies above them): no access from 8 KiB up, the zone. A fault in it
- * opens it and is reported as the overflow; the handlers run in the zone. Below it is glibc's guard: fatal. */
+ * from the program's code opens it and is reported as the overflow; the handlers run in the zone. Below it is
+ * glibc's guard: fatal.
+ *
+ * The runtime's own code reaches the zone first whenever the program calls an API at each level of its
+ * recursion (the callee's frames are the deepest). Bug: that opened the zone silently, no overflow was ever
+ * reported and the thread ran into glibc's guard (SIGSEGV). Now such a touch opens only what the runtime needs
+ * (from the touched page up; the rest stays armed), and the overflow is raised when the call returns to the
+ * program: the fault handler replaces the return address into the program's code (found by walking the
+ * runtime's frames) with an address that cannot be executed, and the fault there is the STATUS_STACK_OVERFLOW,
+ * at the real return address with the call's results intact. Should the program touch the armed rest before,
+ * the overflow is raised there and the return address put back. */
 static bool vm_touches_pool(uintptr_t a, uintptr_t e);
 #define STACK_ZONE_OFF 0x2000
 #define STACK_ZONE_SIZE 0xE000
+static uintptr_t so_magic;   /* atomic: a page without access; a return to it is the pending overflow */
+extern "C" uintptr_t tt_stack_overflow_magic(void) { return __atomic_load_n(&so_magic, __ATOMIC_RELAXED); }
 void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
 {
     uint8_t *z = (uint8_t *)lo + STACK_ZONE_OFF;
@@ -320,25 +332,98 @@ void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
     /* only a stack the host mapped for this thread: the initial thread's "stack" reaches into reserved address space */
     if (vm_touches_pool((uintptr_t)lo, (uintptr_t)lo + 0x10000)) return;
     if ((uint8_t *)__builtin_frame_address(0) < (uint8_t *)lo + 0x20000 || (uint8_t *)__builtin_frame_address(0) >= (uint8_t *)lo + size) return;
-    if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) t->stack_guard = t->stack_zone = z;
+    if (!__atomic_load_n(&so_magic, __ATOMIC_RELAXED)) {
+        void *m = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        uintptr_t none = 0;
+        if (m != MAP_FAILED && !__atomic_compare_exchange_n(&so_magic, &none, (uintptr_t)m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) munmap(m, 4096);
+    }
+    if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) { t->stack_guard = t->stack_zone = z; t->stack_guard_end = z + STACK_ZONE_SIZE; t->so_slot = NULL; }
+}
+/* The thread ends: its stack goes back to glibc, which hands it to the next thread, a host thread perhaps
+ * (a driver's), that knows nothing of the zone. Bug: the zone stayed without access on such a stack, 56 KiB
+ * above glibc's guard. The same for guard pages the program left on its stack (VirtualProtect). */
+void tt_stack_guard_disarm(tt_thread *t)
+{
+    uint8_t *z = (uint8_t *)t->stack_zone;
+    if (z) {
+        mprotect(z, STACK_ZONE_SIZE, PROT_READ | PROT_WRITE);
+        t->stack_guard = t->stack_zone = NULL; t->so_slot = NULL;
+    }
+    if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && t->stack_base && t->stack_limit) {
+        uintptr_t lo = (uintptr_t)t->stack_limit - 0x10000, hi = (uintptr_t)t->stack_base;
+        mem_lock_enter();
+        for (int k = 0; k < nhguard; k++) {
+            uintptr_t a = hguard[k].lo > lo ? hguard[k].lo : lo, e = hguard[k].hi < hi ? hguard[k].hi : hi;
+            if (a >= e) continue;
+            mprotect((void *)a, e - a, PROT_READ | PROT_WRITE);
+            hguard_remove_locked(a, e);
+            k = -1;   /* the table changed: from the start */
+        }
+        mem_lock_leave();
+    }
 }
 /* _resetstkoflw: 1 when the guard is (again) in place; 0 while the stack pointer is still inside the zone */
 int tt_stack_guard_reset(void)
 {
     tt_thread *t = tt_current();
-    if (!t || t->stack_guard) return 1;
+    if (!t || (t->stack_guard && (uint8_t *)t->stack_guard_end == (uint8_t *)t->stack_zone + STACK_ZONE_SIZE)) return 1;
     uint8_t *lim = (uint8_t *)t->stack_zone;
     if (!lim) return 1;   /* no zone on this stack */
     if ((uint8_t *)__builtin_frame_address(0) < lim + STACK_ZONE_SIZE + 0x1000) return 0;
+    if (t->so_slot) {   /* an overflow still pending for a call's return: the fresh guard replaces it (the slot may lie in the zone) */
+        if ((uint8_t *)t->so_slot > (uint8_t *)__builtin_frame_address(0) && *t->so_slot == (void *)tt_stack_overflow_magic()) *t->so_slot = t->so_ret;
+        t->so_slot = NULL;
+    }
     if (mprotect(lim, STACK_ZONE_SIZE, PROT_NONE) != 0) return 0;
-    t->stack_guard = lim;
+    t->stack_guard = lim; t->stack_guard_end = lim + STACK_ZONE_SIZE;
     return 1;
+}
+/* The program's code touched the armed part of the zone (the fault handlers, after tt_vm_fault said 2), or it
+ * is about to get the pending overflow: the whole zone opens, once. */
+extern "C" bool tt_stack_zone_open(tt_thread *t)
+{
+    uint8_t *z = (uint8_t *)t->stack_guard, *e = (uint8_t *)t->stack_guard_end;
+    if (t->so_slot) {   /* the overflow is reported here: not again when the runtime's call returns */
+        if (*t->so_slot == (void *)tt_stack_overflow_magic()) *t->so_slot = t->so_ret;
+        t->so_slot = NULL;
+    }
+    t->stack_guard = NULL;
+    return !z || e <= z || mprotect(z, (size_t)(e - z), PROT_READ | PROT_WRITE) == 0;
+}
+/* The runtime's code (or a host library's) touched the armed part at addr: it opens from that page up. slot:
+ * where the return address into the program's code lies (NULL: not found; then nothing is pending and the
+ * part below stays armed for the next touch). */
+extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot)
+{
+    uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF), *e = (uint8_t *)t->stack_guard_end;
+    uintptr_t magic = tt_stack_overflow_magic();
+    if (page < (uint8_t *)t->stack_guard || page >= e || mprotect(page, (size_t)(e - page), PROT_READ | PROT_WRITE) != 0) return false;
+    t->stack_guard_end = page;
+    /* a call that was left another way (an unwind, longjmp): its slot is below this touch, below the return this
+     * touch will take (a live one lies above every later call), or holds something else by now */
+    if (t->so_slot && ((uint8_t *)t->so_slot < (uint8_t *)addr || (slot && slot > t->so_slot) || *t->so_slot != (void *)magic)) t->so_slot = NULL;
+    if (slot && !t->so_slot && magic) { t->so_ret = *slot; t->so_addr = addr; t->so_slot = slot; *slot = (void *)magic; }
+    if (!t->so_slot && page <= (uint8_t *)t->stack_guard) t->stack_guard = NULL;   /* all of it used up, by host code alone */
+    return true;
+}
+/* A fault at the address tt_stack_overflow_magic: the call that touched the zone has returned to the program.
+ * Returns where to (the overflow is raised there, *addr: the touch that caused it) and opens the zone; NULL:
+ * nothing was pending. */
+extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
+{
+    if (!t || !t->so_slot) return NULL;
+    void *ret = t->so_ret;
+    *addr = t->so_addr;
+    t->so_slot = NULL;
+    tt_stack_zone_open(t);
+    return ret;
 }
 /* From the fault handlers (seh.cpp, seh32.cpp), before anything else, for an access fault at addr (t: the
  * Windows thread, or NULL):
  *   1  a guard page: the guard is lifted. The program gets STATUS_GUARD_PAGE_VIOLATION; a fault-safe probe of
  *      the runtime (tt_peek_word & co.) reports failure; an access from the runtime's own code is retried.
- *   2  the end of the thread's stack: the zone is open, the program gets STATUS_STACK_OVERFLOW
+ *   2  the armed zone at the end of the thread's stack, still closed: the caller opens it with
+ *      tt_stack_zone_open (the program's code: STATUS_STACK_OVERFLOW) or tt_stack_zone_host (the runtime's)
  *   3  the page is accessible by now (another thread used the guard up first): the access is retried
  *   0  anything else */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
@@ -360,11 +445,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
             if (++n <= 3) return 3;
         }
     }
-    if (t && t->stack_guard && (uintptr_t)addr - (uintptr_t)t->stack_guard < STACK_ZONE_SIZE) {
-        uint8_t *z = (uint8_t *)t->stack_guard;
-        t->stack_guard = NULL;
-        if (mprotect(z, STACK_ZONE_SIZE, PROT_READ | PROT_WRITE) == 0) return 2;
-    }
+    if (t && t->stack_guard && (uint8_t *)addr >= (uint8_t *)t->stack_guard && (uint8_t *)addr < (uint8_t *)t->stack_guard_end) return 2;
     return 0;
 }
 

@@ -27,6 +27,7 @@
 #include <dlfcn.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <unwind.h>
 
 #define EXCEPTION_NONCONTINUABLE 0x01
 #define EXCEPTION_UNWINDING      0x02
@@ -340,6 +341,29 @@ static bool in_host_code(uintptr_t pc)
     return dladdr((void *)pc, &di) && di.dli_fname;   /* titania itself or a host library */
 }
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
+extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" bool tt_stack_zone_open(tt_thread *t);
+extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot);
+extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
+/* the runtime's code touched the zone at the end of the stack: where its return address into the program's code
+ * lies (see seh.cpp) */
+static bool program_code(uintptr_t ip) { return ip && !in_host_code(ip) && tt_find_module_by_addr((void *)ip); }
+struct ret_walk { void **slot; int frames; };
+static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
+{
+    ret_walk *w = (ret_walk *)arg;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
+    if (program_code(ip)) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    return _URC_NO_REASON;
+}
+static void **program_return_slot(tt_thread *t, uintptr_t sp)
+{
+    ret_walk w = { NULL, 0 };
+    _Unwind_Backtrace(ret_frame, &w);
+    if (!w.slot || (uintptr_t)w.slot < sp || (uint8_t *)w.slot >= (uint8_t *)t->stack_base || ((uintptr_t)w.slot & 3)) return NULL;
+    return program_code((uintptr_t)*w.slot) ? w.slot : NULL;
+}
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -348,15 +372,26 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
+    void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0) : 0;
+    bool overflow_return = false;
+    if (sig == SIGSEGV && pe_thread && pc && pc == tt_stack_overflow_magic()) {   /* the pending overflow, at the return to the program (seh.cpp) */
+        if (void *ret = tt_stack_zone_return(tt_current(), &fault_addr)) {
+            pc = (uintptr_t)ret; g[REG_EIP] = (greg_t)pc;
+            vm = 2; overflow_return = true;
+        }
+    }
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
     if (vm == 3) return;
     if (!pe_thread || in_host_code(pc)) {
-        if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
+            tt_thread *t = tt_current();
+            if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
+        } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
         if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
@@ -369,6 +404,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
         _exit((int)0xC0000409);
     }
+    if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     uintptr_t esp = (uintptr_t)g[REG_ESP];
     fault_frame *ff = (fault_frame *)((esp - 512 - sizeof(fault_frame)) & ~(uintptr_t)15);
     memset(&ff->rec, 0, sizeof ff->rec);
@@ -379,8 +415,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     case SIGSEGV: case SIGBUS:
         rec->ExceptionCode = vm == 1 ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u;
         rec->NumberParameters = 2;
-        rec->ExceptionInformation[0] = (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
-        rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
+        rec->ExceptionInformation[0] = overflow_return ? 1 : (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
+        rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
     case SIGFPE:

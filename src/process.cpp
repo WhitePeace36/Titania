@@ -1233,6 +1233,7 @@ typedef struct tt_fls_cb { void (WINAPI *cb)(void *); } tt_fls_cb;
 extern void tt_fls_thread_exit(tt_thread *t);
 
 static void apply_pending(tt_thread *t);
+extern void tt_stack_guard_disarm(tt_thread *t);   /* kernel32.cpp */
 /* Windows threads alive (CreateThread threads and the main thread): the process ends with the last
  * one, as ExitProcess with that thread's exit code (RtlExitUserThread) */
 static int live_threads = 1;
@@ -1382,6 +1383,7 @@ static void *thread_trampoline(void *p)
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
+        tt_stack_guard_disarm(t);
         tt_thread_finished(t);
         reap_threads(t);
         return NULL;
@@ -1420,6 +1422,7 @@ static void *thread_trampoline(void *p)
      * the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
+    tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
     tt_thread_finished(t);
     /* a SuspendThread that signalled after the mask waits for an answer that will not come */
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
@@ -2080,7 +2083,11 @@ void tt_suspend_init(void)
     region_filter_ready = true;
     tt_region_filter = f;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = suspend_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    /* On the thread's signal stack (thread_bind), like the fault handlers. Bug: the frame went onto the thread's
+     * own stack, and a thread within a signal frame (1-4 KiB) of the end of its stack (the zone without access
+     * below StackLimit, kernel32.cpp) could not take it: the kernel killed the delivery with a SIGSEGV that looked
+     * like an access violation of the program, and SuspendThread never got its answer. */
+    sa.sa_sigaction = suspend_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIG_SUSPEND, &sa, NULL);
 }

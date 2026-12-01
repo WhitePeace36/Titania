@@ -383,6 +383,8 @@ typedef struct tt_thread {
     void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
     struct tt_thread *reap_next;    /* ended CreateThread threads whose TEB block is still to be freed (process.cpp) */
     void *stack_guard, *stack_zone; /* the zone at the end of the stack whose first touch is STATUS_STACK_OVERFLOW (kernel32.cpp): armed / where it is */
+    void *stack_guard_end;          /* the armed part is [stack_guard, stack_guard_end): the runtime's own touches open it from the top */
+    void **so_slot, *so_ret, *so_addr;   /* an overflow pending for the return to the program: the return address slot, its real value, the touch */
     struct tt_thread *next;
 } tt_thread;
 
