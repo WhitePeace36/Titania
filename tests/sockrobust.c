@@ -346,6 +346,7 @@ static void socket_state(void)
     closesocket(c); closesocket(srv);
 }
 
+static DWORD WINAPI pipe_writer(void *h) { DWORD n; Sleep(100); WriteFile(h, "p", 1, &n, NULL); return 0; }
 /* WSAGetOverlappedResult: AFD's status -> error table (bug: success codes failed, most codes said WSAEINVAL) */
 static void overlapped_result(void)
 {
@@ -373,6 +374,17 @@ static void overlapped_result(void)
     ov.Internal = 0;
     WSASetLastError(0xdeadbeef);
     CHECK(!WSAGetOverlappedResult(s, &ov, BAD, FALSE, &flags) && WSAGetLastError() == WSAEFAULT);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    WSASetLastError(0xdeadbeef);
+    CHECK(!WSAGetOverlappedResult((SOCKET)ev, &ov, &size, FALSE, &flags) && WSAGetLastError() == WSAENOTSOCK);
+    CloseHandle(ev);
+    /* a pipe handle is not taken over as a socket: it stays blocking (Titania's pipes are Unix sockets) */
+    HANDLE rd, wr; CHECK(CreatePipe(&rd, &wr, NULL, 0));
+    WSAGetOverlappedResult((SOCKET)rd, &ov, &size, FALSE, &flags);
+    char pb; DWORD pn = 0;
+    HANDLE wt = CreateThread(NULL, 0, pipe_writer, wr, 0, NULL);
+    CHECK(ReadFile(rd, &pb, 1, &pn, NULL) && pn == 1 && pb == 'p');
+    WaitForSingleObject(wt, 2000); CloseHandle(wt); CloseHandle(rd); CloseHandle(wr);
     /* an overlapped send after shutdown(SD_SEND) ends with WSAESHUTDOWN (bug: WSAECONNRESET) */
     SOCKET c, srv; tcp_pair(&c, &srv);
     CHECK(!shutdown(c, SD_SEND));

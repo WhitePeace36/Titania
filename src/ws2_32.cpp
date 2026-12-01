@@ -2037,7 +2037,9 @@ static WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, 
 }
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {
-    { sref r; if (!r.get(h)) return FALSE; }   /* bug: any handle value was accepted */
+    /* bug: any handle value was accepted. Only the handle's kind is checked: adopting a file handle as a
+       socket here would make Titania's pipes (Unix sockets) non-blocking */
+    if (!tt::handle((HANDLE)h, TT_OBJ_FILE)) { set_wsa(WSAENOTSOCK); return FALSE; }
     if (!ov || !bytes || !user_writable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
     while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == S_PENDING) {
         if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }
@@ -2325,7 +2327,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (!in || inl < sizeof(BOOL)) return fault();
         if (r.s->type == SOCK_DGRAM) __atomic_store_n(&r.s->udp_connreset, *(const BOOL *)in != 0, __ATOMIC_RELAXED);
         return done(0);
-    case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_CONNRESET, UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
+    case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
         return done(0);
     case 0x48000005: {   /* SIO_GET_BROADCAST_ADDRESS: the limited broadcast address */
         if (r.s->type != SOCK_DGRAM || r.s->family != AF_INET) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
