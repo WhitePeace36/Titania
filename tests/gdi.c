@@ -529,6 +529,28 @@ int main(void)
         CHECK(GradientFill(dc, tv, 2, &gr, 1, GRADIENT_FILL_RECT_H) && PX(p, 64, 2, 2) != 0 && PX(p, 64, 5, 2) == 0);
         SelectClipRgn(dc, NULL);
         DeleteObject(cr);
+        /* bug: the loops ran over the whole shape, not its visible part: a huge rectangle on this 64x64 DIB took
+         * seconds (0..2e9 never finished), extreme coordinates overflowed int */
+        TRIVERTEX big[3] = { { -2000000000, -2000000000, 0, 0, 0, 0 }, { 2000000000, 2000000000, 0xff00, 0xff00, 0xff00, 0 },
+                             { 2000000000, -2000000000, 0, 0, 0xff00, 0 } };
+        clear(p, 64 * 64, 0x123456);
+        DWORD t0 = GetTickCount();
+        CHECK(GradientFill(dc, big, 2, &gr, 1, GRADIENT_FILL_RECT_H));
+        CHECK(GradientFill(dc, big, 2, &gr, 1, GRADIENT_FILL_RECT_V));
+        CHECK(PX(p, 64, 0, 0) == 0x7F7F7F && PX(p, 64, 63, 63) == 0x7F7F7F);      /* the middle of the gradient */
+        TRIVERTEX huge[2] = { { 0, 0, 0, 0, 0xff00, 0 }, { 2000000000, 2000000000, 0xff00, 0, 0, 0 } };
+        clear(p, 64 * 64, 0);
+        CHECK(GradientFill(dc, huge, 2, &gr, 1, GRADIENT_FILL_RECT_H) && PX(p, 64, 0, 0) == 0x0000FF && PX(p, 64, 63, 63) >= 0x0000FE && PX(p, 64, 63, 63) <= 0x0000FF);
+        TRIVERTEX ext[2] = { { LONG_MIN, LONG_MIN, 0, 0, 0, 0 }, { LONG_MAX, LONG_MAX, 0xff00, 0xff00, 0xff00, 0 } };
+        CHECK(GradientFill(dc, ext, 2, &gr, 1, GRADIENT_FILL_RECT_H));
+        CHECK(GradientFill(dc, big, 3, &gt, 1, GRADIENT_FILL_TRIANGLE));
+        DWORD dt = GetTickCount() - t0;
+        CHECK(dt < 200);
+        if (dt >= 200) printf("GradientFill on huge shapes: %lu ms\n", (unsigned long)dt);
+        /* bug: nmesh * 2 wrapped in 32 bits (0x80000000 * 2 = 0) and validated nothing */
+        GRADIENT_RECT bad2[1] = { { 0, 5 } };
+        SetLastError(0xdeadbeef);
+        CHECK(!GradientFill(dc, tv, 2, bad2, 0x80000000u, GRADIENT_FILL_RECT_H) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
     /* MaskBlt: the source where the mask is 1, the destination where it is 0. Regression: the mask
      * offset (mx, my) was ignored, so image-list strips used the first image's mask for all */

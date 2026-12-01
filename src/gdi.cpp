@@ -2401,19 +2401,29 @@ static WINAPI BOOL tt_GdiGradientFill(HDC hd, TRIVERTEX_ *vert, ULONG nvert, voi
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     const ULONG *idx = (const ULONG *)mesh;
     ULONG per = mode == 2 ? 3 : 2;
-    for (ULONG i = 0; i < nmesh * per; i++) if (idx[i] >= nvert) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* 64-bit count (bug: nmesh * per wrapped in 32 bits and validated nothing) */
+    for (uint64_t i = 0; i < (uint64_t)nmesh * per; i++) if (idx[i] >= nvert) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }   /* not recorded into metafiles */
     gdi_view v;
     if (!nmesh || !gdi_begin(dc, &v)) return TRUE;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     int nb; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &nb);
-    auto inside = [&](int x, int y) {
-        if (x < 0 || y < 0 || x >= v.w || y >= v.h) return false;
-        for (int i = 0; i < nb; i++) if (x >= bx[i].x1 && x < bx[i].x2 && y >= bx[i].y1 && y < bx[i].y2) return true;
-        return false;
-    };
+    /* The loops run over the shape's bounding box intersected with each clip box and the view: the cost is
+     * the visible area, not the shape's (bug: a huge rectangle on a small DIB iterated every pixel of it,
+     * and out-of-range coordinates went through (int) conversions and int differences: UB). Coordinates
+     * are clamped to +-2^31 as doubles and kept in 64 bits. */
+    auto clampd = [](double d) { return d != d ? 0.0 : d < -2147483648.0 ? -2147483648.0 : d > 2147483647.0 ? 2147483647.0 : d; };
     RECT changed = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
-    auto dev = [&](const TRIVERTEX_ &t, double *x, double *y) { gdi_lp_to_dp(dc, t.x, t.y, x, y); *x += dc->origin.x; *y += dc->origin.y; };
+    auto each_box = [&](int64_t x0, int64_t y0, int64_t x1, int64_t y1, auto &&pixel) {
+        for (int i = 0; i < nb; i++) {
+            int64_t cx0 = std::max<int64_t>({ x0, bx[i].x1, 0 }), cy0 = std::max<int64_t>({ y0, bx[i].y1, 0 });
+            int64_t cx1 = std::min<int64_t>({ x1, bx[i].x2, v.w }), cy1 = std::min<int64_t>({ y1, bx[i].y2, v.h });
+            if (cx0 >= cx1 || cy0 >= cy1) continue;
+            for (int y = (int)cy0; y < (int)cy1; y++) for (int x = (int)cx0; x < (int)cx1; x++) pixel(x, y);
+            changed = { std::min<LONG>(changed.left, (LONG)cx0), std::min<LONG>(changed.top, (LONG)cy0), std::max<LONG>(changed.right, (LONG)cx1), std::max<LONG>(changed.bottom, (LONG)cy1) };
+        }
+    };
+    auto dev = [&](const TRIVERTEX_ &t, double *x, double *y) { gdi_lp_to_dp(dc, t.x, t.y, x, y); *x = clampd(*x + dc->origin.x); *y = clampd(*y + dc->origin.y); };
     for (ULONG m = 0; m < nmesh; m++) {
         if (mode < 2) {
             const TRIVERTEX_ *a = &vert[idx[2 * m]], *b = &vert[idx[2 * m + 1]];
@@ -2421,16 +2431,14 @@ static WINAPI BOOL tt_GdiGradientFill(HDC hd, TRIVERTEX_ *vert, ULONG nvert, voi
             bool h = mode == 0;
             /* the colour runs from the vertex on the left (top) to the other one */
             if ((h ? bxx < ax : byy < ay)) { std::swap(a, b); std::swap(ax, bxx); std::swap(ay, byy); }
-            int x0 = (int)lround(std::min(ax, bxx)), x1 = (int)lround(std::max(ax, bxx)), y0 = (int)lround(std::min(ay, byy)), y1 = (int)lround(std::max(ay, byy));
-            int span = h ? x1 - x0 : y1 - y0;
+            int64_t x0 = llround(std::min(ax, bxx)), x1 = llround(std::max(ax, bxx)), y0 = llround(std::min(ay, byy)), y1 = llround(std::max(ay, byy));
+            int64_t span = h ? x1 - x0 : y1 - y0;
             if (x1 <= x0 || y1 <= y0) continue;
-            for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
-                if (!inside(x, y)) continue;
-                double t = (double)((h ? x - x0 : y - y0)) / span;
-                v.px[(long)y * v.pitch + x] = grad_px(a->Red + (b->Red - a->Red) * t, a->Green + (b->Green - a->Green) * t,
-                                                      a->Blue + (b->Blue - a->Blue) * t, a->Alpha + (b->Alpha - a->Alpha) * t);
-            }
-            changed = { std::min<LONG>(changed.left, x0), std::min<LONG>(changed.top, y0), std::max<LONG>(changed.right, x1), std::max<LONG>(changed.bottom, y1) };
+            double dr = b->Red - a->Red, dg = b->Green - a->Green, db = b->Blue - a->Blue, da = b->Alpha - a->Alpha;
+            each_box(x0, y0, x1, y1, [&](int x, int y) {
+                double t = (double)(h ? x - x0 : y - y0) / (double)span;
+                v.px[(long)y * v.pitch + x] = grad_px(a->Red + dr * t, a->Green + dg * t, a->Blue + db * t, a->Alpha + da * t);
+            });
             continue;
         }
         const TRIVERTEX_ *t[3] = { &vert[idx[3 * m]], &vert[idx[3 * m + 1]], &vert[idx[3 * m + 2]] };
@@ -2438,8 +2446,8 @@ static WINAPI BOOL tt_GdiGradientFill(HDC hd, TRIVERTEX_ *vert, ULONG nvert, voi
         for (int k = 0; k < 3; k++) dev(*t[k], &px[k], &py[k]);
         double area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
         if (area == 0) continue;
-        int x0 = (int)floor(std::min({ px[0], px[1], px[2] })), x1 = (int)ceil(std::max({ px[0], px[1], px[2] }));
-        int y0 = (int)floor(std::min({ py[0], py[1], py[2] })), y1 = (int)ceil(std::max({ py[0], py[1], py[2] }));
+        int64_t x0 = (int64_t)floor(std::min({ px[0], px[1], px[2] })), x1 = (int64_t)ceil(std::max({ px[0], px[1], px[2] }));
+        int64_t y0 = (int64_t)floor(std::min({ py[0], py[1], py[2] })), y1 = (int64_t)ceil(std::max({ py[0], py[1], py[2] }));
         /* top-left rule: an edge counts when it is a top edge (horizontal, the others below) or a left edge */
         auto edge_in = [&](int i, int j, double w) {
             if (w > 0) return true;
@@ -2448,16 +2456,15 @@ static WINAPI BOOL tt_GdiGradientFill(HDC hd, TRIVERTEX_ *vert, ULONG nvert, voi
             if (area < 0) { dx = -dx; dy = -dy; }
             return (dy == 0 && dx < 0) || dy > 0;
         };
-        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+        each_box(x0, y0, x1, y1, [&](int x, int y) {
             double cx = x, cy = y;   /* pixel centres at integer device coordinates, as Windows samples */
             double w0 = ((px[2] - px[1]) * (cy - py[1]) - (py[2] - py[1]) * (cx - px[1])) / area;
             double w1 = ((px[0] - px[2]) * (cy - py[2]) - (py[0] - py[2]) * (cx - px[2])) / area;
             double w2 = 1 - w0 - w1;
-            if (!edge_in(1, 2, w0) || !edge_in(2, 0, w1) || !edge_in(0, 1, w2) || !inside(x, y)) continue;
+            if (!edge_in(1, 2, w0) || !edge_in(2, 0, w1) || !edge_in(0, 1, w2)) return;
             v.px[(long)y * v.pitch + x] = grad_px(w0 * t[0]->Red + w1 * t[1]->Red + w2 * t[2]->Red, w0 * t[0]->Green + w1 * t[1]->Green + w2 * t[2]->Green,
                                                   w0 * t[0]->Blue + w1 * t[1]->Blue + w2 * t[2]->Blue, w0 * t[0]->Alpha + w1 * t[1]->Alpha + w2 * t[2]->Alpha);
-        }
-        changed = { std::min<LONG>(changed.left, x0), std::min<LONG>(changed.top, y0), std::max<LONG>(changed.right, x1), std::max<LONG>(changed.bottom, y1) };
+        });
     }
     pixman_region32_fini(&clip);
     if (changed.left >= changed.right) changed = { 0, 0, 0, 0 };
