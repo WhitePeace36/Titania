@@ -811,10 +811,22 @@ public:
         if (closest) *closest = nullptr;   /* bug: left untouched on E_POINTER */
         if (!wf || (mode == AUDCLNT_SHAREMODE_SHARED && !closest)) return E_POINTER;
         if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;
+        /* more than stereo without WAVE_FORMAT_EXTENSIBLE: not supported here, E_INVALIDARG from
+         * Initialize (Windows; Wine's render.c test_formats) */
+        if ((wf->wFormatTag == 1 || wf->wFormatTag == 3) && wf->nChannels > 2) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         if (HRESULT hr = validate_format(wf)) return hr;   /* bug: malformed formats were accepted */
         Format f;
-        /* the server resamples and remaps, so every well-formed PCM/float format is accepted */
-        return parse_format(wf, &f) ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (!parse_format(wf, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        /* shared mode takes any sample format at the engine's rate and channel count; another rate or
+         * channel count is S_FALSE with the mix format as the closest match, as on Windows, so
+         * applications that ask pick the format that needs no conversion (bug: S_OK for every
+         * format; Wine's render.c test_formats). Initialize still takes them: the server converts,
+         * as Windows does with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM. */
+        if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != dev_->rate || f.channels != dev_->channels)) {
+            *closest = &make_float_format(dev_->rate, dev_->channels, dev_->mask)->Format;
+            return S_FALSE;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {

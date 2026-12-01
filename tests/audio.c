@@ -699,7 +699,42 @@ static void test_conformance(IMMDevice *dev)
     WAVEFORMATEX w = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4 + 1, 4, 16, 0 };
     CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &w, &closest) == E_INVALIDARG, "nAvgBytesPerSec off by one");
     w.nAvgBytesPerSec = 48000 * 12; w.nChannels = 6; w.nBlockAlign = 12;
-    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &w, &closest) == E_INVALIDARG, "6 channels without WAVE_FORMAT_EXTENSIBLE");
+    /* more than stereo without WAVE_FORMAT_EXTENSIBLE: unsupported, and E_INVALIDARG from Initialize
+     * (Windows, Wine's render.c test_formats; bug: E_INVALIDARG from IsFormatSupported) */
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &w, &closest) == AUDCLNT_E_UNSUPPORTED_FORMAT && !closest, "6 channels without WAVE_FORMAT_EXTENSIBLE");
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_EXCLUSIVE, &w, NULL) == AUDCLNT_E_UNSUPPORTED_FORMAT, "6 channels without WAVE_FORMAT_EXTENSIBLE, exclusive");
+    {
+        IAudioClient *a2 = new_client(dev);
+        CHECK(a2 && IAudioClient_Initialize(a2, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &w, NULL) == E_INVALIDARG, "Initialize: 6 channels without WAVE_FORMAT_EXTENSIBLE");
+        if (a2) IAudioClient_Release(a2);
+    }
+    /* shared mode: another sample format at the mix rate and channel count is S_OK; another rate or
+     * channel count is S_FALSE with the mix format as the closest match (bug: S_OK for every format) */
+    {
+        WAVEFORMATEX o = { WAVE_FORMAT_PCM, mix->nChannels, mix->nSamplesPerSec == 44100 ? 48000 : 44100, 0, 0, 16, 0 };
+        o.nBlockAlign = o.nChannels * 2; o.nAvgBytesPerSec = o.nBlockAlign * o.nSamplesPerSec;
+        if (o.nChannels > 2) o.nChannels = 2, o.nBlockAlign = 4, o.nAvgBytesPerSec = 4 * o.nSamplesPerSec;
+        closest = (void *)0xdeadf00d;
+        hr = IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &o, &closest);
+        CHECK(hr == S_FALSE && closest && closest->nSamplesPerSec == mix->nSamplesPerSec && closest->nChannels == mix->nChannels &&
+              closest->wFormatTag == mix->wFormatTag && closest->wBitsPerSample == mix->wBitsPerSample, "IsFormatSupported(other rate) %#lx", hr);
+        CoTaskMemFree(closest);
+        closest = (void *)0xdeadf00d;
+        CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_EXCLUSIVE, &o, &closest) == S_OK && !closest, "exclusive: no suggestion");
+        o.nSamplesPerSec = mix->nSamplesPerSec; o.nAvgBytesPerSec = o.nBlockAlign * o.nSamplesPerSec;
+        closest = (void *)0xdeadf00d;
+        hr = IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &o, &closest);
+        CHECK(o.nChannels == mix->nChannels ? hr == S_OK && !closest : hr == S_FALSE && closest, "IsFormatSupported(PCM16 at the mix rate) %#lx", hr);
+        if (hr == S_FALSE) CoTaskMemFree(closest);
+        o.nChannels = 1; o.nBlockAlign = 2; o.nAvgBytesPerSec = 2 * o.nSamplesPerSec;
+        closest = NULL;
+        CHECK(mix->nChannels == 1 || (IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &o, &closest) == S_FALSE && closest), "IsFormatSupported(mono)");
+        CoTaskMemFree(closest);
+        /* Initialize still takes it (the server converts, as with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM) */
+        IAudioClient *a2 = new_client(dev);
+        CHECK(a2 && IAudioClient_Initialize(a2, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &o, NULL) == S_OK, "Initialize(mono)");
+        if (a2) IAudioClient_Release(a2);
+    }
     WAVEFORMATEXTENSIBLE x = { { WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 4, 4, 16, 22 }, { 8 }, 3, { 1, 0, 0x10, { 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71 } } };
     CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &x.Format, &closest) == AUDCLNT_E_UNSUPPORTED_FORMAT, "8 valid bits in 16");
     x.Samples.wValidBitsPerSample = 16;
@@ -1022,7 +1057,13 @@ int main(int argc, char **argv) {
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0 };
     IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
     WAVEFORMATEX *closest = (void *)1;
-    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &wf, &closest) == S_OK && !closest, "IsFormatSupported PCM16");
+    {
+        WAVEFORMATEX *mf = NULL; IAudioClient_GetMixFormat(ac, &mf);
+        HRESULT fs = IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &wf, &closest);
+        CHECK(mf && (mf->nSamplesPerSec == 48000 && mf->nChannels == 2 ? fs == S_OK && !closest : fs == S_FALSE && closest), "IsFormatSupported PCM16 %#lx", fs);
+        if (fs == S_FALSE) CoTaskMemFree(closest);
+        CoTaskMemFree(mf);
+    }
     WAVEFORMATEX bad = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 3, 3, 12, 0 };
     CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &bad, &closest) == E_INVALIDARG, "12-bit rejected");   /* Windows: E_INVALIDARG for a sample size PCM cannot have */
     CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &wf, NULL) == S_OK, "Initialize PCM16 200ms");
