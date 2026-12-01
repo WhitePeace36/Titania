@@ -1,0 +1,112 @@
+# Titania in Steam, umu-launcher and Lutris
+
+Titania ships as a Steam compatibility tool, like Valve's Proton or GE-Proton: a self-contained
+directory `Titania-<version>/` in Steam's `compatibilitytools.d`. Steam then offers "Titania" per
+game (Properties > Compatibility > "Force the use of a specific Steam Play compatibility tool").
+The same directory works as `PROTONPATH` for umu-launcher and Lutris.
+
+## Build, install, remove
+
+```sh
+make all                     # build/ and build32/ runtimes + deps/ (Titania's DXVK and VKD3D-Proton)
+make steam-tool              # -> build/steam/Titania-<version>/
+make steam-tool-install      # -> ~/.local/share/Steam/compatibilitytools.d/Titania-<version>/
+make steam-tool-uninstall    # removes that directory again (same <version>)
+```
+
+Restart Steam after installing or removing. `STEAM_TOOLS_DIR=/path/to/compatibilitytools.d` picks
+another Steam (Flatpak: `~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d`).
+`VERSION=...` names the build (default: the runtime's version and the git commit, so each build is a
+new directory; `make steam-tool-uninstall VERSION=<old>` removes an older one). `DISPLAY_NAME`
+changes what Steam's menu shows (default `Titania`).
+
+Removing is deleting the directory: the tool installs nothing outside it. Install and uninstall
+replace or delete only a directory the build made (it carries a `.titania-steam-tool` marker); they
+refuse any other directory of that name. Games that used the tool fall back to Steam's default; their
+`compatdata` stays (Steam deletes it when the game is uninstalled).
+
+Layout:
+
+| Path | What |
+|---|---|
+| `proton` | entry point (POSIX `sh`): Steam's verbs, see below |
+| `compatibilitytool.vdf` | registers internal name `Titania-<version>`, display name `Titania`, windows -> linux |
+| `toolmanifest.vdf` | `"/proton %verb%"`, layer `proton`; no `require_tool_appid` (see "Steam Linux Runtime") |
+| `titania/{x86_64,i386}/` | the runtimes with their `ntdll.so` (the `make install` layout) |
+| `titania/{dxvk,vkd3d-proton}/` | Titania's own DXVK and VKD3D-Proton (`make deps`) |
+| `version`, `VERSIONS-d3d`, `LICENSE` | build version, DXVK/VKD3D-Proton pins, licence |
+
+## The `proton` entry point
+
+The verb contract is Proton's (`proton <verb> args`):
+
+| Verb | Titania |
+|---|---|
+| `waitforexitandrun EXE ARGS` | waits until the programs an earlier verb started in this prefix exited (Proton: `wineserver -w`), then runs `titania -- EXE ARGS` |
+| `run EXE ARGS`, `runinprefix EXE ARGS` | runs at once (Steam's install scripts, tools); EXE may be a Windows path (`C:\...`) |
+| `getcompatpath PATH` | Linux -> Windows path: inside the prefix's `drive_c` `C:\...`, else `Z:\...` (Z: is `/`) |
+| `getnativepath PATH` | Windows -> Linux path (`C:`, `Z:`, other letters from `dosdevices/`) |
+| `destroyprefix` | accepted, does nothing |
+
+- `STEAM_COMPAT_DATA_PATH` is required (as in Proton). The prefix is `$STEAM_COMPAT_DATA_PATH/pfx`.
+  When `pfx` already holds a Wine/Proton prefix (the game ran with Proton before), it is left alone
+  and Titania uses `$STEAM_COMPAT_DATA_PATH/titania-pfx`: both keep their registry in
+  `system.reg`/`user.reg`, in different formats. Switching back to Proton keeps working.
+- `SteamAppId`, `SteamGameId`, `STEAM_COMPAT_*` pass through. The runtime itself connects a Steam
+  game to the running Linux Steam client (`src/steam.cpp`: the registry keys Proton's `steam.exe`
+  writes, the client DLLs redirected to an installed Proton's `lsteamclient`; vendoring
+  `lsteamclient` into the tool is open).
+- Steam without a container runs tools with its scout runtime in `LD_LIBRARY_PATH`. Titania is built
+  against the host's libraries, so the script restores `SYSTEM_LD_LIBRARY_PATH`/`SYSTEM_PATH` (the
+  user's values the Steam runtime keeps). `LD_PRELOAD` (the Steam overlay) stays.
+- Shortcuts games save do not become menu entries (`TITANIA_SHORTCUTS=0`, as Proton disables
+  winemenubuilder).
+
+Knobs (Steam launch options, e.g. `PROTON_LOG=1 TITANIA_DEBUG=1 %command%`):
+
+| Variable | Meaning |
+|---|---|
+| `PROTON_LOG=1` | Titania's log (`TITANIA_LOG`) goes to `$PROTON_LOG_DIR` (default `$HOME`)`/steam-<appid>.log` |
+| `TITANIA_PREFIX` | use this prefix instead of the one under compatdata |
+| `TITANIA_STEAM_KEEP_LDPATH=1` | keep the Steam runtime's `LD_LIBRARY_PATH` |
+| `TITANIA_SHORTCUTS=1` | menu entries for the prefix's Windows shortcuts |
+| `PROTON_DISABLE_LSTEAMCLIENT=1` | no Steam client bridge |
+| every other `TITANIA_*` / `PROTON_*` variable | as documented in README.md |
+
+## umu-launcher and Lutris
+
+```sh
+PROTONPATH=~/.local/share/Steam/compatibilitytools.d/Titania-<version> \
+WINEPREFIX=~/Games/mygame GAMEID=umu-0 umu-run /path/to/game.exe
+```
+
+umu reads `toolmanifest.vdf`: without `require_tool_appid` it runs the tool on the host (no Steam
+Linux Runtime download), as `<tool>/proton waitforexitandrun game.exe` through its shim. The layer
+name `proton` makes umu create the prefix and its `pfx -> .` link; the script then uses the prefix
+itself. Without Steam (`UMU_ID` set, `UMU_USE_STEAM` not 1) the script sets
+`PROTON_DISABLE_LSTEAMCLIENT=1`, as Proton disables `lsteamclient` there.
+
+umu-protonfixes: the fixes live in GE-Proton's own `proton` script (`protonfixes.execute()`), which
+Titania's script does not run, so they are never applied to Titania. `PROTONFIXES_DISABLE=1` is
+harmless and documents the intent in a Lutris game's environment; umu's `winetricks` verbs
+(`umu-run winetricks ...`) need Proton's `protonfixes/winetricks` and are not supported.
+
+Lutris (checked against Lutris' `util/wine/proton.py`): Lutris lists Proton builds only from its
+own wine runner directory and `steamapps/common`, and expects `files/bin/wine` in them, so Titania
+does not appear in its version list. Use umu directly: in the game's configuration, Runner options >
+Wine version "Custom (select executable below)", custom Wine executable = the `umu-run` binary, and
+under System options > Environment variables `PROTONPATH=<tool directory>` (Lutris keeps a
+`PROTONPATH` it finds there and runs `umu-run` with `PROTON_VERB=waitforexitandrun`).
+
+## Steam Linux Runtime (container build)
+
+Valve's Proton and GE-Proton 11 build in the `steamrt4` SDK container and require the matching
+runtime (`"require_tool_appid" "4183110"`), so Steam runs them inside pressure-vessel. Titania needs
+wayland-protocols >= 1.45 at build time (staging `fifo-v1`, `commit-timing-v1`, `pointer-warp-v1`,
+`xdg-toplevel-icon-v1`, ...). The SDK image
+`registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64:4.0.20260714.251823-0` (checked 2026-12-02)
+has no wayland-protocols at all (wayland 1.23.1, libxml2 2.9.14, ICU 76, PipeWire 1.4.2, no FFmpeg
+headers), so the container build is left for when it does, and the tool is the native build: it runs
+on the host, without a runtime requirement, and needs the host libraries Titania was built against
+(the same as `make install`). Inside a runtime container it would not start (Arch's libxml2/ICU
+sonames differ from the runtime's).

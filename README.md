@@ -108,6 +108,20 @@ titania --clean-cache                 # delete your caches (images, downloaded V
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
 `~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
 
+### Steam, umu-launcher, Lutris
+
+```sh
+make all && make steam-tool-install   # ~/.local/share/Steam/compatibilitytools.d/Titania-<version>/
+make steam-tool-uninstall             # removes that directory; nothing else was installed
+```
+
+Restart Steam and pick "Titania" in a game's Properties > Compatibility. The tool directory is
+self-contained (both runtimes, Titania's DXVK/VKD3D-Proton, a Proton-compatible `proton` entry
+point); each game gets its own prefix in `steamapps/compatdata/<appid>/pfx` (`titania-pfx` when Proton
+already made a prefix there). umu-launcher: `PROTONPATH=<tool directory> umu-run game.exe`. It is a
+native build that runs outside the Steam Linux Runtime. Details, knobs (`PROTON_LOG=1`, ...) and Lutris:
+[docs/STEAM.md](docs/STEAM.md).
+
 Desktop integration: `make install` adds a hidden `titania.desktop` for the Windows MIME types
 (.exe, .msi, .lnk, .bat), so a double-click runs `titania --open FILE` (in the prefix the file
 lies in). Shortcuts that installers save (Start Menu\Programs, Desktop) become menu entries
