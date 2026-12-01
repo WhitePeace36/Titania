@@ -76,7 +76,7 @@ bool find_ci(const std::string &dir, const std::string &name, std::string &out)
 /* a PE image for this architecture (the runtimes hold both; a wrong one is not a candidate) */
 bool pe_for_this_arch(const std::string &path)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t h[0x40]; uint8_t pe[6];
     bool ok = pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z';
@@ -108,7 +108,7 @@ bool valid_runtime(const std::string &root, int kind)
 struct kv_pair { int depth; std::string key, value; };
 bool read_text(const std::string &path, std::string &out)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* a FIFO must not block (review 88 L5) */
     if (fd < 0) return false;
     struct stat st;
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20);   /* these files are a few KiB */
@@ -157,7 +157,9 @@ std::string steam_app_dir(const char *appid, int kind)
         add(steam);
         if (read_text(steam + "/steamapps/libraryfolders.vdf", text))
             for (const kv_pair &p : parse_kv(text))
-                if (p.depth == 2 && !strcasecmp(p.key.c_str(), "path") && !p.value.empty() && p.value[0] == '/') add(p.value);
+                /* current layout: "<n>" { "path" "/lib" ... }; before 2021: "<n>" "/lib" at depth 1 (review 88 L5) */
+                if ((p.depth == 2 && !strcasecmp(p.key.c_str(), "path")) || (p.depth == 1 && !p.key.empty() && p.key.find_first_not_of("0123456789") == std::string::npos))
+                    if (!p.value.empty() && p.value[0] == '/') add(p.value);
     }
     for (const std::string &lib : libs) {
         std::string text, dir; bool installed = false;

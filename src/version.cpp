@@ -221,17 +221,43 @@ bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out)
 {
     out.clear();
-    int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC) : -1;
+    /* O_NONBLOCK: a FIFO with the name must not block process start; only the headers and the resource section
+     * are read (a mapped file truncated by another process meanwhile would be a SIGBUS) (review 88 L5) */
+    int fd = unix_path ? open(unix_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 64) { close(fd); return false; }
-    size_t n = (size_t)st.st_size;
-    void *m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    std::vector<uint8_t> f(4096);
+    ssize_t hn = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 64 ? pread(fd, f.data(), f.size(), 0) : -1;
+    bool ok = false;
+    if (hn >= 64) {
+        f.resize((size_t)hn);
+        bytes h(f);
+        uint32_t pe = 0, res_rva = 0; uint16_t nsec = 0, optsize = 0, magic = 0;
+        if (f[0] == 'M' && f[1] == 'Z' && rd(h, 0x3C, &pe) && rd(h, pe + 6, &nsec) && rd(h, pe + 20, &optsize) && rd(h, pe + 24, &magic)
+            && rd(h, pe + 24 + (magic == 0x20B ? 112 : 96) + 16, &res_rva) && res_rva) {
+            size_t sec_off = pe + 24 + optsize;
+            for (int i = 0; i < nsec; i++) {
+                size_t s = sec_off + (size_t)i * 40;
+                uint32_t vaddr, vsize, raw, rawsize;
+                if (!rd(h, s + 12, &vaddr) || !rd(h, s + 8, &vsize) || !rd(h, s + 20, &raw) || !rd(h, s + 16, &rawsize)) break;
+                if (res_rva < vaddr || res_rva - vaddr >= (vsize > rawsize ? vsize : rawsize)) continue;
+                /* the resource section's bytes appended to the headers; its raw pointer moved there */
+                if (!rawsize || rawsize > (32u << 20)) break;
+                size_t at = f.size();
+                f.resize(at + rawsize);
+                ssize_t r = pread(fd, f.data() + at, rawsize, raw);
+                if (r <= 0) break;
+                f.resize(at + (size_t)r);
+                uint32_t nraw = (uint32_t)at;
+                memcpy(f.data() + s + 20, &nraw, 4);
+                ok = true;
+                break;
+            }
+        }
+    }
     close(fd);
-    if (m == MAP_FAILED) return false;
     std::vector<uint8_t> block;
-    bool ok = version_resource(bytes((const uint8_t *)m, n), block);
-    munmap(m, n);
+    ok = ok && version_resource(bytes(f), block);
     uint16_t total = 0;
     if (ok && block.size() >= 6) memcpy(&total, block.data(), 2);
     if (!ok || total < 6 || total > block.size()) return false;

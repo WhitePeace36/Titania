@@ -42,6 +42,7 @@ steam() {  # HOME STATEFLAGS INSTALLDIR
         "$2" "$3" >"$_l/appmanifest_1826330.acf"; }
 H=$T/home; steam "$H" 4 "Proton EasyAntiCheat Runtime"; runtime "$H/library2/steamapps/common/Proton EasyAntiCheat Runtime"
 EMPTY=$T/home-empty; mkdir -p "$EMPTY"
+BR0=$T/be-runtime0; mkdir -p "$BR0/v1/$BELIB/wine"; cp "$FIX/bridge.dll" "$BR0/v1/$BELIB/wine/$(printf %s "$BE" | tr A-Z a-z).dll"
 
 # 1. off by default: the game's own DLL, whatever is installed (review 88 L4: silent, no stub in the prefix)
 out=$(run "$H" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
@@ -101,6 +102,22 @@ H5=$T/home-garbage; steam "$H5" 4 "Proton EasyAntiCheat Runtime"; printf '"AppSt
 head -c 3000 /dev/urandom >"$H5/.local/share/Steam/steamapps/libraryfolders.vdf"
 out=$(run "$H5" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" native)
 ck "damaged Steam files" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# review 88 L5: the pre-2021 libraryfolders.vdf layout ("1" "/path" at depth 1) lists libraries too
+H6=$T/home-oldvdf; steam "$H6" 4 "Proton EasyAntiCheat Runtime"; runtime "$H6/library2/steamapps/common/Proton EasyAntiCheat Runtime"
+printf '"LibraryFolders"\n{\n\t"TimeNextStatsReport"\t\t"1"\n\t"ContentStatsID"\t\t"2"\n\t"1"\t\t"%s"\n}\n' "$H6/library2" >"$H6/.local/share/Steam/steamapps/libraryfolders.vdf"
+out=$(run "$H6" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" bridge)
+ck "old libraryfolders.vdf layout" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "library2/steamapps/common/Proton EasyAntiCheat Runtime" "$T/err"'
+# L5: FIFOs where Steam's files or a program are expected never block (were: open() without O_NONBLOCK)
+H7=$T/home-fifo; mkdir -p "$H7/.local/share/Steam/steamapps"; mkfifo "$H7/.local/share/Steam/steamapps/libraryfolders.vdf" "$H7/.local/share/Steam/steamapps/appmanifest_1826330.acf"
+out=$(timeout 30 sh -c "cd '$B/tests' && HOME='$H7' TITANIA_ANTICHEAT=1 '$R' anticheat.exe load '$DLL' native" 2>"$T/err"; echo "rc=$?")
+ck "FIFOs named like Steam's files do not block" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! printf "%s" "$out" | grep -q "rc=124"'
+mkfifo "$T/fifo.exe"
+out=$(timeout 30 sh -c "cd '$B/tests' && HOME='$EMPTY' TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME='$BR0' '$R' '$T/fifo.exe'" 2>"$T/err"; echo "rc=$?")
+ck "a FIFO as the program does not block: cannot read it" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read" "$T/err"'
+# L5: a launcher whose resource section is cut off: not a launcher, no crash (the version resource is read, not mapped)
+head -c 3000 "$FIX/anticheat_belauncher.exe" >"$T/cut_launcher.exe"
+out=$(timeout 30 sh -c "cd '$B/tests' && HOME='$EMPTY' TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME='$BR0' '$R' '$T/cut_launcher.exe'" 2>"$T/err"; echo "rc=$?")
+ck "a truncated launcher image: no signal, no hang" 'printf "%s" "$out" | grep -qE "rc=[0-9]+" && ! printf "%s" "$out" | grep -qE "rc=(124|13[0-9])"'
 # 7. TITANIA_DLLOVERRIDES=...=n keeps the game's own DLL
 out=$(run "$H" TITANIA_ANTICHEAT=1 TITANIA_DLLOVERRIDES="easyanticheat_$X=n" -- anticheat.exe load "$DLL" native)
 ck "a native override wins" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'

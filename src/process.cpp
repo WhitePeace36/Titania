@@ -3202,7 +3202,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "titania: cannot start msiexec for %s\n", exe_path);
         return 2;
     }
-    if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
+    /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
+    { struct stat st; if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) || !S_ISREG(st.st_mode)) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; } }
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
      * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; only with TITANIA_ANTICHEAT=1
      * and a BattlEye runtime). The original's path goes along as a Z: path */
