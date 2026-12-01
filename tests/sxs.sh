@@ -88,4 +88,16 @@ for m in "$P"/drive_c/windows/winsxs/Manifests/*.manifest; do printf '<assembly 
 out=$(run "$P" sxs.exe); rc=$?
 ck "a truncated assembly manifest" '[ $rc -ne 0 ] && grep -q "cannot load dependency sxsfix.dll" "$T/err"'
 
+# review 73b L2: a private assembly whose name is a path ("../outside/evil") bound a DLL from outside the program's
+# directory; Windows refuses such names. The program's manifest names it, the assembly and its DLL wait outside.
+P=$T/good
+# (the <name>\<name>.manifest form: app/../outside/evil/../outside/evil.manifest is outside/outside/evil.manifest)
+mkdir -p "$T/l2/app" "$T/l2/outside/evil" "$T/l2/outside/outside"
+cp "$B/tests/redist_load.exe" "$T/l2/app/app.exe"
+dep ../outside/evil 1.0.0.0 >"$T/l2/app/app.exe.manifest"
+own ../outside/evil 1.0.0.0 sxsevil.dll >"$T/l2/outside/outside/evil.manifest"
+cp "$FIX/sxs_fix.dll" "$T/l2/outside/evil/sxsevil.dll"
+out=$(cd "$T/l2/app" && TITANIA_PREFIX=$P "$R" app.exe sxsevil.dll 2>"$T/err")
+ck "a private assembly named ../outside/evil does not bind (its DLL is not found)" 'printf "%s" "$out" | grep -q "^FAILED sxsevil.dll 126" || { printf "%s\n" "$out"; false; }'
+
 [ $fails -eq 0 ] && echo "SXS OK"

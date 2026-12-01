@@ -277,6 +277,12 @@ static xmlDocPtr parse_xml(const char *xml, size_t len)
     if (!xml || !len || len > INT32_MAX) return nullptr;
     return xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
 }
+/* a name, version, token or architecture that can stand in a path component (review 73b L2: a private
+ * assembly named "../outside/evil" bound DLLs from outside the program's directory; Windows refuses it) */
+static bool path_safe(const std::string &v)
+{
+    return v != "." && v != ".." && v.find_first_of("/\\:") == std::string::npos && v.find('\0') == std::string::npos;
+}
 /* the dependencies a manifest names */
 static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len)
 {
@@ -288,7 +294,8 @@ static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len)
             for (const xmlNode *da = child_el(dep, "dependentAssembly"); da; da = child_el(dep, "dependentAssembly", da))
                 if (const xmlNode *ai = child_el(da, "assemblyIdentity")) {
                     sxs_identity id = identity_of(ai);
-                    if (!id.name.empty()) deps.push_back(id);
+                    if (!id.name.empty() && path_safe(id.name) && path_safe(id.version) && path_safe(id.token) && path_safe(id.arch)) deps.push_back(id);
+                    else if (!id.name.empty()) TT_TRACE("sxs: dependency name \"%s\" refused (a path)\n", id.name.c_str());
                 }
     if (d) xmlFreeDoc(d);
     return deps;
@@ -307,7 +314,7 @@ static bool manifest_files(const std::string &path, const sxs_identity &want, bo
         ok = ai && !strcasecmp(id.name.c_str(), want.name.c_str()) && (!check_version || id.version == want.version);
         for (const xmlNode *f = ok ? child_el(root, "file") : nullptr; f; f = child_el(root, "file", f)) {
             std::string n = lower(attr(f, "name"));
-            if (!n.empty() && n.find('/') == std::string::npos && n.find('\\') == std::string::npos) files.push_back(n);
+            if (!n.empty() && path_safe(n)) files.push_back(n);
         }
     }
     if (d) xmlFreeDoc(d);
@@ -410,7 +417,8 @@ static bool set_find(const sxs_set &set, const std::string &lname, std::string *
         for (const std::string &f : a.files)
             if (f == lname) {
                 std::string p = child_ci(a.dir, lname);
-                if (p.empty()) continue;
+                struct stat st;
+                if (p.empty() || stat(p.c_str(), &st) || !S_ISREG(st.st_mode)) continue;   /* a directory: the normal search */
                 if (path) *path = p;
                 return true;
             }
