@@ -3759,7 +3759,6 @@ static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLE
 struct acquire_state {
     token *tok;           /* the token adjusted (a reference) */
     token *old_imp;       /* the thread's token before (a reference, or NULL) */
-    tt_thread *thread;
     bool impersonated;    /* tok is a new impersonation copy: release restores old_imp */
     DWORD prev[1 + 3 * MAX_PRIVS];
 };
@@ -3776,10 +3775,10 @@ static WINAPI NTSTATUS_S tt_RtlAcquirePrivilege(const ULONG *privs, ULONG count,
     if (count > MAX_PRIVS) return (NTSTATUS_S)0xC0000061;          /* more than any token holds */
     acquire_state *a = (acquire_state *)calloc(1, sizeof *a);
     if (!a) return (NTSTATUS_S)0xC000009A;                         /* STATUS_NO_MEMORY */
-    a->thread = tt_current();
+    tt_thread *self = tt_current();
     if (flags & 2) { a->tok = process_token(); token_ref(a->tok); }
     else {
-        a->old_imp = thread_token(a->thread);
+        a->old_imp = thread_token(self);
         if (a->old_imp && !(flags & 1)) { a->tok = a->old_imp; token_ref(a->tok); }
         else {
             a->tok = token_copy(process_token(), imp_kind(3 /* SecurityDelegation */));
@@ -3797,17 +3796,20 @@ static WINAPI NTSTATUS_S tt_RtlAcquirePrivilege(const ULONG *privs, ULONG count,
         acquire_state_free(a);
         return e == ERROR_NOT_ALL_ASSIGNED_ ? (NTSTATUS_S)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */ : (NTSTATUS_S)0xC000000D;
     }
-    if (a->impersonated) { token_ref(a->tok); set_thread_token(a->thread, a->tok); }
+    if (a->impersonated) { token_ref(a->tok); set_thread_token(self, a->tok); }
     *out = a;
     return 0;
 }
+/* RtlReleasePrivilege: the impersonation case restores the old token on the calling thread, as Windows
+ * (NtSetInformationThread(NtCurrentThread(), ...)); the state keeps no thread pointer (bug: it kept the
+ * acquiring thread's, and releasing after that thread had ended wrote to freed memory) */
 static WINAPI void tt_RtlReleasePrivilege(void *state)
 {
     acquire_state *a = (acquire_state *)state;
     if (!a) return;
     if (a->impersonated) {
         if (a->old_imp) token_ref(a->old_imp);
-        set_thread_token(a->thread, a->old_imp);
+        set_thread_token(tt_current(), a->old_imp);
     }
     else adjust_privileges(a->tok, false, a->prev, 0, nullptr, nullptr);
     acquire_state_free(a);

@@ -1047,6 +1047,17 @@ static BOOL token_priv_held(HANDLE tok, DWORD luid)
     for (DWORD i = 0; i < tp->PrivilegeCount; i++) if (tp->Privileges[i].Luid.LowPart == luid) return TRUE;
     return FALSE;
 }
+/* a thread that acquires a privilege (impersonating) and hands the state over */
+static NTSTATUS (WINAPI *acq_fn)(const ULONG *, ULONG, ULONG, void **);
+static ULONG acq_priv;
+static void *acq_state;
+static HANDLE acq_go;
+static DWORD WINAPI acq_thread(void *stay)
+{
+    acq_fn(&acq_priv, 1, 0, &acq_state);
+    if (stay) WaitForSingleObject(acq_go, 10000);
+    return 0;
+}
 static void test_acquire_privilege(void)
 {
     NTFN(NTSTATUS, RtlAcquirePrivilege, const ULONG *, ULONG, ULONG, void **);
@@ -1100,6 +1111,30 @@ static void test_acquire_privilege(void)
     CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr) && GetLastError() == ERROR_NO_TOKEN);
     /* unknown flags */
     CHECK(pRtlAcquirePrivilege(&priv, 1, 4, &st) == ST_INVALID);
+    /* released on another thread: Windows restores the old token on the calling thread; the acquiring one keeps
+     * its impersonation (bug: the state kept the acquiring thread's pointer and changed that thread) */
+    acq_fn = pRtlAcquirePrivilege; acq_priv = priv; acq_state = NULL;
+    acq_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, acq_thread, (void *)1, 0, NULL);
+    for (int i = 0; i < 500 && !acq_state; i++) Sleep(10);
+    CHECK(acq_state != NULL);
+    CHECK(ImpersonateSelf(SecurityImpersonation));             /* this thread impersonates too */
+    if (acq_state) pRtlReleasePrivilege(acq_state);
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr) && GetLastError() == ERROR_NO_TOKEN);   /* ours: the old (none) */
+    CHECK(OpenThreadToken(t, TOKEN_QUERY, TRUE, &thr) && token_priv_on(thr, priv));                            /* its own: untouched */
+    CloseHandle(thr);
+    SetEvent(acq_go);
+    WaitForSingleObject(t, 10000); CloseHandle(t);
+    RevertToSelf();
+    /* bug: releasing after the acquiring thread ended wrote to its freed thread structure */
+    acq_state = NULL;
+    t = CreateThread(NULL, 0, acq_thread, NULL, 0, NULL);
+    WaitForSingleObject(t, 10000); CloseHandle(t);
+    Sleep(50);
+    CHECK(acq_state != NULL);
+    if (acq_state) pRtlReleasePrivilege(acq_state);
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thr) && GetLastError() == ERROR_NO_TOKEN);
+    CloseHandle(acq_go);
     CloseHandle(proc);
 }
 
