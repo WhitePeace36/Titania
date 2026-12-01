@@ -1008,33 +1008,41 @@ static WINAPI void tt_GlobalMemoryStatus(MEMORYSTATUS_ *m)
  * 64-bit: the process' virtual size (one short read; everything lies inside the range). 32-bit: counted
  * from the map, since a 2 GiB program does not get the mappings above its limit; programs poll this, so
  * the count is kept for 50 ms. */
+/* What is mapped in user space [lo, hi): the kernel's count of the whole address space (/proc/self/statm, one
+ * short read) less what lies above hi. For a 32-bit process below 2 GiB that part is fixed once
+ * tt_address_space_init has reserved it, so it is read from /proc/self/maps once. Bug: i386 read all of
+ * /proc/self/maps on every call (cached 50 ms): a game polling GlobalMemoryStatus each frame stalled 0.3-2 ms
+ * every third frame. */
 static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
 {
-#ifdef __x86_64__
-    (void)lo; (void)hi;
+    (void)lo;
     unsigned long pages = 0;
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f) { if (fscanf(f, "%lu", &pages) != 1) pages = 0; fclose(f); }
-    return (ULONGLONG)pages * 4096;
-#else
-    static uint64_t cached_at, cached;   /* both atomics; a mixed pair is at most 50 ms stale */
-    uint64_t now = tt_tick_ms(), at = __atomic_load_n(&cached_at, __ATOMIC_RELAXED);
-    if (at && now - at < 50) return __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
-    ULONGLONG used = 0; char line[512];
-    while (fgets(line, sizeof line, f)) {
-        unsigned long a, b;
-        if (sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
-        if (a < lo) a = lo;
-        if (b > hi) b = hi;
-        if (b > a) used += b - a;
+    char buf[64];
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; pages = strtoul(buf, NULL, 10); } }
+    ULONGLONG total = (ULONGLONG)pages * 4096;
+#ifndef __x86_64__
+    static uint64_t above_plus1;   /* atomic; bytes mapped at hi and above, +1 */
+    uint64_t above = __atomic_load_n(&above_plus1, __ATOMIC_RELAXED);
+    if (!above) {
+        uint64_t sum = 0;
+        if (FILE *f = fopen("/proc/self/maps", "r")) {
+            char line[512];
+            while (fgets(line, sizeof line, f)) {
+                unsigned long a, b;
+                if (sscanf(line, "%lx-%lx", &a, &b) != 2 || b <= hi) continue;
+                sum += b - (a > hi ? a : hi);
+            }
+            fclose(f);
+        }
+        above = sum + 1;
+        __atomic_store_n(&above_plus1, above, __ATOMIC_RELAXED);
     }
-    fclose(f);
-    __atomic_store_n(&cached, used, __ATOMIC_RELAXED);
-    __atomic_store_n(&cached_at, now ? now : 1, __ATOMIC_RELAXED);
-    return used;
+    total = total > above - 1 ? total - (above - 1) : 0;
+#else
+    (void)hi;
 #endif
+    return total;
 }
 /* Bug: dwLength was not checked; a 32-bit process was told the 64-bit address space (128 TiB total, a
  * constant "available" value): programs that size caches or decide on streaming budgets from ullAvailVirtual

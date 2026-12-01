@@ -226,7 +226,7 @@ static void test_fill(void)
     ULONGLONG got = (ULONGLONG)n * BLOCK;
 #ifndef _WIN64
     MEMORYSTATUSEX full = { sizeof full };
-    Sleep(80); GlobalMemoryStatusEx(&full);
+    GlobalMemoryStatusEx(&full);
     /* what the program was told is free could be had (4 MiB blocks: fragmentation leaves some unused), and when
      * the space is full it is reported so */
     CHECK(got + (400u << 20) > before.ullAvailVirtual);
@@ -278,6 +278,16 @@ static void bench(void)
         if (ns < vbest) vbest = ns;
     }
     printf("VirtualAlloc+VirtualFree: %.0f ns\n", vbest);
+    {   /* a poll per frame: mean and worst call */
+        MEMORYSTATUSEX ms = { sizeof ms }; double sum = 0, worst = 0;
+        for (int i = 0; i < 240; i++) {
+            QueryPerformanceCounter(&t0); GlobalMemoryStatusEx(&ms); QueryPerformanceCounter(&t1);
+            double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart;
+            sum += ns; if (ns > worst) worst = ns;
+            Sleep(16);
+        }
+        printf("GlobalMemoryStatusEx once per frame: mean %.0f ns, worst %.0f ns\n", sum / 240, worst);
+    }
 }
 
 int main(int argc, char **argv)

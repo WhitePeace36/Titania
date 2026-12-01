@@ -224,11 +224,10 @@ static void test_sysinfo(void)
         CHECK(GlobalMemoryStatusEx(&ms) && ms.dwLength == sizeof ms && ms.dwMemoryLoad <= 100);
         CHECK(ms.ullTotalVirtual == space && ms.ullAvailVirtual > 0 && ms.ullAvailVirtual < ms.ullTotalVirtual && ms.ullAvailExtendedVirtual == 0);
         CHECK(ms.ullAvailPhys <= ms.ullTotalPhys && ms.ullAvailPageFile <= ms.ullTotalPageFile && ms.ullTotalPageFile >= ms.ullTotalPhys);
-        /* a reservation shows in ullAvailVirtual (32-bit: the count may be up to 50 ms old) */
+        /* a reservation shows in ullAvailVirtual at once (bug: on 32-bit the count was up to 50 ms old) */
         SIZE_T big = sizeof(void *) == 4 ? 0x10000000 : (SIZE_T)1 << 36;
         void *res = VirtualAlloc(NULL, big, MEM_RESERVE, PAGE_NOACCESS);
         CHECK(res != NULL);
-        Sleep(80);
         MEMORYSTATUSEX after = { sizeof after };
         CHECK(GlobalMemoryStatusEx(&after) && after.ullTotalVirtual == ms.ullTotalVirtual);
         /* (every allocation lies inside the address space: tests/addrspace.c) */
