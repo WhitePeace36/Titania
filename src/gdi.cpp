@@ -743,10 +743,9 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
         /* buffer row j (memory order): bottom-up it is scan line start + j */
         long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
         if (y < 0 || y >= b->h) continue;
-        gdi_bitmap one = view; one.top = (uint8_t *)bits + j * (long long)d.stride;
-        bitmap_to32(&one, 0, 0, cw, 1, row.data(), cw);
+        view.top = (uint8_t *)bits + j * (long long)d.stride;
+        bitmap_to32(&view, 0, 0, cw, 1, row.data(), cw);
         bitmap_from32(b, 0, (int)y, cw, 1, row.data(), cw);
-        one.top = nullptr;
     }
     view.top = nullptr;
     return (int)lines;

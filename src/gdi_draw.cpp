@@ -70,7 +70,7 @@ pen_info pen_of(gdi_dc *dc)
         case 3: pi.dashes = { 9, 6, 3, 6 }; break;                /* PS_DASHDOT */
         case 4: pi.dashes = { 9, 3, 3, 3, 3, 3 }; break;          /* PS_DASHDOTDOT */
         case 8: pi.dashes = { 1, 1 }; break;                      /* PS_ALTERNATE */
-        case 7: for (DWORD d : p->user_style) pi.dashes.push_back((int)std::max<DWORD>(d, 1)); break;   /* PS_USERSTYLE */
+        case 7: for (DWORD d : p->user_style) pi.dashes.push_back((int)std::min<DWORD>(std::max<DWORD>(d, 1), 0x7FFFFFFF)); break;   /* PS_USERSTYLE */
         }
     }
     return pi;
@@ -107,7 +107,11 @@ void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, c
         t0 = std::max(t0, 0LL); t1 = std::min(t1, major - 1);
         if (!pi.dashes.empty() && t0 > 0) {   /* the dash pattern where the visible part starts */
             long long cycle = 0; for (int d : pi.dashes) cycle += d;
-            for (long long k = 0; cycle > 0 && k < t0 % cycle; k++) { if (ds.left <= 0) { ds.left = pi.dashes[ds.i]; ds.on = (ds.i % 2) == 0; ds.i = (ds.i + 1) % pi.dashes.size(); } ds.left--; }
+            for (long long rem = cycle > 0 ? t0 % cycle : 0; rem > 0; ) {   /* whole dashes at a time */
+                if (ds.left <= 0) { ds.left = pi.dashes[ds.i]; ds.on = (ds.i % 2) == 0; ds.i = (ds.i + 1) % pi.dashes.size(); if (ds.left <= 0) break; }
+                long long take = std::min<long long>(rem, ds.left);
+                ds.left -= (int)take; rem -= take;
+            }
         }
         long long minor_len = xm ? ady : adx;
         for (long long t = t0; t <= t1; t++) {

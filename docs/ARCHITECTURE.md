@@ -714,9 +714,19 @@ the factory. The effects framework and the shader compiler entry points return `
 ### GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 
 - Objects live in a generation-checked handle table.
-- Drawing goes into 32-bpp views (other formats through a shadow copy).
-- A span painter implements ROP2; blits implement ROP3. The scanline rasteriser uses the
-  pixel-centre rule.
+- Drawing goes into 32-bpp views (other formats through a shadow copy of only the area an
+  operation touches; palette lookups go through a per-bitmap cache).
+- A span painter implements ROP2; blits implement ROP3, on all 32 bits of a pixel as Windows' DIB
+  engine does. Blits clip the destination (rectangle, surface, clip region) before fetching
+  anything: 1:1 blits read source rows directly (32 bpp: memcpy; paletted to 8 bpp: an index map),
+  stretches gather rows through a column table, and the common source rops have their own loops.
+  Extreme coordinates only cost their visible part (long lines, tall polygons).
+- 1 bpp bitmaps follow Windows' colour rules (DDB to DDB copies bits; colour to mono maps the
+  source DC's background to 1; pens/brushes/text get the mono fix-up); PALETTEINDEX goes through
+  the DC's palette, DIBINDEX through the colour table.
+- Every BITMAPINFO goes through one parser (core and V4/V5 headers, DIB_PAL_COLORS, 32-bit size
+  overflow); GetDIBits/SetDIBits map scan lines as Windows does (top-down DIBs count from the bottom).
+- The scanline rasteriser uses the pixel-centre rule.
 - pixman provides regions and HALFTONE filtering. Text uses FreeType and fontconfig.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel (in batches, see §6 "Finished frames only"); the runner checks the pixels with a
