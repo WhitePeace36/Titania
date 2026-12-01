@@ -839,11 +839,19 @@ static void test_conformance(IMMDevice *dev)
             IAudioRenderClient_ReleaseBuffer(rc, n, AUDCLNT_BUFFERFLAGS_SILENT);
             fed = n;
             IAudioClient_Start(ac);
+            /* 80 ms at twice the rate take 160 ms of frames, counted from the first frames the server
+             * took (bug in the test: the server's start-up, longer on a loaded machine, was inside the
+             * 80 ms: "consumed 1920 frames in 80 ms at 2x"). The window is measured with QPC */
+            LARGE_INTEGER qf, q1, q2; UINT32 pad1 = n;
+            QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q1);
+            for (DWORD t0 = GetTickCount(); pad1 == n && GetTickCount() - t0 < 2000; ) { Sleep(1); IAudioClient_GetCurrentPadding(ac, &pad1); QueryPerformanceCounter(&q1); }
             Sleep(80);
             IAudioClient_GetCurrentPadding(ac, &pad);
+            QueryPerformanceCounter(&q2);
             IAudioClient_Stop(ac);
-            /* 80 ms at twice the rate take 160 ms of frames (minus the server's start-up) */
-            CHECK(fed - pad > mix->nSamplesPerSec * 100 / 1000, "consumed %u frames in 80 ms at 2x", fed - pad);
+            double win = (double)(q2.QuadPart - q1.QuadPart) / qf.QuadPart, x = (double)(pad1 - pad) / mix->nSamplesPerSec / win;
+            /* the server takes quanta (PipeWire up to 1024 frames at once): 1.25x at least */
+            CHECK(pad1 < n && x > 1.25 && x < 3, "consumed %u frames in %.0f ms at 2x (%.2fx)", pad1 - pad, win * 1000, x);
             UINT64 pos = 0, f = 0; IAudioClock *clk = NULL;
             IAudioClient_GetService(ac, &IID_IAudioClock, (void **)&clk);
             if (clk) {
@@ -1067,18 +1075,25 @@ int main(int argc, char **argv) {
         IAudioClient3_GetService(a3, &IID_IAudioRenderClient, (void **)&lrc);
         IAudioClient3_GetBufferSize(a3, &lbuf);
         IAudioClient3_Start(a3);
-        DWORD lt0 = GetTickCount(); int lev_n = 0; UINT64 lwritten = 0;
+        /* the consume rate counts from the first event after the prefill (bug in the test: the
+         * prefill and the server's start-up were inside the 0.5 s, measured with GetTickCount) */
+        DWORD lt0 = GetTickCount(); int lev_n = 0; UINT64 lwritten = 0, lfirst = 0;
+        LARGE_INTEGER lqf, lq0 = { 0 }, lq1;
+        QueryPerformanceFrequency(&lqf);
         while (GetTickCount() - lt0 < 500) {
             if (WaitForSingleObject(lev, 200) != WAIT_OBJECT_0) continue;
             lev_n++;
             IAudioClient3_GetCurrentPadding(a3, &lpad);
             if (lbuf > lpad && IAudioRenderClient_GetBuffer(lrc, lbuf - lpad, &buf) == S_OK) { fill(buf, lbuf - lpad, mf, 1); IAudioRenderClient_ReleaseBuffer(lrc, lbuf - lpad, 0); lwritten += lbuf - lpad; }
+            if (lev_n == 2) { UINT32 p2 = 0; QueryPerformanceCounter(&lq0); IAudioClient3_GetCurrentPadding(a3, &p2); lfirst = lwritten - p2; }   /* consumed so far */
         }
+        QueryPerformanceCounter(&lq1);
+        IAudioClient3_GetCurrentPadding(a3, &lpad);
         REFERENCE_TIME llat = 0;
         IAudioClient3_GetStreamLatency(a3, &llat);
         IAudioClient3_Stop(a3);
         UINT64 lat_frames = (UINT64)llat * mf->nSamplesPerSec / 10000000;
-        double crate2 = (double)lwritten / mf->nSamplesPerSec / 0.5;
+        double crate2 = lq0.QuadPart ? (double)(lwritten - lpad - lfirst) / mf->nSamplesPerSec / ((double)(lq1.QuadPart - lq0.QuadPart) / lqf.QuadPart) : 0;
         printf("low latency: period %u frames (%.2f ms), stream latency %.2f ms (%llu frames), %d events in 0.5 s, consume rate %.2f\n",
                pmin, pmin * 1000.0 / mf->nSamplesPerSec, llat / 10000.0, (unsigned long long)lat_frames, lev_n, crate2);
         CHECK(lev_n > 25, "low-latency events %d", lev_n);
