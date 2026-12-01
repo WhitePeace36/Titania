@@ -95,7 +95,7 @@ EVP_PKEY *from_private_blob(const BYTE *d, size_t n, DWORD *err)
 }
 capi_key *rsa_key(EVP_PKEY *pk, DWORD algid, DWORD flags, capi_prov *p)
 {
-    capi_key *k = new capi_key();
+    capi_key *k = capi_reg(new capi_key());
     EVP_PKEY_up_ref(pk);
     k->pk = pk; k->algid = algid; k->flags = flags; k->prov = p;
     return k;
@@ -255,7 +255,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     bool machine = flags & CRYPT_MACHINE_KEYSET_;
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
         if (flags & (CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_)) return fail(NTE_BAD_FLAGS);
-        capi_prov *p = new capi_prov();
+        capi_prov *p = capi_reg(new capi_prov());
         p->base = name == "Microsoft Base Cryptographic Provider v1.0"; p->name = name; p->type = type; p->machine = machine;
         *out = (ULONG_PTR)p;
         return TRUE;
@@ -271,7 +271,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         if (dir_exists(dir)) return fail(NTE_EXISTS__);
         if (mkdir(dir.c_str(), 0700)) return fail(NTE_PERM__);
     } else if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
-    capi_prov *p = new capi_prov();
+    capi_prov *p = capi_reg(new capi_prov());
     p->verify = false; p->machine = machine; p->container = container; p->name = name; p->type = type;
     p->base = name == "Microsoft Base Cryptographic Provider v1.0";
     load_keys(p);
@@ -300,7 +300,7 @@ static void prov_release(capi_prov *p)
 {
     if (p && !__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL)) {
         for (EVP_PKEY *k : p->keys) if (k) EVP_PKEY_free(k);
-        p->magic = 0; delete p;
+        capi_unreg(p); p->magic = 0; delete p;
     }
 }
 namespace {
@@ -428,7 +428,7 @@ static WINAPI BOOL tt_CryptDuplicateKey(ULONG_PTR kk, DWORD *res, DWORD flags, U
     if (!k) return fail(NTE_BAD_KEY);
     if (res || flags) return fail(ERROR_INVALID_PARAMETER);
     if (!out) return fail(ERROR_INVALID_PARAMETER);
-    capi_key *n = new capi_key(*k);
+    capi_key *n = capi_reg(new capi_key(*k));
     if (n->pk) EVP_PKEY_up_ref(n->pk);
     *out = (ULONG_PTR)n;
     return TRUE;

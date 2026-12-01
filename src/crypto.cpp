@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <deque>
 #include <memory>
+#include <set>
 
 /* RC2, RC4, single DES, DESX and MD4 live in OpenSSL's legacy provider: loaded on first need into a private
  * library context, so the rest of the process keeps OpenSSL's default algorithm set */
@@ -162,12 +163,28 @@ struct capi_key {
     capi_prov *prov = nullptr;
 };
 struct capi_hash { DWORD magic = 0x48534843; DWORD algid; capi_key *key; hasher h; bool started = false; DWORD hmac_algid = 0; capi_prov *prov = nullptr; };
-/* handles below 64 KiB or misaligned are never objects (bug: NCryptTranslateHandle with a small bogus
- * HCRYPTPROV read address 0x1234) */
-bool capi_bogus(ULONG_PTR h) { return h < 0x10000 || (h & 3); }
-capi_prov *as_prov(ULONG_PTR h) { capi_prov *p = (capi_prov *)h; return !capi_bogus(h) && p->magic == 0x50524f56 ? p : nullptr; }
-capi_hash *as_chash(ULONG_PTR h) { capi_hash *p = (capi_hash *)h; return !capi_bogus(h) && p->magic == 0x48534843 ? p : nullptr; }
-capi_key *as_ckey(ULONG_PTR h) { capi_key *p = (capi_key *)h; return !capi_bogus(h) && p->magic == 0x4b455943 ? p : nullptr; }
+/* the live CryptoAPI objects: a handle is checked against this set before anything behind it is read
+ * (bug: any value was dereferenced, so NCryptTranslateHandle with a bogus HCRYPTPROV 0x1234 crashed,
+ * and a destroyed handle was read after free). Every object is registered when it is made and
+ * unregistered before it is freed. */
+pthread_mutex_t capi_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::set<const void *> *capi_live;
+template <class T> T *capi_reg(T *o)
+{
+    tt::ScopedLock l(capi_live_lock);
+    if (!capi_live) capi_live = new std::set<const void *>();
+    capi_live->insert(o);
+    return o;
+}
+void capi_unreg(const void *o) { tt::ScopedLock l(capi_live_lock); if (capi_live) capi_live->erase(o); }
+bool capi_alive(ULONG_PTR h, DWORD magic)   /* every object starts with its magic */
+{
+    tt::ScopedLock l(capi_live_lock);
+    return h && capi_live && capi_live->count((const void *)h) && *(const DWORD *)h == magic;
+}
+capi_prov *as_prov(ULONG_PTR h) { return capi_alive(h, 0x50524f56) ? (capi_prov *)h : nullptr; }
+capi_hash *as_chash(ULONG_PTR h) { return capi_alive(h, 0x48534843) ? (capi_hash *)h : nullptr; }
+capi_key *as_ckey(ULONG_PTR h) { return capi_alive(h, 0x4b455943) ? (capi_key *)h : nullptr; }
 BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
 bool capi_start(capi_hash *h)
 {
@@ -233,8 +250,8 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (!as_prov(prov) || !out) return fail(ERROR_INVALID_PARAMETER);
     if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
     if (algid == 0x8009 && !as_ckey(key)) return fail(NTE_BAD_KEY);
-    capi_hash *h = new capi_hash(); h->algid = algid; h->key = as_ckey(key); h->prov = as_prov(prov); if (h->prov) __atomic_add_fetch(&h->prov->refs, 1, __ATOMIC_ACQ_REL);
-    if (algid != 0x8009 && !capi_start(h)) { delete h; return fail(NTE_BAD_ALGID); }
+    capi_hash *h = capi_reg(new capi_hash()); h->algid = algid; h->key = as_ckey(key); h->prov = as_prov(prov); if (h->prov) __atomic_add_fetch(&h->prov->refs, 1, __ATOMIC_ACQ_REL);
+    if (algid != 0x8009 && !capi_start(h)) { capi_unreg(h); delete h; return fail(NTE_BAD_ALGID); }
     *out = (ULONG_PTR)h;
     return TRUE;
 }
@@ -280,13 +297,13 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     return TRUE;
 }
 static void prov_release(capi_prov *p);
-static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; h->magic = 0; delete h; prov_release(p); return TRUE; }
+static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; capi_unreg(h); h->magic = 0; delete h; prov_release(p); return TRUE; }
 static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
     (void)res; (void)flags;
     capi_hash *h = as_chash(hh);
     if (!h || !out) return fail(NTE_BAD_HASH);
-    capi_hash *n = new capi_hash(); n->algid = h->algid; n->key = h->key; n->prov = h->prov; if (n->prov) __atomic_add_fetch(&n->prov->refs, 1, __ATOMIC_ACQ_REL); n->hmac_algid = h->hmac_algid; n->started = h->started;
+    capi_hash *n = capi_reg(new capi_hash()); n->algid = h->algid; n->key = h->key; n->prov = h->prov; if (n->prov) __atomic_add_fetch(&n->prov->refs, 1, __ATOMIC_ACQ_REL); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
@@ -325,7 +342,7 @@ static void des_parity(capi_key *k)
  * without CRYPT_NO_SALT (zeros); none otherwise, so 128-bit keys never have salt */
 static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags, const unsigned char *salt_src = nullptr)
 {
-    capi_key *k = new capi_key();
+    capi_key *k = capi_reg(new capi_key());
     k->algid = algid; k->flags = flags; k->key.assign(key, key + len);
     des_parity(k);
     if (algid == CALG_RC4_ && len < 16 && ((flags & CRYPT_CREATE_SALT_) || (len == 5 && !(flags & CRYPT_NO_SALT_)))) {
@@ -399,11 +416,11 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
         *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_);
         return TRUE;
     }
-    capi_key *k = new capi_key(); k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
+    capi_key *k = capi_reg(new capi_key()); k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
     *out = (ULONG_PTR)k;
     return TRUE;
 }
-static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); if (x->pk) EVP_PKEY_free(x->pk); x->magic = 0; delete x; return TRUE; }
+static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); if (x->pk) EVP_PKEY_free(x->pk); capi_unreg(x); x->magic = 0; delete x; return TRUE; }
 static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
     capi_prov *pv = as_prov(p);
