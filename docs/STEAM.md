@@ -17,8 +17,10 @@ make steam-tool-uninstall    # removes that directory again (same <version>)
 Restart Steam after installing or removing. `STEAM_TOOLS_DIR=/path/to/compatibilitytools.d` picks
 another Steam (Flatpak: `~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d`).
 `VERSION=...` names the build (default: the runtime's version and the git commit, so each build is a
-new directory; `make steam-tool-uninstall VERSION=<old>` removes an older one). `DISPLAY_NAME`
-changes what Steam's menu shows (default `Titania`).
+new directory; `make steam-tool-uninstall VERSION=<old>` removes an older one). Install names the
+older `Titania-*` tool directories it finds next to the new one (they show under the same name in
+Steam); `make steam-tool-install STEAM_TOOL_REPLACE=1` removes them, but only ones carrying the
+build's marker. `DISPLAY_NAME` changes what Steam's menu shows (default `Titania`).
 
 Removing is deleting the directory: the tool installs nothing outside it. Install and uninstall
 replace or delete only a directory the build made (it carries a `.titania-steam-tool` marker); they
@@ -45,22 +47,48 @@ The verb contract is Proton's (`proton <verb> args`):
 | `waitforexitandrun EXE ARGS` | waits until the programs an earlier verb started in this prefix exited (Proton: `wineserver -w`), then runs `titania -- EXE ARGS` |
 | `run EXE ARGS`, `runinprefix EXE ARGS` | runs at once (Steam's install scripts, tools); EXE may be a Windows path (`C:\...`) |
 | `getcompatpath PATH` | Linux -> Windows path: inside the prefix's `drive_c` `C:\...`, else `Z:\...` (Z: is `/`) |
-| `getnativepath PATH` | Windows -> Linux path (`C:`, `Z:`, other letters from `dosdevices/`) |
+| `getnativepath PATH` | Windows -> Linux path (`C:`, `Z:`, other letters from `dosdevices/`), case resolved by the runtime (`titania --native-path`) |
 | `destroyprefix` | accepted, does nothing |
 
-- `STEAM_COMPAT_DATA_PATH` is required (as in Proton). The prefix is `$STEAM_COMPAT_DATA_PATH/pfx`.
-  When `pfx` already holds a Wine/Proton prefix (the game ran with Proton before), it is left alone
+`run`/`runinprefix` resolve a Windows program path the same way (`C:\Windows\System32\x.exe` is
+`drive_c/windows/system32/x.exe`). The path verbs and `destroyprefix` create nothing.
+
+- `STEAM_COMPAT_DATA_PATH` is required (as in Proton). The prefix is `$STEAM_COMPAT_DATA_PATH/pfx`,
+  where Steam Cloud looks for saves; a `pfx` Titania made carries the marker file `.titania-prefix`.
+- When `pfx` already holds a Wine/Proton prefix (the game ran with Proton before), it is left alone
   and Titania uses `$STEAM_COMPAT_DATA_PATH/titania-pfx`: both keep their registry in
-  `system.reg`/`user.reg`, in different formats. Switching back to Proton keeps working.
+  `system.reg`/`user.reg`, in different formats. The script logs that **Steam Cloud does not sync
+  saves in `titania-pfx`** (it only looks at `pfx`). Switching back to Proton keeps working.
+- **Running Proton on a Titania `pfx` converts it**: Proton finds no prefix of its own, copies its
+  default prefix over `pfx` and Wine rewrites the registry files. Switching back to Titania then
+  starts over in an empty `titania-pfx`, with a warning (the marker shows `pfx` was Titania's);
+  Titania's earlier state stays in `pfx` as Proton left it. To try Proton on a game that ran with
+  Titania, copy its `compatdata/<appid>` first, or delete it to start clean in either.
+- The Windows user is `steamuser`, as in Proton, so Steam Cloud finds saves under
+  `pfx/drive_c/users/steamuser/...` (`TITANIA_USERNAME`; the runtime takes letters, digits and
+  `. _ -`, at most 20 characters, and falls back to `$USER` otherwise). A prefix an earlier version
+  of the tool made under the login name (`drive_c/users/<login>` and no `steamuser`) keeps that
+  name, logged, since its saves and registry point there; Steam Cloud does not see those saves. To
+  move it: rename `drive_c/users/<login>` to `steamuser` while the game is not running and replace
+  `<login>` by `steamuser` in the profile paths of the prefix's `user.reg`
+  (`Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders`), or start over with a
+  fresh compatdata.
 - `SteamAppId`, `SteamGameId`, `STEAM_COMPAT_*` pass through. The runtime itself connects a Steam
   game to the running Linux Steam client (`src/steam.cpp`: the registry keys Proton's `steam.exe`
   writes, the client DLLs redirected to an installed Proton's `lsteamclient`; vendoring
   `lsteamclient` into the tool is open).
 - Steam without a container runs tools with its scout runtime in `LD_LIBRARY_PATH`. Titania is built
   against the host's libraries, so the script restores `SYSTEM_LD_LIBRARY_PATH`/`SYSTEM_PATH` (the
-  user's values the Steam runtime keeps). `LD_PRELOAD` (the Steam overlay) stays.
+  user's values the Steam runtime keeps). `LD_PRELOAD` (the Steam overlay) stays. With
+  `STEAM_RUNTIME` set but no `SYSTEM_LD_LIBRARY_PATH` (a wrapper, not steam.sh) `LD_LIBRARY_PATH`
+  stays as it is, logged.
 - Shortcuts games save do not become menu entries (`TITANIA_SHORTCUTS=0`, as Proton disables
   winemenubuilder).
+- `waitforexitandrun` waits for the programs an earlier verb started in this prefix (a lock
+  `pfx/.titania-steam.lock`, inherited by them) at most `TITANIA_STEAM_WAIT` seconds (default 120,
+  0 = no limit), and logs that it waits and when it gives up. A lock that cannot be opened (read-only
+  prefix) is logged and the program runs without it. Log lines go to stderr (Steam's console) and,
+  with `PROTON_LOG=1`, to the log file.
 
 Knobs (Steam launch options, e.g. `PROTON_LOG=1 TITANIA_DEBUG=1 %command%`):
 
@@ -70,6 +98,8 @@ Knobs (Steam launch options, e.g. `PROTON_LOG=1 TITANIA_DEBUG=1 %command%`):
 | `TITANIA_PREFIX` | use this prefix instead of the one under compatdata |
 | `TITANIA_STEAM_KEEP_LDPATH=1` | keep the Steam runtime's `LD_LIBRARY_PATH` |
 | `TITANIA_SHORTCUTS=1` | menu entries for the prefix's Windows shortcuts |
+| `TITANIA_USERNAME` | the Windows user (default `steamuser`) |
+| `TITANIA_STEAM_WAIT` | seconds `waitforexitandrun` waits for earlier programs (default 120, 0 = no limit) |
 | `PROTON_DISABLE_LSTEAMCLIENT=1` | no Steam client bridge |
 | every other `TITANIA_*` / `PROTON_*` variable | as documented in README.md |
 

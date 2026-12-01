@@ -65,6 +65,12 @@ ck "vdf checker rejects an unbalanced file" '! vdf_ok "$T/bad.vdf" >/dev/null'
 # bad names and versions are refused before anything is written
 ck "VERSION with a slash refused" '! BUILD=$B VERSION=a/b sh packaging/steam/build.sh build "$T/out" 2>/dev/null && [ ! -e "$T/out/Titania-a" ]'
 ck "DISPLAY_NAME with a quote refused" '! BUILD=$B VERSION=1 DISPLAY_NAME="x\"y" sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
+ck "DISPLAY_NAME with a newline refused" '! BUILD=$B VERSION=1 DISPLAY_NAME="$(printf "a\nb")" sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
+# bug (review F8): DISPLAY_NAME went through sed, where & and | are special
+ck "DISPLAY_NAME with & and | written literally" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-amp DISPLAY_NAME="A & B | C" sh packaging/steam/build.sh build "$T/amp" >/dev/null 2>&1 &&
+    vdf_ok "$T/amp/Titania-9.9-amp/compatibilitytool.vdf" | grep -qx "compatibilitytools/compat_tools/Titania-9.9-amp/display_name=A & B | C"'
+# bug (review F9): a relative $0 with CDPATH set made cd print the directory into $top / $tool
+ck "build.sh with CDPATH and a relative path" '(CDPATH=$PWD BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-cdp sh packaging/steam/build.sh build "$T/cdp" >/dev/null 2>&1) && [ -x "$T/cdp/Titania-9.9-cdp/proton" ]'
 ck "missing runtime refused" '! BUILD=$T/nothing VERSION=1 sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
 
 # ---- the entry point, with a stand-in runtime that writes its arguments and environment ----
@@ -72,6 +78,7 @@ F=$T/fake
 command cp -a "$P" "$F"
 cat >"$F/titania/x86_64/titania" <<'EOF'
 #!/bin/sh
+[ "${1:-}" = --native-path ] && exit 2   # as an older runtime: the script's own case-insensitive walk
 out=${FAKE_OUT:?}
 { for a in "$@"; do printf 'arg=%s\n' "$a"; done; env | grep -E '^(TITANIA_|TITANIA32=|PROTON_|LD_LIBRARY_PATH=|PATH=|SteamAppId=|STEAM_COMPAT_)' ; } >"$out"
 [ -n "${FAKE_SLEEP:-}" ] && sleep "$FAKE_SLEEP"
@@ -89,6 +96,14 @@ ck "prefix is compatdata/pfx, created" 'grep -qx "TITANIA_PREFIX=$C/pfx" "$T/o" 
 ck "Steam variables passed through" 'grep -qx "SteamAppId=123" "$T/o" && grep -qx "STEAM_COMPAT_DATA_PATH=$C" "$T/o"'
 ck "32-bit runtime of the tool named" '[ ! -x "$P/titania/i386/titania" ] || grep -qx "TITANIA32=$F/titania/i386/titania" "$T/o"'
 ck "no menu entries for the prefix's shortcuts by default" 'grep -qx "TITANIA_SHORTCUTS=0" "$T/o"'
+# bug (review F1): the Windows user was $USER, so Steam Cloud (pfx/drive_c/users/steamuser/...) missed the saves
+ck "Windows user is steamuser, as in Proton" 'grep -qx "TITANIA_USERNAME=steamuser" "$T/o"'
+ck "a pfx Titania made carries the marker" '[ -f "$C/pfx/.titania-prefix" ]'
+px env TITANIA_USERNAME=me sh "$F/proton" run /x.exe
+ck "an explicit TITANIA_USERNAME wins" 'grep -qx "TITANIA_USERNAME=me" "$T/o"'
+C2=$T/compatdata/124; mkdir -p "$C2/pfx/drive_c/users/alice"
+env STEAM_COMPAT_DATA_PATH="$C2" USER=alice FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>"$T/e"
+ck "a prefix made under the login name keeps it, logged (no silent rename)" 'grep -qx "TITANIA_USERNAME=alice" "$T/o" && grep -q "Windows user is alice" "$T/e" && [ ! -e "$C2/pfx/drive_c/users/steamuser" ]'
 px env TITANIA_SHORTCUTS=1 sh "$F/proton" run /x.exe
 ck "TITANIA_SHORTCUTS=1 kept" 'grep -qx "TITANIA_SHORTCUTS=1" "$T/o"'
 px sh "$F/proton" waitforexitandrun /x.exe
@@ -113,6 +128,27 @@ ck "unknown verb fails" '! px sh "$F/proton" frobnicate x >/dev/null 2>&1'
 ck "no verb fails" '! px sh "$F/proton" >/dev/null 2>&1'
 ck "run without a program fails" '! px sh "$F/proton" run >/dev/null 2>&1'
 ck "destroyprefix keeps the prefix" 'px sh "$F/proton" destroyprefix && [ -d "$C/pfx/drive_c" ]'
+# bug (review F10): the path verbs and destroyprefix created pfx/drive_c
+N=$T/compatdata/fresh
+for v in "getcompatpath /usr" "getnativepath C:\\x" destroyprefix; do
+    env STEAM_COMPAT_DATA_PATH="$N" FAKE_OUT=$T/o sh "$F/proton" $v >/dev/null 2>&1
+done
+ck "path verbs and destroyprefix create nothing" '[ ! -e "$N" ]'
+# bug (review F4): C:\Windows\... was not case-resolved (the prefix has windows/system32)
+mkdir -p "$C/pfx/drive_c/windows/system32" && : >"$C/pfx/drive_c/windows/system32/tool.exe"
+px sh "$F/proton" run 'C:\Windows\System32\TOOL.exe'
+ck "run: Windows-cased path resolved to the prefix's case (script walk)" 'grep -qx "arg=$C/pfx/drive_c/windows/system32/tool.exe" "$T/o"'
+ck "getnativepath: case resolved up to the first missing component" '[ "$(px sh "$F/proton" getnativepath "C:\\WINDOWS\\New Dir\\a")" = "$C/pfx/drive_c/windows/New Dir/a" ]'
+ck "getnativepath: C: alone" '[ "$(px sh "$F/proton" getnativepath "C:")" = "$C/pfx/drive_c" ]'
+# bug (review F9): CDPATH with a relative $0
+ck "proton with CDPATH and a relative path" '(cd "$T" && CDPATH=$T px sh fake/proton run /x.exe) ; [ $? -eq 7 ]'
+# bug (review F2): an unopenable lock file ended the script (exec is a special builtin)
+L=$T/compatdata/lock; mkdir -p "$L/pfx/.titania-steam.lock"
+for shell in sh dash "bash --posix"; do
+    command -v ${shell%% *} >/dev/null 2>&1 || continue
+    env STEAM_COMPAT_DATA_PATH="$L" FAKE_OUT=$T/o $shell "$F/proton" waitforexitandrun /x.exe 2>"$T/e"; rc=$?
+    ck "lock file not openable ($shell): runs without the lock, logged" '[ $rc -eq 7 ] && grep -qx "arg=/x.exe" "$T/o" && grep -q "running without waiting" "$T/e"'
+done
 ck "no STEAM_COMPAT_DATA_PATH: fails like Proton" '! env -u STEAM_COMPAT_DATA_PATH FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>/dev/null'
 mkdir -p "$T/broken" && command cp -f "$F/proton" "$T/broken/proton"
 ck "tool directory without the runtime fails" '! px sh "$T/broken/proton" run /x.exe 2>/dev/null'
@@ -122,6 +158,14 @@ W=$T/compatdata/456
 mkdir -p "$W/pfx/drive_c" && printf 'WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n' >"$W/pfx/system.reg"
 env STEAM_COMPAT_DATA_PATH="$W" FAKE_OUT=$T/o sh "$F/proton" run /x.exe
 ck "Wine prefix in pfx: titania-pfx used, Wine's registry untouched" 'grep -qx "TITANIA_PREFIX=$W/titania-pfx" "$T/o" && [ "$(head -c 21 "$W/pfx/system.reg")" = "WINE REGISTRY Version" ] && [ ! -e "$W/pfx/.titania-steam.lock" ]'
+env STEAM_COMPAT_DATA_PATH="$W" FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>"$T/e"
+ck "Wine prefix in pfx: logged that Steam Cloud does not sync titania-pfx; no marker anywhere" 'grep -q "Steam Cloud does not sync" "$T/e" && ! grep -q "converted" "$T/e" && [ ! -e "$W/pfx/.titania-prefix" ] && [ ! -e "$W/titania-pfx/.titania-prefix" ]'
+# a Titania pfx Proton converted afterwards (review F3): the marker stays, the registry is Wine's
+V=$T/compatdata/457; mkdir -p "$V/pfx/drive_c"
+env STEAM_COMPAT_DATA_PATH="$V" FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>/dev/null
+printf 'WINE REGISTRY Version 2\n' >"$V/pfx/system.reg"; : >"$V/pfx/.update-timestamp"
+env STEAM_COMPAT_DATA_PATH="$V" FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>"$T/e"
+ck "Titania pfx converted by Proton: warning, titania-pfx" 'grep -qx "TITANIA_PREFIX=$V/titania-pfx" "$T/o" && grep -q "warning: .*converted by Proton" "$T/e" && grep -q "Steam Cloud" "$T/e"'
 px env TITANIA_PREFIX=$T/own sh "$F/proton" run /x.exe
 ck "TITANIA_PREFIX wins" 'grep -qx "TITANIA_PREFIX=$T/own" "$T/o"'
 
@@ -130,6 +174,8 @@ px env STEAM_RUNTIME=$T/steam-runtime LD_LIBRARY_PATH=/scout/lib SYSTEM_LD_LIBRA
 ck "STEAM_RUNTIME: LD_LIBRARY_PATH and PATH from SYSTEM_*" 'grep -qx "LD_LIBRARY_PATH=/host/lib" "$T/o" && grep -qx "PATH=/host/bin:/usr/bin" "$T/o"'
 px env STEAM_RUNTIME=$T/steam-runtime LD_LIBRARY_PATH=/scout/lib SYSTEM_LD_LIBRARY_PATH= sh "$F/proton" run /x.exe
 ck "STEAM_RUNTIME with an empty host LD_LIBRARY_PATH: unset" '! grep -q "^LD_LIBRARY_PATH=" "$T/o"'
+px env -u SYSTEM_LD_LIBRARY_PATH STEAM_RUNTIME=$T/steam-runtime LD_LIBRARY_PATH=/scout/lib sh "$F/proton" run /x.exe 2>"$T/e"
+ck "STEAM_RUNTIME without SYSTEM_LD_LIBRARY_PATH: kept, logged (review F6)" 'grep -qx "LD_LIBRARY_PATH=/scout/lib" "$T/o" && grep -q "SYSTEM_LD_LIBRARY_PATH is not" "$T/e"'
 px env STEAM_RUNTIME=$T/steam-runtime LD_LIBRARY_PATH=/scout/lib SYSTEM_LD_LIBRARY_PATH=/host/lib TITANIA_STEAM_KEEP_LDPATH=1 sh "$F/proton" run /x.exe
 ck "TITANIA_STEAM_KEEP_LDPATH=1 keeps Steam's" 'grep -qx "LD_LIBRARY_PATH=/scout/lib" "$T/o"'
 px env LD_LIBRARY_PATH=/mine sh "$F/proton" run /x.exe
@@ -161,11 +207,19 @@ if command -v flock >/dev/null 2>&1; then
     t0=$(date +%s%N)
     px env FAKE_OUT=$T/o2 sh "$F/proton" run /second.exe
     t1=$(date +%s%N)
-    px env FAKE_OUT=$T/o3 sh "$F/proton" waitforexitandrun /third.exe
+    px env FAKE_OUT=$T/o3 sh "$F/proton" waitforexitandrun /third.exe 2>"$T/e"
     t2=$(date +%s%N)
     wait $first
     ck "run starts while another program runs" '[ $(( (t1 - t0) / 1000000 )) -lt 1200 ]'
-    ck "waitforexitandrun waits for it" '[ $(( (t2 - t0) / 1000000 )) -ge 1200 ] && grep -qx "arg=/third.exe" "$T/o3"'
+    ck "waitforexitandrun waits for it, logged" '[ $(( (t2 - t0) / 1000000 )) -ge 1200 ] && grep -qx "arg=/third.exe" "$T/o3" && grep -q "waiting for the earlier programs" "$T/e"'
+    # bug (review F5): a leftover program of the prefix blocked every later launch forever, silently
+    px env FAKE_SLEEP=4 FAKE_OUT=$T/o1 sh "$F/proton" run /first.exe & first=$!
+    sleep 0.5
+    t0=$(date +%s%N)
+    px env TITANIA_STEAM_WAIT=1 FAKE_OUT=$T/o3 sh "$F/proton" waitforexitandrun /third.exe 2>"$T/e"; rc=$?
+    t2=$(date +%s%N)
+    wait $first
+    ck "waitforexitandrun gives up after TITANIA_STEAM_WAIT, logged, runs" '[ $rc -eq 7 ] && [ $(( (t2 - t0) / 1000000 )) -lt 3000 ] && grep -q "starting anyway" "$T/e" && grep -qx "arg=/third.exe" "$T/o3"'
 fi
 
 # ---- install / uninstall into a scratch compatibilitytools.d ----
@@ -180,6 +234,13 @@ mkdir -p "$T/td2/Titania-9.9-test" && echo mine >"$T/td2/Titania-9.9-test/x"
 ck "install refuses to replace a directory it did not make" '! it install "$T/td2" 2>/dev/null && [ "$(cat "$T/td2/Titania-9.9-test/x")" = mine ]'
 ck "uninstall refuses a directory it did not make" '! it uninstall "$T/td2" 2>/dev/null && [ -f "$T/td2/Titania-9.9-test/x" ]'
 ck "relative tools dir refused" '! it install rel/dir 2>/dev/null && [ ! -e rel ]'
+ck "uninstall: relative tools dir refused (review F7)" '! it uninstall rel/dir 2>/dev/null'
+SP="$T/My Steam/compatibilitytools.d"
+ck "tools dir with a space (review F7)" 'it install "$SP" >/dev/null && [ -x "$SP/Titania-9.9-test/proton" ] && it uninstall "$SP" >/dev/null && [ ! -e "$SP/Titania-9.9-test" ]'
+# older installs (review F8): kept and named unless STEAM_TOOL_REPLACE=1; never a directory without the marker
+O=$T/older; mkdir -p "$O" && command cp -a "$T/out/Titania-9.9-test" "$O/Titania-9.8-old" && mkdir -p "$O/Titania-foreign" && echo x >"$O/Titania-foreign/f"
+ck "install names an older Titania tool, keeps it" 'it install "$O" 2>"$T/e" >/dev/null && [ -d "$O/Titania-9.8-old" ] && grep -q "Titania-9.8-old" "$T/e" && ! grep -q foreign "$T/e"'
+ck "STEAM_TOOL_REPLACE=1 removes the older one, not a foreign Titania-* directory" 'STEAM_TOOL_REPLACE=1 it install "$O" >/dev/null 2>&1 && [ ! -e "$O/Titania-9.8-old" ] && [ -f "$O/Titania-foreign/f" ] && [ -x "$O/Titania-9.9-test/proton" ]'
 ck "uninstall removes only the tool" 'it uninstall "$TD" >/dev/null && [ ! -e "$TD/Titania-9.9-test" ] && [ "$(cat "$TD/Other-Tool/file")" = keep ]'
 ck "uninstall of a missing tool fails" '! it uninstall "$TD" 2>/dev/null'
 
@@ -188,6 +249,15 @@ if [ -f "$B/tests/hello.exe" ]; then
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/789" SteamAppId=789 sh "$P/proton" waitforexitandrun "$B/tests/hello.exe" "a b" c 2>"$T/err"); rc=$?
     ck "hello.exe through the tool: exit code 7, arguments" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=a b" && printf "%s\n" "$out" | grep -q "arg\[2\]=c" || { echo "rc=$rc"; cat "$T/err"; }'
     ck "hello.exe: prefix made under compatdata/pfx" '[ -d "$T/compatdata/789/pfx/drive_c/windows" ]'
+    case $out in *"user=steamuser profile=C:\\users\\steamuser"*) okuser=1 ;; *) okuser=0; printf "%s\n" "$out" | grep user= ;; esac
+    ck "hello.exe: Windows user steamuser, profile under drive_c/users/steamuser (review F1)" '[ $okuser = 1 ] && [ -d "$T/compatdata/789/pfx/drive_c/users/steamuser" ]'
+    ck "getnativepath through the runtime: case resolved" '[ "$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/789" sh "$P/proton" getnativepath "C:\\WINDOWS\\SYSTEM32\\..\\System32\\Nope")" = "$T/compatdata/789/pfx/drive_c/windows/system32/Nope" ]'
+    out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/791" TITANIA_USERNAME=../evil sh "$P/proton" run "$B/tests/hello.exe" 2>"$T/err")
+    ck "invalid TITANIA_USERNAME ignored with a warning, nothing outside users/" 'grep -q "TITANIA_USERNAME .* ignored" "$T/err" && ! printf "%s\n" "$out" | grep -q "user=../evil" && [ ! -e "$T/compatdata/791/pfx/drive_c/evil" ]'
+    out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/792" TITANIA_USERNAME=abcdefghij0123456789x sh "$P/proton" run "$B/tests/hello.exe" 2>"$T/err")
+    ck "TITANIA_USERNAME longer than 20 ignored" 'grep -q "ignored" "$T/err" && ! printf "%s\n" "$out" | grep -q "user=abcdefghij0123456789x"'
+    out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/793" TITANIA_USERNAME=Ab.c_d-0123456789xyz sh "$P/proton" run "$B/tests/hello.exe" 2>"$T/err")
+    ck "TITANIA_USERNAME of 20 characters taken" 'printf "%s\n" "$out" | grep -q "^user=Ab.c_d-0123456789xyz " && [ -d "$T/compatdata/793/pfx/drive_c/users/Ab.c_d-0123456789xyz" ]'
 fi
 if [ -f "$B32/tests/hello.exe" ] && [ -x "$P/titania/i386/titania" ]; then
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/790" sh "$P/proton" waitforexitandrun "$B32/tests/hello.exe" x 2>"$T/err"); rc=$?
