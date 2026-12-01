@@ -25,90 +25,6 @@ void put(WCHAR *dst, const ws &s, size_t cap = MAXP) { size_t n = s.size() < cap
 
 /* ------------------------------------------------------------------ Path* */
 
-/* UrlEscape: percent-encode unsafe characters; the query/fragment stays as is unless
- * URL_ESCAPE_SEGMENT_ONLY (0x2000); URL_ESCAPE_PERCENT (0x1000) also encodes '%',
- * URL_ESCAPE_SPACES_ONLY (0x4000000) encodes only spaces */
-static WINAPI LONG tt_UrlEscapeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
-{
-    if (!url || !out || !len) return (LONG)0x80070057;
-    bool seg = flags & 0x2000, pct = flags & 0x1000, spaces = flags & 0x4000000;
-    ws r; bool in_query = false;
-    for (const WCHAR *p = url; *p; p++) {
-        WCHAR c = *p;
-        if (!seg && (c == '?' || c == '#')) in_query = true;
-        bool unsafe = spaces ? c == ' ' : (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' ||
-                                           c == '{' || c == '|' || c == '}' || (pct && c == '%') || (seg && (c == '/' || c == '?' || c == '#')));
-        if (in_query && !seg && c != ' ') unsafe = false;
-        if (!unsafe) { r += (char16_t)c; continue; }
-        char buf[16]; int n;
-        if (c < 0x80) n = snprintf(buf, sizeof buf, "%%%02X", c);
-        else {   /* UTF-8 bytes */
-            char u8[8]; WCHAR one[2] = { c, 0 }; char *t = tt_w2u(one, 1); snprintf(u8, sizeof u8, "%s", t); free(t);
-            n = 0; for (char *q = u8; *q; q++) n += snprintf(buf + n, sizeof buf - n, "%%%02X", (unsigned char)*q);
-        }
-        for (int k = 0; k < n; k++) r += (char16_t)buf[k];
-    }
-    if (r.size() + 1 > *len) { *len = (DWORD)r.size() + 1; return (LONG)0x80004003; }   /* E_POINTER */
-    memcpy(out, r.c_str(), (r.size() + 1) * 2);
-    *len = (DWORD)r.size();
-    return 0;
-}
-static WINAPI LONG tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWORD flags)
-{
-    if (!url || !out || !len) return (LONG)0x80070057;
-    WCHAR *w = tt_u2w(url, -1);
-    WCHAR tmp[4096]; DWORD n = 4096;
-    LONG hr = tt_UrlEscapeW(w, tmp, &n, flags);
-    free(w);
-    if (hr) return hr;
-    char *u = tt_w2u(tmp, -1);
-    size_t l = strlen(u);
-    if (l + 1 > *len) { *len = (DWORD)l + 1; free(u); return (LONG)0x80004003; }
-    memcpy(out, u, l + 1); *len = (DWORD)l; free(u);
-    return 0;
-}
-/* UrlUnescape: %XX -> the character with that code (each escape one byte in the A version, one WCHAR
- * in the W version; URL_UNESCAPE_AS_UTF8 (0x40000, W only) decodes runs of escapes as UTF-8).
- * URL_DONT_UNESCAPE_EXTRA_INFO (0x2000000) stops at '?' or '#'; URL_UNESCAPE_INPLACE (0x100000)
- * writes over the input and ignores out/len. A too small buffer gives E_POINTER with the size
- * needed (with the NUL) in *len; on success *len is the length without it. */
-template <typename C> static LONG url_unescape(C *url, C *out, DWORD *len, DWORD flags, bool utf8)
-{
-    if (!url) return (LONG)0x80070057;
-    bool inplace = flags & 0x100000, extra = flags & 0x2000000;
-    if (!inplace && (!out || !len)) return (LONG)0x80070057;
-    auto hex = [](C c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
-    auto esc = [&](const C *p) { return p[0] == '%' && hex(p[1]) >= 0 && hex(p[2]) >= 0 ? hex(p[1]) * 16 + hex(p[2]) : -1; };
-    std::basic_string<C> r;
-    bool stop = false;
-    for (const C *p = url; *p; ) {
-        if (extra && (*p == '?' || *p == '#')) stop = true;
-        int b = stop ? -1 : esc(p);
-        if (b < 0) { r += *p++; continue; }
-        if (utf8 && b >= 0xC2 && b <= 0xF4) {   /* a UTF-8 sequence of escapes */
-            int n = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : 1, k = 0;
-            uint32_t cp = (uint32_t)b & (0x3F >> n);
-            for (; k < n; k++) { int c = esc(p + 3 * (k + 1)); if (c < 0x80 || c > 0xBF) break; cp = cp << 6 | (uint32_t)(c & 0x3F); }
-            if (k == n && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) && cp >= (n == 1 ? 0x80u : n == 2 ? 0x800u : 0x10000u)) {
-                if (cp >= 0x10000) { r += (C)(0xD800 + ((cp - 0x10000) >> 10)); r += (C)(0xDC00 + ((cp - 0x10000) & 0x3FF)); }
-                else r += (C)cp;
-                p += 3 * (n + 1);
-                continue;
-            }
-        }
-        r += (utf8 && b >= 0x80) ? (C)0xFFFD : (C)b;
-        p += 3;
-    }
-    if (inplace) { memcpy(url, r.c_str(), (r.size() + 1) * sizeof(C)); return 0; }
-    if (r.size() + 1 > *len) { *len = (DWORD)r.size() + 1; return (LONG)0x80004003; }   /* E_POINTER */
-    memcpy(out, r.c_str(), (r.size() + 1) * sizeof(C));
-    *len = (DWORD)r.size();
-    return 0;
-}
-static WINAPI LONG tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
-{ return url_unescape<char16_t>((char16_t *)url, (char16_t *)out, len, flags, flags & 0x40000); }
-static WINAPI LONG tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape<char>(url, out, len, flags, false); }
-
 /* ------------------------------------------------------------------ Str* */
 
 static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
@@ -517,7 +433,7 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream))
 
 TT_EXPORTS("shlwapi", shlwapi,
-    TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(StrCmpLogicalW),
+    TT_X(StrCmpLogicalW),
     TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), TT_X(StrFormatByteSizeA),
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),

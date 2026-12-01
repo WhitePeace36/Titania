@@ -1,7 +1,8 @@
 /*
  * shlwapi URL helpers, ANSI and Unicode: ParseURL, PathIsURL, UrlIs (UrlIsOpaque, UrlIsNoHistory),
  * UrlGetPart, UrlApplyScheme, UrlGetLocation, UrlCompare, UrlCreateFromPath, PathCreateFromUrl
- * (and PathCreateFromUrlAlloc). UrlEscape/UrlUnescape live in src/shlwapi.cpp. The rules follow
+ * (and PathCreateFromUrlAlloc), UrlEscape, UrlUnescape, UrlCanonicalize, UrlCombine, UrlHash, HashData,
+ * UrlFixupW. The rules follow
  * Windows as observed by Wine's conformance tests (url.c, path.c).
  */
 #include "shlwapi_int.h"
@@ -245,6 +246,490 @@ template <class C> HRESULT path_from_url(const C *url, std::basic_string<C> &res
     res = prefix + body;
     return S_OK;
 }
+
+/* ------------------------------------------------------------------ escaping, canonicalisation, combining
+ * The engine works on UTF-16. The A exports widen each byte to one code unit and narrow the result
+ * back (bytes_to_w/w_to_bytes), so they are byte-exact: an ANSI escape is one "%XX" per byte, which
+ * with Titania's UTF-8 ANSI code page is the UTF-8 percent-encoding, and a byte that is not valid
+ * UTF-8 survives unchanged (a round trip through the code page would replace it). */
+enum : DWORD {
+    F_ESCAPE_PERCENT = 0x1000, F_ESCAPE_SEGMENT_ONLY = 0x2000, F_FILE_USE_PATHURL = 0x10000, F_AS_UTF8 = 0x40000,
+    F_ESCAPE_ASCII_URI_COMPONENT = 0x80000, F_UNESCAPE_INPLACE = 0x100000, F_DONT_ESCAPE_EXTRA_INFO = 0x2000000,
+    F_ESCAPE_SPACES_ONLY = 0x4000000, F_DONT_SIMPLIFY = 0x8000000, F_UNESCAPE = 0x10000000, F_ESCAPE_UNSAFE = 0x20000000,
+    F_PLUGGABLE_PROTOCOL = 0x40000000, F_WININET_COMPATIBILITY = 0x80000000,
+};
+constexpr int S_INVALID = -1;
+inline wstr bytes_to_w(const char *s) { wstr r; for (; *s; s++) r += (WCHAR)(unsigned char)*s; return r; }
+inline std::string w_to_bytes(const wstr &w) { std::string r; r.reserve(w.size()); for (WCHAR c : w) r += (char)c; return r; }
+inline bool ascii_alpha(WCHAR c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+inline bool ascii_alnum(WCHAR c) { return ascii_alpha(c) || (c >= '0' && c <= '9'); }
+inline WCHAR ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
+/* "c:" or "c|" */
+inline bool drive_spec(const WCHAR *s) { return ascii_alpha(s[0]) && (s[1] == ':' || s[1] == '|'); }
+inline bool starts_ci(const WCHAR *s, const char *p) { for (; *p; s++, p++) if (ascii_lower(*s) != (WCHAR)*p) return false; return true; }
+inline int scheme_of(const WCHAR *u) { size_t n = scheme_len(u); return n ? scheme_id(u, n) : S_INVALID; }
+const char hexdig[] = "0123456789ABCDEF";
+
+/* UrlEscapeW's work. Which of '/', '?', '#' are escaped and where escaping stops depend on the
+ * scheme; file: also turns '\' into '/' and normalises the slashes after "file:". */
+enum { E_BACKSLASH_AS_SLASH = 1, E_COLLAPSE_SLASHES = 2, E_SLASH = 4, E_HASH = 8, E_QUESTION = 16, E_STOP_HASH = 32, E_STOP_QUESTION = 64 };
+bool needs_escape(WCHAR c, DWORD flags, int how)
+{
+    if (flags & F_ESCAPE_SPACES_ONLY) return c == ' ';
+    if (flags & F_ESCAPE_ASCII_URI_COMPONENT && c < 0x80)   /* everything outside RFC 3986's unreserved set */
+        return !(ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~');
+    if (flags & F_ESCAPE_PERCENT && c == '%') return true;
+    if (flags & F_AS_UTF8 && c >= 0x80) return true;
+    if (c < 0x20 || (c >= 0x7f && c <= 0xff)) return true;
+    switch (c) {
+    case ' ': case '<': case '>': case '"': case '{': case '}': case '|': case '\\': case '^': case ']': case '[': case '`': case '&':
+        return true;
+    case '/': return how & E_SLASH;
+    case '?': return how & E_QUESTION;
+    case '#': return how & E_HASH;
+    }
+    return false;
+}
+void escape_into(const WCHAR *url, DWORD flags, wstr &out)
+{
+    if (flags & F_ESCAPE_SPACES_ONLY) flags &= ~(F_DONT_ESCAPE_EXTRA_INFO | F_ESCAPE_PERCENT | F_ESCAPE_SEGMENT_ONLY);
+    else flags |= F_DONT_ESCAPE_EXTRA_INFO;
+    int how = 0;
+    size_t proto = 0;
+    if (flags & (F_ESCAPE_SEGMENT_ONLY | F_ESCAPE_ASCII_URI_COMPONENT)) how = E_QUESTION | E_HASH | E_SLASH;
+    else {
+        proto = scheme_len(url);
+        int s = proto ? scheme_id(url, proto) : S_INVALID;
+        const WCHAR *suffix = url + proto + 1;
+        if (flags & F_DONT_ESCAPE_EXTRA_INFO) how = E_STOP_HASH | E_STOP_QUESTION;
+        if (s == S_FILE) { how |= E_BACKSLASH_AS_SLASH | E_COLLAPSE_SLASHES | E_HASH; how &= ~E_STOP_HASH; }
+        else if (s == S_HTTP || s == S_HTTPS) { how |= E_BACKSLASH_AS_SLASH; if (!is_slash(suffix[0])) how |= E_SLASH; }
+        else if (s == S_MAILTO) { how |= E_SLASH | E_QUESTION | E_HASH; how &= ~(E_STOP_HASH | E_STOP_QUESTION); }
+        else if (s != S_INVALID && suffix[0] != '/') how |= E_SLASH;
+    }
+    bool stop = false;
+    for (const WCHAR *p = url; *p; ) {
+        if (how & E_COLLAPSE_SLASHES && p == url + proto + 1) {
+            /* the slashes after "file:": one or three -> "///", two or more -> "//", "//localhost/" -> "///" */
+            int n = 0;
+            while (is_slash(*p)) { n++; p++; }
+            if (n == 2 && starts_ci(p, "localhost")) { if (is_slash(p[9])) p += 10; n = 3; }
+            if (n == 1 || n == 3) out.append(3, (WCHAR)'/');
+            else if (n) out.append(2, (WCHAR)'/');
+            if (n) continue;
+        }
+        WCHAR c = *p;
+        if ((c == '#' && how & E_STOP_HASH) || (c == '?' && how & E_STOP_QUESTION)) stop = true;
+        if (c == '\\' && how & E_BACKSLASH_AS_SLASH && !stop) c = '/';
+        if (stop || !needs_escape(c, flags, how)) { out += c; p++; continue; }
+        if (flags & F_AS_UTF8) {
+            unsigned char u[4]; int n;
+            uint32_t cp = c;
+            if (c >= 0xd800 && c <= 0xdbff && p[1] >= 0xdc00 && p[1] <= 0xdfff) { cp = 0x10000 + ((uint32_t)(c - 0xd800) << 10) + (p[1] - 0xdc00); p++; }
+            else if (c >= 0xd800 && c <= 0xdfff) cp = 0xfffd;   /* a lone surrogate */
+            if (cp < 0x80) { u[0] = (unsigned char)cp; n = 1; }
+            else if (cp < 0x800) { u[0] = (unsigned char)(0xc0 | cp >> 6); u[1] = (unsigned char)(0x80 | (cp & 63)); n = 2; }
+            else if (cp < 0x10000) { u[0] = (unsigned char)(0xe0 | cp >> 12); u[1] = (unsigned char)(0x80 | (cp >> 6 & 63)); u[2] = (unsigned char)(0x80 | (cp & 63)); n = 3; }
+            else { u[0] = (unsigned char)(0xf0 | cp >> 18); u[1] = (unsigned char)(0x80 | (cp >> 12 & 63)); u[2] = (unsigned char)(0x80 | (cp >> 6 & 63)); u[3] = (unsigned char)(0x80 | (cp & 63)); n = 4; }
+            for (int i = 0; i < n; i++) { out += (WCHAR)'%'; out += (WCHAR)hexdig[u[i] >> 4]; out += (WCHAR)hexdig[u[i] & 15]; }
+        } else {
+            out += (WCHAR)'%'; out += (WCHAR)hexdig[(c >> 4) & 15]; out += (WCHAR)hexdig[c & 15];
+        }
+        p++;
+    }
+}
+/* the result into a caller buffer of *len units: S_OK and the length, or E_POINTER and the size
+ * needed with the NUL (the buffer is left alone) */
+template <class C> HRESULT copy_out(const std::basic_string<C> &s, C *out, DWORD *len)
+{
+    if (s.size() >= *len) { *len = (DWORD)s.size() + 1; return E_POINTER; }
+    for (size_t i = 0; i < s.size(); i++) out[i] = s[i];
+    out[s.size()] = 0;
+    *len = (DWORD)s.size();
+    return S_OK;
+}
+
+/* UrlUnescape: %XX -> that code unit (one byte for A, one WCHAR for W); URL_UNESCAPE_AS_UTF8 (W)
+ * decodes runs of escapes as UTF-8, a broken sequence giving U+FFFD per escape.
+ * URL_DONT_UNESCAPE_EXTRA_INFO stops at the first '?' or '#'. */
+inline int hexval(WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+template <class C> void unescape_into(const C *url, DWORD flags, bool utf8, std::basic_string<C> &r)
+{
+    auto esc = [](const C *p) { return p[0] == '%' && hexval((WCHAR)p[1]) >= 0 && hexval((WCHAR)p[2]) >= 0 ? hexval((WCHAR)p[1]) * 16 + hexval((WCHAR)p[2]) : -1; };
+    bool stop = false;
+    for (const C *p = url; *p; ) {
+        if (flags & F_DONT_ESCAPE_EXTRA_INFO && (*p == '?' || *p == '#')) stop = true;
+        int b = stop ? -1 : esc(p);
+        if (b < 0) { r += *p++; continue; }
+        if (utf8 && b >= 0xc2 && b <= 0xf4) {
+            int n = b >= 0xf0 ? 3 : b >= 0xe0 ? 2 : 1, k = 0;
+            uint32_t cp = (uint32_t)b & (0x3f >> n);
+            for (; k < n; k++) { int c = esc(p + 3 * (k + 1)); if (c < 0x80 || c > 0xbf) break; cp = cp << 6 | (uint32_t)(c & 0x3f); }
+            if (k == n && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) && cp >= (n == 1 ? 0x80u : n == 2 ? 0x800u : 0x10000u)) {
+                if (cp >= 0x10000) { r += (C)(0xd800 + ((cp - 0x10000) >> 10)); r += (C)(0xdc00 + ((cp - 0x10000) & 0x3ff)); }
+                else r += (C)cp;
+                p += 3 * (n + 1);
+                continue;
+            }
+            if (k) { r += (C)0xfffd; p += 3 * (k + 1); continue; }   /* a truncated sequence: one U+FFFD */
+        }
+        r += (utf8 && b >= 0x80) ? (C)0xfffd : (C)b;
+        p += 3;
+    }
+}
+
+/* UrlCanonicalize. The scheme decides how slashes, backslashes, dots, the host, '?' and '#' are
+ * treated; the rules below reproduce Windows' results as recorded by Wine's url.c tables. */
+struct Canon {
+    int scheme = S_INVALID;
+    DWORD flags;
+    bool pathurl;   /* URL_FILE_USE_PATHURL or URL_WININET_COMPATIBILITY */
+    wstr out;
+
+    bool unknown() const { return scheme == S_INVALID || scheme == S_UNKNOWN; }
+    bool keeps_backslash() const { return unknown() || scheme == S_FTP || scheme == S_LOCAL || scheme == S_MK || scheme == S_RES || scheme == S_WAIS; }
+    bool uses_host() const { return !(opaque(scheme) || scheme == S_MK); }
+    bool sep(WCHAR c) const { return c == '/' || (c == '\\' && !unknown()); }
+    bool host_end(WCHAR c) const
+    {
+        switch (c) {
+        case 0: case '/': return true;
+        case '\\': return !keeps_backslash();
+        case '?': return scheme != S_FILE || pathurl;
+        case '#': return scheme != S_FILE;
+        }
+        return false;
+    }
+    bool dot_end(WCHAR c) const
+    {
+        switch (c) {
+        case 0: case '/': case '?': return true;
+        case '#': return scheme != S_FILE || !pathurl;
+        case '\\': return !unknown() && scheme != S_MK;
+        }
+        return false;
+    }
+    bool dot_seg(const WCHAR *s) const { return s[0] == '.' && dot_end(s[1]); }
+    bool dotdot_seg(const WCHAR *s) const { return s[0] == '.' && s[1] == '.' && dot_end(s[2]); }
+    /* unknown schemes and path-style file URLs never rewind past the root: ".." there is kept */
+    bool always_relative() const { return unknown() || (scheme == S_FILE && pathurl); }
+    WCHAR slash(WCHAR src) const
+    {
+        if (src && keeps_backslash()) return src;
+        if (scheme == S_FILE && pathurl && out.find('#') == wstr::npos) return '\\';
+        return '/';
+    }
+    void run(const WCHAR *url);
+};
+
+void Canon::run(const WCHAR *url)
+{
+    const WCHAR *src = url, *host = nullptr;
+    size_t hostlen = 0;
+    bool relative = false, has_host = false, initial_slash = false;
+    DWORD fl = flags;
+
+    if (size_t n = scheme_len(url)) {
+        scheme = scheme_id(url, n);
+        for (size_t i = 0; i <= n; i++) out += ascii_lower(*src++);
+    } else if (url[0] == '\\' && url[1] == '\\') {   /* a UNC path */
+        out = L<WCHAR>("file:");
+        if (!pathurl && !(flags & F_UNESCAPE)) flags |= F_ESCAPE_UNSAFE | F_ESCAPE_PERCENT;
+        scheme = S_FILE;
+        has_host = true;
+    }
+
+    if (drive_spec(url)) {   /* a DOS path */
+        out = L<WCHAR>("file://");
+        if (!pathurl && !(flags & F_UNESCAPE)) flags |= F_ESCAPE_UNSAFE | F_ESCAPE_PERCENT;
+        scheme = S_FILE;
+        has_host = true;
+    } else if (scheme == S_MK) {
+        if (src[0] == '@') {   /* "mk:@progid/": the part up to the first '/' is the root */
+            while (*src && *src != '/') out += *src++;
+            out += (WCHAR)'/';
+            if (*src == '/') src++;
+            if (dot_seg(src) || dotdot_seg(src)) relative = true;
+        }
+    } else if (uses_host() && sep(src[0]) && sep(src[1])) {
+        out += keeps_backslash() ? src[0] : (WCHAR)'/';
+        out += keeps_backslash() ? src[1] : (WCHAR)'/';
+        src += 2;
+        if (scheme == S_FILE && is_slash(src[0]) && is_slash(src[1])) while (is_slash(*src)) src++;
+        host = src;
+        while (!host_end(*src)) src++;
+        hostlen = (size_t)(src - host);
+        has_host = initial_slash = true;
+    } else if (sep(src[0])) {
+        initial_slash = true;
+        if (unknown()) {   /* an unknown scheme's single leading slash is its root */
+            out += *src++;
+            if (*src == '\\') src++;
+        } else if (scheme == S_FILE) {
+            src++;
+            out += L<WCHAR>("//");
+            has_host = true;
+        }
+    } else if (scheme == S_FILE) {
+        if (drive_spec(src)) { out += L<WCHAR>("//"); has_host = true; }
+        else if (flags & F_FILE_USE_PATHURL) out += L<WCHAR>("//");
+    }
+    if (scheme == S_FILE && flags & F_FILE_USE_PATHURL) flags |= F_UNESCAPE;
+    fl = flags;
+
+    if (has_host) {
+        if (scheme == S_FILE) {
+            bool drive = false;
+            if (is_slash(*src)) src++;
+            if (hostlen >= 2 && drive_spec(host)) { hostlen = 0; src = host; drive = true; }
+            else if (drive_spec(src)) drive = true;
+            if (pathurl) {
+                if (hostlen == 9 && starts_ci(host, "localhost")) {
+                    hostlen = 0;
+                    if (is_slash(*src)) src++;
+                    if (drive_spec(src)) drive = true;
+                }
+                if (!drive) {
+                    if (hostlen) { out += L<WCHAR>("\\\\"); out.append(host, hostlen); }
+                    if ((*src && *src != '?') || flags & F_WININET_COMPATIBILITY) out += slash(0);
+                }
+            } else {
+                if (hostlen) out.append(host, hostlen);
+                out += (WCHAR)'/';
+            }
+            if (drive) {
+                /* with the path flags the root ends after the first slash, else right after "c:" */
+                if (pathurl) {
+                    while (!host_end(*src)) out += *src++;
+                    if (is_slash(*src)) { out += (WCHAR)'\\'; src++; }
+                } else {
+                    out += *src++; out += *src++;
+                    if (is_slash(*src)) { out += (WCHAR)'/'; src++; }
+                }
+            }
+        } else {
+            for (size_t i = 0; i < hostlen; i++) out += unknown() ? host[i] : ascii_lower(host[i]);
+            if (is_slash(*src)) { out += keeps_backslash() ? *src : (WCHAR)'/'; src++; }
+            else out += (WCHAR)'/';
+        }
+        if ((dot_seg(src) || dotdot_seg(src)) && !always_relative()) relative = true;
+    }
+
+    size_t root = out.size();
+    const WCHAR *end = src + slen(src);
+    if (opaque(scheme)) { out.append(src, end); return; }
+
+    /* split off the query and the fragment */
+    const WCHAR *query = nullptr, *hash = nullptr;
+    if (scheme == S_FILE) {
+        if (!pathurl) {
+            if (src[0] == '#') hash = src; else if (is_slash(src[0]) && src[1] == '#') hash = src + 1;
+            if (src[0] == '?') query = src; else if (is_slash(src[0]) && src[1] == '?') query = src + 1;
+        } else query = schr(src, '?');
+        if (!hash)   /* in a file URL, '#' starts a fragment only after ".htm" or ".html" */
+            for (const WCHAR *p = src; p < end; p++) {
+                if (starts_ci(p, ".htm#")) hash = p + 4;
+                else if (starts_ci(p, ".html#")) hash = p + 5;
+            }
+    } else { query = schr(src, '?'); hash = schr(src, '#'); }
+    size_t qlen = query ? (size_t)(((hash && hash > query) ? hash : end) - query) : 0;
+    size_t hlen = hash ? (size_t)(((query && query > hash) ? query : end) - hash) : 0;
+    if (query) end = query;
+    if (hash && hash < end) end = hash;
+
+    if (scheme == S_UNKNOWN && !initial_slash) {
+        if (!(fl & F_DONT_SIMPLIFY) && src[0] == '.' && end == src + 1) src++;
+        fl |= F_DONT_SIMPLIFY;
+    }
+
+    while (src < end) {
+        bool dots = false;
+        size_t len = 0;
+        while (src + len < end && !sep(src[len])) len++;
+        if (dot_seg(src)) {
+            if (!relative) {
+                if (fl & F_DONT_SIMPLIFY) dots = true;
+                else { src++; if (is_slash(*src)) src++; continue; }
+            }
+        } else if (dotdot_seg(src)) {
+            if (!relative) {
+                if (fl & F_DONT_SIMPLIFY) dots = true;
+                else if (out.size() == root && always_relative()) {
+                    /* ".." at the root stays and becomes part of it */
+                    out += *src++; out += *src++;
+                    out += slash(is_slash(*src) ? *src++ : (WCHAR)0);
+                    root = out.size();
+                    continue;
+                } else {
+                    if (out.size() > root) out.pop_back();
+                    while (out.size() > root && !sep(out.back())) out.pop_back();
+                    src += 2;
+                    if (is_slash(*src)) src++;
+                    continue;
+                }
+            }
+        }
+        out.append(src, len);
+        src += len;
+        if (*src == '?' || *src == '#' || !*src || src >= end) {
+            if (dots && always_relative() && !(scheme == S_UNKNOWN && !initial_slash)) out += slash(0);
+        } else out += slash(*src++);
+    }
+    if (out.empty() && end != url) out += (WCHAR)'/';
+
+    /* unknown and file schemes put the query before the fragment; the others keep their order */
+    if (query && hash && scheme != S_FILE && !unknown()) {
+        if (query < hash) { out.append(query, qlen); out.append(hash, hlen); }
+        else { out.append(hash, hlen); out.append(query, qlen); }
+    } else if (!(scheme == S_FILE && fl & F_FILE_USE_PATHURL)) {
+        if (query) out.append(query, qlen);
+        if (hash) out.append(hash, hlen);
+    }
+}
+
+/* UrlCanonicalizeW without the output buffer; false only for an empty input (result "") */
+void canonicalize(const WCHAR *url, DWORD flags, wstr &res)
+{
+    if (flags & F_FILE_USE_PATHURL) flags &= ~F_WININET_COMPATIBILITY;   /* PATHURL wins */
+    /* leading and trailing C0 controls and spaces go, and tabs and line breaks anywhere */
+    while (*url > 0 && *url <= 0x20) url++;
+    size_t n = slen(url);
+    while (n && url[n - 1] > 0 && url[n - 1] <= 0x20) n--;
+    wstr clean;
+    clean.reserve(n);
+    for (size_t i = 0; i < n; i++) if (url[i] != '\t' && url[i] != '\n' && url[i] != '\r') clean += url[i];
+    Canon c;
+    c.flags = flags;
+    c.pathurl = flags & (F_FILE_USE_PATHURL | F_WININET_COMPATIBILITY);
+    c.run(clean.c_str());
+    flags = c.flags;
+    if (flags & F_UNESCAPE) { wstr u; unescape_into(c.out.c_str(), 0, false, u); c.out.swap(u); }
+    /* URL_ESCAPE_SEGMENT_ONLY is ignored here */
+    DWORD esc = flags & (F_ESCAPE_UNSAFE | F_ESCAPE_SPACES_ONLY | F_ESCAPE_PERCENT | F_DONT_ESCAPE_EXTRA_INFO);
+    if (esc) { escape_into(c.out.c_str(), esc & ~F_ESCAPE_UNSAFE, res); return; }
+    res.swap(c.out);
+}
+
+/* UrlCombine: join a relative URL to a base the way Windows does (the five cases below),
+ * then canonicalise the result */
+void combine(const WCHAR *base_in, const WCHAR *rel, DWORD flags, wstr &pre)
+{
+    wstr base;
+    canonicalize(base_in, flags & (F_DONT_SIMPLIFY | F_UNESCAPE), base);
+    size_t bn = scheme_len(base.c_str());
+    if (!bn) { pre = rel; return; }   /* no scheme in the base: the relative URL as is */
+    for (size_t i = 0; i < bn; i++) base[i] = ascii_lower(base[i]);
+    int bs = scheme_id(base.c_str(), bn);
+    size_t proto = bn;                          /* the scheme, extended over "@...::" for mk: */
+    const WCHAR *suffix = base.c_str() + bn + 1;
+    size_t sizeloc = 0;                         /* "//host" at the start of the suffix */
+    if (bs == S_MK) {
+        const WCHAR *p = suffix;
+        while (*p && !(p[0] == ':' && p[1] == ':')) p++;
+        if (*p) { size_t d = (size_t)(p + 2 - suffix); proto += d; suffix += d; }
+    } else if (suffix[0] == '/' && suffix[1] == '/') {
+        const WCHAR *w = suffix + 2;
+        while (*w && *w != '/') w++;
+        sizeloc = (size_t)(w - suffix);
+    }
+    /* the directory part of the base: up to the last '/' before the query (or before a '#'
+     * that follows ".htm"/".html", or any '#' for http), else before the end */
+    size_t dirlen;
+    const WCHAR *w = suffix + sizeloc;
+    while (*w && *w != '#' && *w != '?') w++;
+    bool manual = false;
+    if (*w) {
+        if (*w == '?' || bs == S_HTTP || bs == S_HTTPS) manual = true;
+        else if (w - suffix > 4 && starts_ci(w - 4, ".htm")) manual = true;
+        if (!manual && w - suffix > 5 && starts_ci(w - 5, ".html")) manual = true;
+    }
+    if (manual) {
+        while (*w != '/' && w > suffix + sizeloc) w--;
+        dirlen = (size_t)(w - suffix) + 1;
+    } else {
+        const WCHAR *last = srchr(suffix + sizeloc, '/');
+        dirlen = last ? (size_t)(last - suffix) + 1 : sizeloc;
+    }
+    const WCHAR *bproto = base.c_str();
+    enum { C_APPEND = 1, C_REPLACE, C_SCHEME, C_ROOT, C_DIR } how;
+    const WCHAR *rsuffix = rel;
+    pre.clear();
+    size_t rn = scheme_len(rel);
+    wstr rlow;
+    if (!rn) {
+        if (*rel == ':') how = flags & F_PLUGGABLE_PROTOCOL ? C_DIR : C_APPEND;
+        else if (ascii_alpha(rel[0]) && rel[1] == ':') { pre = L<WCHAR>("file:///"); how = C_APPEND; }
+        else if (is_slash(rel[0]) && is_slash(rel[1])) how = C_SCHEME;
+        else if (is_slash(rel[0])) how = C_ROOT;
+        else if (*rel == '#') {
+            const WCHAR *h = schr(suffix + dirlen, '#');
+            if (!h) h = suffix + slen(suffix);
+            pre.assign(bproto, h);
+            how = C_APPEND;
+        } else how = (*suffix == '/' || bs == S_MK) ? C_DIR : C_SCHEME;
+    } else {
+        rlow = rel;
+        for (size_t i = 0; i < rn; i++) rlow[i] = ascii_lower(rlow[i]);
+        rel = rlow.c_str();
+        rsuffix = rel + rn + 1;
+        size_t rproto = rn;
+        if (bs == S_MK && scheme_id(rel, rn) == S_MK) {   /* "mk:@store::/path": the same store makes the path relative */
+            const WCHAR *p = rsuffix;
+            while (*p && !(p[0] == ':' && p[1] == ':')) p++;
+            if (*p) { rproto += (size_t)(p + 2 - rsuffix); rsuffix = p + 2; }
+        }
+        if (rproto == proto && !base.compare(0, proto + 1, rel, proto + 1)) {   /* the same scheme */
+            if (rsuffix[0] == '/' && rsuffix[1] == '/') how = C_SCHEME;
+            else if (rsuffix[0] == '/') how = C_ROOT;
+            else how = *suffix == '/' ? C_DIR : C_APPEND;
+        } else how = C_REPLACE;
+        if (how == C_APPEND || how == C_REPLACE) pre.clear();
+    }
+    switch (how) {
+    case C_APPEND: pre += rel; break;                                   /* the relative URL (after "file:///" or a fragment-less base) */
+    case C_REPLACE: pre = rel; break;                                    /* another scheme: the relative URL */
+    case C_SCHEME: pre.assign(bproto, proto + 1); pre += rsuffix; break;  /* the base's scheme, the rest relative */
+    case C_ROOT:                                                         /* the base's scheme and host, the path relative */
+        pre.assign(bproto, proto + 1 + sizeloc);
+        if (flags & F_PLUGGABLE_PROTOCOL) pre += (WCHAR)'/';
+        pre += rsuffix;
+        break;
+    case C_DIR:                                                          /* the base's directory plus the relative URL */
+        pre.assign(bproto, proto + 1 + dirlen);
+        if (pre.empty() || pre.back() != '/') pre += (WCHAR)'/';
+        pre += rsuffix;
+        break;
+    }
+}
+
+/* the table Windows' HashData uses (a Pearson hash) */
+const unsigned char hash_table[256] = {
+    0x01, 0x0e, 0x6e, 0x19, 0x61, 0xae, 0x84, 0x77, 0x8a, 0xaa, 0x7d, 0x76, 0x1b, 0xe9, 0x8c, 0x33,
+    0x57, 0xc5, 0xb1, 0x6b, 0xea, 0xa9, 0x38, 0x44, 0x1e, 0x07, 0xad, 0x49, 0xbc, 0x28, 0x24, 0x41,
+    0x31, 0xd5, 0x68, 0xbe, 0x39, 0xd3, 0x94, 0xdf, 0x30, 0x73, 0x0f, 0x02, 0x43, 0xba, 0xd2, 0x1c,
+    0x0c, 0xb5, 0x67, 0x46, 0x16, 0x3a, 0x4b, 0x4e, 0xb7, 0xa7, 0xee, 0x9d, 0x7c, 0x93, 0xac, 0x90,
+    0xb0, 0xa1, 0x8d, 0x56, 0x3c, 0x42, 0x80, 0x53, 0x9c, 0xf1, 0x4f, 0x2e, 0xa8, 0xc6, 0x29, 0xfe,
+    0xb2, 0x55, 0xfd, 0xed, 0xfa, 0x9a, 0x85, 0x58, 0x23, 0xce, 0x5f, 0x74, 0xfc, 0xc0, 0x36, 0xdd,
+    0x66, 0xda, 0xff, 0xf0, 0x52, 0x6a, 0x9e, 0xc9, 0x3d, 0x03, 0x59, 0x09, 0x2a, 0x9b, 0x9f, 0x5d,
+    0xa6, 0x50, 0x32, 0x22, 0xaf, 0xc3, 0x64, 0x63, 0x1a, 0x96, 0x10, 0x91, 0x04, 0x21, 0x08, 0xbd,
+    0x79, 0x40, 0x4d, 0x48, 0xd0, 0xf5, 0x82, 0x7a, 0x8f, 0x37, 0x69, 0x86, 0x1d, 0xa4, 0xb9, 0xc2,
+    0xc1, 0xef, 0x65, 0xf2, 0x05, 0xab, 0x7e, 0x0b, 0x4a, 0x3b, 0x89, 0xe4, 0x6c, 0xbf, 0xe8, 0x8b,
+    0x06, 0x18, 0x51, 0x14, 0x7f, 0x11, 0x5b, 0x5c, 0xfb, 0x97, 0xe1, 0xcf, 0x15, 0x62, 0x71, 0x70,
+    0x54, 0xe2, 0x12, 0xd6, 0xc7, 0xbb, 0x0d, 0x20, 0x5e, 0xdc, 0xe0, 0xd4, 0xf7, 0xcc, 0xc4, 0x2b,
+    0xf9, 0xec, 0x2d, 0xf4, 0x6f, 0xb6, 0x99, 0x88, 0x81, 0x5a, 0xd9, 0xca, 0x13, 0xa5, 0xe7, 0x47,
+    0xe6, 0x8e, 0x60, 0xe3, 0x3e, 0xb3, 0xf6, 0x72, 0xa2, 0x35, 0xa0, 0xd7, 0xcd, 0xb4, 0x2f, 0x6d,
+    0x2c, 0x26, 0x1f, 0x95, 0x87, 0x00, 0xd8, 0x34, 0x3f, 0x17, 0x25, 0x45, 0x27, 0x75, 0x92, 0xb8,
+    0xa3, 0xc8, 0xde, 0xeb, 0xf8, 0xf3, 0xdb, 0x0a, 0x98, 0x83, 0x7b, 0xe5, 0xcb, 0x4c, 0x78, 0xd1,
+};
+/* every output byte starts as its index and is run through the table once per input byte, last input byte first */
+void hash_data(const unsigned char *src, DWORD n, unsigned char *dst, DWORD m)
+{
+    for (DWORD i = 0; i < m; i++) {
+        unsigned char h = (unsigned char)i;
+        for (DWORD k = n; k--; ) h = hash_table[src[k] ^ h];
+        dst[i] = h;
+    }
+}
 } // namespace
 
 /* ------------------------------------------------------------------ exports */
@@ -361,7 +846,141 @@ static WINAPI HRESULT tt_PathCreateFromUrlAlloc(const WCHAR *u, WCHAR **out, DWO
     return S_OK;
 }
 
+/* UrlEscape */
+static WINAPI HRESULT tt_UrlEscapeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
+{
+    if (!url || !out || !len || !*len) return E_INVALIDARG;
+    wstr r;
+    escape_into(url, flags, r);
+    return copy_out(r, out, len);
+}
+static WINAPI HRESULT tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWORD flags)
+{
+    if (!url || !out || !len || !*len) return E_INVALIDARG;
+    if (flags & F_AS_UTF8) return E_NOTIMPL;   /* W only */
+    wstr r;
+    escape_into(bytes_to_w(url).c_str(), flags, r);
+    return copy_out(w_to_bytes(r), out, len);
+}
+/* UrlUnescape: URL_UNESCAPE_INPLACE writes over the input and ignores out and len */
+template <class C> static HRESULT url_unescape(C *url, C *out, DWORD *len, DWORD flags, bool utf8)
+{
+    if (!url) return E_INVALIDARG;
+    bool inplace = flags & F_UNESCAPE_INPLACE;
+    if (!inplace && (!out || !len)) return E_INVALIDARG;
+    std::basic_string<C> r;
+    unescape_into(url, flags, utf8, r);
+    if (inplace) { for (size_t i = 0; i <= r.size(); i++) url[i] = r.c_str()[i]; return S_OK; }
+    return copy_out(r, out, len);
+}
+static WINAPI HRESULT tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags) { return url_unescape(url, out, len, flags, flags & F_AS_UTF8); }
+static WINAPI HRESULT tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape(url, out, len, flags, false); }
+
+/* UrlCanonicalize */
+static WINAPI HRESULT tt_UrlCanonicalizeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
+{
+    if (!url || !out || !len || !*len) return E_INVALIDARG;
+    if (!*url) { *out = 0; *len = 0; return S_OK; }
+    wstr r;
+    canonicalize(url, flags, r);
+    return copy_out(r, out, len);
+}
+static WINAPI HRESULT tt_UrlCanonicalizeA(const char *url, char *out, DWORD *len, DWORD flags)
+{
+    if (!url || !out || !len || !*len) return E_INVALIDARG;
+    if (!*url) { *out = 0; *len = 0; return S_OK; }
+    wstr r;
+    canonicalize(bytes_to_w(url).c_str(), flags, r);
+    return copy_out(w_to_bytes(r), out, len);
+}
+
+/* UrlCombine: out may be NULL to ask for the size (E_POINTER) */
+static HRESULT combine_out(const wstr &pre, DWORD flags, wstr &r, DWORD *len)
+{
+    if (!*len) *len = 1;
+    canonicalize(pre.c_str(), flags & ~F_FILE_USE_PATHURL, r);
+    if (r.size() >= *len) { *len = (DWORD)r.size() + 1; return E_POINTER; }
+    *len = (DWORD)r.size();
+    return S_OK;
+}
+static WINAPI HRESULT tt_UrlCombineW(const WCHAR *base, const WCHAR *rel, WCHAR *out, DWORD *len, DWORD flags)
+{
+    if (!base || !rel || !len) return E_INVALIDARG;
+    wstr pre, r;
+    combine(base, rel, flags, pre);
+    HRESULT hr = combine_out(pre, flags, r, len);
+    if (hr == S_OK && out) put(out, r.c_str(), r.size(), r.size() + 1);
+    return hr;
+}
+static WINAPI HRESULT tt_UrlCombineA(const char *base, const char *rel, char *out, DWORD *len, DWORD flags)
+{
+    if (!base || !rel || !len) return E_INVALIDARG;
+    wstr pre, r;
+    combine(bytes_to_w(base).c_str(), bytes_to_w(rel).c_str(), flags, pre);
+    HRESULT hr = combine_out(pre, flags, r, len);
+    if (hr == S_OK && out) { std::string a = w_to_bytes(r); put(out, a.c_str(), a.size(), a.size() + 1); }
+    return hr;
+}
+
+/* HashData / UrlHash: the buffers are not checked beyond NULL */
+static WINAPI HRESULT tt_HashData(const unsigned char *src, DWORD n, unsigned char *dst, DWORD m)
+{
+    if (!src || !dst) return E_INVALIDARG;
+    hash_data(src, n, dst, m);
+    return S_OK;
+}
+static WINAPI HRESULT tt_UrlHashA(const char *url, unsigned char *dst, DWORD m)
+{
+    if (!url || (!dst && m)) return E_INVALIDARG;
+    hash_data((const unsigned char *)url, (DWORD)slen(url), dst, m);
+    return S_OK;
+}
+/* the W version hashes the ANSI form, so both give the same value for the same URL */
+static WINAPI HRESULT tt_UrlHashW(const WCHAR *url, unsigned char *dst, DWORD m)
+{
+    if (!url || (!dst && m)) return E_INVALIDARG;
+    std::string a = to_a(url);
+    hash_data((const unsigned char *)a.c_str(), (DWORD)a.size(), dst, m);
+    return S_OK;
+}
+
+/* UrlFixupW: a URL whose scheme is a misspelt "http", "https", "ftp" or "file" (one letter
+ * wrong, missing, doubled or swapped) gets the right one: S_OK. A URL with a known scheme is
+ * copied as is (S_OK); anything else is copied and gives S_FALSE. */
+static bool one_edit(const wstr &a, const char *b)
+{
+    size_t la = a.size(), lb = slen(b), i = 0;
+    while (i < la && i < lb && a[i] == (WCHAR)b[i]) i++;
+    if (i == la && i == lb) return false;   /* equal: not a misspelling */
+    auto tail = [&](size_t ia, size_t ib) { while (ia < la && ib < lb && a[ia] == (WCHAR)b[ib]) { ia++; ib++; } return ia == la && ib == lb; };
+    if (la == lb && (tail(i + 1, i + 1) || (i + 1 < la && a[i] == (WCHAR)b[i + 1] && a[i + 1] == (WCHAR)b[i] && tail(i + 2, i + 2)))) return true;
+    if (la == lb + 1 && tail(i + 1, i)) return true;
+    if (la + 1 == lb && tail(i, i + 1)) return true;
+    return false;
+}
+static WINAPI HRESULT tt_UrlFixupW(const WCHAR *url, WCHAR *out, DWORD max)
+{
+    if (!url || !out || !max) return E_INVALIDARG;
+    wstr r = url;
+    HRESULT hr = S_FALSE;
+    const WCHAR *colon = schr(url, ':');
+    if (colon && colon > url) {
+        wstr s;
+        for (const WCHAR *p = url; p < colon; p++) s += ascii_lower(*p);
+        if (scheme_len(url) && scheme_id(url, scheme_len(url)) != S_UNKNOWN) hr = S_OK;
+        else {
+            static const char *const known[] = { "http", "https", "ftp", "file" };
+            for (const char *k : known)
+                if (one_edit(s, k)) { r = L<WCHAR>(k) + wstr(colon); hr = S_OK; break; }
+        }
+    }
+    if (r.size() >= max) return E_POINTER;
+    put(out, r.c_str(), r.size(), max);
+    return hr;
+}
+
 #define AW(n) TT_X(n##A), TT_X(n##W)
 TT_EXPORTS("shlwapi", shlwapi_url,
     AW(ParseURL), AW(PathIsURL), AW(UrlIs), AW(UrlIsOpaque), AW(UrlIsNoHistory), AW(UrlGetPart), AW(UrlApplyScheme), AW(UrlGetLocation),
-    AW(UrlCompare), AW(UrlCreateFromPath), AW(PathCreateFromUrl), TT_X(PathCreateFromUrlAlloc))
+    AW(UrlCompare), AW(UrlCreateFromPath), AW(PathCreateFromUrl), TT_X(PathCreateFromUrlAlloc),
+    AW(UrlEscape), AW(UrlUnescape), AW(UrlCanonicalize), AW(UrlCombine), AW(UrlHash), TT_X(HashData), TT_X(UrlFixupW))

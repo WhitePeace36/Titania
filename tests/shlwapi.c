@@ -982,6 +982,197 @@ static void nostat_init(NoStat *ns, const char *data, UINT n)
     ns->inner = SHCreateMemStream((const BYTE *)data, n);
 }
 
+/* UrlEscape/UrlCanonicalize/UrlCombine/UrlHash/HashData/UrlFixupW (canonicalize, combine and the
+ * hashes were missing: imports returned 0). Expected values: Wine's url.c tables (Windows-verified). */
+static void check_canon(int line, const char *url, DWORD flags, const char *expect)
+{
+    char a[512]; WCHAR w[512], uw[512], ew[512]; DWORD n = sizeof a; HRESULT hr;
+    hr = UrlCanonicalizeA(url, a, &n, flags);
+    if (hr != S_OK || strcmp(a, expect) || n != strlen(expect)) { printf("FAIL line %d: UrlCanonicalizeA(\"%s\", %#lx) = %#lx \"%s\", want \"%s\"\n", line, url, flags, hr, a, expect); fails++; }
+    MultiByteToWideChar(CP_ACP, 0, url, -1, uw, 512); MultiByteToWideChar(CP_ACP, 0, expect, -1, ew, 512);
+    n = 512; hr = UrlCanonicalizeW(uw, w, &n, flags);
+    if (hr != S_OK || wcscmp(w, ew) || n != wcslen(ew)) { printf("FAIL line %d: UrlCanonicalizeW(\"%s\", %#lx) = %#lx\n", line, url, flags, hr); fails++; }
+}
+#define CANON(u, f, e) check_canon(__LINE__, u, f, e)
+static void check_combine(int line, const char *base, const char *rel, DWORD flags, const char *expect)
+{
+    char a[512]; WCHAR w[512], bw[512], rw[512], ew[512]; DWORD n = sizeof a; HRESULT hr;
+    hr = UrlCombineA(base, rel, a, &n, flags);
+    if (hr != S_OK || strcmp(a, expect) || n != strlen(expect)) { printf("FAIL line %d: UrlCombineA(\"%s\", \"%s\", %#lx) = %#lx \"%s\", want \"%s\"\n", line, base, rel, flags, hr, a, expect); fails++; }
+    MultiByteToWideChar(CP_ACP, 0, base, -1, bw, 512); MultiByteToWideChar(CP_ACP, 0, rel, -1, rw, 512); MultiByteToWideChar(CP_ACP, 0, expect, -1, ew, 512);
+    n = 512; hr = UrlCombineW(bw, rw, w, &n, flags);
+    if (hr != S_OK || wcscmp(w, ew) || n != wcslen(ew)) { printf("FAIL line %d: UrlCombineW(\"%s\", \"%s\", %#lx) = %#lx\n", line, base, rel, flags, hr); fails++; }
+}
+#define COMBINE(b, r, f, e) check_combine(__LINE__, b, r, f, e)
+static void check_escape(int line, const char *url, DWORD flags, const char *expect)
+{
+    char a[512]; WCHAR w[512], uw[512], ew[512]; DWORD n = sizeof a; HRESULT hr;
+    hr = UrlEscapeA(url, a, &n, flags);
+    if (hr != S_OK || strcmp(a, expect) || n != strlen(expect)) { printf("FAIL line %d: UrlEscapeA(\"%s\", %#lx) = %#lx \"%s\", want \"%s\"\n", line, url, flags, hr, a, expect); fails++; }
+    MultiByteToWideChar(CP_ACP, 0, url, -1, uw, 512); MultiByteToWideChar(CP_ACP, 0, expect, -1, ew, 512);
+    n = 512; hr = UrlEscapeW(uw, w, &n, flags);
+    if (hr != S_OK || wcscmp(w, ew) || n != wcslen(ew)) { printf("FAIL line %d: UrlEscapeW(\"%s\", %#lx) = %#lx\n", line, url, flags, hr); fails++; }
+}
+#define ESCAPE(u, f, e) check_escape(__LINE__, u, f, e)
+
+static void test_url_canon(void)
+{
+    char a[512]; WCHAR w[512]; DWORD n; HRESULT hr;
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    HRESULT (WINAPI *pUrlFixupW)(const WCHAR *, WCHAR *, DWORD) = (void *)GetProcAddress(shl, "UrlFixupW");
+    CHECK(pUrlFixupW != NULL);
+
+    /* UrlEscape: per-scheme rules for '/', '?', '#', '\' and the slashes after "file:" */
+    ESCAPE("http://www.winehq.org/tests1\n", 0, "http://www.winehq.org/tests1%0A");
+    ESCAPE("http://www.winehq.org/tests3\r", URL_ESCAPE_SPACES_ONLY | URL_ESCAPE_UNSAFE, "http://www.winehq.org/tests3\r");
+    ESCAPE("file://////foo/bar\\baz", 0, "file://foo/bar/baz");
+    ESCAPE("file:///foo/bar\\baz", 0, "file:///foo/bar/baz");
+    ESCAPE("file://loCalHost/foo/bar\\baz", 0, "file:///foo/bar/baz");
+    ESCAPE("file:/foo/bar\\baz", 0, "file:///foo/bar/baz");
+    ESCAPE("file:foo/bar\\baz", 0, "file:foo/bar/baz");
+    ESCAPE("file:///f oo/b?a r\\baz", 0, "file:///f%20oo/b?a r\\baz");
+    ESCAPE("file:///foo/b#a r\\baz", 0, "file:///foo/b%23a%20r/baz");
+    ESCAPE("file:///f o^&`{}|][\"<>\\%o/b#a r\\baz", 0, "file:///f%20o%5E%26%60%7B%7D%7C%5D%5B%22%3C%3E/%o/b%23a%20r/baz");
+    ESCAPE("file:///f o%o/b?a r\\b%az", URL_ESCAPE_PERCENT, "file:///f%20o%25o/b?a r\\b%az");
+    ESCAPE("file:/foo/bar\\baz", URL_ESCAPE_SEGMENT_ONLY, "file:%2Ffoo%2Fbar%5Cbaz");
+    ESCAPE("foo/b%ar\\ba?z\\", URL_ESCAPE_PERCENT | URL_ESCAPE_SEGMENT_ONLY, "foo%2Fb%25ar%5Cba%3Fz%5C");
+    ESCAPE("/foo/bar\\ba#z\\", 0, "/foo/bar%5Cba#z\\");
+    ESCAPE("/foo/%5C", URL_ESCAPE_PERCENT, "/foo/%255C");
+    ESCAPE("http:foo/bar\\ba?z\\", 0, "http:foo%2Fbar%2Fba?z\\");
+    ESCAPE("http:\\\\foo/bar\\baz", 0, "http://foo/bar/baz");
+    ESCAPE("http:/fo ?o/b ar\\baz", 0, "http:/fo%20?o/b ar\\baz");
+    ESCAPE("foo:foo/bar\\baz", 0, "foo:foo%2Fbar%5Cbaz");
+    ESCAPE("foo:/foo/bar\\ba?\\z", 0, "foo:/foo/bar%5Cba?\\z");
+    ESCAPE("mailto:fo/o@b\\%a?\\r.b#\\az", URL_ESCAPE_PERCENT, "mailto:fo%2Fo@b%5C%25a%3F%5Cr.b%23%5Caz");
+    ESCAPE("ftp:fo/o@bar.baz/foo/bar", 0, "ftp:fo%2Fo@bar.baz%2Ffoo%2Fbar");
+    ESCAPE("ftp://fo/o@bar.baz/fo#o\\bar", 0, "ftp://fo/o@bar.baz/fo#o\\bar");
+    ESCAPE("ftp\x1f\1end/", 0, "ftp%1F%01end/");
+    /* W: U+0080..U+00FF are escaped as one byte, higher characters are left alone (before: UTF-8 bytes) */
+    n = 512; CHECK(UrlEscapeW(L"ftp\x1f\xff\xfa\x2122q/", w, &n, 0) == S_OK && WEQ(w, L"ftp%1F%FF%FA\x2122q/") && n == 15);
+    /* URL_ESCAPE_AS_UTF8 (W only): UTF-8 bytes, U+FFFD for lone surrogates */
+    n = 512; CHECK(UrlEscapeW(L"Ma\xdf \xd841\xdf0e", w, &n, URL_ESCAPE_AS_UTF8) == S_OK && WEQ(w, L"Ma%C3%9F%20%F0%A0%9C%8E"));
+    n = 512; CHECK(UrlEscapeW(L"\xd85eQ\xdc00", w, &n, URL_ESCAPE_AS_UTF8) == S_OK && WEQ(w, L"%EF%BF%BDQ%EF%BF%BD"));
+    n = 512; CHECK(UrlEscapeW(L"&/?#", w, &n, URL_ESCAPE_AS_UTF8) == S_OK && WEQ(w, L"%26/?#"));
+    /* A: byte-exact, each byte one escape */
+    n = sizeof a; CHECK(UrlEscapeA("/\xc3\xa4 \x80", a, &n, 0) == S_OK && !strcmp(a, "/%C3%A4%20%80") && n == 13);
+    /* errors: NULL/zero-sized buffers; too small gives the size with the NUL and leaves the buffer alone */
+    n = 0; CHECK(UrlEscapeA("/a b", a, &n, URL_ESCAPE_SPACES_ONLY) == E_INVALIDARG && n == 0);
+    n = 1; CHECK(UrlEscapeA("/a b", NULL, &n, URL_ESCAPE_SPACES_ONLY) == E_INVALIDARG && n == 1);
+    CHECK(UrlEscapeA("/a b", a, NULL, 0) == E_INVALIDARG && UrlEscapeW(NULL, w, &n, 0) == E_INVALIDARG);
+    n = 1; a[0] = 127; CHECK(UrlEscapeA("/a b", a, &n, URL_ESCAPE_SPACES_ONLY) == E_POINTER && n == 7 && a[0] == 127);
+    n = 1; a[0] = 127; CHECK(UrlEscapeA("/a b", a, &n, URL_ESCAPE_AS_UTF8) == E_NOTIMPL && n == 1 && a[0] == 127);
+    n = 1; w[0] = 0; CHECK(UrlEscapeW(L"/test", w, &n, URL_ESCAPE_SPACES_ONLY) == E_POINTER && n == 6);
+    /* in place (same buffer) */
+    wcscpy(w, L"foo bar"); n = 10; CHECK(UrlEscapeW(w, w, &n, URL_ESCAPE_SPACES_ONLY) == S_OK && n == 9 && WEQ(w, L"foo%20bar"));
+
+    /* UrlUnescapeW URL_UNESCAPE_AS_UTF8: a truncated sequence is one U+FFFD, a stray continuation one each */
+    wcscpy(w, L"%E4%AD%E6%96%87/%G4%B8%AD/%F0%9F%8D%B7"); n = 512;
+    { WCHAR o[64]; CHECK(UrlUnescapeW(w, o, &n, URL_UNESCAPE_AS_UTF8) == S_OK && WEQ(o, L"\xfffd\x6587/%G4\xfffd\xfffd/\xd83c\xdf77") && n == 11); }
+    n = 3; { WCHAR o[64]; CHECK(UrlUnescapeW(w, o, &n, URL_UNESCAPE_AS_UTF8) == E_POINTER && n == 12); }
+
+    /* UrlCanonicalize: unknown schemes */
+    CANON("//", 0, "///");
+    CANON("//a", 0, "//a/");
+    CANON("//./a", 0, "//./a");
+    CANON("//a/..", 0, "//a/../");   /* ".." never undoes the host */
+    CANON("//a/b/../../../c", 0, "//a/../../c");
+    CANON("wine://a/b/../c", 0, "wine://a/c");
+    CANON("wine://a/../..", 0, "wine://a/../../");
+    CANON("wine://a/./b", URL_DONT_SIMPLIFY, "wine://a/./b");
+    CANON("wine:a/./b/../c", 0, "wine:a/./b/../c");
+    /* http-like: lower-case host, backslashes become slashes, ".." stops at the root */
+    CANON("hTtP://A/b/../../C", 0, "http://a/C");
+    CANON("http://www.winehq.org/tests/../tests/", 0, "http://www.winehq.org/tests/");
+    CANON("http://www.winehq.org/a/./b/c/..#x?y", 0, "http://www.winehq.org/a/b/#x?y");
+    CANON("fTP://A/B\\./C", 0, "ftp://a/B\\C");
+    CANON("http://www.winehq.org/tests\\../#example", 0, "http://www.winehq.org/#example");
+    CANON("http://www.winehq.org/test a", URL_ESCAPE_UNSAFE, "http://www.winehq.org/test%20a");
+    CANON("http://www.winehq.org/test%20a", URL_UNESCAPE, "http://www.winehq.org/test a");
+    CANON("http://www.winehq.org/test a?b c", URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO, "http://www.winehq.org/test%20a?b%20c");
+    CANON("http://www.winehq.org/test a?b c", URL_ESCAPE_UNSAFE | URL_DONT_ESCAPE_EXTRA_INFO, "http://www.winehq.org/test%20a?b c");
+    /* opaque schemes are left alone after the scheme */
+    CANON("aBoUT://A/B/./", 0, "about://A/B/./");
+    CANON("mailto:a/../b", 0, "mailto:a/../b");
+    /* mk: "@progid/" is the root */
+    CANON("mk:@MSITStore:dir/test.chm::/file.html/../..", 0, "mk:@MSITStore:dir/");
+    CANON("mK://..", 0, "mk:/");
+    /* file: DOS paths, UNC paths, the path-style flags */
+    CANON("c:\\dir\\a b.txt", 0, "file:///c:/dir/a%20b.txt");
+    CANON("\\\\host\\share\\a%b", 0, "file://host/share/a%25b");
+    CANON("file:///c:/dir/./a/../b.txt", 0, "file:///c:/dir/b.txt");
+    CANON("file:///c:/dir/a%20b.txt", URL_FILE_USE_PATHURL, "file://c:\\dir\\a b.txt");
+    CANON("file://localhost/c:/a/b", URL_FILE_USE_PATHURL, "file://c:\\a\\b");
+    CANON("file://host/share/x", URL_FILE_USE_PATHURL, "file://\\\\host\\share\\x");
+    CANON("file:///c:/a/b.htm#frag/x", 0, "file:///c:/a/b.htm#frag/x");
+    CANON("file:///c:/a#b/../c", 0, "file:///c:/c");
+    /* whitespace: tabs and line breaks anywhere, C0 and spaces at both ends */
+    CANON(" \t\n\rwi\t\n\rne\t\n\r:\t\n\r/\t\n\r/\t\n\r./../a/.\t\n\r./ \t\n\r", 0, "wine://./../");
+    CANON(" wine ://./..", 0, "wine :/");
+    CANON("\x7f/\a/\v/\x01/\x1f/\x80", 0, "\x7f/\a/\v/\x01/\x1f/\x80");   /* A: bytes kept exactly */
+    CANON("/uri-res/N2R?urn:sha1:B3K", URL_DONT_ESCAPE_EXTRA_INFO | URL_WININET_COMPATIBILITY, "/uri-res/N2R?urn:sha1:B3K");
+    /* errors and sizes */
+    n = 512; CHECK(UrlCanonicalizeA(NULL, a, &n, 0) == E_INVALIDARG && n == 512);
+    CHECK(UrlCanonicalizeA("http://x/", NULL, &n, 0) == E_INVALIDARG && UrlCanonicalizeW(L"http://x/", w, NULL, 0) == E_INVALIDARG);
+    n = 0; CHECK(UrlCanonicalizeW(L"http://x/", w, &n, 0) == E_INVALIDARG && n == 0);
+    n = 9; strcpy(a, "####"); CHECK(UrlCanonicalizeA("http://x/", a, &n, URL_ESCAPE_UNSAFE) == E_POINTER && n == 10 && !strcmp(a, "####"));
+    n = 10; CHECK(UrlCanonicalizeA("http://x/", a, &n, URL_ESCAPE_UNSAFE) == S_OK && n == 9 && !strcmp(a, "http://x/"));
+    n = 512; a[0] = 'x'; CHECK(UrlCanonicalizeA("", a, &n, 0) == S_OK && !a[0]);
+    n = 512; CHECK(UrlCanonicalizeW(L"f\xe8ve://./..", w, &n, 0) == S_OK && WEQ(w, L"f\xe8ve:/") && n == 6);   /* ASCII-only schemes */
+
+    /* UrlCombine */
+    COMBINE("http://www.winehq.org/tests/", "../tests3", 0, "http://www.winehq.org/tests3");
+    COMBINE("http://www.winehq.org/tests/../tests/", "/tests6/..", 0, "http://www.winehq.org/");
+    COMBINE("http://www.winehq.org/tests/?query=x&return=y", "tests8", 0, "http://www.winehq.org/tests/tests8");
+    COMBINE("http://www.winehq.org/tests/../tests/", "/tests10/..", URL_DONT_SIMPLIFY, "http://www.winehq.org/tests10/..");
+    COMBINE("http://www.winehq.org/test13#aaa", "#bbb", 0, "http://www.winehq.org/test13#bbb");
+    COMBINE("file:///C:\\dir\\file.txt#hash\\hash", "test.txt", 0, "file:///C:/dir/file.txt#hash/test.txt");
+    COMBINE("file:///C:\\dir\\file.html#hash\\hash", "test.html", 0, "file:///C:/dir/test.html");
+    COMBINE("C:\\winehq\\winehq.txt", "C:\\Test\\test.txt", 0, "file:///C:/Test/test.txt");
+    COMBINE("xxx:@MSITStore:file.chm/file.html", "dir/file", 0, "xxx:dir/file");
+    COMBINE("mk:@MSITStore:file.chm::/file.html", "/dir/file", 0, "mk:@MSITStore:file.chm::/dir/file");
+    COMBINE("mk:@MSITStore:file.chm::/file.html", "mk:@MSITStore:file.chm::/dir/file", 0, "mk:@MSITStore:file.chm::/dir/file");
+    COMBINE("mk:@MSITStore:dir/test.chm::dir/dir2/index.html", "../image.jpg", 0, "mk:@MSITStore:dir/test.chm::dir/image.jpg");
+    COMBINE("Foo:/today/", "fOo:calendar", 0, "foo:/today/calendar");
+    COMBINE("c:\\test\\", "\\\\share\\file.txt", 0, "file://share/file.txt");
+    COMBINE("outbind://xxxxxxxxx", "http://wine4/dir", URL_PLUGGABLE_PROTOCOL, "http://wine4/dir");
+    COMBINE("ftp://xxxxxxxxx/", "xXx:wine19/dir", URL_PLUGGABLE_PROTOCOL, "xxx:wine19/dir");
+    COMBINE("file:///c:/dir/file.txt", "index.html?test=c:/abc", URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO, "file:///c:/dir/index.html?test=c:/abc");
+    CHECK(UrlCombineA("http://base/", "relative", NULL, NULL, 0) == E_INVALIDARG && UrlCombineW(NULL, L"x", w, &n, 0) == E_INVALIDARG);
+    n = 0; CHECK(UrlCombineA("http://base/", "relative", NULL, &n, 0) == E_POINTER && n == 21);
+    n = 20; strcpy(a, "x"); CHECK(UrlCombineA("http://base/", "relative", a, &n, 0) == E_POINTER && n == 21 && !strcmp(a, "x"));
+    n = 21; CHECK(UrlCombineA("http://base/", "relative", a, &n, 0) == S_OK && n == 20 && !strcmp(a, "http://base/relative"));
+    n = 20; wcscpy(w, L"x"); CHECK(UrlCombineW(L"http://base/", L"relative", w, &n, 0) == E_POINTER && n == 21 && WEQ(w, L"x"));
+
+    /* HashData: Pearson hash with Windows' table */
+    {
+        BYTE in[16] = { 0x51, 0x33, 0x4F, 0xA7, 0x45, 0x15, 0xF0, 0x52, 0x90, 0x2B, 0xE7, 0xF5, 0xFD, 0xE1, 0xA6, 0xA7 }, out[32];
+        static const BYTE e2[] = { 0x54, 0x9C, 0x92, 0x55, 0xCD, 0x82, 0xFF, 0xA1, 0x8E, 0x0F, 0xCF, 0x93, 0x14, 0xAA, 0xE3, 0x2D,
+                                   0x47, 0xFC, 0x80, 0xB8, 0xD0, 0x49, 0xE6, 0x13, 0x2A, 0x30, 0x51, 0x8D, 0xF9, 0x4B, 0x07, 0xA6 };
+        static const BYTE e3[] = { 0x2B, 0xDC, 0x9A, 0x1B, 0xF0, 0x5A, 0xF9, 0xC6, 0xBE, 0x94, 0x6D, 0xF3, 0x33, 0xC1, 0x36, 0x07 };
+        CHECK(HashData(in, 16, out, 16) == S_OK && !memcmp(out, e2, 16));
+        CHECK(HashData(in, 16, out, 32) == S_OK && !memcmp(out, e2, 32));
+        CHECK(HashData(in, 8, out, 16) == S_OK && !memcmp(out, e3, 16));
+        CHECK(HashData(NULL, 0, NULL, 0) == E_INVALIDARG && HashData(in, 0, NULL, 0) == E_INVALIDARG && HashData(NULL, 0, out, 0) == E_INVALIDARG);
+        memset(out, 0xff, sizeof out);
+        CHECK(HashData(in, 0, out, 0) == S_OK && out[0] == 0xff && HashData((BYTE *)0xdeadbeef, 0, (BYTE *)0xdeadbeef, 0) == S_OK);
+        CHECK(HashData(in, 0, out, 2) == S_OK && out[0] == 0 && out[1] == 1);   /* no input: the indices */
+    }
+    /* UrlHash: A and W agree */
+    {
+        DWORD h1 = 0, h2 = 1;
+        CHECK(UrlHashA("http://www.winehq.org/tests?date=10/10/1923", (BYTE *)&h1, 4) == S_OK);
+        CHECK(UrlHashW(L"http://www.winehq.org/tests?date=10/10/1923", (BYTE *)&h2, 4) == S_OK && h1 == h2 && h1);
+        CHECK(UrlHashA(NULL, (BYTE *)&h1, 4) == E_INVALIDARG && UrlHashW(L"x", NULL, 4) == E_INVALIDARG);
+    }
+    /* UrlFixupW: misspelt schemes */
+    n = 0;
+    CHECK(pUrlFixupW(L"htttp://x/", w, 64) == S_OK && WEQ(w, L"http://x/"));
+    CHECK(pUrlFixupW(L"htps://x/", w, 64) == S_OK && WEQ(w, L"https://x/"));
+    CHECK(pUrlFixupW(L"http://x/", w, 64) == S_OK && WEQ(w, L"http://x/"));
+    CHECK(pUrlFixupW(L"zzz://x/", w, 64) == S_FALSE && WEQ(w, L"zzz://x/"));
+    CHECK(pUrlFixupW(NULL, w, 64) == E_INVALIDARG && pUrlFixupW(L"http://x/", w, 5) == E_POINTER);
+}
+
 static void test_streams_and_com(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
@@ -1731,6 +1922,7 @@ int main(void)
     test_str_family();
     test_reg_helpers();
     test_url_family();
+    test_url_canon();
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();
