@@ -1279,7 +1279,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         pixman_region32_t r; pixman_region32_init_rect(&r, drc.left + sx0, drc.top + sy0, (unsigned)std::max<LONG>(0, drc.right - drc.left), (unsigned)std::max<LONG>(0, drc.bottom - drc.top));
         pixman_region32_intersect(&clip, &clip, &r); pixman_region32_fini(&r);
     }
-    gdi_paint bg; bg.color = gdi_pixel(dc->s.bk); bg.rop2 = 13;
+    gdi_paint bg; bg.color = gdi_dc_pixel(dc, dc->s.bk, false); bg.rop2 = 13;
     if (rc && (opts & 2 /* ETO_OPAQUE */)) {
         pixman_region32_t full; gdi_clip_region(dc, &full);
         gdi_paint_box(&v, &full, &bg, drc.left + sx0, drc.top + sy0, drc.right + sx0, drc.bottom + sy0);
@@ -1291,7 +1291,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         touched.left = std::min<LONG>(touched.left, px + sx0); touched.top = std::min<LONG>(touched.top, baseline - m.ascent + sy0);
         touched.right = std::max<LONG>(touched.right, px + width + sx0); touched.bottom = std::max<LONG>(touched.bottom, baseline + m.descent + sy0);
     }
-    uint32_t color = gdi_pixel(dc->s.text);
+    uint32_t color = gdi_dc_pixel(dc, dc->s.text, true);
     int pen_x = px;
     for (int i = 0; i < n; ) {
         int at = i;

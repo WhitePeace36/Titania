@@ -8,6 +8,7 @@
  */
 #include "gdi.h"
 #include <math.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <algorithm>
 #include <limits.h>
@@ -68,6 +69,31 @@ uint32_t gdi_pixel(COLORREF c)
     return ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
 }
 COLORREF gdi_colorref(uint32_t px) { return ((px >> 16) & 0xFF) | (px & 0xFF00) | ((px & 0xFF) << 16); }
+static int nearest_index(const gdi_bitmap *b, uint32_t p);
+/* a COLORREF as a DC's surface gets it: PALETTEINDEX through the DC's palette (entry 0 when out of
+ * range), DIBINDEX through the surface's colour table (0 on surfaces without one). On 1 bpp surfaces
+ * a foreground colour (pens, brushes, text) that is not exactly one of the two entries takes the
+ * entry the background colour does not map to, as Windows does. */
+uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg)
+{
+    gdi_bitmap *b = dc->surface;
+    uint32_t rgb;
+    if ((c >> 24) == 0x01) {
+        gdi_palette *p = static_cast<gdi_palette *>(gdi_get(dc->s.palette, G_PAL));
+        uint32_t e = 0, i = c & 0xFFFF;
+        if (p && !p->entries.empty()) e = p->entries[i < p->entries.size() ? i : 0];
+        rgb = (e & 0xFF) << 16 | (e & 0xFF00) | ((e >> 16) & 0xFF);
+    } else if ((c >> 16) == 0x10FF) {
+        uint32_t i = c & 0xFFFF;
+        if (!b || b->bpp > 8) return 0;
+        return b->pal[i < (1u << b->bpp) ? i : 0] & 0xFFFFFF;
+    } else rgb = gdi_pixel(c & 0xFFFFFF);
+    if (!fg || !b || b->bpp != 1) return rgb;
+    if (rgb == (b->pal[0] & 0xFFFFFF)) return rgb;
+    if (rgb == (b->pal[1] & 0xFFFFFF)) return rgb;
+    int bi = nearest_index(b, gdi_dc_pixel(dc, dc->s.bk, false));
+    return b->pal[c == dc->s.bk ? bi : !bi] & 0xFFFFFF;
+}
 
 /* ------------------------------------------------------------------ stock objects */
 
@@ -305,44 +331,73 @@ static int nearest_index(const gdi_bitmap *b, uint32_t p)
     }
     return best;
 }
-/* a rectangle of a bitmap as 32 bpp pixels (and back) */
+/* the palette index of a colour: nearest_index through a direct-mapped cache per bitmap (cleared
+ * when its colour table changes); an 8 bpp write no longer searches 256 entries per pixel */
+int gdi_pal_index(gdi_bitmap *b, uint32_t p)
+{
+    if (b->ncolors <= 16) return nearest_index(b, p);
+    if (b->inv_key.empty()) { b->inv_key.assign(4096, 0); b->inv_idx.assign(4096, 0); }
+    uint32_t h = (p * 0x9E3779B1u) >> 20, key = p | 0x1000000;
+    if (b->inv_key[h] == key) return b->inv_idx[h];
+    int i = nearest_index(b, p);
+    b->inv_key[h] = key; b->inv_idx[h] = (uint8_t)i;
+    return i;
+}
+/* a colour as a bitmap holds it (paletted: the nearest entry; 16 bpp: its precision) */
+static uint32_t bitmap_repr(const gdi_bitmap *b, uint32_t px)
+{
+    px &= 0xFFFFFF;
+    if (b->bpp == 16) return expand16(b, pack16(b, px));
+    if (b->bpp <= 8) return b->pal[nearest_index(b, px)] & 0xFFFFFF;
+    return px;
+}
+/* a rectangle of a bitmap as 32 bpp pixels (and back); one loop per depth */
 static void bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch)
 {
+    if (w <= 0 || h <= 0) return;
+    bool r565 = b->bitfields && b->masks[1] == 0x07E0;
     for (int r = 0; r < h; r++) {
         const uint8_t *row = b->top + (long)(y + r) * b->pitch;
         uint32_t *o = out + (long)r * opitch;
-        for (int c = 0; c < w; c++) {
-            int xx = x + c;
-            switch (b->bpp) {
-            case 32: o[c] = ((const uint32_t *)row)[xx]; break;
-            case 24: o[c] = row[xx * 3] | row[xx * 3 + 1] << 8 | (uint32_t)row[xx * 3 + 2] << 16; break;
-            case 16: o[c] = expand16(b, ((const uint16_t *)row)[xx]); break;
-            case 8: o[c] = b->pal[row[xx]]; break;
-            case 4: o[c] = b->pal[(row[xx / 2] >> (xx & 1 ? 0 : 4)) & 15]; break;
-            case 1: o[c] = b->pal[(row[xx / 8] >> (7 - (xx & 7))) & 1]; break;
-            }
+        switch (b->bpp) {
+        case 32: memcpy(o, (const uint32_t *)row + x, (size_t)w * 4); break;
+        case 24: { const uint8_t *s = row + (long)x * 3; for (int c = 0; c < w; c++, s += 3) o[c] = s[0] | s[1] << 8 | (uint32_t)s[2] << 16; break; }
+        case 16: {
+            const uint16_t *s = (const uint16_t *)row + x;
+            if (r565) for (int c = 0; c < w; c++) { uint32_t v = s[c], rr = (v >> 11) & 31, g = (v >> 5) & 63, bl = v & 31; o[c] = (rr << 3 | rr >> 2) << 16 | (g << 2 | g >> 4) << 8 | (bl << 3 | bl >> 2); }
+            else for (int c = 0; c < w; c++) { uint32_t v = s[c], rr = (v >> 10) & 31, g = (v >> 5) & 31, bl = v & 31; o[c] = (rr << 3 | rr >> 2) << 16 | (g << 3 | g >> 2) << 8 | (bl << 3 | bl >> 2); }
+            break;
+        }
+        case 8: { const uint8_t *s = row + x; for (int c = 0; c < w; c++) o[c] = b->pal[s[c]]; break; }
+        case 4: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 2] >> (xx & 1 ? 0 : 4)) & 15]; } break;
+        case 1: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 8] >> (7 - (xx & 7))) & 1]; } break;
         }
     }
 }
 static void bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch)
 {
+    if (w <= 0 || h <= 0) return;
+    bool r565 = b->bitfields && b->masks[1] == 0x07E0;
     for (int r = 0; r < h; r++) {
         uint8_t *row = b->top + (long)(y + r) * b->pitch;
         const uint32_t *s = in + (long)r * ipitch;
+        switch (b->bpp) {
+        case 32: memcpy((uint32_t *)row + x, s, (size_t)w * 4); continue;
+        case 24: { uint8_t *d = row + (long)x * 3; for (int c = 0; c < w; c++, d += 3) { uint32_t p = s[c]; d[0] = (uint8_t)p; d[1] = (uint8_t)(p >> 8); d[2] = (uint8_t)(p >> 16); } continue; }
+        case 16: {
+            uint16_t *d = (uint16_t *)row + x;
+            if (r565) for (int c = 0; c < w; c++) { uint32_t p = s[c]; d[c] = (uint16_t)(((p >> 19) & 31) << 11 | ((p >> 10) & 63) << 5 | ((p >> 3) & 31)); }
+            else for (int c = 0; c < w; c++) { uint32_t p = s[c]; d[c] = (uint16_t)(((p >> 19) & 31) << 10 | ((p >> 11) & 31) << 5 | ((p >> 3) & 31)); }
+            continue;
+        }
+        }
         uint32_t last = ~0u; int last_i = 0;
         for (int c = 0; c < w; c++) {
             int xx = x + c; uint32_t p = s[c] & 0xFFFFFF;
-            switch (b->bpp) {
-            case 32: ((uint32_t *)row)[xx] = s[c]; break;
-            case 24: row[xx * 3] = (uint8_t)p; row[xx * 3 + 1] = (uint8_t)(p >> 8); row[xx * 3 + 2] = (uint8_t)(p >> 16); break;
-            case 16: ((uint16_t *)row)[xx] = pack16(b, p); break;
-            default: {
-                if (p != last) { last = p; last_i = nearest_index(b, p); }
-                if (b->bpp == 8) row[xx] = (uint8_t)last_i;
-                else if (b->bpp == 4) { uint8_t m = xx & 1 ? 0x0F : 0xF0; row[xx / 2] = (uint8_t)((row[xx / 2] & ~m) | ((xx & 1 ? last_i : last_i << 4) & m)); }
-                else { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (last_i) row[xx / 8] |= m; else row[xx / 8] &= (uint8_t)~m; }
-            }
-            }
+            if (p != last) { last = p; last_i = gdi_pal_index(b, p); }
+            if (b->bpp == 8) row[xx] = (uint8_t)last_i;
+            else if (b->bpp == 4) { uint8_t m = xx & 1 ? 0x0F : 0xF0; row[xx / 2] = (uint8_t)((row[xx / 2] & ~m) | ((xx & 1 ? last_i : last_i << 4) & m)); }
+            else { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (last_i) row[xx / 8] |= m; else row[xx / 8] &= (uint8_t)~m; }
         }
     }
 }
@@ -414,53 +469,112 @@ static WINAPI BOOL tt_GetBitmapDimensionEx(HGDIOBJ h, SIZE *s) { gdi_guard g; gd
 static WINAPI BOOL tt_SetBitmapDimensionEx(HGDIOBJ h, int x, int y, SIZE *old) { gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) return FALSE; if (old) *old = b->dim; b->dim = { x, y }; return TRUE; }
 
 /* ---- DIBs: BITMAPINFO in, bitmaps out */
-static int dib_colors(const BIH *bi)
+/* the default colour tables of DIBs without one (GetDIBits of another depth) */
+static void default_color_table(int bpp, uint32_t *pal)
 {
-    if (bi->biBitCount > 8) return 0;
-    return bi->biClrUsed ? (int)std::min<DWORD>(bi->biClrUsed, 1u << bi->biBitCount) : 1 << bi->biBitCount;
+    static const uint32_t sys[20] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xC0C0C0, 0xC0DCC0, 0xA6CAF0,
+                                      0xFFFBF0, 0xA0A0A4, 0x808080, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF };
+    static const uint32_t vga[16] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0x808080,
+                                      0xC0C0C0, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF };
+    if (bpp == 1) { pal[0] = 0; pal[1] = 0xFFFFFF; return; }
+    if (bpp == 4) { memcpy(pal, vga, sizeof vga); return; }
+    for (int i = 0; i < 256; i++) pal[i] = (uint32_t)((i & 7) * 0x20) << 16 | (uint32_t)(((i >> 3) & 7) * 0x20) << 8 | (uint32_t)((i >> 6) * 0x40);
+    for (int i = 0; i < 10; i++) { pal[i] = sys[i]; pal[246 + i] = sys[10 + i]; }   /* the static colours */
 }
-static const uint8_t *dib_color_table(const BIH *bi) { return (const uint8_t *)bi + bi->biSize + (bi->biCompression == 3 && bi->biSize == 40 ? 12 : 0); }
-/* the colour table of a BITMAPINFO: DIB_RGB_COLORS (RGBQUADs) or DIB_PAL_COLORS (indexes into the DC palette) */
-static void read_palette(const BIH *bi, UINT usage, uint32_t *pal, int *n)
+/* a BITMAPINFO from an application, checked and normalised as win32k does: BITMAPCOREHEADER (RGBTRIPLE
+ * table, WORD sizes) or BITMAPINFOHEADER and larger (V4/V5); the image size must fit 32 bits; the
+ * colour table from RGB values, DIB_PAL_COLORS indexes into the DC's palette, or DIB_PAL_INDICES */
+struct dib_info {
+    int w = 0, h = 0;              /* h > 0: bottom-up */
+    int bpp = 0; DWORD compression = 0, size_image = 0;
+    int stride = 0;
+    uint32_t pal[256] = {}; int ncolors = 0;
+    uint32_t masks[3] = {}; bool bitfields = false;
+    size_t info_size = 0;          /* header, masks and colour table: where packed bits start */
+    bool core = false;
+};
+static bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d)
 {
-    *n = dib_colors(bi);
-    const uint8_t *t = dib_color_table(bi);
-    for (int i = 0; i < *n; i++) {
-        if (usage == 1) { WORD idx; memcpy(&idx, t + i * 2, 2); pal[i] = idx * 0x010101u & 0xFFFFFF; continue; }
-        pal[i] = t[i * 4] | (uint32_t)t[i * 4 + 1] << 8 | (uint32_t)t[i * 4 + 2] << 16;
+    if (!bi || (uintptr_t)bi < 0x10000 || usage > 2 /* DIB_PAL_INDICES */) return false;
+    long long w, h; unsigned planes, bpp, clr = 0;
+    if (bi->biSize == 12) {
+        const WORD *c = (const WORD *)((const uint8_t *)bi + 4);
+        w = c[0]; h = c[1]; planes = c[2]; bpp = c[3];
+        d->compression = 0; d->core = true;
+    } else if (bi->biSize >= 40) {
+        w = bi->biWidth; h = bi->biHeight; planes = bi->biPlanes; bpp = bi->biBitCount;
+        d->compression = bi->biCompression; d->size_image = bi->biSizeImage; clr = bi->biClrUsed;
+    } else return false;
+    if (w <= 0 || !h) return false;
+    long long ah = h < 0 ? -h : h;
+    if (d->compression == 1 || d->compression == 2) {   /* BI_RLE8, BI_RLE4 */
+        if (!allow_rle || h < 0 || !d->size_image || bpp != (d->compression == 1 ? 8u : 4u)) return false;
+    } else {
+        if (!planes || !bpp) return false;
+        if (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24) { if (d->compression != 0) return false; }
+        else if (bpp == 16 || bpp == 32) { if (d->compression != 0 && d->compression != 3) return false; }
+        else return false;
     }
-}
-static bool read_masks(const BIH *bi, uint32_t m[3])
-{
-    if (bi->biCompression != 3) return false;
-    const uint8_t *t = bi->biSize >= 52 ? (const uint8_t *)bi + 40 : (const uint8_t *)bi + bi->biSize;
-    memcpy(m, t, 12);
+    unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
+    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride * (unsigned long long)ah > 0xFFFFFFFFull) return false;
+    if (usage == 2 && (bpp != 1 || d->compression != 0)) return false;
+    d->w = (int)w; d->h = (int)h; d->bpp = (int)bpp; d->stride = (int)stride;
+    const uint8_t *base = (const uint8_t *)bi;
+    if (d->compression == 3) {   /* the masks follow BITMAPINFOHEADER (inside V4/V5 headers) */
+        memcpy(d->masks, base + 40, 12);
+        d->bitfields = true;
+    }
+    size_t table = d->core ? 12 : std::max<size_t>(bi->biSize, d->compression == 3 ? 52 : 40);
+    int entry = usage == 1 ? 2 : usage == 2 ? 0 : d->core ? 3 : 4;
+    int colors = 0;
+    if (bpp <= 8) {
+        int max = 1 << bpp;
+        colors = clr ? (int)std::min<unsigned>(clr, (unsigned)max) : max;
+        const uint8_t *t = base + table;
+        if (usage == 2) { d->pal[0] = 0; d->pal[1] = 0xFFFFFF; }
+        else if (usage == 1) {
+            ensure_stock();   /* without a DC (a packed pattern brush): the default palette */
+            gdi_palette *p = static_cast<gdi_palette *>(gdi_get(dc ? dc->s.palette : stock[15], G_PAL));
+            if (!p || p->entries.empty()) return false;
+            size_t cnt = std::min<size_t>(p->entries.size(), (size_t)colors);
+            for (int i = 0; i < colors; i++) {
+                WORD idx; memcpy(&idx, t + i * 2, 2);
+                uint32_t e = p->entries[idx % cnt];
+                d->pal[i] = (e & 0xFF) << 16 | (e & 0xFF00) | ((e >> 16) & 0xFF);
+            }
+        } else for (int i = 0; i < colors; i++) d->pal[i] = t[i * entry] | (uint32_t)t[i * entry + 1] << 8 | (uint32_t)t[i * entry + 2] << 16;
+        d->ncolors = max;   /* the rest of the table is black */
+    }
+    d->info_size = table + (size_t)colors * entry;
     return true;
 }
-/* a temporary bitmap over application memory described by a BITMAPINFO (no copy) */
-static bool dib_view(const BIH *bi, UINT usage, const void *bits, gdi_bitmap *out)
+/* a temporary bitmap over application memory described by a parsed BITMAPINFO (no copy) */
+static void dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out)
 {
-    if (!bi || bi->biSize < 12 || !bits) return false;
-    LONG w = bi->biWidth, h = bi->biHeight;
-    if (bi->biSize == 12) { const WORD *core = (const WORD *)((const uint8_t *)bi + 4); w = core[0]; h = (int16_t)core[1]; }
-    if (w <= 0 || !h || !row_bits(bi->biBitCount) || (bi->biCompression != 0 && bi->biCompression != 3)) return false;
-    out->w = (int)w; out->h = (int)(h < 0 ? -h : h); out->bpp = bi->biBitCount;
-    out->stride = ((out->w * out->bpp + 31) / 32) * 4;
-    if (h < 0) { out->top = (uint8_t *)bits; out->pitch = out->stride; }
+    out->w = d.w; out->h = d.h < 0 ? -d.h : d.h; out->bpp = d.bpp; out->stride = d.stride;
+    if (d.h < 0) { out->top = (uint8_t *)bits; out->pitch = out->stride; }
     else { out->top = (uint8_t *)bits + (long)out->stride * (out->h - 1); out->pitch = -out->stride; }
-    if (bi->biSize > 12) read_palette(bi, usage, out->pal, &out->ncolors);
-    out->bitfields = read_masks(bi, out->masks);
+    memcpy(out->pal, d.pal, sizeof out->pal); out->ncolors = d.ncolors;
+    memcpy(out->masks, d.masks, sizeof out->masks); out->bitfields = d.bitfields;
+}
+static bool dib_view(const BIH *bi, UINT usage, gdi_dc *dc, const void *bits, gdi_bitmap *out)
+{
+    dib_info d;
+    if (!bits || !dib_parse(bi, usage, dc, false, &d)) return false;
+    dib_to_view(d, bits, out);
     return true;
 }
-static WINAPI HGDIOBJ tt_CreateDIBSection(HDC dc, const BIH *bi, UINT usage, void **bits, HANDLE section, DWORD offset)
+static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, void **bits, HANDLE section, DWORD offset)
 {
-    (void)dc;
     ensure_stock();
+    gdi_guard g;
     if (bits) *bits = nullptr;
-    if (!bi || bi->biSize < 40 || bi->biWidth <= 0 || !bi->biHeight || !row_bits(bi->biBitCount) || (bi->biCompression != 0 && bi->biCompression != 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    dib_info d;
+    if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc)) || !dib_parse(bi, usage, gdi_get_dc(hdc), false, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!d.core && bi->biPlanes != 1 && bi->biPlanes * bi->biBitCount > 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (d.bitfields && (!d.masks[0] || !d.masks[1] || !d.masks[2])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     gdi_bitmap *b = new gdi_bitmap(); b->type = G_BITMAP; b->dib = true;
-    b->w = bi->biWidth; b->h = bi->biHeight < 0 ? -bi->biHeight : bi->biHeight; b->bpp = bi->biBitCount;
-    b->stride = ((b->w * b->bpp + 31) / 32) * 4;
+    b->w = d.w; b->h = d.h < 0 ? -d.h : d.h; b->bpp = d.bpp; b->stride = d.stride;
     size_t n = (size_t)b->stride * b->h;
     uint8_t *mem = nullptr;
     if (section) {   /* a file mapping: map our own view of it */
@@ -474,19 +588,22 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC dc, const BIH *bi, UINT usage, voi
         b->map = mem; b->map_len = n ? n : 1;
     }
     b->mem = mem;
-    if (bi->biHeight < 0) { b->top = mem; b->pitch = b->stride; }
+    if (d.h < 0) { b->top = mem; b->pitch = b->stride; }
     else { b->top = mem + (long)b->stride * (b->h - 1); b->pitch = -b->stride; }
-    read_palette(bi, usage, b->pal, &b->ncolors);
-    b->bitfields = read_masks(bi, b->masks);
+    memcpy(b->pal, d.pal, sizeof b->pal); b->ncolors = d.ncolors;
+    memcpy(b->masks, d.masks, sizeof b->masks); b->bitfields = d.bitfields;
     if (bits) *bits = mem;
     return gdi_add(b);
 }
 static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, const void *bits, const BIH *bi, UINT usage)
 {
-    if (!bih) return nullptr;
-    LONG w = bih->biWidth, h = bih->biHeight < 0 ? -bih->biHeight : bih->biHeight;
-    if (bih->biSize == 12) { const WORD *core = (const WORD *)((const uint8_t *)bih + 4); w = core[0]; h = core[1]; }
-    HGDIOBJ hb = bih->biBitCount == 1 ? tt_CreateBitmap((int)w, (int)h, 1, 1, nullptr) : tt_CreateCompatibleBitmap(hdc ? hdc : nullptr, (int)w, (int)h);
+    if (!bih || (uintptr_t)bih < 0x10000) return nullptr;
+    LONG w, h; WORD bpp;
+    if (bih->biSize == 12) { const WORD *core = (const WORD *)((const uint8_t *)bih + 4); w = core[0]; h = core[1]; bpp = core[3]; }
+    else if (bih->biSize >= 40) { w = bih->biWidth; h = bih->biHeight == INT_MIN ? INT_MAX : bih->biHeight < 0 ? -bih->biHeight : bih->biHeight; bpp = bih->biBitCount; }
+    else return nullptr;
+    if (w < 0) return nullptr;
+    HGDIOBJ hb = bpp == 1 ? tt_CreateBitmap((int)w, (int)h, 1, 1, nullptr) : tt_CreateCompatibleBitmap(hdc ? hdc : nullptr, (int)w, (int)h);
     if (!hb) {   /* no DC: a display-compatible bitmap */
         ensure_stock();
         hb = gdi_add(new_bitmap((int)w, (int)h, 32));
@@ -495,7 +612,7 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
         gdi_guard g;
         gdi_bitmap view;
         gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
-        if (b && dib_view(bi, usage, bits, &view)) {
+        if (b && b != default_bitmap && dib_view(bi, usage, gdi_get_dc(hdc), bits, &view)) {
             int cw = std::min(view.w, b->w), ch = std::min(view.h, b->h);
             std::vector<uint32_t> px((size_t)cw * ch);
             bitmap_to32(&view, 0, 0, cw, ch, px.data(), cw);
@@ -505,98 +622,128 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
     }
     return hb;
 }
-/* GetDIBits: lines [start, start+n) counted from the bottom (bottom-up DIBs) or the top */
+/* GetDIBits: 'start' and 'n' count scan lines from the bottom of a bitmap with the DIB's height, for
+ * top-down DIBs too (Windows' mapping, see Wine's NtGdiGetDIBitsInternal); rows without a bitmap
+ * row become 0 */
 static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bits, BIH *bi, UINT usage)
 {
-    (void)hdc;
     gdi_guard g;
+    if (!bi || (uintptr_t)bi < 0x10000 || (bi->biSize != 12 && bi->biSize < 40)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bool core = bi->biSize == 12;
+    WORD *cw16 = core ? (WORD *)((uint8_t *)bi + 4) : nullptr;
+    long long w = core ? cw16[0] : bi->biWidth, h = core ? cw16[1] : bi->biHeight;
+    unsigned bpp = core ? cw16[3] : bi->biBitCount, planes = core ? cw16[2] : bi->biPlanes;
+    DWORD comp = core ? 0 : bi->biCompression;
+    if (usage > 1) return 0;
+    if (bits && (comp == 4 || comp == 5)) return 0;   /* BI_JPEG, BI_PNG */
+    gdi_dc *dc = gdi_get_dc(hdc);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
-    if (!b || !bi || bi->biSize < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!bits && !bi->biBitCount) {   /* describe the bitmap */
+    if (!b) return 0;
+    long long H = h < 0 ? -h : h;
+    if (!n || start >= H) bits = nullptr;
+    if (!bits && !bpp) {   /* describe the bitmap */
+        if (core) { cw16[0] = (WORD)b->w; cw16[1] = (WORD)b->h; cw16[2] = 1; cw16[3] = (WORD)b->bpp; return b->h; }
         bi->biWidth = b->w; bi->biHeight = b->h; bi->biPlanes = 1; bi->biBitCount = (WORD)b->bpp;
         bi->biCompression = b->bitfields ? 3 : 0; bi->biSizeImage = (DWORD)(b->stride * b->h);
         bi->biClrUsed = 0; bi->biClrImportant = 0; bi->biXPelsPerMeter = bi->biYPelsPerMeter = 0;
         if (b->bitfields && bi->biSize == 40) memcpy((uint8_t *)bi + 40, b->masks, 12);
         return b->h;
     }
-    if (!row_bits(bi->biBitCount)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    bool topdown = bi->biHeight < 0;
-    int h = topdown ? -bi->biHeight : bi->biHeight;
-    int stride = ((bi->biWidth * bi->biBitCount + 31) / 32) * 4;
-    if (bi->biSizeImage == 0 || bi->biCompression == 0) bi->biSizeImage = (DWORD)(stride * h);
+    if (w <= 0 || !h) return 0;
+    switch (comp) {
+    case 1: case 2:   /* BI_RLE8/4: only the size */
+        if (bpp != (comp == 1 ? 8u : 4u) || h < 0 || bits) return 0;
+        break;
+    case 3: if (bpp != 16 && bpp != 32) return 0; [[fallthrough]];
+    case 0:
+        if (n && !planes) return 0;
+        if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
+        break;
+    default: return 0;
+    }
+    unsigned long long stride64 = ((unsigned long long)w * bpp + 31) / 32 * 4;
+    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride64 * (unsigned long long)H > 0xFFFFFFFFull) return 0;
+    int stride = (int)stride64;
     /* the colour table the caller gets (and the target palette for <= 8 bpp) */
-    gdi_bitmap out; out.w = bi->biWidth; out.h = h; out.bpp = bi->biBitCount; out.stride = stride;
-    if (bi->biBitCount <= 8) {
-        uint8_t *t = (uint8_t *)bi + bi->biSize;
-        int nc = 1 << bi->biBitCount;
-        for (int i = 0; i < nc; i++) {
-            uint32_t c;
-            if (b->bpp == bi->biBitCount && b->ncolors) c = i < b->ncolors ? b->pal[i] : 0;
-            else if (bi->biBitCount == 1) c = i ? 0xFFFFFF : 0;
-            else if (bi->biBitCount == 4) { static const uint32_t vga[16] = { 0, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0x808080, 0xC0C0C0, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF }; c = vga[i]; }
-            else c = (uint32_t)((i >> 5) * 255 / 7) << 16 | (uint32_t)(((i >> 2) & 7) * 255 / 7) << 8 | (uint32_t)((i & 3) * 255 / 3);
-            out.pal[i] = c;
-            if (usage == 0) { t[i * 4] = (uint8_t)c; t[i * 4 + 1] = (uint8_t)(c >> 8); t[i * 4 + 2] = (uint8_t)(c >> 16); t[i * 4 + 3] = 0; }
-        }
+    gdi_bitmap out; out.w = (int)w; out.h = 1; out.bpp = (int)bpp; out.stride = stride;
+    if (bpp <= 8) {
+        int nc = 1 << bpp;
+        if ((int)bpp == b->bpp && b->ncolors && usage == 0) for (int i = 0; i < nc; i++) out.pal[i] = i < b->ncolors ? b->pal[i] & 0xFFFFFF : 0;
+        else if (bpp == 1 && b->bpp == 1 && usage == 0) { out.pal[0] = b->pal[0] & 0xFFFFFF; out.pal[1] = b->pal[1] & 0xFFFFFF; }
+        else default_color_table((int)bpp, out.pal);
         out.ncolors = nc;
-        bi->biClrUsed = 0;
-    } else if (bi->biCompression == 3) {
-        out.bitfields = read_masks(bi, out.masks);
-    } else if (bi->biBitCount == 16) { out.bitfields = false; }
+        uint8_t *t = (uint8_t *)bi + bi->biSize;
+        for (int i = 0; i < nc; i++) {
+            uint32_t c = out.pal[i];
+            if (usage == 1) { WORD idx = (WORD)i; memcpy(t + i * 2, &idx, 2); }   /* DIB_PAL_COLORS: indexes */
+            else if (core) { t[i * 3] = (uint8_t)c; t[i * 3 + 1] = (uint8_t)(c >> 8); t[i * 3 + 2] = (uint8_t)(c >> 16); }
+            else { t[i * 4] = (uint8_t)c; t[i * 4 + 1] = (uint8_t)(c >> 8); t[i * 4 + 2] = (uint8_t)(c >> 16); t[i * 4 + 3] = 0; }
+        }
+        if (!core) bi->biClrUsed = 0;
+    } else if (comp == 3) {
+        memcpy(out.masks, (uint8_t *)bi + 40, 12);
+        out.bitfields = true;
+    }
+    if (!core) { bi->biClrImportant = 0; if (comp == 0 || comp == 3) bi->biSizeImage = (DWORD)(stride64 * H); }
     if (!bits) return (int)std::min<UINT>(n, (UINT)b->h);
-    int lines = 0;
+    /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
+    long long lines = n, off;
+    if (h > 0) { lines = std::min<long long>(lines, H - start); off = 0; }
+    else { off = H - lines - start; if (off < 0) { off = 0; lines = H - start; } }
     std::vector<uint32_t> row((size_t)std::max(b->w, 1));
-    for (UINT i = 0; i < n; i++) {
-        int dib_line = (int)(start + i);                /* counted from the bottom (bottom-up) or top */
-        if (dib_line >= h || dib_line >= b->h) break;
-        int src_y = topdown ? dib_line : b->h - 1 - dib_line;
-        int dst_row = topdown ? (int)i : (int)i;        /* rows in the caller's buffer start at 'start' */
-        out.top = (uint8_t *)bits + (long)dst_row * stride; out.pitch = stride;
-        int cw = std::min(b->w, (int)bi->biWidth);
-        bitmap_to32(b, 0, src_y, cw, 1, row.data(), cw);
-        if (bi->biBitCount == 32 && b->bpp == 32) memcpy(out.top, row.data(), (size_t)cw * 4);   /* keep alpha */
-        else bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw);
-        lines++;
+    int cw = (int)std::min<long long>(b->w, w);
+    for (long long j = 0; j < lines; j++) {
+        long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
+        uint8_t *dst = (uint8_t *)bits + (h > 0 ? j : j) * (long long)stride;
+        if (src_y < 0 || src_y >= b->h) { memset(dst, 0, (size_t)stride); continue; }
+        out.top = dst; out.pitch = stride;
+        if (cw < w) memset(dst, 0, (size_t)stride);
+        if (bpp == 32 && b->bpp == 32 && !out.bitfields) memcpy(dst, b->top + src_y * b->pitch, (size_t)cw * 4);   /* keep alpha */
+        else { bitmap_to32(b, 0, (int)src_y, cw, 1, row.data(), cw); bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw); }
     }
     out.top = nullptr;
-    return lines;
+    return (int)lines;
 }
+/* SetDIBits: the inverse mapping of GetDIBits; lines past the DIB's height are not limited for
+ * top-down DIBs, as on Windows */
 static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const void *bits, const BIH *bi, UINT usage)
 {
-    (void)hdc;
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
-    gdi_bitmap view;
-    if (!b || !dib_view(bi, usage, bits, &view)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    bool topdown = bi->biHeight < 0;
-    /* 'bits' holds lines start..start+n-1; dib_view assumed a full image: rebase it */
-    int stride = view.stride, lines = 0;
+    dib_info d;
+    if (!dib_parse(bi, usage, gdi_get_dc(hdc), false, &d) || !bits) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (d.bitfields && (!d.masks[0] || !d.masks[1] || !d.masks[2])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!b) return 0;
+    if (usage == 2 && b->bpp != 1) return 0;
+    long long H = d.h < 0 ? -(long long)d.h : d.h, lines = n, off;
+    if (d.h > 0) { lines = std::min<long long>(lines, H - start); if (lines <= 0) return 0; off = 0; }
+    else off = H - lines - start;
+    gdi_bitmap view; dib_to_view(d, bits, &view);
+    view.pitch = d.stride;   /* the buffer holds 'lines' rows; walk them in memory order */
     std::vector<uint32_t> row((size_t)view.w);
-    for (UINT i = 0; i < n; i++) {
-        int line = (int)(start + i);
-        if (line >= view.h) break;
-        int y = topdown ? line : b->h - 1 - line;
+    int cw = std::min(view.w, b->w);
+    for (long long j = 0; j < lines; j++) {
+        /* buffer row j (memory order): bottom-up it is scan line start + j */
+        long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
         if (y < 0 || y >= b->h) continue;
-        gdi_bitmap one = view; one.top = (uint8_t *)bits + (long)i * stride; one.pitch = stride;
-        int cw = std::min(view.w, b->w);
+        gdi_bitmap one = view; one.top = (uint8_t *)bits + j * (long long)d.stride;
         bitmap_to32(&one, 0, 0, cw, 1, row.data(), cw);
-        bitmap_from32(b, 0, y, cw, 1, row.data(), cw);
+        bitmap_from32(b, 0, (int)y, cw, 1, row.data(), cw);
         one.top = nullptr;
-        lines++;
     }
     view.top = nullptr;
-    return lines;
+    return (int)lines;
 }
 static WINAPI UINT tt_GetDIBColorTable(HDC hdc, UINT start, UINT n, uint8_t *out);
 static WINAPI UINT tt_SetDIBColorTable(HDC hdc, UINT start, UINT n, const uint8_t *in);
 static WINAPI HGDIOBJ tt_CreateDIBPatternBrushPt(const void *packed, UINT usage)
 {
     ensure_stock();
-    const BIH *bi = (const BIH *)packed;
-    if (!bi || bi->biSize < 40) return nullptr;
-    const uint8_t *bits = dib_color_table(bi) + (size_t)dib_colors(bi) * (usage == 1 ? 2 : 4);
-    gdi_bitmap view;
-    if (!dib_view(bi, usage, bits, &view)) return nullptr;
+    gdi_guard g;
+    dib_info d;
+    if (usage > 1 || !dib_parse((const BIH *)packed, usage, nullptr, false, &d)) return nullptr;
+    gdi_bitmap view; dib_to_view(d, (const uint8_t *)packed + d.info_size, &view);
     gdi_brush *br = new_brush(5, 0, 0);
     br->pw = view.w; br->ph = view.h;
     br->pattern.resize((size_t)view.w * view.h);
@@ -614,6 +761,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
     gdi_guard g;
     gdi_obj *o = gdi_get(h);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (out && (uintptr_t)out < 0x10000) { tt_set_last_error(ERROR_NOACCESS); return 0; }   /* the first 64 KB are never mapped on Windows */
     switch (o->type) {
     case G_PEN: {
         gdi_pen *p = static_cast<gdi_pen *>(o);
@@ -1160,15 +1308,22 @@ static WINAPI int tt_GetDeviceCaps(HDC h, int idx) { gdi_guard g; gdi_dc *dc = g
 
 /* ------------------------------------------------------------------ drawing views and the span painter */
 
+/* the 32 bpp shadow of a bitmap of another depth; only 'shadow_valid' holds its pixels */
 static thread_local std::vector<uint32_t> shadow;
-bool gdi_begin(gdi_dc *dc, gdi_view *v)
+static thread_local RECT shadow_valid;
+bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need)
 {
     if (!dc || dc->kind == 3 || dc->kind == 4) return false;
     gdi_bitmap *b = dc->surface;
     if (!b || !b->top || b->w <= 0 || b->h <= 0) return false;
     if (b->bpp == 32) { v->px = (uint32_t *)b->top; v->pitch = b->pitch / 4; v->w = b->w; v->h = b->h; return true; }
-    shadow.resize((size_t)b->w * b->h);
-    bitmap_to32(b, 0, 0, b->w, b->h, shadow.data(), b->w);
+    if (shadow.size() < (size_t)b->w * b->h) shadow.resize((size_t)b->w * b->h);
+    RECT r = { 0, 0, b->w, b->h };
+    if (need) { r.left = std::max<LONG>(need->left, 0); r.top = std::max<LONG>(need->top, 0); r.right = std::min<LONG>(need->right, b->w); r.bottom = std::min<LONG>(need->bottom, b->h); }
+    if (r.right < r.left) r.right = r.left;
+    if (r.bottom < r.top) r.bottom = r.top;
+    shadow_valid = r;
+    if (r.right > r.left) bitmap_to32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.data() + (long)r.top * b->w + r.left, b->w);
     v->px = shadow.data(); v->pitch = b->w; v->w = b->w; v->h = b->h;
     return true;
 }
@@ -1176,10 +1331,23 @@ void gdi_end(gdi_dc *dc, const RECT *changed)
 {
     gdi_bitmap *b = dc->surface;
     RECT r = changed ? *changed : RECT{ 0, 0, b->w, b->h };
+    if (b->bpp != 32) {   /* only what gdi_begin converted goes back */
+        r.left = std::max(r.left, shadow_valid.left); r.top = std::max(r.top, shadow_valid.top);
+        r.right = std::min(r.right, shadow_valid.right); r.bottom = std::min(r.bottom, shadow_valid.bottom);
+    }
     r.left = std::max<LONG>(r.left, 0); r.top = std::max<LONG>(r.top, 0); r.right = std::min<LONG>(r.right, b->w); r.bottom = std::min<LONG>(r.bottom, b->h);
     if (r.left >= r.right || r.top >= r.bottom) return;
     if (b->bpp != 32 && shadow.size() >= (size_t)b->w * b->h)
         bitmap_from32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.data() + (long)r.top * b->w + r.left, b->w);
+    gdi_touched(dc, &r);
+}
+/* surface pixels changed without a view: presentation and SetBoundsRect */
+void gdi_touched(gdi_dc *dc, const RECT *changed)
+{
+    gdi_bitmap *b = dc->surface;
+    RECT r = *changed;
+    r.left = std::max<LONG>(r.left, 0); r.top = std::max<LONG>(r.top, 0); r.right = std::min<LONG>(r.right, b->w); r.bottom = std::min<LONG>(r.bottom, b->h);
+    if (r.left >= r.right || r.top >= r.bottom) return;
     gdi_mark_dirty(dc, r.left, r.top, r.right, r.bottom);
     if (dc->track_bounds) {
         RECT d = { r.left - dc->origin.x, r.top - dc->origin.y, r.right - dc->origin.x, r.bottom - dc->origin.y };
@@ -1269,12 +1437,13 @@ bool gdi_brush_paint(gdi_dc *dc, gdi_paint *p)
     *p = gdi_paint();
     p->rop2 = dc->s.rop2;
     p->org_x = dc->origin.x + dc->s.brush_org.x; p->org_y = dc->origin.y + dc->s.brush_org.y;
-    if (b->handle == stock[18]) { p->color = gdi_pixel(dc->s.dc_brush); return true; }
-    if (b->style == 0) { p->color = gdi_pixel(b->color); return true; }
+    if (b->handle == stock[18]) { p->color = gdi_dc_pixel(dc, dc->s.dc_brush, true); return true; }
+    if (b->style == 0) { p->color = gdi_dc_pixel(dc, b->color, true); return true; }
     if (b->style != 2 && (b->pw <= 0 || b->ph <= 0)) return false;
     p->solid = false; p->brush = b;
-    p->fg = b->style == 2 ? gdi_pixel(b->color) : gdi_pixel(dc->s.text);
-    p->bg = gdi_pixel(dc->s.bk);
+    p->fg = gdi_dc_pixel(dc, b->style == 2 ? b->color : dc->s.text, true);
+    p->bg = gdi_dc_pixel(dc, dc->s.bk, false);
+    if (b->mono && dc->surface && dc->surface->bpp == 1) { p->fg = dc->surface->pal[0] & 0xFFFFFF; p->bg = dc->surface->pal[1] & 0xFFFFFF; }   /* a mono pattern on a mono bitmap: its bits */
     p->bg_transparent = b->style == 2 && dc->s.bkmode == 1;
     return true;
 }
@@ -1284,7 +1453,7 @@ bool gdi_pen_paint(gdi_dc *dc, gdi_paint *p)
     if (!pen || (pen->style & 0xF) == 5) return false;
     *p = gdi_paint();
     p->rop2 = dc->s.rop2;
-    p->color = gdi_pixel(pen->handle == stock[19] ? dc->s.dc_pen : pen->color);
+    p->color = gdi_dc_pixel(dc, pen->handle == stock[19] ? dc->s.dc_pen : pen->color, true);
     return true;
 }
 static void paint_span(gdi_view *v, const gdi_paint *p, int y, int x0, int x1)
@@ -1401,9 +1570,31 @@ static WINAPI HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
     return old;
 }
 static WINAPI UINT tt_RealizePalette(HDC h) { return gdi_get_dc(h) ? 0 : (UINT)-1; }   /* 32 bpp: nothing to realise */
-static WINAPI UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n, DWORD *out) { (void)h; (void)start; (void)n; (void)out; return 0; }
+/* a true colour display has no system palette (0 entries), but Windows fills in the static colours
+ * (the first and last ten of the default palette, black between): 8 bit games copy them */
+static WINAPI UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n, DWORD *out)
+{
+    ensure_stock();
+    gdi_guard g;
+    if (!gdi_get_dc(h)) return 0;
+    gdi_palette *def = static_cast<gdi_palette *>(gdi_get(stock[15], G_PAL));
+    if (out && def && def->entries.size() >= 20)
+        for (UINT i = 0; i < n && start + i < 256 && start + i >= start; i++) {
+            UINT k = start + i;
+            out[i] = k < 10 ? def->entries[k] & 0xFFFFFF : k >= 246 ? def->entries[k - 236] & 0xFFFFFF : 0;
+        }
+    return 0;
+}
 static WINAPI UINT tt_GetSystemPaletteUse(HDC h) { (void)h; return 1; /* SYSPAL_STATIC */ }
-static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c) { return gdi_get_dc(h) ? c & 0xFFFFFF : 0xFFFFFFFF; }
+static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0xFFFFFFFF;
+    uint32_t px = gdi_dc_pixel(dc, c, false);
+    if (dc->surface && dc->surface->bpp <= 8 && dc->surface->ncolors) px = bitmap_repr(dc->surface, px);   /* what the bitmap can hold */
+    return gdi_colorref(px);
+}
 
 /* ------------------------------------------------------------------ the scanline rasteriser */
 
@@ -2153,100 +2344,239 @@ static inline uint32_t rop3(uint8_t rop, uint32_t P, uint32_t S, uint32_t D)
 }
 static bool rop_uses_src(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return ((r >> 2) ^ r) & 0x33; }
 static bool rop_uses_pat(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return ((r >> 4) ^ r) & 0x0F; }
-/* source pixels: a rectangle of a surface as 32 bpp, scaled to the destination size (nearest) */
-struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; };
-static void fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh, std::vector<uint32_t> &out, bool keep_alpha)
+/* source pixels for a blit. A 1:1 blit reads source rows directly (32 bpp sources without a copy);
+ * a stretch samples the source (nearest, or pixman's bilinear filter for HALFTONE). Every fetch
+ * covers only the destination area that is visible, never the whole rectangle the caller passed. */
+/* mono_ddb: a 1 bpp DDB source (no colour table) into a colour destination: 0 is the destination's
+ * text colour, 1 its background. to_mono: a source of another format into a 1 bpp DDB: what has the
+ * source DC's background colour (src_bk, as the source can hold it) becomes 1, the rest 0. */
+struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; bool to_mono; };
+/* nearest sampling of the destination pixels [ax0, ax1) x [ay0, ay1) (relative to a dw x dh rectangle) */
+static void fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
+                         int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out, bool keep_alpha)
 {
-    out.assign((size_t)dw * dh, 0);
+    int aw = ax1 - ax0, ah = ay1 - ay0;
+    out.assign((size_t)aw * ah, 0);
     const gdi_bitmap *b = s.b;
-    std::vector<uint32_t> row((size_t)b->w);
+    /* the source column of every destination column, once */
+    std::vector<int> cols((size_t)aw);
+    int cx0 = b->w, cx1 = -1;
+    for (int x = 0; x < aw; x++) {
+        int xx = (int)floor(sx + (ax0 + x + 0.5) * sw / dw);
+        cols[x] = xx;
+        if (xx >= 0 && xx < b->w) { cx0 = std::min(cx0, xx); cx1 = std::max(cx1, xx); }
+    }
+    if (cx1 < cx0) return;
+    std::vector<uint32_t> row((size_t)(cx1 - cx0 + 1));
     int last_y = -1;
-    for (int y = 0; y < dh; y++) {
-        int yy = (int)floor(sy + (y + 0.5) * sh / dh);
+    for (int y = 0; y < ah; y++) {
+        int yy = (int)floor(sy + (ay0 + y + 0.5) * sh / dh);
         if (yy < 0 || yy >= b->h) continue;
-        if (yy != last_y) { bitmap_to32(b, 0, yy, b->w, 1, row.data(), b->w); last_y = yy; }
-        uint32_t *o = out.data() + (size_t)y * dw;
-        for (int x = 0; x < dw; x++) {
-            int xx = (int)floor(sx + (x + 0.5) * sw / dw);
+        if (yy != last_y) { bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row.data(), 0); last_y = yy; }
+        uint32_t *o = out.data() + (size_t)y * aw;
+        for (int x = 0; x < aw; x++) {
+            int xx = cols[x];
             if (xx < 0 || xx >= b->w) continue;
-            uint32_t v = row[xx];
+            uint32_t v = row[xx - cx0];
             if (s.mono_ddb) v = (v & 0xFFFFFF) ? s.bk : s.text;   /* 0 = text colour, 1 = background */
             o[x] = keep_alpha ? v : v & 0xFFFFFF;
         }
     }
 }
-/* HALFTONE: a filtered scale (pixman bilinear) */
-static void fetch_filtered(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh, std::vector<uint32_t> &out)
+/* HALFTONE: a filtered scale (pixman bilinear) of the destination pixels [ax0, ax1) x [ay0, ay1) */
+static void fetch_filtered(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
+                           int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out)
 {
     const gdi_bitmap *b = s.b;
-    std::vector<uint32_t> full((size_t)b->w * b->h);
-    bitmap_to32(b, 0, 0, b->w, b->h, full.data(), b->w);
-    out.assign((size_t)dw * dh, 0);
-    pixman_image_t *src = pixman_image_create_bits(PIXMAN_x8r8g8b8, b->w, b->h, full.data(), b->w * 4);
-    pixman_image_t *dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, dw, dh, out.data(), dw * 4);
+    int aw = ax1 - ax0, ah = ay1 - ay0;
+    /* the source rows the filter reads (one extra on each side), as 32 bpp; 32 bpp sources directly */
+    int r0 = std::max(0, (int)floor(sy + ay0 * sh / dh) - 1), r1 = std::min(b->h, (int)ceil(sy + ay1 * sh / dh) + 1);
+    r0 = std::min(r0, b->h - 1); r1 = std::max(r1, r0 + 1);   /* outside the source: its edge, as the PAD repeat gives */
+    std::vector<uint32_t> part;
+    const uint32_t *bits; long stride;
+    if (b->bpp == 32 && b->pitch > 0) { bits = (const uint32_t *)(b->top + (long)r0 * b->pitch); stride = b->pitch; }
+    else { part.resize((size_t)b->w * (r1 - r0)); bitmap_to32(b, 0, r0, b->w, r1 - r0, part.data(), b->w); bits = part.data(); stride = (long)b->w * 4; }
+    out.assign((size_t)aw * ah, 0);
+    pixman_image_t *src = pixman_image_create_bits(PIXMAN_x8r8g8b8, b->w, r1 - r0, (uint32_t *)bits, (int)stride);
+    pixman_image_t *dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, aw, ah, out.data(), aw * 4);
     pixman_transform_t t;
     pixman_transform_init_scale(&t, pixman_double_to_fixed(sw / dw), pixman_double_to_fixed(sh / dh));
-    pixman_transform_translate(&t, nullptr, pixman_double_to_fixed(sx), pixman_double_to_fixed(sy));
+    pixman_transform_translate(&t, nullptr, pixman_double_to_fixed(sx), pixman_double_to_fixed(sy - r0));
     pixman_image_set_transform(src, &t);
     pixman_image_set_filter(src, PIXMAN_FILTER_BILINEAR, nullptr, 0);
     pixman_image_set_repeat(src, PIXMAN_REPEAT_PAD);
-    pixman_image_composite32(PIXMAN_OP_SRC, src, nullptr, dst, 0, 0, 0, 0, 0, 0, dw, dh);
+    pixman_image_composite32(PIXMAN_OP_SRC, src, nullptr, dst, ax0, ay0, 0, 0, 0, 0, aw, ah);
     pixman_image_unref(src); pixman_image_unref(dst);
 }
+/* the visible part of a destination rectangle (surface pixels): false when nothing is; else 'clip' is
+ * the DC's clip region (the caller finishes it) */
+static bool blit_area(gdi_dc *dc, int ox, int oy, int dw, int dh, pixman_region32_t *clip, RECT *area)
+{
+    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return false;
+    gdi_clip_region(dc, clip);
+    pixman_box32_t *e = pixman_region32_extents(clip);
+    long long a0 = std::max<long long>(ox, e->x1), b0 = std::max<long long>(oy, e->y1);
+    long long a1 = std::min<long long>((long long)ox + dw, e->x2), b1 = std::min<long long>((long long)oy + dh, e->y2);
+    if (a0 >= a1 || b0 >= b1) { pixman_region32_fini(clip); return false; }
+    *area = { (LONG)a0, (LONG)b0, (LONG)a1, (LONG)b1 };
+    return true;
+}
+/* a destination rectangle (x + w may not overflow) */
+static RECT blit_rect(int x, int y, int w, int h)
+{
+    auto sat = [](long long v) { return (LONG)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
+    return { x, y, sat((long long)x + w), sat((long long)y + h) };
+}
+static thread_local std::vector<uint32_t> blit_row;
 /* the common blit: destination rectangle in logical units of dc, source in surface pixels of src */
 static BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode)
 {
-    RECT lr = { x, y, x + w, y + h };
+    RECT lr = blit_rect(x, y, w, h);
     RECT d = gdi_rect_to_dev(dc, &lr);
     double dx0, dy0, dx1, dy1;
-    gdi_lp_to_dp(dc, x, y, &dx0, &dy0); gdi_lp_to_dp(dc, x + w, y + h, &dx1, &dy1);
+    gdi_lp_to_dp(dc, lr.left, lr.top, &dx0, &dy0); gdi_lp_to_dp(dc, lr.right, lr.bottom, &dx1, &dy1);
     bool flip_x = (dx1 < dx0) != (sw < 0), flip_y = (dy1 < dy0) != (sh < 0);
-    int dw = d.right - d.left, dh = d.bottom - d.top;
-    if (dw <= 0 || dh <= 0) return TRUE;
-    gdi_view v;
-    if (!gdi_begin(dc, &v)) return TRUE;
-    std::vector<uint32_t> s;
+    long long dwl = (long long)d.right - d.left, dhl = (long long)d.bottom - d.top;
+    if (dwl <= 0 || dhl <= 0 || !dc->surface || dc->kind == 3 || dc->kind == 4 || !dc->surface->top || dc->surface->w <= 0 || dc->surface->h <= 0) return TRUE;
+    int dw = (int)std::min<long long>(dwl, INT_MAX), dh = (int)std::min<long long>(dhl, INT_MAX);
+    long long oxl = (long long)d.left + dc->origin.x, oyl = (long long)d.top + dc->origin.y;
+    /* the destination area in surface pixels: the rectangle, the surface and the clip region */
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    pixman_box32_t *e = pixman_region32_extents(&clip);
+    long long a0 = std::max<long long>(oxl, e->x1), b0 = std::max<long long>(oyl, e->y1);
+    long long a1 = std::min<long long>(oxl + dw, e->x2), b1 = std::min<long long>(oyl + dh, e->y2);
+    double ax = 0, ay = 0, aw = 0, ah = 0;
+    bool scaled = false;
+    int sxi = 0, syi = 0;
     if (src) {
-        double ax = sw < 0 ? sx + sw : sx, ay = sh < 0 ? sy + sh : sy, aw = fabs(sw), ah = fabs(sh);
-        if (mode == 4 && (aw != dw || ah != dh) && !src->mono_ddb) fetch_filtered(*src, ax, ay, aw, ah, dw, dh, s);
-        else fetch_scaled(*src, ax, ay, aw, ah, dw, dh, s, (rop >> 16) == 0xCC);
-        if (flip_x || flip_y) {
-            std::vector<uint32_t> f(s.size());
-            for (int yy = 0; yy < dh; yy++) for (int xx = 0; xx < dw; xx++) f[(size_t)yy * dw + xx] = s[(size_t)(flip_y ? dh - 1 - yy : yy) * dw + (flip_x ? dw - 1 - xx : xx)];
-            s.swap(f);
+        ax = sw < 0 ? sx + sw : sx; ay = sh < 0 ? sy + sh : sy; aw = fabs(sw); ah = fabs(sh);
+        scaled = fabs(aw - dw) > 1e-6 || fabs(ah - dh) > 1e-6;
+        if (!scaled) {
+            /* a 1:1 blit leaves the destination alone where the source rectangle leaves the source
+             * bitmap, as Windows clips both rectangles */
+            sxi = (int)std::max(-1e9, std::min(1e9, floor(ax + 0.5))); syi = (int)std::max(-1e9, std::min(1e9, floor(ay + 0.5)));
+            long long lo_x = flip_x ? oxl + sxi + dw - src->b->w : oxl - sxi, lo_y = flip_y ? oyl + syi + dh - src->b->h : oyl - syi;
+            a0 = std::max(a0, lo_x); a1 = std::min(a1, lo_x + src->b->w);
+            b0 = std::max(b0, lo_y); b1 = std::min(b1, lo_y + src->b->h);
         }
     }
-    gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
+    if (a0 >= a1 || b0 >= b1) { pixman_region32_fini(&clip); return TRUE; }
+    int ox = (int)oxl, oy = (int)oyl;   /* within reach of the surface from here on */
+    RECT area = { (LONG)a0, (LONG)b0, (LONG)a1, (LONG)b1 };
     uint8_t r3 = (uint8_t)(rop >> 16);
-    pixman_region32_t clip; gdi_clip_region(dc, &clip);
-    int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
-    bool dst_mono = dc->surface->bpp == 1 && !dc->surface->dib;
-    int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
+    gdi_bitmap *db = dc->surface;
+    bool dst_mono = db->bpp == 1 && !db->dib;
+    bool same = src && src->b == db;
+    gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
+    int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
+    /* paletted 1:1 copies between paletted bitmaps map indexes, without going through 32 bpp */
+    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && !src->mono_ddb && !dst_mono && db->bpp == 8 && src->b->bpp <= 8) {
+        uint8_t map[256];
+        int nsrc = 1 << src->b->bpp;
+        for (int i = 0; i < nsrc; i++) map[i] = (uint8_t)gdi_pal_index(db, src->b->pal[i] & 0xFFFFFF);
+        const gdi_bitmap *sb = src->b;
+        for (int i = 0; i < n; i++) {
+            int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+            for (int yy = y0; yy < y1; yy++) {
+                uint8_t *drow = db->top + (long)yy * db->pitch;
+                const uint8_t *srow = sb->top + (long)(syi + yy - oy) * sb->pitch;
+                int s0 = sxi + x0 - ox;
+                if (sb->bpp == 8) for (int xx = x0; xx < x1; xx++) drow[xx] = map[srow[s0 + xx - x0]];
+                else for (int xx = x0, sx2 = s0; xx < x1; xx++, sx2++)
+                    drow[xx] = map[sb->bpp == 4 ? (srow[sx2 / 2] >> (sx2 & 1 ? 0 : 4)) & 15 : (srow[sx2 / 8] >> (7 - (sx2 & 7))) & 1];
+            }
+        }
+        pixman_region32_fini(&clip);
+        gdi_touched(dc, &area);
+        return TRUE;
+    }
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    /* stretched, flipped or overlapping sources: the visible part of the source first */
+    std::vector<uint32_t> s; int sax0 = 0, say0 = 0, saw = 0;
+    bool direct = src && !scaled && !flip_x && !flip_y && !same;
+    if (src && !direct) {
+        int rx0 = area.left - ox, ry0 = area.top - oy, rx1 = area.right - ox, ry1 = area.bottom - oy;
+        if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
+        if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
+        if (mode == 4 && scaled && !src->mono_ddb) fetch_filtered(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s);
+        else fetch_scaled(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, r3 == 0xCC);
+        sax0 = rx0; say0 = ry0; saw = rx1 - rx0;
+    }
+    bool convert = src && (src->mono_ddb || src->to_mono);
+    bool raw32 = direct && src->b->bpp == 32 && !convert;
+    if (blit_row.size() < (size_t)(area.right - area.left)) blit_row.resize((size_t)(area.right - area.left));
     for (int i = 0; i < n; i++) {
-        int x0 = std::max(ox, b[i].x1), y0 = std::max(oy, b[i].y1), x1 = std::min(ox + dw, b[i].x2), y1 = std::min(oy + dh, b[i].y2);
+        int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+        if (x0 >= x1) continue;
+        int cnt = x1 - x0;
         for (int yy = y0; yy < y1; yy++) {
-            uint32_t *row = v.px + (long)yy * v.pitch;
-            const uint32_t *sr = src ? s.data() + (size_t)(yy - oy) * dw - ox : nullptr;
-            for (int xx = x0; xx < x1; xx++) {
-                uint32_t S = sr ? sr[xx] : 0, P = 0;
-                if (src && dst_mono && !src->mono_ddb) S = (S & 0xFFFFFF) == src->src_bk ? 0xFFFFFF : 0;   /* colour to mono: the background becomes white */
-                if (has_pat) { uint32_t c; P = brush_px(&pat, xx, yy, &c) ? c : 0; }
-                row[xx] = r3 == 0xCC ? S : rop3(r3, P, S, row[xx]);
+            uint32_t *row = v.px + (long)yy * v.pitch + x0;
+            const uint32_t *S = nullptr;
+            if (direct) {
+                int sy2 = syi + yy - oy, sx2 = sxi + x0 - ox;
+                if (raw32) S = (const uint32_t *)(src->b->top + (long)sy2 * src->b->pitch) + sx2;
+                else {
+                    bitmap_to32(src->b, sx2, sy2, cnt, 1, blit_row.data(), 0);
+                    S = blit_row.data();
+                }
+            } else if (src) {
+                int ry = yy - oy; if (flip_y) ry = dh - 1 - ry;
+                const uint32_t *sr = s.data() + (size_t)(ry - say0) * saw;
+                if (!flip_x) S = sr + (x0 - ox - sax0);
+                else { for (int k = 0; k < cnt; k++) blit_row[k] = sr[dw - 1 - (x0 + k - ox) - sax0]; S = blit_row.data(); }
+            }
+            if (convert && direct) {   /* the fetches above did the mono DDB mapping already */
+                uint32_t *t = blit_row.data();
+                if (S != t) { memcpy(t, S, (size_t)cnt * 4); S = t; }
+                if (src->mono_ddb) for (int k = 0; k < cnt; k++) t[k] = (t[k] & 0xFFFFFF) ? src->bk : src->text;   /* 0 = text colour, 1 = background */
+            }
+            if (src && src->to_mono) {   /* colour to mono: the background becomes white */
+                uint32_t *t = blit_row.data();
+                for (int k = 0; k < cnt; k++) t[k] = (S[k] & 0xFFFFFF) == src->src_bk ? 0xFFFFFF : 0;
+                S = t;
+            }
+            if (r3 == 0xCC) { memcpy(row, S, (size_t)cnt * 4); continue; }
+            if (!has_pat && !src) {   /* BLACKNESS, WHITENESS, DSTINVERT, ... */
+                for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, row[k]);
+                continue;
+            }
+            if (has_pat && pat.solid) {
+                uint32_t P = pat.color;
+                if (r3 == 0xF0) { for (int k = 0; k < cnt; k++) row[k] = P; continue; }
+                if (S) for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, S[k] & 0xFFFFFF, row[k]);
+                else for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, 0, row[k]);
+                continue;
+            }
+            for (int k = 0; k < cnt; k++) {
+                uint32_t P = 0;
+                if (has_pat) { uint32_t c; P = brush_px(&pat, x0 + k, yy, &c) ? c : 0; }
+                row[k] = rop3(r3, P, S ? S[k] & 0xFFFFFF : 0, row[k]);
             }
         }
     }
     pixman_region32_fini(&clip);
-    RECT ch = { ox, oy, ox + dw, oy + dh };
-    gdi_end(dc, &ch);
+    gdi_end(dc, &area);
     return TRUE;
 }
 static bool source_of(gdi_dc *dst, gdi_dc *sdc, src_info *si)
 {
     if (!sdc->surface || sdc->kind == 3 || sdc->kind == 4) return false;
     si->b = sdc->surface; si->ox = sdc->origin.x; si->oy = sdc->origin.y;
-    si->mono_ddb = sdc->surface->bpp == 1 && !sdc->surface->dib && !(dst->surface && dst->surface->bpp == 1 && !dst->surface->dib);
-    si->text = gdi_pixel(dst->s.text); si->bk = gdi_pixel(dst->s.bk); si->src_bk = gdi_pixel(sdc->s.bk);
+    bool src_ddb1 = sdc->surface->bpp == 1 && !sdc->surface->dib, dst_ddb1 = dst->surface && dst->surface->bpp == 1 && !dst->surface->dib;
+    si->mono_ddb = src_ddb1 && !dst_ddb1;
+    si->to_mono = dst_ddb1 && !src_ddb1;   /* DDB to DDB copies the bits */
+    si->text = gdi_dc_pixel(dst, dst->s.text, false); si->bk = gdi_dc_pixel(dst, dst->s.bk, false);
+    si->src_bk = bitmap_repr(sdc->surface, gdi_dc_pixel(sdc, sdc->s.bk, false));
     return true;
+}
+/* StretchDIBits/SetDIBitsToDevice: into a 1 bpp DDB what has the DC's background colour becomes 1 */
+static src_info dib_source(gdi_dc *dc, const gdi_bitmap *view)
+{
+    src_info si = { view, 0, 0, false, 0, 0, 0, false };
+    si.to_mono = dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
+    si.src_bk = bitmap_repr(view, gdi_dc_pixel(dc, dc->s.bk, false));
+    return si;
 }
 static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
 {
@@ -2348,21 +2678,23 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
     int dw = d.right - d.left, dh = d.bottom - d.top;
     if (dw <= 0 || dh <= 0) return TRUE;
+    int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
+    pixman_region32_t clip; RECT area;
+    if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
     gdi_view v;
-    if (!gdi_begin(dc, &v)) return TRUE;
+    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
     std::vector<uint32_t> s;
-    fetch_scaled(si, ax, ay, sw, sh, dw, dh, s, true);
+    int aw = area.right - area.left;
+    fetch_scaled(si, ax, ay, sw, sh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, true);
     uint32_t ca = bf.SourceConstantAlpha;
     bool per_pixel = bf.AlphaFormat & 1;   /* AC_SRC_ALPHA: premultiplied source */
     if (!per_pixel && si.b->bpp != 32) for (uint32_t &p : s) p |= 0xFF000000;
-    pixman_region32_t clip; gdi_clip_region(dc, &clip);
-    int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
     for (int i = 0; i < n; i++) {
-        int x0 = std::max(ox, b[i].x1), y0 = std::max(oy, b[i].y1), x1 = std::min(ox + dw, b[i].x2), y1 = std::min(oy + dh, b[i].y2);
+        int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
         for (int yy = y0; yy < y1; yy++) {
             uint32_t *row = v.px + (long)yy * v.pitch;
-            const uint32_t *sr = s.data() + (size_t)(yy - oy) * dw - ox;
+            const uint32_t *sr = s.data() + (size_t)(yy - area.top) * aw - area.left;
             for (int xx = x0; xx < x1; xx++) {
                 /* out = src * ca + dst * (1 - src_alpha * ca); without AC_SRC_ALPHA the source is opaque */
                 uint32_t S = sr[xx], D = row[xx], o = 0;
@@ -2377,8 +2709,7 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
         }
     }
     pixman_region32_fini(&clip);
-    RECT ch = { ox, oy, ox + dw, oy + dh };
-    gdi_end(dc, &ch);
+    gdi_end(dc, &area);
     return TRUE;
 }
 static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
@@ -2390,24 +2721,26 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
     RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
     int dw = d.right - d.left, dh = d.bottom - d.top;
-    gdi_view v;
-    if (dw <= 0 || dh <= 0 || !gdi_begin(dc, &v)) return TRUE;
-    std::vector<uint32_t> s;
-    fetch_scaled(si, ax + si.ox, ay + si.oy, sw, sh, dw, dh, s, false);
-    uint32_t k = gdi_pixel(key);
-    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    if (dw <= 0 || dh <= 0) return TRUE;
     int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
+    pixman_region32_t clip; RECT area;
+    if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    std::vector<uint32_t> s;
+    int aw = area.right - area.left;
+    fetch_scaled(si, ax + si.ox, ay + si.oy, sw, sh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, false);
+    uint32_t k = gdi_pixel(key);
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
     for (int i = 0; i < n; i++) {
-        int x0 = std::max(ox, b[i].x1), y0 = std::max(oy, b[i].y1), x1 = std::min(ox + dw, b[i].x2), y1 = std::min(oy + dh, b[i].y2);
+        int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
         for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
-            uint32_t S = s[(size_t)(yy - oy) * dw + (xx - ox)];
+            uint32_t S = s[(size_t)(yy - area.top) * aw + (xx - area.left)];
             if ((S & 0xFFFFFF) != k) v.px[(long)yy * v.pitch + xx] = S;
         }
     }
     pixman_region32_fini(&clip);
-    RECT ch = { ox, oy, ox + dw, oy + dh };
-    gdi_end(dc, &ch);
+    gdi_end(dc, &area);
     return TRUE;
 }
 /* GradientFill (msimg32/gdi32 GdiGradientFill): rectangles shaded left to right (GRADIENT_FILL_RECT_H)
@@ -2504,12 +2837,12 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
-    gdi_bitmap view;
     if (dc && dc->mf && bi) { tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop); return abs(sh); }
-    if (!dc || !dib_view(bi, usage, bits, &view)) { view.top = nullptr; return 0; }
-    src_info si = { &view, 0, 0, false, 0, 0, 0 };
-    bool bottom_up = bi->biHeight > 0;
-    double top_y = bottom_up ? view.h - sy - sh : sy;
+    dib_info d;
+    if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
+    gdi_bitmap view; dib_to_view(d, bits, &view);
+    src_info si = dib_source(dc, &view);
+    double top_y = d.h > 0 ? (double)view.h - sy - sh : sy;
     blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
     view.top = nullptr;
     return sh;
@@ -2518,21 +2851,19 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
-    if (!dc || !bi || !bits) return 0;
+    dib_info d;
+    if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
+    if (!lines) return 0;
     /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for bottom-up DIBs) */
-    BIH part = *bi;
-    bool bottom_up = bi->biHeight > 0;
-    int full_h = bottom_up ? bi->biHeight : -bi->biHeight;
-    part.biHeight = bottom_up ? (LONG)lines : -(LONG)lines;
-    std::vector<uint8_t> info(bi->biSize + 256 * 4 + 12);
-    memcpy(info.data(), bi, std::min<size_t>(info.size(), bi->biSize + (size_t)dib_colors(bi) * (usage == 1 ? 2 : 4) + (bi->biCompression == 3 ? 12 : 0)));
-    memcpy(info.data(), &part, sizeof part);
-    gdi_bitmap view;
-    if (!dib_view((const BIH *)info.data(), usage, bits, &view)) { view.top = nullptr; return 0; }
-    src_info si = { &view, 0, 0, false, 0, 0, 0 };
+    bool bottom_up = d.h > 0;
+    if (bottom_up) { if (start >= (UINT)d.h) return 0; lines = std::min<UINT>(lines, (UINT)d.h - start); }
+    if (lines > 0x7FFFFFFF) return 0;
+    dib_info part = d; part.h = bottom_up ? (int)lines : -(int)lines;
+    gdi_bitmap view; dib_to_view(part, bits, &view);
+    src_info si = dib_source(dc, &view);
     /* the source rectangle inside the partial image */
-    double top_y = bottom_up ? (double)((int)start + (int)lines) - sy - (int)h : sy - (int)start;
-    (void)full_h;
+    double top_y = bottom_up ? (double)start + lines - sy - (double)h : (double)sy - start;
+    if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
     blit(dc, x, y, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
     view.top = nullptr;
     return (int)lines;
@@ -2554,18 +2885,22 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return 0xFFFFFFFF;
     if (dc->mf) { tt_mf_pixel(dc, x, y, c); return c; }
-    gdi_view v;
-    if (!gdi_begin(dc, &v)) return 0xFFFFFFFF;
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
+    RECT ch = { px, py, px + 1, py + 1 };
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &ch)) return 0xFFFFFFFF;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
-    gdi_paint p; p.color = gdi_pixel(c); p.rop2 = 13;
+    gdi_paint p; p.color = gdi_dc_pixel(dc, c, false); p.rop2 = 13;
     bool in = pixman_region32_contains_point(&clip, px, py, nullptr);
     gdi_paint_pixel(&v, &clip, &p, px, py);
     pixman_region32_fini(&clip);
-    RECT ch = { px, py, px + 1, py + 1 };
-    gdi_end(dc, in ? &ch : nullptr);
-    return in ? c & 0xFFFFFF : 0xFFFFFFFF;
+    if (!in) return 0xFFFFFFFF;
+    gdi_end(dc, &ch);
+    /* the colour the pixel got: the nearest one the bitmap can hold */
+    if (dc->surface->bpp == 32) return gdi_colorref(p.color);
+    uint32_t got; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
+    return gdi_colorref(got);
 }
 static WINAPI BOOL tt_SetPixelV(HDC h, int x, int y, COLORREF c) { return tt_SetPixel(h, x, y, c) != 0xFFFFFFFF; }
 static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
@@ -2618,6 +2953,7 @@ static WINAPI UINT tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t 
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8 || !in) return 0;
     UINT c = 0, max = 1u << dc->surface->bpp;
+    dc->surface->inv_key.clear(); dc->surface->inv_idx.clear();
     for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = in[c * 4] | (uint32_t)in[c * 4 + 1] << 8 | (uint32_t)in[c * 4 + 2] << 16;
     if ((int)(start + c) > dc->surface->ncolors) dc->surface->ncolors = (int)(start + c);
     return c;

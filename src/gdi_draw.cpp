@@ -152,7 +152,7 @@ void stroke(gdi_dc *dc, painter &pt, const figures &figs)
     gdi_paint pen;
     if (pi.null || !gdi_pen_paint(dc, &pen)) return;
     if (!pi.cosmetic) { wide_stroke(pt, pen, pi, figs); return; }
-    gdi_paint gap; gap.color = gdi_pixel(dc->s.bk); gap.rop2 = dc->s.rop2;
+    gdi_paint gap; gap.color = gdi_dc_pixel(dc, dc->s.bk, false); gap.rop2 = dc->s.rop2;
     const gdi_paint *gp = dc->s.bkmode == 2 && !pi.dashes.empty() ? &gap : nullptr;
     for (const figure &f : figs) {
         size_t n = f.x.size();

@@ -45,6 +45,7 @@ struct gdi_bitmap : gdi_obj {
     SIZE dim = {};             /* SetBitmapDimensionEx */
     struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
     bool window_surface = false;
+    std::vector<uint32_t> inv_key; std::vector<uint8_t> inv_idx;   /* gdi_pal_index's cache */
 };
 
 struct gdi_pen : gdi_obj {
@@ -145,10 +146,15 @@ struct gdi_guard { gdi_guard() { gdi_lock(); } ~gdi_guard() { gdi_unlock(); } };
 
 /* ---- 32 bpp drawing views */
 struct gdi_view { uint32_t *px; long pitch; int w, h; };   /* pitch in pixels, signed */
-bool gdi_begin(gdi_dc *dc, gdi_view *v);     /* false: nothing to draw on */
+/* false: nothing to draw on. For bitmaps of other depths only 'need' (surface pixels, NULL: all) is
+ * converted: draw and report changes only inside it */
+bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need = nullptr);
 void gdi_end(gdi_dc *dc, const RECT *changed_dev);   /* changed area in surface pixels (NULL: all) */
+void gdi_touched(gdi_dc *dc, const RECT *changed);   /* surface pixels changed directly, without a view */
+int gdi_pal_index(gdi_bitmap *b, uint32_t px);       /* the nearest colour table index of a 0x00RRGGBB pixel */
 uint32_t gdi_pixel(COLORREF c);              /* COLORREF -> 0x00RRGGBB */
 COLORREF gdi_colorref(uint32_t px);
+uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg);   /* a COLORREF as the DC's surface gets it (fg: pens, brushes, text) */
 
 /* ---- coordinates */
 void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy);

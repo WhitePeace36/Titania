@@ -385,6 +385,193 @@ static void test_text_counts(void)
     DeleteEnhMetaFile(emf);
     DeleteDC(dc); DeleteObject(bm);
 }
+
+/* ---- blits: clipping to the source, huge rectangles, overlap, paletted and 16 bpp bitmaps ---- */
+static HBITMAP dib_bpp(HDC *dc, int w, int h, int bpp, const RGBQUAD *pal, int ncolors, void **bits)
+{
+    struct { BITMAPINFOHEADER h; RGBQUAD c[256]; } bi = { 0 };
+    bi.h.biSize = sizeof bi.h; bi.h.biWidth = w; bi.h.biHeight = -h; bi.h.biPlanes = 1; bi.h.biBitCount = bpp;
+    if (pal) memcpy(bi.c, pal, ncolors * sizeof *pal);
+    HBITMAP bm = CreateDIBSection(NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS, bits, NULL, 0);
+    *dc = CreateCompatibleDC(NULL); SelectObject(*dc, bm);
+    return bm;
+}
+static void test_blits(void)
+{
+    HDC d, s; HBITMAP db, sb;
+    DWORD *dp = dib(&d, &db, 16, 16, TRUE), *sp = dib(&s, &sb, 8, 8, TRUE);
+    clear(dp, 256, 0x123456); clear(sp, 64, 0xFF0000);
+    /* a 1:1 blit whose source leaves the source bitmap: those destination pixels stay (they became black) */
+    CHECK(BitBlt(d, 0, 0, 16, 16, s, -4, -4, SRCCOPY));
+    CHECK(PX(dp, 16, 3, 3) == 0x123456 && PX(dp, 16, 4, 4) == 0xFF0000 && PX(dp, 16, 11, 11) == 0xFF0000 && PX(dp, 16, 12, 12) == 0x123456 && PX(dp, 16, 15, 0) == 0x123456);
+    /* huge rectangles only touch what is visible (they allocated width x height pixels and crashed) */
+    clear(dp, 256, 0);
+    SelectObject(d, GetStockObject(WHITE_BRUSH));
+    CHECK(PatBlt(d, -1000000, -1000000, 0x7FFFFFFF, 0x7FFFFFFF, PATCOPY) && PX(dp, 16, 0, 0) == 0xFFFFFF && PX(dp, 16, 15, 15) == 0xFFFFFF);
+    CHECK(BitBlt(d, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF, s, 0, 0, SRCCOPY) && PX(dp, 16, 7, 7) == 0xFF0000 && PX(dp, 16, 8, 8) == 0xFFFFFF);
+    CHECK(StretchBlt(d, 0, 0, 0x40000000, 0x40000000, s, 0, 0, 8, 8, SRCCOPY) && PX(dp, 16, 15, 15) == 0xFF0000);
+    /* overlapping blits within one bitmap (scrolling), both directions */
+    for (int i = 0; i < 256; i++) dp[i] = i;
+    CHECK(BitBlt(d, 1, 1, 15, 15, d, 0, 0, SRCCOPY) && PX(dp, 16, 1, 1) == 0 && PX(dp, 16, 15, 15) == 14 * 16 + 14 && PX(dp, 16, 5, 9) == 8 * 16 + 4);
+    for (int i = 0; i < 256; i++) dp[i] = i;
+    CHECK(BitBlt(d, 0, 0, 15, 15, d, 1, 1, SRCCOPY) && PX(dp, 16, 0, 0) == 17 && PX(dp, 16, 14, 14) == 255 && PX(dp, 16, 15, 15) == 255);
+    /* mirrored 1:1 StretchBlt */
+    for (int i = 0; i < 64; i++) sp[i] = i;
+    CHECK(StretchBlt(d, 8, 0, -8, 8, s, 0, 0, 8, 8, SRCCOPY) && PX(dp, 16, 7, 0) == 0 && PX(dp, 16, 0, 0) == 7 && PX(dp, 16, 0, 3) == 31);
+    /* 8 bpp to 8 bpp maps colours, not indexes; 32 to 8 the nearest entry; 16 bpp keeps 5 bits */
+    RGBQUAD p1[4] = { { 0, 0, 0 }, { 0, 0, 255 }, { 0, 255, 0 }, { 255, 0, 0 } }, p2[4] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 0, 0, 0 } };
+    HDC a8, b8, c16; BYTE *ab, *bb; WORD *cb;
+    HBITMAP a8b = dib_bpp(&a8, 8, 2, 8, p1, 4, (void **)&ab), b8b = dib_bpp(&b8, 8, 2, 8, p2, 4, (void **)&bb), c16b = dib_bpp(&c16, 8, 2, 16, NULL, 0, (void **)&cb);
+    for (int i = 0; i < 8; i++) ab[i] = (BYTE)(i & 3);
+    CHECK(BitBlt(b8, 0, 0, 8, 1, a8, 0, 0, SRCCOPY));
+    CHECK(bb[0] == 3 && bb[1] == 2 && bb[2] == 1 && bb[3] == 0 && bb[8] == 0);   /* black, red, green, blue; row 1 untouched */
+    clear(dp, 256, 0x00FF01);
+    CHECK(BitBlt(b8, 0, 1, 8, 1, d, 0, 0, SRCCOPY) && bb[8] == 1 && bb[15] == 1);
+    clear(dp, 256, 0x10FF08);
+    CHECK(BitBlt(c16, 0, 0, 8, 1, d, 0, 0, SRCCOPY) && cb[0] == ((0x10 >> 3) << 10 | 31 << 5 | 1) && cb[8] == 0);
+    CHECK(BitBlt(d, 0, 0, 8, 1, c16, 0, 0, SRCCOPY) && PX(dp, 16, 0, 0) == 0x10FF08 && PX(dp, 16, 0, 1) == 0x10FF08);
+    CHECK(SetPixel(b8, 1, 1, RGB(250, 0, 0)) == RGB(255, 0, 0) && bb[9] == 2);   /* SetPixel returns the colour set */
+    CHECK(GetNearestColor(b8, RGB(0, 200, 30)) == RGB(0, 255, 0) && GetNearestColor(d, RGB(1, 2, 3)) == RGB(1, 2, 3));
+    DeleteDC(a8); DeleteDC(b8); DeleteDC(c16); DeleteObject(a8b); DeleteObject(b8b); DeleteObject(c16b);
+    DeleteDC(d); DeleteDC(s); DeleteObject(db); DeleteObject(sb);
+}
+
+/* ---- 1 bpp bitmaps: masks for transparency, as Windows maps colours to and from them ---- */
+static void test_mono(void)
+{
+    static const WORD pattern[8] = { 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa };
+    HDC m = CreateCompatibleDC(NULL), src = CreateCompatibleDC(NULL);
+    HBITMAP mono = CreateBitmap(16, 8, 1, 1, NULL), pat = CreateBitmap(16, 8, 1, 1, pattern);
+    SelectObject(m, mono); SelectObject(src, pat);
+    WORD bits[8];
+    /* DDB to DDB copies the bits whatever the colours (white text on black made them inverted) */
+    SetTextColor(src, RGB(255, 255, 255)); SetBkColor(src, RGB(0, 0, 0));
+    SetTextColor(m, RGB(255, 255, 255)); SetBkColor(m, RGB(0, 0, 0));
+    CHECK(BitBlt(m, 0, 0, 16, 8, src, 0, 0, SRCCOPY) && GetBitmapBits(mono, sizeof bits, bits) == sizeof bits && bits[0] == 0x5555 && bits[1] == 0xaaaa);
+    /* a mono pattern brush on a mono bitmap: its bits too */
+    HBRUSH br = CreatePatternBrush(pat), old = SelectObject(m, br);
+    CHECK(PatBlt(m, 0, 0, 16, 8, PATCOPY) && GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0x5555);
+    DeleteObject(SelectObject(m, old));
+    /* colour to mono: the source DC's background colour becomes 1, everything else 0 */
+    HDC c; HBITMAP cb; DWORD *cp = dib(&c, &cb, 16, 8, TRUE);
+    for (int i = 0; i < 128; i++) cp[i] = (i & 1) ? 0x00FF00 : 0xFF00FF;
+    SetBkColor(c, RGB(0, 255, 0));
+    CHECK(BitBlt(m, 0, 0, 16, 8, c, 0, 0, SRCCOPY) && GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0x5555);
+    SetBkColor(c, RGB(255, 0, 255));
+    CHECK(BitBlt(m, 0, 0, 16, 8, c, 0, 0, SRCCOPY) && GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0xaaaa);
+    /* a mono DIB section into a DDB: 1 where the index is the one of the source DC's background */
+    RGBQUAD t[2] = { { 0xf0, 0xff, 0xff }, { 0, 0, 0x20 } };
+    HDC md; BYTE *mb; HBITMAP mdb = dib_bpp(&md, 16, 8, 1, t, 2, (void **)&mb);
+    memset(mb, 0x55, 32);
+    SetBkColor(md, RGB(0, 0, 0));    /* nearest entry 1 */
+    CHECK(BitBlt(m, 0, 0, 16, 8, md, 0, 0, SRCCOPY) && GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0x5555);
+    SetBkColor(md, RGB(255, 255, 255));   /* nearest entry 0 */
+    CHECK(BitBlt(m, 0, 0, 16, 8, md, 0, 0, SRCCOPY) && GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0xaaaa);
+    /* mono to colour: 0 is the destination's text colour, 1 its background */
+    SetTextColor(c, RGB(1, 2, 3)); SetBkColor(c, RGB(4, 5, 6));
+    CHECK(BitBlt(c, 0, 0, 16, 8, src, 0, 0, SRCCOPY) && PX(cp, 16, 0, 0) == 0x010203 && PX(cp, 16, 1, 0) == 0x040506);
+    /* pens on a mono bitmap: an exact table colour is itself, others the opposite of the background */
+    SetBkColor(m, RGB(255, 255, 255));
+    HPEN red = CreatePen(PS_SOLID, 1, RGB(255, 0, 0)), oldp = SelectObject(m, red);
+    PatBlt(m, 0, 0, 16, 8, WHITENESS);
+    MoveToEx(m, 0, 0, NULL); LineTo(m, 16, 0);
+    CHECK(GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0 && bits[1] == 0xffff);
+    HPEN grey = CreatePen(PS_SOLID, 1, RGB(200, 200, 200));
+    DeleteObject(SelectObject(m, grey));
+    SetBkColor(m, RGB(200, 200, 200));   /* the pen has the background colour: it takes the background's entry (white) */
+    PatBlt(m, 0, 0, 16, 8, BLACKNESS);
+    MoveToEx(m, 0, 0, NULL); LineTo(m, 16, 0);
+    CHECK(GetBitmapBits(mono, sizeof bits, bits) && bits[0] == 0xffff && bits[1] == 0);
+    DeleteObject(SelectObject(m, oldp));
+    /* SetPixel/GetNearestColor give the colour the bitmap holds */
+    CHECK(SetPixel(m, 0, 0, RGB(200, 200, 200)) == RGB(255, 255, 255) && SetPixel(m, 1, 0, RGB(40, 0, 0)) == 0);
+    CHECK(GetNearestColor(m, RGB(200, 200, 200)) == RGB(255, 255, 255) && GetNearestColor(m, RGB(1, 100, 1)) == 0);
+    /* PALETTEINDEX through the DC's palette (entry 0 out of range), DIBINDEX through the colour table */
+    CHECK(SetPixel(c, 0, 0, PALETTEINDEX(1)) == RGB(0x80, 0, 0) && PX(cp, 16, 0, 0) == 0x800000);
+    CHECK(SetPixel(c, 0, 0, PALETTEINDEX(300)) == 0 && SetPixel(c, 0, 0, DIBINDEX(1)) == 0);
+    CHECK(SetPixel(md, 0, 0, DIBINDEX(1)) == RGB(0x20, 0, 0) && (mb[0] & 0x80));
+    DeleteDC(md); DeleteObject(mdb); DeleteDC(c); DeleteObject(cb);
+    DeleteDC(m); DeleteDC(src); DeleteObject(mono); DeleteObject(pat);
+}
+
+/* ---- BITMAPINFO checking and the DIB functions' row mapping ---- */
+static void test_dib_info(void)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    struct { BITMAPINFOHEADER h; RGBQUAD c[256]; } bi = { 0 };
+    void *bits;
+    bi.h.biSize = sizeof bi.h; bi.h.biWidth = 4; bi.h.biHeight = 4; bi.h.biPlanes = 1; bi.h.biBitCount = 32;
+    /* overflowing sizes, negative widths, bad depths and compressions fail (sizes overflowed int) */
+    bi.h.biWidth = 0x7FFFFFFF;
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    bi.h.biWidth = 70000; bi.h.biHeight = 70000;
+    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0));
+    bi.h.biWidth = -2; bi.h.biHeight = 2;
+    DWORD data[64] = { 0 };
+    HBITMAP b32 = CreateBitmap(4, 4, 1, 32, NULL);
+    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0));
+    CHECK(!SetDIBits(dc, b32, 0, 1, data, (BITMAPINFO *)&bi, DIB_RGB_COLORS));
+    CHECK(!GetDIBits(dc, b32, 0, 2, data, (BITMAPINFO *)&bi, DIB_RGB_COLORS));   /* wrote before the buffer */
+    CHECK(!SetDIBitsToDevice(dc, 0, 0, 1, 1, 0, 0, 0, 1, data, (BITMAPINFO *)&bi, DIB_RGB_COLORS));
+    bi.h.biWidth = 2; bi.h.biBitCount = 24; bi.h.biCompression = BI_BITFIELDS;
+    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0));
+    bi.h.biBitCount = 32; bi.h.biCompression = BI_RGB;
+    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_PAL_COLORS + 1, &bits, NULL, 0));
+    CHECK(!GetDIBits(NULL, b32, 0, 2, data, (BITMAPINFO *)&bi, DIB_RGB_COLORS) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a DC is required */
+    /* a BITMAPCOREHEADER: WORD sizes and an RGBTRIPLE colour table (read as a BITMAPINFOHEADER before) */
+    struct { BITMAPCOREHEADER h; RGBTRIPLE c[2]; } core = { { sizeof(BITMAPCOREHEADER), 8, 2, 1, 1 }, { { 0, 0, 255 }, { 255, 0, 0 } } };
+    HDC t; HBITMAP tb; DWORD *tp = dib(&t, &tb, 8, 2, TRUE);
+    BYTE cbits[8] = { 0xF0, 0, 0, 0, 0x0F, 0, 0, 0 };   /* bottom-up: row 0 is the bottom one */
+    CHECK(SetDIBitsToDevice(t, 0, 0, 8, 2, 0, 0, 0, 2, cbits, (BITMAPINFO *)&core, DIB_RGB_COLORS) == 2);
+    CHECK(PX(tp, 8, 0, 1) == 0x0000FF && PX(tp, 8, 4, 1) == 0xFF0000 && PX(tp, 8, 0, 0) == 0xFF0000 && PX(tp, 8, 7, 0) == 0x0000FF);
+    CHECK(StretchDIBits(t, 0, 0, 8, 2, 0, 0, 8, 2, cbits, (BITMAPINFO *)&core, DIB_RGB_COLORS, NOTSRCCOPY) && PX(tp, 8, 0, 1) == 0xFFFF00);
+    /* DIB_PAL_COLORS: indexes into the DC's palette */
+    struct { WORD ver, n; PALETTEENTRY e[2]; } lp = { 0x300, 2, { { 10, 20, 30, 0 }, { 40, 50, 60, 0 } } };
+    HPALETTE pal = CreatePalette((LOGPALETTE *)&lp), oldpal = SelectPalette(t, pal, FALSE);
+    struct { BITMAPINFOHEADER h; WORD idx[2]; } pc = { { sizeof(BITMAPINFOHEADER), 8, -1, 1, 1, BI_RGB }, { 1, 2 } };   /* 2 wraps to 0 */
+    BYTE pbits[4] = { 0x0F };
+    CHECK(SetDIBitsToDevice(t, 0, 0, 8, 1, 0, 0, 0, 1, pbits, (BITMAPINFO *)&pc, DIB_PAL_COLORS) == 1);
+    CHECK(PX(tp, 8, 0, 0) == 0x28323C && PX(tp, 8, 7, 0) == 0x0A141E);
+    SelectPalette(t, oldpal, FALSE); DeleteObject(pal);
+    /* GetDIBits of a top-down DIB counts lines from the bottom too; missing rows are 0 */
+    HBITMAP b4 = CreateBitmap(1, 4, 1, 32, NULL); HDC m4 = CreateCompatibleDC(NULL); HGDIOBJ old4 = SelectObject(m4, b4);
+    for (int y = 0; y < 4; y++) SetPixel(m4, 0, y, RGB(y + 1, 0, 0));
+    SelectObject(m4, old4);
+    BITMAPINFOHEADER q = { sizeof q, 1, -4, 1, 32, BI_RGB };
+    DWORD out[4];
+    memset(out, 0xcc, sizeof out);
+    CHECK(GetDIBits(dc, b4, 0, 2, out, (BITMAPINFO *)&q, DIB_RGB_COLORS) == 2 && out[0] == 0x030000 && out[1] == 0x040000 && out[2] == 0xcccccccc);
+    q.biHeight = 4;
+    CHECK(GetDIBits(dc, b4, 1, 2, out, (BITMAPINFO *)&q, DIB_RGB_COLORS) == 2 && out[0] == 0x030000 && out[1] == 0x020000);
+    q.biHeight = 6;   /* taller than the bitmap: the rows it lacks are 0 */
+    CHECK(GetDIBits(dc, b4, 0, 2, out, (BITMAPINFO *)&q, DIB_RGB_COLORS) == 2 && out[0] == 0 && out[1] == 0);
+    /* 8 bpp of a 32 bpp bitmap: Windows' default colour table (static colours, then a 3-3-2 cube) */
+    struct { BITMAPINFOHEADER h; RGBQUAD c[256]; } q8 = { { sizeof(BITMAPINFOHEADER), 1, 1, 1, 8, BI_RGB } };
+    BYTE o8[4];
+    CHECK(GetDIBits(dc, b4, 0, 1, o8, (BITMAPINFO *)&q8, DIB_RGB_COLORS) == 1);
+    CHECK(q8.c[1].rgbRed == 0x80 && q8.c[1].rgbBlue == 0 && q8.c[10].rgbRed == 0x40 && q8.c[10].rgbGreen == 0x20 && q8.c[100].rgbBlue == 0x40 && q8.c[255].rgbRed == 0xff && q8.c[255].rgbBlue == 0xff);
+    DeleteDC(m4); DeleteObject(b4);
+    DeleteDC(t); DeleteObject(tb); DeleteObject(b32); DeleteDC(dc);
+}
+
+/* ---- palettes and GetObject buffers ---- */
+static void test_palette_objects(void)
+{
+    HDC dc = GetDC(NULL);
+    PALETTEENTRY e[256];
+    memset(e, 0x55, sizeof e);
+    /* a true colour display: 0 entries, but the static colours filled in (they were left uninitialised) */
+    CHECK(GetSystemPaletteEntries(dc, 0, 256, e) == 0);
+    CHECK(e[0].peRed == 0 && e[0].peFlags == 0 && e[1].peRed == 0x80 && e[9].peBlue == 0xf0 && e[10].peRed == 0 && e[245].peBlue == 0);
+    CHECK(e[246].peRed == 0xff && e[246].peGreen == 0xfb && e[255].peRed == 0xff && e[255].peGreen == 0xff && e[255].peBlue == 0xff);
+    memset(e, 0x55, sizeof e);
+    CHECK(GetSystemPaletteEntries(dc, 246, 10, e) == 0 && e[0].peRed == 0xff && e[0].peGreen == 0xfb && e[9].peRed == 0xff && e[10].peRed == 0x55);
+    ReleaseDC(NULL, dc);
+    /* GetObject into a pointer in the never-mapped first 64 KB: ERROR_NOACCESS (it crashed) */
+    SetLastError(0);
+    CHECK(GetObjectA(GetStockObject(BLACK_PEN), 1000, (void *)64) == 0 && GetLastError() == ERROR_NOACCESS);
+}
 int main(void)
 {
     /* stock objects */
@@ -731,6 +918,10 @@ int main(void)
     test_linedda_palette();
     test_pens();
     test_text_counts();
+    test_blits();
+    test_mono();
+    test_dib_info();
+    test_palette_objects();
     if (!fails) printf("GDI OK\n");
     return fails;
 }
