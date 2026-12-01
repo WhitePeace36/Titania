@@ -18,7 +18,7 @@
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
 # DEPS (deps), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
-# DISPLAY_NAME (Titania: what Steam's compatibility menu shows).
+# DISPLAY_NAME (Titania: what Steam's compatibility menu shows), STRIP (0 keeps the runtimes' debug info).
 set -eu
 
 top=$(cd "$(dirname "$0")/../.." && pwd)
@@ -68,6 +68,10 @@ do_build() {
         [ -f "$d/VERSIONS" ] && cpf "$d/VERSIONS" "$tmp/VERSIONS-d3d" 644
     else
         echo "steam-tool: $d/dxvk or $d/vkd3d-proton missing (make deps): Direct3D falls back to an installed Proton's" >&2
+    fi
+    # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
+    if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
+        for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so; do [ -f "$f" ] && strip --strip-debug "$f"; done
     fi
     cpf "$here/proton" "$tmp/proton" 755
     cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
