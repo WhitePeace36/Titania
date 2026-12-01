@@ -431,15 +431,19 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     bool eos_bootstrapper = ac_launcher == 2;
     ws envb = env ? env_block_from(env, flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) : env_block_of_parent();
     /* a game's BattlEye launcher: the builtin belauncher.exe runs in its place (src/anticheat.cpp) and gets the
-     * original's path in PROTON_ORIG_LAUNCHER_NAME; belauncher itself and what it starts already have the variable */
+     * original's path in PROTON_ORIG_LAUNCHER_NAME. Not when belauncher itself starts the original (suspended). The
+     * game inherits the variable (as under Proton); a game that later restarts through its launcher is redirected
+     * again (review 88 L6: the inherited variable made it run the real launcher), the old value replaced */
     if (ac_launcher == 3) {
         static const char16_t var[] = u"PROTON_ORIG_LAUNCHER_NAME=";
-        bool from_belauncher = false;
-        for (const char16_t *p = envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1)
-            if (!std::char_traits<char16_t>::compare(p, var, sizeof var / 2 - 1)) from_belauncher = true;
+        extern bool tt_in_belauncher;
         std::string stub = std::string(tt_prefix) + "/drive_c/windows/system32/belauncher.exe";
-        char *orig = from_belauncher ? NULL : tt_unix_to_win(exe.c_str());
+        char *orig = tt_in_belauncher ? NULL : tt_unix_to_win(exe.c_str());
         if (orig && is_pe(stub)) {
+            for (size_t at = 0; at < envb.size() && envb[at]; ) {   /* drop an inherited value */
+                size_t l = std::char_traits<char16_t>::length(envb.c_str() + at) + 1;
+                if (!std::char_traits<char16_t>::compare(envb.c_str() + at, var, sizeof var / 2 - 1)) envb.erase(at, l); else at += l;
+            }
             envb.insert(envb.size() - 1, ws(var) + Wu(orig) + ws(1, u'\0'));
             if (envb.size() > 1 && envb[0] == u'\0') envb.erase(0, 1);   /* the block was empty: no leading terminator */
             exe = stub;

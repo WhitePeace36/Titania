@@ -343,7 +343,9 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     cb_frame f;
     f.prev = cb_top; f.ret = nullptr; f.ret_len = 0;
     cb_top = &f;
+    void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     if (!setjmp(f.jb)) f.status = ((NTSTATUS (WINAPI *)(void *, ULONG))table[id])((void *)args, len);   /* plain return: no result buffer */
+    else *(void **)tt_teb() = seh;   /* NtCallbackReturn from inside a __try: its frames are gone with the stack (review 88 L6) */
     cb_top = f.prev;
     if (ret) *ret = f.ret;
     if (ret_len) *ret_len = f.ret_len;

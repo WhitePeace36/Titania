@@ -3194,7 +3194,9 @@ int main(int argc, char **argv)
         snprintf(stub, sizeof stub, "%s/drive_c/windows/system32/msiexec.exe", p);
         if (!realpath(exe_path, pkg)) snprintf(pkg, sizeof pkg, "%s", exe_path);
         std::vector<char *> nargv;
-        nargv.push_back(argv[0]); nargv.push_back((char *)"--"); nargv.push_back(stub); nargv.push_back((char *)"/i"); nargv.push_back(pkg);
+        nargv.push_back(argv[0]);
+        for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);   /* Titania's own options stay */
+        nargv.push_back((char *)"--"); nargv.push_back(stub); nargv.push_back((char *)"/i"); nargv.push_back(pkg);
         for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
         nargv.push_back(nullptr);
         char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
@@ -3224,7 +3226,9 @@ int main(int argc, char **argv)
             for (char &c : orig) if (c == '/') c = '\\';
             setenv("PROTON_ORIG_LAUNCHER_NAME", orig.c_str(), 1);
             std::vector<char *> nargv;
-            nargv.push_back(argv[0]); nargv.push_back((char *)"--"); nargv.push_back(stub);
+            nargv.push_back(argv[0]);
+            for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);   /* Titania's own options stay (review 88 L6) */
+            nargv.push_back((char *)"--"); nargv.push_back(stub);
             for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
             nargv.push_back(nullptr);
             char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);

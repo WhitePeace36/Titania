@@ -170,10 +170,20 @@ ck "BattlEye: a DLL the game does not have stays not found" 'printf "%s" "$out" 
 mkdir -p "$T/game/BattlEye"; cp "$FIX/anticheat_belauncher.exe" "$T/game/be_launcher.exe"; cp "$B/tests/anticheat.exe" "$T/game/be_game.exe"
 printf '32BitExe=be_game.exe\r\n64BitExe=be_game.exe\r\nBEArg=-be 7\r\n' >"$T/game/BattlEye/BELauncher.ini"
 LCMD="\"$(w "$T/game/be_launcher.exe")\" be-game one \"two words\""
-out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch-rc 33 "$LCMD")
 ck "BattlEye launcher: builtin belauncher starts the game" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && ! printf "%s" "$out" | grep -q "BE GAME direct" && [ "$(printf "%s" "$out" | tr -d "\n" | tr "\003\011" "ST" | grep -c "S.*T.*BE GAME")" -eq 1 ] && [ "$(printf "%s" "$out" | grep -c "ANTICHEAT OK")" -eq 1 ]'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
 ck "BattlEye launcher as the program Titania is started with (Steam's launch option)" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && ! printf "%s" "$out" | grep -q "BE GAME direct"'
+# review 88 L6: the launcher's exit code is the game's; Titania's options survive the redirect; a game that restarts
+# through its launcher (the variable inherited) gets belauncher again, not the real launcher
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch-rc 33 "$LCMD")
+ck "belauncher ends with the game's exit code" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words"; echo "rc=$?")
+ck "top-level launcher: the exit code is the game's" 'printf "%s" "$out" | grep -q "rc=33"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- --debug "$T/game/be_launcher.exe" be-game one "two words")
+ck "top-level launcher: --debug survives the redirect" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && grep -q "CreateProcess: pid .*be_game.exe" "$T/err"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" TT_BE_RELAUNCH=1 -- anticheat.exe launch-rc 33 "$LCMD")
+ck "a game restarting through its launcher gets belauncher again" '[ "$(printf "%s" "$out" | grep -c "BE GAME via belauncher")" -eq 2 ] && ! printf "%s" "$out" | grep -q "FAIL"'
 out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
 ck "... and untouched without the switch" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
 out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")

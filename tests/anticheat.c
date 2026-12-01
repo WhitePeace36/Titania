@@ -193,6 +193,11 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "load") && i + 2 < argc) { cmd_load(argv[i + 1], argv[i + 2]); i += 2; }
         else if (!strcmp(argv[i], "winever") && i + 1 < argc) { cmd_winever(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }
+        else if (!strcmp(argv[i], "launch-rc") && i + 2 < argc) {   /* the launcher ends with the game's exit code (review 88 L6) */
+            int rc = run(argv[i + 2], NULL);
+            if (rc != atoi(argv[i + 1])) { printf("FAIL launch-rc: %d\n", rc); fails++; }
+            i += 2;
+        }
         else if (!strcmp(argv[i], "eos-parent") && i + 2 < argc) {
             SetEnvironmentVariableA("UPLAY_ARGUMENTS", "-upc_arg \"x y\"");
             SetEnvironmentVariableA("UPC_GAME_STARTER_RUNNING", "1");
@@ -223,9 +228,19 @@ int main(int argc, char **argv)
                 /* the launcher's arguments, then BEArg */
                 CHECK(argc == i + 5 && !strcmp(argv[i + 1], "one") && !strcmp(argv[i + 2], "two words") && !strcmp(argv[i + 3], "-be") && !strcmp(argv[i + 4], "7"));
                 if (!fails) printf("BE GAME via belauncher\n");
+                /* review 88 L6: the game restarts through its launcher (the variable inherited): belauncher again */
+                char rl[8];
+                if (!fails && GetEnvironmentVariableA("TT_BE_RELAUNCH", rl, sizeof rl)) {
+                    SetEnvironmentVariableA("TT_BE_RELAUNCH", NULL);
+                    char cmd[MAX_PATH + 64];
+                    snprintf(cmd, sizeof cmd, "\"%s\" be-game one \"two words\"", orig);
+                    fflush(stdout);
+                    int rc = run(cmd, NULL);
+                    if (rc != 33) { printf("FAIL relaunch: %d\n", rc); fails++; }
+                }
             }
             fflush(stdout);
-            return fails;
+            return fails ? fails : orig[0] ? 33 : 0;   /* via belauncher a code of its own: the launcher must end with it */
         }
         else { printf("FAIL: bad command %s\n", argv[i]); fails++; }
     }

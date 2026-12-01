@@ -328,8 +328,10 @@ bool ini_value(const std::string &text, const char *key, std::string &out)
 }
 }
 
+bool tt_in_belauncher;   /* spawn.cpp: this process is the builtin belauncher (its CreateProcess of the original is not redirected) */
 int tt_belauncher_main(void)
 {
+    tt_in_belauncher = true;
     be_status(0x3);                                             /* starting */
     std::string orig, dir, text;
     if (char *v = tt_env_get("PROTON_ORIG_LAUNCHER_NAME")) { orig = v; free(v); }
@@ -395,7 +397,9 @@ int tt_belauncher_main(void)
     }
     close_handle(pi.thread);
     k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.process, 0xFFFFFFFF);
+    DWORD code = 0;   /* the launcher ends with the game's exit code (review 88 L6) */
+    k32<BOOL (WINAPI *)(HANDLE, DWORD *)>("GetExitCodeProcess")(pi.process, &code);
     close_handle(pi.process);
-    if (orig_process) { terminate(orig_process, 0); close_handle(orig_process); }
-    return 0;
+    if (orig_process) { terminate(orig_process, code); close_handle(orig_process); }
+    return (int)code;
 }

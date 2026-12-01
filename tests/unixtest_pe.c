@@ -22,14 +22,20 @@ struct host_params {
 };
 struct thread_params { void *teb; NTSTATUS close_status; };
 
+static NTSTATUS WINAPI cb_plain(void *args, ULONG len) { (void)args; (void)len; return 0x1234; }
 static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
 {
     NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
     char reply[5] = "pong";
+    /* review 88 L6: a callback that returns from inside an SEH frame (__try): the frame on its stack stays linked in
+     * TEB.ExceptionList unless KeUserModeCallback restores the chain */
+    struct { void *prev, *handler; } frame;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    frame.prev = tib->ExceptionList; frame.handler = (void *)cb_plain;
+    tib->ExceptionList = (void *)&frame;
     if (len == 5 && !memcmp(args, "ping", 5)) ret(reply, 5, 0x77);   /* does not return */
     return 0x66;
 }
-static NTSTATUS WINAPI cb_plain(void *args, ULONG len) { (void)args; (void)len; return 0x1234; }
 
 __declspec(dllexport) int run_unix_tests(void)
 {
@@ -73,7 +79,9 @@ __declspec(dllexport) int run_unix_tests(void)
     static struct host_params hp;
     WCHAR cwd[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, cwd);
     swprintf(hp.nt_path, 260, L"\\??\\%ls", cwd);
+    void *seh = ((NT_TIB *)NtCurrentTeb())->ExceptionList;
     CHECK(dispatch(handle, 1, &hp) == 0);
+    CHECK(((NT_TIB *)NtCurrentTeb())->ExceptionList == seh);   /* L6: the callback's SEH frame is not left linked */
     *peb_table = saved;
     CHECK(hp.teb == NtCurrentTeb());
     CHECK(hp.close_status == (NTSTATUS)0xC0000008);                                       /* STATUS_INVALID_HANDLE from Titania's NtClose */
