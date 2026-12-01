@@ -399,6 +399,8 @@ public:
     }
     void sysex(const uint8_t *d, uint32_t n) override
     {
+        /* MIDI Tuning Standard messages make FluidSynth allocate tunings: not on the render thread */
+        if (n > 4 && (d[1] == 0x7E || d[1] == 0x7F) && d[3] == 0x08) return;
         if (n > 2) f_.sysex(synth_, (const char *)d + 1, (int)n - 2, nullptr, nullptr, nullptr, 0);
     }
     void reset(int mode) override
@@ -462,7 +464,14 @@ Engine *create_fluid(unsigned rate)
     if (!ok) { tt_log("midi: libfluidsynth lacks a needed function; using the builtin synthesiser\n"); dlclose(h); return nullptr; }
     void *s = f.new_settings();
     if (!s) { dlclose(h); return nullptr; }
-    f.setnum(s, "synth.sample-rate", (double)rate);
+    /* FluidSynth refuses rates above 96 kHz and would then render at its default 44.1 kHz into the
+     * stream (bug: pitch and envelopes 4.35x off at 192 kHz): the builtin engine plays instead */
+    if (rate > 96000 || f.setnum(s, "synth.sample-rate", (double)rate) != 0) {
+        tt_log("midi: FluidSynth does not run at %u Hz; using the builtin synthesiser\n", rate);
+        f.delete_settings(s);
+        dlclose(h);
+        return nullptr;
+    }
     f.setnum(s, "synth.gain", 0.4);
     f.setint(s, "synth.cpu-cores", 1);        /* no worker threads: everything runs on the render thread */
     f.setint(s, "synth.threadsafe-api", 0);   /* one thread drives the synth */

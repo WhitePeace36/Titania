@@ -649,15 +649,150 @@ static void test_stream(void)
     CHECK(midiStreamClose(s) == MMSYSERR_NOERROR);
 }
 
+/* ------------------------------------------------------------------ review fixes */
+/* onsets in the dump (0.5 ms windows); returns how many, intervals in ms into iv */
+static int onsets(double *iv, int max)
+{
+    int W = pcm_rate / 2000, n = pcm_frames / W, cnt = 0; double last = -1;
+    double *pk = malloc(sizeof(double) * (n + 1));
+    for (int i = 0; i < n; i++) { double m = 0; for (int j = i * W; j < (i + 1) * W; j++) { double a = fabs(pcm[2 * j]) + fabs(pcm[2 * j + 1]); if (a > m) m = a; } pk[i] = m; }
+    int prev_on = -100;
+    for (int i = 4; i < n; i++) {
+        double p = 0; for (int k = i - 4; k < i; k++) if (pk[k] > p) p = pk[k];
+        if (pk[i] > 2.5 * p + 1e-6 && i - prev_on > 20) {
+            double t = i * 0.5;
+            if (last >= 0 && cnt <= max) iv[cnt - 1] = t - last;
+            last = t; prev_on = i; cnt++;
+        }
+    }
+    free(pk);
+    return cnt;
+}
+/* H1: events play at the spacing they were sent with, not on the render callbacks' grid (bug: all
+ * events queued since the last callback started at its first frame: 21-43 ms intervals for a
+ * 37 ms pattern on PipeWire, a 5 ms grid on the null endpoint). Also run on the sound server. */
+static int test_jitter(int server)
+{
+    HMIDIOUT h; LARGE_INTEGER f, t0, t; double iv[64];
+    timeBeginPeriod(1);
+    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    midiOutSetVolume(h, 0x04000400);   /* quiet on a real sink */
+    Sleep(200);
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < 40; i++) {
+        for (;;) { QueryPerformanceCounter(&t); LONGLONG us = (t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart; if (us >= i * 37000LL) break; if (us < i * 37000LL - 2000) Sleep(1); }
+        midiOutShortMsg(h, 0x7F2599);   /* side stick */
+    }
+    Sleep(300);
+    midiOutSetVolume(h, 0xFFFFFFFF);
+    midiOutClose(h);
+    timeEndPeriod(1);
+    CHECK(load_dump());
+    int n = onsets(iv, 64), off = 0;
+    double lo = 1e9, hi = 0;
+    for (int i = 0; i < n - 1 && i < 39; i++) { if (fabs(iv[i] - 37) > 1.5) off++; if (iv[i] < lo) lo = iv[i]; if (iv[i] > hi) hi = iv[i]; }
+    printf("midi: onsets %d, intervals %.1f..%.1f ms (37 sent), %d off by more than 1.5 ms:", n, lo, hi, off);
+    for (int i = 0; i < n - 1 && i < 39; i++) printf(" %.1f", iv[i]);
+    printf("\n");
+    CHECK(n == 40);
+    CHECK(off <= (server ? 2 : 0));   /* on a server the latency may grow once while it settles */
+    return 0;
+}
+/* M1: midiStreamPause ends the stream's sounding notes (bug: a held organ chord kept sounding) */
+static void test_pause_notes(void)
+{
+    HMIDISTRM s; UINT dev = 0; MIDIHDR hdr = { 0 };
+    DWORD ev[] = { 0, 0, 0x000010C0, 0, 0, 0x007F4590, 2000, 0, 0x00004580 };
+    CHECK(midiStreamOpen(&s, &dev, 1, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR);
+    hdr.lpData = (LPSTR)ev; hdr.dwBufferLength = hdr.dwBytesRecorded = sizeof ev;
+    midiOutPrepareHeader((HMIDIOUT)s, &hdr, sizeof hdr);
+    midiStreamOut(s, &hdr, sizeof hdr);
+    midiStreamRestart(s);
+    Sleep(300);
+    CHECK(midiStreamPause(s) == MMSYSERR_NOERROR);
+    Sleep(600);
+    midiStreamStop(s);
+    midiOutUnprepareHeader((HMIDIOUT)s, &hdr, sizeof hdr);
+    midiStreamClose(s);
+    CHECK(load_dump());
+    int a = first_sound();
+    CHECK(a >= 0 && rms(a, a + pcm_rate / 5) > 0.01);
+    CHECK(rms(a + pcm_rate * 6 / 10, a + pcm_rate * 8 / 10) < 1e-3);   /* silent while paused */
+}
+/* M3: one handle's close or reset does not end another handle's notes (bug: they share the synth) */
+static void test_two_handles(void)
+{
+    HMIDIOUT a, b;
+    CHECK(midiOutOpen(&a, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    midiOutShortMsg(a, 0x000010C0);   /* organ: holds */
+    midiOutShortMsg(a, 0x007F4590);
+    Sleep(150);
+    CHECK(midiOutOpen(&b, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    midiOutShortMsg(b, 0x007F3C91);
+    CHECK(midiOutReset(b) == MMSYSERR_NOERROR);
+    CHECK(midiOutClose(b) == MMSYSERR_NOERROR);
+    Sleep(400);
+    midiOutClose(a);
+    CHECK(load_dump());
+    int s0 = first_sound();
+    CHECK(s0 >= 0 && rms(s0 + pcm_rate * 4 / 10, s0 + pcm_rate / 2) > 0.01);   /* A still sounds after B's reset/close */
+}
+/* M2: a tempo of 0 is refused (MIDIPROP_SET) or ignored (MEVT_TEMPO); the clock stays sane
+ * (bug: the stream clock became inf/NaN and every later event fired at once) */
+static void test_tempo0(void)
+{
+    HMIDISTRM s; UINT dev = 0; MIDIHDR hdr = { 0 }; MIDIPROPTEMPO tp = { sizeof tp, 0 }; MMTIME mt;
+    DWORD ev[] = { 0, 0, (MEVT_TEMPO << 24) | 0, 0, 0, (MEVT_TEMPO << 24) | 500000, 12, 0, (MEVT_NOP << 24) };
+    CHECK(midiStreamOpen(&s, &dev, 1, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR);
+    CHECK(midiStreamProperty(s, (BYTE *)&tp, MIDIPROP_SET | MIDIPROP_TEMPO) == MMSYSERR_INVALPARAM);
+    CHECK(midiStreamProperty(s, (BYTE *)&tp, MIDIPROP_GET | MIDIPROP_TEMPO) == 0 && tp.dwTempo == 500000);
+    hdr.lpData = (LPSTR)ev; hdr.dwBufferLength = hdr.dwBytesRecorded = sizeof ev;
+    midiOutPrepareHeader((HMIDIOUT)s, &hdr, sizeof hdr);
+    midiStreamOut(s, &hdr, sizeof hdr);
+    DWORD t0 = GetTickCount();
+    midiStreamRestart(s);
+    while (!(hdr.dwFlags & MHDR_DONE) && GetTickCount() - t0 < 2000) Sleep(2);
+    DWORD took = GetTickCount() - t0;
+    CHECK(took >= 230 && took < 450);   /* 12 ticks at 120 bpm, 24 ppqn */
+    mt.wType = TIME_TICKS;
+    CHECK(midiStreamPosition(s, &mt, sizeof mt) == 0 && mt.u.ticks >= 12 && mt.u.ticks < 30);
+    midiOutUnprepareHeader((HMIDIOUT)s, &hdr, sizeof hdr);
+    midiStreamClose(s);
+}
+/* L7: SysEx longer than the synthesiser takes is accepted and ignored (bug: MIDIERR_NOTREADY) */
+static void test_long_sysex(void)
+{
+    HMIDIOUT h; MIDIHDR hdr = { 0 };
+    BYTE *big = calloc(1, 20000);
+    big[0] = 0xF0; big[1] = 0x7D; big[19999] = 0xF7;
+    CHECK(midiOutOpen(&h, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    hdr.lpData = (LPSTR)big; hdr.dwBufferLength = 20000;
+    midiOutPrepareHeader(h, &hdr, sizeof hdr);
+    CHECK(midiOutLongMsg(h, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
+    midiOutUnprepareHeader(h, &hdr, sizeof hdr);
+    midiOutClose(h);
+    free(big);
+}
+
 int main(int argc, char **argv)
 {
     char synth[32] = "";
     GetEnvironmentVariableA("TITANIA_MIDI_SYNTH", synth, sizeof synth);
     fluid = !strcmp(synth, "fluidsynth");
+    if (argc > 1 && !strcmp(argv[1], "jitter")) {   /* the sound-server run (tests/audio_devices.sh) */
+        GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path);
+        test_jitter(1);
+        if (!fails) printf("MIDI OK\n");
+        return fails;
+    }
     if (argc > 1 && !strcmp(argv[1], "sound")) { /* the FluidSynth run: the rendered output only */ }
     else { test_caps(); test_open_close(); test_messages(); test_threads(); test_stream(); }
-    if (GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path)) test_sound();
-    else printf("midi: TITANIA_MIDI_DUMP not set, rendered output not checked\n");
+    if (GetEnvironmentVariableA("TITANIA_MIDI_DUMP", dump_path, sizeof dump_path)) {
+        test_sound();
+        if (!fluid) { test_jitter(0); test_pause_notes(); test_two_handles(); }
+    } else printf("midi: TITANIA_MIDI_DUMP not set, rendered output not checked\n");
+    test_tempo0();
+    test_long_sysex();
     if (!fails) printf("MIDI OK\n");
     return fails;
 }

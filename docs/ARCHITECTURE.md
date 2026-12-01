@@ -799,10 +799,13 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   and otherwise a small builtin GM synthesiser: 64 two-operator FM voices with per-family patches
   for the 128 programs, a synthesised drum kit, the common controllers/RPNs, GM/GS/XG resets and
   master volume. `TITANIA_MIDI_SYNTH=builtin|fluidsynth` forces one. The synthesiser is shared by all
-  handles of a process; applications append events to a lock-free ring (producers serialise among
-  themselves) that the render thread drains each 5 ms period (IAudioClient3, three periods queued,
-  ~15 ms plus the server), so the render callback never locks or allocates; builtin synthesis
-  costs ~7 us per period on average (`TITANIA_MIDI_STATS=1` prints callback times,
+  handles of a process (each handle ends only its own notes on close/reset/pause); applications
+  append time-stamped events to a lock-free ring (producers serialise among themselves) and the
+  render thread plays each a fixed latency (50 ms, more if the server's quantum needs it) after its
+  stamp at the exact frame, so onsets keep their spacing whatever the server's quantum (within
+  1 ms on PipeWire at 1024 frames). It queues only what the server takes, stops the stream after
+  2 s of silence, never locks or allocates in the callback; builtin synthesis costs ~7 us per
+  period on average (`TITANIA_MIDI_STATS=1` prints callback times,
   `TITANIA_MIDI_DUMP=file.wav` records the output). `midiStream*` handles have a player thread
   each (tempo, PPQN/SMPTE time division, `MEVT_F_CALLBACK`, pause/restart/stop, positions).
   DirectMusic is not implemented.

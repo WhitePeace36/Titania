@@ -283,6 +283,7 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     kill $REC $KEEP 2>/dev/null; wait $REC $KEEP 2>/dev/null
     run "audio on the PulseAudio protocol (render, capture, loopback, endpoint volume, sessions, hotplug)" "AUDIO DEVICES OK" \
         env TITANIA_AUDIO=pulse sh ../../tests/audio_devices.sh ../titania audio.exe
+    run "midi on the server (onsets keep the spacing they were sent with, whatever the server's quantum)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump_srv.wav sh ../../tests/audio_devices.sh --mic-only ../titania midi.exe jitter
     run "winmm on the server (waveOut on the default sink, waveIn records a test source)" "AUDIO DEVICES OK" env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania winmm.exe
     run "audio reached the sink (monitor capture has the tone)" "TONE OK" python3 -I ../../tests/tone_check.py ../audio-capture.raw
 else
