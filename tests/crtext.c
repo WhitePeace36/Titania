@@ -2470,6 +2470,18 @@ int main(int argc, char **argv)
         CHECK(_putenv("CRTEXT_ENV_A=gamma") == 0);
         const char *a3 = getenv("CRTEXT_ENV_A");
         CHECK(a3 && !strcmp(a3, "gamma") && !strcmp(b, "beta") && !wcscmp(wb, L"beta"));
+        /* bug: A->B->A kept a second copy of A, and a variable changed in a loop grew without bound:
+           an earlier equal value is reused, only the newest values of a name stay */
+        CHECK(_putenv("CRTEXT_ENV_A=alpha") == 0 && getenv("CRTEXT_ENV_A") == a);
+        char setv[64];
+        const char *prev = NULL, *cur = NULL;
+        for (int i = 0; i < 200; i++) {
+            sprintf(setv, "CRTEXT_ENV_A=v%d", i); CHECK(_putenv(setv) == 0);
+            prev = cur; cur = getenv("CRTEXT_ENV_A");
+            CHECK(cur && !strcmp(cur, setv + 13));
+        }
+        CHECK(prev && !strcmp(prev, "v198") && !strcmp(cur, "v199"));   /* the latest results are still valid */
+        CHECK(_putenv("CRTEXT_ENV_A=v198") == 0 && getenv("CRTEXT_ENV_A") == prev);
         CHECK(_putenv("CRTEXT_ENV_A=") == 0 && getenv("CRTEXT_ENV_A") == NULL && _wgetenv(L"CRTEXT_ENV_A") == NULL);
         CHECK(getenv("CRTEXT_ENV_NONE") == NULL);
         _putenv("CRTEXT_ENV_B=");

@@ -832,19 +832,28 @@ static CDECL int tt_rand_s(unsigned *v) { return syscall(318 /* getrandom */, v,
 static char *env_get_a(const char *n) { char *v = tt_env_get(tt::AU(n)); if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; } return v; }
 /* getenv/_wgetenv: Windows returns a pointer into the CRT's environment table, valid until that
    variable changes, so `a = getenv("A"), b = getenv("B")` keeps both. Keep one copy per name and
-   value; a replaced value stays allocated because a caller may still hold it. */
+   value; a replaced value stays allocated because a caller may still hold it, but only the newest
+   ENV_KEEP values of a name are kept (Windows frees the old one at once; bug: a program that changes a
+   variable and reads it in a loop grew without bound, and A->B->A interned A twice). */
 struct EnvIntern { EnvIntern *next; char *name; void *val; size_t bytes; };
 static EnvIntern *env_intern_a, *env_intern_w;
 static pthread_mutex_t env_intern_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *env_intern(EnvIntern **list, const char *name, const void *val, size_t bytes)
 {
+    enum { ENV_KEEP = 16 };
     tt::ScopedLock l(env_intern_lock);
-    for (EnvIntern *e = *list; e; e = e->next)
-        if (!strcasecmp(e->name, name)) { if (e->bytes == bytes && !memcmp(e->val, val, bytes)) return e->val; break; }
+    EnvIntern **oldest = nullptr; int count = 0;
+    for (EnvIntern **pp = list; *pp; pp = &(*pp)->next) {
+        EnvIntern *e = *pp;
+        if (strcasecmp(e->name, name)) continue;
+        if (e->bytes == bytes && !memcmp(e->val, val, bytes)) return e->val;
+        count++; oldest = pp;   /* newest first: the last match is the oldest */
+    }
+    if (count >= ENV_KEEP) { EnvIntern *o = *oldest; *oldest = o->next; free(o->name); free(o->val); free(o); }
     EnvIntern *e = (EnvIntern *)malloc(sizeof(*e));
     char *nm = strdup(name); void *v = malloc(bytes);
     if (!e || !nm || !v) { free(e); free(nm); free(v); return nullptr; }
-    memcpy(v, val, bytes); *e = { *list, nm, v, bytes }; *list = e;   /* newest first: the lookup finds it */
+    memcpy(v, val, bytes); *e = { *list, nm, v, bytes }; *list = e;   /* newest first */
     return v;
 }
 static CDECL char *tt_getenv(const char *n)
