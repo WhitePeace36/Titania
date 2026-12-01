@@ -46,6 +46,8 @@ struct tt_http_req {
     std::string body; size_t body_pos = 0; uint64_t received = 0;
     std::string up; size_t up_pos = 0; uint64_t up_sent = 0;
     uint64_t last_data_ms = 0;
+    bool websocket = false;                                   /* WinHTTP upgrade: ws/wss handshake, the connection is kept */
+    void *ws_curl = nullptr; void *ws_hdrs = nullptr;          /* after a 101: the libcurl handle (tt_ws_take moves it out) */
     tt_http_req();
     ~tt_http_req();
 };
@@ -60,6 +62,15 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill);   /* bytes, 0 a
 void tt_http_stop(tt_http_req *r);                     /* cancel and join the transfer (r stays valid) */
 void tt_http_cancel(tt_http_req *r);                   /* ask the transfer to stop; waiters return */
 uint64_t tt_http_content_length(tt_http_req *r);       /* ~0ull: unknown */
+
+/* WebSocket connection after a 101 upgrade (WinHTTP): raw bytes through libcurl (TLS included); the
+ * framing is the caller's. Sends and receives may run at the same time on two threads. */
+struct tt_ws_conn;
+tt_ws_conn *tt_ws_take(tt_http_req *r);                       /* null: no upgraded connection (no 101, or libcurl < 7.86) */
+bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n);  /* false: connection error or cancelled */
+long tt_ws_recv_some(tt_ws_conn *c, void *p, size_t n);       /* bytes, 0 when the peer closed, -1 error or cancelled */
+void tt_ws_cancel(tt_ws_conn *c);                             /* blocked and later calls fail */
+void tt_ws_free(tt_ws_conn *c);
 
 /* response/request header lookup by WinINet/WinHTTP query level. 0 ok, 1 not found, 2 bad level */
 int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index, std::string &out);

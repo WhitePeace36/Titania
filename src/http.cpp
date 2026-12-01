@@ -11,6 +11,10 @@
 #include "http.h"
 #include <curl/curl.h>
 #include <dlfcn.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <time.h>
 #include <atomic>
 
@@ -31,6 +35,8 @@ struct curl_api {
     CURLSHcode (*share_setopt)(CURLSH *, CURLSHoption, ...);
     CURLSHcode (*share_cleanup)(CURLSH *);
     curl_version_info_data *(*version_info)(CURLversion);
+    CURLcode (*easy_send)(CURL *, const void *, size_t, size_t *);
+    CURLcode (*easy_recv)(CURL *, void *, size_t, size_t *);
     bool ok;
 } cu;
 pthread_once_t cu_once = PTHREAD_ONCE_INIT;
@@ -48,6 +54,7 @@ void cu_load(void)
     L(easy_pause, "curl_easy_pause") L(easy_strerror, "curl_easy_strerror") L(slist_append, "curl_slist_append")
     L(slist_free_all, "curl_slist_free_all") L(share_init, "curl_share_init") L(share_setopt, "curl_share_setopt")
     L(share_cleanup, "curl_share_cleanup") L(version_info, "curl_version_info")
+    L(easy_send, "curl_easy_send") L(easy_recv, "curl_easy_recv")
 #undef L
     if (cu.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { tt_log("HTTP: curl_global_init failed\n"); return; }
     cu_version = cu.version_info(CURLVERSION_NOW)->version_num;
@@ -171,7 +178,12 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url)
 
 /* ---- request ---- */
 tt_http_req::tt_http_req() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
-tt_http_req::~tt_http_req() { tt_http_stop(this); pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
+tt_http_req::~tt_http_req()
+{
+    tt_http_stop(this);
+    if (ws_curl) { cu.easy_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
+    pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv);
+}
 
 bool tt_http_available(void) { return cu_ready(); }
 
@@ -194,7 +206,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         r->status_text = b == std::string::npos ? "" : trim(line.substr(b + 1));
     } else if (line == "\r\n" || line == "\n") {
         r->raw += "\r\n";
-        bool interim = r->status >= 100 && r->status < 200;
+        bool interim = r->status >= 100 && r->status < 200 && !(r->websocket && r->status == 101);
         bool redirect = false;
         if (r->follow && (r->status == 301 || r->status == 302 || r->status == 303 || r->status == 307 || r->status == 308))
             for (auto &h : r->resp) if (ieq(h.first, "Location")) redirect = true;
@@ -303,7 +315,12 @@ void *transfer(void *p)
     hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
     (void)has_cookie;
     char errbuf[CURL_ERROR_SIZE] = "";
-    cu.easy_setopt(h, CURLOPT_URL, r->url.c_str());
+    std::string url = r->url;
+    if (r->websocket) {   /* libcurl does the upgrade handshake (key, accept check) and leaves the connection to us */
+        if (!strncasecmp(url.c_str(), "http", 4)) url = "ws" + url.substr(4);
+        cu.easy_setopt(h, CURLOPT_CONNECT_ONLY, 2L);
+    }
+    cu.easy_setopt(h, CURLOPT_URL, url.c_str());
     cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
@@ -346,6 +363,7 @@ void *transfer(void *p)
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;
     r->err = map_error(c, r);
+    if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
     if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
     if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
     r->done = true; r->sent = true;
@@ -353,15 +371,100 @@ void *transfer(void *p)
     pthread_mutex_unlock(&r->mu);
     if (r->err != TT_HTTP_OK && r->err != TT_HTTP_CANCELLED) TT_TRACE("HTTP %s %s: %s\n", m.c_str(), r->url.c_str(), r->errtext.c_str());
     else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), r->url.c_str(), r->status, (unsigned long long)r->received);
+    pthread_mutex_lock(&r->mu);
+    bool keep = r->websocket && r->err == TT_HTTP_OK && r->status == 101;
+    if (keep) { r->ws_curl = h; r->ws_hdrs = hl; }
+    pthread_mutex_unlock(&r->mu);
+    if (keep) return nullptr;
     cu.easy_cleanup(h);
     cu.slist_free_all(hl);
     return nullptr;
 }
 } // namespace
 
+/* ---- WebSocket connection ---- */
+struct tt_ws_conn {
+    CURL *h; curl_slist *hl; int fd, wake;
+    pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;   /* libcurl calls, never held while waiting */
+    std::atomic<bool> cancelled{ false };
+};
+tt_ws_conn *tt_ws_take(tt_http_req *r)
+{
+    if (!r->started) return nullptr;
+    pthread_mutex_lock(&r->mu);
+    while (!r->done) pthread_cond_wait(&r->cv, &r->mu);   /* the transfer thread ends right after the handshake */
+    pthread_mutex_unlock(&r->mu);
+    tt_http_stop(r);
+    pthread_mutex_lock(&r->mu);
+    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs;
+    r->ws_curl = r->ws_hdrs = nullptr;
+    pthread_mutex_unlock(&r->mu);
+    if (!h) return nullptr;
+    curl_socket_t fd = CURL_SOCKET_BAD;
+    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { cu.easy_cleanup(h); cu.slist_free_all(hl); return nullptr; }
+    tt_ws_conn *c = new tt_ws_conn;
+    c->h = h; c->hl = hl; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    return c;
+}
+static bool ws_wait(tt_ws_conn *c, short ev)
+{
+    pollfd p[2] = { { c->fd, ev, 0 }, { c->wake, POLLIN, 0 } };
+    for (;;) {
+        if (c->cancelled) return false;
+        int r = poll(p, c->wake >= 0 ? 2 : 1, c->wake >= 0 ? -1 : 100);
+        if (r < 0 && errno == EINTR) continue;
+        if (c->cancelled || r < 0) return false;
+        if (r > 0 && p[0].revents) return true;
+    }
+}
+bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
+{
+    const char *b = (const char *)p;
+    while (n) {
+        if (c->cancelled) return false;
+        size_t k = 0;
+        pthread_mutex_lock(&c->io);
+        CURLcode e = cu.easy_send(c->h, b, n, &k);
+        pthread_mutex_unlock(&c->io);
+        if (e == CURLE_AGAIN) { if (!ws_wait(c, POLLOUT)) return false; continue; }
+        if (e != CURLE_OK) return false;
+        b += k; n -= k;
+    }
+    return true;
+}
+long tt_ws_recv_some(tt_ws_conn *c, void *p, size_t n)
+{
+    for (;;) {
+        if (c->cancelled) return -1;
+        size_t k = 0;
+        pthread_mutex_lock(&c->io);
+        CURLcode e = cu.easy_recv(c->h, p, n, &k);
+        pthread_mutex_unlock(&c->io);
+        if (e == CURLE_AGAIN) { if (!ws_wait(c, POLLIN)) return -1; continue; }
+        if (e == CURLE_OK) return (long)k;   /* 0: the peer closed the connection */
+        return -1;
+    }
+}
+void tt_ws_cancel(tt_ws_conn *c)
+{
+    c->cancelled = true;
+    if (c->wake >= 0) { uint64_t one = 1; ssize_t w = write(c->wake, &one, sizeof one); (void)w; }
+}
+void tt_ws_free(tt_ws_conn *c)
+{
+    if (!c) return;
+    shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket (libcurl would park it in the share's pool) */
+    cu.easy_cleanup(c->h);
+    cu.slist_free_all(c->hl);
+    if (c->wake >= 0) close(c->wake);
+    pthread_mutex_destroy(&c->io);
+    delete c;
+}
+
 bool tt_http_start(tt_http_req *r)
 {
     tt_http_stop(r);
+    if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); r->ws_curl = r->ws_hdrs = nullptr; }
     r->sent = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;

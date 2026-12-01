@@ -289,6 +289,7 @@ HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" 120 & HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done
 run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
 run "WinHTTP (sync/async callbacks, options, cookies)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)"
+run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania winhttpws.exe
 kill $HTTPPID 2>/dev/null; rm -f "$HTTPPORT"
 # TLS through SSPI/Schannel (OpenSSL): a local TLS echo server with a fresh self-signed certificate
 if command -v openssl >/dev/null; then
