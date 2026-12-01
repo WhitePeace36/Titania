@@ -1347,8 +1347,8 @@ static void leave_legacy_layout(char **argv)
 }
 /* Host libraries a program brings in later take its address space when they are mapped after the reservation
  * below: the Vulkan loader and its drivers (Mesa with LLVM: 204 MiB of a 2 GiB program measured). Loading
- * them now, while everything still maps above 2 GiB, keeps them there. For programs that import a graphics
- * API (TITANIA_PRELOAD_GPU=1: always, 0: never); what a program loads on its own later (OpenGL drivers, a
+ * them now, while everything still maps above 2 GiB, keeps them there. For GUI programs and those that import
+ * a graphics API (TITANIA_PRELOAD_GPU=1: always, 0: never); what a program loads on its own later (OpenGL drivers, a
  * Direct3D DLL loaded by name) still lands below. */
 static void preload_host_libraries(void)
 {
@@ -1395,12 +1395,16 @@ void tt_address_space_init(const char *exe, char **argv)
     bool laa = force && *force && strcmp(force, "0");
     int fd = laa ? -1 : open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        uint8_t h[0x40]; uint32_t pe; uint8_t fh[24];
+        uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
         if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
             pread(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4))
             laa = *(uint16_t *)(fh + 4 + 18) & 0x20;   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+        /* a GUI program: most engines load their renderer through a DLL of their own or by name, which the
+         * program's import table does not show */
+        uint16_t subsystem = 0;
+        bool gui = pe && pread(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
         const char *pre = getenv("TITANIA_PRELOAD_GPU");
-        if (!laa && (pre ? !strcmp(pre, "1") : imports_graphics(fd))) preload_host_libraries();
+        if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) preload_host_libraries();
         close(fd);
     }
     if (laa) { user_limit = 0xFFFEFFFFu; return; }

@@ -203,6 +203,7 @@ if [ "$B" = build32 ]; then
     run "addrspace under PROTON_FORCE_LARGE_ADDRESS_AWARE" "ADDRSPACE OK" env TITANIA_STRICT=1 PROTON_FORCE_LARGE_ADDRESS_AWARE=1 ../titania addrspace.exe forced
     run "addrspace under ulimit -s unlimited (the legacy mmap layout: the runtime starts again with a stack limit)" "ADDRSPACE OK" sh -c 'ulimit -s unlimited && TITANIA_STRICT=1 exec ../titania addrspace.exe'
     run "addrspace: host libraries of a Vulkan instance stay above 2 GiB (loaded before the reservation)" "ADDRSPACE HOSTLIBS \(OK\|SKIP\)" env TITANIA_PRELOAD_GPU=1 ../titania addrspace.exe hostlibs
+    run "addrspace: the same for a GUI program on its own (no import of a graphics DLL, no TITANIA_PRELOAD_GPU)" "ADDRSPACE HOSTLIBS \(OK\|SKIP\)" ../titania addrspace_gui.exe hostlibs
 fi
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
