@@ -941,6 +941,39 @@ static void test_builtin_export_dir(void)
         CHECK(p && (BYTE *)p > (BYTE *)m && (BYTE *)p + 16 <= (BYTE *)m + nh->OptionalHeader.SizeOfImage);
         CHECK(p && VirtualQuery(p, &ti, sizeof ti) == sizeof ti && ti.State == MEM_COMMIT && ti.Protect == PAGE_EXECUTE_READ);
 #endif
+        /* review 88 M2: the entry is image memory of its module (it was a private allocation of its own) and lies in
+         * a section of the header (on x86-64 an executable one) */
+#ifdef _WIN64
+        MEMORY_BASIC_INFORMATION mi;
+        CHECK(p && VirtualQuery(p, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == (void *)m);
+        HMODULE owner = NULL;
+        CHECK(p && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const char *)p, &owner) && owner == m);
+#endif
+        IMAGE_NT_HEADERS *sh = (IMAGE_NT_HEADERS *)((BYTE *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
+        IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(sh), *in = NULL;
+        DWORD rva = p ? (DWORD)((BYTE *)p - (BYTE *)m) : 0;
+        for (WORD si = 0; si < sh->FileHeader.NumberOfSections; si++)
+            if (rva >= sec[si].VirtualAddress && rva < sec[si].VirtualAddress + sec[si].Misc.VirtualSize) in = &sec[si];
+        CHECK(sh->OptionalHeader.SectionAlignment == 0x1000 && sh->OptionalHeader.SizeOfHeaders == 0x1000);
+#ifdef _WIN64
+        CHECK(in && (in->Characteristics & IMAGE_SCN_MEM_EXECUTE) && !memcmp(in->Name, ".text", 6));
+        CHECK(sh->OptionalHeader.BaseOfCode == in->VirtualAddress && sh->OptionalHeader.SizeOfCode == in->Misc.VirtualSize);
+#else
+        CHECK(!in);   /* 32-bit: the RVA wraps around to the function in the Linux binary, outside the image */
+#endif
+    }
+    {   /* M2: the directory, the header and an untouched builtin's header are image memory of the module too */
+        BYTE *kb = (BYTE *)GetModuleHandleA("kernel32.dll");
+        IMAGE_NT_HEADERS *kh = (IMAGE_NT_HEADERS *)(kb + ((IMAGE_DOS_HEADER *)kb)->e_lfanew);
+        MEMORY_BASIC_INFORMATION mi;
+        DWORD va = kh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        CHECK(VirtualQuery(kb + va, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == kb && mi.Protect == PAGE_READONLY);
+        CHECK(VirtualQuery(kb, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == kb && mi.BaseAddress == kb);
+        IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(kh);
+        CHECK(kh->FileHeader.NumberOfSections >= 1 && !memcmp(sec[0].Name, ".rdata", 7) && va >= sec[0].VirtualAddress && va < sec[0].VirtualAddress + sec[0].Misc.VirtualSize
+              && !(sec[0].Characteristics & IMAGE_SCN_MEM_EXECUTE));
+        HMODULE u = GetModuleHandleA("user32.dll") ? GetModuleHandleA("user32.dll") : LoadLibraryA("user32.dll");
+        CHECK(u && VirtualQuery(u, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == (void *)u);
     }
     {   /* a function called through its directory entry, as a program that resolved it by hand calls it */
         DWORD d = 1;

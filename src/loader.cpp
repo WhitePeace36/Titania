@@ -777,7 +777,27 @@ static tt_module *builtin_module(const char *lname_noext)
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
     nt->OptionalHeader.Magic = PE_MAGIC; nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)(uintptr_t)m->base;
     nt->OptionalHeader.SizeOfImage = (DWORD)m->size; nt->OptionalHeader.MajorOperatingSystemVersion = 10;
+    nt->OptionalHeader.SectionAlignment = 0x1000; nt->OptionalHeader.FileAlignment = 0x200; nt->OptionalHeader.SizeOfHeaders = 0x1000;
+    /* image memory of the module, as every DLL on Windows: VirtualQuery says MEM_IMAGE with the module as
+     * AllocationBase (review 88 M2: the directory and the thunks were private allocations of their own) */
+    tt_memory_register(m->base, m->size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, m->base);
     if (dir) {   /* the directory's size is the reservation: its end is zeros */
+        /* sections: .rdata over the directory, on x86-64 .text over the thunks (RtlImageRvaToSection, "is it in
+         * an executable section" checks on an export resolved by hand) */
+        IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
+        memcpy(sec[0].Name, ".rdata", 6);
+        sec[0].VirtualAddress = LAZY_DIR_AT; sec[0].VirtualSize = LAZY_DIR_END - LAZY_DIR_AT;
+        sec[0].Characteristics = 0x40000040;   /* initialized data, read */
+        nt->OptionalHeader.SizeOfInitializedData = sec[0].VirtualSize;
+        nt->FileHeader.NumberOfSections = 1;
+        if (TT_64) {
+            memcpy(sec[1].Name, ".text", 5);
+            sec[1].VirtualAddress = LAZY_DIR_END; sec[1].VirtualSize = LAZY_END - LAZY_DIR_END;
+            sec[1].Characteristics = 0x60000020;   /* code, execute, read */
+            nt->OptionalHeader.BaseOfCode = LAZY_DIR_END; nt->OptionalHeader.SizeOfCode = sec[1].VirtualSize;
+            nt->FileHeader.NumberOfSections = 2;
+            tt_memory_register(m->base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+        }
         nt->OptionalHeader.NumberOfRvaAndSizes = 16;
         nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
         nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = LAZY_DIR_END - LAZY_DIR_AT;
