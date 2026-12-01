@@ -43,6 +43,20 @@ static DWORD WINAPI xl_holder(void *p)
     for (;;) Sleep(1000);
 }
 
+static volatile LONG ut_count;
+static DWORD WINAPI ut_lookups(void *p)
+{
+    void *(WINAPI *pc2hdr)(void *, void **) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlPcToFileHeader");
+    for (;;) {
+        HMODULE m = NULL; void *base = NULL;
+        switch ((int)(ULONG_PTR)p) {
+        case 0: GetModuleHandleA("kernel32.dll"); break;
+        case 1: GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const char *)ut_lookups, &m); break;
+        default: pc2hdr((void *)ut_lookups, &base); break;
+        }
+        InterlockedIncrement(&ut_count);
+    }
+}
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
@@ -67,6 +81,28 @@ static int child(int argc, wchar_t **argv)
         if (WaitForSingleObject(n, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(n, &code) || code != 42) bad |= 32;
         printf("[ntterm bad %d st %lx]", bad, (unsigned long)st); fflush(stdout);
         return 33;
+    }
+    if (!wcscmp(mode, L"unloadterm")) {
+        /* Threads that look modules up all the time are terminated; afterwards a DLL can still be unloaded.
+         * Bug: a thread terminated at the end of the lookup inside GetModuleHandle (GetModuleHandleEx by address,
+         * RtlPcToFileHeader) kept the module list's read section for good, and the FreeLibrary that unloaded a
+         * DLL waited for it for ever. */
+        HANDLE t[120]; int bad = 0;
+        for (int i = 0; i < 120; i++) {
+            LONG c0 = ut_count;
+            t[i] = CreateThread(NULL, 0x10000, ut_lookups, (void *)(ULONG_PTR)(i % 3), STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            if (!t[i]) { bad |= 1; break; }
+            while (ut_count < c0 + 3 + (i & 7)) SwitchToThread();
+            for (volatile unsigned spin = (unsigned)i * 37 & 0x3FF; spin; spin--) { }
+            if (!TerminateThread(t[i], 0)) bad |= 2;
+        }
+        HMODULE m = LoadLibraryA("unload_dll.dll");
+        if (!m) bad |= 4;
+        printf("[unloadterm loaded bad %d]", bad); fflush(stdout);
+        if (m && !FreeLibrary(m)) bad |= 8;                     /* (the bug: never returned) */
+        if (GetModuleHandleA("unload_dll.dll")) bad |= 16;      /* it is gone */
+        printf("[unloadterm freed bad %d]", bad); fflush(stdout);
+        return 34;
     }
     if (!wcscmp(mode, L"exitlock") && argc > 5) {
         /* argv[3]: how the process ends; argv[4]: who holds which lock; argv[5]: a file with unflushed data */
@@ -875,6 +911,7 @@ static void test_suspend_in_libc(void)
  * object lives, the ID stays valid), and no longer once the last handle is closed.
  * Bug: it failed as soon as the thread had ended. NtTerminateProcess(NULL) returned STATUS_NOT_SUPPORTED. */
 static DWORD WINAPI ic_a(void *p);
+static BOOL run_child_wait(const WCHAR *args, char *buf, DWORD n, DWORD *code, DWORD timeout, DWORD *took);
 static void test_open_ended_thread(void)
 {
     DWORD tid = 0, code = 0;
@@ -918,6 +955,13 @@ static void test_open_ended_thread(void)
         CHECK(o != NULL);
         CloseHandle(t);
         if (o) { CHECK(WaitForSingleObject(o, 5000) == WAIT_OBJECT_0); CloseHandle(o); }
+    }
+    {   /* a DLL is unloaded after threads were terminated in module lookups (the child mode's comment has the bug) */
+        char out[256]; DWORD took = 0; code = 0;
+        BOOL ok = run_child_wait(L"unloadterm", out, sizeof out, &code, 30000, &took);
+        CHECK(ok && code == 34);
+        CHECK(strstr(out, "[unloadterm loaded bad 0]") != NULL && strstr(out, "[unloadterm freed bad 0]") != NULL);
+        if (!ok || code != 34 || !strstr(out, "[unloadterm freed bad 0]")) printf("unloadterm child (ok %d, code %lu, %lu ms) said: %s\n", ok, code, took, out);
     }
     {
         char out[256]; code = 0;

@@ -539,25 +539,55 @@ static void module_unlink(tt_module *m)
     }
 }
 
-tt_module *tt_find_module_by_name(const char *name)
+/* the lookups proper; the caller is inside a read section (tt::ModListRead) */
+static inline tt_module *module_by_lname(const char *want)
 {
-    char want[64], have[64];
-    base_name_lower(name, want, sizeof want, true);   /* the caller's string: read outside the section */
-    tt::ModListRead rd;
+    char have[64];
     TT_FOR_EACH_MODULE(m) {
         base_name_lower(m->name, have, sizeof have, true);
         if (!strcmp(want, have)) return m;
     }
     return NULL;
 }
-
-tt_module *tt_find_module_by_addr(const void *addr)
+static inline tt_module *module_by_addr(const void *addr)
 {
     const uint8_t *a = ((const uint8_t*)addr);
-    tt::ModListRead rd;
     TT_FOR_EACH_MODULE(m)
         if (a >= m->base && a < m->base + m->size) return m;
     return NULL;
+}
+tt_module *tt_find_module_by_name(const char *name)
+{
+    char want[64];
+    base_name_lower(name, want, sizeof want, true);   /* the caller's string: read outside the section */
+    tt::ModListRead rd;
+    return module_by_lname(want);
+}
+
+tt_module *tt_find_module_by_addr(const void *addr)
+{
+    tt::ModListRead rd;
+    return module_by_addr(addr);
+}
+/* The base of the module found, read inside the lookup's own section (the module may be freed by FreeLibrary
+ * once the section ends). One section, a no-suspend region like every other one. (Bug: GetModuleHandle,
+ * GetModuleHandleEx by address and RtlPcToFileHeader put a bare section around tt_find_module_by_*, whose own
+ * section is a region. A stop that arrived during the lookup was taken when that inner region ended, inside the
+ * bare one: a thread terminated there kept the section for good, and the next FreeLibrary that unloaded a DLL
+ * waited for it for ever, with the loader lock held.) */
+static void *module_base_by_name(const char *name)
+{
+    char want[64];
+    base_name_lower(name, want, sizeof want, true);
+    tt::ModListRead rd;
+    tt_module *m = module_by_lname(want);
+    return m ? m->base : NULL;
+}
+static void *module_base_by_addr(const void *addr)
+{
+    tt::ModListRead rd;
+    tt_module *m = module_by_addr(addr);
+    return m ? m->base : NULL;
 }
 
 /* The export directory of the 32-bit builtin ntdll, kernel32 and kernelbase: the names GetProcAddress
@@ -2088,12 +2118,7 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     HMODULE h = NULL;
     char bname[64];
     base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
-    {
-        unsigned rd = tt_modlist_read_begin();   /* m may be freed by FreeLibrary once the section ends */
-        tt_module *m = tt_find_module_by_name(bname);
-        if (m) h = (HMODULE)m->base;
-        tt_modlist_read_end(rd);
-    }
+    h = (HMODULE)module_base_by_name(bname);
     if (!h) {
         /* builtin DLLs count as always present (like Windows' known DLLs) */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
@@ -2113,10 +2138,7 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     *out = NULL;
     HMODULE h;
     if (flags & 4 /* FROM_ADDRESS */) {
-        unsigned rd = tt_modlist_read_begin();
-        tt_module *m = tt_find_module_by_addr(name);
-        h = m ? (HMODULE)m->base : NULL;
-        tt_modlist_read_end(rd);
+        h = (HMODULE)module_base_by_addr(name);
         if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
     }
     else h = wide ? tt_GetModuleHandleW((const WCHAR *)name) : u8_GetModuleHandle((const char *)name);
@@ -2356,10 +2378,7 @@ static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 /* RtlPcToFileHeader / RtlImageNtHeader */
 static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
 {
-    unsigned rd = tt_modlist_read_begin();
-    tt_module *m = tt_find_module_by_addr(pc);
-    void *b = m ? m->base : NULL;
-    tt_modlist_read_end(rd);
+    void *b = module_base_by_addr(pc);
     *base = b;
     return b;
 }
