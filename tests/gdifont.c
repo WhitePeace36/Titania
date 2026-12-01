@@ -869,6 +869,65 @@ static void test_huge_sizes(void)
     DeleteDC(dc);
 }
 
+/* TEXTMETRIC's character range from the cmap and OS/2 tables (it was 1E..FFFC, break 20 for every
+ * font), and the ANSI entry points that were missing (GetOutlineTextMetricsA, GetCharacterPlacementA,
+ * GetCharWidthFloatA, GetCharABCWidthsFloatA, TranslateCharsetInfo, GdiGetCharDimensions) */
+static void test_metrics_ansi(void)
+{
+    HDC dc = dib_dc(64, 64, NULL);
+    HGDIOBJ old = SelectObject(dc, font(-20, 400, FALSE, L"Arial"));
+    TEXTMETRICW tw; TEXTMETRICA ta;
+    CHECK(GetTextMetricsW(dc, &tw) && GetTextMetricsA(dc, &ta));
+    /* Liberation Sans / Arial: OS/2 first char 0x20 -> break 0x20, default 0x1F, ANSI first 0x1E */
+    CHECK(tw.tmBreakChar == 0x20 && tw.tmDefaultChar == 0x1F && tw.tmFirstChar <= 0x20 && tw.tmLastChar >= 0xFB02 && tw.tmLastChar <= 0xFFFE);
+    CHECK(ta.tmBreakChar == 0x20 && ta.tmDefaultChar == 0x1F && ta.tmFirstChar == 0x1E && ta.tmLastChar >= 0xFB);
+    /* GetOutlineTextMetricsA: the W numbers, TEXTMETRICA, ANSI names after the structure */
+    UINT need = GetOutlineTextMetricsA(dc, 0, NULL);
+    CHECK(need > sizeof(OUTLINETEXTMETRICA));
+    OUTLINETEXTMETRICA *oa = calloc(1, need);
+    OUTLINETEXTMETRICW ow; ow.otmSize = sizeof ow;
+    CHECK(GetOutlineTextMetricsA(dc, need, oa) == need && GetOutlineTextMetricsW(dc, sizeof ow, &ow));
+    CHECK(oa->otmSize == need && oa->otmEMSquare == ow.otmEMSquare && oa->otmAscent == ow.otmAscent && oa->otmsUnderscorePosition == ow.otmsUnderscorePosition);
+    CHECK(oa->otmTextMetrics.tmHeight == tw.tmHeight && oa->otmTextMetrics.tmBreakChar == 0x20 && oa->otmTextMetrics.tmFirstChar == 0x1E);
+    CHECK((UINT_PTR)oa->otmpFamilyName == sizeof(OUTLINETEXTMETRICA) && (UINT_PTR)oa->otmpFullName < need);
+    const char *fam = (const char *)oa + (UINT_PTR)oa->otmpFamilyName;
+    CHECK(strlen(fam) > 2 && strlen(fam) < 40);
+    CHECK(GetOutlineTextMetricsA(dc, sizeof(OUTLINETEXTMETRICA) - 1, oa) == 0);   /* too small */
+    free(oa);
+    /* GetCharacterPlacementA: the W results for an ANSI string */
+    char outs[8] = { 0 }; int dx[8] = { 0 };
+    GCP_RESULTSA r = { sizeof r }; r.lpOutString = outs; r.lpDx = dx; r.nGlyphs = 8;
+    DWORD ext = GetCharacterPlacementA(dc, "Hello", 5, 0, &r, 0);
+    SIZE sz; GetTextExtentPoint32A(dc, "Hello", 5, &sz);
+    CHECK(LOWORD(ext) == sz.cx && HIWORD(ext) == sz.cy && !strcmp(outs, "Hello") && r.nGlyphs == 5 && dx[0] > 0);
+    CHECK(GetCharacterPlacementA(dc, "Hi", -1, 0, &r, 0) == 0);
+    /* float widths of ANSI codes: the W ones below 0x80 */
+    float fa[3], fw[3]; ABCFLOAT aa[2], aw[2];
+    CHECK(GetCharWidthFloatA(dc, 'a', 'c', fa) && GetCharWidthFloatW(dc, 'a', 'c', fw) && fa[0] == fw[0] && fa[2] == fw[2] && fa[0] > 0);
+    CHECK(!GetCharWidthFloatA(dc, 'c', 'a', fa) && !GetCharWidthFloatA(dc, 'a', 'c', NULL));
+    CHECK(GetCharABCWidthsFloatA(dc, 'A', 'B', aa) && GetCharABCWidthsFloatW(dc, 'A', 'B', aw) && aa[1].abcfB == aw[1].abcfB);
+    /* GdiGetCharDimensions: the alphabet's average width */
+    LONG (WINAPI *pGdiGetCharDimensions)(HDC, TEXTMETRICW *, LONG *) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiGetCharDimensions");
+    CHECK(pGdiGetCharDimensions != NULL);
+    if (pGdiGetCharDimensions) {
+        LONG hgt = 0; TEXTMETRICW t2;
+        GetTextExtentPoint32W(dc, L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 52, &sz);
+        CHECK(pGdiGetCharDimensions(dc, &t2, &hgt) == (sz.cx / 26 + 1) / 2 && hgt == sz.cy && t2.tmHeight == tw.tmHeight);
+        CHECK(pGdiGetCharDimensions(NULL, NULL, NULL) == 0);
+    }
+    /* TranslateCharsetInfo: charset, code page and font signature */
+    CHARSETINFO ci;
+    CHECK(TranslateCharsetInfo((DWORD *)(UINT_PTR)SHIFTJIS_CHARSET, &ci, TCI_SRCCHARSET) && ci.ciACP == 932 && ci.fs.fsCsb[0] == FS_JISJAPAN);
+    CHECK(TranslateCharsetInfo((DWORD *)(UINT_PTR)1251, &ci, TCI_SRCCODEPAGE) && ci.ciCharset == RUSSIAN_CHARSET);
+    DWORD sig = FS_GREEK | FS_TURKISH;
+    CHECK(TranslateCharsetInfo(&sig, &ci, TCI_SRCFONTSIG) && ci.ciCharset == GREEK_CHARSET && ci.ciACP == 1253);
+    CHECK(!TranslateCharsetInfo((DWORD *)(UINT_PTR)1, &ci, TCI_SRCCHARSET) && !TranslateCharsetInfo((DWORD *)(UINT_PTR)12345, &ci, TCI_SRCCODEPAGE));
+    sig = 1u << 10;   /* a reserved bit */
+    CHECK(!TranslateCharsetInfo(&sig, &ci, TCI_SRCFONTSIG) && !TranslateCharsetInfo(NULL, &ci, TCI_SRCFONTSIG) && !TranslateCharsetInfo(&sig, &ci, 77));
+    DeleteObject(SelectObject(dc, old));
+    DeleteDC(dc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) return run_bench();
@@ -887,6 +946,7 @@ int main(int argc, char **argv)
     test_text_pixels();
     test_glyph_bitmaps();
     test_huge_sizes();
+    test_metrics_ansi();
     test_substitutes();
     subst_cleanup();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);

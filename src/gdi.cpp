@@ -1592,7 +1592,7 @@ static WINAPI UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n, DWORD *
 {
     ensure_stock();
     gdi_guard g;
-    if (!gdi_get_dc(h)) return 0;
+    (void)h;   /* filled in for any handle, as Windows does */
     gdi_palette *def = static_cast<gdi_palette *>(gdi_get(stock[15], G_PAL));
     if (out && def && def->entries.size() >= 20)
         for (UINT i = 0; i < n && start + i < 256 && start + i >= start; i++) {
@@ -2820,94 +2820,148 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     gdi_end(dc, &area);
     return TRUE;
 }
-/* GradientFill (msimg32/gdi32 GdiGradientFill): rectangles shaded left to right (GRADIENT_FILL_RECT_H)
- * or top to bottom (RECT_V), triangles shaded between their three vertices (GRADIENT_FILL_TRIANGLE).
- * Colours are 16 bits per channel; the high byte lands in the pixel, alpha too (32 bpp DIBs keep it).
- * A rectangle covers [left, right) x [top, bottom); a triangle the pixels whose centres lie in it
- * (an edge pixel goes to one of two neighbours: the top-left rule). */
-struct TRIVERTEX_ { LONG x, y; USHORT Red, Green, Blue, Alpha; };
-static uint32_t grad_px(double r, double g, double b, double a)
+
+/* ---- GradientFill: Windows' interpolation (16-bit colours, truncated), rectangles and triangles in device space */
+typedef struct { LONG x, y; uint16_t Red, Green, Blue, Alpha; } TRIVERTEX_;
+static inline uint32_t grad_lin(const TRIVERTEX_ *v, long long pos, long long len)
 {
-    auto c = [](double v) { int i = (int)v >> 8; return (uint32_t)(i < 0 ? 0 : i > 255 ? 255 : i); };
-    return c(a) << 24 | c(r) << 16 | c(g) << 8 | c(b);
+    uint32_t r = (uint32_t)((v[0].Red * (len - pos) + v[1].Red * pos) / len / 256), g = (uint32_t)((v[0].Green * (len - pos) + v[1].Green * pos) / len / 256);
+    uint32_t b = (uint32_t)((v[0].Blue * (len - pos) + v[1].Blue * pos) / len / 256), a = (uint32_t)((v[0].Alpha * (len - pos) + v[1].Alpha * pos) / len / 256);
+    return a << 24 | r << 16 | g << 8 | b;
 }
-static WINAPI BOOL tt_GdiGradientFill(HDC hd, TRIVERTEX_ *vert, ULONG nvert, void *mesh, ULONG nmesh, ULONG mode)
+static inline long long grad_edge(long long y, long long x1, long long y1, long long x2, long long y2)
 {
-    if (mode > 2 || !vert || (nmesh && !mesh)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (x2 > x1) return x2 + (y - y2) * (x2 - x1) / (y2 - y1);   /* right to left, for Windows' rounding */
+    return x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+}
+static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void *grad, ULONG ngrad, ULONG mode)
+{
     gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(hd);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    const ULONG *idx = (const ULONG *)mesh;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!vert || !nvert || !grad || !ngrad || mode > 2 || ngrad > 0x10000000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const ULONG *idx = (const ULONG *)grad;
     ULONG per = mode == 2 ? 3 : 2;
-    /* 64-bit count (bug: nmesh * per wrapped in 32 bits and validated nothing) */
-    for (uint64_t i = 0; i < (uint64_t)nmesh * per; i++) if (idx[i] >= nvert) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (dc->mf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }   /* not recorded into metafiles */
-    gdi_view v;
-    if (!nmesh || !gdi_begin(dc, &v)) return TRUE;
+    for (ULONG i = 0; i < ngrad * per; i++) if (idx[i] >= nvert) return FALSE;
+    if (dc->mf) return TRUE;   /* metafiles do not record it */
+    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return TRUE;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
-    int nb; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &nb);
-    /* The loops run over the shape's bounding box intersected with each clip box and the view: the cost is
-     * the visible area, not the shape's (bug: a huge rectangle on a small DIB iterated every pixel of it,
-     * and out-of-range coordinates went through (int) conversions and int differences: UB). Coordinates
-     * are clamped to +-2^31 as doubles and kept in 64 bits. */
-    auto clampd = [](double d) { return d != d ? 0.0 : d < -2147483648.0 ? -2147483648.0 : d > 2147483647.0 ? 2147483647.0 : d; };
-    RECT changed = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
-    auto each_box = [&](int64_t x0, int64_t y0, int64_t x1, int64_t y1, auto &&pixel) {
-        for (int i = 0; i < nb; i++) {
-            int64_t cx0 = std::max<int64_t>({ x0, bx[i].x1, 0 }), cy0 = std::max<int64_t>({ y0, bx[i].y1, 0 });
-            int64_t cx1 = std::min<int64_t>({ x1, bx[i].x2, v.w }), cy1 = std::min<int64_t>({ y1, bx[i].y2, v.h });
-            if (cx0 >= cx1 || cy0 >= cy1) continue;
-            for (int y = (int)cy0; y < (int)cy1; y++) for (int x = (int)cx0; x < (int)cx1; x++) pixel(x, y);
-            changed = { std::min<LONG>(changed.left, (LONG)cx0), std::min<LONG>(changed.top, (LONG)cy0), std::max<LONG>(changed.right, (LONG)cx1), std::max<LONG>(changed.bottom, (LONG)cy1) };
-        }
-    };
-    auto dev = [&](const TRIVERTEX_ &t, double *x, double *y) { gdi_lp_to_dp(dc, t.x, t.y, x, y); *x = clampd(*x + dc->origin.x); *y = clampd(*y + dc->origin.y); };
-    for (ULONG m = 0; m < nmesh; m++) {
+    pixman_box32_t *e = pixman_region32_extents(&clip);
+    RECT area = { e->x1, e->y1, e->x2, e->y2 };
+    gdi_view v;
+    if (area.left >= area.right || !gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
+    int ox = dc->origin.x, oy = dc->origin.y;
+    BOOL ret = TRUE;
+    RECT touched = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+    auto dev = [&](ULONG i, long long *x, long long *y) { double dx, dy; gdi_lp_to_dp(dc, vert[i].x, vert[i].y, &dx, &dy); *x = (long long)lround(dx) + ox; *y = (long long)lround(dy) + oy; };
+    for (ULONG gi = 0; gi < ngrad; gi++) {
+        const ULONG *t = idx + gi * per;
+        TRIVERTEX_ tv[3]; long long X[3], Y[3];
         if (mode < 2) {
-            const TRIVERTEX_ *a = &vert[idx[2 * m]], *b = &vert[idx[2 * m + 1]];
-            double ax, ay, bxx, byy; dev(*a, &ax, &ay); dev(*b, &bxx, &byy);
-            bool h = mode == 0;
-            /* the colour runs from the vertex on the left (top) to the other one */
-            if ((h ? bxx < ax : byy < ay)) { std::swap(a, b); std::swap(ax, bxx); std::swap(ay, byy); }
-            int64_t x0 = llround(std::min(ax, bxx)), x1 = llround(std::max(ax, bxx)), y0 = llround(std::min(ay, byy)), y1 = llround(std::max(ay, byy));
-            int64_t span = h ? x1 - x0 : y1 - y0;
-            if (x1 <= x0 || y1 <= y0) continue;
-            double dr = b->Red - a->Red, dg = b->Green - a->Green, db = b->Blue - a->Blue, da = b->Alpha - a->Alpha;
-            each_box(x0, y0, x1, y1, [&](int x, int y) {
-                double t = (double)(h ? x - x0 : y - y0) / (double)span;
-                v.px[(long)y * v.pitch + x] = grad_px(a->Red + dr * t, a->Green + dg * t, a->Blue + db * t, a->Alpha + da * t);
-            });
+            ULONG a = t[0], b = t[1];
+            dev(a, &X[0], &Y[0]); dev(b, &X[1], &Y[1]);
+            bool horiz = mode == 0;
+            if (horiz ? X[1] < X[0] : Y[1] < Y[0]) { std::swap(a, b); std::swap(X[0], X[1]); std::swap(Y[0], Y[1]); }   /* the colours follow */
+            tv[0] = vert[a]; tv[1] = vert[b];
+            long long l = horiz ? X[0] : std::min(X[0], X[1]), r = horiz ? X[1] : std::max(X[0], X[1]);
+            long long tp = horiz ? std::min(Y[0], Y[1]) : Y[0], bt = horiz ? std::max(Y[0], Y[1]) : Y[1];
+            for (int i = 0; i < n; i++) {
+                long long x0 = std::max<long long>(l, bx[i].x1), x1 = std::min<long long>(r, bx[i].x2), y0 = std::max<long long>(tp, bx[i].y1), y1 = std::min<long long>(bt, bx[i].y2);
+                if (x0 >= x1 || y0 >= y1) continue;
+                for (long long y = y0; y < y1; y++) {
+                    uint32_t *row = v.px + (long)y * v.pitch;
+                    if (horiz) for (long long x = x0; x < x1; x++) row[x] = grad_lin(tv, x - X[0], X[1] - X[0]);
+                    else { uint32_t c = grad_lin(tv, y - Y[0], Y[1] - Y[0]); for (long long x = x0; x < x1; x++) row[x] = c; }
+                }
+                touched = { std::min<LONG>(touched.left, (LONG)x0), std::min<LONG>(touched.top, (LONG)y0), std::max<LONG>(touched.right, (LONG)x1), std::max<LONG>(touched.bottom, (LONG)y1) };
+            }
             continue;
         }
-        const TRIVERTEX_ *t[3] = { &vert[idx[3 * m]], &vert[idx[3 * m + 1]], &vert[idx[3 * m + 2]] };
-        double px[3], py[3];
-        for (int k = 0; k < 3; k++) dev(*t[k], &px[k], &py[k]);
-        double area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
-        if (area == 0) continue;
-        int64_t x0 = (int64_t)floor(std::min({ px[0], px[1], px[2] })), x1 = (int64_t)ceil(std::max({ px[0], px[1], px[2] }));
-        int64_t y0 = (int64_t)floor(std::min({ py[0], py[1], py[2] })), y1 = (int64_t)ceil(std::max({ py[0], py[1], py[2] }));
-        /* top-left rule: an edge counts when it is a top edge (horizontal, the others below) or a left edge */
-        auto edge_in = [&](int i, int j, double w) {
-            if (w > 0) return true;
-            if (w < 0) return false;
-            double dx = px[j] - px[i], dy = py[j] - py[i];
-            if (area < 0) { dx = -dx; dy = -dy; }
-            return (dy == 0 && dx < 0) || dy > 0;
-        };
-        each_box(x0, y0, x1, y1, [&](int x, int y) {
-            double cx = x, cy = y;   /* pixel centres at integer device coordinates, as Windows samples */
-            double w0 = ((px[2] - px[1]) * (cy - py[1]) - (py[2] - py[1]) * (cx - px[1])) / area;
-            double w1 = ((px[0] - px[2]) * (cy - py[2]) - (py[0] - py[2]) * (cx - px[2])) / area;
-            double w2 = 1 - w0 - w1;
-            if (!edge_in(1, 2, w0) || !edge_in(2, 0, w1) || !edge_in(0, 1, w2)) return;
-            v.px[(long)y * v.pitch + x] = grad_px(w0 * t[0]->Red + w1 * t[1]->Red + w2 * t[2]->Red, w0 * t[0]->Green + w1 * t[1]->Green + w2 * t[2]->Green,
-                                                  w0 * t[0]->Blue + w1 * t[1]->Blue + w2 * t[2]->Blue, w0 * t[0]->Alpha + w1 * t[1]->Alpha + w2 * t[2]->Alpha);
-        });
+        /* a triangle: vertices sorted by y, spans between the edges, barycentric colours */
+        ULONG o[3] = { t[0], t[1], t[2] };
+        for (int k = 0; k < 3; k++) dev(o[k], &X[k], &Y[k]);
+        for (int a = 0; a < 2; a++) for (int b = 0; b < 2 - a; b++) if (Y[b] > Y[b + 1]) { std::swap(Y[b], Y[b + 1]); std::swap(X[b], X[b + 1]); std::swap(o[b], o[b + 1]); }
+        for (int k = 0; k < 3; k++) tv[k] = vert[o[k]];
+        long long det = (Y[2] - Y[1]) * (X[2] - X[0]) - (X[2] - X[1]) * (Y[2] - Y[0]);
+        /* an empty or invisible bounding box draws nothing and succeeds; a flat triangle with an area to cover fails */
+        long long bl = std::min({ X[0], X[1], X[2] }), br = std::max({ X[0], X[1], X[2] });
+        if (bl >= br || Y[0] >= Y[2] || br <= area.left || bl >= area.right || Y[2] <= area.top || Y[0] >= area.bottom) continue;
+        if (!det) { ret = FALSE; continue; }
+        for (int i = 0; i < n; i++) {
+            long long y0 = std::max<long long>(Y[0], bx[i].y1), y1 = std::min<long long>(Y[2], bx[i].y2);
+            for (long long y = y0; y < y1; y++) {
+                long long xa = y < Y[1] ? grad_edge(y, X[0], Y[0], X[1], Y[1]) : grad_edge(y, X[1], Y[1], X[2], Y[2]);
+                long long xb = grad_edge(y, X[0], Y[0], X[2], Y[2]);
+                long long x0 = std::max<long long>(bx[i].x1, std::min(xa, xb)), x1 = std::min<long long>(bx[i].x2, std::max(xa, xb));
+                uint32_t *row = v.px + (long)y * v.pitch;
+                for (long long x = x0; x < x1; x++) {
+                    long long l1 = (Y[1] - Y[2]) * (x - X[2]) - (X[1] - X[2]) * (y - Y[2]), l2 = (Y[2] - Y[0]) * (x - X[2]) - (X[2] - X[0]) * (y - Y[2]), l3 = det - l1 - l2;
+                    uint32_t r = (uint32_t)((tv[0].Red * l1 + tv[1].Red * l2 + tv[2].Red * l3) / det / 256), gg = (uint32_t)((tv[0].Green * l1 + tv[1].Green * l2 + tv[2].Green * l3) / det / 256);
+                    uint32_t b = (uint32_t)((tv[0].Blue * l1 + tv[1].Blue * l2 + tv[2].Blue * l3) / det / 256), a = (uint32_t)((tv[0].Alpha * l1 + tv[1].Alpha * l2 + tv[2].Alpha * l3) / det / 256);
+                    row[x] = (a & 0xFF) << 24 | (r & 0xFF) << 16 | (gg & 0xFF) << 8 | (b & 0xFF);
+                }
+                if (x0 < x1) touched = { std::min<LONG>(touched.left, (LONG)x0), std::min<LONG>(touched.top, (LONG)y), std::max<LONG>(touched.right, (LONG)x1), std::max<LONG>(touched.bottom, (LONG)y + 1) };
+            }
+        }
     }
     pixman_region32_fini(&clip);
-    if (changed.left >= changed.right) changed = { 0, 0, 0, 0 };
-    gdi_end(dc, &changed);
+    if (touched.left < touched.right) gdi_end(dc, &touched);
+    return ret;
+}
+
+/* ---- palette and brush odds and ends */
+typedef struct { BYTE peRed, peGreen, peBlue, peFlags; } PALETTEENTRY_;
+/* AnimatePalette: only entries created with PC_RESERVED change */
+static WINAPI BOOL tt_AnimatePalette(HGDIOBJ hp, UINT start, UINT n, const PALETTEENTRY_ *e)
+{
+    gdi_guard g;
+    gdi_palette *p = static_cast<gdi_palette *>(gdi_get(hp, G_PAL));
+    if (!p || (e == nullptr && n) || hp == stock[15]) return FALSE;
+    if (start >= p->entries.size()) return FALSE;
+    n = (UINT)std::min<size_t>(n, p->entries.size() - start);
+    for (UINT i = 0; i < n; i++) {
+        uint32_t &cur = p->entries[start + i];
+        if (!((cur >> 24) & 1 /* PC_RESERVED */)) continue;
+        cur = (cur & 0xFF000000u) | (uint32_t)e[i].peBlue << 16 | (uint32_t)e[i].peGreen << 8 | e[i].peRed;
+    }
     return TRUE;
+}
+static UINT system_palette_use = 1;   /* SYSPAL_STATIC */
+static WINAPI UINT tt_SetSystemPaletteUse(HDC h, UINT use)
+{
+    gdi_guard g;
+    if (!gdi_get_dc(h) || (use != 1 && use != 2 && use != 3)) return 0;   /* SYSPAL_ERROR */
+    UINT old = system_palette_use; system_palette_use = use;
+    return old;
+}
+static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
+{
+    typedef void *(WINAPI *lock_t)(HANDLE); typedef BOOL (WINAPI *unlock_t)(HANDLE);
+    void *p = mem ? ((lock_t)tt_builtin_lookup("kernel32", "GlobalLock"))(mem) : nullptr;
+    if (!p) return nullptr;
+    HGDIOBJ br = tt_CreateDIBPatternBrushPt(p, usage);
+    ((unlock_t)tt_builtin_lookup("kernel32", "GlobalUnlock"))(mem);
+    return br;
+}
+static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old) { (void)h; (void)x; (void)y; (void)old; return FALSE; }   /* does nothing since Windows 2000 */
+static WINAPI BOOL tt_UpdateColors(HDC h) { return gdi_get_dc(h) != nullptr; }   /* a true colour display: nothing to remap */
+static WINAPI BOOL tt_GdiIsMetaFileDC(HDC h) { gdi_guard g; gdi_obj *o = gdi_get(h); return o && (o->type == G_METADC || o->type == G_ENHMETADC); }
+static WINAPI BOOL tt_GdiIsPlayMetafileDC(HDC h) { (void)h; return FALSE; }
+/* EnumObjects: the solid pens and the solid and hatched brushes a display offers */
+static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPARAM), LPARAM l)
+{
+    static const COLORREF colors[16] = { 0x000000, 0xFFFFFF, 0x0000FF, 0x00FF00, 0xFF0000, 0x00FFFF, 0xFF00FF, 0xFFFF00,
+                                         0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0x808080, 0xC0C0C0 };
+    if (!gdi_get_dc(h) || !proc) return 0;
+    int ret = 0;
+    if (type == 1 /* OBJ_PEN */) {
+        for (COLORREF c : colors) { LOGPEN_ lp = { 0, { 1, 0 }, c }; if (!(ret = proc(&lp, l))) break; }
+    } else if (type == 2 /* OBJ_BRUSH */) {
+        for (COLORREF c : colors) { LOGBRUSH_ lb = { 0, c, 0 }; if (!(ret = proc(&lb, l))) return 0; }
+        for (int i = 0; i <= 5; i++) { LOGBRUSH_ lb = { 2, 0, (ULONG_PTR)i }; if (!(ret = proc(&lb, l))) break; }
+    }
+    return ret;
 }
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
@@ -3331,6 +3385,9 @@ TT_EXPORTS("gdi32", gdi32_core,
     TT_X(EndPage), TT_X(AbortDoc), TT_X(SetAbortProc), TT_X(CancelDC), TT_X(Escape), TT_X(ExtEscape), TT_X(GetICMProfileW),
     TT_X(GetICMProfileA), TT_X(SetICMMode), TT_X(GetDeviceGammaRamp), TT_X(SetDeviceGammaRamp), TT_X(GdiIsMetaPrintDC),
     TT_X(GetColorAdjustment), TT_X(SetColorAdjustment))
+TT_EXPORTS("gdi32", gdi32_more,
+    TT_X(AnimatePalette), TT_X(SetSystemPaletteUse), TT_X(CreateDIBPatternBrush), TT_X(FixBrushOrgEx), TT_X(UpdateColors),
+    TT_X(GdiIsMetaFileDC), TT_X(GdiIsPlayMetafileDC), TT_X(EnumObjects))
 /* msimg32 forwards to gdi32 */
 TT_EXPORTS("msimg32", msimg32, { "AlphaBlend", (void *)tt_GdiAlphaBlend }, { "TransparentBlt", (void *)tt_GdiTransparentBlt }, { "GradientFill", (void *)tt_GdiGradientFill })
 TT_EXPORTS("user32", user32_gdi,

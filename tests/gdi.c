@@ -594,6 +594,80 @@ static void test_palette_objects(void)
     SetLastError(0);
     CHECK(GetObjectA(GetStockObject(BLACK_PEN), 1000, (void *)64) == 0 && GetLastError() == ERROR_NOACCESS);
 }
+
+/* ---- GradientFill (msimg32 and gdi32; it was missing: installers' banners came out empty) ---- */
+static void test_gradient(void)
+{
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 16, 16, TRUE);
+    clear(p, 256, 0x123456);
+    TRIVERTEX v[3] = { { 0, 0, 0xff00, 0, 0, 0 }, { 8, 2, 0, 0, 0xff00, 0xff00 }, { 0, 15, 0, 0xff00, 0, 0 } };
+    GRADIENT_RECT r = { 0, 1 };
+    CHECK(GradientFill(dc, v, 2, &r, 1, GRADIENT_FILL_RECT_H));
+    CHECK(PX(p, 16, 0, 0) == 0xFF0000 && PX(p, 16, 4, 1) == 0x7F007F && PX(p, 16, 7, 1) == 0x1F00DF && PX(p, 16, 8, 0) == 0x123456 && PX(p, 16, 0, 2) == 0x123456);
+    CHECK((p[7] >> 24) == 0xDF);   /* alpha is interpolated too */
+    clear(p, 256, 0x123456);
+    CHECK(GdiGradientFill(dc, v, 2, &r, 1, GRADIENT_FILL_RECT_V) && PX(p, 16, 3, 0) == 0xFF0000 && PX(p, 16, 3, 1) == 0x7F007F && PX(p, 16, 8, 0) == 0x123456);
+    clear(p, 256, 0x123456);
+    GRADIENT_TRIANGLE t = { 0, 1, 2 };
+    CHECK(GradientFill(dc, v, 3, &t, 1, GRADIENT_FILL_TRIANGLE) && PX(p, 16, 0, 5) != 0x123456 && PX(p, 16, 6, 5) != 0x123456 && PX(p, 16, 7, 5) == 0x123456 && PX(p, 16, 15, 15) == 0x123456);
+    /* misuse */
+    SetLastError(0xdeadbeef);
+    CHECK(!GradientFill(dc, v, 2, &r, 1, 3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GradientFill(dc, NULL, 2, &r, 1, GRADIENT_FILL_RECT_H) && !GradientFill(dc, v, 0, &r, 1, GRADIENT_FILL_RECT_H) && !GradientFill(dc, v, 2, NULL, 1, GRADIENT_FILL_RECT_H));
+    GRADIENT_RECT bad = { 0, 5 };
+    CHECK(!GradientFill(dc, v, 2, &bad, 1, GRADIENT_FILL_RECT_H));   /* a vertex index past the array */
+    SetLastError(0xdeadbeef);
+    CHECK(!GradientFill(NULL, v, 2, &r, 1, GRADIENT_FILL_RECT_H) && GetLastError() == ERROR_INVALID_PARAMETER);
+    TRIVERTEX flat[3] = { { 0, 0 }, { 5, 0 }, { 9, 0 } };   /* a flat triangle without an area: nothing to do */
+    CHECK(GradientFill(dc, flat, 3, &t, 1, GRADIENT_FILL_TRIANGLE));
+    TRIVERTEX line[3] = { { 0, 0 }, { 4, 4 }, { 8, 8 } };   /* collinear over a box it would cover: fails */
+    CHECK(!GradientFill(dc, line, 3, &t, 1, GRADIENT_FILL_TRIANGLE));
+    DeleteDC(dc); DeleteObject(bm);
+}
+/* ---- AnimatePalette, SetSystemPaletteUse, CreateDIBPatternBrush, EnumObjects and friends (missing before) ---- */
+static int enum_n;
+static int CALLBACK enum_cb(void *obj, LPARAM l) { (void)obj; enum_n++; return enum_n < (int)l; }
+static void test_gdi_odds(void)
+{
+    struct { WORD ver, n; PALETTEENTRY e[3]; } lp = { 0x300, 3, { { 1, 2, 3, PC_RESERVED }, { 4, 5, 6, 0 }, { 7, 8, 9, PC_RESERVED } } };
+    HPALETTE pal = CreatePalette((LOGPALETTE *)&lp);
+    PALETTEENTRY ne[3] = { { 10, 11, 12, 0 }, { 13, 14, 15, 0 }, { 16, 17, 18, 0 } }, got[3];
+    CHECK(AnimatePalette(pal, 0, 3, ne) && GetPaletteEntries(pal, 0, 3, got) == 3);
+    CHECK(got[0].peRed == 10 && got[0].peFlags == PC_RESERVED && got[1].peRed == 4 && got[2].peBlue == 18);   /* only PC_RESERVED entries change */
+    CHECK(AnimatePalette(pal, 2, 5, ne) && GetPaletteEntries(pal, 2, 1, got) == 1 && got[0].peRed == 10);   /* clamped to the palette */
+    CHECK(!AnimatePalette(pal, 3, 1, ne) && !AnimatePalette((HPALETTE)0xdead, 0, 1, ne) && !AnimatePalette(GetStockObject(DEFAULT_PALETTE), 0, 1, ne));
+    DeleteObject(pal);
+    HDC dc = GetDC(NULL);
+    CHECK(SetSystemPaletteUse(dc, SYSPAL_NOSTATIC) == SYSPAL_STATIC && SetSystemPaletteUse(dc, SYSPAL_STATIC) == SYSPAL_NOSTATIC);
+    CHECK(SetSystemPaletteUse(dc, 77) == SYSPAL_ERROR && SetSystemPaletteUse(NULL, SYSPAL_STATIC) == SYSPAL_ERROR);
+    POINT o = { 5, 5 };
+    CHECK(!FixBrushOrgEx(dc, 3, 3, &o) && o.x == 5 && o.y == 5 && UpdateColors(dc) && !UpdateColors(NULL));   /* does nothing since Windows 2000 */
+    enum_n = 0; CHECK(EnumObjects(dc, OBJ_PEN, (GOBJENUMPROC)enum_cb, 100) == 1 && enum_n == 16);   /* all 16 seen, the last result returned */
+    enum_n = 0; CHECK(EnumObjects(dc, OBJ_BRUSH, (GOBJENUMPROC)enum_cb, 3) == 0 && enum_n == 3);    /* stops when the callback returns 0 */
+    enum_n = 0; CHECK(EnumObjects(dc, OBJ_BRUSH, (GOBJENUMPROC)enum_cb, 1000) == 1 && enum_n == 22);
+    CHECK(EnumObjects(dc, OBJ_FONT, (GOBJENUMPROC)enum_cb, 1) == 0 && EnumObjects(NULL, OBJ_PEN, (GOBJENUMPROC)enum_cb, 1) == 0);
+    ReleaseDC(NULL, dc);
+    HDC mf = CreateEnhMetaFileW(NULL, NULL, NULL, NULL), mem = CreateCompatibleDC(NULL);
+    BOOL (WINAPI *pGdiIsMetaFileDC)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsMetaFileDC");
+    BOOL (WINAPI *pGdiIsPlayMetafileDC)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsPlayMetafileDC");
+    CHECK(pGdiIsMetaFileDC && pGdiIsPlayMetafileDC);
+    if (pGdiIsMetaFileDC && pGdiIsPlayMetafileDC) CHECK(pGdiIsMetaFileDC(mf) && !pGdiIsMetaFileDC(mem) && !pGdiIsMetaFileDC(NULL) && !pGdiIsPlayMetafileDC(mem));
+    DeleteEnhMetaFile(CloseEnhMetaFile(mf));
+    /* CreateDIBPatternBrush takes a global memory handle */
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + 8 + 32);
+    BITMAPINFOHEADER *bi = GlobalLock(g);
+    memset(bi, 0, sizeof *bi + 8 + 32);
+    bi->biSize = sizeof *bi; bi->biWidth = 8; bi->biHeight = 8; bi->biPlanes = 1; bi->biBitCount = 1;
+    ((RGBQUAD *)(bi + 1))[1].rgbRed = 0xff;
+    memset((BYTE *)(bi + 1) + 8, 0xff, 32);
+    GlobalUnlock(g);
+    HBRUSH br = CreateDIBPatternBrush(g, DIB_RGB_COLORS);
+    HDC t; HBITMAP tb; DWORD *tp = dib(&t, &tb, 4, 4, TRUE);
+    CHECK(br && SelectObject(t, br) && PatBlt(t, 0, 0, 4, 4, PATCOPY) && PX(tp, 4, 2, 2) == 0xFF0000);
+    CHECK(!CreateDIBPatternBrush(NULL, DIB_RGB_COLORS));
+    DeleteDC(t); DeleteObject(tb); DeleteObject(br); GlobalFree(g); DeleteDC(mem);
+}
 int main(void)
 {
     /* stock objects */
@@ -944,6 +1018,8 @@ int main(void)
     test_mono();
     test_dib_info();
     test_palette_objects();
+    test_gradient();
+    test_gdi_odds();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

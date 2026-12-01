@@ -63,7 +63,8 @@ unsigned font_generation = 1;
  * Requests: the LOGFONT fields matching depends on + the DC scale -> gdi_face, LRU-bounded; programs
  *   that create and delete the same fonts every frame hit it instead of fontconfig.
  * Matches: family/weight/slant/pitch (or a fallback character) -> font file, fontconfig's answer. */
-struct ft_file { std::string key, path; int index = 0; FT_Face face = nullptr; mem_font *mem = nullptr; int refs = 0; };
+struct char_range { WCHAR first_w, last_w, brk, def; BYTE first_a, last_a; };
+struct ft_file { std::string key, path; int index = 0; FT_Face face = nullptr; mem_font *mem = nullptr; int refs = 0; bool have_range = false; char_range range{}; };
 std::unordered_map<std::string, ft_file *> files;
 
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
@@ -74,6 +75,54 @@ bool fixed_pitch(FT_Face face)
     if (FT_IS_FIXED_WIDTH(face)) return true;
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     return os2 && os2->panose[0] == 2 /* Latin text */ && os2->panose[3] == 9 /* monospaced */;
+}
+/* TEXTMETRIC's first, last, break and default characters as Windows derives them: the W range from
+ * the Microsoft cmap's first and last segments (format 4), break/default from the OS/2 first
+ * character; symbol fonts use the private-use range. Fonts without these tables keep 1E..FFFC. */
+char_range font_char_range(ft_file *file)
+{
+    if (file->have_range) return file->range;
+    char_range r = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
+    FT_Face face = file->face;
+    TT_OS2 *os2 = FT_IS_SFNT(face) ? (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2) : nullptr;
+    FT_ULong len = 0;
+    std::vector<uint8_t> cmap;
+    if (os2 && !FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &len) && len >= 4 && len < (64u << 20)) {
+        cmap.resize(len);
+        if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &len)) cmap.clear();
+    }
+    auto be16 = [&](size_t o) -> unsigned { return o + 2 <= cmap.size() ? (unsigned)cmap[o] << 8 | cmap[o + 1] : 0; };
+    auto be32 = [&](size_t o) -> size_t { return o + 4 <= cmap.size() ? (size_t)be16(o) << 16 | be16(o + 2) : 0; };
+    size_t uni = 0, sym = 0;
+    for (unsigned i = 0, n = be16(2); !cmap.empty() && i < n; i++) {
+        unsigned plat = be16(4 + i * 8), enc = be16(6 + i * 8);
+        if (plat == 3 && enc == 1 && !uni) uni = be32(8 + i * 8);
+        if (plat == 3 && enc == 0 && !sym) sym = be32(8 + i * 8);
+    }
+    size_t sub = uni ? uni : sym;
+    unsigned first = 0x10000, last = 0;
+    if (sub && be16(sub) == 4) {   /* the segments' start and end codes, the 0xFFFF one excluded */
+        unsigned segs = be16(sub + 6) / 2;
+        for (unsigned i = 0; i < segs; i++) {
+            unsigned start = be16(sub + 16 + segs * 2 + i * 2), end = be16(sub + 14 + i * 2);
+            if (start > 0xFFFE) break;
+            if (first == 0x10000) first = start;
+            last = std::min(end, 0xFFFEu);
+        }
+    }
+    if (os2 && first != 0x10000) {
+        unsigned of = os2->usFirstCharIndex, ol = os2->usLastCharIndex;
+        if (!uni || (first >= 0xF000 && first < 0xF100)) {   /* a symbol font */
+            r.first_w = 0; r.last_w = 0xF0FF; r.brk = 0x20; r.def = 0x1F; r.first_a = 0x1E;
+            r.last_a = (BYTE)std::min(ol - of + 0x20, 0xFFu);
+        } else {
+            r.first_w = (WCHAR)first; r.last_w = (WCHAR)last;
+            r.brk = (WCHAR)(of <= 1 ? of + 2 : of > 0xFF ? 0x20 : of);
+            r.def = (WCHAR)(r.brk - 1); r.first_a = (BYTE)(r.def - 1); r.last_a = (BYTE)std::min(ol, 0xFFu);
+        }
+    }
+    file->range = r; file->have_range = true;
+    return r;
 }
 ft_file *open_file(const std::string &path, int index, mem_font *mem)
 {
@@ -726,7 +775,8 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
     tm->tmWeight = font->lf.lfWeight ? font->lf.lfWeight : os2 ? os2->usWeightClass : (m.face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
     tm->tmDigitizedAspectX = tm->tmDigitizedAspectY = 96;
-    tm->tmFirstChar = 0x1E; tm->tmLastChar = 0xFFFC; tm->tmDefaultChar = 0x1F; tm->tmBreakChar = 0x20;
+    char_range cr = font_char_range(m.file);
+    tm->tmFirstChar = cr.first_w; tm->tmLastChar = cr.last_w; tm->tmDefaultChar = cr.def; tm->tmBreakChar = cr.brk;
     tm->tmItalic = font->lf.lfItalic ? 255 : 0; tm->tmUnderlined = font->lf.lfUnderline ? 255 : 0; tm->tmStruckOut = font->lf.lfStrikeOut ? 255 : 0;
     bool fixed = fixed_pitch(m.face);
     int family = font->lf.lfPitchAndFamily & 0xF0;
@@ -752,10 +802,12 @@ static WINAPI BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm)
 static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
 {
     TEXTMETRICW_ w;
-    if (!tt_GetTextMetricsW(h, &w)) return FALSE;
+    if (!out || !tt_GetTextMetricsW(h, &w)) return FALSE;
+    char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
+    { gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f; if (dc_font(h, &dc, &font, &f)) cr = font_char_range(f->main.file); }
     uint8_t *o = (uint8_t *)out;
     memcpy(o, &w, 44);
-    o[44] = (BYTE)std::min<WCHAR>(w.tmFirstChar, 0x1E); o[45] = 0xFF; o[46] = 0x1F; o[47] = 0x20;
+    o[44] = cr.first_a; o[45] = cr.last_a; o[46] = (BYTE)cr.def; o[47] = (BYTE)cr.brk;
     memcpy(o + 48, &w.tmItalic, 5);
     return TRUE;
 }
@@ -2006,3 +2058,157 @@ TT_EXPORTS("gdi32", gdi_text,
     TT_X(RemoveFontResourceW), TT_X(RemoveFontResourceA), TT_X(RemoveFontResourceExA), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx))
 TT_EXPORTS("user32", user32_text,
     TT_X(DrawTextExW), TT_X(DrawTextW), TT_X(DrawTextA), TT_X(DrawTextExA), TT_X(TabbedTextOutW), TT_X(GetTabbedTextExtentW))
+
+/* ------------------------------------------------------------------ ANSI entry points without a W twin in the table above
+ * (ANSI strings through kernel32's code page functions) */
+namespace {
+typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+typedef int (WINAPI *wc2mb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+std::u16string acp_to_w(const char *s, int n)
+{
+    static mb2wc_t fn;
+    if (!fn) fn = (mb2wc_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+    if (!s || !n) return {};
+    int len = fn(0 /* CP_ACP */, 0, s, n, nullptr, 0);
+    std::u16string w((size_t)std::max(len, 0), u'\0');
+    if (len > 0) fn(0, 0, s, n, (WCHAR *)w.data(), len);
+    return w;
+}
+std::string w_to_acp(const char16_t *w, int n)
+{
+    static wc2mb_t fn;
+    if (!fn) fn = (wc2mb_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
+    if (!w || !n) return {};
+    int len = fn(0 /* CP_ACP */, 0, (const WCHAR *)w, n, nullptr, 0, nullptr, nullptr);
+    std::string a((size_t)std::max(len, 0), '\0');
+    if (len > 0) fn(0, 0, (const WCHAR *)w, n, a.data(), len, nullptr, nullptr);
+    return a;
+}
+typedef struct { LONG l[11]; BYTE tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar, tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; } TEXTMETRICA_;
+static_assert(sizeof(TEXTMETRICA_) == 56, "TEXTMETRICA layout");
+typedef struct {
+    UINT otmSize; TEXTMETRICA_ otmTextMetrics; BYTE otmFiller; PANOSE_ otmPanoseNumber; UINT otmfsSelection, otmfsType;
+    int otmsCharSlopeRise, otmsCharSlopeRun, otmItalicAngle; UINT otmEMSquare; int otmAscent, otmDescent; UINT otmLineGap, otmsCapEmHeight, otmsXHeight;
+    RECT otmrcFontBox; int otmMacAscent, otmMacDescent; UINT otmMacLineGap, otmusMinimumPPEM;
+    POINT otmptSubscriptSize, otmptSubscriptOffset, otmptSuperscriptSize, otmptSuperscriptOffset; UINT otmsStrikeoutSize; int otmsStrikeoutPosition;
+    int otmsUnderscoreSize, otmsUnderscorePosition; char *otmpFamilyName, *otmpFaceName, *otmpStyleName, *otmpFullName;
+} OTMA_;
+typedef struct { DWORD lStructSize; LPSTR lpOutString; UINT *lpOrder; int *lpDx; int *lpCaretPos; LPSTR lpClass; LPWSTR lpGlyphs; UINT nGlyphs; int nMaxFit; } GCP_RESULTSA_;
+typedef struct { UINT ciCharset, ciACP; DWORD fsUsb[4], fsCsb[2]; } CHARSETINFO_;
+/* the font signature bits and their charsets/code pages (bit index = position in fsCsb[0]) */
+const struct { BYTE charset; WORD acp; } tci_bits[32] = {
+    { 0, 1252 }, { 238, 1250 }, { 204, 1251 }, { 161, 1253 }, { 162, 1254 }, { 177, 1255 }, { 178, 1256 }, { 186, 1257 },
+    { 163, 1258 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 },
+    { 222, 874 }, { 128, 932 }, { 134, 936 }, { 129, 949 }, { 136, 950 }, { 130, 1361 }, { 1, 0 }, { 1, 0 },
+    { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 1, 0 }, { 2, 42 /* CP_SYMBOL */ },
+};
+}
+/* OUTLINETEXTMETRICA: the W structure with TEXTMETRICA and the names in the ANSI code page */
+static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
+{
+    UINT wn = tt_GetOutlineTextMetricsW(h, 0, nullptr);
+    if (!wn) return 0;
+    std::vector<uint8_t> wb(wn);
+    if (!tt_GetOutlineTextMetricsW(h, wn, (OTM_ *)wb.data())) return 0;
+    const OTM_ *w = (const OTM_ *)wb.data();
+    auto str = [&](char *off) { size_t o = (size_t)(uintptr_t)off; const char16_t *p = o < wn ? (const char16_t *)(wb.data() + o) : u""; return w_to_acp(p, -1); };
+    std::string names[4] = { str(w->otmpFamilyName), str(w->otmpFaceName), str(w->otmpStyleName), str(w->otmpFullName) };   /* with their terminators */
+    UINT need = (UINT)sizeof(OTMA_);
+    for (auto &s : names) need += (UINT)std::max<size_t>(s.size(), 1);
+    if (!out) return need;
+    if (n < sizeof(OTMA_)) return 0;
+    OTMA_ a = {};
+    a.otmSize = need;
+    memcpy(&a.otmTextMetrics, &w->otmTextMetrics, 44);
+    uint8_t tma[56];
+    if (tt_GetTextMetricsA(h, tma)) memcpy(&a.otmTextMetrics, tma, sizeof tma);
+    memcpy(&a.otmFiller, &w->otmFiller, offsetof(OTM_, otmpFamilyName) - offsetof(OTM_, otmFiller));   /* the same layout from here */
+    std::string tail;
+    char **ptrs[4] = { &a.otmpFamilyName, &a.otmpFaceName, &a.otmpStyleName, &a.otmpFullName };
+    for (int i = 0; i < 4; i++) {
+        *ptrs[i] = (char *)(uintptr_t)(sizeof(OTMA_) + tail.size());
+        if (names[i].empty()) tail.push_back('\0'); else tail += names[i];
+    }
+    memcpy(out, &a, sizeof a);
+    if (n > sizeof a) memcpy((uint8_t *)out + sizeof a, tail.data(), std::min<size_t>(n - sizeof a, tail.size()));
+    return need;
+}
+static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, GCP_RESULTSA_ *r, DWORD flags)
+{
+    if (n < 0 || (n && !s)) return 0;
+    std::u16string w = acp_to_w(s, n);
+    if (!r) return tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, nullptr, flags);
+    GCP_RESULTSW_ rw; memcpy(&rw, r, sizeof rw);
+    std::vector<WCHAR> outw;
+    if (r->lpOutString) { outw.resize(r->nGlyphs + 1); rw.lpOutString = outw.data(); }
+    DWORD ret = tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, &rw, flags);
+    if (r->lpOutString && ret) {
+        std::string a = w_to_acp((const char16_t *)outw.data(), (int)std::min<UINT>(rw.nGlyphs, (UINT)w.size()));
+        memcpy(r->lpOutString, a.data(), std::min<size_t>(a.size(), r->nGlyphs));
+    }
+    r->nGlyphs = rw.nGlyphs; r->nMaxFit = rw.nMaxFit;
+    return ret;
+}
+/* the float widths of ANSI codes: below 0x80 every ANSI code page is ASCII */
+static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *out)
+{
+    if (!out || last < first) return FALSE;
+    for (UINT c = first; c <= last; c++) {
+        char b[2]; int k = 0;
+        if (c > 0xFF) b[k++] = (char)(c >> 8);
+        b[k++] = (char)c;
+        std::u16string w = c < 0x80 ? std::u16string(1, (char16_t)c) : acp_to_w(b, k);
+        if (!tt_GetCharWidthFloatW(h, w.empty() ? c : w[0], w.empty() ? c : w[0], out + (c - first))) return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCharABCWidthsFloatA(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
+{
+    if (!out || last < first) return FALSE;
+    for (UINT c = first; c <= last; c++) {
+        char b[2]; int k = 0;
+        if (c > 0xFF) b[k++] = (char)(c >> 8);
+        b[k++] = (char)c;
+        std::u16string w = c < 0x80 ? std::u16string(1, (char16_t)c) : acp_to_w(b, k);
+        if (!tt_GetCharABCWidthsFloatW(h, w.empty() ? c : w[0], w.empty() ? c : w[0], out + (c - first))) return FALSE;
+    }
+    return TRUE;
+}
+typedef struct { int x, y; UINT n; LPCSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTA_;
+static WINAPI BOOL tt_PolyTextOutA(HDC h, const POLYTEXTA_ *t, int n)
+{
+    if (n < 0 || (n && !t)) return FALSE;
+    for (int i = 0; i < n; i++) if (!tt_ExtTextOutA(h, t[i].x, t[i].y, t[i].uiFlags, &t[i].rcl, t[i].lpstr, t[i].n, t[i].pdx)) return FALSE;
+    return TRUE;
+}
+/* TranslateCharsetInfo: a charset, code page or font signature to its CHARSETINFO */
+static WINAPI BOOL tt_TranslateCharsetInfo(DWORD *src, CHARSETINFO_ *cs, DWORD flags)
+{
+    int idx = -1;
+    uintptr_t v = (uintptr_t)src;
+    switch (flags) {
+    case 3:   /* TCI_SRCFONTSIG: the first set bit of fsCsb[0] */
+        if (!src) return FALSE;
+        for (int i = 0; i < 32; i++) if ((*src >> i) & 1) { idx = i; break; }
+        break;
+    case 2: for (int i = 0; i < 32; i++) if (tci_bits[i].charset != 1 && tci_bits[i].acp == v) { idx = i; break; } break;   /* TCI_SRCCODEPAGE */
+    case 1: for (int i = 0; i < 32; i++) if (tci_bits[i].charset != 1 && tci_bits[i].charset == v) { idx = i; break; } break;   /* TCI_SRCCHARSET */
+    default: return FALSE;
+    }
+    if (idx < 0 || tci_bits[idx].charset == 1 /* reserved */ || !cs) return FALSE;
+    memset(cs, 0, sizeof *cs);
+    cs->ciCharset = tci_bits[idx].charset; cs->ciACP = tci_bits[idx].acp; cs->fsCsb[0] = 1u << idx;
+    return TRUE;
+}
+/* the average width of the alphabet, as dialog base units use it */
+static WINAPI LONG tt_GdiGetCharDimensions(HDC h, TEXTMETRICW_ *tm, LONG *height)
+{
+    if (tm && !tt_GetTextMetricsW(h, tm)) return 0;
+    SIZE sz;
+    if (!tt_GetTextExtentPoint32W(h, (LPCWSTR)u"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 52, &sz)) return 0;
+    if (height) *height = sz.cy;
+    return (sz.cx / 26 + 1) / 2;
+}
+TT_EXPORTS("gdi32", gdi_text_ansi, TT_X(GdiGetCharDimensions),
+    TT_X(GetOutlineTextMetricsA), TT_X(GetCharacterPlacementA), TT_X(GetCharWidthFloatA), TT_X(GetCharABCWidthsFloatA), TT_X(PolyTextOutA),
+    TT_X(TranslateCharsetInfo))
