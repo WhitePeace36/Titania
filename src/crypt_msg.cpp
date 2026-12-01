@@ -180,25 +180,27 @@ bool dpapi_key(unsigned char key[32])
 bool tt_dpapi_key(unsigned char key[32]) { return dpapi_key(key); }   /* the credential manager's file store (credman.cpp) */
 /* sealing for other modules (persisted private keys): nonce[12] | tag[16] | AES-256-GCM ciphertext */
 namespace cr {
-bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out)
+bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad)
 {
     unsigned char key[32];
     if (!dpapi_key(key)) return false;
     out.resize(28 + n);
     if (getrandom(out.data(), 12, 0) != 12) return false;
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0;
-    bool ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, out.data()) && EVP_EncryptUpdate(c, out.data() + 28, &l, in, (int)n) &&
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, la = 0;
+    bool ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, out.data()) && (!naad || EVP_EncryptUpdate(c, NULL, &la, aad, (int)naad)) &&
+              (!n || EVP_EncryptUpdate(c, out.data() + 28, &l, in, (int)n)) &&
               EVP_EncryptFinal_ex(c, out.data() + 28 + l, &l) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, out.data() + 12);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
     return ok;
 }
-bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out)
+bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad)
 {
     unsigned char key[32];
     if (n < 28 || !dpapi_key(key)) return false;
     out.resize(n - 28);
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-    bool ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, in) && EVP_DecryptUpdate(c, out.data(), &l, in + 28, (int)(n - 28)) &&
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0, la = 0;
+    bool ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, in) && (!naad || EVP_DecryptUpdate(c, NULL, &la, aad, (int)naad)) &&
+              (n == 28 || EVP_DecryptUpdate(c, out.data(), &l, in + 28, (int)(n - 28))) &&
               EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)(in + 12)) && EVP_DecryptFinal_ex(c, out.data() + l, &l2);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
     if (!ok) { OPENSSL_cleanse(out.data(), out.size()); out.clear(); }

@@ -227,8 +227,9 @@ bool pkey_store_file(const std::string &path, EVP_PKEY *k, DWORD flags);   /* DP
 EVP_PKEY *pkey_load_file(const std::string &path, DWORD *flags);
 std::string key_dir(const char *kind, bool machine);            /* $PREFIX/crypto/<kind>[/machine] */
 std::string hex_name(const std::string &s);
-bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out);
-bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out);
+/* aad: authenticated, not encrypted (a file header the sealed key belongs to) */
+bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad = nullptr, size_t naad = 0);
+bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad = nullptr, size_t naad = 0);
 
 /* ---- messages (crypt_cmsg.cpp) ---- */
 void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err);   /* a decoded HCRYPTMSG, nullptr and *err on failure */

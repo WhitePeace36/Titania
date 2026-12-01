@@ -222,15 +222,25 @@ cng_akey *akey_unfinalized(const std::string &alg)
 }
 
 /* ---- persistence */
-std::string lower_name(const std::string &n)
+/* a key name folded for comparing and hashing: Windows' case-insensitive match is the Unicode
+ * uppercase mapping (RtlUpcaseUnicodeChar), stored with ASCII lower case so ASCII names hash as before
+ * (bug: host towlower in the "C" locale folded ASCII only, so "ÄKEY" and "äkey" were two keys) */
+std::atomic<void *> nc_upcase;
+std::string fold_name(const std::string &n)
 {
+    void *f = nc_upcase.load(std::memory_order_acquire);
+    if (!f) { f = tt_builtin_lookup("ntdll", "RtlUpcaseUnicodeChar"); nc_upcase.store(f, std::memory_order_release); }
+    auto upcase = (WCHAR (WINAPI *)(WCHAR))f;
     std::vector<WCHAR> w = cr::u2w(n);
-    for (WCHAR &c : w) c = (WCHAR)towlower(c);
+    for (WCHAR &c : w) {
+        if (c >= 0x80 && upcase) c = upcase(c);
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+    }
     return cr::w2u(w.data());
 }
 std::string nc_path(const std::string &name, bool machine)
 {
-    std::string l = lower_name(name);
+    std::string l = fold_name(name);
     unsigned char h[32]; unsigned hl = 32;
     EVP_Digest(l.data(), l.size(), h, &hl, EVP_sha256(), NULL);
     static const char hx[] = "0123456789abcdef";
@@ -248,10 +258,40 @@ struct nc_file {
     EVP_PKEY *pk = nullptr;
     ~nc_file() { if (pk) EVP_PKEY_free(pk); }
 };
+/* TNK2: "TNK2", export policy, usage, legacy key spec, flags, algorithm, name, certificate, then the
+ * key (PKCS#8 for private keys, SubjectPublicKeyInfo for public ones) sealed with the prefix's DPAPI
+ * key, everything before it as the seal's additional data: an edited header (export policy, name,
+ * algorithm) fails to open (bug: only the private key was sealed; the policy was plain text) */
 const char NC_FILE_MAGIC[4] = { 'T', 'N', 'K', '2' };
+/* writes f to path atomically: a temp file of a unique name, fsync, rename (bug: a fixed "<path>.tmp"
+ * opened with O_TRUNC let two writers interleave into one file, and nothing was synced) */
+bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
+{
+    unsigned char rnd[8];
+    if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) return false;
+    char suffix[48];
+    snprintf(suffix, sizeof suffix, ".%d.%02x%02x%02x%02x%02x%02x%02x%02x.tmp", (int)getpid(), rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+    std::string tmp = path + suffix;
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (size_t o = 0; ok && o < f.size();) {
+        ssize_t w = write(fd, f.data() + o, f.size() - o);
+        if (w > 0) o += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else ok = false;
+    }
+    ok = ok && !fsync(fd);
+    if (close(fd)) ok = false;
+    if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
+    std::string dir = path.substr(0, path.rfind('/'));
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }   /* the rename itself */
+    return true;
+}
 bool nc_write(const std::string &path, nc_key *k)
 {
-    std::vector<BYTE> f(NC_FILE_MAGIC, NC_FILE_MAGIC + 4), key;
+    std::vector<BYTE> f(NC_FILE_MAGIC, NC_FILE_MAGIC + 4), plain, key;
     auto put32 = [&](DWORD v) { f.insert(f.end(), (BYTE *)&v, (BYTE *)&v + 4); };
     auto putb = [&](const void *d, size_t n) { put32((DWORD)n); f.insert(f.end(), (const BYTE *)d, (const BYTE *)d + n); };
     bool priv = k->k->priv;
@@ -260,19 +300,16 @@ bool nc_write(const std::string &path, nc_key *k)
         unsigned char *der = NULL; int l = p8 ? i2d_PKCS8_PRIV_KEY_INFO(p8, &der) : 0;
         PKCS8_PRIV_KEY_INFO_free(p8);
         if (l <= 0) return false;
-        bool ok = cr::dpapi_seal(der, (size_t)l, key);
+        plain.assign(der, der + l);
         OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der);
-        if (!ok) return false;
-    } else if (!cr::spki_of_pkey(k->k->pk, key)) return false;
+    } else if (!cr::spki_of_pkey(k->k->pk, plain)) return false;
     put32(k->export_policy); put32(k->usage); put32(k->keyspec); put32(priv ? 1 : 0);
-    putb(k->alg.data(), k->alg.size()); putb(k->name.data(), k->name.size()); putb(k->cert.data(), k->cert.size()); putb(key.data(), key.size());
-    std::string tmp = path + ".tmp";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return false;
-    bool ok = write(fd, f.data(), f.size()) == (ssize_t)f.size();
-    close(fd);
-    if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
-    return true;
+    putb(k->alg.data(), k->alg.size()); putb(k->name.data(), k->name.size()); putb(k->cert.data(), k->cert.size());
+    bool ok = cr::dpapi_seal(plain.data(), plain.size(), key, f.data(), f.size());
+    OPENSSL_cleanse(plain.data(), plain.size());
+    if (!ok) return false;
+    putb(key.data(), key.size());
+    return write_atomic(path, f);
 }
 bool read_file(const std::string &path, std::vector<BYTE> &f)
 {
@@ -283,7 +320,16 @@ bool read_file(const std::string &path, std::vector<BYTE> &f)
     close(fd);
     return true;
 }
-/* parses a TNK2 file; with_key: also opens the key (DPAPI) */
+/* whether a loaded key is what the file says it is: the algorithm (kind, and the curve of a named
+ * one) must fit the key material (bug: a DSA key labelled ECDSA_P256 opened and signed) */
+bool alg_fits(EVP_PKEY *pk, const std::string &alg)
+{
+    const alg_desc *d = alg_find(alg);
+    if (!d) return false;
+    std::string a = alg_for(pk, d->asym, !d->curve);
+    return !a.empty() && !strcasecmp(a.c_str(), d->name);
+}
+/* parses and authenticates a TNK2 file; with_key: also decodes the key */
 bool nc_parse(const std::vector<BYTE> &f, nc_file *o, bool with_key)
 {
     size_t p = 4;
@@ -292,24 +338,25 @@ bool nc_parse(const std::vector<BYTE> &f, nc_file *o, bool with_key)
     auto getb = [&](const BYTE **d, DWORD *n) { if (!get32(n) || f.size() - p < *n) return false; *d = f.data() + p; p += *n; return true; };
     const BYTE *a, *nm, *c, *key; DWORD al, nl, cl, kl;
     if (!get32(&o->policy) || !get32(&o->usage) || !get32(&o->keyspec) || !get32(&o->flags) || !getb(&a, &al) || !getb(&nm, &nl) ||
-        !getb(&c, &cl) || !getb(&key, &kl)) return false;
+        !getb(&c, &cl)) return false;
+    size_t hdr = p;   /* the authenticated header */
+    if (!getb(&key, &kl) || p != f.size()) return false;
     o->alg.assign((const char *)a, al); o->name.assign((const char *)nm, nl); o->cert.assign(c, c + cl);
-    if (!alg_find(o->alg) || !kind_of(o->alg)) return false;
-    if (!with_key) return true;
-    if (o->flags & 1) {
-        std::vector<BYTE> der;
-        if (!cr::dpapi_open(key, kl, der)) return false;
+    if (!alg_find(o->alg) || !kind_of(o->alg) || (o->flags & ~1u)) return false;
+    std::vector<BYTE> der;
+    if (!cr::dpapi_open(key, kl, der, f.data(), hdr)) return false;
+    if (with_key) {
         const unsigned char *q = der.data();
-        PKCS8_PRIV_KEY_INFO *p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &q, (long)der.size());
-        OPENSSL_cleanse(der.data(), der.size());
-        o->pk = p8 ? EVP_PKCS82PKEY(p8) : nullptr;
-        PKCS8_PRIV_KEY_INFO_free(p8);
-    } else {
-        const unsigned char *q = key;
-        o->pk = d2i_PUBKEY(NULL, &q, (long)kl);
+        if (o->flags & 1) {
+            PKCS8_PRIV_KEY_INFO *p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &q, (long)der.size());
+            o->pk = p8 ? EVP_PKCS82PKEY(p8) : nullptr;
+            PKCS8_PRIV_KEY_INFO_free(p8);
+        } else o->pk = d2i_PUBKEY(NULL, &q, (long)der.size());
+        if (o->pk && !alg_fits(o->pk, o->alg)) { EVP_PKEY_free(o->pk); o->pk = nullptr; }
     }
+    OPENSSL_cleanse(der.data(), der.size());
     ERR_clear_error();
-    return o->pk != nullptr;
+    return !with_key || o->pk != nullptr;
 }
 bool nc_persist(nc_key *k)
 {
@@ -323,7 +370,8 @@ nc_key *nc_load(const std::string &name, bool machine, nc_prov *prov)
     nc_file f;
     std::vector<BYTE> raw;
     if (read_file(nc_path(name, machine), raw)) {
-        if (!nc_parse(raw, &f, true)) return nullptr;
+        /* the file of that name must hold that name (bug: a file claiming another name opened as it) */
+        if (!nc_parse(raw, &f, true) || fold_name(f.name) != fold_name(name)) return nullptr;
     } else {
         DWORD hdr = 0;   /* the old format: export policy, algorithm kind and legacy key spec in the header */
         if (!(f.pk = cr::pkey_load_file(nc_old_path(name, machine), &hdr))) return nullptr;
@@ -1162,7 +1210,7 @@ std::vector<std::pair<std::string, std::string>> list_keys(bool machine)
             nc_file nf;
             if (!read_file(dir + "/" + f, raw)) continue;
             if (raw.size() >= 4 && !memcmp(raw.data(), NC_FILE_MAGIC, 4)) {
-                if (nc_parse(raw, &nf, false) && !nf.name.empty()) v.emplace_back(nf.name, nf.alg);
+                if (nc_parse(raw, &nf, false) && !nf.name.empty() && nc_path(nf.name, machine) == dir + "/" + f) v.emplace_back(nf.name, nf.alg);
                 continue;
             }
             std::string name = cr::unhex_name(f.substr(0, f.size() - 4));   /* the old format */
