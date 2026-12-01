@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Signed Windows Installer packages and cabinets for tests/authenticode.c (WinVerifyTrust on files that are not PE
+images). Usage: authenticode_pkg.py OUTDIR. Writes into OUTDIR:
+  pkg_signed.msi      a compound file (streams in sectors and in the mini stream, a sub-storage) signed with the
+                      extended signature: \\5DigitalSignature (PKCS#7) and \\5MsiDigitalSignatureEx (metadata hash)
+  pkg_plain.msi       the same signed without the extended signature
+  pkg_tampered.msi    pkg_signed.msi with a byte of a stream changed
+  pkg_renamed.msi     pkg_signed.msi with a stream renamed (metadata: only the extended signature covers it)
+  pkg_renamed_plain.msi  pkg_plain.msi with the same rename (still valid: its signature covers contents only)
+  pkg_unsigned.msi    no signature streams
+  pkg_signed.cab      a cabinet with the 20 reserved header bytes that point at the appended PKCS#7
+  pkg_tampered.cab    the same with a data byte changed
+  pkg_unsigned.cab    no reserve, no signature
+The compound file writer is minimal (512-byte sectors, each storage's entries chained as right siblings in
+directory order): what Titania's reader needs. Certificates: a throwaway self-signed signer (authenticode_sign.py)."""
+import hashlib
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from authenticode_sign import pkcs7  # noqa: E402
+
+FREE, END, FATSECT = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
+SIG, SIGEX = "\x05DigitalSignature", "\x05MsiDigitalSignatureEx"
+
+
+class Node:
+    def __init__(self, name, data=None, children=None, clsid=b"\0" * 16, state=0, times=b"\0" * 16):
+        self.name, self.data, self.children, self.clsid, self.state, self.times = name, data, children, clsid, state, times
+
+    def raw(self):
+        return self.name.encode("utf-16le")
+
+
+def order(children):
+    # the signature's order: by the names' UTF-16LE bytes
+    return sorted(children, key=lambda c: c.raw() + b"\0\0")
+
+
+def dir_order(children):
+    # the directory's order: shorter names first, then by uppercase code units
+    return sorted(children, key=lambda c: (len(c.name), c.name.upper()))
+
+
+def content_hash(node, h, root=True):
+    for c in order(node.children):
+        if root and c.name in (SIG, SIGEX):
+            continue
+        if c.children is None:
+            h.update(c.data)
+        else:
+            content_hash(c, h, False)
+    h.update(node.clsid)
+
+
+def meta(node, h, root):
+    if not root:
+        h.update(node.raw())
+    h.update(node.clsid if node.children is not None else struct.pack("<I", len(node.data)))
+    h.update(struct.pack("<I", node.state))
+    if not root:
+        h.update(node.times)
+
+
+def meta_hash(node, h, root=True):
+    meta(node, h, root)
+    for c in order(node.children):
+        if root and c.name in (SIG, SIGEX):
+            continue
+        if c.children is None:
+            meta(c, h, False)
+        else:
+            meta_hash(c, h, False)
+
+
+def digest(root, extended):
+    h = hashlib.sha256()
+    pre = None
+    if extended:
+        ph = hashlib.sha256()
+        meta_hash(root, ph)
+        pre = ph.digest()
+        h.update(pre)
+    content_hash(root, h)
+    return h.digest(), pre
+
+
+def write_cfb(root):
+    entries = []          # (node, type, left, right, child)
+
+    def add(node, typ):
+        i = len(entries)
+        entries.append([node, typ, FREE, FREE, FREE])
+        if node.children is not None:
+            prev = None
+            for c in dir_order(node.children):
+                ci = add(c, 2 if c.children is None else 1)
+                if prev is None:
+                    entries[i][4] = ci
+                else:
+                    entries[prev][3] = ci
+                prev = ci
+        return i
+
+    add(root, 5)
+    mini, minifat, big = b"", [], []
+    starts = {}
+    for i, (node, typ, *_r) in enumerate(entries):
+        if typ != 2:
+            continue
+        if len(node.data) < 4096:
+            n = (len(node.data) + 63) // 64
+            starts[i] = len(minifat) if n else END
+            minifat += [len(minifat) + k + 1 for k in range(n)]
+            if n:
+                minifat[-1] = END
+            mini += node.data + b"\0" * (-len(node.data) % 64)
+        else:
+            big.append(i)
+    nsec = lambda n: (n + 511) // 512  # noqa: E731
+    dir_secs, mf_secs, mini_secs = nsec(len(entries) * 128), nsec(len(minifat) * 4), nsec(len(mini))
+    big_secs = [nsec(len(entries[i][0].data)) for i in big]
+    total = dir_secs + mf_secs + mini_secs + sum(big_secs)
+    fat_secs = 1
+    while fat_secs * 128 < total + fat_secs:
+        fat_secs += 1
+    fat = [FATSECT] * fat_secs
+    pos = fat_secs
+
+    def chain(n):
+        nonlocal pos
+        first = pos if n else END
+        for k in range(n):
+            fat.append(pos + 1 if k + 1 < n else END)
+            pos += 1
+        return first
+
+    dir_start, mf_start, mini_start = chain(dir_secs), chain(mf_secs), chain(mini_secs)
+    for i, n in zip(big, big_secs):
+        starts[i] = chain(n)
+    fat += [FREE] * (fat_secs * 128 - len(fat))
+    hdr = bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 16 + struct.pack("<HHHHH", 0x3E, 3, 0xFFFE, 9, 6) + b"\0" * 6
+    hdr += struct.pack("<IIIIIIIII", 0, fat_secs, dir_start, 0, 4096, mf_start if mf_secs else END, mf_secs, END, 0)
+    hdr += b"".join(struct.pack("<I", i) for i in range(fat_secs)) + struct.pack("<I", FREE) * (109 - fat_secs)
+    out = bytearray(hdr)
+    out += b"".join(struct.pack("<I", x) for x in fat)
+    d = b""
+    for i, (node, typ, left, right, child) in enumerate(entries):
+        name = node.raw()
+        if typ == 5:
+            name = "Root Entry".encode("utf-16le")
+            start, size = (mini_start if mini_secs else END), len(mini)
+        elif typ == 2:
+            start, size = starts[i], len(node.data)
+        else:
+            start, size = 0, 0
+        d += name + b"\0" * (64 - len(name)) + struct.pack("<HBBIII", len(name) + 2, typ, 1, left, right, child)
+        d += node.clsid + struct.pack("<I", node.state) + node.times + struct.pack("<IQ", start, size)
+    d += (b"\0" * 64 + struct.pack("<HBBIII", 0, 0, 0, FREE, FREE, FREE) + b"\0" * 48) * (-len(entries) % 4)
+    out += d
+    out += b"".join(struct.pack("<I", x) for x in minifat) + struct.pack("<I", FREE) * (-len(minifat) % 128)
+    out += mini + b"\0" * (-len(mini) % 512)
+    for i in big:
+        data = entries[i][0].data
+        out += data + b"\0" * (-len(data) % 512)
+    return bytes(out)
+
+
+def package(extended, signed=True, rename=False, tamper=False):
+    def tree():
+        return Node("", children=[
+            Node("Table.Big", data=bytes((i * 7 + 3) & 0xFF for i in range(9000)), times=b"\1" * 16),
+            Node("Small", data=b"a small stream in the mini stream " * 3, state=5),
+            Node("Sub", children=[Node("Inner", data=b"inside a storage " * 20), Node("Empty", data=b"")], clsid=bytes(range(16)), times=b"\2" * 16),
+            Node("abc", data=b"lower-case names sort after upper-case ones in the signature's order"),
+        ], clsid=bytes.fromhex("84100c0000000000c000000000000046"))
+
+    root = tree()
+    if signed:
+        d, pre = digest(root, extended)
+        root.children.append(Node(SIG, data=pkcs7(d, subject="/CN=Titania Test Signer/O=Titania")))
+        if extended:
+            root.children.append(Node(SIGEX, data=pre))
+    if rename:
+        root.children[1].name = "Smalm"
+    if tamper:
+        root.children[0].data = root.children[0].data[:4500] + b"\xFF" + root.children[0].data[4501:]
+    return write_cfb(root)
+
+
+def cabinet(signed, tamper=False):
+    payload = b"a file in a stored cabinet folder\r\n" * 20
+    name = b"file.txt\0"
+    res = 24 if signed else 0
+    files_off = 36 + res + 8
+    data_off = files_off + 16 + len(name)
+    total = data_off + 8 + len(payload)
+    hdr = b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, total, 0, files_off, 0, 3, 1, 1, 1, 4 if signed else 0, 0x4321, 0)
+    if signed:
+        hdr += struct.pack("<HBB", 20, 0, 0) + struct.pack("<III", 0x00100000, total, 0) + b"\0" * 8
+    cab = bytearray(hdr + struct.pack("<IHH", data_off, 1, 0) + struct.pack("<IIHHHH", len(payload), 0, 0, 0x5B7D, 0x6000, 0x20) + name +
+                    struct.pack("<IHH", 0, len(payload), len(payload)) + payload)
+    if not signed:
+        return bytes(cab)
+    sig = pkcs7(hashlib.sha256(bytes(cab[0:4]) + bytes(cab[8:34]) + bytes(cab[56:])).digest(), subject="/CN=Titania Test Signer/O=Titania")
+    struct.pack_into("<I", cab, 48, len(sig))
+    if tamper:
+        cab[-5] ^= 1
+    return bytes(cab) + sig
+
+
+def main():
+    out = sys.argv[1]
+    for name, data in (
+            ("pkg_signed.msi", package(True)), ("pkg_plain.msi", package(False)), ("pkg_tampered.msi", package(True, tamper=True)),
+            ("pkg_renamed.msi", package(True, rename=True)), ("pkg_renamed_plain.msi", package(False, rename=True)),
+            ("pkg_unsigned.msi", package(False, signed=False)),
+            ("pkg_signed.cab", cabinet(True)), ("pkg_tampered.cab", cabinet(True, tamper=True)), ("pkg_unsigned.cab", cabinet(False))):
+        open(os.path.join(out, name), "wb").write(data)
+
+
+if __name__ == "__main__":
+    main()

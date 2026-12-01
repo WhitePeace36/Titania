@@ -137,19 +137,24 @@ struct Record : Obj {
 /* ------------------------------------------------------------------ compound files */
 
 struct Storage {
-    struct Entry { ustr name; int type = 0; uint32_t left = ~0u, right = ~0u, child = ~0u, start = 0; uint64_t size = 0; uint8_t clsid[16] = {}; };
+    struct Entry { ustr name; int type = 0; uint32_t left = ~0u, right = ~0u, child = ~0u, start = 0; uint64_t size = 0; uint8_t clsid[16] = {};
+                   uint8_t meta[20] = {}; /* state bits, creation and modification time, as stored (the signature's extended hash) */ };
     const uint8_t *map = nullptr;
     size_t map_size = 0;
     int fd = -1;
+    bool borrowed = false;   /* open_mem: map is not ours */
     uint32_t shift = 9, mini_cutoff = 4096;
     std::vector<uint32_t> fat, minifat;
     std::vector<Entry> dir;
     std::vector<uint8_t> ministream;
     std::vector<uint32_t> ministream_secs;
     ~Storage();
+    bool parse();
     bool open(const char *unix_path);
+    bool open_mem(const uint8_t *data, size_t size);   /* a compound file in memory; the caller keeps it alive */
+    std::vector<uint32_t> children(uint32_t idx) const;   /* the entries directly below a storage */
     /* the streams directly below the root: decoded name -> directory index */
-    std::vector<uint32_t> root_children() const;
+    std::vector<uint32_t> root_children() const { return children(0); }
     bool read_stream(uint32_t idx, std::vector<uint8_t> &out) const;
     /* random access into a big stream (cabinets): false for mini streams */
     bool stream_sectors(uint32_t idx, std::vector<uint32_t> &secs) const;

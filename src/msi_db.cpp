@@ -142,7 +142,7 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
-Storage::~Storage() { if (map) munmap((void *)map, map_size); if (fd >= 0) close(fd); }
+Storage::~Storage() { if (map && !borrowed) munmap((void *)map, map_size); if (fd >= 0) close(fd); }
 
 bool Storage::open(const char *path)
 {
@@ -154,6 +154,16 @@ bool Storage::open(const char *path)
     void *m = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (m == MAP_FAILED) { map = nullptr; return false; }
     map = (const uint8_t *)m;
+    return parse();
+}
+bool Storage::open_mem(const uint8_t *data, size_t size)
+{
+    if (!data || size < 512) return false;
+    map = data; map_size = size; borrowed = true;
+    return parse();
+}
+bool Storage::parse()
+{
     static const uint8_t sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
     if (memcmp(map, sig, 8) || rd16(map + 0x1C) != 0xFFFE) return false;
     shift = rd16(map + 0x1E);
@@ -196,6 +206,7 @@ bool Storage::open(const char *path)
             en.type = d[66];
             en.left = rd32(d + 68); en.right = rd32(d + 72); en.child = rd32(d + 76);
             memcpy(en.clsid, d + 80, 16);
+            memcpy(en.meta, d + 96, 20);
             en.start = rd32(d + 116);
             en.size = rd32(d + 120) | (shift == 12 ? (uint64_t)rd32(d + 124) << 32 : 0);
             dir.push_back(en);
@@ -213,11 +224,11 @@ bool Storage::open(const char *path)
     return true;
 }
 
-std::vector<uint32_t> Storage::root_children() const
+std::vector<uint32_t> Storage::children(uint32_t idx) const
 {
     std::vector<uint32_t> out, stack;
     std::vector<bool> seen(dir.size());
-    if (!dir.empty() && dir[0].child < dir.size()) stack.push_back(dir[0].child);
+    if (idx < dir.size() && dir[idx].child < dir.size()) stack.push_back(dir[idx].child);
     while (!stack.empty()) {
         uint32_t i = stack.back(); stack.pop_back();
         if (i >= dir.size() || seen[i]) continue;

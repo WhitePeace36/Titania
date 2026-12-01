@@ -271,6 +271,9 @@ else skip schannel "no openssl command for the test certificate"; fi
 if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed.exe 2>/dev/null; then
     python3 -I -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[0x400]^=1; open(sys.argv[2],'wb').write(d)" $T/signed.exe $T/tampered.exe
     run "Authenticode (WinVerifyTrust, CryptQueryObject, signer info)" "AUTHENTICODE OK" env TITANIA_STRICT=1 ../titania authenticode.exe signed.exe tampered.exe hello.exe
+    if python3 -I tests/authenticode_pkg.py $T 2>/dev/null; then
+        run "Authenticode of Windows Installer packages and cabinets (stream digest, extended signature, cabinet reserve; the signer's chain)" "AUTHENTICODE PKG OK" env TITANIA_STRICT=1 ../titania authenticode.exe pkg
+    else echo "  FAIL  authenticode packages: tests/authenticode_pkg.py"; fail=$((fail+1)); fi
 else skip authenticode "no openssl command to sign the test program"; fi
 # avrt (MMCSS): no rtkit/portal reachable, then against a fake rtkit/portal with no realtime/nice limits of
 # its own (prlimit), so every request goes over D-Bus; the RLIMIT_RTTIME demotion needs RLIMIT_RTPRIO > 0

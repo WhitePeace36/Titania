@@ -51,6 +51,26 @@ def signer(d, ca, subject, eku):
     return cert, key
 
 
+def pkcs7(digest, ca=None, subject="/C=US/O=Microsoft Corporation/CN=Microsoft Corporation", eku="codeSigning"):
+    """the Authenticode PKCS#7 (DER) over a file's SHA-256 digest"""
+    oid_pe_image = bytes.fromhex("060a2b06010401823702010f")      # 1.3.6.1.4.1.311.2.1.15
+    oid_sha256 = bytes.fromhex("0609608648016503040201")          # 2.16.840.1.101.3.4.2.1
+    pe_image_data = der(0x30, der(0x03, b"\0"))
+    indirect = der(0x30, der(0x30, oid_pe_image + pe_image_data) + der(0x30, der(0x30, oid_sha256 + b"\x05\x00") + der(0x04, digest)))
+    d = tempfile.mkdtemp()
+    try:
+        ind, sig = os.path.join(d, "ind.der"), os.path.join(d, "sig.der")
+        open(ind, "wb").write(indirect)
+        cert, key = signer(d, ca, subject, eku)
+        ossl("cms", "-sign", "-binary", "-nodetach", "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-md", "sha256",
+             "-in", ind, "-signer", cert, "-inkey", key, "-outform", "DER", "-out", sig)
+        return open(sig, "rb").read()
+    finally:
+        for f in os.listdir(d):
+            os.unlink(os.path.join(d, f))
+        os.rmdir(d)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("inp")
@@ -68,22 +88,7 @@ def main():
     cks = pe + 24 + 64
     off = len(data)
     h = hashlib.sha256(bytes(data[:cks]) + bytes(data[cks + 4:secdir]) + bytes(data[secdir + 8:])).digest()
-    oid_pe_image = bytes.fromhex("060a2b06010401823702010f")      # 1.3.6.1.4.1.311.2.1.15
-    oid_sha256 = bytes.fromhex("0609608648016503040201")          # 2.16.840.1.101.3.4.2.1
-    pe_image_data = der(0x30, der(0x03, b"\0"))
-    indirect = der(0x30, der(0x30, oid_pe_image + pe_image_data) + der(0x30, der(0x30, oid_sha256 + b"\x05\x00") + der(0x04, h)))
-    d = tempfile.mkdtemp()
-    try:
-        ind, sig = os.path.join(d, "ind.der"), os.path.join(d, "sig.der")
-        open(ind, "wb").write(indirect)
-        cert, key = signer(d, a.ca, a.subject, a.eku)
-        ossl("cms", "-sign", "-binary", "-nodetach", "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-md", "sha256",
-             "-in", ind, "-signer", cert, "-inkey", key, "-outform", "DER", "-out", sig)
-        s = open(sig, "rb").read()
-    finally:
-        for f in os.listdir(d):
-            os.unlink(os.path.join(d, f))
-        os.rmdir(d)
+    s = pkcs7(h, a.ca, a.subject, a.eku)
     s += b"\0" * (-len(s) % 8)
     wincert = struct.pack("<IHH", 8 + len(s), 0x0200, 2) + s
     struct.pack_into("<II", data, secdir, off, len(wincert))

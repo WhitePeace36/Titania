@@ -104,8 +104,79 @@ static int signer_name(const WCHAR *path, WCHAR *name, DWORD n)
     return ok;
 }
 
+/* `authenticode.exe pkg`: Windows Installer packages and cabinets (tests/authenticode_pkg.py, in the current directory).
+ * Bug: only PE images were known, every other signed file was TRUST_E_NOSIGNATURE; Burn (the VC++ 2012 bundle) and
+ * the VC++ 2010 setup engine verify their .msi and .cab payloads and need the signer's chain from the provider data. */
+static void chain_of(const WCHAR *path)
+{
+    WINTRUST_FILE_INFO fi = { sizeof fi };
+    fi.pcwszFilePath = path;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wd = { sizeof wd };
+    wd.dwUIChoice = WTD_UI_NONE; wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi; wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    LONG r = WinVerifyTrust(NULL, &action, &wd);
+    CRYPT_PROVIDER_DATA *pd = WTHelperProvDataFromStateData(wd.hWVTStateData);
+    CRYPT_PROVIDER_SGNR *sg = pd ? WTHelperGetProvSignerFromChain(pd, 0, FALSE, 0) : NULL;
+    CHECK(r == 0 && sg && sg->pChainContext && sg->pChainContext->cChain == 1 && sg->pChainContext->rgpChain[0]->cElement >= 1, "%ls: the signer's chain (%#lx)", path, r);
+    WCHAR name[256] = L"";
+    if (sg && sg->pChainContext) CertGetNameStringW(sg->pChainContext->rgpChain[0]->rgpElement[0]->pCertContext, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, 256);
+    CHECK(!wcscmp(name, L"Titania Test Signer"), "%ls: chain leaf '%ls'", path, name);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(NULL, &action, &wd);
+}
+static int packages(void)
+{
+    static const struct { const WCHAR *file; LONG want; } cases[] = {
+        { L"pkg_signed.msi", 0 },                           /* contents and metadata signed (MsiDigitalSignatureEx) */
+        { L"pkg_plain.msi", 0 },                            /* contents only */
+        { L"pkg_tampered.msi", TRUST_E_BAD_DIGEST },        /* a stream's byte changed */
+        { L"pkg_renamed.msi", TRUST_E_BAD_DIGEST },         /* a stream renamed: the extended signature covers names */
+        { L"pkg_renamed_plain.msi", 0 },                    /* ...the plain one does not */
+        { L"pkg_unsigned.msi", TRUST_E_NOSIGNATURE },
+        { L"pkg_signed.cab", 0 },
+        { L"pkg_tampered.cab", TRUST_E_BAD_DIGEST },
+        { L"pkg_unsigned.cab", TRUST_E_NOSIGNATURE } };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        LONG r = verify(cases[i].file);
+        CHECK(r == cases[i].want, "%ls: %#lx, expected %#lx", cases[i].file, r, cases[i].want);
+    }
+    chain_of(L"pkg_signed.msi");
+    chain_of(L"pkg_signed.cab");
+    /* by handle, and through CryptQueryObject as an embedded signature */
+    WINTRUST_FILE_INFO fi = { sizeof fi };
+    fi.hFile = CreateFileW(L"pkg_signed.msi", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wd = { sizeof wd };
+    wd.dwUIChoice = WTD_UI_NONE; wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi;
+    LONG r = WinVerifyTrust(NULL, &action, &wd);
+    CHECK(r == 0, "package by handle: %#lx", r);
+    CloseHandle(fi.hFile);
+    WCHAR name[256] = L"";
+    CHECK(signer_name(L"pkg_signed.msi", name, 256) && !wcscmp(name, L"Titania Test Signer"), "package signer '%ls'", name);
+    name[0] = 0;
+    CHECK(signer_name(L"pkg_signed.cab", name, 256) && !wcscmp(name, L"Titania Test Signer"), "cabinet signer '%ls'", name);
+    CHECK(!signer_name(L"pkg_unsigned.msi", name, 256) && !signer_name(L"pkg_unsigned.cab", name, 256), "unsigned files have no embedded signature");
+    /* files that only look like one: a compound file header and nothing else, a cabinet header whose signature lies
+     * outside the file */
+    static const BYTE cfb[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+    BYTE junk[1024] = { 0 }; DWORD n;
+    memcpy(junk, cfb, 8);
+    HANDLE f = CreateFileW(L"pkg_junk.msi", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(f, junk, sizeof junk, &n, NULL); CloseHandle(f);
+    r = verify(L"pkg_junk.msi");
+    CHECK(r == TRUST_E_NOSIGNATURE, "a broken compound file: %#lx", r);
+    memset(junk, 0, sizeof junk); memcpy(junk, "MSCF", 4); junk[30] = 4; junk[36] = 20; junk[44] = 0xF0; junk[45] = 0xFF; junk[46] = 0xFF; junk[47] = 0x7F; junk[48] = 16;
+    f = CreateFileW(L"pkg_junk.cab", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(f, junk, sizeof junk, &n, NULL); CloseHandle(f);
+    r = verify(L"pkg_junk.cab");
+    CHECK(r == TRUST_E_NOSIGNATURE, "a cabinet whose signature offset is past its end: %#lx", r);
+    printf(fails ? "AUTHENTICODE PKG FAILED (%d)\n" : "AUTHENTICODE PKG OK\n", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "pkg")) return packages();
     if (argc < 4) { printf("usage: authenticode SIGNED TAMPERED UNSIGNED [SIGNER]\n"); return 2; }
     WCHAR signed_[MAX_PATH], tampered[MAX_PATH], unsigned_[MAX_PATH], want[256] = L"Titania Test Signer";
     MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, signed_, MAX_PATH);

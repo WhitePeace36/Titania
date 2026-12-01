@@ -3,6 +3,7 @@
  * (WinVerifyTrust), base64/hex strings (CryptBinaryToString, CryptStringToBinary), DPAPI.
  */
 #include "crypt_int.h"
+#include "msi.h"
 #include <algorithm>
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
@@ -342,6 +343,148 @@ bool pe_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::v
     out.assign(h, h + hl);
     return true;
 }
+/* ---- Windows Installer packages (compound files: .msi, .msp): the signature is the PKCS#7 in the
+ * root stream "\5DigitalSignature". Its digest covers every stream's bytes and every storage's
+ * CLSID, the entries of a storage ordered by their names' UTF-16LE bytes, without the two signature
+ * streams. With a "\5MsiDigitalSignatureEx" stream the metadata is signed too: a hash over each
+ * entry's name, size or CLSID, state bits and times goes first into the digest, and the stream holds
+ * that hash (msi.dll's MsiSIP; Burn checks its packages' signatures this way before caching them). */
+const char16_t CFB_SIG[] = u"\5DigitalSignature", CFB_SIG_EX[] = u"\5MsiDigitalSignatureEx";
+bool is_cfb(const std::vector<unsigned char> &f)
+{
+    static const unsigned char magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+    return f.size() >= 512 && !memcmp(f.data(), magic, 8);
+}
+/* directory entries of a storage in the order the hash takes them */
+std::vector<uint32_t> cfb_sorted(const msi::Storage &st, uint32_t idx)
+{
+    std::vector<uint32_t> c = st.children(idx);
+    auto bytes = [&](uint32_t i) {
+        std::string b;
+        for (char16_t ch : st.dir[i].name) { b += (char)(ch & 0xFF); b += (char)(ch >> 8); }
+        b.append(2, '\0');
+        return b;
+    };
+    std::sort(c.begin(), c.end(), [&](uint32_t x, uint32_t y) {
+        std::string a = bytes(x), b = bytes(y);
+        int d = memcmp(a.data(), b.data(), std::min(a.size(), b.size()));
+        return d ? d < 0 : a.size() > b.size();
+    });
+    return c;
+}
+bool cfb_is_sig(const msi::Storage &st, uint32_t i) { return st.dir[i].name == CFB_SIG || st.dir[i].name == CFB_SIG_EX; }
+void cfb_meta(const msi::Storage &st, uint32_t i, EVP_MD_CTX *c)
+{
+    const msi::Storage::Entry &e = st.dir[i];
+    if (e.type != 5) for (char16_t ch : e.name) { unsigned char b[2] = { (unsigned char)(ch & 0xFF), (unsigned char)(ch >> 8) }; EVP_DigestUpdate(c, b, 2); }
+    if (e.type != 2) EVP_DigestUpdate(c, e.clsid, 16);
+    else { unsigned char b[4] = { (unsigned char)e.size, (unsigned char)(e.size >> 8), (unsigned char)(e.size >> 16), (unsigned char)(e.size >> 24) }; EVP_DigestUpdate(c, b, 4); }
+    EVP_DigestUpdate(c, e.meta, 4);
+    if (e.type != 5) EVP_DigestUpdate(c, e.meta + 4, 16);
+}
+bool cfb_prehash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth)
+{
+    if (depth > 64) return false;   /* a directory that loops */
+    cfb_meta(st, idx, c);
+    for (uint32_t i : cfb_sorted(st, idx)) {
+        if (!depth && cfb_is_sig(st, i)) continue;
+        if (st.dir[i].type == 2) cfb_meta(st, i, c);
+        else if (st.dir[i].type == 1 && !cfb_prehash_dir(st, i, c, depth + 1)) return false;
+    }
+    return true;
+}
+bool cfb_hash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth)
+{
+    if (depth > 64) return false;
+    for (uint32_t i : cfb_sorted(st, idx)) {
+        if (!depth && cfb_is_sig(st, i)) continue;
+        if (st.dir[i].type == 2) {
+            std::vector<uint8_t> d;
+            if (!st.read_stream(i, d)) return false;
+            if (!d.empty()) EVP_DigestUpdate(c, d.data(), d.size());
+        } else if (st.dir[i].type == 1 && !cfb_hash_dir(st, i, c, depth + 1)) return false;
+    }
+    EVP_DigestUpdate(c, st.dir[idx].clsid, 16);
+    return true;
+}
+bool cfb_stream(const msi::Storage &st, const char16_t *name, std::vector<unsigned char> &out)
+{
+    for (uint32_t i : st.children(0)) if (st.dir[i].type == 2 && st.dir[i].name == name) return st.read_stream(i, out);
+    return false;
+}
+bool cfb_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig)
+{
+    msi::Storage st;
+    std::vector<unsigned char> s;
+    if (!is_cfb(f) || !st.open_mem(f.data(), f.size()) || !cfb_stream(st, CFB_SIG, s) || s.empty()) return false;
+    if (sig) *sig = s;
+    return true;
+}
+/* the digest the signature must carry; false also when the extended signature stream does not hold
+ * the metadata hash (changed names, sizes or times) */
+bool cfb_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    msi::Storage st;
+    if (!is_cfb(f) || !st.open_mem(f.data(), f.size())) return false;
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    bool ok = true;
+    std::vector<unsigned char> ex;
+    EVP_DigestInit_ex(c, md, NULL);
+    if (cfb_stream(st, CFB_SIG_EX, ex)) {
+        EVP_MD_CTX *pc = EVP_MD_CTX_new();
+        EVP_DigestInit_ex(pc, md, NULL);
+        ok = cfb_prehash_dir(st, 0, pc, 0);
+        EVP_DigestFinal_ex(pc, h, &hl);
+        EVP_MD_CTX_free(pc);
+        ok = ok && ex.size() == hl && !memcmp(ex.data(), h, hl);
+        EVP_DigestUpdate(c, h, hl);
+    }
+    ok = ok && cfb_hash_dir(st, 0, c, 0);
+    EVP_DigestFinal_ex(c, h, &hl);
+    EVP_MD_CTX_free(c);
+    if (ok) out.assign(h, h + hl);
+    return ok;
+}
+/* ---- Cabinets: a signed cabinet reserves 20 bytes in its header (CFHEADER.cbCFHeader, flag
+ * cfhdrRESERVE_PRESENT) that name where the PKCS#7 was appended: offset at 44, size at 48. The
+ * digest covers the header without what signing changes (the checksum field at 4, iCabinet and the
+ * reserve sizes and fields at 34..55), then everything up to the signature. */
+bool cab_signature(const std::vector<unsigned char> &f, uint32_t *pos, std::vector<unsigned char> *sig)
+{
+    if (f.size() < 60 || memcmp(f.data(), "MSCF", 4) || !(rd16(f, 30) & 4) || rd16(f, 36) != 20) return false;
+    uint32_t off = rd32(f, 44), len = rd32(f, 48);
+    if (off < 60 || !len || len > f.size() || off > f.size() - len) return false;
+    if (pos) *pos = off;
+    if (sig) sig->assign(f.begin() + off, f.begin() + off + len);
+    return true;
+}
+bool cab_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    uint32_t pos;
+    if (!cab_signature(f, &pos, nullptr)) return false;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(c, md, NULL);
+    EVP_DigestUpdate(c, f.data(), 4);
+    EVP_DigestUpdate(c, f.data() + 8, 26);
+    EVP_DigestUpdate(c, f.data() + 56, pos - 56);
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    EVP_DigestFinal_ex(c, h, &hl);
+    EVP_MD_CTX_free(c);
+    out.assign(h, h + hl);
+    return true;
+}
+bool is_cab(const std::vector<unsigned char> &f) { return f.size() >= 36 && !memcmp(f.data(), "MSCF", 4); }
+/* a signed file of any of these kinds: its PKCS#7, and the digest that PKCS#7 must hold */
+bool file_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig)
+{
+    size_t dir; uint32_t off, len;
+    return pe_signature(f, &dir, &off, &len, sig) || cfb_signature(f, sig) || cab_signature(f, nullptr, sig);
+}
+bool file_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    return is_cfb(f) ? cfb_image_hash(f, md, out) : is_cab(f) ? cab_image_hash(f, md, out) : pe_image_hash(f, md, out);
+}
 /* the signed content: DER of SpcIndirectDataContent (Authenticode) or the data octets */
 bool signed_content(PKCS7 *p7, std::vector<unsigned char> &der, bool *whole = nullptr)
 {
@@ -428,11 +571,11 @@ bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
     out.resize(got);
     return true;
 }
-/* WinVerifyTrust on one file: 0 or a TRUST_E_* code */
+/* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
 long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
 {
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
-    if (!pe_signature(f, &dir, &off, &len, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
+    std::vector<unsigned char> sig;
+    if (!file_signature(f, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
     p7msg *m = msg_from_der(sig.data(), sig.size());
     if (!m) return 0x80096010;
     std::vector<unsigned char> content, want, have;
@@ -440,7 +583,7 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
     long r = 0;
     bool whole = true;
     if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = 0x80096010;
-    else if (!pe_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
+    else if (!file_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
     if (!r && signer && tt_debug) {   /* the chain: reported, not enforced (see above) */
@@ -487,8 +630,8 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     }
     long r = verify_pe(f, unix_path);
     if (r) return r;
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
-    pe_signature(f, &dir, &off, &len, &sig);
+    std::vector<unsigned char> sig;
+    file_signature(f, &sig);
     p7msg *m = msg_from_der(sig.data(), sig.size());
     if (!m) return 0x80096010;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
@@ -540,8 +683,8 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         if (m) *m = msg; else msg_close(msg);
         return TRUE;
     };
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
-    if ((ect & (1u << 10)) && pe_signature(data, &dir, &off, &len, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED */
+    std::vector<unsigned char> sig;
+    if ((ect & (1u << 10)) && file_signature(data, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: a PE file or an installer package */
         DWORD e;
         if (void *msg = msg_decode(sig.data(), sig.size(), true, &e)) return out_msg(msg, 10);
     }
@@ -626,7 +769,7 @@ bool read_handle_all(HANDLE h, std::vector<unsigned char> &out)
 /* the provider data of a verified file: its signer, the signer's chain */
 wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID *action)
 {
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
+    std::vector<unsigned char> sig;
     wvt_state *s = new wvt_state();
     memset(&s->pd, 0, sizeof s->pd); memset(&s->sgnr, 0, sizeof s->sgnr);
     s->pd.cbStruct = sizeof s->pd; s->pd.pWintrustData = data; s->pd.dwEncoding = 0x10001;
@@ -636,7 +779,7 @@ wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID 
     s->pd.dwSubjectChoice = 1;
     s->pd.sftSystemTime = ft_of(now_ft());
     DWORD derr;
-    if (pe_signature(f, &dir, &off, &len, &sig)) if (void *m = msg_decode(sig.data(), sig.size(), true, &derr)) {
+    if (file_signature(f, &sig)) if (void *m = msg_decode(sig.data(), sig.size(), true, &derr)) {
         s->msg = m;
         s->pd.hMsg = m;
         s->store = msg_cert_store(m);
