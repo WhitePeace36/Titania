@@ -260,6 +260,21 @@ static void test_guard(void)
     WaitForMultipleObjects(4, th, TRUE, INFINITE);
     for (int i = 0; i < 4; i++) CloseHandle(th[i]);
     CHECK_EQ(veh_count, 1);
+    /* a range of many pieces (every other page of 64 has lost its guard): one VirtualProtect covers them all.
+     * Bug: the table kept the old attributes from the 22nd piece on. */
+    {
+        volatile BYTE *m = VirtualAlloc(NULL, 0x40000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+        CHECK(m != NULL);
+        veh_count = 0;
+        for (int i = 0; m && i < 64; i += 2) m[i * 0x1000] = 1;
+        CHECK_EQ(veh_count, 32);
+        CHECK(m && VirtualProtect((void *)m, 0x40000, PAGE_READONLY, &old)); CHECK_EQ(old, PAGE_READWRITE);
+        CHECK(VirtualQuery((void *)m, &mbi, sizeof mbi)); CHECK_EQ(mbi.RegionSize, 0x40000); CHECK_EQ(mbi.Protect, PAGE_READONLY);
+        veh_count = 0;
+        CHECK(m && m[0x3F000] == 0 && m[0x1000] == 0 && m[0] == 1);
+        CHECK_EQ(veh_count, 0);
+        if (m) VirtualFree((void *)m, 0, MEM_RELEASE);
+    }
     /* decommitted and committed again: no guard left behind */
     CHECK(VirtualProtect((void *)g, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old));
     CHECK(VirtualFree((void *)g, 0x1000, MEM_DECOMMIT));

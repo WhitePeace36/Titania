@@ -214,19 +214,24 @@ static int region_find(const void *a)
 static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
 {
     uint8_t *end = a + len;
-    region add[64]; int nadd = 0;
-    for (int i = 0; i < nregions; ) {
-        region r = regions[i];
-        uint8_t *rb = r.base, *re = r.base + r.size;
-        if (re <= a || rb >= end) { i++; continue; }
-        if (nadd + 3 > 64) break;
-        memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
-        if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state };
-        uint8_t *ob = rb > a ? rb : a, *oe = re < end ? re : end;
-        add[nadd++] = (region){ ob, r.alloc_base, (size_t)(oe - ob), prot, r.type, r.alloc_prot, state ? state : r.state };
-        if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state };
+    /* in batches (bug: a range over more than 21 regions, as guard pages and protection changes leave them, kept
+     * the old attributes in the table from the 22nd on) */
+    for (bool more = true; more && a < end; ) {
+        region add[64]; int nadd = 0;
+        more = false;
+        for (int i = 0; i < nregions; ) {
+            region r = regions[i];
+            uint8_t *rb = r.base, *re = r.base + r.size;
+            if (re <= a || rb >= end) { i++; continue; }
+            if (nadd + 3 > 64) { more = true; a = rb; break; }   /* regions are sorted: the rest starts here */
+            memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
+            if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state };
+            uint8_t *ob = rb > a ? rb : a, *oe = re < end ? re : end;
+            add[nadd++] = (region){ ob, r.alloc_base, (size_t)(oe - ob), prot, r.type, r.alloc_prot, state ? state : r.state };
+            if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state };
+        }
+        for (int k = 0; k < nadd; k++) region_insert(add[k]);
     }
-    for (int k = 0; k < nadd; k++) region_insert(add[k]);
 }
 
 /* [a, a+len) lies inside the allocation of region i (which holds a), all of it committed if asked. The ranges

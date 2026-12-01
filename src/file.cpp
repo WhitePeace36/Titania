@@ -2131,7 +2131,7 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     extern void tt_vm_unmap(void *addr, size_t size);
     if ((uintptr_t)addr & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
     void *space = tt_vm_map(addr, n, PROT_NONE, 0);
-    if (!space) { tt_set_last_error(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!space) { tt_set_last_error(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     void *p = mmap(space, n, prot, flags | MAP_FIXED, o->u.mapping.fd, off);
     if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); errno = e; }
     if (p == MAP_FAILED) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
