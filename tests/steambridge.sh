@@ -93,7 +93,7 @@ out=$(run "$H" -- steambridge.exe preset 'C:\Steam2\steam.exe'); out=$(run "$H" 
 ck "a Windows Steam in the prefix keeps its registry values" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 np; out=$(run "$H" -- steambridge.exe preset 'C:\Nowhere\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID")
 ck "a SteamExe naming no file is replaced" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-# 9. re-check N3 (x86-64: the stand-in imports imagehlp.dll): without lsteamclient the client is not redirected and its
+# 9. re-check N3 (x86-64: the stand-in imports ttnosuch.dll, a DLL no system has): without lsteamclient the client is not redirected and its
 #    load fails on the missing DLL instead of running on stubs
 if [ "$SC" = steamclient64.dll ]; then
     mkdir -p "$T/nols"; command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/nols/"

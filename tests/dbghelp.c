@@ -2,6 +2,7 @@
  * through real call chains, PE image helpers, EnumerateLoadedModules and MiniDumpWriteDump read back
  * with MiniDumpReadDumpStream. At least one successful and one failing case per function. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <dbghelp.h>
@@ -229,12 +230,59 @@ static void test_minidump(void)
     DeleteFileA(path);
 }
 
+/* imagehlp.dll: PE checksums (alink.dll of the .NET Framework imports CheckSumMappedFile; imagehlp was missing) */
+typedef PIMAGE_NT_HEADERS (WINAPI *csmf_t)(PVOID, DWORD, PDWORD, PDWORD);
+typedef DWORD (WINAPI *mfcs_t)(const char *, PDWORD, PDWORD);
+typedef DWORD (WINAPI *mfcsw_t)(const WCHAR *, PDWORD, PDWORD);
+static void test_imagehlp(void)
+{
+    HMODULE ih = LoadLibraryA("imagehlp.dll");
+    CHECK(ih != NULL);
+    if (!ih) return;
+    csmf_t csmf = (csmf_t)GetProcAddress(ih, "CheckSumMappedFile");
+    mfcs_t mfcs = (mfcs_t)GetProcAddress(ih, "MapFileAndCheckSumA");
+    mfcsw_t mfcsw = (mfcsw_t)GetProcAddress(ih, "MapFileAndCheckSumW");
+    CHECK(csmf && mfcs && mfcsw && GetProcAddress(ih, "ImageNtHeader") != NULL);
+    if (!csmf || !mfcs || !mfcsw) return;
+    /* not a PE image: NULL, HeaderSum 0, the sum of the words (a trailing odd byte on its own) plus the length */
+    BYTE five[5] = { 1, 2, 3, 4, 5 }, ff[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+    DWORD hs = 0x1234, cs = 0x5678;
+    CHECK(csmf(five, 5, &hs, &cs) == NULL && hs == 0 && cs == 0x0609 + 5);
+    CHECK(csmf(ff, 4, &hs, &cs) == NULL && hs == 0 && cs == 0xFFFF + 4);   /* the carry is folded back */
+    CHECK(csmf(five, 0, &hs, &cs) == NULL && hs == 0 && cs == 0);
+    /* this program's file: the stored CheckSum field does not take part, HeaderSum reports it */
+    char path[MAX_PATH];
+    GetModuleFileNameA(NULL, path, MAX_PATH);
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD n = GetFileSize(f, NULL), got = 0;
+    BYTE *buf = malloc(n);
+    CHECK(f != INVALID_HANDLE_VALUE && buf && ReadFile(f, buf, n, &got, NULL) && got == n);
+    CloseHandle(f);
+    DWORD hs1, cs1, hs2, cs2;
+    PIMAGE_NT_HEADERS nt = csmf(buf, n, &hs1, &cs1);
+    CHECK(nt == (PIMAGE_NT_HEADERS)(buf + ((IMAGE_DOS_HEADER *)buf)->e_lfanew) && hs1 == nt->OptionalHeader.CheckSum && cs1 > n);
+    nt->OptionalHeader.CheckSum = 0xA5A55A5A;
+    CHECK(csmf(buf, n, &hs2, &cs2) == nt && hs2 == 0xA5A55A5A && cs2 == cs1);
+    nt->OptionalHeader.CheckSum = cs1;   /* a file with the right checksum checks out */
+    CHECK(csmf(buf, n, &hs2, &cs2) == nt && hs2 == cs1 && cs2 == cs1);
+    free(buf);
+    DWORD hs3 = 1, cs3 = 1;
+    CHECK(mfcs(path, &hs3, &cs3) == 0 /* CHECKSUM_SUCCESS */ && hs3 == hs1 && cs3 == cs1);
+    WCHAR wpath[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH);
+    hs3 = cs3 = 1;
+    CHECK(mfcsw(wpath, &hs3, &cs3) == 0 && hs3 == hs1 && cs3 == cs1);
+    CHECK(mfcs("C:\\no\\such\\file.exe", &hs3, &cs3) == 1 /* CHECKSUM_OPEN_FAILURE */);
+    CHECK(mfcsw(L"C:\\no\\such\\file.exe", &hs3, &cs3) == 1);
+}
+
 int main(void)
 {
     proc = GetCurrentProcess();
     test_symbols();
     test_walk();
     test_images();
+    test_imagehlp();
     test_minidump();
     CHECK(SymCleanup(proc));
     SetLastError(0xdeadbeef);

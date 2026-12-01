@@ -18,6 +18,9 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "com.h"
 typedef uint32_t ULONG32;
@@ -1018,6 +1021,79 @@ static WINAPI BOOL tt_MiniDumpReadDumpStream(void *base, ULONG type, MD_DIR **di
     if (size) *size = 0;
     return FALSE;
 }
+
+/* ------------------------------------------------------------------ imagehlp: PE checksums */
+
+/* the PE checksum (as the linker's /RELEASE and the kernel's driver check compute it): 16-bit words
+ * added with the carry folded back (a trailing odd byte as a word of its own), without the header's
+ * CheckSum field, plus the file length */
+static uint32_t pe_partial_sum(const uint8_t *p, size_t n, uint32_t sum)
+{
+    for (size_t i = 0; i + 1 < n; i += 2) { sum += (uint32_t)p[i] | (uint32_t)p[i + 1] << 8; sum = (sum & 0xFFFF) + (sum >> 16); }
+    if (n & 1) { sum += p[n - 1]; sum = (sum & 0xFFFF) + (sum >> 16); }
+    return sum;
+}
+/* CheckSumMappedFile: the checksum of FileLength bytes at base; the NT headers when they are a PE
+ * image's (HeaderSum = the checksum they carry), else NULL with HeaderSum 0 (CheckSum is computed either way) */
+static WINAPI void *tt_CheckSumMappedFile(void *base, DWORD len, DWORD *header_sum, DWORD *check_sum)
+{
+    if (!base || !header_sum || !check_sum) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    const uint8_t *b = (const uint8_t *)base;
+    uint32_t sum = pe_partial_sum(b, len, 0);
+    *header_sum = 0;
+    void *nt = nullptr;
+    if (len >= 0x40 && b[0] == 'M' && b[1] == 'Z') {
+        uint32_t e = *(const uint32_t *)(b + 0x3C);
+        if ((uint64_t)e + 24 + 0x44 <= len && !memcmp(b + e, "PE\0\0", 4)) {
+            const uint8_t *cs = b + e + 24 + 64;   /* OptionalHeader.CheckSum (PE32 and PE32+) */
+            uint32_t stored = *(const uint32_t *)cs;
+            *header_sum = stored;
+            /* take the field's two words out again (one's complement subtraction) */
+            for (int w = 0; w < 2; w++) {
+                uint32_t v = w ? stored >> 16 : stored & 0xFFFF;
+                sum -= sum < v ? 1 : 0;
+                sum -= v;
+                sum &= 0xFFFF;
+            }
+            nt = (void *)(b + e);
+        }
+    }
+    *check_sum = (sum & 0xFFFF) + len;
+    return nt;
+}
+/* MapFileAndCheckSumA/W: CHECKSUM_SUCCESS 0, CHECKSUM_OPEN_FAILURE 1, CHECKSUM_MAP_FAILURE 2 */
+static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_sum)
+{
+    int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) return 1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 0xFFFFFFFFll) { close(fd); return 1; }
+    size_t n = (size_t)st.st_size;
+    void *m = n ? mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
+    close(fd);
+    if (n && m == MAP_FAILED) return 2;
+    static const uint8_t empty = 0;
+    tt_CheckSumMappedFile(n ? m : (void *)&empty, (DWORD)n, header_sum, check_sum);
+    if (n) munmap(m, n);
+    return 0;
+}
+static WINAPI DWORD tt_MapFileAndCheckSumA(const char *file, DWORD *header_sum, DWORD *check_sum)
+{
+    if (!file || !header_sum || !check_sum) return 1;
+    char *u = tt_win_to_unix(file);
+    DWORD r = map_and_sum(u, header_sum, check_sum);
+    free(u);
+    return r;
+}
+static WINAPI DWORD tt_MapFileAndCheckSumW(const WCHAR *file, DWORD *header_sum, DWORD *check_sum)
+{
+    if (!file || !header_sum || !check_sum) return 1;
+    char *a = tt_w2u(file, -1);
+    DWORD r = tt_MapFileAndCheckSumA(a, header_sum, check_sum);
+    free(a);
+    return r;
+}
+TT_EXPORTS("imagehlp", imagehlp, TT_X(CheckSumMappedFile), TT_X(MapFileAndCheckSumA), TT_X(MapFileAndCheckSumW))
 
 TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymInitialize), TT_X(SymInitializeW), TT_X(SymCleanup), TT_X(SymSetOptions), TT_X(SymGetOptions), TT_X(SymSetSearchPath),
