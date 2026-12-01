@@ -794,7 +794,24 @@ extern "C" void tt_sxs_flush(void);
 static __thread tt_module *sxs_importer;   /* the module whose imports are being resolved (its manifest names assemblies) */
 /* a bare DLL name: the assembly file an activation context redirects it to, else the search order */
 static bool find_dll(const char *name, char *out, size_t outsz);
-extern int tt_redist_dll_missing(const char *lname, int has_builtin);   /* src/redist.cpp */
+extern int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block);   /* src/redist.cpp */
+extern int tt_redist_same_entry(const char *lname, const char *other);
+/* the program's static imports are being resolved (tt_load_exe): only then may a redistributable's
+ * install block the loader (review 73b M2); a running program's LoadLibrary fails at once instead */
+static bool loading_exe_imports;
+/* a foreground install brought lname's runtime while a builtin of the same runtime (msvcr100 for
+ * msvcp100) is already loaded: this run mixes the two (review 73b L5) */
+static void redist_mix_warning(const char *lname)
+{
+    char have[64];
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) {
+        if (!m->builtin) continue;
+        base_name_lower(m->name, have, sizeof have, true);
+        if (strcmp(have, lname) && tt_redist_same_entry(lname, have))
+            fprintf(stderr, "titania: %s.dll was loaded from Titania's builtin before the install: this run mixes it with Microsoft's %s.dll; the next start uses Microsoft's runtime throughout\n", have, lname);
+    }
+}
 extern int tt_redist_is_trigger(const char *lname);
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
@@ -1265,9 +1282,13 @@ tt_module *tt_load_library(const char *name, DWORD *err)
          * install starts, in the background when a builtin serves the program meanwhile; without one
          * the install runs now and the search is repeated (manifests resolve again: the install may
          * have brought the assemblies they name) */
-        if (!have_file && !tt_list_imports && tt_redist_dll_missing(lname, builtin_group(lname) && ovr != 'n')) {
+        /* only a bare name: a full path that does not exist is a missing file, not a missing runtime (review 73b L6) */
+        bool bare = !strchr(name, '\\') && !strchr(name, '/');
+        bool has_builtin = builtin_group(lname) && ovr != 'n';
+        if (!have_file && bare && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
             tt_sxs_flush();
             have_file = find_dll(name, path, sizeof path);
+            if (have_file) redist_mix_warning(lname);
         }
     }
     if (have_file) {
@@ -1601,7 +1622,7 @@ static bool resolve_imports(tt_module *m)
             sxs_importer = m;
             bool there = find_dll(dll, found, sizeof found);
             sxs_importer = prev;
-            if (!there && tt_redist_dll_missing(lname, 0)) tt_sxs_flush();
+            if (!there && tt_redist_dll_missing(lname, 0, loading_exe_imports)) { tt_sxs_flush(); redist_mix_warning(lname); }
         }
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
@@ -1849,7 +1870,10 @@ tt_module *tt_load_exe(const char *unix_path)
     /* kernel32 & ntdll are always "loaded", as on Windows */
     tt_load_library("ntdll.dll", NULL);
     tt_load_library("kernel32.dll", NULL);
-    if (!resolve_imports(m)) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
+    loading_exe_imports = true;
+    bool ok = resolve_imports(m);
+    loading_exe_imports = false;
+    if (!ok) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
     protect_sections(m);
     tls_register(m);
     pthread_mutex_unlock(&tt_loader_lock);

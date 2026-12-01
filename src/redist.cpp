@@ -66,7 +66,7 @@
 
 extern char **environ;
 long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
-                                char *subject, size_t subject_size);
+                                char *subject, size_t subject_size, char *org, char *cn);
 
 namespace {
 
@@ -75,6 +75,7 @@ constexpr time_t RETRY_SECS = 86400;         /* a failed automatic install is re
 constexpr time_t STALE_PENDING_SECS = 2 * 3600;   /* "pending" without a running job: the job died */
 constexpr int MAX_ATTEMPTS = 5;
 constexpr int INSTALL_TIMEOUT = 20 * 60;
+constexpr int FG_WAIT = 120;   /* the longest a starting program waits for a foreground install (review 73b M2) */
 const char *const USER_AGENT = "Titania";
 const char *const ARCHS[2] = { "x64", "x86" };
 
@@ -143,6 +144,22 @@ std::string self_exe()
     return b;
 }
 
+std::string sha256_hex(const std::string &data)
+{
+    unsigned char h[32]; unsigned hl = 0;
+    EVP_Digest(data.data(), data.size(), h, &hl, EVP_sha256(), NULL);
+    static const char hex[] = "0123456789abcdef";
+    std::string s;
+    for (unsigned i = 0; i < hl; i++) { s += hex[h[i] >> 4]; s += hex[h[i] & 15]; }
+    return s;
+}
+bool write_file_excl(const std::string &path, const std::string &data)
+{
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
+    if (fd < 0) return false;
+    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
+    return !close(fd) && ok;
+}
 std::string sha256_file(const std::string &path)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -175,9 +192,9 @@ std::string pe_version(const std::string &path)
     auto u32 = [&](size_t o) { return u16(o) | u16(o + 2) << 16; };
     if (n >= 0x40 && h[0] == 'M' && h[1] == 'Z') {
         uint32_t pe = u32(0x3c);
-        if (pe + 24 <= (uint32_t)n - 4 && !memcmp(h + pe, "PE\0\0", 4)) {
-            uint32_t nsec = u16(pe + 6), opt = u16(pe + 20), sec = pe + 24 + opt;
-            for (uint32_t i = 0; i < nsec && sec + 40 * (i + 1) <= (uint32_t)n; i++) {
+        if ((uint64_t)pe + 28 <= (uint64_t)n && !memcmp(h + pe, "PE\0\0", 4)) {   /* review 73a F10: no 32-bit wrap */
+            uint64_t nsec = u16(pe + 6), opt = u16(pe + 20), sec = (uint64_t)pe + 24 + opt;
+            for (uint64_t i = 0; i < nsec && sec + 40 * (i + 1) <= (uint64_t)n; i++) {
                 const uint8_t *s = h + sec + 40 * i;
                 if (memcmp(s, ".rsrc", 6)) continue;
                 uint32_t raw = (uint32_t)(s[16] | s[17] << 8 | s[18] << 16 | (uint32_t)s[19] << 24);
@@ -222,6 +239,25 @@ std::string short_version(const std::string &v)   /* "v14.44.35211.00" -> "14.44
 
 /* ------------------------------------------------------------------ output */
 
+/* a foreground install (titania --install-redist): SIGINT/SIGTERM/SIGHUP end it together with the
+ * installer or download it runs (their own process group, see run), and SIGUSR1 (the loader stopped
+ * waiting for it) sends its output to the log and moves it out of the terminal's session, so that
+ * it finishes in the background */
+volatile pid_t fg_child_group;
+volatile sig_atomic_t fg_detached;
+int fg_logfd = -1;
+void fg_stop(int sig)
+{
+    pid_t g = fg_child_group;
+    if (g > 0) kill(-g, SIGTERM);
+    _exit(128 + sig);
+}
+void fg_detach(int)
+{
+    if (fg_logfd >= 0) { dup2(fg_logfd, 1); dup2(fg_logfd, 2); }
+    setsid();
+    fg_detached = 1;
+}
 struct Out {
     bool fg = false;     /* foreground: progress and results on stderr */
     FILE *log = nullptr;
@@ -229,7 +265,7 @@ struct Out {
     {
         char b[2048];
         va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
-        if (fg) fprintf(stderr, "%s\n", b);
+        if (fg && !fg_detached) fprintf(stderr, "%s\n", b);
         if (log) {
             time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
             char ts[32]; strftime(ts, sizeof ts, "%F %T", &tm);
@@ -247,6 +283,8 @@ struct RunOpts {
     bool err_inherit = false; /* keep stderr even with out_fd (curl's progress bar) */
     std::string *capture = nullptr;   /* stdout into a string instead */
     int timeout = 0;          /* seconds; the process group is killed after that */
+    bool own_group = true;    /* false: the caller's process group (the terminal's Ctrl-C reaches it), no timeout kill */
+    int detach_after = 0;     /* seconds: stop waiting, send the child SIGUSR1 and return -2 (it goes on) */
 };
 /* fork + exec, wait; the exit code, 128+signal, or -1 when it could not run */
 int run(const std::vector<std::string> &argv, const RunOpts &o)
@@ -273,7 +311,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
     pid_t pid = fork();
     if (pid < 0) { if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); } close(devnull); return -1; }
     if (pid == 0) {
-        setpgid(0, 0);
+        if (o.own_group) setpgid(0, 0);
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr);
         dup2(devnull, 0);
         if (o.capture) dup2(pfd[1], 1);
@@ -284,6 +322,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
         _exit(127);
     }
     close(devnull);
+    if (o.own_group) { setpgid(pid, pid); fg_child_group = pid; }   /* both sides: no window in which a stop misses it */
     if (o.capture) {
         close(pfd[1]);
         char b[4096]; ssize_t n;
@@ -292,18 +331,22 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
     }
     time_t start = time(nullptr);
     int st = 0;
+    bool timed = o.timeout || o.detach_after;
     for (;;) {
-        pid_t w = waitpid(pid, &st, o.timeout ? WNOHANG : 0);
+        pid_t w = waitpid(pid, &st, timed ? WNOHANG : 0);
         if (w == pid) break;
-        if (w < 0 && errno != EINTR) return -1;
-        if (o.timeout && time(nullptr) - start > o.timeout) {
+        if (w < 0 && errno != EINTR) { fg_child_group = 0; return -1; }
+        if (o.detach_after && time(nullptr) - start >= o.detach_after) { kill(pid, SIGUSR1); return -2; }
+        if (o.timeout && o.own_group && time(nullptr) - start > o.timeout) {
             kill(-pid, SIGKILL);
             waitpid(pid, &st, 0);
+            fg_child_group = 0;
             return 128 + SIGKILL;
         }
-        if (o.timeout) poll(nullptr, 0, 200);
+        if (timed) poll(nullptr, 0, 200);
     }
-    if (o.timeout) kill(-pid, SIGKILL);   /* what the installer left running in its group */
+    fg_child_group = 0;
+    if (o.timeout && o.own_group) kill(-pid, SIGKILL);   /* what the installer left running in its group */
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
 }
 bool have_curl()
@@ -389,6 +432,7 @@ struct Entry {
     const char *state_stem;  /* <prefix>/<stem>.state, .log; C:\windows\temp\<stem>_<arch>.log */
     const char *fallback;    /* what programs do without it (the failure message) */
     const char *retry;       /* the command that retries, before the prefix */
+    const char *min_version = nullptr;   /* an unpinned installer must be at least this version */
 };
 
 const Entry ENTRIES[] = {
@@ -397,7 +441,7 @@ const Entry ENTRIES[] = {
       ROOT_MS_2011, "/O=Microsoft Corporation", nullptr, "/install /quiet /norestart", "/log", true, true,
       { { CHK_REG, "software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcp140.dll", nullptr },
         { CHK_FILE, "vcruntime140.dll", nullptr } },
-      "vc_redist", "vcredist", "Programs use Titania's builtin C++ runtime", "titania --install-vcredist" },
+      "vc_redist", "vcredist", "Programs use Titania's builtin C++ runtime", "titania --install-vcredist", "14.0" },
     /* The older VC++ runtimes: installed when a program asks for one of their DLLs. Their files no longer change, so the
      * SHA-256 is pinned. 2005 and 2008 install side-by-side assemblies (winsxs), the others into the system directories. */
     { "vc2005", "Microsoft Visual C++ 2005 SP1 (MFC security update) runtime", "the Microsoft Visual C++ 2005 runtime", "Microsoft's Visual C++ 2005 runtime", "8.0.50727.6195",
@@ -470,9 +514,12 @@ std::string upper(std::string s) { for (char &c : s) c = (char)toupper((unsigned
 
 /* ------------------------------------------------------------------ verification */
 
-/* the entry's SHA-256 pin, then the Authenticode signature: it chains to one of the entry's roots and
- * names the entry's signer. TITANIA_VCREDIST_TEST_ROOT (a PEM file) replaces the roots, for the
- * tests' fixtures. sum: the file's SHA-256 when the caller has it already. */
+bool test_hooks() { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }
+/* the entry's SHA-256 pin, then the Authenticode signature: it chains to one of the entry's roots, the
+ * signer's organization is exactly the entry's (signer "/O=<organization>") and so is its common name.
+ * TITANIA_VCREDIST_TEST_ROOT (a PEM file) replaces the roots for the tests' fixtures, only together
+ * with TITANIA_TEST_HOOKS=1 (review 73a F5: not a knob of release use). sum: the file's SHA-256 when
+ * the caller has it already. */
 bool verify(const Entry &e, const std::string &path, const std::string &pin, const std::string &sum, std::string &why)
 {
     if (!pin.empty() && strcasecmp((sum.empty() ? sha256_file(path) : sum).c_str(), pin.c_str())) {
@@ -480,7 +527,8 @@ bool verify(const Entry &e, const std::string &path, const std::string &pin, con
         return false;
     }
     std::vector<std::vector<unsigned char>> ders;
-    if (const char *t = getenv("TITANIA_VCREDIST_TEST_ROOT")) {
+    const char *t = test_hooks() ? getenv("TITANIA_VCREDIST_TEST_ROOT") : nullptr;
+    if (t) {
         std::string pem;
         if (read_text(t, pem)) ders.push_back(pem_to_der(pem.data(), pem.size()));
     } else
@@ -488,10 +536,13 @@ bool verify(const Entry &e, const std::string &path, const std::string &pin, con
     std::vector<const unsigned char *> roots; std::vector<size_t> lens;
     for (const auto &d : ders) if (!d.empty()) { roots.push_back(d.data()); lens.push_back(d.size()); }
     if (roots.empty()) { why = "the trusted root certificate could not be read"; return false; }
-    char subject[512];
-    long r = tt_authenticode_check_file(path.c_str(), roots.data(), lens.data(), (int)roots.size(), subject, sizeof subject);
+    char subject[512], org[256], cn[256];
+    long r = tt_authenticode_check_file(path.c_str(), roots.data(), lens.data(), (int)roots.size(), subject, sizeof subject, org, cn);
     if (r) { why = std::string("the signature check failed: ") + trust_text(r); return false; }
-    if (!strstr(subject, e.signer)) {
+    /* review 73a F7: exact names, not a substring of the one-line subject ("O=Microsoft Corporation Xyz",
+     * a CN that contains "/O=Microsoft Corporation") */
+    const char *want = strncmp(e.signer, "/O=", 3) ? e.signer : e.signer + 3;
+    if (strcmp(org, want) || strcmp(cn, want)) {
         const char *who = strstr(e.signer, "/O=") == e.signer ? e.signer + 3 : e.signer;
         why = std::string("the signature check failed: the signer is not ") + who + " (" + subject + ")";
         return false;
@@ -517,10 +568,12 @@ std::string url_for(const Entry &e, int ai)
     }
     return e.src[ai].url;
 }
+bool url_overridden(const Entry &e, int ai) { return !e.src[ai].url || url_for(e, ai) != e.src[ai].url; }
 std::string pin_for(const Entry &e, int ai)
 {
     std::string v = env_for(e, "SHA256", ai);
-    if (v == "-") return "";
+    if (v == "-" && url_overridden(e, ai)) return "";   /* review 73a F5: "-" drops the pin of an overridden URL only */
+    if (v == "-") v.clear();
     if (!v.empty()) return v;
     return e.src[ai].sha256 ? e.src[ai].sha256 : "";
 }
@@ -540,9 +593,13 @@ std::string url_sha256(const std::string &url)
     }
     return "";
 }
-std::vector<std::string> curl_base()
+/* review 73a F6: -q first (no ~/.curlrc: insecure, netrc, proxies, headers), file: only for an overridden
+ * URL, at most 5 redirects (https only) and 300 MiB; the URL goes through --url (one beginning with "-" is
+ * not an option) */
+std::vector<std::string> curl_base(bool allow_file)
 {
-    return { "curl", "-fL", "--proto", "=https,file", "--proto-redir", "=https", "-A", USER_AGENT };
+    return { "curl", "-q", "-fL", "--proto", allow_file ? "=https,file" : "=https", "--proto-redir", "=https", "--max-redirs", "5",
+             "--max-filesize", "314572800", "-A", USER_AGENT };
 }
 
 struct Installer { std::string path, version, sha256; bool from_cache = false; };
@@ -557,6 +614,10 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     mkdirs(dir);
     std::string file = dir + "/" + e.cache_stem + "." + arch + ".exe", metaf = file + ".meta", url = url_for(e, ai), pin = pin_for(e, ai), meta;
     bool cached = is_file(file) && read_text(metaf, meta) && !kv_get(meta, "sha256").empty();
+    /* review 73a F5: an override is said, every time */
+    if (url_overridden(e, ai)) out.say("%s: the download URL is overridden by the environment: %s", arch, url.c_str());
+    if (pin != (e.src[ai].sha256 ? e.src[ai].sha256 : "")) out.say("%s: the SHA-256 pin is overridden by the environment: %s", arch, pin.empty() ? "none" : pin.c_str());
+    if (test_hooks() && getenv("TITANIA_VCREDIST_TEST_ROOT")) out.say("%s: test hook: signatures chain to TITANIA_VCREDIST_TEST_ROOT", arch);
     time_t now = time(nullptr), checked = cached ? (time_t)strtoll(kv_get(meta, "checked").c_str(), nullptr, 10) : 0;
     auto use_cache = [&](const char *note) {
         std::string w, sum = sha256_file(file);
@@ -585,8 +646,8 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     }
     std::string latest;
     if (cached) {   /* does Microsoft's link still point at the cached file? */
-        std::vector<std::string> a = curl_base();
-        a.insert(a.end(), { "-sSI", "--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}", url });
+        std::vector<std::string> a = curl_base(url_overridden(e, ai));
+        a.insert(a.end(), { "-sSI", "--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}", "--url", url });
         std::string eff;
         RunOpts o; o.capture = &eff; o.timeout = 90;
         if (out.log) o.out_fd = fileno(out.log);
@@ -601,8 +662,8 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     }
     std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + ".part-" + std::to_string(getpid());
     out.say("%s: downloading %s", arch, url.c_str());
-    std::vector<std::string> a = curl_base();
-    a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, url });
+    std::vector<std::string> a = curl_base(url_overridden(e, ai));
+    a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, "--url", url });
     RunOpts o; o.timeout = 30 * 60;
     if (out.log) { o.out_fd = fileno(out.log); o.err_inherit = out.fg; }
     int rc = run(a, o);
@@ -617,6 +678,13 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     if (!want.empty() && sum != want) { unlink(tmp.c_str()); why = "the downloaded file does not have the SHA-256 its URL names"; return false; }
     if (!verify(e, tmp, pin, sum, why)) { unlink(tmp.c_str()); return false; }
     std::string ver = e.version ? e.version : pe_version(tmp);
+    /* review 73a F7: an unpinned entry ("latest" link) takes no older build than its floor: another
+     * Microsoft-signed program, or an old runtime, behind the link is refused */
+    if (e.min_version && (ver.empty() || version_cmp(ver, e.min_version) < 0)) {
+        unlink(tmp.c_str());
+        why = "the downloaded installer is version " + (ver.empty() ? std::string("(none)") : ver) + ", older than " + e.min_version;
+        return false;
+    }
     if (rename(tmp.c_str(), file.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
     write_atomic(metaf, "sha256=" + sum + "\nversion=" + ver + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\n");
     inst.path = file; inst.version = ver; inst.sha256 = sum; inst.from_cache = false;
@@ -745,9 +813,30 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     if (background) o.unset_env = { "WAYLAND_DISPLAY" };   /* quiet: no window should appear anyway */
     if (out.log) o.out_fd = fileno(out.log);
     o.timeout = INSTALL_TIMEOUT;
+    /* review 73a F8: what runs is a private copy made from one read of the verified file, whose SHA-256
+     * and signature are checked again: a cache file replaced after the check is not run */
+    std::string tmpl = prefix + "/drive_c/windows/temp/titania-redist.XXXXXX", copy;
+    mkdirs(prefix + "/drive_c/windows/temp");
+    std::vector<char> td(tmpl.begin(), tmpl.end()); td.push_back(0);
+    if (!mkdtemp(td.data())) { why = std::string(arch) + ": cannot create a directory in " + prefix + "/drive_c/windows/temp"; return false; }
+    std::string tdir = td.data();
+    {
+        size_t sl = inst.path.rfind('/');
+        copy = tdir + "/" + (sl == std::string::npos ? inst.path : inst.path.substr(sl + 1));
+        std::string data, w;
+        bool ok = read_text(inst.path, data) && write_file_excl(copy, data) && sha256_hex(data) == inst.sha256 &&
+                  verify(e, copy, pin_for(e, ai), inst.sha256, w);
+        if (!ok) {
+            unlink(copy.c_str()); rmdir(tdir.c_str());
+            why = std::string(arch) + ": the installer changed after its check" + (w.empty() ? "" : " (" + w + ")");
+            return false;
+        }
+    }
+    a[2] = copy;
     out.say("%s: installing (%s %s)", arch, inst.path.c_str(), e.args);
     unlink(unixlog.c_str());
     int rc = run(a, o);
+    unlink(copy.c_str()); rmdir(tdir.c_str());
     /* a Linux exit status keeps 8 bits of the Windows exit code (1603, 3010...): Burn's log has all of it */
     std::string blog;
     if (e.burn && rc >= 0 && rc < 128 + SIGKILL && read_text(unixlog, blog)) {
@@ -812,11 +901,20 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
 {
     mkdirs(prefix);
     if (char *r = realpath(prefix.c_str(), nullptr)) { prefix = r; free(r); }
+    if (fg) {
+        if (fg_logfd >= 0) close(fg_logfd);
+        fg_logfd = open(log_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        struct sigaction sa = {};
+        sa.sa_handler = fg_stop;
+        sigaction(SIGINT, &sa, nullptr); sigaction(SIGTERM, &sa, nullptr); sigaction(SIGHUP, &sa, nullptr);
+        sa.sa_handler = fg_detach;
+        sigaction(SIGUSR1, &sa, nullptr);
+    }
     int lk = open(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lk < 0) { fprintf(stderr, "titania: cannot write to the prefix %s: %s\n", prefix.c_str(), strerror(errno)); return 1; }
     if (flock(lk, LOCK_EX | LOCK_NB)) {
         time_t since = time(nullptr);
-        if (fg) fprintf(stderr, "titania: waiting for the runtime install that is running in %s\n", prefix.c_str());
+        if (fg) fprintf(stderr, "titania: %s waits for the runtime install that is running in %s\n", e.name, prefix.c_str());
         flock(lk, LOCK_EX);
         if (!fg) {   /* a background job that had to wait: another job of this entry may have done (or failed at) it meanwhile */
             State s = load_state(e, prefix);
@@ -972,10 +1070,15 @@ int tt_redist_is_trigger(const char *lname)
  * entry lists it as a trigger and the prefix does not have that entry yet, the install starts, once
  * per process and entry:
  *   has_builtin  the program goes on with Titania's builtin: a background job, as for new prefixes;
- *   otherwise    the program cannot start without the DLL: the install runs now, with its progress
- *                on stderr, and 1 tells the loader to search again.
- * A failed install is retried as for new prefixes (a day later, five attempts at most). */
-int tt_redist_dll_missing(const char *lname, int has_builtin)
+ *   may_block    (the program's static imports: it cannot start without the DLL) the install runs
+ *                now with its progress on stderr, for FG_WAIT seconds at most (with the wait for
+ *                another install of the prefix), and 1 tells the loader to search again; past that
+ *                it goes on in the background and the program does not start this time;
+ *   otherwise    (LoadLibrary of a running program, e.g. an optional DLL) a background job, and the
+ *                load fails as on Windows; a load after the install finds the DLL.
+ * Ctrl-C ends the foreground install with the program. A failed install is retried as for new
+ * prefixes (a day later, five attempts at most). */
+int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
 {
     const Entry *e = nullptr;
     for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) { e = &c; break; }
@@ -992,12 +1095,13 @@ int tt_redist_dll_missing(const char *lname, int has_builtin)
                     s.reason.c_str(), e->retry, p.c_str());
         return 0;
     }
-    if (has_builtin) {
+    if (has_builtin || !may_block) {
         if (running) return 0;
         s.state = "pending"; s.time = now;   /* other processes starting now do not start a job as well */
         save_state(*e, p, s);
         std::string n = std::string("installing ") + e->poss + " into this prefix in the background: " + lname +
-                        ".dll is wanted and not there (TITANIA_VCREDIST=0 turns this off)";
+                        ".dll is wanted and not there" + (has_builtin ? "" : "; loading it fails until the install is done") +
+                        " (TITANIA_VCREDIST=0 turns this off)";
         spawn_job(*e, p, n.c_str());
         return 0;
     }
@@ -1007,7 +1111,22 @@ int tt_redist_dll_missing(const char *lname, int has_builtin)
     RunOpts o;
     o.out_fd = 2;   /* nothing of the install goes to the program's stdout */
     o.err_inherit = true;
-    return run({ self, "--install-redist", e->id, p }, o) == 0;
+    o.own_group = false;   /* the terminal's Ctrl-C ends it with the program */
+    o.detach_after = FG_WAIT;
+    if (const char *w = test_hooks() ? getenv("TITANIA_REDIST_FG_WAIT") : nullptr) o.detach_after = std::max(1, atoi(w));   /* tests */
+    int rc = run({ self, "--install-redist", e->id, p }, o);
+    if (rc == -2)
+        fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
+                e->name, o.detach_after, log_path(*e, p).c_str());
+    return rc == 0;
+}
+
+/* lname and other (lowercase, no extension) are DLLs of the same redistributable */
+int tt_redist_same_entry(const char *lname, const char *other)
+{
+    for (const Entry &c : ENTRIES)
+        if (c.triggers && trigger_match(c.triggers, lname)) return trigger_match(c.triggers, other) ? 1 : 0;
+    return 0;
 }
 
 /* `titania --clean-cache`: the cached installers (before the image cache, which removes

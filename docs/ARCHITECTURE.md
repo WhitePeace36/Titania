@@ -787,8 +787,14 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
   pinned file is final; an unpinned one is compared with Microsoft's link after a week (its redirect
   names the file's SHA-256, so a HEAD request tells whether a newer one exists) and used as it is when
   offline. `TITANIA_REDIST_URL_<ID>_<X64|X86>` and `TITANIA_REDIST_SHA256_<ID>_<ARCH>` replace URL and
-  pin (the tests' fixtures; `TITANIA_VCREDIST_TEST_ROOT` replaces the roots).
-- *Install*: `titania <installer> <args>` in the prefix with `TITANIA_VCREDIST=0`, x64 then x86; an
+  pin (`-` drops the pin of an overridden URL only; every override is logged); `TITANIA_VCREDIST_TEST_ROOT`
+  replaces the roots for the tests' fixtures, only with `TITANIA_TEST_HOOKS=1`. The signer's O and CN
+  must equal the entry's signer exactly and its certificate must list code signing in its extended key
+  usage; an unpinned entry has a version floor (`min_version`). curl runs with `-q` (no `~/.curlrc`),
+  `--url`, at most 5 https redirects and 300 MiB, `file:` only for an overridden URL.
+- *Install*: `titania <installer> <args>` in the prefix with `TITANIA_VCREDIST=0`, x64 then x86, run
+  from a private copy (`C:\windows\temp\titania-redist.*`) made from one read of the cached file and
+  verified again (SHA-256 and signature), so a cache file replaced after its check does not run; an
   architecture whose checks already hold at the installer's version is skipped. Success is an exit
   code of 0/3010/1641/1638 and the entry's checks.
 - *State*: `<prefix>/<state_stem>.state` records pending/installed/failed with attempts and the reason,
@@ -832,11 +838,18 @@ base layer: Authenticode of `.msi` and `.cab` payloads and chains to Microsoft's
 The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
 lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name
 (`msvcr100`) the program continues on it and the install is a background job, as for new prefixes.
-Where there is none (`msvcp100`, `mfc100`: the program could not start) the install runs right there,
-in the foreground with its progress on stderr, and the loader searches again; `resolve_imports` looks
-for such an import before it loads any, so that a program importing `msvcr100` and `msvcp100` gets both
-from the install instead of the builtin for the first. A failed install is reported with its reason and
-the retry command, and not attempted again before a day has passed.
+Where there is none (`msvcp100`, `mfc100`) and the program is starting (its static imports, under
+the loader lock) the install runs right there, in the foreground with its progress on stderr, and the
+loader searches again; it waits 120 s at most, including the wait for another install of the prefix,
+then the install goes on in the background (`SIGUSR1`: its output to the log, its own session) and the
+program does not start this time. Ctrl-C ends the foreground install together with the installer it
+runs. A running program's `LoadLibrary` of such a DLL never waits: the install starts in the
+background and the load fails with `ERROR_MOD_NOT_FOUND`, as on Windows; a later load finds the DLL.
+Only bare names count (a full path that does not exist is a missing file). `resolve_imports` looks for
+such an import before it loads any, so that a program importing `msvcr100` and `msvcp100` gets both
+from the install instead of the builtin for the first; when a builtin of the same runtime was loaded
+before (an import of a dependent DLL), a line says that this run mixes the two. A failed install is
+reported with its reason and the retry command, and not attempted again before a day has passed.
 
 The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
 msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C

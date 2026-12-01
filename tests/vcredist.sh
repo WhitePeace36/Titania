@@ -21,7 +21,7 @@ sign "$F" "$S/otherroot.exe"                                  # self-signed: not
 sign "$F" "$S/evil.exe" --ca "$T/ca" --subject "/O=Evil Corp/CN=Evil Corp"
 sign "$F" "$S/tls.exe" --ca "$T/ca" --eku serverAuth          # no code signing
 cp "$F" "$S/unsigned.exe"
-export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
+export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
 unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
 C=$XDG_CACHE_HOME/titania/redist
 urls() { export TITANIA_VCREDIST_URL_X64="file://$S/$1" TITANIA_VCREDIST_URL_X86="file://$S/${2:-$1}"; }
@@ -34,6 +34,7 @@ urls good.exe; P=$T/p1
 inst "$P"; rc=$?
 ck "install succeeds" '[ $rc -eq 0 ] && grep -q "runtime is installed (x64 14.99.12345, x86 14.99.12345)" "$T/out"'
 ck "progress names both downloads" 'grep -q "x64: downloading file://" "$T/out" && grep -q "x86: signature OK" "$T/out"'
+ck "the overrides are said (review 73a F5)" 'grep -q "x64: the download URL is overridden by the environment: file://" "$T/out" && grep -q "x86: test hook: signatures chain to TITANIA_VCREDIST_TEST_ROOT" "$T/out"'
 ck "Runtimes keys" 'reg "$P" X64 && reg "$P" X86'
 ck "DLLs in system32 and SysWOW64" '[ -f "$P/drive_c/windows/system32/msvcp140.dll" ] && [ -f "$P/drive_c/windows/SysWOW64/vcruntime140.dll" ]'
 ck "quiet command line" 'grep -q "^/install /quiet /norestart /log C:.windows.temp.vcredist_x64.log" "$P/drive_c/vcfake_x64.txt"'
@@ -66,6 +67,10 @@ for c in "tampered.exe:does not match its contents" "otherroot.exe:not signed by
     ck "$f refused" '[ $rc -ne 0 ] && grep -q "signature check failed: .*$msg" "$T/out" && [ ! -e "$C/vc_redist.x64.exe" ] && [ ! -e "$P/drive_c/vcfake_x64.txt" ]'
     ck "$f leaves state failed" 'state "$P" failed && grep -q "^reason=the signature check failed" "$P/vcredist.state"'
 done
+# review 73a F5: the test root is a test hook: without TITANIA_TEST_HOOKS=1 the compiled-in Microsoft roots stay in force
+rm -rf "$C"; urls good.exe; P=$T/nohooks
+TITANIA_TEST_HOOKS=0 "$R" --install-vcredist "$P" >"$T/out" 2>&1; rc=$?
+ck "TITANIA_VCREDIST_TEST_ROOT without TITANIA_TEST_HOOKS=1 is ignored" '[ $rc -ne 0 ] && grep -q "signature check failed: .*not signed by Microsoft" "$T/out" && [ ! -e "$P/drive_c/vcfake_x64.txt" ]'
 rm -rf "$C"; urls missing.exe; P=$T/offline
 inst "$P"; rc=$?
 ck "offline without cache" '[ $rc -ne 0 ] && grep -q "the download failed (offline?" "$T/out" && state "$P" failed'
@@ -139,6 +144,13 @@ ck "pinned cache: used without a re-check" '[ $rc -eq 0 ] && grep -q "x64: using
 P=$T/g4; TITANIA_REDIST_SHA256_VC2015_X64=$(printf %064d 1) "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
 ck "cache against the pin" '[ $rc -ne 0 ] && grep -q "x64: the cached installer is damaged (the file does not have the expected SHA-256" "$T/out" && [ ! -e "$P/drive_c/vcfake_x64.txt" ]'
 urls good.exe; unset TITANIA_REDIST_URL_VC2015_X64 TITANIA_REDIST_URL_VC2015_X86
+# review 73a F5: SHA256=- drops the pin of an overridden URL only; for the official URL the pin stays (a cached file
+# that is not the pinned one is refused)
+mkdir -p "$T/pk/titania/redist"
+for a in x64 x86; do cp "$S/good.exe" "$T/pk/titania/redist/vc2010.$a.exe"
+    printf 'sha256=%s\nversion=10.0.40219.1\nchecked=%s\nurl=x\n' "$(sha256sum "$S/good.exe" | cut -c1-64)" "$(date +%s)" >"$T/pk/titania/redist/vc2010.$a.exe.meta"; done
+out=$(env TITANIA_REDIST_SHA256_VC2010_X64=- TITANIA_REDIST_SHA256_VC2010_X86=- XDG_CACHE_HOME=$T/pk PATH=/nonexistent "$R" --install-redist vc2010 "$T/pinkeep" 2>&1)
+ck "SHA256=- without a URL override keeps the pin" 'printf "%s" "$out" | grep -q "x64: the cached installer is damaged (the file does not have the expected SHA-256" && [ ! -e "$T/pinkeep/drive_c/vc2010fake_x64.txt" ]'
 
 # the older VC++ runtimes (entries vc2005 ... vc2013): their own switches, checks, state and cache files
 leg() { _id=$1; _p=$2; _pin=${3:--}; _ID=$(printf %s "$_id" | tr a-z A-Z); shift 3 2>/dev/null || shift 2
@@ -209,17 +221,42 @@ ck "TITANIA_VCREDIST=0: no install, the program cannot load its DLL (as before)"
     [ ! -e "$P/redist-vc2010.state" ]'
 out=$(runp "$P" --imports redist_import.exe)
 ck "--imports installs nothing" '[ ! -e "$P/redist-vc2010.state" ] && printf "%s" "$out" | grep -q "msvcp100.dll!redist_p.*missing-dll"'
-# LoadLibrary of a DLL without a builtin: the same, at that call
+# LoadLibrary of a DLL without a builtin while the program runs (review 73b M2): Windows fails such a load at once, so
+# the install starts in the background and the load fails with ERROR_MOD_NOT_FOUND; a load after the install finds it
 P=$T/trig3; oldp "$P"
-out=$(runp "$P" redist_load.exe mfc120u.dll)
-ck "LoadLibrary(mfc120u.dll) fails when the runtime's installer does not bring it (and the install is not repeated for it)" 'printf "%s" "$out" | grep -q "^FAILED mfc120u.dll 126" && lstate "$P" vc2013 installed'
+out=$(runp "$P" redist_load.exe mfc120.dll)
+ck "run-time LoadLibrary(mfc120.dll): fails at once, the install starts in the background" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" &&
+    grep -q "installing Microsoft.s Visual C++ 2013 runtime into this prefix in the background: mfc120.dll is wanted and not there; loading it fails until the install is done" "$T/err" || { cat "$T/err"; false; }'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2013 installed; do sleep 0.2; i=$((i+1)); done
 out=$(runp "$P" redist_load.exe mfc120.dll redist_p)
 ck "LoadLibrary(mfc120.dll) after the install: the installed file" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native C:.windows.$ARCHDIR.mfc120.dll" && printf "%s" "$out" | grep -q "redist_p=101" &&
     [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ]'
+out=$(runp "$P" redist_load.exe mfc120u.dll)
+ck "LoadLibrary(mfc120u.dll) fails when the runtime's installer does not bring it (and the install is not repeated for it)" 'printf "%s" "$out" | grep -q "^FAILED mfc120u.dll 126" &&
+    [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ] && ! grep -q "Visual C++" "$T/err"'
 P=$T/trig4; oldp "$P"
+out=$(VCFAKE_SLEEP=3000 runp "$P" redist_load.exe MFC110.DLL redist_r)
+ck "LoadLibrary(MFC110.DLL) does not wait for the install (the name in any case)" 'printf "%s" "$out" | grep -q "^FAILED MFC110.DLL 126" && ! lstate "$P" vc2012 installed'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2012 installed; do sleep 0.2; i=$((i+1)); done
 out=$(runp "$P" redist_load.exe MFC110.DLL redist_r)
-ck "LoadLibrary(MFC110.DLL) in a prefix without the runtime: installed at that call, then loaded (the name in any case)" 'printf "%s" "$out" | grep -qi "^LOADED MFC110.DLL native" && printf "%s" "$out" | grep -q "redist_r=100" &&
-    grep -q "installing Microsoft.s Visual C++ 2012 runtime now" "$T/err" && lstate "$P" vc2012 installed'
+ck "...and finds it after" 'printf "%s" "$out" | grep -qi "^LOADED MFC110.DLL native" && printf "%s" "$out" | grep -q "redist_r=100"'
+# review 73b L6: a full path that does not exist is a missing file, not a missing runtime
+P=$T/trig9; oldp "$P"
+out=$(runp "$P" redist_load.exe 'C:\app\bin\mfc100.dll')
+ck "LoadLibrary of a full path that does not exist starts no install" 'printf "%s" "$out" | grep -q "^FAILED .*mfc100.dll 126" && ! grep -q "Visual C++" "$T/err" && [ ! -e "$P/redist-vc2010.state" ]'
+# review 73b M2: the foreground install at process start waits FG_WAIT seconds at most (2 under the test hook), then
+# goes on in the background; the program does not start this time, the next start finds the runtime
+P=$T/trig10; oldp "$P"
+out=$(TITANIA_REDIST_FG_WAIT=2 VCFAKE_SLEEP=6000 runp "$P" redist_import.exe); rc=$?
+ck "a slow foreground install: the program stops waiting after the limit" '[ $rc -ne 0 ] && grep -q "the install of the Microsoft Visual C++ 2010 runtime takes longer than 2 s: it goes on in the background" "$T/err" || { cat "$T/err"; false; }'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2010 installed; do sleep 0.2; i=$((i+1)); done
+out=$(runp "$P" redist_import.exe)
+ck "...the install finished in the background, the next start runs" 'lstate "$P" vc2010 installed && printf "%s" "$out" | grep -q "REDIST IMPORT OK" && grep -q "x86: installed" "$P/redist-vc2010.log"'
+# review 73b L6: Ctrl-C (SIGINT to the terminal's process group) ends the foreground install with the program
+P=$T/trig11; oldp "$P"
+VCFAKE_SLEEP=8000 setsid sh -c 'cd "$1/tests" && TITANIA_PREFIX=$2 "$3" redist_import.exe >/dev/null 2>"$4" & sleep 3; kill -INT -$$; wait' sh "$B" "$P" "$R" "$T/err"
+sleep 7
+ck "Ctrl-C during the foreground install: the installer is ended too, nothing is installed" '! lstate "$P" vc2010 installed && [ ! -e "$P/drive_c/windows/system32/msvcp100.dll" ] && [ ! -e "$P/drive_c/windows/SysWOW64/msvcp100.dll" ]'
 # a DLL with a builtin (msvcr110): the program gets the builtin at once, the install runs in the background
 P=$T/trig5; oldp "$P"
 out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe msvcr110.dll)
@@ -231,14 +268,18 @@ i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2012 installed; do sleep 0.2; i=$((
 out=$(runp "$P" redist_load.exe msvcr110.dll redist_r)
 ck "after it: the installed msvcr110.dll, installed once" 'lstate "$P" vc2012 installed && printf "%s" "$out" | grep -qi "^LOADED msvcr110.dll native C:.windows.$ARCHDIR.msvcr110.dll" &&
     [ "$(wc -l <"$P/drive_c/vc2012fake_x64.txt")" -eq 1 ] && grep -q "background install" "$P/redist-vc2012.log"'
-# a failing installer: the load fails with the Windows error, the reason is said, and the next start does not try again at once
+# a failing installer: the load fails with the Windows error, the reason is logged, and the next start does not try again at once
 P=$T/trig6; oldp "$P"
 out=$(VCFAKE_EXIT=1603 runp "$P" redist_load.exe mfc120.dll)
-ck "a failed install: LoadLibrary fails with ERROR_MOD_NOT_FOUND" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" && lstate "$P" vc2013 failed && grep -q "was not installed: x64 installer failed with exit code 1603" "$T/err"'
+ck "a failed install: LoadLibrary fails with ERROR_MOD_NOT_FOUND" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126"'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2013 failed; do sleep 0.2; i=$((i+1)); done
+ck "...the background job records the failure" 'lstate "$P" vc2013 failed && grep -q "failed: x64 installer failed with exit code 1603" "$P/redist-vc2013.log"'
 out=$(runp "$P" redist_load.exe mfc120.dll)
 ck "a recent failure is not retried; the message names the reason and the retry command" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" && [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ] &&
     grep -q "mfc120.dll is part of the Microsoft Visual C++ 2013 runtime, which could not be installed into this prefix: x64 installer failed with exit code 1603.*(retry: titania --install-redist vc2013 $P)" "$T/err"'
 sed -i "s/^time=.*/time=$(( $(date +%s) - 90000 ))/" "$P/redist-vc2013.state"
+out=$(runp "$P" redist_load.exe mfc120.dll)
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2013 installed; do sleep 0.2; i=$((i+1)); done
 out=$(runp "$P" redist_load.exe mfc120.dll)
 ck "a day later it is tried again" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native" && lstate "$P" vc2013 installed && grep -q "^attempts=2$" "$P/redist-vc2013.state"'
 # side-by-side runtimes: a program whose manifest names Microsoft.VC90.CRT (tests/sxs.manifest: 9.0.21022.8) asks for
@@ -247,8 +288,11 @@ ck "a day later it is tried again" 'printf "%s" "$out" | grep -qi "^LOADED mfc12
 for a in X64 X86; do export "TITANIA_REDIST_URL_VC2008_$a=file://$S/good.exe" "TITANIA_REDIST_SHA256_VC2008_$a=-"; done
 P=$T/trig8; oldp "$P"
 out=$(runp "$P" redist_sxs.exe msvcp90.dll redist_p)
-ck "a VC90 manifest and no runtime: installed at the first LoadLibrary, bound to the assembly in winsxs" 'printf "%s" "$out" | grep -qi "^LOADED msvcp90.dll native C:.windows.winsxs.[a-z0-9]*_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_none_[0-9a-f]*.msvcp90.dll" &&
-    printf "%s" "$out" | grep -q "redist_p=101" && grep -q "installing Microsoft.s Visual C++ 2008 runtime now" "$T/err" && lstate "$P" vc2008 installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+ck "a VC90 manifest and no runtime: the first LoadLibrary starts the install" 'printf "%s" "$out" | grep -q "^FAILED msvcp90.dll 126" && grep -q "installing Microsoft.s Visual C++ 2008 runtime into this prefix in the background" "$T/err"'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2008 installed; do sleep 0.2; i=$((i+1)); done
+out=$(runp "$P" redist_sxs.exe msvcp90.dll redist_p)
+ck "...then the DLL is bound to the assembly in winsxs" 'printf "%s" "$out" | grep -qi "^LOADED msvcp90.dll native C:.windows.winsxs.[a-z0-9]*_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_none_[0-9a-f]*.msvcp90.dll" &&
+    printf "%s" "$out" | grep -q "redist_p=101" && lstate "$P" vc2008 installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 out=$(runp "$P" redist_load.exe msvcp90.dll)
 ck "the same DLL without a manifest is not found: assemblies bind through manifests only" 'printf "%s" "$out" | grep -q "^FAILED msvcp90.dll 126" && [ "$(wc -l <"$P/drive_c/vc2008fake_x64.txt")" -eq 1 ]'
 out=$(runp "$P" redist_sxs.exe msvcr90.dll redist_r)

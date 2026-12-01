@@ -659,14 +659,18 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
 
 /* Authenticode check of a file Titania itself runs (the VC++ redistributable, src/redist.cpp): the
  * WinVerifyTrust checks above, then the signer's chain built from the signature's certificates must
- * end at one of the given roots (DER) and only there, and the signer must allow code signing. The
- * host CA store plays no part. Validity periods are not checked: the signatures are timestamped and
- * outlive their leaf certificates, as on Windows. Returns 0 or a TRUST_E_ and CERT_E_ code; the
- * signer's subject ("/C=US/.../O=Microsoft Corporation/CN=...") goes to subject. */
+ * end at one of the given roots (DER) and only there, and the signer must carry the extended key
+ * usage extension with code signing in it. The host CA store plays no part. Validity periods are not
+ * checked: the signatures are timestamped and outlive their leaf certificates, as on Windows.
+ * Returns 0 or a TRUST_E_ and CERT_E_ code; the signer's subject ("/C=US/.../O=Microsoft
+ * Corporation/CN=...") goes to subject, its organization and common name, each exactly as the one
+ * such RDN holds it ("" when there is none or more than one), to org and cn (each 256 bytes). */
 long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
-                                char *subject, size_t subject_size)
+                                char *subject, size_t subject_size, char *org, char *cn)
 {
     if (subject && subject_size) subject[0] = 0;
+    if (org) org[0] = 0;
+    if (cn) cn[0] = 0;
     std::vector<unsigned char> f;
     {
         int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
@@ -705,11 +709,24 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
                                                                                                   : 0x800B010A; /* CERT_E_CHAINING */
         TT_TRACE("authenticode %s: chain: %s\n", unix_path, X509_verify_cert_error_string(e));
     } else {
-        /* code signing: no extended key usage at all, or one that lists it */
+        /* code signing listed in the extended key usage (review 73a F7: a leaf without the extension
+         * passed, X509_get_extended_key_usage reports every usage then) */
         uint32_t xku = X509_get_extended_key_usage(signer);
-        if (!(xku & XKU_CODE_SIGN)) r = 0x800B0110;   /* CERT_E_WRONG_USAGE */
+        if (!(X509_get_extension_flags(signer) & EXFLAG_XKUSAGE) || !(xku & XKU_CODE_SIGN)) r = 0x800B0110;   /* CERT_E_WRONG_USAGE */
     }
     if (subject && subject_size) X509_NAME_oneline(X509_get_subject_name(signer), subject, (int)subject_size);
+    const X509_NAME *sn = X509_get_subject_name(signer);
+    auto one = [&](int nid, char *out) {
+        int i = X509_NAME_get_index_by_NID(sn, nid, -1);
+        if (!out || i < 0 || X509_NAME_get_index_by_NID(sn, nid, i) >= 0) return;   /* none, or more than one */
+        const ASN1_STRING *v = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(sn, i));
+        unsigned char *u = nullptr;
+        int n = ASN1_STRING_to_UTF8(&u, v);
+        if (n > 0 && n < 256 && !memchr(u, 0, (size_t)n)) { memcpy(out, u, (size_t)n); out[n] = 0; }
+        OPENSSL_free(u);
+    };
+    one(NID_organizationName, org);
+    one(NID_commonName, cn);
     X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
     PKCS7_free(m->p7); delete m;
     return r;

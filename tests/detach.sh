@@ -23,7 +23,7 @@ ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
 S=$T/srv; mkdir -p "$S"
 python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/good.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
-export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
+export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
 export TITANIA_VCREDIST_URL_X64="file://$S/good.exe" TITANIA_VCREDIST_URL_X86="file://$S/good.exe"
 unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX TITANIA_DEBUG
 mysid=$(ps -o sid= -p $$ | tr -d ' ')

@@ -135,8 +135,11 @@ The older Visual C++ runtimes (2005 SP1, 2008 SP1, 2010 SP1, 2012 Update 4, 2013
 are installed the same way when a program asks for one of their DLLs (`msvcr100.dll`, `msvcp120.dll`,
 `mfc90.dll`, ...) and the prefix does not have it: Microsoft's installer is downloaded from its official
 URL, must have the SHA-256 Titania pins for it and a valid Microsoft signature, and runs silently. A
-program that cannot start without the DLL waits for the install (once per prefix, with progress on
-stderr); one that can run on a builtin meanwhile gets it in the background. `titania --list-redist
+program that cannot start without the DLL waits for the install (two minutes at most, with progress on
+stderr; after that it goes on in the background and the next start finds it); one that can run on a
+builtin meanwhile, or a running program that loads such a DLL, gets it in the background (the load
+fails until the install is done, as on Windows). The automatic attempt is made once per process and
+runtime and, when it fails, retried a day later (five attempts at most). `titania --list-redist
 [prefix]` shows what can be installed and what is, `titania --install-redist ID[,ID...]|all [prefix]`
 installs by hand. The 2005 and 2008 runtimes are side-by-side assemblies (`C:\windows\winsxs`): a
 program finds them through its manifest, as on Windows.
