@@ -854,8 +854,68 @@ static void test_env(void)
     SetEnvironmentVariableW(L"TT_ENV_PROC", NULL);
 }
 
+/* A system DLL's export directory, read from its image as programs do that look names up themselves. Bug: the
+ * builtin images had headers only, so Microsoft's Layer for Unicode (unicows.lib; the VC++ 2008 redistributable's
+ * install.exe) did not find LdrUnloadDll in ntdll, took the system for Windows 9x and failed every W function.
+ * ntdll, kernel32 and kernelbase have one; 32-bit only: an RVA cannot reach the builtin functions from a 64-bit image. */
+static void *export_by_walk(HMODULE m, const char *name, DWORD *in_dir)
+{
+    BYTE *b = (BYTE *)m;
+    IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT || !dd->VirtualAddress || !dd->Size) return NULL;
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    long lo = 0, hi = (long)ed->NumberOfNames - 1;   /* the names are sorted: a binary search, as loaders do */
+    while (lo <= hi) {
+        long mid = (lo + hi) / 2;
+        int c = strcmp((const char *)b + names[mid], name);
+        if (!c) {
+            if (ords[mid] >= ed->NumberOfFunctions) return NULL;
+            DWORD rva = funcs[ords[mid]];
+            *in_dir = rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size;   /* a forwarder string */
+            return b + rva;
+        }
+        if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return NULL;
+}
+static void test_builtin_export_dir(void)
+{
+#ifndef _WIN64
+    static const struct { const char *dll, *name; } want[] = { { "ntdll.dll", "LdrUnloadDll" }, { "ntdll.dll", "RtlInitUnicodeString" },
+        { "ntdll.dll", "NtClose" }, { "kernel32.dll", "GetEnvironmentStringsW" }, { "kernel32.dll", "CreateFileW" }, { "kernel32.dll", "LoadLibraryA" },
+        { "kernel32.dll", "GetProcAddress" }, { "kernelbase.dll", "CreateFileW" } };
+    for (unsigned i = 0; i < sizeof want / sizeof want[0]; i++) {
+        HMODULE m = LoadLibraryA(want[i].dll);
+        DWORD in_dir = 1;
+        void *p = m ? export_by_walk(m, want[i].name, &in_dir) : NULL;
+        CHECK(p && !in_dir && p == (void *)GetProcAddress(m, want[i].name));
+    }
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    DWORD in_dir = 0;
+    CHECK(!export_by_walk(k, "NoSuchExportAtAll", &in_dir));
+    CHECK(!export_by_walk(k, "", &in_dir));
+    /* the directory is self-consistent: its name, counts and sorted names inside the image */
+    BYTE *b = (BYTE *)k;
+    IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    CHECK(dd->VirtualAddress + dd->Size <= h->OptionalHeader.SizeOfImage && !_stricmp((const char *)b + ed->Name, "kernel32.dll"));
+    CHECK(ed->Base == 1 && ed->NumberOfNames > 500 && ed->NumberOfNames == ed->NumberOfFunctions);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames);
+    int sorted = 1;
+    for (DWORD i = 1; i < ed->NumberOfNames; i++) if (strcmp((const char *)b + names[i - 1], (const char *)b + names[i]) >= 0) sorted = 0;
+    CHECK(sorted);
+    CHECK(GetModuleHandleA("user32.dll") || LoadLibraryA("user32.dll"));   /* other builtins: headers only, and that must not crash a walker */
+    CHECK(!export_by_walk(GetModuleHandleA("user32.dll"), "MessageBoxW", &in_dir));
+#endif
+}
+
 int main(void)
 {
+    test_builtin_export_dir();
     nt = GetModuleHandleA("ntdll.dll");
     LoadLibraryA("advapi32.dll");
     NTFN(NTSTATUS, LdrGetDllHandle, const WCHAR *, ULONG *, const USTR *, HMODULE *);

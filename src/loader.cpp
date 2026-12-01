@@ -544,15 +544,71 @@ tt_module *tt_find_module_by_addr(const void *addr)
     return NULL;
 }
 
-/* A builtin module gets a tiny fake image (valid MZ/PE headers) so that HMODULE-based APIs and
- * code that peeks at headers behave. Exports are served from the registry. */
+/* The export directory of the 32-bit builtin ntdll, kernel32 and kernelbase: every name
+ * GetProcAddress resolves for the DLL from the export tables (its own, its group host's, then its
+ * group's: the order of builtin_lookup_scan), sorted as the format wants, each with that address.
+ * Programs that walk a base DLL's export table themselves find their way: Microsoft's Layer for
+ * Unicode (unicows.lib, linked into installers of the 2000s such as the VC++ 2008
+ * redistributable's install.exe) decides "Windows NT" by finding LdrUnloadDll in ntdll's export
+ * directory and otherwise loads unicows.dll (bug: without a directory every W function of such a
+ * program failed, its CRT with R6009); packers look LoadLibraryA and GetProcAddress up in
+ * kernel32's. The other builtins stay headers only (a directory costs its build time and pages in
+ * every process). An RVA holds 32 bits: on x86-64 the functions (the Linux binary's text) are out
+ * of an image's reach, so 64-bit builtins have no directory. Ordinal-only exports ("#N") are left
+ * out; numbers are positions. */
+static std::vector<uint8_t> builtin_export_dir(const char *lname, uint32_t at)
+{
+    std::vector<uint8_t> out;
+    if (TT_64 || (strcmp(lname, "ntdll") && strcmp(lname, "kernel32") && strcmp(lname, "kernelbase"))) return out;
+    const char *group = builtin_group(lname);
+    std::vector<const tt_export *> ex;
+    for (int pass = 0; pass < 3; pass++)   /* stable: a name keeps the first pass (and table) that has it */
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            const char *tg = builtin_group(t->dll);
+            bool take = pass == 0 ? !strcmp(t->dll, lname) : pass == 1 ? group && !strcmp(t->dll, group) : group && tg && !strcmp(tg, group);
+            if (!take) continue;
+            for (size_t i = 0; i < t->count; i++) if (t->exports[i].name[0] != '#' && t->exports[i].fn) ex.push_back(&t->exports[i]);
+        }
+    if (ex.empty()) return out;
+    /* one entry per name: the one GetProcAddress takes */
+    std::stable_sort(ex.begin(), ex.end(), [](const tt_export *a, const tt_export *b) { return strcmp(a->name, b->name) < 0; });
+    ex.erase(std::unique(ex.begin(), ex.end(), [](const tt_export *a, const tt_export *b) { return !strcmp(a->name, b->name); }), ex.end());
+    size_t n = ex.size(), strings = strlen(lname) + 5;
+    for (const tt_export *e : ex) strings += strlen(e->name) + 1;
+    uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
+    out.resize(str - at + strings);
+    IMAGE_EXPORT_DIRECTORY ed = {};
+    ed.Name = str; ed.Base = 1; ed.NumberOfFunctions = ed.NumberOfNames = (DWORD)n;
+    ed.AddressOfFunctions = funcs; ed.AddressOfNames = names; ed.AddressOfNameOrdinals = ords;
+    memcpy(out.data(), &ed, sizeof ed);
+    size_t so = str - at;
+    so += (size_t)snprintf((char *)out.data() + so, strings, "%s.dll", lname) + 1;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t name_rva = at + (uint32_t)so;
+        uint16_t ord = (uint16_t)i;
+        uint32_t fn = (uint32_t)(uintptr_t)ex[i]->fn;   /* absolute: builtin_module makes it an RVA */
+        memcpy(out.data() + (funcs - at) + 4 * i, &fn, 4);
+        memcpy(out.data() + (names - at) + 4 * i, &name_rva, 4);
+        memcpy(out.data() + (ords - at) + 2 * i, &ord, 2);
+        size_t l = strlen(ex[i]->name) + 1;
+        memcpy(out.data() + so, ex[i]->name, l);
+        so += l;
+    }
+    return out;
+}
+
+/* A builtin module gets a small fake image (valid MZ/PE headers; the 32-bit base DLLs an export
+ * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
+ * served from the registry. */
 static tt_module *builtin_module(const char *lname_noext)
 {
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     snprintf(m->name, sizeof m->name, "%s.dll", lname_noext);
     m->builtin = true;
     m->builtin_group = builtin_group(lname_noext);
-    m->size = 0x1000;
+    const uint32_t dir_at = 0x400;
+    std::vector<uint8_t> dir = builtin_export_dir(lname_noext, dir_at);
+    m->size = dir.empty() ? 0x1000 : (dir_at + dir.size() + 0xFFF) & ~(size_t)0xFFF;
     m->base = ((uint8_t*)mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
     dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;
@@ -560,7 +616,16 @@ static tt_module *builtin_module(const char *lname_noext)
     nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE; nt->FileHeader.Characteristics = TT_64 ? 0x2022 : 0x2102;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
     nt->OptionalHeader.Magic = PE_MAGIC; nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)(uintptr_t)m->base;
-    nt->OptionalHeader.SizeOfImage = 0x1000; nt->OptionalHeader.MajorOperatingSystemVersion = 10;
+    nt->OptionalHeader.SizeOfImage = (DWORD)m->size; nt->OptionalHeader.MajorOperatingSystemVersion = 10;
+    if (!dir.empty()) {
+        memcpy(m->base + dir_at, dir.data(), dir.size());
+        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(m->base + dir_at);
+        uint32_t *funcs = (uint32_t *)(m->base + ed->AddressOfFunctions);
+        for (DWORD i = 0; i < ed->NumberOfFunctions; i++) funcs[i] -= (uint32_t)(uintptr_t)m->base;   /* base + RVA wraps to the function */
+        nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+        nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = dir_at;
+        nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (DWORD)dir.size();
+    }
     mprotect(m->base, m->size, PROT_READ);
     char wp[MAX_PATH];
     snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s", m->name);
