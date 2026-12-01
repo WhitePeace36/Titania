@@ -1320,6 +1320,26 @@ static void test_data_blocks(void)
         CHECK(IStream_Seek(st, zero, STREAM_SEEK_CUR, &pos) == S_OK && pos.QuadPart == 0);
     }
     IStream_Release(st);
+    /* review M3: reading is linear in the item count (bug: quadratic, 80k items took about 4 s);
+     * a ~0 signature is dropped as SHAddDataBlock drops it */
+    {
+        DWORD items = 80000, i, t0, ms; DBH_ *l2 = NULL, *p; BYTE rec[12]; ULONG cnt = 0;
+        st = SHCreateMemStream(NULL, 0);
+        for (i = 0; i < items; i++) { DWORD sz = (i % 3) ? 8 : 9, sig = i == 5 ? ~0u : i + 1; memcpy(rec, &sz, 4); memcpy(rec + 4, &sig, 4); rec[8] = (BYTE)i; IStream_Write(st, rec, sz, &got); }
+        d = 0; IStream_Write(st, &d, 4, &got);
+        IStream_Seek(st, zero, STREAM_SEEK_SET, NULL);
+        t0 = GetTickCount();
+        CHECK(pReadList(st, &l2) == S_OK && l2);
+        ms = GetTickCount() - t0;
+        CHECK(ms < 500);
+        if (l2) {
+            for (p = l2; p->cbSize; p = (DBH_ *)((BYTE *)p + p->cbSize)) cnt++;
+            CHECK(cnt == items - 1 && pFind(l2, 6) == NULL && pFind(l2, 7) && pFind(l2, 1)->cbSize == 9 && ((BYTE *)pFind(l2, 1))[8] == 0);
+            CHECK(LocalSize(l2) >= (SIZE_T)((BYTE *)p - (BYTE *)l2) + 4);
+            pFreeList(l2);
+        }
+        IStream_Release(st);
+    }
     CHECK(pWriteList(NULL, list) == E_INVALIDARG && pReadList(NULL, &list) == E_INVALIDARG);
     /* remove: the first match; removing the last item frees the list */
     CHECK(pRemove(&list, 7) && pFind(list, 7) == NULL && pFind(list, 9) && !pRemove(&list, 7));

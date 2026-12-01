@@ -311,7 +311,10 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
 {
     if (!s || !list) return E_INVALIDARG;
     if (*list) { K32(LocalFree, void *, void *)(*list); *list = nullptr; }
-    std::vector<BYTE> buf;
+    /* the items are laid out as SHAddDataBlock would (containers for odd sizes, ~0 signatures
+     * dropped) in one buffer and allocated once at the end: linear in the item count (review M3;
+     * bug: one SHAddDataBlock per item walked and reallocated the whole list, 80k items took seconds) */
+    std::vector<BYTE> out, buf;
     HRESULT hr = S_OK;
     for (;;) {
         DWORD size = 0;
@@ -328,7 +331,19 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         ((DBH *)buf.data())->size = size;
         hr = s->Read(buf.data() + 4, size - 4, &got);
         if (FAILED(hr) || got != size - 4) break;
-        tt_SHAddDataBlock(list, (DBH *)buf.data());
+        if (((DBH *)buf.data())->sig == DB_CONTAINER) continue;   /* SHAddDataBlock refuses these */
+        DWORD slot = size & 3 ? ((size + 3) & ~3u) + (DWORD)sizeof(DBH) : size;
+        size_t at = out.size();
+        out.resize(at + slot, 0);
+        BYTE *dst = out.data() + at;
+        if (slot != size) { DBH c = { slot, DB_CONTAINER }; memcpy(dst, &c, sizeof c); dst += sizeof c; }
+        memcpy(dst, buf.data(), size);
+    }
+    if (!out.empty() && out.size() + 4 <= 0xffffffffu) {
+        if (DBH *l = (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, out.size() + 4)) {
+            memcpy(l, out.data(), out.size());
+            *list = l;
+        } else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
     }
     return hr;
 }
