@@ -143,7 +143,7 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     });
     f->close(hf);
     if (!ok) {
-        set_erf(f, abort ? FDIERROR_USER_ABORT : target_error ? FDIERROR_TARGET_FILE : c.error.find("LZX") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET);
+        set_erf(f, abort ? FDIERROR_USER_ABORT : target_error ? FDIERROR_TARGET_FILE : c.error.find("compress") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET);
         if (!c.error.empty()) tt_log("cabinet: %s: %s\n", path.c_str(), c.error.c_str());
         return FALSE;
     }

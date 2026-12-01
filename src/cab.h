@@ -1,7 +1,7 @@
 /*
- * Cabinet (.cab) files, host-side: header/folder/file parsing and streaming extraction (stored and
- * MSZIP folders; LZX and Quantum are reported as unsupported). Used by the Windows Installer
- * (src/msi_*.cpp: embedded and external Media cabinets).
+ * Cabinet (.cab) files, host-side: header/folder/file parsing and streaming extraction (stored,
+ * MSZIP and LZX folders; Quantum is reported as unsupported). Used by the Windows Installer
+ * (src/msi_*.cpp: embedded and external Media cabinets) and cabinet.dll's FDI.
  */
 #pragma once
 #include "titania.h"
@@ -34,6 +34,19 @@ struct tt_cab {
      * cabinet are skipped with an error. */
     bool extract(const std::function<bool(size_t idx, const uint8_t *data, size_t n, bool last)> &out,
                  const std::vector<bool> &want = {});
+};
+
+/* LZX as cabinets store it (src/lzx.cpp): one decoder per folder, one call per CFDATA block */
+struct tt_lzx {
+    struct state;
+    state *s;
+    tt_lzx();
+    ~tt_lzx();
+    tt_lzx(const tt_lzx &) = delete;
+    tt_lzx &operator=(const tt_lzx &) = delete;
+    bool init(int window_bits);   /* 15..21, from the folder's compression type (bits 8-12) */
+    /* the block's n compressed bytes -> exactly ulen (<= 32768) bytes; false: corrupt data */
+    bool frame(const uint8_t *in, size_t n, uint8_t *out, size_t ulen);
 };
 
 /* a cabinet in memory */

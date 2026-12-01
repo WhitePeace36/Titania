@@ -1,7 +1,8 @@
 /*
  * Cabinet files ([MS-CAB]): CFHEADER, CFFOLDER, CFFILE and CFDATA, extracted folder by folder in
  * one pass. MSZIP blocks are raw deflate streams ("CK" + data) whose history carries over from the
- * previous block (zlib with the last 32 KiB as the preset dictionary).
+ * previous block (zlib with the last 32 KiB as the preset dictionary); LZX folders go through
+ * src/lzx.cpp, one frame per block.
  */
 #include "cab.h"
 #include <unistd.h>
@@ -109,10 +110,12 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
         for (size_t i : list) need_end = std::max<uint64_t>(need_end, (uint64_t)files[i].offset + files[i].size);
         const folder &fo = folders[fi];
         int type = fo.comp & 0xF;
-        if (type != 0 && type != 1) {
-            error = type == 3 ? "LZX-compressed cabinets are not supported yet" : type == 2 ? "Quantum-compressed cabinets are not supported" : "unknown cabinet compression";
+        if (type != 0 && type != 1 && type != 3) {
+            error = type == 2 ? "Quantum-compressed cabinets are not supported" : "unknown cabinet compression";
             return false;
         }
+        tt_lzx lzx;
+        if (type == 3 && !lzx.init((fo.comp >> 8) & 0x1F)) { error = "bad LZX window size"; return false; }
         z_stream zs = {};
         bool zinit = false;
         std::vector<uint8_t> hist;   /* MSZIP history: the last 32 KiB of output */
@@ -133,6 +136,9 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
             if (type == 0) {
                 if (clen != ulen) { error = "bad stored block"; ok = false; break; }
                 data = in.data();
+            } else if (type == 3) {
+                if (ulen > 32768 || !lzx.frame(in.data(), clen, outb.data(), ulen)) { error = "corrupt LZX block"; ok = false; break; }
+                data = outb.data();
             } else {
                 if (clen < 2 || in[0] != 'C' || in[1] != 'K') { error = "bad MSZIP block signature"; ok = false; break; }
                 if (!zinit) { if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { error = "zlib"; ok = false; break; } zinit = true; }
