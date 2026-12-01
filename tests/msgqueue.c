@@ -527,6 +527,25 @@ static void test_no_spin(void)
     flush();
 }
 
+/* PeekMessage on an empty queue: games call it every frame, often in a loop. Bug: every call made two
+ * system calls (arch_prctl, gettid) to find out whether the thread has a TEB: ~145 ns, now ~16. The
+ * best of five runs, with plenty of room for a loaded machine. */
+static void test_peek_cost(void)
+{
+    MSG m; LARGE_INTEGER f, a, b; double best = 1e9;
+    flush();
+    QueryPerformanceFrequency(&f);
+    for (int r = 0; r < 5; r++) {
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < 200000; i++) PeekMessageW(&m, NULL, 0, 0, PM_REMOVE);
+        QueryPerformanceCounter(&b);
+        double ns = (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / 200000;
+        if (ns < best) best = ns;
+    }
+    printf("PeekMessage (empty queue) %.1f ns\n", best);
+    CHECK(best < 80.0);
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -548,6 +567,7 @@ int main(int argc, char **argv)
         test_timer_due();
         test_gated_internal();
         test_no_spin();
+        test_peek_cost();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);

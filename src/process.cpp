@@ -829,21 +829,19 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
 
 /* ------------------------------------------------------------------ TEB / PEB */
 
+/* Does this thread have a TEB of its own (a Windows thread)? A thread created by host code running on
+ * a Windows thread inherits the creator's GS base (FS selector on i386), so that cannot tell; the
+ * Windows thread this host thread is bound to (thread_bind; never unbound: a thread's TEB lives as
+ * long as the host thread). Thread-local storage is the host thread's own, so unlike GS/FS it is not
+ * inherited by threads host code creates: tt_thread_has_teb needs no system call (it made two,
+ * arch_prctl and gettid, on every tt_ensure_thread: ~110 of PeekMessage's ~150 ns). Async-signal-safe
+ * (local-exec TLS of the executable). */
+static __thread tt_thread *bound_thread;
+bool tt_thread_has_teb(void) { return bound_thread != NULL; }
 #ifdef __x86_64__
 static void set_gs(void *teb)
 {
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb) != 0) { perror("arch_prctl(ARCH_SET_GS)"); abort(); }
-}
-/* async-signal-safe: does this thread have a TEB of its own (a Windows thread)? A thread created by
- * host code running on a Windows thread inherits the creator's GS base, so the TEB must also name
- * this thread: otherwise two threads would share one TEB (last error, TLS slots, SEH chain). */
-bool tt_thread_has_teb(void)
-{
-    unsigned long gs = 0;
-    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
-    if (!gs) return false;
-    tt_thread *t = *(tt_thread **)(gs + 0x1FF8);
-    return t && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid);
 }
 #else
 /* 32-bit: the TEB is reached through %fs (glibc uses %gs). Each thread gets its own copy of a
@@ -862,16 +860,6 @@ static void set_gs(void *teb)
     __atomic_store_n(&teb_gdt_entry, (int)d.entry_number, __ATOMIC_RELEASE);
     unsigned short sel = (unsigned short)((d.entry_number << 3) | 3);
     __asm__ volatile("movw %0, %%fs" : : "r"(sel));
-}
-bool tt_thread_has_teb(void)
-{
-    unsigned short fs;
-    __asm__ volatile("movw %%fs, %0" : "=r"(fs));
-    if (!fs) return false;
-    uint8_t *teb;                                    /* the selector is inherited by threads host code creates: check the owner */
-    __asm__ volatile("movl %%fs:0x18, %0" : "=r"(teb));
-    tt_thread *t = teb ? *(tt_thread **)(teb + 0x1FF8) : nullptr;
-    return t && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid);
 }
 #endif
 
@@ -1048,6 +1036,7 @@ static void thread_bind(tt_thread *t)
     stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
     sigaltstack(&ss, NULL);
     __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
+    bound_thread = t;
     tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);   /* tt_thread_id() callers waiting for a new thread to start */
     t->pthread = pthread_self();
     *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
