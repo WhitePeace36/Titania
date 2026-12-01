@@ -187,6 +187,7 @@ run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNEL
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
 C32P=$PWD/$B/crypt32-prefix; rm -rf "$C32P"
 run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe
+run "bcrypt (handle lifetime, DES/3DES/DESX/RC2/RC4/AES modes/XTS/ChaCha20-Poly1305, MD2/MD4, DH, DSA, ECC curves, KDFs, properties)" "BCRYPT OK" env TITANIA_STRICT=1 ../titania bcrypt.exe
 run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
 run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" python3 ../../tests/sd_xattr.py run
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe

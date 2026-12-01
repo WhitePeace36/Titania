@@ -1,0 +1,630 @@
+/* bcrypt (CNG), included by crypto.cpp: objects, algorithm providers, hashes and properties.
+ *
+ * Every handle is a reference-counted object (cng_obj). An API call takes a reference for as long as
+ * it uses the object, so BCryptDestroyKey/DestroyHash/CloseAlgorithmProvider on another thread
+ * never frees an object under a running call; keys hold a reference on their algorithm provider,
+ * which therefore outlives BCryptCloseAlgorithmProvider until its last key is gone (Windows keeps the
+ * provider alive the same way: BCRYPT_PROVIDER_HANDLE of a key stays valid). Object memory comes from
+ * per-type free lists and is never returned to the allocator, so a stale or doubly destroyed handle
+ * reads a cleared magic (STATUS_INVALID_HANDLE) instead of freed memory.
+ *
+ * The algorithm table (cng_algs) describes what Windows' primitive provider offers; the symmetric
+ * ciphers live in crypto_cng_sym.inc, the asymmetric keys and KDFs in crypto_cng_asym.inc. RC2, single
+ * DES, DESX and MD4 come from OpenSSL's legacy provider in a private library context
+ * (cr::legacy_libctx), MD2 and RC4 are implemented here. */
+#include <atomic>
+
+namespace {
+
+constexpr NTSTATUS_ ST_UNSUCCESSFUL = (NTSTATUS_)0xC0000001, ST_NOT_IMPLEMENTED = (NTSTATUS_)0xC0000002,
+    ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_INTERNAL_ERROR = (NTSTATUS_)0xC00000E5, ST_DATA_ERROR = (NTSTATUS_)0xC000003E,
+    ST_INVALID_SIGNATURE = (NTSTATUS_)0xC000A000;
+
+/* ---- objects */
+enum : DWORD { MAGIC_ALG = 0x414c4748, MAGIC_HASH = 0x48415348, MAGIC_KEY = 0x4b455920, MAGIC_AKEY = 0x414b4559, MAGIC_SECRET = 0x53435254 };
+struct cng_obj {
+    std::atomic<DWORD> magic { 0 };            /* set once the object is complete, cleared when it is destroyed */
+    std::atomic<LONG> refs { 1 };              /* the handle's reference + one per call using the object */
+    bool immortal = false;                     /* pseudo-handle objects: no reference counting */
+};
+/* type-stable memory: a destroyed object's memory goes back to its type's free list, never to malloc */
+template <class T> struct cng_pool {
+    static pthread_mutex_t lock;
+    static void *free_list;
+};
+template <class T> pthread_mutex_t cng_pool<T>::lock = PTHREAD_MUTEX_INITIALIZER;
+template <class T> void *cng_pool<T>::free_list = nullptr;
+template <class T> struct pooled {
+    static void *operator new(size_t n)
+    {
+        {
+            tt::ScopedLock l(cng_pool<T>::lock);
+            if (void *p = cng_pool<T>::free_list) { cng_pool<T>::free_list = *(void **)((char *)p + n - sizeof(void *)); return p; }
+        }
+        return ::operator new(n);
+    }
+    static void operator delete(void *p, size_t n)
+    {
+        /* the link lives at the end of the block: the magic at the start stays cleared */
+        tt::ScopedLock l(cng_pool<T>::lock);
+        *(void **)((char *)p + n - sizeof(void *)) = cng_pool<T>::free_list;
+        cng_pool<T>::free_list = p;
+    }
+};
+/* handles below 64 KiB are never objects: the pseudo-handles (BCRYPT_*_ALG_HANDLE, small values
+ * ending in 1) or garbage (bug: BCRYPT_SHA256_ALG_HANDLE and friends crashed every function) */
+bool small_handle(const void *h) { return (uintptr_t)h < 0x10000; }
+void publish(cng_obj *o, DWORD magic) { o->magic.store(magic, std::memory_order_release); }
+/* a counted reference to the object behind h if it is a live object of that type */
+template <class T> T *obj_get(void *h, DWORD magic)
+{
+    if (small_handle(h) || ((uintptr_t)h & 3)) return nullptr;
+    T *o = (T *)h;
+    if (o->magic.load(std::memory_order_acquire) != magic) return nullptr;
+    if (o->immortal) return o;
+    LONG r = o->refs.load(std::memory_order_relaxed);
+    do { if (r <= 0) return nullptr; } while (!o->refs.compare_exchange_weak(r, r + 1, std::memory_order_acq_rel));
+    if (o->magic.load(std::memory_order_acquire) != magic) { if (o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; return nullptr; }
+    return o;
+}
+template <class T> void obj_put(T *o) { if (o && !o->immortal && o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; }
+template <class T> void obj_ref(T *o) { if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed); }
+/* destroys the handle: only the first destroy of a live object succeeds */
+template <class T> bool obj_destroy(void *h, DWORD magic)
+{
+    if (small_handle(h) || ((uintptr_t)h & 3)) return false;
+    T *o = (T *)h;
+    DWORD m = magic;
+    if (o->immortal || !o->magic.compare_exchange_strong(m, 0, std::memory_order_acq_rel)) return false;
+    obj_put(o);
+    return true;
+}
+/* a reference released at scope exit */
+template <class T> struct ref {
+    T *p;
+    explicit ref(T *o = nullptr) : p(o) {}
+    ref(const ref &) = delete;
+    ~ref() { obj_put(p); }
+    T *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    T *get() const { return p; }
+};
+
+/* ---- property helpers: a NULL buffer asks for the size; a short one fails and leaves it untouched */
+NTSTATUS_ put_bytes(const void *v, ULONG n, BYTE *out, ULONG cb, ULONG *res)
+{
+    *res = n;
+    if (!out) return ST_OK;
+    if (cb < n) return ST_BUFFER_TOO_SMALL;
+    memcpy(out, v, n);
+    return ST_OK;
+}
+NTSTATUS_ put_dword(DWORD v, BYTE *out, ULONG cb, ULONG *res) { return put_bytes(&v, 4, out, cb, res); }
+NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res, ULONG report = 0)
+{
+    ULONG n = (ULONG)(strlen(s) + 1) * 2;
+    *res = report ? report : n;
+    if (!out) return ST_OK;
+    if (cb < *res) return ST_BUFFER_TOO_SMALL;
+    for (ULONG i = 0; i < n / 2; i++) ((WCHAR *)out)[i] = (WCHAR)s[i];
+    return ST_OK;
+}
+NTSTATUS_ put_lengths(DWORD lo, DWORD hi, DWORD inc, BYTE *out, ULONG cb, ULONG *res) { DWORD v[3] = { lo, hi, inc }; return put_bytes(v, 12, out, cb, res); }
+/* a NUL-terminated UTF-16 property value of at most cb bytes */
+std::string prop_str(const BYTE *in, ULONG cb)
+{
+    std::string s;
+    if (!in) return s;
+    const WCHAR *w = (const WCHAR *)in;
+    for (ULONG i = 0; (cb == 0 || i < cb / 2) && w[i] && i < 256; i++) s += w[i] < 128 ? (char)w[i] : '?';
+    return s;
+}
+
+/* ---- the algorithm table */
+enum { CLS_CIPHER = 1, CLS_HASH, CLS_ASYM_ENC, CLS_AGREEMENT, CLS_SIGNATURE, CLS_RNG, CLS_KDF };
+enum { AK_NONE, AK_ECDH, AK_ECDSA, AK_RSA, AK_DH, AK_DSA };
+enum { MODE_NA = 0, MODE_CBC, MODE_ECB, MODE_CFB, MODE_CCM, MODE_GCM };
+enum { C_NONE, C_AES, C_DES, C_DESX, C_3DES, C_3DES_112, C_RC2, C_RC4, C_XTS, C_CHACHA };
+enum { H_NONE, H_MD2, H_MD4, H_MD5, H_SHA1, H_SHA256, H_SHA384, H_SHA512, H_AES_CMAC, H_AES_GMAC };
+enum { K_NONE, K_PBKDF2, K_CAPI, K_SP800108, K_SP80056A, K_TLS11, K_TLS12, K_HKDF };
+#define MB(m) (1u << (m))
+struct alg_desc {
+    const char *name; BYTE cls;
+    BYTE hash, cipher, kdf, asym;              /* the family within the class */
+    WORD object_len;
+    BYTE hash_len, hash_block;                 /* hashes */
+    BYTE block; BYTE modes, def_mode;          /* ciphers: block length, supported chaining modes, default */
+    WORD key_min, key_max, key_inc;            /* BCRYPT_KEY_LENGTHS (bits) */
+    WORD curve;                                /* named-curve ECDH/ECDSA: 256/384/521 */
+};
+const alg_desc cng_algs[] = {
+    { "MD2", CLS_HASH, H_MD2, 0, 0, 0, 270, 16, 16 },
+    { "MD4", CLS_HASH, H_MD4, 0, 0, 0, 270, 16, 64 },
+    { "MD5", CLS_HASH, H_MD5, 0, 0, 0, 274, 16, 64 },
+    { "SHA1", CLS_HASH, H_SHA1, 0, 0, 0, 278, 20, 64 },
+    { "SHA256", CLS_HASH, H_SHA256, 0, 0, 0, 286, 32, 64 },
+    { "SHA384", CLS_HASH, H_SHA384, 0, 0, 0, 382, 48, 128 },
+    { "SHA512", CLS_HASH, H_SHA512, 0, 0, 0, 382, 64, 128 },
+    { "AES-CMAC", CLS_HASH, H_AES_CMAC, 0, 0, 0, 654, 16, 16, 0, 0, 0, 128, 256, 64 },
+    { "AES-GMAC", CLS_HASH, H_AES_GMAC, 0, 0, 0, 654, 16, 16, 0, 0, 0, 128, 256, 64 },
+    { "AES", CLS_CIPHER, 0, C_AES, 0, 0, 654, 0, 0, 16, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB) | MB(MODE_CCM) | MB(MODE_GCM), MODE_CBC, 128, 256, 64 },
+    { "DES", CLS_CIPHER, 0, C_DES, 0, 0, 522, 0, 0, 8, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB), MODE_CBC, 64, 64, 0 },
+    { "DESX", CLS_CIPHER, 0, C_DESX, 0, 0, 522, 0, 0, 8, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB), MODE_CBC, 192, 192, 0 },
+    { "3DES", CLS_CIPHER, 0, C_3DES, 0, 0, 522, 0, 0, 8, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB), MODE_CBC, 192, 192, 0 },
+    { "3DES_112", CLS_CIPHER, 0, C_3DES_112, 0, 0, 522, 0, 0, 8, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB), MODE_CBC, 128, 128, 0 },
+    { "RC2", CLS_CIPHER, 0, C_RC2, 0, 0, 266, 0, 0, 8, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB), MODE_CBC, 16, 128, 8 },
+    { "RC4", CLS_CIPHER, 0, C_RC4, 0, 0, 654, 0, 0, 1, MB(MODE_NA), MODE_NA, 8, 512, 8 },
+    { "XTS-AES", CLS_CIPHER, 0, C_XTS, 0, 0, 654, 0, 0, 16, MB(MODE_NA), MODE_NA, 256, 512, 256 },
+    { "CHACHA20_POLY1305", CLS_CIPHER, 0, C_CHACHA, 0, 0, 166, 0, 0, 1, MB(MODE_NA), MODE_NA, 256, 256, 0 },
+    { "RSA", CLS_ASYM_ENC, 0, 0, 0, AK_RSA, 0, 0, 0, 0, 0, 0, 512, 16384, 64 },
+    { "DH", CLS_AGREEMENT, 0, 0, 0, AK_DH, 0, 0, 0, 0, 0, 0, 512, 4096, 64 },
+    { "ECDH", CLS_AGREEMENT, 0, 0, 0, AK_ECDH },
+    { "ECDH_P256", CLS_AGREEMENT, 0, 0, 0, AK_ECDH, 0, 0, 0, 0, 0, 0, 256, 256, 0, 256 },
+    { "ECDH_P384", CLS_AGREEMENT, 0, 0, 0, AK_ECDH, 0, 0, 0, 0, 0, 0, 384, 384, 0, 384 },
+    { "ECDH_P521", CLS_AGREEMENT, 0, 0, 0, AK_ECDH, 0, 0, 0, 0, 0, 0, 521, 521, 0, 521 },
+    { "RSA_SIGN", CLS_SIGNATURE, 0, 0, 0, AK_RSA, 0, 0, 0, 0, 0, 0, 512, 16384, 64 },
+    { "ECDSA", CLS_SIGNATURE, 0, 0, 0, AK_ECDSA },
+    { "ECDSA_P256", CLS_SIGNATURE, 0, 0, 0, AK_ECDSA, 0, 0, 0, 0, 0, 0, 256, 256, 0, 256 },
+    { "ECDSA_P384", CLS_SIGNATURE, 0, 0, 0, AK_ECDSA, 0, 0, 0, 0, 0, 0, 384, 384, 0, 384 },
+    { "ECDSA_P521", CLS_SIGNATURE, 0, 0, 0, AK_ECDSA, 0, 0, 0, 0, 0, 0, 521, 521, 0, 521 },
+    { "DSA", CLS_SIGNATURE, 0, 0, 0, AK_DSA, 0, 0, 0, 0, 0, 0, 512, 3072, 64 },
+    { "RNG", CLS_RNG },
+    { "FIPS186DSARNG", CLS_RNG },
+    { "DUALECRNG", CLS_RNG },
+    { "PBKDF2", CLS_KDF, 0, 0, K_PBKDF2, 0, 618, 0, 0, 0, 0, 0, 0, 16384, 8 },
+    { "CAPI_KDF", CLS_KDF, 0, 0, K_CAPI, 0, 618, 0, 0, 0, 0, 0, 0, 16384, 8 },
+    { "SP800_108_CTR_HMAC", CLS_KDF, 0, 0, K_SP800108, 0, 618, 0, 0, 0, 0, 0, 0, 16384, 8 },
+    { "SP800_56A_CONCAT", CLS_KDF, 0, 0, K_SP80056A, 0, 618, 0, 0, 0, 0, 0, 0, 16384, 8 },
+    { "TLS1_1_KDF", CLS_KDF, 0, 0, K_TLS11, 0, 702, 0, 0, 0, 0, 0, 0, 16384, 8 },
+    { "TLS1_2_KDF", CLS_KDF, 0, 0, K_TLS12, 0, 702, 0, 0, 0, 0, 0, 0, 16384, 8 },
+    { "HKDF", CLS_KDF, 0, 0, K_HKDF, 0, 702, 0, 0, 0, 0, 0, 0, 16384, 8 },
+};
+constexpr size_t N_ALGS = sizeof cng_algs / sizeof cng_algs[0];
+const alg_desc *alg_find(const std::string &n)
+{
+    for (auto &d : cng_algs) if (n == d.name) return &d;
+    return nullptr;
+}
+const alg_desc *alg_by_hash(int h) { for (auto &d : cng_algs) if (d.cls == CLS_HASH && d.hash == h) return &d; return nullptr; }
+const char *mode_name(int m)
+{
+    switch (m) {
+    case MODE_CBC: return "ChainingModeCBC"; case MODE_ECB: return "ChainingModeECB"; case MODE_CFB: return "ChainingModeCFB";
+    case MODE_CCM: return "ChainingModeCCM"; case MODE_GCM: return "ChainingModeGCM"; default: return "ChainingModeN/A";
+    }
+}
+int mode_from(const std::string &s)
+{
+    for (int m = MODE_NA; m <= MODE_GCM; m++) if (s == mode_name(m)) return m;
+    return -1;
+}
+
+/* an algorithm provider handle */
+struct cng_alg : cng_obj, pooled<cng_alg> {
+    const alg_desc *d = nullptr;
+    bool hmac = false, reusable = false;       /* BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_HASH_REUSABLE_FLAG */
+    std::atomic<int> mode { MODE_NA };          /* ciphers: the chaining mode new keys get */
+    std::atomic<int> curve { 0 };               /* generic ECDH/ECDSA: the curve id set by BCRYPT_ECC_CURVE_NAME */
+    std::atomic<ULONG> msg_block { 0 };         /* BCRYPT_MESSAGE_BLOCK_LENGTH new keys get (0: the mode's default) */
+    std::atomic<ULONG> eff_bits { 0 };          /* RC2: BCRYPT_EFFECTIVE_KEY_LENGTH new keys get (0: the key length) */
+    ~cng_alg() = default;
+};
+cng_alg *alg_new(const alg_desc *d, ULONG flags)
+{
+    cng_alg *a = new cng_alg();
+    a->d = d; a->hmac = flags & 0x8; a->reusable = flags & 0x20;
+    a->mode.store(d->def_mode);
+    a->curve.store(0);
+    return a;
+}
+
+/* the pseudo-handles (bcrypt.h, Windows 10): algorithm providers that need no opening */
+struct pseudo_def { uintptr_t v; const char *name; bool hmac; int mode; };
+const pseudo_def pseudo_defs[] = {
+    { 0x01, "MD2", false, 0 }, { 0x11, "MD4", false, 0 }, { 0x21, "MD5", false, 0 }, { 0x31, "SHA1", false, 0 },
+    { 0x41, "SHA256", false, 0 }, { 0x51, "SHA384", false, 0 }, { 0x61, "SHA512", false, 0 }, { 0x71, "RC4", false, 0 },
+    { 0x81, "RNG", false, 0 }, { 0x91, "MD5", true, 0 }, { 0xa1, "SHA1", true, 0 }, { 0xb1, "SHA256", true, 0 },
+    { 0xc1, "SHA384", true, 0 }, { 0xd1, "SHA512", true, 0 }, { 0xe1, "RSA", false, 0 }, { 0xf1, "ECDSA", false, 0 },
+    /* bug: AES-CMAC and AES-GMAC had no pseudo-handles (0x101, 0x111) */
+    { 0x101, "AES-CMAC", false, 0 }, { 0x111, "AES-GMAC", false, 0 },
+    { 0x121, "MD2", true, 0 }, { 0x131, "MD4", true, 0 },
+    { 0x141, "3DES", false, MODE_CBC }, { 0x151, "3DES", false, MODE_ECB }, { 0x161, "3DES", false, MODE_CFB },
+    { 0x171, "3DES_112", false, MODE_CBC }, { 0x181, "3DES_112", false, MODE_ECB }, { 0x191, "3DES_112", false, MODE_CFB },
+    { 0x1a1, "AES", false, MODE_CBC }, { 0x1b1, "AES", false, MODE_ECB }, { 0x1c1, "AES", false, MODE_CFB },
+    { 0x1d1, "AES", false, MODE_CCM }, { 0x1e1, "AES", false, MODE_GCM },
+    { 0x1f1, "DES", false, MODE_CBC }, { 0x201, "DES", false, MODE_ECB }, { 0x211, "DES", false, MODE_CFB },
+    { 0x221, "DESX", false, MODE_CBC }, { 0x231, "DESX", false, MODE_ECB }, { 0x241, "DESX", false, MODE_CFB },
+    { 0x251, "RC2", false, MODE_CBC }, { 0x261, "RC2", false, MODE_ECB }, { 0x271, "RC2", false, MODE_CFB },
+    { 0x281, "DH", false, 0 }, { 0x291, "ECDH", false, 0 }, { 0x2a1, "ECDH_P256", false, 0 }, { 0x2b1, "ECDH_P384", false, 0 },
+    { 0x2c1, "ECDH_P521", false, 0 }, { 0x2d1, "DSA", false, 0 }, { 0x2e1, "ECDSA_P256", false, 0 }, { 0x2f1, "ECDSA_P384", false, 0 },
+    { 0x301, "ECDSA_P521", false, 0 }, { 0x311, "RSA_SIGN", false, 0 }, { 0x321, "CAPI_KDF", false, 0 }, { 0x331, "PBKDF2", false, 0 },
+    { 0x341, "SP800_108_CTR_HMAC", false, 0 }, { 0x351, "SP800_56A_CONCAT", false, 0 }, { 0x361, "TLS1_1_KDF", false, 0 },
+    { 0x371, "TLS1_2_KDF", false, 0 }, { 0x381, "XTS-AES", false, 0 }, { 0x391, "HKDF", false, 0 }, { 0x3a1, "CHACHA20_POLY1305", false, 0 },
+};
+constexpr size_t N_PSEUDO = sizeof pseudo_defs / sizeof pseudo_defs[0];
+cng_alg *pseudo_algs[N_PSEUDO];
+pthread_once_t pseudo_once = PTHREAD_ONCE_INIT;
+void pseudo_init()
+{
+    for (size_t i = 0; i < N_PSEUDO; i++) {
+        const alg_desc *d = alg_find(pseudo_defs[i].name);
+        if (!d) continue;
+        cng_alg *a = alg_new(d, pseudo_defs[i].hmac ? 0x8 : 0);
+        a->immortal = true;
+        if (pseudo_defs[i].mode) a->mode.store(pseudo_defs[i].mode);
+        publish(a, MAGIC_ALG);
+        pseudo_algs[i] = a;
+    }
+}
+bool is_pseudo(const void *h) { return small_handle(h) && ((uintptr_t)h & 0xF) == 1; }
+cng_alg *pseudo_alg(uintptr_t v)
+{
+    if ((v & 0xF) != 1 || (v >> 4) >= N_PSEUDO) return nullptr;
+    pthread_once(&pseudo_once, pseudo_init);
+    return pseudo_defs[v >> 4].v == v ? pseudo_algs[v >> 4] : nullptr;
+}
+/* an algorithm handle: an opened provider or a pseudo-handle (no reference needed for those) */
+cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg>(h, MAGIC_ALG); }
+
+/* ---- legacy algorithms: OpenSSL's legacy provider in a private library context, loaded on first need */
+const EVP_MD *md_of(int h)
+{
+    switch (h) {
+    case H_MD5: return EVP_md5();
+    case H_SHA1: return EVP_sha1();
+    case H_SHA256: return EVP_sha256();
+    case H_SHA384: return EVP_sha384();
+    case H_SHA512: return EVP_sha512();
+    case H_MD4: {
+        static std::atomic<EVP_MD *> md4 { nullptr };
+        EVP_MD *m = md4.load(std::memory_order_acquire);
+        if (!m && (m = cr::md_fetch("MD4"))) {
+            EVP_MD *exp = nullptr;
+            if (!md4.compare_exchange_strong(exp, m)) { EVP_MD_free(m); m = exp; }
+        }
+        return m;
+    }
+    default: return nullptr;
+    }
+}
+int hash_from_name(const std::string &n)
+{
+    if (const alg_desc *d = alg_find(n)) if (d->cls == CLS_HASH && d->hash <= H_SHA512) return d->hash;
+    return H_NONE;
+}
+int hash_from_wname(const WCHAR *w)
+{
+    std::string n = wstr8(w);
+    for (auto &c : n) c = (char)toupper((unsigned char)c);
+    return hash_from_name(n);
+}
+
+/* MD2 (RFC 1319): OpenSSL no longer has it */
+struct md2_ctx { unsigned char x[48], c[16], buf[16]; unsigned n; };
+const unsigned char md2_s[256] = {
+    41, 46, 67, 201, 162, 216, 124, 1, 61, 54, 84, 161, 236, 240, 6, 19, 98, 167, 5, 243, 192, 199, 115, 140, 152, 147, 43, 217, 188, 76, 130, 202,
+    30, 155, 87, 60, 253, 212, 224, 22, 103, 66, 111, 24, 138, 23, 229, 18, 190, 78, 196, 214, 218, 158, 222, 73, 160, 251, 245, 142, 187, 47, 238, 122,
+    169, 104, 121, 145, 21, 178, 7, 63, 148, 194, 16, 137, 11, 34, 95, 33, 128, 127, 93, 154, 90, 144, 50, 39, 53, 62, 204, 231, 191, 247, 151, 3,
+    255, 25, 48, 179, 72, 165, 181, 209, 215, 94, 146, 42, 172, 86, 170, 198, 79, 184, 56, 210, 150, 164, 125, 182, 118, 252, 107, 226, 156, 116, 4, 241,
+    69, 157, 112, 89, 100, 113, 135, 32, 134, 91, 207, 101, 230, 45, 168, 2, 27, 96, 37, 173, 174, 176, 185, 246, 28, 70, 97, 105, 52, 64, 126, 15,
+    85, 71, 163, 35, 221, 81, 175, 58, 195, 92, 249, 206, 186, 197, 234, 38, 44, 83, 13, 110, 133, 40, 132, 9, 211, 223, 205, 244, 65, 129, 77, 82,
+    106, 220, 55, 200, 108, 193, 171, 250, 36, 225, 123, 8, 12, 189, 177, 74, 120, 136, 149, 139, 227, 99, 232, 109, 233, 203, 213, 254, 59, 0, 29, 57,
+    242, 239, 183, 14, 102, 88, 208, 228, 166, 119, 114, 248, 235, 117, 75, 10, 49, 68, 80, 180, 143, 237, 31, 26, 219, 153, 141, 51, 159, 17, 131, 20 };
+void md2_block(md2_ctx *m, const unsigned char *b)
+{
+    for (int i = 0; i < 16; i++) { m->x[16 + i] = b[i]; m->x[32 + i] = (unsigned char)(b[i] ^ m->x[i]); }
+    unsigned t = 0;
+    for (int j = 0; j < 18; j++) { for (int k = 0; k < 48; k++) t = m->x[k] ^= md2_s[t]; t = (t + j) & 255; }
+    unsigned char l = m->c[15];
+    for (int i = 0; i < 16; i++) l = m->c[i] ^= md2_s[b[i] ^ l];
+}
+void md2_update(md2_ctx *m, const unsigned char *p, size_t n)
+{
+    while (n) {
+        size_t k = std::min(n, (size_t)(16 - m->n));
+        memcpy(m->buf + m->n, p, k); m->n += (unsigned)k; p += k; n -= k;
+        if (m->n == 16) { md2_block(m, m->buf); m->n = 0; }
+    }
+}
+void md2_final(md2_ctx *m, unsigned char *out)
+{
+    unsigned char pad = (unsigned char)(16 - m->n), p[16];
+    memset(p, pad, pad);
+    md2_update(m, p, pad);
+    unsigned char c[16]; memcpy(c, m->c, 16);
+    md2_update(m, c, 16);
+    memcpy(out, m->x, 16);
+}
+
+/* a running digest: OpenSSL's, or MD2 */
+struct digest {
+    int h = H_NONE; EVP_MD_CTX *c = nullptr; md2_ctx m2;
+    digest() = default;
+    digest(const digest &) = delete;
+    ~digest() { if (c) EVP_MD_CTX_free(c); OPENSSL_cleanse(&m2, sizeof m2); }
+    bool init(int hash)
+    {
+        h = hash;
+        if (h == H_MD2) { memset(&m2, 0, sizeof m2); return true; }
+        const EVP_MD *md = md_of(h);
+        if (!md) return false;
+        if (!c && !(c = EVP_MD_CTX_new())) return false;
+        return EVP_DigestInit_ex(c, md, NULL);
+    }
+    bool update(const void *p, size_t n)
+    {
+        if (h == H_MD2) { md2_update(&m2, (const unsigned char *)p, n); return true; }
+        return EVP_DigestUpdate(c, p, n);
+    }
+    bool final(unsigned char *out)
+    {
+        if (h == H_MD2) { md2_final(&m2, out); return true; }
+        unsigned l; return EVP_DigestFinal_ex(c, out, &l);
+    }
+    bool copy_from(const digest &o)
+    {
+        h = o.h; m2 = o.m2;
+        if (!o.c) return true;
+        if (!c && !(c = EVP_MD_CTX_new())) return false;
+        return EVP_MD_CTX_copy_ex(c, o.c);
+    }
+};
+const alg_desc *hdesc(int h) { return alg_by_hash(h); }
+unsigned hash_size(int h) { const alg_desc *d = hdesc(h); return d ? d->hash_len : 0; }
+unsigned hash_block(int h) { const alg_desc *d = hdesc(h); return d ? d->hash_block : 0; }
+/* one-shot digest / HMAC of a buffer list, for the KDFs */
+bool hmac_once(int h, const void *key, size_t klen, const std::initializer_list<std::pair<const void *, size_t>> &parts, unsigned char *out);
+bool digest_once(int h, const std::initializer_list<std::pair<const void *, size_t>> &parts, unsigned char *out)
+{
+    digest d;
+    if (!d.init(h)) return false;
+    for (auto &p : parts) if (!d.update(p.first, p.second)) return false;
+    return d.final(out);
+}
+
+/* ---- hash objects: digests, HMAC on top of them (RFC 2104, also for MD2/MD4), AES-CMAC and AES-GMAC */
+struct cng_hash : cng_obj, pooled<cng_hash> {
+    const alg_desc *d = nullptr;
+    bool hmac = false, reusable = false, done = false;
+    digest dg;                                 /* the digest; the inner hash of an HMAC */
+    std::vector<unsigned char> k0;             /* HMAC: the key padded to the block size; CMAC/GMAC: the AES key */
+    EVP_MAC_CTX *mac = nullptr;                /* AES-CMAC / AES-GMAC */
+    unsigned char iv[16]; ULONG ivlen = 0;     /* AES-GMAC nonce (BCRYPT_INITIALIZATION_VECTOR) */
+    bool mac_started = false;
+    bool spent = false;                        /* BCryptDeriveKeyCapi used it up: only BCryptDestroyHash works */
+    ~cng_hash() { if (mac) EVP_MAC_CTX_free(mac); OPENSSL_cleanse(k0.data(), k0.size()); OPENSSL_cleanse(iv, sizeof iv); }
+    unsigned size() const { return d->hash_len; }
+    bool start();
+};
+bool hmac_prepare(int h, const void *key, size_t klen, std::vector<unsigned char> &k0)
+{
+    unsigned bl = hash_block(h);
+    k0.assign(bl, 0);
+    if (klen > bl) {
+        digest d;
+        if (!d.init(h) || !d.update(key, klen) || !d.final(k0.data())) return false;
+    } else if (klen) memcpy(k0.data(), key, klen);
+    return true;
+}
+bool hmac_inner_start(digest &dg, int h, const std::vector<unsigned char> &k0)
+{
+    unsigned char pad[128];
+    for (size_t i = 0; i < k0.size(); i++) pad[i] = k0[i] ^ 0x36;
+    bool ok = dg.init(h) && dg.update(pad, k0.size());
+    OPENSSL_cleanse(pad, sizeof pad);
+    return ok;
+}
+bool hmac_outer(int h, const std::vector<unsigned char> &k0, const unsigned char *inner, unsigned char *out)
+{
+    unsigned char pad[128];
+    for (size_t i = 0; i < k0.size(); i++) pad[i] = k0[i] ^ 0x5c;
+    digest o;
+    bool ok = o.init(h) && o.update(pad, k0.size()) && o.update(inner, hash_size(h)) && o.final(out);
+    OPENSSL_cleanse(pad, sizeof pad);
+    return ok;
+}
+bool hmac_once(int h, const void *key, size_t klen, const std::initializer_list<std::pair<const void *, size_t>> &parts, unsigned char *out)
+{
+    std::vector<unsigned char> k0;
+    digest dg;
+    unsigned char inner[64];
+    if (!hmac_prepare(h, key, klen, k0) || !hmac_inner_start(dg, h, k0)) return false;
+    for (auto &p : parts) if (!dg.update(p.first, p.second)) return false;
+    bool ok = dg.final(inner) && hmac_outer(h, k0, inner, out);
+    OPENSSL_cleanse(inner, sizeof inner); OPENSSL_cleanse(k0.data(), k0.size());
+    return ok;
+}
+const char *aes_name(size_t keylen, const char *mode)
+{
+    static const char *const t[3][2] = { { "AES-128-CBC", "AES-128-GCM" }, { "AES-192-CBC", "AES-192-GCM" }, { "AES-256-CBC", "AES-256-GCM" } };
+    int i = keylen == 16 ? 0 : keylen == 24 ? 1 : keylen == 32 ? 2 : -1;
+    return i < 0 ? nullptr : t[i][!strcmp(mode, "GCM")];
+}
+bool cng_hash::start()
+{
+    done = false;
+    if (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC) {
+        bool gmac = d->hash == H_AES_GMAC;
+        if (gmac && !ivlen) { mac_started = false; return true; }   /* waits for the nonce */
+        if (!mac) {
+            EVP_MAC *m = EVP_MAC_fetch(NULL, gmac ? "GMAC" : "CMAC", NULL);
+            if (!m) return false;
+            mac = EVP_MAC_CTX_new(m); EVP_MAC_free(m);
+            if (!mac) return false;
+        }
+        OSSL_PARAM p[3] = { OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_CIPHER, (char *)aes_name(k0.size(), gmac ? "GCM" : "CBC"), 0),
+                            gmac ? OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_IV, iv, ivlen) : OSSL_PARAM_construct_end(), OSSL_PARAM_construct_end() };
+        mac_started = EVP_MAC_init(mac, k0.data(), k0.size(), p);
+        return mac_started;
+    }
+    return hmac ? hmac_inner_start(dg, d->hash, k0) : dg.init(d->hash);
+}
+cng_hash *hash_get(void *h)
+{
+    cng_hash *x = obj_get<cng_hash>(h, MAGIC_HASH);
+    if (x && x->spent) { obj_put(x); return nullptr; }
+    return x;
+}
+
+} // namespace
+
+/* ================================================================== provider and hash entry points */
+
+static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
+{
+    if (!out || !id) return ST_INVALID_PARAMETER;
+    /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
+    if (impl && *impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
+    /* other flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG, ...) are accepted and have no effect here */
+    std::string n = wstr8(id);
+    /* names are matched exactly as Windows does (case-insensitive is not documented, but apps rely on
+     * the canonical spelling; the old code upper-cased) */
+    const alg_desc *d = alg_find(n);
+    if (!d) { std::string u = n; for (auto &c : u) c = (char)toupper((unsigned char)c); d = alg_find(u); }
+    if (!d) return ST_NOT_FOUND;
+    if ((flags & 0x8) && d->cls != CLS_HASH) return ST_NOT_SUPPORTED;   /* HMAC flag on a non-hash */
+    if ((flags & 0x8) && (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC)) return ST_NOT_SUPPORTED;
+    cng_alg *a = alg_new(d, flags);
+    publish(a, MAGIC_ALG);
+    *out = a;
+    return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
+{
+    NTSTATUS_ st = open_alg(out, id, impl, flags);
+    if (tt_debug) TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n", wstr8(id).c_str(), flags, (unsigned)st);
+    return st;
+}
+/* closing drops the handle's reference: keys made from the provider keep it alive */
+static WINAPI NTSTATUS_ tt_BCryptCloseAlgorithmProvider(void *h, ULONG flags)
+{
+    (void)flags;
+    if (small_handle(h)) return ST_INVALID_HANDLE;   /* NULL, pseudo-handles */
+    return obj_destroy<cng_alg>(h, MAGIC_ALG) ? ST_OK : ST_INVALID_HANDLE;
+}
+/* BCryptGenRandom: the system RNG; an algorithm handle must be an RNG provider (or the pseudo-handle)
+ * unless BCRYPT_USE_SYSTEM_PREFERRED_RNG */
+static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags)
+{
+    /* BCRYPT_RNG_USE_ENTROPY_IN_BUFFER is ignored, as on Windows 8+ */
+    if (!(flags & 0x2)) {
+        ref<cng_alg> a(small_handle(alg) ? nullptr : alg_get(alg));
+        cng_alg *pa = small_handle(alg) ? pseudo_alg((uintptr_t)alg) : a.get();
+        if (!pa || pa->d->cls != CLS_RNG) return ST_INVALID_HANDLE;
+    }
+    if (!buf) return ST_INVALID_PARAMETER;   /* even for 0 bytes (Wine's tests record it) */
+    for (ULONG got = 0; got < n;) {   /* getrandom returns at most 32 MiB at a time */
+        ssize_t r = getrandom(buf + got, (size_t)(n - got), 0);
+        if (r < 0) { if (errno == EINTR) continue; return ST_UNSUCCESSFUL; }
+        got += (ULONG)r;
+    }
+    return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }
+
+static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
+{
+    if (a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
+    if (!out) return ST_INVALID_PARAMETER;
+    if (flags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */) return ST_INVALID_PARAMETER;
+    if (cbsecret && !secret) return ST_INVALID_PARAMETER;
+    if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;   /* the caller's object buffer must hold the object */
+    bool mac = a->d->hash == H_AES_CMAC || a->d->hash == H_AES_GMAC;
+    if (mac && cbsecret != 16 && cbsecret != 24 && cbsecret != 32) return ST_INVALID_PARAMETER;
+    cng_hash *h = new cng_hash();
+    h->d = a->d; h->hmac = a->hmac; h->reusable = (flags & 0x20) || a->reusable;
+    bool ok = true;
+    if (h->hmac) ok = hmac_prepare(a->d->hash, secret, cbsecret, h->k0);
+    else if (mac) h->k0.assign(secret, secret + cbsecret);
+    if (!ok || !h->start()) { delete h; return ST_NOT_SUPPORTED; }
+    publish(h, MAGIC_HASH);
+    *out = h;
+    return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+{
+    cng_alg *a = alg_get(alg);
+    if (!a) return ST_INVALID_HANDLE;
+    NTSTATUS_ st = create_hash(a, out, cbobj, obj, secret, cbsecret, flags);
+    obj_put(a);
+    return st;
+}
+static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
+{
+    if (x->done) return ST_INVALID_PARAMETER;   /* a finished single-use hash */
+    if (n && !in) return ST_INVALID_PARAMETER;
+    if (!n) return ST_OK;
+    if (x->mac) return x->mac_started && EVP_MAC_update(x->mac, in, n) ? ST_OK : ST_INVALID_PARAMETER;
+    if (x->d->hash == H_AES_GMAC) return ST_INVALID_PARAMETER;   /* no nonce yet */
+    return x->dg.update(in, n) ? ST_OK : ST_INVALID_PARAMETER;
+}
+static WINAPI NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flags)
+{
+    (void)flags;
+    ref<cng_hash> x(hash_get(h));
+    if (!x) return ST_INVALID_HANDLE;
+    return hash_update(x.get(), in, n);
+}
+static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
+{
+    if (!out || cb != x->size()) return ST_INVALID_PARAMETER;
+    if (x->done) return ST_INVALID_PARAMETER;
+    bool ok;
+    if (x->mac) { size_t l = 0; ok = x->mac_started && EVP_MAC_final(x->mac, out, &l, cb); }
+    else if (x->d->hash == H_AES_GMAC) ok = false;
+    else if (x->hmac) { unsigned char inner[64]; ok = x->dg.final(inner) && hmac_outer(x->d->hash, x->k0, inner, out); OPENSSL_cleanse(inner, sizeof inner); }
+    else ok = x->dg.final(out);
+    if (!ok) return ST_INVALID_PARAMETER;
+    x->done = true;
+    /* BCRYPT_HASH_REUSABLE_FLAG: ready for the next message, with the same key */
+    if (x->reusable && !x->start()) return ST_NO_MEMORY;
+    return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG flags)
+{
+    (void)flags;
+    ref<cng_hash> x(hash_get(h));
+    if (!x) return ST_INVALID_HANDLE;
+    return hash_finish(x.get(), out, cb);
+}
+/* Windows: STATUS_INVALID_PARAMETER for a handle that is not a hash (NULL, destroyed) */
+static WINAPI NTSTATUS_ tt_BCryptDestroyHash(void *h) { return obj_destroy<cng_hash>(h, MAGIC_HASH) ? ST_OK : ST_INVALID_PARAMETER; }
+static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, ULONG cbobj, ULONG flags)
+{
+    (void)flags;
+    ref<cng_hash> x(hash_get(h));
+    if (!x) return ST_INVALID_HANDLE;
+    if (!out) return ST_INVALID_PARAMETER;
+    if (obj && cbobj < x->d->object_len) return ST_BUFFER_TOO_SMALL;
+    cng_hash *n = new cng_hash();
+    n->d = x->d; n->hmac = x->hmac; n->reusable = x->reusable; n->done = x->done; n->k0 = x->k0;
+    memcpy(n->iv, x->iv, sizeof n->iv); n->ivlen = x->ivlen; n->mac_started = x->mac_started;
+    bool ok = n->dg.copy_from(x->dg);
+    if (ok && x->mac) ok = (n->mac = EVP_MAC_CTX_dup(x->mac)) != nullptr;
+    if (!ok) { delete n; return ST_NO_MEMORY; }
+    publish(n, MAGIC_HASH);
+    *out = n;
+    return ST_OK;
+}
+/* BCryptHash: one call; plain digests skip the hash object */
+static WINAPI NTSTATUS_ tt_BCryptHash(void *alg, BYTE *secret, ULONG cbsecret, BYTE *in, ULONG cbin, BYTE *out, ULONG cbout)
+{
+    ref<cng_alg> held(small_handle(alg) ? nullptr : alg_get(alg));
+    cng_alg *a = small_handle(alg) ? pseudo_alg((uintptr_t)alg) : held.get();
+    if (!a || a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
+    if ((cbin && !in) || (cbsecret && !secret)) return ST_INVALID_PARAMETER;
+    if (!out || cbout != a->d->hash_len) return ST_INVALID_PARAMETER;
+    if (secret && !a->hmac && a->d->hash != H_AES_CMAC && a->d->hash != H_AES_GMAC) return ST_INVALID_PARAMETER;   /* a key for a plain hash */
+    const EVP_MD *md = !a->hmac ? md_of(a->d->hash) : nullptr;
+    if (md && a->d->hash != H_MD4) {
+        unsigned l;
+        return EVP_Digest(in, cbin, out, &l, md, NULL) ? ST_OK : ST_INVALID_PARAMETER;
+    }
+    void *h;
+    NTSTATUS_ s = create_hash(a, &h, 0, nullptr, secret, cbsecret, 0);
+    if (s) return s;
+    cng_hash *x = (cng_hash *)h;
+    if (!(s = hash_update(x, in, cbin))) s = hash_finish(x, out, cbout);
+    obj_destroy<cng_hash>(h, MAGIC_HASH);
+    return s;
+}

@@ -1,0 +1,526 @@
+/* bcrypt symmetric keys (included by crypto.cpp after crypto_cng.inc): AES (ECB, CBC, CFB8/CFB128, CCM,
+ * GCM), DES, DESX, 3DES, 3DES_112, RC2 (effective key length), RC4, XTS-AES, ChaCha20-Poly1305.
+ *
+ * CBC and CFB chain through the key's vector across calls, as Windows does: an IV argument replaces
+ * the vector first and receives the updated one; without one the previous call's state continues
+ * (BCRYPT_INITIALIZATION_VECTOR sets it). GCM/CCM/ChaCha20-Poly1305 take BCRYPT_AUTHENTICATED_CIPHER_
+ * MODE_INFO; BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG splits a message over several calls (the key keeps the
+ * running state, BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG marks it in the caller's structure). The key
+ * schedule is set up once per key and mode in a cached EVP_CIPHER_CTX. */
+namespace {
+
+/* BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO: cbData is 8-aligned on both architectures (MSVC layout) */
+struct auth_info { ULONG cbSize, dwInfoVersion; BYTE *pbNonce; ULONG cbNonce; BYTE *pbAuthData; ULONG cbAuthData; BYTE *pbTag; ULONG cbTag;
+                   BYTE *pbMacContext; ULONG cbMacContext, cbAAD; ULONGLONG cbData __attribute__((aligned(8))); ULONG dwFlags; };
+static_assert(sizeof(void *) == 4 ? sizeof(auth_info) == 64 && offsetof(auth_info, cbData) == 48 && offsetof(auth_info, dwFlags) == 56
+                                  : sizeof(auth_info) == 88 && offsetof(auth_info, cbData) == 72, "BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO");
+constexpr ULONG AUTH_CHAIN_CALLS = 1, AUTH_IN_PROGRESS = 2, PAD_BLOCK = 1;
+
+/* the OpenSSL ciphers, fetched once */
+const char *const cipher_names[] = {
+    "AES-128-ECB", "AES-192-ECB", "AES-256-ECB", "AES-128-CBC", "AES-192-CBC", "AES-256-CBC", "AES-128-CFB8", "AES-192-CFB8", "AES-256-CFB8",
+    "AES-128-CFB", "AES-192-CFB", "AES-256-CFB", "AES-128-GCM", "AES-192-GCM", "AES-256-GCM",
+    "DES-ECB", "DES-CBC", "DES-CFB8", "DES-CFB", "DES-EDE3-ECB", "DES-EDE3-CBC", "DES-EDE3-CFB8", "DES-EDE3-CFB",
+    "RC2-ECB", "RC2-CBC", "RC2-CFB", "AES-128-XTS", "AES-256-XTS", "ChaCha20-Poly1305" };
+constexpr int N_CIPHERS = sizeof cipher_names / sizeof cipher_names[0];
+enum { CS_AES_ECB = 0, CS_AES_CBC = 3, CS_AES_CFB8 = 6, CS_AES_CFB = 9, CS_AES_GCM = 12, CS_DES_ECB = 15, CS_3DES_ECB = 19, CS_RC2_ECB = 23,
+       CS_XTS = 26, CS_CHACHA = 28, CS_CUSTOM = -2 };
+std::atomic<EVP_CIPHER *> cipher_cache[N_CIPHERS];
+const EVP_CIPHER *cipher_at(int slot)
+{
+    if (slot < 0 || slot >= N_CIPHERS) return nullptr;
+    EVP_CIPHER *c = cipher_cache[slot].load(std::memory_order_acquire);
+    if (c) return c;
+    if (!(c = cr::cipher_fetch(cipher_names[slot]))) return nullptr;
+    EVP_CIPHER *exp = nullptr;
+    if (!cipher_cache[slot].compare_exchange_strong(exp, c)) { EVP_CIPHER_free(c); c = exp; }
+    return c;
+}
+
+struct cng_key : cng_obj, pooled<cng_key> {
+    cng_alg *alg = nullptr;                    /* a reference: BCRYPT_PROVIDER_HANDLE, and the provider outlives its keys */
+    const alg_desc *d = nullptr;
+    int mode = MODE_NA;
+    ULONG msg_block = 0;                       /* CFB segment (1 or the block length); XTS data unit */
+    ULONG eff_bits = 0;                        /* RC2 effective key length */
+    std::vector<unsigned char> key;            /* the secret; KDF keys: the key derivation input */
+    unsigned char vec[16] = {};                /* CBC/CFB chaining vector */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    EVP_CIPHER_CTX *ctx[2] = {};               /* decrypt, encrypt: the key schedule for ctx_slot */
+    int ctx_slot[2] = { -1, -1 };
+    unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
+    /* an authenticated message split over chained calls */
+    struct {
+        bool active = false, enc = false;
+        EVP_CIPHER_CTX *c = nullptr;           /* GCM */
+        unsigned char ctr[16], tagmask[16];    /* CCM: counter block, E(A0) */
+        std::vector<unsigned char> data, aad, nonce;   /* CCM: the payload so far (the CBC-MAC needs its length first) */
+        ULONG tag = 0;
+    } ch;
+    /* KDF keys */
+    int hkdf_hash = H_NONE; bool hkdf_final = false; std::vector<unsigned char> prk;
+    ~cng_key()
+    {
+        for (auto &c : ctx) if (c) EVP_CIPHER_CTX_free(c);
+        if (ch.c) EVP_CIPHER_CTX_free(ch.c);
+        OPENSSL_cleanse(key.data(), key.size()); OPENSSL_cleanse(prk.data(), prk.size()); OPENSSL_cleanse(vec, sizeof vec);
+        OPENSSL_cleanse(S, sizeof S); OPENSSL_cleanse(ch.data.data(), ch.data.size());
+        pthread_mutex_destroy(&lock);
+        obj_put(alg);
+    }
+    ULONG block() const { return d->block; }
+};
+cng_key *key_get(void *h) { return obj_get<cng_key>(h, MAGIC_KEY); }
+
+/* the OpenSSL cipher slot for the key's algorithm and mode; CS_CUSTOM: chained here on an ECB primitive */
+int key_slot(const cng_key *k, int mode)
+{
+    size_t kl = k->key.size();
+    int a = kl == 16 ? 0 : kl == 24 ? 1 : 2;
+    bool cfb8 = k->msg_block <= 1;
+    switch (k->d->cipher) {
+    case C_AES:
+        switch (mode) {
+        case MODE_ECB: return CS_AES_ECB + a;
+        case MODE_CBC: return CS_AES_CBC + a;
+        case MODE_CFB: return (cfb8 ? CS_AES_CFB8 : CS_AES_CFB) + a;
+        case MODE_GCM: return CS_AES_GCM + a;
+        case MODE_CCM: return CS_CUSTOM;
+        }
+        return -1;
+    case C_DES: return mode == MODE_ECB ? CS_DES_ECB : mode == MODE_CBC ? CS_DES_ECB + 1 : cfb8 ? CS_DES_ECB + 2 : CS_DES_ECB + 3;
+    case C_3DES: case C_3DES_112: return mode == MODE_ECB ? CS_3DES_ECB : mode == MODE_CBC ? CS_3DES_ECB + 1 : cfb8 ? CS_3DES_ECB + 2 : CS_3DES_ECB + 3;
+    case C_RC2: return mode == MODE_ECB ? CS_RC2_ECB : mode == MODE_CBC ? CS_RC2_ECB + 1 : cfb8 ? CS_CUSTOM : CS_RC2_ECB + 2;
+    case C_DESX: return CS_CUSTOM;
+    case C_XTS: return kl == 32 ? CS_XTS : CS_XTS + 1;
+    case C_CHACHA: return CS_CHACHA;
+    }
+    return -1;
+}
+/* the ECB primitive under the custom modes */
+int key_ecb_slot(const cng_key *k)
+{
+    switch (k->d->cipher) {
+    case C_AES: return CS_AES_ECB + (k->key.size() == 16 ? 0 : k->key.size() == 24 ? 1 : 2);
+    case C_DES: case C_DESX: return CS_DES_ECB;
+    case C_RC2: return CS_RC2_ECB;
+    case C_3DES: case C_3DES_112: return CS_3DES_ECB;
+    }
+    return -1;
+}
+/* the key as OpenSSL takes it: 3DES_112 is K1 K2 K1, DESX's DES key is its first 8 bytes */
+void openssl_key(const cng_key *k, unsigned char *out, size_t *len)
+{
+    if (k->d->cipher == C_3DES_112) { memcpy(out, k->key.data(), 16); memcpy(out + 16, k->key.data(), 8); *len = 24; return; }
+    if (k->d->cipher == C_DESX) { memcpy(out, k->key.data(), 8); *len = 8; return; }
+    memcpy(out, k->key.data(), k->key.size()); *len = k->key.size();
+}
+/* a context with the key schedule for a slot (padding off); c is reused when it already has one */
+bool ctx_setup(const cng_key *k, EVP_CIPHER_CTX *c, int slot, bool enc)
+{
+    const EVP_CIPHER *ci = cipher_at(slot);
+    if (!ci) return false;
+    unsigned char kb[64]; size_t kl;
+    openssl_key(k, kb, &kl);
+    bool ok = EVP_CipherInit_ex(c, ci, NULL, NULL, NULL, enc);
+    if (ok && k->d->cipher == C_RC2) {
+        ok = EVP_CIPHER_CTX_set_key_length(c, (int)kl) > 0;
+        unsigned bits = k->eff_bits ? k->eff_bits : (unsigned)kl * 8;
+        OSSL_PARAM p[2] = { OSSL_PARAM_construct_uint(OSSL_CIPHER_PARAM_RC2_KEYBITS, &bits), OSSL_PARAM_construct_end() };
+        ok = ok && EVP_CIPHER_CTX_set_params(c, p);
+    }
+    ok = ok && EVP_CipherInit_ex(c, NULL, NULL, kb, NULL, enc) && EVP_CIPHER_CTX_set_padding(c, 0);
+    OPENSSL_cleanse(kb, sizeof kb);
+    return ok;
+}
+/* the key's cached context for a slot; the caller holds k->lock */
+EVP_CIPHER_CTX *key_ctx(cng_key *k, int slot, bool enc)
+{
+    EVP_CIPHER_CTX *&c = k->ctx[enc];
+    if (c && k->ctx_slot[enc] == slot) return c;
+    if (!c && !(c = EVP_CIPHER_CTX_new())) return nullptr;
+    k->ctx_slot[enc] = -1;
+    if (!ctx_setup(k, c, slot, enc)) return nullptr;
+    k->ctx_slot[enc] = slot;
+    return c;
+}
+/* runs n bytes through a context; in == out is fine, partial overlap goes through a copy */
+bool run(EVP_CIPHER_CTX *c, const unsigned char *in, unsigned char *out, size_t n)
+{
+    if (!n) return true;
+    std::vector<unsigned char> tmp;
+    if (in != out && out < in + n && in < out + n) { tmp.assign(in, in + n); in = tmp.data(); }
+    while (n) {   /* EVP takes int lengths */
+        int chunk = (int)std::min(n, (size_t)1 << 30), l = 0;
+        if (!EVP_CipherUpdate(c, out, &l, in, chunk) || l != chunk) return false;
+        in += chunk; out += chunk; n -= (size_t)chunk;
+    }
+    return true;
+}
+/* the ECB primitive (whole blocks), DESX whitening around DES; caller holds the lock */
+bool ecb(cng_key *k, bool enc, const unsigned char *in, unsigned char *out, size_t n)
+{
+    EVP_CIPHER_CTX *c = key_ctx(k, key_ecb_slot(k), enc);
+    if (!c) return false;
+    if (k->d->cipher != C_DESX) return run(c, in, out, n);
+    const unsigned char *pre = k->key.data() + 8, *post = k->key.data() + 16;
+    for (size_t o = 0; o < n; o += 8) {
+        unsigned char b[8];
+        for (int i = 0; i < 8; i++) b[i] = in[o + i] ^ (enc ? pre[i] : post[i]);
+        if (!run(c, b, b, 8)) return false;
+        for (int i = 0; i < 8; i++) out[o + i] = b[i] ^ (enc ? post[i] : pre[i]);
+    }
+    return true;
+}
+/* CBC / CFB-s on the ECB primitive for the combinations OpenSSL lacks (DESX, RC2-CFB8) */
+bool custom_chain(cng_key *k, int mode, bool enc, const unsigned char *in, unsigned char *out, size_t n)
+{
+    ULONG bl = k->block();
+    unsigned char t[16];
+    if (mode == MODE_ECB) return ecb(k, enc, in, out, n);
+    if (mode == MODE_CBC) {
+        for (size_t o = 0; o < n; o += bl) {
+            if (enc) {
+                for (ULONG i = 0; i < bl; i++) t[i] = in[o + i] ^ k->vec[i];
+                if (!ecb(k, true, t, out + o, bl)) return false;
+                memcpy(k->vec, out + o, bl);
+            } else {
+                unsigned char c[16]; memcpy(c, in + o, bl);
+                if (!ecb(k, false, c, t, bl)) return false;
+                for (ULONG i = 0; i < bl; i++) out[o + i] = t[i] ^ k->vec[i];
+                memcpy(k->vec, c, bl);
+            }
+        }
+        return true;
+    }
+    ULONG s = k->msg_block <= 1 ? 1 : bl;   /* CFB segment */
+    for (size_t o = 0; o < n; o += s) {
+        if (!ecb(k, true, k->vec, t, bl)) return false;
+        unsigned char c[16];
+        for (ULONG i = 0; i < s; i++) { unsigned char x = in[o + i]; out[o + i] = x ^ t[i]; c[i] = enc ? out[o + i] : x; }
+        memmove(k->vec, k->vec + s, bl - s); memcpy(k->vec + bl - s, c, s);
+    }
+    return true;
+}
+/* CBC/CFB/ECB through OpenSSL or the custom chaining, with the key's vector; caller holds the lock */
+bool chain(cng_key *k, bool enc, const unsigned char *in, unsigned char *out, size_t n)
+{
+    int slot = key_slot(k, k->mode);
+    if (slot == CS_CUSTOM) return custom_chain(k, k->mode, enc, in, out, n);
+    EVP_CIPHER_CTX *c = key_ctx(k, slot, enc);
+    if (!c) return false;
+    if (k->mode == MODE_ECB) return run(c, in, out, n);
+    if (!EVP_CipherInit_ex(c, NULL, NULL, NULL, k->vec, enc)) return false;
+    if (!run(c, in, out, n)) return false;
+    return EVP_CIPHER_CTX_get_updated_iv(c, k->vec, k->block());
+}
+
+/* ---- RC4 */
+void rc4_reset(cng_key *k)
+{
+    for (unsigned i = 0; i < 256; i++) k->S[i] = (unsigned char)i;
+    for (unsigned i = 0, j = 0; i < 256; i++) { j = (j + k->S[i] + k->key[i % k->key.size()]) & 255; std::swap(k->S[i], k->S[j]); }
+    k->si = k->sj = 0; k->rc4_ready = true;
+}
+void rc4_run(cng_key *k, const unsigned char *in, unsigned char *out, size_t n)
+{
+    if (!k->rc4_ready) rc4_reset(k);
+    unsigned i = k->si, j = k->sj;
+    for (size_t x = 0; x < n; x++) {
+        i = (i + 1) & 255; j = (j + k->S[i]) & 255;
+        std::swap(k->S[i], k->S[j]);
+        out[x] = in[x] ^ k->S[(k->S[i] + k->S[j]) & 255];
+    }
+    k->si = i; k->sj = j;
+}
+
+/* ---- CCM (RFC 3610) on the AES ECB primitive: CTR for the payload, CBC-MAC over B0 || AAD || payload */
+void ccm_ctr_block(unsigned char *ctr, const unsigned char *nonce, ULONG nl, uint64_t i)
+{
+    ULONG q = 15 - nl;
+    memset(ctr, 0, 16);
+    ctr[0] = (unsigned char)(q - 1);
+    memcpy(ctr + 1, nonce, nl);
+    for (ULONG b = 0; b < q && b < 8; b++) ctr[15 - b] = (unsigned char)(i >> (8 * b));
+}
+bool ccm_ctr(cng_key *k, unsigned char *ctr, const unsigned char *in, unsigned char *out, size_t n)
+{
+    unsigned char ks[16];
+    for (size_t o = 0; o < n; o += 16) {
+        for (int b = 15; b >= 0 && !++ctr[b]; b--) {}   /* A_1, A_2, ... */
+        if (!ecb(k, true, ctr, ks, 16)) return false;
+        size_t m = std::min((size_t)16, n - o);
+        for (size_t i = 0; i < m; i++) out[o + i] = in[o + i] ^ ks[i];
+    }
+    return true;
+}
+bool ccm_mac(cng_key *k, const unsigned char *nonce, ULONG nl, const unsigned char *aad, size_t al, const unsigned char *p, size_t pl, ULONG tl, unsigned char *mac)
+{
+    ULONG q = 15 - nl;
+    unsigned char x[16] = {}, b[16];
+    b[0] = (unsigned char)((al ? 0x40 : 0) | (((tl - 2) / 2) << 3) | (q - 1));
+    memcpy(b + 1, nonce, nl);
+    for (ULONG i = 0; i < q; i++) b[15 - i] = i < 8 ? (unsigned char)((uint64_t)pl >> (8 * i)) : 0;
+    auto absorb = [&](const unsigned char *blk) { for (int i = 0; i < 16; i++) x[i] ^= blk[i]; return ecb(k, true, x, x, 16); };
+    if (!absorb(b)) return false;
+    if (al) {
+        std::vector<unsigned char> a;
+        if (al < 0xFF00) { a.push_back((unsigned char)(al >> 8)); a.push_back((unsigned char)al); }
+        else { a.push_back(0xFF); a.push_back(0xFE); for (int i = 3; i >= 0; i--) a.push_back((unsigned char)((uint64_t)al >> (8 * i))); }
+        a.insert(a.end(), aad, aad + al);
+        a.resize((a.size() + 15) / 16 * 16, 0);
+        for (size_t o = 0; o < a.size(); o += 16) if (!absorb(&a[o])) return false;
+    }
+    for (size_t o = 0; o < pl; o += 16) {
+        memset(b, 0, 16); memcpy(b, p + o, std::min((size_t)16, pl - o));
+        if (!absorb(b)) return false;
+    }
+    memcpy(mac, x, tl);
+    return true;
+}
+
+/* ---- authenticated modes: GCM, CCM, ChaCha20-Poly1305 */
+NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, ULONG flags)
+{
+    if (!ai) return ST_INVALID_PARAMETER;
+    if (ai->dwInfoVersion != 1 || ai->cbSize < sizeof(auth_info)) return ST_INVALID_PARAMETER;
+    if (!ai->pbNonce || !ai->pbTag) return ST_INVALID_PARAMETER;
+    if (ai->cbAuthData && !ai->pbAuthData) return ST_INVALID_PARAMETER;
+    bool ccm = k->mode == MODE_CCM, cha = k->d->cipher == C_CHACHA;
+    if (cha) { if (ai->cbNonce != 12 || ai->cbTag != 16) return ST_INVALID_PARAMETER; }
+    else if (ccm) { if (ai->cbNonce < 7 || ai->cbNonce > 13 || ai->cbTag < 4 || ai->cbTag > 16 || (ai->cbTag & 1)) return ST_INVALID_PARAMETER; }
+    else if (!ai->cbNonce || ai->cbTag < 12 || ai->cbTag > 16) return ST_INVALID_PARAMETER;
+    if ((ai->dwFlags & AUTH_CHAIN_CALLS) && (!ai->pbMacContext || ai->cbMacContext < 16 || cha)) return ST_INVALID_PARAMETER;
+    return ST_OK;
+}
+/* GCM / ChaCha20-Poly1305 through OpenSSL; c is set up with the key, a nonce and the AAD */
+bool aead_start(cng_key *k, EVP_CIPHER_CTX *c, int slot, bool enc, const auth_info *ai)
+{
+    int t;
+    return ctx_setup(k, c, slot, enc) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, (int)ai->cbNonce, NULL) > 0 &&
+           EVP_CipherInit_ex(c, NULL, NULL, NULL, ai->pbNonce, enc) &&
+           (!ai->cbAuthData || EVP_CipherUpdate(c, NULL, &t, ai->pbAuthData, (int)ai->cbAuthData));
+}
+NTSTATUS_ aead_finish(EVP_CIPHER_CTX *c, bool enc, auth_info *ai)
+{
+    unsigned char tmp[16]; int l = 0;
+    if (!enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, (int)ai->cbTag, ai->pbTag) <= 0) return ST_INVALID_PARAMETER;
+    if (!EVP_CipherFinal_ex(c, tmp, &l)) return enc ? ST_INTERNAL_ERROR : ST_AUTH_TAG_MISMATCH;
+    if (enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, (int)ai->cbTag, ai->pbTag) <= 0) return ST_INTERNAL_ERROR;
+    return ST_OK;
+}
+void chain_reset(cng_key *k)
+{
+    if (k->ch.c) { EVP_CIPHER_CTX_free(k->ch.c); k->ch.c = nullptr; }
+    OPENSSL_cleanse(k->ch.data.data(), k->ch.data.size());
+    k->ch.data.clear(); k->ch.aad.clear(); k->ch.nonce.clear(); k->ch.active = false;
+}
+/* caller holds the lock; out has room for cbin bytes */
+NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info *ai, BYTE *out)
+{
+    bool chained = ai->dwFlags & AUTH_CHAIN_CALLS, cont = (ai->dwFlags & AUTH_IN_PROGRESS) && k->ch.active;
+    if ((ai->dwFlags & AUTH_IN_PROGRESS) && !k->ch.active) return ST_INVALID_PARAMETER;   /* no chain to continue */
+    if (cont && k->ch.enc != enc) return ST_INVALID_PARAMETER;
+    if (!cont && k->ch.active) chain_reset(k);   /* a new message abandons the old chain */
+    NTSTATUS_ st = ST_OK;
+    if (k->mode == MODE_CCM) {
+        if (!cont) {
+            k->ch.nonce.assign(ai->pbNonce, ai->pbNonce + ai->cbNonce);
+            k->ch.aad.assign(ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
+            k->ch.data.clear(); k->ch.tag = ai->cbTag;
+            ccm_ctr_block(k->ch.ctr, ai->pbNonce, ai->cbNonce, 0);
+            if (!ecb(k, true, k->ch.ctr, k->ch.tagmask, 16)) return ST_INTERNAL_ERROR;
+        }
+        /* CBC-MAC runs over the plaintext: keep it until the length is known */
+        if (enc) k->ch.data.insert(k->ch.data.end(), in, in + cbin);
+        if (!ccm_ctr(k, k->ch.ctr, in, out, cbin)) st = ST_INTERNAL_ERROR;
+        if (!st && !enc) k->ch.data.insert(k->ch.data.end(), out, out + cbin);
+        if (!st && !chained) {
+            unsigned char mac[16];
+            if (!ccm_mac(k, k->ch.nonce.data(), (ULONG)k->ch.nonce.size(), k->ch.aad.data(), k->ch.aad.size(), k->ch.data.data(), k->ch.data.size(), ai->cbTag, mac))
+                st = ST_INTERNAL_ERROR;
+            for (ULONG i = 0; i < ai->cbTag; i++) mac[i] ^= k->ch.tagmask[i];
+            if (!st && enc) memcpy(ai->pbTag, mac, ai->cbTag);
+            else if (!st && CRYPTO_memcmp(mac, ai->pbTag, ai->cbTag)) { OPENSSL_cleanse(out, cbin); st = ST_AUTH_TAG_MISMATCH; }
+            OPENSSL_cleanse(mac, sizeof mac);
+        }
+    } else {
+        int slot = key_slot(k, k->mode);
+        EVP_CIPHER_CTX *c;
+        if (cont) c = k->ch.c;
+        else {
+            c = EVP_CIPHER_CTX_new();
+            if (!c || !aead_start(k, c, slot, enc, ai)) { EVP_CIPHER_CTX_free(c); return ST_INVALID_PARAMETER; }
+            if (chained) k->ch.c = c;
+        }
+        if (!run(c, in, out, cbin)) st = ST_INTERNAL_ERROR;
+        if (!st && !chained) {
+            st = aead_finish(c, enc, ai);
+            if (st == ST_AUTH_TAG_MISMATCH) OPENSSL_cleanse(out, cbin);
+        }
+        if (!chained || st) { if (c == k->ch.c) k->ch.c = nullptr; EVP_CIPHER_CTX_free(c); }
+    }
+    if (chained && !st) {
+        k->ch.active = true; k->ch.enc = enc;
+        ai->dwFlags |= AUTH_IN_PROGRESS;
+        ai->cbAAD = (ULONG)k->ch.aad.size(); ai->cbData += cbin;
+    } else {
+        chain_reset(k);
+        ai->dwFlags &= ~AUTH_IN_PROGRESS;
+    }
+    return st;
+}
+
+/* ---- BCryptEncrypt / BCryptDecrypt for symmetric keys */
+bool stream_like(const cng_key *k) { return k->d->cipher == C_RC4 || k->mode == MODE_GCM || k->mode == MODE_CCM || k->d->cipher == C_CHACHA; }
+/* the data unit a call must be a multiple of without padding */
+ULONG unit_of(const cng_key *k)
+{
+    if (stream_like(k)) return 1;
+    if (k->d->cipher == C_XTS) return k->msg_block ? k->msg_block : 16;
+    if (k->mode == MODE_CFB) return k->msg_block <= 1 ? 1 : k->block();
+    return k->block();
+}
+struct key_lock {
+    pthread_mutex_t *m;
+    explicit key_lock(cng_key *k) : m(&k->lock) { pthread_mutex_lock(m); }
+    ~key_lock() { pthread_mutex_unlock(m); }
+};
+NTSTATUS_ xts_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, BYTE *iv, ULONG cbiv, BYTE *out)
+{
+    /* the IV is the 64-bit number of the first data unit; each unit's tweak is its number, little-endian */
+    if (!iv || cbiv != 8) return ST_INVALID_PARAMETER;
+    ULONG unit = k->msg_block ? k->msg_block : cbin;
+    if (unit < 16 || cbin % unit) return ST_INVALID_BUFFER_SIZE;
+    uint64_t n; memcpy(&n, iv, 8);
+    EVP_CIPHER_CTX *c = key_ctx(k, key_slot(k, MODE_NA), enc);
+    if (!c) return ST_INTERNAL_ERROR;
+    for (ULONG o = 0; o < cbin; o += unit, n++) {
+        unsigned char tweak[16] = {};
+        memcpy(tweak, &n, 8);
+        int l = 0;
+        if (!EVP_CipherInit_ex(c, NULL, NULL, NULL, tweak, enc) || !EVP_CipherUpdate(c, out + o, &l, in + o, (int)unit) || l != (int)unit) return ST_INTERNAL_ERROR;
+    }
+    return ST_OK;
+}
+NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    if (!res) return ST_INVALID_PARAMETER;
+    if (flags & ~PAD_BLOCK) return ST_INVALID_PARAMETER;
+    if (cbin && !in) return ST_INVALID_PARAMETER;
+    ULONG bl = k->block(), unit = unit_of(k);
+    *res = cbin;
+    bool auth = k->mode == MODE_GCM || k->mode == MODE_CCM || k->d->cipher == C_CHACHA;
+    bool padding = (flags & PAD_BLOCK) && !auth;
+    if ((flags & PAD_BLOCK) && (k->d->cipher == C_RC4 || k->d->cipher == C_XTS)) return ST_INVALID_PARAMETER;
+    if (auth && (flags & PAD_BLOCK)) {   /* Windows sizes the padded output first, then refuses padding */
+        if (enc && out && cbout < (cbin / bl + 1) * bl) return ST_BUFFER_TOO_SMALL;
+        return ST_INVALID_PARAMETER;
+    }
+    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, flags)) return st; }
+    if (k->mode == MODE_ECB && iv) return ST_INVALID_PARAMETER;
+    if ((k->mode == MODE_CBC || k->mode == MODE_CFB) && iv && cbiv != bl) return ST_INVALID_PARAMETER;
+    if (iv && !cbiv && k->d->cipher != C_XTS) return ST_INVALID_PARAMETER;
+    ULONG need;
+    if (enc) {
+        if (padding) need = (cbin / bl + 1) * bl;
+        else { if (cbin % unit) return ST_INVALID_BUFFER_SIZE; need = cbin; }
+        *res = need;
+        /* authenticated modes: an empty message with a NULL input (GMAC) makes a tag; with an input
+         * buffer it does nothing, as on Windows */
+        if (auth && !cbin) { if (in) return ST_OK; }
+        else if (!out) return ST_OK;   /* the size */
+        if (out && cbout < need) return ST_BUFFER_TOO_SMALL;
+    } else {
+        if (cbin % (padding ? bl : unit)) return ST_INVALID_BUFFER_SIZE;
+        if (auth && !cbin) { if (in) return ST_OK; }
+        else if (!out) return ST_OK;
+        if (padding) { if (cbin < bl || (uint64_t)cbout + bl < cbin) return ST_BUFFER_TOO_SMALL; }
+        else if (out && cbout < cbin) return ST_BUFFER_TOO_SMALL;
+    }
+    key_lock l(k);
+    if (auth) return auth_crypt(k, enc, in, cbin, (auth_info *)pad, out);
+    if (k->d->cipher == C_RC4) { rc4_run(k, in, out, cbin); return ST_OK; }
+    if (k->d->cipher == C_XTS) return xts_crypt(k, enc, in, cbin, iv, cbiv, out);
+    if (iv) memcpy(k->vec, iv, bl);
+    NTSTATUS_ st = ST_OK;
+    if (enc) {
+        ULONG whole = padding ? cbin / bl * bl : cbin;
+        if (!chain(k, true, in, out, whole)) st = ST_INTERNAL_ERROR;
+        if (!st && padding) {
+            unsigned char b[16]; ULONG rest = cbin - whole;
+            memcpy(b, in + whole, rest); memset(b + rest, (int)(bl - rest), bl - rest);
+            if (!chain(k, true, b, out + whole, bl)) st = ST_INTERNAL_ERROR;
+        }
+    } else if (!padding) {
+        if (!chain(k, false, in, out, cbin)) st = ST_INTERNAL_ERROR;
+    } else {
+        ULONG whole = cbin - bl;
+        unsigned char b[16];
+        if (!chain(k, false, in, out, whole) || !chain(k, false, in + whole, b, bl)) st = ST_INTERNAL_ERROR;
+        else {
+            unsigned p = b[bl - 1];
+            bool okpad = p >= 1 && p <= bl;
+            for (unsigned i = 0; okpad && i < p; i++) okpad = b[bl - 1 - i] == p;
+            if (!okpad) st = ST_DATA_ERROR;   /* not PKCS#7 padding */
+            else {
+                *res = cbin - p;
+                if (cbout < *res) st = ST_BUFFER_TOO_SMALL;
+                else memcpy(out + whole, b, bl - p);
+            }
+        }
+        OPENSSL_cleanse(b, sizeof b);
+    }
+    if (iv) memcpy(iv, k->vec, bl);
+    return st;
+}
+
+/* key sizes Windows takes; AES longer than 256 bits is cut to 256 bits */
+NTSTATUS_ check_secret(const alg_desc *d, ULONG *cb)
+{
+    ULONG n = *cb;
+    switch (d->cipher) {
+    case C_AES: if (n > 32) n = *cb = 32; return n == 16 || n == 24 || n == 32 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_DES: return n == 8 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_DESX: case C_3DES: return n == 24 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_3DES_112: return n == 16 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_RC2: return n >= 2 && n <= 16 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_RC4: return n >= 1 && n <= 64 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_XTS: return n == 32 || n == 64 ? ST_OK : ST_INVALID_PARAMETER;
+    case C_CHACHA: return n == 32 ? ST_OK : ST_INVALID_PARAMETER;
+    }
+    if (d->cls == CLS_KDF) return n <= 2048 ? ST_OK : ST_INVALID_PARAMETER;
+    return ST_NOT_SUPPORTED;
+}
+cng_key *sym_key_new(cng_alg *a, const BYTE *secret, ULONG cb)
+{
+    cng_key *k = new cng_key();
+    obj_ref(a);
+    k->alg = a; k->d = a->d; k->mode = a->mode.load(); k->msg_block = a->msg_block.load(); k->eff_bits = a->eff_bits.load();
+    k->key.assign(secret, secret + cb);
+    return k;
+}
+} // namespace
+
+static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+{
+    if (a->d->cls != CLS_CIPHER && a->d->cls != CLS_KDF) return ST_INVALID_HANDLE;
+    if (!out) return ST_INVALID_PARAMETER;
+    if (cbsecret && !secret) return ST_INVALID_PARAMETER;
+    (void)flags;   /* reserved */
+    if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;
+    if (NTSTATUS_ st = check_secret(a->d, &cbsecret)) return st;
+    cng_key *k = sym_key_new(a, secret, cbsecret);
+    publish(k, MAGIC_KEY);
+    *out = k;
+    if (tt_debug) TT_TRACE("BCryptGenerateSymmetricKey(%s %s, %u-bit)\n", a->d->name, mode_name(k->mode), cbsecret * 8);
+    return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptGenerateSymmetricKey(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+{
+    cng_alg *a = alg_get(alg);
+    if (!a) return ST_INVALID_HANDLE;
+    NTSTATUS_ st = generate_sym(a, out, obj, cbobj, secret, cbsecret, flags);
+    obj_put(a);
+    return st;
+}

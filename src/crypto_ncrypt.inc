@@ -29,7 +29,7 @@ struct nc_key {
     DWORD length = 0, export_policy = 0, usage = NC_USAGE_ALL, keyspec = 0;
     cng_akey *k = nullptr;
     std::vector<WCHAR> curve;        /* ECCCurveName set before finalizing generic ECDH/ECDSA */
-    ~nc_key() { delete k; }
+    ~nc_key() { akey_put(k); }
 };
 pthread_mutex_t nc_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<void *> *nc_handles;
@@ -46,6 +46,7 @@ nc_prov *as_ncprov(ULONG_PTR h) { return nc_get<nc_prov>(h, NC_PROV_MAGIC); }
 nc_key *as_nckey(ULONG_PTR h) { return nc_get<nc_key>(h, NC_KEY_MAGIC); }
 LONG nt2nte(NTSTATUS_ st)
 {
+    if (((DWORD)st & 0xFFFF0000) == 0x80090000) return st;   /* bcrypt already returns some NTE_* codes (NTE_BAD_DATA) */
     switch ((DWORD)st) {
     case 0: return 0;
     case 0xC000000D: return NTE_INVALID_PARAMETER__;
@@ -71,7 +72,7 @@ std::string nc_path(const std::string &name, bool machine) { return cr::key_dir(
 /* the bcrypt key object for an EVP key */
 cng_akey *akey_of(EVP_PKEY *pk, const std::string &alg)
 {
-    cng_akey *a = new cng_akey();
+    cng_akey *a = akey_new();
     EVP_PKEY_up_ref(pk);
     a->pk = pk; a->finalized = true;
     int bits;
@@ -81,6 +82,7 @@ cng_akey *akey_of(EVP_PKEY *pk, const std::string &alg)
     BIGNUM *d = nullptr;
     a->priv = EVP_PKEY_get_bn_param(pk, a->kind == AK_RSA ? OSSL_PKEY_PARAM_RSA_D : OSSL_PKEY_PARAM_PRIV_KEY, &d);
     BN_clear_free(d);
+    akey_publish(a);   /* the bcrypt functions take it as a key handle */
     return a;
 }
 std::string alg_for(EVP_PKEY *pk, int kind_hint)
@@ -367,11 +369,11 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         case 0x31534345: case 0x32534345: a = "ECDSA_P256"; break; case 0x33534345: case 0x34534345: a = "ECDSA_P384"; break; case 0x35534345: case 0x36534345: a = "ECDSA_P521"; break;
         default: return NTE_INVALID_PARAMETER__;
         }
-        cng_alg ca; ca.name = a; asym_alg_init(&ca, a);
+        cng_alg ca; asym_alg_init(&ca, a);
         cng_akey *ak = nullptr;
         NTSTATUS_ st = import_pair(&ca, type, &ak, data, n, 0);
         if (st) return (DWORD)st == 0xC000000D && magic == 0x31415352 ? NTE_BAD_DATA___ : nt2nte(st);
-        pk = ak->pk; EVP_PKEY_up_ref(pk); delete ak;
+        pk = ak->pk; EVP_PKEY_up_ref(pk); akey_put(ak);
         alg = a;
     }
     nc_key *k = new nc_key();

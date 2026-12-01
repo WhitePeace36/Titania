@@ -413,7 +413,7 @@ static void test_bcrypt_pseudo(void)
     ULONG len = 0, got = 0; WCHAR name[32];
     CHECK(BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_HASH_LENGTH, (UCHAR *)&len, sizeof len, &got, 0) == 0 && len == 32 && got == 4);
     CHECK(BCryptGetProperty(BCRYPT_AES_GCM_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)name, sizeof name, &got, 0) == 0 && !wcscmp(name, BCRYPT_CHAIN_MODE_GCM));
-    CHECK(BCryptSetProperty(BCRYPT_AES_CBC_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == STATUS_INVALID_HANDLE);   /* shared, fixed */
+    CHECK(BCryptSetProperty(BCRYPT_AES_CBC_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == (NTSTATUS)0xC0000022);   /* shared, fixed: STATUS_ACCESS_DENIED (Windows) */
     CHECK(BCryptCloseAlgorithmProvider(BCRYPT_SHA1_ALG_HANDLE, 0) == STATUS_INVALID_HANDLE);
     BCRYPT_KEY_HANDLE key = NULL;
     BYTE k16[16] = { 1 }, ct[32]; ULONG ctl = 0;
