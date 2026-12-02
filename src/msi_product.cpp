@@ -143,10 +143,8 @@ ustr unsquash_guid(const ustr &s)
     return valid_guid(o) ? o : ustr();
 }
 
-ustr user_sid()
+static ustr compute_user_sid()
 {
-    static ustr cached;
-    if (!cached.empty()) return cached;
     HANDLE tok = nullptr;
     ustr r = u"S-1-5-21-0-0-0-1000";
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
@@ -161,8 +159,13 @@ ustr user_sid()
         }
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(tok);
     }
-    cached = r;
     return r;
+}
+/* computed once (a thread-safe static: racing first calls neither assign nor destroy it twice) */
+ustr user_sid()
+{
+    static const ustr cached = compute_user_sid();
+    return cached;
 }
 
 /* ------------------------------------------------------------------ registration layout */
