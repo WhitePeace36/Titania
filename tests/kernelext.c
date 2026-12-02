@@ -2611,6 +2611,25 @@ static void test_compression_fsctl(void)
     SetLastError(0xdeadbeef);
     CHECK(!DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, 1, &r, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CloseHandle(f);
+    /* Bug (review 75 F9): a handle without write access changed the flag. FSCTL_SET_COMPRESSION needs
+     * FILE_READ_DATA | FILE_WRITE_DATA (its control code's access bits); Windows: ERROR_ACCESS_DENIED */
+    f = CreateFileA(tmp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    fmt = COMPRESSION_FORMAT_DEFAULT;
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, NULL, 0, &r, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, sizeof got, &r, NULL) && r == 2);   /* reading needs no access */
+    CloseHandle(f);
+    /* Bug (review 75 F9): the flag was set on host files too (Z:, outside the prefix): it succeeds, as on a
+     * volume that compresses nothing, and the host file keeps its flags */
+    f = CreateFileA("cmp_host.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        fmt = COMPRESSION_FORMAT_DEFAULT;
+        CHECK(DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, NULL, 0, &r, NULL));
+        got = 0xFFFF;
+        CHECK(DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, sizeof got, &r, NULL) && got == COMPRESSION_FORMAT_NONE);
+        CloseHandle(f);
+    }
     /* a directory (FILE_FLAG_BACKUP_SEMANTICS), as the framework installer compresses its directories */
     HANDLE d = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     CHECK(d != INVALID_HANDLE_VALUE);

@@ -1060,6 +1060,20 @@ TT_EXPORTS("dwmapi", dwmapi,
     TT_X(DwmEnableMMCSS), TT_X(DwmGetCompositionTimingInfo), TT_X(DwmSetPresentParameters), TT_X(TitaniaVblankTest), TT_X(DwmGetColorizationColor), TT_X(DwmEnableBlurBehindWindow))
 /* ------------------------------------------------------------------ kernel32/advapi32/msvcrt extras DXVK imports */
 
+/* the open file fd lies in the prefix's drive_c (not on Z:, the host) */
+static bool in_prefix_drive(int fd)
+{
+    char link[64], at[4096], *root = NULL;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, at, sizeof at - 1);
+    if (n <= 0 || !tt_prefix) return false;
+    at[n] = 0;
+    std::string d = std::string(tt_prefix) + "/drive_c";
+    root = realpath(d.c_str(), NULL);
+    bool r = root && !strncmp(at, root, strlen(root)) && (at[strlen(root)] == '/' || !at[strlen(root)]);
+    free(root);
+    return r;
+}
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
 {
     tt::Ref f = tt::handle(h, 0);
@@ -1069,14 +1083,18 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
      * file system's own compression flag where it has one (btrfs: FS_COMPR_FL); elsewhere the data
      * stays uncompressed, which programs cannot tell apart (the .NET Framework installer compresses
-     * its assembly directories) */
+     * its assembly directories). Only files of the prefix get the flag (review 75 F9): elsewhere (Z:, the
+     * host) it succeeds and changes nothing, as on a volume that compresses nothing. Setting needs
+     * FILE_READ_DATA | FILE_WRITE_DATA on the handle, as the control code says. */
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0 && (c == 0x9C040 || c == 0x9003C)) {
         int fl = 0;
         bool have = ioctl(f->u.file.fd, FS_IOC_GETFLAGS, &fl) == 0;
         if (c == 0x9C040) {
+            if (f->u.file.access && (f->u.file.access & 3) != 3) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
             if (!i || in < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             USHORT fmt; memcpy(&fmt, i, 2);
             if (fmt > 2 /* COMPRESSION_FORMAT_LZNT1 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (have && !in_prefix_drive(f->u.file.fd)) have = false;
             if (have) { int nf = fmt ? (fl | FS_COMPR_FL) : (fl & ~FS_COMPR_FL); if (nf != fl && ioctl(f->u.file.fd, FS_IOC_SETFLAGS, &nf)) {} }
             return TRUE;
         }
