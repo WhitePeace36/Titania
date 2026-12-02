@@ -4,7 +4,7 @@
 #include "user.h"
 
 /* HWND values are unique in the user's session, as on Windows: the low word is an index into a
- * shared table (/dev/shm/titania-<uid>-hwnd) that records the owning process and thread, the high
+ * shared table (/dev/shm/titania-<uid>-hwnd-<pid namespace>) that records the owning process and thread, the high
  * word a generation that changes when the index is reused. */
 #define TT_XWIN_MAX 16384
 HWND  tt_xwin_alloc(uint32_t tid, int *index);   /* NULL: no shared table, allocate locally */
@@ -140,3 +140,45 @@ bool tt_xp_explicit_sync(void);
  * present to the commit and to the screen (wp_presentation) */
 bool tt_xp_stats(void);
 int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
+
+/* ------------------------------------------------------------------ messages between processes
+ * A thread that talks to another process's windows keeps one connection per process (asked from the
+ * owner's handle broker, HB_WINMSG); the owner serves each connection on a native thread of its own
+ * ("tt-xmsg"), which hands sent messages to the window's thread as sent messages and answers when
+ * that thread has run them. Every request gets exactly one reply, in order. One packet: tt_xm_hdr,
+ * then `len` payload bytes inline, or (XMF_MEMFD) in a memfd passed along (large WM_COPYDATA).
+ * The layout is the same for 32- and 64-bit processes; user32.cpp marshals the parameters. */
+enum {
+    XM_SEND = 1,     /* SendMessage(Timeout): msg/wp/lp (+ marshaled data); reply: result (+ data back) */
+    XM_NOTIFY = 2,   /* SendNotifyMessage: queued, replied at once */
+    XM_POST = 3,     /* PostMessage: queued, replied at once */
+    XM_QUERY = 4,    /* hwnd's class name and stored text: payload "class\0text\0" (UTF-16) */
+    XM_LIST = 5,     /* the children of hwnd (0: our top-level windows; flags XMQ_*): entries, see user32.cpp */
+    XM_CALL = 6,     /* msg = XC_*: an operation on hwnd run on the window's thread (SetParent, SetWindowPos, ...) */
+};
+enum { XC_SETPARENT = 1, XC_SETWINDOWPOS = 2, XC_SHOWWINDOW = 3, XC_DESTROY = 4, XC_ENABLE = 5, XC_SETLONG = 6,
+       XC_CHILD_ADD = 7, XC_CHILD_REMOVE = 8 };
+enum { XMF_MEMFD = 1u << 31, XMF_TEXTLEN = 1u << 30 };
+enum { XMQ_RECURSIVE = 1, XMQ_MESSAGE_ONLY = 2 };
+struct tt_xm_hdr {
+    uint32_t op, hwnd, msg, from;   /* from: 1 the sender used an A function, 2 a W one */
+    uint64_t wp, lp, result;
+    uint32_t flags, timeout, status, len;   /* flags: SMTO_* (+ XMF_*); status: 0 or a Win32 error (reply) */
+    uint64_t arg[2];                        /* XM_CALL arguments */
+};
+static_assert(sizeof(tt_xm_hdr) == 72, "one layout for 32- and 64-bit processes");
+#define TT_XM_INLINE (32 << 10)
+/* a connection of the calling thread to process pid that no request is waiting on (one is made when
+ * none is free: a procedure run while the thread waits may talk to the same process), -1 when the
+ * process is not reachable; given back with tt_xm_release (ok false: it is closed, after a timeout
+ * or an error) */
+int  tt_xm_acquire(pid_t pid);
+void tt_xm_release(int fd, bool ok);
+void tt_xm_thread_exit(void);               /* closes all of the calling thread's */
+/* the live processes (not this one) that own windows in the session's table */
+void tt_xwin_pids(std::vector<pid_t> *out);
+bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n);
+/* one packet; payload into *out. false: EOF or error */
+bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out);
+/* user32.cpp, on the connection's native thread: one request; fills the reply */
+void tt_user_xm_serve(const tt_xm_hdr *req, const uint8_t *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, int sock);

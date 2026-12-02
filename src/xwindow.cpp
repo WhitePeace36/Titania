@@ -33,6 +33,7 @@
 
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
+extern int tt_hbroker_window_messages(pid_t pid);
 static_assert(sizeof(tt_xwin_info) <= 1024, "fits the broker's reply");
 static_assert(sizeof(tt_xp_msg) == 56 && offsetof(tt_xp_msg, point) == 40, "one layout for 32- and 64-bit processes");
 static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "one layout for 32- and 64-bit processes");
@@ -163,6 +164,136 @@ bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n)
     if (!tt_xwin_local_info((HWND)(uintptr_t)hwnd, &i)) return false;
     memcpy(out, &i, n < sizeof i ? n : sizeof i);
     return true;
+}
+
+/* ------------------------------------------------------------------ messages between processes */
+
+namespace {
+/* the calling thread's connections (a thread talks to few processes); busy: a request waits on it */
+struct xm_conn { pid_t pid; int fd; bool busy; };
+__thread xm_conn xm_conns[8];
+__thread unsigned xm_next;
+}
+
+int tt_xm_acquire(pid_t pid)
+{
+    for (xm_conn &c : xm_conns) if (c.pid == pid && c.fd > 0 && !c.busy) { c.busy = true; return c.fd; }
+    int fd = tt_hbroker_window_messages(pid);
+    if (fd < 0) return -1;
+    xm_conn *slot = NULL;
+    for (xm_conn &c : xm_conns) if (c.fd <= 0) { slot = &c; break; }
+    for (unsigned k = 0; !slot && k < 8; k++) { xm_conn &c = xm_conns[xm_next++ % 8]; if (!c.busy) { close(c.fd); slot = &c; } }   /* an idle one goes */
+    if (slot) { slot->pid = pid; slot->fd = fd; slot->busy = true; }
+    return fd;   /* all busy (deep nesting): a connection for this request only */
+}
+void tt_xm_release(int fd, bool ok)
+{
+    for (xm_conn &c : xm_conns) if (c.fd == fd) {
+        c.busy = false;
+        if (!ok) { close(fd); c.fd = 0; c.pid = 0; }
+        return;
+    }
+    close(fd);
+}
+void tt_xm_thread_exit(void)
+{
+    for (xm_conn &c : xm_conns) if (c.fd > 0) { close(c.fd); c.fd = 0; c.pid = 0; c.busy = false; }
+}
+void tt_xwin_pids(std::vector<pid_t> *out)
+{
+    if (!table_ready()) return;
+    uint32_t me = (uint32_t)getpid();
+    for (int i = 1; i < TT_XWIN_MAX; i++) {
+        uint32_t pid = (uint32_t)__atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+        if (!pid || pid == me) continue;
+        bool seen = false;
+        for (pid_t p : *out) if ((uint32_t)p == pid) { seen = true; break; }
+        if (!seen && pid_alive(pid)) out->push_back((pid_t)pid);
+    }
+}
+
+bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n)
+{
+    tt_xm_hdr x = *h;
+    x.len = (uint32_t)n; x.flags &= ~XMF_MEMFD;
+    int mfd = -1;
+    iovec v[2] = { { &x, sizeof x }, { (void *)data, 0 } };
+    if (n > TT_XM_INLINE) {   /* too big for one packet: a memfd */
+        mfd = memfd_create("titania-xmsg", MFD_CLOEXEC);
+        if (mfd < 0) return false;
+        size_t done = 0;
+        while (done < n) { ssize_t k = write(mfd, (const char *)data + done, n - done); if (k < 0 && errno == EINTR) continue; if (k <= 0) { close(mfd); return false; } done += (size_t)k; }
+        x.flags |= XMF_MEMFD;
+    } else v[1].iov_len = n;
+    msghdr m = {}; m.msg_iov = v; m.msg_iovlen = 2;
+    char ctl[CMSG_SPACE(sizeof(int))] = {};
+    if (mfd >= 0) {
+        m.msg_control = ctl; m.msg_controllen = sizeof ctl;
+        cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &mfd, sizeof mfd);
+    }
+    ssize_t r;
+    do r = sendmsg(fd, &m, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
+    if (mfd >= 0) close(mfd);
+    return r == (ssize_t)(sizeof x + v[1].iov_len);
+}
+
+bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
+{
+    out->resize(sizeof *h + TT_XM_INLINE);
+    iovec v = { out->data(), out->size() };
+    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
+    char ctl[CMSG_SPACE(sizeof(int))];
+    m.msg_control = ctl; m.msg_controllen = sizeof ctl;
+    ssize_t r;
+    do r = recvmsg(fd, &m, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
+    int mfd = -1;
+    for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) { if (mfd >= 0) close(mfd); memcpy(&mfd, CMSG_DATA(c), sizeof mfd); }
+    if (r < (ssize_t)sizeof *h || (m.msg_flags & MSG_TRUNC)) { if (mfd >= 0) close(mfd); out->clear(); return false; }
+    memcpy(h, out->data(), sizeof *h);
+    if (h->flags & XMF_MEMFD) {
+        struct stat st;
+        if (mfd < 0 || fstat(mfd, &st) || (uint64_t)st.st_size != h->len) { if (mfd >= 0) close(mfd); out->clear(); return false; }
+        out->resize(h->len);
+        size_t done = 0;
+        while (done < h->len) { ssize_t k = pread(mfd, out->data() + done, h->len - done, (off_t)done); if (k < 0 && errno == EINTR) continue; if (k <= 0) break; done += (size_t)k; }
+        close(mfd);
+        if (done != h->len) { out->clear(); return false; }
+        h->flags &= ~XMF_MEMFD;
+        return true;
+    }
+    if (mfd >= 0) close(mfd);
+    if ((size_t)r - sizeof *h != h->len) { out->clear(); return false; }
+    out->erase(out->begin(), out->begin() + sizeof *h);
+    out->resize(h->len);
+    return true;
+}
+
+/* the owner's side: one native thread per connection, requests answered in order */
+static void *xm_thread(void *arg)
+{
+    int sock = (int)(intptr_t)arg;
+    pthread_setname_np(pthread_self(), "tt-xmsg");
+    std::vector<uint8_t> in, out;
+    tt_xm_hdr h;
+    while (tt_xm_read(sock, &h, &in)) {
+        tt_xm_hdr r = {}; r.op = h.op; r.hwnd = h.hwnd; r.msg = h.msg;
+        out.clear();
+        tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock);
+        if (r.op && !tt_xm_write(sock, &r, out.data(), out.size())) break;   /* op 0: answered already (by the window's thread) */
+    }
+    close(sock);
+    return NULL;
+}
+bool tt_xwin_serve_messages(int sock)
+{
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+    bool ok = pthread_create(&t, &at, xm_thread, (void *)(intptr_t)sock) == 0;
+    pthread_attr_destroy(&at);
+    return ok;
 }
 
 /* ------------------------------------------------------------------ channel messages */

@@ -19,9 +19,10 @@ extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string
 extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path);
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
+extern bool tt_xwin_serve_messages(int sock);
 
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6 };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -108,6 +109,10 @@ bool serve(int c)
         if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return false; }
         if (!send_msg(c, r, -1)) return false;
         return tt_xwin_serve_present(c, m.handle);
+    case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
+        if (fd >= 0) close(fd);
+        if (!send_msg(c, r, -1)) return false;
+        return tt_xwin_serve_messages(c);
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
@@ -211,4 +216,13 @@ int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n)
     if (err) return -1;
     memcpy(out, r.path, n < sizeof r.path ? n : sizeof r.path);
     return s;
+}
+/* a connection for messages to another process's windows (xwindow.cpp), -1 on failure */
+int tt_hbroker_window_messages(pid_t pid)
+{
+    hb_msg m = {}; m.op = HB_WINMSG;
+    hb_msg r; int fd, s = -1;
+    int err = call(pid, m, -1, &r, &fd, &s);
+    if (fd >= 0) close(fd);
+    return err ? -1 : s;
 }
