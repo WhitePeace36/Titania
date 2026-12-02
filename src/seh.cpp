@@ -704,13 +704,25 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 }
 static void **program_return_slot(tt_thread *t, DWORD64 sp)
 {
-    ret_walk w = { NULL, 0 };
-    _Unwind_Backtrace(ret_frame, &w);
-    /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
-    if (!w.slot || (DWORD64)w.slot < sp || (uint8_t *)w.slot >= (uint8_t *)t->stack_base || ((DWORD64)w.slot & 7)) return NULL;
-    DWORD64 base; bool known = false;
-    lookup_entry((DWORD64)*w.slot, &base, &known);
-    return known ? w.slot : NULL;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    void **volatile found = NULL;
+    /* The walk and the reads of what it found run under tt_unwind_guard (process.cpp): a wrong unwind table or
+     * hand-written assembly on the way must cost the pending overflow, not the process (the fault handler
+     * jumps back here). */
+    if (sigsetjmp(jb, 1) == 0) {
+        tt_unwind_guard = &jb;
+        ret_walk w = { NULL, 0 };
+        _Unwind_Backtrace(ret_frame, &w);
+        /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
+        if (w.slot && (DWORD64)w.slot >= sp && (uint8_t *)w.slot < (uint8_t *)t->stack_base && !((DWORD64)w.slot & 7)) {
+            DWORD64 base; bool known = false;
+            lookup_entry((DWORD64)*w.slot, &base, &known);
+            if (known) found = w.slot;
+        }
+    }
+    tt_unwind_guard = outer;
+    return found;
 }
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)

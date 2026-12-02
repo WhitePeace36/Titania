@@ -1959,6 +1959,25 @@ static void stop_signal(pid_t tid, bool force)
     si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid(); si.si_value.sival_int = SUSP_FORCE;
     syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIG_SUSPEND, &si);
 }
+/* A thread stopped right at a return whose address the stack-overflow code replaced (kernel32.cpp: the overflow
+ * pending for the return to the program; the address of a page without access): GetThreadContext shows where the
+ * thread really is, the return address, not that page. (A sampling profiler or a garbage collector that looks
+ * the program counter up would find no module there.) true: the saved context was changed. */
+extern "C" uintptr_t tt_stack_overflow_magic(void);
+#ifdef __x86_64__
+#define UC_PC_LV(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RIP])
+#define CTX_PC(c) ((c)->Rip)
+#else
+#define UC_PC_LV(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP])
+#define CTX_PC(c) ((c)->Eip)
+#endif
+static bool so_show_return(tt_thread *t, void *uc)
+{
+    uintptr_t magic = tt_stack_overflow_magic();
+    if (!magic || !t->so_slot || UC_PC(uc) != magic) return false;
+    CTX_PC(t->susp_ctx) = (uintptr_t)t->so_ret;
+    return true;
+}
 /* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
  * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
  * inside a region holding more than what it waits for (it stops itself when it comes out) */
@@ -1974,7 +1993,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
          * it leaves it. */
         if (!(tt_ns_blocked && tt_nosuspend == 1 && in_waiting_syscall(ucv))) {
             tt_suspend_pending = 1;
-            if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* what GetThreadContext shows if it never gets out */
+            if (!t->susp_dirty) { tt_ucontext_to_context(ucv, t->susp_ctx); so_show_return(t, ucv); }   /* what GetThreadContext shows if it never gets out */
             __atomic_store_n(&t->susp_in, tt_ns_blocked ? 4 : 2, __ATOMIC_RELEASE);
             if (tt_ns_blocked)   /* runs none of the program's code before it stops itself; the suspender may hold what it waits for */
                 __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -1992,6 +2011,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
     int saved_errno = errno;
     if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* (dirty: SetThreadContext came while it was on its way here) */
+    bool at_overflow_return = !t->susp_dirty && so_show_return(t, ucv);
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
      * its own stop, outside every lock), it leaves its waits and abandons its mutexes itself */
@@ -2008,7 +2028,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
-    if (t->susp_dirty) { tt_context_to_ucontext(t->susp_ctx, ucv); t->susp_dirty = false; }
+    if (t->susp_dirty) {
+        tt_context_to_ucontext(t->susp_ctx, ucv); t->susp_dirty = false;
+        /* a context written back with the program counter it was shown: the overflow is still to come */
+        if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
+    }
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
     errno = saved_errno;
 }
