@@ -8,7 +8,8 @@
  * subtrees detached with removeChild are freed together with the document.
  * Supported: load/loadXML/save (paths, IStream, byte arrays), whitespace handling, XPath for
  * selectNodes/selectSingleNode with SelectionNamespaces, typed values (bin.base64, bin.hex, int,
- * boolean), the parse-error object. Not supported: XSLT, schema validation, async network loads.
+ * boolean), the parse-error object, DTD validation, the per-version second-level properties (ProhibitDTD,
+ * MaxElementDepth, ...), XSLT on libxslt (opened at run time). Not supported: async network loads.
  */
 #include "oleauto.h"
 #include <libxml/parser.h>
@@ -16,6 +17,20 @@
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
 #include <libxml/xmlerror.h>
+#include <libxml/HTMLtree.h>
+#include <libxml/uri.h>
+#include <libxslt/xsltInternals.h>
+#include <libxslt/transform.h>
+#include <libxslt/variables.h>
+#include <libxslt/imports.h>
+#include <libxslt/documents.h>
+#include <libxslt/extensions.h>
+#include <libxslt/functions.h>
+#include <libxslt/extra.h>
+#include <libxslt/security.h>
+#include <libxslt/xsltutils.h>
+#include <dlfcn.h>
+#include <stdarg.h>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -176,6 +191,31 @@ void link_after(xmlNodePtr ref, xmlNodePtr child)
 {
     if (ref->next) link_before(ref->parent, child, ref->next);
     else link_before(ref->parent, child, NULL);
+}
+
+/* a local file named by a Windows path or a file: URL (file://C:\x, file:///C:/x, file:/C:/x), opened
+ * for reading. MSXML treats the name as a URL: %XX escapes are decoded when the literal name does not exist. */
+FILE *open_url(std::string u)
+{
+    if (!strncasecmp(u.c_str(), "file:", 5)) {
+        u = u.substr(5);
+        size_t k = 0;
+        while (k < u.size() && (u[k] == '/' || u[k] == '\\')) k++;
+        /* file:///C:/x and file:/C:/x name a drive; file://server/share a UNC path */
+        if (u.size() > k + 1 && u[k + 1] == ':') u = u.substr(k);
+        else if (k >= 2) u = "\\\\" + u.substr(k);
+    } else if (u.find("://") != std::string::npos) return NULL;   /* no network loads */
+    char *path = tt_win_to_unix(u.c_str());
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    free(path);
+    if (!f && u.find('%') != std::string::npos) {
+        char *raw = xmlURIUnescapeString(u.c_str(), 0, NULL);
+        path = raw ? tt_win_to_unix(raw) : NULL;
+        xmlFree(raw);
+        f = path ? fopen(path, "rb") : NULL;
+        free(path);
+    }
+    return f;
 }
 
 struct Document;
@@ -377,7 +417,7 @@ template <class I> struct NodeImpl : I {
         return S_OK;
     }
     HRESULT WINAPI get_xml(BSTR *out) override;
-    HRESULT WINAPI transformNode(IXMLDOMNode *, BSTR *out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI transformNode(IXMLDOMNode *sheet, BSTR *out) override;
     HRESULT WINAPI selectNodes(BSTR expr, IXMLDOMNodeList **out) override;
     HRESULT WINAPI selectSingleNode(BSTR expr, IXMLDOMNode **out) override;
     HRESULT WINAPI get_parsed(VARIANT_BOOL *out) override { if (out) *out = VARIANT_TRUE; return S_OK; }
@@ -389,7 +429,7 @@ template <class I> struct NodeImpl : I {
         if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE) return str_out(out, bstr8(node->name));
         return str_out(out, tt_SysAllocStringLen(NULL, 0));
     }
-    HRESULT WINAPI transformNodeToObject(IXMLDOMNode *, VARIANT) override { return E_NOTIMPL; }
+    HRESULT WINAPI transformNodeToObject(IXMLDOMNode *sheet, VARIANT dst) override;
 
     void detach(xmlNodePtr c);
     void track_detached(xmlNodePtr c);
@@ -402,6 +442,18 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     std::vector<xmlDocPtr> retired;       /* documents replaced by a later load (wrappers may still point into them) */
     bool async = true, validate_on_parse = true, resolve = false, preserve_ws = false, has_decl = false;
     std::string sel_ns, sel_lang = "XPath", url;
+    /* msxml version of the class (3 = Microsoft.XMLDOM/2.6/3.0, 4, 6) and whether it is a FreeThreaded* class;
+     * the second-level properties take their per-version defaults (MSDN "Second-Level DOM Properties") */
+    int ver = 6; bool free_threaded = false;
+    bool prohibit_dtd = true, allow_doc_fn = false, allow_script = false, new_parser = false, normalize_attrs = false,
+         inline_schema = false, multi_errors = false, forced_resync = true, server_http = false, populate_defaults = false;
+    LONG max_depth = 256, max_size = 0;
+    void set_version(int v, bool ft)
+    {
+        ver = v; free_threaded = ft;
+        if (v < 6) { prohibit_dtd = false; allow_doc_fn = true; allow_script = true; max_depth = 0; resolve = true; }
+        if (v < 4) sel_lang = "XSLPattern";
+    }
     LONG err_code = 0, err_line = 0, err_pos = 0; std::string err_reason, err_src;
     Document() : NodeImpl(nullptr, nullptr)
     {
@@ -545,30 +597,77 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI get_namespaces(IXMLDOMSchemaCollection **out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI get_schemas(VARIANT *v) override { if (v) { tt_VariantInit(v); v->vt = VT_NULL; } return S_FALSE; }
     HRESULT WINAPI putref_schemas(VARIANT) override { return E_NOTIMPL; }
-    HRESULT WINAPI validate(IXMLDOMParseError **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI validate(IXMLDOMParseError **out) override { return validateNode(this, out); }
+    /* the boolean/integer second-level properties: name, member, the msxml version that knows it */
+    struct BoolProp { const char *name; bool Document::*field; int since; };
+    static const BoolProp *bool_prop(const std::string &n, int ver)
+    {
+        static const BoolProp props[] = {
+            { "ProhibitDTD", &Document::prohibit_dtd, 3 }, { "AllowDocumentFunction", &Document::allow_doc_fn, 3 },
+            { "AllowXsltScript", &Document::allow_script, 3 }, { "NewParser", &Document::new_parser, 3 },
+            { "ServerHTTPRequest", &Document::server_http, 3 }, { "ForcedResync", &Document::forced_resync, 3 },
+            { "ValidateOnParse", &Document::validate_on_parse, 4 }, { "ResolveExternals", &Document::resolve, 4 },
+            { "UseInlineSchema", &Document::inline_schema, 4 }, { "MultipleErrorMessages", &Document::multi_errors, 4 },
+            { "NormalizeAttributeValues", &Document::normalize_attrs, 6 }, { "PopulateElementDefaultValues", &Document::populate_defaults, 6 },
+        };
+        for (const BoolProp &p : props) if (!strcasecmp(p.name, n.c_str())) return ver >= p.since ? &p : NULL;
+        return NULL;
+    }
     HRESULT WINAPI setProperty(BSTR name, VARIANT v) override
     {
         LOCK;
         std::string n = utf8(name);
-        if (n == "SelectionNamespaces") sel_ns = variant_string(v);
-        else if (n == "SelectionLanguage") { std::string l = variant_string(v); if (l != "XPath" && l != "XSLPattern") return E_FAIL; sel_lang = l; }
-        else if (n != "ProhibitDTD" && n != "NewParser" && n != "ServerHTTPRequest" && n != "AllowDocumentFunction" && n != "AllowXsltScript" &&
-                 n != "MaxElementDepth" && n != "MaxXMLSize" && n != "ResolveExternals" && n != "UseInlineSchema" && n != "ValidateOnParse" &&
-                 n != "MultipleErrorMessages" && n != "ForcedResync" && n != "NormalizeAttributeValues") return E_FAIL;
-        return S_OK;
+        VARIANT c; tt_VariantInit(&c);
+        if (!strcasecmp(n.c_str(), "SelectionNamespaces") || !strcasecmp(n.c_str(), "SelectionLanguage")) {
+            if (tt_VariantChangeType(&c, &v, 0, VT_BSTR) < 0) return E_FAIL;
+            std::string val = utf8(c.bstrVal); tt_VariantClear(&c);
+            if (!strcasecmp(n.c_str(), "SelectionLanguage")) {
+                if (!strcasecmp(val.c_str(), "XPath")) sel_lang = "XPath";
+                else if (!strcasecmp(val.c_str(), "XSLPattern")) sel_lang = "XSLPattern";
+                else return E_FAIL;
+                return S_OK;
+            }
+            /* "xmlns:p='uri'" entries separated by white space; a malformed entry rejects the whole value */
+            for (size_t i = 0; i < val.size();) {
+                while (i < val.size() && strchr(" \t\r\n", val[i])) i++;
+                if (i >= val.size()) break;
+                if (val.compare(i, 5, "xmlns")) return E_FAIL;
+                size_t eq = val.find('=', i);
+                if (eq == std::string::npos || eq + 1 >= val.size() || (val[eq + 1] != '\'' && val[eq + 1] != '"')) return E_FAIL;
+                size_t end = val.find(val[eq + 1], eq + 2);
+                if (end == std::string::npos) return E_FAIL;
+                if (eq > i + 5 && (val[i + 5] != ':' || eq == i + 6)) return E_FAIL;
+                i = end + 1;
+            }
+            sel_ns = val;
+            return S_OK;
+        }
+        if (!strcasecmp(n.c_str(), "MaxElementDepth") || !strcasecmp(n.c_str(), "MaxXMLSize")) {
+            if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0 || c.lVal < 0) return E_FAIL;
+            (!strcasecmp(n.c_str(), "MaxElementDepth") ? max_depth : max_size) = c.lVal;
+            return S_OK;
+        }
+        if (const BoolProp *p = bool_prop(n, ver)) {
+            if (tt_VariantChangeType(&c, &v, 0, VT_BOOL) < 0) return E_FAIL;
+            this->*(p->field) = c.boolVal != VARIANT_FALSE;
+            return S_OK;
+        }
+        return E_FAIL;
     }
     HRESULT WINAPI getProperty(BSTR name, VARIANT *v) override
     {
         if (!v) return E_INVALIDARG;
         LOCK;
         std::string n = utf8(name);
-        tt_VariantInit(v);
-        if (n == "SelectionNamespaces") { v->vt = VT_BSTR; v->bstrVal = bstr8n(sel_ns); return S_OK; }
-        if (n == "SelectionLanguage") { v->vt = VT_BSTR; v->bstrVal = bstr8n(sel_lang); return S_OK; }
-        if (n == "ProhibitDTD" || n == "NewParser") { v->vt = VT_BOOL; v->boolVal = VARIANT_FALSE; return S_OK; }
+        if (!strcasecmp(n.c_str(), "SelectionNamespaces")) { v->vt = VT_BSTR; v->bstrVal = bstr8n(sel_ns); return S_OK; }
+        if (!strcasecmp(n.c_str(), "SelectionLanguage")) { v->vt = VT_BSTR; v->bstrVal = bstr8n(sel_lang); return S_OK; }
+        if (!strcasecmp(n.c_str(), "MaxElementDepth")) { v->vt = VT_I4; v->lVal = max_depth; return S_OK; }
+        if (!strcasecmp(n.c_str(), "MaxXMLSize")) { v->vt = VT_I4; v->lVal = max_size; return S_OK; }
+        if (const BoolProp *p = bool_prop(n, ver)) { v->vt = VT_BOOL; v->boolVal = this->*(p->field) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         return E_FAIL;
     }
-    HRESULT WINAPI validateNode(IXMLDOMNode *, IXMLDOMParseError **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI validateNode(IXMLDOMNode *n, IXMLDOMParseError **out) override;
+    LONG validate_tree(xmlNodePtr n, std::string *reason);
     HRESULT WINAPI importNode(IXMLDOMNode *n, VARIANT_BOOL deep, IXMLDOMNode **out) override
     {
         LOCK;
@@ -1187,7 +1286,307 @@ template <class I> HRESULT WINAPI NodeImpl<I>::selectSingleNode(BSTR expr, IXMLD
     return v.empty() ? S_FALSE : S_OK;
 }
 
+/* ---- XSLT (transformNode, transformNodeToObject, XSLTemplate/XSLProcessor) on libxslt ----
+ * libxslt is opened at run time (like FFmpeg): the 32-bit runtime still builds and runs on hosts without
+ * lib32 libxslt, where transforms return E_NOTIMPL. Everything below runs under msx_lock. */
+struct XsltLib {
+    bool tried = false, ok = false;
+    decltype(&xsltParseStylesheetDoc) parse_doc; decltype(&xsltFreeStylesheet) free_style;
+    decltype(&xsltNewTransformContext) new_ctxt; decltype(&xsltFreeTransformContext) free_ctxt;
+    decltype(&xsltApplyStylesheetUser) apply; decltype(&xsltEvalUserParams) eval_params;
+    decltype(&xsltNextImport) next_import; decltype(&xsltSetLoaderFunc) set_loader;
+    decltype(&xsltRegisterExtModuleFunction) reg_ext_fn; decltype(&xsltFunctionNodeSet) node_set;
+    decltype(&xsltSetGenericErrorFunc) set_error; decltype(&xsltNewSecurityPrefs) new_sec;
+    decltype(&xsltSetSecurityPrefs) set_sec; decltype(&xsltSetCtxtSecurityPrefs) set_ctxt_sec;
+    decltype(&xsltSecurityForbid) forbid; decltype(&xsltSetTransformErrorFunc) set_transform_error;
+    xsltSecurityPrefsPtr sec_doc_on = NULL, sec_doc_off = NULL;
+};
+XsltLib xslt;
+/* the transform in progress (loader and error callbacks have no context of ours) */
+struct XsltRun { bool allow_doc_fn; std::string error; };
+XsltRun *xslt_run;
+
+static void xslt_error(void *, const char *fmt, ...)
+{
+    if (!xslt_run || !xslt_run->error.empty()) return;
+    char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    xslt_run->error = buf;
+}
+/* xsl:import/xsl:include and document(): local files only (file: URLs and Windows paths) */
+static xmlDocPtr xslt_loader(const xmlChar *uri, xmlDictPtr dict, int options, void *ctxt, xsltLoadType type)
+{
+    if (!uri) return NULL;
+    if (type == XSLT_LOAD_DOCUMENT && xslt_run && !xslt_run->allow_doc_fn) return NULL;
+    FILE *f = open_url((const char *)uri);
+    if (!f) return NULL;
+    std::string bytes; char buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+    fclose(f);
+    xmlParserCtxtPtr pc = xmlNewParserCtxt();
+    if (!pc) return NULL;
+    if (dict) { xmlDictFree(pc->dict); pc->dict = dict; xmlDictReference(dict); }
+    xmlDocPtr d = xmlCtxtReadMemory(pc, bytes.data(), (int)bytes.size(), (const char *)uri, NULL, options | XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+    xmlFreeParserCtxt(pc);
+    return d;
+}
+static bool xslt_load()
+{
+    if (xslt.tried) return xslt.ok;
+    xslt.tried = true;
+    void *h = dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return false;
+#define XS(f, n) if (!(*(void **)&xslt.f = dlsym(h, #n))) return false;
+    XS(parse_doc, xsltParseStylesheetDoc) XS(free_style, xsltFreeStylesheet) XS(new_ctxt, xsltNewTransformContext)
+    XS(free_ctxt, xsltFreeTransformContext) XS(apply, xsltApplyStylesheetUser) XS(eval_params, xsltEvalUserParams)
+    XS(next_import, xsltNextImport) XS(set_loader, xsltSetLoaderFunc) XS(reg_ext_fn, xsltRegisterExtModuleFunction)
+    XS(node_set, xsltFunctionNodeSet) XS(set_error, xsltSetGenericErrorFunc) XS(new_sec, xsltNewSecurityPrefs)
+    XS(set_sec, xsltSetSecurityPrefs) XS(set_ctxt_sec, xsltSetCtxtSecurityPrefs) XS(forbid, xsltSecurityForbid)
+    XS(set_transform_error, xsltSetTransformErrorFunc)
+#undef XS
+    xslt.set_error(NULL, xslt_error);
+    xslt.set_loader(xslt_loader);
+    /* msxsl:node-set() turns a result tree fragment into a node set, as MSXML does */
+    xslt.reg_ext_fn((const xmlChar *)"node-set", (const xmlChar *)"urn:schemas-microsoft-com:xslt", xslt.node_set);
+    /* MSXML has no XSLT output to files or the network (xsl:document, exsl:document); document() reads
+     * local files only when AllowDocumentFunction is on */
+    for (int on = 0; on < 2; on++) {
+        xsltSecurityPrefsPtr p = xslt.new_sec();
+        if (!p) return false;
+        xslt.set_sec(p, XSLT_SECPREF_WRITE_FILE, xslt.forbid); xslt.set_sec(p, XSLT_SECPREF_CREATE_DIRECTORY, xslt.forbid);
+        xslt.set_sec(p, XSLT_SECPREF_WRITE_NETWORK, xslt.forbid); xslt.set_sec(p, XSLT_SECPREF_READ_NETWORK, xslt.forbid);
+        if (!on) xslt.set_sec(p, XSLT_SECPREF_READ_FILE, xslt.forbid);
+        (on ? xslt.sec_doc_on : xslt.sec_doc_off) = p;
+    }
+    xslt.ok = true;
+    return true;
+}
+
+/* a compiled stylesheet: libxslt takes over a private copy of the stylesheet's document */
+static xsltStylesheetPtr xslt_compile(xmlNodePtr sheet, HRESULT *hr)
+{
+    *hr = E_NOTIMPL;
+    if (!xslt_load()) return NULL;
+    *hr = E_FAIL;
+    xmlDocPtr copy = xmlCopyDoc(sheet->doc, 1);
+    if (!copy) { *hr = E_OUTOFMEMORY; return NULL; }
+    XsltRun run = { true, "" }, *prev = xslt_run; xslt_run = &run;
+    xsltStylesheetPtr st = xslt.parse_doc(copy);
+    xslt_run = prev;
+    if (!st) { xmlFreeDoc(copy); return NULL; }
+    if (st->errors) { xslt.free_style(st); return NULL; }   /* frees the copy too */
+    *hr = S_OK;
+    return st;
+}
+
+/* the first value an xsl:output attribute has in the import tree */
+#define XSLT_OUT_PTR(res, style, name) { res = NULL; for (xsltStylesheetPtr s_ = style; s_; s_ = xslt.next_import(s_)) if (s_->name) { res = s_->name; break; } }
+#define XSLT_OUT_INT(res, style, name) { res = -1; for (xsltStylesheetPtr s_ = style; s_; s_ = xslt.next_import(s_)) if (s_->name != -1) { res = s_->name; break; } }
+static void xslt_write_text(xmlDocPtr result, xmlOutputBufferPtr out)
+{
+    /* method="text": the text nodes in document order (iteratively: result trees can be deep) */
+    for (xmlNodePtr cur = result->children; cur;) {
+        if (cur->type == XML_TEXT_NODE || cur->type == XML_CDATA_SECTION_NODE) xmlOutputBufferWriteString(out, (const char *)cur->content);
+        if (cur->children && cur->type != XML_ENTITY_REF_NODE) { cur = cur->children; continue; }
+        while (cur && !cur->next) { cur = cur->parent; if (cur == (xmlNodePtr)result) cur = NULL; }
+        if (cur) cur = cur->next;
+    }
+}
+static HRESULT xslt_write(xsltStylesheetPtr st, xmlDocPtr result, bool for_bstr, const char *enc, xmlOutputBufferPtr out)
+{
+    const xmlChar *method; int indent;
+    XSLT_OUT_PTR(method, st, method);
+    XSLT_OUT_INT(indent, st, indent);
+    if (st->methodURI && !(method && xmlStrEqual(method, (const xmlChar *)"xhtml"))) return E_FAIL;   /* qualified (unknown) method */
+    if (!method && result->type == XML_HTML_DOCUMENT_NODE) method = (const xmlChar *)"html";
+    if (method && (xmlStrEqual(method, (const xmlChar *)"html") || xmlStrEqual(method, (const xmlChar *)"xhtml"))) {
+        htmlSetMetaEncoding(result, (const xmlChar *)enc);
+        xmlElementType t = result->type;
+        result->type = XML_HTML_DOCUMENT_NODE;
+        if (result->intSubset) {
+            xmlDtdPtr dtd = result->intSubset;
+            std::string s = "<!DOCTYPE "; s += (const char *)dtd->name;
+            if (dtd->ExternalID) { s += " PUBLIC \""; s += (const char *)dtd->ExternalID; s += "\""; if (dtd->SystemID) { s += " \""; s += (const char *)dtd->SystemID; s += "\""; } }
+            else if (dtd->SystemID) { s += " SYSTEM \""; s += (const char *)dtd->SystemID; s += "\""; }
+            s += ">\n";
+            xmlOutputBufferWriteString(out, s.c_str());
+        }
+        for (xmlNodePtr c = result->children; c; c = c->next)
+            if (c->type != XML_DTD_NODE) htmlNodeDumpFormatOutput(out, result, c, enc, indent == -1 ? 1 : indent);
+        result->type = t;
+    } else if (method && xmlStrEqual(method, (const xmlChar *)"text")) {
+        xslt_write_text(result, out);
+    } else {
+        int omit, standalone;
+        XSLT_OUT_INT(omit, st, omitXmlDeclaration);
+        XSLT_OUT_INT(standalone, st, standalone);
+        if (omit != 1) {
+            std::string d = "<?xml version=\""; d += result->version ? (const char *)result->version : "1.0"; d += "\"";
+            if (!for_bstr) { d += " encoding=\""; d += enc; d += "\""; }   /* a BSTR has no encoding */
+            if (standalone != -1) d += standalone ? " standalone=\"yes\"" : " standalone=\"no\"";
+            d += "?>";
+            xmlOutputBufferWriteString(out, d.c_str());
+        }
+        for (xmlNodePtr c = result->children; c; c = c->next) {
+            xmlNodeDumpOutput(out, result, c, 0, indent == 1, enc);
+            if (indent == 1 && (c->type == XML_DTD_NODE || (c->type == XML_COMMENT_NODE && c->next))) xmlOutputBufferWriteString(out, "\r\n");
+        }
+    }
+    xmlOutputBufferFlush(out);
+    return S_OK;
+}
+static int xslt_stream_write(void *ctx, const char *buf, int len)
+{
+    ULONG w = 0;
+    return ((ISequentialStream_ *)ctx)->Write(buf, (ULONG)len, &w) < 0 ? -1 : (int)w;
+}
+static int xslt_stream_close(void *) { return 0; }
+/* parameters as XPath expressions: strings quoted, numbers and booleans as such */
+struct XslParam { std::string name, expr; };
+static bool xpath_literal(const VARIANT &v, std::string &expr)
+{
+    char buf[64];
+    switch (v.vt) {
+    case VT_BOOL: expr = v.boolVal ? "true()" : "false()"; return true;
+    case VT_I1: case VT_I2: case VT_I4: case VT_INT: case VT_UI1: case VT_UI2: case VT_UI4: case VT_UINT: case VT_I8: case VT_UI8: case VT_R4: case VT_R8: case VT_DECIMAL: case VT_CY: {
+        VARIANT r; tt_VariantInit(&r);
+        if (tt_VariantChangeType(&r, &v, 0, VT_R8) < 0) return false;
+        snprintf(buf, sizeof buf, "%.17g", r.dblVal);
+        expr = buf; return true;
+    }
+    case VT_BSTR: {
+        std::string s = utf8(v.bstrVal);
+        if (s.find('\'') == std::string::npos) expr = "'" + s + "'";
+        else if (s.find('"') == std::string::npos) expr = "\"" + s + "\"";
+        else {   /* both quote kinds: concat('..', "'", '..') */
+            expr = "concat(''";
+            size_t a = 0;
+            for (size_t q; (q = s.find('\'', a)) != std::string::npos; a = q + 1) expr += ", '" + s.substr(a, q - a) + "', \"'\"";
+            expr += ", '" + s.substr(a) + "')";
+        }
+        return true;
+    }
+    default: return false;
+    }
+}
+/* transform `input`'s document with a compiled stylesheet into a BSTR or a stream */
+static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, bool allow_doc_fn, const std::vector<XslParam> &params, BSTR *str, ISequentialStream_ *stream)
+{
+    if (str) *str = NULL;
+    XsltRun run = { allow_doc_fn, "" }, *prev = xslt_run; xslt_run = &run;
+    xsltTransformContextPtr ctxt = xslt.new_ctxt(st, input->doc);
+    if (!ctxt) { xslt_run = prev; return E_OUTOFMEMORY; }
+    xslt.set_ctxt_sec(allow_doc_fn ? xslt.sec_doc_on : xslt.sec_doc_off, ctxt);
+    xslt.set_transform_error(ctxt, NULL, xslt_error);
+    /* template recursion runs on this thread's stack: keep it well inside a 1 MB Windows stack */
+    ctxt->maxTemplateDepth = 1000;
+    std::vector<const char *> pv;
+    for (const XslParam &p : params) { pv.push_back(p.name.c_str()); pv.push_back(p.expr.c_str()); }
+    pv.push_back(NULL);
+    xmlDocPtr result = NULL;
+    if (params.empty() || xslt.eval_params(ctxt, pv.data()) == 0) result = xslt.apply(st, input->doc, NULL, NULL, NULL, ctxt);
+    bool failed = !result || ctxt->state == XSLT_STATE_ERROR || ctxt->state == XSLT_STATE_STOPPED;
+    xslt.free_ctxt(ctxt);
+    xslt_run = prev;
+    if (failed) { if (result) xmlFreeDoc(result); return E_FAIL; }
+    HRESULT hr = S_OK;
+    bool empty = !result->children || (result->children->type == XML_DTD_NODE && !result->children->next);
+    if (stream) {
+        if (!empty) {
+            const xmlChar *enc; XSLT_OUT_PTR(enc, st, encoding);
+            const char *e = enc ? (const char *)enc : "UTF-16";   /* MSXML's default output encoding */
+            xmlCharEncodingHandlerPtr h = xmlFindCharEncodingHandler(e);
+            xmlOutputBufferPtr out = xmlOutputBufferCreateIO(xslt_stream_write, xslt_stream_close, stream, h);
+            if (!out) hr = E_OUTOFMEMORY;
+            else { hr = xslt_write(st, result, false, e, out); if (xmlOutputBufferClose(out) < 0 && hr == S_OK) hr = E_FAIL; }
+        }
+    } else if (empty) *str = tt_SysAllocStringLen(NULL, 0);
+    else {
+        xmlOutputBufferPtr out = xmlAllocOutputBuffer(NULL);   /* UTF-8, converted to the BSTR below */
+        if (!out) hr = E_OUTOFMEMORY;
+        else {
+            hr = xslt_write(st, result, true, "UTF-16", out);
+            std::string s((const char *)xmlOutputBufferGetContent(out), xmlOutputBufferGetSize(out));
+            xmlOutputBufferClose(out);
+            *str = bstr8n(s);
+        }
+    }
+    xmlFreeDoc(result);
+    return hr;
+}
+/* a document object of ours (found without QueryInterface: MSXML asks a foreign output object only for streams) */
+static Document *our_document(IUnknown *u)
+{
+    if (!is_wrapper(u)) return NULL;
+    xmlNodePtr n = ((NodeImpl<IXMLDOMNode> *)u)->node;
+    return n && n->type == XML_DOCUMENT_NODE && n->_private == (void *)u ? (Document *)u : NULL;
+}
+/* the transform behind transformNode/transformNodeToObject: the stylesheet is compiled for this call */
+static HRESULT transform_node(xmlNodePtr input, IXMLDOMNode *sheet, BSTR *str, ISequentialStream_ *stream)
+{
+    xmlNodePtr s = unwrap(sheet);
+    if (!s) return E_FAIL;
+    HRESULT hr;
+    xsltStylesheetPtr st = xslt_compile(s, &hr);
+    if (!st) return hr;
+    /* AllowDocumentFunction is a property of the stylesheet's document */
+    Document *sd = (Document *)s->doc->_private;
+    hr = xslt_transform(st, input, sd && sd->allow_doc_fn, {}, str, stream);
+    xslt.free_style(st);
+    return hr;
+}
+template <class I> HRESULT WINAPI NodeImpl<I>::transformNode(IXMLDOMNode *sheet, BSTR *out)
+{
+    LOCK;
+    if (!sheet || !out) return E_INVALIDARG;
+    *out = NULL;
+    HRESULT hr = transform_node(node, sheet, out, NULL);
+    if (hr < 0 && *out) { tt_SysFreeString(*out); *out = NULL; }
+    return hr;
+}
+template <class I> HRESULT WINAPI NodeImpl<I>::transformNodeToObject(IXMLDOMNode *sheet, VARIANT dst)
+{
+    LOCK;
+    if (!sheet) return E_INVALIDARG;
+    if (dst.vt != VT_UNKNOWN && dst.vt != VT_DISPATCH) return E_INVALIDARG;
+    if (!dst.punkVal) return E_INVALIDARG;
+    ISequentialStream_ *st = NULL;
+    if (Document *out_doc = our_document(dst.punkVal)) {   /* one of our documents: load the result into it */
+        BSTR s = NULL;
+        HRESULT hr = transform_node(node, sheet, &s, NULL);
+        if (hr >= 0) { VARIANT_BOOL ok; hr = out_doc->loadXML(s, &ok); }
+        tt_SysFreeString(s);
+        return hr;
+    }
+    if (dst.punkVal->QueryInterface(IID_IStream_, (void **)&st) < 0 && dst.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st) < 0) return E_INVALIDARG;
+    HRESULT hr = transform_node(node, sheet, NULL, st);
+    st->Release();
+    return hr;
+}
+
 /* ---- Document members ---- */
+/* parser limits that MSXML enforces and libxml2's defaults do not match: ProhibitDTD (on by default in
+ * 6.0, it also keeps entity bombs out) and MaxElementDepth (256 in 6.0, unlimited in 3.0) */
+struct ParseGuard { bool prohibit_dtd; LONG max_depth; HRESULT hit; internalSubsetSAXFunc subset; startElementNsSAX2Func start; endElementNsSAX2Func end; LONG depth; };
+static void guard_subset(void *c, const xmlChar *name, const xmlChar *ext, const xmlChar *sys)
+{
+    xmlParserCtxtPtr ctx = (xmlParserCtxtPtr)c;
+    ParseGuard *g = (ParseGuard *)ctx->_private;
+    if (g->prohibit_dtd) { g->hit = S_FALSE; xmlStopParser(ctx); return; }
+    if (g->subset) g->subset(c, name, ext, sys);
+}
+static void guard_start(void *c, const xmlChar *l, const xmlChar *p, const xmlChar *u, int nns, const xmlChar **ns, int na, int nd, const xmlChar **a)
+{
+    xmlParserCtxtPtr ctx = (xmlParserCtxtPtr)c;
+    ParseGuard *g = (ParseGuard *)ctx->_private;
+    if (g->max_depth && ++g->depth > g->max_depth) { g->hit = E_FAIL; xmlStopParser(ctx); return; }
+    g->start(c, l, p, u, nns, ns, na, nd, a);
+}
+static void guard_end(void *c, const xmlChar *l, const xmlChar *p, const xmlChar *u)
+{
+    ParseGuard *g = (ParseGuard *)((xmlParserCtxtPtr)c)->_private;
+    g->depth--;
+    g->end(c, l, p, u);
+}
 HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok)
 {
     if (ok) *ok = VARIANT_FALSE;
@@ -1196,31 +1595,120 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     if (bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) s = 3;
     while (s < bytes.size() && isspace((unsigned char)bytes[s])) s++;
     bool decl = bytes.compare(s, 5, "<?xml") == 0;
-    int opts = XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | (preserve_ws ? 0 : XML_PARSE_NOBLANKS) | (resolve ? XML_PARSE_DTDLOAD : 0);
+    /* XML_PARSE_HUGE lifts libxml2's 256-level and 10 MB text limits (MSXML has neither; MaxElementDepth is
+     * checked below). Entity amplification stays limited by libxml2 either way. */
+    int opts = XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE | (preserve_ws ? 0 : XML_PARSE_NOBLANKS) |
+               (resolve && !prohibit_dtd ? XML_PARSE_DTDLOAD : 0);
     xmlParserCtxtPtr ctx = xmlNewParserCtxt();
-    xmlDocPtr d = xmlCtxtReadMemory(ctx, bytes.data(), (int)bytes.size(), url.empty() ? NULL : url.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
-    if (!d || !xmlDocGetRootElement(d)) {
+    if (!ctx) return E_OUTOFMEMORY;
+    ParseGuard g = { prohibit_dtd, max_depth, S_OK, ctx->sax->internalSubset, ctx->sax->startElementNs, ctx->sax->endElementNs, 0 };
+    ctx->_private = &g;
+    ctx->sax->internalSubset = guard_subset;
+    if (max_depth) { ctx->sax->startElementNs = guard_start; ctx->sax->endElementNs = guard_end; }
+    xmlDocPtr d = NULL;
+    if (max_size && bytes.size() / 1024 > (size_t)max_size) g.hit = E_OUTOFMEMORY;   /* larger than MaxXMLSize (KB) */
+    /* UTF-16 needs its byte order mark: MSXML does not guess it from "<\0" */
+    else if (!force_utf8 && bytes.size() >= 2 && bytes[0] == '<' && bytes[1] == 0) g.hit = 2;
+    else d = xmlCtxtReadMemory(ctx, bytes.data(), (int)bytes.size(), url.empty() ? NULL : url.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
+    if (!d || !xmlDocGetRootElement(d) || g.hit != S_OK) {
         const xmlError *e = xmlCtxtGetLastError(ctx);
         err_code = (LONG)0xC00CE501;   /* a generic MSXML parse error code; reason and position say more */
         err_reason = e && e->message ? e->message : "The document is empty or not well-formed.";
+        if (g.hit == S_FALSE) err_reason = "DTD is prohibited.";
+        else if (g.hit == 2) { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }
+        else if (g.hit == E_FAIL) err_reason = "Element depth exceeds limit in MaxElementDepth property.";
+        else if (g.hit == E_OUTOFMEMORY) err_reason = "Document size exceeds limit in MaxXMLSize property.";
+        else if ((d && !xmlDocGetRootElement(d)) || (e && e->code == XML_ERR_DOCUMENT_EMPTY)) {
+            if (s < bytes.size() && bytes[s] != '<') { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }   /* XML_E_INVALIDATROOTLEVEL */
+            else { err_code = (LONG)0xC00CE558; err_reason = "XML document must have a top level element."; }   /* XML_E_MISSINGROOT */
+        }
+        else if (e && e->code == XML_ERR_TAG_NAME_MISMATCH) err_code = (LONG)0xC00CE56D;     /* XML_E_ENDTAGMISMATCH */
+        else if (e && e->code == XML_ERR_ATTRIBUTE_REDEFINED) err_code = (LONG)0xC00CE554;   /* XML_E_DUPLICATEATTRIBUTE */
+        else if (e && e->code == XML_ERR_DOCUMENT_END) err_code = (LONG)0xC00CE556;          /* content after the root element */
         while (!err_reason.empty() && (err_reason.back() == '\n' || err_reason.back() == '\r')) err_reason.pop_back();
+        err_reason += "\r\n";
         err_line = e ? e->line : 0; err_pos = e ? e->int2 : 0;
         if (e && e->line > 0) {   /* the offending source line */
-            size_t p = 0; for (int l = 1; l < e->line && p != std::string::npos; l++) p = bytes.find('\n', p) + 1;
-            if (p != std::string::npos && p > 0 && p <= bytes.size()) err_src = bytes.substr(p, bytes.find('\n', p) - p);
-            else if (e->line == 1) err_src = bytes.substr(0, bytes.find('\n'));
+            size_t p = 0; for (int l = 1; l < e->line && p != std::string::npos; l++) { p = bytes.find('\n', p); if (p != std::string::npos) p++; }
+            if (p != std::string::npos && p <= bytes.size()) err_src = bytes.substr(p, bytes.find('\n', p) - p);
         }
         if (d) xmlFreeDoc(d);
         xmlFreeParserCtxt(ctx);
         replace(xmlNewDoc((const xmlChar *)"1.0"));   /* a failed load leaves an empty document, as in MSXML */
         has_decl = false;
+        url.clear();   /* get_url is S_FALSE after a failed load */
         return S_FALSE;
     }
     xmlFreeParserCtxt(ctx);
+    /* validateOnParse: a document with a DTD must be valid against it (schemas: see validate) */
+    if (validate_on_parse && (d->intSubset || d->extSubset)) {
+        std::string why;
+        if (LONG code = validate_tree((xmlNodePtr)d, &why)) {
+            err_code = code; err_reason = why + "\r\n";
+            xmlFreeDoc(d);
+            replace(xmlNewDoc((const xmlChar *)"1.0"));
+            has_decl = false;
+            return S_FALSE;
+        }
+    }
     replace(d);
     has_decl = decl;
     if (ok) *ok = VARIANT_TRUE;
     return S_OK;
+}
+/* DTD validation; returns 0 or the MSXML error code of the first problem */
+struct ValidationResult { int code; std::string msg; int tag_code; std::string tag_msg; };
+static void validation_error(void *ctx, const xmlError *e)
+{
+    ValidationResult *r = (ValidationResult *)ctx;
+    if (!e || e->level < XML_ERR_ERROR) return;
+    /* MSXML validates while parsing: a start-tag problem (undeclared element or attribute) is found
+     * before the content model of an enclosing element, which libxml2 checks first */
+    bool content = e->code == XML_DTD_CONTENT_MODEL || e->code == XML_DTD_NOT_EMPTY || e->code == XML_DTD_NOT_PCDATA;
+    if (!content && !r->tag_code) { r->tag_code = e->code; r->tag_msg = e->message ? e->message : ""; }
+    if (!r->code) { r->code = e->code; r->msg = e->message ? e->message : ""; }
+}
+LONG Document::validate_tree(xmlNodePtr n, std::string *reason)
+{
+    xmlDocPtr d = n->doc;
+    ValidationResult r = { 0, "", 0, "" };
+    xmlValidCtxtPtr v = xmlNewValidCtxt();
+    if (!v) return (LONG)E_OUTOFMEMORY;
+    xmlSetStructuredErrorFunc(&r, validation_error);
+    int ok = n == (xmlNodePtr)d ? xmlValidateDocument(v, d) : xmlValidateElement(v, d, n);
+    xmlSetStructuredErrorFunc(NULL, NULL);
+    xmlFreeValidCtxt(v);
+    if (ok) return 0;
+    if (r.tag_code) { r.code = r.tag_code; r.msg = r.tag_msg; }
+    while (!r.msg.empty() && (r.msg.back() == '\n' || r.msg.back() == '\r')) r.msg.pop_back();
+    if (reason) *reason = r.msg;
+    switch (r.code) {   /* MSXML's validation error codes (E_XML_* in Wine's msxml_private.h) */
+    case XML_DTD_UNKNOWN_ELEM: return (LONG)0xC00CE00D;      /* element undeclared */
+    case XML_DTD_UNKNOWN_ID: return (LONG)0xC00CE00E;        /* IDREF target not found */
+    case XML_DTD_NOT_EMPTY: return (LONG)0xC00CE011;         /* EMPTY element has content */
+    case XML_DTD_ROOT_NAME: return (LONG)0xC00CE013;         /* root name does not match DOCTYPE */
+    case XML_DTD_CONTENT_MODEL: return (LONG)0xC00CE014;     /* invalid content */
+    case XML_DTD_UNKNOWN_ATTRIBUTE: return (LONG)0xC00CE015; /* attribute not declared */
+    case XML_DTD_ATTRIBUTE_VALUE: case XML_DTD_ATTRIBUTE_DEFAULT: return (LONG)0xC00CE016;
+    case XML_DTD_NOT_PCDATA: return (LONG)0xC00CE018;        /* text not allowed */
+    case XML_DTD_MISSING_ATTRIBUTE: return (LONG)0xC00CE020; /* required attribute missing */
+    default: return (LONG)0xC00CE225;                        /* E_XML_INVALID */
+    }
+}
+HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
+{
+    LOCK;
+    if (out) *out = NULL;
+    LONG code = 0; std::string why;
+    HRESULT hr = S_OK;
+    xmlNodePtr x = n == this ? (xmlNodePtr)xdoc : unwrap(n);
+    if (!n) hr = E_POINTER;
+    else if (!x || x->doc != xdoc) hr = E_FAIL;
+    else if (!xmlDocGetRootElement(xdoc)) { code = (LONG)0xC00CE223; why = "The document is not well-formed."; hr = S_FALSE; }   /* E_XML_NOTWF */
+    else if (!xdoc->intSubset && !xdoc->extSubset) { code = (LONG)0xC00CE224; why = "No DTD or schema to validate against."; hr = S_FALSE; }   /* E_XML_NODTD */
+    else if ((code = validate_tree(x, &why))) hr = S_FALSE;
+    if (out) *out = new ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url);
+    return hr;
 }
 HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
 {
@@ -1228,6 +1716,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
     if (ok) *ok = VARIANT_FALSE;
     std::string bytes;
     VARIANT s; tt_VariantInit(&s);
+    if ((src.vt & VT_BYREF) && !src.byref) return E_INVALIDARG;
     if (tt_VariantCopyInd_(&s, &src) < 0) return E_INVALIDARG;
     if (s.vt == VT_BSTR) {
         std::string p = utf8(s.bstrVal);
@@ -1236,11 +1725,8 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
         if (!p.compare(0, 7, "http://") || !p.compare(0, 8, "https://")) {
             err_code = (LONG)0x800C0005; err_reason = "Network loads are not supported."; return S_FALSE;
         }
-        if (!p.compare(0, 8, "file:///")) p = p.substr(8); else if (!p.compare(0, 7, "file://")) p = p.substr(7);
-        char *u = tt_win_to_unix(p.c_str());
-        FILE *f = u ? fopen(u, "rb") : NULL;
-        free(u);
-        if (!f) { err_code = (LONG)0x800C0006; err_reason = "The system cannot locate the object specified."; return S_FALSE; }
+        FILE *f = open_url(p);
+        if (!f) { url.clear(); err_code = (LONG)0x800C0006; err_reason = "The system cannot locate the object specified."; return S_FALSE; }
         /* MSXML reads the file through CreateFile, which leaves the last error at 0 on success: WiX's dutil
          * checks GetLastError() after selectNodes (ExitOnLastError), so a stale error from an earlier
          * file probe made Burn's bootstrapper fail to load its localization (bug) */
@@ -1323,20 +1809,240 @@ HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
     return S_OK;
 }
 
-HRESULT create_document(const GUID &iid, void **out)
+template <int V, bool FT> HRESULT create_document(const GUID &iid, void **out)
 {
     Document *d = new Document();
+    d->set_version(V, FT);
     HRESULT hr = d->QueryInterface(iid, out);
     d->Release();
     return hr;
 }
-/* msxml 2.x/3.0 documents select with XSLPattern unless told otherwise */
-HRESULT create_document3(const GUID &iid, void **out)
+
+/* ---- XSLTemplate / XSLProcessor ---- */
+MSX_GUID(IID_XSLTemplate, 0x2933bf93, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
+MSX_GUID(IID_XSLProcessor, 0x2933bf92, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
+struct IXSLProcessor;
+#define M virtual HRESULT WINAPI
+struct IXSLTemplate : IDispatch { M putref_stylesheet(IXMLDOMNode *) = 0; M get_stylesheet(IXMLDOMNode **) = 0; M createProcessor(IXSLProcessor **) = 0; };
+struct IXSLProcessor : IDispatch {
+    M put_input(VARIANT) = 0; M get_input(VARIANT *) = 0; M get_ownerTemplate(IXSLTemplate **) = 0; M setStartMode(BSTR, BSTR) = 0;
+    M get_startMode(BSTR *) = 0; M get_startModeURI(BSTR *) = 0; M put_output(VARIANT) = 0; M get_output(VARIANT *) = 0;
+    M transform(VARIANT_BOOL *) = 0; M reset() = 0; M get_readyState(LONG *) = 0; M addParameter(BSTR, VARIANT, BSTR) = 0;
+    M addObject(IDispatch *, BSTR) = 0; M get_stylesheet(IXMLDOMNode **) = 0;
+};
+#undef M
+#define NO_DISPATCH \
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; } \
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; } \
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; } \
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+
+struct XslTemplate final : IXSLTemplate {
+    LONG refs = 1;
+    IXMLDOMNode *sheet = NULL;            /* the stylesheet node as given (kept alive) */
+    xsltStylesheetPtr compiled = NULL;    /* compiled once, shared by every processor of this template */
+    bool allow_doc_fn = false;
+    void clear() { if (compiled) xslt.free_style(compiled); compiled = NULL; if (sheet) sheet->Release(); sheet = NULL; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_XSLTemplate)) { AddRef(); *out = this; return S_OK; }
+        *out = NULL; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { LOCK; clear(); delete this; } return (ULONG)r; }
+    NO_DISPATCH
+    HRESULT WINAPI putref_stylesheet(IXMLDOMNode *n) override
+    {
+        LOCK;
+        if (!n) { clear(); return S_OK; }   /* NULL resets the template */
+        xmlNodePtr x = unwrap(n);
+        if (!x) return E_FAIL;
+        /* the template is shared between threads: MSXML takes only a FreeThreadedDOMDocument's nodes */
+        Document *owner = (Document *)x->doc->_private;
+        if (!owner || !owner->free_threaded) return E_FAIL;
+        HRESULT hr;
+        xsltStylesheetPtr c = xslt_compile(x, &hr);
+        if (!c) return hr;
+        clear();
+        compiled = c; sheet = n; n->AddRef();
+        allow_doc_fn = owner->allow_doc_fn;
+        return S_OK;
+    }
+    HRESULT WINAPI get_stylesheet(IXMLDOMNode **out) override
+    {
+        LOCK;
+        if (!out) return E_INVALIDARG;
+        *out = sheet; if (sheet) sheet->AddRef();
+        return sheet ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI createProcessor(IXSLProcessor **out) override;
+};
+
+struct XslProcessor final : IXSLProcessor {
+    LONG refs = 1;
+    XslTemplate *tpl;
+    IXMLDOMNode *input = NULL;
+    IUnknown *output = NULL;          /* stream or DOM document given to put_output */
+    BSTR outstr = NULL;               /* the result when no output object is set */
+    std::vector<XslParam> params;
+    std::string mode, mode_uri;
+    LONG state = 0;                   /* READYSTATE_UNINITIALIZED until a transform completes */
+    XslProcessor(XslTemplate *t) : tpl(t) { t->AddRef(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_XSLProcessor)) { AddRef(); *out = this; return S_OK; }
+        *out = NULL; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            if (input) input->Release();
+            if (output) output->Release();
+            tt_SysFreeString(outstr);
+            tpl->Release();
+            delete this;
+        }
+        return (ULONG)r;
+    }
+    NO_DISPATCH
+    HRESULT WINAPI put_input(VARIANT v) override
+    {
+        VARIANT s; tt_VariantInit(&s);
+        if (tt_VariantCopyInd_(&s, &v) < 0) return E_INVALIDARG;
+        IXMLDOMNode *n = NULL;
+        HRESULT hr;
+        if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) hr = s.punkVal->QueryInterface(IID_Node, (void **)&n);
+        else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
+            Document *d = new Document();
+            VARIANT_BOOL ok = VARIANT_FALSE;
+            hr = d->load(s, &ok);
+            if (hr == S_OK) { n = d; d->AddRef(); }
+            else if (hr == S_FALSE) hr = E_FAIL;
+            d->Release();
+        }
+        tt_VariantClear(&s);
+        if (hr < 0) return hr;
+        LOCK;
+        if (input) input->Release();
+        input = n;
+        return S_OK;
+    }
+    HRESULT WINAPI get_input(VARIANT *v) override
+    {
+        if (!v) return E_INVALIDARG;
+        LOCK;
+        tt_VariantInit(v);
+        if (input) { v->vt = VT_DISPATCH; v->pdispVal = input; input->AddRef(); }
+        return S_OK;
+    }
+    HRESULT WINAPI get_ownerTemplate(IXSLTemplate **out) override { if (!out) return E_INVALIDARG; *out = tpl; tpl->AddRef(); return S_OK; }
+    HRESULT WINAPI setStartMode(BSTR m, BSTR uri) override
+    {
+        /* libxslt has no API for an initial mode: only the default mode is supported */
+        LOCK;
+        std::string mm = utf8(m), uu = utf8(uri);
+        if (!mm.empty()) return E_NOTIMPL;
+        mode = mm; mode_uri = uu;
+        return S_OK;
+    }
+    HRESULT WINAPI get_startMode(BSTR *out) override { if (!out) return E_INVALIDARG; LOCK; *out = bstr8n(mode); return S_OK; }
+    HRESULT WINAPI get_startModeURI(BSTR *out) override { if (!out) return E_INVALIDARG; LOCK; *out = bstr8n(mode_uri); return S_OK; }
+    HRESULT WINAPI put_output(VARIANT v) override
+    {
+        IUnknown *o = NULL;
+        if (v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) {
+            if (v.punkVal) {
+                void *p = NULL;
+                LOCK;
+                if (our_document(v.punkVal)) { p = v.punkVal; v.punkVal->AddRef(); }
+                else if (v.punkVal->QueryInterface(IID_IStream_, &p) < 0 && v.punkVal->QueryInterface(IID_ISequentialStream_, &p) < 0) return E_FAIL;
+                o = (IUnknown *)p;
+            }
+        } else if (v.vt != VT_EMPTY) return E_FAIL;
+        LOCK;
+        if (output) output->Release();
+        output = o;
+        return S_OK;
+    }
+    HRESULT WINAPI get_output(VARIANT *v) override
+    {
+        if (!v) return E_INVALIDARG;
+        LOCK;
+        tt_VariantInit(v);
+        if (output) { v->vt = VT_UNKNOWN; v->punkVal = output; output->AddRef(); }
+        else if (outstr) { v->vt = VT_BSTR; v->bstrVal = tt_SysAllocStringLen(outstr, tt_SysStringLen(outstr)); }
+        return S_OK;
+    }
+    HRESULT WINAPI transform(VARIANT_BOOL *ok) override
+    {
+        if (!ok) return E_INVALIDARG;
+        *ok = VARIANT_FALSE;
+        LOCK;
+        if (!tpl->compiled || !input) return E_FAIL;
+        xmlNodePtr in = unwrap(input);
+        if (!in) return E_FAIL;
+        HRESULT hr;
+        ISequentialStream_ *st = NULL;
+        if (Document *out_doc = output ? our_document(output) : NULL) {
+            BSTR s = NULL;
+            hr = xslt_transform(tpl->compiled, in, tpl->allow_doc_fn, params, &s, NULL);
+            if (hr >= 0) { VARIANT_BOOL b; hr = out_doc->loadXML(s, &b); }
+            tt_SysFreeString(s);
+        } else if (output && output->QueryInterface(IID_ISequentialStream_, (void **)&st) >= 0) {
+            hr = xslt_transform(tpl->compiled, in, tpl->allow_doc_fn, params, NULL, st);
+            st->Release();
+        } else {
+            BSTR s = NULL;
+            hr = xslt_transform(tpl->compiled, in, tpl->allow_doc_fn, params, &s, NULL);
+            if (hr >= 0) { tt_SysFreeString(outstr); outstr = s; } else tt_SysFreeString(s);
+        }
+        if (hr >= 0) { state = 4; *ok = VARIANT_TRUE; }
+        return hr < 0 ? hr : S_OK;
+    }
+    HRESULT WINAPI reset() override { LOCK; tt_SysFreeString(outstr); outstr = NULL; state = 0; return S_OK; }
+    HRESULT WINAPI get_readyState(LONG *s) override { if (!s) return E_INVALIDARG; *s = state; return S_OK; }
+    HRESULT WINAPI addParameter(BSTR name, VARIANT v, BSTR uri) override
+    {
+        std::string n = utf8(name);
+        if (n.empty()) return E_INVALIDARG;
+        if (uri && *uri) return E_NOTIMPL;   /* namespaced parameters */
+        VARIANT s; tt_VariantInit(&s);
+        if (tt_VariantCopyInd_(&s, &v) < 0) return E_INVALIDARG;
+        LOCK;
+        size_t i = 0;
+        while (i < params.size() && params[i].name != n) i++;
+        if (s.vt == VT_EMPTY || s.vt == VT_NULL) {   /* removes the parameter */
+            if (i < params.size()) params.erase(params.begin() + i);
+            return S_OK;
+        }
+        std::string e;
+        bool ok = xpath_literal(s, e);
+        tt_VariantClear(&s);
+        if (!ok) return E_NOTIMPL;   /* node and node-list parameters */
+        if (i < params.size()) params[i].expr = e; else params.push_back({ n, e });
+        return S_OK;
+    }
+    HRESULT WINAPI addObject(IDispatch *, BSTR) override { return E_NOTIMPL; }   /* needs script extension objects */
+    HRESULT WINAPI get_stylesheet(IXMLDOMNode **out) override { return tpl->get_stylesheet(out); }
+};
+HRESULT WINAPI XslTemplate::createProcessor(IXSLProcessor **out)
 {
-    Document *d = new Document();
-    d->sel_lang = "XSLPattern";
-    HRESULT hr = d->QueryInterface(iid, out);
-    d->Release();
+    if (!out) return E_INVALIDARG;
+    LOCK;
+    *out = NULL;
+    if (!compiled) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */   /* no stylesheet yet */
+    *out = new XslProcessor(this);
+    return S_OK;
+}
+HRESULT create_xsl_template(const GUID &iid, void **out)
+{
+    XslTemplate *t = new XslTemplate();
+    HRESULT hr = t->QueryInterface(iid, out);
+    t->Release();
     return hr;
 }
 
@@ -1344,20 +2050,26 @@ HRESULT create_document3(const GUID &iid, void **out)
 
 /* ------------------------------------------------------------------ class registration */
 
-#define DOC_CLSID(tag, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, msx::create_document)
-#define DOC3_CLSID(tag, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, msx::create_document3)
-DOC3_CLSID(DOMDocument_old, 0x2933bf90, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);          /* Microsoft.XMLDOM */
-DOC3_CLSID(FreeThreaded_old, 0x2933bf91, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
-DOC3_CLSID(DOMDocument, 0xf6d90f11, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);              /* Msxml2.DOMDocument */
-DOC3_CLSID(FreeThreaded, 0xf6d90f12, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);
-DOC3_CLSID(DOMDocument26, 0xf5078f1b, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC3_CLSID(FreeThreaded26, 0xf5078f1c, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC3_CLSID(DOMDocument30, 0xf5078f32, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC3_CLSID(FreeThreaded30, 0xf5078f33, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC_CLSID(DOMDocument40, 0x88d969c0, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
-DOC_CLSID(FreeThreaded40, 0x88d969c1, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
-DOC_CLSID(DOMDocument60, 0x88d96a05, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
-DOC_CLSID(FreeThreaded60, 0x88d96a06, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+#define DOC_CLSID(tag, v, ft, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, (msx::create_document<v, ft>))
+DOC_CLSID(DOMDocument_old, 3, false, 0x2933bf90, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);          /* Microsoft.XMLDOM */
+DOC_CLSID(FreeThreaded_old, 3, true, 0x2933bf91, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
+DOC_CLSID(DOMDocument, 3, false, 0xf6d90f11, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);              /* Msxml2.DOMDocument */
+DOC_CLSID(FreeThreaded, 3, true, 0xf6d90f12, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);
+DOC_CLSID(DOMDocument26, 3, false, 0xf5078f1b, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC_CLSID(FreeThreaded26, 3, true, 0xf5078f1c, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC_CLSID(DOMDocument30, 3, false, 0xf5078f32, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC_CLSID(FreeThreaded30, 3, true, 0xf5078f33, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC_CLSID(DOMDocument40, 4, false, 0x88d969c0, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+DOC_CLSID(FreeThreaded40, 4, true, 0x88d969c1, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+DOC_CLSID(DOMDocument60, 6, false, 0x88d96a05, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+DOC_CLSID(FreeThreaded60, 6, true, 0x88d96a06, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+
+#define XSL_CLSID(tag, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, msx::create_xsl_template)
+XSL_CLSID(XSLTemplate, 0x2933bf94, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
+XSL_CLSID(XSLTemplate26, 0xf5078f21, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+XSL_CLSID(XSLTemplate30, 0xf5078f36, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+XSL_CLSID(XSLTemplate40, 0x88d969c3, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+XSL_CLSID(XSLTemplate60, 0x88d96a08, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
 
 /* ProgIDs for CLSIDFromProgID (ole32) */
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
@@ -1376,6 +2088,11 @@ __attribute__((constructor)) static void msxml_progids(void)
     tt_com_register_progid("Msxml2.FreeThreadedDOMDocument.4.0", &CLSID_FreeThreaded40);
     tt_com_register_progid("Msxml2.DOMDocument.6.0", &CLSID_DOMDocument60);
     tt_com_register_progid("Msxml2.FreeThreadedDOMDocument.6.0", &CLSID_FreeThreaded60);
+    tt_com_register_progid("Msxml2.XSLTemplate", &CLSID_XSLTemplate);
+    tt_com_register_progid("Msxml2.XSLTemplate.2.6", &CLSID_XSLTemplate26);
+    tt_com_register_progid("Msxml2.XSLTemplate.3.0", &CLSID_XSLTemplate30);
+    tt_com_register_progid("Msxml2.XSLTemplate.4.0", &CLSID_XSLTemplate40);
+    tt_com_register_progid("Msxml2.XSLTemplate.6.0", &CLSID_XSLTemplate60);
 }
 
 /* msxml3.dll/msxml6.dll are loaded for their class factories; DllGetClassObject reaches the registry above */

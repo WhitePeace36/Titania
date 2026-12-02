@@ -10,6 +10,396 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 static int beq(BSTR b, const WCHAR *w) { int r = b && !wcscmp(b, w); if (!r) printf("  got '%ls', want '%ls'\n", b ? b : L"(null)", w); return r; }
 
+/* ---- helpers for the per-area tests below ---- */
+static const GUID clsid_doc30 = { 0xf5078f32, 0xc551, 0x11d3, { 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21 } };   /* Msxml2.DOMDocument.3.0 */
+static const GUID clsid_ft30 = { 0xf5078f33, 0xc551, 0x11d3, { 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21 } };    /* FreeThreadedDOMDocument.3.0 */
+static IXMLDOMDocument2 *new_doc(const GUID *clsid)
+{
+    IXMLDOMDocument2 *d = NULL;
+    CHECK(CoCreateInstance(clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument2, (void **)&d) == S_OK && d);
+    if (d) IXMLDOMDocument2_put_async(d, VARIANT_FALSE);
+    return d;
+}
+static HRESULT load_str(IXMLDOMDocument2 *d, const WCHAR *xml)
+{
+    BSTR b = SysAllocString(xml); VARIANT_BOOL ok = VARIANT_TRUE;
+    HRESULT hr = IXMLDOMDocument2_loadXML(d, b, &ok);
+    SysFreeString(b);
+    if ((hr == S_OK) != (ok == VARIANT_TRUE)) { printf("  loadXML hr %lx but ok %d\n", hr, ok); fails++; }
+    return hr;
+}
+static LONG parse_code(IXMLDOMDocument2 *d, BSTR *reason)
+{
+    IXMLDOMParseError *pe = NULL; LONG c = 0;
+    if (IXMLDOMDocument2_get_parseError(d, &pe) != S_OK || !pe) return -1;
+    IXMLDOMParseError_get_errorCode(pe, &c);
+    if (reason) IXMLDOMParseError_get_reason(pe, reason);
+    IXMLDOMParseError_Release(pe);
+    return c;
+}
+static HRESULT set_prop(IXMLDOMDocument2 *d, const WCHAR *name, VARIANT v)
+{
+    BSTR n = SysAllocString(name);
+    HRESULT hr = IXMLDOMDocument2_setProperty(d, n, v);
+    SysFreeString(n);
+    return hr;
+}
+static HRESULT get_prop(IXMLDOMDocument2 *d, const WCHAR *name, VARIANT *v)
+{
+    BSTR n = SysAllocString(name);
+    VariantInit(v);
+    HRESULT hr = IXMLDOMDocument2_getProperty(d, n, v);
+    SysFreeString(n);
+    return hr;
+}
+static VARIANT vbool(BOOL b) { VARIANT v; VariantInit(&v); v.vt = VT_BOOL; v.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; return v; }
+static VARIANT vi4(LONG l) { VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = l; return v; }
+static WCHAR *nested(int depth)   /* <a><a>...</a></a> */
+{
+    WCHAR *s = malloc((depth * 7 + 1) * sizeof(WCHAR)), *p = s;
+    for (int i = 0; i < depth; i++) { wcscpy(p, L"<a>"); p += 3; }
+    for (int i = 0; i < depth; i++) { wcscpy(p, L"</a>"); p += 4; }
+    *p = 0;
+    return s;
+}
+
+/* second-level properties: per-version defaults, round trips, unknown names, and their effect on parsing */
+static void test_properties(void)
+{
+    IXMLDOMDocument2 *d3 = new_doc(&clsid_doc30), *d6 = new_doc(&CLSID_DOMDocument60);
+    VARIANT v;
+    if (!d3 || !d6) return;
+    /* defaults (MSDN second-level DOM properties) */
+    CHECK(get_prop(d3, L"ProhibitDTD", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
+    CHECK(get_prop(d6, L"ProhibitDTD", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE);
+    CHECK(get_prop(d3, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE);
+    CHECK(get_prop(d6, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
+    CHECK(get_prop(d6, L"AllowXsltScript", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
+    CHECK(get_prop(d3, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 0);
+    CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 256);
+    CHECK(get_prop(d6, L"NormalizeAttributeValues", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
+    CHECK(get_prop(d6, L"maxelementdepth", &v) == S_OK && v.vt == VT_I4);   /* names are case-insensitive */
+    /* 4.0+ only */
+    CHECK(get_prop(d3, L"ValidateOnParse", &v) == E_FAIL && v.vt == VT_EMPTY);
+    CHECK(set_prop(d3, L"ValidateOnParse", vbool(FALSE)) == E_FAIL);
+    CHECK(get_prop(d6, L"ValidateOnParse", &v) == S_OK && v.vt == VT_BOOL);
+    /* unknown names, NULL out */
+    CHECK(get_prop(d6, L"NoSuchProperty", &v) == E_FAIL && v.vt == VT_EMPTY);
+    CHECK(set_prop(d6, L"NoSuchProperty", vbool(TRUE)) == E_FAIL);
+    BSTR n = SysAllocString(L"ProhibitDTD");
+    CHECK(IXMLDOMDocument2_getProperty(d6, n, NULL) == E_INVALIDARG);
+    SysFreeString(n);
+    /* round trips; values convert through VariantChangeType */
+    CHECK(set_prop(d6, L"MaxElementDepth", vi4(32)) == S_OK);
+    CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 32);
+    CHECK(set_prop(d6, L"MaxElementDepth", vi4(-1)) == E_FAIL);
+    CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.lVal == 32);   /* unchanged */
+    CHECK(set_prop(d6, L"AllowDocumentFunction", vi4(1)) == S_OK);
+    CHECK(get_prop(d6, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE);
+    /* SelectionNamespaces: malformed values are rejected and leave the old value */
+    VARIANT ns; VariantInit(&ns); ns.vt = VT_BSTR;
+    ns.bstrVal = SysAllocString(L"xmlns:a='urn:a'  xmlns:b=\"urn:b\"");
+    CHECK(set_prop(d6, L"SelectionNamespaces", ns) == S_OK); VariantClear(&ns);
+    ns.vt = VT_BSTR; ns.bstrVal = SysAllocString(L"xmlns:c=urn:c");
+    CHECK(set_prop(d6, L"SelectionNamespaces", ns) == E_FAIL); VariantClear(&ns);
+    ns.vt = VT_BSTR; ns.bstrVal = SysAllocString(L"foo:c='urn:c'");
+    CHECK(set_prop(d6, L"SelectionNamespaces", ns) == E_FAIL); VariantClear(&ns);
+    CHECK(get_prop(d6, L"SelectionNamespaces", &v) == S_OK && v.vt == VT_BSTR && beq(v.bstrVal, L"xmlns:a='urn:a'  xmlns:b=\"urn:b\"")); VariantClear(&v);
+    CHECK(set_prop(d6, L"SelectionLanguage", vi4(1)) == E_FAIL);   /* "1" is no language */
+
+    /* ProhibitDTD: 6.0 refuses a DOCTYPE (also an entity bomb), 3.0 takes it */
+    static const WCHAR dtd[] = L"<!DOCTYPE r [<!ELEMENT r (#PCDATA)><!ENTITY e \"x\">]><r>&e;</r>";
+    BSTR why = NULL;
+    CHECK(load_str(d6, dtd) == S_FALSE);
+    CHECK(parse_code(d6, &why) != 0 && why && wcsstr(why, L"DTD is prohibited")); SysFreeString(why);
+    CHECK(set_prop(d6, L"ProhibitDTD", vbool(FALSE)) == S_OK && load_str(d6, dtd) == S_OK);
+    CHECK(load_str(d3, dtd) == S_OK);
+    CHECK(set_prop(d6, L"ProhibitDTD", vbool(TRUE)) == S_OK);
+
+    /* MaxElementDepth: 6.0 allows 256 levels by default; 3.0 has no limit (libxml2's own 256-level
+     * default used to reject deeper 3.0 documents - bug) */
+    CHECK(set_prop(d6, L"MaxElementDepth", vi4(256)) == S_OK);
+    WCHAR *x256 = nested(256), *x257 = nested(257), *x1500 = nested(1500);
+    CHECK(load_str(d6, x256) == S_OK);
+    CHECK(load_str(d6, x257) == S_FALSE && parse_code(d6, NULL) != 0);
+    CHECK(load_str(d3, x1500) == S_OK);
+    CHECK(set_prop(d6, L"MaxElementDepth", vi4(0)) == S_OK && load_str(d6, x1500) == S_OK);
+    CHECK(set_prop(d6, L"MaxElementDepth", vi4(2)) == S_OK && load_str(d6, L"<a><b/></a>") == S_OK && load_str(d6, L"<a><b><c/></b></a>") == S_FALSE);
+    free(x256); free(x257); free(x1500);
+
+    /* billion laughs: 3.0 takes DTDs, so entity expansion must stay bounded (libxml2's amplification
+     * limit rejects the document) */
+    static const WCHAR lol[] = L"<!DOCTYPE l [<!ENTITY a \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\">"
+        L"<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\">"
+        L"<!ENTITY d \"&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;\"><!ENTITY e \"&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;\">"
+        L"<!ENTITY f \"&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;\"><!ENTITY g \"&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;\">"
+        L"<!ENTITY h \"&g;&g;&g;&g;&g;&g;&g;&g;&g;&g;\"><!ENTITY i \"&h;&h;&h;&h;&h;&h;&h;&h;&h;&h;\">]><l>&i;</l>";
+    CHECK(IXMLDOMDocument2_put_validateOnParse(d3, VARIANT_FALSE) == S_OK);
+    HRESULT hr = load_str(d3, lol);
+    if (hr == S_OK) {   /* if it loads, reading the text must not expand 4e9 characters */
+        BSTR t = NULL;
+        IXMLDOMDocument2_get_text(d3, &t);
+        CHECK(SysStringLen(t) < 100000000);
+        SysFreeString(t);
+    } else CHECK(hr == S_FALSE && parse_code(d3, NULL) != 0);
+    IXMLDOMDocument2_Release(d3); IXMLDOMDocument2_Release(d6);
+}
+
+/* validate/validateNode and validateOnParse against a DTD */
+static void test_validate(void)
+{
+    IXMLDOMDocument2 *d = new_doc(&clsid_doc30);
+    IXMLDOMParseError *pe = NULL; LONG code = -1;
+    if (!d) return;
+    /* empty document: not well-formed */
+    CHECK(IXMLDOMDocument2_validate(d, NULL) == S_FALSE);
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE223);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    /* no DTD */
+    CHECK(load_str(d, L"<a/>") == S_OK);
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE224);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    /* valid */
+    static const WCHAR good[] = L"<!DOCTYPE a [<!ELEMENT a (b)*><!ELEMENT b EMPTY><!ATTLIST b id CDATA #REQUIRED>]><a><b id=\"1\"/></a>";
+    static const WCHAR undeclared[] = L"<!DOCTYPE a [<!ELEMENT a (b)*><!ELEMENT b EMPTY>]><a><c/></a>";
+    static const WCHAR noattr[] = L"<!DOCTYPE a [<!ELEMENT a (b)*><!ELEMENT b EMPTY><!ATTLIST b id CDATA #REQUIRED>]><a><b/></a>";
+    CHECK(load_str(d, good) == S_OK);
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_OK && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_FALSE && code == 0);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    /* validateOnParse (default on): an invalid document does not load */
+    CHECK(load_str(d, undeclared) == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE00D);
+    CHECK(load_str(d, noattr) == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE020);
+    /* with it off the document loads and validate() reports the problem */
+    CHECK(IXMLDOMDocument2_put_validateOnParse(d, VARIANT_FALSE) == S_OK);
+    CHECK(load_str(d, undeclared) == S_OK);
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE00D);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    /* validateNode: NULL node, a node of another document */
+    IXMLDOMDocument3 *d3 = NULL;
+    CHECK(IXMLDOMDocument2_QueryInterface(d, &IID_IXMLDOMDocument3, (void **)&d3) == S_OK);
+    CHECK(IXMLDOMDocument3_validateNode(d3, NULL, &pe) == E_POINTER);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    IXMLDOMDocument2 *other = new_doc(&clsid_doc30);
+    IXMLDOMElement *oe = NULL;
+    CHECK(load_str(other, L"<z/>") == S_OK && IXMLDOMDocument2_get_documentElement(other, &oe) == S_OK);
+    CHECK(IXMLDOMDocument3_validateNode(d3, (IXMLDOMNode *)oe, NULL) == E_FAIL);
+    IXMLDOMElement_Release(oe); IXMLDOMDocument2_Release(other); IXMLDOMDocument3_Release(d3);
+    IXMLDOMDocument2_Release(d);
+}
+
+/* load(): URL forms, escapes, bad VARIANTs, encodings and error codes */
+static void test_load_paths(void)
+{
+    IXMLDOMDocument2 *d = new_doc(&clsid_doc30);
+    char tmp[MAX_PATH], path[MAX_PATH], url[MAX_PATH + 16];
+    WCHAR w[MAX_PATH + 16];
+    VARIANT v; VARIANT_BOOL ok;
+    if (!d) return;
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(path, sizeof path, "%smsxml load test.xml", tmp);
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    static const char body[] = "<?xml version=\"1.0\" encoding=\"Windows-1252\"?><r>\xe4</r>";
+    DWORD wr; WriteFile(h, body, sizeof body - 1, &wr, NULL); CloseHandle(h);
+    const char *forms[] = { "%s", "file://%s", "file:///%s", "file:/%s", "FILE:%s" };
+    for (int i = 0; i < 5; i++) {
+        snprintf(url, sizeof url, forms[i], path);
+        for (int pass = 0; pass < 2; pass++) {   /* backslashes, then forward slashes */
+            if (pass) for (char *c = url; *c; c++) if (*c == '\\') *c = '/';
+            MultiByteToWideChar(CP_ACP, 0, url, -1, w, MAX_PATH + 16);
+            VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(w); ok = VARIANT_FALSE;
+            HRESULT hr = IXMLDOMDocument2_load(d, v, &ok);
+            if (hr != S_OK || ok != VARIANT_TRUE) { printf("  load(%s) = %lx\n", url, hr); fails++; }
+            BSTR t = NULL;   /* the Windows-1252 byte arrives as U+00E4 */
+            CHECK(IXMLDOMDocument2_get_text(d, &t) == S_OK && t && t[0] == 0xe4 && !t[1]); SysFreeString(t);
+            VariantClear(&v);
+        }
+    }
+    /* %20 escapes stand for the space in the name */
+    snprintf(url, sizeof url, "%smsxml%%20load%%20test.xml", tmp);
+    MultiByteToWideChar(CP_ACP, 0, url, -1, w, MAX_PATH + 16);
+    VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(w);
+    CHECK(IXMLDOMDocument2_load(d, v, &ok) == S_OK && ok == VARIANT_TRUE);
+    /* VT_BSTR|VT_BYREF, and a NULL reference (crashed - bug) */
+    VARIANT r; VariantInit(&r); r.vt = VT_BSTR | VT_BYREF; r.pbstrVal = &v.bstrVal;
+    CHECK(IXMLDOMDocument2_load(d, r, &ok) == S_OK && ok == VARIANT_TRUE);
+    r.pbstrVal = NULL; ok = VARIANT_TRUE;
+    CHECK(IXMLDOMDocument2_load(d, r, &ok) == E_INVALIDARG && ok == VARIANT_FALSE);
+    VariantClear(&v);
+    r.vt = VT_UNKNOWN; r.punkVal = NULL;
+    CHECK(IXMLDOMDocument2_load(d, r, &ok) == E_INVALIDARG && ok == VARIANT_FALSE);
+    /* a missing file; get_url is S_FALSE/NULL after a failed load */
+    VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"C:\\no\\such\\file.xml");
+    CHECK(IXMLDOMDocument2_load(d, v, &ok) == S_FALSE && ok == VARIANT_FALSE);
+    BSTR u = (BSTR)1;
+    CHECK(IXMLDOMDocument2_get_url(d, &u) == S_FALSE && u == NULL);
+    VariantClear(&v);
+    DeleteFileA(path);
+    /* bytes: UTF-16 without a byte order mark is not taken; with one it is */
+    static const WCHAR u16[] = L"\xfeff<r>x</r>";
+    SAFEARRAY *sa = SafeArrayCreateVector(VT_UI1, 0, sizeof u16 - 2);
+    memcpy(sa->pvData, u16, sizeof u16 - 2);
+    VariantInit(&v); v.vt = VT_ARRAY | VT_UI1; v.parray = sa;
+    CHECK(IXMLDOMDocument2_load(d, v, &ok) == S_OK && ok == VARIANT_TRUE);
+    memcpy(sa->pvData, u16 + 1, sizeof u16 - 4); sa->rgsabound[0].cElements = sizeof u16 - 4;
+    CHECK(IXMLDOMDocument2_load(d, v, &ok) == S_FALSE && ok == VARIANT_FALSE && parse_code(d, NULL) == (LONG)0xC00CE556);
+    VariantClear(&v);
+    /* error codes: text at the top level, no root, mismatched end tag, duplicate attribute */
+    CHECK(load_str(d, L"no xml content here") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE556);
+    CHECK(load_str(d, L"") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE558);
+    CHECK(load_str(d, L"<a></b>") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE56D);
+    CHECK(load_str(d, L"<a x='1' x='2'/>") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE554);
+    BSTR why = NULL;
+    CHECK(load_str(d, L"<a>") == S_FALSE && parse_code(d, &why) != 0 && why && SysStringLen(why) > 2 && why[SysStringLen(why) - 1] == '\n');
+    SysFreeString(why);
+    IXMLDOMDocument2_Release(d);
+}
+
+/* XSLT: transformNode, transformNodeToObject, XSLTemplate/XSLProcessor */
+static const WCHAR xsl_items[] =
+    L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+    L"<xsl:output method=\"xml\" omit-xml-declaration=\"yes\"/><xsl:param name=\"p\" select=\"'none'\"/>"
+    L"<xsl:template match=\"/\"><out p=\"{$p}\"><xsl:for-each select=\"r/i\"><xsl:sort select=\"@k\"/><v><xsl:value-of select=\"@k\"/></v></xsl:for-each></out></xsl:template>"
+    L"</xsl:stylesheet>";
+static const WCHAR xml_items[] = L"<r><i k=\"b\"/><i k=\"a\"/><i k=\"\x00e4\"/></r>";
+static void test_xslt(void)
+{
+    IXMLDOMDocument2 *xml = new_doc(&CLSID_DOMDocument60), *xsl = new_doc(&CLSID_DOMDocument60), *ft = new_doc(&CLSID_FreeThreadedDOMDocument60);
+    BSTR s = NULL;
+    if (!xml || !xsl || !ft) return;
+    CHECK(load_str(xml, xml_items) == S_OK && load_str(xsl, xsl_items) == S_OK && load_str(ft, xsl_items) == S_OK);
+    /* transformNode: sorted, non-ASCII survives, no declaration */
+    HRESULT hr = IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)xsl, &s);
+    if (hr == E_NOTIMPL) { printf("  (no libxslt on this host: XSLT checks skipped)\n"); goto done; }
+    CHECK(hr == S_OK && beq(s, L"<out p=\"none\"><v>a</v><v>b</v><v>\x00e4</v></out>")); SysFreeString(s); s = NULL;
+    /* failing cases */
+    CHECK(IXMLDOMDocument2_transformNode(xml, NULL, &s) == E_INVALIDARG);
+    CHECK(IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)xsl, NULL) == E_INVALIDARG);
+    s = (BSTR)1;
+    CHECK(IXMLDOMDocument2_transformNode(xsl, (IXMLDOMNode *)xml, &s) == E_FAIL && s == NULL);   /* <r> is no stylesheet */
+    {   /* text output, the default encoding declaration in a stream, msxsl:node-set */
+        IXMLDOMDocument2 *t = new_doc(&CLSID_DOMDocument60);
+        CHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" xmlns:msxsl=\"urn:schemas-microsoft-com:xslt\">"
+            L"<xsl:output method=\"text\"/><xsl:variable name=\"v\"><x>1</x><x>2</x></xsl:variable>"
+            L"<xsl:template match=\"/\">n=<xsl:value-of select=\"count(msxsl:node-set($v)/x)\"/>;<xsl:value-of select=\"r/i[1]/@k\"/></xsl:template></xsl:stylesheet>") == S_OK);
+        CHECK(IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)t, &s) == S_OK && beq(s, L"n=2;b")); SysFreeString(s); s = NULL;
+        IXMLDOMDocument2_Release(t);
+        t = new_doc(&CLSID_DOMDocument60);
+        CHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><o/></xsl:template></xsl:stylesheet>") == S_OK);
+        IStream *st = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
+        VARIANT o; VariantInit(&o); o.vt = VT_UNKNOWN; o.punkVal = (IUnknown *)st;
+        CHECK(IXMLDOMDocument2_transformNodeToObject(xml, (IXMLDOMNode *)t, o) == S_OK);
+        HGLOBAL hg; GetHGlobalFromStream(st, &hg);
+        STATSTG stat; IStream_Stat(st, &stat, STATFLAG_NONAME);
+        const WCHAR *p = GlobalLock(hg);
+        /* UTF-16 with a byte order mark and an encoding attribute (MSXML's default output encoding) */
+        CHECK(stat.cbSize.QuadPart > 4 && p[0] == 0xfeff && !wcsncmp(p + 1, L"<?xml version=\"1.0\" encoding=\"UTF-16\"?><o/>", 43));
+        GlobalUnlock(hg);
+        IStream_Release(st);
+        /* into a document */
+        IXMLDOMDocument2 *dst = new_doc(&CLSID_DOMDocument60);
+        o.vt = VT_DISPATCH; o.pdispVal = (IDispatch *)dst;
+        CHECK(IXMLDOMDocument2_transformNodeToObject(xml, (IXMLDOMNode *)t, o) == S_OK);
+        IXMLDOMElement *e = NULL;
+        CHECK(IXMLDOMDocument2_get_documentElement(dst, &e) == S_OK && e && IXMLDOMElement_get_tagName(e, &s) == S_OK && beq(s, L"o"));
+        SysFreeString(s); s = NULL; if (e) IXMLDOMElement_Release(e);
+        IXMLDOMDocument2_Release(dst);
+        /* bad outputs */
+        o.vt = VT_UNKNOWN; o.punkVal = NULL;
+        CHECK(IXMLDOMDocument2_transformNodeToObject(xml, (IXMLDOMNode *)t, o) == E_INVALIDARG);
+        o.vt = VT_BSTR; o.bstrVal = NULL;
+        CHECK(IXMLDOMDocument2_transformNodeToObject(xml, (IXMLDOMNode *)t, o) == E_INVALIDARG);
+        o.vt = VT_UNKNOWN; o.punkVal = (IUnknown *)xml;
+        CHECK(IXMLDOMDocument2_transformNodeToObject(xml, NULL, o) == E_INVALIDARG);
+        IXMLDOMDocument2_Release(t);
+    }
+    {   /* document(): off for 6.0 stylesheets unless AllowDocumentFunction; xsl:document never writes files */
+        char tmp[MAX_PATH], side[MAX_PATH], out[MAX_PATH]; WCHAR xslw[2048];
+        GetTempPathA(MAX_PATH, tmp);
+        snprintf(side, sizeof side, "%smsxml_side.xml", tmp);
+        snprintf(out, sizeof out, "%smsxml_written.xml", tmp);
+        HANDLE h = CreateFileA(side, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+        WriteFile(h, "<s>side</s>", 11, &w, NULL); CloseHandle(h);
+        DeleteFileA(out);
+        for (char *c = side; *c; c++) if (*c == '\\') *c = '/';
+        for (char *c = out; *c; c++) if (*c == '\\') *c = '/';
+        swprintf(xslw, 2048, L"<xsl:stylesheet version=\"1.1\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:output method=\"text\"/>"
+            L"<xsl:template match=\"/\">[<xsl:value-of select=\"document('file:///%hs')/s\"/>]<xsl:document href=\"file:///%hs\">x</xsl:document></xsl:template></xsl:stylesheet>", side, out);
+        IXMLDOMDocument2 *t = new_doc(&CLSID_DOMDocument60);
+        CHECK(load_str(t, xslw) == S_OK);
+        hr = IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)t, &s);
+        CHECK(FAILED(hr) || (s && !wcsstr(s, L"side"))); SysFreeString(s); s = NULL;
+        CHECK(set_prop(t, L"AllowDocumentFunction", vbool(TRUE)) == S_OK);
+        hr = IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)t, &s);
+        CHECK(FAILED(hr) || (s && wcsstr(s, L"[side]"))); SysFreeString(s); s = NULL;
+        CHECK(GetFileAttributesA(out) == INVALID_FILE_ATTRIBUTES);   /* nothing written */
+        IXMLDOMDocument2_Release(t);
+        DeleteFileA(side); DeleteFileA(out);
+    }
+    {   /* runaway template recursion fails instead of overflowing the stack */
+        IXMLDOMDocument2 *t = new_doc(&CLSID_DOMDocument60);
+        CHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            L"<xsl:template name=\"f\"><xsl:param name=\"n\"/><xsl:call-template name=\"f\"><xsl:with-param name=\"n\" select=\"$n+1\"/></xsl:call-template></xsl:template>"
+            L"<xsl:template match=\"/\"><xsl:call-template name=\"f\"><xsl:with-param name=\"n\" select=\"0\"/></xsl:call-template></xsl:template></xsl:stylesheet>") == S_OK);
+        s = (BSTR)1;
+        CHECK(IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)t, &s) == E_FAIL && s == NULL);
+        IXMLDOMDocument2_Release(t);
+    }
+    {   /* XSLTemplate + XSLProcessor */
+        IXSLTemplate *tpl = NULL; IXSLProcessor *proc = NULL; VARIANT v; VARIANT_BOOL ok;
+        CHECK(CoCreateInstance(&CLSID_XSLTemplate60, NULL, CLSCTX_INPROC_SERVER, &IID_IXSLTemplate, (void **)&tpl) == S_OK && tpl);
+        if (!tpl) goto done;
+        CHECK(IXSLTemplate_putref_stylesheet(tpl, NULL) == S_OK);   /* resets */
+        CHECK(IXSLTemplate_putref_stylesheet(tpl, (IXMLDOMNode *)xsl) == E_FAIL);   /* not free-threaded */
+        CHECK(IXSLTemplate_putref_stylesheet(tpl, (IXMLDOMNode *)xml) == E_FAIL);
+        CHECK(IXSLTemplate_createProcessor(tpl, &proc) != S_OK && !proc);      /* no stylesheet yet */
+        CHECK(IXSLTemplate_putref_stylesheet(tpl, (IXMLDOMNode *)ft) == S_OK);
+        CHECK(IXSLTemplate_createProcessor(tpl, NULL) == E_INVALIDARG);
+        CHECK(IXSLTemplate_createProcessor(tpl, &proc) == S_OK && proc);
+        if (!proc) { IXSLTemplate_Release(tpl); goto done; }
+        CHECK(IXSLProcessor_get_input(proc, &v) == S_OK && v.vt == VT_EMPTY);
+        CHECK(IXSLProcessor_transform(proc, NULL) == E_INVALIDARG);
+        CHECK(IXSLProcessor_get_output(proc, NULL) == E_INVALIDARG);
+        VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)xml;
+        CHECK(IXSLProcessor_put_input(proc, v) == S_OK);
+        BSTR pn = SysAllocString(L"p");
+        VARIANT pv; VariantInit(&pv); pv.vt = VT_BSTR; pv.bstrVal = SysAllocString(L"it's \"q\"");
+        CHECK(IXSLProcessor_addParameter(proc, pn, pv, NULL) == S_OK); VariantClear(&pv);
+        CHECK(IXSLProcessor_transform(proc, &ok) == S_OK && ok == VARIANT_TRUE);
+        CHECK(IXSLProcessor_get_output(proc, &v) == S_OK && v.vt == VT_BSTR && beq(v.bstrVal, L"<out p=\"it's &quot;q&quot;\"><v>a</v><v>b</v><v>\x00e4</v></out>"));
+        VariantClear(&v);
+        LONG rs = 0;
+        CHECK(IXSLProcessor_get_readyState(proc, &rs) == S_OK && rs == 4);
+        pv = vi4(7);
+        CHECK(IXSLProcessor_addParameter(proc, pn, pv, NULL) == S_OK && IXSLProcessor_transform(proc, &ok) == S_OK);
+        CHECK(IXSLProcessor_get_output(proc, &v) == S_OK && v.vt == VT_BSTR && wcsstr(v.bstrVal, L"p=\"7\"")); VariantClear(&v);
+        VariantInit(&pv);   /* VT_EMPTY removes it */
+        CHECK(IXSLProcessor_addParameter(proc, pn, pv, NULL) == S_OK && IXSLProcessor_transform(proc, &ok) == S_OK);
+        CHECK(IXSLProcessor_get_output(proc, &v) == S_OK && v.vt == VT_BSTR && wcsstr(v.bstrVal, L"p=\"none\"")); VariantClear(&v);
+        SysFreeString(pn);
+        /* input from a path that does not exist */
+        VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"C:\\no\\such.xml");
+        CHECK(FAILED(IXSLProcessor_put_input(proc, v))); VariantClear(&v);
+        /* output to a document, then reset to none */
+        IXMLDOMDocument2 *dst = new_doc(&CLSID_DOMDocument60);
+        VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)dst;
+        CHECK(IXSLProcessor_put_output(proc, v) == S_OK && IXSLProcessor_transform(proc, &ok) == S_OK && ok == VARIANT_TRUE);
+        CHECK(IXMLDOMDocument2_get_xml(dst, &s) == S_OK && s && wcsstr(s, L"<out")); SysFreeString(s); s = NULL;
+        CHECK(IXSLProcessor_get_output(proc, &v) == S_OK && v.vt == VT_UNKNOWN && v.punkVal == (IUnknown *)dst); VariantClear(&v);
+        VariantInit(&v);
+        CHECK(IXSLProcessor_put_output(proc, v) == S_OK);
+        v.vt = VT_I4; v.lVal = 1;
+        CHECK(IXSLProcessor_put_output(proc, v) == E_FAIL);
+        IXMLDOMDocument2_Release(dst);
+        IXSLTemplate *owner = NULL;
+        CHECK(IXSLProcessor_get_ownerTemplate(proc, &owner) == S_OK && owner == tpl); if (owner) IXSLTemplate_Release(owner);
+        IXSLProcessor_Release(proc);
+        IXSLTemplate_Release(tpl);
+    }
+done:
+    IXMLDOMDocument2_Release(xml); IXMLDOMDocument2_Release(xsl); IXMLDOMDocument2_Release(ft);
+}
+
 int main(void)
 {
     CoInitialize(NULL);
@@ -160,6 +550,10 @@ int main(void)
 
     IXMLDOMElement_Release(root);
     IXMLDOMDocument2_Release(doc);
+    test_properties();
+    test_validate();
+    test_load_paths();
+    test_xslt();
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");
     return fails;
