@@ -175,17 +175,22 @@ static struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
  * between loading t->msgq and counting a user. An ended thread's queue is dead_queue: the
  * lookup never makes one for it (a SendMessageCallback reply or a post racing the end of a thread
  * that never had a queue allocated ~240 KB nothing freed). */
-static int q_lookups;
+static int q_lookups __attribute__((aligned(64)));   /* its own cache line: every poster to another thread writes it */
+static char q_lookups_pad[64 - sizeof(int)] __attribute__((unused));
 struct queue_ref {
     struct tt_msgq *q;
-    explicit queue_ref(tt_thread *t)
+    bool held;
+    /* the calling thread's own queue cannot be retired while it runs: no counting (review 99 N1) */
+    explicit queue_ref(tt_thread *t) : held(false)
     {
+        if (tt_thread_has_teb() && tt_current() == t) { q = queue_of(t); return; }
         __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
         q = queue_of(t);
-        if (q != &dead_queue) __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
+        held = q != &dead_queue;
+        if (held) __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
     }
-    ~queue_ref() { if (q != &dead_queue) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); }
+    ~queue_ref() { if (held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); }
     queue_ref(const queue_ref &) = delete;
     queue_ref &operator=(const queue_ref &) = delete;
 };
@@ -806,9 +811,10 @@ static tt_class *find_class(const void *name, bool unicode)
 }
 
 static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);
-static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false);
-/* system classes with a real window procedure (controls.cpp), registered on first use */
-WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style);
+static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false, int fixed = -1);
+/* system classes with a real window procedure (controls.cpp), registered on first use; kind: -1 both
+ * (a window takes its creating API's), else the class's fixed kind (0 ANSI, 1 Unicode) */
+WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind);
 static tt_class *find_or_system_class(const void *name, bool unicode)
 {
     pthread_mutex_lock(&win_lock);
@@ -816,11 +822,11 @@ static tt_class *find_or_system_class(const void *name, bool unicode)
     pthread_mutex_unlock(&win_lock);
     if (c || (uintptr_t)name < 0x10000) return c;
     WCHAR n[128]; class_name_from(name, unicode, n);
-    int extra = 0; UINT style = 0;
-    WNDPROC proc = tt_system_class_proc(n, &extra, &style);
+    int extra = 0, kind = -1; UINT style = 0;
+    WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
     if (!proc) return NULL;
     WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
-    register_class(&wc, true, true);   /* fails harmlessly if another thread won the race */
+    register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
     pthread_mutex_lock(&win_lock);
     c = find_class(n, true);
     pthread_mutex_unlock(&win_lock);
@@ -835,12 +841,14 @@ static WNDPROC class_proc_for(const tt_class *c, bool want)
 }
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
  * another thread in between took the class kind instead of its creating API's) */
-static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual)
+/* fixed: a system class's own kind (0 ANSI, 1 Unicode; -1: the procedure's) */
+static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
 {
     /* a procedure handle (GetWindowLongPtr of the other kind) names the procedure and its kind, which is
      * the class's (review 99 M3: the handle was stored and the first message called it) */
     WNDPROC proc = wc->lpfnWndProc; bool kind = unicode;
-    if (proc_is_handle((const void *)proc) && !proc_from_handle((const void *)proc, &proc, &kind)) { proc = wc->lpfnWndProc; kind = unicode; }
+    /* an unknown handle is refused, as SetClassLongPtr(GCLP_WNDPROC) does (review 99 N3: kept and called) */
+    if (proc_is_handle((const void *)proc) && !proc_from_handle((const void *)proc, &proc, &kind)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     pthread_mutex_lock(&win_lock);
     if (find_class(wc->lpszClassName, unicode)) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_CLASS_ALREADY_EXISTS); return 0; }
     tt_class *c = ((tt_class*)calloc(1, sizeof *c));
@@ -848,7 +856,7 @@ static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual)
     c->atom = next_atom++;
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = wc->hInstance; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
-    c->unicode = kind; c->dual = dual;
+    c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual;
     c->extra = ((uint8_t*)calloc(1, c->cls_extra + 8));
     c->next = classes; classes = c;
     pthread_mutex_unlock(&win_lock);

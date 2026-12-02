@@ -596,6 +596,47 @@ static void test_queue_freed(void)
     MSG m; CHECK(!PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE) || m.message);   /* this thread's queue is alive */
 }
 
+/* "postperf": ns per PostMessage/PostThreadMessage, to the own queue (post + peek pairs) and to another
+ * thread's (bursts of 512 the other thread drains); printed, not checked */
+static DWORD perf_tid; static HANDLE perf_ready, perf_drained; static volatile LONG perf_left;
+static DWORD WINAPI perf_drain(void *p)
+{
+    (void)p; MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    perf_tid = GetCurrentThreadId(); SetEvent(perf_ready);
+    while (GetMessageW(&m, NULL, 0, 0)) if (m.message == WM_USER + 9 && InterlockedDecrement(&perf_left) == 0) SetEvent(perf_drained);
+    return 0;
+}
+static int test_postperf(void)
+{
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    perf_ready = CreateEventW(NULL, FALSE, FALSE, NULL); perf_drained = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, perf_drain, NULL, 0, NULL);
+    WaitForSingleObject(perf_ready, 5000);
+    MSG m;
+    for (int round = 0; round < 5; round++) {
+        int n = 200000;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < n; i++) { PostMessageW(g_hwnd, WM_USER + 9, 0, 0); PeekMessageW(&m, g_hwnd, WM_USER + 9, WM_USER + 9, PM_REMOVE); }
+        QueryPerformanceCounter(&b);
+        double same = (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / n;
+        double cross = 0; int bursts = 200;
+        for (int k = 0; k < bursts; k++) {
+            perf_left = 512;
+            QueryPerformanceCounter(&a);
+            for (int i = 0; i < 512; i++) PostThreadMessageW(perf_tid, WM_USER + 9, 0, 0);
+            QueryPerformanceCounter(&b);
+            cross += (double)(b.QuadPart - a.QuadPart);
+            WaitForSingleObject(perf_drained, 5000);
+        }
+        cross = cross * 1e9 / (double)f.QuadPart / (bursts * 512.0);
+        printf("postperf same-thread post+peek %.1f ns, cross-thread post %.1f ns\n", same, cross);
+    }
+    PostThreadMessageW(perf_tid, WM_QUIT, 0, 0); WaitForSingleObject(th, 5000); CloseHandle(th);
+    printf("MSGQUEUE POSTPERF OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -606,6 +647,7 @@ int main(int argc, char **argv)
     flush();
     ev_send = CreateEventW(NULL, FALSE, FALSE, NULL); ev_ack = CreateEventW(NULL, FALSE, FALSE, NULL); ev_stop = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE th = CreateThread(NULL, 0, sender, NULL, 0, NULL);
+    if (argc > 1 && !strcmp(argv[1], "postperf")) return test_postperf();
     if (stress) test_send_stress();
     else {
         test_GetQueueStatus();
