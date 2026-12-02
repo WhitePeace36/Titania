@@ -413,6 +413,7 @@ void *transfer(void *p)
     }
     if (r->decompress) cu.easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     cu.easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, r->connect_ms > 0 ? r->connect_ms : 0L);
+    if (r->total_ms > 0) cu.easy_setopt(h, CURLOPT_TIMEOUT_MS, r->total_ms);
     if (r->proxy == "-") cu.easy_setopt(h, CURLOPT_PROXY, "");
     else if (!r->proxy.empty()) cu.easy_setopt(h, CURLOPT_PROXY, r->proxy.c_str());
     if (!r->noproxy.empty()) cu.easy_setopt(h, CURLOPT_NOPROXY, r->noproxy.c_str());

@@ -38,6 +38,7 @@ struct tt_http_req {
     bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = true;
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
+    long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
     uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
 
     /* transfer state, under mu */
