@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <algorithm>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <strings.h>
@@ -1312,23 +1313,22 @@ static off_t pe_mapped_length(int fd, off_t size)
  * mapping is private and written at once (the rest of the last page past SizeOfHeaders zeroed, as an anonymous
  * layout has it), so the pages are the process's own copies and a later change of the file does not show
  * through; the area keeps naming the file. Only when no section starts inside those pages (SectionAlignment
- * below the page size). A failure leaves the laid-out copy. */
-static void map_headers_from_file(int fd, uint8_t *base, size_t size_of_headers, const IMAGE_SECTION_HEADER *sec, int nsec)
+ * below the page size), nor from a noexec mount. A failure leaves the laid-out copy. */
+static void map_headers_from_file(int fd, const uint8_t *file, uint8_t *base, size_t size_of_headers, const IMAGE_SECTION_HEADER *sec, int nsec)
 {
     size_t hdr = (size_of_headers + 0xFFF) & ~(size_t)0xFFF;
     if (!size_of_headers) return;
     for (int i = 0; i < nsec; i++) if (sec[i].VirtualAddress < hdr) return;
-    uint8_t *keep = (uint8_t *)malloc(hdr);
-    if (!keep) return;
-    memcpy(keep, base, hdr);
+    /* a file on a noexec mount maps without the right to become executable: VirtualProtect(PAGE_EXECUTE_*) over the
+     * whole image (packers, hook libraries) would fail on the header pages (review 102 F3): keep the copy there */
+    struct statvfs vs;
+    if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) return;
     void *p = mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     if (p != base) {   /* a failed MAP_FIXED may have unmapped the range already: the laid-out copy again */
         if (p != MAP_FAILED) munmap(p, hdr);
-        if (mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) memcpy(base, keep, hdr);
-        free(keep);
+        if (mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) memcpy(base, file, size_of_headers);
         return;
     }
-    free(keep);
     memset(base + size_of_headers, 0, hdr - size_of_headers);
     for (size_t o = 0; o < size_of_headers; o += 0x1000) { volatile uint8_t *b = base + o; *b = *b; }   /* private copies now */
 }
@@ -1400,7 +1400,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
         memcpy(base, file, oh->SizeOfHeaders);
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
-    map_headers_from_file(fd, base, oh->SizeOfHeaders, sec, nt->FileHeader.NumberOfSections);
+    map_headers_from_file(fd, file, base, oh->SizeOfHeaders, sec, nt->FileHeader.NumberOfSections);
     /* relocations */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
     if (delta) {
