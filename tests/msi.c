@@ -913,6 +913,69 @@ static void test_files(void)
     CHECKR(MsiGetFileHashA(t, 0, &h), ERROR_INVALID_PARAMETER);
 }
 
+/* Bug: cabinet members that share their data (one folder offset: the .NET Framework 4.8's netfx_Full.mzz has
+ * three entries for each file it installs in three places) arrive interleaved, and the installer kept one buffer
+ * that was reset whenever the member changed: each such file was installed with only its last block
+ * (mscorlib.dll: 30256 of 5436976 bytes). Both files must be whole, and the member after them too. */
+static void test_shared_cab(void)
+{
+    MSIHANDLE db;
+    char pkg[MAX_PATH], big[MAX_PATH];
+    static char want[70000], got[70001];
+    const char *code = "{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F01}";
+    FILE *f;
+    copy_fixture("msi_shared.cab");
+    path(pkg, "shared.msi");
+    snprintf(big, MAX_PATH, "%s\\msi_big.bin", dir);
+    CHECK((f = fopen(big, "rb")) && fread(want, 1, sizeof want, f) == sizeof want);
+    if (f) fclose(f);
+    DeleteFileA(pkg);
+    CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", code);
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania MSI Shared Cabinet')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramFilesFolder', 'TARGETDIR', '.')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTALLDIR', 'ProgramFilesFolder', 'TTMSISH|Titania MSI Shared')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('SUBDIR', 'INSTALLDIR', 'gac')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CA', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F02}', 'INSTALLDIR', 0, 'f_sa')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CB', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F03}', 'SUBDIR', 0, 'f_sb')");
+    sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CA')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CB')");
+    sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_sa', 'CA', 'shared.bin', 70000, 1)");
+    sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_sb', 'CB', 'shared.bin', 70000, 2)");
+    sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_sc', 'CA', 'after.txt', 23, 3)");
+    sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 3, 'msi_shared.cab')");
+    for (int i = 0; sequence[i][0]; i++)
+        if (!strcmp(sequence[i][0], "CostInitialize") || !strcmp(sequence[i][0], "FileCost") || !strcmp(sequence[i][0], "CostFinalize") ||
+            !strcmp(sequence[i][0], "InstallValidate") || !strcmp(sequence[i][0], "InstallInitialize") || !strcmp(sequence[i][0], "ProcessComponents") ||
+            !strcmp(sequence[i][0], "RemoveFiles") || !strcmp(sequence[i][0], "InstallFiles") || !strcmp(sequence[i][0], "RegisterProduct") ||
+            !strcmp(sequence[i][0], "PublishFeatures") || !strcmp(sequence[i][0], "PublishProduct") || !strcmp(sequence[i][0], "InstallFinalize"))
+            sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+    set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000F1}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    static const char *const out[] = { "C:\\Program Files\\Titania MSI Shared\\shared.bin", "C:\\Program Files\\Titania MSI Shared\\gac\\shared.bin" };
+    for (int i = 0; i < 2; i++) {
+        size_t n = 0;
+        f = fopen(out[i], "rb");
+        if (!f) { char alt[MAX_PATH]; snprintf(alt, sizeof alt, "C:\\Program Files (x86)%s", out[i] + strlen("C:\\Program Files")); f = fopen(alt, "rb"); }
+        if (f) { n = fread(got, 1, sizeof got, f); fclose(f); }
+        if (n != sizeof want) printf("  %s: %zu bytes\n", out[i], n);
+        CHECK(n == sizeof want && !memcmp(got, want, sizeof want));
+    }
+    CHECK(exists("C:\\Program Files\\Titania MSI Shared\\after.txt") || exists("C:\\Program Files (x86)\\Titania MSI Shared\\after.txt"));
+    CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(!exists("C:\\Program Files\\Titania MSI Shared\\shared.bin") && !exists("C:\\Program Files (x86)\\Titania MSI Shared\\shared.bin"));
+}
+
 /* ------------------------------------------------------------------ cabinet.dll FDI */
 
 static char fdi_out[64][32];
@@ -1335,6 +1398,7 @@ int main(int argc, char **argv)
     test_install(pkg, pkg2);
     test_wow64_install(pkg);
     test_files();
+    test_shared_cab();
     test_fdi();
     test_assemblies();
     CHECKR(MsiCloseAllHandles(), 0);

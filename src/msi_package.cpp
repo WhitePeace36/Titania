@@ -771,10 +771,13 @@ static UINT install_medium(Package *p, const InstallJob &job)
         by_key.erase(it);
     }
     if (!by_key.empty()) return fail(p, u"The file " + by_key.begin()->first + u" is missing from cabinet " + job.cabinet);
-    std::vector<uint8_t> buf;
-    size_t cur = (size_t)-1;
+    /* one buffer per member: members may share their data (the .NET Framework's cabinet has three entries at
+     * one folder offset for one file installed in three places), and then their parts arrive interleaved.
+     * Bug: one buffer, reset whenever the member changed: each such file got only its last block. */
+    std::map<size_t, std::vector<uint8_t>> bufs;
     bool ok = cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool last) {
-        if (idx != cur) { cur = idx; buf.clear(); buf.reserve(cab.files[idx].size); }
+        std::vector<uint8_t> &buf = bufs[idx];
+        if (buf.empty() && n) buf.reserve(cab.files[idx].size);
         if (n) buf.insert(buf.end(), d, d + n);
         if (!last) return true;
         for (size_t fi : targets[idx]) {
@@ -784,7 +787,7 @@ static UINT install_medium(Package *p, const InstallJob &job)
             if (u.empty() || !write_whole(u, buf.data(), buf.size())) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             p->log("File: %s installed (%zu bytes)", u8(f.target).c_str(), buf.size());
         }
-        buf.clear(); buf.shrink_to_fit();
+        bufs.erase(idx);
         return true;
     }, want);
     if (!ok) return fail(p, u"Extracting files from cabinet " + job.cabinet + u" failed: " + u16(cab.error.c_str()));

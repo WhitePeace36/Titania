@@ -7,6 +7,8 @@
   msi_lzx.cab     LZX (64 KiB window, E8 translation): f_lzx_big (msi_lzx.bin: verbatim, aligned-offset and
                   uncompressed blocks over four frames), f_lzx_small; msi_lzx_bad.cab: its last block cut short
   msi_asm.cab     LZX: the files of the side-by-side assembly package (manifests, a policy, payloads)
+  msi_shared.cab  MSZIP: f_sa and f_sb share their data (one folder offset, as the .NET Framework's cabinet
+                  stores one file installed in several places), 70000 bytes over three blocks; f_sc after them
 The file names are the File table keys the test packages use.
 Usage: make_cab.py OUTDIR"""
 import os, struct, sys, zlib
@@ -34,11 +36,15 @@ def mszip_blocks(data):
 LZX_PLAN = [(1, 40000), (2, 30001), (3, 4999)]
 
 def cabinet(folders, damage=False):
-    """folders: [(compression, [(name, data), ...]), ...] -> cabinet bytes; damage: half of the last data block is missing"""
+    """folders: [(compression, [(name, data), ...]), ...] -> cabinet bytes; damage: half of the last data block is missing.
+    data None: the member shares the previous member's data (same offset and size)"""
     files, fdata = [], []
     for fi, (comp, members) in enumerate(folders):
         blob, off = b"", 0
         for name, data in members:
+            if data is None:
+                files.append((name,) + files[-1][1:])
+                continue
             files.append((name, len(data), off, fi))
             off += len(data)
             blob += data
@@ -240,6 +246,7 @@ open(os.path.join(out, "msi_mszip.cab"), "wb").write(cabinet([
     (1, [("f_small", b"small file in the second folder\r\n")]),
 ]))
 open(os.path.join(out, "msi_store.cab"), "wb").write(cabinet([(0, [("f_ext", b"from an external stored cabinet\r\n")])]))
+open(os.path.join(out, "msi_shared.cab"), "wb").write(cabinet([(1, [("f_sa", big[:70000]), ("f_sb", None), ("f_sc", b"after the shared data\r\n")])]))
 open(os.path.join(out, "msi_v2.cab"), "wb").write(cabinet([(1, [("f_text", b"Titania MSI test file, version 2\r\n")])]))
 open(os.path.join(out, "msi_big.bin"), "wb").write(big)
 # LZX: a 64 KiB window (older data is out of reach), three frames and a bit; one damaged copy
