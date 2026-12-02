@@ -185,6 +185,22 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
     unsigned long long info[9] = { 0 };   /* see tt_xp_owner_info */
     char evname[64]; sprintf(evname, "vkclear-resume-%p", (void *)hwnd);
+    if (!strcmp(mode, "embed")) {
+        /* the presenter's window is a child it creates in a child window of ours (another process's
+         * child, as a browser's in its host): its frames go to a subsurface of our toplevel */
+        HWND panel = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 50, 40, 400, 300, hwnd, NULL, NULL, NULL);
+        long long (WINAPI *xt)(HWND, int, int, unsigned long long *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXembedTest");
+        HANDLE child = NULL;
+        code = remote_child(frames, panel, "embed", 1500, &child);
+        unsigned long long out[4] = { 0 };
+        if (!code && xt) xt(hwnd, 0, 0, out);
+        if (!code) code = wait_child(child);
+        printf("embed: %llu child windows embedded, %llu dmabuf frames committed there while it ran\n", out[0], out[2]);
+        if (!code && (!xt || out[0] != 1 || out[2] < 10)) { printf("VKCLEAR REMOTE FAIL (no frames on the embedded child's subsurface)\n"); code = 1; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
     if (!strcmp(mode, "lost") || !strcmp(mode, "kill")) {
         HANDLE child = NULL;
         code = remote_child(1000000, hwnd, mode, 1500, &child);
@@ -448,6 +464,11 @@ int main(int argc, char **argv)
         hwnd = foreign;
         DWORD opid = 0; GetWindowThreadProcessId(hwnd, &opid);
         printf("presenting into window %p of process %lu\n", (void *)hwnd, opid);
+        if (argc > 4 && !strcmp(argv[4], "embed")) {   /* into a child of ours in that window */
+            hwnd = CreateWindowExW(0, L"VkClear", L"embedded", WS_CHILD | WS_VISIBLE, 10, 10, 320, 240, foreign, NULL, wc.hInstance, NULL);
+            printf("presenting into our child %p of that window\n", (void *)hwnd);
+            if (!hwnd) return 1;
+        }
     } else if (fullscreen) {
         /* classic exclusive-fullscreen game: change mode to 800x600, cover the monitor with a popup */
         DEVMODEW dm = { .dmSize = sizeof dm, .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT, .dmPelsWidth = 800, .dmPelsHeight = 600 };

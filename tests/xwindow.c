@@ -11,6 +11,7 @@
  *   xwindow.exe gone <hwnd>         ... after it was destroyed */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <windows.h>
 
@@ -897,6 +898,192 @@ static void test_dmabuf(void)
     CHECK(hook(6, NULL, 0, NULL, 4096, NULL, 0, NULL, 0) == -1 && hook(6, NULL, 0x7FFF0004, NULL, 4096, NULL, 0, NULL, 0) == -1);
 }
 
+/* ------------------------------------------------------------------ a child window of another process embedded in ours
+ * (WebView2/CEF hosting): its pixels on our toplevel's surface at its place (Wayland), its screen
+ * coordinates through our window, mouse clicks and keys over it routed to its process */
+static volatile LONG kid_click = -1, kid_keys, kid_focus;
+static LRESULT CALLBACK embed_kid_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_PAINT: {   /* red left half, blue right half */
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT r = { 0, 0, 50, 80 };
+        HBRUSH red = CreateSolidBrush(RGB(255, 0, 0)), blue = CreateSolidBrush(RGB(0, 0, 255));
+        FillRect(dc, &r, red); r.left = 50; r.right = 100; FillRect(dc, &r, blue);
+        DeleteObject(red); DeleteObject(blue);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_LBUTTONDOWN: kid_click = (LONG)lp; SetFocus(h); return 0;
+    case WM_SETFOCUS: kid_focus = 1; return 0;
+    case WM_KILLFOCUS: kid_focus = 2; return 0;
+    case WM_KEYDOWN: if (wp == 'Q') kid_keys++; return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void pump_for(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    while ((LONG)(end - GetTickCount()) > 0) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
+    }
+}
+static int wait_event(HANDLE ev, DWORD ms)   /* pumping meanwhile (the other process's calls run on our thread) */
+{
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        if (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) return 1;
+        if ((LONG)(end - GetTickCount()) <= 0) return 0;
+        pump_for(10);
+    }
+}
+/* the embedded child's process: embedkid <parent> <origin x> <origin y> */
+static int embed_kid(int argc, char **argv)
+{
+    if (argc < 5) return 90;
+    HWND p = parse_hwnd(argv[2]); LONG ox = atol(argv[3]), oy = atol(argv[4]);
+    HANDLE ready = OpenEventA(EVENT_ALL_ACCESS, FALSE, "xwindow-embed-ready"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "xwindow-embed-go");
+    CHECK(ready && go);
+    WNDCLASSW wc = { 0, embed_kid_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xwembedkid" };
+    RegisterClassW(&wc);
+    HWND e = CreateWindowExW(0, L"xwembedkid", L"kid", WS_CHILD | WS_VISIBLE, 10, 20, 100, 80, p, NULL, NULL, NULL);
+    CHECK(e != NULL);
+    CHECK(GetParent(e) == p);
+    CHECK(GetAncestor(e, GA_PARENT) == p);
+    /* screen coordinates through the other process's parent (they were parent-relative) */
+    RECT want = { ox + 10, oy + 20, ox + 110, oy + 100 }, r = { 0 };
+    for (int i = 0; i < 300 && !(GetWindowRect(e, &r) && EqualRect(&r, &want)); i++) pump_for(10);
+    if (!EqualRect(&r, &want)) printf("embedded child: window rect %ld,%ld-%ld,%ld, want %ld,%ld-%ld,%ld\n", r.left, r.top, r.right, r.bottom, want.left, want.top, want.right, want.bottom);
+    CHECK(EqualRect(&r, &want));
+    POINT pt = { 0, 0 };
+    CHECK(ClientToScreen(e, &pt) && pt.x == ox + 10 && pt.y == oy + 20);
+    pt.x = ox + 15; pt.y = oy + 25;
+    CHECK(ScreenToClient(e, &pt) && pt.x == 5 && pt.y == 5);
+    UpdateWindow(e);
+    SetEvent(ready);
+    /* a click (and keys once it has the focus) from the parent's process */
+    DWORD end = GetTickCount() + 15000;
+    while (kid_keys < 1 && (LONG)(end - GetTickCount()) > 0) pump_for(10);
+    CHECK(kid_click == MAKELPARAM(30, 40));
+    if (kid_click != MAKELPARAM(30, 40)) printf("embedded child: click at %ld (want 30,40)\n", kid_click);
+    CHECK(GetFocus() == e);
+    CHECK(kid_keys == 1);
+    /* moved: the parent's process shows it at the new place */
+    MoveWindow(e, 150, 20, 100, 80, TRUE);
+    UpdateWindow(e);
+    ResetEvent(go); SetEvent(ready);
+    CHECK(wait_event(go, 15000));
+    /* the parent's process took the focus back */
+    for (int i = 0; i < 300 && GetFocus() == e; i++) pump_for(10);
+    CHECK(GetFocus() == NULL && kid_focus == 2);
+    ShowWindow(e, SW_HIDE);
+    ResetEvent(go); SetEvent(ready);
+    CHECK(wait_event(go, 15000));
+    /* back to a top-level window of ours: not embedded any more, its coordinates its own */
+    ShowWindow(e, SW_SHOWNA);
+    CHECK(SetParent(e, NULL) == p);
+    CHECK(GetParent(e) != p && !IsChild(p, e));
+    CHECK(GetWindowRect(e, &r) && r.left == 150 && r.top == 20);
+    ResetEvent(go); SetEvent(ready);
+    CHECK(wait_event(go, 15000));
+    /* a child of a window that is gone: refused as on Windows (bug: it was created with a dangling parent) */
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateWindowExW(0, L"xwembedkid", L"kid", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, (HWND)(ULONG_PTR)0x7ffe0010, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    return fails;   /* the process ends: its subsurface goes */
+}
+static void test_embed(int pixels)
+{
+    typedef long long (WINAPI *xt_t)(HWND, int, int, unsigned long long *);
+    xt_t xt = (xt_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
+    if (!xt) { printf("embed: no test hook (TITANIA_TEST_HOOKS=1)\n"); fails++; return; }
+    HWND t = CreateWindowExW(0, L"STATIC", L"host", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 50, 400, 300, NULL, NULL, NULL, NULL);
+    HWND p = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 20, 30, 300, 200, t, NULL, NULL, NULL);
+    CHECK(t && p);
+    pump_for(300);
+    POINT o = { 0, 0 }, to = { 0, 0 }; ClientToScreen(p, &o); ClientToScreen(t, &to);
+    HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "xwindow-embed-ready"), go = CreateEventA(NULL, TRUE, FALSE, "xwindow-embed-go");
+    char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    sprintf(cmd + strlen(cmd), " embedkid %p %ld %ld", (void *)p, o.x, o.y);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0); return; }
+    CHECK(wait_event(ready, 20000));
+    /* the child's window is ours to find, with screen coordinates through our window */
+    HWND e = FindWindowExW(p, NULL, L"xwembedkid", NULL);
+    CHECK(e != NULL);
+    RECT r; CHECK(GetWindowRect(e, &r) && r.left == o.x + 10 && r.top == o.y + 20 && r.right == o.x + 110 && r.bottom == o.y + 100);
+    /* surface pixels: the surface starts at the client area of the host */
+    int sx = o.x - to.x, sy = o.y - to.y;
+    unsigned long long out[4] = { 0 };
+    long long red = -1, blue = -1, off = 0;
+    for (int i = 0; i < 300; i++) {
+        off = xt(t, sx + 5, sy + 5, out); blue = xt(t, sx + 85, sy + 30, out); red = xt(t, sx + 15, sy + 30, out);
+        if (!pixels || (red == 0xFF0000 && blue == 0x0000FF)) break;
+        pump_for(10);
+    }
+    CHECK(out[0] == 1);   /* one child embedded in this toplevel */
+    CHECK(off == -1);     /* outside it: our own pixels */
+    if (pixels) {
+        if (red != 0xFF0000 || blue != 0x0000FF) printf("embed: pixels %06llx %06llx, %llu GDI frames\n", (long long)red, (long long)blue, (unsigned long long)out[1]);
+        CHECK(red == 0xFF0000 && blue == 0x0000FF);
+        CHECK(out[1] >= 1 && out[3] == (unsigned long long)(ULONG_PTR)e);
+        const char *hold = getenv("XWINDOW_EMBED_HOLD");   /* the runner takes a compositor screenshot meanwhile */
+        if (hold) pump_for((DWORD)atoi(hold));
+    }
+    /* a click over it goes to its process, in its client coordinates; then keys (it took the focus) */
+    SetCursorPos(o.x + 10 + 30, o.y + 20 + 40);
+    INPUT in[2] = { { INPUT_MOUSE }, { INPUT_MOUSE } };
+    in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    CHECK(SendInput(2, in, sizeof in[0]) == 2);
+    for (int i = 0; i < 300 && GetFocus() != e; i++) pump_for(10);
+    CHECK(GetFocus() == e);   /* the input queues are shared with a child's thread, as on Windows */
+    INPUT k[2] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
+    k[0].ki.wVk = 'Q'; k[1].ki.wVk = 'Q'; k[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    CHECK(SendInput(2, k, sizeof k[0]) == 2);
+    CHECK(wait_event(ready, 20000));
+    /* moved to x 150: shown there, not at the old place */
+    if (pixels) {
+        long long moved = -1, old = 0;
+        for (int i = 0; i < 300; i++) { moved = xt(t, sx + 155, sy + 30, out); old = xt(t, sx + 15, sy + 30, out); if (moved == 0xFF0000 && old == -1) break; pump_for(10); }
+        CHECK(moved == 0xFF0000 && old == -1);
+        /* clipped by the parent's client area (300 wide): its right part is not there */
+        CHECK(xt(t, sx + 245, sy + 30, out) == 0x0000FF && xt(t, sx + 255, sy + 30, out) == -1);
+    }
+    SetFocus(t);   /* our window takes the keyboard back: the child loses it */
+    CHECK(GetFocus() == t);
+    /* and gives it to the child (its process sets it: XC_SETFOCUS), then takes it back again */
+    CHECK(SetFocus(e) == t);
+    for (int i = 0; i < 300 && GetFocus() != e; i++) pump_for(10);
+    CHECK(GetFocus() == e);
+    pump_for(100);
+    SetFocus(t);
+    CHECK(GetFocus() == t);
+    SetEvent(go);
+    CHECK(wait_event(ready, 20000));
+    for (int i = 0; i < 300 && xt(t, sx + 155, sy + 30, out) != -1; i++) pump_for(10);
+    CHECK(xt(t, sx + 155, sy + 30, out) == -1);   /* hidden */
+    CHECK(out[0] == 1);                           /* but still embedded */
+    SetEvent(go);
+    CHECK(wait_event(ready, 20000));
+    for (int i = 0; i < 300; i++) { xt(t, 0, 0, out); if (!out[0]) break; pump_for(10); }
+    CHECK(out[0] == 0);   /* SetParent(NULL) in its process: no longer a child here */
+    CHECK(!IsChild(p, e) && GetParent(e) != p);
+    /* the test hook on windows that embed nothing */
+    CHECK(xt(NULL, 0, 0, out) == -1 && out[0] == 0);
+    CHECK(xt(p, 15, 15, out) == -1 && out[0] == 0);
+    SetEvent(go);
+    DWORD code = 99;
+    for (int i = 0; i < 2000 && WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0; i++) pump_for(10);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CHECK(code == 0);
+    if (code) printf("embedkid: exit code %lu\n", code);
+    for (int i = 0; i < 300; i++) { xt(t, 0, 0, out); if (!out[0]) break; pump_for(10); }
+    CHECK(out[0] == 0);   /* its process ended: nothing of it is left in our window */
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
+    DestroyWindow(t);
+}
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child(argc, argv);
@@ -904,6 +1091,13 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "msg")) return msg_child(parse_hwnd(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "bench")) return msg_bench(parse_hwnd(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "sleeper")) return sleeper(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "embedkid")) return embed_kid(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "embed")) {   /* on a compositor: the pixels too */
+        test_embed(1);
+        if (fails) { printf("%d failures\n", fails); return 1; }
+        printf("XWINDOW EMBED OK\n");
+        return 0;
+    }
 
     /* a destroyed window's handle stays invalid when its slot is reused (it used to name the new window) */
     HWND a = CreateWindowExW(0, L"STATIC", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
@@ -938,6 +1132,7 @@ int main(int argc, char **argv)
     test_review_local();
     test_messages();
     test_dmabuf();
+    test_embed(0);   /* no compositor here: coordinates and input */
 
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("XWINDOW OK\n");

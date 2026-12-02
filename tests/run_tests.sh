@@ -500,6 +500,7 @@ remote_tests() {
     remote_test "remote swapchain with TITANIA_COMMIT_PACING=both: hides that replace the toplevel surface keep the content surface, its explicit sync and the frames" rehide $rs TITANIA_COMMIT_PACING=both
     if printf '%s\n' "$out" | grep -q 'VKCLEAR NOTE: no surface was replaced'; then skip "remote swapchain across a REPLACED surface was not exercised" "no hide found a paced frame queued (no fifo-v1/commit-timing-v1?)"; fi
     remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
+    remote_test "remote swapchain on a child window embedded in another process's window (dmabufs on the host's subsurface for that child)" embed any
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
     remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs
     remote_test "remote swapchain: the driver refuses the scan-out modifiers (the others are tried), or all of them" fallback $rs
@@ -536,6 +537,7 @@ wayland_tests() {  # compositor-label
     run "layered windows without wp_alpha_modifier_v1 (the alpha multiplied into the pixels)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_NO_ALPHA_MODIFIER=1 ../titania repaint.exe layered
     run "oledrag on Wayland (drop targets under wl_data_device; injected offers)" "OLEDRAG OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
+    run "xwindow embed on Wayland (another process's child window: its GDI frames on a subsurface of the host at its place, clipped, moved, hidden, gone with its process; clicks and keys routed to it)" "XWINDOW EMBED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe embed
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
     run "nonclient on Wayland (frames, scroll bars, popup menus as xdg_popups)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
@@ -548,6 +550,17 @@ wayland_tests() {  # compositor-label
         if [ -n "$png" ]; then
             run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0080:20000 00c800:5000 0000ff:5000 && echo ok"
         else skip "GDI pixels on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
+    # another process's child window in a host window: its pixels on screen (the compositor's screenshot)
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && TITANIA_TEST_HOOKS=1 XWINDOW_EMBED_HOLD=3000 exec ../titania xwindow.exe embed >/dev/null 2>&1) & gp=$!
+        sleep 3; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "embedded child of another process on screen (its red and blue halves)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:3500 0000ff:3500 && echo ok"
+        else skip "embedded child of another process on screen" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi
     # a popup menu is an xdg_popup: it reaches beyond its 160x100 owner (more orange than the owner's area)
