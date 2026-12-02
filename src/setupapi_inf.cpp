@@ -1997,13 +1997,42 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         }
         return true;
     };
-    bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) {
-        if (idx != cur) { cur = idx; if (!start(idx)) return false; }
-        if (out != (HANDLE)-1 && n) {
-            DWORD w = 0;
-            if (!k32<wf_t>("WriteFile")(out, data, (DWORD)n, &w, nullptr) || w != n) write_err = true;
+    auto put = [&](const uint8_t *data, size_t n) {
+        DWORD w = 0;
+        if (out != (HANDLE)-1 && n && (!k32<wf_t>("WriteFile")(out, data, (DWORD)n, &w, nullptr) || w != n)) write_err = true;
+    };
+    /* Members may share or overlap their data (one folder offset for one file stored under several
+     * names), and then their parts arrive interleaved. FDI hands the members over one after the
+     * other: FILEINCABINET and FILEEXTRACTED of one member before the next one's. The member being
+     * written is cur; the parts of the others wait in memory, in the order they started.
+     * Bug: one output for the member in hand, restarted whenever the member changed: each such
+     * file got only its last block. */
+    struct Pending { size_t idx; std::vector<uint8_t> data; bool last = false; };
+    std::vector<Pending> pending;
+    /* finish cur, then start the waiting members in order (those already complete are finished too) */
+    auto drain = [&]() -> bool {
+        while (cur == (size_t)-1 && !pending.empty()) {
+            Pending pd = std::move(pending.front());
+            pending.erase(pending.begin());
+            cur = pd.idx;
+            if (!start(cur)) return false;
+            put(pd.data.data(), pd.data.size());
+            if (pd.last) { size_t i = cur; cur = (size_t)-1; if (!finish(i)) return false; }
         }
-        if (last) { bool r = finish(idx); cur = (size_t)-1; return r; }
+        return true;
+    };
+    bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) {
+        if (cur == (size_t)-1 && pending.empty()) { cur = idx; if (!start(idx)) return false; }
+        if (idx != cur) {
+            Pending *pd = nullptr;
+            for (auto &x : pending) if (x.idx == idx) pd = &x;
+            if (!pd) { pending.push_back(Pending{ idx, {}, false }); pd = &pending.back(); }
+            if (n) pd->data.insert(pd->data.end(), data, data + n);
+            if (last) pd->last = true;
+            return true;
+        }
+        put(data, n);
+        if (last) { cur = (size_t)-1; if (!finish(idx)) return false; return drain(); }
         return true;
     });
     if (out != (HANDLE)-1) k32<ch_t>("CloseHandle")(out);
@@ -2025,6 +2054,74 @@ WINAPI BOOL tt_SetupIterateCabinetA(const char *cab, DWORD reserved, file_cb cb,
     (void)reserved;
     WtoA w = { cb, ctx };
     return iterate_cabinet(from_a(cab), cb ? wtoa_cb : nullptr, &w);
+}
+
+/* SetupDecompressOrCopyFile: FILE_COMPRESSION_NONE 0 (a copy), WINLZA 1 (LZ32: an SZDD file, any other file
+ * is copied as it is), MSZIP 2 / NTCAB 3 (a cabinet: its first member, as Windows does, whatever the target's
+ * name). No type: from the file's signature. */
+struct FirstMember { const ustr *dst; bool done; };
+WINAPI UINT first_member_cb(void *arg, UINT msg, UINT_PTR p1, UINT_PTR)
+{
+    FirstMember *x = (FirstMember *)arg;
+    if (msg == SPFILENOTIFY_FILEINCABINET) {
+        FILE_IN_CABINET_INFO_W *fi = (FILE_IN_CABINET_INFO_W *)p1;
+        if (x->done || x->dst->size() >= MAX_PATH_) return FILEOP_SKIP;
+        x->done = true;
+        memcpy(fi->FullTargetName, x->dst->c_str(), (x->dst->size() + 1) * 2);
+        return FILEOP_DOIT;
+    }
+    if (msg == SPFILENOTIFY_FILEEXTRACTED) return ((FILEPATHS_W *)p1)->Win32Error;
+    return 0;
+}
+DWORD decompress_or_copy(const ustr &src, const ustr &dst, const UINT *type)
+{
+    UINT t;
+    if (type) t = *type;
+    else {
+        t = 0;
+        HANDLE h = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(wc(src), 0x80000000, 1, nullptr, 3, 0, nullptr);
+        if (h != (HANDLE)-1) {
+            BYTE b[8]; DWORD n = 0;
+            if (k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile")(h, b, 8, &n, nullptr) && n == 8) {
+                static const BYTE lz[8] = { 'S', 'Z', 'D', 'D', 0x88, 0xF0, 0x27, 0x33 };
+                if (!memcmp(b, lz, 8)) t = 1;
+                else if (!memcmp(b, "KWAJ", 4) || !memcmp(b, "MSCF", 4)) t = 2;
+            }
+            k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+        }
+    }
+    switch (t) {
+    case 0:
+        return k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE) ? 0 : last_error();
+    case 1: {
+        struct { BYTE b[136]; } so = {}, dof = {};
+        typedef int (WINAPI *of_t)(const WCHAR *, void *, WORD);
+        int in = k32<of_t>("LZOpenFileW")(wc(src), &so, 0 /* OF_READ */);
+        if (in < 0) return ERR_FILE_NOT_FOUND;
+        int out = k32<of_t>("LZOpenFileW")(wc(dst), &dof, 0x1000 /* OF_CREATE */);
+        if (out < 0) { k32<void (WINAPI *)(int)>("LZClose")(in); return ERR_FILE_NOT_FOUND; }
+        LONG r = k32<LONG (WINAPI *)(int, int)>("LZCopy")(in, out);
+        k32<void (WINAPI *)(int)>("LZClose")(in);
+        k32<void (WINAPI *)(int)>("LZClose")(out);
+        return r >= 0 ? 0 : ERR_INVALID_DATA;
+    }
+    case 2: case 3: {
+        FirstMember x = { &dst, false };
+        if (!iterate_cabinet(src, first_member_cb, &x)) return last_error();
+        return x.done ? 0 : ERR_FILE_NOT_FOUND;
+    }
+    }
+    return ERR_INVALID_PARAMETER;
+}
+WINAPI DWORD tt_SetupDecompressOrCopyFileW(const WCHAR *src, const WCHAR *dst, UINT *type)
+{
+    if (!src || !dst) return ERR_INVALID_PARAMETER;
+    return decompress_or_copy(wz(src), wz(dst), type);
+}
+WINAPI DWORD tt_SetupDecompressOrCopyFileA(const char *src, const char *dst, UINT *type)
+{
+    if (!src || !dst) return ERR_INVALID_PARAMETER;
+    return decompress_or_copy(from_a(src), from_a(dst), type);
 }
 
 /* ------------------------------------------------------------------ SetupCopyOEMInf */
@@ -2213,5 +2310,5 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(SetupCommitFileQueueW), TT_X(SetupCommitFileQueueA), TT_X(SetupInitDefaultQueueCallback), TT_X(SetupInitDefaultQueueCallbackEx),
     TT_X(SetupTermDefaultQueueCallback), TT_X(SetupDefaultQueueCallbackW), TT_X(SetupDefaultQueueCallbackA),
     TT_X(SetupInstallFilesFromInfSectionW), TT_X(SetupInstallFilesFromInfSectionA), TT_X(SetupInstallFromInfSectionW), TT_X(SetupInstallFromInfSectionA),
-    TT_X(SetupIterateCabinetW), TT_X(SetupIterateCabinetA), TT_X(SetupCopyOEMInfW), TT_X(SetupCopyOEMInfA),
+    TT_X(SetupIterateCabinetW), TT_X(SetupIterateCabinetA), TT_X(SetupDecompressOrCopyFileW), TT_X(SetupDecompressOrCopyFileA), TT_X(SetupCopyOEMInfW), TT_X(SetupCopyOEMInfA),
     TT_X(SetupRegisterOsComponent), TT_X(SetupQueryRegisteredOsComponent), TT_X(SetupUnRegisterOsComponent))

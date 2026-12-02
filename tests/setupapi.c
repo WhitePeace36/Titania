@@ -493,6 +493,113 @@ static void test_cabinet(void)
     CHECK(!SetupIterateCabinetW(NULL, 0, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* a stored folder in data blocks of 1000 bytes: sa.bin and sb.bin share their data (one folder offset, the same
+ * size), sc.txt follows */
+static size_t make_shared_cab(BYTE *out, const BYTE *big, DWORD bigsz, const char *tail)
+{
+    const char *names[] = { "sa.bin", "sb.bin", "sc.txt" };
+    DWORD sizes[] = { bigsz, bigsz, (DWORD)strlen(tail) }, offs[] = { 0, 0, bigsz };
+    DWORD total = bigsz + sizes[2], nblocks = (total + 999) / 1000;
+    size_t files = 0;
+    for (int i = 0; i < 3; i++) files += 16 + strlen(names[i]) + 1;
+    size_t data_off = 36 + 8 + files, size = data_off + nblocks * 8 + total;
+    memset(out, 0, size);
+    memcpy(out, "MSCF", 4);
+    *(DWORD *)(out + 8) = (DWORD)size;
+    *(DWORD *)(out + 16) = 36 + 8;
+    out[24] = 3; out[25] = 1;
+    *(WORD *)(out + 26) = 1; *(WORD *)(out + 28) = 3; *(WORD *)(out + 32) = 0x1234;
+    BYTE *p = out + 36;
+    *(DWORD *)p = (DWORD)data_off; *(WORD *)(p + 4) = (WORD)nblocks; *(WORD *)(p + 6) = 0;
+    p += 8;
+    for (int i = 0; i < 3; i++) {
+        *(DWORD *)p = sizes[i]; *(DWORD *)(p + 4) = offs[i];
+        *(WORD *)(p + 10) = 0x5A21; *(WORD *)(p + 12) = 0x6000; *(WORD *)(p + 14) = 0x20;
+        strcpy((char *)p + 16, names[i]);
+        p += 16 + strlen(names[i]) + 1;
+    }
+    BYTE *all = malloc(total);
+    memcpy(all, big, bigsz);
+    memcpy(all + bigsz, tail, sizes[2]);
+    for (DWORD b = 0, done = 0; b < nblocks; b++) {
+        DWORD n = total - done < 1000 ? total - done : 1000;
+        *(WORD *)(p + 4) = (WORD)n; *(WORD *)(p + 6) = (WORD)n;
+        memcpy(p + 8, all + done, n);
+        p += 8 + n; done += n;
+    }
+    free(all);
+    return size;
+}
+static long file_size(const char *p)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    return GetFileAttributesExA(p, GetFileExInfoStandard, &a) ? (long)a.nFileSizeLow : -1;
+}
+static char shared_log[256];
+static UINT WINAPI shared_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    if (n == SPFILENOTIFY_FILEINCABINET) {
+        FILE_IN_CABINET_INFO_A *fi = (FILE_IN_CABINET_INFO_A *)p1;
+        strcat(shared_log, "+"); strcat(shared_log, fi->NameInCabinet);
+        snprintf(fi->FullTargetName, MAX_PATH, T "\\shared-%s", fi->NameInCabinet);
+        return FILEOP_DOIT;
+    }
+    if (n == SPFILENOTIFY_FILEEXTRACTED) {
+        const char *t = ((FILEPATHS_A *)p1)->Target;
+        strcat(shared_log, "-"); strcat(shared_log, strrchr(t, '-') + 1);
+        return ((FILEPATHS_A *)p1)->Win32Error;
+    }
+    return 0;
+}
+/* Bug: members that share their data (one folder offset: the .NET Framework's cabinets store one file under
+ * several names) arrive interleaved from the decompressor, and the extractor restarted its output file whenever
+ * the member changed: each such file got only its last block. Both must be whole, the member after them too, and
+ * the callback sees each member's FILEINCABINET and FILEEXTRACTED before the next member's, as FDI calls them. */
+static void test_shared_cabinet(void)
+{
+    static BYTE cab[8192], big[2500], got[2600];
+    for (int i = 0; i < (int)sizeof big; i++) big[i] = (BYTE)(i * 7 + i / 251);
+    write_file(T "\\shared.cab", cab, make_shared_cab(cab, big, sizeof big, "after the shared data"));
+    shared_log[0] = 0;
+    CHECK(SetupIterateCabinetA(T "\\shared.cab", 0, shared_cb, NULL));
+    CHECK(!strcmp(shared_log, "+sa.bin-sa.bin+sb.bin-sb.bin+sc.txt-sc.txt"));
+    static const char *const outs[] = { T "\\shared-sa.bin", T "\\shared-sb.bin" };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(outs[i], "rb");
+        size_t n = f ? fread(got, 1, sizeof got, f) : 0;
+        if (f) fclose(f);
+        CHECK(n == sizeof big && !memcmp(got, big, sizeof big));
+    }
+    char b[64];
+    CHECK(read_text(T "\\shared-sc.txt", b, sizeof b) && !strcmp(b, "after the shared data"));
+    /* SetupDecompressOrCopyFile: a cabinet gives its first member whatever the target is called; members that
+     * share their data come out whole */
+    DeleteFileA(T "\\dc-out.bin");
+    CHECK(SetupDecompressOrCopyFileA(T "\\shared.cab", T "\\dc-out.bin", NULL) == ERROR_SUCCESS);
+    {
+        FILE *f = fopen(T "\\dc-out.bin", "rb");
+        size_t n = f ? fread(got, 1, sizeof got, f) : 0;
+        if (f) fclose(f);
+        CHECK(n == sizeof big && !memcmp(got, big, sizeof big));
+    }
+    UINT type = FILE_COMPRESSION_MSZIP;
+    CHECK(SetupDecompressOrCopyFileA(T "\\shared.cab", T "\\dc-out.bin", &type) == ERROR_SUCCESS && file_size(T "\\dc-out.bin") == sizeof big);
+    type = FILE_COMPRESSION_NONE;   /* a copy of the cabinet itself */
+    CHECK(SetupDecompressOrCopyFileA(T "\\shared.cab", T "\\dc-out.bin", &type) == ERROR_SUCCESS && file_size(T "\\dc-out.bin") == file_size(T "\\shared.cab"));
+    write_text(T "\\dc-plain.txt", "plain text");
+    CHECK(SetupDecompressOrCopyFileA(T "\\dc-plain.txt", T "\\dc-out.bin", NULL) == ERROR_SUCCESS && read_text(T "\\dc-out.bin", b, sizeof b) && !strcmp(b, "plain text"));
+    type = FILE_COMPRESSION_WINLZA;   /* LZ32 copies a file that is not SZDD as it is */
+    CHECK(SetupDecompressOrCopyFileA(T "\\dc-plain.txt", T "\\dc-out.bin", &type) == ERROR_SUCCESS && read_text(T "\\dc-out.bin", b, sizeof b) && !strcmp(b, "plain text"));
+    type = 5;
+    CHECK(SetupDecompressOrCopyFileA(T "\\dc-plain.txt", T "\\dc-out.bin", &type) == ERROR_INVALID_PARAMETER);
+    CHECK(SetupDecompressOrCopyFileA(NULL, T "\\dc-out.bin", NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(SetupDecompressOrCopyFileA(T "\\dc-plain.txt", NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(SetupDecompressOrCopyFileW(NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(SetupDecompressOrCopyFileA(T "\\nosuch.txt", T "\\dc-out.bin", NULL) == ERROR_FILE_NOT_FOUND);
+    type = FILE_COMPRESSION_MSZIP;   /* not a cabinet */
+    CHECK(SetupDecompressOrCopyFileA(T "\\dc-plain.txt", T "\\dc-out.bin", &type) == ERROR_INVALID_DATA);
+}
+
 static void test_copy_oem_inf(void)
 {
     char dest[MAX_PATH], *comp = NULL, b[256];
@@ -941,6 +1048,7 @@ int main(void)
     test_parse();
     test_install(dir);
     test_cabinet();
+    test_shared_cabinet();
     test_copy_oem_inf();
     test_os_components();
     test_set_device_property();
