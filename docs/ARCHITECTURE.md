@@ -962,6 +962,44 @@ from the install instead of the builtin for the first; when a builtin of the sam
 before (an import of a dependent DLL), a line says that this run mixes the two. A failed install is
 reported with its reason and the retry command, and not attempted again before a day has passed.
 
+Other vendors' redistributables are rows of the same table with their own signer and root. An installer whose
+URL ends in `.msi` is cached and copied as `<stem>.<arch>.msi` and runs as `titania <file>.msi ARGS`, i.e.
+`msiexec /i` (`args` `/qn /norestart`, `log_opt` `/l*v`); `CHK_PATH` checks a file anywhere below `C:\`; `needs`
+names entries that must be installed first (the install is refused with their retry command, not chained:
+it would wait for the prefix lock the install holds).
+
+| id | what | source and signature | checks, triggers |
+|---|---|---|---|
+| `physx` | NVIDIA PhysX System Software 9.14.0702: PhysXLoader 2.8.4.9 and the engines 2.7.1-2.8.4 (PhysX 2.x games) | `us.download.nvidia.com/Windows/9.14.0702/PhysX-9.14.0702-SystemSoftware.msi`, pinned; NVIDIA Corporation under VeriSign Class 3 Public Primary CA - G5 (compiled in from Microsoft's root list) | `Program Files (x86)\NVIDIA Corporation\PhysX\Common\PhysXLoader{,64}.dll`; `physxloader`, `physxdevice`, `physxupdateloader` (and their `64` names) |
+| `physxlegacy` | PhysX System Software Legacy 9.13.0604: the AGEIA engines 2.3.1-2.8.0 | `.../9.13.0604/PhysX-9.13.0604-SystemSoftware-Legacy.msi`, pinned; the same signer and root | on request only |
+| `xna40` | Microsoft XNA Framework Redistributable 4.0 (4.0.20823.0) | `download.microsoft.com/.../xnafx40_redist.msi`, pinned; Root 2011 | `Software\Microsoft\XNA\Framework\v4.0` `Installed`=1; on request; `needs` `dotnet48` |
+
+PhysX 9.14 is the last System Software that is a Windows Installer package (later ones, up to 9.23.1019, use
+NVIDIA's own installer with its services); both packages are one 32-bit package with the 32- and 64-bit loaders
+(their custom actions are 32-bit: the 32-bit runtime is needed). They install into Program Files and add
+`...\PhysX\Common` to the system `Path` (Environment table), which is how games find `PhysXLoader.dll`. A
+process started from Linux takes its environment from the registry as a logon does on Windows
+(`tt_registry_environment`, `src/process.cpp`): the values of `HKLM\...\Session Manager\Environment` and then
+`HKCU\Environment`, `REG_EXPAND_SZ` expanded; their `Path` directories are appended to `PATH`, other variables are
+set when the host did not pass them. A program whose import started a foreground install reads it again before
+the loader searches. XNA 4.0's package refuses to install without the .NET Framework 4 (it publishes its
+assemblies into the GAC and runs DirectX setup from a custom action), so it waits for the .NET entry.
+
+Not entries, and why:
+- OpenAL (`oalinst.exe` 2.0.7.0, signed by Creative Labs under VeriSign's 1996 Class 3 root): the only download
+  left is `www.openal.org/downloads/oalinst.zip`, a zip on a community-run site (icculus.org), not a Creative
+  server; Creative's own pages are gone.
+- Microsoft's core fonts for the web (Arial, Times New Roman, Courier New, Verdana, Georgia, Trebuchet MS, Comic
+  Sans MS, Impact, Webdings, Andale Mono): Microsoft withdrew them in 2002 and no Microsoft server has them (nor the
+  PowerPoint Viewer or the euro font update that carried them); the copies left are third-party mirrors. Titania
+  uses the host's fonts instead (GDI text, §8, `src/gdi_text.cpp`): a family installed under the Windows name (Arch's `ttf-ms-fonts`
+  from the AUR installs the originals) is used as it is, else a metric-compatible one (Liberation or the
+  ChromeOS fonts for Arial, Times New Roman and Courier New, Gelasio for Georgia, DejaVu Sans for Verdana and
+  Tahoma; `ttf-liberation` is an optional dependency of the package), else fontconfig's alias for the name
+  (Andale Mono to monospace) or the generic family of the LOGFONT. EnumFontFamilies reports the Windows core
+  fonts under their own names with the face that CreateFont realizes for them. Webdings has no free
+  substitute: its symbols need the original.
+
 The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
 msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C
 threads layer under `std::mutex`/`condition_variable`/`thread`, locales and facets, and iostreams.

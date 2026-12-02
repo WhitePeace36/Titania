@@ -30,6 +30,7 @@ optdepends=(
   'xdg-desktop-portal: file dialogs'
   'xdg-utils: open documents and URLs with the desktop handler'
   'curl: WinINet / WinHTTP'
+  'ttf-liberation: metric-compatible Arial, Times New Roman and Courier New (or the real ones from ttf-ms-fonts)'
 )
 provides=('titania')
 conflicts=('titania')

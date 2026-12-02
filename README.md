@@ -101,6 +101,10 @@ sudo make uninstall                   # same PREFIX/LIBDIR: removes exactly what
 titania --clean-cache                 # delete your caches (images, downloaded VC++ installers)
 ```
 
+Fonts: Windows programs get the host's fonts through fontconfig. Microsoft's core fonts are not downloadable from
+Microsoft any more; install them from your distribution (Arch: `ttf-ms-fonts` from the AUR) or at least
+`ttf-liberation`, whose Liberation Sans/Serif/Mono have the metrics of Arial, Times New Roman and Courier New.
+
 `make install` puts the runtimes under `$LIBDIR/titania/{x86_64,i386}/` (each with its
 `ntdll.so`), DXVK and VKD3D-Proton under `$LIBDIR/titania/{dxvk,vkd3d-proton}/`, links
 `$BINDIR/titania` to the 64-bit one and writes every installed path to
