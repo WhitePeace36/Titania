@@ -455,11 +455,12 @@ const char *trust_text(long r)
 
 /* ------------------------------------------------------------------ the table */
 
-enum : unsigned { ROOT_MS_2011 = 1, ROOT_MS_2001 = 2 };
+enum : unsigned { ROOT_MS_2011 = 1, ROOT_MS_2001 = 2, ROOT_VERISIGN_G5 = 4 };
 struct Root { unsigned bit; const char *pem; size_t len; };
 const Root ROOTS[] = {
     { ROOT_MS_2011, MS_ROOT_2011, sizeof MS_ROOT_2011 - 1 },
     { ROOT_MS_2001, MS_ROOT_2001, sizeof MS_ROOT_2001 - 1 },
+    { ROOT_VERISIGN_G5, VERISIGN_G5_ROOT, sizeof VERISIGN_G5_ROOT - 1 },   /* NVIDIA's packages */
 };
 
 /* what an installed entry leaves in the prefix, per architecture (%ARCH% is x64 or x86):
@@ -471,8 +472,9 @@ const Root ROOTS[] = {
  *   CHK_FILEVER a = a file in the architecture's system directory with a FileVersion of at least b; the
  *             first such check's file version is the installed version
  *   CHK_KEY   a = a key under HKLM that must exist (a COM class's InprocServer32)
+ *   CHK_PATH  a = a file below C:\ ("program files (x86)/nvidia corporation/physx/common/physxloader.dll"; any case)
  * A registry key of the x86 architecture counts in either registry view (see reg_view32). */
-enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER, CHK_KEY };
+enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER, CHK_KEY, CHK_PATH };
 struct Check { CheckKind kind; const char *a, *b; };
 struct Source { const char *url, *sha256; };   /* sha256: NULL for a link whose target changes */
 
@@ -492,7 +494,7 @@ struct Entry {
     bool burn;               /* a WiX Burn bundle: its log has the whole exit code */
     bool new_prefix;         /* installed into every new prefix */
     Check checks[6];
-    const char *cache_stem;  /* cache file: <stem>.<arch>.exe */
+    const char *cache_stem;  /* cache file: <stem>.<arch>.exe (.msi: a Windows Installer package, run by msiexec /i) */
     const char *state_stem;  /* <prefix>/<stem>.state, .log; C:\windows\temp\<stem>_<arch>.log */
     const char *fallback;    /* what programs do without it (the failure message) */
     const char *retry;       /* the command that retries, before the prefix */
@@ -503,6 +505,7 @@ struct Entry {
     const char *classes = nullptr;   /* COM classes (lowercase "{clsid}", or a lowercase ProgID where * matches any run; space separated)
                                         that are the entry's: activation prefers its registered server over a builtin, and
                                         asking for one that is not registered starts the install, as a trigger DLL does */
+    const char *needs = nullptr;  /* ids (space separated) of entries that must be installed in the prefix first */
 };
 
 const Entry ENTRIES[] = {
@@ -598,6 +601,42 @@ const Entry ENTRIES[] = {
       "{88d969c4-f192-11d4-a65f-0040963251e5} {88d969c5-f192-11d4-a65f-0040963251e5} {88d969c6-f192-11d4-a65f-0040963251e5} {88d969c8-f192-11d4-a65f-0040963251e5} "
       "{88d969c9-f192-11d4-a65f-0040963251e5} {88d969ca-f192-11d4-a65f-0040963251e5} {88d969d6-f192-11d4-a65f-0040963251e5} "
       "{7c6e29bc-8b8b-4c3d-859e-af6cd158be0f} {00b7e0ab-817a-44ad-a04b-d1148d524136} msxml2.*.4.0" },
+    /* NVIDIA PhysX System Software: the runtime of PhysX 2.x games (PhysXLoader.dll and the engine it picks by the SDK
+     * version the game asks for). 9.14.0702 is the last release that is a Windows Installer package (later ones use
+     * NVIDIA's own installer with services) and has the engines 2.7.1-2.8.4; one 32-bit package with the 32- and 64-bit
+     * loaders, installed into Program Files (x86)\NVIDIA Corporation\PhysX\Common, which it adds to the system PATH
+     * (the loader finds the DLLs through it: src/process.cpp reads the registry environment). Signed by NVIDIA under
+     * VeriSign's G5 root. */
+    { "physx", "NVIDIA PhysX System Software 9.14.0702", "the NVIDIA PhysX System Software", "NVIDIA's PhysX System Software", "9.14.0702",
+      { { nullptr, nullptr },
+        { "https://us.download.nvidia.com/Windows/9.14.0702/PhysX-9.14.0702-SystemSoftware.msi",
+          "0a022e28accf5851be9d6577487cdcd3d3a3e2a8a21a64456b72b415c217f03c" } },
+      ROOT_VERISIGN_G5, "/O=NVIDIA Corporation",
+      "physxloader physxloader64 physxdevice physxdevice64 physxupdateloader physxupdateloader64", "/qn /norestart", "/l*v", false, false,
+      { { CHK_PATH, "program files (x86)/nvidia corporation/physx/common/physxloader.dll", nullptr },
+        { CHK_PATH, "program files (x86)/nvidia corporation/physx/common/physxloader64.dll", nullptr } },
+      "physx", "redist-physx", "PhysX games do not start without it", "titania --install-redist physx" },
+    /* the AGEIA-era engines 2.3.1-2.8.0, which 9.14 no longer has (games of 2006-2008): only on request, a missing
+     * PhysXLoader.dll installs the current one above */
+    { "physxlegacy", "NVIDIA PhysX System Software Legacy 9.13.0604", "the NVIDIA PhysX System Software Legacy", "NVIDIA's PhysX System Software Legacy", "9.13.0604",
+      { { nullptr, nullptr },
+        { "https://us.download.nvidia.com/Windows/9.13.0604/PhysX-9.13.0604-SystemSoftware-Legacy.msi",
+          "2b78df4a9004f5c4220d62c363709e5ac5e2e58df9f2284df0254cbfa4970d91" } },
+      ROOT_VERISIGN_G5, "/O=NVIDIA Corporation", nullptr, "/qn /norestart", "/l*v", false, false,
+      { { CHK_PATH, "program files (x86)/nvidia corporation/physx/common/physxloader.dll", nullptr },
+        { CHK_PATH, "program files (x86)/nvidia corporation/physx/engine/v2.3.1/physxcore.dll", nullptr } },
+      "physx-legacy", "redist-physxlegacy", "Games on PhysX 2.3-2.7.0 cannot use hardware-independent physics without it",
+      "titania --install-redist physxlegacy" },
+    /* Microsoft XNA Framework 4.0 (managed assemblies in the .NET 4 GAC, XnaNative.dll, and a DirectX setup run of its
+     * own): 32-bit only, and its package refuses to install without the .NET Framework 4. Nothing native asks for it
+     * by DLL name, so it is installed on request. */
+    { "xna40", "Microsoft XNA Framework Redistributable 4.0", "the Microsoft XNA Framework 4.0", "Microsoft's XNA Framework 4.0", "4.0.20823.0",
+      { { nullptr, nullptr },
+        { "https://download.microsoft.com/download/A/C/2/AC2C903B-E6E8-42C2-9FD7-BEBAC362A930/xnafx40_redist.msi",
+          "47260420773a20443fb1e38a89b7f39c5237a80a842de598e6c8f7f90a3bbd6d" } },
+      ROOT_MS_2011, "/O=Microsoft Corporation", nullptr, "/qn /norestart", "/l*v", false, false,
+      { { CHK_REG, "software\\microsoft\\xna\\framework\\v4.0", "Installed" } },
+      "xna40", "redist-xna40", "XNA games cannot run without it", "titania --install-redist xna40", nullptr, false, nullptr, nullptr, nullptr, "dotnet48" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -718,6 +757,14 @@ std::vector<std::string> curl_base(bool allow_file)
 }
 
 struct Installer { std::string path, version, sha256; bool from_cache = false; };
+/* the file name extension of e's installer: ".msi" when its (built-in) URL names a Windows Installer package,
+ * which `titania <file>.msi ARGS` hands to msiexec /i, else ".exe" (an override URL does not change it) */
+const char *inst_ext(const Entry &e, int ai)
+{
+    const char *u = e.src[ai].url;
+    size_t n = u ? strlen(u) : 0;
+    return n > 4 && !strcasecmp(u + n - 4, ".msi") ? ".msi" : ".exe";
+}
 
 /* a verified installer of e for ARCHS[ai]: the cache when it is pinned or recent (or Microsoft's link
  * still names it, or we are offline), else a fresh download */
@@ -727,7 +774,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     std::string dir = cache_dir();
     if (dir.empty()) { why = "no cache directory (neither XDG_CACHE_HOME nor HOME is set)"; return false; }
     mkdirs(dir);
-    std::string file = dir + "/" + e.cache_stem + "." + arch + ".exe", metaf = file + ".meta", url = url_for(e, ai), pin = pin_for(e, ai), meta;
+    std::string file = dir + "/" + e.cache_stem + "." + arch + inst_ext(e, ai), metaf = file + ".meta", url = url_for(e, ai), pin = pin_for(e, ai), meta;
     bool cached = is_file(file) && read_text(metaf, meta) && !kv_get(meta, "sha256").empty();
     /* review 73a F5: an override is said, every time */
     if (url_overridden(e, ai)) out.say("%s: the download URL is overridden by the environment: %s", arch, url.c_str());
@@ -787,7 +834,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
             cached = false;   /* thrown away: fetch it again */
         }
     }
-    std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + ".part-" + std::to_string(getpid());
+    std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + inst_ext(e, ai) + ".part-" + std::to_string(getpid());
     out.say("%s: downloading %s", arch, url.c_str());
     std::vector<std::string> a = curl_base(url_overridden(e, ai));
     a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, "--url", url });
@@ -913,6 +960,26 @@ std::string sxs_installed(const std::string &prefix, const char *arch, const cha
     closedir(d);
     return best;
 }
+/* rel ("windows/microsoft.net/...", '/'-separated) below dir, each component matched in any case as Windows
+ * does: the host path, "" when some component is missing */
+std::string path_ci(const std::string &dir, const char *rel)
+{
+    std::string cur = dir;
+    for (const char *p = rel; *p;) {
+        const char *e = strchr(p, '/');
+        std::string comp(p, e ? (size_t)(e - p) : strlen(p));
+        p = e ? e + 1 : p + comp.size();
+        if (comp.empty()) continue;
+        DIR *d = opendir(cur.c_str());
+        if (!d) return "";
+        std::string hit;
+        while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, comp.c_str())) { hit = de->d_name; break; }
+        closedir(d);
+        if (hit.empty()) return "";
+        cur += "/" + hit;
+    }
+    return cur;
+}
 /* do the entry's checks hold for this architecture; version: what is installed ("" unknown) */
 bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &version)
 {
@@ -945,6 +1012,8 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             std::string v = sxs_installed(prefix, ARCHS[ai], c.a, c.b);
             if (v.empty() || (e.version && version_cmp(v, e.version) < 0)) return false;
             if (version.empty()) version = v;
+        } else if (c.kind == CHK_PATH) {
+            if (!is_file(path_ci(prefix + "/drive_c", c.a))) return false;
         }
     }
     if (version.empty() && e.version) version = e.version;
@@ -1176,6 +1245,20 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     std::string why;
     Installer inst[2];
     bool ok = true;
+    /* what its installer needs in the prefix first (XNA: the .NET Framework): said, not installed from here (an
+     * install of it would wait for the lock this one holds) */
+    for (const char *p = e.needs; ok && p && *p;) {
+        const char *sp = strchr(p, ' ');
+        std::string id(p, sp ? (size_t)(sp - p) : strlen(p));
+        p += id.size() + (sp ? 1 : 0);
+        if (id.empty()) continue;
+        const Entry *n = entry_by_id(id.c_str());
+        if (!n) { ok = false; why = "it needs \"" + id + "\", which this Titania cannot install yet"; break; }
+        std::string have;
+        bool there = false;
+        for (int i = 0; i < 2 && !there; i++) there = n->src[i].url && checks_ok(*n, prefix, i, have);
+        if (!there) { ok = false; why = std::string("it needs ") + n->name + " first (titania --install-redist " + n->id + ")"; }
+    }
     for (int i = 0; i < 2 && ok; i++) if (e.src[i].url) ok = obtain(e, i, out, inst[i], why);
     std::string versions;
     for (int i = 0; i < 2 && ok; i++) {
@@ -1370,6 +1453,7 @@ int entry_missing(const Entry *e, const std::string &what, int has_builtin, int 
     if (rc == -2)
         fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
                 e->name, o.detach_after, log_path(*e, p).c_str());
+    if (rc == 0) { extern void tt_registry_environment(void); tt_registry_environment(); }   /* a directory it added to the Path */
     return rc == 0;
 }
 
@@ -1443,7 +1527,7 @@ void tt_vcredist_cache_clean(void)
         if (fstatat(dirfd(dp), s, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;
         if (unlinkat(dirfd(dp), s, 0)) continue;
         bytes += (uint64_t)st.st_blocks * 512;
-        if (strlen(s) > 4 && !strcmp(s + strlen(s) - 4, ".exe")) n++;
+        if (strlen(s) > 4 && (!strcmp(s + strlen(s) - 4, ".exe") || !strcmp(s + strlen(s) - 4, ".msi"))) n++;
     }
     closedir(dp);
     bool gone = !rmdir(d.c_str());
