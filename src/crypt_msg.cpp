@@ -670,8 +670,14 @@ uint64_t asn1_time_ft(const ASN1_TIME *t)
 {
     struct tm tm;
     if (!t || ASN1_TIME_to_tm(t, &tm) != 1) return 0;
-    time_t s = timegm(&tm);
-    return (long long)s > -11644473600LL ? ((uint64_t)((long long)s + 11644473600LL)) * 10000000ull : 0;
+    /* days since 1601-01-01 from the civil date, without time_t (32 bits on i386: dates after 2038 would wrap) */
+    long long y = tm.tm_year + 1900LL, m = tm.tm_mon + 1, d = tm.tm_mday;
+    y -= m <= 2;
+    long long era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    long long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long long days = era * 146097 + doe - 719468 + 134774;   /* 719468: 0000-03-01 -> 1970-01-01; 134774: 1601 -> 1970 */
+    long long s = days * 86400LL + tm.tm_hour * 3600LL + tm.tm_min * 60LL + tm.tm_sec;
+    return s > 0 ? (uint64_t)s * 10000000ull : 0;
 }
 /* the time of the signer's timestamp (FILETIME), 0 when it has none that verifies: an RFC 3161 token
  * (unsigned attribute 1.3.6.1.4.1.311.3.3.1) whose messageImprint is the hash of the signer's signature,
