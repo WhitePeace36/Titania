@@ -413,6 +413,7 @@ extern "C"
 #endif
 bool tt_peek_word(const size_t *addr, size_t *out);   /* one word that may be unmapped: false, no fault */
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
+bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
 #define TT_X(n) { #n, (void *)tt_##n }
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
     static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \

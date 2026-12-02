@@ -546,6 +546,34 @@ static void test_peek_cost(void)
     CHECK(best < 80.0);
 }
 
+/* topic 83: only real mouse input is merged; a program's posted WM_MOUSEMOVEs all arrive (bug: merged) */
+static void test_posted_mousemove(void)
+{
+    flush();
+    for (int i = 0; i < 3; i++) CHECK(PostMessageW(g_hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(i, i)));
+    MSG m; int n = 0;
+    while (PeekMessageW(&m, g_hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) { CHECK(m.lParam == MAKELPARAM(n, n)); n++; }
+    CHECK(n == 3);
+}
+/* a thread's message queue goes when the thread ends without windows (bug: never freed, ~240 KB each;
+ * review 85). Freed after a grace time, by a later thread end. A thread with a window keeps it. */
+static DWORD WINAPI queue_user(void *p) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE); if (p) CreateWindowW(L"QTest", L"", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL); return 0; }
+static DWORD WINAPI queue_none(void *p) { (void)p; return 0; }
+static void run_thread(LPTHREAD_START_ROUTINE f, void *arg) { HANDLE t = CreateThread(NULL, 0, f, arg, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); }
+static void test_queue_freed(void)
+{
+    int (WINAPI *queues)(void) = (int (WINAPI *)(void))GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestQueues");
+    if (!queues || queues() < 0) { printf("note: no test hooks, queue release not checked\n"); return; }
+    int n0 = queues();
+    for (int i = 0; i < 40; i++) run_thread(queue_user, NULL);
+    run_thread(queue_user, (void *)1);   /* this one keeps its window, and with it its queue */
+    CHECK(queues() >= n0 + 41);          /* retired, not freed yet */
+    Sleep(2200);
+    run_thread(queue_none, NULL);        /* frees what is past the grace time */
+    CHECK(queues() == n0 + 1);
+    MSG m; CHECK(!PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE) || m.message);   /* this thread's queue is alive */
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -568,6 +596,8 @@ int main(int argc, char **argv)
         test_gated_internal();
         test_no_spin();
         test_peek_cost();
+        test_posted_mousemove();
+        test_queue_freed();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);

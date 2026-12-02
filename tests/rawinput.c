@@ -210,6 +210,27 @@ static void test_buffer(void)
 
     /* one more byte succeeds */
     move(5, 0, 0);
+    /* a bad buffer or size pointer is ERROR_NOACCESS and takes nothing out of the queue (bug: a fault with
+     * the event already taken; review 85) */
+    {
+        size = MOUSE_BLOCK + 1; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputBuffer((RAWINPUT *)(ULONG_PTR)0x10, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputBuffer((RAWINPUT *)buf, (UINT *)(ULONG_PTR)0x10, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+        char *ro = (char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD old;
+        CHECK(ro && VirtualProtect(ro, 4096, PAGE_READONLY, &old));
+        size = MOUSE_BLOCK + 1; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputBuffer((RAWINPUT *)ro, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);   /* read-only */
+        CHECK(VirtualProtect(ro, 4096, PAGE_READWRITE, &old) && VirtualProtect(ro + 4096, 4096, PAGE_NOACCESS, &old));
+        size = MOUSE_BLOCK + 1; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputBuffer((RAWINPUT *)(ro + 4096 - 16), &size, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);   /* runs into a page without access */
+        size = 16;   /* the part that is there: too small, as usual */
+        CHECK(GetRawInputBuffer((RAWINPUT *)(ro + 4096 - 16), &size, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        VirtualFree(ro, 0, MEM_RELEASE);
+        CHECK(queued_inputs() == 1);   /* the event is still there (and now gone) */
+        move(5, 0, 0);
+    }
     size = MOUSE_BLOCK + 1; memset(buf, 0, sizeof buf);
     CHECK(GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER)) == 1 && size == MOUSE_BLOCK + 1);
     CHECK(b64->header.dwType == RIM_TYPEMOUSE && b64->header.wParam == 0 && b64->data.mouse.lLastX == 5);

@@ -151,6 +151,9 @@ struct tt_msgq {
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
 };
 
+/* the queue of every thread that ended (tt_user_thread_exit): posts to it fail, nothing reads it */
+static struct tt_msgq dead_queue;
+static int queues_live;   /* allocated and not freed yet (a test hook reads it) */
 static struct tt_msgq *queue_of(tt_thread *t)
 {
     if (!t->msgq) {
@@ -159,6 +162,7 @@ static struct tt_msgq *queue_of(tt_thread *t)
         q->owner = t;
         q->earliest_due = ~0ull;
         if (!__sync_bool_compare_and_swap(&t->msgq, NULL, q)) free(q);
+        else __atomic_add_fetch(&queues_live, 1, __ATOMIC_RELAXED);
     }
     return t->msgq;
 }
@@ -223,6 +227,7 @@ static bool key_class(uint16_t qs, UINT msg)
 static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0)
 {
     struct tt_msgq *q = queue_of(t);
+    if (q == &dead_queue) return false;   /* the thread ended */
     if (!qs) qs = m == TT_WM_CONFIGURE || m == TT_WM_CALL ? QS_INTERNAL_ : m == 0x0312 /* WM_HOTKEY */ ? QS_POSTED_ | QS_HOTKEY_ : QS_POSTED_;
     /* `changed` is set only once the entry is in: a PeekMessage that clears it afterwards finds the
      * entry (bug: set first, a PeekMessage in between cleared it, missed the entry, and a following
@@ -235,8 +240,9 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw
         TT_FIXME("message queue overflow\n");
         return false;
     }
-    /* coalesce consecutive WM_MOUSEMOVE like Windows does */
-    if (m == WM_MOUSEMOVE && q->tail != q->head) {
+    /* coalesce consecutive WM_MOUSEMOVE input like Windows does; a program's posted WM_MOUSEMOVEs stay
+     * apart, as there (bug: they were merged too, topic 83) */
+    if (m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_ && q->tail != q->head) {
         int last = (q->tail + QMAX - 1) % QMAX;
         if (q->ring[last].message == WM_MOUSEMOVE && q->ring[last].hwnd == h && q->hw[last] == hw && q->qs[last] == qs) {
             q->ring[last].wParam = w; q->ring[last].lParam = l; q->ring[last].time = msg_time(); q->ring[last].pt = cursor_pos;
@@ -625,14 +631,19 @@ static WNDPROC proc_for(WNDPROC p, bool unicode, bool want_unicode)
     pthread_mutex_unlock(&proc_lock);
     return (WNDPROC)(uintptr_t)(0xFFFF0000u | (unsigned)i);
 }
-/* calls window w's procedure with a message handed over by an API of kind from_unicode */
-static LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
+/* calls window w's procedure with a message handed over by an API of kind from_unicode; the translation
+ * is out of line so that the common case stays a bit test and a call */
+static __attribute__((noinline)) LRESULT call_wndproc_xlate(tt_window *w, WNDPROC p, UINT m, WPARAM wp, LPARAM lp, bool to, int slot)
+{
+    return translate(w, m, wp, lp, to, slot, [&](UINT m2, WPARAM a, LPARAM b) { return call_proc_in_ctx(w, p, w->hwnd, m2, a, b); });
+}
+static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
 {
     if (!w || !w->proc) return 0;
     WNDPROC p = w->proc;
-    if (xlate_msg(m)) {
+    if (__builtin_expect(xlate_msg(m), 0)) {
         bool to = takes_unicode((const void *)p, w->proc_unicode, m);
-        if (to != from_unicode) return translate(w, m, wp, lp, to, slot, [&](UINT m2, WPARAM a, LPARAM b) { return call_proc_in_ctx(w, p, w->hwnd, m2, a, b); });
+        if (to != from_unicode) return call_wndproc_xlate(w, p, m, wp, lp, to, slot);
     }
     return call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
 }
@@ -642,6 +653,7 @@ static LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, boo
 static void queue_sent(tt_thread *t, tt_sent *s)
 {
     struct tt_msgq *q = queue_of(t);
+    if (q == &dead_queue) { if (s->kind != SENT_WAIT) free(s); return; }   /* the thread ended (a waiting sender sees it finished and stops) */
     s->next = NULL;
     pthread_mutex_lock(&q->lock);
     tt_sent **p = &q->sent;
@@ -658,7 +670,10 @@ static LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t f
     tt_window *w = tt_window_get(h);
     if (!w) { if (from) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     tt_thread *me = tt_ensure_thread();
-    if (w->thread == me) return from ? call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND) : call_wndproc(w, m, wp, lp);
+    if (w->thread == me) {
+        if (from && __builtin_expect(xlate_msg(m), 0)) return call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
+        return call_wndproc(w, m, wp, lp);   /* the fast path: a tail call, as before the translation came */
+    }
     /* cross-thread: queue to the owner and wait (processing our own sent messages meanwhile) */
     tt_sent *s = ((tt_sent*)calloc(1, sizeof *s));
     s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
@@ -2263,7 +2278,7 @@ static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_w
 
 /* ------------------------------------------------------------------ messages */
 
-static LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
+static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
     if (h == (HWND)(LONG_PTR)0xFFFF) { FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c))) send_message_from(c->hwnd, m, w, l, from); return 0; }
     return send_message_from(h, m, w, l, from);
@@ -4431,8 +4446,12 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
     const UINT ohdr = 24, big = 48;                          /* RAWINPUTHEADER and sizeof(RAWINPUT) of 64-bit Windows */
     struct tt_msgq *q = my_queue();
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }   /* the polling case */
+    /* a bad size or buffer is ERROR_NOACCESS, found before anything is taken out of the queue (Windows probes
+     * them; bug: a fault, review 85) */
+    if (!tt_mem_writable(size, sizeof *size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
     if (room > QMAX * big) room = QMAX * big;                /* more than a full queue never comes */
+    if (data && !tt_mem_writable(data, room ? room : 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     if (data && room > rib_cap) {
         UINT cap = room < 4096 ? 4096 : room;
         uint8_t *nb = (uint8_t *)realloc(rib_buf, cap);
@@ -4488,6 +4507,46 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
     if (max <= next) { *size = next; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     return count;
 }
+/* a thread ends (process.cpp, on the thread, after DLL_THREAD_DETACH): its raw input scratch goes, and its
+ * message queue when no window of it is left (bug: ~240 KB per thread that ever looked at messages was
+ * never freed; SDL restarts its raw input thread per relative-mode toggle, review 85). Later posts to the
+ * thread fail on the dead queue. A poster that looked the queue up just before keeps using it for a few
+ * instructions: the memory is freed only after a grace time, by a later thread end. */
+static struct retired_q { struct tt_msgq *q; uint64_t at; struct retired_q *next; } *retired;
+static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
+static const uint64_t retire_grace_ms = 2000;
+void tt_user_thread_exit(tt_thread *t)
+{
+    free(rib_buf); rib_buf = nullptr; rib_cap = 0;
+    struct retired_q *gone = nullptr;
+    uint64_t now = now_ms();
+    pthread_mutex_lock(&retired_lock);
+    for (struct retired_q **pp = &retired; *pp; ) {
+        if (now - (*pp)->at >= retire_grace_ms) { struct retired_q *r = *pp; *pp = r->next; r->next = gone; gone = r; }
+        else pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&retired_lock);
+    while (gone) {
+        struct retired_q *r = gone; gone = r->next;
+        for (tt_timer *tm = r->q->timers; tm; ) { tt_timer *n = tm->next; free(tm); tm = n; }
+        pthread_mutex_destroy(&r->q->lock);
+        free(r->q); free(r);
+        __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
+    }
+    struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+    if (!q || q == &dead_queue) return;
+    FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
+    struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
+    if (!r) return;
+    pthread_mutex_lock(&q->lock);   /* a poster inside queue_post finishes first */
+    __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&q->lock);
+    r->q = q; r->at = now;
+    pthread_mutex_lock(&retired_lock);
+    r->next = retired; retired = r;
+    pthread_mutex_unlock(&retired_lock);
+}
+static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
  * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
@@ -6123,7 +6182,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),

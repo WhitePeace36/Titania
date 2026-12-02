@@ -1214,6 +1214,23 @@ bool tt_mem_readable(const void *p, size_t n)
     }
     return true;
 }
+/* writable: a byte of every page read and written back with process_vm_readv/writev, which fail with
+ * EFAULT on unmapped or read-only pages instead of faulting (a write without FOLL_FORCE) */
+bool tt_mem_writable(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;   /* wraps around */
+    for (;;) {   /* the first byte of the range, then the first byte of every further page */
+        char b;
+        struct iovec l = { &b, 1 }, r = { (void *)a, 1 };
+        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1 || process_vm_writev(getpid(), &l, 1, &r, 1, 0) != 1) return false;
+        uintptr_t next = (a | 4095) + 1;
+        if (next == 0 || next > last) return true;
+        a = next;
+    }
+}
 /* Windows touches the pages under an exception handler: on a guard page that raises (and swallows)
  * STATUS_GUARD_PAGE_VIOLATION, so the pointer is "bad" and the guard is gone. The first page that fails is it. */
 extern bool tt_vm_guard_consume(const void *addr);

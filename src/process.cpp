@@ -1415,6 +1415,7 @@ static void *thread_trampoline(void *p)
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
+    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     thread_list_remove(t);
     /* no SuspendThread/TerminateThread stop from here on: a thread that counts as ended must really end, or
      * its memory would never be freed. A suspender waiting for it gives up when it sees it finished, which
@@ -2465,6 +2466,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     drop_live(t, code);
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     thread_list_remove(t);
     tt_thread_finished(t);
     for (;;) pause();   /* main() joins this pthread: it never returns */

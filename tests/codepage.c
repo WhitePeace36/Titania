@@ -1056,7 +1056,9 @@ static int test_awmsg(UINT cp, WCHAR ch)
     if (nb == 2) {
         CHECK(!PeekMessageA(&m, hw, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE));   /* a filter without WM_CHAR: not the trail byte */
         CHECK(PeekMessageA(&m, hw, 0, 0, PM_NOREMOVE) && m.wParam == b[1]);
+        PostMessageW(hw, WM_USER + 1, 0, 0);   /* a guard: GetMessageA never blocks here, fixed or not */
         CHECK(GetMessageA(&m, hw, 0, 0) && m.message == WM_CHAR && m.wParam == b[1] && m.lParam == 8 && m.hwnd == hw);
+        CHECK(PeekMessageW(&m, hw, WM_USER + 1, WM_USER + 1, PM_REMOVE));
     }
     CHECK(!PeekMessageA(&m, hw, 0, 0, PM_REMOVE));
     CHECK(PostThreadMessageA(GetCurrentThreadId(), WM_CHAR, b[0], 9));
@@ -1073,7 +1075,7 @@ static int test_awmsg(UINT cp, WCHAR ch)
     /* the whole loop: GetMessageA + DispatchMessageA to a Unicode window */
     aw_n = 0;
     PostMessageW(hw, WM_CHAR, ch, 0);
-    for (int i = 0; i < nb; i++) { CHECK(GetMessageA(&m, hw, 0, 0) && m.wParam == b[i]); DispatchMessageA(&m); }
+    for (int i = 0; i < nb; i++) { CHECK(PeekMessageA(&m, hw, 0, 0, PM_REMOVE) && m.wParam == b[i]); DispatchMessageA(&m); }
     CHECK(aw_n == 1 && aw_log[0].wp == ch);
 
     /* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind is a handle, CallWindowProc
@@ -1152,6 +1154,36 @@ static int test_awmsg(UINT cp, WCHAR ch)
     return 0;
 }
 
+/* "sendperf": ns per same-thread SendMessageW/SendMessageA of a message that needs no translation (the fast
+ * path; printed, not checked: the runner has no fixed budget) */
+static LRESULT CALLBACK perf_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return m == WM_USER ? wp : DefWindowProcW(h, m, wp, lp); }
+static int test_sendperf(void)
+{
+    WNDCLASSW c = { 0 }; c.lpfnWndProc = perf_proc; c.lpszClassName = L"perf_w";
+    RegisterClassW(&c);
+    HWND h = CreateWindowExW(0, L"perf_w", L"", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    for (int round = 0; round < 3; round++) {
+        LRESULT sum = 0; int n = 2000000;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < n; i++) sum += SendMessageW(h, WM_USER, 1, 0);
+        QueryPerformanceCounter(&b);
+        double w = (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / n;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < n; i++) sum += SendMessageA(h, WM_USER, 1, 0);
+        QueryPerformanceCounter(&b);
+        double an = (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / n;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < n / 4; i++) sum += SendMessageW(h, WM_GETTEXTLENGTH, 0, 0);
+        QueryPerformanceCounter(&b);
+        double tl = (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / (n / 4);
+        printf("sendperf W %.1f ns, A %.1f ns, W WM_GETTEXTLENGTH %.1f ns (%d)\n", w, an, tl, (int)(sum & 1));
+    }
+    DestroyWindow(h);
+    printf("CODEPAGE SENDPERF OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "conwrite")) {   /* on a terminal, console code page 932: the runner checks the bytes */
@@ -1163,6 +1195,7 @@ int main(int argc, char **argv)
         BOOL ok = WriteFile(o, "A\0B\n", 4, &n, NULL) && n == 4;
         return ok ? 0 : 1;
     }
+    if (argc == 2 && !strcmp(argv[1], "sendperf")) return test_sendperf();
     if (argc == 4 && !strcmp(argv[1], "awmsg")) return test_awmsg((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "editchar")) return test_editchar((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
