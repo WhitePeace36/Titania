@@ -151,10 +151,11 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 6. **gdi32 metafiles + usp10 (235)**, **dbghelp symbols (213)**, **winspool (184)**,
    **shell32 shell items (215)**, **advapi32 crypto/registry hives (214)**, **imm32 (129)**.
 7. Locale data: GetLocaleInfo/number formats are en-US only; a real NLS table is its own project.
-8. waveIn needs capture endpoints in `src/audio.cpp`; MIDI needs a synthesiser (e.g. FluidSynth).
+8. (waveIn on capture endpoints and MIDI synthesis, FluidSynth or a builtin GM synthesiser: done,
+   `src/winmm_wave.cpp`, `src/midi_synth.cpp`.)
 9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes):
-   `SetWindowRgn`, IME (`Imm*` on zwp_text_input_v3); `ChooseColor`/`ChooseFont`/`PrintDlg` (no portal
-   equivalent except printing); `IFileDialogCustomize` (extra controls the portal cannot show).
-10. Out-of-process COM (`LocalServer32`) needs cross-process marshalling (rpcrt4 NDR, item 2). Loader:
-    forwarded exports keep their target DLL loaded for good (a reference per resolution).
+   `ChooseColor`/`ChooseFont`/`PrintDlg` (no portal equivalent except printing); `IFileDialogCustomize` (extra controls the portal cannot show).
+10. Loader: forwarded exports keep their target DLL loaded for good (a reference per resolution).
+    (Out-of-process COM, `LocalServer32` with cross-process marshalling: done 2 Dec, `src/orpc.cpp`,
+    `tests/comlocal.c`.)
 11. DirectDraw without D3D (2D ddraw): d7vk covers D3D7 only; a Titania ddraw for 2D is needed.

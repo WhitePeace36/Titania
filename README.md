@@ -6,9 +6,9 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 
 > Status: **early but broadening**. The core runtime, the Wayland window manager, the
 > Vulkan bridge, DXVK's Direct3D 11 path, the registry, Winsock, WASAPI audio and XInput
-> gamepads work and are covered by tests. It is not a drop-in Wine replacement yet: MSVC
-> runtime builtins, overlapped sockets, cross-process kernel objects and 32-bit apps are
-> still missing. See
+> gamepads work and are covered by tests, and so do 32-bit programs, overlapped sockets,
+> cross-process kernel objects and the MSVC runtime (Microsoft's redistributable, builtin
+> fallback). It is not a drop-in Wine replacement yet. See
 > [docs/arch/status.md](docs/arch/status.md).
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
@@ -37,8 +37,8 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
 | IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
-| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on native PipeWire, PulseAudio protocol as fallback; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 and X3DAudio | ✅ (DirectSound, xWMA: roadmap) |
-| Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx` | ✅ (WGI/DirectInput: roadmap) |
+| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on native PipeWire, PulseAudio protocol as fallback; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
+| Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx`; Windows.Gaming.Input, DirectInput | ✅ |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
 | MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
 | Processes: `CreateProcess` (exact command line, environment block, std handles, `CREATE_SUSPENDED`, 32-bit exit codes), job objects | ✅ |
@@ -50,15 +50,15 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, window stations/desktops | ✅ |
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
 | **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
-| user32 resources (strings, menus, accelerators), clipboard (in-process), version resources, pdh counters | ✅ |
-| Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view and tree view, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ (toolbar, status bar, tab and other comctl32 controls: roadmap) |
+| user32 resources (strings, menus, accelerators), clipboard (Wayland `wl_data_device`), version resources, pdh counters | ✅ |
+| Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view, tree view, toolbar, status bar, tab, trackbar, up-down and progress controls, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
-| **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL; Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
-| **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode | ✅ (64-bit; media session, sink writer, MFTs: roadmap) |
+| **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through DXVK, ddraw/D3D7 through d7vk (never wined3d); Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
+| **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode; media session, sink writer, MFTs | ✅ (FFmpeg decoding 64-bit only) |
 | MSVC C++ runtime: Microsoft's redistributable installed into new prefixes (verified download, silent install); builtin `msvcp140` (x86-64, STL exceptions, threads, locales, iostreams) as the fallback | ✅ (builtin: `time_get`, named locales, 32-bit: roadmap) |
 | DirectX End-User Runtime (June 2010: D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.7, XACT): Microsoft's package installed when a program asks for one of its DLLs (`titania --install-redist directx`) | ✅ (64-bit XAudio2 2.0-2.7 stay builtin) |
 | .NET Framework 4.8: .NET programs and CLR hosts start through `mscoree.dll` (Titania's shim, forwarding to the framework's `mscoreei.dll`); Microsoft's framework is installed on demand from its offline installer (`titania --install-redist dotnet48`); console, crypto, sockets, WinForms programs run on x64 and x86 | ✅ (no NGEN images, `HttpListener` and .NET 3.5: roadmap) |
-| IME, Wayland clipboard | ❌ roadmap |
+| IME on `text-input-v3` | ✅ |
 
 ## Build
 
@@ -213,34 +213,16 @@ Gamepads need read access to `/dev/input/event*`. Desktop distributions grant it
 logged-in user for joysticks; rumble additionally needs write access, which the same rule
 gives.
 
-## Test results (AMD Radeon R9 M360 / GCN1 on RADV, Mesa 26.3; headless Weston with the GL renderer; PipeWire 1.6; DXVK 3.2 + VKD3D-Proton 3.1)
+## Tests
 
-```
-== core runtime
-  PASS  hello (CRT, printf, env, modules, exit code)
-  PASS  crt (setjmp/longjmp, Unicode wide ctype, strict imports)
-  PASS  pathcch (PathCch* path API set)
-  PASS  threads (sync objects, SRW, CV, TLS, waits)
-  PASS  files (paths, case-insensitivity, find, CRT)
-  PASS  cxx (C++ exceptions, std::thread)
-  PASS  registry (A/W, enum, RegGetValue, defaults)
-  PASS  registry persistence (second process)
-  PASS  sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)
-  PASS  audio (WASAPI over PulseAudio/PipeWire)
-  PASS  audio reached the sink (monitor capture has the tone)
-  PASS  xinput (evdev mapping, hotplug, rumble, two layouts)
-  SKIP  xinput on a uinput kernel pad (/dev/uinput not writable)
-  PASS  seh (__try/__except/__finally, HW faults)
-== window manager & Vulkan (headless)
-  PASS  window (classes, messages, timers, SendMessage)
-  PASS  vkinfo (vulkan-1.dll bridge)
-== Wayland (headless Weston, gl renderer)
-  PASS  window on Wayland
-  PASS  vkclear (win32 surface -> wayland, FIFO)
-  PASS  vkclear fullscreen 800x600 mode emulation
-  PASS  d3d11clear (DXVK d3d11+dxgi)
-  PASS  d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)
-```
+`make check` builds the 143 test programs (`TESTS` in the Makefile, sources in `tests/`) and runs
+`tests/run_tests.sh`: about 280 checks in the groups "core runtime", "window manager & Vulkan
+(headless)" and "Wayland" (a private headless Weston, or KWin with `TITANIA_TEST_KWIN=1`, plus
+remote-swapchain checks on KWin), ending with `== N passed, N failed, N skipped`. Tests that need
+hardware or optional components (a GPU with DXVK/VKD3D-Proton, `/dev/uinput`, FFmpeg) are
+skipped with the reason. `make check32` runs the same suite as 32-bit programs. The Direct3D
+and display results were validated on an AMD Radeon R9 M360 (GCN1, RADV) with Weston's GL
+renderer, PipeWire, DXVK 3.2 and VKD3D-Proton 3.1.
 
 The uinput test drives a real kernel gamepad (evdev ioctls, udev hotplug, force feedback);
 it runs when `/dev/uinput` is writable, e.g. after `sudo setfacl -m u:$USER:rw /dev/uinput`.
@@ -253,6 +235,9 @@ with letterboxing:
 ![800x600 mode emulated on a 1280x720 output](docs/img/mode-emulation-800x600.png)
 
 ## Layout
+
+`src/` has about 240 source files (one or a few per DLL or subsystem); `CLAUDE.md` maps them to
+their design docs. The core:
 
 ```
 src/loader.cpp    PE loader, builtin registry (incl. "#N" ordinals), unimplemented-import stubs
@@ -279,7 +264,7 @@ src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
 src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
 include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)
 tests/            Windows test programs (mingw), fake_pad.py, tone_check.py, run_tests.sh
-docs/             architecture, language choice, analysis prompt for Wine/Proton-GE, DXVK patch
+docs/             arch/ (architecture per subsystem), language choice, benchmarks, compatibility notes
 ```
 
 ## License

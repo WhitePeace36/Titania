@@ -30,7 +30,6 @@ COM, audio, Media Foundation), [gamepads.md](gamepads.md);
 - Keep the code small enough that one person can understand a subsystem in an afternoon.
 
 **Non-goals (for now)**
-- 32-bit Windows binaries (see roadmap: WoW64-style thunking).
 - Being a drop-in Wine replacement for arbitrary desktop applications (GDI rendering,
   general COM servers, printing, shell integration). Builtin COM classes exist only where
   games need them (MMDevAPI today).

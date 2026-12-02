@@ -19,6 +19,8 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
 - `gamepads.md`: xinput, wgi, winmm_joy, dinput*, joystick, hid
 - No arch file, read the comment at the top of: hbroker (handle broker), msi_api,
   crypto*, crypt32, mfplat/mf*, wic*, iocp, uring, threadpool, proton, steam, anticheat.
+- A commit that finishes a roadmap item also updates `docs/arch/status.md`, `README.md` (What
+  works) and, for imports, `docs/IMPORT_GAPS.md`.
 
 ## Git
 - Never put a `Claude-Session` line or a session URL in commit messages.

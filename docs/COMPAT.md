@@ -122,7 +122,8 @@ What changed for them:
    multi-plane/DCC modifiers are skipped). A window that stops getting frame callbacks (occluded)
    is paced at 10 Hz so the presenter never blocks for good; frames for a window that is not shown
    are given back at once (unpaced).
-3. **DirectComposition.** Not implemented (E_NOTIMPL); see round 16-chromium above for why that is
+3. **DirectComposition.** Not implemented (E_NOTIMPL, `src/hresult_stubs.cpp`; topic 107, not
+   landed); see round 16-chromium above for why that is
    fine for Chromium today. Worth doing with cross-process `SetParent`, for overlays/video planes.
 4. Chromium logs `WSALookupServiceBegin failed with: 10108` (NLA network list, harmless) and
    V8 rejects `--scavenger_direct_old_allocation` (a Chromium flag mismatch, not Titania).
@@ -149,9 +150,12 @@ What changed for them:
      (`tests/comlocal.c` runs that sequence). The controller itself was not re-probed.
    - **Windowed hosting needs cross-process windows (item 2).** The host process
      (EmbeddedBrowserWebView.dll) parents the browser process's `Chrome_WidgetWin_1` into the
-     program's window with `SetWindowPos` and `SetParent` on a window of another process; both fail
-     with `ERROR_INVALID_WINDOW_HANDLE` and the controller fails with `0x80070578` after 130 ms.
-     Visual hosting (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
+     program's window with `SetWindowPos` and `SetParent` on a window of another process. In round 79
+     both failed with `ERROR_INVALID_WINDOW_HANDLE` and the controller with `0x80070578` after
+     130 ms; cross-process `SetParent`/`SetWindowPos` landed on 2 Dec (topic 104, 104b) and the
+     controller has not been re-probed since. Still missing: the nested embedding (the GPU
+     process's window inside the embedded browser window) and DirectComposition, both topic 107,
+     not landed. Visual hosting (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
      Navigation, script and the result path are not reached before that.
    - EdgeUpdate's service and scheduled tasks are registered but do not run (`Install task failed
      0x80040154`: no Task Scheduler COM; `Start service failed 0x80070435`): no automatic updates.

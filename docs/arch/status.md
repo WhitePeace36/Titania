@@ -1,7 +1,8 @@
 # Status and roadmap
 
-**Working and tested** (`make check`: 79 headless tests; 92 with a Wayland session, which adds
-the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks on Weston):
+**Working and tested** (`make check`: 143 test programs, about 280 checks in `tests/run_tests.sh`;
+a Wayland session adds the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel
+checks on Weston; `make check32` runs the suite as 32-bit programs):
 - PE loading and CRT.
 - Threads and all sync primitives.
 - Files and case-insensitive paths.
@@ -70,24 +71,34 @@ the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks
   monitor at 2560x1440, 144 Hz: frames paced at the refresh rate, `wp_presentation` feedback,
   VKD3D-Proton's `VK_KHR_present_wait` does not block).
 
+- comctl32 toolbar, status bar, tab, trackbar, up-down, progress and tooltip controls, label
+  editing and drag images; popup menus and combo box lists as `xdg_popup`s.
+- DirectSound (`dsound.cpp`); XAudio2 xWMA and XMA2 voices through FFmpeg (`xaudio2_codec.cpp`),
+  xapofx; `IAudioMeterInformation`.
+- Windows.Gaming.Input (`wgi.cpp`), DirectInput (`dinput.cpp`), winmm joysticks (`winmm_joy.cpp`).
+- Media Foundation media session, sink writer and MFTs (`mfsession.cpp`, `mfsinks.cpp`,
+  `mftransform.cpp`).
+- IME on `text-input-v3` (`imm.cpp`); the clipboard on `wl_data_device` (`clipboard.cpp`);
+  custom cursor images.
+- io_uring for overlapped file I/O (`uring.cpp`); per-object locks for waits and signals
+  ([sync.md](sync.md)); `FormatMessage` with the system message table.
+- 32-bit programs (`make all32`, [graphics.md](graphics.md)).
+- Out-of-process COM: `LocalServer32` activation and cross-process marshalling (`orpc.cpp`,
+  `tests/comlocal.c`).
+- `SetParent`/`SetWindowPos`/`ShowWindow` across processes ([window.md](window.md), "Windows of
+  other processes").
+
 **Not yet implemented** (priority order for running real games):
-1. The rest of comctl32: toolbar, status bar, tab, trackbar, up-down and progress controls are
-   plain windows; list/tree view label editing, groups, tooltips and drag images. Popup menus are
-   drawn into the owner's surface (clipped to it) instead of `xdg_popup`. Mouse routing sends no
-   `WM_SETCURSOR`/`WM_MOUSEACTIVATE` yet.
-2. The rest of `msvcp140`: `time_get`, the money/messages/collate facets, named locales (only
-   "C"), the experimental filesystem functions, a 32-bit build, msvcp140_2's special math.
-   kernel32's `FormatMessage` has no system message table (it returns "Error N.").
-3. DirectSound on the WASAPI layer; XAudio2 xWMA/XMA voices and xapofx (Proton's Wine xaudio2
-   is no longer a fallback); `IAudioMeterInformation`; PipeWire route volume for hardware sinks.
-4. An io_uring backend for overlapped files.
-5. Windows.Gaming.Input; `winmm` joysticks.
-6. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
-7. Media Foundation beyond the source reader (media session, source resolver, sink writer, MFTs;
-   `src/mfplat.cpp`, `src/mfreader.cpp` on FFmpeg), IME (`text-input-v3`), Wayland clipboard
-   (`wl_data_device`), custom cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
-8. Per-object locks for waits and signals (`tt_sync_lock` is global; BENCHMARKS.md).
-9. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
+1. comctl32 list view groups.
+2. A 32-bit builtin `msvcp140` (the builtin is x86-64 only; 32-bit programs need Microsoft's
+   redistributable).
+3. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
+4. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
+5. GL in child windows at their offset, `WGL_ARB_pbuffer`.
+6. Cross-process windows, the rest: nested embedding (a third process presenting into another
+   process's child window) and DirectComposition, which WebView2 needs; see
+   [COMPAT.md](../COMPAT.md).
+7. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
    decorations on GNOME.
-10. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
-    refresh rates above DisplayPort 1.2's 144 Hz at 1440p, HDR.
+8. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
+   refresh rates above DisplayPort 1.2's 144 Hz at 1440p, HDR.

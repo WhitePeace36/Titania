@@ -160,21 +160,28 @@ StrFormatByteSizeA DWORD fix), OleTranslateColor, LineDDA, ResizePalette, SetMap
 
 ## Stubs and canned results among resolved exports
 
-296 `tt_*` exports ignore all their arguments. The ones that can hide bugs the way 4Classic's
-CryptDeriveKey did (claim success, do nothing):
+Regenerated on 2026-12-02 from `gen/stub_scan.py -v` (static source scan; the program census
+above was not re-run): 315 `tt_*` exports ignore all their arguments. The ones that can hide bugs
+the way 4Classic's CryptDeriveKey did (claim success, do nothing):
 
 | file | functions |
 |---|---|
-| src/crypto.cpp | CryptProtectMemory/CryptUnprotectMemory (no encryption), NCryptOpenStorageProvider/NCryptOpenKey (fail), CryptGetUserKey |
-| src/security.cpp | SetFileSecurityW, SetKernelObjectSecurity, ImpersonateSelf/LoggedOnUser/NamedPipeClient/AnonymousToken, SetThreadToken (TRUE) |
-| src/gdi.cpp | StartPage/EndPage/EndDoc/AbortDoc (-1), Escape, SetDeviceGammaRamp, SetColorAdjustment, GetSystemPaletteEntries |
-| src/kernel32.cpp | HeapDestroy (keeps the heap), RegisterEventSourceW (handle 0x1234), IsDBCSLeadByte(Ex) (FALSE for every code page), SetConsoleCP/OutputCP, GetSystemFirmwareTable |
-| src/user32.cpp, user32_ext.cpp | SetLayeredWindowAttributes, BringWindowToTop, FlashWindow(Ex), WaitForInputIdle, GetWindowRgn/GetWindowRgnBox (0), Dde* client (fails), GetGuiResources |
-| src/misc.cpp | SetWindowRgn (returns 1, no region), DwmSetWindowAttribute/DwmExtendFrameIntoClientArea (S_OK) |
-| src/oleaut32.cpp | LoadTypeLib (always TYPE_E_CANTLOADLIBRARY), RegisterTypeLib (S_OK, nothing stored), RegisterActiveObject (E_NOTIMPL), CreateStdDispatch (E_NOTIMPL) |
-| src/hresult_stubs.cpp | CreateILockBytesOnHGlobal, GetHGlobalFromILockBytes, StgCreateDocfileOnILockBytes, SHGetPropertyStoreForWindow, DCompositionCreateDevice* (E_NOTIMPL) |
-| src/msvcrt*.cpp | `_ismbblead`/`isleadbyte` (0 for every code page), `_controlfp` (canned) |
+| src/gdi.cpp | StartPage/EndPage/EndDoc/AbortDoc (-1), Escape, SetDeviceGammaRamp, SetColorAdjustment |
+| src/kernel32.cpp | RegisterEventSourceW (handle 0x1234) |
+| src/user32.cpp, user32_ext.cpp | BringWindowToTop, WaitForInputIdle, Dde* client (DdeConnect fails), GetGuiResources |
+| src/misc.cpp | DwmSetWindowAttribute/DwmExtendFrameIntoClientArea (S_OK) |
+| src/oleaut32.cpp | LoadTypeLib (always TYPE_E_CANTLOADLIBRARY), RegisterTypeLib (S_OK, nothing stored), CreateStdDispatch (E_NOTIMPL) |
+| src/hresult_stubs.cpp | StgCreateDocfileOnILockBytes, SHGetPropertyStoreForWindow, DCompositionCreateDevice* (E_NOTIMPL) |
+| src/msvcrt_mbcs.cpp | `isleadbyte` (0 for every code page) |
 | src/optional_dlls.cpp | esent Jet* (JET_errFeatureNotAvailable), DXVA2CreateVideoService |
+
+Real implementations since the previous table: CryptProtectMemory/CryptUnprotectMemory,
+NCryptOpenStorageProvider/NCryptOpenKey, CryptGetUserKey, SetFileSecurityW,
+SetKernelObjectSecurity, ImpersonateSelf/LoggedOnUser/NamedPipeClient/AnonymousToken,
+SetThreadToken, GetSystemPaletteEntries, HeapDestroy, IsDBCSLeadByte(Ex), SetConsoleCP/OutputCP,
+GetSystemFirmwareTable, SetLayeredWindowAttributes, FlashWindow(Ex), GetWindowRgn/GetWindowRgnBox,
+SetWindowRgn, RegisterActiveObject, CreateILockBytesOnHGlobal,
+GetHGlobalFromILockBytes, `_ismbblead`, `_controlfp`.
 
 ## Other findings
 
