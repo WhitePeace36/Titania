@@ -1471,8 +1471,14 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         }
         free(stands_for);
         if (m) {
+            /* a program file loaded as a library: as on Windows, decided once here from the header as mapped (a DLL may
+             * wipe its header later, review 76 F1), its entry point is not the program's start (bug: LoadLibrary ran the
+             * program, whose exit ended the caller), and its imports and TLS are left alone (review 76 F2: no dependency
+             * loads or DllMains, no TLS callbacks or slot, a missing import does not fail the load) */
+            m->exe_as_library = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
+            if (m->exe_as_library) m->entry = NULL;
             module_link(m);
-            bool skip_imports = steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
+            bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
             if (!skip_imports && !resolve_imports(m)) {
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
@@ -1860,7 +1866,7 @@ static void tls_register(tt_module *m)
     m->tls_dir = tls;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
-    if (exe && !tls_modules[0]) m->tls_index = 0;
+    if (exe && m == tt_main_module && !tls_modules[0]) m->tls_index = 0;   /* slot 0 only for the program itself (review 76 F2) */
     else {
         int free_slot = -1;   /* a slot an unloaded DLL left */
         for (int i = 1; i < tls_module_count && free_slot < 0; i++) if (!tls_modules[i]) free_slot = i;
@@ -1895,9 +1901,6 @@ void tt_tls_alloc_for_thread(tt_thread *t)
 /* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows) */
 static BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
-    /* an EXE loaded as a library (LoadLibrary of a program file): Windows does not run its entry point,
-     * which is the program's start (bug: it ran the program, whose exit ended the caller) */
-    if (!(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */)) return TRUE;
     tt::AppCall app;
     return ((dllmain_t)m->entry)(m->base, reason, reserved);
 }
@@ -1923,7 +1926,7 @@ static bool init_module(tt_module *m)
     bool deps_ok = true;
     for (int i = 0; i < m->nfwd_deps; i++) if (!init_module(m->fwd_deps[i])) deps_ok = false;
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
-    if (id->Size)
+    if (id->Size && !m->exe_as_library)
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
             tt_module *dep = tt_find_module_by_name(((const char*)rva(m, d->Name)));
             if (dep && !init_module(dep)) deps_ok = false;

@@ -181,6 +181,7 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav)
     run "mfplat source reader (FFmpeg: native types, RGB32/NV12/PCM output, seeking, async, byte streams)" "MFPLAT MEDIA OK" env TITANIA_STRICT=1 ../titania mfplat.exe media
 else skip "mfplat source reader" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe
 run "unload (FreeLibrary: DLL_PROCESS_DETACH, atexit, TLS callbacks, dependencies, unmapping, PIN, LdrUnloadDll, lookups racing FreeLibrary)" "UNLOAD OK" env TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania unload.exe
 run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania combobox.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe

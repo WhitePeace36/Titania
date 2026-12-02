@@ -166,7 +166,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt ncrypt xwindow msi builtinprog wic richedit keyboard rawinput wlhints vcredist_fake vcredist_check redist_load redist_import redist_dx setupapi sxs redist_sxs redist_msxml dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman crypt32 bcrypt ncrypt xwindow msi builtinprog wic richedit keyboard rawinput wlhints vcredist_fake vcredist_check redist_load redist_import redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -345,6 +345,13 @@ $(BUILD)/tests/sxs.exe: tests/sxs.c tests/sxs_fix.c tests/sxs_mod.c tests/sxs.ma
 # tests/redist_load.c with the VC90 manifest of tests/sxs.manifest: the loader asks for the VC++ 2008 runtime's assembly
 $(BUILD)/tests/redist_sxs.exe: tests/redist_load.c $(BUILD)/tests/sxs.exe | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/sxs_fix/sxs_rc.o $(TEST_LIBS)
+# LoadLibrary of a program file (exe_as_library) and a DLL wiping its header (tests/exelib.c)
+$(BUILD)/tests/exelib.exe: tests/exelib.c tests/exelib_wipe.c tests/exelib_prog.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/exelib_wipe.dll tests/exelib_wipe.c
+	printf 'LIBRARY exelib_none.dll\nEXPORTS\nexelib_none_fn\n' > $(BUILD)/tests/exelib_none.def
+	$(DLLTOOL) -d $(BUILD)/tests/exelib_none.def -l $(BUILD)/tests/libexelib_none.a
+	$(MINGW) -O2 -static -o $(BUILD)/tests/exelib_prog.exe tests/exelib_prog.c $(BUILD)/tests/libexelib_none.a
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 # the msxml4 entry's COM side (tests/redist_msxml.sh): the program, and a stand-in msxml4.dll whose class factory says 0x8004DEAD
 $(BUILD)/tests/redist_msxml.exe: tests/redist_msxml.c tests/redist_msxml_srv.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/redist_msxml_srv.dll tests/redist_msxml_srv.c
