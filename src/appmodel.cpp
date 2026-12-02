@@ -18,7 +18,7 @@ namespace {
 
 constexpr LONG APPMODEL_ERROR_NO_PACKAGE = 15700;
 constexpr LONG ERROR_NOT_FOUND_ = 1168;
-constexpr size_t NAME_MIN = 3, NAME_MAX = 50, RESOURCEID_MAX = 30, PUBLISHERID_LEN = 13, FULL_NAME_MAX = 127;
+constexpr size_t PKG_NAME_MIN = 3, PKG_NAME_MAX = 50, RESOURCEID_MAX = 30, PUBLISHERID_LEN = 13, FULL_NAME_MAX = 127;
 
 struct PACKAGE_VERSION_ { USHORT Revision, Build, Minor, Major; };
 struct PACKAGE_ID_ {
@@ -74,7 +74,7 @@ void append(std::u16string &s, const WCHAR *w) { if (w) s.append((const char16_t
 bool full_name_of(const PACKAGE_ID_ *id, std::u16string &out, bool family)
 {
     size_t n = wlen(id->name);
-    if (n < NAME_MIN || n > NAME_MAX) return false;
+    if (n < PKG_NAME_MIN || n > PKG_NAME_MAX) return false;
     char16_t pid[PUBLISHERID_LEN + 1];
     if (id->publisherId) {
         if (wlen(id->publisherId) != PUBLISHERID_LEN) return false;
@@ -172,7 +172,7 @@ static WINAPI LONG tt_PackageIdFromFullName(const WCHAR *full, UINT32 flags, UIN
     fl[4] = wlen(f[4]);
     UINT32 arch;
     unsigned ver[4];
-    if (fl[0] < NAME_MIN || fl[0] > NAME_MAX || fl[3] > RESOURCEID_MAX || fl[4] != PUBLISHERID_LEN || !arch_code(f[2], fl[2], &arch))
+    if (fl[0] < PKG_NAME_MIN || fl[0] > PKG_NAME_MAX || fl[3] > RESOURCEID_MAX || fl[4] != PUBLISHERID_LEN || !arch_code(f[2], fl[2], &arch))
         return ERROR_INVALID_PARAMETER;
     {
         int part = 0; unsigned v = 0; bool digit = false;
