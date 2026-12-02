@@ -651,6 +651,23 @@ wayland_tests() {  # compositor-label
 }
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+# a private kwin_wayland --virtual: kwin_start socket config-dir dbus-address [args...] sets KPID (empty: it did
+# not come up). --no-lockscreen: KWin's screen locker follows the logind session it inherits (XDG_SESSION_ID); a
+# session with LockedHint set (by the user's lock, or left behind by an earlier KWin that locked and was killed)
+# made every test KWin start locked (kscreenlocker_greet --immediateLock): no keyboard focus or pointer for any
+# client and every frame discarded, so the KWin tests failed in every run on that session (bug, topic 108).
+# The config dir is private: KWin wrote kwinrc/kwinoutputconfig.json into the user's ~/.config, and a host
+# /etc/xdg/kwinrc may start an input method (an on-screen keyboard client) that the empty InputMethod turns off.
+kwin_start() {
+    _ks=$1 _kc=$2 _kb=$3; shift 3
+    [ -f "$_kc/kwinrc" ] || printf '[Wayland]\nInputMethod=\n' > "$_kc/kwinrc"
+    XDG_CONFIG_HOME=$_kc DBUS_SESSION_BUS_ADDRESS=$_kb kwin_wayland --virtual --no-lockscreen "$@" --socket $_ks --width 1280 --height 720 >/dev/null 2>&1 &
+    KPID=$!
+    # until its socket is there (a fixed sleep was too short under load), then a moment for its globals
+    _ki=0; while [ $_ki -lt 100 ] && kill -0 $KPID 2>/dev/null && [ ! -S "$XDG_RUNTIME_DIR/$_ks" ]; do sleep 0.1; _ki=$((_ki+1)); done
+    sleep 1
+    kill -0 $KPID 2>/dev/null && [ -S "$XDG_RUNTIME_DIR/$_ks" ] || { kill $KPID 2>/dev/null; wait $KPID 2>/dev/null; KPID=; }
+}
 ran_wayland=
 # an existing session (e.g. Plasma) is used unless a private compositor was requested
 if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then
@@ -681,14 +698,14 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
     if [ -n "$KBUS_ADDR" ]; then
-        DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-$$ --width 1280 --height 720 >/dev/null 2>&1 &
-        KPID=$!; sleep 4
-    else KPID=; fi
+        KCFG=$(mktemp -d); kwin_start titania-kwin-$$ "$KCFG" "$KBUS_ADDR"
+    else KPID=; KCFG=; fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "Wayland tests on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+    [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 fi
 # vblank timing from real wp_presentation feedback: a private headless Weston at 144 Hz (DwmFlush
 # paces at 144 Hz, the grid follows the compositor), and KWin with two outputs (one grid per source)
@@ -733,10 +750,9 @@ fi
 if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
-    KPID=
+    KPID= KCFG=
     if [ -n "$KBUS_ADDR" ]; then
-        DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --output-count 2 --socket titania-kwin2-$$ --width 1280 --height 720 >/dev/null 2>&1 &
-        KPID=$!; sleep 4
+        KCFG=$(mktemp -d); kwin_start titania-kwin2-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
@@ -744,6 +760,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "dwm on KWin with two outputs" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+    [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "dwm on KWin with two outputs" "kwin_wayland not installed"
 fi
 # swapchains on another process's window with explicit sync: KWin has linux-drm-syncobj-v1 (headless
@@ -751,13 +768,9 @@ fi
 if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = build ] && command -v kwin_wayland >/dev/null; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
-    KPID=
+    KPID= KCFG=
     if [ -n "$KBUS_ADDR" ]; then
-        DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-sync-$$ --width 1280 --height 720 >/dev/null 2>&1 &
-        KPID=$!
-        # until its socket is there (a fixed sleep was too short under load), then a moment for its globals
-        ki=0; while [ $ki -lt 100 ] && kill -0 $KPID 2>/dev/null && [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/titania-kwin-sync-$$" ]; do sleep 0.1; ki=$((ki+1)); done
-        sleep 1
+        KCFG=$(mktemp -d); kwin_start titania-kwin-sync-$$ "$KCFG" "$KBUS_ADDR"
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         echo "== Remote swapchains (KWin virtual)"
@@ -765,6 +778,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "remote swapchains on KWin (explicit sync)" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+    [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 fi
 # Explicit sync is only covered where a compositor with linux-drm-syncobj-v1 ran the remote tests.
 # A run that was meant to cover the Wayland paths says so when it did not, instead of passing
@@ -782,8 +796,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
     KPID=
     if [ -n "$KBUS_ADDR" ]; then
-        XDG_CONFIG_HOME=$KCFG DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-de-$$ --width 1280 --height 720 >/dev/null 2>&1 &
-        KPID=$!; sleep 4
+        kwin_start titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "keyboard on KWin with a German keymap (the compositor's layout, keys through the xkb state)" "KEYBOARD OK" \
