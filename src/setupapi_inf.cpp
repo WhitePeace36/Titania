@@ -2004,30 +2004,60 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
     /* Members may share or overlap their data (one folder offset for one file stored under several
      * names), and then their parts arrive interleaved. FDI hands the members over one after the
      * other: FILEINCABINET and FILEEXTRACTED of one member before the next one's. The member being
-     * written is cur; the parts of the others wait in memory, in the order they started.
+     * written is cur; the parts of the others wait in memory, in the order they started, up to
+     * PENDING_MAX bytes in all; a member beyond that is decompressed again when its turn comes.
      * Bug: one output for the member in hand, restarted whenever the member changed: each such
-     * file got only its last block. */
-    struct Pending { size_t idx; std::vector<uint8_t> data; bool last = false; };
+     * file got only its last block. Bug: the waiting members were held in memory whole, before the
+     * callback was asked whether it wants them (N names for one big file: N - 1 copies). */
+    static constexpr size_t PENDING_MAX = 8u << 20;
+    struct Pending { size_t idx; std::vector<uint8_t> data; bool last = false, reread = false; };
     std::vector<Pending> pending;
+    size_t pending_bytes = 0;
+    std::vector<bool> delivered(cab.files.size());   /* written from a second pass: later parts are ignored */
     /* finish cur, then start the waiting members in order (those already complete are finished too) */
     auto drain = [&]() -> bool {
         while (cur == (size_t)-1 && !pending.empty()) {
             Pending pd = std::move(pending.front());
             pending.erase(pending.begin());
+            pending_bytes -= pd.data.size();
             cur = pd.idx;
             if (!start(cur)) return false;
+            if (pd.reread) {
+                /* only when the callback wants it: this member alone, decompressed again */
+                if (out != (HANDLE)-1) {
+                    std::vector<bool> want(cab.files.size());
+                    want[cur] = true;
+                    bool got_last = false;
+                    if (!cab.extract([&](size_t i, const uint8_t *d, size_t n, bool last) {
+                            if (i == cur) { put(d, n); got_last |= last; }
+                            return true;
+                        }, want) || !got_last) return false;
+                }
+                delivered[cur] = !pd.last;
+                size_t i = cur;
+                cur = (size_t)-1;
+                if (!finish(i)) return false;
+                continue;
+            }
             put(pd.data.data(), pd.data.size());
             if (pd.last) { size_t i = cur; cur = (size_t)-1; if (!finish(i)) return false; }
         }
         return true;
     };
     bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) {
+        if (delivered[idx]) return true;
         if (cur == (size_t)-1 && pending.empty()) { cur = idx; if (!start(idx)) return false; }
         if (idx != cur) {
             Pending *pd = nullptr;
             for (auto &x : pending) if (x.idx == idx) pd = &x;
-            if (!pd) { pending.push_back(Pending{ idx, {}, false }); pd = &pending.back(); }
-            if (n) pd->data.insert(pd->data.end(), data, data + n);
+            if (!pd) { pending.push_back(Pending{ idx, {}, false, false }); pd = &pending.back(); }
+            if (n && !pd->reread) {
+                if (n > PENDING_MAX - pending_bytes) {
+                    pending_bytes -= pd->data.size();
+                    std::vector<uint8_t>().swap(pd->data);
+                    pd->reread = true;
+                } else { pd->data.insert(pd->data.end(), data, data + n); pending_bytes += n; }
+            }
             if (last) pd->last = true;
             return true;
         }

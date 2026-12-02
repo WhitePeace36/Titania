@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <psapi.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -529,6 +530,93 @@ static size_t make_shared_cab(BYTE *out, const BYTE *big, DWORD bigsz, const cha
     }
     free(all);
     return size;
+}
+/* a stored folder of n bytes in 32 KiB blocks, held by `members` names that all start at offset 0 */
+static BYTE *make_alias_cab(DWORD n, int members, size_t *size_out)
+{
+    DWORD nblocks = (n + 32767) / 32768;
+    size_t files = (size_t)members * (16 + 7), data_off = 36 + 8 + files, size = data_off + (size_t)nblocks * 8 + n;
+    BYTE *out = calloc(1, size), *p;
+    if (!out) return NULL;
+    memcpy(out, "MSCF", 4);
+    *(DWORD *)(out + 8) = (DWORD)size;
+    *(DWORD *)(out + 16) = 36 + 8;
+    out[24] = 3; out[25] = 1;
+    *(WORD *)(out + 26) = 1; *(WORD *)(out + 28) = (WORD)members; *(WORD *)(out + 32) = 0x1234;
+    p = out + 36;
+    *(DWORD *)p = (DWORD)data_off; *(WORD *)(p + 4) = (WORD)nblocks;
+    p += 8;
+    for (int i = 0; i < members; i++) {
+        *(DWORD *)p = n; *(DWORD *)(p + 4) = 0;
+        *(WORD *)(p + 10) = 0x5A21; *(WORD *)(p + 12) = 0x6000; *(WORD *)(p + 14) = 0x20;
+        snprintf((char *)p + 16, 7, "m%02d.bn", i);
+        p += 16 + 7;
+    }
+    for (DWORD b = 0, done = 0; b < nblocks; b++) {
+        DWORD k = n - done < 32768 ? n - done : 32768;
+        *(WORD *)(p + 4) = (WORD)k; *(WORD *)(p + 6) = (WORD)k;
+        for (DWORD i = 0; i < k; i++) p[8 + i] = (BYTE)((done + i) * 7 + (done + i) / 251);
+        p += 8 + k; done += k;
+    }
+    *size_out = size;
+    return out;
+}
+static UINT WINAPI alias_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    int *count = ctx;
+    if (n == SPFILENOTIFY_FILEINCABINET) {
+        FILE_IN_CABINET_INFO_A *fi = (FILE_IN_CABINET_INFO_A *)p1;
+        int idx = atoi(fi->NameInCabinet + 1);
+        count[0]++;
+        if (idx != 0 && idx != 7) return FILEOP_SKIP;   /* only the first and the last name are wanted */
+        snprintf(fi->FullTargetName, MAX_PATH, T "\\alias-%d.bin", idx);
+        return FILEOP_DOIT;
+    }
+    if (n == SPFILENOTIFY_FILEEXTRACTED) { count[1]++; return ((FILEPATHS_A *)p1)->Win32Error; }
+    return 0;
+}
+static BOOL file_is_pattern(const char *path, DWORD n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return FALSE;
+    static BYTE buf[65536];
+    DWORD pos = 0;
+    BOOL ok = TRUE;
+    size_t got;
+    while (ok && (got = fread(buf, 1, sizeof buf, f)) > 0) {
+        for (size_t i = 0; i < got; i++) if (buf[i] != (BYTE)((pos + i) * 7 + (pos + i) / 251)) { ok = FALSE; break; }
+        pos += (DWORD)got;
+    }
+    fclose(f);
+    return ok && pos == n;
+}
+/* Bug: members that share their data were held in memory whole before the callback was asked about them: N names
+ * for one big file cost N - 1 copies (an abort when the allocation fails; i386: at the second ~1 GiB copy). Eight
+ * names for 16 MiB, only the first and the last wanted: the waiting data stays bounded and the last one, written
+ * from a second pass, is whole. */
+static void test_alias_cabinet(void)
+{
+    const DWORD n = 16u << 20;
+    size_t size;
+    BYTE *cab = make_alias_cab(n, 8, &size);
+    CHECK(cab != NULL);
+    if (!cab) return;
+    write_file(T "\\alias.cab", cab, size);
+    free(cab);
+    PROCESS_MEMORY_COUNTERS pmc = { sizeof pmc };
+    CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc));
+    SIZE_T before = pmc.PeakWorkingSetSize;
+    int count[2] = { 0, 0 };
+    CHECK(SetupIterateCabinetA(T "\\alias.cab", 0, alias_cb, count));
+    CHECK(count[0] == 8 && count[1] == 2);
+    CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc));
+    if (pmc.PeakWorkingSetSize > before + (40u << 20)) printf("  peak working set grew by %lu MiB\n", (unsigned long)((pmc.PeakWorkingSetSize - before) >> 20));
+    CHECK(pmc.PeakWorkingSetSize <= before + (40u << 20));
+    CHECK(file_is_pattern(T "\\alias-0.bin", n));
+    CHECK(file_is_pattern(T "\\alias-7.bin", n));
+    DeleteFileA(T "\\alias-0.bin");
+    DeleteFileA(T "\\alias-7.bin");
+    DeleteFileA(T "\\alias.cab");
 }
 static long file_size(const char *p)
 {
@@ -1049,6 +1137,7 @@ int main(void)
     test_install(dir);
     test_cabinet();
     test_shared_cabinet();
+    test_alias_cabinet();
     test_copy_oem_inf();
     test_os_components();
     test_set_device_property();
