@@ -100,7 +100,7 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
 }
 
 /* Builtin DLLs: always provided by Titania, never loaded from disk. Others (d3d11, dxgi, d3d12,
- * msvcp140, ...) prefer a native PE file when one is found. Each builtin is served from a group
+ * d3dcompiler_47, ...) prefer a native PE file when one is found. Each builtin is served from a group
  * of export tables; functions are looked up in the DLL's own table first, then in its group (so
  * psapi!GetModuleBaseNameA finds kernel32's implementation). API sets resolve to their host. */
 static const struct { const char *name; const char *group; } builtins[] = {
@@ -146,7 +146,12 @@ static bool is_builtin_only(const char *lname)
 /* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. */
 static const char *builtin_group(const char *lname /* lowercase, no .dll */)
 {
-    if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "ucrtbase") || !strncmp(lname, "msvcr", 5))
+    /* msvcrt.dll (and the old msvcrt20/msvcrt40 OS names), the UCRT: OS components. msvcr70/msvcr71: Microsoft never
+     * shipped a redistributable installer for these (programs carried them), so no native runtime can be installed and
+     * the builtin stays their fallback. msvcr80..msvcr120 are the VC++ 2005-2013 redistributables' (src/redist.cpp): no
+     * builtin, the program waits for the install. */
+    if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "ucrtbase") || !strncmp(lname, "msvcrt", 6) ||
+        !strcmp(lname, "msvcr70") || !strcmp(lname, "msvcr71"))
         return "msvcrt";
     if (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11)) {
         /* API sets whose host lives in the user32 group: user, GDI, shell, COM and the
@@ -160,19 +165,17 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
      * it is a missing DLL, which installs the framework (src/redist.cpp) */
     if (!strcmp(lname, "mscoree")) { extern bool tt_mscoree_present(void); return tt_mscoree_present() ? "mscoree" : NULL; }
-    /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins */
-    if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
+    /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins. Only names Windows
+     * itself has: those of Microsoft's redistributables (d3dcompiler_33..43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX 1.x of
+     * the DirectX runtime; vcruntime140/msvcp140 of the VC++ runtime) have no builtin, src/redist.cpp installs them. */
+    if (!strcmp(lname, "d3dcompiler_47") || !strcmp(lname, "d3dcompiler_46")) return "d3dcompiler";
     if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";      /* mod loaders ship proxy dinput8.dll files */
-    if (!strncmp(lname, "xaudio2_", 8) || !strncmp(lname, "x3daudio1_", 10) || !strncmp(lname, "xapofx1_", 8)) return "user32";   /* src/xaudio2.cpp */
-    if (!strcmp(lname, "vcruntime140") || !strcmp(lname, "vcruntime140_1")) return "msvcrt";   /* C++ runtime support: src/cxx_eh64.cpp, src/vcruntime.cpp */
-#ifdef __x86_64__
-    if (!strncmp(lname, "msvcp140", 8) && (!lname[8] || lname[8] == '_')) return "msvcp140";   /* C++ library: src/msvcp*.cpp */
-#endif
+    if (!strcmp(lname, "xaudio2_8") || !strcmp(lname, "xaudio2_9") || !strcmp(lname, "xaudio2_9redist")) return "user32";   /* src/xaudio2.cpp */
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }
 
-/* TITANIA_DLLOVERRIDES="msvcp140*,vcruntime140=b;d3d11=n" (WINEDLLOVERRIDES syntax; a trailing *
+/* TITANIA_DLLOVERRIDES="d3dcompiler_47=b;d3d11=n" (WINEDLLOVERRIDES syntax; a trailing *
  * matches a prefix): b = always the builtin, even when a native copy exists (next to the program,
  * in the prefix); n = native only, no builtin fallback. System DLLs (builtins[]) stay builtin.
  * 'b', 'n' or 0 for a lowercase name without .dll. */
@@ -368,11 +371,10 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * SysAllocStringLen, resolved to xapofx's #1 CreateFX through the user32 group, and 7-Zip and
      * Python's extension modules crashed) */
     bool ord = func[0] == '#';
-    /* the DLL's own tables first, then its group host's: msvcp140_codecvt_ids and msvcp140 both export
-     * codecvt<char16_t/char32_t, char>::id, each DLL its own object; which one msvcp140_codecvt_ids
-     * got depended on constructor (link) order */
+    /* the DLL's own tables first, then its group host's: two DLLs of a group may export one name, each
+     * its own object (bug: which one a DLL got depended on constructor (link) order) */
     /* The UCRT (ucrtbase and its api-ms-win-crt-* sets) shares msvcrt's tables; where it behaves
-     * differently from msvcrt.dll and the msvcr* DLLs under the same name (strftime's C99 conversions,
+     * differently from msvcrt.dll under the same name (strftime's C99 conversions,
      * strtod's hex floats, _stat on "dir\"), a table named "ucrtbase" holds its version. */
     const char *own = !strncmp(lname, "api-ms-win-crt-", 15) ? "ucrtbase" : lname;
     for (tt_export_table *t = export_tables; t; t = t->next) {
@@ -891,15 +893,14 @@ static bool wine_dll_allowed(const char *fname)
 {
     static const char *const ok[] = {
         "gdiplus.dll", "mlang.dll", "rtworkq.dll", "lsteamclient.dll",   /* mfplat and mfreadwrite are builtin */
-        "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", "xactengine3_7.dll", NULL };
-    /* never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's d3dcompiler
-     * (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those */
-    static const char *const prefixes[] = { "d3dx9_", "d3dx10_", "d3dx11_", NULL };   /* XAudio2/X3DAudio: builtin (xaudio2.cpp) */
+        "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", NULL };
+    /* OS components only. Never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's
+     * d3dcompiler (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those. Never what a Microsoft redistributable
+     * has (d3dx9_*, d3dx10_*, d3dx11_*, xactengine*: the DirectX runtime, src/redist.cpp installs Microsoft's) */
     char l[128]; size_t i = 0;
     for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)fname[i]);
     l[i] = 0;
     for (int k = 0; ok[k]; k++) if (!strcmp(l, ok[k])) return true;
-    for (int k = 0; prefixes[k]; k++) if (!strncmp(l, prefixes[k], strlen(prefixes[k]))) return true;
     return false;
 }
 static bool search_wine_dll(const char *fname, char *out, size_t outsz)
@@ -1708,11 +1709,6 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
     char ovr = only_builtin ? 0 : dll_override(lname);
     if (ovr == 'b' && builtin_group(lname)) only_builtin = true;
-    /* Microsoft's 64-bit XAudio2 2.0-2.7 (DirectX redistributable, 2010) packs heap pointers into 43 bits in its
-     * lock-free lists, as Windows 7 allowed; Titania's 64-bit allocations lie above 8 TB, so that DLL crashes.
-     * Titania's builtin serves those names in 64-bit processes (TITANIA_DLLOVERRIDES=xaudio2_7=n still forces the
-     * native file); the 32-bit DLLs have no such limit and win as usual. */
-    if (TT_64 && ovr != 'n' && !strncmp(lname, "xaudio2_", 8) && lname[8] >= '0' && lname[8] <= '7' && !lname[9]) only_builtin = true;
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
@@ -1776,6 +1772,15 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     }
     if (have_file) {
         TT_TRACE("loading native %s from %s\n", name, path);
+        /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
+         * low address-space layout only (src/kernel32.cpp; review 120 L4) */
+        extern bool tt_vm_low;
+        static bool xa_said;
+        if (TT_64 && !tt_vm_low && !strncmp(lname, "xaudio2_", 8) && lname[8] >= '0' && lname[8] <= '7' && !lname[9] && !xa_said) {
+            xa_said = true;
+            tt_log("%s: Microsoft's 64-bit XAudio2 2.0-2.7 needs program memory below 8 TB, which this process does not have "
+                   "(TITANIA_VM_LAYOUT=legacy, an RLIMIT_AS limit or the kernel's legacy layout): it may crash\n", name);
+        }
         m = map_pe(path, err);
         if (m && stands_for) {
             /* the module is the game's DLL to the program (GetModuleFileName: the bridge finds the game's Linux

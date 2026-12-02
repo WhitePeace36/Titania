@@ -1,9 +1,9 @@
 /*
  * MSVC C++ exceptions on x86-64: _CxxThrowException, __CxxFrameHandler3 (also __CxxFrameHandler and
  * __CxxFrameHandler2) and __CxxFrameHandler4 (vcruntime140_1's compressed metadata), with the helpers
- * vcruntime140 exports around them. Before this, x64 programs needed a native vcruntime140.dll (the
- * builtin msvcrt had no C++ exception support on x64); vcruntime140/vcruntime140_1 are now fallback
- * builtins served from the msvcrt group.
+ * vcruntime140 exports around them, in the msvcrt group: C++ exceptions of programs built against
+ * msvcrt.dll (mingw's clang/MSVC ABI) and of Titania's own code (vcruntime140.dll itself is Microsoft's,
+ * from the VC++ redistributable: Titania has no builtin of it).
  *
  * The model is Windows': a throw raises 0xE06D7363 with {magic, object, ThrowInfo, image base}; a frame
  * handler maps the instruction pointer to a state, finds a try block whose range holds it and a catch
@@ -596,7 +596,7 @@ extern "C" WINAPI void tt_cxx_throw_impl(void *object, const cxx_exception_type 
 static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return frame_handler3(rec, frame, ctx, dc); }
 static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return frame_handler4(rec, frame, ctx, dc); }
 
-/* the current exception, for msvcp140's exception_ptr and the CRT */
+/* the current exception, for exception_ptr (Microsoft's msvcp140) and the CRT */
 static CDECL void **tt___current_exception(void) { set_current(); return (void **)&cur_rec; }
 static CDECL void **tt___current_exception_context(void) { set_current(); return (void **)&cur_ctx; }
 static CDECL int *tt___processing_throw(void) { return &processing_throw; }

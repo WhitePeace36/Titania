@@ -867,8 +867,8 @@ TT_EXPORTS("msvcrt", crt_printf,
     TT_X(_vswprintf_p_l), TT_X(_swprintf_p_l), TT_X(_vsnprintf_s), TT_X(_snprintf_s), TT_X(_vsnwprintf_s), TT_X(_snwprintf_s),
     TT_X(_vsnprintf_s_l), TT_X(_snprintf_s_l), TT_X(_vsnwprintf_s_l), TT_X(_snwprintf_s_l), TT_X(_get_output_format), TT_X(_set_output_format))
 /* The UCRT has no _snprintf export (its header inlines one over __stdio_common_vsprintf); this is that
- * inline, for Titania's own msvcp140 (C++ streams format through it and must print as the UCRT does:
- * two exponent digits, "inf") */
+ * inline, so a lookup of ucrtbase!_snprintf prints as the UCRT does (two exponent digits, "inf"), not
+ * as msvcrt.dll's export in the shared group would */
 static CDECL int ucrt__snprintf(char *b, size_t n, const char *f, ...)
 { VA_BEGIN(f); int r = tt___stdio_common_vsprintf(O_LEGACY_VSPRINTF_NULL, b, n, f, nullptr, args); VA_END(); return r; }
 TT_EXPORTS("ucrtbase", ucrt_printf, { "_snprintf", (void *)ucrt__snprintf })

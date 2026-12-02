@@ -1,4 +1,5 @@
-/* Builtin XAudio2 2.9 and 2.7 and X3DAudio (src/xaudio2.cpp), on the null endpoint (real time).
+/* Builtin XAudio2 2.9 and X3DAudio (src/xaudio2.cpp), on the null endpoint (real time). XAudio2 2.0-2.7,
+ * X3DAudio 1.x and XAPOFX 1.x are the DirectX runtime's, not Titania's: tests/redist_dx_native.sh.
  * An application XAPO on the mastering voice records the engine's output, so mixing, rate
  * conversion, volume, matrices, filters and effects are checked sample by sample. */
 #define COBJMACROS
@@ -504,156 +505,6 @@ static void test_starve29(create_t create)
     IXAudio2_Release(xa);
 }
 
-/* ------------------------------------------------------------------ 2.7 through COM */
-/* the 2.7 IXAudio2 vtable: three methods more, the device index in CreateMasteringVoice */
-typedef struct { WCHAR DeviceID[256], DisplayName[256]; int Role; WAVEFORMATEXTENSIBLE OutputFormat; } XA27_DEVICE_DETAILS;
-typedef struct IXAudio27 IXAudio27;
-typedef struct {
-    HRESULT (WINAPI *QueryInterface)(IXAudio27 *, REFIID, void **);
-    ULONG (WINAPI *AddRef)(IXAudio27 *);
-    ULONG (WINAPI *Release)(IXAudio27 *);
-    HRESULT (WINAPI *GetDeviceCount)(IXAudio27 *, UINT32 *);
-    HRESULT (WINAPI *GetDeviceDetails)(IXAudio27 *, UINT32, XA27_DEVICE_DETAILS *);
-    HRESULT (WINAPI *Initialize)(IXAudio27 *, UINT32, UINT32);
-    HRESULT (WINAPI *RegisterForCallbacks)(IXAudio27 *, IXAudio2EngineCallback *);
-    void (WINAPI *UnregisterForCallbacks)(IXAudio27 *, IXAudio2EngineCallback *);
-    HRESULT (WINAPI *CreateSourceVoice)(IXAudio27 *, IXAudio2SourceVoice **, const WAVEFORMATEX *, UINT32, float, IXAudio2VoiceCallback *,
-                                        const XAUDIO2_VOICE_SENDS *, const XAUDIO2_EFFECT_CHAIN *);
-    HRESULT (WINAPI *CreateSubmixVoice)(IXAudio27 *, void **, UINT32, UINT32, UINT32, UINT32, const XAUDIO2_VOICE_SENDS *, const XAUDIO2_EFFECT_CHAIN *);
-    HRESULT (WINAPI *CreateMasteringVoice)(IXAudio27 *, IXAudio2MasteringVoice **, UINT32, UINT32, UINT32, UINT32, const XAUDIO2_EFFECT_CHAIN *);
-    HRESULT (WINAPI *StartEngine)(IXAudio27 *);
-    void (WINAPI *StopEngine)(IXAudio27 *);
-    HRESULT (WINAPI *CommitChanges)(IXAudio27 *, UINT32);
-} IXAudio27Vtbl;
-struct IXAudio27 { IXAudio27Vtbl *lpVtbl; };
-DEFINE_GUID(CLSID_XAudio27, 0x5a508685, 0xa254, 0x4fba, 0x9b, 0x82, 0x9a, 0x24, 0xb0, 0x03, 0x06, 0xaf);
-DEFINE_GUID(IID_IXAudio27, 0x8bcf1f58, 0x9fe7, 0x4583, 0x8a, 0xc6, 0xe2, 0xad, 0xc4, 0x65, 0xc8, 0xbb);
-
-static void test_xaudio27(void)
-{
-    IXAudio27 *xa = NULL;
-    HRESULT hr = CoCreateInstance(&CLSID_XAudio27, NULL, CLSCTX_INPROC_SERVER, &IID_IXAudio27, (void **)&xa);
-    CHECK(hr == S_OK && xa);
-    if (!xa) return;
-    UINT32 n = 0;
-    XA27_DEVICE_DETAILS dd;
-    CHECK(xa->lpVtbl->GetDeviceCount(xa, &n) == S_OK && n >= 1);
-    CHECK(xa->lpVtbl->GetDeviceDetails(xa, n, &dd) == E_INVALIDARG);
-    CHECK(xa->lpVtbl->GetDeviceDetails(xa, 0, &dd) == S_OK && dd.DeviceID[0] == '{' && dd.DisplayName[0] && dd.OutputFormat.Format.nChannels >= 1);
-    IXAudio2MasteringVoice *master = NULL;
-    CHECK(xa->lpVtbl->CreateMasteringVoice(xa, &master, 1, 48000, 0, 0, NULL) == XAUDIO2_E_INVALID_CALL);   /* before Initialize */
-    CHECK(xa->lpVtbl->Initialize(xa, 0x40, 0) == E_INVALIDARG);
-    CHECK(xa->lpVtbl->Initialize(xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK);
-    tap_ixapo27 = 1;   /* 2.7 asks effects for IXAPO27 */
-    XAUDIO2_EFFECT_DESCRIPTOR tapd = { (IUnknown *)&tap, TRUE, 1 };
-    XAUDIO2_EFFECT_CHAIN tapc = { 1, &tapd };
-    CHECK(xa->lpVtbl->CreateMasteringVoice(xa, &master, 1, 48000, 0, n, NULL) == E_INVALIDARG);   /* no such device index */
-    CHECK(xa->lpVtbl->CreateMasteringVoice(xa, &master, 1, 48000, 0, 0, &tapc) == S_OK && master);
-    WAVEFORMATEX f32 = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 48000 * 4, 4, 32, 0 };
-    IXAudio2SourceVoice *src = NULL;
-    CHECK(xa->lpVtbl->CreateSourceVoice(xa, &src, &f32, 0, 2.0f, &vcb, NULL, NULL) == S_OK);
-    UINT32 det[4] = { 9, 9, 9, 0xdead };
-    IXAudio2SourceVoice_GetVoiceDetails(src, (XAUDIO2_VOICE_DETAILS *)det);
-    CHECK(det[0] == 0 && det[1] == 1 && det[2] == 48000 && det[3] == 0xdead);   /* the 2.7 struct has no ActiveFlags */
-    float vols[2] = { 1, 1 };
-    CHECK(IXAudio2SourceVoice_SetChannelVolumes(src, 2, vols, 0) == S_OK);   /* 2.7 does not check the count */
-    for (int i = 0; i < 4800; i++) src_f[i] = (float)(0.5 * sin(2 * M_PI * 440 * i / 48000.0));
-    XAUDIO2_BUFFER b = { XAUDIO2_END_OF_STREAM, 4800 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
-    cb_reset();
-    IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL);
-    tap_start();
-    IXAudio2SourceVoice_Start(src, 0, 0);
-    CHECK(wait_for(&n_stream, 1, 2000));
-    tap_stop();
-    /* GetState in 2.7 has no flags argument: SamplesPlayed is always filled in. On i386 these calls
-     * also check the stack stays balanced (bug: the 2.8 GetState popped one argument more than 2.7
-     * callers push; the repeated calls below crashed the 32-bit test) */
-    typedef void (WINAPI *getstate27_t)(IXAudio2SourceVoice *, XAUDIO2_VOICE_STATE *);
-    XAUDIO2_VOICE_STATE st = { (void *)1, 9, 77 };
-    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
-    CHECK(st.BuffersQueued == 0 && !st.pCurrentBufferContext && st.SamplesPlayed != 77);
-    int at = first_nonzero(tap_buf, tap_frames, 1);
-    CHECK(at >= 0 && fabs(goertzel(tap_buf + at, 4000, 1, 440, 48000) - 0.5) < 0.01);
-    CHECK(IXAudio2SourceVoice_SetSourceSampleRate(src, 44100) == S_OK);
-    CHECK(IXAudio2SourceVoice_SetSourceSampleRate(src, 48000) == S_OK);
-
-    /* a loop that ends before PlayBegin is never reached: 2.7 plays just the play region
-     * (bug: it looped back to LoopBegin) */
-    XAUDIO2_BUFFER lb = { 0, 4800 * 4, (const BYTE *)src_f, 2400, 0, 0, 2400, 1, NULL };
-    cb_reset();
-    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
-    UINT64 base = st.SamplesPlayed;
-    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &lb, NULL) == S_OK);
-    CHECK(wait_for(&n_end, 1, 2000));
-    settle();
-    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
-    CHECK(n_loop == 0 && st.SamplesPlayed - base == 2400);
-    /* a loop ending after PlayEnd (refused by 2.8+): to LoopEnd, once round the loop, then PlayEnd */
-    lb.PlayBegin = 2400; lb.PlayLength = 480; lb.LoopBegin = 0; lb.LoopLength = 3600; lb.LoopCount = 1;
-    cb_reset();
-    base = st.SamplesPlayed;
-    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &lb, NULL) == S_OK);
-    CHECK(wait_for(&n_end, 1, 2000));
-    settle();
-    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
-    CHECK(n_loop == 1 && st.SamplesPlayed - base == 1200 + 2880);
-    IXAudio2SourceVoice_DestroyVoice(src);
-
-    /* 2.7 processes the newest source voice first (Wine's callback-order tests) */
-    IXAudio2SourceVoice *older = NULL, *newer = NULL;
-    CHECK(xa->lpVtbl->CreateSourceVoice(xa, &older, &f32, 0, 2.0f, &order_cb[0], NULL, NULL) == S_OK);
-    CHECK(xa->lpVtbl->CreateSourceVoice(xa, &newer, &f32, 0, 2.0f, &order_cb[1], NULL, NULL) == S_OK);
-    XAUDIO2_BUFFER ob = { 0, 4800 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
-    if (older && newer) {
-        IXAudio2SourceVoice_SubmitSourceBuffer(older, &ob, NULL);
-        IXAudio2SourceVoice_SubmitSourceBuffer(newer, &ob, NULL);
-        order_n = 0;
-        IXAudio2SourceVoice_Start(older, 0, 9);
-        IXAudio2SourceVoice_Start(newer, 0, 9);
-        CHECK(xa->lpVtbl->CommitChanges(xa, 9) == S_OK);   /* both start in the same pass */
-        DWORD t0 = GetTickCount();
-        while (order_n < 8 && GetTickCount() - t0 < 2000) Sleep(5);
-        int ok = order_n >= 8;
-        for (int i = 0; ok && i < 8; i++) ok = order_log[i] == (i % 2 ? 0 : 1);
-        CHECK(ok);
-        IXAudio2SourceVoice_DestroyVoice(older);
-        IXAudio2SourceVoice_DestroyVoice(newer);
-    }
-
-    /* a submix may send to another of its own stage in 2.7 (2.8+ refuse it), without cycles; the
-     * sender is mixed first even when it was created later (bug: refused with XAUDIO2_E_INVALID_CALL) */
-    IXAudio2SubmixVoice *first = NULL, *second = NULL;
-    CHECK(xa->lpVtbl->CreateSubmixVoice(xa, (void **)&first, 1, 48000, 0, 0, NULL, NULL) == S_OK);
-    CHECK(xa->lpVtbl->CreateSubmixVoice(xa, (void **)&second, 1, 48000, 0, 0, NULL, NULL) == S_OK);
-    if (first && second) {
-        XAUDIO2_SEND_DESCRIPTOR sd = { 0, (IXAudio2Voice *)first };
-        XAUDIO2_VOICE_SENDS to_first = { 1, &sd };
-        CHECK(IXAudio2SubmixVoice_SetOutputVoices(second, &to_first) == S_OK);
-        sd.pOutputVoice = (IXAudio2Voice *)second;
-        CHECK(IXAudio2SubmixVoice_SetOutputVoices(first, &to_first) == XAUDIO2_E_INVALID_CALL);   /* a cycle */
-        CHECK(IXAudio2SubmixVoice_SetOutputVoices(second, &to_first) == XAUDIO2_E_INVALID_CALL);   /* to itself */
-        sd.pOutputVoice = (IXAudio2Voice *)second;
-        XAUDIO2_VOICE_SENDS to_second = { 1, &sd };
-        CHECK(xa->lpVtbl->CreateSourceVoice(xa, &src, &f32, 0, 2.0f, &vcb, &to_second, NULL) == S_OK);
-        b.Flags = XAUDIO2_END_OF_STREAM;
-        cb_reset();
-        IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL);
-        tap_start();
-        IXAudio2SourceVoice_Start(src, 0, 0);
-        CHECK(wait_for(&n_stream, 1, 2000));
-        settle();
-        tap_stop();
-        at = first_nonzero(tap_buf, tap_frames, 1);
-        CHECK(at >= 0 && fabs(goertzel(tap_buf + at, 4000, 1, 440, 48000) - 0.5) < 0.01);   /* source -> second -> first -> master */
-        IXAudio2SourceVoice_DestroyVoice(src);
-        IXAudio2SubmixVoice_DestroyVoice(second);
-        IXAudio2SubmixVoice_DestroyVoice(first);
-    }
-    IXAudio2MasteringVoice_DestroyVoice(master);
-    tap_ixapo27 = 0;
-    xa->lpVtbl->Release(xa);
-}
-
 /* ------------------------------------------------------------------ X3DAudio */
 static void test_x3daudio(HMODULE dll)
 {
@@ -896,55 +747,28 @@ static const GUID *const old_meter[8] = { &CLSID_AudioVolumeMeter20_, &CLSID_Aud
                                           &CLSID_AudioVolumeMeter24_, &CLSID_AudioVolumeMeter25_, &CLSID_AudioVolumeMeter26_, &CLSID_AudioVolumeMeter27_ };
 static const GUID *const old_reverb[8] = { &CLSID_AudioReverb20_, &CLSID_AudioReverb21_, &CLSID_AudioReverb22_, &CLSID_AudioReverb23_,
                                            &CLSID_AudioReverb24_, &CLSID_AudioReverb25_, &CLSID_AudioReverb26_, &CLSID_AudioReverb27_ };
-static void test_xapofx(cfx_t cfx, cfx_t cfx15)
+static void test_xapofx(cfx_t cfx)
 {
     IUnknown *u = (IUnknown *)1;
     IXAPOParameters *par;
     CHECK(cfx(&IID_IUnknown, &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
     CHECK(cfx(&CLSID_FXEQ, NULL, NULL, 0) == E_POINTER);
-    /* the 2.7 CLSIDs through xapofx1_5 */
-    static const GUID *const old[4] = { &CLSID_FXEQ27, &CLSID_FXMasteringLimiter27, &CLSID_FXReverb27, &CLSID_FXEcho27 };
-    for (int i = 0; i < 4; i++) {
-        u = NULL;
-        CHECK(cfx15(old[i], &u, NULL, 0) == S_OK && u);
-        IUnknown *x27 = NULL;
-        CHECK(u && IUnknown_QueryInterface(u, &IID_IXAPO27, (void **)&x27) == S_OK);
-        if (x27) IUnknown_Release(x27);
-        if (u) IUnknown_Release(u);
-    }
-    /* xapofx1_x's CreateFX takes two arguments: whatever a caller leaves where 2.8's init data goes is
-     * not read (bug: read as FXECHO_INITDATA, FXEcho failed with E_INVALIDARG for two-argument callers) */
-    float junk = 0.5f;
-    u = NULL;
-    CHECK(cfx15(&CLSID_FXEcho27, &u, &junk, 2) == S_OK && u);
-    if (u) IUnknown_Release(u);
-    u = (IUnknown *)1;
-    CHECK(cfx15(&IID_IUnknown, &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
-    CHECK(cfx15(&CLSID_FXEQ27, NULL, NULL, 0) == E_POINTER);
-    /* every version's AudioVolumeMeter and AudioReverb: a COM class, and through CreateFX of xapofx1_x
-     * and 2.9 (Wine's tests; bug: only 2.7's were registered and CreateFX knew none of them) */
+    /* the AudioVolumeMeter/AudioReverb of 2.0-2.7 and the xapofx1_x effect CLSIDs are the DirectX runtime's: not
+     * known to 2.9's CreateFX (as in Windows' xaudio2_9; review 120 L3), and not registered as COM classes here
+     * (TITANIA_VCREDIST=0, nothing installs the runtime) */
     for (int i = 0; i < 8; i++) {
         const GUID *c[2] = { old_meter[i], old_reverb[i] };
         for (int k = 0; k < 2; k++) {
-            IUnknown *x27 = NULL;
-            u = NULL;
-            CHECK(cfx15(c[k], &u, NULL, 0) == S_OK && u);
-            CHECK(u && IUnknown_QueryInterface(u, &IID_IXAPO27, (void **)&x27) == S_OK && x27);
-            if (x27) IUnknown_Release(x27);
-            CHECK(!u || IUnknown_Release(u) == 0);
-            u = NULL;
-            CHECK(cfx(c[k], &u, NULL, 0) == S_OK && u);
-            if (u) IUnknown_Release(u);
-            u = NULL;
-            CHECK(CoCreateInstance(c[k], NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == S_OK && u);
-            XAPO_REGISTRATION_PROPERTIES *rp = NULL;
-            x27 = NULL;
-            if (u) IUnknown_QueryInterface(u, &IID_IXAPO27, (void **)&x27);
-            CHECK(x27 && IXAPO_GetRegistrationProperties((IXAPO *)x27, &rp) == S_OK && rp && IsEqualGUID(&rp->clsid, c[k]));
-            CoTaskMemFree(rp);
-            if (x27) IUnknown_Release(x27);
-            if (u) IUnknown_Release(u);
+            u = (IUnknown *)1;
+            CHECK(cfx(c[k], &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
+            u = (IUnknown *)1;
+            CHECK(CoCreateInstance(c[k], NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG && !u);
         }
+    }
+    static const GUID *const old[4] = { &CLSID_FXEQ27, &CLSID_FXMasteringLimiter27, &CLSID_FXReverb27, &CLSID_FXEcho27 };
+    for (int i = 0; i < 4; i++) {
+        u = (IUnknown *)1;
+        CHECK(cfx(old[i], &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
     }
     /* 2.9's own meter and reverb through CreateFX; the xapofx effects are not COM classes */
     u = NULL;
@@ -1054,16 +878,19 @@ int main(int argc, char **argv)
         if (!fails) printf("XAUDIO2 XWMA OK\n");
         return fails;
     }
-    HMODULE xa = LoadLibraryA("xaudio2_9.dll"), x3d = LoadLibraryA("x3daudio1_7.dll"), redist = LoadLibraryA("xaudio2_9redist.dll");
-    CHECK(xa && x3d && redist);
+    HMODULE xa = LoadLibraryA("xaudio2_9.dll"), redist = LoadLibraryA("xaudio2_9redist.dll");
+    CHECK(xa && redist);
+    /* the DirectX runtime's DLLs: no builtin (bug guard: they must not resolve to Titania's 2.9 tables) */
+    SetLastError(0xdeadbeef);
+    CHECK(!LoadLibraryA("xaudio2_7.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(!LoadLibraryA("x3daudio1_7.dll") && !LoadLibraryA("xapofx1_5.dll"));
     CHECK(!GetProcAddress(xa, "NoSuchExport"));
-    cfx_t cfx15 = (cfx_t)GetProcAddress(LoadLibraryA("xapofx1_5.dll"), "CreateFX"), cfx = xa ? (cfx_t)GetProcAddress(xa, "CreateFX") : NULL;
-    CHECK(cfx15 && cfx);
-    if (cfx && cfx15) test_xapofx(cfx, cfx15);
+    cfx_t cfx = xa ? (cfx_t)GetProcAddress(xa, "CreateFX") : NULL;
+    CHECK(cfx != NULL);
+    if (cfx) test_xapofx(cfx);
     if (xa) test_xaudio29(xa);
     if (xa) test_starve29((create_t)GetProcAddress(xa, "XAudio2Create"));
-    test_xaudio27();
-    if (x3d) test_x3daudio(x3d);
+    if (xa) test_x3daudio(xa);   /* X3DAudio is part of xaudio2_8/2_9 */
     CoUninitialize();
     if (!fails) printf("XAUDIO2 OK\n");
     return fails;

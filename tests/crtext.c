@@ -441,11 +441,11 @@ static void test_io_review(const char *self)
     /* bug: __pioinfo[0] was a static array, so _msize(__pioinfo[0]) (how Python 2.7/3.3/3.4 size an
      * ioinfo) was 0 and every descriptor looked bad */
     {
-        const char *dlls[] = { "msvcrt.dll", "msvcr90.dll", "msvcr100.dll" };
+        const char *dlls[] = { "msvcrt.dll", "ucrtbase.dll" };
         int dups[40], nd = 0;
         while (nd < 40 && (dups[nd] = _dup(0)) >= 0 && dups[nd] < 33) nd++;           /* reach the second block */
         if (nd < 40 && dups[nd] >= 0) nd++;
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 2; k++) {
             HMODULE m = LoadLibraryA(dlls[k]);
             MSIOINFO **pi = m ? (MSIOINFO **)GetProcAddress(m, "__pioinfo") : NULL;
             size_t (__cdecl *msize)(void *) = m ? (size_t (__cdecl *)(void *))GetProcAddress(m, "_msize") : NULL;
@@ -2189,10 +2189,16 @@ static void test_system_popen(const char *self)
     _set_invalid_parameter_handler(old_ip);
 }
 
-/* ---- msvcr100/120's kernel32 wrappers, _realloc_crt, vcruntime's __FrameUnwindFilter/__GetPlatformExceptionInfo ---- */
+/* ---- the CRT's kernel32 wrappers, _realloc_crt, __FrameUnwindFilter/__GetPlatformExceptionInfo (the msvcrt group's
+ * shared code; msvcr80-120 and vcruntime140 themselves are Microsoft's, src/redist.cpp installs them) ---- */
 static void test_crt_wrappers(void)
 {
-    HMODULE m = LoadLibraryA("msvcr120.dll"), v = LoadLibraryA("vcruntime140.dll");
+    HMODULE m = GetModuleHandleA("msvcrt.dll"), v = m;
+    /* no builtin of a redistributable's CRT: those DLLs load from the prefix or not at all (TITANIA_VCREDIST=0) */
+    SetLastError(0xdeadbeef);
+    CHECK(!LoadLibraryA("msvcr120.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(!LoadLibraryA("msvcr90.dll") && !LoadLibraryA("vcruntime140.dll") && !LoadLibraryA("vcruntime140_1.dll"));
+    CHECK(LoadLibraryA("msvcr71.dll") != NULL);   /* never redistributed by Microsoft: the builtin alias stays */
     WORD (__cdecl *show)(void) = (WORD (__cdecl *)(void))GetProcAddress(m, "__crtGetShowWindowMode");
     void (__cdecl *slp)(DWORD) = (void (__cdecl *)(DWORD))GetProcAddress(m, "__crtSleep");
     DWORD (__cdecl *falloc)(void *) = (DWORD (__cdecl *)(void *))GetProcAddress(m, "__crtFlsAlloc");
@@ -2226,7 +2232,8 @@ static void test_crt_wrappers(void)
         int (__cdecl *mapw)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringW");
         int (__cdecl *gliw)(LCID, DWORD, wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, wchar_t *, int))GetProcAddress(c, "__crtGetLocaleInfoW");
         void *gst = (void *)GetProcAddress(c, "__crtGetStringTypeW"); int ty_unused = 0;
-        CHECK(cmpa && cmpw && mapa && mapw && gliw && !gst);         /* signature uncertain: left unresolved */
+        CHECK(cmpa && cmpw && mapa && mapw && gliw && !gst);
+        CHECK(!GetProcAddress(LoadLibraryA("ucrtbase.dll"), "__crtLCMapStringW"));   /* the UCRT has none of them */         /* signature uncertain: left unresolved */
         if (cmpa && cmpw && mapa && mapw && gliw) {
             char ob[8]; wchar_t ow[8];
             CHECK(cmpa(0x409, NORM_IGNORECASE, "abc", -1, "ABC", -1) == CSTR_EQUAL && cmpw(0x409, 0, L"a", -1, L"b", -1) == CSTR_LESS_THAN);
@@ -2236,29 +2243,6 @@ static void test_crt_wrappers(void)
             CHECK(gliw(0x409, LOCALE_SISO639LANGNAME, ow, 8) == 3 && !wcscmp(ow, L"en"));
         }
         (void)gst; (void)ty_unused;
-    }
-    {   /* msvcr80-100: the A forms take a _locale_t first; msvcr110/120 a locale name instead of the LCID
-         * (bug: msvcrt.dll's signature was served to all of them; checked against msvcp100/msvcp120 callers) */
-        HMODULE m9 = LoadLibraryA("msvcr90.dll"), m12 = LoadLibraryA("msvcr120.dll");
-        int (__cdecl *map9)(void *, LCID, DWORD, const char *, int, char *, int, int, BOOL) = (int (__cdecl *)(void *, LCID, DWORD, const char *, int, char *, int, int, BOOL))GetProcAddress(m9, "__crtLCMapStringA");
-        int (__cdecl *cmp9)(void *, LCID, DWORD, const char *, int, const char *, int, int) = (int (__cdecl *)(void *, LCID, DWORD, const char *, int, const char *, int, int))GetProcAddress(m9, "__crtCompareStringA");
-        int (__cdecl *mapw9)(LCID, DWORD, const wchar_t *, int, wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, wchar_t *, int))GetProcAddress(m9, "__crtLCMapStringW");
-        int (__cdecl *map12)(void *, const wchar_t *, DWORD, const char *, int, char *, int, int, BOOL) = (int (__cdecl *)(void *, const wchar_t *, DWORD, const char *, int, char *, int, int, BOOL))GetProcAddress(m12, "__crtLCMapStringA");
-        int (__cdecl *cmp12)(void *, const wchar_t *, DWORD, const char *, int, const char *, int, int) = (int (__cdecl *)(void *, const wchar_t *, DWORD, const char *, int, const char *, int, int))GetProcAddress(m12, "__crtCompareStringA");
-        int (__cdecl *mapw12)(const wchar_t *, DWORD, const wchar_t *, int, wchar_t *, int) = (int (__cdecl *)(const wchar_t *, DWORD, const wchar_t *, int, wchar_t *, int))GetProcAddress(m12, "__crtLCMapStringW");
-        int (__cdecl *cmpw12)(const wchar_t *, DWORD, const wchar_t *, int, const wchar_t *, int) = (int (__cdecl *)(const wchar_t *, DWORD, const wchar_t *, int, const wchar_t *, int))GetProcAddress(m12, "__crtCompareStringW");
-        CHECK(map9 && cmp9 && mapw9 && map12 && cmp12 && mapw12 && cmpw12);
-        CHECK(!GetProcAddress(m9, "__crtGetLocaleInfoW") && !GetProcAddress(LoadLibraryA("ucrtbase.dll"), "__crtLCMapStringW"));
-        if (map9 && cmp9 && mapw9 && map12 && cmp12 && mapw12 && cmpw12) {
-            char ob[8]; wchar_t ow[8];
-            CHECK(map9(NULL, 0x409, LCMAP_UPPERCASE, "abc", -1, ob, 8, CP_ACP, TRUE) == 4 && !strcmp(ob, "ABC"));
-            CHECK(cmp9(NULL, 0x409, NORM_IGNORECASE, "abc", 3, "ABC", 3, CP_ACP) == CSTR_EQUAL);
-            CHECK(mapw9(0x409, LCMAP_UPPERCASE, L"xy", -1, ow, 8) == 3 && !wcscmp(ow, L"XY"));
-            CHECK(map12(NULL, L"en-US", LCMAP_LOWERCASE, "ABC", -1, ob, 8, CP_ACP, TRUE) == 4 && !strcmp(ob, "abc"));
-            CHECK(cmp12(NULL, L"en-US", 0, "a", 1, "b", 1, CP_ACP) == CSTR_LESS_THAN);
-            CHECK(mapw12(L"en-US", LCMAP_UPPERCASE, L"xy", -1, ow, 8) == 3 && !wcscmp(ow, L"XY"));
-            CHECK(cmpw12(L"en-US", NORM_IGNORECASE, L"Ab", -1, L"aB", -1) == CSTR_EQUAL);
-        }
     }
     /* outside a catch: no current exception */
     int bad = -1; CHECK(gpei(&bad) == NULL && bad == 0);
@@ -2640,9 +2624,10 @@ int main(int argc, char **argv)
         }
     }
 
-    /* ---- vcruntime140 (src/vcruntime.cpp): type_info, __unDName, std::exception data, RTTI null cases ---- */
+    /* ---- vcruntime's functions in the msvcrt group (src/vcruntime.cpp): type_info, __unDName, std::exception data,
+     * RTTI null cases. vcruntime140.dll is Microsoft's (the VC++ runtime); these serve msvcrt.dll and the UCRT ---- */
     {
-        HMODULE vc = LoadLibraryA("vcruntime140.dll");
+        HMODULE vc = GetModuleHandleA("msvcrt.dll");
         CHECK(vc != NULL);
         struct ti { const void *vt; char *und; char name[64]; };
         struct exc { const char *what; char do_free; };
@@ -2701,7 +2686,7 @@ int main(int argc, char **argv)
             CHECK(vcrt_gmh(L"kernel32.dll") == GetModuleHandleA("kernel32.dll"));
             SetLastError(0);
             CHECK(vcrt_gmh(L"no-such-module.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
-        } else { printf("FAIL missing vcruntime140 exports\n"); fails++; }
+        } else { printf("FAIL missing vcruntime exports\n"); fails++; }
     }
 
     test_locale();

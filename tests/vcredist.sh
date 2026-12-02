@@ -57,7 +57,7 @@ ck "stale cache used when offline" '[ $rc -eq 0 ] && grep -q "not re-checked" "$
 printf 'x' >>"$C/vc_redist.x64.exe"
 P=$T/p4; inst "$P"; rc=$?
 ck "damaged cache refused" '[ $rc -ne 0 ] && grep -q "cached installer is damaged" "$T/out" && [ ! -e "$C/vc_redist.x64.exe" ] && ! reg "$P" X64'
-ck "failure line" 'grep -q "was not installed: the download failed" "$T/out" && grep -q "builtin C++ runtime" "$T/out" && state "$P" failed'
+ck "failure line" 'grep -q "was not installed: the download failed" "$T/out" && grep -q "do not start without it" "$T/out" && state "$P" failed'
 
 # what the signature check refuses: nothing is cached, nothing runs
 for c in "tampered.exe:does not match its contents" "otherroot.exe:not signed by Microsoft" "evil.exe:signer is not Microsoft Corporation" \
@@ -253,13 +253,12 @@ ck "TITANIA_VCREDIST=0: no install, the program cannot load its DLL (as before)"
     [ ! -e "$P/redist-vc2010.state" ]'
 out=$(runp "$P" --imports redist_import.exe)
 ck "--imports installs nothing" '[ ! -e "$P/redist-vc2010.state" ] && printf "%s" "$out" | grep -q "msvcp100.dll!redist_p.*missing-dll"'
-# LoadLibrary of a DLL without a builtin while the program runs (review 73b M2): Windows fails such a load at once, so
-# the install starts in the background and the load fails with ERROR_MOD_NOT_FOUND; a load after the install finds it
+# LoadLibrary of a redistributable's DLL while the program runs: Titania has no builtin of it, so the load waits for the
+# install (the window, or these lines without a compositor) and returns the installed file
 P=$T/trig3; oldp "$P"
 out=$(runp "$P" redist_load.exe mfc120.dll)
-ck "run-time LoadLibrary(mfc120.dll): fails at once, the install starts in the background" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" &&
-    grep -q "installing Microsoft.s Visual C++ 2013 runtime into this prefix in the background: mfc120.dll is wanted and not there; loading it fails until the install is done" "$T/err" || { cat "$T/err"; false; }'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2013 installed; do sleep 0.2; i=$((i+1)); done
+ck "run-time LoadLibrary(mfc120.dll): waits for the install, then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native C:.windows.$ARCHDIR.mfc120.dll" &&
+    grep -q "mfc120.dll is not in this prefix: installing Microsoft.s Visual C++ 2013 runtime now" "$T/err" && lstate "$P" vc2013 installed || { cat "$T/err"; false; }'
 out=$(runp "$P" redist_load.exe mfc120.dll redist_p)
 ck "LoadLibrary(mfc120.dll) after the install: the installed file" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native C:.windows.$ARCHDIR.mfc120.dll" && printf "%s" "$out" | grep -q "redist_p=101" &&
     [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ]'
@@ -268,10 +267,7 @@ ck "LoadLibrary(mfc120u.dll) fails when the runtime's installer does not bring i
     [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ] && ! grep -q "Visual C++" "$T/err"'
 P=$T/trig4; oldp "$P"
 out=$(VCFAKE_SLEEP=3000 runp "$P" redist_load.exe MFC110.DLL redist_r)
-ck "LoadLibrary(MFC110.DLL) does not wait for the install (the name in any case)" 'printf "%s" "$out" | grep -q "^FAILED MFC110.DLL 126" && ! lstate "$P" vc2012 installed'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2012 installed; do sleep 0.2; i=$((i+1)); done
-out=$(runp "$P" redist_load.exe MFC110.DLL redist_r)
-ck "...and finds it after" 'printf "%s" "$out" | grep -qi "^LOADED MFC110.DLL native" && printf "%s" "$out" | grep -q "redist_r=100"'
+ck "LoadLibrary(MFC110.DLL) waits for a slow install (the name in any case)" 'printf "%s" "$out" | grep -qi "^LOADED MFC110.DLL native" && printf "%s" "$out" | grep -q "redist_r=100"'
 # review 73b L6: a full path that does not exist is a missing file, not a missing runtime
 P=$T/trig9; oldp "$P"
 out=$(runp "$P" redist_load.exe 'C:\app\bin\mfc100.dll')
@@ -304,17 +300,14 @@ VCFAKE_SLEEP=8000 setsid sh -c 'cd "$1/tests" && TITANIA_PREFIX=$2 "$3" redist_i
 sleep 7
 ck "Ctrl-C during the foreground install: the installer is ended too, nothing is installed" '! lstate "$P" vc2010 installed && [ ! -e "$P/drive_c/windows/system32/msvcp100.dll" ] && [ ! -e "$P/drive_c/windows/SysWOW64/msvcp100.dll" ]'
 ck "Ctrl-C during the foreground install: its private installer copy is removed (review 73a F8)" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\."'
-# a DLL with a builtin (msvcr110): the program gets the builtin at once, the install runs in the background
+# msvcr110 (the C runtime of VC++ 2012): no builtin any more (msvcrt.dll's shared code serves msvcrt.dll only)
 P=$T/trig5; oldp "$P"
 out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe msvcr110.dll)
-ck "LoadLibrary(msvcr110.dll): the builtin now, a background install with one notice" 'printf "%s" "$out" | grep -q "^LOADED msvcr110.dll builtin" &&
-    grep -q "installing Microsoft.s Visual C++ 2012 runtime into this prefix in the background: msvcr110.dll is wanted" "$T/err" && ! lstate "$P" vc2012 installed'
-out=$(runp "$P" redist_load.exe msvcr110.dll)
-ck "while that job runs another start does not begin a second one" '! grep -q "Visual C++" "$T/err"'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2012 installed; do sleep 0.2; i=$((i+1)); done
+ck "LoadLibrary(msvcr110.dll): no builtin, waits for the install" 'printf "%s" "$out" | grep -qi "^LOADED msvcr110.dll native C:.windows.$ARCHDIR.msvcr110.dll" &&
+    grep -q "msvcr110.dll is not in this prefix: installing Microsoft.s Visual C++ 2012 runtime now" "$T/err" && lstate "$P" vc2012 installed || { cat "$T/err"; false; }'
 out=$(runp "$P" redist_load.exe msvcr110.dll redist_r)
-ck "after it: the installed msvcr110.dll, installed once" 'lstate "$P" vc2012 installed && printf "%s" "$out" | grep -qi "^LOADED msvcr110.dll native C:.windows.$ARCHDIR.msvcr110.dll" &&
-    [ "$(wc -l <"$P/drive_c/vc2012fake_x64.txt")" -eq 1 ] && grep -q "background install" "$P/redist-vc2012.log"'
+ck "after it: the installed msvcr110.dll, installed once" 'printf "%s" "$out" | grep -qi "^LOADED msvcr110.dll native C:.windows.$ARCHDIR.msvcr110.dll" &&
+    [ "$(wc -l <"$P/drive_c/vc2012fake_x64.txt")" -eq 1 ] && ! grep -q "Visual C++" "$T/err"'
 # a failing installer: the load fails with the Windows error, the reason is logged, and the next start does not try again at once
 P=$T/trig6; oldp "$P"
 out=$(VCFAKE_EXIT=1603 runp "$P" redist_load.exe mfc120.dll)
@@ -335,8 +328,8 @@ ck "a day later it is tried again" 'printf "%s" "$out" | grep -qi "^LOADED mfc12
 for a in X64 X86; do export "TITANIA_REDIST_URL_VC2008_$a=file://$S/good.exe" "TITANIA_REDIST_SHA256_VC2008_$a=-"; done
 P=$T/trig8; oldp "$P"
 out=$(runp "$P" redist_sxs.exe msvcp90.dll redist_p)
-ck "a VC90 manifest and no runtime: the first LoadLibrary starts the install" 'printf "%s" "$out" | grep -q "^FAILED msvcp90.dll 126" && grep -q "installing Microsoft.s Visual C++ 2008 runtime into this prefix in the background" "$T/err"'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2008 installed; do sleep 0.2; i=$((i+1)); done
+ck "a VC90 manifest and no runtime: the first LoadLibrary waits for the install" 'printf "%s" "$out" | grep -qi "^LOADED msvcp90.dll native C:.windows.winsxs" &&
+    grep -q "msvcp90.dll is not in this prefix: installing Microsoft.s Visual C++ 2008 runtime now" "$T/err" || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 out=$(runp "$P" redist_sxs.exe msvcp90.dll redist_p)
 ck "...then the DLL is bound to the assembly in winsxs" 'printf "%s" "$out" | grep -qi "^LOADED msvcp90.dll native C:.windows.winsxs.[a-z0-9]*_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_none_[0-9a-f]*.msvcp90.dll" &&
     printf "%s" "$out" | grep -q "redist_p=101" && lstate "$P" vc2008 installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
@@ -345,7 +338,7 @@ ck "the same DLL without a manifest is not found: assemblies bind through manife
 out=$(runp "$P" redist_sxs.exe msvcr90.dll redist_r)
 ck "msvcr90.dll through the manifest: the assembly's file, not the builtin" 'printf "%s" "$out" | grep -qi "^LOADED msvcr90.dll native C:.windows.winsxs" && printf "%s" "$out" | grep -q "redist_r=100"'
 out=$(runp "$P" redist_load.exe msvcr90.dll)
-ck "msvcr90.dll without a manifest: the builtin" 'printf "%s" "$out" | grep -q "^LOADED msvcr90.dll builtin"'
+ck "msvcr90.dll without a manifest: not found (no builtin; assemblies bind through manifests only)" 'printf "%s" "$out" | grep -q "^FAILED msvcr90.dll 126"'
 
 # the DirectX End-User Runtime (entry directx): one 32-bit package for both architectures, an archive that unpacks
 # (/Q /T:<dir> /C) and the DXSETUP.exe in it (/silent); checked by the file versions of its DLLs in both directories
@@ -390,48 +383,33 @@ ck "directx: DLLs without (or below) the June 2010 file versions do not count" '
 rm -rf "$C"; P=$T/dx3; oldp "$P"
 env "TITANIA_REDIST_URL_DIRECTX_X86=file://$S/good.exe" "$R" --install-redist directx "$P" >"$T/out" 2>&1; rc=$?
 ck "directx: the pin is in force (another file than Microsoft's June 2010 package is refused)" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$P/drive_c/directxfake.txt" ]'
-# the loader: d3dx9_43 has no builtin: a run-time LoadLibrary fails at once and the install runs in the background
-# (review 73b M2), a load after it finds the file; xaudio2_7 and d3dcompiler_43 have builtins: those serve now
+# the loader: none of the runtime's DLLs has a builtin (d3dx9_43, d3dcompiler_43, xaudio2_7): a run-time LoadLibrary
+# waits for the install and returns Microsoft's file
 export TITANIA_REDIST_URL_DIRECTX_X86="file://$S/good.exe" TITANIA_REDIST_SHA256_DIRECTX_X86=-
 P=$T/dxt1; oldp "$P"
 out=$(runp "$P" redist_load.exe D3DX9_43.dll redist_r)
-ck "run-time LoadLibrary(d3dx9_43.dll) without the runtime: fails at once, the install starts in the background" 'printf "%s" "$out" | grep -q "^FAILED D3DX9_43.dll 126" &&
-    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) into this prefix in the background" "$T/err" || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
-out=$(runp "$P" redist_load.exe D3DX9_43.dll redist_r)
-ck "...then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED D3DX9_43.dll native C:.windows.$ARCHDIR.d3dx9_43.dll" && printf "%s" "$out" | grep -q "redist_r=100" ||
+ck "run-time LoadLibrary(d3dx9_43.dll) without the runtime: waits for the install, then the installed file" 'printf "%s" "$out" | grep -qi "^LOADED D3DX9_43.dll native C:.windows.$ARCHDIR.d3dx9_43.dll" &&
+    printf "%s" "$out" | grep -q "redist_r=100" && grep -qi "d3dx9_43.dll is not in this prefix: installing Microsoft.s DirectX End-User Runtime (June 2010) now" "$T/err" ||
     { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 P=$T/dxt2; oldp "$P"
-out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe d3dcompiler_43.dll)
-ck "LoadLibrary(d3dcompiler_43.dll): the builtin now, the runtime in the background" 'printf "%s" "$out" | grep -q "^LOADED d3dcompiler_43.dll builtin" &&
-    grep -q "installing Microsoft.s DirectX End-User Runtime (June 2010) into this prefix in the background: d3dcompiler_43.dll is wanted" "$T/err"'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
-out=$(runp "$P" redist_load.exe d3dcompiler_43.dll redist_p)
-ck "after it: Microsoft's d3dcompiler_43.dll wins over the builtin" 'lstate "$P" directx installed && printf "%s" "$out" | grep -qi "^LOADED d3dcompiler_43.dll native C:.windows.$ARCHDIR.d3dcompiler_43.dll" && printf "%s" "$out" | grep -q "redist_p=101"'
-# 64-bit XAudio2 2.0-2.7 of the redistributable packs pointers into 43 bits: the builtin, even when it is installed
+out=$(VCFAKE_SLEEP=1500 runp "$P" redist_load.exe d3dcompiler_43.dll redist_p)
+ck "LoadLibrary(d3dcompiler_43.dll): no builtin, Microsoft's after the install" 'lstate "$P" directx installed && printf "%s" "$out" | grep -qi "^LOADED d3dcompiler_43.dll native C:.windows.$ARCHDIR.d3dcompiler_43.dll" &&
+    printf "%s" "$out" | grep -q "redist_p=101"'
 out=$(runp "$P" redist_load.exe XAudio2_7.dll redist_p)
-ck "64-bit xaudio2_7.dll: the builtin although Microsoft's file is there (the installed file's export is not there)" '[ "$ARCHDIR" = SysWOW64 ] || printf "%s" "$out" | grep -q "^redist_p=-1"'
-out=$(TITANIA_DLLOVERRIDES=xaudio2_7=n runp "$P" redist_load.exe XAudio2_7.dll redist_p)
-ck "TITANIA_DLLOVERRIDES=xaudio2_7=n: the native file" 'printf "%s" "$out" | grep -qi "^LOADED XAudio2_7.dll native C:.windows.$ARCHDIR.xaudio2_7.dll" && printf "%s" "$out" | grep -q "^redist_p=101"'
+ck "xaudio2_7.dll: Microsoft's file in both architectures (no builtin; 64-bit too since the low address-space layout)" 'printf "%s" "$out" | grep -qi "^LOADED XAudio2_7.dll native C:.windows.$ARCHDIR.xaudio2_7.dll" && printf "%s" "$out" | grep -q "^redist_p=101"'
 P=$T/dxt3; oldp "$P"
-for d in xinput1_3.dll xinput9_1_0.dll xaudio2_7.dll xaudio2_8.dll xaudio2_9.dll d3dcompiler_47.dll d3dcompiler_46.dll x3daudio1_8.dll d3dx9.dll; do
+for d in xinput1_3.dll xinput9_1_0.dll xaudio2_8.dll xaudio2_9.dll d3dcompiler_47.dll d3dcompiler_46.dll x3daudio1_8.dll d3dx9.dll; do
     out=$(runp "$P" redist_load.exe $d)
-    ck "$d (a Windows DLL, or XInput and 64-bit XAudio2 2.7: always the builtin) starts no install" '! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ]'
+    ck "$d (a Windows DLL or XInput: the builtin) starts no install" '! grep -q "DirectX" "$T/err" && [ ! -e "$P/redist-directx.state" ]'
 done
-# Wine's PE d3dx9 (TITANIA_WINE_DLLS) has the name: a fallback below Microsoft's runtime, whose install starts as if
-# nothing had been found (in the background: Wine's copy serves meanwhile, and when the install fails)
+# Wine's PE d3dx9 is no fallback any more (the DirectX runtime's DLLs come from Microsoft's installer only)
 mkdir -p "$T/winedlls"; cp "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" "$T/winedlls/d3dx9_43.dll"
 P=$T/dxt4; oldp "$P"
 out=$(TITANIA_WINE_DLLS=$T/winedlls VCFAKE_EXIT=247 runp "$P" redist_load.exe d3dx9_43.dll)
-i=0; while [ $i -lt 150 ] && ! lstate "$P" directx failed; do sleep 0.2; i=$((i+1)); done
-ck "Wine's d3dx9_43.dll when the install fails" 'printf "%s" "$out" | grep -q "^LOADED d3dx9_43.dll native .*winedlls" && lstate "$P" directx failed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+ck "Wine's d3dx9_43.dll is not taken when the install fails" 'printf "%s" "$out" | grep -q "^FAILED d3dx9_43.dll 126" && lstate "$P" directx failed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 P=$T/dxt5; oldp "$P"
 out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe d3dx9_43.dll)
-ck "Wine's d3dx9_43.dll does not stop the install: Wine's copy now, the install in the background" 'printf "%s" "$out" | grep -q "^LOADED d3dx9_43.dll native .*winedlls" &&
-    grep -q "DirectX End-User Runtime (June 2010) into this prefix in the background" "$T/err" || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
-i=0; while [ $i -lt 150 ] && ! lstate "$P" directx installed; do sleep 0.2; i=$((i+1)); done
-out=$(TITANIA_WINE_DLLS=$T/winedlls runp "$P" redist_load.exe d3dx9_43.dll)
-ck "...Microsoft's DLL afterwards" 'printf "%s" "$out" | grep -qi "^LOADED d3dx9_43.dll native C:.windows.$ARCHDIR" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
+ck "with Wine's d3dx9_43.dll there: Microsoft's DLL, installed now" 'printf "%s" "$out" | grep -qi "^LOADED d3dx9_43.dll native C:.windows.$ARCHDIR" && lstate "$P" directx installed || { printf "%s\n" "$out"; tail -3 "$T/err"; false; }'
 # Bug: a load by path read the Wine-fallback flag an earlier search on the same thread left (libvkd3d-utils-1.dll is only
 # in Wine's directory): the program's own d3dx9_43.dll started the install, and then failed to load
 P=$T/dxt6; oldp "$P"; mkdir -p "$P/drive_c/game"

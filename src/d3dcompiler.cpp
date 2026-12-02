@@ -1,5 +1,5 @@
 /*
- * d3dcompiler_33 ... d3dcompiler_47 on vkd3d-shader's HLSL compiler (libvkd3d-utils, the same
+ * d3dcompiler_47 (and _46, which no installer brings) on vkd3d-shader's HLSL compiler (libvkd3d-utils, the same
  * compiler Wine uses), without wined3d: Wine's own d3dcompiler_47.dll imports wined3d.dll, which
  * Titania does not use (Direct3D goes through DXVK and VKD3D-Proton).
  *
@@ -9,8 +9,9 @@
  *   - D3D_COMPILE_STANDARD_FILE_INCLUDE resolves #include through Titania's file system (Windows
  *     paths, drive letters, case-insensitive names), relative to the including file like Windows;
  *   - D3DCompileFromFile, D3DReadFileToBlob, D3DWriteBlobToFile on Windows paths;
- *   - per-DLL compiler versions (d3dcompiler_43 behaves like 43, _47 like 47).
+ *   - per-DLL compiler versions (_46 behaves like 46, _47 like 47).
  * These DLLs are fallback builtins: a d3dcompiler_NN.dll shipped with the program still wins.
+ * d3dcompiler_33 ... _43 are the DirectX End-User Runtime's: Titania installs Microsoft's (src/redist.cpp).
  * Without libvkd3d-utils.so.1 the functions fail with HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND).
  */
 #include "titania.h"
@@ -282,8 +283,7 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
 #define D3DC_VERSION(v) \
     TT_EXPORTS("d3dcompiler_" #v, d3dc_##v, { "D3DCompile", (void *)tt_D3DCompile_v<v> }, { "D3DCompile2", (void *)tt_D3DCompile2_v<v> }, \
                { "D3DPreprocess", (void *)tt_D3DPreprocess_v<v> }, { "D3DReflect", (void *)tt_D3DReflect_v<v> })
-D3DC_VERSION(33) D3DC_VERSION(34) D3DC_VERSION(35) D3DC_VERSION(36) D3DC_VERSION(37) D3DC_VERSION(38) D3DC_VERSION(39)
-D3DC_VERSION(40) D3DC_VERSION(41) D3DC_VERSION(42) D3DC_VERSION(43) D3DC_VERSION(46) D3DC_VERSION(47)
+D3DC_VERSION(46) D3DC_VERSION(47)
 TT_EXPORTS("d3dcompiler", d3dc_common,
     TT_X(D3DCompileFromFile), TT_X(D3DCreateBlob), TT_X(D3DGetBlobPart), TT_X(D3DGetDebugInfo), TT_X(D3DGetInputSignatureBlob),
     TT_X(D3DGetOutputSignatureBlob), TT_X(D3DGetInputAndOutputSignatureBlob), TT_X(D3DStripShader), TT_X(D3DDisassemble),

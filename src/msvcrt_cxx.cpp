@@ -14,7 +14,7 @@
  */
 #include "titania.h"
 #ifdef __x86_64__
-#include "msvcp.h"
+#include "cxx_throw.h"
 #define MEMBER WINAPI                              /* x64: members are ordinary functions, this in rcx */
 #else
 #define MEMBER __attribute__((thiscall))
@@ -24,18 +24,18 @@ namespace {
 
 struct exc_obj { const void *vptr; const char *name; int do_free; };
 
-enum { K_EXC, K_CAST, K_TYPEID, K_NONRTTI, K_STD_EXC, K_STD_CAST, K_STD_TYPEID, K_STD_NONRTTI, K_COUNT };
-const char *const mangled_names[K_COUNT] = {
-    ".?AVexception@@", ".?AVbad_cast@@", ".?AVbad_typeid@@", ".?AV__non_rtti_object@@",
-    ".?AVexception@std@@", ".?AVbad_cast@std@@", ".?AVbad_typeid@std@@", ".?AV__non_rtti_object@std@@" };
-const int base_class[K_COUNT] = { -1, K_EXC, K_EXC, K_TYPEID, -1, K_STD_EXC, K_STD_EXC, K_STD_TYPEID };
+/* msvcrt.dll's (and msvcr70/71's) exception classes, in the global namespace (the std:: ones were msvcr80-120's,
+ * Microsoft's redistributables, which Titania has no builtin of) */
+enum { K_EXC, K_CAST, K_TYPEID, K_NONRTTI, K_COUNT };
+const char *const mangled_names[K_COUNT] = { ".?AVexception@@", ".?AVbad_cast@@", ".?AVbad_typeid@@", ".?AV__non_rtti_object@@" };
+const int base_class[K_COUNT] = { -1, K_EXC, K_EXC, K_TYPEID };
 
 void *crt_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
 void crt_free(void *p) { if (p) tt_heap_free(p); }
 
 MEMBER void exc_dtor(exc_obj *e)
 {
-    if (e->do_free & 0xFF) crt_free((void *)e->name);   /* low byte: the std:: classes keep a bool there */
+    if (e->do_free) crt_free((void *)e->name);
 }
 /* the vector deleting destructor (vftable slot 0): flags 1 = free, 2 = an array with its count before it */
 MEMBER void *exc_vdtor(exc_obj *e, unsigned flags)
@@ -76,7 +76,7 @@ void init_obj(exc_obj *e, int k, const char *name, bool copy)
 }
 void copy_obj(exc_obj *d, const exc_obj *s, int k)
 {
-    if (s->do_free & 0xFF) init_obj(d, k, s->name, true);
+    if (s->do_free) init_obj(d, k, s->name, true);
     else { d->vptr = vptr(k); d->name = s->name; d->do_free = 0; }
 }
 template <int K> MEMBER exc_obj *copy_ctor(exc_obj *d, const exc_obj *s) { copy_obj(d, s, K); return d; }
@@ -91,20 +91,19 @@ MEMBER exc_obj *exc_assign(exc_obj *d, const exc_obj *s)
 }
 
 #ifdef __x86_64__
-/* x64: msvcp's image-relative RTTI (filled on first use, relative to Titania's ELF image) */
-#define CLS(k) msvcp::rtti_class rtti_##k = { mangled_names[k], nullptr, sizeof(exc_obj), (void *)copy_ctor<k>, (void *)exc_dtor, vtables[k] };
-CLS(K_EXC) CLS(K_CAST) CLS(K_TYPEID) CLS(K_NONRTTI) CLS(K_STD_EXC) CLS(K_STD_CAST) CLS(K_STD_TYPEID) CLS(K_STD_NONRTTI)
-msvcp::rtti_class *const classes[K_COUNT] = { &rtti_K_EXC, &rtti_K_CAST, &rtti_K_TYPEID, &rtti_K_NONRTTI,
-                                               &rtti_K_STD_EXC, &rtti_K_STD_CAST, &rtti_K_STD_TYPEID, &rtti_K_STD_NONRTTI };
+/* x64: image-relative RTTI (src/cxx_throw.h) (filled on first use, relative to Titania's ELF image) */
+#define CLS(k) cxxthrow::rtti_class rtti_##k = { mangled_names[k], nullptr, sizeof(exc_obj), (void *)copy_ctor<k>, (void *)exc_dtor, vtables[k] };
+CLS(K_EXC) CLS(K_CAST) CLS(K_TYPEID) CLS(K_NONRTTI)
+cxxthrow::rtti_class *const classes[K_COUNT] = { &rtti_K_EXC, &rtti_K_CAST, &rtti_K_TYPEID, &rtti_K_NONRTTI };
 __attribute__((constructor)) void register_classes()
 {
     for (int k = K_COUNT; k-- > 0;) {
         classes[k]->base = base_class[k] >= 0 ? classes[base_class[k]] : nullptr;
         vtables[k][1] = (const void *)exc_vdtor; vtables[k][2] = (const void *)exc_what;
-        msvcp::rtti_register(classes[k]);
+        cxxthrow::rtti_register(classes[k]);
     }
 }
-inline void ensure_rtti() { msvcp::init(); }
+inline void ensure_rtti() { cxxthrow::init(); }
 #else
 /* i386: descriptors with absolute pointers, filled at startup */
 struct td32 { const void *vtable; char *undecorated; char mangled[32]; };
@@ -137,13 +136,11 @@ __attribute__((constructor)) void register_classes()
     }
     cls[K_EXC].cti.copy_ctor = (const void *)copy_ctor<K_EXC>; cls[K_CAST].cti.copy_ctor = (const void *)copy_ctor<K_CAST>;
     cls[K_TYPEID].cti.copy_ctor = (const void *)copy_ctor<K_TYPEID>; cls[K_NONRTTI].cti.copy_ctor = (const void *)copy_ctor<K_NONRTTI>;
-    cls[K_STD_EXC].cti.copy_ctor = (const void *)copy_ctor<K_STD_EXC>; cls[K_STD_CAST].cti.copy_ctor = (const void *)copy_ctor<K_STD_CAST>;
-    cls[K_STD_TYPEID].cti.copy_ctor = (const void *)copy_ctor<K_STD_TYPEID>; cls[K_STD_NONRTTI].cti.copy_ctor = (const void *)copy_ctor<K_STD_NONRTTI>;
 }
 inline void ensure_rtti() {}
 #endif
 
-/* ---- exported members (K: the class; the global ones for msvcrt.dll, the std:: ones for msvcr80+) ---- */
+/* ---- exported members (K: the class) ---- */
 template <int K> MEMBER exc_obj *ctor_pp(exc_obj *e, const char *const *name) { ensure_rtti(); init_obj(e, K, name ? *name : nullptr, true); return e; }
 template <int K> MEMBER exc_obj *ctor_noalloc(exc_obj *e, const char *const *name, int) { ensure_rtti(); init_obj(e, K, name ? *name : nullptr, false); return e; }
 template <int K> MEMBER exc_obj *ctor_default(exc_obj *e) { ensure_rtti(); init_obj(e, K, nullptr, false); return e; }
@@ -151,7 +148,7 @@ template <int K> MEMBER exc_obj *ctor_p(exc_obj *e, const char *name) { ensure_r
 template <int K> MEMBER exc_obj *ctor_closure(exc_obj *e)                /* ??_F: the default constructor closure */
 {
     ensure_rtti();
-    init_obj(e, K, K == K_CAST || K == K_STD_CAST ? "bad cast" : "bad typeid", true);
+    init_obj(e, K, K == K_CAST ? "bad cast" : "bad typeid", true);
     return e;
 }
 template <int K> MEMBER exc_obj *copy_export(exc_obj *d, const exc_obj *s) { ensure_rtti(); return copy_ctor<K>(d, s); }
@@ -166,28 +163,27 @@ CDECL void *std_set_new_handler(void *f) { (void)f; crt<new_handler_t (CDECL *)(
 
 /* ---- the runtime's own throws (src/vcruntime.cpp) ---- */
 enum { RT_TYPEID, RT_CAST, RT_NONRTTI };
-static int rt_class(bool std_ns, int what)
+static int rt_class(int what)
 {
-    static const int k[2][3] = { { K_TYPEID, K_CAST, K_NONRTTI }, { K_STD_TYPEID, K_STD_CAST, K_STD_NONRTTI } };
-    return k[std_ns][what];
+    static const int k[3] = { K_TYPEID, K_CAST, K_NONRTTI };
+    return k[what];
 }
 #ifdef __x86_64__
 #define BUILDER(name, k)                                                                                   \
-    extern "C" WINAPI const msvcp::cxx_exception_type *name(void *obj, ULONG_PTR msg, ULONG_PTR)           \
+    extern "C" WINAPI const cxxthrow::cxx_exception_type *name(void *obj, ULONG_PTR msg, ULONG_PTR)           \
     { init_obj((exc_obj *)obj, k, (const char *)msg, true); return &classes[k]->ti; }
 BUILDER(build_typeid, K_TYPEID) BUILDER(build_cast, K_CAST) BUILDER(build_nonrtti, K_NONRTTI)
-BUILDER(build_std_typeid, K_STD_TYPEID) BUILDER(build_std_cast, K_STD_CAST) BUILDER(build_std_nonrtti, K_STD_NONRTTI)
 /* inside a guarded export: the throw happens when it returns to the program */
-void tt_rt_throw(bool std_ns, int what, const char *msg)
+void tt_rt_throw(int what, const char *msg)
 {
-    static const msvcp::builder_t b[K_COUNT] = { nullptr, build_cast, build_typeid, build_nonrtti, nullptr, build_std_cast, build_std_typeid, build_std_nonrtti };
-    msvcp::throw_later(b[rt_class(std_ns, what)], (ULONG_PTR)msg, 0);
+    static const cxxthrow::builder_t b[K_COUNT] = { nullptr, build_cast, build_typeid, build_nonrtti };
+    cxxthrow::throw_later(b[rt_class(what)], (ULONG_PTR)msg, 0);
 }
 #else
 extern "C" void tt_cxx_throw32(void *obj, const void *throw_info);   /* src/msvcrt_eh32.cpp */
-void __attribute__((noreturn)) tt_rt_throw(bool std_ns, int what, const char *msg)
+void __attribute__((noreturn)) tt_rt_throw(int what, const char *msg)
 {
-    int k = rt_class(std_ns, what);
+    int k = rt_class(what);
     exc_obj obj;
     init_obj(&obj, k, msg, true);
     tt_cxx_throw32(&obj, &cls[k].ti);
@@ -196,8 +192,7 @@ void __attribute__((noreturn)) tt_rt_throw(bool std_ns, int what, const char *ms
 #endif
 
 #define M(x64, x86) (TT_64 ? x64 : x86)
-/* one class family under a namespace: NS "" or "@std", BR the back reference of the class in its own
- * copy constructor ("0", or "01" inside std) */
+/* the class family: NS "" (the global namespace), BR the back reference of the class in its own copy constructor */
 #ifdef __x86_64__
 #define DTORS32(NS, KE, KC, KT, KN)
 #else
@@ -242,8 +237,3 @@ TT_EXPORTS("msvcrt", msvcrt_cxx,
     { M("??2@YAPEAX_KHPEBDH@Z", "??2@YAPAXIHPBDH@Z"), (void *)operator_new_dbg },
     { M("??_U@YAPEAX_KHPEBDH@Z", "??_U@YAPAXIHPBDH@Z"), (void *)operator_new_dbg },
     { "?set_new_handler@@YAP6AXXZP6AXXZ@Z", (void *)std_set_new_handler })
-/* msvcr80 to msvcr120 have the classes in namespace std (bug: none of these resolved) */
-#define STD_CLASSES(dll, tag) TT_EXPORTS(dll, tag, CLASS_EXPORTS("@std", "01", K_STD_EXC, K_STD_CAST, K_STD_TYPEID, K_STD_NONRTTI) \
-                                                    { "?set_new_handler@@YAP6AXXZP6AXXZ@Z", (void *)std_set_new_handler })
-STD_CLASSES("msvcr80", std_cxx_80) STD_CLASSES("msvcr90", std_cxx_90) STD_CLASSES("msvcr100", std_cxx_100)
-STD_CLASSES("msvcr110", std_cxx_110) STD_CLASSES("msvcr120", std_cxx_120)

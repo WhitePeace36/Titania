@@ -1,9 +1,7 @@
 /*
- * Builtin XAudio2 (xaudio2_9/2_8 with their redist names, and the COM-registered 2.4-2.7) and
- * X3DAudio, so games run without the DirectX redistributable. A redistributable DLL that is
- * present (next to the game, in the prefix's system32, TITANIA_DLL_PATH) still wins: the loader
- * prefers native xaudio2_*.dll, and the 2.7 class factories hand activation to a native
- * xaudio2_7.dll when one loads.
+ * Builtin XAudio2 2.8/2.9 (xaudio2_9, xaudio2_8, xaudio2_9redist) with X3DAudio, the OS's XAudio2 since
+ * Windows 8. A copy of xaudio2_9redist.dll next to the game still wins. XAudio2 2.0-2.7, X3DAudio 1.x and
+ * XAPOFX 1.x are the DirectX End-User Runtime's (2010): Titania installs Microsoft's (src/redist.cpp).
  *
  * Engine: one Windows thread per IXAudio2 renders 10 ms processing passes into a shared-mode
  * IAudioClient (float, the mastering voice's channels and rate; the sound server converts) and
@@ -25,7 +23,7 @@
  *
  * The engine lock is recursive and held during a pass, so callbacks may call back into XAudio2
  * (SubmitSourceBuffer from OnBufferEnd, as games do). CreateFX makes the xapofx effects (FXEQ,
- * FXEcho, FXMasteringLimiter, FXReverb). Not implemented: XAudio2 2.0-2.3.
+ * FXEcho, FXMasteringLimiter, FXReverb) and the 2.9 meter and reverb by their 2.8/2.9 CLSIDs.
  */
 #include "com.h"
 #include "mmcss.h"
@@ -69,7 +67,6 @@ struct XAUDIO2_PERFORMANCE_DATA {
         ActiveSourceVoiceCount, TotalSourceVoiceCount, ActiveSubmixVoiceCount, ActiveResamplerCount, ActiveMatrixMixCount,
         ActiveXmaSourceVoices, ActiveXmaStreams;
 };
-struct XAUDIO2_DEVICE_DETAILS { WCHAR DeviceID[256]; WCHAR DisplayName[256]; int Role; WAVEFORMATEXTENSIBLE OutputFormat; };
 #pragma pack(pop)
 /* the SDK's sizes (x86-64 / i686 mingw-w64 headers); a single 64-bit set broke the 32-bit build */
 static_assert(sizeof(XAUDIO2_BUFFER) == (TT_64 ? 44 : 36) && sizeof(XAUDIO2_SEND_DESCRIPTOR) == (TT_64 ? 12 : 8) &&
@@ -119,21 +116,7 @@ struct IXAudio2SourceVoice : IXAudio2Voice {
     virtual HRESULT WINAPI FlushSourceBuffers() = 0;
     virtual HRESULT WINAPI Discontinuity() = 0;
     virtual HRESULT WINAPI ExitLoop(UINT32 opset) = 0;
-    virtual void WINAPI GetState(XAUDIO2_VOICE_STATE *state, UINT32 flags) = 0;   /* 2.7: IXAudio2SourceVoice27 */
-    virtual HRESULT WINAPI SetFrequencyRatio(float ratio, UINT32 opset) = 0;
-    virtual void WINAPI GetFrequencyRatio(float *ratio) = 0;
-    virtual HRESULT WINAPI SetSourceSampleRate(UINT32 rate) = 0;
-};
-/* 2.7's source voice: GetState has no flags argument (with stdcall on i386 the callee pops the
- * arguments, so the two must be different functions) */
-struct IXAudio2SourceVoice27 : IXAudio2Voice {
-    virtual HRESULT WINAPI Start(UINT32 flags, UINT32 opset) = 0;
-    virtual HRESULT WINAPI Stop(UINT32 flags, UINT32 opset) = 0;
-    virtual HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) = 0;
-    virtual HRESULT WINAPI FlushSourceBuffers() = 0;
-    virtual HRESULT WINAPI Discontinuity() = 0;
-    virtual HRESULT WINAPI ExitLoop(UINT32 opset) = 0;
-    virtual void WINAPI GetState(XAUDIO2_VOICE_STATE *state) = 0;
+    virtual void WINAPI GetState(XAUDIO2_VOICE_STATE *state, UINT32 flags) = 0;
     virtual HRESULT WINAPI SetFrequencyRatio(float ratio, UINT32 opset) = 0;
     virtual void WINAPI GetFrequencyRatio(float *ratio) = 0;
     virtual HRESULT WINAPI SetSourceSampleRate(UINT32 rate) = 0;
@@ -151,24 +134,6 @@ struct IXAudio2 : tt::IUnknown {
                                              const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) = 0;
     virtual HRESULT WINAPI CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device,
                                                 const XAUDIO2_EFFECT_CHAIN *chain, int category) = 0;
-    virtual HRESULT WINAPI StartEngine() = 0;
-    virtual void WINAPI StopEngine() = 0;
-    virtual HRESULT WINAPI CommitChanges(UINT32 opset) = 0;
-    virtual void WINAPI GetPerformanceData(XAUDIO2_PERFORMANCE_DATA *perf) = 0;
-    virtual void WINAPI SetDebugConfiguration(const void *config, void *reserved) = 0;
-};
-struct IXAudio27 : tt::IUnknown {
-    virtual HRESULT WINAPI GetDeviceCount(UINT32 *count) = 0;
-    virtual HRESULT WINAPI GetDeviceDetails(UINT32 index, XAUDIO2_DEVICE_DETAILS *details) = 0;
-    virtual HRESULT WINAPI Initialize(UINT32 flags, UINT32 processor) = 0;
-    virtual HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *cb) = 0;
-    virtual void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *cb) = 0;
-    virtual HRESULT WINAPI CreateSourceVoice(IXAudio2SourceVoice **out, const WAVEFORMATEX *fmt, UINT32 flags, float max_ratio,
-                                             IXAudio2VoiceCallback *cb, const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) = 0;
-    virtual HRESULT WINAPI CreateSubmixVoice(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage,
-                                             const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) = 0;
-    virtual HRESULT WINAPI CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 index,
-                                                const XAUDIO2_EFFECT_CHAIN *chain) = 0;
     virtual HRESULT WINAPI StartEngine() = 0;
     virtual void WINAPI StopEngine() = 0;
     virtual HRESULT WINAPI CommitChanges(UINT32 opset) = 0;
@@ -241,10 +206,6 @@ struct IMMDeviceEnumerator_ : tt::IUnknown {
     virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
     virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_ **out) = 0;
 };
-struct IClassFactory_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
-    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
-};
 } // namespace tt_xa2
 using namespace tt_xa2;
 
@@ -263,27 +224,15 @@ enum { XAPO_FLAG_CHANNELS_MUST_MATCH = 1, XAPO_FLAG_FRAMERATE_MUST_MATCH = 2, XA
 
 TT_GUID(IID_IXAudio2_29, 0x2B02E3CF, 0x2E0B, 0x4EC3, 0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D);
 TT_GUID(IID_IXAudio2_28, 0x60D8DAC8, 0x5AA1, 0x4E8E, 0xB5, 0x97, 0x2F, 0x5E, 0x28, 0x83, 0xD4, 0x84);
-TT_GUID(IID_IXAudio2_27, 0x8BCF1F58, 0x9FE7, 0x4583, 0x8A, 0xC6, 0xE2, 0xAD, 0xC4, 0x65, 0xC8, 0xBB);
 TT_GUID(IID_IXAudio2Extension, 0x84AC29BB, 0xD619, 0x44D2, 0xB1, 0x97, 0xE4, 0xAC, 0xF7, 0xDF, 0x3E, 0xD6);
 TT_GUID(IID_IXAPO, 0xA410B984, 0x9839, 0x4819, 0xA0, 0xBE, 0x28, 0x56, 0xAE, 0x6B, 0x3A, 0xDB);
-TT_GUID(IID_IXAPO27, 0xA90BC001, 0xE897, 0xE897, 0x55, 0xE4, 0x9E, 0x47, 0x00, 0x00, 0x00, 0x00);
 TT_GUID(IID_IXAPOParameters, 0x26D95C66, 0x80F2, 0x499A, 0xAD, 0x54, 0x5A, 0xE7, 0xF0, 0x1C, 0x6D, 0x98);
-TT_GUID(IID_IXAPO27Parameters, 0xA90BC001, 0xE897, 0xE897, 0x55, 0xE4, 0x9E, 0x47, 0x00, 0x00, 0x00, 0x01);
 TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
 TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
 TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
 TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
 TT_GUID(KSDATAFORMAT_SUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
-TT_GUID(FMTID_Device_, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
-/* 2.7 classes; 2.4-2.6 share the 2.7 interfaces */
-TT_GUID(CLSID_XAudio2_27, 0x5A508685, 0xA254, 0x4FBA, 0x9B, 0x82, 0x9A, 0x24, 0xB0, 0x03, 0x06, 0xAF);
-TT_GUID(CLSID_XAudio2_27d, 0xDB05EA35, 0x0329, 0x4D4B, 0xA5, 0x3A, 0x6D, 0xEA, 0xD0, 0x3D, 0x38, 0x52);
-TT_GUID(CLSID_XAudio2_26, 0x3EDA9B49, 0x2085, 0x498B, 0x9B, 0xB2, 0x39, 0xA6, 0x77, 0x84, 0x93, 0xDE);
-TT_GUID(CLSID_XAudio2_25, 0x4C9B6DDE, 0x6809, 0x46E6, 0xA2, 0x78, 0x9B, 0x6A, 0x97, 0x58, 0x86, 0x70);
-TT_GUID(CLSID_XAudio2_24, 0x03219E78, 0x5BC3, 0x44D1, 0xB9, 0x2E, 0xF6, 0x3D, 0x89, 0xCC, 0x65, 0x26);
-TT_GUID(CLSID_AudioVolumeMeter_27, 0xCAC1105F, 0x619B, 0x4D04, 0x83, 0x1A, 0x44, 0xE1, 0xCB, 0xF1, 0x2D, 0x57);
-TT_GUID(CLSID_AudioReverb_27, 0x6A93130E, 0x1D53, 0x41D1, 0xA9, 0xCF, 0xE7, 0x58, 0x80, 0x0B, 0xB1, 0x79);
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
@@ -406,9 +355,9 @@ void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float 
         }
     }
 }
-bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p, bool v27)
+bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p)
 {
-    return p && p->Type >= 0 && p->Type <= (v27 ? NotchFilter : HighPassOnePoleFilter) && p->Frequency >= 0.0f && p->Frequency <= 1.0f &&
+    return p && p->Type >= 0 && p->Type <= HighPassOnePoleFilter && p->Frequency >= 0.0f && p->Frequency <= 1.0f &&
            p->OneOverQ > 0.0f && p->OneOverQ <= 1.5f;
 }
 
@@ -559,7 +508,6 @@ struct Voice {
     Kind kind;
     Engine *e;
     IXAudio2Voice *iface;
-    bool v27;
     UINT32 flags = 0, in_ch = 0, in_rate = 0, out_ch = 0, stage = 0, fx_rate = 0;
     DWORD in_mask = 0;
     float vol = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
@@ -596,16 +544,6 @@ struct Voice {
     Voice() { for (float &v : chvol) v = 1.0f; }
 };
 
-bool sends_to(const Voice *a, const Voice *b) { for (const Send &s : a->sends) if (s.dst == b) return true; return false; }
-/* whether audio from a reaches b through sends */
-bool reaches(const Voice *a, const Voice *b, int depth = 0)
-{
-    if (a == b) return true;
-    if (depth > 64) return true;   /* deeper than any acyclic graph of submixes: treat as a cycle */
-    for (const Send &s : a->sends) if (reaches(s.dst, b, depth + 1)) return true;
-    return false;
-}
-
 /* ------------------------------------------------------------------ engine */
 
 UINT32 pass_frames(UINT32 rate, UINT64 pass) { return (UINT32)(((pass + 1) * rate) / 100 - (pass * rate) / 100); }
@@ -617,12 +555,12 @@ public:
     Voice *master = nullptr;
     std::vector<IXAudio2EngineCallback *> cbs;
     std::vector<std::pair<UINT32, std::function<void()>>> pending;   /* operation sets */
-    bool v27, running = true, quit = false;
+    bool running = true, quit = false;
     UINT64 pass = 0;
     UINT32 glitches = 0;
     HANDLE thread = nullptr, wake = nullptr;
 
-    explicit Engine(bool v) : v27(v)
+    Engine()
     {
         pthread_mutexattr_t a;
         pthread_mutexattr_init(&a);
@@ -997,21 +935,11 @@ void Engine::process_pass(float *out, UINT32 frames)
     for (auto *cb : cbs) cb->OnProcessingPassStart();
     for (Voice *v : voices) if (v->kind != SOURCE) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
     std::vector<Voice *> list = voices;   /* callbacks may create voices */
-    if (v27) std::reverse(list.begin(), list.end());   /* 2.7 processes the newest source voice first (Wine's callback-order tests) */
     for (Voice *v : list) if (v->kind == SOURCE && find(v->iface)) process_source(v);
     std::vector<Voice *> subs;
     for (Voice *v : voices) if (v->kind == SUBMIX) subs.push_back(v);
     for (size_t i = 1; i < subs.size(); i++)   /* stable sort by processing stage */
         for (size_t j = i; j > 0 && subs[j - 1]->stage > subs[j]->stage; j--) std::swap(subs[j - 1], subs[j]);
-    if (v27)   /* sends within one stage (2.7): every sender before its destinations */
-        for (size_t i = 0; i < subs.size(); i++)
-            for (size_t j = i + 1; j < subs.size(); j++)
-                if (sends_to(subs[j], subs[i])) {
-                    Voice *t = subs[j];
-                    subs.erase(subs.begin() + (long)j);
-                    subs.insert(subs.begin() + (long)i, t);
-                    j = i;   /* the senders of the voice now at i */
-                }
     for (Voice *v : subs) process_mix(v);
     if (master) {
         process_mix(master);
@@ -1092,7 +1020,7 @@ HRESULT set_chain(Voice *v, const XAUDIO2_EFFECT_CHAIN *chain, UINT32 rate)
         const XAUDIO2_EFFECT_DESCRIPTOR &d = chain->pEffectDescriptors[i];
         Fx f = {};
         if (!d.pEffect || !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS ||
-            d.pEffect->QueryInterface(v->v27 ? IID_IXAPO27 : IID_IXAPO, (void **)&f.xapo) != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
+            d.pEffect->QueryInterface(IID_IXAPO, (void **)&f.xapo) != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
         XAPO_REGISTRATION_PROPERTIES *rp = nullptr;
         UINT32 fl = 0;
         if (f.xapo->GetRegistrationProperties(&rp) == S_OK && rp) { fl = rp->Flags; tt_heap_free(rp); }
@@ -1100,7 +1028,7 @@ HRESULT set_chain(Voice *v, const XAUDIO2_EFFECT_CHAIN *chain, UINT32 rate)
         f.inplace = fl & (XAPO_FLAG_INPLACE_SUPPORTED | XAPO_FLAG_INPLACE_REQUIRED);
         f.enabled = d.InitialState;
         f.out_ch = d.OutputChannels;
-        if (d.pEffect->QueryInterface(v->v27 ? IID_IXAPO27Parameters : IID_IXAPOParameters, (void **)&f.params) != S_OK) f.params = nullptr;
+        if (d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&f.params) != S_OK) f.params = nullptr;
         nfx.push_back(f);
         ch = d.OutputChannels;
     }
@@ -1134,9 +1062,8 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends)
         for (UINT32 i = 0; i < sends->SendCount; i++) {
             Voice *d = e->find(sends->pSends[i].pOutputVoice);
             if (!d || d == v || d->kind == SOURCE) return XAUDIO2_E_INVALID_CALL;
-            /* 2.8+: only to a later processing stage; 2.7 also takes the same stage, without cycles
-             * (bug: 2.7 refused a submix sending to another of its stage, as the Wine tests show it allows) */
-            if (v->kind == SUBMIX && d->kind == SUBMIX && (v->v27 ? d->stage < v->stage || (d->stage == v->stage && reaches(d, v)) : d->stage <= v->stage))
+            /* 2.8+: only to a later processing stage */
+            if (v->kind == SUBMIX && d->kind == SUBMIX && d->stage <= v->stage)
                 return XAUDIO2_E_INVALID_CALL;
             for (Send &s : ns) if (s.dst == d) return XAUDIO2_E_INVALID_CALL;
             if (!ns.empty() && ns[0].dst->in_rate != d->in_rate) return XAUDIO2_E_INVALID_CALL;   /* one output rate */
@@ -1167,7 +1094,6 @@ public:
     {
         if (!d) return;
         tt::ScopedLock l(e()->lock);
-        if (v_->v27) { UINT32 *p = (UINT32 *)d; p[0] = v_->flags; p[1] = v_->in_ch; p[2] = v_->in_rate; return; }   /* 2.7: no ActiveFlags */
         d->CreationFlags = v_->flags; d->ActiveFlags = v_->flags & XAUDIO2_VOICE_USEFILTER; d->InputChannels = v_->in_ch; d->InputSampleRate = v_->in_rate;
     }
     HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override { tt::ScopedLock l(e()->lock); return set_sends(e(), v_, sends); }
@@ -1209,7 +1135,7 @@ public:
     HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
     {
         tt::ScopedLock l(e()->lock);
-        if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER) || !filter_ok(p, v_->v27)) return XAUDIO2_E_INVALID_CALL;
+        if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_FILTER_PARAMETERS f = *p;
         Voice *v = v_;
         e()->defer(opset, [v, f]() { v->filt = f; });
@@ -1220,7 +1146,7 @@ public:
     {
         tt::ScopedLock l(e()->lock);
         Send *s = find_send(dst);
-        if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER) || !filter_ok(p, v_->v27)) return XAUDIO2_E_INVALID_CALL;
+        if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_FILTER_PARAMETERS f = *p;
         Voice *v = v_, *d = s->dst;
         e()->defer(opset, [v, d, f]() { for (Send &x : v->sends) if (x.dst == d) x.filt = f; });
@@ -1245,7 +1171,7 @@ public:
     {
         tt::ScopedLock l(e()->lock);
         UINT32 ch = v_->out_ch ? v_->out_ch : v_->in_ch;
-        if (!v_->v27 && (n != ch || !vols)) return XAUDIO2_E_INVALID_CALL;   /* 2.7 does not check */
+        if (n != ch || !vols) return XAUDIO2_E_INVALID_CALL;
         if (!vols || n > XAUDIO2_MAX_AUDIO_CHANNELS) return XAUDIO2_E_INVALID_CALL;
         for (UINT32 i = 0; i < n; i++) if (!(fabsf(vols[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         std::vector<float> c(vols, vols + n);
@@ -1357,13 +1283,9 @@ public:
             if (b->LoopCount > XAUDIO2_MAX_LOOP_COUNT && b->LoopCount != XAUDIO2_LOOP_INFINITE) return XAUDIO2_E_INVALID_CALL;
             q.loop_begin = b->LoopBegin;
             q.loop_end = b->LoopLength ? b->LoopBegin + b->LoopLength : q.play_end;
-            if (!v_->v27 && (q.loop_begin >= q.play_end || q.loop_end > q.play_end || q.loop_end <= b->PlayBegin)) return XAUDIO2_E_INVALID_CALL;
+            if ((q.loop_begin >= q.play_end || q.loop_end > q.play_end || q.loop_end <= b->PlayBegin)) return XAUDIO2_E_INVALID_CALL;
             if (q.loop_end > q.total || q.loop_begin >= q.loop_end) return XAUDIO2_E_INVALID_CALL;
-            /* 2.7 takes regions 2.8 refuses: a loop ending after PlayEnd plays to LoopEnd, loops, then
-             * ends at PlayEnd; a loop ending before PlayBegin is never reached (bug: it looped back
-             * from PlayBegin) */
-            if (v_->v27 && q.loop_end <= b->PlayBegin) { q.b.LoopCount = 0; q.loop_begin = q.loop_end = 0; }
-        } else if (!v_->v27 && (b->LoopBegin || b->LoopLength)) return XAUDIO2_E_INVALID_CALL;
+        } else if (b->LoopBegin || b->LoopLength) return XAUDIO2_E_INVALID_CALL;
         v_->q.push_back(q);
         return S_OK;
     }
@@ -1405,7 +1327,7 @@ public:
     {
         tt::ScopedLock l(e()->lock);
         if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) return XAUDIO2_E_INVALID_CALL;
-        if (!v_->v27 && !v_->q.empty()) return XAUDIO2_E_INVALID_CALL;   /* 2.8+: only with no buffers queued */
+        if (!v_->q.empty()) return XAUDIO2_E_INVALID_CALL;   /* only with no buffers queued */
         v_->in_rate = v_->fmt.rate = rate;
         return S_OK;
     }
@@ -1414,12 +1336,6 @@ class SourceVoice final : public SourceVoiceT<IXAudio2SourceVoice> {
 public:
     using SourceVoiceT::SourceVoiceT;
     void WINAPI GetState(XAUDIO2_VOICE_STATE *st, UINT32 flags) override { get_state(st, flags); }
-};
-/* bug: 2.7 voices used the 2.8 GetState, which on i386 popped an argument more than 2.7 callers pass */
-class SourceVoice27 final : public SourceVoiceT<IXAudio2SourceVoice27> {
-public:
-    using SourceVoiceT::SourceVoiceT;
-    void WINAPI GetState(XAUDIO2_VOICE_STATE *st) override { get_state(st, 0); }
 };
 class SubmixVoice final : public VoiceImpl<IXAudio2SubmixVoice> { public: using VoiceImpl::VoiceImpl; };
 class MasteringVoice final : public VoiceImpl<IXAudio2MasteringVoice> {
@@ -1439,7 +1355,7 @@ public:
 class Core {
 public:
     Engine *e;
-    explicit Core(bool v27) : e(new Engine(v27)) {}
+    Core() : e(new Engine()) {}
     ~Core() { delete e; }
 
     HRESULT register_cb(IXAudio2EngineCallback *cb)
@@ -1470,17 +1386,11 @@ public:
             if (!v->codec) { delete v; return XAUDIO2_E_INVALID_CALL; }
         }
         tt::ScopedLock l(e->lock);
-        v->kind = SOURCE; v->e = e; v->v27 = e->v27; v->flags = flags; v->cb = cb; v->max_ratio = max_ratio;
+        v->kind = SOURCE; v->e = e; v->flags = flags; v->cb = cb; v->max_ratio = max_ratio;
         v->in_ch = v->out_ch = v->fmt.ch; v->in_rate = v->fmt.rate; v->in_mask = v->fmt.mask;
         v->rs.reset(v->in_ch);
-        IXAudio2SourceVoice *impl;
-        if (v->v27) {   /* the same layout up to GetState: handed out through the 2.8 type */
-            impl = reinterpret_cast<IXAudio2SourceVoice *>(static_cast<IXAudio2SourceVoice27 *>(new SourceVoice27(v)));
-            v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice27 *>(i); };
-        } else {
-            impl = new SourceVoice(v);
-            v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
-        }
+        IXAudio2SourceVoice *impl = new SourceVoice(v);
+        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
         e->voices.push_back(v);
         HRESULT hr = set_sends(e, v, sends);
         if (hr == S_OK) hr = set_chain(v, chain, e->out_rate(v));
@@ -1499,7 +1409,7 @@ public:
             return XAUDIO2_E_INVALID_CALL;
         tt::ScopedLock l(e->lock);
         Voice *v = new Voice();
-        v->kind = SUBMIX; v->e = e; v->v27 = e->v27; v->flags = flags; v->stage = stage;
+        v->kind = SUBMIX; v->e = e; v->flags = flags; v->stage = stage;
         v->in_ch = v->out_ch = ch; v->in_rate = rate; v->in_mask = default_mask(ch);
         auto *impl = new SubmixVoice(v);
         v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SubmixVoice *>(i); };
@@ -1519,7 +1429,7 @@ public:
         tt::ScopedLock l(e->lock);
         if (e->master) return XAUDIO2_E_INVALID_CALL;   /* one mastering voice per engine */
         Voice *v = new Voice();
-        v->kind = MASTER; v->e = e; v->v27 = e->v27;
+        v->kind = MASTER; v->e = e;
         HRESULT hr = open_device(v, device, ch, rate);
         if (hr != S_OK) { delete v; return hr; }
         v->out_ch = v->in_ch;
@@ -1570,7 +1480,7 @@ class XAudio2 final : public tt::Com<XAudio2, IXAudio2> {
     Core c_;
     bool v28_;
 public:
-    explicit XAudio2(bool v28) : c_(false), v28_(v28) {}
+    explicit XAudio2(bool v28) : v28_(v28) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *cb) override { return c_.register_cb(cb); }
     void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *cb) override { c_.unregister_cb(cb); }
@@ -1609,117 +1519,10 @@ HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
     return qi(iid, out, { v28_ ? &IID_IXAudio2_28 : &IID_IXAudio2_29 });
 }
 
-UINT32 render_count()
-{
-    IMMDeviceEnumerator_ *en = nullptr;
-    IMMDeviceCollection_ *col = nullptr;
-    UINT n = 0;
-    if (tt_com_create(CLSID_MMDeviceEnumerator_, IID_IMMDeviceEnumerator_, (void **)&en) == S_OK && en->EnumAudioEndpoints(0, 1, &col) == S_OK) {
-        col->GetCount(&n);
-        col->Release();
-    }
-    if (en) en->Release();
-    return n;
-}
-
-class XAudio27 final : public tt::Com<XAudio27, IXAudio27> {
-    Core c_;
-    bool initialized_ = false;
-public:
-    XAudio27() : c_(true) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IXAudio2_27 }); }
-    HRESULT WINAPI GetDeviceCount(UINT32 *n) override
-    {
-        if (!n) return E_INVALIDARG;
-        *n = render_count();
-        return S_OK;
-    }
-    HRESULT WINAPI GetDeviceDetails(UINT32 index, XAUDIO2_DEVICE_DETAILS *d) override
-    {
-        if (!d) return E_INVALIDARG;
-        IMMDeviceEnumerator_ *en = nullptr;
-        IMMDeviceCollection_ *col = nullptr;
-        IMMDevice_ *dev = nullptr, *def = nullptr;
-        HRESULT hr = tt_com_create(CLSID_MMDeviceEnumerator_, IID_IMMDeviceEnumerator_, (void **)&en);
-        if (hr == S_OK) hr = en->EnumAudioEndpoints(0, 1, &col);
-        if (hr == S_OK && col->Item(index, &dev) != S_OK) hr = E_INVALIDARG;
-        if (hr == S_OK) {
-            memset(d, 0, sizeof *d);
-            WCHAR *id = nullptr, *defid = nullptr;
-            dev->GetId(&id);
-            if (id) { for (int i = 0; id[i] && i < 255; i++) d->DeviceID[i] = id[i]; }
-            IPropertyStore_ *ps = nullptr;
-            if (dev->OpenPropertyStore(0, &ps) == S_OK) {
-                PROPVARIANT v = {};
-                if (ps->GetValue(PROPERTYKEY{ FMTID_Device_, 14 }, &v) == S_OK && v.vt == VT_LPWSTR && v.pwszVal) {
-                    for (int i = 0; v.pwszVal[i] && i < 255; i++) d->DisplayName[i] = v.pwszVal[i];
-                    free(v.pwszVal);
-                }
-                ps->Release();
-            }
-            if (en->GetDefaultAudioEndpoint(0, 0, &def) == S_OK) {
-                def->GetId(&defid);
-                def->Release();
-            }
-            d->Role = id && defid && tt_wcslen(id) == tt_wcslen(defid) && !memcmp(id, defid, tt_wcslen(id) * 2) ? 0xF /* GlobalDefaultDevice */ : 0;
-            free(id); free(defid);
-            IAudioClient_ *ac = nullptr;
-            WAVEFORMATEX *mix = nullptr;
-            if (dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&ac) == S_OK) {
-                if (ac->GetMixFormat(&mix) == S_OK && mix) {
-                    memcpy(&d->OutputFormat, mix, mix->wFormatTag == 0xFFFE ? sizeof(WAVEFORMATEXTENSIBLE) : sizeof(WAVEFORMATEX));
-                    free(mix);
-                }
-                ac->Release();
-            }
-        }
-        if (dev) dev->Release();
-        if (col) col->Release();
-        if (en) en->Release();
-        return hr;
-    }
-    HRESULT WINAPI Initialize(UINT32 flags, UINT32) override
-    {
-        if (flags & ~XAUDIO2_DEBUG_ENGINE) return E_INVALIDARG;
-        initialized_ = true;
-        return S_OK;
-    }
-    HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *cb) override { return c_.register_cb(cb); }
-    void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *cb) override { c_.unregister_cb(cb); }
-    HRESULT WINAPI CreateSourceVoice(IXAudio2SourceVoice **out, const WAVEFORMATEX *fmt, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,
-                                     const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) override
-    { return c_.create_source(out, fmt, flags, max_ratio, cb, sends, chain); }
-    HRESULT WINAPI CreateSubmixVoice(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage, const XAUDIO2_VOICE_SENDS *sends,
-                                     const XAUDIO2_EFFECT_CHAIN *chain) override
-    { return c_.create_submix(out, ch, rate, flags, stage, sends, chain); }
-    HRESULT WINAPI CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 index,
-                                        const XAUDIO2_EFFECT_CHAIN *chain) override
-    {
-        if (!initialized_) return XAUDIO2_E_INVALID_CALL;
-        WCHAR id[256] = {};
-        if (index) {   /* a device by its index in GetDeviceDetails order */
-            XAUDIO2_DEVICE_DETAILS d;
-            if (GetDeviceDetails(index, &d) != S_OK) return E_INVALIDARG;
-            memcpy(id, d.DeviceID, sizeof id);
-        }
-        return c_.create_master(out, ch, rate, flags, index ? id : nullptr, chain);
-    }
-    HRESULT WINAPI StartEngine() override { return c_.start(); }
-    void WINAPI StopEngine() override { c_.stop(); }
-    HRESULT WINAPI CommitChanges(UINT32 opset) override { return c_.e->commit(opset); }
-    void WINAPI GetPerformanceData(XAUDIO2_PERFORMANCE_DATA *p) override { c_.perf(p); }
-    void WINAPI SetDebugConfiguration(const void *, void *) override {}
-};
-
 /* ------------------------------------------------------------------ builtin XAPOs */
 
 struct XAUDIO2FX_VOLUMEMETER_LEVELS { float *pPeakLevels, *pRMSLevels; UINT32 ChannelCount; };
 #pragma pack(push, 1)
-struct XAUDIO2FX_REVERB_PARAMETERS27 {
-    float WetDryMix; UINT32 ReflectionsDelay; BYTE ReverbDelay, RearDelay, PositionLeft, PositionRight, PositionMatrixLeft, PositionMatrixRight,
-        EarlyDiffusion, LateDiffusion, LowEQGain, LowEQCutoff, HighEQGain, HighEQCutoff;
-    float RoomFilterFreq, RoomFilterMain, RoomFilterHF, ReflectionsGain, ReverbGain, DecayTime, Density, RoomSize;
-};
 struct XAUDIO2FX_REVERB_PARAMETERS {
     float WetDryMix; UINT32 ReflectionsDelay; BYTE ReverbDelay, RearDelay, SideDelay, PositionLeft, PositionRight, PositionMatrixLeft,
         PositionMatrixRight, EarlyDiffusion, LateDiffusion, LowEQGain, LowEQCutoff, HighEQGain, HighEQCutoff;
@@ -1727,7 +1530,7 @@ struct XAUDIO2FX_REVERB_PARAMETERS {
     BOOL DisableLateField;
 };
 #pragma pack(pop)
-static_assert(sizeof(XAUDIO2FX_REVERB_PARAMETERS27) == 52 && sizeof(XAUDIO2FX_REVERB_PARAMETERS) == 57);
+static_assert(sizeof(XAUDIO2FX_REVERB_PARAMETERS) == 57);
 
 /* common XAPO base: registration, format checks, locking; Derived implements process() */
 template <class D> class XapoBase : public tt::Com<D, IXAPO> {
@@ -1791,7 +1594,7 @@ public:
     ~XapoParams() { d_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters || iid == IID_IXAPO27Parameters)) { this->AddRef(); *out = this; return S_OK; }
+        if (out && (iid == IID_IXAPOParameters)) { this->AddRef(); *out = this; return S_OK; }
         return d_->QueryInterface(iid, out);
     }
     void WINAPI SetParameters(const void *p, UINT32 n) override { d_->set_params(p, n); }
@@ -1805,8 +1608,8 @@ public:
     VolumeMeter(const GUID &clsid) : XapoBase(clsid, "AudioVolumeMeter", XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_REQUIRED) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters || iid == IID_IXAPO27Parameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<VolumeMeter>(this)); return S_OK; }
-        return qi(iid, out, { &IID_IXAPO, &IID_IXAPO27 });
+        if (out && (iid == IID_IXAPOParameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<VolumeMeter>(this)); return S_OK; }
+        return qi(iid, out, { &IID_IXAPO });
     }
     void locked() { tt::ScopedLock l(lock_); memset(peak_, 0, sizeof peak_); memset(rms_, 0, sizeof rms_); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
@@ -1843,7 +1646,6 @@ class Reverb final : public XapoBase<Reverb> {
     XAUDIO2FX_REVERB_PARAMETERS p_;
     float fb_[8] = {}, damp_ = 0.2f, wet_ = 0.0f, dry_ = 1.0f;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    bool v27_;
     void tune()
     {
         float rs = 0.4f + 0.6f * (p_.RoomSize > 0 ? (p_.RoomSize > 100 ? 1.0f : p_.RoomSize / 100.0f) : 0.0f);
@@ -1870,7 +1672,7 @@ class Reverb final : public XapoBase<Reverb> {
         dry_ = 1.0f - mix;
     }
 public:
-    Reverb(const GUID &clsid, bool v27) : XapoBase(clsid, "AudioReverb", XAPO_FLAG_FRAMERATE_MUST_MATCH), v27_(v27)
+    explicit Reverb(const GUID &clsid) : XapoBase(clsid, "AudioReverb", XAPO_FLAG_FRAMERATE_MUST_MATCH)
     {
         memset(&p_, 0, sizeof p_);   /* XAUDIO2FX_REVERB_DEFAULT_* */
         p_.WetDryMix = 100.0f; p_.ReflectionsDelay = 5; p_.ReverbDelay = 5; p_.RearDelay = 5; p_.SideDelay = 5; p_.PositionLeft = 6;
@@ -1880,8 +1682,8 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters || iid == IID_IXAPO27Parameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<Reverb>(this)); return S_OK; }
-        return qi(iid, out, { &IID_IXAPO, &IID_IXAPO27 });
+        if (out && (iid == IID_IXAPOParameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<Reverb>(this)); return S_OK; }
+        return qi(iid, out, { &IID_IXAPO });
     }
     void locked()
     {
@@ -1930,25 +1732,14 @@ public:
     void set_params(const void *p, UINT32 n)
     {
         tt::ScopedLock l(lock_);
-        if (v27_ ? n < sizeof(XAUDIO2FX_REVERB_PARAMETERS27) : n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
-        if (v27_) {   /* 2.7 has no SideDelay and no DisableLateField */
-            const auto *q = (const XAUDIO2FX_REVERB_PARAMETERS27 *)p;
-            BYTE *dst = (BYTE *)&p_;
-            memcpy(dst, q, 10);
-            memcpy(dst + 11, (const BYTE *)q + 10, sizeof *q - 10);
-            p_.SideDelay = q->RearDelay;
-        } else memcpy(&p_, p, n < sizeof p_ ? n : sizeof p_);
+        if (n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
+        memcpy(&p_, p, n < sizeof p_ ? n : sizeof p_);
         tune();
     }
     void get_params(void *p, UINT32 n)
     {
         tt::ScopedLock l(lock_);
-        if (v27_) {
-            if (n < sizeof(XAUDIO2FX_REVERB_PARAMETERS27)) return;
-            BYTE *dst = (BYTE *)p;
-            memcpy(dst, &p_, 10);
-            memcpy(dst + 10, (const BYTE *)&p_ + 11, sizeof(XAUDIO2FX_REVERB_PARAMETERS27) - 10);
-        } else memcpy(p, &p_, n < sizeof p_ ? n : sizeof p_);
+        memcpy(p, &p_, n < sizeof p_ ? n : sizeof p_);
     }
 };
 
@@ -1961,10 +1752,6 @@ struct FXMASTERINGLIMITER_PARAMETERS { UINT32 Release, Loudness; };
 struct FXREVERB_PARAMETERS { float Diffusion, RoomSize; };
 struct FXECHO_PARAMETERS { float WetDryMix, Feedback, Delay; };
 struct FXECHO_INITDATA { float MaxDelay; };
-TT_GUID(CLSID_FXEQ27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x00);
-TT_GUID(CLSID_FXMasteringLimiter27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x01);
-TT_GUID(CLSID_FXReverb27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x02);
-TT_GUID(CLSID_FXEcho27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x03);
 TT_GUID(CLSID_FXEQ, 0xF5E01117, 0xD6C4, 0x485A, 0xA3, 0xF5, 0x69, 0x51, 0x96, 0xF3, 0xDB, 0xFA);
 TT_GUID(CLSID_FXMasteringLimiter, 0xC4137916, 0x2BE1, 0x46FD, 0x85, 0x99, 0x44, 0x15, 0x36, 0xF4, 0x98, 0x56);
 TT_GUID(CLSID_FXReverb, 0x7D9ACA56, 0xCB68, 0x4807, 0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96);
@@ -1982,8 +1769,8 @@ public:
         : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), p_(def) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters || iid == IID_IXAPO27Parameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<D>(static_cast<D *>(this))); return S_OK; }
-        return this->qi(iid, out, { &IID_IXAPO, &IID_IXAPO27 });
+        if (out && (iid == IID_IXAPOParameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<D>(static_cast<D *>(this))); return S_OK; }
+        return this->qi(iid, out, { &IID_IXAPO });
     }
     void set_params(const void *p, UINT32 n)
     {
@@ -2173,87 +1960,8 @@ public:
 TT_GUID(CLSID_AudioVolumeMeter_29, 0x4FC3B166, 0x972A, 0x40CF, 0xBC, 0x37, 0x7D, 0xB0, 0x3D, 0xB2, 0xFB, 0xA3);
 TT_GUID(CLSID_AudioReverb_29, 0xC2633B16, 0x471B, 0x4498, 0xB8, 0xC5, 0x4F, 0x09, 0x59, 0xE2, 0xEC, 0x09);
 
-/* ------------------------------------------------------------------ 2.7 COM classes */
-/* A native redistributable DLL wins: if xaudio2_7.dll (or the version's DLL) loads natively, its
- * class factory makes the object; otherwise the builtin does. */
-HRESULT native_first(const char *dll, const GUID &clsid, const GUID &iid, void **out)
-{
-    DWORD err = 0;
-    tt_module *m = tt_load_library(dll, &err);
-    if (!m) return REGDB_E_CLASSNOTREG;
-    if (m->builtin) return S_FALSE;
-    typedef HRESULT (WINAPI *dgco_t)(const GUID &, const GUID &, void **);
-    dgco_t dgco = (dgco_t)tt_get_proc_address(m, "DllGetClassObject", 0);
-    IClassFactory_ *cf = nullptr;
-    if (!dgco || dgco(clsid, IID_IClassFactory, (void **)&cf) != S_OK || !cf) return S_FALSE;
-    HRESULT hr = cf->CreateInstance(nullptr, iid, out);
-    cf->Release();
-    return hr;
-}
-template <class T> HRESULT make(T *o, const GUID &iid, void **out) { HRESULT hr = o->QueryInterface(iid, out); o->Release(); return hr; }
-HRESULT create_xa27(const GUID &iid, void **out)
-{
-    HRESULT hr = native_first("xaudio2_7.dll", CLSID_XAudio2_27, iid, out);
-    if (hr != S_FALSE && hr != REGDB_E_CLASSNOTREG) return hr;
-    return make(new XAudio27(), iid, out);
-}
-HRESULT create_xa27d(const GUID &iid, void **out) { return make(new XAudio27(), iid, out); }
-HRESULT create_xa26(const GUID &iid, void **out)
-{
-    HRESULT hr = native_first("xaudio2_6.dll", CLSID_XAudio2_26, iid, out);
-    return hr != S_FALSE && hr != REGDB_E_CLASSNOTREG ? hr : make(new XAudio27(), iid, out);
-}
-HRESULT create_xa25(const GUID &iid, void **out)
-{
-    HRESULT hr = native_first("xaudio2_5.dll", CLSID_XAudio2_25, iid, out);
-    return hr != S_FALSE && hr != REGDB_E_CLASSNOTREG ? hr : make(new XAudio27(), iid, out);
-}
-HRESULT create_xa24(const GUID &iid, void **out)
-{
-    HRESULT hr = native_first("xaudio2_4.dll", CLSID_XAudio2_24, iid, out);
-    return hr != S_FALSE && hr != REGDB_E_CLASSNOTREG ? hr : make(new XAudio27(), iid, out);
-}
-/* the AudioVolumeMeter and AudioReverb of XAudio 2.0-2.6 (2.7's above): the same objects as 2.7's */
-TT_GUID(CLSID_AudioVolumeMeter_20, 0xC0C56F46, 0x29B1, 0x44E9, 0x99, 0x39, 0xA3, 0x2C, 0xE8, 0x68, 0x67, 0xE2);
-TT_GUID(CLSID_AudioVolumeMeter_21, 0xC1E3F122, 0xA2EA, 0x442C, 0x85, 0x4F, 0x20, 0xD9, 0x8F, 0x83, 0x57, 0xA1);
-TT_GUID(CLSID_AudioVolumeMeter_22, 0xF5CA7B34, 0x8055, 0x42C0, 0xB8, 0x36, 0x21, 0x61, 0x29, 0xEB, 0x7E, 0x30);
-TT_GUID(CLSID_AudioVolumeMeter_23, 0xE180344B, 0xAC83, 0x4483, 0x95, 0x9E, 0x18, 0xA5, 0xC5, 0x6A, 0x5E, 0x19);
-TT_GUID(CLSID_AudioVolumeMeter_24, 0xC7338B95, 0x52B8, 0x4542, 0xAA, 0x79, 0x42, 0xEB, 0x01, 0x6C, 0x8C, 0x1C);
-TT_GUID(CLSID_AudioVolumeMeter_25, 0x2139E6DA, 0xC341, 0x4774, 0x9A, 0xC3, 0xB4, 0xE0, 0x26, 0x34, 0x7F, 0x64);
-TT_GUID(CLSID_AudioVolumeMeter_26, 0xE48C5A3F, 0x93EF, 0x43BB, 0xA0, 0x92, 0x2C, 0x7C, 0xEB, 0x94, 0x6F, 0x27);
-TT_GUID(CLSID_AudioReverb_20, 0x6F6EA3A9, 0x2CF5, 0x41CF, 0x91, 0xC1, 0x21, 0x70, 0xB1, 0x54, 0x00, 0x63);
-TT_GUID(CLSID_AudioReverb_21, 0xF4769300, 0xB949, 0x4DF9, 0xB3, 0x33, 0x00, 0xD3, 0x39, 0x32, 0xE9, 0xA6);
-TT_GUID(CLSID_AudioReverb_22, 0x629CF0DE, 0x3ECC, 0x41E7, 0x99, 0x26, 0xF7, 0xE4, 0x3E, 0xEB, 0xEC, 0x51);
-TT_GUID(CLSID_AudioReverb_23, 0x9CAB402C, 0x1D37, 0x44B4, 0x88, 0x6D, 0xFA, 0x4F, 0x36, 0x17, 0x0A, 0x4C);
-TT_GUID(CLSID_AudioReverb_24, 0x8BB7778B, 0x645B, 0x4475, 0x9A, 0x73, 0x1D, 0xE3, 0x17, 0x0B, 0xD3, 0xAF);
-TT_GUID(CLSID_AudioReverb_25, 0xD06DF0D0, 0x8518, 0x441E, 0x82, 0x2F, 0x54, 0x51, 0xD5, 0xC5, 0x95, 0xB8);
-TT_GUID(CLSID_AudioReverb_26, 0xCECEC95A, 0xD894, 0x491A, 0xBE, 0xE3, 0x5E, 0x10, 0x6F, 0xB5, 0x9F, 0x2D);
-template <const GUID &C> HRESULT create_meter_old(const GUID &iid, void **out) { return make(new VolumeMeter(C), iid, out); }
-template <const GUID &C> HRESULT create_reverb_old(const GUID &iid, void **out) { return make(new Reverb(C, true), iid, out); }
-
-HRESULT create_meter27(const GUID &iid, void **out)
-{
-    HRESULT hr = native_first("xaudio2_7.dll", CLSID_AudioVolumeMeter_27, iid, out);
-    return hr != S_FALSE && hr != REGDB_E_CLASSNOTREG ? hr : make(new VolumeMeter(CLSID_AudioVolumeMeter_27), iid, out);
-}
-HRESULT create_reverb27(const GUID &iid, void **out)
-{
-    HRESULT hr = native_first("xaudio2_7.dll", CLSID_AudioReverb_27, iid, out);
-    return hr != S_FALSE && hr != REGDB_E_CLASSNOTREG ? hr : make(new Reverb(CLSID_AudioReverb_27, true), iid, out);
-}
 
 } // namespace
-
-TT_COM_CLASS(XAudio2_27, CLSID_XAudio2_27, create_xa27)
-TT_COM_CLASS(XAudio2_27d, CLSID_XAudio2_27d, create_xa27d)
-TT_COM_CLASS(XAudio2_26, CLSID_XAudio2_26, create_xa26)
-TT_COM_CLASS(XAudio2_25, CLSID_XAudio2_25, create_xa25)
-TT_COM_CLASS(XAudio2_24, CLSID_XAudio2_24, create_xa24)
-TT_COM_CLASS(AudioVolumeMeter_27, CLSID_AudioVolumeMeter_27, create_meter27)
-TT_COM_CLASS(AudioReverb_27, CLSID_AudioReverb_27, create_reverb27)
-#define XA2_OLD_FX(n) TT_COM_CLASS(AudioVolumeMeter_##n, CLSID_AudioVolumeMeter_##n, create_meter_old<CLSID_AudioVolumeMeter_##n>) \
-    TT_COM_CLASS(AudioReverb_##n, CLSID_AudioReverb_##n, create_reverb_old<CLSID_AudioReverb_##n>)
-XA2_OLD_FX(20) XA2_OLD_FX(21) XA2_OLD_FX(22) XA2_OLD_FX(23) XA2_OLD_FX(24) XA2_OLD_FX(25) XA2_OLD_FX(26)
 
 /* ------------------------------------------------------------------ X3DAudio */
 
@@ -2463,33 +2171,28 @@ static WINAPI HRESULT tt_CreateAudioVolumeMeter(tt::IUnknown **out)
 static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    *out = new Reverb(CLSID_AudioReverb_29, false);
+    *out = new Reverb(CLSID_AudioReverb_29);
     return S_OK;
 }
-/* the xapofx effects: xapofx1_0-1_5 know them by their 2.7 CLSIDs, xaudio2_8/2_9 by the newer ones;
- * both names work everywhere. Other CLSIDs (the AudioVolumeMeter/AudioReverb of every version) come
- * from their COM class, as Windows' CreateFX does. */
+/* CreateFX of xaudio2_8/2_9: the xapofx effects and the 2.9 AudioVolumeMeter/AudioReverb by their CLSIDs. The
+ * CLSIDs of XAudio 2.0-2.7 and of xapofx1_x are the DirectX runtime's (its DLLs, src/redist.cpp): not known here,
+ * as in Windows' xaudio2_9. */
 static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid) return E_POINTER;
     tt::IUnknown *x = nullptr;
-    if (*clsid == CLSID_FXEQ || *clsid == CLSID_FXEQ27) x = new FXEq(*clsid);
-    else if (*clsid == CLSID_FXEcho || *clsid == CLSID_FXEcho27) x = new FXEcho(*clsid);
-    else if (*clsid == CLSID_FXMasteringLimiter || *clsid == CLSID_FXMasteringLimiter27) x = new FXLimiter(*clsid);
-    else if (*clsid == CLSID_FXReverb || *clsid == CLSID_FXReverb27) x = new FXReverbFx(*clsid);
+    if (*clsid == CLSID_FXEQ) x = new FXEq(*clsid);
+    else if (*clsid == CLSID_FXEcho) x = new FXEcho(*clsid);
+    else if (*clsid == CLSID_FXMasteringLimiter) x = new FXLimiter(*clsid);
+    else if (*clsid == CLSID_FXReverb) x = new FXReverbFx(*clsid);
     else if (*clsid == CLSID_AudioVolumeMeter_29) x = new VolumeMeter(*clsid);
-    else if (*clsid == CLSID_AudioReverb_29) x = new Reverb(*clsid, false);
-    else {
-        HRESULT hr = tt_com_create(*clsid, IID_IUnknown, (void **)&x);
-        if (hr == REGDB_E_CLASSNOTREG) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE: no such effect */
-        if (hr != S_OK || !x) return hr == S_OK ? E_FAIL : hr;
-    }
-    if (init && size) {   /* through the effect's IXAPO (2.7's for the older classes) */
+    else if (*clsid == CLSID_AudioReverb_29) x = new Reverb(*clsid);
+    else return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE: no such effect */
+    if (init && size) {   /* through the effect's IXAPO */
         IXAPO *xapo = nullptr;
         HRESULT hr = x->QueryInterface(IID_IXAPO, (void **)&xapo);
-        if (hr != S_OK) hr = x->QueryInterface(IID_IXAPO27, (void **)&xapo);
         if (hr == S_OK) { hr = xapo->Initialize(init, size); xapo->Release(); }
         if (hr != S_OK) { x->Release(); return hr; }
     }
@@ -2497,25 +2200,11 @@ static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init
     return S_OK;
 }
 static CDECL HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size) { return create_fx(clsid, out, init, size); }
-/* xapofx1_0-1_5: CreateFX(clsid, effect) without init data (bug: the 2.8 signature read two
- * arguments the caller never passed, so FXEcho failed on stack garbage) */
-static CDECL HRESULT tt_CreateFX_old(const GUID *clsid, tt::IUnknown **out) { return create_fx(clsid, out, nullptr, 0); }
-static WINAPI HRESULT tt_xa2_DllCanUnloadNow(void) { return S_FALSE; }
-static WINAPI HRESULT tt_xa2_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
-{
-    typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
-    return ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
-}
-static WINAPI HRESULT tt_xa2_DllRegisterServer(void) { return S_OK; }
-
-#define XA2_COM_EXPORTS { "DllCanUnloadNow", (void *)tt_xa2_DllCanUnloadNow }, { "DllGetClassObject", (void *)tt_xa2_DllGetClassObject }, \
-    { "DllRegisterServer", (void *)tt_xa2_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_xa2_DllRegisterServer }
 #define XA2_29_EXPORTS TT_X(XAudio2Create), TT_X(CreateAudioVolumeMeter), TT_X(CreateAudioReverb), TT_X(CreateFX), \
     TT_X(X3DAudioInitialize), TT_X(X3DAudioCalculate), TT_X(XAudio2CreateWithVersionInfo), \
     { "#1", (void *)tt_XAudio2Create }, { "#2", (void *)tt_CreateAudioReverb }, { "#3", (void *)tt_CreateAudioVolumeMeter }, \
     { "#4", (void *)tt_CreateFX }, { "#5", (void *)tt_X3DAudioCalculate }, { "#6", (void *)tt_X3DAudioInitialize }, \
     { "#7", (void *)tt_XAudio2CreateWithVersionInfo }
-#define X3D_EXPORTS TT_X(X3DAudioInitialize), TT_X(X3DAudioCalculate), { "#1", (void *)tt_X3DAudioCalculate }, { "#2", (void *)tt_X3DAudioInitialize }
 
 TT_EXPORTS("xaudio2_9", xaudio2_9, XA2_29_EXPORTS)
 TT_EXPORTS("xaudio2_9redist", xaudio2_9redist, XA2_29_EXPORTS)
@@ -2523,20 +2212,3 @@ TT_EXPORTS("xaudio2_8", xaudio2_8, { "XAudio2Create", (void *)tt_XAudio2Create28
     TT_X(CreateFX), TT_X(X3DAudioInitialize), TT_X(X3DAudioCalculate), { "#1", (void *)tt_XAudio2Create28 }, { "#2", (void *)tt_CreateAudioReverb },
     { "#3", (void *)tt_CreateAudioVolumeMeter }, { "#4", (void *)tt_CreateFX }, { "#5", (void *)tt_X3DAudioCalculate },
     { "#6", (void *)tt_X3DAudioInitialize })
-TT_EXPORTS("xaudio2_7", xaudio2_7, XA2_COM_EXPORTS)
-TT_EXPORTS("xaudio2_6", xaudio2_6, XA2_COM_EXPORTS)
-TT_EXPORTS("xaudio2_5", xaudio2_5, XA2_COM_EXPORTS)
-TT_EXPORTS("xaudio2_4", xaudio2_4, XA2_COM_EXPORTS)
-TT_EXPORTS("x3daudio1_7", x3daudio1_7, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_6", x3daudio1_6, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_5", x3daudio1_5, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_4", x3daudio1_4, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_3", x3daudio1_3, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_2", x3daudio1_2, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_1", x3daudio1_1, X3D_EXPORTS)
-TT_EXPORTS("x3daudio1_0", x3daudio1_0, X3D_EXPORTS)
-TT_EXPORTS("xapofx1_5", xapofx1_5, { "CreateFX", (void *)tt_CreateFX_old }, { "#1", (void *)tt_CreateFX_old })
-TT_EXPORTS("xapofx1_4", xapofx1_4, { "CreateFX", (void *)tt_CreateFX_old }, { "#1", (void *)tt_CreateFX_old })
-TT_EXPORTS("xapofx1_3", xapofx1_3, { "CreateFX", (void *)tt_CreateFX_old }, { "#1", (void *)tt_CreateFX_old })
-TT_EXPORTS("xapofx1_2", xapofx1_2, { "CreateFX", (void *)tt_CreateFX_old }, { "#1", (void *)tt_CreateFX_old })
-TT_EXPORTS("xapofx1_1", xapofx1_1, { "CreateFX", (void *)tt_CreateFX_old }, { "#1", (void *)tt_CreateFX_old })

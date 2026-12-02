@@ -187,7 +187,7 @@ TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm mid
 TEST_LIBS := -lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
-# MSVC-ABI C++ on x64 through the builtin vcruntime140.dll: clang for x86_64-pc-windows-msvc + lld-link
+# MSVC-ABI C++ on x64 through vcruntime140.dll (Microsoft's, tests/vcredist_native.sh): clang for x86_64-pc-windows-msvc + lld-link
 $(BUILD)/tests/msvceh64.exe: tests/msvceh64.cpp tests/msvceh_rtti.h tests/msvceh_eha.cpp | $(BUILD)/tests
 	@if command -v $(CLANG) >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then \
 	  printf 'LIBRARY vcruntime140.dll\nEXPORTS\n__CxxFrameHandler3\n_CxxThrowException\n__RTDynamicCast\n__RTtypeid\n__RTCastToVoid\n__C_specific_handler\n__std_terminate\n__std_type_info_compare\nmemcpy\nmemset\n??_7type_info@@6B@ DATA\n' > $(BUILD)/tests/vcruntime140.def && \
@@ -199,7 +199,7 @@ $(BUILD)/tests/msvceh64.exe: tests/msvceh64.cpp tests/msvceh_rtti.h tests/msvceh
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib $(BUILD)/tests/msvceh64.o $(BUILD)/tests/msvceh64_eha.o \
 	    $(BUILD)/tests/libvcruntime140.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvceh64.exe"; fi
-# the builtin msvcp140.dll as MSVC-compiled C++ uses it: clang for x86_64-pc-windows-msvc + lld-link
+# msvcp140.dll as MSVC-compiled C++ uses it (run on Microsoft's, tests/vcredist_native.sh): clang for x86_64-pc-windows-msvc + lld-link
 $(BUILD)/tests/msvcp.exe: tests/msvcp.cpp tests/msvcp140.def tests/msvcp140_1.def tests/msvcp140_atomic_wait.def | $(BUILD)/tests
 	@if command -v $(CLANG) >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then \
 	  printf 'LIBRARY vcruntime140.dll\nEXPORTS\n__CxxFrameHandler3\n_CxxThrowException\n__RTDynamicCast\n__RTtypeid\n__C_specific_handler\n__std_terminate\n__std_type_info_compare\n__std_type_info_name\n__std_exception_copy\n__std_exception_destroy\n_purecall\n??_7type_info@@6B@ DATA\n' > $(BUILD)/tests/vcruntime140_p.def && \
@@ -212,7 +212,7 @@ $(BUILD)/tests/msvcp.exe: tests/msvcp.cpp tests/msvcp140.def tests/msvcp140_1.de
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib $(BUILD)/tests/msvcp.o \
 	    $(BUILD)/tests/libmsvcp140.a $(BUILD)/tests/libmsvcp140_1.a $(BUILD)/tests/libmsvcp140_atomic_wait.a $(BUILD)/tests/libvcruntime140_p.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvcp.exe"; fi
-# a program shipping its own msvcp140.dll (the builtin is a fallback)
+# a program shipping its own msvcp140.dll (Titania has no builtin of it)
 $(BUILD)/tests/msvcp_native/msvcp_native.exe: tests/msvcp_native.c tests/msvcp_native_dll.c | $(BUILD)/tests
 	mkdir -p $(dir $@)
 	printf 'LIBRARY msvcp140.dll\nEXPORTS\n?_Random_device@std@@YAIXZ=fake_random_device\n' > $(dir $@)msvcp140.def

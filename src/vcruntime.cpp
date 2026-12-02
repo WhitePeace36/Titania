@@ -3,15 +3,15 @@
  * __RTCastToVoid), the type_info helpers (__std_type_info_name/compare/hash/destroy_list) with an
  * undecorator for type names (also __unDName/__unDNameEx for type names), std::exception's data
  * (__std_exception_copy/destroy), __std_terminate, unexpected/set_unexpected, the __vcrt_* loader
- * wrappers and the telemetry hooks. vcruntime140(_1) are fallback builtins in the msvcrt group: a
- * copy shipped with the program wins.
+ * wrappers and the telemetry hooks, in the msvcrt group (vcruntime140.dll itself is Microsoft's, from the
+ * VC++ redistributable: Titania has no builtin of it).
  *
  * __RTDynamicCast honours the vfptr offset (vfdelta) that Wine ignores: the complete object is found
  * from the vtable at obj + vfdelta, so classes whose vfptr is not at offset 0 cast correctly.
  */
 #include "titania.h"
 #ifdef __x86_64__
-#include "msvcp.h"
+#include "cxx_throw.h"
 #endif
 #include <mutex>
 #include <string>
@@ -150,13 +150,13 @@ std::vector<cached_name> name_cache;                          /* for __std_type_
 
 /* ---- RTTI ----
  * Failures throw as on Windows: typeid of a NULL pointer bad_typeid, a failed dynamic_cast to a reference
- * bad_cast, an object without RTTI data __non_rtti_object (src/msvcrt_cxx.cpp). msvcrt.dll throws its
- * global-namespace classes, vcruntime140 and msvcr80+ the std:: ones (bug: all of them terminated the
- * process). On x64 the exports are guarded (msvcp.h): the throw is raised from the program's frame. */
+ * bad_cast, an object without RTTI data __non_rtti_object (src/msvcrt_cxx.cpp): msvcrt.dll's global-namespace
+ * classes (bug: they terminated the process). On x64 the exports are guarded (cxx_throw.h): the throw is raised
+ * from the program's frame. */
 #ifdef __x86_64__
-void tt_rt_throw(bool std_ns, int what, const char *msg);
+void tt_rt_throw(int what, const char *msg);
 #else
-void __attribute__((noreturn)) tt_rt_throw(bool std_ns, int what, const char *msg);
+void __attribute__((noreturn)) tt_rt_throw(int what, const char *msg);
 #endif
 enum { RT_TYPEID, RT_CAST, RT_NONRTTI };
 namespace {
@@ -208,7 +208,7 @@ bool validate_vftable(const void *vt, const col_t **colp)
     const void *cp; col_t c;
     if (!peek_ptr((const void *const *)vt - 1, &cp)) return false;
 #ifdef __x86_64__
-    if (!cp) { msvcp::init(); if (!peek_ptr((const void *const *)vt - 1, &cp)) return false; }   /* Titania's own classes: filled on first use */
+    if (!cp) { cxxthrow::init(); if (!peek_ptr((const void *const *)vt - 1, &cp)) return false; }   /* Titania's own classes: filled on first use */
 #endif
     if (!peek(cp, &c)) return false;
     hierarchy_t h;
@@ -267,32 +267,32 @@ bool checked_this_pointer(const this_ptr_offsets *off, char *complete, void **ou
     return true;
 }
 #ifdef __x86_64__
-#define RT_FAIL(std_ns, what, msg, ret) do { tt_rt_throw(std_ns, what, msg); return ret; } while (0)
+#define RT_FAIL(what, msg, ret) do { tt_rt_throw(what, msg); return ret; } while (0)
 #else
-#define RT_FAIL(std_ns, what, msg, ret) tt_rt_throw(std_ns, what, msg)
+#define RT_FAIL(what, msg, ret) tt_rt_throw(what, msg)
 #endif
-#define NONRTTI(STD, ret) RT_FAIL(STD, RT_NONRTTI, "Access violation - no RTTI data!", ret)
-template <bool STD> WINAPI const type_info_ *rt_typeid(void *obj)
+#define NONRTTI(ret) RT_FAIL(RT_NONRTTI, "Access violation - no RTTI data!", ret)
+WINAPI const type_info_ *rt_typeid(void *obj)
 {
-    if (!obj) RT_FAIL(STD, RT_TYPEID, STD ? "Attempted a typeid of nullptr pointer!" : "Attempted a typeid of NULL pointer!", nullptr);
+    if (!obj) RT_FAIL(RT_TYPEID, "Attempted a typeid of NULL pointer!", nullptr);
     const col_t *c = locator_checked(obj);
-    if (!c) NONRTTI(STD, nullptr);
+    if (!c) NONRTTI(nullptr);
     return col_type(c);
 }
-template <bool STD> WINAPI void *rt_cast_to_void(void *obj)
+WINAPI void *rt_cast_to_void(void *obj)
 {
     if (!obj) return nullptr;
     const col_t *c = locator_checked(obj);
-    if (!c) NONRTTI(STD, nullptr);
+    if (!c) NONRTTI(nullptr);
     return (char *)obj - c->offset;
 }
-template <bool STD> WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
+WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
 {
     (void)src;
     if (!obj) return nullptr;
     char *vfp = (char *)obj + vfdelta;
     const col_t *c = locator_checked(vfp);
-    if (!c) NONRTTI(STD, nullptr);
+    if (!c) NONRTTI(nullptr);
     char *complete = vfp - c->offset;
 #ifdef __x86_64__
     ULONG_PTR base = (ULONG_PTR)c - c->self;
@@ -308,40 +308,34 @@ template <bool STD> WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const t
         if (!same_type(b->type_descriptor, dst)) continue;
 #endif
         void *r;
-        if (!checked_this_pointer(&b->where, complete, &r)) NONRTTI(STD, nullptr);
+        if (!checked_this_pointer(&b->where, complete, &r)) NONRTTI(nullptr);
         return r;
     }
-    if (is_ref) RT_FAIL(STD, RT_CAST, "Bad dynamic_cast!", nullptr);
+    if (is_ref) RT_FAIL(RT_CAST, "Bad dynamic_cast!", nullptr);
     return nullptr;
 }
 } // namespace
 #ifdef __x86_64__
 /* one or five arguments: the fifth (is_ref) is on the stack, copied into the impl's argument area */
-#define RT_GUARD1(sym, impl) MSVCP_GUARDED(sym, impl)
+#define RT_GUARD1(sym, impl) CXX_GUARDED(sym, impl)
 #define RT_GUARD5(sym, impl)                                                                     \
     extern "C" WINAPI void sym(void);                                                            \
     __asm__(".text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"               \
             "subq $0x38, %rsp\n\tmovq 0x60(%rsp), %rax\n\tmovq %rax, 0x20(%rsp)\n\t"              \
             "call " impl "\n\tmovq %rax, 0x28(%rsp)\n\t"                                        \
-            "call tt_msvcp_take_pending\n\ttestq %rax, %rax\n\tjnz 1f\n\t"                       \
+            "call tt_cxxthrow_take_pending\n\ttestq %rax, %rax\n\tjnz 1f\n\t"                       \
             "movq 0x28(%rsp), %rax\n\taddq $0x38, %rsp\n\tret\n"                                  \
-            "1:\n\taddq $0x38, %rsp\n\tjmp tt_msvcp_throw_entry\n");
-extern "C" WINAPI const type_info_ *tt_rt_typeid_m(void *o) { return rt_typeid<false>(o); }
-extern "C" WINAPI const type_info_ *tt_rt_typeid_s(void *o) { return rt_typeid<true>(o); }
-extern "C" WINAPI void *tt_rt_cast_to_void_m(void *o) { return rt_cast_to_void<false>(o); }
-extern "C" WINAPI void *tt_rt_cast_to_void_s(void *o) { return rt_cast_to_void<true>(o); }
-extern "C" WINAPI void *tt_rt_dynamic_cast_m(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<false>(o, d, s, t, r); }
-extern "C" WINAPI void *tt_rt_dynamic_cast_s(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<true>(o, d, s, t, r); }
-RT_GUARD1(tt___RTtypeid, tt_rt_typeid_m) RT_GUARD1(tt_std___RTtypeid, tt_rt_typeid_s)
-RT_GUARD1(tt___RTCastToVoid, tt_rt_cast_to_void_m) RT_GUARD1(tt_std___RTCastToVoid, tt_rt_cast_to_void_s)
-RT_GUARD5(tt___RTDynamicCast, "tt_rt_dynamic_cast_m") RT_GUARD5(tt_std___RTDynamicCast, "tt_rt_dynamic_cast_s")
+            "1:\n\taddq $0x38, %rsp\n\tjmp tt_cxxthrow_entry\n");
+extern "C" WINAPI const type_info_ *tt_rt_typeid_m(void *o) { return rt_typeid(o); }
+extern "C" WINAPI void *tt_rt_cast_to_void_m(void *o) { return rt_cast_to_void(o); }
+extern "C" WINAPI void *tt_rt_dynamic_cast_m(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast(o, d, s, t, r); }
+RT_GUARD1(tt___RTtypeid, tt_rt_typeid_m)
+RT_GUARD1(tt___RTCastToVoid, tt_rt_cast_to_void_m)
+RT_GUARD5(tt___RTDynamicCast, "tt_rt_dynamic_cast_m")
 #else
-static CDECL const type_info_ *tt___RTtypeid(void *o) { return rt_typeid<false>(o); }
-static CDECL const type_info_ *tt_std___RTtypeid(void *o) { return rt_typeid<true>(o); }
-static CDECL void *tt___RTCastToVoid(void *o) { return rt_cast_to_void<false>(o); }
-static CDECL void *tt_std___RTCastToVoid(void *o) { return rt_cast_to_void<true>(o); }
-static CDECL void *tt___RTDynamicCast(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<false>(o, d, s, t, r); }
-static CDECL void *tt_std___RTDynamicCast(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast<true>(o, d, s, t, r); }
+static CDECL const type_info_ *tt___RTtypeid(void *o) { return rt_typeid(o); }
+static CDECL void *tt___RTCastToVoid(void *o) { return rt_cast_to_void(o); }
+static CDECL void *tt___RTDynamicCast(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast(o, d, s, t, r); }
 #endif
 
 /* ---- type_info ---- */
@@ -494,8 +488,3 @@ TT_EXPORTS("msvcrt", vcruntime,
     { TT_64 ? "??9type_info@@QEBAHAEBV0@@Z" : "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
     { TT_64 ? "?before@type_info@@QEBAHAEBV1@@Z" : "?before@type_info@@QBEHABV1@@Z", (void *)ti_before },
     { TT_64 ? "?_name_internal_method@type_info@@QEBAPEBDPEAU__type_info_node@@@Z" : "?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z", (void *)ti_name_internal })
-/* vcruntime140 and msvcr80+ throw the std:: classes */
-#define STD_RTTI(dll, tag) TT_EXPORTS(dll, tag, { "__RTtypeid", (void *)tt_std___RTtypeid }, { "__RTCastToVoid", (void *)tt_std___RTCastToVoid }, \
-                                      { "__RTDynamicCast", (void *)tt_std___RTDynamicCast })
-STD_RTTI("vcruntime140", rtti_vcrt) STD_RTTI("msvcr80", rtti_80) STD_RTTI("msvcr90", rtti_90) STD_RTTI("msvcr100", rtti_100)
-STD_RTTI("msvcr110", rtti_110) STD_RTTI("msvcr120", rtti_120)

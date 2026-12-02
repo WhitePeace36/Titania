@@ -1,7 +1,7 @@
 #!/bin/sh
 # Microsoft's real DirectX End-User Runtime (June 2010): `titania --install-redist directx` into a fresh prefix (the
 # package's DXSETUP.exe on setupapi, cabinets, WOW64 redirection, regsvr32), then tests/redist_dx.c on the installed
-# d3dx9_43/d3dcompiler_43/xaudio2_7, 64-bit and 32-bit. The 96 MB package is not downloaded here: it must be in the
+# d3dx9_43/d3dcompiler_43/xaudio2_7 (XAudio2 2.7 playing through Microsoft's DLL), 64-bit and 32-bit. The 96 MB package is not downloaded here: it must be in the
 # cache ($XDG_CACHE_HOME/titania/redist, where any `titania --install-redist directx` leaves it) or named by
 # TITANIA_TEST_DIRECTX_REDIST (a local copy of directx_Jun2010_redist.exe); else this prints a SKIP line.
 # Run from the repository root: tests/redist_dx_native.sh [build-dir]. Prints REDIST DX NATIVE OK.
@@ -11,7 +11,7 @@ R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/redist-dx-prefix
 C=${XDG_CACHE_HOME:-$HOME/.cache}/titania/redist
 unset TITANIA_VCREDIST_TEST_ROOT WAYLAND_DISPLAY TITANIA_DLL_PATH TITANIA_REDIST_SHA256_DIRECTX_X86
-export TITANIA_VCREDIST=0 TITANIA_LOCALE=en-US TITANIA_WINE_DLLS=/nonexistent
+export TITANIA_VCREDIST=0 TITANIA_LOCALE=en-US TITANIA_WINE_DLLS=/nonexistent TITANIA_AUDIO=null
 if [ -n "$TITANIA_TEST_DIRECTX_REDIST" ] && [ -f "$TITANIA_TEST_DIRECTX_REDIST" ]; then
     export TITANIA_REDIST_URL_DIRECTX_X86="file://$TITANIA_TEST_DIRECTX_REDIST"
 elif [ -f "$C/directx_Jun2010_redist.x86.exe" ] && [ -f "$C/directx_Jun2010_redist.x86.exe.meta" ]; then
@@ -29,7 +29,7 @@ ck "DXSETUP says so in its log" 'grep -q "Installation ended with value 0 = Inst
 ck "the unpacked package is gone" '[ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
 ck "XAudio2 2.7 is registered (COM, by regsvr32 and the 32-bit setup)" 'grep -qi "InProcServer32.*" "$P/system.reg" && grep -qi "XAudio2_7.dll" "$P/system.reg"'
 run() { (cd "$1" && TITANIA_PREFIX=$P "$R" "$2" 2>&1); }
-o=$(run "$B/tests" redist_dx.exe); ck "64-bit: D3DX math, D3DCompile on Microsoft's DLLs" 'printf "%s" "$o" | grep -q "REDIST DX OK" || { printf "%s\n" "$o" | tail -8; false; }'
+o=$(run "$B/tests" redist_dx.exe); ck "64-bit: D3DX math, D3DCompile, XAudio2 2.7 playing on Microsoft's DLLs" 'printf "%s" "$o" | grep -q "REDIST DX OK" || { printf "%s\n" "$o" | tail -8; false; }'
 if [ -f "${B}32/tests/redist_dx.exe" ]; then
     o=$(run "${B}32/tests" redist_dx.exe); ck "32-bit: the same from SysWOW64, XAudio2 2.7 on Microsoft's xaudio2_7" 'printf "%s" "$o" | grep -q "REDIST DX OK" || { printf "%s\n" "$o" | tail -8; false; }'
 fi

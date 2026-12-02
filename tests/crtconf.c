@@ -34,25 +34,24 @@ static void *crt(const char *n)
 /* ---- builtin export tables: each DLL's own table wins over its group host's ---- */
 static void test_exports(void)
 {
-#ifdef _WIN64
-    /* both DLLs export codecvt<char16_t, char>::id, each its own object: which one msvcp140_codecvt_ids
-     * returned depended on the order the export tables registered in (titania --check-exports) */
-    static const char id16[] = "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A";
-    HMODULE p = LoadLibraryA("msvcp140.dll"), ids = LoadLibraryA("msvcp140_codecvt_ids.dll");
-    CHECK(p && ids);
-    if (p && ids) {
-        void *a = (void *)GetProcAddress(p, id16), *b = (void *)GetProcAddress(ids, id16);
+    /* a DLL's own table before its group host's (bug: msvcp140_codecvt_ids got msvcp140's codecvt id, depending on the
+     * order the export tables registered in): ucrtbase and msvcrt.dll both export _snprintf, each its own */
+    {
+        HMODULE u = LoadLibraryA("ucrtbase.dll"), c = GetModuleHandleA("msvcrt.dll");
+        void *a = u ? (void *)GetProcAddress(u, "_snprintf") : NULL, *b = c ? (void *)GetProcAddress(c, "_snprintf") : NULL;
         CHECK(a && b && a != b);
-        CHECK(GetProcAddress(ids, "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A") != NULL);
     }
-#endif
+    /* the VC++ runtime's DLLs are Microsoft's (src/redist.cpp): no builtin (TITANIA_VCREDIST=0: nothing installs them) */
+    SetLastError(0xdeadbeef);
+    CHECK(!LoadLibraryA("msvcp140.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(!LoadLibraryA("msvcp140_codecvt_ids.dll") && !LoadLibraryA("concrt140.dll"));
 #ifdef _WIN64
     /* type_info's destructor (__std_type_info_name takes the data after the vtable): one owner for the cached name (bug: msvcrt's "??1type_info" freed it with
      * another allocator and left it in vcruntime's list, which __std_type_info_destroy_list freed again) */
     {
         struct { const void *vt; char *name; char mangled[16]; } ti = { NULL, NULL, ".?AVFoo@@" };
         struct { void *next; } list = { NULL };
-        HMODULE vc = LoadLibraryA("vcruntime140.dll");
+        HMODULE vc = GetModuleHandleA("msvcrt.dll");   /* vcruntime's code, in the msvcrt group */
         const char *(__cdecl *name_fn)(void *, void *) = (const char *(__cdecl *)(void *, void *))GetProcAddress(vc, "__std_type_info_name");
         void (__cdecl *destroy)(void *) = (void (__cdecl *)(void *))GetProcAddress(vc, "__std_type_info_destroy_list");
         void (*dtor)(void *) = (void (*)(void *))crt("??1type_info@@UEAA@XZ");

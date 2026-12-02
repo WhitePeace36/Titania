@@ -107,39 +107,6 @@ pw_private_start() {
     _i=0; until pw-metadata -n default 0 default.audio.sink 2>/dev/null | grep -q titania_null || [ $_i -ge 50 ]; do sleep 0.1; _i=$((_i+1)); done
 }
 
-# The shared test prefix runs the builtin C++ runtime. A titania started outside this runner (no
-# TITANIA_VCREDIST=0) on a fresh test prefix installs Microsoft's msvcp140/vcruntime140 into it in
-# the background (src/redist.cpp), and every later run tested those instead: crtext, crtconf and
-# msvcp failed on Microsoft's DLLs. A test prefix under the build directory is thrown away then
-# (after the background install, if one is still running, has finished); any other prefix is
-# only reported. The vcredist tests use prefixes of their own.
-vc_dirty() {
-    [ -e "$1/vcredist.state" ] && return 0
-    for _f in "$1"/drive_c/windows/system32/msvcp140*.dll "$1"/drive_c/windows/system32/vcruntime140*.dll \
-              "$1"/drive_c/windows/SysWOW64/msvcp140*.dll "$1"/drive_c/windows/SysWOW64/vcruntime140*.dll; do [ -e "$_f" ] && return 0; done
-    return 1
-}
-vc_job() {  # a background install still working on prefix $1 (only titania processes with exactly that job)
-    for _p in $(pgrep -f -- "--vcredist-job" 2>/dev/null); do
-        [ "$(cat /proc/$_p/comm 2>/dev/null)" = titania ] && [ "$(realpath -m "$(tr '\0' '\n' </proc/$_p/cmdline 2>/dev/null | sed -n 3p)")" = "$(realpath -m "$1")" ] && return 0
-    done; return 1
-}
-# Only ever deletes exactly the build's own test prefix ($B/test-prefix, after resolving both): never
-# the build directory itself, another directory in it (cred-prefix, a user's prefix) or anything else.
-vc_own_prefix() { [ -n "$1" ] && [ "$(realpath -m -- "$1")" = "$(realpath -m -- "$B/test-prefix")" ]; }
-for _p in "" "$B" "$B/" "$B/." "$B/cred-prefix" "$B/test-prefix/.." "$B/test-prefix2"; do   # self-test of the guard
-    if vc_own_prefix "$_p"; then echo "ERROR: the test prefix guard accepts '$_p'"; exit 1; fi; done
-vc_own_prefix "$B/./test-prefix/" || { echo "ERROR: the test prefix guard rejects $B/test-prefix"; exit 1; }
-if vc_dirty "$TITANIA_PREFIX"; then
-    if vc_own_prefix "$TITANIA_PREFIX"; then
-        _i=0; while vc_job "$TITANIA_PREFIX" && [ $_i -lt 600 ]; do sleep 0.2; _i=$((_i+1)); done
-        if vc_job "$TITANIA_PREFIX"; then echo "ERROR: a VC++ runtime install into $TITANIA_PREFIX is still running"; exit 1; fi
-        _own=$(realpath -m -- "$B/test-prefix")
-        rm -rf -- "$_own"
-        echo "NOTE: removed $_own: it had Microsoft's VC++ runtime (a run outside the test runner without TITANIA_VCREDIST=0)"
-    else echo "WARNING: $TITANIA_PREFIX has Microsoft's VC++ runtime: the C++ runtime tests run on Microsoft's DLLs, not the builtins"; fi
-fi
-
 echo "== core runtime"
 run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hello.exe a "b c"
 run "bigexe (a program with 3.5 GiB appended after its sections loads: only headers and sections are mapped)" "BIGEXE OK" sh ../../tests/bigexe.sh "$PWD/$B"
@@ -151,10 +118,9 @@ run "builtin export tables (no name exported twice for one DLL)" "no duplicate e
 run "crtconf (C runtime against Windows-verified values: printf, time, paths, locale, math, heap, exits)" "CRTCONF OK" env TITANIA_STRICT=1 ../titania crtconf.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe
-[ -f "$T/msvceh64.exe" ] && run "msvceh64 (MSVC x64 C++ EH and RTTI via the builtin vcruntime140)" "MSVCEH64 OK" env TITANIA_STRICT=1 ../titania msvceh64.exe
-[ -f "$T/msvcp.exe" ] && run "msvcp (builtin msvcp140: STL exceptions, exception_ptr, error categories, C threads layer, locks, chores, ymath, pmr, atomic waits, locales, facets, iostreams)" "MSVCP OK" env TITANIA_STRICT=1 ../titania msvcp.exe
-[ -f "$T/msvcp_native/msvcp_native.exe" ] && run "msvcp140 shipped with the program wins over the builtin" "MSVCP NATIVE OK" env TITANIA_STRICT=1 ../titania msvcp_native/msvcp_native.exe
-[ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES=msvcp140=b forces the builtin over the program's copy" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 TITANIA_DLLOVERRIDES=msvcp140=b ../titania msvcp_native/msvcp_native.exe builtin
+# msvceh64 and msvcp (MSVC-ABI C++) run on Microsoft's vcruntime140/msvcp140: tests/vcredist_native.sh (Titania has no builtin)
+[ -f "$T/msvcp_native/msvcp_native.exe" ] && run "msvcp140 shipped with the program loads (no builtin of it)" "MSVCP NATIVE OK" env TITANIA_STRICT=1 ../titania msvcp_native/msvcp_native.exe
+[ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES=msvcp140=b: no builtin of it, the program's copy loads" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 TITANIA_DLLOVERRIDES=msvcp140=b ../titania msvcp_native/msvcp_native.exe builtin
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES: names with .dll, any case, trailing *" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 "TITANIA_DLLOVERRIDES=d3d11=n;MSVCP140*.DLL,vcruntime140=B" ../titania msvcp_native/msvcp_native.exe builtin
 run "TITANIA_DLLOVERRIDES=...=n: no builtin fallback" "FAILED 126" env TITANIA_DLLOVERRIDES=d3dcompiler_47=n ../titania dllpath.exe d3dcompiler_47.dll
 run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLOVERRIDES=kernel32=n ../titania dllpath.exe kernel32.dll
@@ -169,6 +135,7 @@ if [ "$B" = build32 ]; then   # MSXML 4.0 is 32-bit only
 fi
 if [ "$B" = build ]; then
     run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
+    run "redist ui (the install window and its stderr form: blocking installs at program start and LoadLibrary, Retry/Cancel, offline with and without a cached installer, --install-redist preinstall; fixtures)" "REDIST UI OK" sh ../../tests/redist_ui.sh "$PWD/$B"
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     run "redist webview2 (WebView2 Runtime entry: signature, EdgeUpdate floor, re-check of an unpinned link by its target, /silent /install, EdgeUpdate keys in the 32-bit view; registry-key trigger from 64- and 32-bit programs; fixtures)" "REDIST WEBVIEW2 OK" sh ../../tests/redist_webview2.sh "$PWD/$B" "$PWD/build32"
@@ -187,10 +154,6 @@ if [ "$B" = build ]; then
     esac; fi
     #@ dxnative
 fi
-# the C++ runtime tests below run on the builtins: nothing above put Microsoft's runtime into the shared prefix
-if ! picked "the shared test prefix has no Microsoft VC++ runtime"; then :
-elif vc_dirty "$TITANIA_PREFIX"; then fail=$((fail+1)); echo "  FAIL  the shared test prefix has no Microsoft VC++ runtime ($TITANIA_PREFIX has one)"
-else pass=$((pass+1)); echo "  PASS  the shared test prefix has no Microsoft VC++ runtime (the vcredist tests use prefixes of their own)"; fi
 # WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
 W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
 if [ "$B" = build32 ]; then WOWD=SysWOW64 WOWO=system32; else WOWD=system32 WOWO=SysWOW64; fi
@@ -989,7 +952,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "keyboard and wlhints on KWin (pointer warp, content type, shortcuts inhibitor, icons, owned windows)" "kwin_wayland not installed"
 fi
 #@ kwinde
-run "xaudio2 (builtin XAudio2 2.9/2.7: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
+run "xaudio2 (builtin XAudio2 2.9: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio; no 2.7 builtin)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
 #@ dsoundsrv
 if want dsoundsrv; then

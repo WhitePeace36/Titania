@@ -1,5 +1,6 @@
-/* d3dcompiler_47/_43 on vkd3d-shader (src/d3dcompiler.cpp): at least one successful and one failing
- * case per function, #include through D3D_COMPILE_STANDARD_FILE_INCLUDE, and the file helpers. */
+/* d3dcompiler_47/_46 on vkd3d-shader (src/d3dcompiler.cpp): at least one successful and one failing
+ * case per function, #include through D3D_COMPILE_STANDARD_FILE_INCLUDE, and the file helpers. d3dcompiler_33..43
+ * are the DirectX runtime's (tests/redist_dx_native.sh on Microsoft's d3dcompiler_43). */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -34,16 +35,20 @@ static void write_text(const char *path, const char *text) { FILE *f = fopen(pat
 
 int main(void)
 {
-    HMODULE m = LoadLibraryA("d3dcompiler_47.dll"), m43 = LoadLibraryA("d3dcompiler_43.dll");
-    CHECK(m && m43);
-    if (!m || !m43) { printf("D3DCOMPILER FAIL\n"); return 1; }
+    HMODULE m = LoadLibraryA("d3dcompiler_47.dll"), m46 = LoadLibraryA("d3dcompiler_46.dll");
+    CHECK(m && m46);
+    if (!m || !m46) { printf("D3DCOMPILER FAIL\n"); return 1; }
+    /* the DirectX runtime's compilers: no builtin (TITANIA_VCREDIST=0: nothing installs them) */
+    SetLastError(0xdeadbeef);
+    CHECK(!LoadLibraryA("d3dcompiler_43.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(!LoadLibraryA("d3dcompiler_33.dll"));
 #define GET(t, n) t p##n = (t)GetProcAddress(m, #n); CHECK(p##n != NULL)
     GET(compile_t, D3DCompile); GET(compile2_t, D3DCompile2); GET(preprocess_t, D3DPreprocess); GET(reflect_t, D3DReflect);
     GET(fromfile_t, D3DCompileFromFile); GET(createblob_t, D3DCreateBlob); GET(blobpart_t, D3DGetBlobPart); GET(blob1_t, D3DGetInputSignatureBlob);
     GET(blob1_t, D3DGetOutputSignatureBlob); GET(strip_t, D3DStripShader); GET(disasm_t, D3DDisassemble); GET(readblob_t, D3DReadFileToBlob);
     GET(writeblob_t, D3DWriteBlobToFile);
-    compile_t compile43 = (compile_t)GetProcAddress(m43, "D3DCompile");
-    CHECK(compile43 != NULL);
+    compile_t compile46 = (compile_t)GetProcAddress(m46, "D3DCompile");
+    CHECK(compile46 != NULL);
     if (fails) { printf("D3DCOMPILER FAIL\n"); return 1; }
 
     ID3DBlob *code = NULL, *err = NULL, *b = NULL;
@@ -58,9 +63,9 @@ int main(void)
     hr = pD3DCompile(vs, strlen(vs), "vs.hlsl", NULL, NULL, "main", "vs_4_0", 0, 0, &code, &err);
     CHECK(hr == S_OK && code && code->lpVtbl->GetBufferSize(code) > 32 && !memcmp(code->lpVtbl->GetBufferPointer(code), "DXBC", 4));
     if (err) { err->lpVtbl->Release(err); err = NULL; }
-    {   ID3DBlob *c43 = NULL;
-        CHECK(compile43(vs, strlen(vs), "vs.hlsl", NULL, NULL, "main", "vs_4_0", 0, 0, &c43, NULL) == S_OK && c43);
-        if (c43) c43->lpVtbl->Release(c43); }
+    {   ID3DBlob *c46 = NULL;
+        CHECK(compile46(vs, strlen(vs), "vs.hlsl", NULL, NULL, "main", "vs_4_0", 0, 0, &c46, NULL) == S_OK && c46);
+        if (c46) c46->lpVtbl->Release(c46); }
 
     /* ---- D3DCompile2 with defines ---- */
     {
