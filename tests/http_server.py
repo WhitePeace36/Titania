@@ -5,6 +5,7 @@ import gzip
 import http.server
 import sys
 import threading
+import time
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -27,6 +28,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/hello":
             self.reply(200, b"hello world", [("Content-Type", "text/plain"), ("X-Test", "abc"),
                                              ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")])
+        elif path == "/slow":   # the reply after SECONDS (query), for asynchronous clients
+            time.sleep(float(query or "1"))
+            self.reply(200, b"slow", [("Content-Type", "text/plain")])
         elif path == "/big":
             n = int(query.split("=")[1]) if query.startswith("n=") else 1 << 20
             self.reply(200, bytes((i * 7 + 3) & 255 for i in range(n)), [("Content-Type", "application/octet-stream")])

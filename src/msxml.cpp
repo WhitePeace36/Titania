@@ -2484,13 +2484,16 @@ template <int V> HRESULT create_schema_cache(const GUID &iid, void **out)
 
 } // namespace msx
 
-/* for msxml_http.cpp: responseXML and request bodies */
-HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, IDispatch **out)
+/* for msxml_http.cpp: responseXML and request bodies. A response is parsed with the defaults of the
+ * request class's version (6.0: ProhibitDTD), and never loads anything besides itself: no external DTD or
+ * entity (ResolveExternals off) and no validation, which would fetch the DTD (as MSXML's responseXML). */
+HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch **out)
 {
     tt::ScopedLock lock_(msx::msx_lock);
     msx::PolicyScope policy_(&msx::no_loads);
     msx::Document *d = new msx::Document();
-    d->set_version(3, false);
+    d->set_version(version, false);
+    d->resolve = false; d->validate_on_parse = false;
     VARIANT_BOOL ok;
     HRESULT hr = d->parse(bytes, false, &ok);
     *out = d;

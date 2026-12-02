@@ -646,6 +646,147 @@ static HRESULT WINAPI sink_invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WOR
 static IDispatchVtbl sink_vtbl = { sink_qi, sink_ref, sink_ref, sink_tic, sink_ti, sink_ids, sink_invoke };
 static IDispatch sink = { &sink_vtbl };
 
+/* the message loop of an apartment thread, until *v reaches want or ms pass */
+static void pump_until(volatile int *v, int want, DWORD ms)
+{
+    DWORD start = GetTickCount(); MSG msg;
+    while (*v < want && GetTickCount() - start < ms) {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        Sleep(5);
+    }
+}
+static void pump_for(DWORD ms) { int never = 0; pump_until(&never, 1, ms); }
+
+/* asynchronous XMLHTTP: send() returns at once, readyState changes and callbacks come from the message loop */
+static void test_xmlhttp_async(const char *port)
+{
+    IXMLHTTPRequest *x = NULL; IServerXMLHTTPRequest *sx = NULL;
+    WCHAR url[128]; BSTR m = SysAllocString(L"GET"), u, s = NULL;
+    VARIANT vt, ve; VariantInit(&vt); vt.vt = VT_BOOL; vt.boolVal = VARIANT_TRUE; VariantInit(&ve);
+    LONG st = -1;
+    CHECK(CoCreateInstance(&CLSID_XMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&x) == S_OK && x);
+    if (!x) return;
+    swprintf(url, 128, L"http://127.0.0.1:%hs/slow?0.3", port); u = SysAllocString(url);
+    /* a sink set after send() fires (bug: the request had completed inside send, nothing was left to report) */
+    sink_req = x; sink_calls = 0;
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK);
+    CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(x, &sink) == S_OK);
+    CHECK(sink_calls == 0);   /* nothing before the message loop runs */
+    pump_until(&sink_calls, 3, 5000);
+    CHECK(sink_calls == 3 && sink_states[0] == 2 && sink_states[1] == 3 && sink_states[2] == 4);
+    /* status before readyState 4 is E_FAIL (MSDN: status and headers are not fully available) */
+    CHECK(sink_status_hr[0] == E_FAIL && sink_status_hr[1] == E_FAIL && sink_status_hr[2] == S_OK);
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == S_OK && beq(s, L"slow")); SysFreeString(s); s = NULL;
+    /* send() returns before the transfer ends (bug: it ran the whole request) */
+    sink_calls = 0;
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && sink_calls == 1 && sink_states[0] == 1);
+    DWORD t0 = GetTickCount();
+    CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
+    CHECK(GetTickCount() - t0 < 250 && sink_calls == 1);
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == E_FAIL);
+    CHECK(IXMLHTTPRequest_send(x, ve) == E_FAIL);   /* in flight */
+    pump_until(&sink_calls, 4, 5000);
+    CHECK(sink_calls == 4 && sink_states[3] == 4);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 200);
+    /* abort() cancels: no change is delivered after it, the object is reusable */
+    sink_calls = 0;
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
+    CHECK(IXMLHTTPRequest_abort(x) == S_OK);
+    pump_for(600);
+    CHECK(sink_calls == 1);   /* only open's readyState 1 */
+    CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+    /* a poller without a message loop still sees the request complete */
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(x, NULL) == S_OK);
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
+    for (int i = 0; i < 500 && IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st != 4; i++) Sleep(10);
+    CHECK(st == 4);
+    /* open+send from inside a callback: the first request is dropped, only the second completes
+     * (bug: the outer send overwrote the nested request's body and state) */
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(x, &sink) == S_OK);
+    swprintf(url, 128, L"http://127.0.0.1:%hs/hello", port); sink_reopen_url = SysAllocString(url);
+    sink_calls = 0;
+    swprintf(url, 128, L"http://127.0.0.1:%hs/big?n=100000", port); SysFreeString(u); u = SysAllocString(url);
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
+    pump_until(&sink_calls, 7, 5000);
+    pump_for(300);   /* nothing more arrives: open 1, 2, 3 (reopen) 1, 2, 3, 4 */
+    CHECK(sink_calls == 7 && sink_states[2] == 3 && sink_states[3] == 1 && sink_states[4] == 2 && sink_states[6] == 4);
+    if (sink_calls != 7) { for (int i = 0; i < sink_calls && i < 16; i++) printf(" %ld", sink_states[i]); printf(" (calls %d)\n", sink_calls); }
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == S_OK && beq(s, L"hello world")); SysFreeString(s); s = NULL;
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(x, NULL) == S_OK);
+    /* an unreachable host completes with the WinINet error as the status */
+    BSTR dead = SysAllocString(L"http://127.0.0.1:1/x");
+    CHECK(IXMLHTTPRequest_open(x, m, dead, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
+    for (int i = 0; i < 500 && IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st != 4; i++) Sleep(10);
+    CHECK(st == 4 && IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 12029);
+    SysFreeString(dead);
+    IXMLHTTPRequest_Release(x);
+    /* ServerXMLHTTP: waitForResponse with a timeout */
+    CHECK(CoCreateInstance(&CLSID_ServerXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IServerXMLHTTPRequest, (void **)&sx) == S_OK && sx);
+    if (sx) {
+        VARIANT_BOOL ok = VARIANT_TRUE;
+        VARIANT to; VariantInit(&to); to.vt = VT_I4; to.lVal = 0;
+        swprintf(url, 128, L"http://127.0.0.1:%hs/slow?0.5", port); SysFreeString(u); u = SysAllocString(url);
+        CHECK(IServerXMLHTTPRequest_open(sx, m, u, vt, ve, ve) == S_OK && IServerXMLHTTPRequest_send(sx, ve) == S_OK);
+        CHECK(IServerXMLHTTPRequest_waitForResponse(sx, to, &ok) == S_OK && ok == VARIANT_FALSE);   /* not there yet */
+        to.vt = VT_BSTR; to.bstrVal = SysAllocString(L"x");
+        CHECK(IServerXMLHTTPRequest_waitForResponse(sx, to, &ok) == E_INVALIDARG); VariantClear(&to);
+        to.vt = VT_I4; to.lVal = 10;
+        CHECK(IServerXMLHTTPRequest_waitForResponse(sx, to, &ok) == S_OK && ok == VARIANT_TRUE);
+        CHECK(IServerXMLHTTPRequest_get_readyState(sx, &st) == S_OK && st == 4);
+        CHECK(IServerXMLHTTPRequest_get_status(sx, &st) == S_OK && st == 200);
+        CHECK(IServerXMLHTTPRequest_waitForResponse(sx, ve, NULL) == S_OK);   /* done: no wait */
+        IServerXMLHTTPRequest_Release(sx);
+    }
+    SysFreeString(m); SysFreeString(u);
+}
+
+/* responseXML: the request class's version defaults, nothing outside the response is read, no validation
+ * (bug: every class parsed with 3.0's, which loads and validates against an external DTD) */
+static void test_response_xml(const char *port)
+{
+    WCHAR url[128], xml[MAX_PATH + 128]; char win[MAX_PATH], host[MAX_PATH], dtd[MAX_PATH + 32];
+    BSTR post = SysAllocString(L"POST"), u;
+    VARIANT vf, ve, body; VariantInit(&vf); vf.vt = VT_BOOL; vf.boolVal = VARIANT_FALSE; VariantInit(&ve); VariantInit(&body);
+    swprintf(url, 128, L"http://127.0.0.1:%hs/echo", port); u = SysAllocString(url);
+    CLSID c30;
+    CHECK(CLSIDFromProgID(L"Msxml2.XMLHTTP.3.0", &c30) == S_OK);
+    for (int pass = 0; pass < 2; pass++) {
+        IXMLHTTPRequest *x = NULL; IDispatch *rx = NULL; IXMLDOMDocument2 *dd = NULL; IXMLDOMElement *e = NULL;
+        int have = 1;
+        CHECK(CoCreateInstance(pass ? &c30 : &CLSID_XMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&x) == S_OK && x);
+        if (!x) continue;
+        if (!pass) wcscpy(xml, L"<!DOCTYPE a [<!ELEMENT a ANY>]><a/>");   /* 6.0: ProhibitDTD */
+        else if ((have = host_cwd(win, host))) {   /* 3.0: a DTD is fine, but the external one is not read */
+            snprintf(dtd, sizeof dtd, "%s\\msx_resp.dtd", win);
+            write_file(dtd, "<!ELEMENT a EMPTY>");
+            swprintf(xml, MAX_PATH + 128, L"<!DOCTYPE a SYSTEM \"file://%hs/msx_resp.dtd\"><a>t</a>", host);
+        }
+        if (have) {
+            body.vt = VT_BSTR; body.bstrVal = SysAllocString(xml);
+            CHECK(IXMLHTTPRequest_open(x, post, u, vf, ve, ve) == S_OK && IXMLHTTPRequest_send(x, body) == S_OK);
+            VariantClear(&body);
+            CHECK(IXMLHTTPRequest_get_responseXML(x, &rx) == S_OK && rx);
+            if (rx) CHECK(IDispatch_QueryInterface(rx, &IID_IXMLDOMDocument2, (void **)&dd) == S_OK);
+            if (dd) {
+                VARIANT_BOOL b = VARIANT_TRUE; VARIANT pv;
+                HRESULT hr = IXMLDOMDocument2_get_documentElement(dd, &e);
+                CHECK(pass ? hr == S_OK && e : hr == S_FALSE && !e);
+                if (e) IXMLDOMElement_Release(e);
+                CHECK(IXMLDOMDocument2_get_resolveExternals(dd, &b) == S_OK && b == VARIANT_FALSE);
+                CHECK(IXMLDOMDocument2_get_validateOnParse(dd, &b) == S_OK && b == VARIANT_FALSE);
+                CHECK(get_prop(dd, L"ProhibitDTD", &pv) == S_OK && pv.vt == VT_BOOL && pv.boolVal == (pass ? VARIANT_FALSE : VARIANT_TRUE));
+                IXMLDOMDocument2_Release(dd); dd = NULL;
+            }
+            if (rx) IDispatch_Release(rx);
+            if (pass) DeleteFileA(dtd);
+        }
+        IXMLHTTPRequest_Release(x);
+    }
+    SysFreeString(post); SysFreeString(u);
+}
+
 static void test_xmlhttp(const char *port)
 {
     IXMLHTTPRequest *x = NULL; IServerXMLHTTPRequest *sx = NULL;
@@ -1003,7 +1144,7 @@ int main(int argc, char **argv)
     test_xml_decl();
     test_schema_cache();
     test_threads();
-    if (argc > 1) test_xmlhttp(argv[1]); else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
+    if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); } else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");
     return fails;
