@@ -119,39 +119,15 @@ DWORD tt_path_error(const char *unix_path, int e)
 
 /* ------------------------------------------------------------------ CreateFile */
 
-ULONG tt_dos_device(const WCHAR *name);   /* rtl_path.cpp: RtlIsDosDeviceName_U */
-/* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp dos_device) as
- * "\\\\.\\NAME" in out, the same name GetFullPathName gives; false: none. (Bug: only bare "NUL" was known, so
- * CreateFile("C:\\dir\\nul"), "CON" or "nul:" made host files while GetFullPathName named the device.) */
-static bool dos_device_name(const char *wpath, char *out, size_t n)
-{
-    const char *c = wpath;
-    for (const char *p = wpath; *p; p++) if (*p == '\\' || *p == '/' || (*p == ':' && p == wpath + 1)) c = p + 1;
-    if (!strchr("AaCcNnPpLl", *c) || !*c) return false;   /* (the cheap test first: every CreateFile passes here) */
-    WCHAR *w = tt_u2w(wpath, -1);
-    ULONG d = w ? tt_dos_device(w) : 0;
-    if (d && (d & 0xFFFF) / 2 + 5 <= n) {
-        size_t off = (d >> 16) / 2, len = (d & 0xFFFF) / 2;
-        memcpy(out, "\\\\.\\", 4);
-        for (size_t i = 0; i < len; i++) out[4 + i] = (char)(w[off + i] < 0x80 ? w[off + i] : '1' + (w[off + i] == 0xB2) + 2 * (w[off + i] == 0xB3));
-        out[4 + len] = 0;
-    } else d = 0;
-    free(w);
-    if (d && c > wpath + 2) {   /* "C:\\dir\\nul": only in a directory that exists (RtlDosPathNameToNtPathName_U too) */
-        std::string dir(wpath, (size_t)(c - wpath));
-        char *u = tt_win_to_unix(dir.c_str());
-        struct stat st;
-        if (!u || stat(u, &st) || !S_ISDIR(st.st_mode)) out[0] = 0;
-        free(u);
-    }
-    return d != 0;
-}
 static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
-    char dev[16];
-    if (dos_device_name(wpath, dev, sizeof dev)) {
+    /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
+     * name GetFullPathName gives. (Bug: only bare "NUL" was known, so CreateFile("C:\\dir\\nul"), "CON" or "nul:"
+     * made host files while GetFullPathName named the device.) */
+    char dev[16] = "\\\\.\\";
+    if (int kind = tt_path_device(wpath, dev + 4)) {
         const char *d = dev + 4;
-        if (!dev[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+        if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
         if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */))))
             return tt_std_handle(1);
         if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) return tt_std_handle(0);
@@ -1484,13 +1460,33 @@ static BOOL delete_path(const char *u, bool dir)
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-PATH_API_A(DeleteFile, delete_path(u, false))
+/* a device name ("C:\\dir\\nul", "CON", "lpt1"; tt_path_device) in a call that changes the namespace: it names the
+ * device, not a host file of that name, so the call fails and leaves such a file alone (review 100 R3: DeleteFile,
+ * MoveFile, CreateDirectory, ... deleted, renamed or made host files named nul or con). err: the error for the device. */
+static bool device_refused(const char *wpath, DWORD err)
+{
+    char dev[8];
+    int kind = tt_path_device(wpath, dev);
+    if (!kind) return false;
+    tt_set_last_error(kind == TT_PATH_DEVICE_NODIR ? ERROR_PATH_NOT_FOUND : err);
+    return true;
+}
+static WINAPI BOOL u8_DeleteFile(LPCSTR p)
+{
+    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(u, false); free(u); return r;
+}
 PATH_API_W(DeleteFile)
-PATH_API_A(RemoveDirectory, delete_path(u, true))
+static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
+{
+    if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(u, true); free(u); return r;
+}
 PATH_API_W(RemoveDirectory)
 static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
+    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     char *u = tt_win_to_unix(p);
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno));
@@ -1501,8 +1497,17 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
 static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa); free(a); return r; }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
 
+/* a device has the attributes of an empty file (Windows: FILE_ATTRIBUTE_ARCHIVE, size 0, no times); 0: not one */
+static int device_attrs(const char *wpath)
+{
+    char dev[8];
+    int kind = tt_path_device(wpath, dev);
+    if (kind == TT_PATH_DEVICE_NODIR) tt_set_last_error(ERROR_PATH_NOT_FOUND);
+    return kind;
+}
 static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
+    if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
     char *u = tt_win_to_unix(p);
     struct stat st;
     if (stat(u, &st) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
@@ -1516,6 +1521,7 @@ static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { char *a = tt_w2u(p, -1); 
 static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     char *u = tt_win_to_unix(p);
     struct stat st;
     if (!u || stat(u, &st)) { tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND); free(u); return FALSE; }
@@ -1543,6 +1549,11 @@ typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTi
 static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
     (void)lvl;
+    if (int k = device_attrs(p)) {
+        if (k != TT_PATH_DEVICE) return FALSE;
+        memset(d, 0, sizeof *d); d->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        return TRUE;
+    }
     char *u = tt_win_to_unix(p); struct stat st;
     if (stat(u, &st) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u); free(u);
@@ -1561,6 +1572,7 @@ static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
 static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
     if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(ua, false); free(ua); return ok; }
     char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
     NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */);
@@ -1989,6 +2001,22 @@ static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct sta
     tt_utf8_to_utf16(name, -1, fd->cFileName, MAX_PATH - 1);
 }
 
+/* FindFirstFile on a device name: one entry, the name as given, the attributes of an empty file (Windows) */
+static tt_object *find_device(const char *wpat, char *name, size_t n, bool *is_dev)
+{
+    char dev[8];
+    *is_dev = false;
+    int kind = tt_path_device(wpat, dev);
+    if (!kind) return NULL;
+    *is_dev = true;
+    if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return NULL; }
+    const char *c = wpat;
+    for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/' || (*q == ':' && q == wpat + 1)) c = q + 1;
+    size_t l = 0;
+    while (c[l] && c[l] != '.' && c[l] != ':' && c[l] != ' ' && l + 1 < n) { name[l] = c[l]; l++; }
+    name[l] = 0;
+    return tt_object_new(TT_OBJ_FIND);   /* no directory: FindNextFile has nothing more */
+}
 static tt_object *find_open(const char *wpat)
 {
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", wpat);
@@ -2006,18 +2034,28 @@ static tt_object *find_open(const char *wpat)
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
-    tt::Ref o(find_open(tt::AU(pat, tt_file_cp())));
-    if (!o) return INVALID_HANDLE_VALUE;
+    tt::AU u8pat(pat, tt_file_cp());
     char name[NAME_MAX + 1]; struct stat st;
+    bool dev;
+    if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_a(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return tt_handle_alloc(o); }
+    if (dev) return INVALID_HANDLE_VALUE;
+    tt::Ref o(find_open(u8pat));
+    if (!o) return INVALID_HANDLE_VALUE;
     if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     fill_find_a(fd, name, &st);
     return tt_handle_alloc(o.release());
 }
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
 {
-    tt::Ref o(find_open(tt::U8(pat)));
-    if (!o) return INVALID_HANDLE_VALUE;
+    tt::U8 u8pat(pat);
     char name[NAME_MAX + 1]; struct stat st;
+    bool dev;
+    if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_w(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return tt_handle_alloc(o); }
+    if (dev) return INVALID_HANDLE_VALUE;
+    tt::Ref o(find_open(u8pat));
+    if (!o) return INVALID_HANDLE_VALUE;
     if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     fill_find_w(fd, name, &st);
     return tt_handle_alloc(o.release());

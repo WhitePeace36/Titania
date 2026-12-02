@@ -7,6 +7,7 @@
 #include "titania.h"
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 DWORD tt_cwd_w(DWORD n, WCHAR *buf);   /* file.cpp: GetCurrentDirectoryW */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);
@@ -200,7 +201,62 @@ WCHAR *full_name(const WCHAR *name, ULONG type)
 }
 } // namespace
 
-ULONG tt_dos_device(const WCHAR *name) { return dos_device(name); }   /* (file.cpp CreateFile) */
+ULONG tt_dos_device(const WCHAR *name) { return dos_device(name); }
+
+/* dos_device on a UTF-8 path, for every Win32 file call and the C runtime (one set of rules with GetFullPathName and
+ * CreateFile; no allocation, every CreateFile passes here). 0: no device name; TT_PATH_DEVICE: a device, its name in
+ * dev ("NUL", "COM1", "CONIN$"); TT_PATH_DEVICE_NODIR: "C:\missing\nul" (the directory does not exist:
+ * ERROR_PATH_NOT_FOUND). (Review 100 R3: only CreateFile had the rules, DeleteFile("Z:\dir\nul") deleted a host
+ * file named nul; R4: CreateFile converted every name starting with A, C, N, P or L to UTF-16 to look.) */
+int tt_path_device(const char *p, char dev[8])
+{
+    if (!p) return 0;
+    auto s8 = [](char c) { return c == '\\' || c == '/'; };
+    const char *start = p;
+    if (s8(p[0])) {
+        if (s8(p[1])) return 0;                                         /* UNC, "\\.\", "\\?\" */
+    } else if (p[0] && p[1] == ':') start = p + 2;
+    for (const char *q = start; *q; q++) if (s8(*q)) start = q + 1;    /* the last component */
+    const char *end = start;
+    while (*end && *end != '.' && *end != ':' && *end != ' ') end++;
+    size_t n = (size_t)(end - start);
+    if (n < 3 || n > 7) return 0;
+    int colons = 0;
+    for (const char *q = end; *q; q++) {
+        if (*q == ':') colons++;
+        else if (*q != '.' && *q != ' ') return 0;
+    }
+    if (colons > 2) return 0;
+    auto ieq8 = [](const char *a, const char *b, size_t k) { for (size_t i = 0; i < k; i++) if ((a[i] >= 'a' && a[i] <= 'z' ? a[i] - 32 : a[i]) != b[i]) return false; return true; };
+    char digit = 0;   /* COMn/LPTn: 1-9, or the superscripts ¹ ² ³ (UTF-8 C2 B9, C2 B2, C2 B3) */
+    if (n == 4 && start[3] >= '1' && start[3] <= '9') digit = start[3];
+    else if (n == 5 && (unsigned char)start[3] == 0xC2) digit = (unsigned char)start[4] == 0xB9 ? '1' : (unsigned char)start[4] == 0xB2 ? '2' : (unsigned char)start[4] == 0xB3 ? '3' : 0;
+    const char *name = NULL;
+    if (start != p) { if (n == 3 && ieq8(start, "NUL", 3)) name = "NUL"; }   /* after a drive or a directory only NUL */
+    else if (n == 3) { for (const char *d : { "AUX", "CON", "NUL", "PRN" }) if (ieq8(start, d, 3)) name = d; }
+    else if (digit) { if (ieq8(start, "COM", 3)) name = "COM"; else if (ieq8(start, "LPT", 3)) name = "LPT"; }
+    else if (n == 6 && ieq8(start, "CONIN$", 6)) name = "CONIN$";
+    else if (n == 7 && ieq8(start, "CONOUT$", 7)) name = "CONOUT$";
+    if (!name) return 0;
+    size_t l = strlen(name);
+    memcpy(dev, name, l);
+    if (digit) dev[l++] = digit;
+    dev[l] = 0;
+    /* "C:\dir\nul": only in a directory that exists (RtlDosPathNameToNtPathName_U too); a root always does */
+    size_t dl = (size_t)(start - p);
+    bool root = dl <= 1 || (p[1] == ':' && dl <= 3);
+    if (!root) {
+        char *dir = (char *)malloc(dl + 1);
+        if (!dir) return TT_PATH_DEVICE;
+        memcpy(dir, p, dl); dir[dl] = 0;
+        char *u = tt_win_to_unix(dir);
+        struct stat st;
+        bool ok = u && !stat(u, &st) && S_ISDIR(st.st_mode);
+        free(u); free(dir);
+        if (!ok) return TT_PATH_DEVICE_NODIR;
+    }
+    return TT_PATH_DEVICE;
+}
 
 /* The full path of name (malloc'd; NULL: it has none, or no memory), the device form "\\.\NAME" for a device name.
  * *file_off: the offset of the file part in characters, (size_t)-1 for none (a directory, a device, a root: also

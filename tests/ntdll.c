@@ -4,6 +4,9 @@
 #include <wchar.h>
 #include <windows.h>
 #include <intrin.h>
+#include <errno.h>
+#include <io.h>
+#include <direct.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1191,6 +1194,74 @@ typedef NTSTATUS (WINAPI *rtl_d2n_t)(const WCHAR *, USTR *, WCHAR **, void *);
 typedef ULONG (WINAPI *rtl_getcd_t)(ULONG, WCHAR *);
 typedef NTSTATUS (WINAPI *rtl_setcd_t)(USTR *);
 typedef BOOLEAN (WINAPI *rtl_exists_t)(const WCHAR *);
+/* Every Win32 file call and the C runtime take a device name as CreateFile does (one set of rules, rtl_path.cpp).
+ * Bug (review 100 R3): only CreateFile had them; DeleteFile("Z:\dir\nul") deleted a host file named nul, MoveFile
+ * renamed it, GetFileAttributes and FindFirstFile showed it, CreateDirectory made a directory of that name. */
+static DWORD host_size(const WCHAR *verbatim)
+{
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    return GetFileAttributesExW(verbatim, GetFileExInfoStandard, &ad) ? ad.nFileSizeLow : (DWORD)-1;
+}
+static void test_device_names_everywhere(const WCHAR *tmp)
+{
+    WCHAR dir[MAX_PATH], nul[MAX_PATH], vnul[MAX_PATH], vcon[MAX_PATH], other[MAX_PATH], moved[MAX_PATH], old[MAX_PATH];
+    swprintf(dir, MAX_PATH, L"%lsttdev", tmp);
+    CreateDirectoryW(dir, NULL);
+    swprintf(nul, MAX_PATH, L"%ls\\nul", dir);
+    swprintf(vnul, MAX_PATH, L"\\\\?\\%ls\\nul", dir); swprintf(vcon, MAX_PATH, L"\\\\?\\%ls\\con", dir);
+    swprintf(other, MAX_PATH, L"%ls\\other", dir); swprintf(moved, MAX_PATH, L"%ls\\moved", dir);
+    /* host files named nul and con, made through \\?\ (no device names there) */
+    const WCHAR *mk[] = { vnul, vcon, other };
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = CreateFileW(mk[i], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD n = 0;
+        CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "keep", 4, &n, NULL) && n == 4);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    CHECK(host_size(vnul) == 4 && host_size(vcon) == 4);
+    SetLastError(0xdeadbeef); CHECK(!DeleteFileW(nul) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!DeleteFileA("nul") && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!MoveFileW(nul, moved) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!MoveFileExW(other, nul, MOVEFILE_REPLACE_EXISTING) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!MoveFileExW(nul, NULL, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(CopyFileW(other, nul, FALSE));                                         /* into the null device */
+    SetLastError(0xdeadbeef); CHECK(!CreateDirectoryW(nul, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!RemoveDirectoryW(nul) && GetLastError() == ERROR_DIRECTORY);
+    SetLastError(0xdeadbeef); CHECK(!SetFileAttributesW(nul, FILE_ATTRIBUTE_HIDDEN) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(GetFileAttributesW(nul) == FILE_ATTRIBUTE_ARCHIVE && GetFileAttributesA("lpt1") == FILE_ATTRIBUTE_ARCHIVE);
+    WIN32_FILE_ATTRIBUTE_DATA ad; memset(&ad, 0xCC, sizeof ad);
+    CHECK(GetFileAttributesExW(nul, GetFileExInfoStandard, &ad) && ad.dwFileAttributes == FILE_ATTRIBUTE_ARCHIVE && ad.nFileSizeLow == 0 && ad.ftLastWriteTime.dwLowDateTime == 0);
+    WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW(nul, &fd);
+    CHECK(fh != INVALID_HANDLE_VALUE && !wcscmp(fd.cFileName, L"nul") && fd.dwFileAttributes == FILE_ATTRIBUTE_ARCHIVE && fd.nFileSizeLow == 0);
+    SetLastError(0xdeadbeef); CHECK(fh != INVALID_HANDLE_VALUE && !FindNextFileW(fh, &fd) && GetLastError() == ERROR_NO_MORE_FILES);
+    if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+    WIN32_FIND_DATAA fda; fh = FindFirstFileA("lpt1", &fda);
+    CHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fda.cFileName, "lpt1"));
+    if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+    /* in a directory that does not exist: ERROR_PATH_NOT_FOUND, as CreateFile */
+    SetLastError(0xdeadbeef); CHECK(!DeleteFileW(L"C:\\no such dir\\nul") && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(GetFileAttributesW(L"C:\\no such dir\\nul") == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(FindFirstFileW(L"C:\\no such dir\\nul", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+    /* bare names in the current directory, and the C runtime */
+    GetCurrentDirectoryW(MAX_PATH, old);
+    CHECK(SetCurrentDirectoryW(dir));
+    SetLastError(0xdeadbeef); CHECK(!DeleteFileW(L"con") && GetLastError() == ERROR_ACCESS_DENIED);
+    errno = 0; CHECK(_wremove(L"con") == -1 && errno == EACCES);
+    errno = 0; CHECK(_wunlink(nul) == -1 && errno == EACCES);
+    errno = 0; CHECK(_wrename(L"nul", L"moved") == -1 && errno == EACCES);
+    errno = 0; CHECK(_wrename(L"other", L"nul") == -1 && errno == EACCES);
+    CHECK(_waccess(L"nul", 0) == 0);
+    errno = 0; CHECK(_wmkdir(nul) == -1 && errno == EACCES);
+    errno = 0; CHECK(_wrmdir(L"nul") == -1 && errno == EACCES);
+    FILE *f = _wfopen(nul, L"w");                                                /* the null device too */
+    CHECK(f && fputs("gone", f) >= 0);
+    if (f) fclose(f);
+    SetCurrentDirectoryW(old);
+    CHECK(host_size(vnul) == 4 && host_size(vcon) == 4 && host_size(other) == 4); /* untouched */
+    CHECK(GetFileAttributesW(moved) == INVALID_FILE_ATTRIBUTES);
+    CHECK(DeleteFileW(vnul) && DeleteFileW(vcon) && DeleteFileW(other));            /* \\?\ names the files */
+    CHECK(RemoveDirectoryW(dir));
+}
 static void test_rtl_path(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -1444,6 +1515,7 @@ static void test_rtl_path(void)
         if (!ok) { printf("FAIL %ls is no file of its own (err %lu)\n", path, GetLastError()); fails++; }
         DeleteFileW(path);
     }
+    test_device_names_everywhere(tmp);
 }
 
 int main(int argc, char **argv)

@@ -35,9 +35,19 @@
 
 /* remove/_unlink delete files only (DeleteFile's rules): a directory or a read-only file is EACCES
  * (bug: Linux's remove() deleted read-only files and empty directories) */
+/* a device name ("nul", "C:\\dir\\nul", "con"; the Win32 rules, tt_path_device): the calls that change the namespace
+ * fail with EACCES (ENOENT for a missing directory) and leave a host file of that name alone (review 100 R3) */
+static bool crt_device(const char *p)
+{
+    char dev[8];
+    int k = tt_path_device(p, dev);
+    if (k) errno = k == TT_PATH_DEVICE_NODIR ? ENOENT : EACCES;
+    return k != 0;
+}
 static CDECL int u8_remove(const char *p)
 {
     if (!p) { errno = EINVAL; return -1; }
+    if (crt_device(p)) return -1;
     char *u = tt_win_to_unix(p);
     struct stat st;
     int r;
@@ -48,14 +58,23 @@ static CDECL int u8_remove(const char *p)
 }
 static CDECL int tt__wremove(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_remove(a); free(a); return r; }
 static CDECL int tt__unlink(const char *p) { return u8_remove(tt::AU(p)); }
-static CDECL int u8_rename(const char *a, const char *b) { char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r; }
+static CDECL int u8_rename(const char *a, const char *b)
+{
+    if (a && b && (crt_device(a) || crt_device(b))) return -1;
+    char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r;
+}
 static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); int r = u8_rename(x, y); free(x); free(y); return r; }
 
-static CDECL int u8_access(const char *p, int m) { char *u = tt_win_to_unix(p); int r = access(u, m & 6); free(u); return r; }
+static CDECL int u8_access(const char *p, int m)
+{
+    char dev[8];
+    if (int k = tt_path_device(p, dev)) { if (k == TT_PATH_DEVICE) return 0; errno = ENOENT; return -1; }   /* a device exists, read and write */
+    char *u = tt_win_to_unix(p); int r = access(u, m & 6); free(u); return r;
+}
 static CDECL int tt__waccess(const WCHAR *p, int m) { char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
-static CDECL int u8_mkdir(const char *p) { char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
+static CDECL int u8_mkdir(const char *p) { if (p && crt_device(p)) return -1; char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
 static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_mkdir(a); free(a); return r; }
-static CDECL int tt__rmdir(const char *p) { char *u = tt_win_to_unix(tt::AU(p)); int r = rmdir(u); free(u); return r; }
+static CDECL int tt__rmdir(const char *p) { if (p && crt_device(tt::AU(p))) return -1; char *u = tt_win_to_unix(tt::AU(p)); int r = rmdir(u); free(u); return r; }
 /* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
  * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
  * on Windows neither). (Review 100 F10: nothing set them, "D:foo" after leaving D: resolved to D:'s root.) */
@@ -1944,7 +1963,7 @@ static CDECL BOOL tt___crtIsPackagedApp(void)
 static CDECL void tt___crtCaptureCurrentContext(void *ctx) { ((void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(ctx); }
 static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
-static CDECL int tt__wrmdir(const WCHAR *p) { char *a = tt_w2u(p, -1); char *u = a ? tt_win_to_unix(a) : nullptr; int r = u ? rmdir(u) : -1; if (!u) errno = ENOENT; free(a); free(u); return r; }
+static CDECL int tt__wrmdir(const WCHAR *p) { char *a = tt_w2u(p, -1); if (a && crt_device(a)) { free(a); return -1; } char *u = a ? tt_win_to_unix(a) : nullptr; int r = u ? rmdir(u) : -1; if (!u) errno = ENOENT; free(a); free(u); return r; }
 static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
