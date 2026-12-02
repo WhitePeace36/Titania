@@ -1404,13 +1404,15 @@ static void test_deferred_termination(void)
 /* A thread that loads a host library with the plain dlopen (as host libraries do: the Vulkan loader, NSS) makes
  * system calls inside the dynamic linker under its load lock.
  * Bug: those calls were places to stop: the thread was suspended holding the load lock and the suspender's next
- * dlopen waited for good. */
+ * dlopen waited for good.
+ * Bug (N4): the same with the PC outside libc and ld.so while a dynamic-linker lock is held (the constructors of
+ * the library being loaded; here a dl_iterate_phdr callback in Titania's code): stopped there, it kept the lock. */
 static volatile LONG dl_stop, dl_loads;
 static DWORD WINAPI dl_loader(void *p)
 {
     (void)p;
     while (!dl_stop) {
-        dl_loads += p_region(4, 1);
+        dl_loads += p_region(4, 10);   /* 20000 rounds under the lock */
         for (volatile int k = 0; k < 20000; k++) { }   /* outside the linker for a while: there it can be stopped */
     }
     return 0;
@@ -1420,23 +1422,19 @@ static void test_suspend_in_dlopen(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
-#ifndef _WIN64
-    /* i386: still open. A thread is still met in the loaded library's _init now and then (the stack scan that finds
-     * the linker's frame on x86-64 does not there), so the test would hang one run in three. */
-    printf("skip: suspension inside the dynamic linker (i386: not fixed yet)\n");
-    return;
-#endif
     if (p_region(4, 1) != 1) { printf("skip: no host library to load (libanl.so.1)\n"); return; }
     CHECK(p_region(5, 0) == 1);
     dl_stop = dl_loads = 0;
     HANDLE w = CreateThread(NULL, 0, dl_watchdog, NULL, 0, NULL);
     HANDLE t = CreateThread(NULL, 0, dl_loader, NULL, 0, NULL);
     for (int k = 0; k < 500 && !dl_loads; k++) Sleep(10);
-    int bad = 0;
+    int bad = 0, stopped_late = 0;
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
     for (int i = 0; i < 800; i++) {
         if (SuspendThread(t) != 0) bad++;
+        LONG before = dl_loads;
         if (p_region(5, 0) != 1) bad++;       /* the load lock is free */
+        if (dl_loads != before) stopped_late++;   /* the suspension has taken effect: it runs no more of its loop */
         if (ResumeThread(t) != 1) bad++;
         QueryPerformanceCounter(&a);
         do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < 30);
@@ -1444,6 +1442,7 @@ static void test_suspend_in_dlopen(void)
     dl_stop = 1;
     CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
     CHECK(bad == 0 && dl_loads > 10);
+    CHECK(stopped_late == 0);
     TerminateThread(w, 0);
     CloseHandle(t); CloseHandle(w);
 }

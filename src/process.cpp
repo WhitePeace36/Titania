@@ -1642,8 +1642,58 @@ static void ret_admit(uintptr_t fn, int depth)
         if (fde_range(tgt, &tr) && tr.lo == tgt) ret_admit(tgt, depth - 1);
     }
 }
+/* The dynamic linker's own locks. A host library that calls dlopen itself (the Vulkan loader loading an ICD,
+ * NSS, gconv; Titania's own calls are no-suspend regions) holds the load lock while the new library's
+ * constructors run, and those run with the PC in that library: outside libc and ld.so, a place to stop by the
+ * rules above. Stopped there, the thread kept the lock, and the suspender's next dlopen, dlsym or
+ * dl_iterate_phdr (a GC that loads a library, an unwinder of an older libgcc) waited until the thread was resumed,
+ * which the suspender never got to: a hang that Windows does not have (its loader lock is only held for PE
+ * DLLs, whose DllMain a suspension may indeed stop). The same with the lock dl_iterate_phdr holds around its
+ * callbacks. So a thread that owns one of them is "busy" like a thread inside libc: the suspender asks again and
+ * the thread stops once it has let go (and is out of libc), which is where SuspendThread then returns.
+ * The locks are recursive pthread mutexes in ld.so's _rtld_global (the load lock, the write lock dl_iterate_phdr
+ * takes, the TLS lock, one per namespace); their owner field is the owning thread's ID. They are found by
+ * their initial state (no thread holds one while Titania starts) and the finding is checked: inside a
+ * dl_iterate_phdr callback one of them must be ours. (A false match is harmless: its "owner" word is some other
+ * field of the structure, which would have to hold this thread's ID.) Anything else (another libc) and the table stays
+ * empty: the old behaviour, a thread is stopped wherever its PC allows. */
+static pthread_mutex_t *ldso_locks[64];
+static int nldso_locks;
+static bool ldso_lock_held(pid_t tid)
+{
+    for (int i = 0; i < nldso_locks; i++) if (__atomic_load_n(&ldso_locks[i]->__data.__owner, __ATOMIC_RELAXED) == tid) return true;
+    return false;
+}
+static int ldso_locks_check(struct dl_phdr_info *, size_t, void *arg)
+{
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    int n = 0;
+    for (int i = 0; i < nldso_locks; i++) n += ldso_locks[i]->__data.__owner == me;
+    *(int *)arg = n;
+    return 1;
+}
+static void ldso_locks_init(void)
+{
+    void *g = dlsym(RTLD_DEFAULT, "_rtld_global");
+    Dl_info di; ElfW(Sym) *sym = NULL;
+    if (!g || !dladdr1(g, &di, (void **)&sym, RTLD_DL_SYMENT) || !sym || sym->st_size < sizeof(pthread_mutex_t)) return;
+    static const pthread_mutex_t fresh = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    const size_t al = alignof(pthread_mutex_t);
+    uintptr_t lo = ((uintptr_t)g + al - 1) & ~(uintptr_t)(al - 1), hi = (uintptr_t)g + sym->st_size;
+    for (uintptr_t p = lo; p + sizeof(pthread_mutex_t) <= hi && nldso_locks < (int)(sizeof ldso_locks / sizeof ldso_locks[0]); p += al)
+        if (!memcmp((const void *)p, &fresh, sizeof fresh)) ldso_locks[nldso_locks++] = (pthread_mutex_t *)p;
+    /* (every position is looked at, also inside a match: a field that happens to read 1 in front of a lock makes
+     * a false match that overlaps the real one; skipping past it lost i386's load lock) */
+    int mine = -1;
+    dl_iterate_phdr(ldso_locks_check, &mine);
+    if (mine < 1) {
+        if (nldso_locks) tt_log("the dynamic linker's locks were not recognised (%d candidates, %d held in dl_iterate_phdr): a thread may be suspended holding one\n", nldso_locks, mine);
+        nldso_locks = 0;
+    }
+}
 static void nostop_init(void)
 {
+    ldso_locks_init();
     dl_iterate_phdr(nostop_collect, NULL);
     libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
 #ifndef __x86_64__
@@ -1886,7 +1936,9 @@ extern "C" uintptr_t tt_susp_ret_take(void)
 extern "C" void tt_susp_ret_stop(void)
 {
     tt_thread *t = tt_current();
-    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 || susp_ret_probing) {
+    /* returning into code that runs under a dynamic-linker lock (malloc called by a library constructor): not here,
+     * the suspender keeps asking until the lock is free */
+    if ((__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 || susp_ret_probing) && !(nldso_locks && ldso_lock_held(t->tid))) {
         int e = errno;   /* the libc function's */
         __atomic_add_fetch(&susp_ret_stops, 1, __ATOMIC_RELAXED);
         if (tt_nosuspend > 0) tt_suspend_pending = 1;   /* (never: the handler defers inside a region itself) */
@@ -1934,7 +1986,34 @@ static bool call_before(const uint8_t *ra)
     }
     return false;
 }
-static void suspend_at_return(void *uc)
+/* The walk for a thread that holds a dynamic-linker lock (dl: ldso_lock_held): the place to stop is the return
+ * from the call that took it, dlopen or dl_iterate_phdr, into its caller. Frames are walked from the interrupted
+ * one (a constructor of the library being loaded, a dl_iterate_phdr callback) to the first run of libc and ld.so
+ * frames and past it: the first frame after that run is the caller. A constructor that itself calls dlopen
+ * (the lock is recursive) gives the inner call's return; still under the lock there, the stop is not taken
+ * (tt_susp_ret_stop) and the next request walks again from the constructor. A frame without unwind information
+ * (a constructor in hand-written code) ends the walk without a slot: the suspender then keeps asking. */
+struct dl_walk { uintptr_t pc, ra, *slot; bool started, in_run, sigframe; int frames; };
+static _Unwind_Reason_Code dl_frame(struct _Unwind_Context *uc, void *arg)
+{
+    dl_walk *w = (dl_walk *)arg;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    if (++w->frames > 64 || !ip) return _URC_END_OF_STACK;
+    if (!w->started) {
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true;
+    } else {
+        int before = 0;
+        _Unwind_GetIPInfo(uc, &before);
+        if (before) { w->sigframe = true; return _URC_END_OF_STACK; }
+    }
+    if (pc_inside_libc(ip) || in_ranges(ldso_text, nldso_text, ip)) { w->in_run = true; return _URC_NO_REASON; }
+    if (!w->in_run) return _URC_NO_REASON;
+    w->ra = ip;
+    w->slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;
+    return _URC_END_OF_STACK;
+}
+static void suspend_at_return(void *uc, bool dl)
 {
     uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
     if (!nret_adm) return;
@@ -1953,7 +2032,15 @@ static void suspend_at_return(void *uc)
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
         if (susp_ret_slot && (uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) state = 1;
-        else if (pc_inside_libc(pc)) {
+        else if (dl) {
+            dl_walk d = { pc, 0, NULL, false, false, false, 0 };
+            _Unwind_Backtrace(dl_frame, &d);
+            w.sigframe = d.sigframe; w.slot = d.slot; w.ra = d.ra; w.fn = 1;   /* (any function: no table for these) */
+            if (!w.sigframe && w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
+                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(nostop, nnostop, w.ra)
+                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
+                state = 2;
+        } else if (pc_inside_libc(pc)) {
             _Unwind_Backtrace(ret_frame, &w);
             /* a live slot of this stack; it holds the address the walk reported; that is an address behind a call
              * instruction, in code outside libc and its companions. (The second test alone said nothing: the walk
@@ -1968,7 +2055,7 @@ static void suspend_at_return(void *uc)
     tt_unwind_guard = NULL;
     if (state == 1) return;
     susp_ret_slot = NULL; susp_ret_addr = 0;   /* none, or left behind by a call that never returned */
-    if (state != 2 || !ret_admitted(w.fn)) return;
+    if (state != 2 || (!dl && !ret_admitted(w.fn))) return;
     susp_ret_addr = w.ra; susp_ret_slot = w.slot;
     *w.slot = (uintptr_t)tt_susp_ret_tramp;
 }
@@ -2021,9 +2108,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
             return;
         }
-    } else if (!force && pc_no_stop(ucv)) {
+    } else if (!force && (pc_no_stop(ucv) || ldso_lock_held(t->tid))) {
         int saved_errno = errno;
-        suspend_at_return(ucv);
+        /* (holding a dynamic-linker lock, the return from a libc call is no place to stop: the constructor that made
+         * the call goes on under the lock. The return from the dlopen is.) */
+        suspend_at_return(ucv, nldso_locks && ldso_lock_held(t->tid));
         errno = saved_errno;
         __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
@@ -2252,6 +2341,9 @@ static DWORD suspend_thread(tt_thread *t, bool locked)
  * op 1: locks and unlocks a recursive mutex that is no region arg times; the number of lookups in the table of
  *       named regions that took (0: the filter in tt_mutex_is_region kept them all away).
  * op 2: how many stops were taken at the return from a libc call; op 3: how often a thread answered "busy".
+ * op 4: loads and unloads a host library with the plain dlopen, and spends arg * 2000 loop rounds inside a
+ *       dl_iterate_phdr callback (Titania code under the dynamic linker's write lock); 1, 0: no library.
+ * op 5: the same without the spin: returns (1) only once the dynamic linker's locks are free.
  * op 10: sends known values through the return trampoline as a libc function's result, with the stop taken; the
  *       registers that did not arrive: 1 rax, 2 rdx, 4 xmm0, 8 xmm1, 16 st(0), 32 st(1) (i386: eax, edx, xmm0, st(0),
  *       st(1)); -2 on a thread that was never suspended.
@@ -2368,6 +2460,14 @@ static LONG susp_test_spin(int op, DWORD ms)
     }
     return r;
 }
+/* ops 4/5: a host library loaded with the plain dlopen (as host libraries do), and work under the dynamic linker's
+ * lock with the PC outside libc and ld.so (as a constructor of the loaded library runs) */
+static const char *dl_test_lib(void) { return "libanl.so.1"; }
+static int dl_test_spin(struct dl_phdr_info *, size_t, void *arg)
+{
+    for (DWORD k = 0, n = *(DWORD *)arg * 2000; k < n; k++) __asm__ volatile("" ::: "memory");
+    return 1;
+}
 static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -2394,6 +2494,14 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
         unsigned before = region_scans;
         for (DWORD k = 0; k < arg; k++) { pthread_mutex_lock(m); pthread_mutex_lock(m); pthread_mutex_unlock(m); pthread_mutex_unlock(m); }
         return (LONG)(region_scans - before);
+    }
+    if (op == 4 || op == 5) {
+        void *h = (dlopen)(dl_test_lib(), RTLD_NOW | RTLD_LOCAL);   /* (not the region wrapper) */
+        if (!h) return 0;
+        DWORD spin = op == 4 ? arg : 0;
+        dl_iterate_phdr(dl_test_spin, &spin);   /* its callback runs under ld.so's write lock */
+        (dlclose)(h);
+        return 1;
     }
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
