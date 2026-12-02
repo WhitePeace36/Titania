@@ -172,6 +172,7 @@ static void redraw_all(HWND h)
     u32<rw_t>("RedrawWindow")(h, nullptr, nullptr, 0x1 | 0x4 | 0x80 | 0x400 /* INVALIDATE | ERASE | ALLCHILDREN | FRAME */);
 }
 /* the window region in the surface buffer's pixels (the surface starts at the client-side frame inset) */
+extern pthread_mutex_t tt_wrgn_lock;   /* user32.cpp: w->wrgn is read by other threads' hit tests */
 static bool region_in_buffer(tt_window *w, pixman_region32_t *out)
 {
     if (!w->wrgn) return false;
@@ -179,7 +180,10 @@ static bool region_in_buffer(tt_window *w, pixman_region32_t *out)
     LONG ox, oy; tt_window_client_origin(w, &ox, &oy);
     ox -= w->client.left; oy -= w->client.top;   /* the window's origin on the screen */
     pixman_region32_init(out);
-    pixman_region32_copy(out, w->wrgn);
+    pthread_mutex_lock(&tt_wrgn_lock);
+    bool has = w->wrgn && pixman_region32_copy(out, w->wrgn);
+    pthread_mutex_unlock(&tt_wrgn_lock);
+    if (!has) { pixman_region32_fini(out); return false; }
     pixman_region32_translate(out, (int)(ox - sr.left), (int)(oy - sr.top));
     return true;
 }
@@ -212,12 +216,16 @@ static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, 
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!(w->exstyle & WS_EX_LAYERED_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* only the constant alpha changes (a fade): the compositor applies it, nothing is repainted (review 99
+     * L3: every call repainted the whole window, a fade animation each frame) */
+    bool alpha_only = w->lw_state == 1 && (flags & (LWA_ALPHA_ | LWA_COLORKEY_)) == w->lw_flags && (!(flags & LWA_COLORKEY_) || key == w->lw_key);
     /* only what the flags name changes; both start at 0 (Windows since Vista) */
     if (flags & LWA_ALPHA_) w->lw_alpha = alpha;
     if (flags & LWA_COLORKEY_) w->lw_key = key;
     w->lw_flags = (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_));
     w->lw_state = 1;
     tt_layered_compose(w);
+    if (alpha_only && w->wl && tt_wl_commit_alpha(w->wl)) return TRUE;
     redraw_all(h);
     return TRUE;
 }
@@ -297,8 +305,11 @@ static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
         if (!tt_gdi_region_get(rgn, r)) { pixman_region32_fini(r); free(r); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(rgn);
     }
-    if (w->wrgn) { pixman_region32_fini(w->wrgn); free(w->wrgn); }
+    pthread_mutex_lock(&tt_wrgn_lock);   /* another thread's hit test may be reading the old one */
+    pixman_region32_t *old = w->wrgn;
     w->wrgn = r;
+    pthread_mutex_unlock(&tt_wrgn_lock);
+    if (old) { pixman_region32_fini(old); free(old); }
     tt_layered_compose(w);
     if (w->wl) {
         pixman_region32_t in;
@@ -317,17 +328,21 @@ static int region_kind(const pixman_region32_t *r)
 static WINAPI int tt_GetWindowRgn(HWND h, HANDLE rgn)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !w->wrgn) return 0;   /* ERROR: no window region */
-    if (!tt_gdi_region_set(rgn, w->wrgn)) return 0;
-    return region_kind(w->wrgn);
+    if (!w) return 0;
+    pthread_mutex_lock(&tt_wrgn_lock);
+    int k = !w->wrgn ? 0 /* ERROR: no window region */ : tt_gdi_region_set(rgn, w->wrgn) ? region_kind(w->wrgn) : 0;
+    pthread_mutex_unlock(&tt_wrgn_lock);
+    return k;
 }
 static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !w->wrgn || !r) return 0;
-    pixman_box32_t *e = pixman_region32_extents(w->wrgn);
-    *r = { e->x1, e->y1, e->x2, e->y2 };
-    return region_kind(w->wrgn);
+    if (!w || !r) return 0;
+    pthread_mutex_lock(&tt_wrgn_lock);
+    int k = 0;
+    if (w->wrgn) { pixman_box32_t *e = pixman_region32_extents(w->wrgn); *r = { e->x1, e->y1, e->x2, e->y2 }; k = region_kind(w->wrgn); }
+    pthread_mutex_unlock(&tt_wrgn_lock);
+    return k;
 }
 /* pointer input: Titania delivers mouse and touch as window messages, not as pointer devices */
 static WINAPI BOOL tt_GetPointerDevices(UINT32 *count, void *devs) { (void)devs; if (!count) return FALSE; *count = 0; return TRUE; }

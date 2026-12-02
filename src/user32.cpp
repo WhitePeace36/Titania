@@ -1531,7 +1531,13 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_unlock(&upd_lock);
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
-    if (w->wrgn) { pixman_region32_fini(w->wrgn); free(w->wrgn); w->wrgn = nullptr; }
+    if (w->wrgn) {
+        extern pthread_mutex_t tt_wrgn_lock;
+        pthread_mutex_lock(&tt_wrgn_lock);
+        pixman_region32_t *r = w->wrgn; w->wrgn = nullptr;
+        pthread_mutex_unlock(&tt_wrgn_lock);
+        pixman_region32_fini(r); free(r);
+    }
     { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
     { extern void tt_gdi_window_destroyed(tt_window *); tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
@@ -5979,10 +5985,15 @@ static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti) { (void)h; memset((uint8
 /* hit-testing: window rects are screen coordinates for top-level windows and parent-client ones for children */
 static bool pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 /* p (in the coordinates of c's rect) is on window c: inside its rect and its window region (SetWindowRgn) */
+pthread_mutex_t tt_wrgn_lock = PTHREAD_MUTEX_INITIALIZER;   /* w->wrgn: replaced by SetWindowRgn while other threads hit-test */
 static bool on_window(tt_window *c, POINT p)
 {
     if (!pt_in(c->rect, p)) return false;
-    return !c->wrgn || pixman_region32_contains_point(c->wrgn, p.x - c->rect.left, p.y - c->rect.top, nullptr);
+    if (!__atomic_load_n(&c->wrgn, __ATOMIC_RELAXED)) return true;
+    pthread_mutex_lock(&tt_wrgn_lock);
+    bool in = !c->wrgn || pixman_region32_contains_point(c->wrgn, p.x - c->rect.left, p.y - c->rect.top, nullptr);
+    pthread_mutex_unlock(&tt_wrgn_lock);
+    return in;
 }
 static bool is_groupbox(tt_window *w)
 {
