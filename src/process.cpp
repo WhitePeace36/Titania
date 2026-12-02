@@ -1707,6 +1707,44 @@ static void ldso_locks_init(void)
         nldso_locks = 0;
     }
 }
+/* Is the unwinder's frame lookup free of locks? libgcc 13 and later keep registered frames (a JIT's, Mesa's LLVM)
+ * in a lock-free table; older ones take object_mutex there, and a handler that interrupts its holder would wait
+ * for good. The libgcc_s in use is known by the newest version node it defines (GCC_13.0.0 and later); an
+ * unwinder linked in statically is the compiler's own. (Review 82 R2: only glibc's side was checked.) */
+static int gcc_verdef_max;
+static int gcc_verdef_scan(struct dl_phdr_info *info, size_t, void *)
+{
+    const char *n = info->dlpi_name ? info->dlpi_name : "", *b = strrchr(n, '/'); b = b ? b + 1 : n;
+    if (strncmp(b, "libgcc_s.so", 11)) return 0;
+    const ElfW(Dyn) *dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++) if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 1;
+    const char *strtab = NULL; const ElfW(Verdef) *vd = NULL; size_t nvd = 0;
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = d->d_un.d_ptr; if (v < info->dlpi_addr) v += info->dlpi_addr;
+        if (d->d_tag == DT_STRTAB) strtab = (const char *)v;
+        if (d->d_tag == DT_VERDEF) vd = (const ElfW(Verdef) *)v;
+        if (d->d_tag == DT_VERDEFNUM) nvd = d->d_un.d_val;
+    }
+    for (size_t i = 0; vd && strtab && i < nvd && i < 256; i++) {
+        const ElfW(Verdaux) *a = (const ElfW(Verdaux) *)((const char *)vd + vd->vd_aux);
+        int major = 0;
+        if (sscanf(strtab + a->vda_name, "GCC_%d.", &major) == 1 && major > gcc_verdef_max) gcc_verdef_max = major;
+        if (!vd->vd_next) break;
+        vd = (const ElfW(Verdef) *)((const char *)vd + vd->vd_next);
+    }
+    return 1;
+}
+static bool unwinder_lock_free(void)
+{
+    Dl_info di = {};
+    if (!dladdr((void *)_Unwind_Backtrace, &di) || !di.dli_fname) return false;
+    const char *b = strrchr(di.dli_fname, '/'); b = b ? b + 1 : di.dli_fname;
+    if (strncmp(b, "libgcc_s.so", 11)) return __GNUC__ >= 13;   /* (static libgcc_eh: this compiler's) */
+    gcc_verdef_max = 0;
+    dl_iterate_phdr(gcc_verdef_scan, NULL);
+    return gcc_verdef_max >= 13;
+}
 static void nostop_init(void)
 {
     ldso_locks_init();
@@ -1772,6 +1810,7 @@ static void nostop_init(void)
     sscanf(gnu_get_libc_version(), "%d.%d", &glibc_major, &glibc_minor);
     if (shadow_stack) tt_log("shadow stacks are on: SuspendThread does not stop threads at the return from libc calls\n");
     else if (glibc_major < 2 || (glibc_major == 2 && glibc_minor < 35)) { }   /* its unwinder's lookup takes a lock */
+    else if (!unwinder_lock_free()) tt_log("libgcc older than 13: SuspendThread does not stop threads at the return from libc calls\n");
     else for (const char *name : { "malloc", "calloc", "realloc", "free", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc",
                            "malloc_usable_size", "memset", "memcpy", "memmove", "mempcpy", "memcmp", "bcmp", "memchr", "memrchr",
                            "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
@@ -1781,6 +1820,8 @@ static void nostop_init(void)
     }
     libc_exports = NULL; nlibc_exports = 0;
     free(tab);
+    /* (review 82 R3: a libc where the table collapses to a handful of entries is noticed; 46 on glibc 2.44 x86-64) */
+    if (tt_debug) tt_log("suspend: %d functions whose return is a place to stop, %d dynamic-linker locks\n", nret_adm, nldso_locks);
 }
 static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc) { for (int i = 0; i < n; i++) if (pc >= r[i].lo && pc < r[i].hi) return true; return false; }
 #ifdef __x86_64__
