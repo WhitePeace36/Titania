@@ -3,8 +3,8 @@
  * ACLs, and the ETW entry points programs call unconditionally.
  *
  * The process runs as one desktop user: a per-machine user SID S-1-5-21-a-b-c-1000 derived from
- * /etc/machine-id, the usual default groups, and UAC's filtered administrator token by default or the
- * elevated one for programs that ask for it (see tt_elevated). Tokens are objects with their own
+ * /etc/machine-id, the usual default groups, and an elevated administrator's token (the default, like
+ * Proton) or with TITANIA_UAC=1 UAC's filtered one (see tt_elevated). Tokens are objects with their own
  * privilege state: duplicates are independent, threads impersonate with real token objects.
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
@@ -34,17 +34,25 @@ static DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g)
 #define ERROR_NO_TOKEN 1008
 #endif
 
-/* UAC as on Windows for a member of Administrators: programs start with the filtered token (Administrators
- * for deny only, medium integrity, the standard privileges); a program whose manifest asks for
- * requireAdministrator or highestAvailable, a "runas" child (ShellExecute) and a 32-bit installer without
- * a requestedExecutionLevel (UAC's installer detection: "setup", "install", "update" in the file name)
- * start elevated, and an elevated process's children inherit its token. Windows shows a consent prompt
- * (ShellExecute) or fails CreateProcess with ERROR_ELEVATION_REQUIRED; with no security boundary between
- * the processes of one Linux user, Titania approves every request (CreateProcess too, as Wine does).
- * __COMPAT_LAYER=RunAsInvoker keeps the manifest's request from elevating, as on Windows.
- * TITANIA_UAC=0 turns UAC off: every process runs elevated (Proton's old default). */
-static bool uac_off(void) { const char *u = getenv("TITANIA_UAC"); return u && !strcmp(u, "0"); }
-bool tt_elevated = uac_off();
+/* Two modes (decision 28 of the out-of-process COM review):
+ *  - default (TITANIA_UAC unset or 0): like Proton, programs run as an elevated administrator; launchers,
+ *    installers and anti-cheat setups insist on it and Wine-based environments always granted it.
+ *  - TITANIA_UAC=1: UAC as on Windows for a member of Administrators: programs start with the filtered
+ *    token (Administrators for deny only, medium integrity, the standard privileges); a program whose
+ *    manifest asks for requireAdministrator or highestAvailable, a "runas" child (ShellExecute) and a
+ *    32-bit installer without a requestedExecutionLevel (UAC's installer detection: "setup", "install",
+ *    "update" in the file name) start elevated. Windows shows a consent prompt (ShellExecute) or fails
+ *    CreateProcess with ERROR_ELEVATION_REQUIRED; with no security boundary between the processes of one
+ *    Linux user, Titania approves every request (CreateProcess too, as Wine does).
+ * In both modes a child gets its parent's token unless it is elevated as above, Explorer (COM's
+ * ShellWindows, how Chromium and WebView2 start a program "as the user") runs with the filtered token, the
+ * builtin msiexec always runs elevated (the Installer service's custom actions), and the compatibility
+ * layers decide per program as on Windows: AppCompatFlags\Layers (HKCU, then HKLM; the value named after
+ * the program's path) or __COMPAT_LAYER holding RUNASADMIN elevates it, RUNASINVOKER keeps a manifest from
+ * elevating it and, in the default mode, starts a program not started by another Titania process with
+ * the filtered token (as Explorer on Windows would). */
+static bool uac_on(void) { const char *u = getenv("TITANIA_UAC"); return u && *u && strcmp(u, "0"); }
+bool tt_elevated = !uac_on();
 __thread bool tt_spawn_elevate;
 __thread bool tt_spawn_deelevate;
 
@@ -66,19 +74,49 @@ int tt_manifest_run_level(const char *m, size_t len)
     if (!x.compare(v, 16, "highestavailable")) return 1;
     return 0;
 }
-/* whether the program starting in this process is elevated (process.cpp, once the main image is mapped,
- * before any of its code or DLL entry point runs): see the comment at tt_elevated */
-void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len)
+/* the compatibility layers of the program at win_path: __COMPAT_LAYER and AppCompatFlags\Layers, lower case */
+static std::string compat_layers(const WCHAR *win_path)
 {
-    if (tt_elevated) return;                                /* UAC off, or an elevated parent / runas */
     char cl[256] = "";                                      /* the Windows environment (a child's is its parent's block) */
     typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
     DWORD n = ((gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA"))("__COMPAT_LAYER", cl, sizeof cl);
     std::string layer = n && n < sizeof cl ? cl : "";
+    if (win_path && *win_path) {
+        typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+        rgv_t rgv = (rgv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+        static const char key[] = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+        WCHAR k[sizeof key];
+        for (size_t i = 0; i < sizeof key; i++) k[i] = (WCHAR)key[i];
+        const HANDLE roots[2] = { (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ };
+        for (HANDLE r : roots) {
+            WCHAR v[512]; DWORD bytes = sizeof v;
+            if (rgv && !rgv(r, k, win_path, 0x2 /* RRF_RT_REG_SZ */, nullptr, v, &bytes)) {
+                for (const WCHAR *p = v; *p; p++) layer += (char)(*p < 128 ? *p : '_');
+                break;
+            }
+        }
+    }
     for (char &c : layer) c = (char)tolower((unsigned char)c);
-    if (layer.find("runasinvoker") != std::string::npos) return;
+    return layer;
+}
+/* whether the program starting in this process is elevated (process.cpp, once the main image is mapped,
+ * before any of its code or DLL entry point runs): see the comment at tt_elevated */
+void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len)
+{
+    std::string layer = compat_layers(win_path);
+    bool invoker = layer.find("runasinvoker") != std::string::npos, admin = layer.find("runasadmin") != std::string::npos;
+    extern void tt_token_refresh_elevation(void);
+    if (tt_elevated) {                                      /* the default mode, an elevated parent or runas */
+        if (invoker && !tt_spawn_info && !uac_on()) {       /* the per-program switch to the user's token */
+            TT_TRACE("UAC: RunAsInvoker: the program starts with the filtered token\n");
+            tt_elevated = false;
+            tt_token_refresh_elevation();
+        }
+        return;
+    }
+    if (invoker) return;
     int level = tt_manifest_run_level(manifest, len);
-    bool elevate = level >= 1 || layer.find("runasadmin") != std::string::npos;
+    bool elevate = level >= 1 || admin;
     if (level < 0 && !TT_64 && win_path) {                  /* installer detection: 32-bit programs without a level */
         const WCHAR *b = win_path;
         for (const WCHAR *p = win_path; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
@@ -89,7 +127,14 @@ void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len
     if (!elevate) return;
     TT_TRACE("UAC: the program starts elevated (run level %d)\n", level);
     tt_elevated = true;
+    tt_token_refresh_elevation();
+}
+/* the builtin msiexec: elevated in either mode */
+void tt_token_elevate_process(void)
+{
+    if (tt_elevated) return;
     extern void tt_token_refresh_elevation(void);
+    tt_elevated = true;
     tt_token_refresh_elevation();
 }
 

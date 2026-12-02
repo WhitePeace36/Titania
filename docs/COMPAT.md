@@ -134,8 +134,8 @@ What changed for them:
    loader for programs with a large payload appended (4Classic's 1.6 GiB setup did not start in the
    32-bit runtime).
    What does not, in the order a program meets it:
-   - Elevated hosts: fixed (topic 103). Programs now start with UAC's filtered token as on Windows,
-     so WebView2 starts its browser directly; an elevated host (a `requireAdministrator` program)
+   - Elevated hosts: fixed (topic 103). Programs still run elevated by default (`TITANIA_UAC=1`
+     gives UAC's filtered token, so WebView2 starts its browser directly); an elevated host
      takes Chromium's de-elevation path through Explorer (`CLSID_ShellWindows`, out-of-process
      COM, `IShellDispatch2::ShellExecute`), which the builtin `explorer.exe` serves
      (`tests/comlocal.c` runs that sequence). The controller itself was not re-probed.

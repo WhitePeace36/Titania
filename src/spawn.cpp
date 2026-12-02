@@ -181,7 +181,7 @@ void tt_spawn_child_init(void)
     close(fd);
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
-    if (tt_spawn_info->flags & TT_SPAWN_ELEVATED) tt_elevated = true;
+    tt_elevated = (tt_spawn_info->flags & TT_SPAWN_ELEVATED) != 0;   /* the parent's token (or Explorer's filtered one) in either mode */
     if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
 

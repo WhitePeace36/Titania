@@ -1460,6 +1460,11 @@ static ustr package_arg(const ustr &a)
 
 int tt_msiexec_main(void)
 {
+    /* Windows' Installer service runs per-machine installs and deferred custom actions as SYSTEM: custom
+     * actions that install services or check for administrator rights need the elevated token, whoever
+     * started msiexec (review 103 F5) */
+    extern void tt_token_elevate_process(void);
+    tt_token_elevate_process();
     ustr cl = wz(tt_cmdline_w);
     std::vector<ustr> args = split_args(cl);
     if (!args.empty()) args.erase(args.begin());   /* the program */

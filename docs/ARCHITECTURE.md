@@ -1364,13 +1364,19 @@ with `-Embedding`. The running object table is published the same way (`com/rot/
 name. `explorer.exe` is a builtin program serving `CLSID_ShellWindows` for the de-elevation path of
 Chromium/WebView2 (`IShellDispatch2::ShellExecute` from Explorer's token).
 
-**Tokens and UAC** (`src/security.cpp`). As on Windows for an administrator, programs start with UAC's
-filtered token (medium integrity, Administrators for deny only). A `requireAdministrator` or
-`highestAvailable` manifest, ShellExecute `runas`, and UAC's installer detection (32-bit, no run level,
-"setup/install/update" in the name) start a program elevated, and an elevated process's children
-inherit it. Every request is approved (no consent UI: one Linux user's processes share no security
-boundary); CreateProcess elevates too, where Windows fails with `ERROR_ELEVATION_REQUIRED`.
-`__COMPAT_LAYER=RunAsInvoker` keeps a manifest from elevating; `TITANIA_UAC=0` runs everything elevated.
+**Tokens and UAC** (`src/security.cpp`). By default programs run as an elevated administrator, like
+Proton (launchers, installers and anti-cheat setups expect it). `TITANIA_UAC=1` models UAC as on Windows
+for an administrator: programs start with the filtered token (medium integrity, Administrators for deny
+only); a `requireAdministrator` or `highestAvailable` manifest, ShellExecute `runas`, and UAC's installer
+detection (32-bit, no run level, "setup/install/update" in the name) start a program elevated. In both
+modes a child inherits its parent's token unless it is elevated so, Explorer (the de-elevation path
+Chromium/WebView2 take) runs filtered, the builtin `msiexec` always runs elevated (the Installer service's
+custom actions), and the compatibility layers work per program as on Windows: `HKCU`/`HKLM\Software\
+Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers` (value = the program's path) or
+`__COMPAT_LAYER` with `RUNASADMIN` elevates; `RUNASINVOKER` keeps a manifest from elevating and, in the
+default mode, starts a top-level program with the filtered token. Every request is approved (no consent
+UI: one Linux user's processes share no security boundary); CreateProcess elevates too, where Windows
+fails with `ERROR_ELEVATION_REQUIRED`.
 
 **MMDevAPI/WASAPI** sits on a small sound-server interface (`src/audio_be.h`) with two
 implementations, so everything above it (winmm, XAudio2) is backend-neutral:
