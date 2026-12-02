@@ -864,7 +864,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         if (remote) {
             tt_object *ro = href.get(), *p = ro->u.thread.proc;
             o->ExitStatus = __atomic_load_n(&ro->u.thread.ended, __ATOMIC_ACQUIRE) ? (LONG)ro->u.thread.exit_code : 0x103;
-            o->TebBaseAddress = (void *)(uintptr_t)p->u.process.shared->main_teb;   /* (the other runtime's: its low 32 bits) */
+            o->TebBaseAddress = tt_rthread_teb(ro);   /* (the other runtime's: its low 32 bits) */
             o->UniqueProcess = (ULONG_PTR)p->u.process.pid; o->UniqueThread = (ULONG_PTR)ro->u.thread.tid;
         } else {
             o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;

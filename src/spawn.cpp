@@ -789,6 +789,12 @@ static uint32_t rthread_state_wait(tt_object *t)
     }
     return __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
 }
+/* its TEB address (the child publishes it as the thread starts, before the start wait) */
+void *tt_rthread_teb(tt_object *t)
+{
+    if (!__atomic_load_n(&t->u.thread.proc->u.process.shared->main_teb, __ATOMIC_ACQUIRE)) rthread_state_wait(t);
+    return (void *)(uintptr_t)__atomic_load_n(&t->u.thread.proc->u.process.shared->main_teb, __ATOMIC_ACQUIRE);
+}
 DWORD tt_rthread_suspend(tt_object *t, bool resume)
 {
     tt_object *p = t->u.thread.proc;

@@ -747,6 +747,10 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags);   /* child: an in
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
 void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a section handle (0: unrestricted) */
 DWORD tt_handle_access(HANDLE h);
+/* DOS device names in a Win32 path ("NUL", "C:\\dir\\nul", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp) */
+#define TT_PATH_DEVICE 1
+#define TT_PATH_DEVICE_NODIR 2                 /* a device name in a directory that does not exist */
+int tt_path_device(const char *win_path, char dev[8]);
 /* process handles: the granted rights with TT_PROCESS_ACCESS_TRACKED (0: unrestricted, e.g. CreateProcess's handle) */
 #define TT_PROCESS_ACCESS_TRACKED 0x08000000u
 DWORD tt_process_rights(DWORD access);       /* a requested mask with the generic rights mapped (spawn.cpp) */
@@ -871,6 +875,7 @@ static inline bool tt_thread_obj_remote(const tt_object *o) { return !o->u.threa
 DWORD tt_rthread_suspend(tt_object *o, bool resume);
 BOOL tt_rthread_context(tt_object *o, CONTEXT *c, bool set);
 BOOL tt_rthread_terminate(tt_object *o, DWORD code);
+void *tt_rthread_teb(tt_object *o);
 /* the child side (process.cpp), called by the handle broker on a native thread: 0 or a Win32 error */
 DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out);
 enum { TT_MT_SUSPEND = 1, TT_MT_RESUME, TT_MT_GETCTX, TT_MT_SETCTX, TT_MT_TERMINATE };
