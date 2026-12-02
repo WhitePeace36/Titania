@@ -2963,6 +2963,13 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     else {
         tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread: its task in that process */
+            uint64_t ut = 0, kt = 0, start = 0;
+            char path[80]; snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)o->u.thread.proc->u.process.pid, (unsigned)o->u.thread.tid);
+            bool alive = o->u.thread.tid && proc_stat_times(path, &ut, &kt, &start);
+            put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+            return TRUE;
+        }
         tid = (DWORD)__atomic_load_n(&o->u.thread.t->tid, __ATOMIC_ACQUIRE);
         if (tid == (DWORD)syscall(SYS_gettid)) self = true;
     }

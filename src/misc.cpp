@@ -1118,10 +1118,10 @@ static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set); return tt_thread_context(h, (CONTEXT *)c, true); }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
-    (void)a;
     extern HANDLE tt_spawn_open(DWORD pid);
     HANDLE h = pid ? tt_spawn_open(pid) : NULL;   /* our own pid gets a real handle too, as on Windows */
     if (h && i) tt_handle_set_flags(h, 1, 1);
+    if (h) tt_handle_set_access(h, tt_process_rights(a));   /* the rights asked for (bug: every handle could do everything) */
     if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* what Windows returns for a process that does not exist */
     return h;
 }

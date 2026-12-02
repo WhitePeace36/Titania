@@ -39,6 +39,7 @@ typedef LONG NTSTATUS_;
 constexpr NTSTATUS_ ST_SUCCESS = 0, ST_BUFFER_OVERFLOW = (NTSTATUS_)0x80000005, ST_NO_MORE_FILES = (NTSTATUS_)0x80000006,
     ST_NO_MORE_ENTRIES = (NTSTATUS_)0x8000001A, ST_UNSUCCESSFUL = (NTSTATUS_)0xC0000001, ST_NOT_IMPLEMENTED = (NTSTATUS_)0xC0000002,
     ST_INVALID_INFO_CLASS = (NTSTATUS_)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, ST_INVALID_HANDLE = (NTSTATUS_)0xC0000008,
+    ST_OBJECT_TYPE_MISMATCH = (NTSTATUS_)0xC0000024,
     ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_NO_SUCH_FILE = (NTSTATUS_)0xC000000F, ST_INVALID_DEVICE_REQUEST = (NTSTATUS_)0xC0000010,
     ST_NO_MEMORY = (NTSTATUS_)0xC0000017, ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023,
     ST_OBJECT_NAME_INVALID = (NTSTATUS_)0xC0000033, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS_)0xC0000034, ST_OBJECT_NAME_COLLISION = (NTSTATUS_)0xC0000035,
@@ -752,6 +753,14 @@ static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
 }
 static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
+    /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
+     * opened with SYNCHRONIZE only could query) */
+    if (h != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref r = tt::handle(h, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+        if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return ST_ACCESS_DENIED;
+    }
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
     switch (cls) {
@@ -839,7 +848,12 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) return ST_INVALID_HANDLE;
+    bool remote = !t && href && tt_thread_obj_remote(href.get());   /* a child's primary thread */
+    if (!t && !remote) {
+        tt::Ref any = tt::handle(h, 0);
+        return any && h != (HANDLE)(LONG_PTR)-1 ? ST_OBJECT_TYPE_MISMATCH : ST_INVALID_HANDLE;
+    }
+    if (remote && cls != 0) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
@@ -847,9 +861,16 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         if (!need(sizeof(TBI))) return ST_INFO_LENGTH_MISMATCH;
         TBI *o = (TBI *)b;
         memset(o, 0, sizeof *o);
-        o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
-        o->TebBaseAddress = t->teb;
-        o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)tt_thread_id(t);
+        if (remote) {
+            tt_object *ro = href.get(), *p = ro->u.thread.proc;
+            o->ExitStatus = __atomic_load_n(&ro->u.thread.ended, __ATOMIC_ACQUIRE) ? (LONG)ro->u.thread.exit_code : 0x103;
+            o->TebBaseAddress = (void *)(uintptr_t)p->u.process.shared->main_teb;   /* (the other runtime's: its low 32 bits) */
+            o->UniqueProcess = (ULONG_PTR)p->u.process.pid; o->UniqueThread = (ULONG_PTR)ro->u.thread.tid;
+        } else {
+            o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
+            o->TebBaseAddress = t->teb;
+            o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)tt_thread_id(t);
+        }
         int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;

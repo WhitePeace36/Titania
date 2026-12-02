@@ -59,6 +59,10 @@ static DWORD WINAPI ut_lookups(void *p)
         InterlockedIncrement(&ut_count);
     }
 }
+static DWORD WINAPI ct_late_exit(void *p) { (void)p; Sleep(400); ExitProcess(21); }
+/* where a parent sends the primary thread of a CREATE_SUSPENDED child with SetThreadContext */
+static int WINAPI ct_alt_entry(void *peb) { (void)peb; ExitProcess(61); }
+static void ct_alt_rip(void) { ExitProcess(62); }
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
@@ -230,6 +234,17 @@ static int child(int argc, wchar_t **argv)
         if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof ids, &rl) || ids.n != 1 || ids.listed != 1 || ids.pid[0] != GetCurrentProcessId()) return 94;
         TerminateJobObject(job, 77);
         return 95;
+    }
+    if (!wcscmp(mode, L"tid")) return (int)GetCurrentThreadId();   /* the parent compares it with dwThreadId */
+    if (!wcscmp(mode, L"ctmainexit")) {   /* the primary thread ends first, the process later */
+        CreateThread(NULL, 0, ct_late_exit, NULL, 0, NULL);
+        ExitThread(17);
+    }
+    if (!wcscmp(mode, L"spin") && argc > 3) {   /* counts in a named section until stopped */
+        HANDLE m = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, argv[3]);
+        volatile LONG *c = m ? (volatile LONG *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 4096) : NULL;
+        if (!c) return 90;
+        for (;;) InterlockedIncrement(c);
     }
     if (!wcscmp(mode, L"envcheck")) { WCHAR v[64] = L""; GetEnvironmentVariableW(L"TT_SPAWN_TEST", v, 64); return !wcscmp(v, L"wide") ? 7 : 8; }
     return 99;
@@ -2017,6 +2032,203 @@ static void test_ntqip_other(void)
     CHECK(DeleteFileW(other));
 }
 
+/* The thread handle CreateProcess returns is the child's primary thread (bug: it was the process object: waits on it
+ * waited for the process, dwThreadId was the process id, and of the thread calls only ResumeThread worked). */
+static void test_child_thread(void)
+{
+    LONG (WINAPI *nqit)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    LONG (WINAPI *nqip)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    PROCESS_INFORMATION pi; DWORD code = 0;
+    /* its id is the id the child's primary thread has */
+    CHECK(spawn(L"tid", 0, NULL, NULL, NULL, &pi));
+    CHECK(pi.dwThreadId != 0 && pi.dwThreadId != pi.dwProcessId);
+    CHECK(GetThreadId(pi.hThread) == pi.dwThreadId);
+    CHECK(WaitForSingleObject(pi.hThread, 20000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == pi.dwThreadId);
+    CHECK(GetExitCodeThread(pi.hThread, &code) && code == pi.dwThreadId);   /* the process code when it ends with the process */
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+
+    /* the thread ends before the process: its handle is signalled then, with its own exit code */
+    CHECK(spawn(L"ctmainexit", 0, NULL, NULL, NULL, &pi));
+    CHECK(WaitForSingleObject(pi.hThread, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(pi.hThread, &code) && code == 17);
+    CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);              /* the worker still runs */
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 21);
+    CHECK(GetExitCodeThread(pi.hThread, &code) && code == 17);
+    CHECK(ResumeThread(pi.hThread) == 0);                                    /* ended: as for a thread of ours */
+    CHECK(SuspendThread(pi.hThread) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+
+    /* CREATE_SUSPENDED: the thread waits at RtlUserThreadStart with the entry point and the PEB */
+    DeleteFileW(L"spawn_ct_touched");
+    CHECK(spawn(L"touch spawn_ct_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+    CHECK(GetThreadId(pi.hThread) == pi.dwThreadId && pi.dwThreadId != pi.dwProcessId);
+    CHECK(WaitForSingleObject(pi.hThread, 0) == WAIT_TIMEOUT);
+    CHECK(GetExitCodeThread(pi.hThread, &code) && code == STILL_ACTIVE);
+    struct { LONG st; void *teb; ULONG_PTR pid, tid, aff; LONG pr, bpr; } tbi; ULONG rl = 0;
+    memset(&tbi, 0xCC, sizeof tbi);
+    CHECK(nqit(pi.hThread, 0, &tbi, sizeof tbi, &rl) == 0 && rl == sizeof tbi);
+    CHECK(tbi.st == 0x103 && tbi.pid == pi.dwProcessId && tbi.tid == pi.dwThreadId && tbi.teb != NULL);
+    CHECK(GetProcessIdOfThread(pi.hThread) == pi.dwProcessId);
+    FILETIME ft[4]; CHECK(GetThreadTimes(pi.hThread, &ft[0], &ft[1], &ft[2], &ft[3]) && (ft[0].dwLowDateTime || ft[0].dwHighDateTime));
+    /* NtQueryInformationProcess on a thread handle (bug: it answered for the calling process) */
+    { BYTE pbi[64]; CHECK(nqip(pi.hThread, 0, pbi, sizeof(void *) * 6, &rl) == (LONG)0xC0000024); }   /* STATUS_OBJECT_TYPE_MISMATCH */
+    CHECK(ResumeThread(pi.hProcess) == (DWORD)-1 && GetLastError() == ERROR_INVALID_HANDLE);   /* (it used to resume the child) */
+    CONTEXT ctx; memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(pi.hThread, &ctx));
+    BYTE *base = (BYTE *)GetModuleHandleW(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    ULONG_PTR entry = (ULONG_PTR)(base + nt->OptionalHeader.AddressOfEntryPoint);   /* the same image, at the same base */
+#ifdef _WIN64
+    CHECK(ctx.Rcx == entry && ctx.Rdx != 0 && ctx.Rip != 0 && ctx.Rsp != 0 && (ctx.Rsp & 15) == 8);
+    /* (Rip is the child's RtlUserThreadStart: not comparable with ours, the runtime is mapped at another address in
+     * every process) */
+    CHECK(ctx.Rip < (ULONG_PTR)base || ctx.Rip >= (ULONG_PTR)base + nt->OptionalHeader.SizeOfImage);
+#else
+    CHECK(ctx.Eax == entry && ctx.Ebx != 0 && ctx.Eip != 0 && ctx.Esp != 0);
+#endif
+    CHECK(SuspendThread(pi.hThread) == 1);   /* the start suspension counts */
+    CHECK(ResumeThread(pi.hThread) == 2);
+    /* another entry point: the program does not run, the replacement does */
+#ifdef _WIN64
+    ctx.Rcx = (ULONG_PTR)ct_alt_entry;
+#else
+    ctx.Eax = (ULONG_PTR)ct_alt_entry;
+#endif
+    ctx.ContextFlags = CONTEXT_INTEGER;
+    CHECK(SetThreadContext(pi.hThread, &ctx));
+    CONTEXT back; memset(&back, 0, sizeof back); back.ContextFlags = CONTEXT_FULL;
+#ifdef _WIN64
+    CHECK(GetThreadContext(pi.hThread, &back) && back.Rcx == (ULONG_PTR)ct_alt_entry && back.Rip == ctx.Rip);
+#else
+    CHECK(GetThreadContext(pi.hThread, &back) && back.Eax == (ULONG_PTR)ct_alt_entry && back.Eip == ctx.Eip);
+#endif
+    CHECK(ResumeThread(pi.hThread) == 1);
+    CHECK(ResumeThread(pi.hThread) == 0);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 61);
+    CHECK(WaitForSingleObject(pi.hThread, 5000) == WAIT_OBJECT_0);
+    CHECK(GetFileAttributesW(L"spawn_ct_touched") == INVALID_FILE_ATTRIBUTES);
+    CloseHandle(pi.hProcess);   /* the thread handle is its own: it still works */
+    CHECK(GetExitCodeThread(pi.hThread, &code) && code == 61);
+    CloseHandle(pi.hThread);
+
+    /* another instruction pointer */
+    CHECK(spawn(L"touch spawn_ct_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+    memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(pi.hThread, &ctx));
+#ifdef _WIN64
+    ctx.Rip = (ULONG_PTR)ct_alt_rip;
+#else
+    ctx.Eip = (ULONG_PTR)ct_alt_rip;
+#endif
+    CHECK(SetThreadContext(pi.hThread, &ctx));
+    CloseHandle(pi.hThread);   /* closing the thread handle resumes nothing */
+    CHECK(ResumeThread(pi.hThread) == (DWORD)-1 && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(WaitForSingleObject(pi.hProcess, 300) == WAIT_TIMEOUT);
+    TerminateProcess(pi.hProcess, 3);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hProcess);
+    CHECK(spawn(L"touch spawn_ct_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+    memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(pi.hThread, &ctx));
+#ifdef _WIN64
+    ctx.Rip = (ULONG_PTR)ct_alt_rip;
+#else
+    ctx.Eip = (ULONG_PTR)ct_alt_rip;
+#endif
+    CHECK(SetThreadContext(pi.hThread, &ctx));
+    CHECK(ResumeThread(pi.hThread) == 1);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 62);
+    CHECK(GetFileAttributesW(L"spawn_ct_touched") == INVALID_FILE_ATTRIBUTES);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+
+    /* TerminateThread before it ran: the process ends with that code */
+    CHECK(spawn(L"touch spawn_ct_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+    CHECK(TerminateThread(pi.hThread, 44));
+    CHECK(WaitForSingleObject(pi.hThread, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(pi.hThread, &code) && code == 44);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 44);
+    CHECK(GetFileAttributesW(L"spawn_ct_touched") == INVALID_FILE_ATTRIBUTES);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+
+    /* a running thread: SuspendThread stops it, its context can be read, ResumeThread lets it go on, TerminateThread
+     * ends it (and with it the process: it was the only thread) */
+    {
+        WCHAR name[64]; swprintf(name, 64, L"Local\\tt_ct_spin_%lu", GetCurrentProcessId());
+        HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, name);
+        volatile LONG *cnt = m ? (volatile LONG *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 4096) : NULL;
+        CHECK(cnt != NULL);
+        WCHAR args[96]; swprintf(args, 96, L"spin %ls", name);
+        if (cnt && spawn(args, 0, NULL, NULL, NULL, &pi)) {
+            for (int i = 0; i < 2000 && *cnt < 1000; i++) Sleep(5);
+            CHECK(*cnt >= 1000);
+            CHECK(SuspendThread(pi.hThread) == 0);
+            LONG a = *cnt; Sleep(100);
+            CHECK(*cnt == a);                                              /* stopped */
+            CHECK(SuspendThread(pi.hThread) == 1);
+            memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_FULL;
+            CHECK(GetThreadContext(pi.hThread, &ctx));
+#ifdef _WIN64
+            CHECK(ctx.Rip != 0 && ctx.Rsp != 0);
+#else
+            CHECK(ctx.Eip != 0 && ctx.Esp != 0);
+#endif
+            CHECK(SetThreadContext(pi.hThread, &ctx));                     /* the same registers back */
+            CHECK(ResumeThread(pi.hThread) == 2);
+            Sleep(50); CHECK(*cnt == a);
+            CHECK(ResumeThread(pi.hThread) == 1);
+            for (int i = 0; i < 400 && *cnt == a; i++) Sleep(5);
+            CHECK(*cnt != a);                                              /* runs again */
+            CHECK(WaitForSingleObject(pi.hThread, 0) == WAIT_TIMEOUT);
+            CHECK(TerminateThread(pi.hThread, 55));
+            CHECK(WaitForSingleObject(pi.hThread, 20000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeThread(pi.hThread, &code) && code == 55);
+            CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 55);
+            CHECK(TerminateThread(pi.hThread, 56));                        /* ended already: nothing changes */
+            CHECK(GetExitCodeThread(pi.hThread, &code) && code == 55);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+        if (cnt) UnmapViewOfFile((void *)cnt);
+        if (m) CloseHandle(m);
+    }
+
+    /* process handles have the rights they were opened with (bug: a SYNCHRONIZE handle could query and terminate) */
+    CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+    {
+        HANDLE syn = OpenProcess(SYNCHRONIZE, FALSE, pi.dwProcessId), q = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pi.dwProcessId), d = NULL;
+        BYTE pbi[64];
+        CHECK(syn && q);
+        SetLastError(0); CHECK(!GetExitCodeProcess(syn, &code) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(nqip(syn, 0, pbi, sizeof(void *) * 6, &rl) == (LONG)0xC0000022);
+        SetLastError(0); CHECK(!TerminateProcess(syn, 9) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(GetExitCodeProcess(q, &code) && code == STILL_ACTIVE);              /* QUERY_INFORMATION brings the LIMITED right */
+        CHECK(nqip(q, 0, pbi, sizeof(void *) * 6, &rl) == 0);
+        SetLastError(0); CHECK(!TerminateProcess(q, 9) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &d, SYNCHRONIZE, FALSE, 0));   /* fewer rights */
+        SetLastError(0); CHECK(d && !GetExitCodeProcess(d, &code) && GetLastError() == ERROR_ACCESS_DENIED);
+        if (d) CloseHandle(d);
+        CHECK(DuplicateHandle(GetCurrentProcess(), q, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(d && GetExitCodeProcess(d, &code) && !TerminateProcess(d, 9));
+        if (d) CloseHandle(d);
+        HANDLE all = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pi.dwProcessId);
+        CHECK(all && TerminateProcess(all, 9));
+        CHECK(WaitForSingleObject(syn, 20000) == WAIT_OBJECT_0);
+        if (all) CloseHandle(all);
+        CloseHandle(syn); CloseHandle(q);
+        BYTE x[64]; HANDLE closed = pi.hThread;
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CHECK(nqip(closed, 0, x, sizeof(void *) * 6, &rl) == (LONG)0xC0000008);   /* STATUS_INVALID_HANDLE */
+    }
+    DeleteFileW(L"spawn_ct_touched");
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
@@ -2034,6 +2246,12 @@ int wmain(int argc, wchar_t **argv)
         test_suspend_in_dlopen();
         test_open_ended_thread();
         printf(fails ? "PROCESS INITCTX FAIL\n" : "PROCESS INITCTX OK\n");
+        return fails;
+    }
+    if (argc > 1 && !wcscmp(argv[1], L"childthread")) {   /* this test alone */
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        test_child_thread();
+        printf(fails ? "PROCESS CHILDTHREAD FAIL\n" : "PROCESS CHILDTHREAD OK\n");
         return fails;
     }
     if (argc > 1 && !wcscmp(argv[1], L"threadlife")) {   /* this test alone */
@@ -2179,6 +2397,8 @@ int wmain(int argc, wchar_t **argv)
         CHECK(DeleteFileW(L"spawn_touched"));
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
+
+    test_child_thread();
 
     /* TerminateProcess sets the exit code; OpenProcess on the child waits too */
     {

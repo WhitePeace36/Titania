@@ -279,6 +279,10 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = (opts & 2) ? granted : tt_keyed_rights(access);
         return true;
     }
+    if (o->type == TT_OBJ_PROCESS) {   /* the rights asked for (the object's security allows a same-user process all of them) */
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : tt_process_rights(access);
+        return true;
+    }
     if (o->type != TT_OBJ_MAPPING) return true;
     DWORD have = granted ? granted : 0xF001F;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
@@ -598,7 +602,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t->finished;
+    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : o->u.thread.ended;   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     default: return true;
     }
@@ -623,7 +627,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return __atomic_load_n(&o->u.timer.signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
-    case TT_OBJ_THREAD: return __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED);
+    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : __atomic_load_n(&o->u.thread.ended, __ATOMIC_RELAXED);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     default: return true;
     }
@@ -1204,7 +1208,7 @@ static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
     tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
-    if (!o) return -1;
+    if (!o || !o->u.thread.t) return -1;
     tt_wait_q *q = (tt_wait_q *)__atomic_load_n(&o->u.thread.t->wait_q, __ATOMIC_ACQUIRE);
     return q ? (int)q->nlinked : 0;
 }
@@ -1238,6 +1242,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 {
     tt::Ref o = tt::handle(th, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }   /* a child's primary thread: no APCs into another process */
     if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
     tt_queue_apc(o->u.thread.t, fn, arg);
     return 1;

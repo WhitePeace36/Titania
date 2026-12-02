@@ -1087,7 +1087,12 @@ void tt_thread_pin_slow(tt_thread *t) { if (!__atomic_exchange_n(&t->pinned, 1, 
 void tt_thread_object_destroy(tt_object *o)
 {
     tt_thread *t = o->u.thread.t;
-    if (!t) return;
+    if (!t) {   /* a child's primary thread (spawn.cpp): its process object */
+        if (o->u.thread.end_fd >= 0) close(o->u.thread.end_fd);   /* (never registered: the monitor holds a reference while it is) */
+        if (o->u.thread.proc) tt_object_release(o->u.thread.proc);
+        o->u.thread.proc = NULL;
+        return;
+    }
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->next = NULL; break; }
     if (t->handle_obj == o) t->handle_obj = NULL;
@@ -1350,25 +1355,26 @@ __asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n 
 #else
 __asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    pushl %eax\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
 #endif
-static void initial_context(const tt_thread *t, CONTEXT *c)
+static void initial_context_at(CONTEXT *c, uintptr_t sp, const void *start, const void *arg)
 {
     memset(c, 0, sizeof *c);
 #ifdef __x86_64__
     c->ContextFlags = CONTEXT_FULL | CONTEXT_AMD64 | 0x4 | 0x10;   /* with the segments and the debug registers */
-    c->Rip = (DWORD64)(uintptr_t)tt_RtlUserThreadStart; c->Rsp = t->init_sp;
-    c->Rcx = (DWORD64)(uintptr_t)t->start; c->Rdx = (DWORD64)(uintptr_t)t->arg;
+    c->Rip = (DWORD64)(uintptr_t)tt_RtlUserThreadStart; c->Rsp = sp;
+    c->Rcx = (DWORD64)(uintptr_t)start; c->Rdx = (DWORD64)(uintptr_t)arg;
     c->SegCs = 0x33; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;
     c->EFlags = 0x200; c->MxCsr = 0x1F80;
     c->FltSave.ControlWord = 0x27F; c->FltSave.MxCsr = 0x1F80;
 #else
     c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT | 0x10 | 0x20;
-    c->Eip = (DWORD)(uintptr_t)tt_RtlUserThreadStart; c->Esp = t->init_sp;
-    c->Eax = (DWORD)(uintptr_t)t->start; c->Ebx = (DWORD)(uintptr_t)t->arg;
+    c->Eip = (DWORD)(uintptr_t)tt_RtlUserThreadStart; c->Esp = sp;
+    c->Eax = (DWORD)(uintptr_t)start; c->Ebx = (DWORD)(uintptr_t)arg;
     c->SegCs = 0x23; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;   /* (gs: what a 32-bit thread shows under WoW64) */
     c->EFlags = 0x200;
     c->FloatSave.ControlWord = 0xFFFF027F; c->FloatSave.StatusWord = 0xFFFF0000; c->FloatSave.TagWord = 0xFFFFFFFF;
 #endif
 }
+static void initial_context(const tt_thread *t, CONTEXT *c) { initial_context_at(c, t->init_sp, (const void *)t->start, t->arg); }
 /* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
  * new threads have it) */
 static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
@@ -2350,15 +2356,9 @@ static tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref)
     return ref ? ref->u.thread.t : NULL;
 }
 static bool thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from_handle(h, r) != NULL; }
-static WINAPI DWORD tt_ResumeThread(HANDLE h)
+/* the previous suspend count; no TEB needed (the handle broker resumes our main thread for the parent) */
+static DWORD resume_thread(tt_thread *t)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    if (!o) {
-        DWORD prev;
-        if (tt_spawn_resume(h, &prev)) return prev;   /* the main thread of a CREATE_SUSPENDED child */
-        tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
-    }
-    tt_thread *t = o->u.thread.t;
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
     {   /* SuspendThread on a running thread */
         pthread_mutex_lock(&suspend_lock);
@@ -2384,11 +2384,21 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
         return prev;
     }
 }
-static DWORD suspend_thread(tt_thread *t, bool locked);
+static WINAPI DWORD tt_ResumeThread(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);   /* a child's primary thread */
+    return resume_thread(o->u.thread.t);
+}
+static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);
 static WINAPI DWORD tt_SuspendThread(HANDLE h)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) return tt_rthread_suspend(href.get(), false);   /* a child's primary thread */
+        tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
+    }
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     return suspend_thread(t, false);
 }
@@ -2438,20 +2448,22 @@ static void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t se
         futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
     }
 }
-/* locked: the caller holds suspend_lock (never for the calling thread) */
-static DWORD suspend_thread(tt_thread *t, bool locked)
+/* locked: the caller holds suspend_lock (never for the calling thread). err: the error goes there instead of the
+ * TEB (the handle broker, a native thread, suspends our main thread for the parent) */
+static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err)
 {
+    auto fail = [err](DWORD e) { if (err) *err = e; else tt_set_last_error(e); return (DWORD)-1; };
     if (!locked) {
         pthread_mutex_lock(&suspend_lock);
         /* under the lock: a TerminateThread that killed it on its way to its start routine (it still runs to
          * its end) must not be followed by a stop that nobody can lift (ResumeThread refuses ended threads) */
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return fail(ERROR_ACCESS_DENIED); }
     }
     DWORD prev = (DWORD)t->susp_count + (t->suspended ? 1 : 0);
-    if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); tt_set_last_error(156 /* ERROR_SIGNAL_REFUSED */); return (DWORD)-1; }   /* MAXIMUM_SUSPEND_COUNT */
+    if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
-        if (t == tt_current()) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
+        if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
         if (suspend_signal(t)) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
     }
     if (!locked) pthread_mutex_unlock(&suspend_lock);
@@ -2644,11 +2656,10 @@ static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 }
 /* GetThreadContext/SetThreadContext for another thread: its saved registers while suspended
  * (a running thread is stopped for the copy, as the registers would be stale anyway) */
-BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
+/* another thread's context: 0 or a Win32 error (no TEB needed: the handle broker does this for the parent on our
+ * main thread) */
+static DWORD thread_context(tt_thread *t, CONTEXT *c, bool set)
 {
-    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
-    if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
     bool temp = false;
     /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
      * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
@@ -2673,18 +2684,20 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
             }
         }
         pthread_mutex_unlock(&suspend_lock);
-        if (unstarted) return TRUE;
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* terminated before it ran */
-        if (t->suspended) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (unstarted) return 0;
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;   /* terminated before it ran */
+        if (t->suspended) return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
-        if (set || t->suspended) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* not started, or not suspended */
-        if (tt_SuspendThread(h) == (DWORD)-1) return FALSE;
+        if (set || t->suspended) return ERROR_NOT_SUPPORTED;   /* not started, or not suspended */
+        if (t->finished) return ERROR_ACCESS_DENIED;
+        DWORD err = 0;
+        if (suspend_thread(t, false, &err) == (DWORD)-1) return err;
         temp = true;
     }
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
-    if (t->suspended || !t->susp_ctx) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (t->suspended || !t->susp_ctx) return ERROR_NOT_SUPPORTED;
     /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
      * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
      * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
@@ -2704,7 +2717,17 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
         s->ContextFlags = had | f;
         t->susp_dirty = true;
     }
-    if (temp) { typedef DWORD (WINAPI *rt_t)(HANDLE); ((rt_t)tt_builtin_lookup("kernel32", "ResumeThread"))(h); }
+    if (temp) resume_thread(t);
+    return 0;
+}
+BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
+{
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    if (!t && href && tt_thread_obj_remote(href.get()) && c) return tt_rthread_context(href.get(), c, set);   /* a child's primary thread */
+    if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
+    DWORD err = thread_context(t, c, set);
+    if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;
 }
 
@@ -2718,6 +2741,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     thread_list_remove(t);
     tt_thread_finished(t);
+    tt_spawn_main_ended(code);   /* the parent's handle of it */
     for (;;) pause();   /* main() joins this pthread: it never returns */
 }
 static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
@@ -2742,6 +2766,7 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
     if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (tt_thread_obj_remote(o.get())) { *code = __atomic_load_n(&o->u.thread.ended, __ATOMIC_ACQUIRE) ? o->u.thread.exit_code : STILL_ACTIVE; return TRUE; }
     *code = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
     return TRUE;
 }
@@ -2751,6 +2776,7 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
     if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) return 0;
+    if (tt_thread_obj_remote(o.get())) return o->u.thread.tid;   /* a child's primary thread */
     return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
 }
 static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
@@ -3229,6 +3255,7 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
     { static int n; if (tt_debug && getenv("TITANIA_RELAY") && n++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(120); } }
     if (h == (HANDLE)(LONG_PTR)-1) { if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }
     extern bool tt_spawn_terminate(HANDLE h, UINT code);
+    if (tt::handle(h, TT_OBJ_PROCESS) && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (tt_spawn_terminate(h, code)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
 }
@@ -3236,13 +3263,24 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
  * parked for good; to the program it has ended: its handle is signalled with the exit code, its
  * mutexes are abandoned, no DLL detach runs and its stack is not freed (as on Windows). The process
  * ends when the remaining threads end. Bug: this was a stub that failed without an error code. */
+static void terminate_thread(tt_thread *t, DWORD code);
 static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) return tt_rthread_terminate(href.get(), code);   /* a child's primary thread */
+        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+    }
     if (t == tt_current()) tt_ExitThread(code);
+    terminate_thread(t, code);
+    drop_live(t, code);
+    return TRUE;
+}
+/* everything but the drop from the live threads (no TEB needed) */
+static void terminate_thread(tt_thread *t, DWORD code)
+{
     pthread_mutex_lock(&suspend_lock);
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return TRUE; }
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return; }
     bool killed = false;
     if (t->start) {   /* a CreateThread thread that has not reached its start routine ends without being stopped (thread_trampoline) */
         uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
@@ -3263,7 +3301,7 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
             futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);
         }
     } else {
-        suspend_thread(t, true);
+        DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             tt_thread_terminated_at_exit(t, code);
@@ -3271,8 +3309,39 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
         }
     }
     pthread_mutex_unlock(&suspend_lock);
-    drop_live(t, code);
-    return TRUE;
+    if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
+}
+
+/* The handle broker (a native thread, no TEB) does a call on our primary thread for the parent, which holds the
+ * thread handle CreateProcess gave it: 0 or a Win32 error. */
+DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
+{
+    tt_thread *t = main_thread;
+    if (!t) return ERROR_INVALID_HANDLE;
+    *out = 0;
+    switch (op) {
+    case TT_MT_SUSPEND: {
+        DWORD err = 0;
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;
+        DWORD prev = suspend_thread(t, false, &err);
+        if (prev == (DWORD)-1) return err;
+        *out = prev;
+        return 0;
+    }
+    case TT_MT_RESUME: *out = resume_thread(t); return 0;
+    case TT_MT_GETCTX: case TT_MT_SETCTX: return c ? thread_context(t, c, op == TT_MT_SETCTX) : ERROR_INVALID_PARAMETER;
+    case TT_MT_TERMINATE:
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
+        terminate_thread(t, arg);
+        /* the last thread: the process ends with its code, as TerminateProcess ends it (no ExitProcess here: this
+         * thread has no TEB) */
+        if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, arg)) kill(getpid(), SIGKILL);
+            for (;;) pause();
+        }
+        return 0;
+    default: return ERROR_INVALID_PARAMETER;
+    }
 }
 
 /* ------------------------------------------------------------------ environment APIs */
@@ -3484,7 +3553,7 @@ static void *win_main_thread(void *p)
     t->resume_futex = 1;
     t->counted = true;   /* the 1 live_threads starts with */
     main_thread = t;
-    tt_spawn_child_wait_resume();   /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread */
+    tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
     tt_seh_init();
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
@@ -3504,7 +3573,20 @@ static void *win_main_thread(void *p)
     { extern void tt_proclist_register(void); tt_proclist_register(); }
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
-    tt_process_attach_all();
+    /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread (no DllMain, no TLS callback), as on Windows,
+     * where the image is mapped and the thread waits at RtlUserThreadStart with the entry point in rcx (eax) and the
+     * PEB in rdx (ebx). The parent may read and change that context (launchers, injectors); a changed one is where
+     * the thread goes on after the DLL initialisation, which then runs below its stack pointer. */
+    alignas(16) static CONTEXT start_ctx;   /* (not on this stack: thread_start_at pushes below the new stack pointer) */
+    uintptr_t init_sp = (((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)15) - sizeof(void *);
+    bool ctx_set = false;
+    if (tt_spawn_info) {
+        alignas(16) CONTEXT init;
+        initial_context_at(&init, init_sp, m->entry, tt_peb);
+        ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
+    }
+    if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
+    else tt_process_attach_all();
     extern int (*tt_builtin_program_entry(const void *base))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
     if (!m->entry) {
@@ -3517,7 +3599,23 @@ static void *win_main_thread(void *p)
     }
     TT_TRACE("calling entry point %p\n", m->entry);
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))m->entry);
-    int code = entry(tt_peb);
+    void *entry_arg = tt_peb;
+    if (ctx_set) {   /* the parent changed the initial context */
+        const CONTEXT *ic = &start_ctx;
+#ifdef __x86_64__
+        bool moved = ic->Rip != (DWORD64)(uintptr_t)tt_RtlUserThreadStart || ic->Rsp != init_sp;
+        entry = (int (WINAPI *)(void *))(uintptr_t)ic->Rcx; entry_arg = (void *)(uintptr_t)ic->Rdx;
+#else
+        bool moved = ic->Eip != (DWORD)(uintptr_t)tt_RtlUserThreadStart || ic->Esp != init_sp;
+        entry = (int (WINAPI *)(void *))(uintptr_t)ic->Eax; entry_arg = (void *)(uintptr_t)ic->Ebx;
+#endif
+        if (moved) {
+            /* a return on the stack it was given ends the thread (Windows has no return address there) */
+            if ((uintptr_t)ic->TT_CTX_SP == init_sp) *(void **)init_sp = (void *)tt_thread_start_ret;
+            thread_start_at(ic);
+        }
+    }
+    int code = entry(entry_arg);
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 

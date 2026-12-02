@@ -10,6 +10,8 @@
  * plus an fd, SCM_RIGHTS): PUT installs it as a new handle in the receiving process and returns
  * the value, GET exports one of the receiver's handles (optionally closing it), CLOSE closes one.
  * The listener is a native thread: it allocates handles and objects, which touch no TEB.
+ * THREAD does a call on our primary thread for the parent that holds its handle from CreateProcess (suspend, resume,
+ * context, terminate; a context travels as a second packet in both directions, same runtime only).
  */
 #include "titania.h"
 #include <errno.h>
@@ -38,7 +40,7 @@ bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
 
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7 };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -169,6 +171,23 @@ bool serve(int c)
         if (!send_msg(c, r, -1)) { tt_xwin_msg_unadmit(c); return false; }
         set_timeouts(c, 0);
         return tt_xwin_serve_messages(c);
+    case HB_THREAD: {
+        alignas(16) CONTEXT ctx;
+        bool has_ctx = m.handle == TT_MT_GETCTX || m.handle == TT_MT_SETCTX;
+        if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { r.status = ERROR_NOT_SUPPORTED; break; }   /* the other runtime's CONTEXT */
+        if (has_ctx) {
+            ssize_t n;
+            do n = recv(c, &ctx, sizeof ctx, 0); while (n < 0 && errno == EINTR);
+            if (n != (ssize_t)sizeof ctx) { r.status = ERROR_INVALID_PARAMETER; break; }
+        }
+        DWORD out = 0;
+        r.status = (int32_t)tt_main_thread_op((int)m.handle, m.flags, has_ctx ? &ctx : NULL, &out);
+        r.handle = out;
+        if (fd >= 0) close(fd);
+        if (!send_msg(c, r, -1)) return false;
+        if (!r.status && m.handle == TT_MT_GETCTX) send(c, &ctx, sizeof ctx, MSG_NOSIGNAL);
+        return false;
+    }
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
@@ -479,4 +498,33 @@ int tt_hbroker_window_messages(pid_t pid, bool enumerate, int *err)
     if (fd >= 0) close(fd);
     if (err) *err = e;
     return e ? -1 : s;
+}
+
+/* a call on the primary thread of process pid (our child): 0 or a Win32 error; c: in for SETCTX, in (flags) and out for GETCTX */
+DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
+{
+    hb_msg m = {}; m.op = HB_THREAD; m.handle = (uint32_t)op; m.flags = arg;
+    bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
+    if (has_ctx) m.access = TT_64 ? 0x8664u : 0x14Cu;
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
+    sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
+    /* (the child listens before its main thread starts). A suspension may wait 5 s for a thread stuck in libc. */
+    set_timeouts(s, 10000);
+    if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_INVALID_HANDLE; }
+    alignas(16) CONTEXT tmp;
+    if (has_ctx) memcpy(&tmp, c, sizeof tmp);
+    hb_msg r; int fd = -1;
+    bool ok = send_msg(s, m, -1) && (!has_ctx || send(s, &tmp, sizeof tmp, MSG_NOSIGNAL) == (ssize_t)sizeof tmp) && recv_msg(s, &r, &fd);
+    if (fd >= 0) close(fd);
+    DWORD err = ok ? (DWORD)r.status : 109 /* ERROR_BROKEN_PIPE */;
+    if (!err && op == TT_MT_GETCTX) {
+        ssize_t n;
+        do n = recv(s, &tmp, sizeof tmp, 0); while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof tmp) err = 109;
+        else { DWORD f = c->ContextFlags; memcpy(c, &tmp, sizeof tmp); c->ContextFlags = f; }
+    }
+    close(s);
+    if (!err) *out = r.handle;
+    return err;
 }

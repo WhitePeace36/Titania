@@ -23,6 +23,7 @@
 #include <spawn.h>
 #include <limits.h>
 #include <sys/epoll.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -62,7 +63,7 @@ namespace {
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 ws Wu(const char *s) { WCHAR *w = tt_u2w(s, -1); ws r((const char16_t *)w); free(w); return r; }
-long futex(uint32_t *a, int op, uint32_t v) { return syscall(SYS_futex, a, op, v, NULL, NULL, 0); }   /* shared (not PRIVATE): crosses processes */
+long futex(uint32_t *a, int op, uint32_t v, const struct timespec *ts = NULL) { return syscall(SYS_futex, a, op, v, ts, NULL, 0); }   /* shared (not PRIVATE): crosses processes */
 int pidfd_open(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
 int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0); }
 }
@@ -152,6 +153,8 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
     return o;
 }
 
+static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
+static bool main_shared(void) { return tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_MAIN_THREAD); }
 void tt_spawn_child_init(void)
 {
     const char *fd_s = getenv("TITANIA_SPAWN_FD");
@@ -192,6 +195,10 @@ void tt_spawn_child_init(void)
     const BYTE *crt = need_crt_fds ? (const BYTE *)m + tt_spawn_info->reserved2_off : NULL;
     int crt_count = 0;
     if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
+    if (main_shared()) {   /* the end pipe of the primary thread: above the C runtime's descriptor numbers */
+        int efd = tt_spawn_info->main_end_fd;
+        if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 300 ? crt_count : 300); close(efd); }
+    }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
         int ifd = e->type == TT_OBJ_PROCESS ? -1 : 4 + (int)e->fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
@@ -207,10 +214,49 @@ void tt_spawn_child_init(void)
         tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
     }
 }
-void tt_spawn_child_wait_resume(void)
+void tt_spawn_main_started(DWORD tid, void *teb)
 {
-    if (!tt_spawn_info) return;
-    while (__atomic_load_n(&tt_spawn_info->suspended, __ATOMIC_ACQUIRE)) futex(&tt_spawn_info->suspended, FUTEX_WAIT, 1);
+    if (!main_shared()) return;
+    tt_spawn_info->main_teb = (uint64_t)(uintptr_t)teb;
+    __atomic_store_n(&tt_spawn_info->main_tid, (uint32_t)tid, __ATOMIC_RELEASE);
+    futex(&tt_spawn_info->main_tid, FUTEX_WAKE, INT32_MAX);   /* CreateProcess waits for it */
+}
+/* The parent may read and change the initial context while we wait (Get/SetThreadContext on the thread handle of a
+ * CREATE_SUSPENDED child), or end us (TerminateThread: main_state goes to TT_MAIN_ENDED and the process is killed). */
+bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
+{
+    if (!tt_spawn_info) return false;
+    tt_spawn_shared *sh = tt_spawn_info;
+    bool shared = main_shared();
+    if (shared) {
+        static_assert(sizeof(CONTEXT) <= sizeof sh->ctx, "CONTEXT in the spawn page");
+        memcpy(sh->ctx, init, sizeof *init);
+        sh->ctx_machine = TT_64 ? 0x8664 : 0x14C;
+        uint32_t st = TT_MAIN_STARTING;
+        __atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_READY, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+    }
+    while (__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAIT, 1);
+    if (!shared) return false;
+    uint32_t st = TT_MAIN_READY;
+    if (!__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        for (;;) pause();   /* TerminateThread came first: the parent kills the process */
+    futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+    if (!__atomic_load_n(&sh->ctx_dirty, __ATOMIC_ACQUIRE)) return false;
+    memcpy(start, sh->ctx, sizeof *start);
+    return true;
+}
+/* the thread ended and the process lives on (or is about to end with that code): the parent's handle is signalled */
+void tt_spawn_main_ended(DWORD code)
+{
+    if (!main_shared()) return;
+    tt_spawn_shared *sh = tt_spawn_info;
+    if (__atomic_exchange_n(&sh->main_state, TT_MAIN_ENDED, __ATOMIC_ACQ_REL) == TT_MAIN_ENDED) return;
+    sh->main_exit_code = code;   /* (read by the parent once the pipe says so) */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+    int fd = __atomic_exchange_n(&main_end_fd, -1, __ATOMIC_ACQ_REL);
+    if (fd >= 0) { ssize_t r = write(fd, "e", 1); (void)r; close(fd); }
 }
 
 /* ================================================================== exit monitor (native thread) */
@@ -238,6 +284,37 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si)
     }
 }
 static void jobs_process_exited(tt_object *o, DWORD code);
+/* ---- the primary thread of a child (a thread object without a tt_thread). It has ended when the child says so
+ * through the shared page and its end pipe, or when the process ends (the pipe's other end closes): then its exit
+ * code is the process's, known once the process monitor has it. */
+static void rthread_signal(tt_object *t, DWORD code)
+{
+    tt_obj_lock(t);
+    if (!t->u.thread.ended) { t->u.thread.exit_code = code; __atomic_store_n(&t->u.thread.ended, true, __ATOMIC_RELEASE); tt_obj_wake_locked(t); }
+    tt_obj_unlock(t);
+}
+/* the monitor: the end pipe is readable or closed. Takes over the monitor's reference. */
+static void rthread_end_seen(tt_object *t)
+{
+    epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, t->u.thread.end_fd, NULL);
+    close(t->u.thread.end_fd);
+    t->u.thread.end_fd = -1;
+    tt_object *p = t->u.thread.proc;
+    tt_spawn_shared *sh = p->u.process.shared;
+    futex(&sh->main_tid, FUTEX_WAKE, INT32_MAX);   /* a CreateProcess still waiting for the id: the child is gone */
+    if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        rthread_signal(t, sh->main_exit_code);
+        tt_object_release(t);
+        return;
+    }
+    tt_obj_lock(p);
+    if (!p->u.process.exited) { p->u.process.main_thread = t; tt_obj_unlock(p); return; }   /* the process monitor finishes it */
+    DWORD code = p->u.process.status;
+    tt_obj_unlock(p);
+    rthread_signal(t, code);
+    tt_object_release(t);
+}
 static void *monitor_main(void *)
 {
     pthread_setname_np(pthread_self(), "tt-children");
@@ -247,6 +324,7 @@ static void *monitor_main(void *)
         if (n < 0) { if (errno == EINTR) continue; return NULL; }
         for (int i = 0; i < n; i++) {
             tt_object *o = (tt_object *)ev[i].data.ptr;
+            if (o->type == TT_OBJ_THREAD) { rthread_end_seen(o); continue; }
             siginfo_t si = {};
             bool have = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED) == 0;
             epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, o->u.process.pidfd, NULL);
@@ -256,7 +334,10 @@ static void *monitor_main(void *)
             o->u.process.status = code;
             o->u.process.exited = true;
             tt_obj_wake_locked(o);
+            tt_object *mt = o->u.process.main_thread;   /* its primary thread ended with it */
+            o->u.process.main_thread = NULL;
             tt_obj_unlock(o);
+            if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
             jobs_process_exited(o, code);
             tt_object_release(o);   /* the monitor's reference */
         }
@@ -279,10 +360,40 @@ static void monitor_add(tt_object *o)
     if (epoll_ctl(monitor_epoll, EPOLL_CTL_ADD, o->u.process.pidfd, &ev)) tt_object_release(o);
 }
 
+/* watches the end pipe of a child's primary thread; takes a reference for the monitor */
+static void monitor_add_thread(tt_object *t)
+{
+    __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
+    struct epoll_event ev = {}; ev.events = EPOLLIN; ev.data.ptr = t;   /* (EPOLLHUP is always reported) */
+    if (epoll_ctl(monitor_epoll, EPOLL_CTL_ADD, t->u.thread.end_fd, &ev)) {
+        close(t->u.thread.end_fd); t->u.thread.end_fd = -1;
+        tt_object_release(t);
+    }
+}
+
 void tt_process_object_destroy(tt_object *o)
 {
+    if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
     if (o->u.process.pidfd >= 0) close(o->u.process.pidfd);
     if (o->u.process.shared) munmap(o->u.process.shared, o->u.process.shared->size);
+}
+
+/* the id of a new child's primary thread: Windows knows it when CreateProcess returns, here it is the Linux id of a
+ * thread the child makes early in its start. Waits for it, unless the child ends first (its end pipe closes: the
+ * monitor wakes us). 0 if it never came (a child that does not publish it). */
+static DWORD main_tid_wait(tt_object *p)
+{
+    tt_spawn_shared *sh = p->u.process.shared;
+    uint64_t start = tt_monotonic_100ns();
+    for (;;) {
+        uint32_t tid = __atomic_load_n(&sh->main_tid, __ATOMIC_ACQUIRE);
+        if (tid) return tid;
+        struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 };
+        if (p->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return 0;   /* it has ended */
+        if (tt_monotonic_100ns() - start > 300000000ull) { tt_log("CreateProcess: child %d did not start its main thread in 30 s\n", (int)p->u.process.pid); return 0; }
+        struct timespec ts = { 0, 100000000 };
+        syscall(SYS_futex, &sh->main_tid, FUTEX_WAIT, 0, &ts, NULL, 0);
+    }
 }
 
 /* ================================================================== CreateProcess */
@@ -539,7 +650,15 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     }
     posix_spawn_file_actions_adddup2(&fa, mfd, 3);
     for (size_t i = 0; i < inh_fds.size(); i++) posix_spawn_file_actions_adddup2(&fa, inh_fds[i], 4 + (int)i);
-    posix_spawn_file_actions_addclosefrom_np(&fa, 4 + (int)inh_fds.size());
+    /* the end pipe of its primary thread, after the inherited ones: the child writes to it when that thread ends,
+     * and it closes with the process */
+    int end_pipe[2] = { -1, -1 };
+    if (!pipe2(end_pipe, O_CLOEXEC)) {
+        sh->main_end_fd = 4 + (int)inh_fds.size();
+        sh->flags |= TT_SPAWN_MAIN_THREAD;
+        posix_spawn_file_actions_adddup2(&fa, end_pipe[1], sh->main_end_fd);
+    }
+    posix_spawn_file_actions_addclosefrom_np(&fa, 4 + (int)inh_fds.size() + (end_pipe[1] >= 0 ? 1 : 0));
     if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
 
     std::vector<char *> envp;
@@ -572,7 +691,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);
     envp.push_back(spawn_fd); envp.push_back(NULL);
     char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (sl <= 0) { close_std_tmp(); tt_set_last_error(ERROR_FILE_NOT_FOUND); munmap(sh, size); close(mfd); return FALSE; }
+    auto close_end_pipe = [&end_pipe]() { for (int &f : end_pipe) if (f >= 0) { close(f); f = -1; } };
+    if (sl <= 0) { close_std_tmp(); close_end_pipe(); tt_set_last_error(ERROR_FILE_NOT_FOUND); munmap(sh, size); close(mfd); return FALSE; }
     self[sl] = 0;
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)exe.c_str(), NULL };
@@ -582,7 +702,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     close_std_tmp();
     close(mfd);
     for (int f : inh_fds) close(f);
-    if (r) { munmap(sh, size); tt_set_last_error(r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED); return FALSE; }
+    if (end_pipe[1] >= 0) { close(end_pipe[1]); end_pipe[1] = -1; }   /* only the child holds it */
+    if (r) { close_end_pipe(); munmap(sh, size); tt_set_last_error(r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED); return FALSE; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, exe.c_str());
 
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
@@ -591,7 +712,19 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     o->u.process.ctrl_group = new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = !(flags & (0x8 /* DETACHED_PROCESS */ | 0x10 /* CREATE_NEW_CONSOLE */));
     monitor_add(o);
-    __atomic_add_fetch(&o->refs, 2, __ATOMIC_ACQ_REL);   /* the thread handle and the children list */
+    /* the primary thread: its own object (bug: the thread handle was the process object, so ResumeThread was the only
+     * thread call that worked on it, a wait on it waited for the process, and dwThreadId was the process id) */
+    tt_object *t = tt_object_new(TT_OBJ_THREAD);
+    t->u.thread.proc = o; t->u.thread.end_fd = end_pipe[0]; end_pipe[0] = -1;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the thread object's */
+    if (t->u.thread.end_fd >= 0) monitor_add_thread(t);
+    else {   /* no pipe (out of descriptors): it ends with the process */
+        tt_obj_lock(o);
+        if (!o->u.process.exited) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); o->u.process.main_thread = t; tt_obj_unlock(o); }
+        else { DWORD c = o->u.process.status; tt_obj_unlock(o); rthread_signal(t, c); }
+    }
+    t->u.thread.tid = main_tid_wait(o);
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the children list */
     {
         tt::ScopedLock l(children_lock);
         for (size_t i = 0; i < children.size(); )   /* drop children that have ended */
@@ -599,9 +732,9 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         children.push_back(o);
     }
     pi->hProcess = tt_handle_alloc(o);
-    pi->hThread = tt_handle_alloc(o);   /* the child's main thread: same object (it ends with the process) */
+    pi->hThread = tt_handle_alloc(t);
     pi->dwProcessId = (DWORD)pid;
-    pi->dwThreadId = (DWORD)pid;   /* the main thread's Linux tid is the pid */
+    pi->dwThreadId = t->u.thread.tid;
     return TRUE;
 }
 static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
@@ -613,22 +746,130 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
     return r;
 }
 
-bool tt_spawn_resume(HANDLE h, DWORD *prev)
+/* ---- calls on a child's primary thread (the parent side). Before the first ResumeThread the thread waits in the
+ * child (TT_MAIN_READY) with its initial context in the shared page: the start suspension is the shared word, the
+ * context is read and changed there. Once it runs, the child's handle broker does the call on it. Its suspend count
+ * is the start suspension plus the child's own count. */
+static bool rthread_gone(tt_object *t)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    if (!o || !o->u.process.shared) return false;
-    uint32_t was = __atomic_exchange_n(&o->u.process.shared->suspended, 0, __ATOMIC_ACQ_REL);
-    if (was) futex(&o->u.process.shared->suspended, FUTEX_WAKE, 1);
-    if (prev) *prev = was;
-    return true;
+    return __atomic_load_n(&t->u.thread.ended, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->u.thread.proc->u.process.exited, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&t->u.thread.proc->u.process.shared->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED;
+}
+/* the main thread has left TT_MAIN_STARTING (it is at its start wait or beyond), or the process is gone */
+static uint32_t rthread_state_wait(tt_object *t)
+{
+    tt_object *p = t->u.thread.proc;
+    tt_spawn_shared *sh = p->u.process.shared;
+    for (int i = 0; i < 300; i++) {
+        uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+        if (st != TT_MAIN_STARTING || __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) return st;
+        struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 };
+        if (p->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return st;
+        struct timespec ts = { 0, 100000000 };
+        futex(&sh->main_state, FUTEX_WAIT, TT_MAIN_STARTING, &ts);
+    }
+    return __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+}
+DWORD tt_rthread_suspend(tt_object *t, bool resume)
+{
+    tt_object *p = t->u.thread.proc;
+    tt_spawn_shared *sh = p->u.process.shared;
+    if (rthread_gone(t)) {
+        if (resume) return 0;   /* (as for a thread of ours that has ended) */
+        tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1;
+    }
+    if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE)) {   /* only the start suspension: no call into the child */
+        if (__atomic_exchange_n(&sh->suspended, 0, __ATOMIC_ACQ_REL)) { futex(&sh->suspended, FUTEX_WAKE, 1); return 1; }
+    }
+    if (rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    DWORD local = 0;
+    DWORD err = tt_hbroker_thread_op(p->u.process.pid, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, &local);
+    if (err) {
+        if (rthread_gone(t)) { if (resume) return 0; err = ERROR_ACCESS_DENIED; }
+        tt_set_last_error(err); return (DWORD)-1;
+    }
+    uint32_t start = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ? 1 : 0;
+    if (!resume) { __atomic_add_fetch(&t->u.thread.rsusp, 1, __ATOMIC_ACQ_REL); return local + start; }
+    if (local) {
+        uint32_t r = __atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE);
+        while (r && !__atomic_compare_exchange_n(&t->u.thread.rsusp, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+        return local + start;
+    }
+    if (__atomic_exchange_n(&sh->suspended, 0, __ATOMIC_ACQ_REL)) { futex(&sh->suspended, FUTEX_WAKE, 1); return 1; }
+    return 0;
+}
+BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
+{
+    tt_object *p = t->u.thread.proc;
+    tt_spawn_shared *sh = p->u.process.shared;
+    if (rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    uint32_t st = rthread_state_wait(t);
+    extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+    if (st == TT_MAIN_READY) {   /* not started: its initial context, which SetThreadContext changes for the start */
+        if (sh->ctx_machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the other runtime's layout */
+        alignas(16) CONTEXT cur;
+        memcpy(&cur, sh->ctx, sizeof cur);
+        DWORD f = c->ContextFlags;
+        if (!set) { tt_context_copy(c, &cur, f & ~(DWORD)0x40 /* no XSTATE part in it */); c->ContextFlags = f; return TRUE; }
+        DWORD all = cur.ContextFlags;
+        tt_context_copy(&cur, c, f);
+        cur.ContextFlags = all;
+        memcpy(sh->ctx, &cur, sizeof cur);
+        __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
+        /* it was resumed meanwhile: too late (the caller's race; on Windows the change would land somewhere else) */
+        if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        return TRUE;
+    }
+    if (st != TT_MAIN_RUNNING) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    DWORD out = 0;
+    DWORD err = tt_hbroker_thread_op(p->u.process.pid, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, &out);
+    if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
+    return TRUE;
+}
+BOOL tt_rthread_terminate(tt_object *t, DWORD code)
+{
+    tt_object *p = t->u.thread.proc;
+    tt_spawn_shared *sh = p->u.process.shared;
+    if (rthread_gone(t)) return TRUE;
+    uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+    if (st == TT_MAIN_STARTING || st == TT_MAIN_READY) {
+        /* not started: the only thread of the process ends, so the process ends with its code (the end pipe closes and
+         * the monitor finds TT_MAIN_ENDED) */
+        sh->main_exit_code = code;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_ENDED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+            if (tt_spawn_claim_exit(sh, code) && p->u.process.pidfd >= 0) pidfd_kill(p->u.process.pidfd, SIGKILL);
+            return TRUE;
+        }
+        if (st == TT_MAIN_ENDED) return TRUE;
+    }
+    DWORD out = 0;
+    DWORD err = tt_hbroker_thread_op(p->u.process.pid, TT_MT_TERMINATE, code, NULL, &out);
+    if (err && !rthread_gone(t)) { tt_set_last_error(err); return FALSE; }
+    return TRUE;
 }
 
+/* PROCESS_* rights of a requested mask (OpenProcess, DuplicateHandle): generic rights mapped, QUERY_INFORMATION and
+ * SET_INFORMATION bring their LIMITED forms (Windows grants those with them); 0 for everything */
+DWORD tt_process_rights(DWORD a)
+{
+    if (a & (0x10000000 /* GENERIC_ALL */ | 0x02000000 /* MAXIMUM_ALLOWED */) || (a & 0x1FFFFF) == 0x1FFFFF) return 0;
+    DWORD r = a & 0x001FFFFF;
+    if (a & 0x80000000) r |= 0x20000 | 0x410;            /* GENERIC_READ: READ_CONTROL, VM_READ, QUERY_INFORMATION */
+    if (a & 0x40000000) r |= 0x20000 | 0xBEA;            /* GENERIC_WRITE */
+    if (a & 0x20000000) r |= 0x20000 | 0x101000;         /* GENERIC_EXECUTE: SYNCHRONIZE, QUERY_LIMITED_INFORMATION */
+    if (r & 0x400) r |= 0x1000;
+    if (r & 0x200) r |= 0x2000;
+    return r | TT_PROCESS_ACCESS_TRACKED;
+}
 static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
 {
     if (!code) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-1) { *code = STILL_ACTIVE_; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     tt_obj_lock(o.get());
     *code = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
     tt_obj_unlock(o.get());

@@ -577,11 +577,15 @@ typedef struct tt_object {
         struct tt_sem_state sem;
         struct { bool manual, signaled, armed; uint32_t gen; int64_t due; LONG period;   /* waitable timers (sync.cpp) */
                  void *apc, *apc_arg; tt_thread *apc_thread; struct tt_object *next; } timer;
-        struct { tt_thread *t; } thread;
+        /* t: a thread of this process. NULL with proc set: the primary thread of a child CreateProcess started,
+         * which runs in that process (spawn.cpp): proc is its process object (a reference), tid its id, exit_code
+         * valid once ended */
+        struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended; int end_fd; uint32_t rsusp; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
         struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited; struct tt_spawn_shared *shared; uint32_t job_id;
-                 uint32_t ctrl_group; bool ctrl_console; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console */
+                 uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
+                 * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
         struct { void *node; int view; } key; /* registry key (registry.cpp): its node and WOW64 view (32/64) */
         struct { void *data; void (*destroy)(void *); int kind; } custom;
         struct { void *port; } iocp;          /* iocp.cpp */
@@ -743,6 +747,10 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags);   /* child: an in
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
 void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a section handle (0: unrestricted) */
 DWORD tt_handle_access(HANDLE h);
+/* process handles: the granted rights with TT_PROCESS_ACCESS_TRACKED (0: unrestricted, e.g. CreateProcess's handle) */
+#define TT_PROCESS_ACCESS_TRACKED 0x08000000u
+DWORD tt_process_rights(DWORD access);       /* a requested mask with the generic rights mapped (spawn.cpp) */
+static inline bool tt_process_access_ok(HANDLE h, DWORD any_of) { DWORD a = tt_handle_access(h); return !a || (a & any_of); }
 /* The low two bits of a handle value are tag bits the program may set: h, h|1, h|2, h|3 name one handle.
  * Code that keys its own tables by handle value uses this (pseudo handles, negative, have no tags). */
 static inline HANDLE tt_handle_untag(HANDLE h) { return (intptr_t)h < 0 ? h : (HANDLE)((uintptr_t)h & ~(uintptr_t)3); }
@@ -798,7 +806,21 @@ struct tt_spawn_shared {
     uint32_t flags;                           /* TT_SPAWN_ELEVATED */
     uint32_t reserved2_off, reserved2_size;   /* STARTUPINFO.lpReserved2: the C runtime's inherited descriptor table */
     uint32_t ctrl_group, pad;                 /* console process group (GenerateConsoleCtrlEvent); 0: the child's own id */
+    /* the child's primary thread, with TT_SPAWN_MAIN_THREAD (same layout in both runtimes: 32-bit fields, then 8-aligned) */
+    uint32_t main_tid;                        /* futex: its thread id, published as it starts (CreateProcess waits for it) */
+    uint32_t main_state;                      /* futex: TT_MAIN_* */
+    uint32_t main_exit_code;                  /* valid at TT_MAIN_ENDED */
+    int32_t main_end_fd;                      /* the child's end of a pipe it writes to (and closes) when the thread ends */
+    uint32_t ctx_machine, ctx_dirty;          /* ctx: 0x8664 or 0x14C CONTEXT; dirty: the parent changed it (SetThreadContext) */
+    uint64_t main_teb;
+    uint8_t ctx[1280];                        /* its initial CONTEXT while it waits for ResumeThread (TT_MAIN_READY) */
 };
+static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96, "tt_spawn_shared: one layout for both runtimes");
+#define TT_MAIN_STARTING 0                    /* not at the start wait yet */
+#define TT_MAIN_READY 1                       /* waiting for the first ResumeThread, ctx valid */
+#define TT_MAIN_RUNNING 2
+#define TT_MAIN_ENDED 3                       /* ended by itself or by TerminateThread; the process may live on */
+#define TT_SPAWN_MAIN_THREAD 4                /* the parent made the main_* fields and the end pipe */
 #define TT_SPAWN_ELEVATED 1
 #define TT_SPAWN_CTRL_C_OFF 2                 /* Ctrl+C starts ignored (SetConsoleCtrlHandler(NULL, TRUE), CREATE_NEW_PROCESS_GROUP) */
 DWORD tt_console_ctrl_group(void);            /* this process' console process group id (spawn.cpp) */
@@ -837,9 +859,21 @@ void tt_thread_apply_affinity(tt_thread *t);   /* priority + hard affinity narro
 int tt_ncpus(void);   /* CPUs the process may run on (affinity mask; PROTON_CPU_TOPOLOGY narrows it) */
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */
-void tt_spawn_child_wait_resume(void);  /* before the entry point: honour CREATE_SUSPENDED */
+/* the primary thread of a child: started (its id and TEB for the parent), at the start wait (init: its initial context;
+ * true with *start set: the parent changed it, the thread goes on there), ended (not by ExitProcess) */
+void tt_spawn_main_started(DWORD tid, void *teb);
+bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start);   /* before DLL init: honour CREATE_SUSPENDED */
+void tt_spawn_main_ended(DWORD code);
 void tt_process_object_destroy(tt_object *o);
-bool tt_spawn_resume(HANDLE h, DWORD *prev);   /* ResumeThread on a CreateProcess thread handle */
+static inline bool tt_thread_obj_remote(const tt_object *o) { return !o->u.thread.t && o->u.thread.proc; }
+/* operations on a child's primary thread (spawn.cpp): -1 / FALSE with the last error set */
+DWORD tt_rthread_suspend(tt_object *o, bool resume);
+BOOL tt_rthread_context(tt_object *o, CONTEXT *c, bool set);
+BOOL tt_rthread_terminate(tt_object *o, DWORD code);
+/* the child side (process.cpp), called by the handle broker on a native thread: 0 or a Win32 error */
+DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out);
+enum { TT_MT_SUSPEND = 1, TT_MT_RESUME, TT_MT_GETCTX, TT_MT_SETCTX, TT_MT_TERMINATE };
+DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out);   /* hbroker.cpp: the call into the child */
 
 /* ---- I/O completion ports (iocp.cpp); posting uses only pthread primitives, so native threads may post ---- */
 void tt_iocp_post(tt_object *port, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
