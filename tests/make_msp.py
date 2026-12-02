@@ -9,6 +9,17 @@ msi.dll): compound files with substorages, MSI tables, transforms and summary in
                     new component C2, PROPA=patched; #T1 adds the medium (#PCW_CAB_TT) and PatchPackage
   msp_patch2.msp    patch {..A002} (not removable, TtFamily 1.0.2): a.txt "version 3"; its cabinet has the same name
   msp_other.msp     patch {..A003} for another product
+  msp_patch3.msp    patch {..A004} (TtFamily 1.0.3, supersedes earlier ones): a.txt "version 4", b.txt, v.dll 1.1
+  msp_patch4.msp    patch {..A005} without MsiPatchSequence, obsoletes {..A001}: a.txt "version 5", b.txt, v.dll 1.1
+  msp_ptrunc.msp    patch {..A006}: like patch 1 with a Property record cut short
+  msp_trunc.mst, msp_wide.mst, msp_badpool.mst, msp_badcol.mst, msp_coltype.mst: malformed transforms (a record cut
+                    short, a record with more columns than the table, a string pool entry whose length wraps on
+                    32 bits, a _Columns row redefining an existing column, a column with the temporary bit)
+  msp_vcsi.msp      a patch whose transforms carry the summary information of a real one (the vc2010 x64 MFC
+                    update KB2565063, transform SP1.1: CharCount 0x0922001F), and the packages it is validated
+                    against: msp_vcbase.msi (matches), msp_vcbase_up.msi (another upgrade code), msp_vcbase_ver.msi
+                    (10.0.40220)
+  v.dll (in msp_base.msi) is a PE file with a version resource: 1.0.0.0, patches 1, 3 and 4 raise it to 1.1.0.0
 Usage: make_msp.py OUTDIR"""
 import os, struct, sys
 
@@ -21,6 +32,30 @@ C2 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9F0C02}"
 PATCH1 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA001}"
 PATCH2 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA002}"
 PATCH3 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA003}"
+PATCH4 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA004}"
+PATCH5 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA005}"
+PATCH6 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA006}"
+C3 = "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9F0C03}"
+VC_PRODUCT = "{1D8E6291-B0D5-35EC-8441-6616F567A0F7}"
+VC_UPGRADE = "{5B75F761-BAC8-33BC-A381-464DDDD813A3}"
+VC_PATCH = "{C67045D4-F4DE-3AB5-B2DB-E3F5DAC14D9C}"
+# the summary information of transform SP1.1 of msp_kb2565063.msp (vcredist_x64.exe 10.0.40219.325), byte for byte:
+# Character Count (PID 16) = 0x0922001F, RevisionNumber "{1D8E...}10.0.40219;{1D8E...}10.0.40219;{5B75...}"
+VC_SUMINFO = bytes.fromhex(
+    "feff0000060002000000000000000000000000000000000001000000e0859ff2f94f6810ab9108002b27b3d930000000980200000e000000"
+    "0100000078000000020000008000000003000000a000000004000000d000000005000000f000000006000000040100000c00000094010000"
+    "12000000a001000013000000cc01000007000000d401000008000000e401000009000000f40100000e000000880200001000000090020000"
+    "02000000e40400001e00000016000000496e7374616c6c6174696f6e2044617461626173650000001e0000002500000056697375616c2043"
+    "2b2b2032303130202078363420526564697374726962757461626c65000000001e000000160000004d6963726f736f667420436f72706f72"
+    "6174696f6e0000001e0000000a000000496e7374616c6c65720000001e000000850000005468697320696e7374616c6c6572206461746162"
+    "61736520636f6e7461696e7320746865206c6f67696320616e64206461746120726571756972656420746f20696e7374616c6c204d696372"
+    "6f736f66742056697375616c20432b2b2032303130202078363420526564697374726962757461626c65202d2031302e302e34303231392e"
+    "00000000400000000081b7590036cc011e0000002300000057696e646f777320496e7374616c6c657220584d4c2028332e352e303632362e"
+    "3329000003000000040000001e000000060000007836343b300000001e000000060000007836343b300000001e000000890000007b314438"
+    "45363239312d423044352d333545432d383434312d3636313646353637413046377d31302e302e34303231393b7b31443845363239312d42"
+    "3044352d333545432d383434312d3636313646353637413046377d31302e302e34303231393b7b35423735463736312d424143382d333342"
+    "432d413338312d3436344444444438313341337d0000000003000000c8000000030000001f002209"
+)
 
 CLSID_PACKAGE = bytes.fromhex("84100c0000000000c000000000000046")
 CLSID_TRANSFORM = bytes.fromhex("82100c0000000000c000000000000046")
@@ -238,6 +273,34 @@ def suminfo(props):
     hdr += bytes.fromhex("e0859ff2f94f6810ab9108002b27b3d9") + struct.pack("<I", 48)
     return hdr + sec
 
+def pe_with_version(ver):
+    """a PE32 DLL with one .rsrc section holding RT_VERSION (VS_FIXEDFILEINFO: file and product version ver)"""
+    a, b, c, d = ver
+    fixed = struct.pack("<13I", 0xFEEF04BD, 0x10000, a << 16 | b, c << 16 | d, a << 16 | b, c << 16 | d, 0x3F, 0, 4, 2, 0, 0, 0)
+    key = "VS_VERSION_INFO\0".encode("utf-16-le")
+    vi = struct.pack("<HHH", 0, len(fixed), 0) + key
+    vi = vi.ljust((len(vi) + 3) // 4 * 4, b"\0") + fixed
+    vi = struct.pack("<H", len(vi)) + vi[2:]
+    # resource tree: root (id 16) -> name dir (id 1) -> language dir (0x409) -> data entry
+    rva = 0x1000
+    def dirent(id_, off, leaf=False): return struct.pack("<II", id_, off | (0 if leaf else 0x80000000))
+    def hdr(n): return struct.pack("<IIHHHH", 0, 0, 0, 0, 0, n)
+    tree = hdr(1) + dirent(16, 24) + hdr(1) + dirent(1, 48) + hdr(1) + dirent(0x409, 72, True)
+    tree += struct.pack("<IIII", rva + 88, len(vi), 0, 0)
+    rsrc = (tree + vi).ljust(0x200, b"\0")
+    dos = bytearray(64); dos[0:2] = b"MZ"; struct.pack_into("<I", dos, 0x3C, 64)
+    coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 224, 0x2102)
+    opt = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII", 0x10B, 1, 0, 0, len(rsrc), 0, 0, 0x1000, 0x1000, 0x10000000, 0x1000, 0x200,
+                      4, 0, 0, 0, 4, 0, 0, 0x2000, 0x200, 0, 2, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    dd = [(0, 0)] * 16
+    dd[2] = (rva, len(tree) + len(vi))
+    opt += b"".join(struct.pack("<II", *x) for x in dd)
+    sec = b".rsrc\0\0\0" + struct.pack("<IIIIIIHHI", len(rsrc), rva, len(rsrc), 0x200, 0, 0, 0, 0, 0x40000040)
+    head = (bytes(dos) + coff + opt + sec).ljust(0x200, b"\0")
+    return head + rsrc
+V10 = pe_with_version((1, 0, 0, 0))
+V11 = pe_with_version((1, 1, 0, 0))
+
 def stored_cab(files):
     """a cabinet with one stored folder: [(name, bytes)]"""
     hdr_files = b""
@@ -278,29 +341,29 @@ ACTIONS = [("CostInitialize", 800), ("FileCost", 900), ("CostFinalize", 1000), (
            ("ProcessComponents", 1600), ("RemoveFiles", 3500), ("InstallFiles", 4000), ("RegisterProduct", 6100),
            ("PublishFeatures", 6300), ("PublishProduct", 6400), ("InstallFinalize", 6600)]
 
-def base_msi():
+def base_msi(product=PRODUCT, version="1.0.0", upgrade=UPGRADE):
     rows = {
-        "Property": [("ProductCode", PRODUCT), ("ProductName", "Titania Patch Test"), ("ProductVersion", "1.0.0"), ("Manufacturer", "Titania"),
-                     ("ProductLanguage", "1033"), ("UpgradeCode", UPGRADE), ("ALLUSERS", "1"), ("PROPA", "base"), ("DELME", "x")],
+        "Property": [("ProductCode", product), ("ProductName", "Titania Patch Test"), ("ProductVersion", version), ("Manufacturer", "Titania"),
+                     ("ProductLanguage", "1033"), ("UpgradeCode", upgrade), ("ALLUSERS", "1"), ("PROPA", "base"), ("DELME", "x")],
         "Directory": [("TARGETDIR", None, "SourceDir"), ("ProgramFilesFolder", "TARGETDIR", "."), ("INSTALLDIR", "ProgramFilesFolder", "TTPATCH|Titania Patch Test")],
-        "Component": [("C1", C1, "INSTALLDIR", 0, None, "a.txt")],
+        "Component": [("C1", C1, "INSTALLDIR", 0, None, "a.txt"), ("C3", C3, "INSTALLDIR", 0, None, "v.dll")],
         "Feature": [("Main", None, "Main", None, 1, 1, None, 0)],
-        "FeatureComponents": [("Main", "C1")],
-        "File": [("a.txt", "C1", "a.txt", 11, None, None, 0, 1)],
-        "Media": [(1, 1, None, "#base.cab", None, None)],
+        "FeatureComponents": [("Main", "C1"), ("Main", "C3")],
+        "File": [("a.txt", "C1", "a.txt", 11, None, None, 0, 1), ("v.dll", "C3", "v.dll", len(V10), "1.0.0.0", "0", 0, 2)],
+        "Media": [(1, 2, None, "#base.cab", None, None)],
         "InstallExecuteSequence": [(a, None, n) for a, n in ACTIONS],
         "Binary": [],
     }
     tables = {n: (SCHEMA[n], rows[n]) for n in SCHEMA}
     si = suminfo({1: 1252, 2: "Installation Database", 7: ";1033", 9: PKGCODE, 14: 200, 15: 2})
-    return cfb(Stg("", CLSID_PACKAGE, database(tables, [("base.cab", stored_cab([("a.txt", b"version 1\r\n")]))]) +
+    return cfb(Stg("", CLSID_PACKAGE, database(tables, [("base.cab", stored_cab([("a.txt", b"version 1\r\n"), ("v.dll", V10)]))]) +
                    [("\x05SummaryInformation", si)]))
 
 def xform_suminfo(code, flags, conds=0):
-    return suminfo({1: 1252, 7: ";1033", 8: ";1033", 9: "%s1.0.0;%s1.0.0;%s" % (code, PRODUCT, UPGRADE), 16: flags | conds << 16})
+    return suminfo({1: 1252, 7: ";1033", 8: ";1033", 9: "%s1.0.0;%s1.0.0;%s" % (code, PRODUCT, UPGRADE), 16: flags << 16 | conds})
 
 EXTRA = [("Key", s(72, True)), ("Data", binary())]
-def customization(code):
+def customization(code, existing_row=False):
     tabs = dict(SCHEMA, TtExtra=EXTRA,
                 _Tables=[("Name", s(64, True))],
                 _Columns=[("Table", s(64, True)), ("Number", i2(True)), ("Name", s(64)), ("Type", i2())])
@@ -312,28 +375,35 @@ def customization(code):
            ("Property", 0x0201, ["NEWPROP", "1"]),
            ("Property", 0x0000, ["DELME"]),
            ("TtExtra", 0x0201, ["k1", 1])]
+    if existing_row:      # the row exists: MSITRANSFORM_ERROR_ADDEXISTINGROW, suppressed by the summary information
+        ops.append(("Property", 0x0201, ["Manufacturer", "Titania"]))
     st = transform(tabs, ops, [("TtExtra.k1", b"binary data")])
-    return cfb(Stg("", CLSID_TRANSFORM, st + [("\x05SummaryInformation", xform_suminfo(code, 0x0002))]))
+    return cfb(Stg("", CLSID_TRANSFORM, st + [("\x05SummaryInformation", xform_suminfo(code, 0x0002, 0x001F if existing_row else 0))]))
 
 PATCH_TABLES = {
     "MsiPatchMetadata": [("Company", s(72, True, True)), ("Property", s(72, True)), ("Value", s(0))],
     "MsiPatchSequence": [("PatchFamily", s(72, True)), ("ProductCode", s(38, True, True)), ("Sequence", s(72)), ("Attributes", i2(null=True))],
 }
-def patch(code, target, removable, seq, text, add_b):
+def patch(code, target, removable, seq, text, add_b, vdll=False, supersede=False, obsoletes="", seq_table=True, truncate=False):
     tabs = dict(SCHEMA, PatchPackage=[("PatchId", s(38, True)), ("Media_", i2())],
                 _Tables=[("Name", s(64, True))],
                 _Columns=[("Table", s(64, True)), ("Number", i2(True)), ("Name", s(64)), ("Type", i2())])
     # T1: the files and properties; a.txt's size and sequence (its bits: 3 and 7)
     ops = [("File", 0x0088, ["a.txt", len(text), 2]), ("Property", 0x0002, ["PROPA", "patched"])]
     cab = [("a.txt", text)]
+    if vdll:              # FileSize, Version, Sequence (bits 3, 4, 7)
+        ops.append(("File", 0x0098, ["v.dll", len(V11), "1.1.0.0", 4]))
+        cab.append(("v.dll", V11))
     if add_b:
         ops += [("File", 0x0801, ["b.txt", "C2", "b.txt", 20, None, None, 0, 3]),
                 ("Component", 0x0601, ["C2", C2, "INSTALLDIR", 0, None, "b.txt"]),
                 ("FeatureComponents", 0x0201, ["Main", "C2"])]
         cab.append(("b.txt", b"added by the patch\r\n"))
     t1 = transform(tabs, ops)
+    if truncate:          # the Property stream's record loses its last byte
+        t1 = [(n, d[:-1]) if n == encode_name("Property", True) else (n, d) for n, d in t1]
     # #T1: the medium, PatchPackage
-    ops2 = [("Media", 0x0601, [2, 3, None, "#PCW_CAB_TT", None, "PATCHMedia"]),
+    ops2 = [("Media", 0x0601, [2, 4, None, "#PCW_CAB_TT", None, "PATCHMedia"]),
             ("Property", 0x0201, ["PATCHNEWPACKAGECODE", code]),
             ("_Tables", 0x0101, ["PatchPackage"]),
             ("_Columns", 0x0401, ["PatchPackage", None, "PatchId", s(38, True)]),
@@ -342,13 +412,48 @@ def patch(code, target, removable, seq, text, add_b):
     t2 = transform(tabs, ops2)
     flags = 0x0002 | 0x0020 | 0x0100     # product, update version, new = base version
     meta = [(None, "AllowRemoval", "1" if removable else "0"), (None, "DisplayName", "Titania test patch " + seq)]
-    db = database({"MsiPatchMetadata": (PATCH_TABLES["MsiPatchMetadata"], meta),
-                   "MsiPatchSequence": (PATCH_TABLES["MsiPatchSequence"], [("TtFamily", target, seq, None)])},
-                  [("PCW_CAB_TT", stored_cab(cab))])
-    si = suminfo({1: 1252, 2: "Patch", 3: "Titania test patch", 5: "Installer,Patching,PCP", 7: target, 8: ":T1;:#T1", 9: code, 15: 1})
+    tables = {"MsiPatchMetadata": (PATCH_TABLES["MsiPatchMetadata"], meta)}
+    if seq_table:
+        tables["MsiPatchSequence"] = (PATCH_TABLES["MsiPatchSequence"], [("TtFamily", target, seq, 1 if supersede else None)])
+    db = database(tables, [("PCW_CAB_TT", stored_cab(cab))])
+    si = suminfo({1: 1252, 2: "Patch", 3: "Titania test patch", 5: "Installer,Patching,PCP", 7: target, 8: ":T1;:#T1", 9: code + obsoletes, 15: 1})
     return cfb(Stg("", CLSID_PATCH, db + [("\x05SummaryInformation", si),
                Stg("T1", CLSID_TRANSFORM, t1 + [("\x05SummaryInformation", xform_suminfo(target, flags))]),
                Stg("#T1", CLSID_TRANSFORM, t2 + [("\x05SummaryInformation", xform_suminfo(target, flags))])]))
+
+def raw_transform(streams):
+    return cfb(Stg("", CLSID_TRANSFORM, streams + [("\x05SummaryInformation", xform_suminfo(PRODUCT, 0))]))
+
+def malformed():
+    """name -> transform bytes, each broken in one way (Property: Property, Value; string refs 2 bytes)"""
+    tabs = dict(SCHEMA, _Columns=[("Table", s(64, True)), ("Number", i2(True)), ("Name", s(64)), ("Type", i2())])
+    good = transform(tabs, [("Property", 0x0002, ["PROPA", "first"]), ("Property", 0x0201, ["NEWPROP", "2"])])
+    prop = encode_name("Property", True)
+    out = {}
+    # a record cut short: the second record loses its last byte (the first one alone would apply)
+    out["msp_trunc.mst"] = raw_transform([(n, d[:-1]) if n == prop else (n, d) for n, d in good])
+    # a record that says it has 5 columns: Property has 2
+    out["msp_wide.mst"] = raw_transform([(n, d + struct.pack("<HHH", 0x0501, 1, 1)) if n == prop else (n, d) for n, d in good])
+    # a string id outside the string pool
+    out["msp_badid.mst"] = raw_transform([(n, d + struct.pack("<HHH", 0x0201, 0x7FF0, 1)) if n == prop else (n, d) for n, d in good])
+    # string pool: "abcd", then a long string whose length (0xFFFFFFFE) wraps past 4 GiB from offset 4
+    pool = struct.pack("<I", 1252) + struct.pack("<HH", 4, 1) + struct.pack("<HH", 0, 1) + struct.pack("<I", 0xFFFFFFFE)
+    out["msp_badpool.mst"] = raw_transform([(encode_name("_StringPool", True), pool), (encode_name("_StringData", True), b"abcdxx")])
+    # _Columns: column 1 of Property under another name
+    out["msp_badcol.mst"] = raw_transform(transform(tabs, [("_Columns", 0x0401, ["Property", 1, "Other", s(72, True)])]))
+    # _Columns: a new column with the temporary bit
+    out["msp_coltype.mst"] = raw_transform(transform(tabs, [("_Columns", 0x0401, ["Property", 3, "Extra", s(72, null=True) | 0x4000])]))
+    return out
+
+def vc_patch():
+    """transforms R and #R with the summary information of a real PatchWiz/WiX patch's transform"""
+    pool = Pool()
+    stub = pool.streams()
+    db = database({"MsiPatchMetadata": (PATCH_TABLES["MsiPatchMetadata"], [(None, "AllowRemoval", "1")])}, [])
+    si = suminfo({1: 1252, 2: "Patch", 7: VC_PRODUCT, 8: ":R;:#R", 9: VC_PATCH, 15: 1})
+    return cfb(Stg("", CLSID_PATCH, db + [("\x05SummaryInformation", si),
+               Stg("R", CLSID_TRANSFORM, stub + [("\x05SummaryInformation", VC_SUMINFO)]),
+               Stg("#R", CLSID_TRANSFORM, stub + [("\x05SummaryInformation", VC_SUMINFO)])]))
 
 out = sys.argv[1]
 def write(name, data):
@@ -356,6 +461,15 @@ def write(name, data):
 write("msp_base.msi", base_msi())
 write("msp_xform.mst", customization(PRODUCT))
 write("msp_wrongxf.mst", customization(OTHER))
-write("msp_patch1.msp", patch(PATCH1, PRODUCT, True, "1.0.1", b"version 2\r\n", True))
+write("msp_patch1.msp", patch(PATCH1, PRODUCT, True, "1.0.1", b"version 2\r\n", True, vdll=True))
 write("msp_patch2.msp", patch(PATCH2, PRODUCT, False, "1.0.2", b"version 3\r\n", False))
 write("msp_other.msp", patch(PATCH3, OTHER, True, "1.0.1", b"version 2\r\n", True))
+write("msp_xformsup.mst", customization(PRODUCT, existing_row=True))
+write("msp_patch3.msp", patch(PATCH4, PRODUCT, True, "1.0.3", b"version 4\r\n", True, vdll=True, supersede=True))
+write("msp_patch4.msp", patch(PATCH5, PRODUCT, True, "1.0.4", b"version 5\r\n", True, vdll=True, obsoletes=PATCH1, seq_table=False))
+write("msp_ptrunc.msp", patch(PATCH6, PRODUCT, True, "1.0.1", b"version 2\r\n", True, truncate=True))
+for name, data in malformed().items(): write(name, data)
+write("msp_vcsi.msp", vc_patch())
+write("msp_vcbase.msi", base_msi(VC_PRODUCT, "10.0.40219", VC_UPGRADE))
+write("msp_vcbase_up.msi", base_msi(VC_PRODUCT, "10.0.40219", UPGRADE))
+write("msp_vcbase_ver.msi", base_msi(VC_PRODUCT, "10.0.40220", VC_UPGRADE))

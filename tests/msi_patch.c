@@ -20,8 +20,12 @@ static int fails;
 #define PRODUCT "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9F0101}"
 #define PATCH1  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA001}"
 #define PATCH2  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA002}"
+#define PATCH4  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA004}"
+#define PATCH5  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA005}"
+#define COMP2   "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9F0C02}"
 
 static char dir[MAX_PATH], base[MAX_PATH], xform[MAX_PATH], wrongxf[MAX_PATH], patch1[MAX_PATH], patch2[MAX_PATH], other[MAX_PATH];
+static char patch3[MAX_PATH], patch4[MAX_PATH], ptrunc[MAX_PATH];
 
 static void fixture(char *out, const char *name) { snprintf(out, MAX_PATH, "%s\\%s", dir, name); }
 
@@ -41,6 +45,27 @@ static BOOL installed_text(const char *name, char *buf, int n)
         return TRUE;
     }
     return FALSE;
+}
+/* the version of the installed v.dll ("" when it is not there) */
+static BOOL dll_version_is(const char *want)
+{
+    static const char *const roots[] = { "C:\\Program Files (x86)\\Titania Patch Test\\v.dll", "C:\\Program Files\\Titania Patch Test\\v.dll" };
+    char v[64] = "";
+    for (int i = 0; i < 2; i++) {
+        DWORD n = sizeof v;
+        if (GetFileAttributesA(roots[i]) == INVALID_FILE_ATTRIBUTES) continue;
+        if (MsiGetFileVersionA(roots[i], v, &n, NULL, NULL)) v[0] = 0;
+        break;
+    }
+    if (strcmp(v, want)) { printf("  v.dll version \"%s\", expected \"%s\"\n", v, want); return FALSE; }
+    return TRUE;
+}
+/* a GUID as the Installer's registry keys spell it */
+static void squash(const char *g, char *out)
+{
+    static const int order[32] = { 8, 7, 6, 5, 4, 3, 2, 1, 13, 12, 11, 10, 18, 17, 16, 15, 21, 20, 23, 22, 26, 25, 28, 27, 30, 29, 32, 31, 34, 33, 36, 35 };
+    for (int i = 0; i < 32; i++) out[i] = g[order[i]];
+    out[32] = 0;
 }
 static BOOL text_is(const char *name, const char *want)
 {
@@ -107,6 +132,30 @@ static void test_apply_transform(void)
     CHECKR(MsiDatabaseApplyTransformA(db, "", 0), ERROR_INVALID_PARAMETER);
     CHECKR(MsiDatabaseApplyTransformA(0, xform, 0), ERROR_INVALID_HANDLE);
     CHECKR(MsiDatabaseApplyTransformA(0xdead, xform, 0), ERROR_INVALID_HANDLE);
+    /* Bug: a broken record ended only its table and the transform reported success. Each fails as a whole. */
+    {
+        static const char *const bad[] = { "msp_trunc.mst",     /* the second Property record cut short */
+                                           "msp_wide.mst",      /* a record with more columns than the table has */
+                                           "msp_badid.mst",     /* a string id outside the string pool */
+                                           "msp_badpool.mst",   /* Bug (i386): a string length that wraps aborted the process */
+                                           "msp_badcol.mst",    /* Bug: a _Columns row renamed an existing column */
+                                           "msp_coltype.mst" }; /* a column type with the temporary bit */
+        for (int i = 0; i < 6; i++) {
+            MSIHANDLE db2;
+            char path[MAX_PATH];
+            fixture(path, bad[i]);
+            CHECKR(MsiOpenDatabaseA(base, MSIDBOPEN_READONLY, &db2), 0);
+            UINT r = MsiDatabaseApplyTransformA(db2, path, 0);
+            if (r != ERROR_INSTALL_TRANSFORM_FAILURE) printf("  %s\n", bad[i]);
+            CHECKR(r, ERROR_INSTALL_TRANSFORM_FAILURE);
+            if (i == 4) {   /* the column keeps its name */
+                MSIHANDLE v;
+                CHECKR(MsiDatabaseOpenViewA(db2, "SELECT `Property` FROM `Property`", &v), 0);
+                MsiCloseHandle(v);
+            }
+            MsiCloseHandle(db2);
+        }
+    }
     {
         WCHAR w[MAX_PATH];
         MultiByteToWideChar(CP_ACP, 0, xform, -1, w, MAX_PATH);
@@ -155,6 +204,33 @@ static void test_transforms_install(void)
     CHECK(!strcmp(b, "Titania Patch Test (transformed)"));
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN && text_is("a.txt", NULL));
+    /* Bug: the error conditions were read from the upper word of the transform's Character Count (where the
+     * validation flags are): a transform that suppresses MSITRANSFORM_ERROR_ADDEXISTINGROW (0x0002001F) and adds a
+     * row that exists failed the install */
+    CHECKR(MsiInstallProductA(base, "TRANSFORMS=msp_xformsup.mst"), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+}
+
+/* ------------------------------------------------------------------ a real patch's transform validation */
+
+/* The summary information of a real patch's transform (vc2010 x64 KB2565063, transform SP1.1: Character Count
+ * 0x0922001F = validate product code, three version fields, new = base version, upgrade code; suppress the five
+ * row/table errors), byte for byte. Bug: the halves were swapped (fixture and code alike), so the upgrade code was
+ * never compared and only the major version was. */
+static void test_real_summary(void)
+{
+    char vcsi[MAX_PATH], good[MAX_PATH], up[MAX_PATH], ver[MAX_PATH];
+    fixture(vcsi, "msp_vcsi.msp"); fixture(good, "msp_vcbase.msi"); fixture(up, "msp_vcbase_up.msi"); fixture(ver, "msp_vcbase_ver.msi");
+    MSIPATCHSEQUENCEINFOA s = { vcsi, MSIPATCH_DATATYPE_PATCHFILE, 99, 99 };
+    CHECKR(MsiDetermineApplicablePatchesA(good, 1, &s), 0);
+    CHECK(s.dwOrder == 0 && s.uStatus == 0);
+    s.dwOrder = 99; s.uStatus = 99;
+    CHECKR(MsiDetermineApplicablePatchesA(up, 1, &s), 0);       /* another upgrade code */
+    CHECK(s.dwOrder == (DWORD)-1 && s.uStatus == ERROR_PATCH_TARGET_NOT_FOUND);
+    s.dwOrder = 99; s.uStatus = 99;
+    CHECKR(MsiDetermineApplicablePatchesA(ver, 1, &s), 0);      /* 10.0.40220: the third field differs */
+    CHECK(s.dwOrder == (DWORD)-1 && s.uStatus == ERROR_PATCH_TARGET_NOT_FOUND);
 }
 
 /* ------------------------------------------------------------------ patch queries */
@@ -235,7 +311,7 @@ static void test_patch_at_install(void)
     CHECKR(MsiInstallProductA(base, "PATCH=nosuch.msp"), ERROR_PATCH_PACKAGE_OPEN_FAILED);
     snprintf(b, sizeof b, "PATCH=\"%s\"", patch1);
     CHECKR(MsiInstallProductA(base, b), 0);
-    CHECK(text_is("a.txt", "version 2\r\n") && text_is("b.txt", "added by the patch\r\n"));
+    CHECK(text_is("a.txt", "version 2\r\n") && text_is("b.txt", "added by the patch\r\n") && dll_version_is("1.1.0.0"));
     check_patch_registered(PATCH1, "1");
     /* MsiEnumPatches */
     n = sizeof tr;
@@ -276,6 +352,40 @@ static void test_patch_at_install(void)
     CHECK(text_is("a.txt", NULL) && text_is("b.txt", NULL));
     check_patch_gone(PATCH1);
     CHECK(GetFileAttributesA(local) == INVALID_FILE_ATTRIBUTES);
+
+    /* registry data the Installer did not write: a Patches entry that is no patch code is skipped (Bug: copied as
+     * a 39-character code), a LocalPackage outside the Installer's cache is not deleted with the product */
+    snprintf(b, sizeof b, "PATCH=\"%s\"", patch1);
+    CHECKR(MsiInstallProductA(base, b), 0);
+    {
+        char sq[40], sqp[40], key[256], decoy[MAX_PATH], list[128];
+        HKEY k;
+        squash(PRODUCT, sq); squash(PATCH1, sqp);
+        snprintf(key, sizeof key, "Software\\Classes\\Installer\\Products\\%s\\Patches", sq);
+        int len = snprintf(list, sizeof list, "%s%cXYZ%c", sqp, 0, 0) + 1;
+        CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), 0);
+        CHECKR(RegSetValueExA(k, "Patches", 0, REG_MULTI_SZ, (BYTE *)list, len), 0);
+        RegCloseKey(k);
+        n = sizeof tr;
+        CHECKR(MsiEnumPatchesA(PRODUCT, 0, code, tr, &n), 0);
+        CHECK(!strcmp(code, PATCH1));
+        n = sizeof tr;
+        CHECKR(MsiEnumPatchesA(PRODUCT, 1, code, tr, &n), ERROR_NO_MORE_ITEMS);
+        CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_ALL, 1, code, NULL, NULL, NULL, NULL), ERROR_NO_MORE_ITEMS);
+        n = sizeof local;
+        CHECKR(MsiGetPatchInfoA(PATCH1, "LocalPackage", local, &n), 0);
+        fixture(decoy, "msp_decoy.msp");   /* the patch, but not in the Installer's cache */
+        CHECK(CopyFileA(patch1, decoy, FALSE));
+        snprintf(key, sizeof key, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Patches\\%s", sqp);
+        CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), 0);
+        CHECKR(RegSetValueExA(k, "LocalPackage", 0, REG_SZ, (BYTE *)decoy, (DWORD)strlen(decoy) + 1), 0);
+        RegCloseKey(k);
+        CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+        check_patch_gone(PATCH1);
+        CHECK(GetFileAttributesA(decoy) != INVALID_FILE_ATTRIBUTES);
+        DeleteFileA(decoy);
+        DeleteFileA(local);   /* the real cached package, no longer registered */
+    }
 }
 
 /* ------------------------------------------------------------------ MsiApplyPatch / MsiRemovePatches */
@@ -309,8 +419,16 @@ static void test_apply_patch(void)
         CHECKR(MsiDeterminePatchSequenceA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, 2, NULL), ERROR_INVALID_PARAMETER);
         CHECKR(MsiDeterminePatchSequenceA("bogus", NULL, MSIINSTALLCONTEXT_MACHINE, 2, s), ERROR_INVALID_PARAMETER);
     }
+    /* Bug: a patch whose transform has a broken record was applied as far as it went */
+    CHECKR(MsiApplyPatchA(ptrunc, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), ERROR_PATCH_PACKAGE_INVALID);
+    CHECK(text_is("a.txt", "version 1\r\n") && text_is("b.txt", NULL));
     CHECKR(MsiApplyPatchA(patch1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
-    CHECK(text_is("a.txt", "version 2\r\n") && text_is("b.txt", "added by the patch\r\n"));
+    CHECK(text_is("a.txt", "version 2\r\n") && text_is("b.txt", "added by the patch\r\n") && dll_version_is("1.1.0.0"));
+    {
+        char path[MAX_PATH];
+        DWORD k = sizeof path;
+        CHECK(MsiGetComponentPathA(PRODUCT, COMP2, path, &k) == INSTALLSTATE_LOCAL);
+    }
     check_patch_registered(PATCH1, "1");
     /* MsiOpenPackage applies the registered patch; the cached package itself stays as installed */
     {
@@ -344,6 +462,17 @@ static void test_apply_patch(void)
     CHECKR(MsiRemovePatchesA(PATCH2, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), ERROR_UNKNOWN_PATCH);
     CHECKR(MsiRemovePatchesA(patch1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);   /* by its file */
     CHECK(text_is("a.txt", "version 1\r\n"));
+    /* Bug: removal left the versioned file the patch raised (1.1 is newer than the base's 1.0) and the file and
+     * component only the patch added */
+    CHECK(dll_version_is("1.0.0.0"));
+    CHECK(text_is("b.txt", NULL));
+    {
+        char path[MAX_PATH];
+        DWORD k = sizeof path;
+        CHECK(MsiGetComponentPathA(PRODUCT, COMP2, path, &k) == INSTALLSTATE_UNKNOWN);
+        k = sizeof path;
+        CHECK(MsiGetComponentPathA(PRODUCT, "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9F0C03}", path, &k) == INSTALLSTATE_LOCAL);
+    }
     check_patch_gone(PATCH1);
     CHECKR(MsiRemovePatchesA(PATCH1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), ERROR_UNKNOWN_PATCH);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
@@ -368,7 +497,7 @@ static void test_apply_patch(void)
     }
     snprintf(b, sizeof b, "%s;%s", patch2, patch1);
     CHECKR(MsiApplyMultiplePatchesA(b, NULL, NULL), 0);
-    CHECK(text_is("a.txt", "version 3\r\n") && text_is("b.txt", "added by the patch\r\n"));
+    CHECK(text_is("a.txt", "version 3\r\n") && text_is("b.txt", "added by the patch\r\n") && dll_version_is("1.1.0.0"));
     check_patch_registered(PATCH1, "1");
     check_patch_registered(PATCH2, "0");
     {
@@ -388,6 +517,69 @@ static void test_apply_patch(void)
     check_patch_gone(PATCH1);
     check_patch_gone(PATCH2);
     CHECK(text_is("a.txt", NULL) && text_is("b.txt", NULL));
+}
+
+/* ------------------------------------------------------------------ sequencing, supersedence, obsolescence */
+
+static void check_state(const char *code, const char *want)
+{
+    char b[16];
+    DWORD n = sizeof b;
+    CHECKR(MsiGetPatchInfoExA(code, PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, "State", b, &n), 0);
+    if (strcmp(b, want)) printf("  %s State %s, expected %s\n", code, b, want);
+    CHECK(!strcmp(b, want));
+}
+static void test_patch_sequence(void)
+{
+    char code[40], target[40];
+    MSIINSTALLCONTEXT ctx;
+    /* Bug: registered patches were applied before new ones whatever their sequence: the older patch of a family,
+     * applied later, won */
+    remove_product();
+    CHECKR(MsiInstallProductA(base, NULL), 0);
+    CHECKR(MsiApplyPatchA(patch2, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECK(text_is("a.txt", "version 3\r\n"));
+    CHECKR(MsiApplyPatchA(patch1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECK(text_is("a.txt", "version 3\r\n") && text_is("b.txt", "added by the patch\r\n"));
+    check_state(PATCH1, "1");
+    check_state(PATCH2, "1");
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+
+    /* supersedence: patch 3 (1.0.3, msidbPatchSequenceSupersedeEarlier) supersedes patch 1 of its family.
+     * Bug: not implemented; the superseded patch stayed MSIPATCHSTATE_APPLIED and was applied on every run. */
+    CHECKR(MsiInstallProductA(base, NULL), 0);
+    CHECKR(MsiApplyPatchA(patch1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECKR(MsiApplyPatchA(patch3, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECK(text_is("a.txt", "version 4\r\n") && text_is("b.txt", "added by the patch\r\n") && dll_version_is("1.1.0.0"));
+    check_state(PATCH1, "2");
+    check_state(PATCH4, "1");
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_SUPERSEDED, 0, code, target, &ctx, NULL, NULL), 0);
+    CHECK(!strcmp(code, PATCH1) && !strcmp(target, PRODUCT));
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_SUPERSEDED, 1, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_APPLIED, 0, code, target, &ctx, NULL, NULL), 0);
+    CHECK(!strcmp(code, PATCH4));
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_APPLIED, 1, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
+    /* a repair keeps it so */
+    CHECKR(MsiReinstallProductA(PRODUCT, REINSTALLMODE_FILEREPLACE | REINSTALLMODE_MACHINEDATA | REINSTALLMODE_USERDATA), 0);
+    CHECK(text_is("a.txt", "version 4\r\n"));
+    check_state(PATCH1, "2");
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    check_patch_gone(PATCH1);
+    check_patch_gone(PATCH4);
+
+    /* obsolescence: patch 4 (no MsiPatchSequence) lists patch 1 in its RevisionNumber */
+    CHECKR(MsiInstallProductA(base, NULL), 0);
+    CHECKR(MsiApplyPatchA(patch1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECKR(MsiApplyPatchA(patch4, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECK(text_is("a.txt", "version 5\r\n"));
+    check_state(PATCH1, "4");
+    check_state(PATCH5, "1");
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_OBSOLETED, 0, code, target, &ctx, NULL, NULL), 0);
+    CHECK(!strcmp(code, PATCH1));
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_OBSOLETED | MSIPATCHSTATE_SUPERSEDED, 1, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    check_patch_gone(PATCH1);
+    check_patch_gone(PATCH5);
 }
 
 /* ------------------------------------------------------------------ msiexec */
@@ -417,7 +609,16 @@ static void test_msiexec(void)
     CHECK(text_is("a.txt", "version 2\r\n") && text_is("b.txt", "added by the patch\r\n"));
     snprintf(c, sizeof c, "msiexec /uninstall %s /package %s /qn", PATCH1, PRODUCT);
     CHECKR(run(c), 0);
-    CHECK(text_is("a.txt", "version 1\r\n"));
+    CHECK(text_is("a.txt", "version 1\r\n") && text_is("b.txt", NULL));
+    check_patch_gone(PATCH1);
+    /* Bug: the documented order (/package first) removed "the product" named by the patch code */
+    snprintf(c, sizeof c, "msiexec /p \"%s\" /qn", patch1);
+    CHECKR(run(c), 0);
+    CHECK(text_is("a.txt", "version 2\r\n"));
+    snprintf(c, sizeof c, "msiexec /package %s /uninstall %s /qn", PRODUCT, PATCH1);
+    CHECKR(run(c), 0);
+    CHECK(text_is("a.txt", "version 1\r\n") && dll_version_is("1.0.0.0"));
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
     check_patch_gone(PATCH1);
     snprintf(c, sizeof c, "msiexec /update \"%s;%s\" /qn", patch1, patch2);
     CHECKR(run(c), 0);
@@ -437,11 +638,14 @@ int main(void)
     *strrchr(dir, '\\') = 0;
     fixture(base, "msp_base.msi"); fixture(xform, "msp_xform.mst"); fixture(wrongxf, "msp_wrongxf.mst");
     fixture(patch1, "msp_patch1.msp"); fixture(patch2, "msp_patch2.msp"); fixture(other, "msp_other.msp");
+    fixture(patch3, "msp_patch3.msp"); fixture(patch4, "msp_patch4.msp"); fixture(ptrunc, "msp_ptrunc.msp");
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     test_apply_transform();
     test_transforms_install();
+    test_real_summary();
     test_patch_at_install();
     test_apply_patch();
+    test_patch_sequence();
     test_msiexec();
     remove_product();
     printf(fails ? "MSI PATCH FAILED (%d)\n" : "MSI PATCH OK\n", fails);

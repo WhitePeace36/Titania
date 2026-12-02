@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -322,6 +323,9 @@ struct Package : Obj {
     Ptr<Database> db;
     std::vector<PatchInfo> patches;          /* in the order applied */
     std::vector<ustr> patches_removed;       /* registered patches MSIPATCHREMOVE takes away (codes) */
+    std::set<ustr> revert_files;             /* File keys a removed patch changed: written whatever the versions */
+    std::set<ustr> patch_gone_comps;         /* components only removed patches added: they go */
+    std::set<ustr> patch_gone_files;         /* files only removed patches added (to remaining components): they go */
     ustr transforms;                         /* the customization transforms applied (TRANSFORMS) */
     std::map<ustr, ustr> props;
     std::map<ustr, Dir> dirs;
@@ -464,8 +468,9 @@ struct PatchFile {
 UINT patch_open(const ustr &path, PatchFile &pf);    /* 0, E_PATCH_PACKAGE_OPEN_FAILED, E_PATCH_PACKAGE_INVALID */
 /* whether the patch applies to a database: its product code is a target and a transform's validation passes */
 bool patch_applicable(Database *target, const PatchFile &pf);
-/* MsiPatchSequence rows: (PatchFamily, Sequence) */
-std::vector<std::pair<ustr, ustr>> patch_sequence(const PatchFile &pf);
+/* MsiPatchSequence rows for a product (empty: all rows); attrs 1 = msidbPatchSequenceSupersedeEarlier */
+struct PatchSeq { ustr family, seq; int attrs = 0; };
+std::vector<PatchSeq> patch_sequence(const PatchFile &pf, const ustr &product = ustr());
 bool version_less(const ustr &a, const ustr &b);
 /* the product's registered customization transforms and patches (squashed codes in order: code, LocalPackage) */
 ustr product_transforms(const ustr &product);

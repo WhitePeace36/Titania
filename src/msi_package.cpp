@@ -526,6 +526,8 @@ static void load_tables(Package *p)
             if (c.attrs == NULLINT) c.attrs = 0;
             p->comps[r->str(1)] = c;
         }
+        /* the components only a removed patch added go */
+        for (auto &k : p->patch_gone_comps) { auto it = p->comps.find(k); if (it != p->comps.end()) it->second.request = IS_ABSENT; }
     }
     if (has_table(p, "FeatureComponents")) {
         query(p, "SELECT `Feature_`, `Component_` FROM `FeatureComponents`", rows);
@@ -684,6 +686,8 @@ static std::vector<MediaRow> load_media(Package *p)
 static bool should_write(Package *p, const File &f)
 {
     if (!file_exists(f.target)) return true;
+    /* removing a patch: the files it changed go back to the base package's, which are older */
+    if (p->revert_files.count(f.key)) return true;
     ustr mode = upper(p->prop(u"REINSTALLMODE"));
     if (mode.empty()) mode = u"OMUS";
     if (mode.find(u'A') != ustr::npos) return true;
@@ -807,7 +811,7 @@ static UINT act_install_files(Package *p)
     for (size_t i = 0; i < p->files.size(); i++) {
         File &f = p->files[i];
         auto it = p->comps.find(f.comp);
-        if (it == p->comps.end() || it->second.action != IS_LOCAL) continue;
+        if (it == p->comps.end() || it->second.action != IS_LOCAL || p->patch_gone_files.count(f.key)) continue;
         if (!should_write(p, f)) { p->log("File: %s not overwritten (newer or same version present)", u8(f.target).c_str()); continue; }
         int m = -1;
         for (size_t k = 0; k < media.size(); k++) if (f.seq <= media[k].last) { m = (int)k; break; }
@@ -869,7 +873,10 @@ static UINT act_remove_files(Package *p)
     std::vector<ustr> gone, dirs;
     for (auto &f : p->files) {
         auto it = p->comps.find(f.comp);
-        if (it == p->comps.end() || !really_remove(p, it->second)) continue;
+        if (it == p->comps.end()) continue;
+        /* a removed patch's own file in a component that stays */
+        if (p->patch_gone_files.count(f.key) && it->second.action == IS_LOCAL && !f.target.empty()) { gone.push_back(f.target); continue; }
+        if (!really_remove(p, it->second)) continue;
         gone.push_back(f.target);
         dirs.push_back(p->target_path(it->second.dir));
     }

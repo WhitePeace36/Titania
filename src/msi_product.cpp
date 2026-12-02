@@ -378,11 +378,24 @@ static void set_multi_sz(HKEY_ root, const ustr &key, const ustr &name, const st
     d += u'\0';
     reg_set(root, key, name, 7, d.data(), (DWORD)d.size() * 2);
 }
+/* the squashed codes of the product's patches (entries that are no patch code are skipped: callers copy
+ * 39-character codes from them) */
 static std::vector<ustr> registered_patch_list(bool m, const ustr &sq)
 {
     ustr v;
     reg_get_str(root_of(m), products_key(m) + sq + u"\\Patches", u"Patches", v);
-    return multi_sz(v);
+    std::vector<ustr> out;
+    for (auto &x : multi_sz(v)) if (x.size() == 32 && unsquash_guid(x).size() == 38 && valid_guid(unsquash_guid(x))) out.push_back(x);
+    return out;
+}
+/* C:\windows\Installer\<name>.msp, nothing else (no folders, no ..) */
+static bool cached_patch_path(const ustr &p)
+{
+    static const char16_t pre[] = u"C:\\windows\\Installer\\";
+    size_t n = sizeof pre / 2 - 1;
+    if (p.size() <= n + 4 || !ieq(p.substr(0, n), ustr(pre)) || !ieq(p.substr(p.size() - 4), u".msp")) return false;
+    for (size_t i = n; i < p.size(); i++) if (p[i] == u'\\' || p[i] == u'/' || p[i] == u':') return false;
+    return p.find(u"..") == ustr::npos;
 }
 ustr product_transforms(const ustr &code)
 {
@@ -412,18 +425,27 @@ void register_patches(Package *p, bool m)
     time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
     char date[16]; snprintf(date, sizeof date, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     for (auto &pi : p->patches) {
-        if (pi.registered) continue;
         ustr sp = squash_guid(pi.code);
         if (sp.empty()) continue;
+        /* a registered patch: its state (superseded or obsoleted by another patch, or applied again) */
+        if (pi.registered) { reg_set_dword(root, ud + u"\\" + sp, u"State", pi.state); continue; }
         /* the cached patch package (one per patch, shared by the products it is applied to) */
         ustr local;
         reg_get_str(root, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
         if (local.empty()) {
-            char n[32];
-            snprintf(n, sizeof n, "%08x.msp", (unsigned)(time(nullptr) ^ (getpid() << 16) ^ (uintptr_t)&pi ^ std::hash<std::u16string>()(sp)));
-            local = u"C:\\windows\\Installer\\" + S(n);
             api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
-            if (!api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(pi.source), wc(local), FALSE)) {
+            /* a new name: never over another cached package (Bug: CopyFile overwrote a name already taken) */
+            uint32_t seed = (uint32_t)(time(nullptr) ^ (getpid() << 16) ^ (uintptr_t)&pi ^ std::hash<std::u16string>()(sp));
+            bool ok = false;
+            for (int tries = 0; tries < 64 && !ok; tries++) {
+                char n[32];
+                seed = seed * 1103515245u + 12345u + (uint32_t)tries;
+                snprintf(n, sizeof n, "%08x.msp", seed);
+                local = u"C:\\windows\\Installer\\" + S(n);
+                ok = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(pi.source), wc(local), TRUE);
+                if (!ok && tt_get_last_error() != ERROR_FILE_EXISTS && tt_get_last_error() != ERROR_ALREADY_EXISTS) break;
+            }
+            if (!ok) {
                 p->log("Patch %s: cannot cache %s", u8(pi.code).c_str(), u8(pi.source).c_str());
                 continue;
             }
@@ -468,7 +490,8 @@ void unregister_patches(const ustr &product, bool m, const std::vector<ustr> &on
         if (used) continue;
         ustr local;
         reg_get_str(root, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
-        if (!local.empty()) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+        /* only a package of the Installer's cache (the value is registry data) */
+        if (cached_patch_path(local)) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
         reg_delete_tree(root, userdata(m) + u"Patches\\" + sp);
         reg_delete_tree(root, patches_key(m) + sp);
     }
@@ -1034,7 +1057,7 @@ static ustr quoted(const ustr &v) { ustr q = u"\""; for (char16_t c : v) { if (c
  * the order to apply them: by MsiPatchSequence where two patches are of one family, else as given */
 static void determine_sequence(Database *target, DWORD n, std::vector<ustr> data, std::vector<int> types, DWORD *order, UINT *status)
 {
-    struct Item { DWORD i; std::vector<std::pair<ustr, ustr>> seq; };
+    struct Item { DWORD i; std::vector<PatchSeq> seq; };
     std::vector<Item> ok;
     for (DWORD i = 0; i < n; i++) {
         order[i] = (DWORD)-1;
@@ -1051,7 +1074,7 @@ static void determine_sequence(Database *target, DWORD n, std::vector<ustr> data
     for (auto &it : ok) {
         size_t at = out.size();
         for (size_t k = 0; k < out.size() && at == out.size(); k++)
-            for (auto &a : it.seq) for (auto &b : out[k].seq) if (a.first == b.first && version_less(a.second, b.second)) at = k;
+            for (auto &a : it.seq) for (auto &b : out[k].seq) if (a.family == b.family && version_less(a.seq, b.seq)) at = k;
         out.insert(out.begin() + at, it);
     }
     for (size_t k = 0; k < out.size(); k++) order[out[k].i] = (DWORD)k;
@@ -1449,14 +1472,14 @@ int tt_msiexec_main(void)
     ustr package, props, repair = u"omus", patches;
     int ui_level = 5;   /* full UI: basic progress here */
     bool norestart = false;
+    ustr opt_package, opt_uninstall;   /* /package and /uninstall: both given remove a patch, in either order */
     for (size_t i = 0; i < args.size(); i++) {
         ustr a = args[i];
         if (a.size() > 1 && (a[0] == u'/' || a[0] == u'-') && a.find(u'=') == ustr::npos) {
             ustr o = upper(a.substr(1));
             auto next = [&]() { return i + 1 < args.size() ? args[++i] : ustr(); };
-            if (o == u"PACKAGE" && mode == REMOVE && !patches.empty()) { mode = UNPATCH; package = next(); }   /* /uninstall PATCH /package PRODUCT */
-            else if (o == u"I" || o == u"PACKAGE") { mode = INSTALL; package = next(); }
-            else if (o == u"UNINSTALL") { mode = REMOVE; package = next(); patches = package; }
+            if (o == u"I" || o == u"PACKAGE") { mode = INSTALL; package = next(); if (o == u"PACKAGE") opt_package = package; }
+            else if (o == u"UNINSTALL") { mode = REMOVE; package = next(); opt_uninstall = package; }
             else if (o == u"X") { mode = REMOVE; package = next(); }
             else if (o == u"P") { mode = PATCH; patches = next(); package = patches; }
             else if (o == u"UPDATE") { mode = UPDATE; patches = next(); package = patches; }
@@ -1488,6 +1511,9 @@ int tt_msiexec_main(void)
         for (char16_t c : v) { if (c == u'"') q += u"\"\""; else q += c; }
         props += u" " + a.substr(0, eq) + u"=\"" + q + u"\"";
     }
+    /* /package PRODUCT /uninstall PATCH (the documented order) or /uninstall PATCH /package PRODUCT.
+     * Bug: only the second order was recognised; the first removed "the product" named by the patch code. */
+    if (!opt_package.empty() && !opt_uninstall.empty() && (mode == INSTALL || mode == REMOVE)) { mode = UNPATCH; package = opt_package; patches = opt_uninstall; }
     if (mode == NONE || package.empty()) { msiexec_usage(); return (int)E_INVALID_COMMAND_LINE; }
     tt_MsiSetInternalUI(ui_level, nullptr);
     if (norestart) props += u" REBOOT=ReallySuppress";

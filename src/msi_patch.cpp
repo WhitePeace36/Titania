@@ -103,6 +103,16 @@ struct XformTrack {
     std::map<int, int> disk_map;      /* media of this patch whose DiskId was taken: the patch's -> the new one */
 };
 
+} // namespace
+
+/* a removed patch's transforms read without applying them (src/msi.h PatchRevert) */
+struct DryScan {
+    std::set<ustr> changed_files;                                   /* File rows it updated or replaced */
+    std::vector<std::pair<ustr, std::vector<Field>>> added;         /* File/Component rows it added: (table, row) */
+};
+
+namespace {
+
 size_t col_width(int type, size_t ref)
 {
     if (is_binary(type)) return 2;
@@ -117,7 +127,11 @@ size_t col_width(int type, size_t ref)
 enum { XE_ADDEXISTINGROW = 1, XE_DELMISSINGROW = 2, XE_ADDEXISTINGTABLE = 4, XE_DELMISSINGTABLE = 8, XE_UPDATEMISSINGROW = 0x10,
        XE_CHANGECODEPAGE = 0x20, XE_VIEWTRANSFORM = 0x100 };
 
-static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int cond, XformTrack *tr, std::string &why, bool strict = true)
+/* the transform's structure is broken (not an error condition): the whole transform fails */
+static UINT malformed(std::string &why, const std::string &what) { why = what; return E_INSTALL_TRANSFORM_FAILURE; }
+
+static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int cond, XformTrack *tr, std::string &why, bool strict = true,
+                            DryScan *dry = nullptr)
 {
     StgStreams ss = scan(stg, sidx);
     std::vector<ustr> pool;
@@ -139,6 +153,9 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
     for (const ustr &name : order) {
         std::vector<uint8_t> d;
         if (!stg.read_stream(ss.tables[name], d)) { why = "unreadable table stream " + u8(name); return E_INSTALL_TRANSFORM_FAILURE; }
+        /* rows for the Patch table are binary deltas, whether or not the table exists in the target */
+        if (tr && name == u"Patch" && !d.empty()) tr->patch_rows = true;
+        if (dry && (name == u"_Tables" || name == u"_Columns")) continue;
         bool is_tables = name == u"_Tables", is_columns = name == u"_Columns";
         std::vector<Column> cols;
         std::vector<size_t> at;     /* transform column -> table column */
@@ -147,7 +164,12 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
         else if (is_columns) cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | 64 }, { u"Type", T_VALID | 2 } };
         else {
             t = db->table(name);
-            if (!t || t->temporary) { met |= XE_UPDATEMISSINGROW; continue; }
+            if (!t || t->temporary) {
+                if (dry) continue;
+                /* rows for a table the database does not have: their size is unknown, they are skipped */
+                met |= XE_UPDATEMISSINGROW;
+                continue;
+            }
             for (size_t c = 0; c < t->cols.size(); c++) if (!(t->cols[c].type & T_TEMPORARY)) { cols.push_back(t->cols[c]); at.push_back(c); }
         }
         int seq_col = -1, key_col = -1, disk_col = -1;
@@ -157,17 +179,20 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
         if (name == u"PatchPackage") for (size_t c = 0; c < cols.size(); c++) if (cols[c].name == u"Media_") media_col = (int)c;
         ustr coltable;
         int colcol = 0;
-        for (size_t n = 0; n + 2 <= d.size();) {
+        /* Bug: a broken record ended only its table, the rest of the transform was applied and it
+         * reported success (and a Patch stream that did not parse slipped past the delta check). */
+        size_t n = 0;
+        for (; n + 2 <= d.size();) {
             uint32_t mask = rd16(&d[n]);
             size_t ncols = (mask & 1) ? (mask >> 8) : cols.size();
-            if (ncols > cols.size()) { why = "a record with more columns than " + u8(name) + " has"; break; }
+            if (ncols > cols.size()) return malformed(why, "a record with more columns than " + u8(name) + " has");
             std::vector<bool> present(cols.size());
             size_t sz = 2;
             for (size_t i = 0; i < ncols; i++) {
                 present[i] = (mask & 1) || (cols[i].type & T_KEY) || (i < 16 && ((mask >> i) & 1));
                 if (present[i]) sz += col_width(cols[i].type, ref);
             }
-            if (n + sz > d.size()) { why = "a truncated record in " + u8(name); break; }
+            if (sz > d.size() - n) return malformed(why, "a truncated record in " + u8(name));
             std::vector<Field> rec(cols.size());
             std::vector<std::pair<ustr, std::shared_ptr<Blob>>> blobs;
             size_t off = n + 2;
@@ -185,7 +210,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                     if (it != ss.streams.end() && stg.read_stream(it->second, b->data)) { rec[i] = Field::of(sn); blobs.push_back({ sn, b }); }
                 } else if (is_string(type)) {
                     uint32_t v = p[0] | p[1] << 8 | (ref == 3 ? p[2] << 16 : 0);
-                    if (v && v < pool.size()) rec[i] = Field::of(pool[v]);
+                    if (v >= pool.size()) return malformed(why, "a string id outside the string pool in " + u8(name));
+                    if (v) rec[i] = Field::of(pool[v]);
                 } else if (col_width(type, ref) == 2) {
                     uint32_t v = rd16(p);
                     if (v) rec[i] = Field::of((int)v - 0x8000);
@@ -214,26 +240,45 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
             }
             if (is_columns) {
                 ustr tn = rec[0].str();
-                /* new tables' columns come without numbers: in order */
-                if (rec[1].null()) { if (tn != coltable) { coltable = tn; colcol = 0; } rec[1] = Field::of(++colcol); }
-                if (!mask) continue;    /* columns are not removed */
                 Table *x = db->table(tn);
-                if (!x || x->temporary) { met |= XE_UPDATEMISSINGROW; continue; }
-                int num = rec[1].integer();
                 std::vector<size_t> pers;
-                for (size_t c = 0; c < x->cols.size(); c++) if (!(x->cols[c].type & T_TEMPORARY)) pers.push_back(c);
+                if (x) for (size_t c = 0; c < x->cols.size(); c++) if (!(x->cols[c].type & T_TEMPORARY)) pers.push_back(c);
+                /* columns come without numbers: in order, after those the table already has */
+                if (rec[1].null()) { if (tn != coltable) { coltable = tn; colcol = (int)pers.size(); } rec[1] = Field::of(++colcol); }
+                if (!mask) continue;    /* columns are not removed */
+                if (!x || x->temporary) { met |= XE_UPDATEMISSINGROW; continue; }
+                int num = rec[1].integer(), type = rec[3].integer();
+                /* Bug: a row for an existing column with another name or type redefined it in place (the rows kept
+                 * their old fields), and unnumbered columns for an existing table overwrote its first ones */
+                if (type == NULLINT || (type & (T_TEMPORARY | T_UNKNOWN)) || rec[2].str().empty())
+                    return malformed(why, "column " + u8(rec[2].str()) + " of " + u8(tn) + " has an invalid type");
                 if (num >= 1 && (size_t)num <= pers.size()) {
-                    if (x->cols[pers[num - 1]].name == rec[2].str()) met |= XE_ADDEXISTINGROW;
-                    else x->cols[pers[num - 1]] = Column{ rec[2].str(), rec[3].integer() };
+                    const Column &ex = x->cols[pers[num - 1]];
+                    if (ex.name != rec[2].str() || ex.type != type)
+                        return malformed(why, "column " + std::to_string(num) + " of " + u8(tn) + " redefined");
+                    met |= XE_ADDEXISTINGROW;
+                    continue;
                 } else if (num >= 1 && (size_t)num == pers.size() + 1) {
                     /* after the persistent columns (temporary ones stay last) */
                     size_t pos = pers.empty() ? 0 : pers.back() + 1;
                     x->cols.insert(x->cols.begin() + pos, Column{ rec[2].str(), rec[3].integer() });
                     for (auto &r : x->rows) r->v.insert(r->v.begin() + pos, Field());
-                } else { why = "column " + u8(rec[2].str()) + " of " + u8(tn) + " out of order"; met |= XE_UPDATEMISSINGROW; continue; }
+                } else return malformed(why, "column " + u8(rec[2].str()) + " of " + u8(tn) + " out of order");
                 std::vector<Column> pc;
                 for (auto &c : x->cols) if (!(c.type & T_TEMPORARY)) pc.push_back(c);
                 db->columns[tn] = pc;
+                continue;
+            }
+            if (dry) {
+                std::vector<Field> keys;
+                for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) keys.push_back(rec[c]);
+                if (!mask || (name != u"File" && name != u"Component")) continue;
+                if (t->find(keys)) { if (name == u"File" && key_col >= 0) dry->changed_files.insert(rec[key_col].str()); }
+                else if (mask & 1) {
+                    std::vector<Field> v(t->cols.size());
+                    for (size_t c = 0; c < cols.size(); c++) v[at[c]] = rec[c];
+                    dry->added.push_back({ name, v });
+                }
                 continue;
             }
             /* patches built from one base number their media alike: a patch's new medium takes the next free
@@ -269,9 +314,10 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 t->rows.push_back(r);
             }
             if (tr && seq_col >= 0 && key_col >= 0 && present[seq_col] && !rec[seq_col].null()) tr->file_seq[rec[key_col].str()] = rec[seq_col].integer();
-            if (tr && name == u"Patch") tr->patch_rows = true;
         }
+        if (n != d.size()) return malformed(why, "a truncated record in " + u8(name));
     }
+    if (dry) return ERROR_SUCCESS;
     if (!db->read_only) db->dirty = true;
     int bad = met & ~cond & 0x3F;
     if (bad) {
@@ -306,11 +352,18 @@ UINT transform_apply_file(Database *db, const ustr &path, int cond)
     return r;
 }
 
-/* the transform's validation (summary information: CharCount low word = MSITRANSFORM_VALIDATE_*,
+/* summary information of a transform, Character Count: the validation flags (MSITRANSFORM_VALIDATE_*) in the
+ * upper word, the error conditions to suppress (MSITRANSFORM_ERROR_*) in the lower one, as PatchWiz writes them
+ * (0x0922001F: product, update version, new = base version, upgrade code; the five row/table conditions).
+ * Bug: the halves were swapped. */
+static int xform_flags(const SummaryInfo &si) { return (int)(((uint32_t)si.integer(16, 0) >> 16) & 0xFFFF); }
+static int xform_conds(const SummaryInfo &si) { return si.integer(16, 0) & 0xFFFF; }
+
+/* the transform's validation (summary information: xform_flags,
  * RevisionNumber "{from}version;{to}version;{UpgradeCode}", Template "platform;languages") */
 static bool transform_valid(Database *db, const SummaryInfo &si, std::string &why)
 {
-    int flags = si.integer(16, 0) & 0xFFFF;
+    int flags = xform_flags(si);
     flags &= ~4;    /* the platform is not validated (Windows does not either) */
     ustr rev = si.str(9);
     ustr from_code, from_ver, upgrade;
@@ -398,27 +451,57 @@ bool patch_applicable(Database *target, const PatchFile &pf)
     return false;
 }
 
-std::vector<std::pair<ustr, ustr>> patch_sequence(const PatchFile &pf)
+std::vector<PatchSeq> patch_sequence(const PatchFile &pf, const ustr &product)
 {
-    std::vector<std::pair<ustr, ustr>> out;
+    std::vector<PatchSeq> out;
     std::vector<Ptr<Record>> rows;
-    if (pf.db->has_table(u"MsiPatchSequence") && !pf.db->run(u"SELECT `PatchFamily`, `Sequence` FROM `MsiPatchSequence`", nullptr, &rows))
-        for (auto &r : rows) out.push_back({ r->str(1), r->str(2) });
+    if (!pf.db->has_table(u"MsiPatchSequence")) return out;
+    bool attrs = pf.db->run(u"SELECT `PatchFamily`, `ProductCode`, `Sequence`, `Attributes` FROM `MsiPatchSequence`", nullptr, &rows) == ERROR_SUCCESS;
+    if (!attrs && pf.db->run(u"SELECT `PatchFamily`, `ProductCode`, `Sequence` FROM `MsiPatchSequence`", nullptr, &rows)) return out;
+    for (auto &r : rows) {
+        /* a row for another product does not count */
+        if (!product.empty() && !r->str(2).empty() && !ieq(r->str(2), product)) continue;
+        int a = attrs ? r->integer(4) : 0;
+        out.push_back({ r->str(1), r->str(3), a == NULLINT ? 0 : a });
+    }
     return out;
 }
 
-/* apply one patch to the package's database; registered: already applied to the installed product */
-static UINT apply_patch(Package *p, const ustr &path, bool registered)
+/* the patch codes a patch obsoletes: the GUIDs after its own in the RevisionNumber */
+static std::vector<ustr> obsoleted_codes(const ustr &s)
 {
-    PatchFile pf;
-    UINT r = patch_open(path, pf);
-    if (r) { p->log("Patch %s: cannot be opened (%u)", u8(path).c_str(), r); return r; }
+    std::vector<ustr> out;
+    for (size_t a = s.find(u'{'); a != ustr::npos && a + 38 <= s.size(); a = s.find(u'{', a + 1))
+        if (valid_guid(s.substr(a, 38))) out.push_back(s.substr(a, 38));
+    return out;
+}
+
+static void patch_metadata(const PatchFile &pf, PatchInfo &pi)
+{
+    if (!pf.db->has_table(u"MsiPatchMetadata")) return;
+    std::vector<Ptr<Record>> rows;
+    if (!pf.db->run(u"SELECT `Property`, `Value` FROM `MsiPatchMetadata` WHERE `Company` IS NULL", nullptr, &rows))
+        for (auto &row : rows) {
+            if (row->str(1) == u"AllowRemoval") { int v = 0; stoi_strict(row->str(2), v); pi.uninstallable = v ? 1 : 0; }
+            else if (row->str(1) == u"DisplayName") pi.display_name = row->str(2);
+            else if (row->str(1) == u"MoreInfoURL") pi.more_info = row->str(2);
+        }
+}
+
+static bool targets(const PatchFile &pf, const ustr &pc)
+{
+    for (auto &t : pf.targets) if (ieq(t, pc)) return true;
+    return false;
+}
+
+/* apply one patch to the package's database; registered: already applied to the installed product */
+static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool registered)
+{
+    UINT r;
     for (auto &x : p->patches) if (ieq(x.code, pf.code)) return ERROR_SUCCESS;
     Database *db = p->db.get();
     ustr pc = db_property(db, "ProductCode");
-    bool listed = false;
-    for (auto &t : pf.targets) if (ieq(t, pc)) listed = true;
-    if (!listed) { p->log("Patch %s (%s) does not target %s", u8(path).c_str(), u8(pf.code).c_str(), u8(pc).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
+    if (!targets(pf, pc)) { p->log("Patch %s (%s) does not target %s", u8(path).c_str(), u8(pf.code).c_str(), u8(pc).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
     std::set<int> old_media;
     if (Table *m = db->table(u"Media")) {
         int c = m->col(u"DiskId");
@@ -435,8 +518,9 @@ static UINT apply_patch(Package *p, const ustr &path, bool registered)
         std::string why;
         if (!read_suminfo(pf.db->stg, ss, sum)) { p->log("Patch %s: transform %s has no summary information", u8(pf.code).c_str(), u8(t).c_str()); continue; }
         if (!transform_valid(db, sum, why)) { p->log("Patch %s: transform %s does not apply: %s", u8(pf.code).c_str(), u8(t).c_str(), why.c_str()); continue; }
-        r = transform_apply(db, pf.db->stg, (uint32_t)si, (sum.integer(16, 0) >> 16) & 0xFFFF, &tr, why, false);
-        if (r) { p->log("Patch %s: transform %s failed: %s", u8(pf.code).c_str(), u8(t).c_str(), why.c_str()); return r; }
+        r = transform_apply(db, pf.db->stg, (uint32_t)si, xform_conds(sum), &tr, why, false);
+        /* a broken transform makes the patch package invalid */
+        if (r) { p->log("Patch %s: transform %s failed: %s", u8(pf.code).c_str(), u8(t).c_str(), why.c_str()); return E_PATCH_PACKAGE_INVALID; }
         any = true;
     }
     if (!any) { p->log("Patch %s: no transform applies to this product", u8(pf.code).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
@@ -489,15 +573,7 @@ static UINT apply_patch(Package *p, const ustr &path, bool registered)
     PatchInfo pi;
     pi.code = pf.code; pi.obsoletes = pf.obsoletes; pi.transforms = pf.transforms; pi.source = path; pi.registered = registered;
     if (registered) pi.local = path;
-    if (pf.db->has_table(u"MsiPatchMetadata")) {
-        std::vector<Ptr<Record>> rows;
-        if (!pf.db->run(u"SELECT `Property`, `Value` FROM `MsiPatchMetadata` WHERE `Company` IS NULL", nullptr, &rows))
-            for (auto &row : rows) {
-                if (row->str(1) == u"AllowRemoval") { int v = 0; stoi_strict(row->str(2), v); pi.uninstallable = v ? 1 : 0; }
-                else if (row->str(1) == u"DisplayName") pi.display_name = row->str(2);
-                else if (row->str(1) == u"MoreInfoURL") pi.more_info = row->str(2);
-            }
-    }
+    patch_metadata(pf, pi);
     p->log("Patch %s (%s) applied%s", u8(pf.code).c_str(), u8(path).c_str(), registered ? " (registered)" : "");
     p->patches.push_back(pi);
     return ERROR_SUCCESS;
@@ -508,6 +584,21 @@ static ustr cl_value(const std::vector<std::pair<ustr, ustr>> &cl, const char *n
     ustr v;
     for (auto &kv : cl) if (kv.first == S(name)) v = kv.second;
     return v;
+}
+
+/* the transforms of a patch that validate against the database */
+static std::vector<uint32_t> valid_transforms(Database *db, const PatchFile &pf)
+{
+    std::vector<uint32_t> out;
+    for (auto &t : split_semicolons(pf.transforms)) {
+        if (t[0] != u':') continue;
+        int si = find_substorage(pf.db->stg, t.substr(1));
+        if (si < 0) continue;
+        SummaryInfo sum;
+        std::string why;
+        if (read_suminfo(pf.db->stg, scan(pf.db->stg, (uint32_t)si), sum) && transform_valid(db, sum, why)) out.push_back((uint32_t)si);
+    }
+    return out;
 }
 
 UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>> &cl)
@@ -533,7 +624,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             StgStreams ss = scan(db->stg, (uint32_t)si);
             SummaryInfo sum;
             if (!read_suminfo(db->stg, ss, sum) || !transform_valid(db, sum, why)) { p->log("Transform %s does not apply: %s", u8(t).c_str(), why.c_str()); return E_INSTALL_TRANSFORM_FAILURE; }
-            r = transform_apply(db, db->stg, (uint32_t)si, (sum.integer(16, 0) >> 16) & 0xFFFF, nullptr, why);
+            r = transform_apply(db, db->stg, (uint32_t)si, xform_conds(sum), nullptr, why);
         } else {
             ustr path = (t.size() > 1 && (t[1] == u':' || t[0] == u'\\')) ? t : dir + t;
             std::string u = unix_path(path);
@@ -542,7 +633,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             StgStreams ss = scan(stg, 0);
             SummaryInfo sum;
             if (!read_suminfo(stg, ss, sum) || !transform_valid(db, sum, why)) { p->log("Transform %s does not apply: %s", u8(path).c_str(), why.c_str()); return E_INSTALL_TRANSFORM_FAILURE; }
-            r = transform_apply(db, stg, 0, (sum.integer(16, 0) >> 16) & 0xFFFF, nullptr, why);
+            r = transform_apply(db, stg, 0, xform_conds(sum), nullptr, why);
             t = path;
         }
         if (r) { p->log("Transform %s failed: %s", u8(t).c_str(), why.c_str()); return r; }
@@ -551,36 +642,106 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         applied += t;
     }
     p->transforms = applied;    /* full paths (RegisterProduct caches the files) */
-    /* patches: those registered with the product (except the ones being removed), then the new ones */
+    /* patches: those registered with the product (except the ones being removed) and the new ones, in one
+     * sequence. Bug: registered patches came first, so an older patch of a family applied after a newer one
+     * won. */
     std::vector<ustr> remove = split_semicolons(cl_value(cl, "MSIPATCHREMOVE"));
     for (ustr &x : remove)
         if (!valid_guid(x)) { PatchFile pf; if (!patch_open(x, pf)) x = pf.code; }
+    struct Cand { ustr path; bool registered; PatchFile pf; std::vector<PatchSeq> seq; DWORD state = 1; };
+    std::vector<Cand> cands;
+    std::vector<std::pair<PatchFile, std::vector<uint32_t>>> removed;   /* removed patches and their transforms for this product */
     bool changed = false;
     if (installed)
         for (auto &kv : product_patches(pc)) {
             bool drop = false;
             for (auto &x : remove) if (ieq(x, kv.first)) drop = true;
-            if (drop) { p->patches_removed.push_back(kv.first); changed = true; continue; }
-            UINT r = apply_patch(p, kv.second, true);
+            Cand c{ kv.second, true, {}, {}, 1 };
+            UINT r = patch_open(kv.second, c.pf);
+            if (drop) {
+                p->patches_removed.push_back(kv.first);
+                changed = true;
+                if (!r) { std::vector<uint32_t> v = valid_transforms(db, c.pf); removed.push_back({ c.pf, v }); }
+                continue;
+            }
             if (r) { p->log("Registered patch %s cannot be applied (%u)", u8(kv.first).c_str(), r); return r; }
+            cands.push_back(std::move(c));
         }
-    /* new patches in sequence order: by MsiPatchSequence where two are of one family, else as listed */
-    std::vector<std::pair<ustr, std::vector<std::pair<ustr, ustr>>>> order;
     for (auto &path : split_semicolons(cl_value(cl, "PATCH"))) {
-        ustr full = (path.size() > 1 && (path[1] == u':' || path[0] == u'\\')) ? path : dir + path;
-        PatchFile pf;
-        std::vector<std::pair<ustr, ustr>> seq;
-        if (!patch_open(full, pf)) seq = patch_sequence(pf);
+        Cand c{ (path.size() > 1 && (path[1] == u':' || path[0] == u'\\')) ? path : dir + path, false, {}, {}, 1 };
+        if (UINT r = patch_open(c.path, c.pf)) { p->log("Patch %s: cannot be opened (%u)", u8(c.path).c_str(), r); return r; }
+        if (!targets(c.pf, pc)) { p->log("Patch %s (%s) does not target %s", u8(c.path).c_str(), u8(c.pf.code).c_str(), u8(pc).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
+        bool dup = false;
+        for (auto &x : cands) if (ieq(x.pf.code, c.pf.code)) dup = true;
+        if (!dup) cands.push_back(std::move(c));
+        changed = true;
+    }
+    for (auto &c : cands) c.seq = patch_sequence(c.pf, pc);
+    /* sequence: a patch goes before the first one of its family with a higher sequence, else in the order
+     * registered, then given */
+    std::vector<size_t> order;
+    for (size_t i = 0; i < cands.size(); i++) {
         size_t at = order.size();
         for (size_t k = 0; k < order.size() && at == order.size(); k++)
-            for (auto &a : seq) for (auto &b : order[k].second) if (a.first == b.first && version_less(a.second, b.second)) at = k;
-        order.insert(order.begin() + at, { full, seq });
+            for (auto &a : cands[i].seq) for (auto &b : cands[order[k]].seq) if (a.family == b.family && version_less(a.seq, b.seq)) at = k;
+        order.insert(order.begin() + at, i);
     }
-    for (auto &o : order) {
-        const ustr &full = o.first;
-        UINT r = apply_patch(p, full, false);
-        if (r) return r;
-        changed = true;
+    /* supersedence (MsiPatchSequence: a later patch of the family with msidbPatchSequenceSupersedeEarlier) and
+     * obsolescence (the codes in the RevisionNumber; Windows Installer 3.0+ uses them only for patches without
+     * MsiPatchSequence): such patches stay registered, MSIPATCHSTATE_SUPERSEDED / _OBSOLETED, and are not applied */
+    for (auto &x : cands)
+        for (auto &y : cands) {
+            if (&x == &y) continue;
+            for (auto &a : x.seq) for (auto &b : y.seq)
+                if ((b.attrs & 1) && a.family == b.family && version_less(a.seq, b.seq)) x.state = 2;
+        }
+    for (auto &y : cands) {
+        if (y.state != 1 || !y.seq.empty()) continue;
+        for (auto &code : obsoleted_codes(y.pf.obsoletes))
+            for (auto &x : cands) if (&x != &y && x.state == 1 && ieq(x.pf.code, code)) x.state = 4;
+    }
+    for (size_t i : order) {
+        Cand &c = cands[i];
+        if (c.state == 1) {
+            UINT r = apply_patch(p, c.pf, c.path, c.registered);
+            if (r) { if (c.registered) p->log("Registered patch %s cannot be applied (%u)", u8(c.pf.code).c_str(), r); return r; }
+            continue;
+        }
+        PatchInfo pi;
+        pi.code = c.pf.code; pi.obsoletes = c.pf.obsoletes; pi.transforms = c.pf.transforms; pi.source = c.path; pi.registered = c.registered;
+        if (c.registered) pi.local = c.path;
+        pi.state = c.state;
+        patch_metadata(c.pf, pi);
+        p->log("Patch %s %s", u8(c.pf.code).c_str(), c.state == 2 ? "superseded" : "obsoleted");
+        p->patches.push_back(pi);
+    }
+    /* removed patches: the files they changed are written again whatever their version (the patched file is
+     * newer), the files and components only they added go (Bug: removal kept versioned files patched and left
+     * the patch's own files installed). */
+    for (auto &rm : removed) {
+        DryScan ds;
+        for (uint32_t si : rm.second) {
+            std::string why;
+            if (transform_apply(db, rm.first.db->stg, si, 0x3F, nullptr, why, false, &ds)) p->log("Patch %s: %s", u8(rm.first.code).c_str(), why.c_str());
+        }
+        for (auto &k : ds.changed_files) p->revert_files.insert(k);
+        for (int pass = 0; pass < 2; pass++)    /* components before their files */
+            for (auto &a : ds.added) {
+                if ((a.first == u"Component") != (pass == 0)) continue;
+                Table *t = db->table(a.first);
+                std::vector<Field> keys;
+                for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(a.second[c]);
+                if (t->find(keys)) continue;
+                auto row = std::make_shared<Row>();
+                row->v = a.second;
+                t->rows.push_back(row);
+                if (pass == 0) p->patch_gone_comps.insert(keys[0].str());
+                else {
+                    int cc = t->col(u"Component_");
+                    if (cc < 0 || !p->patch_gone_comps.count(row->v[cc].str())) p->patch_gone_files.insert(keys[0].str());
+                }
+                p->log("Patch %s: %s %s goes with it", u8(rm.first.code).c_str(), u8(a.first).c_str(), u8(keys[0].str()).c_str());
+            }
     }
     /* a patch for an installed product reinstalls it */
     if (installed && changed && cl_value(cl, "REINSTALL").empty() && cl_value(cl, "REMOVE").empty()) cl.push_back({ u"REINSTALL", u"ALL" });
