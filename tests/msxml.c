@@ -1026,6 +1026,55 @@ static DWORD WINAPI create_thread(void *arg)
     CoUninitialize();
     return 0;
 }
+/* xs:import reads the imported schema file, but nothing that file references through an entity or DTD
+ * (bug: libxml2 parses imports with NOENT, so an imported schema pulled in another host file) */
+static void test_schema_imports(void)
+{
+    char tmp[MAX_PATH], p[MAX_PATH + 64], buf[1024]; WCHAR w[MAX_PATH + 64];
+    GetTempPathA(MAX_PATH, tmp);
+#define TMPF(name) (snprintf(p, sizeof p, "%s%s", tmp, name), p)
+    write_file(TMPF("msx_bad.txt"), "<<< not XML: reading it breaks the schema");
+    static const char *imp_fmt = "<!DOCTYPE xs:schema [<!ENTITY e SYSTEM \"msx_bad.txt\">]>"
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:b\">"
+        "<xs:annotation><xs:documentation>%s</xs:documentation></xs:annotation>"
+        "<xs:simpleType name=\"t\"><xs:restriction base=\"xs:string\"><xs:enumeration value=\"plain\"/></xs:restriction></xs:simpleType></xs:schema>";
+    snprintf(buf, sizeof buf, imp_fmt, "&e;"); write_file(TMPF("msx_b.xsd"), buf);
+    snprintf(buf, sizeof buf, imp_fmt, "doc"); write_file(TMPF("msx_c.xsd"), buf);   /* a DOCTYPE, no reference */
+    static const char *main_fmt = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:b=\"urn:b\" targetNamespace=\"urn:a\">"
+        "<xs:import namespace=\"urn:b\" schemaLocation=\"%s\"/><xs:element name=\"v\" type=\"b:t\"/></xs:schema>";
+    snprintf(buf, sizeof buf, main_fmt, "msx_b.xsd"); write_file(TMPF("msx_a.xsd"), buf);
+    snprintf(buf, sizeof buf, main_fmt, "msx_c.xsd"); write_file(TMPF("msx_a2.xsd"), buf);
+    CLSID c30;
+    CHECK(CLSIDFromProgID(L"Msxml2.XMLSchemaCache.3.0", &c30) == S_OK);
+    /* 3.0: the import loads, the entity is not read; 6.0: ProhibitDTD rejects the imported schema */
+    for (int pass = 0; pass < 2; pass++) {
+        IXMLDOMSchemaCollection2 *c = NULL;
+        CHECK(CoCreateInstance(pass ? &CLSID_XMLSchemaCache60 : &c30, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMSchemaCollection2, (void **)&c) == S_OK && c);
+        if (!c) continue;
+        MultiByteToWideChar(CP_ACP, 0, TMPF(pass ? "msx_a2.xsd" : "msx_a.xsd"), -1, w, MAX_PATH + 64);
+        BSTR ns = SysAllocString(L"urn:a");
+        VARIANT v; VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(w);
+        HRESULT hr = IXMLDOMSchemaCollection2_add(c, ns, v), vr = S_FALSE;
+        VariantClear(&v); SysFreeString(ns);
+        if (hr == S_OK) {
+            IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+            VARIANT sc; VariantInit(&sc); sc.vt = VT_DISPATCH; sc.pdispVal = (IDispatch *)c;
+            IXMLDOMParseError *pe = NULL;
+            CHECK(IXMLDOMDocument2_put_validateOnParse(d, VARIANT_FALSE) == S_OK && IXMLDOMDocument2_putref_schemas(d, sc) == S_OK);
+            CHECK(load_str(d, L"<v xmlns=\"urn:a\">plain</v>") == S_OK);
+            vr = IXMLDOMDocument2_validate(d, &pe);
+            if (pe) IXMLDOMParseError_Release(pe);
+            IXMLDOMDocument2_Release(d);
+        }
+        if (!pass) CHECK(hr == S_OK && vr == S_OK);
+        else CHECK(vr != S_OK);
+        IXMLDOMSchemaCollection2_Release(c);
+    }
+    const char *files[] = { "msx_bad.txt", "msx_b.xsd", "msx_c.xsd", "msx_a.xsd", "msx_a2.xsd" };
+    for (int i = 0; i < 5; i++) DeleteFileA(TMPF(files[i]));
+#undef TMPF
+}
+
 /* deep documents on a thread with a 1 MB stack: 3.0 has no MaxElementDepth, libxml2's 2048 levels are the
  * cap (deeper ones fail to load, never crash), and everything that walks the tree works at that depth */
 static DWORD WINAPI deep_thread(void *arg)
@@ -1236,6 +1285,7 @@ int main(int argc, char **argv)
     test_relative_refs();
     test_xml_decl();
     test_schema_cache();
+    test_schema_imports();
     test_threads();
     test_deep();
     if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); }

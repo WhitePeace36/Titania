@@ -268,7 +268,10 @@ std::string base_url(const std::string &p)
  * the switches of the document whose operation runs on this thread (parse, validate, transform). Every
  * external load of libxml2 goes through msx_entity_loader, which applies them and reads through open_url;
  * other users of libxml2 in the process (no policy set) keep the loader they had. */
-struct LoadPolicy { bool resolve, prohibit_dtd; };
+struct LoadPolicy {
+    bool resolve, prohibit_dtd;
+    bool schema_imports;   /* only the main document of an xs:import/include; nothing it references */
+};
 static __thread const LoadPolicy *load_policy;
 struct PolicyScope {
     const LoadPolicy *prev;
@@ -277,11 +280,20 @@ struct PolicyScope {
 };
 static const LoadPolicy no_loads = { false, true };
 static xmlExternalEntityLoader host_loader;
+static void prohibit_subset(void *c, const xmlChar *, const xmlChar *, const xmlChar *) { xmlStopParser((xmlParserCtxtPtr)c); }
 static xmlParserInputPtr msx_entity_loader(const char *url, const char *id, xmlParserCtxtPtr ctxt)
 {
     const LoadPolicy *p = load_policy;
     if (!p) return host_loader ? host_loader(url, id, ctxt) : NULL;
     if (!p->resolve || !url) return NULL;   /* ResolveExternals off: nothing outside the document is read */
+    if (p->schema_imports) {
+        /* libxml2 reads an imported schema with NOENT (xmlschemas.c): the schema file itself is read
+         * (nothing on the parser's input stack yet), its external DTD and entities are not, its own entities
+         * are not substituted, and with ProhibitDTD a DOCTYPE stops it */
+        if (!ctxt || ctxt->inputNr > 0) return NULL;
+        xmlCtxtSetOptions(ctxt, ctxt->options & ~(XML_PARSE_NOENT | XML_PARSE_DTDLOAD | XML_PARSE_DTDATTR | XML_PARSE_DTDVALID));
+        if (p->prohibit_dtd && ctxt->sax) ctxt->sax->internalSubset = prohibit_subset;
+    }
     FILE *f = open_url(url);
     if (!f) return NULL;
     std::string b = read_all(f);
@@ -2301,6 +2313,12 @@ SchemaCache *our_cache(IUnknown *u);
 struct ValidationMsg { std::string msg; };
 struct SchemaCache final : IXMLDOMSchemaCollection2 {
     LONG refs = 1; int ver;
+    /* what xs:import/xs:include read: the schema files, under the version's ProhibitDTD default */
+    const LoadPolicy *import_policy() const
+    {
+        static const LoadPolicy v6 = { true, true, true }, v3 = { true, false, true };
+        return ver >= 6 ? &v6 : &v3;
+    }
     bool validate_on_load = true;
     struct Entry { std::string uri; xmlDocPtr doc; xmlSchemaPtr schema; };
     std::vector<Entry> entries;
@@ -2359,8 +2377,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (pc) {
             xmlSchemaSetParserStructuredErrors(pc, [](void *, const xmlError *) {}, NULL);
             /* xs:import/xs:include of local files, relative to the schema's location */
-            static const LoadPolicy schema_loads = { true, false };
-            PolicyScope ps(&schema_loads);
+            PolicyScope ps(import_policy());
             sc = xmlSchemaParse(pc);
             xmlSchemaFreeParserCtxt(pc);
         }
@@ -2409,8 +2426,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         for (Entry &e : o->entries) {
             xmlDocPtr d = xmlCopyDoc(e.doc, 1);
             xmlSchemaParserCtxtPtr pc = d ? xmlSchemaNewDocParserCtxt(d) : NULL;
-            static const LoadPolicy schema_loads = { true, false };
-            PolicyScope ps(&schema_loads);
+            PolicyScope ps(import_policy());
             xmlSchemaPtr sc = pc ? xmlSchemaParse(pc) : NULL;
             if (pc) xmlSchemaFreeParserCtxt(pc);
             if (!sc) { if (d) xmlFreeDoc(d); return E_FAIL; }
