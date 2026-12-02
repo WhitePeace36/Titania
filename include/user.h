@@ -223,6 +223,7 @@ bool  tt_wl_test_key(uint32_t evdev, bool down);   /* a key through the xkb stat
 void  tt_wl_test_reenter(struct tt_wl_window *ww);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
+bool  tt_wl_commit_alpha(struct tt_wl_window *ww);   /* a new constant alpha by the compositor alone (false: repaint) */
 int   tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max);   /* test hook: commit pacing state and frame log */
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 

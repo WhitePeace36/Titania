@@ -103,9 +103,11 @@ static void test_key_focus(void)
     DestroyWindow(top);
 }
 
+static int solid_paints;   /* WM_PAINTs of solid() windows */
 static LRESULT CALLBACK solid_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_PAINT) {
+        solid_paints++;
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT r; GetClientRect(h, &r);
         HBRUSH b = CreateSolidBrush((COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -633,9 +635,43 @@ static int layered(void)
     wait_ms(300);
     if (compose && compose(h, 0, 0, &argb, &dummy, &rects)) {
         argb = lw_px(h, 60, 40);
-        if (lw_mult != 0xFFFFFFFFu) { CHECK(may_modify && lw_mult == 0x80808080u && (argb & 0xFFFFFF) == 0x4080C0); printf("layered: alpha modifier\n"); }
+        BOOL modifier = lw_mult != 0xFFFFFFFFu;
+        if (modifier) { CHECK(may_modify && lw_mult == 0x80808080u && (argb & 0xFFFFFF) == 0x4080C0); printf("layered: alpha modifier\n"); }
         else { CHECK(argb == 0x80204060u); printf("layered: premultiplied pixels\n"); }   /* alpha 0x80, the colour halved */
         CHECK(lw_rects == -1);
+        /* only the alpha changes (a fade): the compositor's multiplier, no repaint (review 99 L3: every call
+         * repainted the whole window); without the modifier the pixels are composed again */
+        solid_paints = 0;
+        CHECK(SetLayeredWindowAttributes(h, 0, 0x60, LWA_ALPHA));
+        wait_ms(300);
+        argb = lw_px(h, 60, 40);
+        if (modifier) CHECK(solid_paints == 0 && lw_mult == 0x60606060u && (argb & 0xFFFFFF) == 0x4080C0);
+        else CHECK(argb == 0x60183048u);
+        CHECK(SetLayeredWindowAttributes(h, 0, 128, LWA_ALPHA));
+        wait_ms(300);
+        /* hidden and shown through a new wl_surface (the replace path of a hide with a paced frame queued,
+         * forced by the pace hook): the alpha comes back on the new surface and a later change reaches it
+         * (review 99 H1: the multiplier object of the given-up surface was kept: the window came back
+         * opaque, and the next change was a protocol error that ended the connection) */
+        typedef int (WINAPI *pace_t)(HWND, int, LONGLONG *, int, void *, const LONGLONG *);
+        pace_t pace = (pace_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPace");
+        LONGLONG po[17] = { 0 };
+        CHECK(pace && pace(h, 0, po, 17, NULL, NULL) == 17);
+        LONGLONG replaced = po[9];
+        CHECK(pace && pace(h, 3, po, 17, NULL, NULL) == 0);
+        ShowWindow(h, SW_HIDE); wait_ms(100);
+        ShowWindow(h, SW_SHOW); wait_ms(400);
+        CHECK(pace(h, 0, po, 17, NULL, NULL) == 17 && po[9] == replaced + 1);
+        argb = lw_px(h, 60, 40);
+        if (modifier) CHECK(lw_mult == 0x80808080u && (argb & 0xFFFFFF) == 0x4080C0);
+        else CHECK(argb == 0x80204060u);
+        CHECK(SetLayeredWindowAttributes(h, 0, 0x40, LWA_ALPHA));
+        wait_ms(300);
+        argb = lw_px(h, 60, 40);
+        if (modifier) CHECK(lw_mult == 0x40404040u);
+        else CHECK(argb == 0x40102030u);
+        CHECK(IsWindow(h) && SetLayeredWindowAttributes(h, 0, 128, LWA_ALPHA));
+        wait_ms(300);
         /* colour key: those pixels become transparent */
         CHECK(SetLayeredWindowAttributes(h, RGB(0x40, 0x80, 0xC0), 0, LWA_COLORKEY));
         wait_ms(300);

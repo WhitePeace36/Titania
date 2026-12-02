@@ -103,9 +103,11 @@ struct tt_wl_window {
     uint32_t c_key;
     pixman_region32_t c_clip;
     struct wp_alpha_modifier_surface_v1 *amod;
+    struct wl_surface *amod_for;       /* the surface amod was made for (test hook: replace_surface must make a new one) */
     uint32_t amod_sent;                /* the multiplier the compositor has (UINT32_MAX: opaque, none set) */
     int input_rects;                   /* the input region sent last: its rectangle count (-1: the whole surface) */
     bool in_on;                        /* SetWindowRgn: the input region (buffer pixels), sent again for a new surface */
+    bool test_replace;                 /* test hook: the next hide gives up the surface (replace_surface) */
     pixman_region32_t in_rgn;
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
     unsigned opaque_decls;  /* test hook: opaque regions declared on the current surface */
@@ -454,14 +456,16 @@ static void pace_detach(struct tt_wl_window *ww)
  * subsurface, 16 decoration object, 32 pointer focus, 64 keyboard focus), commits waiting now, opaque regions declared on this surface,
  * made for this surface (1 confinement, 2 idle inhibitor, 4 pointer lock), commits waiting as the
  * last hide found them, constrained feedback for a replaced surface, whether the last hide found a
- * wait_barrier sent on its surface }; op 2: send a request that is a protocol error; op 1: the frames
+ * wait_barrier sent on its surface }; op 2: send a request that is a protocol error; op 3: the next hide
+ * gives up the surface as if a paced frame were still queued (replace_surface); op 1: the frames
  * resolved since the last call, oldest first, three values each (commit ns, present ns or 0 for discarded, flags: 1 waited, 2 timestamp); returns the
  * number of values written, -1 on misuse */
 int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 {
-    if (!ww || !out || max < 0 || op < 0 || op > 2) return -1;
+    if (!ww || !out || max < 0 || op < 0 || op > 3) return -1;
     tt_wl_lock();
     int n = 0;
+    if (op == 3) { ww->test_replace = true; tt_wl_unlock(); return 0; }   /* the next hide replaces the surface */
     if (op == 2) {   /* a protocol error on purpose (a second role for the toplevel surface): the process must end */
         /* (a sync first: its reply comes in the same batch as the error and is still queued when
          * the error is dispatched, which is what made the event thread spin) */
@@ -627,7 +631,7 @@ static void apply_alpha_modifier(struct tt_wl_window *ww)
     if (!wl.alpha_mgr || !ww->surface) return;
     uint32_t want = ww->c_alpha >= 255 ? UINT32_MAX : (uint32_t)(((uint64_t)ww->c_alpha * UINT32_MAX) / 255);
     if (want == ww->amod_sent || (!ww->amod && want == UINT32_MAX)) return;
-    if (!ww->amod) ww->amod = wp_alpha_modifier_v1_get_surface(wl.alpha_mgr, ww->surface);
+    if (!ww->amod) { ww->amod = wp_alpha_modifier_v1_get_surface(wl.alpha_mgr, ww->surface); ww->amod_for = ww->surface; }
     wp_alpha_modifier_surface_v1_set_multiplier(ww->amod, want);
     ww->amod_sent = want;
 }
@@ -814,6 +818,23 @@ void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, c
     ww->alpha = pixel_alpha || ww->c_key_on || ww->c_clip_on || (ww->c_alpha < 255 && !wl.alpha_mgr);
     tt_wl_unlock();
 }
+/* SetLayeredWindowAttributes changing only the constant alpha: when the compositor applies it
+ * (wp_alpha_modifier_v1) and the surface shows a frame, a commit with the new multiplier is all it takes,
+ * no repaint (Windows does not repaint either). false: the pixels must be composed again. */
+bool tt_wl_commit_alpha(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok || !wl.alpha_mgr) return false;
+    tt_wl_lock();
+    bool done = ww->surface && ww->configured && ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b;
+    if (done) {
+        uint32_t before = ww->amod_sent;
+        apply_alpha_modifier(ww);
+        if (ww->amod_sent != before) wl_surface_commit(ww->surface);
+    }
+    tt_wl_unlock();
+    if (done) flush();
+    return done;
+}
 /* SetWindowRgn: where the window takes pointer input (buffer pixels; NULL: everywhere). Under the lock. */
 static void send_input_region(struct tt_wl_window *ww)
 {
@@ -855,7 +876,8 @@ bool tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, u
     tt_wl_lock();
     *argb = 0xDEADBEEF;
     if (ww->gdi_last >= 0) { tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last]; if (g->px && x >= 0 && y >= 0 && x < g->w && y < g->h) *argb = g->px[(size_t)y * g->w + x]; }
-    *mult = ww->amod_sent; *input_rects = ww->input_rects;
+    *mult = ww->amod && ww->amod_for != ww->surface ? 0 : ww->amod_sent;   /* 0: an object of another (given up) surface */
+    *input_rects = ww->input_rects;
     bool r = ww->surface != nullptr;
     tt_wl_unlock();
     return r;
@@ -1585,6 +1607,12 @@ static int replace_surface(struct tt_wl_window *ww)
     ww->out_mask = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
     ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
+    /* the alpha multiplier belongs to the old surface: a request on it once that is destroyed is the
+     * protocol error no_surface (the connection ends), and the new surface has no multiplier yet; the next
+     * commit makes one (apply_alpha_modifier). Bug (review 99 H1): kept, a hidden and shown layered window
+     * came back opaque and its next alpha change ended the program's Wayland connection. */
+    if (ww->amod) wp_alpha_modifier_surface_v1_destroy(ww->amod);
+    ww->amod = NULL; ww->amod_for = NULL; ww->amod_sent = UINT32_MAX;
     ww->pace_waiting = 0; ww->pace_gen++;      /* nothing of the new surface is queued */
     ww->pace_wait_sent = false;
     tt_pace_restart(&ww->pace);
@@ -1640,7 +1668,8 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
         update_inhibit(ww);
-        bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent);
+        bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent || ww->test_replace);
+        ww->test_replace = false;
         ww->pace_hide_waiting = ww->pace_waiting;
         ww->pace_hide_wait_sent = ww->pace_wait_sent;
         if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
@@ -1713,7 +1742,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
     if (ww->amod) wp_alpha_modifier_surface_v1_destroy(ww->amod);
-    ww->amod = NULL; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;
+    ww->amod = NULL; ww->amod_for = NULL; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;
+    if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
+    if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
+    ww->c_clip_on = ww->in_on = false;
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
     if (ww->surface) wl_surface_destroy(ww->surface);
