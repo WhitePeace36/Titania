@@ -255,6 +255,15 @@ void tt_spawn_main_started(DWORD tid, void *teb)
     __atomic_store_n(&tt_spawn_info->main_tid, (uint32_t)tid, __ATOMIC_RELEASE);
     futex(&tt_spawn_info->main_tid, FUTEX_WAKE, INT32_MAX);   /* CreateProcess waits for it */
 }
+/* tt_load_exe, once the image is mapped and PEB.ImageBaseAddress set, before its imports: our PEB for the parent's
+ * NtQueryInformationProcess (what a Windows child that has not started yet shows; ProcessParameters are filled) */
+void tt_spawn_publish_peb(void)
+{
+    if (!main_shared() || !(tt_spawn_info->flags & TT_SPAWN_HAS_PEB)) return;   /* an older parent's page has no such field */
+    __atomic_store_n(&tt_spawn_info->main_peb, (uint64_t)(uintptr_t)tt_peb, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&tt_spawn_info->main_seq, 1, __ATOMIC_RELEASE);
+    futex(&tt_spawn_info->main_seq, FUTEX_WAKE, INT32_MAX);
+}
 /* The parent may read and change the initial context while we wait (Get/SetThreadContext on the thread handle of a
  * CREATE_SUSPENDED child), or end us (TerminateThread: main_state goes to TT_MAIN_ENDED and the process is killed). */
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
@@ -691,7 +700,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     int end_pipe[2] = { -1, -1 };
     if (!pipe2(end_pipe, O_CLOEXEC)) {
         sh->main_end_fd = 4 + (int)inh_fds.size();
-        sh->flags |= TT_SPAWN_MAIN_THREAD;
+        sh->flags |= TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB;
         posix_spawn_file_actions_adddup2(&fa, end_pipe[1], sh->main_end_fd);
     }
     posix_spawn_file_actions_addclosefrom_np(&fa, 4 + (int)inh_fds.size() + (end_pipe[1] >= 0 ? 1 : 0));
@@ -966,6 +975,30 @@ DWORD tt_spawn_pid(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     return o ? (DWORD)o->u.process.pid : 0;
+}
+/* the PEB of a child of ours whose pid is `pid` (the caller's lookup: a handle closed and reused in between does not
+ * mix two processes), 0 for another process. CreateProcess returns once the child's main thread exists, before its
+ * setup (e740654: 3-6 ms less to wait); the PEB comes once its image is mapped, so the first query waits for it (on
+ * Windows it is there when CreateProcess returns, suspended or not). An ended child has none (review 102 F2, tested in
+ * process.exe). A child that never publishes it (an older runtime) costs one wait of 5 s at most per process object. */
+uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o || (DWORD)o->u.process.pid != pid) return 0;
+    tt_spawn_shared *sh = o->u.process.shared;   /* set at creation, unmapped only when the object goes (our reference keeps it) */
+    if (!sh || sh->magic != SPAWN_MAGIC || (sh->flags & (TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB)) != (TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB)) return 0;
+    uint64_t start = tt_monotonic_100ns();
+    for (;;) {
+        if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
+        uint32_t seq = __atomic_load_n(&sh->main_seq, __ATOMIC_ACQUIRE);   /* before main_peb: a publish in between changes it */
+        if (uint64_t peb = __atomic_load_n(&sh->main_peb, __ATOMIC_ACQUIRE)) return peb;
+        if (__atomic_load_n(&o->u.process.peb_gave_up, __ATOMIC_ACQUIRE)) return 0;
+        struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
+        if (o->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return 0;   /* it has ended without one */
+        if (tt_monotonic_100ns() - start > 50000000ull) { __atomic_store_n(&o->u.process.peb_gave_up, true, __ATOMIC_RELEASE); return 0; }
+        struct timespec ts = { 0, 100000000 };   /* (the end of the child does not wake us: poll again) */
+        futex(&sh->main_seq, FUTEX_WAIT, seq, &ts);
+    }
 }
 /* our own children share their exit page; any other live process gets a pidfd-backed handle */
 HANDLE tt_spawn_open(DWORD pid)

@@ -2229,6 +2229,7 @@ tt_module *tt_load_exe(const char *unix_path)
     if (!m) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
     tt_main_module = m;
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
+    { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
     /* kernel32 & ntdll are always "loaded", as on Windows */
     tt_load_library("ntdll.dll", NULL);

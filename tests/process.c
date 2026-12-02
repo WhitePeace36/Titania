@@ -1973,6 +1973,36 @@ static void test_jobs(void)
     CHECK(pNtOpenJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa) == (NTSTATUS_)0xC0000034);
 }
 
+/* A child's PEB and its ProcessParameters, read through ReadProcessMemory right after CreateProcess returned (no wait
+ * for the child to get anywhere): on Windows they are there at once, a suspended child's too, with its command line.
+ * Bug: the PEB came only from the process list, which the child joins after loading its image: NtQueryInformationProcess
+ * gave a NULL PEB for a while after CreateProcess, and for a suspended child until it was resumed; then (review 121 F1)
+ * a PEB published before the image was mapped, with ImageBaseAddress NULL. */
+static void check_child_peb(HANDLE h, const WCHAR *cmd, const char *what)
+{
+    LONG (WINAPI *q)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    struct { LONG Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } pbi;
+    memset(&pbi, 0xCC, sizeof pbi);
+    int ok = q && q(h, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Peb != NULL && pbi.Exit == STILL_ACTIVE;
+    void *pp = NULL; SIZE_T got = 0;
+    ok = ok && ReadProcessMemory(h, (BYTE *)pbi.Peb + (sizeof(void *) == 8 ? 0x20 : 0x10), &pp, sizeof pp, &got) && got == sizeof pp && pp;
+    /* RTL_USER_PROCESS_PARAMETERS: ImagePathName at 0x60 (0x38), CommandLine after it */
+    struct { USHORT Length, MaximumLength; WCHAR *Buffer; } us[2];
+    ok = ok && ReadProcessMemory(h, (BYTE *)pp + (sizeof(void *) == 8 ? 0x60 : 0x38), us, sizeof us, &got) && got == sizeof us;
+    WCHAR line[1024] = { 0 };
+    ok = ok && us[1].Buffer && us[1].Length == wcslen(cmd) * 2 && us[1].Length < sizeof line &&
+         ReadProcessMemory(h, us[1].Buffer, line, us[1].Length, &got) && !wcscmp(line, cmd) && us[0].Buffer && us[0].Length;
+    /* review 121 F1: ImageBaseAddress is set too, and the entry point is found through it, as injectors do (CREATE_SUSPENDED,
+     * NtQueryInformationProcess, the image's headers, patch, ResumeThread). The child runs a copy of this program. */
+    BYTE *img = NULL; LONG lfanew = 0; DWORD entry = 0;
+    const BYTE *self_base = (const BYTE *)GetModuleHandleW(NULL);
+    DWORD self_entry = ((const IMAGE_NT_HEADERS *)(self_base + ((const IMAGE_DOS_HEADER *)self_base)->e_lfanew))->OptionalHeader.AddressOfEntryPoint;
+    ok = ok && ReadProcessMemory(h, (BYTE *)pbi.Peb + (sizeof(void *) == 8 ? 0x10 : 0x08), &img, sizeof img, &got) && img &&
+         ReadProcessMemory(h, img + 0x3C, &lfanew, sizeof lfanew, &got) &&
+         ReadProcessMemory(h, img + lfanew + 0x28, &entry, sizeof entry, &got) && entry == self_entry;
+    if (!ok) { printf("FAIL %s: PEB %p ProcessParameters %p command line \"%ls\" image %p entry %#lx\n", what, pbi.Peb, pp, line, (void *)img, entry); fails++; }
+}
+
 /* NtQueryInformationProcess on another process (bug: the handle was ignored, every class described the caller:
  * ProcessImageFileName(Win32) gave our own image for a child, ProcessBasicInformation our own id; EOS Easy
  * Anti-Cheat's bootstrapper reads the game's image this way) */
@@ -1989,6 +2019,7 @@ static void test_ntqip_other(void)
     swprintf(cmd, MAX_PATH + 32, L"\"%ls\" child sleep", other);
     STARTUPINFOW si = { sizeof si };
     if (!q || !CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &cp)) { CHECK(!"spawn sleep"); DeleteFileW(other); return; }
+    check_child_peb(cp.hProcess, cmd, "a running child, right after CreateProcess");
     WCHAR img[MAX_PATH]; DWORD il = MAX_PATH;
     for (int i = 0; i < 500 && !QueryFullProcessImageNameW(cp.hProcess, 0, img, &il); i++) { il = MAX_PATH; Sleep(10); }   /* the child has started */
     typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
@@ -2033,6 +2064,12 @@ static void test_ntqip_other(void)
     memset(&pbi, 0xCC, sizeof pbi);
     CHECK(q(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Exit == STILL_ACTIVE);
     CloseHandle(cp.hThread); CloseHandle(cp.hProcess);
+    /* a suspended child: the same, before ResumeThread */
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &cp)) {
+        check_child_peb(cp.hProcess, cmd, "a suspended child");
+        TerminateProcess(cp.hProcess, 3); WaitForSingleObject(cp.hProcess, 5000);
+        CloseHandle(cp.hThread); CloseHandle(cp.hProcess);
+    } else CHECK(!"spawn suspended");
     CHECK(DeleteFileW(other));
 }
 

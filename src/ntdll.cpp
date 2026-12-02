@@ -779,9 +779,13 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
             DWORD pid, ppid, status;
             if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
             o->ExitStatus = (LONG)status;
-            if (pid != (DWORD)getpid()) {   /* its PEB from the process list (a process of another runtime: none) */
-                extern uint64_t tt_process_peb(DWORD pid);
-                o->UniqueProcessId = pid; o->InheritedFromUniqueProcessId = ppid; o->PebBaseAddress = (void *)(uintptr_t)tt_process_peb(pid);
+            if (pid != (DWORD)getpid()) {   /* its PEB: a child of ours from the page it shares with us (tt_spawn_peb), any other
+                                             * process of the prefix from the process list (a process of another runtime: none).
+                                             * Bug: only the list, which a child joins after loading its image: right after
+                                             * CreateProcess (and while it waited suspended) the child had no PEB */
+                extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+                uint64_t peb = tt_spawn_peb(h, pid);
+                o->UniqueProcessId = pid; o->InheritedFromUniqueProcessId = ppid; o->PebBaseAddress = (void *)(uintptr_t)(peb ? peb : tt_process_peb(pid));
             }
         }
         return ST_SUCCESS;

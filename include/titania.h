@@ -598,7 +598,7 @@ typedef struct tt_object {
         struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended; int end_fd; uint32_t rsusp; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
-        struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited; struct tt_spawn_shared *shared; uint32_t job_id;
+        struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
                  uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
         struct { void *node; int view; } key; /* registry key (registry.cpp): its node and WOW64 view (32/64) */
@@ -834,13 +834,17 @@ struct tt_spawn_shared {
     uint32_t ctx_machine, ctx_dirty;          /* ctx: 0x8664 or 0x14C CONTEXT; dirty: the parent changed it (SetThreadContext) */
     uint64_t main_teb;
     uint8_t ctx[1280];                        /* its initial CONTEXT while it waits for ResumeThread (TT_MAIN_READY) */
+    uint64_t main_peb;                        /* with TT_SPAWN_HAS_PEB: its PEB, published once the image is mapped (ImageBaseAddress, ProcessParameters set) */
+    uint32_t main_seq;                        /* futex: bumped after main_peb is stored */
 };
-static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96, "tt_spawn_shared: one layout for both runtimes");
+static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96 &&
+              offsetof(struct tt_spawn_shared, main_peb) == 1376 && offsetof(struct tt_spawn_shared, main_seq) == 1384, "tt_spawn_shared: one layout for both runtimes");
 #define TT_MAIN_STARTING 0                    /* not at the start wait yet */
 #define TT_MAIN_READY 1                       /* waiting for the first ResumeThread, ctx valid */
 #define TT_MAIN_RUNNING 2
 #define TT_MAIN_ENDED 3                       /* ended by itself or by TerminateThread; the process may live on */
 #define TT_SPAWN_MAIN_THREAD 4                /* the parent made the main_* fields and the end pipe */
+#define TT_SPAWN_HAS_PEB 8                    /* the parent's page has main_peb and main_seq (a runtime that knows them) */
 #define TT_SPAWN_ELEVATED 1
 #define TT_SPAWN_CTRL_C_OFF 2                 /* Ctrl+C starts ignored (SetConsoleCtrlHandler(NULL, TRUE), CREATE_NEW_PROCESS_GROUP) */
 DWORD tt_console_ctrl_group(void);            /* this process' console process group id (spawn.cpp) */

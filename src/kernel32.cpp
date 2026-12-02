@@ -2845,7 +2845,7 @@ static bool imports_graphics(int fd)
     unsigned nsec = *(uint16_t *)(nt + 6), ohsz = *(uint16_t *)(nt + 20);
     bool plus = *(uint16_t *)(nt + 24) == 0x20B;
     uint32_t imp_rva = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 8), imp_size = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 12);
-    if (!imp_rva || nsec > 96) return false;
+    if (!imp_rva || nsec > 96 || *(uint32_t *)(nt + 24 + (plus ? 108 : 92)) < 2) return false;   /* NumberOfRvaAndSizes */
     uint8_t sec[96 * 40];
     if (pread(fd, sec, nsec * 40, pe + 24 + ohsz) != (ssize_t)(nsec * 40)) return false;
     auto off = [&](uint32_t rva) -> off_t {

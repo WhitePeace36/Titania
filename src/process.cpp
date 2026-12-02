@@ -3561,13 +3561,13 @@ static void *win_main_thread(void *p)
     t->resume_futex = 1;
     t->counted = true;   /* the 1 live_threads starts with */
     main_thread = t;
+    process_params_fill();   /* before the parent learns our PEB (tt_load_exe publishes it): ProcessParameters complete then */
     tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
     tt_seh_init();
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
      * user +0.5 / +0.4 ms) */
     if (!tt_spawn_info) tt_registry_environment(false);   /* a child has its parent's block */
-    process_params_fill();
     tt_module *m = tt_load_exe(exe_path);
     if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
@@ -3606,6 +3606,8 @@ static void *win_main_thread(void *p)
         const uint8_t *nt = b + *(const uint32_t *)(b + 0x3C);
         bool pe64 = *(const uint16_t *)(nt + 24) == 0x20B;
         const uint32_t *clr = (const uint32_t *)(nt + 24 + (pe64 ? 112 : 96) + 14 * 8);
+        static const uint32_t none[2] = {};
+        if (*(const uint32_t *)(nt + 24 + (pe64 ? 108 : 92)) <= 14) clr = none;   /* NumberOfRvaAndSizes: no CLR directory (review 121) */
         if (!clr[0]) { tt_log("%s has no entry point\n", exe_path); tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */); }
         tt_exit_process((UINT)clr_exe_main(b, m->size, clr[0]));
     }
