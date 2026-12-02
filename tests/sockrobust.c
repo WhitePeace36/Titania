@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <setjmp.h>
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -754,6 +755,35 @@ static void readfile_not_alertable(void)
     closesocket(c); closesocket(srv);
 }
 
+/* bug (round 2 re-check N1): the pins of calls in flight were linked through their stack frames; a
+ * longjmp (or SEH/C++ unwind) out of a blocking recv from an APC left a dangling node (walked at the
+ * thread's ExitThread) and the fd pinned: closesocket sent no FIN */
+static jmp_buf jump_jb;
+static void WINAPI jump_apc(ULONG_PTR p) { (void)p; longjmp(jump_jb, 1); }
+static DWORD WINAPI recv_jumped(void *p)
+{
+    SOCKET s = (SOCKET)p; char b[4];
+    if (!setjmp(jump_jb)) { recv(s, b, sizeof b, 0); return 1; }
+    CHECK(!closesocket(s));   /* out of the recv by the longjmp: the fd closes now */
+    ExitThread(5);
+}
+static void unwind_out_of_call(void)
+{
+    SOCKET c, srv; tcp_pair(&c, &srv);
+    HANDLE t = CreateThread(NULL, 0, recv_jumped, (void *)srv, 0, NULL);
+    Sleep(100);
+    CHECK(QueueUserAPC(jump_apc, t, 0));
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+    DWORD code = 0; CHECK(GetExitCodeThread(t, &code) && code == 5);
+    CloseHandle(t);
+    DWORD to = 2000; char b[4];
+    CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to));
+    int r = recv(c, b, sizeof b, 0);
+    if (r) printf("unwind_out_of_call: peer recv %d error %d\n", r, WSAGetLastError());
+    CHECK(r == 0);   /* the FIN */
+    closesocket(c);
+}
+
 /* bug (round 2 review F4): select and WSAPoll dropped their hold on the sockets before they slept, so a
  * closesocket from another thread or an APC left them polling a dead (or reused) descriptor until the
  * timeout. Windows: a socket closed during select is readable when it is in the read set, else the
@@ -1316,6 +1346,7 @@ int main(void)
     RUN(udp_errors_drained);
     RUN(udp_soft_icmp);
     RUN(terminate_in_call);
+    RUN(unwind_out_of_call);
     RUN(select_close);
     RUN(readfile_not_alertable);
     RUN(address_text);

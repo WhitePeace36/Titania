@@ -230,9 +230,9 @@ tt__setjmp:
     xorl %eax, %eax
     ret
 
-    .globl tt_longjmp
-    .type tt_longjmp, @function
-tt_longjmp:
+    .globl tt_longjmp_raw
+    .type tt_longjmp_raw, @function
+tt_longjmp_raw:                        /* (seh.cpp tt_longjmp: Winsock records first) */
     pushq %rcx
     pushq %rdx
     subq $8, %rsp                      /* 16-byte aligned for the SysV call */

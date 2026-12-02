@@ -916,7 +916,7 @@ static void post_connected(tt_sock *s)
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
 {
     int fd = s->o->u.file.fd;
-    if ((e & EPOLLERR) && !(e & EPOLLIN) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
+    if ((e & EPOLLERR) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
     if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, out);
     if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) run_queue(s, s->wq, out);
     LONG fire = 0;
@@ -1093,13 +1093,12 @@ static tt_sock *adopt(tt_object *o)
     return s;
 }
 static tt_thread *tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
-/* the calling thread's tt_thread, looked up once per host thread (tt_thread_has_teb makes two system
- * calls: every sref paid them) */
+/* the calling thread's tt_thread, remembered per host thread (tt_thread_has_teb makes two system
+ * calls: every sref paid them). Only a found one is kept: a native thread may be given a TEB later. */
 static __thread tt_thread *sock_me;
-static __thread bool sock_me_known;
 static inline tt_thread *sock_thread()
 {
-    if (__builtin_expect(!sock_me_known, 0)) { sock_me = tt_current_or_null(); sock_me_known = true; }
+    if (__builtin_expect(!sock_me, 0)) sock_me = tt_current_or_null();
     return sock_me;
 }
 namespace {
@@ -1108,24 +1107,87 @@ static __attribute__((noinline)) void sref_close_retired(tt_sock *s)
     tt::ScopedLock l(s->m);
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);
 }
+static void pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and close as one step for a TerminateThread) */
+{
+    if (!__atomic_sub_fetch(&pin->inflight, 1, __ATOMIC_SEQ_CST) && __atomic_load_n(&pin->nretired, __ATOMIC_SEQ_CST))
+        sref_close_retired(pin);
+}
+/* The pins of a thread's calls in flight, in storage the thread owns (tt_thread.sock_pins), never in
+ * their frames: a frame abandoned without its destructor (TerminateThread, ExitThread, an SEH/C++
+ * unwind or longjmp over a Winsock call from an APC, completion routine or hook, a deleted fiber) leaves
+ * a record that is still safe to read and drop. mark is the address of the frame data holding the sref:
+ * a record marked below the current stack pointer belongs to a frame that is gone. */
+struct pin_rec { tt_sock *pin; tt_object *o; uintptr_t mark; };
+struct pin_table { uint32_t n, cap; uintptr_t low; pin_rec r[]; };
+static __attribute__((noinline)) uintptr_t cur_sp() { return (uintptr_t)__builtin_frame_address(0); }
+/* (in a no-suspend region) -1: not recorded (no memory) */
+static int pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark)
+{
+    pin_table *pt = (pin_table *)t->sock_pins;
+    if (!pt || pt->n == pt->cap) {
+        uint32_t cap = pt ? pt->cap * 2 : 16;
+        pin_table *np = (pin_table *)realloc(pt, sizeof(pin_table) + cap * sizeof(pin_rec));
+        if (!np) return -1;
+        if (!pt) { np->n = 0; np->low = UINTPTR_MAX; }
+        np->cap = cap; t->sock_pins = pt = np;
+    }
+    pt->r[pt->n] = { s, o, mark };
+    if (mark < pt->low) pt->low = mark;
+    return (int)pt->n++;
+}
+static void pins_trim(pin_table *pt) { while (pt->n && !pt->r[pt->n - 1].pin) pt->n--; if (!pt->n) pt->low = UINTPTR_MAX; }
+/* drops t's records of frames below `below` on its current stack (all: every record) with their pins and
+ * object references, as the destructors would have */
+static void pins_drop_below(tt_thread *t, uintptr_t below, bool all)
+{
+    for (;;) {
+        tt_object *rel[16]; int k = 0;
+        bool more = false;
+        tt_nosuspend_enter();
+        pin_table *pt = (pin_table *)t->sock_pins;
+        uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+        if (pt) {
+            uintptr_t low = UINTPTR_MAX;
+            for (uint32_t i = 0; i < pt->n; i++) {
+                pin_rec &r = pt->r[i];
+                if (!r.pin) continue;
+                if (all || (r.mark >= lo && r.mark < hi && r.mark < below)) {
+                    if (k == 16) { more = true; low = 0; continue; }
+                    pin_drop(r.pin); rel[k++] = r.o; r.pin = nullptr;
+                } else if (r.mark < low) low = r.mark;
+            }
+            pt->low = low;
+            pins_trim(pt);
+        }
+        tt_nosuspend_leave();
+        for (int i = 0; i < k; i++) if (rel[i]) tt_object_release(rel[i]);
+        if (!more) return;
+    }
+}
 /* a socket in use by a call: the object, its Winsock state and the fd, which stays open (and its
  * number unused by anything else) until the sref drops, even when the socket is closed meanwhile.
- * The pin is also on the thread's list: a thread terminated or ended with ExitThread inside the call
- * never runs the destructor, and tt_sock_thread_gone drops it (bug: the fd stayed open for good, so a
- * closesocket after TerminateThread sent no FIN and a listening port stayed bound). */
+ * The pin is also recorded for the thread (pin_table): a thread terminated or ended with ExitThread
+ * inside the call, or unwound past it, never runs the destructor, and the record is dropped instead
+ * (bug: the fd stayed open for good, so a closesocket after TerminateThread sent no FIN and a
+ * listening port stayed bound). */
 struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
-    sref *pnext = nullptr; tt_thread *owner = nullptr;
+    tt_thread *owner = nullptr; int slot = -1; uintptr_t mark = 0;   /* mark: set by sref_array for heap srefs */
     sref() = default;
     sref(const sref &) = delete; sref &operator=(const sref &) = delete;
     ~sref() { if (pin) unpin(); }
     void unpin()
     {
-        tt_nosuspend_enter();   /* list and count change together, as one step for a TerminateThread */
-        if (owner) for (sref **pp = (sref **)&owner->sock_pins; *pp; pp = &(*pp)->pnext) if (*pp == this) { *pp = pnext; break; }
-        if (!__atomic_sub_fetch(&pin->inflight, 1, __ATOMIC_SEQ_CST) && __atomic_load_n(&pin->nretired, __ATOMIC_SEQ_CST))
-            sref_close_retired(pin);   /* (inside: a thread stopped between the count and the close left the fds open) */
+        tt_nosuspend_enter();
+        bool mine = true;
+        if (owner && slot >= 0) {
+            pin_table *pt = (pin_table *)owner->sock_pins;
+            if (pt && (uint32_t)slot < pt->n && pt->r[slot].pin == pin && pt->r[slot].mark == mark) { pt->r[slot].pin = nullptr; pins_trim(pt); }
+            else mine = false;   /* dropped with its reference already (never for a live frame): leak rather than drop twice */
+        }
+        if (mine) pin_drop(pin);
         tt_nosuspend_leave();
+        if (!mine) o.release();
         pin = nullptr;
     }
     /* o and s set: take the fd */
@@ -1133,9 +1195,12 @@ struct sref {
     {
         pin = s;
         owner = sock_thread();
+        if (!mark) mark = (uintptr_t)this;
+        if (owner) if (pin_table *pt = (pin_table *)owner->sock_pins; pt && pt->n && pt->low < cur_sp())
+            pins_drop_below(owner, cur_sp(), false);   /* frames left behind by an unwind no hook saw */
         tt_nosuspend_enter();
         __atomic_add_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST);
-        if (owner) { pnext = (sref *)owner->sock_pins; owner->sock_pins = this; }
+        if (owner) slot = pins_add(owner, s, o.get(), mark);
         tt_nosuspend_leave();
         fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
         return fd >= 0;
@@ -1261,17 +1326,24 @@ static void waiter_remove(tt_sock *s, sock_waiter *w)
     for (sock_waiter **pp = &s->waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
     if (w->t) for (sock_waiter **pp = (sock_waiter **)&w->t->sock_waiters; *pp; pp = &(*pp)->tnext) if (*pp == w) { *pp = w->tnext; break; }
 }
-/* t was stopped for good by TerminateThread, or calls ExitThread (from an APC or a hook inside a
- * Winsock call): its waits are unregistered and its calls' pins and object references dropped, as
- * their destructors would have. The nodes live on its stack, intact: a terminated thread's stack is
- * kept, and ExitThread runs above the frames it abandons. */
+/* t was stopped for good by TerminateThread, calls ExitThread (from an APC or a hook inside a Winsock
+ * call) or ends: its waits are unregistered and its calls' pins and object references dropped, as their
+ * destructors would have. (Waiter nodes are on its stack, linked only around a ppoll, where no program
+ * code runs: intact for a terminated thread, and ExitThread runs above the frames it abandons.) */
 void tt_sock_thread_gone(tt_thread *t)
 {
     while (sock_waiter *w = (sock_waiter *)t->sock_waiters) waiter_remove(w->s, w);
-    sref *list = (sref *)t->sock_pins;
-    t->sock_pins = nullptr;
-    for (sref *r = list; r; r = r->pnext) { r->owner = nullptr; if (r->pin) r->unpin(); }
-    for (sref *r = list; r; r = r->pnext) if (tt_object *o = r->o.release()) tt_object_release(o);
+    pins_drop_below(t, 0, true);
+    tt_nosuspend_enter();
+    void *pt = t->sock_pins; t->sock_pins = nullptr;
+    tt_nosuspend_leave();
+    free(pt);
+}
+/* an SEH/C++ unwind or a longjmp to the frame at sp (seh.cpp, seh32.cpp, msvcrt_eh32.cpp): the Winsock
+ * calls below it are abandoned without their destructors */
+void tt_sock_unwound(tt_thread *t, uintptr_t sp)
+{
+    if (pin_table *pt = (pin_table *)t->sock_pins; pt && pt->n && pt->low < sp) pins_drop_below(t, sp, false);
 }
 /* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, the socket
  * was closed). The caller's fd is polled only while it is still the socket's (checked at registration). The
@@ -2076,7 +2148,7 @@ typedef struct { LONG tv_sec, tv_usec; } WS_TIMEVAL;
 /* a small array of srefs: on the stack up to 8 */
 struct sref_array {
     sref small[8]; std::unique_ptr<sref[]> big; sref *p;
-    explicit sref_array(size_t n) : p(small) { if (n > 8) { big.reset(new sref[n]); p = big.get(); } }
+    explicit sref_array(size_t n) : p(small) { if (n > 8) { big.reset(new sref[n]); p = big.get(); for (size_t i = 0; i < n; i++) p[i].mark = (uintptr_t)this; } }
 };
 /* poll() for select/WSAPoll. The sockets stay pinned (their fds open, the numbers unused) and, while it
  * sleeps, registered as waiters: a closesocket from another thread or from an APC ends the wait, and
@@ -2138,7 +2210,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
         if (r <= 0) return r;
         int dropped = 0;
         for (size_t i = 0; i < n; i++)
-            if ((p[i].revents & (POLLERR | POLLIN)) == POLLERR && sk(i) && is_udp(sk(i))) {
+            if ((p[i].revents & POLLERR) && sk(i) && is_udp(sk(i))) {   /* with data too: no ICMP error is an except condition on Windows */
                 p[i].revents &= ~POLLERR;
                 if (udp_poll_err(sk(i), p[i].fd) && (p[i].events & POLLIN)) p[i].revents |= POLLIN;
                 if (!p[i].revents) dropped++;

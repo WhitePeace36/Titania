@@ -37,7 +37,14 @@ extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTE
 extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
 extern void tt_signal_trampoline(void);
 extern CDECL int tt__setjmp(void *, void *);
-extern CDECL void tt_longjmp(void *, int);
+extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
+}
+/* longjmp: Winsock calls in the frames it leaves end (their pins are dropped), then the registers */
+static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
+{
+    tt_thread *t = tt_current();
+    if (t->sock_pins) tt_sock_unwound(t, *(uintptr_t *)((char *)buf + 0x10));   /* the saved Rsp */
+    tt_longjmp_raw(buf, v);
 }
 
 /* ------------------------------------------------------------------ function tables */
@@ -551,6 +558,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         rec = &local_rec;
     }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end_frame ? 0 : EXCEPTION_EXIT_UNWIND);
+    if (end_frame) { tt_thread *t = tt_current(); if (t->sock_pins) tt_sock_unwound(t, (uintptr_t)end_frame); }   /* Winsock calls below the target end */
     *context = *captured;
     int level = ddepth;
     for (;;) {
