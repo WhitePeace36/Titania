@@ -5,6 +5,13 @@ JOBS    ?= $(shell nproc 2>/dev/null || echo 1)
 ifeq ($(filter -j% -l% --jobserver%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j$(JOBS)
 endif
+# QUIET=1 (make check QUIET=1): no command echo (only warnings and errors), and the test runner prints only
+# failures (with their log tails), skips and the counts (tests/run_tests.sh, TITANIA_TEST_QUIET)
+# (only from the command line: a QUIET variable in the environment does not change make check's output)
+TT_QUIET := $(if $(filter command line,$(origin QUIET)),$(filter-out 0,$(QUIET)))
+ifneq ($(TT_QUIET),)
+MAKEFLAGS += -s
+endif
 CC      ?= gcc
 CXX     ?= g++
 # ARCH=i386 builds the 32-bit runtime (build32/titania) for 32-bit PE programs; the 64-bit
@@ -485,7 +492,7 @@ $(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
 $(BUILD)/tests:
 	mkdir -p $@
 check: runtime test-bins
-	TITANIA_TEST_BUILD=$(BUILD) ./tests/run_tests.sh
+	TITANIA_TEST_BUILD=$(BUILD) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh
 check32:
 	$(MAKE) ARCH=i386 check
 

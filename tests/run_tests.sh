@@ -6,10 +6,32 @@
 #   TITANIA_TEST_KWIN=1 ...          run the Wayland tests on a private kwin_wayland --virtual
 #   TITANIA_DLL_PATH=dxvk[:vkd3d]    colon-separated: also run the Direct3D tests (DXVK, VKD3D-Proton)
 #   TITANIA_PROTON=/path/to/proton   also run the Direct3D tests on that Proton's components
+#   TITANIA_TEST_QUIET=1 ...         (make check QUIET=1) print only failures (the last 40 lines of each one's log
+#                                    in $B/test-logs/), one line of skipped tests and the counts; all in test-logs/run.log
+#   TITANIA_TEST_ONLY=regex ...      run only the run() tests whose name matches (grep -E), e.g. 'hello|^crt '
 cd "$(dirname "$0")/.." || exit 1
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0
+# quiet mode: the runner runs again with its whole output in $LOGS/run.log; only failures, skips and the counts
+# come through (a file, not a pipe: a helper that outlives the run cannot hold the output open)
+LOGS=$PWD/$B/test-logs
+if [ -n "$TITANIA_TEST_QUIET" ] && [ "$TITANIA_TEST_QUIET" != 0 ] && [ -z "$TT_QUIET_RUN" ]; then
+    mkdir -p "$LOGS" && rm -f "$LOGS"/*.log || exit 1
+    TT_QUIET_RUN=1 sh tests/run_tests.sh "$@" >"$LOGS/run.log" 2>&1 </dev/null & qp=$!
+    trap 'kill $qp 2>/dev/null' INT TERM
+    tail -n +1 -s 0.2 --pid=$qp -f "$LOGS/run.log" | awk -v rl="$B/test-logs/run.log" '
+        /^  FAIL  / { print; f = 1; fflush(); next }
+        /^  SKIP  / { n = substr($0, 9); sub(/ \(.*/, "", n); sk = sk (sk == "" ? "" : ", ") n; f = 0; next }
+        /^== [0-9]+ passed, / { if (sk != "") print "  SKIP  " sk " (why: " rl ")"; print; f = 0; fflush(); next }
+        /^(ERROR|WARNING): / { print; f = 0; fflush(); next }
+        f && /^        / { print; fflush(); next }
+        { f = 0 }'
+    wait $qp; rc=$?
+    [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
+    exit $rc
+fi
+nlog=0
 # Proton discovery (src/proton.cpp) stays off except in the tests that ask for it
 TT_PROTON_DIR=${TITANIA_PROTON:-}; [ "$TT_PROTON_DIR" = 0 ] && TT_PROTON_DIR=
 export TITANIA_PROTON=0
@@ -29,9 +51,16 @@ export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
 run() {  # name expected-marker command...
     name=$1; marker=$2; shift 2
+    [ -n "$TITANIA_TEST_ONLY" ] && ! printf '%s\n' "$name" | grep -qE -- "$TITANIA_TEST_ONLY" && return 0
     out=$(cd $T && timeout 120 "$@" 2>&1); rc=$?
+    if [ -n "$TT_QUIET_RUN" ]; then   # each test's output in a log of its own
+        nlog=$((nlog+1)); log=$LOGS/$(printf '%03d-%s' $nlog "$(printf '%s' "${name%% (*}" | tr -c 'A-Za-z0-9._-' _ | cut -c1-40)").log
+        printf '%s\n' "$out" >"$log"
+    fi
     if printf '%s\n' "$out" | grep -q "$marker"; then pass=$((pass+1)); printf '  PASS  %s\n' "$name"
         printf '%s\n' "$out" | grep 'no verdict' | sed 's/^/        NOTE: /'   # a check that could not decide (load)
+    elif [ -n "$TT_QUIET_RUN" ]; then fail=$((fail+1)); printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"
+        tail -40 "$log" | sed 's/^/        /'; printf '        log: %s\n' "$log"
     else fail=$((fail+1)); printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"; printf '%s\n' "$out" | tail -15 | sed 's/^/        /'; fi
 }
 skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
