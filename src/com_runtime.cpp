@@ -298,7 +298,7 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
             if (hr >= 0) return hr;
             *out = nullptr;
             if (hr == REGDB_E_CLASSNOTREG) tt_redist_class(lname, 1);
-            else tt_log("COM: the registered server of %s did not load (%#x): Titania's builtin serves it\n", lname, (unsigned)hr);
+            else TT_TRACE("COM: the registered server of %s did not load (%#x): Titania's builtin serves it\n", lname, (unsigned)hr);
         }
         HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
         if (hr != REGDB_E_CLASSNOTREG) return hr;
