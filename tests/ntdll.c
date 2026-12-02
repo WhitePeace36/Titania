@@ -1221,14 +1221,20 @@ static void test_rtl_path(void)
     static const struct { const WCHAR *p; WORD pos, len; } devs[] = {
         { L"\\\\.\\CON", 0, 0 }, { L"\\\\.\\con", 0, 0 }, { L"\\\\.\\CON2", 0, 0 }, { L"\\\\.\\CONIN$", 0, 0 }, { L"\\\\.\\CONOUT$", 0, 0 },
         { L"", 0, 0 }, { L"\\\\foo\\nul", 0, 0 }, { L"c:\\nul:", 6, 6 }, { L"c:\\nul\\", 0, 0 }, { L"c:\\nul\\foo", 0, 0 },
-        { L"c:\\nul::", 6, 6 }, { L"c:\\nul::::::", 6, 6 }, { L"c:prn     ", 4, 6 }, { L"c:prn.......", 4, 6 }, { L"c:prn... ...", 4, 6 },
+        /* Windows 11 (decision 25): after a drive or a directory only a bare NUL; a name with an extension or a stream
+         * is a file (Wine's path.c marks these "fails on win11"). Bug (review 100 F9): Z:\src\aux.c and con.log were
+         * devices, as on Windows 8-10, so such host files could not be reached. */
+        { L"c:\\nul::", 6, 6 }, { L"c:\\nul::::::", 0, 0 }, { L"c:prn     ", 0, 0 }, { L"c:prn.......", 0, 0 }, { L"c:prn... ...", 0, 0 },
         { L"c:NUL  ....  ", 4, 6 }, { L"c: . . .", 0, 0 }, { L"c:", 0, 0 }, { L" . . . :", 0, 0 }, { L":", 0, 0 },
-        { L"c:nul. . . :", 4, 6 }, { L"c:nul . . :", 4, 6 }, { L"c:nul0", 0, 0 }, { L"c:prn:aaa", 4, 6 }, { L"c:PRN:.txt", 4, 6 },
-        { L"c:aux:.txt...", 4, 6 }, { L"c:prn:.txt:", 4, 6 }, { L"c:nul:aaa", 4, 6 }, { L"con:", 0, 6 }, { L"lpt1:", 0, 8 },
-        { L"c:com5:", 4, 8 }, { L"CoM4:", 0, 8 }, { L"lpt9:", 0, 8 }, { L"c:\\lpt0.txt", 0, 0 }, { L"COM0", 0, 0 },
+        { L"c:nul. . . :", 4, 6 }, { L"c:nul . . :", 4, 6 }, { L"c:nul0", 0, 0 }, { L"c:prn:aaa", 0, 0 }, { L"c:PRN:.txt", 0, 0 },
+        { L"c:aux:.txt...", 0, 0 }, { L"c:prn:.txt:", 0, 0 }, { L"c:nul:aaa", 0, 0 }, { L"con:", 0, 6 }, { L"lpt1:", 0, 8 },
+        { L"c:com5:", 0, 0 }, { L"CoM4:", 0, 8 }, { L"lpt9:", 0, 8 }, { L"c:\\lpt0.txt", 0, 0 }, { L"COM0", 0, 0 },
         { L"CONIN$", 0, 12 }, { L"CONOUT$", 0, 14 }, { L"CONERR$", 0, 0 }, { L"CON", 0, 6 }, { L"PIPE", 0, 0 },
-        { L"\\??\\CONIN$", 8, 12 }, { L"\\??\\CONOUT$", 8, 14 }, { L"\\??\\CONERR$", 0, 0 }, { L"\\??\\CON", 8, 6 },
-        { L"c:\\dir\\con.txt", 14, 6 }, { L"c:\\dir\\CoM1.log", 14, 8 },
+        { L"\\??\\CONIN$", 0, 0 }, { L"\\??\\CONOUT$", 0, 0 }, { L"\\??\\CONERR$", 0, 0 }, { L"\\??\\CON", 0, 0 },
+        { L"c:\\dir\\con.txt", 0, 0 }, { L"c:\\dir\\CoM1.log", 0, 0 }, { L"Z:\\src\\aux.c", 0, 0 }, { L"con.log", 0, 0 },
+        { L"nul.dat", 0, 0 }, { L"prn.txt", 0, 0 }, { L"com1.cfg", 0, 0 }, { L"nul:aaa", 0, 0 }, { L"c:\\dir\\aux", 0, 0 },
+        { L"c:\\dir\\nul", 14, 6 }, { L"c:nul", 4, 6 }, { L"NUL. .", 0, 6 }, { L"COM\x00b9", 0, 8 }, { L"lpt\x00b3:", 0, 8 },
+        { L"c:\\dir\\com\x00b2", 0, 0 }, { L"COM\x00b4", 0, 0 },
     };
     for (size_t i = 0; i < sizeof devs / sizeof devs[0]; i++) {
         ULONG r = isdev(devs[i].p);
@@ -1260,7 +1266,10 @@ static void test_rtl_path(void)
         { L"\\foo", L"C:\\foo", L"foo" }, { L"foo", L"C:\\windows\\foo", L"foo" }, { L".", L"C:\\windows", L"windows" },
         { L"..", L"C:\\", NULL }, { L"...", L"C:\\windows\\", NULL }, { L"./foo", L"C:\\windows\\foo", L"foo" },
         { L"foo/..", L"C:\\windows", L"windows" }, { L"\\windows\\nul", L"\\\\.\\nul", NULL }, { L"C:\\nonexistent\\nul", L"\\\\.\\nul", NULL },
-        { L"C:\\con\\con", L"\\\\.\\con", NULL }, { L"C:NUL.", L"\\\\.\\NUL", NULL }, { L"C:NUL", L"\\\\.\\NUL", NULL },
+        { L"C:\\con\\con", L"C:\\con\\con", L"con" }, { L"Z:\\src\\aux.c", L"Z:\\src\\aux.c", L"aux.c" },
+        { L"con.log", L"C:\\windows\\con.log", L"con.log" }, { L"c:\\dir\\nul", L"\\\\.\\nul", NULL },
+        /* the server and share of a UNC name are its root: no file part (bug, review 100 F10: "share") */
+        { L"\\\\server\\share", L"\\\\server\\share", NULL }, { L"\\\\server\\share\\x", L"\\\\server\\share\\x", L"x" }, { L"C:NUL.", L"\\\\.\\NUL", NULL }, { L"C:NUL", L"\\\\.\\NUL", NULL },
         { L"AUX", L"\\\\.\\AUX", NULL }, { L"COM1", L"\\\\.\\COM1", NULL }, { L"?<>*\"|:", L"C:\\windows\\?<>*\"|:", L"?<>*\"|:" },
         { L"\\\\foo", L"\\\\foo", NULL }, { L"//foo", L"\\\\foo", NULL }, { L"\\/foo", L"\\\\foo", NULL }, { L"//", L"\\\\", NULL },
         { L"//foo/", L"\\\\foo\\", NULL }, { L"//server/share/../x", L"\\\\server\\share\\x", L"x" },
@@ -1368,7 +1377,11 @@ static void test_rtl_path(void)
     SetLastError(0xdeadbeef);
     CHECK(GetFullPathNameA(NULL, MAX_PATH, abuf, &afp) == 0 && GetLastError() == 0xdeadbeef);
     CHECK(GetFullPathNameA("sub\\bar.txt.", MAX_PATH, abuf, &afp) == 22 && !strcmp(abuf, "C:\\windows\\sub\\bar.txt") && afp && !strcmp(afp, "bar.txt"));
-    CHECK(GetFullPathNameA("c:\\dir\\nul.txt", MAX_PATH, abuf, &afp) == 7 && !strcmp(abuf, "\\\\.\\nul"));
+    CHECK(GetFullPathNameA("c:\\dir\\nul.txt", MAX_PATH, abuf, &afp) == 14 && !strcmp(abuf, "c:\\dir\\nul.txt") && afp && !strcmp(afp, "nul.txt"));   /* Windows 11 */
+    afp = (char *)1;
+    CHECK(GetFullPathNameA("c:\\dir\\nul", MAX_PATH, abuf, &afp) == 7 && !strcmp(abuf, "\\\\.\\nul") && !afp);
+    afp = (char *)1;
+    CHECK(GetFullPathNameA("\\\\server\\share", MAX_PATH, abuf, &afp) == 14 && !afp);
     CHECK(GetFullPathNameA("foo", 3, abuf, NULL) == 15);
 
     /* the current directory */
@@ -1383,7 +1396,52 @@ static void test_rtl_path(void)
     us(&u, L"C:\\");
     CHECK(setcd(&u) == 0 && getcd(sizeof cdb, cdb) == 6 && !wcscmp(cdb, L"C:\\"));
     CHECK(exists(L"C:\\windows") && exists(L"\\windows") && !exists(L"C:\\no such file") && !exists(L"") && !exists(NULL));
+
+    /* The CRT's _chdir records a drive's directory in "=X:", which "X:foo" uses once another drive is current;
+     * SetCurrentDirectory alone does not (as on Windows). Bug (review 100 F10): nothing set "=X:". */
+    int (__cdecl *crt_chdir)(const char *) = (int (__cdecl *)(const char *))GetProcAddress(LoadLibraryA("msvcrt.dll"), "_chdir");
+    CHECK(crt_chdir != NULL);
+    if (crt_chdir) {
+        SetEnvironmentVariableW(L"=C:", NULL);
+        CHECK(SetCurrentDirectoryW(L"C:\\windows\\system32") && SetCurrentDirectoryW(L"Z:\\"));
+        CHECK(GetFullPathNameW(L"C:foo", MAX_PATH, buf, NULL) == 6 && !wcscmp(buf, L"C:\\foo"));   /* no "=C:" */
+        CHECK(crt_chdir("C:\\windows\\system32") == 0 && GetEnvironmentVariableW(L"=C:", cdb, MAX_PATH) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
+        CHECK(crt_chdir("Z:\\") == 0 && GetEnvironmentVariableW(L"=Z:", cdb, MAX_PATH) && !wcscmp(cdb, L"Z:\\"));
+        CHECK(GetFullPathNameW(L"C:foo", MAX_PATH, buf, NULL) && !_wcsicmp(buf, L"C:\\windows\\system32\\foo"));
+        CHECK(crt_chdir("C:\\no such dir") == -1 && GetEnvironmentVariableW(L"=C:", cdb, MAX_PATH) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
+        SetEnvironmentVariableW(L"=C:", NULL); SetEnvironmentVariableW(L"=Z:", NULL);
+    }
+
+    /* CreateFile follows the same device rules as GetFullPathName (decision 25). Bug: only a bare "NUL" was the null
+     * device; "C:\windows\nul" and "nul:" made host files, while GetFullPathName named \\.\nul. */
     SetCurrentDirectoryW(old);
+    WCHAR tmp[MAX_PATH], path[MAX_PATH + 32];
+    GetTempPathW(MAX_PATH, tmp);
+    static const WCHAR *nuls[] = { L"NUL", L"nul:", L"C:\\windows\\nul", L"\\\\.\\NUL", L"Nul . ." };
+    for (size_t i = 0; i < sizeof nuls / sizeof nuls[0]; i++) {
+        HANDLE h = CreateFileW(nuls[i], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        DWORD n = 0, got = 7; char c;
+        bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, "abc", 3, &n, NULL) && n == 3 && ReadFile(h, &c, 1, &got, NULL) && got == 0;
+        if (!ok) { printf("FAIL CreateFile(%ls) is not the null device (err %lu)\n", nuls[i], GetLastError()); fails++; }
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileW(L"C:\\no such dir\\nul", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileW(L"PRN", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* names that are files on Windows 11: created in the directory, found by their full name, deleted */
+    static const WCHAR *files[] = { L"con.log", L"aux.c", L"nul.txt", L"com1.cfg" };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        swprintf(path, MAX_PATH + 32, L"%ls%ls", tmp, files[i]);
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD n = 0;
+        bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, "abc", 3, &n, NULL) && n == 3;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        WIN32_FILE_ATTRIBUTE_DATA ad;
+        ok = ok && GetFileAttributesExW(path, GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 3 && GetFullPathNameW(path, MAX_PATH, buf, NULL) && !wcscmp(buf, path);
+        if (!ok) { printf("FAIL %ls is no file of its own (err %lu)\n", path, GetLastError()); fails++; }
+        DeleteFileW(path);
+    }
 }
 
 int main(int argc, char **argv)

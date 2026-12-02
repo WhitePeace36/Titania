@@ -56,7 +56,24 @@ static CDECL int tt__waccess(const WCHAR *p, int m) { char *a = tt_w2u(p, -1); i
 static CDECL int u8_mkdir(const char *p) { char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
 static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_mkdir(a); free(a); return r; }
 static CDECL int tt__rmdir(const char *p) { char *u = tt_win_to_unix(tt::AU(p)); int r = rmdir(u); free(u); return r; }
-static CDECL int u8_chdir(const char *p) { char *u = tt_win_to_unix(p); int r = chdir(u); free(u); return r; }
+/* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
+ * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
+ * on Windows neither). (Review 100 F10: nothing set them, "D:foo" after leaving D: resolved to D:'s root.) */
+static CDECL int u8_chdir(const char *p)
+{
+    char *u = tt_win_to_unix(p);
+    int r = chdir(u);
+    free(u);
+    if (r == 0) {
+        char *w = tt_cwd_get();
+        if (w && ((w[0] | 0x20) >= 'a' && (w[0] | 0x20) <= 'z') && w[1] == ':') {
+            char var[4] = { '=', (char)(w[0] & ~0x20), ':', 0 };
+            tt_env_set(var, w);
+        }
+        free(w);
+    }
+    return r;
+}
 static CDECL char *u8_getcwd(char *b, int n) { char c[4096]; if (!getcwd(c, sizeof c)) return NULL; char *w = tt_unix_to_win(c); if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
 /* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
 static CDECL int tt_remove(const char *p) { return u8_remove(tt::AU(p)); }

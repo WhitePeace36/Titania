@@ -119,11 +119,47 @@ DWORD tt_path_error(const char *unix_path, int e)
 
 /* ------------------------------------------------------------------ CreateFile */
 
+ULONG tt_dos_device(const WCHAR *name);   /* rtl_path.cpp: RtlIsDosDeviceName_U */
+/* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp dos_device) as
+ * "\\\\.\\NAME" in out, the same name GetFullPathName gives; false: none. (Bug: only bare "NUL" was known, so
+ * CreateFile("C:\\dir\\nul"), "CON" or "nul:" made host files while GetFullPathName named the device.) */
+static bool dos_device_name(const char *wpath, char *out, size_t n)
+{
+    const char *c = wpath;
+    for (const char *p = wpath; *p; p++) if (*p == '\\' || *p == '/' || (*p == ':' && p == wpath + 1)) c = p + 1;
+    if (!strchr("AaCcNnPpLl", *c) || !*c) return false;   /* (the cheap test first: every CreateFile passes here) */
+    WCHAR *w = tt_u2w(wpath, -1);
+    ULONG d = w ? tt_dos_device(w) : 0;
+    if (d && (d & 0xFFFF) / 2 + 5 <= n) {
+        size_t off = (d >> 16) / 2, len = (d & 0xFFFF) / 2;
+        memcpy(out, "\\\\.\\", 4);
+        for (size_t i = 0; i < len; i++) out[4 + i] = (char)(w[off + i] < 0x80 ? w[off + i] : '1' + (w[off + i] == 0xB2) + 2 * (w[off + i] == 0xB3));
+        out[4 + len] = 0;
+    } else d = 0;
+    free(w);
+    if (d && c > wpath + 2) {   /* "C:\\dir\\nul": only in a directory that exists (RtlDosPathNameToNtPathName_U too) */
+        std::string dir(wpath, (size_t)(c - wpath));
+        char *u = tt_win_to_unix(dir.c_str());
+        struct stat st;
+        if (!u || stat(u, &st) || !S_ISDIR(st.st_mode)) out[0] = 0;
+        free(u);
+    }
+    return d != 0;
+}
 static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
-    if (!strcasecmp(wpath, "CONOUT$")) return tt_std_handle(1);
-    if (!strcasecmp(wpath, "CONIN$")) return tt_std_handle(0);
-    if (!strcasecmp(wpath, "NUL") || !strcasecmp(wpath, "\\\\.\\NUL")) {
+    char dev[16];
+    if (dos_device_name(wpath, dev, sizeof dev)) {
+        const char *d = dev + 4;
+        if (!dev[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+        if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */))))
+            return tt_std_handle(1);
+        if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) return tt_std_handle(0);
+        if (!strcasecmp(d, "NUL")) wpath = "\\\\.\\NUL";
+        else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */
+        else wpath = dev;   /* "\\\\.\\COMn" (comm.cpp) */
+    }
+    if (!strcasecmp(wpath, "\\\\.\\NUL")) {
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
         return tt_handle_alloc(file_obj(fd, NULL));
     }
@@ -1756,18 +1792,13 @@ static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
  * (Bug: an own normalisation: trailing dots and spaces were kept ("foo." stayed "foo."), device names
  * ("C:\\dir\\nul", "COM1") became paths, "\\\\.\\" paths were not normalised, ".." went above a UNC share,
  * "C:foo" ignored the "=C:" variable, results were cut at 1040 bytes.) */
+WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off);   /* rtl_path.cpp */
 static WCHAR *full_path_w(const WCHAR *in, WCHAR **file_part)
 {
-    ULONG need = tt_rtl_full_path(in, 0, NULL, NULL, NULL);
-    for (int tries = 0; need && tries < 3; tries++) {
-        WCHAR *b = (WCHAR *)malloc(need);
-        if (!b) return NULL;
-        ULONG r = tt_rtl_full_path(in, need, b, file_part, NULL);
-        if (r && r < need) return b;
-        free(b);
-        need = r;
-    }
-    return NULL;
+    size_t fo;
+    WCHAR *f = tt_rtl_full_alloc(in, &fo);
+    if (file_part) *file_part = f && fo != (size_t)-1 ? f + fo : NULL;
+    return f;
 }
 static void full_path(const char *in, char *out, size_t n)
 {
@@ -1784,9 +1815,10 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 {
     if (!in || !*in) return 0;   /* buffer, file part and last error untouched */
     tt::AU u(in, tt_file_cp());
-    WCHAR *w = tt_u2w(u, -1), *f = w ? full_path_w(w, NULL) : NULL;
+    WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
     free(w);
     if (!f) return 0;
+    bool has_file = fpw != NULL;
     char *full = tt_w2u(f, -1);
     free(f);
     DWORD r = full ? copy_out_a(full, buf, n) : 0;
@@ -1794,7 +1826,7 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     if (file && r && r < n) {
         char *s = NULL;
         for (char *p = buf; *p; p = (char *)tt_cp_next_char(tt_file_cp(), p)) if (*p == '\\') s = p;
-        *file = (s && s >= buf + 2 && s[1]) ? s + 1 : NULL;
+        *file = has_file && s && s[1] ? s + 1 : NULL;   /* (none for a root, a device, "\\\\server\\share") */
     }
     return r;
 }

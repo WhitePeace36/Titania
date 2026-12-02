@@ -2,7 +2,8 @@
 // kernel32's GetFullPathNameA/W are built on RtlGetFullPathName_U, as on Windows (trailing dots and spaces,
 // device names, "\\?\" and "\\.\" prefixes, "C:foo" through the "=C:" variable).
 // The expectations are Windows' (recorded in Wine's dlls/ntdll/tests/path.c); where Windows versions differ the
-// current behaviour is taken: "\\.\CON" and CONIN$/CONOUT$ as Windows 8 and later.
+// current behaviour is taken: "\\.\CON" and CONIN$/CONOUT$ as Windows 8 and later, device names as Windows 11
+// (dos_device).
 #include "titania.h"
 #include <string.h>
 #include <stdlib.h>
@@ -35,7 +36,14 @@ ULONG path_type(const WCHAR *p)
     return sep(p[2]) ? PT_DRIVE_ABS : PT_DRIVE_REL;
 }
 
-/* (offset << 16) | length, both in bytes; 0: no device name */
+/* (offset << 16) | length, both in bytes; 0: no device name.
+ * Windows 11 rules (Wine's ntdll path.c records them as "fails on win11"): a name is a device only when it is bare
+ * -- nothing after it but dots, spaces and at most two colons ("nul.txt", "con.log", "nul:aaa", "nul::::::" are
+ * files) -- and after a drive or a directory only NUL is one ("Z:\src\aux.c", "C:\con\con", "c:prn", "\??\CON"
+ * are files; "C:\dir\nul" is the null device). A bare name alone (CON, AUX, COM1, LPT9:, CONIN$) is a device as on
+ * every Windows; COM and LPT take the superscript digits too. CreateFile (file.cpp) follows the same rules.
+ * (Review 100 F9, coordinator decision 25: the Windows 8-10 rules made files such as "aux.c" or "con.log",
+ * which exist on a Linux host, unreachable through GetFullPathName and rename.) */
 ULONG dos_device(const WCHAR *name)
 {
     const WCHAR *start = name;
@@ -46,12 +54,19 @@ ULONG dos_device(const WCHAR *name)
     }
     for (const WCHAR *p = start; *p; p++) if (sep(*p)) start = p + 1;   /* the last component */
     const WCHAR *end = start;
-    while (*end && *end != '.' && *end != ':') end++;                   /* up to an extension or a stream */
-    while (end > start && end[-1] == ' ') end--;
+    while (*end && *end != '.' && *end != ':' && *end != ' ') end++;
     size_t n = (size_t)(end - start);
+    int colons = 0;
+    for (const WCHAR *p = end; *p; p++) {                               /* bare: dots, spaces, two colons at most */
+        if (*p == ':') colons++;
+        else if (*p != '.' && *p != ' ') return 0;
+    }
+    if (colons > 2) return 0;
     bool dev = false;
-    if (n == 3) dev = ieq(start, "AUX", 3) || ieq(start, "CON", 3) || ieq(start, "NUL", 3) || ieq(start, "PRN", 3);
-    else if (n == 4) dev = (ieq(start, "COM", 3) || ieq(start, "LPT", 3)) && start[3] >= '1' && start[3] <= '9';
+    auto digit = [](WCHAR c) { return (c >= '1' && c <= '9') || c == 0xB9 || c == 0xB2 || c == 0xB3; };   /* 1-9, ¹ ² ³ */
+    if (start != name) dev = n == 3 && ieq(start, "NUL", 3);
+    else if (n == 3) dev = ieq(start, "AUX", 3) || ieq(start, "CON", 3) || ieq(start, "NUL", 3) || ieq(start, "PRN", 3);
+    else if (n == 4) dev = (ieq(start, "COM", 3) || ieq(start, "LPT", 3)) && digit(start[3]);
     else if (n == 6) dev = ieq(start, "CONIN$", 6);
     else if (n == 7) dev = ieq(start, "CONOUT$", 7);
     if (!dev) return 0;
@@ -109,11 +124,18 @@ void collapse(WCHAR *path, size_t mark)
 /* the current directory with a trailing backslash (malloc'd) */
 WCHAR *cwd_dir(void)
 {
-    WCHAR small[MAX_PATH + 2];
-    DWORD n = tt_cwd_w(MAX_PATH, small);
-    WCHAR *c = (WCHAR *)malloc((n < MAX_PATH ? MAX_PATH : n) * sizeof(WCHAR) + 4 * sizeof(WCHAR));
-    if (!c) return NULL;
-    if (n >= MAX_PATH) n = tt_cwd_w(n + 1, c); else memcpy(c, small, (n + 1) * sizeof(WCHAR));
+    /* (until it fits: another thread may change to a longer directory between the sizing and the copy. Review 100
+     * F8: the second call's result was used unchecked, and a grown directory wrote past the buffer.) */
+    DWORD cap = MAX_PATH, n;
+    WCHAR *c = NULL;
+    for (;;) {
+        WCHAR *nc = (WCHAR *)realloc(c, (cap + 4) * sizeof(WCHAR));
+        if (!nc) { free(c); return NULL; }
+        c = nc;
+        n = tt_cwd_w(cap, c);
+        if (n < cap) break;
+        cap = n + 1;
+    }
     if (!n) { c[0] = 'C'; c[1] = ':'; n = 2; }
     if (c[n - 1] != '\\') c[n++] = '\\';
     c[n] = 0;
@@ -178,33 +200,50 @@ WCHAR *full_name(const WCHAR *name, ULONG type)
 }
 } // namespace
 
+ULONG tt_dos_device(const WCHAR *name) { return dos_device(name); }   /* (file.cpp CreateFile) */
+
+/* The full path of name (malloc'd; NULL: it has none, or no memory), the device form "\\.\NAME" for a device name.
+ * *file_off: the offset of the file part in characters, (size_t)-1 for none (a directory, a device, a root: also
+ * the server and share of "\\server\share", review 100 F10). Computed once per call: GetFullPathNameW, the DOS ->
+ * NT conversion and the internal users take the string as it is (review 100 F10: sized, then filled, both with
+ * their own current directory and conversions). */
+WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off)
+{
+    *file_off = (size_t)-1;
+    if (!name || !*name) return NULL;
+    ULONG type = path_type(name);
+    if (ULONG dev = dos_device(name)) {
+        ULONG off = dev >> 16, len = dev & 0xFFFF;
+        WCHAR *b = (WCHAR *)malloc(len + 5 * sizeof(WCHAR));
+        if (!b) return NULL;
+        b[0] = b[1] = '\\'; b[2] = '.'; b[3] = '\\';
+        memcpy(b + 4, name + off / 2, len); b[4 + len / 2] = 0;
+        return b;
+    }
+    WCHAR *full = full_name(name, type);
+    if (!full) return NULL;
+    size_t last = (size_t)-1;
+    for (size_t i = 0; full[i]; i++) if (full[i] == '\\') last = i;
+    size_t root = path_type(full) == PT_UNC ? unc_prefix(full) : 2;   /* "\\server\share\" is a root, like "C:\" */
+    if (last != (size_t)-1 && last + 1 >= root && full[last + 1]) *file_off = last + 1;
+    return full;
+}
+
 /* bytes written without the NUL; the size needed with the NUL when the buffer is too small; 0 when name has no
  * full path (NULL, empty, only spaces). file_part: the last component, NULL for a directory or a device. */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out)
 {
     if (!name || !*name) return 0;   /* buffer and file part untouched (Windows 8 on) */
     if (file_part) *file_part = NULL;
-    ULONG type = path_type(name);
-    if (type_out) *type_out = type;
-    if (ULONG dev = dos_device(name)) {   /* "\\.\NAME" */
-        ULONG off = dev >> 16, len = dev & 0xFFFF;
-        if (size < 4 * sizeof(WCHAR) + len + sizeof(WCHAR)) return 4 * sizeof(WCHAR) + len + sizeof(WCHAR);
-        memmove(buf + 4, name + off / 2, len);
-        buf[0] = buf[1] = '\\'; buf[2] = '.'; buf[3] = '\\';
-        buf[4 + len / 2] = 0;
-        return 4 * sizeof(WCHAR) + len;
-    }
-    WCHAR *full = full_name(name, type);
+    if (type_out) *type_out = path_type(name);
+    size_t fo;
+    WCHAR *full = tt_rtl_full_alloc(name, &fo);
     if (!full) return 0;
     size_t n = wlen(full);
     if (n * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)(n * sizeof(WCHAR) + sizeof(WCHAR)); }
-    memcpy(buf, full, (n + 1) * sizeof(WCHAR));
+    memcpy(buf, full, (n + 1) * sizeof(WCHAR));   /* (buf may be name: everything was read) */
     free(full);
-    if (file_part) {
-        WCHAR *s = NULL;
-        for (WCHAR *p = buf; *p; p++) if (*p == '\\') s = p;
-        if (s && s >= buf + 2 && s[1]) *file_part = s + 1;
-    }
+    if (file_part && fo != (size_t)-1) *file_part = buf + fo;
     return (DWORD)(n * sizeof(WCHAR));
 }
 
@@ -235,11 +274,9 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
         if (file_part) { WCHAR *s = NULL; for (WCHAR *p = b; *p; p++) if (*p == '\\') s = p; if (s && s[1]) *file_part = s + 1; }
         return ST_SUCCESS;
     }
-    WCHAR *full = NULL, *fp = NULL;
-    size_t fl;
     if (ULONG dev = dos_device(dos)) {
         /* a device name after a directory: only if that directory exists ("C:\nonexistent\nul" is no name) */
-        ULONG off = dev >> 16, len = dev & 0xFFFF;
+        ULONG off = dev >> 16;
         if (off) {
             WCHAR *dir = (WCHAR *)malloc(off + sizeof(WCHAR));
             if (!dir) return ST_NO_MEMORY;
@@ -248,23 +285,12 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
             free(dir);
             if (!ok) return ST_OBJECT_NAME_INVALID;
         }
-        if (!(full = (WCHAR *)malloc(len + 5 * sizeof(WCHAR)))) return ST_NO_MEMORY;
-        full[0] = full[1] = '\\'; full[2] = '.'; full[3] = '\\';
-        memcpy(full + 4, dos + off / 2, len); full[4 + len / 2] = 0;
-    } else {
-        /* (sized first; the current directory may change in between: then once more) */
-        ULONG need = tt_rtl_full_path(dos, 0, NULL, NULL, NULL);
-        for (int tries = 0; ; tries++) {
-            if (!need || tries == 3) { free(full); return ST_OBJECT_NAME_INVALID; }
-            WCHAR *nf = (WCHAR *)realloc(full, need);
-            if (!nf) { free(full); return ST_NO_MEMORY; }
-            full = nf;
-            ULONG r = tt_rtl_full_path(dos, need, full, &fp, NULL);
-            if (r && r < need) break;
-            need = r;
-        }
     }
-    fl = wlen(full);
+    size_t fo;
+    WCHAR *full = tt_rtl_full_alloc(dos, &fo);
+    if (!full) return ST_OBJECT_NAME_INVALID;
+    WCHAR *fp = fo != (size_t)-1 ? full + fo : NULL;
+    size_t fl = wlen(full);
     const WCHAR *pre = W_NT, *body = full;
     switch (path_type(full)) {
     case PT_UNC: pre = W_NTUNC; body = full + 2; break;
