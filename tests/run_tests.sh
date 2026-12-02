@@ -13,25 +13,33 @@ cd "$(dirname "$0")/.." || exit 1
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0
-# quiet mode: the runner runs again with its whole output in $LOGS/run.log; only failures, skips and the counts
-# come through (a file, not a pipe: a helper that outlives the run cannot hold the output open)
+# quiet mode: the runner runs again in the foreground with its whole output in $LOGS/run.log (never as an async
+# job: a non-interactive shell starts those with SIGINT/SIGQUIT ignored, for every test); a background reader
+# passes on only failures, skips and the counts
 LOGS=$PWD/$B/test-logs
 if [ -n "$TITANIA_TEST_QUIET" ] && [ "$TITANIA_TEST_QUIET" != 0 ] && [ -z "$TT_QUIET_RUN" ]; then
-    mkdir -p "$LOGS" && rm -f "$LOGS"/*.log || exit 1
-    TT_QUIET_RUN=1 sh tests/run_tests.sh "$@" >"$LOGS/run.log" 2>&1 </dev/null & qp=$!
-    trap 'kill $qp 2>/dev/null' INT TERM
-    tail -n +1 -s 0.2 --pid=$qp -f "$LOGS/run.log" | awk -v rl="$B/test-logs/run.log" '
+    mkdir -p "$LOGS" && rm -f "$LOGS"/*.log "$LOGS/.reader" && : >"$LOGS/run.log" || exit 1
+    { tail -n +1 -s 0.2 -f "$LOGS/run.log" & echo $! >"$LOGS/.reader"; } | awk -v rl="$B/test-logs/run.log" '
         /^  FAIL  / { print; f = 1; fflush(); next }
         /^  SKIP  / { n = substr($0, 9); sub(/ \(.*/, "", n); sk = sk (sk == "" ? "" : ", ") n; f = 0; next }
         /^== [0-9]+ passed, / { if (sk != "") print "  SKIP  " sk " (why: " rl ")"; print; f = 0; fflush(); next }
         /^(ERROR|WARNING): / { print; f = 0; fflush(); next }
         f && /^        / { print; fflush(); next }
-        { f = 0 }'
-    wait $qp; rc=$?
+        { f = 0 }' &
+    qa=$!
+    stop_reader() { i=0; while [ ! -s "$LOGS/.reader" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+        kill "$(cat "$LOGS/.reader")" 2>/dev/null; wait $qa; rm -f "$LOGS/.reader"; }
+    trap 'stop_reader; exit 130' INT TERM
+    TT_QUIET_RUN=1 sh tests/run_tests.sh "$@" >"$LOGS/run.log" 2>&1; rc=$?
+    sleep 0.5; stop_reader   # the reader drains the last lines first
     [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
     exit $rc
 fi
 nlog=0
+# SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
+# reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.
+case $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) in 0) ;; *) fail=$((fail+1))
+    echo "  FAIL  the test runner started with SIGINT ignored (an async job of a non-interactive shell?): the Ctrl+C tests cannot pass";; esac
 # Proton discovery (src/proton.cpp) stays off except in the tests that ask for it
 TT_PROTON_DIR=${TITANIA_PROTON:-}; [ "$TT_PROTON_DIR" = 0 ] && TT_PROTON_DIR=
 export TITANIA_PROTON=0
