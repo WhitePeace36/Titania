@@ -69,6 +69,13 @@ static BOOL file_text(const char *p, char *buf, int n)
 }
 static long file_size(const char *p) { struct _stat st; return _stat(p, &st) ? -1 : (long)st.st_size; }
 static BOOL exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+/* every directory of the path up to (not including) its last component, as mkdir -p */
+static void make_parents(const char *p)
+{
+    char b[MAX_PATH];
+    snprintf(b, sizeof b, "%s", p);
+    for (char *s = b + 3; (s = strchr(s, '\\')); *s++ = '\\') { *s = 0; CreateDirectoryA(b, NULL); }
+}
 static BOOL reg_str(HKEY root, const char *key, const char *name, char *out, DWORD n)
 {
     return RegGetValueA(root, key, name, RRF_RT_ANY, NULL, out, &n) == ERROR_SUCCESS;
@@ -1062,11 +1069,12 @@ static void test_net_assemblies(void)
     char sysdir[MAX_PATH], held[MAX_PATH];
     GetSystemDirectoryA(sysdir, MAX_PATH);
     snprintf(held, sizeof held, "%s\\mscoree.dll", sysdir);
-    CreateDirectoryA("C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4", NULL);
-    CreateDirectoryA("C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4\\v4.0_1.2.3.0__842cf8be1de50553", NULL);
+    /* Bug (topic 109): only the assembly's own two directories were created; in a prefix no earlier run had
+     * installed into (a fresh test prefix: every full check) the cache roots Microsoft.NET\assembly\GAC_MSIL and
+     * assembly\GAC_MSIL did not exist yet, so the copy failed and the check below with it. All parents now. */
+    make_parents(gac[0]);
     CHECK(CopyFileA(held, gac[0], FALSE));
-    CreateDirectoryA("C:\\windows\\assembly\\GAC_MSIL\\TtNet2", NULL);
-    CreateDirectoryA("C:\\windows\\assembly\\GAC_MSIL\\TtNet2\\2.0.0.0__842cf8be1de50553", NULL);
+    make_parents(gac[1]);
     HANDLE old = CreateFileA(gac[1], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     DWORD w;
     if (old != INVALID_HANDLE_VALUE) { WriteFile(old, "old unversioned", 15, &w, NULL); CloseHandle(old); }
