@@ -1658,6 +1658,7 @@ static int replace_surface(struct tt_wl_window *ww)
 void tt_wl_show(struct tt_wl_window *ww, bool show)
 {
     if (!ww || !wl.ok) return;
+    TT_TRACE("wayland: %s window %p (%s)\n", show ? "show" : "hide", ww->win ? ww->win->hwnd : NULL, ww->is_popup ? "popup" : "toplevel");
     if (ww->is_popup) {
         tt_wl_lock();
         if (show && !ww->shown) popup_map(ww);

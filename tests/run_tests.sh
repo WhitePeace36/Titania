@@ -783,7 +783,7 @@ wayland_tests() {  # compositor-label
         sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp; rm -f "$sd/out"
         png=$(ls "$sd"/*.png 2>/dev/null | head -1)
         if [ -n "$png" ]; then
-            run "nested child of a third process on screen (its magenta and cyan halves over the embedded child)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff00ff:2000 00ffff:2000 && echo ok"
+            run "nested child of a third process on screen (its magenta and cyan halves over the embedded child)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff00ff:2000 00ffff:2000 0000ff:2400 && echo ok"
         else skip "nested child of a third process on screen" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi

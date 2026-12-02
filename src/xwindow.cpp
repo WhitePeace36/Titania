@@ -950,6 +950,8 @@ void relayout_one(embed *e, int level = 0)
                     && !tt_wl_embed_stale(e->surf, tw, above);
         e->top = top; e->pos = pos; e->vis = vis; e->placed_once = ok;
         bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis, above);
+        if (!same) TT_TRACE("embedded child %p (depth %d): at %ld,%ld-%ld,%ld of %p, visible %ld,%ld-%ld,%ld\n", e->child, e->depth,
+                            (long)pos.left, (long)pos.top, (long)pos.right, (long)pos.bottom, top, (long)vis.left, (long)vis.top, (long)vis.right, (long)vis.bottom);
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
         e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown toplevel that is no popup (review 104b R4) */
         e->shows = shows;

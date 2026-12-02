@@ -2167,6 +2167,7 @@ static void xwatch_parent(pid_t pid);
  * process learns of its child there (XC_CHILD_ADD: EnumChildWindows, FindWindowEx, destruction with
  * the parent) */
 static void embed_sync(tt_window *w);
+static void sync_toplevel(tt_window *w);
 static WINAPI HWND tt_SetParent(HWND h, HWND p)
 {
     tt_window *w = tt_window_get(h);
@@ -2195,6 +2196,7 @@ static WINAPI HWND tt_SetParent(HWND h, HWND p)
             xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
             if (pid_t pp = tt_xwin_owner(p, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         }
+        sync_toplevel(w);
         embed_sync(w);   /* its pixels and input go to the new parent's process, or come back */
     }
     return o ? o : tt_GetDesktopWindow();   /* a top-level window's parent is the desktop */
@@ -2908,7 +2910,9 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     case GWL_STYLE:
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
-        w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
+        w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION);
+        sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
+        break;
     case GWL_EXSTYLE: { DWORD o = w->exstyle; w->exstyle = fix_exstyle(w->style, (DWORD)v); tt_layered_exstyle(w, o); break; }
     case GWLP_USERDATA: w->userdata = v; break;
     default:
@@ -7922,6 +7926,26 @@ bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *vis
     if (clip->right < clip->left) clip->right = clip->left;
     if (clip->bottom < clip->top) clip->bottom = clip->top;
     return true;
+}
+/* A window that becomes a child of another process's window (SetParent or a WS_CHILD style across
+ * processes: Chromium makes its browser window a top-level one and re-parents it into the WebView2 host)
+ * has no surface of its own any more: it is composed by the parent's process (embed_sync). Bug: it kept
+ * its xdg_toplevel; ShowWindow mapped it as a window of its own (a black rectangle over the host) and its
+ * GDI frames went there instead of to the host. Made a top-level window again, it gets a surface again. */
+static void sync_toplevel(tt_window *w)
+{
+    if (!w || w->destroyed || w->overlay || w->wl_popup || w->message_only) return;
+    bool embedded = tt_is_child(w) && w->parent && w->parent != HWND_MESSAGE && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
+    if (embedded && w->wl) {
+        TT_TRACE("window %p: embedded in another process's window, its own surface goes\n", w->hwnd);
+        tt_wlhints_destroyed(w);
+        tt_wl_destroy(w->wl);
+        w->wl = NULL;
+        if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
+    } else if (!embedded && !w->wl && !w->parent && !(w->style & WS_CHILD) && tt_wl_available()) {
+        w->wl = tt_wl_create_toplevel(w);
+        if (w->wl && w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
+    }
 }
 /* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
 bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input)

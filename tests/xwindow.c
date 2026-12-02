@@ -1431,6 +1431,20 @@ static int nest_b(int argc, char **argv)
         DestroyWindow(top);
         pump_for(300);   /* A lets that channel go */
     }
+    /* a top-level window made a child of A's window afterwards, as Chromium does with its browser window (bug:
+     * it kept its own toplevel surface: ShowWindow mapped it as a window of its own, its GDI frames went there
+     * and not to A) */
+    HWND e2 = CreateWindowExW(0, L"xwnest", NULL, WS_OVERLAPPEDWINDOW, 0, 0, 60, 40, NULL, NULL, NULL, NULL);
+    CHECK(e2 != NULL);
+    SetWindowLongPtrW(e2, GWLP_USERDATA, (LONG_PTR)RGB(0, 0, 255));
+    SetWindowLongW(e2, GWL_STYLE, WS_CHILD | WS_CLIPSIBLINGS);
+    CHECK(SetParent(e2, p) != NULL);
+    SetWindowPos(e2, NULL, 230, 20, 60, 40, SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(e2, SW_SHOWNA);
+    InvalidateRect(e2, NULL, FALSE); UpdateWindow(e2);
+    CHECK(GetParent(e2) == p);
+    int (WINAPI *frames)(HWND, int, int, DWORD *, RECT *, int) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFrames");
+    CHECK(frames && frames(e2, 0, 0, NULL, NULL, 0) == -1);   /* no surface of its own */
     char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
     sprintf(cmd + strlen(cmd), " nestc %p %ld %ld %lu", (void *)hh, ox + 10 + 20 + 10, oy + 20 + 30 + 10, apid);
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
@@ -1452,6 +1466,7 @@ static int nest_b(int argc, char **argv)
     SetEvent(ready);
     CHECK(wait_event(go, 30000));
     DestroyWindow(e);                         /* E gone: so is W (its channel to A closes) */
+    DestroyWindow(e2);
     SetEvent(nest_ev("xwnest-c-go"));
     DWORD code = 99;
     for (int i = 0; i < 2000 && WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0; i++) pump_for(10);
@@ -1482,18 +1497,18 @@ static void test_nested(int pixels)
     int sx = o.x - to.x, sy = o.y - to.y;   /* P's client origin on t's surface */
     /* W at P + E(10,20) + H(20,30) + (10,10) = 40,60 in P, 80x60 */
     unsigned long long out[4] = { 0 };
-    long long mag = -1, cyan = -1, green = -1, yellow = -1;
+    long long mag = -1, cyan = -1, green = -1, yellow = -1, blue = -1;
     for (int i = 0; i < 500; i++) {
         mag = xt(t, sx + 40 + 20, sy + 60 + 30, out); cyan = xt(t, sx + 40 + 60, sy + 60 + 30, out);
-        green = xt(t, sx + 15, sy + 25, out); yellow = xt(t, sx + 30 + 120, sy + 50 + 80, out);
-        if (!pixels || (mag == 0xFF00FF && cyan == 0x00FFFF && green == 0x00C800 && yellow == 0xFFFF00)) break;
+        green = xt(t, sx + 15, sy + 25, out); yellow = xt(t, sx + 30 + 120, sy + 50 + 80, out); blue = xt(t, sx + 230 + 30, sy + 20 + 20, out);
+        if (!pixels || (mag == 0xFF00FF && cyan == 0x00FFFF && green == 0x00C800 && yellow == 0xFFFF00 && blue == 0x0000FF)) break;
         pump_for(10);
     }
-    CHECK(out[0] == 2);   /* E and W, both composed here */
+    CHECK(out[0] == 3);   /* E, W and the re-parented top-level window, all composed here */
     if (pixels) {
-        if (mag != 0xFF00FF || cyan != 0x00FFFF || green != 0x00C800 || yellow != 0xFFFF00)
-            printf("nested: pixels W %06llx %06llx, E %06llx, H %06llx\n", mag, cyan, green, yellow);
-        CHECK(mag == 0xFF00FF && cyan == 0x00FFFF && green == 0x00C800 && yellow == 0xFFFF00);
+        if (mag != 0xFF00FF || cyan != 0x00FFFF || green != 0x00C800 || yellow != 0xFFFF00 || blue != 0x0000FF)
+            printf("nested: pixels W %06llx %06llx, E %06llx, H %06llx, re-parented %06llx\n", mag, cyan, green, yellow, blue);
+        CHECK(mag == 0xFF00FF && cyan == 0x00FFFF && green == 0x00C800 && yellow == 0xFFFF00 && blue == 0x0000FF);
         const char *hold = getenv("XWINDOW_EMBED_HOLD");   /* the runner takes a compositor screenshot meanwhile */
         if (hold) { printf("XWINDOW NESTED SHOWN\n"); fflush(stdout); pump_for((DWORD)atoi(hold)); }
     }
