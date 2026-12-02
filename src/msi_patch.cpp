@@ -177,8 +177,6 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
         if (name == u"Media") for (size_t c = 0; c < cols.size(); c++) if (cols[c].name == u"DiskId") disk_col = (int)c;
         int media_col = -1;
         if (name == u"PatchPackage") for (size_t c = 0; c < cols.size(); c++) if (cols[c].name == u"Media_") media_col = (int)c;
-        ustr coltable;
-        int colcol = 0;
         /* Bug: a broken record ended only its table, the rest of the transform was applied and it
          * reported success (and a Patch stream that did not parse slipped past the delta check). */
         size_t n = 0;
@@ -243,8 +241,14 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 Table *x = db->table(tn);
                 std::vector<size_t> pers;
                 if (x) for (size_t c = 0; c < x->cols.size(); c++) if (!(x->cols[c].type & T_TEMPORARY)) pers.push_back(c);
-                /* columns come without numbers: in order, after those the table already has */
-                if (rec[1].null()) { if (tn != coltable) { coltable = tn; colcol = (int)pers.size(); } rec[1] = Field::of(++colcol); }
+                /* columns without numbers (as PatchWiz writes them): by name, an existing column (the second patch
+                 * that adds PatchPackage), else after the last one. Bug: they were always appended, so a table two
+                 * patches add got its columns twice. */
+                if (rec[1].null()) {
+                    size_t k = 0;
+                    while (k < pers.size() && x->cols[pers[k]].name != rec[2].str()) k++;
+                    rec[1] = Field::of((int)k + 1);
+                }
                 if (!mask) continue;    /* columns are not removed */
                 if (!x || x->temporary) { met |= XE_UPDATEMISSINGROW; continue; }
                 int num = rec[1].integer(), type = rec[3].integer();
@@ -458,13 +462,23 @@ std::vector<PatchSeq> patch_sequence(const PatchFile &pf, const ustr &product)
     if (!pf.db->has_table(u"MsiPatchSequence")) return out;
     bool attrs = pf.db->run(u"SELECT `PatchFamily`, `ProductCode`, `Sequence`, `Attributes` FROM `MsiPatchSequence`", nullptr, &rows) == ERROR_SUCCESS;
     if (!attrs && pf.db->run(u"SELECT `PatchFamily`, `ProductCode`, `Sequence` FROM `MsiPatchSequence`", nullptr, &rows)) return out;
+    std::vector<bool> specific;
     for (auto &r : rows) {
         /* a row for another product does not count */
         if (!product.empty() && !r->str(2).empty() && !ieq(r->str(2), product)) continue;
         int a = attrs ? r->integer(4) : 0;
         out.push_back({ r->str(1), r->str(3), a == NULLINT ? 0 : a });
+        specific.push_back(!r->str(2).empty());
     }
-    return out;
+    /* a family with a row for this product: its row for all products (NULL ProductCode) is ignored */
+    std::vector<PatchSeq> kept;
+    for (size_t i = 0; i < out.size(); i++) {
+        bool drop = false;
+        if (!specific[i] && !product.empty())
+            for (size_t k = 0; k < out.size(); k++) if (specific[k] && out[k].family == out[i].family) drop = true;
+        if (!drop) kept.push_back(out[i]);
+    }
+    return kept;
 }
 
 /* the patch codes a patch obsoletes: the GUIDs after its own in the RevisionNumber */
@@ -689,12 +703,18 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
     /* supersedence (MsiPatchSequence: a later patch of the family with msidbPatchSequenceSupersedeEarlier) and
      * obsolescence (the codes in the RevisionNumber; Windows Installer 3.0+ uses them only for patches without
      * MsiPatchSequence): such patches stay registered, MSIPATCHSTATE_SUPERSEDED / _OBSOLETED, and are not applied */
-    for (auto &x : cands)
-        for (auto &y : cands) {
-            if (&x == &y) continue;
-            for (auto &a : x.seq) for (auto &b : y.seq)
-                if ((b.attrs & 1) && a.family == b.family && version_less(a.seq, b.seq)) x.state = 2;
+    /* superseded only when every family of the patch is (Bug: one family was enough, and a two-family patch lost
+     * the fix of its other family) */
+    for (auto &x : cands) {
+        bool all = !x.seq.empty();
+        for (auto &a : x.seq) {
+            bool sup = false;
+            for (auto &y : cands)
+                if (&x != &y) for (auto &b : y.seq) if ((b.attrs & 1) && a.family == b.family && version_less(a.seq, b.seq)) sup = true;
+            if (!sup) all = false;
         }
+        if (all) x.state = 2;
+    }
     for (auto &y : cands) {
         if (y.state != 1 || !y.seq.empty()) continue;
         for (auto &code : obsoleted_codes(y.pf.obsoletes))
@@ -731,7 +751,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
                 Table *t = db->table(a.first);
                 std::vector<Field> keys;
                 for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(a.second[c]);
-                if (t->find(keys)) continue;
+                if (keys.empty() || t->find(keys)) continue;
                 auto row = std::make_shared<Row>();
                 row->v = a.second;
                 t->rows.push_back(row);

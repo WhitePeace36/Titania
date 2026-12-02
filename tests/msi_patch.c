@@ -22,10 +22,11 @@ static int fails;
 #define PATCH2  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA002}"
 #define PATCH4  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA004}"
 #define PATCH5  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA005}"
+#define PATCH7  "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA007}"
 #define COMP2   "{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9F0C02}"
 
 static char dir[MAX_PATH], base[MAX_PATH], xform[MAX_PATH], wrongxf[MAX_PATH], patch1[MAX_PATH], patch2[MAX_PATH], other[MAX_PATH];
-static char patch3[MAX_PATH], patch4[MAX_PATH], ptrunc[MAX_PATH];
+static char patch3[MAX_PATH], patch4[MAX_PATH], patch5[MAX_PATH], ptrunc[MAX_PATH];
 
 static void fixture(char *out, const char *name) { snprintf(out, MAX_PATH, "%s\\%s", dir, name); }
 
@@ -463,7 +464,8 @@ static void test_apply_patch(void)
     CHECKR(MsiRemovePatchesA(patch1, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);   /* by its file */
     CHECK(text_is("a.txt", "version 1\r\n"));
     /* Bug: removal left the versioned file the patch raised (1.1 is newer than the base's 1.0) and the file and
-     * component only the patch added */
+     * component only the patch added (C2: its FeatureComponents row is not put back, the component goes without a
+     * feature) */
     CHECK(dll_version_is("1.0.0.0"));
     CHECK(text_is("b.txt", NULL));
     {
@@ -508,6 +510,29 @@ static void test_apply_patch(void)
         n = sizeof tr;
         CHECKR(MsiEnumPatchesA(PRODUCT, 1, code, tr, &n), 0);
         CHECK(!strcmp(code, PATCH2));
+    }
+    /* Regression: both patches add PatchPackage through _Columns rows without numbers (as PatchWiz writes them);
+     * the second one must match the existing columns by name, not append them again */
+    {
+        char local[MAX_PATH];
+        MSIHANDLE v, rec;
+        n = sizeof local;
+        CHECKR(MsiGetProductInfoA(PRODUCT, "LocalPackage", local, &n), 0);
+        CHECKR(MsiOpenPackageA(local, &pkg), 0);
+        db = MsiGetActiveDatabase(pkg);
+        CHECK(db != 0);
+        CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `PatchPackage`", &v), 0);
+        CHECKR(MsiViewGetColumnInfo(v, MSICOLINFO_NAMES, &rec), 0);
+        CHECK(MsiRecordGetFieldCount(rec) == 2);
+        MsiCloseHandle(rec);
+        CHECKR(MsiViewExecute(v, 0), 0);
+        int rows = 0;
+        while (!MsiViewFetch(v, &rec)) { rows++; MsiCloseHandle(rec); }
+        CHECK(rows == 2);
+        MsiViewClose(v);
+        MsiCloseHandle(v);
+        MsiCloseHandle(db);
+        MsiCloseHandle(pkg);
     }
     CHECKR(MsiRemovePatchesA(PATCH2, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), ERROR_PATCH_REMOVAL_DISALLOWED);
     /* a repair keeps both, in order */
@@ -566,6 +591,18 @@ static void test_patch_sequence(void)
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     check_patch_gone(PATCH1);
     check_patch_gone(PATCH4);
+
+    /* Bug: a patch of two families was superseded when one of them was; and its NULL-product row of a family with a
+     * row for this product counted (TtFamily 9.0 instead of 1.0.0: it was sequenced after patch 3) */
+    CHECKR(MsiInstallProductA(base, NULL), 0);
+    CHECKR(MsiApplyPatchA(patch5, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECK(text_is("a.txt", "version 6\r\n"));
+    CHECKR(MsiApplyPatchA(patch3, PRODUCT, INSTALLTYPE_SINGLE_INSTANCE, NULL), 0);
+    CHECK(text_is("a.txt", "version 4\r\n"));
+    check_state(PATCH7, "1");
+    check_state(PATCH4, "1");
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    check_patch_gone(PATCH7);
 
     /* obsolescence: patch 4 (no MsiPatchSequence) lists patch 1 in its RevisionNumber */
     CHECKR(MsiInstallProductA(base, NULL), 0);
@@ -638,7 +675,7 @@ int main(void)
     *strrchr(dir, '\\') = 0;
     fixture(base, "msp_base.msi"); fixture(xform, "msp_xform.mst"); fixture(wrongxf, "msp_wrongxf.mst");
     fixture(patch1, "msp_patch1.msp"); fixture(patch2, "msp_patch2.msp"); fixture(other, "msp_other.msp");
-    fixture(patch3, "msp_patch3.msp"); fixture(patch4, "msp_patch4.msp"); fixture(ptrunc, "msp_ptrunc.msp");
+    fixture(patch3, "msp_patch3.msp"); fixture(patch4, "msp_patch4.msp"); fixture(ptrunc, "msp_ptrunc.msp"); fixture(patch5, "msp_patch5.msp");
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     test_apply_transform();
     test_transforms_install();

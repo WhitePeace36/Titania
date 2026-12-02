@@ -11,6 +11,8 @@ msi.dll): compound files with substorages, MSI tables, transforms and summary in
   msp_other.msp     patch {..A003} for another product
   msp_patch3.msp    patch {..A004} (TtFamily 1.0.3, supersedes earlier ones): a.txt "version 4", b.txt, v.dll 1.1
   msp_patch4.msp    patch {..A005} without MsiPatchSequence, obsoletes {..A001}: a.txt "version 5", b.txt, v.dll 1.1
+  msp_patch5.msp    patch {..A007} of two families: TtFamily 1.0.0 for this product (its NULL-product row 9.0 does
+                    not count) and TtOther 1.0: a.txt "version 6"
   msp_ptrunc.msp    patch {..A006}: like patch 1 with a Property record cut short
   msp_trunc.mst, msp_wide.mst, msp_badpool.mst, msp_badcol.mst, msp_coltype.mst: malformed transforms (a record cut
                     short, a record with more columns than the table, a string pool entry whose length wraps on
@@ -384,7 +386,7 @@ PATCH_TABLES = {
     "MsiPatchMetadata": [("Company", s(72, True, True)), ("Property", s(72, True)), ("Value", s(0))],
     "MsiPatchSequence": [("PatchFamily", s(72, True)), ("ProductCode", s(38, True, True)), ("Sequence", s(72)), ("Attributes", i2(null=True))],
 }
-def patch(code, target, removable, seq, text, add_b, vdll=False, supersede=False, obsoletes="", seq_table=True, truncate=False):
+def patch(code, target, removable, seq, text, add_b, vdll=False, supersede=False, obsoletes="", seq_table=True, truncate=False, seq_rows=None):
     tabs = dict(SCHEMA, PatchPackage=[("PatchId", s(38, True)), ("Media_", i2())],
                 _Tables=[("Name", s(64, True))],
                 _Columns=[("Table", s(64, True)), ("Number", i2(True)), ("Name", s(64)), ("Type", i2())])
@@ -414,7 +416,7 @@ def patch(code, target, removable, seq, text, add_b, vdll=False, supersede=False
     meta = [(None, "AllowRemoval", "1" if removable else "0"), (None, "DisplayName", "Titania test patch " + seq)]
     tables = {"MsiPatchMetadata": (PATCH_TABLES["MsiPatchMetadata"], meta)}
     if seq_table:
-        tables["MsiPatchSequence"] = (PATCH_TABLES["MsiPatchSequence"], [("TtFamily", target, seq, 1 if supersede else None)])
+        tables["MsiPatchSequence"] = (PATCH_TABLES["MsiPatchSequence"], seq_rows or [("TtFamily", target, seq, 1 if supersede else None)])
     db = database(tables, [("PCW_CAB_TT", stored_cab(cab))])
     si = suminfo({1: 1252, 2: "Patch", 3: "Titania test patch", 5: "Installer,Patching,PCP", 7: target, 8: ":T1;:#T1", 9: code + obsoletes, 15: 1})
     return cfb(Stg("", CLSID_PATCH, db + [("\x05SummaryInformation", si),
@@ -467,6 +469,8 @@ write("msp_other.msp", patch(PATCH3, OTHER, True, "1.0.1", b"version 2\r\n", Tru
 write("msp_xformsup.mst", customization(PRODUCT, existing_row=True))
 write("msp_patch3.msp", patch(PATCH4, PRODUCT, True, "1.0.3", b"version 4\r\n", True, vdll=True, supersede=True))
 write("msp_patch4.msp", patch(PATCH5, PRODUCT, True, "1.0.4", b"version 5\r\n", True, vdll=True, obsoletes=PATCH1, seq_table=False))
+write("msp_patch5.msp", patch("{6A1C3B52-77E1-4F3B-9C1D-2B5E8A9FA007}", PRODUCT, True, "1.0.0", b"version 6\r\n", True,
+                                seq_rows=[("TtFamily", PRODUCT, "1.0.0", None), ("TtFamily", None, "9.0", None), ("TtOther", None, "1.0", None)]))
 write("msp_ptrunc.msp", patch(PATCH6, PRODUCT, True, "1.0.1", b"version 2\r\n", True, truncate=True))
 for name, data in malformed().items(): write(name, data)
 write("msp_vcsi.msp", vc_patch())
