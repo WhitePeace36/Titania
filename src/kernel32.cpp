@@ -2341,6 +2341,26 @@ void tt_address_space_init(const char *exe, char **argv)
     __atomic_store_n(&vm_free_bytes, total, __ATOMIC_RELAXED);
     tt_vm_low = true;
     { const char *tm = getenv("TITANIA_VM_TEST"); vm_test_remap_fail = tm && !strcmp(tm, "remapfail"); }
+    /* The one range that is not the runtime's to keep: Easy Anti-Cheat's EOS bootstrapper (start_protected_game.exe)
+     * is written against Wine's process model and maps one page at 0x700100000000 with a raw Linux mmap, from which
+     * it makes its Linux system calls (Wine: ntdll/unix/signal_x86_64.c, sigsys_handler). Bug: the address lay in
+     * the reservation and the mmap failed. With the anti-cheat support on (TITANIA_ANTICHEAT=1) and in that program
+     * only (tt_anticheat_launcher: 2), the 64 KiB allocation unit that starts there is taken out of the pool and
+     * unmapped, now, before any host library is loaded. One unit, not one page: the allocator works in units, and
+     * the kernel fills a free range from its top, so the 15 pages above the bootstrapper's take what small
+     * mappings the host makes without an address before the bootstrapper gets to its own (a hole of exactly one
+     * page would be the first address the kernel hands out for a one-page mapping). What is left of the risk:
+     * more than 60 KiB of such small host mappings before the bootstrapper's mmap would take its page; and those
+     * mappings lie above 8 TB, in this launcher process only. Every other process keeps the whole reservation. */
+    {
+        extern int tt_anticheat_launcher(const char *unix_exe);   /* anticheat.cpp: 0 unless the switch is on */
+        const uintptr_t eos_lo = (uintptr_t)0x700100000000ull, eos_hi = eos_lo + 0x10000;
+        if (exe && tt_anticheat_launcher(exe) == 2) {
+            int i = vm_free_at(eos_lo);
+            if (i < vm_nfree && vm_free[i].lo <= eos_lo && eos_hi <= vm_free[i].hi && vm_cut(i, eos_lo, eos_hi)) munmap((void *)eos_lo, eos_hi - eos_lo);
+            else tt_log("vm: the range of the EOS bootstrapper's system-call page (%#lx) is not free\n", (unsigned long)eos_lo);
+        }
+    }
     drain_high_heap();
     /* Where bottom-up placement starts. Windows: low, right above 64 KiB; for an executable linked
      * /HIGHENTROPYVA (IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) a random 64 KiB boundary with 24 bits of

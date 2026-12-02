@@ -122,10 +122,25 @@ static void cmd_eos_boot(int on, int own_dir)
     /* a Linux system call from this Windows code runs as one */
     CHECK((DWORD)raw(NR_getpid, 0, 0, 0, 0, 0, 0) == GetCurrentProcessId());
 #ifdef _WIN64
-    /* ... and from a page the program maps for it high in the address space, as the real bootstrapper does */
+    /* ... and from a page the program maps for it high in the address space, as the real bootstrapper does: one
+     * page at 0x700100000000 (Wine's sigsys_handler names the address). The runtime keeps the 64-bit address space
+     * above 8 TB reserved; it leaves that range free in the bootstrapper, with the switch on, and nowhere else.
+     * Bug: the range was reserved there too and the bootstrapper's mmap failed. */
     uint8_t *page = (uint8_t *)raw(NR_mmap, 0x700100000000, 4096, 7 /* RWX */, 0x22 | 0x100000 /* PRIVATE|ANONYMOUS|FIXED_NOREPLACE */, -1, 0);
-    CHECK(page == (uint8_t *)0x700100000000);
-    if (page == (uint8_t *)0x700100000000) {
+    if (!on) {   /* an ordinary program, or the switch off: the range is the runtime's reservation (EEXIST), like the rest */
+        CHECK((intptr_t)page == -17);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery((void *)0x700100000000, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE);   /* free to Windows code, and VirtualAlloc can have it */
+        void *va = VirtualAlloc((void *)0x700100000000, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(va == (void *)0x700100000000);
+        if (va) VirtualFree(va, 0, MEM_RELEASE);
+    } else {
+        /* the range is not the Windows allocator's to hand out in this process */
+        SetLastError(0xdeadbeef);
+        CHECK(VirtualAlloc((void *)0x700100000000, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);
+    }
+    if (on) CHECK(page == (uint8_t *)0x700100000000);
+    if (on && page == (uint8_t *)0x700100000000) {
         static const uint8_t stub[] = { 0x57, 0x56, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xD7, 0x4C, 0x89, 0xC6, 0x4C, 0x89, 0xCA, 0x0F, 0x05, 0x5E, 0x5F, 0xC3 };
         memcpy(page, stub, sizeof stub);   /* push rdi; push rsi; mov rax,rcx; mov rdi,rdx; mov rsi,r8; mov rdx,r9; syscall; pop rsi; pop rdi; ret */
         intptr_t (*high)(intptr_t, intptr_t, intptr_t, intptr_t) = (void *)page;
