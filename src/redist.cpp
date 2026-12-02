@@ -1285,6 +1285,41 @@ void sweep_copies(const std::string &prefix, Out &out)
     close(tfd);
 }
 
+/* review 75 F3: every program, library, package and cabinet of an unpacked tree (by content: "MZ", a compound file,
+ * "MSCF") is signed as the entry's installer is; not only the files `then` names: a package installs loose files of
+ * the tree (the .NET Framework's Setup.exe and SetupResources.dll) and a setup program loads its neighbours. A link
+ * in the tree is refused. Empty when all pass, else the tree-relative name and why. The files are checked by path
+ * and the package opens them again by path: a writer inside the prefix during the install could still swap one
+ * (as 73a's threat model accepts for the prefix's own files). */
+std::string verify_tree(const Entry &e, const std::string &dir, const std::string &rel, const std::vector<std::string> &done, std::string &why, int depth = 0)
+{
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0 || depth > 16) { if (dfd >= 0) close(dfd); why = "not a plain directory"; return rel.empty() ? "." : rel; }
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); why = "unreadable"; return rel.empty() ? "." : rel; }
+    std::vector<std::string> names;
+    while (struct dirent *f = readdir(d)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) names.push_back(f->d_name);
+    std::string bad;
+    for (const std::string &n : names) {
+        std::string path = dir + "/" + n, r = rel.empty() ? n : rel + "\\" + n;
+        struct stat st;
+        if (fstatat(dirfd(d), n.c_str(), &st, AT_SYMLINK_NOFOLLOW)) continue;
+        if (S_ISDIR(st.st_mode)) { bad = verify_tree(e, path, r, done, why, depth + 1); if (!bad.empty()) break; continue; }
+        if (std::find(done.begin(), done.end(), r) != done.end()) continue;   /* checked already */
+        if (!S_ISREG(st.st_mode)) { why = "not a plain file"; bad = r; break; }
+        unsigned char m[8] = {};
+        int fd = openat(dirfd(d), n.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        ssize_t got = fd >= 0 ? pread(fd, m, sizeof m, 0) : -1;
+        if (fd >= 0) close(fd);
+        bool code = (got >= 2 && m[0] == 'M' && m[1] == 'Z') || (got == 8 && !memcmp(m, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)) ||
+                    (got >= 4 && !memcmp(m, "MSCF", 4));
+        std::string w;
+        if (code && !verify(e, path, "", "", w)) { why = w; bad = r; break; }
+    }
+    closedir(d);
+    return bad;
+}
+
 /* run the installer in the prefix; true when Windows would call it installed */
 bool install_one(const Entry &e, const std::string &prefix, int ai, const Installer &inst, Out &out, bool background, std::string &why)
 {
@@ -1370,14 +1405,24 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
             return false;
         }
         if (e.log_opt && e.then_log) { b.push_back(e.log_opt); b.push_back(winlog); }
+        std::vector<std::string> verified;
         for (const char *p = e.then_verify ? e.then_verify : ""; *p;) {
             const char *sp = strchr(p, ' ');
             std::string f(p, sp ? (size_t)(sp - p) : strlen(p)), w;
             p += f.size() + (sp ? 1 : 0);
             if (f.empty()) continue;
+            verified.push_back(f);
             if (!is_file(utmp + "/" + f) || !verify(e, utmp + "/" + f, "", "", w)) {
                 remove_temp(prefix, e.tmpdir);
                 why = std::string(arch) + ": the unpacked " + f + " is " + (w.empty() ? "missing" : "refused: " + w);
+                return false;
+            }
+        }
+        if (e.then_verify) {
+            std::string w, bad = verify_tree(e, utmp, "", verified, w);
+            if (!bad.empty()) {
+                remove_temp(prefix, e.tmpdir);
+                why = std::string(arch) + ": the unpacked " + bad + " is refused: " + w;
                 return false;
             }
         }

@@ -26,6 +26,10 @@ cp "$M64" "$T/w/mscoree64.dll"; cp "$M32" "$T/w/mscoree32.dll"
 mkdir -p "$T/pay" "$T/bad"
 python3 -I tests/redist_dotnet_pkg.py "$T/w/netfx.msi" "$T/pay/netfx_Full_x64.msi" "$T/pay/netfx_Full.mzz" --ca "$T/ca" || { echo "FAIL: package"; exit 1; }
 python3 -I tests/redist_dotnet_pkg.py "$T/w/netfx.msi" "$T/bad/netfx_Full_x64.msi" "$T/bad/netfx_Full.mzz" --ca "$T/ca" --tamper || exit 1
+# the payload's other programs (the framework's Setup.exe, SetupResources.dll, ...): signed ones pass; a payload whose
+# Setup.exe is unsigned is refused (review 75 F3: only the package and its cabinet were checked)
+cp "$S/ndp48.exe" "$T/pay/Setup.exe"; printf 'not code\r\n' >"$T/pay/ParameterInfo.xml"
+mkdir -p "$T/unsigned"; cp "$T/pay/"* "$T/unsigned/"; cp "$B/tests/vcredist_fake.exe" "$T/unsigned/Setup.exe"
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
 export TITANIA_REDIST_URL_DOTNET48_X64="file://$S/ndp48.exe" TITANIA_REDIST_SHA256_DOTNET48_X64=- VCFAKE_PAYLOAD="$(wpath "$T/pay")"
 unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
@@ -56,6 +60,10 @@ P=$T/p2
 VCFAKE_PAYLOAD=$(wpath "$T/bad") inst "$P"; rc=$?
 ck "a changed package is not installed" '[ $rc -ne 0 ] && grep -q "the unpacked netfx_Full_x64.msi is refused: the signature check failed: its signature does not match" "$T/out" &&
     ! sys "$P" && lstate "$P" failed && ! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$" || { cat "$T/out"; false; }'
+P=$T/p2b
+VCFAKE_PAYLOAD=$(wpath "$T/unsigned") inst "$P"; rc=$?
+ck "a payload with an unsigned program is not installed" '[ $rc -ne 0 ] && grep -q "the unpacked Setup.exe is refused: the signature check failed" "$T/out" &&
+    ! sys "$P" && lstate "$P" failed || { cat "$T/out"; false; }'
 P=$T/p3
 VCFAKE_EXIT=1603 inst "$P"; rc=$?
 ck "a failed unpacking" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 67 (low 8 bits)" "$T/out" && lstate "$P" failed'
