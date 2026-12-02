@@ -3,9 +3,8 @@
 # the 32-bit runtime (tests/redist_msxml.sh build32 [build]). The installer is tests/vcredist_fake.c in its msxml4 role,
 # signed by tests/authenticode_sign.py; tests/redist_msxml.c asks for the classes. Checks: the install and its checks
 # (files, winsxs, the Updates key and the DOMDocument40 class in either registry view), the COM triggers
-# (CoCreateInstance of a class, CLSIDFromProgID of a ProgID, LoadLibrary of msxml4.dll start a background install),
-# that an installed server comes before the builtin DOMDocument40 and that the builtin stays the fallback, and that a
-# 64-bit program does not start an install that cannot help it. Prints REDIST MSXML OK.
+# (CoCreateInstance of a class, CLSIDFromProgID of a ProgID, LoadLibrary of msxml4.dll wait for the install: Titania has
+# no builtin MSXML 4), and that a 64-bit program does not start an install that cannot help it. Prints REDIST MSXML OK.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build32}; B64=${2:-build}
 R=$(cd "$B" && pwd)/titania
@@ -54,78 +53,60 @@ ck "an installer that does nothing: not installed" '[ $rc -ne 0 ] && grep -q "no
 VCFAKE_EXIT=1603 "$R" --install-redist msxml4 "$T/fail" >"$T/out" 2>&1; rc=$?
 ck "installer failure (low 8 bits of 1603)" '[ $rc -ne 0 ] && grep -q "x86 installer failed with exit code 67 (low 8 bits)" "$T/out"'
 
-# COM: an unregistered DOMDocument40 gets the builtin now and starts the install; afterwards the installed server answers
+# COM: Titania has no builtin MSXML 4 (its classes and ProgIDs are the package's): an unregistered DOMDocument40 waits
+# for the install (the window; these lines without a compositor), then the installed server answers
 P=$T/com; srvdll "$P"
 out=$(VCFAKE_DLL='C:\fix\srv.dll' TITANIA_PREFIX=$P ti "$M" create 2>"$T/err")
-ck "CoCreateInstance before the install: the builtin" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$"'
-ck "... and the install starts in the background" 'grep -q "installing Microsoft.s MSXML 4.0 into this prefix in the background: the COM class {88d969c0-f192-11d4-a65f-0040963251e5} is wanted" "$T/err"'
-waitst "$P" installed
-ck "background install done" 'state "$P" installed && grep -q "background install" "$P/redist-msxml4.log"'
+ck "CoCreateInstance before the install: waits for it, then the installed server" 'printf "%s" "$out" | grep -q "^CREATE 8004dead native$" && state "$P" installed &&
+    grep -q "the COM class {88d969c0-f192-11d4-a65f-0040963251e5} is not in this prefix: installing Microsoft.s MSXML 4.0 now" "$T/err" || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 out=$(TITANIA_PREFIX=$P ti "$M" create 2>"$T/err")
-ck "after it: the registered server comes before the builtin" 'printf "%s" "$out" | grep -q "^CREATE 8004dead native$"'
-ck "no second install" '! grep -q "installing" "$T/err" && [ "$(wc -l <"$P/drive_c/msxml4fake_x86.txt")" -eq 1 ]'
+ck "the next process: the server, no second install" 'printf "%s" "$out" | grep -q "^CREATE 8004dead native$" && ! grep -q "installing" "$T/err" && [ "$(wc -l <"$P/drive_c/msxml4fake_x86.txt")" -eq 1 ]'
 out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.DOMDocument.4.0 2>&1)
-ck "the builtin ProgID still names the class" 'printf "%s" "$out" | grep -q "^PROGID 00000000 {88D969C0-F192-11D4-A65F-0040963251E5}$"'
-# review 76 F3: a process the builtin served keeps the builtin after the background install registered the server
-P=$T/latch; srvdll "$P"
-out=$(VCFAKE_DLL='C:\fix\srv.dll' TITANIA_PREFIX=$P ti "$M" create2 2>"$T/err")
-ck "no switch to the installed server mid-process" 'printf "%s" "$out" | grep -q "^CREATE2 00000000 builtin 00000000 builtin$"'
-out=$(TITANIA_PREFIX=$P ti "$M" create 2>&1)
-ck "... the next process gets it" 'printf "%s" "$out" | grep -q "^CREATE 8004dead native$"'
-# a registered server that does not load (gone; a 64-bit program and a 32-bit server in one registry view): the builtin
+ck "its ProgID comes from the package's registration" 'printf "%s" "$out" | grep -q "^PROGID 00000000 {88D969C0-F192-11D4-A65F-0040963251E5}$"'
+# a registered server that does not load (gone): the activation fails, nothing else serves it
 P=$T/gone
 MSXML4FAKE_SERVER='C:\fix\nosuch.dll' "$R" --install-redist msxml4 "$P" >/dev/null 2>&1
-out=$(TITANIA_PREFIX=$P ti "$M" create 2>&1)
-ck "a server that does not load: the builtin serves" 'state "$P" installed && printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$"'
+out=$(TITANIA_PREFIX=$P ti "$M" create 2>"$T/err")
+ck "a server that does not load: the activation fails, no second install" 'state "$P" installed && printf "%s" "$out" | grep -q "^CREATE 8[0-9a-f]* builtin$" && ! grep -q "installing" "$T/err"'
 
-# a ProgID the builtin does not have: CO_E_CLASSSTRING now, the install in the background
+# a ProgID of MSXML 4 (msxml2.*.4.0): the install runs first, then the registry is asked again (the stand-in package
+# registers DOMDocument's only: MXXMLWriter's still fails, as with a package that lacks it)
 P=$T/progid
 out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.MXXMLWriter.4.0 2>"$T/err")
-ck "CLSIDFromProgID(Msxml2.MXXMLWriter.4.0) before the install fails" 'printf "%s" "$out" | grep -q "^PROGID 800401f3 {00000000-0000-0000-0000-000000000000}$"'
-ck "... and starts the install" 'grep -q "background: the COM class Msxml2.MXXMLWriter.4.0 is wanted" "$T/err"'
-waitst "$P" installed
-ck "... which finishes" 'state "$P" installed'
-# a 4.0 class the builtin has besides DOMDocument40 (XMLHTTP): its ProgID names it, activation goes through the
-# entry like DOMDocument40's (the builtin now, the install in the background)
-P=$T/xhr40
-out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.XMLHTTP.4.0 2>&1)
-ck "CLSIDFromProgID(Msxml2.XMLHTTP.4.0): the builtin's class" 'printf "%s" "$out" | grep -q "^PROGID 00000000 {88D969C5-F192-11D4-A65F-0040963251E5}$"'
-out=$(TITANIA_PREFIX=$P ti "$M" create Msxml2.XMLHTTP.4.0 2>"$T/err")
-ck "CoCreateInstance(XMLHTTP 4.0) before the install: the builtin" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$"'
-ck "... and the install starts" 'grep -q "background: the COM class {88d969c5-f192-11d4-a65f-0040963251e5} is wanted" "$T/err"'
-waitst "$P" installed
-ck "... which finishes" 'state "$P" installed'
+ck "CLSIDFromProgID(Msxml2.MXXMLWriter.4.0) installs first" 'state "$P" installed && grep -qi "the COM class msxml2.mxxmlwriter.4.0 is not in this prefix" "$T/err" &&
+    printf "%s" "$out" | grep -q "^PROGID 800401f3 {00000000-0000-0000-0000-000000000000}$" || { printf "%s\n" "$out"; cat "$T/err"; false; }'
+P=$T/progid2
+out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.DOMDocument.4.0 2>"$T/err")
+ck "CLSIDFromProgID(Msxml2.DOMDocument.4.0) before the install: the installed package's class" 'state "$P" installed &&
+    printf "%s" "$out" | grep -q "^PROGID 00000000 {88D969C0-F192-11D4-A65F-0040963251E5}$" || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 # other classes and ProgIDs are not MSXML 4's: no install (msxml 6.0 is an OS component, 5.0 an Office one)
 P=$T/other
 out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.XMLHTTP.6.0 2>"$T/err"; TITANIA_PREFIX=$P ti "$M" progid Msxml2.DOMDocument.5.0 2>>"$T/err"; \
       TITANIA_PREFIX=$P ti "$M" progid nosuch.class 2>>"$T/err"; TITANIA_PREFIX=$P ti "$M" create Msxml2.XMLHTTP.6.0 2>>"$T/err")
 ck "other ProgIDs start nothing" '[ "$(printf "%s\n" "$out" | grep -c "^PROGID 800401f3")" -eq 2 ] && printf "%s" "$out" | grep -q "^PROGID 00000000 {88D96A0A-F192-11D4-A65F-0040963251E5}$" &&
-    printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
+    printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ] || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 out=$(TITANIA_VCREDIST=0 TITANIA_PREFIX=$P ti "$M" create 2>"$T/err")
-ck "TITANIA_VCREDIST=0: the builtin, no install" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
-# LoadLibrary(msxml4.dll) of a running program: fails now (ERROR_MOD_NOT_FOUND), installs in the background
-P=$T/load
-out=$(TITANIA_PREFIX=$P ti "$B/tests/dllpath.exe" MSXML4.DLL 2>"$T/err")
-ck "LoadLibrary(MSXML4.DLL) fails and starts the install" 'printf "%s" "$out" | grep -q "^FAILED 126$" && grep -q "msxml4.dll is wanted" "$T/err"'
-waitst "$P" installed
-out=$(TITANIA_PREFIX=$P ti "$B/tests/dllpath.exe" msxml4.dll 2>&1)
-# (the fake installer puts a copy of itself, an EXE, there: the loader ran its entry point, the program's start, which
-#  ended the caller with the fake's exit code; Windows does not call an EXE's entry point from LoadLibrary)
-ck "... and a later load finds it" 'state "$P" installed && printf "%s" "$out" | grep -qi "^LOADED C:.windows.SysWOW64.msxml4.dll$"'
+ck "TITANIA_VCREDIST=0: REGDB_E_CLASSNOTREG, no install" 'printf "%s" "$out" | grep -q "^CREATE 80040154 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
+# LoadLibrary(msxml4.dll) of a running program: waits for the install, then the installed file
+P=$T/load; srvdll "$P"
+out=$(VCFAKE_DLL='C:\fix\srv.dll' TITANIA_PREFIX=$P ti "$B/tests/dllpath.exe" MSXML4.DLL 2>"$T/err")
+ck "LoadLibrary(MSXML4.DLL) waits for the install and loads it" 'state "$P" installed && printf "%s" "$out" | grep -qi "^LOADED C:.windows.SysWOW64.msxml4.dll$" &&
+    grep -qi "msxml4.dll is not in this prefix" "$T/err" || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 
-# a 64-bit program: MSXML 4 has no 64-bit build, so nothing is installed for it; it keeps the builtin
+# a 64-bit program: MSXML 4 has no 64-bit build (Microsoft never shipped one), so nothing is installed for it and its
+# classes are not there, as on 64-bit Windows
 if [ -x "$B64/titania" ] && [ -f "$B64/tests/redist_msxml.exe" ]; then
     P=$T/x64
     out=$(TITANIA_PREFIX=$P ti64 "$B64/tests/redist_msxml.exe" create 2>"$T/err")
-    ck "64-bit: the builtin, no install" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
-    # review 76 F5: the class registered in the 64-bit view too (a prefix from before the WOW64 views): a 64-bit
-    # program does not try the 32-bit msxml4.dll at all
+    ck "64-bit: REGDB_E_CLASSNOTREG, no install" 'printf "%s" "$out" | grep -q "^CREATE 80040154 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
+    # the class registered in the 64-bit view too (a prefix from before the WOW64 views): the 32-bit server does not
+    # load into the 64-bit process, the activation fails, no install
     P=$T/x64reg
     MSXML4FAKE_VIEW64=1 "$R" --install-redist msxml4 "$P" >/dev/null 2>&1
     out=$(TITANIA_PREFIX=$P ti64 "$B64/tests/redist_msxml.exe" create 2>"$T/err")
-    ck "64-bit with the class in its view: the builtin, the 32-bit server never mapped" 'state "$P" installed &&
-        grep -qi "^\[Software\\\\\\\\Classes\\\\\\\\CLSID\\\\\\\\{88D969C0" "$P/system.reg" && printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" &&
-        ! grep -q "cannot be loaded" "$T/err"'
+    ck "64-bit with the class in its view: the activation fails" 'state "$P" installed &&
+        grep -qi "^\[Software\\\\\\\\Classes\\\\\\\\CLSID\\\\\\\\{88D969C0" "$P/system.reg" && printf "%s" "$out" | grep -q "^CREATE 8[0-9a-f]* builtin$" &&
+        [ "$(wc -l <"$P/drive_c/msxml4fake_x86.txt")" -eq 1 ] || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 fi
 
 [ $fails -eq 0 ] && echo "REDIST MSXML OK" || { echo "$fails failures"; exit 1; }

@@ -9,7 +9,7 @@
  *                         manifests in winsxs\Manifests; vc2008 wants /q, vc2005 /q:a /c:"msiexec /i vcredist.msi /qn"
  *   msxml4.x86            MSXML 4.0 SP3: the Updates\MSXML4SP3\Q2758694 key, msxml4.dll/msxml4r.dll in SysWOW64, the
  *                         Microsoft.MSXML2 assembly in winsxs and the DOMDocument40 class (InprocServer32
- *                         C:\windows\SysWOW64\msxml4.dll, or MSXML4FAKE_SERVER); wants /qn /norestart.
+ *                         C:\windows\SysWOW64\msxml4.dll, or MSXML4FAKE_SERVER) with its ProgID; wants /qn /norestart.
  *                         MSXML4FAKE_VIEW32=1 writes the keys where a registry with WOW64 views keeps a 32-bit
  *                         installer's (Software\Wow6432Node, Software\Classes\Wow6432Node); MSXML4FAKE_NOCOM=1 leaves
  *                         the class out; MSXML4FAKE_VIEW64=1 registers it in the 64-bit view too
@@ -65,6 +65,10 @@ static int msxml4(int argc, char **argv)
                             0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1603;
         RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)server, (DWORD)strlen(server) + 1);
         RegSetValueExA(k, "ThreadingModel", 0, REG_SZ, (BYTE *)"Both", 5);
+        RegCloseKey(k);
+        /* its ProgID, as the package registers it (Titania has no builtin MSXML 4 ProgIDs) */
+        if (RegCreateKeyExA(HKEY_CLASSES_ROOT, "Msxml2.DOMDocument.4.0\\CLSID", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1603;
+        RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)"{88D969C0-F192-11D4-A65F-0040963251E5}", 39);
         RegCloseKey(k);
         /* MSXML4FAKE_VIEW64=1: the class in the 64-bit view as well (a prefix from before the WOW64 views) */
         if (GetEnvironmentVariableA("MSXML4FAKE_VIEW64", ev, sizeof ev)) {
