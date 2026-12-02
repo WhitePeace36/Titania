@@ -954,18 +954,28 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
              * it faulted in an unmapped page beyond the stack on every collection and never finished the first
              * one, so Unity games hung at start) */
             uintptr_t abase = lo;
+            bool in_stack = false;
             pthread_mutex_lock(&tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->finished || !t->teb || !t->stack_base) continue;
                 uintptr_t slo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), shi = (uintptr_t)t->stack_base;
                 if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
-                if ((uintptr_t)a >= slo && (uintptr_t)a < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; break; }
+                if ((uintptr_t)a >= slo && (uintptr_t)a < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; in_stack = true; break; }
                 if ((uintptr_t)a >= shi) { if (lo < shi) lo = abase = shi; }
                 else if (hi > slo) hi = slo;
             }
             pthread_mutex_unlock(&tt_threads_lock);
             mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
             mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
+            if (in_stack) {
+                /* the stack's allocation is PAGE_READWRITE; its pages without access are the zone at its end
+                 * (tt_stack_guard_arm: the first touch is STATUS_STACK_OVERFLOW), which is to the program what
+                 * the not yet committed end of a stack is on Windows: reserved. (Not "committed, no access": the
+                 * fault handlers' table would disagree with the pages, and a scanner of committed stack memory
+                 * would run into the zone.) A guard page the program put there itself: see tt_VirtualQuery. */
+                mbi->AllocationProtect = 0x04;
+                if (wp == 0x01) { mbi->State = MEM_RESERVE; mbi->Protect = 0; }
+            }
             found = true; in_series = file;
             if (!file) break;
         }
@@ -1042,6 +1052,17 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         mbi->BaseAddress = (void *)b; mbi->RegionSize = e - b;
     }
     query_from_page(addr, mbi);
+    if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
+        /* a guard page on memory without a region (host_guard: a heap block, a stack): committed, with the
+         * protection behind the guard and PAGE_GUARD, to the end of the guarded range. (Bug: "no access".) */
+        mem_lock_enter();
+        uintptr_t b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
+        if (int k = hguard_find(b); k >= 0) {
+            if (hguard[k].hi < e) e = hguard[k].hi;
+            mbi->State = MEM_COMMIT; mbi->Protect = hguard[k].prot | 0x100; mbi->RegionSize = e - b;
+        } else for (int j = 0; j < nhguard; j++) if (hguard[j].lo > b && hguard[j].lo < e) { e = hguard[j].lo; mbi->RegionSize = e - b; }
+        mem_lock_leave();
+    }
     return sizeof *mbi;
 }
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l) { (void)p; return tt_VirtualQuery(a, m, l); }

@@ -171,6 +171,15 @@ static void test_layout(void)
         CHECK(!stuck); CHECK(steps < 200000);
         CHECK(free_bytes > (ULONGLONG)100 << 40);   /* nearly all of 128 TB (bug: the runtime's reservation showed as committed memory) */
     }
+    {   /* an executable heap's blocks (HEAP_CREATE_ENABLE_EXECUTE: JIT code a program keeps pointers to) lie low too */
+        HANDLE xh = HeapCreate(0x00040000 /* HEAP_CREATE_ENABLE_EXECUTE */, 0, 0);
+        CHECK(xh != NULL);
+        if (xh) {
+            void *small = HeapAlloc(xh, 0, 64), *large = HeapAlloc(xh, 0, 0x100000);
+            LOW(small); LOW(large);
+            CHECK(HeapDestroy(xh));
+        }
+    }
     MEMORYSTATUSEX ms = { sizeof ms };
     CHECK(GlobalMemoryStatusEx(&ms));
     CHECK(ms.ullAvailVirtual > (ULONGLONG)100 << 40 && ms.ullAvailVirtual < ms.ullTotalVirtual);
@@ -361,6 +370,13 @@ static void test_host_guard(void)
     volatile BYTE *pg = (volatile BYTE *)(((ULONG_PTR)blk + 0x1FFF) & ~(ULONG_PTR)0xFFF);   /* a whole page inside the block */
     /* the first touch: one STATUS_GUARD_PAGE_VIOLATION (write, the address); then plain memory, contents intact */
     old = 0; CHECK(VirtualProtect((void *)pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old)); CHECK_EQ(old, PAGE_READWRITE);
+    {   /* VirtualQuery: that page, committed, guarded (bug: PAGE_NOACCESS); the page before it ends there */
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof mbi);
+        CHECK(VirtualQuery((void *)pg, &mbi, sizeof mbi) == sizeof mbi);
+        CHECK(mbi.BaseAddress == (void *)pg); CHECK_EQ(mbi.RegionSize, 0x1000); CHECK_EQ(mbi.State, MEM_COMMIT); CHECK_EQ(mbi.Protect, PAGE_READWRITE | PAGE_GUARD);
+        CHECK(VirtualQuery((void *)(pg - 0x1000), &mbi, sizeof mbi) == sizeof mbi);
+        CHECK(mbi.BaseAddress == (void *)(pg - 0x1000)); CHECK_EQ(mbi.RegionSize, 0x1000); CHECK_EQ(mbi.Protect, PAGE_READWRITE);
+    }
     veh_count = 0; veh_code = 0;
     pg[4] = 7;
     CHECK_EQ(veh_count, 1); CHECK_EQ((DWORD)veh_code, STATUS_GUARD_PAGE_VIOLATION); CHECK_EQ(veh_info0, 1); CHECK_EQ(veh_info1, (ULONG_PTR)pg + 4);
@@ -434,6 +450,17 @@ static DWORD WINAPI exit_zone_thread(void *arg)
 #else
     exit_stack_lo = *(void **)((BYTE *)NtCurrentTeb() + 0xE0C);
 #endif
+    {   /* the end of a live stack is reserved address space of the stack's allocation, not committed memory without
+         * access (Windows: the part of a stack not yet committed) */
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof mbi);
+        if (VirtualQuery((BYTE *)exit_stack_lo + 0x4000, &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_RESERVE || mbi.AllocationBase != exit_stack_lo ||
+            mbi.BaseAddress != (void *)((BYTE *)exit_stack_lo + 0x4000) || mbi.Protect != 0 || mbi.AllocationProtect != PAGE_READWRITE || mbi.Type != MEM_PRIVATE)
+            { printf("FAIL: stack end: base %p alloc %p (stack %p) state %#lx protect %#lx/%#lx type %#lx\n", mbi.BaseAddress, mbi.AllocationBase, exit_stack_lo, mbi.State, mbi.Protect, mbi.AllocationProtect, mbi.Type); return 2; }
+        /* and the stack above it is committed PAGE_READWRITE of the same allocation, up to the stack's base */
+        if (!VirtualQuery(&mbi, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE || mbi.AllocationBase != exit_stack_lo ||
+            (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize != ((ULONG_PTR *)NtCurrentTeb())[1])
+            { printf("FAIL: stack: base %p size %#Ix alloc %p state %#lx protect %#lx\n", mbi.BaseAddress, mbi.RegionSize, mbi.AllocationBase, mbi.State, mbi.Protect); return 3; }
+    }
     volatile char *room = alloca(0x6000);   /* committed stack below this frame */
     room[0] = 1; room[0x5FFF] = 1;
     exit_stack_guarded = (void *)(((ULONG_PTR)room + 0x1FFF) & ~(ULONG_PTR)0xFFF);
