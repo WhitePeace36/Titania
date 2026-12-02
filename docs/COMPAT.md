@@ -118,3 +118,38 @@ What changed for them:
    fine for Chromium today. Worth doing with cross-process `SetParent`, for overlays/video planes.
 4. Chromium logs `WSALookupServiceBegin failed with: 10108` (NLA network list, harmless) and
    V8 rejects `--scavenger_direct_old_allocation` (a Chromium flag mismatch, not Titania).
+5. **Microsoft Edge WebView2** (round 79; runtime 158.0.4370.45, SDK 1.0.4370.26, `tests/webview2.c`).
+   What works: Microsoft's own installers. The standalone installer (`titania --install-redist
+   webview2`, also started by a program's WebView2Loader asking for the runtime) and the online
+   bootstrapper (`MicrosoftEdgeWebview2Setup.exe /silent /install`, what 4Classic's setup runs) install
+   EdgeUpdate and through it the Evergreen runtime per machine in 40-55 s, as on Windows.
+   `GetAvailableCoreWebView2BrowserVersionString` and `CreateCoreWebView2EnvironmentWithOptions`
+   succeed (3-7 ms) and the browser process (`msedgewebview2.exe`) starts. Fixed on the way: the
+   32-bit EdgeUpdate and the runtime's setup used `Program Files` instead of `Program Files (x86)`
+   (WOW64 folders and environment), `RtlGetDeviceFamilyInfoEnum` (setup CHECK), `SafeArrayRedim` of
+   an empty array (a heap overrun that aborted every EdgeUpdate process), Microsoft's roots for TLS
+   (EdgeUpdate's update service), `WinHttpCrackUrl` keeping the query in the path,
+   `ExpandEnvironmentStringsForUserW`, the TEB's `ReservedForOle` (CO_E_NOTINITIALIZED from the
+   environment), performance counter providers v2 (the browser's delay-load breakpoint), and the
+   loader for programs with a large payload appended (4Classic's 1.6 GiB setup did not start in the
+   32-bit runtime).
+   What does not, in the order a program meets it:
+   - **Elevated hosts (Titania's default: programs run as an elevated administrator).** WebView2
+     never runs its browser elevated: it starts it de-elevated through Explorer
+     (`CoCreateInstance(CLSID_ShellWindows, CLSCTX_LOCAL_SERVER)`, then the shell's
+     `IShellDispatch2::ShellExecute`). Titania has no Explorer and no out-of-process COM:
+     `CreateCoreWebView2Controller` fails with `REGDB_E_CLASSNOTREG` right away. With
+     `TITANIA_UAC=1` (a filtered token) the browser is started directly.
+   - **Windowed hosting needs cross-process windows (item 2).** The host process
+     (EmbeddedBrowserWebView.dll) parents the browser process's `Chrome_WidgetWin_1` into the
+     program's window with `SetWindowPos` and `SetParent` on a window of another process; both fail
+     with `ERROR_INVALID_WINDOW_HANDLE` and the controller fails with `0x80070578` after 130 ms.
+     Visual hosting (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
+     Navigation, script and the result path are not reached before that.
+   - EdgeUpdate's service and scheduled tasks are registered but do not run (`Install task failed
+     0x80040154`: no Task Scheduler COM; `Start service failed 0x80070435`): no automatic updates.
+   - Smaller: `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` on a directory is `ERROR_ACCESS_DENIED`
+     (setup logs it and goes on), Windows Firewall COM is missing (setup goes on; 4Classic's
+     `netsh advfirewall` rules exit with 1), crashpad's handler pipe (`TransactNamedPipe:
+     ERROR_PIPE_NOT_CONNECTED`, crash reports only), `edputil.dll` absent, the user32 ordinal 2665
+     the host asks for.
