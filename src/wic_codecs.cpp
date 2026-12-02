@@ -572,7 +572,7 @@ public:
 };
 }
 
-HRESULT wic_png_to_bgra(const BYTE *p, size_t n, std::vector<BYTE> &out, UINT &w, UINT &h)
+HRESULT wic_png_to_bgra(const BYTE *p, size_t n, wic_buf &out, UINT &w, UINT &h)
 {
     PngBackend be;
     be.data = std::make_shared<wic_bytes>();
@@ -582,11 +582,15 @@ HRESULT wic_png_to_bgra(const BYTE *p, size_t n, std::vector<BYTE> &out, UINT &w
     const wic_frame_info &f = be.frames[0];
     const wic_pf *pf = wic_pf_find(*f.fmt), *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
     w = f.w; h = f.h;
-    UINT st = wic_default_stride(pf->bpp, w);
-    std::vector<BYTE> tmp((size_t)st * h);
-    if (FAILED(hr = be.decode(0, tmp.data(), st))) return hr;
-    out.resize((size_t)w * 4 * h);
-    wic_convert(pf, tmp.data(), st, bgra, out.data(), w * 4, w, h, f.pal.data(), (UINT)f.pal.size(), nullptr, 0, 0);
+    /* review R2: the sizes the header claims, checked (a 70000 x 70000 PNG wrapped to a small buffer in a 32-bit
+     * process and the decode wrote past it; in a 64-bit one the allocation failure terminated the process) */
+    size_t tsz, osz;
+    uint64_t st = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
+    if (!wic_alloc_size(st, h, 1, &tsz) || !wic_alloc_size(w, 4, h, &osz)) return E_OUTOFMEMORY;
+    wic_buf tmp;
+    if (!tmp.alloc(tsz) || !out.alloc(osz)) return E_OUTOFMEMORY;
+    if (FAILED(hr = be.decode(0, tmp.p, (UINT)st))) return hr;
+    wic_convert(pf, tmp.p, (UINT)st, bgra, out.p, w * 4, w, h, f.pal.data(), (UINT)f.pal.size(), nullptr, 0, 0);
     return S_OK;
 }
 

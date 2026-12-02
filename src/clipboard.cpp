@@ -169,12 +169,15 @@ bool dib_pixels(const std::string &dib, int *w, int *h, std::vector<uint32_t> &p
     if (dib.size() < sizeof(BIH)) return false;
     const BIH *bh = (const BIH *)dib.data();
     if ((bh->bpp != 24 && bh->bpp != 32) || (bh->comp != 0 && bh->comp != 3)) return false;
-    *w = bh->w; *h = bh->h < 0 ? -bh->h : bh->h;
-    size_t stride = (((size_t)*w * bh->bpp + 31) / 32) * 4, off = dib_header_bytes(dib);
-    if (*w <= 0 || *h <= 0 || dib.size() < off + stride * (size_t)*h) return false;
+    *w = bh->w; *h = bh->h == INT32_MIN ? 0 : bh->h < 0 ? -bh->h : bh->h;
+    if (*w <= 0 || *h <= 0) return false;
+    /* 64-bit: in a 32-bit process the row size and the image size wrapped, the check passed and the pixel loop
+     * ran past both buffers (review R2) */
+    uint64_t stride = (((uint64_t)*w * bh->bpp + 31) / 32) * 4, off = dib_header_bytes(dib);
+    if (dib.size() < off || (dib.size() - off) / stride < (uint64_t)*h) return false;   /* the pixels lie in the data */
     px.resize((size_t)*w * *h);
     for (int y = 0; y < *h; y++) {
-        const BYTE *row = (const BYTE *)dib.data() + off + stride * (size_t)(bh->h < 0 ? y : *h - 1 - y);
+        const BYTE *row = (const BYTE *)dib.data() + off + (size_t)stride * (size_t)(bh->h < 0 ? y : *h - 1 - y);
         for (int x = 0; x < *w; x++) {
             const BYTE *p = row + x * (bh->bpp / 8);
             px[(size_t)y * *w + x] = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)(bh->bpp == 32 ? p[3] : 0xFF) << 24;
@@ -212,6 +215,12 @@ std::string dib_from_png(const std::string &f)
     img.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&img, f.data(), f.size())) return std::string();
     img.format = PNG_FORMAT_BGRA;
+    /* review R2: the size the PNG header claims, capped (it wrapped in a 32-bit process; in a 64-bit one the
+     * failed allocation terminated the process) */
+    const uint64_t max_px = sizeof(void *) == 8 ? (uint64_t)1 << 28 : (uint64_t)1 << 26;   /* 1 GiB / 256 MiB of pixels */
+    if (!img.width || !img.height || img.width > INT32_MAX / 4 || img.height > INT32_MAX || (uint64_t)img.width * img.height > max_px) {
+        png_image_free(&img); return std::string();
+    }
     std::vector<uint32_t> px((size_t)img.width * img.height);
     if (!png_image_finish_read(&img, nullptr, px.data(), 0, nullptr)) { png_image_free(&img); return std::string(); }
     return dib_from_pixels((int)img.width, (int)img.height, px);

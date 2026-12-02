@@ -907,6 +907,35 @@ static size_t gif_lzw(BYTE *o, const BYTE *px, int n)
     o[len++] = 0;
     return len;
 }
+#ifndef _WIN64
+/* review 116 F2: a GIF frame of 33000 x 33000 (1.09 GB of indices, past the 1 GiB one buffer may take in a 32-bit
+ * process) decoded into the caller's buffer. Bug: the indices went into a std::vector, whose failed allocation
+ * terminated the process */
+static void test_gif_huge(void)
+{
+    BYTE gif[64]; size_t n = 0; HRESULT hr;
+    memcpy(gif, "GIF89a", 6); n = 6;
+    gif[n++] = 0xe8; gif[n++] = 0x80; gif[n++] = 0xe8; gif[n++] = 0x80;   /* 33000 x 33000 */
+    gif[n++] = 0x80; gif[n++] = 0; gif[n++] = 0;                         /* global table of 2 */
+    memset(gif + n, 0, 6); n += 6;
+    static const BYTE imd[] = { 0x2c, 0, 0, 0, 0, 0xe8, 0x80, 0xe8, 0x80, 0 };
+    memcpy(gif + n, imd, sizeof imd); n += sizeof imd;
+    static const BYTE px[1] = { 1 };
+    n += gif_lzw(gif + n, px, 1);
+    gif[n++] = 0x3b;
+    IWICBitmapDecoder *d = decode_bytes(gif, n, &hr);
+    CHECKHR(hr, S_OK);
+    if (!d) return;
+    IWICBitmapFrameDecode *f = NULL;
+    IWICBitmapDecoder_GetFrame(d, 0, &f);
+    BYTE *buf = VirtualAlloc(NULL, 33000u * 33000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (f && buf) CHECKHR(IWICBitmapFrameDecode_CopyPixels(f, NULL, 33000, 33000u * 33000u, buf), E_OUTOFMEMORY);
+    else if (!buf) printf("note: no 1.09 GB buffer for the GIF test\n");
+    if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+    if (f) IWICBitmapFrameDecode_Release(f);
+    IWICBitmapDecoder_Release(d);
+}
+#endif
 static void test_gif(void)
 {
     BYTE gif[512]; size_t n = 0; HRESULT hr;
@@ -1286,6 +1315,26 @@ static void test_malformed(void)
         free(px);
         IWICBitmapDecoder_Release(d);
     }
+    /* review R2: TIFF RGBA, 4096 x 4096, SamplesPerPixel 65535: a 64 MiB frame whose samples need 1 TiB. Bug: the
+     * sample buffer was reserved in a std::vector, and the failed allocation terminated the process (32-bit:
+     * WINCODEC_ERR_BADIMAGE); now E_OUTOFMEMORY */
+    memset(t, 0, sizeof t);
+    t[0] = 'I'; t[1] = 'I'; put16(t + 2, 42); put32(t + 4, 8);
+    o = 8; put16(t + o, 8); o += 2;
+    o += tiff_entry(t + o, 256, 3, 1, 4096); o += tiff_entry(t + o, 257, 3, 1, 4096); o += tiff_entry(t + o, 258, 3, 1, 8);
+    o += tiff_entry(t + o, 259, 3, 1, 1); o += tiff_entry(t + o, 262, 3, 1, 2); o += tiff_entry(t + o, 273, 4, 1, 200);
+    o += tiff_entry(t + o, 277, 3, 1, 65535); o += tiff_entry(t + o, 279, 4, 1, 16);
+    put32(t + o, 0);
+    d = decode_bytes(t, sizeof t, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        BYTE *px = malloc((size_t)4096 * 4096 * 4);
+        fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+        if (fr && px) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, NULL, 4096 * 4, 4096 * 4096 * 4, px), E_OUTOFMEMORY); }
+        if (fr) IWICBitmapFrameDecode_Release(fr);
+        free(px);
+        IWICBitmapDecoder_Release(d);
+    }
     /* DDS DX10 R32G32B32A32_FLOAT, 2^30 x 2^30. Bug: the 2^64-byte surface size wrapped to 0, the
      * "fits in the file" check passed and CopyBlocks read 8 GiB past the data. */
     BYTE dds[148 + 16]; memset(dds, 0, sizeof dds);
@@ -1410,6 +1459,39 @@ static void test_huge_png(void)
         IWICBitmapDecoder_Release(d);
     }
     free(png);
+    /* review R2: an ICO whose PNG entry declares 65536 x 32768 at 16 bits per channel: the frame (32bppBGRA, 8 GiB)
+     * is decoded whole, and the PNG's own rows (16 GiB) are past what one buffer may take. Bug: the sizes were
+     * multiplied in size_t (a 32-bit process wrapped them to a small buffer the decode overran) and allocated in
+     * a std::vector (a 64-bit process terminated or zero-filled 16 GiB) */
+    {
+        static const BYTE sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+        BYTE ico[6 + 16 + 8 + 25 + 12]; memset(ico, 0, sizeof ico);
+        BYTE ihdr[13];
+        put_be32(ihdr, 65536); put_be32(ihdr + 4, 32768); ihdr[8] = 16; ihdr[9] = 6; ihdr[10] = ihdr[11] = ihdr[12] = 0;
+        size_t pl = 22;
+        memcpy(ico + pl, sig, 8); pl += 8;
+        pl += png_chunk(ico + pl, "IHDR", ihdr, 13);
+        pl += png_chunk(ico + pl, "IEND", NULL, 0);
+        ico[2] = 1; ico[4] = 1;                                       /* type icon, one image */
+        ico[6 + 4] = 1; ico[6 + 6] = 32;                              /* planes, bit count */
+        ico[6 + 8] = (BYTE)(pl - 22); ico[6 + 12] = 22;               /* bytes, offset */
+        d = decode_bytes(ico, pl, &hr);
+        CHECKHR(hr, S_OK);
+        if (d) {
+            IWICBitmapFrameDecode *f = NULL;
+            CHECKHR(IWICBitmapDecoder_GetFrame(d, 0, &f), S_OK);
+            if (f) {
+                UINT w = 0, h = 0;
+                IWICBitmapFrameDecode_GetSize(f, &w, &h);
+                CHECK(w == 65536 && h == 32768);
+                BYTE px[4];
+                WICRect rc = { 0, 0, 1, 1 };
+                CHECKHR(IWICBitmapFrameDecode_CopyPixels(f, &rc, 4, 4, px), E_OUTOFMEMORY);
+                IWICBitmapFrameDecode_Release(f);
+            }
+            IWICBitmapDecoder_Release(d);
+        }
+    }
     /* interlaced: only whole frames decode, and 512 TiB cannot be allocated */
     png = huge_png(TRUE, &n);
     d = decode_bytes(png, n, &hr);
@@ -1548,6 +1630,9 @@ int main(int argc, char **argv)
     test_encoder_errors();
     test_decoder_errors();
     test_gif();
+#ifndef _WIN64
+    test_gif_huge();
+#endif
     test_ico();
     test_tiff();
     test_dds();

@@ -309,7 +309,9 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
     uint64_t np;
     s->Seek(0, 0, &np);
     STATSTG_ st; memset(&st, 0, sizeof st);
-    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) == S_OK && st.cbSize && st.cbSize < ((uint64_t)1 << 32)) b->own.reserve((size_t)st.cbSize);
+    /* the size the stream claims is only a hint: reserved up to 64 MiB (review R2: a claimed 3 GiB terminated a
+     * 32-bit process in reserve); the data read decides */
+    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) == S_OK && st.cbSize) b->own.reserve((size_t)std::min<uint64_t>(st.cbSize, 64u << 20));
     BYTE tmp[65536];
     for (;;) {
         ULONG got = 0;
@@ -498,22 +500,30 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<
     }
     if (!want) want = spf;
     uint64_t sstride64 = (((uint64_t)spf->bpp * w + 31) / 32) * 4;   /* 64-bit: a 128 bpp row of 2^28 pixels is 4 GiB */
-    if (sstride64 * h > 0x7fffffff) return E_OUTOFMEMORY;
+    /* review R2: each copy at most 2 GiB (1 GiB in a 32-bit process, WIC_ALLOC_MAX), and allocated so that a failure
+     * is E_OUTOFMEMORY: the source copy from calloc; `out` is the callers' std::vector, sized only after a malloc of
+     * the same size succeeded (a std::vector that cannot allocate terminates the process) */
+    size_t ssize, dsize;
+    if (!wic_alloc_size(sstride64, h, 1, &ssize) || ssize > 0x7fffffff) return E_OUTOFMEMORY;
+    auto out_room = [](size_t n) { void *q = malloc(n ? n : 1); free(q); return q != nullptr; };
     UINT sstride = (UINT)sstride64;
     if (want == spf) {
         stride = sstride;
-        out.resize((size_t)stride * h);
+        if (!out_room(ssize)) return E_OUTOFMEMORY;
+        out.resize(ssize);
         if (w && h && FAILED(hr = src->CopyPixels(&r, stride, (UINT)out.size(), out.data()))) return hr;
         if (pal) *pal = spal;
         return S_OK;
     }
     if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-    if ((((uint64_t)want->bpp * w + 31) / 32) * 4 * h > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
-    std::vector<BYTE> tmp((size_t)sstride * h);
-    if (w && h && FAILED(hr = src->CopyPixels(&r, sstride, (UINT)tmp.size(), tmp.data()))) return hr;
+    if (!wic_alloc_size((((uint64_t)want->bpp * w + 31) / 32) * 4, h, 1, &dsize) || dsize > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
+    wic_buf tmp;
+    if (!tmp.alloc(ssize)) return E_OUTOFMEMORY;
+    if (w && h && FAILED(hr = src->CopyPixels(&r, sstride, (UINT)ssize, tmp.p))) return hr;
     stride = wic_default_stride(want->bpp, w);
-    out.resize((size_t)stride * h);
-    wic_convert(spf, tmp.data(), sstride, want, out.data(), stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
+    if (!out_room(dsize)) return E_OUTOFMEMORY;
+    out.resize(dsize);
+    wic_convert(spf, tmp.p, sstride, want, out.data(), stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
     if (pal) pal->clear();
     return S_OK;
 }

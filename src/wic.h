@@ -324,6 +324,27 @@ const wic_pf *wic_pf_by_id(int id);
 const wic_pf *wic_pf_list(size_t *n);
 static inline UINT wic_row_bytes(UINT bpp, UINT w) { return (UINT)(((uint64_t)bpp * w + 7) / 8); }
 static inline UINT wic_default_stride(UINT bpp, UINT w) { return (UINT)((((uint64_t)bpp * w + 31) / 32) * 4); }
+/* Buffers sized by an image's header (review R2). With -fno-exceptions a std::vector that cannot allocate
+ * ends the process, and a size computed in a 32-bit size_t wraps to a small buffer that the decode then
+ * overruns. wic_alloc_size: a * b * c bytes, false when the product overflows or exceeds WIC_ALLOC_MAX (the
+ * most a UINT buffer size can describe; 1 GiB in a 32-bit process). Such buffers come from malloc
+ * (wic_buf), whose failure is E_OUTOFMEMORY instead of std::terminate. */
+constexpr uint64_t WIC_ALLOC_MAX = sizeof(void *) == 8 ? 0xFFFFFFFFull : 0x40000000ull;
+static inline bool wic_alloc_size(uint64_t a, uint64_t b, uint64_t c, size_t *out)
+{
+    uint64_t r;
+    if (__builtin_mul_overflow(a, b, &r) || __builtin_mul_overflow(r, c, &r) || r > WIC_ALLOC_MAX) return false;
+    *out = (size_t)r;
+    return true;
+}
+struct wic_buf {
+    BYTE *p = nullptr;
+    wic_buf() = default;
+    wic_buf(const wic_buf &) = delete;
+    wic_buf &operator=(const wic_buf &) = delete;
+    ~wic_buf() { free(p); }
+    bool alloc(size_t n) { free(p); p = (BYTE *)calloc(1, n ? n : 1); return p != nullptr; }   /* zeroed */
+};
 
 /* conversion (src/wic_convert.cpp) */
 bool wic_can_convert(const wic_pf *src, const wic_pf *dst);
@@ -447,4 +468,4 @@ wic_decoder_backend *wic_new_tiff_backend();
 wic_decoder_backend *wic_new_dds_backend();
 wic_decoder_backend *wic_new_dib_backend();   /* BMP without its file header (ICO entries) */
 /* the PNG decoder's output as 32bppBGRA (ICO frames) */
-HRESULT wic_png_to_bgra(const BYTE *p, size_t n, std::vector<BYTE> &out, UINT &w, UINT &h);
+HRESULT wic_png_to_bgra(const BYTE *p, size_t n, wic_buf &out, UINT &w, UINT &h);

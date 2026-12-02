@@ -122,6 +122,18 @@ static void test_local(void)
     CHECK(v5 && ((BITMAPV5HEADER *)GlobalLock(v5))->bV5Size == sizeof(BITMAPV5HEADER));
     if (v5) GlobalUnlock(v5);
     CHECK(CloseClipboard());
+    /* review R2: a CF_DIB 2^28 pixels wide with 16 bytes of pixels. Bug: in a 32-bit process the row size wrapped
+     * to 0, the "pixels inside the data" check passed and the CF_DIBV5 synthesis read 1 GiB past them */
+    {
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + 16);
+        BITMAPINFOHEADER *bh = (BITMAPINFOHEADER *)GlobalLock(g);
+        memset(bh, 0, sizeof *bh + 16);
+        bh->biSize = sizeof *bh; bh->biWidth = 1 << 28; bh->biHeight = 1; bh->biPlanes = 1; bh->biBitCount = 32; bh->biCompression = BI_RGB;
+        GlobalUnlock(g);
+        CHECK(OpenClipboard(w) && EmptyClipboard() && SetClipboardData(CF_DIB, g));
+        CHECK(GetClipboardData(CF_DIBV5) == NULL);
+        CHECK(CloseClipboard());
+    }
     /* and a DIB from a CF_BITMAP */
     HDC sdc = GetDC(NULL);
     HBITMAP src = CreateCompatibleBitmap(sdc, 3, 2);

@@ -97,7 +97,11 @@ public:
         const wic_frame_info &f = frames[i];
         const BYTE *p = data->p; size_t n = data->n;
         size_t o = fx[i].lzw;
-        std::vector<BYTE> out((size_t)f.w * f.h, 0);
+        /* review 116 F2: the frame's indices, sized by its header: checked, and from calloc (E_OUTOFMEMORY, where a
+         * std::vector that cannot allocate terminated the process) */
+        size_t total;
+        wic_buf out;
+        if (!wic_alloc_size(f.w, f.h, 1, &total) || !out.alloc(total)) return E_OUTOFMEMORY;
         int minsize = p[o++];
         if (minsize < 1 || minsize > 11) minsize = 8;
         /* LZW over the concatenated sub-blocks */
@@ -110,7 +114,7 @@ public:
         uint16_t *prefix = tab->prefix; BYTE *suffix = tab->suffix, *stack = tab->stack;
         for (int k = 0; k < clear; k++) { prefix[k] = 0xffff; suffix[k] = (BYTE)k; }
         uint32_t bits = 0; int nbits = 0; size_t blk = 0;
-        int old = -1; BYTE first = 0; size_t pos = 0, total = out.size();
+        int old = -1; BYTE first = 0; size_t pos = 0;
         while (pos < total) {
             while (nbits < csize) {
                 if (!blk) { if (o >= n || !p[o]) goto done; blk = p[o++]; }
@@ -121,11 +125,11 @@ public:
             if (code == clear) { next = clear + 2; csize = minsize + 1; old = -1; continue; }
             if (code == eoi) break;
             int sp = 0, c = code;
-            if (old < 0) { if (code >= clear) break; out[pos++] = suffix[code]; first = suffix[code]; old = code; continue; }
+            if (old < 0) { if (code >= clear) break; out.p[pos++] = suffix[code]; first = suffix[code]; old = code; continue; }
             if (code >= next) { if (code > next) break; stack[sp++] = first; c = old; }
             while (c >= clear && sp < 4096) { stack[sp++] = suffix[c]; c = prefix[c]; }
             stack[sp++] = suffix[c]; first = suffix[c];
-            while (sp && pos < total) out[pos++] = stack[--sp];
+            while (sp && pos < total) out.p[pos++] = stack[--sp];
             if (next < 4096) { prefix[next] = (uint16_t)old; suffix[next] = first; next++; if (next == (1 << csize) && csize < 12) csize++; }
             old = code;
         }
@@ -134,8 +138,8 @@ public:
             static const int start[4] = { 0, 4, 2, 1 }, step[4] = { 8, 8, 4, 2 };
             UINT src = 0;
             for (int pass = 0; pass < 4; pass++)
-                for (UINT y = start[pass]; y < f.h; y += step[pass], src++) memcpy(dst + (size_t)y * stride, &out[(size_t)src * f.w], f.w);
-        } else for (UINT y = 0; y < f.h; y++) memcpy(dst + (size_t)y * stride, &out[(size_t)y * f.w], f.w);
+                for (UINT y = start[pass]; y < f.h; y += step[pass], src++) memcpy(dst + (size_t)y * stride, out.p + (size_t)src * f.w, f.w);
+        } else for (UINT y = 0; y < f.h; y++) memcpy(dst + (size_t)y * stride, out.p + (size_t)y * f.w, f.w);
         return S_OK;
     }
     IWICMetadataReader_ *ext_reader(size_t o)
@@ -238,10 +242,10 @@ public:
         const wic_frame_info &f = frames[i];
         const BYTE *d = data->p + f.off; size_t n = f.len;
         if (f.aux[0]) {
-            std::vector<BYTE> px; UINT w, h;
+            wic_buf px; UINT w, h;
             HRESULT hr = wic_png_to_bgra(d, n, px, w, h);
             if (FAILED(hr)) return hr;
-            for (UINT y = 0; y < std::min(h, f.h); y++) memcpy(dst + (size_t)y * stride, &px[(size_t)y * w * 4], (size_t)std::min(w, f.w) * 4);
+            for (UINT y = 0; y < std::min(h, f.h); y++) memcpy(dst + (size_t)y * stride, px.p + (size_t)y * w * 4, (size_t)std::min(w, f.w) * 4);
             return S_OK;
         }
         if (n < 40) return WINCODEC_ERR_BADIMAGE;
@@ -356,24 +360,32 @@ public:
         if (frames.empty()) return WINCODEC_ERR_BADHEADER;
         return S_OK;
     }
-    static bool unpackbits(const BYTE *s, size_t n, std::vector<BYTE> &o, size_t want)
+    /* the decompressors write at most want bytes to o and return how many */
+    static size_t unpackbits(const BYTE *s, size_t n, BYTE *o, size_t want)
     {
-        size_t i = 0;
-        while (i < n && o.size() < want) {
+        size_t i = 0, got = 0;
+        while (i < n && got < want) {
             int8_t c = (int8_t)s[i++];
-            if (c >= 0) { size_t l = (size_t)c + 1; if (i + l > n) l = n - i; o.insert(o.end(), s + i, s + i + l); i += l; }
-            else if (c != -128) { if (i >= n) break; o.insert(o.end(), (size_t)(1 - c), s[i++]); }
+            if (c >= 0) {
+                size_t l = std::min({ (size_t)c + 1, n - i, want - got });
+                memcpy(o + got, s + i, l); got += l; i += (size_t)c + 1;
+            } else if (c != -128) {
+                if (i >= n) break;
+                size_t l = std::min((size_t)(1 - c), want - got);
+                memset(o + got, s[i++], l); got += l;
+            }
         }
-        return true;
+        return got;
     }
-    static bool unlzw(const BYTE *s, size_t n, std::vector<BYTE> &o, size_t want)
+    static bool unlzw(const BYTE *s, size_t n, BYTE *o, size_t want, size_t *out)
     {
         std::vector<std::vector<BYTE>> dict;
         auto reset = [&]() { dict.assign(258, {}); for (int k = 0; k < 256; k++) dict[k] = { (BYTE)k }; };
         reset();
-        int csize = 9; uint32_t bits = 0; int nb = 0; size_t i = 0; int old = -1;
-        while (o.size() < want) {
-            while (nb < csize) { if (i >= n) return true; bits = (bits << 8) | s[i++]; nb += 8; }
+        int csize = 9; uint32_t bits = 0; int nb = 0; size_t i = 0, got = 0; int old = -1;
+        *out = 0;
+        while (got < want) {
+            while (nb < csize) { if (i >= n) { *out = got; return true; } bits = (bits << 8) | s[i++]; nb += 8; }
             int code = (int)((bits >> (nb - csize)) & ((1u << csize) - 1)); nb -= csize;
             if (code == 256) { reset(); csize = 9; old = -1; continue; }
             if (code == 257) break;
@@ -381,12 +393,14 @@ public:
             if (code < (int)dict.size()) entry = dict[code];
             else if (old >= 0 && code == (int)dict.size()) { entry = dict[old]; entry.push_back(dict[old][0]); }
             else return false;
-            o.insert(o.end(), entry.begin(), entry.end());
+            size_t l = std::min(entry.size(), want - got);
+            memcpy(o + got, entry.data(), l); got += l;
             if (old >= 0 && dict.size() < 4096) { std::vector<BYTE> ne = dict[old]; ne.push_back(entry[0]); dict.push_back(std::move(ne)); }
             old = code;
             /* TIFF LZW switches code width one code early */
             if (dict.size() + 1 >= (1u << csize) && csize < 12) csize++;
         }
+        *out = got;
         return true;
     }
     HRESULT decode(UINT i, BYTE *dst, UINT stride) override
@@ -396,41 +410,42 @@ public:
         if (d.tiled || d.planar != 1) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         const BYTE *p = data->p; size_t n = data->n;
         uint64_t srb64 = ((uint64_t)f.w * d.bps * d.spp + 7) / 8;
-        /* a sample row past 4 GiB (or an image past the address space) cannot be decoded */
-        if (srb64 > UINT32_MAX || srb64 * f.h > SIZE_MAX) return WINCODEC_ERR_BADIMAGE;
+        /* a sample row past 4 GiB cannot be decoded */
+        if (srb64 > UINT32_MAX) return WINCODEC_ERR_BADIMAGE;
         UINT srb = (UINT)srb64;
-        size_t want = (size_t)srb * f.h;
-        std::vector<BYTE> raw; raw.reserve(want);
+        /* review R2: the samples of the whole frame, sized by the header (many samples per pixel make them far
+         * larger than the frame the caller holds): a size past what can be allocated is E_OUTOFMEMORY, and the
+         * buffer comes from malloc (a std::vector that cannot allocate terminated the process) */
+        size_t want;
+        wic_buf raw;
+        if (!wic_alloc_size(srb, f.h, 1, &want) || !raw.alloc(want)) return E_OUTOFMEMORY;
+        size_t got = 0;
         UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);
-        for (size_t s = 0; s < d.strips.size() && raw.size() < want; s++) {
+        for (size_t s = 0; s < d.strips.size() && got < want; s++) {
             size_t so = d.strips[s], sc = s < d.counts.size() ? d.counts[s] : n - so;
             if (so >= n) break;
             sc = std::min(sc, n - so);
-            size_t strip_want = std::min<size_t>((size_t)srb * rps, want - raw.size());
-            std::vector<BYTE> part;
+            size_t strip_want = std::min<size_t>((size_t)srb * rps, want - got);   /* rps <= h: no overflow */
+            BYTE *o = raw.p + got;
             switch (d.comp) {
-            case 1: part.assign(p + so, p + so + std::min(sc, strip_want)); break;
-            case 32773: unpackbits(p + so, sc, part, strip_want); break;
-            case 5: if (!unlzw(p + so, sc, part, strip_want)) return WINCODEC_ERR_BADIMAGE; break;
+            case 1: memcpy(o, p + so, std::min(sc, strip_want)); break;
+            case 32773: unpackbits(p + so, sc, o, strip_want); break;
+            case 5: { size_t l; if (!unlzw(p + so, sc, o, strip_want, &l)) return WINCODEC_ERR_BADIMAGE; break; }
             case 8: case 32946: {
-                part.resize(strip_want);
                 uLongf len = (uLongf)strip_want;
-                int r = uncompress(part.data(), &len, p + so, (uLong)sc);
+                int r = uncompress(o, &len, p + so, (uLong)sc);
                 if (r != Z_OK && r != Z_BUF_ERROR) return WINCODEC_ERR_BADIMAGE;
-                part.resize(len);
                 break;
             }
             default: return WINCODEC_ERR_UNSUPPORTEDOPERATION;
             }
-            part.resize(strip_want, 0);
-            raw.insert(raw.end(), part.begin(), part.end());
+            got += strip_want;   /* a short strip reads as zeros */
         }
-        raw.resize(want, 0);
         bool big = !le && d.bps == 16;
-        if (big) for (size_t k = 0; k + 1 < raw.size(); k += 2) std::swap(raw[k], raw[k + 1]);
+        if (big) for (size_t k = 0; k + 1 < want; k += 2) std::swap(raw.p[k], raw.p[k + 1]);
         if (d.predictor == 2) {
             for (UINT y = 0; y < f.h; y++) {
-                BYTE *r = &raw[(size_t)y * srb];
+                BYTE *r = raw.p + (size_t)y * srb;
                 if (d.bps == 8) for (UINT x = d.spp; x < f.w * d.spp; x++) r[x] = (BYTE)(r[x] + r[x - d.spp]);
                 else if (d.bps == 16) { uint16_t *r16 = (uint16_t *)(void *)r; for (UINT x = d.spp; x < f.w * d.spp; x++) r16[x] = (uint16_t)(r16[x] + r16[x - d.spp]); }
             }
@@ -438,7 +453,7 @@ public:
         const wic_pf *pf = wic_pf_find(*f.fmt);
         UINT drb = wic_row_bytes(pf->bpp, f.w);
         for (UINT y = 0; y < f.h; y++) {
-            const BYTE *s = &raw[(size_t)y * srb];
+            const BYTE *s = raw.p + (size_t)y * srb;
             BYTE *o = dst + (size_t)y * stride;
             if (d.photo == 2 && d.bps == 8) {
                 for (UINT x = 0; x < f.w; x++) {
