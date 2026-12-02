@@ -2776,7 +2776,7 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
     if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) return 0;
-    if (tt_thread_obj_remote(o.get())) return o->u.thread.tid;   /* a child's primary thread */
+    if (tt_thread_obj_remote(o.get())) return tt_rthread_tid(o.get());   /* a child's primary thread */
     return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
 }
 static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }

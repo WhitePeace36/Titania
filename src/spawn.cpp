@@ -409,7 +409,8 @@ static DWORD main_tid_wait(tt_object *p)
         if (tid) return tid;
         struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 };
         if (p->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return 0;   /* it has ended */
-        if (tt_monotonic_100ns() - start > 300000000ull) { tt_log("CreateProcess: child %d did not start its main thread in 30 s\n", (int)p->u.process.pid); return 0; }
+        /* (a child of another runtime version never publishes it: GetThreadId reads it later if it comes) */
+        if (tt_monotonic_100ns() - start > 50000000ull) { tt_log("CreateProcess: child %d did not start its main thread in 5 s\n", (int)p->u.process.pid); return 0; }
         struct timespec ts = { 0, 100000000 };
         syscall(SYS_futex, &sh->main_tid, FUTEX_WAIT, 0, &ts, NULL, 0);
     }
@@ -788,6 +789,11 @@ static uint32_t rthread_state_wait(tt_object *t)
         futex(&sh->main_state, FUTEX_WAIT, TT_MAIN_STARTING, &ts);
     }
     return __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+}
+/* its thread id (0 only if the child never published it) */
+DWORD tt_rthread_tid(tt_object *t)
+{
+    return t->u.thread.tid ? t->u.thread.tid : __atomic_load_n(&t->u.thread.proc->u.process.shared->main_tid, __ATOMIC_ACQUIRE);
 }
 /* its TEB address (the child publishes it as the thread starts, before the start wait) */
 void *tt_rthread_teb(tt_object *t)

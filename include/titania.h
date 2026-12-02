@@ -876,6 +876,7 @@ DWORD tt_rthread_suspend(tt_object *o, bool resume);
 BOOL tt_rthread_context(tt_object *o, CONTEXT *c, bool set);
 BOOL tt_rthread_terminate(tt_object *o, DWORD code);
 void *tt_rthread_teb(tt_object *o);
+DWORD tt_rthread_tid(tt_object *o);
 /* the child side (process.cpp), called by the handle broker on a native thread: 0 or a Win32 error */
 DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out);
 enum { TT_MT_SUSPEND = 1, TT_MT_RESUME, TT_MT_GETCTX, TT_MT_SETCTX, TT_MT_TERMINATE };
