@@ -669,6 +669,14 @@ static DWORD WINAPI poll_other_thread(void *arg)
     *(LONG *)arg = max;
     return 0;
 }
+static DWORD WINAPI abort_later(void *arg) { Sleep(200); IXMLHTTPRequest_abort((IXMLHTTPRequest *)arg); return 0; }
+static DWORD WINAPI wait_other_thread(void *arg)
+{
+    VARIANT to; VariantInit(&to); to.vt = VT_I4; to.lVal = 10;
+    VARIANT_BOOL ok = VARIANT_FALSE;
+    HRESULT hr = IServerXMLHTTPRequest_waitForResponse((IServerXMLHTTPRequest *)arg, to, &ok);
+    return hr == S_OK && ok == VARIANT_TRUE;
+}
 /* asynchronous XMLHTTP: send() returns at once, readyState changes and callbacks come from the message loop */
 static void test_xmlhttp_async(const char *port)
 {
@@ -744,6 +752,21 @@ static void test_xmlhttp_async(const char *port)
     CHECK(st == 4 && IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 12029);
     SysFreeString(dead);
     IXMLHTTPRequest_Release(x);
+    /* abort() from another thread cancels a synchronous send (bug: send ran to the end and then set
+     * readyState 4 over the abort) */
+    {
+        BSTR slow = NULL; VARIANT vf; VariantInit(&vf); vf.vt = VT_BOOL; vf.boolVal = VARIANT_FALSE;
+        swprintf(url, 128, L"http://127.0.0.1:%hs/slow?2", port); slow = SysAllocString(url);
+        CHECK(IXMLHTTPRequest_open(x, m, slow, vf, ve, ve) == S_OK);
+        HANDLE at = CreateThread(NULL, 0, abort_later, x, 0, NULL);
+        DWORD t1 = GetTickCount();
+        CHECK(FAILED(IXMLHTTPRequest_send(x, ve)));
+        CHECK(GetTickCount() - t1 < 1500);
+        WaitForSingleObject(at, INFINITE); CloseHandle(at);
+        CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
+        CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+        SysFreeString(slow);
+    }
     /* ServerXMLHTTP: waitForResponse with a timeout */
     CHECK(CoCreateInstance(&CLSID_ServerXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IServerXMLHTTPRequest, (void **)&sx) == S_OK && sx);
     if (sx) {
@@ -759,6 +782,14 @@ static void test_xmlhttp_async(const char *port)
         CHECK(IServerXMLHTTPRequest_get_readyState(sx, &st) == S_OK && st == 4);
         CHECK(IServerXMLHTTPRequest_get_status(sx, &st) == S_OK && st == 200);
         CHECK(IServerXMLHTTPRequest_waitForResponse(sx, ve, NULL) == S_OK);   /* done: no wait */
+        /* from a thread other than the sender: TRUE once the transfer is done, though the sender has not
+         * taken the change yet (bug: FALSE, it looked at the undelivered readyState) */
+        swprintf(url, 128, L"http://127.0.0.1:%hs/slow?0.2", port); SysFreeString(u); u = SysAllocString(url);
+        CHECK(IServerXMLHTTPRequest_open(sx, m, u, vt, ve, ve) == S_OK && IServerXMLHTTPRequest_send(sx, ve) == S_OK);
+        HANDLE wt = CreateThread(NULL, 0, wait_other_thread, sx, 0, NULL);
+        DWORD wok = 0;
+        CHECK(WaitForSingleObject(wt, 15000) == WAIT_OBJECT_0 && GetExitCodeThread(wt, &wok) && wok == 1);
+        CloseHandle(wt);
         IServerXMLHTTPRequest_Release(sx);
     }
     SysFreeString(m); SysFreeString(u);

@@ -119,7 +119,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     bool async_mode = false;
     unsigned gen = 0;                  /* bumped by open() and abort(): a worker of an older request changes nothing */
     tt_http_req *cur = NULL;           /* the asynchronous transfer in flight (owned by its worker) */
-    bool xfer_done = true;             /* no asynchronous transfer of this generation is running */
+    bool xfer_done = true;             /* no transfer of this generation is running */
+    bool completed = false;            /* this generation's transfer reached readyState 4 (maybe not yet delivered) */
     std::deque<LONG> pending;          /* readyState changes posted by the worker, not yet delivered */
     int delivering = 0;                /* inside deliver() on this object (a callback is running) */
     pthread_t sender = {};             /* the thread that sent the asynchronous request: changes arrive there */
@@ -273,7 +274,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         pending.clear();
         if (cur) tt_http_cancel(cur);
         cur = NULL;
-        xfer_done = true;
+        xfer_done = true; completed = false;
         pthread_cond_broadcast(&done_cv);
     }
     /* the transfer for the request set up by open(); mu held */
@@ -349,20 +350,36 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 return E_OUTOFMEMORY;
             }
         }
+        /* synchronous: abort() or open() from another thread (or a callback) cancels the transfer through
+         * `cur` and bumps the generation; nothing of this request is stored after that */
+        unsigned g;
+        { tt::ScopedLock l(mu); cur = r; xfer_done = false; g = gen; }
+        auto live = [&] { return gen == g; };   /* mu held */
         HRESULT hr = S_OK;
         if (!tt_http_wait_headers(r)) hr = send_error(r->err);
         else {
-            { tt::ScopedLock l(mu); take_headers_locked(r); }
-            set_state(LOADED);
-            set_state(INTERACTIVE);
+            bool go;
+            { tt::ScopedLock l(mu); go = live(); if (go) take_headers_locked(r); }
+            if (go) set_state(LOADED);
+            { tt::ScopedLock l(mu); go = live(); }
+            if (go) set_state(INTERACTIVE);
             std::string data;
-            hr = read_body(r, data);
+            { tt::ScopedLock l(mu); go = live(); }
+            if (go) hr = read_body(r, data);
             tt::ScopedLock l(mu);
-            body.swap(data);
+            if (live()) body.swap(data);
+        }
+        bool mine;
+        {
+            tt::ScopedLock l(mu);
+            mine = live();
+            if (mine) { cur = NULL; xfer_done = true; completed = hr >= 0; pthread_cond_broadcast(&done_cv); }
+            if (mine && hr < 0) state = UNINITIALIZED;
         }
         tt_http_stop(r);
         delete r;
-        if (hr < 0) { tt::ScopedLock l(mu); state = UNINITIALIZED; return hr; }
+        if (!mine) return hr < 0 ? hr : transfer_error(TT_HTTP_CANCELLED);   /* aborted */
+        if (hr < 0) return hr;
         set_state(COMPLETE);
         return S_OK;
     }
@@ -403,7 +420,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             /* a failed transfer completes too: status is the WinINet/WinHTTP error number (12029, 12007, ...) */
             if (hr < 0) { x->status = hr & 0xffff; x->status_text.clear(); x->resp.clear(); x->raw_headers.clear(); x->body.clear(); }
             x->post_locked(j, { COMPLETE });
-            x->cur = NULL; x->xfer_done = true;
+            x->cur = NULL; x->xfer_done = true; x->completed = true;
             pthread_cond_broadcast(&x->done_cv);
         }
         /* the worker's own reference goes back to the sending thread (a final Release may call the
@@ -595,7 +612,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         pthread_mutex_lock(&mu);
         if (state == UNINITIALIZED) { pthread_mutex_unlock(&mu); return E_FAIL; }
-        if (state == LOADING && xfer_done) { pthread_mutex_unlock(&mu); return S_OK; }   /* not sent */
+        if (state == LOADING && xfer_done && !completed) { pthread_mutex_unlock(&mu); return S_OK; }   /* not sent */
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
         if (secs >= 0) until.tv_sec += secs;
@@ -607,7 +624,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         pthread_mutex_unlock(&mu);
         if (done) deliver_if_polled();   /* the changes on their way to this thread arrive now */
         tt::ScopedLock l(mu);
-        if (ok) *ok = done && state == COMPLETE ? VARIANT_TRUE : VARIANT_FALSE;
+        /* another thread than the sender sees the transfer done before the change is delivered */
+        if (ok) *ok = done && (state == COMPLETE || completed) ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
     HRESULT WINAPI getOption(int opt, VARIANT *v) override
