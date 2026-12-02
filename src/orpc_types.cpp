@@ -804,9 +804,18 @@ const Type *user_marshal(Ndr &n, const uint8_t *p)
     return nullptr;
 }
 /* a simple base type, a pointer description (4 bytes inline) or an embedded complex type: one member */
+/* a complex type stored inline (in a structure or array element): arrays are inline storage there, while
+ * the type tree's K_CARRAY is a pointer (bug, review 103 R2: BSTR names[4] in a structure was read as a
+ * pointer field): not supported */
+const Type *embedded(Ndr &n, const uint8_t *target)
+{
+    uint8_t k = *target;
+    if (k == FC_BOGUS_ARRAY || k == FC_CARRAY || k == FC_CVARRAY || k == FC_C_WSTRING || k == FC_C_CSTRING) { n.bad = true; return nullptr; }
+    return ndr_type(n, target);
+}
 const uint8_t *member(Ndr &n, const uint8_t *p, const Type **out)
 {
-    if (*p == FC_EMBEDDED_COMPLEX) { *out = ndr_type(n, p + 2 + *(const int16_t *)(p + 2)); return p + 4; }
+    if (*p == FC_EMBEDDED_COMPLEX) { *out = embedded(n, p + 2 + *(const int16_t *)(p + 2)); return p + 4; }
     if (*p >= FC_RP && *p <= FC_FP) { *out = ndr_type(n, p); return p + 4; }
     *out = base_type(*p);
     if (!*out) n.bad = true;
@@ -828,7 +837,10 @@ const Type *ndr_pointer(Ndr &n, const uint8_t *p)
         }
         sub = ndr_type(n, target);
         if (!sub) return nullptr;
-        if (sub->kind == K_CARRAY) {   /* a pointer to a conformant array: the array is the pointer */
+        /* a pointer to a conformant array: the array is the pointer. Only when it points at the array itself:
+         * T ** (FC_RP -> FC_UP -> FC_CARRAY, size_is(, n)) keeps its outer pointer (bug, review 103 R1: it
+         * was taken for T *, and the callee's *pp overwrote the array) */
+        if (sub->kind == K_CARRAY && (*target == FC_CARRAY || *target == FC_CVARRAY || *target == FC_BOGUS_ARRAY)) {
             if (unique) { Type t = *sub; t.unique = 1; return newtype(t); }
             return sub;
         }
@@ -852,7 +864,7 @@ const Type *ndr_struct_fields(Ndr &n, const uint8_t *members, const uint8_t *ptr
             t = ndr_type(n, pl); pl += 4; p++;
         } else if (c == FC_EMBEDDED_COMPLEX) {
             off += p[1];   /* memory pad */
-            t = ndr_type(n, p + 2 + *(const int16_t *)(p + 2)); p += 4;
+            t = embedded(n, p + 2 + *(const int16_t *)(p + 2)); p += 4;
         } else {
             t = base_type(c);
             if (!t) { n.bad = true; break; }

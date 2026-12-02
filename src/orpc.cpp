@@ -93,8 +93,15 @@ const char *com_dir(void)
         ok = private_dir(b);
     } else {
         const char *tmp = getenv("TMPDIR");
-        snprintf(b, sizeof b, "%s/titania-%u", tmp && *tmp == '/' ? tmp : "/tmp", (unsigned)getuid());
-        ok = private_dir(b);
+        if (!tmp || *tmp != '/') tmp = "/tmp";
+        /* the parent must keep others from renaming our directory away: ours or root's, and sticky when
+         * others may write to it (review 103 R5) */
+        struct stat pst;
+        ok = !stat(tmp, &pst) && S_ISDIR(pst.st_mode) && (pst.st_uid == getuid() || pst.st_uid == 0) &&
+             (!(pst.st_mode & 022) || (pst.st_mode & S_ISVTX));
+        if (!ok) tt_log("COM: %s is writable by others without the sticky bit: out-of-process COM is off\n", tmp);
+        snprintf(b, sizeof b, "%s/titania-%u", tmp, (unsigned)getuid());
+        ok = ok && private_dir(b);
         size_t n = strlen(b);
         snprintf(b + n, sizeof b - n, "/%016llx", (unsigned long long)h);
         ok = ok && private_dir(b);
@@ -191,8 +198,10 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
 
 /* ------------------------------------------------------------------ apartments (STA call queues) */
 
-struct Job { void (*fn)(void *); void *arg; bool done; };
-struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::vector<Job *> q; bool dead; int users; };
+struct Job { void (*fn)(void *); void *arg; bool done, started, async; };   /* async: nobody waits, drain frees it */
+struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::vector<Job *> q; bool dead; int users;
+             int waits;            /* rpc() waits of the apartment's thread polling efd (nested calls) */
+             bool free_pending; };  /* ended inside such a wait: the outermost one frees it */
 pthread_mutex_t apts_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Apt *> apts;
 __thread Apt *my_apt;
@@ -205,8 +214,10 @@ void drain(Apt *a)
         pthread_mutex_lock(&a->lock);
         if (a->q.empty()) { pthread_mutex_unlock(&a->lock); return; }
         Job *j = a->q.front(); a->q.erase(a->q.begin());
+        j->started = true;
         pthread_mutex_unlock(&a->lock);
         j->fn(j->arg);
+        if (j->async) { delete j; continue; }
         pthread_mutex_lock(&a->lock);
         j->done = true;
         pthread_cond_broadcast(&a->cond);
@@ -224,7 +235,7 @@ Apt *sta_here(void)
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
     if (id <= 0) return nullptr;
-    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0 };
+    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false };
     static const WCHAR cls[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','C','l','a','s','s',0 };
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
@@ -239,6 +250,46 @@ Apt *sta_here(void)
 }
 typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);
 post_t post_message;   /* looked up once (hot path, review 103 F13) */
+/* an ended apartment's record and eventfd, once no dispatcher uses them (bug, review 103 F11: every STA
+ * that exported something leaked both); on the apartment's thread */
+void apt_free(Apt *a)
+{
+    pthread_mutex_lock(&a->lock);
+    while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE)) pthread_cond_wait(&a->cond, &a->lock);
+    pthread_mutex_unlock(&a->lock);
+    tt_thread *me = tt_current();
+    while (me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST)) sched_yield();   /* a SendMessage waking it (rpc) */
+    close(a->efd);
+    pthread_mutex_destroy(&a->lock);
+    pthread_cond_destroy(&a->cond);
+    delete a;
+}
+/* runs fn on apartment apt's thread without waiting for it (now when that is us or the MTA); false: the
+ * apartment is gone */
+bool run_async(long apt, void (*f)(void *), void *arg)
+{
+    if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return true; }
+    Apt *a = nullptr;
+    {
+        tt::ScopedLock l(apts_lock);
+        for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
+        if (a) __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);
+    }
+    if (!a) return false;
+    post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
+    if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
+    Job *j = new Job{ f, arg, false, false, true };
+    pthread_mutex_lock(&a->lock);
+    bool dead = a->dead;
+    if (!dead) a->q.push_back(j);
+    pthread_mutex_unlock(&a->lock);
+    if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, 0, 0); }
+    else delete j;
+    pthread_mutex_lock(&a->lock);
+    if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
+    pthread_mutex_unlock(&a->lock);
+    return !dead;
+}
 /* runs fn on apartment apt's thread (now when that is us or the MTA), waiting for it */
 HRESULT run_in(long apt, void (*f)(void *), void *arg)
 {
@@ -252,7 +303,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg)
     if (!a) return RPC_E_DISCONNECTED_;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job j{ f, arg, false };
+    Job j{ f, arg, false, false, false };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) a->q.push_back(&j);
@@ -262,7 +313,9 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg)
         post(a->hwnd, WM_ORPC, 0, 0);
     }
     pthread_mutex_lock(&a->lock);
-    while (!j.done && !a->dead) pthread_cond_wait(&a->cond, &a->lock);
+    /* a job that started runs to its end even when it ends the apartment (CoUninitialize inside the call):
+     * its frame lives here (bug, review 103 R4: the caller returned under it and replied twice) */
+    while (!j.done && !(a->dead && !j.started)) pthread_cond_wait(&a->cond, &a->lock);
     bool done = j.done;
     if (!done) for (size_t i = 0; i < a->q.size(); i++) if (a->q[i] == &j) a->q.erase(a->q.begin() + (long)i);
     if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
@@ -307,7 +360,10 @@ void unexport_locked(Export *e)
     exports->erase(e->oid);
     by_identity->erase(e->identity);
     pthread_mutex_unlock(&exp_lock);
-    if (run_in(e->apt, drop_export_now, e) < 0) TT_TRACE("orpc: object %llu: its apartment is gone\n", (unsigned long long)e->oid);
+    /* posted, not waited for: a dispatcher that waited for an STA that does not pump held up every later
+     * message of its connection, a call into another apartment that STA's thread waits for among them
+     * (review 103 R4 follow-up: deadlock) */
+    if (!run_async(e->apt, drop_export_now, e)) TT_TRACE("orpc: object %llu: its apartment is gone\n", (unsigned long long)e->oid);
 }
 /* a call or QueryInterface keeps the object while it runs; exp_lock held */
 void hold_locked(Export *e) { e->holds++; e->total++; }
@@ -347,15 +403,19 @@ Export *find_export_locked(uint64_t oid)
  * 103 F7: it ran under exp_lock and such an object deadlocked the process) */
 bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr)
 {
+    tt::IUnknown *id;
     {
         tt::ScopedLock l(exp_lock);
         for (ExportItf *x : e->itfs) if (x->iid == iid) return true;
-        if (e->disconnected) { *hr = RPC_E_DISCONNECTED_; return false; }
+        if (e->disconnected || !e->identity) { *hr = RPC_E_DISCONNECTED_; return false; }
+        id = e->identity;   /* referenced under the lock: apartment_ended releases and clears it (review 103 R3) */
+        id->AddRef();
     }
     const Iface *d = lookup(iid);
-    if (!d) { *hr = E_NOINTERFACE; return false; }
+    if (!d) { id->Release(); *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
-    *hr = e->identity->QueryInterface(iid, (void **)&itf);
+    *hr = id->QueryInterface(iid, (void **)&itf);
+    id->Release();
     if (*hr < 0 || !itf) { if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *dup = itf;
     {
@@ -545,13 +605,18 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
          * message wakes the apartment's eventfd too (tt_thread_wake). */
         tt_thread *me = tt_current();
         if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
+        a->waits++;
         for (;;) {
-            pollfd pf[2] = { { c->c.fd, POLLIN, 0 }, { a->efd, POLLIN, 0 } };
+            /* an incoming call may end the apartment (CoUninitialize): its eventfd is not polled then, and
+             * the record stays until this wait is over (review 103 R4) */
+            bool live = !a->free_pending;
+            pollfd pf[2] = { { c->c.fd, POLLIN, 0 }, { live ? a->efd : -1, POLLIN, 0 } };
             if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-            if (pf[1].revents) { drain(a); pump_sent(); }
+            if (live && pf[1].revents) { drain(a); pump_sent(); }
             if (pf[0].revents) break;
         }
-        if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+        if (me && !a->free_pending) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+        if (!--a->waits && a->free_pending) apt_free(a);
     }
     if (!read_msg(c->c, rh, rr)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     if (used) *used = c;
@@ -689,6 +754,7 @@ bool orpc::is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid)
 /* ------------------------------------------------------------------ calls: the client half */
 
 namespace {
+bool ptr_to_array(const Type *t) { return t->kind == K_PTR && t->sub->kind == K_CARRAY; }
 uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_t *pop)
 {
     ProxyItf *self = *(ProxyItf **)args;
@@ -734,6 +800,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         return (uintptr_t)(intptr_t)st;
     }
     HRESULT ret = r.v<int32_t>();
+    std::vector<std::pair<uint16_t, uint32_t>> arrays;   /* [out] T ** arrays: (parameter, count on the wire) */
     for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
         const Param &p = m.p[i];
         if (!p.out && p.t->kind != K_DISPPARAMS) continue;
@@ -743,6 +810,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         if (!ptr) continue;
         if (p.t->kind == K_PTR) {
             if (p.in) release(p.t->sub, ptr); else memset(ptr, 0, p.t->sub->mem);
+            if (ptr_to_array(p.t) && r.e - r.p >= 5 && r.p[0]) { uint32_t n; memcpy(&n, r.p + 1, 4); arrays.push_back({ i, n }); }
             get(r, p.t->sub, ptr, c);
         } else if (p.t->kind == K_CARRAY) {
             uint32_t n = r.v<uint32_t>(), cap = eval(p.t->size_is, c);
@@ -754,6 +822,14 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
                 get(r, e, el, c);
             }
         }
+    }
+    /* bug (review 103 R1): a server could hand back fewer elements than the count it returned, and the
+     * program read past them; now that every count is in, each such array must match its size_is */
+    for (auto &k : arrays) {
+        const Param &p = m.p[k.first];
+        void *ptr = *(void **)(args + p.off);
+        if (r.err >= 0 && ptr && *(void **)ptr && eval(p.t->sub->size_is, c) != k.second) r.err = (HRESULT)0x800706F7;
+        if (r.err < 0 && ptr) release(p.t->sub, ptr);   /* the program never sees a short array */
     }
     if (r.err < 0) return (uintptr_t)(intptr_t)r.err;
     return (uintptr_t)(intptr_t)ret;
@@ -803,6 +879,7 @@ void exec_call(void *arg)
         uint8_t *slot = frame + p.off;
         if (p.in) {
             if (p.t->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) memcpy(&cnt[i], r.p + 1, 4);   /* present, count */
+            if (ptr_to_array(p.t) && r.e - r.p >= 6 && r.p[0] && r.p[1]) memcpy(&cnt[i], r.p + 2, 4);   /* T ** with size_is(, n) */
             if (p.indirect) { void *s = tt_heap_alloc(p.t->mem, true); *(void **)slot = s; indirect.push_back(s); get(r, p.t, s, c); }
             else get(r, p.t, slot, c);
         } else if (p.t->kind == K_PTR) {
@@ -815,6 +892,9 @@ void exec_call(void *arg)
     for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
         const Param &p = m.p[i];
         if (p.in && p.t->kind == K_CARRAY && *(void **)(frame + p.off) && cnt[i] != eval(p.t->size_is, c)) r.err = (HRESULT)0x800706F7;
+        /* bug (review 103 R1): an array behind a top-level pointer was not checked */
+        void *pp = *(void **)(frame + p.off);
+        if (p.in && ptr_to_array(p.t) && pp && *(void **)pp && cnt[i] != eval(p.t->sub->size_is, c)) r.err = (HRESULT)0x800706F7;
     }
     for (uint16_t i = 0; i < m.n; i++) {   /* all of them: the presence byte must not stay in the slot on an error */
         const Param &p = m.p[i];
@@ -1269,11 +1349,18 @@ void orpc::apartment_ended(long apt)
         for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts.erase(apts.begin() + (long)i); break; }
     }
     if (!a) return;
-    /* the queued calls fail with RPC_E_DISCONNECTED: they never run */
-    pthread_mutex_lock(&a->lock);
-    a->dead = true;
-    pthread_cond_broadcast(&a->cond);
-    pthread_mutex_unlock(&a->lock);
+    /* posted releases of this apartment's objects run now, on its thread; the queued calls fail with
+     * RPC_E_DISCONNECTED: they never run */
+    for (;;) {
+        Job *j = nullptr;
+        pthread_mutex_lock(&a->lock);
+        for (size_t i = 0; i < a->q.size(); i++) if (a->q[i]->async) { j = a->q[i]; a->q.erase(a->q.begin() + (long)i); break; }
+        if (!j) { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
+        pthread_mutex_unlock(&a->lock);
+        if (!j) break;
+        j->fn(j->arg);
+        delete j;
+    }
     /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
      * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
     std::vector<Export *> gone;
@@ -1289,8 +1376,14 @@ void orpc::apartment_ended(long apt)
         }
     pthread_mutex_unlock(&exp_lock);
     for (Export *e : gone) {   /* released here, on the apartment's thread, as Windows does */
-        for (ExportItf *x : e->itfs) { x->itf->Release(); x->itf = nullptr; }
-        e->identity->Release(); e->identity = nullptr;
+        std::vector<tt::IUnknown *> drop;
+        {
+            tt::ScopedLock l(exp_lock);
+            for (ExportItf *x : e->itfs) { if (x->itf) drop.push_back(x->itf); x->itf = nullptr; }
+            if (e->identity) drop.push_back(e->identity);
+            e->identity = nullptr;
+        }
+        for (tt::IUnknown *u : drop) u->Release();
     }
     pthread_mutex_lock(&exp_lock);
     std::vector<Export *> unheld;
@@ -1299,17 +1392,10 @@ void orpc::apartment_ended(long apt)
     for (Export *e : unheld) free_export(e);
     fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
     my_apt = nullptr;
-    /* the record and its eventfd go once no dispatcher uses them (bug, review 103 F11: every STA that
-     * exported something leaked both) */
-    pthread_mutex_lock(&a->lock);
-    while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE)) pthread_cond_wait(&a->cond, &a->lock);
-    pthread_mutex_unlock(&a->lock);
     tt_thread *me = tt_current();
-    while (me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST)) sched_yield();   /* a SendMessage waking it (rpc) */
-    close(a->efd);
-    pthread_mutex_destroy(&a->lock);
-    pthread_cond_destroy(&a->cond);
-    delete a;
+    if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+    if (a->waits) { a->free_pending = true; return; }   /* inside an incoming call: the outer rpc() wait frees it */
+    apt_free(a);
 }
 
 void orpc::prepare_apartment(void) { sta_here(); }
