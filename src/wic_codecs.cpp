@@ -980,15 +980,15 @@ public:
         GUID g; s->GetPixelFormat(&g);
         const wic_pf *spf = wic_pf_find(g);
         if (!spf) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        std::vector<BYTE> px; UINT w, h, st; std::vector<WICColor> spal;
+        wic_buf px; UINT w, h, st; std::vector<WICColor> spal;
         if (spf == f->pf) {
             if (FAILED(hr = wic_read_source(s, spf, px, w, h, st, &spal, &r))) return hr;
             if ((f->pf->flags & PF_INDEXED) && !f->has_pal) { f->pal = spal; f->has_pal = !spal.empty(); }
         } else {
             if ((f->pf->flags & PF_INDEXED) && !f->has_pal) {
-                std::vector<BYTE> bgra; UINT bw, bh, bst;
+                wic_buf bgra; UINT bw, bh, bst;
                 if (FAILED(hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), bgra, bw, bh, bst, nullptr, &r))) return hr;
-                f->pal = wic_median_cut(bgra.data(), bst, bw, bh, 1u << f->pf->bpp, false); f->has_pal = true;
+                f->pal = wic_median_cut(bgra.p, bst, bw, bh, 1u << f->pf->bpp, false); f->has_pal = true;
             }
             IWICFormatConverter_ *c; wic_create_converter(&c);
             IWICPalette_ *p = nullptr;
@@ -1000,7 +1000,7 @@ public:
             if (FAILED(hr)) return hr == WINCODEC_ERR_UNSUPPORTEDOPERATION ? WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT : hr;
         }
         if (f->dx == 96 && f->dy == 96) { double x, y; if (s->GetResolution(&x, &y) == S_OK && x > 0 && y > 0) { f->dx = x; f->dy = y; } }
-        return WritePixels(h, st, (UINT)px.size(), px.data());
+        return WritePixels(h, st, (UINT)px.n, px.p);
     }
     HRESULT WINAPI Commit() override
     {

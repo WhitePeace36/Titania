@@ -492,7 +492,7 @@ static void test_converter(void)
 
 /* ---- an application's own IWICBitmapSource: 128bppRGBAFloat, every pixel white, of any size. Counts the
  * CopyPixels calls whose stride is too small for the rectangle (a 32-bit overflow in the caller). */
-typedef struct { IWICBitmapSource iface; UINT w, h; LONG calls, bad; } wide_src;
+typedef struct { IWICBitmapSource iface; UINT w, h; LONG calls, bad; HRESULT fail; } wide_src;
 static HRESULT WINAPI ws_qi(IWICBitmapSource *s, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IWICBitmapSource)) { *out = s; return S_OK; }
@@ -508,6 +508,7 @@ static HRESULT WINAPI ws_copy(IWICBitmapSource *s, const WICRect *rc, UINT strid
 {
     wide_src *t = (wide_src *)s;
     t->calls++;
+    if (t->fail) return t->fail;   /* a source that cannot deliver its pixels */
     WICRect r = rc ? *rc : (WICRect){ 0, 0, (INT)t->w, (INT)t->h };
     unsigned long long rb = (unsigned long long)r.Width * 16;
     if (rb > stride || (unsigned long long)stride * (r.Height - 1) + rb > size) { t->bad++; return E_INVALIDARG; }
@@ -546,6 +547,52 @@ static void test_wide_source(void)
     s.calls = s.bad = 0;
     CHECKHR(IWICPalette_InitializeFromBitmap(p, &s.iface, 16, FALSE), E_OUTOFMEMORY);
     CHECK(s.bad == 0);
+    /* review 116 F3 follow-up: every reader of a whole source gets its buffers from wic_buf (no std::vector that ends
+     * the process when it cannot allocate). The encoder's WriteSource, converting (128bppRGBAFloat -> PNG's 64bppRGBA,
+     * a 2 GiB + 8 byte row): a clean E_OUTOFMEMORY, the source never asked with a short stride */
+    IWICBitmapEncoder *e = NULL; IWICBitmapFrameEncode *f = NULL; IStream *st = mem_stream();
+    CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &e), S_OK);
+    CHECKHR(IWICBitmapEncoder_Initialize(e, st, WICBitmapEncoderNoCache), S_OK);
+    CHECKHR(IWICBitmapEncoder_CreateNewFrame(e, &f, NULL), S_OK);
+    CHECKHR(IWICBitmapFrameEncode_Initialize(f, NULL), S_OK);
+    s.calls = s.bad = 0;
+    if (f) CHECKHR(IWICBitmapFrameEncode_WriteSource(f, &s.iface, NULL), E_OUTOFMEMORY);
+    CHECK(s.bad == 0);
+    if (f) IWICBitmapFrameEncode_Release(f);
+    IWICBitmapEncoder_Release(e); IStream_Release(st);
+    /* a small source whose CopyPixels fails: its error comes back (the buffers already allocated are freed), for
+     * the palette (converted read) and the encoder (same format, then the median-cut palette of an indexed frame) */
+    wide_src bad = { { &ws_vtbl }, 4, 4, 0, 0, E_ACCESSDENIED };
+    CHECKHR(IWICPalette_InitializeFromBitmap(p, &bad.iface, 16, FALSE), E_ACCESSDENIED);
+    CHECK(bad.calls == 1);
+    e = NULL; f = NULL; st = mem_stream();
+    CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &e), S_OK);
+    CHECKHR(IWICBitmapEncoder_Initialize(e, st, WICBitmapEncoderNoCache), S_OK);
+    CHECKHR(IWICBitmapEncoder_CreateNewFrame(e, &f, NULL), S_OK);
+    CHECKHR(IWICBitmapFrameEncode_Initialize(f, NULL), S_OK);
+    if (f) {
+        GUID g = GUID_WICPixelFormat8bppIndexed;   /* no palette yet: the source is read as BGRA for one first */
+        CHECKHR(IWICBitmapFrameEncode_SetPixelFormat(f, &g), S_OK);
+        bad.calls = 0;
+        CHECK(FAILED(IWICBitmapFrameEncode_WriteSource(f, &bad.iface, NULL)) && bad.calls >= 1);
+        g = GUID_WICPixelFormat64bppRGBA;          /* converted */
+        CHECKHR(IWICBitmapFrameEncode_SetPixelFormat(f, &g), S_OK);
+        bad.calls = 0;
+        CHECK(FAILED(IWICBitmapFrameEncode_WriteSource(f, &bad.iface, NULL)) && bad.calls >= 1);
+        IWICBitmapFrameEncode_Release(f);
+    }
+    IWICBitmapEncoder_Release(e); IStream_Release(st);
+    /* the scaler's cache of the whole source (same format) */
+    IWICBitmapScaler *sc = NULL;
+    CHECKHR(IWICImagingFactory_CreateBitmapScaler(fac, &sc), S_OK);
+    if (sc) {
+        CHECKHR(IWICBitmapScaler_Initialize(sc, &bad.iface, 2, 2, WICBitmapInterpolationModeFant), S_OK);
+        float out[2 * 2 * 4];
+        bad.calls = 0;
+        CHECKHR(IWICBitmapScaler_CopyPixels(sc, NULL, 2 * 16, sizeof out, (BYTE *)out), E_ACCESSDENIED);
+        CHECK(bad.calls == 1);
+        IWICBitmapScaler_Release(sc);
+    }
     IWICPalette_Release(p);
 }
 

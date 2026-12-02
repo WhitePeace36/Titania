@@ -412,10 +412,10 @@ public:
     HRESULT WINAPI InitializeFromBitmap(IWICBitmapSource_ *src, UINT n, BOOL transparent) override
     {
         if (!src || n < 2 || n > 256) return E_INVALIDARG;
-        std::vector<BYTE> px; UINT w, h, stride;
+        wic_buf px; UINT w, h, stride;
         HRESULT hr = wic_read_source(src, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, stride);
         if (FAILED(hr)) return hr;
-        std::vector<WICColor> c = wic_median_cut(px.data(), stride, w, h, n, transparent);
+        std::vector<WICColor> c = wic_median_cut(px.p, stride, w, h, n, transparent);
         tt::ScopedLock l(lock);
         colors = std::move(c); type = WICBitmapPaletteTypeCustom;
         return S_OK;
@@ -481,7 +481,7 @@ std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type)
 }
 
 /* ===================================================================== bitmaps */
-HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<BYTE> &out, UINT &w, UINT &h, UINT &stride,
+HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out, UINT &w, UINT &h, UINT &stride,
                         std::vector<WICColor> *pal, const WICRect *rc)
 {
     GUID g; UINT sw, sh;
@@ -500,18 +500,15 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<
     }
     if (!want) want = spf;
     uint64_t sstride64 = (((uint64_t)spf->bpp * w + 31) / 32) * 4;   /* 64-bit: a 128 bpp row of 2^28 pixels is 4 GiB */
-    /* review R2: each copy at most 2 GiB (1 GiB in a 32-bit process, WIC_ALLOC_MAX), and allocated so that a failure
-     * is E_OUTOFMEMORY: the source copy from calloc; `out` is the callers' std::vector, sized only after a malloc of
-     * the same size succeeded (a std::vector that cannot allocate terminates the process) */
+    /* review R2: each copy at most 2 GiB (1 GiB in a 32-bit process, WIC_ALLOC_MAX), both from calloc (wic_buf) so
+     * that a failure is E_OUTOFMEMORY (a std::vector that cannot allocate terminates the process) */
     size_t ssize, dsize;
     if (!wic_alloc_size(sstride64, h, 1, &ssize) || ssize > 0x7fffffff) return E_OUTOFMEMORY;
-    auto out_room = [](size_t n) { void *q = malloc(n ? n : 1); free(q); return q != nullptr; };
     UINT sstride = (UINT)sstride64;
     if (want == spf) {
         stride = sstride;
-        if (!out_room(ssize)) return E_OUTOFMEMORY;
-        out.resize(ssize);
-        if (w && h && FAILED(hr = src->CopyPixels(&r, stride, (UINT)out.size(), out.data()))) return hr;
+        if (!out.alloc(ssize)) return E_OUTOFMEMORY;
+        if (w && h && FAILED(hr = src->CopyPixels(&r, stride, (UINT)out.n, out.p))) return hr;
         if (pal) *pal = spal;
         return S_OK;
     }
@@ -521,9 +518,8 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<
     if (!tmp.alloc(ssize)) return E_OUTOFMEMORY;
     if (w && h && FAILED(hr = src->CopyPixels(&r, sstride, (UINT)ssize, tmp.p))) return hr;
     stride = wic_default_stride(want->bpp, w);
-    if (!out_room(dsize)) return E_OUTOFMEMORY;
-    out.resize(dsize);
-    wic_convert(spf, tmp.p, sstride, want, out.data(), stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
+    if (!out.alloc(dsize)) return E_OUTOFMEMORY;
+    wic_convert(spf, tmp.p, sstride, want, out.p, stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
     if (pal) pal->clear();
     return S_OK;
 }
@@ -728,9 +724,9 @@ public:
                 if (!(a->flags & PF_INDEXED)) return E_INVALIDARG;
                 dpal = spal;
             } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
-                std::vector<BYTE> px; UINT w, h, st;
+                wic_buf px; UINT w, h, st;
                 if (FAILED(hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st))) return hr;
-                dpal = wic_median_cut(px.data(), st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+                dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
             } else {
                 bool ok; dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
                 if (!ok) return E_INVALIDARG;
@@ -758,7 +754,7 @@ HRESULT wic_create_converter(IWICFormatConverter_ **out) { if (!out) return E_IN
 namespace {
 /* the full source in its own format, fetched on first use */
 struct SourceCache {
-    std::vector<BYTE> px; UINT w = 0, h = 0, stride = 0; bool done = false;
+    wic_buf px; UINT w = 0, h = 0, stride = 0; bool done = false;
     HRESULT get(IWICBitmapSource_ *src, const wic_pf *pf)
     {
         if (done) return S_OK;
@@ -874,7 +870,7 @@ public:
             for (UINT x = 0; x < w; x++) xs[x] = std::min<UINT>(cache.w - 1, (UINT)(((uint64_t)x * 2 + 1) * cache.w / (2ull * w)));
             for (UINT y = 0; y < h; y++) {
                 UINT sy = std::min<UINT>(cache.h - 1, (UINT)(((uint64_t)y * 2 + 1) * cache.h / (2ull * h)));
-                const BYTE *s = cache.px.data() + (size_t)sy * cache.stride; BYTE *d = out.data() + (size_t)y * ostride;
+                const BYTE *s = cache.px.p + (size_t)sy * cache.stride; BYTE *d = out.data() + (size_t)y * ostride;
                 if (pf->bpp == 32) for (UINT x = 0; x < w; x++) memcpy(d + 4 * x, s + 4 * xs[x], 4);
                 else for (UINT x = 0; x < w; x++) copy_bits(s, xs[x], d, x, pf->bpp);
             }
@@ -890,7 +886,7 @@ public:
         std::vector<float> hrow((size_t)cache.h * w * ch);
         std::vector<float> srow((size_t)cache.w * ch);
         for (UINT y = 0; y < cache.h; y++) {
-            const BYTE *s = cache.px.data() + (size_t)y * cache.stride;
+            const BYTE *s = cache.px.p + (size_t)y * cache.stride;
             for (UINT x = 0; x < cache.w; x++) {
                 float a = alpha >= 0 ? rd(s, x * ch + alpha) : 1;
                 for (int c = 0; c < ch; c++) { float v = rd(s, x * ch + c); srow[x * ch + c] = (alpha >= 0 && c != alpha) ? v * a : v; }
@@ -1033,7 +1029,7 @@ public:
                 case 3: sx = (int)sw - 1 - oy; sy = ox; break;
                 default: sx = ox; sy = oy;
                 }
-                copy_bits(cache.px.data() + (size_t)sy * cache.stride, (UINT)sx, d, (UINT)x, pf->bpp);
+                copy_bits(cache.px.p + (size_t)sy * cache.stride, (UINT)sx, d, (UINT)x, pf->bpp);
             }
         }
         return S_OK;

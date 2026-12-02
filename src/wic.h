@@ -339,11 +339,12 @@ static inline bool wic_alloc_size(uint64_t a, uint64_t b, uint64_t c, size_t *ou
 }
 struct wic_buf {
     BYTE *p = nullptr;
+    size_t n = 0;   /* the size alloc() was asked for */
     wic_buf() = default;
     wic_buf(const wic_buf &) = delete;
     wic_buf &operator=(const wic_buf &) = delete;
     ~wic_buf() { free(p); }
-    bool alloc(size_t n) { free(p); p = (BYTE *)calloc(1, n ? n : 1); return p != nullptr; }   /* zeroed */
+    bool alloc(size_t size) { free(p); p = (BYTE *)calloc(1, size ? size : 1); n = p ? size : 0; return p != nullptr; }   /* zeroed */
 };
 
 /* conversion (src/wic_convert.cpp) */
@@ -363,8 +364,8 @@ HRESULT wic_create_palette(IWICPalette_ **out);
 HRESULT wic_palette_set(IWICPalette_ *p, const WICColor *c, UINT n, DWORD type);
 std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type = nullptr);
 std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool *ok);
-/* a whole source in a pixel format (converting if needed); empty on failure */
-HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<BYTE> &out, UINT &w, UINT &h, UINT &stride,
+/* a whole source in a pixel format (converting if needed); E_OUTOFMEMORY when a copy cannot be allocated */
+HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out, UINT &w, UINT &h, UINT &stride,
                         std::vector<WICColor> *pal = nullptr, const WICRect *rc = nullptr);
 HRESULT wic_create_converter(IWICFormatConverter_ **out);
 HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, const BYTE *data, size_t size, IWICBitmap_ **out);
