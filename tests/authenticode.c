@@ -170,6 +170,8 @@ static void timestamps(const WCHAR *untimestamped)
         { L"signed_tsl.exe", 0, CERT_E_UNTRUSTEDROOT },
         { L"signed_tsfut.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
         { L"signed_tsbad.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
+        /* re-check R1: a timestamper without the time stamping usage makes no timestamp */
+        { L"signed_tsnoeku.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0] + 1; i++) {
         const WCHAR *f = i < sizeof cases / sizeof cases[0] ? cases[i].file : untimestamped;

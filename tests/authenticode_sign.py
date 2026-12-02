@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Authenticode-sign a PE for the tests with throwaway certificates (openssl CLI).
 usage: authenticode_sign.py IN.exe OUT.exe [--ca DIR] [--subject /CN=../O=..] [--eku codeSigning]
-                           [--timestamp rfc3161|legacy|legacy-future|legacy-bad] [--issuer-der ROOT.der]
+                           [--timestamp rfc3161|legacy|legacy-future|legacy-bad|legacy-noeku] [--issuer-der ROOT.der]
 Without --ca: a self-signed "Titania Test Signer" (tests/authenticode.c).
 With --ca DIR: a test root in DIR/root.pem (made on first use, reused after) issues a leaf with the
 given subject (default /C=US/O=Microsoft Corporation/CN=Microsoft Corporation, for the VC++
@@ -11,7 +11,8 @@ certificate table; SpcIndirectDataContent carries it; `openssl cms` signs that c
 --timestamp (without --ca): the self-signed signer is a CA too and issues a timestamping certificate that
 timestamps the signature: an RFC 3161 token (`openssl ts`, unsigned attribute 1.3.6.1.4.1.311.3.3.1) or an
 Authenticode countersignature (1.2.840.113549.1.9.6) made here, at the current time, two days later
-(legacy-future), or with a broken signature (legacy-bad).
+(legacy-future), with a broken signature (legacy-bad), or by a timestamper without the time stamping
+usage (legacy-noeku).
 --issuer-der: the signer's certificate names ROOT's subject as its issuer and ROOT's key identifier as its
 authority key identifier, but is signed by its own key (a chain to ROOT that does not verify)."""
 import argparse
@@ -110,7 +111,8 @@ def timestamped(sig_der, d, cert, key, kind):
     """the CMS signature with a timestamp over its signer's signature value"""
     tkey, tcsr, tcert, ext = (os.path.join(d, n) for n in ("t.key", "t.csr", "t.pem", "t.cnf"))
     with open(ext, "w") as f:
-        f.write("[v3]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\n")
+        f.write("[v3]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\n" +
+                ("extendedKeyUsage=codeSigning\n" if kind == "legacy-noeku" else "extendedKeyUsage=critical,timeStamping\n"))
     ossl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Timestamper/O=Titania", "-keyout", tkey, "-out", tcsr)
     ossl("x509", "-req", "-in", tcsr, "-CA", cert, "-CAkey", key, "-set_serial", str(int.from_bytes(os.urandom(8), "big")),
          "-days", "2", "-extfile", ext, "-extensions", "v3", "-out", tcert)
@@ -180,7 +182,7 @@ def main():
     ap.add_argument("--ca")
     ap.add_argument("--subject", default="/C=US/O=Microsoft Corporation/CN=Microsoft Corporation")
     ap.add_argument("--eku", default="codeSigning")
-    ap.add_argument("--timestamp", choices=("rfc3161", "legacy", "legacy-future", "legacy-bad"))
+    ap.add_argument("--timestamp", choices=("rfc3161", "legacy", "legacy-future", "legacy-bad", "legacy-noeku"))
     ap.add_argument("--issuer-der")
     a = ap.parse_args()
     data = bytearray(open(a.inp, "rb").read())

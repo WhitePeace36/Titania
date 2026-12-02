@@ -338,10 +338,12 @@ bool disabled_ok(uint64_t disabled_ft, const std::vector<const CERT_CONTEXT *> &
     return true;
 }
 /* the NotBefore cut-off: certificates under the root issued at or after it are not trusted (for the
- * cut-off's usages when it names some; a chain that asks for none of them is not affected) */
+ * cut-off's usages when it names some; a chain that asks only for other usages is not affected) */
 bool notbefore_ok(const root_rules &r, const std::vector<const CERT_CONTEXT *> &path, size_t below, const CHAIN_PARA *para)
 {
-    if (!r.notbefore_ft || (r.has_nbeku && !eku_meets(r.nbeku, para))) return true;
+    /* a chain that asks for no usage asks for all of them: the cut-off applies (as on Windows) */
+    bool any_usage = !para || para->cbSize < offsetof(CHAIN_PARA, RequestedIssuancePolicy) || !para->RequestedUsage.Usage.cUsageIdentifier;
+    if (!r.notbefore_ft || (r.has_nbeku && !any_usage && !eku_meets(r.nbeku, para))) return true;
     for (size_t i = 0; i < below && i < path.size(); i++) if (ft64(path[i]->pCertInfo->NotBefore) >= r.notbefore_ft) return false;
     return true;
 }
@@ -1021,8 +1023,9 @@ bool is_ms_root(const CERT_CONTEXT *c)
     static const char *const ms_roots[] = {   /* SHA-1 thumbprints of Microsoft's root CAs */
         "cdd4eeae6000ac7f40c3802c171e30148030c072", "8f43288ad272f3103b6fb1428485ea3014c0bcfe", "a43489159a520f0d93d032ccaf37e7fe20a8b419",
         "3b1efd3a66ea28b16697394703a72ca340a05bd5", "245c97df7514e7cf2df8be72ae957b9e04741e85", "df3c24f9bfd666761b268073fe06d1cc8d4f82a4" };
-    std::vector<BYTE> h;
-    if (!cert_get_prop(c, 3, h)) return false;
+    /* the encoding's hash, not CERT_SHA1_HASH_PROP_ID: a program can set that one */
+    BYTE h[20]; unsigned l = 0;
+    if (!c || !EVP_Digest(c->pbCertEncoded, c->cbCertEncoded, h, &l, EVP_sha1(), NULL) || l != 20) return false;
     char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     for (const char *r : ms_roots) if (!strcmp(r, hex)) return true;
     return false;

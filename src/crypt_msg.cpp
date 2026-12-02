@@ -660,6 +660,12 @@ bool signer_attrs_ok(PKCS7_SIGNER_INFO *si, X509 *x, const unsigned char *data, 
     OPENSSL_free(abuf);
     return ok;
 }
+/* the timestamper must name time stamping in its extended key usage (Windows: a timestamp without it
+ * counts as none); a certificate without the extension does not qualify */
+bool tsa_eku_ok(X509 *x)
+{
+    return x && (X509_get_extension_flags(x) & EXFLAG_XKUSAGE) && (X509_get_extended_key_usage(x) & XKU_TIMESTAMP);
+}
 uint64_t asn1_time_ft(const ASN1_TIME *t)
 {
     struct tm tm;
@@ -699,13 +705,13 @@ uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD fl
                         ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
                     TS_TST_INFO_free(ti);
                 }
-                if (ft && chain_verdict(tok, "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
+                if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tok, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
             }
             PKCS7_free(t);
         } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
             PKCS7_SIGNER_INFO *cs = d2i_PKCS7_SIGNER_INFO(NULL, &p, n);
             X509 *x = cs ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial) : nullptr;
-            if (x && signer_attrs_ok(cs, x, sv, sn)) {
+            if (x && tsa_eku_ok(x) && signer_attrs_ok(cs, x, sv, sn)) {
                 const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
                 if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
                 unsigned char *der = nullptr; int dl = i2d_X509(x, &der);
@@ -724,10 +730,18 @@ uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD fl
     }
     return 0;
 }
-/* verdicts of signatures this process has verified (F11-like engine cache): SHA-256 of the signature
- * blob (signer, certificates, timestamps) and the chain flags; only successes, only while no trusted
- * store changed (trust_generation) */
-struct verdict_entry { unsigned char key[32]; unsigned gen; };
+/* verdicts of signatures this process has verified (like the chain engine's cache): SHA-256 of the
+ * signature blob (signer, certificates, timestamps), the chain flags and the weak-hash and root update
+ * policy values; only successes, for 30 s at most and only while no trusted store changed */
+struct verdict_entry { unsigned char key[32]; unsigned gen; uint64_t at; };
+uint64_t verdict_now_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+DWORD hklm_dword(const char16_t *key, const char16_t *name)
+{
+    typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    DWORD v = 0, n = sizeof v;
+    if (((reg_get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)key, (const WCHAR *)name, 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n)) return 0xFFFFFFFF;
+    return v;
+}
 pthread_mutex_t verdict_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<verdict_entry> *verdicts;
 void verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned char key[32])
@@ -737,6 +751,10 @@ void verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned ch
     EVP_DigestInit_ex(c, EVP_sha256(), NULL);
     EVP_DigestUpdate(c, sig.data(), sig.size());
     EVP_DigestUpdate(c, &flags, sizeof flags);
+    /* the policy values the verdict depends on */
+    DWORD pol[2] = { hklm_dword(u"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default", u"WeakMd5AllFlags"),
+                     hklm_dword(u"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot", u"DisableRootAutoUpdate") };
+    EVP_DigestUpdate(c, pol, sizeof pol);
     EVP_DigestFinal_ex(c, key, &l);
     EVP_MD_CTX_free(c);
 }
@@ -744,7 +762,8 @@ bool verdict_cached(const unsigned char key[32])
 {
     unsigned g = trust_generation();
     tt::ScopedLock l(verdict_lock);
-    if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g) return true;
+    uint64_t now = verdict_now_ms();
+    if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g && now - v.at < 30000) return true;   /* 30 s at most */
     return false;
 }
 void verdict_remember(const unsigned char key[32])
@@ -752,9 +771,10 @@ void verdict_remember(const unsigned char key[32])
     unsigned g = trust_generation();
     tt::ScopedLock l(verdict_lock);
     if (!verdicts) verdicts = new std::vector<verdict_entry>();
-    for (auto &v : *verdicts) if (!memcmp(v.key, key, 32)) { v.gen = g; return; }
+    uint64_t now = verdict_now_ms();
+    for (auto &v : *verdicts) if (!memcmp(v.key, key, 32)) { v.gen = g; v.at = now; return; }
     if (verdicts->size() >= 256) verdicts->erase(verdicts->begin());
-    verdict_entry v; memcpy(v.key, key, 32); v.gen = g;
+    verdict_entry v; memcpy(v.key, key, 32); v.gen = g; v.at = now;
     verdicts->push_back(v);
 }
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */

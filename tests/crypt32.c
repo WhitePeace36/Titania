@@ -1711,8 +1711,9 @@ static void test_root_rules(void)
     CHECK(CertSetCertificateContextProperty(rc, 127, 0, &eb));
     ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, szOID_PKIX_KP_SERVER_AUTH);
     if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* a chain that asks for no usage asks for all: the cut-off applies (re-check R5: it did not) */
     ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL);
-    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE); CertFreeCertificateChain(ch); }
     ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
     if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE); CertFreeCertificateChain(ch); }
     CHECK(CertSetCertificateContextProperty(rc, 126, 0, NULL) && CertSetCertificateContextProperty(rc, 127, 0, NULL));
@@ -1788,6 +1789,13 @@ static void test_root_rules(void)
         ch = NULL;
         CHECK(CertGetCertificateChain(NULL, fake, NULL, extra, &p, 0, NULL, &ch) && ch);
         if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+        /* re-check R2: nor is one that claims a Microsoft root's thumbprint a Microsoft root */
+        static BYTE msra[20] = { 0xA4,0x34,0x89,0x15,0x9A,0x52,0x0F,0x0D,0x93,0xD0,0x32,0xCC,0xAF,0x37,0xE7,0xFE,0x20,0xA8,0xB4,0x19 };
+        CRYPT_DATA_BLOB mb = { 20, msra };
+        CHECK(CertSetCertificateContextProperty(fake, CERT_SHA1_HASH_PROP_ID, 0, &mb));
+        ch = NULL;
+        CHECK(CertGetCertificateChain(NULL, fake, NULL, extra, &p, 0, NULL, &ch) && ch);
+        if (ch) { CHECK(policy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, 0, NULL, NULL) == (DWORD)CERT_E_UNTRUSTEDROOT); CertFreeCertificateChain(ch); }
         CertFreeCertificateContext(fake);
     }
     CertCloseStore(extra, 0);
