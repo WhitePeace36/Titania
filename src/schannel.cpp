@@ -13,6 +13,7 @@
  * store holds the chain the server sent. Client certificates, servers (AcceptSecurityContext),
  * ALPN and NTLM/Kerberos/Negotiate are not implemented.
  */
+void tt_tls_add_windows_roots(void *ctx);   /* src/crypt32.cpp */
 #include "titania.h"
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -168,6 +169,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     SSL_CTX_set_cipher_list(c->ssl_ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
     SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_default_verify_paths(c->ssl_ctx);
+    tt_tls_add_windows_roots(c->ssl_ctx);   /* Microsoft's roots, as in Windows' Root store (src/crypt32.cpp) */
     SSL_CTX_set_mode(c->ssl_ctx, SSL_MODE_RELEASE_BUFFERS);
     out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
     if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll;

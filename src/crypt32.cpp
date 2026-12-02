@@ -20,6 +20,8 @@
 #include "crypt_int.h"
 #include "ms_roots.h"
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <sched.h>
 #include <openssl/pkcs7.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -733,6 +735,49 @@ store *host_root_store()
     host_roots = s;
     return s;
 }
+} // namespace
+/* TLS (src/http.cpp's libcurl, src/schannel.cpp) trusts what Windows' Root store trusts: the host's CA bundle and
+ * Microsoft's roots above. Microsoft's servers chain to them (EdgeUpdate's msedge.api.cdp.microsoft.com: Microsoft
+ * Update Secure Server CA 2.1 under Microsoft Root Certificate Authority 2011), which no Linux bundle has: the
+ * WebView2 bootstrapper failed with ERROR_WINHTTP_SECURE_FAILURE (invalid CA). ctx: an OpenSSL SSL_CTX. */
+void tt_tls_add_windows_roots(void *ctx)
+{
+    X509_STORE *st = ctx ? SSL_CTX_get_cert_store((SSL_CTX *)ctx) : nullptr;
+    if (!st) return;
+    for (const char *pem : { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 }) {
+        BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
+        X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
+        if (x) { X509_STORE_add_cert(st, x); X509_free(x); }   /* a duplicate is ignored */
+        if (b) BIO_free(b);
+    }
+}
+/* the same roots as DER, for an OpenSSL that is not Titania's own (libcurl's, src/http.cpp): made once */
+int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max)
+{
+    static std::vector<unsigned char> blobs[4];
+    static int state;   /* 0 not made, 1 being made, 2 made */
+    int s0 = 0;
+    if (__atomic_compare_exchange_n(&state, &s0, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        int i = 0;
+        for (const char *pem : { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 }) {
+            BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
+            X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
+            unsigned char *der = nullptr;
+            int n = x ? i2d_X509(x, &der) : 0;
+            if (n > 0) blobs[i].assign(der, der + n);
+            OPENSSL_free(der);
+            if (x) X509_free(x);
+            if (b) BIO_free(b);
+            i++;
+        }
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+    int k = 0;
+    for (auto &v : blobs) if (!v.empty() && k < max) { ders[k] = v.data(); lens[k] = v.size(); k++; }
+    return k;
+}
+namespace {
 /* CERT_SYSTEM_STORE_* locations (bits 16-23 of the flags) */
 constexpr DWORD LOC_CU = 1, LOC_LM = 2, LOC_SERVICE = 4, LOC_SERVICES = 5, LOC_USERS = 6, LOC_CU_GP = 7, LOC_LM_GP = 8, LOC_LM_ENT = 9;
 HANDLE loc_root(DWORD loc) { return (HANDLE)(ULONG_PTR)(loc == LOC_CU || loc == LOC_CU_GP ? 0x80000001 : loc == LOC_USERS ? 0x80000003 : 0x80000002); }

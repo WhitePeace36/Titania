@@ -9,6 +9,7 @@
  * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
  */
 #include "http.h"
+int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max);   /* src/crypt32.cpp */
 #include <curl/curl.h>
 #include <dlfcn.h>
 #include <poll.h>
@@ -69,6 +70,8 @@ bool cu_ready(void) { pthread_once(&cu_once, cu_load); return cu.ok; }
 struct {
     void (*ctx_set_verify)(void *, int, int (*)(int, void *));  /* SSL_CTX_set_verify */
     int (*get_error)(void *); void (*set_error)(void *, int);   /* X509_STORE_CTX_get_error/set_error */
+    void *(*get_cert_store)(void *); void *(*d2i_x509)(void *, const unsigned char **, long);   /* SSL_CTX_get_cert_store, d2i_X509 */
+    int (*store_add_cert)(void *, void *); void (*x509_free)(void *);                          /* X509_STORE_add_cert, X509_free */
     bool ok;
 } ossl;
 pthread_once_t ossl_once = PTHREAD_ONCE_INIT;
@@ -82,7 +85,11 @@ void ossl_load(void)
     *(void **)&ossl.ctx_set_verify = dlsym(cu.lib, "SSL_CTX_set_verify");
     *(void **)&ossl.get_error = dlsym(cu.lib, "X509_STORE_CTX_get_error");
     *(void **)&ossl.set_error = dlsym(cu.lib, "X509_STORE_CTX_set_error");
-    ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error;
+    *(void **)&ossl.get_cert_store = dlsym(cu.lib, "SSL_CTX_get_cert_store");
+    *(void **)&ossl.d2i_x509 = dlsym(cu.lib, "d2i_X509");
+    *(void **)&ossl.store_add_cert = dlsym(cu.lib, "X509_STORE_add_cert");
+    *(void **)&ossl.x509_free = dlsym(cu.lib, "X509_free");
+    ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
 template <unsigned F> int ossl_verify(int ok, void *store)
@@ -106,7 +113,16 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
 {
     static int (*const cbs[8])(int, void *) = { ossl_verify<0>, ossl_verify<1>, ossl_verify<2>, ossl_verify<3>,
                                                 ossl_verify<4>, ossl_verify<5>, ossl_verify<6>, ossl_verify<7> };
-    ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
+    /* Microsoft's roots, as in Windows' Root store (src/crypt32.cpp): Microsoft's update servers chain to them
+     * (EdgeUpdate's msedge.api.cdp.microsoft.com under Microsoft Root Certificate Authority 2011) */
+    const unsigned char *ders[8]; size_t lens[8];
+    int n = tt_windows_root_ders(ders, lens, 8);
+    if (void *st = ossl.get_cert_store(ctx))
+        for (int i = 0; i < n; i++) {
+            const unsigned char *p = ders[i];
+            if (void *x = ossl.d2i_x509(nullptr, &p, (long)lens[i])) { ossl.store_add_cert(st, x); ossl.x509_free(x); }
+        }
+    if ((uintptr_t)parm & 7) ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
     return CURLE_OK;
 }
 
@@ -386,10 +402,11 @@ void *transfer(void *p)
     /* redirects stay on http(s); without https_to_http an https request is never sent on to plain http */
     cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, !r->https_to_http && !strncasecmp(r->url.c_str(), "https:", 6) ? "https" : "http,https");
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
-    else if (r->ignore_cert) {
+    else {
         if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
         unsigned chain = r->ignore_cert & (TT_CERT_IGNORE_UNKNOWN_CA | TT_CERT_IGNORE_DATE | TT_CERT_IGNORE_WRONG_USAGE);
-        if (chain && ossl_ready()) {
+        /* every verified request: Microsoft's roots next to the host's bundle (ossl_ctx_fn), and the ignored chain errors */
+        if (ossl_ready()) {
             cu.easy_setopt(h, CURLOPT_SSL_CTX_FUNCTION, ossl_ctx_fn);
             cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, (void *)(uintptr_t)chain);
         }
