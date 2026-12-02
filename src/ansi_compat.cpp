@@ -56,8 +56,11 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
 /* ------------------------------------------------------------------ classes, messages */
 
 #define GCLP_MENUNAME_ (-8)
+ULONG_PTR tt_class_proc_get(HWND h, int size, bool unicode);             /* user32.cpp: GCLP_WNDPROC of a kind */
+ULONG_PTR tt_class_proc_set(HWND h, LONG_PTR v, int size, bool unicode);
 static WINAPI ULONG_PTR tt_SetClassLongPtrA(HWND h, int idx, LONG_PTR v)
 {
+    if (idx == -24 /* GCLP_WNDPROC */) return tt_class_proc_set(h, v, (int)sizeof(LONG_PTR), false);
     auto w = api<ULONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetClassLongPtrW");
     if (idx == GCLP_MENUNAME_ && (ULONG_PTR)v >> 16) {   /* a menu name string: kept as UTF-16 */
         tt::A16 s((const char *)v);
@@ -68,6 +71,7 @@ static WINAPI ULONG_PTR tt_SetClassLongPtrA(HWND h, int idx, LONG_PTR v)
 static WINAPI DWORD tt_SetClassLongA(HWND h, int idx, LONG v)
 {
     if (idx == GCLP_MENUNAME_) return (DWORD)tt_SetClassLongPtrA(h, idx, v);
+    if (idx == -24 /* GCL_WNDPROC */) return (DWORD)tt_class_proc_set(h, v, 4, false);
     return api<DWORD (WINAPI *)(HWND, int, LONG)>("user32", "SetClassLongW")(h, idx, v);
 }
 

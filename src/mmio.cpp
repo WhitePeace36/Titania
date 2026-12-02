@@ -448,7 +448,8 @@ static WINAPI BOOL tt_sndPlaySoundA(LPCSTR name, UINT flags) { return tt_PlaySou
 
 /* ------------------------------------------------------------------ GetClassLong(Ptr) A/W */
 
-static WINAPI DWORD tt_GetClassLongA(HWND h, int i) { typedef DWORD (WINAPI *f_t)(HWND, int); f_t f = (f_t)tt_builtin_lookup("user32", "GetClassLongW"); return f ? f(h, i) : 0; }
+ULONG_PTR tt_class_proc_get(HWND h, int size, bool unicode);   /* user32.cpp */
+static WINAPI DWORD tt_GetClassLongA(HWND h, int i) { if (i == -24 /* GCL_WNDPROC */) return (DWORD)tt_class_proc_get(h, 4, false); typedef DWORD (WINAPI *f_t)(HWND, int); f_t f = (f_t)tt_builtin_lookup("user32", "GetClassLongW"); return f ? f(h, i) : 0; }
 
 TT_EXPORTS("winmm", mmio,
     TT_X(mmioOpenW), TT_X(mmioOpenA), TT_X(mmioClose), TT_X(mmioSeek), TT_X(mmioRead), TT_X(mmioWrite), TT_X(mmioGetInfo),
@@ -456,5 +457,5 @@ TT_EXPORTS("winmm", mmio,
     TT_X(mmioCreateChunk), TT_X(mmioStringToFOURCCA), TT_X(mmioStringToFOURCCW), TT_X(mmioInstallIOProcA),
     TT_X(mmioInstallIOProcW), TT_X(mmioSendMessage), TT_X(mmioRenameA), TT_X(mmioRenameW), TT_X(PlaySoundA),
     TT_X(sndPlaySoundW), TT_X(sndPlaySoundA))
-/* GetClassLongPtrA is user32.cpp's (GetClassLongPtrW) */
+/* GetClassLongPtrA is user32.cpp's */
 TT_EXPORTS("user32", classlong, TT_X(GetClassLongA))

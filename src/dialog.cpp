@@ -258,9 +258,10 @@ bool returns_directly(UINT m)
            m == WM_QUERYDRAGICON_ || m == WM_INITDIALOG_;
 }
 
-LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp)
+LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
+    FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcA);
     dialog *d = info(h);
     switch (m) {
     case WM_ERASEBKGND_: {
@@ -321,7 +322,7 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp)
         break;
     }
     }
-    return DefWindowProcW_(h, m, wp, lp);
+    return ansi ? DefWindowProcA_(h, m, wp, lp) : DefWindowProcW_(h, m, wp, lp);
 }
 
 INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp) { return p ? p(h, m, wp, lp) : 0; }
@@ -365,7 +366,10 @@ HWND create(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM pa
         FN("user32", HMENU (WINAPI *)(HINSTANCE, LPCWSTR), LoadMenuW);
         menu = LoadMenuW_(inst, t.menu ? t.menu : (LPCWSTR)(ULONG_PTR)t.menu_ord);
     }
-    FN("user32", HWND (WINAPI *)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *), CreateWindowExW);
+    /* the dialog and its controls are of the creating API's kind (DialogBox*A: ANSI, as on Windows) */
+    auto CreateWindowExW_ = [d](DWORD e, LPCWSTR c, LPCWSTR t, DWORD s, int x, int y, int cx, int cy, HWND p, HMENU mn, HINSTANCE i, void *pr) {
+        return tt_create_window_kind(e, c, t, s, x, y, cx, cy, p, mn, i, pr, !d->ansi);
+    };
     LPCWSTR cls = t.cls ? t.cls : t.cls_ord ? (LPCWSTR)(ULONG_PTR)t.cls_ord : (LPCWSTR)u"#32770";
     static const WCHAR empty[1] = { 0 };
     HWND h = CreateWindowExW_(ex, cls, t.title ? t.title : empty, style, x, y, w, hgt, owner, menu, inst, nullptr);
@@ -462,17 +466,25 @@ const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name)
 
 } // namespace
 
-static WINAPI LRESULT tt_DefDlgProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
+/* DefDlgProcA/W: the dialog procedure gets the message in the kind it came in (user32 translated it for
+ * this procedure's kind), the rest goes to DefWindowProcA/W. A dialog made by the A functions has
+ * DefDlgProcA (user32 create_window), so an ANSI dialog procedure sees ANSI text and characters (review 99
+ * M3: every dialog was Unicode and its ANSI procedure got UTF-16) */
+static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     DLGPROC p = (DLGPROC)get_long(h, DWLP_DLGPROC);
     set_long(h, DWLP_MSGRESULT, 0);
     INT_PTR r = call_dlgproc(p, h, m, wp, lp);
     if (!is_window(h)) return returns_directly(m) ? r : 0;
-    if (!r) return dialog_default(h, m, wp, lp);
+    if (!r) return dialog_default(h, m, wp, lp, ansi);
     return returns_directly(m) ? r : get_long(h, DWLP_MSGRESULT);
 }
-static WINAPI LRESULT tt_DefDlgProcA(HWND h, UINT m, WPARAM wp, LPARAM lp) { return tt_DefDlgProcW(h, m, wp, lp); }
+static WINAPI LRESULT tt_DefDlgProcW(HWND h, UINT m, WPARAM wp, LPARAM lp) { return def_dlg_proc(h, m, wp, lp, false); }
+static WINAPI LRESULT tt_DefDlgProcA(HWND h, UINT m, WPARAM wp, LPARAM lp) { return def_dlg_proc(h, m, wp, lp, true); }
+/* user32.cpp: an A-made dialog gets DefDlgProcA; both take messages in their own kind */
+extern const void *const tt_defdlgproc_w = (const void *)tt_DefDlgProcW;
+extern const void *const tt_defdlgproc_a = (const void *)tt_DefDlgProcA;
 
 static WINAPI HWND tt_CreateDialogIndirectParamW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 { return create(inst, tpl, owner, proc, param, false, false); }
@@ -589,6 +601,10 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
 static WINAPI BOOL tt_IsDialogMessageA(HWND dlg, MSG *m)
 {
     if (!m) return tt_IsDialogMessageW(dlg, m);
+    /* a message for a window outside the dialog is not looked at: its lead byte is not kept (review 99 M2:
+     * every double-byte character typed into another window lost its lead byte in the standard
+     * modeless loop) */
+    if (!dlg || !is_window(dlg) || (m->hwnd != dlg && !is_child(dlg, m->hwnd))) return FALSE;
     MSG w = *m;
     if (!tt_msg_char_atow(&w)) return TRUE;
     return tt_IsDialogMessageW(dlg, &w);

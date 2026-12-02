@@ -413,6 +413,11 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         const cs_ *cs = (const cs_ *)lp;
         tt_window *w = tt_window_get(h);
         if (s && cs && w && w->unicode) static_load_image(h, s, cs->inst, cs->name);
+        else if (s && cs && w && (ULONG_PTR)cs->name >> 16) {   /* an ANSI window (DialogBox*A): "\xFF" + id or a name */
+            const unsigned char *a = (const unsigned char *)cs->name;
+            if (a[0] == 0xFF) { WCHAR ord[3] = { 0xFFFF, (WCHAR)(a[1] | a[2] << 8), 0 }; static_load_image(h, s, cs->inst, ord); }
+            else if (WCHAR *n = tt_acp2w((const char *)a, -1)) { static_load_image(h, s, cs->inst, n); free(n); }
+        }
         return def(h, m, wp, lp);
     }
     case WM_NCDESTROY_: detach<stat_>(h); return def(h, m, wp, lp);

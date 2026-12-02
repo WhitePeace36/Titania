@@ -601,6 +601,8 @@ static WINAPI LRESULT tt_DefFrameProcW(HWND h, HWND client, UINT m, WPARAM wp, L
 static WINAPI LRESULT tt_DefFrameProcA(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp) { (void)client; U32(defproc_t, DefWindowProcA); return DefWindowProcA_ ? DefWindowProcA_(h, m, wp, lp) : 0; }
 static WINAPI LRESULT tt_DefMDIChildProcW(HWND h, UINT m, WPARAM wp, LPARAM lp) { U32(defproc_t, DefWindowProcW); return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0; }
 static WINAPI LRESULT tt_DefMDIChildProcA(HWND h, UINT m, WPARAM wp, LPARAM lp) { U32(defproc_t, DefWindowProcA); return DefWindowProcA_ ? DefWindowProcA_(h, m, wp, lp) : 0; }
+extern const void *const tt_defmdichildproc_a = (const void *)tt_DefMDIChildProcA;   /* user32.cpp takes_unicode: an ANSI procedure */
+extern const void *const tt_defmdichildproc_w = (const void *)tt_DefMDIChildProcW;
 static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg) { (void)h; (void)msg; return FALSE; }
 /* OEM conversion: ASCII is identical in CP437/850; other bytes are passed through */
 static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }

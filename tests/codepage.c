@@ -957,6 +957,35 @@ static WPARAM aw_gettext_wp;   /* wParam of the last WM_GETTEXT a procedure got 
 static LRESULT CALLBACK aw_procw(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (m == WM_GETTEXT) aw_gettext_wp = wp; if (aw_logged(m)) aw_note(m, wp, lp, TRUE); return m == WM_USER ? 0x55 : DefWindowProcW(h, m, wp, lp); }
 static LRESULT CALLBACK aw_proca(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (m == WM_GETTEXT) aw_gettext_wp = wp; if (aw_logged(m)) aw_note(m, wp, lp, FALSE); return m == WM_USER ? 0x55 : DefWindowProcA(h, m, wp, lp); }
 static char aw_big[8192]; static WCHAR aw_bigw[0x8000];
+/* a dialog procedure logs what it gets like the window procedures (its kind: the API that made the dialog) */
+static INT_PTR CALLBACK aw_dlgproc_a(HWND h, UINT m, WPARAM wp, LPARAM lp) { (void)h; if (m == WM_SETTEXT || m == WM_CHAR) aw_note(m, wp, lp, FALSE); return m == WM_INITDIALOG; }
+static INT_PTR CALLBACK aw_dlgproc_w(HWND h, UINT m, WPARAM wp, LPARAM lp) { (void)h; if (m == WM_SETTEXT || m == WM_CHAR) aw_note(m, wp, lp, TRUE); return m == WM_INITDIALOG; }
+static UINT aw_dlgcode_msg; static WPARAM aw_dlgcode_wp;
+static LRESULT CALLBACK aw_dlgcode_a(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_GETDLGCODE && lp) { aw_dlgcode_msg = ((MSG *)lp)->message; aw_dlgcode_wp = ((MSG *)lp)->wParam; }
+    return DefWindowProcA(h, m, wp, lp);
+}
+/* a dialog template: an EDIT (id 100) and a STATIC (id 101, text "st") */
+static DWORD aw_tpl_mem[64];
+static const DLGTEMPLATE *aw_template(void)
+{
+    memset(aw_tpl_mem, 0, sizeof aw_tpl_mem);
+    DLGTEMPLATE *t = (DLGTEMPLATE *)aw_tpl_mem;
+    t->style = WS_POPUP; t->cdit = 2; t->cx = 100; t->cy = 50;
+    WORD *p = (WORD *)((BYTE *)t + 18);
+    *p++ = 0; *p++ = 0; *p++ = 0;                                   /* no menu, the dialog class, no title */
+    for (int i = 0; i < 2; i++) {
+        p = (WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+        DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+        it->style = WS_CHILD | WS_VISIBLE | (i ? 0 : ES_AUTOHSCROLL); it->x = 2; it->y = (short)(2 + i * 14); it->cx = 90; it->cy = 12; it->id = (WORD)(100 + i);
+        p = (WORD *)((BYTE *)it + 18);
+        *p++ = 0xFFFF; *p++ = i ? 0x0082 : 0x0081;                  /* STATIC / EDIT */
+        if (i) { *p++ = 's'; *p++ = 't'; } *p++ = 0;                 /* title */
+        *p++ = 0;                                                    /* no creation data */
+    }
+    return t;
+}
 static HWND aw_other_target; static HANDLE aw_other_ready, aw_other_done;
 static DWORD WINAPI aw_other_thread(void *p)
 {
@@ -1179,6 +1208,97 @@ static int test_awmsg(UINT cp, WCHAR ch)
     memset(aw_bigw, 0, sizeof aw_bigw);
     *(WORD *)aw_bigw = 0x8000;
     CHECK(SendMessageW(eda, EM_GETLINE, 0, (LPARAM)aw_bigw) == 2 && aw_bigw[0] == ch && aw_bigw[1] == 'x');
+
+    /* dialogs: DialogBox*A / CreateDialog*A make the dialog and its controls ANSI, as on Windows; the
+     * dialog procedure gets text and characters in that kind (review 99 M3: every dialog and control was
+     * Unicode, an ANSI program's dialog procedure got UTF-16, and GetWindowLongPtrA(GWLP_WNDPROC) of its
+     * own controls gave procedure handles where Windows gives the procedure) */
+    HWND dla = CreateDialogIndirectParamA(inst, aw_template(), NULL, aw_dlgproc_a, 0);
+    HWND dlw = CreateDialogIndirectParamW(inst, aw_template(), NULL, aw_dlgproc_w, 0);
+    CHECK(dla && dlw);
+    HWND dea = GetDlgItem(dla, 100), dew = GetDlgItem(dlw, 100), dsa = GetDlgItem(dla, 101);
+    CHECK(dea && dew && dsa);
+    CHECK(!IsWindowUnicode(dla) && !IsWindowUnicode(dea) && !IsWindowUnicode(dsa));
+    CHECK(IsWindowUnicode(dlw) && IsWindowUnicode(dew));
+    CHECK(GetWindowTextA(dsa, a, 64) == 2 && !lstrcmpA(a, "st"));
+    WNDPROC epa = (WNDPROC)GetWindowLongPtrA(dea, GWLP_WNDPROC);
+    CHECK(epa && ((ULONG_PTR)epa >> 16) != 0xFFFF && epa == (WNDPROC)GetClassLongPtrA(dea, GCLP_WNDPROC));   /* the procedure itself */
+    CHECK(((ULONG)GetWindowLongA(dea, -4 /* GWL_WNDPROC */) >> 16) != 0xFFFF);
+    CHECK((WNDPROC)GetWindowLongPtrA(dla, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcA"));
+    aw_n = 0;
+    CHECK(SendMessageW(dla, WM_SETTEXT, 0, (LPARAM)tw) && aw_n >= 1 && aw_log[0].msg == WM_SETTEXT && !lstrcmpA(aw_log[0].texta, ta));
+    CHECK(GetWindowTextW(dla, w, 64) == 2 && !lstrcmpW(w, tw));      /* DefDlgProcA -> DefWindowProcA kept it */
+    aw_n = 0;
+    SendMessageW(dla, WM_CHAR, ch, 0);
+    CHECK(aw_n == nb && aw_log[0].wp == b[0] && (nb == 1 || aw_log[1].wp == b[1]));
+    aw_n = 0;
+    CHECK(SendMessageA(dlw, WM_SETTEXT, 0, (LPARAM)ta) && aw_n >= 1 && !lstrcmpW(aw_log[0].text, tw));
+    SendMessageW(dea, WM_SETTEXT, 0, (LPARAM)tw);
+    CHECK(GetWindowTextA(dea, a, 64) == nb + 1 && !lstrcmpA(a, ta) && GetDlgItemTextA(dla, 100, a, 64) == nb + 1);
+    /* a raw control procedure (GetClassLongPtrA, of the ANSI kind) called by CallWindowProcA for a control
+     * made Unicode: the text in the control's kind (bug: the ANSI bytes read as UTF-16) */
+    CHECK(CallWindowProcA(epa, dew, WM_SETTEXT, 0, (LPARAM)ta) == TRUE);
+    CHECK(GetWindowTextW(dew, w, 64) == 2 && !lstrcmpW(w, tw));
+    {   /* the same procedure set back by SetWindowLongPtrA on the Unicode control */
+        WNDPROC old = (WNDPROC)SetWindowLongPtrA(dew, GWLP_WNDPROC, (LONG_PTR)epa);
+        CHECK(old && SendMessageA(dew, WM_SETTEXT, 0, (LPARAM)"zz") && GetWindowTextW(dew, w, 64) == 2 && !lstrcmpW(w, L"zz"));
+        CHECK(SendMessageW(dew, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(dew, w, 64) == 2 && !lstrcmpW(w, tw));
+        SetWindowLongPtrA(dew, GWLP_WNDPROC, (LONG_PTR)old);
+    }
+    /* IsDialogMessageA: a message for a window outside the dialog is left alone, its lead byte too (review
+     * 99 M2: the lead byte was kept for the dialog and the program dispatched the lone trail byte) */
+    {
+        MSG dm = { hw, WM_CHAR, b[0], 0 };
+        CHECK(!IsDialogMessageA(dla, &dm) && dm.wParam == b[0]);
+        aw_n = 0;
+        DispatchMessageA(&dm);
+        if (nb == 2) { dm.wParam = b[1]; CHECK(!IsDialogMessageA(dla, &dm)); DispatchMessageA(&dm); }
+        CHECK(aw_n == 1 && aw_log[0].wp == ch);
+        MSG own = { dea, WM_CHAR, 'k', 0 };
+        SetWindowTextA(dea, "");
+        CHECK(IsDialogMessageA(dla, &own) && GetWindowTextA(dea, a, 64) == 1 && a[0] == 'k');   /* its own control: handled */
+        CHECK(!IsDialogMessageA(NULL, &own) && !IsDialogMessageA((HWND)(ULONG_PTR)0x1234560, &own));
+    }
+    /* WM_GETDLGCODE: the character message in lParam's MSG in the receiver's kind (Windows, Wine) */
+    {
+        WNDPROC old = (WNDPROC)SetWindowLongPtrA(dsa, GWLP_WNDPROC, (LONG_PTR)aw_dlgcode_a);
+        MSG cm = { dsa, WM_CHAR, ch, 0 };
+        aw_dlgcode_msg = 0; aw_dlgcode_wp = 0;
+        SendMessageW(dsa, WM_GETDLGCODE, 0, (LPARAM)&cm);
+        CHECK(aw_dlgcode_msg == WM_CHAR && (aw_dlgcode_wp & 0xFF) == b[0] && cm.wParam == ch);
+        SendMessageW(dsa, WM_GETDLGCODE, 0, 0);   /* no MSG */
+        SetWindowLongPtrA(dsa, GWLP_WNDPROC, (LONG_PTR)old);
+    }
+    DestroyWindow(dla); DestroyWindow(dlw);
+    /* the trail byte kept by PeekMessageA honours the hWnd filter (review 99 L5) */
+    if (nb == 2) {
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) ;
+        PostMessageW(hw, WM_CHAR, ch, 3);
+        CHECK(PeekMessageA(&m, hw, 0, 0, PM_REMOVE) && m.wParam == b[0]);
+        CHECK(!PeekMessageA(&m, ha, 0, 0, PM_REMOVE));                  /* another window: not its trail byte */
+        CHECK(PeekMessageA(&m, NULL, 0, 0, PM_REMOVE) && m.hwnd == hw && m.wParam == b[1]);
+    }
+    /* RegisterClass / SetClassLongPtr with a procedure handle: the procedure and kind it names (review 99
+     * M3: the handle itself was stored and the first message to such a window called it) */
+    {
+        WNDCLASSA hc = { 0 }; hc.lpfnWndProc = (WNDPROC)GetWindowLongPtrA(hw, GWLP_WNDPROC); hc.hInstance = inst; hc.lpszClassName = "aw_h";
+        CHECK(((ULONG_PTR)hc.lpfnWndProc >> 16) == 0xFFFF && RegisterClassA(&hc));
+        HWND hx = CreateWindowExA(0, "aw_h", "", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+        CHECK(hx && IsWindowUnicode(hx) && (WNDPROC)GetWindowLongPtrW(hx, GWLP_WNDPROC) == aw_procw);
+        aw_n = 0;
+        CHECK(SendMessageA(hx, WM_SETTEXT, 0, (LPARAM)ta) && aw_n == 1 && !lstrcmpW(aw_log[0].text, tw));
+        CHECK((WNDPROC)GetClassLongPtrW(hx, GCLP_WNDPROC) == aw_procw && (WNDPROC)GetClassLongPtrA(hx, GCLP_WNDPROC) != aw_procw);
+        WNDPROC pha = (WNDPROC)GetWindowLongPtrW(ha, GWLP_WNDPROC);   /* aw_proca as a handle */
+        SetClassLongPtrW(hx, GCLP_WNDPROC, (LONG_PTR)pha);
+        CHECK((WNDPROC)GetClassLongPtrA(hx, GCLP_WNDPROC) == aw_proca);
+        HWND hy = CreateWindowExW(0, L"aw_h", L"", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+        CHECK(hy && !IsWindowUnicode(hy));
+        aw_n = 0;
+        CHECK(SendMessageW(hy, WM_SETTEXT, 0, (LPARAM)tw) && aw_n == 1 && !lstrcmpA(aw_log[0].texta, ta));
+        WNDCLASSA got = { 0 };
+        CHECK(GetClassInfoA(inst, "aw_h", &got) && got.lpfnWndProc == aw_proca);
+        DestroyWindow(hx); DestroyWindow(hy);
+    }
 
     DestroyWindow(hw); DestroyWindow(ha);
     if (fails) { printf("%d failures\n", fails); return 1; }

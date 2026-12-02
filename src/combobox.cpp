@@ -305,7 +305,6 @@ void focus_change(Combo *c, bool gained, HWND other)
 LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
-    FN("user32", CallWindowProcW, LRESULT (WINAPI *)(wndproc_t, HWND, UINT, WPARAM, LPARAM));
     Combo *c = get(GetParent_(h));
     if (!c || !c->list_old) return 0;
     if (m == 0x001F /* WM_CANCELMODE */ && c->dropped && c->popup) {
@@ -313,12 +312,11 @@ LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
         c->cancel_tick = GetTickCount_();
         close_up(c, false);
     }
-    return CallWindowProcW_(c->list_old, h, m, wp, lp);
+    return tt_call_proc_raw((WNDPROC)c->list_old, h, m, wp, lp);
 }
 LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
-    FN("user32", CallWindowProcW, LRESULT (WINAPI *)(wndproc_t, HWND, UINT, WPARAM, LPARAM));
     Combo *c = get(GetParent_(h));
     if (!c || !c->edit_old) return 0;
     switch (m) {
@@ -332,13 +330,13 @@ LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (c->dropped && (wp == '\r' || wp == 0x1B)) return 0;
         break;
     case 0x0087: {   /* WM_GETDLGCODE: Enter/Esc belong to an open list */
-        LRESULT r = CallWindowProcW_(c->edit_old, h, m, wp, lp);
+        LRESULT r = tt_call_proc_raw((WNDPROC)c->edit_old, h, m, wp, lp);
         return c->dropped ? r | 0x4 /* DLGC_WANTALLKEYS */ : r;
     }
     case 0x0007: focus_change(c, true, (HWND)wp); break;    /* WM_SETFOCUS */
     case 0x0008: focus_change(c, false, (HWND)wp); break;   /* WM_KILLFOCUS */
     }
-    return CallWindowProcW_(c->edit_old, h, m, wp, lp);
+    return tt_call_proc_raw((WNDPROC)c->edit_old, h, m, wp, lp);
 }
 
 void paint(Combo *c)
@@ -447,7 +445,7 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     if (!c->list) return -1;
     /* the subclasses keep the children's kind (the A function on an ANSI combo box): the strings the combo
      * box hands on are in that kind (bug, topic 99: the W function made the list Unicode and CallWindowProcW
-     * translated its ANSI strings once more) */
+     * translated its ANSI strings once more); the subclasses hand messages on untranslated (tt_call_proc_raw) */
     auto subclass = c->unicode ? SetWindowLongPtrW_ : SetWindowLongPtrA_;
     c->list_old = (wndproc_t)subclass(c->list, -4 /* GWLP_WNDPROC */, (LONG_PTR)list_sub);
     if (has_edit(c)) {

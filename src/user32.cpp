@@ -362,6 +362,7 @@ static constexpr bool xlate_msg_c(UINT m)
     case 0x0102: case 0x0103: case 0x0106: case 0x0107:     /* WM_CHAR, WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR */
     case 0x0286:                                            /* WM_IME_CHAR */
     case 0x0220:                                            /* WM_MDICREATE */
+    case 0x0087:                                            /* WM_GETDLGCODE: lParam's MSG may hold a character */
     case 0x00C2: case 0x00C4: case 0x00CC:                  /* EM_REPLACESEL, EM_GETLINE, EM_SETPASSWORDCHAR */
     case 0x0143: case 0x0145: case 0x0148: case 0x0149: case 0x014A: case 0x014C: case 0x014D: case 0x0158:   /* CB_ strings */
     case 0x0180: case 0x0181: case 0x0189: case 0x018A: case 0x018C: case 0x018D: case 0x018F: case 0x0196: case 0x01A2:   /* LB_ */
@@ -374,10 +375,24 @@ static constexpr xlate_bits_t xlate_bits{};
 static inline bool xlate_msg(UINT m) { return m < 0x300 && ((xlate_bits.b[m >> 5] >> (m & 31)) & 1); }
 static bool value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 || m == 0x002F || m == 0x0120 || m == 0x00CC; }
 static LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp);
-/* does procedure p of kind `unicode` take message m in UTF-16? */
-static inline bool takes_unicode(const void *p, bool unicode, UINT m)
+static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);
+extern const void *const tt_defdlgproc_a, *const tt_defdlgproc_w;            /* dialog.cpp */
+extern const void *const tt_defmdichildproc_a, *const tt_defmdichildproc_w;  /* controls.cpp */
+/* does procedure p of kind `unicode` take message m in UTF-16 when it runs for window w (may be NULL)?
+ * An application procedure: its kind. Titania's own: the A/W default procedures take their own kind;
+ * the control procedures take characters as UTF-16 and text in the window's kind (w->unicode, which
+ * their code reads), whatever kind a caller takes them to be (review 99 M3: a raw control procedure
+ * from GetClassLongPtr/GetClassInfo, or one set back by SetWindowLongPtrA, got text of the caller's
+ * kind; DefDlgProcA/DefMDIChildProcA as class procedures got UTF-16 characters for ANSI code) */
+static __attribute__((noinline)) bool runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
 {
-    return unicode || (value_char_msg(m) && runtime_proc(p) && p != (const void *)tt_DefWindowProcA);
+    if (p == (const void *)tt_DefWindowProcA || p == tt_defdlgproc_a || p == tt_defmdichildproc_a) return false;
+    if (p == (const void *)tt_DefWindowProcW || p == tt_defdlgproc_w || p == tt_defmdichildproc_w) return true;
+    return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w ? w->unicode : unicode);
+}
+static inline bool takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
+{
+    return runtime_proc(p) ? runtime_takes_unicode(w, p, unicode, m) : unicode;
 }
 static WCHAR acp_char(const char *b, int n)
 {
@@ -440,10 +455,14 @@ static void msg_wtoa(MSG *m, bool remove)
     int n = char_acp((WCHAR)m->wParam, b);
     m->wParam = (m->wParam & ~(WPARAM)0xFFFF) | b[0] | (n == 2 ? (WPARAM)b[1] << 8 : 0);
 }
-static bool get_trail_take(MSG *m, UINT first, UINT last, bool remove)
+static bool hwnd_matches(HWND filter, HWND h);
+/* the kept trail byte, when the call's filters let a WM_CHAR of its window through (review 99 L5: the
+ * hWnd filter was ignored) */
+static bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove)
 {
     if (!get_trail_set || !m) return false;
     if ((first || last) && (first > WM_CHAR || last < WM_CHAR)) return false;
+    if (!hwnd_matches(h, get_trail.hwnd)) return false;
     *m = get_trail;
     if (remove) get_trail_set = false;
     return true;
@@ -505,6 +524,16 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
             return r;
         }
         return call(m, char_wtoa(wp), lp);
+    case 0x0087: {   /* WM_GETDLGCODE: the character in lParam's MSG in the receiver's kind (Windows, Wine; review 99 L5) */
+        if (!lp || !value_char_msg(((const MSG *)lp)->message)) return call(m, wp, lp);
+        MSG c = *(const MSG *)lp;
+        if (to_uni) { WPARAM x = c.wParam; if (char_atow(c.message == WM_CHAR ? 0x0103 : c.message, &x, slot)) c.wParam = x; }   /* no lead byte kept */
+        else if (!tt_cp_is_utf8(tt_acp)) {
+            if (c.message == WM_CHAR) { unsigned char b[2]; int n = char_acp((WCHAR)c.wParam, b); c.wParam = (c.wParam & ~(WPARAM)0xFFFF) | b[0] | (n == 2 ? (WPARAM)b[1] << 8 : 0); }
+            else c.wParam = char_wtoa(c.wParam);
+        }
+        return call(m, wp, (LPARAM)&c);
+    }
     case 0x0001: case 0x0081: {   /* WM_CREATE, WM_NCCREATE */
         if (!lp) return call(m, wp, lp);
         xl_cs cs = *(const xl_cs *)lp;
@@ -657,7 +686,7 @@ static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM 
     if (!w || !w->proc) return 0;
     WNDPROC p = w->proc;
     if (__builtin_expect(xlate_msg(m), 0)) {
-        bool to = takes_unicode((const void *)p, w->proc_unicode, m);
+        bool to = takes_unicode(w, (const void *)p, w->proc_unicode, m);
         if (to != from_unicode) return call_wndproc_xlate(w, p, m, wp, lp, to, slot);
     }
     return call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
@@ -753,7 +782,7 @@ static tt_class *find_class(const void *name, bool unicode)
 }
 
 static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);
-static ATOM register_class(const WNDCLASSEXW *wc, bool unicode);
+static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false);
 /* system classes with a real window procedure (controls.cpp), registered on first use */
 WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style);
 static tt_class *find_or_system_class(const void *name, bool unicode)
@@ -767,23 +796,35 @@ static tt_class *find_or_system_class(const void *name, bool unicode)
     WNDPROC proc = tt_system_class_proc(n, &extra, &style);
     if (!proc) return NULL;
     WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
-    register_class(&wc, true);   /* fails harmlessly if another thread won the race */
+    register_class(&wc, true, true);   /* fails harmlessly if another thread won the race */
     pthread_mutex_lock(&win_lock);
     c = find_class(n, true);
-    if (c && c->proc == proc) c->dual = true;
     pthread_mutex_unlock(&win_lock);
     return c;
 }
-static ATOM register_class(const WNDCLASSEXW *wc, bool unicode)
+/* a class procedure as a caller of kind want sees it: the system classes are both kinds (their A and W
+ * procedures on Windows), an application's procedure of the other kind is a procedure handle */
+static WNDPROC class_proc_for(const tt_class *c, bool want)
 {
+    if (!c->dual) return proc_for(c->proc, c->unicode, want);
+    return !want && (const void *)c->proc == tt_defdlgproc_w ? (WNDPROC)tt_defdlgproc_a : c->proc;
+}
+/* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
+ * another thread in between took the class kind instead of its creating API's) */
+static ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual)
+{
+    /* a procedure handle (GetWindowLongPtr of the other kind) names the procedure and its kind, which is
+     * the class's (review 99 M3: the handle was stored and the first message called it) */
+    WNDPROC proc = wc->lpfnWndProc; bool kind = unicode;
+    if (proc_is_handle((const void *)proc) && !proc_from_handle((const void *)proc, &proc, &kind)) { proc = wc->lpfnWndProc; kind = unicode; }
     pthread_mutex_lock(&win_lock);
     if (find_class(wc->lpszClassName, unicode)) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_CLASS_ALREADY_EXISTS); return 0; }
     tt_class *c = ((tt_class*)calloc(1, sizeof *c));
     class_name_from(wc->lpszClassName, unicode, c->name);
     c->atom = next_atom++;
-    c->proc = wc->lpfnWndProc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
+    c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = wc->hInstance; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
-    c->unicode = unicode;
+    c->unicode = kind; c->dual = dual;
     c->extra = ((uint8_t*)calloc(1, c->cls_extra + 8));
     c->next = classes; classes = c;
     pthread_mutex_unlock(&win_lock);
@@ -799,7 +840,7 @@ static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *w
 {
     (void)i; tt_class *c = find_or_system_class(n, true);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
-    wc->style = c->style; wc->lpfnWndProc = c->proc; wc->cbClsExtra = c->cls_extra; wc->cbWndExtra = c->wnd_extra; wc->hInstance = c->inst;
+    wc->style = c->style; wc->lpfnWndProc = class_proc_for(c, true); wc->cbClsExtra = c->cls_extra; wc->cbWndExtra = c->wnd_extra; wc->hInstance = c->inst;
     wc->hIcon = c->icon; wc->hCursor = c->cursor; wc->hbrBackground = c->background; wc->lpszMenuName = NULL; wc->lpszClassName = n; wc->hIconSm = c->icon_sm;
     return TRUE;
 }
@@ -814,14 +855,14 @@ static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
     return TRUE;
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
-{ tt_class *c = find_or_system_class(n, false); if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; } (void)i; wc->lpfnWndProc = c->proc; wc->style = c->style; wc->hInstance = c->inst; wc->cbWndExtra = c->wnd_extra; wc->hCursor = c->cursor; return TRUE; }
+{ tt_class *c = find_or_system_class(n, false); if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; } (void)i; wc->lpfnWndProc = class_proc_for(c, false); wc->style = c->style; wc->hInstance = c->inst; wc->cbWndExtra = c->wnd_extra; wc->hCursor = c->cursor; return TRUE; }
 static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
 {
     tt_class *c = find_or_system_class(n, false);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     (void)i;
     struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; } *w = (wca *)wcp;
-    w->style = c->style; w->proc = c->proc; w->cls_extra = c->cls_extra; w->wnd_extra = c->wnd_extra; w->inst = c->inst;
+    w->style = c->style; w->proc = class_proc_for(c, false); w->cls_extra = c->cls_extra; w->wnd_extra = c->wnd_extra; w->inst = c->inst;
     w->icon = c->icon; w->cursor = c->cursor; w->bg = c->background; w->menu = NULL; w->name = (LPCSTR)n;
     return TRUE;
 }
@@ -840,7 +881,7 @@ static bool class_field(HWND h, int idx, int size, tt_window **out)
     *out = w;
     return true;
 }
-static ULONG_PTR get_class_long(HWND h, int idx, int size)
+static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
 {
     tt_window *w;
     if (!class_field(h, idx, size, &w)) return 0;
@@ -852,7 +893,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size)
     case -34: return (ULONG_PTR)c->icon_sm;      /* GCLP_HICONSM */
     case -10: return (ULONG_PTR)c->background;   /* GCLP_HBRBACKGROUND */
     case -26: return c->style;                   /* GCL_STYLE */
-    case -24: return (ULONG_PTR)c->proc;         /* GCLP_WNDPROC */
+    case -24: return (ULONG_PTR)class_proc_for(c, unicode);   /* GCLP_WNDPROC: a handle for the other kind */
     case -16: return (ULONG_PTR)c->inst;         /* GCLP_HMODULE */
     case -18: return (ULONG_PTR)c->wnd_extra;    /* GCL_CBWNDEXTRA */
     case -20: return (ULONG_PTR)c->cls_extra;    /* GCL_CBCLSEXTRA */
@@ -861,11 +902,11 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size)
     default: tt_set_last_error(1413); return 0;
     }
 }
-static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size)
+static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unicode = true)
 {
     tt_window *w;
     if (!class_field(h, idx, size, &w)) return 0;
-    ULONG_PTR o = get_class_long(h, idx, size);
+    ULONG_PTR o = get_class_long(h, idx, size, unicode);
     tt_class *c = w->cls;
     if (idx >= 0) { memcpy(c->extra + idx, &v, size); return o; }
     switch (idx) {
@@ -874,7 +915,14 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size)
     case -34: c->icon_sm = (HICON)v; tt_wlhints_class_icon(c); break;
     case -10: c->background = (HBRUSH)v; break;
     case -26: c->style = (UINT)v; break;
-    case -24: c->proc = (WNDPROC)v; break;
+    case -24: {   /* GCLP_WNDPROC: a procedure handle names its procedure and kind (review 99 M3: stored as is) */
+        WNDPROC p = (WNDPROC)v; bool k = unicode;
+        if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        pthread_mutex_lock(&win_lock);
+        c->proc = p; c->unicode = k; c->dual = false;   /* an application's procedure: one kind */
+        pthread_mutex_unlock(&win_lock);
+        break;
+    }
     case -16: c->inst = (HINSTANCE)v; break;
     case -8: break;
     default: tt_set_last_error(1413); return 0;   /* GCL_CBWNDEXTRA etc. cannot be set */
@@ -882,6 +930,10 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size)
     return o;
 }
 static WINAPI ULONG_PTR tt_GetClassLongPtrW(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR)); }
+static WINAPI ULONG_PTR tt_GetClassLongPtrA(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR), false); }
+/* the A class functions (ansi_compat.cpp, mmio.cpp) for GCLP_WNDPROC */
+ULONG_PTR tt_class_proc_get(HWND h, int size, bool unicode) { return get_class_long(h, -24, size, unicode); }
+ULONG_PTR tt_class_proc_set(HWND h, LONG_PTR v, int size, bool unicode) { return set_class_long(h, -24, v, size, unicode); }
 static WINAPI ULONG_PTR tt_SetClassLongPtrW(HWND h, int idx, LONG_PTR v) { return set_class_long(h, idx, v, sizeof(ULONG_PTR)); }
 static WINAPI DWORD tt_GetClassLongW(HWND h, int idx) { return (DWORD)get_class_long(h, idx, 4); }
 static WINAPI DWORD tt_SetClassLongW(HWND h, int idx, LONG v) { return (DWORD)set_class_long(h, idx, v, 4); }
@@ -1168,8 +1220,9 @@ static DWORD window_exstyle(DWORD style, DWORD ex)
 enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED };
 static BOOL destroy_window(tt_window *w, destroy_how how);
 static WINAPI BOOL tt_DestroyWindow(HWND h);
+/* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
-                          HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode)
+                          HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
     tt_thread *me = tt_ensure_thread();
     tt_class *cls = find_or_system_class(cls_name, unicode);
@@ -1193,7 +1246,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->cls = cls; w->proc = cls->proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
-    w->unicode = w->proc_unicode = cls->dual ? unicode : cls->unicode; w->enabled = true;
+    w->unicode = w->proc_unicode = cls->dual ? kind : cls->unicode; w->enabled = true;
+    if (cls->dual && !kind && (const void *)cls->proc == tt_defdlgproc_w) w->proc = (WNDPROC)tt_defdlgproc_a;   /* an ANSI dialog: DefDlgProcA */
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     /* A child has a parent; anything else, WS_CHILD | WS_POPUP included, is a top-level window owned by the
@@ -1271,9 +1325,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
 }
 
 static WINAPI HWND tt_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, void *param)
-{ return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, true); }
+{ return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, true, true); }
+HWND tt_create_window_kind(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode)
+{ return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, true, unicode); }
 static WINAPI HWND tt_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, void *param)
-{ return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, false); }
+{ return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, false, false); }
 
 static void props_free(tt_window *w);
 /* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible) */
@@ -2791,14 +2847,14 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
  * W functions; the queue held whatever post_chars had guessed for the window) */
 static WINAPI BOOL tt_PeekMessageA(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
-    if (get_trail_take(m, a, b, flags & PM_REMOVE)) return TRUE;
+    if (get_trail_take(m, h, a, b, flags & PM_REMOVE)) return TRUE;
     if (!tt_PeekMessageW(m, h, a, b, flags)) return FALSE;
     msg_wtoa(m, flags & PM_REMOVE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
 {
-    if (get_trail_take(m, a, b, true)) return TRUE;
+    if (get_trail_take(m, h, a, b, true)) return TRUE;
     BOOL r = tt_GetMessageW(m, h, a, b);
     msg_wtoa(m, true);
     return r;
@@ -3222,10 +3278,20 @@ static LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp,
     tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI context */
     auto call = [&](UINT m2, WPARAM a, LPARAM b) -> LRESULT { return win ? call_proc_in_ctx(win, p, h, m2, a, b) : p(h, m2, a, b); };
     if (xlate_msg(m)) {
-        bool to = takes_unicode((const void *)p, kind, m);
+        bool to = takes_unicode(win, (const void *)p, kind, m);
         if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
     }
     return call(m, wp, lp);
+}
+/* a runtime subclass handing a message on to the procedure it replaced, as it got it: untranslated (the
+ * message is already in the window's kind; combobox.cpp) */
+LRESULT tt_call_proc_raw(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    bool kind;
+    if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &kind)) return 0;
+    if (!p) return 0;
+    tt_window *win = tt_window_get(h);
+    return win ? call_proc_in_ctx(win, p, h, m, wp, lp) : p(h, m, wp, lp);
 }
 static WINAPI LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, true); }
 static WINAPI LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, false); }
@@ -6228,7 +6294,7 @@ TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestP
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
-    TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord), { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
+    TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord), TT_X(GetClassLongPtrA),
     TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(LoadBitmapW), TT_X(LoadBitmapA),
     TT_X(DrawIcon), TT_X(CopyImage), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
