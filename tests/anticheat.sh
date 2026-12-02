@@ -202,13 +202,24 @@ ck "belauncher: no BELauncher.ini: status 4" '! printf "%s" "$out" | grep -q "BE
 
 # 12. EOS Easy Anti-Cheat's Linux module finds the process's executable in /proc/self/maps: the image's header pages
 #     come from its file (as under Windows and Wine), content unchanged (bug: anonymous, "Failed to get the process' path")
-out=$(run "$EMPTY" -- anticheat.exe maps)
+out=$(run "$EMPTY" -- anticheat.exe maps 1)
 ck "the image file is named at the image base in /proc/self/maps" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# review 102 F3: from a noexec mount the header stays the laid-out copy, so VirtualProtect(PAGE_EXECUTE_*) over the
+# whole image still works (a file mapping there could not become executable). Needs an unprivileged mount namespace.
+NX=$T/noexec; mkdir -p "$NX"
+if unshare -rm sh -c "mount -t tmpfs -o noexec tt '$NX'" 2>/dev/null; then
+    out=$(cd "$B/tests" && HOME="$EMPTY" unshare -rm sh -c "mount -t tmpfs -o noexec tt '$NX' && cp anticheat.exe '$NX/' && '$R' '$NX/anticheat.exe' maps 0" 2>"$T/err")
+    ck "an image on a noexec mount: laid-out header, the whole image can become executable" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+else echo "  (skipped: no unprivileged mount namespace for the noexec case)"; fi
 # 13. a game the EOS bootstrapper starts (EAC_LAUNCHERDIR in its environment) records its Windows pid in
 #     /tmp/eac_wine_pid_<pid %X> (Proton's ntdll) and removes it at exit; only with the switch on (bug: no record, the
 #     bootstrapper could not map the game's Linux pid to a Windows one)
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 1); f=$(printf "%s" "$out" | sed -n 's/^EACPID //p')
 ck "EOS game: the pid record exists while it runs and is gone after the exit" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ -n "$f" ] && [ ! -e "$f" ]'
+for what in fifo link; do   # review 102 F4: a FIFO or a hard link under the record's name
+    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid-plant $what)
+    ck "EOS game: a $what under the record's name is replaced, nothing hangs, nothing else is written" '! printf "%s" "$out" | grep -q FAIL && [ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+done
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 0)
 ck "EOS game: no pid record without the switch" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe eacpid 0)

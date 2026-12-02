@@ -25,7 +25,7 @@ static int fails;
 
 /* ---- Linux system calls from Windows code */
 #ifdef _WIN64
-enum { NR_getpid = 39, NR_fork = 57, NR_execve = 59, NR_wait4 = 61, NR_mmap = 9, NR_exit_group = 231, NR_open = 2, NR_dup2 = 33, NR_fcntl = 72 };
+enum { NR_mknod = 133, NR_link = 86, NR_unlink = 87, NR_getpid = 39, NR_fork = 57, NR_execve = 59, NR_wait4 = 61, NR_mmap = 9, NR_exit_group = 231, NR_open = 2, NR_dup2 = 33, NR_fcntl = 72 };
 static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f)
 {
     register intptr_t r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
@@ -34,7 +34,7 @@ static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d,
     return ret;
 }
 #else
-enum { NR_getpid = 20, NR_fork = 2, NR_execve = 11, NR_wait4 = 114, NR_exit_group = 252, NR_open = 5, NR_dup2 = 63, NR_fcntl = 55 };
+enum { NR_mknod = 14, NR_link = 9, NR_unlink = 10, NR_getpid = 20, NR_fork = 2, NR_execve = 11, NR_wait4 = 114, NR_exit_group = 252, NR_open = 5, NR_dup2 = 63, NR_fcntl = 55 };
 static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f)
 {
     intptr_t ret; (void)e; (void)f;
@@ -205,7 +205,7 @@ static void cmd_winever(int on)
 /* maps: /proc/self/maps names the image file at the program's image base (the header pages come from the file, as
  * under Windows and Wine; EOS Easy Anti-Cheat's Linux module finds the process's executable there). Bug: the
  * pages were anonymous. The content is the laid-out header: the file's first SizeOfHeaders bytes, zeros after. */
-static void cmd_maps(void)
+static void cmd_maps(int named)
 {
     const BYTE *base = (const BYTE *)GetModuleHandleA(NULL);
     char self[MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
@@ -220,6 +220,7 @@ static void cmd_maps(void)
         const char *end = strchr(line, '\n'), *slash = NULL;
         for (const char *c = line; c < end; c++) if (*c == '/') slash = c;
         int ok = slash && (size_t)(end - slash - 1) == strlen(name) && !_strnicmp(slash + 1, name, strlen(name));
+        if (!named) ok = !ok;   /* a noexec mount: the laid-out copy, not the file (review 102 F3) */
         if (!ok) printf("FAIL maps: %.*s\n", (int)(end - line), line);
         CHECK(ok);
     }
@@ -236,6 +237,10 @@ static void cmd_maps(void)
     CHECK(zero);
     MEMORY_BASIC_INFORMATION mbi;
     CHECK(VirtualQuery(base, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == (void *)base && mbi.Protect == PAGE_READONLY);
+    /* review 102 F3: the whole image can be made executable (packers, hook libraries), also from a noexec mount */
+    DWORD old = 0;
+    CHECK(VirtualProtect((void *)base, nt->OptionalHeader.SizeOfImage, PAGE_EXECUTE_READWRITE, &old) && old == PAGE_READONLY);
+    CHECK(VirtualQuery(base, &mbi, sizeof mbi) && mbi.Protect == PAGE_EXECUTE_READWRITE);
 }
 
 /* eacpid 0|1: the record of the Windows pid EOS Easy Anti-Cheat's bootstrapper reads for a game it started (Proton:
@@ -255,13 +260,51 @@ static void cmd_eacpid(int want)
     CloseHandle(f);
 }
 
+/* eacpid-plant fifo|link: something already lies under the name of a game's pid record when it starts (review 102 F4):
+ * a FIFO (bug: the open blocked, the game hung at start) or a hard link to another file (bug: that file was
+ * truncated and overwritten). The game (started suspended, so the name is known first) must replace it with its own
+ * record, run, and leave the other file alone. */
+static void cmd_eacpid_plant(const char *what)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 32], rec[64], victim[64];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" eacpid 1", exe);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) { CHECK(!"CreateProcess"); return; }
+    snprintf(rec, sizeof rec, "/tmp/eac_wine_pid_%lX", (unsigned long)pi.dwProcessId);
+    snprintf(victim, sizeof victim, "/tmp/eac_victim_%lX", (unsigned long)pi.dwProcessId);
+    raw(NR_unlink, (intptr_t)rec, 0, 0, 0, 0, 0);
+    if (!strcmp(what, "fifo")) CHECK(raw(NR_mknod, (intptr_t)rec, 010600 /* S_IFIFO | 0600 */, 0, 0, 0, 0) == 0);
+    else {
+        char wv[64]; snprintf(wv, sizeof wv, "Z:\\tmp\\eac_victim_%lX", (unsigned long)pi.dwProcessId);
+        HANDLE f = CreateFileA(wv, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD n;
+        CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, "keep me", 7, &n, NULL)); CloseHandle(f);
+        CHECK(raw(NR_link, (intptr_t)victim, (intptr_t)rec, 0, 0, 0, 0) == 0);
+    }
+    ResumeThread(pi.hThread);
+    DWORD w = WaitForSingleObject(pi.hProcess, 15000), code = 99;
+    if (w != WAIT_OBJECT_0) { printf("FAIL eacpid-plant %s: the game hangs\n", what); fails++; TerminateProcess(pi.hProcess, 9); WaitForSingleObject(pi.hProcess, 5000); }
+    GetExitCodeProcess(pi.hProcess, &code);
+    CHECK(w != WAIT_OBJECT_0 || code == 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (strcmp(what, "fifo")) {
+        char wv[64], b[16] = ""; DWORD n = 0; snprintf(wv, sizeof wv, "Z:\\tmp\\eac_victim_%lX", (unsigned long)pi.dwProcessId);
+        HANDLE f = CreateFileA(wv, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, b, sizeof b, &n, NULL) && n == 7 && !memcmp(b, "keep me", 7));
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        raw(NR_unlink, (intptr_t)victim, 0, 0, 0, 0, 0);
+    }
+    raw(NR_unlink, (intptr_t)rec, 0, 0, 0, 0, 0);   /* what a hung game left */
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "load") && i + 2 < argc) { cmd_load(argv[i + 1], argv[i + 2]); i += 2; }
         else if (!strcmp(argv[i], "winever") && i + 1 < argc) { cmd_winever(argv[i + 1][0] == '1'); i++; }
-        else if (!strcmp(argv[i], "maps")) cmd_maps();
+        else if (!strcmp(argv[i], "maps") && i + 1 < argc) { cmd_maps(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "eacpid") && i + 1 < argc) { cmd_eacpid(argv[i + 1][0] == '1'); i++; }
+        else if (!strcmp(argv[i], "eacpid-plant") && i + 1 < argc) { cmd_eacpid_plant(argv[i + 1]); i++; }
         else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }
         else if (!strcmp(argv[i], "launch-rc") && i + 2 < argc) {   /* the launcher ends with the game's exit code (review 88 L6) */
             int rc = run(argv[i + 2], NULL);

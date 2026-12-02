@@ -324,8 +324,11 @@ void tt_anticheat_process_start(void)
     if (!tt_anticheat_enabled() || !getenv("EAC_LAUNCHERDIR")) return;
     char path[sizeof eac_pid_file];
     snprintf(path, sizeof path, "/tmp/eac_wine_pid_%X", (unsigned)getpid());
-    /* O_NOFOLLOW: /tmp is shared, a link planted there under this name is not followed */
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+    /* /tmp is shared: whatever is there under this name (a stale record of a reused pid, or something planted: a
+     * FIFO would block the open, a hard link would be truncated, a link followed) goes, and the file is made new;
+     * another user's file that cannot be removed makes the record fail, not the program (review 102 F4) */
+    unlink(path);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) { tt_log("anticheat: cannot create %s (%s)\n", path, strerror(errno)); return; }
     DWORD pid = (DWORD)getpid();
     bool ok = write(fd, &pid, sizeof pid) == (ssize_t)sizeof pid;
