@@ -18,6 +18,9 @@
  *                         itself into <dir> as DXSETUP.exe; that one wants /silent and puts d3dx9_43, d3dx10_43,
  *                         d3dx11_43, d3dcompiler_43, xaudio2_7 and xactengine3_7 into system32 (redirection off, as
  *                         DXSETUP does from its 32-bit process) and SysWOW64. DXFAKE_NOSETUP=1: unpack nothing.
+ *   webview2-standalone.x64.exe  the WebView2 Runtime's standalone installer (EdgeUpdate): wants /silent /install and
+ *                         writes EdgeUpdate\Clients\{F3017226-...} (pv 150.0.1234.56) and ClientState\{...} (EBWebView) in the
+ *                         32-bit registry view, as the runtime's setup does. WV2FAKE_NOKEYS=1: exit 0 without them.
  * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
  * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
  * (C:\<id>fake_<arch>.txt for the others).
@@ -84,6 +87,35 @@ static int msxml4(int argc, char **argv)
     return 0;
 }
 
+/* the WebView2 Runtime's standalone installer */
+static int webview2(const char *base, int argc, char **argv)
+{
+    char cl[1024] = "", ev[16];
+    int wv = 0, sys = 0;
+    for (int i = 1; i < argc; i++) {
+        strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " ");
+        wv |= !strcmp(argv[i], "/silent"); sys |= !strcmp(argv[i], "/install");
+    }
+    FILE *f = fopen("C:\\webview2fake.txt", "a");
+    if (f) { fprintf(f, "%s: %s\n", base, cl); fclose(f); }
+    if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
+    if (!wv || !sys) return 3;
+    if (GetEnvironmentVariableA("WV2FAKE_NOKEYS", ev, sizeof ev)) return 0;
+    const char *ver = "150.0.1234.56";
+    HKEY k;
+    const REGSAM view = KEY_WOW64_32KEY;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", 0, NULL, 0,
+                        KEY_WRITE | view, NULL, &k, NULL)) return 4;
+    RegSetValueExA(k, "pv", 0, REG_SZ, (const BYTE *)ver, (DWORD)strlen(ver) + 1);
+    RegCloseKey(k);
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", 0, NULL, 0,
+                        KEY_WRITE | view, NULL, &k, NULL)) return 5;
+    const char *loc = "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application";
+    RegSetValueExA(k, "EBWebView", 0, REG_SZ, (const BYTE *)loc, (DWORD)strlen(loc) + 1);
+    RegCloseKey(k);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "/open")) {
@@ -94,6 +126,7 @@ int main(int argc, char **argv)
     char self[MAX_PATH], src[MAX_PATH], cl[1024] = "";
     GetModuleFileNameA(NULL, self, MAX_PATH);
     const char *base = strrchr(self, '\\') ? strrchr(self, '\\') + 1 : self;
+    if (!_strnicmp(base, "webview2-standalone", 19)) return webview2(base, argc, argv);
     if (!_strnicmp(base, "directx_Jun2010_redist", 22) || !_stricmp(base, "DXSETUP.exe")) {
         FILE *f;
         char ev[16];

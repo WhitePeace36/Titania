@@ -1025,6 +1025,7 @@ it would wait for the prefix lock the install holds).
 | `physx` | NVIDIA PhysX System Software 9.14.0702: PhysXLoader 2.8.4.9 and the engines 2.7.1-2.8.4 (PhysX 2.x games) | `us.download.nvidia.com/Windows/9.14.0702/PhysX-9.14.0702-SystemSoftware.msi`, pinned; NVIDIA Corporation under VeriSign Class 3 Public Primary CA - G5 (compiled in from Microsoft's root list) | `Program Files (x86)\NVIDIA Corporation\PhysX\Common\PhysXLoader{,64}.dll`; `physxloader`, `physxdevice`, `physxupdateloader` (and their `64` names) |
 | `physxlegacy` | PhysX System Software Legacy 9.13.0604: the AGEIA engines 2.3.1-2.8.0 | `.../9.13.0604/PhysX-9.13.0604-SystemSoftware-Legacy.msi`, pinned; the same signer and root | on request only |
 | `xna40` | Microsoft XNA Framework Redistributable 4.0 (4.0.20823.0) | `download.microsoft.com/.../xnafx40_redist.msi`, pinned; Root 2011 | `Software\Microsoft\XNA\Framework\v4.0` `Installed`=1; on request; `needs` `dotnet48` |
+| `webview2` | Microsoft Edge WebView2 Runtime (Evergreen), x64 (serves 32-bit hosts too) | `go.microsoft.com/fwlink/?linkid=2124701` (the standalone EdgeUpdate installer, unpinned: re-checked against where the link leads after a week, EdgeUpdate 1.3.0.0 or newer); Root 2011 | `EdgeUpdate\Clients\{F3017226-...}` `pv` and `ClientState\{F3017226-...}` (32-bit view, `CHK_REGSZ`/`CHK_KEY`); key trigger: WebView2Loader opening `ClientState\{F3017226-...}` |
 
 PhysX 9.14 is the last System Software that is a Windows Installer package (later ones, up to 9.23.1019, use
 NVIDIA's own installer with its services); both packages are one 32-bit package with the 32- and 64-bit loaders
@@ -1043,6 +1044,19 @@ all of it the registry's load, which a program that uses the registry pays anywa
 out an entry whose `needs` this Titania cannot install (one line, no state) and installs what an entry needs
 before it. XNA 4.0's package refuses to install without the .NET Framework 4 (it publishes its
 assemblies into the GAC and runs DirectX setup from a custom action), so it waits for the .NET entry.
+
+WebView2's standalone installer (`MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install`, 32-bit) installs
+EdgeUpdate, whose `/handoff` installs the x64 runtime per machine (Chromium's setup, into
+`Program Files (x86)\Microsoft\EdgeWebView\Application\<version>`) and writes the keys WebView2Loader reads, in the
+32-bit view. EdgeUpdate's service and scheduled tasks are registered but do not run (no Task Scheduler COM, services
+that are not started): no automatic updates; `titania --install-redist webview2` after the weekly re-check brings a
+newer runtime. Its link names no checksum: the cache keeps where the link led (`final=` in the `.meta` file) and a
+re-check that leads to the same URL keeps the cached file. `key_triggers` are registry keys whose absence starts the
+install as a trigger DLL does: `open_key` in `src/registry.cpp` calls `tt_redist_key_missing` (outside the registry
+lock) when a key a program opened is not there; it compares the last path component's length and bytes first, so
+other keys cost almost nothing. The program sees no runtime this time (as on Windows); the background install takes
+about 40 s (1 GB unpacked). `pe_version` reads `RT_VERSION` through the resource directory (the installer keeps it
+behind a 280 MiB payload).
 
 Not entries, and why:
 - OpenAL (`oalinst.exe` 2.0.7.0, signed by Creative Labs under VeriSign's 1996 Class 3 root): the only download

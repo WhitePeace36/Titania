@@ -1,0 +1,97 @@
+#!/bin/sh
+# The webview2 entry of src/redist.cpp without network: a signed stand-in for Microsoft's standalone WebView2 installer
+# (tests/vcredist_fake.c as webview2-standalone.x64.exe) behind a file:// link; the download is checked (test root,
+# signer, EdgeUpdate version floor), cached with where the link led, run with /silent /install, and the keys
+# WebView2Loader reads decide success; the registry-key trigger (WebView2Loader opening ClientState\{...}) starts a
+# background install, also from a 32-bit program. Run from the repository root:
+# tests/redist_webview2.sh [build-dir] [build32-dir]. Prints REDIST WEBVIEW2 OK.
+cd "$(dirname "$0")/.." || exit 1
+B=${1:-build}
+B32=${2:-}
+R=$(cd "$B" && pwd)/titania
+command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
+T=$(mktemp -d "$(cd "$B" && pwd)/redist-webview2.XXXXXX") || exit 1   # scratch prefixes under the build directory
+trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+fails=0
+ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
+sign() { python3 -I tests/authenticode_sign.py "$@"; }
+S=$T/srv; mkdir -p "$S"
+F=$B/tests/vcredist_fake.exe
+sign "$F" "$S/good.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
+sign "$F" "$S/evil.exe" --ca "$T/ca" --subject "/O=Evil Corp/CN=Evil Corp"
+cp "$F" "$S/unsigned.exe"
+python3 -I -c "
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+o = d.find(bytes.fromhex('bd04effe'))
+struct.pack_into('<IIII', d, o + 8, 1 << 16 | 2, 0, 1 << 16 | 2, 0)
+open(sys.argv[2], 'wb').write(d)" "$F" "$T/old_unsigned.exe" && sign "$T/old_unsigned.exe" "$S/old.exe" --ca "$T/ca"   # EdgeUpdate 1.2
+export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
+unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+C=$XDG_CACHE_HOME/titania/redist
+V=150.0.1234.56
+url() { export TITANIA_REDIST_URL_WEBVIEW2_X64="file://$S/$1"; }
+inst() { "$R" --install-redist webview2 "$1" >"$T/out" 2>&1; }
+state() { grep -q "^state=$2\$" "$1/redist-webview2.state"; }
+keys() { grep -qi '^\[Software\\\\Wow6432Node\\\\Microsoft\\\\EdgeUpdate\\\\Clients\\\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}\]' "$1/system.reg" &&
+         grep -q "^\"pv\"=sz:\"$V\"" "$1/system.reg"; }
+ran() { [ -f "$1/drive_c/webview2fake.txt" ]; }
+
+url good.exe; P=$T/p1
+inst "$P"; rc=$?
+ck "install succeeds" '[ $rc -eq 0 ] && grep -q "Edge WebView2 Runtime is installed (x64 150.0.1234)" "$T/out" || { cat "$T/out"; false; }'
+ck "silent command line" 'grep -q "^webview2-standalone.x64.exe: /silent /install " "$P/drive_c/webview2fake.txt"'
+ck "EdgeUpdate keys in the 32-bit view count" 'keys "$P"'
+ck "state and version" 'state "$P" installed && grep -q "^version=x64 150.0.1234$" "$P/redist-webview2.state"'
+ck "cached with where the link led" '[ -f "$C/webview2-standalone.x64.exe" ] && grep -q "^final=file://$S/good.exe$" "$C/webview2-standalone.x64.exe.meta"'
+inst "$P"; rc=$?
+ck "reinstall: already installed" '[ $rc -eq 0 ] && grep -q "x64: 150.0.1234 is already installed" "$T/out" && [ "$(wc -l <"$P/drive_c/webview2fake.txt")" -eq 1 ]'
+out=$("$R" --list-redist "$P" 2>&1)
+ck "--list-redist" 'printf "%s" "$out" | grep -q "^webview2 Microsoft Edge WebView2 Runtime (Evergreen): installed x64 150.0.1234$"'
+# an unpinned link: a cached installer older than a week is kept when the link still leads to the same file
+sed -i 's/^checked=.*/checked=1000/' "$C/webview2-standalone.x64.exe.meta"
+P=$T/p2; inst "$P"; rc=$?
+ck "re-check: the same target" '[ $rc -eq 0 ] && grep -q "still the current one" "$T/out" && ! grep -q "downloading" "$T/out"'
+
+# what is refused: nothing runs
+for c in "evil.exe:the signer is not Microsoft Corporation" "unsigned.exe:it is not signed" "old.exe:version 1.2.0.0, older than 1.3.0.0"; do
+    f=${c%%:*}; msg=${c#*:}
+    rm -rf "$C"; url "$f"; P=$T/bad-$f
+    inst "$P"; rc=$?
+    ck "$f refused" '[ $rc -ne 0 ] && grep -q "$msg" "$T/out" && ! ran "$P" && state "$P" failed && [ ! -e "$C/webview2-standalone.x64.exe" ] || { tail -3 "$T/out"; false; }'
+done
+rm -rf "$C"; url good.exe; P=$T/nokeys
+WV2FAKE_NOKEYS=1 inst "$P"; rc=$?
+ck "exit 0 without the keys is no success" '[ $rc -ne 0 ] && grep -q "not registered in the prefix" "$T/out" && ran "$P"'
+P=$T/exit; VCFAKE_EXIT=7 inst "$P"; rc=$?
+ck "a failing installer" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 7" "$T/out"'
+
+# the registry-key trigger: the loader's ClientState key missing starts a background install, once; other keys do not.
+# The prefixes exist already (a hive, no state): a new one would also get the VC++ runtime from the network.
+old() { mkdir -p "$1"; : >"$1/system.reg"; }
+P=$T/trig; old "$P"
+out=$(TITANIA_PREFIX=$P "$R" "$B/tests/webview2.exe" key 2>&1)
+ck "open fails as on Windows" 'printf "%s" "$out" | grep -q "^KEY 2"'
+ck "trigger notice" 'printf "%s" "$out" | grep -q "installing Microsoft.s Edge WebView2 Runtime into this prefix in the background: the registry key SOFTWARE.*ClientState.{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5} is wanted and not there; the program sees no runtime"'
+i=0; while [ $i -lt 300 ] && ! state "$P" installed 2>/dev/null; do sleep 0.2; i=$((i+1)); done
+ck "background install done" 'state "$P" installed && keys "$P"'
+out=$(TITANIA_PREFIX=$P "$R" "$B/tests/webview2.exe" key 2>&1)
+ck "the key is there now" 'printf "%s" "$out" | grep -q "^KEY 0" && ! printf "%s" "$out" | grep -q "background"'
+P=$T/trig-sub; old "$P"
+out=$(TITANIA_PREFIX=$P "$R" "$B/tests/webview2.exe" key sub 2>&1)
+ck "a key below it is no trigger" 'printf "%s" "$out" | grep -q "^KEY 2" && [ ! -e "$P/redist-webview2.state" ]'
+P=$T/trig-eu; old "$P"; cp "$B/tests/webview2.exe" "$T/MicrosoftEdgeUpdate.exe"   # EdgeUpdate installing it itself
+out=$(TITANIA_PREFIX=$P "$R" "$T/MicrosoftEdgeUpdate.exe" key 2>&1)
+ck "Microsoft's own installer is no trigger" 'printf "%s" "$out" | grep -q "^KEY 2" && [ ! -e "$P/redist-webview2.state" ]'
+P=$T/trig-off; old "$P"
+out=$(TITANIA_VCREDIST=0 TITANIA_PREFIX=$P "$R" "$B/tests/webview2.exe" key 2>&1)
+ck "TITANIA_VCREDIST=0: no trigger" 'printf "%s" "$out" | grep -q "^KEY 2" && [ ! -e "$P/redist-webview2.state" ]'
+# a 32-bit program: the x64 runtime serves it, so it triggers the same install
+if [ -n "$B32" ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/webview2.exe" ]; then
+    P=$T/trig32; old "$P"
+    out=$(TITANIA_PREFIX=$P "$(cd "$B32" && pwd)/titania" "$B32/tests/webview2.exe" key 2>&1)
+    ck "32-bit program triggers the x64 runtime" 'printf "%s" "$out" | grep -q "Edge WebView2 Runtime into this prefix in the background"'
+    i=0; while [ $i -lt 300 ] && ! state "$P" installed 2>/dev/null; do sleep 0.2; i=$((i+1)); done
+    ck "32-bit: installed" 'state "$P" installed && keys "$P"'
+fi
+if [ $fails -eq 0 ]; then echo "REDIST WEBVIEW2 OK"; else echo "$fails failures"; exit 1; fi

@@ -1532,7 +1532,7 @@ bool is_predefined(HANDLE h) { return ((ULONG_PTR)predefined(h) & 0xFFFFFFF0u) =
 /* RegOpenKeyEx/RegCreateKeyEx. A subkey starting with a backslash is ERROR_BAD_PATHNAME (HKCR, a
  * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
  * predefined key itself; a non-volatile key cannot be created below a volatile one. */
-LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false, DWORD sam = 0)
+LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol, DWORD sam)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
@@ -1576,6 +1576,18 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
     *out = new_handle(k, view);
     return ERROR_SUCCESS;
+}
+/* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
+ * that is not there may start that runtime's install; outside the registry lock */
+LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false, DWORD sam = 0)
+{
+    LONG r = open_key_impl(parent, sub, create, out, disp, vol, sam);
+    if (r == ERROR_FILE_NOT_FOUND && !create && sub && *sub) {
+        size_t n = 0;
+        while (sub[n]) n++;
+        if (sub[n - 1] == u'}') tt_redist_key_missing(tt::U8((const WCHAR *)sub).c_str());   /* the triggers end in a {GUID} */
+    }
+    return r;
 }
 
 /* ---- the migration of an existing prefix to two views ----

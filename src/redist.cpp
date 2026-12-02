@@ -256,9 +256,42 @@ std::string pe_version(const std::string &path)
                 if (memcmp(s, ".rsrc", 6)) continue;
                 uint32_t raw = (uint32_t)(s[16] | s[17] << 8 | s[18] << 16 | (uint32_t)s[19] << 24);
                 uint32_t off = (uint32_t)(s[20] | s[21] << 8 | s[22] << 16 | (uint32_t)s[23] << 24);
-                if (raw > (16u << 20)) raw = 16u << 20;
-                std::vector<uint8_t> d(raw);
-                if (pread(fd, d.data(), raw, off) != (ssize_t)raw) break;
+                uint32_t va = (uint32_t)(s[12] | s[13] << 8 | s[14] << 16 | (uint32_t)s[15] << 24);
+                /* the resource directory first: RT_VERSION's data, wherever it is in the section (an EdgeUpdate
+                 * metainstaller keeps it behind a 280 MiB payload); else the first 16 MiB are scanned */
+                std::vector<uint8_t> d;
+                {
+                    uint32_t dn = raw < 65536 ? raw : 65536;
+                    std::vector<uint8_t> dir(dn);
+                    if (dn >= 16 && pread(fd, dir.data(), dn, off) == (ssize_t)dn) {
+                        auto d16 = [&](uint32_t o) { return (uint32_t)(dir[o] | dir[o + 1] << 8); };
+                        auto d32 = [&](uint32_t o) { return d16(o) | d16(o + 2) << 16; };
+                        /* the first entry of a directory matching id (or any when id is ~0), its offset word */
+                        auto first = [&](uint32_t at, uint32_t id, uint32_t *to) {
+                            if ((uint64_t)at + 16 > dn) return false;
+                            uint32_t cnt = d16(at + 12) + d16(at + 14);
+                            for (uint32_t k = 0; k < cnt && (uint64_t)at + 16 + 8 * (k + 1) <= dn; k++) {
+                                uint32_t nm = d32(at + 16 + 8 * k);
+                                if (id == ~0u || nm == id) { *to = d32(at + 16 + 8 * k + 4); return true; }
+                            }
+                            return false;
+                        };
+                        uint32_t t1, t2, t3;
+                        if (first(0, 16, &t1) && (t1 >> 31) && first(t1 & 0x7fffffff, ~0u, &t2) && (t2 >> 31) && first(t2 & 0x7fffffff, ~0u, &t3) &&
+                            !(t3 >> 31) && (uint64_t)t3 + 8 <= dn) {
+                            uint32_t drva = d32(t3), dlen = d32(t3 + 4);
+                            if (drva >= va && drva - va < raw && dlen >= 52 && dlen <= 65536 && (uint64_t)drva - va + dlen <= raw) {
+                                d.resize(dlen);
+                                if (pread(fd, d.data(), dlen, (off_t)off + (drva - va)) != (ssize_t)dlen) d.clear();
+                            }
+                        }
+                    }
+                }
+                if (d.empty()) {
+                    if (raw > (16u << 20)) raw = 16u << 20;
+                    d.resize(raw);
+                    if (pread(fd, d.data(), raw, off) != (ssize_t)raw) break;
+                }
                 for (size_t o = 0; o + 52 <= d.size(); o += 4) {
                     if (d[o] != 0xBD || d[o + 1] != 0x04 || d[o + 2] != 0xEF || d[o + 3] != 0xFE) continue;
                     auto w = [&](size_t q) { return (unsigned)(d[q] | d[q + 1] << 8); };
@@ -475,8 +508,10 @@ const Root ROOTS[] = {
  *             first such check's file version is the installed version
  *   CHK_KEY   a = a key under HKLM that must exist (a COM class's InprocServer32)
  *   CHK_PATH  a = a file below C:\ ("program files (x86)/nvidia corporation/physx/common/physxloader.dll"; any case)
+ *   CHK_REGSZ a = key under HKLM (either registry view), b = a string value that must not be empty: the installed
+ *             version (EdgeUpdate's Clients\{app} "pv")
  * A registry key of the x86 architecture counts in either registry view (see reg_view32). */
-enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER, CHK_KEY, CHK_PATH };
+enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER, CHK_KEY, CHK_PATH, CHK_REGSZ };
 struct Check { CheckKind kind; const char *a, *b; };
 struct Source { const char *url, *sha256; };   /* sha256: NULL for a link whose target changes */
 
@@ -508,6 +543,12 @@ struct Entry {
                                         that are the entry's: activation prefers its registered server over a builtin, and
                                         asking for one that is not registered starts the install, as a trigger DLL does */
     const char *needs = nullptr;  /* ids (space separated) of entries that must be installed in the prefix first */
+    bool any_bitness = false;   /* the one 64-bit installer (src[0]) serves programs of both bitnesses (WebView2: the
+                                   x64 runtime hosts 32-bit programs too); checked once, for x64 */
+    const char *key_triggers = nullptr;   /* registry keys (lowercase, below HKLM/HKCU, either view; space separated)
+                                             a program looks for the runtime with: opening one that is not there
+                                             starts the install in the background, as a running program's
+                                             LoadLibrary of a trigger DLL does */
 };
 
 const Entry ENTRIES[] = {
@@ -639,6 +680,21 @@ const Entry ENTRIES[] = {
       ROOT_MS_2011, "/O=Microsoft Corporation", nullptr, "/qn /norestart", "/l*v", false, false,
       { { CHK_REG, "software\\microsoft\\xna\\framework\\v4.0", "Installed" } },
       "xna40", "redist-xna40", "XNA games cannot run without it", "titania --install-redist xna40", nullptr, false, nullptr, nullptr, nullptr, "dotnet48" },
+    /* Microsoft Edge WebView2 Runtime (Evergreen): the official standalone installer, an EdgeUpdate metainstaller
+     * (32-bit, Microsoft-signed) behind Microsoft's link to the current build; the link names no checksum, so the
+     * cached installer is re-checked against the link's target after a week and must be EdgeUpdate 1.3.x or newer.
+     * It installs EdgeUpdate and, through it, the x64 runtime per machine (it serves 32-bit programs too), which
+     * writes what WebView2Loader looks for (EdgeUpdate\Clients and ClientState\{F3017226-...} in the 32-bit view).
+     * EdgeUpdate's update service and scheduled tasks do not run here: no automatic updates. A program asking
+     * WebView2Loader for the runtime (the loader opens ClientState\{F3017226-...}) starts the install. */
+    { "webview2", "Microsoft Edge WebView2 Runtime (Evergreen)", "the Microsoft Edge WebView2 Runtime", "Microsoft's Edge WebView2 Runtime", nullptr,
+      { { "https://go.microsoft.com/fwlink/?linkid=2124701", nullptr }, { nullptr, nullptr } },
+      ROOT_MS_2011, "/O=Microsoft Corporation", nullptr, "/silent /install", nullptr, false, false,
+      { { CHK_REGSZ, "software\\microsoft\\edgeupdate\\clients\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", "pv" },
+        { CHK_KEY, "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", nullptr } },
+      "webview2-standalone", "redist-webview2", "Programs that need WebView2 report that the runtime is missing",
+      "titania --install-redist webview2", "1.3.0.0", false, nullptr, nullptr, nullptr, nullptr, true,
+      "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -805,7 +861,8 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         return true;
     };
     auto touch_meta = [&]() {
-        std::string m = "sha256=" + kv_get(meta, "sha256") + "\nversion=" + kv_get(meta, "version") + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\n";
+        std::string m = "sha256=" + kv_get(meta, "sha256") + "\nversion=" + kv_get(meta, "version") + "\nchecked=" + std::to_string(now) + "\nurl=" + url +
+                        "\nfinal=" + kv_get(meta, "final") + "\n";
         write_atomic(metaf, m);
     };
     /* a pinned file cannot have a newer build: the cached copy is the one, whatever its age */
@@ -830,7 +887,9 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         if (rc != 0) {
             if (use_cache(", not re-checked: Microsoft's site is unreachable")) return true;
             cached = false;
-        } else if (!latest.empty() && latest == kv_get(meta, "sha256")) {
+        } else if ((!latest.empty() && latest == kv_get(meta, "sha256")) ||
+                   /* a link whose target names no checksum (WebView2: a per-build directory): the same target */
+                   (latest.empty() && !eff.empty() && eff == kv_get(meta, "final"))) {
             touch_meta();
             if (use_cache(", still the current one")) return true;
             cached = false;   /* thrown away: fetch it again */
@@ -839,8 +898,9 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + inst_ext(e, ai) + ".part-" + std::to_string(getpid());
     out.say("%s: downloading %s", arch, url.c_str());
     std::vector<std::string> a = curl_base(url_overridden(e, ai));
-    a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, "--url", url });
-    RunOpts o; o.timeout = 30 * 60;
+    a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, "-w", "%{url_effective}", "--url", url });
+    std::string final_url;   /* where the link led: an unpinned entry is re-checked against it */
+    RunOpts o; o.timeout = 30 * 60; o.capture = &final_url;
     if (out.log) { o.out_fd = fileno(out.log); o.err_inherit = out.fg; }
     int rc = run(a, o);
     if (rc != 0) {
@@ -862,7 +922,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         return false;
     }
     if (rename(tmp.c_str(), file.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
-    write_atomic(metaf, "sha256=" + sum + "\nversion=" + ver + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\n");
+    write_atomic(metaf, "sha256=" + sum + "\nversion=" + ver + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\nfinal=" + final_url + "\n");
     inst.path = file; inst.version = ver; inst.sha256 = sum; inst.from_cache = false;
     const char *who = strstr(e.signer, "/O=") == e.signer ? e.signer + 3 : e.signer;
     out.say("%s: signature OK (%s), version %s, cached in %s", arch, who, ver.c_str(), dir.c_str());
@@ -912,6 +972,30 @@ bool reg_has_key(const std::string &reg, const std::string &key)
         p = e + 1;
     }
     return false;
+}
+/* the string value `name` of HKLM\<key> in <prefix>/system.reg as stored, "" when there is none (or it is empty) */
+std::string reg_string(const std::string &reg, const std::string &key, const char *name)
+{
+    std::string want = "[";
+    for (char c : key) { want += c; if (c == '\\') want += c; }
+    want += "] ";
+    std::string vn = std::string("\"") + name + "\"=sz:\"";
+    for (size_t p = 0; p < reg.size();) {
+        size_t e = reg.find('\n', p);
+        if (e == std::string::npos) e = reg.size();
+        if (!strncasecmp(reg.c_str() + p, want.c_str(), want.size())) {
+            for (size_t q = e + 1; q < reg.size() && reg[q] != '[';) {
+                size_t qe = reg.find('\n', q);
+                if (qe == std::string::npos) qe = reg.size();
+                if (qe - q > vn.size() + 1 && !strncasecmp(reg.c_str() + q, vn.c_str(), vn.size()) && reg[qe - 1] == '"')
+                    return reg.substr(q + vn.size(), qe - 1 - q - vn.size());
+                q = qe + 1;
+            }
+            return "";
+        }
+        p = e + 1;
+    }
+    return "";
 }
 /* where a 32-bit program's HKLM\<key> is stored in a registry with WOW64 views, as on Windows:
  * Software\Classes\X in Software\Classes\Wow6432Node\X, the rest of Software\X in Software\Wow6432Node\X */
@@ -1009,7 +1093,13 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             if (version.empty()) version = v;
         } else if (c.kind == CHK_KEY) {
             if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
-            if (!reg_has_key(reg, c.a) && !(ai == 1 && reg_has_key(reg, reg_view32(c.a)))) return false;
+            if (!reg_has_key(reg, c.a) && !((ai == 1 || e.any_bitness) && reg_has_key(reg, reg_view32(c.a)))) return false;
+        } else if (c.kind == CHK_REGSZ) {   /* either view: Chromium's setup writes EdgeUpdate's keys to the 32-bit one */
+            if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
+            std::string v = reg_string(reg, c.a, c.b);
+            if (v.empty()) v = reg_string(reg, reg_view32(c.a), c.b);
+            if (v.empty()) return false;
+            if (version.empty()) version = v;
         } else if (c.kind == CHK_SXS) {
             std::string v = sxs_installed(prefix, ARCHS[ai], c.a, c.b);
             if (v.empty() || (e.version && version_cmp(v, e.version) < 0)) return false;
@@ -1421,7 +1511,7 @@ int tt_redist_is_trigger(const char *lname)
  * prefixes (a day later, five attempts at most). */
 namespace {
 /* does the entry install anything for this process's architecture (DirectX: one 32-bit package for both) */
-bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.src[sizeof(void *) == 8 ? 0 : 1].url; }
+bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.any_bitness ? e.src[0].url : e.src[sizeof(void *) == 8 ? 0 : 1].url; }
 /* the entry asked for (a trigger DLL or one of its COM classes) is missing: see tt_redist_dll_missing;
  * what: "msxml4.dll", "the COM class Msxml2.XMLHTTP.4.0" */
 int entry_missing(const Entry *e, const std::string &what, int has_builtin, int may_block)
@@ -1453,8 +1543,10 @@ int entry_missing(const Entry *e, const std::string &what, int has_builtin, int 
         if (running) return 0;
         s.state = "pending"; s.time = now;   /* other processes starting now do not start a job as well */
         save_state(*e, p, s);
+        bool key = !what.compare(0, 17, "the registry key ");
         std::string n = std::string("installing ") + e->poss + " into this prefix in the background: " + what +
-                        " is wanted and not there" + (has_builtin ? "" : "; loading it fails until the install is done") +
+                        " is wanted and not there" + (has_builtin ? "" : key ? "; the program sees no runtime until the install is done" :
+                                                                       "; loading it fails until the install is done") +
                         " (TITANIA_VCREDIST=0 turns this off)";
         spawn_job(*e, p, n.c_str());
         return 0;
@@ -1515,6 +1607,50 @@ int tt_redist_class(const char *lname, int op, int has_builtin)
     if (has_builtin) __atomic_store_n(&class_builtin[e - ENTRIES], 1, __ATOMIC_RELEASE);
     if (op == REDIST_CLASS_MISSING) entry_missing(e, std::string("the COM class ") + lname, has_builtin, 0);
     return 1;
+}
+
+/* The registry (src/registry.cpp) did not find a key a program opened: `path` is the subkey as given (UTF-8, below
+ * HKLM or HKCU, either view). When an entry lists it as a key trigger (WebView2Loader looking for the WebView2
+ * runtime), the install starts in the background, once per process and entry, as a running program's LoadLibrary
+ * of a trigger DLL does; the open fails as on Windows. Cheap for every other key: one comparison of the last
+ * component's length and a few bytes before anything else. */
+void tt_redist_key_missing(const char *path)
+{
+    if (!path) return;
+    /* Microsoft's own installers and the runtime look for these keys while they install or run it: a second install
+     * beside theirs helps nobody (EdgeUpdate, MicrosoftEdgeWebview2Setup.exe, MicrosoftEdgeWebView2RuntimeInstaller*.exe,
+     * MicrosoftEdge_X64_*.exe, msedgewebview2.exe) */
+    if (tt_main_module && (!strncmp(tt_main_module->name, "microsoftedge", 13) || !strncmp(tt_main_module->name, "msedge", 6))) return;
+    size_t n = strlen(path);
+    for (const Entry &c : ENTRIES) {
+        for (const char *t = c.key_triggers; t && *t;) {
+            const char *sp = strchr(t, ' ');
+            size_t tn = sp ? (size_t)(sp - t) : strlen(t);
+            const char *last = (const char *)memrchr(t, '\\', tn);
+            size_t ln = last ? tn - (size_t)(last + 1 - t) : tn;
+            /* the last component first: most keys end differently */
+            if (n >= ln && !strncasecmp(path + n - ln, t + tn - ln, ln)) {
+                /* the whole path without WOW6432Node and leading backslashes, then a suffix match at a component */
+                std::string k;
+                for (const char *p = path; *p;) {
+                    while (*p == '\\') p++;
+                    const char *e = strchr(p, '\\');
+                    size_t cn = e ? (size_t)(e - p) : strlen(p);
+                    if (cn && !(cn == 11 && !strncasecmp(p, "wow6432node", 11))) {
+                        if (!k.empty()) k += '\\';
+                        for (size_t i = 0; i < cn; i++) k += (char)tolower((unsigned char)p[i]);
+                    }
+                    p += cn;
+                }
+                std::string want(t, tn);
+                if (k == want || (k.size() > tn && k[k.size() - tn - 1] == '\\' && !k.compare(k.size() - tn, tn, want))) {
+                    entry_missing(&c, "the registry key " + std::string(path), 0, 0);
+                    return;
+                }
+            }
+            t = sp ? sp + 1 : nullptr;
+        }
+    }
 }
 
 /* lname and other (lowercase, no extension) are DLLs of the same redistributable */
