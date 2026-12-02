@@ -31,6 +31,7 @@
 #include <libxslt/extra.h>
 #include <libxslt/security.h>
 #include <libxslt/xsltutils.h>
+#include <libxslt/xsltconfig.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <stdarg.h>
@@ -1440,12 +1441,18 @@ static xmlDocPtr xslt_loader(const xmlChar *uri, xmlDictPtr dict, int options, v
     if (!f) return NULL;
     return parse_external(read_all(f), (const char *)uri, dict, options, run->pol);
 }
+enum { XSLT_MIN_VERSION = 10134 };   /* 1.1.34 */
+static_assert(LIBXSLT_VERSION >= XSLT_MIN_VERSION, "libxslt headers older than the minimum");
 static bool xslt_load()
 {
     if (xslt.tried) return xslt.ok;
     xslt.tried = true;
     void *h = dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!h) return false;
+    /* the structure fields read below (maxTemplateDepth, state, errors, the xsl:output fields) are laid out
+     * as in the build host's headers since 1.1.34; an older library is not used (transforms: E_NOTIMPL) */
+    const int *ver = (const int *)dlsym(h, "xsltLibxsltVersion");
+    if (!ver || *ver < XSLT_MIN_VERSION) { tt_log("msxml: libxslt %d is older than %d, XSLT is not available\n", ver ? *ver : 0, XSLT_MIN_VERSION); dlclose(h); return false; }
 #define XS(f, n) if (!(*(void **)&xslt.f = dlsym(h, #n))) return false;
     XS(parse_doc, xsltParseStylesheetDoc) XS(free_style, xsltFreeStylesheet) XS(new_ctxt, xsltNewTransformContext)
     XS(free_ctxt, xsltFreeTransformContext) XS(apply, xsltApplyStylesheetUser) XS(eval_params, xsltEvalUserParams)
