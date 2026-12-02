@@ -47,35 +47,64 @@ template <class C> int ordinal_cmp(const C *a, const C *b, int n, bool ci)
     return 0;
 }
 template <class C> bool ceq(C a, C b, bool ci) { return ci ? upc(a) == upc(b) : a == b; }
-/* StrChrA & co. take a WORD: a double-byte character when its low byte is a DBCS lead byte,
- * otherwise only the low byte counts (Windows compares through CompareStringA on the LOBYTE).
- * The ANSI code page is UTF-8, which has no lead bytes, so it is always the low byte: a char
- * that was sign-extended on the way ((char)0xE9 -> 0xFFE9) still matches. */
-inline unsigned ansi_char(unsigned c) { return c & 0xFF; }
+/* StrChrA & co. walk ANSI strings by character: a DBCS lead byte and its trail are one character,
+ * read as a WORD (lead | trail << 8, the bytes as they lie in memory) as Windows' shlwapi does. The
+ * WORD a caller passes is a double-byte character when its low byte is a lead byte, otherwise only
+ * the low byte counts (a sign-extended char, (char)0xE9 -> 0xFFE9, still matches). Case-insensitive
+ * forms fold single-byte characters with the ANSI code page's case pairs (CompareStringA with
+ * NORM_IGNORECASE: 1252 a-umlaut matches A-umlaut); double-byte characters compare exactly.
+ * (bug: the bytes were compared one by one: a trail byte matched a single-byte character, 0x5C in
+ * Shift-JIS "SO" (83 5C) was found as a backslash.) */
+inline unsigned ch_at(const WCHAR *p, int *n) { *n = 1; return *p; }
+inline unsigned ch_at(const char *p, int *n)
+{
+    unsigned char b = (unsigned char)*p;
+    if (b >= 0x80 && p[1] && tt_acp_lead(b)) { *n = 2; return b | (unsigned)(unsigned char)p[1] << 8; }
+    *n = 1; return b;
+}
+inline unsigned ansi_char(unsigned c) { return tt_acp_lead((unsigned char)c) ? c & 0xFFFF : c & 0xFF; }
+template <class C> unsigned fold(unsigned c, bool ci)
+{
+    if (!ci) return c;
+    if constexpr (sizeof(C) == 2) return upc((WCHAR)c);
+    else return c < 0x100 ? tt_acp_upper((unsigned char)c) : c;
+}
 template <class C> C *chr(const C *s, unsigned c, bool ci, size_t max = (size_t)-1)
 {
     if (!s || bad_ptr(s)) return nullptr;
     if (sizeof(C) == 1) c = ansi_char(c);
-    for (size_t i = 0; i < max && s[i]; i++) if (ceq(s[i], (C)c, ci)) return (C *)s + i;
+    c = fold<C>(c, ci);
+    int n;
+    for (size_t i = 0; i < max && s[i]; i += (size_t)n) if (fold<C>(ch_at(s + i, &n), ci) == c) return (C *)s + i;
     return nullptr;
 }
 template <class C> C *rchr(const C *s, const C *end, unsigned c, bool ci)
 {
     if (!s || bad_ptr(s)) return nullptr;
     if (sizeof(C) == 1) c = ansi_char(c);
+    c = fold<C>(c, ci);
     if (!end) end = s + slen(s);
-    C *r = nullptr;
-    for (; s < end && *s; s++) if (ceq(*s, (C)c, ci)) r = (C *)s;
+    C *r = nullptr; int n;
+    for (; s < end && *s; s += n) if (fold<C>(ch_at(s, &n), ci) == c) r = (C *)s;
     return r;
+}
+/* find matches at p (character by character) */
+template <class C> bool match_at(const C *p, const C *find, bool ci)
+{
+    while (*find) {
+        int a, b;
+        if (!*p || fold<C>(ch_at(p, &a), ci) != fold<C>(ch_at(find, &b), ci)) return false;
+        p += a; find += b;
+    }
+    return true;
 }
 template <class C> C *str_str(const C *s, const C *find, bool ci, size_t max = (size_t)-1)
 {
     if (!s || !find || !*find || bad_ptr(s) || bad_ptr(find)) return nullptr;
-    size_t n = slen(find);
-    for (size_t i = 0; i < max && s[i]; i++) {
-        size_t k = 0;
-        while (k < n && s[i + k] && ceq(s[i + k], find[k], ci)) k++;   /* max bounds the start only */
-        if (k == n) return (C *)s + i;
+    int n;
+    for (size_t i = 0; i < max && s[i]; i += (size_t)n) {   /* max bounds the start only */
+        ch_at(s + i, &n);
+        if (match_at(s + i, find, ci)) return (C *)s + i;
     }
     return nullptr;
 }
@@ -84,30 +113,29 @@ template <class C> C *rstr(const C *s, const C *end, const C *find)
 {
     if (!s || !find || !*find) return nullptr;
     if (!end) end = s + slen(s);
-    size_t n = slen(find);
-    C *r = nullptr;
-    for (const C *p = s; p < end && *p; p++) {
-        size_t k = 0;
-        while (k < n && p[k] && ceq(p[k], find[k], true)) k++;
-        if (k == n) r = (C *)p;
-    }
+    C *r = nullptr; int n;
+    for (const C *p = s; p < end && *p; p += n) { ch_at(p, &n); if (match_at(p, find, true)) r = (C *)p; }
     return r;
+}
+/* the character at p is one of set's */
+template <class C> bool in_set(const C *p, const C *set, bool ci)
+{
+    int n; unsigned c = fold<C>(ch_at(p, &n), ci);
+    for (const C *t = set; *t; t += n) if (fold<C>(ch_at(t, &n), ci) == c) return true;
+    return false;
 }
 template <class C> int spn(const C *s, const C *set, bool ci, bool in)
 {
     if (!s || !set) return 0;
-    int n = 0;
-    for (; s[n]; n++) {
-        bool found = false;
-        for (const C *t = set; *t; t++) if (ceq(s[n], *t, ci)) { found = true; break; }
-        if (found != in) break;
-    }
-    return n;
+    const C *p = s; int n;
+    for (; *p; p += n) { ch_at(p, &n); if (in_set(p, set, ci) != in) break; }
+    return (int)(p - s);
 }
 template <class C> C *pbrk(const C *s, const C *set)
 {
     if (!s || !set) return nullptr;
-    for (; *s; s++) for (const C *t = set; *t; t++) if (*s == *t) return (C *)s;
+    int n;
+    for (; *s; s += n) { ch_at(s, &n); if (in_set(s, set, false)) return (C *)s; }
     return nullptr;
 }
 /* StrCpyN: at most n-1 characters and a NUL; StrCpyNX returns the NUL's address */
@@ -130,10 +158,11 @@ template <class C> C *dup(const C *s)
 template <class C> BOOL trim(C *s, const C *set)
 {
     if (!s || !set || !*set) return FALSE;
-    auto in = [&](C c) { for (const C *t = set; *t; t++) if (*t == c) return true; return false; };
-    size_t n = slen(s), b = 0, e = n;
-    while (b < n && in(s[b])) b++;
-    while (e > b && in(s[e - 1])) e--;
+    size_t n = slen(s), b = 0, e;
+    int k;
+    while (b < n && in_set(s + b, set, false)) { ch_at(s + b, &k); b += (size_t)k; }
+    e = b;   /* the end of the last character not in set (by character: a trail byte is no match) */
+    for (size_t i = b; i < n; i += (size_t)k) { ch_at(s + i, &k); if (!in_set(s + i, set, false)) e = i + (size_t)k; }
     if (b == 0 && e == n) return FALSE;
     for (size_t i = 0; i < e - b; i++) s[i] = s[b + i];
     s[e - b] = 0;
@@ -311,7 +340,7 @@ static WINAPI int tt_StrCmpNICW(const WCHAR *a, const WCHAR *b, int n) { return 
 static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int n) { return a && b && !locale_cmp(a, b, n, !cs); }
 static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return a && b && !locale_cmp(a, b, n, !cs); }
 /* ChrCmpI: FALSE when the characters match */
-static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { return upc((char)ansi_char(a)) != upc((char)ansi_char(b)); }   /* low bytes (see ansi_char) */
+static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { return fold<char>(ansi_char(a), true) != fold<char>(ansi_char(b), true); }   /* see ansi_char */
 static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { return upc(a) != upc(b); }
 
 static WINAPI char *tt_StrChrA(const char *s, WORD c) { return chr(s, c, false); }
