@@ -1,0 +1,2058 @@
+/*
+ * usp10.dll (Uniscribe): itemization, bidi levels, shaping, placement, drawing, caret positions
+ * and line breaks of Unicode text, plus the ScriptString* convenience layer on top.
+ *
+ *  - Itemization (ScriptItemize/ScriptItemizeOpenType): Uniscribe's script classes (one per Unicode
+ *    block, with separate numeric/punctuation/control/space classes), bidi levels from ICU's UAX #9
+ *    implementation when the caller passes SCRIPT_CONTROL and SCRIPT_STATE, and the item splitting
+ *    rules Windows applies (spaces join the previous item, neutrals between numbers, joiners).
+ *  - Shaping (ScriptShape/ScriptShapeOpenType): HarfBuzz when the host has it (loaded at run time,
+ *    so complex scripts, Arabic joining, Indic reordering, ligatures and OpenType features work);
+ *    without it the font's cmap, mirroring for RTL runs and Arabic presentation forms from ICU.
+ *    Glyphs come out in visual order for RTL runs (unless fLogicalOrder); pwLogClust points to the
+ *    first glyph of a cluster in LTR runs and to its rightmost glyph in RTL runs, as on Windows.
+ *  - Placement (ScriptPlace/ScriptPlaceOpenType): GDI's hinted ABC widths of the glyphs plus the
+ *    GPOS kerning and mark offsets HarfBuzz computed for the run.
+ *  - SCRIPT_CACHE: one shared, reference-counted cache per realized font (LOGFONT + metrics). It
+ *    keeps the font's layout tables (copied with GetFontData), so shaping works without a DC once
+ *    the cache exists; glyph widths are cached per glyph, and a NULL hdc with data missing returns
+ *    E_PENDING like Windows.
+ *  - Caret and hit testing (ScriptCPtoX/ScriptXtoCP/ScriptGetLogicalWidths), justification,
+ *    ScriptBreak (ICU character, word and line boundaries), digit substitution, OpenType tag
+ *    queries (GSUB/GPOS script, language and feature lists), ScriptLayout (UAX #9 rule L2).
+ */
+#include "titania.h"
+#include "com.h"
+#include "ui.h"
+#include <dlfcn.h>
+#include <math.h>
+#include <algorithm>
+#include <vector>
+#include <unordered_map>
+#define U_SHOW_CPLUSPLUS_API 0
+#define U_HIDE_OBSOLETE_UTF_OLD_H 1
+#include <unicode/uchar.h>
+#include <unicode/ubidi.h>
+#include <unicode/ubrk.h>
+#include <unicode/ushape.h>
+#if __has_include(<harfbuzz/hb.h>)
+#include <harfbuzz/hb.h>
+#include <harfbuzz/hb-ot.h>
+#define USP_HB 1
+#endif
+
+/* ---- the SDK structures (layouts as in usp10.h) */
+struct SCRIPT_CONTROL_ { DWORD uDefaultLanguage : 16, fContextDigits : 1, fInvertPreBoundDir : 1, fInvertPostBoundDir : 1, fLinkStringBefore : 1,
+    fLinkStringAfter : 1, fNeutralOverride : 1, fNumericOverride : 1, fLegacyBidiClass : 1, fMergeNeutralItems : 1, fUseStandardBidi : 1, fReserved : 6; };
+struct SCRIPT_STATE_ { WORD uBidiLevel : 5, fOverrideDirection : 1, fInhibitSymSwap : 1, fCharShape : 1, fDigitSubstitute : 1, fInhibitLigate : 1,
+    fDisplayZWG : 1, fArabicNumContext : 1, fGcpClusters : 1, fReserved : 1, fEngineReserved : 2; };
+struct SCRIPT_ANALYSIS_ { WORD eScript : 10, fRTL : 1, fLayoutRTL : 1, fLinkBefore : 1, fLinkAfter : 1, fLogicalOrder : 1, fNoGlyphIndex : 1; SCRIPT_STATE_ s; };
+struct SCRIPT_ITEM_ { int iCharPos; SCRIPT_ANALYSIS_ a; };
+struct SCRIPT_VISATTR_ { WORD uJustification : 4, fClusterStart : 1, fDiacritic : 1, fZeroWidth : 1, fReserved : 1, fShapeReserved : 8; };
+struct GOFFSET_ { LONG du, dv; };
+struct SCRIPT_LOGATTR_ { BYTE fSoftBreak : 1, fWhiteSpace : 1, fCharStop : 1, fWordStop : 1, fInvalid : 1, fReserved : 3; };
+struct SCRIPT_PROPERTIES_ { DWORD langid : 16, fNumeric : 1, fComplex : 1, fNeedsWordBreaking : 1, fNeedsCaretInfo : 1, bCharSet : 8, fControl : 1,
+    fPrivateUseArea : 1, fNeedsCharacterJustify : 1, fInvalidGlyph : 1, fInvalidLogAttr : 1, fCDM : 1, fAmbiguousCharSet : 1, fClusterSizeVaries : 1, fRejectInvalid : 1; };
+struct SCRIPT_FONTPROPERTIES_ { int cBytes; WORD wgBlank, wgDefault, wgInvalid, wgKashida; int iKashidaWidth; };
+struct SCRIPT_TABDEF_ { int cTabStops, iScale; int *pTabStops; int iTabOrigin; };
+struct SCRIPT_DIGITSUBSTITUTE_ { DWORD NationalDigitLanguage : 16, TraditionalDigitLanguage : 16, DigitSubstitute : 8; DWORD dwReserved; };
+struct OPENTYPE_FEATURE_RECORD_ { ULONG tagFeature; LONG lParameter; };
+struct TEXTRANGE_PROPERTIES_ { OPENTYPE_FEATURE_RECORD_ *potfRecords; int cotfRecords; };
+struct SCRIPT_CHARPROP_ { WORD fCanGlyphAlone : 1, reserved : 15; };
+struct SCRIPT_GLYPHPROP_ { SCRIPT_VISATTR_ sva; WORD reserved; };
+struct ABC_ { int abcA; UINT abcB; int abcC; };
+static_assert(sizeof(SCRIPT_CONTROL_) == 4 && sizeof(SCRIPT_STATE_) == 2 && sizeof(SCRIPT_ANALYSIS_) == 4 && sizeof(SCRIPT_ITEM_) == 8, "usp10 layout");
+static_assert(sizeof(SCRIPT_VISATTR_) == 2 && sizeof(SCRIPT_LOGATTR_) == 1 && sizeof(SCRIPT_PROPERTIES_) == 8 && sizeof(SCRIPT_DIGITSUBSTITUTE_) == 12, "usp10 layout");
+static_assert(sizeof(SCRIPT_GLYPHPROP_) == 4 && sizeof(SCRIPT_CHARPROP_) == 2 && sizeof(SCRIPT_FONTPROPERTIES_) == 16, "usp10 layout");
+
+using tt_ui::TEXTMETRICW_;
+#define E_PENDING_ ((HRESULT)0x8000000A)
+#define E_FAIL_ ((HRESULT)0x80004005)
+#define USP_E_SCRIPT_NOT_IN_FONT ((HRESULT)0x80040200)
+#define SCRIPT_JUSTIFY_NONE 0
+#define SCRIPT_JUSTIFY_ARABIC_BLANK 1
+#define SCRIPT_JUSTIFY_CHARACTER 2
+#define SCRIPT_JUSTIFY_BLANK 4
+#define SCRIPT_JUSTIFY_ARABIC_NORMAL 7
+#define SCRIPT_JUSTIFY_ARABIC_KASHIDA 8
+#define SSA_PASSWORD 0x1
+#define SSA_TAB 0x2
+#define SSA_CLIP 0x4
+#define SSA_FIT 0x8
+#define SSA_DZWG 0x10
+#define SSA_FALLBACK 0x20
+#define SSA_BREAK 0x40
+#define SSA_GLYPHS 0x80
+#define SSA_RTL 0x100
+#define SSA_LINK 0x1000
+#define SSA_LAYOUTRTL 0x20000000
+
+namespace {
+constexpr ULONG TAG(char a, char b, char c, char d) { return (ULONG)(BYTE)a | (ULONG)(BYTE)b << 8 | (ULONG)(BYTE)c << 16 | (ULONG)(BYTE)d << 24; }
+
+/* ---- Uniscribe's script classes: the SCRIPT_ANALYSIS eScript values and their SCRIPT_PROPERTIES.
+ * flags: 1 numeric, 2 complex, 4 word breaking, 8 caret info, 0x10 control, 0x20 private use,
+ * 0x40 character justify, 0x80 invalid glyph, 0x100 invalid logattr, 0x200 CDM, 0x400 ambiguous
+ * charset, 0x800 cluster size varies, 0x1000 reject invalid. dir: 1 fRTL, 2 fLayoutRTL. */
+struct script_info { ULONG tag; BYTE langid; BYTE charset; WORD flags; BYTE dir; };
+const script_info scripts[] = {
+    { 0,                     0x00,   0, 0x0000, 0 },   /* 0 Undefined */
+    { TAG('l','a','t','n'),  0x09,   0, 0x0400, 0 },   /* 1 Latin */
+    { 0,                     0x00,   0, 0x0000, 0 },   /* 2 CR (spaces) */
+    { 0,                     0x09,   0, 0x0001, 0 },   /* 3 Numeric */
+    { 0,                     0x09,   0, 0x0412, 0 },   /* 4 Control */
+    { 0,                     0x00,   0, 0x0000, 0 },   /* 5 Punctuation */
+    { TAG('a','r','a','b'),  0x01, 178, 0x0c02, 3 },   /* 6 Arabic */
+    { TAG('a','r','a','b'),  0x01, 178, 0x0403, 2 },   /* 7 Arabic_Numeric */
+    { TAG('h','e','b','r'),  0x0d, 177, 0x000a, 3 },   /* 8 Hebrew */
+    { TAG('s','y','r','c'),  0x5a,   1, 0x0902, 3 },   /* 9 Syriac */
+    { TAG('a','r','a','b'),  0x29, 178, 0x0003, 2 },   /* 10 Persian */
+    { TAG('t','h','a','a'),  0x65,   1, 0x000a, 3 },   /* 11 Thaana */
+    { TAG('g','r','e','k'),  0x08, 161, 0x0000, 0 },   /* 12 Greek */
+    { TAG('c','y','r','l'),  0x19, 204, 0x0000, 0 },   /* 13 Cyrillic */
+    { TAG('a','r','m','n'),  0x2b,   0, 0x0400, 0 },   /* 14 Armenian */
+    { TAG('g','e','o','r'),  0x37,   0, 0x0400, 0 },   /* 15 Georgian */
+    { TAG('s','i','n','h'),  0x5b,   1, 0x000a, 0 },   /* 16 Sinhala */
+    { TAG('t','i','b','t'),  0x51,   1, 0x014e, 0 },   /* 17 Tibetan */
+    { TAG('t','i','b','t'),  0x51,   1, 0x0003, 0 },   /* 18 Tibetan_Numeric */
+    { TAG('p','h','a','g'),  0x50,   1, 0x0002, 0 },   /* 19 Phags_pa */
+    { TAG('t','h','a','i'),  0x1e, 222, 0x114e, 0 },   /* 20 Thai */
+    { TAG('t','h','a','i'),  0x1e, 222, 0x0003, 0 },   /* 21 Thai_Numeric */
+    { TAG('l','a','o',' '),  0x54,   1, 0x014e, 0 },   /* 22 Lao */
+    { TAG('l','a','o',' '),  0x54,   1, 0x0003, 0 },   /* 23 Lao_Numeric */
+    { TAG('d','e','v','a'),  0x39,   1, 0x010a, 0 },   /* 24 Devanagari */
+    { TAG('d','e','v','a'),  0x39,   1, 0x0003, 0 },   /* 25 Devanagari_Numeric */
+    { TAG('b','e','n','g'),  0x45,   1, 0x010a, 0 },   /* 26 Bengali */
+    { TAG('b','e','n','g'),  0x45,   1, 0x0003, 0 },   /* 27 Bengali_Numeric */
+    { TAG('b','e','n','g'),  0x45,   1, 0x0002, 0 },   /* 28 Bengali_Currency */
+    { TAG('g','u','r','u'),  0x46,   1, 0x010a, 0 },   /* 29 Gurmukhi */
+    { TAG('g','u','r','u'),  0x46,   1, 0x0003, 0 },   /* 30 Gurmukhi_Numeric */
+    { TAG('g','u','j','r'),  0x47,   1, 0x010a, 0 },   /* 31 Gujarati */
+    { TAG('g','u','j','r'),  0x47,   1, 0x0003, 0 },   /* 32 Gujarati_Numeric */
+    { TAG('g','u','j','r'),  0x47,   1, 0x0002, 0 },   /* 33 Gujarati_Currency */
+    { TAG('o','r','y','a'),  0x48,   1, 0x010a, 0 },   /* 34 Oriya */
+    { TAG('o','r','y','a'),  0x48,   1, 0x0003, 0 },   /* 35 Oriya_Numeric */
+    { TAG('t','a','m','l'),  0x49,   1, 0x010a, 0 },   /* 36 Tamil */
+    { TAG('t','a','m','l'),  0x49,   1, 0x0003, 0 },   /* 37 Tamil_Numeric */
+    { TAG('t','e','l','u'),  0x4a,   1, 0x010a, 0 },   /* 38 Telugu */
+    { TAG('t','e','l','u'),  0x4a,   1, 0x0003, 0 },   /* 39 Telugu_Numeric */
+    { TAG('k','n','d','a'),  0x4b,   1, 0x010a, 0 },   /* 40 Kannada */
+    { TAG('k','n','d','a'),  0x4b,   1, 0x0003, 0 },   /* 41 Kannada_Numeric */
+    { TAG('m','l','y','m'),  0x4c,   1, 0x010a, 0 },   /* 42 Malayalam */
+    { TAG('m','l','y','m'),  0x4c,   1, 0x0003, 0 },   /* 43 Malayalam_Numeric */
+    { 0,                     0x09,   0, 0x060a, 0 },   /* 44 Diacritical */
+    { TAG('l','a','t','n'),  0x09,   0, 0x0000, 0 },   /* 45 Punctuation2 */
+    { 0,                     0x09,   0, 0x0401, 0 },   /* 46 Numeric2 */
+    { TAG('m','y','m','r'),  0x55,   1, 0x010e, 0 },   /* 47 Myanmar */
+    { TAG('m','y','m','r'),  0x55,   1, 0x0003, 0 },   /* 48 Myanmar_Numeric */
+    { TAG('t','a','l','e'),  0x00,   1, 0x000a, 0 },   /* 49 Tai_Le */
+    { TAG('t','a','l','u'),  0x00,   1, 0x000a, 0 },   /* 50 New_Tai_Lue */
+    { TAG('t','a','l','u'),  0x00,   1, 0x000a, 0 },   /* 51 New_Tai_Lue_Numeric */
+    { TAG('k','h','m','r'),  0x53,   1, 0x010e, 0 },   /* 52 Khmer */
+    { TAG('k','h','m','r'),  0x53,   1, 0x0003, 0 },   /* 53 Khmer_Numeric */
+    { TAG('h','a','n','i'),  0x09,   0, 0x0400, 0 },   /* 54 CJK_Han */
+    { TAG('h','a','n','i'),  0x09,   0, 0x0400, 0 },   /* 55 Ideograph */
+    { TAG('b','o','p','o'),  0x09,   0, 0x0400, 0 },   /* 56 Bopomofo */
+    { TAG('k','a','n','a'),  0x09,   0, 0x0400, 0 },   /* 57 Kana */
+    { TAG('h','a','n','g'),  0x12,   1, 0x040a, 0 },   /* 58 Hangul */
+    { TAG('y','i',' ',' '),  0x09,   1, 0x0400, 0 },   /* 59 Yi */
+    { TAG('e','t','h','i'),  0x5e,   1, 0x0002, 0 },   /* 60 Ethiopic */
+    { TAG('e','t','h','i'),  0x5e,   1, 0x0003, 0 },   /* 61 Ethiopic_Numeric */
+    { TAG('m','o','n','g'),  0x50,   1, 0x0002, 0 },   /* 62 Mongolian */
+    { TAG('m','o','n','g'),  0x50,   1, 0x0003, 0 },   /* 63 Mongolian_Numeric */
+    { TAG('t','f','n','g'),  0x00,   1, 0x0002, 0 },   /* 64 Tifinagh */
+    { TAG('n','k','o',' '),  0x00,   1, 0x0002, 3 },   /* 65 NKo */
+    { TAG('v','a','i',' '),  0x00,   1, 0x0002, 0 },   /* 66 Vai */
+    { TAG('v','a','i',' '),  0x00,   1, 0x0003, 0 },   /* 67 Vai_Numeric */
+    { TAG('c','h','e','r'),  0x5c,   1, 0x0002, 0 },   /* 68 Cherokee */
+    { TAG('c','a','n','s'),  0x5d,   1, 0x0002, 0 },   /* 69 Canadian */
+    { TAG('o','g','a','m'),  0x00,   1, 0x0002, 0 },   /* 70 Ogham */
+    { TAG('r','u','n','r'),  0x00,   1, 0x0002, 0 },   /* 71 Runic */
+    { TAG('b','r','a','i'),  0x09,   1, 0x0002, 0 },   /* 72 Braille */
+    { 0,                     0x09,   1, 0x040a, 0 },   /* 73 Surrogates */
+    { 0,                     0x00,   1, 0x0420, 0 },   /* 74 Private */
+    { TAG('d','s','r','t'),  0x00,   1, 0x0002, 0 },   /* 75 Deseret */
+    { TAG('o','s','m','a'),  0x00,   1, 0x0002, 0 },   /* 76 Osmanya */
+    { TAG('o','s','m','a'),  0x00,   1, 0x0003, 0 },   /* 77 Osmanya_Numeric */
+    { TAG('m','a','t','h'),  0x00,   1, 0x0002, 0 },   /* 78 MathAlpha */
+    { TAG('h','e','b','r'),  0x0d, 177, 0x0002, 0 },   /* 79 Hebrew_Currency */
+    { TAG('l','a','t','n'),  0x2a, 163, 0x0000, 0 },   /* 80 Vietnamese_Currency */
+    { TAG('t','h','a','i'),  0x1e, 222, 0x0002, 0 },   /* 81 Thai_Currency */
+};
+enum : int {
+    SC_UNDEF = 0, SC_LATIN = 1, SC_CR = 2, SC_NUMERIC = 3, SC_CONTROL = 4, SC_PUNCT = 5, SC_ARABIC = 6, SC_ARABIC_NUM = 7, SC_HEBREW = 8,
+    SC_PERSIAN = 10, SC_THAI = 20, SC_THAI_NUM = 21, SC_LAO_NUM = 23, SC_TIBETAN_NUM = 18, SC_DEVA = 24, SC_DEVA_NUM = 25, SC_BENGALI_NUM = 27,
+    SC_BENGALI_CUR = 28, SC_GURMUKHI_NUM = 30, SC_GUJARATI_NUM = 32, SC_GUJARATI_CUR = 33, SC_ORIYA_NUM = 35, SC_TAMIL_NUM = 37, SC_TELUGU_NUM = 39,
+    SC_KANNADA_NUM = 41, SC_MALAYALAM = 42, SC_MALAYALAM_NUM = 43, SC_DIACRITICAL = 44, SC_PUNCT2 = 45, SC_NUMERIC2 = 46, SC_MYANMAR_NUM = 48,
+    SC_KHMER_NUM = 53, SC_CJK = 54, SC_IDEOGRAPH = 55, SC_BOPOMOFO = 56, SC_KANA = 57, SC_YI = 59, SC_MONGOLIAN_NUM = 63, SC_SURROGATES = 73,
+    SC_MATHALPHA = 78, SC_HEBREW_CUR = 79, SC_VIET_CUR = 80, SC_THAI_CUR = 81,
+    SC_COUNT = sizeof scripts / sizeof scripts[0],
+};
+static_assert(SC_COUNT == 82, "script table");
+inline bool sc_numeric(int s) { return scripts[s].flags & 1; }
+inline bool sc_complex(int s) { return scripts[s].flags & 2; }
+inline bool sc_caret(int s) { return scripts[s].flags & 8; }
+inline bool sc_indic(int s) { return s >= SC_DEVA && s <= SC_MALAYALAM_NUM; }
+inline int sc_indic_base(int s) { while (s > SC_DEVA && (sc_numeric(s) || s == SC_BENGALI_CUR || s == SC_GUJARATI_CUR)) s--; return s; }
+inline int level_of(int s) { return scripts[s].dir & 1 ? 1 : scripts[s].dir & 2 ? 2 : 0; }
+inline int sc_clamp(unsigned s) { return s < (unsigned)SC_COUNT ? (int)s : SC_UNDEF; }
+
+SCRIPT_PROPERTIES_ props_store[SC_COUNT];
+const SCRIPT_PROPERTIES_ *props_ptrs[SC_COUNT];
+pthread_once_t props_once = PTHREAD_ONCE_INIT;
+void props_init()
+{
+    for (int i = 0; i < SC_COUNT; i++) {
+        const script_info &s = scripts[i];
+        SCRIPT_PROPERTIES_ &p = props_store[i];
+        p = {};
+        p.langid = s.langid; p.bCharSet = s.charset;
+        WORD f = s.flags;
+        p.fNumeric = f & 1; p.fComplex = !!(f & 2); p.fNeedsWordBreaking = !!(f & 4); p.fNeedsCaretInfo = !!(f & 8); p.fControl = !!(f & 0x10);
+        p.fPrivateUseArea = !!(f & 0x20); p.fNeedsCharacterJustify = !!(f & 0x40); p.fInvalidGlyph = !!(f & 0x80); p.fInvalidLogAttr = !!(f & 0x100);
+        p.fCDM = !!(f & 0x200); p.fAmbiguousCharSet = !!(f & 0x400); p.fClusterSizeVaries = !!(f & 0x800); p.fRejectInvalid = !!(f & 0x1000);
+        props_ptrs[i] = &p;
+    }
+}
+
+/* Unicode blocks -> script class, the class of its digits and of its punctuation (0: the block's) */
+struct script_range { uint32_t first, last; BYTE script, numeric, punct; };
+const script_range ranges[] = {
+    { 0x00000, 0x0007a,  1,  3,  5 }, { 0x00080, 0x002ff,  1, 46,  5 }, { 0x00300, 0x0036f, 44,  0,  0 }, { 0x00370, 0x003ff, 12,  0,  0 },
+    { 0x00400, 0x0052f, 13,  0,  0 }, { 0x00530, 0x0058f, 14,  0,  0 }, { 0x00590, 0x005ff,  8,  0,  0 }, { 0x00600, 0x006ef,  6,  7,  0 },
+    { 0x006f0, 0x006f9, 10,  0,  0 }, { 0x006fa, 0x006ff,  6,  0,  0 }, { 0x00700, 0x0074f,  9,  0,  0 }, { 0x00750, 0x0077f,  6,  0,  0 },
+    { 0x00780, 0x007bf, 11,  0,  0 }, { 0x007c0, 0x007ff, 65,  0,  0 }, { 0x00900, 0x0097f, 24, 25,  0 }, { 0x00980, 0x009ff, 26, 27,  0 },
+    { 0x00a00, 0x00a7f, 29, 30,  0 }, { 0x00a80, 0x00aff, 31, 32,  0 }, { 0x00b00, 0x00b7f, 34, 35,  0 }, { 0x00b80, 0x00bff, 36, 37,  0 },
+    { 0x00c00, 0x00c7f, 38, 39,  0 }, { 0x00c80, 0x00cff, 40, 41,  0 }, { 0x00d00, 0x00d7f, 42, 43,  0 }, { 0x00d80, 0x00dff, 16,  0,  0 },
+    { 0x00e00, 0x00e7f, 20, 21,  0 }, { 0x00e80, 0x00eff, 22, 23,  0 }, { 0x00f00, 0x00fff, 17,  0,  0 }, { 0x01000, 0x0109f, 47, 48,  0 },
+    { 0x010a0, 0x010ff, 15,  0,  0 }, { 0x01100, 0x011ff, 58,  0,  0 }, { 0x01200, 0x0139f, 60,  0,  0 }, { 0x013a0, 0x013ff, 68,  0,  0 },
+    { 0x01400, 0x0167f, 69,  0,  0 }, { 0x01680, 0x0169f, 70,  0,  0 }, { 0x016a0, 0x016f0, 71,  0,  0 }, { 0x01780, 0x017ff, 52, 53,  0 },
+    { 0x01800, 0x018af, 62, 63,  0 }, { 0x018b0, 0x018ff, 69,  0,  0 }, { 0x01950, 0x0197f, 49,  0,  0 }, { 0x01980, 0x019df, 50, 51,  0 },
+    { 0x019e0, 0x019ff, 52, 53,  0 }, { 0x01cd0, 0x01cff, 24, 25,  0 }, { 0x01d00, 0x01dbf,  1,  0,  0 }, { 0x01dc0, 0x01dff, 44,  0,  0 },
+    { 0x01e00, 0x01eff,  1,  0,  0 }, { 0x01f00, 0x01fff, 12,  0,  0 }, { 0x02000, 0x0206f,  1,  0,  0 }, { 0x02070, 0x02070, 46,  0,  0 },
+    { 0x02071, 0x02073,  1,  0,  0 }, { 0x02074, 0x02079, 46,  0,  0 }, { 0x0207a, 0x0207f,  1,  0,  0 }, { 0x02080, 0x02089, 46,  0,  0 },
+    { 0x0208a, 0x020cf,  1,  0,  0 }, { 0x02100, 0x027ff,  1,  0,  0 }, { 0x02800, 0x028ff, 72,  0,  0 }, { 0x02900, 0x02bff,  1,  0,  0 },
+    { 0x02c60, 0x02c7f,  1,  0,  0 }, { 0x02d00, 0x02d2f, 15,  0,  0 }, { 0x02d30, 0x02d7f, 64,  0,  0 }, { 0x02d80, 0x02ddf, 60,  0,  0 },
+    { 0x02de0, 0x02dff, 13,  0,  0 }, { 0x02e80, 0x02fdf, 54,  0,  0 }, { 0x02ff0, 0x02fff, 55,  0,  0 }, { 0x03000, 0x03004, 55,  0,  0 },
+    { 0x03005, 0x03005, 54,  0,  0 }, { 0x03006, 0x03006, 55,  0,  0 }, { 0x03007, 0x03007, 54,  0,  0 }, { 0x03008, 0x03020, 55,  0,  0 },
+    { 0x03021, 0x03029, 54,  0,  0 }, { 0x0302a, 0x03030, 55,  0,  0 }, { 0x03031, 0x03035, 57,  0,  0 }, { 0x03036, 0x03037, 55,  0,  0 },
+    { 0x03038, 0x0303b, 54,  0,  0 }, { 0x0303c, 0x0303f, 55,  0,  0 }, { 0x03040, 0x030ff, 57,  0,  0 }, { 0x03100, 0x0312f, 56,  0,  0 },
+    { 0x03130, 0x0318f, 58,  0,  0 }, { 0x03190, 0x0319f, 55,  0,  0 }, { 0x031a0, 0x031bf, 56,  0,  0 }, { 0x031c0, 0x031ef, 55,  0,  0 },
+    { 0x031f0, 0x031ff, 57,  0,  0 }, { 0x03200, 0x0321f, 58,  0,  0 }, { 0x03220, 0x0325f, 55,  0,  0 }, { 0x03260, 0x0327f, 58,  0,  0 },
+    { 0x03280, 0x032ef, 55,  0,  0 }, { 0x03300, 0x03357, 57,  0,  0 }, { 0x03358, 0x033ff, 55,  0,  0 }, { 0x03400, 0x04dbf, 54,  0,  0 },
+    { 0x04e00, 0x09fff, 54,  0,  0 }, { 0x0a000, 0x0a4cf, 59,  0,  0 }, { 0x0a500, 0x0a63f, 66, 67,  0 }, { 0x0a640, 0x0a69f, 13,  0,  0 },
+    { 0x0a700, 0x0a7ff,  1,  0,  0 }, { 0x0a840, 0x0a87f, 19,  0,  0 }, { 0x0a8e0, 0x0a8ff, 24, 25,  0 }, { 0x0a960, 0x0a97f, 58,  0,  0 },
+    { 0x0aa60, 0x0aa7f, 47, 48,  0 }, { 0x0ac00, 0x0d7a3, 58,  0,  0 }, { 0x0d7b0, 0x0d7ff, 58,  0,  0 }, { 0x0d800, 0x0dbfe, 73,  0,  0 },
+    { 0x0dbff, 0x0dc00, 74,  0,  0 }, { 0x0dc01, 0x0dfff, 73,  0,  0 }, { 0x0e000, 0x0f8ff, 74,  0,  0 }, { 0x0f900, 0x0faff, 54,  0,  0 },
+    { 0x0fb00, 0x0fb06,  1,  0,  0 }, { 0x0fb13, 0x0fb17, 14,  0,  0 }, { 0x0fb1d, 0x0fb4f,  8,  0,  0 }, { 0x0fb50, 0x0fdff,  6,  0,  0 },
+    { 0x0fe10, 0x0fe6f, 55,  0,  0 }, { 0x0fe70, 0x0feff,  6,  0,  0 }, { 0x0ff00, 0x0ff64, 55, 46,  0 }, { 0x0ff65, 0x0ff9f, 57,  0,  0 },
+    { 0x0ffa0, 0x0ffdf, 58,  0,  0 }, { 0x0ffe0, 0x0ffef, 55,  0,  0 }, { 0x10400, 0x1044f, 75,  0,  0 }, { 0x10480, 0x104af, 76, 77,  0 },
+    { 0x1d400, 0x1d7ff, 78,  0,  0 },
+};
+const script_range *find_range(uint32_t c)
+{
+    size_t lo = 0, hi = sizeof ranges / sizeof ranges[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c < ranges[mid].first) hi = mid;
+        else if (c > ranges[mid].last) lo = mid + 1;
+        else return &ranges[mid];
+    }
+    return nullptr;
+}
+inline bool in_set(const char16_t *set, WCHAR c) { for (; *set; set++) if (*set == c) return true; return false; }
+inline bool is_high(WCHAR c) { return c >= 0xD800 && c < 0xDC00; }
+inline bool is_low(WCHAR c) { return c >= 0xDC00 && c < 0xE000; }
+inline uint32_t pair_at(const WCHAR *s, int i, int n) { return i + 1 < n && is_high(s[i]) && is_low(s[i + 1]) ? 0x10000 + ((s[i] - 0xD800) << 10) + (s[i + 1] - 0xDC00) : 0; }
+/* GetStringTypeW's classes as Uniscribe uses them: control (Cc and format characters), digit, punctuation */
+inline bool is_cntrl(uint32_t c) { int t = u_charType((UChar32)c); return t == U_CONTROL_CHAR || t == U_FORMAT_CHAR; }
+/* C1_DIGIT: decimal digits and the other digits 0-9 (superscripts, circled) */
+inline bool is_digit(uint32_t c)
+{
+    int t = u_charType((UChar32)c);
+    if (t == U_DECIMAL_DIGIT_NUMBER) return true;
+    if (t != U_OTHER_NUMBER) return false;
+    double v = u_getNumericValue((UChar32)c);
+    return v >= 0 && v <= 9 && v == (int)v;
+}
+inline bool is_punct(uint32_t c)
+{
+    int t = u_charType((UChar32)c);
+    return (t >= U_DASH_PUNCTUATION && t <= U_OTHER_PUNCTUATION) || (t >= U_MATH_SYMBOL && t <= U_OTHER_SYMBOL) || t == U_INITIAL_PUNCTUATION || t == U_FINAL_PUNCTUATION;
+}
+
+int char_script(const WCHAR *s, int i, int n, int *used)
+{
+    *used = 1;
+    WCHAR c = s[i];
+    if (c == 0x0C || c == 0x20 || c == 0x202F) return SC_CR;
+    if (c < 0x100 && strchr("#$&',;<>?@\\^_`{|}~", (char)c) && c) return SC_PUNCT2;
+    if (c == 0xA0) return SC_PUNCT2;
+    if (c == 0x2212 || c == 0x2044) return SC_PUNCT;
+    switch (c) {
+    case 0x09F2: case 0x09F3: return SC_BENGALI_CUR;
+    case 0x0AF1: return 33;
+    case 0x0E3F: return SC_THAI_CUR;
+    case 0x20AA: case 0xFB29: return SC_HEBREW_CUR;
+    case 0x20AB: return SC_VIET_CUR;
+    }
+    uint32_t ch = pair_at(s, i, n);
+    if (ch) *used = 2; else ch = c;
+    if (!is_high(c) && !is_low(c) && u_charType((UChar32)ch) == U_UNASSIGNED) return SC_UNDEF;
+    if (is_cntrl(ch)) return SC_CONTROL;
+    const script_range *r = find_range(ch);
+    if (!r) return *used == 2 ? SC_SURROGATES : SC_UNDEF;
+    if (r->numeric && (is_digit(ch) || u_charDirection((UChar32)ch) == U_ARABIC_NUMBER)) return r->numeric;
+    if (r->punct && is_punct(ch)) return r->punct;
+    return r->script;
+}
+
+enum { STRENGTH_NEUTRAL = 0, STRENGTH_WEAK = 1, STRENGTH_STRONG = 2 };
+int strength_of(WCHAR c)
+{
+    switch (u_charDirection(c)) {
+    case U_LEFT_TO_RIGHT: case U_RIGHT_TO_LEFT: case U_RIGHT_TO_LEFT_ARABIC:
+    case U_LEFT_TO_RIGHT_EMBEDDING: case U_LEFT_TO_RIGHT_OVERRIDE: case U_RIGHT_TO_LEFT_EMBEDDING: case U_RIGHT_TO_LEFT_OVERRIDE:
+        return STRENGTH_STRONG;
+    case U_EUROPEAN_NUMBER: case U_EUROPEAN_NUMBER_SEPARATOR: case U_EUROPEAN_NUMBER_TERMINATOR: case U_ARABIC_NUMBER:
+    case U_COMMON_NUMBER_SEPARATOR: case U_BOUNDARY_NEUTRAL: case U_POP_DIRECTIONAL_FORMAT:
+        return STRENGTH_WEAK;
+    default:
+        return STRENGTH_NEUTRAL;
+    }
+}
+
+/* UAX #9 levels (ICU) at the caller's base level, and which characters an override forces */
+bool bidi_levels(const WCHAR *s, int n, const SCRIPT_STATE_ *st, bool override, std::vector<BYTE> &levels, std::vector<BYTE> &overrides)
+{
+    levels.assign((size_t)n, 0); overrides.assign((size_t)n, 0);
+    UBiDiLevel base = (UBiDiLevel)std::min<int>(st->uBidiLevel, UBIDI_MAX_EXPLICIT_LEVEL);
+    UErrorCode err = U_ZERO_ERROR;
+    UBiDi *b = ubidi_openSized(n, 0, &err);
+    if (U_FAILURE(err) || !b) return false;
+    std::vector<UBiDiLevel> emb;
+    if (override) emb.assign((size_t)n, (UBiDiLevel)(base | UBIDI_LEVEL_OVERRIDE));
+    ubidi_setPara(b, (const UChar *)s, n, base, override ? emb.data() : nullptr, &err);
+    const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(b, &err) : nullptr;
+    if (!lv || U_FAILURE(err)) { ubidi_close(b); return false; }
+    for (int i = 0; i < n; i++) levels[i] = lv[i];
+    /* ICU takes text without strong RTL characters or neutrals as all LTR; UAX #9 rule I1 still
+     * raises Arabic numbers there by two levels */
+    if (!override && ubidi_getDirection(b) == UBIDI_LTR)
+        for (int i = 0; i < n; i++) if (u_charDirection(s[i]) == U_ARABIC_NUMBER) levels[i] = (BYTE)(levels[i] + 2);
+    ubidi_close(b);
+    /* explicit LRO/RLO ... PDF ranges, or the whole text */
+    std::vector<bool> stack;
+    for (int i = 0; i < n; i++) {
+        WCHAR c = s[i];
+        if (c == 0x202A || c == 0x202B) stack.push_back(false);
+        else if (c == 0x202D || c == 0x202E) stack.push_back(true);
+        else if (c == 0x202C && !stack.empty()) stack.pop_back();
+        overrides[i] = override || (!stack.empty() && stack.back());
+    }
+    return true;
+}
+
+WCHAR native_zero(int lang);
+HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st, SCRIPT_ITEM_ *items, ULONG *tags, int *count)
+{
+    if (!s || n <= 0 || !items || max < 2) return E_INVALIDARG;
+    const WCHAR ZWSP = 0x200B, ZWNJ = 0x200C, ZWJ = 0x200D, SPACE = 0x20;
+    auto joiner = [&](WCHAR c) { return c == ZWJ || c == ZWNJ || c == ZWSP; };
+    std::vector<BYTE> sc((size_t)n);
+    int last_indic = SC_UNDEF;
+    bool force = false;
+    for (int i = 0, used = 0; i < n; i++) {
+        if (used > 0) { sc[i] = sc[i - 1]; used--; }
+        else { int u; sc[i] = (BYTE)char_script(s, i, n, &u); used = u - 1; }
+        if ((s[i] == 0x964 || s[i] == 0x965) && last_indic != SC_UNDEF) sc[i] = (BYTE)last_indic;
+        else if (sc_indic(sc[i])) last_indic = sc_indic_base(sc[i]);
+        if ((s[i] >= 0x200B && s[i] <= 0x200F) || (s[i] >= 0x202A && s[i] <= 0x202E) || (s[i] >= 0x2066 && s[i] <= 0x2069)) force = true;
+        /* combining marks join the preceding text */
+        if (sc[i] == SC_DIACRITICAL && i > 0) {
+            if (tags) sc[i] = sc[i - 1];
+            else {
+                int first = sc[i - 1], j;
+                bool asian = false;
+                for (j = i - 1; j >= 0 && sc[j] == first && s[j] != SPACE; j--) {
+                    int orig = sc[j];
+                    if (orig == SC_IDEOGRAPH || orig == SC_KANA || orig == SC_YI || orig == SC_CJK || orig == SC_BOPOMOFO) { asian = true; break; }
+                    if (orig != SC_MATHALPHA && sc_complex(orig)) break;
+                    sc[j] = sc[i];
+                    if (orig == SC_PUNCT2) break;
+                }
+                if (j >= 0 && (sc_complex(sc[j]) || asian)) sc[i] = sc[j];
+            }
+        }
+    }
+    /* digit substitution: European digits take the numeric class of the substitution language
+     * (with fContextDigits only after text of that language) */
+    if (st && ctl && st->fDigitSubstitute && native_zero(ctl->uDefaultLanguage)) {
+        int num = -1;
+        for (int k = 0; k < SC_COUNT; k++) if (sc_numeric(k) && scripts[k].langid == ctl->uDefaultLanguage && scripts[k].tag) { num = k; break; }
+        int context = -1;
+        for (int i = 0; i < n && num >= 0; i++) {
+            if (sc[i] == SC_NUMERIC && s[i] >= '0' && s[i] <= '9') {
+                if (!ctl->fContextDigits || (context >= 0 && scripts[context].langid == ctl->uDefaultLanguage)) sc[i] = (BYTE)num;
+            } else if (strength_of(s[i]) == STRENGTH_STRONG) context = sc[i];
+        }
+    }
+    /* joiners belong to the text after them */
+    for (int i = 1; i < n; i++) {
+        if (!joiner(s[i])) continue;
+        if (i + 1 == n) { sc[i] = sc[i - 1]; continue; }
+        for (int j = i + 1; j < n; j++)
+            if (!joiner(s[j]) && s[j] != SPACE) { sc[i] = sc[j]; break; }
+    }
+
+    std::vector<BYTE> levels, overrides, layout, strength;
+    bool have_levels = false;
+    int base = 0, base_layout = 0;
+    if (ctl && st) {
+        if (st->fOverrideDirection) {
+            if (!force) {
+                SCRIPT_STATE_ plain = *st; plain.fOverrideDirection = 0;
+                std::vector<BYTE> ov;
+                if (!bidi_levels(s, n, &plain, false, layout, ov)) return E_OUTOFMEMORY;
+                if (layout[0] & 1) force = true;
+                else for (int i = 0; i < n; i++) if (layout[i] != layout[0]) { force = true; break; }
+            }
+            if (!bidi_levels(s, n, st, true, levels, overrides)) return E_OUTOFMEMORY;
+            if (layout.empty()) { std::vector<BYTE> ov; SCRIPT_STATE_ plain = *st; plain.fOverrideDirection = 0; if (!bidi_levels(s, n, &plain, false, layout, ov)) return E_OUTOFMEMORY; }
+        } else {
+            if (!bidi_levels(s, n, st, false, levels, overrides)) return E_OUTOFMEMORY;
+            layout = levels;
+        }
+        base = levels[0]; base_layout = layout[0];
+        int i = 0;
+        while (i < n && levels[i] == levels[0]) i++;
+        if (i >= n && !(base & 1) && !(st->uBidiLevel & 1) && !force) {
+            /* one even level: no bidi information in the items (the override flag stays) */
+        } else {
+            have_levels = true;
+            strength.resize((size_t)n);
+            for (int k = 0; k < n; k++) strength[k] = (BYTE)strength_of(s[k]);
+            if (sc[0] == SC_DIACRITICAL)
+                for (int k = 0; k < n && sc[0] == SC_DIACRITICAL; k++) { levels[k] = (levels[k] & 1) ? levels[k] + 1 : levels[k]; strength[k] = STRENGTH_STRONG; }
+            /* number separators between digits become part of the number */
+            for (int k = 1; k < n - 1; k++) {
+                if (!sc_numeric(sc[k - 1]) || !in_set(u"#$%+,-./:\u2212\u2044\u00a0", s[k])) continue;
+                if (sc_numeric(sc[k + 1])) { sc[k] = sc[k + 1]; levels[k] = levels[k - 1]; strength[k] = strength[k - 1]; k++; }
+                else if (in_set(u"#$%+-/\u2212\u2044", s[k])) {
+                    for (int j = k + 1; j < n; j++) {
+                        if (sc_numeric(sc[j])) { for (; k < j; k++) { sc[k] = sc[j]; levels[k] = levels[k - 1]; strength[k] = strength[k - 1]; } }
+                        else if (s[k] != s[j]) break;
+                    }
+                }
+            }
+            for (int k = 0; k < n; k++) {
+                /* numbers at level 0 (or right after an odd base) are laid out at level 2 */
+                if (!overrides[k] && (levels[k] == 0 || ((st->uBidiLevel & 1) && levels[k] == st->uBidiLevel + 1)) && sc_numeric(sc[k])) levels[k] = 2;
+                if (k > 0 && joiner(s[k])) {
+                    if (k + 1 == n && levels[k - 1] == levels[k]) strength[k] = strength[k - 1];
+                    else for (int j = k + 1; j < n && levels[k] == levels[j]; j++)
+                        if (!joiner(s[j]) && s[j] != SPACE) { strength[k] = strength[j]; break; }
+                }
+            }
+            if (ctl->fMergeNeutralItems) {
+                for (int k = 0; k < n; k++) {
+                    for (int dir = -1; dir <= 1; dir += 2) {
+                        if (strength[k] != STRENGTH_NEUTRAL && strength[k] != STRENGTH_WEAK) break;
+                        for (int j = k; dir < 0 ? j > 0 : j < n; j += dir) {
+                            if (levels[k] != levels[j]) break;
+                            if (strength[j] == STRENGTH_STRONG || (strength[k] == STRENGTH_NEUTRAL && strength[j] == STRENGTH_WEAK)) { sc[k] = sc[j]; strength[k] = strength[j]; break; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int idx = 0, cnt = 0, str = 0, layout_rtl = 0;
+    /* leading spaces take the script of what follows */
+    while ((!have_levels || (cnt + 1 < n && levels[cnt + 1] == levels[0])) && cnt < n && s[cnt] == SPACE) cnt++;
+    if (cnt == n) cnt = 0;
+    int new_script = sc[cnt];
+    auto set_item = [&](int at, int script) {
+        SCRIPT_ITEM_ &it = items[idx];
+        it.iCharPos = at;
+        memset(&it.a, 0, sizeof it.a);
+        it.a.eScript = (WORD)script;
+        it.a.fRTL = scripts[script].dir & 1;
+        it.a.fLayoutRTL = (scripts[script].dir >> 1) & 1;
+        it.a.s.uBidiLevel = (WORD)level_of(script);
+        if (st) {   /* the caller's shaping options travel with every item */
+            it.a.s.fInhibitSymSwap = st->fInhibitSymSwap; it.a.s.fCharShape = st->fCharShape; it.a.s.fDigitSubstitute = st->fDigitSubstitute;
+            it.a.s.fInhibitLigate = st->fInhibitLigate; it.a.s.fDisplayZWG = st->fDisplayZWG; it.a.s.fArabicNumContext = st->fArabicNumContext;
+            it.a.s.fGcpClusters = st->fGcpClusters;
+        }
+        if (tags) tags[idx] = scripts[script].tag;
+    };
+    auto no_levels = [&](SCRIPT_ITEM_ &it) {
+        if (!it.a.s.uBidiLevel || (!overrides.empty() && overrides[it.iCharPos])) {
+            if (it.a.s.uBidiLevel != base) it.a.s.fOverrideDirection = 1;
+            it.a.s.uBidiLevel = (WORD)base;
+            it.a.fRTL = base & 1;
+            it.a.fLayoutRTL = sc_numeric(it.a.eScript) ? (layout_rtl & 1) : it.a.fRTL;
+        }
+    };
+    set_item(0, sc[cnt]);
+    if (have_levels) str = strength[cnt] == STRENGTH_STRONG ? (int)STRENGTH_STRONG : (int)strength[0];
+    cnt = 0;
+    if (have_levels) {
+        layout_rtl = strength[0] == STRENGTH_STRONG ? (layout[0] & 1) : (st->uBidiLevel || (layout[0] & 1));
+        items[0].a.s.fOverrideDirection = overrides[0] != 0;
+        items[0].a.fRTL = levels[0] & 1;
+        items[0].a.fLayoutRTL = sc_numeric(items[0].a.eScript) ? layout_rtl : items[0].a.fRTL;
+        items[0].a.s.uBidiLevel = levels[0];
+    } else {
+        layout_rtl = base_layout & 1;
+        no_levels(items[0]);
+    }
+    for (cnt = 1; cnt < n; cnt++) {
+        if (s[cnt] != SPACE) new_script = sc[cnt];
+        else if (have_levels) {
+            int j = 1;
+            while (cnt + j < n - 1 && s[cnt + j] == SPACE && levels[cnt] == levels[cnt + j]) j++;
+            new_script = cnt + j < n && levels[cnt] == levels[cnt + j] ? sc[cnt + j] : sc[cnt];
+        }
+        SCRIPT_ITEM_ &cur = items[idx];
+        bool split = false;
+        if (have_levels && strength[cnt] == STRENGTH_STRONG && str != STRENGTH_STRONG && new_script == cur.a.eScript) str = STRENGTH_STRONG;
+        if (have_levels && strength[cnt] == STRENGTH_NEUTRAL && str == STRENGTH_STRONG && s[cnt] != SPACE && new_script == cur.a.eScript) str = STRENGTH_NEUTRAL;
+        if (have_levels && levels[cnt] != cur.a.s.uBidiLevel) split = true;
+        else if (have_levels && s[cnt] != SPACE && str != strength[cnt]) split = true;
+        else if ((s[cnt] != SPACE && new_script != cur.a.eScript) || new_script == SC_CONTROL) split = true;
+        if (!split && have_levels && str == STRENGTH_STRONG) {
+            layout_rtl = layout[cnt] & 1;
+            if (sc_numeric(cur.a.eScript)) cur.a.fLayoutRTL = layout_rtl;
+        }
+        if (!split) continue;
+        if (++idx + 1 > max) return E_OUTOFMEMORY;
+        if (have_levels) str = strength[cnt];
+        set_item(cnt, new_script);
+        SCRIPT_ITEM_ &it = items[idx];
+        if (have_levels) {
+            it.a.s.fOverrideDirection = overrides[cnt] != 0;
+            layout_rtl = layout[cnt] == 0 ? 0 : (layout_rtl || (layout[cnt] & 1) || (!overrides[cnt] && u_charDirection(s[cnt]) == U_ARABIC_NUMBER));
+            it.a.fRTL = levels[cnt] & 1;
+            it.a.fLayoutRTL = sc_numeric(it.a.eScript) ? layout_rtl : it.a.fRTL;
+            it.a.s.uBidiLevel = levels[cnt];
+        } else no_levels(it);
+    }
+    if (++idx + 1 > max) return E_OUTOFMEMORY;
+    items[idx].iCharPos = n;
+    memset(&items[idx].a, 0, sizeof items[idx].a);
+    if (count) *count = idx;
+    return S_OK;
+}
+}
+
+static WINAPI HRESULT tt_ScriptItemizeOpenType(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st,
+                                               SCRIPT_ITEM_ *items, ULONG *tags, int *count)
+{
+    return itemize(s, n, max, ctl, st, items, tags, count);
+}
+static WINAPI HRESULT tt_ScriptItemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st, SCRIPT_ITEM_ *items, int *count)
+{
+    return itemize(s, n, max, ctl, st, items, nullptr, count);
+}
+
+/* UAX #9 rule L2: reverse every run at or above each level, from the highest to the lowest odd one */
+static WINAPI HRESULT tt_ScriptLayout(int runs, const BYTE *levels, int *v2l, int *l2v)
+{
+    if (!levels || (!v2l && !l2v) || runs < 0) return E_INVALIDARG;
+    if (!runs) return S_OK;
+    std::vector<int> order((size_t)runs);
+    int top = 0, low = 255;
+    for (int i = 0; i < runs; i++) { order[i] = i; top = std::max<int>(top, levels[i]); low = std::min<int>(low, levels[i]); }
+    if (!(low & 1)) low++;
+    for (int lv = top; lv >= low; lv--)
+        for (int i = 0; i < runs; ) {
+            if (levels[order[i]] < lv) { i++; continue; }
+            int j = i;
+            while (j < runs && levels[order[j]] >= lv) j++;
+            std::reverse(order.begin() + i, order.begin() + j);
+            i = j;
+        }
+    /* levels index logical positions; the reversal above works on visual slots */
+    for (int i = 0; i < runs; i++) {
+        if (v2l) v2l[i] = order[i];
+        if (l2v) l2v[order[i]] = i;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ScriptGetProperties(const SCRIPT_PROPERTIES_ ***props, int *num)
+{
+    if (!props && !num) return E_INVALIDARG;
+    pthread_once(&props_once, props_init);
+    if (num) *num = SC_COUNT;
+    if (props) *props = props_ptrs;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ScriptIsComplex(const WCHAR *s, int n, DWORD flags)
+{
+    if (!s || n < 0) return E_INVALIDARG;
+    for (int i = 0; i < n; i++) {
+        WCHAR c = s[i];
+        if ((flags & 2 /* SIC_ASCIIDIGIT */) && c >= '0' && c <= '9') return S_OK;
+        if (!(flags & 1 /* SIC_COMPLEX */)) continue;
+        if ((c >= 0x200C && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) return S_OK;
+        if (c < 0x20) continue;
+        int used;
+        int sc = char_script(s, i, n, &used);
+        if (sc != SC_CONTROL && sc_complex(sc)) return S_OK;
+        i += used - 1;
+    }
+    return S_FALSE;
+}
+
+/* ---- digit substitution */
+typedef int (WINAPI *GetLocaleInfoW_t)(DWORD, DWORD, WCHAR *, int);
+static WINAPI HRESULT tt_ScriptRecordDigitSubstitution(DWORD lcid, SCRIPT_DIGITSUBSTITUTE_ *sds)
+{
+    if (!sds) return E_INVALIDARG;
+    static GetLocaleInfoW_t gli;
+    if (!gli) gli = (GetLocaleInfoW_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    typedef DWORD (WINAPI *lcid_t)(void);
+    if (lcid == 0x400 /* LOCALE_USER_DEFAULT */ || lcid == 0x800 /* LOCALE_SYSTEM_DEFAULT */ || !lcid) {
+        lcid_t f = (lcid_t)tt_builtin_lookup("kernel32", lcid == 0x800 ? "GetSystemDefaultLCID" : "GetUserDefaultLCID");
+        lcid = f ? f() : 0x409;
+    }
+    WCHAR buf[8] = {};
+    DWORD value = 1;
+    if (!gli || !gli(lcid, 0x1014 /* LOCALE_IDIGITSUBSTITUTION */, buf, 8)) {
+        /* locales without the value: digits as they are */
+        if (!gli || !gli(lcid, 0x2 /* LOCALE_SLANGUAGE */, buf, 8)) return E_INVALIDARG;
+    } else value = buf[0] >= '0' && buf[0] <= '2' ? buf[0] - '0' : 1;
+    WORD lang = (WORD)(lcid & 0x3FF);
+    sds->NationalDigitLanguage = lang;
+    sds->TraditionalDigitLanguage = lang;
+    sds->DigitSubstitute = value == 0 ? 0 /* CONTEXT */ : value == 2 ? 2 /* NATIONAL */ : 1 /* NONE */;
+    sds->dwReserved = 0;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptApplyDigitSubstitution(const SCRIPT_DIGITSUBSTITUTE_ *sds, SCRIPT_CONTROL_ *ctl, SCRIPT_STATE_ *st)
+{
+    SCRIPT_DIGITSUBSTITUTE_ def;
+    if (!ctl || !st) return E_INVALIDARG;
+    if (!sds) { if (tt_ScriptRecordDigitSubstitution(0x400, &def) != S_OK) return E_INVALIDARG; sds = &def; }
+    ctl->uDefaultLanguage = sds->NationalDigitLanguage;
+    switch (sds->DigitSubstitute) {
+    case 0: ctl->fContextDigits = 1; st->fDigitSubstitute = 1; return S_OK;
+    case 1: ctl->fContextDigits = 0; st->fDigitSubstitute = 0; return S_OK;
+    case 2: ctl->fContextDigits = 0; st->fDigitSubstitute = 1; return S_OK;
+    case 3: ctl->uDefaultLanguage = sds->TraditionalDigitLanguage; ctl->fContextDigits = 0; st->fDigitSubstitute = 1; return S_OK;
+    default: return E_INVALIDARG;
+    }
+}
+namespace {
+/* the native digit zero for a language's digit substitution (0: European digits) */
+WCHAR native_zero(int lang)
+{
+    switch (lang) {
+    case 0x01: return 0x660;   /* Arabic */
+    case 0x29: case 0x20: case 0x8c: return 0x6F0;   /* Persian, Urdu, Dari */
+    case 0x39: case 0x4e: case 0x57: case 0x4f: case 0x61: return 0x966;   /* Hindi, Marathi, Konkani, Sanskrit, Nepali */
+    case 0x45: case 0x4d: return 0x9E6;   /* Bengali, Assamese */
+    case 0x46: return 0xA66;   /* Punjabi */
+    case 0x47: return 0xAE6;   /* Gujarati */
+    case 0x48: return 0xB66;   /* Oriya */
+    case 0x49: return 0xBE6;   /* Tamil */
+    case 0x4a: return 0xC66;   /* Telugu */
+    case 0x4b: return 0xCE6;   /* Kannada */
+    case 0x4c: return 0xD66;   /* Malayalam */
+    case 0x1e: return 0xE50;   /* Thai */
+    case 0x54: return 0xED0;   /* Lao */
+    case 0x51: return 0xF20;   /* Tibetan */
+    case 0x55: return 0x1040;  /* Myanmar */
+    case 0x53: return 0x17E0;  /* Khmer */
+    case 0x50: return 0x1810;  /* Mongolian */
+    }
+    return 0;
+}
+}
+
+/* ---- HarfBuzz, loaded at run time (the host may not have it for this architecture) */
+#ifdef USP_HB
+namespace {
+struct hb_api {
+    decltype(&hb_blob_create) blob_create;
+    decltype(&hb_face_create_for_tables) face_create_for_tables;
+    decltype(&hb_face_destroy) face_destroy;
+    decltype(&hb_face_set_upem) face_set_upem;
+    decltype(&hb_font_create) font_create;
+    decltype(&hb_font_destroy) font_destroy;
+    decltype(&hb_font_set_scale) font_set_scale;
+    decltype(&hb_font_get_glyph_h_advance) font_get_glyph_h_advance;
+    decltype(&hb_buffer_create) buffer_create;
+    decltype(&hb_buffer_destroy) buffer_destroy;
+    decltype(&hb_buffer_add_utf16) buffer_add_utf16;
+    decltype(&hb_buffer_set_direction) buffer_set_direction;
+    decltype(&hb_buffer_set_script) buffer_set_script;
+    decltype(&hb_buffer_set_language) buffer_set_language;
+    decltype(&hb_buffer_guess_segment_properties) buffer_guess_segment_properties;
+    decltype(&hb_buffer_get_glyph_infos) buffer_get_glyph_infos;
+    decltype(&hb_buffer_get_glyph_positions) buffer_get_glyph_positions;
+    decltype(&hb_buffer_set_cluster_level) buffer_set_cluster_level;
+    decltype(&hb_shape) shape;
+    decltype(&hb_ot_tag_to_script) ot_tag_to_script;
+    decltype(&hb_ot_tag_to_language) ot_tag_to_language;
+    decltype(&hb_ot_layout_get_glyph_class) ot_layout_get_glyph_class;
+};
+hb_api hb;
+bool hb_ok;
+pthread_once_t hb_once = PTHREAD_ONCE_INIT;
+void hb_load()
+{
+    if (getenv("TITANIA_USP10_NO_HARFBUZZ")) return;   /* tests: the fallback shaper */
+    void *h = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+#define HBF(f) if (!(*(void **)&hb.f = dlsym(h, "hb_" #f))) return;
+    HBF(blob_create) HBF(face_create_for_tables) HBF(face_destroy) HBF(face_set_upem) HBF(font_create) HBF(font_destroy) HBF(font_set_scale)
+    HBF(font_get_glyph_h_advance) HBF(buffer_create) HBF(buffer_destroy) HBF(buffer_add_utf16) HBF(buffer_set_direction) HBF(buffer_set_script)
+    HBF(buffer_set_language) HBF(buffer_guess_segment_properties) HBF(buffer_get_glyph_infos) HBF(buffer_get_glyph_positions)
+    HBF(buffer_set_cluster_level) HBF(shape) HBF(ot_tag_to_script) HBF(ot_tag_to_language) HBF(ot_layout_get_glyph_class)
+#undef HBF
+    hb_ok = true;
+}
+bool have_hb() { pthread_once(&hb_once, hb_load); return hb_ok; }
+}
+#endif
+
+/* ---- SCRIPT_CACHE: one per realized font, shared and reference counted */
+namespace {
+struct LOGFONT_RAW { BYTE b[92]; };
+struct place_run { std::vector<WORD> glyphs; std::vector<int> dadv, du, dv; bool rtl = false; };   /* font units */
+struct usp_cache {
+    int refs = 1;
+    LOGFONT_RAW lf;
+    TEXTMETRICW_ tm;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<ULONG, std::vector<uint8_t>> tables;   /* by GetFontData tag */
+    bool sfnt = false;                 /* a cmap: glyph indices without a DC */
+    size_t cmap_sub = 0; int cmap_fmt = 0; bool symbol = false;
+    std::unordered_map<WORD, ABC_> abc;          /* by glyph */
+    std::unordered_map<WCHAR, ABC_> char_abc;    /* fNoGlyphIndex runs */
+    std::unordered_map<uint32_t, WORD> gdi_glyph;   /* fonts without a cmap table */
+    int upem = 0, ppem = 0;
+    SCRIPT_FONTPROPERTIES_ fp = {};
+    WORD space_glyph = 0;
+    place_run recent[8]; int recent_next = 0;
+#ifdef USP_HB
+    hb_face_t *face = nullptr;
+    hb_font_t *font = nullptr;
+#endif
+};
+pthread_mutex_t caches_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<usp_cache *> caches;
+
+typedef HANDLE (WINAPI *GetCurrentObject_t)(HDC, UINT);
+typedef int (WINAPI *GetObjectW_t)(HANDLE, int, void *);
+typedef BOOL (WINAPI *GetTextMetricsW_t)(HDC, TEXTMETRICW_ *);
+typedef DWORD (WINAPI *GetFontData_t)(HDC, DWORD, DWORD, void *, DWORD);
+typedef DWORD (WINAPI *GetGlyphIndicesW_t)(HDC, const WCHAR *, int, WORD *, DWORD);
+typedef BOOL (WINAPI *GetCharABCWidthsI_t)(HDC, UINT, UINT, const WORD *, ABC_ *);
+typedef BOOL (WINAPI *GetCharABCWidthsW_t)(HDC, UINT, UINT, ABC_ *);
+typedef BOOL (WINAPI *ExtTextOutW_t)(HDC, int, int, UINT, const RECT *, const WCHAR *, UINT, const int *);
+struct gdi_api {
+    GetCurrentObject_t GetCurrentObject; GetObjectW_t GetObjectW; GetTextMetricsW_t GetTextMetricsW; GetFontData_t GetFontData;
+    GetGlyphIndicesW_t GetGlyphIndicesW; GetCharABCWidthsI_t GetCharABCWidthsI; GetCharABCWidthsW_t GetCharABCWidthsW; ExtTextOutW_t ExtTextOutW;
+};
+gdi_api gdi;
+pthread_once_t gdi_once = PTHREAD_ONCE_INIT;
+void gdi_load()
+{
+    gdi.GetCurrentObject = (GetCurrentObject_t)tt_builtin_lookup("gdi32", "GetCurrentObject");
+    gdi.GetObjectW = (GetObjectW_t)tt_builtin_lookup("gdi32", "GetObjectW");
+    gdi.GetTextMetricsW = (GetTextMetricsW_t)tt_builtin_lookup("gdi32", "GetTextMetricsW");
+    gdi.GetFontData = (GetFontData_t)tt_builtin_lookup("gdi32", "GetFontData");
+    gdi.GetGlyphIndicesW = (GetGlyphIndicesW_t)tt_builtin_lookup("gdi32", "GetGlyphIndicesW");
+    gdi.GetCharABCWidthsI = (GetCharABCWidthsI_t)tt_builtin_lookup("gdi32", "GetCharABCWidthsI");
+    gdi.GetCharABCWidthsW = (GetCharABCWidthsW_t)tt_builtin_lookup("gdi32", "GetCharABCWidthsW");
+    gdi.ExtTextOutW = (ExtTextOutW_t)tt_builtin_lookup("gdi32", "ExtTextOutW");
+}
+
+inline unsigned be16(const std::vector<uint8_t> &t, size_t o) { return o + 2 <= t.size() ? (unsigned)t[o] << 8 | t[o + 1] : 0; }
+inline uint32_t be32(const std::vector<uint8_t> &t, size_t o) { return o + 4 <= t.size() ? (uint32_t)be16(t, o) << 16 | be16(t, o + 2) : 0; }
+
+/* the cmap subtable GDI's FreeType face would use: Unicode full repertoire, BMP, then symbol */
+void pick_cmap(usp_cache *c)
+{
+    auto it = c->tables.find(TAG('c','m','a','p'));
+    if (it == c->tables.end()) return;
+    const std::vector<uint8_t> &t = it->second;
+    size_t best = 0; int rank = 0;
+    for (unsigned i = 0, n = be16(t, 2); i < n && 4 + i * 8 + 8 <= t.size(); i++) {
+        unsigned plat = be16(t, 4 + i * 8), enc = be16(t, 6 + i * 8);
+        size_t off = be32(t, 8 + i * 8);
+        unsigned fmt = be16(t, off);
+        int r = 0;
+        if (fmt == 12 && ((plat == 3 && enc == 10) || plat == 0)) r = 4;
+        else if (fmt == 4 && ((plat == 3 && enc == 1) || plat == 0)) r = 3;
+        else if (fmt == 4 && plat == 3 && enc == 0) r = 2;
+        if (r > rank) { rank = r; best = off; c->symbol = r == 2; }
+    }
+    if (rank) { c->cmap_sub = best; c->cmap_fmt = be16(t, best); c->sfnt = true; }
+}
+WORD cmap_raw(usp_cache *c, uint32_t ch)
+{
+    auto it = c->tables.find(TAG('c','m','a','p'));
+    if (it == c->tables.end()) return 0;
+    const std::vector<uint8_t> &t = it->second;
+    size_t s = c->cmap_sub;
+    if (c->cmap_fmt == 12) {
+        uint32_t n = be32(t, s + 12), lo = 0, hi = n;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi) / 2; size_t g = s + 16 + (size_t)mid * 12;
+            uint32_t a = be32(t, g), b = be32(t, g + 4);
+            if (ch < a) hi = mid; else if (ch > b) lo = mid + 1;
+            else { uint32_t gid = be32(t, g + 8) + (ch - a); return gid < 0x10000 ? (WORD)gid : 0; }
+        }
+        return 0;
+    }
+    if (c->cmap_fmt != 4) return 0;
+    if (ch > 0xFFFF) return 0;
+    unsigned segs = be16(t, s + 6) / 2;
+    size_t ends = s + 14, starts = ends + segs * 2 + 2, deltas = starts + segs * 2, offs = deltas + segs * 2;
+    unsigned lo = 0, hi = segs;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (ch > be16(t, ends + mid * 2)) lo = mid + 1; else hi = mid;
+    }
+    if (lo >= segs || ch < be16(t, starts + lo * 2)) return 0;
+    unsigned delta = be16(t, deltas + lo * 2), ro = be16(t, offs + lo * 2);
+    if (!ro) return (WORD)(ch + delta);
+    size_t at = offs + lo * 2 + ro + (ch - be16(t, starts + lo * 2)) * 2;
+    unsigned g = be16(t, at);
+    return g ? (WORD)(g + delta) : 0;
+}
+/* symbol fonts map their characters at U+F0xx; GDI finds 0x20..0xFF there too */
+WORD cmap_lookup(usp_cache *c, uint32_t ch)
+{
+    WORD g = cmap_raw(c, ch);
+    if (!g && c->symbol && ch < 0x100) g = cmap_raw(c, ch | 0xF000);
+    return g;
+}
+
+#ifdef USP_HB
+hb_blob_t *ref_table(hb_face_t *, hb_tag_t tag, void *user)
+{
+    usp_cache *c = (usp_cache *)user;
+    auto it = c->tables.find(__builtin_bswap32(tag));
+    if (it == c->tables.end() || it->second.empty()) return nullptr;
+    return hb.blob_create((const char *)it->second.data(), (unsigned)it->second.size(), HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+}
+#endif
+
+/* glyph ABC widths: cached; missing ones come from the DC (E_PENDING without one) */
+HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
+{
+    std::vector<WORD> miss;
+    for (int i = 0; i < n; i++) {
+        auto it = c->abc.find(g[i]);
+        if (it != c->abc.end()) out[i] = it->second;
+        else miss.push_back(g[i]);
+    }
+    if (miss.empty()) return S_OK;
+    if (!hdc) return E_PENDING_;
+    std::sort(miss.begin(), miss.end()); miss.erase(std::unique(miss.begin(), miss.end()), miss.end());
+    std::vector<ABC_> got(miss.size());
+    if (!gdi.GetCharABCWidthsI || !gdi.GetCharABCWidthsI(hdc, 0, (UINT)miss.size(), miss.data(), got.data())) return E_FAIL_;
+    if (c->abc.size() > 65536) c->abc.clear();
+    for (size_t i = 0; i < miss.size(); i++) c->abc[miss[i]] = got[i];
+    for (int i = 0; i < n; i++) out[i] = c->abc[g[i]];
+    return S_OK;
+}
+HRESULT char_abc(HDC hdc, usp_cache *c, WCHAR ch, ABC_ *out)
+{
+    auto it = c->char_abc.find(ch);
+    if (it != c->char_abc.end()) { *out = it->second; return S_OK; }
+    if (!hdc) return E_PENDING_;
+    if (!gdi.GetCharABCWidthsW || !gdi.GetCharABCWidthsW(hdc, ch, ch, out)) return E_FAIL_;
+    c->char_abc[ch] = *out;
+    return S_OK;
+}
+
+usp_cache *create_cache(HDC hdc, const LOGFONT_RAW &lf, const TEXTMETRICW_ &tm)
+{
+    usp_cache *c = new usp_cache();
+    c->lf = lf; c->tm = tm;
+    c->ppem = tm.tmHeight - tm.tmInternalLeading;
+    static const ULONG want[] = { TAG('c','m','a','p'), TAG('h','e','a','d'), TAG('h','h','e','a'), TAG('h','m','t','x'), TAG('m','a','x','p'),
+        TAG('O','S','/','2'), TAG('G','S','U','B'), TAG('G','P','O','S'), TAG('G','D','E','F'), TAG('k','e','r','n'), TAG('p','o','s','t'),
+        TAG('v','h','e','a'), TAG('v','m','t','x'), TAG('m','o','r','x'), TAG('k','e','r','x') };
+    for (ULONG tag : want) {
+        DWORD len = gdi.GetFontData ? gdi.GetFontData(hdc, tag, 0, nullptr, 0) : 0xFFFFFFFF;
+        if (len == 0xFFFFFFFF || !len || len > (64u << 20)) continue;
+        std::vector<uint8_t> &t = c->tables[tag];
+        t.resize(len);
+        if (gdi.GetFontData(hdc, tag, 0, t.data(), len) != len) c->tables.erase(tag);
+    }
+    pick_cmap(c);
+    auto head = c->tables.find(TAG('h','e','a','d'));
+    c->upem = head != c->tables.end() ? (int)be16(head->second, 18) : 0;
+    if (c->upem < 16 || c->upem > 16384) c->upem = 2048;
+#ifdef USP_HB
+    if (c->sfnt && have_hb()) {
+        c->face = hb.face_create_for_tables(ref_table, c, nullptr);
+        hb.face_set_upem(c->face, (unsigned)c->upem);
+        c->font = hb.font_create(c->face);
+        hb.font_set_scale(c->font, c->upem, c->upem);
+    }
+#endif
+    /* SCRIPT_FONTPROPERTIES: blank, default, invalid and kashida glyphs */
+    auto glyph = [&](WCHAR ch, bool mark) -> WORD {
+        if (c->sfnt) { WORD g = cmap_lookup(c, ch); return g || !mark ? g : 0xFFFF; }
+        WORD g = 0;
+        if (gdi.GetGlyphIndicesW) gdi.GetGlyphIndicesW(hdc, &ch, 1, &g, mark ? 1 : 0);
+        return g;
+    };
+    SCRIPT_FONTPROPERTIES_ &fp = c->fp;
+    fp.cBytes = sizeof fp;
+    c->space_glyph = fp.wgBlank = glyph(0x20, false);
+    fp.wgDefault = c->sfnt ? 0 : tm.tmDefaultChar;
+    WORD inv = glyph(0xF71B, true);
+    if (inv == 0xFFFF) inv = glyph(0x200B, true);
+    if (inv == 0xFFFF) inv = glyph(0x20, true);
+    fp.wgInvalid = inv == 0xFFFF ? 0 : inv;
+    fp.wgKashida = glyph(0x640, true);
+    fp.iKashidaWidth = 0;
+    if (fp.wgKashida != 0xFFFF) { ABC_ a; if (glyph_abcs(hdc, c, &fp.wgKashida, 1, &a) == S_OK) fp.iKashidaWidth = a.abcA + (int)a.abcB + a.abcC; }
+    return c;
+}
+void destroy_cache(usp_cache *c)
+{
+#ifdef USP_HB
+    if (c->font) hb.font_destroy(c->font);
+    if (c->face) hb.face_destroy(c->face);
+#endif
+    delete c;
+}
+
+/* *psc, or the shared cache of the DC's font (created and referenced into *psc) */
+HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
+{
+    if (*psc) { *out = (usp_cache *)*psc; return S_OK; }
+    if (!hdc) return E_PENDING_;
+    pthread_once(&gdi_once, gdi_load);
+    LOGFONT_RAW lf = {};
+    TEXTMETRICW_ tm = {};
+    HANDLE font = gdi.GetCurrentObject ? gdi.GetCurrentObject(hdc, 6 /* OBJ_FONT */) : nullptr;
+    if (!font || !gdi.GetObjectW(font, sizeof lf.b, lf.b) || !gdi.GetTextMetricsW(hdc, &tm)) return E_INVALIDARG;
+    tt::ScopedLock l(caches_lock);
+    for (usp_cache *c : caches)
+        if (!memcmp(&c->lf, &lf, sizeof lf) && c->tm.tmHeight == tm.tmHeight && c->tm.tmAscent == tm.tmAscent && c->tm.tmAveCharWidth == tm.tmAveCharWidth
+            && c->tm.tmMaxCharWidth == tm.tmMaxCharWidth && c->tm.tmWeight == tm.tmWeight && c->tm.tmInternalLeading == tm.tmInternalLeading) { c->refs++; *psc = c; *out = c; return S_OK; }
+    usp_cache *c = create_cache(hdc, lf, tm);
+    if (!c) return E_OUTOFMEMORY;
+    caches.push_back(c);
+    *psc = c; *out = c;
+    return S_OK;
+}
+void release_cache(usp_cache *c)
+{
+    tt::ScopedLock l(caches_lock);
+    if (--c->refs) return;
+    caches.erase(std::find(caches.begin(), caches.end(), c));
+    l.unlock();
+    destroy_cache(c);
+}
+
+/* characters drawn as an invisible blank: controls, joiners, bidi and other format controls */
+inline bool zero_width_char(uint32_t c)
+{
+    if (c < 0x20 || (c >= 0x7F && c < 0xA0)) return true;
+    return (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x2069) || c == 0xFEFF;
+}
+inline bool is_mark(uint32_t c) { int t = u_charType((UChar32)c); return t == U_NON_SPACING_MARK || t == U_ENCLOSING_MARK || t == U_COMBINING_SPACING_MARK; }
+
+/* one shaped glyph before the output conversion: logical order, cluster = first character */
+struct sglyph { WORD gid; int cluster; bool mark; int adv, du, dv, dadv; };
+
+/* the shaping result -> Uniscribe's arrays (glyphs in visual order for RTL runs) */
+HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int n, std::vector<sglyph> &gl, int max,
+             WORD *out, WORD *logclust, SCRIPT_VISATTR_ *va, int *count)
+{
+    int ng = (int)gl.size();
+    if (ng > max) return E_OUTOFMEMORY;
+    bool rtl = psa->fRTL && !psa->fLogicalOrder;
+    if (rtl) std::reverse(gl.begin(), gl.end());
+    /* each character's cluster start, then the cluster's glyph range */
+    std::vector<int> start((size_t)n, 0);
+    {
+        std::vector<char> is_start((size_t)n, 0);
+        for (auto &g : gl) if (g.cluster >= 0 && g.cluster < n) is_start[g.cluster] = 1;
+        int cur = 0;
+        for (int i = 0; i < n; i++) { if (is_start[i]) cur = i; start[i] = cur; }
+    }
+    std::vector<int> lo_of((size_t)n, -1), hi_of((size_t)n, -1);
+    for (int k = 0; k < ng; k++) {
+        int cs = gl[k].cluster;
+        if (cs < 0 || cs >= n) continue;
+        if (lo_of[cs] < 0) lo_of[cs] = k;
+        hi_of[cs] = k;
+    }
+    for (int i = 0; i < n; i++) {
+        int lo = lo_of[start[i]], hi = hi_of[start[i]];
+        if (lo < 0) lo = hi = 0;
+        logclust[i] = (WORD)(rtl ? hi : lo);
+    }
+    bool arabic = psa->eScript == SC_ARABIC || psa->eScript == 9 /* Syriac */ || psa->eScript == 65 /* NKo */;
+    for (int k = 0; k < ng; k++) {
+        const sglyph &g = gl[k];
+        SCRIPT_VISATTR_ &v = va[k];
+        memset(&v, 0, sizeof v);
+        int ci = std::min(std::max(g.cluster, 0), n - 1);
+        uint32_t ch = chars[ci];
+        bool first = (int)logclust[ci] == k;
+        v.fClusterStart = first;
+        v.fDiacritic = g.mark;
+        v.fZeroWidth = g.mark;
+        if (g.mark) v.uJustification = SCRIPT_JUSTIFY_NONE;
+        else if (ch == 0x20 || ch == 0xA0 || ch == 0x3000) v.uJustification = arabic ? SCRIPT_JUSTIFY_ARABIC_BLANK : SCRIPT_JUSTIFY_BLANK;
+        else v.uJustification = arabic ? SCRIPT_JUSTIFY_ARABIC_NORMAL : SCRIPT_JUSTIFY_CHARACTER;
+        out[k] = g.gid;
+    }
+    /* invisible characters: a zero-width blank (Windows shows them only with fDisplayZWG) */
+    for (int i = 0; i < n; i++) {
+        /* in a control item every control; elsewhere only the joiners and ZWSP */
+        bool joiner = chars[i] >= 0x200B && chars[i] <= 0x200D;
+        if (psa->s.fDisplayZWG || !(joiner || (psa->eScript == SC_CONTROL && zero_width_char(chars[i])))) continue;
+        int k = logclust[i];
+        if (k >= ng) continue;
+        bool alone = (i == 0 || logclust[i - 1] != k) && (i + 1 == n || logclust[i + 1] != k);
+        if (!alone) continue;
+        out[k] = psa->fNoGlyphIndex ? (chars[i] >= 0x200B && chars[i] <= 0x200D ? 0x20 : out[k]) : c->space_glyph;
+        if (!psa->fNoGlyphIndex || (chars[i] >= 0x200B && chars[i] <= 0x200D)) va[k].fZeroWidth = 1;
+        va[k].uJustification = SCRIPT_JUSTIFY_NONE;
+    }
+    *count = ng;
+    return S_OK;
+}
+}
+
+namespace {
+struct range_features { int start, end; const OPENTYPE_FEATURE_RECORD_ *rec; int n; };
+
+/* the run's characters as they are shaped: digit substitution, mirroring (fallback shaper only) */
+void prepare_chars(const SCRIPT_ANALYSIS_ *psa, const WCHAR *in, int n, std::vector<WCHAR> &out)
+{
+    out.assign(in, in + n);
+    if (psa->s.fDigitSubstitute && sc_numeric(psa->eScript))
+        if (WCHAR zero = native_zero(scripts[psa->eScript].langid))
+            for (WCHAR &ch : out) if (ch >= '0' && ch <= '9') ch = (WCHAR)(zero + (ch - '0'));
+}
+
+/* without HarfBuzz: the cmap, mirrored glyphs in RTL runs, Arabic presentation forms (ICU),
+ * clusters for surrogate pairs and combining marks */
+HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *s, int n, std::vector<sglyph> &gl)
+{
+    std::vector<WCHAR> shaped(s, s + n);
+    int sc = psa->eScript;
+    if ((sc == SC_ARABIC || sc == SC_PERSIAN || sc == SC_ARABIC_NUM) && !psa->s.fCharShape) {
+        UErrorCode err = U_ZERO_ERROR;
+        std::vector<UChar> tmp((size_t)n);
+        int r = u_shapeArabic((const UChar *)s, n, tmp.data(), n, U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR | U_SHAPE_TEXT_DIRECTION_LOGICAL, &err);
+        if (U_SUCCESS(err) && r == n) for (int i = 0; i < n; i++) shaped[i] = (WCHAR)tmp[i];
+    }
+    for (int i = 0; i < n; ) {
+        uint32_t ch = pair_at(s, i, n);
+        int used = ch ? 2 : 1;
+        if (!ch) ch = shaped[i];
+        if (psa->fRTL && !psa->s.fInhibitSymSwap) ch = (uint32_t)u_charMirror((UChar32)ch);
+        /* an alef the lam-alef ligature absorbed */
+        if (shaped[i] == 0x20 && s[i] != 0x20 && !gl.empty()) { i += used; continue; }
+        bool mark = is_mark(ch) && !gl.empty();
+        WORD g;
+        if (c->sfnt) {
+            g = cmap_lookup(c, ch);
+            if (!g && shaped[i] != s[i]) g = cmap_lookup(c, s[i]);   /* the font lacks the presentation form */
+        } else {
+            auto it = c->gdi_glyph.find(ch);
+            if (it != c->gdi_glyph.end()) g = it->second;
+            else {
+                if (!hdc) return E_PENDING_;
+                WCHAR w[2] = { (WCHAR)ch, 0 };
+                g = 0;
+                if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, w, 1, &g, 0);
+                c->gdi_glyph[ch] = g;
+            }
+        }
+        sglyph sg = { g, i, mark, 0, 0, 0, 0 };
+        if (mark) sg.cluster = gl.back().cluster;
+        gl.push_back(sg);
+        i += used;
+    }
+    return S_OK;
+}
+
+#ifdef USP_HB
+inline hb_tag_t hbtag(ULONG t) { return __builtin_bswap32(t); }
+void shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const WCHAR *s, int n,
+              const std::vector<range_features> &ranges, std::vector<sglyph> &gl)
+{
+    hb_buffer_t *b = hb.buffer_create();
+    hb.buffer_add_utf16(b, (const uint16_t *)s, n, 0, n);
+    hb.buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
+    if (!script_tag) script_tag = scripts[psa->eScript].tag;
+    if (script_tag) hb.buffer_set_script(b, hb.ot_tag_to_script(hbtag(script_tag)));
+    if (lang_tag) hb.buffer_set_language(b, hb.ot_tag_to_language(hbtag(lang_tag)));
+    hb.buffer_guess_segment_properties(b);
+    hb.buffer_set_direction(b, psa->fRTL ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    std::vector<hb_feature_t> feats;
+    if (psa->s.fInhibitLigate) {
+        feats.push_back({ HB_TAG('l','i','g','a'), 0, 0, (unsigned)-1 });
+        feats.push_back({ HB_TAG('c','l','i','g'), 0, 0, (unsigned)-1 });
+    }
+    for (const range_features &r : ranges)
+        for (int i = 0; i < r.n; i++)
+            feats.push_back({ hbtag(r.rec[i].tagFeature), (uint32_t)r.rec[i].lParameter, (unsigned)r.start, (unsigned)r.end });
+    hb.shape(c->font, b, feats.data(), (unsigned)feats.size());
+    unsigned cnt = 0, pcnt = 0;
+    hb_glyph_info_t *info = hb.buffer_get_glyph_infos(b, &cnt);
+    hb_glyph_position_t *pos = hb.buffer_get_glyph_positions(b, &pcnt);
+    gl.reserve(cnt);
+    for (unsigned k = 0; k < cnt; k++) {
+        sglyph g;
+        g.gid = (WORD)info[k].codepoint;
+        g.cluster = (int)info[k].cluster;
+        g.mark = hb.ot_layout_get_glyph_class(c->face, info[k].codepoint) == HB_OT_LAYOUT_GLYPH_CLASS_MARK;
+        g.adv = pos[k].x_advance; g.du = pos[k].x_offset; g.dv = pos[k].y_offset;
+        g.dadv = pos[k].x_advance - hb.font_get_glyph_h_advance(c->font, info[k].codepoint);
+        /* format controls in a text item: the font's own glyph, as GDI maps them */
+        uint32_t ch = g.cluster >= 0 && g.cluster < n ? s[g.cluster] : 0;
+        if (ch >= 0x200E && zero_width_char(ch) && psa->eScript != SC_CONTROL) { g.gid = cmap_lookup(c, ch); g.adv = g.du = g.dv = g.dadv = 0; }
+        gl.push_back(g);
+    }
+    hb.buffer_destroy(b);
+    /* HarfBuzz returns RTL runs in visual order: back to logical, emit() reverses again */
+    if (psa->fRTL) std::reverse(gl.begin(), gl.end());
+    /* combining marks and the second half of a pair belong to the preceding cluster */
+    for (size_t k = 1; k < gl.size(); k++) {
+        int ci = gl[k].cluster;
+        if (ci > 0 && ci < n && ci != gl[k - 1].cluster && (is_mark(s[ci]) || is_low(s[ci]))) {
+            int to = gl[k - 1].cluster;
+            for (size_t q = k; q < gl.size() && gl[q].cluster == ci; q++) gl[q].cluster = to;
+        }
+    }
+}
+#endif
+
+/* the common part of ScriptShape and ScriptShapeOpenType */
+HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const std::vector<range_features> &ranges,
+              const WCHAR *chars, int n, int max, WORD *out, WORD *logclust, SCRIPT_VISATTR_ *va, int *count)
+{
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (n > max) return E_OUTOFMEMORY;
+    psa->eScript = (WORD)sc_clamp(psa->eScript);
+    tt::ScopedLock l(c->lock);
+    if (!c->sfnt && !psa->fNoGlyphIndex && !gdi.GetGlyphIndicesW) psa->fNoGlyphIndex = 1;
+    std::vector<WCHAR> s;
+    prepare_chars(psa, chars, n, s);
+    std::vector<sglyph> gl;
+    if (psa->fNoGlyphIndex) {
+        for (int i = 0; i < n; i++) {
+            WCHAR ch = s[i];
+            if (psa->fRTL && !psa->s.fInhibitSymSwap) ch = (WCHAR)u_charMirror(ch);
+            gl.push_back({ ch, i, false, 0, 0, 0, 0 });
+        }
+    } else {
+#ifdef USP_HB
+        if (c->font) shape_hb(c, psa, script_tag, lang_tag, s.data(), n, ranges, gl);
+        else
+#endif
+        if ((hr = shape_simple(hdc, c, psa, s.data(), n, gl)) != S_OK) return hr;
+        /* a complex script the font has no glyphs for: the caller falls back to another font */
+        if (sc_complex(psa->eScript) && psa->eScript != SC_CONTROL && psa->eScript != SC_SURROGATES) {
+            bool any = false, real = false;
+            for (auto &g : gl) {
+                uint32_t ch = s[std::min(std::max(g.cluster, 0), n - 1)];
+                if (zero_width_char(ch) || ch == 0x20) continue;
+                real = true;
+                if (g.gid) { any = true; break; }
+            }
+            if (real && !any) return USP_E_SCRIPT_NOT_IN_FONT;
+        }
+    }
+    if ((int)gl.size() > max) return E_OUTOFMEMORY;
+    hr = emit(c, psa, s.data(), n, gl, max, out, logclust, va, count);
+    if (hr != S_OK) return hr;
+    /* remember the GPOS adjustments for ScriptPlace on these glyphs */
+    bool pos = false;
+    for (auto &g : gl) if (g.dadv || g.du || g.dv) { pos = true; break; }
+    if (pos && !psa->fNoGlyphIndex) {
+        place_run &r = c->recent[c->recent_next++ % 8];
+        r.glyphs.assign(out, out + *count);
+        r.dadv.resize(gl.size()); r.du.resize(gl.size()); r.dv.resize(gl.size());
+        for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
+        r.rtl = psa->fRTL;
+    }
+    return S_OK;
+}
+
+HRESULT place(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISATTR_ *va, size_t va_stride, SCRIPT_ANALYSIS_ *psa,
+              int *adv, GOFFSET_ *off, ABC_ *abc_out)
+{
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    tt::ScopedLock l(c->lock);
+    std::vector<ABC_> abc((size_t)n);
+    if (psa->fNoGlyphIndex) {
+        for (int i = 0; i < n; i++) if ((hr = char_abc(hdc, c, glyphs[i], &abc[i])) != S_OK) return hr;
+    } else if (n && (hr = glyph_abcs(hdc, c, glyphs, n, abc.data())) != S_OK) return hr;
+    const place_run *run = nullptr;
+    for (const place_run &r : c->recent)
+        if ((int)r.glyphs.size() == n && n && !memcmp(r.glyphs.data(), glyphs, (size_t)n * sizeof(WORD))) { run = &r; break; }
+    double scale = c->upem ? (double)c->ppem / c->upem : 0;
+    ABC_ total = {};
+    for (int i = 0; i < n; i++) {
+        const SCRIPT_VISATTR_ *v = (const SCRIPT_VISATTR_ *)((const BYTE *)va + i * va_stride);
+        int a = abc[i].abcA + (int)abc[i].abcB + abc[i].abcC;
+        off[i].du = off[i].dv = 0;
+        if (run) {
+            a += (int)lround(run->dadv[i] * scale);
+            off[i].du = lround(run->du[i] * scale);
+            off[i].dv = lround(run->dv[i] * scale);
+        }
+        if (v->fZeroWidth) { a = 0; abc[i] = {}; }
+        adv[i] = a;
+        if (abc_out) { total.abcA += abc[i].abcA; total.abcB += abc[i].abcB; total.abcC += abc[i].abcC; }
+    }
+    if (abc_out) *abc_out = total;
+    return S_OK;
+}
+}
+
+static WINAPI HRESULT tt_ScriptShape(HDC hdc, void **psc, const WCHAR *chars, int n, int max, SCRIPT_ANALYSIS_ *psa, WORD *out, WORD *logclust,
+                                     SCRIPT_VISATTR_ *va, int *count)
+{
+    if (!psc || !psa || !chars || n <= 0 || max < 0 || !out || !va || !count) return E_INVALIDARG;
+    if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
+    return shape(hdc, psc, psa, 0, 0, {}, chars, n, max, out, logclust, va, count);
+}
+static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG tag_script, ULONG tag_lang, int *range_chars,
+                                             TEXTRANGE_PROPERTIES_ **range_props, int nranges, const WCHAR *chars, int n, int max, WORD *logclust,
+                                             SCRIPT_CHARPROP_ *char_props, WORD *out, SCRIPT_GLYPHPROP_ *glyph_props, int *count)
+{
+    if (!psc || !psa || !chars || n <= 0 || max < 0 || !out || !char_props || !glyph_props || !count || nranges < 0) return E_INVALIDARG;
+    if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
+    if (nranges && (!range_chars || !range_props)) return E_INVALIDARG;
+    std::vector<range_features> ranges;
+    for (int i = 0, at = 0; i < nranges; i++) {
+        int len = range_chars[i];
+        if (len < 0) return E_INVALIDARG;
+        if (range_props[i] && range_props[i]->cotfRecords > 0 && range_props[i]->potfRecords)
+            ranges.push_back({ at, at + len, range_props[i]->potfRecords, range_props[i]->cotfRecords });
+        at += len;
+    }
+    std::vector<SCRIPT_VISATTR_> va((size_t)std::max(max, 0) + 1);
+    HRESULT hr = shape(hdc, psc, psa, tag_script, tag_lang, ranges, chars, n, max, out, logclust, va.data(), count);
+    if (hr != S_OK) return hr;
+    for (int k = 0; k < *count; k++) { glyph_props[k].sva = va[k]; glyph_props[k].reserved = 0; }
+    /* Windows marks the spaces of complex scripts (outside Arabic) as able to stand alone */
+    for (int i = 0; i < n; i++) {
+        char_props[i].fCanGlyphAlone = chars[i] == 0x20 && sc_complex(psa->eScript) && psa->eScript != SC_ARABIC && psa->eScript != SC_CONTROL;
+        char_props[i].reserved = 0;
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptPlace(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISATTR_ *va, SCRIPT_ANALYSIS_ *psa,
+                                     int *adv, GOFFSET_ *off, ABC_ *abc)
+{
+    if (!psc || !psa || !va || !adv || !off || n < 0 || (n && !glyphs)) return E_INVALIDARG;
+    return place(hdc, psc, glyphs, n, va, sizeof *va, psa, adv, off, abc);
+}
+static WINAPI HRESULT tt_ScriptPlaceOpenType(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG tag_script, ULONG tag_lang, int *range_chars,
+                                             TEXTRANGE_PROPERTIES_ **range_props, int nranges, const WCHAR *chars, WORD *logclust,
+                                             SCRIPT_CHARPROP_ *char_props, int nchars, const WORD *glyphs, const SCRIPT_GLYPHPROP_ *glyph_props,
+                                             int n, int *adv, GOFFSET_ *off, ABC_ *abc)
+{
+    if (!psc || !psa || !glyph_props || !adv || !off || n < 0 || (n && !glyphs)) return E_INVALIDARG;
+    return place(hdc, psc, glyphs, n, &glyph_props[0].sva, sizeof *glyph_props, psa, adv, off, abc);
+}
+
+static WINAPI HRESULT tt_ScriptFreeCache(void **psc)
+{
+    if (!psc) return E_INVALIDARG;
+    if (*psc) release_cache((usp_cache *)*psc);
+    *psc = nullptr;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptCacheGetHeight(HDC hdc, void **psc, LONG *height)
+{
+    if (!psc || !height) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    *height = c->tm.tmHeight;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptGetFontProperties(HDC hdc, void **psc, SCRIPT_FONTPROPERTIES_ *fp)
+{
+    if (!psc || !fp) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (fp->cBytes != (int)sizeof *fp) return E_INVALIDARG;
+    *fp = c->fp;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptGetGlyphABCWidth(HDC hdc, void **psc, WORD glyph, ABC_ *abc)
+{
+    if (!psc || !abc) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    tt::ScopedLock l(c->lock);
+    return glyph_abcs(hdc, c, &glyph, 1, abc);
+}
+/* the font's own mapping, no shaping and no special cases for control characters */
+static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, int n, DWORD flags, WORD *out)
+{
+    if (!psc || !chars || !out || n < 0) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    tt::ScopedLock l(c->lock);
+    hr = S_OK;
+    for (int i = 0; i < n; i++) {
+        uint32_t ch = pair_at(chars, i, n);
+        bool pair = ch != 0;
+        if (!pair) ch = chars[i];
+        if (flags & 1 /* SGCM_RTL */) ch = (uint32_t)u_charMirror((UChar32)ch);
+        WORD g = 0;
+        if (c->sfnt) g = cmap_lookup(c, ch);
+        else {
+            auto it = c->gdi_glyph.find(ch);
+            if (it != c->gdi_glyph.end()) g = it->second;
+            else if (!hdc) return E_PENDING_;
+            else { WCHAR w = (WCHAR)ch; if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0); c->gdi_glyph[ch] = g; }
+        }
+        out[i] = g;
+        if (!g) hr = S_FALSE;
+        if (pair) out[++i] = 0;
+    }
+    return hr;
+}
+
+static WINAPI HRESULT tt_ScriptTextOut(HDC hdc, void **psc, int x, int y, UINT opts, const RECT *rc, const SCRIPT_ANALYSIS_ *psa,
+                                       const WCHAR *reserved, int ireserved, const WORD *glyphs, int n, const int *adv, const int *justify,
+                                       const GOFFSET_ *off)
+{
+    if (!hdc || !psc || !psa || !adv || n < 0 || (n && !glyphs)) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (!gdi.ExtTextOutW) return E_FAIL_;
+    opts &= 4 /* ETO_CLIPPED */ | 2 /* ETO_OPAQUE */;
+    if (!psa->fNoGlyphIndex) opts |= 0x10 /* ETO_GLYPH_INDEX */;
+    std::vector<int> dx((size_t)n);
+    bool offsets = false;
+    for (int i = 0; i < n; i++) {
+        dx[i] = justify ? justify[i] : adv[i];
+        if (off && (off[i].du || off[i].dv)) offsets = true;
+    }
+    if (!offsets) return gdi.ExtTextOutW(hdc, x, y, opts, rc, (const WCHAR *)glyphs, (UINT)n, dx.data()) ? S_OK : E_FAIL_;
+    /* glyphs moved by GOFFSET (marks, GPOS): the background first, then glyph by glyph */
+    if ((opts & 2) && rc) gdi.ExtTextOutW(hdc, x, y, opts & ~0x10u, rc, nullptr, 0, nullptr);
+    UINT each = opts & ~2u;
+    int pen = x;
+    for (int i = 0; i < n; i++) {
+        int gx = pen + (off ? off[i].du : 0), gy = y - (off ? off[i].dv : 0);
+        if (!gdi.ExtTextOutW(hdc, gx, gy, each, rc, (const WCHAR *)&glyphs[i], 1, &dx[i])) return E_FAIL_;
+        pen += dx[i];
+    }
+    return S_OK;
+}
+
+/* ---- clusters, carets and hit testing.
+ * A cluster's glyphs: LTR from its pwLogClust value up to the next cluster's; RTL (visual order)
+ * from the next cluster's value + 1 up to its own. Characters share their cluster's width evenly,
+ * except in scripts that need caret information, where carets only stop at cluster edges. */
+namespace {
+struct cluster { int first, count, lo, hi, ga, gb; };   /* characters [first, first+count), x range [lo, hi), glyphs [ga, gb) */
+void clusters(int nch, int ngl, const WORD *lc, const int *adv, bool rtl, std::vector<cluster> &out, int *total)
+{
+    out.clear();
+    std::vector<int> gx((size_t)ngl + 1, 0);
+    for (int g = 0; g < ngl; g++) gx[g + 1] = gx[g] + adv[g];
+    *total = gx[ngl];
+    for (int i = 0; i < nch; ) {
+        int j = i + 1;
+        while (j < nch && lc[j] == lc[i]) j++;
+        int v = std::min<int>(lc[i], ngl > 0 ? ngl - 1 : 0), a, b;
+        if (!rtl) { int nxt = j < nch ? std::min<int>(lc[j], ngl) : ngl; a = v; b = std::max(nxt, v); }
+        else { int nxt = j < nch ? lc[j] : -1; a = std::min(nxt + 1, v); b = v + 1; }
+        if (ngl <= 0) a = b = 0;
+        a = std::max(0, std::min(a, ngl)); b = std::max(0, std::min(b, ngl));
+        out.push_back({ i, j - i, gx[a], gx[b], a, b });
+        i = j;
+    }
+}
+/* leading x of every character and of the end (index nch) */
+void char_edges(const std::vector<cluster> &cl, int nch, bool rtl, bool caret, std::vector<int> &lead, std::vector<int> &trail)
+{
+    lead.assign((size_t)nch, 0); trail.assign((size_t)nch, 0);
+    for (const cluster &c : cl) {
+        int w = c.hi - c.lo;
+        for (int j = 0; j < c.count; j++) {
+            int i = c.first + j;
+            if (caret) { lead[i] = rtl ? c.hi : c.lo; trail[i] = rtl ? c.lo : c.hi; continue; }
+            if (!rtl) { lead[i] = c.lo + w * j / c.count; trail[i] = c.lo + w * (j + 1) / c.count; }
+            else { lead[i] = c.lo + w * (c.count - j) / c.count; trail[i] = c.lo + w * (c.count - j - 1) / c.count; }
+        }
+    }
+}
+}
+
+static WINAPI HRESULT tt_ScriptCPtoX(int cp, BOOL trailing, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv,
+                                     const SCRIPT_ANALYSIS_ *psa, int *x)
+{
+    if (!lc || !adv || !psa || !x || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    bool rtl = psa->fRTL && !psa->fLogicalOrder;
+    std::vector<cluster> cl; int total;
+    clusters(nch, ngl, lc, adv, rtl, cl, &total);
+    std::vector<int> lead, trail;
+    char_edges(cl, nch, rtl, sc_caret(sc_clamp(psa->eScript)), lead, trail);
+    int start = rtl ? (cl.empty() ? 0 : lead[0]) : 0, end = rtl ? 0 : (cl.empty() ? 0 : cl.back().hi);
+    if (cp < 0) *x = start;
+    else if (cp >= nch) *x = end;
+    else *x = trailing ? trail[cp] : lead[cp];
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ScriptXtoCP(int x, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv, const SCRIPT_ANALYSIS_ *psa,
+                                     int *cp, int *trailing)
+{
+    if (!lc || !adv || !psa || !cp || !trailing || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    bool rtl = psa->fRTL && !psa->fLogicalOrder;
+    bool caret = sc_caret(sc_clamp(psa->eScript));
+    std::vector<cluster> cl; int total;
+    clusters(nch, ngl, lc, adv, rtl, cl, &total);
+    std::vector<int> lead, trail;
+    char_edges(cl, nch, rtl, caret, lead, trail);
+    if (x < 0) { *cp = -1; *trailing = 1; return S_OK; }
+    if (!rtl) {
+        if (x >= trail[nch - 1] && x >= lead[nch - 1]) { *cp = nch; *trailing = 0; return S_OK; }
+        for (const cluster &c : cl) {
+            if (x < c.lo || x >= c.hi) continue;
+            if (caret) { bool t = (x - c.lo) * 2 >= c.hi - c.lo; *cp = c.first; *trailing = t ? c.count : 0; return S_OK; }
+            for (int j = 0; j < c.count; j++) {
+                int i = c.first + j, lo = lead[i], hi = trail[i];
+                if (x < lo || x >= hi) continue;
+                *cp = i; *trailing = (x - lo) * 2 >= hi - lo; return S_OK;
+            }
+        }
+        *cp = nch; *trailing = 0;
+        return S_OK;
+    }
+    int right = lead[0];
+    if (x > right) { *cp = -1; *trailing = 1; return S_OK; }
+    for (const cluster &c : cl) {
+        bool in = (x > c.lo && x <= c.hi) || (x == 0 && c.lo == 0 && c.hi > 0);
+        if (!in) continue;
+        if (caret) { bool t = (c.hi - x) * 2 >= c.hi - c.lo; *cp = c.first; *trailing = t ? c.count : 0; return S_OK; }
+        for (int j = 0; j < c.count; j++) {
+            int i = c.first + j, lo = trail[i], hi = lead[i];
+            if (!((x > lo && x <= hi) || (x == 0 && lo == 0 && hi > 0))) continue;
+            *cp = i; *trailing = (hi - x) * 2 >= hi - lo; return S_OK;
+        }
+    }
+    *cp = nch - 1; *trailing = 1;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ScriptGetLogicalWidths(const SCRIPT_ANALYSIS_ *psa, int nch, int ngl, const int *adv, const WORD *lc,
+                                                const SCRIPT_VISATTR_ *va, int *dx)
+{
+    if (!psa || !adv || !lc || !dx || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    bool rtl = psa->fRTL && !psa->fLogicalOrder;
+    std::vector<cluster> cl; int total;
+    clusters(nch, ngl, lc, adv, rtl, cl, &total);
+    if (va && !rtl) {
+        /* a character's glyphs run up to the next glyph that starts a cluster */
+        std::vector<int> gx((size_t)ngl + 1, 0);
+        for (int g = 0; g < ngl; g++) gx[g + 1] = gx[g] + adv[g];
+        for (cluster &c : cl) {
+            int v = std::min<int>(lc[c.first], ngl), e = v + 1;
+            while (e < ngl && !va[e].fClusterStart) e++;
+            if (v < ngl) { c.lo = gx[v]; c.hi = gx[std::min(e, ngl)]; }
+        }
+    }
+    for (const cluster &c : cl) {
+        int w = c.hi - c.lo, each = w / c.count;
+        for (int j = 0; j < c.count; j++) dx[c.first + j] = j + 1 == c.count ? w - each * (c.count - 1) : each;
+    }
+    return S_OK;
+}
+
+/* glyph advances that give the characters the logical widths piDx asks for */
+static WINAPI HRESULT tt_ScriptApplyLogicalWidth(const int *dx, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv,
+                                                 const SCRIPT_ANALYSIS_ *psa, ABC_ *abc, int *justify)
+{
+    if (!dx || !lc || !va || !adv || !psa || !justify || nch <= 0 || ngl <= 0) return E_INVALIDARG;
+    bool rtl = psa->fRTL && !psa->fLogicalOrder;
+    for (int g = 0; g < ngl; g++) justify[g] = adv[g];
+    std::vector<cluster> cl; int total;
+    clusters(nch, ngl, lc, adv, rtl, cl, &total);
+    int sum = 0;
+    for (const cluster &c : cl) {
+        int want = 0;
+        for (int j = 0; j < c.count; j++) want += dx[c.first + j];
+        sum += want;
+        /* the cluster's last visual glyph with a width takes the difference */
+        int target = -1;
+        for (int g = c.ga; g < c.gb; g++) if (adv[g]) target = g;
+        if (target >= 0) justify[target] += want - (c.hi - c.lo);
+    }
+    if (abc) { abc->abcA = 0; abc->abcB = (UINT)sum; abc->abcC = 0; }
+    return S_OK;
+}
+
+/* spread iDx over the blanks, else between the characters */
+static WINAPI HRESULT tt_ScriptJustify(const SCRIPT_VISATTR_ *va, const int *adv, int n, int dx, int min_kashida, int *justify)
+{
+    if (!va || !adv || !justify || n <= 0) return E_INVALIDARG;
+    int sum = 0;
+    for (int i = 0; i < n; i++) { justify[i] = adv[i]; sum += adv[i]; }
+    int extra = dx - sum;
+    if (!extra) return S_OK;
+    std::vector<int> slots;
+    for (int i = 0; i < n; i++) if (va[i].uJustification == SCRIPT_JUSTIFY_BLANK || va[i].uJustification == SCRIPT_JUSTIFY_ARABIC_BLANK) slots.push_back(i);
+    if (slots.empty())
+        for (int i = 0; i < n - 1; i++) if (va[i].uJustification != SCRIPT_JUSTIFY_NONE && !va[i].fZeroWidth) slots.push_back(i);
+    if (slots.empty()) slots.push_back(n - 1);
+    int k = (int)slots.size();
+    for (int j = 0; j < k; j++) {
+        int add = extra / (k - j);
+        if (adv[slots[j]] + add < 0) add = -adv[slots[j]];
+        justify[slots[j]] += add;
+        extra -= add;
+    }
+    return S_OK;
+}
+
+/* ---- ScriptBreak: ICU character, word and line boundaries (iterators kept per thread) */
+namespace {
+struct break_its { UBreakIterator *ch = nullptr, *word = nullptr, *line = nullptr; };
+__thread break_its *tls_breaks;
+UBreakIterator *break_it(UBreakIteratorType type, UBreakIterator **slot, const UChar *s, int n)
+{
+    UErrorCode err = U_ZERO_ERROR;
+    if (!*slot) *slot = ubrk_open(type, "", nullptr, 0, &err);
+    if (!*slot || U_FAILURE(err)) { *slot = nullptr; return nullptr; }
+    ubrk_setText(*slot, s, n, &err);
+    return U_SUCCESS(err) ? *slot : nullptr;
+}
+}
+static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANALYSIS_ *psa, SCRIPT_LOGATTR_ *la)
+{
+    if (n < 0 || !chars || !psa || !la) return E_INVALIDARG;
+    if (!n) return E_FAIL_;
+    if (!tls_breaks) tls_breaks = new break_its();
+    const UChar *u = (const UChar *)chars;
+    memset(la, 0, (size_t)n);
+    UBreakIterator *ci = break_it(UBRK_CHARACTER, &tls_breaks->ch, u, n);
+    UBreakIterator *wi = break_it(UBRK_WORD, &tls_breaks->word, u, n);
+    UBreakIterator *li = break_it(UBRK_LINE, &tls_breaks->line, u, n);
+    for (int i = 0; i < n; i++) {
+        WCHAR c = chars[i];
+        la[i].fWhiteSpace = c == 0x20 || c == 0x09 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F;
+        la[i].fCharStop = ci ? (bool)ubrk_isBoundary(ci, i) : !is_low(c);
+    }
+    if (wi) {
+        /* a word starts at a boundary whose segment is a word (letters, numbers, ideographs) */
+        int b = ubrk_first(wi);
+        for (int nb; (nb = ubrk_next(wi)) != UBRK_DONE; b = nb)
+            if (b < n && ubrk_getRuleStatus(wi) >= UBRK_WORD_NUMBER) la[b].fWordStop = 1;
+    }
+    if (li)
+        for (int b = ubrk_first(li); (b = ubrk_next(li)) != UBRK_DONE; )
+            if (b > 0 && b < n && !la[b].fWhiteSpace && ubrk_getRuleStatus(li) < UBRK_LINE_HARD) la[b].fSoftBreak = 1;
+    /* control characters and a lone second half of a pair are not caret stops in complex runs */
+    for (int i = 0; i < n; i++) if (is_low(chars[i]) && i > 0 && is_high(chars[i - 1])) la[i].fCharStop = 0;
+    return S_OK;
+}
+
+/* ---- OpenType script, language and feature lists (GSUB and GPOS) */
+namespace {
+inline ULONG tag_at(const std::vector<uint8_t> &t, size_t o) { return __builtin_bswap32(be32(t, o)); }
+size_t ot_script(const std::vector<uint8_t> &t, ULONG tag)
+{
+    size_t sl = be16(t, 4);
+    if (!sl) return 0;
+    for (unsigned i = 0, n = be16(t, sl); i < n; i++)
+        if (tag_at(t, sl + 2 + i * 6) == tag) { size_t o = be16(t, sl + 2 + i * 6 + 4); return o ? sl + o : 0; }
+    return 0;
+}
+size_t ot_langsys(const std::vector<uint8_t> &t, size_t script, ULONG lang)
+{
+    if (!lang) { size_t d = be16(t, script); return d ? script + d : 0; }
+    for (unsigned i = 0, n = be16(t, script + 2); i < n; i++)
+        if (tag_at(t, script + 4 + i * 6) == lang) { size_t o = be16(t, script + 4 + i * 6 + 4); return o ? script + o : 0; }
+    return 0;
+}
+void add_tag(std::vector<ULONG> &v, ULONG t) { if (std::find(v.begin(), v.end(), t) == v.end()) v.push_back(t); }
+const std::vector<uint8_t> *layout_tables(usp_cache *c, int i)
+{
+    auto it = c->tables.find(i ? TAG('G','P','O','S') : TAG('G','S','U','B'));
+    return it == c->tables.end() || it->second.size() < 10 ? nullptr : &it->second;
+}
+HRESULT give_tags(const std::vector<ULONG> &v, int max, ULONG *out, int *count)
+{
+    if ((int)v.size() > max) { *count = 0; return E_OUTOFMEMORY; }
+    for (size_t i = 0; i < v.size(); i++) out[i] = v[i];
+    *count = (int)v.size();
+    return S_OK;
+}
+}
+
+static WINAPI HRESULT tt_ScriptGetFontScriptTags(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, int max, ULONG *tags, int *count)
+{
+    if (!psc || !tags || !count || max <= 0) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    std::vector<ULONG> v;
+    for (int k = 0; k < 2; k++)
+        if (const std::vector<uint8_t> *t = layout_tables(c, k)) {
+            size_t sl = be16(*t, 4);
+            for (unsigned i = 0, n = sl ? be16(*t, sl) : 0; i < n; i++) add_tag(v, tag_at(*t, sl + 2 + i * 6));
+        }
+    if (psa) {
+        ULONG want = scripts[sc_clamp(psa->eScript)].tag;
+        if (std::find(v.begin(), v.end(), want) == v.end()) { *count = 0; return USP_E_SCRIPT_NOT_IN_FONT; }
+        v.assign(1, want);
+    }
+    return give_tags(v, max, tags, count);
+}
+static WINAPI HRESULT tt_ScriptGetFontLanguageTags(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script, int max, ULONG *tags, int *count)
+{
+    if (!psc || !tags || !count || max <= 0 || (psa && script)) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (psa) script = scripts[sc_clamp(psa->eScript)].tag;
+    std::vector<ULONG> v;
+    for (int k = 0; k < 2; k++)
+        if (const std::vector<uint8_t> *t = layout_tables(c, k))
+            if (size_t so = ot_script(*t, script))
+                for (unsigned i = 0, n = be16(*t, so + 2); i < n; i++) add_tag(v, tag_at(*t, so + 4 + i * 6));
+    return give_tags(v, max, tags, count);
+}
+static WINAPI HRESULT tt_ScriptGetFontFeatureTags(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script, ULONG lang, int max, ULONG *tags, int *count)
+{
+    if (!psc || !tags || !count || max <= 0 || (psa && script)) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (psa) script = scripts[sc_clamp(psa->eScript)].tag;
+    std::vector<ULONG> v;
+    for (int k = 0; k < 2; k++) {
+        const std::vector<uint8_t> *t = layout_tables(c, k);
+        if (!t) continue;
+        size_t so = ot_script(*t, script), ls = so ? ot_langsys(*t, so, lang) : 0, fl = be16(*t, 6);
+        if (!ls || !fl) continue;
+        unsigned nfeat = be16(*t, fl);
+        auto add = [&](unsigned idx) { if (idx < nfeat) add_tag(v, tag_at(*t, fl + 2 + idx * 6)); };
+        unsigned req = be16(*t, ls + 2);
+        if (req != 0xFFFF) add(req);
+        for (unsigned i = 0, n = be16(*t, ls + 4); i < n; i++) add(be16(*t, ls + 6 + i * 2));
+    }
+    return give_tags(v, max, tags, count);
+}
+/* alternates of a glyph under a feature: GSUB single (format 1/2) and alternate substitutions */
+static WINAPI HRESULT tt_ScriptGetFontAlternateGlyphs(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script, ULONG lang, ULONG feature,
+                                                      WORD glyph, int max, WORD *alts, int *count)
+{
+    if (!psc || !alts || !count || max <= 0 || (psa && script)) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    if (psa) script = scripts[sc_clamp(psa->eScript)].tag;
+    std::vector<WORD> v(1, glyph);
+    if (const std::vector<uint8_t> *tp = layout_tables(c, 0)) {
+        const std::vector<uint8_t> &t = *tp;
+        size_t so = ot_script(t, script), ls = so ? ot_langsys(t, so, lang) : 0, fl = be16(t, 6), ll = be16(t, 8);
+        auto coverage = [&](size_t cov, WORD g) -> int {
+            unsigned fmt = be16(t, cov);
+            if (fmt == 1) { for (unsigned i = 0, n = be16(t, cov + 2); i < n; i++) if (be16(t, cov + 4 + i * 2) == g) return (int)i; }
+            else if (fmt == 2)
+                for (unsigned i = 0, n = be16(t, cov + 2); i < n; i++) {
+                    size_t r = cov + 4 + i * 6;
+                    if (g >= be16(t, r) && g <= be16(t, r + 2)) return (int)(be16(t, r + 4) + g - be16(t, r));
+                }
+            return -1;
+        };
+        for (unsigned i = 0, n = ls && fl && ll ? be16(t, ls + 4) : 0; i < n; i++) {
+            unsigned fi = be16(t, ls + 6 + i * 2);
+            if (fi >= be16(t, fl) || tag_at(t, fl + 2 + fi * 6) != feature) continue;
+            size_t fo = fl + be16(t, fl + 2 + fi * 6 + 4);
+            for (unsigned j = 0, nl = be16(t, fo + 2); j < nl; j++) {
+                unsigned li = be16(t, fo + 4 + j * 2);
+                if (li >= be16(t, ll)) continue;
+                size_t lo = ll + be16(t, ll + 2 + li * 2);
+                unsigned type = be16(t, lo);
+                for (unsigned s = 0, ns = be16(t, lo + 4); s < ns; s++) {
+                    size_t st = lo + be16(t, lo + 6 + s * 2);
+                    unsigned ty = type;
+                    if (ty == 7) { ty = be16(t, st + 2); st += be32(t, st + 4); }   /* extension */
+                    int ci = coverage(st + be16(t, st + 2), glyph);
+                    if (ci < 0) continue;
+                    unsigned fmt = be16(t, st);
+                    if (ty == 1 && fmt == 1) { WORD g = (WORD)(glyph + be16(t, st + 4)); if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); }
+                    else if (ty == 1 && fmt == 2) { WORD g = (WORD)be16(t, st + 6 + ci * 2); if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); }
+                    else if (ty == 3 && fmt == 1) {
+                        size_t set = st + be16(t, st + 6 + ci * 2);
+                        for (unsigned a = 0, na = be16(t, set); a < na; a++) { WORD g = (WORD)be16(t, set + 2 + a * 2); if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); }
+                    }
+                }
+            }
+        }
+    }
+    if ((int)v.size() > max) { *count = 0; return E_OUTOFMEMORY; }
+    std::copy(v.begin(), v.end(), alts);
+    *count = (int)v.size();
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptSubstituteSingleGlyph(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script, ULONG lang, ULONG feature,
+                                                     LONG param, WORD glyph, WORD *out)
+{
+    if (!psc || !out) return E_INVALIDARG;
+    WORD alts[64]; int n = 0;
+    HRESULT hr = tt_ScriptGetFontAlternateGlyphs(hdc, psc, psa, script, lang, feature, glyph, 64, alts, &n);
+    if (hr != S_OK) return hr;
+    *out = param <= 0 || n <= 1 ? glyph : alts[std::min<LONG>(param, n - 1)];
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptPositionSingleGlyph(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script, ULONG lang, ULONG feature,
+                                                   LONG param, WORD glyph, int adv, GOFFSET_ off, int *out_adv, GOFFSET_ *out_off)
+{
+    if (!psc || !out_adv || !out_off) return E_INVALIDARG;
+    usp_cache *c;
+    HRESULT hr = get_cache(hdc, psc, &c);
+    if (hr != S_OK) return hr;
+    /* single-glyph GPOS adjustments are not applied: the glyph keeps its position */
+    *out_adv = adv; *out_off = off;
+    return S_OK;
+}
+
+/* ---- ScriptString*: a whole line itemized, shaped, placed and laid out */
+namespace {
+struct ssa_item {
+    int first, len;
+    SCRIPT_ANALYSIS_ a;
+    std::vector<WORD> glyphs, logclust;
+    std::vector<SCRIPT_VISATTR_> va;
+    std::vector<int> adv;
+    std::vector<GOFFSET_> off;
+    int width = 0, x = 0;   /* x: visual position in the line */
+};
+struct ssa_data {
+    HDC hdc;
+    DWORD flags;
+    std::vector<WCHAR> text;
+    std::vector<ssa_item> items;
+    std::vector<int> visual;          /* items in visual order */
+    std::vector<SCRIPT_LOGATTR_> logattr;
+    SIZE size = {};
+    int out_chars = 0;
+    void *sc = nullptr;
+    bool invalid = false;
+};
+int item_of(ssa_data *d, int cp)
+{
+    for (size_t i = 0; i < d->items.size(); i++) if (cp >= d->items[i].first && cp < d->items[i].first + d->items[i].len) return (int)i;
+    return -1;
+}
+}
+
+static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, int nglyphs, int charset, DWORD flags, int req_width,
+                                             SCRIPT_CONTROL_ *ctl, SCRIPT_STATE_ *st, const int *dx, SCRIPT_TABDEF_ *tabs, const BYTE *in_class,
+                                             void **pssa)
+{
+    if (!str || n <= 0 || !pssa) return E_INVALIDARG;
+    if ((flags & SSA_GLYPHS) && !hdc) return E_PENDING_;
+    ssa_data *d = new ssa_data();
+    d->hdc = hdc; d->flags = flags;
+    if (charset != -1) {
+        d->text.resize((size_t)n);
+        int w = tt_acp_to_utf16((const char *)str, n, d->text.data(), n);
+        d->text.resize((size_t)std::max(w, 0));
+    } else d->text.assign((const WCHAR *)str, (const WCHAR *)str + n);
+    n = (int)d->text.size();
+    if (!n) { delete d; return E_INVALIDARG; }
+    if (flags & SSA_PASSWORD) for (WCHAR &c : d->text) c = '*';
+    const WCHAR *s = d->text.data();
+    /* items */
+    SCRIPT_CONTROL_ c0 = {}; SCRIPT_STATE_ s0 = {};
+    if (flags & SSA_RTL) s0.uBidiLevel = 1;
+    std::vector<SCRIPT_ITEM_> items((size_t)n + 2);
+    int count = 0;
+    HRESULT hr;
+    for (;;) {
+        hr = itemize(s, n, (int)items.size(), ctl ? ctl : ((flags & SSA_RTL) ? &c0 : nullptr), st ? st : ((flags & SSA_RTL) ? &s0 : nullptr),
+                     items.data(), nullptr, &count);
+        if (hr != E_OUTOFMEMORY || items.size() > (size_t)n * 4 + 16) break;
+        items.resize(items.size() * 2);
+    }
+    if (hr != S_OK) { delete d; return hr; }
+    for (int i = 0; i < count; i++) {
+        ssa_item it;
+        it.first = items[i].iCharPos; it.len = items[i + 1].iCharPos - items[i].iCharPos; it.a = items[i].a;
+        d->items.push_back(it);
+    }
+    /* shape and place each item */
+    if (flags & SSA_GLYPHS) {
+        for (ssa_item &it : d->items) {
+            int max = it.len * 3 / 2 + 16, ng = 0;
+            for (;;) {
+                it.glyphs.resize((size_t)max); it.logclust.resize((size_t)it.len); it.va.resize((size_t)max);
+                hr = tt_ScriptShape(hdc, &d->sc, s + it.first, it.len, max, &it.a, it.glyphs.data(), it.logclust.data(), it.va.data(), &ng);
+                if (hr == E_OUTOFMEMORY && max < it.len * 8 + 64) { max *= 2; continue; }
+                if (hr == USP_E_SCRIPT_NOT_IN_FONT) {
+                    /* SSA_FALLBACK: GDI's font fallback draws the characters; else the font's default glyphs */
+                    if (flags & SSA_FALLBACK) it.a.fNoGlyphIndex = 1; else it.a.eScript = SC_UNDEF;
+                    continue;
+                }
+                break;
+            }
+            if (hr != S_OK) { tt_ScriptFreeCache(&d->sc); delete d; return hr; }
+            it.glyphs.resize((size_t)ng); it.va.resize((size_t)ng);
+            it.adv.resize((size_t)ng); it.off.resize((size_t)ng);
+            hr = tt_ScriptPlace(hdc, &d->sc, it.glyphs.data(), ng, it.va.data(), &it.a, it.adv.data(), it.off.data(), nullptr);
+            if (hr != S_OK) { tt_ScriptFreeCache(&d->sc); delete d; return hr; }
+            /* tabs: to the next tab stop */
+            if (flags & SSA_TAB) {
+                usp_cache *c = (usp_cache *)d->sc;
+                int def = 8 * std::max<int>(1, c->tm.tmAveCharWidth), x0 = 0;
+                for (ssa_item &p : d->items) { if (&p == &it) break; x0 += p.width; }
+                for (int k = 0; k < it.len; k++) {
+                    if (s[it.first + k] != '\t') continue;
+                    int g = it.logclust[k], pos = x0;
+                    for (int q = 0; q < g; q++) pos += it.adv[q];
+                    int stop = 0;
+                    if (tabs && tabs->cTabStops > 0 && tabs->pTabStops) {
+                        for (int t = 0; t < tabs->cTabStops; t++) if (tabs->pTabStops[t] > pos) { stop = tabs->pTabStops[t]; break; }
+                        if (!stop) { int last = tabs->pTabStops[tabs->cTabStops - 1], step = tabs->cTabStops == 1 ? std::max(1, last) : def; stop = (pos / step + 1) * step; }
+                    } else stop = (pos / def + 1) * def;
+                    it.adv[g] = stop - pos;
+                }
+            }
+            for (int a : it.adv) it.width += a;
+        }
+        /* logical widths the caller asked for */
+        if (dx) {
+            for (ssa_item &it : d->items) {
+                std::vector<int> j(it.glyphs.size());
+                if (tt_ScriptApplyLogicalWidth(dx + it.first, it.len, (int)it.glyphs.size(), it.logclust.data(), it.va.data(), it.adv.data(), &it.a, nullptr, j.data()) == S_OK) {
+                    it.adv = j; it.width = 0;
+                    for (int a : it.adv) it.width += a;
+                }
+            }
+        }
+    }
+    /* SSA_BREAK: line break attributes */
+    if (flags & (SSA_BREAK | SSA_CLIP)) {
+        d->logattr.resize((size_t)n);
+        for (ssa_item &it : d->items) tt_ScriptBreak(s + it.first, it.len, &it.a, d->logattr.data() + it.first);
+    }
+    /* SSA_CLIP: the characters that fit in iReqWidth (whole clusters) */
+    d->out_chars = n;
+    if ((flags & SSA_CLIP) && (flags & SSA_GLYPHS) && req_width > 0) {
+        int x = 0, keep = 0;
+        bool done = false;
+        for (ssa_item &it : d->items) {
+            if (done) break;
+            std::vector<int> w((size_t)it.len);
+            tt_ScriptGetLogicalWidths(&it.a, it.len, (int)it.glyphs.size(), it.adv.data(), it.logclust.data(), it.va.data(), w.data());
+            for (int k = 0; k < it.len; k++) {
+                if (x + w[k] > req_width) { done = true; break; }
+                x += w[k]; keep = it.first + k + 1;
+            }
+        }
+        while (keep > 0 && keep < n && !d->logattr[keep].fCharStop) keep--;
+        d->out_chars = keep;
+        /* drop the glyphs past the clip */
+        for (ssa_item &it : d->items) {
+            if (it.first >= keep) { it.len = 0; it.glyphs.clear(); it.va.clear(); it.adv.clear(); it.off.clear(); it.logclust.clear(); it.width = 0; continue; }
+            if (it.first + it.len <= keep) continue;
+            int nl = keep - it.first;
+            bool rtl = it.a.fRTL && !it.a.fLogicalOrder;
+            std::vector<cluster> cl; int total;
+            clusters(it.len, (int)it.glyphs.size(), it.logclust.data(), it.adv.data(), rtl, cl, &total);
+            /* zero the advances of the dropped clusters */
+            for (const cluster &c : cl)
+                if (c.first >= nl)
+                    for (int g = c.ga; g < c.gb; g++) it.adv[g] = 0;
+            it.len = nl; it.logclust.resize((size_t)nl);
+            it.width = 0;
+            for (int a : it.adv) it.width += a;
+        }
+        while (!d->items.empty() && !d->items.back().len) d->items.pop_back();
+    }
+    /* visual order of the items */
+    std::vector<BYTE> lv(d->items.size());
+    for (size_t i = 0; i < d->items.size(); i++) lv[i] = (BYTE)d->items[i].a.s.uBidiLevel;
+    d->visual.resize(d->items.size());
+    std::vector<int> l2v(d->items.size());
+    if (!d->items.empty()) tt_ScriptLayout((int)lv.size(), lv.data(), d->visual.data(), l2v.data());
+    int x = 0;
+    for (int v : d->visual) { d->items[v].x = x; x += d->items[v].width; }
+    d->size.cx = x;
+    if (d->sc) d->size.cy = ((usp_cache *)d->sc)->tm.tmHeight;
+    else if (hdc) { pthread_once(&gdi_once, gdi_load); TEXTMETRICW_ tm = {}; if (gdi.GetTextMetricsW(hdc, &tm)) d->size.cy = tm.tmHeight; }
+    *pssa = d;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptStringFree(void **pssa)
+{
+    if (!pssa || !*pssa) return E_INVALIDARG;
+    ssa_data *d = (ssa_data *)*pssa;
+    if (d->sc) tt_ScriptFreeCache(&d->sc);
+    delete d;
+    *pssa = nullptr;
+    return S_OK;
+}
+static WINAPI const SIZE *tt_ScriptString_pSize(void *ssa) { ssa_data *d = (ssa_data *)ssa; return d && (d->flags & SSA_GLYPHS) ? &d->size : nullptr; }
+static WINAPI const int *tt_ScriptString_pcOutChars(void *ssa) { ssa_data *d = (ssa_data *)ssa; return d ? &d->out_chars : nullptr; }
+static WINAPI const SCRIPT_LOGATTR_ *tt_ScriptString_pLogAttr(void *ssa) { ssa_data *d = (ssa_data *)ssa; return d && (d->flags & SSA_BREAK) ? d->logattr.data() : nullptr; }
+
+static WINAPI HRESULT tt_ScriptStringCPtoX(void *ssa, int cp, BOOL trailing, int *x)
+{
+    ssa_data *d = (ssa_data *)ssa;
+    if (!d || !x || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    int n = (int)d->text.size();
+    if (cp < 0 || cp > n) { d->invalid = true; return E_INVALIDARG; }
+    int i = item_of(d, cp);
+    if (i < 0) {
+        /* the end of the line: the logical end of the last item */
+        if (d->items.empty()) { *x = 0; return S_OK; }
+        ssa_item &it = d->items.back();
+        bool rtl = it.a.fRTL && !it.a.fLogicalOrder;
+        *x = rtl ? it.x : it.x + it.width;
+        return S_OK;
+    }
+    ssa_item &it = d->items[i];
+    int ix = 0;
+    HRESULT hr = tt_ScriptCPtoX(cp - it.first, trailing, it.len, (int)it.glyphs.size(), it.logclust.data(), it.va.data(), it.adv.data(), &it.a, &ix);
+    if (hr != S_OK) return hr;
+    *x = it.x + ix;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptStringXtoCP(void *ssa, int x, int *cp, int *trailing)
+{
+    ssa_data *d = (ssa_data *)ssa;
+    if (!d || !cp || !trailing || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    int n = (int)d->text.size();
+    if (d->items.empty()) { *cp = x < 0 ? -1 : n; *trailing = x < 0; return S_OK; }
+    if (x < 0) {
+        ssa_item &first = d->items[d->visual.front()];
+        if (first.a.fRTL && !first.a.fLogicalOrder) { *cp = first.first + first.len; *trailing = 0; }
+        else { *cp = -1; *trailing = 1; }
+        return S_OK;
+    }
+    if (x >= d->size.cx) { *cp = n; *trailing = 0; return S_OK; }
+    for (int v : d->visual) {
+        ssa_item &it = d->items[v];
+        if (x < it.x || x >= it.x + it.width) continue;
+        int icp = 0, tr = 0;
+        HRESULT hr = tt_ScriptXtoCP(x - it.x, it.len, (int)it.glyphs.size(), it.logclust.data(), it.va.data(), it.adv.data(), &it.a, &icp, &tr);
+        if (hr != S_OK) return hr;
+        if (icp < 0) { icp = 0; tr = 0; }
+        else if (icp >= it.len) { icp = it.len - 1; tr = 1; }
+        *cp = it.first + icp; *trailing = tr;
+        return S_OK;
+    }
+    *cp = n; *trailing = 0;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptStringGetLogicalWidths(void *ssa, int *dx)
+{
+    ssa_data *d = (ssa_data *)ssa;
+    if (!d || !dx || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    for (ssa_item &it : d->items) {
+        if (!it.len) continue;
+        HRESULT hr = tt_ScriptGetLogicalWidths(&it.a, it.len, (int)it.glyphs.size(), it.adv.data(), it.logclust.data(), it.va.data(), dx + it.first);
+        if (hr != S_OK) return hr;
+    }
+    return S_OK;
+}
+/* per character: the position of its first glyph in the line's visual glyph order */
+static WINAPI HRESULT tt_ScriptStringGetOrder(void *ssa, UINT *order)
+{
+    ssa_data *d = (ssa_data *)ssa;
+    if (!d || !order || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    std::vector<int> base(d->items.size());
+    int g = 0;
+    for (int v : d->visual) { base[v] = g; g += (int)d->items[v].glyphs.size(); }
+    for (size_t i = 0; i < d->items.size(); i++)
+        for (int k = 0; k < d->items[i].len; k++) order[d->items[i].first + k] = (UINT)(base[i] + d->items[i].logclust[k]);
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptStringValidate(void *ssa)
+{
+    ssa_data *d = (ssa_data *)ssa;
+    if (!d) return E_INVALIDARG;
+    for (const SCRIPT_LOGATTR_ &l : d->logattr) if (l.fInvalid) return S_FALSE;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, const RECT *rc, int min_sel, int max_sel, BOOL disabled)
+{
+    ssa_data *d = (ssa_data *)ssa;
+    if (!d || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    opts &= 4 /* ETO_CLIPPED */ | 2 /* ETO_OPAQUE */;
+    HDC hdc = d->hdc;
+    for (int v : d->visual) {
+        ssa_item &it = d->items[v];
+        if (it.glyphs.empty()) continue;
+        HRESULT hr = tt_ScriptTextOut(hdc, &d->sc, x + it.x, y, opts, rc, &it.a, nullptr, 0, it.glyphs.data(), (int)it.glyphs.size(), it.adv.data(), nullptr, it.off.data());
+        if (hr != S_OK) return hr;
+        opts &= ~2u;   /* the background once */
+    }
+    /* the selection: highlight colours, clipped to the selected characters */
+    int n = (int)d->text.size();
+    min_sel = std::max(min_sel, 0); max_sel = std::min(max_sel, n);
+    if (min_sel >= max_sel || disabled) return S_OK;
+    UI("gdi32", SetTextColor, DWORD (WINAPI *)(HDC, DWORD));
+    UI("gdi32", SetBkColor, DWORD (WINAPI *)(HDC, DWORD));
+    UI("gdi32", SetBkMode, int (WINAPI *)(HDC, int));
+    UI("user32", GetSysColor, DWORD (WINAPI *)(int));
+    DWORD old_text = SetTextColor_(hdc, GetSysColor_(14 /* COLOR_HIGHLIGHTTEXT */));
+    DWORD old_bk = SetBkColor_(hdc, GetSysColor_(13 /* COLOR_HIGHLIGHT */));
+    int old_mode = SetBkMode_(hdc, 2 /* OPAQUE */);
+    usp_cache *c = (usp_cache *)d->sc;
+    int height = c ? c->tm.tmHeight : d->size.cy;
+    for (int cp = min_sel; cp < max_sel; cp++) {
+        int a = 0, b = 0;
+        if (tt_ScriptStringCPtoX(ssa, cp, FALSE, &a) != S_OK || tt_ScriptStringCPtoX(ssa, cp, TRUE, &b) != S_OK) continue;
+        if (a > b) std::swap(a, b);
+        if (a == b) continue;
+        RECT sel = { x + a, y, x + b, y + height };
+        int i = item_of(d, cp);
+        if (i < 0) continue;
+        ssa_item &it = d->items[i];
+        tt_ScriptTextOut(hdc, &d->sc, x + it.x, y, 4 | 2, &sel, &it.a, nullptr, 0, it.glyphs.data(), (int)it.glyphs.size(), it.adv.data(), nullptr, it.off.data());
+    }
+    SetTextColor_(hdc, old_text); SetBkColor_(hdc, old_bk); SetBkMode_(hdc, old_mode);
+    return S_OK;
+}
+
+/* undocumented helpers of the Windows XP era LPK */
+static WINAPI BOOL tt_LpkPresent(void) { return TRUE; }
+
+TT_EXPORTS("usp10", usp10,
+    TT_X(ScriptApplyDigitSubstitution), TT_X(ScriptApplyLogicalWidth), TT_X(ScriptBreak), TT_X(ScriptCPtoX), TT_X(ScriptCacheGetHeight),
+    TT_X(ScriptFreeCache), TT_X(ScriptGetCMap), TT_X(ScriptGetFontAlternateGlyphs), TT_X(ScriptGetFontFeatureTags), TT_X(ScriptGetFontLanguageTags),
+    TT_X(ScriptGetFontProperties), TT_X(ScriptGetFontScriptTags), TT_X(ScriptGetGlyphABCWidth), TT_X(ScriptGetLogicalWidths), TT_X(ScriptGetProperties),
+    TT_X(ScriptIsComplex), TT_X(ScriptItemize), TT_X(ScriptItemizeOpenType), TT_X(ScriptJustify), TT_X(ScriptLayout), TT_X(ScriptPlace),
+    TT_X(ScriptPlaceOpenType), TT_X(ScriptPositionSingleGlyph), TT_X(ScriptRecordDigitSubstitution), TT_X(ScriptShape), TT_X(ScriptShapeOpenType),
+    TT_X(ScriptStringAnalyse), TT_X(ScriptStringCPtoX), TT_X(ScriptStringFree), TT_X(ScriptStringGetLogicalWidths), TT_X(ScriptStringGetOrder),
+    TT_X(ScriptStringOut), TT_X(ScriptStringValidate), TT_X(ScriptStringXtoCP), TT_X(ScriptString_pLogAttr), TT_X(ScriptString_pSize),
+    TT_X(ScriptString_pcOutChars), TT_X(ScriptSubstituteSingleGlyph), TT_X(ScriptTextOut), TT_X(ScriptXtoCP), TT_X(LpkPresent))
