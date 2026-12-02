@@ -301,6 +301,48 @@ int main(void)
           HeapSize(GetProcessHeap(), 0, lp) >= 4 * 3 * sizeof(LONG));
     if (lp) SafeArrayUnaccessData(se);
     SafeArrayDestroy(se);
+    /* review 79 F3: the data size is computed in 64 bits with overflow checks; too large fails with
+     * E_OUTOFMEMORY and leaves the array as it was (bug: in a 32-bit process 0x20000001 cells of 8 bytes made
+     * an 8-byte block with a bound of 536 million cells) */
+    se = SafeArrayCreateVector(VT_R8, 0, 1);
+    SAFEARRAYBOUND huge = { 0x20000001, 0 };
+    double *dp = NULL;
+    CHECK(se && SafeArrayRedim(se, &huge) == E_OUTOFMEMORY && SafeArrayGetUBound(se, 1, &ub) == S_OK && ub == 0);
+    CHECK(se && SafeArrayAccessData(se, (void **)&dp) == S_OK && dp && HeapSize(GetProcessHeap(), 0, dp) >= sizeof(double));
+    if (dp) { dp[0] = 1.5; SafeArrayUnaccessData(se); }
+    SAFEARRAYBOUND big4 = { 0x20000000, 0 };   /* exactly 4 GiB: over Windows' limit on both architectures */
+    CHECK(se && SafeArrayRedim(se, &big4) == E_OUTOFMEMORY);
+    SAFEARRAYBOUND two = { 2, 0 };
+    CHECK(se && SafeArrayRedim(se, &two) == S_OK && SafeArrayGetUBound(se, 1, &ub) == S_OK && ub == 1);
+    double dv = 0; LONG ix0 = 0;
+    CHECK(se && SafeArrayGetElement(se, &ix0, &dv) == S_OK && dv == 1.5);
+    SafeArrayDestroy(se);
+    /* 2-D: the 64-bit product of the dimensions wraps (2^32 * 2^32 cells); Redim of the rightmost one too */
+    SAFEARRAYBOUND wrap[2] = { { 0x80000000u, 0 }, { 0x80000000u, 0 } };
+    CHECK(SafeArrayCreate(VT_UI1, 2, wrap) == NULL);
+    SAFEARRAYBOUND tall[2] = { { 0x10000, 0 }, { 0x10000, 0 } };   /* 2^32 cells of 4 bytes */
+    CHECK(SafeArrayCreate(VT_I4, 2, tall) == NULL);
+    SAFEARRAYBOUND small2[2] = { { 0x10000, 0 }, { 1, 0 } };
+    se = SafeArrayCreate(VT_I4, 2, small2);
+    SAFEARRAYBOUND wide = { 0x10000, 0 };
+    CHECK(se && SafeArrayRedim(se, &wide) == E_OUTOFMEMORY && SafeArrayGetUBound(se, 2, &ub) == S_OK && ub == 0);
+    SafeArrayDestroy(se);
+    /* SafeArrayAllocData on a descriptor whose size does not fit: E_OUTOFMEMORY, no data */
+    SAFEARRAY *sd = NULL;
+    CHECK(SafeArrayAllocDescriptorEx(VT_I4, 1, &sd) == S_OK && sd);
+    if (sd) {
+        sd->rgsabound[0].cElements = 0x40000000; sd->rgsabound[0].lLbound = 0;
+        CHECK(SafeArrayAllocData(sd) == E_OUTOFMEMORY && sd->pvData == NULL);
+        sd->rgsabound[0].cElements = 4;
+        CHECK(SafeArrayAllocData(sd) == S_OK && sd->pvData);
+        SafeArrayDestroy(sd);
+    }
+    CHECK(SafeArrayAllocData(NULL) == E_INVALIDARG);
+    /* an index far from the lower bound (idx - lLbound overflows a LONG) is out of range, not wrapped */
+    se = SafeArrayCreateVector(VT_I4, -2, 4);
+    LONG farix = 0x7fffffff; LONG lv;
+    CHECK(se && SafeArrayGetElement(se, &farix, &lv) == DISP_E_BADINDEX);
+    SafeArrayDestroy(se);
 
     /* OLE dates: 1899-12-30 is 0, negative dates count the fraction forward */
     SYSTEMTIME st = { 2000, 1, 0, 1, 12, 0, 0, 0 }; DATE d;

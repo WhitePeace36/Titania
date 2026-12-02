@@ -428,6 +428,18 @@ static ULONG64 sa_count(const SAFEARRAY *psa)
     for (USHORT i = 0; i < psa->cDims; i++) n *= psa->rgsabound[i].cElements;
     return psa->cDims ? n : 0;
 }
+/* the data size of psa with `first` cells in its rightmost dimension (the bound stored first), in 64 bits;
+ * false when the product overflows or reaches 4 GiB (review 79 F3: in a 32-bit process the size_t product
+ * wrapped, so a Redim to 0x20000001 8-byte cells allocated 8 bytes; Windows fails with E_OUTOFMEMORY and keeps
+ * its array data under 4 GiB on both architectures) */
+static bool sa_bytes(const SAFEARRAY *psa, ULONG first, size_t *out)
+{
+    ULONG64 n = psa->cDims ? first : 0;
+    for (USHORT i = 1; i < psa->cDims; i++) if (__builtin_mul_overflow(n, (ULONG64)psa->rgsabound[i].cElements, &n)) return false;
+    if (__builtin_mul_overflow(n, (ULONG64)psa->cbElements, &n) || n > 0xFFFFFFFFull || n > (ULONG64)SIZE_MAX) return false;
+    *out = (size_t)n;
+    return true;
+}
 /* 16 bytes in front of the descriptor hold the IID (FADF_HAVEIID) or the VARTYPE at -4 */
 static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 {
@@ -451,7 +463,8 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEA
 static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa)
 {
     if (!psa) return E_INVALIDARG;
-    ULONG64 bytes = sa_count(psa) * psa->cbElements;
+    size_t bytes;
+    if (!sa_bytes(psa, psa->rgsabound[0].cElements, &bytes)) return E_OUTOFMEMORY;
     psa->pvData = tt_heap_alloc(bytes ? bytes : 1, true);
     return psa->pvData ? S_OK : E_OUTOFMEMORY;
 }
@@ -573,8 +586,9 @@ static HRESULT sa_offset(SAFEARRAY *psa, const LONG *idx, ULONG64 *off)
     ULONG64 cell = 0, mul = 1;
     for (USHORT d = 0; d < psa->cDims; d++) {
         const SAFEARRAYBOUND &b = psa->rgsabound[psa->cDims - 1 - d];
-        if (idx[d] < b.lLbound || (ULONG64)(idx[d] - b.lLbound) >= b.cElements) return DISP_E_BADINDEX;
-        cell += (ULONG64)(idx[d] - b.lLbound) * mul;
+        /* in 64 bits: idx - lLbound overflows a LONG for far-apart values */
+        if (idx[d] < b.lLbound || (ULONG64)((int64_t)idx[d] - b.lLbound) >= b.cElements) return DISP_E_BADINDEX;
+        cell += (ULONG64)((int64_t)idx[d] - b.lLbound) * mul;
         mul *= b.cElements;
     }
     *off = cell * psa->cbElements;
@@ -675,6 +689,8 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     ULONG64 per = 1;
     for (USHORT i = 1; i < psa->cDims; i++) per *= psa->rgsabound[i].cElements;
     ULONG old = psa->rgsabound[0].cElements;
+    size_t bytes;
+    if (!sa_bytes(psa, nb->cElements, &bytes)) return E_OUTOFMEMORY;   /* nothing changed */
     if (nb->cElements < old) {   /* clear the cells that go away */
         SAFEARRAYBOUND keep = psa->rgsabound[0];
         void *data = psa->pvData;
@@ -683,7 +699,6 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
         sa_clear_elements(psa);
         psa->rgsabound[0] = keep; psa->pvData = data;
     }
-    size_t bytes = per * nb->cElements * psa->cbElements;
     void *d = tt_heap_realloc(psa->pvData, bytes ? bytes : 1, true);
     if (!d) return E_OUTOFMEMORY;
     psa->pvData = d;
