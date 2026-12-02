@@ -202,6 +202,19 @@ static void url_tests(void)
     CHECK(WinHttpCrackUrl(L"https://example.com/a/b?c=d", 0, 0, &uc), "crack");
     CHECK(uc.nScheme == INTERNET_SCHEME_HTTPS && uc.nPort == 443 && uc.dwHostNameLength == 11 && uc.dwUrlPathLength == 4 && uc.dwExtraInfoLength == 4, "components");
     CHECK(!WinHttpCrackUrl(L"gopher://x/", 0, 0, &uc) && GetLastError() == ERROR_WINHTTP_UNRECOGNIZED_SCHEME, "unknown scheme");
+    /* the extra info not asked for: the path carries it (bug: it was dropped, EdgeUpdate's requests lost their query) */
+    URL_COMPONENTS up = { sizeof up };
+    WCHAR pbuf[64];
+    up.lpszUrlPath = pbuf; up.dwUrlPathLength = 64;
+    CHECK(WinHttpCrackUrl(L"https://example.com/a/b?c=d", 0, 0, &up) && !wcscmp(pbuf, L"/a/b?c=d") && up.dwUrlPathLength == 8, "path with query '%ls'", pbuf);
+    URL_COMPONENTS upp = { sizeof upp };
+    upp.dwUrlPathLength = (DWORD)-1;
+    CHECK(WinHttpCrackUrl(L"https://example.com/a/b?c=d", 0, 0, &upp) && upp.dwUrlPathLength == 8 && !wcsncmp(upp.lpszUrlPath, L"/a/b?c=d", 8), "path pointer with query");
+    up.lpszUrlPath = pbuf; up.dwUrlPathLength = 64; up.dwExtraInfoLength = (DWORD)-1;   /* asked for: apart */
+    CHECK(WinHttpCrackUrl(L"https://example.com/a/b?c=d", 0, 0, &up) && !wcscmp(pbuf, L"/a/b") && up.dwExtraInfoLength == 4, "path apart from query");
+    URL_COMPONENTS us = { sizeof us };
+    us.lpszUrlPath = pbuf; us.dwUrlPathLength = 5;   /* too small for path and query */
+    CHECK(!WinHttpCrackUrl(L"https://example.com/a/b?c=d", 0, 0, &us) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && us.dwUrlPathLength == 9, "short path buffer %lu", us.dwUrlPathLength);
     URL_COMPONENTS mk = { sizeof mk };
     mk.nScheme = INTERNET_SCHEME_HTTP; mk.lpszHostName = L"h.example"; mk.nPort = 8080; mk.lpszUrlPath = L"/x";
     WCHAR out[64]; DWORD n = 64;

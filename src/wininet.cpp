@@ -597,7 +597,11 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
     put(uc->lpszHostName, uc->dwHostNameLength, p.host, false);
     put(uc->lpszUserName, uc->dwUserNameLength, p.user, true);
     put(uc->lpszPassword, uc->dwPasswordLength, p.pass, true);
-    put(uc->lpszUrlPath, uc->dwUrlPathLength, p.path, true);
+    /* WinHTTP: without the extra info asked for, the path carries it (EdgeUpdate cracks its URLs into host and path
+     * only and lost "?action=batchupdates": HTTP 400 from Microsoft's update service) */
+    size_t path_extra[2] = { p.path[0], p.extra[1] > p.extra[0] ? p.extra[1] : p.path[1] };
+    bool merge = winhttp && !uc->lpszExtraInfo && !uc->dwExtraInfoLength;
+    put(uc->lpszUrlPath, uc->dwUrlPathLength, merge ? path_extra : p.path, true);
     put(uc->lpszExtraInfo, uc->dwExtraInfoLength, p.extra, true);
     if (p.port[1] > p.port[0]) { unsigned v = 0; for (size_t i = p.port[0]; i < p.port[1]; i++) v = v * 10 + (unsigned)(url[i] - '0'); uc->nPort = (WORD)v; }
     else uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : scheme == "ftp" ? 21 : scheme == "gopher" ? 70 : 0;
