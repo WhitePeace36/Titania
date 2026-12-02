@@ -21,14 +21,17 @@ static void server_release(void)
     if (mta_done) SetEvent(mta_done); else PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
 }
 
-typedef struct { ITestAuto ITestAuto_iface; ITestCustom ITestCustom_iface; LONG ref; DWORD rot; } Obj;
+#define WM_LINGER (WM_APP + 1)   /* ITestCustom::Linger: wParam ms, then CoUninitialize */
+typedef struct { ITestAuto ITestAuto_iface; ITestCustom ITestCustom_iface; ITestTlb ITestTlb_iface; LONG ref; DWORD rot; } Obj;
 static Obj *from_auto(ITestAuto *i) { return CONTAINING_RECORD(i, Obj, ITestAuto_iface); }
 static Obj *from_custom(ITestCustom *i) { return CONTAINING_RECORD(i, Obj, ITestCustom_iface); }
+static Obj *from_tlb(ITestTlb *i) { return CONTAINING_RECORD(i, Obj, ITestTlb_iface); }
 
 static HRESULT obj_qi(Obj *o, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDispatch) || IsEqualIID(iid, &IID_ITestAuto)) *out = &o->ITestAuto_iface;
     else if (IsEqualIID(iid, &IID_ITestCustom)) *out = &o->ITestCustom_iface;
+    else if (IsEqualIID(iid, &IID_ITestTlb)) *out = &o->ITestTlb_iface;
     else { *out = NULL; return E_NOINTERFACE; }
     InterlockedIncrement(&o->ref);
     return S_OK;
@@ -125,7 +128,26 @@ static HRESULT WINAPI c_rot(ITestCustom *i, LONG on)
     o->rot = 0;
     return hr;
 }
-static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot };
+static HRESULT WINAPI c_deref(ITestCustom *i, LONG *pn, BYTE *buf) { for (LONG k = 0; k < *pn; k++) buf[k] = (BYTE)(k * 5 + 1); return S_OK; }
+static HRESULT WINAPI c_half(ITestCustom *i, LONG n, const LONG *v, LONG *sum) { *sum = 0; for (LONG k = 0; k < n / 2; k++) *sum += v[k]; return S_OK; }
+static HRESULT WINAPI c_dbl(ITestCustom *i, LONG n, const LONG *v, LONG *sum) { *sum = 0; for (LONG k = 0; k < n * 2; k++) *sum += v[k]; return S_OK; }
+static HRESULT WINAPI c_plus(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k = 0; k < n + 1; k++) buf[k] = (BYTE)(0x40 + k); return S_OK; }
+static HRESULT WINAPI c_minus(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k = 0; k < n - 1; k++) buf[k] = (BYTE)(0x60 + k); return S_OK; }
+static HRESULT WINAPI c_expr(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k = 0; k < n + 2; k++) buf[k] = 1; return S_OK; }
+static HRESULT WINAPI c_sleep(ITestCustom *i, LONG ms) { Sleep((DWORD)ms); return S_OK; }
+static HRESULT WINAPI c_linger(ITestCustom *i, LONG ms) { return PostThreadMessageW(main_tid, WM_LINGER, (WPARAM)ms, 0) ? S_OK : E_FAIL; }
+static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot,
+                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger };
+
+static HRESULT WINAPI t_qi(ITestTlb *i, REFIID iid, void **out) { return obj_qi(from_tlb(i), iid, out); }
+static ULONG WINAPI t_addref(ITestTlb *i) { return InterlockedIncrement(&from_tlb(i)->ref); }
+static ULONG WINAPI t_release(ITestTlb *i) { return obj_release(from_tlb(i)); }
+static HRESULT WINAPI t_color(ITestTlb *i, TEST_COLOR c, LONG *r) { *r = c; return S_OK; }
+static HRESULT WINAPI t_mode(ITestTlb *i, TestMode m, LONG *r) { *r = (LONG)m * 10; return S_OK; }
+static HRESULT WINAPI t_node(ITestTlb *i, TestNode *n, LONG *r) { *r = n ? n->v : -1; return S_OK; }
+static HRESULT WINAPI t_nodeval(ITestTlb *i, TestNode n, LONG x, LONG *r) { *r = n.v + x; return S_OK; }
+static HRESULT WINAPI t_add2(ITestTlb *i, LONG a, LONG b, LONG *r) { *r = a + b; return S_OK; }
+static ITestTlbVtbl tlb_vtbl = { t_qi, t_addref, t_release, t_color, t_mode, t_node, t_nodeval, t_add2 };
 
 static HRESULT WINAPI cf_qi(IClassFactory *cf, REFIID iid, void **out)
 {
@@ -139,7 +161,7 @@ static HRESULT WINAPI cf_create(IClassFactory *cf, IUnknown *outer, REFIID iid, 
     *out = NULL;
     if (outer) return CLASS_E_NOAGGREGATION;
     Obj *o = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *o);
-    o->ITestAuto_iface.lpVtbl = &auto_vtbl; o->ITestCustom_iface.lpVtbl = &custom_vtbl; o->ref = 1;
+    o->ITestAuto_iface.lpVtbl = &auto_vtbl; o->ITestCustom_iface.lpVtbl = &custom_vtbl; o->ITestTlb_iface.lpVtbl = &tlb_vtbl; o->ref = 1;
     CoAddRefServerProcess();
     HRESULT hr = obj_qi(o, iid, out);
     obj_release(o);
@@ -176,7 +198,14 @@ int main(int argc, char **argv)
     if (FAILED(CoRegisterClassObject(&CLSID_TestLocal, (IUnknown *)&factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED, &c1))) return 4;
     if (FAILED(CoRegisterClassObject(&CLSID_TestSingle, (IUnknown *)&factory_single, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE | REGCLS_SUSPENDED, &c2))) return 5;
     if (FAILED(CoResumeClassObjects())) return 6;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_LINGER && !msg.hwnd) {   /* a call queued meanwhile must fail, not run on a freed stub */
+            Sleep((DWORD)msg.wParam);
+            CoUninitialize();
+            return 0;
+        }
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
     CoRevokeClassObject(c1);
     CoRevokeClassObject(c2);
     CoUninitialize();

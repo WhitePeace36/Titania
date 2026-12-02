@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Out-of-process COM (src/orpc.cpp) against malformed messages and unsafe runtime directories.
+
+usage: comlocal_fuzz.py TITANIA            (run in build*/tests, as tests/run_tests.sh does)
+
+1. fuzz: comlocal.exe fuzzhost starts the LocalServer32 and hands over object references; this script
+   connects to the server's socket as a peer of the same user and sends hand-made and mutated calls
+   (bounded: a fixed seed and count). The server must answer every one (any status) and still work.
+   Review 103 F4 (wire counts against size_is), F8 (nesting depth, SAFEARRAY element type).
+2. dirs: without XDG_RUNTIME_DIR the COM directory lives under $TMPDIR/titania-<uid>; when that is not a
+   private directory (another mode, a symlink) out-of-process COM is off, and nothing is created through
+   it. Review 103 F6.
+"""
+import glob, os, random, shutil, socket, stat, struct, subprocess, sys, tempfile, time
+
+TITANIA = os.path.abspath(sys.argv[1])
+fails = 0
+def check(cond, what):
+    global fails
+    if not cond:
+        print("FAIL:", what); fails += 1
+
+HDR = struct.Struct('<IIQ16sIIiI')   # len, type, oid, iid, method, aux, status, pad (orpc.cpp Hdr)
+M_CALL = 1
+BAD_STUB = struct.unpack('<i', struct.pack('<I', 0x800706F7))[0]   # RPC_X_BAD_STUB_DATA
+
+def guid(s):
+    import uuid
+    return uuid.UUID(s).bytes_le
+IID_CUSTOM = guid('7a3c1e12-5b2d-4c8e-9f61-0d2b3a4c5e01')
+IID_AUTO = guid('7a3c1e11-5b2d-4c8e-9f61-0d2b3a4c5e01')
+
+def winpath(p): return 'Z:' + p.replace('/', '\\')
+
+def objref(path):
+    d = open(path, 'rb').read()
+    i = d.find(b'TTSR')
+    if i < 0: raise SystemExit("FAIL: no object reference in " + path)
+    pid, oid = struct.unpack_from('<IQ', d, i + 4)
+    return pid, oid
+
+def find_socket(pid):
+    roots = []
+    if os.environ.get('XDG_RUNTIME_DIR'): roots.append(os.environ['XDG_RUNTIME_DIR'] + '/titania-*/com')
+    roots.append((os.environ.get('TMPDIR') or '/tmp') + '/titania-%d/*/com' % os.getuid())
+    for r in roots:
+        for d in glob.glob(r):
+            if os.path.exists(d + '/c%d' % pid): return d + '/c%d' % pid
+    return None
+
+class Peer:
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+        self.s.settimeout(30)
+    def call(self, oid, iid, method, payload):
+        self.s.sendall(HDR.pack(HDR.size + len(payload), M_CALL, oid, iid, method, 0, 0, 0) + payload)
+        h = self.recv(HDR.size)
+        ln, typ, _, _, _, _, st, _ = HDR.unpack(h)
+        body = self.recv(ln - HDR.size)
+        return st, body
+    def recv(self, n):
+        b = bytearray()
+        while len(b) < n:
+            k = self.s.recv(min(n - len(b), 1 << 20))
+            if not k: raise ConnectionError('the server closed the connection')
+            b += k
+        return bytes(b)
+
+def i32(v): return struct.pack('<i', v)
+def u32(v): return struct.pack('<I', v)
+def carray(elems, count=None, fmt='<i'):
+    count = len(elems) if count is None else count
+    return b'\x01' + u32(count) + b''.join(struct.pack(fmt, e) for e in elems)
+
+last = None
+def fuzz():
+    work = tempfile.mkdtemp(prefix='comlocal-fuzz-', dir=os.environ.get('TMPDIR'))
+    log = open(work + '/host.log', 'wb')   # a file, not a pipe: the server it starts inherits it
+    host = subprocess.Popen([TITANIA, 'comlocal.exe', 'fuzzhost', winpath(work)], stdout=log, stderr=subprocess.STDOUT)
+    p = None
+    try:
+        for _ in range(600):
+            if os.path.exists(work + '/ready') or host.poll() is not None: break
+            time.sleep(0.1)
+        check(os.path.exists(work + '/ready'), 'fuzzhost did not get ready')
+        if not os.path.exists(work + '/ready'): return
+        pid, custom = objref(work + '/custom.bin')
+        pid2, auto = objref(work + '/auto.bin')
+        check(pid == pid2, 'one server')
+        path = find_socket(pid)
+        check(path is not None, 'the server socket')
+        if not path: return
+        p = Peer(path)
+        # a valid call: ITestCustom::Sum(3, {1,2,3}, &sum)
+        st, body = p.call(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01')
+        check(st == 0 and body[:8] == i32(0) + i32(6), 'Sum through the raw protocol: %d %r' % (st, body[:8]))
+        # F4: a count field that does not match the array
+        st, _ = p.call(custom, IID_CUSTOM, 3, i32(1000) + carray([1]) + b'\x01')
+        check(st == BAD_STUB, 'Sum: n=1000 with one element: %#x' % (st & 0xffffffff))
+        st, _ = p.call(custom, IID_CUSTOM, 3, i32(1) + carray([1, 2, 3, 4]) + b'\x01')
+        check(st == BAD_STUB, 'Sum: n=1 with four elements: %#x' % (st & 0xffffffff))
+        st, _ = p.call(custom, IID_CUSTOM, 12, i32(6) + carray(list(range(10))) + b'\x01')   # Half: n/2 = 3
+        check(st == BAD_STUB, 'Half: 10 elements for n/2 = 3: %#x' % (st & 0xffffffff))
+        st, body = p.call(custom, IID_CUSTOM, 12, i32(6) + carray([1, 2, 3]) + b'\x01')
+        check(st == 0 and body[:8] == i32(0) + i32(6), 'Half: 3 elements for n = 6')
+        st, _ = p.call(custom, IID_CUSTOM, 11, b'\x01' + i32(0x7fffffff) + b'\x01')   # Deref: *pn huge
+        check(st == BAD_STUB, 'Deref: *pn = 2^31-1: %#x' % (st & 0xffffffff))
+        # F8: a million nested by-reference variants (VT_BYREF | VT_VARIANT, present)
+        deep = struct.pack('<HB', 0x400C, 1) * 1000000 + struct.pack('<Hi', 3, 7)
+        st, _ = p.call(auto, IID_AUTO, 9, deep + b'\x01')                                  # Echo
+        check(st == BAD_STUB, 'Echo: nested variants: %#x' % (st & 0xffffffff))
+        # F8: SAFEARRAY(BSTR) for SAFEARRAY(LONG)
+        sa = b'\x01' + struct.pack('<HH', 8, 1) + u32(1) + i32(0) + u32(2) + b'x\x00'
+        st, _ = p.call(auto, IID_AUTO, 13, sa + b'\x01')                                   # Array
+        check(st == BAD_STUB, 'Array: BSTR elements: %#x' % (st & 0xffffffff))
+        # mutations of valid calls (no Sleep/Linger/Rot/Callback: they wait, end the apartment or call out)
+        seeds = [(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01'),
+                 (custom, IID_CUSTOM, 4, u32(3) + b'h\x00i\x00\x00\x00' + b'\x01'),
+                 (custom, IID_CUSTOM, 5, i32(4) + b'\x01'),
+                 (custom, IID_CUSTOM, 6, b'\x01' + struct.pack('<4i', 1, 2, 3, 4) + b'\x01'),
+                 (custom, IID_CUSTOM, 12, i32(4) + carray([5, 6]) + b'\x01'),
+                 (custom, IID_CUSTOM, 13, i32(1) + carray([5, 6]) + b'\x01'),
+                 (custom, IID_CUSTOM, 14, i32(2) + b'\x01'),
+                 (auto, IID_AUTO, 7, i32(1) + i32(2) + b'\x01'),
+                 (auto, IID_AUTO, 8, u32(2) + b'a\x00' + u32(2) + b'b\x00' + b'\x01'),
+                 (auto, IID_AUTO, 9, struct.pack('<Hi', 3, 5) + b'\x01'),
+                 (auto, IID_AUTO, 9, struct.pack('<H', 0x200C) + b'\x01' + struct.pack('<HH', 12, 1) + u32(1) + i32(0) + struct.pack('<Hi', 3, 1) + b'\x01'),
+                 (auto, IID_AUTO, 13, b'\x01' + struct.pack('<HH', 3, 1) + u32(2) + i32(0) + i32(1) + i32(2) + b'\x01')]
+        rnd = random.Random(103)
+        answered = 0
+        global last
+        for n in range(3000):
+            oid, iid, method, pl = rnd.choice(seeds)
+            b = bytearray(pl)
+            for _ in range(rnd.randint(1, 4)):
+                k = rnd.random()
+                if k < 0.4 and b: b[rnd.randrange(len(b))] = rnd.randrange(256)
+                elif k < 0.6 and b: del b[rnd.randrange(len(b)):]
+                elif k < 0.8: b[rnd.randrange(len(b) + 1):0] = bytes(rnd.randrange(256) for _ in range(rnd.randint(1, 8)))
+                else: b[rnd.randrange(len(b) + 1):0] = u32(rnd.choice([0, 1, 0x7fffffff, 0xffffffff, 0x100000]))
+            if rnd.random() < 0.05: method = rnd.choice([0, 1, 2, 15, 16, 19, 40, 0xffffffff])
+            last = (n, 'custom' if oid == custom else 'auto', method, bytes(b).hex())
+            p.call(oid, iid, method, bytes(b))
+            answered += 1
+        check(answered == 3000, 'every malformed call was answered')
+        st, body = p.call(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01')
+        check(st == 0 and body[:8] == i32(0) + i32(6), 'Sum after the fuzzing')
+        # a plain VT_VARIANT is not a value (bug: read as a whole VARIANT into the outer one's value, a heap overflow)
+        st, _ = p.call(auto, IID_AUTO, 9, struct.pack('<HHi', 12, 3, 1) + b'\x01')
+        check(st == BAD_STUB, 'Echo: a plain VT_VARIANT: %#x' % (st & 0xffffffff))
+    except (ConnectionError, socket.timeout, OSError) as e:
+        check(False, 'the server: %s (last call: %r)' % (e, last))
+    finally:
+        if p: p.s.close()
+        open(work + '/done', 'w').close()
+        try: host.wait(timeout=60)
+        except subprocess.TimeoutExpired: host.kill(); host.wait()
+        log.close()
+        out = open(work + '/host.log', 'rb').read().decode(errors='replace')
+        check('FUZZHOST OK' in out, 'fuzzhost: ' + out.strip()[-300:])
+        shutil.rmtree(work, ignore_errors=True)
+
+def run_mode(mode, tmp):
+    env = dict(os.environ)
+    env.pop('XDG_RUNTIME_DIR', None)
+    env['TMPDIR'] = tmp
+    r = subprocess.run([TITANIA, 'comlocal.exe', mode], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    out = r.stdout.decode(errors='replace')
+    check('COMMODE OK' in out, '%s with TMPDIR=%s: %s' % (mode, tmp, out.strip()[-300:]))
+
+def dirs():
+    base = tempfile.mkdtemp(prefix='comlocal-dirs-', dir=os.environ.get('TMPDIR'))
+    try:
+        uid = os.getuid()
+        # a directory with another mode at the predictable name
+        t1 = base + '/open'; os.makedirs(t1 + '/titania-%d' % uid); os.chmod(t1 + '/titania-%d' % uid, 0o755)
+        run_mode('nocom', t1)
+        check(os.listdir(t1 + '/titania-%d' % uid) == [], 'nothing made in a 0755 directory')
+        # a symlink to somewhere else
+        t2 = base + '/link'; victim = base + '/victim'; os.makedirs(t2); os.makedirs(victim, 0o700)
+        os.symlink(victim, t2 + '/titania-%d' % uid)
+        run_mode('nocom', t2)
+        check(os.listdir(victim) == [], 'nothing made through a symlink')
+        # nothing there yet: made private, and COM works; the sockets' paths are longer than sun_path (bug: the
+        # server could not listen, and the client waited two minutes for it)
+        t3 = base + '/fresh-' + 'x' * 64; os.makedirs(t3)
+        run_mode('comok', t3)
+        top = t3 + '/titania-%d' % uid
+        st = os.lstat(top)
+        check(stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700 and st.st_uid == uid, 'the made directory is private')
+        coms = glob.glob(top + '/*/com')
+        check(len(coms) == 1 and all(stat.S_IMODE(os.lstat(d).st_mode) == 0o700 for d in coms + [os.path.dirname(coms[0])]), 'its subdirectories are private')
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+fuzz()
+dirs()
+print('COMLOCAL FUZZ OK' if not fails else 'COMLOCAL FUZZ FAILED (%d)' % fails)
+sys.exit(1 if fails else 0)

@@ -659,6 +659,30 @@ static void cleanup_product(const char *code)
     if (MsiQueryProductStateA(code) == INSTALLSTATE_DEFAULT) MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT);
 }
 
+/* the builtin msiexec runs elevated whoever starts it: its custom actions (an EXE action here) install
+ * services and check for administrator rights as under the Installer service (bug, review 103 F5: with the
+ * filtered token by default, msiexec started by a filtered program ran filtered) */
+static void test_msiexec_elevated(const char *pkg)
+{
+    char cmd[MAX_PATH * 2], f[MAX_PATH + 8], buf[64];
+    STARTUPINFOA sinfo = { sizeof sinfo };
+    PROCESS_INFORMATION pi;
+    DWORD ec = 99;
+    GetTempPathA(MAX_PATH, f);
+    strcat(f, "msimarker.txt.elev");
+    DeleteFileA(f);
+    snprintf(cmd, sizeof cmd, "msiexec /i \"%s\" /qn", pkg);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == 0);
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "elevated"));
+    DeleteFileA(f);
+    f[strlen(f) - 5] = 0; DeleteFileA(f);
+    snprintf(cmd, sizeof cmd, "msiexec /x \"%s\" /qn", pkg);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == 0);
+}
 static void test_install(const char *pkg, const char *pkg2)
 {
     char inst[MAX_PATH] = "C:\\Program Files (x86)\\Titania MSI Test", f[MAX_PATH], buf[512], cmd[1024];
@@ -1458,7 +1482,22 @@ int main(int argc, char **argv)
         if (!f) return 1;
         fputs("marker", f);
         fclose(f);
+        char elev[MAX_PATH + 8];   /* PATH.elev: whether the action ran elevated */
+        snprintf(elev, sizeof elev, "%s.elev", argv[2]);
+        if ((f = fopen(elev, "wb"))) { fputs(IsUserAnAdmin() ? "elevated" : "filtered", f); fclose(f); }
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "msiexecuac")) {   /* run with TITANIA_UAC=1 (tests/run_tests.sh) */
+        char pkg[MAX_PATH];
+        GetTempPathA(MAX_PATH, testdir);
+        strcat(testdir, "msitest");
+        CreateDirectoryA(testdir, NULL);
+        copy_fixture("msi_store.cab");
+        path(pkg, "app.msi");
+        write_package(pkg, 0);
+        test_msiexec_elevated(pkg);
+        printf(fails ? "MSI MSIEXEC UAC FAILED (%d)\n" : "MSI MSIEXEC UAC OK\n", fails);
+        return fails != 0;
     }
     GetTempPathA(MAX_PATH, testdir);
     strcat(testdir, "msitest");

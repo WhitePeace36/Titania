@@ -425,8 +425,10 @@ $(BUILD)/tests/uacchild_%.exe: tests/uacchild.c | $(BUILD)/tests
 WIDL ?= widl
 WIDLINC ?= /usr/include/wine/windows
 CLT := $(BUILD)/tests/comlocal
-$(CLT).h $(CLT)_p.c $(CLT)_i.c $(CLT).tlb &: tests/comlocal.idl | $(BUILD)/tests
-	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal.h -p -P comlocal_p.c -u -U comlocal_i.c -t -T comlocal.tlb $(CURDIR)/$<
+$(CLT)_imp.h $(CLT)_imp.tlb &: tests/comlocal_imp.idl | $(BUILD)/tests
+	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal_imp.h -t -T comlocal_imp.tlb $(CURDIR)/$<
+$(CLT).h $(CLT)_p.c $(CLT)_i.c $(CLT).tlb &: tests/comlocal.idl tests/comlocal_imp.idl $(CLT)_imp.tlb | $(BUILD)/tests
+	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) -I$(CURDIR)/tests -L. $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal.h -p -P comlocal_p.c -u -U comlocal_i.c -t -T comlocal.tlb $(CURDIR)/$<
 $(BUILD)/tests/comlocal_ps.dll: $(CLT)_p.c tests/comlocal_dlldata.c $(CLT)_i.c
 	printf 'EXPORTS\nDllGetClassObject\nDllCanUnloadNow\n' > $(CLT)_ps.def
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -I$(BUILD)/tests -DPROXY_DELEGATION -DPROXY_CLSID_IS='{0x7a3c1e24,0x5b2d,0x4c8e,{0x9f,0x61,0x0d,0x2b,0x3a,0x4c,0x5e,0x01}}' \

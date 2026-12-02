@@ -855,7 +855,7 @@ static void test_object_security(void)
 {
     char dir[MAX_PATH], path[MAX_PATH], me[128], want[256];
     PSECURITY_DESCRIPTOR sd; BYTE buf[1024]; DWORD need;
-    char uacv[8] = ""; BOOL uac = !(GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && !strcmp(uacv, "0"));
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && uacv[0] && strcmp(uacv, "0");
     {
         HANDLE tok; BYTE tu[256]; DWORD l;
         CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, tu, sizeof tu, &l));
@@ -1317,7 +1317,7 @@ static void test_review_fixes(void)
     /* LABEL_SECURITY_INFORMATION: a token's label is its integrity level; a file without one has none */
     {
         BYTE buf[256]; DWORD need = 0;
-        char uacv[8] = ""; BOOL uac = !(GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && !strcmp(uacv, "0"));
+        char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && uacv[0] && strcmp(uacv, "0");
         SetLastError(0xdeadbeef);
         CHECK(!GetKernelObjectSecurity(proc, LABEL_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need);
         CHECK(GetKernelObjectSecurity(proc, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need));
@@ -1432,7 +1432,7 @@ static DWORD priv_count(HANDLE t) { BYTE b[1024]; DWORD l; return GetTokenInform
 static BOOL tok_set_priv(HANDLE t, DWORD luid, DWORD attrs) { TOKEN_PRIVILEGES tp = { 1 }; tp.Privileges[0].Luid.LowPart = luid; tp.Privileges[0].Attributes = attrs; return AdjustTokenPrivileges(t, FALSE, &tp, 0, NULL, NULL); }
 static void test_tokens_r2(void)
 {
-    char uacv[8] = ""; BOOL uac = !(GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && !strcmp(uacv, "0"));
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && uacv[0] && strcmp(uacv, "0");
     HANDLE proc, dup, t1, t2; DWORD l;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
     /* a duplicate is independent: SeShutdownPrivilege (19) enabled on it only */
@@ -1609,7 +1609,7 @@ static void test_tokens_r2(void)
  * ignored; AccessCheckByType(ResultList) did not exist. */
 static void test_accesscheck_r2(void)
 {
-    char uacv[8] = ""; BOOL uac = !(GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && !strcmp(uacv, "0"));
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && uacv[0] && strcmp(uacv, "0");
     GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
     HANDLE proc, imp, anon;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
@@ -1781,7 +1781,7 @@ static const char *handle_sd_str(HANDLE h, SE_OBJECT_TYPE type, SECURITY_INFORMA
 }
 static void test_creation_sd_r2(void)
 {
-    char uacv[8] = ""; BOOL uac = !(GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && !strcmp(uacv, "0"));
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && uacv[0] && strcmp(uacv, "0");
     char me[128], dir[MAX_PATH], sub[MAX_PATH], f[MAX_PATH], g[MAX_PATH];
     { HANDLE t; BYTE b[256]; DWORD l; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t) && GetTokenInformation(t, TokenUser, b, sizeof b, &l)); strcpy(me, sid_str(((TOKEN_USER *)b)->User.Sid)); CloseHandle(t); }
 #define ME(t) expand_me(t, me)
@@ -2265,10 +2265,10 @@ static void test_explicit_entries(void)
 }
 
 
-/* UAC run levels: the filtered token by default; requireAdministrator / highestAvailable manifests, a
- * "runas" child and (32-bit) an installer's name without a run level start elevated, auto-approved;
- * __COMPAT_LAYER=RunAsInvoker keeps the manifest's level from elevating. TITANIA_UAC=0: all elevated.
- * Bug: Titania ran every program elevated and ignored requestedExecutionLevel. */
+/* UAC run levels (TITANIA_UAC=1; by default every program is elevated and its children inherit that):
+ * requireAdministrator / highestAvailable manifests, a "runas" child and (32-bit) an installer's name
+ * without a run level start elevated, auto-approved; __COMPAT_LAYER=RunAsInvoker keeps the manifest's
+ * level from elevating. Bug: Titania ran every program elevated and ignored requestedExecutionLevel. */
 static DWORD run_child(const char *exe, const char *layer)
 {
     char path[MAX_PATH], cmd[MAX_PATH + 4];
@@ -2285,9 +2285,19 @@ static DWORD run_child(const char *exe, const char *layer)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return code;
 }
+/* the compatibility tab's per-program switch: HKCU\...\AppCompatFlags\Layers, the value named after the program's path */
+static void set_layer(const char *exe, const char *layers)
+{
+    char p[MAX_PATH]; HKEY k;
+    GetModuleFileNameA(NULL, p, MAX_PATH); strcpy(strrchr(p, '\\') + 1, exe);
+    CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0);
+    if (layers) CHECK(RegSetValueExA(k, p, 0, REG_SZ, (const BYTE *)layers, (DWORD)strlen(layers) + 1) == 0);
+    else RegDeleteValueA(k, p);
+    RegCloseKey(k);
+}
 static void test_uac_run_levels(BOOL uac)
 {
-    DWORD on = 2, off = uac ? 1 : 2, r;
+    DWORD on = 2, off = uac ? 1 : 2, r;   /* off: the parent's token (elevated in the default mode) */
 #define CHECK_RUN(exe, layer, want) do { r = run_child(exe, layer); if (r != (want)) { printf("FAIL line %d: %s (%s) = %lu, want %lu\n", __LINE__, exe, layer ? layer : "-", r, (DWORD)(want)); fails++; } } while (0)
     CHECK_RUN("uacchild.exe", NULL, off);                       /* inherits the filtered token */
     CHECK_RUN("uacchild_admin.exe", NULL, on);                  /* requireAdministrator */
@@ -2295,6 +2305,15 @@ static void test_uac_run_levels(BOOL uac)
     CHECK_RUN("uacchild_admin.exe", "RunAsInvoker", off);       /* the compatibility layer wins */
     CHECK_RUN("uacchild.exe", "RunAsAdmin", on);
     CHECK_RUN("uacchild_setup.exe", NULL, (sizeof(void *) == 4 ? on : off));   /* installer detection: 32-bit only */
+    /* bug (review 103 F5): only __COMPAT_LAYER counted, not the per-program layers in the registry */
+    set_layer("uacchild.exe", "~ RUNASADMIN");
+    CHECK_RUN("uacchild.exe", NULL, on);
+    set_layer("uacchild_admin.exe", "~ RunAsInvoker");
+    CHECK_RUN("uacchild_admin.exe", NULL, off);
+    set_layer("uacchild.exe", "~ WIN7RTM");              /* other layers: no change */
+    CHECK_RUN("uacchild.exe", NULL, off);
+    set_layer("uacchild.exe", NULL); set_layer("uacchild_admin.exe", NULL);
+    CHECK_RUN("uacchild_admin.exe", NULL, on);
     /* ShellExecute "runas": elevated */
     char path[MAX_PATH]; GetModuleFileNameA(NULL, path, MAX_PATH); strcpy(strrchr(path, '\\') + 1, "uacchild.exe");
     SHELLEXECUTEINFOA se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI; se.lpVerb = "runas"; se.lpFile = path; se.nShow = SW_HIDE;
@@ -2323,8 +2342,8 @@ int main(int argc, char **argv)
     LocalFree(ss); LocalFree(back);
     CHECK(!GetTokenInformation(tok, TokenUser, buf, 8, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 8);
     CHECK(GetTokenInformation(tok, TokenGroups, buf, sizeof buf, &len) && ((TOKEN_GROUPS *)buf)->GroupCount >= 5);
-    /* UAC: the filtered administrator token by default, as on Windows; TITANIA_UAC=0 (UAC off): elevated */
-    char uacv[8] = ""; BOOL uac = !(GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && !strcmp(uacv, "0"));
+    /* elevated by default (like Proton); TITANIA_UAC=1: UAC's filtered administrator token, as on Windows */
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && uacv[0] && strcmp(uacv, "0");
     TOKEN_ELEVATION el; CHECK(GetTokenInformation(tok, TokenElevation, &el, sizeof el, &len) && el.TokenIsElevated == !uac);
     TOKEN_ELEVATION_TYPE et; CHECK(GetTokenInformation(tok, TokenElevationType, &et, sizeof et, &len) && et == (uac ? TokenElevationTypeLimited : TokenElevationTypeFull));
     CHECK(GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof buf, &len));

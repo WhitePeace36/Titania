@@ -158,6 +158,7 @@ _other=$([ "$B" = build32 ] && echo build || echo build32)
 if [ -e "$_other/tests/comlocal_server.exe" ] && [ -e "$_other/tests/comlocal_ps.dll" ]; then
     run "comlocal across architectures (32 <-> 64-bit client and server)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe cross
 else skip "comlocal across architectures" "build the other architecture's test-bins"; fi
+run "comlocal: malformed messages from a peer (bounded fuzz) and the private runtime directory checks" "COMLOCAL FUZZ OK" env TITANIA_STRICT=1 taskset -c 0-3 python3 -I ../../tests/comlocal_fuzz.py ../titania
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "steambridge (Steam bridge setup: ActiveProcess pid of the running Steam, SteamClientDll(64), client DLLs in the prefix; scratch Steam)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B"
@@ -239,7 +240,8 @@ run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, pro
 kill $C32HTTPPID 2>/dev/null; rm -f "$C32HTTP"
 run "bcrypt (handle lifetime, DES/3DES/DESX/RC2/RC4/AES modes/XTS/ChaCha20-Poly1305, MD2/MD4, DH, DSA, ECC curves, KDFs, properties)" "BCRYPT OK" env TITANIA_STRICT=1 ../titania bcrypt.exe
 run "ncrypt (key storage provider: properties, handles, persisted keys, PKCS#8, ECCFULL, secret agreement)" "NCRYPT OK" env TITANIA_STRICT=1 ../titania ncrypt.exe
-run "security with TITANIA_UAC=0 (UAC off: elevated administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=0 ../titania security.exe
+run "security with TITANIA_UAC=1 (UAC: the filtered administrator token, run levels, compatibility layers)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
+run "security: RunAsInvoker starts a program with the filtered token in the default (elevated) mode" "UACCHILD FILTERED" sh -c '__COMPAT_LAYER=RunAsInvoker TITANIA_STRICT=1 ../titania uacchild.exe; [ $? = 1 ] && echo UACCHILD FILTERED' 
 run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" env TITANIA_UAC=0 python3 ../../tests/sd_xattr.py run   # owner BUILTIN\Administrators: elevated
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
@@ -876,6 +878,7 @@ run "shelldefaults (Explorer\\Shell Folders and User Shell Folders as on a fresh
 run "setupapi (INF parsing and queries, file queues, INF section installs from files and cabinets, SetupIterateCabinet, SetupCopyOEMInf, OS components, SetupDiSetDeviceRegistryProperty; advpack, sfc, regsvr32, WOW64 redirection)" "SETUPAPI OK" env TITANIA_STRICT=1 ../titania setupapi.exe
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
 run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
+run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
     run "msi with a package built by wixl (msitools): query, install, remove" "MSI WIXL OK" env TITANIA_STRICT=1 ../titania msi.exe wixl msi_wixl.msi

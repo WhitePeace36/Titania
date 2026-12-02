@@ -76,6 +76,13 @@ static void register_all(BOOL cross)
     reg_itf(&IID_ITestCustom, &CLSID_TestPS, FALSE);
     reg_itf(&IID_ITestAuto, &CLSID_PSOAInterface_, TRUE);
     reg_itf(&IID_ITestCallback, &CLSID_PSOAInterface_, TRUE);
+    reg_itf(&IID_ITestTlb, &CLSID_PSOAInterface_, TRUE);
+    static const GUID LIBID_TestImportLib_ = { 0x7a3c1e30, 0x5b2d, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x01 } };
+    guid_a(&LIBID_TestImportLib_, g);   /* the library comlocal.tlb imports TEST_COLOR and TestMode from */
+    snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win64" : "win32");
+    snprintf(cmd, sizeof cmd, "%s\\comlocal_imp.tlb", dir); set_value(key, NULL, cmd);
+    snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win32" : "win64");
+    snprintf(cmd, sizeof cmd, "%s\\comlocal_imp.tlb", other); set_value(key, NULL, cmd);
     guid_a(&LIBID_TestLocalLib, g);
     snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win64" : "win32");
     snprintf(cmd, sizeof cmd, "%s\\comlocal_server.exe", dir); set_value(key, NULL, cmd);
@@ -102,6 +109,87 @@ static HRESULT WINAPI cb_call(ITestCallback *i, LONG n, LONG *r)
 }
 static ITestCallbackVtbl cb_vtbl = { cb_qi, cb_addref, cb_release, cb_call };
 static ITestCallback callback = { &cb_vtbl };
+
+/* a callback whose QueryInterface marshals another object for another process (review 103 F7: COM ran
+ * QueryInterface under its export lock, and this deadlocked) */
+static LONG reent_qis;
+static HRESULT WINAPI re_qi(ITestCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_ITestCallback)) {
+        IStream *st = NULL;
+        if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &st))) {
+            LARGE_INTEGER zero = { 0 };
+            if (SUCCEEDED(CoMarshalInterface(st, &IID_ITestCallback, (IUnknown *)&callback, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL))) {
+                IStream_Seek(st, zero, STREAM_SEEK_SET, NULL);
+                CoReleaseMarshalData(st);
+                reent_qis++;
+            }
+            IStream_Release(st);
+        }
+    }
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITestCallback)) { *out = i; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static HRESULT WINAPI re_call(ITestCallback *i, LONG n, LONG *r) { *r = n * 3; return S_OK; }
+static ITestCallbackVtbl re_vtbl = { re_qi, cb_addref, cb_release, re_call };
+static ITestCallback reentrant = { &re_vtbl };
+
+/* an object that counts its references */
+static LONG cnt_refs;
+static HRESULT WINAPI cnt_qi(ITestCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITestCallback)) { *out = i; InterlockedIncrement(&cnt_refs); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cnt_addref(ITestCallback *i) { return InterlockedIncrement(&cnt_refs); }
+static ULONG WINAPI cnt_release(ITestCallback *i) { return InterlockedDecrement(&cnt_refs); }
+static ITestCallbackVtbl cnt_vtbl = { cnt_qi, cnt_addref, cnt_release, cb_call };
+static ITestCallback counted = { &cnt_vtbl };
+
+#ifdef __i386__
+/* calls the stdcall function fn with n dwords and returns how far esp moved: 0 when it popped exactly them
+ * (review 103 F2: a proxy of a method without a description popped only `this`) */
+int call_esp_delta(void *fn, const DWORD *args, int n, HRESULT *hr);
+asm(".globl _call_esp_delta\n_call_esp_delta:\n"
+    "pushl %ebp\nmovl %esp, %ebp\npushl %esi\npushl %edi\npushl %ebx\n"
+    "movl 8(%ebp), %eax\nmovl 12(%ebp), %esi\nmovl 16(%ebp), %ecx\nmovl %esp, %ebx\n"
+    "leal (%esi,%ecx,4), %edi\n"
+    "1:\ntestl %ecx, %ecx\njz 2f\nsubl $4, %edi\npushl (%edi)\ndecl %ecx\njmp 1b\n"
+    "2:\ncall *%eax\nmovl %esp, %ecx\nsubl %ebx, %ecx\nmovl %ebx, %esp\n"
+    "movl 20(%ebp), %edx\nmovl %eax, (%edx)\nmovl %ecx, %eax\n"
+    "popl %ebx\npopl %edi\npopl %esi\npopl %ebp\nret\n");
+#endif
+/* a method's result through its vtable slot; i386: also that the stack stayed balanced */
+static HRESULT call_slot(void *itf, int slot, const DWORD *args, int n, int *delta)
+{
+    void *fn = (*(void ***)itf)[slot];
+    *delta = 0;
+#ifdef __i386__
+    DWORD a[16]; HRESULT hr = 0;
+    a[0] = (DWORD)itf; memcpy(a + 1, args, n * 4);
+    *delta = call_esp_delta(fn, a, n + 1, &hr);
+    return hr;
+#else
+    (void)n;
+    return ((HRESULT (WINAPI *)(void *, DWORD_PTR, DWORD_PTR, DWORD_PTR, DWORD_PTR))fn)(itf, args[0], args[1], args[2], args[3]);
+#endif
+}
+
+/* a window of this thread that another thread sends a message to while this one waits for a COM call */
+static volatile LONG in_call, sent_seen_in_call;
+static HWND sm_hwnd;
+static LRESULT WINAPI sm_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_USER + 7) { sent_seen_in_call = in_call; return 77; }
+    return DefWindowProcW(h, m, w, l);
+}
+static volatile LONG sm_ok; static DWORD_PTR sm_res;
+static DWORD WINAPI sm_thread(void *p)
+{
+    Sleep(150);
+    sm_ok = SendMessageTimeoutW(sm_hwnd, WM_USER + 7, 0, 0, SMTO_NORMAL, 5000, &sm_res) != 0;
+    return 0;
+}
 
 static ITestAuto *mta_obj;
 static LONG mta_bad;
@@ -165,8 +253,27 @@ static int shell_path(const char *file)
     step++; if (FAILED(IShellDispatch2_ShellExecute(sd, bexe, va, empty, empty, empty))) return 101 + step;
     step++; if (IShellDispatch2_ShellExecute(sd, NULL, va, empty, empty, empty) != E_INVALIDARG) return 101 + step;   /* no file */
     SysFreeString(bexe); VariantClear(&va);
+    /* NameSpace(VARIANT, Folder **) has no description: E_NOTIMPL, and on i386 its 24 bytes popped (review 103 F2) */
+    Folder *fo = NULL; int delta = 0;
+    VARIANT ns; V_VT(&ns) = VT_I4; V_I4(&ns) = 0;
+#ifdef _WIN64
+    step++; if (IShellDispatch2_NameSpace(sd, ns, &fo) != E_NOTIMPL || fo) return 101 + step;
+#else
+    DWORD nsa[5]; memcpy(nsa, &ns, 16); nsa[4] = (DWORD)&fo;
+    step++; if (call_slot(sd, 9, nsa, 5, &delta) != E_NOTIMPL || delta || fo) return 101 + step;
+#endif
+    (void)delta;
     IShellDispatch2_Release(sd); IDispatch_Release(disp); IShellFolderViewDual_Release(fv); IShellView_Release(view);
     IShellBrowser_Release(br); IServiceProvider_Release(sp); IShellWindows_Release(sw);
+    /* bug (review 103 F12): a client that keeps only the class object did not keep Explorer: it exited after
+     * 10 s without objects, and the factory's CreateInstance failed */
+    IClassFactory *swf = NULL;
+    step++; if (FAILED(CoGetClassObject(&CLSID_ShellWindows, CLSCTX_LOCAL_SERVER, NULL, &IID_IClassFactory, (void **)&swf)) || !swf) return 101 + step;
+    Sleep(12500);
+    sw = NULL;
+    step++; hr = IClassFactory_CreateInstance(swf, NULL, &IID_IShellWindows, (void **)&sw);
+    if (FAILED(hr) || !sw) { printf("ShellWindows factory after 12 s: %#lx\n", hr); return 101 + step; }
+    IShellWindows_Release(sw); IClassFactory_Release(swf);
     CoUninitialize();
     return 0;
 }
@@ -222,8 +329,73 @@ static double round_trip(ITestCustom *c)
     return us;
 }
 
+/* tests/comlocal_fuzz.py: "fuzzhost DIR" activates the server and writes the object references of an
+ * ITestCustom and an ITestAuto (marshalled for another process) to DIR/custom.bin and DIR/auto.bin, waits
+ * for DIR/done, then checks that the server still works. "nocom": out-of-process COM must be off (the
+ * runtime directory is not private); "comok": it works. */
+static BOOL write_ref(const char *dir, const char *name, REFIID iid, IUnknown *u)
+{
+    char f[MAX_PATH]; IStream *st = NULL; HGLOBAL hg = NULL; DWORD n = 0;
+    snprintf(f, sizeof f, "%s\\%s", dir, name);
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &st))) return FALSE;
+    BOOL ok = SUCCEEDED(CoMarshalInterface(st, iid, u, MSHCTX_LOCAL, NULL, MSHLFLAGS_TABLESTRONG)) && SUCCEEDED(GetHGlobalFromStream(st, &hg));
+    if (ok) {
+        STATSTG ss; IStream_Stat(st, &ss, STATFLAG_NONAME);
+        HANDLE h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        ok = h != INVALID_HANDLE_VALUE && WriteFile(h, GlobalLock(hg), (DWORD)ss.cbSize.QuadPart, &n, NULL);
+        GlobalUnlock(hg);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    if (ok) { LARGE_INTEGER zero = { 0 }; IStream_Seek(st, zero, STREAM_SEEK_SET, NULL); CoReleaseMarshalData(st); }   /* the peer only needs the numbers */
+    IStream_Release(st);
+    return ok;
+}
+static int fuzz_host(const char *dir)
+{
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    register_all(FALSE);
+    ITestAuto *a = NULL; ITestCustom *c = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_TestLocal, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&a)) || !a) { printf("FUZZHOST: no server\n"); return 1; }
+    CHECK_HR(ITestAuto_QueryInterface(a, &IID_ITestCustom, (void **)&c), S_OK);
+    CHECK(c && write_ref(dir, "custom.bin", &IID_ITestCustom, (IUnknown *)c));
+    CHECK(write_ref(dir, "auto.bin", &IID_ITestAuto, (IUnknown *)a));
+    char f[MAX_PATH]; snprintf(f, sizeof f, "%s\\ready", dir);
+    HANDLE h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+    snprintf(f, sizeof f, "%s\\done", dir);
+    for (int i = 0; i < 6000 && GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
+    LONG v = 0, vals[3] = { 1, 2, 3 };
+    CHECK_HR(ITestAuto_Add(a, 2, 3, &v), S_OK); CHECK(v == 5);   /* the server survived the malformed messages */
+    if (c) { CHECK_HR(ITestCustom_Sum(c, 3, vals, &v), S_OK); CHECK(v == 6); ITestCustom_Release(c); }
+    ITestAuto_Release(a);
+    CoUninitialize();
+    printf(fails ? "FUZZHOST FAILED\n" : "FUZZHOST OK\n");
+    return fails != 0;
+}
+static int com_mode(BOOL want_ok)
+{
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    register_all(FALSE);
+    ITestAuto *a = (ITestAuto *)1;
+    HRESULT hr = CoCreateInstance(&CLSID_TestLocal, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&a);
+    if (want_ok) {
+        LONG v = 0;
+        CHECK_HR(hr, S_OK);
+        if (a && hr == S_OK) { CHECK_HR(ITestAuto_Add(a, 1, 2, &v), S_OK); CHECK(v == 3); ITestAuto_Release(a); }
+    } else {
+        /* bug (review 103 F6): a runtime directory another user could have made or linked was used anyway */
+        CHECK_HR(hr, CO_E_SERVER_EXEC_FAILURE);
+        CHECK(a == NULL);
+    }
+    CoUninitialize();
+    printf(fails ? "COMMODE FAILED\n" : "COMMODE OK\n");
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "fuzzhost")) return fuzz_host(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "nocom")) return com_mode(FALSE);
+    if (argc > 1 && !strcmp(argv[1], "comok")) return com_mode(TRUE);
     if (argc > 2 && !strcmp(argv[1], "elevation")) return write_elevation(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "shellpath")) return shell_path(argv[2]);
     BOOL cross = argc > 1 && !strcmp(argv[1], "cross");
@@ -299,6 +471,64 @@ int main(int argc, char **argv)
     SysFreeString(ei.bstrDescription);
     CHECK_HR(ITestAuto_Invoke(a, 99, &IID_NULL, 0, DISPATCH_METHOD, &dp, NULL, NULL, NULL), DISP_E_MEMBERNOTFOUND);
 
+    /* ---- type library marshalling: imported types, record cycles, unsupported methods ---- */
+    ITestTlb *tl = NULL;
+    CHECK_HR(ITestAuto_QueryInterface(a, &IID_ITestTlb, (void **)&tl), S_OK);
+    if (tl) {
+        LONG r2 = 0;
+        /* bug (review 103 F9): an imported alias/enum was marshalled as an interface pointer (a crash) */
+        CHECK_HR(ITestTlb_Color(tl, 0x123456, &r2), S_OK); CHECK(r2 == 0x123456);
+        CHECK_HR(ITestTlb_Mode(tl, TEST_MODE_B, &r2), S_OK); CHECK(r2 == 20);
+        CHECK_HR(ITestTlb_Add2(tl, 5, 6, &r2), S_OK); CHECK(r2 == 11);
+        /* a self-referencing record is not marshalled (bug: the description recursed until the stack overflowed) */
+        TestNode nd = { 4, NULL };
+        CHECK_HR(ITestTlb_Node(tl, &nd, &r2), E_NOTIMPL);
+        int delta = 0;
+#ifdef _WIN64
+        CHECK_HR(ITestTlb_NodeVal(tl, nd, 1, &r2), E_NOTIMPL);
+#else
+        DWORD na[4] = { (DWORD)nd.v, (DWORD)nd.next, 1, (DWORD)&r2 };   /* TestNode by value: 8 bytes */
+        CHECK_HR(call_slot(tl, 6, na, 4, &delta), E_NOTIMPL); CHECK(delta == 0);   /* review 103 F2 */
+#endif
+        (void)delta;
+        ITestTlb_Release(tl);
+    }
+
+    /* ---- malformed values: nesting, element types, a call that cannot be sent ---- */
+    /* bug (review 103 F8): a by-reference variant chain recursed without bound (here a cycle) */
+    VARIANT self; V_VT(&self) = VT_BYREF | VT_VARIANT; V_VARIANTREF(&self) = &self;
+    VariantInit(&out);
+    CHECK_HR(ITestAuto_Echo(a, self, &out), HRESULT_FROM_WIN32(RPC_X_BAD_STUB_DATA));
+    {   /* an array of BSTRs for SAFEARRAY(LONG): the server refuses it (bug: the callee read the pointers as numbers) */
+        SAFEARRAYBOUND sb = { 2, 0 };
+        SAFEARRAY *bs = SafeArrayCreate(VT_BSTR, 1, &sb);
+        LONG ix = 0; BSTR e0 = SysAllocString(L"x");
+        SafeArrayPutElement(bs, &ix, e0); SysFreeString(e0);
+        v = 0;
+        CHECK_HR(ITestAuto_Array(a, bs, &v), HRESULT_FROM_WIN32(RPC_X_BAD_STUB_DATA));
+        SafeArrayDestroy(bs);
+    }
+    {   /* bug (review 103 F11): an object exported for a call that then failed to marshal kept its references */
+        SAFEARRAYBOUND sb = { 2, 0 };
+        SAFEARRAY *vs = SafeArrayCreate(VT_VARIANT, 1, &sb);
+        VARIANT *el = NULL;
+        SafeArrayAccessData(vs, (void **)&el);
+        V_VT(&el[0]) = VT_UNKNOWN; V_UNKNOWN(&el[0]) = (IUnknown *)&counted; cnt_addref(&counted);
+        V_VT(&el[1]) = VT_RECORD;   /* not marshallable: after the object */
+        SafeArrayUnaccessData(vs);
+        LONG before = cnt_refs;
+        V_VT(&in) = VT_ARRAY | VT_VARIANT; V_ARRAY(&in) = vs;
+        CHECK_HR(ITestAuto_Echo(a, in, &out), DISP_E_BADVARTYPE);
+        CHECK(cnt_refs == before);
+        SafeArrayAccessData(vs, (void **)&el); V_VT(&el[1]) = VT_EMPTY; SafeArrayUnaccessData(vs);
+        SafeArrayDestroy(vs);
+        CHECK(cnt_refs == 0);
+    }
+    /* the callback's QueryInterface marshals an object itself */
+    v = 0;
+    CHECK_HR(ITestAuto_Callback(a, &reentrant, 3, &v), S_OK);
+    CHECK(v == 9 && reent_qis >= 1);
+
     /* ---- callbacks into this STA while it waits ---- */
     v = 0;
     CHECK_HR(ITestAuto_Callback(a, &callback, 5, &v), S_OK);
@@ -335,6 +565,43 @@ int main(int argc, char **argv)
         }
         a2 = (ITestAuto *)1;
         CHECK_HR(ITestCustom_GetObj(c, &IID_Unregistered, (void **)&a2), E_NOINTERFACE); CHECK(a2 == NULL);
+
+        /* bug (review 103 F1): MIDL's correlation operators were compared against the wrong constants:
+         * size_is(*pn) took the pointer as the count, n/2, n*2, n+1, n-1 were ignored */
+        BYTE b16[16]; LONG six = 6, vals8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        memset(b16, 0xEE, sizeof b16);
+        CHECK_HR(ITestCustom_Deref(c, &six, b16), S_OK);
+        CHECK(b16[0] == 1 && b16[5] == 26 && b16[6] == 0xEE);
+        sum = 0;
+        CHECK_HR(ITestCustom_Half(c, 6, vals8, &sum), S_OK); CHECK(sum == 6);       /* 3 elements */
+        sum = 0;
+        CHECK_HR(ITestCustom_Dbl(c, 3, vals8, &sum), S_OK); CHECK(sum == 21);       /* 6 elements */
+        memset(b16, 0xEE, sizeof b16);
+        CHECK_HR(ITestCustom_Plus(c, 3, b16), S_OK); CHECK(b16[0] == 0x40 && b16[3] == 0x43 && b16[4] == 0xEE);
+        memset(b16, 0xEE, sizeof b16);
+        CHECK_HR(ITestCustom_Minus(c, 3, b16), S_OK); CHECK(b16[0] == 0x60 && b16[1] == 0x61 && b16[2] == 0xEE);
+        /* an expression MIDL evaluates with a callback is not marshalled: E_NOTIMPL, the caller's stack intact */
+        int delta = 0; DWORD ea[2] = { 3, (DWORD)(DWORD_PTR)b16 };
+#ifdef _WIN64
+        DWORD_PTR ea64[4] = { 3, (DWORD_PTR)b16, 0, 0 };
+        CHECK_HR(((HRESULT (WINAPI *)(void *, DWORD_PTR, DWORD_PTR))c->lpVtbl->Expr)(c, ea64[0], ea64[1]), E_NOTIMPL);
+#else
+        CHECK_HR(call_slot(c, 16, ea, 2, &delta), E_NOTIMPL); CHECK(delta == 0);
+#endif
+        (void)ea; (void)delta;
+
+        /* bug (review 103 F10): an STA waiting for its call ran incoming COM calls but not messages
+         * another thread sent to its windows (a deadlock with a thread that SendMessages it meanwhile) */
+        WNDCLASSW wc = { 0 }; wc.lpfnWndProc = sm_proc; wc.lpszClassName = L"comlocal_sm"; RegisterClassW(&wc);
+        sm_hwnd = CreateWindowExW(0, L"comlocal_sm", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+        CHECK(sm_hwnd != NULL);
+        HANDLE smt = CreateThread(NULL, 0, sm_thread, NULL, 0, NULL);
+        in_call = 1;
+        CHECK_HR(ITestCustom_Sleep(c, 800), S_OK);
+        in_call = 0;
+        WaitForSingleObject(smt, 10000); CloseHandle(smt);
+        CHECK(sm_ok && sm_res == 77 && sent_seen_in_call);
+        DestroyWindow(sm_hwnd);
 
         printf("comlocal: call round trip, single-threaded server: %.2f us%s\n", round_trip(c), cross ? " (across architectures)" : "");
         ITestCustom_Release(c);
@@ -406,6 +673,23 @@ int main(int argc, char **argv)
     if (s_a) ITestAuto_Release(s_a);
     if (s_b) ITestAuto_Release(s_b);
     CHECK(wait_exit((DWORD)pb, 10000));   /* CoReleaseServerProcess reached zero there */
+
+    /* ---- an STA server ends its apartment while a call for it is queued ---- */
+    /* bug (review 103 F3): CoUninitialize freed the object's stub under the dispatcher holding it */
+    ITestAuto *la = NULL; ITestCustom *lc = NULL; LONG pl = 0;
+    CHECK_HR(CoCreateInstance(&CLSID_TestSingle, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&la), S_OK);
+    if (la) {
+        ITestAuto_get_Pid(la, &pl);
+        CHECK_HR(ITestAuto_QueryInterface(la, &IID_ITestCustom, (void **)&lc), S_OK);
+        if (lc) {
+            CHECK_HR(ITestCustom_Linger(lc, 500), S_OK);
+            CHECK_HR(ITestCustom_Ping(lc), RPC_E_DISCONNECTED);   /* queued while the STA slept: never run */
+            CHECK(pl && wait_exit((DWORD)pl, 10000));
+            CHECK_HR(ITestCustom_Ping(lc), HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE));
+            ITestCustom_Release(lc);
+        }
+        ITestAuto_Release(la);
+    }
 
     /* ---- a multithreaded server: calls run on its COM threads ---- */
     ITestCustom *mc = NULL;

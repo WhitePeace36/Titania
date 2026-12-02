@@ -2,6 +2,7 @@
  * the server embeds and the proxy/stub DLL from this file) */
 import "oaidl.idl";
 import "ocidl.idl";
+import "comlocal_imp.idl";
 
 /* marshalled through the type library (oleautomation) */
 [object, uuid(7a3c1e10-5b2d-4c8e-9f61-0d2b3a4c5e01), oleautomation]
@@ -30,12 +31,35 @@ interface ITestCustom : IUnknown {
     HRESULT GetObj([in] REFIID iid, [out, iid_is(iid)] void **pp);
     HRESULT Twice([in, out] LONG *v, [in] hyper h, [in] double d, [out] hyper *hr);
     HRESULT Rot([in] LONG on);
+    /* correlation operators (review 103 F1) */
+    HRESULT Deref([in] LONG *pn, [out, size_is(*pn)] BYTE *buf);
+    HRESULT Half([in] LONG n, [in, size_is(n / 2)] const LONG *v, [out] LONG *sum);
+    HRESULT Dbl([in] LONG n, [in, size_is(n * 2)] const LONG *v, [out] LONG *sum);
+    HRESULT Plus([in] LONG n, [out, size_is(n + 1)] BYTE *buf);
+    HRESULT Minus([in] LONG n, [out, size_is(n - 1)] BYTE *buf);
+    HRESULT Expr([in] LONG n, [out, size_is(n + 2)] BYTE *buf);   /* MIDL's expression callback: not marshalled */
+    /* the server's thread sleeps (an STA call that takes a while) */
+    HRESULT Sleep([in] LONG ms);
+    /* the server's STA sleeps ms after the reply, then ends its apartment (CoUninitialize) */
+    HRESULT Linger([in] LONG ms);
 }
+
 
 [uuid(7a3c1e1f-5b2d-4c8e-9f61-0d2b3a4c5e01), version(1.0)]
 library TestLocalLib {
     importlib("stdole2.tlb");
+    importlib("comlocal_imp.tlb");
     interface ITestCallback;
     interface ITestAuto;
+    /* type library marshalling of imported and recursive types (review 103 F2, F9) */
+    typedef [uuid(7a3c1e33-5b2d-4c8e-9f61-0d2b3a4c5e01)] struct TestNode { LONG v; struct TestNode *next; } TestNode;
+    [object, uuid(7a3c1e34-5b2d-4c8e-9f61-0d2b3a4c5e01), oleautomation]
+    interface ITestTlb : IUnknown {
+        HRESULT Color([in] TEST_COLOR c, [out, retval] LONG *r);
+        HRESULT Mode([in] TestMode m, [out, retval] LONG *r);
+        HRESULT Node([in] TestNode *n, [out, retval] LONG *r);            /* a record cycle: not marshalled */
+        HRESULT NodeVal([in] TestNode n, [in] LONG x, [out, retval] LONG *r);
+        HRESULT Add2([in] LONG a, [in] LONG b, [out, retval] LONG *r);
+    }
     [uuid(7a3c1e20-5b2d-4c8e-9f61-0d2b3a4c5e01)] coclass TestLocal { [default] interface ITestAuto; };
 }

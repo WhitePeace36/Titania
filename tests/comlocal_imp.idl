@@ -1,0 +1,9 @@
+/* tests/comlocal.c: a type library that tests/comlocal.idl imports (review 103 F9: a by-value type from
+ * another library is an alias or enum, not an interface pointer) */
+import "oaidl.idl";
+
+[uuid(7a3c1e30-5b2d-4c8e-9f61-0d2b3a4c5e01), version(1.0)]
+library TestImportLib {
+    typedef [uuid(7a3c1e31-5b2d-4c8e-9f61-0d2b3a4c5e01), public] LONG TEST_COLOR;
+    typedef [uuid(7a3c1e32-5b2d-4c8e-9f61-0d2b3a4c5e01)] enum TestMode { TEST_MODE_A = 1, TEST_MODE_B = 2 } TestMode;
+}
