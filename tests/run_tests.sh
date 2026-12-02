@@ -373,6 +373,7 @@ run "registry shared between processes (child sees parent, parent sees child, no
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockmsg.exe
+run "qwave (qWAVE flows: handles, flow ids, DSCP marking through IP_TOS/IPV6_TCLASS, error codes)" "QWAVE OK" env TITANIA_STRICT=1 ../titania qwave.exe
 run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
 run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe

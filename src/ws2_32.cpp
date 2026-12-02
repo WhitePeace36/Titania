@@ -1216,6 +1216,22 @@ struct sref {
     }
 };
 }
+/* qwave.cpp: the IP traffic class of a socket's descriptor (IP_TOS / IPV6_TCLASS): *old gets the value it has, tclass >= 0
+ * replaces it. 0, or the Winsock error (WSANOTINITIALISED, WSAENOTSOCK, WSAEAFNOSUPPORT for a socket that is not IP) */
+int tt_sock_traffic_class(SOCKET h, int tclass, int *old)
+{
+    sref r;
+    if (!r.get(h)) return wsa_error;
+    int lvl, opt;
+    if (r.s->family == AF_INET) { lvl = IPPROTO_IP; opt = IP_TOS; }
+    else if (r.s->family == AF_INET6) { lvl = IPPROTO_IPV6; opt = IPV6_TCLASS; }
+    else return WSAEAFNOSUPPORT;
+    int cur = 0; socklen_t l = sizeof cur;
+    if (getsockopt(r.fd, lvl, opt, &cur, &l)) return errno_to_wsa(errno);
+    if (old) *old = cur;
+    if (tclass >= 0 && setsockopt(r.fd, lvl, opt, &tclass, sizeof tclass)) return errno_to_wsa(errno);
+    return 0;
+}
 static SOCKET sock_handle(int fd, int family, int type, int proto, bool inherit, tt_sock **out = nullptr)
 {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
