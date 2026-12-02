@@ -1346,6 +1346,32 @@ this-adjusting thunks cross the ABI. Classes register with `TT_COM_CLASS(clsid, 
 `CoCreateInstance`, `CoCreateInstanceEx` and `CoGetClassObject` (a generic `IClassFactory`)
 find them.
 
+**Out-of-process COM** (`src/orpc.cpp`, `src/orpc_types.cpp`, `include/orpc.h`). Both ends are always
+Titania processes of one prefix and user, so the protocol is Titania's own and architecture-neutral
+(32- and 64-bit clients and servers mix). Every exporting process listens on a unix stream socket in
+`$XDG_RUNTIME_DIR/titania-<prefix hash>/com/` (0700, peers checked with `SO_PEERCRED`); a calling
+thread keeps one connection per server and the server one dispatcher thread per connection, so a call
+is one write and one blocking read (about 3 us above a bare socket ping-pong for an MTA object; an STA
+object adds the hop to its thread). Interfaces are described by type trees from builtin descriptions
+(IClassFactory, IDispatch with by-reference arguments, enumerators, connection points, the shell
+interfaces), MIDL proxy/stub DLLs (their `/Oicf` format strings, not their code) or MSFT type
+libraries (oleautomation and dual interfaces). Client proxies are generic: every vtable slot is an asm
+thunk into one marshaller; stubs build an `ms_abi`/stdcall frame and call the object. STA objects are
+called on their thread through the apartment's `OleMainThreadWndClass` window, and a thread waiting for
+its own call runs incoming ones (callbacks). Class objects registered for `CLSCTX_LOCAL_SERVER` are
+published as `com/class-{CLSID}.<pid>`; activation asks the latest publisher or starts `LocalServer32`
+with `-Embedding`. The running object table is published the same way (`com/rot/`), keyed by display
+name. `explorer.exe` is a builtin program serving `CLSID_ShellWindows` for the de-elevation path of
+Chromium/WebView2 (`IShellDispatch2::ShellExecute` from Explorer's token).
+
+**Tokens and UAC** (`src/security.cpp`). As on Windows for an administrator, programs start with UAC's
+filtered token (medium integrity, Administrators for deny only). A `requireAdministrator` or
+`highestAvailable` manifest, ShellExecute `runas`, and UAC's installer detection (32-bit, no run level,
+"setup/install/update" in the name) start a program elevated, and an elevated process's children
+inherit it. Every request is approved (no consent UI: one Linux user's processes share no security
+boundary); CreateProcess elevates too, where Windows fails with `ERROR_ELEVATION_REQUIRED`.
+`__COMPAT_LAYER=RunAsInvoker` keeps a manifest from elevating; `TITANIA_UAC=0` runs everything elevated.
+
 **MMDevAPI/WASAPI** sits on a small sound-server interface (`src/audio_be.h`) with two
 implementations, so everything above it (winmm, XAudio2) is backend-neutral:
 - **Native PipeWire** (`src/audio_pw.cpp`, the default): libpipewire-0.3 is loaded with `dlopen`, so

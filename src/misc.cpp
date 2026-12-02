@@ -806,6 +806,8 @@ static WINAPI ULONG tt_CoReleaseServerProcess(void)
 {
     LONG n = __atomic_load_n(&server_refs, __ATOMIC_ACQUIRE);
     while (n > 0 && !__atomic_compare_exchange_n(&server_refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    /* the last reference: the class objects are suspended (new activations start a new server), as on Windows */
+    if (n == 1) ((LONG (WINAPI *)(void))tt_builtin_lookup("ole32", "CoSuspendClassObjects"))();
     return (ULONG)(n > 0 ? n - 1 : 0);
 }
 /* streams of a CLSID (WriteClassStm/ReadClassStm, OleSaveToStream) */

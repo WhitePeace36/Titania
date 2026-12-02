@@ -4,12 +4,15 @@
  * data) for the object's own IMarshal or, without one, Titania's standard marshaller. The free-threaded
  * marshaller (CoCreateFreeThreadedMarshaler, aggregatable) passes the pointer for in-process contexts.
  *
- * Titania has no apartments to cross and no other processes to reach, so the standard marshaller
- * keeps the interface in a table of this process and writes its cookie: MSHLFLAGS_NORMAL data
- * unmarshals once, TABLESTRONG/TABLEWEAK data until CoReleaseMarshalData; data from another process
- * fails with CO_E_OBJNOTCONNECTED. Also CoGetPSClsid/CoRegisterPSClsid (proxy/stub CLSIDs).
+ * Within the process (MSHCTX_INPROC, MSHCTX_CROSSCTX) the standard marshaller keeps the interface in a
+ * table of this process and writes its cookie: MSHLFLAGS_NORMAL data unmarshals once, TABLESTRONG/
+ * TABLEWEAK data until CoReleaseMarshalData. For other processes (MSHCTX_LOCAL and the others) it
+ * exports the object for out-of-process COM (src/orpc.cpp) and writes its object reference; that data
+ * unmarshals to a proxy in another process and to the object itself in this one.
+ * Also CoGetPSClsid/CoRegisterPSClsid (proxy/stub CLSIDs).
  */
 #include "istream.h"
+#include "orpc.h"
 #include <pthread.h>
 #include <unistd.h>
 #include <vector>
@@ -62,7 +65,11 @@ pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Entry> table;
 uint64_t next_cookie = 1;
 struct StdData { DWORD magic, pid; uint64_t cookie; };
-constexpr DWORD STD_MAGIC = 0x4d535454 /* 'TTSM' */;
+constexpr DWORD STD_MAGIC = 0x4d535454 /* 'TTSM' */, REMOTE_MAGIC = 0x52535454 /* 'TTSR' */;
+#pragma pack(push, 4)
+struct RemoteData { DWORD magic; orpc::ObjRef ref; };
+#pragma pack(pop)
+bool cross_process(DWORD ctx) { return ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX; }
 
 tt::IUnknown *identity_of(tt::IUnknown *u)
 {
@@ -84,17 +91,26 @@ public:
         *clsid = CLSID_StdMarshal_;
         return S_OK;
     }
-    HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
+    HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *, DWORD, DWORD *size) override
     {
         if (!size) return E_POINTER;
-        *size = sizeof(StdData);
+        *size = cross_process(ctx) ? sizeof(RemoteData) : sizeof(StdData);
         return S_OK;
     }
-    HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD, void *, DWORD flags) override
+    HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *, DWORD flags) override
     {
         if (!st) return E_INVALIDARG;
         tt::IUnknown *src = pv ? (tt::IUnknown *)pv : object_;
         if (!src) return E_INVALIDARG;
+        if (cross_process(ctx)) {
+            RemoteData d = { REMOTE_MAGIC, {} };
+            HRESULT hr = orpc::export_itf(src, iid, 0, &d.ref);
+            if (hr < 0) return hr;
+            if (flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)) d.ref.flags = (d.ref.flags & ~orpc::REF_UNCLAIMED) | orpc::REF_TABLE;
+            hr = write_all(st, &d, sizeof d);
+            if (hr < 0) orpc::drop_ref(d.ref);
+            return hr;
+        }
         tt::IUnknown *itf = nullptr;
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
@@ -119,7 +135,15 @@ public:
         if (!st || !out) return E_INVALIDARG;
         *out = nullptr;
         StdData d;
-        HRESULT hr = read_all(st, &d, sizeof d);
+        HRESULT hr = read_all(st, &d.magic, 4);
+        if (hr < 0) return hr;
+        if (d.magic == REMOTE_MAGIC) {
+            RemoteData rd;
+            hr = read_all(st, &rd.ref, sizeof rd.ref);
+            if (hr < 0) return hr;
+            return orpc::import_itf(rd.ref, iid, out);
+        }
+        hr = read_all(st, &d.pid, sizeof d - 4);
         if (hr < 0) return hr;
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *itf = nullptr;
@@ -144,7 +168,16 @@ public:
     {
         if (!st) return E_INVALIDARG;
         StdData d;
-        HRESULT hr = read_all(st, &d, sizeof d);
+        HRESULT hr = read_all(st, &d.magic, 4);
+        if (hr < 0) return hr;
+        if (d.magic == REMOTE_MAGIC) {
+            RemoteData rd;
+            hr = read_all(st, &rd.ref, sizeof rd.ref);
+            if (hr < 0) return hr;
+            orpc::drop_ref(rd.ref);
+            return S_OK;
+        }
+        hr = read_all(st, &d.pid, sizeof d - 4);
         if (hr < 0) return hr;
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *release = nullptr;

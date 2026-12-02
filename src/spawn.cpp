@@ -507,7 +507,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     sh->env_off = hdr + (uint32_t)(cmd.size() + 1) * 2; sh->env_chars = (uint32_t)envb.size();
     memcpy((BYTE *)sh + sh->env_off, envb.data(), envb.size() * 2);
     sh->inherit_off = inh_off; sh->inherit_count = (uint32_t)inh.size();
-    sh->flags = (tt_elevated || tt_spawn_elevate) ? TT_SPAWN_ELEVATED : 0;
+    sh->flags = ((tt_elevated && !tt_spawn_deelevate) || tt_spawn_elevate) ? TT_SPAWN_ELEVATED : 0;   /* runas / COM's Explorer */
     /* console process group: CREATE_NEW_PROCESS_GROUP makes the child the root of a new one (its id is the
      * child's, Ctrl+C starts disabled there); else it joins ours. The Ctrl+C-ignored state is inherited. */
     bool new_group = flags & 0x200 /* CREATE_NEW_PROCESS_GROUP */;

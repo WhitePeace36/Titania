@@ -750,9 +750,6 @@ static WINAPI HRESULT tt_LoadRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l,
 static WINAPI HRESULT tt_RegisterTypeLib(void *tl, const WCHAR *p, const WCHAR *h) { (void)tl; (void)p; (void)h; return S_OK; }
 static WINAPI HRESULT tt_UnRegisterTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, int k) { (void)g; (void)ma; (void)mi; (void)l; (void)k; return S_OK; }
 static WINAPI HRESULT tt_QueryPathOfRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, BSTR *p) { (void)g; (void)ma; (void)mi; (void)l; if (p) *p = NULL; return TYPE_E_LIBNOTREGISTERED; }
-static WINAPI HRESULT tt_GetActiveObject(const GUID *c, void *r, IUnknown **u) { (void)c; (void)r; if (u) *u = NULL; return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */ }
-static WINAPI HRESULT tt_RegisterActiveObject(IUnknown *u, const GUID *c, DWORD f, DWORD *reg) { (void)u; (void)c; (void)f; if (reg) *reg = 0; return E_NOTIMPL; }
-static WINAPI HRESULT tt_RevokeActiveObject(DWORD reg, void *r) { (void)reg; (void)r; return S_OK; }
 static WINAPI HRESULT tt_DispGetIDsOfNames(void *ti, WCHAR **n, UINT c, DISPID *ids) { (void)ti; (void)n; for (UINT i = 0; i < c; i++) ids[i] = -1; return DISP_E_UNKNOWNNAME; }
 static WINAPI HRESULT tt_DispInvoke(void *t, void *ti, DISPID id, WORD f, DISPPARAMS *p, VARIANT *r, EXCEPINFO *e, UINT *a) { (void)t; (void)ti; (void)id; (void)f; (void)p; (void)r; (void)e; (void)a; return DISP_E_MEMBERNOTFOUND; }
 static WINAPI HRESULT tt_CreateStdDispatch(IUnknown *o, void *p, void *ti, IUnknown **d) { (void)o; (void)p; (void)ti; if (d) *d = NULL; return E_NOTIMPL; }
@@ -776,8 +773,8 @@ TT_EXPORTS("oleaut32", oleaut32,
     TT_X(SafeArrayPutElement), TT_X(SafeArrayGetElement), TT_X(SafeArrayCopy), TT_X(SafeArrayCopyData), TT_X(SafeArrayRedim),
     TT_X(SafeArraySetRecordInfo), TT_X(SafeArrayGetRecordInfo),
     TT_X(CreateErrorInfo), TT_X(LoadTypeLib), TT_X(LoadTypeLibEx), TT_X(LoadRegTypeLib), TT_X(RegisterTypeLib),
-    TT_X(UnRegisterTypeLib), TT_X(QueryPathOfRegTypeLib), TT_X(GetActiveObject), TT_X(RegisterActiveObject),
-    TT_X(RevokeActiveObject), TT_X(DispGetIDsOfNames), TT_X(DispInvoke), TT_X(CreateStdDispatch), TT_X(OaBuildVersion),
+    TT_X(UnRegisterTypeLib), TT_X(QueryPathOfRegTypeLib), 
+    TT_X(DispGetIDsOfNames), TT_X(DispInvoke), TT_X(CreateStdDispatch), TT_X(OaBuildVersion),
     TT_X(OaEnablePerUserTLibRegistration))
 /* ole32 owns the thread error object; oleaut32's exports of the same names resolve through the group */
 TT_EXPORTS("ole32", ole32_errorinfo, TT_X(SetErrorInfo), TT_X(GetErrorInfo))

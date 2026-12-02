@@ -821,6 +821,7 @@ static inline bool tt_spawn_claim_exit(struct tt_spawn_shared *sh, uint32_t code
  * elevated processes, get an elevated token that includes BUILTIN\Administrators */
 extern bool tt_elevated;
 extern __thread bool tt_spawn_elevate;   /* set around CreateProcess by ShellExecute("runas") */
+extern __thread bool tt_spawn_deelevate; /* set around CreateProcess of Explorer (src/orpc.cpp): the filtered token */
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */
 struct tt_inherit_entry {
     uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end;
