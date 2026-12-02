@@ -3496,6 +3496,8 @@ static void *win_main_thread(void *p)
         extern const char *tt_main_manifest(size_t *len); extern void tt_codepage_init(const char *manifest, size_t len);
         size_t ml = 0; const char *man = tt_main_manifest(&ml);
         tt_codepage_init(man, ml);
+        extern void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len);   /* security.cpp: UAC */
+        tt_token_main_image(m->win_path, man, ml);
     }
     { extern void tt_proclist_register(void); tt_proclist_register(); }
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */

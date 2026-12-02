@@ -234,8 +234,8 @@ run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, pro
 kill $C32HTTPPID 2>/dev/null; rm -f "$C32HTTP"
 run "bcrypt (handle lifetime, DES/3DES/DESX/RC2/RC4/AES modes/XTS/ChaCha20-Poly1305, MD2/MD4, DH, DSA, ECC curves, KDFs, properties)" "BCRYPT OK" env TITANIA_STRICT=1 ../titania bcrypt.exe
 run "ncrypt (key storage provider: properties, handles, persisted keys, PKCS#8, ECCFULL, secret agreement)" "NCRYPT OK" env TITANIA_STRICT=1 ../titania ncrypt.exe
-run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
-run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" python3 ../../tests/sd_xattr.py run
+run "security with TITANIA_UAC=0 (UAC off: elevated administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=0 ../titania security.exe
+run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" env TITANIA_UAC=0 python3 ../../tests/sd_xattr.py run   # owner BUILTIN\Administrators: elevated
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
 run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe

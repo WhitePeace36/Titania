@@ -280,9 +280,12 @@ $(BUILD)/tests/pace.exe: tests/pace.c | $(BUILD)/tests
 $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcomdlg32 -lshell32
 # setupapi INF engine, advpack, sfc, regsvr32, WOW64 redirection; a DLL with DllRegisterServer/DllInstall next to it
-$(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c | $(BUILD)/tests
+$(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c $(BUILD)/tests/uacchild_admin_rc.o | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/setupapi_reg.dll tests/setupapi_reg.c -ladvapi32
-	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_admin_rc.o $(TEST_LIBS) -lsetupapi
+# installing services needs an administrator: the program asks for it in its manifest (UAC)
+$(BUILD)/tests/services.exe: tests/services.c $(BUILD)/tests/uacchild_admin_rc.o | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_admin_rc.o $(TEST_LIBS)
 # Windows Installer: cabinet fixtures (tests/make_cab.py)
 # custom action DLLs of both architectures (msi.exe caserver: the other one runs in a custom action server)
 $(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py tests/make_clr.py tests/msi_ca.c | $(BUILD)/tests
@@ -403,6 +406,21 @@ $(BUILD)/tests/dinput.exe: tests/dinput.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldinput8 -ldinput -ldxguid
 $(BUILD)/tests/keyboard.exe: tests/keyboard.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldinput8 -ldxguid
+# UAC run levels (tests/security.c): one child program with requireAdministrator / highestAvailable
+# manifests, without one, and under an installer's name (UAC's installer detection)
+UACFIX := $(BUILD)/tests/uacchild.exe $(BUILD)/tests/uacchild_admin.exe $(BUILD)/tests/uacchild_high.exe $(BUILD)/tests/uacchild_setup.exe
+$(BUILD)/tests/security.exe: $(UACFIX)
+$(BUILD)/tests/uacchild.exe: tests/uacchild.c | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< -ladvapi32
+$(BUILD)/tests/uacchild_setup.exe: $(BUILD)/tests/uacchild.exe
+	command cp -f $< $@
+$(BUILD)/tests/uacchild_admin_rc.o: $(BUILD)/tests/uacchild_admin.exe
+$(BUILD)/tests/uacchild_%.exe: tests/uacchild.c | $(BUILD)/tests
+	printf '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="%s" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>\n' \
+	  $(if $(filter admin,$*),requireAdministrator,highestAvailable) > $(BUILD)/tests/uacchild_$*.manifest
+	printf '1 24 "uacchild_%s.manifest"\n' $* > $(BUILD)/tests/uacchild_$*.rc
+	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/uacchild_$*_rc.o $(BUILD)/tests/uacchild_$*.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_$*_rc.o -ladvapi32
 # an in-process COM server registered at run time
 $(BUILD)/tests/comrt.exe: tests/comrt.c $(BUILD)/tests/comserver.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)

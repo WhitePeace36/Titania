@@ -3,8 +3,8 @@
  * ACLs, and the ETW entry points programs call unconditionally.
  *
  * The process runs as one desktop user: a per-machine user SID S-1-5-21-a-b-c-1000 derived from
- * /etc/machine-id, the usual default groups, and either an elevated administrator's token (the
- * default, like Proton) or UAC's filtered one (TITANIA_UAC=1). Tokens are objects with their own
+ * /etc/machine-id, the usual default groups, and UAC's filtered administrator token by default or the
+ * elevated one for programs that ask for it (see tt_elevated). Tokens are objects with their own
  * privilege state: duplicates are independent, threads impersonate with real token objects.
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
@@ -34,13 +34,63 @@ static DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g)
 #define ERROR_NO_TOKEN 1008
 #endif
 
-/* Like Proton, programs run as an elevated administrator: launchers, installers and anti-cheat
- * setups insist on it and Wine-based environments always granted it. TITANIA_UAC=1 models UAC
- * instead: a filtered token (Administrators for deny only, medium integrity) and elevation only
- * for "runas" children. */
-static bool default_elevated(void) { const char *u = getenv("TITANIA_UAC"); return !u || !*u || !strcmp(u, "0"); }
-bool tt_elevated = default_elevated();
+/* UAC as on Windows for a member of Administrators: programs start with the filtered token (Administrators
+ * for deny only, medium integrity, the standard privileges); a program whose manifest asks for
+ * requireAdministrator or highestAvailable, a "runas" child (ShellExecute) and a 32-bit installer without
+ * a requestedExecutionLevel (UAC's installer detection: "setup", "install", "update" in the file name)
+ * start elevated, and an elevated process's children inherit its token. Windows shows a consent prompt
+ * (ShellExecute) or fails CreateProcess with ERROR_ELEVATION_REQUIRED; with no security boundary between
+ * the processes of one Linux user, Titania approves every request (CreateProcess too, as Wine does).
+ * __COMPAT_LAYER=RunAsInvoker keeps the manifest's request from elevating, as on Windows.
+ * TITANIA_UAC=0 turns UAC off: every process runs elevated (Proton's old default). */
+static bool uac_off(void) { const char *u = getenv("TITANIA_UAC"); return u && !strcmp(u, "0"); }
+bool tt_elevated = uac_off();
 __thread bool tt_spawn_elevate;
+
+/* the requestedExecutionLevel of a manifest: -1 none, 0 asInvoker, 1 highestAvailable, 2 requireAdministrator */
+int tt_manifest_run_level(const char *m, size_t len)
+{
+    if (!m) return -1;
+    std::string x(m, len);
+    for (char &c : x) c = (char)tolower((unsigned char)c);
+    size_t p = x.find("requestedexecutionlevel");
+    if (p == std::string::npos) return -1;
+    size_t e = x.find('>', p), l = x.find("level", p + 23);
+    if (l == std::string::npos || (e != std::string::npos && l > e)) return -1;
+    size_t q = x.find_first_of("\"'", l);
+    if (q == std::string::npos || (e != std::string::npos && q > e)) return -1;
+    size_t v = q + 1;
+    while (v < x.size() && isspace((unsigned char)x[v])) v++;
+    if (!x.compare(v, 20, "requireadministrator")) return 2;
+    if (!x.compare(v, 16, "highestavailable")) return 1;
+    return 0;
+}
+/* whether the program starting in this process is elevated (process.cpp, once the main image is mapped,
+ * before any of its code or DLL entry point runs): see the comment at tt_elevated */
+void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len)
+{
+    if (tt_elevated) return;                                /* UAC off, or an elevated parent / runas */
+    char cl[256] = "";                                      /* the Windows environment (a child's is its parent's block) */
+    typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
+    DWORD n = ((gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA"))("__COMPAT_LAYER", cl, sizeof cl);
+    std::string layer = n && n < sizeof cl ? cl : "";
+    for (char &c : layer) c = (char)tolower((unsigned char)c);
+    if (layer.find("runasinvoker") != std::string::npos) return;
+    int level = tt_manifest_run_level(manifest, len);
+    bool elevate = level >= 1 || layer.find("runasadmin") != std::string::npos;
+    if (level < 0 && !TT_64 && win_path) {                  /* installer detection: 32-bit programs without a level */
+        const WCHAR *b = win_path;
+        for (const WCHAR *p = win_path; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
+        std::string n;
+        for (const WCHAR *p = b; *p; p++) n += (char)tolower(*p < 128 ? (int)*p : '_');
+        elevate = n.find("setup") != std::string::npos || n.find("install") != std::string::npos || n.find("update") != std::string::npos;
+    }
+    if (!elevate) return;
+    TT_TRACE("UAC: the program starts elevated (run level %d)\n", level);
+    tt_elevated = true;
+    extern void tt_token_refresh_elevation(void);
+    tt_token_refresh_elevation();
+}
 
 namespace {
 
@@ -267,6 +317,18 @@ token *process_token(void)
     if (__builtin_expect(!t, 0)) { pthread_once(&proc_once, proc_init); t = proc_tok; }
     return t;
 }
+}
+/* the process token made before the program's elevation was known follows it (tt_token_main_image) */
+void tt_token_refresh_elevation(void)
+{
+    token *t = __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
+    if (!t) return;
+    tt::ScopedLock l(t->lock);
+    t->elevated = tt_elevated;
+    t->nprivs = tt_elevated ? MAX_PRIVS : STANDARD_PRIVS;
+    for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
+}
+namespace {
 
 /* the thread's impersonation token: imp_token is a token* with a reference, swapped under imp_lock
  * so that another thread reading it (OpenThreadToken) never sees a freed one */

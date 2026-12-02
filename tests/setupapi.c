@@ -804,7 +804,7 @@ static void test_helpers(const char *dir)
     DWORD n, val;
     CHECK(adv && sfc);
     if (!adv || !sfc) return;
-    /* ---- IsNTAdmin (Titania runs programs elevated by default) ---- */
+    /* ---- IsNTAdmin (this program asks for elevation in its manifest) ---- */
     BOOL (WINAPI *IsNTAdmin)(DWORD, DWORD *) = (void *)GetProcAddress(adv, "IsNTAdmin");
     CHECK(IsNTAdmin && IsNTAdmin(0, NULL));
     /* ---- GetVersionFromFileEx ---- */
