@@ -214,6 +214,8 @@ struct Lock { Lock() { pthread_once(&lock_once, lock_init); pthread_mutex_lock(&
 struct Core;
 struct Visual;
 struct Target;
+struct Pipe;
+void pipe_free(Pipe *p);
 struct Surface;
 struct RectClip;
 std::vector<Target *> targets;   /* live ones, every device's */
@@ -411,7 +413,7 @@ struct RectClip final : Obj<IDCompRectClip> {
 
 struct Surface final : Obj<IDCompVirtualSurface> {
     void *tex = NULL;   /* ID3D11Texture2D on core->d3d */
-    UINT w = 0, h = 0, fmt = 0;
+    UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false;
     using Obj::Obj;
     void destroy() override { Lock l; rel(tex); delete this; }
@@ -544,6 +546,7 @@ struct Target final : Obj<IDCompTarget> {
     HWND hwnd = NULL; bool topmost = false;
     Visual *root = NULL;
     void *chain = NULL, *chain_dev = NULL;   /* our swapchain on hwnd, and the D3D11 device it was made with */
+    Pipe *pipe = NULL;                       /* drawing on chain_dev (scaled, translucent content) */
     UINT cw = 0, ch = 0;
     using Obj::Obj;
     void destroy() override
@@ -552,6 +555,7 @@ struct Target final : Obj<IDCompTarget> {
         targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
         if (root) { root->target = NULL; root->Release(); }
         rel(chain); rel(chain_dev);
+        pipe_free(pipe);
         delete this;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionTarget }); }
@@ -645,14 +649,37 @@ HRESULT WINAPI Visual::RemoveAllVisuals()
     return S_OK;
 }
 
-/* ------------------------------------------------------------------ composition */
-struct Item { void *tex; LONG x, y; RECT clip; };   /* tex referenced */
+/* ------------------------------------------------------------------ composition
+ * Each content becomes an item: its texture, the 2D affine transform from its pixels to the target's (the
+ * visuals' transforms and offsets down the tree), the clip (axis-aligned bounds of the clips on the way, in
+ * target pixels), the inherited opacity, and whether its alpha counts (premultiplied) or not. An item placed
+ * at whole pixels without scale, fully opaque or the first one, is copied (CopySubresourceRegion); the
+ * others are drawn as a textured quad with premultiplied blending, in a device context state of our own
+ * (SwapDeviceContextState: the program's pipeline state is untouched). */
+#include "dcomp_quad.inc"
+struct Aff { float a, b, c, d, e, f; };   /* x' = a x + c y + e, y' = b x + d y + f (D2D_MATRIX_3X2_F) */
+Aff then(const Aff &x, const Aff &y)      /* x first, then y */
+{
+    return { x.a * y.a + x.b * y.c, x.a * y.b + x.b * y.d, x.c * y.a + x.d * y.c, x.c * y.b + x.d * y.d,
+             x.e * y.a + x.f * y.c + y.e, x.e * y.b + x.f * y.d + y.f };
+}
+void apply(const Aff &m, float x, float y, float *ox, float *oy) { *ox = m.a * x + m.c * y + m.e; *oy = m.b * x + m.d * y + m.f; }
+struct Item { void *tex; Aff m; RECT clip; float opacity; bool opaque; };   /* tex referenced */
 const RECT everything = { -0x40000000, -0x40000000, 0x40000000, 0x40000000 };
 RECT isect(RECT a, RECT b) { return { std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom) }; }
-LONG rnd(float f) { return f > 1e9f ? 0x40000000 : f < -1e9f ? -0x40000000 : (LONG)lroundf(f); }
+LONG clampl(float f) { return f > 1e9f ? 0x40000000 : f < -1e9f ? -0x40000000 : (LONG)f; }
+/* the bounds of a rectangle of the visual's space in the target's pixels */
+RECT bounds(const Aff &m, RectF r)
+{
+    float xs[4], ys[4];
+    apply(m, r.l, r.t, &xs[0], &ys[0]); apply(m, r.r, r.t, &xs[1], &ys[1]); apply(m, r.l, r.b, &xs[2], &ys[2]); apply(m, r.r, r.b, &xs[3], &ys[3]);
+    float x0 = std::min(std::min(xs[0], xs[1]), std::min(xs[2], xs[3])), x1 = std::max(std::max(xs[0], xs[1]), std::max(xs[2], xs[3]));
+    float y0 = std::min(std::min(ys[0], ys[1]), std::min(ys[2], ys[3])), y1 = std::max(std::max(ys[0], ys[1]), std::max(ys[2], ys[3]));
+    return { clampl(floorf(x0)), clampl(floorf(y0)), clampl(ceilf(x1)), clampl(ceilf(y1)) };
+}
 /* the swapchain's buffer that holds what it presented last (DXVK rotates the buffers of sequential
  * swapchains: the presented one goes to the end; the others have one buffer); referenced */
-void *front_buffer(void *sc)
+void *front_buffer(void *sc, bool *opaque)
 {
     SwapDesc1 d = {};
     if (vf<HRESULT (WINAPI *)(void *, SwapDesc1 *)>(sc, SC_GetDesc1)(sc, &d) < 0) return NULL;
@@ -660,33 +687,110 @@ void *front_buffer(void *sc)
     UINT i = seq && d.buffers > 1 ? d.buffers - 1 : 0;
     void *t = NULL;
     vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(sc, SC_GetBuffer)(sc, i, &IID_ID3D11Texture2D, &t);
+    *opaque = d.alpha != 1 /* DXGI_ALPHA_MODE_PREMULTIPLIED */;
     return t;
 }
-void collect(Visual *v, LONG px, LONG py, RECT clip, std::vector<Item> &out, void **dev, int depth)
+void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector<Item> &out, void **dev, int depth)
 {
     if (!v->visible || depth > 256) return;
-    if (!v->warned && (v->m.m11 != 1 || v->m.m22 != 1 || v->m.m12 != 0 || v->m.m21 != 0 || v->opacity < 1)) {
+    Aff local = { v->m.m11, v->m.m12, v->m.m21, v->m.m22, v->m.dx + v->ox, v->m.dy + v->oy };   /* the transform, then the offset */
+    Aff g = then(local, parent);
+    opacity *= std::max(0.0f, std::min(1.0f, v->opacity));
+    /* a clip is in the visual's own space (where its content is drawn) */
+    if (v->has_clip) clip = isect(clip, bounds(g, v->clip));
+    if (v->clipobj) clip = isect(clip, bounds(g, v->clipobj->r));
+    if (!v->warned && (fabsf(v->m.m12) > 1e-6f || fabsf(v->m.m21) > 1e-6f)) {
         v->warned = true;
-        TT_TRACE("dcomp: visual %p: scale/rotation/opacity (%g %g %g %g, %g) not composed, only the translation\n", (void *)v, v->m.m11, v->m.m12, v->m.m21, v->m.m22, v->opacity);
+        TT_TRACE("dcomp: visual %p is rotated or skewed: its clips are composed as their bounding boxes\n", (void *)v);
     }
-    LONG x = px + rnd(v->ox + v->m.dx), y = py + rnd(v->oy + v->m.dy);
-    /* a clip is in the visual's own space (after its offset and transform) */
-    if (v->has_clip) clip = isect(clip, { x + rnd(v->clip.l), y + rnd(v->clip.t), x + rnd(v->clip.r), y + rnd(v->clip.b) });
-    if (v->clipobj) { RectF r = v->clipobj->r; clip = isect(clip, { x + rnd(r.l), y + rnd(r.t), x + rnd(r.r), y + rnd(r.b) }); }
-    if (v->content && clip.right > clip.left && clip.bottom > clip.top) {
+    if (v->content && clip.right > clip.left && clip.bottom > clip.top && opacity > 0) {
         void *tex = NULL, *d = NULL;
+        bool opaque = false;
         if (v->content_sc) {
-            tex = front_buffer(v->content);
+            tex = front_buffer(v->content, &opaque);
             vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(v->content, SC_GetDevice)(v->content, &IID_ID3D11Device, &d);
         } else {
             Surface *s = static_cast<Surface *>(ours<IDCompVirtualSurface>(v->content));
-            if (s && s->tex && !s->drawing) { tex = s->tex; ref(tex); d = s->core->d3d; ref(d); }
+            if (s && s->tex && !s->drawing) { tex = s->tex; ref(tex); d = s->core->d3d; ref(d); opaque = s->alpha == 3 /* IGNORE */; }
         }
-        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, x, y, clip }); tex = NULL; }
+        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, g, clip, opacity, opaque }); tex = NULL; }
         else if (tex && d) TT_TRACE("dcomp: visual %p: content of another D3D device not composed\n", (void *)v);
         rel(tex); rel(d);
     }
-    for (Visual *k : v->kids) collect(k, x, y, clip, out, dev, depth + 1);
+    for (Visual *k : v->kids) collect(k, g, clip, opacity, out, dev, depth + 1);
+}
+/* what drawing an item needs, made once per target device */
+struct Pipe { void *dev, *ctx1, *state, *vs, *ps, *cb, *blend, *noblend, *rast, *linear, *point; void *scratch; TexDesc sd; bool ok; };
+struct BlendRT { BOOL enable; UINT src, dst, op, srca, dsta, opa; uint8_t mask, pad[3]; };
+struct BlendDesc { BOOL a2c, independent; BlendRT rt[8]; };
+static_assert(sizeof(BlendDesc) == 264);
+struct RastDesc { UINT fill, cull; BOOL ccw; INT bias; float clamp, slope; BOOL depthclip, scissor, ms, aa; };
+struct SampDesc { UINT filter, u, v, w; float bias; UINT aniso, cmp; float border[4]; float minlod, maxlod; };
+struct BufDesc { UINT size, usage, bind, cpu, misc, stride; };
+struct Viewport { float x, y, w, h, mind, maxd; };
+enum { DEV_CreateBuffer = 3, DEV_CreateShaderResourceView = 7, DEV_CreateVertexShader = 12, DEV_CreatePixelShader = 15, DEV_CreateBlendState = 20,
+       DEV_CreateRasterizerState = 22, DEV_CreateSamplerState = 23, DEV1_CreateDeviceContextState = 47,
+       CTX_VSSetConstantBuffers = 7, CTX_PSSetShaderResources = 8, CTX_PSSetShader = 9, CTX_PSSetSamplers = 10, CTX_PSSetConstantBuffers = 16, CTX_VSSetShader = 11, CTX_Draw = 13,
+       CTX_IASetPrimitiveTopology = 24, CTX_OMSetRenderTargets = 33, CTX_OMSetBlendState = 35, CTX_RSSetState = 43, CTX_RSSetViewports = 44,
+       CTX_RSSetScissorRects = 45, CTX_UpdateSubresource = 48, CTX1_SwapDeviceContextState = 131 };
+TT_GUID(IID_ID3D11Device1, 0xa04bfb29, 0x08ef, 0x43d6, 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86);
+TT_GUID(IID_ID3D11DeviceContext1, 0xbb2c6faa, 0xb5fb, 0x4082, 0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1);
+void pipe_free(Pipe *p)
+{
+    if (!p) return;
+    for (void *o : { p->ctx1, p->state, p->vs, p->ps, p->cb, p->blend, p->noblend, p->rast, p->linear, p->point, p->scratch, p->dev }) rel(o);
+    delete p;
+}
+Pipe *pipe_make(void *dev)
+{
+    Pipe *p = new Pipe();
+    p->dev = dev; ref(dev);
+    void *d1 = NULL, *ctx = NULL;
+    qi(dev, IID_ID3D11Device1, &d1);
+    vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
+    if (ctx) qi(ctx, IID_ID3D11DeviceContext1, &p->ctx1);
+    rel(ctx);
+    UINT fl = 0xb000 /* D3D_FEATURE_LEVEL_11_0 */;
+    bool ok = d1 && p->ctx1
+        && vf<HRESULT (WINAPI *)(void *, UINT, const UINT *, UINT, UINT, const GUID *, UINT *, void **)>(d1, DEV1_CreateDeviceContextState)(d1, 0, &fl, 1, 7, &IID_ID3D11Device, NULL, &p->state) >= 0
+        && vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(dev, DEV_CreateVertexShader)(dev, quad_vs, sizeof quad_vs, NULL, &p->vs) >= 0
+        && vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(dev, DEV_CreatePixelShader)(dev, quad_ps, sizeof quad_ps, NULL, &p->ps) >= 0;
+    rel(d1);
+    BufDesc bd = { 64, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
+    ok = ok && vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(dev, DEV_CreateBuffer)(dev, &bd, NULL, &p->cb) >= 0;
+    BlendDesc b = {}; b.rt[0] = { TRUE, 2 /* ONE */, 6 /* INV_SRC_ALPHA */, 1, 2, 6, 1, 0xF, {} };
+    ok = ok && vf<HRESULT (WINAPI *)(void *, const BlendDesc *, void **)>(dev, DEV_CreateBlendState)(dev, &b, &p->blend) >= 0;
+    b.rt[0].enable = FALSE;
+    ok = ok && vf<HRESULT (WINAPI *)(void *, const BlendDesc *, void **)>(dev, DEV_CreateBlendState)(dev, &b, &p->noblend) >= 0;
+    RastDesc r = { 3 /* SOLID */, 1 /* NONE */, FALSE, 0, 0, 0, TRUE, TRUE, FALSE, FALSE };
+    ok = ok && vf<HRESULT (WINAPI *)(void *, const RastDesc *, void **)>(dev, DEV_CreateRasterizerState)(dev, &r, &p->rast) >= 0;
+    SampDesc sl = { 0x15 /* MIN_MAG_MIP_LINEAR */, 3, 3, 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 3.402823466e+38f };
+    ok = ok && vf<HRESULT (WINAPI *)(void *, const SampDesc *, void **)>(dev, DEV_CreateSamplerState)(dev, &sl, &p->linear) >= 0;
+    sl.filter = 0;   /* MIN_MAG_MIP_POINT */
+    ok = ok && vf<HRESULT (WINAPI *)(void *, const SampDesc *, void **)>(dev, DEV_CreateSamplerState)(dev, &sl, &p->point) >= 0;
+    p->ok = ok;
+    if (!ok) TT_TRACE("dcomp: no drawing pipeline (scaled, rotated, translucent content is copied as it is)\n");
+    return p;
+}
+/* a shader resource view of tex; content made without SHADER_RESOURCE (a swapchain's buffers) goes through
+ * a scratch copy first. Referenced, NULL: none */
+void *item_srv(Pipe *p, void *ctx, void *tex, const TexDesc &d)
+{
+    void *src = tex;
+    if (!(d.bind & 0x8 /* SHADER_RESOURCE */)) {
+        if (!p->scratch || p->sd.w != d.w || p->sd.h != d.h || p->sd.format != d.format) {
+            rel(p->scratch); p->scratch = NULL;
+            TexDesc sd = { d.w, d.h, 1, 1, d.format, 1, 0, 0, 0x8, 0, 0 };
+            if (vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(p->dev, DEV_CreateTexture2D)(p->dev, &sd, NULL, &p->scratch) < 0) { p->scratch = NULL; return NULL; }
+            p->sd = sd;
+        }
+        Box b = { 0, 0, 0, d.w, d.h, 1 };
+        vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, p->scratch, 0, 0, 0, 0, tex, 0, &b);
+        src = p->scratch;
+    }
+    void *srv = NULL;
+    if (vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView)(p->dev, src, NULL, &srv) < 0) return NULL;
+    return srv;
 }
 /* the target's own swapchain on its window, on device dev, at the window's client size; false: none */
 bool target_chain(Target *t, void *dev)
@@ -695,7 +799,7 @@ bool target_chain(Target *t, void *dev)
     if (!w || w->destroyed) return false;
     UINT cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)), ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
     if (!cw || !ch) return false;
-    if (t->chain && t->chain_dev != dev) { rel(t->chain); rel(t->chain_dev); t->chain = t->chain_dev = NULL; }
+    if (t->chain && t->chain_dev != dev) { rel(t->chain); rel(t->chain_dev); t->chain = t->chain_dev = NULL; pipe_free(t->pipe); t->pipe = NULL; }
     if (!t->chain) {
         void *dxgi = NULL, *adapter = NULL, *factory = NULL;
         qi(dev, IID_IDXGIDevice, &dxgi);
@@ -714,32 +818,76 @@ bool target_chain(Target *t, void *dev)
     }
     return true;
 }
-uint64_t composed;   /* frames composed (test hook) */
+uint64_t composed, drawn;   /* frames composed, items drawn as quads (test hook) */
+bool plain(const Item &it) { return it.m.a == 1 && it.m.d == 1 && it.m.b == 0 && it.m.c == 0 && it.m.e == floorf(it.m.e) && it.m.f == floorf(it.m.f); }
 void compose(Target *t, UINT sync)
 {
     if (!t->root) return;
     std::vector<Item> items;
     void *dev = NULL;
-    collect(t->root, 0, 0, everything, items, &dev, 0);
+    collect(t->root, Aff{ 1, 0, 0, 1, 0, 0 }, everything, 1.0f, items, &dev, 0);
     if (dev && target_chain(t, dev)) {
         void *bb = NULL, *ctx = NULL, *rtv = NULL;
         vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer)(t->chain, 0, &IID_ID3D11Texture2D, &bb);
         vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
-        if (bb && ctx) {
-            float zero[4] = { 0, 0, 0, 1 };
-            if (vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView)(dev, bb, NULL, &rtv) >= 0) {
-                vf<void (WINAPI *)(void *, void *, const float *)>(ctx, CTX_ClearRenderTargetView)(ctx, rtv, zero);
-                rel(rtv);
-            }
+        if (bb && ctx && vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView)(dev, bb, NULL, &rtv) >= 0) {
+            float black[4] = { 0, 0, 0, 1 };
+            vf<void (WINAPI *)(void *, void *, const float *)>(ctx, CTX_ClearRenderTargetView)(ctx, rtv, black);
             RECT target = { 0, 0, (LONG)t->cw, (LONG)t->ch };
-            for (Item &it : items) {
+            void *prev = NULL;   /* the program's device context state while ours is in place */
+            for (size_t n = 0; n < items.size(); n++) {
+                Item &it = items[n];
                 TexDesc d; vf<void (WINAPI *)(void *, TexDesc *)>(it.tex, TEX_GetDesc)(it.tex, &d);
                 if (d.format != DXGI_FORMAT_B8G8R8A8_UNORM && d.format != 91 /* B8G8R8A8_UNORM_SRGB */) { TT_TRACE("dcomp: content of format %u not composed\n", d.format); continue; }
-                RECT r = isect(isect(it.clip, target), { it.x, it.y, it.x + (LONG)d.w, it.y + (LONG)d.h });
+                RECT r = isect(isect(it.clip, target), bounds(it.m, { 0, 0, (float)d.w, (float)d.h }));
                 if (r.right <= r.left || r.bottom <= r.top) continue;
-                Box b = { (UINT)(r.left - it.x), (UINT)(r.top - it.y), 0, (UINT)(r.right - it.x), (UINT)(r.bottom - it.y), 1 };
-                vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, bb, 0, (UINT)r.left, (UINT)r.top, 0, it.tex, 0, &b);
+                if (plain(it) && it.opacity >= 1 && (it.opaque || n == 0)) {   /* the bottom item lies on opaque black: a copy is the blend */
+                    if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); prev = NULL; }
+                    LONG x = (LONG)it.m.e, y = (LONG)it.m.f;
+                    Box b = { (UINT)(r.left - x), (UINT)(r.top - y), 0, (UINT)(r.right - x), (UINT)(r.bottom - y), 1 };
+                    vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, bb, 0, (UINT)r.left, (UINT)r.top, 0, it.tex, 0, &b);
+                    continue;
+                }
+                if (!t->pipe) t->pipe = pipe_make(dev);
+                Pipe *p = t->pipe;
+                if (!p->ok) continue;
+                if (!prev) {
+                    vf<void (WINAPI *)(void *, void *, void **)>(p->ctx1, CTX1_SwapDeviceContextState)(p->ctx1, p->state, &prev);
+                    if (!prev) continue;
+                }
+                void *srv = item_srv(p, ctx, it.tex, d);
+                if (!srv) continue;
+                /* the content's corners in clip space; uv over the whole texture */
+                float c[16];
+                float W = (float)t->cw, H = (float)t->ch;
+                float px[4][2] = { { 0, 0 }, { (float)d.w, 0 }, { 0, (float)d.h }, { (float)d.w, (float)d.h } };
+                for (int i = 0; i < 4; i++) { float x, y; apply(it.m, px[i][0], px[i][1], &x, &y); c[i * 2] = x / W * 2 - 1; c[i * 2 + 1] = 1 - y / H * 2; }
+                c[8] = 0; c[9] = 0; c[10] = 1; c[11] = 1;
+                c[12] = it.opacity; c[13] = it.opaque ? 1.0f : 0.0f; c[14] = c[15] = 0;
+                vf<void (WINAPI *)(void *, void *, UINT, const void *, const void *, UINT, UINT)>(ctx, CTX_UpdateSubresource)(ctx, p->cb, 0, NULL, c, 0, 0);
+                Viewport vp = { 0, 0, W, H, 0, 1 };
+                bool scaled = !(it.m.a == 1 && it.m.d == 1 && it.m.b == 0 && it.m.c == 0);
+                vf<void (WINAPI *)(void *, UINT, void *const *, void *)>(ctx, CTX_OMSetRenderTargets)(ctx, 1, &rtv, NULL);
+                float bf[4] = { 0, 0, 0, 0 };
+                vf<void (WINAPI *)(void *, void *, const float *, UINT)>(ctx, CTX_OMSetBlendState)(ctx, it.opaque && it.opacity >= 1 ? p->noblend : p->blend, bf, 0xFFFFFFFF);
+                vf<void (WINAPI *)(void *, void *)>(ctx, CTX_RSSetState)(ctx, p->rast);
+                vf<void (WINAPI *)(void *, UINT, const Viewport *)>(ctx, CTX_RSSetViewports)(ctx, 1, &vp);
+                vf<void (WINAPI *)(void *, UINT, const RECT *)>(ctx, CTX_RSSetScissorRects)(ctx, 1, &r);
+                vf<void (WINAPI *)(void *, UINT)>(ctx, CTX_IASetPrimitiveTopology)(ctx, 5 /* TRIANGLESTRIP */);
+                vf<void (WINAPI *)(void *, void *, void *const *, UINT)>(ctx, CTX_VSSetShader)(ctx, p->vs, NULL, 0);
+                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_VSSetConstantBuffers)(ctx, 0, 1, &p->cb);
+                vf<void (WINAPI *)(void *, void *, void *const *, UINT)>(ctx, CTX_PSSetShader)(ctx, p->ps, NULL, 0);
+                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetConstantBuffers)(ctx, 0, 1, &p->cb);   /* opacity */
+                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources)(ctx, 0, 1, &srv);
+                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetSamplers)(ctx, 0, 1, scaled ? &p->linear : &p->point);
+                vf<void (WINAPI *)(void *, UINT, UINT)>(ctx, CTX_Draw)(ctx, 4, 0);
+                void *none = NULL;
+                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources)(ctx, 0, 1, &none);
+                rel(srv);
+                drawn++;
             }
+            if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); }
+            rel(rtv);
             vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(t->chain, SC_Present)(t->chain, sync, 0);
             composed++;
         }
@@ -806,7 +954,7 @@ HRESULT core_surface(Core *c, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, v
     void *t = w && h ? make_texture(c->d3d, w, h, fmt, NULL) : NULL;
     if (w && h && !t) return E_OUTOFMEMORY;
     Surface *s = new Surface(c);
-    s->tex = t; s->w = w; s->h = h; s->fmt = fmt; s->virt = virt;
+    s->tex = t; s->w = w; s->h = h; s->fmt = fmt; s->virt = virt; s->alpha = alpha;
     *out = static_cast<IDCompVirtualSurface *>(s);
     return S_OK;
 }
@@ -852,7 +1000,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(void)
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
     Lock l;
-    return (int64_t)composed;
+    return (int64_t)(composed | drawn << 32);
 }
 
 static WINAPI HRESULT tt_DCompositionCreateDevice(tt::IUnknown *dxgi_device, const GUID *iid, void **out) { return create(dxgi_device, iid, out); }

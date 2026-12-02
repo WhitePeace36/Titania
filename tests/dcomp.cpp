@@ -3,7 +3,8 @@
  *   dcomp.exe            the API and its errors; then (with DXVK) a window: a red composition swapchain as
  *                        the root's content, a green surface on a child visual at 100,50 clipped to 60x80,
  *                        presented 60 times; "DCOMP SHOWN" and a hold of DCOMP_HOLD ms (the runner takes a
- *                        compositor screenshot: 4800 green pixels, the rest of 400x300 red). Prints DCOMP OK. */
+ *                        compositor screenshot: 4800 green pixels, a 1x1 blue surface scaled to
+ *                        40x30 at 300,200, the rest of 400x300 red). Prints DCOMP OK. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -227,6 +228,19 @@ int main(int argc, char **argv)
     D2D_RECT_F clip = { 0, 0, 60, 80 };
     CHECK_HR(kid->SetClip(clip), S_OK);
     CHECK_HR(root->AddVisual(kid, FALSE, NULL), S_OK);
+    /* a 1x1 surface scaled to 40x30 at 300,200 (Chromium draws solid colours so): drawn, not copied */
+    IDCompositionSurface *one = NULL; IDCompositionVisual2 *solid = NULL;
+    CHECK_HR(d->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &one), S_OK);
+    CHECK_HR(d->CreateVisual(&solid), S_OK);
+    if (!one || !solid) return 1;
+    CHECK_HR(one->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+    if (tex) { clear(dev, ctx, tex, 0, 0, 1); tex->Release(); }
+    CHECK_HR(one->EndDraw(), S_OK);
+    D2D_MATRIX_3X2_F scale = { { { 40, 0, 0, 30, 0, 0 } } };
+    CHECK_HR(solid->SetTransform(scale), S_OK);
+    CHECK_HR(solid->SetOffsetX(300.0f), S_OK); CHECK_HR(solid->SetOffsetY(200.0f), S_OK);
+    CHECK_HR(solid->SetContent(one), S_OK);
+    CHECK_HR(root->AddVisual(solid, TRUE, kid), S_OK);
     CHECK_HR(t->SetRoot(root), S_OK);
     long long (WINAPI *hook)(void) = (long long (WINAPI *)(void))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
     long long before = hook ? hook() : -1;
@@ -245,8 +259,9 @@ int main(int argc, char **argv)
     QueryPerformanceCounter(&t1);
     double secs = (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart;
     long long after = hook ? hook() : -1;
-    printf("presented %d frames in %.2fs (%.1f fps), %lld composed\n", frames, secs, frames / secs, after - before);
-    if (hook && hook() >= 0) CHECK(after - before >= frames);   /* the Commit and every present composed the window */
+    long long composed = (after & 0xFFFFFFFF) - (before & 0xFFFFFFFF), drawn = (after >> 32) - (before >> 32);
+    printf("presented %d frames in %.2fs (%.1f fps), %lld composed, %lld quads drawn\n", frames, secs, frames / secs, composed, drawn);
+    if (hook && hook() >= 0) CHECK(composed >= frames && drawn >= frames);   /* the Commit and every present composed the window, the scaled one drawn */
     CHECK(frames / secs < 360.0);   /* paced: the window's swapchain presents with the same interval */
     const char *hold = getenv("DCOMP_HOLD");
     if (hold) { printf("DCOMP SHOWN\n"); pump((DWORD)atoi(hold)); }
@@ -257,7 +272,7 @@ int main(int argc, char **argv)
     if (bb) bb->Release();
     /* objects released in any order */
     CHECK_HR(root->SetContent(sc), S_OK);
-    t->Release(); root->Release(); kid->Release(); s->Release();
+    t->Release(); root->Release(); kid->Release(); s->Release(); solid->Release(); one->Release();
     CHECK(*(void **)sc == vptr);   /* the tree went: the hook went with it */
     sc->Release(); d->Release();
     fac->Release(); ad->Release(); xd->Release(); ctx->Release(); dev->Release();

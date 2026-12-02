@@ -866,7 +866,7 @@ wayland_tests() {  # compositor-label
             sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp; rm -f "$sd/out"
             png=$(ls "$sd"/*.png 2>/dev/null | head -1)
             if [ -n "$png" ]; then
-                run "DirectComposition on screen (a composition swapchain and a clipped surface)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:100000 00ff00:4800 && echo ok"
+                run "DirectComposition on screen (a composition swapchain and a clipped surface)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:100000 00ff00:4800 0000ff:1200 && echo ok"
             else skip "DirectComposition on screen" "weston-screenshooter failed"; fi
             rm -rf "$sd"
         fi
