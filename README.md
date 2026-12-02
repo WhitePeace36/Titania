@@ -62,12 +62,35 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
 ## Build
 
-Requirements: g++ (C++20), make, python3, `libwayland-dev`, `wayland-protocols` (>= 1.45: pointer-warp),
-`libxkbcommon-dev`, `libpulse-dev`, `libpixman-1-dev`, FreeType, fontconfig, libxml2, libpng, the
-Mesa/glvnd GL and EGL headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come
-from them), and a Vulkan loader + driver at runtime. OpenGL needs `libEGL.so.1`,
-`libOpenGL.so.0` and `libwayland-egl.so.1` at runtime (loaded on first use). Vulkan headers
-are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
+Requirements: g++ (C++20, GCC 13 or newer), make, python3, pkg-config, and the development files of
+Wayland, `wayland-protocols` (>= 1.45: pointer-warp), xkbcommon, libpulse, pixman, FreeType,
+fontconfig, libxml2 (2.9 or newer), libxslt, libpng, OpenSSL 3, ICU (74 or newer), zlib and libcurl
+(libcurl and libxslt only as headers: they are loaded at run time), plus the glvnd GL and EGL
+headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come from them). Optional at
+build time: HarfBuzz (Uniscribe shaping), PipeWire (native audio; headers only) and FFmpeg (Media
+Foundation decoding). Vulkan headers are vendored.
+
+```sh
+# Arch
+sudo pacman -S --needed base-devel python wayland wayland-protocols libxkbcommon libpulse pixman freetype2 \
+    fontconfig libxml2 libxslt libpng openssl icu zlib curl libglvnd harfbuzz pipewire ffmpeg
+# Ubuntu 24.04 (wayland-protocols 1.45 comes from noble-updates)
+sudo apt install g++ make python3 pkg-config libwayland-dev wayland-protocols libxkbcommon-dev libpulse-dev \
+    libpixman-1-dev libfreetype-dev libfontconfig-dev libxml2-dev libxslt1-dev libpng-dev libssl-dev \
+    libicu-dev zlib1g-dev libcurl4-openssl-dev libgl-dev libegl-dev libharfbuzz-dev libpipewire-0.3-dev \
+    libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev
+# Fedora
+sudo dnf install gcc-c++ make python3 pkgconf-pkg-config wayland-devel wayland-protocols-devel \
+    libxkbcommon-devel pulseaudio-libs-devel pixman-devel freetype-devel fontconfig-devel libxml2-devel \
+    libxslt-devel libpng-devel openssl-devel libicu-devel zlib-devel libcurl-devel libglvnd-devel \
+    harfbuzz-devel pipewire-devel
+```
+
+At runtime: a Vulkan loader and driver; OpenGL needs `libEGL.so.1`, `libOpenGL.so.0` and
+`libwayland-egl.so.1` (loaded on first use). Audio goes through PipeWire (pipewire-pulse) or
+PulseAudio. The 32-bit runtime (`make all32`) needs the same libraries for i386 (Arch multilib:
+`lib32-wayland lib32-libxkbcommon lib32-libpulse lib32-pixman lib32-freetype2 lib32-fontconfig
+lib32-libxml2 lib32-libpng lib32-openssl lib32-icu lib32-zlib`, see `packaging/arch/PKGBUILD`).
 
 `make` uses every CPU core by default (`-j$(nproc)`); an explicit `-jN` or `JOBS=N` overrides it.
 
@@ -80,8 +103,9 @@ make all32                # -> build32/titania, the 32-bit runtime (needs lib32-
 make check32              # the test suite as 32-bit programs (i686-w64-mingw32)
 ```
 
-Tests need `mingw-w64`. Optional: `clang` for the `__try` test, `weston` for the headless
-Wayland tests, and `pulseaudio` + `pulseaudio-utils` (the runner starts a private server with
+Tests need a current `mingw-w64` (Ubuntu 24.04's 11.x lacks headers several tests use;
+`tests/ci_smoke.sh` runs the headless subset that CI runs). Optional: `clang` for the `__try` test,
+`weston` for the headless Wayland tests, and `pulseaudio` + `pulseaudio-utils` (the runner starts a private server with
 a null sink and records it to check that the tone arrived):
 
 ```sh
