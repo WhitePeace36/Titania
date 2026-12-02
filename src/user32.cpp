@@ -5558,10 +5558,16 @@ static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_i
 static bool cursor_applied_visible;
 /* an embedded child of another process showed its cursor shape while the pointer was over it: ours again
  * (review 104b M2: the cache said ours was still shown, and the child's I-beam stayed on our windows) */
-void tt_user_cursor_reapply(void)
+static void cursor_reapply_run(void *)
 {
     cursor_applied = (HCURSOR)(intptr_t)-1;
     if (!tt_xembed_pointer_inside()) tt_set_cursor_internal(current_cursor);
+}
+void tt_user_cursor_reapply(void)
+{
+    /* on a window thread of ours, not racing its SetCursor (review 104b R4) */
+    tt_window *w = pointer_window ? pointer_window : tt_window_get(active_hwnd);
+    if (!w || !tt_post_thread_call(w->thread, cursor_reapply_run, NULL)) cursor_reapply_run(NULL);
 }
 HCURSOR tt_set_cursor_internal(HCURSOR c)
 {
@@ -7713,30 +7719,31 @@ static void xembed_kill_run(void *arg)
     if (tt_window_get(k->o)) send_message(k->o, WM_KILLFOCUS, (WPARAM)k->f, 0);
     delete k;
 }
-bool tt_user_xembed_focus_changed(HWND parent, HWND focus)
+int tt_user_xembed_focus_changed(HWND parent, HWND focus)
 {
     if (!focus) {
         HWND o = focus_hwnd;
         if (o && !tt_window_get(o)) __atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-        return true;
+        return 1;
     }
     tt_window *top = NULL;
     {
         tt::ScopedLock l(win_lock);
         tt_window *p = tt_window_get(parent);
         for (int d = 0; p && d < 64; d++) {
-            if (p->destroyed || !p->visible || !p->enabled) return false;
+            if (p->destroyed || !p->visible || !p->enabled) return 0;
             if (!tt_is_child(p)) { top = p; break; }
             p = tt_window_get(p->parent);
         }
     }
-    if (!top || top->hwnd != active_hwnd) return false;
+    if (!top) return 0;
+    if (top->hwnd != active_hwnd) return -1;
     HWND o = focus_hwnd;
-    if (o == focus) return true;
+    if (o == focus) return 1;
     focus_hwnd = focus;
     tt_window *ow = tt_window_get(o);
     if (ow) { xembed_kill *k = new xembed_kill{ o, focus }; if (!tt_post_thread_call(ow->thread, xembed_kill_run, k)) delete k; }
-    return true;
+    return 1;
 }
 /* the child's side: XE_FOCUSIN, the parent's toplevel was activated again: the window under E that had
  * the focus gets it back (on its thread; still under E, visible and enabled) */

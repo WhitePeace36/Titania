@@ -195,7 +195,7 @@ void tt_user_xembed_input(HWND e, const tt_xp_msg *m);
 void tt_user_xembed_killfocus(HWND e);
 /* user32.cpp, P's process (native thread): a window under an embedded child took the keyboard focus (focus)
  * or gave it up (NULL); P's focus window is told */
-bool tt_user_xembed_focus_changed(HWND parent, HWND focus);   /* false: refused (P is not in the active toplevel, or disabled) */
+int tt_user_xembed_focus_changed(HWND parent, HWND focus);   /* 1 taken, 0 refused (P hidden or disabled), -1 refused: P's toplevel is not active */
 void tt_user_xembed_focusin(HWND e, HWND focus);   /* E's process: XE_FOCUSIN */
 void tt_user_cursor_reapply(void);         /* P's process: the pointer left an embedded child (its cursor was shown) */
 int tt_wl_test_cursor_idc(void);
@@ -243,7 +243,8 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
 /* true: placing it again on top would change something although pos and vis did not (top's surface was
  * replaced or destroyed, the surface scale changed) */
 bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top);
-unsigned tt_wl_embed_reshown(struct tt_wl_embed *e);   /* test hook: swapchain frames kept through a hide and shown again */
+unsigned tt_wl_embed_reshown(struct tt_wl_embed *e);
+bool tt_wl_embed_placed(struct tt_wl_embed *e);   /* placed on a shown toplevel surface that is no popup */   /* test hook: swapchain frames kept through a hide and shown again */
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f);
 void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b);   /* b is being destroyed */
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data);

@@ -2422,7 +2422,14 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
             if (!embed_view(e)) embed_unmap(e);   /* clipped away */
             else wl_surface_commit(e->surface);
         } else if (e->kept && want) {   /* the swapchain's frame kept through the hide */
-            if (embed_view(e)) { wl_surface_commit(e->surface); e->mapped = true; e->kept = false; e->reshown++; }
+            if (embed_view(e)) {
+                /* attached again with full damage: a commit that attaches nothing on a surface that kept
+                 * its buffer through a role change may or may not map it (review 104b R1). With explicit
+                 * sync the commit carries no new buffer (a second attach would need new points, and the
+                 * old release point would be signalled while the frame is on screen). */
+                if (!e->syncobj) { wl_surface_attach(e->surface, e->buf, 0, 0); wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX); }
+                wl_surface_commit(e->surface); e->mapped = true; e->kept = false; e->reshown++;
+            }
         }
         if (moved && ww->configured) wl_surface_commit(ww->surface);   /* the position is the parent's state */
     }
@@ -2444,6 +2451,7 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top)
     tt_wl_unlock();
     return stale;
 }
+bool tt_wl_embed_placed(struct tt_wl_embed *e) { if (!e) return false; tt_wl_lock(); bool p = e->placed; tt_wl_unlock(); return p; }
 unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lock(); unsigned n = e->reshown; tt_wl_unlock(); return n; }
 int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
@@ -2492,7 +2500,11 @@ void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b)
 {
     if (!e) return;
     tt_wl_lock();
-    if (e->buf == b) { e->buf = NULL; e->kept = false; }
+    if (e->buf == b) {
+        /* a kept frame's buffer goes: the role-less surface must not show it when it gets a role again */
+        if (e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        e->buf = NULL; e->kept = false;
+    }
     tt_wl_unlock();
 }
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data)

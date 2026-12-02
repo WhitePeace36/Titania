@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <vector>
+#include <deque>
 
 extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
 
@@ -43,6 +44,7 @@ struct client {
     tt_xp_msg geom; bool geom_sent;
     int cursor;                  /* the shape sent last (-1: none since the pointer came) */
     int refused_w, refused_h;    /* the parent's process refused a buffer of this size: not asked again until XE_EXPOSE */
+    std::deque<tt_xp_msg> backlog;   /* messages that must not be lost and did not go out yet (send_locked) */
 };
 pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<client *> clients;   /* live ones; closed clients are leaked (the reader may still run) */
@@ -57,21 +59,38 @@ void add_rect(RECT &u, bool &on, const RECT &r)
 }
 client *find_locked(HWND e) { for (client *c : clients) if (c->e == e && !c->closed) return c; return NULL; }
 client *find(HWND e) { tt::ScopedLock l(clients_lock); return find_locked(e); }
-/* never blocks (review 104b L4: with the parent's process stopped, a full socket blocked GDI with its lock
- * held); what does not go out now is sent again: damage stays pending, the geometry is compared again */
-bool send_locked(client *c, const tt_xp_msg &m)
+bool send_now(client *c, const tt_xp_msg &m)
 {
-    if (c->closed) return false;
     ssize_t r;
     do r = send(c->sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
     return r == (ssize_t)sizeof m;
+}
+/* the messages that did not go out yet, in order (under c->lock) */
+bool flush_backlog(client *c)
+{
+    while (!c->closed && !c->backlog.empty() && send_now(c, c->backlog.front())) c->backlog.pop_front();
+    return c->backlog.empty();
+}
+/* Never blocks (review 104b L4: with the parent's process stopped, a full socket blocked GDI with its
+ * lock held). What must not be lost (keep: XP_FREE, the geometry, focus, capture and cursor changes)
+ * waits in the backlog and goes first with the next send or message from the parent's process (R4:
+ * a lost XP_FREE left a buffer live there for good); frames and requests are made again (damage stays
+ * pending). Under c->lock; true: sent or queued. */
+bool send_locked(client *c, const tt_xp_msg &m, bool keep = false)
+{
+    if (c->closed) return false;
+    if (flush_backlog(c) && send_now(c, m)) return true;
+    if (!keep) return false;
+    if (c->backlog.size() >= 4096) { c->closed = true; shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
+    c->backlog.push_back(m);
+    return true;
 }
 
 void free_buf(client *c, sbuf &b)
 {
     if (!b.live && !b.req) return;
     tt_xp_msg m = {}; m.op = XP_FREE; m.id = b.id;
-    send_locked(c, m);
+    send_locked(c, m, true);
     if (b.live) { munmap(b.px, (size_t)b.w * b.h * 4); close(b.fd); }
     b = {}; b.fd = -1;
 }
@@ -96,7 +115,7 @@ bool got_buf(client *c, const tt_xp_msg &m, int fd)
         if (p == MAP_FAILED) {
             TT_TRACE("window %p: the parent's process gave no buffer of %dx%d\n", c->e, b.w, b.h);
             c->refused_w = b.w; c->refused_h = b.h;
-            if (fd >= 0) { tt_xp_msg f = {}; f.op = XP_FREE; f.id = b.id; send_locked(c, f); }
+            if (fd >= 0) { tt_xp_msg f = {}; f.op = XP_FREE; f.id = b.id; send_locked(c, f, true); }
             if (fd >= 0) close(fd);
             b = {}; b.fd = -1;
             return false;
@@ -129,6 +148,7 @@ void *reader(void *arg)
         ssize_t n = tt_xp_recv(c->sock, &m, sizeof m, &fd, -1);
         if (n != (ssize_t)sizeof m || m.op != XE_SHMBUF) { if (fd >= 0) close(fd); fd = -1; }
         if (n != (ssize_t)sizeof m) break;
+        { tt::ScopedLock l(c->lock); flush_backlog(c); }   /* the parent's process reads again */
         switch (m.op) {
         case XE_SHMBUF: {
             pthread_mutex_lock(&c->lock);
@@ -219,7 +239,7 @@ void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible)
     m.w = (uint32_t)std::max(0L, (long)(rel.right - rel.left)); m.h = (uint32_t)std::max(0L, (long)(rel.bottom - rel.top));
     tt::ScopedLock l(c->lock);
     if (c->geom_sent && !memcmp(&c->geom, &m, sizeof m)) return;
-    if (send_locked(c, m)) { c->geom = m; c->geom_sent = true; }
+    if (send_locked(c, m, true)) { c->geom = m; c->geom_sent = true; }
 }
 
 bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
@@ -283,7 +303,7 @@ static void say(client *c, uint32_t op, uint32_t id, uint64_t a = 0)
 {
     tt_xp_msg m = {}; m.op = op; m.id = id; m.modifier = a;
     tt::ScopedLock l(c->lock);
-    send_locked(c, m);
+    send_locked(c, m, true);
 }
 void tt_xembed_cursor(int idc)
 {

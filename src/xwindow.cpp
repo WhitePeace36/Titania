@@ -691,7 +691,6 @@ struct channel {
      * and GDI channel (ctl), or a swapchain of its process on it */
     embed *e = NULL;
     bool ctl = false;
-    frame shown = {}; bool shown_ok = false;   /* a swapchain on an embedded child: the frame committed last */
 };
 /* every channel there ever was (they are never freed); under tt_wl_lock */
 std::vector<channel *> channels;
@@ -748,7 +747,6 @@ void post(channel *c, const tt_xp_msg &m, int fd = -1)
     if (c->outq.size() > OUTQ_MAX) { c->broken = true; outq_clear(c); }
 }
 
-bool hold_shown(remote_buf *b);
 /* the compositor gave a buffer back (Wayland event thread) */
 void buffer_released(void *data)
 {
@@ -756,7 +754,7 @@ void buffer_released(void *data)
     tt_wl_lock();
     /* with explicit sync the release point says it, per commit; wl_buffer.release (if it comes at
      * all) cannot tell which commit it means and would free an image that is on screen again */
-    if (b->alive && !b->release && !hold_shown(b)) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = b->id; post(b->c, m); }
+    if (b->alive && !b->release) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = b->id; post(b->c, m); }
     tt_wl_unlock();
 }
 /* a frame that was not committed goes straight back */
@@ -844,6 +842,7 @@ struct embed {
     HWND focus_win = NULL;       /* the window under the child that has the keyboard focus (another process's) */
     bool focus_pending = false;  /* XE_FOCUS accepted, P's process's focus window not set yet: keys go to it */
     HWND refocus = NULL;         /* had the focus when its toplevel was deactivated: gets it back on activation */
+    bool deact_kill = false;     /* XE_KILLFOCUS for a deactivation went out: its XE_FOCUS 0 keeps refocus */
     uint64_t reparked = 0;       /* held or parked swapchain frames committed when it was shown again (test hook) */
 };
 /* live ones (dead records leave the list, the structs stay: channels name them) */
@@ -852,19 +851,6 @@ int nembeds;   /* live ones, read without the lock */
 embed *hover, *grab, *kbd;   /* the pointer is over it / a button went down over it / it has the keyboard focus */
 embed *cursor_by;            /* its cursor shape is shown (the pointer is over it): P's goes back when it leaves */
 bool cursor_reapply;         /* the pointer left cursor_by: tt_user_cursor_reapply once the lock is let go */
-/* a released buffer of a swapchain on a child that is not viewable (it was unmapped under it): the frame
- * committed last is kept, not given back, and committed again when the child is shown (review 104b M3:
- * a child that presents only on damage stayed blank after any hide). Not with explicit sync (the
- * compositor signals the release point itself). Under tt_wl_lock. */
-bool hold_shown(remote_buf *b)
-{
-    return false;
-    channel *c = b->c;
-    if (!c->e || c->ctl || c->closed || c->e->viewable || !c->shown_ok || c->shown.id != b->id || c->shown.point || c->has_parked || !c->queue.empty()) return false;
-    c->parked = c->shown; c->has_parked = true; c->shown_ok = false;
-    c->in_flight = true; c->flight_since = now_ms();
-    return true;
-}
 void embed_forget(embed *e, struct wl_buffer *b)
 {
     tt_wl_embed_forget(e->surf, b);
@@ -895,7 +881,7 @@ bool show_embed(channel *c, const frame &f)
     if (!tt_wl_embed_present(e->surf, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) { delete sf; release_now(c, f); return false; }
     if (timed) { uint64_t t = now_ns(); if (t >= f.stamp) c->to_commit.add(t - f.stamp); if (sync) c->sync_frames++; }
     c->committed++;
-    if (c->ctl) { e->frames_shm++; e->last = b; } else { e->frames_dmabuf++; e->last = NULL; c->shown = f; c->shown_ok = true; }
+    if (c->ctl) { e->frames_shm++; e->last = b; } else { e->frames_dmabuf++; e->last = NULL; }
     c->in_flight = true; c->flight_since = now_ms();
     tt_milestone(TT_MS_FRAME_REMOTE, "frame (another process)");
     if (sync) tt_milestone(TT_MS_FRAME_REMOTE_SYNC, "frame (another process, explicit sync)");
@@ -926,7 +912,7 @@ void relayout_one(embed *e)
         e->top = top; e->pos = pos; e->vis = vis; e->placed_once = true;
         bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis);
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
-        e->viewable = shows && e->surf && tw && tw->wl;
+        e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown toplevel that is no popup (review 104b R4) */
         e->shows = shows;
         e->input = input;
         e->hit = {};
@@ -1059,16 +1045,26 @@ bool embed_message(channel *c, const tt_xp_msg &m)
          * window (P and its ancestors enabled: tt_user_xembed_focus_changed); else it is told it lost it
          * (review 104b M1: an invisible child took every key typed into us) */
         bool take = m.id && e->focusable();
-        if (take) { kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true; e->refocus = NULL; }
+        if (take) {
+            /* an embed of another process had it: it is told (review 104b R4) */
+            if (kbd && kbd != e) { kbd->focus = false; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0); }
+            kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true; e->refocus = NULL;
+        }
         else if (kbd == e) { kbd = NULL; e->focus = false; e->focus_pending = false; }
+        /* the child gave the focus up by itself (not the answer to our deactivation): nothing to give back */
+        if (!m.id) { if (e->deact_kill) e->deact_kill = false; else e->refocus = NULL; }
         tt_wl_unlock();
-        bool ok = take && tt_user_xembed_focus_changed(e->parent, f);
+        int ok = take ? tt_user_xembed_focus_changed(e->parent, f) : 0;
         tt_wl_lock();
         e->focus_pending = false;
-        if (take && !ok) { if (kbd == e) kbd = NULL; e->focus = false; }
-        if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
+        if (take && ok <= 0) { if (kbd == e) kbd = NULL; e->focus = false; }
+        /* refused only because our toplevel is not active yet (a child that focuses itself when it is
+         * made, before the compositor activated us): kept and given on activation, as Windows keeps the
+         * thread's focus (review 104b R3) */
+        if (take && ok < 0) e->refocus = f;
+        else if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
         tt_wl_unlock();
-        if ((!m.id || !ok) && was) tt_user_xembed_focus_changed(e->parent, NULL);
+        if ((!m.id || ok <= 0) && was) tt_user_xembed_focus_changed(e->parent, NULL);
         return true;
     }
     case XE_CAPTURE:   /* only while the pointer is over it or a button went down there (review 104b M1) */
@@ -1237,8 +1233,9 @@ void *channel_thread(void *arg)
         case XP_PRESENT: {
             frame f = { m.id, m.point, m.stamp, {} };
             if (c->ctl) {   /* GDI: the damage, and the newest frame wins */
-                int32_t x = (int32_t)m.offset, y = (int32_t)m.stride;
-                f.dmg = { x, y, x + (int32_t)m.w, y + (int32_t)m.h };
+                int64_t x = (int32_t)m.offset, y = (int32_t)m.stride;   /* 64 bits: no overflow for any value (clamped to the buffer when shown) */
+                auto cl = [](int64_t v) { return (LONG)std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, v)); };
+                f.dmg = { cl(x), cl(y), cl(x + (int64_t)m.w), cl(y + (int64_t)m.h) };
                 m.flags = 1;   /* VK_PRESENT_MODE_MAILBOX_KHR */
             }
             present(c, f, m.flags);
@@ -1536,7 +1533,7 @@ HWND tt_xembed_activate(HWND top, bool active)
         if (!active) {   /* Windows: WM_KILLFOCUS to the focus window, the capture goes with the activation */
             e->captured = false;
             if (grab == e) grab = NULL;
-            if (kbd == e) { kbd = NULL; e->focus = false; e->refocus = r = e->focus_win; embed_post(e, XE_KILLFOCUS, 0, 0, 0); }
+            if (kbd == e) { kbd = NULL; e->focus = false; e->refocus = r = e->focus_win; e->deact_kill = true; embed_post(e, XE_KILLFOCUS, 0, 0, 0); }
         } else if (e->refocus) {
             HWND f = e->refocus; e->refocus = NULL;
             if (r || !e->focusable()) continue;
