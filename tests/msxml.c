@@ -588,6 +588,15 @@ static void test_xml_decl(void)
     /* no declaration: none is written */
     CHECK(load_str(d, L"<r/>") == S_OK);
     CHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && beq(s, L"<r/>\r\n")); SysFreeString(s);
+    /* loadXML: the declaration's encoding as written, none when it names none, and the text never re-decoded
+     * (bug, libxml2 < 2.14: encoding="UTF-8" added to a declaration without one; ISO-8859-1 switched the decoder) */
+    CHECK(load_str(d, L"<?xml version=\"1.0\"?><r/>") == S_OK);
+    CHECK(IXMLDOMDocument2_get_firstChild(d, &first) == S_OK && first);
+    if (first) { CHECK(IXMLDOMNode_get_text(first, &s) == S_OK && beq(s, L"version=\"1.0\"")); SysFreeString(s); IXMLDOMNode_Release(first); first = NULL; }
+    CHECK(load_str(d, L"<?xml version='1.0' encoding='ISO-8859-1'?><r>\x00e4\x00df</r>") == S_OK);
+    CHECK(IXMLDOMDocument2_get_firstChild(d, &first) == S_OK && first);
+    if (first) { CHECK(IXMLDOMNode_get_text(first, &s) == S_OK && beq(s, L"version=\"1.0\" encoding=\"ISO-8859-1\"")); SysFreeString(s); IXMLDOMNode_Release(first); first = NULL; }
+    CHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && beq(s, L"<?xml version=\"1.0\"?>\r\n<r>\x00e4\x00df</r>\r\n")); SysFreeString(s);
     /* save to a path given by reference (E_INVALIDARG before - bug), and a NULL reference */
     char tmp[MAX_PATH]; WCHAR wp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp); strcat(tmp, "msxml_byref.xml");

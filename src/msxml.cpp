@@ -39,6 +39,49 @@
 #include <vector>
 #include <unordered_set>
 
+/* Older libxml2 (Ubuntu 24.04 ships 2.9.14): the few newer calls msxml uses, rebuilt from the old
+ * API. Built against 2.14+ (Arch), none of this is compiled. */
+#if LIBXML_VERSION < 21200
+typedef xmlError *xml_error_arg;   /* xmlStructuredErrorFunc took a non-const error before 2.12 */
+#else
+typedef const xmlError *xml_error_arg;
+#endif
+#if LIBXML_VERSION < 21300
+static int xmlCtxtSetOptions(xmlParserCtxtPtr c, int opts)
+{
+    int r = xmlCtxtUseOptions(c, opts);   /* resets the derived state (replaceEntities, loadsubset, validate) */
+    c->options = opts;                    /* ... but only ever adds bits to options */
+    return r;
+}
+#endif
+#if LIBXML_VERSION < 21400
+typedef int xmlParserInputFlags;
+static xmlParserInputPtr xmlNewInputFromMemory(const char *url, const void *mem, size_t size, xmlParserInputFlags)
+{
+    if (size > INT_MAX) return NULL;
+    xmlParserInputBufferPtr buf = xmlParserInputBufferCreateMem((const char *)mem, (int)size, XML_CHAR_ENCODING_NONE);   /* copies */
+    if (!buf) return NULL;
+    xmlParserInputPtr in = xmlNewIOInputStream(NULL, buf, XML_CHAR_ENCODING_NONE);
+    if (!in) { xmlFreeParserInputBuffer(buf); return NULL; }
+    if (url) in->filename = (const char *)xmlStrdup((const xmlChar *)url);
+    return in;
+}
+/* the encoding the <?xml ?> declaration at bytes[s] names, as xmlCtxtGetDeclaredEncoding reports it: older
+ * releases keep only the encoding in use (a forced "UTF-8" read reports UTF-8 for any declaration) */
+static std::string declared_encoding(const std::string &bytes, size_t s)
+{
+    size_t end = bytes.find("?>", s);
+    if (end == std::string::npos) return {};
+    size_t p = bytes.find("encoding", s);
+    if (p == std::string::npos || p > end) return {};
+    p += 8;
+    while (p < end && (bytes[p] == ' ' || bytes[p] == '\t' || bytes[p] == '\r' || bytes[p] == '\n' || bytes[p] == '=')) p++;
+    if (p >= end || (bytes[p] != '"' && bytes[p] != '\'')) return {};
+    size_t q = bytes.find(bytes[p], p + 1);
+    return q == std::string::npos || q > end ? std::string() : bytes.substr(p + 1, q - p - 1);
+}
+#endif
+
 using tt::IUnknown;
 
 namespace msx {
@@ -1781,6 +1824,9 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
      * all complete on the smallest thread stack (2 MiB on i386, measured). Entity amplification stays limited. */
     int opts = XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE | (preserve_ws ? 0 : XML_PARSE_NOBLANKS) |
                (resolve && !prohibit_dtd ? XML_PARSE_DTDLOAD : 0);
+#if LIBXML_VERSION < 21300
+    if (force_utf8) opts |= XML_PARSE_IGNORE_ENC;   /* else the declaration switches the decoder mid-document (2.13+ ignores it) */
+#endif
     xmlParserCtxtPtr ctx = xmlNewParserCtxt();
     if (!ctx) return E_OUTOFMEMORY;
     /* external DTDs and entities: through msx_entity_loader with this document's switches, relative to its location */
@@ -1826,7 +1872,12 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     }
     if (decl && d->standalone != -1) {   /* the declaration becomes a "xml" processing instruction before everything else */
         std::string pi = "version=\"" + std::string(d->version ? (const char *)d->version : "1.0") + "\"";
+#if LIBXML_VERSION < 21400
+        std::string decl_enc = declared_encoding(bytes, s);
+        const xmlChar *enc = decl_enc.empty() ? NULL : (const xmlChar *)decl_enc.c_str();
+#else
         const xmlChar *enc = xmlCtxtGetDeclaredEncoding(ctx);
+#endif
         if (enc) pi += " encoding=\"" + std::string((const char *)enc) + "\"";
         if (d->standalone >= 0) pi += d->standalone ? " standalone=\"yes\"" : " standalone=\"no\"";
         if (xmlNodePtr n = xmlNewDocPI(d, (const xmlChar *)"xml", X(pi))) link_before((xmlNodePtr)d, n, d->children);
@@ -1862,7 +1913,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
 }
 /* DTD validation; returns 0 or the MSXML error code of the first problem */
 struct ValidationResult { int code; std::string msg; int tag_code; std::string tag_msg; };
-static void validation_error(void *ctx, const xmlError *e)
+static void validation_error(void *ctx, xml_error_arg e)
 {
     ValidationResult *r = (ValidationResult *)ctx;
     if (!e || e->level < XML_ERR_ERROR) return;
@@ -2375,7 +2426,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         xmlSchemaParserCtxtPtr pc = xmlSchemaNewDocParserCtxt(d);
         xmlSchemaPtr sc = NULL;
         if (pc) {
-            xmlSchemaSetParserStructuredErrors(pc, [](void *, const xmlError *) {}, NULL);
+            xmlSchemaSetParserStructuredErrors(pc, [](void *, xml_error_arg) {}, NULL);
             /* xs:import/xs:include of local files, relative to the schema's location */
             PolicyScope ps(import_policy());
             sc = xmlSchemaParse(pc);
@@ -2453,7 +2504,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         xmlSchemaValidCtxtPtr vc = xmlSchemaNewValidCtxt(e->schema);
         if (!vc) return (LONG)E_OUTOFMEMORY;
         ValidationMsg m;
-        xmlSchemaSetValidStructuredErrors(vc, [](void *c, const xmlError *err) {
+        xmlSchemaSetValidStructuredErrors(vc, [](void *c, xml_error_arg err) {
             ValidationMsg *mm = (ValidationMsg *)c;
             if (mm->msg.empty() && err && err->message) mm->msg = err->message;
         }, &m);

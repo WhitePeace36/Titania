@@ -95,7 +95,9 @@ ICU_FN(u_getCombiningClass)
 ICU_FN(u_getDataDirectory)
 ICU_FN(u_getDataVersion)
 ICU_FN(u_getFC_NFKC_Closure)
+#if U_ICU_VERSION_MAJOR_NUM >= 75
 ICU_FN(u_getIDTypes)
+#endif
 ICU_FN(u_getIntPropertyMap)
 ICU_FN(u_getIntPropertyMaxValue)
 ICU_FN(u_getIntPropertyMinValue)
@@ -109,7 +111,9 @@ ICU_FN(u_getTimeZoneFilesDirectory)
 ICU_FN(u_getUnicodeVersion)
 ICU_FN(u_getVersion)
 ICU_FN(u_hasBinaryProperty)
+#if U_ICU_VERSION_MAJOR_NUM >= 75
 ICU_FN(u_hasIDType)
+#endif
 ICU_FN(u_init)
 ICU_FN(u_isIDIgnorable)
 ICU_FN(u_isIDPart)
@@ -1060,8 +1064,12 @@ ICU_FN(uset_getRangeCount)
 ICU_FN(uset_getSerializedRange)
 ICU_FN(uset_getSerializedRangeCount)
 ICU_FN(uset_getSerializedSet)
+#if U_ICU_VERSION_MAJOR_NUM >= 76
 ICU_FN(uset_getString)
+#endif
+#if U_ICU_VERSION_MAJOR_NUM >= 76
 ICU_FN(uset_getStringCount)
+#endif
 ICU_FN(uset_hasStrings)
 ICU_FN(uset_indexOf)
 ICU_FN(uset_isEmpty)
@@ -1095,7 +1103,9 @@ ICU_FN(usnum_close)
 ICU_FN(usnum_multiplyByPowerOfTen)
 ICU_FN(usnum_openForInt64)
 ICU_FN(usnum_roundTo)
+#if U_ICU_VERSION_MAJOR_NUM >= 75
 ICU_FN(usnum_setMaximumIntegerDigits)
+#endif
 ICU_FN(usnum_setMinimumFractionDigits)
 ICU_FN(usnum_setMinimumIntegerDigits)
 ICU_FN(usnum_setSign)
