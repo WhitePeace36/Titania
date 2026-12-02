@@ -3646,6 +3646,38 @@ static void *win_main_thread_early(void *p)
     return win_main_thread(p);
 }
 
+/* Wine's command line, as Proton's runtimes and programs that start a game the way Wine does use it. Wine's
+ * preloader runs as "<dir>/wine64-preloader <dir>/wine64 PROGRAM ARGS..." (argv[1] is the loader it maps); EOS Easy
+ * Anti-Cheat starts its game like that, built from /proc/self/exe. Under a "*-preloader" name a
+ * following "wine"/"wine64" path is that loader: it is removed from argv (re-execs below then pass an ordinary
+ * command line on). Returns the new argc. */
+static int wine_cli_drop_loader(int argc, char **argv)
+{
+    auto base = [](const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; };
+    const char *me = argv[0] ? base(argv[0]) : "";
+    size_t n = strlen(me), k = strlen("-preloader");
+    if (argc < 2 || n <= k || strcmp(me + n - k, "-preloader")) return argc;
+    const char *l = base(argv[1]);
+    if (strcmp(l, "wine") && strcmp(l, "wine64")) return argc;
+    memmove(argv + 1, argv + 2, (size_t)(argc - 1) * sizeof *argv);   /* with the terminating NULL */
+    return argc - 1;
+}
+
+/* a program named by a DOS path ("Z:\games\x.exe", "C:/x.exe"), as Wine accepts it: its Linux path in the
+ * prefix, or NULL when it is not one (a Linux path, even a relative "c:" file that exists, stays as it is) */
+static char *wine_cli_dos_program(const char *exe)
+{
+    if (!isalpha((unsigned char)exe[0]) || exe[1] != ':' || (exe[2] != '\\' && exe[2] != '/') || !access(exe, F_OK)) return NULL;
+    if (!tt_prefix) {
+        const char *p = getenv("TITANIA_PREFIX");
+        char buf[PATH_MAX];
+        if (!p || !*p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+        char *rp = realpath(p, NULL);
+        tt_prefix = rp ? rp : strdup(p);
+    }
+    return tt_win_to_unix(exe);
+}
+
 /* A program of the other architecture runs in the other runtime: the 64-bit titania hands 32-bit
  * programs to the 32-bit one (and back). .NET IL-only images stay in the 64-bit runtime, which
  * maps them as PE32+. Found through TITANIA32/TITANIA64, then in the installed layout
@@ -3714,6 +3746,7 @@ static void run_in_other_runtime(char **argv, const char *exe)
 
 int main(int argc, char **argv)
 {
+    argc = wine_cli_drop_loader(argc, argv);
     int ai = 1;
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
@@ -3785,6 +3818,7 @@ int main(int argc, char **argv)
                         "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }
+    if (char *u = wine_cli_dos_program(argv[ai])) argv[ai] = u;   /* the program stays allocated for the process */
     exe_path = argv[ai];
     /* a Windows Installer package runs in msiexec.exe (the builtin stub in the prefix's system32) */
     if (strlen(exe_path) > 4 && !strcasecmp(exe_path + strlen(exe_path) - 4, ".msi") && !access(exe_path, R_OK)) {

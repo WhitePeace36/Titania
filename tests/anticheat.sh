@@ -225,4 +225,22 @@ ck "EOS game: no pid record without the switch" 'printf "%s" "$out" | grep -q "^
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe eacpid 0)
 ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 
+# 14. Wine's command line: EOS Easy Anti-Cheat starts its game as "<dir>/wine64-preloader <dir>/wine64 Z:\...\game.exe"
+#     (the names from /proc/self/exe, as Wine's preloader is started). Under a "*-preloader" name the "wine64" loader
+#     argument is skipped and the DOS path names the program (bug: "cannot read .../wine64", the game never started)
+WL=$T/wine/lib/wine/$WARCH-unix; mkdir -p "$WL"; ln "$R" "$WL/wine64-preloader" 2>/dev/null || cp "$R" "$WL/wine64-preloader"; cp "$(dirname "$R")/ntdll.so" "$WL/"
+EXE=$(w "$(cd "$B/tests" && pwd)/anticheat.exe")
+out=$(cd "$T" && HOME="$EMPTY" "$WL/wine64-preloader" "$WL/wine64" "$EXE" cmdline one "two words" 2>"$T/err" | tr -d '\r')
+ck "wine64-preloader wine64 Z:\\...\\x.exe: the program runs with its own arguments" 'printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 2$" && ! printf "%s" "$out" | grep -q "wine64[^-]"'
+for l in wine wine64; do
+    out=$(cd "$B/tests" && HOME="$EMPTY" "$WL/wine64-preloader" "$WL/$l" anticheat.exe cmdline x 2>"$T/err" | tr -d '\r')
+    ck "preloader + $l + a Linux path" 'printf "%s" "$out" | grep -q "^ARGC 1$"'
+done
+# only a preloader name drops a loader argument; "titania wine64 ..." still names a program called wine64
+out=$(cd "$B/tests" && HOME="$EMPTY" "$R" "$WL/wine64" anticheat.exe cmdline 2>"$T/err"; echo "rc=$?")
+ck "titania under its own name: argv[1] is the program" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read $WL/wine64" "$T/err"'
+out=$(cd "$B/tests" && HOME="$EMPTY" "$WL/wine64-preloader" "$WL/notwine" anticheat.exe cmdline 2>"$T/err"; echo "rc=$?")
+ck "preloader + a program that is not Wine's loader runs that program" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read $WL/notwine" "$T/err"'
+out=$(cd "$B/tests" && HOME="$EMPTY" "$R" "Z:\\no\\such\\dir\\x.exe" 2>"$T/err"; echo "rc=$?")
+ck "a DOS path that names no file: cannot read" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read" "$T/err"'
 [ $fails -eq 0 ] && echo "ANTICHEAT SH OK"

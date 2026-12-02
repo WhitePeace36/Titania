@@ -25,7 +25,7 @@ static int fails;
 
 /* ---- Linux system calls from Windows code */
 #ifdef _WIN64
-enum { NR_mknod = 133, NR_link = 86, NR_unlink = 87, NR_getpid = 39, NR_fork = 57, NR_execve = 59, NR_wait4 = 61, NR_mmap = 9, NR_exit_group = 231, NR_open = 2, NR_dup2 = 33, NR_fcntl = 72 };
+enum { NR_mknod = 133, NR_link = 86, NR_unlink = 87, NR_getpid = 39, NR_fork = 57, NR_execve = 59, NR_wait4 = 61, NR_mmap = 9, NR_exit_group = 231, NR_open = 2, NR_dup2 = 33, NR_fcntl = 72, NR_readlink = 89 };
 static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f)
 {
     register intptr_t r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
@@ -34,7 +34,7 @@ static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d,
     return ret;
 }
 #else
-enum { NR_mknod = 14, NR_link = 9, NR_unlink = 10, NR_getpid = 20, NR_fork = 2, NR_execve = 11, NR_wait4 = 114, NR_exit_group = 252, NR_open = 5, NR_dup2 = 63, NR_fcntl = 55 };
+enum { NR_mknod = 14, NR_link = 9, NR_unlink = 10, NR_getpid = 20, NR_fork = 2, NR_execve = 11, NR_wait4 = 114, NR_exit_group = 252, NR_open = 5, NR_dup2 = 63, NR_fcntl = 55, NR_readlink = 85 };
 static intptr_t raw(intptr_t nr, intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f)
 {
     intptr_t ret; (void)e; (void)f;
@@ -317,6 +317,14 @@ int main(int argc, char **argv)
             CHECK(!linux_env("UPLAY_ARGUMENTS"));   /* the Windows environment is not the Linux one */
             CHECK(run(argv[i + 1], strcmp(argv[i + 2], "-") ? argv[i + 2] : NULL) == 0);
             i += 2;
+        }
+        else if (!strcmp(argv[i], "cmdline")) {   /* the process's own view of how it was started; the rest are its arguments */
+            char m[MAX_PATH] = "", self[512] = "";
+            CHECK(GetModuleFileNameA(NULL, m, sizeof m) > 0);
+            intptr_t n = raw(NR_readlink, (intptr_t)"/proc/self/exe", (intptr_t)self, sizeof self - 1, 0, 0, 0);
+            if (n > 0) self[n] = 0;
+            printf("MODULE %s\nCMDLINE %s\nARGC %d\nSELF %s\n", m, GetCommandLineA(), argc - i - 1, self);
+            break;
         }
         else if (!strcmp(argv[i], "eos-boot") && i + 2 < argc) { cmd_eos_boot(argv[i + 1][0] == '1', argv[i + 2][0] == '1'); i += 2; }
         else if (!strcmp(argv[i], "eos-game") && i + 1 < argc) {
