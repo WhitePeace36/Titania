@@ -1047,7 +1047,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; LONG c = 0; for (xmlAttrPtr a = elem->properties; a; a = a->next) c++; *n = c; return S_OK; }
     HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
-        LOCK; if (!out) return E_INVALIDARG;
+        LOCK; if (!out || !name) return E_INVALIDARG;   /* a NULL name leaves *out alone */
         std::string n = utf8(name), u = utf8(uri);
         xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
         *out = a ? wrap((xmlNodePtr)a, doc) : NULL;
@@ -1056,6 +1056,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI removeQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
         LOCK;
+        if (!name) return E_INVALIDARG;
         std::string n = utf8(name), u = utf8(uri);
         xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
         if (out) *out = a ? wrap((xmlNodePtr)a, doc) : NULL;

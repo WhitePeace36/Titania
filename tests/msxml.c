@@ -273,6 +273,16 @@ static void test_load_paths(void)
     CHECK(load_str(d, L"") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE558);
     CHECK(load_str(d, L"<a></b>") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE56D);
     CHECK(load_str(d, L"<a x='1' x='2'/>") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE554);
+    {   /* getQualifiedItem/removeQualifiedItem: a NULL name is E_INVALIDARG and leaves *out (S_FALSE with NULL before - bug) */
+        IXMLDOMElement *e = NULL; IXMLDOMNamedNodeMap *map = NULL; IXMLDOMNode *it = (IXMLDOMNode *)0xdeadbeef;
+        BSTR id = SysAllocString(L"id");
+        CHECK(load_str(d, L"<a id='1'/>") == S_OK && IXMLDOMDocument2_get_documentElement(d, &e) == S_OK && IXMLDOMElement_get_attributes(e, &map) == S_OK);
+        CHECK(IXMLDOMNamedNodeMap_getQualifiedItem(map, NULL, NULL, &it) == E_INVALIDARG && it == (IXMLDOMNode *)0xdeadbeef);
+        CHECK(IXMLDOMNamedNodeMap_getQualifiedItem(map, id, NULL, NULL) == E_INVALIDARG);
+        CHECK(IXMLDOMNamedNodeMap_removeQualifiedItem(map, NULL, NULL, &it) == E_INVALIDARG && it == (IXMLDOMNode *)0xdeadbeef);
+        CHECK(IXMLDOMNamedNodeMap_getQualifiedItem(map, id, NULL, &it) == S_OK && it); if (it && it != (IXMLDOMNode *)0xdeadbeef) IXMLDOMNode_Release(it);
+        SysFreeString(id); IXMLDOMNamedNodeMap_Release(map); IXMLDOMElement_Release(e);
+    }
     BSTR why = NULL;
     CHECK(load_str(d, L"<a>") == S_FALSE && parse_code(d, &why) != 0 && why && SysStringLen(why) > 2 && why[SysStringLen(why) - 1] == '\n');
     SysFreeString(why);
@@ -598,6 +608,11 @@ static void test_xmlhttp(const char *port)
     swprintf(url, 128, L"http://127.0.0.1:%hs/missing", port); SysFreeString(u); u = SysAllocString(url);
     CHECK(IXMLHTTPRequest_open(x, m, u, vf, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
     CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 404);
+    /* an unreachable host: XMLHTTP reports INET_E_RESOURCE_NOT_FOUND (ServerXMLHTTP: WinHTTP's code, below) */
+    BSTR dead = SysAllocString(L"http://127.0.0.1:1/x");
+    CHECK(IXMLHTTPRequest_open(x, m, dead, vf, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == (HRESULT)0x800C0005);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+    SysFreeString(dead);
     /* abort resets */
     CHECK(IXMLHTTPRequest_abort(x) == S_OK && IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
     IXMLHTTPRequest_Release(x);

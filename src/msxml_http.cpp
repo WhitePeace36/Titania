@@ -233,11 +233,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 r->upload_total = data.size();
                 if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
             }
-            if (!tt_http_start(r)) { HRESULT e = transfer_error(r->err); delete r; return e; }
+            if (!tt_http_start(r)) { HRESULT e = send_error(r->err); delete r; return e; }
             if (!data.empty()) tt_http_write(r, data.data(), data.size());
         }
         HRESULT hr = S_OK;
-        if (!tt_http_wait_headers(r)) hr = transfer_error(r->err);
+        if (!tt_http_wait_headers(r)) hr = send_error(r->err);
         else {
             {
                 tt::ScopedLock l(mu);
@@ -252,7 +252,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             std::string data; char buf[65536];
             for (;;) {
                 long n = tt_http_read(r, buf, sizeof buf, true);
-                if (n < 0) { hr = transfer_error(r->err); break; }
+                if (n < 0) { hr = send_error(r->err); break; }
                 if (!n) break;
                 data.append(buf, (size_t)n);
             }
@@ -264,6 +264,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (hr < 0) { tt::ScopedLock l(mu); state = UNINITIALIZED; return hr; }
         set_state(COMPLETE);
         return S_OK;
+    }
+    /* ServerXMLHTTP reports WinHTTP's errors; XMLHTTP (WinINet/urlmon on Windows) a host it cannot
+     * reach as INET_E_RESOURCE_NOT_FOUND ("The system cannot locate the resource specified") */
+    HRESULT send_error(tt_http_err e)
+    {
+        if (!server && (e == TT_HTTP_RESOLVE || e == TT_HTTP_CONNECT)) return (HRESULT)0x800C0005;
+        return transfer_error(e);
     }
     HRESULT WINAPI abort() override
     {
