@@ -501,6 +501,7 @@ remote_tests() {
     if printf '%s\n' "$out" | grep -q 'VKCLEAR NOTE: no surface was replaced'; then skip "remote swapchain across a REPLACED surface was not exercised" "no hide found a paced frame queued (no fifo-v1/commit-timing-v1?)"; fi
     remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
     remote_test "remote swapchain on a child window embedded in another process's window (dmabufs on the host's subsurface for that child)" embed any
+    remote_test "remote swapchain on an embedded child that stops presenting: its last frame comes back after the host hides and shows it" embedidle any
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
     remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs
     remote_test "remote swapchain: the driver refuses the scan-out modifiers (the others are tried), or all of them" fallback $rs

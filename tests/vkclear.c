@@ -185,6 +185,30 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
     unsigned long long info[9] = { 0 };   /* see tt_xp_owner_info */
     char evname[64]; sprintf(evname, "vkclear-resume-%p", (void *)hwnd);
+    if (!strcmp(mode, "embedidle")) {
+        /* review 104b M3: a presenter on an embedded child that shows three frames and then nothing (a page
+         * that only draws on damage): hiding and showing its parent brings its last frame back (it stayed
+         * blank: the frame went back at the hide and nothing asked for another) */
+        HWND panel = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 50, 40, 400, 300, hwnd, NULL, NULL, NULL);
+        long long (WINAPI *xt)(HWND, int, int, unsigned long long *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXembedTest");
+        char ev2[64]; sprintf(ev2, "vkclear-resume-%p", (void *)panel);
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ev2), child = NULL;
+        unsigned long long out[4] = { 0 };
+        code = xt ? remote_child(23, panel, "embedidle", 500, &child) : 1;
+        for (int i = 0; i < 200 && !code; i++) { pump(50); xt(hwnd, 0, 0, out); if (out[2] >= 3) break; }
+        pump(300);
+        long long before = xt ? xt(hwnd, -4, 0, out) : 0;
+        if (!code && xt) for (int round = 0; round < 3; round++) { ShowWindow(panel, SW_HIDE); pump(300); ShowWindow(panel, SW_SHOW); pump(300); }
+        long long after = xt ? xt(hwnd, -4, 0, out) : 0;
+        if (xt) xt(hwnd, 0, 0, out);
+        printf("embedidle: %llu frames committed, the last one shown again after %lld of 3 shows\n", out[2], after - before);
+        if (!code && (out[2] < 3 || after - before != 3)) { printf("VKCLEAR REMOTE FAIL (the idle presenter's last frame did not come back after a hide)\n"); code = 1; }
+        SetEvent(ev);
+        if (child) { DWORD c2 = wait_child(child); if (!code) code = c2; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
     if (!strcmp(mode, "embed")) {
         /* the presenter's window is a child it creates in a child window of ours (another process's
          * child, as a browser's in its host): its frames go to a subsurface of our toplevel */
@@ -464,7 +488,7 @@ int main(int argc, char **argv)
         hwnd = foreign;
         DWORD opid = 0; GetWindowThreadProcessId(hwnd, &opid);
         printf("presenting into window %p of process %lu\n", (void *)hwnd, opid);
-        if (argc > 4 && !strcmp(argv[4], "embed")) {   /* into a child of ours in that window */
+        if (argc > 4 && (!strcmp(argv[4], "embed") || !strcmp(argv[4], "embedidle"))) {   /* into a child of ours in that window */
             hwnd = CreateWindowExW(0, L"VkClear", L"embedded", WS_CHILD | WS_VISIBLE, 10, 10, 320, 240, foreign, NULL, wc.hInstance, NULL);
             printf("presenting into our child %p of that window\n", (void *)hwnd);
             if (!hwnd) return 1;
@@ -489,7 +513,7 @@ int main(int argc, char **argv)
     /* "samechoice" and (without explicit sync) "appear" run for quiet_ms and must never be suboptimal;
      * "appear" with explicit sync is told by the owner, like "fullscreen" */
     int samechoice = !strcmp(rmode, "samechoice"), appear = !strcmp(rmode, "appear"), fallback = !strcmp(rmode, "fallback");
-    int leave = !strcmp(rmode, "leave"), leavequiet = !strcmp(rmode, "leavequiet"), idle = !strcmp(rmode, "idle");
+    int leave = !strcmp(rmode, "leave"), leavequiet = !strcmp(rmode, "leavequiet"), idle = !strcmp(rmode, "idle") || !strcmp(rmode, "embedidle");
     /* "ahead": from 1.8 s on a second image is acquired before the first is presented */
     int ahead = !strcmp(rmode, "ahead"), ahead_frames = 0, have_next = 0, cur_si = 1, next_si = 0; uint32_t next_idx = 0;
     int want_sub = !strcmp(rmode, "fullscreen") || samechoice || appear || leave || leavequiet, subs = 0, frames_after = -1, sub_late = 0;
