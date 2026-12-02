@@ -821,6 +821,8 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
 else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
+run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania usp10.exe
+run "usp10 without HarfBuzz (the cmap/ICU fallback shaper)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_USP10_NO_HARFBUZZ=1 ../titania usp10.exe
 run "shelllink (IShellLinkW/A, IPersistFile, IPersistStream on real .lnk files; links from other writers; SHGetFileInfo, ExtractIcon)" "SHELLLINK OK" env TITANIA_STRICT=1 ../titania shelllink.exe
 # ShellExecute opens documents and URLs in the desktop's handler: a stand-in xdg-open that logs its
 # arguments comes first on PATH (the tests never start the real one)
