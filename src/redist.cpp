@@ -1326,13 +1326,15 @@ int tt_redist_is_trigger(const char *lname)
  * Ctrl-C ends the foreground install with the program. A failed install is retried as for new
  * prefixes (a day later, five attempts at most). */
 namespace {
+/* does the entry install anything for this process's architecture (DirectX: one 32-bit package for both) */
+bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.src[sizeof(void *) == 8 ? 0 : 1].url; }
 /* the entry asked for (a trigger DLL or one of its COM classes) is missing: see tt_redist_dll_missing;
  * what: "msxml4.dll", "the COM class Msxml2.XMLHTTP.4.0" */
 int entry_missing(const Entry *e, const std::string &what, int has_builtin, int may_block)
 {
     if (!automatic() || !tt_prefix) return 0;
     /* a program of an architecture the entry has no installer for: its install would not help (32-bit-only MSXML 4) */
-    if (!e->src[sizeof(void *) == 8 ? 0 : 1].url) return 0;
+    if (!for_this_arch(*e)) return 0;
     if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
     std::string p = tt_prefix;
     State s = load_state(*e, p);
@@ -1406,7 +1408,7 @@ int tt_redist_class(const char *lname, int op, int has_builtin)
     const Entry *e = class_entry(lname);
     if (!e) return 0;
     if (op == REDIST_CLASS_QUERY)
-        return e->src[sizeof(void *) == 8 ? 0 : 1].url && !__atomic_load_n(&class_builtin[e - ENTRIES], __ATOMIC_ACQUIRE);
+        return for_this_arch(*e) && !__atomic_load_n(&class_builtin[e - ENTRIES], __ATOMIC_ACQUIRE);
     if (has_builtin) __atomic_store_n(&class_builtin[e - ENTRIES], 1, __ATOMIC_RELEASE);
     if (op == REDIST_CLASS_MISSING) entry_missing(e, std::string("the COM class ") + lname, has_builtin, 0);
     return 1;
