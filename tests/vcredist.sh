@@ -477,6 +477,20 @@ for d in nosuchdll.dll msvcr1000.dll mfc.dll msvcp10.dll; do
 done
 unset VCFAKE_DLL
 
+# the environment a process started from Linux takes from the registry (tests/regenv.c writes the values)
+P=$T/env1; oldp "$P"
+out=$(TITANIA_VCREDIST=0 runp "$P" regenv.exe set | tr -d '\r')
+ck "regenv: the fixture values are written" 'printf "%s" "$out" | grep -q "SET OK" || { printf "%s\n" "$out"; false; }'
+out=$(RE_HOST=host TITANIA_VCREDIST=0 runp "$P" regenv.exe get PATH RE_DIR RE_BOTH RE_USER RE_HOST RE_LONG | tr -d '\r')
+ck "env: Path is the system's then the user's, after the defaults; an expandable Path names a plain value enumerated after it" \
+    'printf "%s" "$out" | grep -qix "PATH=C:.windows.system32;C:.windows;C:.re.bin;C:.user.bin" || { printf "%s\n" "$out"; false; }'
+ck "env: a variable of both keys has the user's value" 'printf "%s" "$out" | grep -qx "RE_BOTH=user"'
+ck "env: a user REG_EXPAND_SZ value expands a machine variable" 'printf "%s" "$out" | grep -qix "RE_USER=C:.re.u" && printf "%s" "$out" | grep -qix "RE_DIR=C:.re"'
+ck "env: what the host passes in wins over the registry" 'printf "%s" "$out" | grep -qx "RE_HOST=host"'
+ck "env: a value longer than a variable can be is skipped, the values after it are not" 'printf "%s" "$out" | grep -qx "RE_LONG unset" && printf "%s" "$out" | grep -qx "RE_BOTH=user"'
+out=$(TITANIA_VCREDIST=0 runp "$P" regenv.exe get RE | tr -d '\r')
+ck "env: a value name with = is skipped" 'printf "%s" "$out" | grep -qx "RE unset"'
+
 # entries that are not Microsoft's and Windows Installer packages: NVIDIA's PhysX System Software (entry physx), a stand-in
 # package built by wixl (tests/redist_physx.wxs) and signed under the test root as NVIDIA Corporation
 ncache=10
@@ -491,14 +505,20 @@ if command -v wixl >/dev/null 2>&1; then
         [ ! -d "$P/drive_c/Program Files (x86)/NVIDIA Corporation" ]'
     P=$T/phx1; phx "$P" physx.msi; rc=$?
     ck "physx: the package is cached as .msi and installed through msiexec" '[ $rc -eq 0 ] && [ -f "$C/physx.x86.msi" ] && grep -q "x86: installed 9.14.0702" "$T/out" &&
-        [ -f "$P/drive_c/Program Files (x86)/NVIDIA Corporation/PhysX/Common/PhysXLoader.dll" ] && lstate "$P" physx installed || cat "$T/out"'
+        [ -f "$P/drive_c/Program Files (x86)/NVIDIA Corporation/PhysX/Common/PhysXLoader.dll" ] && lstate "$P" physx installed || { cat "$T/out"; false; }'
     ck "physx: msiexec wrote its log where the entry says" '[ -s "$P/drive_c/windows/temp/redist-physx_x86.log" ]'
+    # an environment from before the install (a launcher started earlier): the Path is read again once, Path only
+    TITANIA_VCREDIST=0 runp "$P" regenv.exe setuser >/dev/null
+    out=$(TITANIA_VCREDIST=0 runp "$P" regenv.exe load PhysXLoader.dll | tr -d '\r')
+    ck "physx installed but not in this process's PATH: the loader reads the registry's Path again and finds it" \
+        'printf "%s" "$out" | grep -q "^LOADED PhysXLoader.dll" && printf "%s" "$out" | grep -qi "^PATH=C:.windows.system32;C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.\{0,1\}$" || { printf "%s\n" "$out"; false; }'
+    ck "...and a variable the program removed stays removed" 'printf "%s" "$out" | grep -qx "RE_DIR unset"'
     phx "$P" physx.msi; rc=$?
     ck "physx: a second run installs nothing" '[ $rc -eq 0 ] && grep -q "x86: 9.14.0702 is already installed" "$T/out"'
     # the bug: Titania gave every process the fixed PATH C:\windows\system32;C:\windows, so a DLL in a directory an
     # installer added to the system Path (the Environment table) was not found
     out=$(TITANIA_VCREDIST=0 runp "$P" redist_load.exe PhysXLoader.dll)
-    ck "a DLL in a directory of the registry's system Path is found" 'printf "%s" "$out" | grep -qi "^LOADED PhysXLoader.dll native C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.PhysXLoader.dll" || printf "%s\n" "$out"'
+    ck "a DLL in a directory of the registry's system Path is found" 'printf "%s" "$out" | grep -qi "^LOADED PhysXLoader.dll native C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.PhysXLoader.dll" || { printf "%s\n" "$out"; false; }'
     # a program importing PhysXLoader.dll: the foreground install, then the loader finds it through the Path it now has
     P=$T/phx2; oldp "$P"
     out=$(TITANIA_REDIST_URL_PHYSX_X86="file://$S/physx.msi" TITANIA_REDIST_SHA256_PHYSX_X86=- runp "$P" redist_physx.exe)
@@ -506,6 +526,11 @@ if command -v wixl >/dev/null 2>&1; then
         grep -qi "physxloader.dll is not in this prefix: installing NVIDIA.s PhysX System Software now" "$T/err" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
     ncache=11
 else echo "SKIP: physx package tests: msitools (wixl) not installed"; fi
+# --install-redist all leaves out an entry whose needs this Titania cannot install (no failed state for it); curl is
+# missing here, so nothing is downloaded and the others fail quickly
+out=$(PATH=/nonexistent XDG_CACHE_HOME=$T/cache-all "$R" --install-redist all "$T/all" 2>&1)
+ck "all: xna40 is left out with one line, not failed" 'printf "%s" "$out" | grep -q "XNA Framework Redistributable 4.0 is left out: it needs \"dotnet48\"" && [ ! -e "$T/all/redist-xna40.state" ] &&
+    [ -e "$T/all/redist-physx.state" ] || { printf "%s\n" "$out" | tail -5; false; }'
 # xna40 needs the .NET Framework (an entry of its own, not in this Titania yet): said, nothing downloaded
 out=$(TITANIA_REDIST_URL_XNA40_X86="file://$S/missing.msi" "$R" --install-redist xna40 "$T/xna" 2>&1); rc=$?
 ck "xna40: refused before any download while what it needs is not installed" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "it needs \"dotnet48\"" &&
