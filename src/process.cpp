@@ -878,6 +878,80 @@ static void peb_init(void)
     *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) = pp;
 }
 
+/* The environment Windows gives a new logon's programs from the registry: the values of
+ * HKLM\System\CurrentControlSet\Control\Session Manager\Environment, then HKCU\Environment (REG_EXPAND_SZ
+ * expanded). Path is the system's followed by the user's: their directories are appended to PATH when it does
+ * not have them yet (installers put theirs there: the PhysX System Software, SDK tools); other variables are set
+ * when the environment does not have them (what the host passes in wins). Called by a process started from
+ * Linux (a child of a Windows process inherits its parent's block) and after a redistributable install that the
+ * starting program waited for (src/redist.cpp: its directory is in the registry's Path now). Needs a TEB. */
+void tt_registry_environment(void)
+{
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    typedef DWORD (WINAPI *expand_t)(const WCHAR *, WCHAR *, DWORD);
+    auto open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto enumv = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
+    auto close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto expand = (expand_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+    if (!open || !enumv || !close || !expand) return;
+    DWORD saved = tt_get_last_error();
+    static const struct { LONG_PTR root; const char16_t *path; } keys[] = {
+        { (LONG)0x80000002, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment" },
+        { (LONG)0x80000001, u"Environment" },
+    };
+    std::vector<WCHAR> name(16384), data(4096), ex(32768);
+    for (auto &k : keys) {
+        HANDLE h;
+        if (open((HANDLE)k.root, (const WCHAR *)k.path, 0, 0x20019 /* KEY_READ */, &h)) continue;
+        for (DWORD i = 0; i < 4096; i++) {
+            DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
+            LONG r = enumv(h, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
+            if (r == 234 /* ERROR_MORE_DATA */ && data.size() < 32768) { data.resize(32768); i--; continue; }
+            if (r) break;
+            if ((type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) || !nl) continue;
+            name[std::min<size_t>(nl, name.size() - 1)] = 0;
+            data[std::min<size_t>(dl / 2, data.size() - 1)] = 0;
+            const WCHAR *val = data.data();
+            if (type == 2) {
+                DWORD n = expand(data.data(), ex.data(), (DWORD)ex.size());
+                if (!n || n > ex.size()) continue;
+                val = ex.data();
+            }
+            char *n8 = tt_w2u(name.data(), -1), *v8 = tt_w2u(val, -1);
+            if (!strcasecmp(n8, "PATH")) {
+                char *cur = tt_env_get("PATH");
+                std::string path = cur ? cur : "";
+                free(cur);
+                bool changed = false;
+                char *save = NULL;
+                for (char *d = strtok_r(v8, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
+                    if (!*d) continue;
+                    bool have = false;   /* already in PATH (any case, a trailing backslash ignored) */
+                    size_t dn = strlen(d) - (d[strlen(d) - 1] == '\\' ? 1 : 0);
+                    for (size_t s = 0; s <= path.size() && !have;) {
+                        size_t e = path.find(';', s);
+                        if (e == std::string::npos) e = path.size();
+                        size_t pn = e - s - (e > s && path[e - 1] == '\\' ? 1 : 0);
+                        have = pn == dn && !strncasecmp(path.c_str() + s, d, dn);
+                        s = e + 1;
+                    }
+                    if (have) continue;
+                    if (!path.empty() && path.back() != ';') path += ';';
+                    path += d;
+                    changed = true;
+                }
+                if (changed) tt_env_set("PATH", path.c_str());
+            } else if (char *cur = tt_env_get(n8)) free(cur);
+            else tt_env_set(n8, v8);
+            free(n8); free(v8);
+        }
+        close(h);
+    }
+    tt_set_last_error(saved);
+}
+
 static void process_params_fill(void)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
@@ -3037,6 +3111,7 @@ static void *win_main_thread(void *p)
     main_thread = t;
     tt_spawn_child_wait_resume();   /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread */
     tt_seh_init();
+    if (!tt_spawn_info) tt_registry_environment();   /* a child has its parent's block */
     process_params_fill();
     tt_module *m = tt_load_exe(exe_path);
     if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
