@@ -3,3 +3,5 @@ build/
 __pycache__/
 build32/
 deps/
+.claude/worktrees/
+.claude/settings.local.json

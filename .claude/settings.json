@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/build/codepage_tables.inc)",
+      "Read(/build/vk_thunks.inc)",
+      "Read(/build/gl_thunks.inc)",
+      "Read(/build32/codepage_tables.inc)",
+      "Read(/build32/vk_thunks.inc)",
+      "Read(/build32/gl_thunks.inc)",
+      "Read(/src/stub_args.inc)",
+      "Read(/src/icu_exports.inc)",
+      "Read(/src/authroot_*.h)",
+      "Read(/third_party/**)",
+      "Read(/deps/**)"
+    ]
+  }
+}

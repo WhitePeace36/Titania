@@ -134,3 +134,9 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
   CRT-facing tests with `TITANIA_STRICT=1` so unimplemented imports abort.
 - Wide ctype (`isw*`) is Unicode on Windows independent of the locale; case mapping
   (`tow*`) in the "C" locale is ASCII-only.
+
+## Reading code
+- Generated or vendored, never read (`.claude/settings.json` denies them): `build*/codepage_tables.inc`
+  (gen/gen_codepages.py), `build*/vk_thunks.inc` (gen/gen_vulkan.py, gen_vulkan32.py), `build*/gl_thunks.inc`
+  (gen/gen_opengl.py), `src/stub_args.inc` (gen/gen_stub_args.py), `src/icu_exports.inc` (gen/gen_icu.py),
+  `src/authroot_*.h` (gen/gen_authroot.py), `third_party/`, `deps/`; grep them instead.
