@@ -1028,11 +1028,30 @@ static void test_net_assemblies(void)
     CHECKR(MsiDatabaseCommit(db), 0);
     MsiCloseHandle(db);
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-    CHECKR(MsiInstallProductA(pkg, NULL), 0);
     static const char *const gac[] = {
         "C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4\\v4.0_1.2.3.0__842cf8be1de50553\\TtNet4.dll",
         "C:\\windows\\assembly\\GAC_MSIL\\TtNet2\\2.0.0.0__842cf8be1de50553\\TtNet2.dll",
         "C:\\windows\\Microsoft.NET\\assembly\\GAC_32\\TtNet32\\v4.0_4.0.0.0__842cf8be1de50553\\TtNet32.dll" };
+    /* Bug (review 75 F10): a file of the same assembly identity in the cache was replaced whatever its file version.
+     * As the cache does: a file with a higher version stays (here a copy of system32's mscoree.dll, 10.0, against the
+     * package's unversioned one), one with an equal (no) version is replaced */
+    char sysdir[MAX_PATH], held[MAX_PATH];
+    GetSystemDirectoryA(sysdir, MAX_PATH);
+    snprintf(held, sizeof held, "%s\\mscoree.dll", sysdir);
+    CreateDirectoryA("C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4", NULL);
+    CreateDirectoryA("C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4\\v4.0_1.2.3.0__842cf8be1de50553", NULL);
+    CHECK(CopyFileA(held, gac[0], FALSE));
+    CreateDirectoryA("C:\\windows\\assembly\\GAC_MSIL\\TtNet2", NULL);
+    CreateDirectoryA("C:\\windows\\assembly\\GAC_MSIL\\TtNet2\\2.0.0.0__842cf8be1de50553", NULL);
+    HANDLE old = CreateFileA(gac[1], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w;
+    if (old != INVALID_HANDLE_VALUE) { WriteFile(old, "old unversioned", 15, &w, NULL); CloseHandle(old); }
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    DWORD vh = 0;
+    CHECK(GetFileVersionInfoSizeA(gac[0], &vh) > 0);   /* the higher version stayed */
+    HANDLE nf = CreateFileA(gac[1], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(nf != INVALID_HANDLE_VALUE && GetFileSize(nf, NULL) != 15);   /* the equal one was replaced */
+    if (nf != INVALID_HANDLE_VALUE) CloseHandle(nf);
     for (int i = 0; i < 3; i++) {
         if (!exists(gac[i])) printf("  missing %s\n", gac[i]);
         CHECK(exists(gac[i]));

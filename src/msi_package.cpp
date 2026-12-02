@@ -1060,11 +1060,19 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
                 continue;
             }
             make_dirs(dir);
-            for (auto &f : files)
+            for (auto &f : files) {
+                /* review 75 F10: as the assembly cache does, a file of the same identity that is there already stays
+                 * when its file version is higher (a serviced assembly against an older package) */
+                if (file_exists(f.first) && file_exists(dir + f.second) && file_version(dir + f.second) > file_version(f.first)) {
+                    p->log("Assembly %s: %s%s has a higher file version: kept", u8(name).c_str(), u8(dir).c_str(), u8(f.second).c_str());
+                    k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(f.first));
+                    continue;
+                }
                 if (file_exists(f.first) && !move(wc(f.first), wc(dir + f.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
                     p->log("Assembly %s: cannot move %s into the assembly cache", u8(name).c_str(), u8(f.first).c_str());
                     return (UINT)E_FUNCTION_FAILED;
                 }
+            }
             p->log("Assembly %s installed into %s", u8(name).c_str(), u8(dir).c_str());
         }
         return (UINT)ERROR_SUCCESS;
