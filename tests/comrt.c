@@ -1170,6 +1170,8 @@ static void test_ole_tls(void)
     if (t) CloseHandle(t);
     CHECK(bad == 0);
     CHECK((o->flags & 0x180) == 0x80);   /* another thread's apartment does not touch this one */
+}
+
 /* RoGetParameterizedTypeInstanceIID: the .NET Framework's clr.dll imports it (delay-loaded); while it was
  * missing every .NET program started with a "procedure could not be found" message box. The IIDs are the
  * ones Windows' headers list for these instances. */
