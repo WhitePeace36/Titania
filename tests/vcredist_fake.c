@@ -7,6 +7,12 @@
  *   vc2010.<arch>         10.0\VC\VCRedist\<arch>, msvcr100/msvcp100/mfc100; wants /q /norestart
  *   vc2005/vc2008.<arch>  the Microsoft.VC80/VC90.CRT and .MFC side-by-side assemblies in C:\windows\winsxs with their
  *                         manifests in winsxs\Manifests; vc2008 wants /q, vc2005 /q:a /c:"msiexec /i vcredist.msi /qn"
+ *   msxml4.x86            MSXML 4.0 SP3: the Updates\MSXML4SP3\Q2758694 key, msxml4.dll/msxml4r.dll in SysWOW64, the
+ *                         Microsoft.MSXML2 assembly in winsxs and the DOMDocument40 class (InprocServer32
+ *                         C:\windows\SysWOW64\msxml4.dll, or MSXML4FAKE_SERVER); wants /qn /norestart.
+ *                         MSXML4FAKE_VIEW32=1 writes the keys where a registry with WOW64 views keeps a 32-bit
+ *                         installer's (Software\Wow6432Node, Software\Classes\Wow6432Node); MSXML4FAKE_NOCOM=1 leaves
+ *                         the class out
  * The DLLs are copies of VCFAKE_DLL (a Windows path) when that is set, else of this program.
  *   directx_Jun2010_redist.x86.exe  the DirectX June 2010 package (a WEXTRACT archive): wants /Q /T:<dir> /C and puts
  *                         itself into <dir> as DXSETUP.exe; that one wants /silent and puts d3dx9_43, d3dx10_43,
@@ -22,6 +28,54 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static int msxml4(int argc, char **argv)
+{
+    char cl[1024] = "", src[MAX_PATH], self[MAX_PATH], ev[16];
+    int qn = 0, norestart = 0;
+    for (int i = 1; i < argc; i++) {
+        qn |= !strcmp(argv[i], "/qn"); norestart |= !strcmp(argv[i], "/norestart");
+        strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " ");
+    }
+    FILE *f = fopen("C:\\msxml4fake_x86.txt", "a");
+    if (f) { fprintf(f, "%s\n", cl); fclose(f); }
+    if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
+    if (!qn || !norestart) return 87;
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    if (!GetEnvironmentVariableA("VCFAKE_DLL", src, sizeof src)) strcpy(src, self);
+    int v32 = GetEnvironmentVariableA("MSXML4FAKE_VIEW32", ev, sizeof ev) > 0;
+    HKEY k;
+    DWORD one = 1;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, v32 ? "SOFTWARE\\Wow6432Node\\Microsoft\\Updates\\MSXML4SP3\\Q2758694" : "SOFTWARE\\Microsoft\\Updates\\MSXML4SP3\\Q2758694",
+                        0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1603;
+    RegSetValueExA(k, "IsInstalled", 0, REG_DWORD, (BYTE *)&one, 4);
+    RegCloseKey(k);
+    if (!CopyFileA(src, "C:\\windows\\SysWOW64\\msxml4.dll", FALSE) || !CopyFileA(src, "C:\\windows\\SysWOW64\\msxml4r.dll", FALSE)) return 1603;
+    if (!GetEnvironmentVariableA("MSXML4FAKE_NOCOM", ev, sizeof ev)) {
+        char server[MAX_PATH] = "C:\\windows\\SysWOW64\\msxml4.dll";
+        GetEnvironmentVariableA("MSXML4FAKE_SERVER", server, sizeof server);
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, v32 ? "SOFTWARE\\Classes\\Wow6432Node\\CLSID\\{88D969C0-F192-11D4-A65F-0040963251E5}\\InProcServer32"
+                                                    : "SOFTWARE\\Classes\\CLSID\\{88D969C0-F192-11D4-A65F-0040963251E5}\\InProcServer32",
+                            0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1603;
+        RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)server, (DWORD)strlen(server) + 1);
+        RegSetValueExA(k, "ThreadingModel", 0, REG_SZ, (BYTE *)"Both", 5);
+        RegCloseKey(k);
+    }
+    static const char key[] = "x86_microsoft.msxml2_6bd6b9abf345378f_4.30.2117.0_none_398a798074910135";
+    char p[MAX_PATH];
+    CreateDirectoryA("C:\\windows\\winsxs", NULL); CreateDirectoryA("C:\\windows\\winsxs\\Manifests", NULL);
+    snprintf(p, sizeof p, "C:\\windows\\winsxs\\%s", key);
+    CreateDirectoryA(p, NULL);
+    snprintf(p, sizeof p, "C:\\windows\\winsxs\\%s\\msxml4.dll", key);
+    if (!CopyFileA(src, p, FALSE)) return 1603;
+    snprintf(p, sizeof p, "C:\\windows\\winsxs\\Manifests\\%s.manifest", key);
+    if (!(f = fopen(p, "w"))) return 1603;
+    fprintf(f, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+               "<assemblyIdentity type=\"win32\" name=\"Microsoft.MSXML2\" version=\"4.30.2117.0\" processorArchitecture=\"x86\" publicKeyToken=\"6bd6b9abf345378f\"/>"
+               "<file name=\"msxml4.dll\"/></assembly>\n");
+    fclose(f);
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -71,6 +125,7 @@ int main(int argc, char **argv)
         return 0;
     }
     const char *arch = strstr(base, "x86") ? "x86" : "x64";
+    if (!strncmp(base, "msxml4", 6)) return msxml4(argc, argv);
     int year = !strncmp(base, "vc20", 4) ? atoi(base + 2) : 2015;
     int ver = year == 2005 ? 80 : year == 2008 ? 90 : year == 2010 ? 100 : year == 2012 ? 110 : year == 2013 ? 120 : 140;
     int install = 0, quiet = 0, norestart = 0, q = 0, qa = 0, cmsi = 0;

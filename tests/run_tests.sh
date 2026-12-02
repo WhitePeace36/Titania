@@ -92,6 +92,9 @@ run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLO
 # installers (cached in ~/.cache/titania/redist) and MSVC-ABI C++ on Microsoft's msvcp140/vcruntime140
 run "anticheat (Proton EasyAntiCheat/BattlEye runtimes with stand-ins: off by default, opt-in rule, runtime discovery, launchers, EOS bootstrapper)" "ANTICHEAT SH OK" sh ../../tests/anticheat.sh "$PWD/$B"
 run "sxs (side-by-side assemblies: winsxs lookup with publisher policy, private assemblies, a DLL's own manifest, FindActCtxSectionString; fixtures)" "SXS OK" sh ../../tests/sxs.sh "$PWD/$B"
+if [ "$B" = build32 ]; then   # MSXML 4.0 is 32-bit only
+    run "redist msxml (MSXML 4.0 SP3 entry: install checks in both registry views, COM class/ProgID/LoadLibrary triggers, installed server before the builtin; fixtures)" "REDIST MSXML OK" sh ../../tests/redist_msxml.sh "$PWD/$B" "$PWD/build"
+fi
 if [ "$B" = build ]; then
     run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
