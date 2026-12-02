@@ -589,7 +589,8 @@ bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint
             len = rd16(pool.data() + (i + 1) * 4) | (uint32_t)rd16(pool.data() + (i + 1) * 4 + 2) << 16;
             i += 2;
         } else i++;
-        if (off + len > data.size()) return false;
+        /* Bug (i386): off + len wrapped for a long-string length near 4 GiB and std::string aborted */
+        if (len > data.size() - off) return false;
         strings.push_back(cp_decode(std::string((const char *)data.data() + off, len), codepage));
         off += len;
     }
