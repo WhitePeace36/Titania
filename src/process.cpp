@@ -748,6 +748,23 @@ static void split_command_line(const char *cl)
     tt_argv = ((char**)calloc(out.size() + 1, sizeof(char *)));
     for (size_t i = 0; i < out.size(); i++) tt_argv[i] = out[i];
 }
+/* The variables WOW64 gives a process of its own bitness, whatever the parent passed (Windows sets them at
+ * process start): a 32-bit program sees ProgramFiles and CommonProgramFiles in Program Files (x86) and
+ * PROCESSOR_ARCHITECTURE x86 with PROCESSOR_ARCHITEW6432 AMD64; a 64-bit one the 64-bit folders and AMD64.
+ * ProgramW6432, CommonProgramW6432 and the (x86) names are the same for both. 32-bit installers put their
+ * files where these point (EdgeUpdate in Program Files (x86)\Microsoft). */
+static void wow64_environment(void)
+{
+    const bool w32 = sizeof(void *) == 4;
+    tt_env_set("ProgramFiles", w32 ? "C:\\Program Files (x86)" : "C:\\Program Files");
+    tt_env_set("CommonProgramFiles", w32 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files");
+    tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
+    tt_env_set("CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files");
+    tt_env_set("ProgramW6432", "C:\\Program Files");
+    tt_env_set("CommonProgramW6432", "C:\\Program Files\\Common Files");
+    tt_env_set("PROCESSOR_ARCHITECTURE", w32 ? "x86" : "AMD64");
+    tt_env_set("PROCESSOR_ARCHITEW6432", w32 ? "AMD64" : nullptr);
+}
 /* a process started by CreateProcess: the parent's environment block replaces the host's, and the
  * command line is exactly what the parent passed */
 static void spawn_environment(void)
@@ -771,6 +788,7 @@ static void spawn_environment(void)
     memcpy(tt_cmdline_w, c, (tt_spawn_info->cmdline_chars + 1) * 2);
     tt_cmdline_a = tt_w2u(tt_cmdline_w, -1);
     split_command_line(tt_cmdline_a);
+    wow64_environment();
 }
 
 void tt_init_environment(int argc, char **argv, const char *exe_unix)
@@ -794,9 +812,8 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     tt_env_set("PATH", "C:\\windows\\system32;C:\\windows");
     tt_env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     tt_env_set("OS", "Windows_NT");
-    tt_env_set("PROCESSOR_ARCHITECTURE", "AMD64");
     snprintf(buf, sizeof buf, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
-    tt_env_set("ProgramFiles", "C:\\Program Files"); tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
+    wow64_environment();
     tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
     tt_env_set("PUBLIC", "C:\\users\\Public");
     tt_env_set("USERNAME", u); tt_env_set("COMPUTERNAME", "TITANIA");

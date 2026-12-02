@@ -276,6 +276,8 @@ static const char *shell_folder_name(int csidl, bool *common)
 /* def: the default location (SHGFP_TYPE_DEFAULT), not a redirection in User Shell Folders */
 static bool folder_path(int csidl, char *out, size_t n, bool def = false)
 {
+    /* a 32-bit program on 64-bit Windows (WOW64) gets the (x86) folders for the plain CSIDLs */
+#define PF_NATIVE (sizeof(void *) == 4 ? "C:\\Program Files (x86)" : "C:\\Program Files")
     static const struct { int id; const char *base, *sub; } map[] = {
         { 0x00, "USERPROFILE", "\\Desktop" },                                       /* CSIDL_DESKTOP */
         { 0x10, "USERPROFILE", "\\Desktop" },                                       /* CSIDL_DESKTOPDIRECTORY */
@@ -304,13 +306,13 @@ static bool folder_path(int csidl, char *out, size_t n, bool def = false)
         { 0x23, "C:\\ProgramData", "" },                                            /* CSIDL_COMMON_APPDATA */
         { 0x24, "C:\\windows", "" },                                                /* CSIDL_WINDOWS */
         { 0x25, "C:\\windows", "\\system32" },                                      /* CSIDL_SYSTEM */
-        { 0x29, "C:\\windows", "\\system32" },                                      /* CSIDL_SYSTEMX86 */
-        { 0x26, "C:\\Program Files", "" },                                          /* CSIDL_PROGRAM_FILES */
-        { 0x2A, "C:\\Program Files", "" },                                          /* CSIDL_PROGRAM_FILESX86 */
+        { 0x29, "C:\\windows", "\\SysWOW64" },                                      /* CSIDL_SYSTEMX86 (64-bit Windows: both bitnesses) */
+        { 0x26, PF_NATIVE, "" },                                                    /* CSIDL_PROGRAM_FILES (WOW64: the (x86) one) */
+        { 0x2A, "C:\\Program Files (x86)", "" },                                    /* CSIDL_PROGRAM_FILESX86 */
         { 0x27, "USERPROFILE", "\\Pictures" },                                      /* CSIDL_MYPICTURES */
         { 0x28, "USERPROFILE", "" },                                                /* CSIDL_PROFILE */
-        { 0x2B, "C:\\Program Files", "\\Common Files" },                            /* CSIDL_PROGRAM_FILES_COMMON */
-        { 0x2C, "C:\\Program Files", "\\Common Files" },                            /* CSIDL_PROGRAM_FILES_COMMONX86 */
+        { 0x2B, PF_NATIVE, "\\Common Files" },                                      /* CSIDL_PROGRAM_FILES_COMMON */
+        { 0x2C, "C:\\Program Files (x86)", "\\Common Files" },                      /* CSIDL_PROGRAM_FILES_COMMONX86 */
         { 0x2D, "C:\\ProgramData", "\\Microsoft\\Windows\\Templates" },             /* CSIDL_COMMON_TEMPLATES */
         { 0x2E, "C:\\users\\Public", "\\Documents" },                              /* CSIDL_COMMON_DOCUMENTS */
         { 0x2F, "C:\\ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },   /* CSIDL_COMMON_ADMINTOOLS */
@@ -380,7 +382,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     case 0x374DE290:                                                                     /* Downloads */
         if (!shell_folder_value(false, "{374DE290-123F-4565-9164-39C4925E467B}", p, sizeof p)) snprintf(p, sizeof p, "%s\\Downloads", up);
         ensure_dir(p); break;
-    case 0x905E63B6: snprintf(p, sizeof p, "C:\\Program Files"); break;
+    case 0x905E63B6: snprintf(p, sizeof p, "%s", PF_NATIVE); break;
     case 0xF38BF404: snprintf(p, sizeof p, "C:\\windows"); break;
     case 0x1AC14E77: snprintf(p, sizeof p, "C:\\windows\\system32"); break;
     case 0x33E28130: folder_path(0x27, p, sizeof p); ensure_dir(p); break;              /* Pictures */
@@ -393,10 +395,10 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
             { 0xBCBD3057, 0xCA5C, 0x4622, -1, "LOCALAPPDATA\\Programs\\Common" },        /* UserProgramFilesCommon */
             { 0x905E63B6, 0xC1BF, 0x494E, 0x26, NULL },   /* ProgramFiles */
             { 0x7C5A40EF, 0xA0FB, 0x4BFC, 0x2A, NULL },   /* ProgramFilesX86 */
-            { 0x6D809377, 0x6AF0, 0x444B, 0x26, NULL },   /* ProgramFilesX64 */
+            { 0x6D809377, 0x6AF0, 0x444B, -1, "C:\\Program Files" },                  /* ProgramFilesX64 */
             { 0xF7F1ED05, 0x9F6D, 0x47A2, 0x2B, NULL },   /* ProgramFilesCommon */
             { 0xDE974D24, 0xD9C6, 0x4D3E, 0x2C, NULL },   /* ProgramFilesCommonX86 */
-            { 0x6365D5A7, 0x0F0D, 0x45E5, 0x2B, NULL },   /* ProgramFilesCommonX64 */
+            { 0x6365D5A7, 0x0F0D, 0x45E5, -1, "C:\\Program Files\\Common Files" },   /* ProgramFilesCommonX64 */
             { 0xF38BF404, 0x1D43, 0x42F2, 0x24, NULL },   /* Windows */
             { 0x1AC14E77, 0x02E7, 0x4E5D, 0x25, NULL },   /* System */
             { 0xD65231B0, 0xB2F1, 0x4857, -1, "C:\\windows\\SysWOW64" },              /* SystemX86 */

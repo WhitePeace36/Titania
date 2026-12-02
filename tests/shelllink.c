@@ -434,7 +434,9 @@ static void test_foreign(void)
     CHECK(IShellLinkW_GetPath(sl, s, MAX_PATH, NULL, SLGP_RAWPATH) == S_OK && !wcscmp(s, L"%ProgramFiles%\\App\\app.exe"));
     IShellLinkA *a;
     IShellLinkW_QueryInterface(sl, &IID_IShellLinkA, (void **)&a);
-    CHECK(IShellLinkA_GetPath(a, sa, MAX_PATH, NULL, 0) == S_OK && !_stricmp(sa, "C:\\Program Files\\App\\app.exe"));
+    char pfa[MAX_PATH];   /* a 32-bit program's %ProgramFiles% is Program Files (x86), as under WOW64 */
+    ExpandEnvironmentStringsA("%ProgramFiles%\\App\\app.exe", pfa, MAX_PATH);
+    CHECK(IShellLinkA_GetPath(a, sa, MAX_PATH, NULL, 0) == S_OK && !_stricmp(sa, pfa));
     IShellLinkA_Release(a);
     IShellLinkW_Release(sl);
 
