@@ -297,20 +297,32 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
     extern DWORD tt_spawn_pid(HANDLE h);
     auto pid_of = [](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)tt_spawn_pid(p); };
     pid_t spid = pid_of(sp), tpid = pid_of(tp), me = getpid();
-    if (!spid || (!tpid && dst)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!dst && !(opts & 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!spid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    /* a NULL target handle is allowed (Windows, Wine's om.c): the duplicate is made but its value is
+     * not returned. In our own process it would be unreachable, so it is not made at all. B1: every
+     * write through dst below is guarded (the pseudo-handle branch wrote through NULL) */
     if (dst) *dst = NULL;
     /* pseudo handles (current process/thread/tokens: -1 ... -6) name the caller's own objects, whatever
      * the source process is (Windows; Wine's server resolves them against the calling thread) */
     if ((uintptr_t)src >= (uintptr_t)(LONG_PTR)-6) spid = me;
     bool close_src = opts & 1;
     DWORD err = 0;
+    /* DUPLICATE_CLOSE_SOURCE closes a handle of ours even when the duplication fails (Windows) */
+    auto fail = [&](DWORD e) -> BOOL {
+        if (close_src && spid == me && (uintptr_t)src < (uintptr_t)(LONG_PTR)-6) tt_handle_close(src);
+        tt_set_last_error(e);
+        return FALSE;
+    };
+    /* no target process: only closing, with no target handle (a NULL one: the close-only form) */
+    if (!tpid && (tp || dst || !close_src)) return fail(ERROR_INVALID_HANDLE);
 
     /* the object: ours, or pulled out of the source process */
     tt_object *o = NULL; DWORD granted = 0;
     bool pseudo_self = src == (HANDLE)(LONG_PTR)-1;
     if (spid == me) {
         if (pseudo_self) {   /* the current-process pseudo handle duplicates into a real handle */
+            /* nothing to make for ourselves, and a pseudo handle is never closed */
+            if (!dst && (tpid == me || !tpid)) return TRUE;
             extern HANDLE tt_spawn_open(DWORD pid);
             HANDLE self = tt_spawn_open((DWORD)me);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -321,13 +333,13 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
             uint32_t v = tt_hbroker_put(tpid, self, want, inherit, &err);
             tt_handle_close(self);
             if (!v) { tt_set_last_error(err); return FALSE; }
-            *dst = (HANDLE)(uintptr_t)v;
+            if (dst) *dst = (HANDLE)(uintptr_t)v;
             return TRUE;
         }
         o = tt_handle_get(src, 0);
-        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* (nothing to close) */
         granted = tt_handle_access(src);
-    } else if (!dst) {   /* only close it, over there */
+    } else if (!tpid) {   /* only close it, over there */
         if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) { tt_set_last_error(err); return FALSE; }
         return TRUE;
     } else {
@@ -336,22 +348,22 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
         close_src = false;   /* done over there */
     }
     DWORD want;
-    if (!dup_access(o, granted, access, opts, &want)) { tt_object_release(o); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!dup_access(o, granted, access, opts, &want)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
 
-    if (!dst) tt_object_release(o);
+    if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
         *dst = tt_handle_alloc(o);
-        if (!*dst) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!*dst) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         if (inherit) tt_handle_set_flags(*dst, 1, 1);
         if (want) tt_handle_set_access(*dst, want);
     } else {   /* into another process: through a temporary handle of ours */
         HANDLE tmp = tt_handle_alloc(o);
-        if (!tmp) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         if (want) tt_handle_set_access(tmp, want);
         uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
         tt_handle_close(tmp);
-        if (!v) { tt_set_last_error(err); return FALSE; }
-        *dst = (HANDLE)(uintptr_t)v;
+        if (!v) return fail(err);
+        if (dst) *dst = (HANDLE)(uintptr_t)v;
     }
     if (close_src) tt_handle_close(src);
     return TRUE;

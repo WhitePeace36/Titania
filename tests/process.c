@@ -2296,6 +2296,67 @@ static void test_child_thread(void)
     }
 }
 
+/* B1: DuplicateHandle with a NULL target handle. Windows makes the duplicate and does not return it
+ * (Wine's ntdll om.c: NtDuplicateObject(self, self, self, NULL, ...) == 0). Bug: the current-process
+ * pseudo handle with DUPLICATE_CLOSE_SOURCE wrote the new handle through NULL (crash); without
+ * DUPLICATE_CLOSE_SOURCE a NULL target failed with ERROR_INVALID_PARAMETER */
+static void test_dup_null_target(void)
+{
+    HANDLE self_p = GetCurrentProcess();
+    SetLastError(0xdead);
+    CHECK(DuplicateHandle(self_p, self_p, self_p, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
+    CHECK(DuplicateHandle(self_p, self_p, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
+    CHECK(DuplicateHandle(self_p, self_p, self_p, NULL, PROCESS_ALL_ACCESS, FALSE, 0));
+    CHECK(DuplicateHandle(self_p, GetCurrentThread(), self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(GetCurrentProcessId() == GetProcessId(self_p));   /* the pseudo handle still works */
+    /* a real handle, no flags: the source stays open */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD info = 0;
+    CHECK(ev && DuplicateHandle(self_p, ev, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(GetHandleInformation(ev, &info));
+    /* DUPLICATE_CLOSE_SOURCE: closed */
+    CHECK(DuplicateHandle(self_p, ev, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
+    SetLastError(0);
+    CHECK(!GetHandleInformation(ev, &info) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* no target process: only closing works */
+    ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(!DuplicateHandle(self_p, ev, NULL, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(GetHandleInformation(ev, &info));
+    HANDLE out = (HANDLE)0x1234;
+    SetLastError(0);
+    CHECK(!DuplicateHandle(self_p, ev, NULL, &out, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(DuplicateHandle(self_p, ev, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
+    CHECK(!GetHandleInformation(ev, &info));
+    /* DUPLICATE_CLOSE_SOURCE closes the source even when the duplication fails (Windows; bug: it stayed open) */
+    ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(ev && !DuplicateHandle(self_p, ev, (HANDLE)0xdead0, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(!GetHandleInformation(ev, &info) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE rw = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), ro = NULL, w2 = (HANDLE)0x1234;
+    CHECK(rw && DuplicateHandle(self_p, rw, self_p, &ro, FILE_MAP_READ, FALSE, 0));
+    SetLastError(0);
+    CHECK(!DuplicateHandle(self_p, ro, self_p, &w2, FILE_MAP_WRITE, FALSE, DUPLICATE_CLOSE_SOURCE) && GetLastError() == ERROR_ACCESS_DENIED && !w2);
+    CHECK(!GetHandleInformation(ro, &info));
+    CloseHandle(rw);
+    /* an invalid source still fails */
+    SetLastError(0);
+    CHECK(!DuplicateHandle(self_p, (HANDLE)0xdead0, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* into another process: made there, the value is not returned (bug: the pseudo handle wrote through NULL) */
+    PROCESS_INFORMATION pi;
+    CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+    CHECK(DuplicateHandle(self_p, self_p, pi.hProcess, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
+    CHECK(DuplicateHandle(self_p, self_p, pi.hProcess, NULL, SYNCHRONIZE, FALSE, 0));
+    ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(DuplicateHandle(self_p, ev, pi.hProcess, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
+    CHECK(!GetHandleInformation(ev, &info));
+    CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
@@ -2350,7 +2411,13 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS NTQIP FAIL\n" : "PROCESS NTQIP OK\n");
         return fails;
     }
+    if (argc > 1 && !wcscmp(argv[1], L"dupnull")) {   /* this test alone */
+        test_dup_null_target();
+        printf(fails ? "PROCESS DUPNULL FAIL\n" : "PROCESS DUPNULL OK\n");
+        return fails;
+    }
     test_ntqip_other();
+    test_dup_null_target();
     PROCESS_INFORMATION pi; DWORD code = 0;
 
     /* stdout through a pipe, an explicit environment block, a working directory, a 32-bit exit code */
