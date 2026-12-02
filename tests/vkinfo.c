@@ -118,9 +118,68 @@ static void test_calibration(VkInstance inst, VkPhysicalDevice pd, const char *n
     }
     destroy(device, NULL);
 }
+/* Many threads look up commands at the same moment, the process's first lookups: every thread finds every one
+ * (bug C2: the name table was sorted in place on first use behind a plain flag, so threads that came together
+ * sorted it at once and lost entries, or searched it half sorted) */
+#define GIPA_THREADS 16
+static HANDLE gipa_go; static volatile LONG gipa_missing;
+static const char *const gipa_names[] = { "vkCreateInstance", "vkEnumerateInstanceVersion", "vkEnumerateInstanceExtensionProperties", "vkEnumerateInstanceLayerProperties" };
+static DWORD WINAPI gipa_thread(void *arg)
+{
+    (void)arg;
+    WaitForSingleObject(gipa_go, INFINITE);
+    for (int r = 0; r < 50; r++)
+        for (unsigned i = 0; i < sizeof gipa_names / sizeof *gipa_names; i++)
+            if (!gipa(NULL, gipa_names[i])) InterlockedIncrement(&gipa_missing);
+    return 0;
+}
+static void test_gipa_race(void)
+{
+    gipa_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    gipa(NULL, "vkGetInstanceProcAddr");   /* loads the host loader (no table lookup) */
+    HANDLE th[GIPA_THREADS];
+    for (int t = 0; t < GIPA_THREADS; t++) th[t] = CreateThread(NULL, 0, gipa_thread, NULL, 0, NULL);
+    Sleep(50); SetEvent(gipa_go);
+    WaitForMultipleObjects(GIPA_THREADS, th, TRUE, INFINITE);
+    for (int t = 0; t < GIPA_THREADS; t++) CloseHandle(th[t]);
+    CloseHandle(gipa_go);
+    printf("concurrent first lookups: %ld missing\n", (long)gipa_missing);
+    CHECKT(gipa_missing == 0);
+}
+
+/* vkinfo.exe suspend-init: SuspendThread stops a thread while it runs a static's first initialisation (the
+ * process's first command lookup sorts the thunk table), then the suspender needs the same static. It must get
+ * it (bug C2 review M1: the initialising thread held the static's guard while parked, the suspender waited for
+ * it forever; a garbage collector or profiler does exactly this) */
+static volatile LONG si_started, si_first;
+static DWORD WINAPI si_init_thread(void *arg) { (void)arg; InterlockedExchange(&si_started, 1); si_first = gipa(NULL, "vkCreateInstance") != NULL; return 0; }
+static DWORD WINAPI si_user_thread(void *arg) { (void)arg; return gipa(NULL, "vkEnumerateInstanceVersion") != NULL; }
+static int test_suspend_in_init(void)
+{
+    gipa(NULL, "vkGetInstanceProcAddr");   /* the host loader is loaded; the table is not sorted yet */
+    HANDLE t = CreateThread(NULL, 0, si_init_thread, NULL, 0, NULL);
+    while (!si_started) YieldProcessor();
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < 100);   /* into the sort (~1 ms) */
+    DWORD prev = SuspendThread(t);
+    CHECKT(prev == 0);
+    HANDLE u = CreateThread(NULL, 0, si_user_thread, NULL, 0, NULL);   /* the suspender's own lookup */
+    DWORD w = WaitForSingleObject(u, 5000);
+    printf("lookup while the initialising thread is suspended: %s\n", w == WAIT_OBJECT_0 ? "done" : "blocked");
+    CHECKT(w == WAIT_OBJECT_0);
+    DWORD ok = 0; GetExitCodeThread(u, &ok); if (w == WAIT_OBJECT_0) CHECKT(ok == 1);
+    ResumeThread(t);
+    CHECKT(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && si_first == 1);
+    CHECKT(WaitForSingleObject(u, 5000) == WAIT_OBJECT_0);
+    printf("%s\n", !fails ? "VKINFO SUSPEND OK" : "VKINFO SUSPEND FAIL");
+    return fails;
+}
+
 int main(int argc, char **argv) {
     resume_mode = argc > 1 && !strcmp(argv[1], "resume");
     if (!vk_init()) return 1;
+    if (argc > 1 && !strcmp(argv[1], "suspend-init")) return test_suspend_in_init();
+    test_gipa_race();
     LOAD(NULL, vkEnumerateInstanceVersion); LOAD(NULL, vkEnumerateInstanceExtensionProperties); LOAD(NULL, vkCreateInstance);
     uint32_t v = 0; vkEnumerateInstanceVersion(&v);
     printf("instance version %u.%u.%u\n", VK_VERSION_MAJOR(v), VK_VERSION_MINOR(v), VK_VERSION_PATCH(v));

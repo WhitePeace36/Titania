@@ -58,16 +58,19 @@ static bool vk_load(void)
     return host_gipa != NULL;
 }
 
+/* the thunk table sorted by name, made once: concurrent first lookups wait for it (bug: an unguarded "ready" flag
+ * let a second thread search the array while the first was still sorting it in place) */
+static const tt_vk_func *const *sorted_funcs(void)
+{
+    static const tt_vk_func *sorted[TT_VK_NFUNCS];
+    for (int i = 0; i < TT_VK_NFUNCS; i++) sorted[i] = &tt_vk_funcs[i];
+    for (int i = 1; i < TT_VK_NFUNCS; i++) { const tt_vk_func *k = sorted[i]; int j = i - 1; while (j >= 0 && strcmp(sorted[j]->name, k->name) > 0) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = k; }
+    return sorted;
+}
 static const tt_vk_func *find_func(const char *name)
 {
     int lo = 0, hi = TT_VK_NFUNCS - 1;
-    static const tt_vk_func *sorted[TT_VK_NFUNCS];
-    static int ready;
-    if (!ready) {
-        for (int i = 0; i < TT_VK_NFUNCS; i++) sorted[i] = &tt_vk_funcs[i];
-        for (int i = 1; i < TT_VK_NFUNCS; i++) { const tt_vk_func *k = sorted[i]; int j = i - 1; while (j >= 0 && strcmp(sorted[j]->name, k->name) > 0) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = k; }
-        ready = 1;
-    }
+    static const tt_vk_func *const *const sorted = sorted_funcs();
     while (lo <= hi) { int mid = (lo + hi) / 2, c = strcmp(name, sorted[mid]->name); if (!c) return sorted[mid]; if (c < 0) hi = mid - 1; else lo = mid + 1; }
     return NULL;
 }

@@ -151,8 +151,7 @@ void on_winch(int) { resized = 1; }
 void ensure_winch()
 {
     static bool done;
-    if (done) return;
-    done = true;
+    if (__atomic_exchange_n(&done, true, __ATOMIC_RELAXED)) return;
     struct sigaction sa = {};
     sa.sa_handler = on_winch;
     sa.sa_flags = SA_RESTART;
