@@ -2250,7 +2250,14 @@ static BOOL CALLBACK mbc_child(HWND c, LPARAM lp)
 static DWORD WINAPI mbc_driver(void *p)
 {
     HWND d = NULL;
-    for (int i = 0; i < 500 && !(d = FindWindowW(NULL, mbc.caption)); i++) Sleep(10);
+    /* the box once it is on screen: DialogBox shows it after WM_INITDIALOG, with all its controls. (Bug in this test:
+     * FindWindow finds the dialog while DialogBox is still creating it, before its controls exist; the check box was
+     * not ticked, nothing was stored, and the next call, expected to show no box, blocked for good.) */
+    for (int i = 0; i < 1000; i++) {
+        if ((d = FindWindowW(NULL, mbc.caption)) && IsWindowVisible(d)) break;
+        d = NULL;
+        Sleep(10);
+    }
     if (!d) return 0;
     mbc.seen = TRUE;
     mbc_checkbox = NULL;
