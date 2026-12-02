@@ -75,7 +75,8 @@ fontconfig, libxml2 (2.9 or newer), libxslt, libpng, OpenSSL 3, ICU (74 or newer
 (libcurl and libxslt only as headers: they are loaded at run time), plus the glvnd GL and EGL
 headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come from them). Optional at
 build time: HarfBuzz (Uniscribe and DirectWrite shaping) and FFmpeg (Media
-Foundation decoding). Vulkan headers are vendored.
+Foundation decoding). Vulkan headers are vendored. stdole2.tlb is checked in (`src/typelib/`); after a change to
+`src/typelib/stdole2.idl`, `make stdole2-tlb` remakes it with widl (mingw-w64-tools' or Wine's).
 
 ```sh
 # Arch

@@ -9,14 +9,27 @@
  * system32\mscoree.dll). The stub carries the builtin's version resource and nothing else; the
  * loader never maps it as code (tt_builtin_stub_file) but serves the builtin, or treats the DLL
  * as missing while the builtin is not available.
+ *
+ * OS data files: stdole2.tlb, the OLE Automation type library ({00020430-0000-0000-C000-000000000046} 2.0:
+ * OLE_COLOR, IFontDisp, IPictureDisp, StdFont, ...) that type libraries import, as Windows has it in system32
+ * (SYS_WIN64) and SysWOW64 (SYS_WIN32); src/registry.cpp registers it. Made at build time by widl from Titania's
+ * src/typelib/stdole2.idl and built into the runtime. Written only where no file of that name is.
  */
 #include "titania.h"
+#include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
 std::vector<uint8_t> tt_version_synth(const char *file);   /* version.cpp */
+
+asm(".pushsection .rodata\n.balign 16\n"
+    ".type tt_stdole2_w32, @object\ntt_stdole2_w32:\n.incbin \"" TT_TYPELIB_DIR "/stdole2_win32.tlb\"\ntt_stdole2_w32_end:\n.balign 16\n"
+    ".type tt_stdole2_w64, @object\ntt_stdole2_w64:\n.incbin \"" TT_TYPELIB_DIR "/stdole2_win64.tlb\"\ntt_stdole2_w64_end:\n"
+    ".popsection");
+extern "C" const uint8_t tt_stdole2_w32[], tt_stdole2_w32_end[], tt_stdole2_w64[], tt_stdole2_w64_end[];
 
 extern int tt_msiexec_main(void);   /* msi_product.cpp */
 extern int tt_netsh_main(void);     /* netsh.cpp */
@@ -129,6 +142,29 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
     return true;
 }
 
+/* a data file of the OS, written when there is no file of that name (an installed one, or one the user replaced, stays) */
+bool write_missing(const char *path, const uint8_t *b, size_t n)
+{
+    struct stat st;
+    if (!lstat(path, &st)) return true;
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    bool ok = write(fd, b, n) == (ssize_t)n;
+    close(fd);
+    /* never over a file another process made meanwhile; a filesystem without hard links (vfat, exFAT, some FUSE):
+     * renameat2(RENAME_NOREPLACE), else a plain rename (review 110 R7: the file was never written there, and the
+     * stub installation reran at every start) */
+    if (ok && link(tmp, path) && errno != EEXIST) {
+        ok = !renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE) || errno == EEXIST;
+        if (!ok && (errno == EINVAL || errno == ENOSYS)) ok = !rename(tmp, path);
+    }
+    unlink(tmp);
+    return ok;
+}
+
 bool write_stub(const char *path, bool pe64, const char *name)
 {
     std::vector<uint8_t> want(0x400);
@@ -177,6 +213,10 @@ void tt_builtin_programs_install(const char *prefix)
         snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.dll", prefix, d);
         all &= write_file(p, stub_dll_image(false, d), DLL_MARKER, sizeof DLL_MARKER - 1);
     }
+    snprintf(p, sizeof p, "%s/drive_c/windows/system32/stdole2.tlb", prefix);
+    all &= write_missing(p, tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));
+    snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/stdole2.tlb", prefix);
+    all &= write_missing(p, tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
     if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
     snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

@@ -178,6 +178,50 @@ static void test_numeric_text(void)
     CHECK(OleTranslateColor(0x01000000, NULL, &c) == E_INVALIDARG);
     CHECK(OleTranslateColor(0x03000000, NULL, &c) == E_INVALIDARG);
 }
+/* stdole2.tlb, the OLE Automation type library, registered as Windows has it (bug: no file and no TypeLib key: type libraries
+ * importing stdole2 (OLE_COLOR, IFontDisp, ...) could not be resolved, the marshaller had no description for their methods;
+ * QueryPathOfRegTypeLib was a stub that always failed) */
+static void test_stdole2(void)
+{
+    static const GUID libid = { 0x00020430, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    static const GUID nolib = { 0x7a3c1eff, 0x5b2d, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x01 } };
+    BSTR p = NULL;
+    const WCHAR *want = sizeof(void *) == 8 ? L"C:\\windows\\system32\\stdole2.tlb" : L"C:\\windows\\SysWOW64\\stdole2.tlb";
+    CHECK(QueryPathOfRegTypeLib(&libid, 2, 0, 0, &p) == S_OK && p && !_wcsicmp(p, want));
+    if (p && !_wcsicmp(p, want)) {   /* the file: an MSFT type library of this platform (SYS_WIN64 3, SYS_WIN32 1) */
+        HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        BYTE h[24] = { 0 }; DWORD got = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, h, sizeof h, &got, NULL) && got == sizeof h);
+        CHECK(!memcmp(h, "MSFT", 4) && (h[20] & 0xF) == (sizeof(void *) == 8 ? 3 : 1));
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+    SysFreeString(p); p = NULL;
+    CHECK(QueryPathOfRegTypeLib(&libid, 2, 0, 0x409, &p) == S_OK && p && !_wcsicmp(p, want));   /* LCID -> language neutral */
+    SysFreeString(p); p = NULL;
+    CHECK(QueryPathOfRegTypeLib(&libid, 0xFFFF, 0xFFFF, 0, &p) == S_OK && p && !_wcsicmp(p, want));   /* the highest version */
+    SysFreeString(p); p = NULL;
+    /* no 2.1: the highest minor of major 2, also below the one asked (review 110 R3: a minor above every registered one
+     * failed; Windows answers with the highest, Wine's test_QueryPathOfRegTypeLib 3.40 -> 3.37) */
+    CHECK(QueryPathOfRegTypeLib(&libid, 2, 1, 0, &p) == S_OK && p && !_wcsicmp(p, want));
+    SysFreeString(p); p = (BSTR)(ULONG_PTR)1;
+    CHECK(QueryPathOfRegTypeLib(&libid, 3, 0, 0, &p) == TYPE_E_LIBNOTREGISTERED && !p);   /* no 3.x */
+    CHECK(QueryPathOfRegTypeLib(&nolib, 1, 0, 0, &p) == TYPE_E_LIBNOTREGISTERED && !p);
+    /* the shared TypeLib key; its dispinterfaces go through IDispatch in this view */
+    WCHAR v[128]; LONG n = sizeof v;
+    CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"TypeLib\\{00020430-0000-0000-C000-000000000046}\\2.0", v, &n) == 0 && !wcscmp(v, L"OLE Automation"));
+    n = sizeof v;
+    CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"TypeLib\\{00020430-0000-0000-C000-000000000046}\\2.0\\0\\win32", v, &n) == 0 && !_wcsicmp(v, L"C:\\windows\\SysWOW64\\stdole2.tlb"));
+    /* FLAGS and HELPDIR are subkeys (bug, review 110 R2: named values of 2.0) */
+    n = sizeof v;
+    CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"TypeLib\\{00020430-0000-0000-C000-000000000046}\\2.0\\FLAGS", v, &n) == 0 && !wcscmp(v, L"0"));
+    n = sizeof v;
+    CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"TypeLib\\{00020430-0000-0000-C000-000000000046}\\2.0\\HELPDIR", v, &n) == 0 && !_wcsicmp(v, L"C:\\windows\\system32"));
+    n = sizeof v;
+    CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"Interface\\{BEF6E003-A874-101A-8BBA-00AA00300CAB}\\ProxyStubClsid32", v, &n) == 0 && !wcscmp(v, L"{00020420-0000-0000-C000-000000000046}"));
+    n = sizeof v;
+    CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"Interface\\{7BF80981-BF32-101A-8BBB-00AA00300CAB}\\TypeLib", v, &n) == 0 && !wcscmp(v, L"{00020430-0000-0000-C000-000000000046}"));
+}
+
 int main(void)
 {
     /* import by ordinal (7-Zip, Python extensions): bug: every oleaut32 ordinal resolved through
@@ -352,6 +396,7 @@ int main(void)
 
     fails += apartment_tests();
     test_numeric_text();
+    test_stdole2();
     if (!fails) printf("OLEAUT32 OK\n");
     return fails;
 }

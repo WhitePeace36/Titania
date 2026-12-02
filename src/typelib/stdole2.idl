@@ -1,0 +1,234 @@
+/*
+ * Titania: the OLE Automation type library, stdole2.tlb ({00020430-0000-0000-C000-000000000046} 2.0, LCID 0).
+ *
+ * Written for Titania from the public declarations: the Windows SDK / mingw-w64 headers (ocidl.h, olectl.h,
+ * oaidl.h, unknwn.h: the IIDs, CLSIDs, the GUID_* tags of the OLE_* types, the DISPID_FONT_* and DISPID_PICT_*
+ * numbers, the member lists of IFont and IPicture) and Microsoft's documentation of StdFont, StdPicture and
+ * LoadPicture. Self-contained: it imports nothing, so the type library holds only what is declared here.
+ *
+ * The build makes both platforms' type libraries from it with widl (Makefile, STDOLE2):
+ *   widl -m32 --win32 -t -T stdole2_win32.tlb stdole2.idl   (SYS_WIN32: SysWOW64\stdole2.tlb)
+ *   widl -m64 --win64 -t -T stdole2_win64.tlb stdole2.idl   (SYS_WIN64: system32\stdole2.tlb)
+ * src/builtin_programs.cpp builds them into the runtime; src/registry.cpp registers them.
+ */
+
+/* the automation base types, under the names widl's type library writer knows */
+typedef long HRESULT;
+typedef long SCODE;
+typedef short VARIANT_BOOL;
+typedef wchar_t *BSTR;
+typedef double CURRENCY;
+typedef struct { short vt, r1, r2, r3; void *a, *b; } VARIANT;
+
+[
+    uuid(00020430-0000-0000-C000-000000000046),
+    version(2.0),
+    helpstring("OLE Automation")
+]
+library stdole
+{
+    typedef struct GUID {
+        unsigned long Data1;
+        unsigned short Data2;
+        unsigned short Data3;
+        unsigned char Data4[8];
+    } GUID;
+
+    typedef struct DISPPARAMS {
+        VARIANT *rgvarg;
+        long *rgdispidNamedArgs;
+        unsigned int cArgs;
+        unsigned int cNamedArgs;
+    } DISPPARAMS;
+
+    typedef struct EXCEPINFO {
+        unsigned short wCode;
+        unsigned short wReserved;
+        BSTR bstrSource;
+        BSTR bstrDescription;
+        BSTR bstrHelpFile;
+        unsigned long dwHelpContext;
+        void *pvReserved;
+        void *pfnDeferredFillIn;
+        SCODE scode;
+    } EXCEPINFO;
+
+    [odl, uuid(00000000-0000-0000-C000-000000000046), hidden]
+    interface IUnknown
+    {
+        [restricted] HRESULT QueryInterface([in] GUID *riid, [out] void **ppvObj);
+        [restricted] unsigned long AddRef();
+        [restricted] unsigned long Release();
+    }
+
+    [odl, uuid(00020400-0000-0000-C000-000000000046), restricted]
+    interface IDispatch : IUnknown
+    {
+        [restricted] HRESULT GetTypeInfoCount([out] unsigned int *pctinfo);
+        [restricted] HRESULT GetTypeInfo([in] unsigned int itinfo, [in] unsigned long lcid, [out] void **pptinfo);
+        [restricted] HRESULT GetIDsOfNames([in] GUID *riid, [in] signed char **rgszNames, [in] unsigned int cNames,
+                                           [in] unsigned long lcid, [out] long *rgdispid);
+        [restricted] HRESULT Invoke([in] long dispidMember, [in] GUID *riid, [in] unsigned long lcid, [in] unsigned short wFlags,
+                                    [in] DISPPARAMS *pdispparams, [out] VARIANT *pvarResult, [out] EXCEPINFO *pexcepinfo,
+                                    [out] unsigned int *puArgErr);
+    }
+
+    [odl, uuid(00020404-0000-0000-C000-000000000046), hidden]
+    interface IEnumVARIANT : IUnknown
+    {
+        HRESULT Next([in] unsigned long celt, [in] VARIANT *rgvar, [out] unsigned long *pceltFetched);
+        HRESULT Skip([in] unsigned long celt);
+        HRESULT Reset();
+        HRESULT Clone([out] IEnumVARIANT **ppenum);
+    }
+
+    /* the standard property types (olectl.h GUID_*) */
+    typedef [uuid(66504301-BE0F-101A-8BBB-00AA00300CAB), public] unsigned long OLE_COLOR;
+    typedef [uuid(66504302-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_XPOS_PIXELS;
+    typedef [uuid(66504303-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_YPOS_PIXELS;
+    typedef [uuid(66504304-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_XSIZE_PIXELS;
+    typedef [uuid(66504305-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_YSIZE_PIXELS;
+    typedef [uuid(66504306-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_XPOS_HIMETRIC;
+    typedef [uuid(66504307-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_YPOS_HIMETRIC;
+    typedef [uuid(66504308-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_XSIZE_HIMETRIC;
+    typedef [uuid(66504309-BE0F-101A-8BBB-00AA00300CAB), public] long OLE_YSIZE_HIMETRIC;
+    typedef [public] float OLE_XPOS_CONTAINER;
+    typedef [public] float OLE_YPOS_CONTAINER;
+    typedef [public] float OLE_XSIZE_CONTAINER;
+    typedef [public] float OLE_YSIZE_CONTAINER;
+    typedef [uuid(66504313-BE0F-101A-8BBB-00AA00300CAB), public] int OLE_HANDLE;
+    typedef [uuid(6650430B-BE0F-101A-8BBB-00AA00300CAB), public] VARIANT_BOOL OLE_OPTEXCLUSIVE;
+    typedef [public] VARIANT_BOOL OLE_CANCELBOOL;
+    typedef [public] VARIANT_BOOL OLE_ENABLEDEFAULTBOOL;
+    typedef [uuid(6650430A-BE0F-101A-8BBB-00AA00300CAB)] enum OLE_TRISTATE {
+        Unchecked = 0,
+        Checked = 1,
+        Gray = 2
+    } OLE_TRISTATE;
+
+    /* the font property types */
+    typedef [uuid(6650430D-BE0F-101A-8BBB-00AA00300CAB), public] BSTR FONTNAME;
+    typedef [uuid(6650430E-BE0F-101A-8BBB-00AA00300CAB), public] CURRENCY FONTSIZE;
+    typedef [uuid(6650430F-BE0F-101A-8BBB-00AA00300CAB), public] VARIANT_BOOL FONTBOLD;
+    typedef [uuid(66504310-BE0F-101A-8BBB-00AA00300CAB), public] VARIANT_BOOL FONTITALIC;
+    typedef [uuid(66504311-BE0F-101A-8BBB-00AA00300CAB), public] VARIANT_BOOL FONTUNDERSCORE;
+    typedef [uuid(66504312-BE0F-101A-8BBB-00AA00300CAB), public] VARIANT_BOOL FONTSTRIKETHROUGH;
+
+    /* IFont (ocidl.h); GDI handles and TEXTMETRICW travel as OLE_HANDLE / an untyped pointer */
+    [odl, uuid(BEF6E002-A874-101A-8BBA-00AA00300CAB), helpstring("Font Object"), hidden]
+    interface IFont : IUnknown
+    {
+        [propget] HRESULT Name([out, retval] BSTR *pname);
+        [propput] HRESULT Name([in] BSTR pname);
+        [propget] HRESULT Size([out, retval] CURRENCY *psize);
+        [propput] HRESULT Size([in] CURRENCY psize);
+        [propget] HRESULT Bold([out, retval] VARIANT_BOOL *pbold);
+        [propput] HRESULT Bold([in] VARIANT_BOOL pbold);
+        [propget] HRESULT Italic([out, retval] VARIANT_BOOL *pitalic);
+        [propput] HRESULT Italic([in] VARIANT_BOOL pitalic);
+        [propget] HRESULT Underline([out, retval] VARIANT_BOOL *punderline);
+        [propput] HRESULT Underline([in] VARIANT_BOOL punderline);
+        [propget] HRESULT Strikethrough([out, retval] VARIANT_BOOL *pstrikethrough);
+        [propput] HRESULT Strikethrough([in] VARIANT_BOOL pstrikethrough);
+        [propget] HRESULT Weight([out, retval] short *pweight);
+        [propput] HRESULT Weight([in] short pweight);
+        [propget] HRESULT Charset([out, retval] short *pcharset);
+        [propput] HRESULT Charset([in] short pcharset);
+        [propget] HRESULT hFont([out, retval] OLE_HANDLE *phfont);
+        HRESULT Clone([out] IFont **ppfont);
+        HRESULT IsEqual([in] IFont *pfontOther);
+        HRESULT SetRatio([in] long cyLogical, [in] long cyHimetric);
+        HRESULT AddRefHfont([in] OLE_HANDLE hFont);
+        HRESULT ReleaseHfont([in] OLE_HANDLE hFont);
+    }
+
+    /* the automation view of a font (DISPID_FONT_*) */
+    [uuid(BEF6E003-A874-101A-8BBA-00AA00300CAB)]
+    dispinterface Font
+    {
+    properties:
+        [id(0)] BSTR Name;
+        [id(2)] CURRENCY Size;
+        [id(3)] VARIANT_BOOL Bold;
+        [id(4)] VARIANT_BOOL Italic;
+        [id(5)] VARIANT_BOOL Underline;
+        [id(6)] VARIANT_BOOL Strikethrough;
+        [id(7)] short Weight;
+        [id(8)] short Charset;
+    methods:
+    }
+    typedef [public] Font IFontDisp;
+
+    /* change notifications of a font (DISPID_FONT_CHANGED) */
+    [uuid(4EF6100A-AF88-11D0-9846-00C04FC29993), helpstring("Event interface for the Font object"), hidden]
+    dispinterface FontEvents
+    {
+    properties:
+    methods:
+        [id(9)] void FontChanged([in] BSTR PropertyName);
+    }
+    typedef [public] FontEvents IFontEventsDisp;
+
+    [uuid(0BE35203-8F91-11CE-9DE3-00AA004BB851)]
+    coclass StdFont
+    {
+        [default] dispinterface Font;
+        [default, source] dispinterface FontEvents;
+        interface IFont;
+    }
+
+    /* IPicture (ocidl.h) */
+    [odl, uuid(7BF80980-BF32-101A-8BBB-00AA00300CAB), helpstring("Picture Object"), hidden]
+    interface IPicture : IUnknown
+    {
+        [propget] HRESULT Handle([out, retval] OLE_HANDLE *phandle);
+        [propget] HRESULT hPal([out, retval] OLE_HANDLE *phpal);
+        [propget] HRESULT Type([out, retval] short *ptype);
+        [propget] HRESULT Width([out, retval] OLE_XSIZE_HIMETRIC *pwidth);
+        [propget] HRESULT Height([out, retval] OLE_YSIZE_HIMETRIC *pheight);
+        HRESULT Render([in] int hdc, [in] long x, [in] long y, [in] long cx, [in] long cy,
+                       [in] OLE_XPOS_HIMETRIC xSrc, [in] OLE_YPOS_HIMETRIC ySrc,
+                       [in] OLE_XSIZE_HIMETRIC cxSrc, [in] OLE_YSIZE_HIMETRIC cySrc, [in] void *prcWBounds);
+        [propput] HRESULT hPal([in] OLE_HANDLE phpal);
+        [propget] HRESULT CurDC([out, retval] int *phdcOut);
+        HRESULT SelectPicture([in] int hdcIn, [out] int *phdcOut, [out] OLE_HANDLE *phbmpOut);
+        [propget] HRESULT KeepOriginalFormat([out, retval] VARIANT_BOOL *pfkeep);
+        [propput] HRESULT KeepOriginalFormat([in] VARIANT_BOOL pfkeep);
+        HRESULT PictureChanged();
+        HRESULT SaveAsFile([in] void *pstm, [in] VARIANT_BOOL fSaveMemCopy, [out] long *pcbSize);
+        [propget] HRESULT Attributes([out, retval] long *pdwAttr);
+        HRESULT SetHdc([in] OLE_HANDLE hdc);
+    }
+
+    /* the automation view of a picture (DISPID_PICT_*) */
+    [uuid(7BF80981-BF32-101A-8BBB-00AA00300CAB)]
+    dispinterface Picture
+    {
+    properties:
+        [id(0), readonly] OLE_HANDLE Handle;
+        [id(2)] OLE_HANDLE hPal;
+        [id(3), readonly] short Type;
+        [id(4), readonly] OLE_XSIZE_HIMETRIC Width;
+        [id(5), readonly] OLE_YSIZE_HIMETRIC Height;
+    methods:
+        [id(6)] void Render([in] int hdc, [in] long x, [in] long y, [in] long cx, [in] long cy,
+                            [in] OLE_XPOS_HIMETRIC xSrc, [in] OLE_YPOS_HIMETRIC ySrc,
+                            [in] OLE_XSIZE_HIMETRIC cxSrc, [in] OLE_YSIZE_HIMETRIC cySrc, [in] void *prcWBounds);
+    }
+    typedef [public] Picture IPictureDisp;
+
+    [uuid(0BE35204-8F91-11CE-9DE3-00AA004BB851)]
+    coclass StdPicture
+    {
+        [default] dispinterface Picture;
+        interface IPicture;
+    }
+
+    /* LoadPicture's color-depth argument (vbLPDefault, vbLPMonochrome, vbLPVGAColor, vbLPColor) */
+    typedef enum LoadPictureConstants {
+        Default = 0,
+        Monochrome = 1,
+        VgaColor = 2,
+        Color = 4
+    } LoadPictureConstants;
+};

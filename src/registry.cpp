@@ -1340,6 +1340,34 @@ void seed_defaults()
             if (x.type && !has(k, u"Content Type")) set_sz(k, u"Content Type", x.type);
         }
     }
+    /* the OLE Automation type library (stdole2.tlb, src/builtin_programs.cpp) as Windows registers it: TypeLib is shared
+     * by both views (win32: SysWOW64, win64: system32); its dispinterfaces in both views' Interface keys go through
+     * IDispatch (PSDispatch). Type libraries that import stdole2 find OLE_COLOR, IFontDisp, ... through it. Values
+     * someone changed stay. */
+    {
+        Key *tl = walk(m, u"Software\\Classes\\TypeLib\\{00020430-0000-0000-C000-000000000046}\\2.0", true);
+        if (!has(tl, u"")) set_sz(tl, u"", "OLE Automation");
+        /* FLAGS and HELPDIR are subkeys with a default value, as RegisterTypeLib writes them (bug, review 110 R2: named values) */
+        Key *fl = walk(tl, u"FLAGS", true), *hd = walk(tl, u"HELPDIR", true);
+        if (!has(fl, u"")) set_sz(fl, u"", "0");
+        if (!has(hd, u"")) set_sz(hd, u"", "C:\\windows\\system32");
+        Key *w32 = walk(tl, u"0\\win32", true), *w64 = walk(tl, u"0\\win64", true);
+        if (!has(w32, u"")) set_sz(w32, u"", "C:\\windows\\SysWOW64\\stdole2.tlb");
+        if (!has(w64, u"")) set_sz(w64, u"", "C:\\windows\\system32\\stdole2.tlb");
+        static const struct { const char *iid, *name; } disp[] = {
+            { "{BEF6E003-A874-101A-8BBA-00AA00300CAB}", "IFontDisp" }, { "{7BF80981-BF32-101A-8BBB-00AA00300CAB}", "IPictureDisp" },
+            { "{4EF6100A-AF88-11D0-9846-00C04FC29993}", "FontEvents" },
+        };
+        for (const char *view : { "Software\\Classes\\Interface\\", "Software\\Classes\\Wow6432Node\\Interface\\" })
+            for (auto &d : disp) {
+                Key *k = walk(m, utf16((std::string(view) + d.iid).c_str()).c_str(), true);
+                if (!has(k, u"")) set_sz(k, u"", d.name);
+                Key *ps = walk(k, u"ProxyStubClsid32", true), *lib = walk(k, u"TypeLib", true);
+                if (!has(ps, u"")) set_sz(ps, u"", "{00020420-0000-0000-C000-000000000046}");
+                if (!has(lib, u"")) set_sz(lib, u"", "{00020430-0000-0000-C000-000000000046}");
+                if (!has(lib, u"Version")) set_sz(lib, u"Version", "2.0");
+            }
+    }
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
     walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */

@@ -72,6 +72,9 @@ library TestLocalLib {
         HRESULT Node([in] TestNode *n, [out, retval] LONG *r);            /* a record cycle: not marshalled */
         HRESULT NodeVal([in] TestNode n, [in] LONG x, [out, retval] LONG *r);
         HRESULT Add2([in] LONG a, [in] LONG b, [out, retval] LONG *r);
+        /* types of stdole2.tlb: an alias and a dispinterface pointer (bug: stdole2 was not registered: E_NOTIMPL) */
+        HRESULT OleColor([in] OLE_COLOR c, [out, retval] LONG *r);
+        HRESULT Font([in] IFontDisp *f, [out, retval] LONG *r);
     }
     [uuid(7a3c1e20-5b2d-4c8e-9f61-0d2b3a4c5e01)] coclass TestLocal { [default] interface ITestAuto; };
 }

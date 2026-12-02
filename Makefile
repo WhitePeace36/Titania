@@ -167,6 +167,18 @@ $(BUILD)/ntdll.so: | $(BUILD)
 
 $(BUILD)/audio.o $(BUILD)/audio_pw.o: src/audio_be.h
 $(BUILD)/loader.o: src/ordinals.inc
+# widl (mingw-w64-tools' x86_64-w64-mingw32-widl, or Wine's): the type libraries of the tests
+WIDL ?= $(shell command -v x86_64-w64-mingw32-widl || command -v widl || echo widl)
+# stdole2.tlb (OLE Automation), built into the runtime (src/builtin_programs.cpp): both platforms' type libraries,
+# made by widl from Titania's own src/typelib/stdole2.idl and checked in next to it, so the runtime build needs no
+# widl; `make stdole2-tlb` regenerates them after a change to the IDL
+STDOLE2 := src/typelib/stdole2_win32.tlb src/typelib/stdole2_win64.tlb
+stdole2-tlb:
+	$(WIDL) -m32 --win32 -t -T src/typelib/stdole2_win32.tlb src/typelib/stdole2.idl
+	$(WIDL) -m64 --win64 -t -T src/typelib/stdole2_win64.tlb src/typelib/stdole2.idl
+.PHONY: stdole2-tlb
+$(BUILD)/builtin_programs.o: $(STDOLE2)
+$(BUILD)/builtin_programs.o: CXXFLAGS += -DTT_TYPELIB_DIR='"src/typelib"'
 $(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o $(BUILD)/msi_remote.o: src/msi.h src/cab.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
 $(BUILD)/crypto.o: src/crypto_capi_rsa.inc src/crypto_ncrypt.inc src/crypto_cng.inc src/crypto_cng_sym.inc src/crypto_cng_asym.inc src/crypto_cng_props.inc
@@ -556,7 +568,6 @@ $(BUILD)/tests/uacchild_%.exe: tests/uacchild.c | $(BUILD)/tests
 	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/uacchild_$*_rc.o $(BUILD)/tests/uacchild_$*.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_$*_rc.o -ladvapi32
 # out-of-process COM: widl makes the header, the type library and the proxy/stub DLL from tests/comlocal.idl
-WIDL ?= widl
 WIDLINC ?= /usr/include/wine/windows
 CLT := $(BUILD)/tests/comlocal
 $(CLT)_imp.h $(CLT)_imp.tlb &: tests/comlocal_imp.idl | $(BUILD)/tests
