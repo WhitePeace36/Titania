@@ -979,10 +979,17 @@ NVIDIA's own installer with its services); both packages are one 32-bit package 
 (their custom actions are 32-bit: the 32-bit runtime is needed). They install into Program Files and add
 `...\PhysX\Common` to the system `Path` (Environment table), which is how games find `PhysXLoader.dll`. A
 process started from Linux takes its environment from the registry as a logon does on Windows
-(`tt_registry_environment`, `src/process.cpp`): the values of `HKLM\...\Session Manager\Environment` and then
-`HKCU\Environment`, `REG_EXPAND_SZ` expanded; their `Path` directories are appended to `PATH`, other variables are
-set when the host did not pass them. A program whose import started a foreground install reads it again before
-the loader searches. XNA 4.0's package refuses to install without the .NET Framework 4 (it publishes its
+(`tt_registry_environment`, `src/process.cpp`): the values of `HKLM\...\Session Manager\Environment`, overlaid
+by those of `HKCU\Environment` (Path: the system's followed by the user's), per key the `REG_SZ` values before the
+`REG_EXPAND_SZ` ones, which are expanded against what is known by then; values longer than 32767 characters and
+names with `=` are skipped. Path directories are appended to `PATH`; other variables are set when the host and
+Titania's defaults did not set them. A program whose import started a foreground install, and a process that
+misses a trigger DLL of an installed entry (its environment is older than the install: a launcher started
+before it), read the registry's Path again, once per entry, and the loader searches again; only PATH changes
+then, under the environment lock. The read costs about 2 ms at start (5 ms with a 2 MB `system.reg`), almost
+all of it the registry's load, which a program that uses the registry pays anyway. `--install-redist all` leaves
+out an entry whose `needs` this Titania cannot install (one line, no state) and installs what an entry needs
+before it. XNA 4.0's package refuses to install without the .NET Framework 4 (it publishes its
 assemblies into the GAC and runs DirectX setup from a custom action), so it waits for the .NET entry.
 
 Not entries, and why:
