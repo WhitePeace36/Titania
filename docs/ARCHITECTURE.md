@@ -1232,9 +1232,19 @@ order, with the metadata hash of `\5MsiDigitalSignatureEx` first when present) a
 20 reserved header bytes point at the appended PKCS#7): bootstrappers verify their payloads before
 they run them. The Root store holds Microsoft's root certificates (1997, 2001, 2010, 2011;
 `src/ms_roots.h`) next to the host's CA bundle, as every Windows does, so those chains are complete.
-For packages and cabinets a chain that ends in a self-signed certificate the Root store does not hold
-is `CERT_E_UNTRUSTEDROOT` and one whose issuer is in neither the signature nor the stores (a partial
-chain) `CERT_E_CHAINING`, as on Windows; for PE images the chain is not enforced yet. Signed cabinets
+The rest of the Microsoft Root Program comes in as on Windows, through automatic root update
+(`src/crypt_chain.cpp`): `src/authroot_ctl.h` is generated from Microsoft's signed `authroot.stl` and
+`disallowedcert.stl` (`gen/gen_authroot.py` checks the signatures; refresh it now and then). A listed
+root in hand is installed into the machine's AuthRoot store with the program's usages; a missing issuer
+the list names is fetched by thumbprint from `RootDirUrl` (default `ctldl.windowsupdate.com`; policy
+`DisableRootAutoUpdate` turns it off) and must match the thumbprint. Linux CA bundles hold only 47 of the
+program's 134 active code signing roots. Certificates on the disallowed list are explicitly distrusted;
+MD5/MD2/MD4 signatures below a program root are weak (`CERT_TRUST_HAS_WEAK_SIGNATURE`). For every format a
+chain that ends in a self-signed certificate the Root store does not hold is `CERT_E_UNTRUSTEDROOT` and one
+whose issuer is in neither the signature nor the stores nor the program (a partial chain)
+`CERT_E_CHAINING`, as on Windows; the chain is built for code signing. Timestamps are not evaluated: a root
+Microsoft disabled after a date stays usable for code signing and timestamping only (Windows judges such
+signatures at the timestamp's time) and is not installed. Signed cabinets
 must have Microsoft's reserve layout (`cbCFHeader` 20, `cbCFFolder` and `cbCFData` 0, first field
 `00 00 10 00`): those bytes lie outside the digest, and other reserve sizes would move what the
 extractor reads.
