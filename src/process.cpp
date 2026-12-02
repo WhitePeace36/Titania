@@ -675,20 +675,24 @@ static int env_find(const char *name, size_t nl)
     return -1;
 }
 
+static void env_set_locked(const char *name, size_t nl, const char *value);
 void tt_env_set(const char *name, const char *value)
 {
     pthread_mutex_lock(&tt_env_lock);
-    size_t nl = strlen(name);
+    env_set_locked(name, strlen(name), value);
+    pthread_mutex_unlock(&tt_env_lock);
+}
+static void env_set_locked(const char *name, size_t nl, const char *value)
+{
     int i = env_find(name, nl);
     if (!value) {
         if (i >= 0) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
     } else {
         char *e = ((char*)malloc(nl + strlen(value) + 2));
-        sprintf(e, "%s=%s", name, value);
+        sprintf(e, "%.*s=%s", (int)nl, name, value);
         if (i >= 0) { free(tt_env[i]); tt_env[i] = e; }
         else { tt_env = ((char**)realloc(tt_env, sizeof(char *) * (tt_env_n + 2))); tt_env[tt_env_n++] = e; tt_env[tt_env_n] = NULL; }
     }
-    pthread_mutex_unlock(&tt_env_lock);
 }
 
 /* returns malloc'd copy or NULL */
@@ -878,78 +882,125 @@ static void peb_init(void)
     *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) = pp;
 }
 
+/* PATH gets the directories of `dirs` (';'-separated) it does not have yet (any case, a trailing backslash
+ * ignored), in one step under the environment lock (a SetEnvironmentVariable("PATH") of another thread is
+ * not lost); true when it changed */
+static bool env_path_merge(const std::string &dirs)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    int i = env_find("PATH", 4);
+    std::string path = i >= 0 ? tt_env[i] + 5 : "";
+    bool changed = false;
+    for (size_t s = 0; s <= dirs.size();) {
+        size_t e = dirs.find(';', s);
+        if (e == std::string::npos) e = dirs.size();
+        std::string d = dirs.substr(s, e - s);
+        s = e + 1;
+        if (d.empty()) continue;
+        size_t dn = d.size() - (d.back() == '\\' ? 1 : 0);
+        bool have = false;
+        for (size_t q = 0; q <= path.size() && !have;) {
+            size_t qe = path.find(';', q);
+            if (qe == std::string::npos) qe = path.size();
+            size_t pn = qe - q - (qe > q && path[qe - 1] == '\\' ? 1 : 0);
+            have = pn == dn && !strncasecmp(path.c_str() + q, d.c_str(), pn);
+            q = qe + 1;
+        }
+        if (have) continue;
+        if (!path.empty() && path.back() != ';') path += ';';
+        path += d;
+        changed = true;
+    }
+    if (changed) env_set_locked("PATH", 4, path.c_str());
+    pthread_mutex_unlock(&tt_env_lock);
+    return changed;
+}
+
 /* The environment Windows gives a new logon's programs from the registry: the values of
- * HKLM\System\CurrentControlSet\Control\Session Manager\Environment, then HKCU\Environment (REG_EXPAND_SZ
- * expanded). Path is the system's followed by the user's: their directories are appended to PATH when it does
- * not have them yet (installers put theirs there: the PhysX System Software, SDK tools); other variables are set
- * when the environment does not have them (what the host passes in wins). Called by a process started from
- * Linux (a child of a Windows process inherits its parent's block) and after a redistributable install that the
- * starting program waited for (src/redist.cpp: its directory is in the registry's Path now). Needs a TEB. */
-void tt_registry_environment(void)
+ * HKLM\System\CurrentControlSet\Control\Session Manager\Environment, then those of HKCU\Environment, which
+ * win (except Path: the system's followed by the user's). Per key the REG_SZ values first, then the
+ * REG_EXPAND_SZ ones, expanded against what is known by then (Windows' order: an expandable Path may name
+ * a plain variable of its key). The Path directories are appended to PATH when it does not have them yet
+ * (installers put theirs there: the PhysX System Software, SDK tools); other variables are set when the
+ * environment did not have them before (what the host passes in and Titania's defaults win). Values longer
+ * than 32767 characters and names with '=' are skipped. Called by a process started from Linux (a child of
+ * a Windows process inherits its parent's block) and, path_only, when a redistributable install added a
+ * directory to the Path (src/redist.cpp): then only PATH changes, so a variable the program removed stays
+ * removed. True when PATH changed. Needs a TEB. */
+bool tt_registry_environment(bool path_only)
 {
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    typedef DWORD (WINAPI *expand_t)(const WCHAR *, WCHAR *, DWORD);
     auto open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto enumv = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    auto expand = (expand_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-    if (!open || !enumv || !close || !expand) return;
+    if (!open || !enumv || !close) return false;
     DWORD saved = tt_get_last_error();
+    struct var { std::string name, value; };
+    std::vector<var> vars;   /* the registry's block: HKLM's, overlaid by HKCU's */
+    auto find = [&](const std::string &n) -> var * {
+        for (var &v : vars) if (!strcasecmp(v.name.c_str(), n.c_str())) return &v;
+        return nullptr;
+    };
+    /* %NAME% from the registry's block so far, else the environment; unknown names stay as written */
+    auto expand = [&](const std::string &in) {
+        std::string out;
+        for (size_t i = 0; i < in.size();) {
+            size_t e = in[i] == '%' ? in.find('%', i + 1) : std::string::npos;
+            if (e == std::string::npos || e == i + 1) { out += in[i++]; continue; }
+            std::string n = in.substr(i + 1, e - i - 1);
+            if (var *v = find(n)) out += v->value;
+            else if (char *c = tt_env_get(n.c_str())) { out += c; free(c); }
+            else out += in.substr(i, e - i + 1);
+            i = e + 1;
+        }
+        return out;
+    };
     static const struct { LONG_PTR root; const char16_t *path; } keys[] = {
         { (LONG)0x80000002, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment" },
         { (LONG)0x80000001, u"Environment" },
     };
-    std::vector<WCHAR> name(16384), data(4096), ex(32768);
-    for (auto &k : keys) {
+    std::string sys_path, user_path;
+    std::vector<WCHAR> name(16384), data(4096);
+    for (int k = 0; k < 2; k++) {
         HANDLE h;
-        if (open((HANDLE)k.root, (const WCHAR *)k.path, 0, 0x20019 /* KEY_READ */, &h)) continue;
-        for (DWORD i = 0; i < 4096; i++) {
+        if (open((HANDLE)keys[k].root, (const WCHAR *)keys[k].path, 0, 0x20019 /* KEY_READ */, &h)) continue;
+        std::vector<std::pair<std::string, std::string>> expand_later;
+        for (DWORD i = 0; i < 100000; i++) {
             DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
             LONG r = enumv(h, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
-            if (r == 234 /* ERROR_MORE_DATA */ && data.size() < 32768) { data.resize(32768); i--; continue; }
-            if (r) break;
+            if (r == 234 /* ERROR_MORE_DATA */) {
+                if (data.size() < 32768) { data.resize(32768); i--; }
+                continue;   /* longer than an environment variable can be: this one only */
+            }
+            if (r) break;   /* ERROR_NO_MORE_ITEMS */
             if ((type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) || !nl) continue;
             name[std::min<size_t>(nl, name.size() - 1)] = 0;
             data[std::min<size_t>(dl / 2, data.size() - 1)] = 0;
-            const WCHAR *val = data.data();
-            if (type == 2) {
-                DWORD n = expand(data.data(), ex.data(), (DWORD)ex.size());
-                if (!n || n > ex.size()) continue;
-                val = ex.data();
+            char *n8 = tt_w2u(name.data(), -1), *v8 = tt_w2u(data.data(), -1);
+            if (!strchr(n8, '=')) {
+                if (type == 1) {
+                    if (var *v = find(n8)) v->value = v8; else vars.push_back({ n8, v8 });
+                } else expand_later.push_back({ n8, v8 });
             }
-            char *n8 = tt_w2u(name.data(), -1), *v8 = tt_w2u(val, -1);
-            if (!strcasecmp(n8, "PATH")) {
-                char *cur = tt_env_get("PATH");
-                std::string path = cur ? cur : "";
-                free(cur);
-                bool changed = false;
-                char *save = NULL;
-                for (char *d = strtok_r(v8, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
-                    if (!*d) continue;
-                    bool have = false;   /* already in PATH (any case, a trailing backslash ignored) */
-                    size_t dn = strlen(d) - (d[strlen(d) - 1] == '\\' ? 1 : 0);
-                    for (size_t s = 0; s <= path.size() && !have;) {
-                        size_t e = path.find(';', s);
-                        if (e == std::string::npos) e = path.size();
-                        size_t pn = e - s - (e > s && path[e - 1] == '\\' ? 1 : 0);
-                        have = pn == dn && !strncasecmp(path.c_str() + s, d, dn);
-                        s = e + 1;
-                    }
-                    if (have) continue;
-                    if (!path.empty() && path.back() != ';') path += ';';
-                    path += d;
-                    changed = true;
-                }
-                if (changed) tt_env_set("PATH", path.c_str());
-            } else if (char *cur = tt_env_get(n8)) free(cur);
-            else tt_env_set(n8, v8);
             free(n8); free(v8);
         }
         close(h);
+        for (auto &x : expand_later) {
+            std::string v = expand(x.second);
+            if (var *o = find(x.first)) o->value = v; else vars.push_back({ x.first, v });
+        }
+        if (var *p = find("PATH")) { (k ? user_path : sys_path) = p->value; p->value.clear(); }
     }
     tt_set_last_error(saved);
+    if (!path_only)
+        for (var &v : vars) {
+            if (!strcasecmp(v.name.c_str(), "PATH")) continue;
+            if (char *cur = tt_env_get(v.name.c_str())) free(cur);
+            else tt_env_set(v.name.c_str(), v.value.c_str());
+        }
+    return env_path_merge(sys_path + ";" + user_path);
 }
 
 static void process_params_fill(void)
@@ -3111,7 +3162,10 @@ static void *win_main_thread(void *p)
     main_thread = t;
     tt_spawn_child_wait_resume();   /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread */
     tt_seh_init();
-    if (!tt_spawn_info) tt_registry_environment();   /* a child has its parent's block */
+    /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
+     * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
+     * user +0.5 / +0.4 ms) */
+    if (!tt_spawn_info) tt_registry_environment(false);   /* a child has its parent's block */
     process_params_fill();
     tt_module *m = tt_load_exe(exe_path);
     if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
