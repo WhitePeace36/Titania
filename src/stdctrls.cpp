@@ -36,7 +36,7 @@ typedef struct { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExtern
                  tmDigitizedAspectX, tmDigitizedAspectY; WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
                  BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; } TEXTMETRICW_;
 
-LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), SendMessageW); return SendMessageW_(h, m, w, l); }
+LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l); }   /* untranslated: the strings are in the windows' own kind (c->unicode / w->unicode) */
 void invalidate(HWND h) { FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect); InvalidateRect_(h, nullptr, TRUE); }
 LRESULT def(HWND h, UINT m, WPARAM w, LPARAM l)
 {

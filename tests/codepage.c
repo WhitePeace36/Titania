@@ -935,6 +935,223 @@ static int test_editchar(UINT cp, WCHAR ch)
     return 0;
 }
 
+/* "awmsg <cp> <hex>": Windows' A/W message translation (topic 99). The A functions (SendMessageA,
+ * PostMessageA, SendMessageTimeoutA, SendNotifyMessageA, PostThreadMessageA, GetMessageA, PeekMessageA,
+ * DispatchMessageA, CallWindowProcA) were aliases of the W ones: characters and strings reached a procedure
+ * of the other kind untranslated. Character <hex> is one byte (1251) or two (932) in the ANSI code page. */
+static struct { UINT msg; WPARAM wp; WCHAR text[64]; char texta[64]; int n; } aw_log[16];
+static int aw_n;
+static void aw_note(UINT m, WPARAM wp, LPARAM lp, BOOL uni)
+{
+    if (aw_n >= 16) return;
+    aw_log[aw_n].msg = m; aw_log[aw_n].wp = wp; aw_log[aw_n].text[0] = 0; aw_log[aw_n].texta[0] = 0;
+    if ((m == WM_SETTEXT || m == LB_ADDSTRING) && lp) { if (uni) lstrcpynW(aw_log[aw_n].text, (const WCHAR *)lp, 64); else lstrcpynA(aw_log[aw_n].texta, (const char *)lp, 64); }
+    if (m == WM_CREATE && lp) {
+        const void *nm = ((CREATESTRUCTW *)lp)->lpszName;
+        if (nm) { if (uni) lstrcpynW(aw_log[aw_n].text, (const WCHAR *)nm, 64); else lstrcpynA(aw_log[aw_n].texta, (const char *)nm, 64); }
+    }
+    aw_n++;
+}
+static BOOL aw_logged(UINT m) { return m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR || m == WM_IME_CHAR || m == WM_SETTEXT || m == WM_CREATE || m == WM_USER; }
+static LRESULT CALLBACK aw_procw(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (aw_logged(m)) aw_note(m, wp, lp, TRUE); return m == WM_USER ? 0x55 : DefWindowProcW(h, m, wp, lp); }
+static LRESULT CALLBACK aw_proca(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (aw_logged(m)) aw_note(m, wp, lp, FALSE); return m == WM_USER ? 0x55 : DefWindowProcA(h, m, wp, lp); }
+static HWND aw_other_target; static HANDLE aw_other_ready, aw_other_done;
+static DWORD WINAPI aw_other_thread(void *p)
+{
+    (void)p;
+    aw_other_target = CreateWindowExW(0, L"aw_w", L"", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    SetEvent(aw_other_ready);
+    MSG m;
+    while (WaitForSingleObject(aw_other_done, 0) == WAIT_TIMEOUT) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(1); }
+    DestroyWindow(aw_other_target);
+    return 0;
+}
+static int test_awmsg(UINT cp, WCHAR ch)
+{
+    CHECK(GetACP() == cp);
+    unsigned char b[4] = { 0 }; BOOL used = FALSE;
+    int nb = WideCharToMultiByte(CP_ACP, 0, &ch, 1, (char *)b, sizeof b, NULL, &used);
+    CHECK(nb >= 1 && nb <= 2 && !used);
+    HINSTANCE inst = GetModuleHandleA(NULL);
+    WNDCLASSW cw = { 0 }; cw.lpfnWndProc = aw_procw; cw.hInstance = inst; cw.lpszClassName = L"aw_w";
+    WNDCLASSA ca = { 0 }; ca.lpfnWndProc = aw_proca; ca.hInstance = inst; ca.lpszClassName = "aw_a";
+    CHECK(RegisterClassW(&cw) && RegisterClassA(&ca));
+    char ta[8]; memcpy(ta, b, (size_t)nb); ta[nb] = 'x'; ta[nb + 1] = 0;   /* the character + 'x' in ANSI */
+    WCHAR tw[3] = { ch, 'x', 0 };
+    /* the class decides the procedure's kind, not the creating API (bug: CreateWindowExA made a Unicode
+     * class's window ANSI); WM_CREATE's name arrives in the procedure's kind */
+    aw_n = 0;
+    HWND hw = CreateWindowExA(0, "aw_w", ta, WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+    CHECK(hw && IsWindowUnicode(hw));
+    { int found = 0; for (int i = 0; i < aw_n; i++) if (aw_log[i].msg == WM_CREATE) { found = 1; CHECK(!lstrcmpW(aw_log[i].text, tw)); } CHECK(found); }
+    aw_n = 0;
+    HWND ha = CreateWindowExW(0, L"aw_a", tw, WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+    CHECK(ha && !IsWindowUnicode(ha));
+    { int found = 0; for (int i = 0; i < aw_n; i++) if (aw_log[i].msg == WM_CREATE) { found = 1; CHECK(!lstrcmpA(aw_log[i].texta, ta)); } CHECK(found); }
+    char a[64]; WCHAR w[64];
+    CHECK(GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
+    CHECK(GetWindowTextA(ha, a, 64) == nb + 1 && !lstrcmpA(a, ta));
+
+    /* SendMessageA(WM_CHAR) to a Unicode procedure: one UTF-16 character; a lead byte waits for its trail
+     * byte (bug: the bytes arrived as UTF-16 codes) */
+    aw_n = 0;
+    if (nb == 2) {
+        CHECK(SendMessageA(hw, WM_CHAR, b[0], 1) == 0 && aw_n == 0);
+        SendMessageA(hw, WM_CHAR, b[1], 1);
+    } else SendMessageA(hw, WM_CHAR, b[0], 1);
+    CHECK(aw_n == 1 && aw_log[0].msg == WM_CHAR && aw_log[0].wp == ch);
+    /* SendMessageW(WM_CHAR) to an ANSI procedure: the ANSI bytes, one call each */
+    aw_n = 0;
+    SendMessageW(ha, WM_CHAR, ch, 1);
+    CHECK(aw_n == nb && aw_log[0].wp == b[0] && (nb == 1 || aw_log[1].wp == b[1]));
+    /* the same kind: untouched; a plain ASCII character: the same either way */
+    aw_n = 0; SendMessageA(ha, WM_CHAR, b[0], 1); CHECK(aw_n == 1 && aw_log[0].wp == b[0]);
+    if (nb == 2) { aw_n = 0; SendMessageA(ha, WM_CHAR, b[1], 1); }
+    aw_n = 0; SendMessageW(hw, WM_CHAR, 'q', 1); SendMessageA(hw, WM_CHAR, 'r', 1); CHECK(aw_n == 2 && aw_log[0].wp == 'q' && aw_log[1].wp == 'r');
+    /* WM_IME_CHAR carries both bytes at once (lead byte high) */
+    aw_n = 0; SendMessageA(hw, WM_IME_CHAR, nb == 2 ? (b[0] << 8 | b[1]) : b[0], 1);
+    CHECK(aw_n >= 1 && aw_log[0].msg == WM_IME_CHAR && aw_log[0].wp == ch);
+    aw_n = 0; SendMessageW(ha, WM_IME_CHAR, ch, 1);
+    CHECK(aw_n >= 1 && aw_log[0].msg == WM_IME_CHAR && aw_log[0].wp == (nb == 2 ? (WPARAM)(b[0] << 8 | b[1]) : b[0]));
+    /* other messages are not touched (the fast path) */
+    CHECK(SendMessageA(hw, WM_USER, 0x1234, 0x5678) == 0x55 && aw_log[aw_n - 1].wp == 0x1234);
+
+    /* text: WM_SETTEXT/GETTEXT/GETTEXTLENGTH across kinds */
+    aw_n = 0;
+    CHECK(SendMessageA(hw, WM_SETTEXT, 0, (LPARAM)ta) == TRUE && aw_n == 1 && !lstrcmpW(aw_log[0].text, tw));
+    aw_n = 0;
+    CHECK(SendMessageW(ha, WM_SETTEXT, 0, (LPARAM)tw) == TRUE && aw_n == 1 && !lstrcmpA(aw_log[0].texta, ta));
+    memset(a, 0x7f, sizeof a);
+    CHECK(SendMessageA(hw, WM_GETTEXT, 64, (LPARAM)a) == nb + 1 && !lstrcmpA(a, ta));
+    CHECK(SendMessageW(ha, WM_GETTEXT, 64, (LPARAM)w) == 2 && !lstrcmpW(w, tw));
+    CHECK(SendMessageA(hw, WM_GETTEXTLENGTH, 0, 0) == nb + 1);   /* bytes (bug: UTF-16 units) */
+    CHECK(GetWindowTextLengthA(hw) == nb + 1 && GetWindowTextLengthW(hw) == 2);
+    CHECK(SendMessageW(ha, WM_GETTEXTLENGTH, 0, 0) >= 2);       /* the ANSI length: an upper bound */
+    /* a buffer too small for the double-byte character: whole characters only, NUL-terminated */
+    memset(a, 0x7f, sizeof a);
+    CHECK(SendMessageA(hw, WM_GETTEXT, nb, (LPARAM)a) == 0 && a[0] == 0);
+    CHECK(SendMessageA(hw, WM_GETTEXT, nb + 1, (LPARAM)a) == nb && !memcmp(a, b, (size_t)nb) && a[nb] == 0);
+    CHECK(SendMessageA(hw, WM_GETTEXT, 0, (LPARAM)a) == 0);
+    /* SendMessageTimeoutA, SendNotifyMessageA (same thread: at once) */
+    { DWORD_PTR r = 0; aw_n = 0; CHECK(SendMessageTimeoutA(hw, WM_SETTEXT, 0, (LPARAM)ta, SMTO_NORMAL, 1000, &r) && r == TRUE && !lstrcmpW(aw_log[0].text, tw)); }
+    aw_n = 0;
+    if (nb == 2) CHECK(SendNotifyMessageA(hw, WM_CHAR, b[0], 0));
+    CHECK(SendNotifyMessageA(hw, WM_CHAR, b[nb - 1], 0) && aw_n == 1 && aw_log[0].wp == ch);
+    /* the failing case: no such window */
+    SetLastError(0xdeadbeef);
+    CHECK(SendMessageA((HWND)(ULONG_PTR)0x1234560, WM_SETTEXT, 0, (LPARAM)"x") == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(!PostMessageA((HWND)(ULONG_PTR)0x1234560, WM_CHAR, 'a', 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    /* posted characters are queued in UTF-16: PostMessageA joins a lead and a trail byte; PeekMessageA /
+     * GetMessageA give the ANSI bytes (lead byte first, the trail byte from the next call) and PeekMessageW
+     * the character (bug: whatever was posted came back as is) */
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) ;
+    for (int i = 0; i < nb; i++) CHECK(PostMessageA(hw, WM_CHAR, b[i], 7));
+    CHECK(PeekMessageW(&m, hw, WM_CHAR, WM_CHAR, PM_REMOVE) && m.wParam == ch && m.lParam == 7);
+    CHECK(!PeekMessageW(&m, hw, WM_CHAR, WM_CHAR, PM_REMOVE));
+    CHECK(PostMessageW(hw, WM_CHAR, ch, 8));
+    CHECK(PeekMessageA(&m, hw, 0, 0, PM_NOREMOVE) && m.message == WM_CHAR && m.wParam == b[0]);   /* not removed: no trail kept */
+    CHECK(PeekMessageA(&m, hw, 0, 0, PM_REMOVE) && m.wParam == b[0] && m.lParam == 8);
+    if (nb == 2) {
+        CHECK(!PeekMessageA(&m, hw, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE));   /* a filter without WM_CHAR: not the trail byte */
+        CHECK(PeekMessageA(&m, hw, 0, 0, PM_NOREMOVE) && m.wParam == b[1]);
+        CHECK(GetMessageA(&m, hw, 0, 0) && m.message == WM_CHAR && m.wParam == b[1] && m.lParam == 8 && m.hwnd == hw);
+    }
+    CHECK(!PeekMessageA(&m, hw, 0, 0, PM_REMOVE));
+    CHECK(PostThreadMessageA(GetCurrentThreadId(), WM_CHAR, b[0], 9));
+    if (nb == 2) { CHECK(!PeekMessageW(&m, NULL, WM_CHAR, WM_CHAR, PM_NOREMOVE)); CHECK(PostThreadMessageA(GetCurrentThreadId(), WM_CHAR, b[1], 9)); }
+    CHECK(PeekMessageW(&m, NULL, WM_CHAR, WM_CHAR, PM_REMOVE) && !m.hwnd && m.wParam == ch);
+    /* DispatchMessageA of ANSI bytes to a Unicode procedure: one character; DispatchMessageW of a character to
+     * an ANSI procedure: its bytes */
+    aw_n = 0;
+    { MSG d = { hw, WM_CHAR, b[0], 0 }; DispatchMessageA(&d); if (nb == 2) { d.wParam = b[1]; DispatchMessageA(&d); } }
+    CHECK(aw_n == 1 && aw_log[0].wp == ch);
+    aw_n = 0;
+    { MSG d = { ha, WM_CHAR, ch, 0 }; DispatchMessageW(&d); }
+    CHECK(aw_n == nb && aw_log[0].wp == b[0]);
+    /* the whole loop: GetMessageA + DispatchMessageA to a Unicode window */
+    aw_n = 0;
+    PostMessageW(hw, WM_CHAR, ch, 0);
+    for (int i = 0; i < nb; i++) { CHECK(GetMessageA(&m, hw, 0, 0) && m.wParam == b[i]); DispatchMessageA(&m); }
+    CHECK(aw_n == 1 && aw_log[0].wp == ch);
+
+    /* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind is a handle, CallWindowProc
+     * translates through it (bug: the procedure itself, called with the other kind's parameters) */
+    WNDPROC pa = (WNDPROC)GetWindowLongPtrA(hw, GWLP_WNDPROC), pw = (WNDPROC)GetWindowLongPtrW(hw, GWLP_WNDPROC);
+    CHECK(pw == aw_procw && pa && pa != aw_procw);
+    CHECK((WNDPROC)GetWindowLongPtrA(hw, GWLP_WNDPROC) == pa);   /* the same handle again */
+    CHECK((WNDPROC)GetWindowLongPtrA(ha, GWLP_WNDPROC) == aw_proca && (WNDPROC)GetWindowLongPtrW(ha, GWLP_WNDPROC) != aw_proca);
+    aw_n = 0;
+    CHECK(CallWindowProcA(pa, hw, WM_SETTEXT, 0, (LPARAM)ta) == TRUE && aw_n == 1 && !lstrcmpW(aw_log[0].text, tw));
+    aw_n = 0;
+    for (int i = 0; i < nb; i++) CallWindowProcA(pa, hw, WM_CHAR, b[i], 0);
+    CHECK(aw_n == 1 && aw_log[0].wp == ch);
+    aw_n = 0;
+    WNDPROC pwa = (WNDPROC)GetWindowLongPtrW(ha, GWLP_WNDPROC);
+    CallWindowProcW(pwa, ha, WM_CHAR, ch, 0);   /* CallWindowProcW to an ANSI procedure */
+    CHECK(aw_n == nb && aw_log[0].wp == b[0]);
+    aw_n = 0;
+    CHECK(CallWindowProcW(aw_procw, hw, WM_USER, 1, 2) == 0x55 && aw_n == 1);   /* a plain pointer: the caller's kind */
+    CHECK(CallWindowProcA(NULL, hw, WM_USER, 0, 0) == 0);
+    CHECK(CallWindowProcA((WNDPROC)(ULONG_PTR)0xFFFF0FFF, hw, WM_USER, 0, 0) == 0);   /* no such handle */
+    /* subclassing: SetWindowLongPtrA gives the old Unicode procedure as a handle; setting the handle back
+     * restores the procedure and its kind */
+    WNDPROC old = (WNDPROC)SetWindowLongPtrA(hw, GWLP_WNDPROC, (LONG_PTR)aw_proca);
+    CHECK(old == pa && !IsWindowUnicode(hw));
+    CHECK((WNDPROC)SetWindowLongPtrA(hw, GWLP_WNDPROC, (LONG_PTR)old) == aw_proca);
+    CHECK(IsWindowUnicode(hw) && (WNDPROC)GetWindowLongPtrW(hw, GWLP_WNDPROC) == aw_procw);
+
+    /* cross-thread: the receiver's thread translates for its procedure */
+    aw_other_ready = CreateEventW(NULL, TRUE, FALSE, NULL); aw_other_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, aw_other_thread, NULL, 0, NULL);
+    WaitForSingleObject(aw_other_ready, 5000);
+    aw_n = 0;
+    CHECK(SendMessageA(aw_other_target, WM_SETTEXT, 0, (LPARAM)ta) == TRUE && aw_n == 1 && !lstrcmpW(aw_log[0].text, tw));
+    memset(a, 0, sizeof a);
+    CHECK(SendMessageA(aw_other_target, WM_GETTEXT, 64, (LPARAM)a) == nb + 1 && !lstrcmpA(a, ta));
+    aw_n = 0;
+    for (int i = 0; i < nb; i++) SendMessageA(aw_other_target, WM_CHAR, b[i], 0);
+    CHECK(aw_n == 1 && aw_log[0].wp == ch);
+    SetEvent(aw_other_done); WaitForSingleObject(th, 5000); CloseHandle(th);
+
+    /* builtin controls of either kind: list box and combo box strings, EDIT text, typed-in characters
+     * (review 67: SendMessageA(WM_CHAR) to an un-subclassed builtin EDIT was misread) */
+    HWND lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD, 0, 0, 100, 100, ha, NULL, inst, NULL);
+    CHECK(lb && IsWindowUnicode(lb));
+    CHECK(SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)ta) == 0);
+    CHECK(SendMessageW(lb, LB_GETTEXTLEN, 0, 0) == 2 && SendMessageA(lb, LB_GETTEXTLEN, 0, 0) == nb + 1);
+    CHECK(SendMessageW(lb, LB_GETTEXT, 0, (LPARAM)w) == 2 && !lstrcmpW(w, tw));
+    memset(a, 0x7f, sizeof a);
+    CHECK(SendMessageA(lb, LB_GETTEXT, 0, (LPARAM)a) == nb + 1 && !lstrcmpA(a, ta));
+    CHECK(SendMessageA(lb, LB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)ta) == 0);
+    CHECK(SendMessageA(lb, LB_GETTEXT, 5, (LPARAM)a) == LB_ERR);   /* no such item */
+    HWND cb = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 100, 100, ha, NULL, inst, NULL);
+    CHECK(cb && !IsWindowUnicode(cb));
+    CHECK(SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)tw) == 0);
+    memset(a, 0x7f, sizeof a);
+    CHECK(SendMessageA(cb, CB_GETLBTEXT, 0, (LPARAM)a) == nb + 1 && !lstrcmpA(a, ta));
+    CHECK(SendMessageW(cb, CB_GETLBTEXT, 0, (LPARAM)w) == 2 && !lstrcmpW(w, tw));
+    CHECK(SendMessageW(cb, CB_GETLBTEXTLEN, 0, 0) >= 2);
+    HWND ed = CreateWindowExW(0, L"EDIT", L"", WS_CHILD, 0, 0, 100, 30, ha, NULL, inst, NULL);
+    CHECK(ed && IsWindowUnicode(ed));
+    SendMessageA(ed, EM_REPLACESEL, 0, (LPARAM)ta);
+    CHECK(GetWindowTextW(ed, w, 64) == 2 && !lstrcmpW(w, tw));
+    { char line[16]; *(WORD *)line = sizeof line; CHECK(SendMessageA(ed, EM_GETLINE, 0, (LPARAM)line) == nb + 1 && !memcmp(line, ta, (size_t)nb + 1)); }
+    SetWindowTextW(ed, L"");
+    for (int i = 0; i < nb; i++) SendMessageA(ed, WM_CHAR, b[i], 1);
+    CHECK(GetWindowTextW(ed, w, 64) == 1 && w[0] == ch);
+    HWND eda = CreateWindowExA(0, "EDIT", "", WS_CHILD, 0, 0, 100, 30, ha, NULL, inst, NULL);
+    SendMessageW(eda, WM_SETTEXT, 0, (LPARAM)tw);
+    CHECK(GetWindowTextA(eda, a, 64) == nb + 1 && !lstrcmpA(a, ta));
+    CHECK(GetWindowTextW(eda, w, 64) == 2 && !lstrcmpW(w, tw));
+
+    DestroyWindow(hw); DestroyWindow(ha);
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CODEPAGE AWMSG OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "conwrite")) {   /* on a terminal, console code page 932: the runner checks the bytes */
@@ -946,6 +1163,7 @@ int main(int argc, char **argv)
         BOOL ok = WriteFile(o, "A\0B\n", 4, &n, NULL) && n == 4;
         return ok ? 0 : 1;
     }
+    if (argc == 4 && !strcmp(argv[1], "awmsg")) return test_awmsg((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "editchar")) return test_editchar((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
     if (argc == 3 && !strcmp(argv[1], "user")) return test_user((UINT)atoi(argv[2]));

@@ -83,7 +83,7 @@ bool has_edit(const Combo *c) { return type_of(c) != CBS_DROPDOWNLIST; }
 bool drops(const Combo *c) { return type_of(c) != CBS_SIMPLE; }
 bool owner_draw(const Combo *c) { return c->style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE); }
 
-LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { FN("user32", SendMessageW, wndproc_t); return SendMessageW_(h, m, w, l); }
+LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l); }   /* untranslated: the strings are in the windows' own kind (c->unicode / w->unicode) */
 Combo *get(HWND h) { FN("user32", GetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int)); return (Combo *)GetWindowLongPtrW_(h, 0); }
 void invalidate(HWND h) { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); InvalidateRect_(h, nullptr, TRUE); }
 void client(HWND h, RECT *r) { FN("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *)); *r = {}; GetClientRect_(h, r); }
@@ -425,6 +425,7 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     FN("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
     FN("user32", CreateWindowExA, HWND (WINAPI *)(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
     FN("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
+    FN("user32", SetWindowLongPtrA, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
     tt_window *tw = tt_window_get(h);
     Combo *c = tt::zalloc<Combo>();
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
@@ -444,14 +445,18 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     c->list = c->unicode ? CreateWindowExW_(0, lbw, nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr)
                          : CreateWindowExA_(0, "ComboLBox", nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr);
     if (!c->list) return -1;
-    c->list_old = (wndproc_t)SetWindowLongPtrW_(c->list, -4 /* GWLP_WNDPROC */, (LONG_PTR)list_sub);
+    /* the subclasses keep the children's kind (the A function on an ANSI combo box): the strings the combo
+     * box hands on are in that kind (bug, topic 99: the W function made the list Unicode and CallWindowProcW
+     * translated its ANSI strings once more) */
+    auto subclass = c->unicode ? SetWindowLongPtrW_ : SetWindowLongPtrA_;
+    c->list_old = (wndproc_t)subclass(c->list, -4 /* GWLP_WNDPROC */, (LONG_PTR)list_sub);
     if (has_edit(c)) {
         DWORD es = 0x40000000 | 0x10000000 | (c->style & CBS_AUTOHSCROLL ? 0x0080 /* ES_AUTOHSCROLL */ : 0) | (c->style & CBS_UPPERCASE ? 0x0008 : 0)
                  | (c->style & CBS_LOWERCASE ? 0x0010 : 0) | (c->style & CBS_OEMCONVERT ? 0x0400 : 0);
         c->edit = c->unicode ? CreateWindowExW_(0, edw, (const WCHAR *)cs->name, es, 0, 0, cs->cx, 10, h, eid, cs->inst, nullptr)
                              : CreateWindowExA_(0, "Edit", (const char *)cs->name, es, 0, 0, cs->cx, 10, h, eid, cs->inst, nullptr);
         if (!c->edit) return -1;
-        c->edit_old = (wndproc_t)SetWindowLongPtrW_(c->edit, -4 /* GWLP_WNDPROC */, (LONG_PTR)edit_sub);
+        c->edit_old = (wndproc_t)subclass(c->edit, -4 /* GWLP_WNDPROC */, (LONG_PTR)edit_sub);
     }
     measure(c);
     c->dropped_h = cs->cy;

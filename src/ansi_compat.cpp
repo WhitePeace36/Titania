@@ -1,7 +1,7 @@
 /*
  * ANSI entry points and small Win32 pieces that MFC programs import (4Classic's TClient left
  * these as unresolved import stubs): user32 character tests and case mapping, GetKeyNameTextA,
- * SetClassLong(Ptr)A, accelerator tables, tabbed text, SendNotifyMessageA, DDE lParam packing,
+ * SetClassLong(Ptr)A, accelerator tables, tabbed text, DDE lParam packing,
  * context help ids, GrayString, DrawState, WinHelp; kernel32
  * GetShortPathNameA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
  * StrFormatKBSizeA; uxtheme GetThemeSysColor; winspool printers (none exist).
@@ -69,10 +69,6 @@ static WINAPI DWORD tt_SetClassLongA(HWND h, int idx, LONG v)
 {
     if (idx == GCLP_MENUNAME_) return (DWORD)tt_SetClassLongPtrA(h, idx, v);
     return api<DWORD (WINAPI *)(HWND, int, LONG)>("user32", "SetClassLongW")(h, idx, v);
-}
-static WINAPI BOOL tt_SendNotifyMessageA(HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    return api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendNotifyMessageW")(h, m, w, l);
 }
 
 /* accelerator tables: ACCEL.key of a character entry (no FVIRTKEY) is an ANSI character */
@@ -343,7 +339,7 @@ static WINAPI LONG tt_DocumentPropertiesA(HWND w, HANDLE h, LPSTR name, void *ou
 
 TT_EXPORTS("user32", ansi_compat_user,
     TT_X(CharUpperBuffA), TT_X(CharLowerBuffA), TT_X(IsCharLowerA), TT_X(IsCharUpperA), TT_X(IsCharAlphaA), TT_X(IsCharAlphaNumericA),
-    TT_X(GetKeyNameTextA), TT_X(SetClassLongPtrA), TT_X(SetClassLongA), TT_X(SendNotifyMessageA),
+    TT_X(GetKeyNameTextA), TT_X(SetClassLongPtrA), TT_X(SetClassLongA),
     TT_X(CreateAcceleratorTableA), TT_X(CopyAcceleratorTableA), TT_X(PackDDElParam), TT_X(UnpackDDElParam), TT_X(FreeDDElParam),
     TT_X(ReuseDDElParam), TT_X(SetWindowContextHelpId), TT_X(GetWindowContextHelpId), TT_X(WinHelpW), TT_X(WinHelpA),
     TT_X(TabbedTextOutA), TT_X(GetTabbedTextExtentA), TT_X(GrayStringW), TT_X(GrayStringA), TT_X(DrawStateW), TT_X(DrawStateA))

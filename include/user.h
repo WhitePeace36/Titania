@@ -24,6 +24,7 @@ typedef struct tt_class {
     HCURSOR cursor;
     HBRUSH background;
     bool unicode;
+    bool dual;                 /* a system control class: both kinds, a window takes its creating API's (user32.cpp) */
     uint8_t *extra;
     struct tt_class *next;
 } tt_class;
@@ -68,11 +69,10 @@ typedef struct tt_window {
     bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */
-    /* the kind of the current window procedure (IsWindowUnicode, typed characters): the creating API,
-     * then the API that installed the procedure (SetWindowLong(Ptr)A/W). `unicode` stays the creating
-     * API's: builtin controls read text parameters by it, as SendMessageA does not convert */
+    /* the kind of the current window procedure (IsWindowUnicode, A/W message translation): the class's
+     * (a system control: the creating API's), then the API that installed the procedure (SetWindowLong(Ptr)A/W).
+     * `unicode` stays the class procedure's: builtin controls read text parameters by it */
     bool proc_unicode;
-    uint8_t ansi_lead;         /* CallWindowProcA to a builtin procedure: a DBCS lead byte waiting for its trail byte */
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup
@@ -276,6 +276,9 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
 /* posts WM_(SYS)(DEAD)CHAR for UTF-16 characters: in the ANSI code page (DBCS: lead byte first) when the
  * window's procedure is an ANSI application procedure, else UTF-16 (builtin controls are Unicode inside) */
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp);
+/* SendMessage without A/W translation, for Titania's controls that speak their window's own kind */
+LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l);
+bool tt_msg_char_atow(MSG *m);   /* IsDialogMessageA: an ANSI character message in UTF-16 (false: a lead byte, kept) */
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

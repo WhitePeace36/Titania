@@ -25,7 +25,7 @@ template <class F> static F api(const char *dll, const char *n) { return (F)tt_b
 #define U32(T, n) using n##_t = T; static n##_t n##_ = nullptr; if (!n##_) n##_ = api<n##_t>("user32", #n)
 
 typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
-static LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { U32(send_t, SendMessageW); return SendMessageW_ ? SendMessageW_(h, m, w, l) : 0; }
+static LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l); }   /* untranslated: the strings are in the windows' own kind (c->unicode / w->unicode) */
 static void invalidate(HWND h) { U32(BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect); if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE); }
 
 /* ------------------------------------------------------------------ scroll bars (scrollbar.cpp) */

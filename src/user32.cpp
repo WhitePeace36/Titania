@@ -132,7 +132,8 @@ typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *p
 enum { SENT_WAIT, SENT_NOTIFY, SENT_CALLBACK, SENT_REPLY };
 typedef void (WINAPI *SENDASYNCPROC_)(HWND, UINT, ULONG_PTR, LRESULT);
 typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result; volatile int done; tt_thread *sender; struct tt_sent *next;
-                         int kind; SENDASYNCPROC_ cb; ULONG_PTR cb_data; } tt_sent;
+                         int kind; SENDASYNCPROC_ cb; ULONG_PTR cb_data;
+                         uint8_t from;   /* the sending API: 0 Titania's own (untranslated), 1 an A function, 2 a W function */ } tt_sent;
 struct tt_msgq {
     pthread_mutex_t lock;
     MSG ring[QMAX];
@@ -331,6 +332,311 @@ static LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
     return call_proc_in_ctx(w, w->proc, w->hwnd, m, wp, lp);
 }
 
+/* ------------------------------------------------------------------ A/W message translation */
+/* Windows translates the parameters of character and text messages whenever the API that hands a message
+ * over (SendMessageA/W & co., DispatchMessageA/W, CallWindowProcA/W, CreateWindowExA/W) and the procedure
+ * that gets it are not of the same kind (Wine: winproc.c WINPROC_CallProcAtoW / WtoA, message.c
+ * map_wparam_AtoW / WtoA). Posted characters are queued in UTF-16; GetMessageA/PeekMessageA give them in
+ * the ANSI code page, a double-byte character as two WM_CHARs. Same kinds, and every other message, go
+ * through untouched (the fast path is one bit test). A UTF-8 ANSI code page keeps characters as UTF-16
+ * codes (topic 67), text is still converted. The procedure's kind: the API that installed it
+ * (w->proc_unicode); Titania's own control procedures take characters as UTF-16 whatever their kind,
+ * text in the kind of the window (w->unicode, which their code reads). */
+enum { MAP_SEND, MAP_POST, MAP_DISPATCH, MAP_CALL, MAP_DIALOG, MAP_N };
+static __thread uint8_t map_lead[MAP_N];      /* per path: a DBCS lead byte waiting for its trail byte */
+static __thread MSG get_trail;                /* GetMessageA/PeekMessageA: the trail byte of a double-byte WM_CHAR */
+static __thread bool get_trail_set;
+static constexpr bool xlate_msg_c(UINT m)
+{
+    switch (m) {
+    case 0x0001: case 0x0081:                               /* WM_CREATE, WM_NCCREATE */
+    case 0x000C: case 0x000D: case 0x000E:                  /* WM_SETTEXT, WM_GETTEXT, WM_GETTEXTLENGTH */
+    case 0x001A: case 0x001B:                               /* WM_SETTINGCHANGE, WM_DEVMODECHANGE */
+    case 0x002F: case 0x0120:                               /* WM_CHARTOITEM, WM_MENUCHAR */
+    case 0x0102: case 0x0103: case 0x0106: case 0x0107:     /* WM_CHAR, WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR */
+    case 0x0286:                                            /* WM_IME_CHAR */
+    case 0x0220:                                            /* WM_MDICREATE */
+    case 0x00C2: case 0x00C4: case 0x00CC:                  /* EM_REPLACESEL, EM_GETLINE, EM_SETPASSWORDCHAR */
+    case 0x0143: case 0x0145: case 0x0148: case 0x0149: case 0x014A: case 0x014C: case 0x014D: case 0x0158:   /* CB_ strings */
+    case 0x0180: case 0x0181: case 0x0189: case 0x018A: case 0x018C: case 0x018D: case 0x018F: case 0x0196: case 0x01A2:   /* LB_ */
+        return true;
+    }
+    return false;
+}
+struct xlate_bits_t { uint32_t b[0x300 / 32]; constexpr xlate_bits_t() : b() { for (UINT m = 0; m < 0x300; m++) if (xlate_msg_c(m)) b[m >> 5] |= 1u << (m & 31); } };
+static constexpr xlate_bits_t xlate_bits{};
+static inline bool xlate_msg(UINT m) { return m < 0x300 && ((xlate_bits.b[m >> 5] >> (m & 31)) & 1); }
+static bool value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 || m == 0x002F || m == 0x0120 || m == 0x00CC; }
+static LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp);
+/* does procedure p of kind `unicode` take message m in UTF-16? */
+static inline bool takes_unicode(const void *p, bool unicode, UINT m)
+{
+    return unicode || (value_char_msg(m) && runtime_proc(p) && p != (const void *)tt_DefWindowProcA);
+}
+static WCHAR acp_char(const char *b, int n)
+{
+    WCHAR c[2] = { 0, 0 };
+    return tt_acp_to_utf16(b, n, c, 2) >= 1 ? c[0] : 0;
+}
+static int char_acp(WCHAR c, unsigned char out[2])   /* 1 or 2 bytes */
+{
+    char b[8];
+    int n = tt_utf16_to_acp(&c, 1, b, (int)sizeof b);
+    if (n <= 0) { out[0] = '?'; return 1; }
+    out[0] = (unsigned char)b[0]; out[1] = n > 1 ? (unsigned char)b[1] : 0;
+    return n > 1 ? 2 : 1;
+}
+/* an ANSI character message's wParam in UTF-16 (map_wparam_AtoW). false: a WM_CHAR lead byte, kept for
+ * the trail byte of the next one on the same path; nothing is delivered */
+static bool char_atow(UINT m, WPARAM *wp, int slot)
+{
+    if (tt_cp_is_utf8(tt_acp)) return true;
+    char ch[2];
+    unsigned char lo = (unsigned char)*wp, hi = (unsigned char)(*wp >> 8);
+    WCHAR c;
+    if (m == WM_CHAR) {
+        if (hi) { ch[0] = (char)lo; ch[1] = (char)hi; c = acp_char(ch, 2); map_lead[slot] = 0; }   /* both bytes at once: lead in the low byte */
+        else if (map_lead[slot]) { ch[0] = (char)map_lead[slot]; ch[1] = (char)lo; c = acp_char(ch, 2); map_lead[slot] = 0; }
+        else if (!tt_acp_lead(lo)) { ch[0] = (char)lo; c = acp_char(ch, 1); }
+        else { map_lead[slot] = lo; return false; }
+        *wp = c;
+        return true;
+    }
+    if (m == 0x0286) {   /* WM_IME_CHAR: lead byte in the high byte */
+        if (hi) { ch[0] = (char)hi; ch[1] = (char)lo; c = acp_char(ch, 2); } else { ch[0] = (char)lo; c = acp_char(ch, 1); }
+    } else if (hi && tt_acp_lead(lo)) { ch[0] = (char)lo; ch[1] = (char)hi; c = acp_char(ch, 2); }
+    else { ch[0] = (char)lo; c = acp_char(ch, 1); }
+    *wp = (*wp & ~(WPARAM)0xFFFF) | c;
+    return true;
+}
+/* a UTF-16 character message's wParam in the ANSI code page for a procedure (not WM_CHAR: that one is
+ * called once per byte) */
+static WPARAM char_wtoa(WPARAM wp)
+{
+    if (tt_cp_is_utf8(tt_acp)) return wp;
+    unsigned char b[2];
+    int n = char_acp((WCHAR)wp, b);
+    return (wp & ~(WPARAM)0xFFFF) | (n == 2 ? (WPARAM)((b[0] << 8) | b[1]) : b[0]);
+}
+/* GetMessageA / PeekMessageA: a retrieved UTF-16 character in the ANSI code page; a double-byte WM_CHAR
+ * gives its lead byte now and its trail byte on the next retrieval (when it was removed) */
+static void msg_wtoa(MSG *m, bool remove)
+{
+    if (!value_char_msg(m->message) || tt_cp_is_utf8(tt_acp)) return;
+    unsigned char b[2];
+    if (m->message == WM_CHAR && !(m->wParam >> 16)) {
+        int n = char_acp((WCHAR)m->wParam, b);
+        if (n == 2 && remove) { get_trail = *m; get_trail.wParam = b[1]; get_trail_set = true; }
+        m->wParam = b[0];
+        return;
+    }
+    if (m->message == 0x0286) { m->wParam = char_wtoa(m->wParam); return; }
+    int n = char_acp((WCHAR)m->wParam, b);
+    m->wParam = (m->wParam & ~(WPARAM)0xFFFF) | b[0] | (n == 2 ? (WPARAM)b[1] << 8 : 0);
+}
+static bool get_trail_take(MSG *m, UINT first, UINT last, bool remove)
+{
+    if (!get_trail_set || !m) return false;
+    if ((first || last) && (first > WM_CHAR || last < WM_CHAR)) return false;
+    *m = get_trail;
+    if (remove) get_trail_set = false;
+    return true;
+}
+/* LB_/CB_ string messages carry strings only for list boxes with strings (else item data) */
+static bool lb_strings(tt_window *w, UINT m)
+{
+    DWORD s = w ? w->style : 0;
+    if (m < 0x0180) return !(s & 0x30 /* CBS_OWNERDRAWFIXED | VARIABLE */) || (s & 0x200 /* CBS_HASSTRINGS */);
+    return !(s & 0x30 /* LBS_OWNERDRAWFIXED | VARIABLE */) || (s & 0x40 /* LBS_HASSTRINGS */);
+}
+/* whole characters of the n-character UTF-16 string s into out (cap bytes, no NUL) */
+static int w2a_cut(const WCHAR *s, int n, char *out, int cap)
+{
+    if (n <= 0 || cap <= 0) return 0;
+    char *a = tt_w2acp(s, n);
+    if (!a) return 0;
+    int k = 0, len = (int)strlen(a);
+    while (k < len) { int step = (int)(tt_cp_next_char(tt_acp, a + k) - (a + k)); if (step <= 0) step = 1; if (k + step > cap) break; k += step; }
+    memcpy(out, a, (size_t)k); free(a);
+    return k;
+}
+static int a2w_cut(const char *s, int n, WCHAR *out, int cap)
+{
+    if (n <= 0 || cap <= 0) return 0;
+    WCHAR *w = tt_acp2w(s, n);
+    if (!w) return 0;
+    int k = (int)tt_wcslen(w); if (k > cap) k = cap;
+    memcpy(out, w, (size_t)k * 2); free(w);
+    return k;
+}
+typedef struct { void *params; HINSTANCE inst; HMENU menu; HWND parent; int cy, cx, y, x; LONG style; const void *name, *cls; DWORD ex; } xl_cs;
+typedef struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM lp; } xl_mdics;
+/* one string of a create structure in the other kind (an atom or NULL stays); 0xFFFF + id (a resource
+ * name) becomes 0xFF + id in ANSI */
+static void *xl_str(const void *s, bool to_uni)
+{
+    if ((uintptr_t)s < 0x10000) return nullptr;
+    if (to_uni) return tt_acp2w((const char *)s, -1);   /* no 0xFF form here: 1251's 0xFF is a letter (Wine: the same) */
+    const WCHAR *w = (const WCHAR *)s;
+    if (w[0] == 0xFFFF) { char *a = (char *)calloc(4, 1); if (a) { a[0] = (char)0xFF; a[1] = (char)w[1]; a[2] = (char)(w[1] >> 8); } return a; }
+    return tt_w2acp(w, -1);
+}
+/* calls call(msg, wParam, lParam) (once, twice for a double-byte WM_CHAR to an ANSI procedure, or not at
+ * all for a WM_CHAR lead byte) with the message in the receiver's kind (to_uni), and gives the result back
+ * in the sender's */
+template <class F>
+static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni, int slot, F &&call)
+{
+    switch (m) {
+    case 0x0102: case 0x0103: case 0x0106: case 0x0107: case 0x0286: case 0x002F: case 0x0120: case 0x00CC:
+        if (to_uni) return char_atow(m, &wp, slot) ? call(m, wp, lp) : 0;
+        if (tt_cp_is_utf8(tt_acp)) return call(m, wp, lp);
+        if (m == WM_CHAR) {
+            unsigned char b[2];
+            int n = char_acp((WCHAR)wp, b);
+            LRESULT r = call(m, b[0], lp);
+            if (n == 2) r = call(m, b[1], lp);
+            return r;
+        }
+        return call(m, char_wtoa(wp), lp);
+    case 0x0001: case 0x0081: {   /* WM_CREATE, WM_NCCREATE */
+        if (!lp) return call(m, wp, lp);
+        xl_cs cs = *(const xl_cs *)lp;
+        void *name = xl_str(cs.name, to_uni), *cls = xl_str(cs.cls, to_uni);
+        if (name) cs.name = name;
+        if (cls) cs.cls = cls;
+        xl_mdics mdi;
+        if (w && (w->exstyle & 0x40 /* WS_EX_MDICHILD */) && cs.params) { mdi = *(const xl_mdics *)cs.params; mdi.title = cs.name; mdi.cls = cs.cls; cs.params = &mdi; }
+        LRESULT r = call(m, wp, (LPARAM)&cs);
+        free(name); free(cls);
+        return r;
+    }
+    case 0x0220: {   /* WM_MDICREATE */
+        if (!lp) return call(m, wp, lp);
+        xl_mdics mdi = *(const xl_mdics *)lp;
+        void *title = xl_str(mdi.title, to_uni), *cls = xl_str(mdi.cls, to_uni);
+        if (title) mdi.title = title;
+        if (cls) mdi.cls = cls;
+        LRESULT r = call(m, wp, (LPARAM)&mdi);
+        free(title); free(cls);
+        return r;
+    }
+    case 0x0143: case 0x014A: case 0x014C: case 0x014D: case 0x0158:
+    case 0x0180: case 0x0181: case 0x018C: case 0x018F: case 0x01A2:
+        if (!lb_strings(w, m)) return call(m, wp, lp);
+        [[fallthrough]];
+    case 0x000C: case 0x001A: case 0x001B: case 0x0145: case 0x018D: case 0x0196: case 0x00C2: {   /* a string in */
+        if (!lp) return call(m, wp, lp);
+        void *s = to_uni ? (void *)tt_acp2w((const char *)lp, -1) : (void *)tt_w2acp((const WCHAR *)lp, -1);
+        if (!s) return 0;
+        LRESULT r = call(m, wp, (LPARAM)s);
+        free(s);
+        return r;
+    }
+    case 0x000D: {   /* WM_GETTEXT: wParam is the buffer's size in the sender's units */
+        size_t n = (size_t)wp;
+        void *t = calloc(n * 2 + 2, 1);
+        if (!t) return 0;
+        LRESULT r = call(m, wp, (LPARAM)t);
+        if (wp && lp) {
+            int k = 0;
+            if (r > 0) {
+                if (to_uni) k = w2a_cut((const WCHAR *)t, (int)(r < (LRESULT)n ? r : (LRESULT)n), (char *)lp, (int)n - 1);
+                else k = a2w_cut((const char *)t, (int)(r < (LRESULT)(n * 2) ? r : (LRESULT)(n * 2)), (WCHAR *)lp, (int)n - 1);
+            }
+            if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0;
+            r = k;
+        }
+        free(t);
+        return r;
+    }
+    case 0x000E: case 0x0149: case 0x018A: {   /* the lengths: an ANSI sender gets the length in bytes */
+        LRESULT r = call(m, wp, lp);
+        if (!to_uni || r <= 0 || (m != 0x000E && !lb_strings(w, m))) return r;
+        UINT gm = m == 0x000E ? 0x000D : m == 0x0149 ? 0x0148 : 0x0189;
+        WCHAR *t = (WCHAR *)calloc((size_t)r + 2, 2);
+        if (!t) return r;
+        LRESULT k = call(gm, m == 0x000E ? (WPARAM)r + 1 : wp, (LPARAM)t);
+        if (k > 0) { if (k > r) k = r; t[k] = 0; char *a = tt_w2acp(t, (int)k); if (a) { r = (LRESULT)strlen(a); free(a); } }
+        free(t);
+        return r;
+    }
+    case 0x0148: case 0x0189: {   /* CB_GETLBTEXT, LB_GETTEXT: the buffer is as long as the item's text */
+        if (!lp || !lb_strings(w, m)) return call(m, wp, lp);
+        LRESULT len = call(m == 0x0148 ? 0x0149 : 0x018A, wp, 0);
+        if (len < 0) return len;
+        void *t = calloc((size_t)len * 2 + 2, 1);
+        if (!t) return -1;
+        LRESULT r = call(m, wp, (LPARAM)t);
+        if (r >= 0) {
+            if (to_uni) { char *a = tt_w2acp((const WCHAR *)t, (int)(r < len ? r : len)); if (a) { r = (LRESULT)strlen(a); memcpy((void *)lp, a, (size_t)r + 1); free(a); } }
+            else { WCHAR *u = tt_acp2w((const char *)t, (int)(r < len ? r : len)); if (u) { r = (LRESULT)tt_wcslen(u); memcpy((void *)lp, u, ((size_t)r + 1) * 2); free(u); } }
+        }
+        free(t);
+        return r;
+    }
+    case 0x00C4: {   /* EM_GETLINE: the first WORD of the buffer is its size in the sender's units */
+        if (!lp) return call(m, wp, lp);
+        WORD n = *(const WORD *)lp;
+        size_t cap = to_uni ? (size_t)n : (size_t)n * 2;
+        void *t = calloc(cap + 2, to_uni ? 2 : 1);
+        if (!t) return 0;
+        *(WORD *)t = (WORD)cap;
+        LRESULT r = call(m, wp, (LPARAM)t);
+        if (r > 0) {
+            int k = to_uni ? w2a_cut((const WCHAR *)t, (int)(r < (LRESULT)cap ? r : (LRESULT)cap), (char *)lp, n)
+                           : a2w_cut((const char *)t, (int)(r < (LRESULT)cap ? r : (LRESULT)cap), (WCHAR *)lp, n);
+            if (k < n) { if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0; }
+            r = k;
+        }
+        free(t);
+        return r;
+    }
+    }
+    return call(m, wp, lp);
+}
+/* window procedure handles: GetWindowLongPtrA/W(GWLP_WNDPROC) of a procedure of the other kind gives
+ * 0xFFFF0000 | index instead of the procedure (Windows and Wine do the same), and CallWindowProcA/W
+ * translate through it */
+#define PROC_SLOTS 4096
+static struct { WNDPROC proc; bool unicode; } proc_slot[PROC_SLOTS];
+static int proc_slots;
+static pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline bool proc_is_handle(const void *p) { return ((uintptr_t)p >> 16) == 0xFFFF; }
+static bool proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
+{
+    unsigned i = (unsigned)((uintptr_t)h & 0xFFFF);
+    if (i >= (unsigned)__atomic_load_n(&proc_slots, __ATOMIC_ACQUIRE)) return false;
+    *p = proc_slot[i].proc; *unicode = proc_slot[i].unicode;
+    return true;
+}
+/* procedure p of kind `unicode` as a caller of kind want_unicode sees it */
+static WNDPROC proc_for(WNDPROC p, bool unicode, bool want_unicode)
+{
+    if (!p || unicode == want_unicode) return p;
+    pthread_mutex_lock(&proc_lock);
+    int i = 0;
+    while (i < proc_slots && !(proc_slot[i].proc == p && proc_slot[i].unicode == unicode)) i++;
+    if (i == proc_slots) {
+        if (i == PROC_SLOTS) { pthread_mutex_unlock(&proc_lock); return p; }   /* full (Wine: the same): the procedure itself */
+        proc_slot[i].proc = p; proc_slot[i].unicode = unicode;
+        __atomic_store_n(&proc_slots, i + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&proc_lock);
+    return (WNDPROC)(uintptr_t)(0xFFFF0000u | (unsigned)i);
+}
+/* calls window w's procedure with a message handed over by an API of kind from_unicode */
+static LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
+{
+    if (!w || !w->proc) return 0;
+    WNDPROC p = w->proc;
+    if (xlate_msg(m)) {
+        bool to = takes_unicode((const void *)p, w->proc_unicode, m);
+        if (to != from_unicode) return translate(w, m, wp, lp, to, slot, [&](UINT m2, WPARAM a, LPARAM b) { return call_proc_in_ctx(w, p, w->hwnd, m2, a, b); });
+    }
+    return call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
+}
+
 /* sent messages are handled in the order they were sent (bug: the list was a stack, so two
  * SendNotifyMessage calls arrived reversed) */
 static void queue_sent(tt_thread *t, tt_sent *s)
@@ -345,15 +651,17 @@ static void queue_sent(tt_thread *t, tt_sent *s)
     __atomic_or_fetch(&q->changed, (uint32_t)QS_SENDMESSAGE_, __ATOMIC_RELEASE);
     tt_thread_wake(t);
 }
-static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
+/* from: 0 Titania's own callers (no translation), 1 an A function, 2 a W function (A/W translation for
+ * the receiving procedure, on the receiver's thread) */
+static LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) return 0;
+    if (!w) { if (from) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     tt_thread *me = tt_ensure_thread();
-    if (w->thread == me) return call_wndproc(w, m, wp, lp);
+    if (w->thread == me) return from ? call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND) : call_wndproc(w, m, wp, lp);
     /* cross-thread: queue to the owner and wait (processing our own sent messages meanwhile) */
     tt_sent *s = ((tt_sent*)calloc(1, sizeof *s));
-    s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT;
+    s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
     queue_sent(w->thread, s);
     while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
@@ -366,6 +674,7 @@ static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (s->done) free(s);   /* otherwise leaked intentionally: the receiver may still touch it */
     return r;
 }
+static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp) { return send_message_from(h, m, wp, lp, 0); }
 
 static void process_sent(struct tt_msgq *q)
 {
@@ -377,7 +686,8 @@ static void process_sent(struct tt_msgq *q)
         pthread_mutex_unlock(&q->lock);
         if (!s) return;
         if (s->kind == SENT_REPLY) { s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
-        s->result = call_wndproc(tt_window_get(s->hwnd), s->msg, s->w, s->l);
+        tt_window *sw = tt_window_get(s->hwnd);
+        s->result = s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND) : call_wndproc(sw, s->msg, s->w, s->l);
         if (s->kind == SENT_NOTIFY) { free(s); continue; }
         if (s->kind == SENT_CALLBACK) { s->kind = SENT_REPLY; queue_sent(s->sender, s); continue; }
         __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
@@ -430,6 +740,7 @@ static tt_class *find_or_system_class(const void *name, bool unicode)
     register_class(&wc, true);   /* fails harmlessly if another thread won the race */
     pthread_mutex_lock(&win_lock);
     c = find_class(n, true);
+    if (c && c->proc == proc) c->dual = true;
     pthread_mutex_unlock(&win_lock);
     return c;
 }
@@ -834,7 +1145,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_class *cls = find_or_system_class(cls_name, unicode);
     if (!cls) {
         /* system classes used by games/launchers for hidden helper windows */
-        WNDCLASSEXW wc = { sizeof wc, 0, tt_DefWindowProcW, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
+        WNDCLASSEXW wc = { sizeof wc, 0, unicode ? tt_DefWindowProcW : tt_DefWindowProcA, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
         if (!register_class(&wc, unicode)) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }
         cls = find_class(cls_name, unicode);
     }
@@ -850,7 +1161,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = hwnd;
     w->cls = cls; w->proc = cls->proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
-    w->unicode = w->proc_unicode = unicode; w->enabled = true;
+    /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
+     * system controls are both and take the creating API's, as their A and W procedures do on Windows */
+    w->unicode = w->proc_unicode = cls->dual ? unicode : cls->unicode; w->enabled = true;
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     /* A child has a parent; anything else, WS_CHILD | WS_POPUP included, is a top-level window owned by the
@@ -901,13 +1214,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
      * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle
      * adopted the orphans) and gives the handle back (bug: the slot stayed taken; 16384 refused creations
      * and CreateWindow failed for good). */
-    if (!call_wndproc(w, WM_NCCREATE, 0, (LPARAM)&cs)) {
+    /* the create structure's strings in the procedure's kind (bug: the creating API's) */
+    if (!call_wndproc_from(w, WM_NCCREATE, 0, (LPARAM)&cs, unicode, MAP_CALL)) {
         TT_TRACE("WM_NCCREATE returned FALSE\n");
         destroy_window(w, DESTROY_NCCREATE_FAILED);
         return NULL;
     }
     update_client(w, true);
-    if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
+    if (call_wndproc_from(w, WM_CREATE, 0, (LPARAM)&cs, unicode, MAP_CALL) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
     if (!(tt_is_child_style(style)) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
         /* a menu or a tooltip: an xdg_popup of its owner's surface when that is on screen (menus grab the
@@ -1530,25 +1844,17 @@ static void set_title(tt_window *w, const WCHAR *t)
     if (w->wl) { char *u = tt_w2u(c, -1); tt_wl_set_title(w->wl, u); free(u); }
 }
 /* SetWindowText sends WM_SETTEXT, as on Windows: controls repaint and subclasses see the change.
- * The string goes in the window's own character set. */
+ * SendMessageA/W's translation puts the string in the procedure's kind. */
 static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
 {
     static const WCHAR empty[1] = { 0 };
-    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (w->unicode) return send_message(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty)) != 0;
-    char *a = tt_w2acp(t ? t : empty, -1);   /* an ANSI window: the ANSI code page */
-    BOOL r = send_message(h, WM_SETTEXT, 0, (LPARAM)a) != 0;
-    free(a);
-    return r;
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
 }
 static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 {
-    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!w->unicode) return send_message(h, WM_SETTEXT, 0, (LPARAM)(t ? t : "")) != 0;
-    WCHAR *u = tt_acp2w(t ? t : "", -1);
-    BOOL r = send_message(h, WM_SETTEXT, 0, (LPARAM)u) != 0;
-    free(u);
-    return r;
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : ""), 1) != 0;
 }
 /* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
 static int title_text_w(HWND h, LPWSTR buf, int n)
@@ -1564,34 +1870,18 @@ static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
     tt_window *w = tt_window_get(h);
     if (!w || n <= 0 || !buf) { if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     buf[0] = 0;
-    if (w->unicode) return (int)send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
-    char *a = (char *)calloc((size_t)n * 4 + 1, 1);
-    send_message(h, WM_GETTEXT, (WPARAM)n * 4, (LPARAM)a);
-    int l = tt_acp_to_utf16(a, -1, buf, n);
-    free(a);
-    if (l <= 0) { buf[0] = 0; return 0; }
-    if (l > n) l = n;
-    buf[l - 1] = 0;
-    return (int)tt_wcslen(buf);
+    return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 2);
 }
 static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
     if (!w || n <= 0 || !buf) { if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     buf[0] = 0;
-    if (!w->unicode) return (int)send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
-    WCHAR *t = (WCHAR *)calloc((size_t)n + 1, sizeof(WCHAR));
-    send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)t);
-    char *s = tt_w2acp(t, -1);
-    free(t);
-    int l = (int)strlen(s);
-    if (l >= n) l = n - 1;
-    memcpy(buf, s, (size_t)l); buf[l] = 0;
-    free(s);
-    return l;
+    return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 1);
 }
-static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message(h, WM_GETTEXTLENGTH, 0, 0); }
-static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message(h, WM_GETTEXTLENGTH, 0, 0); }
+/* the A length counts bytes in the ANSI code page (bug: UTF-16 units: a Shift-JIS title was cut in half) */
+static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2); }
+static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 1); }
 
 /* ------------------------------------------------------------------ geometry APIs */
 
@@ -1903,7 +2193,7 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
     }
     switch (idx) {
-    case GWL_WNDPROC: return (LONG_PTR)w->proc;
+    case GWL_WNDPROC: return (LONG_PTR)proc_for(w->proc, w->proc_unicode, true);
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
     case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
     case GWL_ID: return w->id;
@@ -1925,7 +2215,13 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     LONG_PTR old = tt_GetWindowLongPtrW(h, idx);
     switch (idx) {
-    case GWL_WNDPROC: w->proc = (WNDPROC)v; w->proc_unicode = unicode; w->ansi_lead = 0; break;
+    case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
+        old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
+        WNDPROC p = (WNDPROC)v; bool k = unicode;
+        if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        w->proc = p; w->proc_unicode = k;
+        break;
+    }
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
     case GWLP_HWNDPARENT:
         if (tt_is_child(w)) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
@@ -1950,6 +2246,16 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     return old;
 }
 static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, true); }
+/* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind comes as a procedure handle that
+ * CallWindowProc translates through (bug: the procedure itself, which CallWindowProcA then called with
+ * ANSI parameters although it takes UTF-16, and the other way round) */
+static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx)
+{
+    tt_window *w = idx == GWL_WNDPROC ? tt_window_get(h) : nullptr;
+    if (w) return (LONG_PTR)proc_for(w->proc, w->proc_unicode, false);
+    return tt_GetWindowLongPtrW(h, idx);
+}
+static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)tt_GetWindowLongPtrA(h, idx); }
 static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
 static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)tt_GetWindowLongPtrW(h, i); }
 static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true); }
@@ -1957,12 +2263,17 @@ static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_w
 
 /* ------------------------------------------------------------------ messages */
 
-static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
+static LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
-    if (h == (HWND)(LONG_PTR)0xFFFF) { FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c))) send_message(c->hwnd, m, w, l); return 0; }
-    return send_message(h, m, w, l);
+    if (h == (HWND)(LONG_PTR)0xFFFF) { FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c))) send_message_from(c->hwnd, m, w, l, from); return 0; }
+    return send_message_from(h, m, w, l, from);
 }
-static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_message(h, m, w, l); if (r) *r = (DWORD_PTR)x; return 1; }
+/* SendMessageA/W: the parameters translated for the window procedure's kind (bug: A was W) */
+static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 2); }
+static WINAPI LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 1); }
+static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_api(h, m, w, l, 2); if (r) *r = (DWORD_PTR)x; return 1; }
+static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_api(h, m, w, l, 1); if (r) *r = (DWORD_PTR)x; return 1; }
+LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, m, w, l); }
 /* messages below WM_USER whose parameters point at memory: the asynchronous senders refuse them for
  * other threads (ERROR_MESSAGE_SYNC_ONLY), as the pointed-at data would be gone */
 static bool pointer_message(UINT m)
@@ -1977,11 +2288,11 @@ static bool pointer_message(UINT m)
 }
 /* SendNotifyMessage / SendMessageCallback: the own thread's window runs the message at once; another
  * thread's gets it as a sent message without the sender waiting */
-static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind)
+static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from)
 {
     if ((uintptr_t)h == 0xFFFF) {                   /* HWND_BROADCAST: every top-level window */
         FOR_WINDOWS(t) {
-            if (!t->destroyed && !(tt_is_child(t))) send_async(t->hwnd, m, w, l, cb, data, kind);
+            if (!t->destroyed && !(tt_is_child(t))) send_async(t->hwnd, m, w, l, cb, data, kind, from);
         }
         return TRUE;
     }
@@ -1989,28 +2300,45 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
     tt_thread *me = tt_ensure_thread();
     if (win->thread == me) {
-        LRESULT r = call_wndproc(win, m, w, l);
+        LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
         if (cb) cb(h, m, data, r);
         return TRUE;
     }
     if (pointer_message(m)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
-    s->hwnd = h; s->msg = m; s->w = w; s->l = l; s->sender = me; s->kind = kind; s->cb = cb; s->cb_data = data;
+    s->hwnd = h; s->msg = m; s->w = w; s->l = l; s->sender = me; s->kind = kind; s->cb = cb; s->cb_data = data; s->from = from;
     queue_sent(win->thread, s);
     return TRUE;
 }
-static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY); }
+static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 2); }
+static WINAPI BOOL tt_SendNotifyMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 1); }
 static WINAPI BOOL tt_SendMessageCallbackW(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
 {
-    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY);
+    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY, 2);
 }
-static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data) { return tt_SendMessageCallbackW(h, m, w, l, cb, data); }
+static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
+{
+    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY, 1);
+}
 static WINAPI BOOL tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     return queue_post(w->thread, h, m, wp, lp);
+}
+/* PostMessageA / PostThreadMessageA: characters are queued in UTF-16 (GetMessageA gives them back in the
+ * ANSI code page); a WM_CHAR lead byte waits for its trail byte and posts nothing (Windows, Wine) */
+static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp);
+static WINAPI BOOL tt_PostMessageA(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (value_char_msg(m) && !char_atow(m, &wp, MAP_POST)) return TRUE;
+    return tt_PostMessageW(h, m, wp, lp);
+}
+static WINAPI BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (value_char_msg(m) && !char_atow(m, &wp, MAP_POST)) return TRUE;
+    return tt_PostThreadMessageW(tid, m, wp, lp);
 }
 static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -2412,6 +2740,22 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
         tt_futex_wait(&me->wake_seq, seq, t >= 0 ? &ts : NULL);
     }
 }
+/* the A forms: characters in the ANSI code page, a double-byte one as two WM_CHARs (bug: aliases of the
+ * W functions; the queue held whatever post_chars had guessed for the window) */
+static WINAPI BOOL tt_PeekMessageA(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+{
+    if (get_trail_take(m, a, b, flags & PM_REMOVE)) return TRUE;
+    if (!tt_PeekMessageW(m, h, a, b, flags)) return FALSE;
+    msg_wtoa(m, flags & PM_REMOVE);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
+{
+    if (get_trail_take(m, a, b, true)) return TRUE;
+    BOOL r = tt_GetMessageW(m, h, a, b);
+    msg_wtoa(m, true);
+    return r;
+}
 /* MsgWaitForMultipleObjectsEx: what wakes it. New messages of the mask's classes (since GetQueueStatus /
  * PeekMessage last looked), or with MWMO_INPUTAVAILABLE any of them in the queue. Titania's internal
  * messages wake it too; they are handled here and the wait goes on. */
@@ -2529,17 +2873,22 @@ static WINAPI BOOL tt_TranslateMessage(const MSG *m)
     }
     return TRUE;
 }
-static WINAPI LRESULT tt_DispatchMessageW(const MSG *m)
+/* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
+static LRESULT dispatch_message(const MSG *m, bool unicode)
 {
     if (m->message == WM_TIMER && m->lParam) { ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time()); return 0; }
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return 0;
-    if (m->message != WM_PAINT) return call_wndproc(w, m->message, m->wParam, m->lParam);
+    if (m->message != WM_PAINT) return call_wndproc_from(w, m->message, m->wParam, m->lParam, unicode, MAP_DISPATCH);
     uint32_t seq = paint_seq;
     LRESULT r = call_wndproc(w, m->message, m->wParam, m->lParam);
     if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
     return r;
 }
+static WINAPI LRESULT tt_DispatchMessageW(const MSG *m) { return dispatch_message(m, true); }
+static WINAPI LRESULT tt_DispatchMessageA(const MSG *m) { return dispatch_message(m, false); }
+/* IsDialogMessageA (dialog.cpp): an ANSI character message in UTF-16; false: a lead byte, kept */
+bool tt_msg_char_atow(MSG *m) { return !value_char_msg(m->message) || char_atow(m->message, &m->wParam, MAP_DIALOG); }
 
 static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
 {
@@ -2803,41 +3152,36 @@ static LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
         for (LONG i = 0; i < n; i++) {
             WPARAM c = buf[(size_t)i];
             if (lead && lead(buf[(size_t)i]) && i + 1 < n) { c = (c << 8) | buf[(size_t)i + 1]; i++; }
-            send_message(h, 0x0286, c, 1);
+            send_message_from(h, 0x0286, c, 1, 1);
         }
         return 0;
     }
-    if (m == 0x0286) {   /* WM_IME_CHAR: a double-byte character is two WM_CHARs */
-        if (wp >> 8) tt_PostMessageW(h, WM_CHAR, (wp >> 8) & 0xFF, lp);
-        tt_PostMessageW(h, WM_CHAR, wp & 0xFF, lp);
+    if (m == 0x0286) {   /* WM_IME_CHAR: a double-byte character is two WM_CHARs (PostMessageA joins them again in the queue) */
+        if (wp >> 8) tt_PostMessageA(h, WM_CHAR, (wp >> 8) & 0xFF, lp);
+        tt_PostMessageA(h, WM_CHAR, wp & 0xFF, lp);
         return 0;
     }
     return tt_DefWindowProcW(h, m, wp, lp);
 }
-static WINAPI LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l)
+/* CallWindowProcA/W: a procedure handle (GetWindowLongPtr of a procedure of the other kind) names the
+ * procedure and its kind; a plain pointer is taken to be of the caller's kind. The message is translated
+ * when the kinds differ; Titania's control procedures take characters as UTF-16 (an ANSI subclass handing
+ * WM_CHAR on to a builtin control: bug, the byte arrived as a UTF-16 code; topic 67) */
+static LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
 {
+    bool kind = unicode;
+    if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &kind)) return 0;
     if (!p) return 0;
     tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI context */
-    if (!win) return p(h, m, w, l);
-    return call_proc_in_ctx(win, p, h, m, w, l);
-}
-/* CallWindowProcA: an ANSI subclass handing WM_CHAR & co. on to a builtin control's (Unicode) procedure:
- * the ANSI byte becomes its UTF-16 character, a DBCS lead byte waits for its trail byte, as Windows'
- * A->W translation does (bug: the byte reached the control as a UTF-16 code) */
-static WINAPI LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    if (p && is_char_msg(m) && runtime_proc((const void *)p) && !tt_cp_is_utf8(tt_acp) && w < 0x100) {
-        tt_window *win = tt_window_get(h);
-        char b[2]; int k = 0;
-        if (win && win->ansi_lead) { b[k++] = (char)win->ansi_lead; win->ansi_lead = 0; }
-        b[k++] = (char)w;
-        if (k == 1 && tt_acp_lead((unsigned char)w)) { if (win) win->ansi_lead = (uint8_t)w; return 0; }
-        WCHAR c;
-        if (tt_acp_to_utf16(b, k, &c, 1) != 1) c = 0xFFFD;
-        w = c;
+    auto call = [&](UINT m2, WPARAM a, LPARAM b) -> LRESULT { return win ? call_proc_in_ctx(win, p, h, m2, a, b) : p(h, m2, a, b); };
+    if (xlate_msg(m)) {
+        bool to = takes_unicode((const void *)p, kind, m);
+        if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
     }
-    return tt_CallWindowProcW(p, h, m, w, l);
+    return call(m, wp, lp);
 }
+static WINAPI LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, true); }
+static WINAPI LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, false); }
 
 /* ------------------------------------------------------------------ backend events (Wayland thread) */
 
@@ -3223,18 +3567,12 @@ static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
     }
     return key_chars_pack(c, n, false, sys);
 }
-/* WM_(SYS)(DEAD)CHAR: an ANSI window with an application procedure gets the character in the ANSI code
- * page, a double-byte one as two messages, lead byte first (what GetMessageA does on Windows); a builtin
- * control (Unicode inside; bug: it got the ANSI bytes as UTF-16 codes, 1251 'ya' became 'y') and a
- * UTF-8 ANSI code page keep the UTF-16 code */
+/* WM_(SYS)(DEAD)CHAR: queued in UTF-16, as Windows does; GetMessageA/PeekMessageA give an ANSI window's
+ * loop the ANSI code page (a double-byte character as two messages, lead byte first) and DispatchMessageW
+ * translates for an ANSI procedure (bug: post_chars queued ANSI bytes by the window's kind, which a W loop
+ * then saw, and an A loop on a builtin control got UTF-16 codes from GetMessageA) */
 static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
-    if (!w->proc_unicode && !tt_cp_is_utf8(tt_acp) && !runtime_proc((const void *)w->proc)) {
-        char a[16];
-        int k = tt_utf16_to_acp(c, n, a, sizeof a);
-        for (int i = 0; i < k; i++) queue_post(w->thread, w->hwnd, msg, (unsigned char)a[i], lp);
-        return;
-    }
     for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, msg, c[i], lp);
 }
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp)
@@ -5802,14 +6140,14 @@ TT_EXPORTS("user32", user32,
     TT_X(BringWindowToTop), TT_X(SetForegroundWindow), TT_X(GetForegroundWindow), TT_X(GetActiveWindow), TT_X(SetActiveWindow),
     TT_X(GetFocus), TT_X(SetFocus), TT_X(SetCapture), TT_X(ReleaseCapture), TT_X(GetCapture), TT_X(FlashWindow), TT_X(FlashWindowEx),
     TT_X(UpdateWindow), TT_X(InvalidateRect), TT_X(ValidateRect), TT_X(RedrawWindow), TT_X(GetWindowPlacement), TT_X(SetWindowPlacement),
-    TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW), { "GetWindowLongPtrA", (void *)tt_GetWindowLongPtrW }, TT_X(SetWindowLongPtrA),
-    TT_X(GetWindowLongW), TT_X(SetWindowLongW), { "GetWindowLongA", (void *)tt_GetWindowLongW }, TT_X(SetWindowLongA),
-    TT_X(SendMessageW), { "SendMessageA", (void *)tt_SendMessageW }, TT_X(SendMessageTimeoutW), { "SendMessageTimeoutA", (void *)tt_SendMessageTimeoutW },
-    TT_X(SendNotifyMessageW), TT_X(SendMessageCallbackW), TT_X(SendMessageCallbackA), TT_X(PostMessageW), { "PostMessageA", (void *)tt_PostMessageW }, TT_X(PostThreadMessageW),
-    { "PostThreadMessageA", (void *)tt_PostThreadMessageW }, TT_X(PostQuitMessage),
-    TT_X(PeekMessageW), { "PeekMessageA", (void *)tt_PeekMessageW }, TT_X(GetMessageW), { "GetMessageA", (void *)tt_GetMessageW }, TT_X(WaitMessage),
+    TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW), TT_X(GetWindowLongPtrA), TT_X(SetWindowLongPtrA),
+    TT_X(GetWindowLongW), TT_X(SetWindowLongW), TT_X(GetWindowLongA), TT_X(SetWindowLongA),
+    TT_X(SendMessageW), TT_X(SendMessageA), TT_X(SendMessageTimeoutW), TT_X(SendMessageTimeoutA),
+    TT_X(SendNotifyMessageW), TT_X(SendNotifyMessageA), TT_X(SendMessageCallbackW), TT_X(SendMessageCallbackA), TT_X(PostMessageW), TT_X(PostMessageA), TT_X(PostThreadMessageW),
+    TT_X(PostThreadMessageA), TT_X(PostQuitMessage),
+    TT_X(PeekMessageW), TT_X(PeekMessageA), TT_X(GetMessageW), TT_X(GetMessageA), TT_X(WaitMessage),
     TT_X(MsgWaitForMultipleObjects), TT_X(MsgWaitForMultipleObjectsEx), TT_X(GetQueueStatus), TT_X(GetInputState),
-    TT_X(TranslateMessage), TT_X(DispatchMessageW), { "DispatchMessageA", (void *)tt_DispatchMessageW }, TT_X(SetTimer), TT_X(KillTimer),
+    TT_X(TranslateMessage), TT_X(DispatchMessageW), TT_X(DispatchMessageA), TT_X(SetTimer), TT_X(KillTimer),
     TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), TT_X(CallWindowProcA),
     TT_X(GetAsyncKeyState), TT_X(GetKeyState), TT_X(GetKeyboardState), TT_X(SetKeyboardState), TT_X(MapVirtualKeyW), TT_X(MapVirtualKeyExW),
     TT_X(MapVirtualKeyA), TT_X(MapVirtualKeyExA), TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout),

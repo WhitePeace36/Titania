@@ -584,7 +584,15 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
     DispatchMessageW_(m);
     return TRUE;
 }
-static WINAPI BOOL tt_IsDialogMessageA(HWND dlg, MSG *m) { return tt_IsDialogMessageW(dlg, m); }
+/* the ANSI character in UTF-16 for the dialog's controls (bug: the byte reached them as a UTF-16 code);
+ * a DBCS lead byte is kept for its trail byte and the message counts as handled */
+static WINAPI BOOL tt_IsDialogMessageA(HWND dlg, MSG *m)
+{
+    if (!m) return tt_IsDialogMessageW(dlg, m);
+    MSG w = *m;
+    if (!tt_msg_char_atow(&w)) return TRUE;
+    return tt_IsDialogMessageW(dlg, &w);
+}
 
 static WINAPI HWND tt_GetNextDlgTabItem(HWND dlg, HWND ctl, BOOL prev)
 {
