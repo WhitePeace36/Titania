@@ -1263,7 +1263,10 @@ DWORD tt_thread_id(tt_thread *t)
         /* a thread whose host thread failed to start never gets one (CreateThread marks it finished before it
          * takes it off the list: a Toolhelp snapshot waits here holding the list lock). The timeout covers a
          * wake between the check and the wait. */
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
+        /* (the tid is read again: a thread that started and ended between the two loads has one. Bug: CreateThread
+         * returned thread ID 0 for a short thread when the creator was preempted right there; process.exe
+         * threadlife's OpenThread race hit it about once in 150000 threads.) */
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
         struct timespec ts = { 0, 10000000 };
         tt_futex_wait((uint32_t *)&t->tid, 0, &ts);
     }

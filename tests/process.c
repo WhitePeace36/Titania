@@ -612,7 +612,9 @@ static DWORD WINAPI tl_racer(void *arg)
         HANDLE c = d ? CreateThread(NULL, 0, tl_closer, d, 0, NULL) : NULL;
         if (!c) InterlockedIncrement(&tl_bad);
         if (i & 1) Sleep(0);
-        HANDLE o = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, tid);   /* h is open: always found */
+        /* h is open: always found. (Bug: CreateThread gave tid 0 when the thread started and ended while the creator
+         * was preempted inside tt_thread_id: OpenThread(0) failed here.) */
+        HANDLE o = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, tid);
         if (!o) InterlockedIncrement(&tl_bad);
         if (WaitForSingleObject(h, 10000) != WAIT_OBJECT_0 || !GetExitCodeThread(h, &code) || code != (i & 0xFFFF)) InterlockedIncrement(&tl_bad);
         if (o && (!GetExitCodeThread(o, &code) || code != (i & 0xFFFF) || GetThreadId(o) != tid)) InterlockedIncrement(&tl_bad);
@@ -665,6 +667,7 @@ static void test_thread_lifetime(void)
     tl_stop = 1;
     for (int i = 0; i < 4; i++) { CHECK(WaitForSingleObject(r[i], 30000) == WAIT_OBJECT_0); CloseHandle(r[i]); }
     CHECK(tl_bad == 0 && tl_rounds > 100);
+    if (tl_bad || tl_rounds <= 100) printf("  threadlife races: %ld bad, %ld rounds\n", (long)tl_bad, (long)tl_rounds);
     CloseHandle(tl_go);
 }
 
