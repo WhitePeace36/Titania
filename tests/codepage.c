@@ -1299,6 +1299,22 @@ static int test_awmsg(UINT cp, WCHAR ch)
         CHECK(GetClassInfoA(inst, "aw_h", &got) && got.lpfnWndProc == aw_proca);
         DestroyWindow(hx); DestroyWindow(hy);
     }
+    /* an unknown procedure handle is refused like SetClassLongPtr does (review 99 N3: kept and called) */
+    {
+        WNDCLASSA bc = { 0 }; bc.lpfnWndProc = (WNDPROC)(ULONG_PTR)0xFFFF0FFF; bc.hInstance = inst; bc.lpszClassName = "aw_bad";
+        SetLastError(0xdeadbeef);
+        CHECK(!RegisterClassA(&bc) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* RichEdit made before riched20 is loaded: its kind goes by the class name, not the creating API
+     * (review 99 N2: an ANSI-made RichEdit20W was ANSI) */
+    {
+        HWND r1 = CreateWindowExA(0, "RichEdit20W", "", WS_CHILD, 0, 0, 50, 20, ha, NULL, inst, NULL);
+        HWND r2 = CreateWindowExW(0, L"RichEdit20A", L"", WS_CHILD, 0, 0, 50, 20, hw, NULL, inst, NULL);
+        CHECK(r1 && IsWindowUnicode(r1) && r2 && !IsWindowUnicode(r2));
+        SetWindowTextA(r1, ta);
+        CHECK(GetWindowTextW(r1, w, 64) == 2 && !lstrcmpW(w, tw));
+        DestroyWindow(r1); DestroyWindow(r2);
+    }
 
     DestroyWindow(hw); DestroyWindow(ha);
     if (fails) { printf("%d failures\n", fails); return 1; }

@@ -557,8 +557,9 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 
 /* the window procedure of a system class, or NULL (user32 registers these lazily) */
-WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
+WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind)
 {
+    *kind = -1;   /* both kinds unless said otherwise */
     auto is = [&](const char *s) {
         size_t i = 0;
         for (; s[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)s[i]) return false;
@@ -577,7 +578,10 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     /* RichEdit: loading riched20/msftedit/riched32 registers the classes; this covers windows created
      * before (unknown classes would otherwise become plain DefWindowProc windows) */
     extern WNDPROC tt_richedit_class_proc(const WCHAR *, int *, UINT *);  /* richedit.cpp */
-    if (WNDPROC p = tt_richedit_class_proc(name, wnd_extra, style)) return p;
+    /* RichEdit's kind goes by the class name as on Windows (RichEdit20A / RichEdit: ANSI, RichEdit20W /
+     * RICHEDIT50W: Unicode), not by the creating API (review 99 N2: an ANSI-made RichEdit20W answered
+     * EM_GETTEXTRANGE in ANSI) */
+    if (WNDPROC p = tt_richedit_class_proc(name, wnd_extra, style)) { size_t n = 0; while (name[n]) n++; *kind = n && (name[n - 1] | 0x20) == 'w'; return p; }
     return tt_dialog_class_proc(name, wnd_extra, style);
 }
 
