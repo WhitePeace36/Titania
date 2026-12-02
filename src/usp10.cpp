@@ -1179,10 +1179,55 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
     return S_OK;
 }
 
+/* the fallback shaper's standard ligatures (GSUB 'liga' and 'clig', ligature substitutions) for
+ * scripts without complex shaping, as HarfBuzz and Uniscribe apply them: x86 without HarfBuzz lays
+ * out Latin text like x86-64. The ligature keeps the first character's cluster. */
+void gsub_ligate(usp_cache *c, ULONG script, std::vector<sglyph> &gl)
+{
+    const std::vector<uint8_t> *tp = layout_tables(c, 0);
+    if (!tp || gl.size() < 2) return;
+    const std::vector<uint8_t> &t = *tp;
+    static const ULONG want[] = { TAG('l','i','g','a'), TAG('c','l','i','g') };
+    std::vector<unsigned> lookups;
+    gsub_lookups(t, script, 0, true, want, 2, lookups);
+    int budget = 1 << 20;   /* ligature candidates tried: bounded for hostile fonts */
+    for (unsigned li : lookups)
+        gsub_subtables(t, li, 4, [&](size_t st) {
+            if (be16(t, st) != 1) return true;
+            size_t cov = off_add(st, be16(t, st + 2));
+            unsigned nsets = be16(t, st + 4);
+            std::vector<sglyph> out;
+            out.reserve(gl.size());
+            for (size_t i = 0; i < gl.size(); ) {
+                int ci = gl[i].mark ? -1 : coverage_index(t, cov, gl[i].gid);
+                bool done = false;
+                if (ci >= 0 && (unsigned)ci < nsets) {
+                    size_t set = st + be16(t, st + 6 + (size_t)ci * 2);
+                    for (unsigned k = 0, nl = be16(t, set); k < nl && !done && budget > 0 && in_table(t, set + 2 + (size_t)k * 2, 2); k++) {
+                        size_t lig = set + be16(t, set + 2 + (size_t)k * 2);
+                        unsigned comps = be16(t, lig + 2);
+                        budget--;
+                        if (comps < 2 || i + comps > gl.size() || !in_table(t, lig + 4, (size_t)(comps - 1) * 2)) continue;
+                        unsigned m = 1;
+                        while (m < comps && !gl[i + m].mark && gl[i + m].gid == be16(t, lig + 4 + (size_t)(m - 1) * 2)) m++;
+                        if (m < comps) continue;
+                        sglyph g = gl[i];
+                        g.gid = (WORD)be16(t, lig);
+                        out.push_back(g);
+                        i += comps; done = true;
+                    }
+                }
+                if (!done) out.push_back(gl[i++]);
+            }
+            gl.swap(out);
+            return budget > 0;
+        });
+}
+
 #ifdef USP_HB
 inline hb_tag_t hbtag(ULONG t) { return __builtin_bswap32(t); }
 void shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const WCHAR *s, int n,
-              const std::vector<range_features> &ranges, std::vector<sglyph> &gl)
+              const std::vector<range_features> &ranges, bool plain, std::vector<sglyph> &gl)
 {
     hb_buffer_t *b = hb.buffer_create();
     hb.buffer_add_utf16(b, (const uint16_t *)s, n, 0, n);
@@ -1196,6 +1241,13 @@ void shape_hb(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG
     if (psa->s.fInhibitLigate) {
         feats.push_back({ HB_TAG('l','i','g','a'), 0, 0, (unsigned)-1 });
         feats.push_back({ HB_TAG('c','l','i','g'), 0, 0, (unsigned)-1 });
+    }
+    if (plain) {
+        /* scripts without complex shaping: Uniscribe's standard ligatures, but no kerning or
+         * contextual alternates, so the advances are GDI's (GetTextExtentPoint) */
+        feats.push_back({ HB_TAG('k','e','r','n'), 0, 0, (unsigned)-1 });
+        feats.push_back({ HB_TAG('c','a','l','t'), 0, 0, (unsigned)-1 });
+        feats.push_back({ HB_TAG('r','c','l','t'), 0, 0, (unsigned)-1 });
     }
     for (const range_features &r : ranges)
         for (int i = 0; i < r.n; i++)
@@ -1252,11 +1304,16 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
             gl.push_back({ ch, i, false, 0, 0, 0, 0 });
         }
     } else {
+        /* Latin, Greek, Cyrillic, CJK...: no kerning (HarfBuzz) and the same ligatures without HarfBuzz */
+        bool plain = !sc_complex(psa->eScript);
 #ifdef USP_HB
-        if (c->font) shape_hb(c, psa, script_tag, lang_tag, s.data(), n, ranges, gl);
+        if (c->font) shape_hb(c, psa, script_tag, lang_tag, s.data(), n, ranges, plain, gl);
         else
 #endif
-        if ((hr = shape_simple(hdc, c, psa, s.data(), n, gl)) != S_OK) return hr;
+        {
+            if ((hr = shape_simple(hdc, c, psa, s.data(), n, gl)) != S_OK) return hr;
+            if (plain && c->sfnt && !psa->s.fInhibitLigate) gsub_ligate(c, script_tag ? script_tag : scripts[psa->eScript].tag, gl);
+        }
         /* a complex script the font has no glyphs for: the caller falls back to another font */
         if (sc_complex(psa->eScript) && psa->eScript != SC_CONTROL && psa->eScript != SC_SURROGATES) {
             bool any = false, real = false;
