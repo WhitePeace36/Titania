@@ -651,14 +651,38 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   window watches that process (pidfd) and destroys the child when it ends. The
   owner of a new parent in another process records its foreign child (`XC_CHILD_ADD`) for
   `EnumChildWindows`/`FindWindowEx` and destroys it with the parent. Measured (loaded 14-core host,
-  best of runs): cross-process `SendMessage` round trip ~18 us. Not yet: showing an embedded
-  child's pixels in the parent's surface and routing input to it (design: the child's process hands
-  its frames — GDI shm buffers or the dmabufs of the existing presenter channel — to the parent's
-  process, which attaches them to a `wl_subsurface` of its toplevel at the child's rectangle,
-  clipped with `wp_viewport`, and forwards pointer/keyboard events over the rectangle as input
-  messages; xdg-foreign only parents toplevels and cannot embed); screen coordinates of a child
-  whose parent is in another process (its rectangle stays parent-relative); GDI on another
-  process's window.
+  best of runs): cross-process `SendMessage` round trip ~18 us.
+  **Embedded children** (topic 104b, `src/xembed.cpp` child side, `src/xwindow.cpp` parent side):
+  a child window E whose parent P is in another process (cross-process `SetParent` or
+  `CreateWindow`) has no surface; its process opens an embed channel to P's process per E (broker
+  op `HB_WINEMBED`; refused unless the peer owns E and P is the receiver's window), same framing as
+  the presenter channel. E's place relative to P's client area and its visibility go over it
+  (`XE_GEOM`), and E's GDI frames: gdi.cpp's window surface for E is copied (only what changed since
+  that buffer was last used) into one of three sealed memfd buffers and presented; a frame that
+  finds no free buffer is not waited for, its damage rides on the next buffer that comes back. P's
+  process puts the frames on a desynchronised `wl_subsurface` of P's toplevel surface at E's place,
+  clipped to P's and every ancestor's client area by `wp_viewport` (source crop), with an empty
+  input region; frames are paced by its frame callbacks (newest wins), damage passed through. A
+  swapchain on E (vulkan.cpp, 64-bit) uses the presenter channel to P's process with E's HWND, and
+  its dmabufs (explicit sync included) go to the same subsurface; GDI frames wait while one presents.
+  Placement follows `SetWindowPos`/`ShowWindow` of any window in P's process (nothing is committed
+  when nothing moved); a hidden or clipped-away child is unmapped and asked for a whole frame again
+  (`XE_EXPOSE`) when it shows; the subsurface goes when E is destroyed, re-parented away, or its
+  process ends. Input: P's process hit-tests the pointer against the visible rectangles of its
+  embeds (topmost over P's own children, as the subsurface is on top) and forwards mouse messages
+  (Wayland's implicit grab while a button is held, or the child's `SetCapture`) as `XE_MOUSE`
+  relative to E; E's process hit-tests within E's tree and queues them as hardware input
+  (`WM_NCHITTEST`/`WM_SETCURSOR` run there; the cursor shape comes back as `XE_CURSOR`). Keys go to
+  E's process while a window under E has the focus (`SetFocus` there reports `XE_FOCUS`; P's
+  `GetFocus` then returns that window, as with the input queues Windows attaches for parent and
+  child threads); P's own `SetFocus` takes it back (`XE_KILLFOCUS`). P's client origin on the
+  screen comes back as `XE_ORIGIN`, so E's `GetWindowRect`/`ClientToScreen` are screen coordinates
+  (they were parent-relative). Measured (headless Weston GL, RADV, FIFO): a child's Vulkan frame
+  takes as long to the screen as one presented into another process's toplevel (present-to-display
+  72.8 ms avg with 5 queued images, both; same 61 fps). Not yet: swapchains on a descendant of E
+  (only E itself), a swapchain of a third process on E (Chromium's GPU process into the browser's
+  child window: it reaches E's process, whose window has no surface), custom cursor images (sent as
+  the arrow), IME, GDI on another process's window.
 - **Monitor identity** (`src/display.cpp`): compositors name outputs after DRM connectors, so
   `/sys/class/drm/card*-<output>/edid` gives the real EDID (no root needed) and the card's PCI
   device the adapter's IDs (names from `pci.ids`). `EnumDisplayDevices`, `QueryDisplayConfig`,

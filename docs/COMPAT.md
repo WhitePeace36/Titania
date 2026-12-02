@@ -103,10 +103,16 @@ What changed for them:
    .NET sees after a failed `LoadLibraryExW` when that work begins.
 2. **Cross-process windows, the rest.** Messages, `FindWindow`/`EnumWindows` and `SetParent`/
    `SetWindowPos`/`ShowWindow` across processes work (topic 104, ARCHITECTURE.md §6 "Windows of
-   other processes"); an embedded child of another process is not yet shown in its parent's
-   surface nor gets input there (WebView2/CEF hosting: the host's calls no longer fail with
-   `ERROR_INVALID_WINDOW_HANDLE`, but the browser's pixels do not appear), and its screen
-   coordinates ignore the foreign parent. GDI and OpenGL on another process's window, and swapchains on a
+   other processes"); an embedded child of another process is shown in its parent's surface (GDI
+   and its own swapchains), gets mouse and keyboard input there and has screen coordinates (topic
+   104b). Missing: a third process presenting into such a child (Chromium's GPU process into the
+   browser's child window), swapchains on the child's descendants, custom cursor images over it,
+   IME. WebView2 probe (runtime 158, `TITANIA_UAC=1`, `tests/webview2.c`): with
+   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-direct-composition"` the page
+   loads and its script answers (WEBVIEW2 OK); without the second flag the GPU process stops at
+   `DCompositionCreateDevice` (E_NOTIMPL) and the browser gives up. The GPU process's
+   "Intermediate D3D Window" is a child of the browser's embedded window (a second level of
+   embedding), which is not composed yet. GDI and OpenGL on another process's window, and swapchains on a
    child HWND of another process (presentation goes to top-level windows only, like local Vulkan
    presentation). Remote swapchains are 64-bit only (the 32-bit Vulkan thunks would need the
    swapchain structures converted) and need dmabuf export + sync-fd import on the GPU.
