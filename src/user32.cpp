@@ -1902,7 +1902,7 @@ static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e)
     if (was && !now) tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
     if (!(w = tt_window_get(h))) return !was;
     w->enabled = now;
-    if (was != now) { tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0); tt_wlhints_enabled_changed(tt_window_get(h)); }
+    if (was != now) { tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0); tt_wlhints_enabled_changed(tt_window_get(h)); tt_xembed_relayout(); }   /* input over embedded children */
     return !was;
 }
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }
@@ -4058,6 +4058,14 @@ static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BO
     if (button) tt_wl_test_button(w->wl, button, down, serial);
     return TRUE;
 }
+/* test hook: the compositor's keyboard focus came to (focused) or left a toplevel (tt_user_on_focus) */
+static WINAPI BOOL tt_TitaniaWlTestFocus(HWND h, BOOL focused)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (!w) return FALSE;
+    tt_user_on_focus(w, focused != FALSE);
+    return TRUE;
+}
 static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
 {
     if (!test_hooks_on()) return -1;
@@ -4068,10 +4076,14 @@ static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
 }
 /* test hook: explicit sync of swapchains on other processes' windows (vulkan.cpp, tt_xp_test) */
 static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? tt_xp_test(h, what) : -1; }
-/* test hook: what another process's embedded child shows at a point of top's surface (tt_xembed_test) */
+/* test hook: what another process's embedded child shows at a point of top's surface (tt_xembed_test);
+ * top NULL, x -1: the cursor shape last given to the compositor; top NULL, x -2: a crafted embed
+ * channel of this process (tt_xembed_test_raw: y the scenario, out[0] the child, out[1] the parent) */
 static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out)
 {
     if (!test_hooks_on()) return -3;
+    if (!top && x == -1) return tt_wl_test_cursor_idc();
+    if (!top && x == -2) return out ? tt_xembed_test_raw((HWND)(uintptr_t)out[0], (HWND)(uintptr_t)out[1], y, out) : -3;
     uint64_t o[4]; int64_t r = tt_xembed_test(top, x, y, o);
     if (out) memcpy(out, o, sizeof o);
     return r;
@@ -4753,10 +4765,13 @@ void tt_user_on_focus(tt_window *w, bool focused)
         tt_window *f = tt_window_get(focus_hwnd);
         HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
         active_hwnd = w->hwnd; focus_hwnd = keep;
+        /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */
+        HWND back = tt_xembed_activate(w->hwnd, true);
+        if (back) focus_hwnd = back;
         __atomic_store_n(&wl_focus_hwnd, w->hwnd, __ATOMIC_RELAXED);
         __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
         queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 1, 0);
-        queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
+        if (!back) queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
     }
     else {
         for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
@@ -4764,6 +4779,8 @@ void tt_user_on_focus(tt_window *w, bool focused)
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
         if (active_hwnd == w->hwnd) active_hwnd = NULL;
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
+        /* an embedded child of another process under it loses the focus and the capture (it is told) */
+        if (HWND gone = tt_xembed_activate(w->hwnd, false)) if (focus_hwnd == gone) focus_hwnd = NULL;
         if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
         __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
     }
@@ -5536,6 +5553,16 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }
 bool tt_cursoricon_show(HCURSOR c);   /* cursoricon.cpp */
+HCURSOR tt_set_cursor_internal(HCURSOR c);
+static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
+static bool cursor_applied_visible;
+/* an embedded child of another process showed its cursor shape while the pointer was over it: ours again
+ * (review 104b M2: the cache said ours was still shown, and the child's I-beam stayed on our windows) */
+void tt_user_cursor_reapply(void)
+{
+    cursor_applied = (HCURSOR)(intptr_t)-1;
+    if (!tt_xembed_pointer_inside()) tt_set_cursor_internal(current_cursor);
+}
 HCURSOR tt_set_cursor_internal(HCURSOR c)
 {
     HCURSOR o = current_cursor;
@@ -5543,8 +5570,8 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
     if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
         tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
     /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor */
-    static HCURSOR applied = (HCURSOR)(intptr_t)-1;
-    static bool applied_visible;
+    HCURSOR &applied = cursor_applied;
+    bool &applied_visible = cursor_applied_visible;
     bool visible = !(show_cursor_count < 0 || !c);
     if (c == applied && visible == applied_visible) return o;
     applied = c; applied_visible = visible;
@@ -7593,11 +7620,15 @@ static void embed_sync(tt_window *w)
     tt_xembed_update(w->hwnd, foreign_parent ? w->parent : NULL, w->rect, w->visible && !w->no_redraw);
 }
 /* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
-bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin)
+bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input)
 {
     tt::ScopedLock l(win_lock);
     tt_window *p = tt_window_get(parent);
     if (!p || p->destroyed) return false;
+    /* input over it only while P and its ancestors are enabled (review 104b L6: the child stayed clickable
+     * under our modal dialog) */
+    *input = true;
+    for (tt_window *a = p; a; a = tt_is_child(a) ? tt_window_get(a->parent) : NULL) if (!a->enabled) { *input = false; break; }
     LONG cx, cy; client_origin(p, &cx, &cy);
     *origin = { cx, cy };
     tt_window *t = p;
@@ -7671,20 +7702,58 @@ void tt_user_xembed_killfocus(HWND eh)
     if (f && embed_root(f) == eh) tt_post_thread_call(f->thread, xembed_killfocus_run, (void *)eh);
 }
 /* the parent's side: a window under an embedded child took the focus (GetFocus returns it, as with the
- * input queues Windows attaches for parent and child threads), or gave it up */
-static void xembed_focus_run(void *arg)
+ * input queues Windows attaches for parent and child threads), or gave it up. Taken only while the
+ * parent's toplevel is the active window and the parent and its ancestors are visible and enabled
+ * (review 104b M1). The focus window changes at once (keys typed now go to the child, H2); the window of
+ * ours that had it gets WM_KILLFOCUS on its thread. */
+struct xembed_kill { HWND o, f; };
+static void xembed_kill_run(void *arg)
 {
-    HWND f = (HWND)arg, o = focus_hwnd;
-    if (f) {
-        if (o == f) return;
-        focus_hwnd = f;
-        if (tt_window_get(o)) send_message(o, WM_KILLFOCUS, (WPARAM)f, 0);
-    } else if (o && !tt_window_get(o)) focus_hwnd = NULL;
+    xembed_kill *k = (xembed_kill *)arg;
+    if (tt_window_get(k->o)) send_message(k->o, WM_KILLFOCUS, (WPARAM)k->f, 0);
+    delete k;
 }
-void tt_user_xembed_focus_changed(HWND parent, HWND focus)
+bool tt_user_xembed_focus_changed(HWND parent, HWND focus)
 {
-    tt_window *p = tt_window_get(parent);
-    if (p) tt_post_thread_call(p->thread, xembed_focus_run, (void *)focus);
+    if (!focus) {
+        HWND o = focus_hwnd;
+        if (o && !tt_window_get(o)) __atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return true;
+    }
+    tt_window *top = NULL;
+    {
+        tt::ScopedLock l(win_lock);
+        tt_window *p = tt_window_get(parent);
+        for (int d = 0; p && d < 64; d++) {
+            if (p->destroyed || !p->visible || !p->enabled) return false;
+            if (!tt_is_child(p)) { top = p; break; }
+            p = tt_window_get(p->parent);
+        }
+    }
+    if (!top || top->hwnd != active_hwnd) return false;
+    HWND o = focus_hwnd;
+    if (o == focus) return true;
+    focus_hwnd = focus;
+    tt_window *ow = tt_window_get(o);
+    if (ow) { xembed_kill *k = new xembed_kill{ o, focus }; if (!tt_post_thread_call(ow->thread, xembed_kill_run, k)) delete k; }
+    return true;
+}
+/* the child's side: XE_FOCUSIN, the parent's toplevel was activated again: the window under E that had
+ * the focus gets it back (on its thread; still under E, visible and enabled) */
+struct xembed_in { HWND e, f; };
+static void xembed_focusin_run(void *arg)
+{
+    xembed_in *a = (xembed_in *)arg;
+    tt_window *f = tt_window_get(a->f);
+    if (f && !f->destroyed && f->visible && f->enabled && embed_root(f) == a->e) tt_SetFocus(a->f);
+    delete a;
+}
+void tt_user_xembed_focusin(HWND eh, HWND fh)
+{
+    tt_window *f = tt_window_get(fh);
+    if (!f || embed_root(f) != eh) return;
+    xembed_in *a = new xembed_in{ eh, fh };
+    if (!tt_post_thread_call(f->thread, xembed_focusin_run, a)) delete a;
 }
 static void retarget(MSG *m, tt_window *w)
 {
@@ -7824,7 +7893,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaDmabufTest))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaWlTestFocus), TT_X(TitaniaDmabufTest))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),

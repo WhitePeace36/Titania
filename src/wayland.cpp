@@ -158,6 +158,7 @@ struct tt_wl_window {
     struct pace_frame { int64_t commit_ns, present_ns; int flags; } *pace_log;
     unsigned pace_nlog;
     unsigned pace_replaced;        /* toplevel surfaces given up on hide because a frame was still queued */
+    uint64_t surf_serial;          /* which toplevel surface this is (a new one per create_surfaces): embedded children compare it */
     int pace_hide_waiting;         /* test hook: pace_waiting as the last hide found it */
     /* a wait_barrier went out on this surface. Weston 15 keeps it for every later commit of the
      * surface whenever such a commit was applied at once (the barrier was clear):
@@ -1351,6 +1352,8 @@ static void create_surfaces(struct tt_wl_window *ww)
 {
     if (ww->surface || !wl.ok) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
+    static uint64_t serials;   /* under tt_wl_lock */
+    ww->surf_serial = ++serials;
     wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
@@ -1596,9 +1599,11 @@ static void stop_repeat(void);
  * events for it change nothing. Returns what focus was lost: 1 pointer, 2 keyboard (the caller
  * tells user32 once it has let go of the lock). */
 static void content_type_swapchain(struct tt_wl_window *ww);
+static void embeds_detach(struct wl_surface *s);
 static int replace_surface(struct tt_wl_window *ww)
 {
     struct wl_surface *old = ww->surface;
+    embeds_detach(old);   /* embedded children of other processes: their subsurfaces go with it (placed anew on the new one) */
     int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
     if (lost & 1) { wl.pointer_focus = NULL; wl.buttons_down = 0; }
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); }
@@ -1717,6 +1722,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
         if (mine(wl.locked_surface)) wl.locked_surface = NULL;
     }
     ww->win = NULL;
+    if (ww->surface) embeds_detach(ww->surface);
     for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
     free(ww->pend); ww->pend = NULL;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
@@ -2289,7 +2295,8 @@ struct tt_wl_embed {
     struct wl_surface *surface;
     struct wl_subsurface *sub;
     struct wp_viewport *vp;
-    struct wl_surface *parent;          /* the toplevel surface the subsurface belongs to */
+    struct wl_surface *parent;          /* the toplevel surface the subsurface belongs to (NULL: none any more) */
+    uint64_t parent_serial;             /* its surf_serial: a new surface at the same address is another one */
     struct wp_linux_drm_syncobj_surface_v1 *syncobj;
     RECT pos, vis;                      /* surface pixels of the host (app units); vis relative to pos */
     double sx, sy;                      /* app units -> surface coordinates of the host */
@@ -2297,6 +2304,21 @@ struct tt_wl_embed {
     struct wl_buffer *buf; int bw, bh;  /* attached now */
     bool placed, mapped;
 };
+static std::vector<struct tt_wl_embed *> wl_embeds;   /* live ones, under tt_wl_lock */
+/* the toplevel surface s is given up (replace_surface) or destroyed: subsurfaces of embedded children on
+ * it go now (review 104b M4: a later surface at the same address looked like the same one, and the
+ * child never appeared again); the next placement makes new ones. Under tt_wl_lock. */
+static void embeds_detach(struct wl_surface *s)
+{
+    if (!s) return;
+    for (struct tt_wl_embed *e : wl_embeds) {
+        if (e->parent != s) continue;
+        if (e->sub) wl_subsurface_destroy(e->sub);
+        e->sub = NULL; e->parent = NULL; e->parent_serial = 0;
+        if (e->mapped) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        e->mapped = false; e->buf = NULL; e->placed = false;
+    }
+}
 struct tt_wl_embed *tt_wl_embed_create(void)
 {
     if (!tt_wl_available() || !wl.compositor || !wl.subcompositor) return NULL;
@@ -2307,6 +2329,7 @@ struct tt_wl_embed *tt_wl_embed_create(void)
     wl_surface_set_input_region(e->surface, none);
     wl_region_destroy(none);
     if (wl.viewporter) e->vp = wp_viewporter_get_viewport(wl.viewporter, e->surface);
+    wl_embeds.push_back(e);
     tt_wl_unlock();
     return e;
 }
@@ -2314,6 +2337,7 @@ void tt_wl_embed_destroy(struct tt_wl_embed *e)
 {
     if (!e) return;
     tt_wl_lock();
+    wl_embeds.erase(std::remove(wl_embeds.begin(), wl_embeds.end(), e), wl_embeds.end());
     if (e->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj);
     if (e->vp) wp_viewport_destroy(e->vp);
     if (e->sub) wl_subsurface_destroy(e->sub);
@@ -2328,7 +2352,9 @@ static bool embed_view(struct tt_wl_embed *e)
     int pw = e->pos.right - e->pos.left, ph = e->pos.bottom - e->pos.top;
     int vw = e->vis.right - e->vis.left, vh = e->vis.bottom - e->vis.top;
     if ((!e->buf && !e->mapped) || !e->placed || pw <= 0 || ph <= 0 || vw <= 0 || vh <= 0) return false;
-    int dw = (int)lround(vw * e->sx), dh = (int)lround(vh * e->sy);
+    /* both edges rounded once, as the position is (review 104b L3: width rounded on its own left a seam) */
+    int dw = (int)(lround((e->pos.left + e->vis.right) * e->sx) - lround((e->pos.left + e->vis.left) * e->sx));
+    int dh = (int)(lround((e->pos.top + e->vis.bottom) * e->sy) - lround((e->pos.top + e->vis.top) * e->sy));
     if (dw < 1 || dh < 1) return false;
     if (e->vp) {
         /* the source in buffer pixels (a swapchain's extent may differ from the window's size) */
@@ -2350,12 +2376,12 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
     tt_wl_lock();
     struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
     bool on = ww && ww->surface && ww->shown && !ww->is_popup;
-    if (on && e->parent != ww->surface) {   /* first placement, or the toplevel has a new surface */
+    if (on && (!e->parent || e->parent_serial != ww->surf_serial)) {   /* first placement, or the toplevel has a new surface */
         if (e->sub) wl_subsurface_destroy(e->sub);
         e->sub = wl_subcompositor_get_subsurface(wl.subcompositor, e->surface, ww->surface);
         wl_subsurface_set_desync(e->sub);
         if (ww->vk_surface) wl_subsurface_place_above(e->sub, ww->vk_surface);
-        e->parent = ww->surface;
+        e->parent = ww->surface; e->parent_serial = ww->surf_serial;
         e->px = e->py = INT_MIN;
         if (e->mapped) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
         e->mapped = false; e->buf = NULL;
@@ -2384,6 +2410,20 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
     flush();
     return need;
 }
+bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top)
+{
+    if (!e) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
+    bool on = ww && ww->surface && ww->shown && !ww->is_popup, stale = on != e->placed;
+    if (on && !stale) {
+        double sx = ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+        stale = !e->parent || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy;
+    }
+    tt_wl_unlock();
+    return stale;
+}
+int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
     if (!e || !b || !wl.ok) return false;
@@ -2407,8 +2447,11 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
         wp_linux_drm_syncobj_surface_v1_set_release_point(e->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
     } else if (e->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj); e->syncobj = NULL; }
     wl_surface_attach(e->surface, b, 0, 0);
-    if (damage && damage->right > damage->left && damage->bottom > damage->top && bw == obw && bh == obh && was)
-        wl_surface_damage_buffer(e->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
+    RECT d = damage ? *damage : RECT{};   /* inside the buffer (another process's numbers) */
+    d.left = std::max(0L, std::min((long)bw, (long)d.left)); d.right = std::max((long)d.left, std::min((long)bw, (long)d.right));
+    d.top = std::max(0L, std::min((long)bh, (long)d.top)); d.bottom = std::max((long)d.top, std::min((long)bh, (long)d.bottom));
+    if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
+        wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
     else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
     if (frame_done) wl_callback_add_listener(wl_surface_frame(e->surface), &remote_frame_listener, new remote_frame{ frame_done, data });
     bool told = f && f->shown && wl.presentation;

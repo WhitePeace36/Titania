@@ -33,6 +33,7 @@
 #include <dirent.h>
 #include <deque>
 #include <vector>
+#include <algorithm>
 
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
@@ -679,6 +680,7 @@ struct channel {
     /* XP_RELEASE and XP_SUBOPTIMAL the presenter's socket had no room for: it only reads when it
      * acquires, and a release that got lost would lose the image for good */
     std::deque<tt_xp_msg> outq;
+    std::deque<int> outfds;     /* the fds of XE_SHMBUF answers in outq (XPB_SHM in flags), in order */
     bool broken = false;        /* too much waiting to go out: the channel thread closes it */
     bool had_acquire = false;   /* an acquire timeline arrived: the swapchain is explicitly synchronised */
     bool told = false; uint64_t tell_since = 0;   /* XP_SUBOPTIMAL was said (a swapchain stays suboptimal: once is enough); since when there is a reason to */
@@ -689,6 +691,7 @@ struct channel {
      * and GDI channel (ctl), or a swapchain of its process on it */
     embed *e = NULL;
     bool ctl = false;
+    frame shown = {}; bool shown_ok = false;   /* a swapchain on an embedded child: the frame committed last */
 };
 /* every channel there ever was (they are never freed); under tt_wl_lock */
 std::vector<channel *> channels;
@@ -696,29 +699,56 @@ uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint
 /* Messages to the presenter, under tt_wl_lock. They never block (the presenter may not be reading)
  * and are never dropped: what does not fit waits in the channel and goes out in order, tried again
  * with everything the channel thread does. */
+void outq_clear(channel *c)
+{
+    c->outq.clear();
+    for (int fd : c->outfds) close(fd);
+    c->outfds.clear();
+}
+bool carries_fd(const tt_xp_msg &m) { return m.op == XE_SHMBUF && (m.flags & XPB_SHM); }
 void flush_out(channel *c)
 {
     while (!c->closed && !c->outq.empty()) {
-        if (send(c->sock, &c->outq.front(), sizeof(tt_xp_msg), MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+        const tt_xp_msg &m = c->outq.front();
+        int fd = carries_fd(m) && !c->outfds.empty() ? c->outfds.front() : -1;
+        iovec v = { (void *)&m, sizeof m };
+        msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
+        char cm[CMSG_SPACE(sizeof(int))] = {};
+        if (fd >= 0) {
+            h.msg_control = cm; h.msg_controllen = sizeof cm;
+            cmsghdr *ch = CMSG_FIRSTHDR(&h);
+            ch->cmsg_level = SOL_SOCKET; ch->cmsg_type = SCM_RIGHTS; ch->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(ch), &fd, sizeof fd);
+        }
+        if (sendmsg(c->sock, &h, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { c->send_full++; return; }
-            if (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN) c->outq.clear();   /* the presenter is gone */
+            if (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN) outq_clear(c);   /* the presenter is gone */
             return;   /* anything else (no memory for it now): again later, nothing is dropped */
         }
+        if (fd >= 0) { close(fd); c->outfds.pop_front(); }
         c->outq.pop_front();
     }
 }
 /* a presenter that makes us answer and never reads (not ours: it reads with every acquire) must
  * not make the queue grow for good: at this many waiting messages the channel is given up */
 enum { OUTQ_MAX = 4096 };
-void post(channel *c, const tt_xp_msg &m)
+void post(channel *c, const tt_xp_msg &m, int fd = -1)
 {
-    if (c->closed || c->broken) return;
+    if (c->closed || c->broken) { if (fd >= 0) close(fd); return; }
+    /* pointer motion and origins not sent yet are replaced by newer ones (review 104b L5: a child's
+     * process stopped for a moment under a fast mouse filled the queue and lost its channel) */
+    if (fd < 0 && !c->outq.empty() && ((m.op == XE_MOUSE && m.id == 0x0200 /* WM_MOUSEMOVE */) || m.op == XE_ORIGIN)) {
+        tt_xp_msg &b = c->outq.back();
+        if (b.op == m.op && b.id == m.id && b.flags == m.flags) { b = m; return; }
+    }
     c->outq.push_back(m);
+    if (fd >= 0) { c->outq.back().flags |= XPB_SHM; c->outfds.push_back(fd); }
     flush_out(c);
-    if (c->outq.size() > OUTQ_MAX) { c->broken = true; c->outq.clear(); }
+    if (c->outq.size() > OUTQ_MAX) { c->broken = true; outq_clear(c); }
 }
 
+bool hold_shown(remote_buf *b);
 /* the compositor gave a buffer back (Wayland event thread) */
 void buffer_released(void *data)
 {
@@ -726,7 +756,7 @@ void buffer_released(void *data)
     tt_wl_lock();
     /* with explicit sync the release point says it, per commit; wl_buffer.release (if it comes at
      * all) cannot tell which commit it means and would free an image that is on screen again */
-    if (b->alive && !b->release) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = b->id; post(b->c, m); }
+    if (b->alive && !b->release && !hold_shown(b)) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = b->id; post(b->c, m); }
     tt_wl_unlock();
 }
 /* a frame that was not committed goes straight back */
@@ -807,10 +837,32 @@ struct embed {
     bool dead, focus, captured, placed_once;
     remote_buf *last;            /* the shm frame committed last (test hook) */
     uint64_t frames_shm, frames_dmabuf;
+    bool viewable = false;       /* placed on a shown toplevel with something not clipped away */
+    bool shows = false;          /* the same without a compositor (headless: geometry and input only) */
+    bool focusable() const { return shows && input; }
+    bool input = false;          /* P and its ancestors are enabled: input over it goes to the child */
+    HWND focus_win = NULL;       /* the window under the child that has the keyboard focus (another process's) */
+    bool focus_pending = false;  /* XE_FOCUS accepted, P's process's focus window not set yet: keys go to it */
+    HWND refocus = NULL;         /* had the focus when its toplevel was deactivated: gets it back on activation */
 };
+/* live ones (dead records leave the list, the structs stay: channels name them) */
 std::vector<embed *> embeds;
 int nembeds;   /* live ones, read without the lock */
 embed *hover, *grab, *kbd;   /* the pointer is over it / a button went down over it / it has the keyboard focus */
+embed *cursor_by;            /* its cursor shape is shown (the pointer is over it): P's goes back when it leaves */
+bool cursor_reapply;         /* the pointer left cursor_by: tt_user_cursor_reapply once the lock is let go */
+/* a released buffer of a swapchain on a child that is not viewable (it was unmapped under it): the frame
+ * committed last is kept, not given back, and committed again when the child is shown (review 104b M3:
+ * a child that presents only on damage stayed blank after any hide). Not with explicit sync (the
+ * compositor signals the release point itself). Under tt_wl_lock. */
+bool hold_shown(remote_buf *b)
+{
+    channel *c = b->c;
+    if (!c->e || c->ctl || c->closed || c->e->viewable || !c->shown_ok || c->shown.id != b->id || c->shown.point || c->has_parked || !c->queue.empty()) return false;
+    c->parked = c->shown; c->has_parked = true; c->shown_ok = false;
+    c->in_flight = true; c->flight_since = now_ms();
+    return true;
+}
 void embed_forget(embed *e, struct wl_buffer *b)
 {
     tt_wl_embed_forget(e->surf, b);
@@ -824,6 +876,13 @@ bool show_embed(channel *c, const frame &f)
     c->in_flight = false;
     /* GDI frames wait while a swapchain of the child's process has the surface (the next exposure brings them) */
     if (e->dead || !b || !b->buf || (c->ctl && e->presenters > 0)) { release_now(c, f); return false; }
+    /* a swapchain's frame while the child is not on screen: held for a frame's time as for a hidden
+     * toplevel (the presenter stays paced), the newest kept for when it is shown again */
+    if (!c->ctl && !e->viewable) {
+        c->parked = f; c->has_parked = true;
+        c->in_flight = true; c->flight_since = now_ms();
+        return true;
+    }
     bool sync = f.point != 0;
     if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c, f); return false; }
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
@@ -834,7 +893,7 @@ bool show_embed(channel *c, const frame &f)
     if (!tt_wl_embed_present(e->surf, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) { delete sf; release_now(c, f); return false; }
     if (timed) { uint64_t t = now_ns(); if (t >= f.stamp) c->to_commit.add(t - f.stamp); if (sync) c->sync_frames++; }
     c->committed++;
-    if (c->ctl) { e->frames_shm++; e->last = b; } else { e->frames_dmabuf++; e->last = NULL; }
+    if (c->ctl) { e->frames_shm++; e->last = b; } else { e->frames_dmabuf++; e->last = NULL; c->shown = f; c->shown_ok = true; }
     c->in_flight = true; c->flight_since = now_ms();
     tt_milestone(TT_MS_FRAME_REMOTE, "frame (another process)");
     if (sync) tt_milestone(TT_MS_FRAME_REMOTE_SYNC, "frame (another process, explicit sync)");
@@ -853,19 +912,28 @@ void relayout_one(embed *e)
     bool dead = e->dead; HWND parent = e->parent; RECT rel = e->rel; bool visible = e->visible;
     tt_wl_unlock();
     if (dead) return;
-    HWND top = NULL; RECT pos = {}, vis = {}; POINT origin = {};
-    bool ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin);
+    HWND top = NULL; RECT pos = {}, vis = {}; POINT origin = {}; bool input = false;
+    bool ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input);
     tt_window *tw = ok ? tt_window_get(top) : NULL;
     tt_wl_lock();
     if (!e->dead) {
-        /* nothing moved: no commits (this runs after every SetWindowPos of the process) */
-        bool same = e->placed_once && e->top == top && !memcmp(&e->pos, &pos, sizeof pos) && !memcmp(&e->vis, &vis, sizeof vis);
+        /* nothing moved: no commits (this runs after every SetWindowPos of the process); a toplevel surface
+         * replaced or destroyed, or another scale, is a change (review 104b M4, L3) */
+        bool same = e->placed_once && e->top == top && !memcmp(&e->pos, &pos, sizeof pos) && !memcmp(&e->vis, &vis, sizeof vis)
+                    && !tt_wl_embed_stale(e->surf, tw);
         e->top = top; e->pos = pos; e->vis = vis; e->placed_once = true;
         bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis);
+        bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
+        e->viewable = shows && e->surf && tw && tw->wl;
+        e->shows = shows;
+        e->input = input;
         e->hit = {};
-        if (ok && vis.right > vis.left && vis.bottom > vis.top) {
+        if (shows) {
             LONG wx = origin.x + rel.left, wy = origin.y + rel.top;
             e->hit = { wx + vis.left, wy + vis.top, wx + vis.right, wy + vis.bottom };
+        } else {   /* hidden or clipped away: no capture or button grab stays with it (review 104b M1) */
+            e->captured = false;
+            if (grab == e) grab = NULL;
         }
         if (ok && (!e->origin_sent || origin.x != e->origin.x || origin.y != e->origin.y)) {
             e->origin = origin; e->origin_sent = true;
@@ -874,6 +942,12 @@ void relayout_one(embed *e)
         if (need) embed_post(e, XE_EXPOSE, 0, 0, 0);
     }
     tt_wl_unlock();
+}
+/* the pointer left the child whose cursor shape was shown: ours again (not under tt_wl_lock) */
+void reapply_cursor(void)
+{
+    tt_wl_lock(); bool r = cursor_reapply; cursor_reapply = false; tt_wl_unlock();
+    if (r) tt_user_cursor_reapply();
 }
 void embed_end(embed *e)
 {
@@ -884,10 +958,13 @@ void embed_end(embed *e)
     if (hover == e) hover = NULL;
     if (grab == e) grab = NULL;
     if (kbd == e) kbd = NULL;
+    if (cursor_by == e) { cursor_by = NULL; cursor_reapply = true; }
+    embeds.erase(std::remove(embeds.begin(), embeds.end(), e), embeds.end());   /* review 104b M5: nothing scans dead ones */
     struct tt_wl_embed *s = e->surf;
     e->surf = NULL; e->last = NULL;
     tt_wl_unlock();
     tt_wl_embed_destroy(s);   /* the subsurface goes: the child's pixels leave the parent's window */
+    reapply_cursor();
     TT_TRACE("window %p: the embedded child %p of process %d is gone\n", e->parent, e->child, (int)e->pid);
 }
 
@@ -963,27 +1040,74 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         tt_wl_unlock();
         relayout_one(e);
         return true;
-    case XE_CURSOR: {   /* the child's cursor, while the pointer is over it: a system shape (else the arrow), or none */
+    case XE_CURSOR: {   /* the child's cursor, only while the pointer is over it (review 104b M2): a system shape (else the arrow), or none */
         int idc = m.id == 0 || (m.id >= 32512 && m.id <= 32651) ? (int)m.id : 32512;
-        tt_wl_lock(); { bool over = hover == e || grab == e; tt_wl_unlock(); if (over) tt_wl_set_cursor_shape(idc); }
+        tt_wl_lock();
+        bool over = hover == e;
+        if (over) { cursor_by = e; tt_wl_set_cursor_shape(idc); }
+        tt_wl_unlock();
         return true;
     }
     case XE_FOCUS: {
-        tt_wl_lock();
-        bool was = kbd == e;
-        if (m.id) kbd = e; else if (kbd == e) kbd = NULL;
-        e->focus = m.id != 0;
-        tt_wl_unlock();
         HWND f = (HWND)(uintptr_t)(uint32_t)m.modifier;
         if (m.id && tt_xwin_owner(f, NULL) != e->pid) f = e->child;   /* only a window of that process */
-        if (m.id || was) tt_user_xembed_focus_changed(e->parent, m.id ? f : NULL);
+        tt_wl_lock();
+        bool was = kbd == e;
+        /* taken only by a child that is on screen, not clipped away, and whose toplevel is our active
+         * window (P and its ancestors enabled: tt_user_xembed_focus_changed); else it is told it lost it
+         * (review 104b M1: an invisible child took every key typed into us) */
+        bool take = m.id && e->focusable();
+        if (take) { kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true; e->refocus = NULL; }
+        else if (kbd == e) { kbd = NULL; e->focus = false; e->focus_pending = false; }
+        tt_wl_unlock();
+        bool ok = take && tt_user_xembed_focus_changed(e->parent, f);
+        tt_wl_lock();
+        e->focus_pending = false;
+        if (take && !ok) { if (kbd == e) kbd = NULL; e->focus = false; }
+        if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
+        tt_wl_unlock();
+        if ((!m.id || !ok) && was) tt_user_xembed_focus_changed(e->parent, NULL);
         return true;
     }
-    case XE_CAPTURE:
-        tt_wl_lock(); e->captured = m.id != 0; if (!m.id && grab == e) grab = NULL; tt_wl_unlock();
+    case XE_CAPTURE:   /* only while the pointer is over it or a button went down there (review 104b M1) */
+        tt_wl_lock();
+        if (!m.id) { e->captured = false; if (grab == e) grab = NULL; }
+        else if (hover == e || grab == e) e->captured = true;
+        tt_wl_unlock();
         return true;
     }
     return m.op >= XE_GEOM;   /* unknown control messages are ignored */
+}
+bool test_hooks(void) { const char *v = getenv("TITANIA_TEST_HOOKS"); return v && v[0] == '1'; }
+/* XP_BUFFER on an embedded child's control channel: its process asks for a buffer for GDI frames. We
+ * make the memfd (sealed against shrinking, growing and further seals) and the wl_shm pool, and hand
+ * the child's process the fd to draw into (XE_SHMBUF; without an fd: refused). Nothing about the file
+ * the compositor maps is the other process's choice (review 104b H1). At most 8 live buffers of up to
+ * 16384x16384, rows of exactly w pixels, XRGB/ARGB. */
+void ctl_buffer(channel *c, const tt_xp_msg &m)
+{
+    int live = 0; bool dup = false;
+    tt_wl_lock();
+    for (remote_buf *x : c->bufs) if (x->alive) { live++; dup |= x->id == m.id; }
+    tt_wl_unlock();
+    bool ok = (m.flags & XPB_SHM) && !dup && live < 8 && m.w >= 1 && m.h >= 1 && m.w <= 16384 && m.h <= 16384 && m.stride == m.w * 4
+              && (m.format == 0 /* ARGB8888 */ || m.format == 1 /* XRGB8888 */);
+    size_t len = (size_t)m.stride * m.h;
+    int fd = ok ? memfd_create("titania-embed", MFD_CLOEXEC | MFD_ALLOW_SEALING) : -1;
+    ok = fd >= 0 && ftruncate(fd, (off_t)len) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
+    remote_buf *b = ok ? new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL } : NULL;
+    if (b && !(b->buf = tt_wl_shm_create(fd, (int)m.w, (int)m.h, (int)m.stride, m.format, buffer_released, b))) { delete b; b = NULL; }
+    if (b && test_hooks()) {   /* tt_xembed_test reads the pixels; nothing else of ours ever maps them (review 104b L1) */
+        void *p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) { b->map = (const uint32_t *)p; b->maplen = len; }
+    }
+    if (!b) TT_TRACE("window %p: embedded child %p: buffer %ux%u (format %u) refused\n", c->e->parent, c->hwnd, m.w, m.h, m.format);
+    tt_xp_msg r = {}; r.op = XE_SHMBUF; r.id = m.id; r.w = m.w; r.h = m.h;
+    tt_wl_lock();
+    if (b) c->bufs.push_back(b);
+    if (b) post(c, r, fd); else post(c, r);
+    tt_wl_unlock();
+    if (!b && fd >= 0) close(fd);
 }
 void *channel_thread(void *arg)
 {
@@ -1044,7 +1168,7 @@ void *channel_thread(void *arg)
         tt_wl_lock();
         flush_out(c);
         tt_window *cw = c->e ? NULL : tt_window_get(c->hwnd);   /* an embedded child's surface is its own: nothing blocks it */
-        bool blocked = cw && tt_wl_remote_blocked(cw);
+        bool blocked = cw ? tt_wl_remote_blocked(cw) : (c->e && !c->ctl && !c->e->viewable);   /* a swapchain on a child not on screen */
         /* the last presenter of our own left the window: the frame held for it is shown (an
          * application that only presents when something changed would otherwise show nothing) */
         if (c->has_parked && !blocked) {
@@ -1080,23 +1204,16 @@ void *channel_thread(void *arg)
         if (n != (ssize_t)sizeof m || c->broken) { if (fd >= 0) close(fd); break; }
         if (!chan_alive(c)) { if (fd >= 0) close(fd); break; }   /* the window is gone: the presenter sees the channel close */
         if (c->ctl && embed_message(c, m)) { if (fd >= 0) close(fd); continue; }
+        /* the control channel takes no file from the child's process (review 104b H1: a memfd that the
+         * compositor cannot map writable, a hugetlb one, ... ended our whole Wayland connection): its
+         * buffers are ours (ctl_buffer), and it has no timelines */
+        if (c->ctl && fd >= 0) { close(fd); fd = -1; }
+        if (c->ctl && m.op == XP_BUFFER) { ctl_buffer(c, m); continue; }
+        if (c->ctl && m.op == XP_TIMELINE) continue;
         switch (m.op) {
         case XP_BUFFER: {
             remote_buf *b = new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL };
-            if (fd >= 0 && (m.flags & XPB_SHM)) {   /* an embedded child's GDI frame: shared memory */
-                /* only on the control channel, at most 8 live buffers of up to 16384x16384, rows of exactly w
-                 * pixels, in a file sealed against shrinking (a shrunk one would fault in us or the compositor) */
-                int live = 0;
-                for (remote_buf *x : c->bufs) live += x->alive;
-                int seals = fcntl(fd, F_GET_SEALS);
-                bool ok = c->ctl && live < 8 && m.w >= 1 && m.h >= 1 && m.w <= 16384 && m.h <= 16384 && m.stride == m.w * 4
-                          && seals >= 0 && (seals & F_SEAL_SHRINK);
-                if (ok && (b->buf = tt_wl_shm_create(fd, (int)m.w, (int)m.h, (int)m.stride, m.format, buffer_released, b))) {
-                    b->maplen = (size_t)m.stride * m.h;
-                    void *p = mmap(NULL, b->maplen, PROT_READ, MAP_SHARED, fd, 0);
-                    b->map = p == MAP_FAILED ? NULL : (const uint32_t *)p;
-                }
-            } else if (fd >= 0) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
+            if (fd >= 0 && !(m.flags & XPB_SHM)) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
             if (fd >= 0) close(fd);
             tt_wl_lock(); c->bufs.push_back(b); c->modifier = m.modifier; tt_wl_unlock();
             break;
@@ -1146,12 +1263,13 @@ void *channel_thread(void *arg)
                (unsigned long long)c->to_commit.n, (unsigned long long)c->sync_frames, c->to_commit.sum / 1e6 / c->to_commit.n, c->to_commit.min / 1e6, c->to_commit.max / 1e6,
                (unsigned long long)c->to_screen.n, c->to_screen.n ? c->to_screen.sum / 1e6 / c->to_screen.n : 0.0, c->to_screen.min / 1e6, c->to_screen.max / 1e6,
                (unsigned long long)c->discarded);
-    c->closed = true; c->queue.clear(); c->has_parked = false; c->outq.clear();
+    c->closed = true; c->queue.clear(); c->has_parked = false; outq_clear(c);
     for (remote_buf *b : c->bufs) if (b->alive) drop(b);
     tt_wl_syncobj_timeline_destroy(c->acquire);
     c->acquire = NULL;
     embed *e = c->e;
     if (e && !c->ctl && e->presenters > 0 && !--e->presenters) embed_post(e, XE_EXPOSE, 0, 0, 0);   /* GDI shows again */
+    if (e) channels.erase(std::remove(channels.begin(), channels.end(), c), channels.end());   /* review 104b M5 */
     tt_wl_unlock();
     if (e && c->ctl) embed_end(e);
     close(c->sock);
@@ -1308,6 +1426,13 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer)
     HWND ch = (HWND)(uintptr_t)child, ph = (HWND)(uintptr_t)parent;
     /* only the child's own process, and only into a window of ours (a stale or foreign handle: refused) */
     if (!tt_window_get(ph) || tt_xwin_owner(ch, NULL) != peer) return false;
+    {   /* review 104b M5: each costs a thread and a surface here */
+        int mine = 0, all = 0;
+        tt_wl_lock();
+        for (embed *x : embeds) if (!x->dead && !(x->child == ch && x->ctl)) { all++; mine += x->pid == peer; }
+        tt_wl_unlock();
+        if (mine >= XEMBED_MAX_PEER || all >= XEMBED_MAX) { TT_TRACE("window %p: process %d has too many embedded children here\n", ph, (int)peer); return false; }
+    }
     if (sock < 0) return true;
     struct tt_wl_embed *s = tt_wl_embed_create();   /* NULL without a compositor: placement, input and coordinates still work */
     embed *e = new embed{ ch, ph, peer, s, NULL, {}, false, NULL, {}, {}, {}, {}, false, 0, false, false, false, false, NULL, 0, 0 };
@@ -1338,14 +1463,24 @@ void tt_xembed_relayout(void)
 bool tt_xembed_route_mouse(HWND top, POINT pt, UINT msg, WPARAM wp, bool captured_here)
 {
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return false;
+    bool buttons = wp & (0x1 | 0x2 | 0x10 | 0x20 | 0x40);
     tt_wl_lock();
     embed *t = NULL;
-    for (embed *e : embeds) if (!e->dead && e->captured) t = e;
-    if (!t && grab && !grab->dead) t = grab;
+    /* the child's capture: given up for a capture of ours, or when the pointer is over another of our
+     * toplevels with no button down; it only takes events on its own toplevel (review 104b M1) */
+    for (embed *e : embeds) {
+        if (!e->captured) continue;
+        if (captured_here || (e->top != top && !buttons)) { e->captured = false; continue; }
+        if (e->top == top) t = e;
+    }
+    if (!t && grab && !grab->dead && grab->top == top) t = grab;
     if (!t && !captured_here)
         for (embed *e : embeds)
-            if (!e->dead && e->top == top && pt.x >= e->hit.left && pt.x < e->hit.right && pt.y >= e->hit.top && pt.y < e->hit.bottom) t = e;
-    if (hover && hover != t) embed_post(hover, XE_LEAVE, 0, 0, 0);
+            if (e->input && e->top == top && pt.x >= e->hit.left && pt.x < e->hit.right && pt.y >= e->hit.top && pt.y < e->hit.bottom) t = e;
+    if (hover && hover != t) {
+        embed_post(hover, XE_LEAVE, 0, 0, 0);
+        if (cursor_by == hover) { cursor_by = NULL; cursor_reapply = true; }   /* review 104b M2: its shape stayed on our windows */
+    }
     hover = t;
     if (t) {
         bool wheel = msg == 0x020A || msg == 0x020E;
@@ -1357,6 +1492,7 @@ bool tt_xembed_route_mouse(HWND top, POINT pt, UINT msg, WPARAM wp, bool capture
         embed_post(t, XE_MOUSE, msg, x, y, (uint32_t)wp);
     }
     tt_wl_unlock();
+    if (!t) reapply_cursor();
     return t != NULL;
 }
 void tt_xembed_pointer_left(void)
@@ -1364,18 +1500,49 @@ void tt_xembed_pointer_left(void)
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return;
     tt_wl_lock();
     if (hover) embed_post(hover, XE_LEAVE, 0, 0, 0);
+    if (cursor_by) { cursor_by = NULL; cursor_reapply = true; }   /* the compositor shows our shape on the next enter */
     hover = NULL;
     tt_wl_unlock();
+    reapply_cursor();
 }
+/* keys go to the child only while our focus window is its process's window (or its XE_FOCUS is being
+ * applied); a focus of ours anywhere else ends it, and the child is told (review 104b H2: after the
+ * compositor activated another of our windows, keys typed there went to the child) */
 bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc)
 {
-    (void)focus;
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return false;
+    pid_t fp = focus && !tt_window_get(focus) ? tt_xwin_owner(focus, NULL) : 0;
     tt_wl_lock();
     embed *t = kbd && !kbd->dead ? kbd : NULL;
+    if (t && !t->focus_pending && (!fp || fp != t->pid)) {
+        kbd = NULL; t->focus = false;
+        embed_post(t, XE_KILLFOCUS, 0, 0, 0);
+        t = NULL;
+    }
     if (t) embed_post(t, XE_KEY, msg, 0, 0, 0, (uint64_t)wp, (uint64_t)(int64_t)lp, xc);
     tt_wl_unlock();
     return t != NULL;
+}
+HWND tt_xembed_activate(HWND top, bool active)
+{
+    if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED) || !top) return NULL;
+    HWND r = NULL;
+    tt_wl_lock();
+    for (embed *e : embeds) {
+        if (e->top != top) continue;
+        if (!active) {   /* Windows: WM_KILLFOCUS to the focus window, the capture goes with the activation */
+            e->captured = false;
+            if (grab == e) grab = NULL;
+            if (kbd == e) { kbd = NULL; e->focus = false; e->refocus = r = e->focus_win; embed_post(e, XE_KILLFOCUS, 0, 0, 0); }
+        } else if (e->refocus) {
+            HWND f = e->refocus; e->refocus = NULL;
+            if (r || !e->focusable()) continue;
+            r = f; kbd = e; e->focus = true; e->focus_win = f;
+            embed_post(e, XE_FOCUSIN, 0, 0, 0, 0, (uint64_t)(uintptr_t)f);
+        }
+    }
+    tt_wl_unlock();
+    return r;
 }
 bool tt_xembed_owns_child(HWND h)
 {
@@ -1402,6 +1569,14 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
 {
     int64_t px = -1;
     out[0] = out[1] = out[2] = out[3] = 0;
+    if (x == -3) {   /* how many embedded children of top are not on its current surface (review 104b M4) */
+        tt_window *tw = tt_window_get(top);
+        int n = 0;
+        tt_wl_lock();
+        for (embed *e : embeds) if (e->top == top && tt_wl_embed_stale(e->surf, tw)) n++;
+        tt_wl_unlock();
+        return n;
+    }
     tt_wl_lock();
     for (embed *e : embeds) {
         if (e->dead || e->top != top) continue;

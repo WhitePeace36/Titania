@@ -6,7 +6,9 @@
  * one) keeps an embed channel to the parent's process per E. E's place and visibility go over it
  * (XE_GEOM), and E's GDI frames: the window surface gdi.cpp keeps for E is copied into one of three
  * shared-memory buffers (only what changed since that buffer was last used) and presented; the parent's
- * process commits it on E's subsurface and gives the buffer back when the compositor has it no more. A
+ * process commits it on E's subsurface and gives the buffer back when the compositor has it no more.
+ * The buffers are the parent's process's: it makes and seals the memfds (XP_BUFFER asks, XE_SHMBUF
+ * answers with the fd), this process only draws into them. A
  * frame that finds no free buffer is not waited for: its damage stays pending and the buffer that comes
  * back next carries it (the reader thread presents it then), so GDI drawing never blocks on the
  * compositor and the screen shows the newest pixels one frame later at most.
@@ -20,6 +22,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <vector>
@@ -27,7 +30,7 @@
 extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
 
 namespace {
-struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; };
+struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; };   /* req: asked for, no answer yet */
 struct client {
     HWND e, parent; pid_t pid; int sock;
     pthread_mutex_t lock;
@@ -39,6 +42,7 @@ struct client {
     bool closed;
     tt_xp_msg geom; bool geom_sent;
     int cursor;                  /* the shape sent last (-1: none since the pointer came) */
+    int refused_w, refused_h;    /* the parent's process refused a buffer of this size: not asked again until XE_EXPOSE */
 };
 pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<client *> clients;   /* live ones; closed clients are leaked (the reader may still run) */
@@ -53,29 +57,57 @@ void add_rect(RECT &u, bool &on, const RECT &r)
 }
 client *find_locked(HWND e) { for (client *c : clients) if (c->e == e && !c->closed) return c; return NULL; }
 client *find(HWND e) { tt::ScopedLock l(clients_lock); return find_locked(e); }
-bool send_locked(client *c, const tt_xp_msg &m, int fd = -1) { return !c->closed && tt_xp_send(c->sock, &m, sizeof m, fd); }
+/* never blocks (review 104b L4: with the parent's process stopped, a full socket blocked GDI with its lock
+ * held); what does not go out now is sent again: damage stays pending, the geometry is compared again */
+bool send_locked(client *c, const tt_xp_msg &m)
+{
+    if (c->closed) return false;
+    ssize_t r;
+    do r = send(c->sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof m;
+}
 
 void free_buf(client *c, sbuf &b)
 {
-    if (!b.live) return;
+    if (!b.live && !b.req) return;
     tt_xp_msg m = {}; m.op = XP_FREE; m.id = b.id;
     send_locked(c, m);
-    munmap(b.px, (size_t)b.w * b.h * 4);
-    close(b.fd);
-    b = {};
+    if (b.live) { munmap(b.px, (size_t)b.w * b.h * 4); close(b.fd); }
+    b = {}; b.fd = -1;
 }
-bool make_buf(client *c, sbuf &b, int w, int h)
+/* asks the parent's process for a buffer (the answer, XE_SHMBUF, makes it live) */
+bool ask_buf(client *c, sbuf &b, int w, int h)
 {
-    size_t n = (size_t)w * h * 4;
-    int fd = memfd_create("titania-embed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0) return false;
-    /* sealed against shrinking: the parent's process may read it (a shrunk file would fault there) */
-    void *p = ftruncate(fd, (off_t)n) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0 ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
-    if (p == MAP_FAILED) { close(fd); return false; }
-    b = { fd, (uint32_t *)p, w, h, c->next_id++, false, true, { 0, 0, w, h }, true };
+    b = {}; b.fd = -1; b.w = w; b.h = h; b.id = c->next_id++; b.req = true;
     tt_xp_msg m = {}; m.op = XP_BUFFER; m.id = b.id; m.w = (uint32_t)w; m.h = (uint32_t)h; m.stride = (uint32_t)w * 4;
     m.format = 1 /* WL_SHM_FORMAT_XRGB8888 */; m.flags = XPB_SHM;
-    return send_locked(c, m, fd);
+    if (send_locked(c, m)) return true;
+    b = {}; b.fd = -1;
+    return false;
+}
+/* XE_SHMBUF: the buffer asked for, mapped here (false: refused, or not usable) */
+bool got_buf(client *c, const tt_xp_msg &m, int fd)
+{
+    for (sbuf &b : c->bufs) {
+        if (!b.req || b.id != m.id) continue;
+        size_t n = (size_t)b.w * b.h * 4;
+        struct stat st;
+        void *p = fd >= 0 && !fstat(fd, &st) && (uint64_t)st.st_size >= n ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (p == MAP_FAILED) {
+            TT_TRACE("window %p: the parent's process gave no buffer of %dx%d\n", c->e, b.w, b.h);
+            c->refused_w = b.w; c->refused_h = b.h;
+            if (fd >= 0) { tt_xp_msg f = {}; f.op = XP_FREE; f.id = b.id; send_locked(c, f); }
+            if (fd >= 0) close(fd);
+            b = {}; b.fd = -1;
+            return false;
+        }
+        b.fd = fd; b.px = (uint32_t *)p; b.req = false; b.live = true; b.busy = false;
+        b.pend = { 0, 0, b.w, b.h }; b.pend_on = true;
+        c->unsent = { 0, 0, b.w, b.h }; c->unsent_on = true;
+        return true;
+    }
+    if (fd >= 0) close(fd);   /* freed meanwhile (XP_FREE went out) */
+    return false;
 }
 
 void close_client(client *c)
@@ -95,9 +127,21 @@ void *reader(void *arg)
     for (;;) {
         tt_xp_msg m; int fd;
         ssize_t n = tt_xp_recv(c->sock, &m, sizeof m, &fd, -1);
-        if (fd >= 0) close(fd);
+        if (n != (ssize_t)sizeof m || m.op != XE_SHMBUF) { if (fd >= 0) close(fd); fd = -1; }
         if (n != (ssize_t)sizeof m) break;
         switch (m.op) {
+        case XE_SHMBUF: {
+            pthread_mutex_lock(&c->lock);
+            bool ok = !c->closed && got_buf(c, m, fd);
+            if (c->closed && fd >= 0) close(fd);
+            if (ok) c->dirty = true;
+            pthread_mutex_unlock(&c->lock);
+            if (ok) tt_gdi_embed_reflush(c->e);
+            break;
+        }
+        case XE_FOCUSIN:
+            tt_user_xembed_focusin(c->e, (HWND)(uintptr_t)(uint32_t)m.modifier);
+            break;
         case XP_RELEASE: {
             pthread_mutex_lock(&c->lock);
             for (sbuf &b : c->bufs) if (b.live && b.id == m.id) b.busy = false;
@@ -110,6 +154,7 @@ void *reader(void *arg)
             pthread_mutex_lock(&c->lock);
             for (sbuf &b : c->bufs) if (b.live) { b.pend = { 0, 0, b.w, b.h }; b.pend_on = true; }
             c->unsent = { 0, 0, 0x7FFF, 0x7FFF }; c->unsent_on = true; c->dirty = true;
+            c->refused_w = c->refused_h = 0;   /* asked again */
             pthread_mutex_unlock(&c->lock);
             tt_gdi_embed_reflush(c->e);
             break;
@@ -137,7 +182,7 @@ void *reader(void *arg)
     pthread_mutex_lock(&c->lock);
     bool was = !c->closed;
     c->closed = true;
-    for (sbuf &b : c->bufs) if (b.live) { munmap(b.px, (size_t)b.w * b.h * 4); close(b.fd); b = {}; }
+    for (sbuf &b : c->bufs) { if (b.live) { munmap(b.px, (size_t)b.w * b.h * 4); close(b.fd); } b = {}; b.fd = -1; }
     pthread_mutex_unlock(&c->lock);
     if (was) close_client(c);
     close(c->sock);
@@ -192,14 +237,15 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     if (!c->unsent_on && !c->dirty) return true;   /* nothing new */
     sbuf *pick = NULL;
     for (sbuf &b : c->bufs) if (b.live && !b.busy && b.w == w && b.h == h) { pick = &b; break; }
-    if (!pick) for (sbuf &b : c->bufs) if (!b.busy) {   /* another size (resized), or not made yet */
-        free_buf(c, b);
-        if (!make_buf(c, b, w, h)) return true;
-        pick = &b;
-        c->unsent = { 0, 0, w, h }; c->unsent_on = true;
-        break;
+    if (!pick) {
+        /* another size (resized), or none yet: one is asked for at a time; its answer presents */
+        bool asking = false;
+        for (sbuf &b : c->bufs) asking |= b.req && b.w == w && b.h == h;
+        if (!asking && (w != c->refused_w || h != c->refused_h))
+            for (sbuf &b : c->bufs) if (!b.busy && !b.req) { free_buf(c, b); ask_buf(c, b, w, h); break; }
+        c->dirty = true;   /* the buffer coming (back) next presents it */
+        return true;
     }
-    if (!pick) { c->dirty = true; return true; }   /* the buffer coming back next presents it */
     if (pick->pend_on) {
         RECT r = pick->pend;
         r.left = std::max(0L, (long)r.left); r.top = std::max(0L, (long)r.top); r.right = std::min((long)w, (long)r.right); r.bottom = std::min((long)h, (long)r.bottom);
@@ -211,6 +257,7 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pick->id;
     m.offset = (uint32_t)u.left; m.stride = (uint32_t)u.top; m.w = (uint32_t)std::max(0L, (long)(u.right - u.left)); m.h = (uint32_t)std::max(0L, (long)(u.bottom - u.top));
     if (send_locked(c, m)) { pick->busy = true; c->unsent_on = false; c->dirty = false; }
+    else c->dirty = true;   /* not sent (the socket is full): the damage stays unsent, again with the next flush */
     return true;
 }
 
@@ -255,4 +302,89 @@ void tt_xembed_capture(HWND e, bool on)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return;
     if (client *c = find(e)) say(c, XE_CAPTURE, on);
+}
+
+static uint64_t ms_now(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+/* test hook (xwindow.h): what a crafted child's process sends on an embed channel */
+int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
+{
+    auto drain = [](int s, int ms, uint32_t op, int *fdout) {   /* how many messages op came within ms */
+        int n = 0; uint64_t end = ms_now() + (uint64_t)ms;
+        for (;;) {
+            int64_t left = (int64_t)(end - ms_now());
+            if (left <= 0) break;
+            tt_xp_msg m; int fd;
+            ssize_t r = tt_xp_recv(s, &m, sizeof m, &fd, (int)left);
+            if (r < 0) break;
+            if (r != (ssize_t)sizeof m) { if (fd >= 0) close(fd); continue; }
+            if (m.op == op) { n++; if (fdout && *fdout < 0) { *fdout = fd; fd = -1; } }
+            if (fd >= 0) close(fd);
+        }
+        return n;
+    };
+    if (what == 10) { close((int)out[2]); return 0; }
+    if (what == 9) {   /* the channel of 6/8: XE_MOUSE that came, then closed */
+        int s = (int)out[2];
+        int n = drain(s, 300, XE_MOUSE, NULL);
+        close(s);
+        return n;
+    }
+    pid_t pid = tt_xwin_owner(parent, NULL);
+    if (!pid) return -1;
+    int s = tt_hbroker_window_embed(pid, (uint32_t)(uintptr_t)child, (uint32_t)(uintptr_t)parent);
+    if (s < 0) return -1;
+    tt_xp_msg g = {}; g.op = XE_GEOM; g.id = 1; g.offset = 0; g.stride = 0; g.w = 40; g.h = 30;
+    if (what != 5) send(s, &g, sizeof g, MSG_NOSIGNAL);
+    int64_t ret = 0;
+    if (what >= 1 && what <= 4) {
+        int fd = memfd_create("crafted", MFD_CLOEXEC | MFD_ALLOW_SEALING | (what == 4 ? MFD_HUGETLB : 0));
+        size_t len = what == 4 ? (2u << 20) : 16 * 16 * 4;
+        if (fd < 0 || ftruncate(fd, (off_t)len)) { if (fd >= 0) close(fd); close(s); return -1; }
+        int seals = F_SEAL_SHRINK | (what == 1 ? F_SEAL_WRITE : 0) | (what == 2 ? F_SEAL_FUTURE_WRITE : 0);
+        fcntl(fd, F_ADD_SEALS, seals);   /* hugetlbfs may refuse seals: the fd is no less wrong */
+        if (what == 3) {
+            char path[64]; snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+            int ro = open(path, O_RDONLY | O_CLOEXEC);
+            close(fd); fd = ro;
+            if (fd < 0) { close(s); return -1; }
+        }
+        tt_xp_msg m = {}; m.op = XP_BUFFER; m.id = 1; m.w = 16; m.h = 16; m.stride = 64; m.format = 1; m.flags = XPB_SHM;
+        bool ok = tt_xp_send(s, &m, sizeof m, fd);
+        close(fd);
+        tt_xp_msg p = {}; p.op = XP_PRESENT; p.id = 1; p.w = 16; p.h = 16;
+        ok = ok && tt_xp_send(s, &p, sizeof p, -1);
+        drain(s, 300, 0, NULL);   /* the compositor has seen it by then */
+        ret = ok ? 0 : -1;
+    } else if (what == 5) {   /* the focus, never placed: refused (XE_KILLFOCUS) */
+        tt_xp_msg f = {}; f.op = XE_FOCUS; f.id = 1; f.modifier = (uint32_t)(uintptr_t)child;
+        send(s, &f, sizeof f, MSG_NOSIGNAL);
+        ret = drain(s, 1000, XE_KILLFOCUS, NULL) > 0;
+    } else if (what == 6 || what == 8) {   /* 6: the capture without the pointer; the channel stays (9 ends it) */
+        if (what == 6) { tt_xp_msg c = {}; c.op = XE_CAPTURE; c.id = 1; send(s, &c, sizeof c, MSG_NOSIGNAL); }
+        drain(s, 100, 0, NULL);
+        out[2] = (uint64_t)s;
+        return s;
+    } else if (what == 7) {   /* a buffer as a well-behaved child asks for it: ours to draw into, sealed by the parent's process */
+        tt_xp_msg m = {}; m.op = XP_BUFFER; m.id = 1; m.w = 40; m.h = 30; m.stride = 160; m.format = 1; m.flags = XPB_SHM;
+        send(s, &m, sizeof m, MSG_NOSIGNAL);
+        int fd = -1;
+        drain(s, 1000, XE_SHMBUF, &fd);
+        if (fd < 0) ret = 0;
+        else {
+            ret = 1 | ((int64_t)fcntl(fd, F_GET_SEALS) << 8);
+            void *p = mmap(NULL, 40 * 30 * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (p == MAP_FAILED) ret = -1;
+            else {
+                for (int i = 0; i < 40 * 30; i++) ((uint32_t *)p)[i] = 0x00FF00;
+                munmap(p, 40 * 30 * 4);
+                tt_xp_msg pr = {}; pr.op = XP_PRESENT; pr.id = 1; pr.w = 40; pr.h = 30;
+                send(s, &pr, sizeof pr, MSG_NOSIGNAL);
+                if (ftruncate(fd, 0) == 0) ret = -2;   /* sealed against shrinking */
+            }
+            close(fd);
+            drain(s, 300, 0, NULL);
+        }
+    }
+    close(s);
+    return ret;
 }
