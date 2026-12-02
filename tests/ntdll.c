@@ -1103,6 +1103,34 @@ static void test_named_create_race(void)
     CloseHandle(ev); CloseHandle(t2); CloseHandle(t);
 }
 
+/* RtlGetDeviceFamilyInfoEnum: the version in 16-bit parts matching RtlGetVersion and the registry's UBR, the desktop
+ * family; NULL outputs are skipped (bug: the export was missing and Chromium's setup.exe of the WebView2 runtime
+ * stopped on a CHECK) */
+static void test_device_family(void)
+{
+    typedef void (WINAPI *fam_t)(ULONGLONG *, DWORD *, DWORD *);
+    typedef LONG (WINAPI *ver_t)(OSVERSIONINFOEXW *);
+    fam_t fam = (fam_t)ntfn("RtlGetDeviceFamilyInfoEnum");
+    ver_t ver = (ver_t)ntfn("RtlGetVersion");
+    if (!fam || !ver) return;
+    ULONGLONG uap = 0; DWORD family = 99, form = 99, ubr = 0, n = sizeof ubr;
+    OSVERSIONINFOEXW v = { sizeof v };
+    CHECK(ver(&v) == 0);
+    fam(&uap, &family, &form);
+    CHECK(family == 3 /* DEVICEFAMILYINFOENUM_DESKTOP */);
+    CHECK(form == 0 /* DEVICEFAMILYDEVICEFORM_UNKNOWN */);
+    CHECK((uap >> 48) == v.dwMajorVersion && (WORD)(uap >> 32) == v.dwMinorVersion && (WORD)(uap >> 16) == (WORD)v.dwBuildNumber);
+    CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, NULL, &ubr, &n) == ERROR_SUCCESS &&
+          (WORD)uap == ubr);
+    family = 99;
+    fam(NULL, &family, NULL);   /* NULL outputs: the others are still written */
+    CHECK(family == 3);
+    uap = 0;
+    fam(&uap, NULL, NULL);
+    CHECK(uap >> 48 == 10);
+    fam(NULL, NULL, NULL);
+}
+
 int main(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -1114,6 +1142,7 @@ int main(void)
     LOAD(NtFreeVirtualMemory) LOAD(NtQueryObject)
     LOAD(NtRenameKey) LOAD(NtNotifyChangeKey) LOAD(NtQueryMultipleValueKey) LOAD(NtOpenKeyTransacted) LOAD(NtCreateKeyTransacted)
     LOAD(NtSaveKey) LOAD(NtRestoreKey) LOAD(NtLoadKey) LOAD(NtUnloadKey)
+    test_device_family();
     RtlDosPathNameToNtPathName_U = (dos2nt_t)GetProcAddress(nt, "RtlDosPathNameToNtPathName_U");
     RtlFreeUnicodeString = (freeus_t)GetProcAddress(nt, "RtlFreeUnicodeString");
     if (fails) { printf("NTDLL FAIL\n"); return 1; }

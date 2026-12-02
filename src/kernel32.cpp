@@ -2643,6 +2643,16 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
     return TRUE;
 }
 static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = 10; if (min) *min = 0; if (build) *build = 0xF0000000 | 19045; }
+/* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.19045.3803: the build and UBR of the registry's
+ * CurrentVersion key), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
+ * whose firmware names no form). NULL outputs are skipped, as on Windows. Chromium's setup and base::win::OSInfo
+ * check the family and crash on a missing export. */
+static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, DWORD *form)
+{
+    if (uap) *uap = 10ull << 48 | 0ull << 32 | 19045ull << 16 | 3803;
+    if (family) *family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
+    if (form) *form = 0;       /* DEVICEFAMILYDEVICEFORM_UNKNOWN */
+}
 
 static WINAPI BOOL tt_GetComputerNameA(LPSTR b, DWORD *n) { const char *c = "TITANIA"; if (*n < 8) { *n = 8; tt_set_last_error(234); return FALSE; } strcpy(b, c); *n = 7; return TRUE; }
 static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n) { const char *c = "TITANIA"; if (*n < 8) { *n = 8; tt_set_last_error(234); return FALSE; } for (int i = 0; i < 8; i++) b[i] = (WCHAR)c[i]; *n = 7; return TRUE; }
@@ -3476,7 +3486,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetTimeZoneInformation), TT_X(GetDynamicTimeZoneInformation), TT_X(GetTimeZoneInformationForYear),
     TT_X(GetDynamicTimeZoneInformationEffectiveYears),
     TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment), TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW),
-    TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers),
+    TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers), TT_X(RtlGetDeviceFamilyInfoEnum),
     TT_X(GetComputerNameA), TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW),
     TT_X(GetLogicalProcessorInformation), TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes),
     TT_X(GetThreadTimes), TT_X(SetThreadExecutionState), TT_X(GetProcessIoCounters), TT_X(GetFirmwareType),
