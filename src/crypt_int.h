@@ -200,6 +200,10 @@ std::vector<const CRL_CONTEXT *> store_crls(void *store);
 void crl_free(const CRL_CONTEXT *c);
 bool cert_same(const CERT_CONTEXT *a, const CERT_CONTEXT *b);
 bool store_has_cert(void *store, const CERT_CONTEXT *c);       /* by SHA-1 */
+const CERT_CONTEXT *store_find_cert(void *store, const CERT_CONTEXT *c);   /* by SHA-1; a reference the caller frees */
+bool root_in_user_store(const CERT_CONTEXT *c);                 /* in a registry Root store (not the host bundle or AuthRoot) */
+void trust_changed();                                           /* a persisted store or the installed roots changed */
+unsigned trust_generation();                                    /* bumped by trust_changed (verdict caches) */
 bool store_is(void *h);
 void *store_dup(void *h);
 void *store_collection();

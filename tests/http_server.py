@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Local HTTP/1.1 server for tests/wininet.c and tests/winhttp.c.
-usage: http_server.py PORTFILE [SECONDS]  -- binds 127.0.0.1 on a free port, writes it to PORTFILE."""
+"""Local HTTP/1.1 server for tests/wininet.c, tests/winhttp.c and tests/crypt32.c.
+usage: http_server.py PORTFILE [SECONDS [DIR]]  -- binds 127.0.0.1 on a free port, writes it to PORTFILE;
+/files/NAME serves DIR/NAME (a plain name only)."""
 import gzip
 import http.server
+import os
 import sys
 import threading
 import time
@@ -41,6 +43,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for part in (b"part1", b"part2"):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
             self.wfile.write(b"0\r\n\r\n")
+        elif path.startswith("/drip/"):   # 200 with a large body sent one byte every 0.2 s (a stalling server)
+            self.send_response(200)
+            self.send_header("Content-Length", "60000")
+            self.end_headers()
+            try:
+                for _ in range(300):
+                    self.wfile.write(b"x"); self.wfile.flush(); time.sleep(0.2)
+            except OSError:
+                pass
+        elif path.startswith("/loop/"):   # a redirect to itself, forever
+            self.reply(302, b"", [("Location", path)])
+        elif path.startswith("/files/") and len(sys.argv) > 3 and "/" not in path[7:] and path[7:] not in ("", ".", ".."):
+            try:
+                data = open(os.path.join(sys.argv[3], path[7:]), "rb").read()
+            except OSError:
+                self.reply(404, b"nope")
+            else:
+                self.reply(200, data, [("Content-Type", "application/pkix-cert")])
         elif path == "/redirect":
             self.reply(302, b"", [("Location", "/hello")])
         elif path == "/setcookie":

@@ -1554,41 +1554,57 @@ static void test_auto_root_update(void)
     }
     if (ar) CertCloseStore(ar, 0);
 
-    /* a missing issuer that the program lists: fetched by thumbprint from RootDirUrl (a directory here).
-     * Bug: the chain stayed partial (CERT_TRUST_IS_PARTIAL_CHAIN) */
+    /* the program's roots for code signing and time stamping are compiled in (review 101 F6: offline and
+     * sandboxed runs had partial chains): found without RootDirUrl or the network, also with
+     * CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, as an up-to-date Windows has them cached. The DisableRootAutoUpdate
+     * policy keeps them out (checked first: once installed, a root is in hand). */
     WCHAR tmp[MAX_PATH], good[MAX_PATH], bad[MAX_PATH], file[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     swprintf(good, MAX_PATH, L"%lsautoroot_good", tmp); swprintf(bad, MAX_PATH, L"%lsautoroot_bad", tmp);
     CreateDirectoryW(good, NULL); CreateDirectoryW(bad, NULL);
-    swprintf(file, MAX_PATH, L"%ls\\5EEED86FA37C675230642F55C84DDBF67CD33C80.crt", good);
-    CHECK(write_file(file, tr_g5_root, sizeof tr_g5_root));
-    swprintf(file, MAX_PATH, L"%ls\\5EEED86FA37C675230642F55C84DDBF67CD33C80.crt", bad);
-    CHECK(write_file(file, tr_idv_root, sizeof tr_idv_root));   /* another certificate under the thumbprint's name */
-    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, good, (DWORD)(wcslen(good) + 1) * 2);
-    /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: nothing fetched */
-    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, szOID_PKIX_KP_CODE_SIGNING);
-    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
-    /* the DisableRootAutoUpdate policy: nothing fetched */
     DWORD one = 1;
     set_hklm_value(policy_key, L"DisableRootAutoUpdate", REG_DWORD, &one, sizeof one);
     ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
-    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN); CertFreeCertificateChain(ch); }
-    set_hklm_value(policy_key, L"DisableRootAutoUpdate", 0, NULL, 0);
-    /* a file whose thumbprint is not the listed one is not used */
-    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, bad, (DWORD)(wcslen(bad) + 1) * 2);
-    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
     if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
-    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, good, (DWORD)(wcslen(good) + 1) * 2);
-    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+    set_hklm_value(policy_key, L"DisableRootAutoUpdate", 0, NULL, 0);
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, bad, (DWORD)(wcslen(bad) + 1) * 2);   /* empty: no file there */
+    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, szOID_PKIX_KP_CODE_SIGNING);
     if (ch) {
         CHECK(ch->TrustStatus.dwErrorStatus == 0 && ch->rgpChain[0]->cElement == 2);
-        CHECK(ch->rgpChain[0]->cElement == 2 && ch->rgpChain[0]->rgpElement[1]->pCertContext->cbCertEncoded == sizeof tr_g5_root);
+        CHECK(ch->rgpChain[0]->cElement == 2 && ch->rgpChain[0]->rgpElement[1]->pCertContext->cbCertEncoded == sizeof tr_g5_root &&
+              !memcmp(ch->rgpChain[0]->rgpElement[1]->pCertContext->pbCertEncoded, tr_g5_root, sizeof tr_g5_root));
+        CertFreeCertificateChain(ch);
+    }
+
+    /* a missing issuer that the program lists and that is not compiled in: fetched by thumbprint from RootDirUrl
+     * (a directory here). Bug: the chain stayed partial (CERT_TRUST_IS_PARTIAL_CHAIN). The leaves' signatures are a
+     * throwaway key's, so they stay CERT_TRUST_IS_NOT_SIGNATURE_VALID; the root is what counts. */
+    swprintf(file, MAX_PATH, L"%ls\\0F523A6B4E7D1D1805A548F94DCDE4C31E1BE9E6.crt", bad);
+    CHECK(write_file(file, tr_fetch1_root, sizeof tr_fetch1_root));   /* another certificate under the thumbprint's name */
+    swprintf(file, MAX_PATH, L"%ls\\0F523A6B4E7D1D1805A548F94DCDE4C31E1BE9E6.crt", good);
+    CHECK(write_file(file, tr_fetch0_root, sizeof tr_fetch0_root));
+    swprintf(file, MAX_PATH, L"%ls\\1068BFBEA253BAE0E6E03F34E8C2F1CE2D764B57.crt", good);
+    CHECK(write_file(file, tr_fetch1_root, sizeof tr_fetch1_root));
+    /* a file whose thumbprint is not the listed one is not used; the thumbprint is not asked for again in this
+     * process (review 101 F1: a negative cache per root), even from a RootDirUrl that has it */
+    ch = chain_of(NULL, tr_fetch0_leaf, sizeof tr_fetch0_leaf, NULL, 0, NULL);
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, good, (DWORD)(wcslen(good) + 1) * 2);
+    ch = chain_of(NULL, tr_fetch0_leaf, sizeof tr_fetch0_leaf, NULL, 0, NULL);
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: nothing fetched */
+    ch = chain_of(NULL, tr_fetch1_leaf, sizeof tr_fetch1_leaf, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL);
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    ch = chain_of(NULL, tr_fetch1_leaf, sizeof tr_fetch1_leaf, NULL, 0, NULL);
+    if (ch) {
+        CHECK(ch->rgpChain[0]->cElement == 2 && !(ch->TrustStatus.dwErrorStatus & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_UNTRUSTED_ROOT)));
+        CHECK(ch->rgpChain[0]->cElement == 2 && ch->rgpChain[0]->rgpElement[1]->pCertContext->cbCertEncoded == sizeof tr_fetch1_root);
         CertFreeCertificateChain(ch);
     }
     /* now in hand: found again without a fetch */
     set_hklm_value(autoupd, L"RootDirUrl", 0, NULL, 0);
-    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, szOID_PKIX_KP_CODE_SIGNING);
-    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    ch = chain_of(NULL, tr_fetch1_leaf, sizeof tr_fetch1_leaf, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL);
+    if (ch) { CHECK(ch->rgpChain[0]->cElement == 2 && !(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT)); CertFreeCertificateChain(ch); }
     /* an engine over a restricted root store does no automatic root update */
     HCERTSTORE none = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CERT_CHAIN_ENGINE_CONFIG cfg; memset(&cfg, 0, sizeof cfg); cfg.cbSize = sizeof cfg; cfg.hRestrictedRoot = none;
@@ -1598,6 +1614,197 @@ static void test_auto_root_update(void)
     ch = chain_of(eng, tr_idv_inter, sizeof tr_idv_inter, extra, 0, szOID_PKIX_KP_CODE_SIGNING);
     if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
     CertCloseStore(extra, 0); CertCloseStore(none, 0); CertFreeCertificateChainEngine(eng);
+}
+#ifndef CERT_CHAIN_TIMESTAMP_TIME
+#define CERT_CHAIN_TIMESTAMP_TIME 0x200
+#endif
+static PCCERT_CHAIN_CONTEXT chain_at(HCERTCHAINENGINE eng, const BYTE *d, DWORD n, HCERTSTORE extra, DWORD flags, LPCSTR usage, const FILETIME *when, DWORD timeout)
+{
+    PCCERT_CONTEXT c = mk(d, n);
+    /* CERT_CHAIN_PARA up to dwUrlRetrievalTimeout (mingw declares it only with CERT_CHAIN_PARA_HAS_EXTRA_FIELDS) */
+    struct { CERT_CHAIN_PARA base; CERT_USAGE_MATCH RequestedIssuancePolicy; DWORD dwUrlRetrievalTimeout; } p;
+    memset(&p, 0, sizeof p); p.base.cbSize = sizeof p; p.dwUrlRetrievalTimeout = timeout;
+    LPSTR u = (LPSTR)usage;
+    if (usage) { p.base.RequestedUsage.Usage.cUsageIdentifier = 1; p.base.RequestedUsage.Usage.rgpszUsageIdentifier = &u; }
+    PCCERT_CHAIN_CONTEXT ch = NULL;
+    CHECK(CertGetCertificateChain(eng, c, (FILETIME *)when, extra, &p.base, flags, NULL, &ch) && ch);
+    CertFreeCertificateContext(c);
+    return ch;
+}
+/* automatic root update over HTTP against tests/http_server.py (review 101 F1: the fetch had no total deadline; a
+ * server that sends a byte now and then held the caller for as long as it liked, redirects were followed 30 times) */
+static void test_auto_root_http(int port)
+{
+    static const WCHAR autoupd[] = L"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate";
+    WCHAR url[128], cwd[MAX_PATH], file[MAX_PATH + 64];
+    /* a good fetch through the network path: the server serves the test's working directory under /files */
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    swprintf(file, MAX_PATH + 64, L"%ls\\1139A49E8484AAF2D90D985EC4741A65DD5D94E2.crt", cwd);
+    CHECK(write_file(file, tr_fetch2_root, sizeof tr_fetch2_root));
+    swprintf(url, 128, L"http://127.0.0.1:%d/files/", port);
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, url, (DWORD)(wcslen(url) + 1) * 2);
+    PCCERT_CHAIN_CONTEXT ch = chain_of(NULL, tr_fetch2_leaf, sizeof tr_fetch2_leaf, NULL, 0, NULL);
+    if (ch) {
+        CHECK(ch->rgpChain[0]->cElement == 2 && !(ch->TrustStatus.dwErrorStatus & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_UNTRUSTED_ROOT)));
+        CertFreeCertificateChain(ch);
+    }
+    /* a redirect loop: given up after two redirects, quickly */
+    swprintf(url, 128, L"http://127.0.0.1:%d/loop", port);
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, url, (DWORD)(wcslen(url) + 1) * 2);
+    ULONGLONG t0 = GetTickCount64();
+    ch = chain_of(NULL, tr_fetch3_leaf, sizeof tr_fetch3_leaf, NULL, 0, NULL);
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    CHECK(GetTickCount64() - t0 < 3000);
+    /* a server that drips its answer: the chain returns within its URL retrieval timeout (1.5 s here) */
+    swprintf(url, 128, L"http://127.0.0.1:%d/drip", port);
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, url, (DWORD)(wcslen(url) + 1) * 2);
+    t0 = GetTickCount64();
+    ch = chain_at(NULL, tr_fetch4_leaf, sizeof tr_fetch4_leaf, NULL, 0, NULL, NULL, 1500);
+    ULONGLONG took = GetTickCount64() - t0;
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    CHECK(took >= 1000 && took < 4000);
+    if (took >= 4000) printf("drip: %llu ms\n", took);
+    /* the server timed out: no network attempt for a while, whatever the chain's timeout */
+    t0 = GetTickCount64();
+    ch = chain_at(NULL, tr_fetch4_leaf, sizeof tr_fetch4_leaf, NULL, 0, NULL, NULL, 15000);
+    took = GetTickCount64() - t0;
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN); CertFreeCertificateChain(ch); }
+    CHECK(took < 1000);
+    set_hklm_value(autoupd, L"RootDirUrl", 0, NULL, 0);
+}
+static FILETIME ft_add(FILETIME f, LONGLONG secs)
+{
+    ULARGE_INTEGER u; u.LowPart = f.dwLowDateTime; u.HighPart = f.dwHighDateTime;
+    u.QuadPart += (ULONGLONG)(secs * 10000000LL);
+    FILETIME r = { u.LowPart, u.HighPart };
+    return r;
+}
+static FILETIME ft_ymd(WORD y, WORD m, WORD d) { SYSTEMTIME st = { y, m, 0, d, 0, 0, 0, 0 }; FILETIME f; SystemTimeToFileTime(&st, &f); return f; }
+/* a root's restrictions (review 101 F2/F3/F4/F10) */
+static void test_root_rules(void)
+{
+    /* the properties of a root the program does not list, here an engine's exclusive root:
+     * CERT_NOT_BEFORE_FILETIME_PROP_ID (126) with CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID (127), and
+     * CERT_DISALLOWED_FILETIME_PROP_ID (104). Bug: none of them was enforced. */
+    HCERTSTORE roots = store_of(tr_weak_root, sizeof tr_weak_root);
+    PCCERT_CONTEXT rc = CertEnumCertificatesInStore(roots, NULL);
+    CERT_CHAIN_ENGINE_CONFIG cfg; memset(&cfg, 0, sizeof cfg); cfg.cbSize = sizeof cfg; cfg.hExclusiveRoot = roots;
+    HCERTCHAINENGINE eng = NULL;
+    CHECK(CertCreateCertificateChainEngine(&cfg, &eng) && eng);
+    PCCERT_CONTEXT leaf = mk(tr_weak_sha256, sizeof tr_weak_sha256);
+    FILETIME nb = leaf->pCertInfo->NotBefore, t;
+    CertFreeCertificateContext(leaf);
+    CRYPT_DATA_BLOB b = { sizeof t, (BYTE *)&t };
+    t = ft_add(nb, -86400);   /* the leaf was issued after the cut-off: not trusted, for all usages */
+    CHECK(CertSetCertificateContextProperty(rc, 126, 0, &b));
+    PCCERT_CHAIN_CONTEXT ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL);
+    if (ch) { CHECK(ch->rgpChain[0]->rgpElement[ch->rgpChain[0]->cElement - 1]->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE); CertFreeCertificateChain(ch); }
+    t = ft_add(nb, 86400);    /* issued before it: fine */
+    CHECK(CertSetCertificateContextProperty(rc, 126, 0, &b));
+    ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* with 127 = code signing the cut-off applies to code signing chains only */
+    t = ft_add(nb, -86400);
+    CHECK(CertSetCertificateContextProperty(rc, 126, 0, &b));
+    static const BYTE cs_eku[] = { 0x30,0x0a,0x06,0x08,0x2b,0x06,0x01,0x05,0x05,0x07,0x03,0x03 };
+    CRYPT_DATA_BLOB eb = { sizeof cs_eku, (BYTE *)cs_eku };
+    CHECK(CertSetCertificateContextProperty(rc, 127, 0, &eb));
+    ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, szOID_PKIX_KP_SERVER_AUTH);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE); CertFreeCertificateChain(ch); }
+    CHECK(CertSetCertificateContextProperty(rc, 126, 0, NULL) && CertSetCertificateContextProperty(rc, 127, 0, NULL));
+    /* disabled a day after the leaf was issued: anchors only a chain judged at a timestamp before the date */
+    t = ft_add(nb, 86400);
+    CHECK(CertSetCertificateContextProperty(rc, 104, 0, &b));
+    ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    FILETIME at = ft_add(nb, 3600);
+    ch = chain_at(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, CERT_CHAIN_TIMESTAMP_TIME, NULL, &at, 0);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    ch = chain_at(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL, &at, 0);   /* a past time is not a timestamp */
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    at = ft_add(nb, 2 * 86400);
+    ch = chain_at(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, CERT_CHAIN_TIMESTAMP_TIME, NULL, &at, 0);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    /* disabled before the leaf was issued: a timestamp before the date cannot be right */
+    t = ft_add(nb, -86400); at = ft_add(nb, -2 * 86400);
+    CHECK(CertSetCertificateContextProperty(rc, 104, 0, &b));
+    ch = chain_at(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, CERT_CHAIN_TIMESTAMP_TIME, NULL, &at, 0);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    CertFreeCertificateContext(rc);
+    CertFreeCertificateChainEngine(eng);
+    CertCloseStore(roots, 0);
+
+    /* a root of the program that Microsoft disabled on 2023-02-01, in hand: not an anchor at a past time that is
+     * no timestamp, and not installed into AuthRoot for it (review 101 F4: persistence followed the caller's pTime) */
+    HCERTSTORE extra = store_of(tr_disabled_root, sizeof tr_disabled_root);
+    FILETIME y2022 = ft_ymd(2022, 6, 1), y2024 = ft_ymd(2024, 6, 1);
+    ch = chain_at(NULL, tr_disabled_root, sizeof tr_disabled_root, extra, 0, szOID_PKIX_KP_CODE_SIGNING, &y2022, 0);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    ch = chain_at(NULL, tr_disabled_root, sizeof tr_disabled_root, extra, CERT_CHAIN_TIMESTAMP_TIME, szOID_PKIX_KP_CODE_SIGNING, &y2022, 0);
+    if (ch) { CHECK(!(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT)); CertFreeCertificateChain(ch); }
+    ch = chain_at(NULL, tr_disabled_root, sizeof tr_disabled_root, extra, CERT_CHAIN_TIMESTAMP_TIME, szOID_PKIX_KP_CODE_SIGNING, &y2024, 0);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    CertCloseStore(extra, 0);
+    HCERTSTORE ar = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"AuthRoot");
+    CHECK(ar != NULL);
+    BYTE dsha1[20] = { 0x01,0x68,0x97,0xE1,0xA0,0xB8,0xF2,0xC3,0xB1,0x34,0x66,0x5C,0x20,0xA7,0x27,0xB7,0xA1,0x58,0xE2,0x8F };
+    CRYPT_HASH_BLOB hb = { 20, dsha1 };
+    PCCERT_CONTEXT x = ar ? CertFindCertificateInStore(ar, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hb, NULL) : NULL;
+    CHECK(x == NULL);
+    if (x) CertFreeCertificateContext(x);
+
+    /* the list stays the authority for a root installed earlier (review 101 F4): the AuthRoot copy of Microsoft
+     * Identity Verification Root 2020 says server authentication too (a stale property), the list says code signing
+     * and time stamping only; and with CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE and the root in hand as well */
+    BYTE isha1[20] = { 0xF4,0x00,0x42,0xE2,0xE5,0xF7,0xE8,0xEF,0x81,0x89,0xFE,0xD1,0x55,0x19,0xAE,0xCE,0x42,0xC3,0xBF,0xA2 };
+    hb.pbData = isha1;
+    x = ar ? CertFindCertificateInStore(ar, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hb, NULL) : NULL;
+    CHECK(x != NULL);
+    static const BYTE wide_eku[] = { 0x30,0x14,0x06,0x08,0x2b,0x06,0x01,0x05,0x05,0x07,0x03,0x01,0x06,0x08,0x2b,0x06,0x01,0x05,0x05,0x07,0x03,0x03 };
+    CRYPT_DATA_BLOB wb = { sizeof wide_eku, (BYTE *)wide_eku };
+    if (x) { CHECK(CertSetCertificateContextProperty(x, CERT_ENHKEY_USAGE_PROP_ID, 0, &wb)); CertFreeCertificateContext(x); }
+    ch = chain_of(NULL, tr_idv_inter, sizeof tr_idv_inter, NULL, 0, szOID_PKIX_KP_SERVER_AUTH);
+    if (ch) { CHECK(ch->rgpChain[0]->cElement == 2 && (ch->rgpChain[0]->rgpElement[1]->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE)); CertFreeCertificateChain(ch); }
+    extra = store_of(tr_idv_root, sizeof tr_idv_root);
+    ch = chain_of(NULL, tr_idv_inter, sizeof tr_idv_inter, extra, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, szOID_PKIX_KP_SERVER_AUTH);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE); CertFreeCertificateChain(ch); }
+    ch = chain_of(NULL, tr_idv_inter, sizeof tr_idv_inter, extra, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    CertCloseStore(extra, 0);
+    if (ar) CertCloseStore(ar, 0);
+
+    /* review 101 F10: a certificate whose CERT_SHA1_HASH_PROP_ID a program set to a listed thumbprint is not that root */
+    extra = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    PCCERT_CONTEXT fake = NULL;
+    CHECK(CertAddEncodedCertificateToStore(extra, X509_ASN_ENCODING, tr_weak_root, sizeof tr_weak_root, CERT_STORE_ADD_NEW, &fake));
+    CRYPT_DATA_BLOB sb = { 20, isha1 };
+    if (fake) {
+        CHECK(CertSetCertificateContextProperty(fake, CERT_SHA1_HASH_PROP_ID, 0, &sb));
+        CERT_CHAIN_PARA p; memset(&p, 0, sizeof p); p.cbSize = sizeof p;
+        ch = NULL;
+        CHECK(CertGetCertificateChain(NULL, fake, NULL, extra, &p, 0, NULL, &ch) && ch);
+        if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+        CertFreeCertificateContext(fake);
+    }
+    CertCloseStore(extra, 0);
+
+    /* Microsoft's disallowed list with real listed certificates (review 101 F5: the entries are MD5 hashes of the
+     * public key; nothing matched before). Both are MD5-signed under Microsoft Root Authority: Microsoft's own roots
+     * are not "third party" for the MD5 rule (review 101 F7), so the signature is not weak. */
+    const BYTE *mel[2] = { tr_mel1, tr_mel2 }; DWORD meln[2] = { sizeof tr_mel1, sizeof tr_mel2 };
+    for (int i = 0; i < 2; i++) {
+        ch = chain_of(NULL, mel[i], meln[i], NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+        if (ch) {
+            DWORD e0 = ch->rgpChain[0]->rgpElement[0]->TrustStatus.dwErrorStatus;
+            CHECK(ch->rgpChain[0]->cElement == 2 && (e0 & CERT_TRUST_IS_EXPLICIT_DISTRUST) && !(e0 & CERT_TRUST_HAS_WEAK_SIGNATURE));
+            CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, 0, NULL, NULL) == (DWORD)TRUST_E_EXPLICIT_DISTRUST);
+            CertFreeCertificateChain(ch);
+        }
+    }
 }
 static HCERTCHAINENGINE weak_engine(void)
 {
@@ -3794,7 +4001,7 @@ static void test_oid_functions(void)
     CHECKERR(CryptGetOIDFunctionAddress(NULL, X509_ASN_ENCODING, "1.2", 0, &fn, &hf), E_INVALIDARG);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     test_integers();
     test_times();
@@ -3812,6 +4019,8 @@ int main(void)
     test_chains();
     test_microsoft_chain();
     test_auto_root_update();
+    test_root_rules();
+    if (argc > 1) test_auto_root_http(atoi(argv[1]));
     test_weak_signatures();
     test_find_chain();
     test_capi_rsa();

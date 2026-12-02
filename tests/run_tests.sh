@@ -225,7 +225,11 @@ run "kernelext with a German user from LC_ALL=de_DE.UTF-8" "NLS DE OK" env -u TI
 run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNELEXT OK" env -u TITANIA_LOCALE -u LC_ALL LANG=de_AT.UTF-8 LC_TIME=de_AT.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
 C32P=$PWD/$B/crypt32-prefix; rm -rf "$C32P"
-run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe
+# automatic root update over HTTP: a local server (tests/http_server.py) that serves the test's directory under /files
+C32HTTP=$(mktemp); python3 -I tests/http_server.py "$C32HTTP" 120 "$PWD/$T" & C32HTTPPID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$C32HTTP" ] && break; sleep 0.2; done
+run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe "$(cat $C32HTTP)"
+kill $C32HTTPPID 2>/dev/null; rm -f "$C32HTTP"
 run "bcrypt (handle lifetime, DES/3DES/DESX/RC2/RC4/AES modes/XTS/ChaCha20-Poly1305, MD2/MD4, DH, DSA, ECC curves, KDFs, properties)" "BCRYPT OK" env TITANIA_STRICT=1 ../titania bcrypt.exe
 run "ncrypt (key storage provider: properties, handles, persisted keys, PKCS#8, ECCFULL, secret agreement)" "NCRYPT OK" env TITANIA_STRICT=1 ../titania ncrypt.exe
 run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe

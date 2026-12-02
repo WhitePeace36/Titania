@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""Fixtures for the trust tests in tests/crypt32.c (regenerate: python3 -I tests/crypt32_trust_fixtures.py > tests/crypt32_trust_fixtures.h).
+"""Fixtures for the trust tests in tests/crypt32.c (regenerate: python3 -I tests/crypt32_trust_fixtures.py > tests/crypt32_trust_fixtures.h;
+`crypt32_trust_fixtures.py NAME OUT.der` writes one of the real certificates, for tests/run_tests.sh).
 - Two real roots of the Microsoft Root Program that Linux CA bundles lack, with one intermediate each
   (public certificates copied from Authenticode signatures: Newtonsoft.Json.dll of the .NET 9 SDK and
   python.exe 3.14): DigiCert CS RSA4096 Root G5 -> .NET Foundation Projects Code Signing CA2, and
   Microsoft Identity Verification Root Certificate Authority 2020 -> Microsoft ID Verified Code Signing PCA 2021.
   authroot.stl restricts both roots to code signing and time stamping.
 - A throwaway root (SHA-256) with two leaves whose signatures use MD5 and MD4 (openssl signs the
-  DigestInfo raw: no current tool signs certificates with these hashes)."""
+  DigestInfo raw: no current tool signs certificates with these hashes).
+- Five roots of the program that are neither compiled in (no code signing or time stamping usage) nor
+  in Linux CA bundles (from Microsoft's RootDirUrl), each with a throwaway leaf whose issuer name and
+  authority key identifier are the root's (its signature is the throwaway key's): automatic root
+  update fetches the root for such a leaf (tests/crypt32.c, the fetch, deadline and cache tests).
+- The two "Microsoft Enforced Licensing Intermediate PCA" certificates (MD5-signed under Microsoft Root
+  Authority) that Microsoft's disallowed list names (by the MD5 of their public keys), from crt.sh.
+- A root of the program that Microsoft disabled on 2023-02-01 (compiled in, code signing)."""
 import base64, hashlib, os, struct, subprocess, sys, tempfile
 
 REAL = {
@@ -155,6 +163,252 @@ J1VVU1LIAtB7o9PXbjXzGifaIMYTzU4YKt4vMNwwBmetQDHhdAtTPplOXrnI9SI6
 HeTtjDD3iUN/7ygbahmYOHk7VB7fwT4ze+ErCbMh6gHV1UuXPiLciloNxH6K4aMf
 ZN1oLVk6YFeIJEokuPgNPa6EnTiOL60cPqfny+Fq8UiuZw==
 -----END CERTIFICATE-----''',
+    'fetch0_root': '''-----BEGIN CERTIFICATE-----
+MIICXjCCAeOgAwIBAgIQUs/kjG2gSvc/gpcMgAmMlTAKBggqhkjOPQQDAzBJMQsw
+CQYDVQQGEwJERTEVMBMGA1UEChMMRC1UcnVzdCBHbWJIMSMwIQYDVQQDExpELVRy
+dXN0IFNCUiBSb290IENBIDEgMjAyMjAeFw0yMjA3MDYxMTMwMDBaFw0zNzA3MDYx
+MTI5NTlaMEkxCzAJBgNVBAYTAkRFMRUwEwYDVQQKEwxELVRydXN0IEdtYkgxIzAh
+BgNVBAMTGkQtVHJ1c3QgU0JSIFJvb3QgQ0EgMSAyMDIyMHYwEAYHKoZIzj0CAQYF
+K4EEACIDYgAEWZM59oxJZijXYQzIq38Moy3foqR8kito1S5+HkDLtGhJfxKhq39X
+nxkuYy5b/mZxDDMPud5rxIjDse/sOUDjlqvb5XuuH9z5r0aaakYGL8c3ZIsXYv6W
+w6LuhOCwlzm8o4GPMIGMMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFPEpox4B
+Eh09dVZNx1B8xRmqDxi3MA4GA1UdDwEB/wQEAwIBBjBKBgNVHR8EQzBBMD+gPaA7
+hjlodHRwOi8vY3JsLmQtdHJ1c3QubmV0L2NybC9kLXRydXN0X3Nicl9yb290X2Nh
+XzFfMjAyMi5jcmwwCgYIKoZIzj0EAwMDaQAwZgIxAJf53q5Lj5i1HkB/Mn1NVEPa
+ic3CqpI80YIec8/6TJIg+2MnxfVzPQk996dhhozzagIxAOcvfLj1JYw7OR82q431
+hqIu4Xpk2mc5Av7+Mz/Zc7ZYWzr8sqTZYHh3zHmnpq5VvQ==
+-----END CERTIFICATE-----''',
+    'fetch1_root': '''-----BEGIN CERTIFICATE-----
+MIIFhDCCA2ygAwIBAgIUe5uObxHJ4T23y5vrOSC0yjVm9kgwDQYJKoZIhvcNAQEM
+BQAwWjELMAkGA1UEBhMCTkwxIDAeBgNVBAoMF1F1b1ZhZGlzIFRydXN0bGluayBC
+LlYuMSkwJwYDVQQDDCBRdW9WYWRpcyBDbGllbnQgUlNBIDQwOTYgUm9vdCBHNDAe
+Fw0yMzAzMTYxNTEyMjFaFw00ODAzMDkxNTEyMjBaMFoxCzAJBgNVBAYTAk5MMSAw
+HgYDVQQKDBdRdW9WYWRpcyBUcnVzdGxpbmsgQi5WLjEpMCcGA1UEAwwgUXVvVmFk
+aXMgQ2xpZW50IFJTQSA0MDk2IFJvb3QgRzQwggIiMA0GCSqGSIb3DQEBAQUAA4IC
+DwAwggIKAoICAQDLwFI4twufLtI/XPMaMtPAjJD17c2dKv+a7dE0ZjQ7EIhHi/6c
+GSxZcgpLDZy7rn++ywu37IHVODi11IJRnYyfaYg/IrxDM+YBvC/PvsBRTVMvghJF
+Wb3RDT90WbOVlEKLcGOSXAd0QSYOAdaDdAEWs7cGmwoqFbCX/3x0li7C244+hXz/
+mhJ9nIk3y4F2QChCGUnFSJk3fwUWm8j5vQovHAr/A8n3GlNQgqQZ1l4r3/diD/ll
+/29h4ZOAARfHqqJ066Fpd0JRGSjKHrAIfxc+g2T29PuEhK+CTaNGvmz3n/CqGSAz
+LroYLfXlIX6SXtkv8srnO21KDOB5mvata2gD47bppylpibx7JYY6IaOEnHQVntZi
+NSWFVQ7sk+u4YwX0I/cIQilEoJ2KPVxXOfiF53t4WhYeXynty4TYmiogrIQzDgCO
+YDm3YccL17V3Y4u+kVkxOY6941vnBH1PMp69CmH2YB4KBgSsbE+opOvfjJ1JByJL
+Wj/IhFjzpkXTdRKsV0beucjtcdTsnAQSQtT32MDkHFwuiC00KQkn55MMpR/UK3zM
+UnCUKlq/58O3odyb3IFniVYOLPgrnA0fya/Y12Wz6q5rKUCdcOXaFd9NOfiPL93Y
+tTp+mF4C1xILzE1V65mG9+hMGIUpVcN5fb1x/3UZYv9ETwityLvzjQ86awIDAQAB
+o0IwQDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTTrLaawu1Ng7ouMUw6/rSF
+4b5AxjAOBgNVHQ8BAf8EBAMCAYYwDQYJKoZIhvcNAQEMBQADggIBABK45BVWrMQA
+/uIK4y9vuMk9DKwgq+DbYiAi/2YxiqZ/1CfutbuELsnS1+g7tw4VsEufc6G6jkoz
+4RKzp1gwtd1oRtoXmbHD/nanF8/zlCgx6Mvqr+S4G9byeF102zTofoMWmcgX25eG
+5sppH2bfrXv87jaXswtb76OiSBl/qXBHn3O/D+spfSCcYpUpsEHsf10j2rr1rh1l
+728qDPUlN1kOJTnye3Xt1IoKJtZa8ahvzc2F//MdG4+BdoquKE13zPqmCt2W9miD
+KmFcrs3lM53VTRqtwb6yrRv06FOvReEK/a9sAO8wYYaEI9aOrU+Jtcatkmin3GAt
+pnVnmpllM2JFn3Wv831DUOmeKLo24kfncDgzl/QLeIbKcxyBphhYkRtK/WYYtiYN
+0o1swuU1A+xcjceFoziWFbQt0oqu6cmlrAYZ94AtFMyiMMx7hz46nVab9hg/tGpx
+ROIGs1en/SXsHjYlyNgEOTNRAPs3LEQrCQTCOsvwZ0aYR6DCh4rzD53zP6R/He5o
+xRgoZ2TavedyCHW4392TTilaE6hsYWqJysoQjStjU/cjwbFsdG7G00A4DjIVfDOc
+9mz8FgG08v3cZH7y6tEIr933I0EIbG3AuBusGcfXGYt+TZznl0V4TQnKVqDfRQJH
+J74cpNJgdUco+qEop2nRfU/qglZW7Slm
+-----END CERTIFICATE-----''',
+    'fetch2_root': '''-----BEGIN CERTIFICATE-----
+MIIG2DCCBMCgAwIBAgIILdIuUDCmXhMwDQYJKoZIhvcNAQELBQAwggEIMQswCQYD
+VQQGEwJFUzEPMA0GA1UECAwGTUFEUklEMQ8wDQYDVQQHDAZNQURSSUQxOjA4BgNV
+BAsMMXNlZSBjdXJyZW50IGFkZHJlc3MgYXQgd3d3LmNhbWVyZmlybWEuY29tL2Fk
+ZHJlc3MxJzAlBgNVBAsMHkdMT0JBTCBDSEFNQkVSU0lHTiBST09UIC0gMjAxNjES
+MBAGA1UEBRMJQTgyNzQzMjg3MRgwFgYDVQRhDA9WQVRFUy1BODI3NDMyODcxGzAZ
+BgNVBAoMEkFDIENBTUVSRklSTUEgUy5BLjEnMCUGA1UEAwweR0xPQkFMIENIQU1C
+RVJTSUdOIFJPT1QgLSAyMDE2MB4XDTE2MDQxNDA3NTAwNloXDTQwMDQwODA3NTAw
+NlowggEIMQswCQYDVQQGEwJFUzEPMA0GA1UECAwGTUFEUklEMQ8wDQYDVQQHDAZN
+QURSSUQxOjA4BgNVBAsMMXNlZSBjdXJyZW50IGFkZHJlc3MgYXQgd3d3LmNhbWVy
+ZmlybWEuY29tL2FkZHJlc3MxJzAlBgNVBAsMHkdMT0JBTCBDSEFNQkVSU0lHTiBS
+T09UIC0gMjAxNjESMBAGA1UEBRMJQTgyNzQzMjg3MRgwFgYDVQRhDA9WQVRFUy1B
+ODI3NDMyODcxGzAZBgNVBAoMEkFDIENBTUVSRklSTUEgUy5BLjEnMCUGA1UEAwwe
+R0xPQkFMIENIQU1CRVJTSUdOIFJPT1QgLSAyMDE2MIICIjANBgkqhkiG9w0BAQEF
+AAOCAg8AMIICCgKCAgEA0GvnniIrU3YVVa9MSsBta/v5hEQFoX1gzgXsnphz+luE
+BzH3/z1rx35WBmKlXJaW0/FeWX7rMRy/d1cwVO8exczEsurb5orQ9CiEyLBILSyW
+bfsiqDWOvt5wFRD5ZkFGFqBDZD+NSvOAMc+TgH6a26Wvj2ws/Q7vHHncD6JuhFwi
+iQ5ELkiolHPsOTKRHOIUvX1l5nL+W+dUdS99DuLGymkuXqIO1eiF3j9rf6WCsEZ9
+XZ5xuhS06+3HwhRkDFhuT5U2YTZFYDZmGEuVGj5YrIsmHiXm+pUA+60SnvoSYb4a
+3qZ86av/15SJckL8u0UR7D9w/BnEmuqXbqzkOAQ74T8BKHGj4q5DZHgWmQJav9fE
+77W31cNYgUGG5LKMAKWImJjrCedYMWgx3u3iSTXz0rNX3MRCn/0879D1KzluYa56
+4cd6PW0XMGwCrInWWoScKcCeEI64IDYzyoAraH82dWUV+MPa/3Gi/O2bd9wZ+vHI
+tgX05XCSqcjduLAaVVuR3LjlmrUDwK22rvGZe0u1iQ7eZAtkflTup8OKmBnF/DwT
+CEU+35/7x32xoII2FD3AYwABZsTk8Jk7HlF4XbkXPFiTFa+o9SUgGY0jPRI8Qusv
+XUKO8jCoJVrm+vdPbb4mWPWPf/eK+LNuwxvyMYU2cY79O9bmMDXLJY1liVeoM5UC
+AwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQU6JvNfoZim3pNjACX
+OYXPHHiQcDowDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4ICAQB7/SrD
+yxspAhAJresusytt2Uug2zWY9Y8Cp9NCC0Org7V3R4hGhd3Rth59mBuMcb6qyPDv
+xmotVphS6JaJ+9XqAN/+5iLKp7k+ZUR1w4q/i3eJw2pX+rzI4RDe8dqFJ/HtB//V
+wkLUomEv34hx4zTmZ2SbxnoZ6znv8+oEqHRpTIC1/K29DQj0yO8oJ4LK3ejzuldn
+ouopwZnhdmb59nhdnD7w9s+hGTTT8TwzocyCMrZI44M+D79nlcGimXhCQ/cDTRNX
+b91x3Rbz+3k4G2KapM1eUN4RIJCKIpir2kZ6TDTRSN3ZZmViVAXZdJlndFexOi4Y
+sK6snz8u6x+ynM2O+Nt4jtQGz6OTMWt/7VJyt4vPKG/J+VRPAdQ6hugu+uHQJYTj
+FvyMjSTjZMwqjLJgU59ZkkUJlFuoEIUyy3fyjpWKRHLPbhfeRL0Krv0mtj15Zj1N
+vH4yQ13b4GW1KGm6fJ4ySo/qerA9Fl39PvobBPgQNXjM7cHZLb9r0u/pn8Bbj+q+
+etEx5wY9rYSr7DvxEsd/8fhGLwl4l8AnPbE/cSOLGqdc5hYlDiZNuQ5Wp1KkOAmv
+SQX+f84/wvzm5EqUJ+VTxIg06wJXvM6OK613U3JAu4UWVRkvg3aVo3Y5qLL0faTb
+AEJ6oHuOGQbkl81bPTq0XMBpHzJmvwifhJsiZQ==
+-----END CERTIFICATE-----''',
+    'fetch3_root': '''-----BEGIN CERTIFICATE-----
+MIIFlzCCA3+gAwIBAgIURg7UAXGQoBqDLEpCECgV0mEbrTIwDQYJKoZIhvcNAQEL
+BQAwUzELMAkGA1UEBhMCQ0gxFTATBgNVBAoTDFN3aXNzU2lnbiBBRzEtMCsGA1UE
+AxMkU3dpc3NTaWduIFJTQSBTTUlNRSBSb290IENBIDIwMjIgLSAxMB4XDTIyMDYw
+ODEwNTMxM1oXDTQ3MDYwODEwNTMxM1owUzELMAkGA1UEBhMCQ0gxFTATBgNVBAoT
+DFN3aXNzU2lnbiBBRzEtMCsGA1UEAxMkU3dpc3NTaWduIFJTQSBTTUlNRSBSb290
+IENBIDIwMjIgLSAxMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA1Pv6
+P4aimXAJOsnWoU4Bzka1LSRIDUXprMka1zKApObTytbyKTfsmizWgc7mG52xD0Hf
+WNNfqqB5WQuMrfnF+Rz7w+k1QHTDwQzLZ/ucXgwj+dAv+kyCRRy19R/4GW7ak7dO
+aIN+Yi0djJUfcNnOWowhXai+CKlWbdn3uZCZxzvXvZ4uyWdXLiHO8DKD+wQB+beC
+RA2yy3oJoUg+T8ALahsb7M8dnn8GkKwoBQuo5lQ7oqcsOROZqPs06/XwvQHYiBHI
+rroZAkkC3IostL1hYOydeFxqiy8Xhl7yT5MAa13FsqmlGOrmbX5XBfsH/Lx8oUOx
+ZhyoZ/urN/aqqrh6Qfc51YyfrnI2J+RixkOZ8aFB6f+Jnw9Jr8kUBhcnZDkNpbQq
+W+w8+5/FX8Y7XSYZ8oQpuJVECVL9bDDQYo8opYGWK5QvJnXkCYwK3zjzfl04joKa
+jNyers4SQjoi8jWNT9IayEkzC/o2P/8sa2ogcUzNrRA/aTKEjlzuU4hE4t3MAzCS
+hnmQKkt1+1JixPRvTffbI6EY3UVTF5pjJEiJIs1+mwEcgCgDj1sr+h/jfBm95o+x
+QHag8sc3sjKUEDLNpxOX8TssejQie3Q6QOKvgvjBwXj8X+Q1f8D0TPBMsuqHA3Il
+WYMqCKRR3s/uqOfoQD+I8DarCU7YoKh/8+EJ27kCAwEAAaNjMGEwDwYDVR0TAQH/
+BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHwYDVR0jBBgwFoAUzC6tiYyD40CjJWml
+6pJ90jc6x8YwHQYDVR0OBBYEFMwurYmMg+NAoyVppeqSfdI3OsfGMA0GCSqGSIb3
+DQEBCwUAA4ICAQAAB2YWpe3Hub+8yJGtWO1eEgWz9kabe+SEEC8HsVpeMm5tAPBe
+x5piOYdN5Dzzvva6alNshG0H1GHKZ2a+mz5FMJ1R0tdaQq6dkg4jq9AVlD6omsqb
+7cHCXyGjmYD8uaZhDlCAgCfH6H2g1JR6mAPn7kKL81JQXO++sHZaHAmhv4PAHnZl
+0CVBW2mRk3f5jEvwLNubBgAXg/palLSGie+8CgsS+AZN0nPikThduWpLT6ev2iYl
+kiMafB8nDZGE7xdy9kbrazs3qdTVmmO6XnmMKrWbojS1zJYn+XkIPH9t4P983MUm
+r8OhemkW3Yc1c8ZrMWtWAS1PmdnuyuHQg962hecW+NGuM0j7Gs9dX4qEYXQHbxmw
+USGyoQSxe1OP76JFrR+Y3flqBGyqNsWvjOopSUrn/1ezxjwRSRgX5maF4egj8osO
+PJPEP3ZOfmKiKcsWMN4saa+Rp+JX5TNMv9iOB6J/oTVGaUqoICn/694glVmxrk0w
+a9iatAMfwjjkINUO1howTGicjODtoQ+OQl3rgCoSeaYXF7SVKo40kae90ayoGkMh
+i97v4KxGJWUKxiuhmz4i6Bg4tSb2LMoIIN4w0a1U/dxIFZ/Np0HXNziFME8SiEM0
+g9cqTdQAV1zlyvDd4ZIoKxh1vUekQhPpVlqNSl7ODnU1gHMZDywpi7uVuA==
+-----END CERTIFICATE-----''',
+    'fetch4_root': '''-----BEGIN CERTIFICATE-----
+MIIFdDCCA1ygAwIBAgIQQAGT1poJTXkHaLQwYwD6aDANBgkqhkiG9w0BAQwFADBU
+MQswCQYDVQQGEwJVUzESMBAGA1UEChMJSWRlblRydXN0MTEwLwYDVQQDEyhJZGVu
+VHJ1c3QgQ29tbWVyY2lhbCBSb290IFNNSU1FIFJTQSBDQSAyMB4XDTI0MTIxNzIx
+NTAzOVoXDTQyMTIxMzIxNTAzOFowVDELMAkGA1UEBhMCVVMxEjAQBgNVBAoTCUlk
+ZW5UcnVzdDExMC8GA1UEAxMoSWRlblRydXN0IENvbW1lcmNpYWwgUm9vdCBTTUlN
+RSBSU0EgQ0EgMjCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAMI9DYqh
+5iaKwjSpND7cLKuiVbNOwk7pc5qnEUZGuB6Mm63/kTvnzDrzK5s+UEFitrbAwvss
+Oef20XIG4Y+6Q3OH6e1/qC4cXCFtryE52AzaMMPhDMT5x8oSzubZ7EeqmQWG8bvC
+7eXfbo0PwPQifCEK+2IWuCS9fJ9VXhySSzaX7bRkdNZlMZOfgSi8rdLb6YF1dLPs
+1TUPExp9FV52zP+1ayP6eSXUU8mrHAintxKe+C5hVfO1iPTUPgteRjxCkiKgZZv5
+5D6u6+V11EiZ9MgyGAMm+TD8BXcn6Xpn4jSns54VKdIDQo85pwalg/3sbJNabiZh
+bSR/ZGPgQE4rKaPLht+0qq5jrdli4xYEAJqsafpeCScuDcpGsRNYJRrhxbBiqM74
+cXpkGOoMGvLn6XB+NthR7GmvwskNUQdAuhYTiHp9SZS50vRxgM1ILwc5cE2cP3kX
+aqNDobvr36TncPzhJ6PTwBTtm1uJXEpH+ag8xopAv9M8b4oog67p/q3dEvA/6fXk
+eOYMKy0LTYwYRQC6r0gQpGY1VGhhdHz2msE2I1ZHVohVHmwDf0mV8hmrew1hsccb
+ZEeicYBe4LcJ/lzaE8P6CU6w0jcn68r2mzfCVk+RRCmQeSrQLhps8ZvnU7dbuvbP
+dK3jU+hV74T1KXcUZHJH4p8sNoYbWKZOMyoPAgMBAAGjQjBAMA8GA1UdEwEB/wQF
+MAMBAf8wDgYDVR0PAQH/BAQDAgGGMB0GA1UdDgQWBBRRrqpeKY26eYzF4fwWrSNE
++wGIbDANBgkqhkiG9w0BAQwFAAOCAgEALPbwdZRfRUh0axW+hxRpdeNYGhnPJ3p5
+k5JYlH3LsQY9bkmmNwYlwt0gEHKVeRhvB4dHWfJY1KXBqc6PM7UMwYnlNB0xLFh4
+CRxjh/bT2y9MIpFX9CWSdy7QLveUjFQ/PwUojPRSsVLqhxzRNIgjTy1JNqXYJYwq
+06HKlNjxMwQu7BfdyUzrrqr7Q0lwjd96/wftGrKi/5qxhBqw4u6i6EEgP0z0igWp
+McFrXXi8Gs5GhnR997WWfMY7sLQoKz0iH2FqQ+jetKfYkCDEem3Yde+GHDe2ruZI
+yfgBE/jddsBTbGNXQ31e+9YD+Rpm0LqOU5yRH+sPL+qLovkLDU44gZXAZMPwlMuC
+xPDjZOsNipvrDTnudCXeYLib4tMMCPJTWRC3nAIK0PzeJQRWQFKbAc7fpeQup6Ro
+NIMhxy2dX2h+3kBrn5EU86hCEbfg2p63FKiUrVEnb/yW+fEYn7eCDGjarAqLBxkm
+3kl+WPcYjf2ztXwju4z+u8EH8ejUZDc+p7JzkVOrNb+OcPLy0LJ8UCVmX5TEiP+L
+e27/koiCOLXUT9ffZlkiWBuRJBCcZfiNS1EArYdwQ2CRBPQZfciJ5mLBnJmEY2sn
+PNkCjgLpcEc+bK+iSm4QAjRZqP753BG1ci+0lHp/kx5WN9e6eamxBffZ5DwqB+zU
+byET26wQQ2E=
+-----END CERTIFICATE-----''',
+    'mel1': '''-----BEGIN CERTIFICATE-----
+MIIEwzCCA6ugAwIBAgIKOqsR3uUvGxnQVjANBgkqhkiG9w0BAQQFADBwMSswKQYD
+VQQLEyJDb3B5cmlnaHQgKGMpIDE5OTcgTWljcm9zb2Z0IENvcnAuMR4wHAYDVQQL
+ExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xITAfBgNVBAMTGE1pY3Jvc29mdCBSb290
+IEF1dGhvcml0eTAeFw0wOTEyMTAwMTU1MzVaFw0xNjEwMjMwODAwMDBaMIG5MQsw
+CQYDVQQGEwJVUzETMBEGA1UECBMKV2FzaGluZ3RvbjEQMA4GA1UEBxMHUmVkbW9u
+ZDEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMSswKQYDVQQLEyJDb3B5
+cmlnaHQgKGMpIDE5OTkgTWljcm9zb2Z0IENvcnAuMTYwNAYDVQQDEy1NaWNyb3Nv
+ZnQgRW5mb3JjZWQgTGljZW5zaW5nIEludGVybWVkaWF0ZSBQQ0EwggEiMA0GCSqG
+SIb3DQEBAQUAA4IBDwAwggEKAoIBAQD6yT81y7RCTBmomOL05srFsv/pKSVjmrfr
+uSgrp1gfBd/Y+M9K8ZJHFcC14EIyN4KZ1ks6WtZ6JSqbE491dcueUsZlq2oKtX9/
+IGmkWQQst7XrfywNgqg7ENF/o0454CgsOfN41IR3NrpoD+hd5VLhbOJ41tfGudx7
+CEStfXLuSvTWWqhZY/Sg7vMoVX0reGguebYd5q9pigm6OYi0kmUNEhcJ6iqkuEqO
+QPN03qR05QhaJcyAenYu7v8hTrBlbGRQXK2PxlmbBz4F+OWSy9lWHTAPcvCsqF1D
+Qf/J/V76gcw73PD9VkwhfH9e7XMwOj/y6JOL1fPNDicUSWeUzrklAgMBAAGjggET
+MIIBDzArBgNVHSUEJDAiBggrBgEFBQcDAwYKKwYBBAGCNwoGAQYKKwYBBAGCNwoG
+AjCBogYDVR0BBIGaMIGXgBBb0HDvaXKeI1F+FLJNjv/LoXIwcDErMCkGA1UECxMi
+Q29weXJpZ2h0IChjKSAxOTk3IE1pY3Jvc29mdCBDb3JwLjEeMBwGA1UECxMVTWlj
+cm9zb2Z0IENvcnBvcmF0aW9uMSEwHwYDVQQDExhNaWNyb3NvZnQgUm9vdCBBdXRo
+b3JpdHmCDwDBAIs8PIgR0T72Y+zfQDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBRql+DIn/RJtIkks+PRqCKGqtSUQzALBgNVHQ8EBAMCAYYwDQYJKoZIhvcNAQEE
+BQADggEBAF0raKXi2scrXHfs6g4f445BV2C0jz+iiNIPdxqSnzdZuxWX3KhzVmCH
+4z28tOEQZC3IuNaBAAaJH5ZBrAUayngA2dtftvlxh44Ee/p48h4v34uzBP56zO+v
+XpjaHa2UlXSw2YeXWBxPpILH+bOuCQYSfsv9ImqUmUrDuTJEh7y/93xgbIjMwP22
+XBQZcTFfmdLbpwydwnWduu2xiGxSG0JaLbDjEwR4/1HXWOcYwAGM+EMSqJ2MtYHz
+cKCtGcbk5ETlVQVQ04hAZarQAg4ATYS7ajkMbYjxHtaVcjRwm8Wmb2a8lBTfNP/k
+YzqTMRPeoCx6c2h8DkSYoKg3Pi46WyI=
+-----END CERTIFICATE-----''',
+    'mel2': '''-----BEGIN CERTIFICATE-----
+MIIE8TCCA9mgAwIBAgILAOuqEdYuJIEIGCAwDQYJKoZIhvcNAQEEBQAwcDErMCkG
+A1UECxMiQ29weXJpZ2h0IChjKSAxOTk3IE1pY3Jvc29mdCBDb3JwLjEeMBwGA1UE
+CxMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMSEwHwYDVQQDExhNaWNyb3NvZnQgUm9v
+dCBBdXRob3JpdHkwHhcNMDIwMjI1MDgwMDAwWhcNMTAwMjI2MDgwMDAwWjCBuTEL
+MAkGA1UEBhMCVVMxEzARBgNVBAgTCldhc2hpbmd0b24xEDAOBgNVBAcTB1JlZG1v
+bmQxHjAcBgNVBAoTFU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjErMCkGA1UECxMiQ29w
+eXJpZ2h0IChjKSAxOTk5IE1pY3Jvc29mdCBDb3JwLjE2MDQGA1UEAxMtTWljcm9z
+b2Z0IEVuZm9yY2VkIExpY2Vuc2luZyBJbnRlcm1lZGlhdGUgUENBMIIBIjANBgkq
+hkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtABUb5tRJna3JRPdTjMa8n14A9P4psR1
+vDdzWuxqIKzO2i+dEr8h5A6ohEGQgR4fcVMS6wmrp4sgL9bgrpHn3VTlzoEP4kKG
+7WfIMEDLy7ziOmeCfg7vrycJZIaJnaHkD68MHkOWW8VE6Z9ZVpzUXe4ugyN3qvGZ
+7rnWMr/eMaYq4YdVrzCHjxPqiwRIgL6ALmJAQJ47bT6B/+x01SQcUyyDt/giyvgI
+9eEw2p3l82pJn5XclkSlcPncFP1llC0vMzqCwZJmfwLwR2deBE3TJt3U36fGE8ut
+tgOFxzNUKKS+3hI1slAeeLjPuEVsfP69HIUOwQ8MYtrHPt7W1WKk5wIDAQABo4IB
+QDCCATwwKwYDVR0lBCQwIgYIKwYBBQUHAwMGCisGAQQBgjcKBgEGCisGAQQBgjcK
+BgIwgaIGA1UdAQSBmjCBl4AQW9Bw72lyniNRfhSyTY7/y6FyMHAxKzApBgNVBAsT
+IkNvcHlyaWdodCAoYykgMTk5NyBNaWNyb3NvZnQgQ29ycC4xHjAcBgNVBAsTFU1p
+Y3Jvc29mdCBDb3Jwb3JhdGlvbjEhMB8GA1UEAxMYTWljcm9zb2Z0IFJvb3QgQXV0
+aG9yaXR5gg8AwQCLPDyIEdE+9mPs30AwEAYJKwYBBAGCNxUBBAMCAQAwHQYDVR0O
+BBYEFKf2lGWS5feJHST+SHWojJP7HB1GMBkGCSsGAQQBgjcUAgQMHgoAUwB1AGIA
+QwBBMAsGA1UdDwQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBBAUA
+A4IBAQBXUNUI01/90o4jHTTevQuycTzanRttO2VCt+Pagdk4hsRSV7rp3VOzbct7
+/hREzmwS+IlIukme51FHNpbO4vZSfbdeSR1UUwyeA34FFikb4Bk8DKl5D4efccF0
+8nskZW5XEaVxeB9zDiumbMHCLAKAkptKh9raw8GL0giuCNLdvvC7AliAvGiBTmbI
+O4uSyGJfpNPgvdegmKurB6OXMRsMyMtPlrWuSAz2NLrK4mbPKr1YVzwblltigV/P
+wWy4uQXvdyifX7ZjxwNvBeMLXCdAn0x+yxRq5OQ1xEPUmkM5dyYto2HhEta2vm0R
+YvXALRFHI/DNjNCVOzwClEUCtIOV
+-----END CERTIFICATE-----''',
+    'disabled_root': '''-----BEGIN CERTIFICATE-----
+MIIG0TCCBbmgAwIBAgIBezANBgkqhkiG9w0BAQUFADCByTELMAkGA1UEBhMCSFUx
+ETAPBgNVBAcTCEJ1ZGFwZXN0MScwJQYDVQQKEx5OZXRMb2NrIEhhbG96YXRiaXp0
+b25zYWdpIEtmdC4xGjAYBgNVBAsTEVRhbnVzaXR2YW55a2lhZG9rMUIwQAYDVQQD
+EzlOZXRMb2NrIE1pbm9zaXRldHQgS296amVneXpvaSAoQ2xhc3MgUUEpIFRhbnVz
+aXR2YW55a2lhZG8xHjAcBgkqhkiG9w0BCQEWD2luZm9AbmV0bG9jay5odTAeFw0w
+MzAzMzAwMTQ3MTFaFw0yMjEyMTUwMTQ3MTFaMIHJMQswCQYDVQQGEwJIVTERMA8G
+A1UEBxMIQnVkYXBlc3QxJzAlBgNVBAoTHk5ldExvY2sgSGFsb3phdGJpenRvbnNh
+Z2kgS2Z0LjEaMBgGA1UECxMRVGFudXNpdHZhbnlraWFkb2sxQjBABgNVBAMTOU5l
+dExvY2sgTWlub3NpdGV0dCBLb3pqZWd5em9pIChDbGFzcyBRQSkgVGFudXNpdHZh
+bnlraWFkbzEeMBwGCSqGSIb3DQEJARYPaW5mb0BuZXRsb2NrLmh1MIIBIjANBgkq
+hkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx1Ilstg91IRVCacbvWy5FPSKAtt2/Goq
+eKvld/Bu4IwjZ9ulZJm53QE+b+8tmjwi8F3JV6BVQX/yQ15YglMxZc4e8ia6AFQe
+r7C8HORSjKAyr7c3sVNnaHRnUPYtLmTeriZ539+Zhqurf4XsoPuAzPS4DB6TRWO5
+3Lhbm+1bOdRfYrCnjnxmOCyqsQhjF2d9zL2z8cM/z1A57dEZgxXbhxInlrfa6uWd
+vLrqOU+L73Sa58XQ0uqGURzk/mQIKAR5BevKxXEOC++r6uwSEaEYBTJp0QwsGj0l
+mT+1fMptsK6ZmfoIYOcZwvK9UdPM0wKswREMgM6r3JSda6M5UzrWhQIDAMV9o4IC
+wDCCArwwEgYDVR0TAQH/BAgwBgEB/wIBBDAOBgNVHQ8BAf8EBAMCAQYwggJ1Bglg
+hkgBhvhCAQ0EggJmFoICYkZJR1lFTEVNISBFemVuIHRhbnVzaXR2YW55IGEgTmV0
+TG9jayBLZnQuIE1pbm9zaXRldHQgU3pvbGdhbHRhdGFzaSBTemFiYWx5emF0YWJh
+biBsZWlydCBlbGphcmFzb2sgYWxhcGphbiBrZXN6dWx0LiBBIG1pbm9zaXRldHQg
+ZWxla3Ryb25pa3VzIGFsYWlyYXMgam9naGF0YXMgZXJ2ZW55ZXN1bGVzZW5laywg
+dmFsYW1pbnQgZWxmb2dhZGFzYW5hayBmZWx0ZXRlbGUgYSBNaW5vc2l0ZXR0IFN6
+b2xnYWx0YXRhc2kgU3phYmFseXphdGJhbiwgYXogQWx0YWxhbm9zIFN6ZXJ6b2Rl
+c2kgRmVsdGV0ZWxla2JlbiBlbG9pcnQgZWxsZW5vcnplc2kgZWxqYXJhcyBtZWd0
+ZXRlbGUuIEEgZG9rdW1lbnR1bW9rIG1lZ3RhbGFsaGF0b2sgYSBodHRwczovL3d3
+dy5uZXRsb2NrLmh1L2RvY3MvIGNpbWVuIHZhZ3kga2VyaGV0b2sgYXogaW5mb0Bu
+ZXRsb2NrLm5ldCBlLW1haWwgY2ltZW4uIFdBUk5JTkchIFRoZSBpc3N1YW5jZSBh
+bmQgdGhlIHVzZSBvZiB0aGlzIGNlcnRpZmljYXRlIGFyZSBzdWJqZWN0IHRvIHRo
+ZSBOZXRMb2NrIFF1YWxpZmllZCBDUFMgYXZhaWxhYmxlIGF0IGh0dHBzOi8vd3d3
+Lm5ldGxvY2suaHUvZG9jcy8gb3IgYnkgZS1tYWlsIGF0IGluZm9AbmV0bG9jay5u
+ZXQwHQYDVR0OBBYEFAlqYhaSsFq7VQ7LdTI6MuWyIckoMA0GCSqGSIb3DQEBBQUA
+A4IBAQCRalCc23iBmz+LQuM7/KbD7kPgz/PigDVJRXYC4uMvBcXxKufAQTPGtpvQ
+MznNwNuhrWw3AkxYQTvyl5LGSKjN5Yo5iWH5Upfpvfb5lHTocQ68d4bDBsxafEp+
+NFAwLvt/MpqNPfMgW/hqyobzMUwsWYACff44yTB1HLdV47yfuqhthCgFdbOLDcCR
+VCHnpgu0mfVRQdzNo0ci2ccBgcTcR08m6h/t280NmPSjnLRzMkqWmf68f8glWPhY
+83ZmiVSkpj7EUFy6iRiCdUgh0k8T6GB+B3bbELVR5qq5aKrN9p2QdRLqOBrKROi3
+macqaJVmlaut74nLYKkGEsaUR+ko
+-----END CERTIFICATE-----''',
 }
 
 def md4(m):
@@ -224,6 +478,37 @@ def resign(cert_der, key, alg):
         sig = ossl('pkeyutl', '-sign', '-inkey', key, '-in', f.name, '-pkeyopt', 'rsa_padding_mode:pkcs1')
     return der(0x30, tbs + algid + der(0x03, b'\0' + sig))
 
+def elements(seq):
+    t, v, n = tlv(seq, 0); out = []; i = v
+    while i < v + n:
+        t2, ev, en = tlv(seq, i); out.append(seq[i:ev + en]); i = ev + en
+    return out
+
+def fake_leaf(root, n):
+    """a leaf whose issuer and authority key identifier are the root's, signed with a throwaway key (SHA-256)"""
+    rt = elements(elements(root)[0])
+    if rt[0][0] != 0xa0: rt.insert(0, b'')
+    subject = rt[5]
+    kid = None
+    for ext in elements(elements(rt[7])[0]):
+        e = elements(ext)
+        if e[0] == der(0x06, bytes.fromhex('551d0e')):
+            t, v, ln = tlv(e[-1], 0); inner = e[-1][v:v + ln]
+            t, v, ln = tlv(inner, 0); kid = inner[v:v + ln]
+    ossl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'f{n}.key', '-out', f'f{n}.pem', '-subj', f'/CN=Titania Fetch Test Leaf {n}',
+         '-days', '36500', '-config', 'ext.cnf', '-extensions', 'fleaf', '-sha256')
+    leaf = ossl('x509', '-in', f'f{n}.pem', '-outform', 'DER')
+    lt = elements(elements(leaf)[0])
+    aki = der(0x30, der(0x06, bytes.fromhex('551d23')) + der(0x04, der(0x30, der(0x80, kid))))
+    lt[3] = subject
+    lt[7] = der(0xa3, der(0x30, b''.join(elements(elements(lt[7])[0])) + aki))
+    tbs = der(0x30, b''.join(lt))
+    algid = der(0x30, der(0x06, bytes.fromhex('2a864886f70d01010b')) + b'\x05\x00')
+    with tempfile.NamedTemporaryFile(dir=os.environ.get('TMPDIR')) as f:
+        f.write(tbs); f.flush()
+        sig = ossl('dgst', '-sha256', '-sign', f'f{n}.key', f.name)
+    return der(0x30, tbs + algid + der(0x03, b'\0' + sig))
+
 def carray(name, d):
     rows = ',\n'.join('    ' + ','.join('0x%02x' % c for c in d[i:i + 20]) for i in range(0, len(d), 20))
     return f'static const unsigned char {name}[{len(d)}] = {{\n{rows}\n}};'
@@ -235,7 +520,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as w:
         os.chdir(w)
         open('ext.cnf', 'w').write('[req]\ndistinguished_name=dn\n[dn]\n[root]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n'
-                                   '[leaf]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,codeSigning\nauthorityKeyIdentifier=keyid\n')
+                                   '[leaf]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,codeSigning\nauthorityKeyIdentifier=keyid\n'
+                                   '[fleaf]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,codeSigning\n')
         ossl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'root.key', '-out', 'root.pem', '-subj', '/CN=Titania Weak Hash Test Root', '-days', '36500', '-config', 'ext.cnf', '-extensions', 'root', '-sha256')
         ossl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'leaf.key', '-out', 'leaf.csr', '-subj', '/CN=Titania Weak Hash Test Leaf', '-config', 'ext.cnf')
         ossl('x509', '-req', '-in', 'leaf.csr', '-CA', 'root.pem', '-CAkey', 'root.key', '-set_serial', '7', '-days', '36500', '-extfile', 'ext.cnf', '-extensions', 'leaf', '-sha256', '-out', 'leaf.pem')
@@ -244,6 +530,12 @@ def main():
         out.append(carray('tr_weak_sha256', leaf))
         out.append(carray('tr_weak_md5', resign(leaf, 'root.key', 'md5')))
         out.append(carray('tr_weak_md4', resign(leaf, 'root.key', 'md4')))
+        for i in range(5):
+            r = base64.b64decode(''.join(REAL[f'fetch{i}_root'].strip().split('\n')[1:-1]))
+            out.append(carray(f'tr_fetch{i}_leaf', fake_leaf(r, i)))
     print('\n'.join(out))
 
-main()
+if len(sys.argv) == 3:
+    open(sys.argv[2], 'wb').write(base64.b64decode(''.join(REAL[sys.argv[1]].strip().split('\n')[1:-1])))
+else:
+    main()

@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <atomic>
 
 using namespace cr;
 
@@ -316,8 +317,8 @@ void file_save(store *s);
 void persist_change(store *s, context *c, bool removed)
 {
     if (s->loading) return;
-    if (s->kind == SK_REG) { if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c); }
-    else if (s->kind == SK_FILE) { s->dirty = true; }
+    if (s->kind == SK_REG) { if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c); trust_changed(); }
+    else if (s->kind == SK_FILE) { s->dirty = true; trust_changed(); }
 }
 /* the store a collection adds to: its first sibling that allows adding */
 store *add_target(store *s)
@@ -1608,6 +1609,33 @@ bool store_has_cert(void *h, const CERT_CONTEXT *c)
     }
     return false;
 }
+const CERT_CONTEXT *store_find_cert(void *h, const CERT_CONTEXT *c)
+{
+    store *s = as_store(h); context *x = as_ctx(c);
+    if (!s || !x) return nullptr;
+    for (context *e = enum_next(s, CT_CERT, nullptr); e; ) {
+        if (!memcmp(data_sha1(e->d), data_sha1(x->d), 20)) return &e->pub.cert;
+        e = [&] { context *n = enum_next(s, CT_CERT, e); ctx_release(e); return n; }();
+    }
+    return nullptr;
+}
+/* the Root stores people manage (the registry's current-user, machine, group policy and enterprise Root
+ * stores), unlike the host's CA bundle and AuthRoot, which stand for the roots Windows ships */
+bool root_in_user_store(const CERT_CONTEXT *c)
+{
+    for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP, LOC_LM_ENT }) {
+        DWORD e;
+        store *p = physical_shared(loc, "Root", OPEN_EXISTING, &e);
+        if (!p) continue;
+        bool has = store_has_cert(p, c);
+        store_release(p);
+        if (has) return true;
+    }
+    return false;
+}
+std::atomic<unsigned> trust_gen;
+void trust_changed() { trust_gen.fetch_add(1, std::memory_order_relaxed); }
+unsigned trust_generation() { return trust_gen.load(std::memory_order_relaxed); }
 bool store_is(void *h) { return as_store(h) != nullptr; }
 void *store_dup(void *h) { return tt_CertDuplicateStore(h); }
 void *store_collection() { return collection_new(); }
