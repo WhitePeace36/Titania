@@ -610,6 +610,7 @@ static const BYTE p8_ed448[] = {
     0xdd, 0x15, 0x48, 0xe5, 0xf7, 0xb8, 0x09, 0xab, 0x04, 0xfa, 0x63, 0xb5, 0x35, 0xcc, 0x9d, 0x7b, 0xa3, 0x07, 0xa2, 0xf6, 0x5d, 0xbd, 0x92, 0xfd,
     0x61,
 };
+static const BYTE p8_x25519[] = {0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x6e,0x04,0x22,0x04,0x20,0x38,0x3f,0x40,0x98,0x4a,0xc6,0x54,0xd7,0x30,0xfd,0xe1,0xdf,0xeb,0xf1,0xc0,0x7d,0xfd,0x37,0x1b,0x49,0xd7,0x4c,0x86,0xc1,0x3d,0x1d,0x1a,0xa1,0xcb,0xd6,0xc3,0x75};
 static const BYTE p8_x448[] = {
     0x30, 0x46, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x04, 0x3a, 0x04, 0x38, 0x14, 0x3c, 0x96, 0x55, 0xe4, 0x8b, 0xd6, 0xcb,
     0x3c, 0xdf, 0x38, 0x78, 0x33, 0xc4, 0x4c, 0x99, 0xf3, 0x9c, 0x43, 0x43, 0xd2, 0xae, 0x7f, 0x2a, 0xfc, 0xc2, 0xc0, 0x15, 0x2e, 0xdd, 0xfc, 0x85,
@@ -782,6 +783,8 @@ static void test_pkcs8_algorithms(void)
         { "Ed25519", p8_ed25519, sizeof p8_ed25519 }, { "Ed448", p8_ed448, sizeof p8_ed448 }, { "X448", p8_x448, sizeof p8_x448 },
         { "SLH-DSA", p8_slhdsa, sizeof p8_slhdsa }, { "sect233k1", p8_sect233k1, sizeof p8_sect233k1 }, { "SM2", p8_sm2, sizeof p8_sm2 },
         { "RSA-PSS", p8_rsapss, sizeof p8_rsapss },
+        /* review 84 R2: id-X25519 imported as a generic ECDH key; Windows' KSP has no PKCS#8 form for curve25519 */
+        { "X25519", p8_x25519, sizeof p8_x25519 },
     };
     NCRYPT_PROV_HANDLE prov = open_prov();
     NCRYPT_KEY_HANDLE key;
@@ -795,6 +798,22 @@ static void test_pkcs8_algorithms(void)
     CHECK(get_wstr(key, NCRYPT_ALGORITHM_PROPERTY, L"ECDSA") && get_wstr(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, L"nistP224"));
     CHECK_DWORD(key, NCRYPT_LENGTH_PROPERTY, 224);
     NCryptFreeObject(key);
+    /* a curve25519 ECDH key does not export as PKCS#8 either (it did, as id-X25519); its ECC blob does */
+    key = 0;
+    CHECKST(NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDH_ALGORITHM, NULL, 0, 0), 0);
+    CHECKST(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (BYTE *)L"curve25519", sizeof L"curve25519", 0), 0);
+    DWORD v = NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, n = 0;
+    CHECKST(NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&v, 4, 0), 0);
+    CHECKST(NCryptFinalizeKey(key, 0), 0);
+    BYTE b[512];
+    memset(b, 0xcc, sizeof b);
+    CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, b, sizeof b, &n, 0), NTE_NOT_SUPPORTED);
+    CHECK(b[0] == 0xcc);
+    CHECKST(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, NULL, 0, &n, 0), NTE_NOT_SUPPORTED);
+    CHECKST(NCryptExportKey(key, 0, BCRYPT_ECCPRIVATE_BLOB, NULL, b, sizeof b, &n, 0), 0);
+    CHECK(n == sizeof(BCRYPT_ECCKEY_BLOB) + 3 * 32);
+    NCryptFreeObject(key);
+    NCryptFreeObject(prov);
 }
 static void test_pkcs8_iterations(void)
 {

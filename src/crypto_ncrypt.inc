@@ -925,6 +925,9 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         ERR_clear_error();
         if (!pk) return NTE_BAD_DATA___;
         alg = alg_for(pk, AK_ECDSA, false);
+        /* id-X25519 (RFC 8410) is not a PKCS#8 algorithm of Windows' KSP: its curve25519 keys are ECDH keys
+         * that only travel as ECC blobs (review 84 R2: it imported as a generic ECDH key, a superset) */
+        if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_X25519) alg.clear();
         if (alg.empty()) { EVP_PKEY_free(pk); return NTE_NOT_SUPPORTED__; }   /* a key type the KSP does not have */
     } else if (wieq(type, "CAPIPUBLICBLOB") || wieq(type, "CAPIPRIVATEBLOB")) {   /* LEGACY_RSAPUBLIC_BLOB / LEGACY_RSAPRIVATE_BLOB */
         DWORD err = 0;
@@ -991,6 +994,7 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     const nc_buffer *sec = pkcs8 ? param_find(params, NCB_PKCS_SECRET) : nullptr;
     if (LONG r = export_allowed(k.get(), type, sec != nullptr)) return r;
     std::vector<BYTE> b;
+    if (pkcs8 && a->pk && EVP_PKEY_get_base_id(a->pk) == EVP_PKEY_X25519) return NTE_NOT_SUPPORTED__;   /* see the import: no PKCS#8 form */
     if (pkcs8) {
         PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(a->pk);
         unsigned char *der = NULL; int l = 0;
