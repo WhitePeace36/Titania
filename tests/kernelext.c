@@ -2308,6 +2308,8 @@ static void test_expand_for_user(void)
     CHECK(!fa(NULL, "x%TTXENV%y", a, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(fa(NULL, "x%TTXENV%y", a, 6) && !strcmp(a, "xabcy"));
     SetEnvironmentVariableW(L"TTXENV", NULL);
+}
+
 /* CreateFileMapping(SEC_IMAGE): views of a PE file laid out as an image.
  * Bug: SEC_IMAGE was ignored and the view was the flat file; the .NET runtime read garbage metadata
  * from mscorlib.dll at its RVAs ("mscorlib.dll could not be opened"). */
