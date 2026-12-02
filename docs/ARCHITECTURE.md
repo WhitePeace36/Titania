@@ -826,7 +826,7 @@ redistributable and holds everything that is specific to it.
 | `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a file there with at least a given FileVersion (`CHK_FILEVER`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`), a key that must exist (`CHK_KEY`: a COM class's `InprocServer32`); an x86 key counts in either registry view (`Wow6432Node`, `Classes\Wow6432Node`) |
 | `all_archs` | one installer (`src[x86]`, a 32-bit program) installs both architectures: it runs once and the checks must hold for x64 and x86 |
 | `tmpdir`, `then` | an installer that only unpacks: `%TMP%` in `args` is `C:\windows\temp\<tmpdir>` (a fresh private directory: whatever is there, a link or a file too, is removed without being followed, and `drive_c\windows\temp` is opened one component at a time without following links, else the install is refused; removed after), and `then` is the setup program in it with its arguments |
-| `classes` | COM classes (`{clsid}`, ProgID globs) that are the entry's: activation tries the class's registered server before a builtin of it (the builtin stays the fallback, also when that server does not load), and a class or ProgID that is not registered starts the install like a trigger DLL |
+| `classes` | COM classes (`{clsid}`, ProgID globs) that are the entry's: activation tries the class's registered server before a builtin of it (the builtin stays the fallback, also when that server does not load), and a class or ProgID that is not registered starts the install like a trigger DLL; once the builtin served one of them, it serves the process until it ends. One `*` per pattern (the matcher backtracks) |
 | `cache_stem`, `state_stem` | file names in the cache and in the prefix |
 
 Adding a redistributable (DirectX, .NET, MSXML, ...) is adding a row (and a root, when its signer chains
@@ -936,7 +936,9 @@ has only an x86 source; it puts `msxml4.dll`/`msxml4r.dll` into `SysWOW64`, the 
 `winsxs` and the classes into the registry. Triggers: an import or `LoadLibrary` of `msxml4`, `CoCreateInstance` of one
 of its CLSIDs, `CLSIDFromProgID` of an `Msxml2.*.4.0` ProgID the builtins do not have; a 64-bit program starts nothing
 (the install would not help it) and keeps the builtin `DOMDocument40` (`src/msxml.cpp`). Once installed, a 32-bit
-program's `DOMDocument40` is Microsoft's.
+program's `DOMDocument40` is Microsoft's, from the next start on: a process the builtin served keeps the builtin (objects of
+the two implementations would otherwise meet), and a 64-bit program never tries the 32-bit server. A program file loaded
+with `LoadLibrary` is mapped as on Windows: no entry point, imports or TLS (decided once at load).
 
 MSXML 6.0 has no entry. Windows Vista and later ship it as an operating system component (`system32\msxml6.dll`,
 6.30), and Microsoft never offered a redistributable for them: the 6.0 SP1 packages (`msxml6_x64.msi`/`_x86.msi`) are
