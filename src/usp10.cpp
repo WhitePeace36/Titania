@@ -26,6 +26,7 @@
 #include "ui.h"
 #include <dlfcn.h>
 #include <math.h>
+#include <limits.h>
 #include <algorithm>
 #include <vector>
 #include <unordered_map>
@@ -1555,23 +1556,31 @@ static WINAPI HRESULT tt_ScriptTextOut(HDC hdc, void **psc, int x, int y, UINT o
     if (!gdi.ExtTextOutW) return E_FAIL_;
     opts &= 4 /* ETO_CLIPPED */ | 2 /* ETO_OPAQUE */;
     if (!psa->fNoGlyphIndex) opts |= 0x10 /* ETO_GLYPH_INDEX */;
-    std::vector<int> dx((size_t)n);
+    if (!n) return gdi.ExtTextOutW(hdc, x, y, opts, rc, nullptr, 0, nullptr) ? S_OK : E_FAIL_;
+    /* one ExtTextOut call (the DC's alignment and TA_UPDATECP apply to the whole run) with
+     * ETO_PDY: (dx, dy) pairs carry the GOFFSET moves; dy counts upwards like GOFFSET.dv.
+     * An RTL run in logical order is drawn reversed. */
+    bool rev = psa->fRTL && psa->fLogicalOrder;
+    std::vector<WORD> vg;
+    if (rev) vg.assign(glyphs, glyphs + n), std::reverse(vg.begin(), vg.end());
+    auto at = [&](int i) { return rev ? n - 1 - i : i; };
+    std::vector<int> dx((size_t)n * 2);
     bool offsets = false;
+    for (int i = 0; i < n; i++) if (off && (off[i].du || off[i].dv)) { offsets = true; break; }
     for (int i = 0; i < n; i++) {
-        dx[i] = justify ? justify[i] : adv[i];
-        if (off && (off[i].du || off[i].dv)) offsets = true;
+        int k = at(i);
+        int a = justify ? justify[k] : adv[k];
+        if (!offsets) { dx[i] = a; continue; }
+        const GOFFSET_ &o = off[k];
+        const GOFFSET_ *nx = i + 1 < n ? &off[at(i + 1)] : nullptr;
+        dx[i * 2] = a - o.du + (nx ? nx->du : 0);
+        dx[i * 2 + 1] = (nx ? nx->dv : 0) - o.dv;
     }
-    if (!offsets) return gdi.ExtTextOutW(hdc, x, y, opts, rc, (const WCHAR *)glyphs, (UINT)n, dx.data()) ? S_OK : E_FAIL_;
-    /* glyphs moved by GOFFSET (marks, GPOS): the background first, then glyph by glyph */
-    if ((opts & 2) && rc) gdi.ExtTextOutW(hdc, x, y, opts & ~0x10u, rc, nullptr, 0, nullptr);
-    UINT each = opts & ~2u;
-    int pen = x;
-    for (int i = 0; i < n; i++) {
-        int gx = pen + (off ? off[i].du : 0), gy = y - (off ? off[i].dv : 0);
-        if (!gdi.ExtTextOutW(hdc, gx, gy, each, rc, (const WCHAR *)&glyphs[i], 1, &dx[i])) return E_FAIL_;
-        pen += dx[i];
+    if (offsets) {
+        opts |= 0x2000 /* ETO_PDY */;
+        x += off[at(0)].du; y -= off[at(0)].dv;
     }
-    return S_OK;
+    return gdi.ExtTextOutW(hdc, x, y, opts, rc, (const WCHAR *)(rev ? vg.data() : glyphs), (UINT)n, dx.data()) ? S_OK : E_FAIL_;
 }
 
 /* ---- clusters, carets and hit testing.
@@ -1945,14 +1954,23 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
     if ((flags & SSA_GLYPHS) && !hdc) return E_PENDING_;
     ssa_data *d = new ssa_data();
     d->hdc = hdc; d->flags = flags;
-    if (charset != -1) {
+    if (flags & SSA_PASSWORD) {
+        /* pString holds one character (the password character), shown cString times */
+        WCHAR pw = 0;
+        if (charset != -1) {
+            const char *a = (const char *)str;
+            WCHAR w[2] = {};
+            int len = n > 1 && tt_acp_lead((unsigned char)a[0]) ? 2 : 1;
+            if (tt_acp_to_utf16(a, len, w, 2) > 0) pw = w[0];
+        } else pw = *(const WCHAR *)str;
+        d->text.assign((size_t)n, pw);
+    } else if (charset != -1) {
         d->text.resize((size_t)n);
         int w = tt_acp_to_utf16((const char *)str, n, d->text.data(), n);
         d->text.resize((size_t)std::max(w, 0));
     } else d->text.assign((const WCHAR *)str, (const WCHAR *)str + n);
     n = (int)d->text.size();
     if (!n) { delete d; return E_INVALIDARG; }
-    if (flags & SSA_PASSWORD) for (WCHAR &c : d->text) c = '*';
     const WCHAR *s = d->text.data();
     /* items */
     SCRIPT_CONTROL_ c0 = {}; SCRIPT_STATE_ s0 = {};
@@ -2193,15 +2211,21 @@ static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, con
     int old_mode = SetBkMode_(hdc, 2 /* OPAQUE */);
     usp_cache *c = (usp_cache *)d->sc;
     int height = c ? c->tm.tmHeight : d->size.cy;
-    for (int cp = min_sel; cp < max_sel; cp++) {
-        int a = 0, b = 0;
-        if (tt_ScriptStringCPtoX(ssa, cp, FALSE, &a) != S_OK || tt_ScriptStringCPtoX(ssa, cp, TRUE, &b) != S_OK) continue;
-        if (a > b) std::swap(a, b);
-        if (a == b) continue;
-        RECT sel = { x + a, y, x + b, y + height };
-        int i = item_of(d, cp);
-        if (i < 0) continue;
-        ssa_item &it = d->items[i];
+    /* each item once, clipped to its selected characters (one x range: an item has one direction) */
+    for (ssa_item &it : d->items) {
+        int a0 = std::max(min_sel, it.first) - it.first, b0 = std::min(max_sel, it.first + it.len) - it.first;
+        if (a0 >= b0 || it.glyphs.empty()) continue;
+        bool rtl = it.a.fRTL && !it.a.fLogicalOrder;
+        std::vector<cluster> cl; int total;
+        clusters(it.len, (int)it.glyphs.size(), it.logclust.data(), it.adv.data(), rtl, cl, &total);
+        std::vector<int> lead, trail;
+        char_edges(cl, it.len, rtl, sc_caret(sc_clamp(it.a.eScript)), lead, trail);
+        int lo = INT_MAX, hi = INT_MIN;
+        for (int k = a0; k < b0; k++) { lo = std::min({ lo, lead[k], trail[k] }); hi = std::max({ hi, lead[k], trail[k] }); }
+        if (lo >= hi) continue;
+        RECT sel = { x + it.x + lo, y, x + it.x + hi, y + height };
+        if (rc && (opts & 4)) { sel.left = std::max(sel.left, rc->left); sel.top = std::max(sel.top, rc->top); sel.right = std::min(sel.right, rc->right); sel.bottom = std::min(sel.bottom, rc->bottom); }
+        if (sel.left >= sel.right || sel.top >= sel.bottom) continue;
         tt_ScriptTextOut(hdc, &d->sc, x + it.x, y, 4 | 2, &sel, &it.a, nullptr, 0, it.glyphs.data(), (int)it.glyphs.size(), it.adv.data(), nullptr, it.off.data());
     }
     SetTextColor_(hdc, old_text); SetBkColor_(hdc, old_bk); SetBkMode_(hdc, old_mode);

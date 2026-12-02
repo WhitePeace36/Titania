@@ -1338,11 +1338,17 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     UINT align = dc->s.textalign;
     if (align & 1 /* TA_UPDATECP */) { x = (int)lround(dc->s.cur_x); y = (int)lround(dc->s.cur_y); }
     /* advances in device pixels: the caller's dx (logical) or the font's */
-    std::vector<int> adv;
+    std::vector<int> adv, advy;   /* advy: ETO_PDY's vertical moves, device pixels downwards */
     if (dx) {
         adv.resize((size_t)n);
         double sx = gdi_scale_x(dc);
         for (int i = 0; i < n; i++) adv[i] = (int)lround(dx[pdy ? i * 2 : i] * sx);
+        if (pdy) {
+            /* the second value of each pair moves the next character up (Windows: positive is up) */
+            advy.resize((size_t)n);
+            double sy = gdi_scale_y(dc);
+            for (int i = 0; i < n; i++) advy[i] = -(int)lround(dx[i * 2 + 1] * sy);
+        }
     } else advances(dc, f, s, n, gi, adv);
     int width = 0;
     for (int a : adv) width += a;
@@ -1377,15 +1383,15 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         touched.right = std::max<LONG>(touched.right, px + width + sx0); touched.bottom = std::max<LONG>(touched.bottom, baseline + m.descent + sy0);
     }
     uint32_t color = gdi_dc_pixel(dc, dc->s.text, true);
-    int pen_x = px;
+    int pen_x = px, pen_y = 0;
     for (int i = 0; i < n; ) {
         int at = i;
         FT_UInt g2; gdi_face_impl *fi;
         if (gi) { g2 = s[i++]; fi = &m; }
         else { uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &g2); }
         const glyph &gl = render(*fi, g2);
-        blend_glyph(v, clip, gl, pen_x + sx0, baseline + sy0, color, touched);
-        for (int k = at; k < i; k++) pen_x += adv[k];
+        blend_glyph(v, clip, gl, pen_x + sx0, baseline + pen_y + sy0, color, touched);
+        for (int k = at; k < i; k++) { pen_x += adv[k]; if (!advy.empty()) pen_y += advy[k]; }
     }
     if (font->lf.lfUnderline || font->lf.lfStrikeOut) {
         TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
