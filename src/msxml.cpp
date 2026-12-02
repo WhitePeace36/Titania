@@ -1627,7 +1627,9 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
     if (!ctxt) { xslt_run = prev; return E_OUTOFMEMORY; }
     xslt.set_ctxt_sec(run.allow_doc_fn ? xslt.sec_doc_on : xslt.sec_doc_off, ctxt);
     xslt.set_transform_error(ctxt, NULL, xslt_error);
-    /* template recursion runs on this thread's stack: keep it well inside a 1 MB Windows stack */
+    /* template recursion runs on this thread's stack: measured at no more than 350 bytes a level on x86-64
+     * (no crash at 24000 levels on an 8 MiB thread), so 1000 levels stay inside a 1 MB Windows stack; deeper
+     * recursion fails the transform (E_FAIL) */
     ctxt->maxTemplateDepth = 1000;
     std::vector<const char *> pv;
     for (const XslParam &p : params) { pv.push_back(p.name.c_str()); pv.push_back(p.expr.c_str()); }
@@ -1761,8 +1763,10 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     if (bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) s = 3;
     while (s < bytes.size() && isspace((unsigned char)bytes[s])) s++;
     bool decl = bytes.compare(s, 5, "<?xml") == 0;
-    /* XML_PARSE_HUGE lifts libxml2's 256-level and 10 MB text limits (MSXML has neither; MaxElementDepth is
-     * checked below). Entity amplification stays limited by libxml2 either way. */
+    /* XML_PARSE_HUGE lifts libxml2's 10 MB text limit and raises its depth limit from 256 to 2048 levels
+     * (MSXML 3.0 has none; MaxElementDepth is checked below). 2048 is the safe cap for 3.0: deeper documents
+     * fail to load, and at 2048 levels get_xml, cloneNode, XPath, validate, transformNode's copy and the free
+     * all complete on the smallest thread stack (2 MiB on i386, measured). Entity amplification stays limited. */
     int opts = XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE | (preserve_ws ? 0 : XML_PARSE_NOBLANKS) |
                (resolve && !prohibit_dtd ? XML_PARSE_DTDLOAD : 0);
     xmlParserCtxtPtr ctx = xmlNewParserCtxt();

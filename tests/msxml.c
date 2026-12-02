@@ -1004,6 +1004,50 @@ static DWORD WINAPI create_thread(void *arg)
     CoUninitialize();
     return 0;
 }
+/* deep documents on a thread with a 1 MB stack: 3.0 has no MaxElementDepth, libxml2's 2048 levels are the
+ * cap (deeper ones fail to load, never crash), and everything that walks the tree works at that depth */
+static DWORD WINAPI deep_thread(void *arg)
+{
+    LONG *errors = arg;
+    CoInitialize(NULL);
+    IXMLDOMDocument2 *d = new_doc(&clsid_doc30), *t = new_doc(&clsid_doc30);
+    WCHAR *x2048 = nested(2048), *x2049 = nested(2049);
+    BSTR s = NULL, q = SysAllocString(L"//a");
+    IXMLDOMNode *c = NULL; IXMLDOMNodeList *l = NULL; IXMLDOMElement *e = NULL; LONG n = 0;
+#define DCHECK(x) do { if (!(x)) { printf("FAIL deep line %d: %s\n", __LINE__, #x); InterlockedIncrement(errors); } } while (0)
+    DCHECK(load_str(d, x2049) == S_FALSE && parse_code(d, NULL) != 0);
+    DCHECK(load_str(d, x2048) == S_OK);
+    DCHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && s && SysStringLen(s) >= 2048 * 7 - 8); SysFreeString(s); s = NULL;
+    DCHECK(IXMLDOMDocument2_cloneNode(d, VARIANT_TRUE, &c) == S_OK && c); if (c) IXMLDOMNode_Release(c);
+    DCHECK(IXMLDOMDocument2_selectNodes(d, q, &l) == S_OK && IXMLDOMNodeList_get_length(l, &n) == S_OK && n == 2048); if (l) IXMLDOMNodeList_Release(l);
+    DCHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\">x</xsl:template>"
+        L"<xsl:template name=\"f\"><x><xsl:call-template name=\"f\"/></x></xsl:template></xsl:stylesheet>") == S_OK);
+    DCHECK(IXMLDOMDocument2_get_documentElement(d, &e) == S_OK && e);
+    if (e) {
+        HRESULT hr = IXMLDOMElement_transformNode(e, (IXMLDOMNode *)t, &s);   /* copies the 2048-level subtree */
+        DCHECK(hr == S_OK || hr == E_NOTIMPL); SysFreeString(s); s = NULL;
+        IXMLDOMElement_Release(e);
+    }
+    /* unbounded template recursion stops with an error */
+    DCHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><xsl:call-template name=\"f\"/></xsl:template>"
+        L"<xsl:template name=\"f\"><x><xsl:call-template name=\"f\"/></x></xsl:template></xsl:stylesheet>") == S_OK);
+    HRESULT hr = IXMLDOMDocument2_transformNode(d, (IXMLDOMNode *)t, &s);
+    DCHECK(hr == E_FAIL || hr == E_NOTIMPL); SysFreeString(s);
+#undef DCHECK
+    SysFreeString(q); free(x2048); free(x2049);
+    IXMLDOMDocument2_Release(t); IXMLDOMDocument2_Release(d);
+    CoUninitialize();
+    return 0;
+}
+static void test_deep(void)
+{
+    LONG errors = 0;
+    HANDLE th = CreateThread(NULL, 1 << 20, deep_thread, &errors, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    CHECK(th && WaitForSingleObject(th, 60000) == WAIT_OBJECT_0);
+    if (th) CloseHandle(th);
+    CHECK(errors == 0);
+}
+
 static void test_threads(void)
 {
     LONG errors = 0; HANDLE th[4];
@@ -1171,6 +1215,7 @@ int main(int argc, char **argv)
     test_xml_decl();
     test_schema_cache();
     test_threads();
+    test_deep();
     if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); }
     else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     if (argc > 2) test_xmlhttp_tls(argv[2]); else printf("  (no TLS server port: certificate flag checks skipped)\n");
