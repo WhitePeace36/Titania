@@ -93,6 +93,15 @@ static int gone(HWND h)
 #define WM_ADOPT (WM_APP + 10)     /* make the window in wParam our child, move and hide it: bits of what worked */
 #define WM_GETNOTIFIED (WM_APP + 11)
 #define WM_BYE (WM_APP + 12)       /* destroy ourselves */
+#define WM_SUICIDE (WM_APP + 13)   /* destroy ourselves, go on working, return 77 */
+
+/* the runtime's test hook for messages and session tables across processes (src/user32.cpp TitaniaXmTest) */
+typedef INT_PTR (WINAPI *xmtest_t)(int, HWND, const void *, UINT, void *, UINT, UINT_PTR, UINT_PTR);
+static xmtest_t xmtest(void) { return (xmtest_t)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXmTest"); }
+/* a request as it goes over the wire (include/xwindow.h tt_xm_hdr) */
+typedef struct { UINT op, hwnd, msg, from; ULONGLONG wp, lp, result; UINT flags, timeout, status, len; ULONGLONG arg[2]; } xmhdr;
+typedef char xmhdr_size[sizeof(xmhdr) == 72 ? 1 : -1];
+enum { XM_SEND_ = 1, XM_NOTIFY_ = 2, XM_POST_ = 3, XM_CALL_ = 6, XC_SETLONG_ = 6 };
 static LONG posted_sum, notified_sum;
 static DWORD copy_sum(const BYTE *p, DWORD n) { DWORD s = 7; for (DWORD i = 0; i < n; i++) s = s * 31 + p[i]; return s; }
 static BOOL CALLBACK find_kid(HWND h, LPARAM lp) { if ((HWND)((LPARAM *)lp)[0] == h) ((LPARAM *)lp)[1] = 1; return TRUE; }
@@ -139,6 +148,7 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return bits;
     }
     case WM_BYE: DestroyWindow(h); return 1;
+    case WM_SUICIDE: DestroyWindow(h); Sleep(150); return 77;   /* review 104 M5: the result still arrives */
     }
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -161,6 +171,353 @@ static int pump_until(HANDLE proc, DWORD ms)
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
 }
+/* ------------------------------------------------------------------ review 104: what the receiver checks itself
+ * Packets written by hand (the hook), as a client that does not go through user32 can: everything a receiver
+ * would have trusted from the sender's API layer */
+static int send_raw(xmtest_t xt, HWND to, const xmhdr *q, const void *data, UINT n, xmhdr *rep, void *out, UINT outmax, UINT_PTR memfd)
+{
+    static BYTE in[72 + 256], buf[72 + 70000];
+    memcpy(in, q, 72); if (n) memcpy(in + 72, data, n);
+    memset(buf, 0, sizeof buf);
+    int r = (int)xt(0, to, in, 72 + n, buf, sizeof buf, memfd, 5000);
+    if (rep) memcpy(rep, buf, 72);
+    if (out) memcpy(out, buf + 72, outmax);
+    return r;
+}
+static LONG cb_calls; static LRESULT cb_result; static ULONG_PTR cb_data; static UINT cb_msg;
+static VOID CALLBACK send_cb(HWND h, UINT m, ULONG_PTR d, LRESULT r) { (void)h; cb_calls++; cb_msg = m; cb_data = d; cb_result = r; }
+static PROCESS_INFORMATION spawn(const char *args)
+{
+    char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH); strcat(cmd, " "); strcat(cmd, args);
+    const char *x = getenv("XWINDOW_CHILD"); if (x) { strcpy(cmd, x); strcat(cmd, " "); strcat(cmd, args); }
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    return pi;
+}
+static HWND wait_window(const WCHAR *cls)
+{
+    HWND w = NULL;
+    for (int i = 0; i < 500 && !(w = FindWindowW(cls, NULL)); i++) Sleep(20);
+    return w;
+}
+static void review_child(HWND h)
+{
+    xmtest_t xt = xmtest();
+    if (!xt) { printf("FAIL: no TitaniaXmTest (TITANIA_TEST_HOOKS=1)\n"); fails++; return; }
+    xmhdr q, rp; WCHAR w[400]; char a[400]; DWORD_PTR r;
+    HWND lb = FindWindowExW(h, NULL, L"ListBox", L"xw list"), od = FindWindowExW(h, NULL, L"ListBox", L"xw odlist");
+    HWND sb = FindWindowExW(h, NULL, L"ScrollBar", L"xw sb"), dlg = FindWindowW(L"#32770", L"xw dlg");
+    CHECK(lb && od && sb && dlg);
+
+    /* H1: no window procedure, instance or dialog procedure of another process's window (an address of ours there) */
+    memset(&q, 0, sizeof q); q.op = XM_CALL_; q.hwnd = (UINT)(ULONG_PTR)h; q.msg = XC_SETLONG_; q.lp = 0x41414140;
+    q.wp = (ULONGLONG)(LONGLONG)GWLP_WNDPROC;
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED);
+    q.wp = (ULONGLONG)(LONGLONG)GWLP_HINSTANCE;
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED);
+    q.hwnd = (UINT)(ULONG_PTR)dlg; q.wp = 4;   /* DWLP_DLGPROC of a 32-bit or a 64-bit owner (the other is a harmless index) */
+    int denied = send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
+    q.wp = 8;
+    denied += send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
+    CHECK(denied == 1);
+    CHECK(SendMessageW(dlg, WM_GETTEXTLENGTH, 0, 0) == 6);   /* (its procedure would be 0x41414140 now) */
+    CHECK(SendMessageW(h, WM_ADD, 2, 3) == 5);
+    SetLastError(0xdeadbeef);
+    if (!getenv("XWINDOW_CHILD")) CHECK(!SetWindowLongPtrW(dlg, sizeof(LRESULT), 0x41414140) && GetLastError() == ERROR_ACCESS_DENIED);   /* (the API: when we are the same kind) */
+    /* a DestroyWindow request for a window whose parent is not ours: refused */
+    q.hwnd = (UINT)(ULONG_PTR)lb; q.msg = 4 /* XC_DESTROY */; q.wp = q.lp = 0;
+    CHECK(send_raw(xt, lb, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED && IsWindow(lb));
+    /* a posted WM_TIMER with a "timer procedure" is dropped: DispatchMessage would have called the address */
+    LRESULT base = SendMessageW(h, WM_GETSUM, 0, 0);
+    memset(&q, 0, sizeof q); q.op = XM_POST_; q.hwnd = (UINT)(ULONG_PTR)h; q.msg = WM_TIMER; q.wp = 1; q.lp = 0x41414140;
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == 0);
+    CHECK(PostMessageW(h, WM_POSTED, 100, 1));
+    LRESULT sum = 0;
+    for (int i = 0; i < 200 && (sum = SendMessageW(h, WM_GETSUM, 0, 0)) != base + 100; i++) Sleep(10);
+    CHECK(sum == base + 100);   /* it got past the WM_TIMER alive */
+    /* pointer messages posted or notified: refused by the receiver too */
+    q.msg = WM_SETTEXT; q.wp = 0; q.lp = 0x10000;
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == 1159);
+    q.op = XM_NOTIFY_;
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == 1159);
+    q.op = XM_POST_; q.hwnd = (UINT)(ULONG_PTR)lb; q.msg = LB_ADDSTRING;
+    CHECK(send_raw(xt, lb, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == 1159);
+    /* a marshaled kind without its payload: refused, the address is never read (bug: WM_SETTEXT copied our memory
+     * at any address into the title, an arbitrary read with XM_QUERY) */
+    memset(&q, 0, sizeof q); q.op = XM_SEND_; q.hwnd = (UINT)(ULONG_PTR)h; q.from = 2;
+    UINT bad[] = { WM_SETTEXT, WM_COPYDATA, WM_GETMINMAXINFO, WM_WINDOWPOSCHANGING, WM_STYLECHANGED, WM_NCCALCSIZE, WM_GETDLGCODE };
+    for (int i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++) {
+        q.msg = bad[i]; q.lp = 0x10000;
+        if (send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 0) != 1 || rp.status != ERROR_INVALID_PARAMETER) { printf("FAIL: message %#x without payload: status %u\n", bad[i], rp.status); fails++; }
+    }
+    CHECK(GetWindowTextW(h, w, 64) == 8);
+    /* WM_NCCALCSIZE: wParam and the payload say the same (bug: a RECT taken for NCCALCSIZE_PARAMS) */
+    RECT rc16 = { 1, 2, 3, 4 }; BYTE nc[76] = { 0 };
+    q.msg = WM_NCCALCSIZE; q.wp = 1; q.lp = 1;
+    CHECK(send_raw(xt, h, &q, &rc16, 16, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_INVALID_PARAMETER);
+    q.wp = 0;
+    CHECK(send_raw(xt, h, &q, nc, 76, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_INVALID_PARAMETER);
+    CHECK(send_raw(xt, h, &q, &rc16, 16, &rp, NULL, 0, 0) == 1 && rp.status == 0);   /* the well-formed one */
+    q.wp = 1;
+    CHECK(send_raw(xt, h, &q, nc, 76, &rp, NULL, 0, 0) == 1 && rp.status == 0);
+
+    /* H2: LB_GETTEXT: the receiver takes the length itself (bug: a claimed buffer of 1 for a 300-character item
+     * overflowed its heap) */
+    memset(&q, 0, sizeof q); q.op = XM_SEND_; q.hwnd = (UINT)(ULONG_PTR)lb; q.msg = LB_GETTEXT; q.wp = 1; q.lp = 1; q.arg[0] = 1; q.from = 2;
+    static WCHAR txt[400];
+    CHECK(send_raw(xt, lb, &q, NULL, 0, &rp, txt, sizeof txt, 0) == 1 && rp.status == 0 && rp.result == 300 && rp.len == 600 && txt[0] == 'x' && txt[299] == 'x');
+    memset(w, 0x55, sizeof w);
+    CHECK(SendMessageW(lb, LB_GETTEXT, 1, (LPARAM)w) == 300 && lstrlenW(w) == 300);
+    memset(a, 0x55, sizeof a);
+    CHECK(SendMessageA(lb, LB_GETTEXT, 2, (LPARAM)a) == 5 && !strcmp(a, "three"));
+    CHECK(SendMessageW(lb, LB_GETTEXT, 9, (LPARAM)w) == LB_ERR);
+    /* a box without strings: its item data (bug: put through the text path, cut at a zero and converted) */
+    ULONG_PTR data = 0;
+    CHECK(SendMessageW(od, LB_GETTEXT, 0, (LPARAM)&data) == sizeof(ULONG_PTR) && data == 0x11003344);
+    data = 0;
+    CHECK(SendMessageA(od, LB_GETTEXT, 0, (LPARAM)&data) == sizeof(ULONG_PTR) && data == 0x11003344);
+
+    /* M1: a memfd larger than any request may be is refused before anything is allocated (a sparse 1 GiB) */
+    memset(&q, 0, sizeof q); q.op = XM_SEND_; q.hwnd = (UINT)(ULONG_PTR)h; q.msg = WM_COPYDATA; q.lp = 1; q.from = 2;
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 1u << 30) == 0);
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, (64u << 20) + 4096) == 0);
+    CHECK(send_raw(xt, h, &q, NULL, 0, &rp, NULL, 0, 4096) == 0);   /* (small ones go inline) */
+    CHECK(SendMessageW(h, WM_ADD, 1, 1) == 2);
+
+    /* M2: the pointer messages below WM_USER are marshaled or refused, never raw */
+    RECT ir = { 0 };
+    CHECK(SendMessageW(lb, LB_GETITEMRECT, 1, (LPARAM)&ir) == LB_OKAY && ir.bottom > ir.top && ir.right > ir.left);
+    int items[8] = { -1, -1, -1 };
+    CHECK(SendMessageW(lb, LB_GETSELITEMS, 8, (LPARAM)items) == 2 && items[0] == 0 && items[1] == 2 && items[2] == -1);
+    CHECK(SendMessageW(lb, LB_GETSELITEMS, 1, (LPARAM)items) == 1 && items[0] == 0 && items[1] == 2);   /* (no more than asked) */
+    int tabs[2] = { 10, 20 };
+    SendMessageW(lb, LB_SETTABSTOPS, 2, (LPARAM)tabs);
+    int mn = -1, mx = -1;
+    SendMessageW(sb, SBM_GETRANGE, (WPARAM)&mn, (LPARAM)&mx);
+    CHECK(mn == 5 && mx == 50);
+    SCROLLINFO si = { sizeof si, SIF_RANGE | SIF_POS };
+    CHECK(SendMessageW(sb, SBM_GETSCROLLINFO, 0, (LPARAM)&si) && si.nMin == 5 && si.nMax == 50);
+    si.fMask = SIF_POS; si.nPos = 17;
+    SendMessageW(sb, SBM_SETSCROLLINFO, TRUE, (LPARAM)&si);
+    CHECK(SendMessageW(sb, SBM_GETPOS, 0, 0) == 17);
+    ERR(PostMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"x"), FALSE, 1159);
+    ERR(SendNotifyMessageW(lb, LB_GETITEMRECT, 0, (LPARAM)&ir), FALSE, 1159);
+    ERR(PostMessageW(sb, SBM_GETRANGE, (WPARAM)&mn, (LPARAM)&mx), FALSE, 1159);
+    ERR(SendMessageCallbackW(lb, LB_GETTEXT, 0, (LPARAM)w, send_cb, 0), FALSE, 1159);
+    ERR(SendMessageTimeoutW(h, WM_MDICREATE, 0, (LPARAM)&ir, SMTO_NORMAL, 1000, &r), 0, 1159);
+    CHECK(PostMessageW(h, WM_SETTINGCHANGE, 0, 0));   /* without a string: no pointer */
+
+    /* M3: a client that sends requests and never reads the replies does not block the window's thread */
+    WCHAR *longt = malloc(16001 * 2);
+    for (int i = 0; i < 16000; i++) longt[i] = 'a' + i % 26;
+    longt[16000] = 0;
+    CHECK(SetWindowTextW(h, longt));
+    memset(&q, 0, sizeof q); q.op = XM_SEND_; q.hwnd = (UINT)(ULONG_PTR)h; q.msg = WM_GETTEXT; q.wp = 16001; q.lp = 1; q.arg[0] = 16001; q.from = 2;
+    /* replies of 32 KB: 400 of them are more than a socket holds (net.core.wmem_default, 8 MB here) */
+    CHECK(xt(2, h, &q, 72, NULL, 0, 400, 0) >= 350);
+    Sleep(300);
+    r = 0;
+    CHECK(SendMessageTimeoutW(h, WM_ADD, 1, 1, SMTO_NORMAL, 3000, &r) && r == 2);
+    xt(1, NULL, NULL, 0, NULL, 0, 0, 0);
+    CHECK(SetWindowTextW(h, L"xw title"));
+    free(longt);
+
+    /* M7: at most 64 connections per peer process */
+    int served = (int)xt(1, h, NULL, 0, NULL, 0, 80, 0);
+    CHECK(served >= 56 && served <= 64);
+    xt(1, NULL, NULL, 0, NULL, 0, 0, 0);
+    Sleep(200);
+    CHECK(SendMessageW(h, WM_ADD, 4, 4) == 8);
+
+    /* M5: a handler that destroys its own window and goes on: its result still arrives */
+    HWND victim = FindWindowW(L"XwVictim", L"xw victim");
+    CHECK(victim && SendMessageW(victim, WM_SUICIDE, 0, 0) == 77 && !IsWindow(victim));
+
+    /* M6: SendMessageCallback returns at once; the callback runs when we retrieve messages */
+    cb_calls = 0;
+    DWORD t0 = GetTickCount();
+    CHECK(SendMessageCallbackW(h, WM_SLOW, 300, 0, send_cb, 0x55));
+    CHECK(GetTickCount() - t0 < 150 && cb_calls == 0);
+    for (int i = 0; i < 300 && !cb_calls; i++) pump_until(NULL, 10);
+    CHECK(cb_calls == 1 && cb_result == 5 && cb_data == 0x55 && cb_msg == WM_SLOW);
+
+    /* L4: HWND_MESSAGE is -3 in every process (a 32-bit caller's arrived as 0xFFFFFFFD in a 64-bit owner) */
+    HWND park = FindWindowW(L"XwVictim", L"xw park");
+    CHECK(park && SetParent(park, HWND_MESSAGE) != NULL);   /* (NULL in a 64-bit owner: 0xFFFFFFFD is no window) */
+    CHECK(SetParent(park, NULL) != NULL);
+
+    /* M4: a stopped process with windows does not stall FindWindow: skipped after a short wait, then at once */
+    PROCESS_INFORMATION sp = spawn("sleeper XwSleeper");
+    HWND sw = wait_window(L"XwSleeper");
+    DWORD spid = 0; GetWindowThreadProcessId(sw, &spid);
+    CHECK(sw && spid == sp.dwProcessId);
+    CHECK(xt(12, NULL, NULL, 0, NULL, 0, spid, 19 /* SIGSTOP */));
+    t0 = GetTickCount();
+    CHECK(FindWindowW(L"XwNoSuchClass", NULL) == NULL);
+    DWORD t1 = GetTickCount() - t0;
+    t0 = GetTickCount();
+    CHECK(FindWindowW(L"XwNoSuchClass", NULL) == NULL);
+    DWORD t2 = GetTickCount() - t0;
+    if (t1 > 2000 || t2 > 500) { printf("FAIL: FindWindow with a stopped process: %lu ms, then %lu ms\n", t1, t2); fails++; }
+    xt(12, NULL, NULL, 0, NULL, 0, spid, 18 /* SIGCONT */);
+    TerminateProcess(sp.hProcess, 0); WaitForSingleObject(sp.hProcess, 5000); CloseHandle(sp.hProcess); CloseHandle(sp.hThread);
+
+    /* L6: our child window of another process's window goes when that process is killed */
+    PROCESS_INFORMATION op = spawn("sleeper XwOrphanHost");
+    HWND oh = wait_window(L"XwOrphanHost");
+    HWND kid3 = CreateWindowExW(0, L"XwKid", L"kid3", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    SetWindowLongW(kid3, GWL_STYLE, WS_CHILD);
+    CHECK(oh && SetParent(kid3, oh) != NULL && GetParent(kid3) == oh);
+    TerminateProcess(op.hProcess, 1); WaitForSingleObject(op.hProcess, 5000); CloseHandle(op.hProcess); CloseHandle(op.hThread);
+    for (int i = 0; i < 300 && IsWindow(kid3); i++) pump_until(NULL, 10);
+    CHECK(!IsWindow(kid3));
+
+    /* H3: the broker listens in our private runtime directory, under our identity; not at an abstract address
+     * any sandbox (or another namespace's pid 2) could reach */
+    char path[256] = "";
+    CHECK(xt(10, NULL, NULL, 0, path, sizeof path, 0, 0) == 1 && strstr(path, "/hb-"));
+    char zp[300]; snprintf(zp, sizeof zp, "Z:%s", path);
+    for (char *c = zp; *c; c++) if (*c == '/') *c = '\\';
+    CHECK(GetFileAttributesA(zp) != INVALID_FILE_ATTRIBUTES);
+    CHECK(!xt(11, NULL, NULL, 0, NULL, 0, GetCurrentProcessId(), 0));
+}
+
+/* `xwindow.exe sleeper <class>`: a window of that class, messages pumped for a minute */
+static int sleeper(const char *cls)
+{
+    WCHAR wc[64]; MultiByteToWideChar(CP_ACP, 0, cls, -1, wc, 64);
+    WNDCLASSW c = { 0, DefWindowProcW, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, wc };
+    RegisterClassW(&c);
+    CreateWindowExW(0, wc, wc, WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    pump_until(NULL, 60000);
+    return 0;
+}
+
+/* review 104, in this process: timers, the session tables (H3) and the sender's wait (L1) */
+static int fake_timer_calls;
+static VOID CALLBACK fake_timer(HWND h, UINT m, UINT_PTR id, DWORD t) { (void)h; (void)m; (void)id; (void)t; fake_timer_calls++; }
+static HWND l1_target;
+static volatile LONG l1_ok;
+static DWORD WINAPI l1_thread(void *arg)
+{
+    (void)arg;
+    DWORD_PTR r = 0;
+    FILETIME c, e, k, u;
+    BOOL ok = SendMessageTimeoutW(l1_target, WM_SLOW, 700, 0, SMTO_NORMAL, 3000, &r) && r == 5;
+    GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+    ULONGLONG cpu = (((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 10000;
+    if (cpu > 300) printf("FAIL: SendMessageTimeout(3000 ms) waited on the CPU: %llu ms\n", cpu);
+    l1_ok = ok && cpu <= 300;
+    return 0;
+}
+static void test_review_local(void)
+{
+    xmtest_t xt = xmtest();
+    if (!xt) { printf("FAIL: no TitaniaXmTest (TITANIA_TEST_HOOKS=1)\n"); fails++; return; }
+    /* a posted WM_TIMER calls only a procedure a timer of this thread has (Windows; any address before) */
+    HWND tw = CreateWindowExW(0, L"XwPing", L"tw", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    fake_timer_calls = 0;
+    CHECK(PostMessageW(tw, WM_TIMER, 7, (LPARAM)fake_timer));
+    pump_until(NULL, 50);
+    CHECK(fake_timer_calls == 0);
+    CHECK(SetTimer(tw, 8, 10, fake_timer));
+    for (int i = 0; i < 50 && !fake_timer_calls; i++) pump_until(NULL, 10);
+    CHECK(fake_timer_calls > 0);
+    KillTimer(tw, 8);
+    /* L1: a timeout of 2148 ms and more: the sender sleeps (i386: the wait overflowed a 32-bit long and spun) */
+    l1_target = tw;
+    HANDLE t = CreateThread(NULL, 0, l1_thread, NULL, 0, NULL);
+    CHECK(pump_until(t, 10000) && l1_ok);
+    CloseHandle(t);
+    DestroyWindow(tw);
+
+    /* H3: a slot's owner is a process, not a pid: a live pid with another start time is not the owner */
+    PROCESS_INFORMATION sp = spawn("sleeper XwTableSleeper");
+    HWND sw = wait_window(L"XwTableSleeper");
+    CHECK(sw != NULL);
+    ULONGLONG old[2], now[2], set[2];
+    const int k = 16000;
+    CHECK(xt(3, NULL, NULL, 0, old, 0, k, 0) == 1);
+    if ((UINT)old[0] == 0) {   /* (a free slot) */
+        UINT tag = (UINT)xt(15, NULL, NULL, 0, NULL, 0, sp.dwProcessId, 0);
+        HWND fake = (HWND)(ULONG_PTR)((0x123u << 16) | (k << 2));
+        set[0] = sp.dwProcessId | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)tag << 32);
+        xt(3, NULL, set, 0, now, 0, k, 0);
+        CHECK(IsWindow(fake));   /* the real owner */
+        set[1] = 77 | ((ULONGLONG)(tag ^ 0x10) << 32);
+        xt(3, NULL, set, 0, now, 0, k, 0);
+        CHECK(!IsWindow(fake));   /* a namesake: another process with that pid (bug: IsWindow TRUE) */
+        /* an older build's slot (no tag) owned by a kernel thread ("pid 3" of a sandbox) is nobody's */
+        if (!xt(8, NULL, NULL, 0, NULL, 0, 2, 0)) {
+            set[0] = 2 | (0x123ull << 32); set[1] = 0;
+            xt(3, NULL, set, 0, now, 0, k, 0);
+            CHECK(!IsWindow(fake));
+        }
+        /* a table inherited from a dead namespace with the same inode (another instance in its header) is checked:
+         * slots of processes that are not alive are freed, ours stay */
+        HWND mine = CreateWindowExW(0, L"STATIC", L"mine", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        ULONGLONG hdr[2], fh[2] = { 12345, 0 }, ms[2];
+        set[0] = sp.dwProcessId | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)(tag ^ 0x10) << 32);
+        xt(3, NULL, set, 0, now, 0, k, 0);
+        CHECK(xt(3, NULL, NULL, 0, hdr, 0, 0, 0) == 1);
+        xt(3, NULL, fh, 0, now, 0, 0, 0);
+        xt(4, NULL, NULL, 0, NULL, 0, 0, 0);
+        CHECK(xt(3, NULL, NULL, 0, now, 0, 0, 0) == 1 && now[0] == hdr[0] && now[0] != 12345);
+        CHECK(xt(3, NULL, NULL, 0, now, 0, k, 0) == 1 && (UINT)now[0] == 0 && (now[0] >> 32) == 0x123);   /* freed, generation kept */
+        int mi = (int)(((ULONG_PTR)mine & 0xFFFF) >> 2);
+        CHECK(IsWindow(mine) && xt(3, NULL, NULL, 0, ms, 0, mi, 0) == 1 && (UINT)ms[0] == GetCurrentProcessId());
+        CHECK(IsWindow(sw));   /* a live process's slots stay */
+        DestroyWindow(mine);
+        set[0] = old[0]; set[1] = old[1];
+        xt(3, NULL, set, 0, now, 0, k, 0);
+    }
+    TerminateProcess(sp.hProcess, 0); WaitForSingleObject(sp.hProcess, 5000); CloseHandle(sp.hProcess); CloseHandle(sp.hThread);
+    /* a window whose slot was taken and handed back to us: the slot names it again (its generation and thread) */
+    typedef BOOL (WINAPI *steal_t)(HWND);
+    steal_t steal = (steal_t)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestXwinSteal");
+    HWND a = CreateWindowExW(0, L"STATIC", L"a", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    if (steal && a && steal(a)) {
+        HWND b = CreateWindowExW(0, L"STATIC", L"b", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        ULONGLONG sa[2];
+        int ai = (int)(((ULONG_PTR)a & 0xFFFF) >> 2);
+        CHECK(b && b != a && xt(3, NULL, NULL, 0, sa, 0, ai, 0) == 1 && (UINT)sa[0] == GetCurrentProcessId()
+              && (UINT)(sa[0] >> 32 & 0xFFFF) == ((ULONG_PTR)a >> 16) && (UINT)sa[1] == GetCurrentThreadId());
+        DestroyWindow(b);
+    }
+    DestroyWindow(a);
+    /* the atom table's lock word: a dead owner's (an ended process's pid, a namesake of ours) is taken over at once.
+     * Only in a pid namespace of our own: the word is shared with every process of the namespace */
+    if (!xt(14, NULL, NULL, 0, NULL, 0, 0, 0)) {
+        UINT st[2], v = GetCurrentProcessId();
+        CHECK(xt(5, NULL, &v, 0, st, 0, 0, 0) == 1 && st[0] == v);   /* our pid, no thread of ours holding it */
+        DWORD t0 = GetTickCount();
+        ATOM at = GlobalAddAtomW(L"XwReviewAtom");
+        CHECK(at && GetTickCount() - t0 < 1000);
+        PROCESS_INFORMATION dp = spawn("gone 0x7FFE0004");   /* a pid that is gone */
+        WaitForSingleObject(dp.hProcess, 30000); CloseHandle(dp.hProcess); CloseHandle(dp.hThread);
+        v = dp.dwProcessId;
+        xt(5, NULL, &v, 0, st, 0, 0, 0);
+        t0 = GetTickCount();
+        CHECK(GlobalFindAtomW(L"XwReviewAtom") == at && GetTickCount() - t0 < 1000);
+        /* a table of a dead namespace with the same inode: its lock word is cleared when opened (its atoms stay) */
+        xt(6, NULL, NULL, 0, NULL, 0, 0xabcd, 0);
+        v = GetCurrentProcessId(); xt(5, NULL, &v, 0, st, 0, 0, 0);
+        xt(6, NULL, NULL, 0, NULL, 0, 0, 0);
+        CHECK(xt(5, NULL, NULL, 0, st, 0, 0, 0) == 1 && st[0] == 0 && st[1] != 0xabcd && GlobalFindAtomW(L"XwReviewAtom") == at);
+        GlobalDeleteAtom(at);
+    } else printf("note: atom lock tests need a pid namespace of their own (bwrap --unshare-pid)\n");
+    /* the tables of pid namespaces that are gone are removed (from the first namespace) */
+    if (xt(14, NULL, NULL, 0, NULL, 0, 0, 0)) {
+        char zp[128];
+        snprintf(zp, sizeof zp, "Z:\\dev\\shm\\titania-%u-pidns4000000123-hwnd", (unsigned)xt(13, NULL, NULL, 0, NULL, 0, 0, 0));
+        HANDLE f = CreateFileA(zp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        CloseHandle(f);
+        CHECK(run("gone 0x7FFE0004") == 0);   /* a new process opens the table */
+        CHECK(GetFileAttributesA(zp) == INVALID_FILE_ATTRIBUTES);
+    }
+}
+
 static int msg_child(HWND h)
 {
     /* finding and enumerating it */
@@ -191,7 +548,7 @@ static int msg_child(HWND h)
     CHECK(SendMessageW(h, WM_ADD, 3, 4) == 7);
     CHECK(SendMessageA(h, WM_ADD, 30, 12) == 42);
     LRESULT big = SendMessageW(h, WM_ADD, (WPARAM)0x100000000ull, 5);
-    CHECK(sizeof(void *) == 4 || big == (LRESULT)0x100000005ull);   /* the parameters and result are pointer-sized */
+    CHECK(sizeof(void *) == 4 || getenv("XWINDOW_CHILD") || big == (LRESULT)0x100000005ull);   /* (a 32-bit window has 32 bits) */   /* the parameters and result are pointer-sized */
     CHECK(SendMessageW(h, WM_SETTEXT, 0, (LPARAM)L"new title") == TRUE);
     CHECK(GetWindowTextW(h, w, 64) == 9 && !lstrcmpW(w, L"new title"));
     CHECK(SendMessageA(h, WM_SETTEXT, 0, (LPARAM)"\xe4" "nsi") == TRUE);   /* A text arrives converted */
@@ -274,6 +631,7 @@ static int msg_child(HWND h)
     CHECK(GetParent(kid2) == h && (GetWindowLongW(kid2, GWL_STYLE) & WS_CHILD) && !IsWindowVisible(kid2));
     RECT kr; CHECK(GetClientRect(kid2, &kr) && kr.right == 60 && kr.bottom == 50);
     CHECK(echo_seen >= 200);   /* WM_WINDOWPOSCHANGING ran here, on the window's thread */
+    review_child(h);
     /* the host goes: its children in other processes go with it */
     CHECK(SendMessageW(h, WM_BYE, 0, 0) == 1);
     CHECK(!IsWindow(h));
@@ -335,7 +693,9 @@ static void test_local_deadlock(void)
 
 static int run_pumping(const char *args)
 {
+    /* XWINDOW_CHILD: the other process is that program (the other architecture's xwindow.exe) */
     char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH); strcat(cmd, " "); strcat(cmd, args);
+    if (getenv("XWINDOW_CHILD")) { strcpy(cmd, getenv("XWINDOW_CHILD")); strcat(cmd, " "); strcat(cmd, args); }
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 98;
     if (!pump_until(pi.hProcess, 120000)) { TerminateProcess(pi.hProcess, 97); WaitForSingleObject(pi.hProcess, 5000); }
@@ -353,6 +713,21 @@ static void test_messages(void)
     RegisterClassW(&mc);
     HWND mo2 = CreateWindowExW(0, L"XwMsgOnly", L"mo2", 0, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL);
     CHECK(h && mo && mo2);
+    /* for review_child */
+    HWND lb = CreateWindowExW(0, L"LISTBOX", L"xw list", WS_CHILD | WS_VISIBLE | LBS_MULTIPLESEL | LBS_HASSTRINGS, 0, 0, 150, 80, h, (HMENU)1, NULL, NULL);
+    WCHAR x300[301]; for (int i = 0; i < 300; i++) x300[i] = 'x'; x300[300] = 0;
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"one"); SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)x300); SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"three");
+    SendMessageW(lb, LB_SETSEL, TRUE, 0); SendMessageW(lb, LB_SETSEL, TRUE, 2);
+    HWND od = CreateWindowExW(0, L"LISTBOX", L"xw odlist", WS_CHILD | LBS_OWNERDRAWFIXED, 0, 0, 50, 50, h, (HMENU)2, NULL, NULL);
+    SendMessageW(od, LB_ADDSTRING, 0, (LPARAM)0x11003344);
+    HWND sb = CreateWindowExW(0, L"SCROLLBAR", L"xw sb", WS_CHILD | SBS_HORZ, 0, 90, 100, 10, h, (HMENU)3, NULL, NULL);
+    SetScrollRange(sb, SB_CTL, 5, 50, FALSE);
+    HWND dlg = CreateWindowExW(0, L"#32770", L"xw dlg", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    WNDCLASSW vc = { 0, host_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"XwVictim" };
+    RegisterClassW(&vc);
+    HWND victim = CreateWindowExW(0, L"XwVictim", L"xw victim", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    HWND park = CreateWindowExW(0, L"XwVictim", L"xw park", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(lb && od && sb && dlg && victim && park);
     char args[128];
     snprintf(args, sizeof args, "msg %p", (void *)h);
     int rc = run_pumping(args);
@@ -371,7 +746,7 @@ static void test_messages(void)
         printf("same-thread SendMessageW: %.2f ns (%d)\n", (double)(y.QuadPart - x.QuadPart) * 1e9 / (double)f.QuadPart / n, (int)(s & 1));
         DestroyWindow(b);
     }
-    DestroyWindow(mo); DestroyWindow(mo2);
+    DestroyWindow(mo); DestroyWindow(mo2); DestroyWindow(dlg); DestroyWindow(park);
 }
 
 /* linux-dmabuf v4 feedback and the choice of modifiers for swapchains on another process's window,
@@ -479,6 +854,7 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "gone")) return gone(parse_hwnd(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "msg")) return msg_child(parse_hwnd(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "bench")) return msg_bench(parse_hwnd(argv[2]));
+    if (argc > 2 && !strcmp(argv[1], "sleeper")) return sleeper(argv[2]);
 
     /* a destroyed window's handle stays invalid when its slot is reused (it used to name the new window) */
     HWND a = CreateWindowExW(0, L"STATIC", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
@@ -510,6 +886,7 @@ int main(int argc, char **argv)
     if (rc) printf("gone: exit code %d\n", rc);
 
     test_local_deadlock();
+    test_review_local();
     test_messages();
     test_dmabuf();
 

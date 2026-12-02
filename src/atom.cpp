@@ -22,6 +22,7 @@
  *     User-table atoms are pinned (never deleted), as on Windows.
  */
 #include "titania.h"
+bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -257,22 +258,63 @@ static_assert(sizeof(shared_entry) == 520 && offsetof(shared_file, t) == 16, "fi
 #define SHARED_MAGIC 0x6d6f7454u   /* 'Ttom' */
 shared_file *shared;
 int shared_state;   /* 0 not tried, 1 mapped */
+/* The lock word holds its owner's pid; the file is one per PID namespace (tt_session_shm_name), and pad its
+ * instance (tt_ns_cookie, folded): namespace inodes are reused, and a table inherited from a dead namespace
+ * is reset (bug: a lock word left by a killed owner hung every atom call of the next namespace with that
+ * inode, also when its pid was ours). Whether the owner lives is a byte lock (F_OFD_SETLK) each process holds
+ * on the file at TOKEN_BASE + pid for its lifetime: the kernel drops it with the process, so neither a reused
+ * pid nor a kernel thread with that pid ("pid 3") counts (bug: kill() said alive, EPERM included); a process of an
+ * older build holds no byte and counts by its pid (tt_pid_alive: signalable, no kernel thread). */
+int shared_fd = -1;
+const off_t TOKEN_BASE = (off_t)1 << 30;
+bool byte_lock(uint32_t pid, int cmd)
+{
+    struct flock fl = {};
+    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = TOKEN_BASE + (off_t)pid; fl.l_len = 1;
+    int r;
+    do r = fcntl(shared_fd, cmd, &fl); while (r < 0 && errno == EINTR);
+    if (cmd == F_OFD_GETLK) return r == 0 && fl.l_type != F_UNLCK;   /* someone holds it */
+    return r == 0;
+}
 pthread_mutex_t shared_init_lock = PTHREAD_MUTEX_INITIALIZER;
+const uint32_t TABLE_INIT = 0xFFFFFFFFu;
+uint32_t fold_cookie(uint64_t c) { uint32_t v = (uint32_t)(c ^ (c >> 32)); return v == 0 || v == TABLE_INIT ? 2 : v; }
+bool owner_alive(uint32_t pid);
+/* the table belongs to this namespace instance; one inherited from a dead namespace with the same inode has its
+ * lock word cleared when its owner is not alive here (one process checks, the others wait). The atoms stay: they
+ * have no owners, and processes of older builds (which do not know the instance) may use them. */
+void claim_shared(shared_file *f, uint32_t cookie)
+{
+    for (int waited = 0;;) {
+        uint32_t c = __atomic_load_n(&f->pad, __ATOMIC_ACQUIRE);
+        if (c == cookie) return;
+        if (c == TABLE_INIT && waited < 1000) { usleep(1000); waited++; continue; }   /* (a second at most) */
+        if (c != TABLE_INIT && !__atomic_compare_exchange_n(&f->pad, &c, TABLE_INIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        uint32_t cur = __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE);
+        if (cur && (cur == (uint32_t)getpid() || !owner_alive(cur))) __atomic_compare_exchange_n(&f->lock, &cur, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&f->pad, cookie, __ATOMIC_RELEASE);
+        return;
+    }
+}
 
 shared_file *shared_map()
 {
     if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
     tt::ScopedLock l(shared_init_lock);
     if (shared_state) return shared;
-    char name[96]; tt_session_shm_name(name, sizeof name, "atoms");   /* (owner pids: per pid namespace, xwindow.cpp) */
+    char name[96]; uint64_t cookie = 0;
     size_t size = sizeof(shared_file);
     void *p = MAP_FAILED;
-    int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = tt_session_shm_name(name, sizeof name, "atoms", &cookie) ? shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
     if (fd >= 0) {
         struct stat st;
-        if (!fstat(fd, &st) && ((size_t)st.st_size >= size || !ftruncate(fd, (off_t)size)))
+        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && ((size_t)st.st_size >= size || !ftruncate(fd, (off_t)size)))
             p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
+        shared_fd = fd;
+        if (p == MAP_FAILED || !byte_lock((uint32_t)getpid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
+            if (p != MAP_FAILED) { munmap(p, size); p = MAP_FAILED; errno = ENOLCK; }
+            close(fd); shared_fd = -1;
+        }
     }
     if (p == MAP_FAILED) {
         tt_log("atoms: no shared atom table (%s); global atoms are per process\n", strerror(errno));
@@ -280,12 +322,19 @@ shared_file *shared_map()
         if (p == MAP_FAILED) return nullptr;
     }
     shared = (shared_file *)p;
+    if (shared_fd >= 0) claim_shared(shared, fold_cookie(cookie));
     uint32_t zero = 0;
     __atomic_compare_exchange_n(&shared->magic, &zero, SHARED_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
     return shared;
 }
-bool pid_alive(uint32_t pid) { return kill((pid_t)pid, 0) == 0 || errno != ESRCH; }
+/* the process whose pid holds the lock word lives: it holds its byte, or (an older build, which holds none) the pid
+ * is a process of ours that is no kernel thread; a private table (no file) is this process's alone */
+bool owner_alive(uint32_t pid) { return shared_fd < 0 || byte_lock(pid, F_OFD_GETLK) || tt_pid_alive((pid_t)pid); }
+/* our threads that are in shared_lock's constructor or hold the lock: with the word holding our pid and
+ * none of them holding it, the word is a dead namesake's (pid reuse) */
+int local_acquiring;
+pid_t local_holder;
 
 /* the lock word holds the owner's pid; a dead owner's lock is taken over. A no-suspend region (titania.h): a
  * thread stopped by SuspendThread, or ended by TerminateThread, while it held the word blocked the atom tables
@@ -296,28 +345,38 @@ struct shared_lock {
     {
         uint32_t me = (uint32_t)getpid();
         tt_nosuspend_enter();
+        __atomic_add_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
         for (int spin = 0;; spin++) {
             uint32_t cur = 0;
-            if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            if (cur != me && !pid_alive(cur)) {
-                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+            bool stale = cur != me ? !owner_alive(cur)
+                       : !__atomic_load_n(&local_holder, __ATOMIC_SEQ_CST) && __atomic_load_n(&local_acquiring, __ATOMIC_SEQ_CST) == 1;
+            if (stale) {
+                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
                 continue;
             }
             if (spin < 64) { __builtin_ia32_pause(); continue; }
             struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
             tt_ns_blocked++;                        /* waiting, holding nothing: it may be stopped meanwhile */
+            __atomic_sub_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
             syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
+            __atomic_add_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
             tt_ns_blocked--;
         }
+        __atomic_store_n(&local_holder, (pid_t)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
     }
     ~shared_lock()
     {
-        __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+        /* (counted as acquiring meanwhile: no thread of ours takes the word for a dead namesake's in between) */
+        __atomic_add_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&local_holder, (pid_t)0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&f->lock, 0, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
         syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
         tt_nosuspend_leave();
     }
 };
-
 int shared_lookup(shared_table *t, const char16_t *name, size_t len, uint32_t h)
 {
     uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
@@ -332,6 +391,26 @@ shared_entry *shared_slot(shared_table *t, ATOM_ a)
     return a >= MAXINTATOM_ && i < MAX_ATOMS && i < t->used && t->e[i].refs ? &t->e[i] : nullptr;
 }
 }
+
+/* test hook: the lock word (and with set, it becomes *set); 1: our pid holds the byte lock that says we live */
+bool tt_atom_test_lock(uint32_t *word, const uint32_t *set, uint32_t *cookie_out)
+{
+    shared_file *f = shared_map();
+    if (!f) return false;
+    if (set) __atomic_store_n(&f->lock, *set, __ATOMIC_RELEASE);
+    *word = __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE);
+    if (cookie_out) *cookie_out = f->pad;
+    return shared_fd >= 0;
+}
+void tt_atom_test_claim(uint32_t fake_cookie)
+{
+    shared_file *f = shared_map();
+    if (!f || shared_fd < 0) return;
+    if (fake_cookie) { __atomic_store_n(&f->pad, fake_cookie, __ATOMIC_RELEASE); return; }
+    uint64_t c = tt_ns_cookie();
+    claim_shared(f, fold_cookie(c));
+}
+
 
 static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
 {

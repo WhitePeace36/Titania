@@ -7,8 +7,20 @@
  * shared table (/dev/shm/titania-<uid>-hwnd-<pid namespace>) that records the owning process and thread, the high
  * word a generation that changes when the index is reused. */
 #define TT_XWIN_MAX 16384
+/* hbroker.cpp: a process's identity is its pid and start time (0: gone; 1: /proc does not show this PID
+ * namespace, the pid alone counts); alive: that process (not a later one with its pid) still runs */
+uint64_t tt_proc_start(pid_t pid);
+bool tt_proc_alive(pid_t pid, uint64_t start);
+uint32_t tt_proc_tag(uint64_t start);               /* 32 bits of it for table slots (never 0) */
+bool tt_proc_alive_tag(pid_t pid, uint32_t tag);
+bool tt_pid_alive(pid_t pid);                       /* by pid alone: signalable, no kernel thread */
+uint64_t tt_pidns_id(void);
+const char *tt_rt_dir(void);   /* where the brokers' sockets are, "" when nowhere */
 HWND  tt_xwin_alloc(uint32_t tid, int *index);   /* NULL: no shared table, allocate locally */
 void  tt_xwin_free(HWND h);
+void  tt_xwin_heal(HWND h, uint32_t tid);       /* our live window's slot names it again (it was taken) */
+bool  tt_xwin_test_slot(int i, uint64_t out[2], const uint64_t *set);
+void  tt_xwin_test_reclaim(void);
 int   tt_xwin_index(HWND h);                    /* table index of a well-formed HWND, or -1 */
 pid_t tt_xwin_owner(HWND h, uint32_t *tid);     /* the live process owning another process's window, or 0 */
 bool  tt_xwin_test_steal(HWND h);               /* test hook: h's slot as another process that took it and let go leaves it */
@@ -168,6 +180,9 @@ struct tt_xm_hdr {
 };
 static_assert(sizeof(tt_xm_hdr) == 72, "one layout for 32- and 64-bit processes");
 #define TT_XM_INLINE (32 << 10)
+#define TT_XM_MAX (64u << 20)          /* the largest payload (WM_COPYDATA): a request above it is refused */
+#define TT_XM_MAX_CONNS 512            /* connections a process serves at once, in all and per peer */
+#define TT_XM_MAX_PEER_CONNS 64
 /* a connection of the calling thread to process pid that no request is waiting on (one is made when
  * none is free: a procedure run while the thread waits may talk to the same process), -1 when the
  * process is not reachable; given back with tt_xm_release (ok false: it is closed, after a timeout
@@ -178,7 +193,12 @@ void tt_xm_thread_exit(void);               /* closes all of the calling thread'
 /* the live processes (not this one) that own windows in the session's table */
 void tt_xwin_pids(std::vector<pid_t> *out);
 bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n);
+/* 1 sent, 0 error, -1 the socket is full (nonblock: a reply of the window's thread, which never waits for a
+ * sender that does not read) */
+int  tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool nonblock);
+void tt_xm_unreachable(pid_t pid);          /* pid did not answer: skipped for a few seconds */
+int  tt_xm_live_connections(void);
 /* one packet; payload into *out. false: EOF or error */
 bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out);
 /* user32.cpp, on the connection's native thread: one request; fills the reply */
-void tt_user_xm_serve(const tt_xm_hdr *req, const uint8_t *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, int sock);
+void tt_user_xm_serve(const tt_xm_hdr *req, const uint8_t *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, int sock, pid_t peer);

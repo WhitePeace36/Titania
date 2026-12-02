@@ -26,8 +26,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <deque>
 #include <vector>
 
@@ -41,11 +43,65 @@ static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "
 /* ------------------------------------------------------------------ the session's HWND table */
 
 namespace {
-/* word: pid (bits 0-31) | generation (32-47); generation 0 = never used */
-struct xw_slot { uint64_t word; uint32_t tid, pad; };
+/* word: pid (bits 0-31) | generation (32-47) | PENDING (63: being taken, tag not written yet); generation 0 =
+ * never used. tag: the owner's start time (tt_proc_tag), so a later process with its pid is not the owner (the
+ * table is named by the PID namespace's inode, which the kernel reuses: a new namespace inherited the table of
+ * a dead one, whose pids existed again); 0 in slots of older builds, whose owners count by pid alone
+ * (tt_pid_alive). Slot 0 is the header: word = the namespace instance (tt_ns_cookie) the table belongs to. */
+struct xw_slot { uint64_t word; uint32_t tid, tag; };
+static_assert(sizeof(xw_slot) == 16, "one layout for 32- and 64-bit processes, and for older builds");
+const uint64_t PENDING = 1ull << 63, INITIALIZING = ~0ull;
 xw_slot *table;
 int table_state;   /* 0 not tried, 1 mapped, -1 unavailable */
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t my_tag;
+
+/* is slot i's owner (pid from word w) alive: that process, not a namesake */
+bool slot_alive(int i, uint64_t w)
+{
+    uint32_t pid = (uint32_t)w;
+    if (!pid) return false;
+    if (w & PENDING) return tt_pid_alive((pid_t)pid);   /* microseconds long: the pid is enough */
+    uint32_t tag = __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE);
+    if (pid == (uint32_t)getpid()) return tag == my_tag;
+    return tag ? tt_proc_alive_tag((pid_t)pid, tag) : tt_pid_alive((pid_t)pid);
+}
+/* every slot of a dead owner is freed at once (bug: thousands of a long-dead pid's slots were found and
+ * checked one by one); the generations stay, so their old HWNDs stay invalid */
+void reclaim_owner(uint32_t pid, uint32_t tag)
+{
+    for (int i = 1; i < TT_XWIN_MAX; i++) {
+        uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+        if ((uint32_t)w != pid || (w & PENDING) || __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE) != tag) continue;
+        __atomic_compare_exchange_n(&table[i].word, &w, w & 0xFFFF00000000ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+}
+/* the table belongs to this namespace instance: one of a dead namesake has its live-looking slots freed */
+void claim_table(uint64_t cookie)
+{
+    uint64_t deadline = 0;
+    for (;;) {
+        uint64_t c = __atomic_load_n(&table[0].word, __ATOMIC_ACQUIRE);
+        if (c == cookie) return;
+        if (c == INITIALIZING) {   /* another process sweeps: wait (it takes microseconds; a second at most) */
+            struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+            uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+            if (!deadline) deadline = now + 1000;
+            if (now < deadline) { usleep(1000); continue; }
+        } else if (!__atomic_compare_exchange_n(&table[0].word, &c, INITIALIZING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        /* slots of processes that are not this namespace's: their pids name others here, or nobody */
+        for (int i = 1; i < TT_XWIN_MAX; i++) {
+            uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+            uint32_t pid = (uint32_t)w, tag = table[i].tag;
+            if (!pid) continue;
+            bool live = (w & PENDING) ? pid == (uint32_t)getpid() || tt_pid_alive((pid_t)pid)
+                      : tag ? (pid == (uint32_t)getpid() ? tag == my_tag : tt_proc_alive_tag((pid_t)pid, tag)) : tt_pid_alive((pid_t)pid);
+            if (!live) __atomic_compare_exchange_n(&table[i].word, &w, w & 0xFFFF00000000ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        __atomic_store_n(&table[0].word, cookie, __ATOMIC_RELEASE);
+        return;
+    }
+}
 
 bool table_ready()
 {
@@ -53,21 +109,24 @@ bool table_ready()
     if (s) return s > 0;
     tt::ScopedLock l(table_lock);
     if (table_state) return table_state > 0;
-    char name[96]; tt_session_shm_name(name, sizeof name, "hwnd");
-    int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
+    char name[96]; uint64_t cookie = 0;
     void *p = MAP_FAILED;
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && (size_t)st.st_size < size && ftruncate(fd, (off_t)size)) { close(fd); fd = -1; }
-        if (fd >= 0) { p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); close(fd); }
-    }
+    my_tag = tt_proc_tag(tt_proc_start(getpid()));
+    if (tt_session_shm_name(name, sizeof name, "hwnd", &cookie) && my_tag) {
+        int fd = shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077) || ((size_t)st.st_size < size && ftruncate(fd, (off_t)size))) { close(fd); fd = -1; }
+            if (fd >= 0) { p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); close(fd); }
+        }
+    } else errno = ENOENT;
     if (p == MAP_FAILED) { tt_log("windows: no shared HWND table (%s); HWNDs are per process\n", strerror(errno)); __atomic_store_n(&table_state, -1, __ATOMIC_RELEASE); return false; }
     table = (xw_slot *)p;
+    claim_table(cookie);
     __atomic_store_n(&table_state, 1, __ATOMIC_RELEASE);
     return true;
 }
-bool pid_alive(uint32_t pid) { return pid == (uint32_t)getpid() || kill((pid_t)pid, 0) == 0 || errno != ESRCH; }
 const int RESERVED_DESKTOP = 4;   /* GetDesktopWindow() is 0x10010 in every process */
 }
 
@@ -76,14 +135,56 @@ const int RESERVED_DESKTOP = 4;   /* GetDesktopWindow() is 0x10010 in every proc
  * live slots: the HWND table handed the index of a live window out again and the owner's next CreateWindow
  * replaced it (windows vanished: IsWindow false, ERROR_INVALID_WINDOW_HANDLE right after creation), while
  * pid 3 there was a kernel thread here and its slots were never freed. Processes of different pid namespaces
- * cannot signal each other either, so they share no HWNDs. The first namespace keeps the plain name. */
-void tt_session_shm_name(char *out, size_t n, const char *what)
+ * cannot signal each other either, so they share no HWNDs. The first namespace keeps the plain name. Without
+ * a /proc of this namespace nothing is shared (bug: the plain name, which is the first namespace's). The
+ * tables of namespaces that are gone are removed (from the first namespace, which sees every process). */
+static void sweep_stale_tables(void);
+bool tt_session_shm_name(char *out, size_t n, const char *what, uint64_t *cookie)
 {
-    static unsigned long my_ns;   /* (written once with the same value by any thread: harmless) */
-    if (!my_ns) { struct stat st; my_ns = stat("/proc/self/ns/pid", &st) ? 1 : (unsigned long)st.st_ino; }
-    /* the first pid namespace has the fixed inode 0xEFFFFFFC (PROC_PID_INIT_INO); no /proc: the plain name */
-    if (my_ns == 0xEFFFFFFCul || my_ns == 1) snprintf(out, n, "/titania-%u-%s", (unsigned)getuid(), what);
-    else snprintf(out, n, "/titania-%u-pidns%lu-%s", (unsigned)getuid(), my_ns, what);
+    uint64_t ns = tt_pidns_id(), c = tt_ns_cookie();
+    if (ns <= 1 || !c) return false;
+    if (cookie) *cookie = c;
+    /* the first pid namespace has the fixed inode 0xEFFFFFFC (PROC_PID_INIT_INO) */
+    if (ns == 0xEFFFFFFCull) { snprintf(out, n, "/titania-%u-%s", (unsigned)getuid(), what); sweep_stale_tables(); }
+    else snprintf(out, n, "/titania-%u-pidns%llu-%s", (unsigned)getuid(), (unsigned long long)ns, what);
+    return true;
+}
+/* /dev/shm/titania-<uid>-pidns<ino>-*: removed when no process of ours lives in that namespace any more
+ * (once per process, from the first namespace only) */
+static void sweep_stale_tables(void)
+{
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    char pre[48]; int pl = snprintf(pre, sizeof pre, "titania-%u-pidns", (unsigned)getuid());
+    std::vector<unsigned long long> cand;
+    if (DIR *d = opendir("/dev/shm")) {
+        while (struct dirent *e = readdir(d)) {
+            if (strncmp(e->d_name, pre, (size_t)pl)) continue;
+            unsigned long long ino = strtoull(e->d_name + pl, NULL, 10);
+            bool seen = false; for (auto c : cand) seen |= c == ino;
+            if (ino && !seen) cand.push_back(ino);
+        }
+        closedir(d);
+    }
+    if (cand.empty()) return;
+    if (DIR *d = opendir("/proc")) {   /* the namespaces our processes are in */
+        while (struct dirent *e = readdir(d)) {
+            if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+            char p[64]; snprintf(p, sizeof p, "/proc/%s/ns/pid", e->d_name);
+            struct stat st;
+            if (stat(p, &st)) continue;   /* (not dumpable: daemons of the first namespace, such as systemd --user, the compositor) */
+            for (size_t k = 0; k < cand.size(); k++) if (cand[k] == (unsigned long long)st.st_ino) { cand.erase(cand.begin() + (long)k); break; }
+            if (cand.empty()) break;
+        }
+        closedir(d);
+    }
+    for (auto ino : cand) {
+        if (DIR *d = opendir("/dev/shm")) {
+            char want[64]; int wl = snprintf(want, sizeof want, "%s%llu-", pre, ino);
+            while (struct dirent *e = readdir(d)) if (!strncmp(e->d_name, want, (size_t)wl)) unlinkat(dirfd(d), e->d_name, 0);
+            closedir(d);
+        }
+    }
 }
 
 static int steal_hint;   /* tt_xwin_test_steal */
@@ -100,21 +201,43 @@ HWND tt_xwin_alloc(uint32_t tid, int *index)
 {
     if (!table_ready()) return NULL;
     uint32_t me = (uint32_t)getpid();
-    int hint = __atomic_exchange_n(&steal_hint, 0, __ATOMIC_ACQ_REL);
+    /* the test hook's hint: read first, exchanged only when armed (no atomic write on every allocation) */
+    int hint = __atomic_load_n(&steal_hint, __ATOMIC_RELAXED) ? __atomic_exchange_n(&steal_hint, 0, __ATOMIC_ACQ_REL) : 0;
     for (int i = hint ? hint : 1; i < TT_XWIN_MAX; i = hint ? (hint = 0, 1) : i + 1) {
         if (i == RESERVED_DESKTOP) continue;
         uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-        uint32_t pid = (uint32_t)w;
-        if (pid && (pid == me || pid_alive(pid))) continue;
+        if ((uint32_t)w) {
+            if (slot_alive(i, w)) continue;
+            if (!(w & PENDING) && (uint32_t)w != me) reclaim_owner((uint32_t)w, table[i].tag);
+            w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+            if ((uint32_t)w && slot_alive(i, w)) continue;
+        }
         uint32_t gen = (uint32_t)(w >> 32) & 0xFFFF;
         gen = gen % 0x7FFF + 1;   /* 1..0x7FFF: positive 32-bit values */
         uint64_t n = me | ((uint64_t)gen << 32);
-        if (!__atomic_compare_exchange_n(&table[i].word, &w, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { i--; continue; }   /* raced: look again */
+        if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { i--; continue; }   /* raced: look again */
+        __atomic_store_n(&table[i].tag, my_tag, __ATOMIC_RELEASE);
         __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
+        __atomic_store_n(&table[i].word, n, __ATOMIC_RELEASE);
         *index = i;
         return (HWND)(uintptr_t)((gen << 16) | ((uint32_t)i << 2));
     }
     return NULL;
+}
+
+/* our live window h whose slot was taken (and let go, or handed to us again by tt_xwin_alloc): the slot names
+ * it again, with its generation and thread, so other processes see it (the next allocation takes another) */
+void tt_xwin_heal(HWND h, uint32_t tid)
+{
+    int i = tt_xwin_index(h);
+    if (i <= 0 || i == RESERVED_DESKTOP || !table_ready()) return;
+    uint64_t n = (uint32_t)getpid() | ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32);
+    uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+    if (w == n && table[i].tag == my_tag) return;
+    if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   /* someone else's now: left to it */
+    __atomic_store_n(&table[i].tag, my_tag, __ATOMIC_RELEASE);
+    __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
+    __atomic_store_n(&table[i].word, n, __ATOMIC_RELEASE);
 }
 
 /* test hook: h's slot is free again (as after another pid namespace's process took it and let it go), and the
@@ -129,12 +252,24 @@ bool tt_xwin_test_steal(HWND h)
     __atomic_store_n(&steal_hint, i, __ATOMIC_RELEASE);
     return true;
 }
+/* test hook: what slot i says: [0] word, [1] tid | tag << 32; with set, they become these (slot 0: the header) */
+bool tt_xwin_test_slot(int i, uint64_t out[2], const uint64_t *set)
+{
+    if (i < 0 || i >= TT_XWIN_MAX || !table_ready()) return false;
+    if (set) { table[i].tid = (uint32_t)set[1]; table[i].tag = (uint32_t)(set[1] >> 32); __atomic_store_n(&table[i].word, set[0], __ATOMIC_RELEASE); }
+    out[0] = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+    out[1] = table[i].tid | ((uint64_t)table[i].tag << 32);
+    return true;
+}
+/* test hook: the table check a process makes when it opens the table, again (claim_table) */
+void tt_xwin_test_reclaim(void) { if (table_ready()) claim_table(tt_ns_cookie()); }
 
 void tt_xwin_free(HWND h)
 {
     int i = tt_xwin_index(h);
     if (i < 0 || !table_ready()) return;
     uint64_t w = ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32) | (uint32_t)getpid();
+    if (__atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE) != my_tag) return;   /* a dead namesake's */
     __atomic_compare_exchange_n(&table[i].word, &w, w & ~0xFFFFFFFFull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
@@ -144,7 +279,7 @@ pid_t tt_xwin_owner(HWND h, uint32_t *tid)
     if (i < 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     uint32_t pid = (uint32_t)w, gen = (uint32_t)(w >> 32) & 0xFFFF;
-    if (!pid || pid == (uint32_t)getpid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !pid_alive(pid)) return 0;
+    if (!pid || (w & PENDING) || pid == (uint32_t)getpid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !slot_alive(i, w)) return 0;
     if (tid) *tid = __atomic_load_n(&table[i].tid, __ATOMIC_ACQUIRE);
     return (pid_t)pid;
 }
@@ -169,60 +304,90 @@ bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n)
 /* ------------------------------------------------------------------ messages between processes */
 
 namespace {
-/* the calling thread's connections (a thread talks to few processes); busy: a request waits on it */
+/* the calling thread's connections (a thread talks to few processes); busy: a request waits on it.
+ * Free: pid 0 (fd 0 is a valid descriptor: a process started with stdin closed gets it) */
 struct xm_conn { pid_t pid; int fd; bool busy; };
 __thread xm_conn xm_conns[8];
 __thread unsigned xm_next;
+/* processes that did not answer (stopped, hung broker, a process of another sandbox): skipped for a
+ * while, so FindWindow, EnumWindows and broadcasts do not wait for them again and again (M4) */
+struct xm_bad { pid_t pid; uint64_t until; };
+xm_bad xm_bads[16];
+unsigned xm_bad_next;
+pthread_mutex_t xm_bad_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t xm_now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+bool xm_skipped(pid_t pid)
+{
+    uint64_t now = xm_now_ms();
+    tt::ScopedLock l(xm_bad_lock);
+    for (xm_bad &b : xm_bads) if (b.pid == pid && b.until > now) return true;
+    return false;
+}
+}
+void tt_xm_unreachable(pid_t pid)
+{
+    tt::ScopedLock l(xm_bad_lock);
+    xm_bad *slot = NULL;
+    for (xm_bad &b : xm_bads) if (b.pid == pid) slot = &b;
+    if (!slot) slot = &xm_bads[xm_bad_next++ % 16];
+    *slot = { pid, xm_now_ms() + 3000 };
 }
 
 int tt_xm_acquire(pid_t pid)
 {
-    for (xm_conn &c : xm_conns) if (c.pid == pid && c.fd > 0 && !c.busy) { c.busy = true; return c.fd; }
+    for (xm_conn &c : xm_conns) if (c.pid == pid && !c.busy) { c.busy = true; return c.fd; }
+    if (xm_skipped(pid)) return -1;
     int fd = tt_hbroker_window_messages(pid);
-    if (fd < 0) return -1;
+    if (fd < 0) { tt_xm_unreachable(pid); return -1; }
     xm_conn *slot = NULL;
-    for (xm_conn &c : xm_conns) if (c.fd <= 0) { slot = &c; break; }
+    for (xm_conn &c : xm_conns) if (!c.pid) { slot = &c; break; }
     for (unsigned k = 0; !slot && k < 8; k++) { xm_conn &c = xm_conns[xm_next++ % 8]; if (!c.busy) { close(c.fd); slot = &c; } }   /* an idle one goes */
     if (slot) { slot->pid = pid; slot->fd = fd; slot->busy = true; }
     return fd;   /* all busy (deep nesting): a connection for this request only */
 }
 void tt_xm_release(int fd, bool ok)
 {
-    for (xm_conn &c : xm_conns) if (c.fd == fd) {
+    for (xm_conn &c : xm_conns) if (c.pid && c.fd == fd) {
         c.busy = false;
-        if (!ok) { close(fd); c.fd = 0; c.pid = 0; }
+        if (!ok) { close(fd); c.fd = -1; c.pid = 0; }
         return;
     }
     close(fd);
 }
 void tt_xm_thread_exit(void)
 {
-    for (xm_conn &c : xm_conns) if (c.fd > 0) { close(c.fd); c.fd = 0; c.pid = 0; c.busy = false; }
+    for (xm_conn &c : xm_conns) if (c.pid) { close(c.fd); c.fd = -1; c.pid = 0; c.busy = false; }
 }
 void tt_xwin_pids(std::vector<pid_t> *out)
 {
     if (!table_ready()) return;
     uint32_t me = (uint32_t)getpid();
+    std::vector<std::pair<uint32_t, uint32_t>> dead;
     for (int i = 1; i < TT_XWIN_MAX; i++) {
-        uint32_t pid = (uint32_t)__atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-        if (!pid || pid == me) continue;
+        uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+        uint32_t pid = (uint32_t)w;
+        if (!pid || pid == me || (w & PENDING)) continue;
         bool seen = false;
         for (pid_t p : *out) if ((uint32_t)p == pid) { seen = true; break; }
-        if (!seen && pid_alive(pid)) out->push_back((pid_t)pid);
+        for (size_t k = 0; !seen && k < dead.size(); k++) seen = dead[k].first == pid && dead[k].second == table[i].tag;
+        if (seen) continue;   /* (a dead owner with thousands of slots is asked about once) */
+        if (slot_alive(i, w)) out->push_back((pid_t)pid);
+        else dead.push_back({ pid, table[i].tag });
     }
 }
 
-bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n)
+int tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool nonblock)
 {
+    if (n > TT_XM_MAX) return 0;
     tt_xm_hdr x = *h;
     x.len = (uint32_t)n; x.flags &= ~XMF_MEMFD;
     int mfd = -1;
     iovec v[2] = { { &x, sizeof x }, { (void *)data, 0 } };
     if (n > TT_XM_INLINE) {   /* too big for one packet: a memfd */
         mfd = memfd_create("titania-xmsg", MFD_CLOEXEC);
-        if (mfd < 0) return false;
+        if (mfd < 0) return 0;
         size_t done = 0;
-        while (done < n) { ssize_t k = write(mfd, (const char *)data + done, n - done); if (k < 0 && errno == EINTR) continue; if (k <= 0) { close(mfd); return false; } done += (size_t)k; }
+        while (done < n) { ssize_t k = write(mfd, (const char *)data + done, n - done); if (k < 0 && errno == EINTR) continue; if (k <= 0) { close(mfd); return 0; } done += (size_t)k; }
         x.flags |= XMF_MEMFD;
     } else v[1].iov_len = n;
     msghdr m = {}; m.msg_iov = v; m.msg_iovlen = 2;
@@ -234,67 +399,113 @@ bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n)
         memcpy(CMSG_DATA(c), &mfd, sizeof mfd);
     }
     ssize_t r;
-    do r = sendmsg(fd, &m, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
+    do r = sendmsg(fd, &m, MSG_NOSIGNAL | (nonblock ? MSG_DONTWAIT : 0)); while (r < 0 && errno == EINTR);
+    int e = errno;
     if (mfd >= 0) close(mfd);
-    return r == (ssize_t)(sizeof x + v[1].iov_len);
+    if (r < 0 && (e == EAGAIN || e == EWOULDBLOCK)) return -1;
+    return r == (ssize_t)(sizeof x + v[1].iov_len) ? 1 : 0;
 }
+bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n) { return tt_xm_send(fd, h, data, n, false) > 0; }
 
 bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
 {
-    out->resize(sizeof *h + TT_XM_INLINE);
-    iovec v = { out->data(), out->size() };
+    /* into a buffer that is not cleared first (bug: resizing the vector zero-filled 32 KiB per packet) */
+    size_t cap = sizeof *h + TT_XM_INLINE;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    out->clear();
+    if (!buf) return false;
+    iovec v = { buf, cap };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     char ctl[CMSG_SPACE(sizeof(int))];
     m.msg_control = ctl; m.msg_controllen = sizeof ctl;
     ssize_t r;
     do r = recvmsg(fd, &m, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
     int mfd = -1;
-    for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+    if (r >= 0) for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) { if (mfd >= 0) close(mfd); memcpy(&mfd, CMSG_DATA(c), sizeof mfd); }
-    if (r < (ssize_t)sizeof *h || (m.msg_flags & MSG_TRUNC)) { if (mfd >= 0) close(mfd); out->clear(); return false; }
-    memcpy(h, out->data(), sizeof *h);
-    if (h->flags & XMF_MEMFD) {
-        struct stat st;
-        if (mfd < 0 || fstat(mfd, &st) || (uint64_t)st.st_size != h->len) { if (mfd >= 0) close(mfd); out->clear(); return false; }
-        out->resize(h->len);
-        size_t done = 0;
-        while (done < h->len) { ssize_t k = pread(mfd, out->data() + done, h->len - done, (off_t)done); if (k < 0 && errno == EINTR) continue; if (k <= 0) break; done += (size_t)k; }
-        close(mfd);
-        if (done != h->len) { out->clear(); return false; }
-        h->flags &= ~XMF_MEMFD;
-        return true;
+    bool ok = false;
+    if (r >= (ssize_t)sizeof *h && !(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+        memcpy(h, buf, sizeof *h);
+        if (h->flags & XMF_MEMFD) {
+            /* the size is checked before anything is allocated: a sparse memfd of gigabytes costs the sender
+             * nothing (M1); the data is read, not mapped (a sender that shrinks it fails the request, no SIGBUS) */
+            struct stat st;
+            if (mfd >= 0 && (size_t)r == sizeof *h && h->len > TT_XM_INLINE && h->len <= TT_XM_MAX && !fstat(mfd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == h->len) {
+                out->resize(h->len);
+                size_t done = 0;
+                while (done < h->len) { ssize_t k = pread(mfd, out->data() + done, h->len - done, (off_t)done); if (k < 0 && errno == EINTR) continue; if (k <= 0) break; done += (size_t)k; }
+                ok = done == h->len;
+                h->flags &= ~XMF_MEMFD;
+            }
+        } else if ((size_t)r - sizeof *h == h->len) {
+            out->assign(buf + sizeof *h, buf + r);
+            ok = true;
+        }
     }
     if (mfd >= 0) close(mfd);
-    if ((size_t)r - sizeof *h != h->len) { out->clear(); return false; }
-    out->erase(out->begin(), out->begin() + sizeof *h);
-    out->resize(h->len);
-    return true;
+    free(buf);
+    if (!ok) out->clear();
+    return ok;
 }
 
-/* the owner's side: one native thread per connection, requests answered in order */
+/* the owner's side: one native thread per connection, requests answered in order. At most 64 connections
+ * per peer process and 512 in all (M7: each costs a thread; a peer that opens connections without end is
+ * refused beyond that) */
+namespace {
+struct xm_peer { pid_t pid; int n; };
+xm_peer xm_peers[64];
+int xm_live;
+pthread_mutex_t xm_peer_lock = PTHREAD_MUTEX_INITIALIZER;
+bool peer_take(pid_t pid)
+{
+    tt::ScopedLock l(xm_peer_lock);
+    if (xm_live >= TT_XM_MAX_CONNS) return false;
+    xm_peer *p = NULL, *free_ = NULL;
+    for (xm_peer &e : xm_peers) { if (e.n && e.pid == pid) p = &e; if (!e.n && !free_) free_ = &e; }
+    if (!p) { if (!free_) return false; p = free_; p->pid = pid; p->n = 0; }
+    if (p->n >= TT_XM_MAX_PEER_CONNS) return false;
+    p->n++; xm_live++;
+    return true;
+}
+void peer_drop(pid_t pid)
+{
+    tt::ScopedLock l(xm_peer_lock);
+    for (xm_peer &e : xm_peers) if (e.n && e.pid == pid) { e.n--; xm_live--; return; }
+}
+struct xm_arg { int sock; pid_t peer; };
+}
 static void *xm_thread(void *arg)
 {
-    int sock = (int)(intptr_t)arg;
+    xm_arg a = *(xm_arg *)arg; free(arg);
+    int sock = a.sock;
     pthread_setname_np(pthread_self(), "tt-xmsg");
     std::vector<uint8_t> in, out;
     tt_xm_hdr h;
     while (tt_xm_read(sock, &h, &in)) {
         tt_xm_hdr r = {}; r.op = h.op; r.hwnd = h.hwnd; r.msg = h.msg;
         out.clear();
-        tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock);
+        tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock, a.peer);
         if (r.op && !tt_xm_write(sock, &r, out.data(), out.size())) break;   /* op 0: answered already (by the window's thread) */
     }
     close(sock);
+    peer_drop(a.peer);
     return NULL;
 }
 bool tt_xwin_serve_messages(int sock)
 {
+    ucred cr = {}; socklen_t cl = sizeof cr;
+    if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || !peer_take(cr.pid)) return false;
+    xm_arg *a = (xm_arg *)malloc(sizeof *a);
+    if (!a) { peer_drop(cr.pid); return false; }
+    a->sock = sock; a->peer = cr.pid;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-    bool ok = pthread_create(&t, &at, xm_thread, (void *)(intptr_t)sock) == 0;
+    bool ok = pthread_create(&t, &at, xm_thread, a) == 0;
     pthread_attr_destroy(&at);
+    if (!ok) { free(a); peer_drop(cr.pid); }
     return ok;
 }
+int tt_xm_live_connections(void) { tt::ScopedLock l(xm_peer_lock); return xm_live; }
 
 /* ------------------------------------------------------------------ channel messages */
 
@@ -750,5 +961,86 @@ bool tt_xwin_serve_present(int sock, uint32_t hwnd)
     bool ok = pthread_create(&t, &at, channel_thread, c) == 0;
     pthread_attr_destroy(&at);
     if (!ok) delete c;
+    return ok;
+}
+
+/* ------------------------------------------------------------------ test hooks (user32 TitaniaXmTest) */
+namespace { std::vector<int> test_conns; pthread_mutex_t test_conns_lock = PTHREAD_MUTEX_INITIALIZER; }
+/* a packet of our own making to pid's broker connection: hdr + data (n bytes inline), or with memfd_size a
+ * memfd of that (sparse) size that claims hdr->len = memfd_size; the reply into rep/out. 1 replied, 0 no reply
+ * (closed), -1 no connection */
+int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms)
+{
+    int fd = tt_hbroker_window_messages(pid);
+    if (fd < 0) return -1;
+    tt_xm_hdr x = *hdr;
+    int mfd = -1;
+    iovec v[2] = { { &x, sizeof x }, { (void *)data, memfd_size ? 0 : n } };
+    msghdr m = {}; m.msg_iov = v; m.msg_iovlen = 2;
+    char ctl[CMSG_SPACE(sizeof(int))] = {};
+    if (memfd_size) {
+        mfd = memfd_create("titania-xmtest", MFD_CLOEXEC);
+        if (mfd < 0 || ftruncate(mfd, (off_t)memfd_size)) { if (mfd >= 0) close(mfd); close(fd); return -1; }
+        x.flags |= XMF_MEMFD; x.len = (uint32_t)memfd_size;
+        m.msg_control = ctl; m.msg_controllen = sizeof ctl;
+        cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &mfd, sizeof mfd);
+    } else x.len = (uint32_t)n;
+    ssize_t r = sendmsg(fd, &m, MSG_NOSIGNAL);
+    if (mfd >= 0) close(mfd);
+    int res = 0;
+    pollfd p = { fd, POLLIN, 0 };
+    if (r > 0 && poll(&p, 1, timeout_ms) > 0 && tt_xm_read(fd, rep, out)) res = 1;
+    close(fd);
+    return res;
+}
+/* count connections to pid that are served (an XM_LIST gets its answer), kept open; count 0 closes them all */
+int tt_xm_test_conns(pid_t pid, int count)
+{
+    tt::ScopedLock l(test_conns_lock);
+    if (!count) { for (int fd : test_conns) close(fd); test_conns.clear(); return 0; }
+    int ok = 0;
+    for (int i = 0; i < count; i++) {
+        int fd = tt_hbroker_window_messages(pid);
+        if (fd < 0) continue;
+        tt_xm_hdr q = {}, rep; q.op = XM_LIST; std::vector<uint8_t> out;
+        pollfd p = { fd, POLLIN, 0 };
+        if (tt_xm_write(fd, &q, NULL, 0) && poll(&p, 1, 2000) > 0 && tt_xm_read(fd, &rep, &out)) ok++;
+        test_conns.push_back(fd);
+    }
+    return ok;
+}
+/* `count` copies of a request to pid on one connection whose replies are never read (kept open); the number
+ * written */
+int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count)
+{
+    int fd = tt_hbroker_window_messages(pid);
+    if (fd < 0) return -1;
+    int k = 0, waits = 0;
+    while (k < count) {   /* (the owner takes them one at a time: a full socket is waited for, 2 s at most) */
+        int r = tt_xm_send(fd, hdr, NULL, 0, true);
+        if (r > 0) { k++; continue; }
+        if (r < 0 && ++waits < 2000) { usleep(1000); continue; }
+        break;
+    }
+    tt::ScopedLock l(test_conns_lock);
+    test_conns.push_back(fd);
+    return k;
+}
+/* the broker's socket of this process ("" without) */
+void tt_xm_test_broker_path(char *out, size_t n)
+{
+    snprintf(out, n, "%s/hb-%llx-%x-%llx", tt_rt_dir(), (unsigned long long)tt_pidns_id(), (unsigned)getpid(), (unsigned long long)tt_proc_start(getpid()));
+}
+/* can pid be reached at the old abstract address ("titania-hb-<pid>")? */
+bool tt_xm_test_abstract(pid_t pid)
+{
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s < 0) return false;
+    sockaddr_un a = {}; a.sun_family = AF_UNIX;
+    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "titania-hb-%d", (int)pid);
+    bool ok = !connect(s, (sockaddr *)&a, (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + n));
+    close(s);
     return ok;
 }

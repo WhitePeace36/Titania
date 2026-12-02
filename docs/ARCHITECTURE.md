@@ -553,12 +553,18 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   process; the global atom table (`GlobalAddAtom`, `NtAddAtom`) and the user atom table
   (`RegisterWindowMessage`, `RegisterClipboardFormat`) belong to the session, as on Windows: both
   live in `/dev/shm/titania-<uid>-atoms`, so every process (32- and 64-bit) gets the same value
-  for a name and DDE can pass atoms between processes. The lock word holds its owner's pid and is
-  taken over from a dead owner; entries are published by their first reference, so a killed
+  for a name and DDE can pass atoms between processes (per pid namespace, as the HWND table, with
+  its instance in the header: a dead namespace's lock word is cleared). The lock word holds its owner's
+  pid; whether that process lives is a byte lock it holds on the file for its lifetime (F_OFD_SETLK at
+  2^30 + pid; older builds hold none and count by pid, never a kernel thread's), and a dead owner's
+  word is taken over; entries are published by their first reference, so a killed
   process leaves no half-written atom.
 - **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
-  a session-wide table in `/dev/shm/titania-<uid>-hwnd-<pid namespace>` (index in the low word, generation in the
-  high word, owner pid and thread per slot), so an HWND names one window in every process and a
+  a session-wide table in `/dev/shm/titania-<uid>-hwnd` (`-pidns<inode>-hwnd` outside the first pid namespace;
+  none without a /proc of the namespace) (index in the low word, generation in the high word, owner pid, a tag of
+  its start time and thread per slot; slot 0 holds the namespace instance, boot id and pid 1's start time, and a
+  table inherited from a dead namespace with the same inode has its dead owners' slots freed when opened; the
+  first namespace removes the tables of namespaces that are gone), so an HWND names one window in every process and a
   stale handle never reaches the window that reused its slot. `IsWindow` and
   `GetWindowThreadProcessId` on another process's window read the table; `GetClientRect`,
   `GetWindowRect`, `ClientToScreen`, styles, visibility, `GetParent` and `MonitorFromWindow` ask
@@ -617,7 +623,8 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   the timeout, `SMTO_BLOCK`, `SMTO_NOTIMEOUTIFNOTHUNG` and `SMTO_ABORTIFHUNG` (hung: a sent message
   has waited 5 s in the receiver's queue); a sender that gives up abandons the message (state 2),
   which still runs unless it is a pointer message of the same process. `PostMessage`,
-  `SendNotifyMessage`, `SendMessageCallback` (sent synchronously, the callback queued as a reply)
+  `SendNotifyMessage`, `SendMessageCallback` (asynchronous: the reply is read by a watcher thread,
+  `tt-xwatch`, and the callback queued to the sender as a reply)
   and `HWND_BROADCAST` reach other processes' windows; Titania's internal message numbers are
   never accepted from another process. `GetClassName`/`GetWindowText(Length)` read the owner's
   stored strings without asking the window; `FindWindow(Ex)`, `EnumWindows`, `EnumThreadWindows`,
@@ -627,6 +634,16 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   queued), `ShowWindow(Async)`, `EnableWindow` and `SetWindowLong` (not the procedure or instance:
   `ERROR_ACCESS_DENIED`) on another process's window run on that window's thread (`XM_CALL`);
   `DestroyWindow` of another process's window fails with `ERROR_ACCESS_DENIED`, as on Windows. The
+  receiver checks every request itself (a client may write packets of its own): the restrictions above,
+  pointer messages posted or notified, a marshaled message without a well-formed payload (refused, the
+  address never read), `WM_TIMER` with a procedure (dropped; `DispatchMessage` calls only procedures of
+  this thread's timers), memfds above 64 MiB; `LB_GETTEXT`/`CB_GETLBTEXT` are sized by the receiver on
+  the window's thread (item data for boxes without strings). Replies of a window's thread never block
+  (a full socket: the connection thread sends it); at most 64 connections per peer process and 512 in
+  all; a process that does not answer within 200 ms (connection) or 1 s (lists) is skipped for 3 s.
+  The handle brokers listen in `$XDG_RUNTIME_DIR/titania` (else `/tmp/titania-<uid>`, 0700) as
+  `hb-<pid namespace>-<pid>-<start time>`. A process whose window is a child of another process's
+  window watches that process (pidfd) and destroys the child when it ends. The
   owner of a new parent in another process records its foreign child (`XC_CHILD_ADD`) for
   `EnumChildWindows`/`FindWindowEx` and destroys it with the parent. Measured (loaded 14-core host,
   best of runs): cross-process `SendMessage` round trip ~18 us. Not yet: showing an embedded

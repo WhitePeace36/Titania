@@ -1,8 +1,12 @@
 /*
  * The handle broker: DuplicateHandle into and out of other Titania processes.
  *
- * Every process listens on an abstract Unix socket named after its pid ("titania-hb-<pid>",
- * same-user peers only). A request carries an object the way handle inheritance does (a record
+ * Every process listens on a Unix socket in the user's runtime directory (tt_rt_dir:
+ * $XDG_RUNTIME_DIR/titania, else /tmp/titania-<uid>; 0700, ours, no symlink), named after the
+ * process's identity: its PID namespace, pid and start time ("hb-<ns>-<pid>-<start>", hex), so a
+ * pid of another sandbox or a reused pid never reaches it (bug: an abstract socket "titania-hb-<pid>"
+ * was shared by every PID namespace of the network namespace: two sandboxes' pid 2 collided, and the
+ * second one had no broker; it was reachable from any sandbox, too). Same-user peers only. A request carries an object the way handle inheritance does (a record
  * plus an fd, SCM_RIGHTS): PUT installs it as a new handle in the receiving process and returns
  * the value, GET exports one of the receiver's handles (optionally closing it), CLOSE closes one.
  * The listener is a native thread: it allocates handles and objects, which touch no TEB.
@@ -11,7 +15,12 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <string>
 
@@ -20,6 +29,11 @@ extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
 extern bool tt_xwin_serve_messages(int sock);
+const char *tt_rt_dir(void);
+uint64_t tt_proc_start(pid_t pid);
+bool tt_proc_alive(pid_t pid, uint64_t start);
+bool tt_pid_alive(pid_t pid);
+uint64_t tt_pidns_id(void);
 
 namespace {
 enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6 };
@@ -30,12 +44,35 @@ struct hb_msg {
     char path[1024];
 };
 
-socklen_t addr_of(pid_t pid, sockaddr_un *a)
+const char *rt_dir;   /* tt_rt_dir, "" when none is usable */
+pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
+/* a directory of ours for sockets: made 0700 when missing; refused when it is a symlink, someone
+ * else's, or open to others */
+bool usable_dir(const char *d)
+{
+    if (mkdir(d, 0700) && errno != EEXIST) return false;
+    int fd = open(d, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = !fstat(fd, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) && !faccessat(fd, ".", W_OK, 0);
+    close(fd);
+    return ok;
+}
+socklen_t addr_of(pid_t pid, uint64_t start, sockaddr_un *a)
 {
     memset(a, 0, sizeof *a);
     a->sun_family = AF_UNIX;
-    int n = snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "titania-hb-%d", (int)pid);   /* abstract: no file */
-    return (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + n);
+    const char *d = tt_rt_dir();
+    if (!*d || !start) return 0;
+    int n = snprintf(a->sun_path, sizeof a->sun_path, "%s/hb-%llx-%x-%llx", d, (unsigned long long)tt_pidns_id(), (unsigned)pid, (unsigned long long)start);
+    if (n <= 0 || n >= (int)sizeof a->sun_path) return 0;
+    return (socklen_t)(offsetof(sockaddr_un, sun_path) + n + 1);
+}
+void set_timeouts(int s, int ms)
+{
+    struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 bool send_msg(int s, const hb_msg &m, int fd)
 {
@@ -73,6 +110,7 @@ bool serve(int c)
 {
     ucred cr; socklen_t cl = sizeof cr;
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) return false;
+    set_timeouts(c, 1000);   /* the one listener thread: a client that sends nothing (or reads nothing) does not stop it */
     hb_msg m; int fd;
     if (!recv_msg(c, &m, &fd)) return false;
     hb_msg r = {}; r.op = m.op;
@@ -108,10 +146,12 @@ bool serve(int c)
         if (fd >= 0) close(fd);
         if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return false; }
         if (!send_msg(c, r, -1)) return false;
+        set_timeouts(c, 0);
         return tt_xwin_serve_present(c, m.handle);
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd);
         if (!send_msg(c, r, -1)) return false;
+        set_timeouts(c, 0);
         return tt_xwin_serve_messages(c);
     default: r.status = ERROR_INVALID_PARAMETER;
     }
@@ -133,32 +173,220 @@ void *listener(void *arg)
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL)
 {
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
+    uint64_t start = tt_proc_start(pid);
+    sockaddr_un a; socklen_t al = addr_of(pid, start, &a);
+    if (!al) return ERROR_INVALID_HANDLE;   /* gone, or no runtime directory */
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
-    sockaddr_un a; socklen_t al = addr_of(pid, &a);
-    /* a process we just created may not listen yet: retry while it exists */
+    /* windows are owned by processes that listen already: no waiting for one that never will (a stale or
+     * foreign table entry, a process of another sandbox), and a short limit for one that is stopped (M4:
+     * FindWindow, EnumWindows and broadcasts stalled 5 s per such process, or for good). A process we just
+     * created may not listen yet: the handle operations retry while it lives. */
+    bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG;
+    set_timeouts(s, win ? 200 : 5000);
     int tries = 0;
     while (connect(s, (sockaddr *)&a, al)) {
-        if (errno != ECONNREFUSED || kill(pid, 0) || ++tries > 500) { close(s); return ERROR_INVALID_HANDLE; }   /* not a Titania process (or gone) */
+        if (win || (errno != ECONNREFUSED && errno != ENOENT) || !tt_proc_alive(pid, start) || ++tries > 500) { close(s); return ERROR_INVALID_HANDLE; }
         usleep(10000);
     }
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
-    if (keep && ok && !reply->status) *keep = s; else close(s);
+    if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
     return ok ? reply->status : 109 /* ERROR_BROKEN_PIPE */;
 }
+}
+
+/* the directory for the brokers' sockets (see the top), "" when there is none */
+const char *tt_rt_dir(void)
+{
+    const char *d = __atomic_load_n(&rt_dir, __ATOMIC_ACQUIRE);
+    if (d) return d;
+    tt::ScopedLock l(rt_lock);
+    if (rt_dir) return rt_dir;
+    static char path[96];
+    const char *x = getenv("XDG_RUNTIME_DIR");
+    path[0] = 0;
+    if (x && x[0] == '/' && strlen(x) < 48) {
+        char base[64]; snprintf(base, sizeof base, "%s", x);
+        struct stat st;
+        if (!stat(base, &st) && st.st_uid == getuid()) { snprintf(path, sizeof path, "%s/titania", x); if (!usable_dir(path)) path[0] = 0; }
+    }
+    if (!path[0]) { snprintf(path, sizeof path, "/tmp/titania-%u", (unsigned)getuid()); if (!usable_dir(path)) path[0] = 0; }
+    if (!path[0]) tt_log("handle broker: no private runtime directory; no handles or windows across processes\n");
+    __atomic_store_n(&rt_dir, (const char *)path, __ATOMIC_RELEASE);
+    return path;
+}
+
+/* ------------------------------------------------------------------ process identity
+ * A process is its pid and its start time (/proc/<pid>/stat field 22, + 2; 1 when /proc is not
+ * this PID namespace's, 0 when the process is gone): a pid of another namespace or a reused pid is
+ * another process. Live ones are watched with a pidfd (one poll), cached. */
+namespace {
+int proc_mode;   /* 0 unknown, 1 /proc is ours, -1 it is not (kill() decides) */
+uint64_t read_start(pid_t pid)
+{
+    char p[48], buf[512];
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    if (strtol(buf, NULL, 10) != pid) return 0;
+    const char *q = strrchr(buf, ')');
+    if (!q) return 0;
+    q += 2;
+    if (*q == 'Z' || *q == 'X') return 0;   /* ended, not reaped yet */
+    for (int f = 3; f < 22 && q; f++) { q = strchr(q, ' '); if (q) q++; }
+    return q ? strtoull(q, NULL, 10) + 2 : 0;
+}
+bool proc_ours()
+{
+    int m = __atomic_load_n(&proc_mode, __ATOMIC_RELAXED);
+    if (!m) {
+        char buf[64]; ssize_t n = readlink("/proc/self", buf, sizeof buf - 1);
+        m = n > 0 && (buf[n] = 0, strtol(buf, NULL, 10) == getpid()) ? 1 : -1;
+        __atomic_store_n(&proc_mode, m, __ATOMIC_RELAXED);
+    }
+    return m > 0;
+}
+struct pcache { pid_t pid; uint64_t start; int pidfd; bool dead; };
+pcache pc[128];
+unsigned pc_next;
+pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t self_start;
+}
+uint64_t tt_proc_start(pid_t pid)
+{
+    if (pid <= 0) return 0;
+    if (!proc_ours()) return tt_pid_alive(pid) ? 1 : 0;
+    if (pid == getpid()) {
+        uint64_t s = __atomic_load_n(&self_start, __ATOMIC_RELAXED);
+        if (!s) { s = read_start(pid); __atomic_store_n(&self_start, s, __ATOMIC_RELAXED); }
+        return s;
+    }
+    return read_start(pid);
+}
+/* tag: the low bits of a start time with the top bit set (never 0), what 32-bit table slots keep */
+uint32_t tt_proc_tag(uint64_t start) { return start ? ((uint32_t)start | 0x80000000u) : 0; }
+static bool alive_as(pid_t pid, uint64_t want, bool tag)
+{
+    if (pid <= 0 || !want) return false;
+    if (!proc_ours()) return (tag ? want == tt_proc_tag(1) : want == 1) && tt_pid_alive(pid);
+    auto same = [&](uint64_t st) { return st && (tag ? tt_proc_tag(st) == (uint32_t)want : st == want); };
+    if (pid == getpid()) return same(tt_proc_start(pid));
+    tt::ScopedLock l(pc_lock);
+    for (pcache &c : pc) {
+        if (c.pid != pid || !same(c.start)) continue;
+        if (c.dead) return false;
+        if (c.pidfd < 0) break;   /* no pidfd: ask /proc again */
+        pollfd p = { c.pidfd, POLLIN, 0 };
+        if (poll(&p, 1, 0) > 0) { close(c.pidfd); c.pidfd = -1; c.dead = true; return false; }   /* it exited */
+        return true;
+    }
+    uint64_t st = read_start(pid);
+    bool alive = same(st);
+    int fd = -1;
+#ifdef SYS_pidfd_open
+    if (alive) {
+        fd = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (read_start(pid) != st) { close(fd); fd = -1; alive = false; } }   /* the pid was reused meanwhile */
+    }
+#endif
+    if (!alive) return false;   /* (a dead identity is not cached: nothing to watch) */
+    pcache *slot = NULL;
+    for (pcache &c : pc) if (c.pid == pid && c.start == st) { slot = &c; break; }
+    if (!slot) { slot = &pc[pc_next++ % 128]; if (slot->pid && slot->pidfd >= 0) close(slot->pidfd); }
+    *slot = { pid, st, fd, false };
+    return true;
+}
+bool tt_proc_alive(pid_t pid, uint64_t start) { return alive_as(pid, start, false); }
+bool tt_proc_alive_tag(pid_t pid, uint32_t tag) { return alive_as(pid, tag, true); }
+/* a pid alone (tables of older builds, a slot being taken): a process we may signal that is no kernel
+ * thread. EPERM is not "alive" in tables of one user's processes, nor is a kernel thread: "pid 3" of a
+ * sandbox is one outside it, and its slots were held for good. */
+bool tt_pid_alive(pid_t pid)
+{
+    if (pid <= 0 || kill(pid, 0)) return false;
+    if (!proc_ours()) return true;
+    char p[48], buf[512];
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    const char *q = strrchr(buf, ')');
+    if (!q || q[1] != ' ' || q[2] == 'Z' || q[2] == 'X') return false;
+    q += 2;
+    for (int f = 3; f < 9 && q; f++) { q = strchr(q, ' '); if (q) q++; }   /* field 9: flags */
+    return q && !(strtoull(q, NULL, 10) & 0x00200000 /* PF_KTHREAD */);
+}
+/* This PID namespace's instance: the boot and the start time of its pid 1. Namespace inodes are reused
+ * (40 sandboxes in a row had 5 of them), so tables named by one carry this to tell a dead namesake's
+ * contents. 0: unknown (no /proc of this namespace). */
+uint64_t tt_ns_cookie(void)
+{
+    static uint64_t cookie;
+    uint64_t c = __atomic_load_n(&cookie, __ATOMIC_RELAXED);
+    if (c) return c;
+    if (!proc_ours()) return 0;
+    uint64_t st1 = read_start(1);
+    char boot[64] = "";
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t n = read(fd, boot, sizeof boot - 1); if (n > 0) boot[n] = 0; close(fd); }
+    if (!st1 || !boot[0]) return 0;
+    c = 0xcbf29ce484222325ull;
+    for (const char *q = boot; *q; q++) { c ^= (uint8_t)*q; c *= 0x100000001b3ull; }
+    for (int i = 0; i < 8; i++) { c ^= (uint8_t)(st1 >> (8 * i)); c *= 0x100000001b3ull; }
+    if (c == 0 || c == ~0ull) c = 2;
+    __atomic_store_n(&cookie, c, __ATOMIC_RELAXED);
+    return c;
+}
+/* the PID namespace (its nsfs inode), 0 when unknown */
+uint64_t tt_pidns_id(void)
+{
+    static uint64_t id;
+    uint64_t v = __atomic_load_n(&id, __ATOMIC_RELAXED);
+    if (v) return v;
+    struct stat st;
+    v = !stat("/proc/self/ns/pid", &st) ? (uint64_t)st.st_ino : 1;
+    __atomic_store_n(&id, v, __ATOMIC_RELAXED);
+    return v;
 }
 
 /* started early in every process, before the parent can duplicate anything into it */
 void tt_hbroker_start(void)
 {
+    pid_t me = getpid();
+    sockaddr_un a; socklen_t al = addr_of(me, tt_proc_start(me), &a);
+    if (!al) return;
+    /* sockets of processes of this namespace that ended without removing theirs */
+    if (DIR *d = opendir(tt_rt_dir())) {
+        char pre[40]; int pl = snprintf(pre, sizeof pre, "hb-%llx-", (unsigned long long)tt_pidns_id());
+        while (struct dirent *e = readdir(d)) {
+            if (strncmp(e->d_name, pre, (size_t)pl)) continue;
+            unsigned pid; unsigned long long st;
+            if (sscanf(e->d_name + pl, "%x-%llx", &pid, &st) == 2 && !tt_proc_alive((pid_t)pid, st)) unlinkat(dirfd(d), e->d_name, 0);
+        }
+        closedir(d);
+    }
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return;
-    sockaddr_un a; socklen_t al = addr_of(getpid(), &a);
-    if (bind(s, (sockaddr *)&a, al) || listen(s, 16)) { close(s); return; }
+    unlink(a.sun_path);   /* the name is this process's alone: a file there is a dead namesake's */
+    if (bind(s, (sockaddr *)&a, al) || listen(s, 64)) { tt_log("handle broker: %s: %s\n", a.sun_path, strerror(errno)); close(s); return; }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
     if (pthread_create(&t, &at, listener, (void *)(intptr_t)s)) close(s);
     pthread_attr_destroy(&at);
+}
+/* the broker's socket goes with the process (a normal exit; others are swept by the next start) */
+void tt_hbroker_stop(void)
+{
+    pid_t me = getpid();
+    sockaddr_un a;
+    if (addr_of(me, tt_proc_start(me), &a)) unlink(a.sun_path);
 }
 
 /* one of our handles into another process; the new value there, or 0 with *err */

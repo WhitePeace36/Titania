@@ -16,8 +16,11 @@
 #include <ctype.h>
 #include <array>
 #include <sys/syscall.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <poll.h>
 #include <algorithm>
@@ -139,7 +142,8 @@ typedef struct { ULONG_PTR dwData; DWORD cbData; void *lpData; } COPYDATASTRUCT_
 typedef struct { RECT rgrc[3]; void *lppos_; } NCCALCSIZE_PARAMS_;   /* lppos: a WINDOWPOS * */
 typedef void (WINAPI *SENDASYNCPROC_)(HWND, UINT, ULONG_PTR, LRESULT);
 /* done: 0 pending, 1 handled (result valid), 2 abandoned by a SENT_WAIT sender that stopped waiting
- * (timeout, the receiver ended): whoever moves it on second frees it. A SENT_WAIT without a sender
+ * (timeout, the receiver ended): whoever moves it on second frees it; 4 dropped unhandled by the receiving
+ * thread's end (its queue went): the waiter frees it. A SENT_WAIT without a sender
  * comes from another process (tt_user_xm_serve's native thread waits on `done` itself). run: an
  * operation to run on the window's thread instead of its procedure (another process's SetParent,
  * SetWindowPos, ...). Marshaled data of another process lives in the same allocation. */
@@ -150,7 +154,11 @@ typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result
                          uint64_t queued_ms;   /* when it was queued (a thread whose oldest one waits 5 s is hung) */
                          uint64_t arg[2];
                          int xsock;            /* another process's SEND/CALL: its connection, + 1 (the receiving thread answers on it) */
-                         uint8_t xkind; uint32_t xcap; } tt_sent;
+                         uint8_t xkind; uint32_t xcap;
+                         volatile uint8_t started;   /* the receiving thread runs it: a window it destroys meanwhile does not end the wait */
+                         void *xbuf;           /* LB_GETTEXT / CB_GETLBTEXT of another process: the text the receiver made (malloc) */
+                         void *xpend; size_t xpend_n;   /* the reply the receiving thread could not send (the socket was full): its connection thread sends it */
+                       } tt_sent;
 struct tt_msgq {
     pthread_mutex_t lock;
     MSG ring[QMAX];
@@ -167,7 +175,7 @@ struct tt_msgq {
     tt_thread *owner;
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
     int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
-    int xwait_fd;              /* eventfd (0: none yet): wakes the thread while it waits for another process's reply */
+    int xwait_fd1;             /* eventfd + 1 (0: none yet; fd 0 is valid): wakes the thread while it waits for another process's reply */
     int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
 };
 
@@ -759,7 +767,7 @@ static bool queue_sent(tt_thread *t, tt_sent *s)
     pthread_mutex_unlock(&q->lock);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_SENDMESSAGE_, __ATOMIC_RELEASE);
     tt_thread_wake(t);
-    if (__atomic_load_n(&q->xwaiting, __ATOMIC_SEQ_CST)) { uint64_t one = 1; ssize_t k = write(q->xwait_fd, &one, sizeof one); (void)k; }   /* it waits for another process */
+    if (__atomic_load_n(&q->xwaiting, __ATOMIC_SEQ_CST)) { uint64_t one = 1; ssize_t k = write(q->xwait_fd1 - 1, &one, sizeof one); (void)k; }   /* it waits for another process */
     return true;
 }
 /* the receiving thread is hung (SMTO_ABORTIFHUNG, IsHungAppWindow): a message sent to it has waited 5 s */
@@ -782,7 +790,7 @@ static void sent_finish(tt_sent *s)
 {
     int z = 0;
     if (!s->sender && s->xsock) {
-        if (!__atomic_compare_exchange_n(&s->done, &z, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s); return; }   /* abandoned */
+        if (!__atomic_compare_exchange_n(&s->done, &z, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s->xbuf); free(s); return; }   /* abandoned */
         xm_answer(s);
         __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
         tt_futex_wake((uint32_t *)&s->done, 1);
@@ -799,7 +807,7 @@ static bool sent_abandon(tt_sent *s)   /* false: it was handled meanwhile (the r
     return __atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 static void process_sent(struct tt_msgq *q);
-static bool pointer_message(UINT m);
+static bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
 static bool xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async);
 static void xchild_note(HWND parent, HWND child, bool add);
 static bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
@@ -834,7 +842,8 @@ static bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, 
     if (!queue_sent(w->thread, s)) { free(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;
     int gave_up = 0;   /* 1 timeout, 2 the receiver went away */
-    while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
+    int d;
+    while (!(d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE))) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         struct tt_msgq *mq = (flags & SMTO_BLOCK_) ? NULL : __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);   /* made by whoever sends to us first */
         if (mq && mq != &dead_queue && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); continue; }
@@ -843,11 +852,20 @@ static bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, 
         if (timeout != XM_NO_TIMEOUT) {
             uint64_t el = tt_tick_ms() - start;
             if (el >= timeout && !((flags & SMTO_NOTIMEOUTIFNOTHUNG_) && !thread_hung(w->thread))) { gave_up = 1; break; }
-            if (el < timeout && (long)(timeout - el) * 1000000L < wait_ns) wait_ns = (long)(timeout - el) * 1000000L;
+            /* in milliseconds first: (long)(ms * 1000000) overflowed a 32-bit long from 2148 ms on (L1), and a
+             * negative wait made the sender spin on a core until about 2 s before the timeout */
+            if (el < timeout && timeout - el < 5) wait_ns = (long)(timeout - el) * 1000000L;
         }
         struct timespec ts = { 0, wait_ns };
         tt_futex_wait(&me->wake_seq, seq, &ts);
-        if (w->destroyed || w->thread->finished) { gave_up = 2; break; }
+        /* a handler that destroys its own window and goes on (WM_CLOSE, a "quit" message) still answers: only
+         * a message not started yet is given up with its window (M5: the result was lost) */
+        if ((w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished) { gave_up = 2; break; }
+    }
+    if (d == 4 || (gave_up && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 4)) {   /* dropped with the receiving thread's queue */
+        free(s);
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
     }
     if (gave_up && sent_abandon(s)) {   /* the receiver frees it when (if ever) it gets to it */
         tt_set_last_error(gave_up == 1 ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_WINDOW_HANDLE);
@@ -886,8 +904,9 @@ static void process_sent(struct tt_msgq *q)
         /* a sender that gave up (timeout): Windows still runs the message. Not one of this process
          * whose parameters point at memory: the sender's buffers may be gone (another process's are
          * copies in s) */
-        if (s->kind == SENT_WAIT && s->sender && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2 && pointer_message(s->msg)) { free(s); continue; }
+        if (s->kind == SENT_WAIT && s->sender && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2 && pointer_message(s->msg, s->w, s->l)) { free(s); continue; }
         tt_window *sw = tt_window_get(s->hwnd);
+        __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         if (s->run) s->result = sw ? s->run(s) : 0;
         else if (!sw) s->result = 0;   /* destroyed meanwhile */
         else s->result = s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND) : call_wndproc(sw, s->msg, s->w, s->l);
@@ -1395,7 +1414,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     /* never an index a live window of ours holds (its slot was taken from us: another process thought we had
      * gone, or a window made while the table was full has it): replacing it lost that window. The slot stays
      * ours, the next one is taken. */
-    for (int tries = 0; hwnd && windows[idx] && tries < 64; tries++) hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);
+    for (int tries = 0; hwnd && windows[idx] && tries < 64; tries++) {
+        tt_xwin_heal(windows[idx]->hwnd, (uint32_t)windows[idx]->thread->tid);   /* the slot names that window again */
+        hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);
+    }
     if (hwnd && windows[idx]) hwnd = NULL;
     if (!hwnd) {   /* no shared table: unique in this process */
         idx = -1;
@@ -1919,6 +1941,7 @@ static WINAPI HWND tt_GetAncestor(HWND h, UINT f)
 }
 static bool foreign(HWND h, tt_xwin_info *i);
 static WINAPI HWND tt_GetDesktopWindow(void);
+static void xwatch_parent(pid_t pid);
 /* SetParent across processes (a browser's window embedded in its host's, WebView2, CEF): the window's own
  * thread re-parents it (another process's window: asked through its owner), and the new parent's
  * process learns of its child there (XC_CHILD_ADD: EnumChildWindows, FindWindowEx, destruction with
@@ -1930,7 +1953,7 @@ static WINAPI HWND tt_SetParent(HWND h, HWND p)
         LRESULT r = 0;
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         if (p && p != tt_GetDesktopWindow() && p != HWND_MESSAGE && !tt_window_get(p) && !tt_xwin_owner(p, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-        if (!xcall(h, XC_SETPARENT, (uint64_t)(uintptr_t)p, 0, 0, 0, &r, false)) return NULL;
+        if (!xcall(h, XC_SETPARENT, (uint64_t)(int64_t)(intptr_t)p, 0, 0, 0, &r, false)) return NULL;   /* HWND_MESSAGE is -3 in every process */
         if (!r) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (HWND)r;
     }
@@ -1947,7 +1970,10 @@ static WINAPI HWND tt_SetParent(HWND h, HWND p)
     if (pw) w->dpi_ctx = pw->dpi_ctx;
     if (o != w->parent) {   /* the other processes involved learn of it */
         if (o && !tt_window_get(o) && tt_xwin_owner(o, NULL)) xcall(o, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
-        if (w->parent && !pw && p != HWND_MESSAGE) xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
+        if (w->parent && !pw && p != HWND_MESSAGE) {
+            xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
+            if (pid_t pp = tt_xwin_owner(p, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
+        }
     }
     return o ? o : tt_GetDesktopWindow();   /* a top-level window's parent is the desktop */
 }
@@ -2671,52 +2697,87 @@ static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 2); }
 static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, m, w, l); }
-/* messages below WM_USER whose parameters point at memory: the asynchronous senders refuse them for
- * other threads (ERROR_MESSAGE_SYNC_ONLY), as the pointed-at data would be gone */
-static bool pointer_message(UINT m)
+/* Windows' set of messages below WM_USER whose parameters point at memory (Wine: message_pointer_flags).
+ * PostMessage, SendNotifyMessage and SendMessageCallback refuse them for other threads and processes
+ * (ERROR_MESSAGE_SYNC_ONLY): the pointed-at data would be gone or in another process. Between processes,
+ * SendMessage marshals them or refuses them (xm_kind): nothing known to carry a pointer goes raw (M2: the
+ * list box, combo box, edit and scroll bar messages with a RECT, array or range went raw, and the
+ * receiver's control wrote through the sender's address; the LB_/CB_/EM_ string messages could be posted).
+ * WM_SETTINGCHANGE / WM_DEVMODECHANGE carry one only when lParam is set, WM_DEVICECHANGE only with 0x8000
+ * in wParam (a DEV_BROADCAST_HDR). WM_USER and up (and WM_NOTIFY when sent) go as they are, as on Windows. */
+static bool pointer_message(UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
-    case 0x0001: case 0x000C: case 0x000D: case 0x0024: case 0x002B: case 0x002C: case 0x002D: case 0x0039: case 0x0046:
-    case 0x0047: case 0x004A: case 0x004E: case 0x0053: case 0x007C: case 0x007D: case 0x0081: case 0x0083: case 0x0210:
-        return true;   /* CREATE, SETTEXT, GETTEXT, GETMINMAXINFO, DRAW/MEASURE/DELETE/COMPAREITEM, WINDOWPOSCHANGING/ED,
-                        * COPYDATA, NOTIFY, HELP, STYLECHANGING/ED, NCCREATE, NCCALCSIZE, PARENTNOTIFY */
+    case 0x0001: case 0x000C: case 0x000D: case 0x0024: case 0x002B: case 0x002C: case 0x002D: case 0x0039:   /* CREATE, SET/GETTEXT, GETMINMAXINFO, DRAW/MEASURE/DELETE/COMPAREITEM */
+    case 0x0046: case 0x0047: case 0x004A: case 0x004E: case 0x0053: case 0x007C: case 0x007D:                /* WINDOWPOSCHANGING/ED, COPYDATA, NOTIFY, HELP, STYLECHANGING/ED */
+    case 0x0081: case 0x0083: case 0x0087:                                                                    /* NCCREATE, NCCALCSIZE, GETDLGCODE (a MSG) */
+    case 0x00B0: case 0x00B2: case 0x00B3: case 0x00B4: case 0x00C2: case 0x00C4: case 0x00CB:                /* EM_GETSEL, GET/SETRECT(NP), REPLACESEL, GETLINE, SETTABSTOPS */
+    case 0x00E3: case 0x00E9: case 0x00EA: case 0x00EB:                                                       /* SBM_GETRANGE, SET/GETSCROLLINFO, GETSCROLLBARINFO */
+    case 0x0140: case 0x0143: case 0x0145: case 0x0148: case 0x014A: case 0x014C: case 0x014D: case 0x0152: case 0x0158:
+        /* CB_GETEDITSEL, ADDSTRING, DIR, GETLBTEXT, INSERTSTRING, FINDSTRING, SELECTSTRING, GETDROPPEDCONTROLRECT, FINDSTRINGEXACT */
+    case 0x0180: case 0x0181: case 0x0189: case 0x018C: case 0x018D: case 0x018F:                             /* LB_ADDSTRING, INSERTSTRING, GETTEXT, SELECTSTRING, DIR, FINDSTRING */
+    case 0x0191: case 0x0192: case 0x0196: case 0x0198: case 0x01A2:                                          /* LB_GETSELITEMS, SETTABSTOPS, ADDFILE, GETITEMRECT, FINDSTRINGEXACT */
+    case 0x0213: case 0x0214: case 0x0216:                                                                    /* NEXTMENU, SIZING, MOVING */
+    case 0x0220: case 0x0229: case 0x022A: case 0x022B: case 0x022D: case 0x022E: case 0x022F:                /* MDICREATE, MDIGETACTIVE, DROPOBJECT, QUERYDROPOBJECT, DRAGLOOP/SELECT/MOVE */
+    case 0x030C:                                                                                              /* ASKCBFORMATNAME */
+        return true;
+    case 0x001A: case 0x001B: return lp != 0;   /* WM_SETTINGCHANGE, WM_DEVMODECHANGE */
+    case 0x0219: return (wp & 0x8000) != 0;     /* WM_DEVICECHANGE */
     }
     return false;
 }
 /* ------------------------------------------------------------------ messages to other processes' windows
- * Windows marshals the parameters of the system messages that point at memory (text, WM_COPYDATA,
- * WINDOWPOS, ...) between processes; everything else goes as it is (WM_USER and up, WM_NOTIFY). The
- * marshaled kinds below are copied into the receiver's process (strings as UTF-16: the receiver gets a W
- * message and its own A/W translation runs there), and what the receiver writes comes back. */
-enum { MK_RAW, MK_STR_IN, MK_STR_OPT, MK_TEXT_OUT, MK_LBTEXT_OUT, MK_EMLINE, MK_COPYDATA, MK_WINDOWPOS, MK_MINMAX,
-       MK_STYLE, MK_NCCALC, MK_RECT_IN, MK_RECT_OUT, MK_GETSEL, MK_REFUSE };
-static int xm_kind(UINT m)
+ * Windows marshals the parameters of the system messages that point at memory between processes; the
+ * kinds below are copied into the receiver's process (strings as UTF-16: the receiver gets a W message and
+ * its own A/W translation runs there), and what the receiver writes comes back. The receiver checks every
+ * request itself (a client may write packets of its own): a marshaled kind with a parameter set comes with
+ * a well-formed payload or is refused, and lParam / wParam there are the receiver's own copies. */
+enum { MK_RAW, MK_STR_IN, MK_STR_OPT, MK_TEXT_OUT, MK_LBTEXT_OUT, MK_EMLINE, MK_COPYDATA, MK_WINDOWPOS, MK_FIXED,
+       MK_NCCALC, MK_GETSEL, MK_ARRAY_IN, MK_ARRAY_OUT, MK_MSG_IN, MK_DEVBCAST, MK_REFUSE };
+/* MK_FIXED: a structure of the same layout for 32- and 64-bit processes; its size, | XF_OUT when the
+ * receiver's changes go back (never into a structure the sender passed as input: it may be read-only) */
+enum { XF_OUT = 0x10000 };
+static int xm_kind(UINT m, WPARAM wp, uint32_t *fixed)
 {
+    *fixed = 0;
     switch (m) {
-    case 0x000C: return MK_STR_IN;                     /* WM_SETTEXT */
-    case 0x001A: case 0x001B: return MK_STR_OPT;       /* WM_SETTINGCHANGE, WM_DEVMODECHANGE (lParam may be NULL) */
+    case 0x000C:                                       /* WM_SETTEXT */
     case 0x00C2:                                       /* EM_REPLACESEL */
     case 0x0143: case 0x0145: case 0x014A: case 0x014C: case 0x014D: case 0x0158:   /* CB_ADDSTRING, DIR, INSERTSTRING, FINDSTRING, SELECTSTRING, FINDSTRINGEXACT */
-    case 0x0180: case 0x0181: case 0x018C: case 0x018D: case 0x018F: case 0x01A2:   /* LB_ADDSTRING, INSERTSTRING, SELECTSTRING, DIR, FINDSTRING, FINDSTRINGEXACT */
+    case 0x0180: case 0x0181: case 0x018C: case 0x018D: case 0x018F: case 0x0196: case 0x01A2:   /* LB_ADDSTRING, INSERTSTRING, SELECTSTRING, DIR, FINDSTRING, ADDFILE, FINDSTRINGEXACT */
         return MK_STR_IN;
-    case 0x000D: return MK_TEXT_OUT;                   /* WM_GETTEXT */
+    case 0x001A: case 0x001B: return MK_STR_OPT;       /* WM_SETTINGCHANGE, WM_DEVMODECHANGE */
+    case 0x000D: case 0x030C: return MK_TEXT_OUT;      /* WM_GETTEXT, WM_ASKCBFORMATNAME: wParam = the buffer's size */
     case 0x0189: case 0x0148: return MK_LBTEXT_OUT;    /* LB_GETTEXT, CB_GETLBTEXT */
     case 0x00C4: return MK_EMLINE;                     /* EM_GETLINE */
     case 0x004A: return MK_COPYDATA;
     case 0x0046: case 0x0047: return MK_WINDOWPOS;     /* WM_WINDOWPOSCHANGING/ED */
-    case 0x0024: return MK_MINMAX;                     /* WM_GETMINMAXINFO */
-    case 0x007C: case 0x007D: return MK_STYLE;         /* WM_STYLECHANGING/ED */
+    case 0x0024: *fixed = 40 | XF_OUT; return MK_FIXED;   /* WM_GETMINMAXINFO */
+    case 0x007C: *fixed = 8 | XF_OUT; return MK_FIXED;    /* WM_STYLECHANGING */
+    case 0x007D: *fixed = 8; return MK_FIXED;             /* WM_STYLECHANGED */
+    case 0x00B3: case 0x00B4: *fixed = 16; return MK_FIXED;   /* EM_SETRECT, EM_SETRECTNP */
+    case 0x00B2: case 0x0198: case 0x0152: case 0x0214: case 0x0216: *fixed = 16 | XF_OUT; return MK_FIXED;   /* EM_GETRECT, LB_GETITEMRECT, CB_GETDROPPEDCONTROLRECT, WM_SIZING, WM_MOVING */
+    case 0x00E9: *fixed = 28; return MK_FIXED;            /* SBM_SETSCROLLINFO */
+    case 0x00EA: *fixed = 28 | XF_OUT; return MK_FIXED;   /* SBM_GETSCROLLINFO (cbSize and fMask in) */
+    case 0x00EB: *fixed = 60 | XF_OUT; return MK_FIXED;   /* SBM_GETSCROLLBARINFO */
     case 0x0083: return MK_NCCALC;
-    case 0x00B3: case 0x00B4: return MK_RECT_IN;       /* EM_SETRECT, EM_SETRECTNP */
-    case 0x00B2: return MK_RECT_OUT;                   /* EM_GETRECT */
-    case 0x00B0: return MK_GETSEL;                     /* EM_GETSEL */
-    /* pointers to structures nobody sends to another process (creation, owner-drawn items, help):
-     * refused instead of handing the receiver an address of ours */
+    case 0x00B0: case 0x0140: case 0x00E3: case 0x0229: return MK_GETSEL;   /* EM_GETSEL, CB_GETEDITSEL, SBM_GETRANGE, WM_MDIGETACTIVE (lParam only): two optional DWORDs out */
+    case 0x00CB: case 0x0192: return MK_ARRAY_IN;      /* EM_SETTABSTOPS, LB_SETTABSTOPS: wParam INTs */
+    case 0x0191: return MK_ARRAY_OUT;                  /* LB_GETSELITEMS: up to wParam INTs back */
+    case 0x0087: return MK_MSG_IN;                     /* WM_GETDLGCODE: a MSG or NULL */
+    case 0x0219: return (wp & 0x8000) ? MK_DEVBCAST : MK_RAW;   /* WM_DEVICECHANGE: a DEV_BROADCAST_HDR (dbch_size bytes) */
+    /* structures with pointer-sized members or pointers inside (creation, owner-drawn items, help, MDI
+     * creation, menus, drag and drop of the 16-bit days): refused instead of handing the receiver an
+     * address of ours */
     case 0x0001: case 0x0081: case 0x002B: case 0x002C: case 0x002D: case 0x0039: case 0x0053:
+    case 0x0213: case 0x0220: case 0x022A: case 0x022B: case 0x022D: case 0x022E: case 0x022F:
         return MK_REFUSE;
     }
     return MK_RAW;
 }
+#define XM_MAX_CHARS (TT_XM_MAX / 2 - 2)   /* the largest text buffer a request may ask for */
+#define XMF_ITEMDATA (1u << 29)            /* reply of LB_GETTEXT / CB_GETLBTEXT: the item data (8 bytes), not text */
+struct xm_msgw { uint32_t hwnd, message; uint64_t wp, lp; uint32_t time; int32_t x, y, pad; };   /* MSG, one layout for 32/64 */
 /* list and combo boxes that keep no strings take item data in the string messages (owner-drawn
  * without LBS_/CBS_HASSTRINGS): the value goes as it is */
 static bool xm_item_data(HWND h, UINT m)
@@ -2768,11 +2829,11 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
     if (!(flags & SMTO_BLOCK_)) {
         mq = queue_of(me);
         if (mq == &dead_queue) mq = NULL;
-        else if (!__atomic_load_n(&mq->xwait_fd, __ATOMIC_ACQUIRE)) {
+        else if (!__atomic_load_n(&mq->xwait_fd1, __ATOMIC_ACQUIRE)) {
             int e = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
             int z = 0;
-            if (e > 0 && !__atomic_compare_exchange_n(&mq->xwait_fd, &z, e, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) close(e);
-            if (e <= 0) mq = NULL;   /* (fd 0 is never ours here) */
+            if (e >= 0 && !__atomic_compare_exchange_n(&mq->xwait_fd1, &z, e + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) close(e);
+            if (e < 0) mq = NULL;
         }
     }
     uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;
@@ -2786,10 +2847,10 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
             if (el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); break; }
             to = (int)(timeout - el);
         }
-        pollfd p[2] = { { fd, POLLIN, 0 }, { mq ? mq->xwait_fd : -1, POLLIN, 0 } };
+        pollfd p[2] = { { fd, POLLIN, 0 }, { mq ? mq->xwait_fd1 - 1 : -1, POLLIN, 0 } };
         int k = poll(p, mq ? 2 : 1, to);
         if (k < 0 && errno != EINTR) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); break; }
-        if (k > 0 && (p[1].revents & POLLIN)) { uint64_t v; ssize_t r = read(mq->xwait_fd, &v, sizeof v); (void)r; }
+        if (k > 0 && (p[1].revents & POLLIN)) { uint64_t v; ssize_t r = read(mq->xwait_fd1 - 1, &v, sizeof v); (void)r; }
         if (k > 0 && p[0].revents) {
             ok = tt_xm_read(fd, rep, out);
             if (!ok) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);   /* the owner ended meanwhile */
@@ -2824,53 +2885,76 @@ static bool xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hd
 static bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res)
 {
     bool ansi = from == 1;
-    int kind = xm_kind(m);
+    uint32_t fixed;
+    int kind = xm_kind(m, wp, &fixed);
     if (kind == MK_REFUSE) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return false; }
-    if (kind == MK_STR_IN && xm_item_data(h, m)) kind = MK_RAW;
-    if ((kind == MK_STR_IN || kind == MK_TEXT_OUT || kind == MK_LBTEXT_OUT || kind == MK_EMLINE || kind == MK_COPYDATA || kind == MK_WINDOWPOS
-         || kind == MK_MINMAX || kind == MK_STYLE || kind == MK_NCCALC || kind == MK_RECT_IN || kind == MK_RECT_OUT) && !lp) kind = MK_RAW;   /* nothing to copy */
+    if (kind == MK_STR_IN && xm_item_data(h, m)) kind = MK_RAW;   /* the receiver checks its style itself, too */
+    if (m == 0x0229) wp = 0;   /* WM_MDIGETACTIVE: wParam is not used */
+    if (kind != MK_RAW && kind != MK_GETSEL && !lp) kind = MK_RAW;   /* nothing to copy */
+    if (kind == MK_GETSEL && !wp && !lp) kind = MK_RAW;
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_SEND; req.msg = m; req.from = kind == MK_RAW || kind == MK_GETSEL ? (from ? from : 2) : 2;
     req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
     std::vector<uint8_t> data, out;
     switch (kind) {
-    case MK_STR_IN: case MK_STR_OPT: if (lp) put_wstr(data, (const void *)lp, ansi); break;
+    case MK_STR_IN: case MK_STR_OPT: put_wstr(data, (const void *)lp, ansi); break;
     case MK_TEXT_OUT: if ((int)wp <= 0) { *res = 0; return true; } req.arg[0] = (uint32_t)wp; break;
-    case MK_LBTEXT_OUT: {   /* the buffer must hold the item: its length first, as the receiver would see it */
-        LRESULT len;
-        if (!xproc_send(h, m == 0x0189 ? 0x018A : 0x0149, wp, 0, 2, flags, timeout, &len)) return false;
-        if (len < 0) { *res = len; return true; }
-        req.arg[0] = (uint64_t)len + 1;
-        break;
-    }
+    case MK_LBTEXT_OUT: break;   /* the receiver asks the length itself, on the window's thread (H2) */
     case MK_EMLINE: req.arg[0] = *(const uint16_t *)lp; break;   /* the buffer's size, in its first word */
     case MK_COPYDATA: {
         const COPYDATASTRUCT_ *c = (const COPYDATASTRUCT_ *)lp;
         uint64_t d = (uint64_t)c->dwData; uint32_t cb = c->lpData ? c->cbData : 0;
+        if (cb > TT_XM_MAX - 12) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }   /* (64 MiB: Windows has no fixed limit) */
         put(data, &d, 8); put(data, &cb, 4);
         if (cb) put(data, c->lpData, cb);
         break;
     }
     case MK_WINDOWPOS: { xm_wpos o; wpos_out((const WINDOWPOS *)lp, &o); put(data, &o, sizeof o); break; }
-    case MK_MINMAX: put(data, (const void *)lp, 40); break;
-    case MK_STYLE: put(data, (const void *)lp, 8); break;
-    case MK_RECT_IN: case MK_RECT_OUT: put(data, (const void *)lp, 16); break;
+    case MK_FIXED: put(data, (const void *)lp, fixed & 0xFFFF); break;
     case MK_NCCALC:
         if (wp) { const NCCALCSIZE_PARAMS_ *p = (const NCCALCSIZE_PARAMS_ *)lp; put(data, p->rgrc, 48); xm_wpos o = {}; if (((WINDOWPOS *)p->lppos_)) wpos_out((const WINDOWPOS *)p->lppos_, &o); put(data, &o, sizeof o); }
         else put(data, (const void *)lp, 16);
         break;
+    case MK_ARRAY_IN:
+        if ((size_t)(UINT)wp > XM_MAX_CHARS / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        put(data, (const void *)lp, (size_t)(UINT)wp * 4);
+        break;
+    case MK_ARRAY_OUT: break;
+    case MK_MSG_IN: {
+        const MSG *g = (const MSG *)lp;
+        xm_msgw x = { (uint32_t)(uintptr_t)g->hwnd, g->message, (uint64_t)g->wParam, (uint64_t)(int64_t)g->lParam, g->time, g->pt.x, g->pt.y, 0 };
+        put(data, &x, sizeof x);
+        break;
     }
+    case MK_DEVBCAST: {
+        uint32_t size; memcpy(&size, (const void *)lp, 4);
+        if (size < 12 || size > 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        put(data, (const void *)lp, size);
+        break;
+    }
+    }
+    if (kind == MK_RAW) req.from = from ? from : 2;
     if (!xm_call(h, &req, data.data(), data.size(), &rep, &out, flags, timeout)) return false;
     LRESULT r = (LRESULT)rep.result;
     const WCHAR *txt = (const WCHAR *)out.data(); int nt = (int)(out.size() / 2);
     switch (kind) {
     case MK_TEXT_OUT: r = text_back(txt, nt, (void *)lp, (int)wp, ansi, true); break;
-    case MK_LBTEXT_OUT: if (r >= 0) r = text_back(txt, nt, (void *)lp, nt + 1 + (ansi ? nt * 2 : 0), ansi, true); break;
+    case MK_LBTEXT_OUT:
+        if (r < 0) break;
+        if (rep.flags & XMF_ITEMDATA) {   /* a box without strings: its item data, as wide as our pointers */
+            if (out.size() != 8) { r = -1; break; }
+            uint64_t v; memcpy(&v, out.data(), 8);
+            *(ULONG_PTR *)lp = (ULONG_PTR)v; r = (LRESULT)sizeof(ULONG_PTR);
+            break;
+        }
+        /* never more than the receiver said it wrote: the buffer holds the item (GETTEXTLEN + 1, the caller's
+         * part of the contract), not whatever another process sends */
+        if ((size_t)nt > (size_t)r) nt = (int)r;
+        r = text_back(txt, nt, (void *)lp, nt + 1 + (ansi ? nt * 2 : 0), ansi, true);
+        break;
     case MK_EMLINE: r = text_back(txt, nt, (void *)lp, (int)req.arg[0], ansi, false); break;
     case MK_WINDOWPOS: if (out.size() == sizeof(xm_wpos)) wpos_in((const xm_wpos *)out.data(), (WINDOWPOS *)lp); break;
-    case MK_MINMAX: if (out.size() == 40) memcpy((void *)lp, out.data(), 40); break;
-    case MK_STYLE: if (out.size() == 8) memcpy((void *)lp, out.data(), 8); break;
-    case MK_RECT_OUT: if (out.size() == 16) memcpy((void *)lp, out.data(), 16); break;
+    case MK_FIXED: if ((fixed & XF_OUT) && out.size() == (fixed & 0xFFFF)) memcpy((void *)lp, out.data(), fixed & 0xFFFF); break;
     case MK_NCCALC:
         if (wp && out.size() == 48 + sizeof(xm_wpos)) { NCCALCSIZE_PARAMS_ *p = (NCCALCSIZE_PARAMS_ *)lp; memcpy(p->rgrc, out.data(), 48); if (((WINDOWPOS *)p->lppos_)) wpos_in((const xm_wpos *)(out.data() + 48), ((WINDOWPOS *)p->lppos_)); }
         else if (!wp && out.size() == 16) memcpy((void *)lp, out.data(), 16);
@@ -2878,42 +2962,68 @@ static bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT 
     case MK_GETSEL:
         if (out.size() == 8) { if (wp) memcpy((void *)wp, out.data(), 4); if (lp) memcpy((void *)lp, out.data() + 4, 4); }
         break;
+    case MK_ARRAY_OUT:
+        if (r > 0 && out.size() % 4 == 0) { size_t k = out.size() / 4; if (k > (size_t)(UINT)wp) k = (UINT)wp; if (k > (size_t)r) k = (size_t)r; memcpy((void *)lp, out.data(), k * 4); }
+        break;
     }
     *res = r;
     return true;
 }
 
-/* the receiver's side: the marshaled parameters rebuilt in the allocation of the sent message */
+/* the receiver's side: the marshaled parameters rebuilt in the allocation of the sent message. false:
+ * refused (*err): the request does not fit the message (H1: such requests had lParam dereferenced as the
+ * sender's raw address, and WM_SETTEXT with any address read our memory into the title) */
 struct xm_built { tt_sent *s; int kind; size_t cap; };
-static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, xm_built *b)
+static LRESULT lbtext_run(tt_sent *s);
+static bool item_data_box(tt_window *w, UINT m)
 {
-    int kind = q->op == XM_SEND ? xm_kind(q->msg) : MK_RAW;
-    if (kind == MK_REFUSE) return false;
+    bool lb = (m >= 0x0180 && m <= 0x01A2), cb = (m >= 0x0140 && m <= 0x0158);
+    if ((!lb && !cb) || m == 0x018D || m == 0x0145 || m == 0x0196) return false;   /* LB_DIR, CB_DIR, LB_ADDFILE always take a path */
+    return (w->style & 0x30 /* OWNERDRAWFIXED | OWNERDRAWVARIABLE */) && !(w->style & (lb ? 0x40u : 0x200u) /* HASSTRINGS */);
+}
+static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *w, xm_built *b, DWORD *err)
+{
+    uint32_t fixed = 0;
+    int kind = xm_kind(q->msg, (WPARAM)q->wp, &fixed);
+    *err = ERROR_INVALID_PARAMETER;
+    if (kind == MK_REFUSE) { *err = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return false; }
+    if (q->msg == 0x0229 && q->wp) return false;   /* WM_MDIGETACTIVE: wParam unused, never an address */
+    bool set = kind == MK_GETSEL ? (q->wp || q->lp) : q->lp != 0;
+    if (kind == MK_STR_IN && !n && q->lp && item_data_box(w, q->msg)) { kind = MK_RAW; }   /* item data: a value, decided by our own style */
+    else if (kind != MK_RAW && !set) { if (n) return false; kind = MK_RAW; }   /* no parameter: nothing to rebuild (lParam 0) */
     size_t extra = 0, cap = 0;
     switch (kind) {
-    case MK_STR_IN: case MK_STR_OPT: if (n) { if (n % 2 || ((const WCHAR *)d)[n / 2 - 1]) return false; extra = n; } else if (q->lp) kind = MK_RAW; break;
-    case MK_TEXT_OUT: case MK_LBTEXT_OUT: case MK_EMLINE:
-        if (!q->arg[0] && !n && !q->lp) { kind = MK_RAW; break; }
-        cap = (size_t)q->arg[0]; if (cap > (16u << 20)) cap = 16u << 20;   /* a huge claimed size: the text is cut there */
+    case MK_RAW: if (n) return false; break;
+    case MK_STR_IN: case MK_STR_OPT: if (!n || n % 2 || ((const WCHAR *)d)[n / 2 - 1]) return false; extra = n; break;
+    case MK_TEXT_OUT: case MK_EMLINE:
+        if (n) return false;
+        cap = (size_t)q->arg[0]; if (cap > XM_MAX_CHARS) cap = XM_MAX_CHARS;   /* a huge claimed size: the text is cut there */
         extra = (cap + 2) * 2; break;
-    case MK_COPYDATA: if (n < 12) { kind = MK_RAW; break; } extra = sizeof(COPYDATASTRUCT_) + n; break;
-    case MK_WINDOWPOS: if (n != sizeof(xm_wpos)) { kind = MK_RAW; break; } extra = sizeof(WINDOWPOS); break;
-    case MK_MINMAX: if (n != 40) { kind = MK_RAW; break; } extra = 40; break;
-    case MK_STYLE: if (n != 8) { kind = MK_RAW; break; } extra = 8; break;
-    case MK_RECT_IN: case MK_RECT_OUT: if (n != 16) { kind = MK_RAW; break; } extra = 16; break;
-    case MK_NCCALC: if (n == 16) extra = 16; else if (n == 48 + sizeof(xm_wpos)) extra = sizeof(NCCALCSIZE_PARAMS_) + sizeof(WINDOWPOS); else kind = MK_RAW; break;
-    case MK_GETSEL: extra = 8; break;
+    case MK_LBTEXT_OUT: if (n) return false; break;   /* the buffer is made on the window's thread (lbtext_run) */
+    case MK_COPYDATA: if (n < 12) return false; extra = sizeof(COPYDATASTRUCT_) + n; break;
+    case MK_WINDOWPOS: if (n != sizeof(xm_wpos)) return false; extra = sizeof(WINDOWPOS); break;
+    case MK_FIXED: if (n != (fixed & 0xFFFF)) return false; extra = n; break;
+    /* NCCALCSIZE_PARAMS when wParam is set, a RECT when not: the payload says the same (H1: a RECT handed over as
+     * NCCALCSIZE_PARAMS was read and written past its end, and the reply followed a garbage lppos) */
+    case MK_NCCALC:
+        if (q->wp ? n != 48 + sizeof(xm_wpos) : n != 16) return false;
+        extra = q->wp ? sizeof(NCCALCSIZE_PARAMS_) + sizeof(WINDOWPOS) : 16; break;
+    case MK_GETSEL: if (n) return false; extra = 8; break;
+    case MK_ARRAY_IN: if (n != (size_t)(UINT)q->wp * 4) return false; extra = n; break;
+    case MK_ARRAY_OUT: if (n) return false; cap = (size_t)(UINT)q->wp; if (cap > XM_MAX_CHARS / 2) cap = XM_MAX_CHARS / 2; extra = (cap + 1) * 4; break;
+    case MK_MSG_IN: if (n != sizeof(xm_msgw)) return false; extra = sizeof(MSG); break;
+    case MK_DEVBCAST: { uint32_t sz; if (n < 12 || n > 65536) return false; memcpy(&sz, d, 4); if (sz != n) return false; extra = n; break; }
     }
-    if (kind == MK_RAW && q->op == XM_SEND && xm_kind(q->msg) != MK_RAW && xm_kind(q->msg) != MK_GETSEL && q->lp && n) return false;
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s + extra + 16);
-    if (!s) return false;
+    if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     uint8_t *x = (uint8_t *)(s + 1);
     x += (16 - ((uintptr_t)x & 15)) & 15;
     s->hwnd = (HWND)(uintptr_t)q->hwnd; s->msg = q->msg; s->from = (uint8_t)(q->from == 1 ? 1 : 2);
-    s->w = (WPARAM)q->wp; s->l = (LPARAM)(intptr_t)(int64_t)q->lp;
+    s->w = (WPARAM)q->wp; s->l = kind == MK_RAW ? (LPARAM)(intptr_t)(int64_t)q->lp : 0;   /* never the sender's address for a marshaled kind */
     switch (kind) {
-    case MK_STR_IN: case MK_STR_OPT: if (n) { memcpy(x, d, n); s->l = (LPARAM)x; } break;
-    case MK_TEXT_OUT: case MK_LBTEXT_OUT: s->l = (LPARAM)x; if (kind == MK_TEXT_OUT) s->w = (WPARAM)cap; break;
+    case MK_STR_IN: case MK_STR_OPT: memcpy(x, d, n); s->l = (LPARAM)x; break;
+    case MK_TEXT_OUT: s->l = (LPARAM)x; s->w = (WPARAM)cap; break;
+    case MK_LBTEXT_OUT: s->run = lbtext_run; break;
     case MK_EMLINE: { uint16_t c = cap > 0xFFFF ? 0xFFFF : (uint16_t)cap; memcpy(x, &c, 2); s->l = (LPARAM)x; break; }
     case MK_COPYDATA: {
         COPYDATASTRUCT_ *c = (COPYDATASTRUCT_ *)x;
@@ -2925,53 +3035,104 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, xm_built *b
         break;
     }
     case MK_WINDOWPOS: wpos_in((const xm_wpos *)d, (WINDOWPOS *)x); s->l = (LPARAM)x; break;
-    case MK_MINMAX: case MK_STYLE: case MK_RECT_IN: case MK_RECT_OUT: memcpy(x, d, n); s->l = (LPARAM)x; break;
+    case MK_FIXED: case MK_ARRAY_IN: case MK_DEVBCAST: memcpy(x, d, n); s->l = (LPARAM)x; break;
     case MK_NCCALC:
-        if (n == 16) { memcpy(x, d, 16); s->l = (LPARAM)x; }
+        if (!q->wp) { memcpy(x, d, 16); s->l = (LPARAM)x; }
         else { NCCALCSIZE_PARAMS_ *p = (NCCALCSIZE_PARAMS_ *)x; memcpy(p->rgrc, d, 48); p->lppos_ = (WINDOWPOS *)(x + sizeof *p); wpos_in((const xm_wpos *)(d + 48), ((WINDOWPOS *)p->lppos_)); s->l = (LPARAM)p; }
         break;
     case MK_GETSEL: s->w = q->wp ? (WPARAM)x : 0; s->l = q->lp ? (LPARAM)(x + 4) : 0; break;
+    case MK_ARRAY_OUT: s->w = (WPARAM)cap; s->l = (LPARAM)x; break;
+    case MK_MSG_IN: {
+        xm_msgw g; memcpy(&g, d, sizeof g);
+        MSG *m = (MSG *)x;
+        m->hwnd = (HWND)(uintptr_t)g.hwnd; m->message = g.message; m->wParam = (WPARAM)g.wp; m->lParam = (LPARAM)(intptr_t)(int64_t)g.lp;
+        m->time = g.time; m->pt.x = g.x; m->pt.y = g.y;
+        s->l = (LPARAM)m;
+        break;
     }
-    b->s = s; b->kind = kind; b->cap = cap;
+    }
+    b->s = s; b->kind = kind; b->cap = kind == MK_FIXED ? fixed : cap;
     return true;
 }
-static void xm_reply_data(const xm_built *b, std::vector<uint8_t> *out)
+static void xm_reply_data(const tt_sent *s, int kind, size_t cap, std::vector<uint8_t> *out, uint32_t *flags)
 {
-    tt_sent *s = b->s;
-    switch (b->kind) {
-    case MK_TEXT_OUT: case MK_LBTEXT_OUT: case MK_EMLINE: {
+    switch (kind) {
+    case MK_TEXT_OUT: case MK_EMLINE: {
         const WCHAR *t = (const WCHAR *)s->l;
         if ((intptr_t)s->result < 0) break;
         size_t k = (size_t)s->result;
-        if (b->kind != MK_EMLINE) { size_t z = 0; while (z < b->cap + 1 && t[z]) z++; if (k > z) k = z; }   /* what is really there */
-        if (k > b->cap) k = b->cap;
+        if (kind != MK_EMLINE) { size_t z = 0; while (z < cap + 1 && t[z]) z++; if (k > z) k = z; }   /* what is really there */
+        if (k > cap) k = cap;
         put(*out, t, k * 2);
         break;
     }
+    case MK_LBTEXT_OUT:   /* lbtext_run's: the item data, or the text (xcap units) */
+        if ((intptr_t)s->result < 0 || !s->xbuf) break;
+        if (s->arg[1]) { *flags |= XMF_ITEMDATA; put(*out, s->xbuf, 8); }
+        else put(*out, s->xbuf, (size_t)s->arg[0] * 2);
+        break;
     case MK_WINDOWPOS: { xm_wpos o; wpos_out((const WINDOWPOS *)s->l, &o); put(*out, &o, sizeof o); break; }
-    case MK_MINMAX: put(*out, (const void *)s->l, 40); break;
-    case MK_STYLE: put(*out, (const void *)s->l, 8); break;
-    case MK_RECT_OUT: put(*out, (const void *)s->l, 16); break;
+    case MK_FIXED: if (cap & XF_OUT) put(*out, (const void *)s->l, cap & 0xFFFF); break;
     case MK_NCCALC:
         if (s->w) { const NCCALCSIZE_PARAMS_ *p = (const NCCALCSIZE_PARAMS_ *)s->l; put(*out, p->rgrc, 48); xm_wpos o; wpos_out((const WINDOWPOS *)p->lppos_, &o); put(*out, &o, sizeof o); }
         else put(*out, (const void *)s->l, 16);
         break;
     case MK_GETSEL: { uint8_t z[8] = {}; if (s->w) memcpy(z, (const void *)s->w, 4); if (s->l) memcpy(z + 4, (const void *)s->l, 4); put(*out, z, 8); break; }
+    case MK_ARRAY_OUT:
+        if ((intptr_t)s->result > 0) { size_t k = (size_t)s->result; if (k > cap) k = cap; put(*out, (const void *)s->l, k * 4); }
+        break;
     }
 }
-/* the answer to another process's SEND / CALL, on the thread that ran it */
+/* LB_GETTEXT / CB_GETLBTEXT of another process, on the window's thread: the length asked here, the buffer
+ * made to fit it, both in one go (H2: the sender asked the length in a round trip of its own and the
+ * receiver trusted the size it then claimed: a heap overflow with a crafted size, or with an item that grew
+ * in between). A box that keeps no strings gives its item data, as on Windows. xbuf: the text or the data;
+ * arg[0]: its length in units; arg[1]: 1 for item data */
+static LRESULT lbtext_run(tt_sent *s)
+{
+    tt_window *w = tt_window_get(s->hwnd);
+    if (!w) return -1;
+    bool lb = s->msg == 0x0189;
+    if (item_data_box(w, lb ? 0x0180 : 0x0143)) {
+        uint64_t *v = (uint64_t *)calloc(1, 16);
+        if (!v) return -1;
+        LRESULT r = call_wndproc_from(w, s->msg, s->w, (LPARAM)v, true, MAP_SEND);
+        if (r >= 0) { s->xbuf = v; s->arg[1] = 1; }   /* (zero-extended: calloc) */
+        else free(v);
+        return r;
+    }
+    LRESULT len = call_wndproc_from(w, lb ? 0x018A : 0x0149, s->w, 0, true, MAP_SEND);
+    if (len < 0) return len;
+    if ((uint64_t)len > XM_MAX_CHARS) return -1;
+    WCHAR *t = (WCHAR *)calloc((size_t)len + 2, 2);
+    if (!t) return -1;
+    LRESULT r = call_wndproc_from(w, s->msg, s->w, (LPARAM)t, true, MAP_SEND);
+    if (r < 0) { free(t); return r; }
+    size_t k = 0; while (k < (size_t)len + 1 && t[k]) k++;   /* what is really there, within the buffer */
+    if ((uint64_t)r < k) k = (size_t)r;
+    s->xbuf = t; s->arg[0] = k;
+    return r;
+}
+/* the answer to another process's SEND / CALL, on the thread that ran it. It never waits for a sender that
+ * does not read (M3: a full socket blocked the window's thread for good): the reply then goes to the
+ * connection's thread, which sends it */
+static LRESULT xc_run(tt_sent *s);
 static void xm_answer(tt_sent *s)
 {
     tt_xm_hdr r = {};
-    r.op = s->run ? XM_CALL : XM_SEND; r.hwnd = (uint32_t)(uintptr_t)s->hwnd; r.msg = s->msg;
+    r.op = s->run == xc_run ? XM_CALL : XM_SEND; r.hwnd = (uint32_t)(uintptr_t)s->hwnd; r.msg = s->msg;
     r.result = (uint64_t)(int64_t)s->result;
     std::vector<uint8_t> out;
-    xm_built b = { s, s->xkind, s->xcap };
-    if (!s->run) xm_reply_data(&b, &out);
-    tt_xm_write(s->xsock - 1, &r, out.data(), out.size());   /* a sender that is gone: nothing to tell */
+    if (s->run != xc_run) xm_reply_data(s, s->xkind, s->xcap, &out, &r.flags);
+    free(s->xbuf); s->xbuf = NULL;
+    if (tt_xm_send(s->xsock - 1, &r, out.data(), out.size(), true) >= 0) return;   /* sent, or a sender that is gone: nothing to tell */
+    uint8_t *p = (uint8_t *)malloc(sizeof r + out.size());
+    if (!p) return;
+    memcpy(p, &r, sizeof r); if (!out.empty()) memcpy(p + sizeof r, out.data(), out.size());
+    s->xpend = p; s->xpend_n = sizeof r + out.size();
 }
 /* queue s to w's thread and wait for it (a native thread: futex on done); false: the window or its
- * thread went away, or the sender closed the connection (gave up): s is abandoned then */
+ * thread went away, or the sender closed the connection (gave up): s is abandoned (or freed) then */
 static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
 {
     s->kind = SENT_WAIT; s->sender = NULL; s->xsock = sock + 1;
@@ -2979,12 +3140,15 @@ static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
     for (;;) {
         int d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
         if (d == 1) return true;
+        if (d == 4) { free(s); return false; }   /* dropped with the thread's queue */
         struct timespec ts = { 0, 20000000 };
         tt_futex_wait((uint32_t *)&s->done, (uint32_t)d, &ts);
         if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) == 1) return true;
-        if (d == 3) continue;   /* being answered */
+        if (d == 3 || d == 4) continue;   /* being answered; dropped */
         pollfd p = { sock, POLLRDHUP, 0 };
-        bool gone = w->destroyed || w->thread->finished || (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)));
+        /* a window its own handler destroys still answers (M5) */
+        bool gone = (w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished
+                    || (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)));
         if (gone && sent_abandon(s)) return false;
     }
 }
@@ -2997,8 +3161,10 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode);
 static LRESULT xc_run(tt_sent *s)
 {
     switch (s->msg) {
-    case XC_SETPARENT: return (LRESULT)tt_SetParent(s->hwnd, (HWND)s->w);
-    case XC_SETWINDOWPOS: return tt_SetWindowPos(s->hwnd, (HWND)(intptr_t)(int64_t)s->w, (int32_t)s->arg[0], (int32_t)(s->arg[0] >> 32), (int32_t)s->arg[1], (int32_t)(s->arg[1] >> 32), (UINT)s->l);
+    /* HWNDs are 32-bit values: sign-extended, so HWND_MESSAGE (-3) of a 32-bit sender is -3 here too (L4:
+     * it arrived as 0xFFFFFFFD in a 64-bit process, and SetParent failed) */
+    case XC_SETPARENT: return (LRESULT)tt_SetParent(s->hwnd, (HWND)(intptr_t)(int32_t)s->w);
+    case XC_SETWINDOWPOS: return tt_SetWindowPos(s->hwnd, (HWND)(intptr_t)(int32_t)s->w, (int32_t)s->arg[0], (int32_t)(s->arg[0] >> 32), (int32_t)s->arg[1], (int32_t)(s->arg[1] >> 32), (UINT)s->l);
     case XC_SHOWWINDOW: return tt_ShowWindow(s->hwnd, (int)s->w);
     case XC_ENABLE: return tt_EnableWindow(s->hwnd, (BOOL)s->w);
     case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true);
@@ -3006,17 +3172,28 @@ static LRESULT xc_run(tt_sent *s)
     }
     return 0;
 }
-/* another process's request about our windows (xwindow.cpp, on the connection's native thread) */
+/* the window indexes another process may not set: addresses of this process (Windows: ERROR_ACCESS_DENIED).
+ * Checked here, not only by the sender (H1: a client writing its own packets set any window procedure) */
+static bool xc_setlong_denied(tt_window *w, int idx)
+{
+    if (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE) return true;
+    extern const void *const tt_defdlgproc_a, *const tt_defdlgproc_w;
+    bool dialog = (const void *)w->cls->proc == tt_defdlgproc_w || (const void *)w->cls->proc == tt_defdlgproc_a;
+    return dialog && idx == (int)sizeof(LRESULT) /* DWLP_DLGPROC */;
+}
+/* another process's request about our windows (xwindow.cpp, on the connection's native thread); peer: its
+ * pid (SO_PEERCRED) */
 static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out);
 static uint64_t prefix_key(void);
-void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr *r, std::vector<uint8_t> *out, int sock)
+void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr *r, std::vector<uint8_t> *out, int sock, pid_t peer)
 {
     HWND h = (HWND)(uintptr_t)q->hwnd;
-    if (q->op == XM_LIST) { r->arg[0] = prefix_key(); xm_list(h, q->flags, out); return; }
+    if (q->op == XM_LIST) { if (n) { r->status = ERROR_INVALID_PARAMETER; return; } r->arg[0] = prefix_key(); xm_list(h, q->flags, out); return; }
     tt_window *w = tt_window_get(h);
     if (!w || w->destroyed) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
     switch (q->op) {
     case XM_QUERY: {   /* the stored class name and text, without asking the window (GetWindowText of another process's window) */
+        if (n) break;
         pthread_mutex_lock(&win_lock);
         if ((w = tt_window_get(h))) {
             put(*out, w->cls->name, (tt_wcslen(w->cls->name) + 1) * 2);
@@ -3027,23 +3204,42 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         pthread_mutex_unlock(&win_lock);
         return;
     }
-    case XM_POST:
+    case XM_POST: {
+        if (n) break;
         /* Titania's internal messages carry function pointers: never from another process */
         if (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL) return;
+        /* parameters that point at memory: refused here, too (H1: they arrived with the sender's address) */
+        if (pointer_message(q->msg, (WPARAM)q->wp, (LPARAM)(intptr_t)(int64_t)q->lp)) { r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
+        /* a timer procedure from another process is never called: the message is dropped (Windows ignores it) */
+        if ((q->msg == WM_TIMER || q->msg == 0x0118 /* WM_SYSTIMER */) && q->lp) return;
         if (!queue_post(w->thread, h, q->msg, (WPARAM)q->wp, (LPARAM)(intptr_t)(int64_t)q->lp)) r->status = 1816 /* ERROR_NOT_ENOUGH_QUOTA */;
         return;
+    }
     case XM_NOTIFY: {
-        xm_built b;
-        if (!xm_build(q, d, n, &b)) { r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
-        b.s->kind = SENT_NOTIFY;
-        if (!queue_sent(w->thread, b.s)) r->status = ERROR_INVALID_WINDOW_HANDLE;
+        if (n || pointer_message(q->msg, (WPARAM)q->wp, (LPARAM)(intptr_t)(int64_t)q->lp)) { r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
+        if (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL) return;
+        tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+        if (!s) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
+        s->hwnd = h; s->msg = q->msg; s->from = (uint8_t)(q->from == 1 ? 1 : 2); s->w = (WPARAM)q->wp; s->l = (LPARAM)(intptr_t)(int64_t)q->lp;
+        s->kind = SENT_NOTIFY;
+        if (!queue_sent(w->thread, s)) r->status = ERROR_INVALID_WINDOW_HANDLE;
         return;
     }
     case XM_SEND: case XM_CALL: {
+        if (q->op == XM_SEND && (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL)) break;
         if ((q->flags & SMTO_ABORTIFHUNG_) && thread_hung(w->thread)) { r->status = 1460 /* ERROR_TIMEOUT */; return; }
         xm_built b = {};
         if (q->op == XM_CALL) {
+            if (n) break;
             if (q->msg == XC_CHILD_ADD || q->msg == XC_CHILD_REMOVE) { xchild_note(h, (HWND)(uintptr_t)q->wp, q->msg == XC_CHILD_ADD); return; }
+            if (q->msg < XC_SETPARENT || q->msg > XC_SETLONG) break;
+            if (q->msg == XC_SETLONG && xc_setlong_denied(w, (int)(int32_t)q->wp)) { r->status = ERROR_ACCESS_DENIED; return; }
+            /* DestroyWindow refuses another process's window; the one exception is a parent's process
+             * destroying its children in this one (destroy_window): only that process may ask */
+            if (q->msg == XC_DESTROY) {
+                HWND par = w->parent;
+                if (!par || tt_window_get(par) || !peer || tt_xwin_owner(par, NULL) != peer) { r->status = ERROR_ACCESS_DENIED; return; }
+            }
             b.s = (tt_sent *)calloc(1, sizeof *b.s);
             if (!b.s) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
             b.s->hwnd = h; b.s->msg = q->msg; b.s->w = (WPARAM)q->wp; b.s->l = (LPARAM)(intptr_t)(int64_t)q->lp;
@@ -3053,15 +3249,136 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 if (!queue_sent(w->thread, b.s)) r->status = ERROR_INVALID_WINDOW_HANDLE;
                 return;
             }
-        } else if (!xm_build(q, d, n, &b)) { r->status = ERROR_INVALID_PARAMETER; return; }
+        } else {
+            DWORD err;
+            if (!xm_build(q, d, n, w, &b, &err)) { r->status = err; return; }
+        }
         b.s->xkind = (uint8_t)b.kind; b.s->xcap = (uint32_t)b.cap;
         if (!xm_run_wait(w, b.s, sock)) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
+        if (b.s->xpend) {   /* the window's thread found the socket full */
+            tt_xm_hdr rh; memcpy(&rh, b.s->xpend, sizeof rh);
+            if (!tt_xm_write(sock, &rh, (const uint8_t *)b.s->xpend + sizeof rh, b.s->xpend_n - sizeof rh)) shutdown(sock, SHUT_RDWR);
+            free(b.s->xpend);
+        }
         free(b.s);
         r->op = 0;   /* answered by the window's thread (xm_answer) */
         return;
     }
     }
     r->status = ERROR_INVALID_PARAMETER;
+}
+
+/* ------------------------------------------------------------------ the watcher of other processes
+ * One native thread ("tt-xwatch") waits for
+ *   - the replies to SendMessageCallback on other processes' windows: the call returns at once, as on
+ *     Windows (M6: it waited for the receiver, for good if it hung); the result goes to the sending
+ *     thread as a SENT_REPLY, whose callback runs when that thread next retrieves messages;
+ *   - the end of processes whose windows are parents of ours (a pidfd): Windows destroys the children
+ *     with their parent, also when its process crashes or is killed (L6: they stayed, with a dangling
+ *     parent). */
+struct xwatch { int fd; tt_sent *reply; pid_t pid; };
+static std::vector<xwatch> *xwatches;
+static pthread_mutex_t xwatch_lock = PTHREAD_MUTEX_INITIALIZER;
+static int xwatch_efd = -1;
+static void xparents_check(void)
+{
+    std::vector<std::pair<tt_thread *, HWND>> orphans;
+    pthread_mutex_lock(&win_lock);
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *w = windows[i];
+        if (!w || w->destroyed || !w->parent || w->parent == HWND_MESSAGE || tt_window_get(w->parent)) continue;
+        if (!tt_xwin_owner(w->parent, NULL)) orphans.push_back({ w->thread, w->hwnd });
+    }
+    pthread_mutex_unlock(&win_lock);
+    for (auto &o : orphans) {   /* destroyed by their own threads, as a parent's process asks (XC_DESTROY) */
+        tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+        if (!s) continue;
+        s->hwnd = o.second; s->msg = XC_DESTROY; s->kind = SENT_NOTIFY; s->run = xc_run;
+        queue_sent(o.first, s);
+    }
+}
+static void *xwatch_thread(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-xwatch");
+    std::vector<xwatch> snap;
+    std::vector<pollfd> p;
+    for (;;) {
+        pthread_mutex_lock(&xwatch_lock); snap = *xwatches; pthread_mutex_unlock(&xwatch_lock);
+        p.assign(1, pollfd{ xwatch_efd, POLLIN, 0 });
+        for (const xwatch &x : snap) p.push_back(pollfd{ x.fd, POLLIN, 0 });
+        int k = poll(p.data(), (nfds_t)p.size(), -1);
+        if (k < 0) { if (errno == EINTR) continue; return NULL; }
+        if (p[0].revents) { uint64_t v; ssize_t r = read(xwatch_efd, &v, sizeof v); (void)r; }
+        bool parents = false;
+        for (size_t i = 1; i < p.size(); i++) {
+            if (!p[i].revents) continue;
+            const xwatch &x = snap[i - 1];
+            pthread_mutex_lock(&xwatch_lock);
+            for (size_t j = 0; j < xwatches->size(); j++) if ((*xwatches)[j].fd == x.fd) { xwatches->erase(xwatches->begin() + (long)j); break; }
+            pthread_mutex_unlock(&xwatch_lock);
+            if (x.reply) {
+                tt_xm_hdr h; std::vector<uint8_t> in;
+                if (tt_xm_read(x.fd, &h, &in) && !h.status && h.op == XM_SEND) { x.reply->result = (LRESULT)(int64_t)h.result; queue_sent(x.reply->sender, x.reply); }
+                else free(x.reply);   /* the receiver went: no callback (as on Windows) */
+            } else parents = true;
+            close(x.fd);
+        }
+        if (parents) xparents_check();
+    }
+}
+static bool xwatch_add(int fd, tt_sent *reply, pid_t pid)
+{
+    pthread_mutex_lock(&xwatch_lock);
+    if (!xwatches) {
+        xwatch_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+        bool ok = xwatch_efd >= 0 && pthread_create(&t, &at, xwatch_thread, NULL) == 0;
+        pthread_attr_destroy(&at);
+        if (!ok) { if (xwatch_efd >= 0) close(xwatch_efd); xwatch_efd = -1; pthread_mutex_unlock(&xwatch_lock); return false; }
+        xwatches = new std::vector<xwatch>;
+    }
+    bool dup = false;
+    if (!reply) for (const xwatch &x : *xwatches) if (!x.reply && x.pid == pid) dup = true;
+    if (!dup) xwatches->push_back({ fd, reply, pid });
+    pthread_mutex_unlock(&xwatch_lock);
+    if (dup) close(fd);
+    uint64_t one = 1; ssize_t r = write(xwatch_efd, &one, sizeof one); (void)r;
+    return true;
+}
+/* a window of ours got a parent in process pid: its end destroys ours */
+static void xwatch_parent(pid_t pid)
+{
+#ifdef SYS_pidfd_open
+    pthread_mutex_lock(&xwatch_lock);
+    bool have = false;
+    if (xwatches) for (const xwatch &x : *xwatches) if (!x.reply && x.pid == pid) have = true;
+    pthread_mutex_unlock(&xwatch_lock);
+    if (have) return;
+    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (fd < 0) { if (errno == ESRCH) xparents_check(); return; }   /* it ended already */
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (!xwatch_add(fd, NULL, pid)) close(fd);   /* (one that ended already is readable at once) */
+#else
+    (void)pid;
+#endif
+}
+/* SendMessageCallback to another process's window: sent on a connection of its own, not waited for */
+extern int tt_hbroker_window_messages(pid_t pid);
+static BOOL xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, SENDASYNCPROC_ cb, ULONG_PTR data)
+{
+    pid_t pid = tt_xwin_owner(h, NULL);
+    int fd = pid ? tt_hbroker_window_messages(pid) : -1;
+    if (fd < 0) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_xm_hdr req = {};
+    req.op = XM_SEND; req.hwnd = (uint32_t)(uintptr_t)h; req.msg = m; req.from = from ? from : 2;
+    req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp; req.timeout = XM_NO_TIMEOUT;
+    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    if (!s || !tt_xm_write(fd, &req, NULL, 0)) { free(s); close(fd); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    s->hwnd = h; s->msg = m; s->kind = SENT_REPLY; s->cb = cb; s->cb_data = data; s->sender = tt_ensure_thread();
+    tt_thread_pin(s->sender);   /* the watcher queues the reply to it whenever it comes (as send_async does) */
+    if (!xwatch_add(fd, s, 0)) { free(s); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return TRUE;
 }
 
 /* Windows of other processes in lists: XM_LIST entries (top-level windows from top to bottom, or a
@@ -3119,8 +3436,11 @@ static void xm_windows(pid_t pid, HWND parent, uint32_t qflags, std::vector<xm_w
     int fd = tt_xm_acquire(pid);
     if (fd < 0) return;
     req.hwnd = (uint32_t)(uintptr_t)parent; req.flags = qflags;
-    bool ok = tt_xm_write(fd, &req, NULL, 0) && xm_wait_reply(fd, SMTO_BLOCK_, 5000, &rep, &data);
+    /* answered by the owner's connection thread, not a window's: a process that takes long is stopped or stuck,
+     * and is skipped for a while (M4: every FindWindow / EnumWindows / broadcast waited 5 s for it) */
+    bool ok = tt_xm_write(fd, &req, NULL, 0) && xm_wait_reply(fd, SMTO_BLOCK_, 1000, &rep, &data);
     tt_xm_release(fd, ok);
+    if (!ok) tt_xm_unreachable(pid);
     if (ok && !rep.status && (parent || rep.arg[0] == prefix_key())) xm_parse(data, out);   /* the top-level windows of this prefix only */
 }
 static void foreign_toplevels_ex(std::vector<xm_win> &out, bool msg_only)
@@ -3250,15 +3570,9 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     }
     tt_window *win = tt_window_get(h);
     if (!win && tt_xwin_owner(h, NULL)) {           /* another process's window */
-        if (pointer_message(m) && m != 0x004E /* WM_NOTIFY goes as it is */) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
-        if (kind == SENT_CALLBACK) {   /* the result comes back like a reply: the callback runs when this thread next retrieves messages */
-            LRESULT r;
-            if (!xproc_send(h, m, w, l, from, 0, XM_NO_TIMEOUT, &r)) return FALSE;
-            tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
-            s->hwnd = h; s->msg = m; s->result = r; s->kind = SENT_REPLY; s->cb = cb; s->cb_data = data;
-            queue_sent(tt_ensure_thread(), s);
-            return TRUE;
-        }
+        if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+        /* the result comes back like a reply: the callback runs when this thread next retrieves messages */
+        if (kind == SENT_CALLBACK) return xproc_callback(h, m, w, l, from, cb, data);
         tt_xm_hdr req = {}, rp = {};
         req.op = XM_NOTIFY; req.msg = m; req.from = from ? from : 2; req.wp = (uint64_t)w; req.lp = (uint64_t)(int64_t)l;
         std::vector<uint8_t> out;
@@ -3271,7 +3585,7 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
         if (cb) cb(h, m, data, r);
         return TRUE;
     }
-    if (pointer_message(m)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
      * pinned, so it is never recycled for another thread meanwhile (review 100 F2: a freed sender was dereferenced) */
     if (kind == SENT_CALLBACK) tt_thread_pin(me);
@@ -3294,7 +3608,7 @@ static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, S
  * pointing at memory are refused, ERROR_MESSAGE_SYNC_ONLY, as on Windows) */
 static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (pointer_message(m) && m != 0x004E /* WM_NOTIFY */) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_xm_hdr req = {}, rp = {};
     req.op = XM_POST; req.msg = m; req.from = 2; req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
     std::vector<uint8_t> out;
@@ -3876,10 +4190,26 @@ static WINAPI BOOL tt_TranslateMessage(const MSG *m)
     }
     return TRUE;
 }
+static bool timer_proc_known(void *proc)
+{
+    struct tt_msgq *q = queue_of(tt_ensure_thread());
+    if (q == &dead_queue) return false;
+    pthread_mutex_lock(&q->lock);
+    bool k = false;
+    for (tt_timer *t = q->timers; t && !k; t = t->next) k = t->proc == proc;
+    pthread_mutex_unlock(&q->lock);
+    return k;
+}
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static LRESULT dispatch_message(const MSG *m, bool unicode)
 {
-    if (m->message == WM_TIMER && m->lParam) { ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time()); return 0; }
+    if (m->message == WM_TIMER && m->lParam) {
+        /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
+         * another process too, must not make DispatchMessage call any address) */
+        if (!timer_proc_known((void *)m->lParam)) return 0;
+        ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time());
+        return 0;
+    }
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return 0;
     if (m->message != WM_PAINT) return call_wndproc_from(w, m->message, m->wParam, m->lParam, unicode, MAP_DISPATCH);
@@ -5524,9 +5854,19 @@ static void free_queue(struct tt_msgq *q)
     for (tt_timer *tm = q->timers; tm; ) { tt_timer *n = tm->next; free(tm); tm = n; }
     /* sent messages nobody will handle: the queue owns notifications, callbacks and replies; a waiting
      * sender owns its SENT_WAIT and sees the thread finished (review 99 L1: the list leaked) */
-    for (tt_sent *x = q->sent; x; ) { tt_sent *n = x->next; if (x->kind != SENT_WAIT) free(x); x = n; }
+    for (tt_sent *x = q->sent; x; ) {
+        tt_sent *n = x->next;
+        int z = 0;
+        if (x->kind != SENT_WAIT) free(x);
+        /* a waiting one: its sender (or another process's connection thread) frees it once it sees 4; one it
+         * abandoned already (2: a timeout) is ours (bug: neither side freed it, with its marshaled data) */
+        else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(x);
+        else if (!x->sender) tt_futex_wake((uint32_t *)&x->done, 1);
+        else tt_thread_wake(x->sender);
+        x = n;
+    }
     pthread_mutex_destroy(&q->lock);
-    if (q->xwait_fd > 0) close(q->xwait_fd);
+    if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
     free(q);
     __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
 }
@@ -5571,6 +5911,58 @@ void tt_user_thread_exit(tt_thread *t)
     }
 }
 static WINAPI BOOL tt_TitaniaTestXwinSteal(HWND h) { return test_hooks_on() && tt_xwin_test_steal(h); }
+int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms);
+int tt_xm_test_conns(pid_t pid, int count);
+int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count);
+void tt_xm_test_broker_path(char *out, size_t n);
+bool tt_xm_test_abstract(pid_t pid);
+bool tt_atom_test_lock(uint32_t *word, const uint32_t *set, uint32_t *cookie_out);
+void tt_atom_test_claim(uint32_t fake_cookie);
+/* test hook (TITANIA_TEST_HOOKS=1): messages and session tables across processes (tests/xwindow.c)
+ *   0: a packet of our own making to h's owner: in = tt_xm_hdr + payload (n bytes), a = the size of a sparse memfd
+ *      sent instead of the payload (0: inline), b = ms to wait -> out = the reply's header + payload (outmax);
+ *      1 replied, 0 no reply (closed), -1 no connection
+ *   1: a connections to h's owner, kept open -> how many are served; a = 0 closes them (and 2's)
+ *   2: in = a request header, a copies of it on one connection whose replies are never read -> how many went
+ *   3: HWND table slot a -> out = uint64_t[2] (word, tid | tag << 32); in (uint64_t[2]) is stored first if given
+ *   4: the check a process makes of the table when it opens it, again
+ *   5: atom table lock word: in = a value to store (or NULL) -> out = uint32_t[2] (word, instance); 1: shared table
+ *   6: atom table: a = an instance to store (a dead namespace's table); 0: the check made when it is opened, again
+ *   7: connections this process serves now
+ *   8: tt_pid_alive(a)   9: tt_proc_alive_tag(a, b)   15: tt_proc_tag of process a's start
+ *  10: this process's broker socket -> out (char[outmax])   11: is pid a reachable at the old abstract address
+ *  12: kill(a, b)   13: getuid()   14: 1 in the first pid namespace */
+static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n, void *out, UINT outmax, UINT_PTR a, UINT_PTR b)
+{
+    if (!test_hooks_on()) return -1;
+    pid_t pid = h ? tt_xwin_owner(h, NULL) : 0;
+    switch (what) {
+    case 0: {
+        if (!pid || !in || n < sizeof(tt_xm_hdr)) return -1;
+        tt_xm_hdr q, rep = {}; memcpy(&q, in, sizeof q);
+        std::vector<uint8_t> o;
+        int r = tt_xm_test_packet(pid, &q, (const uint8_t *)in + sizeof q, n - sizeof q, a, &rep, &o, (int)b);
+        if (r == 1 && out && outmax >= sizeof rep) { memcpy(out, &rep, sizeof rep); size_t k = o.size() < outmax - sizeof rep ? o.size() : outmax - sizeof rep; memcpy((uint8_t *)out + sizeof rep, o.data(), k); }
+        return r;
+    }
+    case 1: return a ? (pid ? tt_xm_test_conns(pid, (int)a) : -1) : tt_xm_test_conns(0, 0);
+    case 2: { if (!pid || !in) return -1; tt_xm_hdr q; memcpy(&q, in, sizeof q); return tt_xm_test_flood(pid, &q, (int)a); }
+    case 3: return out && tt_xwin_test_slot((int)a, (uint64_t *)out, (const uint64_t *)in);
+    case 4: tt_xwin_test_reclaim(); return 1;
+    case 5: { uint32_t *o = (uint32_t *)out; return o && tt_atom_test_lock(&o[0], (const uint32_t *)in, &o[1]); }
+    case 6: tt_atom_test_claim((uint32_t)a); return 1;
+    case 7: return tt_xm_live_connections();
+    case 8: return tt_pid_alive((pid_t)a);
+    case 9: return tt_proc_alive_tag((pid_t)a, (uint32_t)b);
+    case 10: if (!out || !outmax) return -1; tt_xm_test_broker_path((char *)out, outmax); return 1;
+    case 11: return tt_xm_test_abstract((pid_t)a);
+    case 12: return kill((pid_t)a, (int)b) == 0;
+    case 13: return (INT_PTR)getuid();
+    case 14: return tt_pidns_id() == 0xEFFFFFFCull;
+    case 15: return (INT_PTR)tt_proc_tag(tt_proc_start((pid_t)a));
+    }
+    return -1;
+}
 static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
@@ -7217,7 +7609,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),

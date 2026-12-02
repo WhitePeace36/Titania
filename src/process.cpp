@@ -3105,6 +3105,7 @@ void tt_exit_process(int code)
     { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
+    { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file */
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
