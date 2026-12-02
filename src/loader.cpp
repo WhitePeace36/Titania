@@ -1895,6 +1895,9 @@ void tt_tls_alloc_for_thread(tt_thread *t)
 /* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows) */
 static BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
+    /* an EXE loaded as a library (LoadLibrary of a program file): Windows does not run its entry point,
+     * which is the program's start (bug: it ran the program, whose exit ended the caller) */
+    if (!(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */)) return TRUE;
     tt::AppCall app;
     return ((dllmain_t)m->entry)(m->base, reason, reserved);
 }
