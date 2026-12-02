@@ -220,5 +220,6 @@ While bringing up DXVK 3.2, Titania's fast thread start exposed a data race in D
 (5 s) is assigned later. The finish thread caches the timeout at the top of its loop, can
 read 0, treats the first submission as a GPU hang, and releases command buffers that are
 still executing. The driver then crashes reading freed memory. Wine's slower thread
-creation usually hides it. Fix: declare the field before the threads
-(`packaging/patches/dxvk/submission-timeout-race.patch`); it is worth reporting upstream.
+creation usually hides it. Fixed upstream in DXVK master 736e80b ("Defer queue thread
+initialization": the threads start at the end of the constructor), which `make deps` and the
+PKGBUILD pin; Titania no longer carries a patch.

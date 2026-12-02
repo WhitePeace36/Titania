@@ -30,7 +30,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Input: xkbcommon keyboard (layout-aware VKs), mouse, wheel (value120), raw input, pointer lock for mouse-look | ✅ (untested on real seats here) |
 | Monitors, display modes; **mode emulation** via `wp_viewport` with letterboxing | ✅ |
 | `vulkan-1.dll` / `winevulkan.dll` bridge (633 commands, Vulkan 1.4 headers) | ✅ |
-| **Direct3D 11 via DXVK 3.2** (d3d11 + dxgi, swapchain, present) | ✅ |
+| **Direct3D 11 via DXVK** (d3d11 + dxgi, swapchain, present) | ✅ |
 | **Direct3D 8, 9, 10 via DXVK** (d3d10.dll/d3d10_1.dll are Titania's, over DXVK's d3d10core) | ✅ |
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
@@ -74,7 +74,7 @@ are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 ```sh
 make all                  # all of it: 64- and 32-bit runtimes, both test suites' programs, deps/
 make                      # -> build/titania (= make runtime: the runtime for one ARCH)
-make deps                 # -> deps/: Titania's own DXVK (patched, built from source) and VKD3D-Proton
+make deps                 # -> deps/: Titania's own DXVK (pinned master commit, built from source) and VKD3D-Proton
 make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpulse, lib32-pixman,
                           #    lib32 Mesa/Vulkan, lib32-wayland ...; titania starts it for 32-bit programs)
 make check32              # the test suite as 32-bit programs (i686-w64-mingw32)
@@ -164,8 +164,8 @@ runtime and, when it fails, retried a day later (five attempts at most). `titani
 installs by hand. The 2005 and 2008 runtimes are side-by-side assemblies (`C:\windows\winsxs`): a
 program finds them through its manifest, as on Windows.
 
-Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source with
-the patch, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
+Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source at
+the pinned commit, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
 directory. The pins are the same as in `packaging/deps.sh`; change both together and regenerate
 the checksums (`makepkg -g`) and `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`).
 
@@ -175,9 +175,9 @@ the checksums (`makepkg -g`) and `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`
 build/titania game.exe [args...]
 ```
 
-Direct3D runs on Titania's own pinned DXVK and VKD3D-Proton: `make deps` builds DXVK 3.2 from
-source with `packaging/patches/dxvk/submission-timeout-race.patch` (no DXVK release has that fix yet; without
-it the first submission can be misreported as a GPU hang) and fetches the VKD3D-Proton 3.1
+Direct3D runs on Titania's own pinned DXVK and VKD3D-Proton: `make deps` builds DXVK from
+source at a pinned master commit (736e80b: it contains the upstream fix for a 3.2 race that can
+misreport the first submission as a GPU hang; no DXVK release has it yet) and fetches the VKD3D-Proton 3.1
 release (sha256-checked) into `deps/`; `make install` installs them under
 `$LIBDIR/titania/{dxvk,vkd3d-proton}`. Search order for these DLLs: next to the game,
 `TITANIA_DLL_PATH`, Titania's own copies, then an installed Proton's (the last fallback, also for
@@ -222,7 +222,7 @@ remote-swapchain checks on KWin), ending with `== N passed, N failed, N skipped`
 hardware or optional components (a GPU with DXVK/VKD3D-Proton, `/dev/uinput`, FFmpeg) are
 skipped with the reason. `make check32` runs the same suite as 32-bit programs. The Direct3D
 and display results were validated on an AMD Radeon R9 M360 (GCN1, RADV) with Weston's GL
-renderer, PipeWire, DXVK 3.2 and VKD3D-Proton 3.1.
+renderer, PipeWire, DXVK 3.2 (the Direct3D tests also on master 736e80b) and VKD3D-Proton 3.1.
 
 The uinput test drives a real kernel gamepad (evdev ioctls, udev hotplug, force feedback);
 it runs when `/dev/uinput` is writable, e.g. after `sudo setfacl -m u:$USER:rw /dev/uinput`.
@@ -278,7 +278,7 @@ VKD3D-Proton (LGPL-2.1-or-later; source at
 
 - `docs/ANALYSIS_PROMPT.md` is a prompt for an AI agent to audit Wine upstream and Proton-GE
   for performance and compatibility improvements. Its findings feed the roadmap.
-- `packaging/patches/dxvk/submission-timeout-race.patch` fixes a DXVK 3.2 initialization race that this
-  runtime exposed. See docs/arch/graphics.md.
+- Titania's fast thread start exposed a DXVK 3.2 initialization race, fixed upstream in
+  736e80b (the pinned commit). See docs/arch/graphics.md.
 - Third-party: Vulkan headers (Apache-2.0/MIT, `third_party/vulkan`), `kde-output-order-v1.xml`
   (MIT-CMU, `third_party/protocols`).
