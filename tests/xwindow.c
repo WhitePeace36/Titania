@@ -919,8 +919,24 @@ static LRESULT CALLBACK embed_kid_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_SETFOCUS: kid_focus = 1; return 0;
     case WM_KILLFOCUS: kid_focus = 2; return 0;
     case WM_KEYDOWN: if (wp == 'Q') kid_keys++; return 0;
+    case WM_SETCURSOR: SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM)); return TRUE;   /* review 104b M2 */
     }
     return DefWindowProcW(h, m, wp, lp);
+}
+static volatile LONG host2_keys;   /* the host's second toplevel (review 104b H2) */
+static LRESULT CALLBACK embed_host2_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_KEYDOWN && wp == 'Q') host2_keys++;
+    return DefWindowProcW(h, m, wp, lp);
+}
+typedef long long (WINAPI *xt_t)(HWND, int, int, unsigned long long *);
+/* a crafted embed channel of this process (TitaniaXembedTest with x -2) */
+static long long craft(xt_t xt, HWND child, HWND parent, int what, unsigned long long *keep)
+{
+    unsigned long long o[4] = { (ULONG_PTR)child, (ULONG_PTR)parent, keep ? *keep : 0, 0 };
+    long long r = xt(NULL, -2, what, o);
+    if (keep) *keep = o[2];
+    return r;
 }
 static void pump_for(DWORD ms)
 {
@@ -943,12 +959,52 @@ static int wait_event(HANDLE ev, DWORD ms)   /* pumping meanwhile (the other pro
 /* the embedded child's process: embedkid <parent> <origin x> <origin y> */
 static int embed_kid(int argc, char **argv)
 {
-    if (argc < 5) return 90;
+    if (argc < 6) return 90;
     HWND p = parse_hwnd(argv[2]); LONG ox = atol(argv[3]), oy = atol(argv[4]);
+    int pixels = atoi(argv[5]);
     HANDLE ready = OpenEventA(EVENT_ALL_ACCESS, FALSE, "xwindow-embed-ready"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "xwindow-embed-go");
     CHECK(ready && go);
     WNDCLASSW wc = { 0, embed_kid_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xwembedkid" };
     RegisterClassW(&wc);
+    /* what a crafted process could send on an embed channel (review 104b) */
+    xt_t xt = (xt_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
+    CHECK(xt != NULL);
+    if (xt) {
+        HWND cw = CreateWindowExW(0, L"xwembedkid", L"craft", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+        /* H1: memfds the compositor cannot map writable (write-sealed, future-write-sealed, read-only, hugetlb)
+         * ended the host's whole Wayland connection; the host takes no file from us now (the pixel checks
+         * after this show its connection still works) */
+        for (int what = 1; what <= 4; what++) { long long r = craft(xt, cw, p, what, NULL); CHECK(r == 0); if (r) printf("craft %d: %lld\n", what, r); }
+        /* a buffer asked for comes from the host, sealed against shrinking and growing, and the seals sealed */
+        long long b = craft(xt, cw, p, 7, NULL);
+        if (pixels) { CHECK((b & 0xFF) == 1 && (b >> 8) == (2 | 4 | 1) /* F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL */); if ((b & 0xFF) != 1) printf("craft 7: %lld\n", b); }
+        else CHECK(b == 0);   /* no compositor: refused */
+        /* M1: the focus taken by a child that was never placed: refused (XE_KILLFOCUS) */
+        CHECK(craft(xt, cw, p, 5, NULL) == 1);
+        /* M1: a capture without the pointer over it: the host's clicks stay the host's */
+        unsigned long long keep = 0;
+        CHECK(craft(xt, cw, p, 6, &keep) >= 0);
+        HANDLE cap = OpenEventA(EVENT_ALL_ACCESS, FALSE, "xwindow-embed-cap");
+        CHECK(cap != NULL);
+        SetEvent(ready);
+        CHECK(wait_event(cap, 15000));
+        long long n = craft(xt, cw, p, 9, &keep);
+        CHECK(n == 0);
+        if (n) printf("craft 6: %lld mouse messages after a capture taken without the pointer\n", n);
+        /* M5: at most 64 embedded children per process */
+        static HWND many[70]; static unsigned long long socks[70];
+        int opened = 0;
+        for (int i = 0; i < 70; i++) {
+            many[i] = CreateWindowExW(0, L"xwembedkid", L"many", WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+            socks[i] = 0;
+            if (craft(xt, many[i], p, 8, &socks[i]) >= 0) opened++; else socks[i] = ~0ull;
+        }
+        CHECK(opened == 64);
+        if (opened != 64) printf("craft 8: %d embed channels taken\n", opened);
+        for (int i = 0; i < 70; i++) { if (socks[i] != ~0ull) craft(xt, many[i], p, 10, &socks[i]); DestroyWindow(many[i]); }
+        DestroyWindow(cw);
+        pump_for(500);   /* the host lets them go */
+    }
     HWND e = CreateWindowExW(0, L"xwembedkid", L"kid", WS_CHILD | WS_VISIBLE, 10, 20, 100, 80, p, NULL, NULL, NULL);
     CHECK(e != NULL);
     CHECK(GetParent(e) == p);
@@ -971,14 +1027,17 @@ static int embed_kid(int argc, char **argv)
     if (kid_click != MAKELPARAM(30, 40)) printf("embedded child: click at %ld (want 30,40)\n", kid_click);
     CHECK(GetFocus() == e);
     CHECK(kid_keys == 1);
+    CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM));
     /* moved: the parent's process shows it at the new place */
     MoveWindow(e, 150, 20, 100, 80, TRUE);
     UpdateWindow(e);
     ResetEvent(go); SetEvent(ready);
     CHECK(wait_event(go, 15000));
-    /* the parent's process took the focus back */
+    /* the parent's process took the focus back; one key came after its toplevel was activated again (H2) */
     for (int i = 0; i < 300 && GetFocus() == e; i++) pump_for(10);
     CHECK(GetFocus() == NULL && kid_focus == 2);
+    CHECK(kid_keys == 2);
+    if (kid_keys != 2) printf("embedded child: %ld keys (want 2)\n", kid_keys);
     ShowWindow(e, SW_HIDE);
     ResetEvent(go); SetEvent(ready);
     CHECK(wait_event(go, 15000));
@@ -996,20 +1055,37 @@ static int embed_kid(int argc, char **argv)
 }
 static void test_embed(int pixels)
 {
-    typedef long long (WINAPI *xt_t)(HWND, int, int, unsigned long long *);
     xt_t xt = (xt_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
-    if (!xt) { printf("embed: no test hook (TITANIA_TEST_HOOKS=1)\n"); fails++; return; }
+    BOOL (WINAPI *wlfocus)(HWND, BOOL) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFocus");
+    int (WINAPI *pace)(HWND, int, LONGLONG *, int, void *, const LONGLONG *) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPace");
+    if (!xt || !wlfocus) { printf("embed: no test hook (TITANIA_TEST_HOOKS=1)\n"); fails++; return; }
+    WNDCLASSW wc2 = { 0, embed_host2_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xwembedhost2" };
+    RegisterClassW(&wc2);
+    HWND t2 = CreateWindowExW(0, L"xwembedhost2", L"host 2", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 500, 50, 200, 150, NULL, NULL, NULL, NULL);
+    CHECK(t2 != NULL);
     HWND t = CreateWindowExW(0, L"STATIC", L"host", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 50, 400, 300, NULL, NULL, NULL, NULL);
     HWND p = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 20, 30, 300, 200, t, NULL, NULL, NULL);
     CHECK(t && p);
     pump_for(300);
     POINT o = { 0, 0 }, to = { 0, 0 }; ClientToScreen(p, &o); ClientToScreen(t, &to);
     HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "xwindow-embed-ready"), go = CreateEventA(NULL, TRUE, FALSE, "xwindow-embed-go");
+    HANDLE cap = CreateEventA(NULL, FALSE, FALSE, "xwindow-embed-cap");
     char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
-    sprintf(cmd + strlen(cmd), " embedkid %p %ld %ld", (void *)p, o.x, o.y);
+    sprintf(cmd + strlen(cmd), " embedkid %p %ld %ld %d", (void *)p, o.x, o.y, pixels);
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0); return; }
-    CHECK(wait_event(ready, 20000));
+    /* the child's process holds a capture it took without the pointer (review 104b M1): a click on our
+     * own window (outside the parent of its children) stays ours */
+    CHECK(wait_event(ready, 30000));
+    SetCursorPos(to.x + 5, to.y + 5);
+    {
+        INPUT c[2] = { { INPUT_MOUSE }, { INPUT_MOUSE } };
+        c[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN; c[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        CHECK(SendInput(2, c, sizeof c[0]) == 2);
+    }
+    pump_for(50);
+    SetEvent(cap);
+    CHECK(wait_event(ready, 30000));
     /* the child's window is ours to find, with screen coordinates through our window */
     HWND e = FindWindowExW(p, NULL, L"xwembedkid", NULL);
     CHECK(e != NULL);
@@ -1032,6 +1108,18 @@ static void test_embed(int pixels)
         const char *hold = getenv("XWINDOW_EMBED_HOLD");   /* the runner takes a compositor screenshot meanwhile */
         if (hold) pump_for((DWORD)atoi(hold));
     }
+    /* its cursor shape only while the pointer is over it; ours again when it leaves (review 104b M2:
+     * the child's I-beam stayed on our windows) */
+    SetCursorPos(o.x + 250, o.y + 150); pump_for(50);
+    long long cur = xt(NULL, -1, 0, NULL);
+    CHECK(cur == 32512);   /* our arrow over our own window */
+    SetCursorPos(o.x + 10 + 30, o.y + 20 + 40);
+    for (int i = 0; i < 300 && (cur = xt(NULL, -1, 0, NULL)) != 32513; i++) pump_for(10);
+    CHECK(cur == 32513);   /* the child's I-beam over it */
+    SetCursorPos(o.x + 250, o.y + 150);
+    for (int i = 0; i < 300 && (cur = xt(NULL, -1, 0, NULL)) != 32512; i++) pump_for(10);
+    CHECK(cur == 32512);
+    if (cur != 32512) printf("embed: cursor %lld after the pointer left the child\n", cur);
     /* a click over it goes to its process, in its client coordinates; then keys (it took the focus) */
     SetCursorPos(o.x + 10 + 30, o.y + 20 + 40);
     INPUT in[2] = { { INPUT_MOUSE }, { INPUT_MOUSE } };
@@ -1051,6 +1139,21 @@ static void test_embed(int pixels)
         /* clipped by the parent's client area (300 wide): its right part is not there */
         CHECK(xt(t, sx + 245, sy + 30, out) == 0x0000FF && xt(t, sx + 255, sy + 30, out) == -1);
     }
+    /* review 104b H2: the compositor activates our other toplevel: keys typed there are ours, not the
+     * child's (it loses the focus); activated again, the child gets the focus back and the next key */
+    CHECK(GetFocus() == e);
+    wlfocus(t, FALSE); wlfocus(t2, TRUE);
+    CHECK(GetFocus() == t2);
+    CHECK(SendInput(2, k, sizeof k[0]) == 2);
+    for (int i = 0; i < 100 && !host2_keys; i++) pump_for(10);
+    CHECK(host2_keys == 1);
+    if (host2_keys != 1) printf("embed: %ld keys reached our second toplevel (want 1)\n", host2_keys);
+    wlfocus(t2, FALSE); wlfocus(t, TRUE);
+    CHECK(GetFocus() == e);
+    pump_for(200);   /* the child takes it again (XE_FOCUSIN, its SetFocus) */
+    CHECK(SendInput(2, k, sizeof k[0]) == 2);
+    pump_for(200);
+    CHECK(host2_keys == 1);
     SetFocus(t);   /* our window takes the keyboard back: the child loses it */
     CHECK(GetFocus() == t);
     /* and gives it to the child (its process sets it: XC_SETFOCUS), then takes it back again */
@@ -1065,6 +1168,17 @@ static void test_embed(int pixels)
     for (int i = 0; i < 300 && xt(t, sx + 155, sy + 30, out) != -1; i++) pump_for(10);
     CHECK(xt(t, sx + 155, sy + 30, out) == -1);   /* hidden */
     CHECK(out[0] == 1);                           /* but still embedded */
+    if (pixels && pace) {
+        /* review 104b M4: our toplevel hidden and shown with a new surface while the child is hidden: its
+         * subsurface goes with the old surface and is made anew on the new one (it was tied to the old
+         * one, and a new surface at the same address looked like the same) */
+        LONGLONG pb[8]; CHECK(pace(t, 3, pb, 8, NULL, NULL) == 0);
+        ShowWindow(t, SW_HIDE); pump_for(50);
+        ShowWindow(t, SW_SHOW); pump_for(300);
+        long long stale = xt(t, -3, 0, out);
+        CHECK(stale == 0);
+        if (stale) printf("embed: %lld embedded children not on the toplevel's new surface\n", stale);
+    }
     SetEvent(go);
     CHECK(wait_event(ready, 20000));
     for (int i = 0; i < 300; i++) { xt(t, 0, 0, out); if (!out[0]) break; pump_for(10); }
@@ -1081,8 +1195,8 @@ static void test_embed(int pixels)
     if (code) printf("embedkid: exit code %lu\n", code);
     for (int i = 0; i < 300; i++) { xt(t, 0, 0, out); if (!out[0]) break; pump_for(10); }
     CHECK(out[0] == 0);   /* its process ended: nothing of it is left in our window */
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
-    DestroyWindow(t);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go); CloseHandle(cap);
+    DestroyWindow(t); DestroyWindow(t2);
 }
 int main(int argc, char **argv)
 {
