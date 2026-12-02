@@ -2546,6 +2546,14 @@ static void grab_end(void)
     wl.grab_ww = NULL;
     if (g->win) tt_user_on_grab_end(g->win);
 }
+/* the current wl_pointer.frame group had an absolute position the program got: the pointer was not locked
+ * when the compositor made the event, and the group's relative_motion (KWin sends it after the motion) is
+ * the same motion. It must not move the locked virtual cursor once more: a program that saw the motion and
+ * then hid the cursor and called SetCursorPos (mouse-look start) found the cursor one motion off the place
+ * it set when the relative part was dispatched after the lock (bug, topic 108). Frames need wl_pointer v5. */
+static bool frame_abs_seen;
+static unsigned rel_delay_ms;   /* test hook: the event thread waits this long before each relative motion */
+static void abs_seen(struct wl_pointer *p) { if (wl_pointer_get_version(p) >= 5) frame_abs_seen = true; }
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
     struct tt_wl_window *ww = surface_window(s);
@@ -2558,7 +2566,7 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
     update_lock();
     if (ww->win) {
         tt_user_on_pointer_enter(ww->win, true);
-        if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(ww->win, ax, ay); }
+        if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(ww->win, ax, ay); abs_seen(p); }
     }
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
@@ -2576,6 +2584,7 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     if (!ww || !ww->win || wl.locked || warp_swallow(ww, x, y)) return;
     double ax, ay; map_pointer(ww, x, y, &ax, &ay);
     tt_user_on_pointer_motion(ww->win, ax, ay);
+    abs_seen(p);
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
 {
@@ -2595,7 +2604,7 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
     struct tt_wl_window *ww = wl.pointer_focus;
     if (ww && ww->win) tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { axis_have120 = false; }
+static void ptr_frame(void *d, struct wl_pointer *p) { axis_have120 = false; frame_abs_seen = false; }
 static void ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) {}
 static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) {}
 static void ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) {}
@@ -2614,8 +2623,10 @@ static const struct wl_pointer_listener pointer_listener = {
 
 static void rel_motion(void *d, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
 {
-    tt_user_on_pointer_relative(wl_fixed_to_double(dx), wl_fixed_to_double(dy), wl_fixed_to_double(udx), wl_fixed_to_double(udy));
+    if (unsigned ms = __atomic_load_n(&rel_delay_ms, __ATOMIC_RELAXED)) usleep(ms * 1000);
+    tt_user_on_pointer_relative(wl_fixed_to_double(dx), wl_fixed_to_double(dy), wl_fixed_to_double(udx), wl_fixed_to_double(udy), frame_abs_seen);
 }
+void tt_wl_test_rel_delay(unsigned ms) { __atomic_store_n(&rel_delay_ms, ms, __ATOMIC_RELAXED); }
 static const struct zwp_relative_pointer_v1_listener relptr_listener = { rel_motion };
 
 /* ------------------------------------------------------------------ keyboard */

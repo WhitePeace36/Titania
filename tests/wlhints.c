@@ -288,6 +288,26 @@ static void test_warp(void)
     CHECK(pos_is(cx + 60, cy + 40));
     CHECK(fake(1, 1, 1));
     CHECK(wait_pos(cx + 61, cy + 41, 2000));
+    /* the relative part of a motion the program already got as a position does not move the cursor once
+     * more when it is dispatched after the program locked the pointer (bug, topic 108: hide the cursor and
+     * SetCursorPos right after a motion, and the cursor was that motion off the place set). The event
+     * thread holds each relative motion back 300 ms so the lock comes in between. */
+    {
+        BOOL (WINAPI *ptr)(HWND, int, int, UINT, BOOL, UINT) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+        CHECK(ptr && ptr(win, 300, 0, 4, FALSE, 0));
+        CHECK(fake(1, 7, 3));
+        CHECK(wait_pos(cx + 68, cy + 44, 2000));     /* the position came, its relative part is held */
+        ShowCursor(FALSE);
+        CHECK(SetCursorPos(cx, cy) && pos_is(cx, cy));   /* warp, then lock */
+        pump_for(600);                                    /* the relative part is dispatched while locked */
+        CHECK(pos_is(cx, cy));
+        CHECK(ptr && ptr(win, 0, 0, 4, FALSE, 0));
+        ShowCursor(TRUE);
+        CHECK(wait_warps_done(2000));
+        pump_for(100);
+        CHECK(fake(1, 1, 1));                             /* the pointer is where the cursor is */
+        CHECK(wait_pos(cx + 1, cy + 1, 2000));
+    }
     /* the same with a clip-based mouse-look (hidden cursor + ClipCursor, no SetCursorPos while locked) */
     RECT all = { 0, 0, sw, sh };
     CHECK(SetCursorPos(400, 300) && wait_warps_done(2000));

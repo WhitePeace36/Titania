@@ -3991,6 +3991,7 @@ static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BO
     if (!w || !w->wl) return FALSE;
     if (button == 1) { tt_wl_test_reenter(w->wl); return TRUE; }   /* the compositor's move or resize ends */
     if (button == 2 || button == 3) { tt_wl_test_resizing(w->wl, button == 2); return TRUE; }   /* a configure with / without the resizing state */
+    if (button == 4) { tt_wl_test_rel_delay((unsigned)x); return TRUE; }   /* the event thread waits x ms before each relative motion */
     tt_user_on_pointer_motion(w, x, y);
     if (button) tt_wl_test_button(w->wl, button, down, serial);
     return TRUE;
@@ -5152,7 +5153,7 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
     post_mouse(w, WM_MOUSEMOVE, 0);
     track_motion();
 }
-void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
+void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, bool absolute)
 {
     note_input();
     tt_dinput_mouse_move(udx, udy);                                    /* DirectInput reports unaccelerated motion */
@@ -5167,7 +5168,7 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
             post_raw(&ri);
         }
     }
-    if (pointer_locked && pointer_window) {
+    if (pointer_locked && pointer_window && !absolute) {
         /* virtual cursor for games that warp the pointer (mouse-look) */
         vcur_x += dx; vcur_y += dy;
         clamp_clip();

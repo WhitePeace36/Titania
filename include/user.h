@@ -221,6 +221,7 @@ void  tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uin
 int   tt_wl_test_grab(uint32_t *serial, int *edges);
 bool  tt_wl_test_key(uint32_t evdev, bool down);   /* a key through the xkb state, as the compositor sends it */
 void  tt_wl_test_reenter(struct tt_wl_window *ww);
+void  tt_wl_test_rel_delay(unsigned ms);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
 LRESULT tt_call_proc_raw(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);   /* CallWindowProc without translation */
@@ -237,7 +238,8 @@ void tt_user_on_focus(tt_window *w, bool focused);
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t keysym_lower, uint32_t utf32, bool repeat);
 void tt_user_on_kb_locks(uint32_t group, bool caps, bool num);   /* wl_keyboard.modifiers: Caps/Num Lock, layout group */
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy);
-void tt_user_on_pointer_relative(double dx, double dy, double dx_unaccel, double dy_unaccel);
+/* absolute: the same motion already came as an absolute position (it does not move the locked virtual cursor) */
+void tt_user_on_pointer_relative(double dx, double dy, double dx_unaccel, double dy_unaccel, bool absolute);
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120);
 void tt_user_on_pointer_enter(tt_window *w, bool entered);
