@@ -101,6 +101,8 @@ int main(void)
     CHECK_ERR(PerfSetCounterRefValue(NULL, a, 1, &value), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterRefValue(prov, NULL, 1, &value), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterRefValue(prov2, a, 1, &value), ERROR_INVALID_PARAMETER);   /* not this provider's instance */
+    /* review 79 F7: a counter smaller than a pointer cannot hold the address (64-bit: the 4-byte counter 2) */
+    CHECK_ERR(PerfSetCounterRefValue(prov, a, 2, &value), sizeof(void *) > 4 ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS);
     CHECK_ERR(PerfSetULongCounterValue(prov, a, 2, 41), ERROR_SUCCESS);
     CHECK_ERR(PerfIncrementULongCounterValue(prov, a, 2, 2), ERROR_SUCCESS);
     CHECK_ERR(PerfDecrementULongCounterValue(prov, a, 2, 1), ERROR_SUCCESS);

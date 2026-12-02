@@ -880,10 +880,7 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
 /* ---- URL and time helpers ---- */
 static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt_url_components<WCHAR> *uc)
 {
-    bool path_ptr = uc && uc->dwStructSize == sizeof *uc && uc->lpszUrlPath, extra_asked = uc && uc->dwStructSize == sizeof *uc && (uc->lpszExtraInfo || uc->dwExtraInfoLength);
-    DWORD path_len = uc && uc->dwStructSize == sizeof *uc ? uc->dwUrlPathLength : 0;
     DWORD e = tt_crack_url(url, n, flags, uc, true);
-    TT_TRACE("WinHttpCrackUrl(%s): path %s/%u, extra %s -> %u\n", tt::U8(url).c_str(), path_ptr ? "buffer" : "pointer", (unsigned)path_len, extra_asked ? "asked" : "not asked", (unsigned)e);
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }

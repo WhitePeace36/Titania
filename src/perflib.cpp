@@ -181,6 +181,9 @@ static WINAPI ULONG tt_PerfSetCounterRefValue(HANDLE h, PerfCountersetInstance *
     ULONG size = 0, err = 0;
     BYTE *c = counter_locked(p, inst, id, &size, &err);
     if (!c) return err;
+    /* review 79 F7: the address fits the counter's slot only when it is pointer-sized at least (a 4-byte last
+     * counter of a 64-bit program would run into the instance name) */
+    if (size < sizeof addr) return ERR_INVALID_PARAMETER;
     memcpy(c, &addr, sizeof addr);
     return 0;
 }
