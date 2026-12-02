@@ -1378,6 +1378,23 @@ static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
     *ace = p;
     return TRUE;
 }
+/* DeleteAce (RtlDeleteAce): the ACEs after it move up, the freed bytes are zeroed. clr.dll (the .NET
+ * Framework 4) imports it and calls it at every start. */
+static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
+{
+    if (!acl || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *base = (BYTE *)(acl + 1), *end = (BYTE *)acl + acl->AclSize, *p = base, *at = nullptr;
+    for (DWORD k = 0; k < acl->AceCount; k++) {
+        if (p + 4 > end || *(WORD *)(p + 2) < 4 || p + *(WORD *)(p + 2) > end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (k == i) at = p;
+        p += *(WORD *)(p + 2);
+    }
+    WORD n = *(WORD *)(at + 2);
+    memmove(at, at + n, (size_t)(p - (at + n)));
+    memset(p - n, 0, n);
+    acl->AceCount--;
+    return TRUE;
+}
 /* AddAce (RtlAddAce): copies a list of ready-made ACEs in before index `start` (past the end:
  * appended). Object ACE types (5-8) need ACL_REVISION_DS, compound ACEs (4) revision 3; the ACL's
  * revision is raised to the one given. */
@@ -4063,7 +4080,7 @@ TT_EXPORTS("advapi32", security,
     TT_X(InitializeSecurityDescriptor), TT_X(IsValidSecurityDescriptor), TT_X(GetSecurityDescriptorLength),
     TT_X(SetSecurityDescriptorDacl), TT_X(GetSecurityDescriptorDacl), TT_X(SetSecurityDescriptorOwner),
     TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl), TT_X(InitializeAcl), TT_X(AddAccessAllowedAce),
-    TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddAccessDeniedAceEx), TT_X(AddAuditAccessAce), TT_X(AddAuditAccessAceEx), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(GetAce), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD), TT_X(IsValidAcl),
+    TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddAccessDeniedAceEx), TT_X(AddAuditAccessAce), TT_X(AddAuditAccessAceEx), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(DeleteAce), TT_X(GetAce), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD), TT_X(IsValidAcl),
     TT_X(GetSecurityInfo), TT_X(GetNamedSecurityInfoW), TT_X(GetNamedSecurityInfoA), TT_X(SetSecurityInfo),
     TT_X(SetNamedSecurityInfoW), TT_X(SetNamedSecurityInfoA), TT_X(SetKernelObjectSecurity), TT_X(GetKernelObjectSecurity), TT_X(SetFileSecurityA), TT_X(GetExplicitEntriesFromAclW),
     { "GetExplicitEntriesFromAclA", (void *)tt_GetExplicitEntriesFromAclW },   /* SID trustees only: the same layout */

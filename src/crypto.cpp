@@ -222,6 +222,24 @@ template <class C> static BOOL enum_providers(DWORD i, DWORD *type, C *name, DWO
     *len = (DWORD)need;
     return TRUE;
 }
+/* CryptGetDefaultProvider: Windows 10's defaults (clr.dll of the .NET Framework 4 imports it) */
+template <class C> static BOOL default_provider(DWORD type, DWORD *reserved, DWORD flags, C *name, DWORD *len)
+{
+    if (reserved || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~3u || (flags & 3) == 3) { tt_set_last_error(0x80090009 /* NTE_BAD_FLAGS */); return FALSE; }
+    const char *n = type == 1 ? "Microsoft Strong Cryptographic Provider" : type == 24 ? "Microsoft Enhanced RSA and AES Cryptographic Provider" :
+                    type == 13 ? "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider" : type == 12 ? "Microsoft RSA SChannel Cryptographic Provider" :
+                    type == 3 ? "Microsoft Base DSS Cryptographic Provider" : type == 2 ? "Microsoft RSA Signature Cryptographic Provider" : nullptr;
+    if (!n) { tt_set_last_error(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */); return FALSE; }
+    size_t l = strlen(n), need = (l + 1) * sizeof(C);
+    if (!name) { *len = (DWORD)need; return TRUE; }
+    if (*len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    for (size_t k = 0; k <= l; k++) name[k] = (C)n[k];
+    *len = (DWORD)need;
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptGetDefaultProviderW(DWORD type, DWORD *r, DWORD f, WCHAR *name, DWORD *len) { return default_provider(type, r, f, name, len); }
+static WINAPI BOOL tt_CryptGetDefaultProviderA(DWORD type, DWORD *r, DWORD f, char *name, DWORD *len) { return default_provider(type, r, f, name, len); }
 static WINAPI BOOL tt_CryptEnumProvidersW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
 static WINAPI BOOL tt_CryptEnumProvidersA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
 static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
@@ -607,7 +625,7 @@ TT_EXPORTS("ncrypt", ncrypt,
     TT_X(NCryptEnumStorageProviders))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
-    TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
+    TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptGetDefaultProviderW), TT_X(CryptGetDefaultProviderA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetKeyParam), TT_X(CryptSetKeyParam), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW), TT_X(CryptSignHashA), TT_X(CryptVerifySignatureA), TT_X(CryptSetProvParam), TT_X(CryptDuplicateKey))

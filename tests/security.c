@@ -266,6 +266,21 @@ static HCRYPTKEY derive(HCRYPTPROV p, ALG_ID hash, ALG_ID alg, DWORD flags)
 static void test_capi_sym(void)
 {
     HCRYPTPROV full, base, aesp; HCRYPTKEY k, k2; BYTE buf[128]; DWORD len, dw;
+    /* CryptGetDefaultProvider (clr.dll of the .NET Framework 4 imports it; it was missing) */
+    {
+        WCHAR nm[128]; char na[128]; DWORD n = 0;
+        CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, NULL, &n) && n == sizeof(L"Microsoft Strong Cryptographic Provider"));
+        n = sizeof nm;
+        CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, nm, &n) && !wcscmp(nm, L"Microsoft Strong Cryptographic Provider"));
+        n = sizeof na;
+        CHECK(CryptGetDefaultProviderA(PROV_RSA_AES, NULL, CRYPT_USER_DEFAULT, na, &n) && !strcmp(na, MS_ENH_RSA_AES_PROV_A));
+        n = 4; SetLastError(0xdeadbeef);
+        CHECK(!CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, nm, &n) && GetLastError() == ERROR_MORE_DATA && n == sizeof(L"Microsoft Strong Cryptographic Provider"));
+        n = sizeof nm; SetLastError(0xdeadbeef);
+        CHECK(!CryptGetDefaultProviderW(999, NULL, CRYPT_MACHINE_DEFAULT, nm, &n) && GetLastError() == (DWORD)NTE_PROV_TYPE_NOT_DEF);
+        n = sizeof nm; SetLastError(0xdeadbeef);
+        CHECK(!CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, 4, nm, &n) && GetLastError() == (DWORD)NTE_BAD_FLAGS);
+    }
     CHECK(CryptAcquireContextA(&full, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT));
     CHECK(CryptAcquireContextA(&base, NULL, MS_DEF_PROV_A, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT));
     CHECK(CryptAcquireContextA(&aesp, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT));
@@ -2599,6 +2614,23 @@ int main(int argc, char **argv)
         CHECK(GetAce(a, 3, (void **)&e) && e->Mask == GENERIC_READ);
         CHECK(AddAce(a, ACL_REVISION_DS, MAXDWORD, NULL, 0) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER);
         CHECK(AddAce(a, ACL_REVISION_DS, MAXDWORD, first, 0) && a->AceCount == 4 && a->AclRevision == ACL_REVISION_DS);   /* revision raised */
+        /* DeleteAce (clr.dll of the .NET Framework 4 calls it at every start; it was missing): the rest moves up,
+         * the freed bytes are zero */
+        {
+            BYTE db[256]; ACL *d = (ACL *)db;
+            memcpy(db, ab, sizeof db);
+            ACCESS_ALLOWED_ACE *x = NULL;
+            CHECK(DeleteAce(d, 1) && d->AceCount == 3);
+            CHECK(GetAce(d, 0, (void **)&x) && x->Mask == GENERIC_READ);
+            CHECK(GetAce(d, 1, (void **)&x) && x->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && x->Mask == GENERIC_ALL && EqualSid(&x->SidStart, system));
+            CHECK(GetAce(d, 2, (void **)&x) && x->Mask == GENERIC_READ);
+            BYTE *endp = (BYTE *)x + x->Header.AceSize, zero = 0;
+            for (int k = 0; k < 8; k++) zero |= endp[k];
+            CHECK(zero == 0);
+            SetLastError(0xdeadbeef);
+            CHECK(!DeleteAce(d, 3) && GetLastError() == ERROR_INVALID_PARAMETER && d->AceCount == 3);
+            CHECK(DeleteAce(d, 2) && DeleteAce(d, 0) && DeleteAce(d, 0) && d->AceCount == 0);
+        }
         /* no room */
         BYTE small[sizeof(ACL) + 8]; ACL *sm = (ACL *)small;
         CHECK(InitializeAcl(sm, sizeof small, ACL_REVISION));
