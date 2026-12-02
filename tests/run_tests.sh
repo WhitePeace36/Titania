@@ -556,8 +556,11 @@ wayland_tests() {  # compositor-label
     # another process's child window in a host window: its pixels on screen (the compositor's screenshot)
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)
-        (cd $T && TITANIA_TEST_HOOKS=1 XWINDOW_EMBED_HOLD=3000 exec ../titania xwindow.exe embed >/dev/null 2>&1) & gp=$!
-        sleep 3; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        # the screenshot once the test says the child is on screen (its process first runs crafted channels
+        # for some seconds: a fixed sleep took the picture before the child existed)
+        (cd $T && TITANIA_TEST_HOOKS=1 XWINDOW_EMBED_HOLD=3000 exec ../titania xwindow.exe embed >"$sd/out" 2>&1) & gp=$!
+        i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q 'XWINDOW EMBED SHOWN' "$sd/out"; do sleep 0.1; i=$((i+1)); done
+        sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp; rm -f "$sd/out"
         png=$(ls "$sd"/*.png 2>/dev/null | head -1)
         if [ -n "$png" ]; then
             run "embedded child of another process on screen (its red and blue halves)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:3500 0000ff:3500 && echo ok"

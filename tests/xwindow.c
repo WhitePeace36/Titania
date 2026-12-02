@@ -1121,7 +1121,7 @@ static void test_embed(int pixels)
         CHECK(red == 0xFF0000 && blue == 0x0000FF);
         CHECK(out[1] >= 1 && out[3] == (unsigned long long)(ULONG_PTR)e);
         const char *hold = getenv("XWINDOW_EMBED_HOLD");   /* the runner takes a compositor screenshot meanwhile */
-        if (hold) pump_for((DWORD)atoi(hold));
+        if (hold) { printf("XWINDOW EMBED SHOWN\n"); fflush(stdout); pump_for((DWORD)atoi(hold)); }
     }
     /* its cursor shape only while the pointer is over it; ours again when it leaves (review 104b M2:
      * the child's I-beam stayed on our windows) */
