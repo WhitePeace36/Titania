@@ -10,6 +10,7 @@
  *                                 own directory; then start the "game"
  *                                 as the real one does: Linux system calls issued from this Windows program
  *   eos-game 0|1                  (started that way) expect the variables absent/present
+ *   parent-listed                 the parent process is in a process snapshot (it runs under another name)
  *   be-game ARG...                (a game behind a BattlEye launcher) say how it was started: by the builtin
  *                                 belauncher ("BE GAME via belauncher": the original launcher's path in
  *                                 PROTON_ORIG_LAUNCHER_NAME, BELauncher.ini's BEArg after the launcher's own
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <tlhelp32.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -317,6 +319,16 @@ int main(int argc, char **argv)
             CHECK(!linux_env("UPLAY_ARGUMENTS"));   /* the Windows environment is not the Linux one */
             CHECK(run(argv[i + 1], strcmp(argv[i + 2], "-") ? argv[i + 2] : NULL) == 0);
             i += 2;
+        }
+        else if (!strcmp(argv[i], "parent-listed")) {
+            HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            PROCESSENTRY32 pe = { sizeof pe };
+            DWORD me = GetCurrentProcessId(), parent = 0, found = 0;
+            CHECK(s != INVALID_HANDLE_VALUE);
+            for (BOOL ok = Process32First(s, &pe); ok; ok = Process32Next(s, &pe)) if (pe.th32ProcessID == me) parent = pe.th32ParentProcessID;
+            for (BOOL ok = Process32First(s, &pe); ok; ok = Process32Next(s, &pe)) if (parent && pe.th32ProcessID == parent) found = 1;
+            CloseHandle(s);
+            if (!found) { printf("FAIL parent-listed: parent %lu is not in the snapshot\n", parent); fails++; }
         }
         else if (!strcmp(argv[i], "cmdline")) {   /* the process's own view of how it was started; the rest are its arguments */
             char m[MAX_PATH] = "", self[512] = "";

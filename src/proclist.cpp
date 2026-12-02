@@ -70,7 +70,15 @@ static bool live(DWORD pid)
     ssize_t n = readlink(p, exe, sizeof exe - 1);
     if (n <= 0) return true;   /* cannot tell: keep it */
     exe[n] = 0;
-    return strstr(exe, "titania") != nullptr;   /* a reused PID is not ours */
+    /* a reused PID is not ours. Ours: a runtime path ("titania"), the runtime under a Wine preloader name (the EOS
+     * bootstrapper and its game run as wine64-preloader), or this runtime's file under any name. Bug (review 117
+     * M2): in a dev tree (.../Titania/build/wine64-preloader) both counted as dead, their records were removed and
+     * the bootstrapper could not get its game's path */
+    if (strstr(exe, "titania")) return true;
+    size_t k = strlen("-preloader");
+    if ((size_t)n > k && !strcmp(exe + n - k, "-preloader")) return true;
+    struct stat a, b;
+    return !stat(p, &a) && !stat("/proc/self/exe", &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 std::vector<tt_procinfo> tt_proclist(void)
 {

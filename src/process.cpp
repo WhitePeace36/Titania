@@ -3646,9 +3646,46 @@ static void *win_main_thread_early(void *p)
     return win_main_thread(p);
 }
 
+/* EOS Easy Anti-Cheat's bootstrapper starts its game the way it would under Proton: its Linux module reads
+ * /proc/self/exe, takes it for Wine's preloader and runs "<exe> <dir>/<exe without -preloader> Z:\...\game.exe"
+ * (traced under Proton 11: .../wine64-preloader .../wine64 ...). With the runtime under its own name it gives up
+ * and the game never starts. So the bootstrapper's process runs as "wine64-preloader": the runtime's hard link
+ * beside it (make, packaging/install.sh and the Steam tool ship it; a different file under that name is never
+ * run). Only for the bootstrapper with TITANIA_ANTICHEAT=1 (tt_anticheat_launcher: 2), in the 64-bit runtime once a
+ * 32-bit image has been handed on (review 117 L3: the 32-bit runtime has no wine64-preloader, it re-exec'd for nothing
+ * and said it was missing), before anything is set up; the game it starts arrives through wine_cli_drop_loader.
+ * The file checked is the file run: execveat on the descriptor (review 117 L4: no stat-then-exec race). */
+static void eos_bootstrapper_as_preloader(char **argv)
+{
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) return;
+    self[n] = 0;
+    const char *base = strrchr(self, '/');
+    if (!base || strstr(base, "-preloader")) return;   /* already */
+    std::string pre(self, (size_t)(base - self));
+    pre += "/wine64-preloader";
+    struct stat me, st;
+    int fd = open(pre.c_str(), O_PATH | O_CLOEXEC);
+    if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st) || st.st_dev != me.st_dev || st.st_ino != me.st_ino) {
+        fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
+                        "(make, make install and the Steam tool create it as a hard link of %s)\n", pre.c_str(), self);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    extern char **environ;
+    char *arg0 = argv[0];
+    argv[0] = (char *)pre.c_str();
+    syscall(SYS_execveat, fd, "", argv, environ, AT_EMPTY_PATH);
+    int e = errno;
+    argv[0] = arg0;   /* argv is used again; pre dies here (review 117 M1: argv[0] pointed into the freed string) */
+    close(fd);
+    fprintf(stderr, "titania: anticheat: cannot run %s: %s\n", pre.c_str(), strerror(e));
+}
+
 /* Wine's command line, as Proton's runtimes and programs that start a game the way Wine does use it. Wine's
  * preloader runs as "<dir>/wine64-preloader <dir>/wine64 PROGRAM ARGS..." (argv[1] is the loader it maps); EOS Easy
- * Anti-Cheat starts its game like that, built from /proc/self/exe. Under a "*-preloader" name a
+ * Anti-Cheat starts its game like that, built from /proc/self/exe (docs/ANTICHEAT.md). Under a "*-preloader" name a
  * following "wine"/"wine64" path is that loader: it is removed from argv (re-execs below then pass an ordinary
  * command line on). Returns the new argc. */
 static int wine_cli_drop_loader(int argc, char **argv)
@@ -3848,11 +3885,13 @@ int main(int argc, char **argv)
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
      * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; only with TITANIA_ANTICHEAT=1
      * and a BattlEye runtime). The original's path goes along as a Z: path */
+    int launcher = 0;
     {
         extern int tt_anticheat_launcher(const char *unix_exe);
         extern void tt_builtin_programs_install(const char *prefix);
         char real[PATH_MAX];
-        if (!getenv("PROTON_ORIG_LAUNCHER_NAME") && !getenv("TITANIA_SPAWN_FD") && tt_anticheat_launcher(exe_path) == 3 && realpath(exe_path, real)) {
+        launcher = tt_anticheat_launcher(exe_path);   /* 0 at once without TITANIA_ANTICHEAT=1 */
+        if (!getenv("PROTON_ORIG_LAUNCHER_NAME") && !getenv("TITANIA_SPAWN_FD") && launcher == 3 && realpath(exe_path, real)) {
             const char *p = getenv("TITANIA_PREFIX");
             char buf[PATH_MAX], stub[PATH_MAX + 64];
             if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
@@ -3876,6 +3915,7 @@ int main(int argc, char **argv)
         }
     }
     run_in_other_runtime(argv, exe_path);
+    if (TT_64 && launcher == 2) eos_bootstrapper_as_preloader(argv);   /* the image stays in this runtime */
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */

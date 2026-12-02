@@ -243,4 +243,42 @@ out=$(cd "$B/tests" && HOME="$EMPTY" "$WL/wine64-preloader" "$WL/notwine" antich
 ck "preloader + a program that is not Wine's loader runs that program" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read $WL/notwine" "$T/err"'
 out=$(cd "$B/tests" && HOME="$EMPTY" "$R" "Z:\\no\\such\\dir\\x.exe" 2>"$T/err"; echo "rc=$?")
 ck "a DOS path that names no file: cannot read" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read" "$T/err"'
+# 15. ... which works only when the bootstrapper's own /proc/self/exe is a preloader: with the switch on it runs as
+#     the runtime's hard link "wine64-preloader" beside it (bug: it ran as .../titania, EAC's module exited instead
+#     of starting the game and the launcher hung). Never without the switch, never another program, never a
+#     different file under that name.
+BOOT=$T/game/start_protected_game.exe
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$R" "$BOOT" cmdline a 2>"$T/err" | tr -d '\r')
+if [ "$WARCH" = x86_64 ]; then
+    ck "EOS bootstrapper with the switch: runs as wine64-preloader, same program and arguments" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/wine64-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*start_protected_game.exe$"'
+fi
+out=$(cd "$T/game" && HOME="$EMPTY" "$R" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+ck "EOS bootstrapper without the switch: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$R" anticheat.exe cmdline 2>"$T/err" | tr -d '\r')
+ck "another program with the switch: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
+RD=$T/rt; mkdir -p "$RD"; cp "$R" "$RD/titania"; cp "$(dirname "$R")/ntdll.so" "$RD/"
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+if [ "$WARCH" = x86_64 ]; then
+    ck "no wine64-preloader beside the runtime: said, the bootstrapper runs as it is" 'printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "wine64-preloader is missing" "$T/err"'
+    printf '#!/bin/sh\necho IMPOSTOR\n' >"$RD/wine64-preloader"; chmod +x "$RD/wine64-preloader"
+    out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+    ck "a different file named wine64-preloader is not run" '! printf "%s" "$out" | grep -q IMPOSTOR && printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "not this runtime" "$T/err"'
+else   # the 32-bit runtime has no wine64-preloader: no attempt, no message (review 117 L3: "missing" on every start)
+    ck "32-bit runtime: the bootstrapper runs as it is, nothing said" 'printf "%s" "$out" | grep -q "^SELF $RD/titania$" && ! grep -q "wine64-preloader" "$T/err"'
+fi
+# 16. Processes running under a preloader name, or as this runtime's file under another name, stay in the process
+#     list in a dev tree whose path has no "titania" (review 117 M2: .../Titania/build/wine64-preloader counted as
+#     dead, its record was removed, the bootstrapper could not get its game's path). The parent runs under that
+#     name and its child must find it in a snapshot.
+case "$T" in
+*titania*) echo "  (skipped: the test directory's path contains \"titania\")" ;;
+*)  DV=$T/Dev/build; mkdir -p "$DV"; cp "$(dirname "$R")/ntdll.so" "$DV/"
+    if ln "$R" "$DV/wine64-preloader" 2>/dev/null && ln "$R" "$DV/Runtime" 2>/dev/null; then
+        for n in wine64-preloader Runtime; do
+            out=$(cd "$B/tests" && HOME="$EMPTY" "$DV/$n" anticheat.exe launch "anticheat.exe parent-listed" 2>"$T/err" | tr -d '\r')
+            ck "a parent running as .../Dev/build/$n is in its child's process list" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! printf "%s" "$out" | grep -q FAIL'
+        done
+    else echo "  (skipped: no hard link in $T)"; fi ;;
+esac
+
 [ $fails -eq 0 ] && echo "ANTICHEAT SH OK"

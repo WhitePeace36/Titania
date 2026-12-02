@@ -86,7 +86,7 @@ OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
-runtime: $(BUILD)/titania $(BUILD)/ntdll.so
+runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(if $(filter i386,$(ARCH)),,$(BUILD)/wine64-preloader)
 all32:
 	$(MAKE) ARCH=i386 runtime
 
@@ -105,6 +105,11 @@ $(BUILD)/titania: $(OBJS) src/unixlib.dynlist
 	@tls=$$(( $$(LC_ALL=C readelf -lW $@.tmp | awk '$$1 == "TLS" { print $$6 }') + 0 )); \
 	if [ "$$tls" -gt 49152 ]; then echo "$@: static TLS is $$tls bytes (limit 48 KiB): avoid big thread_local objects" >&2; exit 1; fi
 	mv -f $@.tmp $@
+
+# the 64-bit runtime under the name of Wine's preloader, for EOS Easy Anti-Cheat (src/process.cpp
+# eos_bootstrapper_as_preloader): a hard link, /proc/self/exe must name it
+$(BUILD)/wine64-preloader: $(BUILD)/titania
+	ln -f $< $@
 
 # Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp)
 $(BUILD)/ntdll.so: | $(BUILD)
