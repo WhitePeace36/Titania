@@ -61,6 +61,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -405,6 +406,34 @@ void fg_detach(int)
     setsid();
     fg_detached = 1;
 }
+/* The install window (src/redist_ui.cpp) runs `titania --install-redist` with TITANIA_REDIST_PROGRESS_FD: what the
+ * install does goes there as well, one line per event, fields separated by tabs (none inside a field):
+ *   item  ID LABEL ARCHS          an entry this run installs, in order; ARCHS: its installer runs ("x64,x86",
+ *                                 "x86", or "x64+x86": one installer for both)
+ *   step  ID ARCH KIND TEXT       KIND wait, download, cached (a verified cached installer), verify, install,
+ *                                 detail (an installer's package or action, from its log), archdone (ARCH is
+ *                                 installed); ARCH x64, x86 or -
+ *   bytes ID ARCH DONE TOTAL BPS  a download (TOTAL 0: not known yet)
+ *   done  ID VERSIONS             installed
+ *   fail  ID REASON RETRY         not installed: why, and the command that retries
+ * A write that fails (the window is gone) turns the events off; the install goes on. */
+int progress_fd = -1;
+const char *progress_id = "-";   /* the entry being installed */
+void event(std::initializer_list<std::string> fields)
+{
+    if (progress_fd < 0) return;
+    std::string l;
+    for (const std::string &f : fields) {
+        if (!l.empty()) l += '\t';
+        for (char c : f) l += c == '\t' || c == '\n' || c == '\r' ? ' ' : c;
+    }
+    l += '\n';
+    /* one write: the window reads whole lines (a pipe write up to PIPE_BUF is atomic) */
+    if (l.size() > 4000) { l.resize(3999); l += '\n'; }
+    ssize_t r;
+    while ((r = write(progress_fd, l.data(), l.size())) < 0 && errno == EINTR) {}
+    if (r != (ssize_t)l.size()) { close(progress_fd); progress_fd = -1; }
+}
 struct Out {
     bool fg = false;     /* foreground: progress and results on stderr */
     FILE *log = nullptr;
@@ -412,6 +441,10 @@ struct Out {
     {
         char b[2048];
         va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+        line(b);
+    }
+    void line(const char *b)
+    {
         if (fg && !fg_detached) fprintf(stderr, "%s\n", b);
         if (log) {
             time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
@@ -419,6 +452,14 @@ struct Out {
             fprintf(log, "%s %s\n", ts, b);
             fflush(log);
         }
+    }
+    /* a step of the install: said (stderr, log) and an event for the window */
+    void step(const char *arch, const char *kind, const char *fmt, ...) __attribute__((format(printf, 4, 5)))
+    {
+        char b[2048];
+        va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+        line(b);
+        event({ "step", progress_id, arch ? arch : "-", kind, b });
     }
 };
 
@@ -432,6 +473,7 @@ struct RunOpts {
     int timeout = 0;          /* seconds; the process group is killed after that */
     bool own_group = true;    /* false: the caller's process group (the terminal's Ctrl-C reaches it), no timeout kill */
     int detach_after = 0;     /* seconds: stop waiting, send the child SIGUSR1 and return -2 (it goes on) */
+    std::function<void()> tick;   /* called about every 200 ms while the child runs (progress) */
 };
 /* fork + exec, wait; the exit code, 128+signal, or -1 when it could not run */
 int run(const std::vector<std::string> &argv, const RunOpts &o)
@@ -474,12 +516,22 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
         close(pfd[1]);
         char b[4096]; ssize_t n;
         /* review 73b N1: SIGUSR1 (fg_detach) may interrupt the read; the capture goes on */
-        while ((n = read(pfd[0], b, sizeof b)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) o.capture->append(b, (size_t)n);
+        for (;;) {
+            if (o.tick) {
+                struct pollfd p = { pfd[0], POLLIN, 0 };
+                int r = poll(&p, 1, 200);
+                o.tick();
+                if (r <= 0) continue;   /* EINTR too */
+            }
+            n = read(pfd[0], b, sizeof b);
+            if (n > 0) o.capture->append(b, (size_t)n);
+            else if (!(n < 0 && errno == EINTR)) break;
+        }
         close(pfd[0]);
     }
     time_t start = time(nullptr);
     int st = 0;
-    bool timed = o.timeout || o.detach_after;
+    bool timed = o.timeout || o.detach_after || o.tick;
     for (;;) {
         pid_t w = waitpid(pid, &st, timed ? WNOHANG : 0);
         if (w == pid) break;
@@ -492,6 +544,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
             return 128 + SIGKILL;
         }
         if (timed) poll(nullptr, 0, 200);
+        if (o.tick) o.tick();
     }
     fg_child_group = 0;
     if (o.timeout && o.own_group) kill(-pid, SIGKILL);   /* what the installer left running in its group */
@@ -621,10 +674,14 @@ struct Entry {
 const Entry ENTRIES[] = {
     { "vc2015", "Microsoft Visual C++ 2015-2022 runtime", "the Microsoft Visual C++ runtime", "Microsoft's Visual C++ runtime", nullptr,
       { { "https://aka.ms/vs/17/release/vc_redist.x64.exe", nullptr }, { "https://aka.ms/vs/17/release/vc_redist.x86.exe", nullptr } },
-      ROOT_MS_2011, "/O=Microsoft Corporation", nullptr, "/install /quiet /norestart", "/log", true, true,
+      ROOT_MS_2011, "/O=Microsoft Corporation",
+      /* the DLLs of vc_redist (Titania has no builtin of them: a program asking for one waits for the install) */
+      "vcruntime140 vcruntime140_1 vcruntime140_threads msvcp140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids "
+      "concrt140 vcomp140 mfc140* mfcm140* vccorlib140 vcamp140",
+      "/install /quiet /norestart", "/log", true, true,
       { { CHK_REG, "software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcp140.dll", nullptr },
         { CHK_FILE, "vcruntime140.dll", nullptr } },
-      "vc_redist", "vcredist", "Programs use Titania's builtin C++ runtime", "titania --install-vcredist", "14.0" },
+      "vc_redist", "vcredist", "Programs that need it do not start without it", "titania --install-vcredist", "14.0" },
     /* The older VC++ runtimes: installed when a program asks for one of their DLLs. Their files no longer change, so the
      * SHA-256 is pinned. 2005 and 2008 install side-by-side assemblies (winsxs), the others into the system directories. */
     { "vc2005", "Microsoft Visual C++ 2005 SP1 (MFC security update) runtime", "the Microsoft Visual C++ 2005 runtime", "Microsoft's Visual C++ 2005 runtime", "8.0.50727.6195",
@@ -635,7 +692,7 @@ const Entry ENTRIES[] = {
       ROOT_MS_2011, "/O=Microsoft Corporation",
       "msvcr80 msvcp80 msvcm80 mfc80* mfcm80* atl80 vcomp", "/q:a /c:\"msiexec /i vcredist.msi /qn\"", nullptr, false, false,
       { { CHK_SXS, "microsoft.vc80.crt", "msvcr80.dll" }, { CHK_SXS, "microsoft.vc80.mfc", "mfc80.dll" } },
-      "vc2005", "redist-vc2005", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2005" },
+      "vc2005", "redist-vc2005", "Programs that need it do not start without it", "titania --install-redist vc2005" },
     { "vc2008", "Microsoft Visual C++ 2008 SP1 (MFC security update) runtime", "the Microsoft Visual C++ 2008 runtime", "Microsoft's Visual C++ 2008 runtime", "9.0.30729.6161",
       { { "https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x64.exe",
           "c5e273a4a16ab4d5471e91c7477719a2f45ddadb76c7f98a38fa5074a6838654" },
@@ -644,7 +701,7 @@ const Entry ENTRIES[] = {
       ROOT_MS_2011, "/O=Microsoft Corporation",
       "msvcr90 msvcp90 msvcm90 mfc90* mfcm90* atl90 vcomp90", "/q", nullptr, false, false,
       { { CHK_SXS, "microsoft.vc90.crt", "msvcr90.dll" }, { CHK_SXS, "microsoft.vc90.mfc", "mfc90.dll" } },
-      "vc2008", "redist-vc2008", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2008" },
+      "vc2008", "redist-vc2008", "Programs that need it do not start without it", "titania --install-redist vc2008" },
     { "vc2010", "Microsoft Visual C++ 2010 SP1 runtime", "the Microsoft Visual C++ 2010 runtime", "Microsoft's Visual C++ 2010 runtime", "10.0.40219.1",
       { { "https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x64.exe",
           "f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3" },
@@ -654,7 +711,7 @@ const Entry ENTRIES[] = {
       "msvcr100 msvcp100 mfc100* mfcm100* atl100 vcomp100", "/q /norestart", nullptr, false, false,
       { { CHK_REG, "software\\microsoft\\visualstudio\\10.0\\vc\\vcredist\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr100.dll", nullptr },
         { CHK_FILE, "msvcp100.dll", nullptr }, { CHK_FILE, "mfc100.dll", nullptr } },
-      "vc2010", "redist-vc2010", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2010" },
+      "vc2010", "redist-vc2010", "Programs that need it do not start without it", "titania --install-redist vc2010" },
     { "vc2012", "Microsoft Visual C++ 2012 Update 4 runtime", "the Microsoft Visual C++ 2012 runtime", "Microsoft's Visual C++ 2012 runtime", "11.0.61030.0",
       { { "https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe",
           "681be3e5ba9fd3da02c09d7e565adfa078640ed66a0d58583efad2c1e3cc4064" },
@@ -664,7 +721,7 @@ const Entry ENTRIES[] = {
       "msvcr110 msvcp110 mfc110* mfcm110* atl110 vcomp110 vccorlib110 vcamp110", "/install /quiet /norestart", "/log", true, false,
       { { CHK_REG, "software\\microsoft\\visualstudio\\11.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr110.dll", nullptr },
         { CHK_FILE, "msvcp110.dll", nullptr }, { CHK_FILE, "mfc110.dll", nullptr } },
-      "vc2012", "redist-vc2012", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2012" },
+      "vc2012", "redist-vc2012", "Programs that need it do not start without it", "titania --install-redist vc2012" },
     { "vc2013", "Microsoft Visual C++ 2013 Update 5 (12.0.40664) runtime", "the Microsoft Visual C++ 2013 runtime", "Microsoft's Visual C++ 2013 runtime", "12.0.40664.0",
       { { "https://aka.ms/highdpimfc2013x64enu",
           "a4bba7701e355ae29c403431f871a537897c363e215cafe706615e270984f17c" },
@@ -674,7 +731,7 @@ const Entry ENTRIES[] = {
       "msvcr120 msvcp120 mfc120* mfcm120* atl120 vcomp120 vccorlib120 vcamp120", "/install /quiet /norestart", "/log", true, false,
       { { CHK_REG, "software\\microsoft\\visualstudio\\12.0\\vc\\runtimes\\%ARCH%", "Installed" }, { CHK_FILE, "msvcr120.dll", nullptr },
         { CHK_FILE, "msvcp120.dll", nullptr }, { CHK_FILE, "mfc120.dll", nullptr } },
-      "vc2013", "redist-vc2013", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist vc2013" },
+      "vc2013", "redist-vc2013", "Programs that need it do not start without it", "titania --install-redist vc2013" },
     /* The DirectX End-User Runtime (June 2010, the last one): D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.0-2.7, XACT,
      * X3DAudio, XAPOFX, XInput 1.1-1.3. One 32-bit package (a WEXTRACT archive around DXSETUP.exe) installs the x64 and
      * the x86 DLLs. Microsoft re-signed the file in 2025 (SHA-2, Root 2011); the pin is that file. XInput is not a
@@ -691,12 +748,25 @@ const Entry ENTRIES[] = {
       "/Q /T:%TMP% /C", nullptr, false, false,
       { { CHK_FILEVER, "d3dx9_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "d3dx10_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "d3dx11_43.dll", "9.29.952.3111" },
         { CHK_FILEVER, "d3dcompiler_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "xaudio2_7.dll", "9.29.1962.0" }, { CHK_FILEVER, "xactengine3_7.dll", "9.29.1962.0" } },
-      "directx_Jun2010_redist", "redist-directx", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist directx", nullptr, true,
-      "redist-directx", "DXSETUP.exe /silent" },
+      "directx_Jun2010_redist", "redist-directx", "Programs that need it do not start without it", "titania --install-redist directx", nullptr, true,
+      "redist-directx", "DXSETUP.exe /silent",
+      /* XAudio2 2.4-2.7 (and 2.7's debug engine), the AudioVolumeMeter and AudioReverb of 2.0-2.7: COM classes of its
+       * xaudio2_*.dll, which Titania has no builtin of */
+      "{5a508685-a254-4fba-9b82-9a24b00306af} {db05ea35-0329-4d4b-a53a-6dead03d3852} "
+      "{3eda9b49-2085-498b-9bb2-39a6778493de} {4c9b6dde-6809-46e6-a278-9b6a97588670} "
+      "{03219e78-5bc3-44d1-b92e-f63d89cc6526} {c0c56f46-29b1-44e9-9939-a32ce86867e2} "
+      "{c1e3f122-a2ea-442c-854f-20d98f8357a1} {f5ca7b34-8055-42c0-b836-216129eb7e30} "
+      "{e180344b-ac83-4483-959e-18a5c56a5e19} {c7338b95-52b8-4542-aa79-42eb016c8c1c} "
+      "{2139e6da-c341-4774-9ac3-b4e026347f64} {e48c5a3f-93ef-43bb-a092-2c7ceb946f27} "
+      "{cac1105f-619b-4d04-831a-44e1cbf12d57} {6f6ea3a9-2cf5-41cf-91c1-2170b1540063} "
+      "{f4769300-b949-4df9-b333-00d33932e9a6} {629cf0de-3ecc-41e7-9926-f7e43eebec51} "
+      "{9cab402c-1d37-44b4-886d-fa4f36170a4c} {8bb7778b-645b-4475-9a73-1de3170bd3af} "
+      "{d06df0d0-8518-441e-822f-5451d5c595b8} {cecec95a-d894-491a-bee3-5e106fb59f2d} "
+      "{6a93130e-1d53-41d1-a9cf-e758800bb179}" },
     /* MSXML 4.0 SP3 with its last security update (MS13-002): a whole Windows Installer package of 4.30.2117.0 in
      * Microsoft's cabinet stub, which runs `msiexec /i msxml.msi /l*v %SYSTEMROOT%\msxml4-KB2758694-enu.LOG <args>`.
      * 32-bit only (there never was a 64-bit MSXML 4): msxml4.dll in SysWOW64, the Microsoft.MSXML2 assemblies in winsxs,
-     * the classes in the 32-bit registry view. Programs without it use the builtin DOMDocument40 (src/msxml.cpp). */
+     * the classes in the 32-bit registry view. Titania has no builtin of it: 64-bit programs fail to create its classes, as on Windows. */
     { "msxml4", "Microsoft XML Core Services 4.0 SP3 (KB2758694)", "MSXML 4.0", "Microsoft's MSXML 4.0", "4.30.2117.0",
       { { nullptr, nullptr },
         { "https://download.microsoft.com/download/8/0/0/8004b8cb-8cd3-415f-b51b-e8ce234af835/msxml4-KB2758694-enu.exe",
@@ -706,7 +776,7 @@ const Entry ENTRIES[] = {
       { { CHK_REG, "software\\microsoft\\updates\\msxml4sp3\\q2758694", "IsInstalled" }, { CHK_FILE, "msxml4.dll", nullptr },
         { CHK_FILE, "msxml4r.dll", nullptr }, { CHK_SXS, "microsoft.msxml2", "msxml4.dll" },
         { CHK_KEY, "software\\classes\\clsid\\{88d969c0-f192-11d4-a65f-0040963251e5}\\inprocserver32", nullptr } },
-      "msxml4", "redist-msxml4", "Programs that need it use Titania's builtin MSXML", "titania --install-redist msxml4", nullptr, false, nullptr, nullptr,
+      "msxml4", "redist-msxml4", "Programs that need it do not find its classes", "titania --install-redist msxml4", nullptr, false, nullptr, nullptr,
       "{88d969c0-f192-11d4-a65f-0040963251e5} {88d969c1-f192-11d4-a65f-0040963251e5} {88d969c2-f192-11d4-a65f-0040963251e5} {88d969c3-f192-11d4-a65f-0040963251e5} "
       "{88d969c4-f192-11d4-a65f-0040963251e5} {88d969c5-f192-11d4-a65f-0040963251e5} {88d969c6-f192-11d4-a65f-0040963251e5} {88d969c8-f192-11d4-a65f-0040963251e5} "
       "{88d969c9-f192-11d4-a65f-0040963251e5} {88d969ca-f192-11d4-a65f-0040963251e5} {88d969d6-f192-11d4-a65f-0040963251e5} "
@@ -963,6 +1033,55 @@ const char *inst_ext(const Entry &e, int ai)
     return n > 4 && !strcasecmp(u + n - 4, ".msi") ? ".msi" : ".exe";
 }
 
+/* a download's progress: the bytes in the partial file and the total from its headers, as events (5 a second at
+ * most) and, in the foreground, a line on stderr every 5 s (and at the end) */
+struct Progress {
+    Out &out; const char *arch; std::string file, hdr;
+    struct timespec t0 = {}, last_ev = {}, last_line = {};
+    unsigned long long total = 0, prev = 0; double prev_t = 0, bps = 0;
+    Progress(Out &o, const char *a, const std::string &f, const std::string &h) : out(o), arch(a), file(f), hdr(h) { clock_gettime(CLOCK_MONOTONIC, &t0); last_line = t0; }
+    static double secs(const struct timespec &a, const struct timespec &b) { return (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9; }
+    /* Content-Length of the last response in the header dump (redirects come first) */
+    unsigned long long length()
+    {
+        std::string h;
+        if (!read_text(hdr, h)) return 0;
+        size_t at = 0, resp = 0;
+        while ((at = h.find("HTTP/", at)) != std::string::npos) { if (!at || h[at - 1] == '\n') resp = at; at += 5; }
+        unsigned long long n = 0;
+        for (size_t p = resp; p < h.size();) {
+            size_t e = h.find('\n', p);
+            if (e == std::string::npos) e = h.size();
+            if (e - p > 15 && !strncasecmp(h.c_str() + p, "content-length:", 15)) n = strtoull(h.c_str() + p + 15, nullptr, 10);
+            p = e + 1;
+        }
+        return n;
+    }
+    void tick(bool end)
+    {
+        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!end && secs(last_ev, now) < 0.2) return;
+        last_ev = now;
+        struct stat st;
+        unsigned long long done = !stat(file.c_str(), &st) ? (unsigned long long)st.st_size : prev;
+        if (!total) total = length();
+        double t = secs(t0, now);
+        if (t - prev_t >= 0.5) {   /* the speed over the last half second or more, smoothed */
+            double cur = (double)(done - std::min(done, prev)) / (t - prev_t);
+            bps = bps ? bps * 0.6 + cur * 0.4 : cur;
+            prev = done; prev_t = t;
+        }
+        event({ "bytes", progress_id, arch, std::to_string(done), std::to_string(total), std::to_string((unsigned long long)bps) });
+        if (out.fg && (end || secs(last_line, now) >= 5)) {
+            last_line = now;
+            char tot[48] = "";
+            if (total) snprintf(tot, sizeof tot, " of %.1f", total / 1048576.0);
+            if (end) out.say("%s: downloaded %.1f%s MiB in %.0f s", arch, done / 1048576.0, tot, t);
+            else out.say("%s: %.1f%s MiB (%.1f MiB/s)", arch, done / 1048576.0, tot, bps / 1048576.0);
+        }
+    }
+};
+
 /* a verified installer of e for ARCHS[ai]: the cache when it is pinned or recent (or Microsoft's link
  * still names it, or we are offline), else a fresh download */
 bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
@@ -994,7 +1113,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
             return false;
         }
         inst.path = file; inst.version = kv_get(meta, "version"); inst.sha256 = kv_get(meta, "sha256"); inst.from_cache = true;
-        out.say("%s: using the cached installer %s (version %s%s)", arch, file.c_str(), inst.version.c_str(), note);
+        out.step(arch, "cached", "%s: using the cached installer %s (version %s%s)", arch, file.c_str(), inst.version.c_str(), note);
         return true;
     };
     auto touch_meta = [&]() {
@@ -1033,21 +1152,28 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         }
     }
     std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + inst_ext(e, ai) + ".part-" + std::to_string(getpid());
-    out.say("%s: downloading %s", arch, url.c_str());
+    std::string hdr = tmp + ".headers";
+    out.step(arch, "download", "%s: downloading %s", arch, url.c_str());
     std::vector<std::string> a = curl_base(e, url_overridden(e, ai));
-    a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, "-w", "%{url_effective}", "--url", url });
+    /* -D: the response headers as they arrive (Content-Length, the total of the progress) */
+    a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", "-sS", "-D", hdr, "-o", tmp, "-w", "%{url_effective}", "--url", url });
     std::string final_url;   /* where the link led: an unpinned entry is re-checked against it */
     RunOpts o; o.timeout = 30 * 60; o.capture = &final_url;
     if (out.log) { o.out_fd = fileno(out.log); o.err_inherit = out.fg; }
+    Progress pr(out, arch, tmp, hdr);
+    o.tick = [&]() { pr.tick(false); };
     int rc = run(a, o);
+    if (rc == 0) pr.tick(true);
+    unlink(hdr.c_str());
     if (rc != 0) {
         unlink(tmp.c_str());
         if (cached && use_cache(", the download failed")) return true;
         why = rc == -1 || rc == 127 ? "curl could not be started"
             : rc == 63 ? "the download failed: the file is larger than Titania's limit for it (" + max_text(e) + ", curl exit code 63)"
-            : "the download failed (offline? curl exit code " + std::to_string(rc) + ")";
+            : "the download failed (offline? curl exit code " + std::to_string(rc) + ")" + (cached ? "" : " and no installer of it is cached");
         return false;
     }
+    out.step(arch, "verify", "%s: checking the checksum and the signature", arch);
     std::string sum = sha256_file(tmp);
     std::string want = url_sha256(url);   /* a direct download.visualstudio.microsoft.com link names its checksum */
     if (!want.empty() && sum != want) { unlink(tmp.c_str()); why = "the downloaded file does not have the SHA-256 its URL names"; return false; }
@@ -1320,6 +1446,36 @@ std::string verify_tree(const Entry &e, const std::string &dir, const std::strin
     return bad;
 }
 
+/* the last thing an installer's log names (the end of the file only: logs grow to megabytes): Burn's "Applying execute
+ * package: NAME," or a Windows Installer log's "Action start HH:MM:SS: NAME."; "" when there is none */
+std::string log_activity(const std::string &path, bool burn)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "";
+    struct stat st;
+    std::string t;
+    if (!fstat(fd, &st) && st.st_size > 0) {
+        off_t from = st.st_size > 32768 ? st.st_size - 32768 : 0;
+        t.resize((size_t)(st.st_size - from));
+        ssize_t n = pread(fd, &t[0], t.size(), from);
+        t.resize(n > 0 ? (size_t)n : 0);
+    }
+    close(fd);
+    t.erase(std::remove(t.begin(), t.end(), '\0'), t.end());   /* a UTF-16 log reads as its ASCII */
+    const char *key = burn ? "Applying execute package: " : "Action start ";
+    size_t at = t.rfind(key);
+    if (at == std::string::npos) return "";
+    at += strlen(key);
+    if (!burn) {   /* "HH:MM:SS: " */
+        size_t c = t.find(": ", at);
+        if (c == std::string::npos || c - at > 12) return "";
+        at = c + 2;
+    }
+    size_t end = t.find_first_of(burn ? ",\r\n" : ".\r\n", at);
+    if (end == std::string::npos || end - at > 120) return "";
+    return t.substr(at, end - at);
+}
+
 /* run the installer in the prefix; true when Windows would call it installed */
 bool install_one(const Entry &e, const std::string &prefix, int ai, const Installer &inst, Out &out, bool background, std::string &why)
 {
@@ -1372,8 +1528,21 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         }
     }
     a[2] = copy;
-    out.say("%s: installing (%s %s)", arch, inst.path.c_str(), e.args);
+    out.step(arch, "install", "%s: installing (%s %s)", arch, inst.path.c_str(), e.args);
     unlink(unixlog.c_str());
+    /* what the installer is at, from its log: a Burn bundle's package, a Windows Installer package's action */
+    std::string at;
+    time_t last_look = 0;
+    o.tick = [&]() {
+        time_t now = time(nullptr);
+        if (now == last_look) return;
+        last_look = now;
+        std::string a2 = log_activity(unixlog, e.burn);
+        if (a2.empty() || a2 == at) return;
+        at = a2;
+        if (e.burn) out.step(arch, "detail", "%s: %s", arch, at.c_str());   /* a few packages: a line each */
+        else event({ "step", progress_id, arch, "detail", at });          /* many actions: the window only */
+    };
     bool sig_clean = copy.size() < sizeof run_copy && tdir.size() < sizeof run_copy_dir;
     if (sig_clean) { memcpy(run_copy, copy.c_str(), copy.size() + 1); memcpy(run_copy_dir, tdir.c_str(), tdir.size() + 1); run_copy_set = 1; }
     int rc = run(a, o);
@@ -1426,8 +1595,9 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
                 return false;
             }
         }
-        out.say("%s: running %s", arch, e.then);
-        RunOpts o2 = o;   /* the archive's verbatim command line is not the setup program's */
+        out.step(arch, "install", "%s: running %s", arch, e.then);
+        RunOpts o2 = o;
+        o2.tick = nullptr;   /* the archive's verbatim command line is not the setup program's */
         o2.set_env.erase(std::remove_if(o2.set_env.begin(), o2.set_env.end(), [](const std::string &v) { return !v.compare(0, 17, "TITANIA_RAW_ARGS="); }), o2.set_env.end());
         rc = run(b, o2);
     }
@@ -1453,7 +1623,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         return false;
     }
     bool restart = rc == 3010 || rc == 1641 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255)));
-    out.say("%s: installed %s%s", arch, short_version(iv).c_str(), restart ? " (the installer asked for a restart; not needed here)" : "");
+    out.step(arch, "archdone", "%s: installed %s%s", arch, short_version(iv).c_str(), restart ? " (the installer asked for a restart; not needed here)" : "");
     return true;
 }
 
@@ -1515,17 +1685,25 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         sa.sa_flags = SA_RESTART;   /* review 73b N1: the detach must not end a wait (flock, read) half-way */
         sigaction(SIGUSR1, &sa, nullptr);
     }
+    progress_id = e.id;
     int lk = open(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lk < 0) { fprintf(stderr, "titania: cannot write to the prefix %s: %s\n", prefix.c_str(), strerror(errno)); return 1; }
+    if (lk < 0) {
+        std::string why = "cannot write to the prefix " + prefix + ": " + strerror(errno);
+        fprintf(stderr, "titania: %s\n", why.c_str());
+        event({ "fail", e.id, why, std::string(e.retry) + " " + prefix });
+        return 1;
+    }
     if (flock(lk, LOCK_EX | LOCK_NB)) {
         time_t since = time(nullptr);
         if (fg) fprintf(stderr, "titania: %s waits for the runtime install that is running in %s\n", e.name, prefix.c_str());
+        event({ "step", e.id, "-", "wait", "waiting for another install in this prefix" });
         /* review 73b N1: SIGUSR1 at the loader's limit interrupted this wait (EINTR) and the install went on
          * without the lock, beside the install that held it. Never install without it. */
         int lr;
         while ((lr = flock(lk, LOCK_EX)) && errno == EINTR) {}
         if (lr) {
             fprintf(stderr, "titania: cannot lock %s: %s\n", lock_path(prefix).c_str(), strerror(errno));
+            event({ "fail", e.id, "cannot lock " + lock_path(prefix), std::string(e.retry) + " " + prefix });
             close(lk);
             return 1;
         }
@@ -1574,7 +1752,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         std::string have, have2;
         bool there = checks_ok(e, prefix, i, have) && !have.empty() && !inst[i].version.empty() && version_cmp(have, inst[i].version) >= 0;
         if (there && e.all_archs) there = checks_ok(e, prefix, 1 - i, have2) && !have2.empty() && version_cmp(have2, inst[i].version) >= 0;
-        if (there) out.say("%s: %s is already installed", e.all_archs ? "x64 and x86" : ARCHS[i], short_version(have).c_str());
+        if (there) out.step(ARCHS[i], "archdone", "%s: %s is already installed", e.all_archs ? "x64 and x86" : ARCHS[i], short_version(have).c_str());
         else ok = install_one(e, prefix, i, inst[i], out, !fg, why);
         for (int a = 0; a < 2 && ok; a++) {
             if (a != i && !e.all_archs) continue;
@@ -1588,12 +1766,14 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         save_state(e, prefix, st);
         if (fg) fprintf(stderr, "titania: %s is installed (%s)\n", e.name, versions.c_str());
         else { out.say("installed (%s)", versions.c_str()); }
+        event({ "done", e.id, versions });
     } else {
         st.state = "failed"; st.reason = why;
         save_state(e, prefix, st);
         out.say("failed: %s", why.c_str());
         /* the background job's stderr is the log, which has the line above */
         if (fg) fprintf(stderr, "titania: %s was not installed: %s. %s (retry: %s %s)\n", e.name, why.c_str(), e.fallback, e.retry, prefix.c_str());
+        event({ "fail", e.id, why, std::string(e.retry) + " " + prefix });
     }
     if (out.log) fclose(out.log);
     close(lk);
@@ -1663,14 +1843,19 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
 bool automatic() { const char *v = getenv("TITANIA_VCREDIST"); return !(v && !strcmp(v, "0")); }
 
 unsigned char dll_asked[N_ENTRIES];   /* tt_redist_dll_missing: once per process and entry */
-unsigned char class_builtin[N_ENTRIES];   /* tt_redist_class: the builtin served one of the entry's classes in this process */
 unsigned char path_reread[N_ENTRIES];   /* ... and the Path re-read after an install, once as well */
+/* the prefix hook's background installs (a new prefix, a retry), held back until the program's imports are known
+ * (tt_redist_start): an entry the program needs is installed in its install window instead; "" none */
+std::string deferred[N_ENTRIES];
+bool deferred_set;
 
 } // namespace
 
 /* prefix_init (src/process.cpp): a new prefix (fresh: no registry hive and no state yet) gets the
- * entries marked for new prefixes in the background, once; a failed attempt is retried at a later
- * start. Cheap otherwise: one small file read per such entry. */
+ * entries marked for new prefixes, once; a failed attempt is retried at a later start. The install
+ * waits for tt_redist_start (the program's start, when its imports are known): with the program's
+ * other runtimes in its install window when it needs the entry, else in the background. Cheap
+ * otherwise: one small file read per such entry. */
 void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
 {
     if (!automatic()) return;
@@ -1683,8 +1868,8 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
             std::string s = "state=pending\ntime=" + std::to_string((long long)time(nullptr)) + "\nattempts=0\n";
             if (write(fd, s.data(), s.size()) < 0) {}
             close(fd);
-            std::string n = std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)";
-            spawn_job(e, p, n.c_str());
+            deferred[&e - ENTRIES] = std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)";
+            deferred_set = true;
             continue;
         }
         if (!exists(state_path(e, p))) continue;   /* prefixes from before: titania --install-vcredist */
@@ -1693,8 +1878,8 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
         if (!retry_due(s, now) || job_running(p)) continue;
         s.time = now;   /* other processes starting now do not retry as well */
         save_state(e, p, s);
-        std::string n = std::string("retrying the install of ") + e.poss + " into this prefix in the background";
-        spawn_job(e, p, n.c_str());
+        deferred[&e - ENTRIES] = std::string("retrying the install of ") + e.poss + " into this prefix in the background";
+        deferred_set = true;
     }
 }
 
@@ -1705,24 +1890,128 @@ int tt_redist_is_trigger(const char *lname)
     return 0;
 }
 
-/* The loader (src/loader.cpp) did not find `lname` (lowercase, no extension) as a file. When an
- * entry lists it as a trigger and the prefix does not have that entry yet, the install starts, once
- * per process and entry:
- *   has_builtin  the program goes on with Titania's builtin: a background job, as for new prefixes;
- *   may_block    (the program's static imports: it cannot start without the DLL) the install runs
- *                now with its progress on stderr, for FG_WAIT seconds at most (with the wait for
- *                another install of the prefix), and 1 tells the loader to search again; past that
- *                it goes on in the background and the program does not start this time;
- *   otherwise    (LoadLibrary of a running program, e.g. an optional DLL) a background job, and the
- *                load fails as on Windows; a load after the install finds the DLL.
- * Ctrl-C ends the foreground install with the program. A failed install is retried as for new
- * prefixes (a day later, five attempts at most). */
+/* TITANIA_VCREDIST=0 is not set (the loader's start scan costs nothing then) */
+bool tt_redist_automatic(void) { return automatic(); }
+
+/* src/redist_ui.cpp: an entry's row before its install says anything */
+bool tt_redist_describe(const char *id, std::string &label, std::string &archs, std::string &retry)
+{
+    const Entry *e = entry_by_id(id);
+    if (!e) return false;
+    label = e->label;
+    archs = e->all_archs ? "x64+x86" : e->src[0].url && e->src[1].url ? "x64,x86" : e->src[0].url ? "x64" : "x86";
+    retry = e->retry;
+    return true;
+}
+
+/* The loader (src/loader.cpp) did not find `lname` (lowercase, no extension) as a file, or a COM class or ProgID of an
+ * entry is not registered. When the prefix does not have that entry yet, the install starts, once per process and entry.
+ * None of these has a builtin (msvcp140, msvcr100, d3dx9_43, the MSXML 4.0 classes...): the caller waits for the
+ * install. With a compositor (TITANIA_REDIST_UI=1|0 decides otherwise) the install window shows it (src/redist_ui.cpp)
+ * for as long as it takes, with Cancel, and Retry after a failure; without one (or when the window cannot be shown) the
+ * progress goes to stderr, a line per step, for FG_WAIT seconds at most (then the install goes on in the background and
+ * the load fails). 1 tells the caller to search again. A thread holding the loader lock never waits (review 120 H1: the
+ * loader installs a load's whole import closure before it maps anything, with the lock free, tt_redist_start; what is
+ * asked for under the lock, a DllMain's LoadLibrary or CoCreateInstance, installs in the background and fails, as a
+ * missing DLL does on Windows); neither do registry keys that ask for an entry (tt_redist_key_missing).
+ * An install that failed less than a day ago (five attempts at most) is not tried again on its own: the load fails with
+ * the reason; at the program's start the window shows it with Retry (which tries again). Ctrl-C ends the foreground
+ * install with the program. */
+extern bool tt_loader_lock_held(void);   /* src/loader.cpp */
 namespace {
 /* does the entry install anything for this process's architecture (DirectX: one 32-bit package for both) */
 bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.any_bitness ? e.src[0].url : e.src[sizeof(void *) == 8 ? 0 : 1].url; }
+
+/* the install window or the stderr lines: TITANIA_REDIST_UI=1|0, else the window when a Wayland compositor is
+ * there (its socket; the program's process does not connect for this). No WAYLAND_DISPLAY: wayland-0, as every
+ * Wayland client (review 120 L5). */
+bool ui_wanted()
+{
+    const char *v = getenv("TITANIA_REDIST_UI");
+    if (v && *v) return v[0] == '1';
+    const char *d = getenv("WAYLAND_DISPLAY");
+    if (!d || !*d) d = "wayland-0";
+    std::string sock = d;
+    if (d[0] != '/') {
+        const char *r = getenv("XDG_RUNTIME_DIR");
+        if (!r || !*r) return false;
+        sock = std::string(r) + "/" + d;
+    }
+    struct stat st;
+    return !stat(sock.c_str(), &st) && S_ISSOCK(st.st_mode);
+}
+
+std::string program_name()
+{
+    if (!tt_main_module) return "";
+    const char *u = tt_main_module->unix_path, *b = u ? strrchr(u, '/') : nullptr;   /* the file's own spelling */
+    return b ? b + 1 : u ? u : tt_main_module->name;
+}
+
+/* install these entries now, the program waiting: the window, or `--install-redist` on stderr (FG_WAIT at most).
+ * failed: entries whose recent failure the window shows with Retry (id, reason). true: all of `ids` installed. */
+bool install_set(const std::vector<const Entry *> &ids, const std::vector<std::pair<const Entry *, std::string>> &failed,
+                 const std::vector<std::string> &whats = {})
+{
+    std::string p = tt_prefix, self = self_exe(), list;
+    if (self.empty()) return false;
+    for (const Entry *e : ids) list += (list.empty() ? "" : ",") + std::string(e->id);
+    bool ui = ui_wanted();
+    int rc, wait_s = 0;
+    for (;;) {
+        if (!ui) {
+            for (auto &f : failed)
+                fprintf(stderr, "titania: %s could not be installed into this prefix: %s (retry: %s %s)\n", f.first->name, f.second.c_str(), f.first->retry, p.c_str());
+            if (ids.empty()) return false;
+        }
+        std::vector<std::string> argv = { self };
+        RunOpts o;
+        o.out_fd = 2;   /* nothing of the install goes to the program's stdout */
+        o.err_inherit = true;
+        o.own_group = false;   /* the terminal's Ctrl-C ends it with the program */
+        if (ui) {
+            std::string ulist = list;
+            for (auto &f : failed) {
+                ulist += (ulist.empty() ? "" : ",") + std::string(f.first->id);
+                argv.insert(argv.end(), { "--failed", f.first->id, f.second });
+            }
+            std::string prog = program_name();
+            if (!prog.empty()) argv.insert(argv.end(), { "--for", prog });
+            argv.insert(argv.begin() + 1, "--redist-ui");
+            argv.insert(argv.end(), { ulist, p });
+            std::string names;
+            for (const Entry *e : ids) names += (names.empty() ? "" : ", ") + std::string(e->poss);
+            if (!names.empty()) fprintf(stderr, "titania: installing %s into this prefix now (a window shows the progress; TITANIA_VCREDIST=0 turns this off)\n", names.c_str());
+        } else {
+            o.detach_after = FG_WAIT;
+            if (const char *w = test_hooks() ? getenv("TITANIA_REDIST_FG_WAIT") : nullptr) o.detach_after = std::max(1, atoi(w));   /* tests */
+            argv.insert(argv.end(), { "--install-redist", list, p });
+            wait_s = o.detach_after;
+            for (size_t i = 0; i < ids.size(); i++)   /* what asked for it (a DLL), as the program would name it */
+                fprintf(stderr, "titania: %s is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)\n",
+                        i < whats.size() ? whats[i].c_str() : ids[i]->name, ids[i]->poss);
+        }
+        rc = run(argv, o);
+        /* the window could not be shown (no compositor after all, review 120 M1: exit code 3) or died: the install on
+         * stderr instead (an install the window started finishes on its own, this one waits for it) */
+        if (ui && (rc == 3 || (rc > 128 && rc != 128 + SIGINT && rc != 128 + SIGTERM && rc != 128 + SIGHUP))) {
+            fprintf(stderr, "titania: the install window could not be shown (%d): the install goes on here\n", rc);
+            ui = false;
+            continue;
+        }
+        break;
+    }
+    if (rc == -2)
+        fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
+                ids.size() == 1 ? ids[0]->name : "the runtimes", wait_s, log_path(*ids[0], p).c_str());
+    if (rc == 0) { tt_registry_environment(true); }   /* a directory it added to the Path */
+    else if (ui && rc != -2) fprintf(stderr, "titania: the runtimes were not installed (the window was cancelled or the install failed); the program does not start\n");
+    return rc == 0;
+}
+
 /* the entry asked for (a trigger DLL or one of its COM classes) is missing: see tt_redist_dll_missing;
  * what: "msxml4.dll", "the COM class Msxml2.XMLHTTP.4.0" */
-int entry_missing(const Entry *e, const std::string &what, int has_builtin, int may_block)
+int entry_missing(const Entry *e, const std::string &what, int at_start, bool background_only = false)
 {
     if (!tt_prefix) return 0;
     /* a program of an architecture the entry has no installer for: its install would not help (32-bit-only MSXML 4) */
@@ -1741,39 +2030,27 @@ int entry_missing(const Entry *e, const std::string &what, int has_builtin, int 
     if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
     time_t now = time(nullptr);
     bool running = s.state == "pending" && !retry_due(s, now);
+    bool blocking = !background_only && !tt_loader_lock_held();
     if (s.state == "failed" && !retry_due(s, now)) {
-        if (!has_builtin)
-            fprintf(stderr, "titania: %s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", what.c_str(), e->name,
-                    s.reason.c_str(), e->retry, p.c_str());
+        if (blocking && at_start) return install_set({}, { { e, s.reason } }) ? 1 : 0;   /* the window offers Retry */
+        fprintf(stderr, "titania: %s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", what.c_str(), e->name,
+                s.reason.c_str(), e->retry, p.c_str());
         return 0;
     }
-    if (has_builtin || !may_block) {
+    if (!blocking) {
         if (running) return 0;
         s.state = "pending"; s.time = now;   /* other processes starting now do not start a job as well */
         save_state(*e, p, s);
         bool key = !what.compare(0, 17, "the registry key ");
         std::string n = std::string("installing ") + e->poss + " into this prefix in the background: " + what +
-                        " is wanted and not there" + (has_builtin ? "" : key ? "; the program sees no runtime until the install is done" :
-                                                                       "; loading it fails until the install is done") +
+                        " is wanted and not there" + (key ? "; the program sees no runtime until the install is done" :
+                                                     "; it is not available until the install is done") +
                         " (TITANIA_VCREDIST=0 turns this off)";
         spawn_job(*e, p, n.c_str());
         return 0;
     }
-    fprintf(stderr, "titania: %s is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)\n", what.c_str(), e->poss);
-    std::string self = self_exe();
-    if (self.empty()) return 0;
-    RunOpts o;
-    o.out_fd = 2;   /* nothing of the install goes to the program's stdout */
-    o.err_inherit = true;
-    o.own_group = false;   /* the terminal's Ctrl-C ends it with the program */
-    o.detach_after = FG_WAIT;
-    if (const char *w = test_hooks() ? getenv("TITANIA_REDIST_FG_WAIT") : nullptr) o.detach_after = std::max(1, atoi(w));   /* tests */
-    int rc = run({ self, "--install-redist", e->id, p }, o);
-    if (rc == -2)
-        fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
-                e->name, o.detach_after, log_path(*e, p).c_str());
-    if (rc == 0) { tt_registry_environment(true); }   /* a directory it added to the Path */
-    return rc == 0;
+    if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();   /* installed here, not by a background job */
+    return install_set({ e }, {}, { what }) ? 1 : 0;
 }
 
 /* a COM class (lowercase "{clsid}" or ProgID) some entry lists */
@@ -1790,31 +2067,68 @@ const Entry *class_entry(const char *lname)
 }
 }
 
-int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
+int tt_redist_dll_missing(const char *lname, int at_start)
 {
     const Entry *e = nullptr;
     for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) { e = &c; break; }
-    return e ? entry_missing(e, std::string(lname) + ".dll", has_builtin, may_block) : 0;
+    return e ? entry_missing(e, std::string(lname) + ".dll", at_start) : 0;
+}
+
+/* Before a load maps anything (src/loader.cpp: the program's start, tt_load_exe, at_start 1; a LoadLibrary, 0): `names`
+ * (lowercase, no extension) are the trigger DLLs that the files it would map need, that have no builtin and that no
+ * search found, and "mscoree" for a .NET program without the framework. Their entries install now, in one window (or
+ * one run on stderr), the caller waiting without the loader lock. At the start, the entries the prefix hook held back
+ * install with them when they are among them, else in the background; an entry that failed recently is shown with
+ * Retry (later loads only say why). Held under the loader lock: background installs only. 1: something was installed,
+ * the loader searches again. */
+int tt_redist_start(const char *const *names, int n, int at_start)
+{
+    if (tt_loader_lock_held()) {
+        for (int i = 0; i < n; i++) tt_redist_dll_missing(names[i], at_start);
+        n = 0;
+    }
+    std::vector<const Entry *> want;
+    std::vector<std::string> whats;
+    std::vector<std::pair<const Entry *, std::string>> failed;
+    if (tt_prefix && automatic()) {
+        std::string p = tt_prefix;
+        time_t now = time(nullptr);
+        for (int i = 0; i < n; i++) {
+            const Entry *e = nullptr;
+            for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, names[i])) { e = &c; break; }
+            if (!e || !for_this_arch(*e) || std::find(want.begin(), want.end(), e) != want.end()) continue;
+            if (std::find_if(failed.begin(), failed.end(), [&](const std::pair<const Entry *, std::string> &f) { return f.first == e; }) != failed.end()) continue;
+            State s = load_state(*e, p);
+            if (s.state == "installed") continue;   /* its DLL elsewhere (Path): the loader's own search handles it */
+            if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) continue;
+            if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();
+            if (s.state == "failed" && !retry_due(s, now)) {
+                if (at_start) failed.push_back({ e, s.reason });
+                else fprintf(stderr, "titania: %s.dll is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", names[i], e->name,
+                             s.reason.c_str(), e->retry, p.c_str());
+            } else { want.push_back(e); whats.push_back(std::string(names[i]) + ".dll"); }
+        }
+    }
+    if (at_start && __atomic_exchange_n(&deferred_set, false, __ATOMIC_ACQ_REL)) {   /* the main thread, before the program's */
+        for (int i = 0; i < N_ENTRIES; i++)
+            if (!deferred[i].empty()) { spawn_job(ENTRIES[i], tt_prefix, deferred[i].c_str()); deferred[i].clear(); }
+    }
+    if (want.empty() && failed.empty()) return 0;
+    return install_set(want, failed, whats) ? 1 : 0;
 }
 
 /* COM activation (src/com_runtime.cpp, CLSIDFromProgID in src/misc.cpp); name: a lowercase "{clsid}" or a ProgID.
- *   REDIST_CLASS_QUERY    1: the class is an entry's and its registered server comes before a builtin of it; 0 when
- *                         the entry has no installer for this process's architecture (a 64-bit program never maps
- *                         the 32-bit-only msxml4.dll, review 76 F5) or the builtin already served this process
- *   REDIST_CLASS_MISSING  not registered: the install starts in the background, as for a running program's
- *                         LoadLibrary; has_builtin: the builtin serves it now
- *   REDIST_CLASS_BUILTIN  the registered server did not load and the builtin serves it
- * Once the builtin has served one of an entry's classes, it serves them until the process ends: no switch to the
- * installed server mid-run, where objects of the two implementations would meet (review 76 F3). */
-int tt_redist_class(const char *lname, int op, int has_builtin)
+ *   REDIST_CLASS_QUERY    1: the class is an entry's and its installed server is the one; 0 when the entry has no
+ *                         installer for this process's architecture (a 64-bit program never maps the 32-bit-only
+ *                         msxml4.dll, review 76 F5): the class is not there, as on 64-bit Windows
+ *   REDIST_CLASS_MISSING  not registered: the caller waits for the install (the window), as a LoadLibrary of a
+ *                         trigger DLL does. 2: installed now, the registry has the class; 1: not */
+int tt_redist_class(const char *lname, int op)
 {
     const Entry *e = class_entry(lname);
     if (!e) return 0;
-    if (op == REDIST_CLASS_QUERY)
-        return for_this_arch(*e) && !__atomic_load_n(&class_builtin[e - ENTRIES], __ATOMIC_ACQUIRE);
-    if (has_builtin) __atomic_store_n(&class_builtin[e - ENTRIES], 1, __ATOMIC_RELEASE);
-    if (op == REDIST_CLASS_MISSING) entry_missing(e, std::string("the COM class ") + lname, has_builtin, 0);
-    return 1;
+    if (op == REDIST_CLASS_QUERY) return for_this_arch(*e);
+    return entry_missing(e, std::string("the COM class ") + lname, 0) ? 2 : 1;
 }
 
 /* The registry (src/registry.cpp) did not find a key a program opened: `path` is the subkey as given (UTF-8, below
@@ -1855,21 +2169,13 @@ void tt_redist_key_missing(const char *path)
                 }
                 std::string want(t, tn);
                 if (k == want || (k.size() > tn && k[k.size() - tn - 1] == '\\' && !k.compare(k.size() - tn, tn, want))) {
-                    if (!own_running(c)) entry_missing(&c, "the registry key " + std::string(path), 0, 0);
+                    if (!own_running(c)) entry_missing(&c, "the registry key " + std::string(path), 0, true);
                     return;
                 }
             }
             t = sp ? sp + 1 : nullptr;
         }
     }
-}
-
-/* lname and other (lowercase, no extension) are DLLs of the same redistributable */
-int tt_redist_same_entry(const char *lname, const char *other)
-{
-    for (const Entry &c : ENTRIES)
-        if (c.triggers && trigger_match(c.triggers, lname)) return trigger_match(c.triggers, other) ? 1 : 0;
-    return 0;
 }
 
 /* `titania --clean-cache`: the cached installers (before the image cache, which removes
@@ -1957,6 +2263,23 @@ int tt_vcredist_main(int argc, char **argv, int ai)
                 if (ready) order.push_back(e);
             }
             if (order.size() == before) { for (const Entry *e : todo) if (!placed(e)) order.push_back(e); }   /* a cycle: table order */
+        }
+        /* the install window's event pipe (see event()): validated, and kept from everything this runs */
+        if (const char *f = getenv("TITANIA_REDIST_PROGRESS_FD")) {
+            char *end; long fd = strtol(f, &end, 10);
+            if (!*end && fd > 2 && fd < 1024 && fcntl((int)fd, F_GETFD) >= 0) {
+                progress_fd = (int)fd;
+                fcntl(progress_fd, F_SETFD, FD_CLOEXEC);
+                /* the window may go away mid-install: its pipe's write fails (EPIPE: the events stop) and the install
+                 * goes on, holding the prefix lock until it is done (review 120 H2: SIGPIPE killed it) */
+                signal(SIGPIPE, SIG_IGN);
+            }
+            unsetenv("TITANIA_REDIST_PROGRESS_FD");
+        }
+        for (const Entry *e : order) {
+            /* the installer runs: "x64,x86" (two), "x86", "x64+x86" (one installer for both) */
+            std::string archs = e->all_archs ? "x64+x86" : e->src[0].url && e->src[1].url ? "x64,x86" : e->src[0].url ? "x64" : "x86";
+            event({ "item", e->id, e->label, archs });
         }
         int rc = 0;
         for (const Entry *e : order) rc |= install_entry(*e, arg2 ? arg2 : default_prefix(), true);

@@ -1162,20 +1162,28 @@ static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
     if (!progid || !out) return E_INVALIDARG;
     typedef LONG (WINAPI *rgv_fn)(void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     static rgv_fn rgv = (rgv_fn)tt_builtin_lookup("advapi32", "RegGetValueW");
-    if (rgv) {
-        WCHAR key[300], val[64]; DWORD len = sizeof val;
-        size_t n = tt_wcslen(progid);
-        if (n < 280) {
-            memcpy(key, progid, n * 2);
-            const char *suffix = "\\CLSID"; for (size_t i = 0; i <= 6; i++) key[n + i] = (WCHAR)suffix[i];
-            if (!rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, key, NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, val, &len) && !tt_CLSIDFromString(val, out))
-                return S_OK;
+    char *a = nullptr;
+    for (int pass = 0; pass < 2; pass++) {
+        if (rgv) {
+            WCHAR key[300], val[64]; DWORD len = sizeof val;
+            size_t n = tt_wcslen(progid);
+            if (n < 280) {
+                memcpy(key, progid, n * 2);
+                const char *suffix = "\\CLSID"; for (size_t i = 0; i <= 6; i++) key[n + i] = (WCHAR)suffix[i];
+                if (!rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, key, NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, val, &len) && !tt_CLSIDFromString(val, out)) {
+                    free(a);
+                    return S_OK;
+                }
+            }
         }
+        if (pass) break;
+        a = tt_w2u(progid, -1);
+        for (progid_entry *e = progids; e; e = e->next)
+            if (!strcasecmp(e->progid, a)) { free(a); *out = *e->clsid; return S_OK; }
+        /* a ProgID of a Microsoft redistributable that is not installed (MSXML 4.0): installed now (the window), then
+         * the registry has it */
+        if (tt_redist_class(a, REDIST_CLASS_MISSING) != 2) break;
     }
-    char *a = tt_w2u(progid, -1);
-    for (progid_entry *e = progids; e; e = e->next)
-        if (!strcasecmp(e->progid, a)) { free(a); *out = *e->clsid; return S_OK; }
-    tt_redist_class(a, REDIST_CLASS_MISSING, 0);   /* a ProgID of a Microsoft redistributable that is not installed (MSXML 4.0): installed in the background */
     free(a);
     memset(out, 0, sizeof *out);
     return (HRESULT)0x800401F3;   /* CO_E_CLASSSTRING */

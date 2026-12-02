@@ -493,6 +493,21 @@ extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out
     if (found) { snprintf(out, outsz, "%s", path.c_str()); TT_TRACE("sxs: %s -> %s\n", name, out); }
     return found;
 }
+/* the loader's import scan (src/loader.cpp, redist_scan) for a DLL file not mapped yet: `xml` is its manifest (resource 2),
+ * `unix_path` the file; what tt_sxs_find_dll would find through that DLL's own manifest once it is loaded */
+extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz)
+{
+    std::string lname = lower(name);
+    if (lname.find('.') == std::string::npos) lname += ".dll";
+    sxs_set set;
+    std::string path;
+    pthread_mutex_lock(&sxs_lock);
+    resolve_set(set, xml, len, dir_of(unix_path));
+    bool found = set_find(set, lname, &path);
+    pthread_mutex_unlock(&sxs_lock);
+    if (found) snprintf(out, outsz, "%s", path.c_str());
+    return found;
+}
 /* assemblies were installed (src/redist.cpp): everything resolves again at its next use */
 extern "C" void tt_sxs_flush(void)
 {

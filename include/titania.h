@@ -551,9 +551,9 @@ void *tt_builtin_lookup(const char *dll, const char *func);
 extern uint8_t *tt_peb;
 void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader lock (RTL_CRITICAL_SECTION) */
 extern int tt_debug;
-/* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0), see tt_redist_class there */
-enum { REDIST_CLASS_QUERY = 0, REDIST_CLASS_MISSING = 1, REDIST_CLASS_BUILTIN = 2 };
-int tt_redist_class(const char *lname, int op, int has_builtin);
+/* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0, XAudio2 2.0-2.7), see tt_redist_class there */
+enum { REDIST_CLASS_QUERY = 0, REDIST_CLASS_MISSING = 1 };
+int tt_redist_class(const char *lname, int op);
 void tt_redist_key_missing(const char *path);   /* a registry key a program opened is not there (src/redist.cpp) */
 extern bool tt_list_imports;   /* --imports: report unresolved imports and exit before running */
 tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */

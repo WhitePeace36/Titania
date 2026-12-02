@@ -38,6 +38,8 @@ detached() {
     set -- $(sed 's/.*) //' /proc/$p/stat)   # state ppid pgrp session tty_nr ...
     [ "$4" != "$mysid" ] && [ "$5" = 0 ]
 }
+# the job opens pipes of its own for a moment (curl's output while it downloads): an inherited one would stay
+settled() { for _ in 1 2 3 4 5 6 7 8 9 10; do detached "$1" "$2" && return 0; sleep 0.3; done; return 1; }
 
 # a new prefix through a pipe: the pipeline ends with the program, not with the (10 s) install
 export VCFAKE_SLEEP=10000 VCFAKE_EXIT=1603
@@ -48,14 +50,14 @@ el=$(($(now_ms) - t0))
 ck "pipeline ends with the program (took $el ms; the install takes 10 s)" '[ $el -lt 7000 ]'
 ck "the program's output went through" 'grep -q "kernel32=yes" "$T/pipe"'
 J=$(job_pid "$P" wait)
-ck "the job is running, detached (own session, no controlling terminal, stdin /dev/null, output to vcredist.log, no pipes)" 'detached "$J" "$P"'
+ck "the job is running, detached (own session, no controlling terminal, stdin /dev/null, output to vcredist.log, no pipes)" 'settled "$J" "$P"'
 
 # a new prefix with output to a file (as a terminal): nothing is written there after the program ends
 P2=$T/tofile
 TITANIA_PREFIX=$P2 "$R" "$B/tests/hello.exe" a >"$T/file" 2>&1
 size=$(wc -c <"$T/file")
 J2=$(job_pid "$P2" wait)
-ck "second job detached" 'detached "$J2" "$P2"'
+ck "second job detached" 'settled "$J2" "$P2"'
 i=0; while [ $i -lt 200 ] && ! { state "$P" failed && state "$P2" failed && [ -z "$(job_pid "$P")$(job_pid "$P2")" ]; }; do sleep 0.2; i=$((i+1)); done
 ck "the jobs finished (failed as asked)" 'state "$P" failed && state "$P2" failed'
 ck "nothing written to the program's output afterwards" '[ "$(wc -c <"$T/file")" -eq "$size" ] && ! grep -q "Visual C++ runtime was not installed" "$T/file" "$T/pipe"'

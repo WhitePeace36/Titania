@@ -1,0 +1,160 @@
+#!/bin/sh
+# The install of Microsoft runtimes a program needs before it starts (src/redist.cpp, tt_redist_start) and its window
+# (src/redist_ui.cpp), without network and without a compositor: the stand-in installers of tests/vcredist.sh
+# (tests/vcredist_fake.c signed under a test root) behind file:// URLs. Covers the CLI preinstall, the stderr lines
+# of a headless start, the window's states (TITANIA_REDIST_UI=1 shows it on headless windows; the test hooks
+# trace what it shows and press its buttons), a cached installer offline, an offline failure with Retry and
+# Cancel, a recent failure shown with Retry, and the blocking trigger of vcruntime140 (no builtin any more).
+# Run from the repository root: tests/redist_ui.sh [build-dir]. Prints REDIST UI OK.
+cd "$(dirname "$0")/.." || exit 1
+B=${1:-build}
+R=$(cd "$B" && pwd)/titania
+command -v openssl >/dev/null || { echo "REDIST UI OK (SKIP: no openssl command)"; exit 0; }
+[ -f "$B/tests/redist_vc140/redist_vc140.exe" ] || { echo "REDIST UI OK (SKIP: no redist_vc140.exe)"; exit 0; }
+T=$(mktemp -d "$(cd "$B" && pwd)/redist-ui-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
+trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+fails=0
+ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
+S=$T/srv; mkdir -p "$S"
+python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/good.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
+export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
+unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX TITANIA_REDIST_UI
+mkdir -p "$T/nowine"; export TITANIA_WINE_DLLS=$T/nowine   # no system Wine's d3dx9 in the way
+export VCFAKE_DLL="Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix_dx.dll" | tr / '\\')"
+C=$XDG_CACHE_HOME/titania/redist
+urls() {  # vc2015 and directx from $S/$1
+    export TITANIA_REDIST_URL_VC2015_X64="file://$S/$1" TITANIA_REDIST_URL_VC2015_X86="file://$S/$1" \
+           TITANIA_REDIST_URL_DIRECTX_X86="file://$S/$1" TITANIA_REDIST_SHA256_DIRECTX_X86=-
+}
+oldp() { mkdir -p "$1" && : >"$1/system.reg"; }   # a prefix from before: no new-prefix install
+lstate() { grep -q "^state=$3\$" "$1/$([ "$2" = vc2015 ] && echo vcredist || echo "redist-$2").state" 2>/dev/null; }
+prog() { _p=$1; shift; (cd "$B/tests/redist_vc140" && TITANIA_PREFIX=$_p "$R" redist_vc140.exe >"$T/out" 2>"$T/err"); }
+
+# the CLI preinstall: TITANIA_PREFIX names the prefix, one stderr line per step
+urls good.exe; P=$T/cli; oldp "$P"
+TITANIA_PREFIX=$P "$R" --install-redist vc2015,directx >"$T/out" 2>"$T/err"; rc=$?
+ck "--install-redist vc2015,directx installs into TITANIA_PREFIX" '[ $rc -eq 0 ] && lstate "$P" vc2015 installed && lstate "$P" directx installed || { cat "$T/err"; false; }'
+ck "...one line per step: download, its size, the signature check, install, installed" 'grep -q "^x64: downloading file://" "$T/err" && grep -q "^x64: downloaded [0-9.]* of [0-9.]* MiB in" "$T/err" &&
+    grep -q "^x86: checking the checksum and the signature" "$T/err" && grep -q "^x64: installing (" "$T/err" && grep -q "^x86: installed " "$T/err" &&
+    ! grep -q "#" "$T/err" && ! grep -q "$(printf "\r")" "$T/err"'
+ck "...nothing on stdout" '[ ! -s "$T/out" ]'
+
+# a headless start: the program waits for both runtimes (vcruntime140 itself, d3dx9_43 through its DLL), stderr mode
+P=$T/start; oldp "$P"
+prog "$P"
+ck "a start without a compositor: vc2015 and directx install first (stderr), then the program runs on the installed DLLs" 'grep -q "REDIST VC140 OK" "$T/out" &&
+    grep -q "vcruntime140.dll is not in this prefix: installing Microsoft.s Visual C++ runtime now" "$T/err" && grep -q "d3dx9_43.dll is not in this prefix: installing Microsoft.s DirectX End-User Runtime (June 2010) now" "$T/err" &&
+    lstate "$P" vc2015 installed && lstate "$P" directx installed || { cat "$T/err" "$T/out"; false; }'
+ck "...in one run (one --install-redist for both)" '[ "$(grep -c "for $P" "$T/err")" -eq 2 ] && ! grep -q "ui:" "$T/err"'
+prog "$P"
+ck "the next start installs nothing" 'grep -q "REDIST VC140 OK" "$T/out" && ! grep -q "installing" "$T/err"'
+
+# the window (headless windows, traced): both rows, the steps, done, the program starts
+rm -rf "$C"; P=$T/win; oldp "$P"
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 prog "$P"
+ck "the window: one window lists both, then the program starts" 'grep -q "REDIST VC140 OK" "$T/out" && grep -q "^ui: Microsoft Visual C++ 2015-2022 runtime (x64, x86)$" "$T/err" &&
+    grep -q "^ui: Microsoft DirectX End-User Runtime (June 2010) (x64, x86)$" "$T/err" && grep -q "^ui: result 0$" "$T/err" || { cat "$T/err"; false; }'
+ck "...it shows the download, the signature check, the install and the end" 'grep -q "^ui: Downloading (x64): " "$T/err" && grep -q "^ui: Checking the checksum and Microsoft.s signature (x86)$" "$T/err" &&
+    grep -q "^ui: Installing (x64)" "$T/err" && grep -q "^ui: Installed (x64 14.99.12345, x86 14.99.12345)$" "$T/err" && grep -q "^ui: Overall: 100%$" "$T/err" &&
+    grep -q "^ui: Done: starting redist_vc140.exe$" "$T/err" && grep -q "^ui: redist_vc140.exe needs these Microsoft components:$" "$T/err" || { cat "$T/err"; false; }'
+ck "...and its header says what it is for" 'grep -q "a window shows the progress" "$T/err"'
+
+# offline, nothing cached: the window shows why; Retry tries again (and fails again), Cancel: the program does not start
+rm -rf "$C"; urls missing.exe; P=$T/offline; oldp "$P"
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 TITANIA_REDIST_UI_ANSWER=retry,cancel prog "$P"; rc=$?
+ck "offline without a cached installer: the reason, Retry, then Cancel: the program does not start" '! grep -q "REDIST VC140" "$T/out" && [ $rc -ne 0 ] &&
+    grep -q "^ui: Failed: the download failed (offline? curl exit code 37) and no installer of it is cached. Retry, or later: titania --install-vcredist $P$" "$T/err" &&
+    [ "$(grep -c "^ui: asking: Retry or Cancel$" "$T/err")" -eq 2 ] && grep -q "^ui: retry$" "$T/err" && grep -q "^ui: result 1$" "$T/err" &&
+    grep -q "the runtimes were not installed" "$T/err" && grep -q "cannot load dependency vcruntime140.dll" "$T/err" || { cat "$T/err"; false; }'
+ck "...Retry ran the install again whatever the retry limit (attempts 2)" 'grep -q "^attempts=2$" "$P/vcredist.state" && lstate "$P" vc2015 failed'
+# that failure is recent: the next start does not try on its own, the window shows the failure with Retry; now the
+# installer is reachable again and Retry installs it
+urls good.exe
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 TITANIA_REDIST_UI_ANSWER=retry prog "$P"
+ck "a recent failure at the next start: shown with Retry, Retry installs, the program starts" 'grep -q "REDIST VC140 OK" "$T/out" &&
+    grep -q "^ui: Failed: the download failed" "$T/err" && grep -q "^ui: retry$" "$T/err" && lstate "$P" vc2015 installed && grep -q "^attempts=3$" "$P/vcredist.state" || { cat "$T/err"; false; }'
+# headless, the same recent failure: the reason and the retry command, the program does not start
+rm -rf "$C"; P=$T/offline2; oldp "$P"; urls missing.exe
+prog "$P"; rc=$?
+ck "headless, offline: the failure on stderr, the program does not start" '! grep -q "REDIST VC140" "$T/out" && grep -q "was not installed: the download failed (offline?" "$T/err" &&
+    grep -q "cannot load dependency vcruntime140.dll" "$T/err"'
+ck "...its exit status is STATUS_DLL_NOT_FOUND (0xC0000135; the low byte here), as on Windows (review 120 L2)" '[ $rc -eq 53 ]'
+urls good.exe; prog "$P"
+ck "...the next start a moment later does not retry by itself (the day limit), the reason is said" '! grep -q "REDIST VC140" "$T/out" && grep -q "could not be installed into this prefix: the download failed" "$T/err" &&
+    grep -q "^attempts=1$" "$P/vcredist.state"'
+
+# offline with the installers cached: the cache serves
+urls good.exe; TITANIA_PREFIX=$T/seed "$R" --install-redist vc2015,directx >/dev/null 2>&1   # fills the cache
+P=$T/cached; oldp "$P"; urls missing.exe
+sed -i 's/^checked=.*/checked=1000/' "$C"/*.meta 2>/dev/null   # old: a re-check would ask the network (which fails)
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 prog "$P"
+ck "offline with cached installers: installed from the cache, the program starts" 'grep -q "REDIST VC140 OK" "$T/out" && grep -q "^ui: Downloaded before (x64): checking it$" "$T/err" &&
+    lstate "$P" vc2015 installed && lstate "$P" directx installed || { cat "$T/err"; false; }'
+
+# a new prefix: vc2015 (installed into every new prefix) goes into the program's window when it needs it; a program that
+# does not need it starts at once and the install runs in the background
+urls good.exe; P=$T/fresh
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 prog "$P"
+ck "a new prefix and a program that needs vc2015: one window, no background job" 'grep -q "REDIST VC140 OK" "$T/out" && ! grep -q "in the background" "$T/err" &&
+    grep -q "^ui: Microsoft Visual C++ 2015-2022 runtime (x64, x86)$" "$T/err" && lstate "$P" vc2015 installed || { cat "$T/err"; false; }'
+P=$T/fresh2
+(cd "$B/tests" && TITANIA_PREFIX=$P TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 "$R" hello.exe >"$T/out" 2>"$T/err")
+ck "a new prefix and a program that does not need it: it runs at once, vc2015 in the background" 'grep -q "kernel32=yes" "$T/out" &&
+    grep -q "installing Microsoft.s Visual C++ runtime into this new prefix in the background" "$T/err" && ! grep -q "^ui:" "$T/err"'
+i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2015 installed; do sleep 0.2; i=$((i+1)); done
+ck "...and the background install finishes" 'lstate "$P" vc2015 installed'
+
+# LoadLibrary of vcruntime140 by a running program: no builtin, it waits for the install (headless: stderr)
+P=$T/load; oldp "$P"
+out=$(cd "$B/tests" && TITANIA_PREFIX=$P "$R" redist_load.exe vcruntime140.dll redist_r 2>"$T/err")
+ck "LoadLibrary(vcruntime140.dll) waits for the install and loads the installed file" 'printf "%s" "$out" | grep -qi "^LOADED vcruntime140.dll native C:.windows.system32.vcruntime140.dll" &&
+    printf "%s" "$out" | grep -q "redist_r=100" && lstate "$P" vc2015 installed || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+P=$T/load2; oldp "$P"
+out=$(cd "$B/tests" && TITANIA_PREFIX=$P TITANIA_VCREDIST=0 "$R" redist_load.exe vcruntime140.dll 2>"$T/err")
+ck "TITANIA_VCREDIST=0: LoadLibrary(vcruntime140.dll) fails (no builtin any more)" 'printf "%s" "$out" | grep -q "^FAILED vcruntime140.dll 126" && [ ! -e "$P/vcredist.state" ]'
+
+# a running program's LoadLibrary waits for the install with the loader free: another thread starts (DLL_THREAD_ATTACH
+# takes the loader lock) and loads a DLL meanwhile (review 120 H1: they waited for the whole install)
+rm -rf "$C"; urls good.exe; P=$T/lock; oldp "$P"
+out=$(cd "$B/tests" && VCFAKE_SLEEP=2500 TITANIA_PREFIX=$P "$R" redist_load.exe --lock vcruntime140.dll 2>"$T/err")
+ck "LoadLibrary waiting for an install: other threads start and load meanwhile" 'printf "%s" "$out" | grep -q "^LOCK OK" && lstate "$P" vc2015 installed || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+
+# the window dies while an installer runs: the install goes on (its event pipe is gone: no SIGPIPE) and keeps the prefix
+# lock until it is done; the program's process installs on stderr instead, waiting for that install (review 120 H2, M1)
+rm -rf "$C"; urls good.exe; P=$T/die; oldp "$P"
+VCFAKE_SLEEP=3000 TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_DIE=1 prog "$P"
+ck "the window dies mid-install: the install finishes holding the prefix lock, the program starts" 'grep -q "REDIST VC140 OK" "$T/out" &&
+    grep -q "the install window could not be shown (137): the install goes on here" "$T/err" && grep -q "waits for the runtime install that is running" "$T/err" &&
+    lstate "$P" vc2015 installed && lstate "$P" directx installed || { cat "$T/err"; false; }'
+
+# a compositor socket that refuses the connection: the window would be headless, nobody would see it; the program's
+# process installs on stderr instead (review 120 M1)
+rm -rf "$C"; urls good.exe; P=$T/nowl; oldp "$P"
+mkdir -m 700 -p "$T/run" && python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$T/run/wayland-dead"
+XDG_RUNTIME_DIR=$T/run WAYLAND_DISPLAY=wayland-dead prog "$P"
+ck "no compositor behind the socket: the install on stderr, the program starts" 'grep -q "REDIST VC140 OK" "$T/out" && grep -q "no Wayland compositor for the install window" "$T/err" &&
+    grep -q "the install window could not be shown (3)" "$T/err" && grep -q "vcruntime140.dll is not in this prefix: installing" "$T/err" || { cat "$T/err"; false; }'
+
+# a DLL beside the program binds msvcr90 through its own manifest to a private Microsoft.VC90.CRT folder: nothing is
+# missing, nothing installs (review 120 M2: the program's manifest was applied to it and the VC++ 2008 runtime installed)
+if [ -f "$B/tests/redist_sxsdll/redist_sxsdll.exe" ]; then
+    ARCH=amd64; [ "$("$R" --version | grep -c i386)" -eq 1 ] && ARCH=x86
+    export TITANIA_REDIST_URL_VC2008_X64="file://$S/missing.exe" TITANIA_REDIST_URL_VC2008_X86="file://$S/missing.exe"
+    P=$T/sxsdll; oldp "$P"; D=$T/sxsapp; mkdir -p "$D/Microsoft.VC90.CRT"
+    cp "$B/tests/redist_sxsdll/redist_sxsdll.exe" "$B/tests/redist_sxsdll/rvsxs.dll" "$D/"
+    cp "$B/tests/redist_fix/redist_fix.dll" "$D/Microsoft.VC90.CRT/msvcr90.dll"
+    printf '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity type="win32" name="Microsoft.VC90.CRT" version="9.0.30729.6161" processorArchitecture="%s" publicKeyToken="1fc8b3b9a1e18e3b"/><file name="msvcr90.dll"/></assembly>\n' \
+        "$ARCH" >"$D/Microsoft.VC90.CRT/Microsoft.VC90.CRT.manifest"
+    (cd "$D" && TITANIA_PREFIX=$P "$R" redist_sxsdll.exe >"$T/out" 2>"$T/err")
+    ck "a DLL's private VC90 assembly (its own manifest): no install, the program runs on it" 'grep -q "REDIST SXSDLL OK" "$T/out" && ! grep -q "installing" "$T/err" &&
+        [ ! -e "$P/redist-vc2008.state" ] || { cat "$T/err" "$T/out"; false; }'
+fi
+
+# the window's own errors: an unknown id (the install cannot start) is a failure the window shows
+P=$T/bad; oldp "$P"
+TITANIA_PREFIX=$P TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 TITANIA_REDIST_UI_ANSWER=cancel "$R" --redist-ui nosuch "$P" >"$T/out" 2>"$T/err"; rc=$?
+ck "--redist-ui with an unknown id: shown as failed, Cancel, exit code 1" '[ $rc -eq 1 ] && grep -q "^ui: Failed: Titania cannot install .nosuch.$" "$T/err" && grep -q "^ui: result 1$" "$T/err" || { cat "$T/err"; false; }'
+"$R" --redist-ui >"$T/out" 2>"$T/err"; rc=$?
+ck "--redist-ui without arguments: usage" '[ $rc -eq 2 ] && grep -q "usage: titania --redist-ui" "$T/err"'
+
+[ $fails -eq 0 ] && echo "REDIST UI OK"

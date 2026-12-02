@@ -7,9 +7,43 @@
 #include <stdio.h>
 #include <string.h>
 
+/* "--lock NAME": NAME is loaded on a thread of its own while the install it starts runs; meanwhile (after 1 s) the
+ * main thread starts a thread and loads a builtin DLL. Both must not wait for the install (review 120 H1: the install
+ * ran with the loader lock held, which a new thread's DLL_THREAD_ATTACH and every other load wait for). */
+static volatile LONG a_done;
+static DWORD a_ms;
+static DWORD t0;
+static DWORD WINAPI lock_loader(void *name)
+{
+    HMODULE m = LoadLibraryA((const char *)name);
+    a_ms = GetTickCount() - t0;
+    InterlockedExchange(&a_done, m ? 1 : 2);
+    return 0;
+}
+static DWORD WINAPI lock_other(void *p) { (void)p; return 7; }
+static int lock_probe(const char *name)
+{
+    t0 = GetTickCount();
+    HANDLE a = CreateThread(NULL, 0, lock_loader, (void *)name, 0, NULL);
+    Sleep(1000);
+    HANDLE b = CreateThread(NULL, 0, lock_other, NULL, 0, NULL);
+    DWORD code = 0;
+    WaitForSingleObject(b, 60000);
+    GetExitCodeThread(b, &code);
+    HMODULE v = LoadLibraryA("version.dll");
+    DWORD other_ms = GetTickCount() - t0;
+    int a_running = !InterlockedCompareExchange(&a_done, 0, 0);   /* still waiting for the install */
+    WaitForSingleObject(a, 120000);
+    printf("OTHER %lu ms (thread %lu, version.dll %s), %s %s after %lu ms\n", other_ms, code, v ? "loaded" : "failed", name,
+           a_done == 1 ? "loaded" : "failed", a_ms);
+    if (code == 7 && v && a_running && a_done == 1) printf("LOCK OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
+    if (!strcmp(argv[1], "--lock") && argc > 2) return lock_probe(argv[2]);
     /* "a.dll|b.dll": a.dll is loaded first (reported too), b.dll is the one the rest is about */
     char *name = argv[1], *bar;
     HMODULE m;

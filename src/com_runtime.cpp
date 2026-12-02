@@ -356,31 +356,25 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
     pthread_mutex_unlock(&classes_lock);
     if (reg) { HRESULT hr = reg->QueryInterface(iid, out); reg->Release(); return hr; }
     if (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {
-        /* a class of a Microsoft redistributable (src/redist.cpp: MSXML 4.0): its installed server, as on
-         * Windows, before Titania's builtin of the class, which stays the fallback (also when the registered
-         * DLL does not load); not registered: the redistributable is installed in the background. The builtin,
-         * once it served the process, keeps serving it (tt_redist_class). */
+        /* a class of a Microsoft redistributable (src/redist.cpp: XAudio2 2.0-2.7, MSXML 4.0; Titania has no builtin of
+         * them): its installed server; not registered: the redistributable is installed while the caller waits, then
+         * the registry has it */
         char lname[40];
         snprintf(lname, sizeof lname, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", clsid_in.d1, clsid_in.d2, clsid_in.d3,
                  clsid_in.d4[0], clsid_in.d4[1], clsid_in.d4[2], clsid_in.d4[3], clsid_in.d4[4], clsid_in.d4[5], clsid_in.d4[6], clsid_in.d4[7]);
-        if (tt_redist_class(lname, REDIST_CLASS_QUERY, 0)) {
+        if (tt_redist_class(lname, REDIST_CLASS_QUERY)) {
             HRESULT hr = inproc_from_registry(clsid_in, ctx, iid, out);
             if (hr >= 0) return hr;
             *out = nullptr;
-            HRESULT hb = tt_com_builtin_class_object(clsid_in, iid, out);
-            bool builtin = hb != REGDB_E_CLASSNOTREG;
-            if (hr == REGDB_E_CLASSNOTREG) tt_redist_class(lname, REDIST_CLASS_MISSING, builtin);
-            else {
-                TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr);
-                if (builtin) tt_redist_class(lname, REDIST_CLASS_BUILTIN, 1);
+            if (hr == REGDB_E_CLASSNOTREG && tt_redist_class(lname, REDIST_CLASS_MISSING) == 2) {   /* installed now: its server */
+                hr = inproc_from_registry(clsid_in, ctx, iid, out);
+                if (hr >= 0) return hr;
+                *out = nullptr;
             }
-            if (builtin) return hb;
-        } else {
+            if (hr != REGDB_E_CLASSNOTREG) TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr);
+        } else {   /* every other class: Titania's builtin first */
             HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
-            if (hr != REGDB_E_CLASSNOTREG) {
-                if (hr >= 0) tt_redist_class(lname, REDIST_CLASS_BUILTIN, 1);   /* an entry's class: the builtin from now on */
-                return hr;
-            }
+            if (hr != REGDB_E_CLASSNOTREG) return hr;
         }
     }
     if (!(ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER))) return REGDB_E_CLASSNOTREG;

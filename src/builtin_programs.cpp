@@ -1,5 +1,5 @@
 /*
- * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe, regsvr32.exe, belauncher.exe, explorer.exe). Each
+ * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe, regsvr32.exe, belauncher.exe, explorer.exe), and titaniasetup.exe (the window of runtime installs). Each
  * prefix gets a small stub PE file under its system name (system32: PE32+, SysWOW64: PE32) so that
  * CreateProcess, ShellExecute and file-existence checks find it; the stub has no code, only a marker
  * in its DOS stub, and the loader runs the builtin entry point in its place.
@@ -23,6 +23,7 @@ extern int tt_netsh_main(void);     /* netsh.cpp */
 extern int tt_regsvr32_main(void);  /* regsvr32.cpp */
 extern int tt_hostopen_main(void);  /* shell_ext.cpp: opens documents and URLs in the Linux desktop's handler */
 extern int tt_belauncher_main(void);
+extern int tt_redist_ui_main(void);   /* redist_ui.cpp: titaniasetup.exe, the window of runtime installs (titania --redist-ui) */
 extern int tt_explorer_main(void);    /* explorer.cpp: Explorer's COM classes (ShellWindows) */   /* anticheat.cpp: stands in for a game's BattlEye launcher (TITANIA_BATTLEYE=1) */
 
 namespace {
@@ -31,7 +32,7 @@ const char DLL_MARKER[] = "Titania builtin DLL: ";
 const char *const stub_dlls[] = { "mscoree" };
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
-                             { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main } };
+                             { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main } };
 
 void stub_image(bool pe64, const char *name, uint8_t *b, size_t n)
 {

@@ -942,29 +942,11 @@ static __thread tt_module *sxs_importer;   /* the module whose imports are being
 /* a bare DLL name: the assembly file an activation context redirects it to, else the search order */
 static bool find_dll(const char *name, char *out, size_t outsz);
 bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t n);   /* src/anticheat.cpp */
-extern int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block);   /* src/redist.cpp */
-extern int tt_redist_same_entry(const char *lname, const char *other);
-/* the program's static imports are being resolved (tt_load_exe): only then may a redistributable's
- * install block the loader (review 73b M2); a running program's LoadLibrary fails at once instead */
+/* the program's static imports are being resolved (tt_load_exe): an install that failed recently is shown
+ * with Retry then (review 73b M2); a running program's LoadLibrary of it fails at once */
 static bool loading_exe_imports;
-/* a foreground install brought lname's runtime while a builtin of the same runtime (msvcr100 for
- * msvcp100) is already loaded: this run mixes the two (review 73b L5) */
-static void redist_mix_warning(const char *lname)
-{
-    char have[64];
-    tt::ModListRead rd;
-    TT_FOR_EACH_MODULE(m) {
-        if (!m->builtin) continue;
-        base_name_lower(m->name, have, sizeof have, true);
-        if (strcmp(have, lname) && tt_redist_same_entry(lname, have))
-            fprintf(stderr, "titania: %s.dll was loaded from Titania's builtin before the install: this run mixes it with Microsoft's %s.dll; the next start uses Microsoft's runtime throughout\n", have, lname);
-    }
-}
-extern int tt_redist_is_trigger(const char *lname);
-static __thread bool found_in_wine;   /* the last search_dll hit was the Wine fallback (search_wine_dll) */
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
-    found_in_wine = false;
     char fname[128];
     snprintf(fname, sizeof fname, "%s", name);
     if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
@@ -1001,12 +983,11 @@ static bool search_dll(const char *name, char *out, size_t outsz)
         }
         free(path);
     }
-    return found_in_wine = search_wine_dll(fname, out, outsz);
+    return search_wine_dll(fname, out, outsz);
 }
 
 static bool find_dll(const char *name, char *out, size_t outsz)
 {
-    found_in_wine = false;
     if (!strchr(name, '\\') && !strchr(name, '/') && tt_sxs_find_dll(sxs_importer, name, out, outsz)) return true;
     return search_dll(name, out, outsz);
 }
@@ -1507,6 +1488,212 @@ static void protect_sections(tt_module *m)
     }
 }
 
+/* ------------------------------------------------------------------ redistributables: the import scan */
+
+/* Microsoft's redistributables (src/redist.cpp) have no builtins: a program or DLL importing one of their DLLs waits
+ * for the install. Before a load maps anything (the program's start, a LoadLibrary), the scan reads the import tables
+ * of the files it would map, from the files, and installs what is missing in one run, with the loader lock free
+ * (review 120 H1: other threads' loads, thread starts and exits go on meanwhile). Its search results then serve that
+ * load (review 120 M3): each (importer, name) pair is searched once. */
+extern int tt_redist_dll_missing(const char *lname, int at_start);   /* src/redist.cpp */
+extern int tt_redist_start(const char *const *names, int n, int at_start);
+extern bool tt_redist_automatic(void);
+extern int tt_redist_is_trigger(const char *lname);
+extern bool tt_builtin_stub_file(const char *unix_path);   /* src/builtin_programs.cpp */
+extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz);
+static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id);
+namespace {
+struct scan_hit { std::string importer, name, path; bool cached; };   /* name: lowercase as imported; path "": not found */
+struct scan_file { std::string path, manifest; };                    /* path: its realpath (the module's unix_path) */
+}
+/* this thread's scan while its load runs (loaded and read under the loader lock); null: none */
+static __thread std::vector<scan_hit> *scan_hits;
+static void scan_clear(void) { delete scan_hits; scan_hits = nullptr; }
+/* how often this thread holds the loader lock (glibc's recursive mutex: the owner's TID and the count) */
+static int loader_lock_depth(void)
+{
+    return tt_loader_lock.__data.__owner == (int)gettid() ? (int)tt_loader_lock.__data.__count : 0;
+}
+bool tt_loader_lock_held(void) { return loader_lock_depth() > 0; }   /* src/redist.cpp: an install must not wait under it */
+
+/* a PE file's imported DLL names and its manifest of resource 2 (how its own imports bind side-by-side assemblies),
+ * read from the file */
+static void file_scan(const char *path, std::vector<std::string> &imports, std::string &manifest)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    auto rd = [&](uint64_t off, void *b, size_t n) { return pread(fd, b, n, (off_t)off) == (ssize_t)n; };
+    uint8_t h[4096];
+    ssize_t hn = pread(fd, h, sizeof h, 0);
+    uint32_t pe = hn >= 0x40 ? *(uint32_t *)(h + 0x3C) : 0;
+    if (hn < 0x40 || h[0] != 'M' || h[1] != 'Z' || pe > (uint32_t)hn - 26 || memcmp(h + pe, "PE\0\0", 4)) { close(fd); return; }
+    uint16_t nsec = *(uint16_t *)(h + pe + 6), optsz = *(uint16_t *)(h + pe + 20);
+    bool pe64 = *(uint16_t *)(h + pe + 24) == 0x20B;
+    uint32_t dirs = pe + 24 + (pe64 ? 112 : 96), sec_at = pe + 24 + optsz;
+    if (dirs + 8 * 3 > (uint32_t)hn || sec_at + 40u * nsec > (uint32_t)hn) { close(fd); return; }
+    uint32_t ndirs = *(uint32_t *)(h + dirs - 4);   /* NumberOfRvaAndSizes: a directory past it is absent, as pe_dir */
+    uint32_t imp = ndirs > DIR_IMPORT ? *(uint32_t *)(h + dirs + 8 * DIR_IMPORT) : 0, rsrc = ndirs > 2 ? *(uint32_t *)(h + dirs + 8 * 2) : 0;
+    auto file_off = [&](uint32_t r, uint64_t &off) {
+        for (uint16_t i = 0; i < nsec; i++) {
+            const uint8_t *sh = h + sec_at + 40u * i;
+            uint32_t va = *(uint32_t *)(sh + 12), raw = *(uint32_t *)(sh + 20), rs = *(uint32_t *)(sh + 16);
+            if (r >= va && r - va < rs) { off = (uint64_t)raw + (r - va); return true; }
+        }
+        return false;
+    };
+    uint64_t off;
+    /* up to the first descriptor without a name or IAT, as the loader (review 120 L6) */
+    for (int i = 0; imp && i < 512 && file_off(imp + 20u * i, off); i++) {
+        uint32_t d[5];
+        if (!rd(off, d, sizeof d) || !d[3] || !d[4]) break;
+        uint64_t noff; char name[128] = "";
+        if (!file_off(d[3], noff) || pread(fd, name, sizeof name - 1, (off_t)noff) <= 0) continue;
+        imports.push_back(name);
+    }
+    /* RT_MANIFEST (24) / 2 / the first language: IMAGE_RESOURCE_DIRECTORY entries (id, data; the high bit of data: a
+     * subdirectory), offsets from the resource section's start */
+    auto entry = [&](uint32_t dir, int id, uint32_t &data) {
+        uint64_t o;
+        uint16_t cnt[2];
+        if (!file_off(rsrc + dir, o) || !rd(o + 12, cnt, sizeof cnt)) return false;
+        for (unsigned k = cnt[0]; k < (unsigned)cnt[0] + cnt[1] && k < 4096; k++) {   /* the id entries follow the named */
+            uint32_t e[2];
+            if (!rd(o + 16 + 8ull * k, e, sizeof e)) return false;
+            if (id < 0 || e[0] == (uint32_t)id) { data = e[1]; return true; }
+        }
+        return false;
+    };
+    uint32_t d1, d2, d3, de[2];
+    if (rsrc && entry(0, 24, d1) && (d1 >> 31) && entry(d1 & 0x7FFFFFFF, 2, d2) && (d2 >> 31) && entry(d2 & 0x7FFFFFFF, -1, d3) &&
+        !(d3 >> 31) && file_off(rsrc + d3, off) && rd(off, de, sizeof de) && de[1] && de[1] <= 65536 && file_off(de[0], off)) {
+        manifest.resize(de[1]);
+        if (!rd(off, &manifest[0], de[1])) manifest.clear();
+    }
+    close(fd);
+}
+
+/* the DLLs a mapped program imports, with its delay-loaded ones (ImgDelayDescr: Attributes, DllNameRVA, ...; Attributes
+ * without bit 0: VC6's virtual addresses) */
+static void image_imports(tt_module *m, std::vector<std::string> &out)
+{
+    const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
+    if (id->Size && import_dir_ok(m, id))   /* a bad directory: resolve_imports refuses the program */
+        for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)rva(m, id->VirtualAddress); d->Name && d->FirstThunk; d++)
+            out.push_back((const char *)rva(m, d->Name));
+    const IMAGE_DATA_DIRECTORY *dl = pe_dir(m->base, 13);
+    for (uint64_t r = dl->VirtualAddress; dl->VirtualAddress && dl->Size && rva_in(m->size, r, 32); r += 32) {
+        const DWORD *d = (const DWORD *)(m->base + r);
+        if (!d[1]) break;
+        uint64_t n = d[0] & 1 ? d[1] : (uint64_t)(DWORD)(d[1] - (DWORD)(uintptr_t)m->base);
+        if (!rva_str(m->base, m->size, n)) break;
+        out.push_back((const char *)m->base + n);
+    }
+}
+
+/* The trigger DLLs (lowercase, no extension) the import closure lacks. `todo`: names and the index in `files` of the
+ * file importing them (-1: the program `exe`, whose manifest binds through sxs_importer). Each DLL's imports bind
+ * through that DLL's own manifest (review 120 M2: a private Microsoft.VC90.CRT beside a DLL is no missing runtime). */
+static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>> &todo, std::vector<scan_file> &files,
+                         std::vector<std::string> &missing)
+{
+    if (!scan_hits) scan_hits = new std::vector<scan_hit>;
+    for (size_t i = 0; i < todo.size(); i++) {
+        const std::string name = todo[i].first;
+        const int from = todo[i].second;
+        char lname[64], low[128], found[4096];
+        base_name_lower(name.c_str(), lname, sizeof lname, true);
+        if (is_builtin_only(lname) || !strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
+        char ovr = dll_override(lname);
+        if (ovr == 'b' && builtin_group(lname)) continue;
+        if (tt_find_module_by_name(name.c_str())) continue;   /* loaded already: the load takes that module, no search */
+        snprintf(low, sizeof low, "%s", name.c_str());
+        for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
+        std::string imp = from < 0 ? (exe->unix_path ? exe->unix_path : "") : files[from].path;
+        bool dup = false;
+        for (const scan_hit &h : *scan_hits) if (h.name == low && h.importer == imp) { dup = true; break; }
+        if (dup) continue;
+        /* found through the DLL's own manifest: not served from here, the load's own search records the binding for
+         * FindActCtxSectionString (msvcr90's initialisation asks) */
+        bool there = from >= 0 && !files[from].manifest.empty() &&
+                     tt_sxs_find_dll_xml(files[from].manifest.data(), files[from].manifest.size(), files[from].path.c_str(), name.c_str(), found, sizeof found);
+        bool cached = !there;
+        if (!there) {
+            tt_module *prev = sxs_importer;
+            sxs_importer = from < 0 ? exe : nullptr;
+            there = find_dll(name.c_str(), found, sizeof found);
+            sxs_importer = prev;
+        }
+        scan_hits->push_back({ imp, low, there ? found : "", cached });
+        if (there) {
+            if (tt_builtin_stub_file(found)) continue;
+            char *rp = realpath(found, nullptr);
+            std::string key = rp ? rp : found;
+            free(rp);
+            bool seen = false;
+            for (const scan_file &f : files) if (f.path == key) { seen = true; break; }
+            if (seen || files.size() >= 256) continue;
+            std::vector<std::string> imps;
+            std::string man;
+            file_scan(found, imps, man);
+            files.push_back({ key, man });
+            for (const std::string &n : imps) todo.push_back({ n, (int)files.size() - 1 });
+            continue;
+        }
+        if (builtin_group(lname) && ovr != 'n') continue;
+        if (tt_redist_is_trigger(lname) && std::find(missing.begin(), missing.end(), lname) == missing.end()) missing.push_back(lname);
+    }
+}
+
+/* what the scan found for `name` imported by the module whose imports are being resolved: 1 found (path), 0 not
+ * found, -1 not scanned */
+static int scan_cached(const char *name, char *path, size_t n)
+{
+    if (!scan_hits || !sxs_importer || !sxs_importer->unix_path) return -1;
+    char low[128];
+    snprintf(low, sizeof low, "%s", name);
+    for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
+    for (const scan_hit &h : *scan_hits)
+        if (h.cached && h.name == low && h.importer == sxs_importer->unix_path) {
+            if (h.path.empty()) return 0;
+            snprintf(path, n, "%s", h.path.c_str());
+            return 1;
+        }
+    return -1;
+}
+
+/* install what a scan found missing, with the loader lock free when this thread holds it once; held deeper (a DllMain's
+ * LoadLibrary, a forwarder) the install goes to the background and the load fails as on Windows (review 120 H1).
+ * Called with no names as well: the prefix hook's held-back installs go to the background. true: something was installed. */
+static bool scan_install(const std::vector<std::string> &missing, bool at_start)
+{
+    std::vector<const char *> names;
+    for (const std::string &n : missing) names.push_back(n.c_str());
+    int depth = loader_lock_depth();
+    if (depth == 1) pthread_mutex_unlock(&tt_loader_lock);
+    int r = tt_redist_start(names.data(), (int)names.size(), at_start);
+    if (depth == 1) pthread_mutex_lock(&tt_loader_lock);
+    if (r) { tt_sxs_flush(); if (scan_hits) scan_hits->clear(); }   /* the install changed what the searches find */
+    return r;
+}
+
+/* Before the program's imports load (tt_load_exe): the redistributables it cannot start without (trigger DLLs without a
+ * builtin that no search finds, in its imports, its delay-loaded imports and, through the files found, those of its
+ * DLLs; the .NET Framework for a .NET program) install together, in one window (src/redist.cpp, tt_redist_start). */
+static void redist_start_scan(tt_module *exe)
+{
+    std::vector<std::string> missing;
+    if (!tt_list_imports && tt_redist_automatic()) {
+        std::vector<std::string> imps;
+        image_imports(exe, imps);
+        std::vector<std::pair<std::string, int>> todo;
+        for (const std::string &n : imps) todo.push_back({ n, -1 });
+        if (pe_dir(exe->base, 14)->VirtualAddress && !builtin_group("mscoree")) missing.push_back("mscoree");   /* a .NET program */
+        std::vector<scan_file> files;
+        scan_closure(exe, todo, files, missing);
+    }
+    scan_install(missing, true);
+}
+
 static void notify_dll(tt_module *m, ULONG reason);
 tt_module *tt_load_library(const char *name, DWORD *err)
 {
@@ -1529,6 +1716,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
+    struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
     if (!only_builtin) {
         bool by_path = strchr(name, '\\') || strchr(name, '/');
         if (by_path) {
@@ -1537,33 +1725,44 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
         }
-        /* found_in_wine is this load's own search result only (bug: a by-path load of a file that exists
-         * read the flag of an earlier search on this thread and started an install) */
-        bool wine_hit = false;
-        if (!have_file) { have_file = find_dll(name, path, sizeof path); wine_hit = have_file && found_in_wine; }
+        if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
+            int c = by_path ? -1 : scan_cached(name, path, sizeof path);
+            have_file = c < 0 ? find_dll(name, path, sizeof path) : c == 1;
+        }
         /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL */
-        extern bool tt_builtin_stub_file(const char *unix_path);
         if (have_file && tt_builtin_stub_file(path)) have_file = false;
-        /* a DLL of a redistributable Titania can install (src/redist.cpp) that is not in the prefix: the
-         * install starts, in the background when a builtin serves the program meanwhile; without one
-         * the install runs now and the search is repeated (manifests resolve again: the install may
-         * have brought the assemblies they name). Only a bare name: a full path that does not exist is a
-         * missing file, not a missing runtime (review 73b L6) */
-        bool bare = !by_path;
         bool has_builtin = builtin_group(lname) && ovr != 'n';
-        if (!have_file && bare && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
-            tt_sxs_flush();
+        /* a load from outside a scan (a LoadLibrary; the program's start has its own, redist_start_scan): the import
+         * closure of the file found, or the name itself (a bare name: a full path that does not exist is a missing
+         * file, not a missing runtime, review 73b L6), installed before anything maps, without the loader lock */
+        if (!tt_list_imports && !scan_hits && !loading_exe_imports && loader_lock_depth() == 1 && tt_redist_automatic()) {
+            std::vector<std::string> missing;
+            std::vector<scan_file> files;
+            std::vector<std::pair<std::string, int>> todo;
+            scan_hits = new std::vector<scan_hit>;
+            scan_owner.on = true;
+            if (have_file) {
+                char *rp = realpath(path, nullptr);
+                files.push_back({ rp ? rp : path, "" });
+                free(rp);
+                std::vector<std::string> imps;
+                file_scan(path, imps, files[0].manifest);
+                for (const std::string &n : imps) todo.push_back({ n, 0 });
+                scan_closure(nullptr, todo, files, missing);
+            } else if (!by_path && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
+            if (!missing.empty() && scan_install(missing, false)) {
+                if ((m = tt_find_module_by_name(name))) {   /* another thread loaded it while the lock was free */
+                    m->refcount++;
+                    pthread_mutex_unlock(&tt_loader_lock);
+                    return m;
+                }
+                if (!have_file) have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
+            }
+        }
+        /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
+         * lock), or an install this process did not wait for put it on the Path (1: search again) */
+        if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports))
             have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
-            if (have_file) redist_mix_warning(lname);
-        }
-        /* only Wine's PE copy (d3dx9_43 of a system Wine) has the name: that is a fallback below Microsoft's
-         * redistributable, which installs as if nothing had been found (now, when Titania has no builtin
-         * of it; Wine's copy serves when the install fails, or when the search after it finds nothing) */
-        else if (wine_hit && !tt_list_imports && tt_redist_dll_missing(lname, has_builtin, loading_exe_imports)) {
-            tt_sxs_flush();
-            char again[4096];
-            if (find_dll(name, again, sizeof again)) snprintf(path, sizeof path, "%s", again);
-        }
     }
     /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; TITANIA_EAC, TITANIA_BATTLEYE) */
     char *stands_for = NULL;   /* the game's DLL a bridge is loaded for */
@@ -1954,20 +2153,6 @@ static bool resolve_imports(tt_module *m, DWORD *err)
         return false;
     }
     m->imports_bound = true;   /* walked again at initialisation and unload */
-    /* A module importing a redistributable's DLL that has no builtin (msvcp100, mfc100) cannot load
-     * without the install: do it before any of its imports load, so that the runtime's other DLLs
-     * (msvcr100, which has a builtin) come from the same install and not from the builtin loaded first. */
-    if (!tt_list_imports)
-        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-            const char *dll = (const char *)rva(m, d->Name);
-            char lname[64], found[4096]; base_name_lower(dll, lname, sizeof lname, true);
-            if (builtin_group(lname) || !tt_redist_is_trigger(lname) || tt_find_module_by_name(dll)) continue;
-            tt_module *prev = sxs_importer;
-            sxs_importer = m;
-            bool there = find_dll(dll, found, sizeof found);
-            sxs_importer = prev;
-            if ((!there || found_in_wine) && tt_redist_dll_missing(lname, 0, loading_exe_imports)) { tt_sxs_flush(); redist_mix_warning(lname); }
-        }
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
         const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
@@ -2222,12 +2407,18 @@ tt_module *tt_load_library_at_start(const char *name, DWORD *err)
     return m;
 }
 
+/* why tt_load_exe failed, as the process's exit status: 1 (not a program it could map), else an NTSTATUS */
+DWORD tt_exe_load_status = 1;
 tt_module *tt_load_exe(const char *unix_path)
 {
     DWORD err = 0;
     pthread_mutex_lock(&tt_loader_lock);
     tt_module *m = map_pe(unix_path, &err);
-    if (!m) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
+    if (!m) {
+        pthread_mutex_unlock(&tt_loader_lock);
+        tt_redist_start(nullptr, 0, 1);   /* the prefix hook's held-back installs go to the background (review 120 L1) */
+        return NULL;
+    }
     tt_main_module = m;
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
@@ -2235,10 +2426,19 @@ tt_module *tt_load_exe(const char *unix_path)
     /* kernel32 & ntdll are always "loaded", as on Windows */
     tt_load_library("ntdll.dll", NULL);
     tt_load_library("kernel32.dll", NULL);
+    redist_start_scan(m);
     loading_exe_imports = true;
-    bool ok = tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS)) && resolve_imports(m);
+    DWORD ierr = ERROR_MOD_NOT_FOUND;
+    bool ok = tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS)) && resolve_imports(m, &ierr);
     loading_exe_imports = false;
-    if (!ok) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
+    scan_clear();
+    if (!ok) {
+        /* the exit status Windows gives a program its loader refused (review 120 L2) */
+        tt_exe_load_status = ierr == 127 ? 0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ : ierr == 193 ? 0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */
+                           : 0xC0000135 /* STATUS_DLL_NOT_FOUND */;
+        pthread_mutex_unlock(&tt_loader_lock);
+        return NULL;
+    }
     protect_sections(m);
     tls_register(m);
     pthread_mutex_unlock(&tt_loader_lock);

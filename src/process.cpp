@@ -3569,7 +3569,12 @@ static void *win_main_thread(void *p)
      * user +0.5 / +0.4 ms) */
     if (!tt_spawn_info) tt_registry_environment(false);   /* a child has its parent's block */
     tt_module *m = tt_load_exe(exe_path);
-    if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
+    if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
+        extern DWORD tt_exe_load_status;
+        tt_log("failed to load %s\n", exe_path);
+        exit_status = (int)tt_exe_load_status;
+        return NULL;
+    }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
     {   /* the ANSI and OEM code pages, before any DLL or program code runs */
         extern const char *tt_main_manifest(size_t *len); extern void tt_codepage_init(const char *manifest, size_t len);
@@ -3798,6 +3803,31 @@ int main(int argc, char **argv)
                  !strcmp(argv[ai], "--list-redist")) {
             extern int tt_vcredist_main(int argc, char **argv, int ai);
             return tt_vcredist_main(argc, argv, ai);
+        }
+        else if (!strcmp(argv[ai], "--redist-ui")) {
+            /* the window of runtime installs (src/redist_ui.cpp): the builtin titaniasetup.exe of this runtime's
+             * architecture in the prefix named last, with the arguments before it */
+            if (ai + 2 >= argc) { fprintf(stderr, "usage: titania --redist-ui [--for NAME] [--failed ID REASON]... IDS PREFIX\n"); return 2; }
+            extern void tt_builtin_programs_install(const char *prefix);
+            char pfx[PATH_MAX], dir[PATH_MAX + 64], stub[PATH_MAX + 64];
+            mkdirs(argv[argc - 1]);
+            if (!realpath(argv[argc - 1], pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", argv[argc - 1]); return 2; }
+            const char *p = pfx;   /* absolute: the window and the install it runs agree on it whatever their directories */
+            snprintf(dir, sizeof dir, "%s/drive_c/windows/%s", p, TT_64 ? "system32" : "SysWOW64");
+            mkdirs(dir);
+            tt_builtin_programs_install(p);
+            snprintf(stub, sizeof stub, "%s/titaniasetup.exe", dir);
+            setenv("TITANIA_PREFIX", p, 1);
+            std::vector<char *> nargv;
+            nargv.push_back(argv[0]);
+            for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);
+            nargv.push_back((char *)"--"); nargv.push_back(stub);
+            for (int i = ai + 1; i < argc - 1; i++) nargv.push_back(argv[i]);
+            nargv.push_back(nullptr);
+            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            fprintf(stderr, "titania: cannot start the install window\n");
+            return 2;
         }
         else if (!strcmp(argv[ai], "--open") || !strcmp(argv[ai], "--sync-shortcuts") || !strcmp(argv[ai], "--remove-shortcuts")) {
             extern int tt_shortcuts_main(int argc, char **argv, int ai);

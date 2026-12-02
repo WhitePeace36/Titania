@@ -183,7 +183,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec perflib webview2 comlocal qwave
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec perflib webview2 comlocal qwave
 TEST_LIBS := -lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -359,6 +359,28 @@ $(BUILD)/tests/redist_import.exe: tests/redist_import.c tests/redist_fix.c tests
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcr100.def -l $(BUILD)/tests/redist_fix/libredist_r.a
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcp100.def -l $(BUILD)/tests/redist_fix/libredist_p.a
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/redist_fix/libredist_r.a $(BUILD)/tests/redist_fix/libredist_p.a
+# a program importing vcruntime140.dll and a DLL of its own that imports d3dx9_43.dll (tests/redist_ui.sh)
+$(BUILD)/tests/redist_vc140.exe: tests/redist_vc140.c tests/redist_vc140_dep.c $(BUILD)/tests/redist_import.exe | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/redist_vc140
+	printf 'LIBRARY vcruntime140.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/vcruntime140.def
+	printf 'LIBRARY d3dx9_43.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/d3dx9_43.def
+	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/vcruntime140.def -l $(BUILD)/tests/redist_fix/libredist_vc140.a
+	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/d3dx9_43.def -l $(BUILD)/tests/redist_fix/libredist_d3dx9.a
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_vc140/rvdep.dll -Wl,--out-implib,$(BUILD)/tests/redist_fix/librvdep.a tests/redist_vc140_dep.c $(BUILD)/tests/redist_fix/libredist_d3dx9.a
+	$(MINGW) -O2 -static -o $(BUILD)/tests/redist_vc140/redist_vc140.exe $< $(BUILD)/tests/redist_fix/libredist_vc140.a $(BUILD)/tests/redist_fix/librvdep.a
+	cp $(BUILD)/tests/redist_vc140/redist_vc140.exe $@
+# a program importing rvsxs.dll, which binds msvcr90.dll through its own manifest (resource 2) to a private
+# Microsoft.VC90.CRT folder (tests/redist_ui.sh puts tests/redist_fix.c there)
+$(BUILD)/tests/redist_sxsdll.exe: tests/redist_sxsdll.c tests/redist_vc140_dep.c $(BUILD)/tests/redist_import.exe | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/redist_sxsdll
+	printf 'LIBRARY msvcr90.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/msvcr90.def
+	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcr90.def -l $(BUILD)/tests/redist_fix/libredist_msvcr90.a
+	printf '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.VC90.CRT" version="9.0.30729.6161" processorArchitecture="*" publicKeyToken="1fc8b3b9a1e18e3b"/></dependentAssembly></dependency></assembly>\n' > $(BUILD)/tests/redist_fix/rvsxs.manifest
+	printf '2 24 "$(BUILD)/tests/redist_fix/rvsxs.manifest"\n' > $(BUILD)/tests/redist_fix/rvsxs.rc
+	$(WINDRES) -o $(BUILD)/tests/redist_fix/rvsxs_rc.o $(BUILD)/tests/redist_fix/rvsxs.rc
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_sxsdll/rvsxs.dll -Wl,--out-implib,$(BUILD)/tests/redist_fix/librvsxs.a tests/redist_vc140_dep.c $(BUILD)/tests/redist_fix/rvsxs_rc.o $(BUILD)/tests/redist_fix/libredist_msvcr90.a
+	$(MINGW) -O2 -static -o $(BUILD)/tests/redist_sxsdll/redist_sxsdll.exe $< $(BUILD)/tests/redist_fix/librvsxs.a
+	cp $(BUILD)/tests/redist_sxsdll/redist_sxsdll.exe $@
 # ...and one importing PhysXLoader.dll (the entry physx; its stand-in package is tests/redist_physx.wxs)
 $(BUILD)/tests/redist_physx.exe: tests/redist_physx.c $(BUILD)/tests/redist_import.exe | $(BUILD)/tests
 	printf 'LIBRARY PhysXLoader.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/physxloader.def
