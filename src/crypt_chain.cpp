@@ -578,8 +578,9 @@ again:
         if (para && para->cbSize >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && !usage_ok(c, &para->RequestedUsage)) errs[i] |= T_NOT_VALID_FOR_USAGE;
         if (store_has_cert(e->disallowed, c) || ms_disallowed(c)) errs[i] |= T_EXPLICIT_DISTRUST;
     }
-    /* a listed root is restricted to the program's usages */
-    if (top_entry && para && para->cbSize >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && !authroot_usage_ok(path[n - 1], top_entry, &para->RequestedUsage))
+    /* a listed root is restricted to the program's usages (the AuthRoot copy's CERT_ENHKEY_USAGE_PROP_ID);
+     * an engine over its own root store judges its roots itself */
+    if (authroot && top_entry && para && para->cbSize >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && !authroot_usage_ok(path[n - 1], top_entry, &para->RequestedUsage))
         errs[n - 1] |= T_NOT_VALID_FOR_USAGE;
     /* basic constraints and key usage of the CA certificates, with the path length limits */
     int max_path = -1;
