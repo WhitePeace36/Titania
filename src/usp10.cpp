@@ -726,28 +726,45 @@ bool have_hb() { pthread_once(&hb_once, hb_load); return hb_ok; }
 namespace {
 struct LOGFONT_RAW { BYTE b[92]; };
 struct place_run { std::vector<WORD> glyphs; std::vector<int> dadv, du, dv; bool rtl = false; };   /* font units */
+inline uint64_t run_key(const WORD *g, int n, bool rtl)
+{
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)rtl;
+    for (int i = 0; i < n; i++) { h ^= g[i]; h *= 1099511628211ull; }
+    return h ^ (uint64_t)n << 1;
+}
 struct usp_cache {
     int refs = 1;
     LOGFONT_RAW lf;
     TEXTMETRICW_ tm;
+    DWORD font_id = 0;                 /* head.checkSumAdjustment: an idle cache never serves another font file */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<ULONG, std::vector<uint8_t>> tables;   /* by GetFontData tag */
     bool sfnt = false;                 /* a cmap: glyph indices without a DC */
     size_t cmap_sub = 0; int cmap_fmt = 0; bool symbol = false;
-    std::unordered_map<WORD, ABC_> abc;          /* by glyph */
-    std::unordered_map<WCHAR, ABC_> char_abc;    /* fNoGlyphIndex runs */
+    /* widths by glyph (and by character for fNoGlyphIndex runs). `life` counts the times an idle
+     * cache was taken again: a width from an earlier life serves a call with a DC (the font is the
+     * same), but a NULL hdc gets E_PENDING as with a new cache on Windows. */
+    struct abc_entry { ABC_ abc; unsigned life; };
+    std::unordered_map<WORD, abc_entry> abc;
+    std::unordered_map<WCHAR, abc_entry> char_abc;
+    unsigned life = 0;
     std::unordered_map<uint32_t, WORD> gdi_glyph;   /* fonts without a cmap table */
     int upem = 0, ppem = 0;
     SCRIPT_FONTPROPERTIES_ fp = {};
     WORD space_glyph = 0;
-    place_run recent[8]; int recent_next = 0;
+    /* GPOS results of shaped runs for ScriptPlace, by glyph string and direction: two generations,
+     * the older one dropped when the newer fills up (so a paragraph's shaped runs all stay) */
+    std::unordered_map<uint64_t, place_run> runs, runs_old;
+    size_t runs_glyphs = 0;
 #ifdef USP_HB
     hb_face_t *face = nullptr;
     hb_font_t *font = nullptr;
 #endif
 };
 pthread_mutex_t caches_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<usp_cache *> caches;
+std::vector<usp_cache *> caches;   /* every live cache, referenced or idle */
+std::vector<usp_cache *> idle;     /* caches nobody references, least recently released first */
+constexpr size_t IDLE_MAX = 16;
 
 typedef HANDLE (WINAPI *GetCurrentObject_t)(HDC, UINT);
 typedef int (WINAPI *GetObjectW_t)(HANDLE, int, void *);
@@ -943,7 +960,7 @@ HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
     std::vector<WORD> miss;
     for (int i = 0; i < n; i++) {
         auto it = c->abc.find(g[i]);
-        if (it != c->abc.end()) out[i] = it->second;
+        if (it != c->abc.end() && (it->second.life == c->life || hdc)) { out[i] = it->second.abc; it->second.life = c->life; }
         else miss.push_back(g[i]);
     }
     if (miss.empty()) return S_OK;
@@ -952,17 +969,17 @@ HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
     std::vector<ABC_> got(miss.size());
     if (!gdi.GetCharABCWidthsI || !gdi.GetCharABCWidthsI(hdc, 0, (UINT)miss.size(), miss.data(), got.data())) return E_FAIL_;
     if (c->abc.size() > 65536) c->abc.clear();
-    for (size_t i = 0; i < miss.size(); i++) c->abc[miss[i]] = got[i];
-    for (int i = 0; i < n; i++) out[i] = c->abc[g[i]];
+    for (size_t i = 0; i < miss.size(); i++) c->abc[miss[i]] = { got[i], c->life };
+    for (int i = 0; i < n; i++) out[i] = c->abc[g[i]].abc;
     return S_OK;
 }
 HRESULT char_abc(HDC hdc, usp_cache *c, WCHAR ch, ABC_ *out)
 {
     auto it = c->char_abc.find(ch);
-    if (it != c->char_abc.end()) { *out = it->second; return S_OK; }
+    if (it != c->char_abc.end() && (it->second.life == c->life || hdc)) { *out = it->second.abc; it->second.life = c->life; return S_OK; }
     if (!hdc) return E_PENDING_;
     if (!gdi.GetCharABCWidthsW || !gdi.GetCharABCWidthsW(hdc, ch, ch, out)) return E_FAIL_;
-    c->char_abc[ch] = *out;
+    c->char_abc[ch] = { *out, c->life };
     return S_OK;
 }
 
@@ -1032,23 +1049,49 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
     TEXTMETRICW_ tm = {};
     HANDLE font = gdi.GetCurrentObject ? gdi.GetCurrentObject(hdc, 6 /* OBJ_FONT */) : nullptr;
     if (!font || !gdi.GetObjectW(font, sizeof lf.b, lf.b) || !gdi.GetTextMetricsW(hdc, &tm)) return E_INVALIDARG;
-    tt::ScopedLock l(caches_lock);
-    for (usp_cache *c : caches)
-        if (!memcmp(&c->lf, &lf, sizeof lf) && c->tm.tmHeight == tm.tmHeight && c->tm.tmAscent == tm.tmAscent && c->tm.tmAveCharWidth == tm.tmAveCharWidth
-            && c->tm.tmMaxCharWidth == tm.tmMaxCharWidth && c->tm.tmWeight == tm.tmWeight && c->tm.tmInternalLeading == tm.tmInternalLeading) { c->refs++; *psc = c; *out = c; return S_OK; }
+    DWORD font_id = 0;
+    if (gdi.GetFontData && gdi.GetFontData(hdc, TAG('h','e','a','d'), 8, &font_id, 4) != 4) font_id = 0;
+    auto same = [&](const usp_cache *c) {
+        return c->font_id == font_id && !memcmp(&c->lf, &lf, sizeof lf) && c->tm.tmHeight == tm.tmHeight && c->tm.tmAscent == tm.tmAscent && c->tm.tmAveCharWidth == tm.tmAveCharWidth
+            && c->tm.tmMaxCharWidth == tm.tmMaxCharWidth && c->tm.tmWeight == tm.tmWeight && c->tm.tmInternalLeading == tm.tmInternalLeading;
+    };
+    auto take = [&](usp_cache *c) {   /* under caches_lock */
+        if (!c->refs++) { idle.erase(std::find(idle.begin(), idle.end(), c)); c->life++; }
+        *psc = c; *out = c;
+    };
+    {
+        tt::ScopedLock l(caches_lock);
+        for (usp_cache *c : caches) if (same(c)) { take(c); return S_OK; }
+    }
+    /* a new font's tables are read without the global lock: other threads keep using their fonts */
     usp_cache *c = create_cache(hdc, lf, tm);
     if (!c) return E_OUTOFMEMORY;
+    c->font_id = font_id;
+    tt::ScopedLock l(caches_lock);
+    for (usp_cache *o : caches)
+        if (same(o)) {   /* another thread made it meanwhile */
+            take(o);
+            l.unlock();
+            destroy_cache(c);
+            return S_OK;
+        }
     caches.push_back(c);
     *psc = c; *out = c;
     return S_OK;
 }
+/* the last reference keeps the cache on a small idle list (ScriptString* and stack-local
+ * SCRIPT_CACHEs free theirs after every use); the oldest idle one goes when the list is full */
 void release_cache(usp_cache *c)
 {
     tt::ScopedLock l(caches_lock);
     if (--c->refs) return;
-    caches.erase(std::find(caches.begin(), caches.end(), c));
+    idle.push_back(c);
+    if (idle.size() <= IDLE_MAX) return;
+    usp_cache *victim = idle.front();
+    idle.erase(idle.begin());
+    caches.erase(std::find(caches.begin(), caches.end(), victim));
     l.unlock();
-    destroy_cache(c);
+    destroy_cache(victim);
 }
 
 /* characters drawn as an invisible blank: controls, joiners, bidi and other format controls */
@@ -1333,11 +1376,19 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
     bool pos = false;
     for (auto &g : gl) if (g.dadv || g.du || g.dv) { pos = true; break; }
     if (pos && !psa->fNoGlyphIndex) {
-        place_run &r = c->recent[c->recent_next++ % 8];
+        if (c->runs.size() >= 4096 || c->runs_glyphs >= (1u << 20)) { c->runs_old.swap(c->runs); c->runs.clear(); c->runs_glyphs = 0; }
+        uint64_t key = run_key(out, *count, psa->fRTL);
+        c->runs_old.erase(key);
+        place_run &r = c->runs[key];
+        c->runs_glyphs += (size_t)*count;
         r.glyphs.assign(out, out + *count);
         r.dadv.resize(gl.size()); r.du.resize(gl.size()); r.dv.resize(gl.size());
         for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
         r.rtl = psa->fRTL;
+    } else if (!psa->fNoGlyphIndex && (!c->runs.empty() || !c->runs_old.empty())) {
+        /* the same glyphs shaped again without adjustments (other features): no stale ones */
+        uint64_t key = run_key(out, *count, psa->fRTL);
+        c->runs.erase(key); c->runs_old.erase(key);
     }
     return S_OK;
 }
@@ -1354,8 +1405,13 @@ HRESULT place(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISAT
         for (int i = 0; i < n; i++) if ((hr = char_abc(hdc, c, glyphs[i], &abc[i])) != S_OK) return hr;
     } else if (n && (hr = glyph_abcs(hdc, c, glyphs, n, abc.data())) != S_OK) return hr;
     const place_run *run = nullptr;
-    for (const place_run &r : c->recent)
-        if ((int)r.glyphs.size() == n && n && !memcmp(r.glyphs.data(), glyphs, (size_t)n * sizeof(WORD))) { run = &r; break; }
+    if (n && !psa->fNoGlyphIndex) {
+        uint64_t key = run_key(glyphs, n, psa->fRTL);
+        for (auto *m : { &c->runs, &c->runs_old }) {
+            auto it = m->find(key);
+            if (it != m->end() && (int)it->second.glyphs.size() == n && !memcmp(it->second.glyphs.data(), glyphs, (size_t)n * sizeof(WORD))) { run = &it->second; break; }
+        }
+    }
     double scale = c->upem ? (double)c->ppem / c->upem : 0;
     ABC_ total = {};
     for (int i = 0; i < n; i++) {
