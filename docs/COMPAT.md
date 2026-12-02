@@ -134,12 +134,11 @@ What changed for them:
    loader for programs with a large payload appended (4Classic's 1.6 GiB setup did not start in the
    32-bit runtime).
    What does not, in the order a program meets it:
-   - **Elevated hosts (Titania's default: programs run as an elevated administrator).** WebView2
-     never runs its browser elevated: it starts it de-elevated through Explorer
-     (`CoCreateInstance(CLSID_ShellWindows, CLSCTX_LOCAL_SERVER)`, then the shell's
-     `IShellDispatch2::ShellExecute`). Titania has no Explorer and no out-of-process COM:
-     `CreateCoreWebView2Controller` fails with `REGDB_E_CLASSNOTREG` right away. With
-     `TITANIA_UAC=1` (a filtered token) the browser is started directly.
+   - Elevated hosts: fixed (topic 103). Programs now start with UAC's filtered token as on Windows,
+     so WebView2 starts its browser directly; an elevated host (a `requireAdministrator` program)
+     takes Chromium's de-elevation path through Explorer (`CLSID_ShellWindows`, out-of-process
+     COM, `IShellDispatch2::ShellExecute`), which the builtin `explorer.exe` serves
+     (`tests/comlocal.c` runs that sequence). The controller itself was not re-probed.
    - **Windowed hosting needs cross-process windows (item 2).** The host process
      (EmbeddedBrowserWebView.dll) parents the browser process's `Chrome_WidgetWin_1` into the
      program's window with `SetWindowPos` and `SetParent` on a window of another process; both fail
