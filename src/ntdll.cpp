@@ -759,6 +759,16 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->BasePriority = 8;
         o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)getppid();
+        if (h != (HANDLE)(LONG_PTR)-1) {   /* another process: its id (bug: always ours); no PEB of ours for it */
+            extern DWORD tt_spawn_pid(HANDLE h);
+            DWORD pid = tt_spawn_pid(h);
+            if (!pid) return ST_INVALID_HANDLE;
+            if (pid != (DWORD)getpid()) { o->UniqueProcessId = pid; o->PebBaseAddress = NULL; o->InheritedFromUniqueProcessId = 0;
+                char sp[64], st[512]; snprintf(sp, sizeof sp, "/proc/%u/stat", pid);   /* the parent: field 4, after "(comm)" */
+                int fd = open(sp, O_RDONLY | O_CLOEXEC); ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1; if (fd >= 0) close(fd);
+                if (n > 0) { st[n] = 0; const char *q = strrchr(st, ')'); unsigned pp; if (q && sscanf(q + 1, " %*c %u", &pp) == 1) o->InheritedFromUniqueProcessId = pp; }
+            }
+        }
         return ST_SUCCESS;
     }
     case 7: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }   /* ProcessDebugPort: not debugged */
@@ -784,7 +794,20 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         return ST_SUCCESS;
     }
     case 27: case 43: {   /* ProcessImageFileName (NT path) / ProcessImageFileNameWin32 */
-        std::u16string p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
+        /* of the process the handle names (bug: always our own image, also for a child: EOS Easy Anti-Cheat's
+         * bootstrapper reads the game's this way); another Titania process through the process list, a process
+         * that is not a Windows one has no image to give */
+        extern DWORD tt_spawn_pid(HANDLE h);
+        DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
+        if (!pid) return ST_INVALID_HANDLE;
+        std::u16string p;
+        if (pid == (DWORD)getpid()) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
+        else {
+            extern WCHAR *tt_process_image_path(DWORD pid);
+            WCHAR *img = tt_process_image_path(pid);
+            if (!img) return ST_ACCESS_DENIED;
+            p = (const char16_t *)img; free(img);
+        }
         if (cls == 27 && p.size() > 2 && p[1] == u':') p = u"\\Device\\HarddiskVolume1" + p.substr(2);
         ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)(p.size() + 1) * 2;
         if (!need(total)) return ST_INFO_LENGTH_MISMATCH;

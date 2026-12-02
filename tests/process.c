@@ -1954,6 +1954,48 @@ static void test_jobs(void)
     CHECK(pNtOpenJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa) == (NTSTATUS_)0xC0000034);
 }
 
+/* NtQueryInformationProcess on another process (bug: the handle was ignored, every class described the caller:
+ * ProcessImageFileName(Win32) gave our own image for a child, ProcessBasicInformation our own id; EOS Easy
+ * Anti-Cheat's bootstrapper reads the game's image this way) */
+static void test_ntqip_other(void)
+{
+    typedef LONG (WINAPI *ntqip_t)(HANDLE, int, void *, ULONG, ULONG *);
+    ntqip_t q = (ntqip_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    PROCESS_INFORMATION cp;
+    CHECK(q != NULL);
+    /* the child runs from a copy under another name: its image is not ours */
+    WCHAR other[MAX_PATH], cmd[MAX_PATH + 32];
+    GetTempPathW(MAX_PATH, other); wcscat(other, L"tt_ntqip_child.exe");
+    CHECK(CopyFileW(self, other, FALSE));
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" child sleep", other);
+    STARTUPINFOW si = { sizeof si };
+    if (!q || !CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &cp)) { CHECK(!"spawn sleep"); DeleteFileW(other); return; }
+    WCHAR img[MAX_PATH]; DWORD il = MAX_PATH;
+    for (int i = 0; i < 500 && !QueryFullProcessImageNameW(cp.hProcess, 0, img, &il); i++) { il = MAX_PATH; Sleep(10); }   /* the child has started */
+    typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
+    union { US_ u; BYTE b[sizeof(US_) + MAX_PATH * 2 + 64]; } buf;
+    ULONG ret = 0;
+    CHECK(q(cp.hProcess, 43 /* ProcessImageFileNameWin32 */, &buf, sizeof buf, &ret) == 0);
+    CHECK(buf.u.Buffer && buf.u.Length == wcslen(other) * 2 && !wcsncmp(buf.u.Buffer, other, buf.u.Length / 2) && ret == sizeof(US_) + buf.u.Length + 2);
+    CHECK(q(cp.hProcess, 27 /* ProcessImageFileName: NT path */, &buf, sizeof buf, &ret) == 0);
+    CHECK(buf.u.Buffer && buf.u.Length > 16 && !wcsncmp(buf.u.Buffer, L"\\Device\\", 8) &&
+          !wcsncmp(buf.u.Buffer + buf.u.Length / 2 - (wcslen(other) - 2), other + 2, wcslen(other) - 2));
+    CHECK(q(cp.hProcess, 43, &buf, sizeof(US_), &ret) == (LONG)0xC0000004 && ret == sizeof(US_) + wcslen(other) * 2 + 2);   /* too small: the size */
+    struct { LONG Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } pbi;
+    memset(&pbi, 0xCC, sizeof pbi);
+    CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Pid == cp.dwProcessId && pbi.Parent == GetCurrentProcessId());
+    memset(&pbi, 0xCC, sizeof pbi);
+    CHECK(q(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Pid == GetCurrentProcessId());   /* ours still ours */
+    HANDLE me = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());   /* a real handle to ourselves */
+    CHECK(me && q(me, 43, &buf, sizeof buf, NULL) == 0 && buf.u.Length == wcslen(self) * 2 && !wcsncmp(buf.u.Buffer, self, wcslen(self)));
+    if (me) CloseHandle(me);
+    CHECK(q((HANDLE)(ULONG_PTR)0x7ff4, 43, &buf, sizeof buf, NULL) == (LONG)0xC0000008);   /* not a handle */
+    CHECK(q((HANDLE)(ULONG_PTR)0x7ff4, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000008);
+    TerminateProcess(cp.hProcess, 3); WaitForSingleObject(cp.hProcess, 5000);
+    CloseHandle(cp.hThread); CloseHandle(cp.hProcess);
+    CHECK(DeleteFileW(other));
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
@@ -1997,6 +2039,12 @@ int wmain(int argc, wchar_t **argv)
         return fails;
     }
     GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (argc > 1 && !wcscmp(argv[1], L"ntqip")) {   /* this test alone */
+        test_ntqip_other();
+        printf(fails ? "PROCESS NTQIP FAIL\n" : "PROCESS NTQIP OK\n");
+        return fails;
+    }
+    test_ntqip_other();
     PROCESS_INFORMATION pi; DWORD code = 0;
 
     /* stdout through a pipe, an explicit environment block, a working directory, a 32-bit exit code */
