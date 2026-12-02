@@ -1,0 +1,373 @@
+// Rtl path functions: DOS path types, DOS device names, full path names and the DOS -> NT name conversion.
+// kernel32's GetFullPathNameA/W are built on RtlGetFullPathName_U, as on Windows (trailing dots and spaces,
+// device names, "\\?\" and "\\.\" prefixes, "C:foo" through the "=C:" variable).
+// The expectations are Windows' (recorded in Wine's dlls/ntdll/tests/path.c); where Windows versions differ the
+// current behaviour is taken: "\\.\CON" and CONIN$/CONOUT$ as Windows 8 and later.
+#include "titania.h"
+#include <string.h>
+#include <stdlib.h>
+
+DWORD tt_cwd_w(DWORD n, WCHAR *buf);   /* file.cpp: GetCurrentDirectoryW */
+DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);
+namespace {
+typedef LONG NTSTATUS_;
+constexpr NTSTATUS_ ST_SUCCESS = 0, ST_OBJECT_NAME_INVALID = (NTSTATUS_)0xC0000033, ST_NO_MEMORY = (NTSTATUS_)0xC0000017,
+                    ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023, ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D,
+                    ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS_)0xC000003A, ST_NOT_A_DIRECTORY = (NTSTATUS_)0xC0000103;
+enum : ULONG { PT_UNKNOWN, PT_UNC, PT_DRIVE_ABS, PT_DRIVE_REL, PT_ROOTED, PT_RELATIVE, PT_LOCAL_DEVICE, PT_ROOT_LOCAL_DEVICE };
+
+const WCHAR W_EMPTY[] = { 0 }, W_DEV[] = { '\\', '\\', '.', '\\', 0 }, W_NT[] = { '\\', '?', '?', '\\', 0 },
+            W_NTUNC[] = { '\\', '?', '?', '\\', 'U', 'N', 'C', '\\', 0 };
+inline bool sep(WCHAR c) { return c == '\\' || c == '/'; }
+inline WCHAR up(WCHAR c) { return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c; }
+size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
+bool ieq(const WCHAR *a, const char *b, size_t n) { for (size_t i = 0; i < n; i++) if (up(a[i]) != (WCHAR)b[i]) return false; return true; }
+
+ULONG path_type(const WCHAR *p)
+{
+    if (sep(p[0])) {
+        if (!sep(p[1])) return PT_ROOTED;                        /* \foo */
+        if (p[2] != '.' && p[2] != '?') return PT_UNC;           /* \\foo */
+        if (sep(p[3])) return PT_LOCAL_DEVICE;                   /* \\.\foo, \\?\foo */
+        return p[3] ? PT_UNC : PT_ROOT_LOCAL_DEVICE;             /* \\.foo; \\. */
+    }
+    if (!p[0] || p[1] != ':') return PT_RELATIVE;
+    return sep(p[2]) ? PT_DRIVE_ABS : PT_DRIVE_REL;
+}
+
+/* (offset << 16) | length, both in bytes; 0: no device name */
+ULONG dos_device(const WCHAR *name)
+{
+    const WCHAR *start = name;
+    switch (path_type(name)) {
+    case PT_UNKNOWN: case PT_UNC: case PT_LOCAL_DEVICE: case PT_ROOT_LOCAL_DEVICE: return 0;   /* "\\.\CON" too (Windows 8 on) */
+    case PT_DRIVE_ABS: case PT_DRIVE_REL: start = name + 2; break;
+    default: break;
+    }
+    for (const WCHAR *p = start; *p; p++) if (sep(*p)) start = p + 1;   /* the last component */
+    const WCHAR *end = start;
+    while (*end && *end != '.' && *end != ':') end++;                   /* up to an extension or a stream */
+    while (end > start && end[-1] == ' ') end--;
+    size_t n = (size_t)(end - start);
+    bool dev = false;
+    if (n == 3) dev = ieq(start, "AUX", 3) || ieq(start, "CON", 3) || ieq(start, "NUL", 3) || ieq(start, "PRN", 3);
+    else if (n == 4) dev = (ieq(start, "COM", 3) || ieq(start, "LPT", 3)) && start[3] >= '1' && start[3] <= '9';
+    else if (n == 6) dev = ieq(start, "CONIN$", 6);
+    else if (n == 7) dev = ieq(start, "CONOUT$", 7);
+    if (!dev) return 0;
+    size_t off = (size_t)(start - name) * 2;
+    if (off > 0xFFFF) return 0;
+    return (ULONG)(off << 16 | n * 2);
+}
+
+/* the length of "\\server\share\" at p (separators after either part included) */
+size_t unc_prefix(const WCHAR *p)
+{
+    size_t i = 2;
+    while (p[i] && !sep(p[i])) i++;
+    while (sep(p[i])) i++;
+    while (p[i] && !sep(p[i])) i++;
+    while (sep(p[i])) i++;
+    return i;
+}
+
+/* "." and ".." components, doubled separators, the last dot of a directory name and the trailing dots and spaces
+ * of the whole path, in place; nothing before mark (the root) is touched, ".." never goes above it */
+void collapse(WCHAR *path, size_t mark)
+{
+    for (WCHAR *p = path; *p; p++) if (*p == '/') *p = '\\';
+    WCHAR *w = path + (mark > 1 ? mark : 1);
+    for (WCHAR *p = w; *p; p++) if (*p != '\\' || w[-1] != '\\') *w++ = *p;
+    *w = 0;
+    WCHAR *root = path + mark, *p = root;
+    auto cut = [](WCHAR *to, WCHAR *from) { memmove(to, from, (wlen(from) + 1) * sizeof(WCHAR)); };
+    while (*p) {
+        if (p[0] == '.' && (p[1] == '\\' || !p[1])) {                     /* "." */
+            if (p[1]) { cut(p, p + 2); continue; }
+            if (p > root) p--;
+            *p = 0;
+            break;
+        }
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '\\' || !p[2])) {      /* ".." */
+            WCHAR *next = p + (p[2] ? 3 : 2);
+            bool last = !p[2];
+            if (p > root) { p--; while (p > root && p[-1] != '\\') p--; }
+            if (last) { if (p > root) p--; *p = 0; break; }
+            cut(p, next);
+            continue;
+        }
+        while (*p && *p != '\\') p++;
+        if (!*p) break;
+        if (p > root && p[-1] == '.') cut(p - 1, p);                        /* "dir.\" -> "dir\" (one dot) */
+        else p++;
+    }
+    p = path + wlen(path);
+    while (p > root && (p[-1] == ' ' || p[-1] == '.')) p--;
+    *p = 0;
+}
+
+/* the current directory with a trailing backslash (malloc'd) */
+WCHAR *cwd_dir(void)
+{
+    WCHAR small[MAX_PATH + 2];
+    DWORD n = tt_cwd_w(MAX_PATH, small);
+    WCHAR *c = (WCHAR *)malloc((n < MAX_PATH ? MAX_PATH : n) * sizeof(WCHAR) + 4 * sizeof(WCHAR));
+    if (!c) return NULL;
+    if (n >= MAX_PATH) n = tt_cwd_w(n + 1, c); else memcpy(c, small, (n + 1) * sizeof(WCHAR));
+    if (!n) { c[0] = 'C'; c[1] = ':'; n = 2; }
+    if (c[n - 1] != '\\') c[n++] = '\\';
+    c[n] = 0;
+    return c;
+}
+
+/* the full path of name (malloc'd), 0 when it has none */
+WCHAR *full_name(const WCHAR *name, ULONG type)
+{
+    const WCHAR *q = name;
+    while (*q == ' ') q++;
+    if (!*q) return NULL;                       /* only spaces */
+    WCHAR *cwd = NULL, *env = NULL, *out = NULL;
+    const WCHAR *pre = W_EMPTY; size_t prelen = 0, skip = 0, mark = 0;
+    WCHAR drive[4] = { 0 };
+    switch (type) {
+    case PT_UNC: mark = unc_prefix(name); break;
+    case PT_LOCAL_DEVICE: mark = 4; break;
+    case PT_DRIVE_ABS: mark = 3; break;
+    case PT_ROOT_LOCAL_DEVICE: pre = W_DEV; prelen = 4; skip = 3; mark = 4; break;
+    case PT_DRIVE_REL:
+        if (!(cwd = cwd_dir())) return NULL;
+        skip = 2;
+        if (up(cwd[0]) != up(name[0]) || cwd[1] != ':') {
+            /* another drive: its current directory from "=X:", else its root */
+            char var[4] = { '=', (char)(name[0] < 0x80 ? name[0] : '?'), ':', 0 };
+            char *v = name[0] < 0x80 ? tt_env_get(var) : NULL;
+            if (v && v[0]) {
+                WCHAR *e = tt_u2w(v, -1);
+                size_t l = e ? wlen(e) : 0;
+                if (e && (env = (WCHAR *)malloc((l + 2) * sizeof(WCHAR)))) { memcpy(env, e, l * sizeof(WCHAR)); if (!l || env[l - 1] != '\\') env[l++] = '\\'; env[l] = 0; pre = env; prelen = l; }
+                free(e);
+            }
+            free(v);
+            if (!env) { drive[0] = up(name[0]); drive[1] = ':'; drive[2] = '\\'; pre = drive; prelen = 3; }
+            mark = 3;
+            break;
+        }
+        [[fallthrough]];
+    case PT_RELATIVE:
+        if (!cwd && !(cwd = cwd_dir())) return NULL;
+        pre = cwd; prelen = wlen(cwd);
+        mark = cwd[1] == ':' ? 3 : unc_prefix(cwd);
+        break;
+    case PT_ROOTED:
+        if (!(cwd = cwd_dir())) return NULL;
+        pre = cwd;
+        if (cwd[1] == ':') { prelen = 2; mark = 3; }
+        else { prelen = unc_prefix(cwd); mark = prelen; }
+        break;
+    default: return NULL;
+    }
+    size_t rest = wlen(name + skip);
+    if ((out = (WCHAR *)malloc((prelen + rest + 1) * sizeof(WCHAR)))) {
+        memcpy(out, pre, prelen * sizeof(WCHAR));
+        memcpy(out + prelen, name + skip, (rest + 1) * sizeof(WCHAR));
+        if (mark > prelen + rest) mark = prelen + rest;
+        collapse(out, mark);
+    }
+    free(cwd); free(env);
+    return out;
+}
+} // namespace
+
+/* bytes written without the NUL; the size needed with the NUL when the buffer is too small; 0 when name has no
+ * full path (NULL, empty, only spaces). file_part: the last component, NULL for a directory or a device. */
+DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out)
+{
+    if (!name || !*name) return 0;   /* buffer and file part untouched (Windows 8 on) */
+    if (file_part) *file_part = NULL;
+    ULONG type = path_type(name);
+    if (type_out) *type_out = type;
+    if (ULONG dev = dos_device(name)) {   /* "\\.\NAME" */
+        ULONG off = dev >> 16, len = dev & 0xFFFF;
+        if (size < 4 * sizeof(WCHAR) + len + sizeof(WCHAR)) return 4 * sizeof(WCHAR) + len + sizeof(WCHAR);
+        memmove(buf + 4, name + off / 2, len);
+        buf[0] = buf[1] = '\\'; buf[2] = '.'; buf[3] = '\\';
+        buf[4 + len / 2] = 0;
+        return 4 * sizeof(WCHAR) + len;
+    }
+    WCHAR *full = full_name(name, type);
+    if (!full) return 0;
+    size_t n = wlen(full);
+    if (n * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)(n * sizeof(WCHAR) + sizeof(WCHAR)); }
+    memcpy(buf, full, (n + 1) * sizeof(WCHAR));
+    free(full);
+    if (file_part) {
+        WCHAR *s = NULL;
+        for (WCHAR *p = buf; *p; p++) if (*p == '\\') s = p;
+        if (s && s >= buf + 2 && s[1]) *file_part = s + 1;
+    }
+    return (DWORD)(n * sizeof(WCHAR));
+}
+
+namespace {
+/* does dir (a DOS path) name an existing directory? */
+bool is_directory(const WCHAR *dir)
+{
+    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+    static gfa_t gfa;
+    if (!gfa) gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    DWORD a = gfa ? gfa(dir) : 0xFFFFFFFF;
+    return a != 0xFFFFFFFF && (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
+}
+NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
+{
+    if (!dos || !*dos || !nt) return ST_OBJECT_NAME_INVALID;
+    if (file_part) *file_part = NULL;
+    size_t dl = wlen(dos);
+    /* "\\?\..." and "\??\..." (something after it) are taken as they are: only the prefix becomes "\??\" */
+    if ((dos[0] == '\\' && dos[1] == '\\' && dos[2] == '?' && dos[3] == '\\') ||
+        (dos[0] == '\\' && dos[1] == '?' && dos[2] == '?' && dos[3] == '\\' && dos[4])) {
+        if (dl * 2 + 2 > 0xFFFF) return ST_OBJECT_NAME_INVALID;
+        WCHAR *b = (WCHAR *)tt_heap_alloc((dl + 1) * sizeof(WCHAR), false);
+        if (!b) return ST_NO_MEMORY;
+        memcpy(b, dos, (dl + 1) * sizeof(WCHAR));
+        b[1] = '?'; b[2] = '?';
+        nt->Buffer = b; nt->Length = (USHORT)(dl * 2); nt->MaximumLength = (USHORT)(dl * 2 + 2);
+        if (file_part) { WCHAR *s = NULL; for (WCHAR *p = b; *p; p++) if (*p == '\\') s = p; if (s && s[1]) *file_part = s + 1; }
+        return ST_SUCCESS;
+    }
+    WCHAR *full = NULL, *fp = NULL;
+    size_t fl;
+    if (ULONG dev = dos_device(dos)) {
+        /* a device name after a directory: only if that directory exists ("C:\nonexistent\nul" is no name) */
+        ULONG off = dev >> 16, len = dev & 0xFFFF;
+        if (off) {
+            WCHAR *dir = (WCHAR *)malloc(off + sizeof(WCHAR));
+            if (!dir) return ST_NO_MEMORY;
+            memcpy(dir, dos, off); dir[off / 2] = 0;
+            bool ok = is_directory(dir);
+            free(dir);
+            if (!ok) return ST_OBJECT_NAME_INVALID;
+        }
+        if (!(full = (WCHAR *)malloc(len + 5 * sizeof(WCHAR)))) return ST_NO_MEMORY;
+        full[0] = full[1] = '\\'; full[2] = '.'; full[3] = '\\';
+        memcpy(full + 4, dos + off / 2, len); full[4 + len / 2] = 0;
+    } else {
+        /* (sized first; the current directory may change in between: then once more) */
+        ULONG need = tt_rtl_full_path(dos, 0, NULL, NULL, NULL);
+        for (int tries = 0; ; tries++) {
+            if (!need || tries == 3) { free(full); return ST_OBJECT_NAME_INVALID; }
+            WCHAR *nf = (WCHAR *)realloc(full, need);
+            if (!nf) { free(full); return ST_NO_MEMORY; }
+            full = nf;
+            ULONG r = tt_rtl_full_path(dos, need, full, &fp, NULL);
+            if (r && r < need) break;
+            need = r;
+        }
+    }
+    fl = wlen(full);
+    const WCHAR *pre = W_NT, *body = full;
+    switch (path_type(full)) {
+    case PT_UNC: pre = W_NTUNC; body = full + 2; break;
+    case PT_LOCAL_DEVICE: body = full + 4; break;
+    default: break;
+    }
+    size_t pl = wlen(pre), bl = fl - (size_t)(body - full), total = pl + bl;
+    if ((total + 1) * 2 > 0xFFFF) { free(full); return ST_OBJECT_NAME_INVALID; }
+    WCHAR *b = (WCHAR *)tt_heap_alloc((total + 1) * sizeof(WCHAR), false);
+    if (!b) { free(full); return ST_NO_MEMORY; }
+    memcpy(b, pre, pl * sizeof(WCHAR));
+    memcpy(b + pl, body, (bl + 1) * sizeof(WCHAR));
+    nt->Buffer = b; nt->Length = (USHORT)(total * 2); nt->MaximumLength = (USHORT)(total * 2 + 2);
+    if (file_part && fp) *file_part = b + total - (fl - (size_t)(fp - full));
+    free(full);
+    return ST_SUCCESS;
+}
+
+WINAPI ULONG tt_RtlDetermineDosPathNameType_U(const WCHAR *p) { return p ? path_type(p) : PT_UNKNOWN; }
+WINAPI ULONG tt_RtlIsDosDeviceName_U(const WCHAR *p) { return p ? dos_device(p) : 0; }
+WINAPI ULONG tt_RtlGetFullPathName_U(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part)
+{
+    return tt_rtl_full_path(name, size, buf, file_part, NULL);
+}
+/* the newer form: a status, and the size needed (with the NUL) when the buffer is too small */
+WINAPI NTSTATUS_ tt_RtlGetFullPathName_UEx(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *needed)
+{
+    if (needed) *needed = 0;
+    if (!name || !*name) return ST_OBJECT_NAME_INVALID;
+    if (!buf && size) return ST_INVALID_PARAMETER;
+    DWORD r = tt_rtl_full_path(name, size, buf, file_part, NULL);
+    if (!r) return ST_OBJECT_NAME_INVALID;
+    if (r > size) { if (needed) *needed = r; return ST_BUFFER_TOO_SMALL; }   /* (a success leaves room for the NUL) */
+    if (needed) *needed = r;
+    return ST_SUCCESS;
+}
+/* CURDIR / RTL_RELATIVE_NAME_U: no name relative to an open directory handle is given (all zero: "use the full name") */
+WINAPI NTSTATUS_ tt_RtlDosPathNameToNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *cd)
+{
+    if (cd) memset(cd, 0, sizeof(UNICODE_STRING) + sizeof(void *));   /* CURDIR { UNICODE_STRING DosPath; HANDLE Handle; } */
+    return dos_to_nt(dos, nt, part);
+}
+WINAPI BOOLEAN tt_RtlDosPathNameToNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *cd)
+{
+    return tt_RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, part, cd) == ST_SUCCESS;
+}
+/* RTL_RELATIVE_NAME_U { UNICODE_STRING RelativeName; HANDLE ContainingDirectory; void *CurDirRef; } */
+WINAPI NTSTATUS_ tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
+{
+    if (rel) memset(rel, 0, sizeof(UNICODE_STRING) + 2 * sizeof(void *));
+    return dos_to_nt(dos, nt, part);
+}
+WINAPI BOOLEAN tt_RtlDosPathNameToRelativeNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
+{
+    return tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(dos, nt, part, rel) == ST_SUCCESS;
+}
+WINAPI void tt_RtlReleaseRelativeName(void *rel) { (void)rel; }   /* nothing is held: no directory handle is ever given out */
+WINAPI BOOLEAN tt_RtlDoesFileExists_U(const WCHAR *name)
+{
+    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+    static gfa_t gfa;
+    if (!name || !*name) return FALSE;
+    if (!gfa) gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    return gfa && gfa(name) != 0xFFFFFFFF;
+}
+/* bytes without the NUL; the size needed with it when buflen (bytes) is too small. Without a trailing backslash
+ * except for a root. */
+WINAPI ULONG tt_RtlGetCurrentDirectory_U(ULONG buflen, WCHAR *buf)
+{
+    WCHAR *c = cwd_dir();
+    if (!c) return 0;
+    size_t n = wlen(c);
+    if (n > 3 && c[n - 1] == '\\') c[--n] = 0;
+    ULONG r;
+    if ((n + 1) * sizeof(WCHAR) > buflen) r = (ULONG)((n + 1) * sizeof(WCHAR));
+    else { memcpy(buf, c, (n + 1) * sizeof(WCHAR)); r = (ULONG)(n * sizeof(WCHAR)); }
+    free(c);
+    return r;
+}
+WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
+{
+    if (!dir || !dir->Buffer) return ST_INVALID_PARAMETER;
+    size_t n = dir->Length / sizeof(WCHAR);
+    WCHAR *s = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!s) return ST_NO_MEMORY;
+    memcpy(s, dir->Buffer, n * sizeof(WCHAR)); s[n] = 0;
+    typedef BOOL (WINAPI *scd_t)(const WCHAR *);
+    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+    static scd_t scd; static gfa_t gfa;
+    if (!scd) scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
+    if (!gfa) gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    NTSTATUS_ st = ST_SUCCESS;
+    DWORD a = gfa ? gfa(s) : 0xFFFFFFFF;
+    if (a == 0xFFFFFFFF) st = ST_OBJECT_PATH_NOT_FOUND;
+    else if (!(a & 0x10)) st = ST_NOT_A_DIRECTORY;
+    else if (!scd || !scd(s)) st = ST_OBJECT_PATH_NOT_FOUND;
+    free(s);
+    return st;
+}
+} // namespace
+
+TT_EXPORTS("ntdll", rtl_path,
+    TT_X(RtlDetermineDosPathNameType_U), TT_X(RtlIsDosDeviceName_U), TT_X(RtlGetFullPathName_U), TT_X(RtlGetFullPathName_UEx),
+    TT_X(RtlDosPathNameToNtPathName_U_WithStatus), TT_X(RtlDosPathNameToNtPathName_U),
+    TT_X(RtlDosPathNameToRelativeNtPathName_U_WithStatus), TT_X(RtlDosPathNameToRelativeNtPathName_U), TT_X(RtlReleaseRelativeName),
+    TT_X(RtlDoesFileExists_U), TT_X(RtlGetCurrentDirectory_U), TT_X(RtlSetCurrentDirectory_U))

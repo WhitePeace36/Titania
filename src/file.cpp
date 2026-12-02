@@ -1661,6 +1661,8 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
     memcpy(buf, w, (l + 1) * 2); free(w);
     return l;
 }
+DWORD tt_cwd_w(DWORD n, WCHAR *buf) { return tt_GetCurrentDirectoryW(n, buf); }   /* (rtl_path.cpp) */
+DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);   /* rtl_path.cpp */
 static void full_path(const char *in, char *out, size_t n);
 /* a 32-bit process keeps the Windows string (C:\windows\system32 is not reported as the SysWOW64 that
  * redirection made of it, and relative names resolve through the string with the redirection state
@@ -1750,63 +1752,59 @@ static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
     return TRUE;
 }
 
+/* RtlGetFullPathName_U (rtl_path.cpp) on UTF-8; "" when there is none or it does not fit.
+ * (Bug: an own normalisation: trailing dots and spaces were kept ("foo." stayed "foo."), device names
+ * ("C:\\dir\\nul", "COM1") became paths, "\\\\.\\" paths were not normalised, ".." went above a UNC share,
+ * "C:foo" ignored the "=C:" variable, results were cut at 1040 bytes.) */
+static WCHAR *full_path_w(const WCHAR *in, WCHAR **file_part)
+{
+    ULONG need = tt_rtl_full_path(in, 0, NULL, NULL, NULL);
+    for (int tries = 0; need && tries < 3; tries++) {
+        WCHAR *b = (WCHAR *)malloc(need);
+        if (!b) return NULL;
+        ULONG r = tt_rtl_full_path(in, need, b, file_part, NULL);
+        if (r && r < need) return b;
+        free(b);
+        need = r;
+    }
+    return NULL;
+}
 static void full_path(const char *in, char *out, size_t n)
 {
-    char cwd[MAX_PATH * 4];
-    /* "\\?\..." and "\\.\..." are taken literally (no normalization), as on Windows */
-    if ((in[0] == '\\' || in[0] == '/') && (in[1] == '\\' || in[1] == '/') && (in[2] == '?' || in[2] == '.') && (in[3] == '\\' || in[3] == '/')) {
-        snprintf(out, n, "%s", in);
-        return;
-    }
-    bool unc = (in[0] == '\\' || in[0] == '/') && (in[1] == '\\' || in[1] == '/');
-    if (in[0] && in[1] == ':' && in[2] != '\\' && in[2] != '/') {
-        /* drive-relative ("C:foo", "C:."): the current directory if it is on that drive, else the drive's root */
-        u8_GetCurrentDirectory(sizeof cwd, cwd);
-        if (toupper((unsigned char)cwd[0]) == toupper((unsigned char)in[0]) && cwd[1] == ':') snprintf(out, n, "%s\\%s", cwd, in + 2);
-        else snprintf(out, n, "%c:\\%s", in[0], in + 2);
-    } else if ((in[0] && in[1] == ':') || unc) snprintf(out, n, "%s", in);
-    else if (in[0] == '\\' || in[0] == '/') {
-        /* root-relative: the current directory's drive (bug: always C:, so "\\foo" with the current
-         * directory on Z: became C:\foo) */
-        if (!u8_GetCurrentDirectory(sizeof cwd, cwd)) cwd[0] = 0;
-        snprintf(out, n, "%c:%s", cwd[0] && cwd[1] == ':' ? cwd[0] : 'C', in);
-    }
-    else { u8_GetCurrentDirectory(sizeof cwd, cwd); snprintf(out, n, "%s\\%s", cwd, in); }
-    for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
-    /* collapse "." and ".." components */
-    char *parts[256]; int np = 0; char tmp[MAX_PATH * 4]; snprintf(tmp, sizeof tmp, "%s", out);
-    char *save, *tok = strtok_r(tmp, "\\", &save);
-    while (tok && np < 256) {
-        if (!strcmp(tok, ".")) {} else if (!strcmp(tok, "..")) { if (np > 1) np--; } else parts[np++] = tok;
-        tok = strtok_r(NULL, "\\", &save);
-    }
-    size_t o = 0; out[0] = 0;
-    if (unc && n > 2) { out[0] = out[1] = '\\'; out[2] = 0; o = 2; }   /* \\server\share\... keeps its prefix */
-    for (int i = 0; i < np && o < n; i++) o += snprintf(out + o, n - o, "%s%s", parts[i], (i < np - 1 || np == 1) ? "\\" : "");
-    size_t l = strlen(in);
-    if (l && (in[l - 1] == '\\' || in[l - 1] == '/') && o && out[o - 1] != '\\' && o + 1 < n) { out[o++] = '\\'; out[o] = 0; }
+    out[0] = 0;
+    WCHAR *w = tt_u2w(in, -1);
+    WCHAR *f = w ? full_path_w(w, NULL) : NULL;
+    char *u = f ? tt_w2u(f, -1) : NULL;
+    if (u && strlen(u) < n) memcpy(out, u, strlen(u) + 1);
+    free(u); free(f); free(w);
 }
 /* in the file functions' code page: a backslash may be a DBCS trail byte, so the file part is found
  * by character */
 static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
 {
+    if (!in || !*in) return 0;   /* buffer, file part and last error untouched */
     tt::AU u(in, tt_file_cp());
-    char full[MAX_PATH * 4]; full_path(u, full, sizeof full);
-    DWORD r = copy_out_a(full, buf, n);
-    if (file && r < n) {
+    WCHAR *w = tt_u2w(u, -1), *f = w ? full_path_w(w, NULL) : NULL;
+    free(w);
+    if (!f) return 0;
+    char *full = tt_w2u(f, -1);
+    free(f);
+    DWORD r = full ? copy_out_a(full, buf, n) : 0;
+    free(full);
+    if (file && r && r < n) {
         char *s = NULL;
         for (char *p = buf; *p; p = (char *)tt_cp_next_char(tt_file_cp(), p)) if (*p == '\\') s = p;
-        *file = (s && s[1]) ? s + 1 : NULL;
+        *file = (s && s >= buf + 2 && s[1]) ? s + 1 : NULL;
     }
     return r;
 }
+/* RtlGetFullPathName_U in characters */
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
-    char *a = tt_w2u(in, -1), full[MAX_PATH * 4]; full_path(a, full, sizeof full);
-    if (tt_debug > 1) TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, full);
-    free(a);
-    DWORD r = copy_out_w(full, buf, n);
-    if (file && r < n) { WCHAR *s = NULL; for (WCHAR *p = buf; *p; p++) if (*p == '\\') s = p; *file = (s && s[1]) ? s + 1 : NULL; }
+    if (!in || !*in) return 0;   /* buffer, file part and last error untouched (Windows 8 on) */
+    ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
+    DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
+    if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
     return r;
 }
 static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { DWORD l = (DWORD)tt_wcslen(s); if (l >= n) return l + 1; memmove(d, s, (l + 1) * 2); return l; }

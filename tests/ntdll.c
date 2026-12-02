@@ -1178,7 +1178,215 @@ static void test_device_family(void)
     fam(NULL, NULL, NULL);
 }
 
-int main(void)
+/* ---- Rtl path functions (src/rtl_path.cpp); expectations recorded from Windows (Wine's dlls/ntdll/tests/path.c),
+ * where Windows versions differ the Windows 10 values ----
+ * Bug: RtlDetermineDosPathNameType_U, RtlIsDosDeviceName_U, RtlGetFullPathName_U(Ex), the relative-name forms,
+ * RtlGetCurrentDirectory_U, RtlSetCurrentDirectory_U and RtlDoesFileExists_U were missing (calls returned 0);
+ * RtlDosPathNameToNtPathName_U and GetFullPathNameA/W kept trailing dots and spaces, turned device names into
+ * paths, did not normalise "\\.\" paths, let ".." climb above a UNC share and ignored "=X:". */
+typedef ULONG (WINAPI *rtl_type_t)(const WCHAR *);
+typedef ULONG (WINAPI *rtl_full_t)(const WCHAR *, ULONG, WCHAR *, WCHAR **);
+typedef NTSTATUS (WINAPI *rtl_fullex_t)(const WCHAR *, ULONG, WCHAR *, WCHAR **, ULONG *);
+typedef NTSTATUS (WINAPI *rtl_d2n_t)(const WCHAR *, USTR *, WCHAR **, void *);
+typedef ULONG (WINAPI *rtl_getcd_t)(ULONG, WCHAR *);
+typedef NTSTATUS (WINAPI *rtl_setcd_t)(USTR *);
+typedef BOOLEAN (WINAPI *rtl_exists_t)(const WCHAR *);
+static void test_rtl_path(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    rtl_type_t ptype = (rtl_type_t)GetProcAddress(nt, "RtlDetermineDosPathNameType_U");
+    rtl_type_t isdev = (rtl_type_t)GetProcAddress(nt, "RtlIsDosDeviceName_U");
+    rtl_full_t full = (rtl_full_t)GetProcAddress(nt, "RtlGetFullPathName_U");
+    rtl_fullex_t fullex = (rtl_fullex_t)GetProcAddress(nt, "RtlGetFullPathName_UEx");
+    rtl_d2n_t d2n = (rtl_d2n_t)GetProcAddress(nt, "RtlDosPathNameToNtPathName_U_WithStatus");
+    rtl_d2n_t d2rel = (rtl_d2n_t)GetProcAddress(nt, "RtlDosPathNameToRelativeNtPathName_U_WithStatus");
+    rtl_getcd_t getcd = (rtl_getcd_t)GetProcAddress(nt, "RtlGetCurrentDirectory_U");
+    rtl_setcd_t setcd = (rtl_setcd_t)GetProcAddress(nt, "RtlSetCurrentDirectory_U");
+    rtl_exists_t exists = (rtl_exists_t)GetProcAddress(nt, "RtlDoesFileExists_U");
+    CHECK(ptype && isdev && full && fullex && d2n && d2rel && getcd && setcd && exists);
+    if (!(ptype && isdev && full && fullex && d2n && d2rel && getcd && setcd && exists)) return;
+
+    static const struct { const WCHAR *p; ULONG t; } types[] = {
+        { L"\\\\foo", 1 }, { L"//foo", 1 }, { L"\\/foo", 1 }, { L"/\\foo", 1 }, { L"\\\\", 1 }, { L"//", 1 },
+        { L"c:\\foo", 2 }, { L"c:/foo", 2 }, { L"c://foo", 2 }, { L"c:\\", 2 }, { L"c:/", 2 },
+        { L"c:foo", 3 }, { L"c:f\\oo", 3 }, { L"c:foo/bar", 3 }, { L"\\foo", 4 }, { L"/foo", 4 }, { L"\\", 4 }, { L"/", 4 },
+        { L"foo", 5 }, { L"", 5 }, { L"\0:foo", 5 }, { L"\\\\.\\foo", 6 }, { L"//./foo", 6 }, { L"/\\./foo", 6 },
+        { L"\\\\.foo", 1 }, { L"//.foo", 1 }, { L"\\\\.", 7 }, { L"//.", 7 }, { L"\\\\?\\foo", 6 }, { L"//?/foo", 6 },
+        { L"/\\?/foo", 6 }, { L"\\\\?foo", 1 }, { L"//?foo", 1 }, { L"\\\\?", 7 }, { L"//?", 7 },
+        { L"CONIN$", 5 }, { L"CONOUT$", 5 }, { L"CONERR$", 5 }, { L"\\\\.\\CONIN$", 6 }, { L"\\\\.\\CONOUT$", 6 },
+    };
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++)
+        if (ptype(types[i].p) != types[i].t) { printf("FAIL path type of %ls: %lu, want %lu\n", types[i].p, ptype(types[i].p), types[i].t); fails++; }
+
+    static const struct { const WCHAR *p; WORD pos, len; } devs[] = {
+        { L"\\\\.\\CON", 0, 0 }, { L"\\\\.\\con", 0, 0 }, { L"\\\\.\\CON2", 0, 0 }, { L"\\\\.\\CONIN$", 0, 0 }, { L"\\\\.\\CONOUT$", 0, 0 },
+        { L"", 0, 0 }, { L"\\\\foo\\nul", 0, 0 }, { L"c:\\nul:", 6, 6 }, { L"c:\\nul\\", 0, 0 }, { L"c:\\nul\\foo", 0, 0 },
+        { L"c:\\nul::", 6, 6 }, { L"c:\\nul::::::", 6, 6 }, { L"c:prn     ", 4, 6 }, { L"c:prn.......", 4, 6 }, { L"c:prn... ...", 4, 6 },
+        { L"c:NUL  ....  ", 4, 6 }, { L"c: . . .", 0, 0 }, { L"c:", 0, 0 }, { L" . . . :", 0, 0 }, { L":", 0, 0 },
+        { L"c:nul. . . :", 4, 6 }, { L"c:nul . . :", 4, 6 }, { L"c:nul0", 0, 0 }, { L"c:prn:aaa", 4, 6 }, { L"c:PRN:.txt", 4, 6 },
+        { L"c:aux:.txt...", 4, 6 }, { L"c:prn:.txt:", 4, 6 }, { L"c:nul:aaa", 4, 6 }, { L"con:", 0, 6 }, { L"lpt1:", 0, 8 },
+        { L"c:com5:", 4, 8 }, { L"CoM4:", 0, 8 }, { L"lpt9:", 0, 8 }, { L"c:\\lpt0.txt", 0, 0 }, { L"COM0", 0, 0 },
+        { L"CONIN$", 0, 12 }, { L"CONOUT$", 0, 14 }, { L"CONERR$", 0, 0 }, { L"CON", 0, 6 }, { L"PIPE", 0, 0 },
+        { L"\\??\\CONIN$", 8, 12 }, { L"\\??\\CONOUT$", 8, 14 }, { L"\\??\\CONERR$", 0, 0 }, { L"\\??\\CON", 8, 6 },
+        { L"c:\\dir\\con.txt", 14, 6 }, { L"c:\\dir\\CoM1.log", 14, 8 },
+    };
+    for (size_t i = 0; i < sizeof devs / sizeof devs[0]; i++) {
+        ULONG r = isdev(devs[i].p);
+        if (r != MAKELONG(devs[i].len, devs[i].pos)) { printf("FAIL RtlIsDosDeviceName_U(%ls) = (%u,%u), want (%u,%u)\n", devs[i].p, HIWORD(r), LOWORD(r), devs[i].pos, devs[i].len); fails++; }
+    }
+    CHECK(isdev(NULL) == 0 && ptype(NULL) == 0);
+
+    WCHAR old[MAX_PATH], buf[MAX_PATH], *fp;
+    GetCurrentDirectoryW(MAX_PATH, old);
+    CHECK(SetCurrentDirectoryW(L"C:\\windows\\"));
+    /* no name: buffer and file part untouched */
+    wcscpy(buf, L"deadbeef"); fp = (WCHAR *)0xdeadbeef;
+    CHECK(full(NULL, sizeof buf, buf, &fp) == 0 && !wcscmp(buf, L"deadbeef") && fp == (WCHAR *)0xdeadbeef);
+    CHECK(full(L"", sizeof buf, buf, &fp) == 0 && !wcscmp(buf, L"deadbeef") && fp == (WCHAR *)0xdeadbeef);
+    CHECK(full(L"   ", sizeof buf, buf, &fp) == 0);
+    static const struct { const WCHAR *p, *r, *f; } fulls[] = {
+        { L"c:/test", L"c:\\test", L"test" }, { L"c:/test/", L"c:\\test\\", NULL }, { L"c:/test     ", L"c:\\test", L"test" },
+        { L"c:/test.", L"c:\\test", L"test" }, { L"c:/test  ....   ..   ", L"c:\\test", L"test" },
+        { L"c:/test/  ....   ..   ", L"c:\\test\\", NULL }, { L"c:/test/..", L"c:\\", NULL }, { L"c:/test/.. ", L"c:\\test\\", NULL },
+        { L"c:/TEST", L"c:\\TEST", L"TEST" }, { L"c:/test/file", L"c:\\test\\file", L"file" }, { L"c:/test./file", L"c:\\test\\file", L"file" },
+        { L"c:/test.. /file", L"c:\\test.. \\file", L"file" }, { L"c:/test/././file", L"c:\\test\\file", L"file" },
+        { L"c:/test\\.\\.\\file", L"c:\\test\\file", L"file" }, { L"c:/test/\\.\\.\\file", L"c:\\test\\file", L"file" },
+        { L"c:/test\\\\.\\.\\file", L"c:\\test\\file", L"file" }, { L"c:/test\\test1\\..\\.\\file", L"c:\\test\\file", L"file" },
+        { L"c:///test\\.\\.\\file//", L"c:\\test\\file\\", NULL }, { L"c:///test\\..\\file\\..\\//", L"c:\\", NULL },
+        { L"c:/test../file", L"c:\\test.\\file", L"file" }, { L"c:\\test", L"c:\\test", L"test" }, { L"c:\\test\\*.", L"c:\\test\\*", L"*" },
+        { L"c:\\test\\a*b.*", L"c:\\test\\a*b.*", L"a*b.*" }, { L"c:\\test\\a*b*.", L"c:\\test\\a*b*", L"a*b*" },
+        { L"C:\\test", L"C:\\test", L"test" }, { L"c:/", L"c:\\", NULL }, { L"c:.", L"C:\\windows", L"windows" },
+        { L"c:foo", L"C:\\windows\\foo", L"foo" }, { L"c:foo/bar", L"C:\\windows\\foo\\bar", L"bar" }, { L"c:./foo", L"C:\\windows\\foo", L"foo" },
+        { L"\\foo", L"C:\\foo", L"foo" }, { L"foo", L"C:\\windows\\foo", L"foo" }, { L".", L"C:\\windows", L"windows" },
+        { L"..", L"C:\\", NULL }, { L"...", L"C:\\windows\\", NULL }, { L"./foo", L"C:\\windows\\foo", L"foo" },
+        { L"foo/..", L"C:\\windows", L"windows" }, { L"\\windows\\nul", L"\\\\.\\nul", NULL }, { L"C:\\nonexistent\\nul", L"\\\\.\\nul", NULL },
+        { L"C:\\con\\con", L"\\\\.\\con", NULL }, { L"C:NUL.", L"\\\\.\\NUL", NULL }, { L"C:NUL", L"\\\\.\\NUL", NULL },
+        { L"AUX", L"\\\\.\\AUX", NULL }, { L"COM1", L"\\\\.\\COM1", NULL }, { L"?<>*\"|:", L"C:\\windows\\?<>*\"|:", L"?<>*\"|:" },
+        { L"\\\\foo", L"\\\\foo", NULL }, { L"//foo", L"\\\\foo", NULL }, { L"\\/foo", L"\\\\foo", NULL }, { L"//", L"\\\\", NULL },
+        { L"//foo/", L"\\\\foo\\", NULL }, { L"//server/share/../x", L"\\\\server\\share\\x", L"x" },
+        { L"//.", L"\\\\.\\", NULL }, { L"//./", L"\\\\.\\", NULL }, { L"//.//", L"\\\\.\\", NULL }, { L"//./foo", L"\\\\.\\foo", L"foo" },
+        { L"//./foo/", L"\\\\.\\foo\\", NULL }, { L"//./foo/bar", L"\\\\.\\foo\\bar", L"bar" }, { L"//./foo/.", L"\\\\.\\foo", L"foo" },
+        { L"//./foo/..", L"\\\\.\\", NULL }, { L"//?/", L"\\\\?\\", NULL }, { L"//?//", L"\\\\?\\", NULL }, { L"//?/foo", L"\\\\?\\foo", L"foo" },
+        { L"//?/foo/", L"\\\\?\\foo\\", NULL }, { L"//?/foo/bar", L"\\\\?\\foo\\bar", L"bar" }, { L"//?/foo/.", L"\\\\?\\foo", L"foo" },
+        { L"//?/foo/..", L"\\\\?\\", NULL }, { L"CONIN$", L"\\\\.\\CONIN$", NULL }, { L"CONOUT$", L"\\\\.\\CONOUT$", NULL },
+        { L"\\??\\foo", L"C:\\??\\foo", L"foo" },
+    };
+    for (size_t i = 0; i < sizeof fulls / sizeof fulls[0]; i++) {
+        fp = (WCHAR *)0xdeadbeef; buf[0] = 0;
+        ULONG r = full(fulls[i].p, sizeof buf, buf, &fp);
+        bool fok = fulls[i].f ? fp != (WCHAR *)0xdeadbeef && fp && !wcscmp(fp, fulls[i].f) : !fp;
+        if (r != wcslen(fulls[i].r) * 2 || wcscmp(buf, fulls[i].r) || !fok) {
+            printf("FAIL RtlGetFullPathName_U(%ls) = %lu '%ls' file '%ls', want '%ls' '%ls'\n", fulls[i].p, r, buf,
+                   fp && fp != (WCHAR *)0xdeadbeef ? fp : L"(null)", fulls[i].r, fulls[i].f ? fulls[i].f : L"(null)");
+            fails++;
+        }
+    }
+    /* too small: the size needed with the NUL, the buffer untouched; exactly enough */
+    wcscpy(buf, L"deadbeef");
+    CHECK(full(L"c:/test/file", 24, buf, &fp) == 26 && !wcscmp(buf, L"deadbeef"));
+    CHECK(full(L"c:/test/file", 26, buf, &fp) == 24 && !wcscmp(buf, L"c:\\test\\file") && fp == buf + 8);
+    CHECK(full(L"COM1", 16, buf, NULL) == 18 && full(L"COM1", 18, buf, NULL) == 16 && !wcscmp(buf, L"\\\\.\\COM1"));
+    CHECK(full(L"c:/test/file", 26, buf, NULL) == 24);   /* no file part pointer */
+    /* another drive's current directory: the "=X:" variable, else its root */
+    CHECK(SetEnvironmentVariableW(L"=Q:", L"Q:\\games\\x"));
+    CHECK(full(L"q:foo\\..\\bar", sizeof buf, buf, &fp) == wcslen(L"Q:\\games\\x\\bar") * 2 && !wcscmp(buf, L"Q:\\games\\x\\bar") && !wcscmp(fp, L"bar"));
+    CHECK(SetEnvironmentVariableW(L"=Q:", NULL));
+    CHECK(full(L"q:foo", sizeof buf, buf, &fp) == 12 && !wcscmp(buf, L"Q:\\foo"));
+    CHECK(full(L"q:..", sizeof buf, buf, &fp) == 6 && !wcscmp(buf, L"Q:\\") && !fp);
+    /* RtlGetFullPathName_UEx: a status and the size needed */
+    ULONG need = 7;
+    CHECK(fullex(L"c:/test/file", sizeof buf, buf, &fp, &need) == 0 && need == 24 && !wcscmp(buf, L"c:\\test\\file"));
+    CHECK(fullex(L"c:/test/file", 20, buf, &fp, &need) == (NTSTATUS)0xC0000023 && need == 26);
+    CHECK(fullex(L"", sizeof buf, buf, &fp, &need) == (NTSTATUS)0xC0000033 && need == 0);
+    CHECK(fullex(NULL, sizeof buf, buf, &fp, NULL) == (NTSTATUS)0xC0000033);
+
+    /* DOS -> NT names */
+    static const struct { const WCHAR *dos, *nt; int fo; } d2ns[] = {
+        { L"c:\\", L"\\??\\c:\\", -1 }, { L"c:\\test\\*.", L"\\??\\c:\\test\\*", 12 }, { L"c:/", L"\\??\\c:\\", -1 }, { L"c:/foo", L"\\??\\c:\\foo", 7 },
+        { L"c:/foo.", L"\\??\\c:\\foo", 7 }, { L"c:/foo ", L"\\??\\c:\\foo", 7 }, { L"c:/foo . .", L"\\??\\c:\\foo", 7 }, { L"c:/foo.a", L"\\??\\c:\\foo.a", 7 },
+        { L"c:/foo a", L"\\??\\c:\\foo a", 7 }, { L"c:/foo*", L"\\??\\c:\\foo*", 7 }, { L"c:/foo?a", L"\\??\\c:\\foo?a", 7 }, { L"c:/foo<", L"\\??\\c:\\foo<", 7 },
+        { L"c:/foo/", L"\\??\\c:\\foo\\", -1 }, { L"c:/foo//", L"\\??\\c:\\foo\\", -1 }, { L"C:/foo/bar", L"\\??\\C:\\foo\\bar", 11 },
+        { L"c:.", L"\\??\\C:\\windows", 7 }, { L"c:foo", L"\\??\\C:\\windows\\foo", 15 }, { L"c:foo/bar", L"\\??\\C:\\windows\\foo\\bar", 19 },
+        { L"c:./foo", L"\\??\\C:\\windows\\foo", 15 }, { L"c:/./foo", L"\\??\\c:\\foo", 7 }, { L"c:/..", L"\\??\\c:\\", -1 }, { L"c:/foo/.", L"\\??\\c:\\foo", 7 },
+        { L"c:/foo/./bar", L"\\??\\c:\\foo\\bar", 11 }, { L"c:/foo/../bar", L"\\??\\c:\\bar", 7 }, { L"\\foo", L"\\??\\C:\\foo", 7 },
+        { L"foo", L"\\??\\C:\\windows\\foo", 15 }, { L".", L"\\??\\C:\\windows", 7 }, { L"./", L"\\??\\C:\\windows\\", -1 }, { L"..", L"\\??\\C:\\", -1 },
+        { L"...", L"\\??\\C:\\windows\\", -1 }, { L"./foo", L"\\??\\C:\\windows\\foo", 15 }, { L"foo/..", L"\\??\\C:\\windows", 7 },
+        { L"\\windows\\nul", L"\\??\\nul", -1 }, { L"C:NUL.", L"\\??\\NUL", -1 }, { L"C:NUL", L"\\??\\NUL", -1 }, { L"AUX", L"\\??\\AUX", -1 },
+        { L"COM1", L"\\??\\COM1", -1 }, { L"?<>*\"|:", L"\\??\\C:\\windows\\?<>*\"|:", 15 }, { L"?:", L"\\??\\?:\\", -1 },
+        { L"\\\\foo", L"\\??\\UNC\\foo", -1 }, { L"//foo", L"\\??\\UNC\\foo", -1 }, { L"\\/foo", L"\\??\\UNC\\foo", -1 }, { L"//", L"\\??\\UNC\\", -1 },
+        { L"//foo/", L"\\??\\UNC\\foo\\", -1 }, { L"//srv/share/dir/f.txt", L"\\??\\UNC\\srv\\share\\dir\\f.txt", 22 },
+        { L"//.", L"\\??\\", -1 }, { L"//./", L"\\??\\", -1 }, { L"//.//", L"\\??\\", -1 }, { L"//./foo", L"\\??\\foo", 4 }, { L"//./foo/", L"\\??\\foo\\", -1 },
+        { L"//./foo/bar", L"\\??\\foo\\bar", 8 }, { L"//./foo/.", L"\\??\\foo", 4 }, { L"//./foo/..", L"\\??\\", -1 }, { L"//./foo. . ", L"\\??\\foo", 4 },
+        { L"//?", L"\\??\\", -1 }, { L"//?/", L"\\??\\", -1 }, { L"//?//", L"\\??\\", -1 }, { L"//?/foo", L"\\??\\foo", 4 }, { L"//?/foo/bar", L"\\??\\foo\\bar", 8 },
+        { L"//?/foo/..", L"\\??\\", -1 }, { L"//?/foo. . ", L"\\??\\foo", 4 }, { L"\\\\.", L"\\??\\", -1 }, { L"\\\\.\\", L"\\??\\", -1 },
+        { L"\\\\.\\/", L"\\??\\", -1 }, { L"\\\\.\\foo", L"\\??\\foo", 4 }, { L"\\\\.\\foo/bar", L"\\??\\foo\\bar", 8 }, { L"\\\\.\\foo/..", L"\\??\\", -1 },
+        { L"\\\\.\\foo. . ", L"\\??\\foo", 4 }, { L"\\\\.\\CON", L"\\??\\CON", 4 }, { L"\\\\.\\CONIN$", L"\\??\\CONIN$", 4 }, { L"\\\\.\\CONOUT$", L"\\??\\CONOUT$", 4 },
+        { L"\\\\?", L"\\??\\", -1 }, { L"\\\\?\\", L"\\??\\", -1 }, { L"\\\\?\\/", L"\\??\\/", 4 }, { L"\\\\?\\foo", L"\\??\\foo", 4 },
+        { L"\\\\?\\foo/", L"\\??\\foo/", 4 }, { L"\\\\?\\foo/bar", L"\\??\\foo/bar", 4 }, { L"\\\\?\\foo/..", L"\\??\\foo/..", 4 },
+        { L"\\\\?\\\\", L"\\??\\\\", -1 }, { L"\\\\?\\\\\\", L"\\??\\\\\\", -1 }, { L"\\\\?\\foo\\", L"\\??\\foo\\", -1 }, { L"\\\\?\\foo\\bar", L"\\??\\foo\\bar", 8 },
+        { L"\\\\?\\foo\\.", L"\\??\\foo\\.", 8 }, { L"\\\\?\\foo\\..", L"\\??\\foo\\..", 8 }, { L"\\\\?\\foo. . ", L"\\??\\foo. . ", 4 },
+        { L"\\\\?\\C:\\x\\..\\y.", L"\\??\\C:\\x\\..\\y.", 12 },
+        { L"\\??", L"\\??\\C:\\??", 7 }, { L"\\??\\", L"\\??\\C:\\??\\", -1 }, { L"\\??\\/", L"\\??\\/", 4 }, { L"\\??\\foo", L"\\??\\foo", 4 },
+        { L"\\??\\foo/bar", L"\\??\\foo/bar", 4 }, { L"\\??\\\\", L"\\??\\\\", -1 }, { L"\\??\\foo\\", L"\\??\\foo\\", -1 }, { L"\\??\\foo\\..", L"\\??\\foo\\..", 8 },
+        { L"\\??\\foo. . ", L"\\??\\foo. . ", 4 }, { L"CONIN$", L"\\??\\CONIN$", -1 }, { L"CONOUT$", L"\\??\\CONOUT$", -1 }, { L"cOnOuT$", L"\\??\\cOnOuT$", -1 },
+        { L"CONERR$", L"\\??\\C:\\windows\\CONERR$", 15 },
+    };
+    USTR ntn;
+    for (size_t i = 0; i < sizeof d2ns / sizeof d2ns[0]; i++) {
+        fp = (WCHAR *)0xdeadbeef; memset(&ntn, 0, sizeof ntn);
+        NTSTATUS st = d2n(d2ns[i].dos, &ntn, &fp, NULL);
+        bool ok = st == 0 && ntn.Buffer && !wcscmp(ntn.Buffer, d2ns[i].nt) && ntn.Length == wcslen(d2ns[i].nt) * 2 && ntn.MaximumLength == ntn.Length + 2
+                  && (d2ns[i].fo < 0 ? fp == NULL : fp == ntn.Buffer + d2ns[i].fo);
+        if (!ok) { printf("FAIL RtlDosPathNameToNtPathName_U(%ls) = %lx '%ls' file %d, want '%ls' %d\n", d2ns[i].dos, st, st ? L"" : ntn.Buffer,
+                          fp && fp != (WCHAR *)0xdeadbeef && !st ? (int)(fp - ntn.Buffer) : -1, d2ns[i].nt, d2ns[i].fo); fails++; }
+        if (!st) RtlFreeUnicodeString(&ntn);
+    }
+    static const WCHAR *bad[] = { NULL, L"", L" ", L"C:\\nonexistent\\nul" };
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(d2n(bad[i], &ntn, &fp, NULL) == (NTSTATUS)0xC0000033);
+        CHECK(!RtlDosPathNameToNtPathName_U(bad[i], &ntn, &fp, NULL));
+    }
+    /* the relative form: no containing directory is given (all zero), the name is the full one */
+    struct { USTR name; HANDLE dir; void *ref; } rel;
+    memset(&rel, 0xCC, sizeof rel);
+    CHECK(d2rel(L"foo", &ntn, NULL, &rel) == 0 && !wcscmp(ntn.Buffer, L"\\??\\C:\\windows\\foo") && !rel.name.Buffer && !rel.name.Length && !rel.dir && !rel.ref);
+    RtlFreeUnicodeString(&ntn);
+    struct { USTR dos; HANDLE h; } cd;
+    memset(&cd, 0xCC, sizeof cd);
+    CHECK(d2n(L"foo", &ntn, NULL, &cd) == 0 && !cd.dos.Buffer && !cd.h);
+    RtlFreeUnicodeString(&ntn);
+
+    /* GetFullPathNameW/A are RtlGetFullPathName_U (bug: "foo." stayed "foo.", COM1 became a path) */
+    SetLastError(0xdeadbeef); wcscpy(buf, L"deadbeef"); fp = (WCHAR *)0xdeadbeef;
+    CHECK(GetFullPathNameW(NULL, MAX_PATH, buf, &fp) == 0 && GetLastError() == 0xdeadbeef && !wcscmp(buf, L"deadbeef") && fp == (WCHAR *)0xdeadbeef);
+    CHECK(GetFullPathNameW(L"", MAX_PATH, buf, &fp) == 0 && GetLastError() == 0xdeadbeef && fp == (WCHAR *)0xdeadbeef);
+    CHECK(GetFullPathNameW(L"foo. .", MAX_PATH, buf, &fp) == 14 && !wcscmp(buf, L"C:\\windows\\foo") && !wcscmp(fp, L"foo"));
+    CHECK(GetFullPathNameW(L"COM1", MAX_PATH, buf, &fp) == 8 && !wcscmp(buf, L"\\\\.\\COM1"));
+    CHECK(GetFullPathNameW(L"foo", 14, buf, &fp) == 15);   /* too small: the characters needed with the NUL */
+    CHECK(GetFullPathNameW(L"foo", 0, NULL, NULL) == 15);
+    char abuf[MAX_PATH], *afp = NULL;
+    SetLastError(0xdeadbeef);
+    CHECK(GetFullPathNameA(NULL, MAX_PATH, abuf, &afp) == 0 && GetLastError() == 0xdeadbeef);
+    CHECK(GetFullPathNameA("sub\\bar.txt.", MAX_PATH, abuf, &afp) == 22 && !strcmp(abuf, "C:\\windows\\sub\\bar.txt") && afp && !strcmp(afp, "bar.txt"));
+    CHECK(GetFullPathNameA("c:\\dir\\nul.txt", MAX_PATH, abuf, &afp) == 7 && !strcmp(abuf, "\\\\.\\nul"));
+    CHECK(GetFullPathNameA("foo", 3, abuf, NULL) == 15);
+
+    /* the current directory */
+    WCHAR cdb[MAX_PATH];
+    CHECK(getcd(sizeof cdb, cdb) == 20 && !wcscmp(cdb, L"C:\\windows"));
+    CHECK(getcd(20, cdb) == 22);
+    USTR u; us(&u, L"C:\\windows\\system32\\");
+    CHECK(setcd(&u) == 0 && GetCurrentDirectoryW(MAX_PATH, cdb) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
+    us(&u, L"C:\\no such dir");
+    CHECK(setcd(&u) == (NTSTATUS)0xC000003A && GetCurrentDirectoryW(MAX_PATH, cdb) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
+    CHECK(setcd(NULL) == (NTSTATUS)0xC000000D);
+    us(&u, L"C:\\");
+    CHECK(setcd(&u) == 0 && getcd(sizeof cdb, cdb) == 6 && !wcscmp(cdb, L"C:\\"));
+    CHECK(exists(L"C:\\windows") && exists(L"\\windows") && !exists(L"C:\\no such file") && !exists(L"") && !exists(NULL));
+    SetCurrentDirectoryW(old);
+}
+
+int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
 #define LOAD(n) n = (n##_t)GetProcAddress(nt, #n); if (!n) { printf("missing %s\n", #n); fails++; }
@@ -1193,6 +1401,12 @@ int main(void)
     RtlDosPathNameToNtPathName_U = (dos2nt_t)GetProcAddress(nt, "RtlDosPathNameToNtPathName_U");
     RtlFreeUnicodeString = (freeus_t)GetProcAddress(nt, "RtlFreeUnicodeString");
     if (fails) { printf("NTDLL FAIL\n"); return 1; }
+    if (argc > 1 && !strcmp(argv[1], "path")) {   /* this test alone */
+        test_rtl_path();
+        printf(fails ? "NTDLL PATH FAIL\n" : "NTDLL PATH OK\n");
+        return fails;
+    }
+    test_rtl_path();
 
     /* ---- files ---- */
     WCHAR path[600]; USTR name; OA oa = { sizeof oa, NULL, &name, 0x40 /* OBJ_CASE_INSENSITIVE */ }; IOSB io; HANDLE f;

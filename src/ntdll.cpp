@@ -1448,25 +1448,6 @@ static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, c
     if (dst->Length < dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;
 }
-/* C:\x -> \??\C:\x, \\server\share -> \??\UNC\server\share; the buffer is the process heap */
-static WINAPI NTSTATUS_ tt_RtlDosPathNameToNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
-{
-    (void)rel;
-    if (!dos || !nt) return ST_OBJECT_NAME_INVALID;
-    FN(gfp, "kernel32", GetFullPathNameW, DWORD (WINAPI *GetFullPathNameW_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
-    WCHAR full[2048]; WCHAR *fp = NULL;
-    DWORD n = gfp(dos, 2048, full, &fp);
-    if (!n || n >= 2048) return ST_OBJECT_NAME_INVALID;
-    std::u16string f((const char16_t *)full, n), r;
-    if (f.size() > 1 && f[0] == u'\\' && f[1] == u'\\') r = u"\\??\\UNC\\" + f.substr(2); else r = u"\\??\\" + f;
-    WCHAR *b = (WCHAR *)tt_heap_alloc((r.size() + 1) * 2, false);
-    memcpy(b, r.c_str(), (r.size() + 1) * 2);
-    nt->Buffer = b; nt->Length = (USHORT)(r.size() * 2); nt->MaximumLength = (USHORT)(r.size() * 2 + 2);
-    if (part) *part = fp ? b + (r.size() - (n - (fp - full))) : NULL;
-    return ST_SUCCESS;
-}
-static WINAPI BOOLEAN tt_RtlDosPathNameToNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel) { return tt_RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, part, rel) == ST_SUCCESS; }
-
 /* ================================================================== kernel32 bits found together with these */
 
 typedef void *(WINAPI *fls_get_t)(DWORD);
@@ -1556,7 +1537,6 @@ TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(RtlFreeUnicodeString), TT_X(RtlFreeAnsiString), TT_X(RtlInitAnsiString), TT_X(RtlCreateUnicodeString),
     TT_X(RtlAnsiStringToUnicodeString), TT_X(RtlUnicodeStringToAnsiString), TT_X(RtlCompareUnicodeString),
     TT_X(RtlEqualUnicodeString), TT_X(RtlCopyUnicodeString), TT_X(RtlAppendUnicodeToString), TT_X(RtlAppendUnicodeStringToString),
-    TT_X(RtlDosPathNameToNtPathName_U_WithStatus), TT_X(RtlDosPathNameToNtPathName_U),
     /* the Zw* names are the same entry points */
     { "ZwCreateFile", (void *)tt_NtCreateFile }, { "ZwOpenFile", (void *)tt_NtOpenFile }, { "ZwClose", (void *)tt_NtClose },
     { "ZwQueryInformationFile", (void *)tt_NtQueryInformationFile }, { "ZwSetInformationFile", (void *)tt_NtSetInformationFile },
