@@ -485,7 +485,9 @@ static TT_AI bool trylk(uint32_t *l)
 static TT_AI void unlk(uint32_t *l) { if (__atomic_exchange_n(l, 0, __ATOMIC_RELEASE) == 2) ms_futex_wake(l, 1); }
 
 /* Wakes are deferred to the object unlock so the woken thread does not run into a held lock.
- * tt_thread structures are never freed, so a late futex wake is harmless. */
+ * A tt_thread in pend_wake may be freed by then (its thread ended and was reaped, its object gone: process.cpp
+ * tt_thread_unref): the late wake only names the address, FUTEX_WAKE on a private futex reads no memory, and a
+ * thread that now waits on that address loops on its sequence word. */
 static __thread tt_thread *pend_wake[16];
 static __thread int npend_wake;
 static WINAPI __attribute__((noinline)) void flush_wakes(void)
@@ -1299,6 +1301,7 @@ tt_object *tt_thread_object_new(tt_thread *t)
 {
     tt_object *o = tt_object_new(TT_OBJ_THREAD);
     o->u.thread.t = t;
+    tt_thread_ref(t);   /* the object's reference to the tt_thread (tt_thread_object_destroy drops it) */
     o->refs++;   /* the running thread keeps one reference */
     return o;
 }
@@ -1734,6 +1737,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     o->u.timer.due = when;
     o->u.timer.period = period;
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
+    if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
     o->u.timer.apc_thread = cb ? tt_current() : NULL;
     timer_insert_locked(o.get());
     pthread_mutex_unlock(&timer_lock);

@@ -713,9 +713,9 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         return ST_SUCCESS;
     }
     case 5: {   /* SystemProcessInformation: this process and its threads */
-        std::vector<tt_thread *> th;
+        std::vector<pid_t> th;   /* their ids, taken under the lock (bug: the tt_threads were read after it, when they may be gone) */
         pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) th.push_back(t);
+        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) th.push_back(t->tid);
         pthread_mutex_unlock(&tt_threads_lock);
         std::u16string name = u"titania.exe";
         if (tt_main_module && tt_main_module->win_path) { const WCHAR *p = tt_main_module->win_path, *s = p; for (; *p; p++) if (*p == '\\') s = p + 1; name = (const char16_t *)s; }
@@ -731,7 +731,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         *(ULONG *)(b + 0x64) = 1;                                              /* SessionId */
         for (size_t i = 0; i < th.size(); i++) {
             uint8_t *t = b + pi_size + ti_size * i;
-            *(ULONG_PTR *)(t + 0x30) = (ULONG_PTR)getpid(); *(ULONG_PTR *)(t + 0x38) = (ULONG_PTR)th[i]->tid;   /* ClientId */
+            *(ULONG_PTR *)(t + 0x30) = (ULONG_PTR)getpid(); *(ULONG_PTR *)(t + 0x38) = (ULONG_PTR)th[i];   /* ClientId */
             *(LONG *)(t + 0x40) = 8; *(LONG *)(t + 0x44) = 8; *(ULONG *)(t + 0x4c) = 5;                     /* priorities, Waiting */
         }
         return ST_SUCCESS;
@@ -798,17 +798,19 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
     }
 }
 static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf, ULONG len) { (void)h; (void)cls; (void)buf; (void)len; return ST_SUCCESS; }
-static tt_thread *thread_of(HANDLE h)
+/* ref keeps the thread while the caller uses it */
+static tt_thread *thread_of(HANDLE h, tt::Ref &ref)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    return o ? o->u.thread.t : NULL;
+    ref = tt::handle(h, TT_OBJ_THREAD);
+    return ref ? ref->u.thread.t : NULL;
 }
+static bool thread_of_ok(HANDLE h) { tt::Ref r; return thread_of(h, r) != NULL; }
 static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
-    tt_thread *t = thread_of(h);
+    tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) return ST_INVALID_HANDLE;
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
@@ -833,7 +835,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
 }
 static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, ULONG len)
 {
-    if (!thread_of(h)) return ST_INVALID_HANDLE;
+    if (!thread_of_ok(h)) return ST_INVALID_HANDLE;
     if (cls == 5) {   /* ThreadImpersonationToken: a token handle, NULL to stop impersonating */
         if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION */

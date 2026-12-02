@@ -469,6 +469,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     pending probe = { o, ov, buf, n, write, -1, h };
+    if (apc) tt_thread_pin(tt_current());   /* the APC goes to it whenever the operation completes */
     probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = tt_thread_has_teb() ? tt_current() : nullptr;
     struct pollfd pf = { o->u.file.fd, (short)(write ? POLLOUT : POLLIN), 0 };
     if (poll(&pf, 1, 0) == 1) {

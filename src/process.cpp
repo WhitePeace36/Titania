@@ -1055,6 +1055,19 @@ static void thread_list_remove(tt_thread *t)
     }
     pthread_mutex_unlock(&tt_threads_lock);
 }
+/* The tt_thread itself: freed when the last reference goes -- the host thread's (dropped once reap_threads has
+ * joined it: threads ended by TerminateThread or ExitProcess, the main thread and adopted host threads keep theirs)
+ * and the thread objects' (OpenThread, handles, waits). (Bug: it was never freed, 320 bytes a thread, more with a
+ * description or a suspension context: a program that starts threads for short jobs grew without end.) Pointers
+ * kept elsewhere for good -- a window's or message queue's thread, the issuer of an asynchronous I/O -- pin it. */
+void tt_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED); }
+void tt_thread_unref(tt_thread *t)
+{
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
+    free(t->susp_ctx); free(t->init_ctx); free(t->description);
+    free(t);
+}
+void tt_thread_pin_slow(tt_thread *t) { if (!__atomic_exchange_n(&t->pinned, 1, __ATOMIC_ACQ_REL)) tt_thread_ref(t); }
 /* the thread object is being destroyed (its last reference went): nothing names it through the thread any more */
 void tt_thread_object_destroy(tt_object *o)
 {
@@ -1064,6 +1077,8 @@ void tt_thread_object_destroy(tt_object *o)
     for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->next = NULL; break; }
     if (t->handle_obj == o) t->handle_obj = NULL;
     pthread_mutex_unlock(&tt_threads_lock);
+    o->u.thread.t = NULL;
+    tt_thread_unref(t);   /* the object's */
 }
 /* OpenThread: the object of the thread with this ID, with a reference; NULL: no such thread */
 tt_object *tt_thread_object_by_id(DWORD tid)
@@ -1133,6 +1148,7 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
     *(tt_thread **)(t->teb + 0x1FF8) = t;
     t->exit_code = STILL_ACTIVE;
+    t->refs = 1;   /* the host thread's */
     return t;
 }
 /* the memory of a thread that never started, or whose host thread is gone (dead_lock not held: the heap
@@ -1169,7 +1185,7 @@ static void reap_threads(tt_thread *ended)
         l->reap_next = gone; gone = l;
     }
     dead_lock_leave();
-    while (gone) { tt_thread *l = gone; gone = l->reap_next; thread_free_memory(l); }
+    while (gone) { tt_thread *l = gone; gone = l->reap_next; thread_free_memory(l); tt_thread_unref(l); }
     tt_nosuspend_leave();
 }
 
@@ -1479,7 +1495,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
     if (!h) {   /* the handle table is full */
         tt_object_release(o); tt_object_release(o);   /* the creator's and the thread's own reference */
-        thread_free_memory(t); free(t);
+        thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
@@ -1530,7 +1546,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
         thread_list_remove(t);
         tt_handle_close(h);
         tt_object_release(o);   /* the reference the thread would have held */
-        thread_free_memory(t); free(t);
+        thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
@@ -2225,12 +2241,15 @@ void tt_suspend_init(void)
     sigemptyset(&sa.sa_mask);
     sigaction(SIG_SUSPEND, &sa, NULL);
 }
-static tt_thread *thread_from_handle(HANDLE h)
+/* the thread a handle names; ref keeps it (and its tt_thread) while the caller uses it. (Bug: the reference was
+ * dropped on return: a handle closed by another thread meanwhile left the caller with a thread that could go.) */
+static tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    return o ? o->u.thread.t : NULL;
+    ref = tt::handle(h, TT_OBJ_THREAD);
+    return ref ? ref->u.thread.t : NULL;
 }
+static bool thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from_handle(h, r) != NULL; }
 static WINAPI DWORD tt_ResumeThread(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
@@ -2268,7 +2287,7 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
 static DWORD suspend_thread(tt_thread *t, bool locked);
 static WINAPI DWORD tt_SuspendThread(HANDLE h)
 {
-    tt_thread *t = thread_from_handle(h);
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     return suspend_thread(t, false);
@@ -2517,7 +2536,7 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 {
-    if (!thread_from_handle(h) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!thread_from_handle_ok(h) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     *disabled = FALSE;
     return TRUE;
 }
@@ -2525,7 +2544,7 @@ static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
  * (a running thread is stopped for the copy, as the registers would be stale anyway) */
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
 {
-    tt_thread *t = thread_from_handle(h);
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
     bool temp = false;
@@ -2746,12 +2765,8 @@ static void apply_host_threads(void)
     }
     closedir(d);
 }
-static tt_thread *thread_of(HANDLE h)
-{
-    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    return o ? o->u.thread.t : nullptr;
-}
+static tt_thread *thread_of(HANDLE h, tt::Ref &ref) { return thread_from_handle(h, ref); }
+static bool thread_of_ok(HANDLE h) { return thread_from_handle_ok(h); }
 static bool is_current_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
@@ -2761,7 +2776,7 @@ static bool is_current_process(HANDLE h)
 static void apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || prio_class != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets) apply_thread(t); }
 static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
-    tt_thread *t = thread_of(h);
+    tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (p == 0x10000 || p == 0x20000) {                                       /* THREAD_MODE_BACKGROUND_BEGIN/END: the current thread only */
         if (t != tt_current()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2778,11 +2793,11 @@ static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 }
 static WINAPI int tt_GetThreadPriority(HANDLE h)
 {
-    tt_thread *t = thread_of(h);
+    tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */ }
     return t->priority;
 }
-static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)b; if (!thread_of(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)b; if (!thread_of_ok(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
 {
     if (!is_current_process(h)) {
@@ -2811,7 +2826,7 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
 }
 static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
 {
-    tt_thread *t = thread_of(h);
+    tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!m || (m & ~process_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     DWORD_PTR prev = t->affinity ? t->affinity : process_mask();
@@ -3118,7 +3133,7 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
  * ends when the remaining threads end. Bug: this was a stub that failed without an error code. */
 static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
 {
-    tt_thread *t = thread_from_handle(h);
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (t == tt_current()) tt_ExitThread(code);
     pthread_mutex_lock(&suspend_lock);

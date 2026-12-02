@@ -162,6 +162,10 @@ static struct tt_msgq *queue_of(tt_thread *t)
         pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
         q->earliest_due = ~0ull;
+        /* (no pin: the queue goes with its thread, tt_user_thread_exit, unless a window of it is left, and every window
+         * pins its thread. A late tt_thread_wake(q->owner) by a queue_ref holder of a retired queue lands on
+         * type-stable tt_thread memory, process.cpp tt_thread_unref. Lookups of another thread's queue name a thread
+         * that is pinned (a window's, a SendMessage sender's) or referenced (PostThreadMessageW).) */
         if (!__sync_bool_compare_and_swap(&t->msgq, NULL, q)) free(q);
         else __atomic_add_fetch(&queues_live, 1, __ATOMIC_RELAXED);
     }
@@ -1282,6 +1286,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = hwnd;
     w->cls = cls; w->proc = cls->proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
+    tt_thread_pin(me);   /* (windows may outlive their thread) */
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
     w->unicode = w->proc_unicode = cls->dual ? kind : cls->unicode; w->enabled = true;
@@ -2477,11 +2482,13 @@ static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp
     pthread_mutex_lock(&tt_threads_lock);
     tt_thread *t = tt_threads;
     while (t && (DWORD)t->tid != tid) t = t->next;
+    if (t) tt_thread_ref(t);   /* it may end and go once the list lock is let go */
     pthread_mutex_unlock(&tt_threads_lock);
     if (!t) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return FALSE; }
-    if (queue_post(t, NULL, m, wp, lp)) return TRUE;
-    if (__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) == &dead_queue) tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID: it ended */);
-    return FALSE;
+    BOOL r = queue_post(t, NULL, m, wp, lp);
+    if (!r && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) == &dead_queue) tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID: it ended */);
+    tt_thread_unref(t);
+    return r;
 }
 static WINAPI void tt_PostQuitMessage(int code)
 {
@@ -3823,7 +3830,7 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
             return FALSE;
         }
     if (same) { same->mods = mods; same->vk = vk; }   /* the same window and id: a new combination */
-    else hotkeys.push_back({ h, me, id, mods, vk });
+    else { tt_thread_pin(me); hotkeys.push_back({ h, me, id, mods, vk }); }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&hotkey_lock);
     return TRUE;

@@ -584,6 +584,90 @@ static void test_thread_memory(void)
     for (int i = 0; i < 80; i++) TlsFree(idx[i]);
 }
 
+
+/* ---- tt_thread lifetime (TitaniaRegionTest-free; "threadlife" runs this alone) ----
+ * Bug: a thread's tt_thread (320 bytes), its suspension context (1.2 KiB once it had been suspended) and its
+ * description were never freed: a program that runs short jobs on new threads grew without end. They go now
+ * once the host thread is gone and the last handle is closed; handles, OpenThread, waits and exit codes keep
+ * working on an ended thread for as long as a handle exists. */
+static HANDLE tl_go;
+static DWORD WINAPI tl_job(void *p)
+{
+    SetThreadDescription(GetCurrentThread(), L"short job with a name");
+    WaitForSingleObject(tl_go, INFINITE);
+    return (DWORD)(ULONG_PTR)p;
+}
+static DWORD WINAPI tl_quick(void *p) { return (DWORD)(ULONG_PTR)p; }
+static volatile LONG tl_stop, tl_bad, tl_rounds;
+/* one round: a thread is started; another thread waits on a duplicate of its handle and closes it while this one
+ * reads its exit code, opens it by ID and closes its handle, in either order */
+static DWORD WINAPI tl_closer(void *p) { HANDLE h = p; if (WaitForSingleObject(h, 10000) != WAIT_OBJECT_0) InterlockedIncrement(&tl_bad); CloseHandle(h); return 0; }
+static DWORD WINAPI tl_racer(void *arg)
+{
+    for (unsigned i = (unsigned)(ULONG_PTR)arg; !tl_stop; i++) {
+        DWORD tid = 0, code = 0;
+        HANDLE h = CreateThread(NULL, 0, tl_quick, (void *)(ULONG_PTR)(i & 0xFFFF), 0, &tid), d = NULL;
+        if (!h) { InterlockedIncrement(&tl_bad); continue; }
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        HANDLE c = d ? CreateThread(NULL, 0, tl_closer, d, 0, NULL) : NULL;
+        if (!c) InterlockedIncrement(&tl_bad);
+        if (i & 1) Sleep(0);
+        HANDLE o = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, tid);   /* h is open: always found */
+        if (!o) InterlockedIncrement(&tl_bad);
+        if (WaitForSingleObject(h, 10000) != WAIT_OBJECT_0 || !GetExitCodeThread(h, &code) || code != (i & 0xFFFF)) InterlockedIncrement(&tl_bad);
+        if (o && (!GetExitCodeThread(o, &code) || code != (i & 0xFFFF) || GetThreadId(o) != tid)) InterlockedIncrement(&tl_bad);
+        if (i & 2) { CloseHandle(h); if (o) CloseHandle(o); } else { if (o) CloseHandle(o); CloseHandle(h); }
+        if (c) { WaitForSingleObject(c, 10000); CloseHandle(c); }
+        InterlockedIncrement(&tl_rounds);
+    }
+    return 0;
+}
+static void test_thread_lifetime(void)
+{
+    tl_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD code;
+    int n = sizeof(void *) == 4 ? 12000 : 20000;
+    for (int round = 0; round < 2; round++) {
+        SIZE_T before = 0;
+        for (int i = 0; i < n + 500; i++) {
+            if (i == 500) before = private_bytes();   /* (after the stack cache and the heap have settled) */
+            ResetEvent(tl_go);
+            HANDLE h = CreateThread(NULL, 0, tl_job, (void *)(ULONG_PTR)i, 0, NULL);
+            if (!h) { CHECK(h != NULL); break; }
+            if (round) { Sleep(0); CHECK(SuspendThread(h) != (DWORD)-1); CHECK(ResumeThread(h) != (DWORD)-1); }   /* (its suspension context) */
+            SetEvent(tl_go);
+            CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == (DWORD)i);
+            CloseHandle(h);
+        }
+        SIZE_T after = private_bytes();
+        if (after > before + (SIZE_T)n * 160) { printf("FAIL: %d ended threads (%s) left %lu bytes each\n", n, round ? "suspended once" : "named", (unsigned long)((after - before) / n)); fails++; }
+    }
+    /* an ended thread whose handle outlives it: everything still answers, the ID stays valid until the last close */
+    DWORD tid;
+    HANDLE h = CreateThread(NULL, 0, tl_quick, (void *)55, 0, &tid);
+    CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 200; i++) { HANDLE x = CreateThread(NULL, 0, tl_quick, NULL, 0, NULL); WaitForSingleObject(x, 5000); CloseHandle(x); }   /* reaped by now */
+    WCHAR *desc = NULL;
+    CHECK(GetExitCodeThread(h, &code) && code == 55 && GetThreadId(h) == tid && WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+    CHECK(SUCCEEDED(GetThreadDescription(h, &desc)) && desc); LocalFree(desc);
+    CHECK(GetThreadPriority(h) != THREAD_PRIORITY_ERROR_RETURN);
+    HANDLE o = OpenThread(SYNCHRONIZE, FALSE, tid);
+    CHECK(o != NULL);
+    CHECK(CloseHandle(h));
+    if (o) { CHECK(WaitForSingleObject(o, 0) == WAIT_OBJECT_0); CHECK(CloseHandle(o)); }
+    SetLastError(0xdeadbeef);
+    CHECK(GetExitCodeThread(h, &code) == FALSE && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+    /* races: ends, waits, OpenThread and closes on several threads at once */
+    tl_stop = tl_bad = tl_rounds = 0;
+    HANDLE r[4];
+    for (int i = 0; i < 4; i++) r[i] = CreateThread(NULL, 0, tl_racer, (void *)(ULONG_PTR)(i * 1000), 0, NULL);
+    Sleep(3000);
+    tl_stop = 1;
+    for (int i = 0; i < 4; i++) { CHECK(WaitForSingleObject(r[i], 30000) == WAIT_OBJECT_0); CloseHandle(r[i]); }
+    CHECK(tl_bad == 0 && tl_rounds > 100);
+    CloseHandle(tl_go);
+}
+
 /* No-suspend regions. Bug: SuspendThread stopped a thread wherever it was, also inside Titania's own locks
  * (handle table, heap arenas, loader, thread list, environment, atoms, registry, named objects), and
  * TerminateThread ended it there: the next thread that needed the lock hung, here the suspender itself, which
@@ -1886,6 +1970,11 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS INITCTX FAIL\n" : "PROCESS INITCTX OK\n");
         return fails;
     }
+    if (argc > 1 && !wcscmp(argv[1], L"threadlife")) {   /* this test alone */
+        test_thread_lifetime();
+        printf(fails ? "PROCESS THREADLIFE FAIL\n" : "PROCESS THREADLIFE OK\n");
+        return fails;
+    }
     if (argc > 1 && !wcscmp(argv[1], L"susplibc")) {   /* these tests alone */
         test_suspend_in_libc();
         test_suspend_return_rules();
@@ -2297,6 +2386,7 @@ int wmain(int argc, wchar_t **argv)
     test_terminate_starting_thread();
     test_terminate_thread_creator();
     test_thread_memory();
+    test_thread_lifetime();
     test_suspend_in_locks();
     test_suspend_edges();
     test_regions();

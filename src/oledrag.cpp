@@ -503,7 +503,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
         tt::ScopedLock l(drop_lock);
         if (src.active) return E_UNEXPECTED_;   /* one drag at a time */
         src = source_state();
-        src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current();
+        src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); tt_thread_pin(src.thread);
     }
     std::vector<std::string> mimes = tt_clip_mimes_of_formats(formats_of(data));
     HRESULT hr;

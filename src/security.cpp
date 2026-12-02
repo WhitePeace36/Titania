@@ -421,11 +421,12 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     return TRUE;
 }
 /* the tt_thread a thread handle names (-2: the calling thread) */
-static tt_thread *thread_of(HANDLE th)
+/* ref keeps the thread while the caller uses it */
+static tt_thread *thread_of(HANDLE th, tt::Ref &ref)
 {
     if (th == (HANDLE)(LONG_PTR)-2) return tt_current();
-    tt::Ref r = tt::handle(th, TT_OBJ_THREAD);
-    return r ? r->u.thread.t : nullptr;
+    ref = tt::handle(th, TT_OBJ_THREAD);
+    return ref ? ref->u.thread.t : nullptr;
 }
 /* OpenThreadToken: the thread's impersonation token (the same token object); ERROR_NO_TOKEN when it has none */
 static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t)
@@ -433,7 +434,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     (void)self;
     if (!t) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     *t = NULL;
-    tt_thread *thr = thread_of(th);
+    tt::Ref href; tt_thread *thr = thread_of(th, href);
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     token *k = thread_token(thr);
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
@@ -495,7 +496,7 @@ static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token(tt_current(), nullpt
  * the token object itself */
 static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
 {
-    tt_thread *thr = th ? thread_of(*th) : tt_current();
+    tt::Ref href; tt_thread *thr = th ? thread_of(*th, href) : tt_current();
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     token *k = nullptr;
     if (t) {
@@ -523,7 +524,7 @@ static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
 }
 static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
 {
-    tt_thread *thr = thread_of(th);
+    tt::Ref href; tt_thread *thr = thread_of(th, href);
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     token *k = token_new(imp_kind(2) | IMP_ANONYMOUS);
     k->group = make_sid(5, { 7 });

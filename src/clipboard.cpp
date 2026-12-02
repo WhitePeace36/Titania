@@ -598,6 +598,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
         changed = clip_changed; clip_changed = false;
         if (changed) {
             clip_owner_thread = tt_ensure_thread();
+            tt_thread_pin(clip_owner_thread);
             prepare_exports();
             for (export_item &x : exports) mimes.push_back(x.mime);
         }

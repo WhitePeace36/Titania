@@ -275,6 +275,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         return 1;
     }
     if (errno != EAGAIN) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
+    if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
     op *x = new op{ o, ov, h, n, write, apc, tt_current() };
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
