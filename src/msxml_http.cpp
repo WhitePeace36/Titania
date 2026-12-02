@@ -155,16 +155,20 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
 
+    /* onreadystatechange: DISPID 0 as a method, no arguments, no result, LOCALE_SYSTEM_DEFAULT (as MSXML,
+     * checked by Wine's tests on Windows) */
+    static void fire(IDispatch *d)
+    {
+        DISPPARAMS p = {};
+        d->Invoke(0, GUID_NULL_, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, 1 /* DISPATCH_METHOD */, &p, NULL, NULL, NULL);
+    }
     /* a new readyState; the sink is called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
         IDispatch *d;
         { tt::ScopedLock l(mu); state = s; d = sink; if (d) d->AddRef(); }
         if (!d) return;
-        DISPPARAMS p = {};
-        VARIANT res; tt_VariantInit(&res);
-        d->Invoke(0, GUID_NULL_, 0, 1 /* DISPATCH_METHOD */, &p, &res, NULL, NULL);
-        tt_VariantClear(&res);
+        fire(d);
         d->Release();
     }
 
@@ -422,13 +426,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 d = sink; if (d) d->AddRef();
                 delivering++;
             }
-            if (d) {
-                DISPPARAMS p = {};
-                VARIANT res; tt_VariantInit(&res);
-                d->Invoke(0, GUID_NULL_, 0, 1 /* DISPATCH_METHOD */, &p, &res, NULL, NULL);
-                tt_VariantClear(&res);
-                d->Release();
-            }
+            if (d) { fire(d); d->Release(); }
             tt::ScopedLock l(mu);
             delivering--;
         }

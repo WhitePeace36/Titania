@@ -620,8 +620,9 @@ static void test_xml_decl(void)
 /* XMLHTTP / ServerXMLHTTP against tests/http_server.py (port from the command line) */
 static int sink_calls; static LONG sink_states[16]; static HRESULT sink_status_hr[16];
 static IXMLHTTPRequest *sink_req;
-static BSTR sink_reopen_url;
-static DWORD sink_owner; static LONG sink_wrong_thread;   /* callbacks only on the thread that sent */   /* set: the callback at readyState 3 starts a new request on the same object */
+static BSTR sink_reopen_url;   /* set: the callback at readyState 3 starts a new request on the same object */
+static DWORD sink_owner;        /* set: callbacks only on this thread (the one that sent) */
+static LONG sink_bad;           /* callbacks on another thread or with other arguments than MSXML's */
 static HRESULT WINAPI sink_qi(IDispatch *d, REFIID iid, void **out) { *out = d; return S_OK; }
 static ULONG WINAPI sink_ref(IDispatch *d) { return 1; }
 static HRESULT WINAPI sink_tic(IDispatch *d, UINT *n) { *n = 0; return S_OK; }
@@ -631,7 +632,9 @@ static HRESULT WINAPI sink_invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WOR
 {
     LONG st = -1;
     IXMLHTTPRequest_get_readyState(sink_req, &st);   /* calling back into the request from the callback */
-    if (sink_owner && GetCurrentThreadId() != sink_owner) InterlockedIncrement(&sink_wrong_thread);
+    if (sink_owner && GetCurrentThreadId() != sink_owner) InterlockedIncrement(&sink_bad);
+    /* MSXML calls it as Wine's tests recorded on Windows (bug: lcid 0 and a result VARIANT) */
+    if (l != LOCALE_SYSTEM_DEFAULT || f != DISPATCH_METHOD || res || e || a || !p || p->cArgs || p->rgvarg) InterlockedIncrement(&sink_bad);
     LONG status = -1;
     HRESULT shr = IXMLHTTPRequest_get_status(sink_req, &status);
     if (id == 0 && sink_calls < 16) { sink_states[sink_calls] = st; sink_status_hr[sink_calls] = shr; }
@@ -706,7 +709,7 @@ static void test_xmlhttp_async(const char *port)
     WaitForSingleObject(pt, INFINITE); CloseHandle(pt);
     CHECK(seen == 1 && sink_calls == 1);
     pump_until(&sink_calls, 4, 5000);
-    CHECK(sink_calls == 4 && sink_wrong_thread == 0);
+    CHECK(sink_calls == 4 && sink_bad == 0);
     sink_owner = 0;
     /* abort() cancels: no change is delivered after it, the object is reusable */
     sink_calls = 0;
@@ -868,7 +871,7 @@ static void test_xmlhttp(const char *port)
     CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == S_OK);
     CHECK(IXMLHTTPRequest_setRequestHeader(x, NULL, hv) == E_INVALIDARG);
     CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
-    CHECK(sink_calls == 4 && sink_states[1] == 2 && sink_states[2] == 3 && sink_states[3] == 4);
+    CHECK(sink_calls == 4 && sink_states[1] == 2 && sink_states[2] == 3 && sink_states[3] == 4 && sink_bad == 0);
     CHECK(IXMLHTTPRequest_put_onreadystatechange(x, NULL) == S_OK);
     CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 4);
     CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 200);
