@@ -153,6 +153,79 @@ bool tt_xp_explicit_sync(void);
 bool tt_xp_stats(void);
 int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
 
+/* ------------------------------------------------------------------ child windows of another process's window
+ * A child window E of this process whose parent P belongs to another process (SetParent or CreateWindow
+ * across processes: WebView2, CEF, Chromium hosts) has no surface of its own. Its process opens an embed
+ * channel to P's process (broker op HB_WINEMBED, one per E; the same framing as the presenter channel)
+ * and hands over what E shows; P's process puts it on a wl_subsurface of P's toplevel at E's place,
+ * clipped (wp_viewport) to P and its ancestors, and routes input over that rectangle back to E's
+ * process. Messages (tt_xp_msg):
+ *   E's process -> P's: XE_GEOM (id: visible, offset/stride: E's window origin relative to P's client
+ *     area (int32), w/h: its size); XP_BUFFER with XPB_SHM (a memfd of w x h pixels, stride, format: a
+ *     WL_SHM_FORMAT; GDI) or none; XP_PRESENT (id; offset/stride/w/h: the damage); XP_FREE; XE_CURSOR
+ *     (id: the IDC_ shape, 0 hidden); XE_FOCUS (id 1: a window under E has the keyboard focus, 0: not);
+ *     XE_CAPTURE (id 1/0: a window under E captured the mouse).
+ *   P's process -> E's: XP_RELEASE; XE_ORIGIN (offset/stride: P's client origin on the screen);
+ *     XE_MOUSE (id: the message, flags: its wParam, offset/stride: the point relative to E's window
+ *     origin; WM_MOUSEWHEEL/HWHEEL: the screen point); XE_LEAVE (the pointer left E);
+ *     XE_KEY (id: the message, modifier: wParam, point: lParam, stamp: the characters a key-down makes);
+ *     XE_KILLFOCUS (P's process took the keyboard focus back); XE_EXPOSE (E is visible again: send the
+ *     whole frame once more).
+ * Swapchains on E (vulkan.cpp) use the presenter channel to P's process with E's HWND: their frames go
+ * to the same subsurface (and GDI frames are held back while one presents there). */
+enum { XPB_SHM = 1u << 31 };   /* XP_BUFFER.flags */
+enum { XE_GEOM = 16, XE_CURSOR = 17, XE_FOCUS = 18, XE_CAPTURE = 19, XE_ORIGIN = 20, XE_MOUSE = 21, XE_LEAVE = 22, XE_KEY = 23, XE_KILLFOCUS = 24, XE_EXPOSE = 25 };
+/* E's process (user32.cpp, gdi.cpp): E's parent, place or visibility changed (parent: a window of another
+ * process, else the channel closes); E's GDI frame (false: E is not embedded); the screen origin of a
+ * foreign parent's client area (false: unknown); the pointer/keyboard state to pass on */
+void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible);
+bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, const RECT *damage);
+bool tt_xembed_origin(HWND parent, POINT *origin);
+pid_t tt_xembed_host(HWND e);              /* the process of an embedded E's parent, 0: E is not embedded */
+void tt_xembed_cursor(int idc);            /* while the pointer is over an embedded window of ours */
+void tt_xembed_focus(HWND e, HWND focus, bool on);   /* focus: the window under E that has it */
+void tt_xembed_capture(HWND e, bool on);
+bool tt_xembed_pointer_inside(void);
+/* user32.cpp, E's process, on the channel's native thread: input for windows under E */
+void tt_user_xembed_input(HWND e, const tt_xp_msg *m);
+void tt_user_xembed_killfocus(HWND e);
+/* user32.cpp, P's process (native thread): a window under an embedded child took the keyboard focus (focus)
+ * or gave it up (NULL); P's focus window is told */
+void tt_user_xembed_focus_changed(HWND parent, HWND focus);
+void tt_wl_set_cursor_shape(int idc);
+bool tt_wl_syncobj_available(void);   /* linux-drm-syncobj-v1 and linux-dmabuf are there */
+void tt_gdi_embed_reflush(HWND e);         /* gdi.cpp: present what is still pending (a buffer came back) */
+/* P's process: an embed channel (hbroker.cpp) */
+bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer);
+bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);   /* tt_xwin_info of an embedded child (its swapchains) */
+/* P's process (user32.cpp): where the child goes on the toplevel's surface. rel: E's window rectangle
+ * relative to P's client origin. top: the toplevel (its surface); pos: E's rectangle in surface pixels;
+ * vis: the part not clipped away by P and its ancestors, relative to pos (empty: hidden); origin: P's
+ * client origin on the screen. false: P is gone. */
+bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin);
+/* P's process: things that move embedded children: a window was moved, resized, shown or hidden (any of
+ * ours: its embedded descendants are placed again); mouse/key routing (true: it went to another process) */
+void tt_xembed_relayout(void);
+bool tt_xembed_route_mouse(HWND top, POINT screen, UINT msg, WPARAM wp, bool captured_here);
+bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc);
+void tt_xembed_pointer_left(void);
+bool tt_xembed_owns_child(HWND h);        /* h belongs to a process with a child embedded here */
+bool tt_xembed_take_focus(HWND focus);     /* SetFocus in P's process: an embedded child had it (it is told) */
+/* test hook: the pixel E's process last committed at a point of P's toplevel surface, through the
+ * embed (-1: none there); [1] frames committed on embeds of top, [2] shm/dmabuf frames */
+int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4]);
+
+/* wayland.cpp: the subsurface of an embedded child */
+struct tt_wl_embed;
+struct tt_wl_embed *tt_wl_embed_create(void);
+void tt_wl_embed_destroy(struct tt_wl_embed *e);
+/* placed on top's surface (pos/vis as tt_user_embed_geometry); true: visible but nothing attached (a
+ * frame is needed: XE_EXPOSE) */
+bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis);
+bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f);
+void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b);   /* b is being destroyed */
+struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data);
+
 /* ------------------------------------------------------------------ messages between processes
  * A thread that talks to another process's windows keeps one connection per process (asked from the
  * owner's handle broker, HB_WINMSG); the owner serves each connection on a native thread of its own
@@ -169,7 +242,8 @@ enum {
     XM_CALL = 6,     /* msg = XC_*: an operation on hwnd run on the window's thread (SetParent, SetWindowPos, ...) */
 };
 enum { XC_SETPARENT = 1, XC_SETWINDOWPOS = 2, XC_SHOWWINDOW = 3, XC_DESTROY = 4, XC_ENABLE = 5, XC_SETLONG = 6,
-       XC_CHILD_ADD = 7, XC_CHILD_REMOVE = 8 };
+       XC_CHILD_ADD = 7, XC_CHILD_REMOVE = 8,
+       XC_SETFOCUS = 9 };   /* only from the process whose window the target is embedded in (xembed) */
 enum { XMF_MEMFD = 1u << 31, XMF_TEXTLEN = 1u << 30 };
 enum { XMQ_RECURSIVE = 1, XMQ_MESSAGE_ONLY = 2 };
 struct tt_xm_hdr {

@@ -120,7 +120,7 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
     (void)a;
     tt_window *w = tt_window_get(info->hwnd);
 #ifdef __x86_64__
-    if (!w && tt_xwin_owner(info->hwnd, NULL)) {   /* another process's window: a headless surface, Titania's swapchains */
+    if ((!w && tt_xwin_owner(info->hwnd, NULL)) || (w && tt_xembed_host(info->hwnd))) {   /* another process's window, or ours embedded in one: a headless surface, Titania's swapchains */
         VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
         VkResult r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;

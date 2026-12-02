@@ -38,9 +38,11 @@ uint64_t tt_proc_start(pid_t pid);
 bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
+extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer);   /* xwindow.cpp */
+extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8 };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -161,10 +163,15 @@ bool serve(int c)
         break;
     case HB_WINPRESENT:   /* another process presents into one of our windows: the connection becomes its channel */
         if (fd >= 0) close(fd);
-        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path) && !tt_xembed_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return false; }
         if (!send_msg(c, r, -1)) return false;
         set_timeouts(c, 0);
         return tt_xwin_serve_present(c, m.handle);
+    case HB_WINEMBED:   /* the peer's window m.handle is a child of our window m.access: the connection becomes its embed channel */
+        if (fd >= 0) close(fd);
+        if (!tt_xembed_serve(-1, m.handle, m.access, cr.pid)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        if (!send_msg(c, r, -1)) return false;
+        return tt_xembed_serve(c, m.handle, m.access, cr.pid);
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
         if (!tt_xwin_msg_admit(c)) { r.status = 1816 /* ERROR_NOT_ENOUGH_QUOTA: too many connections of that peer */; break; }
@@ -220,7 +227,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * about one window waits 5 s, as the one listener may be busy with another client (failures there say
      * 1460: the window is there, try again). A process we just created may not listen yet: the handle
      * operations retry while it lives. */
-    bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG;
+    bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED;
     set_timeouts(s, win && (m.flags & 1) ? 200 : 5000);
     int tries = 0;
     while (connect(s, (sockaddr *)&a, al)) {
@@ -529,4 +536,13 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     close(s);
     if (!err) *out = r.handle;
     return err;
+}
+/* the embed channel for our window child, a child of another process's window parent (xembed.cpp), -1 on failure */
+int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent)
+{
+    hb_msg m = {}; m.op = HB_WINEMBED; m.handle = child; m.access = parent;
+    hb_msg r; int fd, s = -1;
+    int err = call(pid, m, -1, &r, &fd, &s);
+    if (fd >= 0) close(fd);
+    return err ? -1 : s;
 }

@@ -7,6 +7,7 @@
  * so a stale handle never aliases a reused slot. One recursive lock serialises GDI.
  */
 #include "gdi.h"
+#include "xwindow.h"
 #include <math.h>
 #include <limits.h>
 #include <sys/mman.h>
@@ -2150,8 +2151,12 @@ static void flush_surface(surface_entry &e)
     if (!e.has_pending) return;
     e.has_pending = false;
     tt_window *top = tt_window_get(e.top);
-    if (!top || !top->wl) return;
+    if (!top) return;
     gdi_bitmap *b = e.bmp;
+    if (!top->wl) {   /* a child of another process's window: its frames go there (xembed.cpp) */
+        tt_xembed_present(top->hwnd, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &e.pending);
+        return;
+    }
     if (tt_debug > 1) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", top->hwnd, b->w, b->h, (long)e.pending.left, (long)e.pending.top, (long)e.pending.right, (long)e.pending.bottom);
     tt_wl_present_surface(top->wl, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &e.pending);
 }
@@ -2170,6 +2175,13 @@ static void present(gdi_dc *dc)
         flush_surface(e);
         return;
     }
+}
+/* xembed.cpp (a native thread): a buffer came back to an embedded child with frames still pending */
+void tt_gdi_embed_reflush(HWND e)
+{
+    gdi_guard g;
+    for (surface_entry &x : surfaces)
+        if (x.top == e) { gdi_bitmap *b = x.bmp; tt_xembed_present(e, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, NULL); return; }
 }
 void tt_gdi_flush(void)
 {

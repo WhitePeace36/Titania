@@ -1396,6 +1396,10 @@ enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED 
 static BOOL destroy_window(tt_window *w, destroy_how how);
 static WINAPI BOOL tt_DestroyWindow(HWND h);
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
+static void embed_sync(tt_window *w);
+static bool foreign_parent_origin(const tt_window *w, LONG *x, LONG *y);
+static WINAPI HWND tt_GetDesktopWindow(void);
+static void xwatch_parent(pid_t pid);
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -1408,6 +1412,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         cls = find_class(cls_name, unicode);
     }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
+    /* a child of no window (a stale handle) fails as on Windows; another process's window is a parent too */
+    if (tt_is_child_style(style) && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
+    }
     pthread_mutex_lock(&win_lock);
     int idx = -1;
     HWND hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);   /* unique in the session */
@@ -1504,6 +1512,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     if (!(tt_is_child_style(style)) && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
     send_size_move(w);
+    if (tt_is_child_style(style) && parent && !tt_window_get(parent) && tt_xwin_owner(parent, NULL)) {   /* created into another process's window */
+        xcall(parent, XC_CHILD_ADD, (uint64_t)(uintptr_t)w->hwnd, 0, 0, 0, NULL, false);
+        if (pid_t pp = tt_xwin_owner(parent, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
+        embed_sync(w);
+    }
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
     return w->hwnd;
@@ -1812,6 +1825,7 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
     hotkeys_window_destroyed(h);
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
+    if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
@@ -1856,12 +1870,14 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
     bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay && !w->wl_popup;
     if (show && !was && !(tt_is_child(w)) && activate) {
         HWND prev = active_hwnd;
+        if (focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
         active_hwnd = h; focus_hwnd = h;
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
         call_wndproc(w, WM_ACTIVATE, 1, (LPARAM)prev);
         call_wndproc(w, WM_SETFOCUS, (WPARAM)prev, 0);
     }
+    if (show != was) { embed_sync(w); tt_xembed_relayout(); }
     return was;
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
@@ -1946,6 +1962,7 @@ static void xwatch_parent(pid_t pid);
  * thread re-parents it (another process's window: asked through its owner), and the new parent's
  * process learns of its child there (XC_CHILD_ADD: EnumChildWindows, FindWindowEx, destruction with
  * the parent) */
+static void embed_sync(tt_window *w);
 static WINAPI HWND tt_SetParent(HWND h, HWND p)
 {
     tt_window *w = tt_window_get(h);
@@ -1974,6 +1991,7 @@ static WINAPI HWND tt_SetParent(HWND h, HWND p)
             xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
             if (pid_t pp = tt_xwin_owner(p, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         }
+        embed_sync(w);   /* its pixels and input go to the new parent's process, or come back */
     }
     return o ? o : tt_GetDesktopWindow();   /* a top-level window's parent is the desktop */
 }
@@ -2276,6 +2294,7 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
     if (!w) { if (foreign(h, &xi)) { *r = xi.window; return TRUE; } tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     *r = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(r, x, y); }   /* every ancestor, like ClientToScreen */
+    else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(r, x, y); }   /* an embedded child */
     return TRUE;
 }
 static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
@@ -2289,10 +2308,21 @@ static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
     *r = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
     return TRUE;
 }
+/* a child whose parent is another process's window (embedded): that parent's client origin on the screen,
+ * as the parent's process told it (xembed.cpp); without it the rectangles stay parent-relative */
+static bool foreign_parent_origin(const tt_window *w, LONG *x, LONG *y)
+{
+    POINT o;
+    if (!w->parent || !tt_is_child(w) || tt_window_get(w->parent) || !tt_xembed_origin(w->parent, &o)) return false;
+    *x += o.x; *y += o.y;
+    return true;
+}
 static void client_origin(tt_window *w, LONG *x, LONG *y)
 {
     *x = w->rect.left + w->client.left; *y = w->rect.top + w->client.top;
-    for (tt_window *p = tt_window_get(w->parent); p; p = tt_window_get(p->parent)) { *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; }
+    tt_window *last = w;
+    for (tt_window *p = tt_window_get(w->parent); p; p = tt_window_get(p->parent)) { *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; last = p; }
+    foreign_parent_origin(last, x, y);
 }
 static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
 {
@@ -2311,6 +2341,7 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized; i->unicode = w->proc_unicode;
     i->window = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&i->window, x, y); }
+    else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&i->window, x, y); }
     LONG x, y; client_origin(w, &x, &y);
     i->client = (RECT){ x, y, x + (w->client.right - w->client.left), y + (w->client.bottom - w->client.top) };
     i->parent = (uint32_t)(uintptr_t)w->parent; i->owner = (uint32_t)(uintptr_t)w->owner;
@@ -2390,6 +2421,8 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
         w->needs_ncpaint = true;
         if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
     }
+    embed_sync(w);
+    tt_xembed_relayout();   /* children of other processes embedded under it move along */
     return TRUE;
 }
 void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); }
@@ -2416,12 +2449,27 @@ static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_SetActiveWindow(HWND h) { HWND o = active_hwnd; active_hwnd = h; return o; }
 static WINAPI HWND tt_GetFocus(void) { return focus_hwnd; }
+static HWND embed_root(tt_window *w);
 static WINAPI HWND tt_SetFocus(HWND h)
 {
     HWND o = focus_hwnd;
     if (o == h) return o;
     tt_window *ow = tt_window_get(o), *nw = tt_window_get(h);
+    /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
+     * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */
+    if (h && !nw && tt_xembed_owns_child(h)) {
+        if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
+        focus_hwnd = h;
+        if (ow) send_message(o, WM_KILLFOCUS, (WPARAM)h, 0);
+        return o;
+    }
     focus_hwnd = h;
+    if (o && !ow) tt_xembed_take_focus(o);   /* a child of another process embedded here had it: it is told */
+    {   /* a window under a child embedded in another process's window: that process routes the keys here */
+        HWND oe = embed_root(ow), ne = embed_root(nw);
+        if (oe && oe != ne) tt_xembed_focus(oe, NULL, false);
+        if (ne) tt_xembed_focus(ne, h, true);
+    }
     if (ow) send_message(o, WM_KILLFOCUS, (WPARAM)h, 0);
     tt_imm_focus_changed(ow ? o : NULL, nw ? h : NULL);   /* WM_IME_SETCONTEXT, text input follows the focus */
     if (nw) send_message(h, WM_SETFOCUS, (WPARAM)o, 0);
@@ -2429,8 +2477,14 @@ static WINAPI HWND tt_SetFocus(HWND h)
 }
 static HWND set_capture(HWND h);
 /* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
-static WINAPI HWND tt_SetCapture(HWND h) { return set_capture(tt_window_get(h) ? h : NULL); }
-static WINAPI BOOL tt_ReleaseCapture(void) { set_capture(NULL); return TRUE; }
+static void embed_capture_note(HWND o)
+{
+    HWND oe = embed_root(tt_window_get(o)), ne = embed_root(tt_window_get(capture_hwnd));
+    if (oe && oe != ne) tt_xembed_capture(oe, false);
+    if (ne && ne != oe) tt_xembed_capture(ne, true);
+}
+static WINAPI HWND tt_SetCapture(HWND h) { HWND o = capture_hwnd; HWND r = set_capture(tt_window_get(h) ? h : NULL); embed_capture_note(o); return r; }
+static WINAPI BOOL tt_ReleaseCapture(void) { HWND o = capture_hwnd; set_capture(NULL); embed_capture_note(o); return TRUE; }
 static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
 /* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
  * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the
@@ -3171,6 +3225,8 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
 static WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
 static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e);
 static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode);
+static WINAPI HWND tt_SetFocus(HWND h);
+static HWND embed_root(tt_window *w);
 static LRESULT xc_run(tt_sent *s)
 {
     switch (s->msg) {
@@ -3182,6 +3238,7 @@ static LRESULT xc_run(tt_sent *s)
     case XC_ENABLE: return tt_EnableWindow(s->hwnd, (BOOL)s->w);
     case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true);
     case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, DESTROY_CALL) : 0; }
+    case XC_SETFOCUS: return (LRESULT)tt_SetFocus(s->hwnd);
     }
     return 0;
 }
@@ -3245,7 +3302,12 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         if (q->op == XM_CALL) {
             if (n) break;
             if (q->msg == XC_CHILD_ADD || q->msg == XC_CHILD_REMOVE) { xchild_note(h, (HWND)(uintptr_t)q->wp, q->msg == XC_CHILD_ADD); return; }
-            if (q->msg < XC_SETPARENT || q->msg > XC_SETLONG) break;
+            if ((q->msg < XC_SETPARENT || q->msg > XC_SETLONG) && q->msg != XC_SETFOCUS) break;
+            /* SetFocus on our window only from the process it is embedded in (their input is shared) */
+            if (q->msg == XC_SETFOCUS) {
+                HWND root = embed_root(w);
+                if (!root || !peer || tt_xembed_host(root) != peer || !w->visible || !w->enabled) { r->status = ERROR_ACCESS_DENIED; return; }
+            }
             if (q->msg == XC_SETLONG && xc_setlong_denied(w, (int)(int32_t)q->wp)) { r->status = ERROR_ACCESS_DENIED; return; }
             /* DestroyWindow refuses another process's window; the one exception is a parent's process
              * destroying its children in this one (destroy_window): only that process may ask */
@@ -4006,6 +4068,14 @@ static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
 }
 /* test hook: explicit sync of swapchains on other processes' windows (vulkan.cpp, tt_xp_test) */
 static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? tt_xp_test(h, what) : -1; }
+/* test hook: what another process's embedded child shows at a point of top's surface (tt_xembed_test) */
+static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out)
+{
+    if (!test_hooks_on()) return -3;
+    uint64_t o[4]; int64_t r = tt_xembed_test(top, x, y, o);
+    if (out) memcpy(out, o, sizeof o);
+    return r;
+}
 /* test hooks: linux-dmabuf feedback (wayland.cpp) and the presenter's choice of modifiers (xwindow.cpp).
  *   what 0: a feedback of two tranches (a: scan-out, b: the rest; indices, counts in bytes) over
  *           `table` (size bytes) -> the pairs in out (tt_dmabuf_fmt[max]), their number
@@ -4889,6 +4959,8 @@ static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool 
     if (!w || raw_nolegacy(raw_kbd_rt)) return;
     bool alt = key_state[0x12] & 0x80;
     LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
+    UINT km = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
+    if (tt_xembed_route_key(focus_hwnd, km, generic_vk(vk), lp, xc)) return;   /* the focus is in a child of another process */
     queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), generic_vk(vk), lp, false, xc);
 }
 static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was)
@@ -5124,6 +5196,7 @@ static void post_mouse(tt_window *w, UINT msg, WPARAM extra)
 {
     if (raw_nolegacy(raw_mouse_rt)) return;
     tt_window *t = tt_window_get(capture_hwnd);
+    if (w && tt_xembed_route_mouse(w->hwnd, cursor_pos, msg, mouse_keys() | extra, t != NULL)) return;   /* over a child of another process */
     bool hw = !t;
     if (!t) t = w ? deepest_child(w, cursor_pos) : NULL;
     if (!t) return;
@@ -5139,7 +5212,7 @@ static void track_pointer_left(void);
 void tt_user_on_pointer_enter(tt_window *w, bool entered)
 {
     pointer_window = entered ? w : NULL;
-    if (!entered) track_pointer_left();                  /* WM_MOUSELEAVE only for TrackMouseEvent(TME_LEAVE) */
+    if (!entered) { track_pointer_left(); tt_xembed_pointer_left(); }                  /* WM_MOUSELEAVE only for TrackMouseEvent(TME_LEAVE) */
 }
 static void surface_origin(tt_window *w, LONG *x, LONG *y) { RECT r; tt_window_surface_rect(w, &r); *x = r.left; *y = r.top; }
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
@@ -5198,6 +5271,8 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
     note_input();
     if (!horizontal) tt_dinput_mouse_wheel(value120);
     if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
+    if (w && !raw_nolegacy(raw_mouse_rt) && tt_xembed_route_mouse(w->hwnd, cursor_pos, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
+                                                                  mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), false)) return;
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
     if (!t || raw_nolegacy(raw_mouse_rt)) return;
     LPARAM lp = (LPARAM)(((cursor_pos.y & 0xFFFF) << 16) | (cursor_pos.x & 0xFFFF));   /* wheel uses screen coords */
@@ -5465,6 +5540,8 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
 {
     HCURSOR o = current_cursor;
     current_cursor = c;
+    if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
+        tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
     /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor */
     static HCURSOR applied = (HCURSOR)(intptr_t)-1;
     static bool applied_visible;
@@ -7493,6 +7570,122 @@ HWND tt_user_window_at(tt_window *top, double sx, double sy, POINT *screen)
     tt_window *w = deepest_child(top, pt);
     return w ? w->hwnd : top->hwnd;
 }
+/* ------------------------------------------------------------------ children embedded across processes (xembed.cpp, xwindow.cpp) */
+/* the window under which w sits in another process's window: its topmost local ancestor whose parent is
+ * another process's (w itself possibly), NULL when w is not embedded */
+static HWND embed_root(tt_window *w)
+{
+    for (int d = 0; w && d < 64; d++) {
+        if (!tt_is_child(w) || !w->parent) return NULL;
+        tt_window *p = tt_window_get(w->parent);
+        if (!p) return w->parent != HWND_MESSAGE && tt_xembed_host(w->hwnd) ? w->hwnd : NULL;
+        w = p;
+    }
+    return NULL;
+}
+/* the child's side: its place relative to the parent's client area and its visibility go to the
+ * parent's process (a parent of our own or none: the channel closes) */
+static void embed_sync(tt_window *w)
+{
+    if (!w) return;
+    bool foreign_parent = tt_is_child(w) && w->parent && w->parent != HWND_MESSAGE && !w->destroyed && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
+    if (!foreign_parent && !tt_xembed_host(w->hwnd)) return;
+    tt_xembed_update(w->hwnd, foreign_parent ? w->parent : NULL, w->rect, w->visible && !w->no_redraw);
+}
+/* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
+bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin)
+{
+    tt::ScopedLock l(win_lock);
+    tt_window *p = tt_window_get(parent);
+    if (!p || p->destroyed) return false;
+    LONG cx, cy; client_origin(p, &cx, &cy);
+    *origin = { cx, cy };
+    tt_window *t = p;
+    for (int d = 0; d < 64 && tt_is_child(t) && tt_window_get(t->parent); d++) t = tt_window_get(t->parent);
+    *top = t->hwnd;
+    RECT sr; tt_window_surface_rect(t, &sr);
+    RECT win = { cx + rel.left, cy + rel.top, cx + rel.right, cy + rel.bottom };
+    RECT clip = { std::max(sr.left, win.left), std::max(sr.top, win.top), std::min(sr.right, win.right), std::min(sr.bottom, win.bottom) };
+    /* inside the client area of the parent and of every ancestor up to the toplevel, as a local child is */
+    for (tt_window *a = p; a; a = tt_is_child(a) ? tt_window_get(a->parent) : NULL) {
+        LONG ax, ay; client_origin(a, &ax, &ay);
+        clip.left = std::max(clip.left, ax); clip.top = std::max(clip.top, ay);
+        clip.right = std::min(clip.right, ax + (LONG)client_w(a)); clip.bottom = std::min(clip.bottom, ay + (LONG)client_h(a));
+        if (!tt_is_child(a)) break;
+    }
+    *pos = { win.left - sr.left, win.top - sr.top, win.right - sr.left, win.bottom - sr.top };
+    if (!visible || !shown_on_screen(p) || clip.right <= clip.left || clip.bottom <= clip.top) *vis = {};
+    else *vis = { clip.left - win.left, clip.top - win.top, clip.right - win.left, clip.bottom - win.top };
+    return true;
+}
+/* the child's side, on the embed channel's native thread: input the parent's process routed to E */
+void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
+{
+    tt_window *e = tt_window_get(eh);
+    if (!e || e->destroyed) return;
+    note_input();
+    if (m->op == XE_LEAVE) { track_pointer_left(); return; }
+    if (m->op == XE_KEY) {
+        UINT msg = m->id;
+        if (msg < 0x0100 || msg > 0x0109) return;   /* key messages only */
+        WPARAM wp = (WPARAM)m->modifier; LPARAM lp = (LPARAM)(int64_t)m->point;
+        tt_window *f = tt_window_get(focus_hwnd);
+        if (!f || embed_root(f) != eh) f = e;   /* the focus under E, else E */
+        uint8_t vk = (uint8_t)wp;
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) set_key_state(vk, true);
+        else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) set_key_state(vk, false);
+        queue_input(f->thread, f->hwnd, msg, wp, lp, false, m->stamp);
+        return;
+    }
+    UINT msg = m->id;
+    if (msg < WM_MOUSEMOVE || msg > 0x020E) return;
+    WPARAM wp = (WPARAM)m->flags;
+    static const struct { WPARAM mk; uint8_t vk; } bt[] = { { 1, 1 }, { 2, 2 }, { 0x10, 4 }, { 0x20, 5 }, { 0x40, 6 } };
+    for (auto &b : bt) { if (wp & b.mk) key_state[b.vk] |= 0x80; else key_state[b.vk] &= ~0x80; }
+    bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
+    LONG ox, oy; client_origin(e, &ox, &oy);
+    ox -= e->client.left; oy -= e->client.top;   /* E's window origin on the screen */
+    POINT pt = wheel ? POINT{ (int32_t)m->offset, (int32_t)m->stride } : POINT{ ox + (int32_t)m->offset, oy + (int32_t)m->stride };
+    cursor_pos = pt; vcur_x = pt.x; vcur_y = pt.y;
+    if (wheel) {   /* to the focus under E, else the window under the pointer */
+        tt_window *t = tt_window_get(focus_hwnd);
+        if (!t || embed_root(t) != eh) t = deepest_child(e, pt);
+        queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)));
+        return;
+    }
+    tt_window *t = tt_window_get(capture_hwnd);
+    if (!t) t = deepest_child(e, pt);
+    LONG cx, cy; client_origin(t, &cx, &cy);
+    queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true);
+    if (msg == WM_MOUSEMOVE) track_motion();
+}
+/* the parent's process took the keyboard focus back: the focus under E goes (on its thread) */
+static void xembed_killfocus_run(void *arg)
+{
+    HWND eh = (HWND)arg;
+    if (embed_root(tt_window_get(focus_hwnd)) == eh) tt_SetFocus(NULL);
+}
+void tt_user_xembed_killfocus(HWND eh)
+{
+    tt_window *f = tt_window_get(focus_hwnd);
+    if (f && embed_root(f) == eh) tt_post_thread_call(f->thread, xembed_killfocus_run, (void *)eh);
+}
+/* the parent's side: a window under an embedded child took the focus (GetFocus returns it, as with the
+ * input queues Windows attaches for parent and child threads), or gave it up */
+static void xembed_focus_run(void *arg)
+{
+    HWND f = (HWND)arg, o = focus_hwnd;
+    if (f) {
+        if (o == f) return;
+        focus_hwnd = f;
+        if (tt_window_get(o)) send_message(o, WM_KILLFOCUS, (WPARAM)f, 0);
+    } else if (o && !tt_window_get(o)) focus_hwnd = NULL;
+}
+void tt_user_xembed_focus_changed(HWND parent, HWND focus)
+{
+    tt_window *p = tt_window_get(parent);
+    if (p) tt_post_thread_call(p->thread, xembed_focus_run, (void *)focus);
+}
 static void retarget(MSG *m, tt_window *w)
 {
     LONG ox, oy; client_origin(w, &ox, &oy);
@@ -7631,7 +7824,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaDmabufTest))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
