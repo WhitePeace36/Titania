@@ -1,0 +1,27 @@
+#include <winver.h>
+/* tests/vcredist_fake.c as the WebView2 standalone installer: the version resource of EdgeUpdate's metainstaller
+ * (MicrosoftEdgeWebView2RuntimeInstallerX64.exe, 2026: EdgeUpdate 1.3.319.41), which the webview2 entry checks */
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,3,319,41
+PRODUCTVERSION 1,3,319,41
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Titania test"
+      VALUE "FileDescription", "Titania test stand-in for Microsoft Edge Update Setup"
+      VALUE "FileVersion", "1.3.319.41"
+      VALUE "InternalName", "Microsoft Edge Update Setup"
+      VALUE "OriginalFilename", "MicrosoftEdgeUpdateSetup.exe"
+      VALUE "ProductName", "Microsoft Edge Update"
+      VALUE "ProductVersion", "1.3.319.41"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

@@ -897,7 +897,7 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
   replaces the roots for the tests' fixtures, only with `TITANIA_TEST_HOOKS=1`. The signer's O and CN
   must equal the entry's signer exactly and its certificate must list code signing in its extended key
   usage; an unpinned entry has a version floor (`min_version`), for a download and a cached file alike. curl runs with `-q` (no `~/.curlrc`),
-  `--url`, at most 5 https redirects and 300 MiB, `file:` only for an overridden URL.
+  `--url`, at most 5 https redirects and the entry's size limit (300 MiB; `webview2` 1 GiB), `file:` only for an overridden URL.
 - *Install*: `titania <installer> <args>` in the prefix with `TITANIA_VCREDIST=0`, x64 then x86, run
   from a private copy (`C:\windows\temp\titania-redist.*`) made from one read of the cached file and
   verified again (SHA-256 and signature), so a cache file replaced after its check does not run (the
@@ -1025,7 +1025,7 @@ it would wait for the prefix lock the install holds).
 | `physx` | NVIDIA PhysX System Software 9.14.0702: PhysXLoader 2.8.4.9 and the engines 2.7.1-2.8.4 (PhysX 2.x games) | `us.download.nvidia.com/Windows/9.14.0702/PhysX-9.14.0702-SystemSoftware.msi`, pinned; NVIDIA Corporation under VeriSign Class 3 Public Primary CA - G5 (compiled in from Microsoft's root list) | `Program Files (x86)\NVIDIA Corporation\PhysX\Common\PhysXLoader{,64}.dll`; `physxloader`, `physxdevice`, `physxupdateloader` (and their `64` names) |
 | `physxlegacy` | PhysX System Software Legacy 9.13.0604: the AGEIA engines 2.3.1-2.8.0 | `.../9.13.0604/PhysX-9.13.0604-SystemSoftware-Legacy.msi`, pinned; the same signer and root | on request only |
 | `xna40` | Microsoft XNA Framework Redistributable 4.0 (4.0.20823.0) | `download.microsoft.com/.../xnafx40_redist.msi`, pinned; Root 2011 | `Software\Microsoft\XNA\Framework\v4.0` `Installed`=1; on request; `needs` `dotnet48` |
-| `webview2` | Microsoft Edge WebView2 Runtime (Evergreen), x64 (serves 32-bit hosts too) | `go.microsoft.com/fwlink/?linkid=2124701` (the standalone EdgeUpdate installer, unpinned: re-checked against where the link leads after a week, EdgeUpdate 1.3.0.0 or newer); Root 2011 | `EdgeUpdate\Clients\{F3017226-...}` `pv` and `ClientState\{F3017226-...}` (32-bit view, `CHK_REGSZ`/`CHK_KEY`); key trigger: WebView2Loader opening `ClientState\{F3017226-...}` |
+| `webview2` | Microsoft Edge WebView2 Runtime (Evergreen), x64 (serves 32-bit hosts too) | `go.microsoft.com/fwlink/?linkid=2124701` (the standalone EdgeUpdate installer, unpinned: re-checked against where the link leads after a week, EdgeUpdate 1.3.300 or newer and below 1.4, ProductName `Microsoft Edge Update`, OriginalFilename `MicrosoftEdgeUpdateSetup.exe`; waits for a program's own `MicrosoftEdge*` installer running in the prefix); Root 2011 | `EdgeUpdate\Clients\{F3017226-...}` `pv` and `ClientState\{F3017226-...}` (32-bit view, `CHK_REGSZ`/`CHK_KEY`); key trigger: WebView2Loader opening `ClientState\{F3017226-...}` |
 
 PhysX 9.14 is the last System Software that is a Windows Installer package (later ones, up to 9.23.1019, use
 NVIDIA's own installer with its services); both packages are one 32-bit package with the 32- and 64-bit loaders

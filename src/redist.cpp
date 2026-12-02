@@ -65,6 +65,8 @@
 #include <vector>
 
 extern char **environ;
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
 long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
                                 char *subject, size_t subject_size, char *org, char *cn);
 
@@ -237,12 +239,13 @@ std::string sha256_file(const std::string &path)
     return s;
 }
 
-/* the FileVersion of a PE file's VS_FIXEDFILEINFO ("14.44.35211.0"); "" when it has none */
-std::string pe_version(const std::string &path)
+/* a PE file's VS_VERSIONINFO block (from its VS_FIXEDFILEINFO signature back to the block's start, to its
+ * end), empty when it has none */
+std::vector<uint8_t> pe_version_info(const std::string &path)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return "";
-    std::string r;
+    if (fd < 0) return {};
+    std::vector<uint8_t> r;
     uint8_t h[4096];
     ssize_t n = pread(fd, h, sizeof h, 0);
     auto u16 = [&](size_t o) { return (uint32_t)(h[o] | h[o + 1] << 8); };
@@ -292,10 +295,13 @@ std::string pe_version(const std::string &path)
                     d.resize(raw);
                     if (pread(fd, d.data(), raw, off) != (ssize_t)raw) break;
                 }
-                for (size_t o = 0; o + 52 <= d.size(); o += 4) {
+                /* VS_VERSIONINFO: wLength, wValueLength, wType, L"VS_VERSION_INFO" padded to 40 bytes, then the
+                 * VS_FIXEDFILEINFO (signature 0xFEEF04BD) */
+                for (size_t o = 40; o + 52 <= d.size(); o += 4) {
                     if (d[o] != 0xBD || d[o + 1] != 0x04 || d[o + 2] != 0xEF || d[o + 3] != 0xFE) continue;
-                    auto w = [&](size_t q) { return (unsigned)(d[q] | d[q + 1] << 8); };
-                    r = std::to_string(w(o + 10)) + "." + std::to_string(w(o + 8)) + "." + std::to_string(w(o + 14)) + "." + std::to_string(w(o + 12));
+                    size_t len = d[o - 40] | d[o - 39] << 8;
+                    if (len < 92 || o - 40 + len > d.size()) len = d.size() - (o - 40);
+                    r.assign(d.begin() + (ptrdiff_t)(o - 40), d.begin() + (ptrdiff_t)(o - 40 + len));
                     break;
                 }
                 break;
@@ -304,6 +310,53 @@ std::string pe_version(const std::string &path)
     }
     close(fd);
     return r;
+}
+/* the FileVersion of a PE file's VS_FIXEDFILEINFO ("14.44.35211.0"); "" when it has none */
+std::string pe_version(const std::string &path)
+{
+    std::vector<uint8_t> d = pe_version_info(path);
+    if (d.size() < 92) return "";
+    auto w = [&](size_t q) { return (unsigned)(d[q] | d[q + 1] << 8); };
+    return std::to_string(w(50)) + "." + std::to_string(w(48)) + "." + std::to_string(w(54)) + "." + std::to_string(w(52));
+}
+/* a string of a PE file's version resource ("ProductName"), from any of its string tables, as UTF-8 (ASCII
+ * only; others become '?'); "" when it has none. Every length is checked against its parent block. */
+std::string pe_version_string(const std::string &path, const char *key)
+{
+    std::vector<uint8_t> d = pe_version_info(path);
+    auto w = [&](size_t q) { return (size_t)(d[q] | d[q + 1] << 8); };
+    struct Node { size_t at, end, value, vlen, kids; bool text; };
+    /* the block at `at` inside [at, lim): its key compared with k (ASCII, case-insensitive) */
+    auto node = [&](size_t at, size_t lim, Node &n, const char *k) {
+        if (at + 6 > lim) return false;
+        size_t len = w(at);
+        if (len < 6 || at + len > lim) return false;
+        n.at = at; n.end = at + len; n.vlen = w(at + 2); n.text = w(at + 4) == 1;
+        bool eq = true; size_t q = at + 6, i = 0;
+        for (; q + 1 < n.end && w(q); q += 2) {
+            if (!k || !k[i] || w(q) >= 0x80 || tolower((int)w(q)) != tolower((unsigned char)k[i])) eq = false;
+            if (k && k[i]) i++;   /* never past k's end */
+        }
+        if (k && k[i]) eq = false;
+        q += 2;
+        n.value = at + ((q - at + 3) & ~(size_t)3);
+        size_t vb = n.text ? n.vlen * 2 : n.vlen;
+        n.kids = std::min(n.end, at + ((n.value + vb - at + 3) & ~(size_t)3));
+        return !k || eq;
+    };
+    Node root, sfi, tab, str;
+    if (d.size() < 92 || !node(0, d.size(), root, nullptr)) return "";
+    for (size_t a = root.kids; a < root.end && node(a, root.end, sfi, nullptr); a += (w(a) + 3) & ~(size_t)3) {
+        if (!node(a, root.end, sfi, "StringFileInfo")) continue;
+        for (size_t b = sfi.kids; b < sfi.end && node(b, sfi.end, tab, nullptr); b += (w(b) + 3) & ~(size_t)3)
+            for (size_t c = tab.kids; c < tab.end && node(c, tab.end, str, nullptr); c += (w(c) + 3) & ~(size_t)3) {
+                if (!node(c, tab.end, str, key)) continue;
+                std::string r;
+                for (size_t q = str.value; q + 1 < str.end && w(q) && r.size() < str.vlen; q += 2) r += w(q) < 0x80 ? (char)w(q) : '?';
+                return r;
+            }
+    }
+    return "";
 }
 /* "14.44.35211.0" vs "v14.40.33810.00": <0, 0, >0 */
 int version_cmp(const std::string &a, const std::string &b)
@@ -549,6 +602,18 @@ struct Entry {
                                              a program looks for the runtime with: opening one that is not there
                                              starts the install in the background, as a running program's
                                              LoadLibrary of a trigger DLL does */
+    unsigned max_mib = 0;   /* the largest download in MiB; 0: DEFAULT_MAX_MIB (review 79 F1: WebView2's installer grows
+                               with every Edge release and was at 281 MiB in 2026) */
+    /* review 79 F2: what an unpinned installer ("latest" link) must be besides Microsoft-signed and at least
+     * min_version, so that another Microsoft-signed program behind the link is refused */
+    const char *below_version = nullptr;   /* its version is lower than this one (a major.minor bound) */
+    const char *product_name = nullptr;    /* its version resource's ProductName, exactly */
+    const char *original_filename = nullptr;   /* and OriginalFilename (case-insensitive) */
+    /* review 79 F4: the vendor's own installer processes (lowercase image-name prefixes, space separated): a program
+     * often runs its own bootstrapper (MicrosoftEdgeWebview2Setup.exe). While one runs in the prefix, the trigger
+     * starts nothing and a job waits for it; the runtime there afterwards counts whatever the installer's exit code
+     * (EdgeUpdate reports a concurrent install as an error) */
+    const char *own_installers = nullptr;
 };
 
 const Entry ENTRIES[] = {
@@ -682,7 +747,9 @@ const Entry ENTRIES[] = {
       "xna40", "redist-xna40", "XNA games cannot run without it", "titania --install-redist xna40", nullptr, false, nullptr, nullptr, nullptr, "dotnet48" },
     /* Microsoft Edge WebView2 Runtime (Evergreen): the official standalone installer, an EdgeUpdate metainstaller
      * (32-bit, Microsoft-signed) behind Microsoft's link to the current build; the link names no checksum, so the
-     * cached installer is re-checked against the link's target after a week and must be EdgeUpdate 1.3.x or newer.
+     * cached installer is re-checked against the link's target after a week and must be EdgeUpdate 1.3.300 or newer
+     * within 1.3 (the 2026 generation; 1.3.319.41 tested), ProductName "Microsoft Edge Update", OriginalFilename
+     * MicrosoftEdgeUpdateSetup.exe.
      * It installs EdgeUpdate and, through it, the x64 runtime per machine (it serves 32-bit programs too), which
      * writes what WebView2Loader looks for (EdgeUpdate\Clients and ClientState\{F3017226-...} in the 32-bit view).
      * EdgeUpdate's update service and scheduled tasks do not run here: no automatic updates. A program asking
@@ -693,8 +760,9 @@ const Entry ENTRIES[] = {
       { { CHK_REGSZ, "software\\microsoft\\edgeupdate\\clients\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", "pv" },
         { CHK_KEY, "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", nullptr } },
       "webview2-standalone", "redist-webview2", "Programs that need WebView2 report that the runtime is missing",
-      "titania --install-redist webview2", "1.3.0.0", false, nullptr, nullptr, nullptr, nullptr, true,
-      "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}" },
+      "titania --install-redist webview2", "1.3.300.0", false, nullptr, nullptr, nullptr, nullptr, true,
+      "software\\microsoft\\edgeupdate\\clientstate\\{f3017226-fe2a-4295-8bdf-00c3a9a7e4c5}", 1024,
+      "1.4", "Microsoft Edge Update", "MicrosoftEdgeUpdateSetup.exe", "microsoftedge" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -805,16 +873,66 @@ std::string url_sha256(const std::string &url)
     }
     return "";
 }
+constexpr unsigned DEFAULT_MAX_MIB = 300;
+/* the entry's download limit in bytes; TITANIA_REDIST_TEST_MIB (bytes per "MiB", only with TITANIA_TEST_HOOKS=1)
+ * scales it down for the tests' small fixtures */
+unsigned long long max_bytes(const Entry &e)
+{
+    unsigned long long unit = 1048576;
+    if (const char *t = test_hooks() ? getenv("TITANIA_REDIST_TEST_MIB") : nullptr) if (atoll(t) > 0) unit = (unsigned long long)atoll(t);
+    return (e.max_mib ? e.max_mib : DEFAULT_MAX_MIB) * unit;
+}
+std::string max_text(const Entry &e) { return std::to_string(e.max_mib ? e.max_mib : DEFAULT_MAX_MIB) + " MiB"; }
 /* review 73a F6: -q first (no ~/.curlrc: insecure, netrc, proxies, headers), file: only for an overridden
- * URL, at most 5 redirects (https only) and 300 MiB; the URL goes through --url (one beginning with "-" is
- * not an option) */
-std::vector<std::string> curl_base(bool allow_file)
+ * URL, at most 5 redirects (https only) and the entry's size limit; the URL goes through --url (one beginning
+ * with "-" is not an option) */
+std::vector<std::string> curl_base(const Entry &e, bool allow_file)
 {
     return { "curl", "-q", "-fL", "--proto", allow_file ? "=https,file" : "=https", "--proto-redir", "=https", "--max-redirs", "5",
-             "--max-filesize", "314572800", "-A", USER_AGENT };
+             "--max-filesize", std::to_string(max_bytes(e)), "-A", USER_AGENT };
 }
 
 struct Installer { std::string path, version, sha256; bool from_cache = false; };
+/* review 79 F4: the image name of a process in the prefix (not this one) that is one of e's own installers, or "" */
+std::string own_installer_running(const Entry &e, const std::string &prefix)
+{
+    if (!e.own_installers) return "";
+    char *saved = tt_prefix;   /* the prefix's process list (src/proclist.cpp) */
+    bool swap = !saved || strcmp(saved, prefix.c_str());
+    if (swap) tt_prefix = (char *)prefix.c_str();
+    std::vector<tt_procinfo> ps = tt_proclist();
+    if (swap) tt_prefix = saved;
+    for (const tt_procinfo &p : ps) {
+        if (p.pid == (DWORD)getpid()) continue;
+        size_t b = p.image.find_last_of("\\/");
+        std::string base = p.image.substr(b == std::string::npos ? 0 : b + 1), l = base;
+        for (char &c : l) c = (char)tolower((unsigned char)c);
+        for (const char *t = e.own_installers; *t;) {
+            const char *sp = strchr(t, ' ');
+            size_t n = sp ? (size_t)(sp - t) : strlen(t);
+            if (n && !l.compare(0, n, t, n)) return base;
+            t = sp ? sp + 1 : t + n;
+        }
+    }
+    return "";
+}
+/* review 73a F7, 79 F2: an installer's identity beyond its signer: version floor (and ceiling), product name and
+ * original file name from its version resource, where the entry names them. ver: its file version. */
+bool identity_ok(const Entry &e, const std::string &path, const std::string &ver, std::string &why)
+{
+    std::string v = ver.empty() ? std::string("(none)") : ver;
+    if (e.min_version && (ver.empty() || version_cmp(ver, e.min_version) < 0)) { why = "version " + v + ", older than " + e.min_version; return false; }
+    if (e.below_version && (ver.empty() || version_cmp(ver, e.below_version) >= 0)) { why = "version " + v + ", not below " + e.below_version; return false; }
+    if (e.product_name) {
+        std::string p = pe_version_string(path, "ProductName");
+        if (p != e.product_name) { why = "not " + std::string(e.product_name) + " (ProductName \"" + p + "\")"; return false; }
+    }
+    if (e.original_filename) {
+        std::string f = pe_version_string(path, "OriginalFilename");
+        if (strcasecmp(f.c_str(), e.original_filename)) { why = "not " + std::string(e.original_filename) + " (OriginalFilename \"" + f + "\")"; return false; }
+    }
+    return true;
+}
 /* the file name extension of e's installer: ".msi" when its (built-in) URL names a Windows Installer package,
  * which `titania <file>.msi ARGS` hands to msiexec /i, else ".exe" (an override URL does not change it) */
 const char *inst_ext(const Entry &e, int ai)
@@ -848,13 +966,11 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         }
         /* review 73a F7: the floor holds for a cached installer too (one cached before the floor existed, or
          * whose .meta names another version than the file has): the file's own version decides */
-        if (e.min_version) {
-            std::string v = pe_version(file);
-            if (v.empty() || version_cmp(v, e.min_version) < 0) {
-                out.say("%s: the cached installer is version %s, older than %s; removing it", arch, v.empty() ? "(none)" : v.c_str(), e.min_version);
-                unlink(file.c_str()); unlink(metaf.c_str());
-                return false;
-            }
+        std::string idw;
+        if ((e.min_version || e.below_version || e.product_name || e.original_filename) && !identity_ok(e, file, pe_version(file), idw)) {
+            out.say("%s: the cached installer is %s; removing it", arch, idw.c_str());
+            unlink(file.c_str()); unlink(metaf.c_str());
+            return false;
         }
         inst.path = file; inst.version = kv_get(meta, "version"); inst.sha256 = kv_get(meta, "sha256"); inst.from_cache = true;
         out.say("%s: using the cached installer %s (version %s%s)", arch, file.c_str(), inst.version.c_str(), note);
@@ -877,7 +993,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     }
     std::string latest;
     if (cached) {   /* does Microsoft's link still point at the cached file? */
-        std::vector<std::string> a = curl_base(url_overridden(e, ai));
+        std::vector<std::string> a = curl_base(e, url_overridden(e, ai));
         a.insert(a.end(), { "-sSI", "--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}", "--url", url });
         std::string eff;
         RunOpts o; o.capture = &eff; o.timeout = 90;
@@ -897,7 +1013,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     }
     std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + inst_ext(e, ai) + ".part-" + std::to_string(getpid());
     out.say("%s: downloading %s", arch, url.c_str());
-    std::vector<std::string> a = curl_base(url_overridden(e, ai));
+    std::vector<std::string> a = curl_base(e, url_overridden(e, ai));
     a.insert(a.end(), { "--retry", "2", "--connect-timeout", "30", out.fg ? "-#" : "-sS", "-o", tmp, "-w", "%{url_effective}", "--url", url });
     std::string final_url;   /* where the link led: an unpinned entry is re-checked against it */
     RunOpts o; o.timeout = 30 * 60; o.capture = &final_url;
@@ -906,7 +1022,9 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     if (rc != 0) {
         unlink(tmp.c_str());
         if (cached && use_cache(", the download failed")) return true;
-        why = rc == -1 || rc == 127 ? "curl could not be started" : "the download failed (offline? curl exit code " + std::to_string(rc) + ")";
+        why = rc == -1 || rc == 127 ? "curl could not be started"
+            : rc == 63 ? "the download failed: the file is larger than Titania's limit for it (" + max_text(e) + ", curl exit code 63)"
+            : "the download failed (offline? curl exit code " + std::to_string(rc) + ")";
         return false;
     }
     std::string sum = sha256_file(tmp);
@@ -916,9 +1034,10 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     std::string ver = e.version ? e.version : pe_version(tmp);
     /* review 73a F7: an unpinned entry ("latest" link) takes no older build than its floor: another
      * Microsoft-signed program, or an old runtime, behind the link is refused */
-    if (e.min_version && (ver.empty() || version_cmp(ver, e.min_version) < 0)) {
+    std::string idw;
+    if (!identity_ok(e, tmp, ver, idw)) {
         unlink(tmp.c_str());
-        why = "the downloaded installer is version " + (ver.empty() ? std::string("(none)") : ver) + ", older than " + e.min_version;
+        why = "the downloaded installer is " + idw;
         return false;
     }
     if (rename(tmp.c_str(), file.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
@@ -1240,6 +1359,10 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     std::string iv;
     bool there = checks_ok(e, prefix, ai, iv);
     if (there && e.all_archs) { std::string iv2; there = checks_ok(e, prefix, 1 - ai, iv2); }   /* one installer for both: both must be there */
+    if (!ok_code && there && e.own_installers) {   /* review 79 F4: e.g. another install finished it meanwhile */
+        out.say("%s: the installer exited with %d, but the runtime is registered in the prefix", arch, rc);
+        ok_code = true;
+    }
     if (!ok_code) {
         if (rc == 128 + SIGKILL) why = std::string(arch) + " installer timed out";
         else if (rc == 2) why = std::string(arch) + " installer could not start (it is a 32-bit program: is Titania's 32-bit runtime installed?)";
@@ -1363,6 +1486,13 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     std::string versions;
     for (int i = 0; i < 2 && ok; i++) {
         if (!e.src[i].url) continue;
+        /* review 79 F4: the program's own installer of it (its WebView2 bootstrapper) is running: wait for it (10 min
+         * at most) instead of starting a second one beside it; then what it installed counts */
+        std::string own = own_installer_running(e, prefix);
+        if (!own.empty()) {
+            out.say("waiting for %s, which installs it already (another program's own installer)", own.c_str());
+            for (int t = 0; t < 600 && !own.empty(); t++) { sleep(1); own = own_installer_running(e, prefix); }
+        }
         std::string have, have2;
         bool there = checks_ok(e, prefix, i, have) && !have.empty() && !inst[i].version.empty() && version_cmp(have, inst[i].version) >= 0;
         if (there && e.all_archs) there = checks_ok(e, prefix, 1 - i, have2) && !have2.empty() && version_cmp(have2, inst[i].version) >= 0;
@@ -1622,6 +1752,9 @@ void tt_redist_key_missing(const char *path)
      * MicrosoftEdge_X64_*.exe, msedgewebview2.exe) */
     if (tt_main_module && (!strncmp(tt_main_module->name, "microsoftedge", 13) || !strncmp(tt_main_module->name, "msedge", 6))) return;
     size_t n = strlen(path);
+    auto own_running = [&](const Entry &c) {   /* review 79 F4: the program's own bootstrapper installs it already */
+        return tt_prefix && !own_installer_running(c, tt_prefix).empty();
+    };
     for (const Entry &c : ENTRIES) {
         for (const char *t = c.key_triggers; t && *t;) {
             const char *sp = strchr(t, ' ');
@@ -1644,7 +1777,7 @@ void tt_redist_key_missing(const char *path)
                 }
                 std::string want(t, tn);
                 if (k == want || (k.size() > tn && k[k.size() - tn - 1] == '\\' && !k.compare(k.size() - tn, tn, want))) {
-                    entry_missing(&c, "the registry key " + std::string(path), 0, 0);
+                    if (!own_running(c)) entry_missing(&c, "the registry key " + std::string(path), 0, 0);
                     return;
                 }
             }

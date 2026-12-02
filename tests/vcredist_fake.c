@@ -113,6 +113,8 @@ static int webview2(const char *base, int argc, char **argv)
     const char *loc = "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application";
     RegSetValueExA(k, "EBWebView", 0, REG_SZ, (const BYTE *)loc, (DWORD)strlen(loc) + 1);
     RegCloseKey(k);
+    /* installed, and still an error (EdgeUpdate's "another install is running" after that one finished it) */
+    if (GetEnvironmentVariableA("WV2FAKE_EXIT_AFTER", ev, sizeof ev)) return atoi(ev);
     return 0;
 }
 
@@ -127,6 +129,11 @@ int main(int argc, char **argv)
     GetModuleFileNameA(NULL, self, MAX_PATH);
     const char *base = strrchr(self, '\\') ? strrchr(self, '\\') + 1 : self;
     if (!_strnicmp(base, "webview2-standalone", 19)) return webview2(base, argc, argv);
+    if (!_strnicmp(base, "MicrosoftEdgeWebview2Setup", 26)) {   /* a program's own WebView2 bootstrapper: slow (WV2FAKE_SLEEP ms) */
+        char ev[16];
+        if (GetEnvironmentVariableA("WV2FAKE_SLEEP", ev, sizeof ev)) Sleep((DWORD)atoi(ev));
+        return webview2(base, argc, argv);
+    }
     if (!_strnicmp(base, "directx_Jun2010_redist", 22) || !_stricmp(base, "DXSETUP.exe")) {
         FILE *f;
         char ev[16];
