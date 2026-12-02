@@ -2868,14 +2868,24 @@ static bool xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hd
     req->hwnd = (uint32_t)(uintptr_t)h;
     req->flags = flags & ~(XMF_MEMFD | XMF_TEXTLEN);
     req->timeout = timeout;
-    int fd = -1;
-    for (int attempt = 0; attempt < 2; attempt++) {   /* a kept connection whose owner went: once more with a new one */
-        fd = tt_xm_acquire(pid);
-        if (fd < 0) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-        if (tt_xm_write(fd, req, data, n)) break;
-        tt_xm_release(fd, false); fd = -1;
+    /* A window that is there is waited for, as Windows waits (R1: a busy broker or a loaded host gave
+     * ERROR_INVALID_WINDOW_HANDLE for a live window): the connection is tried again while the window exists,
+     * within the caller's timeout; only an owner that cannot be reached at all (no broker) fails at once */
+    int fd = -1, broken = 0;
+    uint64_t t0 = tt_tick_ms();
+    for (;;) {
+        int err;
+        fd = tt_xm_acquire(pid, false, &err);
+        if (fd >= 0) {
+            if (tt_xm_write(fd, req, data, n)) break;
+            tt_xm_release(fd, false); fd = -1;   /* a kept connection whose owner went: a new one */
+            if (++broken > 2) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+            continue;
+        }
+        if ((err != 1460 && err != 1816) || tt_xwin_owner(h, NULL) != pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+        if (timeout != XM_NO_TIMEOUT && tt_tick_ms() - t0 >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
+        usleep(5000);
     }
-    if (fd < 0) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     bool ok = xm_wait_reply(fd, flags, timeout, rep, out);
     tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
     if (ok && rep->status) { tt_set_last_error(rep->status); return false; }
@@ -3009,8 +3019,10 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
         if (q->wp ? n != 48 + sizeof(xm_wpos) : n != 16) return false;
         extra = q->wp ? sizeof(NCCALCSIZE_PARAMS_) + sizeof(WINDOWPOS) : 16; break;
     case MK_GETSEL: if (n) return false; extra = 8; break;
-    case MK_ARRAY_IN: if (n != (size_t)(UINT)q->wp * 4) return false; extra = n; break;
-    case MK_ARRAY_OUT: if (n) return false; cap = (size_t)(UINT)q->wp; if (cap > XM_MAX_CHARS / 2) cap = XM_MAX_CHARS / 2; extra = (cap + 1) * 4; break;
+    /* the count in full width (R4: (UINT)wp * 4 wrapped in a 32-bit receiver, and a 64-bit one kept the high half
+     * in wParam): the procedure gets exactly the count the payload holds */
+    case MK_ARRAY_IN: if (q->wp > XM_MAX_CHARS / 2 || n != (size_t)q->wp * 4) return false; cap = (size_t)q->wp; extra = n; break;
+    case MK_ARRAY_OUT: if (n) return false; cap = q->wp > XM_MAX_CHARS / 2 ? XM_MAX_CHARS / 2 : (size_t)q->wp; extra = (cap + 1) * 4; break;
     case MK_MSG_IN: if (n != sizeof(xm_msgw)) return false; extra = sizeof(MSG); break;
     case MK_DEVBCAST: { uint32_t sz; if (n < 12 || n > 65536) return false; memcpy(&sz, d, 4); if (sz != n) return false; extra = n; break; }
     }
@@ -3035,7 +3047,8 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
         break;
     }
     case MK_WINDOWPOS: wpos_in((const xm_wpos *)d, (WINDOWPOS *)x); s->l = (LPARAM)x; break;
-    case MK_FIXED: case MK_ARRAY_IN: case MK_DEVBCAST: memcpy(x, d, n); s->l = (LPARAM)x; break;
+    case MK_FIXED: case MK_DEVBCAST: memcpy(x, d, n); s->l = (LPARAM)x; break;
+    case MK_ARRAY_IN: if (n) memcpy(x, d, n); s->w = (WPARAM)cap; s->l = (LPARAM)x; break;
     case MK_NCCALC:
         if (!q->wp) { memcpy(x, d, 16); s->l = (LPARAM)x; }
         else { NCCALCSIZE_PARAMS_ *p = (NCCALCSIZE_PARAMS_ *)x; memcpy(p->rgrc, d, 48); p->lppos_ = (WINDOWPOS *)(x + sizeof *p); wpos_in((const xm_wpos *)(d + 48), ((WINDOWPOS *)p->lppos_)); s->l = (LPARAM)p; }
@@ -3177,9 +3190,9 @@ static LRESULT xc_run(tt_sent *s)
 static bool xc_setlong_denied(tt_window *w, int idx)
 {
     if (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE) return true;
-    extern const void *const tt_defdlgproc_a, *const tt_defdlgproc_w;
-    bool dialog = (const void *)w->cls->proc == tt_defdlgproc_w || (const void *)w->cls->proc == tt_defdlgproc_a;
-    return dialog && idx == (int)sizeof(LRESULT) /* DWLP_DLGPROC */;
+    /* DWLP_DLGPROC of any dialog: a window whose class has the dialog's extra bytes (DLGWINDOWEXTRA), custom
+     * dialog classes too, not only the stock one */
+    return idx == (int)sizeof(LRESULT) /* DWLP_DLGPROC */ && w->cls->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
 }
 /* another process's request about our windows (xwindow.cpp, on the connection's native thread); peer: its
  * pid (SO_PEERCRED) */
@@ -3364,11 +3377,11 @@ static void xwatch_parent(pid_t pid)
 #endif
 }
 /* SendMessageCallback to another process's window: sent on a connection of its own, not waited for */
-extern int tt_hbroker_window_messages(pid_t pid);
+extern int tt_hbroker_window_messages(pid_t pid, bool enumerate, int *err);
 static BOOL xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, SENDASYNCPROC_ cb, ULONG_PTR data)
 {
     pid_t pid = tt_xwin_owner(h, NULL);
-    int fd = pid ? tt_hbroker_window_messages(pid) : -1;
+    int fd = pid ? tt_hbroker_window_messages(pid, false, NULL) : -1;
     if (fd < 0) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt_xm_hdr req = {};
     req.op = XM_SEND; req.hwnd = (uint32_t)(uintptr_t)h; req.msg = m; req.from = from ? from : 2;
@@ -3433,7 +3446,7 @@ static void xm_windows(pid_t pid, HWND parent, uint32_t qflags, std::vector<xm_w
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_LIST;
     std::vector<uint8_t> data;
-    int fd = tt_xm_acquire(pid);
+    int err, fd = tt_xm_acquire(pid, true, &err);
     if (fd < 0) return;
     req.hwnd = (uint32_t)(uintptr_t)parent; req.flags = qflags;
     /* answered by the owner's connection thread, not a window's: a process that takes long is stopped or stuck,
@@ -5857,12 +5870,13 @@ static void free_queue(struct tt_msgq *q)
     for (tt_sent *x = q->sent; x; ) {
         tt_sent *n = x->next;
         int z = 0;
+        tt_thread *snd = x->sender;   /* (read first: once it says 4, the waiter may free x) */
         if (x->kind != SENT_WAIT) free(x);
         /* a waiting one: its sender (or another process's connection thread) frees it once it sees 4; one it
          * abandoned already (2: a timeout) is ours (bug: neither side freed it, with its marshaled data) */
         else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(x);
-        else if (!x->sender) tt_futex_wake((uint32_t *)&x->done, 1);
-        else tt_thread_wake(x->sender);
+        else if (!snd) tt_futex_wake((uint32_t *)&x->done, 1);   /* (a futex wake on freed memory wakes nobody) */
+        else tt_thread_wake(snd);
         x = n;
     }
     pthread_mutex_destroy(&q->lock);
@@ -5931,7 +5945,8 @@ void tt_atom_test_claim(uint32_t fake_cookie);
  *   7: connections this process serves now
  *   8: tt_pid_alive(a)   9: tt_proc_alive_tag(a, b)   15: tt_proc_tag of process a's start
  *  10: this process's broker socket -> out (char[outmax])   11: is pid a reachable at the old abstract address
- *  12: kill(a, b)   13: getuid()   14: 1 in the first pid namespace */
+ *  12: kill(a, b)   13: getuid()   14: 1 in the first pid namespace
+ *  16: in = a /dev/shm table name ("/titania-..."): a = 1 holds it as a user does, 0 lets it go */
 static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n, void *out, UINT outmax, UINT_PTR a, UINT_PTR b)
 {
     if (!test_hooks_on()) return -1;
@@ -5960,6 +5975,12 @@ static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n,
     case 13: return (INT_PTR)getuid();
     case 14: return tt_pidns_id() == 0xEFFFFFFCull;
     case 15: return (INT_PTR)tt_proc_tag(tt_proc_start((pid_t)a));
+    case 16: {   /* in = a /dev/shm name: a = 1 opens it as a table user does (flocked), 0 lets it go */
+        static int held = -1;
+        if (held >= 0) { close(held); held = -1; }
+        if (a && in) held = tt_session_shm_open((const char *)in);
+        return a ? held >= 0 : 1;
+    }
     }
     return -1;
 }

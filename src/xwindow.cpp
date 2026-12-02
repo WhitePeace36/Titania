@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -35,7 +36,7 @@
 
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
-extern int tt_hbroker_window_messages(pid_t pid);
+extern int tt_hbroker_window_messages(pid_t pid, bool enumerate, int *err);
 static_assert(sizeof(tt_xwin_info) <= 1024, "fits the broker's reply");
 static_assert(sizeof(tt_xp_msg) == 56 && offsetof(tt_xp_msg, point) == 40, "one layout for 32- and 64-bit processes");
 static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "one layout for 32- and 64-bit processes");
@@ -57,15 +58,15 @@ pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t my_tag;
 
 /* is slot i's owner (pid from word w) alive: that process, not a namesake */
-bool slot_alive(int i, uint64_t w)
+bool slot_alive_as(uint64_t w, uint32_t tag)
 {
     uint32_t pid = (uint32_t)w;
     if (!pid) return false;
     if (w & PENDING) return tt_pid_alive((pid_t)pid);   /* microseconds long: the pid is enough */
-    uint32_t tag = __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE);
     if (pid == (uint32_t)getpid()) return tag == my_tag;
     return tag ? tt_proc_alive_tag((pid_t)pid, tag) : tt_pid_alive((pid_t)pid);
 }
+bool slot_alive(int i, uint64_t w) { return slot_alive_as(w, __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE)); }
 /* every slot of a dead owner is freed at once (bug: thousands of a long-dead pid's slots were found and
  * checked one by one); the generations stay, so their old HWNDs stay invalid */
 void reclaim_owner(uint32_t pid, uint32_t tag)
@@ -113,12 +114,13 @@ bool table_ready()
     void *p = MAP_FAILED;
     my_tag = tt_proc_tag(tt_proc_start(getpid()));
     if (tt_session_shm_name(name, sizeof name, "hwnd", &cookie) && my_tag) {
-        int fd = shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int fd = tt_session_shm_open(name);
         size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
         if (fd >= 0) {
             struct stat st;
             if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077) || ((size_t)st.st_size < size && ftruncate(fd, (off_t)size))) { close(fd); fd = -1; }
-            if (fd >= 0) { p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); close(fd); }
+            if (fd >= 0) p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the table is in use) */
+            if (fd >= 0 && p == MAP_FAILED) close(fd);
         }
     } else errno = ENOENT;
     if (p == MAP_FAILED) { tt_log("windows: no shared HWND table (%s); HWNDs are per process\n", strerror(errno)); __atomic_store_n(&table_state, -1, __ATOMIC_RELEASE); return false; }
@@ -149,8 +151,26 @@ bool tt_session_shm_name(char *out, size_t n, const char *what, uint64_t *cookie
     else snprintf(out, n, "/titania-%u-pidns%llu-%s", (unsigned)getuid(), (unsigned long long)ns, what);
     return true;
 }
-/* /dev/shm/titania-<uid>-pidns<ino>-*: removed when no process of ours lives in that namespace any more
- * (once per process, from the first namespace only) */
+/* A session table: opened (made when missing) with a shared flock held for the process's lifetime, so a sweep
+ * never removes a table in use; one removed between open and lock is opened again (R3: a sweep could unlink a
+ * table processes still used, and later ones made a second one: duplicate HWNDs in one namespace). */
+int tt_session_shm_open(const char *name)
+{
+    for (int tries = 0; tries < 8; tries++) {
+        int fd = shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) return -1;
+        int r;
+        do r = flock(fd, LOCK_SH); while (r < 0 && errno == EINTR);
+        char path[160]; snprintf(path, sizeof path, "/dev/shm%s", name);
+        struct stat a, b;
+        if (r || fstat(fd, &a) || (!stat(path, &b) && a.st_ino == b.st_ino && a.st_nlink > 0)) return fd;   /* (no flock: as before) */
+        close(fd);   /* unlinked meanwhile: the one at that name now */
+    }
+    return -1;
+}
+/* /dev/shm/titania-<uid>-pidns<ino>-*: removed when no process of ours lives in that namespace any more and
+ * nobody holds the table's flock (users of older builds hold none; they are seen in /proc unless not dumpable);
+ * once per process, from the first namespace only */
 static void sweep_stale_tables(void)
 {
     static int done;
@@ -181,7 +201,13 @@ static void sweep_stale_tables(void)
     for (auto ino : cand) {
         if (DIR *d = opendir("/dev/shm")) {
             char want[64]; int wl = snprintf(want, sizeof want, "%s%llu-", pre, ino);
-            while (struct dirent *e = readdir(d)) if (!strncmp(e->d_name, want, (size_t)wl)) unlinkat(dirfd(d), e->d_name, 0);
+            while (struct dirent *e = readdir(d)) {
+                if (strncmp(e->d_name, want, (size_t)wl)) continue;
+                int fd = openat(dirfd(d), e->d_name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) continue;
+                if (!flock(fd, LOCK_EX | LOCK_NB)) unlinkat(dirfd(d), e->d_name, 0);   /* (unlinked under the lock: a new user reopens) */
+                close(fd);
+            }
             closedir(d);
         }
     }
@@ -207,8 +233,11 @@ HWND tt_xwin_alloc(uint32_t tid, int *index)
         if (i == RESERVED_DESKTOP) continue;
         uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
         if ((uint32_t)w) {
-            if (slot_alive(i, w)) continue;
-            if (!(w & PENDING) && (uint32_t)w != me) reclaim_owner((uint32_t)w, table[i].tag);
+            uint32_t tag = __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE);
+            if (slot_alive_as(w, tag)) continue;
+            /* the owner judged dead, by the tag judged (a slot taken meanwhile by a live process with that pid
+             * has another tag, and stays) */
+            if (!(w & PENDING) && (uint32_t)w != me && __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE) == w) reclaim_owner((uint32_t)w, tag);
             w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
             if ((uint32_t)w && slot_alive(i, w)) continue;
         }
@@ -333,12 +362,16 @@ void tt_xm_unreachable(pid_t pid)
     *slot = { pid, xm_now_ms() + 3000 };
 }
 
-int tt_xm_acquire(pid_t pid)
+int tt_xm_acquire(pid_t pid, bool enumerate, int *err)
 {
+    *err = 0;
     for (xm_conn &c : xm_conns) if (c.pid == pid && !c.busy) { c.busy = true; return c.fd; }
-    if (xm_skipped(pid)) return -1;
-    int fd = tt_hbroker_window_messages(pid);
-    if (fd < 0) { tt_xm_unreachable(pid); return -1; }
+    /* enumeration: skips a process that did not answer lately, and keeps no connection (a process with many
+     * threads that each listed windows once would hold that many connections at the owner, up to its limit) */
+    if (enumerate && xm_skipped(pid)) { *err = 1460; return -1; }
+    int fd = tt_hbroker_window_messages(pid, enumerate, err);
+    if (fd < 0) { if (enumerate && *err != 1816) tt_xm_unreachable(pid); return -1; }   /* (the limit: not unreachable) */
+    if (enumerate) return fd;
     xm_conn *slot = NULL;
     for (xm_conn &c : xm_conns) if (!c.pid) { slot = &c; break; }
     for (unsigned k = 0; !slot && k < 8; k++) { xm_conn &c = xm_conns[xm_next++ % 8]; if (!c.busy) { close(c.fd); slot = &c; } }   /* an idle one goes */
@@ -491,18 +524,25 @@ static void *xm_thread(void *arg)
     peer_drop(a.peer);
     return NULL;
 }
-bool tt_xwin_serve_messages(int sock)
+static pid_t sock_peer(int sock)
 {
     ucred cr = {}; socklen_t cl = sizeof cr;
-    if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || !peer_take(cr.pid)) return false;
+    return getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cr, &cl) ? -1 : cr.pid;
+}
+/* hbroker.cpp: may the peer of sock have one more connection (then counted), or is it at the limit */
+bool tt_xwin_msg_admit(int sock) { pid_t p = sock_peer(sock); return p > 0 && peer_take(p); }
+void tt_xwin_msg_unadmit(int sock) { pid_t p = sock_peer(sock); if (p > 0) peer_drop(p); }
+bool tt_xwin_serve_messages(int sock)   /* (admitted) */
+{
+    pid_t peer = sock_peer(sock);
     xm_arg *a = (xm_arg *)malloc(sizeof *a);
-    if (!a) { peer_drop(cr.pid); return false; }
-    a->sock = sock; a->peer = cr.pid;
+    if (!a) { tt_xwin_msg_unadmit(sock); return false; }
+    a->sock = sock; a->peer = peer;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
     bool ok = pthread_create(&t, &at, xm_thread, a) == 0;
     pthread_attr_destroy(&at);
-    if (!ok) { free(a); peer_drop(cr.pid); }
+    if (!ok) { free(a); peer_drop(peer); }
     return ok;
 }
 int tt_xm_live_connections(void) { tt::ScopedLock l(xm_peer_lock); return xm_live; }
@@ -971,7 +1011,7 @@ namespace { std::vector<int> test_conns; pthread_mutex_t test_conns_lock = PTHRE
  * (closed), -1 no connection */
 int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms)
 {
-    int fd = tt_hbroker_window_messages(pid);
+    int fd = tt_hbroker_window_messages(pid, false, NULL);
     if (fd < 0) return -1;
     tt_xm_hdr x = *hdr;
     int mfd = -1;
@@ -1002,7 +1042,7 @@ int tt_xm_test_conns(pid_t pid, int count)
     if (!count) { for (int fd : test_conns) close(fd); test_conns.clear(); return 0; }
     int ok = 0;
     for (int i = 0; i < count; i++) {
-        int fd = tt_hbroker_window_messages(pid);
+        int fd = tt_hbroker_window_messages(pid, false, NULL);
         if (fd < 0) continue;
         tt_xm_hdr q = {}, rep; q.op = XM_LIST; std::vector<uint8_t> out;
         pollfd p = { fd, POLLIN, 0 };
@@ -1015,7 +1055,7 @@ int tt_xm_test_conns(pid_t pid, int count)
  * written */
 int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count)
 {
-    int fd = tt_hbroker_window_messages(pid);
+    int fd = tt_hbroker_window_messages(pid, false, NULL);
     if (fd < 0) return -1;
     int k = 0, waits = 0;
     while (k < count) {   /* (the owner takes them one at a time: a full socket is waited for, 2 s at most) */

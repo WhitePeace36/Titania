@@ -279,9 +279,8 @@ bool byte_lock(uint32_t pid, int cmd)
 pthread_mutex_t shared_init_lock = PTHREAD_MUTEX_INITIALIZER;
 const uint32_t TABLE_INIT = 0xFFFFFFFFu;
 uint32_t fold_cookie(uint64_t c) { uint32_t v = (uint32_t)(c ^ (c >> 32)); return v == 0 || v == TABLE_INIT ? 2 : v; }
-bool owner_alive(uint32_t pid);
 /* the table belongs to this namespace instance; one inherited from a dead namespace with the same inode has its
- * lock word cleared when its owner is not alive here (one process checks, the others wait). The atoms stay: they
+ * lock word cleared (one process does it, the others wait). The atoms stay: they
  * have no owners, and processes of older builds (which do not know the instance) may use them. */
 void claim_shared(shared_file *f, uint32_t cookie)
 {
@@ -290,8 +289,7 @@ void claim_shared(shared_file *f, uint32_t cookie)
         if (c == cookie) return;
         if (c == TABLE_INIT && waited < 1000) { usleep(1000); waited++; continue; }   /* (a second at most) */
         if (c != TABLE_INIT && !__atomic_compare_exchange_n(&f->pad, &c, TABLE_INIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-        uint32_t cur = __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE);
-        if (cur && (cur == (uint32_t)getpid() || !owner_alive(cur))) __atomic_compare_exchange_n(&f->lock, &cur, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);   /* a dead namespace's: nobody of this one holds it yet */
         __atomic_store_n(&f->pad, cookie, __ATOMIC_RELEASE);
         return;
     }
@@ -305,7 +303,7 @@ shared_file *shared_map()
     char name[96]; uint64_t cookie = 0;
     size_t size = sizeof(shared_file);
     void *p = MAP_FAILED;
-    int fd = tt_session_shm_name(name, sizeof name, "atoms", &cookie) ? shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+    int fd = tt_session_shm_name(name, sizeof name, "atoms", &cookie) ? tt_session_shm_open(name) : -1;   /* (flocked: xwindow.cpp) */
     if (fd >= 0) {
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && ((size_t)st.st_size >= size || !ftruncate(fd, (off_t)size)))
@@ -328,13 +326,20 @@ shared_file *shared_map()
     __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
     return shared;
 }
-/* the process whose pid holds the lock word lives: it holds its byte, or (an older build, which holds none) the pid
- * is a process of ours that is no kernel thread; a private table (no file) is this process's alone */
-bool owner_alive(uint32_t pid) { return shared_fd < 0 || byte_lock(pid, F_OFD_GETLK) || tt_pid_alive((pid_t)pid); }
-/* our threads that are in shared_lock's constructor or hold the lock: with the word holding our pid and
- * none of them holding it, the word is a dead namesake's (pid reuse) */
-int local_acquiring;
-pid_t local_holder;
+/* Lock words of this build are pid | WORD_NEW, and for them the byte lock is the only truth. A word without it
+ * is an older build's (or our test's): its pid counts if it is a process of ours that is no kernel thread, and
+ * then only for 2 s of the same word (table operations take microseconds: a word held that long is a dead
+ * namesake's, R2: a killed holder's word hung every atom call while any process had its pid). */
+const uint32_t WORD_NEW = 1u << 30, WORD_PID = (1u << 22) - 1;   /* (pid_max is at most 2^22) */
+bool owner_alive(uint32_t word)
+{
+    if (shared_fd < 0) return true;   /* a private table: this process's alone (the local mutex serializes) */
+    if (word & WORD_NEW) return byte_lock(word & WORD_PID, F_OFD_GETLK);
+    return tt_pid_alive((pid_t)word);
+}
+/* the threads of this process take the shared word one at a time: under this mutex a word naming our pid is
+ * never one of ours, so it is a dead namesake's (R2: two counters raced and admitted two holders) */
+pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* the lock word holds the owner's pid; a dead owner's lock is taken over. A no-suspend region (titania.h): a
  * thread stopped by SuspendThread, or ended by TerminateThread, while it held the word blocked the atom tables
@@ -343,37 +348,40 @@ struct shared_lock {
     shared_file *f;
     explicit shared_lock(shared_file *file) : f(file)
     {
-        uint32_t me = (uint32_t)getpid();
+        uint32_t me = (uint32_t)getpid() | WORD_NEW;
         tt_nosuspend_enter();
-        __atomic_add_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
+        if (pthread_mutex_trylock(&local_lock)) {   /* another thread of ours has the table: wait for it */
+            tt_ns_blocked++;
+            pthread_mutex_lock(&local_lock);
+            tt_ns_blocked--;
+        }
+        uint32_t seen = 0; uint64_t since = 0;
         for (int spin = 0;; spin++) {
             uint32_t cur = 0;
-            if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
-            bool stale = cur != me ? !owner_alive(cur)
-                       : !__atomic_load_n(&local_holder, __ATOMIC_SEQ_CST) && __atomic_load_n(&local_acquiring, __ATOMIC_SEQ_CST) == 1;
+            if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            bool stale = (cur & WORD_PID) == (me & WORD_PID) || !owner_alive(cur);
+            if (!stale && !(cur & WORD_NEW)) {   /* an older build's word: no longer than 2 s */
+                struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+                uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+                if (cur != seen) { seen = cur; since = now; }
+                else stale = now - since > 2000;
+            }
             if (stale) {
-                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
                 continue;
             }
             if (spin < 64) { __builtin_ia32_pause(); continue; }
             struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
-            tt_ns_blocked++;                        /* waiting, holding nothing: it may be stopped meanwhile */
-            __atomic_sub_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
+            tt_ns_blocked++;                        /* waiting, holding no shared word: it may be stopped meanwhile */
             syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
-            __atomic_add_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
             tt_ns_blocked--;
         }
-        __atomic_store_n(&local_holder, (pid_t)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
-        __atomic_sub_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
     }
     ~shared_lock()
     {
-        /* (counted as acquiring meanwhile: no thread of ours takes the word for a dead namesake's in between) */
-        __atomic_add_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&local_holder, (pid_t)0, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&f->lock, 0, __ATOMIC_SEQ_CST);
-        __atomic_sub_fetch(&local_acquiring, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
+        pthread_mutex_unlock(&local_lock);
         tt_nosuspend_leave();
     }
 };

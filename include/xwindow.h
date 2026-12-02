@@ -187,7 +187,7 @@ static_assert(sizeof(tt_xm_hdr) == 72, "one layout for 32- and 64-bit processes"
  * none is free: a procedure run while the thread waits may talk to the same process), -1 when the
  * process is not reachable; given back with tt_xm_release (ok false: it is closed, after a timeout
  * or an error) */
-int  tt_xm_acquire(pid_t pid);
+int  tt_xm_acquire(pid_t pid, bool enumerate, int *err);   /* *err: 1460 try again, 1816 at the owner's limit, else unreachable */
 void tt_xm_release(int fd, bool ok);
 void tt_xm_thread_exit(void);               /* closes all of the calling thread's */
 /* the live processes (not this one) that own windows in the session's table */

@@ -184,6 +184,8 @@ static int send_raw(xmtest_t xt, HWND to, const xmhdr *q, const void *data, UINT
     if (out) memcpy(out, buf + 72, outmax);
     return r;
 }
+static HWND r1_target; static volatile LRESULT r1_result;
+static DWORD WINAPI r1_thread(void *arg) { (void)arg; DWORD_PTR r = 0; if (SendMessageTimeoutW(r1_target, WM_ADD, 4, 4, SMTO_NORMAL, 10000, &r)) r1_result = (LRESULT)r; return 0; }
 static LONG cb_calls; static LRESULT cb_result; static ULONG_PTR cb_data; static UINT cb_msg;
 static VOID CALLBACK send_cb(HWND h, UINT m, ULONG_PTR d, LRESULT r) { (void)h; cb_calls++; cb_msg = m; cb_data = d; cb_result = r; }
 static PROCESS_INFORMATION spawn(const char *args)
@@ -221,6 +223,15 @@ static void review_child(HWND h)
     denied += send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
     CHECK(denied == 1);
     CHECK(SendMessageW(dlg, WM_GETTEXTLENGTH, 0, 0) == 6);   /* (its procedure would be 0x41414140 now) */
+    /* a dialog of a class of its own (DLGWINDOWEXTRA, DefDlgProc) is a dialog too */
+    HWND cdlg = FindWindowW(L"XwDlgClass", L"xw cdlg");
+    CHECK(cdlg != NULL);
+    q.hwnd = (UINT)(ULONG_PTR)cdlg; q.wp = 4;
+    denied = send_raw(xt, cdlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
+    q.wp = 8;
+    denied += send_raw(xt, cdlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
+    CHECK(denied == 1);
+    CHECK(SendMessageW(cdlg, WM_GETTEXTLENGTH, 0, 0) == 7);
     CHECK(SendMessageW(h, WM_ADD, 2, 3) == 5);
     SetLastError(0xdeadbeef);
     if (!getenv("XWINDOW_CHILD")) CHECK(!SetWindowLongPtrW(dlg, sizeof(LRESULT), 0x41414140) && GetLastError() == ERROR_ACCESS_DENIED);   /* (the API: when we are the same kind) */
@@ -260,6 +271,17 @@ static void review_child(HWND h)
     CHECK(send_raw(xt, h, &q, &rc16, 16, &rp, NULL, 0, 0) == 1 && rp.status == 0);   /* the well-formed one */
     q.wp = 1;
     CHECK(send_raw(xt, h, &q, nc, 76, &rp, NULL, 0, 0) == 1 && rp.status == 0);
+    /* EM_SETTABSTOPS / LB_SETTABSTOPS: the count in full width against the payload (R4: wParam 0x40000001 with
+     * 4 bytes passed in a 32-bit owner, 2^32 + 1 in a 64-bit one, and the procedure got that count) */
+    int one_tab = 8;
+    q.hwnd = (UINT)(ULONG_PTR)lb; q.msg = LB_SETTABSTOPS; q.lp = 1;
+    q.wp = 0x40000001;
+    CHECK(send_raw(xt, lb, &q, &one_tab, 4, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_INVALID_PARAMETER);
+    q.wp = 0x100000001ull;
+    CHECK(send_raw(xt, lb, &q, &one_tab, 4, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_INVALID_PARAMETER);
+    q.wp = 1;
+    CHECK(send_raw(xt, lb, &q, &one_tab, 4, &rp, NULL, 0, 0) == 1 && rp.status == 0);
+    q.hwnd = (UINT)(ULONG_PTR)h;
 
     /* H2: LB_GETTEXT: the receiver takes the length itself (bug: a claimed buffer of 1 for a 300-character item
      * overflowed its heap) */
@@ -322,11 +344,20 @@ static void review_child(HWND h)
     CHECK(SetWindowTextW(h, L"xw title"));
     free(longt);
 
-    /* M7: at most 64 connections per peer process */
+    /* M7: at most 64 connections per peer process. R1: a send that finds the limit reached waits for a
+     * connection (bug: ERROR_INVALID_WINDOW_HANDLE for a live window), and the limit does not make the process
+     * look unreachable (bug: FindWindow skipped it for 3 s afterwards) */
     int served = (int)xt(1, h, NULL, 0, NULL, 0, 80, 0);
     CHECK(served >= 56 && served <= 64);
+    r1_target = h; r1_result = 0;
+    HANDLE r1 = CreateThread(NULL, 0, r1_thread, NULL, 0, NULL);
+    Sleep(300);
+    CHECK(WaitForSingleObject(r1, 0) == WAIT_TIMEOUT);   /* waiting for a connection */
+    FindWindowW(L"XwNoSuchClass", NULL);                  /* an enumeration that meets the limit */
     xt(1, NULL, NULL, 0, NULL, 0, 0, 0);
-    Sleep(200);
+    CHECK(WaitForSingleObject(r1, 5000) == WAIT_OBJECT_0 && r1_result == 8);
+    CloseHandle(r1);
+    CHECK(FindWindowW(L"XwTestClass", L"xw title") == h);
     CHECK(SendMessageW(h, WM_ADD, 4, 4) == 8);
 
     /* M5: a handler that destroys its own window and goes on: its result still arrives */
@@ -499,6 +530,15 @@ static void test_review_local(void)
         xt(5, NULL, &v, 0, st, 0, 0, 0);
         t0 = GetTickCount();
         CHECK(GlobalFindAtomW(L"XwReviewAtom") == at && GetTickCount() - t0 < 1000);
+        /* an older build's word (no mark) naming a live process of ours that does not hold it: taken over after
+         * 2 s (R2: every atom call hung while that pid lived) */
+        PROCESS_INFORMATION lp = spawn("sleeper XwAtomSleeper");
+        wait_window(L"XwAtomSleeper");
+        v = lp.dwProcessId;
+        xt(5, NULL, &v, 0, st, 0, 0, 0);
+        t0 = GetTickCount();
+        CHECK(GlobalFindAtomW(L"XwReviewAtom") == at && GetTickCount() - t0 < 4000);
+        TerminateProcess(lp.hProcess, 0); WaitForSingleObject(lp.hProcess, 5000); CloseHandle(lp.hProcess); CloseHandle(lp.hThread);
         /* a table of a dead namespace with the same inode: its lock word is cleared when opened (its atoms stay) */
         xt(6, NULL, NULL, 0, NULL, 0, 0xabcd, 0);
         v = GetCurrentProcessId(); xt(5, NULL, &v, 0, st, 0, 0, 0);
@@ -513,7 +553,13 @@ static void test_review_local(void)
         HANDLE f = CreateFileA(zp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         CHECK(f != INVALID_HANDLE_VALUE);
         CloseHandle(f);
-        CHECK(run("gone 0x7FFE0004") == 0);   /* a new process opens the table */
+        /* R3: not while a process uses it (it holds the table's flock) */
+        char shm[96]; snprintf(shm, sizeof shm, "/titania-%u-pidns4000000123-hwnd", (unsigned)xt(13, NULL, NULL, 0, NULL, 0, 0, 0));
+        CHECK(xt(16, NULL, shm, 0, NULL, 0, 1, 0) == 1);
+        CHECK(run("gone 0x7FFE0004") == 0);   /* a new process opens the table and sweeps */
+        CHECK(GetFileAttributesA(zp) != INVALID_FILE_ATTRIBUTES);
+        xt(16, NULL, NULL, 0, NULL, 0, 0, 0);
+        CHECK(run("gone 0x7FFE0004") == 0);
         CHECK(GetFileAttributesA(zp) == INVALID_FILE_ATTRIBUTES);
     }
 }
@@ -723,11 +769,14 @@ static void test_messages(void)
     HWND sb = CreateWindowExW(0, L"SCROLLBAR", L"xw sb", WS_CHILD | SBS_HORZ, 0, 90, 100, 10, h, (HMENU)3, NULL, NULL);
     SetScrollRange(sb, SB_CTL, 5, 50, FALSE);
     HWND dlg = CreateWindowExW(0, L"#32770", L"xw dlg", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    WNDCLASSW dc = { 0, DefDlgProcW, 0, DLGWINDOWEXTRA, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"XwDlgClass" };
+    RegisterClassW(&dc);
+    HWND cdlg = CreateWindowExW(0, L"XwDlgClass", L"xw cdlg", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
     WNDCLASSW vc = { 0, host_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"XwVictim" };
     RegisterClassW(&vc);
     HWND victim = CreateWindowExW(0, L"XwVictim", L"xw victim", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     HWND park = CreateWindowExW(0, L"XwVictim", L"xw park", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
-    CHECK(lb && od && sb && dlg && victim && park);
+    CHECK(lb && od && sb && dlg && cdlg && victim && park);
     char args[128];
     snprintf(args, sizeof args, "msg %p", (void *)h);
     int rc = run_pumping(args);
@@ -746,7 +795,7 @@ static void test_messages(void)
         printf("same-thread SendMessageW: %.2f ns (%d)\n", (double)(y.QuadPart - x.QuadPart) * 1e9 / (double)f.QuadPart / n, (int)(s & 1));
         DestroyWindow(b);
     }
-    DestroyWindow(mo); DestroyWindow(mo2); DestroyWindow(dlg); DestroyWindow(park);
+    DestroyWindow(mo); DestroyWindow(mo2); DestroyWindow(dlg); DestroyWindow(cdlg); DestroyWindow(park);
 }
 
 /* linux-dmabuf v4 feedback and the choice of modifiers for swapchains on another process's window,

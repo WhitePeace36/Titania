@@ -29,6 +29,8 @@ extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
 extern bool tt_xwin_serve_messages(int sock);
+extern bool tt_xwin_msg_admit(int sock);
+extern void tt_xwin_msg_unadmit(int sock);
 const char *tt_rt_dir(void);
 uint64_t tt_proc_start(pid_t pid);
 bool tt_proc_alive(pid_t pid, uint64_t start);
@@ -105,12 +107,25 @@ bool recv_msg(int s, hb_msg *m, int *fd)
     return true;
 }
 
+bool peer_same_ns(pid_t pid)
+{
+    if (pid <= 0) return false;
+    if (pid == getpid()) return true;
+    char p[48]; snprintf(p, sizeof p, "/proc/%d/ns/pid", (int)pid);
+    struct stat st;
+    if (stat(p, &st)) return tt_pidns_id() <= 1;   /* (no /proc of ours: the uid decides, as before) */
+    return (uint64_t)st.st_ino == tt_pidns_id();
+}
 /* true: the connection was handed over (HB_WINPRESENT) and must stay open */
 bool serve(int c)
 {
     ucred cr; socklen_t cl = sizeof cr;
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) return false;
-    set_timeouts(c, 1000);   /* the one listener thread: a client that sends nothing (or reads nothing) does not stop it */
+    /* peers of this PID namespace only: the socket file is visible wherever the runtime directory is (a sandbox
+     * that binds it, read-only even), and Titania shares nothing across namespaces (their tables are apart).
+     * A peer of an outer namespace has no pid here (0), one of an inner namespace another nsfs inode. */
+    if (!peer_same_ns(cr.pid)) return false;
+    set_timeouts(c, 250);   /* the one listener thread: a client that sends nothing (or reads nothing) holds it up 250 ms at most */
     hb_msg m; int fd;
     if (!recv_msg(c, &m, &fd)) return false;
     hb_msg r = {}; r.op = m.op;
@@ -149,8 +164,9 @@ bool serve(int c)
         set_timeouts(c, 0);
         return tt_xwin_serve_present(c, m.handle);
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
-        if (fd >= 0) close(fd);
-        if (!send_msg(c, r, -1)) return false;
+        if (fd >= 0) close(fd); fd = -1;
+        if (!tt_xwin_msg_admit(c)) { r.status = 1816 /* ERROR_NOT_ENOUGH_QUOTA: too many connections of that peer */; break; }
+        if (!send_msg(c, r, -1)) { tt_xwin_msg_unadmit(c); return false; }
         set_timeouts(c, 0);
         return tt_xwin_serve_messages(c);
     default: r.status = ERROR_INVALID_PARAMETER;
@@ -178,20 +194,27 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (!al) return ERROR_INVALID_HANDLE;   /* gone, or no runtime directory */
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
-    /* windows are owned by processes that listen already: no waiting for one that never will (a stale or
-     * foreign table entry, a process of another sandbox), and a short limit for one that is stopped (M4:
-     * FindWindow, EnumWindows and broadcasts stalled 5 s per such process, or for good). A process we just
-     * created may not listen yet: the handle operations retry while it lives. */
+    /* Windows are owned by processes that listen already: no socket there is no reaching them (a stale or
+     * foreign table entry, a process of another sandbox). Enumeration (FindWindow, EnumWindows, broadcasts:
+     * m.flags 1) waits 200 ms for a process (M4: they stalled 5 s per stopped process, or for good); a request
+     * about one window waits 5 s, as the one listener may be busy with another client (failures there say
+     * 1460: the window is there, try again). A process we just created may not listen yet: the handle
+     * operations retry while it lives. */
     bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG;
-    set_timeouts(s, win ? 200 : 5000);
+    set_timeouts(s, win && (m.flags & 1) ? 200 : 5000);
     int tries = 0;
     while (connect(s, (sockaddr *)&a, al)) {
-        if (win || (errno != ECONNREFUSED && errno != ENOENT) || !tt_proc_alive(pid, start) || ++tries > 500) { close(s); return ERROR_INVALID_HANDLE; }
+        int e = errno;
+        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || !tt_proc_alive(pid, start) || ++tries > (win && (m.flags & 1) ? 0 : 500)) {
+            close(s);
+            return win && e != ENOENT && tt_proc_alive(pid, start) ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_HANDLE;
+        }
         usleep(10000);
     }
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
-    return ok ? reply->status : 109 /* ERROR_BROKEN_PIPE */;
+    if (!ok) return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */;
+    return reply->status;
 }
 }
 
@@ -445,12 +468,15 @@ int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n)
     memcpy(out, r.path, n < sizeof r.path ? n : sizeof r.path);
     return s;
 }
-/* a connection for messages to another process's windows (xwindow.cpp), -1 on failure */
-int tt_hbroker_window_messages(pid_t pid)
+/* a connection for messages to another process's windows (xwindow.cpp), -1 on failure with *err: 1460 the
+ * process did not answer in time (or refused the connection for now), 1816 it serves enough of ours already,
+ * else it cannot be reached. enumerate: the short setup of FindWindow / EnumWindows / broadcasts */
+int tt_hbroker_window_messages(pid_t pid, bool enumerate, int *err)
 {
-    hb_msg m = {}; m.op = HB_WINMSG;
+    hb_msg m = {}; m.op = HB_WINMSG; m.flags = enumerate ? 1 : 0;
     hb_msg r; int fd, s = -1;
-    int err = call(pid, m, -1, &r, &fd, &s);
+    int e = call(pid, m, -1, &r, &fd, &s);
     if (fd >= 0) close(fd);
-    return err ? -1 : s;
+    if (err) *err = e;
+    return e ? -1 : s;
 }

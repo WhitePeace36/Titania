@@ -555,9 +555,10 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   live in `/dev/shm/titania-<uid>-atoms`, so every process (32- and 64-bit) gets the same value
   for a name and DDE can pass atoms between processes (per pid namespace, as the HWND table, with
   its instance in the header: a dead namespace's lock word is cleared). The lock word holds its owner's
-  pid; whether that process lives is a byte lock it holds on the file for its lifetime (F_OFD_SETLK at
-  2^30 + pid; older builds hold none and count by pid, never a kernel thread's), and a dead owner's
-  word is taken over; entries are published by their first reference, so a killed
+  pid with bit 30 set; whether that process lives is a byte lock it holds on the file for its lifetime
+  (F_OFD_SETLK at 2^30 + pid), the only truth for such words; a word of an older build (no bit) counts
+  by its pid (never a kernel thread's) for 2 s at most. A process-local mutex serialises the own
+  threads, so a word naming our pid is a dead namesake's. A dead owner's word is taken over; entries are published by their first reference, so a killed
   process leaves no half-written atom.
 - **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
   a session-wide table in `/dev/shm/titania-<uid>-hwnd` (`-pidns<inode>-hwnd` outside the first pid namespace;
@@ -640,9 +641,13 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   this thread's timers), memfds above 64 MiB; `LB_GETTEXT`/`CB_GETLBTEXT` are sized by the receiver on
   the window's thread (item data for boxes without strings). Replies of a window's thread never block
   (a full socket: the connection thread sends it); at most 64 connections per peer process and 512 in
-  all; a process that does not answer within 200 ms (connection) or 1 s (lists) is skipped for 3 s.
-  The handle brokers listen in `$XDG_RUNTIME_DIR/titania` (else `/tmp/titania-<uid>`, 0700) as
-  `hb-<pid namespace>-<pid>-<start time>`. A process whose window is a child of another process's
+  all (a send that meets the limit waits for a connection). Enumeration (`FindWindow`, `EnumWindows`,
+  broadcasts) waits 200 ms for a process's connection and 1 s for its list and then skips it for 3 s;
+  a request about one window waits as Windows does (within `SendMessageTimeout`'s timeout) and fails
+  only when the owner has no broker. The handle brokers listen in `$XDG_RUNTIME_DIR/titania` (else
+  `/tmp/titania-<uid>`, 0700) as `hb-<pid namespace>-<pid>-<start time>` and serve peers of the same
+  user and pid namespace only. The session tables are held with a shared `flock` for a process's
+  lifetime; a gone namespace's table is removed only when nobody holds it. A process whose window is a child of another process's
   window watches that process (pidfd) and destroys the child when it ends. The
   owner of a new parent in another process records its foreign child (`XC_CHILD_ADD`) for
   `EnumChildWindows`/`FindWindowEx` and destroys it with the parent. Measured (loaded 14-core host,

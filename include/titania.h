@@ -927,6 +927,7 @@ void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
  * keeps in its header; a table of a dead namespace with the same inode has another one and is reset */
 bool tt_session_shm_name(char *out, size_t n, const char *what, uint64_t *cookie);
 uint64_t tt_ns_cookie(void);
+int tt_session_shm_open(const char *name);   /* such a table, held (shared flock) while the process lives; -1 on failure */
 /* TITANIA_MILESTONES=1: logs "milestone: <what>" the first time each kind of progress happens (a
  * window mapped, a frame presented by GDI/GL), for gen/corpus.sh; free otherwise */
 enum { TT_MS_WINDOW, TT_MS_FRAME_GDI, TT_MS_FRAME_GL, TT_MS_FRAME_REMOTE, TT_MS_FRAME_REMOTE_SYNC, TT_MS_COUNT };
