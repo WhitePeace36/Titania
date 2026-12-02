@@ -1255,9 +1255,12 @@ and applied again in maintenance). Patches (`.msp`): `PATCH=`, `MsiApplyPatch`, 
 `msiexec /p /update /uninstall`; the patch's transforms change the product's database in memory (the cached
 package stays as installed), its cabinets are read from the patch, its files are numbered after those already in
 the database and a taken media `DiskId` moves on (patches from one base number alike); patches are applied in
-`MsiPatchSequence` order, cached and registered (`Products\..\Patches`, `UserData\..\Patches`), applied again in
-maintenance and by `MsiOpenPackage`, removed with `MsiRemovePatches`/`MSIPATCHREMOVE` (`AllowRemoval`) or with
-the product. Binary-delta file patches (Patch table, PA19/PA30) fail with `ERROR_PATCH_PACKAGE_UNSUPPORTED`.
+`MsiPatchSequence` order (registered and new together; a later patch with `SupersedeEarlier` supersedes, a patch
+without `MsiPatchSequence` obsoletes the codes in its RevisionNumber: state 2/4, registered, not applied), cached
+and registered (`Products\..\Patches`, `UserData\..\Patches`), applied again in maintenance and by
+`MsiOpenPackage`, removed with `MsiRemovePatches`/`MSIPATCHREMOVE` (`AllowRemoval`: the files it changed are
+written back whatever their version, its own files and components go) or with the product. A broken transform
+fails as a whole (`ERROR_INSTALL_TRANSFORM_FAILURE`, in a patch `ERROR_PATCH_PACKAGE_INVALID`). Binary-delta file patches (Patch table, PA19/PA30) fail with `ERROR_PATCH_PACKAGE_UNSUPPORTED`.
 `msiexec.exe` (like `netsh.exe`, `hostopen.exe` and `regsvr32.exe`, `src/regsvr32.cpp`: `/s /u /n
 /i[:cmdline]` with Windows' exit codes) is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
 in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
