@@ -703,6 +703,9 @@ std::string unix_of(const std::string &win) { char *u = tt_win_to_unix(win.c_str
 /* ================================================================== system stores */
 pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 store *host_roots;
+/* Microsoft's roots in Windows' Root store: the one list for the Root store and TLS (review 79 F5: three copies) */
+const char *const MS_WINDOWS_ROOTS[] = { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 };
+constexpr int N_MS_WINDOWS_ROOTS = (int)(sizeof MS_WINDOWS_ROOTS / sizeof MS_WINDOWS_ROOTS[0]);
 /* the host's CA bundle and Microsoft's roots, read once: the root store (read only) */
 store *host_root_store()
 {
@@ -725,7 +728,7 @@ store *host_root_store()
      * Microsoft-signed files end at them. Programs that verify what they install look for exactly
      * that (the VC++ 2010 setup engine walks its cabinet's chain to the root and fails on a partial
      * one; bug: without these the chain stopped at the intermediate certificate). */
-    for (const char *pem : { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 }) {
+    for (const char *pem : MS_WINDOWS_ROOTS) {
         std::vector<BYTE> f(pem, pem + strlen(pem));
         int fmt; DWORD err;
         s->loading = true;
@@ -744,7 +747,7 @@ void tt_tls_add_windows_roots(void *ctx)
 {
     X509_STORE *st = ctx ? SSL_CTX_get_cert_store((SSL_CTX *)ctx) : nullptr;
     if (!st) return;
-    for (const char *pem : { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 }) {
+    for (const char *pem : MS_WINDOWS_ROOTS) {
         BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
         X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
         if (x) { X509_STORE_add_cert(st, x); X509_free(x); }   /* a duplicate is ignored */
@@ -754,12 +757,12 @@ void tt_tls_add_windows_roots(void *ctx)
 /* the same roots as DER, for an OpenSSL that is not Titania's own (libcurl's, src/http.cpp): made once */
 int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max)
 {
-    static std::vector<unsigned char> blobs[4];
+    static std::vector<unsigned char> blobs[N_MS_WINDOWS_ROOTS];
     static int state;   /* 0 not made, 1 being made, 2 made */
     int s0 = 0;
     if (__atomic_compare_exchange_n(&state, &s0, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         int i = 0;
-        for (const char *pem : { MS_ROOT_2011, MS_ROOT_2010, MS_ROOT_2001, MS_ROOT_1997 }) {
+        for (const char *pem : MS_WINDOWS_ROOTS) {
             BIO *b = BIO_new_mem_buf(pem, (int)strlen(pem));
             X509 *x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
             unsigned char *der = nullptr;
