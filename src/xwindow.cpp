@@ -844,6 +844,7 @@ struct embed {
     HWND focus_win = NULL;       /* the window under the child that has the keyboard focus (another process's) */
     bool focus_pending = false;  /* XE_FOCUS accepted, P's process's focus window not set yet: keys go to it */
     HWND refocus = NULL;         /* had the focus when its toplevel was deactivated: gets it back on activation */
+    uint64_t reparked = 0;       /* held or parked swapchain frames committed when it was shown again (test hook) */
 };
 /* live ones (dead records leave the list, the structs stay: channels name them) */
 std::vector<embed *> embeds;
@@ -857,6 +858,7 @@ bool cursor_reapply;         /* the pointer left cursor_by: tt_user_cursor_reapp
  * compositor signals the release point itself). Under tt_wl_lock. */
 bool hold_shown(remote_buf *b)
 {
+    return false;
     channel *c = b->c;
     if (!c->e || c->ctl || c->closed || c->e->viewable || !c->shown_ok || c->shown.id != b->id || c->shown.point || c->has_parked || !c->queue.empty()) return false;
     c->parked = c->shown; c->has_parked = true; c->shown_ok = false;
@@ -1174,7 +1176,8 @@ void *channel_thread(void *arg)
         if (c->has_parked && !blocked) {
             frame f = c->parked;
             c->has_parked = false; c->in_flight = false;
-            if (!show(c, f)) advance(c);
+            if (show(c, f)) { if (c->e) c->e->reparked++; }
+            else advance(c);
         }
         /* a frame callback that does not come (window hidden), or a parked frame: move on after
          * 100 ms. The newest parked frame stays while nothing is queued behind it: the presenter has
@@ -1569,6 +1572,13 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
 {
     int64_t px = -1;
     out[0] = out[1] = out[2] = out[3] = 0;
+    if (x == -4) {   /* swapchain frames on embedded children of top shown again after a hide (review 104b M3) */
+        int64_t n = 0;
+        tt_wl_lock();
+        for (embed *e : embeds) if (e->top == top) n += tt_wl_embed_reshown(e->surf) + (int64_t)e->reparked;
+        tt_wl_unlock();
+        return n;
+    }
     if (x == -3) {   /* how many embedded children of top are not on its current surface (review 104b M4) */
         tt_window *tw = tt_window_get(top);
         int n = 0;

@@ -2303,8 +2303,11 @@ struct tt_wl_embed {
     int px, py;                         /* the subsurface position sent last */
     struct wl_buffer *buf; int bw, bh;  /* attached now */
     bool placed, mapped;
+    bool keep, kept;                    /* the attached frame is a swapchain's / it is kept while unmapped (embed_unmap) */
+    unsigned reshown;                   /* kept frames shown again (test hook) */
 };
 static std::vector<struct tt_wl_embed *> wl_embeds;   /* live ones, under tt_wl_lock */
+static void embed_unmap(struct tt_wl_embed *e);
 /* the toplevel surface s is given up (replace_surface) or destroyed: subsurfaces of embedded children on
  * it go now (review 104b M4: a later surface at the same address looked like the same one, and the
  * child never appeared again); the next placement makes new ones. Under tt_wl_lock. */
@@ -2313,10 +2316,10 @@ static void embeds_detach(struct wl_surface *s)
     if (!s) return;
     for (struct tt_wl_embed *e : wl_embeds) {
         if (e->parent != s) continue;
+        embed_unmap(e);
         if (e->sub) wl_subsurface_destroy(e->sub);
         e->sub = NULL; e->parent = NULL; e->parent_serial = 0;
-        if (e->mapped) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
-        e->mapped = false; e->buf = NULL; e->placed = false;
+        e->placed = false;
     }
 }
 struct tt_wl_embed *tt_wl_embed_create(void)
@@ -2370,40 +2373,58 @@ static bool embed_view(struct tt_wl_embed *e)
 }
 /* true: the child is visible here but nothing is attached (hidden before, or new): its process must
  * send a frame (XE_EXPOSE) */
+/* Not on screen any more. A swapchain's frame stays attached (review 104b M3): the subsurface role goes
+ * instead, which unmaps the surface without giving the buffer back, and the frame is shown again when
+ * the child is (a presenter that only draws on damage has nothing else to show; with explicit sync the
+ * compositor would signal its release point and the image would be reused). GDI frames are detached
+ * (the child's process sends the whole frame again on XE_EXPOSE). Under tt_wl_lock. */
+static void embed_unmap(struct tt_wl_embed *e)
+{
+    if (!e->mapped) return;
+    if (e->keep && e->buf) {
+        if (e->sub) wl_subsurface_destroy(e->sub);
+        e->sub = NULL; e->parent = NULL; e->parent_serial = 0;
+        e->kept = true;
+    } else {
+        wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface);
+        e->buf = NULL;
+    }
+    e->mapped = false;
+}
 bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis)
 {
     if (!e) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
     bool on = ww && ww->surface && ww->shown && !ww->is_popup;
-    if (on && (!e->parent || e->parent_serial != ww->surf_serial)) {   /* first placement, or the toplevel has a new surface */
+    bool want = on && vis.right > vis.left && vis.bottom > vis.top;
+    e->pos = pos; e->vis = vis;
+    e->sx = ww && ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0;
+    e->sy = ww && ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+    if (!want) embed_unmap(e);
+    /* first placement, or the toplevel has a new surface (a kept frame gets its role back only when it
+     * is to be seen: with a role on a mapped parent it would be shown) */
+    if (on && (!e->parent || e->parent_serial != ww->surf_serial) && (want || !e->kept)) {
+        embed_unmap(e);
         if (e->sub) wl_subsurface_destroy(e->sub);
         e->sub = wl_subcompositor_get_subsurface(wl.subcompositor, e->surface, ww->surface);
         wl_subsurface_set_desync(e->sub);
         if (ww->vk_surface) wl_subsurface_place_above(e->sub, ww->vk_surface);
         e->parent = ww->surface; e->parent_serial = ww->surf_serial;
         e->px = e->py = INT_MIN;
-        if (e->mapped) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
-        e->mapped = false; e->buf = NULL;
     }
     e->placed = on;
-    e->pos = pos; e->vis = vis;
-    e->sx = ww && ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0;
-    e->sy = ww && ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
-    bool want = on && vis.right > vis.left && vis.bottom > vis.top;
-    if (on) {
+    if (on && e->sub) {
         int x = (int)lround((pos.left + vis.left) * e->sx), y = (int)lround((pos.top + vis.top) * e->sy);
         bool moved = x != e->px || y != e->py;
         if (moved) { wl_subsurface_set_position(e->sub, x, y); e->px = x; e->py = y; }
         if (e->mapped) {
-            /* hidden or clipped away: unmapped; the buffer may go back to its process now */
-            if (!embed_view(e)) { wl_surface_attach(e->surface, NULL, 0, 0); e->mapped = false; e->buf = NULL; }
-            wl_surface_commit(e->surface);
+            if (!embed_view(e)) embed_unmap(e);   /* clipped away */
+            else wl_surface_commit(e->surface);
+        } else if (e->kept && want) {   /* the swapchain's frame kept through the hide */
+            if (embed_view(e)) { wl_surface_commit(e->surface); e->mapped = true; e->kept = false; e->reshown++; }
         }
         if (moved && ww->configured) wl_surface_commit(ww->surface);   /* the position is the parent's state */
-    } else if (e->mapped && e->sub) {
-        wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface);
-        e->mapped = false; e->buf = NULL;
     }
     bool need = want && !e->mapped;
     tt_wl_unlock();
@@ -2423,6 +2444,7 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top)
     tt_wl_unlock();
     return stale;
 }
+unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lock(); unsigned n = e->reshown; tt_wl_unlock(); return n; }
 int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
@@ -2435,8 +2457,8 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     bool on = embed_view(e);
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
     if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
-        if (was) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
-        e->mapped = false; e->buf = NULL;
+        if (was || e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        e->mapped = false; e->buf = NULL; e->kept = false;
         tt_wl_unlock();
         if (was) flush();
         return false;
@@ -2457,7 +2479,8 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     bool told = f && f->shown && wl.presentation;
     if (told) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, e->surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
     wl_surface_commit(e->surface);
-    e->mapped = true;
+    e->mapped = true; e->kept = false;
+    e->keep = !damage;   /* a swapchain's frame (GDI frames have their damage) */
     tt_wl_unlock();
     flush();
     if (f && f->shown && !told) f->shown(f->shown_data, 0);
@@ -2469,7 +2492,7 @@ void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b)
 {
     if (!e) return;
     tt_wl_lock();
-    if (e->buf == b) e->buf = NULL;
+    if (e->buf == b) { e->buf = NULL; e->kept = false; }
     tt_wl_unlock();
 }
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data)

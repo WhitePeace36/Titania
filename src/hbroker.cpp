@@ -171,6 +171,7 @@ bool serve(int c)
         if (fd >= 0) close(fd);
         if (!tt_xembed_serve(-1, m.handle, m.access, cr.pid)) { r.status = 1400; send_msg(c, r, -1); return false; }
         if (!send_msg(c, r, -1)) return false;
+        set_timeouts(c, 0);   /* the channel polls (review 104b L10) */
         return tt_xembed_serve(c, m.handle, m.access, cr.pid);
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
