@@ -153,6 +153,11 @@ run "dbghelp (export symbols, StackWalk64, image helpers, minidumps)" "DBGHELP O
 run "winhier (window enumeration and z-order, FindWindowEx, hit-testing, TrackMouseEvent)" "WINHIER OK" env TITANIA_STRICT=1 ../titania winhier.exe
 run "cursoricon (icons and cursors: resources, files, DIB/PNG images, masks, DrawIconEx)" "CURSORICON OK" env TITANIA_STRICT=1 ../titania cursoricon.exe
 run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contexts, ROT; OLE registry, storage, advise, in-place menu helpers)" "COMRT OK" env TITANIA_STRICT=1 ../titania comrt.exe
+run "comlocal (out-of-process COM: LocalServer32, type library and proxy DLL marshalling, STA/MTA, ROT, server lifetime, Explorer's ShellWindows)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe
+_other=$([ "$B" = build32 ] && echo build || echo build32)
+if [ -e "$_other/tests/comlocal_server.exe" ] && [ -e "$_other/tests/comlocal_ps.dll" ]; then
+    run "comlocal across architectures (32 <-> 64-bit client and server)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe cross
+else skip "comlocal across architectures" "build the other architecture's test-bins"; fi
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "steambridge (Steam bridge setup: ActiveProcess pid of the running Steam, SteamClientDll(64), client DLLs in the prefix; scratch Steam)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B"

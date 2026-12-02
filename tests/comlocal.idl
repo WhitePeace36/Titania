@@ -1,0 +1,41 @@
+/* tests/comlocal.c: interfaces of the out-of-process COM test (widl builds the header, the type library
+ * the server embeds and the proxy/stub DLL from this file) */
+import "oaidl.idl";
+import "ocidl.idl";
+
+/* marshalled through the type library (oleautomation) */
+[object, uuid(7a3c1e10-5b2d-4c8e-9f61-0d2b3a4c5e01), oleautomation]
+interface ITestCallback : IUnknown { HRESULT Call([in] LONG n, [out, retval] LONG *r); }
+
+[object, uuid(7a3c1e11-5b2d-4c8e-9f61-0d2b3a4c5e01), dual, oleautomation]
+interface ITestAuto : IDispatch {
+    [id(1)] HRESULT Add([in] LONG a, [in] LONG b, [out, retval] LONG *sum);
+    [id(2)] HRESULT Concat([in] BSTR a, [in] BSTR b, [out, retval] BSTR *r);
+    [id(3)] HRESULT Echo([in] VARIANT v, [out, retval] VARIANT *r);
+    [id(4)] HRESULT Callback([in] ITestCallback *cb, [in] LONG n, [out, retval] LONG *r);
+    [id(5), propget] HRESULT Pid([out, retval] LONG *pid);
+    [id(6)] HRESULT Scale([in] double d, [in] float f, [out, retval] double *r);
+    [id(7)] HRESULT Array([in] SAFEARRAY(LONG) a, [out, retval] LONG *sum);
+    [id(8)] HRESULT Thread([out, retval] LONG *tid);
+}
+
+/* marshalled through the MIDL proxy/stub DLL (not oleautomation) */
+[object, uuid(7a3c1e12-5b2d-4c8e-9f61-0d2b3a4c5e01)]
+interface ITestCustom : IUnknown {
+    HRESULT Sum([in] LONG n, [in, size_is(n)] const LONG *v, [out] LONG *sum);
+    HRESULT Name([in, string] const WCHAR *in, [out, string] WCHAR **out);
+    HRESULT Fill([in] LONG n, [out, size_is(n)] BYTE *buf);
+    HRESULT Rect([in] const RECT *r, [out] RECT *o);
+    HRESULT Ping(void);
+    HRESULT GetObj([in] REFIID iid, [out, iid_is(iid)] void **pp);
+    HRESULT Twice([in, out] LONG *v, [in] hyper h, [in] double d, [out] hyper *hr);
+    HRESULT Rot([in] LONG on);
+}
+
+[uuid(7a3c1e1f-5b2d-4c8e-9f61-0d2b3a4c5e01), version(1.0)]
+library TestLocalLib {
+    importlib("stdole2.tlb");
+    interface ITestCallback;
+    interface ITestAuto;
+    [uuid(7a3c1e20-5b2d-4c8e-9f61-0d2b3a4c5e01)] coclass TestLocal { [default] interface ITestAuto; };
+}

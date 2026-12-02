@@ -167,7 +167,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec perflib webview2
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec perflib webview2 comlocal
 TEST_LIBS := -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -421,6 +421,22 @@ $(BUILD)/tests/uacchild_%.exe: tests/uacchild.c | $(BUILD)/tests
 	printf '1 24 "uacchild_%s.manifest"\n' $* > $(BUILD)/tests/uacchild_$*.rc
 	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/uacchild_$*_rc.o $(BUILD)/tests/uacchild_$*.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_$*_rc.o -ladvapi32
+# out-of-process COM: widl makes the header, the type library and the proxy/stub DLL from tests/comlocal.idl
+WIDL ?= widl
+WIDLINC ?= /usr/include/wine/windows
+CLT := $(BUILD)/tests/comlocal
+$(CLT).h $(CLT)_p.c $(CLT)_i.c $(CLT).tlb &: tests/comlocal.idl | $(BUILD)/tests
+	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal.h -p -P comlocal_p.c -u -U comlocal_i.c -t -T comlocal.tlb $(CURDIR)/$<
+$(BUILD)/tests/comlocal_ps.dll: $(CLT)_p.c tests/comlocal_dlldata.c $(CLT)_i.c
+	printf 'EXPORTS\nDllGetClassObject\nDllCanUnloadNow\n' > $(CLT)_ps.def
+	$(MINGW) -O2 -shared -static -Wl,--kill-at -I$(BUILD)/tests -DPROXY_DELEGATION -DPROXY_CLSID_IS='{0x7a3c1e24,0x5b2d,0x4c8e,{0x9f,0x61,0x0d,0x2b,0x3a,0x4c,0x5e,0x01}}' \
+	  -o $@ $(CLT)_p.c tests/comlocal_dlldata.c $(CLT)_i.c $(CLT)_ps.def -lrpcrt4 -loleaut32 -lole32 -luuid
+$(BUILD)/tests/comlocal_server.exe: tests/comlocal_server.c $(CLT).h $(CLT)_i.c $(CLT).tlb
+	printf '1 TYPELIB "comlocal.tlb"\n' > $(CLT)_server.rc
+	$(WINDRES) -I $(BUILD)/tests -o $(CLT)_server_rc.o $(CLT)_server.rc
+	$(MINGW) -O2 -static -I$(BUILD)/tests -o $@ $< $(CLT)_i.c $(CLT)_server_rc.o $(TEST_LIBS)
+$(BUILD)/tests/comlocal.exe: tests/comlocal.c $(CLT).h $(CLT)_i.c $(BUILD)/tests/comlocal_server.exe $(BUILD)/tests/comlocal_ps.dll
+	$(MINGW) -O2 -static -I$(BUILD)/tests -o $@ $< $(CLT)_i.c $(TEST_LIBS)
 # an in-process COM server registered at run time
 $(BUILD)/tests/comrt.exe: tests/comrt.c $(BUILD)/tests/comserver.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)

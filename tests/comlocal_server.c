@@ -1,0 +1,184 @@
+/* tests/comlocal.c: the LocalServer32 of the out-of-process COM test. COM starts it with -Embedding; it
+ * registers CLSID_TestLocal (REGCLS_MULTIPLEUSE) and CLSID_TestSingle (REGCLS_SINGLEUSE), both suspended
+ * until CoResumeClassObjects, in a single-threaded apartment with a message loop, and exits when
+ * CoReleaseServerProcess reaches zero. "-noregister": exits without registering (activation must fail
+ * with CO_E_SERVER_EXEC_FAILURE). The type library of ITestAuto/ITestCallback is its TYPELIB resource. */
+#define COBJMACROS
+#include <stdio.h>
+#include <windows.h>
+#include <ole2.h>
+#include <oleauto.h>
+#include "comlocal.h"
+
+const GUID CLSID_TestSingle = { 0x7a3c1e21, 0x5b2d, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x01 } };
+const GUID CLSID_TestMta = { 0x7a3c1e25, 0x5b2d, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x01 } };
+static DWORD main_tid;
+static HANDLE mta_done;   /* -mta: the multithreaded server waits for this instead of running a message loop */
+
+static void server_release(void)
+{
+    if (CoReleaseServerProcess()) return;
+    if (mta_done) SetEvent(mta_done); else PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
+}
+
+typedef struct { ITestAuto ITestAuto_iface; ITestCustom ITestCustom_iface; LONG ref; DWORD rot; } Obj;
+static Obj *from_auto(ITestAuto *i) { return CONTAINING_RECORD(i, Obj, ITestAuto_iface); }
+static Obj *from_custom(ITestCustom *i) { return CONTAINING_RECORD(i, Obj, ITestCustom_iface); }
+
+static HRESULT obj_qi(Obj *o, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDispatch) || IsEqualIID(iid, &IID_ITestAuto)) *out = &o->ITestAuto_iface;
+    else if (IsEqualIID(iid, &IID_ITestCustom)) *out = &o->ITestCustom_iface;
+    else { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&o->ref);
+    return S_OK;
+}
+static ULONG obj_release(Obj *o)
+{
+    LONG r = InterlockedDecrement(&o->ref);
+    if (!r) { HeapFree(GetProcessHeap(), 0, o); server_release(); }
+    return r;
+}
+
+static HRESULT WINAPI a_qi(ITestAuto *i, REFIID iid, void **out) { return obj_qi(from_auto(i), iid, out); }
+static ULONG WINAPI a_addref(ITestAuto *i) { return InterlockedIncrement(&from_auto(i)->ref); }
+static ULONG WINAPI a_release(ITestAuto *i) { return obj_release(from_auto(i)); }
+static HRESULT WINAPI a_gtic(ITestAuto *i, UINT *n) { *n = 0; return S_OK; }
+static HRESULT WINAPI a_gti(ITestAuto *i, UINT n, LCID l, ITypeInfo **ti) { *ti = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI a_gidn(ITestAuto *i, REFIID iid, LPOLESTR *names, UINT n, LCID l, DISPID *ids)
+{
+    HRESULT hr = S_OK;
+    for (UINT k = 0; k < n; k++) {
+        if (!lstrcmpiW(names[k], L"Add")) ids[k] = 1;
+        else if (!lstrcmpiW(names[k], L"Concat")) ids[k] = 2;
+        else { ids[k] = DISPID_UNKNOWN; hr = DISP_E_UNKNOWNNAME; }
+    }
+    return hr;
+}
+/* Add(a, b): the sum; a by-reference b gets a * 10 back (the caller's variable must change) */
+static HRESULT WINAPI a_invoke(ITestAuto *i, DISPID id, REFIID iid, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *err)
+{
+    if (id == 2) {
+        if (ei) { memset(ei, 0, sizeof *ei); ei->scode = E_FAIL; ei->bstrDescription = SysAllocString(L"no Concat through Invoke"); }
+        return DISP_E_EXCEPTION;
+    }
+    if (id != 1) return DISP_E_MEMBERNOTFOUND;
+    if (!dp || dp->cArgs != 2) return DISP_E_BADPARAMCOUNT;
+    VARIANT *b = &dp->rgvarg[0], *a = &dp->rgvarg[1];
+    LONG av = V_VT(a) == VT_I4 ? V_I4(a) : 0, bv = V_VT(b) == VT_I4 ? V_I4(b) : V_VT(b) == (VT_I4 | VT_BYREF) ? *V_I4REF(b) : 0;
+    if (V_VT(b) == (VT_I4 | VT_BYREF)) *V_I4REF(b) = av * 10;
+    if (res) { V_VT(res) = VT_I4; V_I4(res) = av + bv; }
+    return S_OK;
+}
+static HRESULT WINAPI a_add(ITestAuto *i, LONG a, LONG b, LONG *sum) { *sum = a + b; return S_OK; }
+static HRESULT WINAPI a_concat(ITestAuto *i, BSTR a, BSTR b, BSTR *r)
+{
+    UINT la = SysStringLen(a), lb = SysStringLen(b);
+    *r = SysAllocStringLen(NULL, la + lb);
+    memcpy(*r, a, la * 2); memcpy(*r + la, b, lb * 2);
+    return S_OK;
+}
+static HRESULT WINAPI a_echo(ITestAuto *i, VARIANT v, VARIANT *r) { VariantInit(r); return VariantCopy(r, &v); }
+static HRESULT WINAPI a_callback(ITestAuto *i, ITestCallback *cb, LONG n, LONG *r)
+{
+    LONG sum = 0, x;
+    for (LONG k = 0; k < n; k++) { HRESULT hr = ITestCallback_Call(cb, k, &x); if (FAILED(hr)) return hr; sum += x; }
+    *r = sum;
+    return S_OK;
+}
+static HRESULT WINAPI a_pid(ITestAuto *i, LONG *pid) { *pid = (LONG)GetCurrentProcessId(); return S_OK; }
+static HRESULT WINAPI a_scale(ITestAuto *i, double d, float f, double *r) { *r = d * f; return S_OK; }
+static HRESULT WINAPI a_array(ITestAuto *i, SAFEARRAY *a, LONG *sum)
+{
+    LONG lo, hi, *p; *sum = 0;
+    if (!a || SafeArrayGetDim(a) != 1) return E_INVALIDARG;
+    SafeArrayGetLBound(a, 1, &lo); SafeArrayGetUBound(a, 1, &hi);
+    SafeArrayAccessData(a, (void **)&p);
+    for (LONG k = 0; k <= hi - lo; k++) *sum += p[k];
+    SafeArrayUnaccessData(a);
+    return S_OK;
+}
+static HRESULT WINAPI a_thread(ITestAuto *i, LONG *tid) { *tid = (LONG)GetCurrentThreadId(); return S_OK; }
+static ITestAutoVtbl auto_vtbl = { a_qi, a_addref, a_release, a_gtic, a_gti, a_gidn, a_invoke, a_add, a_concat, a_echo, a_callback, a_pid, a_scale, a_array, a_thread };
+
+static HRESULT WINAPI c_qi(ITestCustom *i, REFIID iid, void **out) { return obj_qi(from_custom(i), iid, out); }
+static ULONG WINAPI c_addref(ITestCustom *i) { return InterlockedIncrement(&from_custom(i)->ref); }
+static ULONG WINAPI c_release(ITestCustom *i) { return obj_release(from_custom(i)); }
+static HRESULT WINAPI c_sum(ITestCustom *i, LONG n, const LONG *v, LONG *sum) { *sum = 0; for (LONG k = 0; k < n; k++) *sum += v[k]; return S_OK; }
+static HRESULT WINAPI c_name(ITestCustom *i, const WCHAR *in, WCHAR **out)
+{
+    size_t n = wcslen(in);
+    *out = CoTaskMemAlloc((n + 7) * 2);
+    memcpy(*out, L"hello ", 12); memcpy(*out + 6, in, (n + 1) * 2);
+    return S_OK;
+}
+static HRESULT WINAPI c_fill(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k = 0; k < n; k++) buf[k] = (BYTE)(k * 3); return n ? S_OK : S_FALSE; }
+static HRESULT WINAPI c_rect(ITestCustom *i, const RECT *r, RECT *o) { o->left = r->left * 2; o->top = r->top * 2; o->right = r->right * 2; o->bottom = r->bottom * 2; return S_OK; }
+static HRESULT WINAPI c_ping(ITestCustom *i) { return S_OK; }
+static HRESULT WINAPI c_getobj(ITestCustom *i, REFIID iid, void **pp) { return obj_qi(from_custom(i), iid, pp); }
+static HRESULT WINAPI c_twice(ITestCustom *i, LONG *v, LONGLONG h, double d, LONGLONG *hr) { *v *= 2; *hr = h * 2 + (LONGLONG)d; return S_OK; }
+static HRESULT WINAPI c_rot(ITestCustom *i, LONG on)
+{
+    Obj *o = from_custom(i);
+    if (on) return RegisterActiveObject((IUnknown *)&o->ITestAuto_iface, &CLSID_TestLocal, ACTIVEOBJECT_WEAK, &o->rot);
+    HRESULT hr = RevokeActiveObject(o->rot, NULL);
+    o->rot = 0;
+    return hr;
+}
+static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot };
+
+static HRESULT WINAPI cf_qi(IClassFactory *cf, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IClassFactory)) { *out = cf; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cf_addref(IClassFactory *cf) { return 2; }
+static ULONG WINAPI cf_release(IClassFactory *cf) { return 1; }
+static HRESULT WINAPI cf_create(IClassFactory *cf, IUnknown *outer, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    Obj *o = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *o);
+    o->ITestAuto_iface.lpVtbl = &auto_vtbl; o->ITestCustom_iface.lpVtbl = &custom_vtbl; o->ref = 1;
+    CoAddRefServerProcess();
+    HRESULT hr = obj_qi(o, iid, out);
+    obj_release(o);
+    return hr;
+}
+static HRESULT WINAPI cf_lock(IClassFactory *cf, BOOL lock) { if (lock) CoAddRefServerProcess(); else server_release(); return S_OK; }
+static IClassFactoryVtbl cf_vtbl = { cf_qi, cf_addref, cf_release, cf_create, cf_lock };
+static IClassFactory factory = { &cf_vtbl }, factory_single = { &cf_vtbl };
+
+int main(int argc, char **argv)
+{
+    BOOL embedding = FALSE, mta = FALSE;
+    for (int k = 1; k < argc; k++) {
+        if (!strcmp(argv[k], "-Embedding") || !strcmp(argv[k], "/Embedding")) embedding = TRUE;
+        if (!strcmp(argv[k], "-noregister")) return 0;
+        if (!strcmp(argv[k], "-mta")) mta = TRUE;
+    }
+    if (!embedding) { printf("comlocal_server: started without -Embedding\n"); return 3; }
+    if (mta) {   /* calls run on COM's threads */
+        DWORD c = 0;
+        mta_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (FAILED(CoRegisterClassObject(&CLSID_TestMta, (IUnknown *)&factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &c))) return 7;
+        WaitForSingleObject(mta_done, INFINITE);
+        CoRevokeClassObject(c);
+        CoUninitialize();
+        return 0;
+    }
+    main_tid = GetCurrentThreadId();
+    MSG msg;
+    PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);   /* the thread's queue exists before anyone posts WM_QUIT */
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    DWORD c1 = 0, c2 = 0;
+    if (FAILED(CoRegisterClassObject(&CLSID_TestLocal, (IUnknown *)&factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED, &c1))) return 4;
+    if (FAILED(CoRegisterClassObject(&CLSID_TestSingle, (IUnknown *)&factory_single, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE | REGCLS_SUSPENDED, &c2))) return 5;
+    if (FAILED(CoResumeClassObjects())) return 6;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    CoRevokeClassObject(c1);
+    CoRevokeClassObject(c2);
+    CoUninitialize();
+    return 0;
+}
