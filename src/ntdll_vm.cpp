@@ -274,8 +274,11 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (alloc_type & 0x4000) return ST_NOT_SUPPORTED;   /* placeholders */
     uint64_t total = o->u.mapping.size;
     if (offset >= total || (*size && (offset + *size > total || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
-    DWORD access;
-    if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
+    DWORD access = 0x4 /* FILE_MAP_READ */;
+    /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
+     * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
+    if (!(o->u.mapping.prot & SEC_IMAGE))
+        if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
     if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return ST_INVALID_PARAMETER_3;   /* beyond user space */
     API(mv, "kernel32", MapViewOfFileEx, void *(WINAPI *MapViewOfFileEx_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *));

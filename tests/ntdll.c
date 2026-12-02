@@ -508,6 +508,28 @@ static void test_sections(void)
             CHECK(pNtUnmapViewOfSection(self, iv) == (NTSTATUS)0xC0000019);   /* STATUS_NOT_MAPPED_VIEW: gone */
         }
         CloseHandle(is);
+        /* Bug (review 75 re-check R1): a PAGE_EXECUTE image section mapped with a PAGE_READWRITE view (the loader's
+         * sequence) failed with STATUS_SECTION_PROTECTION; Windows maps it, each section with its own protection */
+        sf = CreateFileW(self_path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        is = NULL;
+        CHECK(pNtCreateSection(&is, SECTION_ALL_ACCESS, NULL, NULL, PAGE_EXECUTE, SEC_IMAGE, sf) == 0 && is);
+        CloseHandle(sf);
+        iv = NULL; ivs = 0;
+        CHECK(pNtMapViewOfSection(is, self, &iv, 0, 0, NULL, &ivs, 1, 0, PAGE_READWRITE) == (NTSTATUS)0x40000003);
+        if (iv) {
+            MEMORY_BASIC_INFORMATION imbi;
+            CHECK(VirtualQuery(iv, &imbi, sizeof imbi) && imbi.Type == MEM_IMAGE && imbi.Protect == PAGE_READONLY);   /* the headers */
+            IMAGE_SECTION_HEADER *ish = IMAGE_FIRST_SECTION(mnt);
+            for (int k = 0; k < mnt->FileHeader.NumberOfSections; k++) {
+                if (ish[k].Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+                    CHECK(VirtualQuery((BYTE *)iv + ish[k].VirtualAddress, &imbi, sizeof imbi) && imbi.Type == MEM_IMAGE &&
+                          (imbi.Protect == PAGE_EXECUTE_READ || imbi.Protect == PAGE_EXECUTE_WRITECOPY || imbi.Protect == PAGE_EXECUTE_READWRITE));
+                    break;
+                }
+            }
+            CHECK(pNtUnmapViewOfSection(self, iv) == 0);
+        }
+        CloseHandle(is);
     }
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, (HANDLE)0xdead0) == ST_INVALID_HANDLE);
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0);
