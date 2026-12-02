@@ -472,7 +472,134 @@ static void test_xml_decl(void)
     IXMLDOMDocument2_Release(d);
 }
 
-int main(void)
+/* XMLHTTP / ServerXMLHTTP against tests/http_server.py (port from the command line) */
+static int sink_calls; static LONG sink_states[8];
+static IXMLHTTPRequest *sink_req;
+static HRESULT WINAPI sink_qi(IDispatch *d, REFIID iid, void **out) { *out = d; return S_OK; }
+static ULONG WINAPI sink_ref(IDispatch *d) { return 1; }
+static HRESULT WINAPI sink_tic(IDispatch *d, UINT *n) { *n = 0; return S_OK; }
+static HRESULT WINAPI sink_ti(IDispatch *d, UINT i, LCID l, ITypeInfo **t) { return E_NOTIMPL; }
+static HRESULT WINAPI sink_ids(IDispatch *d, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { return E_NOTIMPL; }
+static HRESULT WINAPI sink_invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *a)
+{
+    LONG st = -1;
+    IXMLHTTPRequest_get_readyState(sink_req, &st);   /* calling back into the request from the callback */
+    if (id == 0 && sink_calls < 8) sink_states[sink_calls] = st;
+    sink_calls++;
+    return S_OK;
+}
+static IDispatchVtbl sink_vtbl = { sink_qi, sink_ref, sink_ref, sink_tic, sink_ti, sink_ids, sink_invoke };
+static IDispatch sink = { &sink_vtbl };
+
+static void test_xmlhttp(const char *port)
+{
+    IXMLHTTPRequest *x = NULL; IServerXMLHTTPRequest *sx = NULL;
+    WCHAR url[128]; BSTR m = SysAllocString(L"GET"), u, s = NULL;
+    VARIANT vf, ve; VariantInit(&vf); vf.vt = VT_BOOL; vf.boolVal = VARIANT_FALSE; VariantInit(&ve);
+    LONG st = -1;
+    CLSID cls;
+    CHECK(CLSIDFromProgID(L"Msxml2.XMLHTTP.6.0", &cls) == S_OK && IsEqualCLSID(&cls, &CLSID_XMLHTTP60));
+    CHECK(CLSIDFromProgID(L"Microsoft.XMLHTTP", &cls) == S_OK);
+    CHECK(CoCreateInstance(&CLSID_XMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&x) == S_OK && x);
+    if (!x) return;
+    /* XMLHTTP is no ServerXMLHTTP */
+    CHECK(IXMLHTTPRequest_QueryInterface(x, &IID_IServerXMLHTTPRequest, (void **)&sx) == E_NOINTERFACE && !sx);
+    /* before open */
+    CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
+    CHECK(IXMLHTTPRequest_get_readyState(x, NULL) == E_POINTER);
+    CHECK(IXMLHTTPRequest_send(x, ve) == E_FAIL);
+    BSTR hn = SysAllocString(L"X-A"), hv = SysAllocString(L"1");
+    CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == E_FAIL);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == E_FAIL);
+    /* bad open calls */
+    swprintf(url, 128, L"http://127.0.0.1:%hs/hello", port); u = SysAllocString(url);
+    CHECK(IXMLHTTPRequest_open(x, NULL, u, vf, ve, ve) == E_INVALIDARG);
+    CHECK(IXMLHTTPRequest_open(x, m, NULL, vf, ve, ve) == E_INVALIDARG);
+    BSTR ftp = SysAllocString(L"ftp://127.0.0.1/x");
+    CHECK(IXMLHTTPRequest_open(x, m, ftp, vf, ve, ve) == (HRESULT)0x80072EE6);   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+    SysFreeString(ftp);
+    /* GET with readyState callbacks (async requests complete inside send) */
+    sink_req = x;
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(x, &sink) == S_OK);
+    VARIANT vt; VariantInit(&vt); vt.vt = VT_BOOL; vt.boolVal = VARIANT_TRUE;
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && sink_calls == 1 && sink_states[0] == 1);
+    CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == S_OK);
+    CHECK(IXMLHTTPRequest_setRequestHeader(x, NULL, hv) == E_INVALIDARG);
+    CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
+    CHECK(sink_calls == 4 && sink_states[1] == 2 && sink_states[2] == 3 && sink_states[3] == 4);
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(x, NULL) == S_OK);
+    CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 4);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 200);
+    CHECK(IXMLHTTPRequest_get_statusText(x, &s) == S_OK && beq(s, L"OK")); SysFreeString(s);
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == S_OK && beq(s, L"hello world")); SysFreeString(s);
+    BSTR xt = SysAllocString(L"x-test"), none = SysAllocString(L"X-None");
+    CHECK(IXMLHTTPRequest_getResponseHeader(x, xt, &s) == S_OK && beq(s, L"abc")); SysFreeString(s);
+    CHECK(IXMLHTTPRequest_getResponseHeader(x, none, &s) == S_FALSE); SysFreeString(s);
+    CHECK(IXMLHTTPRequest_getResponseHeader(x, xt, NULL) == E_POINTER);
+    CHECK(IXMLHTTPRequest_getAllResponseHeaders(x, &s) == S_OK && s && wcsstr(s, L"X-Test: abc\r\n") && !wcsstr(s, L"HTTP/1.1")); SysFreeString(s);
+    VARIANT b; VariantInit(&b);
+    CHECK(IXMLHTTPRequest_get_responseBody(x, &b) == S_OK && b.vt == (VT_ARRAY | VT_UI1) && b.parray->rgsabound[0].cElements == 11 && !memcmp(b.parray->pvData, "hello world", 11));
+    VariantClear(&b);
+    CHECK(IXMLHTTPRequest_get_responseStream(x, &b) == S_OK && b.vt == VT_UNKNOWN);
+    if (b.vt == VT_UNKNOWN) { char buf[32] = {0}; ULONG got = 0; IStream_Read((IStream *)b.punkVal, buf, 31, &got); CHECK(got == 11 && !strcmp(buf, "hello world")); }
+    VariantClear(&b);
+    IDispatch *rx = NULL;   /* not XML: an empty document */
+    CHECK(IXMLHTTPRequest_get_responseXML(x, &rx) == S_OK && rx);
+    if (rx) { IXMLDOMDocument *dd = NULL; IXMLDOMElement *e = (void *)1;
+        CHECK(IDispatch_QueryInterface(rx, &IID_IXMLDOMDocument, (void **)&dd) == S_OK && IXMLDOMDocument_get_documentElement(dd, &e) == S_FALSE && !e);
+        if (dd) IXMLDOMDocument_Release(dd); IDispatch_Release(rx); }
+    CHECK(IXMLHTTPRequest_send(x, ve) == E_FAIL);   /* sent already: open again first */
+    /* POST a document body, read it back as XML */
+    IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+    CHECK(load_str(d, L"<?xml version=\"1.0\" encoding=\"UTF-8\"?><p>\x00e4</p>") == S_OK);
+    BSTR post = SysAllocString(L"post");
+    swprintf(url, 128, L"http://127.0.0.1:%hs/echo", port); SysFreeString(u); u = SysAllocString(url);
+    CHECK(IXMLHTTPRequest_open(x, post, u, vf, ve, ve) == S_OK);
+    VARIANT body; VariantInit(&body); body.vt = VT_DISPATCH; body.pdispVal = (IDispatch *)d;
+    CHECK(IXMLHTTPRequest_send(x, body) == S_OK);
+    CHECK(IXMLHTTPRequest_getResponseHeader(x, SysAllocString(L"X-Method"), &s) == S_OK && beq(s, L"POST")); SysFreeString(s);
+    CHECK(IXMLHTTPRequest_get_responseXML(x, &rx) == S_OK && rx);
+    if (rx) { IXMLDOMDocument *dd = NULL; BSTR t = NULL;
+        CHECK(IDispatch_QueryInterface(rx, &IID_IXMLDOMDocument, (void **)&dd) == S_OK && IXMLDOMDocument_get_text(dd, &t) == S_OK && beq(t, L"\x00e4"));
+        SysFreeString(t); if (dd) IXMLDOMDocument_Release(dd); IDispatch_Release(rx); }
+    /* a string body is sent as UTF-8 */
+    CHECK(IXMLHTTPRequest_open(x, post, u, vf, ve, ve) == S_OK);
+    body.vt = VT_BSTR; body.bstrVal = SysAllocString(L"\x00e4");
+    CHECK(IXMLHTTPRequest_send(x, body) == S_OK); VariantClear(&body);
+    CHECK(IXMLHTTPRequest_getResponseHeader(x, SysAllocString(L"X-Len"), &s) == S_OK && beq(s, L"2")); SysFreeString(s);
+    IXMLDOMDocument2_Release(d); SysFreeString(post);
+    /* 404 is a completed request */
+    swprintf(url, 128, L"http://127.0.0.1:%hs/missing", port); SysFreeString(u); u = SysAllocString(url);
+    CHECK(IXMLHTTPRequest_open(x, m, u, vf, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 404);
+    /* abort resets */
+    CHECK(IXMLHTTPRequest_abort(x) == S_OK && IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
+    IXMLHTTPRequest_Release(x);
+
+    /* ServerXMLHTTP: options, timeouts, a refused connection */
+    CHECK(CoCreateInstance(&CLSID_ServerXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IServerXMLHTTPRequest, (void **)&sx) == S_OK && sx);
+    if (sx) {
+        VARIANT o; VariantInit(&o);
+        CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_URL_CODEPAGE, &o) == S_OK && o.vt == VT_I4 && o.lVal == 65001);
+        CHECK(IServerXMLHTTPRequest_getOption(sx, 99, &o) == E_INVALIDARG);
+        CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_URL, NULL) == E_INVALIDARG);
+        CHECK(IServerXMLHTTPRequest_setTimeouts(sx, -2, 0, 0, 0) == E_INVALIDARG);
+        CHECK(IServerXMLHTTPRequest_setTimeouts(sx, 1000, 1000, 1000, 1000) == S_OK);
+        VARIANT_BOOL ok = VARIANT_TRUE;
+        swprintf(url, 128, L"http://127.0.0.1:%hs/hello", port); SysFreeString(u); u = SysAllocString(url);
+        CHECK(IServerXMLHTTPRequest_open(sx, m, u, vf, ve, ve) == S_OK && IServerXMLHTTPRequest_send(sx, ve) == S_OK);
+        CHECK(IServerXMLHTTPRequest_waitForResponse(sx, ve, &ok) == S_OK && ok == VARIANT_TRUE);
+        CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_URL, &o) == S_OK && o.vt == VT_BSTR && beq(o.bstrVal, url)); VariantClear(&o);
+        SysFreeString(u); u = SysAllocString(L"http://127.0.0.1:1/x");   /* nothing listens on port 1 */
+        CHECK(IServerXMLHTTPRequest_open(sx, m, u, vf, ve, ve) == S_OK && IServerXMLHTTPRequest_send(sx, ve) == (HRESULT)0x80072EFD);
+        CHECK(IServerXMLHTTPRequest_get_status(sx, &st) == E_FAIL);
+        IServerXMLHTTPRequest_Release(sx);
+    }
+    SysFreeString(m); SysFreeString(u); SysFreeString(hn); SysFreeString(hv); SysFreeString(xt); SysFreeString(none);
+}
+
+int main(int argc, char **argv)
 {
     CoInitialize(NULL);
     CLSID cls;
@@ -627,6 +754,7 @@ int main(void)
     test_load_paths();
     test_xslt();
     test_xml_decl();
+    if (argc > 1) test_xmlhttp(argv[1]); else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");
     return fails;

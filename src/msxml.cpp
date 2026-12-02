@@ -487,6 +487,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         xdoc = d; node = (xmlNodePtr)d; d->_private = this;
     }
     HRESULT parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok);
+    bool save_bytes(std::string *out);
 
     HRESULT WINAPI get_doctype(IXMLDOMDocumentType **out) override { if (out) *out = NULL; return S_FALSE; }
     HRESULT WINAPI get_implementation(IXMLDOMImplementation **out) override;
@@ -1801,13 +1802,10 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
     } else { tt_VariantClear(&s); return E_INVALIDARG; }
     return parse(bytes, false, ok);
 }
-HRESULT WINAPI Document::save(VARIANT dst_in)
+/* the document as save() writes it: in its declaration's encoding, CRLF line ends */
+bool Document::save_bytes(std::string *crlf_out)
 {
-    if ((dst_in.vt & VT_BYREF) && !dst_in.byref) return E_INVALIDARG;
-    VARIANT dst; tt_VariantInit(&dst);
-    if (tt_VariantCopyInd_(&dst, &dst_in) < 0) return E_INVALIDARG;
-    struct Clear { VARIANT *v; ~Clear() { tt_VariantClear(v); } } clear_ = { &dst };
-    LOCK;
+    std::string &crlf = *crlf_out;
     /* the encoding named by the <?xml?> declaration (UTF-8 without one); the declaration itself is
      * the document's first child and is written like any other node */
     std::string enc = "UTF-8";
@@ -1820,21 +1818,31 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
         }
     }
     xmlBufferPtr buf = xmlBufferCreate();
-    if (!buf) return E_OUTOFMEMORY;
+    if (!buf) return false;
     xmlSaveCtxtPtr sc = xmlSaveToBuffer(buf, enc.c_str(), XML_SAVE_NO_DECL);
     if (!sc) { enc = "UTF-8"; sc = xmlSaveToBuffer(buf, "UTF-8", XML_SAVE_NO_DECL); }   /* an encoding libxml2 does not know */
-    if (!sc) { xmlBufferFree(buf); return E_OUTOFMEMORY; }
+    if (!sc) { xmlBufferFree(buf); return false; }
     xmlSaveDoc(sc, xdoc);
     xmlSaveClose(sc);
     std::string out((const char *)xmlBufferContent(buf), (size_t)xmlBufferLength(buf));
     xmlBufferFree(buf);
     /* MSXML writes CRLF line ends (in 16-bit units for UTF-16) */
-    std::string crlf;
     if (out.size() >= 2 && ((unsigned char)out[0] == 0xFF && (unsigned char)out[1] == 0xFE)) {
         for (size_t i = 0; i + 1 < out.size(); i += 2) { if (out[i] == '\n' && !out[i + 1]) crlf.append("\r\0", 2); crlf.append(out, i, 2); }
     } else if (out.size() >= 2 && ((unsigned char)out[0] == 0xFE && (unsigned char)out[1] == 0xFF)) {
         for (size_t i = 0; i + 1 < out.size(); i += 2) { if (!out[i] && out[i + 1] == '\n') crlf.append("\0\r", 2); crlf.append(out, i, 2); }
     } else for (char c : out) { if (c == '\n') crlf += '\r'; crlf += c; }
+    return true;
+}
+HRESULT WINAPI Document::save(VARIANT dst_in)
+{
+    if ((dst_in.vt & VT_BYREF) && !dst_in.byref) return E_INVALIDARG;
+    VARIANT dst; tt_VariantInit(&dst);
+    if (tt_VariantCopyInd_(&dst, &dst_in) < 0) return E_INVALIDARG;
+    struct Clear { VARIANT *v; ~Clear() { tt_VariantClear(v); } } clear_ = { &dst };
+    LOCK;
+    std::string crlf;
+    if (!save_bytes(&crlf)) return E_OUTOFMEMORY;
     if (dst.vt == VT_BSTR) {
         char *u = tt_win_to_unix(utf8(dst.bstrVal).c_str());
         FILE *f = u ? fopen(u, "wb") : NULL;
@@ -2118,6 +2126,24 @@ HRESULT create_xsl_template(const GUID &iid, void **out)
 }
 
 } // namespace msx
+
+/* for msxml_http.cpp: responseXML and request bodies */
+HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, IDispatch **out)
+{
+    msx::Document *d = new msx::Document();
+    d->set_version(3, false);
+    VARIANT_BOOL ok;
+    HRESULT hr;
+    { tt::ScopedLock lock_(msx::msx_lock); hr = d->parse(bytes, false, &ok); }
+    *out = d;
+    return hr;
+}
+bool tt_msxml_doc_bytes(IUnknown *u, std::string *out)
+{
+    tt::ScopedLock lock_(msx::msx_lock);
+    msx::Document *d = msx::our_document(u);
+    return d && d->save_bytes(out);
+}
 
 /* ------------------------------------------------------------------ class registration */
 
