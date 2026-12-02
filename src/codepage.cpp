@@ -746,6 +746,7 @@ static WINAPI BOOL tt_IsDBCSLeadByteEx(UINT cp, BYTE b)
     return t && t->maxchar == 2 && tt_cp_lead(t, b);
 }
 bool tt_acp_lead(unsigned char b) { const cp_table *t = tt_acp_table; return t && t->maxchar == 2 && tt_cp_lead(t, b); }
+bool tt_acp_dbcs(void) { const cp_table *t = tt_acp_table; return t && t->maxchar == 2; }
 static WINAPI BOOL tt_IsDBCSLeadByte(BYTE b)
 {
     const cp_table *t = tt_acp_table;

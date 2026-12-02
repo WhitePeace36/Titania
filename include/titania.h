@@ -847,6 +847,7 @@ unsigned tt_locale_oem_cp(const char *locale);
 unsigned tt_locale_ansi_cp(const char *locale);
 /* a DBCS lead byte of the ANSI code page (IsDBCSLeadByte) */
 bool tt_acp_lead(unsigned char b);
+bool tt_acp_dbcs(void);                              /* the ANSI code page is a double-byte one (932, 936, 949, 950, 1361) */
 /* single-byte characters of the ANSI code page: case mapping (only pairs the code page has) and
  * classes (1 alpha, 2 upper, 4 lower, 8 digit); tt_acp_case maps a string, double-byte characters stay */
 unsigned char tt_acp_upper(unsigned char b);

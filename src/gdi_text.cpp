@@ -869,11 +869,30 @@ static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
     return extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, -1, nullptr, nullptr, sz);
 }
 static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, s, n, false, fit ? max : -1, fit, dx, sz); }
+/* the A form counts in bytes: *fit is the bytes of the characters that fit, dx has an entry per byte
+ * (both bytes of a double-byte character get its extent), as Windows (bug: they were in UTF-16
+ * units, a DBCS caller read half its array as garbage and cut strings in the middle of a character) */
 static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
 {
+    if (!sz) return FALSE;
     std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
     tt::A16 w(a.c_str());
-    return sz && extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, fit ? max : -1, fit, dx, sz);
+    int wl = (int)tt_wcslen(w.c_str()), al = (int)strlen(a.c_str());
+    if (wl == al || (!fit && !dx))   /* one unit per byte: the counts are the same */
+        return extent(h, w.c_str(), wl, false, fit ? max : -1, fit, dx, sz);
+    std::vector<int> wdx(dx ? (size_t)wl : 0);
+    int wfit = 0;
+    if (!extent(h, w.c_str(), wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? wdx.data() : nullptr, sz)) return FALSE;
+    int chars = fit ? wfit : wl, i = 0, j = 0;   /* i: UTF-16 units, j: bytes */
+    while (i < chars && j < al) {
+        const char *p = a.c_str() + j, *q = tt_cp_next_char(tt_acp, p);
+        int nb = (int)(q - p), nu = std::max(1, tt_acp_to_utf16(p, nb, nullptr, 0));
+        if (i + nu > chars) break;
+        if (dx) for (int b = 0; b < nb; b++) dx[j + b] = wdx[(size_t)(i + nu - 1)];
+        i += nu; j += nb;
+    }
+    if (fit) *fit = j;
+    return TRUE;
 }
 static WINAPI BOOL tt_GetTextExtentPointI(HDC h, const WORD *gi, int n, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, -1, nullptr, nullptr, sz); }
 static WINAPI BOOL tt_GetTextExtentExPointI(HDC h, const WORD *gi, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, fit ? max : -1, fit, dx, sz); }
@@ -893,10 +912,19 @@ static UINT acp_char(UINT c)
     WCHAR w[2];
     return tt_acp_to_utf16(b, n, w, 2) == 1 ? w[0] : c;
 }
+/* the code range of GetCharWidth(32)A, GetCharABCWidthsA and their Float forms: single bytes in a
+ * single-byte (or UTF-8) code page; in a double-byte one codes up to 0xFFFF that share the lead byte
+ * (lead << 8 | trail). Windows fails any other range (bug: they were all taken, 0..0xFFFFFFFF
+ * walked four billion characters through the caller's buffer). */
+static bool a_range_ok(UINT first, UINT last)
+{
+    if (last < first) return false;
+    return tt_acp_dbcs() ? last <= 0xFFFF && (first ^ last) <= 0xFF : last <= 0xFF;
+}
 /* GetCharWidth(32)A: a range of ANSI code page characters */
 static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 {
-    if (!out || last < first) return FALSE;
+    if (!out || !a_range_ok(first, last)) return FALSE;
     if (tt_cp_is_utf8(tt_acp)) return tt_GetCharWidth32W(h, first, last, out);
     for (UINT c = first; c <= last; c++) if (!tt_GetCharWidth32W(h, acp_char(c), acp_char(c), out + (c - first))) return FALSE;
     return TRUE;
@@ -932,7 +960,7 @@ static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
 }
 static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 {
-    if (!out || last < first) return FALSE;
+    if (!out || !a_range_ok(first, last)) return FALSE;
     if (tt_cp_is_utf8(tt_acp)) return tt_GetCharABCWidthsW(h, first, last, out);
     for (UINT c = first; c <= last; c++) if (!tt_GetCharABCWidthsW(h, acp_char(c), acp_char(c), out + (c - first))) return FALSE;   /* the ANSI code page */
     return TRUE;
@@ -2160,7 +2188,7 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
 /* the float widths of ANSI codes: below 0x80 every ANSI code page is ASCII */
 static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *out)
 {
-    if (!out || last < first) return FALSE;
+    if (!out || !a_range_ok(first, last)) return FALSE;
     for (UINT c = first; c <= last; c++) {
         char b[2]; int k = 0;
         if (c > 0xFF) b[k++] = (char)(c >> 8);
@@ -2172,7 +2200,7 @@ static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *ou
 }
 static WINAPI BOOL tt_GetCharABCWidthsFloatA(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
-    if (!out || last < first) return FALSE;
+    if (!out || !a_range_ok(first, last)) return FALSE;
     for (UINT c = first; c <= last; c++) {
         char b[2]; int k = 0;
         if (c > 0xFF) b[k++] = (char)(c >> 8);
