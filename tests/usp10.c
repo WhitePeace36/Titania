@@ -5,6 +5,7 @@
  * Runs headless on a memory DC. */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <windows.h>
 #include <usp10.h>
 
@@ -724,7 +725,7 @@ static void test_string(void)
     {
         SCRIPT_STRING_ANALYSIS stars = NULL;
         const SIZE *s1 = ScriptString_pSize(ssa);
-        static const WCHAR star[] = { '*', '*', '*', '*', '*', '*', '*', '*', '*', '*' };
+        static const WCHAR star[] = { 'T', 'T', 'T', 'T', 'T', 'T', 'T', 'T', 'T', 'T' };   /* pString[0], cString times */
         ScriptStringAnalyse(dc, star, 10, 40, -1, SSA_GLYPHS, 0, NULL, NULL, NULL, NULL, NULL, &stars);
         CHECK(stars && s1->cx == ScriptString_pSize(stars)->cx);
         ScriptStringFree(&stars);
@@ -789,6 +790,455 @@ static void test_threads(void)
     ScriptFreeCache(&shared_sc);
 }
 
+/* ---- review fixes (topic 97 r2) */
+static int shape_place_all(HFONT font, const WCHAR *s, int n, WORD *glyphs, int *ng_out, WORD *lc, BOOL inhibit)
+{
+    SCRIPT_ITEM items[16];
+    SCRIPT_CACHE sc = NULL;
+    int ni = 0, total = 0, ng_all = 0, i;
+    SelectObject(dc, font);
+    if (ScriptItemize(s, n, 15, NULL, NULL, items, &ni) != S_OK) return -1;
+    for (i = 0; i < ni; i++) {
+        int len = items[i + 1].iCharPos - items[i].iCharPos, ng = 0, k, adv[64];
+        SCRIPT_VISATTR va[64];
+        GOFFSET off[64];
+        items[i].a.s.fInhibitLigate = inhibit;
+        if (ScriptShape(dc, &sc, s + items[i].iCharPos, len, 64, &items[i].a, glyphs + ng_all, lc + items[i].iCharPos, va, &ng) != S_OK) return -1;
+        if (ScriptPlace(dc, &sc, glyphs + ng_all, ng, va, &items[i].a, adv, off, NULL) != S_OK) return -1;
+        for (k = 0; k < ng; k++) total += adv[k];
+        ng_all += ng;
+    }
+    ScriptFreeCache(&sc);
+    *ng_out = ng_all;
+    return total;
+}
+
+/* bug: Latin text got HarfBuzz's kerning and contextual alternates (and the fallback shaper no
+ * ligatures), so Uniscribe widths differed from GDI's and x86 from x86-64 */
+static void test_plain_scripts(void)
+{
+    static const WCHAR text[] = L"AVATAR Tofu office fi";
+    WORD glyphs[64], lc[64], fb03 = 0;
+    int ng = 0, w;
+    SIZE sz;
+    SelectObject(dc, latin_font);
+    GetTextExtentPoint32W(dc, text, 21, &sz);
+    w = shape_place_all(latin_font, text, 21, glyphs, &ng, lc, FALSE);
+    CHECK(ng == 21);   /* Liberation Sans has no standard ligatures */
+    CHECK(w == sz.cx);
+    if (w != sz.cx) printf("  width %d, GetTextExtentPoint32W %ld\n", w, sz.cx);
+    /* standard ligatures (Windows applies 'liga' to Latin: Wine's test, Calibri "ttfffi" -> 2
+     * glyphs), with and without HarfBuzz */
+    if (have_uni) {
+        SelectObject(dc, uni_font);
+        GetGlyphIndicesW(dc, L"\xfb03", 1, &fb03, GGI_MARK_NONEXISTING_GLYPHS);
+        if (fb03 != 0xffff && fb03) {
+            w = shape_place_all(uni_font, L"office", 6, glyphs, &ng, lc, FALSE);
+            CHECK(ng == 4 && glyphs[1] == fb03);
+            CHECK(lc[0] == 0 && lc[1] == 1 && lc[2] == 1 && lc[3] == 1 && lc[4] == 2 && lc[5] == 3);
+            /* fInhibitLigate: one glyph per character */
+            w = shape_place_all(uni_font, L"office", 6, glyphs, &ng, lc, TRUE);
+            CHECK(ng == 6 && glyphs[1] != fb03);
+        } else printf("SKIP ligatures: DejaVu Sans without U+FB03\n");
+    }
+}
+
+/* bug: ScriptPlace found the GPOS data of a run only among the last 8 shaped runs (shape a
+ * paragraph, then place it: the first runs lost their mark offsets) */
+static void test_place_many_runs(void)
+{
+    static const WCHAR bases[] = { 0x0628, 0x062a, 0x062b, 0x0646, 0x064a, 0x0633, 0x0634, 0x0635, 0x0636, 0x0637, 0x0638, 0x0639 };
+    WORD glyphs[12][8], lc[8];
+    SCRIPT_VISATTR va[12][8];
+    int ng[12], i, k, nonzero = 0;
+    SCRIPT_ITEM items[4];
+    SCRIPT_CACHE sc = NULL;
+    if (!have_uni) { printf("SKIP place-many: no Arabic font\n"); return; }
+    SelectObject(dc, uni_font);
+    for (i = 0; i < 12; i++) {
+        WCHAR s[3] = { bases[i], 0x064e, bases[i] };   /* letter, fatha, letter */
+        int ni;
+        ScriptItemize(s, 3, 3, NULL, NULL, items, &ni);
+        CHECKHR(ScriptShape(dc, &sc, s, 3, 8, &items[0].a, glyphs[i], lc, va[i], &ng[i]), S_OK);
+    }
+    for (i = 0; i < 12; i++) {
+        WCHAR s[3] = { bases[i], 0x064e, bases[i] };
+        int adv[8], adv2[8], ni;
+        GOFFSET off[8], off2[8];
+        SCRIPT_CACHE sc2 = NULL;
+        WORD g2[8], lc2[8];
+        SCRIPT_VISATTR va2[8];
+        int ng2 = 0;
+        ScriptItemize(s, 3, 3, NULL, NULL, items, &ni);
+        CHECKHR(ScriptPlace(dc, &sc, glyphs[i], ng[i], va[i], &items[0].a, adv, off, NULL), S_OK);
+        /* reference: shaped and placed right away */
+        CHECKHR(ScriptShape(dc, &sc2, s, 3, 8, &items[0].a, g2, lc2, va2, &ng2), S_OK);
+        CHECKHR(ScriptPlace(dc, &sc2, g2, ng2, va2, &items[0].a, adv2, off2, NULL), S_OK);
+        CHECK(ng2 == ng[i]);
+        for (k = 0; k < ng[i] && k < ng2; k++) {
+            CHECK(adv[k] == adv2[k] && off[k].du == off2[k].du && off[k].dv == off2[k].dv);
+            if (off2[k].du || off2[k].dv) nonzero++;
+        }
+        ScriptFreeCache(&sc2);
+    }
+    if (!nonzero) printf("NOTE place-many: no GPOS offsets in this font/shaper\n");
+    ScriptFreeCache(&sc);
+}
+
+/* bug: the last ScriptFreeCache destroyed the cache, so ScriptStringAnalyse+Free (and any
+ * stack-local SCRIPT_CACHE) rebuilt all font data on every call */
+static void test_cache_reuse(void)
+{
+    SCRIPT_CACHE sc = NULL, again = NULL;
+    SCRIPT_STRING_ANALYSIS ssa;
+    LONG h;
+    LARGE_INTEGER f, t0, t1;
+    int i;
+    double us;
+    SelectObject(dc, latin_font);
+    CHECKHR(ScriptCacheGetHeight(dc, &sc, &h), S_OK);
+    void *first = sc;
+    CHECKHR(ScriptFreeCache(&sc), S_OK);
+    CHECK(sc == NULL);
+    CHECKHR(ScriptCacheGetHeight(dc, &again, &h), S_OK);
+    CHECK(again == first);   /* the idle cache is used again */
+    {
+        /* ...but behaves like a new one: widths not asked for with a DC since are E_PENDING without one */
+        WORD g = 0;
+        ABC abc;
+        GetGlyphIndicesW(dc, L"W", 1, &g, 0);
+        CHECKHR(ScriptGetGlyphABCWidth(dc, &again, g, &abc), S_OK);
+        ScriptFreeCache(&again);
+        CHECKHR(ScriptCacheGetHeight(dc, &again, &h), S_OK);
+        CHECK(again == first);
+        CHECKHR(ScriptGetGlyphABCWidth(NULL, &again, g, &abc), E_PENDING);
+        CHECKHR(ScriptGetGlyphABCWidth(dc, &again, g, &abc), S_OK);
+        CHECKHR(ScriptGetGlyphABCWidth(NULL, &again, g, &abc), S_OK);
+    }
+    ScriptFreeCache(&again);
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    for (i = 0; i < 200; i++) {
+        ssa = NULL;
+        CHECKHR(ScriptStringAnalyse(dc, L"Hello World", 11, 32, -1, SSA_GLYPHS, 0, NULL, NULL, NULL, NULL, NULL, &ssa), S_OK);
+        ScriptStringFree(&ssa);
+    }
+    QueryPerformanceCounter(&t1);
+    us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / f.QuadPart / 200;
+    CHECK(us < 60);   /* was > 120 us per call with the font data rebuilt each time */
+    if (us >= 60) printf("  ScriptStringAnalyse+Free %.1f us\n", us);
+}
+
+/* bug: ScriptStringOut redrew the whole item once per selected character (2000 characters:
+ * a second per paint); the selection is one clipped draw per item */
+static void test_string_selection(void)
+{
+    static WCHAR line[2000];
+    SCRIPT_STRING_ANALYSIS ssa = NULL;
+    BITMAPINFO bi;
+    void *bits;
+    HBITMAP bmp, oldbmp;
+    RECT rc = { 0, 0, 200, 40 };
+    int i, x2, x5, inside = 0, outside = 0, y;
+    DWORD hl = GetSysColor(COLOR_HIGHLIGHT), want = ((hl & 0xff) << 16) | (hl & 0xff00) | ((hl >> 16) & 0xff);
+    LARGE_INTEGER f, t0, t1;
+
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 200; bi.bmiHeader.biHeight = -40;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    oldbmp = SelectObject(dc, bmp);
+    SelectObject(dc, latin_font);
+    FillRect(dc, &rc, GetStockObject(WHITE_BRUSH));
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, 0);
+    CHECKHR(ScriptStringAnalyse(dc, L"abcdefgh", 8, 16, -1, SSA_GLYPHS, 0, NULL, NULL, NULL, NULL, NULL, &ssa), S_OK);
+    ScriptStringCPtoX(ssa, 2, FALSE, &x2);
+    ScriptStringCPtoX(ssa, 5, FALSE, &x5);
+    CHECKHR(ScriptStringOut(ssa, 0, 0, 0, NULL, 2, 5, FALSE), S_OK);
+    GdiFlush();
+    /* highlight background exactly over characters 2..4 */
+    for (y = 0; y < 16; y++) for (i = 0; i < 100; i++) {
+        BOOL is_hl = (((DWORD *)bits)[y * 200 + i] & 0xffffff) == want;
+        if (i >= x2 + 1 && i < x5 - 1 && y == 1) inside += is_hl;
+        if ((i < x2 - 1 || i > x5) && is_hl) outside++;
+    }
+    CHECK(inside == x5 - x2 - 2);
+    CHECK(outside == 0);
+    ScriptStringFree(&ssa);
+    /* select-all of a long line costs about one draw */
+    for (i = 0; i < 2000; i++) line[i] = 'a' + i % 26;
+    CHECKHR(ScriptStringAnalyse(dc, line, 2000, 3100, -1, SSA_GLYPHS, 0, NULL, NULL, NULL, NULL, NULL, &ssa), S_OK);
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    CHECKHR(ScriptStringOut(ssa, 0, 0, 0, NULL, 0, 2000, FALSE), S_OK);
+    QueryPerformanceCounter(&t1);
+    CHECK((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < 100);   /* was ~1 s */
+    ScriptStringFree(&ssa);
+    SelectObject(dc, oldbmp);
+    DeleteObject(bmp);
+}
+
+/* bug: SSA_PASSWORD read cString characters of a one-character pString and drew '*' instead of it */
+static void test_password(void)
+{
+    SYSTEM_INFO si;
+    BYTE *page;
+    DWORD oldp;
+    WCHAR *pw;
+    char *pwa;
+    SCRIPT_STRING_ANALYSIS ssa = NULL, ref = NULL;
+    GetSystemInfo(&si);
+    page = VirtualAlloc(NULL, si.dwPageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    VirtualProtect(page + si.dwPageSize, si.dwPageSize, PAGE_NOACCESS, &oldp);
+    pw = (WCHAR *)(page + si.dwPageSize) - 1;   /* the last WCHAR before a guard page */
+    *pw = 'W';
+    SelectObject(dc, latin_font);
+    CHECKHR(ScriptStringAnalyse(dc, L"WWWWWW", 6, 16, -1, SSA_GLYPHS, 0, NULL, NULL, NULL, NULL, NULL, &ref), S_OK);
+    CHECKHR(ScriptStringAnalyse(dc, pw, 6, 16, -1, SSA_GLYPHS | SSA_PASSWORD, 0, NULL, NULL, NULL, NULL, NULL, &ssa), S_OK);
+    CHECK(ssa && ref && ScriptString_pSize(ssa)->cx == ScriptString_pSize(ref)->cx);
+    ScriptStringFree(&ssa);
+    pwa = (char *)(page + si.dwPageSize) - 1;
+    *pwa = 'W';
+    CHECKHR(ScriptStringAnalyse(dc, pwa, 6, 16, 0, SSA_GLYPHS | SSA_PASSWORD, 0, NULL, NULL, NULL, NULL, NULL, &ssa), S_OK);
+    CHECK(ssa && ScriptString_pSize(ssa)->cx == ScriptString_pSize(ref)->cx);
+    ScriptStringFree(&ssa);
+    ScriptStringFree(&ref);
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
+static int ink_box(const DWORD *bits, int w, int h, int x0, int x1, int *left, int *right, int *top)
+{
+    int x, y, n = 0;
+    *left = 1 << 20; *right = -1; *top = 1 << 20;
+    for (y = 0; y < h; y++) for (x = x0; x < x1; x++)
+        if ((bits[y * w + x] & 0xff) < 0x80) { n++; if (x < *left) *left = x; if (x > *right) *right = x; if (y < *top) *top = y; }
+    return n;
+}
+
+/* bug: ScriptTextOut drew RTL runs in logical order unreversed and, with GOFFSETs, one
+ * ExtTextOut per glyph at the pen (wrong with TA_RIGHT/TA_CENTER/TA_UPDATECP) */
+static void test_textout_order_align(void)
+{
+    static const WCHAR hh[] = { 'H', 'H', 'H', 'H' };
+    BITMAPINFO bi;
+    void *bits;
+    HBITMAP bmp, oldbmp;
+    RECT rc = { 0, 0, 200, 40 };
+    SCRIPT_CACHE sc = NULL;
+    SCRIPT_ITEM items[4];
+    WORD glyphs[8], lc[8];
+    SCRIPT_VISATTR va[8];
+    GOFFSET off[8];
+    int adv[8], n = 0, i, total = 0, l0, r0, t0, l1, r1, t1;
+    POINT cp;
+
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 200; bi.bmiHeader.biHeight = -40;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    oldbmp = SelectObject(dc, bmp);
+    SelectObject(dc, latin_font);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, 0);
+    ScriptItemize(hh, 4, 3, NULL, NULL, items, NULL);
+    CHECKHR(ScriptShape(dc, &sc, hh, 4, 8, &items[0].a, glyphs, lc, va, &n), S_OK);
+    CHECKHR(ScriptPlace(dc, &sc, glyphs, n, va, &items[0].a, adv, off, NULL), S_OK);
+    for (i = 0; i < n; i++) total += adv[i];
+    /* GOFFSET.dv moves a glyph up */
+    FillRect(dc, &rc, GetStockObject(WHITE_BRUSH));
+    off[1].dv = 3;
+    CHECKHR(ScriptTextOut(dc, &sc, 10, 10, 0, NULL, &items[0].a, NULL, 0, glyphs, n, adv, NULL, off), S_OK);
+    GdiFlush();
+    ink_box(bits, 200, 40, 10, 10 + adv[0], &l0, &r0, &t0);
+    ink_box(bits, 200, 40, 10 + adv[0], 10 + adv[0] + adv[1], &l1, &r1, &t1);
+    CHECK(t1 == t0 - 3);
+    /* TA_RIGHT: the run ends at x, offsets or not */
+    FillRect(dc, &rc, GetStockObject(WHITE_BRUSH));
+    SetTextAlign(dc, TA_RIGHT | TA_TOP);
+    CHECKHR(ScriptTextOut(dc, &sc, 150, 10, 0, NULL, &items[0].a, NULL, 0, glyphs, n, adv, NULL, off), S_OK);
+    GdiFlush();
+    ink_box(bits, 200, 40, 0, 200, &l0, &r0, &t0);
+    CHECK(r0 < 150 && l0 >= 150 - total);
+    /* TA_UPDATECP: one run, the current position moves by the run's width */
+    SetTextAlign(dc, TA_UPDATECP | TA_TOP | TA_LEFT);
+    MoveToEx(dc, 20, 10, NULL);
+    CHECKHR(ScriptTextOut(dc, &sc, 0, 0, 0, NULL, &items[0].a, NULL, 0, glyphs, n, adv, NULL, off), S_OK);
+    GetCurrentPositionEx(dc, &cp);
+    CHECK(cp.x == 20 + total && cp.y == 10);
+    SetTextAlign(dc, TA_TOP | TA_LEFT);
+    ScriptFreeCache(&sc);
+
+    /* an RTL run in logical order looks like the same run in visual order */
+    if (have_uni) {
+        static const WCHAR heb[] = { 0x05d0, 0x05d1, 0x05d2, 0x05d3 };
+        DWORD *copy = malloc(200 * 40 * 4);
+        int ni, diff = 0, ink, k;
+        SelectObject(dc, uni_font);
+        SCRIPT_CONTROL ctl = { 0 }; SCRIPT_STATE st = { 0 };
+        ScriptItemize(heb, 4, 3, &ctl, &st, items, &ni);
+        CHECK(items[0].a.fRTL);
+        CHECKHR(ScriptShape(dc, &sc, heb, 4, 8, &items[0].a, glyphs, lc, va, &n), S_OK);
+        CHECKHR(ScriptPlace(dc, &sc, glyphs, n, va, &items[0].a, adv, off, NULL), S_OK);
+        FillRect(dc, &rc, GetStockObject(WHITE_BRUSH));
+        CHECKHR(ScriptTextOut(dc, &sc, 10, 10, 0, NULL, &items[0].a, NULL, 0, glyphs, n, adv, NULL, off), S_OK);
+        GdiFlush();
+        memcpy(copy, bits, 200 * 40 * 4);
+        items[0].a.fLogicalOrder = 1;
+        CHECKHR(ScriptShape(dc, &sc, heb, 4, 8, &items[0].a, glyphs, lc, va, &n), S_OK);
+        CHECKHR(ScriptPlace(dc, &sc, glyphs, n, va, &items[0].a, adv, off, NULL), S_OK);
+        FillRect(dc, &rc, GetStockObject(WHITE_BRUSH));
+        CHECKHR(ScriptTextOut(dc, &sc, 10, 10, 0, NULL, &items[0].a, NULL, 0, glyphs, n, adv, NULL, off), S_OK);
+        GdiFlush();
+        for (k = 0; k < 200 * 40; k++) if (copy[k] != ((DWORD *)bits)[k]) diff++;
+        ink = ink_box(bits, 200, 40, 0, 200, &l0, &r0, &t0);
+        CHECK(ink > 20 && diff == 0);
+        free(copy);
+        ScriptFreeCache(&sc);
+    }
+    SelectObject(dc, oldbmp);
+    DeleteObject(bmp);
+}
+
+/* bug: itemizing runs of joiners was quadratic (32000 x U+200D: 0.5 s); runs of more than
+ * 65536 glyphs wrapped the WORD cluster map silently */
+static void test_long_runs(void)
+{
+    int n = 70000, i, cnt = 0, ng = 12345;
+    WCHAR *s = malloc(n * sizeof(WCHAR));
+    SCRIPT_ITEM *items = malloc((n + 2) * sizeof(SCRIPT_ITEM));
+    WORD *glyphs = malloc((n + 16) * sizeof(WORD)), *lc = malloc(n * sizeof(WORD));
+    SCRIPT_VISATTR *va = malloc((n + 16) * sizeof(SCRIPT_VISATTR));
+    SCRIPT_CACHE sc = NULL;
+    SCRIPT_STRING_ANALYSIS ssa = NULL;
+    LARGE_INTEGER f, t0, t1;
+    SCRIPT_CONTROL ctl = { 0 };
+    SCRIPT_STATE st = { 0 };
+
+    for (i = 0; i < 32000; i++) s[i] = 0x200d;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    CHECKHR(ScriptItemize(s, 32000, n + 1, NULL, NULL, items, &cnt), S_OK);
+    CHECKHR(ScriptItemize(s, 32000, n + 1, &ctl, &st, items, &cnt), S_OK);
+    ctl.fMergeNeutralItems = 1; st.uBidiLevel = 1;
+    for (i = 0; i < 32000; i++) s[i] = i & 1 ? ' ' : 0x200d;
+    CHECKHR(ScriptItemize(s, 32000, n + 1, &ctl, &st, items, &cnt), S_OK);
+    QueryPerformanceCounter(&t1);
+    CHECK((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < 150);
+    /* 70000 glyphs: E_OUTOFMEMORY, outputs untouched */
+    for (i = 0; i < n; i++) s[i] = 'a' + i % 26;
+    SelectObject(dc, latin_font);
+    ScriptItemize(s, 10, 3, NULL, NULL, items, &cnt);
+    lc[0] = 0x5555;
+    CHECKHR(ScriptShape(dc, &sc, s, n, n + 16, &items[0].a, glyphs, lc, va, &ng), E_OUTOFMEMORY);
+    CHECK(ng == 12345 && lc[0] == 0x5555);
+    CHECKHR(ScriptShape(dc, &sc, s, 65536, n + 16, &items[0].a, glyphs, lc, va, &ng), S_OK);
+    CHECK(ng == 65536 && lc[65535] == 65535);
+    CHECKHR(ScriptStringAnalyse(dc, s, n, n + 16, -1, SSA_GLYPHS, 0, NULL, NULL, NULL, NULL, NULL, &ssa), E_OUTOFMEMORY);
+    CHECK(ssa == NULL);
+    ScriptFreeCache(&sc);
+    free(s); free(items); free(glyphs); free(lc); free(va);
+}
+
+/* bug: one leading combining mark made every character of the text strong and even-levelled
+ * (the loop tested sc[0] instead of each character) */
+static void test_leading_mark(void)
+{
+    static const WCHAR text[] = { 0x0301, 0x05d0, 0x05d1, 0x05d2 };
+    SCRIPT_ITEM items[8];
+    SCRIPT_CONTROL ctl = { 0 };
+    SCRIPT_STATE st = { 0 };
+    int n = 0;
+    CHECKHR(ScriptItemize(text, 4, 7, &ctl, &st, items, &n), S_OK);
+    CHECK(n >= 1 && items[n - 1].a.fRTL && items[n - 1].a.s.uBidiLevel == 1 && items[n - 1].iCharPos <= 1);
+}
+
+/* a font whose cmap lists a subtable far outside the table (offset near 2^32: wrapped the
+ * bounds check with a 32-bit size_t); the bad record is skipped */
+static unsigned be16p(const BYTE *p) { return p[0] << 8 | p[1]; }
+static DWORD be32p(const BYTE *p) { return (DWORD)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static void test_hostile_cmap(void)
+{
+    HDC mdc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(mdc, latin_font);
+    DWORD len = GetFontData(mdc, 0, 0, NULL, 0), count = 0;
+    BYTE *b = len != GDI_ERROR ? malloc(len) : NULL, *cmap = NULL, *name = NULL;
+    int i, patched = 0;
+    SelectObject(mdc, old);
+    if (!b || GetFontData(mdc, 0, 0, b, len) != len || !memcmp(b, "ttcf", 4)) { printf("SKIP hostile cmap\n"); free(b); DeleteDC(mdc); return; }
+    for (i = 0; i < (int)be16p(b + 4); i++) {
+        if (!memcmp(b + 12 + 16 * i, "cmap", 4)) cmap = b + be32p(b + 12 + 16 * i + 8);
+        if (!memcmp(b + 12 + 16 * i, "name", 4)) name = b + be32p(b + 12 + 16 * i + 8);
+    }
+    if (cmap && name) {
+        /* the font gets its own family name ("Zqtfc..."); one non-Windows record -> (3,10) at 0xFFFFFFF0 */
+        int nrec = be16p(name + 2);
+        BYTE *str = name + be16p(name + 4);
+        for (i = 0; i < nrec; i++) {
+            BYTE *r = name + 6 + 12 * i, *s;
+            int id = be16p(r + 6), l = be16p(r + 8), k;
+            if (id != 1 && id != 4 && id != 16) continue;
+            s = str + be16p(r + 10);
+            if (be16p(r) == 1) for (k = 0; k < l; k++) s[k] = "Zqtfc"[k % 5];
+            else for (k = 0; k < l / 2; k++) { s[2 * k] = 0; s[2 * k + 1] = "Zqtfc"[k % 5]; }
+        }
+        for (i = 0; i < (int)be16p(cmap + 2); i++) {
+            BYTE *r = cmap + 4 + 8 * i;
+            if (be16p(r) == 3 && (be16p(r + 2) == 1 || be16p(r + 2) == 10)) continue;
+            r[0] = 0; r[1] = 3; r[2] = 0; r[3] = 10; r[4] = r[5] = r[6] = 0xff; r[7] = 0xf0;
+            patched = 1;
+            break;
+        }
+    }
+    if (patched) {
+        HANDLE h = AddFontMemResourceEx(b, len, NULL, &count);
+        LOGFONTA lf;
+        memset(&lf, 0, sizeof lf);
+        lf.lfHeight = -16; lf.lfCharSet = DEFAULT_CHARSET;
+        strcpy(lf.lfFaceName, "Zqtfc");
+        HFONT f = h ? CreateFontIndirectA(&lf) : NULL;
+        if (f) {
+            /* the family name may be longer: match any realized Zqtfc... face */
+            WCHAR face[64];
+            SCRIPT_CACHE sc = NULL;
+            WORD g[3] = { 0 }, want[3] = { 0 };
+            SelectObject(mdc, f);
+            GetTextFaceW(mdc, 64, face);
+            if (face[0] == 'Z') {
+                GetGlyphIndicesW(mdc, L"AbZ", 3, want, 0);
+                CHECKHR(ScriptGetCMap(mdc, &sc, L"AbZ", 3, 0, g), S_OK);
+                CHECK(g[0] == want[0] && g[1] == want[1] && g[2] == want[2] && want[0]);
+                ScriptFreeCache(&sc);
+            } else printf("SKIP hostile cmap: memory font not selected (%ls)\n", face);
+            SelectObject(mdc, old);
+            DeleteObject(f);
+        }
+        if (h) RemoveFontMemResourceEx(h);
+    } else printf("SKIP hostile cmap: no record to patch\n");
+    free(b);
+    DeleteDC(mdc);
+}
+
+/* ScriptBreak's per-thread ICU iterators are freed at thread exit (they leaked before) */
+static DWORD WINAPI breaker(void *arg)
+{
+    SCRIPT_ITEM items[2];
+    SCRIPT_LOGATTR la[11];
+    ScriptItemize(L"Hello world", 11, 2, NULL, NULL, items, NULL);
+    return ScriptBreak(L"Hello world", 11, &items[0].a, la) == S_OK && la[6].fSoftBreak ? 0 : 1;
+}
+static void test_break_threads(void)
+{
+    int i, bad = 0;
+    for (i = 0; i < 64; i++) {
+        DWORD code = 1;
+        HANDLE t = CreateThread(NULL, 0, breaker, NULL, 0, NULL);
+        WaitForSingleObject(t, 10000);
+        GetExitCodeThread(t, &code);
+        CloseHandle(t);
+        bad += code != 0;
+    }
+    CHECK(bad == 0);
+}
+
 int main(void)
 {
     WORD g = 0;
@@ -816,6 +1266,16 @@ int main(void)
     test_digits();
     test_string();
     test_threads();
+    test_plain_scripts();
+    test_place_many_runs();
+    test_cache_reuse();
+    test_string_selection();
+    test_password();
+    test_textout_order_align();
+    test_long_runs();
+    test_leading_mark();
+    test_hostile_cmap();
+    test_break_threads();
 
     DeleteDC(dc);
     if (fails) { printf("%d failures\n", fails); return 1; }
