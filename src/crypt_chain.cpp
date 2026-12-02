@@ -122,7 +122,7 @@ bool int_eq(const BLOB &a, const BLOB &b)
     while (nb && !b.pbData[nb - 1]) nb--;
     return na == nb && (!na || !memcmp(a.pbData, b.pbData, na));
 }
-bool sig_ok(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer)
+bool cr_sig_ok(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer)
 {
     DWORD err;
     return verify_signed_blob(subject->pbCertEncoded, subject->cbCertEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &err);
@@ -498,6 +498,18 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     if (authroot) stores.push_back(auto_store());
     DWORD timeout = para && para->cbSize > offsetof(CHAIN_PARA, dwUrlRetrievalTimeout) && para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout : e->timeout;
     bool retried = false;
+    /* signature checks are most of a chain's cost (4096-bit roots): each subject/issuer pair once,
+     * keyed by the certificates' encodings (not thumbprints: a SHA-1 collision must not pass) */
+    struct sig_memo { std::vector<BYTE> s, i; bool ok; };
+    std::vector<sig_memo> memo;
+    auto sig_ok = [&](const CERT_CONTEXT *subj, const CERT_CONTEXT *iss) {
+        auto same = [](const std::vector<BYTE> &v, const CERT_CONTEXT *c) { return v.size() == c->cbCertEncoded && !memcmp(v.data(), c->pbCertEncoded, v.size()); };
+        for (auto &m : memo) if (same(m.s, subj) && same(m.i, iss)) return m.ok;
+        bool ok = cr_sig_ok(subj, iss);
+        memo.push_back({ std::vector<BYTE>(subj->pbCertEncoded, subj->pbCertEncoded + subj->cbCertEncoded),
+                         std::vector<BYTE>(iss->pbCertEncoded, iss->pbCertEncoded + iss->cbCertEncoded), ok });
+        return ok;
+    };
 again:
     std::vector<const CERT_CONTEXT *> path = { dupc(leaf) };
     std::vector<DWORD> info(1, 0);
@@ -1037,7 +1049,7 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
         else {
             for (void *s : stores) {
                 std::vector<const CERT_CONTEXT *> cands = candidates(c, { s });
-                for (auto *x : cands) { if (!issuer && issuer_match(c, x) && sig_ok(c, x)) { issuer = x; own = true; } else cert_free(x); }
+                for (auto *x : cands) { if (!issuer && issuer_match(c, x) && cr_sig_ok(c, x)) { issuer = x; own = true; } else cert_free(x); }
                 if (issuer) break;
             }
         }
