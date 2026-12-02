@@ -1,0 +1,40 @@
+# Build the x86_64 runtime warning-free (-Werror) on Ubuntu 24.04 and Arch, then run a few headless
+# core tests (tests/ci_smoke.sh). The full suite (make check) needs a compositor, a sound server, a GPU,
+# Wine's widl and a current mingw-w64 (Ubuntu's 11.x lacks headers several tests use): it runs locally.
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+
+env:
+  CXXFLAGS: -O2 -g -Werror   # the runtime's C++ (the Makefile appends its own flags)
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make python3 pkg-config \
+            libwayland-dev wayland-protocols libxkbcommon-dev libpulse-dev libpixman-1-dev \
+            libfreetype-dev libfontconfig-dev libharfbuzz-dev libxml2-dev libxslt1-dev libpng-dev \
+            libssl-dev libicu-dev zlib1g-dev libcurl4-openssl-dev libgl-dev libegl-dev \
+            libpipewire-0.3-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
+            mingw-w64
+      - run: make -j4 runtime
+      - run: tests/ci_smoke.sh
+
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: deps
+        run: |
+          pacman -Syu --noconfirm --needed gcc make python pkgconf git wayland wayland-protocols libxkbcommon \
+            libpulse pixman freetype2 fontconfig harfbuzz libxml2 libxslt libpng openssl icu zlib curl libglvnd \
+            pipewire ffmpeg mingw-w64-gcc
+      - uses: actions/checkout@v4
+      - run: make -j4 runtime
+      - run: tests/ci_smoke.sh
