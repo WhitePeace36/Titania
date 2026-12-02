@@ -809,7 +809,8 @@ struct tt_spawn_shared {
     uint32_t inherit_off, inherit_count;      /* tt_inherit_entry[]: handles the child gets at the same values */
     uint32_t flags;                           /* TT_SPAWN_ELEVATED */
     uint32_t reserved2_off, reserved2_size;   /* STARTUPINFO.lpReserved2: the C runtime's inherited descriptor table */
-    uint32_t ctrl_group, pad;                 /* console process group (GenerateConsoleCtrlEvent); 0: the child's own id */
+    uint32_t ctrl_group;                      /* console process group (GenerateConsoleCtrlEvent); 0: the child's own id */
+    uint32_t parent_pid;                      /* the creator: the one process whose thread calls the child's broker takes */
     /* the child's primary thread, with TT_SPAWN_MAIN_THREAD (same layout in both runtimes: 32-bit fields, then 8-aligned) */
     uint32_t main_tid;                        /* futex: its thread id, published as it starts (CreateProcess waits for it) */
     uint32_t main_state;                      /* futex: TT_MAIN_* */
@@ -877,10 +878,13 @@ BOOL tt_rthread_context(tt_object *o, CONTEXT *c, bool set);
 BOOL tt_rthread_terminate(tt_object *o, DWORD code);
 void *tt_rthread_teb(tt_object *o);
 DWORD tt_rthread_tid(tt_object *o);
+/* ended (by itself or with its process: review 106 R2, a process is signalled after its threads); code: its exit code */
+bool tt_rthread_ended(tt_object *o, DWORD *code);
 /* the child side (process.cpp), called by the handle broker on a native thread: 0 or a Win32 error */
 DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out);
 enum { TT_MT_SUSPEND = 1, TT_MT_RESUME, TT_MT_GETCTX, TT_MT_SETCTX, TT_MT_TERMINATE };
-DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out);   /* hbroker.cpp: the call into the child */
+DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out);
+bool tt_spawn_thread_caller_ok(pid_t peer);   /* spawn.cpp: the peer is the process that created us (it alone holds our main thread's handle) */   /* hbroker.cpp: the call into the child */
 
 /* ---- I/O completion ports (iocp.cpp); posting uses only pthread primitives, so native threads may post ---- */
 void tt_iocp_post(tt_object *port, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);

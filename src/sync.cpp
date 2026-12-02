@@ -314,8 +314,11 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
             extern HANDLE tt_spawn_open(DWORD pid);
             HANDLE self = tt_spawn_open((DWORD)me);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            /* the rights asked for (DUPLICATE_SAME_ACCESS: all, as the pseudo handle has them). Review 106 R5: always all */
+            DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
+            if (want) tt_handle_set_access(self, want);
             if (tpid == me) { *dst = self; if (inherit) tt_handle_set_flags(self, 1, 1); return TRUE; }
-            uint32_t v = tt_hbroker_put(tpid, self, 0, inherit, &err);
+            uint32_t v = tt_hbroker_put(tpid, self, want, inherit, &err);
             tt_handle_close(self);
             if (!v) { tt_set_last_error(err); return FALSE; }
             *dst = (HANDLE)(uintptr_t)v;
@@ -602,7 +605,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : o->u.thread.ended;   /* (a child's primary thread: no tt_thread) */
+    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : tt_rthread_ended(o, NULL);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     default: return true;
     }
@@ -627,7 +630,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return __atomic_load_n(&o->u.timer.signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : __atomic_load_n(&o->u.thread.ended, __ATOMIC_RELAXED);
+    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : tt_rthread_ended(o, NULL);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     default: return true;
     }

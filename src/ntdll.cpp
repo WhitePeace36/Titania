@@ -863,7 +863,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         memset(o, 0, sizeof *o);
         if (remote) {
             tt_object *ro = href.get(), *p = ro->u.thread.proc;
-            o->ExitStatus = __atomic_load_n(&ro->u.thread.ended, __ATOMIC_ACQUIRE) ? (LONG)ro->u.thread.exit_code : 0x103;
+            DWORD rc; o->ExitStatus = tt_rthread_ended(ro, &rc) ? (LONG)rc : 0x103;
             o->TebBaseAddress = tt_rthread_teb(ro);   /* (the other runtime's: its low 32 bits) */
             o->UniqueProcess = (ULONG_PTR)p->u.process.pid; o->UniqueThread = (ULONG_PTR)tt_rthread_tid(ro);
         } else {
@@ -929,7 +929,13 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
         if (len < 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
-        ULONG granted = tt_handle_access(h) & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
+        ULONG raw = tt_handle_access(h);
+        ULONG granted = raw & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
+        if (o->type == TT_OBJ_PROCESS) {   /* the rights it was opened with, without the internal mark; 0: all (review 106 R5) */
+            memset(b, 0, 56); ((ULONG *)b)[1] = (raw & TT_PROCESS_ACCESS_TRACKED) ? raw & ~TT_PROCESS_ACCESS_TRACKED : 0x1FFFFF;
+            ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
+            return ST_SUCCESS;
+        }
         if (!granted && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
             int fl = fcntl(o->u.file.fd, F_GETFL);
             int acc = fl < 0 ? O_RDWR : fl & O_ACCMODE;

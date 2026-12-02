@@ -172,6 +172,7 @@ bool serve(int c)
         set_timeouts(c, 0);
         return tt_xwin_serve_messages(c);
     case HB_THREAD: {
+        if (!tt_spawn_thread_caller_ok(cr.pid)) { r.status = ERROR_ACCESS_DENIED; break; }
         alignas(16) CONTEXT ctx;
         bool has_ctx = m.handle == TT_MT_GETCTX || m.handle == TT_MT_SETCTX;
         if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { r.status = ERROR_NOT_SUPPORTED; break; }   /* the other runtime's CONTEXT */
@@ -511,17 +512,18 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
     /* (the child listens before its main thread starts). A suspension may wait 5 s for a thread stuck in libc. */
     set_timeouts(s, 10000);
-    if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_INVALID_HANDLE; }
+    /* a child that cannot be reached is ending (or gone): its thread is, as Windows says, ERROR_ACCESS_DENIED (review 106 R4) */
+    if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_ACCESS_DENIED; }
     alignas(16) CONTEXT tmp;
     if (has_ctx) memcpy(&tmp, c, sizeof tmp);
     hb_msg r; int fd = -1;
     bool ok = send_msg(s, m, -1) && (!has_ctx || send(s, &tmp, sizeof tmp, MSG_NOSIGNAL) == (ssize_t)sizeof tmp) && recv_msg(s, &r, &fd);
     if (fd >= 0) close(fd);
-    DWORD err = ok ? (DWORD)r.status : 109 /* ERROR_BROKEN_PIPE */;
+    DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;   /* (no answer: it is ending) */
     if (!err && op == TT_MT_GETCTX) {
         ssize_t n;
         do n = recv(s, &tmp, sizeof tmp, 0); while (n < 0 && errno == EINTR);
-        if (n != (ssize_t)sizeof tmp) err = 109;
+        if (n != (ssize_t)sizeof tmp) err = ERROR_ACCESS_DENIED;
         else { DWORD f = c->ContextFlags; memcpy(c, &tmp, sizeof tmp); c->ContextFlags = f; }
     }
     close(s);

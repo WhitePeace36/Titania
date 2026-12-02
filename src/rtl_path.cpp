@@ -204,7 +204,7 @@ WCHAR *full_name(const WCHAR *name, ULONG type)
 ULONG tt_dos_device(const WCHAR *name) { return dos_device(name); }
 
 /* dos_device on a UTF-8 path, for every Win32 file call and the C runtime (one set of rules with GetFullPathName and
- * CreateFile; no allocation, every CreateFile passes here). 0: no device name; TT_PATH_DEVICE: a device, its name in
+ * CreateFile; no allocation unless a device name follows a directory: every CreateFile passes here). 0: no device name; TT_PATH_DEVICE: a device, its name in
  * dev ("NUL", "COM1", "CONIN$"); TT_PATH_DEVICE_NODIR: "C:\missing\nul" (the directory does not exist:
  * ERROR_PATH_NOT_FOUND). (Review 100 R3: only CreateFile had the rules, DeleteFile("Z:\dir\nul") deleted a host
  * file named nul; R4: CreateFile converted every name starting with A, C, N, P or L to UTF-16 to look.) */

@@ -235,7 +235,11 @@ static int child(int argc, wchar_t **argv)
         TerminateJobObject(job, 77);
         return 95;
     }
-    if (!wcscmp(mode, L"tid")) return (int)GetCurrentThreadId();   /* the parent compares it with dwThreadId */
+    if (!wcscmp(mode, L"tid")) return (int)GetCurrentThreadId();
+    if (!wcscmp(mode, L"brokerprobe") && argc > 3) {   /* a thread call into another process's broker, as a non-parent */
+        LONG (WINAPI *rt)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+        return rt ? (int)rt(30, (DWORD)_wtoi(argv[3])) : 98;
+    }   /* the parent compares it with dwThreadId */
     if (!wcscmp(mode, L"ctmainexit")) {   /* the primary thread ends first, the process later */
         CreateThread(NULL, 0, ct_late_exit, NULL, 0, NULL);
         ExitThread(17);
@@ -2230,6 +2234,66 @@ static void test_child_thread(void)
         CHECK(nqip(closed, 0, x, sizeof(void *) * 6, &rl) == (LONG)0xC0000008);   /* STATUS_INVALID_HANDLE */
     }
     DeleteFileW(L"spawn_ct_touched");
+
+    /* Review 106 R1: the broker takes thread calls only from the creator (bug: any process of the user could suspend,
+     * redirect or end any Titania process's main thread) */
+    {
+        LONG (WINAPI *rt)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+        PROCESS_INFORMATION a, b; WCHAR args[64];
+        CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &a));
+        Sleep(300);                                                                 /* (it runs: its main thread exists) */
+        LONG own = rt ? rt(30, a.dwProcessId) : -1;
+        if (own) printf("the parent's thread call: %ld\n", own);
+        CHECK(own == 0);                                                            /* the parent may */
+        swprintf(args, 64, L"brokerprobe %lu", a.dwProcessId);
+        CHECK(spawn(args, 0, NULL, NULL, NULL, &b));                               /* a sibling may not */
+        CHECK(WaitForSingleObject(b.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(b.hProcess, &code) && code == ERROR_ACCESS_DENIED);
+        CloseHandle(b.hThread); CloseHandle(b.hProcess);
+        swprintf(args, 64, L"brokerprobe %lu", GetCurrentProcessId());              /* nor a child on its parent */
+        CHECK(spawn(args, 0, NULL, NULL, NULL, &b));
+        CHECK(WaitForSingleObject(b.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(b.hProcess, &code) && code == ERROR_ACCESS_DENIED);
+        CloseHandle(b.hThread); CloseHandle(b.hProcess);
+        /* R3: ResumeThread on a child that was not created suspended: 0 at once (it waited for the child's start) */
+        LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+        SetEnvironmentVariableW(L"TT_TEST_START_DELAY_MS", L"1000");   /* the child holds its start 1 s (test hook) */
+        CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &b));
+        SetEnvironmentVariableW(L"TT_TEST_START_DELAY_MS", NULL);
+        QueryPerformanceCounter(&t0); DWORD r = ResumeThread(b.hThread); QueryPerformanceCounter(&t1);
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
+        CHECK(r == 0);
+        if (ms > 200) printf("ResumeThread on a running child took %.1f ms\n", ms);
+        CHECK(ms < 200);   /* (the old path waited for the child's start: 1 s here) */
+        /* R5: GENERIC_EXECUTE brings PROCESS_TERMINATE; NtQueryObject shows the rights without internal bits;
+         * DuplicateHandle of the current-process pseudo handle takes the rights asked for */
+        HANDLE ge = OpenProcess(GENERIC_EXECUTE, FALSE, b.dwProcessId), lim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, b.dwProcessId);
+        LONG (WINAPI *nqo)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+        ULONG obi[14] = { 0 }; ULONG rl2 = 0;
+        CHECK(lim && nqo(lim, 0, obi, sizeof obi, &rl2) == 0 && obi[1] == 0x101000);
+        CHECK(ge && TerminateProcess(ge, 7));
+        CHECK(WaitForSingleObject(b.hProcess, 20000) == WAIT_OBJECT_0);
+        if (ge) CloseHandle(ge);
+        if (lim) CloseHandle(lim);
+        CloseHandle(b.hThread); CloseHandle(b.hProcess);
+        HANDLE me = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &me, SYNCHRONIZE, FALSE, 0));
+        SetLastError(0); CHECK(me && !GetExitCodeProcess(me, &code) && GetLastError() == ERROR_ACCESS_DENIED);
+        if (me) CloseHandle(me);
+        TerminateProcess(a.hProcess, 3); WaitForSingleObject(a.hProcess, 20000);
+        CloseHandle(a.hThread); CloseHandle(a.hProcess);
+    }
+    /* R2: once the process wait returns, the primary thread has ended too (bug: GetExitCodeThread could still say
+     * STILL_ACTIVE: the thread was signalled after the process) */
+    {
+        int bad = 0;
+        for (int i = 0; i < 20; i++) {
+            if (!spawn(L"tid", 0, NULL, NULL, NULL, &pi)) { bad++; continue; }
+            WaitForSingleObject(pi.hProcess, 20000);
+            if (!GetExitCodeThread(pi.hThread, &code) || code == STILL_ACTIVE || WaitForSingleObject(pi.hThread, 0) != WAIT_OBJECT_0) bad++;
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+        if (bad) printf("%d of 20 primary threads still active after their process ended\n", bad);
+        CHECK(bad == 0);
+    }
 }
 
 int wmain(int argc, wchar_t **argv)

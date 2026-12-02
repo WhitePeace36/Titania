@@ -155,6 +155,17 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
 
 static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
 static bool main_shared(void) { return tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_MAIN_THREAD); }
+static uint64_t parent_start;   /* the creator's start time (its identity with its pid) */
+/* The broker's thread calls (suspend, resume, context, terminate on our main thread) come only from the process that
+ * created us: our main thread's handle cannot leave it (thread objects are not exported). A top-level process (no
+ * creator of ours) refuses them all. (Review 106 R1: any process of the user could suspend or redirect the main thread
+ * of any Titania process.) */
+bool tt_spawn_thread_caller_ok(pid_t peer)
+{
+    extern uint64_t tt_proc_start(pid_t pid);
+    if (!main_shared() || peer <= 0 || (uint32_t)peer != tt_spawn_info->parent_pid || !parent_start) return false;
+    return tt_proc_start(peer) == parent_start;
+}
 void tt_spawn_child_init(void)
 {
     const char *fd_s = getenv("TITANIA_SPAWN_FD");
@@ -195,6 +206,10 @@ void tt_spawn_child_init(void)
     const BYTE *crt = need_crt_fds ? (const BYTE *)m + tt_spawn_info->reserved2_off : NULL;
     int crt_count = 0;
     if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
+    if (main_shared()) {
+        extern uint64_t tt_proc_start(pid_t pid);
+        parent_start = tt_proc_start((pid_t)tt_spawn_info->parent_pid);
+    }
     if (main_shared()) {
         /* the end pipe of the primary thread: above the C runtime's descriptor numbers, within the first 64 (growing
          * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */
@@ -643,6 +658,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
      * child's, Ctrl+C starts disabled there); else it joins ours. The Ctrl+C-ignored state is inherited. */
     bool new_group = flags & 0x200 /* CREATE_NEW_PROCESS_GROUP */;
     sh->ctrl_group = new_group ? 0 : tt_console_ctrl_group();
+    sh->parent_pid = (uint32_t)getpid();
     if (new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
@@ -772,8 +788,7 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
  * is the start suspension plus the child's own count. */
 static bool rthread_gone(tt_object *t)
 {
-    return __atomic_load_n(&t->u.thread.ended, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->u.thread.proc->u.process.exited, __ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&t->u.thread.proc->u.process.shared->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED;
+    return tt_rthread_ended(t, NULL) || __atomic_load_n(&t->u.thread.proc->u.process.shared->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED;
 }
 /* the main thread has left TT_MAIN_STARTING (it is at its start wait or beyond), or the process is gone */
 static uint32_t rthread_state_wait(tt_object *t)
@@ -789,6 +804,17 @@ static uint32_t rthread_state_wait(tt_object *t)
         futex(&sh->main_state, FUTEX_WAIT, TT_MAIN_STARTING, &ts);
     }
     return __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
+}
+bool tt_rthread_ended(tt_object *t, DWORD *code)
+{
+    if (__atomic_load_n(&t->u.thread.ended, __ATOMIC_ACQUIRE)) { if (code) *code = t->u.thread.exit_code; return true; }
+    tt_object *p = t->u.thread.proc;
+    if (!__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) return false;
+    if (code) {
+        tt_spawn_shared *sh = p->u.process.shared;
+        *code = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : p->u.process.status;
+    }
+    return true;
 }
 /* its thread id (0 only if the child never published it) */
 DWORD tt_rthread_tid(tt_object *t)
@@ -811,6 +837,9 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
     }
     if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE)) {   /* only the start suspension: no call into the child */
         if (__atomic_exchange_n(&sh->suspended, 0, __ATOMIC_ACQ_REL)) { futex(&sh->suspended, FUTEX_WAKE, 1); return 1; }
+        /* not started yet and not suspended: nobody else can have suspended it (the handle is ours alone, the child
+         * cannot suspend it before it runs), so 0 at once (review 106 R3: it waited for the child's start) */
+        if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) <= TT_MAIN_READY) return 0;
     }
     if (rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     DWORD local = 0;
@@ -866,9 +895,9 @@ BOOL tt_rthread_terminate(tt_object *t, DWORD code)
     if (st == TT_MAIN_STARTING || st == TT_MAIN_READY) {
         /* not started: the only thread of the process ends, so the process ends with its code (the end pipe closes and
          * the monitor finds TT_MAIN_ENDED) */
-        sh->main_exit_code = code;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
         if (__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_ENDED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            sh->main_exit_code = code;   /* (after the CAS: a thread that ended by itself keeps its code; the monitor reads it after the pipe) */
+            __atomic_thread_fence(__ATOMIC_RELEASE);
             futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
             if (tt_spawn_claim_exit(sh, code) && p->u.process.pidfd >= 0) pidfd_kill(p->u.process.pidfd, SIGKILL);
             return TRUE;
@@ -889,7 +918,7 @@ DWORD tt_process_rights(DWORD a)
     DWORD r = a & 0x001FFFFF;
     if (a & 0x80000000) r |= 0x20000 | 0x410;            /* GENERIC_READ: READ_CONTROL, VM_READ, QUERY_INFORMATION */
     if (a & 0x40000000) r |= 0x20000 | 0xBEA;            /* GENERIC_WRITE */
-    if (a & 0x20000000) r |= 0x20000 | 0x101000;         /* GENERIC_EXECUTE: SYNCHRONIZE, QUERY_LIMITED_INFORMATION */
+    if (a & 0x20000000) r |= 0x20000 | 0x101001;         /* GENERIC_EXECUTE: SYNCHRONIZE, QUERY_LIMITED_INFORMATION, TERMINATE (review 106 R5) */
     if (r & 0x400) r |= 0x1000;
     if (r & 0x200) r |= 0x2000;
     return r | TT_PROCESS_ACCESS_TRACKED;

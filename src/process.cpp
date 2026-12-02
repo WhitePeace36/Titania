@@ -2492,7 +2492,8 @@ static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err)
  * op 20: the next thread that starts sleeps arg ms right after publishing its thread id (the window in which a
  *       SuspendThread signal must already find it bound); 0.
  * op 21: the next CreateThread sleeps arg ms after listing the new thread, before starting it; 0.
- * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0. */
+ * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0.
+ * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error. */
 extern "C" unsigned tt_susp_ret_probe(void);
 extern "C" void tt_susp_ret_plant(uintptr_t ra) { susp_ret_addr = ra; susp_ret_probing = true; }
 extern "C" void tt_susp_ret_planted(void) { susp_ret_probing = false; }
@@ -2645,6 +2646,12 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
     if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
     if (op == 21) { __atomic_store_n(&create_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
+    /* op 30: a broker thread call on the main thread of process arg (suspend, then resume): 0 or the Win32 error */
+    if (op == 30) {
+        DWORD out = 0, e = tt_hbroker_thread_op((pid_t)arg, TT_MT_SUSPEND, 0, NULL, &out);
+        if (!e) tt_hbroker_thread_op((pid_t)arg, TT_MT_RESUME, 0, NULL, &out);
+        return (LONG)e;
+    }
     if (op == 22) { __atomic_store_n(&create_fail_ms, (int)(arg > 5000 ? 5000 : arg ? arg : -1), __ATOMIC_RELEASE); return 0; }
     return -1;
 }
@@ -2766,7 +2773,7 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
     if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (tt_thread_obj_remote(o.get())) { *code = __atomic_load_n(&o->u.thread.ended, __ATOMIC_ACQUIRE) ? o->u.thread.exit_code : STILL_ACTIVE; return TRUE; }
+    if (tt_thread_obj_remote(o.get())) { DWORD c; *code = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; return TRUE; }
     *code = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
     return TRUE;
 }
@@ -3581,6 +3588,10 @@ static void *win_main_thread(void *p)
     uintptr_t init_sp = (((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)15) - sizeof(void *);
     bool ctx_set = false;
     if (tt_spawn_info) {
+        /* test hook (TITANIA_TEST_HOOKS=1): TT_TEST_START_DELAY_MS in the environment holds the start this long before the
+         * start wait (the thread id is out already), so a parent's call sees a child that has not started yet */
+        if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
+            if (char *d = tt_env_get("TT_TEST_START_DELAY_MS")) { int ms = atoi(d); free(d); if (ms > 0 && ms <= 5000) usleep((useconds_t)ms * 1000); }
         alignas(16) CONTEXT init;
         initial_context_at(&init, init_sp, m->entry, tt_peb);
         ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
