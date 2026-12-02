@@ -4,10 +4,13 @@
 covers LLP64-correct printf/scanf (including `__stdio_common_*`), msvcrt's 48-byte `FILE`
 and 20-entry `_iob` (mingw's `_lock_file` depends on both), startup and exit tables,
 16-bit `wchar_t` string functions, and `ms_abi` libm wrappers (libm clobbers xmm6–15).
-MSVC-built games usually also need `vcruntime140`/`msvcp140`. Both are fallback builtins: a copy
-shipped with the program (or in `TITANIA_DLL_PATH`, the prefix) still loads as an ordinary PE module.
-`ucrtbase` stays builtin: the base layer (ntdll, kernel32, ucrtbase, SEH) is what Microsoft's C++
-runtime runs on.
+MSVC-built games usually also need `vcruntime140`/`msvcp140` (or `msvcr80`..`msvcr120`). Titania has
+no builtins of them: they are Microsoft's redistributables, installed before the program starts (below).
+`msvcrt.dll` and `ucrtbase` stay builtin: the base layer (ntdll, kernel32, ucrtbase, SEH) is what
+Microsoft's C++ runtime runs on. Its C++ support (RTTI helpers, `type_info`, C++ EH, `_set_se_translator`)
+lives in `src/vcruntime.cpp`, `src/msvcrt_cxx.cpp`, `src/cxx_eh64.cpp` and serves `msvcrt.dll`; builtin
+code throws MSVC exceptions through `src/cxx_throw.h`. `msvcr70`/`msvcr71` stay aliases of `msvcrt`:
+Microsoft never shipped an installer for them (programs carried the DLL).
 
 **Redistributables** (`src/redist.cpp`). Titania installs Microsoft's real runtimes into prefixes and
 never ships them. The code is one generic installer driven by a table: each row of `ENTRIES` is one
@@ -24,7 +27,7 @@ redistributable and holds everything that is specific to it.
 | `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a file there with at least a given FileVersion (`CHK_FILEVER`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`), a key that must exist (`CHK_KEY`: a COM class's `InprocServer32`); an x86 key counts in either registry view (`Wow6432Node`, `Classes\Wow6432Node`) |
 | `all_archs` | one installer (`src[x86]`, a 32-bit program) installs both architectures: it runs once and the checks must hold for x64 and x86 |
 | `tmpdir`, `then` | an installer that only unpacks: `%TMP%` in `args` is `C:\windows\temp\<tmpdir>` (a fresh private directory: whatever is there, a link or a file too, is removed without being followed, and `drive_c\windows\temp` is opened one component at a time without following links, else the install is refused; removed after), and `then` is the setup program in it with its arguments |
-| `classes` | COM classes (`{clsid}`, ProgID globs) that are the entry's: activation tries the class's registered server before a builtin of it (the builtin stays the fallback, also when that server does not load), and a class or ProgID that is not registered starts the install like a trigger DLL; once the builtin served one of them, it serves the process until it ends. One `*` per pattern (the matcher backtracks) |
+| `classes` | COM classes (`{clsid}`, ProgID globs) that are the entry's: activation tries the class's registered server first; a class or ProgID that is not registered waits for the install like a trigger DLL and is then looked up again. One `*` per pattern (the matcher backtracks) |
 | `cache_stem`, `state_stem` | file names in the cache and in the prefix |
 
 Adding a redistributable (DirectX, .NET, MSXML, ...) is adding a row (and a root, when its signer chains
@@ -108,24 +111,16 @@ sfc, `regsvr32.exe` and WOW64 file-system redirection ([loader.md](loader.md)). 
 Its triggers are the D3DX names (`d3dx9_*`, `d3dx10*`, `d3dx11_*`, `d3dcsx_42/43`), `d3dcompiler_33`
 to `_43`, XACT (`xactengine2_*`, `xactengine3_*`), XAudio2 2.0-2.7, X3DAudio 1.0-1.7 and XAPOFX 1.0-1.5;
 not the names Windows itself has (`d3dcompiler_47`, `xaudio2_8/9`, `x3daudio1_8`, `xinput1_4`,
-`xinput9_1_0`). How the installed DLLs and Titania's builtins share the names:
-- `d3dx9/10/11_*`, `d3dcsx`, `xactengine*`: no builtin; Microsoft's DLL, or Wine's PE copy of a system
-  Wine as the last fallback. That copy no longer hides the name from the trigger: the install runs
-  first (in the foreground, as there is no builtin) and Wine's copy serves only if it fails.
-- `d3dcompiler_33..43`, `x3daudio1_*`, `xapofx1_*`: the installed DLL wins over the builtin (which
-  serves until the background install is done).
-- XAudio2 2.0-2.7 (COM, `CLSID_XAudio2`): Windows 10 has these only from the redistributable, so
-  Microsoft's DLL wins in 32-bit processes (the builtin class factory hands over to it, and
-  `CoCreateInstance` finds the `InprocServer32` the setup registered). Microsoft's 64-bit `xaudio2_7`
-  keeps heap pointers in 43 bits in its lock-free lists (Windows 7's 8 TB user space); Titania's
-  64-bit allocations lie above 8 TB and it crashes at its first voice list, so 64-bit processes get the
-  builtin for `xaudio2_0`..`xaudio2_7` (`TITANIA_DLLOVERRIDES=xaudio2_7=n` still forces the file).
-- XInput 1.1-1.3 stay builtin-only and are no trigger: Microsoft's `xinput1_3` talks to the XUSB
-  kernel driver through `DeviceIoControl` on `\\.\` device paths Titania does not emulate; the
-  builtin reads the pads through Titania's input layer ([gamepads.md](gamepads.md)) for every XInput name.
+`xinput9_1_0`), and the COM classes of XAudio2 2.4-2.7 and of the 2.0-2.7 AudioVolumeMeter/AudioReverb.
+None of them has a builtin and Wine's PE copies are no fallback for them: Microsoft's DLLs only. Microsoft's
+64-bit `xaudio2_7` keeps heap pointers in 43 bits in its lock-free lists (Windows 7's 8 TB user space); it
+runs since Titania hands out low addresses like Windows (`src/kernel32.cpp`, the address-space layout).
+XInput 1.1-1.3 stay builtin-only and are no trigger: Microsoft's `xinput1_3` talks to the XUSB kernel driver
+through `DeviceIoControl` on `\\.\` device paths Titania does not emulate; the builtin reads the pads through
+Titania's input layer ([gamepads.md](gamepads.md)) for every XInput name.
 `tests/redist_dx_native.sh` installs the real package (from the cache or `TITANIA_TEST_DIRECTX_REDIST`,
 never the network) and runs `tests/redist_dx.c` on it: D3DX math and `D3DCompile` on Microsoft's
-`d3dx9_43`/`d3dcompiler_43` in both architectures, XAudio2 2.7 on Microsoft's `xaudio2_7` in 32-bit.
+`d3dx9_43`/`d3dcompiler_43` and a buffer played through XAudio2 2.7 on Microsoft's `xaudio2_7`, in both architectures.
 
 MSXML 4.0 SP3 is the entry `msxml4`: Microsoft's last package of it, the MS13-002 security update
 `msxml4-KB2758694-enu.exe` (download.microsoft.com, pinned SHA-256, Microsoft Root Certificate Authority 2001), a
@@ -133,10 +128,8 @@ whole Windows Installer product (4.30.2117.0) behind Microsoft's cabinet stub, w
 %SYSTEMROOT%\msxml4-KB2758694-enu.LOG` with the entry's `/qn /norestart`. There never was a 64-bit MSXML 4: the entry
 has only an x86 source; it puts `msxml4.dll`/`msxml4r.dll` into `SysWOW64`, the `Microsoft.MSXML2` assemblies into
 `winsxs` and the classes into the registry. Triggers: an import or `LoadLibrary` of `msxml4`, `CoCreateInstance` of one
-of its CLSIDs, `CLSIDFromProgID` of an `Msxml2.*.4.0` ProgID the builtins do not have; a 64-bit program starts nothing
-(the install would not help it) and keeps the builtin `DOMDocument40` (`src/msxml.cpp`). Once installed, a 32-bit
-program's `DOMDocument40` is Microsoft's, from the next start on: a process the builtin served keeps the builtin (objects of
-the two implementations would otherwise meet), and a 64-bit program never tries the 32-bit server. A program file loaded
+of its CLSIDs, `CLSIDFromProgID` of an `Msxml2.*.4.0` ProgID. Titania has no builtin MSXML 4: a 64-bit program starts
+nothing (the install would not help it) and does not get the classes, as on 64-bit Windows. A program file loaded
 with `LoadLibrary` is mapped as on Windows: no entry point, imports or TLS (decided once at load).
 
 MSXML 6.0 has no entry. Windows Vista and later ship it as an operating system component (`system32\msxml6.dll`,
@@ -176,21 +169,31 @@ yet; on Windows 8 and later it is a Windows feature from Windows Update) is no e
 Attributes 0, as the XNA Framework 4.0's) go there: `C:\Windows\Microsoft.NET\assembly\GAC_<32|64|MSIL>`
 for runtime 4, `C:\Windows\assembly\GAC_*` for older runtimes (`src/msi_package.cpp`, `net_assembly`).
 
-The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
-lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name
-(`msvcr100`) the program continues on it and the install is a background job, as for new prefixes.
-Where there is none (`msvcp100`, `mfc100`) and the program is starting (its static imports, under
-the loader lock) the install runs right there, in the foreground with its progress on stderr, and the
-loader searches again; it waits 120 s at most, including the wait for another install of the prefix,
-then the install goes on in the background (`SIGUSR1`: its output to the log, its own session) and the
-program does not start this time. Ctrl-C ends the foreground install together with the installer it
-runs. A running program's `LoadLibrary` of such a DLL never waits: the install starts in the
-background and the load fails with `ERROR_MOD_NOT_FOUND`, as on Windows; a later load finds the DLL.
-Only bare names count (a full path that does not exist is a missing file). `resolve_imports` looks for
-such an import before it loads any, so that a program importing `msvcr100` and `msvcp100` gets both
-from the install instead of the builtin for the first; when a builtin of the same runtime was loaded
-before (an import of a dependent DLL), a line says that this run mixes the two. A failed install is
-reported with its reason and the retry command, and not attempted again before a day has passed.
+The trigger is the loader. Before a load maps anything, it reads the import tables of the files it would map
+(from the files) and installs the runtimes whose DLLs no search finds in one run (`tt_redist_start`), with the
+loader lock free, so the program's other threads load DLLs and start meanwhile. At the program's start
+(`redist_start_scan`) that covers the program, its delay-loaded imports and, through the files found, its DLLs;
+a new prefix's VC++ 2015-2022 install, held back until then, joins it when the program needs it and goes to
+the background otherwise. A running program's `LoadLibrary` scans the DLL's closure the same way. Each DLL's
+imports bind through its own manifest (a private `Microsoft.VC90.CRT` beside it is no missing runtime), and the
+load reuses the scan's search results. A load under the loader lock held deeper (a `DllMain`'s `LoadLibrary`,
+a forwarder) does not wait: the install goes to the background and the load fails, as a missing DLL does on
+Windows. A COM class or ProgID of an entry (`tt_redist_class`) waits for the install and is looked up again.
+Only bare names count (a full path that does not exist is a missing file). A program that cannot start for a
+missing DLL exits with `STATUS_DLL_NOT_FOUND` (0xC0000135).
+
+The install shows a window (`src/redist_ui.cpp`, the builtin program `titaniasetup.exe`, user32 dialog with
+comctl32 progress bars on Titania's Wayland layer): one row per runtime with its state (waiting, downloading
+with bytes and speed, checking the signature, installing with the installer's current Burn package or MSI
+action from its log, done or failed with the reason) and an overall bar; it closes and the program starts
+when all are done. A failure offers Retry (which ignores the one-day wait) and Cancel (the program does not
+start). The window runs `titania --install-redist IDS` and reads its progress from a pipe
+(`TITANIA_REDIST_PROGRESS_FD`: `item`, `step`, `bytes`, `done`, `fail` lines). Without a compositor (or when the
+window cannot be shown: no compositor behind the socket, exit code 3; the window died) the same run writes one
+line per step to stderr and waits 120 s at most, then goes on in the background
+(`SIGUSR1`) and the program does not start this time; Ctrl-C ends it with the installer. `TITANIA_REDIST_UI=0|1`
+chooses. A failed install is reported with its reason and the retry command, and not attempted again
+automatically before a day has passed (five attempts). Offline, a cached installer is used.
 
 Other vendors' redistributables are rows of the same table with their own signer and root. An installer whose
 URL ends in `.msi` is cached and copied as `<stem>.<arch>.msi` and runs as `titania <file>.msi ARGS`, i.e.
@@ -250,15 +253,3 @@ Not entries, and why:
   (Andale Mono to monospace) or the generic family of the LOGFONT. EnumFontFamilies reports the Windows core
   fonts under their own names with the face that CreateFont realizes for them. Webdings has no free
   substitute: its symbols need the original.
-
-The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
-msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C
-threads layer under `std::mutex`/`condition_variable`/`thread`, locales and facets, and iostreams.
-The headers inline much of this, so every object has Microsoft's layout: `_Locimp`'s facet vector,
-`ctype`'s table, the streams' vbtables and vtordisp fields, and MSVC's hidden "construct the virtual
-base" constructor argument. Exceptions it throws (`std::length_error`, `ios_base::failure`, ...) carry
-MSVC RTTI built at first use relative to Titania's ELF image. Builtin frames have no unwind data, so
-a throwing export is an assembly entry that raises with its caller's context; exports that throw only
-sometimes run behind generated guard stubs that raise after the call returns. Only the "C" locale
-exists. `tests/msvcp.cpp` is compiled by clang for `x86_64-pc-windows-msvc` against declarations
-modelled on Microsoft's headers, so decorated names, vtable order and layouts come from the compiler.

@@ -7,8 +7,8 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 > Status: **early but broadening**. The core runtime, the Wayland window manager, the
 > Vulkan bridge, DXVK's Direct3D 11 path, the registry, Winsock, WASAPI audio and XInput
 > gamepads work and are covered by tests, and so do 32-bit programs, overlapped sockets,
-> cross-process kernel objects and the MSVC runtime (Microsoft's redistributable, builtin
-> fallback). It is not a drop-in Wine replacement yet. See
+> cross-process kernel objects and the MSVC runtime (Microsoft's redistributable, installed
+> with a progress window before the program starts). It is not a drop-in Wine replacement yet. See
 > [docs/arch/status.md](docs/arch/status.md).
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
@@ -37,7 +37,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
 | IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
-| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on PipeWire; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
+| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on PipeWire; waveOut/waveIn, PlaySound; builtin XAudio2 2.8/2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx`; Windows.Gaming.Input, DirectInput | ✅ |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
 | MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
@@ -55,8 +55,8 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
 | **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through DXVK, ddraw/D3D7 through d7vk (never wined3d); Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
 | **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode; media session, sink writer, MFTs | ✅ (FFmpeg decoding 64-bit only) |
-| MSVC C++ runtime: Microsoft's redistributable installed into new prefixes (verified download, silent install); builtin `msvcp140` (x86-64, STL exceptions, threads, locales, iostreams) as the fallback | ✅ (builtin: `time_get`, named locales, 32-bit: roadmap) |
-| DirectX End-User Runtime (June 2010: D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.7, XACT): Microsoft's package installed when a program asks for one of its DLLs (`titania --install-redist directx`) | ✅ (64-bit XAudio2 2.0-2.7 stay builtin) |
+| MSVC C++ runtime: Microsoft's redistributable (verified download, silent install, a progress window), installed before a program that needs it starts; no builtin `msvcp140`/`vcruntime140`/`msvcr80`-`120` | ✅ |
+| DirectX End-User Runtime (June 2010: D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX, XACT): Microsoft's package installed before a program that asks for one of its DLLs or COM classes runs (`titania --install-redist directx`); no builtins of them | ✅ |
 | .NET Framework 4.8: .NET programs and CLR hosts start through `mscoree.dll` (Titania's shim, forwarding to the framework's `mscoreei.dll`); Microsoft's framework is installed on demand from its offline installer (`titania --install-redist dotnet48`); console, crypto, sockets, WinForms programs run on x64 and x86 | ✅ (no NGEN images, `HttpListener` and .NET 3.5: roadmap) |
 | IME on `text-input-v3` | ✅ |
 
@@ -161,33 +161,26 @@ exits; they go away when the `.lnk` is deleted or renamed, with `titania --remov
 shortcut-sweep.sh`), when the prefix is deleted or Titania is uninstalled. `titania
 --sync-shortcuts [prefix]` rebuilds them; `TITANIA_SHORTCUTS=0` turns the automatic sync off.
 
-Microsoft's C++ runtime: MSVC-built programs run on Microsoft's own `msvcp140`/`vcruntime140`/`concrt140`
-when the prefix has them; Titania's builtin C++ runtime is the fallback. Titania does not ship
-Microsoft's files. When a new prefix is created, Titania downloads the official VC++ 2015-2022
-redistributable (`https://aka.ms/vs/17/release/vc_redist.{x64,x86}.exe`, with the host's `curl`),
-checks its Authenticode signature against Microsoft's code-signing root and runs `vc_redist.<arch>.exe
-/install /quiet /norestart` in the prefix, x64 and x86, in the background: the program starts at once
-(on the builtins until the install is done) and one line says that it happens. A failed or offline
-attempt prints one line, leaves the builtins in use and is retried at a later start (a day later, at
-most five times). `titania --install-vcredist [prefix]` does it in the foreground with progress (also
-for prefixes from before this feature); `TITANIA_VCREDIST=0` turns the automatic install off. The
-verified installers are cached in `~/.cache/titania/redist` for all prefixes (re-checked against
-Microsoft's link weekly, used as they are when offline); state and log are `vcredist.state` and
-`vcredist.log` in the prefix. The installers are 32-bit programs, so this needs the 32-bit runtime.
-`TITANIA_DLLOVERRIDES=msvcp140*,vcruntime140*=b` forces the builtins over installed or shipped copies.
-
-The older Visual C++ runtimes (2005 SP1, 2008 SP1, 2010 SP1, 2012 Update 4, 2013 Update 5; x64 and x86)
-are installed the same way when a program asks for one of their DLLs (`msvcr100.dll`, `msvcp120.dll`,
-`mfc90.dll`, ...) and the prefix does not have it: Microsoft's installer is downloaded from its official
-URL, must have the SHA-256 Titania pins for it and a valid Microsoft signature, and runs silently. A
-program that cannot start without the DLL waits for the install (two minutes at most, with progress on
-stderr; after that it goes on in the background and the next start finds it); one that can run on a
-builtin meanwhile, or a running program that loads such a DLL, gets it in the background (the load
-fails until the install is done, as on Windows). The automatic attempt is made once per process and
-runtime and, when it fails, retried a day later (five attempts at most). `titania --list-redist
-[prefix]` shows what can be installed and what is, `titania --install-redist ID[,ID...]|all [prefix]`
-installs by hand. The 2005 and 2008 runtimes are side-by-side assemblies (`C:\windows\winsxs`): a
-program finds them through its manifest, as on Windows.
+Microsoft's runtimes: programs run on Microsoft's own redistributable DLLs (VC++ 2005-2022 `msvcr*`/`msvcp*`/
+`vcruntime140`/`mfc*`, the DirectX End-User Runtime's D3DX/D3DCompiler 33-43/XAudio2 2.0-2.7, MSXML 4.0,
+.NET Framework 4.8, WebView2, PhysX); Titania has no builtins of them and does not ship Microsoft's files.
+Before a program starts, Titania looks at what it and its DLLs import: a runtime the prefix lacks is
+downloaded from Microsoft's official URL (with the host's `curl`), must have the SHA-256 Titania pins for
+it (or, for the unpinned VC++ 2015-2022 link, a recent enough version) and a valid Microsoft signature, and
+is installed silently, while a window lists the components with their progress (download, signature check,
+install, done); the program starts when they are all there. A failure shows its reason with Retry and
+Cancel (the program does not start on Cancel); offline, a cached installer is used. Without a compositor the
+same steps go to stderr, one line each (`TITANIA_REDIST_UI=0|1` chooses). A DLL or COM class asked for
+while the program runs waits for its install the same way. An automatic attempt that failed is retried a
+day later (five attempts at most; Retry in the window tries at once). `titania --install-redist
+ID[,ID...]|all [prefix]` installs ahead of time (also `TITANIA_PREFIX`), `titania --list-redist [prefix]`
+shows what is installed; `TITANIA_VCREDIST=0` turns the automatic install off. A new prefix gets the VC++
+2015-2022 runtime in the background unless a program needs it at once. The verified installers are cached
+in `~/.cache/titania/redist` for all prefixes. The installers are 32-bit programs, so this needs the
+32-bit runtime. The 2005 and 2008 runtimes are side-by-side assemblies (`C:\windows\winsxs`): a program
+finds them through its manifest, as on Windows. MSXML 4.0 is 32-bit only (Microsoft never shipped a 64-bit
+build): 64-bit programs do not get its classes, as on Windows. `msvcr70`/`msvcr71`, which Microsoft never
+shipped an installer for, stay builtin aliases of `msvcrt`.
 
 Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source at
 the pinned commit, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that

@@ -11,12 +11,12 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - Winsock TCP/UDP/IPv6/DNS.
 - Audio ([com-audio.md](com-audio.md)) on PipeWire (the only backend): WASAPI render,
   capture, loopback, endpoint volume, sessions and device hotplug; waveOut/waveIn and
-  PlaySound; builtin XAudio2 2.7-2.9 and X3DAudio. Verified by recording the sink.
+  PlaySound; builtin XAudio2 2.8/2.9 and X3DAudio (2.0-2.7: Microsoft's DirectX runtime). Verified by recording the sink.
 - XInput with hotplug and rumble.
 - Win32 windows and message loops, Wayland toplevels. user32 draws the non-client area (frames,
   scroll bars, menu bars) and popup menus; comctl32 has the list view, header and tree view.
-- Microsoft's VC++ redistributable installed into new prefixes (verified download, silent install, [crt.md](crt.md));
-  builtin `msvcp140` (x86-64; 1310 of 1515 exports) as the fallback.
+- Microsoft's redistributables (VC++, DirectX June 2010, MSXML 4, .NET 4.8, ...) installed before a program that
+  needs them starts, with a progress window (verified download, silent install, [crt.md](crt.md)); no builtins of them.
 - Child processes (`spawn.cpp`): `CreateProcess` starts another titania with posix_spawn.
   A shared memfd page carries the exact command line, the environment block, the
   `CREATE_SUSPENDED` gate and the 32-bit exit code. A native epoll thread on pidfds signals
@@ -90,15 +90,13 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 
 **Not yet implemented** (priority order for running real games):
 1. comctl32 list view groups.
-2. A 32-bit builtin `msvcp140` (the builtin is x86-64 only; 32-bit programs need Microsoft's
-   redistributable).
-3. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
-4. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
-5. GL in child windows at their offset, `WGL_ARB_pbuffer`.
-6. Cross-process windows, the rest: nested embedding (a third process presenting into another
+2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
+3. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
+4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
+5. Cross-process windows, the rest: nested embedding (a third process presenting into another
    process's child window) and DirectComposition, which WebView2 needs; see
    [COMPAT.md](../COMPAT.md).
-7. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
+6. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
    decorations on GNOME.
-8. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
+7. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
    refresh rates above DisplayPort 1.2's 144 Hz at 1440p, HDR.

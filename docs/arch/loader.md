@@ -9,7 +9,7 @@ resolves imports, applies section protections, and handles:
   target is loaded and initialised once as a dependency of the forwarding DLL and released with it.
 - **API sets** (`api-ms-win-core-*`, `api-ms-win-crt-*`) resolve to builtin groups.
 - **Builtin vs native.** System DLLs are always builtin. Others (`d3d11`, `dxgi`, `d3d12`,
-  `msvcp140`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`
+  `d3dcompiler_47`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`
   or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in. 32-bit
   processes search the prefix's `SysWOW64` instead and get `SysWOW64\x.dll` for
   `C:\windows\system32\x.dll` (WOW64's redirection; Microsoft's x86 runtime lives there).
@@ -27,8 +27,10 @@ resolves imports, applies section protections, and handles:
   `SysWOW64` lacks (any case) and that are not 64-bit images are copied there with their
   subdirectories, never moved or deleted; links, special files, exempt directories and files over
   256 MB are left alone.
-  `TITANIA_DLLOVERRIDES` (WINEDLLOVERRIDES syntax, `msvcp140*,vcruntime140=b;d3d11=n`) forces the
+  `TITANIA_DLLOVERRIDES` (WINEDLLOVERRIDES syntax, `d3dcompiler_47=b;d3d11=n`) forces the
   builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
+  Microsoft's redistributables' DLLs have no builtin: a missing one is installed before the program
+  starts ([crt.md](crt.md)).
 - **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
   with `ERROR_CALL_NOT_IMPLEMENTED`, so a missing API never crashes the loader.
   `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
