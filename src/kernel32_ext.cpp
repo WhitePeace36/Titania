@@ -1593,6 +1593,36 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     return TRUE;
 }
 static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env) { if (env) tt_heap_free(env); return TRUE; }
+/* ExpandEnvironmentStringsForUser: %VAR% expanded against the user's environment, which is the environment
+ * CreateEnvironmentBlock gives (one user per prefix); TRUE when it fits dst (dwSize characters with the NUL),
+ * else ERROR_INSUFFICIENT_BUFFER. EdgeUpdate's downloader delay-loads the W function. */
+static WINAPI BOOL tt_ExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR *src, WCHAR *dst, DWORD size)
+{
+    (void)token;
+    if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
+    static exp_t ex = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+    DWORD need = ex(src, NULL, 0);
+    if (!need) return FALSE;
+    if (need > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    return ex(src, dst, size) ? TRUE : FALSE;
+}
+static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char *src, char *dst, DWORD size)
+{
+    (void)token;
+    if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    typedef DWORD (WINAPI *exp_t)(const char *, char *, DWORD);
+    static exp_t ex = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsA");
+    DWORD need = ex(src, NULL, 0);   /* the A function counts one more than it needs */
+    if (!need) return FALSE;
+    if (need - 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    std::vector<char> tmp(need);
+    ex(src, tmp.data(), need);
+    size_t n = strlen(tmp.data());
+    if (n + 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    memcpy(dst, tmp.data(), n + 1);
+    return TRUE;
+}
 static WINAPI HANDLE tt_EnterCriticalPolicySection(BOOL machine)
 {
     (void)machine;
@@ -1685,6 +1715,7 @@ TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(AppPolicyGetWindowingModel), TT_X(RoInitialize), TT_X(RoUninitialize), TT_X(NetGetAadJoinInformation), TT_X(NetFreeAadJoinInformation),
     TT_X(NetApiBufferFree), TT_X(NetGetJoinInformation), TT_X(NetUserGetInfo), TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
 TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
+    TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),
     TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection), TT_X(GetUserProfileDirectoryW), TT_X(DeriveAppContainerSidFromAppContainerName))
 TT_EXPORTS("kernel32", kernel32_memhints, TT_X(DiscardVirtualMemory), TT_X(OfferVirtualMemory), TT_X(ReclaimVirtualMemory), TT_X(GetSystemPowerStatus))
 TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification))

@@ -2266,6 +2266,33 @@ static void test_console_ctrl(void)
     CloseHandle(ctrl_done);
 }
 
+/* userenv ExpandEnvironmentStringsForUser (bug: missing; EdgeUpdate's downloader stopped on the delay-load) */
+static void test_expand_for_user(void)
+{
+    typedef BOOL (WINAPI *fw_t)(HANDLE, const WCHAR *, WCHAR *, DWORD);
+    typedef BOOL (WINAPI *fa_t)(HANDLE, const char *, char *, DWORD);
+    HMODULE ue = LoadLibraryA("userenv.dll");
+    fw_t fw = ue ? (fw_t)GetProcAddress(ue, "ExpandEnvironmentStringsForUserW") : NULL;
+    fa_t fa = ue ? (fa_t)GetProcAddress(ue, "ExpandEnvironmentStringsForUserA") : NULL;
+    if (!fw || !fa) { printf("FAIL ExpandEnvironmentStringsForUser missing\n"); fails++; return; }
+    SetEnvironmentVariableW(L"TTXENV", L"abc");
+    WCHAR w[64]; char a[64];
+    CHECK(fw(NULL, L"x%TTXENV%y", w, 64) && !wcscmp(w, L"xabcy"));
+    CHECK(fw(NULL, L"%TTXNOSUCH%", w, 64) && !wcscmp(w, L"%TTXNOSUCH%"));   /* unknown names stay */
+    SetLastError(0xdeadbeef);
+    CHECK(!fw(NULL, L"x%TTXENV%y", w, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* 6 with the NUL */
+    CHECK(fw(NULL, L"x%TTXENV%y", w, 6) && !wcscmp(w, L"xabcy"));
+    SetLastError(0xdeadbeef);
+    CHECK(!fw(NULL, NULL, w, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!fw(NULL, L"x", NULL, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(fa(NULL, "x%TTXENV%y", a, 64) && !strcmp(a, "xabcy"));
+    SetLastError(0xdeadbeef);
+    CHECK(!fa(NULL, "x%TTXENV%y", a, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(fa(NULL, "x%TTXENV%y", a, 6) && !strcmp(a, "xabcy"));
+    SetEnvironmentVariableW(L"TTXENV", NULL);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
@@ -2859,6 +2886,7 @@ int main(int argc, char **argv)
     test_apiset_quirks_wer();
     test_unhandled_filter();
 
+    test_expand_for_user();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }
