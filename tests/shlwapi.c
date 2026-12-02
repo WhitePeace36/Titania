@@ -2237,6 +2237,9 @@ static struct {
     int button;                /* the button to press */
     BOOL seen, has_ok, has_cancel, has_yes, has_no, text_ok;
     const WCHAR *text;
+    DWORD tid;                 /* the thread that shows the box */
+    volatile LONG done;        /* the call returned: the driver stops looking */
+    volatile LONG gave_up;     /* the box was not found: the driver closed the thread's windows instead */
 } mbc;
 static HWND mbc_checkbox;
 static BOOL CALLBACK mbc_child(HWND c, LPARAM lp)
@@ -2247,18 +2250,27 @@ static BOOL CALLBACK mbc_child(HWND c, LPARAM lp)
     if (!lstrcmpiW(cls, L"Static") && GetWindowTextW(c, t, 256) && mbc.text && !wcscmp(t, mbc.text)) mbc.text_ok = TRUE;
     return TRUE;
 }
+static BOOL CALLBACK mbc_close_all(HWND w, LPARAM lp)
+{
+    PostMessageW(w, WM_CLOSE, 0, 0);
+    InterlockedExchange(&mbc.gave_up, TRUE);
+    return TRUE;
+}
 static DWORD WINAPI mbc_driver(void *p)
 {
     HWND d = NULL;
     /* the box once it is on screen: DialogBox shows it after WM_INITDIALOG, with all its controls. (Bug in this test:
      * FindWindow finds the dialog while DialogBox is still creating it, before its controls exist; the check box was
      * not ticked, nothing was stored, and the next call, expected to show no box, blocked for good.) */
-    for (int i = 0; i < 1000; i++) {
+    for (int i = 0; i < 1000 && !mbc.done; i++) {
         if ((d = FindWindowW(NULL, mbc.caption)) && IsWindowVisible(d)) break;
         d = NULL;
         Sleep(10);
     }
-    if (!d) return 0;
+    if (!d) {   /* not there: every window the call shows is closed, so the test fails (gave_up) instead of hanging */
+        while (!mbc.done) { EnumThreadWindows(mbc.tid, mbc_close_all, 0); Sleep(50); }
+        return 0;
+    }
     mbc.seen = TRUE;
     mbc_checkbox = NULL;
     EnumChildWindows(d, mbc_child, 0);
@@ -2275,10 +2287,14 @@ static int mbc_run(int (WINAPI *f)(HWND, const WCHAR *, const WCHAR *, UINT, int
 {
     mbc.seen = mbc.has_ok = mbc.has_cancel = mbc.has_yes = mbc.has_no = mbc.text_ok = FALSE;
     mbc.text = text;
+    mbc.tid = GetCurrentThreadId(); mbc.done = FALSE; mbc.gave_up = FALSE;
     if (!mbc.caption) mbc.caption = caption;
     HANDLE t = CreateThread(NULL, 0, mbc_driver, NULL, 0, NULL);
+    CHECK(t != NULL);
     int r = f(NULL, text, caption, type, def, id);
-    WaitForSingleObject(t, 10000); CloseHandle(t);
+    InterlockedExchange(&mbc.done, TRUE);
+    if (t) { CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); CloseHandle(t); }
+    CHECK(!mbc.gave_up);   /* a box the driver could not find (wrong caption, never shown) */
     return r;
 }
 static BOOL mbc_stored(const char *name, char *v, DWORD n)
@@ -2316,7 +2332,7 @@ static void test_msgbox_check_dialog(void)
     mbc.caption = L"TT mbc A"; mbc.close = FALSE; mbc.tick = TRUE; mbc.button = IDNO;
     CHECK(mbc_run((void *)pA, (const WCHAR *)"Narrow", (const WCHAR *)"TT mbc A", MB_YESNO, IDYES, (const WCHAR *)"TitaniaMbc2") == IDNO);
     CHECK(mbc_stored("TitaniaMbc2", v, sizeof v) && !strcmp(v, "NO"));
-    CHECK(pA(NULL, "Narrow", "TT mbc A", MB_YESNO, IDYES, "TitaniaMbc2") == IDYES);
+    CHECK(mbc_run((void *)pA, (const WCHAR *)"Narrow", (const WCHAR *)"TT mbc A", MB_YESNO, IDYES, (const WCHAR *)"TitaniaMbc2") == IDYES && !mbc.seen);
     RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbc1"); RegDeleteKeyValueA(HKEY_CURRENT_USER, MBC_KEY, "TitaniaMbc2");
     /* the values that suppress it: "no"/"false"/"0" strings or a DWORD 0, also under the pre-Vista key;
      * "yes" or a DWORD 1 do not */
@@ -2328,9 +2344,10 @@ static void test_msgbox_check_dialog(void)
     RegSetValueExA(hk, "TitaniaYes", 0, REG_SZ, (const BYTE *)"yes", 4);
     RegSetValueExA(hk, "TitaniaDw1", 0, REG_DWORD, (const BYTE *)&d1, 4);
     RegCloseKey(hk);
-    CHECK(pW(NULL, L"t", L"TT mbc old", MB_OKCANCEL, 77, L"TitaniaOld") == 77);
-    CHECK(pW(NULL, L"t", L"TT mbc old", MB_OKCANCEL, 78, L"TitaniaDw") == 78);
-    CHECK(pW(NULL, L"t", L"TT mbc old", MB_OKCANCEL, 79, L"TitaniaFalse") == 79);
+    mbc.caption = L"TT mbc old";
+    CHECK(mbc_run(pW, L"t", L"TT mbc old", MB_OKCANCEL, 77, L"TitaniaOld") == 77 && !mbc.seen);
+    CHECK(mbc_run(pW, L"t", L"TT mbc old", MB_OKCANCEL, 78, L"TitaniaDw") == 78 && !mbc.seen);
+    CHECK(mbc_run(pW, L"t", L"TT mbc old", MB_OKCANCEL, 79, L"TitaniaFalse") == 79 && !mbc.seen);
     mbc.caption = NULL; mbc.close = FALSE; mbc.tick = FALSE; mbc.button = IDOK;
     CHECK(mbc_run(pW, L"t", L"TT mbc yes", MB_OKCANCEL, 80, L"TitaniaYes") == IDOK && mbc.seen);
     mbc.caption = NULL;
