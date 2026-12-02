@@ -200,4 +200,18 @@ mv "$T/game/BattlEye" "$T/game/BattlEye.away"
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
 ck "belauncher: no BELauncher.ini: status 4" '! printf "%s" "$out" | grep -q "BE GAME" && grep -q "BELauncher.ini not found" "$T/err"'
 
+# 12. EOS Easy Anti-Cheat's Linux module finds the process's executable in /proc/self/maps: the image's header pages
+#     come from its file (as under Windows and Wine), content unchanged (bug: anonymous, "Failed to get the process' path")
+out=$(run "$EMPTY" -- anticheat.exe maps)
+ck "the image file is named at the image base in /proc/self/maps" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 13. a game the EOS bootstrapper starts (EAC_LAUNCHERDIR in its environment) records its Windows pid in
+#     /tmp/eac_wine_pid_<pid %X> (Proton's ntdll) and removes it at exit; only with the switch on (bug: no record, the
+#     bootstrapper could not map the game's Linux pid to a Windows one)
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 1); f=$(printf "%s" "$out" | sed -n 's/^EACPID //p')
+ck "EOS game: the pid record exists while it runs and is gone after the exit" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ -n "$f" ] && [ ! -e "$f" ]'
+out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 0)
+ck "EOS game: no pid record without the switch" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe eacpid 0)
+ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+
 [ $fails -eq 0 ] && echo "ANTICHEAT SH OK"

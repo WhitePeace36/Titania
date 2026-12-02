@@ -202,11 +202,66 @@ static void cmd_winever(int on)
     CHECK(listed(k32, "wine_get_version") == 0);
 }
 
+/* maps: /proc/self/maps names the image file at the program's image base (the header pages come from the file, as
+ * under Windows and Wine; EOS Easy Anti-Cheat's Linux module finds the process's executable there). Bug: the
+ * pages were anonymous. The content is the laid-out header: the file's first SizeOfHeaders bytes, zeros after. */
+static void cmd_maps(void)
+{
+    const BYTE *base = (const BYTE *)GetModuleHandleA(NULL);
+    char self[MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    const char *name = strrchr(self, '\\') + 1;
+    DWORD len; char *maps = slurp("Z:\\proc\\self\\maps", &len);
+    CHECK(maps && len);
+    char want[32]; snprintf(want, sizeof want, "%llx-", (unsigned long long)(uintptr_t)base);
+    const char *line = NULL;
+    for (char *l = maps; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) if (!strncmp(l, want, strlen(want))) { line = l; break; }
+    CHECK(line != NULL);
+    if (line) {
+        const char *end = strchr(line, '\n'), *slash = NULL;
+        for (const char *c = line; c < end; c++) if (*c == '/') slash = c;
+        int ok = slash && (size_t)(end - slash - 1) == strlen(name) && !_strnicmp(slash + 1, name, strlen(name));
+        if (!ok) printf("FAIL maps: %.*s\n", (int)(end - line), line);
+        CHECK(ok);
+    }
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    DWORD hs = nt->OptionalHeader.SizeOfHeaders, page = (hs + 0xFFF) & ~0xFFFu;
+    HANDLE f = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    static BYTE disk[0x10000]; DWORD got = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && hs <= sizeof disk && ReadFile(f, disk, hs, &got, NULL) && got == hs);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    /* the in-memory ImageBase differs from the file's when the image was relocated: compare around it */
+    size_t ib = (const BYTE *)&nt->OptionalHeader.ImageBase - base;
+    CHECK(!memcmp(base, disk, ib) && !memcmp(base + ib + sizeof nt->OptionalHeader.ImageBase, disk + ib + sizeof nt->OptionalHeader.ImageBase, hs - ib - sizeof nt->OptionalHeader.ImageBase));
+    int zero = 1; for (DWORD i = hs; i < page; i++) if (base[i]) zero = 0;
+    CHECK(zero);
+    MEMORY_BASIC_INFORMATION mbi;
+    CHECK(VirtualQuery(base, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == (void *)base && mbi.Protect == PAGE_READONLY);
+}
+
+/* eacpid 0|1: the record of the Windows pid EOS Easy Anti-Cheat's bootstrapper reads for a game it started (Proton:
+ * /tmp/eac_wine_pid_<Linux pid %X>, a 4-byte Windows pid); 1 expects it, 0 expects none. Prints the name for the
+ * script, which checks that it is gone after the exit. */
+static void cmd_eacpid(int want)
+{
+    char path[64]; snprintf(path, sizeof path, "Z:\\tmp\\eac_wine_pid_%lX", (unsigned long)GetCurrentProcessId());
+    printf("EACPID /tmp/eac_wine_pid_%lX\n", (unsigned long)GetCurrentProcessId());
+    HANDLE f = CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (!want) { CHECK(f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND); if (f != INVALID_HANDLE_VALUE) CloseHandle(f); return; }
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    BYTE b[16]; DWORD got = 0;
+    CHECK(ReadFile(f, b, sizeof b, &got, NULL) && got == 4 && *(DWORD *)b == GetCurrentProcessId());
+    CHECK(GetFileSize(f, NULL) == 4);
+    CloseHandle(f);
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "load") && i + 2 < argc) { cmd_load(argv[i + 1], argv[i + 2]); i += 2; }
         else if (!strcmp(argv[i], "winever") && i + 1 < argc) { cmd_winever(argv[i + 1][0] == '1'); i++; }
+        else if (!strcmp(argv[i], "maps")) cmd_maps();
+        else if (!strcmp(argv[i], "eacpid") && i + 1 < argc) { cmd_eacpid(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }
         else if (!strcmp(argv[i], "launch-rc") && i + 2 < argc) {   /* the launcher ends with the game's exit code (review 88 L6) */
             int rc = run(argv[i + 2], NULL);

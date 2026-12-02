@@ -1303,6 +1303,36 @@ static off_t pe_mapped_length(int fd, off_t size)
     end = (end + 0xFFF) & ~0xFFFull;
     return end < (uint64_t)size ? (off_t)end : size;
 }
+
+/* The header pages of an image come from the image file itself, as Windows backs an image by its file (an image
+ * section) and Wine maps the headers from it (ntdll/unix/virtual.c map_image_into_view): /proc/self/maps then
+ * names the file at the image base, which is how Easy Anti-Cheat's EOS Linux module finds the executable of the
+ * process it runs in (bug: every image page was anonymous or the image cache's file, and the bootstrapper ended
+ * with "Failed to get the process' path", launcher code 208). The content stays what the loader laid out: the
+ * mapping is private and written at once (the rest of the last page past SizeOfHeaders zeroed, as an anonymous
+ * layout has it), so the pages are the process's own copies and a later change of the file does not show
+ * through; the area keeps naming the file. Only when no section starts inside those pages (SectionAlignment
+ * below the page size). A failure leaves the laid-out copy. */
+static void map_headers_from_file(int fd, uint8_t *base, size_t size_of_headers, const IMAGE_SECTION_HEADER *sec, int nsec)
+{
+    size_t hdr = (size_of_headers + 0xFFF) & ~(size_t)0xFFF;
+    if (!size_of_headers) return;
+    for (int i = 0; i < nsec; i++) if (sec[i].VirtualAddress < hdr) return;
+    uint8_t *keep = (uint8_t *)malloc(hdr);
+    if (!keep) return;
+    memcpy(keep, base, hdr);
+    void *p = mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    if (p != base) {   /* a failed MAP_FIXED may have unmapped the range already: the laid-out copy again */
+        if (p != MAP_FAILED) munmap(p, hdr);
+        if (mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) memcpy(base, keep, hdr);
+        free(keep);
+        return;
+    }
+    free(keep);
+    memset(base + size_of_headers, 0, hdr - size_of_headers);
+    for (size_t o = 0; o < size_of_headers; o += 0x1000) { volatile uint8_t *b = base + o; *b = *b; }   /* private copies now */
+}
+
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1313,7 +1343,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
     st.st_size = pe_mapped_length(fd, st.st_size);
     uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
-    close(fd);
+    struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
     if (file == MAP_FAILED) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
     struct Unmap { uint8_t *p; size_t n; ~Unmap() { munmap(p, n); } } file_guard{ file, (size_t)st.st_size };
     auto bad = [err]() -> tt_module * { *err = 193; /* ERROR_BAD_EXE_FORMAT */ return NULL; };
@@ -1370,6 +1400,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
         memcpy(base, file, oh->SizeOfHeaders);
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
+    map_headers_from_file(fd, base, oh->SizeOfHeaders, sec, nt->FileHeader.NumberOfSections);
     /* relocations */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
     if (delta) {
