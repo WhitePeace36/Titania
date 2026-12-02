@@ -1349,7 +1349,9 @@ find them.
 **Out-of-process COM** (`src/orpc.cpp`, `src/orpc_types.cpp`, `include/orpc.h`). Both ends are always
 Titania processes of one prefix and user, so the protocol is Titania's own and architecture-neutral
 (32- and 64-bit clients and servers mix). Every exporting process listens on a unix stream socket in
-`$XDG_RUNTIME_DIR/titania-<prefix hash>/com/` (0700, peers checked with `SO_PEERCRED`); a calling
+`$XDG_RUNTIME_DIR/titania-<prefix hash>/com/` (without it `$TMPDIR/titania-<uid>/<prefix hash>/com/`;
+every level must be a 0700 directory of the user, not a symlink, or out-of-process COM is off; peers
+are checked with `SO_PEERCRED`); a calling
 thread keeps one connection per server and the server one dispatcher thread per connection, so a call
 is one write and one blocking read (about 3 us above a bare socket ping-pong for an MTA object; an STA
 object adds the hop to its thread). Interfaces are described by type trees from builtin descriptions
