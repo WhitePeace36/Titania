@@ -823,9 +823,10 @@ redistributable and holds everything that is specific to it.
 | `triggers` | DLL names (`msvcp100`, `mfc100*`): the loader not finding one starts the install |
 | `new_prefix` | install into every new prefix |
 | `args`, `log_opt`, `burn` | the silent command line, the option taking a log file, whether the log is Burn's (it has the 32-bit exit code; a Linux exit status keeps 8 bits) |
-| `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a file there with at least a given FileVersion (`CHK_FILEVER`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`) |
+| `checks` | what must be in the prefix afterwards, per architecture: a registry key with a DWORD of 1 (`CHK_REG`, its `Version` is the installed version), a file in `system32`/`SysWOW64` (`CHK_FILE`), a file there with at least a given FileVersion (`CHK_FILEVER`), a side-by-side assembly in `winsxs` with its manifest (`CHK_SXS`), a key that must exist (`CHK_KEY`: a COM class's `InprocServer32`); an x86 key counts in either registry view (`Wow6432Node`, `Classes\Wow6432Node`) |
 | `all_archs` | one installer (`src[x86]`, a 32-bit program) installs both architectures: it runs once and the checks must hold for x64 and x86 |
 | `tmpdir`, `then` | an installer that only unpacks: `%TMP%` in `args` is `C:\windows\temp\<tmpdir>` (a fresh private directory: whatever is there, a link or a file too, is removed without being followed, and `drive_c\windows\temp` is opened one component at a time without following links, else the install is refused; removed after), and `then` is the setup program in it with its arguments |
+| `classes` | COM classes (`{clsid}`, ProgID globs) that are the entry's: activation tries the class's registered server before a builtin of it (the builtin stays the fallback, also when that server does not load), and a class or ProgID that is not registered starts the install like a trigger DLL |
 | `cache_stem`, `state_stem` | file names in the cache and in the prefix |
 
 Adding a redistributable (DirectX, .NET, MSXML, ...) is adding a row (and a root, when its signer chains
@@ -926,6 +927,22 @@ not the names Windows itself has (`d3dcompiler_47`, `xaudio2_8/9`, `x3daudio1_8`
 `tests/redist_dx_native.sh` installs the real package (from the cache or `TITANIA_TEST_DIRECTX_REDIST`,
 never the network) and runs `tests/redist_dx.c` on it: D3DX math and `D3DCompile` on Microsoft's
 `d3dx9_43`/`d3dcompiler_43` in both architectures, XAudio2 2.7 on Microsoft's `xaudio2_7` in 32-bit.
+
+MSXML 4.0 SP3 is the entry `msxml4`: Microsoft's last package of it, the MS13-002 security update
+`msxml4-KB2758694-enu.exe` (download.microsoft.com, pinned SHA-256, Microsoft Root Certificate Authority 2001), a
+whole Windows Installer product (4.30.2117.0) behind Microsoft's cabinet stub, which runs `msiexec /i msxml.msi /l*v
+%SYSTEMROOT%\msxml4-KB2758694-enu.LOG` with the entry's `/qn /norestart`. There never was a 64-bit MSXML 4: the entry
+has only an x86 source; it puts `msxml4.dll`/`msxml4r.dll` into `SysWOW64`, the `Microsoft.MSXML2` assemblies into
+`winsxs` and the classes into the registry. Triggers: an import or `LoadLibrary` of `msxml4`, `CoCreateInstance` of one
+of its CLSIDs, `CLSIDFromProgID` of an `Msxml2.*.4.0` ProgID the builtins do not have; a 64-bit program starts nothing
+(the install would not help it) and keeps the builtin `DOMDocument40` (`src/msxml.cpp`). Once installed, a 32-bit
+program's `DOMDocument40` is Microsoft's.
+
+MSXML 6.0 has no entry. Windows Vista and later ship it as an operating system component (`system32\msxml6.dll`,
+6.30), and Microsoft never offered a redistributable for them: the 6.0 SP1 packages (`msxml6_x64.msi`/`_x86.msi`) are
+gone from Microsoft's servers, and the only ones still served, the 6.0 SP2 security update KB2758696 for Windows XP and
+Server 2003, end at their first action (`SkipInstallCA`, "This package is not supported on this operating system")
+on any `VersionNT > 502`, so also on the Windows 10 Titania reports. MSXML 6.0 is Titania's builtin.
 
 The trigger is the loader (`tt_load_library`): a DLL name that no search directory has and that an entry
 lists calls `tt_redist_dll_missing`, once per process and entry. Where a builtin serves the name
