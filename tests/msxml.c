@@ -400,6 +400,78 @@ done:
     IXMLDOMDocument2_Release(xml); IXMLDOMDocument2_Release(xsl); IXMLDOMDocument2_Release(ft);
 }
 
+/* the <?xml?> declaration is the document's first child (a processing instruction "xml"); get_xml keeps
+ * its encoding only when it is UTF-16, save() writes in the encoding it names */
+static void test_xml_decl(void)
+{
+    IXMLDOMDocument2 *d = new_doc(&clsid_doc30);
+    IXMLDOMNode *first = NULL; BSTR s = NULL; LONG n = 0;
+    if (!d) return;
+    CHECK(load_str(d, L"<?xml version=\"1.0\" encoding=\"windows-1252\"?><r>\x00e4</r>") == S_OK);
+    CHECK(IXMLDOMDocument2_get_firstChild(d, &first) == S_OK && first);
+    if (first) {
+        DOMNodeType t = 0;
+        CHECK(IXMLDOMNode_get_nodeType(first, &t) == S_OK && t == NODE_PROCESSING_INSTRUCTION);
+        CHECK(IXMLDOMNode_get_nodeName(first, &s) == S_OK && beq(s, L"xml")); SysFreeString(s);
+        CHECK(IXMLDOMNode_get_text(first, &s) == S_OK && beq(s, L"version=\"1.0\" encoding=\"windows-1252\"")); SysFreeString(s);
+        IXMLDOMNode_Release(first);
+    }
+    IXMLDOMNodeList *kids = NULL;
+    CHECK(IXMLDOMDocument2_get_childNodes(d, &kids) == S_OK && IXMLDOMNodeList_get_length(kids, &n) == S_OK && n == 2);
+    if (kids) IXMLDOMNodeList_Release(kids);
+    CHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && beq(s, L"<?xml version=\"1.0\"?>\r\n<r>\x00e4</r>\r\n")); SysFreeString(s);
+    /* save writes windows-1252 bytes and the declaration as it is */
+    IStream *st = NULL; HGLOBAL hg; VARIANT v;
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
+    VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)st;
+    CHECK(IXMLDOMDocument2_save(d, v) == S_OK);
+    GetHGlobalFromStream(st, &hg);
+    static const char want[] = "<?xml version=\"1.0\" encoding=\"windows-1252\"?>\r\n<r>\xe4</r>\r\n";
+    const char *p = GlobalLock(hg);
+    CHECK(GlobalSize(hg) >= sizeof want - 1 && !memcmp(p, want, sizeof want - 1));
+    GlobalUnlock(hg); IStream_Release(st);
+    /* UTF-16: kept by get_xml, saved with a byte order mark */
+    CHECK(load_str(d, L"<?xml version=\"1.0\" encoding=\"UTF-16\"?><r/>") == S_OK);
+    CHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && beq(s, L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<r/>\r\n")); SysFreeString(s);
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
+    v.punkVal = (IUnknown *)st;
+    CHECK(IXMLDOMDocument2_save(d, v) == S_OK);
+    GetHGlobalFromStream(st, &hg);
+    const WCHAR *w = GlobalLock(hg);
+    CHECK(w[0] == 0xfeff && !wcsncmp(w + 1, L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<r/>\r\n", 45));
+    GlobalUnlock(hg); IStream_Release(st);
+    /* no declaration: none is written */
+    CHECK(load_str(d, L"<r/>") == S_OK);
+    CHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && beq(s, L"<r/>\r\n")); SysFreeString(s);
+    /* save to a path given by reference (E_INVALIDARG before - bug), and a NULL reference */
+    char tmp[MAX_PATH]; WCHAR wp[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp); strcat(tmp, "msxml_byref.xml");
+    MultiByteToWideChar(CP_ACP, 0, tmp, -1, wp, MAX_PATH);
+    BSTR path = SysAllocString(wp);
+    VariantInit(&v); v.vt = VT_BSTR | VT_BYREF; v.pbstrVal = &path;
+    CHECK(IXMLDOMDocument2_save(d, v) == S_OK && GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES);
+    v.pbstrVal = NULL;
+    CHECK(IXMLDOMDocument2_save(d, v) == E_INVALIDARG);
+    DeleteFileA(tmp); SysFreeString(path);
+    /* createProcessingInstruction checks an xml declaration's pseudo-attributes */
+    IXMLDOMProcessingInstruction *pi = NULL;
+    BSTR xt = SysAllocString(L"xml"), bad;
+    bad = SysAllocString(L"version=\"1.0\" dummy=\"x\"");
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, xt, bad, &pi) == (HRESULT)0xC00CE56C && !pi); SysFreeString(bad);
+    bad = SysAllocString(L"version=\"1.0\" encoding=UTF-8");
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, xt, bad, &pi) == (HRESULT)0xC00CE502 && !pi); SysFreeString(bad);
+    bad = SysAllocString(L"version=\"1.0\" encoding='UTF-8\"");
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, xt, bad, &pi) == (HRESULT)0xC00CE506 && !pi); SysFreeString(bad);
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, xt, NULL, &pi) == (HRESULT)0xC00CE507 && !pi);
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, NULL, xt, &pi) == E_FAIL && !pi);
+    bad = SysAllocString(L"version=\"1.0\" encoding='UTF-8'");
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, xt, bad, NULL) == E_INVALIDARG);
+    CHECK(IXMLDOMDocument2_createProcessingInstruction(d, xt, bad, &pi) == S_OK && pi); SysFreeString(bad);
+    if (pi) IXMLDOMProcessingInstruction_Release(pi);
+    SysFreeString(xt);
+    IXMLDOMDocument2_Release(d);
+}
+
 int main(void)
 {
     CoInitialize(NULL);
@@ -554,6 +626,7 @@ int main(void)
     test_validate();
     test_load_paths();
     test_xslt();
+    test_xml_decl();
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");
     return fails;

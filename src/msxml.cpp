@@ -18,6 +18,7 @@
 #include <libxml/xpathInternals.h>
 #include <libxml/xmlerror.h>
 #include <libxml/HTMLtree.h>
+#include <libxml/xmlsave.h>
 #include <libxml/uri.h>
 #include <libxslt/xsltInternals.h>
 #include <libxslt/transform.h>
@@ -142,6 +143,8 @@ std::string qname(xmlNodePtr n)
     if (n->name) s += (const char *)n->name;
     return s;
 }
+/* the <?xml ...?> declaration: a processing instruction "xml" that is the document's first child, as in MSXML */
+bool is_xml_decl(xmlNodePtr n) { return n && n->type == XML_PI_NODE && n->name && !strcmp((const char *)n->name, "xml") && n->parent && n->parent->type == XML_DOCUMENT_NODE; }
 std::string content(xmlNodePtr n) { xmlChar *c = xmlNodeGetContent(n); std::string s = c ? (const char *)c : ""; xmlFree(c); return s; }
 std::string dump(xmlNodePtr n)
 {
@@ -440,7 +443,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
     std::vector<xmlNodePtr> detached;     /* unlinked subtrees, freed with the document */
     std::vector<xmlDocPtr> retired;       /* documents replaced by a later load (wrappers may still point into them) */
-    bool async = true, validate_on_parse = true, resolve = false, preserve_ws = false, has_decl = false;
+    bool async = true, validate_on_parse = true, resolve = false, preserve_ws = false;
     std::string sel_ns, sel_lang = "XPath", url;
     /* msxml version of the class (3 = Microsoft.XMLDOM/2.6/3.0, 4, 6) and whether it is a FreeThreaded* class;
      * the second-level properties take their per-version defaults (MSDN "Second-Level DOM Properties") */
@@ -535,7 +538,36 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI createComment(BSTR t, IXMLDOMComment **out) override { LOCK; return created(xmlNewDocComment(xdoc, X(utf8(t))), out); }
     HRESULT WINAPI createCDATASection(BSTR t, IXMLDOMCDATASection **out) override { LOCK; std::string s = utf8(t); return created(xmlNewCDataBlock(xdoc, X(s), (int)s.size()), out); }
     HRESULT WINAPI createProcessingInstruction(BSTR target, BSTR data, IXMLDOMProcessingInstruction **out) override
-    { LOCK; return created(xmlNewDocPI(xdoc, X(utf8(target)), X(utf8(data))), out); }
+    {
+        if (!out) return E_INVALIDARG;
+        *out = NULL;
+        if (!target || !*target) return E_FAIL;
+        std::string t = utf8(target), d = utf8(data);
+        if (t == "xml") { HRESULT hr = check_xml_decl(data ? d : std::string(), !data); if (hr < 0) return hr; }
+        LOCK;
+        return created(xmlNewDocPI(xdoc, X(t), X(d)), out);
+    }
+    /* the data of an <?xml?> declaration: version, encoding and standalone pseudo-attributes, quoted */
+    static HRESULT check_xml_decl(const std::string &d, bool null)
+    {
+        if (null) return (HRESULT)0xC00CE507;   /* XML_E_XMLDECLSYNTAX */
+        for (size_t i = 0; i < d.size();) {
+            while (i < d.size() && strchr(" \t\r\n", d[i])) i++;
+            if (i >= d.size()) break;
+            size_t eq = d.find('=', i);
+            if (eq == std::string::npos) return (HRESULT)0xC00CE501;   /* XML_E_MISSINGEQUALS */
+            std::string name = d.substr(i, eq - i);
+            while (!name.empty() && name.back() == ' ') name.pop_back();
+            if (name != "version" && name != "encoding" && name != "standalone") return (HRESULT)0xC00CE56C;   /* XML_E_UNEXPECTED_ATTRIBUTE */
+            size_t q = eq + 1;
+            while (q < d.size() && d[q] == ' ') q++;
+            if (q >= d.size() || (d[q] != '"' && d[q] != '\'')) return (HRESULT)0xC00CE502;   /* XML_E_MISSINGQUOTE */
+            size_t end = d.find(d[q], q + 1);
+            if (end == std::string::npos) return (HRESULT)0xC00CE506;   /* XML_E_BADCHARINSTRING */
+            i = end + 1;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI createAttribute(BSTR name, IXMLDOMAttribute **out) override
     {
         LOCK;
@@ -1176,14 +1208,20 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_xml(BSTR *out)
     LOCK;
     if (node->type == XML_DOCUMENT_NODE) {
         std::string s;
-        if (doc->has_decl) {
-            s = "<?xml version=\"";
-            s += doc->xdoc->version ? (const char *)doc->xdoc->version : "1.0";
-            s += "\"";
-            if (doc->xdoc->standalone == 1) s += " standalone=\"yes\"";
-            s += "?>\r\n";
+        for (xmlNodePtr c = doc->xdoc->children; c; c = c->next) {
+            if (is_xml_decl(c) && c == doc->xdoc->children) {   /* a BSTR is UTF-16: the declaration drops any other encoding */
+                std::string d = content(c);
+                size_t e = d.find("encoding=");
+                if (e != std::string::npos && e + 9 < d.size() && strncasecmp(d.c_str() + e + 10, "UTF-16", 6)) {
+                    size_t end = d.find(d[e + 9], e + 10);
+                    size_t b = e; while (b > 0 && d[b - 1] == ' ') b--;
+                    d.erase(b, end == std::string::npos ? std::string::npos : end + 1 - b);
+                }
+                s += "<?xml " + d + "?>\r\n";
+                continue;
+            }
+            s += dump(c); s += "\r\n";
         }
-        for (xmlNodePtr c = doc->xdoc->children; c; c = c->next) { s += dump(c); s += "\r\n"; }
         return str_out(out, bstr8n(s));
     }
     if (node->type == XML_ATTRIBUTE_NODE) {
@@ -1472,6 +1510,11 @@ static bool xpath_literal(const VARIANT &v, std::string &expr)
 static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, bool allow_doc_fn, const std::vector<XslParam> &params, BSTR *str, ISequentialStream_ *stream)
 {
     if (str) *str = NULL;
+    /* the <?xml?> declaration node is no processing instruction to XSLT */
+    xmlDocPtr in_doc = input->doc;
+    xmlNodePtr decl = is_xml_decl(in_doc->children) && input != in_doc->children ? in_doc->children : NULL;
+    if (decl) xmlUnlinkNode(decl);
+    struct Relink { xmlDocPtr d; xmlNodePtr n; ~Relink() { if (n) link_before((xmlNodePtr)d, n, d->children); } } relink = { in_doc, decl };
     XsltRun run = { allow_doc_fn, "" }, *prev = xslt_run; xslt_run = &run;
     xsltTransformContextPtr ctxt = xslt.new_ctxt(st, input->doc);
     if (!ctxt) { xslt_run = prev; return E_OUTOFMEMORY; }
@@ -1635,9 +1678,15 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         if (d) xmlFreeDoc(d);
         xmlFreeParserCtxt(ctx);
         replace(xmlNewDoc((const xmlChar *)"1.0"));   /* a failed load leaves an empty document, as in MSXML */
-        has_decl = false;
         url.clear();   /* get_url is S_FALSE after a failed load */
         return S_FALSE;
+    }
+    if (decl && d->standalone != -1) {   /* the declaration becomes a "xml" processing instruction before everything else */
+        std::string pi = "version=\"" + std::string(d->version ? (const char *)d->version : "1.0") + "\"";
+        const xmlChar *enc = xmlCtxtGetDeclaredEncoding(ctx);
+        if (enc) pi += " encoding=\"" + std::string((const char *)enc) + "\"";
+        if (d->standalone >= 0) pi += d->standalone ? " standalone=\"yes\"" : " standalone=\"no\"";
+        if (xmlNodePtr n = xmlNewDocPI(d, (const xmlChar *)"xml", X(pi))) link_before((xmlNodePtr)d, n, d->children);
     }
     xmlFreeParserCtxt(ctx);
     /* validateOnParse: a document with a DTD must be valid against it (schemas: see validate) */
@@ -1647,12 +1696,10 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
             err_code = code; err_reason = why + "\r\n";
             xmlFreeDoc(d);
             replace(xmlNewDoc((const xmlChar *)"1.0"));
-            has_decl = false;
             return S_FALSE;
         }
     }
     replace(d);
-    has_decl = decl;
     if (ok) *ok = VARIANT_TRUE;
     return S_OK;
 }
@@ -1754,16 +1801,40 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
     } else { tt_VariantClear(&s); return E_INVALIDARG; }
     return parse(bytes, false, ok);
 }
-HRESULT WINAPI Document::save(VARIANT dst)
+HRESULT WINAPI Document::save(VARIANT dst_in)
 {
+    if ((dst_in.vt & VT_BYREF) && !dst_in.byref) return E_INVALIDARG;
+    VARIANT dst; tt_VariantInit(&dst);
+    if (tt_VariantCopyInd_(&dst, &dst_in) < 0) return E_INVALIDARG;
+    struct Clear { VARIANT *v; ~Clear() { tt_VariantClear(v); } } clear_ = { &dst };
     LOCK;
-    xmlChar *mem = NULL; int len = 0;
-    const char *enc = xdoc->encoding ? (const char *)xdoc->encoding : "UTF-8";
-    xmlDocDumpMemoryEnc(xdoc, &mem, &len, enc);
-    std::string out(mem ? (const char *)mem : "", (size_t)len);
-    xmlFree(mem);
-    /* MSXML writes CRLF line ends */
-    std::string crlf; for (char c : out) { if (c == '\n') crlf += '\r'; crlf += c; }
+    /* the encoding named by the <?xml?> declaration (UTF-8 without one); the declaration itself is
+     * the document's first child and is written like any other node */
+    std::string enc = "UTF-8";
+    if (is_xml_decl(xdoc->children)) {
+        std::string d = content(xdoc->children);
+        size_t e = d.find("encoding=");
+        if (e != std::string::npos && e + 9 < d.size()) {
+            size_t end = d.find(d[e + 9], e + 10);
+            if (end != std::string::npos) enc = d.substr(e + 10, end - e - 10);
+        }
+    }
+    xmlBufferPtr buf = xmlBufferCreate();
+    if (!buf) return E_OUTOFMEMORY;
+    xmlSaveCtxtPtr sc = xmlSaveToBuffer(buf, enc.c_str(), XML_SAVE_NO_DECL);
+    if (!sc) { enc = "UTF-8"; sc = xmlSaveToBuffer(buf, "UTF-8", XML_SAVE_NO_DECL); }   /* an encoding libxml2 does not know */
+    if (!sc) { xmlBufferFree(buf); return E_OUTOFMEMORY; }
+    xmlSaveDoc(sc, xdoc);
+    xmlSaveClose(sc);
+    std::string out((const char *)xmlBufferContent(buf), (size_t)xmlBufferLength(buf));
+    xmlBufferFree(buf);
+    /* MSXML writes CRLF line ends (in 16-bit units for UTF-16) */
+    std::string crlf;
+    if (out.size() >= 2 && ((unsigned char)out[0] == 0xFF && (unsigned char)out[1] == 0xFE)) {
+        for (size_t i = 0; i + 1 < out.size(); i += 2) { if (out[i] == '\n' && !out[i + 1]) crlf.append("\r\0", 2); crlf.append(out, i, 2); }
+    } else if (out.size() >= 2 && ((unsigned char)out[0] == 0xFE && (unsigned char)out[1] == 0xFF)) {
+        for (size_t i = 0; i + 1 < out.size(); i += 2) { if (!out[i] && out[i + 1] == '\n') crlf.append("\0\r", 2); crlf.append(out, i, 2); }
+    } else for (char c : out) { if (c == '\n') crlf += '\r'; crlf += c; }
     if (dst.vt == VT_BSTR) {
         char *u = tt_win_to_unix(utf8(dst.bstrVal).c_str());
         FILE *f = u ? fopen(u, "wb") : NULL;
