@@ -107,56 +107,90 @@ std::vector<uint8_t> stub_dll_image(bool pe64, const char *name)
 }
 
 /* write want to path unless it is there already or a real file (installed by something else) has that name */
-void write_file(const char *path, const std::vector<uint8_t> &want, const char *marker, size_t marker_len)
+bool write_file(const char *path, const std::vector<uint8_t> &want, const char *marker, size_t marker_len)
 {
     std::vector<uint8_t> have(want.size() + 1);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         ssize_t r = read(fd, have.data(), have.size());
         close(fd);
-        if (r == (ssize_t)want.size() && !memcmp(have.data(), want.data(), want.size())) return;
-        if (r >= 0x80 && memcmp(have.data() + 0x40, marker, marker_len)) return;
+        if (r == (ssize_t)want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
+        if (r >= 0x80 && memcmp(have.data() + 0x40, marker, marker_len)) return true;
     }
     char tmp[4200];
     snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-    if (fd < 0) return;
+    if (fd < 0) return false;
     bool ok = write(fd, want.data(), want.size()) == (ssize_t)want.size();
     close(fd);
-    if (!ok || rename(tmp, path)) unlink(tmp);
+    if (!ok || rename(tmp, path)) { unlink(tmp); return false; }
+    return true;
 }
 
-void write_stub(const char *path, bool pe64, const char *name)
+bool write_stub(const char *path, bool pe64, const char *name)
 {
     std::vector<uint8_t> want(0x400);
     stub_image(pe64, name, want.data(), want.size());
-    write_file(path, want, MARKER, sizeof MARKER - 1);
+    return write_file(path, want, MARKER, sizeof MARKER - 1);
 }
 } // namespace
 
-/* the stubs of every builtin program in a prefix (cheap when they are there) */
+/* the stubs of every builtin program in a prefix. Review 75 F6: a stamp in the prefix (this runtime's binary and
+ * options) makes this one small read per process start; the stubs are built and compared only when the runtime
+ * changed (an update brings new stubs) or the stamp is missing. A stub deleted meanwhile stays deleted until then. */
 void tt_builtin_programs_install(const char *prefix)
 {
     extern bool tt_anticheat_enabled(void);
-    char p[4096];
+    char p[4096], key[160] = "", have[160] = "";
+    struct stat st;
+    if (!stat("/proc/self/exe", &st))
+        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, (int)tt_anticheat_enabled());
+    char stamp[4200];
+    snprintf(stamp, sizeof stamp, "%s/.titania-stubs-%d", prefix, TT_64 ? 64 : 32);
+    if (key[0]) {
+        int fd = open(stamp, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t r = read(fd, have, sizeof have - 1);
+            close(fd);
+            if (r > 0) { have[r] = 0; if (!strcmp(have, key)) return; }
+        }
+    }
+    bool all = true;
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main && !tt_anticheat_enabled()) continue;   /* only with the anti-cheat support on */
         snprintf(p, sizeof p, "%s/drive_c/windows/system32/%s.exe", prefix, pr.name);
-        write_stub(p, true, pr.name);
+        all &= write_stub(p, true, pr.name);
         snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.exe", prefix, pr.name);
-        write_stub(p, false, pr.name);
+        all &= write_stub(p, false, pr.name);
     }
     for (const char *d : stub_dlls) {
         snprintf(p, sizeof p, "%s/drive_c/windows/system32/%s.dll", prefix, d);
-        write_file(p, stub_dll_image(true, d), DLL_MARKER, sizeof DLL_MARKER - 1);
+        all &= write_file(p, stub_dll_image(true, d), DLL_MARKER, sizeof DLL_MARKER - 1);
         snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.dll", prefix, d);
-        write_file(p, stub_dll_image(false, d), DLL_MARKER, sizeof DLL_MARKER - 1);
+        all &= write_file(p, stub_dll_image(false, d), DLL_MARKER, sizeof DLL_MARKER - 1);
     }
+    if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
+    snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    bool ok = write(fd, key, strlen(key)) == (ssize_t)strlen(key);
+    close(fd);
+    if (!ok || rename(p, stamp)) unlink(p);
 }
 
 /* a stub DLL file of a builtin (never mapped as code: the loader serves the builtin) */
 bool tt_builtin_stub_file(const char *unix_path)
 {
+    /* review 75 F6: only a file named as one of the stub DLLs is read (no open per native DLL load) */
+    const char *base = strrchr(unix_path, '/');
+    base = base ? base + 1 : unix_path;
+    bool named = false;
+    for (const char *d : stub_dlls) {
+        size_t n = strlen(d);
+        if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = true;
+    }
+    if (!named) return false;
     int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char m[sizeof DLL_MARKER - 1];
