@@ -1645,6 +1645,23 @@ static void test_process_accounting(void)
         CHECK(!EnumResourceLanguagesA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(555), reslang_proc, (LONG_PTR)st) && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
         FreeLibrary(dlg);
     }
+    /* Bug: a data file of the other architecture (the other build's dialog.exe; .NET assemblies are PE32 in a
+     * 64-bit process) had its resource directory read with this process's optional header layout: a wrong
+     * RVA, and the search ran off the image (System.Windows.Forms crashed the process). */
+    const char *other = sizeof(void *) == 8 ? "..\\..\\build32\\tests\\dialog.exe" : "..\\..\\build\\tests\\dialog.exe";
+    if (GetFileAttributesA(other) == INVALID_FILE_ATTRIBUTES) printf("  (no %s: the other architecture's data file is not tested)\n", other);
+    else {
+        HMODULE od = LoadLibraryExA(other, NULL, LOAD_LIBRARY_AS_DATAFILE);
+        CHECK(od != NULL);
+        if (od) {
+            HRSRC r = FindResourceA(od, MAKEINTRESOURCEA(100), (LPCSTR)RT_DIALOG);
+            CHECK(r != NULL && SizeofResource(od, r) > 16);
+            const BYTE *d = r ? LockResource(LoadResource(od, r)) : NULL;
+            CHECK(d && (*(const DWORD *)d == 0xFFFF0001 || (*(const DWORD *)d & 0x80000000) || *(const WORD *)(d + 8) < 256));   /* a DLGTEMPLATE(EX) */
+            CHECK(!FindResourceA(od, MAKEINTRESOURCEA(555), (LPCSTR)RT_DIALOG) && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
+            FreeLibrary(od);
+        }
+    }
 }
 /* A German (Germany) user: what Windows reports for the user default locale. The user locale follows
  * TITANIA_LOCALE, then LC_ALL, LC_TIME and LANG, as Windows' follows the Region settings. */

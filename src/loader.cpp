@@ -2598,7 +2598,14 @@ static uint8_t *res_root(HMODULE h)
 {
     uint8_t *base = res_image(h);
     if (!base) return NULL;
-    IMAGE_DATA_DIRECTORY *rd = &nt_headers(base)->OptionalHeader.DataDirectory[2];
+    /* a datafile may be of the other architecture (a .NET Framework assembly is PE32 in any process; the
+     * .NET runtime reads its version resource this way): its directories are where its own optional header
+     * has them. Bug: the PE32+ layout was assumed, a PE32 file's resources were looked up at a wrong RVA and
+     * the search ran off the image (System.Windows.Forms crashed the process). */
+    uint8_t *opt = (uint8_t *)&nt_headers(base)->OptionalHeader;
+    bool pe64 = *(WORD *)opt == 0x20B;
+    if (*(DWORD *)(opt + (pe64 ? 108 : 92)) <= 2) return NULL;   /* NumberOfRvaAndSizes */
+    IMAGE_DATA_DIRECTORY *rd = (IMAGE_DATA_DIRECTORY *)(opt + (pe64 ? 112 : 96)) + 2;
     return rd->Size ? base + rd->VirtualAddress : NULL;
 }
 /* Languages: a specific language matches exactly, then by primary language, then a neutral
