@@ -152,9 +152,12 @@ static WINAPI unsigned char tt___std_atomic_compare_exchange_128(long long *dest
 {
     unsigned __int128 expected = (unsigned __int128)(unsigned long long)comparand[0] | (unsigned __int128)(unsigned long long)comparand[1] << 64;
     unsigned __int128 desired = (unsigned __int128)(unsigned long long)low | (unsigned __int128)(unsigned long long)high << 64;
-    bool ok = __atomic_compare_exchange_n((unsigned __int128 *)dest, &expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    comparand[0] = (long long)(unsigned long long)expected;
-    comparand[1] = (long long)(unsigned long long)(expected >> 64);
+    /* __sync_* is an inline lock cmpxchg16b with -mcx16 on every GCC; __atomic_*_n on 16 bytes is a
+       libatomic call on older GCC (Ubuntu 24.04's GCC 13 needs -latomic) */
+    unsigned __int128 old = __sync_val_compare_and_swap((unsigned __int128 *)dest, expected, desired);
+    bool ok = old == expected;
+    comparand[0] = (long long)(unsigned long long)old;
+    comparand[1] = (long long)(unsigned long long)(old >> 64);
     return ok;
 }
 static WINAPI void *tt___std_atomic_get_mutex(const void *key) { return &mutex_table[slot_of(key)]; }   /* an SRWLOCK */
