@@ -469,8 +469,10 @@ const Root ROOTS[] = {
  *   CHK_SXS   a = a side-by-side assembly ("microsoft.vc90.crt") of at least the entry's version in
  *             C:\windows\winsxs, with its manifest in winsxs\Manifests; b = a file it must hold
  *   CHK_FILEVER a = a file in the architecture's system directory with a FileVersion of at least b; the
- *             first such check's file version is the installed version */
-enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER };
+ *             first such check's file version is the installed version
+ *   CHK_KEY   a = a key under HKLM that must exist (a COM class's InprocServer32)
+ * A registry key of the x86 architecture counts in either registry view (see reg_view32). */
+enum CheckKind { CHK_END = 0, CHK_REG, CHK_FILE, CHK_SXS, CHK_FILEVER, CHK_KEY };
 struct Check { CheckKind kind; const char *a, *b; };
 struct Source { const char *url, *sha256; };   /* sha256: NULL for a link whose target changes */
 
@@ -498,6 +500,9 @@ struct Entry {
     bool all_archs = false;  /* the one installer (src[1], a 32-bit program) installs both architectures: run once, checked for x64 and x86 */
     const char *tmpdir = nullptr;   /* an archive that only unpacks: its directory under C:\windows\temp (%TMP% in args), removed before and after */
     const char *then = nullptr;     /* and the setup program in it to run next, with its arguments ("DXSETUP.exe /silent") */
+    const char *classes = nullptr;   /* COM classes (lowercase "{clsid}", or a lowercase ProgID where * matches any run; space separated)
+                                        that are the entry's: activation prefers its registered server over a builtin, and
+                                        asking for one that is not registered starts the install, as a trigger DLL does */
 };
 
 const Entry ENTRIES[] = {
@@ -575,6 +580,24 @@ const Entry ENTRIES[] = {
         { CHK_FILEVER, "d3dcompiler_43.dll", "9.29.952.3111" }, { CHK_FILEVER, "xaudio2_7.dll", "9.29.1962.0" }, { CHK_FILEVER, "xactengine3_7.dll", "9.29.1962.0" } },
       "directx_Jun2010_redist", "redist-directx", "Programs that need it run on Titania's builtins where those exist", "titania --install-redist directx", nullptr, true,
       "redist-directx", "DXSETUP.exe /silent" },
+    /* MSXML 4.0 SP3 with its last security update (MS13-002): a whole Windows Installer package of 4.30.2117.0 in
+     * Microsoft's cabinet stub, which runs `msiexec /i msxml.msi /l*v %SYSTEMROOT%\msxml4-KB2758694-enu.LOG <args>`.
+     * 32-bit only (there never was a 64-bit MSXML 4): msxml4.dll in SysWOW64, the Microsoft.MSXML2 assemblies in winsxs,
+     * the classes in the 32-bit registry view. Programs without it use the builtin DOMDocument40 (src/msxml.cpp). */
+    { "msxml4", "Microsoft XML Core Services 4.0 SP3 (KB2758694)", "MSXML 4.0", "Microsoft's MSXML 4.0", "4.30.2117.0",
+      { { nullptr, nullptr },
+        { "https://download.microsoft.com/download/8/0/0/8004b8cb-8cd3-415f-b51b-e8ce234af835/msxml4-KB2758694-enu.exe",
+          "52d80e6e7ba94437199a2e6b51f00c7f483269c02bedec2253c4602f5209b31b" } },
+      ROOT_MS_2001, "/O=Microsoft Corporation",
+      "msxml4 msxml4r", "/qn /norestart", nullptr, false, false,
+      { { CHK_REG, "software\\microsoft\\updates\\msxml4sp3\\q2758694", "IsInstalled" }, { CHK_FILE, "msxml4.dll", nullptr },
+        { CHK_FILE, "msxml4r.dll", nullptr }, { CHK_SXS, "microsoft.msxml2", "msxml4.dll" },
+        { CHK_KEY, "software\\classes\\clsid\\{88d969c0-f192-11d4-a65f-0040963251e5}\\inprocserver32", nullptr } },
+      "msxml4", "redist-msxml4", "Programs that need it use Titania's builtin MSXML", "titania --install-redist msxml4", nullptr, false, nullptr, nullptr,
+      "{88d969c0-f192-11d4-a65f-0040963251e5} {88d969c1-f192-11d4-a65f-0040963251e5} {88d969c2-f192-11d4-a65f-0040963251e5} {88d969c3-f192-11d4-a65f-0040963251e5} "
+      "{88d969c4-f192-11d4-a65f-0040963251e5} {88d969c5-f192-11d4-a65f-0040963251e5} {88d969c6-f192-11d4-a65f-0040963251e5} {88d969c8-f192-11d4-a65f-0040963251e5} "
+      "{88d969c9-f192-11d4-a65f-0040963251e5} {88d969ca-f192-11d4-a65f-0040963251e5} {88d969d6-f192-11d4-a65f-0040963251e5} "
+      "{7c6e29bc-8b8b-4c3d-859e-af6cd158be0f} {00b7e0ab-817a-44ad-a04b-d1148d524136} msxml2.*.4.0" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -592,6 +615,15 @@ bool trigger_match(const char *triggers, const char *lname)
         p = e ? e + 1 : nullptr;
     }
     return false;
+}
+/* pat[0..n) against s, case-insensitively; * matches any run of characters */
+bool glob_match(const char *pat, size_t n, const char *s)
+{
+    if (!n) return !*s;
+    if (*pat == '*') {
+        for (;; s++) { if (glob_match(pat + 1, n - 1, s)) return true; if (!*s) return false; }
+    }
+    return *s && tolower((unsigned char)*pat) == tolower((unsigned char)*s) && glob_match(pat + 1, n - 1, s + 1);
 }
 std::string upper(std::string s) { for (char &c : s) c = (char)toupper((unsigned char)c); return s; }
 
@@ -818,6 +850,28 @@ std::string reg_installed(const std::string &reg, const std::string &key, const 
     }
     return "";
 }
+/* HKLM\<key> exists in <prefix>/system.reg */
+bool reg_has_key(const std::string &reg, const std::string &key)
+{
+    std::string want = "[";
+    for (char c : key) { want += c; if (c == '\\') want += c; }
+    want += "] ";   /* a key line: [escaped\\path] filetime */
+    for (size_t p = 0; p < reg.size();) {
+        if (!strncasecmp(reg.c_str() + p, want.c_str(), want.size())) return true;
+        size_t e = reg.find('\n', p);
+        if (e == std::string::npos) break;
+        p = e + 1;
+    }
+    return false;
+}
+/* where a 32-bit program's HKLM\<key> is stored in a registry with WOW64 views, as on Windows:
+ * Software\Classes\X in Software\Classes\Wow6432Node\X, the rest of Software\X in Software\Wow6432Node\X */
+std::string reg_view32(const std::string &key)
+{
+    if (!strncasecmp(key.c_str(), "software\\classes\\", 17)) return "software\\classes\\wow6432node\\" + key.substr(17);
+    if (!strncasecmp(key.c_str(), "software\\", 9)) return "software\\wow6432node\\" + key.substr(9);
+    return key;
+}
 /* name in dir, in any case: the file's real name, "" when there is none */
 std::string file_ci_name(const std::string &dir, const char *name)
 {
@@ -884,6 +938,9 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             std::string v = n.empty() ? "" : pe_version(dir + "/" + n);
             if (v.empty() || version_cmp(v, c.b) < 0) return false;
             if (version.empty()) version = v;
+        } else if (c.kind == CHK_KEY) {
+            if (!reg_read) { read_text(prefix + "/system.reg", reg); reg_read = true; }
+            if (!reg_has_key(reg, c.a) && !(ai == 1 && reg_has_key(reg, reg_view32(c.a)))) return false;
         } else if (c.kind == CHK_SXS) {
             std::string v = sxs_installed(prefix, ARCHS[ai], c.a, c.b);
             if (v.empty() || (e.version && version_cmp(v, e.version) < 0)) return false;
@@ -1267,11 +1324,14 @@ int tt_redist_is_trigger(const char *lname)
  *                load fails as on Windows; a load after the install finds the DLL.
  * Ctrl-C ends the foreground install with the program. A failed install is retried as for new
  * prefixes (a day later, five attempts at most). */
-int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
+namespace {
+/* the entry asked for (a trigger DLL or one of its COM classes) is missing: see tt_redist_dll_missing;
+ * what: "msxml4.dll", "the COM class Msxml2.XMLHTTP.4.0" */
+int entry_missing(const Entry *e, const std::string &what, int has_builtin, int may_block)
 {
-    const Entry *e = nullptr;
-    for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) { e = &c; break; }
-    if (!e || !automatic() || !tt_prefix) return 0;
+    if (!automatic() || !tt_prefix) return 0;
+    /* a program of an architecture the entry has no installer for: its install would not help (32-bit-only MSXML 4) */
+    if (!e->src[sizeof(void *) == 8 ? 0 : 1].url) return 0;
     if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
     std::string p = tt_prefix;
     State s = load_state(*e, p);
@@ -1280,7 +1340,7 @@ int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
     bool running = s.state == "pending" && !retry_due(s, now);
     if (s.state == "failed" && !retry_due(s, now)) {
         if (!has_builtin)
-            fprintf(stderr, "titania: %s.dll is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", lname, e->name,
+            fprintf(stderr, "titania: %s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", what.c_str(), e->name,
                     s.reason.c_str(), e->retry, p.c_str());
         return 0;
     }
@@ -1288,13 +1348,13 @@ int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
         if (running) return 0;
         s.state = "pending"; s.time = now;   /* other processes starting now do not start a job as well */
         save_state(*e, p, s);
-        std::string n = std::string("installing ") + e->poss + " into this prefix in the background: " + lname +
-                        ".dll is wanted and not there" + (has_builtin ? "" : "; loading it fails until the install is done") +
+        std::string n = std::string("installing ") + e->poss + " into this prefix in the background: " + what +
+                        " is wanted and not there" + (has_builtin ? "" : "; loading it fails until the install is done") +
                         " (TITANIA_VCREDIST=0 turns this off)";
         spawn_job(*e, p, n.c_str());
         return 0;
     }
-    fprintf(stderr, "titania: %s.dll is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)\n", lname, e->poss);
+    fprintf(stderr, "titania: %s is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)\n", what.c_str(), e->poss);
     std::string self = self_exe();
     if (self.empty()) return 0;
     RunOpts o;
@@ -1308,6 +1368,40 @@ int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
         fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
                 e->name, o.detach_after, log_path(*e, p).c_str());
     return rc == 0;
+}
+
+/* a COM class (lowercase "{clsid}" or ProgID) some entry lists */
+const Entry *class_entry(const char *lname)
+{
+    for (const Entry &c : ENTRIES)
+        for (const char *p = c.classes; p && *p;) {
+            const char *sp = strchr(p, ' ');
+            size_t n = sp ? (size_t)(sp - p) : strlen(p);
+            if (glob_match(p, n, lname)) return &c;
+            p = sp ? sp + 1 : nullptr;
+        }
+    return nullptr;
+}
+}
+
+int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
+{
+    const Entry *e = nullptr;
+    for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) { e = &c; break; }
+    return e ? entry_missing(e, std::string(lname) + ".dll", has_builtin, may_block) : 0;
+}
+
+/* COM activation (src/com_runtime.cpp, CLSIDFromProgID in src/misc.cpp). tt_redist_class(name, 0): is
+ * `name` (lowercase "{clsid}" or ProgID) a class of some entry, whose registered server then comes
+ * before a builtin of the class. tt_redist_class(name, 1): such a class is not registered: its entry is
+ * installed in the background, as for a running program's LoadLibrary (the activation fails now or
+ * gets the builtin; a later one gets the installed server). */
+int tt_redist_class(const char *lname, int missing)
+{
+    const Entry *e = class_entry(lname);
+    if (!e || !missing) return e ? 1 : 0;
+    entry_missing(e, std::string("the COM class ") + lname, 0, 0);
+    return 1;
 }
 
 /* lname and other (lowercase, no extension) are DLLs of the same redistributable */

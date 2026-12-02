@@ -1082,6 +1082,7 @@ void tt_com_register_progid(const char *progid, const GUID *clsid)
     progid_entry *e = (progid_entry *)calloc(1, sizeof *e);
     e->progid = progid; e->clsid = clsid; e->next = progids; progids = e;
 }
+extern int tt_redist_class(const char *lname, int missing);   /* src/redist.cpp */
 static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
 {
     if (!progid || !out) return E_INVALIDARG;
@@ -1100,6 +1101,7 @@ static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
     char *a = tt_w2u(progid, -1);
     for (progid_entry *e = progids; e; e = e->next)
         if (!strcasecmp(e->progid, a)) { free(a); *out = *e->clsid; return S_OK; }
+    tt_redist_class(a, 1);   /* a ProgID of a Microsoft redistributable that is not installed (MSXML 4.0): installed in the background */
     free(a);
     memset(out, 0, sizeof *out);
     return (HRESULT)0x800401F3;   /* CO_E_CLASSSTRING */
