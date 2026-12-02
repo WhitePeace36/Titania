@@ -25,6 +25,7 @@
 #define SECURITY_FLAG_IGNORE_CERT_CN_INVALID 0x1000
 #define SECURITY_FLAG_IGNORE_REVOCATION 0x80
 #include "crypt32_fixtures.h"
+#include "crypt32_trust_fixtures.h"
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1485,6 +1486,192 @@ static void test_microsoft_chain(void)
     }
     if (rootst) CertCloseStore(rootst, 0);
     CertFreeCertificateContext(pca);
+}
+
+#ifndef CERT_CHAIN_POLICY_IGNORE_WEAK_SIGNATURE_FLAG
+#define CERT_CHAIN_POLICY_IGNORE_WEAK_SIGNATURE_FLAG 0x08000000
+#endif
+/* ---- topic 101: the Microsoft Root Program (automatic root update), weak hashes, Microsoft's disallowed list ---- */
+static HCERTSTORE store_of(const BYTE *d, DWORD n)
+{
+    HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CertAddEncodedCertificateToStore(s, X509_ASN_ENCODING, d, n, CERT_STORE_ADD_NEW, NULL);
+    return s;
+}
+static void set_hklm_value(const WCHAR *key, const WCHAR *name, DWORD type, const void *data, DWORD n)
+{
+    if (!data) { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key, name); return; }
+    CHECK(RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, name, type, data, n) == ERROR_SUCCESS);
+}
+static BOOL write_file(const WCHAR *path, const BYTE *d, DWORD n)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    BOOL ok = h != INVALID_HANDLE_VALUE && WriteFile(h, d, n, &done, NULL) && done == n;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return ok;
+}
+static void test_auto_root_update(void)
+{
+    static const WCHAR autoupd[] = L"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate";
+    static const WCHAR policy_key[] = L"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot";
+    DWORD e;
+    /* a root of the program in hand (here an additional store; in a signature the same). Bug: it was
+     * CERT_TRUST_IS_UNTRUSTED_ROOT, as no Linux CA bundle has Microsoft's code signing roots */
+    HCERTSTORE extra = store_of(tr_idv_root, sizeof tr_idv_root);
+    PCCERT_CHAIN_CONTEXT ch = chain_of(NULL, tr_idv_inter, sizeof tr_idv_inter, extra, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    ch = chain_of(NULL, tr_idv_inter, sizeof tr_idv_inter, extra, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) {
+        e = ch->TrustStatus.dwErrorStatus;
+        CHECK(e == 0 && ch->rgpChain[0]->cElement == 2);
+        CHECK(ch->rgpChain[0]->rgpElement[1]->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED);
+        CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, 0, NULL, NULL) == 0);
+        CertFreeCertificateChain(ch);
+    }
+    /* the program restricts this root to code signing and time stamping */
+    ch = chain_of(NULL, tr_idv_inter, sizeof tr_idv_inter, extra, 0, szOID_PKIX_KP_SERVER_AUTH);
+    if (ch) {
+        CHECK(ch->rgpChain[0]->cElement == 2 && (ch->rgpChain[0]->rgpElement[1]->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE));
+        CHECK(!(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT));
+        CertFreeCertificateChain(ch);
+    }
+    CertCloseStore(extra, 0);
+    /* installed into the machine's AuthRoot store with the program's usages, as Windows does */
+    HCERTSTORE ar = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG, L"AuthRoot");
+    CHECK(ar != NULL);
+    BYTE sha1[20] = { 0xF4,0x00,0x42,0xE2,0xE5,0xF7,0xE8,0xEF,0x81,0x89,0xFE,0xD1,0x55,0x19,0xAE,0xCE,0x42,0xC3,0xBF,0xA2 };
+    CRYPT_HASH_BLOB hb = { 20, sha1 };
+    PCCERT_CONTEXT inst = ar ? CertFindCertificateInStore(ar, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hb, NULL) : NULL;
+    CHECK(inst != NULL);
+    if (inst) {
+        BYTE u[256]; DWORD un = sizeof u;
+        CHECK(CertGetCertificateContextProperty(inst, CERT_ENHKEY_USAGE_PROP_ID, u, &un));
+        CERT_ENHKEY_USAGE *eu = NULL; DWORD eun = 0;
+        CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, u, un, CRYPT_DECODE_ALLOC_FLAG, NULL, &eu, &eun));
+        if (eu) { CHECK(eu->cUsageIdentifier == 2 && !strcmp(eu->rgpszUsageIdentifier[0], szOID_PKIX_KP_CODE_SIGNING)); LocalFree(eu); }
+        CertFreeCertificateContext(inst);
+    }
+    if (ar) CertCloseStore(ar, 0);
+
+    /* a missing issuer that the program lists: fetched by thumbprint from RootDirUrl (a directory here).
+     * Bug: the chain stayed partial (CERT_TRUST_IS_PARTIAL_CHAIN) */
+    WCHAR tmp[MAX_PATH], good[MAX_PATH], bad[MAX_PATH], file[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(good, MAX_PATH, L"%lsautoroot_good", tmp); swprintf(bad, MAX_PATH, L"%lsautoroot_bad", tmp);
+    CreateDirectoryW(good, NULL); CreateDirectoryW(bad, NULL);
+    swprintf(file, MAX_PATH, L"%ls\\5EEED86FA37C675230642F55C84DDBF67CD33C80.crt", good);
+    CHECK(write_file(file, tr_g5_root, sizeof tr_g5_root));
+    swprintf(file, MAX_PATH, L"%ls\\5EEED86FA37C675230642F55C84DDBF67CD33C80.crt", bad);
+    CHECK(write_file(file, tr_idv_root, sizeof tr_idv_root));   /* another certificate under the thumbprint's name */
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, good, (DWORD)(wcslen(good) + 1) * 2);
+    /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: nothing fetched */
+    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    /* the DisableRootAutoUpdate policy: nothing fetched */
+    DWORD one = 1;
+    set_hklm_value(policy_key, L"DisableRootAutoUpdate", REG_DWORD, &one, sizeof one);
+    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN); CertFreeCertificateChain(ch); }
+    set_hklm_value(policy_key, L"DisableRootAutoUpdate", 0, NULL, 0);
+    /* a file whose thumbprint is not the listed one is not used */
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, bad, (DWORD)(wcslen(bad) + 1) * 2);
+    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN) && ch->rgpChain[0]->cElement == 1); CertFreeCertificateChain(ch); }
+    set_hklm_value(autoupd, L"RootDirUrl", REG_SZ, good, (DWORD)(wcslen(good) + 1) * 2);
+    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) {
+        CHECK(ch->TrustStatus.dwErrorStatus == 0 && ch->rgpChain[0]->cElement == 2);
+        CHECK(ch->rgpChain[0]->cElement == 2 && ch->rgpChain[0]->rgpElement[1]->pCertContext->cbCertEncoded == sizeof tr_g5_root);
+        CertFreeCertificateChain(ch);
+    }
+    /* now in hand: found again without a fetch */
+    set_hklm_value(autoupd, L"RootDirUrl", 0, NULL, 0);
+    ch = chain_of(NULL, tr_g5_inter, sizeof tr_g5_inter, NULL, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* an engine over a restricted root store does no automatic root update */
+    HCERTSTORE none = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CERT_CHAIN_ENGINE_CONFIG cfg; memset(&cfg, 0, sizeof cfg); cfg.cbSize = sizeof cfg; cfg.hRestrictedRoot = none;
+    HCERTCHAINENGINE eng = NULL;
+    CHECK(CertCreateCertificateChainEngine(&cfg, &eng));
+    extra = store_of(tr_idv_root, sizeof tr_idv_root);
+    ch = chain_of(eng, tr_idv_inter, sizeof tr_idv_inter, extra, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT); CertFreeCertificateChain(ch); }
+    CertCloseStore(extra, 0); CertCloseStore(none, 0); CertFreeCertificateChainEngine(eng);
+}
+static HCERTCHAINENGINE weak_engine(void)
+{
+    HCERTSTORE roots = store_of(tr_weak_root, sizeof tr_weak_root);
+    CERT_CHAIN_ENGINE_CONFIG cfg; memset(&cfg, 0, sizeof cfg);
+    cfg.cbSize = sizeof cfg; cfg.hExclusiveRoot = roots;
+    HCERTCHAINENGINE e = NULL;
+    CHECK(CertCreateCertificateChainEngine(&cfg, &e) && e);
+    CertCloseStore(roots, 0);
+    return e;
+}
+static void test_weak_signatures(void)
+{
+    static const WCHAR cfgkey[] = L"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default";
+    HCERTCHAINENGINE eng = weak_engine();
+    PCCERT_CHAIN_CONTEXT ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* MD5 below a root outside the Microsoft Root Program stays valid by default (Windows' "third party" rule) */
+    ch = chain_of(eng, tr_weak_md5, sizeof tr_weak_md5, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* WeakMd5AllFlags = ENABLE_WEAK_SETTINGS | DISABLE_ALL_EKU_WEAK: MD5 is weak below every root */
+    DWORD v = 0x80010000;
+    set_hklm_value(cfgkey, L"WeakMd5AllFlags", REG_DWORD, &v, sizeof v);
+    ch = chain_of(eng, tr_weak_md5, sizeof tr_weak_md5, NULL, 0, NULL);
+    if (ch) {
+        DWORD e0 = ch->rgpChain[0]->rgpElement[0]->TrustStatus.dwErrorStatus;
+        CHECK((e0 & (CERT_TRUST_IS_NOT_SIGNATURE_VALID | CERT_TRUST_HAS_WEAK_SIGNATURE)) == (CERT_TRUST_IS_NOT_SIGNATURE_VALID | CERT_TRUST_HAS_WEAK_SIGNATURE));
+        CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_HAS_WEAK_SIGNATURE);
+        CHECK(!(ch->rgpChain[0]->rgpElement[1]->TrustStatus.dwErrorStatus & CERT_TRUST_HAS_WEAK_SIGNATURE));   /* the root's own signature does not count */
+        LONG el = -2;
+        CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, 0, NULL, &el) == (DWORD)TRUST_E_CERT_SIGNATURE && el == 0);
+        CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, CERT_CHAIN_POLICY_IGNORE_WEAK_SIGNATURE_FLAG, NULL, NULL) == 0);
+        CertFreeCertificateChain(ch);
+    }
+    /* without ENABLE_WEAK_SETTINGS the value is ignored */
+    v = 0x00010000;
+    set_hklm_value(cfgkey, L"WeakMd5AllFlags", REG_DWORD, &v, sizeof v);
+    ch = chain_of(eng, tr_weak_md5, sizeof tr_weak_md5, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* code signing only: a server authentication chain is not affected */
+    v = 0x80400000;
+    set_hklm_value(cfgkey, L"WeakMd5AllFlags", REG_DWORD, &v, sizeof v);
+    ch = chain_of(eng, tr_weak_md5, sizeof tr_weak_md5, NULL, 0, szOID_PKIX_KP_SERVER_AUTH);
+    if (ch) { CHECK(!(ch->TrustStatus.dwErrorStatus & CERT_TRUST_HAS_WEAK_SIGNATURE)); CertFreeCertificateChain(ch); }
+    ch = chain_of(eng, tr_weak_md5, sizeof tr_weak_md5, NULL, 0, szOID_PKIX_KP_CODE_SIGNING);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_HAS_WEAK_SIGNATURE); CertFreeCertificateChain(ch); }
+    set_hklm_value(cfgkey, L"WeakMd5AllFlags", 0, NULL, 0);
+    ch = chain_of(eng, tr_weak_md5, sizeof tr_weak_md5, NULL, 0, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+    /* MD4 with CERT_CHAIN_DISABLE_MD2_MD4: weak, whatever the root */
+    ch = chain_of(eng, tr_weak_md4, sizeof tr_weak_md4, NULL, CERT_CHAIN_DISABLE_MD2_MD4, NULL);
+    if (ch) { CHECK(ch->rgpChain[0]->rgpElement[0]->TrustStatus.dwErrorStatus & CERT_TRUST_HAS_WEAK_SIGNATURE); CertFreeCertificateChain(ch); }
+    ch = chain_of(eng, tr_weak_sha256, sizeof tr_weak_sha256, NULL, CERT_CHAIN_DISABLE_MD2_MD4, NULL);
+    if (ch) { CHECK(ch->TrustStatus.dwErrorStatus == 0); CertFreeCertificateChain(ch); }
+
+    /* Microsoft's disallowed list (disallowedcert.stl) names certificates by CERT_SIGNATURE_HASH_PROP_ID.
+     * Bug: a new prefix's Disallowed store was empty and nothing else was consulted. No certificate of the
+     * list is at hand, so the property is set to one of its entries. */
+    HCERTSTORE s = store_of(tr_weak_sha256, sizeof tr_weak_sha256);
+    PCCERT_CONTEXT c = CertEnumCertificatesInStore(s, NULL);
+    static const BYTE listed[16] = { 0x25,0xFB,0x7A,0x5D,0x86,0xF7,0x2F,0x5E,0x67,0x28,0x8F,0x79,0x73,0x05,0xFE,0x94 };
+    CRYPT_DATA_BLOB lb = { sizeof listed, (BYTE *)listed };
+    CHECK(c && CertSetCertificateContextProperty(c, CERT_SIGNATURE_HASH_PROP_ID, 0, &lb));
+    CERT_CHAIN_PARA p; memset(&p, 0, sizeof p); p.cbSize = sizeof p;
+    ch = NULL;
+    CHECK(c && CertGetCertificateChain(eng, c, NULL, NULL, &p, 0, NULL, &ch) && ch);
+    if (ch) {
+        CHECK((ch->rgpChain[0]->rgpElement[0]->TrustStatus.dwErrorStatus & CERT_TRUST_IS_EXPLICIT_DISTRUST) && !(ch->rgpChain[0]->rgpElement[1]->TrustStatus.dwErrorStatus & CERT_TRUST_IS_EXPLICIT_DISTRUST));
+        CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, 0, NULL, NULL) == (DWORD)TRUST_E_EXPLICIT_DISTRUST);
+        CertFreeCertificateChain(ch);
+    }
+    if (c) CertFreeCertificateContext(c);
+    CertCloseStore(s, 0);
+    CertFreeCertificateChainEngine(eng);
 }
 
 static void test_find_chain(void)
@@ -3624,6 +3811,8 @@ int main(void)
     test_name_strings();
     test_chains();
     test_microsoft_chain();
+    test_auto_root_update();
+    test_weak_signatures();
     test_find_chain();
     test_capi_rsa();
     test_ncrypt();

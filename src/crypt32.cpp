@@ -892,6 +892,12 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     if (loc == LOC_CU || loc == LOC_LM) { add(loc == LOC_CU ? LOC_CU_GP : LOC_LM_GP, false); }
     if (loc == LOC_LM || loc == LOC_CU) if (name == "Root" || name == "CA" || name == "Trust") add(LOC_LM_ENT, false);
     if (name == "Root" || name == "AuthRoot") { store *h = host_root_store(); coll_add(coll, h, 0, 0); store_release(h); any = true; }
+    /* Root's .AuthRoot physical store: the machine's AuthRoot, where automatic root update puts the
+     * Microsoft Root Program roots it installs (crypt_chain.cpp) */
+    if (name == "Root" && (loc == LOC_CU || loc == LOC_LM)) {
+        DWORD e2; store *p = physical_shared(LOC_LM, "AuthRoot", 0, &e2);
+        if (p) { coll_add(coll, p, 0, 0); store_release(p); }
+    }
     (void)any;
     coll->access = (loc == LOC_LM ? 6 : 2) | (coll->sibs.size() && (coll->sibs[0].flags & 1) ? 1 : 0);
     return coll;

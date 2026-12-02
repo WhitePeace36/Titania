@@ -9,7 +9,11 @@
  * CRYPT_E_REVOCATION_OFFLINE (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | IS_OFFLINE_REVOCATION).
  */
 #include "crypt_int.h"
+#include "authroot_ctl.h"
+#include "http.h"
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <openssl/rand.h>
 #include <algorithm>
 
@@ -23,7 +27,7 @@ enum : DWORD {
     T_NOT_TIME_VALID = 0x1, T_REVOKED = 0x4, T_NOT_SIGNATURE_VALID = 0x8, T_NOT_VALID_FOR_USAGE = 0x10, T_UNTRUSTED_ROOT = 0x20,
     T_REV_UNKNOWN = 0x40, T_CYCLIC = 0x80, T_INVALID_EXTENSION = 0x100, T_INVALID_POLICY = 0x200, T_INVALID_BASIC_CONSTRAINTS = 0x400,
     T_INVALID_NAME_CONSTRAINTS = 0x800, T_PARTIAL = 0x10000, T_OFFLINE_REV = 0x1000000, T_EXPLICIT_DISTRUST = 0x4000000,
-    T_UNSUPPORTED_CRITICAL = 0x8000000,
+    T_UNSUPPORTED_CRITICAL = 0x8000000, T_HAS_WEAK_SIGNATURE = 0x100000,
     I_EXACT = 0x1, I_KEY = 0x2, I_NAME = 0x4, I_SELF_SIGNED = 0x8, I_PREFERRED = 0x100, I_PEER_TRUSTED = 0x800, I_EXCLUSIVE = 0x2000,
     I_CA_TRUSTED = 0x4000,
 };
@@ -51,7 +55,7 @@ struct engine {
     void *exclusive_roots = nullptr, *exclusive_peers = nullptr;
     void *peers = nullptr, *disallowed = nullptr;
     DWORD flags = 0, timeout = 15000;
-    bool permanent = false;
+    bool permanent = false, auto_update = true;   /* automatic root update: not over a restricted root store */
 };
 engine *make_engine(bool machine, const ENGINE_CONFIG *cfg)
 {
@@ -69,6 +73,7 @@ engine *make_engine(bool machine, const ENGINE_CONFIG *cfg)
     if (cfg) {
         for (DWORD i = 0; i < cfg->cAdditionalStore; i++) if (cfg->rghAdditionalStore && store_is(cfg->rghAdditionalStore[i])) store_coll_add(e->world, cfg->rghAdditionalStore[i]);
         e->flags = cfg->dwFlags;
+        if (cfg->hRestrictedRoot || (cfg->dwFlags & 0x100 /* CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE */)) e->auto_update = false;
         if (cfg->dwUrlRetrievalTimeout) e->timeout = cfg->dwUrlRetrievalTimeout;
         if (cfg->cbSize > ENGINE_CONFIG_V1) {
             if (cfg->hExclusiveRoot && store_is(cfg->hExclusiveRoot)) { e->exclusive_roots = store_dup(cfg->hExclusiveRoot); store_coll_add(e->world, e->exclusive_roots); }
@@ -220,6 +225,213 @@ bool usage_ok(const CERT_CONTEXT *c, const USAGE_MATCH *want)
     return true;
 }
 
+/* ---- the Microsoft Root Program and the disallowed list (src/authroot_ctl.h, from authroot.stl and
+ * disallowedcert.stl, both signature-checked by gen/gen_authroot.py) ----
+ * Windows trusts a root that the program lists even when it is not yet in the Root store: automatic
+ * root update installs it into the machine's AuthRoot store on first use. Roots in hand (the
+ * signature or an additional store carries them) are installed directly; a chain whose top issuer is
+ * missing gets its root by thumbprint from <RootDirUrl>/<SHA-1>.crt (HKLM\...\AuthRoot\AutoUpdate
+ * RootDirUrl, default Microsoft's ctldl.windowsupdate.com), checked against the list's thumbprint.
+ * The list's usages restrict the root as CERT_ENHKEY_USAGE_PROP_ID does. Off with the policy value
+ * DisableRootAutoUpdate, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, or a restricted/exclusive root
+ * store; CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL keeps it off the network. */
+const authroot_entry *authroot_of(const CERT_CONTEXT *c)
+{
+    std::vector<BYTE> h;
+    if (!cert_get_prop(c, 3, h) || h.size() != 20) return nullptr;
+    size_t lo = 0, hi = sizeof authroot_entries / sizeof authroot_entries[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int r = memcmp(authroot_entries[mid].sha1, h.data(), 20);
+        if (!r) return &authroot_entries[mid];
+        if (r < 0) lo = mid + 1; else hi = mid;
+    }
+    return nullptr;
+}
+bool usage_wants(const CHAIN_PARA *para, const char *oid)
+{
+    if (!para || para->cbSize < offsetof(CHAIN_PARA, RequestedIssuancePolicy)) return false;
+    for (DWORD i = 0; i < para->RequestedUsage.Usage.cUsageIdentifier; i++) if (!strcmp(para->RequestedUsage.Usage.rgpszUsageIdentifier[i], oid)) return true;
+    return false;
+}
+/* whether a listed root may be trusted for this chain. Microsoft disabled some roots after a date
+ * (CERT_DISALLOWED_FILETIME_PROP_ID); Windows judges code signatures against them at the
+ * timestamp's time, which Titania's WinVerifyTrust does not verify: such a root stays usable for
+ * code signing and timestamping only, and is never installed */
+bool authroot_usable(const authroot_entry *a, const CHAIN_PARA *para, uint64_t when, bool *persist)
+{
+    *persist = !a->disabled_ft || when < a->disabled_ft;
+    if (*persist) return true;
+    return usage_wants(para, "1.3.6.1.5.5.7.3.3") || usage_wants(para, "1.3.6.1.5.5.7.3.8");
+}
+/* the root's usages from the list, unless the certificate has its own CERT_ENHKEY_USAGE_PROP_ID */
+bool authroot_usage_ok(const CERT_CONTEXT *c, const authroot_entry *a, const USAGE_MATCH *want)
+{
+    if (!want || !want->Usage.cUsageIdentifier || a->eku_len < 0) return true;
+    std::vector<BYTE> p;
+    if (cert_get_prop(c, 9, p)) return true;   /* usage_ok judged it */
+    DWORD err;
+    USAGE *u = (USAGE *)decode_alloc(x509_type(36), authroot_blob + a->eku_off, (size_t)a->eku_len, &err);
+    if (!u) return false;
+    auto has = [&](const char *o) { for (DWORD i = 0; i < u->cUsageIdentifier; i++) if (!strcmp(u->rgpszUsageIdentifier[i], o)) return true; return false; };
+    bool ok = want->dwType != 1;
+    for (DWORD i = 0; i < want->Usage.cUsageIdentifier; i++) {
+        bool h = has(want->Usage.rgpszUsageIdentifier[i]);
+        if (want->dwType == 1 /* OR */ && h) { ok = true; break; }
+        if (want->dwType != 1 && !h) { ok = false; break; }
+    }
+    tt_heap_free(u);
+    return ok;
+}
+pthread_mutex_t auto_lock = PTHREAD_MUTEX_INITIALIZER;
+void *auto_roots;                     /* the roots installed or fetched by this process */
+std::vector<std::string> *auto_failed;   /* root URLs whose retrieval failed (one attempt per process) */
+void *auto_store()
+{
+    tt::ScopedLock l(auto_lock);
+    if (!auto_roots) auto_roots = store_new_memory();
+    return auto_roots;
+}
+typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+bool auto_update_disabled()
+{
+    DWORD v = 0, n = sizeof v;
+    return !api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot",
+                                                     (const WCHAR *)u"DisableRootAutoUpdate", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && v;
+}
+/* put a listed root into the process's set and, unless disabled by date, the machine's AuthRoot store
+ * with the list's usages */
+void auto_install(const BYTE *der, size_t n, const authroot_entry *a, bool persist)
+{
+    store_add_der(auto_store(), der, n);
+    if (!persist) return;
+    typedef void *(WINAPI *open_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    typedef BOOL (WINAPI *add_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
+    typedef BOOL (WINAPI *setp_t)(const CERT_CONTEXT *, DWORD, DWORD, const void *);
+    void *s = api<open_t>("crypt32", "CertOpenStore")((const char *)10 /* SYSTEM_W */, 0, 0, 2u << 16 /* LOCAL_MACHINE */, u"AuthRoot");
+    if (!s) return;
+    const CERT_CONTEXT *c = nullptr;
+    if (api<add_t>("crypt32", "CertAddEncodedCertificateToStore")(s, 1, der, (DWORD)n, 2 /* USE_EXISTING */, &c) && c) {
+        if (a->eku_len >= 0) { BLOB b = { (DWORD)a->eku_len, (BYTE *)authroot_blob + a->eku_off }; api<setp_t>("crypt32", "CertSetCertificateContextProperty")(c, 9, 0, &b); }
+        cert_free(c);
+    }
+    store_close(s);
+    TT_TRACE("crypt32: automatic root update installed a Microsoft Root Program root\n");
+}
+/* a file from RootDirUrl: http(s) through the host's libcurl, otherwise a path (file:// URL or Windows path) */
+bool fetch_root_file(const std::string &url, DWORD ms, std::vector<BYTE> &out)
+{
+    constexpr size_t MAX = 64 * 1024;
+    out.clear();
+    if (!strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8)) {
+        tt_http_req r;
+        r.url = url; r.connect_ms = ms; r.recv_ms = ms; r.cookies = false;
+        if (!tt_http_start(&r)) return false;
+        bool ok = tt_http_wait_headers(&r) && r.status == 200;
+        char buf[4096]; long got = 0;
+        while (ok && (got = tt_http_read(&r, buf, sizeof buf, false)) > 0) { out.insert(out.end(), buf, buf + got); if (out.size() > MAX) ok = false; }
+        tt_http_stop(&r);
+        return ok && got == 0;
+    }
+    std::string p = url;
+    if (!strncasecmp(p.c_str(), "file://", 7)) { p = p.substr(7); while (p.size() > 2 && p[0] == '/' && p[2] == ':') p = p.substr(1); }
+    for (char &c : p) if (c == '/') c = '\\';
+    char *u = tt_win_to_unix(p.c_str());
+    if (!u) return false;
+    int fd = open(u, O_RDONLY | O_CLOEXEC);
+    free(u);
+    if (fd < 0) return false;
+    BYTE buf[4096]; ssize_t got;
+    while ((got = read(fd, buf, sizeof buf)) > 0 && out.size() <= MAX) out.insert(out.end(), buf, buf + got);
+    close(fd);
+    return got == 0 && out.size() <= MAX;
+}
+/* automatic root update for a chain whose top certificate's issuer is nowhere: the listed roots with
+ * that subject (and key identifier), fetched by thumbprint; true when one was added */
+bool auto_retrieve_issuer(const CERT_CONTEXT *top, const CHAIN_PARA *para, uint64_t when, DWORD timeout)
+{
+    BYTE md[16]; unsigned ml = 0;
+    EVP_Digest(top->pCertInfo->Issuer.pbData, top->pCertInfo->Issuer.cbData, md, &ml, EVP_md5(), NULL);
+    std::vector<BYTE> kid;
+    if (AKI2 *a = decode_ext<AKI2>(find_ext(top->pCertInfo, "2.5.29.35"), 31)) { kid.assign(a->KeyId.pbData, a->KeyId.pbData + a->KeyId.cbData); tt_heap_free(a); }
+    bool checked_policy = false, added = false;
+    for (const authroot_entry &a : authroot_entries) {
+        if (memcmp(a.name_md5, md, 16)) continue;
+        if (!kid.empty() && a.kid_len && ((size_t)a.kid_len != kid.size() || memcmp(authroot_blob + a.kid_off, kid.data(), kid.size()))) continue;
+        bool persist;
+        if (!authroot_usable(&a, para, when, &persist)) continue;
+        if (!checked_policy) { if (auto_update_disabled()) return false; checked_policy = true; }
+        char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02X", a.sha1[i]);
+        WCHAR dir[1024]; DWORD n = sizeof dir;
+        std::string base = "http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en";
+        if (!api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate",
+                                                      (const WCHAR *)u"RootDirUrl", 0x2 /* RRF_RT_REG_SZ */, nullptr, dir, &n) && dir[0]) base = w2u(dir);
+        while (!base.empty() && (base.back() == '/' || base.back() == '\\')) base.pop_back();
+        std::string url = base + "/" + hex + ".crt";
+        {
+            tt::ScopedLock l(auto_lock);
+            if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
+        }
+        std::vector<BYTE> der;
+        BYTE h[20]; unsigned hl = 0;
+        bool ok = fetch_root_file(url, timeout, der);
+        if (ok) { EVP_Digest(der.data(), der.size(), h, &hl, EVP_sha1(), NULL); ok = hl == 20 && !memcmp(h, a.sha1, 20); }
+        if (!ok) {
+            TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
+            tt::ScopedLock l(auto_lock);
+            if (!auto_failed) auto_failed = new std::vector<std::string>();
+            auto_failed->push_back(url);
+            continue;
+        }
+        auto_install(der.data(), der.size(), &a, persist);
+        added = true;
+    }
+    return added;
+}
+/* Microsoft's disallowed list names certificates by CERT_SIGNATURE_HASH_PROP_ID (the to-be-signed
+ * part hashed with the signature's algorithm; the 16-byte entries are also matched as MD5 of it) */
+bool ms_disallowed(const CERT_CONTEXT *c)
+{
+    std::vector<BYTE> sh;
+    cert_get_prop(c, 15, sh);
+    BYTE md[16]; bool have_md5 = false;
+    for (const disallowed_entry &d : disallowed_entries) {
+        if (d.len == sh.size() && !memcmp(d.hash, sh.data(), d.len)) return true;
+        if (d.len != 16) continue;
+        if (!have_md5) {
+            tlv cert, tbs; DWORD err;
+            if (!der_read(c->pbCertEncoded, c->cbCertEncoded, cert, &err)) return false;
+            der_reader r(cert.v, cert.len);
+            if (!r.next(tbs)) return false;
+            unsigned l = 0; EVP_Digest(tbs.start, tbs.total, md, &l, EVP_md5(), NULL);
+            have_md5 = true;
+        }
+        if (!memcmp(d.hash, md, 16)) return true;
+    }
+    return false;
+}
+/* MD2/MD4/MD5 certificate signatures (RSA; the OIW forms too) */
+int weak_hash(const CERT_CONTEXT *c)   /* 0, 2 (MD2/MD4), 5 (MD5) */
+{
+    const char *o = c->pCertInfo->SignatureAlgorithm.pszObjId;
+    if (!o) return 0;
+    if (!strcmp(o, "1.2.840.113549.1.1.4") || !strcmp(o, "1.3.14.3.2.3") || !strcmp(o, "1.3.14.3.2.25")) return 5;
+    if (!strcmp(o, "1.2.840.113549.1.1.2") || !strcmp(o, "1.2.840.113549.1.1.3") || !strcmp(o, "1.3.14.3.2.2") || !strcmp(o, "1.3.14.3.2.4")) return 2;
+    return 0;
+}
+
+/* the weak-signature setting for MD5 below every root (Windows: certutil -setreg chain\Default\WeakMd5AllFlags):
+ * CERT_CHAIN_ENABLE_WEAK_SETTINGS_FLAG with CERT_CHAIN_DISABLE_ALL_EKU_WEAK_FLAG, or the server
+ * authentication / code signing flag when the chain asks for that usage */
+int md5_weak_everywhere(const CHAIN_PARA *para)
+{
+    DWORD v = 0, n = sizeof v;
+    if (api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002,
+            (const WCHAR *)u"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default",
+            (const WCHAR *)u"WeakMd5AllFlags", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) || !(v & 0x80000000)) return 0;
+    return (v & 0x10000) || ((v & 0x100000) && usage_wants(para, "1.3.6.1.5.5.7.3.1")) || ((v & 0x400000) && usage_wants(para, "1.3.6.1.5.5.7.3.3"));
+}
+
 /* ---- revocation ---- */
 struct rev_result { DWORD error = 0, reason = 0; bool checked = false; };
 bool has_rev_pointers(const CERT_CONTEXT *c)
@@ -281,6 +493,12 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     std::vector<void *> stores = { additional && store_is(additional) ? additional : nullptr, e->exclusive_roots ? e->exclusive_roots : e->world };
     if (leaf->hCertStore && store_is(leaf->hCertStore)) stores.push_back(leaf->hCertStore);
     void *trusted = e->exclusive_roots ? e->exclusive_roots : e->roots;
+    /* automatic root update (see authroot_of): only over the default root stores */
+    bool authroot = !e->exclusive_roots && e->auto_update && !(flags & 0x100 /* CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE */);
+    if (authroot) stores.push_back(auto_store());
+    DWORD timeout = para && para->cbSize > offsetof(CHAIN_PARA, dwUrlRetrievalTimeout) && para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout : e->timeout;
+    bool retried = false;
+again:
     std::vector<const CERT_CONTEXT *> path = { dupc(leaf) };
     std::vector<DWORD> info(1, 0);
     DWORD chain_err = 0;
@@ -316,6 +534,28 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
         for (auto *c : cands) cert_free(c);
         if (!best || cyclic) break;
     }
+    /* the top is not trusted: a root of the Microsoft Root Program in hand is installed; a missing
+     * issuer that the program lists is fetched, and the path built again */
+    const authroot_entry *top_entry = nullptr;
+    bool auto_trusted = false;
+    if (!peer && !cyclic) {
+        const CERT_CONTEXT *top = path.back();
+        top_entry = authroot_of(top);
+        bool ss = self_signed_status(top) && sig_ok(top, top);
+        if (authroot && !store_has_cert(trusted, top)) {
+            bool persist;
+            if (ss && top_entry && authroot_usable(top_entry, para, when, &persist)) {
+                if (store_has_cert(auto_roots, top) || !auto_update_disabled()) {
+                    if (!store_has_cert(auto_roots, top)) auto_install(top->pbCertEncoded, top->cbCertEncoded, top_entry, persist);
+                    auto_trusted = true;
+                }
+            } else if (!ss && !retried && !((flags | e->flags) & 0x4 /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (chain or engine) */) && auto_retrieve_issuer(top, para, when, timeout)) {
+                for (auto *c : path) cert_free(c);
+                retried = true;
+                goto again;
+            }
+        }
+    }
     size_t n = path.size();
     std::vector<DWORD> errs(n, 0);
     for (size_t i = 0; i < n; i++) {
@@ -324,8 +564,11 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
         if (i + 1 < n && !sig_ok(c, path[i + 1])) errs[i] |= T_NOT_SIGNATURE_VALID;
         if (!critical_ok(c)) errs[i] |= T_INVALID_EXTENSION | T_UNSUPPORTED_CRITICAL;
         if (para && para->cbSize >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && !usage_ok(c, &para->RequestedUsage)) errs[i] |= T_NOT_VALID_FOR_USAGE;
-        if (store_has_cert(e->disallowed, c)) errs[i] |= T_EXPLICIT_DISTRUST;
+        if (store_has_cert(e->disallowed, c) || ms_disallowed(c)) errs[i] |= T_EXPLICIT_DISTRUST;
     }
+    /* a listed root is restricted to the program's usages */
+    if (top_entry && para && para->cbSize >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && !authroot_usage_ok(path[n - 1], top_entry, &para->RequestedUsage))
+        errs[n - 1] |= T_NOT_VALID_FOR_USAGE;
     /* basic constraints and key usage of the CA certificates, with the path length limits */
     int max_path = -1;
     for (size_t k = n; k-- > 1;) {
@@ -364,12 +607,23 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     else if (DWORD ss = self_signed_status(top)) {
         info[n - 1] |= ss;
         if (!sig_ok(top, top)) errs[n - 1] |= T_NOT_SIGNATURE_VALID;
-        if (store_has_cert(trusted, top)) { trusted_top = true; if (e->exclusive_roots) info[n - 1] |= I_EXCLUSIVE; }
+        if (store_has_cert(trusted, top) || auto_trusted) { trusted_top = true; if (e->exclusive_roots) info[n - 1] |= I_EXCLUSIVE; }
         else errs[n - 1] |= T_UNTRUSTED_ROOT;
     } else {
         /* no issuer to be found: a partial chain; a trusted intermediate (CA trust) ends it too */
         if (store_has_cert(trusted, top)) { trusted_top = true; info[n - 1] |= I_CA_TRUSTED; }
         else errs[n - 1] |= T_PARTIAL;
+    }
+    /* weak signatures (Windows' defaults since KB2862973): MD5, MD2 and MD4 below a root of the Microsoft
+     * Root Program, and MD2/MD4 anywhere with CERT_CHAIN_DISABLE_MD2_MD4; the roots' own signatures do
+     * not count. Self-made and enterprise roots keep their MD5 chains. */
+    bool third_party = trusted_top && !peer && top_entry && self_issued(top);
+    int md5_all = -1;   /* the weak-signature setting WeakMd5AllFlags, read when an MD5 signature is there */
+    for (size_t i = 0; i + 1 < n; i++) {
+        int w = weak_hash(path[i]);
+        if (w == 5 && !third_party && md5_all < 0) md5_all = md5_weak_everywhere(para);
+        if ((w && third_party) || (w == 5 && md5_all > 0) || (w == 2 && (flags & 0x1000 /* CERT_CHAIN_DISABLE_MD2_MD4 */)))
+            errs[i] |= T_NOT_SIGNATURE_VALID | T_HAS_WEAK_SIGNATURE;
     }
     /* revocation */
     DWORD rflags = flags & 0xF0000000;
@@ -474,13 +728,23 @@ constexpr DWORD CERT_E_EXPIRED_ = 0x800B0101, CERT_E_UNTRUSTEDROOT_ = 0x800B0109
                 TRUST_E_EXPLICIT_DISTRUST_ = 0x800B0111, CERT_E_UNTRUSTEDTESTROOT_ = 0x800B010D, CERT_E_REVOKED_ = 0x800B010C, CERT_E_UNTRUSTEDCA_ = 0x800B0112;
 constexpr DWORD F_IGNORE_TIME = 0x7, F_ALLOW_UNKNOWN_CA = 0x10, F_IGNORE_WRONG_USAGE = 0x20, F_IGNORE_END_REV = 0x100, F_IGNORE_CTL_SIGNER_REV = 0x200,
                 F_IGNORE_CA_REV = 0x400, F_IGNORE_ROOT_REV = 0x800, F_IGNORE_CRITICAL = 0x2000, F_IGNORE_BASIC_CONSTRAINTS = 0x8 /* bug: was 0x80, IGNORE_INVALID_POLICY */,
-                F_IGNORE_EXPLICIT_DISTRUST = 0x10000;
+                F_IGNORE_EXPLICIT_DISTRUST = 0x10000, F_IGNORE_WEAK_SIGNATURE = 0x08000000;
 bool find_err(const CHAIN *c, DWORD bit, LONG *ci, LONG *ei)
 {
     for (DWORD i = 0; i < c->cChain; i++)
         for (DWORD j = 0; j < c->rgpChain[i]->cElement; j++)
             if (c->rgpChain[i]->rgpElement[j]->TrustStatus.dwErrorStatus & bit) { *ci = (LONG)i; *ei = (LONG)j; return true; }
     return false;
+}
+/* every element with a bad signature has it only for its weak hash (CERT_CHAIN_POLICY_IGNORE_WEAK_SIGNATURE_FLAG) */
+bool only_weak(const CHAIN *c)
+{
+    for (DWORD i = 0; i < c->cChain; i++)
+        for (DWORD j = 0; j < c->rgpChain[i]->cElement; j++) {
+            DWORD e = c->rgpChain[i]->rgpElement[j]->TrustStatus.dwErrorStatus;
+            if ((e & T_NOT_SIGNATURE_VALID) && !(e & T_HAS_WEAK_SIGNATURE)) return false;
+        }
+    return true;
 }
 void set_err(const CHAIN *c, POLICY_STATUS *st, DWORD bit, DWORD code) { st->dwError = code; find_err(c, bit, &st->lChainIndex, &st->lElementIndex); }
 /* revocation errors that the flags do not ignore: end, CA and root elements separately */
@@ -503,7 +767,7 @@ void base_policy(const CHAIN *c, DWORD flags, POLICY_STATUS *st)
     DWORD e = c->TrustStatus.dwErrorStatus;
     st->dwError = 0; st->lChainIndex = st->lElementIndex = -1;
     if ((e & T_EXPLICIT_DISTRUST) && !(flags & F_IGNORE_EXPLICIT_DISTRUST)) set_err(c, st, T_EXPLICIT_DISTRUST, TRUST_E_EXPLICIT_DISTRUST_);
-    else if (e & T_NOT_SIGNATURE_VALID) set_err(c, st, T_NOT_SIGNATURE_VALID, TRUST_E_CERT_SIGNATURE_);
+    else if ((e & T_NOT_SIGNATURE_VALID) && !((flags & F_IGNORE_WEAK_SIGNATURE) && only_weak(c))) set_err(c, st, T_NOT_SIGNATURE_VALID, TRUST_E_CERT_SIGNATURE_);
     else if (e & T_CYCLIC) { set_err(c, st, T_CYCLIC, CERT_E_CHAINING_); st->lElementIndex = -1; }
     else if ((e & T_UNTRUSTED_ROOT) && !(flags & F_ALLOW_UNKNOWN_CA)) set_err(c, st, T_UNTRUSTED_ROOT, CERT_E_UNTRUSTEDROOT_);
     else if (e & T_PARTIAL) set_err(c, st, T_PARTIAL, CERT_E_CHAINING_);
