@@ -198,7 +198,16 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         for (int i = 0; i < 200 && !code; i++) { pump(50); xt(hwnd, 0, 0, out); if (out[2] >= 3) break; }
         pump(300);
         long long before = xt ? xt(hwnd, -4, 0, out) : 0;
-        if (!code && xt) for (int round = 0; round < 3; round++) { ShowWindow(panel, SW_HIDE); pump(300); ShowWindow(panel, SW_SHOW); pump(300); }
+        /* VKCLEAR_EMBED_SHOT: the runner takes a compositor screenshot at each "SHOT" line (review 104b R1:
+         * the kept frame must really be on screen again, not only committed) */
+        const char *shot = getenv("VKCLEAR_EMBED_SHOT");
+        if (shot) { printf("SHOT visible\n"); fflush(stdout); pump(1500); }
+        if (!code && xt) for (int round = 0; round < 3; round++) {
+            ShowWindow(panel, SW_HIDE); pump(300);
+            if (shot && round == 2) { printf("SHOT hidden\n"); fflush(stdout); pump(1500); }
+            ShowWindow(panel, SW_SHOW); pump(300);
+        }
+        if (shot) { printf("SHOT reshown\n"); fflush(stdout); pump(1500); }
         long long after = xt ? xt(hwnd, -4, 0, out) : 0;
         if (xt) xt(hwnd, 0, 0, out);
         printf("embedidle: %llu frames committed, the last one shown again after %lld of 3 shows\n", out[2], after - before);
@@ -792,6 +801,7 @@ int main(int argc, char **argv)
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b1);
         float t = frames / (float)frames_wanted;
         VkClearColorValue col = { { 0.1f + 0.8f * t, 0.35f, 0.9f - 0.7f * t, 1.0f } };
+        if (!strcmp(rmode, "embedidle")) { VkClearColorValue m = { { 1.0f, 0.0f, 1.0f, 1.0f } }; col = m; }   /* magenta: found in a screenshot */
         vkCmdClearColorImage(cmd, imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &col, 1, &range);
         if (load > 0) {
             VkImageMemoryBarrier lb[2];

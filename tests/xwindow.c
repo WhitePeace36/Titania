@@ -1007,6 +1007,10 @@ static int embed_kid(int argc, char **argv)
     }
     HWND e = CreateWindowExW(0, L"xwembedkid", L"kid", WS_CHILD | WS_VISIBLE, 10, 20, 100, 80, p, NULL, NULL, NULL);
     CHECK(e != NULL);
+    /* it focuses itself when it is made, before the host's toplevel is active (review 104b R3: the claim
+     * was refused and forgotten; the first key below comes after the host is activated, without a click) */
+    SetFocus(e);
+    CHECK(GetFocus() == e);
     CHECK(GetParent(e) == p);
     CHECK(GetAncestor(e, GA_PARENT) == p);
     /* screen coordinates through the other process's parent (they were parent-relative) */
@@ -1022,11 +1026,11 @@ static int embed_kid(int argc, char **argv)
     SetEvent(ready);
     /* a click (and keys once it has the focus) from the parent's process */
     DWORD end = GetTickCount() + 15000;
-    while (kid_keys < 1 && (LONG)(end - GetTickCount()) > 0) pump_for(10);
+    while (kid_keys < 2 && (LONG)(end - GetTickCount()) > 0) pump_for(10);
     CHECK(kid_click == MAKELPARAM(30, 40));
     if (kid_click != MAKELPARAM(30, 40)) printf("embedded child: click at %ld (want 30,40)\n", kid_click);
     CHECK(GetFocus() == e);
-    CHECK(kid_keys == 1);
+    CHECK(kid_keys == 2);
     CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM));
     /* moved: the parent's process shows it at the new place */
     MoveWindow(e, 150, 20, 100, 80, TRUE);
@@ -1036,8 +1040,8 @@ static int embed_kid(int argc, char **argv)
     /* the parent's process took the focus back; one key came after its toplevel was activated again (H2) */
     for (int i = 0; i < 300 && GetFocus() == e; i++) pump_for(10);
     CHECK(GetFocus() == NULL && kid_focus == 2);
-    CHECK(kid_keys == 2);
-    if (kid_keys != 2) printf("embedded child: %ld keys (want 2)\n", kid_keys);
+    CHECK(kid_keys == 3);
+    if (kid_keys != 3) printf("embedded child: %ld keys (want 3)\n", kid_keys);
     ShowWindow(e, SW_HIDE);
     ResetEvent(go); SetEvent(ready);
     CHECK(wait_event(go, 15000));
@@ -1084,11 +1088,22 @@ static void test_embed(int pixels)
         CHECK(SendInput(2, c, sizeof c[0]) == 2);
     }
     pump_for(50);
+    wlfocus(t, FALSE);   /* the compositor has not activated us yet when the child is made (R3) */
     SetEvent(cap);
     CHECK(wait_event(ready, 30000));
     /* the child's window is ours to find, with screen coordinates through our window */
     HWND e = FindWindowExW(p, NULL, L"xwembedkid", NULL);
     CHECK(e != NULL);
+    /* R3: its early focus claim is applied when our toplevel is activated: the key goes to it */
+    pump_for(200);
+    CHECK(GetFocus() != e);
+    wlfocus(t, TRUE);
+    CHECK(GetFocus() == e);
+    {
+        INPUT q[2] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
+        q[0].ki.wVk = 'Q'; q[1].ki.wVk = 'Q'; q[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        CHECK(SendInput(2, q, sizeof q[0]) == 2);
+    }
     RECT r; CHECK(GetWindowRect(e, &r) && r.left == o.x + 10 && r.top == o.y + 20 && r.right == o.x + 110 && r.bottom == o.y + 100);
     /* surface pixels: the surface starts at the client area of the host */
     int sx = o.x - to.x, sy = o.y - to.y;
