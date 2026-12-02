@@ -74,6 +74,51 @@ static void test_async_send(void)
     CHECK(SendMessageCallbackW(an_wnd, WM_APP + 7, 4, 0, an_callback, 0x55) && an_count == 1 && an_cb_count == 1 && an_cb_result == 40);
     DestroyWindow(an_wnd);
 }
+/* ---- SendMessageCallback from a thread that ends before the reply: the callback is never called, and never on
+ * another thread. Review 100 F2: the sender was not pinned; once it ended and was reaped, its tt_thread went to the
+ * next new thread, and the reply (with the callback) was queued to that unrelated thread. ---- */
+static HWND dc_wnd; static volatile LONG dc_cb_count; static volatile DWORD dc_cb_thread; static HANDLE dc_b_ready, dc_b_stop;
+static void CALLBACK dc_callback(HWND h, UINT m, ULONG_PTR data, LRESULT r)
+{
+    (void)h; (void)m; (void)data; (void)r; dc_cb_thread = GetCurrentThreadId(); InterlockedIncrement(&dc_cb_count);
+}
+static DWORD WINAPI dc_sender(void *p) { (void)p; return SendMessageCallbackW(dc_wnd, WM_APP + 9, 1, 0, dc_callback, 7) ? 0 : 1; }
+static DWORD WINAPI dc_noop(void *p) { (void)p; return 0; }
+static DWORD WINAPI dc_other(void *p)
+{
+    (void)p; MSG msg;
+    PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);   /* a message queue */
+    SetEvent(dc_b_ready);
+    while (WaitForSingleObject(dc_b_stop, 0) != WAIT_OBJECT_0) { while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg); Sleep(1); }
+    return 0;
+}
+static void test_callback_dead_sender(void)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"TTDeadSender"; RegisterClassW(&wc);
+    dc_wnd = CreateWindowW(L"TTDeadSender", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+    dc_b_ready = CreateEventW(NULL, TRUE, FALSE, NULL); dc_b_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int round = 0; round < 4; round++) {
+        HANDLE a = CreateThread(NULL, 0, dc_sender, NULL, 0, NULL);
+        DWORD code = 1;
+        CHECK(WaitForSingleObject(a, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(a, &code) && code == 0);
+        CloseHandle(a);
+        Sleep(20);   /* its host thread is gone: the next thread start reaps it */
+        HANDLE n = CreateThread(NULL, 0, dc_noop, NULL, 0, NULL);
+        WaitForSingleObject(n, 5000); CloseHandle(n);
+        Sleep(20);
+        ResetEvent(dc_b_ready); ResetEvent(dc_b_stop);
+        DWORD btid = 0;
+        HANDLE b = CreateThread(NULL, 0, dc_other, NULL, 0, &btid);
+        CHECK(WaitForSingleObject(dc_b_ready, 5000) == WAIT_OBJECT_0);
+        pump();   /* handles the sent message: the reply goes to the ended sender */
+        Sleep(50);
+        SetEvent(dc_b_stop); WaitForSingleObject(b, 5000); CloseHandle(b);
+        CHECK(dc_cb_count == 0);   /* review 100 F2: the callback ran on the thread that reused the sender's memory */
+        if (dc_cb_count) { printf("  callback ran on thread %lu (other thread %lu)\n", dc_cb_thread, btid); break; }
+    }
+    DestroyWindow(dc_wnd);
+    CloseHandle(dc_b_ready); CloseHandle(dc_b_stop);
+}
 /* ---- GetLastInputInfo: the time of the last input, not of the call (bug: dwTime was GetTickCount()) ---- */
 /* a process started long after the last input reports its start as the last input (bug: hours of idle at once) */
 static DWORD idle_of_child(void)
@@ -343,6 +388,7 @@ int main(void)
     }
     HINSTANCE inst = GetModuleHandleW(NULL);
     test_last_input();
+    test_callback_dead_sender();
     test_hotkeys();
     /* strings */
     WCHAR buf[64];
