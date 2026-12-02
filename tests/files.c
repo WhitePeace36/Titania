@@ -1703,8 +1703,105 @@ static int test_drive_types(void)
 #undef DCHECK
     return f;
 }
+/* B2: GetTempFileNameA/W. Bugs: a long directory overflowed a stack buffer (and a name that did not fit
+ * left the output unwritten but returned non-zero); with unique == 0 one number was tried and returned even
+ * when that file already existed; a NULL directory crashed */
+static int test_temp_file_name(void)
+{
+    int fails0 = sfails;
+    WCHAR cwd[MAX_PATH], dir[MAX_PATH], out[MAX_PATH], out2[MAX_PATH], lng[700];
+    char dirA[MAX_PATH], outA[MAX_PATH], lngA[700];
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    swprintf(dir, MAX_PATH, L"%ls\\tfn_dir", cwd);
+    CreateDirectoryW(dir, NULL);
+    WideCharToMultiByte(CP_ACP, 0, dir, -1, dirA, MAX_PATH, NULL, NULL);
+    /* NULL directory or buffer */
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(NULL, L"tfn", 0, out) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    SCHECK(GetTempFileNameA(NULL, "tfn", 0, outA) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(dir, L"tfn", 5, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a directory longer than MAX_PATH - 14: ERROR_BUFFER_OVERFLOW, the buffer untouched */
+    wcscpy(lng, L"C:\\");
+    for (int i = 3; i < 300; i++) lng[i] = 'a';
+    lng[300] = 0;
+    out[0] = 'X'; out[1] = 0;
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(lng, L"tfn", 0, out) == 0 && GetLastError() == ERROR_BUFFER_OVERFLOW && out[0] == 'X');
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(lng, L"tfn", 7, out) == 0 && GetLastError() == ERROR_BUFFER_OVERFLOW && out[0] == 'X');
+    for (int i = 300; i < 690; i++) lng[i] = 0xE9;   /* non-ASCII: grows in UTF-8 */
+    lng[690] = 0;
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(lng, L"tfn", 0, out) == 0 && GetLastError() == ERROR_BUFFER_OVERFLOW && out[0] == 'X');
+    memset(lngA, 'b', 699); lngA[0] = 'C'; lngA[1] = ':'; lngA[2] = '\\'; lngA[699] = 0;
+    outA[0] = 'X'; outA[1] = 0;
+    SetLastError(0);
+    SCHECK(GetTempFileNameA(lngA, "tfn", 0, outA) == 0 && GetLastError() == ERROR_BUFFER_OVERFLOW && outA[0] == 'X');
+    /* the limit: 246 characters are checked further (missing: ERROR_DIRECTORY), 247 are too long */
+    lng[246] = 0;
+    for (int i = 3; i < 246; i++) lng[i] = 'c';
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(lng, L"tfn", 1, out) == 0 && GetLastError() == ERROR_DIRECTORY);
+    lng[246] = 'c'; lng[247] = 0;
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(lng, L"tfn", 1, out) == 0 && GetLastError() == ERROR_BUFFER_OVERFLOW);
+    /* a missing directory (Wine's path.c) */
+    WCHAR missing[MAX_PATH]; swprintf(missing, MAX_PATH, L"%ls\\no_such_dir", dir);
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(missing, L"tfn", 0, out) == 0 && GetLastError() == ERROR_DIRECTORY);
+    SetLastError(0);
+    SCHECK(GetTempFileNameW(missing, L"tfn", 3, out) == 0 && GetLastError() == ERROR_DIRECTORY);
+    /* unique != 0: the name only, nothing created, the number cut to 16 bits */
+    WCHAR want[MAX_PATH]; swprintf(want, MAX_PATH, L"%ls\\tfn2345.tmp", dir);
+    SCHECK(GetTempFileNameW(dir, L"tfnlong", 0x12345, out) == 0x2345 && !wcscmp(out, want));
+    SCHECK(GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES);
+    WCHAR dirsep[MAX_PATH]; swprintf(dirsep, MAX_PATH, L"%ls\\", dir);
+    swprintf(want, MAX_PATH, L"%ls\\00AB.tmp", dir);
+    SCHECK(GetTempFileNameW(dirsep, NULL, 0xAB, out) == 0xAB && !wcscmp(out, want));
+    /* unique == 0: a new empty file each time, different names */
+    UINT u1 = GetTempFileNameW(dir, L"tfn", 0, out), u2 = GetTempFileNameW(dir, L"tfn", 0, out2);
+    SCHECK(u1 && u2 && u1 != u2 && wcscmp(out, out2));
+    swprintf(want, MAX_PATH, L"%ls\\tfn%04X.tmp", dir, u1);
+    SCHECK(!wcscmp(out, want));
+    SCHECK(GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(out2) != INVALID_FILE_ATTRIBUTES);
+    /* files with the next numbers already exist: skipped, never handed out again */
+    WCHAR taken[3][MAX_PATH];
+    for (int i = 0; i < 3; i++) {
+        swprintf(taken[i], MAX_PATH, L"%ls\\tfn%04X.tmp", dir, (u2 + 1 + i) & 0xFFFF);
+        HANDLE h = CreateFileW(taken[i], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+        DWORD w = 0;
+        SCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "x", 1, &w, NULL));
+        CloseHandle(h);
+    }
+    WCHAR out3[MAX_PATH];
+    UINT u3 = GetTempFileNameW(dir, L"tfn", 0, out3);
+    SCHECK(u3 && u3 != u1 && u3 != u2);
+    for (int i = 0; i < 3; i++) SCHECK(wcscmp(out3, taken[i]));
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    SCHECK(GetFileAttributesExW(out3, GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 0);
+    for (int i = 0; i < 3; i++) SCHECK(GetFileAttributesExW(taken[i], GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 1);
+    /* the A form */
+    UINT ua = GetTempFileNameA(dirA, "tfa", 0, outA);
+    char wantA[MAX_PATH]; sprintf(wantA, "%s\\tfa%04X.tmp", dirA, ua);
+    SCHECK(ua && !strcmp(outA, wantA) && GetFileAttributesA(outA) != INVALID_FILE_ATTRIBUTES);
+    SCHECK(DeleteFileA(outA));
+    SetLastError(0);
+    SCHECK(GetTempFileNameA(dirA, "tfa", 0, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SCHECK(DeleteFileW(out) && DeleteFileW(out2) && DeleteFileW(out3));
+    for (int i = 0; i < 3; i++) SCHECK(DeleteFileW(taken[i]));
+    SCHECK(RemoveDirectoryW(dir));
+    return sfails != fails0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "tempname")) {   /* this test alone */
+        int r = test_temp_file_name();
+        printf(r ? "FILES TEMPNAME FAIL\n" : "FILES TEMPNAME OK\n");
+        return r;
+    }
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1805,6 +1902,7 @@ int main(int argc, char **argv) {
     test_path_edges();
     test_running_image();
     rf |= test_drive_types();
+    rf |= test_temp_file_name();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

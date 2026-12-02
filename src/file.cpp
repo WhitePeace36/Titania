@@ -1742,16 +1742,59 @@ static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n) { WCHAR *w = tt_u2w(
 static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf) { char *t = tt_env_get("TEMP"); char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\", t ? t : "C:\\windows\\temp"); free(t); return copy_out_u8(p, buf, n); }
 static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf) { char p[MAX_PATH]; u8_GetTempPath(sizeof p, p); return copy_out_w(p, buf, n); }
 static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }
-static WINAPI UINT u8_GetTempFileName(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
+/* GetTempFileName (B2): the name is built in a MAX_PATH buffer: a directory longer than MAX_PATH - 14
+ * fails with ERROR_BUFFER_OVERFLOW (Windows; it used to overflow a stack buffer). With unique == 0 the
+ * numbers are tried until CREATE_NEW makes a file (bug: one try, the number was returned even when the
+ * file existed); 0 and the error on every failure. A missing directory: ERROR_DIRECTORY (Wine's path.c) */
+static unsigned tmpname_counter;
+static UINT u16_GetTempFileName(LPCWSTR dir, LPCWSTR pre, UINT unique, WCHAR *out, bool *created)
 {
-    static unsigned counter;
-    unsigned u = unique ? unique : ((unsigned)getpid() << 8) + ++counter;
-    sprintf(out, "%s%s%.3s%04X.tmp", dir, (dir[0] && dir[strlen(dir) - 1] == '\\') ? "" : "\\", pre ? pre : "", u & 0xFFFF);
-    if (!unique) { HANDLE h = create_file(out, GENERIC_WRITE, 0, CREATE_NEW, 0); if (h != INVALID_HANDLE_VALUE) tt_handle_close(h); }
-    return u & 0xFFFF;
+    *created = false;
+    if (!dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t dl = tt_wcslen(dir);
+    bool sep = dl && dir[dl - 1] == '\\';
+    if (dl > MAX_PATH - 14) { tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */); return 0; }   /* (the name then always fits) */
+    {
+        char *d = tt_w2u(dir, -1);
+        DWORD a = d ? u8_GetFileAttributes(d) : INVALID_FILE_ATTRIBUTES;
+        free(d);
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) { tt_set_last_error(267 /* ERROR_DIRECTORY */); return 0; }
+    }
+    WCHAR name[MAX_PATH], *p = name + dl;
+    memcpy(name, dir, dl * sizeof(WCHAR));
+    if (!sep) *p++ = '\\';
+    for (int i = 0; pre && i < 3 && pre[i]; i++) *p++ = pre[i];
+    auto put = [&](unsigned u) {
+        static const char hex[] = "0123456789ABCDEF";
+        for (int i = 0; i < 4; i++) p[i] = hex[(u >> (12 - 4 * i)) & 15];
+        p[4] = '.'; p[5] = 't'; p[6] = 'm'; p[7] = 'p'; p[8] = 0;
+    };
+    unique &= 0xFFFF;
+    if (unique) { put(unique); memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR)); return unique; }
+    unsigned start = (((unsigned)getpid() << 8) + __atomic_add_fetch(&tmpname_counter, 1, __ATOMIC_RELAXED)) & 0xFFFF;
+    if (!start) start = 1;
+    unsigned u = start;
+    for (;;) {
+        put(u);
+        char *n = tt_w2u(name, -1);
+        HANDLE h = n ? create_file(n, GENERIC_WRITE, 0, CREATE_NEW, 0) : INVALID_HANDLE_VALUE;
+        free(n);
+        if (h != INVALID_HANDLE_VALUE) { tt_handle_close(h); break; }
+        DWORD e = n ? tt_get_last_error() : ERROR_NOT_ENOUGH_MEMORY;
+        if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS && e != 32 /* ERROR_SHARING_VIOLATION */) { tt_set_last_error(e); return 0; }
+        if (++u > 0xFFFF) u = 1;
+        if (u == start) { tt_set_last_error(ERROR_FILE_EXISTS); return 0; }   /* all 65535 taken */
+    }
+    *created = true;
+    memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR));
+    return u;
 }
 static WINAPI UINT tt_GetTempFileNameW(LPCWSTR dir, LPCWSTR pre, UINT unique, LPWSTR out)
-{ char *d = tt_w2u(dir, -1), *p = tt_w2u(pre, -1), o[MAX_PATH * 2]; UINT r = u8_GetTempFileName(d, p, unique, o); copy_out_w(o, out, MAX_PATH); free(d); free(p); return r; }
+{
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bool created;
+    return u16_GetTempFileName(dir, pre, unique, out, &created);
+}
 static WINAPI UINT tt_GetWindowsDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows", b, n); }
 static WINAPI UINT tt_GetWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
 static WINAPI UINT tt_GetSystemDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows\\system32", b, n); }
@@ -2445,10 +2488,22 @@ static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirec
 static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[MAX_PATH * 4]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
 static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
 {
+    if (!dir || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     tt::AU d(dir, FCP), p(pre, FCP);
-    char o[MAX_PATH * 4];
-    UINT r = u8_GetTempFileName(d, p, unique, o);
-    copy_out_a(o, out, MAX_PATH);
+    tt::U16 dw(d), pw(p);
+    WCHAR o[MAX_PATH];
+    bool created;
+    UINT r = u16_GetTempFileName(dw, pw, unique, o, &created);
+    if (!r) return 0;
+    char *u = tt_w2u(o, -1);
+    /* a multi-byte code page can make the ANSI name longer than MAX_PATH: fail, never a cut name */
+    if (!u || copy_out_a(u, out, MAX_PATH) >= MAX_PATH) {
+        if (created && u) u8_DeleteFile(u);
+        free(u);
+        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+        return 0;
+    }
+    free(u);
     return r;
 }
 static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) { return u8_CreateFileMapping(file, sa, prot, hi, lo, tt::AU(name)); }
