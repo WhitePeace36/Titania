@@ -2090,8 +2090,9 @@ static void test_child_thread(void)
 #else
     CHECK(ctx.Eax == entry && ctx.Ebx != 0 && ctx.Eip != 0 && ctx.Esp != 0);
 #endif
-    CHECK(SuspendThread(pi.hThread) == 1);   /* the start suspension counts */
-    CHECK(ResumeThread(pi.hThread) == 2);
+    { DWORD s1 = SuspendThread(pi.hThread), r1 = ResumeThread(pi.hThread);   /* the start suspension counts */
+      if (s1 != 1 || r1 != 2) printf("suspend %lu resume %lu (err %lu)\n", s1, r1, GetLastError());
+      CHECK(s1 == 1 && r1 == 2); }
     /* another entry point: the program does not run, the replacement does */
 #ifdef _WIN64
     ctx.Rcx = (ULONG_PTR)ct_alt_entry;
@@ -2117,6 +2118,7 @@ static void test_child_thread(void)
     CloseHandle(pi.hThread);
 
     /* another instruction pointer */
+    DeleteFileW(L"spawn_ct_touched");
     CHECK(spawn(L"touch spawn_ct_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
     memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL;
     CHECK(GetThreadContext(pi.hThread, &ctx));
@@ -2148,6 +2150,7 @@ static void test_child_thread(void)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 
     /* TerminateThread before it ran: the process ends with that code */
+    DeleteFileW(L"spawn_ct_touched");
     CHECK(spawn(L"touch spawn_ct_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
     CHECK(TerminateThread(pi.hThread, 44));
     CHECK(WaitForSingleObject(pi.hThread, 20000) == WAIT_OBJECT_0);
