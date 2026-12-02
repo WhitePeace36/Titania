@@ -2044,6 +2044,56 @@ static void check_child_peb(HANDLE h, const WCHAR *cmd, const char *what)
     if (!ok) { printf("FAIL %s: PEB %p ProcessParameters %p command line \"%ls\" image %p entry %#lx\n", what, pbi.Peb, pp, line, (void *)img, entry); fails++; }
 }
 
+/* base\procs\<pid>-<pid namespace>-<start time>, the entry of pid in one prefix runtime directory */
+static int proclist_find(const WCHAR *base, DWORD pid, WCHAR *out)
+{
+    WCHAR pat[MAX_PATH]; WIN32_FIND_DATAW fd;
+    swprintf(pat, MAX_PATH, L"%ls\\procs\\%lu-*", base, pid);
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 0;
+    do if (!wcsstr(fd.cFileName, L".")) { swprintf(out, MAX_PATH, L"%ls\\procs\\%ls", base, fd.cFileName); ok = 1; } while (!ok && FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+/* the process-list entry Titania keeps for pid (src/proclist.cpp: <runtime dir>/titania-<prefix hash>/procs/<pid>-..., or
+ * <TMPDIR>/titania-<uid>/<prefix hash>/procs/<pid>-...): found as the directory that also has our own entry. 0: not found */
+static int proclist_entry(DWORD pid, WCHAR *out)
+{
+    WCHAR roots[2][MAX_PATH]; int nr = 0;
+    char v[MAX_PATH];
+    if (GetEnvironmentVariableA("XDG_RUNTIME_DIR", v, MAX_PATH) - 1u < MAX_PATH - 1u) swprintf(roots[nr++], MAX_PATH, L"Z:%hs", v);
+    else {   /* one level more: titania-<uid>\<hash> */
+        if (GetEnvironmentVariableA("TMPDIR", v, MAX_PATH) - 1u >= MAX_PATH - 1u || v[0] != '/') strcpy(v, "/tmp");
+        swprintf(roots[nr++], MAX_PATH, L"Z:%hs\\titania-*", v);
+    }
+    for (int r = 0; r < nr; r++) {
+        for (WCHAR *c = roots[r]; *c; c++) if (*c == '/') *c = '\\';
+        WCHAR pat[MAX_PATH], dir[MAX_PATH];
+        int nested = !wcsstr(roots[r], L"titania-*");
+        swprintf(pat, MAX_PATH, nested ? L"%ls\\titania-*" : L"%ls", roots[r]);
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            WCHAR *slash = wcsrchr(pat, L'\\');
+            swprintf(dir, MAX_PATH, L"%.*ls\\%ls", (int)(slash - pat), pat, fd.cFileName);
+            WCHAR sub[MAX_PATH]; swprintf(sub, MAX_PATH, nested ? L"%ls" : L"%ls\\*", dir);
+            WIN32_FIND_DATAW fd2; HANDLE h2 = nested ? INVALID_HANDLE_VALUE : FindFirstFileW(sub, &fd2);
+            for (int once = 1; nested ? once : h2 != INVALID_HANDLE_VALUE; once = 0) {
+                WCHAR base[MAX_PATH], mine[MAX_PATH];
+                if (nested) wcscpy(base, dir); else swprintf(base, MAX_PATH, L"%ls\\%ls", dir, fd2.cFileName);
+                if (proclist_find(base, GetCurrentProcessId(), mine) && proclist_find(base, pid, out)) {
+                    if (h2 != INVALID_HANDLE_VALUE) FindClose(h2);
+                    FindClose(h);
+                    return 1;
+                }
+                if (!nested && !FindNextFileW(h2, &fd2)) { FindClose(h2); h2 = INVALID_HANDLE_VALUE; }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return 0;
+}
 /* NtQueryInformationProcess on another process (bug: the handle was ignored, every class described the caller:
  * ProcessImageFileName(Win32) gave our own image for a child, ProcessBasicInformation our own id; EOS Easy
  * Anti-Cheat's bootstrapper reads the game's image this way) */
@@ -2301,6 +2351,33 @@ static void test_ntqip_other(void)
     CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Peb != NULL && pbi.Exit == STILL_ACTIVE);
     void *pp = NULL; SIZE_T got = 0;
     CHECK(pbi.Peb && ReadProcessMemory(cp.hProcess, (BYTE *)pbi.Peb + (sizeof(void *) == 8 ? 0x20 : 0x10), &pp, sizeof pp, &got) && got == sizeof pp && pp);
+    /* a process-list entry is named by its process's pid, pid namespace AND start time (bug: keyed by pid alone: after pid
+     * reuse, as in a --unshare-pid sandbox's next run, a dead process's entry described the new process with that pid, and its
+     * PEB address was read in the wrong process; review 110 R4: a process of another pid namespace with the same pid
+     * overwrote or removed the entry). An entry with another start time is a dead process's: not used, and removed; one of
+     * another namespace is neither used nor removed. */
+    WCHAR ent[MAX_PATH], moved[MAX_PATH];
+    int have = proclist_entry(cp.dwProcessId, ent);
+    CHECK(have);
+    if (have) {
+        WCHAR *dash = wcsrchr(ent, L'-');   /* ...\<pid>-<ns>-<start> */
+        swprintf(moved, MAX_PATH, L"%.*ls-123456789abcd", (int)(dash - ent), ent);
+        CHECK(MoveFileW(ent, moved));
+        il = MAX_PATH;   /* (the PEB no longer comes from the list: CreateProcess records it) */
+        CHECK(!QueryFullProcessImageNameW(cp.hProcess, 0, img, &il));
+        HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);   /* the listing reclaims the dead identity's entry */
+        if (sn != INVALID_HANDLE_VALUE) CloseHandle(sn);
+        CHECK(GetFileAttributesW(moved) == INVALID_FILE_ATTRIBUTES);
+        WCHAR *nsd = dash - 1; while (nsd > ent && *nsd != L'-') nsd--;   /* another namespace, same pid and start */
+        swprintf(moved, MAX_PATH, L"%.*ls-1%ls", (int)(nsd - ent), ent, dash);
+        HANDLE f2 = CreateFileW(moved, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); DWORD put = 0;
+        CHECK(f2 != INVALID_HANDLE_VALUE && WriteFile(f2, "image=C:\\x.exe\n", 15, &put, NULL));
+        if (f2 != INVALID_HANDLE_VALUE) CloseHandle(f2);
+        sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (sn != INVALID_HANDLE_VALUE) CloseHandle(sn);
+        CHECK(GetFileAttributesW(moved) != INVALID_FILE_ATTRIBUTES);
+        DeleteFileW(moved);
+    }
     TerminateProcess(cp.hProcess, 3); WaitForSingleObject(cp.hProcess, 5000);
     /* review 102 F2: an exited process: its exit status, the parent it had, no PEB */
     memset(&pbi, 0xCC, sizeof pbi);

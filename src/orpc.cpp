@@ -59,6 +59,61 @@ bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD by
 #define RPC_S_PROCNUM_OUT_OF_RANGE_ ((HRESULT)0x800706D1)
 #define CO_E_CLASSNOTREG_         ((HRESULT)0x80040154)
 
+/* ------------------------------------------------------------------ the prefix's runtime directory
+ * Shared by out-of-process COM (com/) and the process list (procs/, proclist.cpp). */
+
+/* a directory that only we can change: no symlink, ours, 0700 (made so when missing) */
+bool tt_private_dir(const char *d)
+{
+    mkdir(d, 0700);
+    struct stat st;
+    return !lstat(d, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700;
+}
+/* a directory others may not rename our entries out of: ours or root's, and sticky when others may write to it
+ * (review 103 R5) */
+bool tt_safe_parent_dir(const char *d)
+{
+    struct stat st;
+    return !stat(d, &st) && S_ISDIR(st.st_mode) && (st.st_uid == getuid() || st.st_uid == 0) &&
+           (!(st.st_mode & 022) || (st.st_mode & S_ISVTX));
+}
+static char run_buf[400];
+static int run_state;   /* 0 not looked at, 1 usable, 2 refused */
+static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
+/* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/<prefix hash>.
+ * Every level we make must be a private directory: in a shared /tmp another user could have made the
+ * predictable name first or planted symlinks in it (review 103 F6). "": none is safe. */
+const char *tt_prefix_run_dir(void)
+{
+    if (__builtin_expect(__atomic_load_n(&run_state, __ATOMIC_ACQUIRE) == 1, 1)) return run_buf;
+    tt::ScopedLock l(run_lock);
+    if (run_state) return run_state == 1 ? run_buf : "";
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    uint64_t h = 1469598103934665603ull;
+    for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    char b[400] = "";
+    bool ok;
+    if (rt && *rt) {
+        /* containers may point XDG_RUNTIME_DIR at a shared directory: the same parent check as for TMPDIR (review 110 R6) */
+        ok = tt_safe_parent_dir(rt);
+        if (!ok) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", rt);
+        ok = ok && (size_t)snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h) < sizeof b - 8 && tt_private_dir(b);
+    } else {
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || *tmp != '/') tmp = "/tmp";
+        ok = tt_safe_parent_dir(tmp);
+        if (!ok) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", tmp);
+        ok = ok && (size_t)snprintf(b, sizeof b, "%s/titania-%u", tmp, (unsigned)getuid()) < sizeof b - 40 && tt_private_dir(b);
+        size_t n = strlen(b);
+        snprintf(b + n, sizeof b - n, "/%016llx", (unsigned long long)h);
+        ok = ok && tt_private_dir(b);
+    }
+    if (!ok && *b) tt_log("titania: %s is not a private directory of this user: no out-of-process COM or process list\n", b);
+    if (ok) memcpy(run_buf, b, strlen(b) + 1);
+    __atomic_store_n(&run_state, ok ? 1 : 2, __ATOMIC_RELEASE);
+    return ok ? run_buf : "";
+}
+
 namespace {
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
@@ -67,50 +122,16 @@ template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_l
 char dir_buf[400];
 int dir_state;   /* 0 not looked at, 1 usable, 2 refused */
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
-/* a directory that only we can change: no symlink, ours, 0700 (made so when missing) */
-bool private_dir(const char *d)
-{
-    mkdir(d, 0700);
-    struct stat st;
-    if (lstat(d, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0777) != 0700) {
-        tt_log("COM: %s is not a private directory of this user: out-of-process COM is off\n", d);
-        return false;
-    }
-    return true;
-}
-/* <XDG_RUNTIME_DIR>/titania-<prefix hash>/com; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/
- * <prefix hash>/com. Every level we make must be a private directory: in a shared /tmp another user
- * could have made the predictable name first or planted symlinks in it (review 103 F6). "": refused. */
+/* <prefix runtime dir>/com (see tt_prefix_run_dir); "": refused */
 const char *com_dir(void)
 {
     if (__builtin_expect(__atomic_load_n(&dir_state, __ATOMIC_ACQUIRE) == 1, 1)) return dir_buf;
     tt::ScopedLock l(dir_lock);
     if (dir_state) return dir_state == 1 ? dir_buf : "";
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    uint64_t h = 1469598103934665603ull;
-    for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    const char *base = tt_prefix_run_dir();
     char b[400];
-    bool ok;
-    if (rt && *rt) {
-        snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h);
-        ok = private_dir(b);
-    } else {
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || *tmp != '/') tmp = "/tmp";
-        /* the parent must keep others from renaming our directory away: ours or root's, and sticky when
-         * others may write to it (review 103 R5) */
-        struct stat pst;
-        ok = !stat(tmp, &pst) && S_ISDIR(pst.st_mode) && (pst.st_uid == getuid() || pst.st_uid == 0) &&
-             (!(pst.st_mode & 022) || (pst.st_mode & S_ISVTX));
-        if (!ok) tt_log("COM: %s is writable by others without the sticky bit: out-of-process COM is off\n", tmp);
-        snprintf(b, sizeof b, "%s/titania-%u", tmp, (unsigned)getuid());
-        ok = ok && private_dir(b);
-        size_t n = strlen(b);
-        snprintf(b + n, sizeof b - n, "/%016llx", (unsigned long long)h);
-        ok = ok && private_dir(b);
-    }
-    strncat(b, "/com", sizeof b - strlen(b) - 1);
-    ok = ok && strlen(b) < sizeof b - 1 && private_dir(b);
+    bool ok = *base && (size_t)snprintf(b, sizeof b, "%s/com", base) < sizeof b - 1 && tt_private_dir(b);
+    if (!ok && *base) tt_log("COM: %s/com is not a private directory of this user: out-of-process COM is off\n", base);
     if (ok) memcpy(dir_buf, b, strlen(b) + 1);
     __atomic_store_n(&dir_state, ok ? 1 : 2, __ATOMIC_RELEASE);
     return ok ? dir_buf : "";

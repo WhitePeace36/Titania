@@ -1017,6 +1017,11 @@ char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 void   tt_cwd_set(const char *win, const char *host); /* SetCurrentDirectory of a 32-bit process: the Windows string and the host dir */
 char  *tt_cwd_get(void);                         /* malloc'd: the current directory as Windows names it (src/process.cpp) */
 extern char *tt_prefix;                           /* unix path of prefix root */
+/* <XDG_RUNTIME_DIR>/titania-<prefix hash> (else <TMPDIR|/tmp>/titania-<uid>/<prefix hash>), checked to be
+ * private to this user at every level we make; "" when none is safe (orpc.cpp) */
+const char *tt_prefix_run_dir(void);
+bool tt_private_dir(const char *d);       /* made 0700 when missing; ours, 0700, no symlink */
+bool tt_safe_parent_dir(const char *d);   /* ours or root's; sticky when others may write */
 /* the Windows user name (C:\users\<name>, USERNAME, GetUserName): TITANIA_USERNAME when it is a valid
  * name (letters, digits, . _ -, at most 20, not starting or ending with .), else $USER (process.cpp) */
 const char *tt_user_name(void);

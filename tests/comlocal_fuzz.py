@@ -9,7 +9,7 @@ usage: comlocal_fuzz.py TITANIA            (run in build*/tests, as tests/run_te
    Review 103 F4 (wire counts against size_is), F8 (nesting depth, SAFEARRAY element type).
 2. dirs: without XDG_RUNTIME_DIR the COM directory lives under $TMPDIR/titania-<uid>; when that is not a
    private directory (another mode, a symlink) out-of-process COM is off, and nothing is created through
-   it. Review 103 F6.
+   it. Review 103 F6. The process list (src/proclist.cpp) uses the same directory.
 """
 import glob, os, random, shutil, socket, stat, struct, subprocess, sys, tempfile, time
 
@@ -202,6 +202,11 @@ def dirs():
         check(stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700 and st.st_uid == uid, 'the made directory is private')
         coms = glob.glob(top + '/*/com')
         check(len(coms) == 1 and all(stat.S_IMODE(os.lstat(d).st_mode) == 0o700 for d in coms + [os.path.dirname(coms[0])]), 'its subdirectories are private')
+        # the process list shares that checked directory (bug: it used /tmp/titania-<prefix hash> unchecked: a directory
+        # another user made first, or a symlink planted there, held every process's command line and PEB address)
+        procs = glob.glob(top + '/*/procs')
+        check(len(procs) == 1 and stat.S_IMODE(os.lstat(procs[0]).st_mode) == 0o700 and os.path.dirname(procs[0]) == os.path.dirname(coms[0]),
+              'the process list lives in the private directory: %r' % procs)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
