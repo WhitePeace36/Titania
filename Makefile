@@ -524,6 +524,11 @@ steam-tool-install:
 steam-tool-uninstall:
 	$(STEAM_ENV) sh packaging/steam/build.sh uninstall $(if $(STEAM_TOOLS_DIR),"$(STEAM_TOOLS_DIR)")
 
+# compile_commands.json for clangd (go to definition, references): the real flags of this ARCH; the
+# generated headers it needs are built first
+compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/vk_thunks.inc $(BUILD)/gl_thunks.inc
+	python3 -I gen/compile_commands.py compile_commands.json $(BUILD) '$(CXX)' '$(CXXFLAGS)' $(SRCS)
+
 clean:
 	rm -rf $(BUILD)
-.PHONY: all runtime all32 clean check check32 test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
+.PHONY: all runtime all32 clean compile-commands check check32 test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall

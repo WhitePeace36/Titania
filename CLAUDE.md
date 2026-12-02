@@ -136,6 +136,9 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
   (`tow*`) in the "C" locale is ASCII-only.
 
 ## Reading code
+- Find a function with `grep -n`, then read ~100 lines around it; read a whole file only when the task is
+  about the whole file. Very large: `src/user32.cpp`, `ws2_32.cpp`, `security.cpp`, `process.cpp`, `dsound.cpp`.
+  `make compile-commands` writes `compile_commands.json` for clangd.
 - Generated or vendored, never read (`.claude/settings.json` denies them): `build*/codepage_tables.inc`
   (gen/gen_codepages.py), `build*/vk_thunks.inc` (gen/gen_vulkan.py, gen_vulkan32.py), `build*/gl_thunks.inc`
   (gen/gen_opengl.py), `src/stub_args.inc` (gen/gen_stub_args.py), `src/icu_exports.inc` (gen/gen_icu.py),
