@@ -67,6 +67,17 @@ then; maintainer decision 19) `GetProcAddress(ntdll, "wine_get_version")` resolv
 returns `"10.0 (Titania)"`; it is never listed in an export directory and kernel32 does not resolve it.
 Whether Epic's runtime path then works on Titania is not verified.
 
+What the bootstrapper's Linux module needs from the process (observed in a live run with Polygon, bootstrapper
+1.6.5; Proton's side in Valve's Wine): it is mapped into the bootstrapper from a memfd, then looks for the
+executable of the process in `/proc/self/maps` (Wine maps every image's headers from its file; Titania now does
+too, `docs/ARCHITECTURE.md` "Image headers from the file"; without it: "Failed to get the process' path", launcher
+code 208). A game it starts gets `EAC_LAUNCHERDIR` and, as under Proton (`ntdll/unix/server.c`), writes its Windows
+pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with the switch on only.
+`NtQueryInformationProcess` (`ProcessImageFileName`, `ProcessBasicInformation`) describes the process the handle
+names. **Status:** Polygon gets past code 208; the module then forks a child that it traces with ptrace, which
+writes a 5 MB memfd, reads a file header and a link, and then neither execs nor exits (the launcher waits;
+open, see the topic 102 report).
+
 What Titania does for the bootstrapper (it is detected by product name or file name) is only what is
 true of Titania anyway: Linux system calls issued by Windows code run as Linux system calls, a game the
 bootstrapper starts with `fork`/`execve` of the host program is an ordinary Titania process, the

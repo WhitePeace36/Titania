@@ -212,7 +212,7 @@ static void cmd_maps(void)
     const char *name = strrchr(self, '\\') + 1;
     DWORD len; char *maps = slurp("Z:\\proc\\self\\maps", &len);
     CHECK(maps && len);
-    char want[32]; snprintf(want, sizeof want, "%llx-", (unsigned long long)(uintptr_t)base);
+    char want[32]; snprintf(want, sizeof want, "%08llx-", (unsigned long long)(uintptr_t)base);   /* at least 8 digits, as the kernel prints */
     const char *line = NULL;
     for (char *l = maps; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) if (!strncmp(l, want, strlen(want))) { line = l; break; }
     CHECK(line != NULL);

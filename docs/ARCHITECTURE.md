@@ -214,6 +214,11 @@ resolves imports, applies section protections, and handles:
   the page cache, relocations and writes copy only the pages they touch, and processes share
   the clean pages (Windows also pages images in lazily). Entries are keyed by path, inode, size
   and mtime and trimmed to 4 GiB; `TITANIA_IMAGE_CACHE=0` copies sections as before.
+- **Image headers from the file.** Whatever the sections come from, an image's header pages are a
+  private mapping of the image file itself (written once at load, so later changes of the file do
+  not show through), as Windows backs an image by its file and Wine maps the headers from it:
+  `/proc/self/maps` names the file at the image base (EOS Easy Anti-Cheat's Linux module finds the
+  process's executable there). Not when a section starts inside those pages.
 - **Module list locking.** Loading, unloading and DllMain run under the (recursive) loader lock.
   Lookups (`GetModuleHandle`, `GetModuleFileName`, `RtlPcToFileHeader`, the SEH unwinder) walk the
   list without it, in read sections that never block (two epoch-flipped reader counters,
