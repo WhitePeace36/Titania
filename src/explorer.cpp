@@ -35,6 +35,7 @@ TT_GUID(CLSID_ShellWindows_, 0x9BA05972, 0xF6A8, 0x11CF, 0xA4, 0x42, 0x00, 0xA0,
 constexpr HRESULT DISP_E_UNKNOWNNAME_ = (HRESULT)0x80020006, DISP_E_MEMBERNOTFOUND_ = (HRESULT)0x80020003;
 
 LONG live;   /* objects alive: the server ends when none were for 10 s */
+LONG factory_refs;   /* references to the class object */
 struct VAR { USHORT vt, r1, r2, r3; union { int8_t i1; int16_t i2; int32_t i4; int64_t i8; WCHAR *bstr; void *p; struct { void *a, *b; } rec; }; };
 static_assert(sizeof(VAR) == (TT_64 ? 24 : 16));
 }
@@ -336,11 +337,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IClassFactory) { *out = this; return S_OK; }
+        if (iid == IID_IUnknown || iid == IID_IClassFactory) { *out = this; AddRef(); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return 2; }
-    ULONG WINAPI Release() override { return 1; }
+    /* references to the class object: COM's registration holds some, a client that keeps the factory
+     * (CoGetClassObject) others; the server must not end under the latter (review 103 F12) */
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&factory_refs, 1, __ATOMIC_ACQ_REL) + 1; }
+    ULONG WINAPI Release() override { return (ULONG)__atomic_sub_fetch(&factory_refs, 1, __ATOMIC_ACQ_REL) + 1; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -375,25 +378,44 @@ int tt_explorer_main(void)
         return 1;   /* Explorer's exit code for a path it opened */
     }
     fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 2 /* COINIT_APARTMENTTHREADED */);
+    typedef HRESULT (WINAPI *reg_t)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *);
+    typedef HRESULT (WINAPI *revoke_t)(DWORD);
+    reg_t reg = fn<reg_t>("ole32", "CoRegisterClassObject");
+    revoke_t revoke = fn<revoke_t>("ole32", "CoRevokeClassObject");
     DWORD cookie = 0;
-    HRESULT hr = fn<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *)>("ole32", "CoRegisterClassObject")(
-        &CLSID_ShellWindows_, &factory, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie);
+    LONG before = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE);
+    HRESULT hr = reg(&CLSID_ShellWindows_, &factory, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie);
     if (hr < 0) return 2;
+    LONG own = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) - before;   /* the registration's references */
     typedef UINT_PTR (WINAPI *settimer_t)(HWND, UINT_PTR, UINT, void *);
     fn<settimer_t>("user32", "SetTimer")(nullptr, 0, 1000, nullptr);
     struct MSG_ { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; } msg;
     typedef BOOL (WINAPI *gm_t)(MSG_ *, HWND, UINT, UINT);
+    typedef BOOL (WINAPI *pm_t)(MSG_ *, HWND, UINT, UINT, UINT);
+    auto busy = [&](LONG reg_refs) { return __atomic_load_n(&live, __ATOMIC_ACQUIRE) > 0 || __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) > reg_refs; };
     int idle = 0;
     while (fn<gm_t>("user32", "GetMessageW")(&msg, nullptr, 0, 0) > 0) {
         if (msg.m == 0x0113 /* WM_TIMER */ && !msg.h) {
-            idle = __atomic_load_n(&live, __ATOMIC_ACQUIRE) ? 0 : idle + 1;
-            if (idle >= 10) break;
+            idle = busy(own) ? 0 : idle + 1;
+            if (idle < 10) continue;
+            /* bug (review 103 F12): the loop ended first and revoked after; an activation in between got a
+             * class object of a server on its way out. Revoke, run what arrived meanwhile, look again. */
+            revoke(cookie); cookie = 0;
+            while (fn<pm_t>("user32", "PeekMessageW")(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(&msg);
+                fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(&msg);
+            }
+            if (!busy(0)) break;
+            before = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE);
+            if (reg(&CLSID_ShellWindows_, &factory, 4, 1, &cookie) < 0) break;
+            own = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) - before;
+            idle = 0;
             continue;
         }
         fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(&msg);
         fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(&msg);
     }
-    fn<HRESULT (WINAPI *)(DWORD)>("ole32", "CoRevokeClassObject")(cookie);
+    if (cookie) revoke(cookie);
     fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
     return 0;
 }

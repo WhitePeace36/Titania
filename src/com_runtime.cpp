@@ -21,6 +21,7 @@
 #include "orpc.h"
 #include <pthread.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <string>
 #include <sys/stat.h>
@@ -524,17 +525,29 @@ uint64_t name_hash(const WCHAR *d)
     for (; d && *d; d++) { WCHAR c = *d >= 'a' && *d <= 'z' ? *d - 32 : *d; h = (h ^ c) * 1099511628211ull; }
     return h;
 }
-std::string rot_dir(void) { std::string d = std::string(orpc::com_directory()) + "/rot"; mkdir(d.c_str(), 0700); return d; }
+/* "": out-of-process COM is off (no private directory) */
+std::string rot_dir(void)
+{
+    const char *c = orpc::com_directory();
+    if (!c) return std::string();
+    std::string d = std::string(c) + "/rot";
+    mkdir(d.c_str(), 0700);
+    return d;
+}
 /* publishes entry e for the other processes */
 void rot_publish(rot_entry &e)
 {
     if (!e.display) return;
+    std::string dir = rot_dir();
+    if (dir.empty()) return;
     if (orpc::export_itf(e.obj, IID_IUnknown, 0, &e.ref) < 0) return;
     e.ref.flags = orpc::REF_TABLE;
     char n[96]; snprintf(n, sizeof n, "/%016llx-%u-%u", (unsigned long long)name_hash(e.display), (unsigned)getpid(), (unsigned)e.cookie);
-    std::string f = rot_dir() + n, tmp = f + ".tmp";
-    FILE *o = fopen(tmp.c_str(), "wbe");
-    if (!o) { orpc::drop_ref(e.ref); return; }
+    std::string f = dir + n, tmp = f + ".tmp";
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);   /* never through a symlink (review 103 F6) */
+    FILE *o = fd >= 0 ? fdopen(fd, "wb") : nullptr;
+    if (!o) { if (fd >= 0) close(fd); orpc::drop_ref(e.ref); return; }
     uint32_t len = (uint32_t)tt_wcslen(e.display);
     bool ok = fwrite(&e.ref, sizeof e.ref, 1, o) == 1 && fwrite(&len, 4, 1, o) == 1 && fwrite(e.display, 2, len, o) == len;
     if (fclose(o) || !ok || rename(tmp.c_str(), f.c_str())) { unlink(tmp.c_str()); orpc::drop_ref(e.ref); return; }
@@ -553,6 +566,7 @@ tt::IUnknown *rot_remote(const WCHAR *display, bool probe_only, bool *found)
     if (!display) return nullptr;
     char pre[24]; snprintf(pre, sizeof pre, "%016llx-", (unsigned long long)name_hash(display));
     std::string dir = rot_dir();
+    if (dir.empty()) return nullptr;
     DIR *d = opendir(dir.c_str());
     if (!d) return nullptr;
     tt::IUnknown *res = nullptr;

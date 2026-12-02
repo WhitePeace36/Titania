@@ -23,6 +23,7 @@
 #include "orpc.h"
 #include <pthread.h>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -100,7 +101,12 @@ uint32_t orpc::eval(const Corr &k, const Ctx &c)
     else { if (!c.m || k.src >= c.m->n || !c.frame) return 0; p = c.frame + c.m->p[k.src].off; }
     if (k.deref) { p = *(const uint8_t *const *)p; if (!p) return 0; }
     int64_t v = k.width == 1 ? *(const int8_t *)p : k.width == 2 ? *(const int16_t *)p : k.width == 8 ? *(const int64_t *)p : *(const int32_t *)p;
-    switch (k.op) { case 2: v /= 2; break; case 3: v *= 2; break; case 4: v -= 1; break; case 5: v += 1; break; }
+    switch (k.op) {   /* NDR's FC_DIV_2, FC_MULT_2, FC_ADD_1, FC_SUB_1 */
+    case 0x55: v /= 2; break;
+    case 0x56: v *= 2; break;
+    case 0x57: v += 1; break;
+    case 0x58: v -= 1; break;
+    }
     return v < 0 ? 0 : (uint32_t)v;
 }
 static const GUID &iid_of(const Type *t, const Ctx &c)
@@ -118,6 +124,7 @@ static void put_bstr(Wr &w, WCHAR *s)
 {
     if (!s) { w.v<uint32_t>(~0u); return; }
     uint32_t n = A().syslen(s);
+    if (n == ~0u) n = 0;
     w.v(n); w.put(s, n);
 }
 static WCHAR *get_bstr(Rd &r)
@@ -135,6 +142,7 @@ static void put_iface(Wr &w, tt::IUnknown *u, const GUID &iid)
     ObjRef ref;
     HRESULT hr = export_itf(u, iid, w.peer, &ref);
     if (hr < 0) { if (w.err >= 0) w.err = hr; w.v<uint8_t>(0); return; }
+    if (w.exported && ref.pid == (DWORD)getpid() && !(ref.flags & REF_NOREF)) w.exported->push_back(ref);
     w.v<uint8_t>(1); w.v(ref);
 }
 static tt::IUnknown *get_iface(Rd &r, const GUID &iid)
@@ -168,9 +176,16 @@ static const Type *vt_type(USHORT vt)
     return nullptr;
 }
 
+/* nesting of variants and arrays in one value: a deeper one (or a cycle of by-reference variants)
+ * fails the call instead of overflowing the stack */
+struct DepthW { Wr &w; bool ok; DepthW(Wr &x) : w(x), ok(++x.depth <= MAX_DEPTH) { if (!ok && w.err >= 0) w.err = BAD_STUB_DATA; } ~DepthW() { w.depth--; } };
+struct DepthR { Rd &r; bool ok; DepthR(Rd &x) : r(x), ok(++x.depth <= MAX_DEPTH) { if (!ok) r.err = BAD_STUB_DATA; } ~DepthR() { r.depth--; } };
+
 static void put_sa(Wr &w, SA *sa, const Ctx &c)
 {
     if (!sa) { w.v<uint8_t>(0); return; }
+    DepthW dg(w);
+    if (!dg.ok) { w.v<uint8_t>(0); return; }
     USHORT vt = 0;
     if (A().savt(sa, &vt) < 0) vt = 0;
     const Type *et = vt_type(vt);
@@ -187,12 +202,16 @@ static void put_sa(Wr &w, SA *sa, const Ctx &c)
     if (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8)) { w.put(p, (size_t)n * sa->cbElements); return; }
     for (uint64_t i = 0; i < n; i++) put(w, et, p + i * sa->cbElements, c);
 }
-static SA *get_sa(Rd &r, const Ctx &c)
+/* want: the element type the receiver declared (0: any); an array of another kind is refused (the callee
+ * would read BSTRs as integers or the other way round) */
+static SA *get_sa(Rd &r, const Ctx &c, USHORT want)
 {
     if (!r.v<uint8_t>() || r.err) return nullptr;
+    DepthR dg(r);
+    if (!dg.ok) return nullptr;
     USHORT vt = r.v<USHORT>(), dims = r.v<USHORT>();
     const Type *et = vt_type(vt);
-    if (!et || !dims || dims > 64) { r.err = BAD_STUB_DATA; return nullptr; }
+    if (!et || !dims || dims > 64 || (want && vt_type(want) != et)) { r.err = BAD_STUB_DATA; return nullptr; }
     SABOUND b[64];
     uint64_t n = 1;
     for (int d = 0; d < dims; d++) { b[d].cElements = r.v<uint32_t>(); b[d].lLbound = r.v<int32_t>(); n *= b[d].cElements; }
@@ -207,6 +226,14 @@ static SA *get_sa(Rd &r, const Ctx &c)
 
 static void put_variant(Wr &w, const VAR *v, const Ctx &c);
 static void get_variant(Rd &r, VAR *v, const Ctx &c);
+/* a VARIANT's type: only VT_BYREF and VT_ARRAY as flags, and VT_VARIANT only by reference or in an array
+ * (bug: a plain VT_VARIANT was read as a whole VARIANT into the 16-byte value of the outer one, a heap
+ * overflow on the receiver and an over-read on the sender) */
+static bool vt_valid(USHORT vt)
+{
+    if (vt & ~(VT_BYREF | VT_ARRAY | VT_TYPEMASK)) return false;
+    return (vt & (VT_BYREF | VT_ARRAY)) || (vt & VT_TYPEMASK) != VT_VARIANT;
+}
 /* the value a variant holds (or points at with VT_BYREF), by its type */
 static void put_vval(Wr &w, USHORT vt, const void *p, const Ctx &c)
 {
@@ -223,7 +250,7 @@ static void put_vval(Wr &w, USHORT vt, const void *p, const Ctx &c)
 }
 static void get_vval(Rd &r, USHORT vt, void *p, const Ctx &c)
 {
-    if (vt & VT_ARRAY) { *(SA **)p = get_sa(r, c); return; }
+    if (vt & VT_ARRAY) { *(SA **)p = get_sa(r, c, vt & VT_TYPEMASK); return; }
     switch (vt) {
     case VT_EMPTY: case VT_NULL: return;
     case VT_VARIANT: get_variant(r, (VAR *)p, c); return;
@@ -236,7 +263,10 @@ static void get_vval(Rd &r, USHORT vt, void *p, const Ctx &c)
 static size_t vval_size(USHORT vt) { if (vt & VT_ARRAY) return PTR; if (vt == VT_VARIANT) return sizeof(VAR); const Type *t = vt_type(vt); return t ? t->mem : 0; }
 static void put_variant(Wr &w, const VAR *v, const Ctx &c)
 {
+    DepthW dg(w);
+    if (!dg.ok) { w.v<USHORT>(VT_EMPTY); return; }
     USHORT vt = v->vt;
+    if (!vt_valid(vt)) { if (w.err >= 0) w.err = DISP_E_BADVARTYPE_; w.v<USHORT>(VT_EMPTY); return; }
     w.v(vt);
     if (vt & VT_BYREF) {
         const void *p = v->p;
@@ -250,8 +280,11 @@ static void put_variant(Wr &w, const VAR *v, const Ctx &c)
 static void get_variant(Rd &r, VAR *v, const Ctx &c)
 {
     memset(v, 0, sizeof *v);
+    DepthR dg(r);
+    if (!dg.ok) return;
     USHORT vt = r.v<USHORT>();
     if (r.err) return;
+    if (!vt_valid(vt)) { r.err = BAD_STUB_DATA; return; }
     if (vt & VT_BYREF) {
         /* the receiver owns the storage it points at (release() frees it) */
         if (!r.v<uint8_t>()) { v->vt = vt; return; }
@@ -367,7 +400,15 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
     }
     case K_STRUCT: {
         Ctx cc = c; cc.parent = (const uint8_t *)mem;
-        for (uint32_t i = 0; i < t->count; i++) get(r, t->fields[i].t, (uint8_t *)mem + t->fields[i].off, cc);
+        std::vector<std::pair<uint32_t, uint32_t>> counts;   /* (field, count on the wire) of the conformant arrays */
+        for (uint32_t i = 0; i < t->count; i++) {
+            const Type *ft = t->fields[i].t;
+            if (ft->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) { uint32_t n; memcpy(&n, r.p + 1, 4); counts.push_back({ i, n }); }
+            get(r, ft, (uint8_t *)mem + t->fields[i].off, cc);
+        }
+        /* bug (review 103 F4): an array longer or shorter than its size_is field reached the callee, which
+         * reads or writes as many elements as the field says */
+        for (auto &k : counts) if (r.err >= 0 && eval(t->fields[k.first].t->size_is, cc) != k.second) r.err = BAD_STUB_DATA;
         break;
     }
     case K_CARRAY: {
@@ -383,7 +424,7 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         break;
     }
     case K_FLAT: r.get(mem, t->mem); break;
-    case K_SAFEARRAY: *(SA **)mem = get_sa(r, c); break;
+    case K_SAFEARRAY: *(SA **)mem = get_sa(r, c, t->vt); break;
     case K_DISPPARAMS: {
         *(void **)mem = nullptr;
         if (!r.v<uint8_t>() || r.err) break;
@@ -506,6 +547,13 @@ Method method(std::initializer_list<P> ps)
     return m;
 }
 Iface *iface_new(const GUID &iid, uint32_t n) { Iface *f = new Iface; f->iid = iid; f->nmethods = n; f->m = new Method[n](); return f; }
+/* the i386 argument bytes (this included) of slots first.. that have no description: their proxies
+ * return E_NOTIMPL and must pop what the caller pushed (review 103 F2) */
+void stack_sizes(Iface *f, uint32_t first, std::initializer_list<uint16_t> bytes)
+{
+    uint32_t i = first;
+    for (uint16_t b : bytes) { if (i < f->nmethods && !f->m[i].ok) f->m[i].stack = b; i++; }
+}
 
 TT_GUID(IID_IConnectionPointContainer_, 0xB196B284, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 TT_GUID(IID_IConnectionPoint_, 0xB196B286, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
@@ -589,10 +637,20 @@ Iface *builtin(const GUID &iid)
         Iface *f = iface_new(iid, iid == IID_IOleWindow_ ? 5 : iid == IID_IShellBrowser_ ? 18 : 16);
         f->m[3] = method({ { ptr_to(&T_PTRINT), 0, O } });                               /* GetWindow */
         f->m[4] = method({ { &T_I4, I, 0 } });                                            /* ContextSensitiveHelp */
-        if (iid == IID_IShellBrowser_) f->m[15] = method({ { ptr_to(iface(&IID_IShellView_)), 0, O } });   /* QueryActiveShellView */
+        if (iid == IID_IShellBrowser_) {
+            f->m[15] = method({ { ptr_to(iface(&IID_IShellView_)), 0, O } });           /* QueryActiveShellView */
+            /* InsertMenusSB SetMenuSB RemoveMenusSB SetStatusTextSB EnableModelessSB TranslateAcceleratorSB
+             * BrowseObject GetViewStateStream GetControlWindow SendControlMsg; OnViewWindowActive SetToolbarItems */
+            stack_sizes(f, 5, { 12, 16, 8, 8, 8, 12, 12, 12, 12, 24 });
+            stack_sizes(f, 16, { 8, 16 });
+        }
         if (iid == IID_IShellView_) {
             f->m[8] = method({});                                                         /* Refresh */
             f->m[15] = method({ { &T_I4, I, 0 }, { refiid(), I, 0 }, { ptr_to(iface_is(1)), 0, O } });   /* GetItemObject */
+            /* TranslateAccelerator EnableModeless UIActivate; CreateViewWindow DestroyViewWindow GetCurrentInfo
+             * AddPropertySheetPages SaveViewState SelectItem */
+            stack_sizes(f, 5, { 8, 8, 8 });
+            stack_sizes(f, 9, { 24, 4, 8, 16, 4, 12 });
         }
         return f;
     }
@@ -619,6 +677,10 @@ Iface *builtin(const GUID &iid)
         f->m[7] = method({ { ptr_to(disp), 0, O } });                                   /* get_Application */
         f->m[8] = method({ { ptr_to(disp), 0, O } });                                   /* get_Parent */
         if (iid == IID_IShellFolderViewDual2_) f->m[16] = method({ { out_i4(), 0, O } });   /* get_CurrentViewMode */
+        /* get_Folder SelectedItems get_FocusedItem SelectItem PopupItemMenu get_Script get_ViewOptions;
+         * put_CurrentViewMode SelectItemRelative */
+        stack_sizes(f, 9, { 8, 8, 8, 12, 44, 8, 8 });
+        stack_sizes(f, 17, { 8, 8 });
         return f;
     }
     if (iid == IID_IShellDispatch_ || iid == IID_IShellDispatch2_) {
@@ -630,6 +692,12 @@ Iface *builtin(const GUID &iid)
         f->m[13] = method({ { &T_VARIANT, I, 0 } });                                    /* Explore */
         if (iid == IID_IShellDispatch2_)
             f->m[31] = method({ { &T_BSTR, I, 0 }, { &T_VARIANT, I, 0 }, { &T_VARIANT, I, 0 }, { &T_VARIANT, I, 0 }, { &T_VARIANT, I, 0 } });   /* ShellExecute */
+        /* NameSpace(VARIANT, Folder **) BrowseForFolder Windows; MinimizeAll .. RefreshMenu (no arguments)
+         * ControlPanelItem; IShellDispatch2: IsRestricted; FindPrinter GetSystemInformation ServiceStart
+         * ServiceStop IsServiceRunning CanStartStopService ShowBrowserBar */
+        stack_sizes(f, 9, { 24, 36, 8 });
+        stack_sizes(f, 14, { 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 16 });
+        stack_sizes(f, 32, { 16, 12, 28, 28, 12, 12, 28 });
         return f;
     }
     return nullptr;
@@ -658,7 +726,9 @@ enum : uint8_t {
     FC_ENUM16, FC_ENUM32, FC_IGNORE, FC_ERROR_STATUS_T, FC_RP, FC_UP, FC_OP, FC_FP, FC_STRUCT, FC_PSTRUCT, FC_CSTRUCT,
     FC_BOGUS_STRUCT = 0x1a, FC_CARRAY = 0x1b, FC_CVARRAY = 0x1c, FC_SMFARRAY = 0x1d, FC_LGFARRAY = 0x1e, FC_BOGUS_ARRAY = 0x21,
     FC_C_CSTRING = 0x22, FC_C_WSTRING = 0x25, FC_IP = 0x2f, FC_POINTER = 0x36, FC_ALIGNM2 = 0x37, FC_ALIGNM4, FC_ALIGNM8,
-    FC_STRUCTPAD1 = 0x3d, FC_STRUCTPAD7 = 0x43, FC_PP = 0x4b, FC_EMBEDDED_COMPLEX = 0x4c, FC_CONSTANT_IID = 0x5a, FC_END = 0x5b,
+    FC_STRUCTPAD1 = 0x3d, FC_STRUCTPAD7 = 0x43, FC_PP = 0x4b, FC_EMBEDDED_COMPLEX = 0x4c,
+    FC_DEREFERENCE = 0x54, FC_DIV_2 = 0x55, FC_MULT_2 = 0x56, FC_ADD_1 = 0x57, FC_SUB_1 = 0x58, FC_CALLBACK = 0x59,
+    FC_CONSTANT_IID = 0x5a, FC_END = 0x5b,
     FC_PAD = 0x5c, FC_USER_MARSHAL = 0xb4, FC_RANGE = 0xb7, FC_INT3264 = 0xb8, FC_UINT3264 = 0xb9,
 };
 
@@ -692,19 +762,26 @@ const uint8_t *corr(Ndr &n, const uint8_t *p, Corr &k, bool top_ok)
     const uint8_t *next = p + (n.newcorr ? 6 : 4);
     if (type == 0xFF && op == 0xFF) return next;        /* no correlation */
     uint8_t kind = type & 0xF0;
+    if (kind == 0x40) { k.constant = (int32_t)((uint32_t)p[1] << 16 | (uint16_t)off); return next; }   /* FC_CONSTANT_CONFORMANCE */
     k.width = corr_width(type & 0x0F);
-    k.op = op == 1 ? 0 : op;                             /* FC_DEREFERENCE is the deref flag */
-    k.deref = op == 1 || kind == 0x10;                   /* FC_POINTER_CONFORMANCE */
-    if (kind == 0x40) { k.constant = (int32_t)((uint32_t)p[1] << 16 | (uint16_t)off); k.op = 0; k.deref = 0; return next; }   /* FC_CONSTANT_CONFORMANCE */
+    /* bug (review 103 F1): the operator was compared against 1..5 instead of NDR's FC_* values, so
+     * size_is(*p) used the pointer itself as the count and n/2, n*2, n+1, n-1 were ignored */
+    switch (op) {
+    case 0: break;
+    case FC_DEREFERENCE: k.deref = 1; break;
+    case FC_DIV_2: case FC_MULT_2: case FC_ADD_1: case FC_SUB_1: k.op = op; break;
+    default: n.bad = true; return next;                  /* FC_CALLBACK (MIDL's expression evaluator) and the unknown */
+    }
     if (kind == 0x20 || kind == 0x80) {                  /* FC_TOP_LEVEL_CONFORMANCE: a parameter by stack offset */
         if (!top_ok || !n.m) { n.bad = true; return next; }
         k.src = -1;
         for (uint16_t i = 0; i < n.m->n; i++) if (n.m->p[i].off == (uint16_t)off) k.src = (int16_t)i;
         if (k.src < 0) n.bad = true;
-        if (op == 1) k.deref = 1;
         return next;
     }
-    if (kind == 0x00 || kind == 0x10) { k.field = 1; k.src = off; return next; }   /* normal / pointer conformance: a field */
+    /* FC_NORMAL_CONFORMANCE (a conformant structure's field) and FC_POINTER_CONFORMANCE (a field of the
+     * structure that holds the pointer): both an offset into the enclosing structure */
+    if (kind == 0x00 || kind == 0x10) { k.field = 1; k.src = off; return next; }
     n.bad = true;
     return next;
 }
@@ -882,11 +959,13 @@ const Type *ndr_type(Ndr &n, const uint8_t *p)
 /* one procedure of /Oicf format: header, parameters */
 bool ndr_method(const StubDesc *desc, const uint8_t *f, Method &m)
 {
-    if (f[0] != 0x33 /* FC_AUTO_HANDLE */ && f[0] != 0) return false;
     uint8_t oiflags = f[1];
     const uint8_t *q = f + ((oiflags & 0x08) ? 10 : 6);
     uint16_t stack = *(const uint16_t *)(f + ((oiflags & 0x08) ? 8 : 4));
-    if (f[0] == 0) return false;                          /* explicit handles do not occur in object interfaces */
+    /* the argument bytes even when the method cannot be marshalled (its proxy pops them, review 103 F2):
+     * the header's stack size includes the HRESULT's slot */
+    m.stack = stack > PTR ? (uint16_t)(stack - PTR) : stack;
+    if (f[0] != 0x33 /* FC_AUTO_HANDLE */) return false;  /* explicit handles do not occur in object interfaces */
     if (!(oiflags & 0x20)) return false;                  /* Oi2 (/Oicf) only */
     uint8_t oi2 = q[4], nparams = q[5];
     q += 6;
@@ -897,11 +976,10 @@ bool ndr_method(const StubDesc *desc, const uint8_t *f, Method &m)
     for (int i = 0; i < nparams; i++, q += 6) raw.push_back({ *(const uint16_t *)q, *(const uint16_t *)(q + 2), *(const uint16_t *)(q + 4) });
     std::vector<Param> ps;
     for (const Raw &r : raw) if (!(r.attr & 0x20)) ps.push_back(Param{ nullptr, (uint8_t)((r.attr >> 3) & 1), (uint8_t)((r.attr >> 4) & 1), 0, 0, r.off });
+    for (const Raw &r : raw) if (r.attr & 0x20) m.stack = r.off;   /* the frame ends where the return value's slot starts */
     m.n = (uint16_t)ps.size();
     m.p = new Param[m.n ? m.n : 1];
     for (uint16_t i = 0; i < m.n; i++) m.p[i] = ps[i];
-    m.stack = stack;
-    for (const Raw &r : raw) if (r.attr & 0x20) m.stack = r.off;   /* the frame ends where the return value's slot starts */
     Ndr n{ desc->pFormatTypes, desc, newcorr, &m, {} };
     uint16_t pi = 0;
     for (const Raw &r : raw) {
@@ -954,12 +1032,14 @@ Iface *from_proxy_dll(const GUID &iid, const GUID &psclsid)
         const Iface *base = nullptr;
         if (pf->pDelegatedIIDs && pf->pDelegatedIIDs[idx]) base = lookup(*pf->pDelegatedIIDs[idx]);
         for (uint32_t i = 3; i < f->nmethods; i++) {
-            if (base && i < base->nmethods && base->m[i].ok) { f->m[i] = base->m[i]; continue; }
+            if (base && i < base->nmethods && (base->m[i].ok || base->m[i].stack)) { f->m[i] = base->m[i]; continue; }
             unsigned short o = si->FmtStringOffset[i];
             if (o == 0xFFFF) continue;
             if (!ndr_method(si->pStubDesc, si->ProcString + o, f->m[i])) {
                 TT_TRACE("orpc: method %u of {%08x-...}: format not supported\n", i, iid.d1);
+                uint16_t stack = f->m[i].stack;
                 f->m[i] = Method();
+                f->m[i].stack = stack;
             }
         }
         res = f;
@@ -974,7 +1054,7 @@ Iface *from_proxy_dll(const GUID &iid, const GUID &psclsid)
 namespace {
 struct Tlb {
     std::vector<uint8_t> d;
-    int32_t ntypes = 0, ti_off = 0, guid_off = 0, td_off = 0, td_len = 0, imp_off = 0;
+    int32_t ntypes = 0, ti_off = 0, guid_off = 0, td_off = 0, td_len = 0, imp_off = 0, impfile_off = 0;
     int syskind = 1;
     std::unordered_map<int32_t, const Type *> memo;
     bool ok(size_t off, size_t n) const { return off <= d.size() && n <= d.size() - off; }
@@ -992,6 +1072,7 @@ bool tlb_parse(Tlb &t)
     size_t seg = 0x54 + ((varflags & 0x100) ? 4 : 0) + (size_t)t.ntypes * 4;
     t.ti_off = t.i32(seg);              /* pTypeInfoTab */
     t.imp_off = t.i32(seg + 16);        /* pImpInfo */
+    t.impfile_off = t.i32(seg + 2 * 16);   /* pImpFiles */
     t.guid_off = t.i32(seg + 5 * 16);   /* pGuidTab */
     t.td_off = t.i32(seg + 9 * 16);     /* pTypdescTab */
     t.td_len = t.i32(seg + 9 * 16 + 4);
@@ -1006,51 +1087,113 @@ int tlb_find(const Tlb &t, const GUID &g)
     return -1;
 }
 bool tlb_iface(Tlb &t, int idx, Iface *f, int depth);
-const Type *tlb_type(Tlb &t, int32_t td, bool top);
-/* a user-defined type (hreftype): interface, record, enum or alias */
-const Type *tlb_href(Tlb &t, int32_t href)
+const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth);
+bool tlb_load(const WCHAR *spec, Tlb &t);
+bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes);
+void guid_str(const GUID &g, char *b);
+const Type T_BUSY = mk(K_SKIP, 0);   /* a record being described: met again, it is a cycle */
+constexpr int TLB_DEPTH = 16;        /* aliases, imports and nested records */
+
+/* the library an imported hreftype comes from (ImpInfo -> ImpFile: the LIBID and version, found in the
+ * registry as LoadRegTypeLib does) and the index of the type in it; false: not available */
+bool tlb_import(const Tlb &t, int32_t href, Tlb &lib, int *idx)
 {
-    if (href & 1) {   /* imported: ImpInfo { flags, oImpFile, oGuid } -- interfaces (IUnknown, IDispatch) in practice */
-        GUID *g = new GUID;
-        if (!t.guid(t.i32(t.imp_off + (href & ~3) + 8), g)) return nullptr;
-        return iface(g);
+    size_t ii = (size_t)t.imp_off + (size_t)(href & ~3);
+    int32_t flags = t.i32(ii), ofile = t.i32(ii + 4), oguid = t.i32(ii + 8);
+    size_t fi = (size_t)t.impfile_off + (size_t)ofile;
+    GUID libid;
+    if (ofile < 0 || !t.ok(fi, 12) || !t.guid(t.i32(fi), &libid)) return false;
+    uint32_t ver = (uint32_t)t.i32(fi + 8);
+    char gs[40], key[200];
+    guid_str(libid, gs);
+    WCHAR path[1024];
+    bool found = false;
+    const char *arch[2] = { TT_64 ? "win64" : "win32", TT_64 ? "win32" : "win64" };
+    for (const char *a : arch) {
+        snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\%x.%x\\0\\%s", gs, ver & 0xFFFF, ver >> 16, a);
+        if ((found = reg_sz(key, nullptr, path, sizeof path))) break;
+    }
+    if (!found || !tlb_load(path, lib)) return false;
+    if (flags & 0x10000) {   /* oGuid: the type's GUID */
+        GUID g;
+        if (!t.guid(oguid, &g)) return false;
+        *idx = tlb_find(lib, g);
+    } else *idx = oguid;     /* oGuid: the type's index in that library */
+    return *idx >= 0 && *idx < lib.ntypes;
+}
+/* the TKIND of an imported hreftype (ImpInfo flags bits 24-31) */
+int tlb_import_kind(const Tlb &t, int32_t href) { return (int)((uint32_t)t.i32((size_t)t.imp_off + (size_t)(href & ~3)) >> 24) & 0xF; }
+
+/* a user-defined type (hreftype): interface, record, enum or alias; byptr: it is the target of a VT_PTR
+ * (an interface is only ever passed by pointer) */
+const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth)
+{
+    if (depth > TLB_DEPTH) return nullptr;
+    if (href & 1) {   /* imported */
+        int kind = tlb_import_kind(t, href);
+        if (kind == 0) return &T_I4;                                           /* TKIND_ENUM */
+        if (kind == 3 || kind == 4) {                                          /* interfaces: by pointer only */
+            if (!byptr) return nullptr;
+            int32_t flags = t.i32((size_t)t.imp_off + (size_t)(href & ~3));
+            GUID *g = new GUID;
+            if ((flags & 0x10000) && t.guid(t.i32((size_t)t.imp_off + (href & ~3) + 8), g)) return iface(g);
+            delete g;
+        }
+        /* bug (review 103 F9): an imported alias/record/enum (OLE_COLOR, OLE_HANDLE, ...) was taken for an
+         * interface pointer, and the proxy called through an integer: resolve it in its own library */
+        Tlb lib; int idx = -1;
+        if (!tlb_import(t, href, lib, &idx)) return nullptr;
+        return tlb_href(lib, idx * 0x64, byptr, depth + 1);
     }
     int idx = href / 0x64;
     if (href % 0x64 || idx < 0 || idx >= t.ntypes) return nullptr;
     size_t ti = t.ti_off + (size_t)idx * 0x64;
     int kind = t.i32(ti) & 0xF;
-    GUID *g = new GUID;
     switch (kind) {
-    case 3: case 4: t.guid(t.i32(ti + 0x2c), g); return iface(g);   /* TKIND_INTERFACE, TKIND_DISPATCH */
+    case 3: case 4: {                                                   /* TKIND_INTERFACE, TKIND_DISPATCH */
+        if (!byptr) return nullptr;
+        GUID *g = new GUID;
+        t.guid(t.i32(ti + 0x2c), g);
+        return iface(g);
+    }
     case 0: return &T_I4;                                              /* TKIND_ENUM */
-    case 6: return tlb_type(t, t.i32(ti + 0x54), false);               /* TKIND_ALIAS: datatype1 */
+    case 6: return tlb_type(t, t.i32(ti + 0x54), byptr, depth + 1);    /* TKIND_ALIAS: datatype1 */
     case 1: {                                                          /* TKIND_RECORD: its fields */
         auto it = t.memo.find(href | 0x40000000);
-        if (it != t.memo.end()) return it->second;
+        if (it != t.memo.end()) return it->second == &T_BUSY ? nullptr : it->second;   /* a cycle: not marshallable */
+        t.memo[href | 0x40000000] = &T_BUSY;
         int nvars = (int)((uint32_t)t.i32(ti + 0x18) >> 16);
         size_t rec = (size_t)t.i32(ti + 4) + 4;
-        Type rt; rt.kind = K_STRUCT; rt.mem = (uint32_t)t.i32(ti + 0x50); rt.align = PTR;
+        uint32_t size = (uint32_t)t.i32(ti + 0x50);
+        if (size > (1u << 20) || nvars > 4096) { t.memo[href | 0x40000000] = nullptr; return nullptr; }
+        Type rt; rt.kind = K_STRUCT; rt.mem = size; rt.align = PTR;
         Field *ff = new Field[nvars ? nvars : 1];
-        bool flat = true;
-        for (int i = 0; i < nvars; i++) {
+        bool flat = true, good = true;
+        for (int i = 0; i < nvars && good; i++) {
             int32_t len = t.i32(rec) & 0xFFFF;
-            if (len < 20 || !t.ok(rec, (size_t)len)) return nullptr;
-            const Type *ft = tlb_type(t, t.i32(rec + 4), false);
-            if (!ft) return nullptr;
-            ff[i] = { ft, (uint32_t)t.i32(rec + 12) };   /* OffsValue: the field's offset */
+            if (len < 20 || !t.ok(rec, (size_t)len)) { good = false; break; }
+            const Type *ft = tlb_type(t, t.i32(rec + 4), false, depth + 1);
+            uint32_t off = (uint32_t)t.i32(rec + 12);   /* OffsValue: the field's offset */
+            if (!ft || off > size || ft->mem > size - off) { good = false; break; }   /* the field must lie inside the record */
+            ff[i] = { ft, off };
             if (!(ft->kind >= K_I1 && ft->kind <= K_R8) && ft->kind != K_FLAT) flat = false;
             rec += (size_t)len;
         }
-        rt.count = (uint32_t)nvars; rt.fields = ff;
-        const Type *res = flat ? newtype(mk(K_FLAT, rt.mem)) : newtype(rt);
+        const Type *res = nullptr;
+        if (good) { rt.count = (uint32_t)nvars; rt.fields = ff; res = flat ? newtype(mk(K_FLAT, rt.mem)) : newtype(rt); }
+        else delete[] ff;
         t.memo[href | 0x40000000] = res;
         return res;
     }
     }
     return nullptr;
 }
-const Type *tlb_type(Tlb &t, int32_t td, bool top)
+/* the element type of a typedesc that VT_PTR / VT_SAFEARRAY point at */
+int32_t tlb_inner(int32_t ref) { return ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref; }
+uint16_t tlb_vt(const Tlb &t, int32_t td) { return td < 0 ? (uint16_t)(td & VT_TYPEMASK) : (uint16_t)(t.u16((size_t)t.td_off + td) & VT_TYPEMASK); }
+const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth)
 {
+    if (depth > TLB_DEPTH) return nullptr;
     uint16_t vt;
     int32_t ref = 0;
     if (td < 0) vt = (uint16_t)(td & VT_TYPEMASK);
@@ -1071,23 +1214,67 @@ const Type *tlb_type(Tlb &t, int32_t td, bool top)
     case VT_VARIANT: return &T_VARIANT;
     case VT_UNKNOWN: return iface(&IID_IUnknown);
     case VT_DISPATCH: return iface(&IID_IDispatch_);
-    case VT_LPWSTR: return &T_WSTR;
-    case VT_LPSTR: return &T_CSTR;
+    case VT_LPWSTR: case VT_LPSTR: { Type x = vt == VT_LPWSTR ? T_WSTR : T_CSTR; x.unique = 1; return newtype(x); }   /* may be null */
     case VT_DECIMAL: return &T_DECIMAL;
     case VT_INT_PTR: case VT_UINT_PTR: return &T_PTRINT;
-    case VT_SAFEARRAY: return &T_SA;
-    case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref);
+    case VT_SAFEARRAY: {   /* SAFEARRAY(T): the receiver checks the array's element type */
+        if (td < 0) return &T_SA;
+        uint16_t ev = tlb_vt(t, tlb_inner(ref));
+        if (!vt_type(ev) || ev == VT_VARIANT) return &T_SA;   /* user-defined elements: the array's own type decides */
+        Type a = T_SA; a.vt = ev;
+        return newtype(a);
+    }
+    case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref, byptr, depth + 1);
     case VT_PTR: {
         if (td < 0) return nullptr;
-        int32_t inner = ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref;
-        const Type *sub = tlb_type(t, inner, false);
+        int32_t inner = tlb_inner(ref);
+        const Type *sub = tlb_type(t, inner, true, depth + 1);
         if (!sub) return nullptr;
         /* IFoo* (VT_PTR to a user-defined interface) is the interface pointer itself */
-        if (inner >= 0 && (t.u16((size_t)t.td_off + inner) & VT_TYPEMASK) == VT_USERDEFINED && sub->kind == K_IFACE) return sub;
+        if (inner >= 0 && tlb_vt(t, inner) == VT_USERDEFINED && sub->kind == K_IFACE) return sub;
         return ptr_to(sub, true);
     }
     }
     return nullptr;
+}
+/* the size of a by-value argument of typedesc td (i386 stack bytes before rounding); 0: unknown */
+uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
+{
+    if (depth > TLB_DEPTH) return 0;
+    uint16_t vt = tlb_vt(t, td);
+    switch (vt) {
+    case VT_I1: case VT_UI1: return 1;
+    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT: case VT_R4: return 4;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: return 8;
+    case VT_VARIANT: return sizeof(VAR);
+    case VT_DECIMAL: return 16;
+    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: case VT_LPWSTR: case VT_LPSTR: case VT_INT_PTR: case VT_UINT_PTR:
+    case VT_PTR: case VT_SAFEARRAY: case VT_CARRAY: return PTR;
+    case VT_USERDEFINED: {
+        if (td < 0) return 0;
+        int32_t href = t.i32((size_t)t.td_off + td + 4);
+        if (href & 1) {
+            int kind = tlb_import_kind(t, href);
+            if (kind == 0) return 4;
+            Tlb lib; int idx = -1;
+            if (kind == 3 || kind == 4 || !tlb_import(t, href, lib, &idx)) return 0;
+            size_t ti = lib.ti_off + (size_t)idx * 0x64;
+            int k = lib.i32(ti) & 0xF;
+            if (k == 6) return tlb_arg_size(lib, lib.i32(ti + 0x54), depth + 1);
+            return k == 0 ? 4 : (k == 1 || k == 7) ? (uint32_t)lib.i32(ti + 0x50) : 0;
+        }
+        int idx = href / 0x64;
+        if (href % 0x64 || idx < 0 || idx >= t.ntypes) return 0;
+        size_t ti = t.ti_off + (size_t)idx * 0x64;
+        int k = t.i32(ti) & 0xF;
+        if (k == 6) return tlb_arg_size(t, t.i32(ti + 0x54), depth + 1);   /* alias */
+        if (k == 0) return 4;                                               /* enum */
+        if (k == 1 || k == 7) { uint32_t n = (uint32_t)t.i32(ti + 0x50); return n <= 0xFFFF ? n : 0; }   /* record, union */
+        return 0;
+    }
+    }
+    return 0;
 }
 /* the functions of TKIND_INTERFACE / dual TKIND_DISPATCH idx and its bases into f */
 bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
@@ -1125,15 +1312,27 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
             m.n = (uint16_t)nargs;
             m.p = new Param[nargs ? nargs : 1];
             bool good = true;
+            uint32_t bytes = PTR;   /* this */
+            for (int a = 0; a < nargs; a++) {   /* the argument bytes first: they are needed even when a type is not marshallable */
+                uint32_t sz = tlb_arg_size(t, t.i32(pi + a * 12), 0);
+                if (!sz || !bytes) { bytes = 0; continue; }
+                bytes += (sz + 3) & ~3u;
+            }
             for (int a = 0; a < nargs && good; a++) {
                 int32_t pflags = t.i32(pi + a * 12 + 8);
-                const Type *pt = tlb_type(t, t.i32(pi + a * 12), true);
+                const Type *pt = tlb_type(t, t.i32(pi + a * 12), false, 0);
                 if (!pt) { good = false; break; }
                 bool out = pflags & 0x2, in = (pflags & 0x1) || !out;
+                if (out && pt->kind == K_PTR && pt->unique) pt = ptr_to(pt->sub);   /* a top-level [out] pointer is a reference pointer */
                 m.p[a] = Param{ pt, (uint8_t)in, (uint8_t)out, 0, 0, 0 };
             }
             if (good) { layout(m); f->m[slot] = m; }
-            else TT_TRACE("orpc: type library function %d of {%08x-...}: types not supported\n", i, f->iid.d1);
+            else {
+                TT_TRACE("orpc: type library function %d of {%08x-...}: types not supported\n", i, f->iid.d1);
+                delete[] m.p;
+                f->m[slot] = Method();
+                f->m[slot].stack = (uint16_t)(bytes <= 0xFFFF ? bytes : 0);
+            }
         }
         rec += (size_t)len;
     }
@@ -1270,6 +1469,8 @@ const Iface *orpc::lookup(const GUID &iid)
         if (!f) f = from_typelib(iid);
         if (!f && have && ps == CLSID_PSDispatch) { f = iface_new(iid, 7); dispatch_methods(f); }   /* a dispinterface */
     }
+    if (f && !TT_64)   /* i386: every slot's proxy must know what to pop (review 103 F2) */
+        for (uint32_t i = 3; i < f->nmethods; i++) if (!f->m[i].stack) { f->proxyable = false; TT_TRACE("orpc: {%08x-...} method %u: argument size unknown, no proxy\n", iid.d1, i); break; }
     tt::ScopedLock l(cache_lock);
     for (const CacheEntry &e : *cache) if (e.iid == iid) return e.f;   /* another thread was first */
     cache->push_back({ iid, f });

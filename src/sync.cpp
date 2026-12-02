@@ -848,10 +848,18 @@ void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 }
 
 /* wake a thread blocked in a wait or in GetMessage (used when posting messages and APCs) */
+static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
+{
+    __atomic_add_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
+    int f = __atomic_load_n(&t->msg_wake_fd1, __ATOMIC_SEQ_CST);
+    if (f) { uint64_t one = 1; (void)!write(f - 1, &one, sizeof one); }
+    __atomic_sub_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
+}
 void tt_thread_wake(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
     tt_futex_wake(&t->wake_seq, 1);
+    if (__builtin_expect(__atomic_load_n(&t->msg_wake_fd1, __ATOMIC_RELAXED) != 0, 0)) thread_wake_fd(t);   /* orpc.cpp's STA wait */
 }
 
 /* ---- waiting ---- */

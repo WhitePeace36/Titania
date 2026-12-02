@@ -28,7 +28,8 @@ enum Kind : uint8_t {
 /* where a count or an IID comes from: a parameter of the call or a field of the enclosing structure */
 struct Corr {
     int16_t src = -1;          /* parameter index (field = 0) or field index (field = 1); -1: none */
-    uint8_t field = 0, deref = 0, width = 4, op = 0;   /* op: 0 none, 2 /2, 3 *2, 4 -1, 5 +1 */
+    uint8_t field = 0, deref = 0, width = 4;
+    uint8_t op = 0;            /* 0 or the NDR operator: FC_DIV_2 0x55, FC_MULT_2 0x56, FC_ADD_1 0x57, FC_SUB_1 0x58 */
     int32_t constant = -1;     /* a constant count (FC_CONSTANT_CONFORMANCE) when >= 0 */
 };
 struct Type;
@@ -50,18 +51,31 @@ struct Param {
     uint8_t fp;                /* a float/double argument (x64: in xmm1-3 for the first parameters) */
     uint16_t off;              /* byte offset in the argument frame (this at 0) */
 };
+/* stack: the argument bytes including this (i386: what the method pops), also for a method that cannot be
+ * marshalled (its proxy returns E_NOTIMPL); 0: unknown */
 struct Method { uint16_t n = 0; Param *p = nullptr; uint16_t stack = 0; bool ok = false; };
-struct Iface { GUID iid; uint32_t nmethods = 0; Method *m = nullptr; void **vtbl = nullptr; };
+/* proxyable: every method's stack size is known (i386: a proxy whose stub could not pop its arguments
+ * is never handed out; QueryInterface answers E_NOINTERFACE) */
+struct Iface { GUID iid; uint32_t nmethods = 0; Method *m = nullptr; void **vtbl = nullptr; bool proxyable = true; };
 
 /* the description of an interface, from the builtin table, a registered proxy/stub DLL or a type
  * library; cached for the process. Null: no marshaller for it (QueryInterface answers E_NOINTERFACE). */
 const Iface *lookup(const GUID &iid);
 
+/* ---- object references (src/orpc.cpp) ---- */
+enum : uint8_t { REF_NOREF = 1, REF_UNCLAIMED = 2, REF_TABLE = 4 /* table-marshalled data: each unmarshal adds a reference */ };
+#pragma pack(push, 4)
+struct ObjRef { DWORD pid; uint64_t oid; GUID iid; uint32_t flags; };
+#pragma pack(pop)
+
 /* ---- the wire ---- */
+constexpr unsigned MAX_DEPTH = 64;   /* nested VARIANTs / SAFEARRAYs in one value */
 struct Wr {
     std::vector<uint8_t> b;
     DWORD peer = 0;            /* the process the stream goes to (object references count for it) */
     HRESULT err = S_OK;
+    unsigned depth = 0;
+    std::vector<ObjRef> *exported = nullptr;   /* when set: references of this process's objects put in the stream */
     void put(const void *p, size_t n) { const uint8_t *c = (const uint8_t *)p; b.insert(b.end(), c, c + n); }
     template <class T> void v(T x) { put(&x, sizeof x); }
 };
@@ -69,6 +83,7 @@ struct Rd {
     const uint8_t *p = nullptr, *e = nullptr;
     DWORD peer = 0;
     HRESULT err = S_OK;
+    unsigned depth = 0;
     bool get(void *d, size_t n) { if ((size_t)(e - p) < n) { err = (HRESULT)0x800706F7 /* RPC_X_BAD_STUB_DATA */; memset(d, 0, n); return false; } memcpy(d, p, n); p += n; return true; }
     template <class T> T v() { T x; get(&x, sizeof x); return x; }
 };
@@ -82,12 +97,9 @@ void release(const Type *t, void *mem);   /* frees what a value owns (strings, i
 uint32_t eval(const Corr &k, const Ctx &c);
 
 /* ---- object references (src/orpc.cpp) ---- */
-enum : uint8_t { REF_NOREF = 1, REF_UNCLAIMED = 2, REF_TABLE = 4 /* table-marshalled data: each unmarshal adds a reference */ };
-#pragma pack(push, 4)
-struct ObjRef { DWORD pid; uint64_t oid; GUID iid; uint32_t flags; };
-#pragma pack(pop)
 HRESULT export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out);   /* dest 0: a stream */
 HRESULT import_itf(const ObjRef &ref, const GUID &iid, void **out);
+void unexport_ref(const ObjRef &ref, DWORD dest);   /* undoes export_itf of our object for dest (a call that was never sent) */
 void drop_ref(const ObjRef &ref);           /* CoReleaseMarshalData of an exported reference */
 bool is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid);
 
@@ -95,7 +107,9 @@ bool is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid);
 HRESULT local_class_object(const GUID &clsid, const GUID &iid, void **out);
 void publish_class(const GUID &clsid, bool on);
 void apartment_ended(long apt);
-void prepare_apartment(void);
-const char *com_directory(void);   /* <runtime dir>/titania-<prefix hash>/com */   /* the calling STA can receive calls (CoRegisterClassObject for other processes) */
+void prepare_apartment(void);   /* the calling STA can receive calls (CoRegisterClassObject for other processes) */
+/* <runtime dir>/titania-<prefix hash>/com, a 0700 directory of this user; null: none that is safe
+ * (out-of-process COM is off) */
+const char *com_directory(void);
 
 } // namespace orpc

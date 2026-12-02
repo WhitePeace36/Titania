@@ -353,6 +353,8 @@ typedef struct tt_thread {
     volatile DWORD exit_code;
     volatile int finished;
     uint32_t wake_seq;              /* futex word for kernel-object waits */
+    int msg_wake_fd1;               /* eventfd + 1 that tt_thread_wake also signals (an STA waiting for a COM reply, orpc.cpp), 0: none */
+    uint32_t msg_wake_busy;         /* wakers writing to it now (the owner closes it only at 0) */
     int suspended;                  /* created with CREATE_SUSPENDED */
     uint32_t resume_futex;
     int susp_count;                 /* SuspendThread count on a running thread (futex word) */

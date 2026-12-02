@@ -31,6 +31,7 @@
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -61,23 +62,76 @@ template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_l
 /* ------------------------------------------------------------------ paths */
 
 char dir_buf[400];
+int dir_state;   /* 0 not looked at, 1 usable, 2 refused */
+pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
+/* a directory that only we can change: no symlink, ours, 0700 (made so when missing) */
+bool private_dir(const char *d)
+{
+    mkdir(d, 0700);
+    struct stat st;
+    if (lstat(d, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0777) != 0700) {
+        tt_log("COM: %s is not a private directory of this user: out-of-process COM is off\n", d);
+        return false;
+    }
+    return true;
+}
+/* <XDG_RUNTIME_DIR>/titania-<prefix hash>/com; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/
+ * <prefix hash>/com. Every level we make must be a private directory: in a shared /tmp another user
+ * could have made the predictable name first or planted symlinks in it (review 103 F6). "": refused. */
 const char *com_dir(void)
 {
-    if (!__atomic_load_n(&dir_buf[0], __ATOMIC_ACQUIRE)) {
-        const char *rt = getenv("XDG_RUNTIME_DIR");
-        uint64_t h = 1469598103934665603ull;
-        for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
-        char b[400];
-        snprintf(b, sizeof b, "%s/titania-%016llx", rt && *rt ? rt : "/tmp", (unsigned long long)h);
-        mkdir(b, 0700);
-        strncat(b, "/com", sizeof b - strlen(b) - 1);
-        mkdir(b, 0700);
-        memcpy(dir_buf + 1, b + 1, strlen(b));   /* the first byte last: readers see a whole path */
-        __atomic_store_n(&dir_buf[0], b[0], __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_load_n(&dir_state, __ATOMIC_ACQUIRE) == 1, 1)) return dir_buf;
+    tt::ScopedLock l(dir_lock);
+    if (dir_state) return dir_state == 1 ? dir_buf : "";
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    uint64_t h = 1469598103934665603ull;
+    for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    char b[400];
+    bool ok;
+    if (rt && *rt) {
+        snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h);
+        ok = private_dir(b);
+    } else {
+        const char *tmp = getenv("TMPDIR");
+        snprintf(b, sizeof b, "%s/titania-%u", tmp && *tmp == '/' ? tmp : "/tmp", (unsigned)getuid());
+        ok = private_dir(b);
+        size_t n = strlen(b);
+        snprintf(b + n, sizeof b - n, "/%016llx", (unsigned long long)h);
+        ok = ok && private_dir(b);
     }
-    return dir_buf;
+    strncat(b, "/com", sizeof b - strlen(b) - 1);
+    ok = ok && strlen(b) < sizeof b - 1 && private_dir(b);
+    if (ok) memcpy(dir_buf, b, strlen(b) + 1);
+    __atomic_store_n(&dir_state, ok ? 1 : 2, __ATOMIC_RELEASE);
+    return ok ? dir_buf : "";
+}
+bool com_ok(void) { return *com_dir() != 0; }
+/* a file of the COM directory we create or replace: never through a symlink */
+int create_file(const char *path)
+{
+    unlink(path);
+    return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 }
 std::string sock_path(DWORD pid) { return std::string(com_dir()) + "/c" + std::to_string(pid); }
+int dir_fd = -1;   /* the COM directory (O_PATH): sockets in a directory whose path is too long for sun_path */
+/* the address of pid's socket; a path longer than sun_path goes through /proc/self/fd/<dir_fd> */
+bool sock_addr(DWORD pid, sockaddr_un *sa)
+{
+    memset(sa, 0, sizeof *sa);
+    sa->sun_family = AF_UNIX;
+    std::string path = sock_path(pid);
+    if (path.size() < sizeof sa->sun_path) { memcpy(sa->sun_path, path.c_str(), path.size() + 1); return true; }
+    int fd = __atomic_load_n(&dir_fd, __ATOMIC_ACQUIRE);
+    if (fd < 0) {
+        int nfd = open(com_dir(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (nfd < 0) return false;
+        int expect = -1;
+        if (!__atomic_compare_exchange_n(&dir_fd, &expect, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { close(nfd); nfd = expect; }
+        fd = nfd;
+    }
+    snprintf(sa->sun_path, sizeof sa->sun_path, "/proc/self/fd/%d/c%u", fd, (unsigned)pid);
+    return true;
+}
 void guid_str(const GUID &g, char *b)
 {
     snprintf(b, 40, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
@@ -116,6 +170,7 @@ void msg_start(Wr &w) { w.b.clear(); w.b.resize(sizeof(Hdr)); }
 bool read_msg(Conn &c, Hdr *h, Rd *r)
 {
     if (c.used) { memmove(c.buf.data(), c.buf.data() + c.used, c.have - c.used); c.have -= c.used; c.used = 0; }
+    if (c.buf.size() > (1u << 20) && c.have <= 65536) { c.buf.resize(65536); c.buf.shrink_to_fit(); }   /* after one large message */
     if (c.buf.size() < 65536) c.buf.resize(65536);
     for (;;) {
         if (c.have >= sizeof(Hdr)) {
@@ -137,7 +192,7 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
 /* ------------------------------------------------------------------ apartments (STA call queues) */
 
 struct Job { void (*fn)(void *); void *arg; bool done; };
-struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::vector<Job *> q; bool dead; };
+struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::vector<Job *> q; bool dead; int users; };
 pthread_mutex_t apts_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Apt *> apts;
 __thread Apt *my_apt;
@@ -169,7 +224,7 @@ Apt *sta_here(void)
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
     if (id <= 0) return nullptr;
-    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false };
+    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0 };
     static const WCHAR cls[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','C','l','a','s','s',0 };
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
@@ -182,6 +237,8 @@ Apt *sta_here(void)
     my_apt = a;
     return a;
 }
+typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);
+post_t post_message;   /* looked up once (hot path, review 103 F13) */
 /* runs fn on apartment apt's thread (now when that is us or the MTA), waiting for it */
 HRESULT run_in(long apt, void (*f)(void *), void *arg)
 {
@@ -190,18 +247,25 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg)
     {
         tt::ScopedLock l(apts_lock);
         for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
+        if (a) __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);   /* apartment_ended frees the record (and its eventfd) once no caller uses it */
     }
     if (!a) return RPC_E_DISCONNECTED_;
+    post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
+    if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
     Job j{ f, arg, false };
     pthread_mutex_lock(&a->lock);
-    a->q.push_back(&j);
+    bool dead = a->dead;
+    if (!dead) a->q.push_back(&j);
     pthread_mutex_unlock(&a->lock);
-    uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
-    fn<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(a->hwnd, WM_ORPC, 0, 0);
+    if (!dead) {
+        uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
+        post(a->hwnd, WM_ORPC, 0, 0);
+    }
     pthread_mutex_lock(&a->lock);
     while (!j.done && !a->dead) pthread_cond_wait(&a->cond, &a->lock);
     bool done = j.done;
     if (!done) for (size_t i = 0; i < a->q.size(); i++) if (a->q[i] == &j) a->q.erase(a->q.begin() + (long)i);
+    if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
     pthread_mutex_unlock(&a->lock);
     return done ? S_OK : RPC_E_DISCONNECTED_;
 }
@@ -213,12 +277,15 @@ struct Export {
     uint64_t oid; tt::IUnknown *identity; long apt;
     std::vector<ExportItf *> itfs;   /* stable: a running call holds one while QueryInterface adds others */
     std::vector<std::pair<DWORD, int32_t>> refs;   /* per client process (0: references in marshal data) */
-    int32_t total;
+    int32_t total;                   /* the references plus the holds */
+    int32_t holds;                   /* calls and QueryInterfaces in flight (each also counts in total) */
+    bool disconnected, released;     /* its apartment ended: out of the maps; its interfaces were released */
 };
 pthread_mutex_t exp_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, Export *> *exports;
 std::unordered_map<tt::IUnknown *, uint64_t> *by_identity;
-uint64_t next_oid = 1;
+uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) does not find another process's object */
+void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 
 int32_t &refs_of(Export *e, DWORD pid)
 {
@@ -242,6 +309,22 @@ void unexport_locked(Export *e)
     pthread_mutex_unlock(&exp_lock);
     if (run_in(e->apt, drop_export_now, e) < 0) TT_TRACE("orpc: object %llu: its apartment is gone\n", (unsigned long long)e->oid);
 }
+/* a call or QueryInterface keeps the object while it runs; exp_lock held */
+void hold_locked(Export *e) { e->holds++; e->total++; }
+/* its end; exp_lock held, dropped. An object whose apartment ended meanwhile was disconnected by
+ * apartment_ended: the last holder frees the record (bug, review 103 F3: apartment_ended freed it under
+ * the holder, which then wrote to freed memory) */
+void unhold_locked(Export *e)
+{
+    e->holds--;
+    if (e->disconnected) {
+        bool last = e->released && !e->holds;
+        pthread_mutex_unlock(&exp_lock);
+        if (last) free_export(e);
+        return;
+    }
+    if (--e->total <= 0) unexport_locked(e); else pthread_mutex_unlock(&exp_lock);
+}
 void watch_client(DWORD pid);
 /* count n references of pid (negative: release); exp_lock held, dropped */
 void adjust_locked(Export *e, DWORD pid, int32_t n)
@@ -259,17 +342,30 @@ Export *find_export_locked(uint64_t oid)
     auto it = exports->find(oid);
     return it == exports->end() ? nullptr : it->second;
 }
-/* the interface iid of an exported object, added on first use; exp_lock held */
-const ExportItf *export_itf_locked(Export *e, const GUID &iid, HRESULT *hr)
+/* the interface iid of an exported object, added on first use. The caller holds e (hold_locked) and not
+ * exp_lock: QueryInterface is the program's code, it may marshal or release objects itself (bug, review
+ * 103 F7: it ran under exp_lock and such an object deadlocked the process) */
+bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr)
 {
-    for (ExportItf *x : e->itfs) if (x->iid == iid) return x;
+    {
+        tt::ScopedLock l(exp_lock);
+        for (ExportItf *x : e->itfs) if (x->iid == iid) return true;
+        if (e->disconnected) { *hr = RPC_E_DISCONNECTED_; return false; }
+    }
     const Iface *d = lookup(iid);
-    if (!d) { *hr = E_NOINTERFACE; return nullptr; }
+    if (!d) { *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
     *hr = e->identity->QueryInterface(iid, (void **)&itf);
-    if (*hr < 0 || !itf) { if (*hr >= 0) *hr = E_NOINTERFACE; return nullptr; }
-    e->itfs.push_back(new ExportItf{ iid, itf, d });
-    return e->itfs.back();
+    if (*hr < 0 || !itf) { if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
+    tt::IUnknown *dup = itf;
+    {
+        tt::ScopedLock l(exp_lock);
+        bool have = false;
+        for (ExportItf *x : e->itfs) if (x->iid == iid) have = true;   /* another thread added it meanwhile */
+        if (!have && !e->disconnected) { e->itfs.push_back(new ExportItf{ iid, itf, d }); dup = nullptr; }
+    }
+    if (dup) dup->Release();
+    return true;
 }
 
 /* ------------------------------------------------------------------ the server side: listener and dispatchers */
@@ -292,16 +388,32 @@ void client_died(DWORD pid)
         adjust_locked(hit, pid, -refs_of(hit, pid));
     }
 }
+typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+DWORD WINAPI client_died_thread(void *p) { client_died((DWORD)(uintptr_t)p); return 0; }
+/* a dead client's references go on a thread of their own: releasing them may wait for an STA that does not
+ * pump right now, and the listener must go on accepting connections meanwhile (review 103 F10) */
+void client_died_async(DWORD pid)
+{
+    HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, client_died_thread, (void *)(uintptr_t)pid, 0, nullptr);
+    if (t) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    else client_died(pid);
+}
 void watch_client(DWORD pid)
 {
-    if (pid == (DWORD)getpid()) return;
-    tt::ScopedLock l(server_lock);
-    for (Watch &w : watches) if (w.pid == pid) return;
-    int fd = (int)syscall(434 /* pidfd_open */, (pid_t)pid, 0);
-    if (fd < 0) return;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    watches.push_back({ pid, fd });
-    uint64_t one = 1; (void)!write(wake_fd, &one, sizeof one);
+    if (!pid || pid == (DWORD)getpid()) return;
+    {
+        tt::ScopedLock l(server_lock);
+        for (Watch &w : watches) if (w.pid == pid) return;
+        int fd = (int)syscall(434 /* pidfd_open */, (pid_t)pid, 0);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            watches.push_back({ pid, fd });
+            uint64_t one = 1; (void)!write(wake_fd, &one, sizeof one);
+            return;
+        }
+        if (errno != ESRCH) return;
+    }
+    client_died_async(pid);   /* gone already: its references would never expire (review 103 F11) */
 }
 
 void serve(Conn &c, DWORD client);
@@ -316,7 +428,6 @@ DWORD WINAPI dispatcher_thread(void *p)
     close(a.fd);
     return 0;
 }
-typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
 DWORD WINAPI listener_thread(void *)
 {
     for (;;) {
@@ -335,7 +446,7 @@ DWORD WINAPI listener_thread(void *)
                 tt::ScopedLock l(server_lock);
                 for (size_t k = 0; k < watches.size(); k++) if (watches[k].pid == pid) { close(watches[k].fd); watches.erase(watches.begin() + (long)k); break; }
             }
-            client_died(pid);
+            client_died_async(pid);
         }
         if (!(pf[0].revents & POLLIN)) continue;
         int fd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -351,12 +462,12 @@ DWORD WINAPI listener_thread(void *)
 bool ensure_server(void)
 {
     if (__atomic_load_n(&server_started, __ATOMIC_ACQUIRE)) return true;
+    if (!com_ok()) return false;
     tt::ScopedLock l(server_lock);
     if (server_started) return true;
     std::string path = sock_path((DWORD)getpid());
-    struct sockaddr_un sa = {}; sa.sun_family = AF_UNIX;
-    if (path.size() >= sizeof sa.sun_path) { tt_log("COM: the socket path %s is too long\n", path.c_str()); return false; }
-    memcpy(sa.sun_path, path.c_str(), path.size() + 1);
+    struct sockaddr_un sa;
+    if (!sock_addr((DWORD)getpid(), &sa)) { tt_log("COM: cannot reach %s\n", path.c_str()); return false; }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     unlink(path.c_str());   /* a dead process's socket with our (reused) pid */
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa) || listen(fd, 64)) { if (fd >= 0) close(fd); tt_log("COM: cannot listen on %s: %s\n", path.c_str(), strerror(errno)); return false; }
@@ -372,7 +483,7 @@ bool ensure_server(void)
 /* ------------------------------------------------------------------ the client side: connections */
 
 struct TConn { DWORD pid; Conn c; };
-struct TConns { std::vector<TConn *> v; };
+struct TConns { std::vector<TConn *> v; std::vector<uint8_t> buf; bool buf_busy = false; };
 pthread_key_t tconn_key;
 pthread_once_t tconn_once = PTHREAD_ONCE_INIT;
 void tconns_free(void *p)
@@ -382,16 +493,20 @@ void tconns_free(void *p)
     delete t;
 }
 void tconn_init(void) { pthread_key_create(&tconn_key, tconns_free); }
-TConn *conn_to(DWORD pid)
+TConns *tconns_here(void)
 {
     pthread_once(&tconn_once, tconn_init);
     TConns *t = (TConns *)pthread_getspecific(tconn_key);
     if (!t) { t = new TConns; pthread_setspecific(tconn_key, t); }
+    return t;
+}
+TConn *conn_to(DWORD pid)
+{
+    if (!com_ok()) return nullptr;
+    TConns *t = tconns_here();
     for (TConn *c : t->v) if (c->pid == pid) return c;
-    std::string path = sock_path(pid);
-    struct sockaddr_un sa = {}; sa.sun_family = AF_UNIX;
-    if (path.size() >= sizeof sa.sun_path) return nullptr;
-    memcpy(sa.sun_path, path.c_str(), path.size() + 1);
+    struct sockaddr_un sa;
+    if (!sock_addr(pid, &sa)) return nullptr;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return nullptr;
     if (connect(fd, (sockaddr *)&sa, sizeof sa)) { close(fd); return nullptr; }
@@ -408,6 +523,15 @@ void conn_drop(TConn *c)
     if (!t) return;
     for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { close(c->c.fd); delete c; t->v.erase(t->v.begin() + (long)i); return; }
 }
+/* the messages other threads sent to this one (PeekMessage with PM_QS_SENDMESSAGE handles only those) */
+void pump_sent(void)
+{
+    typedef BOOL (WINAPI *peek_t)(void *, HWND, UINT, UINT, UINT);
+    static peek_t peek;
+    if (!peek) peek = fn<peek_t>("user32", "PeekMessageW");
+    struct { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; } msg;
+    peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */ | 0x00400000 /* PM_QS_SENDMESSAGE */);
+}
 /* a request and its reply; an STA thread runs calls into its apartment while it waits */
 HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, Hdr *rh, Rd *rr, TConn **used)
 {
@@ -416,12 +540,18 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
     if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     Apt *a = my_apt;
     if (a && c->c.have == c->c.used) {
+        /* Windows' modal loop: incoming COM calls and messages other threads send to this thread's windows
+         * run while it waits (bug, review 103 F10: a SendMessage to the waiting STA deadlocked). A sent
+         * message wakes the apartment's eventfd too (tt_thread_wake). */
+        tt_thread *me = tt_current();
+        if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
         for (;;) {
             pollfd pf[2] = { { c->c.fd, POLLIN, 0 }, { a->efd, POLLIN, 0 } };
             if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-            if (pf[1].revents) drain(a);
+            if (pf[1].revents) { drain(a); pump_sent(); }
             if (pf[0].revents) break;
         }
+        if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
     }
     if (!read_msg(c->c, rh, rr)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     if (used) *used = c;
@@ -530,7 +660,7 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
         for (ProxyItf *p : m->itfs) if (p->iid == iid) { mgr_addref(m); *out = p; return S_OK; }
     }
     const Iface *d = lookup(iid);
-    if (!d) return E_NOINTERFACE;
+    if (!d || !d->proxyable) return E_NOINTERFACE;   /* i386: a method's argument size is unknown */
     Wr w; msg_start(w);
     Hdr h; Rd r;
     HRESULT hr = rpc(m->pid, w, M_QI, m->oid, iid, 0, 0, &h, &r, nullptr);
@@ -566,23 +696,36 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     *pop = 0;
     if (idx >= d->nmethods) return (uintptr_t)RPC_S_PROCNUM_OUT_OF_RANGE_;
     const Method &m = d->m[idx];
-    if (m.stack) *pop = m.stack;
+    *pop = m.stack;   /* described or not (review 103 F2); the vtable has no slot whose size is unknown */
     if (!m.ok) return (uintptr_t)E_NOTIMPL;
     if (TT_64 && fregs) for (uint16_t i = 0; i < m.n; i++) if (m.p[i].fp && m.p[i].off <= 24) memcpy(args + m.p[i].off, &fregs[m.p[i].off / 8], 8);
     Ctx c; c.frame = args; c.m = &m; c.client = true;
-    Wr w; msg_start(w);
+    Wr w;
+    TConns *tc = tconns_here();
+    bool own_buf = !tc->buf_busy;   /* the thread's buffer, not a fresh one per call (a nested call makes its own) */
+    if (own_buf) { tc->buf_busy = true; w.b.swap(tc->buf); }
+    msg_start(w);
     w.peer = self->mgr->pid;
-    for (uint16_t i = 0; i < m.n; i++) {
+    std::vector<ObjRef> exported;
+    w.exported = &exported;
+    HRESULT err = S_OK;
+    for (uint16_t i = 0; i < m.n && err >= 0; i++) {
         const Param &p = m.p[i];
         uint8_t *slot = args + p.off;
         bool pointer = p.t->kind == K_PTR || p.t->kind == K_CARRAY;
-        if (pointer && !*(void **)slot && !p.t->unique) return (uintptr_t)RPC_X_NULL_REF_POINTER_;
+        bool ref = pointer || (p.in && (p.t->kind == K_WSTR || p.t->kind == K_CSTR));
+        if (ref && !*(void **)slot && !p.t->unique) { err = RPC_X_NULL_REF_POINTER_; break; }
         if (p.in) put(w, p.t, p.indirect ? *(void **)slot : slot, c);
         else if (pointer || p.t->kind == K_DISPPARAMS) w.v<uint8_t>(*(void **)slot != nullptr);
-        if (w.err < 0) return (uintptr_t)w.err;
+        err = w.err;
     }
     Hdr h; Rd r; r.peer = self->mgr->pid;
-    HRESULT st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, nullptr);
+    HRESULT st = err;
+    if (err < 0)   /* never sent: the references of our objects exported for it go again (review 103 F11) */
+        for (const ObjRef &ref : exported) unexport_ref(ref, self->mgr->pid);
+    else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, nullptr);
+    if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
+    if (err < 0) return (uintptr_t)(intptr_t)err;
     if (st < 0) {
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
             const Param &p = m.p[i];
@@ -624,7 +767,7 @@ __attribute__((cdecl, used)) uint32_t tt_orpc_proxy_call32(uint32_t idx, uint8_t
 {
     uint32_t n = 4;
     uint32_t r = (uint32_t)proxy_call(idx, args, nullptr, &n);
-    *pop = n ? n : 4;
+    *pop = n ? n : 4;   /* 0 does not occur: an interface with such a slot gets no proxy (lookup) */
     return r;
 }
 #endif
@@ -649,10 +792,17 @@ void exec_call(void *arg)
     Rd &r = *j.in;
     r.peer = j.client;
     std::vector<void *> indirect;
+    /* the element count each conformant array was allocated with (bug, review 103 F4: the callee and the
+     * reply used size_is while the allocation had the count the message claimed) */
+    uint32_t cbuf[32];
+    std::vector<uint32_t> cvec;
+    uint32_t *cnt = m.n <= 32 ? cbuf : (cvec.resize(m.n), cvec.data());
+    memset(cnt, 0, sizeof *cnt * m.n);
     for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
         const Param &p = m.p[i];
         uint8_t *slot = frame + p.off;
         if (p.in) {
+            if (p.t->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) memcpy(&cnt[i], r.p + 1, 4);   /* present, count */
             if (p.indirect) { void *s = tt_heap_alloc(p.t->mem, true); *(void **)slot = s; indirect.push_back(s); get(r, p.t, s, c); }
             else get(r, p.t, slot, c);
         } else if (p.t->kind == K_PTR) {
@@ -661,16 +811,29 @@ void exec_call(void *arg)
             *(uint8_t *)slot = r.v<uint8_t>();   /* present: allocated below, once every count is known */
         }
     }
+    /* every [in] array holds exactly as many elements as its size_is says, now that all counts are known */
     for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
+        const Param &p = m.p[i];
+        if (p.in && p.t->kind == K_CARRAY && *(void **)(frame + p.off) && cnt[i] != eval(p.t->size_is, c)) r.err = (HRESULT)0x800706F7;
+    }
+    for (uint16_t i = 0; i < m.n; i++) {   /* all of them: the presence byte must not stay in the slot on an error */
         const Param &p = m.p[i];
         if (p.in || p.t->kind != K_CARRAY) continue;
         uint8_t *slot = frame + p.off;
         bool present = *(uint8_t *)slot;
         *(void **)slot = nullptr;
-        if (!present) continue;
+        if (!present || r.err < 0) continue;
         uint32_t n = eval(p.t->size_is, c);
-        if ((uint64_t)n * p.t->sub->mem > (256u << 20)) { r.err = (HRESULT)0x800706F7; break; }
+        if ((uint64_t)n * p.t->sub->mem > (256u << 20)) { r.err = (HRESULT)0x800706F7; continue; }
         *(void **)slot = tt_heap_alloc((size_t)n * p.t->sub->mem + 1, true);
+        cnt[i] = n;
+    }
+    /* reference pointers and strings are never null (the client's proxy refuses them): a message that says
+     * otherwise must not hand the callee a null it will write through */
+    for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
+        const Param &p = m.p[i];
+        uint8_t k = p.t->kind;
+        if (!p.indirect && !p.t->unique && (k == K_PTR || k == K_CARRAY || k == K_WSTR || k == K_CSTR) && !*(void **)(frame + p.off)) r.err = (HRESULT)0x800706F7;
     }
     Wr &w = *j.out;
     w.peer = j.client;
@@ -686,7 +849,8 @@ void exec_call(void *arg)
             if (!p.out || !ptr) continue;
             if (p.t->kind == K_PTR) put(w, p.t->sub, ptr, c);
             else if (p.t->kind == K_CARRAY) {
-                uint32_t n = eval(p.t->size_is, c);
+                uint32_t n = eval(p.t->size_is, c);   /* the callee may have changed the count: never past the allocation */
+                if (n > cnt[i]) n = cnt[i];
                 w.v(n);
                 for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
             }
@@ -706,8 +870,7 @@ void exec_call(void *arg)
         if (p.t->kind == K_CARRAY && !p.in) {
             void *ptr = *(void **)slot;
             if (ptr) {
-                uint32_t n = eval(p.t->size_is, c);
-                for (uint32_t k = 0; k < n; k++) release(p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem);
+                for (uint32_t k = 0; k < cnt[i]; k++) release(p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem);
                 tt_heap_free(ptr);
             }
             continue;
@@ -739,8 +902,7 @@ struct QiJob { Export *e; GUID iid; HRESULT hr; };
 void qi_job(void *a)
 {
     QiJob &q = *(QiJob *)a;
-    tt::ScopedLock l(exp_lock);
-    export_itf_locked(q.e, q.iid, &q.hr);
+    export_itf_add(q.e, q.iid, &q.hr);
 }
 
 void serve(Conn &c, DWORD client)
@@ -757,7 +919,7 @@ void serve(Conn &c, DWORD client)
             const ExportItf *x = nullptr;
             if (e) for (ExportItf *i : e->itfs) if (i->iid == h.iid) x = i;
             long apt = e ? e->apt : 0;
-            if (e) e->total++;   /* kept for the call */
+            if (e) hold_locked(e);   /* kept for the call */
             pthread_mutex_unlock(&exp_lock);
             bool replied = false;
             if (x) {
@@ -770,13 +932,13 @@ void serve(Conn &c, DWORD client)
                 if (st < 0) msg_start(w);
                 send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
             }
-            if (e) {
-                pthread_mutex_lock(&exp_lock);
-                if (--e->total <= 0) unexport_locked(e); else pthread_mutex_unlock(&exp_lock);
-            }
+            if (e) { pthread_mutex_lock(&exp_lock); unhold_locked(e); }
             break;
         }
         case M_RELEASE: {   /* method: the process whose references go (0: marshal data), aux: how many */
+            /* bug (review 103 F11): the count was unchecked (INT_MIN, negative releases) and any peer could
+             * drop another client's references: only its own or those of marshal data */
+            if (!h.aux || h.aux > 65535 || (h.method && h.method != client)) break;
             pthread_mutex_lock(&exp_lock);
             Export *e = find_export_locked(h.oid);
             if (e) adjust_locked(e, h.method, -(int32_t)h.aux); else pthread_mutex_unlock(&exp_lock);
@@ -790,7 +952,8 @@ void serve(Conn &c, DWORD client)
                 int32_t &u = refs_of(e, 0);
                 if (u <= 0) { pthread_mutex_unlock(&exp_lock); st = CO_E_OBJNOTCONNECTED_; }
                 else { u--; refs_of(e, client)++; pthread_mutex_unlock(&exp_lock); watch_client(client); }
-            } else adjust_locked(e, h.method, (int32_t)h.aux);
+            } else if (!h.aux || h.aux > 65535 || e->total > INT32_MAX - 65536) { pthread_mutex_unlock(&exp_lock); st = E_INVALIDARG; }
+            else adjust_locked(e, h.method, (int32_t)h.aux);
             send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st);
             break;
         }
@@ -799,14 +962,14 @@ void serve(Conn &c, DWORD client)
             Export *e = find_export_locked(h.oid);
             if (!e) { pthread_mutex_unlock(&exp_lock); st = CO_E_OBJNOTCONNECTED_; }
             else {
-                e->total++;
+                hold_locked(e);
                 long apt = e->apt;
                 pthread_mutex_unlock(&exp_lock);
                 QiJob q{ e, h.iid, S_OK };
                 HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
                 st = hr < 0 ? hr : q.hr;
                 pthread_mutex_lock(&exp_lock);
-                if (--e->total <= 0) unexport_locked(e); else pthread_mutex_unlock(&exp_lock);
+                unhold_locked(e);
             }
             send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st < 0 ? st : S_OK);
             break;
@@ -865,26 +1028,47 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     if (apt < 0) apt = 0;
     if (apt > 0 && apt == tt_com_apartment()) sta_here();
     pthread_mutex_lock(&exp_lock);
-    if (!exports) { exports = new std::unordered_map<uint64_t, Export *>; by_identity = new std::unordered_map<tt::IUnknown *, uint64_t>; }
+    if (!exports) {
+        exports = new std::unordered_map<uint64_t, Export *>; by_identity = new std::unordered_map<tt::IUnknown *, uint64_t>;
+        uint64_t r = 0;
+        if (getrandom(&r, sizeof r, 0) != sizeof r) r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
+        next_oid = (r & ~(1ull << 63)) | 1;   /* bug (review 103 F11): 1 in every process */
+    }
     Export *e = nullptr;
     auto it = by_identity->find(id);
     if (it != by_identity->end()) { e = (*exports)[it->second]; id->Release(); }
     else {
-        e = new Export{ next_oid++, id, apt, {}, {}, 0 };   /* keeps the identity's reference */
+        e = new Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
+        if (!next_oid) next_oid = 1;
         (*exports)[e->oid] = e; (*by_identity)[id] = e->oid;
     }
+    hold_locked(e);
+    pthread_mutex_unlock(&exp_lock);
     HRESULT hr = S_OK;
-    if (!export_itf_locked(e, iid, &hr)) {
-        if (!e->total) { unexport_locked(e); return hr; }
-        pthread_mutex_unlock(&exp_lock);
-        return hr;
-    }
-    out->pid = (DWORD)getpid(); out->oid = e->oid;
-    if (!dest) out->flags = REF_UNCLAIMED;
-    adjust_locked(e, dest, 1);
-    return S_OK;
+    bool ok = export_itf_add(e, iid, &hr);
+    pthread_mutex_lock(&exp_lock);
+    if (ok && !e->disconnected) {
+        out->pid = (DWORD)getpid(); out->oid = e->oid;
+        if (!dest) out->flags = REF_UNCLAIMED;
+        refs_of(e, dest)++; e->total++;
+    } else if (ok) hr = RPC_E_DISCONNECTED_;
+    unhold_locked(e);
+    if (ok && hr >= 0) watch_client(dest);
+    return hr;
 }
 
+void orpc::unexport_ref(const ObjRef &ref, DWORD dest)
+{
+    if (ref.pid != (DWORD)getpid() || (ref.flags & REF_NOREF)) return;
+    pthread_mutex_lock(&exp_lock);
+    Export *e = find_export_locked(ref.oid);
+    if (e) adjust_locked(e, (ref.flags & REF_UNCLAIMED) ? 0 : dest, -1); else pthread_mutex_unlock(&exp_lock);
+}
+
+namespace {
+struct OwnQi { tt::IUnknown *u; GUID iid; void **out; HRESULT hr; };
+void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; q.hr = q.u->QueryInterface(q.iid, q.out); }
+}
 HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
 {
     *out = nullptr;
@@ -892,9 +1076,19 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
         pthread_mutex_lock(&exp_lock);
         Export *e = find_export_locked(ref.oid);
         if (!e) { pthread_mutex_unlock(&exp_lock); return CO_E_OBJNOTCONNECTED_; }
-        HRESULT hr = e->identity->QueryInterface(iid, out);
-        if (ref.flags & (REF_NOREF | REF_TABLE)) { pthread_mutex_unlock(&exp_lock); return hr; }
-        adjust_locked(e, (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid(), -1);
+        hold_locked(e);
+        OwnQi q{ e->identity, iid, out, E_NOINTERFACE };
+        pthread_mutex_unlock(&exp_lock);
+        /* bug (review 103 F7): QueryInterface ran under exp_lock, on this thread whatever the object's
+         * apartment: now outside the lock, in its apartment */
+        HRESULT hr = run_in(e->apt, own_qi, &q);
+        if (hr >= 0) hr = q.hr;
+        pthread_mutex_lock(&exp_lock);
+        if (!(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
+            int32_t &r = refs_of(e, (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid());
+            if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
+        }
+        unhold_locked(e);
         return hr;
     }
     ProxyMgr *m;
@@ -915,9 +1109,17 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
         HRESULT hr = (ref.flags & REF_TABLE) ? rpc(ref.pid, w, M_ADDREF, ref.oid, iid, (DWORD)getpid(), 1, &h, &r, nullptr)
                                              : rpc(ref.pid, w, M_CLAIM, ref.oid, iid, 0, 0, &h, &r, nullptr);
         if (hr < 0) {
-            tt::ScopedLock l(prox_lock);
-            for (size_t i = 0; i < proxies.size(); i++) if (proxies[i] == m) proxies.erase(proxies.begin() + (long)i);
-            delete m;
+            /* bug (review 103 F11): deleted even when another thread had found and AddRef'd it meanwhile */
+            bool last = false;
+            {
+                tt::ScopedLock l(prox_lock);
+                if (__atomic_load_n(&m->refs, __ATOMIC_ACQUIRE) == 1) {
+                    last = true;
+                    for (size_t i = 0; i < proxies.size(); i++) if (proxies[i] == m) { proxies.erase(proxies.begin() + (long)i); break; }
+                }
+            }
+            if (last) { pthread_mutex_destroy(&m->lock); delete m; }
+            else mgr_release(m);
             return hr;
         }
     } else if (!fresh && !(ref.flags & (REF_NOREF | REF_TABLE)))   /* we hold one already: give the new one back */
@@ -998,16 +1200,18 @@ TT_GUID(CLSID_ShellWindows_, 0x9BA05972, 0xF6A8, 0x11CF, 0xA4, 0x42, 0x00, 0xA0,
 
 void orpc::publish_class(const GUID &clsid, bool on)
 {
+    if (!com_ok()) return;
     std::string p = class_path(clsid) + "." + std::to_string(getpid());
     if (!on) { unlink(p.c_str()); return; }
     if (!ensure_server()) return;
-    int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd >= 0) { futimens(fd, nullptr); close(fd); }
+    int fd = create_file(p.c_str());   /* new: its time orders the registrations */
+    if (fd >= 0) close(fd);
 }
 
 extern __thread bool tt_spawn_deelevate;
 HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
+    if (!com_ok()) return CO_E_SERVER_EXEC_FAILURE_;   /* no private directory to meet servers in */
     std::string cp = class_path(clsid);
     HRESULT hr;
     if (ask_running(clsid, iid, out, &hr)) return hr;
@@ -1022,7 +1226,7 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     }
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
-    int lfd = open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int lfd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lfd >= 0) flock(lfd, LOCK_EX);
     if (ask_running(clsid, iid, out, &hr)) { if (lfd >= 0) close(lfd); return hr; }   /* another client started it meanwhile */
     size_t n = tt_wcslen(cmd);
@@ -1065,26 +1269,51 @@ void orpc::apartment_ended(long apt)
         for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts.erase(apts.begin() + (long)i); break; }
     }
     if (!a) return;
-    /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED */
-    for (;;) {
-        pthread_mutex_lock(&exp_lock);
-        Export *hit = nullptr;
-        if (exports) for (auto &kv : *exports) if (kv.second->apt == apt) hit = kv.second;
-        if (!hit) { pthread_mutex_unlock(&exp_lock); break; }
-        exports->erase(hit->oid); by_identity->erase(hit->identity);
-        pthread_mutex_unlock(&exp_lock);
-        drop_export_now(hit);
-    }
+    /* the queued calls fail with RPC_E_DISCONNECTED: they never run */
     pthread_mutex_lock(&a->lock);
     a->dead = true;
     pthread_cond_broadcast(&a->cond);
     pthread_mutex_unlock(&a->lock);
+    /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
+     * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
+    std::vector<Export *> gone;
+    pthread_mutex_lock(&exp_lock);
+    if (exports)
+        for (auto it = exports->begin(); it != exports->end();) {
+            Export *e = it->second;
+            if (e->apt != apt) { ++it; continue; }
+            by_identity->erase(e->identity);
+            it = exports->erase(it);
+            e->disconnected = true;
+            gone.push_back(e);
+        }
+    pthread_mutex_unlock(&exp_lock);
+    for (Export *e : gone) {   /* released here, on the apartment's thread, as Windows does */
+        for (ExportItf *x : e->itfs) { x->itf->Release(); x->itf = nullptr; }
+        e->identity->Release(); e->identity = nullptr;
+    }
+    pthread_mutex_lock(&exp_lock);
+    std::vector<Export *> unheld;
+    for (Export *e : gone) { e->released = true; if (!e->holds) unheld.push_back(e); }
+    pthread_mutex_unlock(&exp_lock);
+    for (Export *e : unheld) free_export(e);
     fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
-    my_apt = nullptr;   /* the record stays allocated: a dispatcher may still look at it */
+    my_apt = nullptr;
+    /* the record and its eventfd go once no dispatcher uses them (bug, review 103 F11: every STA that
+     * exported something leaked both) */
+    pthread_mutex_lock(&a->lock);
+    while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE)) pthread_cond_wait(&a->cond, &a->lock);
+    pthread_mutex_unlock(&a->lock);
+    tt_thread *me = tt_current();
+    while (me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST)) sched_yield();   /* a SendMessage waking it (rpc) */
+    close(a->efd);
+    pthread_mutex_destroy(&a->lock);
+    pthread_cond_destroy(&a->cond);
+    delete a;
 }
 
 void orpc::prepare_apartment(void) { sta_here(); }
-const char *orpc::com_directory(void) { return com_dir(); }
+const char *orpc::com_directory(void) { return com_ok() ? com_dir() : nullptr; }
 
 /* the class object exported for the apartment that registered it */
 HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out)
@@ -1098,6 +1327,6 @@ HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, lon
 /* process exit: our publications and socket go */
 void tt_orpc_exit(void)
 {
-    if (!__atomic_load_n(&server_started, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&server_started, __ATOMIC_ACQUIRE) || !com_ok()) return;
     unlink(sock_path((DWORD)getpid()).c_str());
 }
