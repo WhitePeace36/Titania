@@ -1279,11 +1279,36 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
     return m == base;
 }
 
+/* the part of a PE file the loader reads: up to the end of the headers or of the last section's raw data,
+ * whichever is further; the whole file when its headers cannot be read (map_pe's checks then reject it) */
+static off_t pe_mapped_length(int fd, off_t size)
+{
+    uint8_t h[4096];
+    ssize_t n = pread(fd, h, sizeof h, 0);
+    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return size;
+    uint32_t pe; memcpy(&pe, h + 0x3c, 4);
+    if ((uint64_t)pe + 24 > (uint64_t)n || memcmp(h + pe, "PE\0\0", 4)) return size;
+    uint16_t nsec, optsz; memcpy(&nsec, h + pe + 6, 2); memcpy(&optsz, h + pe + 20, 2);
+    uint64_t sec = (uint64_t)pe + 24 + optsz;
+    if (sec + 40ull * nsec > (uint64_t)n || (uint64_t)pe + 24 + 64 > (uint64_t)n) return size;
+    uint32_t hdrs; memcpy(&hdrs, h + pe + 24 + 60, 4);   /* SizeOfHeaders: the same offset in PE32 and PE32+ */
+    uint64_t end = hdrs > sec + 40ull * nsec ? hdrs : sec + 40ull * nsec;
+    for (unsigned i = 0; i < nsec; i++) {
+        uint32_t raw, ptr; memcpy(&raw, h + sec + 40 * i + 16, 4); memcpy(&ptr, h + sec + 40 * i + 20, 4);
+        if (raw && (uint64_t)ptr + raw > end) end = (uint64_t)ptr + raw;
+    }
+    end = (end + 0xFFF) & ~0xFFFull;
+    return end < (uint64_t)size ? (off_t)end : size;
+}
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
     struct stat st; fstat(fd, &st);
+    /* only the headers and the sections' raw data are mapped, not data appended after them (an installer's
+     * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
+     * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
+    st.st_size = pe_mapped_length(fd, st.st_size);
     uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
     close(fd);
     if (file == MAP_FAILED) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
