@@ -286,9 +286,9 @@ static WINAPI BOOL tt_CryptUnprotectMemory(void *p, DWORD n, DWORD flags) { retu
 /* WinVerifyTrust checks a PE file's embedded signature: the image hash (the file without its
  * checksum, its security directory entry and the signature) against the digest in the signed
  * SpcIndirectDataContent, the signer's messageDigest attribute against that content, and the
- * signature over the authenticated attributes. The chain to a trusted root is checked against
- * the host's CA store but not enforced: the roots Windows uses for code signing are mostly not
- * in Linux CA bundles. CryptQueryObject and CryptMsgGetParam expose the signature the way
+ * signature over the authenticated attributes, then the signer's chain for code signing against
+ * the Root store (with the Microsoft Root Program through automatic root update; see verify_pe).
+ * Timestamps are not evaluated: the chain is judged at the current time, validity periods aside. CryptQueryObject and CryptMsgGetParam expose the signature the way
  * programs read the publisher (signer info, certificates). */
 namespace {
 /* a PKCS #7 signature as OpenSSL reads it (the Authenticode checks below) */
@@ -605,15 +605,22 @@ long chain_verdict(const std::vector<unsigned char> &sig)
         typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
         typedef void (WINAPI *free_t)(const void *);
         if (const CERT_CONTEXT *signer = ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci)) {
+            /* code signing usage, as the Authenticode provider asks: a Microsoft Root Program root restricted
+             * to other usages does not anchor a code signature */
+            static const char *const cs_oid[] = { "1.3.6.1.5.5.7.3.3" };
             struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
+            para.RequestedUsage.Usage.cUsageIdentifier = 1; para.RequestedUsage.Usage.rgpszUsageIdentifier = (char **)cs_oid;
             const void *chain = nullptr;
             if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, nullptr, store, &para, 0, nullptr, &chain) && chain) {
                 struct TS { DWORD e, i; };
                 struct CC { DWORD cbSize; TS ts; };
                 DWORD e = ((const CC *)chain)->ts.e;
-                if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
+                if (e & 0x4000000 /* CERT_TRUST_IS_EXPLICIT_DISTRUST */) bad = 0x800B0111;   /* TRUST_E_EXPLICIT_DISTRUST */
+                else if (e & 0x8 /* CERT_TRUST_IS_NOT_SIGNATURE_VALID (weak hashes too) */) bad = 0x80096004;   /* TRUST_E_CERT_SIGNATURE */
+                else if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
                 else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = 0x800B0109; /* CERT_E_UNTRUSTEDROOT */
                 else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = 0x800B010A;
+                else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = 0x800B0110;   /* CERT_E_WRONG_USAGE */
                 ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
             }
             cert_free(signer);
@@ -638,12 +645,13 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
     else if (!file_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
-    /* the chain against the Root store. Packages and cabinets (DECISION 18): a chain that ends in a
-     * self-signed certificate the Root store does not hold is CERT_E_UNTRUSTEDROOT, one that reaches no
-     * root (an issuer left out of the signature and not in the stores: a partial chain) CERT_E_CHAINING,
-     * as on Windows (Wine's wintrust tests: CERT_E_CHAINING for such a signature). PE images: reported,
-     * not enforced (see above). */
-    if (!r && root_store && (is_cfb(f) || is_cab(f))) r = chain_verdict(sig);
+    /* the chain against the Root store, for every format as on Windows (DECISION 18 for packages and
+     * cabinets, topic 101 for PE images): a chain that ends in a self-signed certificate the Root store
+     * does not hold is CERT_E_UNTRUSTEDROOT, one that reaches no root (an issuer left out of the
+     * signature and not in the stores: a partial chain) CERT_E_CHAINING (Wine's wintrust tests: the
+     * same for such a signature). The Root store covers the Microsoft Root Program through automatic
+     * root update (crypt_chain.cpp), so honest third-party signatures anchor as they do on Windows. */
+    if (!r && root_store) r = chain_verdict(sig);
     if (!r && signer && tt_debug) {
         X509_STORE *trust = X509_STORE_new();
         void *root = system_store_open("Root");

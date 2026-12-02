@@ -271,7 +271,14 @@ int main(int argc, char **argv)
     MultiByteToWideChar(CP_UTF8, 0, argv[3], -1, unsigned_, MAX_PATH);
     if (argc > 4) MultiByteToWideChar(CP_UTF8, 0, argv[4], -1, want, 256);
 
+    /* topic 101 bug: a PE image whose chain ends in a self-signed certificate that is not in the Root store was
+     * ERROR_SUCCESS (the chain was reported, not enforced); Windows says CERT_E_UNTRUSTEDROOT. The throwaway signer
+     * is trusted for the rest of the checks and removed at the end. */
     LONG r = verify(signed_);
+    CHECK(r == CERT_E_UNTRUSTEDROOT, "signed file, signer not trusted: %#lx", r);
+    PCCERT_CONTEXT trusted = trust_test_signer(signed_);
+    CHECK(trusted != NULL, "the test signer added to the Root store (%lu)", GetLastError());
+    r = verify(signed_);
     CHECK(r == ERROR_SUCCESS, "signed file: %#lx", r);
     r = verify(tampered);
     CHECK(r == TRUST_E_BAD_DIGEST, "tampered file: %#lx", r);
@@ -283,6 +290,9 @@ int main(int argc, char **argv)
     DWORD enc, content, format; HCERTSTORE st = NULL; HCRYPTMSG msg = NULL;
     CHECK(!CryptQueryObject(CERT_QUERY_OBJECT_FILE, unsigned_, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY, 0,
                             &enc, &content, &format, &st, &msg, NULL), "unsigned file has no embedded signature");
+    if (trusted) CHECK(CertDeleteCertificateFromStore(trusted), "the test signer removed from the Root store");
+    r = verify(signed_);
+    CHECK(r == CERT_E_UNTRUSTEDROOT, "signer removed from Root again: %#lx", r);
     if (!fails) printf("AUTHENTICODE OK\n");
     return fails != 0;
 }
