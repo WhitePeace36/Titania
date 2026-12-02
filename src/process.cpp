@@ -1711,9 +1711,9 @@ static bool ldso_lock_held(pid_t tid)
 static int ldso_locks_check(struct dl_phdr_info *, size_t, void *arg)
 {
     pid_t me = (pid_t)syscall(SYS_gettid);
-    int n = 0;
-    for (int i = 0; i < nldso_locks; i++) n += ldso_locks[i]->__data.__owner == me;
-    *(int *)arg = n;
+    int *r = (int *)arg;   /* [0] how many of them are ours, [1] the index of the first */
+    r[0] = 0;
+    for (int i = 0; i < nldso_locks; i++) if (ldso_locks[i]->__data.__owner == me && !r[0]++) r[1] = i;
     return 1;
 }
 static void ldso_locks_init(void)
@@ -1728,12 +1728,26 @@ static void ldso_locks_init(void)
         if (!memcmp((const void *)p, &fresh, sizeof fresh)) ldso_locks[nldso_locks++] = (pthread_mutex_t *)p;
     /* (every position is looked at, also inside a match: a field that happens to read 1 in front of a lock makes
      * a false match that overlaps the real one; skipping past it lost i386's load lock) */
-    int mine = -1;
-    dl_iterate_phdr(ldso_locks_check, &mine);
-    if (mine < 1) {
-        if (nldso_locks) tt_log("the dynamic linker's locks were not recognised (%d candidates, %d held in dl_iterate_phdr): a thread may be suspended holding one\n", nldso_locks, mine);
+    int mine[2] = { -1, -1 };
+    dl_iterate_phdr(ldso_locks_check, mine);
+    if (mine[0] < 1) {
+        if (nldso_locks) tt_log("the dynamic linker's locks were not recognised (%d candidates, %d held in dl_iterate_phdr): a thread may be suspended holding one\n", nldso_locks, mine[0]);
         nldso_locks = 0;
+        return;
     }
+    /* The load lock, the one dlopen holds, is right in front of that write lock (_dl_load_lock, then
+     * _dl_load_write_lock in every glibc since 2.3). Held by another thread right now (an LD_PRELOAD's or a
+     * driver's dlopen), it did not read as fresh: taken by its place then, a recursive mutex with an owner.
+     * (Review 100 F5: only the write lock was validated, and a load lock held at startup left N4 off for dlopen.) */
+    pthread_mutex_t *load = (pthread_mutex_t *)((uintptr_t)ldso_locks[mine[1]] - sizeof(pthread_mutex_t));
+    bool have = false;
+    for (int i = 0; i < nldso_locks; i++) have |= ldso_locks[i] == load;
+    if (!have && mine[0] == 1 && (uintptr_t)load >= (uintptr_t)g && nldso_locks < (int)(sizeof ldso_locks / sizeof ldso_locks[0])
+        && load->__data.__kind == fresh.__data.__kind && load->__data.__owner) {
+        ldso_locks[nldso_locks++] = load;
+        have = true;
+    }
+    if (!have) tt_log("the dynamic linker's load lock was not found in front of its write lock: a thread inside dlopen may be suspended holding it\n");
 }
 /* Is the unwinder's frame lookup free of locks? libgcc 13 and later keep registered frames (a JIT's, Mesa's LLVM)
  * in a lock-free table; older ones take object_mutex there, and a handler that interrupts its holder would wait
@@ -2077,8 +2091,12 @@ static bool call_before(const uint8_t *ra)
  * frames and past it: the first frame after that run is the caller. A constructor that itself calls dlopen
  * (the lock is recursive) gives the inner call's return; still under the lock there, the stop is not taken
  * (tt_susp_ret_stop) and the next request walks again from the constructor. A frame without unwind information
- * (a constructor in hand-written code) ends the walk without a slot: the suspender then keeps asking. */
-struct dl_walk { uintptr_t pc, ra, *slot; bool started, in_run, sigframe; int frames; };
+ * (a constructor in hand-written code) ends the walk without a slot: the suspender then keeps asking.
+ * Interrupted inside libc (a constructor's malloc or printf, or dl_iterate_phdr itself), the first run may be
+ * only that libc call: without an ld.so frame in it (dlopen's run has _dl_open and _dl_init) its return is
+ * patched only for a function of the vetted table, like any libc return (libc_only, fn). (Review 100 F6: the
+ * return of any libc function was patched, vfork's and a ymm0-returning one's included.) */
+struct dl_walk { uintptr_t pc, ra, *slot; bool started, in_run, sigframe; int frames; bool first_run, run_ldso, libc_only; uintptr_t fn; };
 static _Unwind_Reason_Code dl_frame(struct _Unwind_Context *uc, void *arg)
 {
     dl_walk *w = (dl_walk *)arg;
@@ -2092,8 +2110,15 @@ static _Unwind_Reason_Code dl_frame(struct _Unwind_Context *uc, void *arg)
         _Unwind_GetIPInfo(uc, &before);
         if (before) { w->sigframe = true; return _URC_END_OF_STACK; }
     }
-    if (pc_inside_libc(ip) || in_ranges(ldso_text, nldso_text, ip)) { w->in_run = true; return _URC_NO_REASON; }
+    bool ldso = in_ranges(ldso_text, nldso_text, ip);
+    if (ldso || pc_inside_libc(ip)) {
+        if (!w->in_run && ip == w->pc) w->first_run = true;
+        w->in_run = true; w->run_ldso |= ldso;
+        if (!ldso) w->fn = (uintptr_t)_Unwind_GetRegionStart(uc);
+        return _URC_NO_REASON;
+    }
     if (!w->in_run) return _URC_NO_REASON;
+    w->libc_only = w->first_run && !w->run_ldso;
     w->ra = ip;
     w->slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;
     return _URC_END_OF_STACK;
@@ -2118,9 +2143,10 @@ static void suspend_at_return(void *uc, bool dl)
         tt_unwind_guard = &jb;
         if (susp_ret_slot && (uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) state = 1;
         else if (dl) {
-            dl_walk d = { pc, 0, NULL, false, false, false, 0 };
+            dl_walk d = { pc, 0, NULL, false, false, false, 0, false, false, false, 0 };
             _Unwind_Backtrace(dl_frame, &d);
-            w.sigframe = d.sigframe; w.slot = d.slot; w.ra = d.ra; w.fn = 1;   /* (any function: no table for these) */
+            w.sigframe = d.sigframe; w.slot = d.slot; w.ra = d.ra;
+            w.fn = d.libc_only ? d.fn : 1;   /* (1: dlopen's or dl_iterate_phdr's return, no table for these) */
             if (!w.sigframe && w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
                 && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(nostop, nnostop, w.ra)
                 && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
@@ -2140,7 +2166,7 @@ static void suspend_at_return(void *uc, bool dl)
     tt_unwind_guard = NULL;
     if (state == 1) return;
     susp_ret_slot = NULL; susp_ret_addr = 0;   /* none, or left behind by a call that never returned */
-    if (state != 2 || (!dl && !ret_admitted(w.fn))) return;
+    if (state != 2 || (!(dl && w.fn == 1) && !ret_admitted(w.fn))) return;
     susp_ret_addr = w.ra; susp_ret_slot = w.slot;
     *w.slot = (uintptr_t)tt_susp_ret_tramp;
 }
@@ -2197,8 +2223,10 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         int saved_errno = errno;
         /* (holding a dynamic-linker lock, the return from a libc call is no place to stop: the constructor that made
          * the call goes on under the lock. The return from the dlopen is.) */
-        suspend_at_return(ucv, nldso_locks && ldso_lock_held(t->tid));
+        bool dl = nldso_locks && ldso_lock_held(t->tid);
+        suspend_at_return(ucv, dl);
         errno = saved_errno;
+        __atomic_store_n(&t->susp_dl, dl, __ATOMIC_RELAXED);
         __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
@@ -2379,7 +2407,7 @@ static bool suspend_signal(tt_thread *t)
     return syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0;
 }
 /* wait: until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after
- * 30 us (after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread
+ * 30 us (holding a dynamic-linker lock 200 us; after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread
  * inside one of Titania's no-suspend regions stops when it leaves it; if it stays for 250 ms after it saw the
  * request (blocking I/O under a lock) the suspender goes on: it runs none of the program's code until it stops
  * itself. start: when it was signalled; seen: 0, or since when to count those 250 ms (process shutdown). */
@@ -2390,8 +2418,10 @@ static void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t se
         uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
         uint64_t now = tt_monotonic_100ns();
         if (st == 3) {
-            /* (woken at once when it stops at the return from the libc call it was in) */
-            struct timespec nap = { 0, now - start > 2500000 ? 1000000 : 30000 };
+            /* (woken at once when it stops at the return from the libc call it was in) A thread holding a
+             * dynamic-linker lock is in a library load (tens of ms): asked every 30 us, its walk to the dlopen
+             * return slowed the load down (review 100 F7), so it is asked again after 200 us. */
+            struct timespec nap = { 0, now - start > 2500000 ? 1000000 : __atomic_load_n(&t->susp_dl, __ATOMIC_RELAXED) ? 200000 : 30000 };
             futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &nap);
             if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0) break;
             uint32_t busy = 3;
