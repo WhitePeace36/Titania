@@ -701,6 +701,31 @@ static void test_schema_cache(void)
     SysFreeString(ns); SysFreeString(other);
 }
 
+/* documents created and freed on several threads at once (the wrapper registry was updated
+ * without the lock in CoCreateInstance - bug) */
+static DWORD WINAPI create_thread(void *arg)
+{
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    for (int i = 0; i < 2000; i++) {
+        IXMLDOMDocument2 *d = NULL;
+        if (CoCreateInstance(&CLSID_FreeThreadedDOMDocument60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument2, (void **)&d) != S_OK || !d) { InterlockedIncrement((LONG *)arg); continue; }
+        BSTR x = SysAllocString(L"<a><b/></a>"); VARIANT_BOOL ok;
+        if (IXMLDOMDocument2_loadXML(d, x, &ok) != S_OK) InterlockedIncrement((LONG *)arg);
+        SysFreeString(x);
+        IXMLDOMDocument2_Release(d);
+    }
+    CoUninitialize();
+    return 0;
+}
+static void test_threads(void)
+{
+    LONG errors = 0; HANDLE th[4];
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, create_thread, &errors, 0, NULL);
+    WaitForMultipleObjects(4, th, TRUE, INFINITE);
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    CHECK(errors == 0);
+}
+
 int main(int argc, char **argv)
 {
     CoInitialize(NULL);
@@ -857,6 +882,7 @@ int main(int argc, char **argv)
     test_xslt();
     test_xml_decl();
     test_schema_cache();
+    test_threads();
     if (argc > 1) test_xmlhttp(argv[1]); else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");

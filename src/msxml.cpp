@@ -1916,7 +1916,8 @@ HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
 
 template <int V, bool FT> HRESULT create_document(const GUID &iid, void **out)
 {
-    Document *d = new Document();
+    Document *d;
+    { LOCK; d = new Document(); }   /* the constructor registers the wrapper */
     d->set_version(V, FT);
     HRESULT hr = d->QueryInterface(iid, out);
     d->Release();
@@ -2022,7 +2023,8 @@ struct XslProcessor final : IXSLProcessor {
         HRESULT hr;
         if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) hr = s.punkVal->QueryInterface(IID_Node, (void **)&n);
         else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
-            Document *d = new Document();
+            Document *d;
+            { LOCK; d = new Document(); }
             VARIANT_BOOL ok = VARIANT_FALSE;
             hr = d->load(s, &ok);
             if (hr == S_OK) { n = d; d->AddRef(); }
@@ -2354,11 +2356,11 @@ template <int V> HRESULT create_schema_cache(const GUID &iid, void **out)
 /* for msxml_http.cpp: responseXML and request bodies */
 HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, IDispatch **out)
 {
+    tt::ScopedLock lock_(msx::msx_lock);
     msx::Document *d = new msx::Document();
     d->set_version(3, false);
     VARIANT_BOOL ok;
-    HRESULT hr;
-    { tt::ScopedLock lock_(msx::msx_lock); hr = d->parse(bytes, false, &ok); }
+    HRESULT hr = d->parse(bytes, false, &ok);
     *out = d;
     return hr;
 }
