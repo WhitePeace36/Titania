@@ -483,7 +483,32 @@ static void test_sections(void)
     DWORD w; WriteFile(f, "file data", 9, &w, NULL);
     sz.QuadPart = 0x2000;
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, &sz, PAGE_READONLY, SEC_COMMIT, f) == (NTSTATUS)0xC0000040);    /* STATUS_SECTION_TOO_BIG */
-    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE, f) == (NTSTATUS)0xC00000BB);    /* images: the loader's */
+    /* SEC_IMAGE of a file that is no image: STATUS_INVALID_IMAGE_NOT_MZ (bug, review 75 F4: every SEC_IMAGE section
+     * was STATUS_NOT_SUPPORTED while CreateFileMapping(SEC_IMAGE) worked) */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE, f) == (NTSTATUS)0xC000012F);
+    sz.QuadPart = 0x1000;
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, &sz, PAGE_READONLY, SEC_IMAGE, NULL) == ST_INVALID_PARAMETER);   /* an image needs a file */
+    {   /* this program's file: a view laid out as an image, not at its preferred base (the module is there) */
+        WCHAR self_path[MAX_PATH];
+        GetModuleFileNameW(NULL, self_path, MAX_PATH);
+        HANDLE sf = CreateFileW(self_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE is = NULL;
+        CHECK(pNtCreateSection(&is, SECTION_MAP_READ | SECTION_QUERY, NULL, NULL, PAGE_READONLY, SEC_IMAGE, sf) == 0 && is);
+        CloseHandle(sf);
+        void *iv = NULL; SIZE_T ivs = 0;
+        BYTE *mod = (BYTE *)GetModuleHandleW(NULL);
+        IMAGE_NT_HEADERS *mnt = (IMAGE_NT_HEADERS *)(mod + ((IMAGE_DOS_HEADER *)mod)->e_lfanew);
+        CHECK(pNtMapViewOfSection(is, self, &iv, 0, 0, NULL, &ivs, 1, 0, PAGE_READONLY) == (NTSTATUS)0x40000003);   /* STATUS_IMAGE_NOT_AT_BASE */
+        CHECK(iv && iv != mod && ivs == ((mnt->OptionalHeader.SizeOfImage + 0xFFF) & ~0xFFFu));
+        if (iv) {
+            MEMORY_BASIC_INFORMATION imbi;
+            CHECK(((IMAGE_DOS_HEADER *)iv)->e_magic == IMAGE_DOS_SIGNATURE);
+            CHECK(VirtualQuery(iv, &imbi, sizeof imbi) && imbi.Type == MEM_IMAGE && imbi.AllocationBase == iv);
+            CHECK(pNtUnmapViewOfSection(self, iv) == 0);
+            CHECK(pNtUnmapViewOfSection(self, iv) == (NTSTATUS)0xC0000019);   /* STATUS_NOT_MAPPED_VIEW: gone */
+        }
+        CloseHandle(is);
+    }
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, (HANDLE)0xdead0) == ST_INVALID_HANDLE);
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0);
     v = NULL; vs = 0;

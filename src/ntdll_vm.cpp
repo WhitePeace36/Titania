@@ -9,7 +9,8 @@
  *              CreateFileMapping2/FromApp/NumaW, VirtualAlloc2(FromApp) with address
  *              requirements (range and alignment), VirtualLock/VirtualUnlock (mlock)
  *   ntdll      NtAllocateVirtualMemoryEx, NtLock/UnlockVirtualMemory, NtFlushVirtualMemory
- * SEC_IMAGE sections are not made here: the loader maps PE images itself.
+ * SEC_IMAGE sections are kernel32's CreateFileMapping(SEC_IMAGE) image views (file.cpp): private copies laid
+ * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
 #include <errno.h>
@@ -33,7 +34,8 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_ACCESS
     ST_CONFLICTING_ADDRESSES = (NTSTATUS)0xC0000018, ST_NOT_MAPPED_VIEW = (NTSTATUS)0xC0000019, ST_INVALID_VIEW_SIZE = (NTSTATUS)0xC000001F,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
     ST_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, ST_SECTION_TOO_BIG = (NTSTATUS)0xC0000040, ST_INVALID_PAGE_PROTECTION = (NTSTATUS)0xC0000045,
-    ST_SECTION_PROTECTION = (NTSTATUS)0xC000004E, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB, ST_NOT_SAME_DEVICE = (NTSTATUS)0xC00000D4,
+    ST_SECTION_PROTECTION = (NTSTATUS)0xC000004E, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB,
+    ST_INVALID_IMAGE_FORMAT = (NTSTATUS)0xC000007B, ST_INVALID_IMAGE_NOT_MZ = (NTSTATUS)0xC000012F, ST_IMAGE_NOT_AT_BASE = (NTSTATUS)0x40000003, ST_NOT_SAME_DEVICE = (NTSTATUS)0xC00000D4,
     ST_INVALID_PARAMETER_2 = (NTSTATUS)0xC00000F0, ST_INVALID_PARAMETER_3 = (NTSTATUS)0xC00000F1, ST_INVALID_PARAMETER_4 = (NTSTATUS)0xC00000F2, ST_INVALID_PARAMETER_5 = (NTSTATUS)0xC00000F3, ST_INVALID_PARAMETER_6 = (NTSTATUS)0xC00000F4, ST_INVALID_PARAMETER_8 = (NTSTATUS)0xC00000F6,
     ST_MAPPED_FILE_SIZE_ZERO = (NTSTATUS)0xC000011E, ST_INVALID_ADDRESS = (NTSTATUS)0xC0000141, ST_MAPPED_ALIGNMENT = (NTSTATUS)0xC0000220,
     ST_WORKING_SET_QUOTA = (NTSTATUS)0xC00000A1, ST_NOT_LOCKED = (NTSTATUS)0xC000002A, ST_NOT_MAPPED_DATA = (NTSTATUS)0xC0000088;
@@ -279,15 +281,23 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     API(mv, "kernel32", MapViewOfFileEx, void *(WINAPI *MapViewOfFileEx_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *));
     KeepLastError keep;
     void *p = mv(sec, access, (DWORD)(offset >> 32), (DWORD)offset, n, *base);
-    if (!p) return from_error(tt_get_last_error());
+    if (!p) { DWORD e = tt_get_last_error(); return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(e); }
     *base = p; *size = page_up(n);
+    if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base: STATUS_IMAGE_NOT_AT_BASE */
+        const uint8_t *b = (const uint8_t *)p;
+        uint32_t pe; memcpy(&pe, b + 0x3C, 4);
+        uint16_t magic; memcpy(&magic, b + pe + 24, 2);
+        uint64_t ib = 0;
+        if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8); else { uint32_t v; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
+        if (ib != (uint64_t)(uintptr_t)p) return ST_IMAGE_NOT_AT_BASE;
+    }
     return ST_SUCCESS;
 }
 NTSTATUS unmap_view(HANDLE process, void *addr)
 {
     if (NTSTATUS st = process_status(process)) return st;
     MBI m;
-    if (!addr || !query(addr, &m) || m.Type != MEM_MAPPED_) return ST_NOT_MAPPED_VIEW;
+    if (!addr || !query(addr, &m) || (m.Type != MEM_MAPPED_ && m.Type != MEM_IMAGE_)) return ST_NOT_MAPPED_VIEW;   /* SEC_IMAGE views too */
     API(uv, "kernel32", UnmapViewOfFile, BOOL (WINAPI *UnmapViewOfFile_t)(const void *));
     KeepLastError keep;
     return uv(m.AllocationBase) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
@@ -332,8 +342,28 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return ST_INVALID_PARAMETER_6;
-    if (attrs & SEC_IMAGE) return ST_NOT_SUPPORTED;   /* the loader maps images */
     if (!valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+    if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file.cpp) */
+        if (!file) return ST_INVALID_PARAMETER;
+        tt::Ref f = tt::handle(file, 0);
+        if (!f) return ST_INVALID_HANDLE;
+        if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+        std::u16string in;
+        if (NTSTATUS st = tt_nt_object_name(oa, in, false)) return st;
+        API(cfmi, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
+        KeepLastError keep;
+        SA isa = { sizeof isa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) };
+        HANDLE h = cfmi(file, &isa, prot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str());
+        if (!h) {
+            DWORD e = tt_get_last_error();
+            if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return from_error(e);
+            char mz[2] = {};
+            return pread(f->u.file.fd, mz, 2, 0) == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ;
+        }
+        tt_handle_set_access(h, tt_section_access(access));
+        *out = h;
+        return ST_SUCCESS;
+    }
     uint64_t size = max ? (uint64_t)max->QuadPart : 0;
     if (max && max->QuadPart < 0) return ST_INVALID_PARAMETER;
     if (file) {
