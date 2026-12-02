@@ -698,7 +698,6 @@ kwin_cleanup() {
     for _d in $KWIN_DIRS; do case "$_d" in */tmp.*) rm -rf -- "$_d" ;; esac; done
 }
 trap kwin_cleanup EXIT
-trap 'exit 130' INT TERM
 ran_wayland=
 # an existing session (e.g. Plasma) is used unless a private compositor was requested
 if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then
