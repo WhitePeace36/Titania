@@ -35,7 +35,7 @@ COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
            $(shell pkg-config --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
-CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
+CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON)
 LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
 # dlopen (without it at run time audio uses the null endpoint)

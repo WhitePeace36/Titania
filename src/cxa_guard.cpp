@@ -1,0 +1,82 @@
+/*
+ * Guards for function-local statics with a dynamic initialiser (Itanium C++ ABI
+ * __cxa_guard_acquire/release/abort), used instead of libstdc++'s.
+ *
+ *  - The compiler checks byte 0 of the 64-bit guard inline (an acquire load); these functions
+ *    run only until the static is initialised.
+ *  - The 32-bit word at offset 4 is a futex: 0, or the initialising thread's tid with bit 31
+ *    set once another thread waits. Waiters sleep on it (private futex) until release/abort.
+ *  - A thread that re-enters the initialisation of the same static (the initialiser calls back
+ *    into its own function, or a signal handler on that thread needs the static) would wait for
+ *    itself forever with libstdc++'s guard. Here it writes a message and aborts.
+ *  - Only syscalls (gettid, futex, write): usable from signal handlers and native threads.
+ *  - The initialising thread holds a lock others wait for: it is in a no-suspend region from acquire to
+ *    release (titania.h), so SuspendThread/TerminateThread never park it there while the suspender (a GC, a
+ *    profiler) then needs the same static. A waiter sleeps as a blocked thread (tt_ns_blocked).
+ *  - fork() while another thread initialises: the child waits forever on that static (as with libstdc++);
+ *    the runtime's fork children only exec.
+ * Hidden visibility: the runtime's own statics bind here; host C++ libraries (and libstdc++
+ * itself) keep libstdc++'s guards, so no guard object is used by both implementations.
+ */
+#include <stdint.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include "titania.h"
+
+namespace {
+constexpr uint32_t WAITERS = 0x80000000u;
+inline uint8_t *done_byte(void *g) { return (uint8_t *)g; }
+inline uint32_t *word(void *g) { return (uint32_t *)g + 1; }
+inline uint32_t self_tid() { return (uint32_t)syscall(SYS_gettid); }
+inline void futex_wait(uint32_t *w, uint32_t v) { syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0); }
+inline void futex_wake_all(uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0); }
+void unlock(void *g)
+{
+    if (__atomic_exchange_n(word(g), 0u, __ATOMIC_RELEASE) & WAITERS) futex_wake_all(word(g));
+}
+}
+
+extern "C" {
+__attribute__((visibility("hidden"))) int __cxa_guard_acquire(int64_t *guard)
+{
+    void *g = guard;
+    if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) return 0;
+    uint32_t self = self_tid();
+    for (;;) {
+        uint32_t cur = 0;
+        if (__atomic_compare_exchange_n(word(g), &cur, self, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+            /* another thread may have finished between the check above and the lock */
+            if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) { unlock(g); return 0; }
+            tt_nosuspend_enter();   /* left in release/abort */
+            return 1;
+        }
+        if ((cur & ~WAITERS) == self) {
+            static const char msg[] = "titania: recursive initialisation of a function-local static (it waits for itself)\n";
+            (void)!write(2, msg, sizeof msg - 1);
+            abort();
+        }
+        if (!(cur & WAITERS) && !__atomic_compare_exchange_n(word(g), &cur, cur | WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            continue;   /* the owner finished or another waiter set the bit: look again */
+        /* as a contended region mutex (tt_mutex_lock_ns): the wait is a region of its own, so a waiter that
+         * holds nothing else is stopped in the kernel and one that holds a region (a mutex, an outer static it
+         * initialises) stops only when it leaves that */
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        futex_wait(word(g), cur | WAITERS);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+        if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) return 0;
+    }
+}
+
+__attribute__((visibility("hidden"))) void __cxa_guard_release(int64_t *guard)
+{
+    __atomic_store_n(done_byte(guard), (uint8_t)1, __ATOMIC_RELEASE);
+    unlock(guard);
+    tt_nosuspend_leave();
+}
+
+/* only an initialiser that throws calls this (never with -fno-exceptions): the next caller retries */
+__attribute__((visibility("hidden"))) void __cxa_guard_abort(int64_t *guard) { unlock(guard); tt_nosuspend_leave(); }
+}

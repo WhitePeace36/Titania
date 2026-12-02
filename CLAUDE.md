@@ -33,8 +33,10 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
   See `include/com.h`. Register classes with `tt::Com<>` and `TT_COM_CLASS`.
 - Use the helpers in `include/titania.h`: `tt::ScopedLock`, `tt::Ref` (kernel objects),
   `tt::U8`/`tt::U16` (string conversion).
-- Function-local statics are not thread-safe (`-fno-threadsafe-statics`): initialise lazily
-  with atomics or at a well-defined point.
+- Function-local statics are thread-safe (guards: `src/cxa_guard.cpp`). Compute a cached value in its
+  initialiser (`static const T v = make();`), never assign it later. No dynamically initialised static in
+  signal handlers or what they call (`constinit`/constant data or init at startup), and none in an `ms_abi`
+  hot path that has no other SysV call (the guard's slow path costs the xmm6-15 spill there).
 
 ## Exports and loader
 - `TT_EXPORTS("dll", tag, TT_X(fn), ...)`. Ordinal-only exports are named `"#N"`.
