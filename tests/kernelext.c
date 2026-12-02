@@ -2925,6 +2925,39 @@ static void test_compression_fsctl(void)
     CloseHandle(d);
 }
 
+/* GetTempFileName(unique 0) from 16 threads at once: every name is different (bug C2: the name counter was a plain
+ * "++" on a static, so two threads could take the same number and both be handed the same file) */
+#define TMPRACE_THREADS 16
+#define TMPRACE_CALLS 64
+static HANDLE tmprace_go; static char tmprace_dir[MAX_PATH];
+static UINT tmprace_ids[TMPRACE_THREADS][TMPRACE_CALLS];
+static DWORD WINAPI tmprace_thread(void *arg)
+{
+    UINT *ids = arg; char name[MAX_PATH];
+    WaitForSingleObject(tmprace_go, INFINITE);
+    for (int i = 0; i < TMPRACE_CALLS; i++) { ids[i] = GetTempFileNameA(tmprace_dir, "trc", 0, name); DeleteFileA(name); }
+    return 0;
+}
+static void test_tempfile_race(void)
+{
+    GetTempPathA(MAX_PATH, tmprace_dir);
+    tmprace_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE th[TMPRACE_THREADS];
+    for (int t = 0; t < TMPRACE_THREADS; t++) th[t] = CreateThread(NULL, 0, tmprace_thread, tmprace_ids[t], 0, NULL);
+    Sleep(50); SetEvent(tmprace_go);
+    WaitForMultipleObjects(TMPRACE_THREADS, th, TRUE, INFINITE);
+    for (int t = 0; t < TMPRACE_THREADS; t++) CloseHandle(th[t]);
+    CloseHandle(tmprace_go);
+    int zero = 0, dup = 0;
+    for (int a = 0; a < TMPRACE_THREADS * TMPRACE_CALLS; a++) {
+        UINT x = tmprace_ids[a / TMPRACE_CALLS][a % TMPRACE_CALLS];
+        if (!x) zero++;
+        for (int b = a + 1; b < TMPRACE_THREADS * TMPRACE_CALLS; b++) dup += x == tmprace_ids[b / TMPRACE_CALLS][b % TMPRACE_CALLS];
+    }
+    CHECK(zero == 0);
+    CHECK(dup == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
@@ -2944,6 +2977,7 @@ int main(int argc, char **argv)
     /* tests/run_tests.sh: TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 kernelext.exe tick-suspend, =600000@3000 tick-resume */
     if (argc > 1 && !strcmp(argv[1], "tick-suspend")) { test_tick_suspend(0); if (!fails) printf("KERNELEXT TICK SUSPEND OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-resume")) { test_tick_suspend(1); if (!fails) printf("KERNELEXT TICK RESUME OK\n"); return fails; }
+    test_tempfile_race();
     /* one process heap: CRT, HeapAlloc, LocalAlloc and CoTaskMemAlloc memory can be mixed */
     void *p = HeapAlloc(GetProcessHeap(), 0, 100); free(p);
     p = malloc(77); CHECK(HeapSize(GetProcessHeap(), 0, p) == 77 && _msize(p) == 77); CHECK(HeapFree(GetProcessHeap(), 0, p));
