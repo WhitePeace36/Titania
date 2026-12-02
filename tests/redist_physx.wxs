@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- tests/vcredist.sh: a stand-in for NVIDIA's PhysX System Software package (entry physx of src/redist.cpp), built
+     by msitools' wixl and signed by tests/authenticode_pkg.py: the loaders in Program Files\NVIDIA Corporation\PhysX\Common,
+     a directory the package appends to the system Path, as the real one does. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{7A0C2E51-3B6D-4E8F-9A1B-2C3D4E5F6071}" Name="Titania PhysX Test" Language="1033" Version="9.14.702"
+           Manufacturer="Titania" UpgradeCode="{7A0C2E51-3B6D-4E8F-9A1B-2C3D4E5F6AAA}">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" Comments="Titania test package" />
+    <Media Id="1" Cabinet="physx.cab" EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="D_NVIDIA" Name="NVIDIA Corporation">
+          <Directory Id="D_PHYSX" Name="PhysX">
+            <Directory Id="D_COMMON" Name="Common">
+              <Component Id="CLoader" Guid="{7A0C2E51-3B6D-4E8F-9A1B-2C3D4E5FC001}">
+                <File Id="loader" Name="PhysXLoader.dll" Source="physx_fake.dll" KeyPath="yes" />
+                <Environment Id="EPath" Name="PATH" Value="[D_COMMON]" Action="set" Part="last" System="yes" Permanent="no" />
+              </Component>
+              <Component Id="CLoader64" Guid="{7A0C2E51-3B6D-4E8F-9A1B-2C3D4E5FC002}">
+                <File Id="loader64" Name="PhysXLoader64.dll" Source="physx_fake.dll" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="CLoader" /><ComponentRef Id="CLoader64" />
+    </Feature>
+  </Product>
+</Wix>

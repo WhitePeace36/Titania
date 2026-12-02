@@ -15,6 +15,8 @@ images). Usage: authenticode_pkg.py OUTDIR. Writes into OUTDIR:
   pkg_dag.msi         storages that share children (2^40 paths), signed over a wrong digest
   pkg_partial.msi, pkg_partial.cab  signed by a leaf whose issuer (a throwaway test root) is not in the signature
   pkg_partial_root.cer  that issuer (DER), for the Root store
+authenticode_pkg.py --sign-msi IN.msi OUT.msi [--ca DIR] [--subject /O=../CN=..] signs an existing package (one built by
+msitools' wixl, for tests/vcredist.sh) with the plain signature: its tree is read (read_cfb) and written again.
 The compound file writer is minimal (512-byte sectors, each storage's entries chained as right siblings in
 directory order): what Titania's reader needs. Certificates: a throwaway self-signed signer (authenticode_sign.py)."""
 import hashlib
@@ -174,6 +176,63 @@ def write_cfb(root):
     return bytes(out)
 
 
+def read_cfb(d):
+    """the tree of a compound file (streams' data and storages' children; names, CLSIDs, states and times kept)"""
+    ss, mss = 1 << struct.unpack_from("<H", d, 30)[0], 1 << struct.unpack_from("<H", d, 32)[0]
+    nfat, dirst, _, cutoff, minifat0, _, dif, ndif = struct.unpack_from("<8I", d, 44)
+    difat = list(struct.unpack_from("<109I", d, 76))
+    for _ in range(ndif):
+        v = struct.unpack_from("<%dI" % (ss // 4), d, (dif + 1) * ss)
+        difat += v[:-1]
+        dif = v[-1]
+    fat = []
+    for s in difat[:nfat]:
+        fat += struct.unpack_from("<%dI" % (ss // 4), d, (s + 1) * ss)
+
+    def chain(s, table, limit):
+        out = []
+        while s < 0xFFFFFFFA and len(out) < limit:
+            out.append(s)
+            s = table[s]
+        return out
+
+    def big(s):
+        return b"".join(d[(x + 1) * ss:(x + 2) * ss] for x in chain(s, fat, len(fat)))
+    dr = big(dirst)
+    ents = [dr[i:i + 128] for i in range(0, len(dr) - 127, 128)]
+    mini = big(struct.unpack_from("<I", ents[0], 116)[0])
+    mf = big(minifat0) if minifat0 < 0xFFFFFFFA else b""
+    minifat = list(struct.unpack("<%dI" % (len(mf) // 4), mf))
+
+    def node(i):
+        e = ents[i]
+        nl = struct.unpack_from("<H", e, 64)[0]
+        name = e[:max(nl - 2, 0)].decode("utf-16le", "surrogatepass")
+        typ, start, size = e[66], struct.unpack_from("<I", e, 116)[0], struct.unpack_from("<Q", e, 120)[0]
+        if typ == 2:
+            data = b"".join(mini[x * mss:(x + 1) * mss] for x in chain(start, minifat, len(minifat))) if size < cutoff else big(start)
+            return Node(name, data=data[:size], state=struct.unpack_from("<I", e, 96)[0], times=e[100:116])
+        kids = []
+
+        def walk(j):
+            if j >= len(ents) or j == 0xFFFFFFFF:
+                return
+            walk(struct.unpack_from("<I", ents[j], 68)[0])
+            kids.append(node(j))
+            walk(struct.unpack_from("<I", ents[j], 72)[0])
+        walk(struct.unpack_from("<I", e, 76)[0])
+        return Node(name, children=kids, clsid=e[80:96], state=struct.unpack_from("<I", e, 96)[0], times=e[100:116])
+    return node(0)
+
+
+def sign_msi(src, dst, ca=None, subject="/CN=Titania Test Signer/O=Titania"):
+    root = read_cfb(open(src, "rb").read())
+    root.children = [c for c in root.children if c.name not in (SIG, SIGEX)]
+    d, _ = digest(root, False)
+    root.children.append(Node(SIG, data=pkcs7(d, ca, subject=subject)))
+    open(dst, "wb").write(write_cfb(root))
+
+
 def package(extended, signed=True, rename=False, tamper=False, ca=None):
     def tree():
         return Node("", children=[
@@ -252,6 +311,11 @@ def dag_package(levels=40):
 
 
 def main():
+    if sys.argv[1] == "--sign-msi":
+        a = sys.argv[2:]
+        opt = {a[i]: a[i + 1] for i in range(2, len(a) - 1, 2)}
+        sign_msi(a[0], a[1], opt.get("--ca"), opt.get("--subject", "/CN=Titania Test Signer/O=Titania"))
+        return
     out = sys.argv[1]
     for name, data in (
             ("pkg_signed.msi", package(True)), ("pkg_plain.msi", package(False)), ("pkg_tampered.msi", package(True, tamper=True)),

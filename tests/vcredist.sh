@@ -229,6 +229,7 @@ for id in vc2005 vc2008 vc2010 vc2012 vc2013; do
 done
 out=$("$R" --list-redist "$P" 2>&1)
 ck "--list-redist: all of them, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 8 ] && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
+ck "--list-redist: all ten, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 10 ] && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
     printf "%s" "$out" | grep -q "^vc2015 .*: not installed$"'
 leg vc2010 "$T/leg5"
 
@@ -476,9 +477,43 @@ for d in nosuchdll.dll msvcr1000.dll mfc.dll msvcp10.dll; do
 done
 unset VCFAKE_DLL
 
+# entries that are not Microsoft's and Windows Installer packages: NVIDIA's PhysX System Software (entry physx), a stand-in
+# package built by wixl (tests/redist_physx.wxs) and signed under the test root as NVIDIA Corporation
+ncache=10
+if command -v wixl >/dev/null 2>&1; then
+    mkdir -p "$T/wixl" && command cp -f "$B/tests/redist_fix/redist_fix.dll" "$T/wixl/physx_fake.dll" &&
+        (cd "$T/wixl" && wixl -o physx.msi "$OLDPWD/tests/redist_physx.wxs") || echo "FAIL: building the PhysX stand-in package"
+    python3 -I tests/authenticode_pkg.py --sign-msi "$T/wixl/physx.msi" "$S/physx.msi" --ca "$T/ca" --subject "/O=NVIDIA Corporation/CN=NVIDIA Corporation"
+    python3 -I tests/authenticode_pkg.py --sign-msi "$T/wixl/physx.msi" "$S/physx_ms.msi" --ca "$T/ca" --subject "/O=Microsoft Corporation/CN=Microsoft Corporation"
+    phx() { env "TITANIA_REDIST_URL_PHYSX_X86=file://$S/$2" TITANIA_REDIST_SHA256_PHYSX_X86=- "$R" --install-redist physx "$1" >"$T/out" 2>&1; }
+    P=$T/phx0; phx "$P" physx_ms.msi; rc=$?
+    ck "physx: a package signed by another vendor (Microsoft) is refused" '[ $rc -ne 0 ] && grep -q "signer is not NVIDIA Corporation" "$T/out" && [ ! -e "$C/physx.x86.msi" ] &&
+        [ ! -d "$P/drive_c/Program Files (x86)/NVIDIA Corporation" ]'
+    P=$T/phx1; phx "$P" physx.msi; rc=$?
+    ck "physx: the package is cached as .msi and installed through msiexec" '[ $rc -eq 0 ] && [ -f "$C/physx.x86.msi" ] && grep -q "x86: installed 9.14.0702" "$T/out" &&
+        [ -f "$P/drive_c/Program Files (x86)/NVIDIA Corporation/PhysX/Common/PhysXLoader.dll" ] && lstate "$P" physx installed || cat "$T/out"'
+    ck "physx: msiexec wrote its log where the entry says" '[ -s "$P/drive_c/windows/temp/redist-physx_x86.log" ]'
+    phx "$P" physx.msi; rc=$?
+    ck "physx: a second run installs nothing" '[ $rc -eq 0 ] && grep -q "x86: 9.14.0702 is already installed" "$T/out"'
+    # the bug: Titania gave every process the fixed PATH C:\windows\system32;C:\windows, so a DLL in a directory an
+    # installer added to the system Path (the Environment table) was not found
+    out=$(TITANIA_VCREDIST=0 runp "$P" redist_load.exe PhysXLoader.dll)
+    ck "a DLL in a directory of the registry's system Path is found" 'printf "%s" "$out" | grep -qi "^LOADED PhysXLoader.dll native C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.PhysXLoader.dll" || printf "%s\n" "$out"'
+    # a program importing PhysXLoader.dll: the foreground install, then the loader finds it through the Path it now has
+    P=$T/phx2; oldp "$P"
+    out=$(TITANIA_REDIST_URL_PHYSX_X86="file://$S/physx.msi" TITANIA_REDIST_SHA256_PHYSX_X86=- runp "$P" redist_physx.exe)
+    ck "physx: an import of PhysXLoader.dll installs it first, then the program runs on it" 'printf "%s" "$out" | grep -qi "^PHYSX IMPORT OK C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.PhysXLoader.dll" &&
+        grep -qi "physxloader.dll is not in this prefix: installing NVIDIA.s PhysX System Software now" "$T/err" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+    ncache=11
+else echo "SKIP: physx package tests: msitools (wixl) not installed"; fi
+# xna40 needs the .NET Framework (an entry of its own, not in this Titania yet): said, nothing downloaded
+out=$(TITANIA_REDIST_URL_XNA40_X86="file://$S/missing.msi" "$R" --install-redist xna40 "$T/xna" 2>&1); rc=$?
+ck "xna40: refused before any download while what it needs is not installed" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "it needs \"dotnet48\"" &&
+    ! printf "%s" "$out" | grep -q downloading && grep -q "^state=failed" "$T/xna/redist-xna40.state"'
+
 # --clean-cache removes the installers too, of every entry
 [ -f "$C/vc_redist.x64.exe" ] || inst "$T/p5"
 out=$("$R" --clean-cache 2>&1); rc=$?
-ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed 10 cached redistributable installers" && [ ! -e "$C" ]'
+ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed $ncache cached redistributable installers" && [ ! -e "$C" ]'
 
 [ $fails -eq 0 ] && echo "VCREDIST OK"
