@@ -17,12 +17,11 @@
  * any more), which composes the targets that show it, on the presenting thread (the device may be
  * single-threaded, as Chromium's is). A Commit composes every target of the device.
  *
- * Composition: offsets, the translation of 2D transforms, rectangle clips (visual clips and
- * IDCompositionRectangleClip objects, without rounded corners), the visual order of AddVisual, all as GPU
- * copies (CopySubresourceRegion) into the target's back buffer. Not done: scaling, rotation and skew
- * (the content stays at the translated position, traced once), opacity below 1 and blending of
- * premultiplied alpha over what is below (copied as it is), effects, animations, 3D transforms. Changes
- * apply when composed (Commit or a present of a swapchain shown), not strictly at the Commit that made them.
+ * Composition (below, "composition"): 2D affine transforms and offsets, rectangle clips (as bounding boxes in
+ * the target; IDCompositionRectangleClip objects without rounded corners), inherited opacity, premultiplied
+ * alpha, the visual order of AddVisual; copies where they suffice, quads drawn otherwise. Not done: 3D
+ * transforms, effects, animations. Changes apply when composed (Commit or a present of a swapchain shown),
+ * not strictly at the Commit that made them.
  * Honest E_NOTIMPL: transform, effect and animation objects, surface factories, CreateSurfaceFromHandle/
  * Hwnd, Scroll; IDCompositionDevice4 and later are not offered (Chromium checks them and goes without).
  */
@@ -226,11 +225,20 @@ std::vector<Hook *> hooks;
 enum { VT_COPY = 64 };            /* entries copied: IDXGISwapChain4's 41, DXVK's destructors and some room */
 thread_local int presenting;      /* a Present inside our hook (DXVK's Present calling Present1) is not composed twice */
 void on_present(void *sc, UINT sync);
+/* every vtable copy ever made and the vtable it copies (never freed: a thread may be inside a call through a
+ * copy while the hook goes); under the lock */
+std::vector<std::pair<void **, void **>> copies;
+/* the swapchain's own vtable, whether hooked or not (a present racing with hook_drop still goes through) */
+void **orig_vtable(void *sc)
+{
+    void **vt = *(void ***)sc;
+    Lock l;
+    for (auto &c : copies) if (c.first == vt) return c.second;
+    return vt;
+}
 HRESULT WINAPI hk_present(void *sc, UINT sync, UINT flags)
 {
-    void **orig = NULL;
-    { Lock l; for (Hook *h : hooks) if (h->sc == sc) orig = h->orig; }
-    if (!orig) return E_FAIL;   /* cannot happen: the copy goes only with the hook */
+    void **orig = orig_vtable(sc);
     presenting++;
     HRESULT hr = ((HRESULT (WINAPI *)(void *, UINT, UINT))orig[SC_Present])(sc, sync, flags);
     presenting--;
@@ -239,9 +247,7 @@ HRESULT WINAPI hk_present(void *sc, UINT sync, UINT flags)
 }
 HRESULT WINAPI hk_present1(void *sc, UINT sync, UINT flags, const void *params)
 {
-    void **orig = NULL;
-    { Lock l; for (Hook *h : hooks) if (h->sc == sc) orig = h->orig; }
-    if (!orig) return E_FAIL;
+    void **orig = orig_vtable(sc);
     presenting++;
     HRESULT hr = ((HRESULT (WINAPI *)(void *, UINT, UINT, const void *))orig[SC_Present1])(sc, sync, flags, params);
     presenting--;
@@ -259,6 +265,7 @@ void hook_add(void *sc)
     h->copy[2 + SC_Present1] = (void *)hk_present1;
     *(void ***)sc = h->copy + 2;
     hooks.push_back(h);
+    copies.push_back({ h->copy + 2, vt });
 }
 void hook_drop(void *sc)
 {
