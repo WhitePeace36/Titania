@@ -775,8 +775,12 @@ void gdi_load()
     gdi.ExtTextOutW = (ExtTextOutW_t)tt_builtin_lookup("gdi32", "ExtTextOutW");
 }
 
-inline unsigned be16(const std::vector<uint8_t> &t, size_t o) { return o + 2 <= t.size() ? (unsigned)t[o] << 8 | t[o + 1] : 0; }
-inline uint32_t be32(const std::vector<uint8_t> &t, size_t o) { return o + 4 <= t.size() ? (uint32_t)be16(t, o) << 16 | be16(t, o + 2) : 0; }
+/* bounds checks that cannot wrap with a 32-bit size_t (offsets from the font reach 2^32) */
+inline bool in_table(const std::vector<uint8_t> &t, size_t o, size_t n) { return o <= t.size() && t.size() - o >= n; }
+inline unsigned be16(const std::vector<uint8_t> &t, size_t o) { return in_table(t, o, 2) ? (unsigned)t[o] << 8 | t[o + 1] : 0; }
+inline uint32_t be32(const std::vector<uint8_t> &t, size_t o) { return in_table(t, o, 4) ? (uint32_t)t[o] << 24 | (uint32_t)t[o + 1] << 16 | (uint32_t)t[o + 2] << 8 | t[o + 3] : 0; }
+/* an offset sum from font data, saturated so that it fails every bounds check instead of wrapping */
+inline size_t off_add(size_t a, size_t b) { return a > SIZE_MAX - b ? SIZE_MAX : a + b; }
 
 /* the cmap subtable GDI's FreeType face would use: Unicode full repertoire, BMP, then symbol */
 void pick_cmap(usp_cache *c)
@@ -785,9 +789,10 @@ void pick_cmap(usp_cache *c)
     if (it == c->tables.end()) return;
     const std::vector<uint8_t> &t = it->second;
     size_t best = 0; int rank = 0;
-    for (unsigned i = 0, n = be16(t, 2); i < n && 4 + i * 8 + 8 <= t.size(); i++) {
+    for (unsigned i = 0, n = be16(t, 2); i < n && in_table(t, 4 + (size_t)i * 8, 8); i++) {
         unsigned plat = be16(t, 4 + i * 8), enc = be16(t, 6 + i * 8);
         size_t off = be32(t, 8 + i * 8);
+        if (!in_table(t, off, 8)) continue;   /* a subtable outside the table */
         unsigned fmt = be16(t, off);
         int r = 0;
         if (fmt == 12 && ((plat == 3 && enc == 10) || plat == 0)) r = 4;
@@ -804,7 +809,10 @@ WORD cmap_raw(usp_cache *c, uint32_t ch)
     const std::vector<uint8_t> &t = it->second;
     size_t s = c->cmap_sub;
     if (c->cmap_fmt == 12) {
-        uint32_t n = be32(t, s + 12), lo = 0, hi = n;
+        uint32_t n = be32(t, s + 12), lo = 0;
+        if (!in_table(t, s, 16)) return 0;
+        n = (uint32_t)std::min<size_t>(n, (t.size() - s - 16) / 12);   /* groups the table really has */
+        uint32_t hi = n;
         while (lo < hi) {
             uint32_t mid = (lo + hi) / 2; size_t g = s + 16 + (size_t)mid * 12;
             uint32_t a = be32(t, g), b = be32(t, g + 4);
@@ -835,6 +843,88 @@ WORD cmap_lookup(usp_cache *c, uint32_t ch)
     WORD g = cmap_raw(c, ch);
     if (!g && c->symbol && ch < 0x100) g = cmap_raw(c, ch | 0xF000);
     return g;
+}
+
+inline ULONG tag_at(const std::vector<uint8_t> &t, size_t o) { return __builtin_bswap32(be32(t, o)); }
+size_t ot_script(const std::vector<uint8_t> &t, ULONG tag)
+{
+    size_t sl = be16(t, 4);
+    if (!sl) return 0;
+    for (unsigned i = 0, n = be16(t, sl); i < n; i++)
+        if (tag_at(t, sl + 2 + i * 6) == tag) { size_t o = be16(t, sl + 2 + i * 6 + 4); return o ? sl + o : 0; }
+    return 0;
+}
+size_t ot_langsys(const std::vector<uint8_t> &t, size_t script, ULONG lang)
+{
+    if (!lang) { size_t d = be16(t, script); return d ? script + d : 0; }
+    for (unsigned i = 0, n = be16(t, script + 2); i < n; i++)
+        if (tag_at(t, script + 4 + i * 6) == lang) { size_t o = be16(t, script + 4 + i * 6 + 4); return o ? script + o : 0; }
+    return 0;
+}
+void add_tag(std::vector<ULONG> &v, ULONG t) { if (std::find(v.begin(), v.end(), t) == v.end()) v.push_back(t); }
+const std::vector<uint8_t> *layout_tables(usp_cache *c, int i)
+{
+    auto it = c->tables.find(i ? TAG('G','P','O','S') : TAG('G','S','U','B'));
+    return it == c->tables.end() || it->second.size() < 10 ? nullptr : &it->second;
+}
+/* a glyph's coverage index (-1: not covered); binary search, formats 1 and 2, counts bounded by the table */
+int coverage_index(const std::vector<uint8_t> &t, size_t cov, unsigned g)
+{
+    unsigned fmt = be16(t, cov), n = be16(t, off_add(cov, 2));
+    size_t room = in_table(t, cov, 4) ? t.size() - cov - 4 : 0;
+    if (fmt == 1) {
+        unsigned lo = 0, hi = (unsigned)std::min<size_t>(n, room / 2);
+        while (lo < hi) {
+            unsigned mid = (lo + hi) / 2, v = be16(t, cov + 4 + (size_t)mid * 2);
+            if (g < v) hi = mid; else if (g > v) lo = mid + 1; else return (int)mid;
+        }
+    } else if (fmt == 2) {
+        unsigned lo = 0, hi = (unsigned)std::min<size_t>(n, room / 6);
+        while (lo < hi) {
+            unsigned mid = (lo + hi) / 2;
+            size_t r = cov + 4 + (size_t)mid * 6;
+            unsigned a = be16(t, r), b = be16(t, r + 2);
+            if (g < a) hi = mid; else if (g > b) lo = mid + 1; else return (int)(be16(t, r + 4) + g - a);
+        }
+    }
+    return -1;
+}
+/* the GSUB lookups (in lookup-list order) of the features `want` for a script and language;
+ * with fallback a script the font lacks uses DFLT, then latn */
+void gsub_lookups(const std::vector<uint8_t> &t, ULONG script, ULONG lang, bool fallback, const ULONG *want, int nwant, std::vector<unsigned> &out)
+{
+    out.clear();
+    size_t so = script ? ot_script(t, script) : 0;
+    if (!so && fallback) so = ot_script(t, TAG('D','F','L','T'));
+    if (!so && fallback) so = ot_script(t, TAG('l','a','t','n'));
+    size_t ls = so ? ot_langsys(t, so, lang) : 0, fl = be16(t, 6);
+    if (!ls || !fl) return;
+    unsigned nfeat = be16(t, fl);
+    auto add = [&](unsigned fi) {
+        if (fi >= nfeat) return;
+        ULONG tag = tag_at(t, fl + 2 + (size_t)fi * 6);
+        if (std::find(want, want + nwant, tag) == want + nwant) return;
+        size_t fo = fl + be16(t, fl + 2 + (size_t)fi * 6 + 4);
+        for (unsigned j = 0, nl = be16(t, fo + 2); j < nl && in_table(t, fo + 4 + (size_t)j * 2, 2); j++) out.push_back(be16(t, fo + 4 + (size_t)j * 2));
+    };
+    unsigned req = be16(t, ls + 2);
+    if (req != 0xFFFF) add(req);
+    for (unsigned i = 0, n = be16(t, ls + 4); i < n && in_table(t, ls + 6 + (size_t)i * 2, 2); i++) add(be16(t, ls + 6 + (size_t)i * 2));
+    std::sort(out.begin(), out.end()); out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+/* f(subtable offset) for the subtables of GSUB lookup li that have `type` (extensions resolved) */
+template <class F> void gsub_subtables(const std::vector<uint8_t> &t, unsigned li, unsigned type, F f)
+{
+    size_t ll = be16(t, 8);
+    if (!ll || li >= be16(t, ll)) return;
+    size_t lo = ll + be16(t, ll + 2 + (size_t)li * 2);
+    unsigned lt = be16(t, lo);
+    for (unsigned s = 0, ns = be16(t, lo + 4); s < ns && in_table(t, lo + 6 + (size_t)s * 2, 2); s++) {
+        size_t st = lo + be16(t, lo + 6 + (size_t)s * 2);
+        unsigned ty = lt;
+        if (ty == 7) { ty = be16(t, st + 2); st = off_add(st, be32(t, st + 4)); }   /* extension */
+        if (ty == type && in_table(t, st, 6) && !f(st)) return;
+    }
 }
 
 #ifdef USP_HB
@@ -1582,28 +1672,6 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
 
 /* ---- OpenType script, language and feature lists (GSUB and GPOS) */
 namespace {
-inline ULONG tag_at(const std::vector<uint8_t> &t, size_t o) { return __builtin_bswap32(be32(t, o)); }
-size_t ot_script(const std::vector<uint8_t> &t, ULONG tag)
-{
-    size_t sl = be16(t, 4);
-    if (!sl) return 0;
-    for (unsigned i = 0, n = be16(t, sl); i < n; i++)
-        if (tag_at(t, sl + 2 + i * 6) == tag) { size_t o = be16(t, sl + 2 + i * 6 + 4); return o ? sl + o : 0; }
-    return 0;
-}
-size_t ot_langsys(const std::vector<uint8_t> &t, size_t script, ULONG lang)
-{
-    if (!lang) { size_t d = be16(t, script); return d ? script + d : 0; }
-    for (unsigned i = 0, n = be16(t, script + 2); i < n; i++)
-        if (tag_at(t, script + 4 + i * 6) == lang) { size_t o = be16(t, script + 4 + i * 6 + 4); return o ? script + o : 0; }
-    return 0;
-}
-void add_tag(std::vector<ULONG> &v, ULONG t) { if (std::find(v.begin(), v.end(), t) == v.end()) v.push_back(t); }
-const std::vector<uint8_t> *layout_tables(usp_cache *c, int i)
-{
-    auto it = c->tables.find(i ? TAG('G','P','O','S') : TAG('G','S','U','B'));
-    return it == c->tables.end() || it->second.size() < 10 ? nullptr : &it->second;
-}
 HRESULT give_tags(const std::vector<ULONG> &v, int max, ULONG *out, int *count)
 {
     if ((int)v.size() > max) { *count = 0; return E_OUTOFMEMORY; }
@@ -1679,42 +1747,25 @@ static WINAPI HRESULT tt_ScriptGetFontAlternateGlyphs(HDC hdc, void **psc, SCRIP
     std::vector<WORD> v(1, glyph);
     if (const std::vector<uint8_t> *tp = layout_tables(c, 0)) {
         const std::vector<uint8_t> &t = *tp;
-        size_t so = ot_script(t, script), ls = so ? ot_langsys(t, so, lang) : 0, fl = be16(t, 6), ll = be16(t, 8);
-        auto coverage = [&](size_t cov, WORD g) -> int {
-            unsigned fmt = be16(t, cov);
-            if (fmt == 1) { for (unsigned i = 0, n = be16(t, cov + 2); i < n; i++) if (be16(t, cov + 4 + i * 2) == g) return (int)i; }
-            else if (fmt == 2)
-                for (unsigned i = 0, n = be16(t, cov + 2); i < n; i++) {
-                    size_t r = cov + 4 + i * 6;
-                    if (g >= be16(t, r) && g <= be16(t, r + 2)) return (int)(be16(t, r + 4) + g - be16(t, r));
-                }
-            return -1;
-        };
-        for (unsigned i = 0, n = ls && fl && ll ? be16(t, ls + 4) : 0; i < n; i++) {
-            unsigned fi = be16(t, ls + 6 + i * 2);
-            if (fi >= be16(t, fl) || tag_at(t, fl + 2 + fi * 6) != feature) continue;
-            size_t fo = fl + be16(t, fl + 2 + fi * 6 + 4);
-            for (unsigned j = 0, nl = be16(t, fo + 2); j < nl; j++) {
-                unsigned li = be16(t, fo + 4 + j * 2);
-                if (li >= be16(t, ll)) continue;
-                size_t lo = ll + be16(t, ll + 2 + li * 2);
-                unsigned type = be16(t, lo);
-                for (unsigned s = 0, ns = be16(t, lo + 4); s < ns; s++) {
-                    size_t st = lo + be16(t, lo + 6 + s * 2);
-                    unsigned ty = type;
-                    if (ty == 7) { ty = be16(t, st + 2); st += be32(t, st + 4); }   /* extension */
-                    int ci = coverage(st + be16(t, st + 2), glyph);
-                    if (ci < 0) continue;
+        std::vector<unsigned> lookups;
+        gsub_lookups(t, script, lang, false, &feature, 1, lookups);
+        auto add = [&](WORD g) { if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); };
+        int budget = 4096;   /* subtables looked at: a hostile font's counts cannot make this loop for minutes */
+        for (unsigned li : lookups)
+            for (unsigned type : { 1u, 3u })
+                gsub_subtables(t, li, type, [&](size_t st) {
+                    if (--budget < 0) return false;
+                    int ci = coverage_index(t, off_add(st, be16(t, st + 2)), glyph);
+                    if (ci < 0) return true;
                     unsigned fmt = be16(t, st);
-                    if (ty == 1 && fmt == 1) { WORD g = (WORD)(glyph + be16(t, st + 4)); if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); }
-                    else if (ty == 1 && fmt == 2) { WORD g = (WORD)be16(t, st + 6 + ci * 2); if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); }
-                    else if (ty == 3 && fmt == 1) {
-                        size_t set = st + be16(t, st + 6 + ci * 2);
-                        for (unsigned a = 0, na = be16(t, set); a < na; a++) { WORD g = (WORD)be16(t, set + 2 + a * 2); if (std::find(v.begin(), v.end(), g) == v.end()) v.push_back(g); }
+                    if (type == 1 && fmt == 1) add((WORD)(glyph + be16(t, st + 4)));
+                    else if (type == 1 && fmt == 2 && (unsigned)ci < be16(t, st + 4)) add((WORD)be16(t, st + 6 + (size_t)ci * 2));
+                    else if (type == 3 && fmt == 1 && (unsigned)ci < be16(t, st + 4)) {
+                        size_t set = st + be16(t, st + 6 + (size_t)ci * 2);
+                        for (unsigned a = 0, na = be16(t, set); a < na && in_table(t, set + 2 + (size_t)a * 2, 2); a++) add((WORD)be16(t, set + 2 + (size_t)a * 2));
                     }
-                }
-            }
-        }
+                    return true;
+                });
     }
     if ((int)v.size() > max) { *count = 0; return E_OUTOFMEMORY; }
     std::copy(v.begin(), v.end(), alts);
@@ -1725,8 +1776,8 @@ static WINAPI HRESULT tt_ScriptSubstituteSingleGlyph(HDC hdc, void **psc, SCRIPT
                                                      LONG param, WORD glyph, WORD *out)
 {
     if (!psc || !out) return E_INVALIDARG;
-    WORD alts[64]; int n = 0;
-    HRESULT hr = tt_ScriptGetFontAlternateGlyphs(hdc, psc, psa, script, lang, feature, glyph, 64, alts, &n);
+    std::vector<WORD> alts(65536); int n = 0;   /* every alternate a glyph can have */
+    HRESULT hr = tt_ScriptGetFontAlternateGlyphs(hdc, psc, psa, script, lang, feature, glyph, (int)alts.size(), alts.data(), &n);
     if (hr != S_OK) return hr;
     *out = param <= 0 || n <= 1 ? glyph : alts[std::min<LONG>(param, n - 1)];
     return S_OK;
