@@ -218,7 +218,9 @@ resolves imports, applies section protections, and handles:
   private mapping of the image file itself (written once at load, so later changes of the file do
   not show through), as Windows backs an image by its file and Wine maps the headers from it:
   `/proc/self/maps` names the file at the image base (EOS Easy Anti-Cheat's Linux module finds the
-  process's executable there). Not when a section starts inside those pages.
+  process's executable there). Not when a section starts inside those pages, not from a `noexec`
+  mount (such a mapping could never become executable for `VirtualProtect`), and not for .NET
+  IL-only images (built in memory).
 - **Module list locking.** Loading, unloading and DllMain run under the (recursive) loader lock.
   Lookups (`GetModuleHandle`, `GetModuleFileName`, `RtlPcToFileHeader`, the SEH unwinder) walk the
   list without it, in read sections that never block (two epoch-flipped reader counters,

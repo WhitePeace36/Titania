@@ -72,7 +72,10 @@ What the bootstrapper's Linux module needs from the process (observed in a live 
 executable of the process in `/proc/self/maps` (Wine maps every image's headers from its file; Titania now does
 too, `docs/ARCHITECTURE.md` "Image headers from the file"; without it: "Failed to get the process' path", launcher
 code 208). A game it starts gets `EAC_LAUNCHERDIR` and, as under Proton (`ntdll/unix/server.c`), writes its Windows
-pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with the switch on only.
+pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with the switch on only. The
+path is fixed (`TMPDIR` does not apply): launcher and game must see the same `/tmp`, so a sandbox that gives each
+process a private `/tmp` breaks the handshake. A game that crashes or is killed leaves its record behind, as under
+Proton; the next process with that pid replaces it.
 `NtQueryInformationProcess` (`ProcessImageFileName`, `ProcessBasicInformation`) describes the process the handle
 names. **Status:** Polygon gets past code 208; the module then forks a child that it traces with ptrace, which
 writes a 5 MB memfd, reads a file header and a link, and then neither execs nor exits (the launcher waits;
