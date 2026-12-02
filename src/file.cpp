@@ -2068,13 +2068,22 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
     ssize_t n = pread(fd, hdr.data(), hdr.size(), 0);
     if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
     uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
-    if (pe > (uint32_t)n - 0x18 - 0x60 || memcmp(&hdr[pe], "PE\0\0", 4)) return false;
+    /* the signature, the file header and the smallest optional header must lie in what was read (review 75 F2:
+     * n - 0x78 underflowed for files of 64-119 bytes, and any e_lfanew passed) */
+    if ((size_t)n < 0x78 || pe > (size_t)n - 0x78 || memcmp(&hdr[pe], "PE\0\0", 4)) return false;
     uint16_t nsec, ohsize, magic;
     memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2); memcpy(&magic, &hdr[pe + 24], 2);
     if (magic != 0x10B && magic != 0x20B) return false;
-    const uint8_t *oh = &hdr[pe + 24];
     l->pe64 = magic == 0x20B;
-    if ((size_t)pe + 24 + ohsize + (size_t)nsec * 40 > (size_t)n || ohsize < (l->pe64 ? 112 : 96)) return false;
+    /* a section table that ends beyond the first 4 KiB (review 75 F4): the headers are read up to its end */
+    size_t need = (size_t)pe + 24 + ohsize + (size_t)nsec * 40;
+    if (need > hdr.size() && n == (ssize_t)hdr.size()) {
+        hdr.assign(need, 0);
+        n = pread(fd, hdr.data(), need, 0);
+        if (n < 0x78) return false;
+    }
+    const uint8_t *oh = &hdr[pe + 24];
+    if (need > (size_t)n || ohsize < (l->pe64 ? 112 : 96)) return false;
     memcpy(&l->align, oh + 32, 4); memcpy(&l->image_size, oh + 56, 4); memcpy(&l->headers, oh + 60, 4);
     if (l->pe64) memcpy(&l->image_base, oh + 24, 8); else { uint32_t b; memcpy(&b, oh + 28, 4); l->image_base = b; }
     if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
@@ -2129,15 +2138,23 @@ void *map_image_view(int fd, void *want, DWORD *err)
     uint32_t nrva; memcpy(&nrva, oh + (l.pe64 ? 108 : 92), 4);
     uint32_t rva = 0, rsz = 0;
     if (nrva > 5 && ohsize >= (l.pe64 ? 112 : 96) + 6 * 8) { memcpy(&rva, oh + (l.pe64 ? 112 : 96) + 5 * 8, 4); memcpy(&rsz, oh + (l.pe64 ? 112 : 96) + 5 * 8 + 4, 4); }
+    /* review 75 F1: offsets in 64 bits (page + entry + 4 wrapped in 32 bits and passed the bound, writing 4 GiB past
+     * the view or just below it); an entry outside the image makes the image invalid, as for the Windows loader */
     if (delta && rva && rsz && rva < size && rsz <= size - rva) {
-        for (uint32_t at = 0; at + 8 <= rsz;) {
+        for (size_t at = 0; at + 8 <= rsz;) {
             uint32_t page, bsz; memcpy(&page, base + rva + at, 4); memcpy(&bsz, base + rva + at + 4, 4);
             if (bsz < 8 || bsz > rsz - at) break;
-            for (uint32_t k = 8; k + 2 <= bsz; k += 2) {
+            for (size_t k = 8; k + 2 <= bsz; k += 2) {
                 uint16_t e; memcpy(&e, base + rva + at + k, 2);
-                uint32_t off = page + (e & 0xFFF);
-                if ((e >> 12) == 3 && off + 4 <= size) { uint32_t v; memcpy(&v, base + off, 4); v += (uint32_t)delta; memcpy(base + off, &v, 4); }
-                else if ((e >> 12) == 10 && off + 8 <= size) { uint64_t v; memcpy(&v, base + off, 8); v += delta; memcpy(base + off, &v, 8); }
+                unsigned type = e >> 12;
+                if (type == 0) continue;   /* IMAGE_REL_BASED_ABSOLUTE: padding */
+                uint64_t off = (uint64_t)page + (e & 0xFFF), width = type == 10 ? 8 : type == 3 ? 4 : 2;
+                if ((type > 3 && type != 10) || off + width > size) {   /* HIGH, LOW, HIGHLOW, DIR64; anything else is invalid */
+                    tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL;
+                }
+                if (type == 3) { uint32_t v; memcpy(&v, base + off, 4); v += (uint32_t)delta; memcpy(base + off, &v, 4); }
+                else if (type == 10) { uint64_t v; memcpy(&v, base + off, 8); v += delta; memcpy(base + off, &v, 8); }
+                else { uint16_t v; memcpy(&v, base + off, 2); v += (uint16_t)(type == 1 ? delta >> 16 : delta); memcpy(base + off, &v, 2); }
             }
             at += bsz;
         }
@@ -2187,8 +2204,10 @@ static WINAPI HANDLE u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWO
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         pe_layout l; std::vector<uint8_t> hdr;
         if (!pe_layout_of(f->u.file.fd, &l, hdr)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
+        int ifd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
+        if (ifd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
-        o->u.mapping.fd = dup(f->u.file.fd); o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
+        o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
         tt_object_created(o, sa);
         tt_set_last_error(0);
         return tt_handle_alloc_sa(o, sa);

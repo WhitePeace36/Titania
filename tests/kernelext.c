@@ -2360,6 +2360,162 @@ static void test_sec_image(void)
     CHECK(CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* a crafted image of this process's architecture for SEC_IMAGE: ImageBase off the 64 KiB granularity (every view is
+ * relocated), nsec sections of a page each from the first page after the headers (returned: 0x1000 for a few
+ * sections); the first (.reloc, 0x1000 bytes of file data) holds the relocation blocks `reloc` and, at 0x800, a
+ * pointer to the second section (ImageBase + first + 0x1000). Written into the open file f. */
+#define PE_BASE ((ULONG_PTR)(sizeof(void *) == 8 ? 0x180001000ull : 0x10001000u))
+static DWORD write_crafted_pe(HANDLE f, const void *reloc, DWORD rsz, int nsec)
+{
+    DWORD hdr = (DWORD)(sizeof(IMAGE_DOS_HEADER) + sizeof(IMAGE_NT_HEADERS) + nsec * sizeof(IMAGE_SECTION_HEADER) + 0x1FF) & ~0x1FFu;
+    DWORD first = (hdr + 0xFFF) & ~0xFFFu;
+    DWORD size = hdr + 0x1000;
+    BYTE *b = calloc(1, size);
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = sizeof *dos;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = sizeof(void *) == 8 ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386;
+    nt->FileHeader.NumberOfSections = (WORD)nsec;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof nt->OptionalHeader;
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
+    nt->OptionalHeader.ImageBase = PE_BASE;
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.MajorSubsystemVersion = 6;
+    nt->OptionalHeader.SizeOfImage = first + 0x1000 * nsec;
+    nt->OptionalHeader.SizeOfHeaders = hdr;
+    nt->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = first;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = rsz;
+    IMAGE_SECTION_HEADER *sh = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nsec; i++) {
+        memcpy(sh[i].Name, i ? ".d" : ".reloc", i ? 2 : 6);
+        sh[i].Misc.VirtualSize = 0x1000;
+        sh[i].VirtualAddress = first + 0x1000 * i;
+        sh[i].SizeOfRawData = i ? 0 : 0x1000;
+        sh[i].PointerToRawData = i ? 0 : hdr;
+        sh[i].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    }
+    memcpy(b + hdr, reloc, rsz);
+    ULONG_PTR target = PE_BASE + first + 0x1000;
+    memcpy(b + hdr + 0x800, &target, sizeof target);
+    DWORD w;
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    SetEndOfFile(f);
+    WriteFile(f, b, size, &w, NULL);
+    free(b);
+    return first;
+}
+/* maps the crafted image in f: the view, or NULL with the error */
+static BYTE *map_crafted(HANDLE f, DWORD *err)
+{
+    *err = 0;
+    SetLastError(0xdeadbeef);
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
+    if (!m) { *err = GetLastError(); return NULL; }
+    SetLastError(0xdeadbeef);
+    BYTE *v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!v) *err = GetLastError();
+    CloseHandle(m);
+    return v;
+}
+
+/* SEC_IMAGE with crafted relocations, headers and truncated files (review 75 F1, F2, F4) */
+static void test_sec_image_crafted(void)
+{
+    char tmp[MAX_PATH], name[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    GetTempFileNameA(tmp, "sic", 0, name);
+    HANDLE f = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    const WORD native = sizeof(void *) == 8 ? IMAGE_REL_BASED_DIR64 : IMAGE_REL_BASED_HIGHLOW;
+    DWORD err;
+    BYTE *v;
+    struct { DWORD page, size; WORD e[2]; } blk;
+
+    /* a valid image: relocated for the view's base */
+    blk.page = 0x1000; blk.size = sizeof blk; blk.e[0] = (WORD)(native << 12 | 0x800); blk.e[1] = 0;
+    write_crafted_pe(f, &blk, sizeof blk, 2);
+    v = map_crafted(f, &err);
+    CHECK(v != NULL && err == 0);
+    if (v) {
+        CHECK(v != (BYTE *)PE_BASE);
+        CHECK(*(BYTE **)(v + 0x1800) == v + 0x2000);
+        CHECK(UnmapViewOfFile(v));
+    }
+
+    /* Bug (review 75 F1): the relocation target was computed in 32 bits: page 0xFFFFF000 + 0xFFC + 4 wrapped to 0,
+     * passed the bounds check, and 4 (8) bytes were written 4 GiB past the view (64-bit) or just below it (32-bit).
+     * An entry outside the image makes the image invalid, as the Windows loader treats it: ERROR_BAD_EXE_FORMAT. */
+    static const WORD types[] = { IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_DIR64 };
+    for (int t = 0; t < 2; t++) {
+        blk.page = 0xFFFFF000; blk.size = sizeof blk; blk.e[0] = (WORD)(types[t] << 12 | 0xFFC); blk.e[1] = 0;
+        write_crafted_pe(f, &blk, sizeof blk, 2);
+        v = map_crafted(f, &err);
+        CHECK(v == NULL && err == ERROR_BAD_EXE_FORMAT);
+        if (v) UnmapViewOfFile(v);
+        /* an entry inside the last page whose value would cross the image's end */
+        blk.page = 0x2000; blk.e[0] = (WORD)(types[t] << 12 | (t ? 0xFFC : 0xFFE));
+        write_crafted_pe(f, &blk, sizeof blk, 2);
+        v = map_crafted(f, &err);
+        CHECK(v == NULL && err == ERROR_BAD_EXE_FORMAT);
+        if (v) UnmapViewOfFile(v);
+    }
+
+    /* Bug (review 75 F4): only the first 4 KiB of the file were read: a section table that ends beyond them
+     * (here 110 sections) made the image ERROR_BAD_EXE_FORMAT; Windows maps it (SizeOfHeaders covers it) */
+    blk.page = 0x1000; blk.size = sizeof blk; blk.e[0] = (WORD)(native << 12 | 0x800); blk.e[1] = 0;
+    blk.page = 0x2000;   /* the headers take two pages */
+    CHECK(write_crafted_pe(f, &blk, sizeof blk, 110) == 0x2000);
+    v = map_crafted(f, &err);
+    CHECK(v != NULL && err == 0);
+    if (v) {
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(v + ((IMAGE_DOS_HEADER *)v)->e_lfanew);
+        CHECK(nt->FileHeader.NumberOfSections == 110 && IMAGE_FIRST_SECTION(nt)[109].VirtualAddress == 0x2000 + 109 * 0x1000);
+        CHECK(*(BYTE **)(v + 0x2800) == v + 0x3000);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(v + 0x2000 + 109 * 0x1000, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == v && mbi.Protect == PAGE_READONLY);
+        CHECK(UnmapViewOfFile(v));
+    }
+
+    /* Bug (review 75 F2): for files of 64-119 bytes the header bound underflowed and any e_lfanew passed: a 64-byte
+     * "MZ" file with e_lfanew 0x7FFFFFFF read 2 GiB past the header buffer. Windows: ERROR_BAD_EXE_FORMAT.
+     * Every length from 0 to 512 bytes, with e_lfanew far out, at the end, and with a truncated PE header at it. */
+    BYTE buf[512];
+    unsigned seed = 75;
+    for (DWORD len = 0; len <= sizeof buf; len++) {
+        for (int variant = 0; variant < 4; variant++) {
+            for (DWORD i = 0; i < len; i++) { seed = seed * 1103515245u + 12345u; buf[i] = (BYTE)(seed >> 16); }
+            if (len >= 2) { buf[0] = 'M'; buf[1] = 'Z'; }
+            if (len >= 0x40) {
+                DWORD lfanew = variant == 0 ? 0x7FFFFFFF : variant == 1 ? 0xFFFFFFF0 : variant == 2 ? len - 4 : 0x40;
+                memcpy(buf + 0x3C, &lfanew, 4);
+                if (lfanew + 4 <= len) memcpy(buf + lfanew, "PE\0\0", 4);
+                if (variant == 3 && len >= 0x40 + 26) { WORD magic = IMAGE_NT_OPTIONAL_HDR_MAGIC; memcpy(buf + 0x40 + 24, &magic, 2); }
+            }
+            DWORD w;
+            SetFilePointer(f, 0, NULL, FILE_BEGIN);
+            SetEndOfFile(f);
+            if (len) WriteFile(f, buf, len, &w, NULL);
+            SetLastError(0xdeadbeef);
+            HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
+            DWORD e = GetLastError();
+            if (m || (e != ERROR_BAD_EXE_FORMAT && !(len == 0 && e == ERROR_FILE_INVALID))) {
+                printf("  SEC_IMAGE of a %lu-byte file (variant %d): %p, error %lu\n", (unsigned long)len, variant, m, (unsigned long)e);
+                CHECK(!m && e == ERROR_BAD_EXE_FORMAT);
+            }
+            if (m) CloseHandle(m);
+            if (len < 0x40) break;
+        }
+    }
+    CloseHandle(f);
+}
+
 /* VirtualAlloc(MEM_WRITE_WATCH), GetWriteWatch, ResetWriteWatch (the .NET garbage collector).
  * Bug: GetWriteWatch was unresolved: it "succeeded" without touching *count. */
 static int ww_has(void **a, ULONG_PTR n, void *p) { for (ULONG_PTR i = 0; i < n; i++) if (a[i] == p) return 1; return 0; }
@@ -3056,6 +3212,7 @@ int main(int argc, char **argv)
     test_apiset_quirks_wer();
     test_unhandled_filter();
     test_sec_image();
+    test_sec_image_crafted();
     test_write_watch();
     test_compression_fsctl();
 
