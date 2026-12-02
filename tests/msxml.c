@@ -123,6 +123,29 @@ static void test_properties(void)
     CHECK(load_str(d6, x256) == S_OK);
     CHECK(load_str(d6, x257) == S_FALSE && parse_code(d6, NULL) != 0);
     CHECK(load_str(d3, x1500) == S_OK);
+    {   /* deep trees through the recursive paths: xml, deep clone, XPath, import */
+        BSTR t = NULL; IXMLDOMNode *cl = NULL; IXMLDOMNodeList *nl = NULL; LONG cnt = 0;
+        BSTR q = SysAllocString(L"//a");
+        CHECK(IXMLDOMDocument2_get_xml(d3, &t) == S_OK && SysStringLen(t) >= 1500 * 7 - 4); SysFreeString(t);
+        CHECK(IXMLDOMDocument2_cloneNode(d3, VARIANT_TRUE, &cl) == S_OK && cl); if (cl) IXMLDOMNode_Release(cl);
+        CHECK(IXMLDOMDocument2_selectNodes(d3, q, &nl) == S_OK && IXMLDOMNodeList_get_length(nl, &cnt) == S_OK && cnt == 1500);
+        if (nl) IXMLDOMNodeList_Release(nl);
+        SysFreeString(q);
+    }
+    /* malformed input: every truncation and byte flips of a document fail cleanly or load */
+    {
+        static const WCHAR src[] = L"<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY e \"v\">]><r a=\"1\" b='&amp;'><!--c--><![CDATA[x<y]]><?pi d?><s>&e;&#x41;</s></r>";
+        WCHAR buf[sizeof src / sizeof *src];
+        int len = (int)wcslen(src), bad = 0;
+        unsigned seed = 1;
+        for (int i = 0; i < len; i++) { memcpy(buf, src, i * sizeof(WCHAR)); buf[i] = 0; HRESULT h = load_str(d3, buf); bad += h != S_OK && h != S_FALSE; }
+        for (int i = 0; i < 3000; i++) {
+            memcpy(buf, src, sizeof src);
+            for (int k = 0; k < 3; k++) { seed = seed * 1103515245 + 12345; buf[(seed >> 8) % len] = (WCHAR)"<>&;\"'=/!?[]x \x01"[(seed >> 20) % 16]; }
+            HRESULT h = load_str(d3, buf); bad += h != S_OK && h != S_FALSE;
+        }
+        CHECK(bad == 0);
+    }
     CHECK(set_prop(d6, L"MaxElementDepth", vi4(0)) == S_OK && load_str(d6, x1500) == S_OK);
     CHECK(set_prop(d6, L"MaxElementDepth", vi4(2)) == S_OK && load_str(d6, L"<a><b/></a>") == S_OK && load_str(d6, L"<a><b><c/></b></a>") == S_FALSE);
     free(x256); free(x257); free(x1500);
@@ -169,6 +192,8 @@ static void test_validate(void)
     /* validateOnParse (default on): an invalid document does not load */
     CHECK(load_str(d, undeclared) == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE00D);
     CHECK(load_str(d, noattr) == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE020);
+    /* a DOCTYPE naming only an external DTD that cannot be read (a web URL) does not stop the load */
+    CHECK(load_str(d, L"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\"><html><body/></html>") == S_OK);
     /* with it off the document loads and validate() reports the problem */
     CHECK(IXMLDOMDocument2_put_validateOnParse(d, VARIANT_FALSE) == S_OK);
     CHECK(load_str(d, undeclared) == S_OK);

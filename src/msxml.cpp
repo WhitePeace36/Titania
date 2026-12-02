@@ -1695,7 +1695,10 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     }
     xmlFreeParserCtxt(ctx);
     /* validateOnParse: a document with a DTD must be valid against it (schemas: see validate) */
-    if (validate_on_parse && (d->intSubset || d->extSubset)) {
+    /* a DOCTYPE whose external DTD could not be read (a network URL: loads are local only) has
+     * nothing to validate against: the document loads as if MSXML had fetched the DTD */
+    bool have_dtd = (d->intSubset && d->intSubset->children) || d->extSubset;
+    if (validate_on_parse && have_dtd) {
         std::string why;
         if (LONG code = validate_tree((xmlNodePtr)d, &why)) {
             err_code = code; err_reason = why + "\r\n";
