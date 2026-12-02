@@ -432,9 +432,10 @@ const WCHAR empty_w[1] = { 0 };
 }
 static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
 {
-    hstr *h = (hstr *)malloc(sizeof(hstr) + (n + 1) * sizeof(WCHAR));
+    if (n > 0x7FFFFFF0u / sizeof(WCHAR)) return (HRESULT)0x8007000E;
+    hstr *h = (hstr *)tt_heap_alloc(offsetof(hstr, refs) + sizeof(int) + (n + 1) * sizeof(WCHAR), false);   /* the process heap, as Windows */
     if (!h) return (HRESULT)0x8007000E;
-    WCHAR *d = (WCHAR *)(h + 1);
+    WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr, refs) + sizeof(int));
     if (n) memcpy(d, s, n * sizeof(WCHAR));
     d[n] = 0;
     h->flags = 0; h->len = n; h->reserved[0] = h->reserved[1] = 0; h->buf = d; h->refs = 1;
@@ -443,17 +444,20 @@ static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
 }
 static WINAPI HRESULT tt_WindowsCreateString(const WCHAR *s, uint32_t n, hstr **out)
 {
-    if (!out) return (HRESULT)0x80000003;   /* E_POINTER */
+    /* Windows (Wine's tests): no out is E_INVALIDARG, no characters for a length E_POINTER (both were the
+     * 16-bit E_INVALIDARG 0x80000003) */
+    if (!out) return (HRESULT)0x80070057;
     *out = nullptr;
-    if (!s && n) return (HRESULT)0x80000003;
+    if (!s && n) return (HRESULT)0x80004003;
     if (!n) return 0;   /* the empty string is NULL */
     return make_hstring(s, n, out);
 }
 static WINAPI HRESULT tt_WindowsCreateStringReference(const WCHAR *s, uint32_t n, void *header, hstr **out)
 {
-    if (!out || !header) return (HRESULT)0x80000003;
+    if (!out || !header) return (HRESULT)0x80070057;   /* E_INVALIDARG */
     *out = nullptr;
-    if (!s && n) return (HRESULT)0x80000003;
+    if (!s && n) return (HRESULT)0x80004003;           /* E_POINTER */
+    if (s && s[n]) return (HRESULT)0x80000017;         /* E_STRING_NOT_NULL_TERMINATED, also for length 0 */
     if (!n) return 0;
     if (s[n]) return (HRESULT)0x80070057;   /* E_INVALIDARG: must be NUL-terminated */
     hstr *h = (hstr *)header;
@@ -463,12 +467,12 @@ static WINAPI HRESULT tt_WindowsCreateStringReference(const WCHAR *s, uint32_t n
 }
 static WINAPI HRESULT tt_WindowsDeleteString(hstr *h)
 {
-    if (h && !(h->flags & 1) && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) free(h);
+    if (h && !(h->flags & 1) && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) tt_heap_free(h);
     return 0;
 }
 static WINAPI HRESULT tt_WindowsDuplicateString(hstr *h, hstr **out)
 {
-    if (!out) return (HRESULT)0x80000003;
+    if (!out) return (HRESULT)0x80070057;
     *out = nullptr;
     if (!h) return 0;
     if (h->flags & 1) return make_hstring(h->buf, h->len, out);   /* a reference becomes a real copy */
@@ -496,7 +500,7 @@ static WINAPI HRESULT tt_WindowsCompareStringOrdinal(hstr *a, hstr *b, int32_t *
 }
 static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
 {
-    if (!out) return (HRESULT)0x80000003;
+    if (!out) return (HRESULT)0x80070057;
     uint32_t la = a ? a->len : 0, lb = b ? b->len : 0;
     *out = nullptr;
     if (!la && !lb) return 0;

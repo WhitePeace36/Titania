@@ -918,8 +918,71 @@ static void test_winrt_runtime(void)
     RT(HRESULT, RoGetApartmentIdentifier, UINT64 *);
     RT(HRESULT, RoRegisterForApartmentShutdown, void *, UINT64 *, void **);
     RT(HRESULT, RoUnregisterForApartmentShutdown, void *);
+    RT(const WCHAR *, WindowsGetStringRawBuffer, HSTRX, UINT32 *);
+    RT(UINT32, WindowsGetStringLen, HSTRX);
+    RT(HRESULT, WindowsCreateStringReference, const WCHAR *, UINT32, void *, HSTRX *);
+    RT(HRESULT, WindowsDuplicateString, HSTRX, HSTRX *);
 #undef RT
     if (fails) return;
+    {   /* Windows' HSTRING layout is ABI: C++/WinRT builds { flags, length, pad, pad, buffer } (+ the reference
+         * count and the characters for its process-heap strings) itself and reads ours inline. Bug: the buffer
+         * was at offset 8; Edge's C++/WinRT class names read as a NULL buffer and RoGetActivationFactory aborted
+         * the browser process (std::logic_error). */
+        typedef struct { UINT32 flags, length, pad1, pad2; const WCHAR *ptr; } hdr;
+        typedef struct { hdr h; LONG count; WCHAR buffer[16]; } shared;
+        hdr ref = { 1, 3, 0, 0, L"abc" };
+        UINT32 n = 0;
+        CHECK(pWindowsGetStringRawBuffer((HSTRX)&ref, &n) == ref.ptr && n == 3);
+        CHECK(pWindowsGetStringLen((HSTRX)&ref) == 3);
+        void *f = (void *)1;
+        CHECK_HR(pRoGetActivationFactory((HSTRX)&ref, &IID_IUnknown, &f), REGDB_E_CLASSNOTREG);   /* no such class, no abort */
+        CHECK(f == NULL);
+        HSTRX dup = NULL;
+        CHECK_HR(pWindowsDuplicateString((HSTRX)&ref, &dup), S_OK);   /* a reference becomes a copy */
+        CHECK(dup && dup != (HSTRX)&ref && pWindowsGetStringRawBuffer(dup, &n) != ref.ptr && n == 3);
+        pWindowsDeleteString(dup);
+        /* a C++/WinRT heap string: its count is where Windows keeps it, and it is freed to the process heap */
+        shared *sh = HeapAlloc(GetProcessHeap(), 0, sizeof *sh);
+        CHECK(sh != NULL);
+        if (sh) {
+            sh->h.flags = 0; sh->h.length = 2; sh->h.pad1 = sh->h.pad2 = 0; sh->h.ptr = sh->buffer; sh->count = 1;
+            lstrcpyW(sh->buffer, L"xy");
+            CHECK_HR(pWindowsDuplicateString((HSTRX)sh, &dup), S_OK);
+            CHECK(dup == (HSTRX)sh && sh->count == 2);
+            CHECK_HR(pWindowsDeleteString(dup), S_OK);
+            CHECK(sh->count == 1);
+            CHECK_HR(pWindowsDeleteString((HSTRX)sh), S_OK);   /* HeapFree (a CRT free of it would have corrupted the heap) */
+        }
+        /* ours read inline as C++/WinRT does, from the process heap */
+        HSTRX o = NULL;
+        CHECK_HR(pWindowsCreateString(L"hello", 5, &o), S_OK);
+        if (o) {
+            hdr *h = (hdr *)o;
+            CHECK(h->flags == 0 && h->length == 5 && h->ptr && !wcscmp(h->ptr, L"hello"));
+            CHECK(((shared *)o)->count == 1);
+            CHECK(HeapSize(GetProcessHeap(), 0, o) != (SIZE_T)-1);
+            pWindowsDeleteString(o);
+        }
+        /* a reference string fills HSTRING_HEADER (24 bytes, 20 on x86) and nothing after it (bug: the count
+         * was written past the caller's header) */
+        struct { BYTE header[sizeof(void *) == 8 ? 24 : 20]; DWORD canary; } rh;
+        memset(&rh, 0xAB, sizeof rh);
+        HSTRX r = NULL;
+        CHECK_HR(pWindowsCreateStringReference(L"ref", 3, rh.header, &r), S_OK);
+        CHECK(r == (HSTRX)rh.header && rh.canary == 0xABABABAB);
+        CHECK(((hdr *)rh.header)->flags == 1 && ((hdr *)rh.header)->length == 3 && !wcscmp(((hdr *)rh.header)->ptr, L"ref"));
+        /* the errors Windows gives (Wine's tests; they were the 16-bit E_INVALIDARG 0x80000003) */
+        CHECK_HR(pWindowsCreateStringReference(L"ref", 3, NULL, &r), E_INVALIDARG);
+        CHECK_HR(pWindowsCreateStringReference(L"ref", 3, rh.header, NULL), E_INVALIDARG);
+        CHECK_HR(pWindowsCreateStringReference(NULL, 3, rh.header, &r), E_POINTER);
+        CHECK_HR(pWindowsCreateStringReference(L"refx", 3, rh.header, &r), (HRESULT)0x80000017);   /* E_STRING_NOT_NULL_TERMINATED */
+        CHECK_HR(pWindowsCreateStringReference(L"refx", 0, rh.header, &r), (HRESULT)0x80000017);   /* also for length 0 */
+        CHECK_HR(pWindowsCreateStringReference(L"", 0, rh.header, &r), S_OK);
+        CHECK(r == NULL);
+        CHECK_HR(pWindowsCreateString(L"abc", 3, NULL), E_INVALIDARG);
+        CHECK_HR(pWindowsCreateString(NULL, 3, &r), E_POINTER);
+        CHECK_HR(pWindowsDuplicateString(r, NULL), E_INVALIDARG);
+    }
     /* WindowsStringHasEmbeddedNull */
     HSTRX a = NULL, b = NULL; BOOL has = 7;
     CHECK_HR(pWindowsCreateString(L"a\0b", 3, &a), S_OK);

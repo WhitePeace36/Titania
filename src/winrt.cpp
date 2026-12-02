@@ -66,7 +66,7 @@ static std::u16string hstring_u16(HSTRING h)
 {
     uint32_t len = 0;
     const WCHAR *s = tt_hstring_buffer(h, &len);
-    return std::u16string((const char16_t *)s, len);
+    return s ? std::u16string((const char16_t *)s, len) : std::u16string();   /* never throw (no exceptions here) */
 }
 long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
 
