@@ -9,7 +9,8 @@
  *                          Navigate to a data: URL whose script sets the title, ExecuteScript on
  *                          NavigationCompleted, the JSON result back; the start-up times on the way.
  *                          Prints WEBVIEW2 OK.
- *   webview2.exe show <ms> the same with a page of one solid colour (#00c080) that stays on screen <ms> after the
+ *   webview2.exe show <ms> the same with a page of one solid colour (#00c080, a small black square moving on it:
+ *                          frames all the time) that stays on screen <ms> after the
  *                          script result ("WEBVIEW2 SHOWN": the runner takes a compositor screenshot then)
  * The interfaces are declared here by their vtable slots (WebView2.h of SDK 1.0.4370.26: the slot
  * numbers below were checked against it); only the methods the test calls have prototypes. */
@@ -116,7 +117,8 @@ static HRESULT WINAPI ctl_done(Handler *h, HRESULT hr, void *c)
     INT64 tok;
     CHECK(VCALL(wv, WV_ADD_NAVCOMPLETED, HRESULT (WINAPI *)(void *, void *, INT64 *), &nav_h, &tok) == S_OK);
     CHECK(VCALL(wv, WV_ADD_PROCESSFAILED, HRESULT (WINAPI *)(void *, void *, INT64 *), &failed_h, &tok) == S_OK);
-    hr = VCALL(wv, WV_NAVIGATE, HRESULT (WINAPI *)(void *, const WCHAR *), hold_ms ? L"data:text/html,<html><head><title>wv2</title></head><body style='margin:0;background:%2300c080'></body></html>"
+    hr = VCALL(wv, WV_NAVIGATE, HRESULT (WINAPI *)(void *, const WCHAR *), hold_ms ? L"data:text/html,<html><head><title>wv2</title><style>@keyframes a{to{margin-left:200px}}</style></head>"
+                                                                                    L"<body style='margin:0;background:%2300c080'><div style='width:20px;height:20px;background:%23000;animation:a 1s infinite alternate'></div></body></html>"
                                                                                   : L"data:text/html,<title>wv2</title><p id=x>Titania</p>");
     CHECK(hr == S_OK);
     if (hr != S_OK) finish();
