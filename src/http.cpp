@@ -11,7 +11,6 @@
 #include "http.h"
 #include <curl/curl.h>
 #include <dlfcn.h>
-#include <link.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -38,6 +37,7 @@ struct curl_api {
     curl_version_info_data *(*version_info)(CURLversion);
     CURLcode (*easy_send)(CURL *, const void *, size_t, size_t *);
     CURLcode (*easy_recv)(CURL *, void *, size_t, size_t *);
+    void *lib;   /* the libcurl handle: its dependencies are the TLS libraries it uses */
     bool ok;
 } cu;
 pthread_once_t cu_once = PTHREAD_ONCE_INIT;
@@ -48,6 +48,7 @@ void cu_load(void)
     void *h = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
     if (!h) h = dlopen("libcurl-gnutls.so.4", RTLD_NOW | RTLD_LOCAL);
     if (!h) h = dlopen("libcurl.so", RTLD_NOW | RTLD_LOCAL);
+    cu.lib = h;
     if (!h) { tt_log("HTTP: libcurl.so.4 not found; WinINet/WinHTTP requests fail (install curl%s)\n", TT_64 ? "" : " for 32-bit, e.g. lib32-curl"); return; }
 #define L(f, n) *(void **)&cu.f = dlsym(h, n); if (!cu.f) { tt_log("HTTP: libcurl lacks %s\n", n); return; }
     L(global_init, "curl_global_init") L(easy_init, "curl_easy_init") L(easy_setopt, "curl_easy_setopt")
@@ -76,21 +77,11 @@ void ossl_load(void)
     if (!cu_ready()) return;
     const char *v = cu.version_info(CURLVERSION_NOW)->ssl_version;
     if (!v || strncmp(v, "OpenSSL/", 8)) return;
-    /* the libssl/libcrypto libcurl uses (soname 3, 4, ...): already loaded with it */
-    struct Found { std::string ssl, crypto; } found;
-    dl_iterate_phdr([](struct dl_phdr_info *i, size_t, void *p) {
-        Found *f = (Found *)p;
-        const char *n = i->dlpi_name ? strrchr(i->dlpi_name, '/') : NULL;
-        if (n && !strncmp(n, "/libssl.so.", 11)) f->ssl = i->dlpi_name;
-        if (n && !strncmp(n, "/libcrypto.so.", 14)) f->crypto = i->dlpi_name;
-        return 0;
-    }, &found);
-    void *ssl = found.ssl.empty() ? NULL : dlopen(found.ssl.c_str(), RTLD_NOW | RTLD_NOLOAD);
-    void *crypto = found.crypto.empty() ? NULL : dlopen(found.crypto.c_str(), RTLD_NOW | RTLD_NOLOAD);
-    if (!ssl || !crypto) return;
-    *(void **)&ossl.ctx_set_verify = dlsym(ssl, "SSL_CTX_set_verify");
-    *(void **)&ossl.get_error = dlsym(crypto, "X509_STORE_CTX_get_error");
-    *(void **)&ossl.set_error = dlsym(crypto, "X509_STORE_CTX_set_error");
+    /* the libssl/libcrypto libcurl links (any soname): dlsym on libcurl's handle searches libcurl and its
+     * own dependencies, never another OpenSSL that happens to be loaded */
+    *(void **)&ossl.ctx_set_verify = dlsym(cu.lib, "SSL_CTX_set_verify");
+    *(void **)&ossl.get_error = dlsym(cu.lib, "X509_STORE_CTX_get_error");
+    *(void **)&ossl.set_error = dlsym(cu.lib, "X509_STORE_CTX_set_error");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error;
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
@@ -412,7 +403,8 @@ void *transfer(void *p)
         cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
         cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
     }
-    if (r->share && r->share->sh) cu.easy_setopt(h, CURLOPT_SHARE, r->share->sh);
+    /* a connection or TLS session set up with checks skipped is never shared with strict requests */
+    if (r->share && r->share->sh && !r->ignore_cert) cu.easy_setopt(h, CURLOPT_SHARE, r->share->sh);
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);

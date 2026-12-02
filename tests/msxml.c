@@ -775,18 +775,18 @@ static void test_xmlhttp_tls(const char *port)
     swprintf(url, 128, L"https://127.0.0.1:%hs/", port); u = SysAllocString(url);
     CHECK(CoCreateInstance(&CLSID_ServerXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IServerXMLHTTPRequest, (void **)&sx) == S_OK && sx);
     if (!sx) return;
-    static const LONG flags[] = { 0, 0x100, 0x1000, 0x2000 | 0x200, 0x1100 };
-    for (int i = 0; i < 5; i++) {
+    static const LONG flags[] = { 0, 0x100, 0x1000, 0x2000 | 0x200, 0x1100, 0x3300 };
+    for (int i = 0; i < 6; i++) {
         VARIANT o = vi4(flags[i]);
         CHECK(IServerXMLHTTPRequest_setOption(sx, SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS, o) == S_OK);
         CHECK(IServerXMLHTTPRequest_open(sx, m, u, vf, ve, ve) == S_OK);
         HRESULT hr = IServerXMLHTTPRequest_send(sx, ve);
         /* the echo server answers no HTTP: past the certificate checks the request still fails, differently */
-        if (flags[i] != 0x1100) { if (hr != (HRESULT)0x80072F8F) { printf("  flags %lx: %lx\n", flags[i], hr); fails++; } }   /* ERROR_WINHTTP_SECURE_FAILURE */
+        if (flags[i] != 0x1100 && flags[i] != 0x3300) { if (hr != (HRESULT)0x80072F8F) { printf("  flags %lx: %lx\n", flags[i], hr); fails++; } }   /* ERROR_WINHTTP_SECURE_FAILURE */
         else CHECK(FAILED(hr) && hr != (HRESULT)0x80072F8F);
     }
     VARIANT o;
-    CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS, &o) == S_OK && o.vt == VT_I4 && o.lVal == 0x1100);
+    CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS, &o) == S_OK && o.vt == VT_I4 && o.lVal == 0x3300);
     IServerXMLHTTPRequest_Release(sx);
     SysFreeString(m); SysFreeString(u);
 }
