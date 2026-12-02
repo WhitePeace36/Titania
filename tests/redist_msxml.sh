@@ -80,16 +80,27 @@ ck "a server that does not load: the builtin serves" 'state "$P" installed && pr
 
 # a ProgID the builtin does not have: CO_E_CLASSSTRING now, the install in the background
 P=$T/progid
-out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.XMLHTTP.4.0 2>"$T/err")
-ck "CLSIDFromProgID(Msxml2.XMLHTTP.4.0) before the install fails" 'printf "%s" "$out" | grep -q "^PROGID 800401f3 {00000000-0000-0000-0000-000000000000}$"'
-ck "... and starts the install" 'grep -q "background: the COM class Msxml2.XMLHTTP.4.0 is wanted" "$T/err"'
+out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.MXXMLWriter.4.0 2>"$T/err")
+ck "CLSIDFromProgID(Msxml2.MXXMLWriter.4.0) before the install fails" 'printf "%s" "$out" | grep -q "^PROGID 800401f3 {00000000-0000-0000-0000-000000000000}$"'
+ck "... and starts the install" 'grep -q "background: the COM class Msxml2.MXXMLWriter.4.0 is wanted" "$T/err"'
+waitst "$P" installed
+ck "... which finishes" 'state "$P" installed'
+# a 4.0 class the builtin has besides DOMDocument40 (XMLHTTP): its ProgID names it, activation goes through the
+# entry like DOMDocument40's (the builtin now, the install in the background)
+P=$T/xhr40
+out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.XMLHTTP.4.0 2>&1)
+ck "CLSIDFromProgID(Msxml2.XMLHTTP.4.0): the builtin's class" 'printf "%s" "$out" | grep -q "^PROGID 00000000 {88D969C5-F192-11D4-A65F-0040963251E5}$"'
+out=$(TITANIA_PREFIX=$P ti "$M" create Msxml2.XMLHTTP.4.0 2>"$T/err")
+ck "CoCreateInstance(XMLHTTP 4.0) before the install: the builtin" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$"'
+ck "... and the install starts" 'grep -q "background: the COM class {88d969c5-f192-11d4-a65f-0040963251e5} is wanted" "$T/err"'
 waitst "$P" installed
 ck "... which finishes" 'state "$P" installed'
 # other classes and ProgIDs are not MSXML 4's: no install (msxml 6.0 is an OS component, 5.0 an Office one)
 P=$T/other
 out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.XMLHTTP.6.0 2>"$T/err"; TITANIA_PREFIX=$P ti "$M" progid Msxml2.DOMDocument.5.0 2>>"$T/err"; \
-      TITANIA_PREFIX=$P ti "$M" progid nosuch.class 2>>"$T/err")
-ck "other ProgIDs start nothing" '[ "$(printf "%s\n" "$out" | grep -c "^PROGID 800401f3")" -eq 3 ] && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
+      TITANIA_PREFIX=$P ti "$M" progid nosuch.class 2>>"$T/err"; TITANIA_PREFIX=$P ti "$M" create Msxml2.XMLHTTP.6.0 2>>"$T/err")
+ck "other ProgIDs start nothing" '[ "$(printf "%s\n" "$out" | grep -c "^PROGID 800401f3")" -eq 2 ] && printf "%s" "$out" | grep -q "^PROGID 00000000 {88D96A0A-F192-11D4-A65F-0040963251E5}$" &&
+    printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
 out=$(TITANIA_VCREDIST=0 TITANIA_PREFIX=$P ti "$M" create 2>"$T/err")
 ck "TITANIA_VCREDIST=0: the builtin, no install" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
 # LoadLibrary(msxml4.dll) of a running program: fails now (ERROR_MOD_NOT_FOUND), installs in the background

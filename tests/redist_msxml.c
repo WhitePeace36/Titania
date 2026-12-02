@@ -1,7 +1,7 @@
 /* MSXML through COM, for the msxml4 redistributable entry (tests/redist_msxml.sh, and by hand on a prefix with
  * Microsoft's MSXML 4.0 installed):
- *   redist_msxml create            CoCreateInstance(CLSID_DOMDocument40): "CREATE <hr> <module>" where module is
- *                                  "native" when msxml4.dll is loaded afterwards, else "builtin"
+ *   redist_msxml create [PROGID]   CoCreateInstance(CLSID_DOMDocument40, or PROGID's class): "CREATE <hr> <module>"
+ *                                  where module is "native" when msxml4.dll is loaded afterwards, else "builtin"
  *   redist_msxml create2           CoCreateInstance(CLSID_DOMDocument40), then wait (30 s at most) until the class is
  *                                  registered (the background install), then again: "CREATE2 <hr> <module> <hr> <module>"
  *   redist_msxml progid NAME       CLSIDFromProgID(NAME): "PROGID <hr> <clsid>"
@@ -52,7 +52,14 @@ int main(int argc, char **argv)
     CoInitialize(NULL);
     if (argc >= 2 && !strcmp(argv[1], "create")) {
         IUnknown *u = (IUnknown *)(ULONG_PTR)1;
-        HRESULT hr = CoCreateInstance(&clsid_doc40, NULL, CLSCTX_INPROC_SERVER, &iid_unknown, (void **)&u);
+        GUID cls = clsid_doc40;
+        if (argc >= 3) {
+            WCHAR w[128];
+            MultiByteToWideChar(CP_ACP, 0, argv[2], -1, w, 128);
+            HRESULT hp = CLSIDFromProgID(w, &cls);
+            if (hp) { printf("CREATE progid %08lx\n", (unsigned long)hp); return 0; }
+        }
+        HRESULT hr = CoCreateInstance(&cls, NULL, CLSCTX_INPROC_SERVER, &iid_unknown, (void **)&u);
         printf("CREATE %08lx %s\n", (unsigned long)hr, module());
         if (hr == S_OK) IUnknown_Release(u);
         else if (u) printf("CREATE out not cleared\n");
