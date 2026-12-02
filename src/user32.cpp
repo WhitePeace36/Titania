@@ -149,6 +149,7 @@ struct tt_msgq {
     tt_sent *sent;
     tt_thread *owner;
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
+    int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
 };
 
 /* the queue of every thread that ended (tt_user_thread_exit): posts to it fail, nothing reads it */
@@ -156,7 +157,7 @@ static struct tt_msgq dead_queue;
 static int queues_live;   /* allocated and not freed yet (a test hook reads it) */
 static struct tt_msgq *queue_of(tt_thread *t)
 {
-    if (!t->msgq) {
+    if (!__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE)) {
         struct tt_msgq *q = ((tt_msgq*)calloc(1, sizeof *q));
         pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
@@ -164,9 +165,30 @@ static struct tt_msgq *queue_of(tt_thread *t)
         if (!__sync_bool_compare_and_swap(&t->msgq, NULL, q)) free(q);
         else __atomic_add_fetch(&queues_live, 1, __ATOMIC_RELAXED);
     }
-    return t->msgq;
+    return __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);   /* after queue_ref's q_lookups count */
 }
 static struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
+/* Another thread's queue, held while in use: the thread may end meanwhile and retire its queue
+ * (tt_user_thread_exit), which is freed only once no lookup is in progress and nobody holds it, a
+ * quiescence proof instead of the 2 s wall-time grace (review 99 L1: a poster suspended between the
+ * lookup and the lock for longer wrote into freed memory). q_lookups covers the few instructions
+ * between loading t->msgq and counting a user. An ended thread's queue is dead_queue: the
+ * lookup never makes one for it (a SendMessageCallback reply or a post racing the end of a thread
+ * that never had a queue allocated ~240 KB nothing freed). */
+static int q_lookups;
+struct queue_ref {
+    struct tt_msgq *q;
+    explicit queue_ref(tt_thread *t)
+    {
+        __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+        q = queue_of(t);
+        if (q != &dead_queue) __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+    }
+    ~queue_ref() { if (q != &dead_queue) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); }
+    queue_ref(const queue_ref &) = delete;
+    queue_ref &operator=(const queue_ref &) = delete;
+};
 
 static DWORD msg_time(void) { return (DWORD)tt_tick_ms(); }   /* GetTickCount's clock */
 /* GetLastInputInfo: the tick count of the session's last keyboard or mouse input (Wayland events, SendInput, the
@@ -226,7 +248,8 @@ static bool key_class(uint16_t qs, UINT msg)
 }
 static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0)
 {
-    struct tt_msgq *q = queue_of(t);
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return false;   /* the thread ended */
     if (!qs) qs = m == TT_WM_CONFIGURE || m == TT_WM_CALL ? QS_INTERNAL_ : m == 0x0312 /* WM_HOTKEY */ ? QS_POSTED_ | QS_HOTKEY_ : QS_POSTED_;
     /* `changed` is set only once the entry is in: a PeekMessage that clears it afterwards finds the
@@ -696,7 +719,8 @@ static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM 
  * SendNotifyMessage calls arrived reversed) */
 static void queue_sent(tt_thread *t, tt_sent *s)
 {
-    struct tt_msgq *q = queue_of(t);
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
     if (q == &dead_queue) { if (s->kind != SENT_WAIT) free(s); return; }   /* the thread ended (a waiting sender sees it finished and stops) */
     s->next = NULL;
     pthread_mutex_lock(&q->lock);
@@ -1368,7 +1392,8 @@ static void upd_changed(tt_window *w)
     w->needs_paint = need;
     if (!need) w->erase_pending = false;
     if (need && w->thread) {
-        struct tt_msgq *q = queue_of(w->thread);
+        queue_ref ref(w->thread);
+        struct tt_msgq *q = ref.q;
         __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
         if (!was) __atomic_or_fetch(&q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);   /* a window newly needs painting */
     }
@@ -2440,7 +2465,9 @@ static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp
     while (t && (DWORD)t->tid != tid) t = t->next;
     pthread_mutex_unlock(&tt_threads_lock);
     if (!t) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return FALSE; }
-    return queue_post(t, NULL, m, wp, lp);
+    if (queue_post(t, NULL, m, wp, lp)) return TRUE;
+    if (__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) == &dead_queue) tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID: it ended */);
+    return FALSE;
 }
 static WINAPI void tt_PostQuitMessage(int code)
 {
@@ -2995,7 +3022,10 @@ bool tt_msg_char_atow(MSG *m) { return !value_char_msg(m->message) || char_atow(
 
 static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
 {
-    struct tt_msgq *q = h && tt_window_get(h) ? queue_of(tt_window_get(h)->thread) : my_queue();
+    tt_window *tw = h ? tt_window_get(h) : nullptr;
+    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }   /* its thread ended */
     pthread_mutex_lock(&q->lock);
     tt_timer *t;
     for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id) break;
@@ -3340,7 +3370,9 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
 {
     tt_window *w = tt_window_get(h);
     if (!w || !w->thread) return false;
-    struct tt_msgq *q = queue_of(w->thread);
+    queue_ref ref(w->thread);
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return false;
     /* the block goes in at the head, where the event was (bug: appended at the tail, so input queued
      * behind the event, another IME event or a key, overtook the commit): the posted keys come out
      * first, the call is then the first input-ordered entry and stays behind the keys */
@@ -3532,7 +3564,9 @@ static bool raw_foreground(void)
  * device too, so no motion is lost; other events are dropped. Lock order: queue, then ring. */
 static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
 {
-    struct tt_msgq *q = queue_of(t);
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return false;   /* the thread ended (review 99 L1: no check) */
     const uint16_t qs = QS_RAWINPUT_;
     pthread_mutex_lock(&q->lock);
     int next = (q->tail + 1) % QMAX;
@@ -4608,41 +4642,58 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
 /* a thread ends (process.cpp, on the thread, after DLL_THREAD_DETACH): its raw input scratch goes, and its
  * message queue when no window of it is left (bug: ~240 KB per thread that ever looked at messages was
  * never freed; SDL restarts its raw input thread per relative-mode toggle, review 85). Later posts to the
- * thread fail on the dead queue. A poster that looked the queue up just before keeps using it for a few
- * instructions: the memory is freed only after a grace time, by a later thread end. */
-static struct retired_q { struct tt_msgq *q; uint64_t at; struct retired_q *next; } *retired;
+ * thread fail on the dead queue. Other threads hold a queue while they use it (queue_ref): a retired
+ * queue is freed once nobody does, by this or a later thread end. */
+static struct retired_q { struct tt_msgq *q; struct retired_q *next; } *retired;
 static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
-static const uint64_t retire_grace_ms = 2000;
+static void free_queue(struct tt_msgq *q)
+{
+    for (tt_timer *tm = q->timers; tm; ) { tt_timer *n = tm->next; free(tm); tm = n; }
+    /* sent messages nobody will handle: the queue owns notifications, callbacks and replies; a waiting
+     * sender owns its SENT_WAIT and sees the thread finished (review 99 L1: the list leaked) */
+    for (tt_sent *x = q->sent; x; ) { tt_sent *n = x->next; if (x->kind != SENT_WAIT) free(x); x = n; }
+    pthread_mutex_destroy(&q->lock);
+    free(q);
+    __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
+}
+static void reap_retired(void)
+{
+    struct retired_q *gone = nullptr;
+    pthread_mutex_lock(&retired_lock);
+    /* no lookup in progress: whoever loaded a retired queue's pointer counts in its users */
+    if (__atomic_load_n(&q_lookups, __ATOMIC_SEQ_CST) == 0)
+        for (struct retired_q **pp = &retired; *pp; ) {
+            if (__atomic_load_n(&(*pp)->q->users, __ATOMIC_ACQUIRE) == 0) { struct retired_q *r = *pp; *pp = r->next; r->next = gone; gone = r; }
+            else pp = &(*pp)->next;
+        }
+    pthread_mutex_unlock(&retired_lock);
+    while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
+}
 void tt_user_thread_exit(tt_thread *t)
 {
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
-    struct retired_q *gone = nullptr;
-    uint64_t now = now_ms();
-    pthread_mutex_lock(&retired_lock);
-    for (struct retired_q **pp = &retired; *pp; ) {
-        if (now - (*pp)->at >= retire_grace_ms) { struct retired_q *r = *pp; *pp = r->next; r->next = gone; gone = r; }
-        else pp = &(*pp)->next;
+    reap_retired();
+    for (;;) {
+        struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (q == &dead_queue) return;
+        if (!q) {   /* never had one: later lookups find it dead instead of making one */
+            struct tt_msgq *expected = nullptr;
+            if (__atomic_compare_exchange_n(&t->msgq, &expected, &dead_queue, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) return;
+            continue;
+        }
+        FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
+        struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
+        if (!r) return;
+        pthread_mutex_lock(&q->lock);   /* a poster inside queue_post finishes first */
+        __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&q->lock);
+        r->q = q;
+        pthread_mutex_lock(&retired_lock);
+        r->next = retired; retired = r;
+        pthread_mutex_unlock(&retired_lock);
+        reap_retired();
+        return;
     }
-    pthread_mutex_unlock(&retired_lock);
-    while (gone) {
-        struct retired_q *r = gone; gone = r->next;
-        for (tt_timer *tm = r->q->timers; tm; ) { tt_timer *n = tm->next; free(tm); tm = n; }
-        pthread_mutex_destroy(&r->q->lock);
-        free(r->q); free(r);
-        __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
-    }
-    struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-    if (!q || q == &dead_queue) return;
-    FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
-    struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
-    if (!r) return;
-    pthread_mutex_lock(&q->lock);   /* a poster inside queue_post finishes first */
-    __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&q->lock);
-    r->q = q; r->at = now;
-    pthread_mutex_lock(&retired_lock);
-    r->next = retired; retired = r;
-    pthread_mutex_unlock(&retired_lock);
 }
 static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;

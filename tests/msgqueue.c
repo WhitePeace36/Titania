@@ -556,10 +556,17 @@ static void test_posted_mousemove(void)
     CHECK(n == 3);
 }
 /* a thread's message queue goes when the thread ends without windows (bug: never freed, ~240 KB each;
- * review 85). Freed after a grace time, by a later thread end. A thread with a window keeps it. */
+ * review 85), as soon as no other thread uses it (review 99 L1: a 2 s wall-time grace instead). A thread
+ * with a window keeps it. */
 static DWORD WINAPI queue_user(void *p) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE); if (p) CreateWindowW(L"QTest", L"", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL); return 0; }
 static DWORD WINAPI queue_none(void *p) { (void)p; return 0; }
 static void run_thread(LPTHREAD_START_ROUTINE f, void *arg) { HANDLE t = CreateThread(NULL, 0, f, arg, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); }
+/* a thread that never looks at messages: a SendMessageCallback to this thread's window, then it ends */
+static int cb_runs;
+static void CALLBACK queue_cb(HWND h, UINT m, ULONG_PTR d, LRESULT r) { (void)h; (void)m; (void)d; (void)r; cb_runs++; }
+static DWORD WINAPI queue_async_sender(void *p) { (void)p; return SendMessageCallbackW(g_hwnd, WM_USER + 7, 0, 0, queue_cb, 0) ? 0 : 1; }
+static DWORD queue_none_tid;
+static DWORD WINAPI queue_none_id(void *p) { (void)p; queue_none_tid = GetCurrentThreadId(); return 0; }
 static void test_queue_freed(void)
 {
     int (WINAPI *queues)(void) = (int (WINAPI *)(void))GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestQueues");
@@ -567,10 +574,25 @@ static void test_queue_freed(void)
     int n0 = queues();
     for (int i = 0; i < 40; i++) run_thread(queue_user, NULL);
     run_thread(queue_user, (void *)1);   /* this one keeps its window, and with it its queue */
-    CHECK(queues() >= n0 + 41);          /* retired, not freed yet */
-    Sleep(2200);
-    run_thread(queue_none, NULL);        /* frees what is past the grace time */
-    CHECK(queues() == n0 + 1);
+    run_thread(queue_none, NULL);
+    CHECK(queues() == n0 + 1);           /* freed at once: nobody else used them */
+    /* the reply of a SendMessageCallback goes to a sender that ended without ever having a queue: it is
+     * dropped, no queue is made for the dead thread (review 99 L1: a fresh ~240 KB queue that nothing freed) */
+    int n1 = queues();
+    MSG pm;
+    while (PeekMessageW(&pm, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&pm);
+    cb_runs = 0;
+    run_thread(queue_async_sender, NULL);
+    for (int i = 0; i < 5; i++) { while (PeekMessageW(&pm, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&pm); Sleep(10); }
+    run_thread(queue_none, NULL);
+    CHECK(queues() == n1 && cb_runs == 0);
+    /* PostThreadMessage to a thread that ended without a queue: fails like Windows, nothing made */
+    HANDLE th = CreateThread(NULL, 0, queue_none_id, NULL, 0, NULL);
+    WaitForSingleObject(th, 5000);
+    SetLastError(0xdeadbeef);
+    CHECK(!PostThreadMessageW(queue_none_tid, WM_USER, 0, 0) && GetLastError() == ERROR_INVALID_THREAD_ID);
+    CloseHandle(th);
+    CHECK(queues() == n1);
     MSG m; CHECK(!PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE) || m.message);   /* this thread's queue is alive */
 }
 
