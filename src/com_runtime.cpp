@@ -254,6 +254,8 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
             tt_log("COM: {%08x-...} is an out-of-process server (LocalServer32): not supported\n", clsid.d1);
             return CO_E_SERVER_EXEC_FAILURE;
         }
+        TT_TRACE("COM: {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} is not registered (context %#x)\n", clsid.d1, clsid.d2, clsid.d3,
+                 clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7], (unsigned)ctx);
         return REGDB_E_CLASSNOTREG;
     }
     WCHAR *p = path;                                        /* "quoted path" */
