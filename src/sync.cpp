@@ -485,9 +485,9 @@ static TT_AI bool trylk(uint32_t *l)
 static TT_AI void unlk(uint32_t *l) { if (__atomic_exchange_n(l, 0, __ATOMIC_RELEASE) == 2) ms_futex_wake(l, 1); }
 
 /* Wakes are deferred to the object unlock so the woken thread does not run into a held lock.
- * A tt_thread in pend_wake may be freed by then (its thread ended and was reaped, its object gone: process.cpp
- * tt_thread_unref): the late wake only names the address, FUTEX_WAKE on a private futex reads no memory, and a
- * thread that now waits on that address loops on its sequence word. */
+ * The waiter may have seen its result, ended and been recycled by then (wake_deferred runs after the store, too):
+ * tt_thread memory is type-stable (process.cpp tt_thread_unref), so the late wake_seq++ and futex wake land on a
+ * live word, a spurious wake for whichever thread uses the memory now; its wait loops on its sequence word. */
 static __thread tt_thread *pend_wake[16];
 static __thread int npend_wake;
 static WINAPI __attribute__((noinline)) void flush_wakes(void)
@@ -671,7 +671,8 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
 {
     /* q, its objs array and the other objects belong to the waiter: once the result is published
      * it may return, close the handles and free the objects, so everything of q is read and every
-     * other lock released before the store, and only the never-freed tt_thread is touched after it */
+     * other lock released before the store, and only the tt_thread (type-stable memory: a late wake on a
+     * recycled one is a harmless spurious wake, process.cpp tt_thread_unref) is touched after it */
     tt_object **objs = q->objs;
     tt_thread *th = q->thread;
     DWORD n = q->count, i, k;

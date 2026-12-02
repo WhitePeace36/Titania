@@ -43,13 +43,14 @@ void *tt_uring_reaper(void *);
 namespace {
 struct op {
     tt_object *o; OVERLAPPED_ *ov; HANDLE h; DWORD n; bool write;
-    completion_t apc; tt_thread *thread;   /* the issuing thread: the ReadFileEx APC goes there, CancelIo matches it */
+    completion_t apc; tt_thread *thread;   /* the issuing thread: the ReadFileEx APC goes there (pinned then) */
     /* readiness requests (pipes, devices: tt_uring_poll): poll, then ready() transfers */
     int fd = -1; short events = 0;
     bool (*ready)(void *ctx, int revents, DWORD *status, DWORD *bytes) = nullptr;
     void (*done)(void *ctx) = nullptr;
     void *ctx = nullptr;
     bool cancelled = false;   /* CancelIo(Ex) asked (lock): a readiness request is not polled again */
+    uint64_t issuer = tt_issuer();   /* CancelIo matches it (review 100 F3: the bare pointer matched a recycled thread) */
 };
 struct ring {
     int fd = -1;
@@ -330,7 +331,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
     bool any = false;
     tt::ScopedLock l(lock);
     for (op *x : pending)
-        if (x->o == o && (!ov || x->ov == ov) && (!only || x->thread == only) && !x->cancelled) {
+        if (x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !x->cancelled) {
             __atomic_store_n(&x->cancelled, true, __ATOMIC_RELAXED);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
             submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
             any = true;

@@ -289,7 +289,7 @@ struct sock_op {
     WSAOV *ov = nullptr;
     tt_object *owner = nullptr;                /* the socket whose event/port gets the completion (a reference) */
     ws_cb cb = nullptr; tt_object *thread = nullptr;   /* completion routine: an APC to the issuing thread */
-    tt_thread *issuer = nullptr;               /* CancelIo cancels only the calling thread's operations */
+    uint64_t issuer = 0;                      /* tt_issuer(): CancelIo cancels only the calling thread's operations */
     std::vector<iovec> iov; size_t total = 0, done = 0;
     int flags = 0;
     void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
@@ -991,7 +991,7 @@ static sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb)
     sock_op *op = new sock_op();
     op->owner = owner; __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
     op->ov = ov;
-    op->issuer = tt_current();
+    op->issuer = tt_issuer();
     tt_object *th = tt_current()->handle_obj;
     if (cb && th) { op->cb = (ws_cb)cb; op->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     return op;
@@ -1044,7 +1044,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     pthread_mutex_lock(&s->m);
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
-            if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only)) { c.push_back(*it); it = q->erase(it); } else ++it;
+            if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
     if (!c.empty()) update_interest(s);
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);

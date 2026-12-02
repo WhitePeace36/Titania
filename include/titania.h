@@ -387,9 +387,10 @@ typedef struct tt_thread {
     void *stack_guard, *stack_zone; /* the zone at the end of the stack whose first touch is STATUS_STACK_OVERFLOW (kernel32.cpp): armed / where it is */
     void *stack_guard_end;          /* the armed part is [stack_guard, stack_guard_end): the runtime's own touches open it from the top */
     void **so_slot, *so_ret, *so_addr;   /* an overflow pending for the return to the program: the return address slot, its real value, the touch */
-    uint32_t refs;                  /* the host thread's own (until it is reaped) and one per thread object; freed at 0 */
-    uint32_t pinned;                /* named from something that may outlive it (a window, a message queue, an I/O issuer):
-                                     * never freed (tt_thread_pin) */
+    uint32_t refs;                  /* the host thread's own (until it is reaped) and one per thread object; recycled at 0 */
+    uint32_t pinned;                /* named from something that may outlive it (a window, a SendMessage sender, an APC target):
+                                     * never recycled (tt_thread_pin) */
+    uint64_t serial;                /* this use of the memory (process.cpp thread_pool): never the same for two threads */
     struct tt_thread *next;
 } tt_thread;
 
@@ -400,13 +401,18 @@ static inline uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movl %%fs:0x
 #endif
 #define TEB_FIELD(type, off) (*(type *)(tt_teb() + (off)))
 static inline tt_thread *tt_current(void) { return *(tt_thread **)(tt_teb() + 0x1FF8); }
-/* tt_thread lifetime (process.cpp). A tt_thread is freed once its host thread has been reaped and its thread
- * object is gone, unless it is pinned. Code that keeps a tt_thread pointer beyond a list lock or an object
- * reference takes a reference (tt_thread_ref/unref), or pins the thread when the pointer is kept for good. */
+/* tt_thread lifetime (process.cpp). A tt_thread is recycled for a new thread once its host thread has been reaped
+ * and its thread object is gone, unless it is pinned; its memory is never freed (a late wake on wake_seq is
+ * harmless). Code that uses a tt_thread pointer beyond a list lock or an object reference takes a reference
+ * (tt_thread_ref/unref), or pins the thread when the pointer is kept for good; code that only compares threads
+ * keeps tt_issuer() (the serial), never the bare pointer. */
 void tt_thread_ref(tt_thread *t);
 void tt_thread_unref(tt_thread *t);
 void tt_thread_pin_slow(tt_thread *t);
 static inline void tt_thread_pin(tt_thread *t) { if (t && !__atomic_load_n(&t->pinned, __ATOMIC_RELAXED)) tt_thread_pin_slow(t); }
+bool tt_thread_has_teb(void);   /* async-signal-safe */
+/* the calling thread, for "issued by this thread" comparisons (CancelIo); 0 on a host thread without a TEB */
+static inline uint64_t tt_issuer(void) { return tt_thread_has_teb() ? tt_current()->serial : 0; }
 
 static inline void tt_set_last_error(DWORD e) { TEB_FIELD(DWORD, TEB_LastErrorValue) = e; }
 static inline DWORD tt_get_last_error(void) { return TEB_FIELD(DWORD, TEB_LastErrorValue); }

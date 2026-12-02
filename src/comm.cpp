@@ -96,7 +96,7 @@ struct comm_op {
     bool queued_ends = false;       /* ReadIntervalTimeout = MAXDWORD with a total timeout: bytes queued when the
                                        read starts complete it at once (serial.sys "os2ssreturn") */
     bool started = false;           /* serviced at the head of the queue once */
-    tt_thread *issuer;
+    uint64_t issuer;   /* tt_issuer() */
     bool finished = false; DWORD status = 0;
 };
 }
@@ -485,7 +485,7 @@ void tt_comm_release(tt_object *o)
 static bool cancel_ops(tt_comm *c, void *ov, tt_thread *only, int kinds /* bit per op_kind */)
 {
     bool any = false;
-    auto hit = [&](comm_op *op) { return (kinds & (1 << op->kind)) && (!ov || op->ov == ov) && (!only || op->issuer == only); };
+    auto hit = [&](comm_op *op) { return (kinds & (1 << op->kind)) && (!ov || op->ov == ov) && (!only || op->issuer == only->serial); };
     for (auto *v : { &c->reads, &c->writes })
         for (size_t i = 0; i < v->size();)
             if (hit((*v)[i])) { comm_op *op = (*v)[i]; v->erase(v->begin() + i); finish(c, op, ST_CANCELLED); any = true; }
@@ -517,7 +517,7 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
         return TRUE;
     }
     comm_op *op = new comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
-    op->issuer = tt_thread_has_teb() ? tt_current() : nullptr;
+    op->issuer = tt_issuer();
     pthread_mutex_lock(&c->m);
     COMMTIMEOUTS_ to = c->to;
     pthread_mutex_unlock(&c->m);
@@ -777,7 +777,7 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
     *mask = 0;
     comm_op *op = new comm_op{ OP_WAIT, nullptr, nullptr, 0 };
     op->mask_out = mask;
-    op->issuer = tt_thread_has_teb() ? tt_current() : nullptr;
+    op->issuer = tt_issuer();
     DWORD n;
     return submit(c, op, &n, ov, o->u.file.overlapped);
 }

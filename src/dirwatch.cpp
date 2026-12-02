@@ -58,7 +58,7 @@ struct tt_dirwatch {
     OVERLAPPED_ *ov = nullptr; dw_cb cb = nullptr;
     tt_object *thread = nullptr;   /* completion routine target (reference) */
     tt_object *owner = nullptr;    /* the directory (no reference: destroy unregisters first) */
-    tt_thread *issuer = nullptr;   /* CancelIo cancels only the calling thread's request */
+    uint64_t issuer = 0;   /* tt_issuer(): CancelIo cancels only the calling thread's request */
     uint32_t *sync_done = nullptr; DWORD *sync_bytes = nullptr; NTSTATUS *sync_status = nullptr;
     /* FindFirstChangeNotification */
     tt_object *event = nullptr;
@@ -280,7 +280,7 @@ bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     pthread_mutex_lock(&dw_lock);
     tt_dirwatch *w = o->u.file.watch;
-    bool hit = w && w->req && !w->sync_done && (!ov || ov == (void *)w->ov) && (!only || w->issuer == only);
+    bool hit = w && w->req && !w->sync_done && (!ov || ov == (void *)w->ov) && (!only || w->issuer == only->serial);
     if (hit) finish_locked(w, ST_CANCELLED, 0);
     pthread_mutex_unlock(&dw_lock);
     return hit;
@@ -315,7 +315,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         if (!w->subtree && subtree) { w->subtree = true; add_watches(w, "", 0); }
     }
     if (w->req) { pthread_mutex_unlock(&dw_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    w->req = true; w->buf = buf; w->len = len; w->ov = ov; w->cb = nullptr; w->thread = nullptr; w->issuer = tt_current();
+    w->req = true; w->buf = buf; w->len = len; w->ov = ov; w->cb = nullptr; w->thread = nullptr; w->issuer = tt_issuer();
     if (!ov) { w->sync_done = &done; w->sync_bytes = &sbytes; w->sync_status = &sstatus; }
     else {
         ov->Internal = ST_PENDING_; ov->InternalHigh = 0;

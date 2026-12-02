@@ -1039,7 +1039,7 @@ struct tt_hidh {
     pthread_cond_t c;
     uint8_t *ring;                   /* nbuf reports of len[0] bytes */
     uint32_t nbuf, head, count;
-    struct pend { void *ov; uint8_t *buf; tt_thread *issuer; };
+    struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; };
     std::vector<pend> pending;
     bool dead, stop;
     int stop_fd;
@@ -1183,7 +1183,7 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
         ov->InternalHigh = 0;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        h->pending.push_back({ ov, (uint8_t *)buf, tt_thread_has_teb() ? tt_current() : nullptr });
+        h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer() });
         pthread_mutex_unlock(&h->m);
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
@@ -1210,7 +1210,7 @@ bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only)
     std::vector<tt_hidh::pend> hit;
     pthread_mutex_lock(&h->m);
     for (size_t i = 0; i < h->pending.size(); )
-        if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
+        if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
         else i++;
     pthread_mutex_unlock(&h->m);
     for (auto &p : hit) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);

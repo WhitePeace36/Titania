@@ -342,7 +342,7 @@ typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
  * a new client brings another; transfers on the object's current fd took the next client's data. */
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
-                 completion_t apc = nullptr; tt_thread *thread = nullptr; tt_thread *issuer = nullptr; bool cancelled = false; };
+                 completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
 
@@ -470,7 +470,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     pending probe = { o, ov, buf, n, write, -1, h };
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it whenever the operation completes */
-    probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = tt_thread_has_teb() ? tt_current() : nullptr;
+    probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = tt_issuer();
     struct pollfd pf = { o->u.file.fd, (short)(write ? POLLOUT : POLLIN), 0 };
     if (poll(&pf, 1, 0) == 1) {
         DWORD status = 0, bytes = 0;
@@ -532,12 +532,12 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     {
         pending *u = new pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
-        u->issuer = tt_thread_has_teb() ? tt_current() : nullptr;
+        u->issuer = tt_issuer();
         if (tt_uring_poll(h, o, ov, listen_fd, POLLIN, nullptr, uring_ready, uring_done, u)) return true;
         delete u;
     }
     pending *p = new pending{ o, ov, NULL, 0, false, eventfd(0, EFD_CLOEXEC), h, listen_fd };
-    p->issuer = tt_thread_has_teb() ? tt_current() : nullptr;
+    p->issuer = tt_issuer();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
@@ -560,7 +560,7 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
-        if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only) && !p->cancelled) {
+        if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled) {
             p->cancelled = true;
             uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
         }

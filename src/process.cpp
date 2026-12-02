@@ -1055,17 +1055,32 @@ static void thread_list_remove(tt_thread *t)
     }
     pthread_mutex_unlock(&tt_threads_lock);
 }
-/* The tt_thread itself: freed when the last reference goes -- the host thread's (dropped once reap_threads has
+/* The tt_thread itself: recycled when the last reference goes -- the host thread's (dropped once reap_threads has
  * joined it: threads ended by TerminateThread or ExitProcess, the main thread and adopted host threads keep theirs)
  * and the thread objects' (OpenThread, handles, waits). (Bug: it was never freed, 320 bytes a thread, more with a
  * description or a suspension context: a program that starts threads for short jobs grew without end.) Pointers
- * kept elsewhere for good -- a window's or message queue's thread, the issuer of an asynchronous I/O -- pin it. */
+ * kept elsewhere for good -- a window's or message queue's thread, an APC target -- pin it.
+ * The memory is type-stable: it goes to thread_pool, never back to the heap, and the next thread_alloc reuses it
+ * with wake_seq kept as it is. A signaller that published a wait's result and wakes the waiter afterwards
+ * (sync.cpp wake_deferred, iocp.cpp wake_thread, tt_thread_wake) may still do that after the waiter saw the
+ * result, ended and was recycled: its wake_seq++ and futex wake hit a live tt_thread word, a spurious wake that
+ * every wait loop tolerates. (Review 100 F1: returned to malloc, that late wake wrote into freed heap memory.)
+ * serial tells one use of the memory from the next: code that only compares a thread (CancelIo's "issued by
+ * this thread") compares serials, never the pointer. */
+static pthread_mutex_t thread_pool_lock = PTHREAD_MUTEX_INITIALIZER;   /* no-suspend region: thread_alloc needs it */
+static tt_thread *thread_pool;   /* recycled tt_threads, linked through reap_next */
+static uint64_t thread_serial;   /* (thread_pool_lock) */
 void tt_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED); }
 void tt_thread_unref(tt_thread *t)
 {
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
     free(t->susp_ctx); free(t->init_ctx); free(t->description);
-    free(t);
+    t->susp_ctx = NULL; t->init_ctx = NULL; t->description = NULL;
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&thread_pool_lock);
+    t->reap_next = thread_pool; thread_pool = t;
+    pthread_mutex_unlock(&thread_pool_lock);
+    tt_nosuspend_leave();
 }
 void tt_thread_pin_slow(tt_thread *t) { if (!__atomic_exchange_n(&t->pinned, 1, __ATOMIC_ACQ_REL)) tt_thread_ref(t); }
 /* the thread object is being destroyed (its last reference went): nothing names it through the thread any more */
@@ -1103,7 +1118,7 @@ tt_object *tt_thread_object_by_id(DWORD tid)
 
 /* A thread's memory is one mapping, [signal alt stack][TEB] (an overflowing alt stack runs off the mapping,
  * not into the TEB), plus its TLS arrays. It is freed once the thread has ended (reap_threads); the small
- * tt_thread itself stays: thread objects, wait blocks and late futex wakes may still name it.
+ * tt_thread itself goes to thread_pool once nothing references it (tt_thread_unref).
  * Bug: nothing was ever freed (~90 KB a thread: TEB, alt stack, TLS arrays), and the mmap results were not
  * checked: a 32-bit process crashed in thread_alloc once ~50000 threads had used up its address space. */
 #define ALTSTACK_SIZE 0x10000
@@ -1135,11 +1150,24 @@ static uint8_t *thread_block_alloc(void)
 static tt_thread *thread_alloc(void)
 {
     size_t sz = (sizeof(tt_thread) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
-    tt_thread *t = (tt_thread *)aligned_alloc(64, sz);
     void *exp = calloc(TLS_EXPANSION_SLOTS, sizeof(void *));
-    uint8_t *blk = t && exp ? thread_block_alloc() : NULL;
-    if (!blk) { free(t); free(exp); return NULL; }
-    memset(t, 0, sz);
+    uint8_t *blk = exp ? thread_block_alloc() : NULL;
+    if (!blk) { free(exp); return NULL; }
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&thread_pool_lock);
+    tt_thread *t = thread_pool;
+    if (t) thread_pool = t->reap_next;
+    uint64_t serial = ++thread_serial;
+    pthread_mutex_unlock(&thread_pool_lock);
+    tt_nosuspend_leave();
+    if (t) {   /* recycled (see tt_thread_unref): everything but wake_seq, which a late waker may still bump */
+        size_t a = offsetof(tt_thread, wake_seq), b = a + sizeof t->wake_seq;
+        memset(t, 0, a); memset((uint8_t *)t + b, 0, sz - b);
+    } else if ((t = (tt_thread *)aligned_alloc(64, sz))) memset(t, 0, sz);
+    else {   /* (the block goes back the way thread_free_memory hands it on) */
+        syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); free(exp); return NULL;
+    }
+    t->serial = serial;
     t->teb = blk + ALTSTACK_SIZE;
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
