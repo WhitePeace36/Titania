@@ -940,7 +940,7 @@ DLLs (`triggers`), x64 and x86. Their installers no longer change, so each is pi
 |---|---|---|---|---|
 | `vc2005` | 2005 SP1 MFC security update, 8.0.50727.6195 | IExpress + MSI: `/q:a /c:"msiexec /i vcredist.msi /qn"` | Root 2011 | `Microsoft.VC80.CRT` and `.MFC` in `winsxs` |
 | `vc2008` | 2008 SP1 MFC security update, 9.0.30729.6161 | SFX + `install.exe` + MSI: `/q` | Root 2011 | `Microsoft.VC90.CRT` and `.MFC` in `winsxs` |
-| `vc2010` | 2010 SP1, 10.0.40219.1 (the installer is the MFC security update; its `.msp` patch to .325 is not applied: `msi.dll` has no patch support yet) | VS setup engine: `/q /norestart` | Root 2011 | `10.0\VC\VCRedist\<arch>` `Installed`=1, msvcr100/msvcp100/mfc100 |
+| `vc2010` | 2010 SP1, 10.0.40219.1 (the installer is the MFC security update: its `.msp` (KB2565063) takes MFC/ATL to .325) | VS setup engine: `/q /norestart` | Root 2011 | `10.0\VC\VCRedist\<arch>` `Installed`=1, msvcr100/msvcp100/mfc100 |
 | `vc2012` | 2012 Update 4, 11.0.61030 | Burn: `/install /quiet /norestart /log` | Microsoft Root Certificate Authority (2001), SHA-1 chain | `11.0\VC\Runtimes\<arch>`, msvcr110/msvcp110/mfc110 |
 | `vc2013` | 2013 Update 5, 12.0.40664 | Burn: the same | Root 2001 | `12.0\VC\Runtimes\<arch>`, msvcr120/msvcp120/mfc120 |
 | `dotnet48` | .NET Framework 4.8 (4.8.03761) | the offline installer (`NDP48-x86-x64-AllOS-ENU.exe`) only unpacks (`/x:%DIR% /q`); its `netfx_Full_x64.msi` (+ `netfx_Full.mzz`), signature-checked like the installer, is installed with `/qn /norestart` | Root 2011 | `NDP\v4\Full` `Install`=1, `mscoreei.dll` and `clr.dll` in `Framework64` and `Framework\v4.0.30319` |
@@ -1249,6 +1249,15 @@ the redirection state the calling thread had when the install started, and the h
 verbose log names the installing process's image (`Calling process:`). Products register in the Windows layout
 (`Classes\Installer\Products`, `UserData\<SID>\Products\...\InstallProperties`, `Uninstall`,
 `UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer`.
+Transforms (`src/msi_patch.cpp`): `MsiDatabaseApplyTransform` and `TRANSFORMS` (files, `:substorages`,
+validated against the product code/language/version/upgrade code, cached in `C:\windows\Installer\{ProductCode}`
+and applied again in maintenance). Patches (`.msp`): `PATCH=`, `MsiApplyPatch`, `MsiApplyMultiplePatches`,
+`msiexec /p /update /uninstall`; the patch's transforms change the product's database in memory (the cached
+package stays as installed), its cabinets are read from the patch, its files are numbered after those already in
+the database and a taken media `DiskId` moves on (patches from one base number alike); patches are applied in
+`MsiPatchSequence` order, cached and registered (`Products\..\Patches`, `UserData\..\Patches`), applied again in
+maintenance and by `MsiOpenPackage`, removed with `MsiRemovePatches`/`MSIPATCHREMOVE` (`AllowRemoval`) or with
+the product. Binary-delta file patches (Patch table, PA19/PA30) fail with `ERROR_PATCH_PACKAGE_UNSUPPORTED`.
 `msiexec.exe` (like `netsh.exe`, `hostopen.exe` and `regsvr32.exe`, `src/regsvr32.cpp`: `/s /u /n
 /i[:cmdline]` with Windows' exit codes) is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
 in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
