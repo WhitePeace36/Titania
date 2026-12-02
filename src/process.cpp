@@ -1130,6 +1130,7 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + TEB_Peb) = tt_peb;
     *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
+    *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
     *(tt_thread **)(t->teb + 0x1FF8) = t;
     t->exit_code = STILL_ACTIVE;
     return t;
@@ -1140,6 +1141,8 @@ static void thread_free_memory(tt_thread *t)
 {
     uint8_t *blk = t->teb - ALTSTACK_SIZE;
     free(*(void **)(t->teb + TEB_TlsExpansionSlots));
+    free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
+    *(void **)(t->teb + TEB_ReservedForOle) = NULL;
     if (t->tls_blocks) { for (int i = 0; i < 64; i++) free(t->tls_blocks[i]); free(t->tls_blocks); t->tls_blocks = NULL; }
     free(t->init_ctx); t->init_ctx = NULL;
     dead_lock_enter();

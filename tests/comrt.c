@@ -1132,6 +1132,46 @@ static void test_winrt_runtime(void)
     pWindowsDeleteString(cls);
 }
 
+/* TEB ReservedForOle: ole32's SOleTlsData with the apartment flags programs read directly (Chromium's
+ * GetComApartmentTypeForThread). Bug: Titania left it NULL, so WebView2's environment creation failed with
+ * CO_E_NOTINITIALIZED on an STA thread. Layout: two pointers, apartment id, flags (STA 0x80, MTA 0x100,
+ * DISABLE_OLE1DDE 0x40), TLS map index, TLS slot pointer, CoInitialize count. */
+typedef struct { void *thread_base, *sm_allocator; DWORD apartment_id, flags; LONG tls_map_index; void **tls_slot; DWORD com_inits, ole_inits; } OleTlsHead;
+static OleTlsHead *ole_tls(void) { return *(OleTlsHead **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1758 : 0xF80)); }   /* TEB.ReservedForOle */
+static DWORD WINAPI ole_tls_thread(void *arg)
+{
+    int *bad = (int *)arg;
+    if (ole_tls()) { printf("FAIL: a new thread has an OLE TLS block\n"); (*bad)++; }   /* made at CoInitializeEx */
+    if (CoInitializeEx(NULL, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE) != S_OK) (*bad)++;
+    OleTlsHead *o = ole_tls();
+    if (!o || (o->flags & 0x1C0) != 0x140 || o->com_inits != 1) { printf("FAIL: MTA block %p flags %#lx\n", (void *)o, o ? o->flags : 0); (*bad)++; }
+    if (CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) != RPC_E_CHANGED_MODE) (*bad)++;   /* the other model: unchanged */
+    if (o && ((o->flags & 0x180) != 0x100 || o->com_inits != 1)) (*bad)++;
+    CoUninitialize();
+    if (ole_tls() != o || (o && (o->flags & 0x1C0))) { printf("FAIL: MTA block after CoUninitialize\n"); (*bad)++; }
+    return 0;
+}
+static void test_ole_tls(void)
+{
+    OleTlsHead *o = ole_tls();
+    CHECK(o != NULL);   /* main() is in an STA */
+    if (!o) return;
+    CHECK((o->flags & 0x180) == 0x80 && o->com_inits == 1);
+    CHECK(o->apartment_id == GetCurrentThreadId());
+    CHECK_HR(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), S_FALSE);
+    CHECK(o->com_inits == 2 && (o->flags & 0x180) == 0x80 && ole_tls() == o);
+    CHECK_HR(CoInitializeEx(NULL, COINIT_MULTITHREADED), RPC_E_CHANGED_MODE);
+    CHECK(o->com_inits == 2);
+    CoUninitialize();
+    CHECK(o->com_inits == 1 && (o->flags & 0x80));
+    int bad = 0;
+    HANDLE t = CreateThread(NULL, 0, ole_tls_thread, &bad, 0, NULL);
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    if (t) CloseHandle(t);
+    CHECK(bad == 0);
+    CHECK((o->flags & 0x180) == 0x80);   /* another thread's apartment does not touch this one */
+}
+
 int main(void)
 {
     DWORD c;
@@ -1139,6 +1179,7 @@ int main(void)
     CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &c), CO_E_NOTINITIALIZED);
     CHECK_HR(CoRevokeClassObject(1), CO_E_NOTINITIALIZED);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    test_ole_tls();
     test_inproc_servers();
     test_registered_class_objects();
     test_mta_usage();

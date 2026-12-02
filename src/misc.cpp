@@ -491,6 +491,25 @@ static __thread int com_init;
 static __thread int com_apt = -1;
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
 static bool main_sta_taken;
+/* The TEB's ReservedForOle points to ole32's per-thread SOleTlsData, made at the thread's first CoInitializeEx and
+ * kept until the thread ends (freed with the TEB, src/process.cpp). Programs read its apartment flags directly:
+ * Chromium's base::win::GetComApartmentTypeForThread (WebView2's EmbeddedBrowserWebView.dll fails environment creation
+ * with CO_E_NOTINITIALIZED when an STA thread has no such block). Layout as Windows: thread base, small allocator,
+ * apartment id, flags, TLS map index, TLS slot, CoInitialize count, OleInitialize count; the rest is not used here. */
+namespace {
+struct OleTls { void *thread_base, *sm_allocator; DWORD apartment_id, flags; LONG tls_map_index; void **tls_slot; DWORD com_inits, ole_inits; BYTE rest[0x100]; };
+static_assert(__builtin_offsetof(OleTls, flags) == 2 * sizeof(void *) + 4, "SOleTlsData dwFlags");
+constexpr DWORD OLETLS_DISABLE_OLE1DDE = 0x40, OLETLS_APARTMENTTHREADED = 0x80, OLETLS_MULTITHREADED = 0x100;
+OleTls *ole_tls(bool make)
+{
+    OleTls *o = TEB_FIELD(OleTls *, TEB_ReservedForOle);
+    if (!o && make && (o = (OleTls *)calloc(1, sizeof *o))) {
+        o->apartment_id = (DWORD)syscall(SYS_gettid);
+        TEB_FIELD(OleTls *, TEB_ReservedForOle) = o;
+    }
+    return o;
+}
+}
 static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
 {
     (void)r;
@@ -498,11 +517,17 @@ static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
     if (com_init) {
         if ((com_apt == APT_MTA) != (want == APT_MTA)) return (LONG)0x80010106;   /* RPC_E_CHANGED_MODE */
         com_init++;
+        if (OleTls *o = ole_tls(false)) o->com_inits++;
         return S_FALSE;
     }
     com_init = 1;
     if (want == APT_MTA) { com_apt = APT_MTA; __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL); }
     else com_apt = __atomic_exchange_n(&main_sta_taken, true, __ATOMIC_ACQ_REL) ? APT_STA : APT_MAINSTA;
+    if (OleTls *o = ole_tls(true)) {
+        o->flags = (o->flags & ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE)) |
+                   (want == APT_MTA ? OLETLS_MULTITHREADED : OLETLS_APARTMENTTHREADED) | ((m & 4 /* COINIT_DISABLE_OLE1DDE */) ? OLETLS_DISABLE_OLE1DDE : 0);
+        o->com_inits = 1;
+    }
     return S_OK;
 }
 static WINAPI LONG tt_CoInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
@@ -516,7 +541,11 @@ long tt_com_apartment(void)
 }
 static WINAPI void tt_CoUninitialize(void)
 {
-    if (!com_init || --com_init) return;
+    if (!com_init) return;
+    OleTls *o = ole_tls(false);
+    if (o && o->com_inits) o->com_inits--;
+    if (--com_init) return;
+    if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
     if (com_apt == APT_MTA) { if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0); }
     else tt_com_revoke_apartment((long)syscall(SYS_gettid));
     com_apt = -1;
