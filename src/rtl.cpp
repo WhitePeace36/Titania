@@ -964,14 +964,6 @@ static WINAPI BOOL tt_LocalFileTimeToFileTime(const FILETIME *in, FILETIME *out)
 
 /* ================================================================== kernel32: misc */
 
-/* every Windows heap is the one process heap here, which keeps no walkable entry list: a walk ends at once */
-struct PROCESS_HEAP_ENTRY_ { void *lpData; DWORD cbData; BYTE cbOverhead, iRegionIndex; WORD wFlags; BYTE rest[24]; };
-static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
-{
-    if (!heap || !e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_NO_MORE_ITEMS);
-    return FALSE;
-}
 static WINAPI BOOL tt_GetComputerNameExA(int type, char *buf, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1057,7 +1049,7 @@ TT_EXPORTS("ntdll", rtl,
     TT_X(RtlIsTextUnicode))
 TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
 TT_EXPORTS("kernel32", rtl_k32,
-    TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(LocalFileTimeToFileTime), TT_X(HeapWalk), TT_X(GetComputerNameExA),
+    TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(LocalFileTimeToFileTime), TT_X(GetComputerNameExA),
     TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx),
     TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx), TT_X(GetNumberFormatA),
     TT_X(GetCurrencyFormatA))

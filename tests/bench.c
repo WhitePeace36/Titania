@@ -10,6 +10,27 @@ static DWORD WINAPI nop(void *p) { return 0; }
 static HANDLE port_a, port_b;
 static DWORD WINAPI iocp_pong(void *p) { DWORD b; ULONG_PTR k; OVERLAPPED *o; for (;;) { GetQueuedCompletionStatus(port_a, &b, &k, &o, INFINITE); if (!k) return 0; PostQueuedCompletionStatus(port_b, 0, 1, NULL); } }
 static DWORD WINAPI iocp_pong_ex(void *p) { OVERLAPPED_ENTRY e; ULONG n; for (;;) { GetQueuedCompletionStatusEx(port_a, &e, 1, &n, INFINITE, TRUE); if (!e.lpCompletionKey) return 0; PostQueuedCompletionStatus(port_b, 0, 1, NULL); } }
+static HANDLE bh_heap; static volatile LONG bh_go;
+static DWORD WINAPI bh_thread(void *arg)
+{
+    (void)arg; void *p[64];
+    while (!bh_go) YieldProcessor();
+    for (int i = 0; i < 20000; i++) { for (int j = 0; j < 16; j++) p[j] = HeapAlloc(bh_heap, 0, 16 + j * 24); for (int j = 0; j < 16; j++) HeapFree(bh_heap, 0, p[j]); }
+    return 0;
+}
+/* ns per HeapAlloc+HeapFree pair with n threads on one heap at once (wall time / pairs per thread) */
+double bench_heap_threads(HANDLE h, int n)
+{
+    HANDLE th[16]; LARGE_INTEGER f, a, b;
+    bh_heap = h; bh_go = 0;
+    for (int i = 0; i < n; i++) th[i] = CreateThread(NULL, 0, bh_thread, NULL, 0, NULL);
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    bh_go = 1;
+    WaitForMultipleObjects(n, th, TRUE, INFINITE);
+    QueryPerformanceCounter(&b);
+    for (int i = 0; i < n; i++) CloseHandle(th[i]);
+    return (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / (20000.0 * 16);
+}
 int main(void) {
     const int N = 2000000; double t;
     CRITICAL_SECTION cs; InitializeCriticalSection(&cs);
@@ -43,6 +64,15 @@ int main(void) {
     /* paths games hit every frame: heap, CRT malloc, polling the message queue, kernel objects */
     HANDLE heap = GetProcessHeap(); void *ptrs[64];
     t = now_ns(); for (int i = 0; i < N / 64; i++) { for (int j = 0; j < 64; j++) ptrs[j] = HeapAlloc(heap, 0, 64 + j * 16); for (int j = 0; j < 64; j++) HeapFree(heap, 0, ptrs[j]); } printf("HeapAlloc+HeapFree (64-1KB)   %7.1f ns\n", (now_ns() - t) / N);
+    { HANDLE ph2 = HeapCreate(0, 0, 0);   /* a private heap (its own arena) */
+      t = now_ns(); for (int i = 0; i < N / 64; i++) { for (int j = 0; j < 64; j++) ptrs[j] = HeapAlloc(ph2, 0, 64 + j * 16); for (int j = 0; j < 64; j++) HeapFree(ph2, 0, ptrs[j]); } printf("HeapAlloc+HeapFree private    %7.1f ns\n", (now_ns() - t) / N);
+      HeapDestroy(ph2); }
+    { /* four threads at once: the process heap, then one private heap (the VS2005-2010 CRT's _crtheap) */
+      extern double bench_heap_threads(HANDLE, int);
+      printf("HeapAlloc+HeapFree 4 threads   %7.1f ns (process heap)\n", bench_heap_threads(GetProcessHeap(), 4));
+      HANDLE ph3 = HeapCreate(0, 4096, 0);
+      printf("HeapAlloc+HeapFree 4 threads   %7.1f ns (one private heap)\n", bench_heap_threads(ph3, 4));
+      HeapDestroy(ph3); }
     t = now_ns(); for (int i = 0; i < N / 64; i++) { for (int j = 0; j < 64; j++) ptrs[j] = malloc(64 + j * 16); for (int j = 0; j < 64; j++) free(ptrs[j]); } printf("malloc+free (64-1KB)          %7.1f ns\n", (now_ns() - t) / N);
     t = now_ns(); for (int i = 0; i < N / 100; i++) { void *v = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); VirtualFree(v, 0, MEM_RELEASE); } printf("VirtualAlloc+Free 64K         %7.1f ns\n", (now_ns() - t) / (N / 100));
     t = now_ns(); for (int i = 0; i < N; i++) GetTickCount64(); printf("GetTickCount64                %7.1f ns\n", (now_ns() - t) / N);

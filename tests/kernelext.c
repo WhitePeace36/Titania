@@ -1928,6 +1928,291 @@ static void test_commit_figures(void)
 
 /* HeapFree & co. on pointers that are no live block fail as on Windows (FALSE / NULL / (SIZE_T)-1,
  * ERROR_INVALID_PARAMETER, ERROR_NOACCESS where nothing is mapped) instead of taking the process down */
+/* B3: private heaps. Bug: HeapCreate without HEAP_CREATE_ENABLE_EXECUTE returned a made-up handle and its
+ * blocks came from the process heap: HeapDestroy freed nothing (an arena-style program grew without bound), a
+ * heap with a maximum never filled up, HeapDestroy of anything returned TRUE, HeapValidate took any heap's
+ * block for every heap, GetProcessHeaps and HeapWalk saw one heap, HeapLock locked nothing */
+static SIZE_T rss_now(void)
+{
+    PROCESS_MEMORY_COUNTERS pmc = { sizeof pmc };
+    return GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc) ? pmc.WorkingSetSize : 0;
+}
+static HANDLE lock_heap; static volatile LONG lock_heap_done;
+static DWORD WINAPI lock_heap_thread(void *arg)
+{
+    (void)arg;
+    void *p = HeapAlloc(lock_heap, 0, 100);   /* waits while the main thread holds HeapLock */
+    InterlockedExchange(&lock_heap_done, 1);
+    return p && HeapFree(lock_heap, 0, p);
+}
+static DWORD WINAPI churn_heap_thread(void *arg)
+{
+    HANDLE h = arg; void *p[64] = { 0 }; DWORD bad = 0;
+    for (int i = 0; i < 20000; i++) {
+        int k = (i * 7919) & 63;
+        if (p[k]) { if (HeapSize(h, 0, p[k]) != (SIZE_T)(16 + k * 40) || ((BYTE *)p[k])[0] != (BYTE)k) bad++; HeapFree(h, 0, p[k]); p[k] = NULL; }
+        else if ((p[k] = HeapAlloc(h, 0, 16 + k * 40))) ((BYTE *)p[k])[0] = (BYTE)k; else bad++;
+    }
+    for (int k = 0; k < 64; k++) if (p[k]) HeapFree(h, 0, p[k]);
+    return bad;
+}
+/* review 114 R1: a thread whose cache holds blocks of a heap another thread has HeapLock'ed gives them back
+ * at its end (mode 0) or when it moves on to another heap (mode 1). Bug: it took the heaps' list lock, then
+ * waited for the locked heap: the holder hung in HeapCreate, or waiting for the thread */
+static HANDLE r1_heap, r1_other, r1_ready, r1_go, r1_moved; static void *r1_blocks[8];
+static DWORD WINAPI r1_thread(void *arg)
+{
+    for (int i = 0; i < 8; i++) r1_blocks[i] = HeapAlloc(r1_heap, 0, 32);
+    for (int i = 0; i < 8; i++) HeapFree(r1_heap, 0, r1_blocks[i]);   /* (into this thread's cache) */
+    SetEvent(r1_ready);
+    WaitForSingleObject(r1_go, INFINITE);
+    if (arg) {   /* frees elsewhere until the cache moves to the other heap */
+        for (int i = 0; i < 100; i++) HeapFree(r1_other, 0, HeapAlloc(r1_other, 0, 48));
+        SetEvent(r1_moved);
+        WaitForSingleObject(r1_go, INFINITE);
+    }
+    return 0;
+}
+static DWORD WINAPI r1_create_thread(void *arg) { (void)arg; HANDLE h = HeapCreate(0, 0, 0); return h && HeapDestroy(h); }
+static void test_heap_lock_cache(int mode)
+{
+    r1_heap = HeapCreate(0, 0, 0); r1_other = HeapCreate(0, 0, 0);
+    r1_ready = CreateEventA(NULL, FALSE, FALSE, NULL); r1_go = CreateEventA(NULL, FALSE, FALSE, NULL); r1_moved = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, r1_thread, (void *)(INT_PTR)mode, 0, NULL);
+    CHECK(WaitForSingleObject(r1_ready, 5000) == WAIT_OBJECT_0);
+    CHECK(HeapLock(r1_heap));
+    SetEvent(r1_go);
+    /* the thread gives its cache back meanwhile: neither it nor a HeapCreate elsewhere waits for HeapUnlock */
+    DWORD w = WaitForSingleObject(mode ? r1_moved : th, 3000);
+    HANDLE ct = CreateThread(NULL, 0, r1_create_thread, NULL, 0, NULL);
+    DWORD wc = WaitForSingleObject(ct, 3000);
+    if (w != WAIT_OBJECT_0 || wc != WAIT_OBJECT_0) printf("FAIL R1 mode %d: %s hangs while a HeapLock is held\n", mode, w != WAIT_OBJECT_0 ? "the cache handover" : "HeapCreate");
+    CHECK(w == WAIT_OBJECT_0 && wc == WAIT_OBJECT_0);
+    HANDLE h3 = NULL;
+    if (w == WAIT_OBJECT_0 && wc == WAIT_OBJECT_0) { h3 = HeapCreate(0, 0, 0); CHECK(h3 != NULL); }   /* (the holder itself) */
+    CHECK(HeapUnlock(r1_heap));   /* (with the bug: what lets the hung threads go on) */
+    WaitForSingleObject(ct, INFINITE); CloseHandle(ct);
+    if (mode) { if (w != WAIT_OBJECT_0) WaitForSingleObject(r1_moved, INFINITE); SetEvent(r1_go); }
+    WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    if (h3) CHECK(HeapDestroy(h3));
+    /* the blocks the thread gave back are the heap's again: no leak, the heap whole */
+    void *p = HeapAlloc(r1_heap, 0, 32); int back = 0;
+    for (int i = 0; i < 8; i++) back |= p == r1_blocks[i];
+    CHECK(p && back);
+    CHECK(HeapValidate(r1_heap, 0, NULL));
+    CHECK(HeapDestroy(r1_heap) && HeapDestroy(r1_other));
+    CloseHandle(r1_ready); CloseHandle(r1_go); CloseHandle(r1_moved);
+}
+static void *nomem_jb[5];
+static volatile DWORD nomem_code;
+static LONG WINAPI nomem_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xC0000017 /* STATUS_NO_MEMORY */) return EXCEPTION_CONTINUE_SEARCH;
+    nomem_code = ep->ExceptionRecord->ExceptionCode;
+    __builtin_longjmp(nomem_jb, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+/* HeapAlloc that may raise: the exception code it raised, 0 when it returned (*out: the block) */
+static __attribute__((noinline)) DWORD alloc_catching(HANDLE h, DWORD flags, SIZE_T n, void **out)
+{
+    nomem_code = 0; *out = (void *)1;
+    void *veh = AddVectoredExceptionHandler(1, nomem_veh);
+    if (!__builtin_setjmp(nomem_jb)) *out = HeapAlloc(h, flags, n);
+    RemoveVectoredExceptionHandler(veh);
+    return nomem_code;
+}
+static void test_private_heaps(void)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    /* HeapDestroy gives the memory back: 1000 times create, allocate and touch 1 MiB, destroy */
+    SIZE_T rss0 = rss_now();
+    void *first = NULL;
+    for (int i = 0; i < 1000; i++) {
+        HANDLE h = HeapCreate(0, 0, 0);
+        BYTE *p = h ? HeapAlloc(h, 0, 1 << 20) : NULL;
+        if (!p) { CHECK(p != NULL); break; }
+        memset(p, i, 1 << 20);
+        if (!i) first = p;
+        if (!HeapDestroy(h)) { CHECK(0); break; }
+    }
+    SIZE_T rss1 = rss_now();
+    if (rss1 > rss0 + (64 << 20)) printf("RSS grew by %lu KiB over 1000 heaps\n", (unsigned long)((rss1 - rss0) >> 10));
+    CHECK(rss0 && rss1 <= rss0 + (64 << 20));
+    CHECK(VirtualQuery(first, &mbi, sizeof mbi) && mbi.State == MEM_FREE);
+    /* the handle: 64 KiB aligned (Windows, Wine's heap.c); GetProcessHeaps lists the heaps, oldest first */
+    DWORD n0 = GetProcessHeaps(0, NULL);
+    HANDLE h1 = HeapCreate(0, 0, 0), h2 = HeapCreate(HEAP_NO_SERIALIZE, 0x10000, 0);
+    CHECK(h1 && h2 && h1 != GetProcessHeap() && !((ULONG_PTR)h1 & 0xFFFF) && !((ULONG_PTR)h2 & 0xFFFF));
+    HANDLE hs[64]; hs[0] = (HANDLE)0x1234;
+    CHECK(GetProcessHeaps(0, NULL) == n0 + 2);
+    CHECK(GetProcessHeaps(1, hs) == n0 + 2 && hs[0] == (HANDLE)0x1234);   /* too small: nothing written */
+    CHECK(n0 + 2 <= 64 && GetProcessHeaps(64, hs) == n0 + 2 && hs[0] == GetProcessHeap() && hs[n0] == h1 && hs[n0 + 1] == h2);
+    /* blocks: sizes, zeroing, growth, the whole heap validates */
+    BYTE *a = HeapAlloc(h1, HEAP_ZERO_MEMORY, 300), *b = HeapAlloc(h1, 0, 5000), *c = HeapAlloc(h2, 0, 24);
+    CHECK(a && b && c && !((ULONG_PTR)a & 15) && !((ULONG_PTR)b & 15));
+    int nz = 0; for (int i = 0; a && i < 300; i++) nz |= a[i];
+    CHECK(nz == 0 && HeapSize(h1, 0, a) == 300 && HeapSize(h1, 0, b) == 5000 && HeapSize(h2, 0, c) == 24);
+    if (b) memset(b, 0x3c, 5000);
+    BYTE *b2 = HeapReAlloc(h1, 0, b, 200000);
+    CHECK(b2 && b2[0] == 0x3c && b2[4999] == 0x3c && HeapSize(h1, 0, b2) == 200000);
+    if (b2) b = b2;
+    CHECK(HeapValidate(h1, 0, NULL) && HeapValidate(h2, 0, NULL));
+    /* a block belongs to its heap: HeapValidate with another heap's handle fails (Windows), HeapSize still
+     * reads the block (as the process heap's functions always took private blocks) */
+    BYTE *q = HeapAlloc(GetProcessHeap(), 0, 64);
+    SetLastError(0xdeadbeef);
+    CHECK(HeapValidate(h1, 0, a) && !HeapValidate(h2, 0, a) && !HeapValidate(GetProcessHeap(), 0, a) && !HeapValidate(h1, 0, q));
+    CHECK(GetLastError() == 0xdeadbeef && HeapValidate(GetProcessHeap(), 0, q));
+    CHECK(HeapSize(h2, 0, a) == 300 && HeapSize(GetProcessHeap(), 0, a) == 300);
+    CHECK(!HeapValidate((HANDLE)0x7ff10000, 0, NULL));
+    HeapFree(GetProcessHeap(), 0, q);
+    /* a big block has a segment of its own, which goes back when it is freed */
+    BYTE *big = HeapAlloc(h1, 0, 3 << 20);
+    CHECK(big != NULL);
+    if (big) { big[(3 << 20) - 1] = 1; CHECK(HeapFree(h1, 0, big) && VirtualQuery(big, &mbi, sizeof mbi) && mbi.State == MEM_FREE); }
+    /* HeapWalk: the region, then every block in address order; ERROR_NO_MORE_ITEMS at the end */
+    {
+        PROCESS_HEAP_ENTRY e; memset(&e, 0, sizeof e);
+        int regions = 0, busy = 0, entries = 0, sawa = 0, sawb = 0, first_ok = 0;
+        SetLastError(0xdeadbeef);
+        while (entries < 1000 && HeapWalk(h1, &e)) {
+            if (!entries) first_ok = (e.wFlags & PROCESS_HEAP_REGION) && e.lpData == h1 && e.cbData <= 0x1000;
+            entries++;
+            if (e.wFlags & PROCESS_HEAP_REGION) regions++;
+            else if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) { busy++; sawa |= e.lpData == a && e.cbData == 300; sawb |= e.lpData == b && e.cbData == 200000; }
+        }
+        CHECK(GetLastError() == ERROR_NO_MORE_ITEMS && first_ok && regions >= 1 && busy == 2 && sawa && sawb);
+        memset(&e, 0, sizeof e);
+        SetLastError(0xdeadbeef); CHECK(!HeapWalk((HANDLE)0x7ff10000, &e) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(!HeapWalk(h1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* HeapLock: another thread's call waits until HeapUnlock; the holder's own calls go through, nested */
+    lock_heap = h1; lock_heap_done = 0;
+    CHECK(HeapLock(h1) && HeapLock(h1));
+    BYTE *own = HeapAlloc(h1, 0, 50);
+    CHECK(own && HeapFree(h1, 0, own) && HeapValidate(h1, 0, NULL));
+    HANDLE th = CreateThread(NULL, 0, lock_heap_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(th, 300) == WAIT_TIMEOUT && !lock_heap_done);
+    CHECK(HeapUnlock(h1) && WaitForSingleObject(th, 100) == WAIT_TIMEOUT);   /* still held once */
+    CHECK(HeapUnlock(h1) && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    DWORD tr = 0; CHECK(GetExitCodeThread(th, &tr) && tr == 1 && lock_heap_done);
+    CloseHandle(th);
+    SetLastError(0xdeadbeef); CHECK(!HeapUnlock(h1) && GetLastError() == ERROR_NOT_OWNER);   /* not held */
+    CHECK(HeapLock(GetProcessHeap()) && HeapUnlock(GetProcessHeap()));
+    /* several threads on one heap */
+    HANDLE ths[4];
+    for (int i = 0; i < 4; i++) ths[i] = CreateThread(NULL, 0, churn_heap_thread, h2, 0, NULL);
+    WaitForMultipleObjects(4, ths, TRUE, INFINITE);
+    for (int i = 0; i < 4; i++) { DWORD r = 1; CHECK(GetExitCodeThread(ths[i], &r) && r == 0); CloseHandle(ths[i]); }
+    CHECK(HeapValidate(h2, 0, NULL));
+    /* HeapDestroy: the process heap stays; a handle that is no heap, or one destroyed before, fails */
+    CHECK(HeapFree(h1, 0, a) && HeapFree(h1, 0, b) && HeapFree(h2, 0, c));
+    CHECK(HeapDestroy(h1) && HeapDestroy(h2));
+    CHECK(GetProcessHeaps(0, NULL) == n0);
+    SetLastError(0xdeadbeef); CHECK(!HeapDestroy(h1) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!HeapDestroy(GetProcessHeap()) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!HeapDestroy(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!HeapDestroy((HANDLE)0x7ff10000) && GetLastError() == ERROR_INVALID_HANDLE);
+    BYTE *still = HeapAlloc(GetProcessHeap(), 0, 32);
+    CHECK(still && HeapFree(GetProcessHeap(), 0, still));
+    /* a fixed-size heap (dwMaximumSize) fills up: NULL, until a block is freed */
+    HANDLE fx = HeapCreate(0, 0, 0x10000);
+    CHECK(fx != NULL);
+    if (fx) {
+        void *blk[64]; int got = 0;
+        while (got < 64 && (blk[got] = HeapAlloc(fx, 0, 0x1000))) got++;
+        CHECK(got >= 8 && got < 16);
+        CHECK(HeapAlloc(fx, 0, 0x20000) == NULL && HeapAlloc(fx, 0, 0x1000) == NULL);
+        if (got) { CHECK(HeapFree(fx, 0, blk[0])); CHECK(HeapAlloc(fx, 0, 0x1000) != NULL); }
+        CHECK(HeapValidate(fx, 0, NULL) && HeapDestroy(fx));
+    }
+    /* small blocks freed are reused as they are, and merged back when a bigger block needs the room */
+    fx = HeapCreate(0, 0, 0x10000);
+    CHECK(fx != NULL);
+    if (fx) {
+        static void *sm[2048]; int ns = 0;
+        while (ns < 2048 && (sm[ns] = HeapAlloc(fx, 0, 48))) ns++;
+        CHECK(ns > 100 && ns < 2048 && HeapAlloc(fx, 0, 0x4000) == NULL);
+        for (int i = 0; i < ns; i++) HeapFree(fx, 0, sm[i]);
+        BYTE *whole = HeapAlloc(fx, 0, 0x8000);
+        CHECK(whole != NULL && HeapValidate(fx, 0, NULL));
+        BYTE *x1 = HeapAlloc(fx, 0, 32), *x2 = HeapAlloc(fx, 0, 400);   /* in place into a small block freed after it */
+        CHECK(x1 && x2 && x2 > x1 && HeapFree(fx, 0, x2) && HeapReAlloc(fx, HEAP_REALLOC_IN_PLACE_ONLY, x1, 300) == x1 && HeapSize(fx, 0, x1) == 300);
+        SetLastError(0xdeadbeef); CHECK(!HeapFree(fx, 0, x2) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a second free */
+        CHECK(HeapDestroy(fx));
+    }
+    /* review 114 M1: an in-use block costs its size and 32 bytes (64-bit) / 16 (32-bit), not 48/32 */
+    {
+        HANDLE g = HeapCreate(0, 0, 0);
+        BYTE *s1 = HeapAlloc(g, 0, 16), *s2 = HeapAlloc(g, 0, 16), *s3 = HeapAlloc(g, 0, 16);
+        CHECK(s1 && s2 && s3 && s2 - s1 == (sizeof(void *) == 8 ? 48 : 32) && s3 - s2 == s2 - s1);
+        CHECK(g && HeapDestroy(g));
+    }
+    /* review 114 L1: a 4 KiB fixed heap holds what Windows' does (bug: the 2.9 KB header took most of it: 18 blocks) */
+    fx = HeapCreate(0, 0, 0x1000);
+    if (fx) {
+        int k = 0; while (k < 1000 && HeapAlloc(fx, 0, 16)) k++;
+        CHECK(k >= (sizeof(void *) == 8 ? 60 : 90) && k < 1000);
+        CHECK(HeapDestroy(fx));
+    } else CHECK(fx != NULL);
+    /* review 114 L2: HEAP_GENERATE_EXCEPTIONS (the heap's or the call's) raises STATUS_NO_MEMORY; without it NULL */
+    fx = HeapCreate(HEAP_GENERATE_EXCEPTIONS, 0, 0x10000);
+    if (fx) {
+        void *r;
+        CHECK(alloc_catching(fx, 0, 0x1000, &r) == 0 && r != NULL);
+        CHECK(alloc_catching(fx, 0, 0x20000, &r) == 0xC0000017);
+        CHECK(HeapDestroy(fx));
+    } else CHECK(fx != NULL);
+    fx = HeapCreate(0, 0, 0x10000);
+    if (fx) {
+        void *r;
+        CHECK(alloc_catching(fx, 0, 0x20000, &r) == 0 && r == NULL);
+        CHECK(alloc_catching(fx, HEAP_GENERATE_EXCEPTIONS, 0x20000, &r) == 0xC0000017);
+        CHECK(alloc_catching(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS, 64, &r) == 0 && r && HeapFree(GetProcessHeap(), 0, r));
+        CHECK(HeapDestroy(fx));
+    } else CHECK(fx != NULL);
+    /* review 114 L3: a forged pointer with a matching magic and an unmapped header: FALSE, no fault */
+    {
+        HANDLE g = HeapCreate(0, 0, 0);
+        BYTE *real = g ? HeapAlloc(g, 0, 16) : NULL;
+        BYTE *two = VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(real && two && VirtualAlloc(two + 0x1000, 0x1000, MEM_COMMIT, PAGE_READWRITE));
+        if (real && two) {
+            ULONG_PTR key = ((ULONG_PTR *)real)[-1] ^ (ULONG_PTR)real;
+            BYTE *forged = two + 0x1000 + 16;
+            ((ULONG_PTR *)forged)[-1] = key ^ (ULONG_PTR)forged;
+            CHECK(!HeapValidate(g, 0, forged));
+            VirtualFree(two, 0, MEM_RELEASE);
+        }
+        if (g) CHECK(HeapDestroy(g));
+    }
+    /* review 114 H1: blocks freed by other threads, a heap destroyed while threads still cache its blocks, and
+     * a heap made again at the same address: every cache stays right */
+    for (int round = 0; round < 3; round++) {
+        HANDLE g = HeapCreate(0, 0, 0);
+        HANDLE ths2[4];
+        for (int i = 0; i < 4; i++) ths2[i] = CreateThread(NULL, 0, churn_heap_thread, g, 0, NULL);
+        WaitForMultipleObjects(4, ths2, TRUE, INFINITE);
+        for (int i = 0; i < 4; i++) { DWORD r = 1; CHECK(GetExitCodeThread(ths2[i], &r) && r == 0); CloseHandle(ths2[i]); }
+        CHECK(HeapValidate(g, 0, NULL));
+        BYTE *mine = HeapAlloc(g, 0, 40);
+        CHECK(mine && HeapFree(g, 0, mine));   /* (in this thread's cache now) */
+        SetLastError(0xdeadbeef); CHECK(!HeapFree(g, 0, mine) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a second free */
+        CHECK(!HeapValidate(g, 0, mine));
+        CHECK(HeapDestroy(g));
+    }
+    HANDLE fx2 = HeapCreate(0, 0, 4 << 20);   /* a block above the fixed heap's limit fails at once */
+    CHECK(fx2 && HeapAlloc(fx2, 0, 0x180000) == NULL && HeapAlloc(fx2, 0, 0x40000) != NULL && HeapDestroy(fx2));
+    /* more heaps at once than the old table of executable heaps held (256) */
+    static HANDLE many[300]; int made = 0;
+    for (; made < 300 && (many[made] = HeapCreate(made & 1 ? HEAP_CREATE_ENABLE_EXECUTE : 0, 0, 0)); made++) HeapAlloc(many[made], 0, 16);
+    CHECK(made == 300 && GetProcessHeaps(0, NULL) == n0 + 300);
+    for (int i = 0; i < made; i++) CHECK(HeapDestroy(many[i]));
+    CHECK(GetProcessHeaps(0, NULL) == n0);
+    test_heap_lock_cache(0);
+    test_heap_lock_cache(1);
+}
+
 static void test_heap_invalid(void)
 {
     HANDLE ph = GetProcessHeap();
@@ -2650,7 +2935,7 @@ int main(int argc, char **argv)
     /* tests/run_tests.sh: TITANIA_TICK_MS=15.625 kernelext.exe tick-coarse */
     if (argc > 1 && !strcmp(argv[1], "tick-coarse")) { test_tick_count(TICK_COARSE); if (!fails) printf("KERNELEXT TICK COARSE OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_TICK_START_MS=4294962296 kernelext.exe tick-wrap; first, before 5 s have passed */
-    if (argc > 1 && !strcmp(argv[1], "heap")) { test_heap_invalid(); if (!fails) printf("KERNELEXT HEAP OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "heap")) { test_heap_invalid(); test_private_heaps(); if (!fails) printf("KERNELEXT HEAP OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "commit")) { test_commit_figures(); if (!fails) printf("KERNELEXT COMMIT OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
     if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);
@@ -2685,6 +2970,7 @@ int main(int argc, char **argv)
     }
     test_global_local_memory();
     test_heap_invalid();
+    test_private_heaps();
 
     CHECK(MulDiv(5, 3, 2) == 8 && MulDiv(-5, 3, 2) == -8 && MulDiv(1, 1, 0) == -1 && MulDiv(100, 200, 50) == 400);
     CHECK(AreFileApisANSI());
