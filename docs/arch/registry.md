@@ -73,7 +73,14 @@ the redirection state the calling thread had when the install started, and the h
 32-bit process starts the real (64-bit) `system32\msiexec.exe`, never the redirected one. The
 verbose log names the installing process's image (`Calling process:`). Products register in the Windows layout
 (`Classes\Installer\Products`, `UserData\<SID>\Products\...\InstallProperties`, `Uninstall`,
-`UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer`.
+`UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer` under a name of its own
+(never over another product's cached package). Maintenance and removal by product code (`msiexec /x`,
+`MsiConfigureProduct`, repair, patches, `RemoveExistingProducts`) take the cached package when it is the product's (its
+ProductCode or registered PackageCode) and otherwise, as Windows, the registered source (`SourceList`), cached
+again; without either they fail with 1612. Every engine run, failures before a package is open included, is
+framed in the verbose log as on Windows (`=== Verbose logging started ... Calling process ===`, `MainEngineThread
+is returning N`, `=== Verbose logging stopped ===`); `msiexec /l+` appends, and a log that cannot be created ends
+msiexec with 1622. A host shell sees only the low 8 bits of a program's exit code (1619 shows as 83).
 Transforms (`src/msi_patch.cpp`): `MsiDatabaseApplyTransform` and `TRANSFORMS` (files, `:substorages`,
 validated against the product code/language/version/upgrade code, cached in `C:\windows\Installer\{ProductCode}`
 and applied again in maintenance). Patches (`.msp`): `PATCH=`, `MsiApplyPatch`, `MsiApplyMultiplePatches`,
