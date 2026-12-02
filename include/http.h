@@ -25,6 +25,10 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url);             
 enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,
                    TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_CANCELLED, TT_HTTP_OTHER };
 
+/* single certificate checks a request may skip (ServerXMLHTTP's SXH_SERVER_CERT_IGNORE_*, WinHTTP's
+ * SECURITY_FLAG_IGNORE_*); CA, date and usage need libcurl on OpenSSL, else they stay checked */
+enum { TT_CERT_IGNORE_UNKNOWN_CA = 1, TT_CERT_IGNORE_DATE = 2, TT_CERT_IGNORE_WRONG_USAGE = 4, TT_CERT_IGNORE_CN = 8 };
+
 struct tt_http_req {
     /* request: set before tt_http_start */
     std::string method = "GET", url, agent, proxy, noproxy;   /* proxy "": environment, "-": none */
@@ -32,6 +36,7 @@ struct tt_http_req {
     std::string user, pass;
     tt_http_share *share = nullptr;
     bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = true;
+    unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
 

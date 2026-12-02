@@ -11,6 +11,7 @@
 #include "http.h"
 #include <curl/curl.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -61,6 +62,62 @@ void cu_load(void)
     cu.ok = true;
 }
 bool cu_ready(void) { pthread_once(&cu_once, cu_load); return cu.ok; }
+
+/* single certificate checks skipped (tt_http_req::ignore_cert): libcurl on OpenSSL hands us its SSL_CTX,
+ * whose verify callback then accepts exactly the ignored chain errors. Another TLS backend: not skipped. */
+struct {
+    void (*ctx_set_verify)(void *, int, int (*)(int, void *));  /* SSL_CTX_set_verify */
+    int (*get_error)(void *); void (*set_error)(void *, int);   /* X509_STORE_CTX_get_error/set_error */
+    bool ok;
+} ossl;
+pthread_once_t ossl_once = PTHREAD_ONCE_INIT;
+void ossl_load(void)
+{
+    if (!cu_ready()) return;
+    const char *v = cu.version_info(CURLVERSION_NOW)->ssl_version;
+    if (!v || strncmp(v, "OpenSSL/", 8)) return;
+    /* the libssl/libcrypto libcurl uses (soname 3, 4, ...): already loaded with it */
+    struct Found { std::string ssl, crypto; } found;
+    dl_iterate_phdr([](struct dl_phdr_info *i, size_t, void *p) {
+        Found *f = (Found *)p;
+        const char *n = i->dlpi_name ? strrchr(i->dlpi_name, '/') : NULL;
+        if (n && !strncmp(n, "/libssl.so.", 11)) f->ssl = i->dlpi_name;
+        if (n && !strncmp(n, "/libcrypto.so.", 14)) f->crypto = i->dlpi_name;
+        return 0;
+    }, &found);
+    void *ssl = found.ssl.empty() ? NULL : dlopen(found.ssl.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    void *crypto = found.crypto.empty() ? NULL : dlopen(found.crypto.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (!ssl || !crypto) return;
+    *(void **)&ossl.ctx_set_verify = dlsym(ssl, "SSL_CTX_set_verify");
+    *(void **)&ossl.get_error = dlsym(crypto, "X509_STORE_CTX_get_error");
+    *(void **)&ossl.set_error = dlsym(crypto, "X509_STORE_CTX_set_error");
+    ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error;
+}
+bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
+template <unsigned F> int ossl_verify(int ok, void *store)
+{
+    if (ok) return 1;
+    int e = ossl.get_error(store);
+    bool skip = false;
+    switch (e) {
+    case 2: case 18: case 19: case 20: case 21: case 27:   /* issuer unknown, self-signed, untrusted (X509_V_ERR_*) */
+        skip = F & TT_CERT_IGNORE_UNKNOWN_CA; break;
+    case 9: case 10:                                       /* not yet valid, expired */
+        skip = F & TT_CERT_IGNORE_DATE; break;
+    case 26:                                               /* invalid purpose */
+        skip = F & TT_CERT_IGNORE_WRONG_USAGE; break;
+    }
+    if (!skip) return 0;
+    ossl.set_error(store, 0);   /* X509_V_OK: libcurl checks the final verify result too */
+    return 1;
+}
+CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
+{
+    static int (*const cbs[8])(int, void *) = { ossl_verify<0>, ossl_verify<1>, ossl_verify<2>, ossl_verify<3>,
+                                                ossl_verify<4>, ossl_verify<5>, ossl_verify<6>, ossl_verify<7> };
+    ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
+    return CURLE_OK;
+}
 
 uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
 constexpr size_t BODY_MAX = 16u << 20;
@@ -338,6 +395,14 @@ void *transfer(void *p)
     /* redirects stay on http(s); without https_to_http an https request is never sent on to plain http */
     cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, !r->https_to_http && !strncasecmp(r->url.c_str(), "https:", 6) ? "https" : "http,https");
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
+    else if (r->ignore_cert) {
+        if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
+        unsigned chain = r->ignore_cert & (TT_CERT_IGNORE_UNKNOWN_CA | TT_CERT_IGNORE_DATE | TT_CERT_IGNORE_WRONG_USAGE);
+        if (chain && ossl_ready()) {
+            cu.easy_setopt(h, CURLOPT_SSL_CTX_FUNCTION, ossl_ctx_fn);
+            cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, (void *)(uintptr_t)chain);
+        }
+    }
     if (r->decompress) cu.easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     cu.easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, r->connect_ms > 0 ? r->connect_ms : 0L);
     if (r->proxy == "-") cu.easy_setopt(h, CURLOPT_PROXY, "");

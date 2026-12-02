@@ -742,6 +742,33 @@ static void test_xmlhttp_async(const char *port)
     SysFreeString(m); SysFreeString(u);
 }
 
+/* SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS against tests/tls_echo.py (a self-signed certificate for
+ * "localhost", reached as 127.0.0.1: unknown CA and wrong name): each flag drops only its own check
+ * (bug: only all of them together, 0x3300, changed anything) */
+static void test_xmlhttp_tls(const char *port)
+{
+    IServerXMLHTTPRequest *sx = NULL;
+    WCHAR url[128]; BSTR m = SysAllocString(L"GET"), u;
+    VARIANT vf, ve; VariantInit(&vf); vf.vt = VT_BOOL; vf.boolVal = VARIANT_FALSE; VariantInit(&ve);
+    swprintf(url, 128, L"https://127.0.0.1:%hs/", port); u = SysAllocString(url);
+    CHECK(CoCreateInstance(&CLSID_ServerXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IServerXMLHTTPRequest, (void **)&sx) == S_OK && sx);
+    if (!sx) return;
+    static const LONG flags[] = { 0, 0x100, 0x1000, 0x2000 | 0x200, 0x1100 };
+    for (int i = 0; i < 5; i++) {
+        VARIANT o = vi4(flags[i]);
+        CHECK(IServerXMLHTTPRequest_setOption(sx, SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS, o) == S_OK);
+        CHECK(IServerXMLHTTPRequest_open(sx, m, u, vf, ve, ve) == S_OK);
+        HRESULT hr = IServerXMLHTTPRequest_send(sx, ve);
+        /* the echo server answers no HTTP: past the certificate checks the request still fails, differently */
+        if (flags[i] != 0x1100) { if (hr != (HRESULT)0x80072F8F) { printf("  flags %lx: %lx\n", flags[i], hr); fails++; } }   /* ERROR_WINHTTP_SECURE_FAILURE */
+        else CHECK(FAILED(hr) && hr != (HRESULT)0x80072F8F);
+    }
+    VARIANT o;
+    CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS, &o) == S_OK && o.vt == VT_I4 && o.lVal == 0x1100);
+    IServerXMLHTTPRequest_Release(sx);
+    SysFreeString(m); SysFreeString(u);
+}
+
 /* responseXML: the request class's version defaults, nothing outside the response is read, no validation
  * (bug: every class parsed with 3.0's, which loads and validates against an external DTD) */
 static void test_response_xml(const char *port)
@@ -1144,7 +1171,9 @@ int main(int argc, char **argv)
     test_xml_decl();
     test_schema_cache();
     test_threads();
-    if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); } else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
+    if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); }
+    else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
+    if (argc > 2) test_xmlhttp_tls(argv[2]); else printf("  (no TLS server port: certificate flag checks skipped)\n");
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");
     return fails;
