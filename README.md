@@ -9,7 +9,7 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 > gamepads work and are covered by tests. It is not a drop-in Wine replacement yet: MSVC
 > runtime builtins, overlapped sockets, cross-process kernel objects and 32-bit apps are
 > still missing. See
-> [docs/arch/README.md](docs/arch/README.md) ("Status and roadmap").
+> [docs/arch/status.md](docs/arch/status.md).
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
 explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).

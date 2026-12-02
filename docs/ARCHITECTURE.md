@@ -5,7 +5,8 @@ section numbers map to these files:
 
 | Old section | New file |
 |---|---|
-| §1 Goals, §15 Performance design, §17 Status and roadmap | [arch/README.md](arch/README.md) |
+| §1 Goals, §15 Performance design | [arch/README.md](arch/README.md) |
+| §17 Status and roadmap | [arch/status.md](arch/status.md) |
 | §2 Process model, §4 Structured exception handling | [arch/process.md](arch/process.md) |
 | §3 Loader | [arch/loader.md](arch/loader.md) |
 | §5 Synchronization (and "Clocks") | [arch/sync.md](arch/sync.md) |

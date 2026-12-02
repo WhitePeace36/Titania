@@ -1,38 +1,34 @@
 # Titania: rules for AI coding sessions
 
 Titania is a Wayland-native Windows compatibility runtime for x86-64 Linux (no X11, no
-XWayland, no wineserver). Read `docs/LANGUAGE.md` and `docs/arch/README.md` (goals,
-performance design, status and roadmap) before changing anything; before changing a subsystem,
-read its file in `docs/arch/`. `README.md` is for users (build, install, run).
+XWayland, no wineserver). Before any change read `docs/LANGUAGE.md` and `docs/arch/README.md`;
+before changing a subsystem, read its file in `docs/arch/` (below). `README.md` is for users.
 
-## Design docs per source file (`src/`)
-- `docs/arch/process.md`: process, ntdll_thread, ntdll_vm, kernel32*, seh*, codepage
-- `docs/arch/loader.md`: loader, ntdll_ldr, actctx, ordinals
-- `docs/arch/sync.md`: sync, shobj, kuser (clocks)
-- `docs/arch/window.md`: user32*, messages, nonclient, display, clipboard, imm, oledrag, xwindow, xembed
-- `docs/arch/wayland.md`: wayland, wlhints, vblank, Makefile protocol list
-- `docs/arch/graphics.md`: vulkan*, opengl, d3d10, gdi*, pace, seh32 (32-bit)
-- `docs/arch/crt.md`: msvcrt*, crt_*, vcruntime, msvcp*, redist, mscoree
-- `docs/arch/registry.md`: registry, msi_*, cab* (Windows Installer)
-- `docs/arch/setupapi.md`: setupapi_inf, advpack, regsvr32
-- `docs/arch/net.md`: ws2_32
-- `docs/arch/com-audio.md`: include/com.h, com_runtime, marshal, orpc, audio*, xaudio2*, dsound, winmm_*, midi_synth
-- `docs/arch/gamepads.md`: xinput, wgi, winmm_joy, dinput*, joystick, hid
-- No arch file, read the comment at the top of the source: hbroker (handle broker), msi_api,
+## Design doc per source file (`docs/arch/` <- `src/`)
+- `process.md`: process, ntdll_thread, ntdll_vm, kernel32*, seh*, codepage
+- `loader.md`: loader, ntdll_ldr, actctx, ordinals
+- `sync.md`: sync, shobj, kuser (clocks)
+- `window.md`: user32*, messages, nonclient, display, clipboard, imm, oledrag, xwindow, xembed
+- `wayland.md`: wayland, wlhints, vblank, Makefile protocol list
+- `graphics.md`: vulkan*, opengl, d3d10, gdi*, pace, seh32 (32-bit)
+- `crt.md`: msvcrt*, crt_*, vcruntime, msvcp*, redist, mscoree
+- `registry.md`: registry, msi_*, cab* (Windows Installer)
+- `setupapi.md`: setupapi_inf, advpack, regsvr32
+- `net.md`: ws2_32
+- `com-audio.md`: include/com.h, com_runtime, marshal, orpc, audio*, xaudio2*, dsound, winmm_*, midi_synth
+- `gamepads.md`: xinput, wgi, winmm_joy, dinput*, joystick, hid
+- No arch file, read the comment at the top of: hbroker (handle broker), msi_api,
   crypto*, crypt32, mfplat/mf*, wic*, iocp, uring, threadpool, proton, steam, anticheat.
 
 ## Git
 - Never put a `Claude-Session` line or a session URL in commit messages.
 - Do not commit or push without the maintainer's go-ahead, unless the task explicitly asks for it.
 
-## Language: C++20 subset
-- Flags: `-std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics`.
+## Language: C++20 subset (rules also in `docs/LANGUAGE.md`)
 - Every export is `WINAPI` (`ms_abi`).
 - COM interfaces are C++ abstract classes with `WINAPI` virtual methods, single inheritance,
   no virtual destructor. Extra interfaces are tear-off objects, never multiple inheritance.
   See `include/com.h`. Register classes with `tt::Com<>` and `TT_COM_CLASS`.
-- Symbols referenced from assembly are `extern "C"`.
-- No STL in signal handlers or hot paths (lock fast paths, Vulkan thunks).
 - Use the helpers in `include/titania.h`: `tt::ScopedLock`, `tt::Ref` (kernel objects),
   `tt::U8`/`tt::U16` (string conversion).
 - Function-local statics are not thread-safe (`-fno-threadsafe-statics`): initialise lazily
