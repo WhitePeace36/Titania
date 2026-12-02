@@ -68,6 +68,8 @@ extern char **environ;
 long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
                                 char *subject, size_t subject_size, char *org, char *cn);
 
+bool tt_registry_environment(bool path_only);   /* process.cpp: the registry environment (Path only: re-read after an install) */
+
 namespace {
 
 constexpr time_t RECHECK_SECS = 7 * 86400;   /* an unpinned cached installer is compared with Microsoft's link after a week */
@@ -1435,7 +1437,6 @@ int entry_missing(const Entry *e, const std::string &what, int has_builtin, int 
          * directory to the registry's Path (PhysX). Once per process and entry: Path only, and the loader
          * searches again when it changed; else the entry does not have this DLL after all. */
         if (__atomic_exchange_n(&path_reread[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
-        extern bool tt_registry_environment(bool path_only);
         return tt_registry_environment(true) ? 1 : 0;
     }
     if (!automatic()) return 0;
@@ -1471,7 +1472,7 @@ int entry_missing(const Entry *e, const std::string &what, int has_builtin, int 
     if (rc == -2)
         fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
                 e->name, o.detach_after, log_path(*e, p).c_str());
-    if (rc == 0) { extern bool tt_registry_environment(bool path_only); tt_registry_environment(true); }   /* a directory it added to the Path */
+    if (rc == 0) { tt_registry_environment(true); }   /* a directory it added to the Path */
     return rc == 0;
 }
 
