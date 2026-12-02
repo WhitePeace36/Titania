@@ -54,6 +54,7 @@ static WINAPI BOOLEAN tt_GetUserNameExA(int fmt, char *buf, ULONG *size)
     std::string s;
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332); return FALSE; }
+    s = tt::UA(s.c_str()).c_str();   /* the ANSI code page (bug: the UTF-8 name) */
     if (!buf || *size < s.size() + 1) { *size = (ULONG)s.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     memcpy(buf, s.c_str(), s.size() + 1);
     *size = (ULONG)s.size();

@@ -712,7 +712,7 @@ static DWORD get_title(const WCHAR *src, void *buf, DWORD n, bool wide)
         memcpy(buf, src, k * 2); ((WCHAR *)buf)[k] = 0;
         return (DWORD)k;
     }
-    char *u = tt_w2u(src, -1);
+    char *u = tt_w2a(src, -1, tt_console_cp(true));   /* the console output code page, as SetConsoleTitleA (bug: UTF-8) */
     size_t k = strlen(u) < n - 1 ? strlen(u) : n - 1;
     memcpy(buf, u, k); ((char *)buf)[k] = 0;
     free(u);

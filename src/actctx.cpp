@@ -711,9 +711,10 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (size >= sizeof *kd) kd->ulAssemblyRosterIndex = roster;
     return TRUE;
 }
+/* the string in the ANSI code page (bug: read as UTF-8) */
 static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULONG id, LPCSTR str, void *data)
 {
-    WCHAR *w = str ? tt_u2w(str, -1) : nullptr;
+    WCHAR *w = str ? tt_acp2w(str, -1) : nullptr;
     BOOL r = tt_FindActCtxSectionStringW(flags, ext, id, w, data);
     free(w);
     return r;

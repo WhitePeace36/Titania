@@ -48,12 +48,14 @@ struct builder {
     size_t str_bytes(const std::string &s) const
     {
         if (cs == CS_UNICODE) return ((size_t)tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0) + 1) * 2;
+        if (cs == CS_ANSI) return strlen(tt::UA(s.c_str()).c_str()) + 1;
         return s.size() + 1;
     }
     void *put(BYTE *&p, const std::string &s) const
     {
         void *r = p;
         if (cs == CS_UNICODE) { int n = tt_utf8_to_utf16(s.c_str(), -1, (WCHAR *)p, (int)(str_bytes(s) / 2)); p += ((size_t)n + 1) * 2; ((WCHAR *)r)[n] = 0; }
+        else if (cs == CS_ANSI) { tt::UA a(s.c_str()); size_t n = strlen(a.c_str()) + 1; memcpy(p, a.c_str(), n); p += n; }
         else { memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; }
         return r;
     }
@@ -318,12 +320,13 @@ static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void 
     if (!name || !out) return ERROR_INVALID_PARAMETER;
     return (LONG)query(tt::U8(name), type, opts, CS_UNICODE, out);
 }
-/* the ANSI form: host names are ASCII (IDN names are punycode), UTF-8 covers them */
+/* the ANSI form: the name and the strings of the records in the ANSI code page (bug: UTF-8; host
+ * names are mostly ASCII, but an IDN name or a TXT record in UTF-8 reached the caller as such) */
 static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
     if (!name || !out) return ERROR_INVALID_PARAMETER;
-    DWORD e = query(name, type, opts, CS_ANSI, out);
+    DWORD e = query(tt::AU(name), type, opts, CS_ANSI, out);
     return (LONG)e;
 }
 /* DnsFreeFlat 0, DnsFreeRecordList 1, DnsFreeParsedMessageFields 2. Every block dnsapi hands out is a

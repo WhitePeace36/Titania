@@ -763,9 +763,11 @@ static WINAPI BOOL tt_GetNamedPipeHandleStateA(HANDLE h, DWORD *state, DWORD *cu
 {
     std::string u;
     if (!handle_state(h, state, cur, max_coll, timeout, user != NULL, &u)) return FALSE;
-    if (user) {
-        if (u.size() >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(user, u.c_str(), u.size() + 1);
+    if (user) {   /* the ANSI code page (bug: the UTF-8 name) */
+        tt::UA a(u.c_str());
+        size_t n = strlen(a.c_str());
+        if (n >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(user, a.c_str(), n + 1);
     }
     return TRUE;
 }

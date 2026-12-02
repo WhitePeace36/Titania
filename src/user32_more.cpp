@@ -67,7 +67,7 @@ static WINAPI void tt_SetLastErrorEx(DWORD err, DWORD type) { (void)type; set_er
 
 static WINAPI HANDLE tt_OpenDesktopA(LPCSTR name, DWORD flags, BOOL inherit, DWORD access)
 {
-    WCHAR *w = name ? tt_u2w(name, -1) : nullptr;
+    WCHAR *w = name ? tt_acp2w(name, -1) : nullptr;   /* the ANSI code page (bug: UTF-8) */
     HANDLE h = u32<HANDLE (WINAPI *)(const WCHAR *, DWORD, BOOL, DWORD)>("OpenDesktopW")(w, flags, inherit, access);
     free(w);
     return h;

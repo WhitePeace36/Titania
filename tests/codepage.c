@@ -15,6 +15,9 @@
 #include <mbstring.h>
 #include <locale.h>
 #include <wchar.h>
+#include <wininet.h>
+#define SECURITY_WIN32
+#include <security.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -405,6 +408,137 @@ static LRESULT CALLBACK char_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 /* "ansi CP ARG": the A functions take and return text in the ANSI code page CP (932 or 1252); ARG is
  * a non-ASCII argument the runner passes as UTF-8 (the host's encoding) */
+/* topic 96: A functions that took or gave UTF-8 instead of the ANSI code page, shlwapi's A string
+ * functions walking bytes instead of characters, the code ranges of GetCharWidthA & co. */
+static void test_acp_sweep(UINT cp)
+{
+    const char *uniA = cp == 932 ? "\x82\xa0" : "\xe4";          /* hiragana A / a-umlaut */
+    const WCHAR *uniW = cp == 932 ? L"\x3042" : L"\x00e4";
+    char a[256]; WCHAR w[256];
+    {   /* GlobalAddAtomA / GlobalFindAtomA: the ANSI code page (bug: UTF-8: 1252 a-umlaut was no name at
+         * all, Shift-JIS another atom than the W name) */
+        char n[32]; snprintf(n, sizeof n, "sweep_%s", uniA);
+        WCHAR nw[32]; swprintf(nw, 32, L"sweep_%ls", uniW);
+        ATOM at = GlobalAddAtomA(n);
+        CHECK(at != 0);
+        CHECK(GlobalFindAtomW(nw) == at && GlobalFindAtomA(n) == at);
+        CHECK(GlobalGetAtomNameW(at, w, 32) == wcslen(nw) && !wcscmp(w, nw));
+        CHECK(GlobalGetAtomNameA(at, a, sizeof a) == strlen(n) && !strcmp(a, n));
+        GlobalDeleteAtom(at);
+    }
+    {   /* shlwapi A strings: characters, not bytes */
+        if (cp == 932) {
+            const char *s = "\x83\x5c" "a\\b";                      /* "SO" (trail byte 0x5C), a, backslash, b */
+            CHECK(StrChrA(s, '\\') == s + 3);                       /* bug: s + 1, the trail byte */
+            CHECK(StrChrIA(s, '\\') == s + 3);
+            CHECK(StrChrA(s, 0x5c83) == s);                          /* a double-byte character: lead | trail << 8 */
+            CHECK(StrChrA(s, 0x83) == NULL);                         /* its lead byte alone is no character of s */
+            { const char *t = "\\\x83\x5c"; CHECK(StrRChrA(t, NULL, '\\') == t); CHECK(StrRChrIA(t, NULL, '\\') == t); }
+            CHECK(StrStrA(s, "\\b") == s + 3 && StrStrIA(s, "\\B") == s + 3);
+            CHECK(StrStrA(s, "\\a") == NULL);                        /* bug: the trail byte and 'a' matched */
+            { const char *t = "x\x83\x5c" "a\\"; CHECK(StrRStrIA(t, NULL, "\\") == t + 4); }
+            CHECK(StrSpnA("\x83\x5c\\", "\\") == 0);
+            CHECK(StrCSpnA("\x83\x5c\\", "\\") == 2 && StrCSpnIA("\x83\x5c\\", "\\") == 2);
+            CHECK(StrPBrkA(s, "\\") == s + 3);
+            { char t[8] = "\x83\x5c"; CHECK(!StrTrimA(t, "\\") && !strcmp(t, "\x83\x5c")); }   /* bug: the trail byte was cut off */
+            { char t[8] = "\\\x83\x5c\\"; CHECK(StrTrimA(t, "\\") && !strcmp(t, "\x83\x5c")); }
+        } else {
+            const char *s = "x\xe4y";
+            CHECK(StrChrIA(s, 0xc4) == s + 1 && StrChrA(s, 0xc4) == NULL);   /* 1252 A-umlaut folds to a-umlaut (bug: ASCII only) */
+            CHECK(StrChrA(s, (WORD)(SHORT)(char)0xe4) == s + 1);              /* a sign-extended char */
+            CHECK(StrStrIA(s, "\xc4Y") == s + 1 && StrRStrIA(s, NULL, "\xc4") == s + 1);
+            CHECK(!ChrCmpIA(0xe4, 0xc4) && ChrCmpIA(0xe4, 0xe9));
+            CHECK(StrCSpnIA(s, "\xc4") == 1);
+        }
+    }
+    {   /* GDI: the code ranges of GetCharWidthA & co., and GetTextExtentExPointA in bytes */
+        HDC dc = CreateCompatibleDC(NULL);
+        HFONT f = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Arial");
+        HGDIOBJ old = SelectObject(dc, f);
+        static int iw[0x300]; static ABC abc[0x300]; static float fw[0x300]; static ABCFLOAT af[0x300];
+        CHECK(GetCharWidth32A(dc, 'A', 'B', iw) && iw[0] > 0);
+        CHECK(GetCharABCWidthsA(dc, 'A', 'A', abc));
+        CHECK(GetCharWidthFloatA(dc, 'A', 'A', fw) && GetCharABCWidthsFloatA(dc, 'A', 'A', af));
+        /* bug: every range was taken (0..0xFFFFFFFF ran over the caller's buffer) */
+        CHECK(!GetCharWidth32A(dc, 0x10000, 0x10000, iw) && !GetCharABCWidthsA(dc, 0x10000, 0x10000, abc));
+        CHECK(!GetCharWidthA(dc, 'B', 'A', iw));
+        if (cp == 932) {
+            CHECK(GetCharWidth32A(dc, 0x82a0, 0x82a2, iw) && iw[0] > 0);
+            CHECK(GetCharABCWidthsA(dc, 0x82a0, 0x82a0, abc));
+            CHECK(!GetCharWidth32A(dc, 0x82a0, 0x8340, iw));          /* two lead bytes */
+            CHECK(!GetCharABCWidthsA(dc, 0x82a0, 0x8340, abc));
+            CHECK(!GetCharWidthFloatA(dc, 0x82a0, 0x8340, fw) && !GetCharABCWidthsFloatA(dc, 0x82a0, 0x8340, af));
+            CHECK(GetCharWidth32A(dc, 0x20, 0xff, iw));
+        } else {
+            CHECK(GetCharWidth32A(dc, 0, 0xff, iw) && GetCharABCWidthsA(dc, 0, 0xff, abc));
+            CHECK(!GetCharWidth32A(dc, 0, 0x100, iw) && !GetCharABCWidthsA(dc, 0xff, 0x100, abc));   /* past one byte */
+            CHECK(!GetCharWidthFloatA(dc, 0, 0x100, fw) && !GetCharABCWidthsFloatA(dc, 0, 0x100, af));
+        }
+        {   /* bug: fit and dx counted UTF-16 units: a Shift-JIS caller got half its entries */
+            char s[16]; snprintf(s, sizeof s, "%sa%s", uniA, uniA);
+            int len = (int)strlen(s), fit = -1, dx[16] = { 0 };
+            SIZE sz = { 0 }, sz1 = { 0 };
+            CHECK(GetTextExtentExPointA(dc, s, len, 100000, &fit, dx, &sz));
+            CHECK(fit == len && dx[len - 1] == sz.cx && sz.cx > 0);
+            if (cp == 932) CHECK(dx[0] == dx[1] && dx[2] > dx[1] && dx[3] == dx[4] && dx[3] > dx[2]);
+            CHECK(GetTextExtentPoint32A(dc, s, (int)strlen(uniA), &sz1));   /* the first character only */
+            fit = -1;
+            CHECK(GetTextExtentExPointA(dc, s, len, sz1.cx, &fit, NULL, &sz));
+            CHECK(fit == (int)strlen(uniA));                             /* whole characters, in bytes */
+        }
+        SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+    }
+    {   /* GetConsoleTitleA: the console output code page, as SetConsoleTitleA (bug: UTF-8) */
+        WCHAR t[16]; swprintf(t, 16, L"t%ls", uniW);
+        char want[16]; BOOL used = FALSE;
+        int n = WideCharToMultiByte(GetConsoleOutputCP(), 0, t, -1, want, sizeof want, NULL, &used);
+        if (SetConsoleTitleW(t)) {
+            CHECK(n > 0 && GetConsoleTitleA(a, sizeof a) == (DWORD)(n - 1) && !strcmp(a, want));
+            char s[16]; snprintf(s, sizeof s, "u%s", want);
+            CHECK(SetConsoleTitleA(s) && GetConsoleTitleW(w, 16) == 3 && w[0] == 'u' && w[1] == 't' && w[2] == uniW[0]);   /* "u" + "t" + the character */
+        }
+    }
+    {   /* GetDriveTypeA: the file code page (bug: UTF-8; an invalid sequence became a NULL root, the
+         * current drive, DRIVE_FIXED) */
+        char r[8]; snprintf(r, sizeof r, "%s", uniA);
+        CHECK(GetDriveTypeA(r) == DRIVE_NO_ROOT_DIR && GetDriveTypeA("C:\\") == DRIVE_FIXED);
+    }
+    {   /* wininet cookies: in and out in the ANSI code page (bug: the bytes were stored as UTF-8) */
+        char v[32]; snprintf(v, sizeof v, "c96=%s", uniA);
+        CHECK(InternetSetCookieA("http://sweep.invalid/", NULL, v));
+        DWORD n = 256;
+        CHECK(InternetGetCookieW(L"http://sweep.invalid/", L"c96", w, &n) && !wcsncmp(w, L"c96=", 4) && w[4] == uniW[0] && !w[5]);
+        n = sizeof a;
+        CHECK(InternetGetCookieA("http://sweep.invalid/", "c96", a, &n) && !strcmp(a, v));
+        WCHAR vw[32]; swprintf(vw, 32, L"c97=%ls", uniW);
+        CHECK(InternetSetCookieW(L"http://sweep.invalid/", NULL, vw));
+        n = sizeof a;
+        CHECK(InternetGetCookieA("http://sweep.invalid/", "c97", a, &n) && !strncmp(a, "c97=", 4) && !strcmp(a + 4, uniA));
+        /* InternetCreateUrlA: the host back in the ANSI code page */
+        URL_COMPONENTSA uc; memset(&uc, 0, sizeof uc); uc.dwStructSize = sizeof uc;
+        char host[16]; snprintf(host, sizeof host, "h%s", uniA);
+        uc.lpszScheme = "http"; uc.lpszHostName = host; uc.lpszUrlPath = "/p";
+        n = sizeof a;
+        CHECK(InternetCreateUrlA(&uc, 0, a, &n));
+        char want[64]; snprintf(want, sizeof want, "http://%s/p", host);
+        CHECK(!strcmp(a, want));
+    }
+}
+/* the user name in the ANSI code page (the runner sets USER to "us\xc3\xa4r"): GetUserNameExA gave the
+ * UTF-8 bytes (bug) */
+static int test_user(UINT cp)
+{
+    char a[256], b[256]; DWORD n = sizeof a; ULONG bn = sizeof b;
+    CHECK(GetACP() == cp);
+    CHECK(GetUserNameA(a, &n) && !strcmp(a, "us\xe4r"));
+    CHECK(GetUserNameExA(NameSamCompatible, b, &bn) && bn == strlen(b) && bn > 5 && !strcmp(b + bn - 5, "\\us\xe4r"));
+    bn = 3;
+    SetLastError(0xdeadbeef);
+    CHECK(!GetUserNameExA(NameSamCompatible, b, &bn) && GetLastError() == ERROR_MORE_DATA && bn == strlen(b) + 1);   /* the size in ANSI bytes */
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CODEPAGE USER OK\n");
+    return 0;
+}
 static int test_ansi(UINT cp, const char *arg)
 {
     /* 932: "SO" (83 5C, its trail byte is a backslash) + hiragana A; 1252: a-umlaut + e-acute */
@@ -662,6 +796,7 @@ static int test_ansi(UINT cp, const char *arg)
         }
         CHECK(setlocale(LC_ALL, "C") != NULL);
     }
+    test_acp_sweep(cp);
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CODEPAGE ANSI OK\n");
     return 0;
@@ -813,6 +948,7 @@ int main(int argc, char **argv)
     }
     if (argc == 4 && !strcmp(argv[1], "editchar")) return test_editchar((UINT)atoi(argv[2]), (WCHAR)strtoul(argv[3], NULL, 16));
     if (argc == 4 && !strcmp(argv[1], "ansi")) return test_ansi((UINT)atoi(argv[2]), argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "user")) return test_user((UINT)atoi(argv[2]));
     if (argc == 4 && !strcmp(argv[1], "acp")) return test_acp((UINT)atoi(argv[2]), (UINT)atoi(argv[3]));
     test_params();
     test_sbcs();

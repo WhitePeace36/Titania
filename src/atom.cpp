@@ -537,14 +537,15 @@ static bool integral(const void *p, ATOM_ *atom)
     if ((*atom = (ATOM_)(uintptr_t)p) >= MAXINTATOM_) { tt_set_last_error(87); *atom = 0; }
     return true;
 }
-/* an ANSI name as UTF-16 (at most 255 characters); 0 characters: not convertible */
+/* an ANSI name (the ANSI code page) as UTF-16 (at most 255 characters); 0 characters: not convertible
+ * (bug: it was read as UTF-8, a 1252 or Shift-JIS name became another atom than its W form) */
 static size_t from_ansi(const char *s, WCHAR *buf)
 {
     size_t n = strlen(s);
-    if (!n) return 0;
-    int w = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
+    if (!n || n > 0x7FFFFFFF) return 0;
+    int w = tt_acp_to_utf16(s, (int)n, nullptr, 0);
     if (w <= 0 || w > MAX_ATOM_LEN) return 0;
-    tt_utf8_to_utf16(s, (int)n, buf, w);
+    tt_acp_to_utf16(s, (int)n, buf, w);
     buf[w] = 0;
     return (size_t)w;
 }

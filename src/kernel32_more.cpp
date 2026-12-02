@@ -650,7 +650,7 @@ static WINAPI void tt_FatalAppExitW(UINT action, const WCHAR *msg)
 }
 static WINAPI void tt_FatalAppExitA(UINT action, const char *msg)
 {
-    WCHAR *w = tt_u2w(msg ? msg : "", -1);
+    WCHAR *w = tt_acp2w(msg ? msg : "", -1);   /* the ANSI code page (bug: UTF-8) */
     tt_FatalAppExitW(action, w);
     free(w);
 }

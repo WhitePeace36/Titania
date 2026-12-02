@@ -1889,7 +1889,8 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
     free(u);
     return t;
 }
-static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_u2w(r, -1) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
+/* the root in the file code page (bug: read as UTF-8, a 1252 or Shift-JIS directory was "no root dir") */
+static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_a2w(r, -1, tt_file_cp()) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
 static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
 {
     char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = tt_win_to_unix(a); free(a);
