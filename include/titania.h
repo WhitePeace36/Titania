@@ -901,6 +901,9 @@ DWORD tt_errno_to_win(int e);
 
 /* ---- misc ---- */
 void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* the /dev/shm name of a session table whose entries name owner pids ("/titania-<uid>-<what>", plus the pid
+ * namespace when it is not the first one's: xwindow.cpp) */
+void tt_session_shm_name(char *out, size_t n, const char *what);
 /* TITANIA_MILESTONES=1: logs "milestone: <what>" the first time each kind of progress happens (a
  * window mapped, a frame presented by GDI/GL), for gen/corpus.sh; free otherwise */
 enum { TT_MS_WINDOW, TT_MS_FRAME_GDI, TT_MS_FRAME_GL, TT_MS_FRAME_REMOTE, TT_MS_FRAME_REMOTE_SYNC, TT_MS_COUNT };

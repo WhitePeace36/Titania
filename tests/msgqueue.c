@@ -637,6 +637,22 @@ static int test_postperf(void)
     return 0;
 }
 
+/* A slot of the session's HWND table taken from a live window of ours (a process in another pid namespace
+ * sharing /dev/shm saw our pid as gone, took it and let it go): the next CreateWindow must not reuse that index.
+ * Bug: it did, replaced the live window in the local table, and that window was gone (IsWindow FALSE,
+ * ERROR_INVALID_WINDOW_HANDLE; the i386 pace/wlhints/layered failures of batch 14). */
+static void test_stolen_slot(void)
+{
+    BOOL (WINAPI *steal)(HWND) = (BOOL (WINAPI *)(HWND))GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestXwinSteal");
+    HWND a = CreateWindowA("static", "a", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(a != NULL);
+    if (!steal || !steal(a)) { printf("no shared HWND table: stolen slot check skipped\n"); DestroyWindow(a); return; }
+    HWND b = CreateWindowA("static", "b", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(b != NULL && b != a && LOWORD(b) != LOWORD(a));
+    CHECK(IsWindow(a) && IsWindow(b));
+    CHECK(DestroyWindow(a) && DestroyWindow(b) && !IsWindow(a) && !IsWindow(b));
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -650,6 +666,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "postperf")) return test_postperf();
     if (stress) test_send_stress();
     else {
+        test_stolen_slot();
         test_GetQueueStatus();
         test_order();
         test_hwnd_filter();

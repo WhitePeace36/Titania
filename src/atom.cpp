@@ -264,7 +264,7 @@ shared_file *shared_map()
     if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
     tt::ScopedLock l(shared_init_lock);
     if (shared_state) return shared;
-    char name[64]; snprintf(name, sizeof name, "/titania-%u-atoms", (unsigned)getuid());
+    char name[96]; tt_session_shm_name(name, sizeof name, "atoms");   /* (owner pids: per pid namespace, xwindow.cpp) */
     size_t size = sizeof(shared_file);
     void *p = MAP_FAILED;
     int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);

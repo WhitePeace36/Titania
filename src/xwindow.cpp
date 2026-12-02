@@ -8,7 +8,7 @@
  * D3D11), and it treats a window it cannot use as a fatal error.
  *
  * Titania keeps window state in the owning process (no server). What is shared:
- *   - the HWND table (/dev/shm/titania-<uid>-hwnd, xwindow.h): index -> owner pid, thread,
+ *   - the HWND table (/dev/shm/titania-<uid>-hwnd, per pid namespace: tt_session_shm_name): index -> owner pid, thread,
  *     generation. HWND values are allocated from it, so they are unique in the session and
  *     IsWindow/GetWindowThreadProcessId on another process's window need no round trip;
  *   - queries (GetClientRect, styles, visibility, ...): asked from the owner through its handle
@@ -52,7 +52,7 @@ bool table_ready()
     if (s) return s > 0;
     tt::ScopedLock l(table_lock);
     if (table_state) return table_state > 0;
-    char name[64]; snprintf(name, sizeof name, "/titania-%u-hwnd", (unsigned)getuid());
+    char name[96]; tt_session_shm_name(name, sizeof name, "hwnd");
     int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
     void *p = MAP_FAILED;
@@ -70,6 +70,23 @@ bool pid_alive(uint32_t pid) { return pid == (uint32_t)getpid() || kill((pid_t)p
 const int RESERVED_DESKTOP = 4;   /* GetDesktopWindow() is 0x10010 in every process */
 }
 
+/* Tables whose entries name their owner by pid are per pid namespace. A process in another one (a sandbox
+ * started with --unshare-pid, a container) sharing /dev/shm sees the others' pids as gone and took their
+ * live slots: the HWND table handed the index of a live window out again and the owner's next CreateWindow
+ * replaced it (windows vanished: IsWindow false, ERROR_INVALID_WINDOW_HANDLE right after creation), while
+ * pid 3 there was a kernel thread here and its slots were never freed. Processes of different pid namespaces
+ * cannot signal each other either, so they share no HWNDs. The first namespace keeps the plain name. */
+void tt_session_shm_name(char *out, size_t n, const char *what)
+{
+    static unsigned long my_ns;   /* (written once with the same value by any thread: harmless) */
+    if (!my_ns) { struct stat st; my_ns = stat("/proc/self/ns/pid", &st) ? 1 : (unsigned long)st.st_ino; }
+    /* the first pid namespace has the fixed inode 0xEFFFFFFC (PROC_PID_INIT_INO); no /proc: the plain name */
+    if (my_ns == 0xEFFFFFFCul || my_ns == 1) snprintf(out, n, "/titania-%u-%s", (unsigned)getuid(), what);
+    else snprintf(out, n, "/titania-%u-pidns%lu-%s", (unsigned)getuid(), my_ns, what);
+}
+
+static int steal_hint;   /* tt_xwin_test_steal */
+
 int tt_xwin_index(HWND h)
 {
     uint32_t v = (uint32_t)(uintptr_t)h, gen = v >> 16;
@@ -82,7 +99,8 @@ HWND tt_xwin_alloc(uint32_t tid, int *index)
 {
     if (!table_ready()) return NULL;
     uint32_t me = (uint32_t)getpid();
-    for (int i = 1; i < TT_XWIN_MAX; i++) {
+    int hint = __atomic_exchange_n(&steal_hint, 0, __ATOMIC_ACQ_REL);
+    for (int i = hint ? hint : 1; i < TT_XWIN_MAX; i = hint ? (hint = 0, 1) : i + 1) {
         if (i == RESERVED_DESKTOP) continue;
         uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
         uint32_t pid = (uint32_t)w;
@@ -96,6 +114,19 @@ HWND tt_xwin_alloc(uint32_t tid, int *index)
         return (HWND)(uintptr_t)((gen << 16) | ((uint32_t)i << 2));
     }
     return NULL;
+}
+
+/* test hook: h's slot is free again (as after another pid namespace's process took it and let it go), and the
+ * next allocation looks there first */
+bool tt_xwin_test_steal(HWND h)
+{
+    int i = tt_xwin_index(h);
+    if (i <= 0 || !table_ready()) return false;
+    uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+    if ((uint32_t)w != (uint32_t)getpid()) return false;
+    __atomic_store_n(&table[i].word, w & ~0xFFFFFFFFull, __ATOMIC_RELEASE);
+    __atomic_store_n(&steal_hint, i, __ATOMIC_RELEASE);
+    return true;
 }
 
 void tt_xwin_free(HWND h)

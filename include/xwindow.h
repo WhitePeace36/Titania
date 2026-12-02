@@ -11,6 +11,7 @@ HWND  tt_xwin_alloc(uint32_t tid, int *index);   /* NULL: no shared table, alloc
 void  tt_xwin_free(HWND h);
 int   tt_xwin_index(HWND h);                    /* table index of a well-formed HWND, or -1 */
 pid_t tt_xwin_owner(HWND h, uint32_t *tid);     /* the live process owning another process's window, or 0 */
+bool  tt_xwin_test_steal(HWND h);               /* test hook: h's slot as another process that took it and let go leaves it */
 
 /* what another process may ask about one of our windows (screen coordinates) */
 struct tt_xwin_info {
