@@ -742,9 +742,16 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
     default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
     }
 }
+/* a process handle's pid, parent and exit status (spawn.cpp); not a handle: STATUS_INVALID_HANDLE, a handle of
+ * another type: STATUS_OBJECT_TYPE_MISMATCH */
+static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
+{
+    extern int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status);
+    int r = tt_spawn_query(h, pid, ppid, status);
+    return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
+}
 static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
-    (void)h;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
     switch (cls) {
@@ -759,14 +766,13 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->BasePriority = 8;
         o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)getppid();
-        if (h != (HANDLE)(LONG_PTR)-1) {   /* another process: its id (bug: always ours); no PEB of ours for it */
-            extern DWORD tt_spawn_pid(HANDLE h);
-            DWORD pid = tt_spawn_pid(h);
-            if (!pid) return ST_INVALID_HANDLE;
-            if (pid != (DWORD)getpid()) { o->UniqueProcessId = pid; o->PebBaseAddress = NULL; o->InheritedFromUniqueProcessId = 0;
-                char sp[64], st[512]; snprintf(sp, sizeof sp, "/proc/%u/stat", pid);   /* the parent: field 4, after "(comm)" */
-                int fd = open(sp, O_RDONLY | O_CLOEXEC); ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1; if (fd >= 0) close(fd);
-                if (n > 0) { st[n] = 0; const char *q = strrchr(st, ')'); unsigned pp; if (q && sscanf(q + 1, " %*c %u", &pp) == 1) o->InheritedFromUniqueProcessId = pp; }
+        if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
+            DWORD pid, ppid, status;
+            if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+            o->ExitStatus = (LONG)status;
+            if (pid != (DWORD)getpid()) {   /* its PEB from the process list (a process of another runtime: none) */
+                extern uint64_t tt_process_peb(DWORD pid);
+                o->UniqueProcessId = pid; o->InheritedFromUniqueProcessId = ppid; o->PebBaseAddress = (void *)(uintptr_t)tt_process_peb(pid);
             }
         }
         return ST_SUCCESS;
@@ -797,9 +803,8 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         /* of the process the handle names (bug: always our own image, also for a child: EOS Easy Anti-Cheat's
          * bootstrapper reads the game's this way); another Titania process through the process list, a process
          * that is not a Windows one has no image to give */
-        extern DWORD tt_spawn_pid(HANDLE h);
-        DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
-        if (!pid) return ST_INVALID_HANDLE;
+        DWORD pid = (DWORD)getpid(), ppid, status;
+        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         std::u16string p;
         if (pid == (DWORD)getpid()) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         else {

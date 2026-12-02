@@ -39,7 +39,8 @@ void tt_proclist_register(void)
     typedef WCHAR *(WINAPI *gcl_t)(void);
     gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
     char *cmd = gcl ? tt_w2u(gcl(), -1) : nullptr;
-    std::string data = "parent=" + std::to_string(getppid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") + "\n";
+    std::string data = "parent=" + std::to_string(getppid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") +
+                       "\npeb=" + std::to_string((unsigned long long)(uintptr_t)tt_peb) + "\n";
     free(img); free(cmd);
     for (char &c : data) if (c == '\r') c = ' ';
     std::string f = my_file(), tmp = f + ".tmp";
@@ -86,6 +87,16 @@ std::vector<tt_procinfo> tt_proclist(void)
     }
     closedir(dir);
     return r;
+}
+/* the PEB address another process of the prefix recorded (NtQueryInformationProcess); 0 when unknown */
+uint64_t tt_process_peb(DWORD pid)
+{
+    FILE *f = fopen((proc_dir() + "/" + std::to_string(pid)).c_str(), "r");
+    if (!f) return 0;
+    char line[8192]; uint64_t peb = 0;
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, "peb=", 4)) peb = strtoull(line + 4, nullptr, 10);
+    fclose(f);
+    return live(pid) ? peb : 0;
 }
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out)
 {

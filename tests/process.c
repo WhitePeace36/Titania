@@ -1991,7 +1991,28 @@ static void test_ntqip_other(void)
     if (me) CloseHandle(me);
     CHECK(q((HANDLE)(ULONG_PTR)0x7ff4, 43, &buf, sizeof buf, NULL) == (LONG)0xC0000008);   /* not a handle */
     CHECK(q((HANDLE)(ULONG_PTR)0x7ff4, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000008);
+    CHECK(q(NULL, 43, &buf, sizeof buf, NULL) == (LONG)0xC0000008 && q(NULL, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000008);
+    /* review 102 F1: a handle of another type is STATUS_OBJECT_TYPE_MISMATCH */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), fh = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(q(ev, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000024 && q(ev, 43, &buf, sizeof buf, NULL) == (LONG)0xC0000024);
+    CHECK(q(fh, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000024 && q(fh, 27, &buf, sizeof buf, NULL) == (LONG)0xC0000024);
+    HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());   /* a thread of ours */
+    CHECK(th && q(th, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000024);
+    if (th) CloseHandle(th);
+    CloseHandle(fh);
+    CloseHandle(ev);
+    CHECK(q(ev, 0, &pbi, sizeof pbi, NULL) == (LONG)0xC0000008);   /* closed */
+    /* review 102 F6: a running Titania process's PEB, readable through ReadProcessMemory (ProcessParameters != NULL) */
+    memset(&pbi, 0xCC, sizeof pbi);
+    CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Peb != NULL && pbi.Exit == STILL_ACTIVE);
+    void *pp = NULL; SIZE_T got = 0;
+    CHECK(pbi.Peb && ReadProcessMemory(cp.hProcess, (BYTE *)pbi.Peb + (sizeof(void *) == 8 ? 0x20 : 0x10), &pp, sizeof pp, &got) && got == sizeof pp && pp);
     TerminateProcess(cp.hProcess, 3); WaitForSingleObject(cp.hProcess, 5000);
+    /* review 102 F2: an exited process: its exit status, the parent it had, no PEB */
+    memset(&pbi, 0xCC, sizeof pbi);
+    CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Exit == 3 && pbi.Pid == cp.dwProcessId && pbi.Parent == GetCurrentProcessId() && !pbi.Peb);
+    memset(&pbi, 0xCC, sizeof pbi);
+    CHECK(q(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Exit == STILL_ACTIVE);
     CloseHandle(cp.hThread); CloseHandle(cp.hProcess);
     CHECK(DeleteFileW(other));
 }

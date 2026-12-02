@@ -44,6 +44,16 @@ extern pthread_mutex_t tt_env_lock;
 tt_spawn_shared *tt_spawn_info;
 extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size);
 int tt_anticheat_launcher(const char *unix_exe);   /* src/anticheat.cpp: 2 = Easy Anti-Cheat's EOS bootstrapper */
+/* the parent of a live process (field 4 of /proc/<pid>/stat, after "(comm)"), taken when the handle is made: once the
+ * process is reaped the pid may name another process */
+static pid_t parent_of(pid_t pid)
+{
+    char sp[64], st[512]; snprintf(sp, sizeof sp, "/proc/%d/stat", (int)pid);
+    int fd = open(sp, O_RDONLY | O_CLOEXEC); ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1; if (fd >= 0) close(fd);
+    if (n <= 0) return 0;
+    st[n] = 0; const char *q = strrchr(st, ')'); int pp;
+    return q && sscanf(q + 1, " %*c %d", &pp) == 1 ? (pid_t)pp : 0;
+}
 static bool need_crt_fds;   /* the C runtime descriptor table is restored after the inherited handles */
 constexpr uint32_t SPAWN_MAGIC = 0x54545350;   /* "PSTT" */
 constexpr DWORD STILL_ACTIVE_ = 259;
@@ -133,7 +143,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         int pfd = pidfd_open((pid_t)e->a);
         if (pfd < 0) break;
         o = tt_object_new(TT_OBJ_PROCESS);
-        o->u.process.pid = (pid_t)e->a; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
+        o->u.process.pid = (pid_t)e->a; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)e->a);
         monitor_add(o);
         break;
     }
@@ -577,7 +587,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
 
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = pid; o->u.process.pidfd = pidfd_open(pid); o->u.process.shared = sh;
-    o->u.process.status = STILL_ACTIVE_;
+    o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = getpid();
     o->u.process.ctrl_group = new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = !(flags & (0x8 /* DETACHED_PROCESS */ | 0x10 /* CREATE_NEW_CONSOLE */));
     monitor_add(o);
@@ -636,6 +646,21 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
     if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL); else kill(o->u.process.pid, SIGKILL);
     return true;
 }
+/* ntdll (NtQueryInformationProcess): what a handle says about its process. 0: a process (pid, parent, exit status or
+ * STILL_ACTIVE); 1: not a handle; 2: a handle of another type */
+int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
+{
+    tt::Ref any = tt::handle(h);
+    if (!any) return 1;
+    if (any->type != TT_OBJ_PROCESS) return 2;
+    tt_object *o = any.get();
+    tt_obj_lock(o);
+    *pid = (DWORD)o->u.process.pid;
+    *ppid = o->u.process.pid == getpid() ? (DWORD)getppid() : (DWORD)o->u.process.ppid;
+    *status = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
+    tt_obj_unlock(o);
+    return 0;
+}
 DWORD tt_spawn_pid(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
@@ -656,7 +681,7 @@ HANDLE tt_spawn_open(DWORD pid)
     int fd = pidfd_open((pid_t)pid);
     if (fd < 0) return NULL;
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
-    o->u.process.pid = (pid_t)pid; o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_;
+    o->u.process.pid = (pid_t)pid; o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)pid);
     monitor_add(o);
     return tt_handle_alloc(o);
 }
