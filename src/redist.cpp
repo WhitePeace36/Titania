@@ -617,7 +617,7 @@ const Entry ENTRIES[] = {
       "physxloader physxloader64 physxdevice physxdevice64 physxupdateloader physxupdateloader64", "/qn /norestart", "/l*v", false, false,
       { { CHK_PATH, "program files (x86)/nvidia corporation/physx/common/physxloader.dll", nullptr },
         { CHK_PATH, "program files (x86)/nvidia corporation/physx/common/physxloader64.dll", nullptr } },
-      "physx", "redist-physx", "PhysX games do not start without it", "titania --install-redist physx" },
+      "physx", "redist-physx", "PhysX games do not start without it", "titania --install-redist physx", nullptr, true },
     /* the AGEIA-era engines 2.3.1-2.8.0, which 9.14 no longer has (games of 2006-2008): only on request, a missing
      * PhysXLoader.dll installs the current one above */
     { "physxlegacy", "NVIDIA PhysX System Software Legacy 9.13.0604", "the NVIDIA PhysX System Software Legacy", "NVIDIA's PhysX System Software Legacy", "9.13.0604",
@@ -628,7 +628,7 @@ const Entry ENTRIES[] = {
       { { CHK_PATH, "program files (x86)/nvidia corporation/physx/common/physxloader.dll", nullptr },
         { CHK_PATH, "program files (x86)/nvidia corporation/physx/engine/v2.3.1/physxcore.dll", nullptr } },
       "physx-legacy", "redist-physxlegacy", "Games on PhysX 2.3-2.7.0 cannot use hardware-independent physics without it",
-      "titania --install-redist physxlegacy" },
+      "titania --install-redist physxlegacy", nullptr, true },
     /* Microsoft XNA Framework 4.0 (managed assemblies in the .NET 4 GAC, XnaNative.dll, and a DirectX setup run of its
      * own): 32-bit only, and its package refuses to install without the .NET Framework 4. Nothing native asks for it
      * by DLL name, so it is installed on request. */
