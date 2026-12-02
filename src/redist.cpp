@@ -1272,6 +1272,7 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
 bool automatic() { const char *v = getenv("TITANIA_VCREDIST"); return !(v && !strcmp(v, "0")); }
 
 unsigned char dll_asked[N_ENTRIES];   /* tt_redist_dll_missing: once per process and entry */
+unsigned char class_builtin[N_ENTRIES];   /* tt_redist_class: the builtin served one of the entry's classes in this process */
 
 } // namespace
 
@@ -1391,16 +1392,23 @@ int tt_redist_dll_missing(const char *lname, int has_builtin, int may_block)
     return e ? entry_missing(e, std::string(lname) + ".dll", has_builtin, may_block) : 0;
 }
 
-/* COM activation (src/com_runtime.cpp, CLSIDFromProgID in src/misc.cpp). tt_redist_class(name, 0): is
- * `name` (lowercase "{clsid}" or ProgID) a class of some entry, whose registered server then comes
- * before a builtin of the class. tt_redist_class(name, 1): such a class is not registered: its entry is
- * installed in the background, as for a running program's LoadLibrary (the activation fails now or
- * gets the builtin; a later one gets the installed server). */
-int tt_redist_class(const char *lname, int missing)
+/* COM activation (src/com_runtime.cpp, CLSIDFromProgID in src/misc.cpp); name: a lowercase "{clsid}" or a ProgID.
+ *   REDIST_CLASS_QUERY    1: the class is an entry's and its registered server comes before a builtin of it; 0 when
+ *                         the entry has no installer for this process's architecture (a 64-bit program never maps
+ *                         the 32-bit-only msxml4.dll, review 76 F5) or the builtin already served this process
+ *   REDIST_CLASS_MISSING  not registered: the install starts in the background, as for a running program's
+ *                         LoadLibrary; has_builtin: the builtin serves it now
+ *   REDIST_CLASS_BUILTIN  the registered server did not load and the builtin serves it
+ * Once the builtin has served one of an entry's classes, it serves them until the process ends: no switch to the
+ * installed server mid-run, where objects of the two implementations would meet (review 76 F3). */
+int tt_redist_class(const char *lname, int op, int has_builtin)
 {
     const Entry *e = class_entry(lname);
-    if (!e || !missing) return e ? 1 : 0;
-    entry_missing(e, std::string("the COM class ") + lname, 0, 0);
+    if (!e) return 0;
+    if (op == REDIST_CLASS_QUERY)
+        return e->src[sizeof(void *) == 8 ? 0 : 1].url && !__atomic_load_n(&class_builtin[e - ENTRIES], __ATOMIC_ACQUIRE);
+    if (has_builtin) __atomic_store_n(&class_builtin[e - ENTRIES], 1, __ATOMIC_RELEASE);
+    if (op == REDIST_CLASS_MISSING) entry_missing(e, std::string("the COM class ") + lname, has_builtin, 0);
     return 1;
 }
 

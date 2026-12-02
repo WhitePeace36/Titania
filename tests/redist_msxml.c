@@ -2,6 +2,8 @@
  * Microsoft's MSXML 4.0 installed):
  *   redist_msxml create            CoCreateInstance(CLSID_DOMDocument40): "CREATE <hr> <module>" where module is
  *                                  "native" when msxml4.dll is loaded afterwards, else "builtin"
+ *   redist_msxml create2           CoCreateInstance(CLSID_DOMDocument40), then wait (30 s at most) until the class is
+ *                                  registered (the background install), then again: "CREATE2 <hr> <module> <hr> <module>"
  *   redist_msxml progid NAME       CLSIDFromProgID(NAME): "PROGID <hr> <clsid>"
  *   redist_msxml xml PROGID        a DOMDocument of PROGID loads a document and an XSLT stylesheet and transforms
  *                                  it: "XML <progid> <module> <result>" or "XML <progid> FAILED <step> <hr>" */
@@ -54,6 +56,21 @@ int main(int argc, char **argv)
         printf("CREATE %08lx %s\n", (unsigned long)hr, module());
         if (hr == S_OK) IUnknown_Release(u);
         else if (u) printf("CREATE out not cleared\n");
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "create2")) {
+        IUnknown *u = NULL;
+        HRESULT hr1 = CoCreateInstance(&clsid_doc40, NULL, CLSCTX_INPROC_SERVER, &iid_unknown, (void **)&u);
+        const char *m1 = module();
+        if (hr1 == S_OK) IUnknown_Release(u);
+        HKEY k = NULL;
+        for (int i = 0; i < 300 && RegOpenKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{88D969C0-F192-11D4-A65F-0040963251E5}\\InProcServer32", 0, KEY_READ, &k); i++) Sleep(100);
+        if (k) RegCloseKey(k);
+        Sleep(500);   /* the job's last steps (checks, state) */
+        u = NULL;
+        HRESULT hr2 = CoCreateInstance(&clsid_doc40, NULL, CLSCTX_INPROC_SERVER, &iid_unknown, (void **)&u);
+        printf("CREATE2 %08lx %s %08lx %s%s\n", (unsigned long)hr1, m1, (unsigned long)hr2, module(), k ? "" : " (never registered)");
+        if (hr2 == S_OK) IUnknown_Release(u);
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "progid")) {

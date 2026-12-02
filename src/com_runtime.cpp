@@ -276,7 +276,6 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
 }
 }
 
-extern int tt_redist_class(const char *lname, int missing);   /* src/redist.cpp */
 HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
 {
     *out = nullptr;
@@ -287,21 +286,31 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
     if (reg) { HRESULT hr = reg->QueryInterface(iid, out); reg->Release(); return hr; }
     if (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {
         /* a class of a Microsoft redistributable (src/redist.cpp: MSXML 4.0): its installed server, as on
-         * Windows, before Titania's builtin of the class, which stays the fallback (also when the
-         * registered DLL does not load: a 64-bit program and a 32-bit-only server in a registry
-         * without WOW64 views); not registered: the redistributable is installed in the background */
+         * Windows, before Titania's builtin of the class, which stays the fallback (also when the registered
+         * DLL does not load); not registered: the redistributable is installed in the background. The builtin,
+         * once it served the process, keeps serving it (tt_redist_class). */
         char lname[40];
         snprintf(lname, sizeof lname, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", clsid_in.d1, clsid_in.d2, clsid_in.d3,
                  clsid_in.d4[0], clsid_in.d4[1], clsid_in.d4[2], clsid_in.d4[3], clsid_in.d4[4], clsid_in.d4[5], clsid_in.d4[6], clsid_in.d4[7]);
-        if (tt_redist_class(lname, 0)) {
+        if (tt_redist_class(lname, REDIST_CLASS_QUERY, 0)) {
             HRESULT hr = inproc_from_registry(clsid_in, ctx, iid, out);
             if (hr >= 0) return hr;
             *out = nullptr;
-            if (hr == REGDB_E_CLASSNOTREG) tt_redist_class(lname, 1);
-            else TT_TRACE("COM: the registered server of %s did not load (%#x): Titania's builtin serves it\n", lname, (unsigned)hr);
+            HRESULT hb = tt_com_builtin_class_object(clsid_in, iid, out);
+            bool builtin = hb != REGDB_E_CLASSNOTREG;
+            if (hr == REGDB_E_CLASSNOTREG) tt_redist_class(lname, REDIST_CLASS_MISSING, builtin);
+            else {
+                TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr);
+                if (builtin) tt_redist_class(lname, REDIST_CLASS_BUILTIN, 1);
+            }
+            if (builtin) return hb;
+        } else {
+            HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
+            if (hr != REGDB_E_CLASSNOTREG) {
+                if (hr >= 0) tt_redist_class(lname, REDIST_CLASS_BUILTIN, 1);   /* an entry's class: the builtin from now on */
+                return hr;
+            }
         }
-        HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
-        if (hr != REGDB_E_CLASSNOTREG) return hr;
     }
     if (!(ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER))) return REGDB_E_CLASSNOTREG;
     GUID clsid = treat_as(clsid_in);

@@ -12,7 +12,7 @@
  *                         C:\windows\SysWOW64\msxml4.dll, or MSXML4FAKE_SERVER); wants /qn /norestart.
  *                         MSXML4FAKE_VIEW32=1 writes the keys where a registry with WOW64 views keeps a 32-bit
  *                         installer's (Software\Wow6432Node, Software\Classes\Wow6432Node); MSXML4FAKE_NOCOM=1 leaves
- *                         the class out
+ *                         the class out; MSXML4FAKE_VIEW64=1 registers it in the 64-bit view too
  * The DLLs are copies of VCFAKE_DLL (a Windows path) when that is set, else of this program.
  *   directx_Jun2010_redist.x86.exe  the DirectX June 2010 package (a WEXTRACT archive): wants /Q /T:<dir> /C and puts
  *                         itself into <dir> as DXSETUP.exe; that one wants /silent and puts d3dx9_43, d3dx10_43,
@@ -60,6 +60,13 @@ static int msxml4(int argc, char **argv)
         RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)server, (DWORD)strlen(server) + 1);
         RegSetValueExA(k, "ThreadingModel", 0, REG_SZ, (BYTE *)"Both", 5);
         RegCloseKey(k);
+        /* MSXML4FAKE_VIEW64=1: the class in the 64-bit view as well (a prefix from before the WOW64 views) */
+        if (GetEnvironmentVariableA("MSXML4FAKE_VIEW64", ev, sizeof ev)) {
+            if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes\\CLSID\\{88D969C0-F192-11D4-A65F-0040963251E5}\\InProcServer32", 0, NULL, 0,
+                                KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &k, NULL)) return 1603;
+            RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)server, (DWORD)strlen(server) + 1);
+            RegCloseKey(k);
+        }
     }
     static const char key[] = "x86_microsoft.msxml2_6bd6b9abf345378f_4.30.2117.0_none_398a798074910135";
     char p[MAX_PATH];

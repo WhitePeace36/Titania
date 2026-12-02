@@ -66,6 +66,12 @@ ck "after it: the registered server comes before the builtin" 'printf "%s" "$out
 ck "no second install" '! grep -q "installing" "$T/err" && [ "$(wc -l <"$P/drive_c/msxml4fake_x86.txt")" -eq 1 ]'
 out=$(TITANIA_PREFIX=$P ti "$M" progid Msxml2.DOMDocument.4.0 2>&1)
 ck "the builtin ProgID still names the class" 'printf "%s" "$out" | grep -q "^PROGID 00000000 {88D969C0-F192-11D4-A65F-0040963251E5}$"'
+# review 76 F3: a process the builtin served keeps the builtin after the background install registered the server
+P=$T/latch; srvdll "$P"
+out=$(VCFAKE_DLL='C:\fix\srv.dll' TITANIA_PREFIX=$P ti "$M" create2 2>"$T/err")
+ck "no switch to the installed server mid-process" 'printf "%s" "$out" | grep -q "^CREATE2 00000000 builtin 00000000 builtin$"'
+out=$(TITANIA_PREFIX=$P ti "$M" create 2>&1)
+ck "... the next process gets it" 'printf "%s" "$out" | grep -q "^CREATE 8004dead native$"'
 # a registered server that does not load (gone; a 64-bit program and a 32-bit server in one registry view): the builtin
 P=$T/gone
 MSXML4FAKE_SERVER='C:\fix\nosuch.dll' "$R" --install-redist msxml4 "$P" >/dev/null 2>&1
@@ -101,6 +107,14 @@ if [ -x "$B64/titania" ] && [ -f "$B64/tests/redist_msxml.exe" ]; then
     P=$T/x64
     out=$(TITANIA_PREFIX=$P ti64 "$B64/tests/redist_msxml.exe" create 2>"$T/err")
     ck "64-bit: the builtin, no install" 'printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" && ! grep -q "MSXML" "$T/err" && [ ! -e "$P/redist-msxml4.state" ]'
+    # review 76 F5: the class registered in the 64-bit view too (a prefix from before the WOW64 views): a 64-bit
+    # program does not try the 32-bit msxml4.dll at all
+    P=$T/x64reg
+    MSXML4FAKE_VIEW64=1 "$R" --install-redist msxml4 "$P" >/dev/null 2>&1
+    out=$(TITANIA_PREFIX=$P ti64 "$B64/tests/redist_msxml.exe" create 2>"$T/err")
+    ck "64-bit with the class in its view: the builtin, the 32-bit server never mapped" 'state "$P" installed &&
+        grep -qi "^\[Software\\\\\\\\Classes\\\\\\\\CLSID\\\\\\\\{88D969C0" "$P/system.reg" && printf "%s" "$out" | grep -q "^CREATE 00000000 builtin$" &&
+        ! grep -q "cannot be loaded" "$T/err"'
 fi
 
 [ $fails -eq 0 ] && echo "REDIST MSXML OK" || { echo "$fails failures"; exit 1; }
