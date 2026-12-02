@@ -589,9 +589,150 @@ static void test_move(void)
     DestroyWindow(drag_win);
 }
 
+/* "layered": SetLayeredWindowAttributes / GetLayeredWindowAttributes / UpdateLayeredWindow(Indirect) and
+ * SetWindowRgn / GetWindowRgn (topic 99; bug: stubs that returned success). The checks on what reaches the
+ * surface need Wayland and TITANIA_TEST_HOOKS=1; TITANIA_TEST_NO_ALPHA_MODIFIER=1 hides wp_alpha_modifier_v1. */
+typedef BOOL (WINAPI *compose_t)(HWND, int, int, DWORD *, DWORD *, int *);
+static compose_t compose;
+static DWORD lw_mult; static int lw_rects;
+static DWORD lw_px(HWND h, int x, int y)   /* the pixel (ARGB) of the last frame; lw_mult, lw_rects: the rest */
+{
+    DWORD a = 0xDEADBEEF; lw_mult = 0; lw_rects = -2;
+    if (!compose(h, x, y, &a, &lw_mult, &lw_rects)) a = 0xDEADBEEF;
+    printf("  layered (%d,%d): %08lx multiplier %08lx input rects %d\n", x, y, (unsigned long)a, (unsigned long)lw_mult, lw_rects);
+    return a;
+}
+static int layered(void)
+{
+    compose = (compose_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestCompose");
+    const char *noam = getenv("TITANIA_TEST_NO_ALPHA_MODIFIER");
+    BOOL may_modify = !(noam && noam[0] == '1');
+    COLORREF key = 0; BYTE alpha = 0; DWORD flags = 0, argb = 0, dummy;
+    int rects;
+    /* the API rules (Wine's tests, run on Windows) */
+    HWND h = solid(WS_POPUP | WS_VISIBLE, NULL, RGB(0x40, 0x80, 0xC0), 10, 10, 120, 80);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetLayeredWindowAttributes(h, 0, 128, LWA_ALPHA) && GetLastError() == ERROR_INVALID_PARAMETER);   /* not layered */
+    CHECK(!GetLayeredWindowAttributes(h, &key, &alpha, &flags));
+    SetLastError(0xdeadbeef);
+    CHECK(!SetLayeredWindowAttributes((HWND)(ULONG_PTR)0x1234560, 0, 1, LWA_ALPHA) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) | WS_EX_LAYERED);
+    CHECK(!GetLayeredWindowAttributes(h, &key, &alpha, &flags));   /* layered, not set up yet */
+    CHECK(SetLayeredWindowAttributes(h, 0x123456, 128, LWA_ALPHA));
+    CHECK(GetLayeredWindowAttributes(h, &key, &alpha, &flags) && key == 0 && alpha == 128 && flags == LWA_ALPHA);   /* bug: 255 */
+    CHECK(SetLayeredWindowAttributes(h, 0x00FF00, 33, LWA_COLORKEY));
+    CHECK(GetLayeredWindowAttributes(h, &key, &alpha, &flags) && key == 0x00FF00 && alpha == 128 && flags == LWA_COLORKEY);   /* alpha kept */
+    {
+        HDC m = CreateCompatibleDC(NULL); SIZE sz = { 120, 80 }; POINT p0 = { 0, 0 };
+        SetLastError(0xdeadbeef);
+        CHECK(!UpdateLayeredWindow(h, NULL, NULL, &sz, m, &p0, 0, NULL, ULW_OPAQUE) && GetLastError() == ERROR_INVALID_PARAMETER);   /* set up by the other one */
+        DeleteDC(m);
+    }
+    /* what reaches the surface: the constant alpha by the alpha modifier, or multiplied into the pixels */
+    CHECK(SetLayeredWindowAttributes(h, 0, 128, LWA_ALPHA));
+    wait_ms(300);
+    if (compose && compose(h, 0, 0, &argb, &dummy, &rects)) {
+        argb = lw_px(h, 60, 40);
+        if (lw_mult != 0xFFFFFFFFu) { CHECK(may_modify && lw_mult == 0x80808080u && (argb & 0xFFFFFF) == 0x4080C0); printf("layered: alpha modifier\n"); }
+        else { CHECK(argb == 0x80204060u); printf("layered: premultiplied pixels\n"); }   /* alpha 0x80, the colour halved */
+        CHECK(lw_rects == -1);
+        /* colour key: those pixels become transparent */
+        CHECK(SetLayeredWindowAttributes(h, RGB(0x40, 0x80, 0xC0), 0, LWA_COLORKEY));
+        wait_ms(300);
+        CHECK(lw_px(h, 60, 40) == 0 && lw_mult == 0xFFFFFFFFu);
+        /* clearing WS_EX_LAYERED: everything starts over (opaque again) */
+        SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) & ~WS_EX_LAYERED);
+        CHECK(!GetLayeredWindowAttributes(h, &key, &alpha, &flags));
+        InvalidateRect(h, NULL, TRUE); wait_ms(300);
+        CHECK((lw_px(h, 60, 40) & 0xFFFFFF) == 0x4080C0 && lw_mult == 0xFFFFFFFFu);
+        /* window region: transparent and no input outside it */
+        CHECK(SetWindowRgn(h, CreateEllipticRgn(0, 0, 120, 80), TRUE) == 1);
+        wait_ms(300);
+        CHECK(lw_px(h, 60, 40) == 0xFF4080C0u);                  /* the centre: inside, opaque */
+        CHECK(lw_px(h, 1, 1) == 0 && lw_rects > 1);              /* a corner: outside */
+        CHECK(SetWindowRgn(h, NULL, TRUE) == 1);
+        wait_ms(300);
+        CHECK((lw_px(h, 1, 1) & 0xFFFFFF) == 0x4080C0 && lw_rects == -1);
+    } else printf("layered: no compose hook (Wayland and TITANIA_TEST_HOOKS=1), the surface is not checked\n");
+    /* GetWindowRgn / GetWindowRgnBox, hit testing (no Wayland needed) */
+    {
+        HRGN q = CreateRectRgn(0, 0, 1, 1);
+        CHECK(GetWindowRgn(h, q) == ERROR);                       /* none */
+        CHECK(SetWindowRgn(h, CreateRectRgn(10, 10, 50, 30), FALSE) == 1);
+        CHECK(GetWindowRgn(h, q) == SIMPLEREGION);
+        RECT b = { 0 };
+        CHECK(GetRgnBox(q, &b) == SIMPLEREGION && b.left == 10 && b.top == 10 && b.right == 50 && b.bottom == 30);
+        CHECK(GetWindowRgnBox(h, &b) == SIMPLEREGION && b.left == 10 && b.right == 50);
+        HRGN two = CreateRectRgn(0, 0, 10, 10), t2 = CreateRectRgn(20, 20, 30, 30);
+        CombineRgn(two, two, t2, RGN_OR); DeleteObject(t2);
+        CHECK(SetWindowRgn(h, two, FALSE) == 1);
+        CHECK(GetWindowRgn(h, q) == COMPLEXREGION);
+        CHECK(GetWindowRgn(h, (HRGN)(ULONG_PTR)0x1234) == ERROR);   /* not a region */
+        SetLastError(0xdeadbeef);
+        CHECK(SetWindowRgn((HWND)(ULONG_PTR)0x1234560, NULL, FALSE) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        CHECK(SetWindowRgn(h, NULL, FALSE) == 1 && GetWindowRgn(h, q) == ERROR);
+        /* a child with a region: hit testing goes through where the region is not (bug: the whole rect hit) */
+        HWND c = solid(WS_CHILD | WS_VISIBLE, h, RGB(0, 0, 0), 0, 0, 120, 80);
+        CHECK(SetWindowRgn(c, CreateRectRgn(0, 0, 40, 40), FALSE) == 1);
+        POINT in = { 20, 20 }, out = { 80, 60 };
+        CHECK(ChildWindowFromPoint(h, in) == c && ChildWindowFromPoint(h, out) == h);
+        CHECK(SetWindowRgn(c, NULL, FALSE) == 1 && ChildWindowFromPoint(h, out) == c);
+        DeleteObject(q);
+    }
+    DestroyWindow(h);
+    /* UpdateLayeredWindow(Indirect): its own set of rules */
+    h = solid(WS_POPUP | WS_VISIBLE, NULL, RGB(0, 0, 0), 10, 10, 64, 64);
+    HDC m = CreateCompatibleDC(NULL);
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 64, -64, 1, 32, BI_RGB } };
+    DWORD *bits = NULL;
+    HBITMAP bm = CreateDIBSection(m, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(m, bm);
+    for (int i = 0; i < 64 * 64; i++) bits[i] = i < 64 * 32 ? 0x80400000u : 0xFF00FF00u;   /* top: premultiplied half red, bottom: opaque green */
+    SIZE sz = { 64, 64 }; POINT p0 = { 0, 0 };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    SetLastError(0xdeadbeef);
+    CHECK(!UpdateLayeredWindow(h, NULL, NULL, &sz, m, &p0, 0, &bf, ULW_ALPHA) && GetLastError() == ERROR_INVALID_PARAMETER);   /* not layered */
+    SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) | WS_EX_LAYERED);
+    CHECK(UpdateLayeredWindow(h, NULL, NULL, &sz, m, &p0, 0, &bf, ULW_ALPHA));
+    CHECK(!GetLayeredWindowAttributes(h, &key, &alpha, &flags));   /* set up by UpdateLayeredWindow: nothing to tell */
+    SetLastError(0xdeadbeef);
+    CHECK(!UpdateLayeredWindow(h, NULL, NULL, &sz, m, &p0, 0, &bf, ULW_ALPHA | ULW_EX_NORESIZE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!UpdateLayeredWindow(h, NULL, NULL, &sz, m, &p0, 0, &bf, 0x100) && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        UPDATELAYEREDWINDOWINFO info = { sizeof info, NULL, NULL, &sz, m, &p0, 0, &bf, ULW_ALPHA | ULW_EX_NORESIZE, NULL };
+        CHECK(UpdateLayeredWindowIndirect(h, &info));
+        SIZE small = { 63, 64 }; info.psize = &small; SetLastError(0);
+        CHECK(!UpdateLayeredWindowIndirect(h, &info) && GetLastError() != 0);   /* no resize allowed */
+        info.psize = &sz; info.cbSize--; SetLastError(0xdeadbeef);
+        CHECK(!UpdateLayeredWindowIndirect(h, &info) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!UpdateLayeredWindowIndirect(h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    wait_ms(300);
+    if (compose && compose(h, 0, 0, &argb, &dummy, &rects)) {
+        CHECK(lw_px(h, 10, 10) == 0x80400000u);                  /* per-pixel alpha as given */
+        CHECK(lw_px(h, 10, 50) == 0xFF00FF00u);
+        bf.SourceConstantAlpha = 128;                            /* times a constant alpha */
+        CHECK(UpdateLayeredWindow(h, NULL, NULL, NULL, m, &p0, 0, &bf, ULW_ALPHA));
+        wait_ms(300);
+        argb = lw_px(h, 10, 50);
+        if (lw_mult != 0xFFFFFFFFu) CHECK(may_modify && argb == 0xFF00FF00u && lw_mult == 0x80808080u);
+        else CHECK(argb == 0x80008000u);
+        CHECK(UpdateLayeredWindow(h, NULL, NULL, NULL, m, &p0, 0x0000FF00 /* COLORREF green */, NULL, ULW_COLORKEY));
+        wait_ms(300);
+        CHECK(lw_px(h, 10, 50) == 0);                            /* keyed out */
+    }
+    DeleteDC(m); DeleteObject(bm);
+    DestroyWindow(h);
+    printf(fails ? "LAYERED FAILED (%d)\n" : "LAYERED OK\n", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "reshow")) return reshow();
+    if (argc > 1 && !strcmp(argv[1], "layered")) return layered();
     if (argc > 2 && !strcmp(argv[1], "combo")) return combo_shot(atoi(argv[2]));
     test_invalidation();
     test_key_focus();

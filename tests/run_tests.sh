@@ -507,6 +507,8 @@ wayland_tests() {  # compositor-label
     run "combobox on Wayland (the drop-down list as an xdg_popup)" "COMBOBOX OK" env TITANIA_STRICT=1 ../titania combobox.exe
     run "windows shown, hidden and shown again, painted at once (no buffer before the configure)" "^RESHOW CLEAN" sh -c 'o=$(../titania repaint.exe reshow 2>&1); echo "$o"; echo "$o" | grep -q "RESHOW OK" && ! echo "$o" | grep -q "error 3\|connection lost\|never been configured" && echo RESHOW CLEAN'
     run "repaint on Wayland (invalidation, keys to the focus window)" "REPAINT OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe
+    run "layered windows and window regions on Wayland (constant alpha by wp_alpha_modifier_v1 or premultiplied pixels, colour key, UpdateLayeredWindow, SetWindowRgn input/visual clip)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe layered
+    run "layered windows without wp_alpha_modifier_v1 (the alpha multiplied into the pixels)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_NO_ALPHA_MODIFIER=1 ../titania repaint.exe layered
     run "oledrag on Wayland (drop targets under wl_data_device; injected offers)" "OLEDRAG OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe

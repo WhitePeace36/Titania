@@ -1531,6 +1531,7 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_unlock(&upd_lock);
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
+    if (w->wrgn) { pixman_region32_fini(w->wrgn); free(w->wrgn); w->wrgn = nullptr; }
     { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
     { extern void tt_gdi_window_destroyed(tt_window *); tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
@@ -2251,7 +2252,7 @@ static LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
         w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
-    case GWL_EXSTYLE: w->exstyle = fix_exstyle(w->style, (DWORD)v); break;
+    case GWL_EXSTYLE: { DWORD o = w->exstyle; w->exstyle = fix_exstyle(w->style, (DWORD)v); tt_layered_exstyle(w, o); break; }
     case GWLP_USERDATA: w->userdata = v; break;
     default:
         if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) *(LONG_PTR *)(w->extra + idx) = v;
@@ -2634,6 +2635,16 @@ static WINAPI BOOL tt_TitaniaWlTestHold(HWND h, BOOL hold)
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     return w && w->wl && tt_wl_test_hold(w->wl, hold);
+}
+/* test hook: the last frame's pixel with alpha, the alpha multiplier sent (UINT32_MAX: none) and the input
+ * region's rectangle count (-1: the whole surface) of a layered / region window */
+static WINAPI BOOL tt_TitaniaWlTestCompose(HWND h, int x, int y, DWORD *argb, DWORD *mult, int *input_rects)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    uint32_t a = 0, m = 0;
+    if (!w || !w->wl || !tt_wl_test_compose(w->wl, x, y, &a, &m, input_rects)) return FALSE;
+    *argb = a; *mult = m;
+    return TRUE;
 }
 static WINAPI DWORD tt_TitaniaWlFramePixel(HWND h, int x, int y)
 {
@@ -5955,7 +5966,6 @@ static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
     if (!n || (uintptr_t)n < 0x10000) return tt_RemovePropW(h, (LPCWSTR)n);
     WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
 }
-static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD k, BYTE a, DWORD f) { (void)h; (void)k; (void)a; (void)f; return TRUE; }
 static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 {
     tt_window *w = tt_window_get(h); if (!w) return FALSE;
@@ -5968,6 +5978,12 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti) { (void)h; memset((uint8_t *)ti + 4, 0, 40); return TRUE; }
 /* hit-testing: window rects are screen coordinates for top-level windows and parent-client ones for children */
 static bool pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
+/* p (in the coordinates of c's rect) is on window c: inside its rect and its window region (SetWindowRgn) */
+static bool on_window(tt_window *c, POINT p)
+{
+    if (!pt_in(c->rect, p)) return false;
+    return !c->wrgn || pixman_region32_contains_point(c->wrgn, p.x - c->rect.left, p.y - c->rect.top, nullptr);
+}
 static bool is_groupbox(tt_window *w)
 {
     static const WCHAR button[] = { 'B', 'u', 't', 't', 'o', 'n', 0 };
@@ -5988,21 +6004,21 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
         if ((flags & 2 /* CWP_SKIPDISABLED */) && !c->enabled) continue;
         if ((flags & 4 /* CWP_SKIPTRANSPARENT */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) continue;
         if (real && is_groupbox(c)) continue;
-        if (pt_in(c->rect, pt)) return k;
+        if (on_window(c, pt)) return k;
     }
     return parent;
 }
 static HWND window_from_point(POINT pt)
 {
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
-        return c->visible && !c->minimized && pt_in(c->rect, pt) &&
+        return c->visible && !c->minimized && on_window(c, pt) &&
                !((c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) && (c->exstyle & 0x80000 /* WS_EX_LAYERED */));   /* click-through */
     });
     if (!w) return NULL;
     for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
         LONG ox, oy; client_origin(w, &ox, &oy);
         POINT cp = { pt.x - ox, pt.y - oy };
-        tt_window *next = topmost_child(w->hwnd, [&](tt_window *c) { return c->visible && pt_in(c->rect, cp); });
+        tt_window *next = topmost_child(w->hwnd, [&](tt_window *c) { return c->visible && on_window(c, cp); });
         if (!next || !next->enabled) break;
         w = next;
     }
@@ -6017,7 +6033,7 @@ static tt_window *deepest_child(tt_window *w, POINT pt)
         LONG ox, oy; client_origin(cur, &ox, &oy);
         POINT cp = { pt.x - ox, pt.y - oy };
         if (cp.x < 0 || cp.y < 0 || cp.x >= cur->client.right - cur->client.left || cp.y >= cur->client.bottom - cur->client.top) break;
-        tt_window *next = topmost_child(cur->hwnd, [&](tt_window *c) { return c->visible && pt_in(c->rect, cp); });
+        tt_window *next = topmost_child(cur->hwnd, [&](tt_window *c) { return c->visible && on_window(c, cp); });
         if (!next || !next->enabled) break;
         cur = next;
     }
@@ -6182,7 +6198,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaTestQueues), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel), TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace), TT_X(TitaniaXpTest), TT_X(TitaniaDmabufTest))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
@@ -6238,7 +6254,7 @@ TT_EXPORTS("user32", user32,
     TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
     TT_X(WaitForInputIdle), TT_X(GetLastInputInfo),
     TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW), TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA),
-    TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx),
+    TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx),
     TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect), TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect),
     TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect), TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW),
     TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW), TT_X(IsCharLowerW))

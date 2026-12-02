@@ -150,47 +150,184 @@ static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
     for (int i = 0; i < 9; i++) buf[i] = (char)w[i];
     return TRUE;
 }
+/* ------------------------------------------------------------------ layered windows, window regions */
+/* A layered window (WS_EX_LAYERED) is either set up by SetLayeredWindowAttributes (constant alpha and/or a
+ * colour key over what the program paints) or by UpdateLayeredWindow (the program hands over the whole
+ * picture, with per-pixel alpha); one excludes the other until WS_EX_LAYERED is cleared (Wine's tests,
+ * run on Windows). A window region (SetWindowRgn) clips what shows and where the pointer hits. On the
+ * surface: wp_alpha_modifier_v1 for the constant alpha when the compositor offers it, else premultiplied
+ * ARGB buffers; key and region make the pixels transparent; the region is the input region too.
+ * (Bug: SetLayeredWindowAttributes and SetWindowRgn were stubs that returned success, GetLayeredWindowAttributes
+ * made up 255.) */
+#define WS_EX_LAYERED_ 0x80000u
+#define LWA_COLORKEY_ 1
+#define LWA_ALPHA_ 2
+#define ULW_COLORKEY_ 1
+#define ULW_ALPHA_ 2
+#define ULW_OPAQUE_ 4
+#define ULW_EX_NORESIZE_ 8
+static void redraw_all(HWND h)
+{
+    typedef BOOL (WINAPI *rw_t)(HWND, const RECT *, HANDLE, UINT);
+    u32<rw_t>("RedrawWindow")(h, nullptr, nullptr, 0x1 | 0x4 | 0x80 | 0x400 /* INVALIDATE | ERASE | ALLCHILDREN | FRAME */);
+}
+/* the window region in the surface buffer's pixels (the surface starts at the client-side frame inset) */
+static bool region_in_buffer(tt_window *w, pixman_region32_t *out)
+{
+    if (!w->wrgn) return false;
+    RECT sr; tt_window_surface_rect(w, &sr);
+    LONG ox, oy; tt_window_client_origin(w, &ox, &oy);
+    ox -= w->client.left; oy -= w->client.top;   /* the window's origin on the screen */
+    pixman_region32_init(out);
+    pixman_region32_copy(out, w->wrgn);
+    pixman_region32_translate(out, (int)(ox - sr.left), (int)(oy - sr.top));
+    return true;
+}
+void tt_layered_compose(tt_window *w)
+{
+    if (!w || !w->wl) return;
+    int a = 255; uint32_t key = ~0u; bool pa = false;
+    if (w->exstyle & WS_EX_LAYERED_) {
+        if (w->lw_state == 1) {
+            if (w->lw_flags & LWA_ALPHA_) a = w->lw_alpha;
+            if (w->lw_flags & LWA_COLORKEY_) key = w->lw_key & 0xFFFFFF;
+        } else if (w->lw_state == 2) {
+            if (w->ulw_flags & ULW_ALPHA_) { a = w->ulw_alpha; pa = w->ulw_pixel_alpha; }
+            if (w->ulw_flags & ULW_COLORKEY_) key = w->ulw_key & 0xFFFFFF;
+        }
+    }
+    pixman_region32_t clip;
+    bool has = region_in_buffer(w, &clip);
+    tt_wl_set_compose(w->wl, a, key, has ? &clip : nullptr, pa);
+    if (has) pixman_region32_fini(&clip);
+}
+void tt_layered_exstyle(tt_window *w, DWORD old_ex)
+{
+    if (!((old_ex ^ w->exstyle) & WS_EX_LAYERED_)) return;
+    if (!(w->exstyle & WS_EX_LAYERED_)) { w->lw_state = 0; w->lw_alpha = 0; w->lw_flags = 0; w->lw_key = 0; }   /* the attributes start over */
+    tt_layered_compose(w);
+}
+static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, DWORD flags)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!(w->exstyle & WS_EX_LAYERED_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* only what the flags name changes; both start at 0 (Windows since Vista) */
+    if (flags & LWA_ALPHA_) w->lw_alpha = alpha;
+    if (flags & LWA_COLORKEY_) w->lw_key = key;
+    w->lw_flags = (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_));
+    w->lw_state = 1;
+    tt_layered_compose(w);
+    redraw_all(h);
+    return TRUE;
+}
 static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha, DWORD *flags)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !(w->exstyle & 0x80000 /* WS_EX_LAYERED */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (key) *key = 0; if (alpha) *alpha = 255; if (flags) *flags = 2 /* LWA_ALPHA */;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    /* not layered, not set up, or set up by UpdateLayeredWindow: nothing to tell */
+    if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (key) *key = w->lw_key;
+    if (alpha) *alpha = w->lw_alpha;
+    if (flags) *flags = w->lw_flags;
     return TRUE;
 }
-/* UpdateLayeredWindow: move/resize as asked, then the source bitmap becomes the window's content (GTK 3
- * paints every window this way). With ULW_ALPHA the premultiplied BGRA pixels go to the compositor as
- * ARGB8888, so shadows and rounded corners are transparent. */
-static WINAPI BOOL tt_UpdateLayeredWindow(HWND h, HDC dst, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, void *blend, DWORD flags)
+/* UpdateLayeredWindow(Indirect): move/resize as asked, then the source bitmap becomes the window's content
+ * (GTK 3 paints every window this way): ULW_ALPHA with AC_SRC_ALPHA premultiplied per-pixel alpha times the
+ * constant alpha, ULW_COLORKEY a transparent colour, ULW_OPAQUE neither; dirty: only that part of the source */
+static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, const BYTE *bf, DWORD flags, const RECT *dirty, bool indirect)
 {
-    (void)dst; (void)key; (void)blend; (void)flags;
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state == 1 || (flags & ~(DWORD)(ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_ | ULW_EX_NORESIZE_)) ||
+        ((flags & ULW_EX_NORESIZE_) && !indirect)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int cur_w = (int)(w->rect.right - w->rect.left), cur_h = (int)(w->rect.bottom - w->rect.top);
+    if ((flags & ULW_EX_NORESIZE_) && sz && (sz->cx != cur_w || sz->cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
     typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
-    if (pt || sz) {
-        UINT f = 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */ | (pt ? 0 : 0x0002 /* SWP_NOMOVE */) | (sz ? 0 : 0x0001 /* SWP_NOSIZE */);
-        ((swp_t)tt_builtin_lookup("user32", "SetWindowPos"))(h, NULL, pt ? pt->x : 0, pt ? pt->y : 0, sz ? sz->cx : 0, sz ? sz->cy : 0, f);
+    bool resize = sz && !(flags & ULW_EX_NORESIZE_);
+    if (pt || resize) {
+        UINT f = 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */ | (pt ? 0 : 0x0002 /* SWP_NOMOVE */) | (resize ? 0 : 0x0001 /* SWP_NOSIZE */);
+        u32<swp_t>("SetWindowPos")(h, NULL, pt ? pt->x : 0, pt ? pt->y : 0, resize ? sz->cx : 0, resize ? sz->cy : 0, f);
     }
+    w->lw_state = 2;
+    w->ulw_flags = (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_));
+    w->ulw_key = key;
+    w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
+    w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
+    tt_layered_compose(w);
     if (!src) return TRUE;   /* only moved */
-    /* ULW_ALPHA with AC_SRC_ALPHA: premultiplied per-pixel alpha, presented as ARGB */
-    const BYTE *bf = (const BYTE *)blend;   /* BLENDFUNCTION { BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat } */
-    if (w->wl) tt_wl_set_alpha(w->wl, (flags & 2) && bf && (bf[3] & 1));
-    int cx = sz ? sz->cx : (int)(w->rect.right - w->rect.left), cy = sz ? sz->cy : (int)(w->rect.bottom - w->rect.top);
-    HDC wdc = ((gdc_t)tt_builtin_lookup("user32", "GetWindowDC"))(h);
+    int cx = sz ? sz->cx : cur_w, cy = sz ? sz->cy : cur_h;
+    RECT d = { 0, 0, cx, cy };
+    if (dirty) { d.left = std::max(0L, (long)dirty->left); d.top = std::max(0L, (long)dirty->top); d.right = std::min((long)cx, (long)dirty->right); d.bottom = std::min((long)cy, (long)dirty->bottom); }
+    if (d.right <= d.left || d.bottom <= d.top) return TRUE;
+    w->ulw_drawing = true;   /* the only drawing that shows (gdi.cpp place_window_dc) */
+    HDC wdc = u32<gdc_t>("GetWindowDC")(h);
+    w->ulw_drawing = false;
     if (!wdc) return FALSE;
-    BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, 0, 0, cx, cy, src, spt ? spt->x : 0, spt ? spt->y : 0, 0x00CC0020 /* SRCCOPY */);
-    ((rdc_t)tt_builtin_lookup("user32", "ReleaseDC"))(h, wdc);   /* presents */
+    BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
+                                                          (spt ? spt->x : 0) + d.left, (spt ? spt->y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
+    u32<rdc_t>("ReleaseDC")(h, wdc);   /* presents */
     return r;
 }
-/* UpdateLayeredWindowIndirect: the same with the arguments in a structure */
+static WINAPI BOOL tt_UpdateLayeredWindow(HWND h, HDC dst, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, void *blend, DWORD flags)
+{
+    (void)dst;
+    return update_layered(h, pt, sz, src, spt, key, (const BYTE *)blend, flags, nullptr, false);
+}
 static WINAPI BOOL tt_UpdateLayeredWindowIndirect(HWND h, const void *info)
 {
     struct ulwi { DWORD cb; HDC dst; POINT *pt; SIZE *sz; HDC src; POINT *spt; DWORD key; void *blend; DWORD flags; RECT *dirty; };
     const ulwi *u = (const ulwi *)info;
-    if (!u) return FALSE;
-    return tt_UpdateLayeredWindow(h, u->dst, u->pt, u->sz, u->src, u->spt, u->key, u->blend, u->flags);
+    if (!u || u->cb != sizeof(ulwi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return update_layered(h, u->pt, u->sz, u->src, u->spt, u->key, (const BYTE *)u->blend, u->flags, u->dirty, true);
+}
+/* SetWindowRgn: the window takes the region over (it is deleted), NULL removes it */
+static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    pixman_region32_t *r = nullptr;
+    if (rgn) {
+        r = (pixman_region32_t *)malloc(sizeof *r);
+        if (!r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        pixman_region32_init(r);
+        if (!tt_gdi_region_get(rgn, r)) { pixman_region32_fini(r); free(r); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(rgn);
+    }
+    if (w->wrgn) { pixman_region32_fini(w->wrgn); free(w->wrgn); }
+    w->wrgn = r;
+    tt_layered_compose(w);
+    if (w->wl) {
+        pixman_region32_t in;
+        bool has = region_in_buffer(w, &in);
+        tt_wl_set_input_region(w->wl, has ? &in : nullptr);
+        if (has) pixman_region32_fini(&in);
+    }
+    if (redraw) redraw_all(h);
+    return 1;
+}
+static int region_kind(const pixman_region32_t *r)
+{
+    int n = pixman_region32_n_rects((pixman_region32_t *)r);
+    return n == 0 ? 1 /* NULLREGION */ : n == 1 ? 2 /* SIMPLEREGION */ : 3 /* COMPLEXREGION */;
+}
+static WINAPI int tt_GetWindowRgn(HWND h, HANDLE rgn)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !w->wrgn) return 0;   /* ERROR: no window region */
+    if (!tt_gdi_region_set(rgn, w->wrgn)) return 0;
+    return region_kind(w->wrgn);
+}
+static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !w->wrgn || !r) return 0;
+    pixman_box32_t *e = pixman_region32_extents(w->wrgn);
+    *r = { e->x1, e->y1, e->x2, e->y2 };
+    return region_kind(w->wrgn);
 }
 /* pointer input: Titania delivers mouse and touch as window messages, not as pointer devices */
 static WINAPI BOOL tt_GetPointerDevices(UINT32 *count, void *devs) { (void)devs; if (!count) return FALSE; *count = 0; return TRUE; }
@@ -203,8 +340,6 @@ static WINAPI BOOL tt_RegisterPointerDeviceNotifications(HWND h, BOOL all) { (vo
 static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a) { if (!tt_window_get(h) || !a) return FALSE; *a = 0; return TRUE; }
 static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a) { (void)a; return tt_window_get(h) != nullptr; }
-static WINAPI int tt_GetWindowRgn(HWND h, HANDLE r) { (void)h; (void)r; return 0; /* ERROR: no window region */ }
-static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r) { (void)h; (void)r; return 0; }
 static WINAPI BOOL tt_IsWindowArranged(HWND h) { (void)h; return FALSE; }
 static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child) { (void)ev; (void)h; (void)obj; (void)child; }
 /* Wayland has no global hotkeys */
@@ -253,7 +388,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(LoadStringW), TT_X(LoadStringA),
     TT_X(LoadAcceleratorsW), TT_X(LoadAcceleratorsA), TT_X(CreateAcceleratorTableW), TT_X(DestroyAcceleratorTable), TT_X(CopyAcceleratorTableW),
     TT_X(TranslateAcceleratorW), { "TranslateAccelerator", (void *)tt_TranslateAcceleratorW }, { "TranslateAcceleratorA", (void *)tt_TranslateAcceleratorW },
-    TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
+    TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes), TT_X(SetLayeredWindowAttributes), TT_X(SetWindowRgn),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent),

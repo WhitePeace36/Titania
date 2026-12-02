@@ -73,6 +73,12 @@ typedef struct tt_window {
      * (a system control: the creating API's), then the API that installed the procedure (SetWindowLong(Ptr)A/W).
      * `unicode` stays the class procedure's: builtin controls read text parameters by it */
     bool proc_unicode;
+    /* layered windows (user32_ext.cpp): lw_state 0 not set up, 1 SetLayeredWindowAttributes (lw_*), 2 UpdateLayeredWindow
+     * (ulw_*: constant alpha, colour key, ULW_ flags, per-pixel alpha); wrgn: SetWindowRgn, window coordinates */
+    uint8_t lw_state, lw_alpha, lw_flags, ulw_alpha, ulw_flags;
+    bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
+    uint32_t lw_key, ulw_key;
+    pixman_region32_t *wrgn;
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup
@@ -201,6 +207,11 @@ bool  tt_wl_has_tearing_control(void);
 bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
 void *tt_wl_display(void);
 void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows with per-pixel alpha */
+/* layered windows / window regions (wayland.cpp): constant alpha 0-255, colour key (COLORREF, ~0u: none),
+ * the visible region (buffer pixels, NULL: all), premultiplied per-pixel alpha; the input region */
+void  tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, const pixman_region32_t *clip, bool pixel_alpha);
+void  tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rgn);
+bool  tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, uint32_t *mult, int *input_rects);
 bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
 uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
 struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
@@ -278,7 +289,9 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp);
 /* SendMessage without A/W translation, for Titania's controls that speak their window's own kind */
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l);
-bool tt_msg_char_atow(MSG *m);   /* IsDialogMessageA: an ANSI character message in UTF-16 (false: a lead byte, kept) */
+bool tt_msg_char_atow(MSG *m);
+void tt_layered_compose(tt_window *w);           /* user32_ext.cpp: layered state and window region to the surface */
+void tt_layered_exstyle(tt_window *w, DWORD old_ex);   /* WS_EX_LAYERED went away: the attributes reset */   /* IsDialogMessageA: an ANSI character message in UTF-16 (false: a lead byte, kept) */
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

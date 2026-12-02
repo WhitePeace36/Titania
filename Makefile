@@ -67,6 +67,7 @@ PROTOCOLS := \
   unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml \
   staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml \
   staging/xdg-dialog/xdg-dialog-v1.xml \
+  staging/alpha-modifier/alpha-modifier-v1.xml \
   kde-output-order-v1.xml
 
 PROTO_NAMES := $(basename $(notdir $(PROTOCOLS)))

@@ -2126,6 +2126,9 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     if (w->overlay && !tt_is_child(w)) {   /* a menu drawn into its owner's surface: its own rectangle */
         pixman_region32_init_rect(dc->visrgn, dc->origin.x + dc->vis.left, dc->origin.y + dc->vis.top, (unsigned)std::max(0L, (long)(dc->vis.right - dc->vis.left)), (unsigned)std::max(0L, (long)(dc->vis.bottom - dc->vis.top)));
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
+    /* a window UpdateLayeredWindow shows has no surface to paint on: drawing into it (WM_PAINT, GetDC) does
+     * not show, as on Windows (bug, topic 99: a WM_PAINT painted over the picture it had been handed) */
+    if (top->lw_state == 2 && (top->exstyle & 0x80000 /* WS_EX_LAYERED */) && !top->ulw_drawing) pixman_region32_clear(dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
         pixman_region32_t u; pixman_region32_init(&u);
         tt_window_copy_update(w, &u);   /* not w->update itself: user32 changes and frees it under its lock */

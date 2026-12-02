@@ -22,7 +22,6 @@
 /* ------------------------------------------------------------------ gdi32 */
 
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT;
-static WINAPI int tt_SetWindowRgn(HWND h, HANDLE r, BOOL b) { (void)h; (void)r; (void)b; return 1; }
 
 /* D3DKMT: no kernel-mode display driver interface on Linux. DXVK treats failures as
  * "feature unavailable" (shared resources via KMT handles, keyed mutexes, scanline). */
@@ -212,7 +211,7 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent2(void *p)
     return 0;
 }
 
-TT_EXPORTS("gdi32", gdi32, TT_X(SetWindowRgn),
+TT_EXPORTS("gdi32", gdi32, 
     TT_X(D3DKMTCloseAdapter), TT_X(D3DKMTCreateDCFromMemory), TT_X(D3DKMTCreateDevice), TT_X(D3DKMTCreateKeyedMutex2), TT_X(D3DKMTDestroyAllocation),
     TT_X(D3DKMTDestroyDCFromMemory), TT_X(D3DKMTDestroyDevice), TT_X(D3DKMTDestroyKeyedMutex), TT_X(D3DKMTDestroySynchronizationObject),
     TT_X(D3DKMTEscape), TT_X(D3DKMTOpenAdapterFromLuid), TT_X(D3DKMTOpenKeyedMutex), TT_X(D3DKMTOpenResource2), TT_X(D3DKMTOpenResourceFromNtHandle),

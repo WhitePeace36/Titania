@@ -52,6 +52,7 @@
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include "xdg-dialog-v1-client-protocol.h"
+#include "alpha-modifier-v1-client-protocol.h"
 #include <algorithm>
 #include <deque>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
@@ -93,6 +94,19 @@ struct tt_wl_window {
     RECT pend_damage;       /* what changed since the frame committed last (pend_full: all of it) */
     bool pend_full;
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
+    /* layered windows and window regions (tt_wl_set_compose): what a presented frame becomes. c_alpha: the
+     * constant alpha (wp_alpha_modifier_v1 when the compositor has it, else multiplied into the pixels);
+     * c_key: a colour key (0x00RRGGBB) whose pixels become transparent; c_clip: the window region (buffer
+     * pixels); c_pixel_alpha: the content carries premultiplied alpha (UpdateLayeredWindow ULW_ALPHA) */
+    int c_alpha;                       /* (the fields here are set in tt_wl_create_toplevel: the struct is calloc'd) */
+    bool c_key_on, c_clip_on, c_pixel_alpha;
+    uint32_t c_key;
+    pixman_region32_t c_clip;
+    struct wp_alpha_modifier_surface_v1 *amod;
+    uint32_t amod_sent;                /* the multiplier the compositor has (UINT32_MAX: opaque, none set) */
+    int input_rects;                   /* the input region sent last: its rectangle count (-1: the whole surface) */
+    bool in_on;                        /* SetWindowRgn: the input region (buffer pixels), sent again for a new surface */
+    pixman_region32_t in_rgn;
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
     unsigned opaque_decls;  /* test hook: opaque regions declared on the current surface */
     /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
@@ -178,6 +192,7 @@ static struct {
     struct wl_surface *inhibit_surface;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
+    struct wp_alpha_modifier_v1 *alpha_mgr;   /* layered windows' constant alpha without touching the pixels */
     bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
     struct wp_linux_drm_syncobj_manager_v1 *syncobj_mgr;   /* their explicit synchronisation */
@@ -566,11 +581,13 @@ static void declare_opaque(struct tt_wl_window *ww, bool alpha)
     wl_region_destroy(r);
 }
 
+static void apply_alpha_modifier(struct tt_wl_window *ww);
 static void attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b) {   /* what GDI drew last, scaled to the surface */
         declare_opaque(ww, ww->gdi[ww->gdi_last].alpha);
+        apply_alpha_modifier(ww);
         wl_surface_attach(ww->surface, ww->gdi[ww->gdi_last].b, 0, 0);
         if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
         wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -601,10 +618,57 @@ static void gdi_buf_free(tt_wl_window::gdi_buf *g)
 }
 static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
 /* commit a buffer holding a frame with its damage (NULL: all of it) */
+/* a frame as a layered window or a window with a region shows it: colour key and region outside become
+ * transparent, the constant alpha is multiplied in when the compositor cannot do it (premultiplied ARGB,
+ * as Windows composes it); content without per-pixel alpha counts as opaque */
+/* a layered window's constant alpha goes with the next commit (wp_alpha_modifier_v1). Under the lock. */
+static void apply_alpha_modifier(struct tt_wl_window *ww)
+{
+    if (!wl.alpha_mgr || !ww->surface) return;
+    uint32_t want = ww->c_alpha >= 255 ? UINT32_MAX : (uint32_t)(((uint64_t)ww->c_alpha * UINT32_MAX) / 255);
+    if (want == ww->amod_sent || (!ww->amod && want == UINT32_MAX)) return;
+    if (!ww->amod) ww->amod = wp_alpha_modifier_v1_get_surface(wl.alpha_mgr, ww->surface);
+    wp_alpha_modifier_surface_v1_set_multiplier(ww->amod, want);
+    ww->amod_sent = want;
+}
+static void compose_frame(struct tt_wl_window *ww, uint32_t *px, int w, int h)
+{
+    if (!ww->alpha) return;
+    uint32_t ca = ww->c_alpha < 255 && !wl.alpha_mgr ? (uint32_t)ww->c_alpha : 255;
+    if (ca == 255 && ww->c_pixel_alpha && !ww->c_key_on && !ww->c_clip_on) return;   /* UpdateLayeredWindow's pixels as they are */
+    int nb = 0;
+    pixman_box32_t *bx = ww->c_clip_on ? pixman_region32_rectangles(&ww->c_clip, &nb) : nullptr;
+    int bi = 0;
+    for (int y = 0; y < h; y++) {
+        uint32_t *row = px + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            uint32_t p = row[x];
+            if (ww->c_key_on && (p & 0xFFFFFF) == ww->c_key) { row[x] = 0; continue; }
+            if (!ww->c_pixel_alpha) p |= 0xFF000000u;
+            if (ca < 255) {
+                uint32_t a = (p >> 24) * ca, r = ((p >> 16) & 0xFF) * ca, g = ((p >> 8) & 0xFF) * ca, b = (p & 0xFF) * ca;
+                p = ((a + 127) / 255) << 24 | ((r + 127) / 255) << 16 | ((g + 127) / 255) << 8 | (b + 127) / 255;
+            }
+            row[x] = p;
+        }
+        if (ww->c_clip_on) {   /* the region's bands (y-x banded rectangles): everything outside the spans of row y goes */
+            while (bi < nb && bx[bi].y2 <= y) bi++;
+            int x0 = 0;
+            for (int k = bi; k < nb && bx[k].y1 <= y; k++) {
+                if (bx[k].y2 <= y) continue;
+                int a = std::max(0, std::min(w, (int)bx[k].x1)), b = std::max(0, std::min(w, (int)bx[k].x2));
+                if (a > x0) memset(row + x0, 0, (size_t)(a - x0) * 4);
+                if (b > x0) x0 = b;
+            }
+            if (x0 < w) memset(row + x0, 0, (size_t)(w - x0) * 4);
+        }
+    }
+}
 static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
 {
     g->busy = true;
     declare_opaque(ww, g->alpha);
+    apply_alpha_modifier(ww);
     wl_surface_attach(ww->surface, g->b, 0, 0);
     if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     if (damage && (ww->surf_w == g->w && ww->surf_h == g->h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
@@ -636,6 +700,7 @@ static void gdi_buf_release(void *d, struct wl_buffer *b)
         if (g->w != ww->pend_w || g->h != ww->pend_h || g->alpha != ww->pend_alpha) { gdi_buf_free(g); gdi_buf_create(g, ww->pend_w, ww->pend_h, ww->pend_alpha); }
         if (g->b) {
             memcpy(g->px, ww->pend, (size_t)g->w * g->h * 4);
+            compose_frame(ww, g->px, g->w, g->h);
             free(ww->pend); ww->pend = NULL;
             ww->gdi_last = (int)(g - ww->gdi);
             if (ww->configured && ww->shown && ww->surface) { gdi_commit(ww, g, ww->pend_full ? NULL : &ww->pend_damage); sent = true; }
@@ -733,6 +798,68 @@ bool tt_wl_test_fake_pointer(int op, double x, double y)
     return ok;
 }
 void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
+/* layered windows (SetLayeredWindowAttributes, UpdateLayeredWindow) and window regions: see compose_frame.
+ * key: COLORREF, or ~0u for none; clip: buffer pixels, NULL for none. The next presented frame shows it. */
+void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, const pixman_region32_t *clip, bool pixel_alpha)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    ww->c_alpha = const_alpha < 0 ? 0 : const_alpha > 255 ? 255 : const_alpha;
+    ww->c_key_on = key != ~0u;
+    ww->c_key = ((key & 0xFF) << 16) | (key & 0xFF00) | ((key >> 16) & 0xFF);
+    if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
+    ww->c_clip_on = clip != nullptr;
+    if (clip) { pixman_region32_init(&ww->c_clip); pixman_region32_copy(&ww->c_clip, (pixman_region32_t *)clip); }
+    ww->c_pixel_alpha = pixel_alpha;
+    ww->alpha = pixel_alpha || ww->c_key_on || ww->c_clip_on || (ww->c_alpha < 255 && !wl.alpha_mgr);
+    tt_wl_unlock();
+}
+/* SetWindowRgn: where the window takes pointer input (buffer pixels; NULL: everywhere). Under the lock. */
+static void send_input_region(struct tt_wl_window *ww)
+{
+    if (!ww->surface || ww->popup) return;
+    int n = 0;
+    if (!ww->in_on) wl_surface_set_input_region(ww->surface, NULL);
+    else {
+        struct wl_region *r = wl_compositor_create_region(wl.compositor);
+        pixman_box32_t *b = pixman_region32_rectangles(&ww->in_rgn, &n);
+        /* surface coordinates: the buffer may be scaled to the surface (viewport) */
+        double sx = ww->app_w > 0 && ww->surf_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 && ww->surf_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+        for (int i = 0; i < n; i++) {
+            int x1 = (int)floor(b[i].x1 * sx), y1 = (int)floor(b[i].y1 * sy), x2 = (int)ceil(b[i].x2 * sx), y2 = (int)ceil(b[i].y2 * sy);
+            wl_region_add(r, x1, y1, x2 - x1, y2 - y1);
+        }
+        wl_surface_set_input_region(ww->surface, r);
+        wl_region_destroy(r);
+    }
+    ww->input_rects = ww->in_on ? n : -1;
+}
+void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rgn)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
+    ww->in_on = rgn != nullptr;
+    if (rgn) { pixman_region32_init(&ww->in_rgn); pixman_region32_copy(&ww->in_rgn, (pixman_region32_t *)rgn); }
+    bool sent = ww->surface && !ww->popup;
+    send_input_region(ww);
+    if (sent && ww->configured) wl_surface_commit(ww->surface);
+    tt_wl_unlock();
+    if (sent) flush();
+}
+/* test hook: the last frame's pixel with its alpha, the multiplier sent to the compositor (UINT32_MAX:
+ * none) and the input region's rectangles (-1: whole surface); false: no surface yet */
+bool tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, uint32_t *mult, int *input_rects)
+{
+    if (!ww) return false;
+    tt_wl_lock();
+    *argb = 0xDEADBEEF;
+    if (ww->gdi_last >= 0) { tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last]; if (g->px && x >= 0 && y >= 0 && x < g->w && y < g->h) *argb = g->px[(size_t)y * g->w + x]; }
+    *mult = ww->amod_sent; *input_rects = ww->input_rects;
+    bool r = ww->surface != nullptr;
+    tt_wl_unlock();
+    return r;
+}
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
 {
     if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
@@ -767,6 +894,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     }
     tt_wl_window::gdi_buf *g = &ww->gdi[pick];
     for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
+    compose_frame(ww, g->px, w, h);
     ww->gdi_last = pick;
     if (ww->alpha && tt_debug > 1) {   /* layered window: what the corners and the centre carry */
         static int shown;
@@ -1203,6 +1331,7 @@ static void create_surfaces(struct tt_wl_window *ww)
     wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
+    if (ww->in_on) send_input_region(ww);   /* SetWindowRgn before the first show */
     pace_attach(ww);
     create_roles(ww);
     tt_milestone(TT_MS_WINDOW, "window");
@@ -1242,6 +1371,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->win = w;
     ww->scale = 1.0;
     ww->gdi_last = -1;
+    ww->c_alpha = 255; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
     for (int i = 0; i < 3; i++) ww->gdi[i].owner = ww;
     RECT sr; tt_window_surface_rect(w, &sr);   /* client area plus menu bar and scroll bars */
     ww->app_w = ww->surf_w = sr.right - sr.left;
@@ -1582,6 +1712,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
+    if (ww->amod) wp_alpha_modifier_surface_v1_destroy(ww->amod);
+    ww->amod = NULL; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
     if (ww->surface) wl_surface_destroy(ww->surface);
@@ -3047,6 +3179,10 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1);
     else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
+    else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_ALPHA_MODIFIER");   /* tests: a compositor without it */
+        if (!(h && h[0] == '1' && n && n[0] == '1')) wl.alpha_mgr = BIND(wp_alpha_modifier_v1_interface, 1);
+    }
     else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && version >= 3 && !wl.dmabuf) {
         wl.dmabuf = BIND(zwp_linux_dmabuf_v1_interface, 4); wl.dmabuf_version = version < 4 ? version : 4;
         zwp_linux_dmabuf_v1_add_listener(wl.dmabuf, &dmabuf_listener, NULL);
