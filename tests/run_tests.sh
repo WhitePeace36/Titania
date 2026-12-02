@@ -727,6 +727,7 @@ wayland_tests() {  # compositor-label
     run "oledrag on Wayland (drop targets under wl_data_device; injected offers)" "OLEDRAG OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "xwindow embed on Wayland (another process's child window: its GDI frames on a subsurface of the host at its place, clipped, moved, hidden, gone with its process; clicks and keys routed to it)" "XWINDOW EMBED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe embed
+    run "xwindow nested on Wayland (a third process's window under an embedded child: composed by the host above it, clipped, moved, hidden, gone with its parent; clicks routed to it; forged nested requests refused)" "XWINDOW NESTED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe nested
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
     run "nonclient on Wayland (frames, scroll bars, popup menus as xdg_popups)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
@@ -771,6 +772,18 @@ wayland_tests() {  # compositor-label
         if [ -n "$png" ]; then
             run "embedded child of another process on screen (its red and blue halves)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:3500 0000ff:3500 && echo ok"
         else skip "embedded child of another process on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
+    # a window of a third process under the embedded child: its pixels on screen too (topic 107)
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && TITANIA_TEST_HOOKS=1 XWINDOW_EMBED_HOLD=3000 exec ../titania xwindow.exe nested >"$sd/out" 2>&1) & gp=$!
+        i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q 'XWINDOW NESTED SHOWN' "$sd/out"; do sleep 0.1; i=$((i+1)); done
+        sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp; rm -f "$sd/out"
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "nested child of a third process on screen (its magenta and cyan halves over the embedded child)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff00ff:2000 00ffff:2000 && echo ok"
+        else skip "nested child of a third process on screen" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi
     # a popup menu is an xdg_popup: it reaches beyond its 160x100 owner (more orange than the owner's area)

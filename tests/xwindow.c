@@ -1337,6 +1337,201 @@ static void test_winevents_xproc(void)
     for (int i = 0; i < 20; i++) { HWND x = CreateWindowW(L"WevParent", L"x", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 10, 10, NULL, NULL, NULL, NULL); DestroyWindow(x); }
     CHECK(GetTickCount() - t0 < 2000);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+/* ------------------------------------------------------------------ nested: a window of a third process (topic 107)
+ * Process A (the test) hosts P; B's window E (green) is embedded in P, with B's own child H (yellow) inside
+ * E; C's window W (magenta left half, cyan right half) is a child of H. A composes W too (its channel is
+ * A's, redirected by B), above E, at H's client origin, clipped by E and H; clicks over W go to C. */
+static volatile LONG nest_click = -1;
+static LRESULT CALLBACK nest_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT r; GetClientRect(h, &r);
+        COLORREF c = (COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA);
+        HBRUSH b = CreateSolidBrush(c);
+        if (c == RGB(255, 0, 255)) {   /* W: magenta left, cyan right */
+            RECT l = r; l.right = r.right / 2; FillRect(dc, &l, b);
+            HBRUSH cy = CreateSolidBrush(RGB(0, 255, 255)); l.left = l.right; l.right = r.right; FillRect(dc, &l, cy); DeleteObject(cy);
+        } else FillRect(dc, &r, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_LBUTTONDOWN: nest_click = (LONG)lp; return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static HWND nest_window(HWND parent, int x, int y, int w, int h, COLORREF c)
+{
+    WNDCLASSW wc = { 0, nest_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xwnest" };
+    RegisterClassW(&wc);
+    HWND r = CreateWindowExW(0, L"xwnest", NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, x, y, w, h, parent, NULL, NULL, NULL);
+    if (r) { SetWindowLongPtrW(r, GWLP_USERDATA, (LONG_PTR)c); InvalidateRect(r, NULL, FALSE); UpdateWindow(r); }
+    return r;
+}
+static HANDLE nest_ev(const char *name) { HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, name); CHECK(h != NULL); return h; }
+static long long craft_via(xt_t xt, HWND child, HWND parent, HWND via, DWORD pid)
+{
+    unsigned long long o[4] = { (ULONG_PTR)child, (ULONG_PTR)parent, (ULONG_PTR)via, pid };
+    return xt(NULL, -2, 11, o);
+}
+/* C: nestc <H> <W's screen x> <y> <A's pid> */
+static int nest_c(int argc, char **argv)
+{
+    if (argc < 6) return 90;
+    HWND hh = parse_hwnd(argv[2]); LONG wx = atol(argv[3]), wy = atol(argv[4]); DWORD apid = strtoul(argv[5], NULL, 0);
+    HANDLE ready = nest_ev("xwnest-c-ready"), go = nest_ev("xwnest-c-go");
+    HWND w = nest_window(hh, 10, 10, 80, 60, RGB(255, 0, 255));
+    CHECK(w != NULL && GetParent(w) == hh);
+    /* its screen coordinates through H (B) and E (B, embedded in A's P) */
+    RECT want = { wx, wy, wx + 80, wy + 60 }, r = { 0 };
+    for (int i = 0; i < 300 && !(GetWindowRect(w, &r) && EqualRect(&r, &want)); i++) pump_for(10);
+    if (!EqualRect(&r, &want)) printf("nested: W at %ld,%ld-%ld,%ld, want %ld,%ld-%ld,%ld\n", r.left, r.top, r.right, r.bottom, want.left, want.top, want.right, want.bottom);
+    CHECK(EqualRect(&r, &want));
+    xt_t xt = (xt_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
+    CHECK(xt != NULL);
+    /* misuse: only the process that embedded E may vouch with it (we did not) */
+    if (xt) CHECK(craft_via(xt, w, hh, GetParent(hh), apid) == 0);
+    SetEvent(ready);
+    /* A clicks at 30,40 in W */
+    DWORD end = GetTickCount() + 20000;
+    while (nest_click == -1 && (LONG)(end - GetTickCount()) > 0) pump_for(10);
+    CHECK(nest_click == MAKELPARAM(30, 40));
+    if (nest_click != MAKELPARAM(30, 40)) printf("nested: click at %lx (want 30,40)\n", nest_click);
+    SetEvent(ready);
+    CHECK(wait_event(go, 30000));   /* B hid E and showed it again, moved H: W followed (A checks) */
+    return fails;
+}
+/* B: nestb <P> <P's client origin x> <y> <A's pid> */
+static int nest_b(int argc, char **argv)
+{
+    if (argc < 6) return 90;
+    HWND p = parse_hwnd(argv[2]); LONG ox = atol(argv[3]), oy = atol(argv[4]); DWORD apid = strtoul(argv[5], NULL, 0);
+    HANDLE ready = nest_ev("xwnest-b-ready"), go = nest_ev("xwnest-b-go");
+    HWND e = nest_window(p, 10, 20, 200, 150, RGB(0, 200, 0));
+    HWND hh = nest_window(e, 20, 30, 150, 100, RGB(255, 255, 0));
+    CHECK(e && hh);
+    xt_t xt = (xt_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
+    CHECK(xt != NULL);
+    RECT r = { 0 }, want = { ox + 10, oy + 20, ox + 210, oy + 170 };
+    for (int i = 0; i < 300 && !(GetWindowRect(e, &r) && EqualRect(&r, &want)); i++) pump_for(10);
+    CHECK(EqualRect(&r, &want));
+    if (xt) {
+        /* misuse of the nested request (topic 107), each refused by A: a window of A itself as the child; a
+         * parent that is not ours; a "via" that is not embedded in A (our toplevel); then a well-formed one
+         * (a window of ours under H, vouched by E) is taken */
+        HWND top = CreateWindowExW(0, L"xwnest", L"b top", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+        CHECK(craft_via(xt, p, hh, e, apid) == 0);
+        CHECK(craft_via(xt, top, p, e, apid) == 0);
+        CHECK(craft_via(xt, top, hh, top, apid) == 0);
+        CHECK(craft_via(xt, top, hh, (HWND)(ULONG_PTR)0x7ffe0010, apid) == 0);
+        CHECK(craft_via(xt, top, hh, e, apid) == 1);
+        DestroyWindow(top);
+        pump_for(300);   /* A lets that channel go */
+    }
+    char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    sprintf(cmd + strlen(cmd), " nestc %p %ld %ld %lu", (void *)hh, ox + 10 + 20 + 10, oy + 20 + 30 + 10, apid);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0); return fails; }
+    HANDLE cready = nest_ev("xwnest-c-ready");
+    CHECK(wait_event(cready, 30000));   /* W is there */
+    HWND w = FindWindowExW(hh, NULL, L"xwnest", NULL);
+    CHECK(w != NULL);   /* a child of ours, of another process */
+    SetEvent(ready);
+    CHECK(wait_event(go, 30000));
+    MoveWindow(hh, 40, 30, 150, 100, TRUE);   /* H moves inside E: W goes along */
+    UpdateWindow(e);
+    SetEvent(ready);
+    CHECK(wait_event(go, 30000));
+    ShowWindow(e, SW_HIDE);                   /* E hidden: W is not shown either */
+    SetEvent(ready);
+    CHECK(wait_event(go, 30000));
+    ShowWindow(e, SW_SHOWNA); UpdateWindow(e);
+    SetEvent(ready);
+    CHECK(wait_event(go, 30000));
+    DestroyWindow(e);                         /* E gone: so is W (its channel to A closes) */
+    SetEvent(nest_ev("xwnest-c-go"));
+    DWORD code = 99;
+    for (int i = 0; i < 2000 && WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0; i++) pump_for(10);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CHECK(code == 0);
+    if (code) printf("nestc: exit code %lu\n", code);
+    SetEvent(ready);
+    return fails;
+}
+static void test_nested(int pixels)
+{
+    xt_t xt = (xt_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
+    BOOL (WINAPI *wlfocus)(HWND, BOOL) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFocus");
+    if (!xt || !wlfocus) { printf("nested: no test hook (TITANIA_TEST_HOOKS=1)\n"); fails++; return; }
+    HWND t = CreateWindowExW(0, L"STATIC", L"nested host", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 50, 400, 300, NULL, NULL, NULL, NULL);
+    HWND p = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 20, 30, 300, 200, t, NULL, NULL, NULL);
+    CHECK(t && p);
+    pump_for(300);
+    wlfocus(t, TRUE);
+    POINT o = { 0, 0 }, to = { 0, 0 }; ClientToScreen(p, &o); ClientToScreen(t, &to);
+    HANDLE bready = CreateEventA(NULL, FALSE, FALSE, "xwnest-b-ready"), bgo = CreateEventA(NULL, FALSE, FALSE, "xwnest-b-go");
+    HANDLE cready = CreateEventA(NULL, FALSE, FALSE, "xwnest-c-ready"), cgo = CreateEventA(NULL, FALSE, FALSE, "xwnest-c-go");
+    char cmd[1024]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    sprintf(cmd + strlen(cmd), " nestb %p %ld %ld %lu", (void *)p, o.x, o.y, GetCurrentProcessId());
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0); return; }
+    CHECK(wait_event(bready, 60000));
+    int sx = o.x - to.x, sy = o.y - to.y;   /* P's client origin on t's surface */
+    /* W at P + E(10,20) + H(20,30) + (10,10) = 40,60 in P, 80x60 */
+    unsigned long long out[4] = { 0 };
+    long long mag = -1, cyan = -1, green = -1, yellow = -1;
+    for (int i = 0; i < 500; i++) {
+        mag = xt(t, sx + 40 + 20, sy + 60 + 30, out); cyan = xt(t, sx + 40 + 60, sy + 60 + 30, out);
+        green = xt(t, sx + 15, sy + 25, out); yellow = xt(t, sx + 30 + 120, sy + 50 + 80, out);
+        if (!pixels || (mag == 0xFF00FF && cyan == 0x00FFFF && green == 0x00C800 && yellow == 0xFFFF00)) break;
+        pump_for(10);
+    }
+    CHECK(out[0] == 2);   /* E and W, both composed here */
+    if (pixels) {
+        if (mag != 0xFF00FF || cyan != 0x00FFFF || green != 0x00C800 || yellow != 0xFFFF00)
+            printf("nested: pixels W %06llx %06llx, E %06llx, H %06llx\n", mag, cyan, green, yellow);
+        CHECK(mag == 0xFF00FF && cyan == 0x00FFFF && green == 0x00C800 && yellow == 0xFFFF00);
+        const char *hold = getenv("XWINDOW_EMBED_HOLD");   /* the runner takes a compositor screenshot meanwhile */
+        if (hold) { printf("XWINDOW NESTED SHOWN\n"); fflush(stdout); pump_for((DWORD)atoi(hold)); }
+    }
+    /* a click over W goes to C, in W's client coordinates (not to B, whose E is under it) */
+    SetCursorPos(o.x + 40 + 30, o.y + 60 + 40);
+    INPUT in[2] = { { INPUT_MOUSE }, { INPUT_MOUSE } };
+    in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    CHECK(SendInput(2, in, sizeof in[0]) == 2);
+    CHECK(wait_event(cready, 30000));   /* C saw it (its first signal was B's: W is there) */
+    /* H moved by 20 to the right inside E: W follows */
+    SetEvent(bgo); CHECK(wait_event(bready, 30000));
+    if (pixels) {
+        long long now = -1, was = -1;
+        for (int i = 0; i < 300; i++) { now = xt(t, sx + 60 + 20, sy + 60 + 30, out); was = xt(t, sx + 40 + 5, sy + 60 + 30, out); if (now == 0xFF00FF && was != 0xFF00FF) break; pump_for(10); }
+        if (now != 0xFF00FF || was == 0xFF00FF) printf("nested: after the move %06llx, old place %06llx\n", now, was);
+        CHECK(now == 0xFF00FF && was != 0xFF00FF);
+    }
+    SetEvent(bgo); CHECK(wait_event(bready, 30000));   /* E hidden */
+    long long gone = 0;
+    for (int i = 0; i < 300 && (gone = xt(t, sx + 60 + 20, sy + 60 + 30, out)) != -1; i++) pump_for(10);
+    CHECK(gone == -1);   /* neither E nor W */
+    SetEvent(bgo); CHECK(wait_event(bready, 30000));   /* shown again */
+    if (pixels) {
+        long long back = -1;
+        for (int i = 0; i < 300 && (back = xt(t, sx + 60 + 20, sy + 60 + 30, out)) != 0xFF00FF; i++) pump_for(10);
+        CHECK(back == 0xFF00FF);
+    }
+    SetEvent(bgo); CHECK(wait_event(bready, 60000));   /* E destroyed, C ended */
+    for (int i = 0; i < 300; i++) { xt(t, 0, 0, out); if (!out[0]) break; pump_for(10); }
+    CHECK(out[0] == 0);
+    DWORD code = 99;
+    for (int i = 0; i < 2000 && WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0; i++) pump_for(10);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CHECK(code == 0);
+    if (code) printf("nestb: exit code %lu\n", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CloseHandle(bready); CloseHandle(bgo); CloseHandle(cready); CloseHandle(cgo);
+    DestroyWindow(t);
 }
 
 int main(int argc, char **argv)
@@ -1348,6 +1543,14 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "sleeper")) return sleeper(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "embedkid")) return embed_kid(argc, argv);
     if (argc > 2 && !strcmp(argv[1], "wevchild")) return wev_child(strtoul(argv[2], NULL, 0));
+    if (argc > 2 && !strcmp(argv[1], "nestb")) return nest_b(argc, argv);
+    if (argc > 2 && !strcmp(argv[1], "nestc")) return nest_c(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "nested")) {   /* topic 107, on a compositor: the pixels too */
+        test_nested(1);
+        if (fails) { printf("%d failures\n", fails); return 1; }
+        printf("XWINDOW NESTED OK\n");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "embed")) {   /* on a compositor: the pixels too */
         test_embed(1);
         if (fails) { printf("%d failures\n", fails); return 1; }
@@ -1390,6 +1593,7 @@ int main(int argc, char **argv)
     test_messages();
     test_dmabuf();
     test_embed(0);   /* no compositor here: coordinates and input */
+    test_nested(0);
 
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("XWINDOW OK\n");
