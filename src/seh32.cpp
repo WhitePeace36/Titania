@@ -419,6 +419,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         _exit((int)0xC0000409);
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
+    /* debugging: a call through a NULL (or small) pointer goes to the program here even when the runtime made it
+     * (in_host_code(0) is false); the caller is at [esp] and names who did */
+    size_t ret;
+    if (tt_debug && sig == SIGSEGV && pc < 0x10000 && tt_peek_word((const size_t *)g[REG_ESP], &ret)) {
+        tt_module *m = tt_find_module_by_addr((void *)ret);
+        tt_log("execute fault at %#lx, called from %#lx (%s+%#lx)\n", (unsigned long)pc, (unsigned long)ret, m ? m->name : "host?",
+               m ? (unsigned long)(ret - (uintptr_t)m->base) : (unsigned long)ret);
+    }
     uintptr_t esp = (uintptr_t)g[REG_ESP];
     fault_frame *ff = (fault_frame *)((esp - 512 - sizeof(fault_frame)) & ~(uintptr_t)15);
     memset(&ff->rec, 0, sizeof ff->rec);
