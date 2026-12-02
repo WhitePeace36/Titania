@@ -3,8 +3,9 @@
 # with icons when it exits, and go away with the .lnk (deleted or renamed), with the prefix (sweep
 # script), with --remove-shortcuts, and when the runtime is gone; titania --open runs a .lnk's
 # target with its arguments and working directory, and a .msi in msiexec. Everything under a temporary XDG_DATA_HOME /
-# XDG_CONFIG_HOME. Usage: tests/shortcuts.sh BUILD-DIR (absolute). Prints SHORTCUTS OK.
+# XDG_CONFIG_HOME. Usage: tests/shortcuts.sh BUILD-DIR [BUILD32-DIR] (absolute). Prints SHORTCUTS OK.
 B=$1
+B32=${2:-}   # the 32-bit build (optional): its sync must give the same entries
 TT=$B/titania
 S=$B/tests/shelllink.exe
 T=$(mktemp -d) || exit 1
@@ -106,5 +107,20 @@ ck "no icons left behind" '[ -z "$(find "$XDG_DATA_HOME/icons" -name "titania-*.
 mk "$MENU\\Last.lnk" "$(win "$S")"
 "$TT" --remove-shortcuts >/dev/null 2>&1
 ck "--remove-shortcuts removes every entry and the sweep" '[ -z "$(entry_of Last.lnk)" ] && [ ! -e "$XDG_DATA_HOME/titania/shortcut-sweep.sh" ]'
+
+# review 79 F6: a shortcut's %ProgramFiles% is the 64-bit folder whichever runtime syncs (Windows resolves it in the
+# 64-bit shell): the same entry from the 64-bit and the 32-bit runtime (bug: the 32-bit sync looked in (x86))
+if [ -n "$B32" ] && [ -x "$B32/titania" ]; then
+    mkdir -p "$TITANIA_PREFIX/drive_c/Program Files/EnvApp"
+    command cp -f "$S" "$TITANIA_PREFIX/drive_c/Program Files/EnvApp/envapp.exe"
+    ck "save a %ProgramFiles% shortcut" 'mk "$MENU\\EnvApp.lnk" "%ProgramFiles%\\EnvApp\\envapp.exe"'
+    E=$(entry_of EnvApp.lnk)
+    ck "64-bit sync: %ProgramFiles% is C:\\Program Files" '[ -n "$E" ]'
+    "$TT" --remove-shortcuts "$TITANIA_PREFIX" >/dev/null 2>&1
+    ck "removed before the 32-bit sync" '[ -z "$(entry_of EnvApp.lnk)" ]'
+    "$B32/titania" --sync-shortcuts "$TITANIA_PREFIX" >/dev/null 2>&1
+    ck "32-bit sync: the same entry" '[ -n "$(entry_of EnvApp.lnk)" ] && [ ! -e "$TITANIA_PREFIX/drive_c/Program Files (x86)/EnvApp" ]'
+    "$TT" --remove-shortcuts >/dev/null 2>&1
+fi
 
 [ $fails -eq 0 ] && echo "SHORTCUTS OK"

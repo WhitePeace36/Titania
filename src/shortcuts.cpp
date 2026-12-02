@@ -183,10 +183,12 @@ struct Prefix {
         std::string s = u8(w), r, u = user_name();
         std::string up = "C:\\users\\" + u;
         struct { const char *n; std::string v; } vars[] = {
-            /* review 79 F6: by bitness, as WOW64 sets them for a 32-bit process (process.cpp) */
-            { "programfiles", sizeof(void *) == 4 ? "C:\\Program Files (x86)" : "C:\\Program Files" }, { "programw6432", "C:\\Program Files" },
-            { "programfiles(x86)", "C:\\Program Files (x86)" },
-            { "commonprogramfiles", sizeof(void *) == 4 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files" },
+            /* the 64-bit values whatever the bitness of the process that syncs: Windows resolves a shortcut's
+             * environment strings in the 64-bit shell (Explorer, the Start menu), so %ProgramFiles% there is
+             * C:\Program Files whoever made the shortcut (32-bit installers write x86 paths expanded or as
+             * %ProgramFiles(x86)%). Every Titania prefix is a 64-bit (WOW64) one. */
+            { "programfiles", "C:\\Program Files" }, { "programw6432", "C:\\Program Files" },
+            { "programfiles(x86)", "C:\\Program Files (x86)" }, { "commonprogramfiles", "C:\\Program Files\\Common Files" },
             { "commonprogramfiles(x86)", "C:\\Program Files (x86)\\Common Files" }, { "commonprogramw6432", "C:\\Program Files\\Common Files" },
             { "systemroot", "C:\\windows" }, { "windir", "C:\\windows" }, { "systemdrive", "C:" }, { "homedrive", "C:" },
             { "programdata", "C:\\ProgramData" }, { "allusersprofile", "C:\\ProgramData" }, { "public", "C:\\users\\Public" },
