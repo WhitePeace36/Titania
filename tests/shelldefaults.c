@@ -694,10 +694,14 @@ static void test_wow64_folders(const char *exe)
     CoTaskMemFree(p); p = NULL;
     CHECK(SHGetKnownFolderPath(&FOLDERID_ProgramFilesX86, 0, NULL, &p) == S_OK && p && !wcscmp(p, L"C:\\Program Files (x86)"));
     CoTaskMemFree(p); p = NULL;
-    if (!w32) {   /* FOLDERID_ProgramFilesX64 is for 64-bit programs only */
-        CHECK(SHGetKnownFolderPath(&FOLDERID_ProgramFilesX64, 0, NULL, &p) == S_OK && p && !wcscmp(p, L"C:\\Program Files"));
-        CoTaskMemFree(p); p = NULL;
-    }
+    /* FOLDERID_ProgramFilesX64 and ProgramFilesCommonX64 are for 64-bit programs only: a 32-bit program's call fails
+     * (review 79 F6: they gave a 32-bit program the 64-bit folders) */
+    HRESULT hx = SHGetKnownFolderPath(&FOLDERID_ProgramFilesX64, 0, NULL, &p);
+    CHECK(w32 ? hx == E_FAIL && !p : hx == S_OK && p && !wcscmp(p, L"C:\\Program Files"));
+    CoTaskMemFree(p); p = NULL;
+    hx = SHGetKnownFolderPath(&FOLDERID_ProgramFilesCommonX64, 0, NULL, &p);
+    CHECK(w32 ? hx == E_FAIL && !p : hx == S_OK && p && !wcscmp(p, L"C:\\Program Files\\Common Files"));
+    CoTaskMemFree(p); p = NULL;
     char a[MAX_PATH] = "";
     CHECK(SHGetFolderPathA(NULL, CSIDL_PROGRAM_FILESX86, NULL, SHGFP_TYPE_CURRENT, a) == S_OK && !strcmp(a, "C:\\Program Files (x86)"));
     fails += check_wow64_env();

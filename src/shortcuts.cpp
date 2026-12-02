@@ -183,8 +183,10 @@ struct Prefix {
         std::string s = u8(w), r, u = user_name();
         std::string up = "C:\\users\\" + u;
         struct { const char *n; std::string v; } vars[] = {
-            { "programfiles", "C:\\Program Files" }, { "programw6432", "C:\\Program Files" },
-            { "programfiles(x86)", "C:\\Program Files (x86)" }, { "commonprogramfiles", "C:\\Program Files\\Common Files" },
+            /* review 79 F6: by bitness, as WOW64 sets them for a 32-bit process (process.cpp) */
+            { "programfiles", sizeof(void *) == 4 ? "C:\\Program Files (x86)" : "C:\\Program Files" }, { "programw6432", "C:\\Program Files" },
+            { "programfiles(x86)", "C:\\Program Files (x86)" },
+            { "commonprogramfiles", sizeof(void *) == 4 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files" },
             { "commonprogramfiles(x86)", "C:\\Program Files (x86)\\Common Files" }, { "commonprogramw6432", "C:\\Program Files\\Common Files" },
             { "systemroot", "C:\\windows" }, { "windir", "C:\\windows" }, { "systemdrive", "C:" }, { "homedrive", "C:" },
             { "programdata", "C:\\ProgramData" }, { "allusersprofile", "C:\\ProgramData" }, { "public", "C:\\users\\Public" },

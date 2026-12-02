@@ -429,6 +429,9 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         bool found = false;
         for (const auto &k : kf) {
             if (k.d1 != id->d1 || k.d2 != id->d2 || k.d3 != id->d3) continue;
+            /* review 79 F6: the X64 program folders are not supported for 32-bit programs on 64-bit Windows (they use
+             * %ProgramW6432%): the call fails */
+            if (sizeof(void *) == 4 && (k.d1 == 0x6D809377 || k.d1 == 0x6365D5A7)) break;
             if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p);
             else if (!strncmp(k.path, "LOCALAPPDATA", 12)) { char *l = tt_env_get("LOCALAPPDATA"); snprintf(p, sizeof p, "%s%s", l ? l : "", k.path + 12); free(l); found = true; }
             else { snprintf(p, sizeof p, "%s", k.path); found = true; }
