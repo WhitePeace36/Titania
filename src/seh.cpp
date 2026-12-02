@@ -777,14 +777,18 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     DWORD64 b; bool known = false;
     if (pe_thread) lookup_entry(pc, &b, &known);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
-     * tables). An instruction fetch fault (a call into memory that cannot run) is decided by who jumped there, the
-     * return address at [rsp]: a NULL function pointer that Titania called, or an unreadable stack, stays a crash
-     * in host code. Titania's thunk pools and host JITs are not the program's memory: their crashes stay host's. */
+     * tables), or when its own jmp/call landed in its memory that cannot run (NX, decommitted, PAGE_GUARD: the
+     * program gets the access violation or the guard page violation, as on Windows). An instruction fetch fault
+     * outside the program's memory (NULL, unmapped) is decided by who jumped there, the return address at [rsp]:
+     * a NULL function pointer that Titania called, or an unreadable stack, stays a crash in host code. Titania's
+     * thunk pools and host JITs are not the program's memory: their crashes stay host's.
+     * Bug: a fetch fault was decided only by [rsp], so the program's jmp into its own PAGE_NOACCESS or
+     * PAGE_GUARD memory was a host crash (and the guard was used up, the access silently retried). */
     if (pe_thread && !known) {
         size_t ret;
-        if (sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10))   /* PF_INSTR */
+        known = tt_vm_program_prot((const void *)pc) >= 0;
+        if (!known && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10))   /* PF_INSTR */
             known = tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret) && program_return(ret);
-        else known = tt_vm_program_prot((const void *)pc) >= 0;
     }
     if (!pe_thread || !known) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */

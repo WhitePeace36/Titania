@@ -141,6 +141,70 @@ __attribute__((noinline)) static int exec_fault(const char *what, void *target)
            (void *)xf_info1, xf_addr, xf_veh_code, ok ? "ok" : "FAIL");
     return ok;
 }
+#ifdef _WIN64
+/* The program's own jmp (not a call: [rsp] is no return address) into its memory that cannot run. Windows raises
+ * STATUS_ACCESS_VIOLATION (PAGE_NOACCESS) or STATUS_GUARD_PAGE_VIOLATION (PAGE_GUARD, the guard is lifted and the
+ * retry runs) with { 8 (execute), target } at the target.
+ * Bug (115-R1): an instruction fetch fault was decided only by [rsp]: the process died as a crash in host code,
+ * and in the PAGE_GUARD case the guard was used up and the jump silently retried. */
+int jmp_into(void *target);   /* pushes 0 (no return address at [rsp]), jumps to target */
+void jmp_back(void);          /* where the VEH resumes: returns 0 */
+__asm__(".text\n.globl jmp_into\njmp_into:\n\tpushq $0\n\tjmp *%rcx\n"
+        ".globl jmp_back\njmp_back:\n\txorl %eax, %eax\n\taddq $8, %rsp\n\tret\n");
+static DWORD jf_code, jf_n, jf_calls; static ULONG_PTR jf_info0, jf_info1; static void *jf_addr;
+static LONG WINAPI jf_veh(EXCEPTION_POINTERS *ep)
+{
+    jf_calls++;
+    jf_code = ep->ExceptionRecord->ExceptionCode; jf_n = ep->ExceptionRecord->NumberParameters;
+    jf_info0 = ep->ExceptionRecord->ExceptionInformation[0]; jf_info1 = ep->ExceptionRecord->ExceptionInformation[1];
+    jf_addr = ep->ExceptionRecord->ExceptionAddress;
+    ep->ContextRecord->Rip = (DWORD64)(ULONG_PTR)jmp_back;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static int jmp_fault(const char *what, void *target, DWORD want)
+{
+    jf_code = jf_n = jf_calls = 0; jf_info0 = jf_info1 = 0; jf_addr = NULL;
+    void *h = AddVectoredExceptionHandler(1, jf_veh);
+    int r = jmp_into(target);
+    RemoveVectoredExceptionHandler(h);
+    int ok = r == 0 && jf_calls == 1 && jf_code == want && jf_n == 2 && jf_info0 == 8 && jf_info1 == (ULONG_PTR)target
+             && jf_addr == target;
+    printf("jmp into %s: %d, code %#lx params %lu { %lu, %p } at %p: %s\n", what, r, jf_code, jf_n, (unsigned long)jf_info0,
+           (void *)jf_info1, jf_addr, ok ? "ok" : "FAIL");
+    return ok;
+}
+static int jmp_faults(void)
+{
+    int ok = 1;
+    static const BYTE code[] = { 0xb8, 42, 0, 0, 0,          /* mov $42, %eax */
+                                 0x48, 0x83, 0xc4, 0x08,     /* add $8, %rsp (the 0 jmp_into pushed) */
+                                 0xc3 };                     /* ret */
+    BYTE *p = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    DWORD old;
+    memcpy(p, code, sizeof code);
+    memcpy(p + 0x1000, code, sizeof code);
+    if (jmp_into(p) != 42) { printf("jmp into code: FAIL\n"); ok = 0; }
+    if (!VirtualProtect(p, 0x1000, PAGE_NOACCESS, &old)) ok = 0;
+    if (!jmp_fault("PAGE_NOACCESS", p, EXCEPTION_ACCESS_VIOLATION)) ok = 0;
+    if (!jmp_fault("PAGE_NOACCESS again", p, EXCEPTION_ACCESS_VIOLATION)) ok = 0;
+    if (!VirtualProtect(p, 0x1000, PAGE_READWRITE, &old)) ok = 0;   /* no execute */
+    if (!jmp_fault("PAGE_READWRITE", p, EXCEPTION_ACCESS_VIOLATION)) ok = 0;
+    BYTE *g = p + 0x1000;
+    if (!VirtualProtect(g, 0x1000, PAGE_EXECUTE_READ | PAGE_GUARD, &old)) ok = 0;
+    if (!jmp_fault("PAGE_GUARD|PAGE_EXECUTE_READ", g, STATUS_GUARD_PAGE_VIOLATION)) ok = 0;
+    /* the guard is gone: the page is PAGE_EXECUTE_READ and the jump runs */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(g, &mbi, sizeof mbi) || mbi.Protect != PAGE_EXECUTE_READ) { printf("guard after fault: %#lx FAIL\n", mbi.Protect); ok = 0; }
+    jf_calls = 0;
+    void *h = AddVectoredExceptionHandler(1, jf_veh);
+    int r = jmp_into(g);
+    RemoveVectoredExceptionHandler(h);
+    printf("jmp into the former guard page: %d, %lu exceptions\n", r, jf_calls);
+    if (r != 42 || jf_calls) ok = 0;
+    VirtualFree(p, 0, MEM_RELEASE);
+    return ok;
+}
+#endif
 static int exec_faults(void)
 {
     int ok = 1;
@@ -190,6 +254,9 @@ int main(void) {
     if (r != 1000) ok = 0;
     if (!fp_ok) ok = 0;
     if (!exec_faults()) ok = 0;
+#ifdef _WIN64
+    if (!jmp_faults()) ok = 0;
+#endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;
 }
