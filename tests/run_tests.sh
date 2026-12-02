@@ -252,6 +252,7 @@ if [ "$B" = build32 ]; then
     run "addrspace: the same for a GUI program on its own (no import of a graphics DLL, no TITANIA_PRELOAD_GPU)" "ADDRSPACE HOSTLIBS \(OK\|SKIP\)" ../titania addrspace_gui.exe hostlibs
 fi
 run "heapexec (HeapCreate(HEAP_CREATE_ENABLE_EXECUTE): blocks run code, as Mono's JIT needs for dynamic methods; other heaps stay non-executable)" "HEAPEXEC OK" env TITANIA_STRICT=1 ../titania heapexec.exe
+run "perflib (performance counter providers v2: counter sets, instances, values by reference and direct; error codes)" "PERFLIB OK" env TITANIA_STRICT=1 ../titania perflib.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
