@@ -976,6 +976,73 @@ static void test_shared_cab(void)
     CHECK(!exists("C:\\Program Files\\Titania MSI Shared\\shared.bin") && !exists("C:\\Program Files (x86)\\Titania MSI Shared\\shared.bin"));
 }
 
+/* Bug: .NET assemblies (MsiAssembly Attributes 0) were left in the component's directory; Windows Installer puts
+ * them into the global assembly cache, where programs bind to them (the XNA Framework 4.0's assemblies). Runtime 4
+ * assemblies go to Microsoft.NET\assembly\GAC_<arch>, runtime 2 ones to assembly\GAC_<arch>; versions as the
+ * cache writes them; the removal takes them out again. */
+static void test_net_assemblies(void)
+{
+    MSIHANDLE db;
+    char pkg[MAX_PATH];
+    const char *code = "{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9E01}";
+    copy_fixture("msi_net.cab");
+    path(pkg, "netasm.msi");
+    DeleteFileA(pkg);
+    CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sql(db, "CREATE TABLE `MsiAssembly` (`Component_` CHAR(72) NOT NULL, `Feature_` CHAR(38) NOT NULL, `File_Manifest` CHAR(72), `File_Application` CHAR(72), `Attributes` SHORT PRIMARY KEY `Component_`)");
+    sql(db, "CREATE TABLE `MsiAssemblyName` (`Component_` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Value` CHAR(255) NOT NULL PRIMARY KEY `Component_`, `Name`)");
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", code);
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania MSI .NET Assemblies')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramFilesFolder', 'TARGETDIR', '.')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTALLDIR', 'ProgramFilesFolder', 'TTMSINET|Titania MSI Net')");
+    static const char *const comps[][6] = {   /* component, file, file name, name, version, processorArchitecture */
+        { "CNet4", "f_net4", "TtNet4.dll", "TtNet4", "1.2.03.0", "MSIL" },
+        { "CNet2", "f_net2", "TtNet2.dll", "TtNet2", "2.0.0.0", "" },
+        { "CNet32", "f_net32", "TtNet32.dll", "TtNet32", "4.0.0.00000", "x86" } };
+    for (int i = 0; i < 3; i++) {
+        sqlf(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('%s', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9E1%d}', 'INSTALLDIR', 0, '%s')", comps[i][0], i, comps[i][1]);
+        sqlf(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', '%s')", comps[i][0]);
+        sqlf(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('%s', '%s', 'x%d.dll|%s', 1536, %d)", comps[i][1], comps[i][0], i, comps[i][2], i + 1);
+        sqlf(db, "INSERT INTO `MsiAssembly` (`Component_`, `Feature_`, `File_Manifest`, `Attributes`) VALUES ('%s', 'Main', '%s', 0)", comps[i][0], comps[i][1]);
+        sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', 'name', '%s')", comps[i][0], comps[i][3]);
+        sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', 'version', '%s')", comps[i][0], comps[i][4]);
+        sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', 'culture', 'neutral')", comps[i][0]);
+        sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', 'publicKeyToken', '842CF8BE1DE50553')", comps[i][0]);
+        if (comps[i][5][0]) sqlf(db, "INSERT INTO `MsiAssemblyName` (`Component_`, `Name`, `Value`) VALUES ('%s', 'processorArchitecture', '%s')", comps[i][0], comps[i][5]);
+    }
+    sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+    sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 3, 'msi_net.cab')");
+    for (int i = 0; sequence[i][0]; i++)
+        if (strcmp(sequence[i][0], "SetByCA") && strcmp(sequence[i][0], "FailIfAsked") && strcmp(sequence[i][0], "SetMarkerData") && strcmp(sequence[i][0], "WriteMarker") &&
+            strcmp(sequence[i][0], "ProbeCA"))
+            sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiUnpublishAssemblies', '', 3400)");
+    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiPublishAssemblies', '', 4100)");
+    set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000E1}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    static const char *const gac[] = {
+        "C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4\\v4.0_1.2.3.0__842cf8be1de50553\\TtNet4.dll",
+        "C:\\windows\\assembly\\GAC_MSIL\\TtNet2\\2.0.0.0__842cf8be1de50553\\TtNet2.dll",
+        "C:\\windows\\Microsoft.NET\\assembly\\GAC_32\\TtNet32\\v4.0_4.0.0.0__842cf8be1de50553\\TtNet32.dll" };
+    for (int i = 0; i < 3; i++) {
+        if (!exists(gac[i])) printf("  missing %s\n", gac[i]);
+        CHECK(exists(gac[i]));
+    }
+    CHECK(!exists("C:\\Program Files\\Titania MSI Net\\TtNet4.dll") && !exists("C:\\Program Files (x86)\\Titania MSI Net\\TtNet4.dll"));
+    CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    for (int i = 0; i < 3; i++) CHECK(!exists(gac[i]));
+    CHECK(!exists("C:\\windows\\Microsoft.NET\\assembly\\GAC_MSIL\\TtNet4"));
+}
+
 /* ------------------------------------------------------------------ cabinet.dll FDI */
 
 static char fdi_out[64][32];
@@ -1399,6 +1466,7 @@ int main(int argc, char **argv)
     test_wow64_install(pkg);
     test_files();
     test_shared_cab();
+    test_net_assemblies();
     test_fdi();
     test_assemblies();
     CHECKR(MsiCloseAllHandles(), 0);

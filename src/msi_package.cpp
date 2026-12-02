@@ -941,8 +941,8 @@ static UINT act_duplicate_files(Package *p, bool remove)
  * file. Packages for Vista and later (the VC++ 2005/2008 runtimes' "uplevel" components) already
  * place the files in a directory with Microsoft's key name: that name is kept. Otherwise the
  * files move from the component's directory into one with a hash of our own, which nothing reads:
- * lookups match the identity. .NET assemblies (Attributes 0: the GAC) and private ones
- * (File_Application) are left to InstallFiles. */
+ * lookups match the identity. .NET assemblies (Attributes 0) go into the assembly cache (net_assembly);
+ * private ones (File_Application) are left to InstallFiles. */
 static ustr lower_ascii(ustr s) { for (auto &c : s) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32); return s; }
 /* review 73b L3: identity values become parts of WinSxS paths that are written and, at uninstall,
  * deleted: letters, digits, '.', '_' and '-' only ('*' too for the language), and no "." or ".." */
@@ -952,6 +952,123 @@ static bool asm_value_ok(const ustr &v, bool star)
     for (char16_t c : v)
         if (!((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9') || c == u'.' || c == u'_' || c == u'-' || (star && c == u'*'))) return false;
     return true;
+}
+/* .NET assemblies (MsiAssembly Attributes 0, no File_Application) go into the global assembly cache, as
+ * Windows Installer hands them to the CLR's assembly cache: the .NET 4 GAC
+ * (C:\Windows\Microsoft.NET\assembly\GAC_<arch>\<name>\v4.0_<version>_<culture>_<token>\) for an assembly
+ * built for runtime 4 (its metadata version string), the 2.0 GAC (C:\Windows\assembly\GAC_<arch>\<name>\
+ * <version>_<culture>_<token>\) for older ones. <arch> is 32, 64 or MSIL from processorArchitecture, else
+ * from the file's CLR header. Bug: they were left to InstallFiles, in the component's directory, where
+ * nothing finds them (XNA 4.0 games bind to Microsoft.Xna.Framework in the GAC). */
+struct NetAsmInfo { bool ok = false; bool v4 = false; const char *arch = "MSIL"; };
+static NetAsmInfo net_asm_info(const ustr &file)
+{
+    NetAsmInfo r;
+    std::string u = unix_path(file);
+    FILE *f = u.empty() ? nullptr : fopen(u.c_str(), "rb");
+    if (!f) return r;
+    std::vector<uint8_t> d;
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0 && d.size() < (64u << 20)) d.insert(d.end(), buf, buf + n);
+    fclose(f);
+    auto rd16 = [&](size_t o) -> uint32_t { return o + 2 <= d.size() ? (uint32_t)(d[o] | d[o + 1] << 8) : 0; };
+    auto rd32 = [&](size_t o) -> uint32_t { return o + 4 <= d.size() ? (uint32_t)(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | (uint32_t)d[o + 3] << 24) : 0; };
+    if (rd16(0) != 0x5A4D) return r;
+    size_t pe = rd32(0x3C);
+    if (rd32(pe) != 0x4550) return r;
+    uint32_t machine = rd16(pe + 4), nsec = rd16(pe + 6), ohs = rd16(pe + 20);
+    size_t oh = pe + 24;
+    bool pe64 = rd16(oh) == 0x20B;
+    size_t dirs = oh + (pe64 ? 112 : 96);
+    if (rd32(oh + (pe64 ? 108 : 92)) <= 14) return r;
+    uint32_t cor_rva = rd32(dirs + 14 * 8);
+    auto off = [&](uint32_t rva) -> size_t {
+        for (uint32_t i = 0; i < nsec; i++) {
+            size_t sh = oh + ohs + (size_t)i * 40;
+            uint32_t vs = rd32(sh + 8), va = rd32(sh + 12), rs = rd32(sh + 16), rp = rd32(sh + 20);
+            if (rva >= va && rva < va + std::max(vs, rs)) return (size_t)rva - va + rp;
+        }
+        return (size_t)-1;
+    };
+    size_t cor = cor_rva ? off(cor_rva) : (size_t)-1;
+    if (cor == (size_t)-1 || cor + 24 > d.size()) return r;
+    uint32_t flags = rd32(cor + 16);
+    size_t md = off(rd32(cor + 8));
+    if (md == (size_t)-1 || rd32(md) != 0x424A5342 /* BSJB */) return r;
+    uint32_t len = rd32(md + 12);
+    if (len > 255 || md + 16 + len > d.size()) return r;
+    r.v4 = d[md + 16] == 'v' && d[md + 17] >= '4' && d[md + 17] <= '9';
+    if (pe64 || machine == 0x8664) r.arch = "64";
+    else if ((flags & 0x2 /* 32BITREQUIRED */) || !(flags & 0x1 /* ILONLY */)) r.arch = "32";
+    r.ok = true;
+    return r;
+}
+/* "4.0.0.00000" -> "4.0.0.0", as the assembly cache writes versions */
+static ustr norm_version(const ustr &v)
+{
+    ustr out, part;
+    auto flush = [&]() { size_t i = 0; while (i + 1 < part.size() && part[i] == u'0') i++; out += part.substr(i); part.clear(); };
+    for (char16_t c : v) { if (c == u'.') { flush(); out += u'.'; } else part += c; }
+    flush();
+    return out;
+}
+static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool remove)
+{
+    std::map<ustr, ustr> id;
+    std::vector<Ptr<Record>> names;
+    Ptr<Record> prm(new Record(1));
+    prm->f[1] = Field::of(comp);
+    if (p->db->run(u"SELECT `Name`, `Value` FROM `MsiAssemblyName` WHERE `Component_` = ?", prm.get(), &names)) return;
+    for (auto &n : names) id[lower_ascii(n->str(1))] = n->str(2);
+    ustr name = id[u"name"], ver = norm_version(id[u"version"]), culture = id[u"culture"], token = lower_ascii(id[u"publickeytoken"]);
+    if (lower_ascii(culture) == u"neutral") culture.clear();
+    if (name.empty() || ver.empty() || token.empty() || !asm_value_ok(name, false) || !asm_value_ok(ver, false) || !asm_value_ok(token, false) ||
+        !asm_value_ok(culture, false)) {
+        p->log("Assembly of component %s: no strong name that the assembly cache takes (%s): not %s", u8(comp).c_str(), u8(name).c_str(), remove ? "removed" : "installed");
+        return;
+    }
+    std::vector<std::pair<ustr, ustr>> files;   /* installed file, its name */
+    ustr manifest;
+    for (auto &f : p->files) if (f.comp == comp) { files.emplace_back(f.target, f.name); if (f.key == mkey) manifest = f.target; }
+    if (manifest.empty() && !files.empty()) manifest = files[0].first;
+    ustr arch = lower_ascii(id[u"processorarchitecture"]);
+    ustr win = with_bs(p->prop(u"WindowsFolder"));
+    schedule(p, [p, files, manifest, arch, win, name, ver, culture, token, remove]() {
+        NetAsmInfo info = net_asm_info(manifest);
+        /* removal: both caches may hold it (the file is gone by now); installation: the one its runtime uses */
+        std::vector<ustr> dirs;
+        for (int v4 = 1; v4 >= 0; v4--) {
+            if (!remove && (!info.ok || info.v4 != (bool)v4)) continue;
+            ustr ga = arch == u"x86" ? u"GAC_32" : arch == u"amd64" ? u"GAC_64" : arch == u"msil" ? u"GAC_MSIL" : u"GAC_" + S(info.arch);
+            for (const ustr &g : remove && arch.empty() ? std::vector<ustr>{ u"GAC_32", u"GAC_64", u"GAC_MSIL" } : std::vector<ustr>{ ga })
+                dirs.push_back(win + (v4 ? u"Microsoft.NET\\assembly\\" : u"assembly\\") + g + u"\\" + name + u"\\" + (v4 ? u"v4.0_" : u"") + ver + u"_" + culture + u"_" + token + u"\\");
+        }
+        if (!remove && dirs.empty()) {
+            p->log("Assembly %s: %s is not a .NET assembly: not put into the assembly cache", u8(name).c_str(), u8(manifest).c_str());
+            return (UINT)ERROR_SUCCESS;
+        }
+        auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
+        for (const ustr &dir : dirs) {
+            if (remove) {
+                for (auto &f : files) if (file_exists(dir + f.second)) delete_file(p, dir + f.second);
+                std::string u = unix_path(dir);
+                if (!u.empty() && rmdir(u.c_str()) == 0) {
+                    while (!u.empty() && u.back() == '/') u.pop_back();
+                    rmdir(u.substr(0, u.rfind('/')).c_str());   /* the name's directory, when it was the last version */
+                }
+                continue;
+            }
+            make_dirs(dir);
+            for (auto &f : files)
+                if (file_exists(f.first) && !move(wc(f.first), wc(dir + f.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+                    p->log("Assembly %s: cannot move %s into the assembly cache", u8(name).c_str(), u8(f.first).c_str());
+                    return (UINT)E_FUNCTION_FAILED;
+                }
+            p->log("Assembly %s installed into %s", u8(name).c_str(), u8(dir).c_str());
+        }
+        return (UINT)ERROR_SUCCESS;
+    });
 }
 static UINT act_assemblies(Package *p, bool remove)
 {
@@ -963,8 +1080,10 @@ static UINT act_assemblies(Package *p, bool remove)
     ustr sxs = with_bs(win) + u"winsxs\\";
     for (auto &r : rows) {
         auto c = p->comps.find(r->str(1));
-        if (c == p->comps.end() || !r->null(3) || r->null(4) || r->integer(4) != 1) continue;
+        if (c == p->comps.end() || !r->null(3)) continue;
         if (remove ? !really_remove(p, c->second) : c->second.action != IS_LOCAL) continue;
+        if (r->null(4) || r->integer(4) == 0) { net_assembly(p, c->first, r->str(2), remove); continue; }
+        if (r->integer(4) != 1) continue;
         std::map<ustr, ustr> id;
         std::vector<Ptr<Record>> names;
         Ptr<Record> prm(new Record(1));

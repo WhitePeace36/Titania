@@ -285,7 +285,7 @@ $(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c | $(BUILD)/te
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi
 # Windows Installer: cabinet fixtures (tests/make_cab.py)
 # custom action DLLs of both architectures (msi.exe caserver: the other one runs in a custom action server)
-$(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py tests/msi_ca.c | $(BUILD)/tests
+$(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py tests/make_clr.py tests/msi_ca.c | $(BUILD)/tests
 	python3 -I tests/make_cab.py $(BUILD)/tests
 	i686-w64-mingw32-gcc -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/msi_ca32.dll tests/msi_ca.c -lmsi
 	x86_64-w64-mingw32-gcc -O2 -shared -static -o $(BUILD)/tests/msi_ca64.dll tests/msi_ca.c -lmsi
