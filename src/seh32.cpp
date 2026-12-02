@@ -406,7 +406,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
-    if (sig == SIGSEGV && ((const uint8_t *)pc)[0] == 0xCD && ((const uint8_t *)pc)[1] == 0x29) {   /* __fastfail */
+    /* __fastfail: "int 0x29" is a #GP (SI_KERNEL) whose error code names the gate (0x29 << 3 | IDT). The code is read
+     * only to confirm, fault-safe (bug: a plain read of an execute fault's pc faulted inside this handler and the
+     * process died instead of getting STATUS_ACCESS_VIOLATION). */
+    uint16_t insn;
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && g[REG_ERR] == 0x14a && tt_peek_u16((const void *)pc, &insn) && insn == 0x29CD) {
         char msg[96] = "titania: __fastfail(0x", *p = msg + 22;   /* same text as x64; async-signal-safe */
         unsigned long code = (unsigned long)g[REG_ECX];
         for (int sh = 28; sh >= 0; sh -= 4) *p++ = "0123456789abcdef"[(code >> sh) & 15];
@@ -458,21 +462,24 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     if (tt_debug > 1) {
         tt_log("signal %d at %#lx addr %p err %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, si->si_addr, (unsigned long)g[REG_ERR], (unsigned long)esp, (void *)ff, rec->ExceptionCode);
-        const uint8_t *code = (const uint8_t *)pc;
+        /* the code and the stack may be unreadable (an execute fault, a broken esp): fault-safe reads, 0 for what is not */
+        size_t c[2] = {}, w[16] = {};
+        tt_peek_word((const size_t *)pc, &c[0]); tt_peek_word((const size_t *)pc + 1, &c[1]);
+        const uint8_t *code = (const uint8_t *)c;
         tt_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x  code %02x %02x %02x %02x %02x %02x %02x %02x\n",
                (unsigned)g[REG_EAX], (unsigned)g[REG_EBX], (unsigned)g[REG_ECX], (unsigned)g[REG_EDX], (unsigned)g[REG_ESI],
                (unsigned)g[REG_EDI], (unsigned)g[REG_EBP], code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
-        {   /* host (Titania) code addresses on the stack, by symbol */
-            const uint32_t *sw = (const uint32_t *)esp;
-            for (int k = 0; k < 64; k++) {
-                Dl_info di;
-                if (dladdr((void *)(uintptr_t)sw[k], &di) && di.dli_fname && strstr(di.dli_fname, "titania"))
-                    tt_log("  [esp+%#x] titania+%#lx (addr2line -e build32/titania)\n", k * 4, (unsigned long)(sw[k] - (uintptr_t)di.dli_fbase));
-            }
+        for (int k = 0; k < 64; k++) {   /* host (Titania) code addresses on the stack, by symbol */
+            size_t v;
+            if (!tt_peek_word((const size_t *)esp + k, &v)) break;
+            if (k < 16) w[k] = v;
+            Dl_info di;
+            if (dladdr((void *)v, &di) && di.dli_fname && strstr(di.dli_fname, "titania"))
+                tt_log("  [esp+%#x] titania+%#lx (addr2line -e build32/titania)\n", k * 4, (unsigned long)(v - (uintptr_t)di.dli_fbase));
         }
-        const uint32_t *w = (const uint32_t *)esp;
         tt_log("  stack: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
-               w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+               (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7],
+               (unsigned)w[8], (unsigned)w[9], (unsigned)w[10], (unsigned)w[11], (unsigned)w[12], (unsigned)w[13], (unsigned)w[14], (unsigned)w[15]);
     }
     ff->ret = nullptr; ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;

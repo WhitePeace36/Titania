@@ -10,7 +10,7 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 static BYTE *code_mem;
-struct info { DWORD code, nparams, addr_off, eip_off, mxcsr; ULONG_PTR p0, p1; int skip, count; };
+struct info { DWORD code, nparams, addr_off, eip_off, mxcsr; ULONG_PTR p0, p1, addr; int skip, count; };
 struct frame { EXCEPTION_REGISTRATION_RECORD rec; struct info *info; };
 
 static EXCEPTION_DISPOSITION __cdecl handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
@@ -23,7 +23,9 @@ static EXCEPTION_DISPOSITION __cdecl handler(EXCEPTION_RECORD *rec, void *fr, CO
     i->addr_off = (DWORD)((BYTE *)rec->ExceptionAddress - code_mem);
     i->eip_off = ctx->Eip - (DWORD)(ULONG_PTR)code_mem;
     i->mxcsr = ((XSAVE_FORMAT *)ctx->ExtendedRegisters)->MxCsr;
-    ctx->Eip += i->skip;
+    i->addr = (ULONG_PTR)rec->ExceptionAddress;
+    if (i->skip < 0) { ctx->Eip = *(DWORD *)(ULONG_PTR)ctx->Esp; ctx->Esp += 4; }   /* a call that faulted at its target: return */
+    else ctx->Eip += i->skip;
     return ExceptionContinueExecution;
 }
 static void run(const BYTE *code, size_t n, struct info *i, int skip)
@@ -136,6 +138,22 @@ static const BYTE int_div[] = {
     0xc3,
 };
 
+/* a call into memory that cannot run: STATUS_ACCESS_VIOLATION at the target with { 8 (execute), target }.
+ * Bug: the fault handler read the faulting instruction (its __fastfail check), which faulted again
+ * inside the handler and killed the process. */
+static void exec_fault(const char *what, void *target)
+{
+    struct info i;
+    BYTE call[] = { 0xb8, 0, 0, 0, 0,   /* mov $target, %eax */
+                    0xff, 0xd0,         /* call *%eax         */
+                    0xc3 };
+    DWORD t = (DWORD)(ULONG_PTR)target;
+    memcpy(call + 1, &t, 4);
+    run(call, sizeof call, &i, -1);
+    printf("execute %s: code %#lx params %lu { %lu, %#lx } at %#lx\n", what, i.code, i.nparams, (unsigned long)i.p0, (unsigned long)i.p1, (unsigned long)i.addr);
+    CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 8 && i.p1 == t && i.addr == t);
+}
+
 int main(void)
 {
     struct info i;
@@ -179,6 +197,18 @@ int main(void)
         RaiseException(0xE0001234, 0, 3, args);
         tib->ExceptionList = f.rec.Next;
         CHECK(i.count == 1 && i.code == 0xE0001234 && i.nparams == 3 && i.p0 == 1 && i.p1 == 2);
+    }
+
+    {
+        BYTE *p = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        DWORD old;
+        p[0] = 0xc3;   /* ret */
+        ((void (*)(void))p)();
+        CHECK(VirtualProtect(p, 0x1000, PAGE_NOACCESS, &old));
+        exec_fault("PAGE_NOACCESS", p);
+        VirtualFree(p, 0, MEM_RELEASE);
+        exec_fault("freed memory", p);
+        exec_fault("NULL", NULL);
     }
 
     VirtualFree(code_mem, 0, MEM_RELEASE);

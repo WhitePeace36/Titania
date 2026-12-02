@@ -449,6 +449,20 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
     return 0;
 }
 
+/* For the fault handlers and the x64 unwinder: the protection of the program's memory at addr (VirtualAlloc,
+ * a view, an executable heap's segments), -1 when it is none of that. The positive test for "the program's
+ * code" without a JIT table: Titania's thunk pools and host JITs (llvmpipe) are not in the table. -1 too when
+ * this thread holds the table's lock (a fault inside VirtualAlloc & co.): that code is the runtime's. */
+extern "C" int tt_vm_program_prot(const void *addr)
+{
+    if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return -1;
+    mem_lock_enter();
+    int i = region_find(addr);
+    int prot = i >= 0 && regions[i].state == MEM_COMMIT ? (int)regions[i].prot : i >= 0 ? 0x01 : -1;
+    mem_lock_leave();
+    return prot;
+}
+
 /* the size of the mapped view that starts at p (all its pieces, VirtualProtect may have split it);
  * false when p is not the start of a view */
 bool tt_memory_view_size(const void *p, size_t *size)

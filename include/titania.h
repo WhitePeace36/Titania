@@ -433,6 +433,20 @@ void tt_register_exports(tt_export_table *t);
 extern "C"
 #endif
 bool tt_peek_word(const size_t *addr, size_t *out);   /* one word that may be unmapped: false, no fault */
+/* two bytes that may be unreadable, inline: the load and where to resume go into the tt_peek_table
+ * section the fault handlers search (tt_peek_resume, kernel32.cpp); async-signal-safe, so the fault
+ * handlers use it on the faulting code itself */
+static inline __attribute__((always_inline)) bool tt_peek_u16(const void *a, uint16_t *out)
+{
+    uint16_t v;
+    __asm__ goto("1: movw (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
+}
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
 #define TT_X(n) { #n, (void *)tt_##n }

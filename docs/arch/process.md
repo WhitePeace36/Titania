@@ -163,6 +163,14 @@ A complete x64 SEH implementation:
   exceptions. The handler runs on the alternate stack, builds `EXCEPTION_RECORD`+`CONTEXT`
   on the faulting thread's stack, and redirects the thread into the dispatcher. Faults in
   host code keep their default behaviour so crashes in Titania or drivers still core-dump.
+  Code without a module or JIT table is the program's when it runs in memory the program
+  allocated (the region table, `tt_vm_program_prot`; no `dladdr` in the handler): its fault is
+  dispatched and the unwinder treats it as a leaf, as Windows does. Titania's thunk pools and
+  host JITs are not in the table and stay host code. An instruction fetch fault (`PF_INSTR`) is
+  decided by the return address at `[rsp]` (a NULL function pointer called by Titania, or an
+  unreadable stack, stays a host crash). A leaf walk ends at a return address that is not the
+  program's, so a walk never scans the stack. The handlers read the faulting code and stack only fault-safe (`tt_peek_u16`,
+  `tt_peek_word`): an execute fault's pc is unreadable.
 
 Limitation: an exception thrown from a WndProc called by `DispatchMessage` cannot unwind
 *through* `DispatchMessage` to a handler further up. Fixing it means teaching the unwinder

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include <windows.h>
 static int finally_ran = 0;
 static LONG WINAPI veh(EXCEPTION_POINTERS *ep) { return EXCEPTION_CONTINUE_SEARCH; }
@@ -110,6 +111,62 @@ static int dyn_tables(void)
     return ok;
 }
 
+/* Calls into memory that cannot run: a PAGE_NOACCESS page, a freed range, NULL. Windows raises
+ * STATUS_ACCESS_VIOLATION at the target with { 8 (execute), target } for VEH and __except.
+ * Bug: the fault handler read the faulting instruction (its __fastfail check), which faulted
+ * again inside the handler and killed the process. */
+static DWORD xf_code, xf_n, xf_veh_code; static ULONG_PTR xf_info0, xf_info1, xf_veh_info0; static void *xf_addr;
+static int xf_filter(EXCEPTION_POINTERS *ep)
+{
+    xf_code = ep->ExceptionRecord->ExceptionCode; xf_n = ep->ExceptionRecord->NumberParameters;
+    xf_info0 = ep->ExceptionRecord->ExceptionInformation[0]; xf_info1 = ep->ExceptionRecord->ExceptionInformation[1];
+    xf_addr = ep->ExceptionRecord->ExceptionAddress;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static LONG WINAPI xf_veh(EXCEPTION_POINTERS *ep)
+{
+    xf_veh_code = ep->ExceptionRecord->ExceptionCode; xf_veh_info0 = ep->ExceptionRecord->ExceptionInformation[0];
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+__attribute__((noinline)) static int exec_fault(const char *what, void *target)
+{
+    xf_code = xf_n = xf_veh_code = 0; xf_info0 = xf_info1 = xf_veh_info0 = 0; xf_addr = NULL;
+    void *h = AddVectoredExceptionHandler(1, xf_veh);
+    __try { ((void (*)(void))target)(); }
+    __except (xf_filter(GetExceptionInformation())) { }
+    RemoveVectoredExceptionHandler(h);
+    int ok = xf_code == EXCEPTION_ACCESS_VIOLATION && xf_n == 2 && xf_info0 == 8 && xf_info1 == (ULONG_PTR)target
+             && xf_addr == target && xf_veh_code == EXCEPTION_ACCESS_VIOLATION && xf_veh_info0 == 8;
+    printf("execute %s: code %#lx params %lu { %lu, %p } at %p, VEH %#lx: %s\n", what, xf_code, xf_n, (unsigned long)xf_info0,
+           (void *)xf_info1, xf_addr, xf_veh_code, ok ? "ok" : "FAIL");
+    return ok;
+}
+static int exec_faults(void)
+{
+    int ok = 1;
+    BYTE *p = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    DWORD old;
+    p[0] = 0xC3;   /* ret */
+    ((void (*)(void))p)();
+    if (!VirtualProtect(p, 0x1000, PAGE_NOACCESS, &old)) ok = 0;
+    if (!exec_fault("PAGE_NOACCESS", p)) ok = 0;
+    /* code without function tables in the program's memory (a JIT) that reads NULL+0x10: the program's fault,
+     * caught through a leaf frame (bug: a pc in no module was taken for Titania's own code, the process died) */
+    static const BYTE jit_read[] = { 0x8b, 0x04, 0x25, 0x10, 0, 0, 0,   /* mov 0x10, %eax */
+                                     0xc3 };
+    if (!VirtualProtect(p, 0x1000, PAGE_EXECUTE_READWRITE, &old)) ok = 0;
+    memcpy(p, jit_read, sizeof jit_read);
+    xf_code = xf_n = 0; xf_info0 = xf_info1 = 0; xf_addr = NULL;
+    __try { ((void (*)(void))p)(); }
+    __except (xf_filter(GetExceptionInformation())) { }
+    printf("JIT read fault: code %#lx { %lu, %p } at %p\n", xf_code, (unsigned long)xf_info0, (void *)xf_info1, xf_addr);
+    if (xf_code != EXCEPTION_ACCESS_VIOLATION || xf_n != 2 || xf_info0 != 0 || xf_info1 != 0x10 || xf_addr != p) ok = 0;
+    VirtualFree(p, 0, MEM_RELEASE);
+    if (!exec_fault("freed memory", p)) ok = 0;
+    if (!exec_fault("NULL", NULL)) ok = 0;
+    return ok;
+}
+
 int main(void) {
     AddVectoredExceptionHandler(1, veh);
     if (!dyn_tables()) { printf("SEH FAIL\n"); return 1; }
@@ -132,6 +189,7 @@ int main(void) {
     printf("1000 faults handled: %d\n", r);
     if (r != 1000) ok = 0;
     if (!fp_ok) ok = 0;
+    if (!exec_faults()) ok = 0;
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;
 }

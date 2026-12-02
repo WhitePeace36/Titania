@@ -296,17 +296,34 @@ static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, D
     return virtual_unwind(type, base, pc, fe, ctx, data, frame, (ctx_ptrs *)ptrs);
 }
 
+extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32.cpp: the program's memory, or -1 */
+/* a return address into the program's code: a PE module, a JIT table, or executable memory the program allocated */
+static bool program_return(DWORD64 ip)
+{
+    if (ip < 0x10000) return false;
+    DWORD64 b; bool known;
+    lookup_entry(ip, &b, &known);
+    if (known) return true;
+    int prot = tt_vm_program_prot((const void *)ip);
+    return prot > 0 && (prot & 0xF0);   /* PAGE_EXECUTE* */
+}
 /* one step up the stack; returns false at the end of PE code */
 static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc)
 {
     DWORD64 pc = ctx->Rip, base = 0;
     bool known;
     RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known);
-    if (!known) return false;
+    /* Code without a table is a leaf, as on Windows: the program's memory (a JIT without tables) or the target of a
+     * call into memory that cannot run (not readable). Anything else is a host frame, which ends the walk; so does
+     * a leaf whose return address is not the program's (a host caller, or data: a walk must not scan the stack). */
+    size_t ret;
+    uint16_t insn;
+    if (!known && tt_vm_program_prot((const void *)pc) < 0 && tt_peek_u16((const void *)pc, &insn)) return false;
+    if (!fe && (!tt_peek_word((const size_t *)ctx->Rsp, &ret) || (!known && !program_return(ret)))) return false;
     *out = *ctx;
     dc->ControlPc = pc; dc->ImageBase = base; dc->FunctionEntry = fe; dc->LanguageHandler = NULL; dc->HandlerData = NULL;
     if (fe) dc->LanguageHandler = virtual_unwind(type, base, pc, fe, out, &dc->HandlerData, &dc->EstablisherFrame);
-    else { dc->EstablisherFrame = ctx->Rsp; out->Rip = *(DWORD64 *)ctx->Rsp; out->Rsp += 8; }   /* leaf */
+    else { dc->EstablisherFrame = ctx->Rsp; out->Rip = ret; out->Rsp += 8; }   /* leaf */
     return true;
 }
 
@@ -571,6 +588,10 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
+        if (!stack_ok(dc.EstablisherFrame)) {   /* as phase 1: a frame off this thread's stack ends the walk */
+            tt_log("RtlUnwindEx: frame %#llx is not on the stack\n", (unsigned long long)dc.EstablisherFrame);
+            tt_exit_process((int)0xC0000028 /* STATUS_BAD_STACK */);
+        }
         if (end_frame && dc.EstablisherFrame > (DWORD64)end_frame) {
             tt_log("RtlUnwindEx: walked past target frame (%#llx > %p)\n", (unsigned long long)dc.EstablisherFrame, end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
@@ -755,6 +776,16 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
     DWORD64 b; bool known = false;
     if (pe_thread) lookup_entry(pc, &b, &known);
+    /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
+     * tables). An instruction fetch fault (a call into memory that cannot run) is decided by who jumped there, the
+     * return address at [rsp]: a NULL function pointer that Titania called, or an unreadable stack, stays a crash
+     * in host code. Titania's thunk pools and host JITs are not the program's memory: their crashes stay host's. */
+    if (pe_thread && !known) {
+        size_t ret;
+        if (sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10))   /* PF_INSTR */
+            known = tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret) && program_return(ret);
+        else known = tt_vm_program_prot((const void *)pc) >= 0;
+    }
     if (!pe_thread || !known) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
@@ -763,8 +794,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         /* fault in host code: fall back to the previous/default behaviour (crash with core) */
         if (pe_thread && tt_debug) {
             tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
-            if (pc < 0x10000) {   /* a call through a NULL pointer: the caller is at [rsp] */
-                DWORD64 ret = *(DWORD64 *)uc->uc_mcontext.gregs[REG_RSP];
+            size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
+            if (pc < 0x10000 && tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret)) {
                 tt_module *m = tt_find_module_by_addr((void *)ret);
                 tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
             }
@@ -774,8 +805,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     /* __fastfail(code) is "int 0x29" (#GP -> SIGSEGV). Windows does not dispatch it to any
      * handler: the process ends at once with STATUS_STACK_BUFFER_OVERRUN. Rust's abort() and
-     * the MSVC CRT's security checks use it, so report it instead of an access violation. */
-    if (sig == SIGSEGV && ((const uint8_t *)pc)[0] == 0xCD && ((const uint8_t *)pc)[1] == 0x29) {
+     * the MSVC CRT's security checks use it, so report it instead of an access violation. The #GP's error code
+     * names the gate (0x29 << 3 | IDT); the code is read only to confirm, fault-safe (bug: a plain read of an
+     * execute fault's pc faulted inside this handler and the process died instead of getting the violation). */
+    uint16_t insn;
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_ERR] == 0x14a
+        && tt_peek_u16((const void *)pc, &insn) && insn == 0x29CD) {
         char msg[96] = "titania: __fastfail(0x", *p = msg + 22;
         unsigned long code = (unsigned long)uc->uc_mcontext.gregs[REG_RCX] & 0xffffffffu;
         for (int sh = 28; sh >= 0; sh -= 4) *p++ = "0123456789abcdef"[(code >> sh) & 15];
