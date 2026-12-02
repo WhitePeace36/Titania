@@ -131,7 +131,19 @@ DWORD map_err(tt_http_err e)
     }
 }
 std::string u8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
-std::string a8(const char *s, int n = -1) { return s ? (n < 0 ? std::string(s) : std::string(s, n)) : std::string(); }
+/* an A string (the ANSI code page) as UTF-8 (bug: the bytes were taken as UTF-8, a 1252 or Shift-JIS
+ * URL, user name or cookie reached the server garbled); n < 0: NUL-terminated */
+std::string a8(const char *s, int n = -1)
+{
+    if (!s) return std::string();
+    std::string b = n < 0 ? std::string(s) : std::string(s, (size_t)n);
+    tt::AU u(b.c_str());
+    return u.c_str();
+}
+/* UTF-8 as an A string */
+std::string ua8(const std::string &s) { tt::UA a(s.c_str()); return a.c_str(); }
+/* header blocks go on the wire as the caller's bytes (Windows sends A headers unconverted) */
+std::string araw(const char *s, int n = -1) { return s ? (n < 0 ? std::string(s) : std::string(s, (size_t)n)) : std::string(); }
 inet *create(int kind, inet *parent, DWORD_PTR ctx)
 {
     inet *h = new inet;
@@ -271,7 +283,7 @@ static BOOL add_headers(void *r, const std::string &text, DWORD mod)
     return TRUE;
 }
 static WINAPI BOOL tt_HttpAddRequestHeadersW(HANDLE r, const WCHAR *hd, DWORD n, DWORD mod) { return add_headers(r, u8(hd, n == (DWORD)-1 ? -1 : (int)n), mod); }
-static WINAPI BOOL tt_HttpAddRequestHeadersA(HANDLE r, const char *hd, DWORD n, DWORD mod) { return add_headers(r, a8(hd, n == (DWORD)-1 ? -1 : (int)n), mod); }
+static WINAPI BOOL tt_HttpAddRequestHeadersA(HANDLE r, const char *hd, DWORD n, DWORD mod) { return add_headers(r, araw(hd, n == (DWORD)-1 ? -1 : (int)n), mod); }
 
 static BOOL send_request(void *r, const std::string &hdrs, const void *opt, DWORD optlen)
 {
@@ -281,7 +293,7 @@ static BOOL send_request(void *r, const std::string &hdrs, const void *opt, DWOR
     return run(h, [h] { return finish_send(h); });
 }
 static WINAPI BOOL tt_HttpSendRequestW(HANDLE r, const WCHAR *hd, DWORD n, void *opt, DWORD optlen) { return send_request(r, u8(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen); }
-static WINAPI BOOL tt_HttpSendRequestA(HANDLE r, const char *hd, DWORD n, void *opt, DWORD optlen) { return send_request(r, a8(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen); }
+static WINAPI BOOL tt_HttpSendRequestA(HANDLE r, const char *hd, DWORD n, void *opt, DWORD optlen) { return send_request(r, araw(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen); }
 
 /* HttpSendRequestEx / InternetWriteFile / HttpEndRequest: a body written in pieces */
 template <class C> struct inet_buffers { DWORD dwStructSize; inet_buffers *Next; const C *lpcszHeader; DWORD dwHeadersLength, dwHeadersTotal; void *lpvBuffer; DWORD dwBufferLength, dwBufferTotal, dwOffsetLow, dwOffsetHigh; };
@@ -290,7 +302,7 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
     inet *h = get(r, K_REQUEST);
     if (!h) return FALSE;
     std::string hd;
-    if (in && in->lpcszHeader) hd = sizeof(C) == 1 ? a8((const char *)in->lpcszHeader, in->dwHeadersLength ? (int)in->dwHeadersLength : -1) : u8((const WCHAR *)in->lpcszHeader, in->dwHeadersLength ? (int)in->dwHeadersLength : -1);
+    if (in && in->lpcszHeader) hd = sizeof(C) == 1 ? araw((const char *)in->lpcszHeader, in->dwHeadersLength ? (int)in->dwHeadersLength : -1) : u8((const WCHAR *)in->lpcszHeader, in->dwHeadersLength ? (int)in->dwHeadersLength : -1);
     DWORD total = in ? in->dwBufferTotal : 0, first = in && in->lpvBuffer ? in->dwBufferLength : 0;
     if (total < first) total = first;
     if (!start(h, hd, in ? in->lpvBuffer : nullptr, first, total)) return FALSE;
@@ -399,7 +411,7 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     bool reqh = level & 0x80000000u;
     if (!reqh && (!h->req || !h->req->started || !h->req->headers_done)) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     std::string custom;
-    if ((level & 0xFFFF) == 0xFFFF && buf) custom = sizeof(C) == 1 ? a8((const char *)buf) : u8((const WCHAR *)buf);
+    if ((level & 0xFFFF) == 0xFFFF && buf) custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
     tt_http_req tmp;
     tt_http_req *q = h->req;
     if (reqh && (!q || !q->started)) { tmp.method = h->verb; tmp.url = h->url; tmp.headers = h->headers; q = &tmp; }
@@ -454,8 +466,8 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
     case 31: return dword((h->secure ? 1 /* SECURE */ | 0x20000000 /* STRENGTH_STRONG */ : 0) | h->sec_flags);
     case 45: if (!buf || *len < sizeof(DWORD_PTR)) { *len = sizeof(DWORD_PTR); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
              *(DWORD_PTR *)buf = h->ctx; *len = sizeof(DWORD_PTR); return TRUE;
-    case 34: { std::string u = h->kind == K_REQUEST ? (h->req && h->req->started ? h->req->effective_url : h->url) : ""; return put_string<C>(u, buf, len); }
-    case 41: { inet *s = session_of(h); return put_string<C>(s ? s->agent : "", buf, len); }
+    case 34: { std::string u = h->kind == K_REQUEST ? (h->req && h->req->started ? h->req->effective_url : h->url) : ""; return put_string<C>(sizeof(C) == 1 ? ua8(u) : u, buf, len); }
+    case 41: { inet *s = session_of(h); std::string a = s ? s->agent : ""; return put_string<C>(sizeof(C) == 1 ? ua8(a) : a, buf, len); }
     case 65: return dword(h->decoding);
     }
     tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
@@ -539,7 +551,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     return nullptr;
 }
 static WINAPI HANDLE tt_InternetOpenUrlW(HANDLE s, const WCHAR *u, const WCHAR *h, DWORD n, DWORD f, DWORD_PTR c) { return open_url(s, u8(u), u8(h, n == (DWORD)-1 || !h ? -1 : (int)n), f, c); }
-static WINAPI HANDLE tt_InternetOpenUrlA(HANDLE s, const char *u, const char *h, DWORD n, DWORD f, DWORD_PTR c) { return open_url(s, a8(u), a8(h, n == (DWORD)-1 || !h ? -1 : (int)n), f, c); }
+static WINAPI HANDLE tt_InternetOpenUrlA(HANDLE s, const char *u, const char *h, DWORD n, DWORD f, DWORD_PTR c) { return open_url(s, a8(u), araw(h, n == (DWORD)-1 || !h ? -1 : (int)n), f, c); }
 
 /* ---- URL cracking ---- */
 template <class C> using url_components = tt_url_components<C>;
@@ -615,7 +627,7 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
     if (!path.empty() && path[0] != '/') u += "/";
     u += path + comp(uc->lpszExtraInfo, uc->dwExtraInfoLength);
     std::vector<C> w;
-    if (sizeof(C) == 1) w.assign(u.begin(), u.end());
+    if (sizeof(C) == 1) { std::string a = ua8(u); w.assign(a.begin(), a.end()); }
     else { tt::U16 x(u.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
     if (!out || *len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * (sizeof(C) == 1 ? 1 : 2)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
@@ -646,7 +658,7 @@ template <class C> static BOOL get_cookie(const std::string &url, const std::str
     } else v = all;
     if (v.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     std::vector<C> w;
-    if (sizeof(C) == 1) w.assign(v.begin(), v.end()); else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
+    if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
     if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); return TRUE; }
     if (*len < w.size() + 1) { *len = (DWORD)(w.size() + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
