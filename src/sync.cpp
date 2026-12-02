@@ -1264,7 +1264,7 @@ static WINAPI DWORD tt_SleepEx(DWORD ms, BOOL alertable)
     }
     if (ms == 0) { sched_yield(); return 0; }
     if (ms == INFINITE) for (;;) pause();
-    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
     return 0;
 }

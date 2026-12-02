@@ -72,7 +72,9 @@ const MftInfo builtin_mfts[] = {
     { &CLSID_CColorConvertDMO, "Color Converter MFT", &MFT_CATEGORY_VIDEO_EFFECT, true, false, video_any, video_any },
     { &CLSID_CResamplerMediaObject, "Resampler MFT", &MFT_CATEGORY_AUDIO_EFFECT, false, false, audio_in, audio_out },
 };
+#ifdef TT_HAVE_FFMPEG
 bool in_list(const GUID *const *l, const GUID &g) { for (; *l; l++) if (guid_eq(**l, g)) return true; return false; }
+#endif
 }   /* namespace */
 
 #ifdef TT_HAVE_FFMPEG

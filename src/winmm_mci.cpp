@@ -507,8 +507,11 @@ MCIERROR load_midi(Device *d)
                 uint32_t n;
                 if (!varlen(&n) || n > end - q) break;
                 MidiEv e{}; e.tick = tick; e.kind = 1;
-                if (st == 0xF0) e.sysex.push_back(0xF0);
-                e.sysex.insert(e.sysex.end(), b + q, b + q + n);
+                /* resize + memcpy: GCC 13 reports a false -Warray-bounds on push_back + insert */
+                size_t pre = st == 0xF0;
+                e.sysex.resize(pre + n);
+                if (pre) e.sysex[0] = 0xF0;
+                if (n) memcpy(e.sysex.data() + pre, b + q, n);
                 evs.push_back(std::move(e));
                 q += n;
             } else if (st >= 0x80 && st < 0xF0) {

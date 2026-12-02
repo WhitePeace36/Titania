@@ -132,7 +132,15 @@ static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CO
 {
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { local_unwind(f, table, top, top); return ExceptionContinueSearch; }
     EXCEPTION_POINTERS ep = { rec, ctx };
-    *(EXCEPTION_POINTERS **)((char *)f - 4) = &ep;   /* GetExceptionInformation() */
+    /* GetExceptionInformation(): the filters run below (while ep lives); the slot is stale afterwards, as on Windows */
+#if __GNUC__ >= 12
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
+    *(EXCEPTION_POINTERS **)((char *)f - 4) = &ep;
+#if __GNUC__ >= 12
+#pragma GCC diagnostic pop
+#endif
     if (tt_debug > 1) TT_TRACE("except_handler3: code %#x frame %p trylevel %d\n", rec->ExceptionCode, (void *)f, f->trylevel);
     for (int level = f->trylevel; level != top; level = table[level].prev) {
         const scope_entry *e = &table[level];

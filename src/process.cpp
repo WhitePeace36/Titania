@@ -435,8 +435,9 @@ char *tt_win_to_unix(const char *win)
         if (!verbatim && s[1] != '/') normalize_win_path(s, true);
         char *redir = s[1] != '/' ? wow64_redirect(s + 1) : NULL;
         const char *r = redir ? redir : s + 1;
-        res = ((char*)malloc(strlen(tt_prefix) + strlen(r) + 16));
-        sprintf(res, "%s/drive_c/%s", tt_prefix, r);
+        size_t n = strlen(tt_prefix) + strlen(r) + 16;
+        res = (char *)malloc(n);
+        snprintf(res, n, "%s/drive_c/%s", tt_prefix, r);   /* sprintf: a false -Wformat-overflow on i386 */
         free(redir);
     } else {
         /* relative to the current directory. A 32-bit process: one the current directory's Windows
