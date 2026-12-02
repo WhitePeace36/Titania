@@ -2546,9 +2546,9 @@ static void grab_end(void)
     wl.grab_ww = NULL;
     if (g->win) tt_user_on_grab_end(g->win);
 }
-/* the current wl_pointer.frame group had an absolute position the program got: the pointer was not locked
- * when the compositor made the event, and the group's relative_motion (KWin sends it after the motion) is
- * the same motion. It must not move the locked virtual cursor once more: a program that saw the motion and
+/* the current wl_pointer.frame group had an absolute position the program got (we had not asked for a
+ * lock when it was dispatched: ptr_motion drops positions from then on), and the group's relative_motion
+ * (KWin sends it after the motion) is the same motion. It must not move the locked virtual cursor once more: a program that saw the motion and
  * then hid the cursor and called SetCursorPos (mouse-look start) found the cursor one motion off the place
  * it set when the relative part was dispatched after the lock (bug, topic 108). Frames need wl_pointer v5. */
 static bool frame_abs_seen;

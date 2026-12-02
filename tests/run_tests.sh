@@ -660,14 +660,45 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG
 # /etc/xdg/kwinrc may start an input method (an on-screen keyboard client) that the empty InputMethod turns off.
 kwin_start() {
     _ks=$1 _kc=$2 _kb=$3; shift 3
+    KPID=; KWIN_WHY="kwin_wayland (or a private dbus-daemon) failed to start"
+    # never without the private dir: an empty XDG_CONFIG_HOME is the user's ~/.config again
+    if [ -z "$_kc" ] || [ ! -d "$_kc" ]; then KWIN_WHY="no private config directory for KWin (mktemp failed)"; return; fi
+    KWIN_DIRS="$KWIN_DIRS $_kc"
     [ -f "$_kc/kwinrc" ] || printf '[Wayland]\nInputMethod=\n' > "$_kc/kwinrc"
     XDG_CONFIG_HOME=$_kc DBUS_SESSION_BUS_ADDRESS=$_kb kwin_wayland --virtual --no-lockscreen "$@" --socket $_ks --width 1280 --height 720 >/dev/null 2>&1 &
-    KPID=$!
-    # until its socket is there (a fixed sleep was too short under load), then a moment for its globals
-    _ki=0; while [ $_ki -lt 100 ] && kill -0 $KPID 2>/dev/null && [ ! -S "$XDG_RUNTIME_DIR/$_ks" ]; do sleep 0.1; _ki=$((_ki+1)); done
-    sleep 1
-    kill -0 $KPID 2>/dev/null && [ -S "$XDG_RUNTIME_DIR/$_ks" ] || { kill $KPID 2>/dev/null; wait $KPID 2>/dev/null; KPID=; }
+    KPID=$!; KWIN_PIDS="$KWIN_PIDS $KPID"
+    # ready when a client sees its globals (the socket comes before the seat and outputs; a fixed sleep
+    # was too short under load); without wayland-info: the socket and 2 s
+    _ki=0; _up=
+    while [ $_ki -lt 150 ] && kill -0 $KPID 2>/dev/null; do
+        if [ -S "$XDG_RUNTIME_DIR/$_ks" ]; then
+            if ! command -v wayland-info >/dev/null; then sleep 2; _up=1; break; fi
+            _wi=$(WAYLAND_DISPLAY=$_ks timeout 5 wayland-info 2>/dev/null)
+            if printf '%s\n' "$_wi" | grep -q "'xdg_wm_base'" && printf '%s\n' "$_wi" | grep -q "'wl_seat'" && printf '%s\n' "$_wi" | grep -q "'wl_output'"; then _up=1; break; fi
+        fi
+        sleep 0.1; _ki=$((_ki+1))
+    done
+    if [ -z "$_up" ]; then
+        kill -0 $KPID 2>/dev/null && KWIN_WHY="kwin_wayland did not offer its globals within 15 s" || KWIN_WHY="kwin_wayland exited at its start"
+        kill $KPID 2>/dev/null; wait $KPID 2>/dev/null; KPID=
+    fi
 }
+# a KWin that did not come up: a skip, or a failure when KWin was asked for (TITANIA_TEST_KWIN=1)
+kwin_missing() {
+    [ -n "$KBUS_ADDR" ] || KWIN_WHY="no private dbus-daemon for KWin"
+    if [ -n "$TITANIA_TEST_KWIN" ]; then fail=$((fail+1)); printf '  FAIL  %s: %s (TITANIA_TEST_KWIN=1)\n' "$1" "$KWIN_WHY"
+    else skip "$1" "$KWIN_WHY"; fi
+}
+# an interrupted run leaves no test KWin, its private bus or its config dir behind
+KWIN_PIDS= KWIN_DIRS= KWIN_BUSES=
+kwin_cleanup() {
+    for _p in $KWIN_PIDS $KWIN_BUSES; do   # only ours still running (a reaped pid may be reused)
+        case "$(cat /proc/$_p/comm 2>/dev/null)" in kwin_wayland|dbus-daemon) kill $_p 2>/dev/null ;; esac
+    done
+    for _d in $KWIN_DIRS; do case "$_d" in */tmp.*) rm -rf -- "$_d" ;; esac; done
+}
+trap kwin_cleanup EXIT
+trap 'exit 130' INT TERM
 ran_wayland=
 # an existing session (e.g. Plasma) is used unless a private compositor was requested
 if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then
@@ -696,14 +727,14 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     # KDE's compositor on its virtual backend (also exercises kde_output_order_v1), on a private D-Bus:
     # on the user's session bus it would take org.kde.KWin and org.freedesktop.ScreenSaver from Plasma
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
-    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
     if [ -n "$KBUS_ADDR" ]; then
         KCFG=$(mktemp -d); kwin_start titania-kwin-$$ "$KCFG" "$KBUS_ADDR"
     else KPID=; KCFG=; fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
-    else skip "Wayland tests on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    else kwin_missing "Wayland tests on KWin"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
     [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 fi
@@ -749,7 +780,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
 fi
 if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
-    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
     KPID= KCFG=
     if [ -n "$KBUS_ADDR" ]; then
         KCFG=$(mktemp -d); kwin_start titania-kwin2-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
@@ -758,7 +789,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
         run "pace on KWin with TITANIA_COMMIT_PACING=both (fifo-v1; no commit-timing-v1 on the virtual backend; a minimised window holds its frames: hide must not wait)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 60 both
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
-    else skip "dwm on KWin with two outputs" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    else kwin_missing "dwm on KWin with two outputs"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
     [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "dwm on KWin with two outputs" "kwin_wayland not installed"
@@ -767,7 +798,7 @@ fi
 # Weston, above, does not), on its virtual backend and a private D-Bus
 if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = build ] && command -v kwin_wayland >/dev/null; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
-    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
     KPID= KCFG=
     if [ -n "$KBUS_ADDR" ]; then
         KCFG=$(mktemp -d); kwin_start titania-kwin-sync-$$ "$KCFG" "$KBUS_ADDR"
@@ -776,7 +807,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
         echo "== Remote swapchains (KWin virtual)"
         WAYLAND_DISPLAY=titania-kwin-sync-$$ remote_tests
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
-    else skip "remote swapchains on KWin (explicit sync)" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    else kwin_missing "remote swapchains on KWin (explicit sync)"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
     [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 fi
@@ -791,9 +822,9 @@ fi
 # its private config; keys go through Titania's xkb state as wl_keyboard delivers them. The optional
 # protocols headless Weston lacks (pointer warp, ...) are tested on the same KWin.
 if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
-    KCFG=$(mktemp -d); printf '[Layout]\nLayoutList=de\nUse=true\n' > "$KCFG/kxkbrc"
+    KCFG=$(mktemp -d) && printf '[Layout]\nLayoutList=de\nUse=true\n' > "$KCFG/kxkbrc"
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
-    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
     KPID=
     if [ -n "$KBUS_ADDR" ]; then
         kwin_start titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
@@ -818,7 +849,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
-    else skip "keyboard and wlhints on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    else kwin_missing "keyboard and wlhints on KWin"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
     rm -rf "$KCFG"
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "keyboard and wlhints on KWin (pointer warp, content type, shortcuts inhibitor, icons, owned windows)" "kwin_wayland not installed"
