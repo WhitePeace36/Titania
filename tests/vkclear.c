@@ -218,6 +218,26 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         DestroyWindow(hwnd);
         return code ? 1 : 0;
     }
+    if (!strcmp(mode, "nested")) {
+        /* topic 107: the presenter's window is a child of a window of a second process (GDI), embedded in a
+         * child window of ours (the GPU process under a browser's window in its host): its frames go to a
+         * subsurface of our toplevel too, above the second process's */
+        HWND panel = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 50, 40, 400, 300, hwnd, NULL, NULL, NULL);
+        long long (WINAPI *xt)(HWND, int, int, unsigned long long *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXembedTest");
+        HANDLE child = NULL;
+        code = remote_child(frames, panel, "nested", 300, &child);
+        unsigned long long out[4] = { 0 }, best[4] = { 0 };
+        for (int i = 0; i < 400 && !code && xt && WaitForSingleObject(child, 0) != WAIT_OBJECT_0; i++) {
+            pump(50); xt(hwnd, 0, 0, out);
+            if (out[2] > best[2]) memcpy(best, out, sizeof out);
+        }
+        if (!code) code = wait_child(child);
+        printf("nested: %llu child windows embedded, %llu dmabuf frames committed there while it ran\n", best[0], best[2]);
+        if (!code && (!xt || best[0] != 2 || best[2] < 10)) { printf("VKCLEAR REMOTE FAIL (no frames on the nested child's subsurface)\n"); code = 1; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
     if (!strcmp(mode, "embed")) {
         /* the presenter's window is a child it creates in a child window of ours (another process's
          * child, as a browser's in its host): its frames go to a subsurface of our toplevel */
@@ -497,6 +517,12 @@ int main(int argc, char **argv)
         hwnd = foreign;
         DWORD opid = 0; GetWindowThreadProcessId(hwnd, &opid);
         printf("presenting into window %p of process %lu\n", (void *)hwnd, opid);
+        if (argc > 4 && !strcmp(argv[4], "nested")) {   /* a child of ours in that window, and a third process presenting under it */
+            HWND e = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 20, 20, 360, 260, foreign, NULL, wc.hInstance, NULL);
+            if (!e) return 1;
+            printf("a third process presents into a child of our child %p of that window\n", (void *)e);
+            return (int)remote_child(frames_wanted, e, "embed", -1, NULL);
+        }
         if (argc > 4 && (!strcmp(argv[4], "embed") || !strcmp(argv[4], "embedidle"))) {   /* into a child of ours in that window */
             hwnd = CreateWindowExW(0, L"VkClear", L"embedded", WS_CHILD | WS_VISIBLE, 10, 10, 320, 240, foreign, NULL, wc.hInstance, NULL);
             printf("presenting into our child %p of that window\n", (void *)hwnd);
