@@ -101,10 +101,12 @@ What changed for them:
    top of D3D11 (DXVK) with geometry tessellation, brushes, bitmap/render targets and effects.
    Not started; the .NET side ("Error 0." in the exception text) suggests checking the last error
    .NET sees after a failed `LoadLibraryExW` when that work begins.
-2. **Cross-process windows, the rest.** Messages to another process's window (`SendMessage`,
-   `PostMessage`, `WM_COPYDATA` single-instance hand-over), `FindWindow`/`EnumWindows` across
-   processes, `SetParent` across processes (Chromium's DirectComposition child windows, CEF hosts
-   embedding a browser window), GDI and OpenGL on another process's window, and swapchains on a
+2. **Cross-process windows, the rest.** Messages, `FindWindow`/`EnumWindows` and `SetParent`/
+   `SetWindowPos`/`ShowWindow` across processes work (topic 104, ARCHITECTURE.md §6 "Windows of
+   other processes"); an embedded child of another process is not yet shown in its parent's
+   surface nor gets input there (WebView2/CEF hosting: the host's calls no longer fail with
+   `ERROR_INVALID_WINDOW_HANDLE`, but the browser's pixels do not appear), and its screen
+   coordinates ignore the foreign parent. GDI and OpenGL on another process's window, and swapchains on a
    child HWND of another process (presentation goes to top-level windows only, like local Vulkan
    presentation). Remote swapchains are 64-bit only (the 32-bit Vulkan thunks would need the
    swapchain structures converted) and need dmabuf export + sync-fd import on the GPU.

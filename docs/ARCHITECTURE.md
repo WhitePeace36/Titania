@@ -557,7 +557,7 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   taken over from a dead owner; entries are published by their first reference, so a killed
   process leaves no half-written atom.
 - **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
-  a session-wide table in `/dev/shm/titania-<uid>-hwnd` (index in the low word, generation in the
+  a session-wide table in `/dev/shm/titania-<uid>-hwnd-<pid namespace>` (index in the low word, generation in the
   high word, owner pid and thread per slot), so an HWND names one window in every process and a
   stale handle never reaches the window that reused its slot. `IsWindow` and
   `GetWindowThreadProcessId` on another process's window read the table; `GetClientRect`,
@@ -599,9 +599,44 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   that merely changed does not. `TITANIA_XP_STATS=1` logs the time in `vkQueuePresentKHR`, the
   presents that waited for the GPU on the CPU and the frames handed over while still rendering
   (presenter), and the time to the commit and the screen (owner, `wp_presentation`). This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
-  renders into the browser's window. Not yet across processes: messages (`SendMessage`/
-  `PostMessage`), `FindWindow`/`EnumWindows`, `SetParent` (Chromium's DirectComposition child
-  windows would need it), GDI on another process's window.
+  renders into the browser's window. One table per PID namespace: owners are found alive by pid,
+  and a sandboxed process (bwrap `--unshare-pid`) took live processes' slots for free ones.
+  **Messages and hierarchy across processes** (topic 104): a thread that talks to another
+  process's windows keeps one connection per process (broker op `HB_WINMSG`, cached per thread; a
+  second one while a request waits on the first, for procedures that send back); the owner serves
+  each connection on a native thread (`tt-xmsg`). `SendMessage(Timeout)` queues the message to
+  the window's thread as a sent message, and that thread writes the answer to the socket itself
+  (one thread switch less than through the connection thread). The parameters Windows marshals
+  are copied (text messages incl. the LB_/CB_/EM_ string ones as UTF-16 — the receiver's own A/W
+  translation runs there —, `WM_COPYDATA` (above 32 KiB through a memfd), `WINDOWPOS`,
+  `MINMAXINFO`, `NCCALCSIZE`, `STYLESTRUCT`, `EM_GETSEL`/`GETRECT`/`SETRECT`); creation and
+  owner-draw structures are refused (`ERROR_MESSAGE_SYNC_ONLY`), everything else goes as it is
+  (`WM_USER`+, `WM_NOTIFY`). A waiting sender handles the messages sent to it meanwhile (per-queue
+  eventfd written by `queue_sent` while it waits), also between threads of one process (the wait
+  used to only sleep: two threads sending to each other deadlocked). `SendMessageTimeout` honours
+  the timeout, `SMTO_BLOCK`, `SMTO_NOTIMEOUTIFNOTHUNG` and `SMTO_ABORTIFHUNG` (hung: a sent message
+  has waited 5 s in the receiver's queue); a sender that gives up abandons the message (state 2),
+  which still runs unless it is a pointer message of the same process. `PostMessage`,
+  `SendNotifyMessage`, `SendMessageCallback` (sent synchronously, the callback queued as a reply)
+  and `HWND_BROADCAST` reach other processes' windows; Titania's internal message numbers are
+  never accepted from another process. `GetClassName`/`GetWindowText(Length)` read the owner's
+  stored strings without asking the window; `FindWindow(Ex)`, `EnumWindows`, `EnumThreadWindows`,
+  `EnumChildWindows` add other processes' windows after the own (one `XM_LIST` per process; top-level
+  lists only from processes of the same prefix — a second instance in another prefix must not hand
+  its command line to the first). `SetParent`, `SetWindowPos`/`MoveWindow` (`SWP_ASYNCWINDOWPOS`
+  queued), `ShowWindow(Async)`, `EnableWindow` and `SetWindowLong` (not the procedure or instance:
+  `ERROR_ACCESS_DENIED`) on another process's window run on that window's thread (`XM_CALL`);
+  `DestroyWindow` of another process's window fails with `ERROR_ACCESS_DENIED`, as on Windows. The
+  owner of a new parent in another process records its foreign child (`XC_CHILD_ADD`) for
+  `EnumChildWindows`/`FindWindowEx` and destroys it with the parent. Measured (loaded 14-core host,
+  best of runs): cross-process `SendMessage` round trip ~18 us. Not yet: showing an embedded
+  child's pixels in the parent's surface and routing input to it (design: the child's process hands
+  its frames — GDI shm buffers or the dmabufs of the existing presenter channel — to the parent's
+  process, which attaches them to a `wl_subsurface` of its toplevel at the child's rectangle,
+  clipped with `wp_viewport`, and forwards pointer/keyboard events over the rectangle as input
+  messages; xdg-foreign only parents toplevels and cannot embed); screen coordinates of a child
+  whose parent is in another process (its rectangle stays parent-relative); GDI on another
+  process's window.
 - **Monitor identity** (`src/display.cpp`): compositors name outputs after DRM connectors, so
   `/sys/class/drm/card*-<output>/edid` gives the real EDID (no root needed) and the card's PCI
   device the adapter's IDs (names from `pci.ids`). `EnumDisplayDevices`, `QueryDisplayConfig`,
