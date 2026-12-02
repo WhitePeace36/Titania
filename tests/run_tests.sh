@@ -857,6 +857,19 @@ wayland_tests() {  # compositor-label
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
         run_dxvk "d3d11clear vsync off (sync interval 0)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 300 0 ${WL_UNPACED:+unpaced}
+        run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe
+        # the composed window on screen: the swapchain's red, the clipped surface's 60x80 green at 100,50
+        if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+            sd=$(mktemp -d)
+            (cd $T && TITANIA_TEST_HOOKS=1 DCOMP_HOLD=2000 exec ../titania dcomp.exe >"$sd/out" 2>&1) & gp=$!
+            i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q 'DCOMP SHOWN' "$sd/out"; do sleep 0.1; i=$((i+1)); done
+            sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp; rm -f "$sd/out"
+            png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+            if [ -n "$png" ]; then
+                run "DirectComposition on screen (a composition swapchain and a clipped surface)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:100000 00ff00:4800 && echo ok"
+            else skip "DirectComposition on screen" "weston-screenshooter failed"; fi
+            rm -rf "$sd"
+        fi
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "d2d1 (Direct2D on DXVK: geometry, shapes, brushes, bitmaps, paths, strokes, layers, text, DXGI/context/DC/WIC/HWND targets)" "D2D1 OK" env TITANIA_STRICT=1 ../titania d2d1.exe

@@ -377,6 +377,17 @@ void tt_proton_process_init(void)
     if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";
     if (env_on("PROTON_HIDE_INTEL_GPU")) cfg += "dxgi.hideIntelGpu = True;";
+    /* DirectComposition swapchains (IDXGIFactory2::CreateSwapChainForComposition): DXVK makes them only with
+     * this option, as swapchains without a window; dcomp.dll shows what they present (src/dcomp.cpp).
+     * Without it Chromium's software compositor (WebView2, Electron, CEF) fails and restarts its GPU process.
+     * TITANIA_DCOMP=0 leaves DXVK's default (E_NOTIMPL); a DXVK_CONFIG that sets the option itself wins. */
+    {
+        char *old = tt_env_get("DXVK_CONFIG");
+        bool set = old && strstr(old, "enableDummyCompositionSwapchain");
+        free(old);
+        const char *d = getenv("TITANIA_DCOMP");
+        if (!set && !(d && !strcmp(d, "0"))) cfg += "dxgi.enableDummyCompositionSwapchain = True;";
+    }
     if (!cfg.empty()) {
         char *old = tt_env_get("DXVK_CONFIG");
         std::string v = old && *old ? std::string(old) + ";" + cfg : cfg;

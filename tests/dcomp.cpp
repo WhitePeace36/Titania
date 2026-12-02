@@ -1,0 +1,268 @@
+/* DirectComposition (dcomp.dll) through the SDK headers: devices, targets, visual trees, surfaces and
+ * composition swapchains (DXVK's IDXGIFactory2::CreateSwapChainForComposition) shown in a window.
+ *   dcomp.exe            the API and its errors; then (with DXVK) a window: a red composition swapchain as
+ *                        the root's content, a green surface on a child visual at 100,50 clipped to 60x80,
+ *                        presented 60 times; "DCOMP SHOWN" and a hold of DCOMP_HOLD ms (the runner takes a
+ *                        compositor screenshot: 4800 green pixels, the rest of 400x300 red). Prints DCOMP OK. */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <initguid.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
+__CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECK_HR(e, want) do { HRESULT hr_ = (e); if (hr_ != (HRESULT)(want)) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #e, (unsigned long)hr_, (unsigned long)(want)); fails++; } } while (0)
+#define DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED_ ((HRESULT)0x88980800)
+#define DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED_ ((HRESULT)0x88980801)
+#define DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED_ ((HRESULT)0x88980802)
+static const GUID IID_Visual3 = { 0x2775f462, 0xb6c1, 0x4015, { 0xb0, 0xbe, 0xb3, 0xe7, 0xd6, 0xa4, 0x97, 0x6d } };
+
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+static void pump(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    do { MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg); Sleep(5); } while ((LONG)(end - GetTickCount()) > 0);
+}
+static void clear(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *t, float r, float g, float b)
+{
+    ID3D11RenderTargetView *rtv = NULL;
+    CHECK(dev->CreateRenderTargetView(t, NULL, &rtv) == S_OK);
+    float c[4] = { r, g, b, 1 };
+    if (rtv) { ctx->ClearRenderTargetView(rtv, c); rtv->Release(); }
+}
+
+/* the API without a rendering device: what it takes and what it refuses */
+static void test_api(HWND w, HWND w2)
+{
+    IDCompositionDevice *d = NULL;
+    CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), NULL), E_POINTER);
+    CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDXGIDevice), (void **)&d), E_NOINTERFACE);
+    CHECK(d == NULL);
+    CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void **)&d), S_OK);
+    if (!d) return;
+    /* the other faces of one device: the same object for IUnknown; Device4 and later are not there */
+    IDCompositionDesktopDevice *dd = NULL; IDCompositionDevice3 *d3 = NULL; IUnknown *u1 = NULL, *u2 = NULL; IUnknown *d4 = (IUnknown *)1;
+    CHECK_HR(d->QueryInterface(__uuidof(IDCompositionDesktopDevice), (void **)&dd), S_OK);
+    CHECK_HR(d->QueryInterface(__uuidof(IDCompositionDevice3), (void **)&d3), S_OK);
+    CHECK_HR(d->QueryInterface(__uuidof(IDCompositionDevice4), (void **)&d4), E_NOINTERFACE);
+    CHECK(d4 == NULL);
+    CHECK_HR(d->QueryInterface(IID_IUnknown, (void **)&u1), S_OK);
+    if (dd) CHECK_HR(dd->QueryInterface(IID_IUnknown, (void **)&u2), S_OK);
+    CHECK(u1 && u1 == u2);
+    if (u1) u1->Release();
+    if (u2) u2->Release();
+    BOOL valid = FALSE;
+    CHECK_HR(d->CheckDeviceState(&valid), S_OK);
+    CHECK(valid == TRUE);
+    CHECK_HR(d->CheckDeviceState(NULL), E_INVALIDARG);
+    DCOMPOSITION_FRAME_STATISTICS st; memset(&st, 0, sizeof st);
+    CHECK_HR(d->GetFrameStatistics(&st), S_OK);
+    CHECK(st.timeFrequency.QuadPart > 0 && st.currentTime.QuadPart > 0 && st.currentCompositionRate.Numerator > 0 && st.nextEstimatedFrameTime.QuadPart > st.lastFrameTime.QuadPart);
+    CHECK_HR(d->GetFrameStatistics(NULL), E_INVALIDARG);
+
+    /* targets: a window of ours once per topmost/not; not NULL, not a destroyed window */
+    IDCompositionTarget *t = NULL, *t2 = (IDCompositionTarget *)1;
+    CHECK_HR(d->CreateTargetForHwnd(NULL, TRUE, &t2), E_INVALIDARG);
+    CHECK(t2 == NULL);
+    CHECK_HR(d->CreateTargetForHwnd(w, TRUE, NULL), E_INVALIDARG);
+    CHECK_HR(d->CreateTargetForHwnd(w, TRUE, &t), S_OK);
+    CHECK_HR(d->CreateTargetForHwnd(w, TRUE, &t2), DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED_);
+    if (dd) CHECK_HR(dd->CreateTargetForHwnd(w, TRUE, &t2), DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED_);   /* another face, the same window */
+    CHECK_HR(d->CreateTargetForHwnd(w, FALSE, &t2), S_OK);   /* the other layer */
+    if (t2) t2->Release();
+    HWND gone = CreateWindowW(L"STATIC", NULL, WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    DestroyWindow(gone);
+    CHECK_HR(d->CreateTargetForHwnd(gone, TRUE, &t2), E_INVALIDARG);
+
+    /* visuals: trees without loops, one parent, references among the siblings */
+    IDCompositionVisual *a = NULL, *b = NULL, *c = NULL;
+    CHECK_HR(d->CreateVisual(NULL), E_INVALIDARG);
+    CHECK_HR(d->CreateVisual(&a), S_OK); CHECK_HR(d->CreateVisual(&b), S_OK); CHECK_HR(d->CreateVisual(&c), S_OK);
+    if (!a || !b || !c || !t) { fails++; return; }
+    IUnknown *v3 = NULL; IDCompositionVisual2 *v2 = NULL;
+    CHECK_HR(a->QueryInterface(IID_Visual3, (void **)&v3), S_OK);   /* Chromium casts every visual to IDCompositionVisual3 */
+    CHECK_HR(a->QueryInterface(__uuidof(IDCompositionVisual2), (void **)&v2), S_OK);
+    CHECK((void *)v3 == (void *)a && (void *)v2 == (void *)a);
+    if (v3) v3->Release();
+    if (v2) v2->Release();
+    CHECK_HR(a->AddVisual(NULL, FALSE, NULL), E_INVALIDARG);
+    CHECK_HR(a->AddVisual(a, FALSE, NULL), E_INVALIDARG);    /* itself */
+    CHECK_HR(a->AddVisual(b, FALSE, NULL), S_OK);
+    CHECK_HR(c->AddVisual(b, FALSE, NULL), E_INVALIDARG);    /* b has a parent already */
+    CHECK_HR(b->AddVisual(a, FALSE, NULL), E_INVALIDARG);    /* a loop */
+    CHECK_HR(a->AddVisual(c, TRUE, b), S_OK);                /* above b */
+    CHECK_HR(a->AddVisual(c, TRUE, b), E_INVALIDARG);
+    CHECK_HR(a->RemoveVisual(a), E_INVALIDARG);              /* not its child */
+    CHECK_HR(a->RemoveVisual(c), S_OK);
+    CHECK_HR(a->RemoveVisual(c), E_INVALIDARG);
+    CHECK_HR(b->AddVisual(c, FALSE, a), E_INVALIDARG);       /* the reference is no child of b */
+    CHECK_HR(t->SetRoot(b), E_INVALIDARG);                   /* a child cannot be a root */
+    CHECK_HR(t->SetRoot(a), S_OK);
+    CHECK_HR(c->AddVisual(a, FALSE, NULL), E_INVALIDARG);    /* a root cannot be a child */
+    CHECK_HR(t->SetRoot(NULL), S_OK);
+    CHECK_HR(a->RemoveAllVisuals(), S_OK);
+    CHECK_HR(a->RemoveVisual(b), E_INVALIDARG);
+    /* another device's visual */
+    IDCompositionDevice *o = NULL; IDCompositionVisual *ov = NULL;
+    CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void **)&o), S_OK);
+    if (o) { CHECK_HR(o->CreateVisual(&ov), S_OK); }
+    if (ov) { CHECK_HR(a->AddVisual(ov, FALSE, NULL), E_INVALIDARG); CHECK_HR(t->SetRoot(ov), E_INVALIDARG); ov->Release(); }
+    if (o) o->Release();
+    /* content: only surfaces and swapchains */
+    CHECK_HR(a->SetContent((IUnknown *)d), E_INVALIDARG);
+    CHECK_HR(a->SetContent(NULL), S_OK);
+    CHECK_HR(a->SetEffect(NULL), S_OK);
+    /* clips: a rectangle or a clip object of ours */
+    D2D_RECT_F r = { 0, 0, 10, 10 };
+    CHECK_HR(a->SetClip(r), S_OK);
+    IDCompositionRectangleClip *rc = NULL;
+    CHECK_HR(d->CreateRectangleClip(&rc), S_OK);
+    if (rc) { CHECK_HR(rc->SetLeft(5.0f), S_OK); CHECK_HR(rc->SetTopLeftRadiusX(-1.0f), E_INVALIDARG); CHECK_HR(a->SetClip(rc), S_OK); rc->Release(); }
+    CHECK_HR(a->SetClip((IDCompositionClip *)NULL), S_OK);
+    CHECK_HR(a->SetBorderMode((DCOMPOSITION_BORDER_MODE)7), E_INVALIDARG);
+    /* surfaces need a rendering device */
+    IDCompositionSurface *s = (IDCompositionSurface *)1;
+    CHECK_HR(d->CreateSurface(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
+    CHECK(s == NULL);
+    /* not implemented, honestly: transforms and animations as objects */
+    IDCompositionTranslateTransform *tr = (IDCompositionTranslateTransform *)1;
+    CHECK_HR(d->CreateTranslateTransform(&tr), E_NOTIMPL);
+    CHECK(tr == NULL);
+    CHECK_HR(d->Commit(), S_OK);   /* nothing to show */
+    a->Release(); b->Release(); c->Release(); t->Release();
+    if (d3) d3->Release();
+    if (dd) dd->Release();
+    d->Release();
+    (void)w2;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"dcomptest";
+    RegisterClassW(&wc);
+    RECT rr = { 0, 0, 400, 300 }; AdjustWindowRect(&rr, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND w = CreateWindowW(L"dcomptest", L"DirectComposition", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, rr.right - rr.left, rr.bottom - rr.top, NULL, NULL, wc.hInstance, NULL);
+    HWND w2 = CreateWindowW(L"dcomptest", L"other", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(w && w2);
+    pump(200);
+    test_api(w, w2);
+
+    /* with a D3D11 device (DXVK) */
+    ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
+    if (FAILED(hr)) { printf("DCOMP SKIP: no D3D11 device (%#lx): set TITANIA_DLL_PATH to DXVK\n", hr); return fails ? 1 : 0; }
+    IDXGIDevice *xd = NULL; IDXGIAdapter *ad = NULL; IDXGIFactory2 *fac = NULL;
+    dev->QueryInterface(__uuidof(IDXGIDevice), (void **)&xd);
+    if (xd) xd->GetAdapter(&ad);
+    if (ad) ad->GetParent(__uuidof(IDXGIFactory2), (void **)&fac);
+    CHECK(xd && ad && fac);
+    if (!fac) return 1;
+    IDCompositionDesktopDevice *d = NULL;
+    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
+    IDCompositionDevice *d1 = NULL;
+    CHECK_HR(DCompositionCreateDevice3((IUnknown *)ctx, __uuidof(IDCompositionDevice), (void **)&d1), E_INVALIDARG);   /* not a rendering device */
+    CHECK(d1 == NULL);
+    if (!d) return 1;
+    /* the composition swapchain: DXVK makes it (Titania turns DXVK's option on), presenting to no window */
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = 400; sd.Height = 300; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2; sd.Scaling = DXGI_SCALING_STRETCH; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    IDXGISwapChain1 *sc = NULL;
+    CHECK_HR(fac->CreateSwapChainForComposition(dev, &sd, NULL, &sc), S_OK);
+    if (!sc) { printf("%d failures\n", fails + 1); return 1; }
+    void *vptr = *(void **)sc;
+    IDCompositionTarget *t = NULL; IDCompositionVisual2 *root = NULL, *kid = NULL;
+    CHECK_HR(d->CreateTargetForHwnd(w, TRUE, &t), S_OK);
+    CHECK_HR(d->CreateVisual(&root), S_OK); CHECK_HR(d->CreateVisual(&kid), S_OK);
+    if (!t || !root || !kid) return 1;
+    /* a surface: drawn between BeginDraw and EndDraw */
+    IDCompositionSurface *s = NULL;
+    CHECK_HR(d->CreateSurface(0, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
+    CHECK_HR(d->CreateSurface(120, 80, DXGI_FORMAT_R8G8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
+    CHECK_HR(d->CreateSurface(120, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_STRAIGHT, &s), E_INVALIDARG);
+    CHECK_HR(d->CreateSurface(120, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), S_OK);
+    if (!s) return 1;
+    IDCompositionVirtualSurface *vs = (IDCompositionVirtualSurface *)1;
+    CHECK_HR(s->QueryInterface(__uuidof(IDCompositionVirtualSurface), (void **)&vs), E_NOINTERFACE);   /* not a virtual one */
+    ID3D11Texture2D *tex = NULL; POINT off = { -1, -1 };
+    CHECK_HR(s->EndDraw(), DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED_);
+    RECT bad = { 0, 0, 121, 80 };
+    CHECK_HR(s->BeginDraw(&bad, __uuidof(ID3D11Texture2D), (void **)&tex, &off), E_INVALIDARG);
+    CHECK_HR(s->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, NULL), E_INVALIDARG);
+    RECT part = { 10, 20, 30, 40 };
+    CHECK_HR(s->BeginDraw(&part, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+    CHECK(tex && off.x == 10 && off.y == 20);
+    ID3D11Texture2D *tex2 = NULL;
+    CHECK_HR(s->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex2, &off), DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED_);
+    CHECK_HR(s->EndDraw(), S_OK);
+    if (tex) tex->Release();
+    tex = NULL;
+    CHECK_HR(s->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+    CHECK(tex && off.x == 0 && off.y == 0);
+    if (tex) { clear(dev, ctx, tex, 0, 1, 0); tex->Release(); }
+    CHECK_HR(s->EndDraw(), S_OK);
+    /* a virtual surface grows and keeps its pixels */
+    IDCompositionVirtualSurface *v = NULL;
+    CHECK_HR(d->CreateVirtualSurface(0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &v), S_OK);
+    if (v) {
+        CHECK_HR(v->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), E_INVALIDARG);   /* no pixels yet */
+        CHECK_HR(v->Resize(64, 64), S_OK);
+        CHECK_HR(v->Resize(20000, 64), E_INVALIDARG);
+        CHECK_HR(v->Trim(NULL, 0), S_OK);
+        CHECK_HR(v->Trim(NULL, 1), E_INVALIDARG);
+        v->Release();
+    }
+
+    /* the tree: the swapchain fills the window, the surface sits at 100,50 clipped to 60x80 */
+    CHECK_HR(root->SetContent(sc), S_OK);
+    CHECK(*(void **)sc != vptr);   /* its presents come through dcomp now */
+    CHECK_HR(kid->SetContent(s), S_OK);
+    CHECK_HR(kid->SetOffsetX(100.0f), S_OK); CHECK_HR(kid->SetOffsetY(50.0f), S_OK);
+    D2D_RECT_F clip = { 0, 0, 60, 80 };
+    CHECK_HR(kid->SetClip(clip), S_OK);
+    CHECK_HR(root->AddVisual(kid, FALSE, NULL), S_OK);
+    CHECK_HR(t->SetRoot(root), S_OK);
+    long long (WINAPI *hook)(void) = (long long (WINAPI *)(void))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
+    long long before = hook ? hook() : -1;
+    CHECK_HR(d->Commit(), S_OK);
+    ID3D11Texture2D *bb = NULL;
+    CHECK_HR(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&bb), S_OK);
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    int frames = 0;
+    for (; frames < 60 && bb; frames++) {
+        clear(dev, ctx, bb, 1, 0, 0);
+        DXGI_PRESENT_PARAMETERS pp = {};
+        hr = sc->Present1(1, 0, &pp);
+        if (FAILED(hr)) { printf("Present1 %#lx\n", hr); fails++; break; }
+        MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    QueryPerformanceCounter(&t1);
+    double secs = (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart;
+    long long after = hook ? hook() : -1;
+    printf("presented %d frames in %.2fs (%.1f fps), %lld composed\n", frames, secs, frames / secs, after - before);
+    if (hook && hook() >= 0) CHECK(after - before >= frames);   /* the Commit and every present composed the window */
+    CHECK(frames / secs < 360.0);   /* paced: the window's swapchain presents with the same interval */
+    const char *hold = getenv("DCOMP_HOLD");
+    if (hold) { printf("DCOMP SHOWN\n"); pump((DWORD)atoi(hold)); }
+    /* the swapchain is no visual's content any more: its own vtable again, and it presents as before */
+    CHECK_HR(root->SetContent(NULL), S_OK);
+    CHECK(*(void **)sc == vptr);
+    CHECK_HR(sc->Present(0, 0), S_OK);
+    if (bb) bb->Release();
+    /* objects released in any order */
+    CHECK_HR(root->SetContent(sc), S_OK);
+    t->Release(); root->Release(); kid->Release(); s->Release();
+    CHECK(*(void **)sc == vptr);   /* the tree went: the hook went with it */
+    sc->Release(); d->Release();
+    fac->Release(); ad->Release(); xd->Release(); ctx->Release(); dev->Release();
+    DestroyWindow(w); DestroyWindow(w2);
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("DCOMP OK\n");
+    return 0;
+}

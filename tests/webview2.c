@@ -9,6 +9,8 @@
  *                          Navigate to a data: URL whose script sets the title, ExecuteScript on
  *                          NavigationCompleted, the JSON result back; the start-up times on the way.
  *                          Prints WEBVIEW2 OK.
+ *   webview2.exe show <ms> the same with a page of one solid colour (#00c080) that stays on screen <ms> after the
+ *                          script result ("WEBVIEW2 SHOWN": the runner takes a compositor screenshot then)
  * The interfaces are declared here by their vtable slots (WebView2.h of SDK 1.0.4370.26: the slot
  * numbers below were checked against it); only the methods the test calls have prototypes. */
 #include <stdio.h>
@@ -42,6 +44,7 @@ static void *env, *ctl, *wv;
 static LARGE_INTEGER t0, freq;
 static int done;
 static WCHAR result[256];
+static int hold_ms;   /* show mode */
 static double ms(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (t.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart; }
 
 /* a handler: one object per interface, statically allocated, Invoke given by the instance */
@@ -61,6 +64,7 @@ static HRESULT WINAPI script_done(Handler *h, HRESULT hr, const WCHAR *json)
     printf("script result after %.0f ms: hr 0x%08lx %ls\n", ms(), hr, json ? json : L"(null)");
     CHECK(hr == S_OK);
     if (json) lstrcpynW(result, json, 256);
+    if (hold_ms) { printf("WEBVIEW2 SHOWN\n"); SetTimer(win, 2, (UINT)hold_ms, NULL); return S_OK; }
     finish();
     return S_OK;
 }
@@ -112,7 +116,8 @@ static HRESULT WINAPI ctl_done(Handler *h, HRESULT hr, void *c)
     INT64 tok;
     CHECK(VCALL(wv, WV_ADD_NAVCOMPLETED, HRESULT (WINAPI *)(void *, void *, INT64 *), &nav_h, &tok) == S_OK);
     CHECK(VCALL(wv, WV_ADD_PROCESSFAILED, HRESULT (WINAPI *)(void *, void *, INT64 *), &failed_h, &tok) == S_OK);
-    hr = VCALL(wv, WV_NAVIGATE, HRESULT (WINAPI *)(void *, const WCHAR *), L"data:text/html,<title>wv2</title><p id=x>Titania</p>");
+    hr = VCALL(wv, WV_NAVIGATE, HRESULT (WINAPI *)(void *, const WCHAR *), hold_ms ? L"data:text/html,<html><head><title>wv2</title></head><body style='margin:0;background:%2300c080'></body></html>"
+                                                                                  : L"data:text/html,<title>wv2</title><p id=x>Titania</p>");
     CHECK(hr == S_OK);
     if (hr != S_OK) finish();
     return S_OK;
@@ -139,6 +144,7 @@ static Handler env_h = { env_vt, &IID_EnvCompleted };
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_TIMER && w == 2) { KillTimer(h, 2); finish(); return 0; }   /* show mode: shown long enough */
     if (m == WM_TIMER) { printf("FAIL: no result after %.0f ms\n", ms()); fails++; DestroyWindow(h); return 0; }
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(h, m, w, l);
@@ -157,6 +163,7 @@ int main(int argc, char **argv)
         return 0;
     }
     QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&t0);
+    if (argc > 2 && !strcmp(argv[1], "show")) hold_ms = atoi(argv[2]);
     HMODULE lib = LoadLibraryW(L"WebView2Loader.dll");
     if (!lib) { printf("WEBVIEW2 SKIP: no WebView2Loader.dll next to the program (error %lu)\n", GetLastError()); return 0; }
     create_env_t create = (create_env_t)GetProcAddress(lib, "CreateCoreWebView2EnvironmentWithOptions");
@@ -188,7 +195,7 @@ int main(int argc, char **argv)
     WNDCLASSW wc = { 0 };
     wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"wv2test";
     RegisterClassW(&wc);
-    win = CreateWindowW(L"wv2test", L"WebView2 test", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, NULL, NULL, wc.hInstance, NULL);
+    win = CreateWindowW(L"wv2test", L"WebView2 test", WS_OVERLAPPEDWINDOW, 0, 0, hold_ms ? 800 : 640, hold_ms ? 600 : 480, NULL, NULL, wc.hInstance, NULL);
     CHECK(win != NULL);
     ShowWindow(win, SW_SHOW);
     SetTimer(win, 1, 90000, NULL);

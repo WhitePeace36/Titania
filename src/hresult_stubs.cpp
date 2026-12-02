@@ -18,19 +18,6 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     if (out) *out = NULL;
     return E_NOTIMPL_;
 }
-/* dcomp: DirectComposition. Swapchains present directly to the HWND (Wayland subsurface), so
- * there is no composition tree; Godot's D3D12 renderer only needs the DLL to load. Chromium takes
- * the failure as "no DirectComposition" and presents with a plain swap chain on the browser's window
- * (from its GPU process: xwindow.cpp), as on Windows 7. */
-static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID *iid, void **out)
-{
-    (void)dxgi_device; (void)iid;
-    if (out) *out = NULL;
-    return E_NOTIMPL_;
-}
-
-TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositionCreateDevice2", (void *)tt_DCompositionCreateDevice },
-    { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
 TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow))
 /* structured storage (compound files) is not implemented */
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD r, void **out) { (void)lb; (void)mode; (void)r; if (out) *out = NULL; return E_NOTIMPL; }
