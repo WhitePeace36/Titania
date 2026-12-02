@@ -176,9 +176,22 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  *     focus when P's toplevel was deactivated: it gets it back on activation).
  * Swapchains on E (vulkan.cpp) use the presenter channel to P's process with E's HWND: their frames go
  * to the same subsurface (and GDI frames are held back while one presents there). */
+/* Nested children (topic 107): a window W of a third process C whose parent is a window H of E's process
+ * (E itself, or a descendant of E) is composed by P's process too, which owns the whole surface tree. C asks
+ * E's process for the channel as usual (HB_WINEMBED); E's process, whose H is embedded elsewhere, does not
+ * serve it but asks P's process for a channel for W on C's behalf (HB_WINEMBED with flags 2 and E as the
+ * "via": E's process vouches that W is a child of H; P's process checks that E is embedded there by that
+ * process) and answers C with that connection (the broker's reply fd). C's channel then goes straight to
+ * P's process: frames, input and swapchains never pass through E's process. Its XE_GEOM is relative to
+ * H's client origin; E's process tells P's where H's client area is inside E and how it is clipped by H's
+ * ancestors up to E (XE_SUBCLIENT on E's channel: id H, flags visible, offset/stride H's client origin
+ * relative to E's window origin, w/h its size, modifier/point the clip (left|top<<32, right|bottom<<32),
+ * relative to E's window origin). W is shown above E, clipped to E's visible part and the clip: E's process
+ * gains nothing over W it does not already have over E. Depth (W's own children, ...) up to XEMBED_DEPTH. */
 enum { XPB_SHM = 1u << 31 };   /* XP_BUFFER.flags */
 enum { XE_GEOM = 16, XE_CURSOR = 17, XE_FOCUS = 18, XE_CAPTURE = 19, XE_ORIGIN = 20, XE_MOUSE = 21, XE_LEAVE = 22, XE_KEY = 23, XE_KILLFOCUS = 24, XE_EXPOSE = 25,
-       XE_SHMBUF = 26, XE_FOCUSIN = 27 };
+       XE_SHMBUF = 26, XE_FOCUSIN = 27, XE_SUBCLIENT = 28 };
+enum { XEMBED_DEPTH = 8, XEMBED_MAX_SUBS = 64 };   /* nesting levels below a root embed; XE_SUBCLIENT windows per embed */
 /* E's process (user32.cpp, gdi.cpp): E's parent, place or visibility changed (parent: a window of another
  * process, else the channel closes); E's GDI frame (false: E is not embedded); the screen origin of a
  * foreign parent's client area (false: unknown); the pointer/keyboard state to pass on */
@@ -203,7 +216,20 @@ void tt_wl_set_cursor_shape(int idc);
 bool tt_wl_syncobj_available(void);   /* linux-drm-syncobj-v1 and linux-dmabuf are there */
 void tt_gdi_embed_reflush(HWND e);         /* gdi.cpp: present what is still pending (a buffer came back) */
 /* P's process: an embed channel (hbroker.cpp) */
-bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer);
+/* via 0: peer's window child into our window parent; via != 0: peer's embedded window via (embedded here)
+ * vouches for child (another process's) under its window parent (nested). sock -1: only whether it may;
+ * then *redirect (non-NULL) may come back as a channel to the process that composes our window parent
+ * (it is embedded there itself): the peer gets that connection instead of ours. */
+bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via = 0, int *redirect = NULL);
+int  tt_hbroker_window_embed_via(pid_t pid, uint32_t child, uint32_t parent, uint32_t via);   /* hbroker.cpp */
+/* E's process: a channel for another process's child of our window h (under our embedded root), from
+ * root's host; -1: not possible. h's client area is reported on root's channel from now on. */
+int  tt_xembed_redirect(HWND child, HWND h, HWND root);
+void tt_xembed_subhosts_sync(void);       /* E's process: windows moved: XE_SUBCLIENT where it changed */
+HWND tt_user_embed_root(HWND h);          /* user32.cpp: our embedded window h is under (h itself), NULL: none */
+/* user32.cpp: h's client area relative to root's window origin, clipped by the client areas of h and its
+ * ancestors up to root; visible: h and its ancestors below root are. false: h is gone or not under root. */
+bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *visible);
 bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);   /* tt_xwin_info of an embedded child (its swapchains) */
 /* P's process (user32.cpp): where the child goes on the toplevel's surface. rel: E's window rectangle
  * relative to P's client origin. top: the toplevel (its surface); pos: E's rectangle in surface pixels;
@@ -229,7 +255,8 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4]);
 /* test hook (the child's side): an embed channel for child into parent that sends what a crafted
  * process would (what: 1-4 an XP_BUFFER with a memfd the compositor cannot map writable: write-sealed,
  * future-write-sealed, read-only, hugetlb; 5 XE_FOCUS before any XE_GEOM; 6 XE_CAPTURE without the
- * pointer; 7 a buffer asked for and drawn into; 8: channels until refused). Returns >= 0 (what it saw:
+ * pointer; 7 a buffer asked for and drawn into; 8: channels until refused; 11: a nested request to process out[3]
+ * for child under parent, vouched for by our embedded window out[2]: 1 taken, 0 refused). Returns >= 0 (what it saw:
  * 1 XE_KILLFOCUS came, for 7 the pixel, for 8 the count), -1 failure. */
 int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4]);
 
@@ -239,10 +266,10 @@ struct tt_wl_embed *tt_wl_embed_create(void);
 void tt_wl_embed_destroy(struct tt_wl_embed *e);
 /* placed on top's surface (pos/vis as tt_user_embed_geometry); true: visible but nothing attached (a
  * frame is needed: XE_EXPOSE) */
-bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis);
+bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis, struct tt_wl_embed *above = NULL);   /* above: kept stacked above it (nested) */
 /* true: placing it again on top would change something although pos and vis did not (top's surface was
  * replaced or destroyed, the surface scale changed) */
-bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top);
+bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed *above = NULL);
 unsigned tt_wl_embed_reshown(struct tt_wl_embed *e);
 bool tt_wl_embed_placed(struct tt_wl_embed *e);   /* placed on a shown toplevel surface that is no popup */   /* test hook: swapchain frames kept through a hide and shown again */
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f);

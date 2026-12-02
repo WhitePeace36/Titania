@@ -844,6 +844,12 @@ struct embed {
     HWND refocus = NULL;         /* had the focus when its toplevel was deactivated: gets it back on activation */
     bool deact_kill = false;     /* XE_KILLFOCUS for a deactivation went out: its XE_FOCUS 0 keeps refocus */
     uint64_t reparked = 0;       /* held or parked swapchain frames committed when it was shown again (test hook) */
+    /* nested (topic 107): the embed whose process vouched for this child (its window `parent` is under that
+     * embed's child), the depth below the root embed (0: a root, parent is ours) */
+    embed *outer = NULL;
+    int depth = 0;
+    /* windows of this embed's process under its child that host nested children: XE_SUBCLIENT as it came */
+    std::vector<tt_xp_msg> subs;
 };
 /* live ones (dead records leave the list, the structs stay: channels name them) */
 std::vector<embed *> embeds;
@@ -851,6 +857,8 @@ int nembeds;   /* live ones, read without the lock */
 embed *hover, *grab, *kbd;   /* the pointer is over it / a button went down over it / it has the keyboard focus */
 embed *cursor_by;            /* its cursor shape is shown (the pointer is over it): P's goes back when it leaves */
 bool cursor_reapply;         /* the pointer left cursor_by: tt_user_cursor_reapply once the lock is let go */
+/* the root embed of a nested one (its parent is our window), under tt_wl_lock */
+embed *root_of(embed *e) { for (int d = 0; e->outer && d <= XEMBED_DEPTH; d++) e = e->outer; return e; }
 void embed_forget(embed *e, struct wl_buffer *b)
 {
     tt_wl_embed_forget(e->surf, b);
@@ -893,24 +901,55 @@ void embed_post(embed *e, uint32_t op, uint32_t id, int32_t x, int32_t y, uint32
     tt_xp_msg m = {}; m.op = op; m.id = id; m.offset = (uint32_t)x; m.stride = (uint32_t)y; m.flags = flags; m.modifier = a; m.point = b; m.stamp = d;
     post(e->ctl, m);
 }
-/* the child's place and clip from the parent's window tree (user32: the window lock, so not under ours) */
-void relayout_one(embed *e)
+/* a nested child's place (topic 107): from its outer embed's and the client area of the outer process's
+ * window it is under (XE_SUBCLIENT), clipped to what of the outer embed is visible. Under tt_wl_lock;
+ * false: the outer one is gone or was never placed. */
+bool nested_geometry(embed *e, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input)
+{
+    embed *o = e->outer;
+    if (!o || o->dead || !o->placed_once) return false;
+    const tt_xp_msg *sub = NULL;
+    for (const tt_xp_msg &m : o->subs) if (m.id == (uint32_t)(uintptr_t)e->parent) sub = &m;
+    *top = o->top; *input = o->input;
+    LONG ox = o->pos.left, oy = o->pos.top;   /* the outer child's window origin on the toplevel's surface */
+    LONG cx = sub ? (int32_t)sub->offset : 0, cy = sub ? (int32_t)sub->stride : 0;
+    LONG w = e->rel.right - e->rel.left, h = e->rel.bottom - e->rel.top;
+    *pos = { ox + cx + e->rel.left, oy + cy + e->rel.top, ox + cx + e->rel.left + w, oy + cy + e->rel.top + h };
+    *origin = { o->origin.x + o->rel.left + cx, o->origin.y + o->rel.top + cy };   /* the client origin of its parent on the screen */
+    *vis = {};
+    if (!sub || !sub->flags || !e->visible || !o->shows) return true;
+    RECT c = { ox + o->vis.left, oy + o->vis.top, ox + o->vis.right, oy + o->vis.bottom };
+    LONG kl = (int32_t)(uint32_t)sub->modifier, kt = (int32_t)(uint32_t)(sub->modifier >> 32), kr = (int32_t)(uint32_t)sub->point, kb = (int32_t)(uint32_t)(sub->point >> 32);
+    c.left = std::max(c.left, std::max(ox + kl, pos->left)); c.top = std::max(c.top, std::max(oy + kt, pos->top));
+    c.right = std::min(c.right, std::min(ox + kr, pos->right)); c.bottom = std::min(c.bottom, std::min(oy + kb, pos->bottom));
+    if (c.right > c.left && c.bottom > c.top) *vis = { c.left - pos->left, c.top - pos->top, c.right - pos->left, c.bottom - pos->top };
+    return true;
+}
+/* the child's place and clip from the parent's window tree (user32: the window lock, so not under ours),
+ * then the nested children under it (topic 107: theirs follow from it) */
+void relayout_one(embed *e, int level = 0)
 {
     tt_wl_lock();
-    bool dead = e->dead; HWND parent = e->parent; RECT rel = e->rel; bool visible = e->visible;
+    bool dead = e->dead; HWND parent = e->parent; RECT rel = e->rel; bool visible = e->visible; bool nested = e->outer != NULL;
     tt_wl_unlock();
     if (dead) return;
     HWND top = NULL; RECT pos = {}, vis = {}; POINT origin = {}; bool input = false;
-    bool ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input);
+    bool ok;
+    if (nested) { tt_wl_lock(); ok = nested_geometry(e, &top, &pos, &vis, &origin, &input); tt_wl_unlock(); }
+    else ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input);
     tt_window *tw = ok ? tt_window_get(top) : NULL;
+    std::vector<embed *> inner;
     tt_wl_lock();
     if (!e->dead) {
+        if (nested) rel = e->rel;
+        struct tt_wl_embed *above = nested && e->outer && !e->outer->dead ? e->outer->surf : NULL;   /* stacked above the outer child */
         /* nothing moved: no commits (this runs after every SetWindowPos of the process); a toplevel surface
-         * replaced or destroyed, or another scale, is a change (review 104b M4, L3) */
+         * replaced or destroyed, or another scale, is a change (review 104b M4, L3), and so is an outer
+         * child whose subsurface was made anew (a nested one would be under it) */
         bool same = e->placed_once && e->top == top && !memcmp(&e->pos, &pos, sizeof pos) && !memcmp(&e->vis, &vis, sizeof vis)
-                    && !tt_wl_embed_stale(e->surf, tw);
-        e->top = top; e->pos = pos; e->vis = vis; e->placed_once = true;
-        bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis);
+                    && !tt_wl_embed_stale(e->surf, tw, above);
+        e->top = top; e->pos = pos; e->vis = vis; e->placed_once = ok;
+        bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis, above);
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
         e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown toplevel that is no popup (review 104b R4) */
         e->shows = shows;
@@ -928,8 +967,10 @@ void relayout_one(embed *e)
             embed_post(e, XE_ORIGIN, 0, origin.x, origin.y);
         }
         if (need) embed_post(e, XE_EXPOSE, 0, 0, 0);
+        if (level < XEMBED_DEPTH) for (embed *x : embeds) if (x->outer == e && !x->dead) inner.push_back(x);
     }
     tt_wl_unlock();
+    for (embed *x : inner) relayout_one(x, level + 1);
 }
 /* the pointer left the child whose cursor shape was shown: ours again (not under tt_wl_lock) */
 void reapply_cursor(void)
@@ -948,6 +989,8 @@ void embed_end(embed *e)
     if (kbd == e) kbd = NULL;
     if (cursor_by == e) { cursor_by = NULL; cursor_reapply = true; }
     embeds.erase(std::remove(embeds.begin(), embeds.end(), e), embeds.end());   /* review 104b M5: nothing scans dead ones */
+    /* nested children it vouched for go with it (topic 107): their channels close, their processes see it */
+    for (embed *x : embeds) if (x->outer == e && x->ctl) x->ctl->broken = true;
     struct tt_wl_embed *s = e->surf;
     e->surf = NULL; e->last = NULL;
     tt_wl_unlock();
@@ -1010,8 +1053,8 @@ tt_window *chan_window(channel *c)
 bool chan_alive(channel *c)
 {
     if (!c->e) return tt_window_get(c->hwnd) != NULL;
-    tt_wl_lock(); bool dead = c->e->dead; tt_wl_unlock();
-    return !dead && tt_window_get(c->e->parent) != NULL;   /* the parent went: the child's process sees the channel close */
+    tt_wl_lock(); bool dead = c->e->dead; HWND p = root_of(c->e)->parent; tt_wl_unlock();
+    return !dead && tt_window_get(p) != NULL;   /* the parent (of the root embed) went: the child's process sees the channel close */
 }
 /* the control messages of an embedded child's process; true: handled */
 bool embed_message(channel *c, const tt_xp_msg &m)
@@ -1053,8 +1096,9 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         else if (kbd == e) { kbd = NULL; e->focus = false; e->focus_pending = false; }
         /* the child gave the focus up by itself (not the answer to our deactivation): nothing to give back */
         if (!m.id) { if (e->deact_kill) e->deact_kill = false; else e->refocus = NULL; }
+        HWND hp = root_of(e)->parent;   /* our window the (nested) child is under */
         tt_wl_unlock();
-        int ok = take ? tt_user_xembed_focus_changed(e->parent, f) : 0;
+        int ok = take ? tt_user_xembed_focus_changed(hp, f) : 0;
         tt_wl_lock();
         e->focus_pending = false;
         if (take && ok <= 0) { if (kbd == e) kbd = NULL; e->focus = false; }
@@ -1064,7 +1108,30 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         if (take && ok < 0) e->refocus = f;
         else if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
         tt_wl_unlock();
-        if ((!m.id || ok <= 0) && was) tt_user_xembed_focus_changed(e->parent, NULL);
+        if ((!m.id || ok <= 0) && was) tt_user_xembed_focus_changed(hp, NULL);
+        return true;
+    }
+    case XE_SUBCLIENT: {   /* topic 107: a window of the child's process that hosts nested children; capped as XE_GEOM */
+        auto cap = [](uint32_t v) { return (uint32_t)std::max(-(1 << 20), std::min(1 << 20, (int32_t)v)); };
+        tt_xp_msg n = m;
+        n.offset = cap(m.offset); n.stride = cap(m.stride); n.w = std::min(m.w, 0x7FFFu); n.h = std::min(m.h, 0x7FFFu);
+        n.modifier = cap((uint32_t)m.modifier) | (uint64_t)cap((uint32_t)(m.modifier >> 32)) << 32;
+        n.point = cap((uint32_t)m.point) | (uint64_t)cap((uint32_t)(m.point >> 32)) << 32;
+        n.flags = m.flags ? 1 : 0;
+        bool gone = !m.flags && !m.w && !m.h;   /* the window is gone */
+        tt_wl_lock();
+        bool known = false;
+        for (size_t i = 0; i < e->subs.size(); i++) {
+            if (e->subs[i].id != n.id) continue;
+            known = true;
+            if (gone) e->subs.erase(e->subs.begin() + (long)i); else e->subs[i] = n;
+            break;
+        }
+        if (!known && !gone && e->subs.size() < XEMBED_MAX_SUBS) e->subs.push_back(n);
+        std::vector<embed *> inner;
+        for (embed *x : embeds) if (x->outer == e && !x->dead) inner.push_back(x);
+        tt_wl_unlock();
+        for (embed *x : inner) relayout_one(x, e->depth + 1);
         return true;
     }
     case XE_CAPTURE:   /* only while the pointer is over it or a button went down there (review 104b M1) */
@@ -1420,25 +1487,55 @@ bool tt_xembed_serve_info(uint32_t child, void *out, size_t n)
     return true;
 }
 /* hbroker.cpp, listener thread: the process of `child` embeds it in our window `parent` (sock -1: only
- * whether it may; the broker answers before the channel starts talking) */
-bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer)
+ * whether it may; the broker answers before the channel starts talking). Nested (topic 107, via != 0):
+ * peer's window via is embedded here (by peer) and vouches for another process's child under peer's
+ * window parent. */
+bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect)
 {
     HWND ch = (HWND)(uintptr_t)child, ph = (HWND)(uintptr_t)parent;
-    /* only the child's own process, and only into a window of ours (a stale or foreign handle: refused) */
-    if (!tt_window_get(ph) || tt_xwin_owner(ch, NULL) != peer) return false;
-    {   /* review 104b M5: each costs a thread and a surface here */
+    embed *outer = NULL;
+    pid_t owner = peer;
+    if (via) {
+        /* only for a child under a window of the vouching process, by the process that embedded `via` here,
+         * for a window of a live third process (never one of ours), at most XEMBED_DEPTH levels deep */
+        outer = embed_of((HWND)(uintptr_t)via);
+        owner = tt_xwin_owner(ch, NULL);
+        tt_wl_lock();
+        bool ok = outer && outer->pid == peer && outer->depth + 1 <= XEMBED_DEPTH && owner > 0 && owner != getpid();
+        tt_wl_unlock();
+        if (!ok || tt_window_get(ph) || tt_xwin_owner(ph, NULL) != peer) {
+            TT_TRACE("process %d: nested child %p under %p via %p refused\n", (int)peer, ch, ph, (HWND)(uintptr_t)via);
+            return false;
+        }
+    } else {
+        /* only the child's own process, and only into a window of ours (a stale or foreign handle: refused) */
+        if (!tt_window_get(ph) || tt_xwin_owner(ch, NULL) != peer) return false;
+        /* our window is itself embedded in another process's: that one composes the child (topic 107) */
+        if (sock < 0 && redirect) {
+            HWND root = tt_user_embed_root(ph);
+            if (root) {
+                int fd = tt_xembed_redirect(ch, ph, root);
+                if (fd < 0) { TT_TRACE("window %p: the process composing %p does not take child %p of process %d\n", ph, root, ch, (int)peer); return false; }
+                *redirect = fd;
+                return true;
+            }
+        }
+    }
+    {   /* review 104b M5: each costs a thread and a surface here (counted per process whose window it is) */
         int mine = 0, all = 0;
         tt_wl_lock();
-        for (embed *x : embeds) if (!x->dead && !(x->child == ch && x->ctl)) { all++; mine += x->pid == peer; }
+        for (embed *x : embeds) if (!x->dead && !(x->child == ch && x->ctl)) { all++; mine += x->pid == owner; }
         tt_wl_unlock();
-        if (mine >= XEMBED_MAX_PEER || all >= XEMBED_MAX) { TT_TRACE("window %p: process %d has too many embedded children here\n", ph, (int)peer); return false; }
+        if (mine >= XEMBED_MAX_PEER || all >= XEMBED_MAX) { TT_TRACE("window %p: process %d has too many embedded children here\n", ph, (int)owner); return false; }
     }
     if (sock < 0) return true;
     struct tt_wl_embed *s = tt_wl_embed_create();   /* NULL without a compositor: placement, input and coordinates still work */
-    embed *e = new embed{ ch, ph, peer, s, NULL, {}, false, NULL, {}, {}, {}, {}, false, 0, false, false, false, false, NULL, 0, 0 };
+    embed *e = new embed{ ch, ph, owner, s, NULL, {}, false, NULL, {}, {}, {}, {}, false, 0, false, false, false, false, NULL, 0, 0 };
     channel *c = new channel{ sock, ch, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
     c->e = e; c->ctl = true; e->ctl = c;
     tt_wl_lock();
+    if (via && (!outer || outer->dead)) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
+    e->outer = outer; e->depth = outer ? outer->depth + 1 : 0;
     for (embed *x : embeds) if (x->child == ch && !x->dead && x->ctl) x->ctl->broken = true;   /* a new channel replaces an old one */
     embeds.push_back(e);
     __atomic_add_fetch(&nembeds, 1, __ATOMIC_RELAXED);
@@ -1449,10 +1546,11 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer)
 
 void tt_xembed_relayout(void)
 {
+    tt_xembed_subhosts_sync();   /* windows of ours that host nested children elsewhere (topic 107) */
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return;
     std::vector<embed *> v;
     tt_wl_lock();
-    for (embed *e : embeds) if (!e->dead) v.push_back(e);
+    for (embed *e : embeds) if (!e->dead && !e->outer) v.push_back(e);   /* the nested ones follow their outer one */
     tt_wl_unlock();
     for (embed *e : v) relayout_one(e);
 }
@@ -1476,7 +1574,8 @@ bool tt_xembed_route_mouse(HWND top, POINT pt, UINT msg, WPARAM wp, bool capture
     if (!t && grab && !grab->dead && grab->top == top) t = grab;
     if (!t && !captured_here)
         for (embed *e : embeds)
-            if (e->input && e->top == top && pt.x >= e->hit.left && pt.x < e->hit.right && pt.y >= e->hit.top && pt.y < e->hit.bottom) t = e;
+            if (e->input && e->top == top && pt.x >= e->hit.left && pt.x < e->hit.right && pt.y >= e->hit.top && pt.y < e->hit.bottom
+                && (!t || e->depth >= t->depth)) t = e;   /* a nested child over its outer one (topic 107) */
     if (hover && hover != t) {
         embed_post(hover, XE_LEAVE, 0, 0, 0);
         if (cursor_by == hover) { cursor_by = NULL; cursor_reapply = true; }   /* review 104b M2: its shape stayed on our windows */

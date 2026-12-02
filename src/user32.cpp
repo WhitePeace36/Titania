@@ -7893,6 +7893,36 @@ static void embed_sync(tt_window *w)
     if (!foreign_parent && !tt_xembed_host(w->hwnd)) return;
     tt_xembed_update(w->hwnd, foreign_parent ? w->parent : NULL, w->rect, w->visible && !w->no_redraw);
 }
+HWND tt_user_embed_root(HWND h)
+{
+    tt::ScopedLock l(win_lock);
+    tt_window *w = tt_window_get(h);
+    return w && !w->destroyed ? embed_root(w) : NULL;
+}
+/* E's process (topic 107): where h's client area is inside root (our embedded window), for the process
+ * that composes root and children of other processes under h */
+bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *visible)
+{
+    tt::ScopedLock l(win_lock);
+    tt_window *w = tt_window_get(h), *r = tt_window_get(root);
+    if (!w || !r || w->destroyed || r->destroyed || embed_root(w) != root) return false;
+    LONG rx, ry; client_origin(r, &rx, &ry);
+    rx -= r->client.left; ry -= r->client.top;   /* root's window origin */
+    LONG cx, cy; client_origin(w, &cx, &cy);
+    *client = { cx - rx, cy - ry, cx - rx + (LONG)client_w(w), cy - ry + (LONG)client_h(w) };
+    *clip = *client;
+    *visible = true;
+    for (tt_window *a = w; a; a = a == r ? NULL : tt_window_get(a->parent)) {
+        if (a != r && (!a->visible || a->no_redraw)) *visible = false;
+        LONG ax, ay; client_origin(a, &ax, &ay);
+        ax -= rx; ay -= ry;
+        clip->left = std::max(clip->left, ax); clip->top = std::max(clip->top, ay);
+        clip->right = std::min(clip->right, ax + (LONG)client_w(a)); clip->bottom = std::min(clip->bottom, ay + (LONG)client_h(a));
+    }
+    if (clip->right < clip->left) clip->right = clip->left;
+    if (clip->bottom < clip->top) clip->bottom = clip->top;
+    return true;
+}
 /* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
 bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input)
 {

@@ -45,10 +45,14 @@ struct client {
     int cursor;                  /* the shape sent last (-1: none since the pointer came) */
     int refused_w, refused_h;    /* the parent's process refused a buffer of this size: not asked again until XE_EXPOSE */
     std::deque<tt_xp_msg> backlog;   /* messages that must not be lost and did not go out yet (send_locked) */
+    /* windows of ours under E with children of other processes composed by the host (topic 107): their
+     * client areas as told last (XE_SUBCLIENT) */
+    std::vector<tt_xp_msg> subs;
 };
 pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<client *> clients;   /* live ones; closed clients are leaked (the reader may still run) */
 int nclients;
+int nsubs;                       /* windows in all clients' subs (read without the lock) */
 client *pointer_in;              /* the pointer is over this E (input came, no XE_LEAVE yet) */
 
 void add_rect(RECT &u, bool &on, const RECT &r)
@@ -133,6 +137,8 @@ void close_client(client *c)
 {
     pthread_mutex_lock(&c->lock);
     if (!c->closed) { c->closed = true; shutdown(c->sock, SHUT_RDWR); }   /* the reader closes it */
+    __atomic_sub_fetch(&nsubs, (int)c->subs.size(), __ATOMIC_RELAXED);   /* the host drops the nested children with E */
+    c->subs.clear();
     pthread_mutex_unlock(&c->lock);
     tt::ScopedLock l(clients_lock);
     for (size_t i = 0; i < clients.size(); i++) if (clients[i] == c) { clients.erase(clients.begin() + (long)i); nclients = (int)clients.size(); break; }
@@ -203,6 +209,8 @@ void *reader(void *arg)
     bool was = !c->closed;
     c->closed = true;
     for (sbuf &b : c->bufs) { if (b.live) { munmap(b.px, (size_t)b.w * b.h * 4); close(b.fd); } b = {}; b.fd = -1; }
+    __atomic_sub_fetch(&nsubs, (int)c->subs.size(), __ATOMIC_RELAXED);
+    c->subs.clear();
     pthread_mutex_unlock(&c->lock);
     if (was) close_client(c);
     close(c->sock);
@@ -215,6 +223,13 @@ client *open_client(HWND e, HWND parent)
     if (!pid) return NULL;
     int s = tt_hbroker_window_embed(pid, (uint32_t)(uintptr_t)e, (uint32_t)(uintptr_t)parent);
     if (s < 0) { TT_TRACE("window %p: process %d does not take it as an embedded child\n", e, (int)pid); return NULL; }
+    /* the process at the other end composes E: the parent's, or (nested, topic 107) the one that composes the
+     * parent's window, to which the parent's process redirected us. Asked from the socket, not taken from
+     * anyone's word: swapchains on E and the focus calls of that process follow it. */
+    struct ucred cr; socklen_t cl = sizeof cr;
+    if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.pid <= 0) { close(s); return NULL; }
+    if (cr.pid != pid) TT_TRACE("window %p: composed by process %d (the parent's process %d is embedded there)\n", e, (int)cr.pid, (int)pid);
+    pid = cr.pid;
     client *c = new client();
     c->e = e; c->parent = parent; c->pid = pid; c->sock = s; c->next_id = 1; c->cursor = -1;
     pthread_mutex_init(&c->lock, NULL);
@@ -299,6 +314,63 @@ pid_t tt_xembed_host(HWND e)
     return c ? c->pid : 0;
 }
 bool tt_xembed_pointer_inside(void) { return __atomic_load_n(&pointer_in, __ATOMIC_RELAXED) != NULL; }
+
+/* ------------------------------------------------------------------ nested children (topic 107), E's process
+ * Another process's window under our window h (h under our embedded root E) is composed by E's host: we
+ * ask it for that child's channel (vouching for it) and keep the host told where h's client area is. */
+static bool sub_msg(HWND h, HWND root, tt_xp_msg *m)
+{
+    RECT cl, clip; bool vis;
+    *m = {}; m->op = XE_SUBCLIENT; m->id = (uint32_t)(uintptr_t)h;
+    if (!tt_user_sub_geometry(h, root, &cl, &clip, &vis)) return false;
+    m->flags = vis; m->offset = (uint32_t)cl.left; m->stride = (uint32_t)cl.top;
+    m->w = (uint32_t)std::max(0L, (long)(cl.right - cl.left)); m->h = (uint32_t)std::max(0L, (long)(cl.bottom - cl.top));
+    m->modifier = (uint32_t)clip.left | (uint64_t)(uint32_t)clip.top << 32;
+    m->point = (uint32_t)clip.right | (uint64_t)(uint32_t)clip.bottom << 32;
+    return true;
+}
+int tt_xembed_redirect(HWND child, HWND h, HWND root)
+{
+    client *c = find(root);
+    if (!c) return -1;
+    {
+        tt_xp_msg m;
+        bool ok = sub_msg(h, root, &m);
+        tt::ScopedLock l(c->lock);
+        if (c->closed || !ok) return -1;
+        bool known = false;
+        for (tt_xp_msg &x : c->subs) if (x.id == m.id) { known = true; if (memcmp(&x, &m, sizeof m)) { x = m; send_locked(c, m, true); } }
+        if (!known) {
+            if (c->subs.size() >= XEMBED_MAX_SUBS) return -1;
+            c->subs.push_back(m); __atomic_add_fetch(&nsubs, 1, __ATOMIC_RELAXED);
+            send_locked(c, m, true);   /* before the request: the host places the child with it */
+        }
+    }
+    /* the host checks that root is embedded there by us; the child's channel is then between it and child's process */
+    return tt_hbroker_window_embed_via(c->pid, (uint32_t)(uintptr_t)child, (uint32_t)(uintptr_t)h, (uint32_t)(uintptr_t)root);
+}
+void tt_xembed_subhosts_sync(void)
+{
+    if (!__atomic_load_n(&nsubs, __ATOMIC_RELAXED)) return;
+    std::vector<client *> v;
+    { tt::ScopedLock l(clients_lock); v = clients; }   /* closed clients are never freed */
+    for (client *c : v) {
+        std::vector<tt_xp_msg> subs;
+        { tt::ScopedLock l(c->lock); if (c->closed) continue; subs = c->subs; }
+        for (tt_xp_msg &old : subs) {
+            tt_xp_msg m;
+            bool alive = sub_msg((HWND)(uintptr_t)old.id, c->e, &m);   /* window lock: not under c->lock */
+            if (!alive) m.flags = 0;
+            tt::ScopedLock l(c->lock);
+            for (size_t i = 0; i < c->subs.size(); i++) {
+                if (c->subs[i].id != m.id) continue;
+                if (memcmp(&c->subs[i], &m, sizeof m)) { c->subs[i] = m; send_locked(c, m, true); }
+                if (!alive) { c->subs.erase(c->subs.begin() + (long)i); __atomic_sub_fetch(&nsubs, 1, __ATOMIC_RELAXED); }
+                break;
+            }
+        }
+    }
+}
 static void say(client *c, uint32_t op, uint32_t id, uint64_t a = 0)
 {
     tt_xp_msg m = {}; m.op = op; m.id = id; m.modifier = a;
@@ -348,6 +420,12 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         int n = drain(s, 300, XE_MOUSE, NULL);
         close(s);
         return n;
+    }
+    if (what == 11) {   /* topic 107: a nested request to process out[3] for child under parent, vouched by our embedded out[2]: 1 taken */
+        int s = tt_hbroker_window_embed_via((pid_t)out[3], (uint32_t)(uintptr_t)child, (uint32_t)(uintptr_t)parent, (uint32_t)out[2]);
+        if (s < 0) return 0;
+        close(s);
+        return 1;
     }
     pid_t pid = tt_xwin_owner(parent, NULL);
     if (!pid) return -1;

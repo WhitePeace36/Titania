@@ -50,7 +50,7 @@ bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
-extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer);   /* xwindow.cpp */
+extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect);   /* xwindow.cpp */
 extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 
@@ -320,12 +320,24 @@ bool serve(int c, bool need_pidfd)
         if (!send_msg(c, r, -1)) return false;
         set_timeouts(c, 0);
         return tt_xwin_serve_present(c, m.handle);
-    case HB_WINEMBED:   /* the peer's window m.handle is a child of our window m.access: the connection becomes its embed channel */
+    case HB_WINEMBED: {   /* the peer's window m.handle is a child of our window m.access: the connection becomes its embed channel */
         if (fd >= 0) close(fd);
-        if (!tt_xembed_serve(-1, m.handle, m.access, sender)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        /* flags 2: nested (topic 107), the peer's window `via` (embedded here) vouches for another process's
+         * m.handle under the peer's window m.access */
+        uint32_t via = 0;
+        if (m.flags & 2) { memcpy(&via, m.path, sizeof via); if (!via) { r.status = 1400; send_msg(c, r, -1); return false; } }
+        int redirect = -1;
+        if (!tt_xembed_serve(-1, m.handle, m.access, sender, via, via ? NULL : &redirect)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        if (redirect >= 0) {   /* our window is embedded elsewhere: the peer gets a channel to that process instead */
+            r.flags = 2;
+            send_msg(c, r, redirect);
+            close(redirect);
+            return false;
+        }
         if (!send_msg(c, r, -1)) return false;
         set_timeouts(c, 0);   /* the channel polls (review 104b L10) */
-        return tt_xembed_serve(c, m.handle, m.access, sender);
+        return tt_xembed_serve(c, m.handle, m.access, sender, via, NULL);
+    }
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
         if (!tt_xwin_msg_admit(c)) { r.status = 1816 /* ERROR_NOT_ENOUGH_QUOTA: too many connections of that peer */; break; }
@@ -806,13 +818,23 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     return err;
 }
 /* the embed channel for our window child, a child of another process's window parent (xembed.cpp), -1 on failure */
-int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent)
+static int window_embed(pid_t pid, uint32_t child, uint32_t parent, uint32_t via)
 {
     hb_msg m = {}; m.op = HB_WINEMBED; m.handle = child; m.access = parent;
+    if (via) { m.flags = 2; memcpy(m.path, &via, sizeof via); }
     hb_msg r; int fd, s = -1;
     int err = call(pid, m, -1, &r, &fd, &s);
+    if (err) { if (fd >= 0) close(fd); return -1; }
+    /* redirected (topic 107): the connection that came with the answer is the channel; it is a socket
+     * (the caller asks it who is at the other end) */
+    if (!via && (r.flags & 2)) {
+        if (s >= 0) close(s);
+        int type = 0; socklen_t tl = sizeof type;
+        if (fd >= 0 && (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || type != SOCK_SEQPACKET)) { close(fd); fd = -1; }
+        return fd;
+    }
     if (fd >= 0) close(fd);
-    return err ? -1 : s;
+    return s;
 }
 
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
@@ -834,3 +856,6 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
     return 0;
 }
+
+int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent) { return window_embed(pid, child, parent, 0); }
+int tt_hbroker_window_embed_via(pid_t pid, uint32_t child, uint32_t parent, uint32_t via) { return window_embed(pid, child, parent, via); }

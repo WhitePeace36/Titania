@@ -2352,6 +2352,8 @@ struct tt_wl_embed {
     bool placed, mapped;
     bool keep, kept;                    /* the attached frame is a swapchain's / it is kept while unmapped (embed_unmap) */
     unsigned reshown;                   /* kept frames shown again (test hook) */
+    unsigned gen;                       /* subsurfaces made for it: a new one goes on top of its siblings */
+    unsigned above_gen;                 /* nested (topic 107): the gen of the embed it was placed above */
 };
 static std::vector<struct tt_wl_embed *> wl_embeds;   /* live ones, under tt_wl_lock */
 static void embed_unmap(struct tt_wl_embed *e);
@@ -2438,7 +2440,16 @@ static void embed_unmap(struct tt_wl_embed *e)
     }
     e->mapped = false;
 }
-bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis)
+/* a nested child's subsurface stays above its outer one's: a sibling made later (the outer's, after a new
+ * toplevel surface) would cover it. Under tt_wl_lock; true: restacked (the parent's next commit applies it) */
+static bool embed_restack(struct tt_wl_embed *e, struct tt_wl_embed *above, bool force)
+{
+    if (!above || !e->sub || !above->sub || above->parent != e->parent || (!force && above->gen == e->above_gen)) return false;
+    wl_subsurface_place_above(e->sub, above->surface);
+    e->above_gen = above->gen;
+    return true;
+}
+bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis, struct tt_wl_embed *above)
 {
     if (!e) return false;
     tt_wl_lock();
@@ -2459,11 +2470,14 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
         if (ww->vk_surface) wl_subsurface_place_above(e->sub, ww->vk_surface);
         e->parent = ww->surface; e->parent_serial = ww->surf_serial;
         e->px = e->py = INT_MIN;
+        e->gen++;
+        e->above_gen = 0;
     }
     e->placed = on;
     if (on && e->sub) {
         int x = (int)lround((pos.left + vis.left) * e->sx), y = (int)lround((pos.top + vis.top) * e->sy);
         bool moved = x != e->px || y != e->py;
+        moved |= embed_restack(e, above, e->above_gen == 0);
         if (moved) { wl_subsurface_set_position(e->sub, x, y); e->px = x; e->py = y; }
         if (e->mapped) {
             if (!embed_view(e)) embed_unmap(e);   /* clipped away */
@@ -2485,7 +2499,7 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
     flush();
     return need;
 }
-bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top)
+bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed *above)
 {
     if (!e) return false;
     tt_wl_lock();
@@ -2494,6 +2508,7 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top)
     if (on && !stale) {
         double sx = ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
         stale = !e->parent || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy;
+        if (above && above->sub && above->parent == e->parent && above->gen != e->above_gen) stale = true;   /* restack */
     }
     tt_wl_unlock();
     return stale;
