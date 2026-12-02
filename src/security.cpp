@@ -46,6 +46,7 @@ static DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g)
 static bool uac_off(void) { const char *u = getenv("TITANIA_UAC"); return u && !strcmp(u, "0"); }
 bool tt_elevated = uac_off();
 __thread bool tt_spawn_elevate;
+__thread bool tt_spawn_deelevate;
 
 /* the requestedExecutionLevel of a manifest: -1 none, 0 asInvoker, 1 highestAvailable, 2 requireAdministrator */
 int tt_manifest_run_level(const char *m, size_t len)
@@ -83,7 +84,7 @@ void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len
         for (const WCHAR *p = win_path; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
         std::string n;
         for (const WCHAR *p = b; *p; p++) n += (char)tolower(*p < 128 ? (int)*p : '_');
-        elevate = n.find("setup") != std::string::npos || n.find("install") != std::string::npos || n.find("update") != std::string::npos;
+        elevate = elevate || n.find("setup") != std::string::npos || n.find("install") != std::string::npos || n.find("update") != std::string::npos;
     }
     if (!elevate) return;
     TT_TRACE("UAC: the program starts elevated (run level %d)\n", level);
