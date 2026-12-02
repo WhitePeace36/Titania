@@ -898,6 +898,8 @@ static void ioctl_codes(void)
     DWORD ver = 0; TCP_INFO_v0 ti; memset(&ti, 0xcc, sizeof ti);
     CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == 0 && n == sizeof ti);
     CHECK(ti.State == 4 /* TCPSTATE_ESTABLISHED */ && ti.Mss > 0 && ti.BytesOut >= 4 && ti.RcvBuf > 0);
+    /* fields past glibc's struct tcp_info (2.39): Titania reads the kernel's layout (bug: did not build on Ubuntu 24.04) */
+    CHECK(ti.RttUs > 0 && ti.MinRttUs > 0 && ti.MinRttUs != 0xcccccccc && ti.SndWnd > 0 && ti.SndWnd != 0xcccccccc && ti.RcvWnd > 0);
     ver = 9;
     CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     ver = 0;

@@ -2827,7 +2827,27 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         };
         static_assert(sizeof(WS_TCP_INFO_v0) == 88, "TCP_INFO_v0 layout");
         if (!out || outl < sizeof(WS_TCP_INFO_v0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        tcp_info ti = {}; socklen_t tl = sizeof ti;
+        /* The kernel's struct tcp_info (<linux/tcp.h>, append-only UAPI) up to tcpi_snd_wnd. glibc's
+           copy in <netinet/tcp.h> lags behind (2.39 lacks tcpi_min_rtt and newer) and the two
+           headers cannot be included together. Older kernels fill a shorter prefix; the rest stays
+           zero. */
+        struct kernel_tcp_info {
+            uint8_t tcpi_state, tcpi_ca_state, tcpi_retransmits, tcpi_probes, tcpi_backoff, tcpi_options, tcpi_wscale, tcpi_flags;
+            uint32_t tcpi_rto, tcpi_ato, tcpi_snd_mss, tcpi_rcv_mss;
+            uint32_t tcpi_unacked, tcpi_sacked, tcpi_lost, tcpi_retrans, tcpi_fackets;
+            uint32_t tcpi_last_data_sent, tcpi_last_ack_sent, tcpi_last_data_recv, tcpi_last_ack_recv;
+            uint32_t tcpi_pmtu, tcpi_rcv_ssthresh, tcpi_rtt, tcpi_rttvar, tcpi_snd_ssthresh, tcpi_snd_cwnd, tcpi_advmss, tcpi_reordering;
+            uint32_t tcpi_rcv_rtt, tcpi_rcv_space, tcpi_total_retrans;
+            uint64_t tcpi_pacing_rate, tcpi_max_pacing_rate, tcpi_bytes_acked, tcpi_bytes_received;
+            uint32_t tcpi_segs_out, tcpi_segs_in, tcpi_notsent_bytes, tcpi_min_rtt, tcpi_data_segs_in, tcpi_data_segs_out;
+            uint64_t tcpi_delivery_rate, tcpi_busy_time, tcpi_rwnd_limited, tcpi_sndbuf_limited;
+            uint32_t tcpi_delivered, tcpi_delivered_ce;
+            uint64_t tcpi_bytes_sent, tcpi_bytes_retrans;
+            uint32_t tcpi_dsack_dups, tcpi_reord_seen, tcpi_rcv_ooopack, tcpi_snd_wnd;
+        };
+        static_assert(offsetof(kernel_tcp_info, tcpi_min_rtt) == 148 && offsetof(kernel_tcp_info, tcpi_reord_seen) == 220
+                      && offsetof(kernel_tcp_info, tcpi_snd_wnd) == 228, "linux/tcp.h struct tcp_info layout");
+        kernel_tcp_info ti = {}; socklen_t tl = sizeof ti;
         if (getsockopt(r.fd, IPPROTO_TCP, TCP_INFO, &ti, &tl)) return fail();
         static const int states[] = { 0, 4, 2, 3, 5, 6, 10, 0, 7, 9, 1, 8 };   /* Linux TCP_* -> TCPSTATE */
         WS_TCP_INFO_v0 w = {};
