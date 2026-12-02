@@ -994,6 +994,62 @@ static void test_malformed_images(void)
         bi_unload(h);
     } else CHECK(h != NULL);
 
+    /* review 116 F6: a directory with VirtualAddress 0, or one at an index past NumberOfRvaAndSizes, is absent
+     * (RtlImageDirectoryEntryToData). Bug: the loader read every directory whatever NumberOfRvaAndSizes said, and
+     * followed one with a Size but VA 0 into the DOS header. The DOS header carries a valid-looking directory here
+     * (its bytes 2-0x3B are free), so reading it there would find what Windows does not see. */
+    {
+        /* exports at VA 0: an export directory in the DOS header naming TestSym */
+        bi_build();
+        DWORD *dosd = (DWORD *)bi;
+        dosd[4] = 1; dosd[5] = 1; dosd[6] = 1;                         /* Base, NumberOfFunctions, NumberOfNames */
+        dosd[7] = BI_FUNCS; dosd[8] = BI_NAMES; dosd[9] = BI_ORDS;     /* AddressOfFunctions, Names, NameOrdinals */
+        bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT] = (IMAGE_DATA_DIRECTORY){ 0, 0x200 };
+        if ((h = bi_load(&err))) {
+            SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, "TestSym") && GetLastError() == ERROR_PROC_NOT_FOUND);
+            SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, (LPCSTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);
+            bi_unload(h);
+        } else CHECK(h != NULL);
+        /* imports at VA 0: the DOS header as a descriptor (OriginalFirstThunk "MZ" is outside the image): nothing is
+         * imported, the IAT keeps its file contents */
+        bi_build();
+        dosd = (DWORD *)bi;
+        dosd[3] = BI_DLLNAME; dosd[4] = BI_IAT;                         /* Name, FirstThunk */
+        bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = (IMAGE_DATA_DIRECTORY){ 0, 2 * sizeof(IMAGE_IMPORT_DESCRIPTOR) };
+        if ((h = bi_load(&err))) { CHECK(*(ULONG_PTR *)((BYTE *)h + BI_IAT) == BI_HINT); bi_unload(h); }
+        else { printf("FAIL line %d: import directory at VA 0: load err %lu\n", __LINE__, err); fails++; }
+        /* resources at VA 0: none, as without a resource directory */
+        DWORD want_err = 0;
+        bi_build();
+        bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE] = (IMAGE_DATA_DIRECTORY){ 0, 0 };
+        if ((h = bi_load(&err))) {
+            SetLastError(0xdeadbeef); CHECK(!FindResourceA(h, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA)); want_err = GetLastError();
+            bi_unload(h);
+        } else CHECK(h != NULL);
+        bi_build();
+        bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress = 0;
+        if ((h = bi_load(&err))) {
+            SetLastError(0xdeadbeef); CHECK(!FindResourceA(h, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA) && GetLastError() == want_err);
+            bi_unload(h);
+        } else CHECK(h != NULL);
+        /* NumberOfRvaAndSizes 1: only the export directory; the import directory (index 1) is not read */
+        bi_build();
+        bi_nt()->OptionalHeader.NumberOfRvaAndSizes = 1;
+        if ((h = bi_load(&err))) {
+            CHECK(*(ULONG_PTR *)((BYTE *)h + BI_IAT) == BI_HINT);
+            CHECK((BYTE *)GetProcAddress(h, "TestSym") == (BYTE *)h + BI_DATA + 0x40);
+            SetLastError(0xdeadbeef); CHECK(!FindResourceA(h, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA) && GetLastError() == want_err);
+            bi_unload(h);
+        } else { printf("FAIL line %d: NumberOfRvaAndSizes 1: load err %lu\n", __LINE__, err); fails++; }
+        /* NumberOfRvaAndSizes 0: no exports either */
+        bi_build();
+        bi_nt()->OptionalHeader.NumberOfRvaAndSizes = 0;
+        if ((h = bi_load(&err))) {
+            SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, "TestSym") && GetLastError() == ERROR_PROC_NOT_FOUND);
+            bi_unload(h);
+        } else { printf("FAIL line %d: NumberOfRvaAndSizes 0: load err %lu\n", __LINE__, err); fails++; }
+    }
+
     /* resources: the image loads, the broken part is not found */
     struct { int what; DWORD err; } rc[] = {
         { 0, ERROR_RESOURCE_TYPE_NOT_FOUND },   /* the root's entries run past the image */

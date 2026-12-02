@@ -1030,6 +1030,15 @@ static DWORD prot_to_win(int p)
 
 static IMAGE_NT_HEADERS_N *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS_N*)(void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew)); }
 static void *rva(tt_module *m, DWORD r) { return m->base + r; }
+/* data directory i of a mapped image, or an empty one: Windows (RtlImageDirectoryEntryToData) treats a VirtualAddress
+ * of 0 and an index past NumberOfRvaAndSizes as no directory. Bug (review 116 F6): the directories were read whatever
+ * NumberOfRvaAndSizes said, and one with a Size but VA 0 was followed into the DOS header. */
+static const IMAGE_DATA_DIRECTORY *pe_dir(uint8_t *base, unsigned i)
+{
+    static const IMAGE_DATA_DIRECTORY none = {};
+    const IMAGE_OPTIONAL_HEADER_N *oh = &nt_headers(base)->OptionalHeader;
+    return i < oh->NumberOfRvaAndSizes && i < 16 && oh->DataDirectory[i].VirtualAddress ? &oh->DataDirectory[i] : &none;
+}
 /* What the image's own headers point at is checked before it is followed (review R1: a malformed image
  * wrote outside its mapping or read past it): [r, r + len) inside an image of size bytes, overflow-safe on
  * 32-bit too, and a NUL-terminated string at r. Once per directory where the format allows it. */
@@ -1457,7 +1466,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
     /* relocations: a malformed block fails the load with STATUS_INVALID_IMAGE_FORMAT (ERROR_BAD_EXE_FORMAT) instead of
      * writing outside the image. The TLS directory is checked where it is registered (tls_dir_ok). */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
-    if (delta && !apply_relocations(base, size, &oh->DataDirectory[DIR_BASERELOC], (INT_PTR)delta)) {
+    if (delta && !apply_relocations(base, size, pe_dir(base, DIR_BASERELOC), (INT_PTR)delta)) {
         tt_log("%s: relocations outside the image\n", path);
         tt_vm_unmap(base, size);
         return bad();
@@ -1474,7 +1483,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
     m->entry = oh->AddressOfEntryPoint ? base + oh->AddressOfEntryPoint : NULL;
     m->tls_index = -1;
     m->refcount = 1;
-    IMAGE_DATA_DIRECTORY *ed = &nt_headers(base)->OptionalHeader.DataDirectory[DIR_EXCEPTION];
+    const IMAGE_DATA_DIRECTORY *ed = pe_dir(base, DIR_EXCEPTION);
     if (ed->Size && rva_in(size, ed->VirtualAddress, ed->Size)) {   /* one outside the image is ignored: no unwind data */
         m->pdata = (RUNTIME_FUNCTION *)(base + ed->VirtualAddress); m->npdata = ed->Size / sizeof(RUNTIME_FUNCTION);
     }
@@ -1586,7 +1595,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             DWORD ierr = ERROR_MOD_NOT_FOUND;
             /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
              * redirected Steam client never register theirs, and Windows does not look at it for them either */
-            if (!skip_imports && !tls_dir_ok(m->base, m->size, &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS])) {
+            if (!skip_imports && !tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS))) {
                 tt_log("%s: TLS directory outside the image\n", m->name);
                 ierr = 193;   /* ERROR_BAD_EXE_FORMAT */
             }
@@ -1804,7 +1813,7 @@ static bool steam_redirect(tt_module *m, const char *path)
     DWORD err = 0;
     tt_module *ls = tt_load_library("lsteamclient.dll", &err);
     if (!ls || ls == m) { tt_log("%s: lsteamclient.dll not found; the Windows Steam client runs unredirected\n", m->name); return false; }
-    IMAGE_DATA_DIRECTORY *dd = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT];
+    const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
     auto jump = [](uint8_t *at, void *to) {
 #ifdef __x86_64__
         at[0] = 0x48; at[1] = 0xB8; memcpy(at + 2, &to, 8); at[10] = 0xFF; at[11] = 0xE0;   /* movabs rax, to; jmp rax */
@@ -1849,7 +1858,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         memmove(ord, c, (size_t)(ord + sizeof ord - c));
         return relay_wrap(tt_builtin_lookup(m->name, ord), m->name, NULL, ordinal);
     }
-    IMAGE_DATA_DIRECTORY *dd = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT];
+    const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
     /* a directory or table outside the image exports nothing (review R1); O(1) per lookup */
     if (!dd->Size || !export_dir_ok(m->base, m->size, dd)) return NULL;
     IMAGE_EXPORT_DIRECTORY *ed = ((IMAGE_EXPORT_DIRECTORY*)rva(m, dd->VirtualAddress));
@@ -1936,7 +1945,7 @@ static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
 }
 static bool resolve_imports(tt_module *m, DWORD *err)
 {
-    IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
+    const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (!id->Size) return true;
     if (!import_dir_ok(m, id)) {
         tt_log("%s: import directory outside the image\n", m->name);
@@ -2010,7 +2019,7 @@ static bool resolve_imports(tt_module *m, DWORD *err)
  * set up before it. DLLs take indexes from 1. */
 static void tls_register(tt_module *m)
 {
-    IMAGE_DATA_DIRECTORY *td = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS];
+    const IMAGE_DATA_DIRECTORY *td = pe_dir(m->base, DIR_TLS);
     if (!td->Size) return;
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
     m->tls_dir = tls;
@@ -2080,7 +2089,7 @@ static bool init_module(tt_module *m)
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
     for (int i = 0; i < m->nfwd_deps; i++) if (!init_module(m->fwd_deps[i])) deps_ok = false;
-    IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
+    const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
             tt_module *dep = tt_find_module_by_name(((const char*)rva(m, d->Name)));
@@ -2225,7 +2234,7 @@ tt_module *tt_load_exe(const char *unix_path)
     tt_load_library("ntdll.dll", NULL);
     tt_load_library("kernel32.dll", NULL);
     loading_exe_imports = true;
-    bool ok = tls_dir_ok(m->base, m->size, &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS]) && resolve_imports(m);
+    bool ok = tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS)) && resolve_imports(m);
     loading_exe_imports = false;
     if (!ok) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
     protect_sections(m);
@@ -2384,7 +2393,7 @@ static void unload_module(tt_module *m)
     if (poison < 0) poison = getenv("TITANIA_LOADER_POISON") ? 1 : 0;
     if (poison) memset((void *)m, 0xA5, sizeof *m);
     else free(m);
-    IMAGE_DATA_DIRECTORY *id = &nt_headers(c.base)->OptionalHeader.DataDirectory[DIR_IMPORT];
+    const IMAGE_DATA_DIRECTORY *id = pe_dir(c.base, DIR_IMPORT);
     if (id->Size && c.imports_bound)   /* only what resolve_imports took a reference on */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
             tt_module *dep = tt_find_module_by_name(import_dll_name(&c, (const char *)rva(&c, d->Name)));
@@ -2777,7 +2786,7 @@ static bool res_root(HMODULE h, res_ctx *c)
     bool pe64 = *(WORD *)opt == 0x20B;
     if (*(DWORD *)(opt + (pe64 ? 108 : 92)) <= 2) return false;   /* NumberOfRvaAndSizes */
     IMAGE_DATA_DIRECTORY *rd = (IMAGE_DATA_DIRECTORY *)(opt + (pe64 ? 112 : 96)) + 2;
-    if (!rd->Size || !rva_in(size, rd->VirtualAddress, sizeof(RES_DIR))) return false;
+    if (!rd->VirtualAddress || !rd->Size || !rva_in(size, rd->VirtualAddress, sizeof(RES_DIR))) return false;   /* VA 0: none (F6) */
     *c = { base, base + rd->VirtualAddress, size, size - rd->VirtualAddress };
     int n;
     return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
