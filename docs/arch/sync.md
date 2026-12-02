@@ -1,0 +1,119 @@
+# Synchronization (`src/sync.cpp`)
+
+- **User-mode primitives** (CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, WaitOnAddress,
+  InitOnce, SLists) are futex code on the caller's memory, as on Windows. There is no global
+  lock and no server. Condition variables and WaitOnAddress spin like the kernel-object waits
+  below before they sleep, and count their sleepers so a wake while the partner still spins
+  skips the futex syscall (an SRW + condition-variable ping-pong is 0.2 µs instead of 12 µs).
+- **Kernel objects** (events, mutexes with recursion and abandonment, semaphores, waitable
+  timers, threads, processes) have **per-object locks**: a 3-state futex word in each object
+  guards its state and its FIFO list of waiters. Calls on different objects never share a lock
+  or a cache line (objects and thread blocks are 64-byte aligned), so they scale with threads.
+  - *Waiting.* A thread puts a wait entry (on its stack) on each object's list and sleeps on
+    its own futex wake word. The fast paths do not queue: `WaitForSingleObject` on a signaled
+    or clearly unsignaled object is one lock or none (~7 ns).
+  - *Signalling hands objects over* like the NT dispatcher: `SetEvent`, `ReleaseSemaphore`,
+    `ReleaseMutex` and thread/process exit walk the waiters oldest first, claim each one's wait
+    block with a CAS, consume the object for it (auto-reset, count, ownership) and wake it. An
+    auto-reset event or a semaphore unit wakes exactly one thread, `PulseEvent` releases exactly
+    the threads waiting at that moment, and a woken thread never finds its object stolen. The
+    same CAS decides between an object, a timeout, an APC and message-queue input, so exactly
+    one outcome wins.
+  - *Wait-all* takes the locks of all its objects in address order, checks and consumes them
+    together (all or none). A signaller holds only its own object's lock and trylocks the
+    others; when a trylock fails it wakes the waiter to retry under its own ordered locking, so
+    no thread ever blocks on a lock out of order.
+  - *Mutexes* sit on their owner thread's list and are abandoned when it exits: waiters get
+    `WAIT_ABANDONED` at once.
+  - *Waitable timers* are their own object type, served by one native timer thread (a list
+    sorted by due time, an absolute-deadline futex sleep): cancel, re-arm, periodic (drift-free)
+    and completion routines (an APC to the arming thread) are exact; closing the last handle of
+    an armed timer stops it.
+  - *SignalObjectAndWait* locks both objects and queues the waiter before the signal becomes
+    visible, so a `PulseEvent` provoked by the signal always reaches it.
+  - *Spinning before sleeping* (beyond Windows): a waiter about to sleep first watches its wait
+    block for up to 20 µs (`TITANIA_WAIT_SPIN_US`, 0 disables). When the object comes within
+    that window (thread ping-pong, job queues, a short hand-off chain on a mutex) neither side
+    pays a context switch and the signaller skips the futex wake: an event round trip between
+    two threads is 0.3 µs instead of 11 µs. Adaptive per thread: after 4 fruitless spins in a
+    row it only probes every 16th wait, so long waits (idle workers) cost ~1 µs each.
+  - Everything is plain futex code: native threads without a TEB (audio, input, the process
+    monitor, the shared-object relay) signal objects with `tt_event_set` or
+    `tt_obj_lock`/`tt_obj_wake_locked`/`tt_obj_unlock`. The per-thread wake word also serves
+    message queues, so `MsgWaitForMultipleObjects` is exact rather than polled.
+  - Objects shared with other processes ([README.md](README.md#performance-design)) keep their state in a page under a
+    process-shared lock taken after the local object lock; a relay thread runs the same wake
+    logic for changes made elsewhere.
+- **ntsync backend (optional, not built).** Linux ≥ 6.14 ships `/dev/ntsync`, which implements NT
+  semantics in the kernel (Wine 11 uses it). It would replace the futex fast paths with an
+  ioctl per call (a syscall where Titania now needs none), so it only pays for cross-process
+  objects; the per-object locks above already remove the global lock it was meant to remove.
+
+## Clocks
+
+Which host clock serves which Windows clock (`include/titania.h`, `src/kuser.cpp`):
+
+| Windows clock | Host clock | Counts host suspend |
+|---|---|---|
+| GetTickCount(64), timeGetTime (kernel32 and winmm), timeGetSystemTime, message times (`GetMessageTime`, `MSG.time`), DirectInput time stamps | CLOCK_BOOTTIME (vDSO), 1 ms | yes, as on Windows |
+| QueryInterruptTime(Precise), `KUSER_SHARED_DATA` InterruptTime/TickCount | CLOCK_BOOTTIME (page: as of the updater's last tick) | yes, as on Windows |
+| QueryUnbiasedInterruptTime(Precise), RtlQueryUnbiasedInterruptTime | CLOCK_MONOTONIC | no, as on Windows |
+| `KUSER_SHARED_DATA` InterruptTimeBias | CLOCK_BOOTTIME - CLOCK_MONOTONIC | it *is* the suspended time |
+| QueryPerformanceCounter, Nt/RtlQueryPerformanceCounter (10 MHz), and every QPC value an API hands out: `DWM_TIMING_INFO` qpcVBlank/qpcCompose, `VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR` timestamps, IAudioClock/IAudioCaptureClient QPC positions, MFGetSystemTime and the presentation clock's system time, Windows.Gaming.Input reading time stamps | CLOCK_BOOTTIME (vDSO), 100 ns | yes, as on Windows |
+| relative waits, `Sleep`, relative waitable timers, `timeSetEvent` periods | CLOCK_MONOTONIC | no, as Windows 8+ timeouts |
+| GetSystemTime*, absolute waitable timers | CLOCK_REALTIME | wall clock |
+
+After a suspend of N seconds GetTickCount, the interrupt time and QPC have all advanced by N s
+(they are one clock: GetTickCount64 read between two QPC readings is never outside them), the
+unbiased interrupt time has not, and `InterruptTime - InterruptTimeBias` equals it again. A frame
+loop that spans a suspend sees one long frame from every clock, as on Windows. Wine reads
+CLOCK_MONOTONIC(_RAW) for all of them and leaves InterruptTimeBias at 0.
+
+**QPC and the host's CLOCK_MONOTONIC.** The compositor (`wp_presentation` feedback,
+commit-timing targets), the Vulkan drivers (`VK_KHR_calibrated_timestamps`,
+`VK_EXT_present_timing`), futex and `clock_nanosleep` deadlines all count on CLOCK_MONOTONIC.
+Titania therefore keeps everything *internal* on CLOCK_MONOTONIC (the vblank grid of [graphics.md](graphics.md), its
+waiters, wait and timer deadlines, the audio engine's period thread, frame pacing) and converts
+only where a program sees a QPC value, by adding `tt_suspend_bias_ns()` (`include/titania.h`):
+CLOCK_BOOTTIME - CLOCK_MONOTONIC (no Windows API implemented here takes an absolute QPC time; one
+that does subtracts it).
+The kernel keeps that difference constant between two suspends, so it is measured once and cached:
+converted time stamps differ by exactly what the originals did, and two calibrations of a driver
+clock against QPC agree to the tick. The measurement intersects several
+BOOTTIME-between-two-MONOTONIC readings (a few ns wide with vDSO clocks) and takes the lower end,
+rounded down to QPC's 100 ns tick: a converted time is never ahead of what QPC reads at that
+instant (at most a tick behind), sub-tick positions on a grid survive, and a host that never
+suspended converts with exactly 0.
+Every conversion checks the cache against one reading of both clocks (the CLOCK_MONOTONIC reading
+it already has and one vDSO call for CLOCK_BOOTTIME, ~20 ns): a suspend lasts milliseconds, so a
+disagreement of more than 0.5 ms is a resume and measures again. The first conversion after a
+resume is right, on whatever thread, and the check does not care what a clock read costs (with
+hpet or acpi_pm as clocksource, what the kernel falls back to when it marks the TSC unstable,
+often at a resume, every read is a system call). The `KUSER_SHARED_DATA` updater runs the same
+check at every tick for the page's InterruptTimeBias. An earlier design let the updater publish
+the value and conversions only load it; that saved the clock read but left conversions wrong by
+the whole suspend until the updater's next tick, and DXVK keeps a calibration made in that window
+for a second (it recalibrates in the first frame after every resume). What follows:
+
+- A resume moves QPC but not the vblank grid: `DwmFlush` and `D3DKMTWaitForVerticalBlankEvent`
+  keep their cadence, `cRefresh` does not jump (the display was off), and qpcVBlank lands on QPC's
+  new values with the first query after the resume.
+- Calibrated timestamps: the driver's CLOCK_MONOTONIC value plus the bias, divided by 100. Present
+  timing is calibrated against QPC through the same call, so DXVK's and VKD3D-Proton's frame
+  statistics stay on QPC after a suspend.
+- Media Foundation: MFGetSystemTime and the system time source are QPC and leap with a resume. A
+  media session whose topology has an audio renderer plays by that renderer's time source instead
+  (as on Windows, where the streaming audio renderer is the presentation clock's time source): it
+  advances on the audio device's time base (CLOCK_MONOTONIC here; it does not follow the device
+  position sample by sample), which stands still during a suspend, so playback continues where it
+  stopped. A session without audio runs on the system time source and skips the suspended time.
+- The CRT's `clock()` is QPC since its first call (the UCRT's is QPC since the CRT started,
+  msvcrt.dll's the system time since the process started; both count suspend).
+- Code that needs a QPC value *now* reads `tt_qpc_100ns()`; code that needs a deadline or an
+  interval reads CLOCK_MONOTONIC and never mixes the two.
+
+`TITANIA_TEST_SUSPEND_OFFSET_MS=N` (or `N@T`: the gap appears T ms after the start) simulates a
+suspend of N ms and 51 ns for the tests; `-N` puts CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC, as a
+time namespace can (the difference keeps its sign in conversions; only the page's unsigned
+InterruptTimeBias is clamped to 0) (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
+N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).

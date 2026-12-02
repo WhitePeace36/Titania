@@ -1150,7 +1150,7 @@ static int tick_child(const char *lo_s, const char *hi_s)
  * time (QueryInterruptTime(Precise), the page's InterruptTime and TickCount) and so in message times, and
  * leaves it out of the unbiased interrupt time (QueryUnbiasedInterruptTime(Precise),
  * RtlQueryUnbiasedInterruptTime). InterruptTimeBias (0x3B0) is the difference. QueryPerformanceCounter
- * counts it as well (CLOCK_BOOTTIME; docs/ARCHITECTURE.md, "Clocks"): QPC and GetTickCount stay in step
+ * counts it as well (CLOCK_BOOTTIME; docs/arch/sync.md, "Clocks"): QPC and GetTickCount stay in step
  * across a suspend (bug: QPC was CLOCK_MONOTONIC and fell behind by the suspended time). Waits do not count
  * it (Windows 8+). */
 static ULONGLONG page_bias(void) { return *(const volatile ULONGLONG *)(0x7FFE0000 + 0x3B0); }

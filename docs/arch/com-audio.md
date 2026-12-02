@@ -1,0 +1,175 @@
+# COM and audio (`include/com.h`, `src/audio.cpp`)
+
+**COM.** Interfaces are C++ abstract classes whose virtual methods are `ms_abi`. With single
+inheritance, no virtual destructor and no RTTI, the Itanium vtable has exactly the COM
+layout, so a `tt::Com<Impl, IAudioClient3>` object can be handed to PE code directly.
+Objects that expose several interfaces use tear-offs instead of multiple inheritance, so no
+this-adjusting thunks cross the ABI. Classes register with `TT_COM_CLASS(clsid, factory)`;
+`CoCreateInstance`, `CoCreateInstanceEx` and `CoGetClassObject` (a generic `IClassFactory`)
+find them.
+
+**Out-of-process COM** (`src/orpc.cpp`, `src/orpc_types.cpp`, `include/orpc.h`). Both ends are always
+Titania processes of one prefix and user, so the protocol is Titania's own and architecture-neutral
+(32- and 64-bit clients and servers mix). Every exporting process listens on a unix stream socket in
+`$XDG_RUNTIME_DIR/titania-<prefix hash>/com/` (without it `$TMPDIR/titania-<uid>/<prefix hash>/com/`;
+every level must be a 0700 directory of the user, not a symlink, or out-of-process COM is off; peers
+are checked with `SO_PEERCRED`); a calling
+thread keeps one connection per server and the server one dispatcher thread per connection, so a call
+is one write and one blocking read (about 3 us above a bare socket ping-pong for an MTA object; an STA
+object adds the hop to its thread). Interfaces are described by type trees from builtin descriptions
+(IClassFactory, IDispatch with by-reference arguments, enumerators, connection points, the shell
+interfaces), MIDL proxy/stub DLLs (their `/Oicf` format strings, not their code) or MSFT type
+libraries (oleautomation and dual interfaces). Client proxies are generic: every vtable slot is an asm
+thunk into one marshaller; stubs build an `ms_abi`/stdcall frame and call the object. STA objects are
+called on their thread through the apartment's `OleMainThreadWndClass` window, and a thread waiting for
+its own call runs incoming ones (callbacks). Class objects registered for `CLSCTX_LOCAL_SERVER` are
+published as `com/class-{CLSID}.<pid>`; activation asks the latest publisher or starts `LocalServer32`
+with `-Embedding`. The running object table is published the same way (`com/rot/`), keyed by display
+name. `explorer.exe` is a builtin program serving `CLSID_ShellWindows` for the de-elevation path of
+Chromium/WebView2 (`IShellDispatch2::ShellExecute` from Explorer's token).
+
+**Tokens and UAC** (`src/security.cpp`). By default programs run as an elevated administrator, like
+Proton (launchers, installers and anti-cheat setups expect it). `TITANIA_UAC=1` models UAC as on Windows
+for an administrator: programs start with the filtered token (medium integrity, Administrators for deny
+only); a `requireAdministrator` or `highestAvailable` manifest, ShellExecute `runas`, and UAC's installer
+detection (32-bit, no run level, "setup/install/update" in the name) start a program elevated. In both
+modes a child inherits its parent's token unless it is elevated so, Explorer (the de-elevation path
+Chromium/WebView2 take) runs filtered, the builtin `msiexec` always runs elevated (the Installer service's
+custom actions), and the compatibility layers work per program as on Windows: `HKCU`/`HKLM\Software\
+Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers` (value = the program's path) or
+`__COMPAT_LAYER` with `RUNASADMIN` elevates; `RUNASINVOKER` keeps a manifest from elevating and, in the
+default mode, starts a top-level program with the filtered token. Every request is approved (no consent
+UI: one Linux user's processes share no security boundary); CreateProcess elevates too, where Windows
+fails with `ERROR_ELEVATION_REQUIRED`.
+
+**MMDevAPI/WASAPI** sits on a small sound-server interface (`src/audio_be.h`) with two
+implementations, so everything above it (winmm, XAudio2) is backend-neutral:
+- **Native PipeWire** (`src/audio_pw.cpp`, the default): libpipewire-0.3 is loaded with `dlopen`, so
+  Titania starts without it. Devices are the registry's Audio/Sink and Audio/Source nodes, the
+  defaults come from the `default` metadata, volume and mute are the nodes' Props. Streams ask the
+  graph for the WASAPI period as their quantum (`node.latency`, IAudioClient3's 3 ms included) and
+  meet WASAPI's period thread in a lock-free ring; the process callback runs on PipeWire's
+  real-time thread (`PW_STREAM_FLAG_RT_PROCESS`) and never locks, allocates or touches a TEB.
+  Render keeps one period ahead of the granted quantum queued.
+- **The PulseAudio protocol** (`src/audio_pulse.cpp`, libpulse): PulseAudio, or PipeWire through
+  pipewire-pulse. Render streams target three periods.
+- Selection: PipeWire if the library loads and a server answers, else the PulseAudio protocol, else
+  the null endpoint. `TITANIA_AUDIO=pipewire|pulse|null` forces one; a forced server that is not
+  reachable leaves the null endpoint. Endpoint ids derive from the device name (PipeWire's
+  `node.name` is the name pipewire-pulse gives the device), so they are the same under both.
+- Endpoints are the server's sinks (render) and sources (capture; monitor sources are reached
+  through loopback instead), with stable `{0.0.0.00000000}.{guid}` / `{0.0.1.00000000}.{guid}`
+  ids. The default endpoint connects with no device name, so it follows the user's default
+  device in Plasma or pavucontrol. The lists follow the server: new devices are added, removed
+  ones become `DEVICE_STATE_NOTPRESENT`, and `IMMNotificationClient` hears about both and about
+  default-device changes.
+- `IAudioClient3` covers shared mode (any well-formed PCM/float format; the server resamples
+  and remaps) and emulated exclusive mode, in both event-driven and timer-driven styles,
+  with Windows' period and buffer rules and error codes.
+- Each stream owns the endpoint buffer the app writes into. A period thread (10 ms by
+  default, 3 ms minimum through `IAudioClient3`) hands the server exactly as much as it
+  requests, so pacing follows the sink's clock and there is no drift. It then signals the
+  app's event.
+- Capture (`IAudioCaptureClient`) runs the same way in reverse: the period thread moves what the
+  server recorded into the endpoint buffer, which is handed out in packets of one period with
+  device positions; overruns drop the oldest data and flag `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
+  `AUDCLNT_STREAMFLAGS_LOOPBACK` on a render endpoint records the sink's monitor.
+- `IAudioClock`/`IAudioClock2` report the *audible* position from the server's interpolated
+  timing, like Windows.
+- Sessions: streams with the same session GUID on an endpoint share `ISimpleAudioVolume` and
+  `IChannelAudioVolume` (also reachable through `IAudioSessionManager2`); session and stream
+  volume (`IAudioStreamVolume`) are applied in software on the way out, so per-application
+  volume on the desktop stays independent. `IAudioSessionControl2` reports state changes and
+  the other session events.
+- `IAudioEndpointVolume(Ex)` is the device's volume on the server (the scalar is the server's
+  volume, dB its software curve), with `OnNotify` for changes from either side. Requests go
+  out one at a time and stale reports are ignored until the server confirms them:
+  pipewire-pulse answers with the state the node last reported, so back-to-back changes would
+  otherwise undo each other.
+- Notifications (`IMMNotificationClient`, `IAudioEndpointVolumeCallback`, `IAudioSessionEvents`)
+  run on one Windows notification thread, never on the caller's or the server's thread.
+- Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
+  time, so games that insist on an audio device still run.
+- winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
+- **MIDI output** (`src/winmm_midi.cpp`, `src/midi_synth.cpp`): one device, "Microsoft GS Wavetable
+  Synth" (`MOD_SWSYNTH`), plus the MIDI mapper, as on Windows since Vista; no MIDI input devices.
+  Synthesis choice: a General MIDI SoundFont sounds best, but none ships with Titania and most
+  systems lack one, while games must never get silence or `MMSYSERR_NODRIVER`. So FluidSynth
+  (libfluidsynth loaded with dlopen, only once a SoundFont is found: `TITANIA_SOUNDFONT`, else the
+  distributions' default paths such as `/usr/share/soundfonts/default.sf2`) is used when available,
+  and otherwise a small builtin GM synthesiser: 64 two-operator FM voices with per-family patches
+  for the 128 programs, a synthesised drum kit, the common controllers/RPNs, GM/GS/XG resets and
+  master volume. `TITANIA_MIDI_SYNTH=builtin|fluidsynth` forces one. The synthesiser is shared by all
+  handles of a process (each handle ends only its own notes on close/reset/pause); applications
+  append time-stamped events to a lock-free ring (producers serialise among themselves) and the
+  render thread plays each a fixed latency (50 ms, more if the server's quantum needs it) after its
+  stamp at the exact frame, so onsets keep their spacing whatever the server's quantum (within
+  1 ms on PipeWire at 1024 frames). It queues only what the server takes, stops the stream after
+  2 s of silence, never locks or allocates in the callback; builtin synthesis costs ~7 us per
+  period on average (`TITANIA_MIDI_STATS=1` prints callback times,
+  `TITANIA_MIDI_DUMP=file.wav` records the output). `midiStream*` handles have a player thread
+  each (tempo, PPQN/SMPTE time division, `MEVT_F_CALLBACK`, pause/restart/stop, positions).
+  DirectMusic is not implemented.
+- **MCI** (`src/winmm_mci.cpp`): `mciSendString`/`mciSendCommand` A/W on builtin drivers:
+  waveaudio (WAV files through waveOut and the ACM mapper), sequencer (standard MIDI files on the
+  MIDI mapper, tempo map, controller chase on seek), mpegvideo/avivideo (the audio of anything
+  FFmpeg reads, decoded while it plays; setaudio volume; no video window), cdaudio answers `MCIERR_CANNOT_LOAD_DRIVER` (no
+  drive). One lock serialises commands (released while `play ... wait` waits); plays run on a player thread and post
+  `MM_MCINOTIFY` (successful/aborted/superseded). The string parser maps to the binary commands and
+  follows Windows' error codes; auto-open ("play file.wav") closes the device when playback ends.
+  Not yet: recording to a file, video windows, installable MCI drivers.
+- **XAudio2** (`src/xaudio2.cpp`): builtin 2.9/2.8 and the COM-registered 2.4-2.7, with X3DAudio,
+  for games without the redistributable (a native redistributable DLL still wins). One engine
+  thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
+  voice) into a WASAPI stream; XAPO effect chains, including builtin volume meter and reverb.
+  xWMA (WMA v2/Pro) and XMA2 source voices decode with FFmpeg (`src/xaudio2_codec.cpp`, libavcodec
+  loaded with dlopen) packet by packet into a small cache; the `XAUDIO2_BUFFER_WMA` packet tables
+  locate play and loop regions. A plain xWMA `WAVEFORMATEX` gets the decoder setup Microsoft's
+  encoder uses; an ASF-style `WMAUDIO2WAVEFORMAT` tail is used as given. With xWMA builtin, Proton's
+  Wine xaudio2 (FAudio) is not used as a fallback: the builtin engine covers what it did, without a
+  second engine and its own WASAPI streams.
+- **DirectSound** (`src/dsound.cpp`): every `IDirectSound` object mixes into one shared-mode WASAPI
+  stream (float, the endpoint's format, 20 ms, event driven) on a Windows mixer thread, as dsound does
+  since Vista: all buffers are software buffers. The mix reads straight from buffer memory (PCM
+  8/16/24/32-bit, float, `WAVEFORMATEXTENSIBLE` layouts), resamples with Catmull-Rom (an exact copy at
+  equal rates) and adds with a per-buffer channel matrix from volume, pan and the 3D model; it takes
+  only the device lock and never allocates. The write cursor is the mix position, the play cursor
+  trails it by what the device still holds; notifications fire when the mix position passes them,
+  `DSBPN_OFFSETSTOP` on Stop and at the end of one-shot buffers. 3D: inverse-distance rolloff, cones,
+  Doppler, head-relative/disabled modes, deferred settings, constant-power panning over the
+  endpoint's speakers (HRTF algorithms answer `DS_NO_VIRTUALIZATION`, as on Windows since Vista). The
+  nine standard DirectX effects are builtin DSP behind their parameter interfaces (`SetFX`,
+  `GetObjectInPath`); they run after rate conversion. `DSSCL_WRITEPRIMARY` gives the application the
+  primary buffer (secondary buffers are lost until `Restore`). Capture buffers sit on a WASAPI capture
+  stream in their own format; capture effects (AEC, noise suppression) answer `DSERR_FXUNAVAILABLE`.
+  `IKsPropertySet` exists and supports no property sets (no EAX), like Windows since Vista.
+- `IAudioMeterInformation` (from the endpoint or a session's `IAudioSessionControl`): the peaks of
+  the last period of this process's streams, after session/stream volume; 0 while nothing runs.
+  Other processes' audio is mixed by the server and not metered.
+- xapofx (`CreateFX` in xapofx1_0-1_5 and xaudio2_8/2_9, by either generation's CLSIDs): FXEQ (four
+  peaking bands), FXEcho (with `FXECHO_INITDATA`), FXMasteringLimiter (loudness gain, instant-attack
+  peak limiting below -0.1 dBFS) and FXReverb, as in-place XAPOs.
+- Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
+  their node volume).
+- **Media Foundation** (`src/mfplat.cpp`, `src/mfreader.cpp`, `src/mfsource.cpp`, `src/mftransform.cpp`,
+  `src/mfsession.cpp`, `src/mfsinks.cpp`; FFmpeg loaded with dlopen in `src/mfav.cpp`). Attribute
+  stores, media types, samples and event queues in mfplat; the source reader decodes inside itself.
+  Playback follows Windows' architecture: the source resolver (URLs, `MFCreateFile` byte streams,
+  sync and async) opens Titania's media source, which demuxes anything libavformat reads and delivers
+  compressed samples (H.264/HEVC as Annex B with `MF_MT_MPEG_SEQUENCE_HEADER`, AAC user data in the
+  `HEAACWAVEINFO` layout) through `IMFMediaStream` events. The decoders and converters are
+  synchronous MFTs under Windows' CLSIDs (H.264, HEVC, MPEG-4, VP8/9, WMV, MPEG-2, AAC, MP3, Opus, WMA,
+  FLAC; video processor, colour converter, resampler), each able to output any uncompressed type
+  (one libswscale/libswresample pass), with `MF_E_TRANSFORM_STREAM_CHANGE` like Windows' decoders;
+  `MFTEnum`/`MFTEnumEx`/`MFTGetInfo` list them with `MFTRegister`/`MFTRegisterLocal` MFTs. The
+  session activates the output nodes' sinks, the topology loader inserts one transform per branch
+  that goes straight to a type the sink takes, and the session then answers stream-sink sample
+  requests by pulling through the branch, ends segments with markers and the presentation when every
+  sink has rendered its marker. Commands run in order on a work queue and complete with their events.
+  Sinks run a presenter thread each against the presentation clock (system time source): sample
+  grabber (callback at presentation time, or at once with `MF_SAMPLEGRABBERSINK_IGNORE_CLOCK`), the
+  audio renderer on WASAPI (writes so each sample is heard at its time, volume and per-channel volume,
+  end marker after the device drained) and the EVR painting RGB32 frames into the window with GDI
+  (letterboxed, `IMFVideoDisplayControl`). Not yet: the sink writer, D3D-aware MFTs and DXVA, the
+  presentation clock's `IMFTimer`, time-stretched audio at rates other than 1 (muted), tee nodes,
+  custom EVR presenters/mixers, the audio renderer as time source (drift against the system clock).

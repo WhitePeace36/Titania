@@ -1,0 +1,62 @@
+# Gamepads (`src/xinput.cpp`, `src/wgi.cpp`, `src/winmm_joy.cpp`)
+
+XInput reads evdev nodes directly. logind's `uaccess` rules give the seat user access to
+joystick devices, so this needs no root and no compositor support. Steam Input's virtual
+pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same way.
+- **Discovery:** an initial scan plus inotify on `/dev/input`, including `IN_ATTRIB`,
+  because udev sets permissions after the node appears. A node counts as a gamepad if it
+  has `BTN_SOUTH` or `BTN_JOYSTICK` plus `ABS_X`, which filters out the motion and touchpad
+  sub-devices.
+- **Mapping is positional,** which is what XInput games assume. xpad reports the left face
+  button as 0x133, while Sony and Nintendo drivers follow the kernel gamepad spec, where
+  0x133 is `BTN_NORTH` (top), so the vendor id selects the layout.
+- **Axes:** sticks are rescaled from their ABS ranges with Y inverted. Triggers come from
+  `ABS_Z`/`ABS_RZ` (or `ABS_HAT2*`); otherwise `BTN_TL2`/`TR2` give digital 0/255. The
+  d-pad comes from `HAT0` or `BTN_DPAD_*`. `SYN_DROPPED` triggers a resync with
+  `EVIOCGKEY`/`EVIOCGABS`.
+- **Rumble** uses `FF_RUMBLE` (left motor = strong). It is re-armed while active, because
+  XInput vibration lasts until changed.
+- **User indices** are assigned on connect and kept until that pad disconnects.
+- **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
+  `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
+  (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`
+  export names.
+- Nodes are never grabbed, so Steam and the desktop keep working.
+- **Windows.Gaming.Input** (`src/wgi.cpp`, activated through `RoGetActivationFactory` from
+  `src/winrt.cpp`'s runtime class registry): `Gamepad` (the devices XInput maps; readings in WGI
+  units, `Vibration` on the rumble motors, vendor button labels), `RawGameController` (every
+  controller, numbered like DirectInput: axes 0..1, buttons, hats as eight-way switches, hardware ids),
+  `RacingWheel` (`ABS_WHEEL`, gear buttons or "wheel" in the name) and `FlightStick` (a trigger button
+  and X/Y); `ArcadeStick` lists nothing. Added/Removed events run on a dispatcher thread that the
+  input thread's listener only signals. Lists are snapshots; a controller's objects stay the same
+  while it is connected. Evdev has no trigger rumble motors (their values are kept, nothing moves),
+  and WGI's `ForceFeedbackMotor` objects are not provided (DirectInput has the effects).
+  `TryGetBatteryReport` reads the power supply whose device is the controller's (or an ancestor of
+  its input device) in `/sys/class/power_supply`: energy values when the driver has them, else the
+  percentage as remaining/full of 100; null for wired controllers.
+- **winmm joysticks** (`src/winmm_joy.cpp`): 16 ids, a controller keeps the lowest free one while
+  connected; `joyGetPosEx` with every flag (raw data, dead zone, four-way and continuous POV),
+  `joyGetDevCaps` A/W, thresholds, and `joySetCapture` posting `MM_JOY1/2*` messages from a window timer.
+- **Polling cost:** `XInputGetState(Ex)` reads a per-slot snapshot published under a sequence
+  count, without a lock. `XInputGetBatteryInformation` uses the controller's power supply (as WGI's
+  battery report; NiMH with a level from the charge, wired without one or while charging on USB): the
+  input thread finds the supply once, a low-priority battery thread reads it when a caller finds the
+  reading a second old; the caller never touches sysfs.
+- **Roadmap:** DirectInput custom forces (`FF_CUSTOM`) and action mapping; raw input HID reports
+  (`WM_INPUT` of type `RIM_TYPEHID`).
+
+**Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller
+tools) talks to `/dev/hidraw*`.
+- **Enumeration** reads sysfs: `report_descriptor`, `uevent` and the USB interface/device
+  directories above it (strings, serial, `bcdDevice`, interface number). Opening with access 0 needs
+  no permission on the node, as hidapi's enumeration expects. A device with several top-level
+  collections becomes one HID device per collection (`&Col0n`), each handle filtering its reports.
+- **Preparsed data** is built in Windows' layout because hidapi reads it directly; `HidP_*` work on it.
+- **Device tree** for setupapi/cfgmgr32: HID nodes under the USB interface/composite device or a
+  `BTHENUM` node, with the hardware/compatible IDs hidapi uses to tell USB from Bluetooth. DEVINSTs
+  are stable; unplugged devices stay as phantoms.
+- **Reads**: each handle with read access has a ring of `HidD_SetNumInputBuffers` reports filled
+  by a native reader thread; overlapped reads complete from it or wait.
+- **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
+  `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
+- `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).

@@ -41,7 +41,7 @@ ifeq ($(shell $(PKGLIBS) --exists $(FFMPEG) && echo y),y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell $(PKGLIBS) --cflags $(FFMPEG))
 endif
 
-# Wayland protocols used by the windowing layer (all standard or staging; see docs/ARCHITECTURE.md)
+# Wayland protocols used by the windowing layer (all standard or staging; see docs/arch/wayland.md)
 PROTOCOLS := \
   stable/xdg-shell/xdg-shell.xml \
   stable/viewporter/viewporter.xml \

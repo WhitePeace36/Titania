@@ -122,7 +122,7 @@ template <class C> void string_destroy(basic_string<C> *s)
 /* builtin functions of other DLLs */
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 /* ... looked up once: the export tables are fixed after startup. The slow path is a separate ms_abi
- * function, so exports using this do not spill xmm6-15 for a SysV call (ARCHITECTURE.md §2). */
+ * function, so exports using this do not spill xmm6-15 for a SysV call (docs/arch/process.md). */
 WINAPI void *lookup_slow(void **slot, const char *dll, const char *name);
 inline void *cached_api(void **slot, const char *dll, const char *name)
 {

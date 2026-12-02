@@ -1,8 +1,25 @@
 # Titania: rules for AI coding sessions
 
 Titania is a Wayland-native Windows compatibility runtime for x86-64 Linux (no X11, no
-XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the roadmap) and
-`docs/LANGUAGE.md` before changing anything.
+XWayland, no wineserver). Read `docs/LANGUAGE.md` and `docs/arch/README.md` (goals,
+performance design, status and roadmap) before changing anything; before changing a subsystem,
+read its file in `docs/arch/`. `README.md` is for users (build, install, run).
+
+## Design docs per source file (`src/`)
+- `docs/arch/process.md`: process, ntdll_thread, ntdll_vm, kernel32*, seh*, codepage
+- `docs/arch/loader.md`: loader, ntdll_ldr, actctx, ordinals
+- `docs/arch/sync.md`: sync, shobj, kuser (clocks)
+- `docs/arch/window.md`: user32*, messages, nonclient, display, clipboard, imm, oledrag, xwindow, xembed
+- `docs/arch/wayland.md`: wayland, wlhints, vblank, Makefile protocol list
+- `docs/arch/graphics.md`: vulkan*, opengl, d3d10, gdi*, pace, seh32 (32-bit)
+- `docs/arch/crt.md`: msvcrt*, crt_*, vcruntime, msvcp*, redist, mscoree
+- `docs/arch/registry.md`: registry, msi_*, cab* (Windows Installer)
+- `docs/arch/setupapi.md`: setupapi_inf, advpack, regsvr32
+- `docs/arch/net.md`: ws2_32
+- `docs/arch/com-audio.md`: include/com.h, com_runtime, marshal, orpc, audio*, xaudio2*, dsound, winmm_*, midi_synth
+- `docs/arch/gamepads.md`: xinput, wgi, winmm_joy, dinput*, joystick, hid
+- No arch file, read the comment at the top of the source: hbroker (handle broker), msi_api,
+  crypto*, crypt32, mfplat/mf*, wic*, iocp, uring, threadpool, proton, steam, anticheat.
 
 ## Git
 - Never put a `Claude-Session` line or a session URL in commit messages.
@@ -36,7 +53,7 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
 
 ## ms_abi performance
 - An `ms_abi` function that may call SysV code spills xmm6–15 in its prologue. Route rare slow
-  paths through small `noinline` trampolines (ARCHITECTURE.md §2).
+  paths through small `noinline` trampolines (docs/arch/process.md).
 
 ## Verification
 - Always verify with `make check` (it rebuilds). Never trust an old binary after a failed build.

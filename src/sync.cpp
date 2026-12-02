@@ -4,7 +4,7 @@
  * Kernel objects (events, mutexes, semaphores, threads, processes) have per-object locks and
  * per-thread futex wake words; signallers hand objects to waiters directly, and
  * WaitForMultipleObjects (any/all) is exact (see "object locks and waits" below and
- * docs/ARCHITECTURE.md §5). User-mode primitives (CRITICAL_SECTION, SRWLOCK,
+ * docs/arch/sync.md). User-mode primitives (CRITICAL_SECTION, SRWLOCK,
  * CONDITION_VARIABLE, WaitOnAddress, InitOnce) are plain futex code on the caller's memory, as
  * on Windows.
  */
@@ -459,7 +459,7 @@ tt_object *tt_named_insert(tt_object *o)
  *
  * Hot paths are ms_abi; calls to SysV code force xmm6-15 spills in their prologues, so the slow
  * paths (futex calls, clocks, shared pages) go through ms_abi noinline trampolines
- * (ARCHITECTURE.md §2). Everything here is plain futex code: native threads without a TEB may
+ * (docs/arch/process.md). Everything here is plain futex code: native threads without a TEB may
  * signal objects. */
 
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }

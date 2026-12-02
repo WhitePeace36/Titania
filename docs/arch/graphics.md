@@ -1,0 +1,224 @@
+# Graphics (`src/vulkan.cpp`, `src/opengl.cpp`, `src/gdi*.cpp`)
+
+- `vulkan-1.dll`/`winevulkan.dll` are builtins. `gen_vulkan.py` generates an `ms_abi` thunk
+  for every command in the vendored Vulkan 1.4 headers (633 commands). Struct layouts are
+  identical on x86-64, so a thunk only changes calling convention. `VkAllocationCallbacks`
+  are dropped because they would be ms_abi functions called by the driver.
+- Hand-written commands:
+  - `VK_KHR_win32_surface` → `VK_KHR_wayland_surface` on the HWND's subsurface, or
+    `VK_EXT_headless_surface` without a compositor (useful for CI and benchmarks).
+  - Instance and device extension lists hide Linux-only extensions (`*_fd`, dma-buf, DRM,
+    Xlib/XCB/Wayland) and advertise `VK_KHR_win32_surface`.
+  - `currentExtent` reports the client size, like Windows drivers (Wayland reports
+    "undefined").
+  - Calibrated timestamps offer `VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR` instead of the
+    host's CLOCK_MONOTONIC(_RAW), as Windows drivers do: QPC is CLOCK_BOOTTIME in 100 ns ticks, so
+    the driver's CLOCK_MONOTONIC timestamps get the suspended time added ([sync.md](sync.md) "Clocks") and are
+    divided by 100. DXVK's and VKD3D-Proton's
+    `VK_EXT_present_timing` support and `GetClockCalibration` map their times through it.
+  - Debug-utils/report callbacks are wrapped from ms_abi to host.
+- `vkGetPhysicalDeviceSurfaceSupportKHR` on a Wayland-backed surface also requires the
+  driver's `vkGetPhysicalDeviceWaylandPresentationSupportKHR`. Mesa answers "supported" for
+  any graphics queue and only fails later with `VK_ERROR_SURFACE_LOST_KHR` when it cannot
+  present to the compositor (a hardware driver on a compositor without `linux-dmabuf`); a
+  Windows driver's answer is truthful, and apps pick their GPU with it.
+- Function pointers come from the host loader's instance-level trampolines, which are valid
+  for every device. **Planned optimization:** per-device dispatch tables keyed by the
+  dispatchable handle, to drop the loader trampoline hop for `vkCmd*`.
+- **DXVK requirements** (from its import table: 237 imports across kernel32, msvcrt, user32,
+  gdi32, advapi32, setupapi and version) are all provided. D3DKMT entry points (shared
+  resources via KMT handles, keyed mutexes) return `STATUS_NOT_SUPPORTED`, which DXVK treats
+  as "feature unavailable". `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` follow
+  the monitor's vblank grid from `wp_presentation` feedback (`src/vblank.cpp`; scan lines from the
+  EDID timing, else a CVT reduced-blanking estimate). DXGI's `WaitForVBlank` is DXVK's own.
+
+## Frame pacing: who uses `fifo-v1`, `commit-timing-v1` and `VK_EXT_present_timing`
+
+Audit of 2026-11-30 (Mesa 26.3.1 source, `wayland-info` and `vulkaninfo` on private compositors;
+no game was run for it and no protocol trace taken):
+
+| | Weston 15.0.1 (headless) | KWin 6.8.3 `--virtual` |
+|---|---|---|
+| `wp_fifo_manager_v1` | v1 | v1 |
+| `wp_commit_timing_manager_v1` | v1 | **not advertised** (a real DRM session was not checked) |
+| `wp_presentation` | v2, CLOCK_MONOTONIC_RAW | v2, CLOCK_MONOTONIC |
+| RADV `presentAtAbsoluteTimeSupported` | yes | **no** (Mesa: commit-timing and fifo) |
+
+- **Mesa's Wayland WSI** binds both protocols by itself (`MESA_VK_WSI_DEBUG=nowlts` turns the
+  timestamps off) and creates one `wp_fifo_v1` and, with `wp_presentation`, one `wp_commit_timer_v1`
+  per swapchain surface. Only `VK_PRESENT_MODE_FIFO_KHR` uses them: `set_barrier` + `wait_barrier`
+  per present, plus a timestamp with commit-timing; without fifo-v1 it throttles on frame callbacks.
+  MAILBOX and IMMEDIATE use neither. Mesa's EGL uses neither at all.
+- **`VK_EXT_present_timing`**: RADV exposes it (lavapipe does not). Stage queries
+  (`IMAGE_FIRST_PIXEL_OUT`, `QUEUE_OPERATIONS_END`) need only `wp_presentation`; presenting at an
+  absolute time needs commit-timing and fifo, so it works on Weston and not on KWin's virtual
+  backend. Relative time is never offered on Wayland.
+- **Titania hides none of it**: `hidden_ext` in `src/vulkan.cpp` does not list `VK_EXT_present_timing`,
+  `VK_KHR_present_id(2)`, `VK_KHR_present_wait(2)`, swapchain-maintenance1 or calibrated timestamps,
+  and the generated thunks forward the four present-timing commands (plain forwards on x86-64,
+  converting thunks on i386, the latter not exercised at run time yet). Titania creates no fifo or
+  commit-timer object on the content surface. One gap: a `vkQueuePresentKHR` that mixes a
+  cross-process swapchain with local ones re-presents the local ones without their `pNext` chain
+  (present timing, present id, present mode are lost for that call).
+- **DXVK 3.2** uses the extension by default (`dxvk.enablePresentTiming`): timing feedback for frame
+  statistics in FIFO modes, and target-time presents only under a frame-rate limit below the refresh
+  rate when absolute time is supported; otherwise `present_wait` and its sleep-based limiter.
+  **VKD3D-Proton 3.1** references the extension and has a frame-rate limiter with a CPU fallback
+  (`VKD3D_FRAME_RATE`); its exact conditions were not verified (release binaries, no source here).
+- Titania has no frame limiter of its own (the D3D layers bring theirs), so there is nothing to
+  move onto timestamps there.
+
+**GDI frames (`src/pace.cpp`, opt-in).** `TITANIA_COMMIT_PACING=fifo|time|both` lets a GDI frame
+that looks like a new animation frame (half a refresh period or more after the commit before, one
+or two commits not presented yet) queue behind its predecessor instead of replacing it: a
+`wait_barrier`, and/or a timestamp half a period before the vblank after the predecessor's on
+`src/vblank.cpp`'s grid (only once feedback anchored it; converted to the compositor's clock).
+Flushes in quick succession, a third frame behind a queue, a window on no output and four periods
+of silence stay unconstrained. Each paced commit has its own `wp_presentation` feedback. Without
+the knob neither manager is bound and no window carries pacing state beyond a few counters.
+
+Hiding a window while a paced commit may still wait in the compositor gives the window a fresh
+`wl_surface` (`replace_surface`): the unmapping commit would queue behind the waiting frame, and a
+new `xdg_surface` on a surface that still has a buffer is a protocol error on Weston. Waiting for
+the queue instead cost 100-125 ms per hide on KWin for a minimised window that kept animating (its
+barrier is lifted only at KWin's own slow pace) and, since the wait had to let go of the Wayland
+lock, let a concurrent `ShowWindow` slip in and leave the window shown but never configured. The
+old surface goes with its fifo/timer objects once a `wl_display.sync` confirms that the unmap's
+leave events are through; the content subsurface, a pointer lock or confinement and an idle
+inhibitor move to the new one.
+
+It is **off by default** because the measurements do not justify it: a 144 Hz GDI animation with
+a timer that is up to 0.4 periods early or late, last 256 of 600 frames, four alternated runs on a
+loaded machine (`pace.exe measure`, `TITANIA_COMMIT_PACING=track` as the baseline):
+
+| headless Weston 144 Hz | frames dropped | refreshes that repeated a frame | commit-to-light |
+|---|---|---|---|
+| unpaced | 17-50 (mean 30) | 12-24 | 1.22 periods |
+| `fifo` | 3-14 (mean 9) | 0-6 | 1.70 periods |
+| `time` | 13-28 (mean 20) | 12-16 | 1.25 periods |
+| `both` | 8-43 (mean 21) | 2-32 | 1.81 periods |
+
+On KWin's virtual backend (fifo only) nothing was gained: 6-22 dropped unpaced, 14-18 with
+`fifo`, at 0.99 against 1.32 periods of latency. In the quietest runs of an earlier series the same
+animation lost no frame in any mode. Both test compositors are poor stand-ins for a display (headless Weston
+re-phases its refresh to the client when idle, KWin's virtual output stalls for 20 periods and
+more); the figures on a real output are still to be measured.
+
+## OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
+
+Chosen for performance: GL calls go straight into the host driver. GL-on-Vulkan (Zink) or a
+PE-side GL would only add work.
+
+- `gen_opengl.py` reads the system `GL/gl.h` and `GL/glext.h` and generates one ms_abi thunk
+  per function (2974). The 336 GL 1.0/1.1 functions are opengl32 exports, as on Windows; the
+  rest come from `wglGetProcAddress`. GL types have the same layout on Win64 and Linux x86-64
+  (no `long`, `GLhandleARB` is 32-bit on both), so a thunk only changes the calling convention.
+- Host pointers are resolved once, at the first WGL call, from `libOpenGL.so.0` and
+  `eglGetProcAddress`. These are glvnd dispatch stubs, valid for every context and thread, so
+  a thunk is a load and an indirect call. Measured on radeonsi: 8.1 ns for `glColor4ub` and
+  5.1 ns for `glIsEnabled`, against 4.3 and 2.9 ns native. The difference is the
+  xmm6–15 save/restore that every ms_abi→SysV call needs ([process.md](process.md)); a real draw call costs
+  hundreds of ns.
+- Pixel formats are a fixed list (depth/stencil 24/8, 24/0, 16/0, 0/0; single and double
+  buffered; 0/2/4/8 samples), each matched to an EGL config at startup. On Wayland the
+  configs are XRGB (opaque, eligible for direct scanout); `cAlphaBits` still reports 8, like
+  Windows ICDs. Surfaces are sRGB-capable when `EGL_KHR_gl_colorspace` exists, so
+  `GL_FRAMEBUFFER_SRGB` works as on Windows.
+- Contexts are created with `EGL_KHR_no_config_context`. `wglCreateContext` gives the newest
+  compatibility profile. `wglCreateContextAttribsARB` maps version, profile (core, compat,
+  ES), debug, forward-compatible, robustness and no-error. `wglShareLists` recreates the
+  second context sharing, which works only before its first use (EGL shares at creation).
+- Window surfaces live on the HWND's content subsurface (the one Vulkan uses, scaled by its
+  viewport for mode emulation) through `wl_egl_window`; the size follows the client rect at
+  `wglMakeCurrent` and `SwapBuffers`.
+- **Pacing:** EGL's swap interval stays 0. With `wglSwapIntervalEXT(1)` (the default),
+  `SwapBuffers` requests a frame callback before the commit and the next swap waits for it,
+  for at most 100 ms. Mesa's own interval-1 path waits without a timeout, so an invisible or
+  minimised window would hang. Measured on Weston: 30 swaps take 482 ms at interval 1 and
+  18 ms at interval 0.
+- Without a compositor, rendering goes into pbuffers on Mesa's surfaceless platform and
+  `SwapBuffers` flushes. On compositors without dmabuf (pixman Weston), Mesa falls back to
+  llvmpipe by itself.
+- `program_invocation_name` is set to the game's `.exe` (`TITANIA_GL_EXE_NAME=0` disables
+  this), so Mesa's per-application drirc options apply, including glthread for listed games,
+  as they do under Wine.
+- Debug-output callbacks are ms_abi; a SysV trampoline calls them, on a TEB created on demand
+  if the driver reports from its own thread.
+- `wglUseFontBitmaps` builds `glBitmap` display lists from GDI glyphs.
+- Not implemented: `PFD_DRAW_TO_BITMAP`, `WGL_ARB_pbuffer`, layer planes,
+  `wglUseFontOutlines`. Child windows render into their top-level window's surface without an
+  offset.
+
+## Direct3D 10 (`src/d3d10.cpp`)
+
+DXVK 2+ ships only `d3d10core.dll`. `d3d10.dll`/`d3d10_1.dll` are builtins that find the DXGI
+factory and adapter, create the device through `D3D10CoreCreateDevice` (DllMain of the native
+DLLs runs first), query `ID3D10Device1` for the `*1` variants and create the swap chain through
+the factory. The effects framework and the shader compiler entry points return `E_NOTIMPL`.
+
+## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
+
+- Objects live in a generation-checked handle table.
+- Drawing goes into 32-bpp views (other formats through a shadow copy of only the area an
+  operation touches; palette lookups go through a per-bitmap cache).
+- A span painter implements ROP2; blits implement ROP3, on all 32 bits of a pixel as Windows' DIB
+  engine does. Blits clip the destination (rectangle, surface, clip region) before fetching
+  anything: 1:1 blits read source rows directly (32 bpp: memcpy; paletted to 8 bpp: an index map),
+  stretches gather rows through a column table, and the common source rops have their own loops.
+  Extreme coordinates only cost their visible part (long lines, tall polygons).
+- 1 bpp bitmaps follow Windows' colour rules (DDB to DDB copies bits; colour to mono maps the
+  source DC's background to 1; pens/brushes/text get the mono fix-up); PALETTEINDEX goes through
+  the DC's palette, DIBINDEX through the colour table.
+- Every BITMAPINFO goes through one parser (core and V4/V5 headers, DIB_PAL_COLORS, 32-bit size
+  overflow); GetDIBits/SetDIBits map scan lines as Windows does (top-down DIBs count from the bottom).
+- The scanline rasteriser uses the pixel-centre rule.
+- pixman provides regions and HALFTONE filtering. Text uses FreeType and fontconfig.
+- A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
+  the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a
+  Weston screenshot, `tests/repaint.c` every committed frame through the TitaniaWlTestFrames hook.
+
+## 32-bit programs (`make all32`, `src/seh32.cpp`)
+
+32-bit PE programs run in a 32-bit build of the runtime (multilib, as Wine did for 20 years): the
+program calls the runtime directly, without per-call thunks or structure translation. The 64-bit
+`titania` re-executes a PE32 program in it (`TITANIA32`, `./titania32` or `build32/titania`) and
+the reverse, so `CreateProcess` works across architectures; .NET IL-only images stay 64-bit.
+
+- `WINAPI` is `stdcall` on i386, `CDECL` marks the C runtime and varargs exports
+  (`gen/cdecl_exports.py`); 64-bit members are 8-aligned typedefs (MSVC layout); `TT_PAD64` marks
+  padding that only exists on x64; TEB/PEB offsets per architecture.
+- The TEB is a per-thread GDT TLS entry (`set_thread_area`) in `%fs`; glibc keeps `%gs`.
+- Frame-based SEH: signals become exceptions dispatched on the faulting stack through the
+  `fs:[0]` chain; `RtlUnwind`, `RaiseException`, contexts and `setjmp` in `seh_asm.S`. The kernel
+  restores `esp` from `REG_ESP` of the sigcontext.
+- Built with `-mincoming-stack-boundary=2`: Windows only guarantees 4-byte stack alignment on x86.
+- Unimplemented stdcall imports pop their arguments (`ret N`): the sizes come from Wine's .spec
+  files (`gen/gen_stub_args.py` -> `src/stub_args.inc`).
+- msvcrt's x86 exception helpers (`src/msvcrt_eh32.cpp`) for programs linked against the system
+  msvcrt.dll: `_except_handler3/4`, `_local_unwind2/4`, `__CxxFrameHandler3`, `_CxxThrowException`,
+  rethrow, `type_info`. After a catch block the function's saved ESP is put back, as MSVC's
+  `CallCatchBlock` does (catch funclets overwrite it). `tests/msvceh32.cpp` is built by clang for
+  `i686-pc-windows-msvc` without a CRT, so it exercises exactly these helpers.
+- Vulkan (`gen/gen_vulkan32.py`, `src/vulkan32.h`): MSVC aligns 64-bit members to 8 bytes and the
+  Linux i386 ABI to 4, so 172 structures differ. The generator lays out every structure of the
+  vendored headers for both ABIs and emits member programs (copy, inline struct, struct array with
+  its count member, array of struct pointers, pNext); an interpreter converts parameters in and
+  outputs back per call, using an arena. Thunks are stdcall (VKAPI_CALL on x86). Array lengths come
+  from the naming convention (`stageCount`/`pStages`, or the count directly before the pointer).
+  Unions are copied verbatim, so the extensions that select a union member through another field
+  (descriptor heap/buffer, acceleration structures, device-generated commands) are not offered to
+  32-bit programs.
+- Direct3D 8/9: DXVK on the converted Vulkan bridge (d3d8/9/10/11); ddraw/D3D7 through d7vk.
+  Titania never uses wined3d (nor Wine's d3dcompiler_47, which imports it): `d3dcompiler_*` are
+  Titania's own fallback builtins on vkd3d-shader (`src/d3dcompiler.cpp`).
+
+## Upstream finding: DXVK submission-timeout race
+
+While bringing up DXVK 3.2, Titania's fast thread start exposed a data race in DXVK:
+`DxvkSubmissionQueue` starts `m_finishThread` in its member-initializer list, but
+`m_submissionTimeout` is declared *after* the thread members, so its default
+(5 s) is assigned later. The finish thread caches the timeout at the top of its loop, can
+read 0, treats the first submission as a GPU hang, and releases command buffers that are
+still executing. The driver then crashes reading freed memory. Wine's slower thread
+creation usually hides it. Fix: declare the field before the threads
+(`packaging/patches/dxvk/submission-timeout-race.patch`); it is worth reporting upstream.

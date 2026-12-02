@@ -1,0 +1,28 @@
+# Networking (`src/ws2_32.cpp`)
+
+A `SOCKET` is the host file descriptor. Everything Winsock defines differently is translated
+at the boundary: address-family numbers inside sockaddrs (`AF_INET6` is 23 on Windows and 10
+on Linux), `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6`/`IPPROTO_TCP` option numbers and value
+formats (`SO_RCVTIMEO` is a DWORD of milliseconds, `linger` uses `u_short` fields, Linux
+reports doubled buffer sizes), `addrinfo` (field order differs), `hostent` (short fields),
+`fd_set` (an array of sockets rather than a bitmask; `select` runs on `poll`, so there is
+no `FD_SETSIZE` limit), 32-bit `timeval`, `WSAPOLLFD` event bits, `getaddrinfo` flags and
+`EAI_*` codes, and `errno` → `WSAE*` (non-blocking `connect` reports `WSAEWOULDBLOCK`, as
+on Windows). New IPv6 sockets default to `IPV6_V6ONLY`, matching Windows.
+One native reactor thread watches sockets with epoll for overlapped operations (events, IOCP,
+completion routines), `AcceptEx`/`ConnectEx`, `WSAEventSelect` and `WSAAsyncSelect`. Both select
+kinds share the network-event state (mask, events reported but not yet re-enabled by
+`recv`/`send`/`accept`/`connect`, error codes); `WSAAsyncSelect` posts one message per event from the
+reactor through the native-thread post path (`tt_post_native`), under the socket lock, so nothing
+arrives after a new selection or `closesocket`.
+`WSAAsyncGetHostByName`/`ByAddr`, `WSAAsyncGetServByName`/`ByPort` and `WSAAsyncGetProtoByName`/
+`ByNumber` look up on a native thread each and copy Windows' `hostent`/`servent`/`protoent` layout
+(pointers into the caller's buffer, 32/64-bit) before posting; the copy and `WSACancelAsyncRequest`
+share a lock, so a cancelled request never touches the buffer. `getprotobyname` uses Windows'
+protocol table, not the host's `/etc/protocols`.
+`wsock32` has its own ordinal numbers (`#10`-`#12` are `inet_addr`/`inet_ntoa`/`ioctlsocket`, not
+ws2_32's order) and Winsock 1.1 `IPPROTO_IP` option numbers in its `getsockopt`/`setsockopt`; the
+rest resolves through the group (ws2_32, mswsock). mswsock carries the NT4 name-service calls
+(`EnumProtocols`, `GetTypeByName`/`GetNameByType` on `SVCID_TCP`/`SVCID_UDP` GUIDs from the services
+database, `GetAddressByName` as `CSADDR_INFO`) and the BSD extras (`dn_expand`, `rresvport`,
+`inet_network`). Blocking hooks answer Winsock 1.1 callers only, as on Windows.

@@ -678,7 +678,7 @@ const Entry ENTRIES[] = {
     /* The DirectX End-User Runtime (June 2010, the last one): D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.0-2.7, XACT,
      * X3DAudio, XAPOFX, XInput 1.1-1.3. One 32-bit package (a WEXTRACT archive around DXSETUP.exe) installs the x64 and
      * the x86 DLLs. Microsoft re-signed the file in 2025 (SHA-2, Root 2011); the pin is that file. XInput is not a
-     * trigger: Titania's builtin xinput serves those names (src/loader.cpp, builtin-only), see ARCHITECTURE.md. */
+     * trigger: Titania's builtin xinput serves those names (src/loader.cpp, builtin-only), see docs/arch/crt.md. */
     { "directx", "Microsoft DirectX End-User Runtime (June 2010)", "the Microsoft DirectX End-User Runtime", "Microsoft's DirectX End-User Runtime (June 2010)", "9.29.952.3111",
       { { nullptr, nullptr },
         { "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe",

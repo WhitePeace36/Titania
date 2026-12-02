@@ -9,8 +9,8 @@ fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DL
 
 ## 2026-12-01: QueryPerformanceCounter on CLOCK_BOOTTIME
 
-QPC moved from CLOCK_MONOTONIC to CLOCK_BOOTTIME (it counts host suspend, as on Windows; §5
-"Clocks" in ARCHITECTURE.md). Both are vDSO clocks here. Where a CLOCK_MONOTONIC time stamp goes
+QPC moved from CLOCK_MONOTONIC to CLOCK_BOOTTIME (it counts host suspend, as on Windows;
+"Clocks" in arch/sync.md). Both are vDSO clocks here. Where a CLOCK_MONOTONIC time stamp goes
 out as a QPC value (DwmGetCompositionTimingInfo, calibrated Vulkan timestamps) the suspended time
 is added, and the cached value is checked against the clocks in the call: one more vDSO read.
 
@@ -102,7 +102,7 @@ slow path: fstat, the file pointer, the lock list under the mutex, one F_OFD_GET
 ## 2026-11-30 (later): the tick count and interrupt time on CLOCK_BOOTTIME
 
 GetTickCount(64), timeGetTime and QueryInterruptTimePrecise moved from CLOCK_MONOTONIC to
-CLOCK_BOOTTIME (they count host suspend, §5 "Clocks" in ARCHITECTURE.md). Both clocks are served
+CLOCK_BOOTTIME (they count host suspend, "Clocks" in arch/sync.md). Both clocks are served
 by the vDSO on this VM (kvm-clock; strace shows no `clock_gettime` syscalls; native 25.1 ns vs
 26.3 ns x86-64, 41.5 vs 41.8 ns i386). A bench of best-of-21 x 1M calls per function, pinned to
 one CPU, nice 5, load 13-18 on 14 vCPUs (other agents building), base and new alternated
@@ -164,7 +164,7 @@ The other agents were building at the same time: load average 1.1-1.8 of 6 CPUs.
 | 7-Zip 23.01 `7z i` | 9 ms | 9 ms | 51 ms |
 | .NET 10 self-contained console probe | 43 ms | 43 ms | 128 ms |
 
-- **Image cache** (ARCHITECTURE.md §3): Chromium's chrome.dll and Godot's executable used to be
+- **Image cache** (arch/loader.md): Chromium's chrome.dll and Godot's executable used to be
   copied section by section into private memory in every process. Mapped from the page-aligned
   cache entry they fault in lazily and are shared: Godot's start goes from 56k to 12.7k page
   faults and from ~210 to ~130 ms of CPU time (`perf stat`, quiet machine: 250 -> 160 ms wall).
@@ -230,7 +230,7 @@ completion port, MB/s and average latency per read; *cold*: evicted with
 
 `tt_sync_lock`, one lock around every event, mutex, semaphore, thread and process object and
 every wait, is gone: each object has its own futex lock and waiter list, signallers hand objects
-directly to waiters, and a waiter about to sleep spins up to 20 µs first (ARCHITECTURE.md §5).
+directly to waiters, and a waiter about to sleep spins up to 20 µs first (arch/sync.md).
 Same VM (6 vCPU, kernel 7.3.6-lunar), SCHED_OTHER at nice 0 (`chrt -o -p 0`, `renice -n 0`, checked
 before measuring; wineserver reniced the same way). Titania before (origin/main 9fa2c10), Titania
 after and **Wine 11.23 with ntsync** alternated, median of 5 rounds. Wine ran in its own prefix with

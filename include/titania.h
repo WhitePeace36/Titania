@@ -988,7 +988,7 @@ uint64_t tt_monotonic_100ns(void);
 uint64_t tt_boottime_100ns(void);
 extern int32_t tt_suspend_test_ms;   /* below 0: CLOCK_BOOTTIME behind CLOCK_MONOTONIC, as a time namespace can set them */
 /* QueryPerformanceCounter's clock: CLOCK_BOOTTIME in 100 ns (10 MHz). Like Windows' QPC it counts the time the
- * machine was suspended (docs/ARCHITECTURE.md, "Clocks"). Everything handed to a program as a QPC value comes
+ * machine was suspended (docs/arch/sync.md, "Clocks"). Everything handed to a program as a QPC value comes
  * from here, or from a CLOCK_MONOTONIC time stamp plus tt_suspend_bias_ns(). */
 static inline uint64_t tt_qpc_100ns(void) { return tt_boottime_100ns(); }
 /* CLOCK_BOOTTIME - CLOCK_MONOTONIC in ns: the time spent suspended (with tt_suspend_test_ms), rounded down

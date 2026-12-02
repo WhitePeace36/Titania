@@ -14,7 +14,7 @@
  * Exports that can set a stream's state are wrapped (tt_msvcp_guard): when the state matches the
  * exceptions() mask, ios_base::failure is thrown from the program's frame after the call returns.
  * An exception thrown by a program's streambuf through these functions cannot be caught here:
- * builtin frames are not unwound (docs/ARCHITECTURE.md §4).
+ * builtin frames are not unwound (docs/arch/process.md, "Structured exception handling").
  */
 #ifdef __x86_64__
 #include "msvcp.h"

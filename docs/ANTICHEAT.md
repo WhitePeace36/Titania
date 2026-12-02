@@ -70,7 +70,7 @@ Whether Epic's runtime path then works on Titania is not verified.
 What the bootstrapper's Linux module needs from the process (observed in a live run with Polygon, bootstrapper
 1.6.5; Proton's side in Valve's Wine): it is mapped into the bootstrapper from a memfd, then looks for the
 executable of the process in `/proc/self/maps` (Wine maps every image's headers from its file; Titania now does
-too, `docs/ARCHITECTURE.md` "Image headers from the file"; without it: "Failed to get the process' path", launcher
+too, `docs/arch/loader.md` "Image headers from the file"; without it: "Failed to get the process' path", launcher
 code 208). A game it starts gets `EAC_LAUNCHERDIR` and, as under Proton (`ntdll/unix/server.c`), writes its Windows
 pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with the switch on only. The
 path is fixed (`TMPDIR` does not apply): launcher and game must see the same `/tmp`, so a sandbox that gives each
@@ -120,7 +120,7 @@ Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` t
 ## Known limits
 
 - x86-64 base DLL export directories point at thunks that jump to the functions GetProcAddress and
-  the import tables use (docs/ARCHITECTURE.md, "Builtin images"): an anti-tamper check that compares
+  the import tables use (docs/arch/loader.md, "Builtin images"): an anti-tamper check that compares
   an IAT entry with the export table, or hooks through the export table, sees a mismatch. Whether a
   runtime does so is not known; it is not changed because it would cost every base-DLL call a jump.
 - Unturned (plain, no BattlEye) reaches the main menu, then a Mono `DynamicMethod` getter

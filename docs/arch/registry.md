@@ -1,0 +1,133 @@
+# Registry (`src/registry.cpp`)
+
+Two hives, `$PREFIX/system.reg` (HKLM, HKU) and `$PREFIX/user.reg` (HKCU), in a small text
+format (`TITANIA REGISTRY 1 <epoch>`; `[escaped\\path] filetime` key lines, `"name"=sz:/expand:/
+dword:/hex(type):` value lines). The tree lives in memory, keyed by lowercase UTF-16. The files are
+snapshots: every change goes at once into a change log next to them (`system.reg.log`, one text
+record per change, appended under `flock("<hive>.lock")`), and the other processes of the prefix
+apply the log's new records on their next registry call. A counter per hive in the mmapped
+`registry.gen` tells them that the log grew, so a read that finds nothing new costs one atomic
+load; a writer applies the others' records before appending its own, so all processes see one
+order and no update is lost. RegNotifyChangeKeyValue sees other processes' changes through a
+native thread waiting on a futex word in the same page. A log over 1 MiB, and the changes left at
+process exit, are folded into a new snapshot (temp file + rename) with the next epoch; a log whose
+epoch is older than its snapshot (a crash between the two renames) is ignored. Volatile keys
+(`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
+records the boot it belongs to, so they are gone after a reboot.
+`HKCR` is `HKLM\Software\Classes`, `HKCU` is `HKU\.Default`; sign-extended predefined
+handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
+**WOW64 views** as on Windows 7 and later: a 32-bit process sees `HKLM\Software` through
+`Software\Wow6432Node`, except the keys Microsoft lists as shared (Policies, Clients, Fonts,
+FontSubstitutes, Image File Execution Options, SystemCertificates, ...); `Software\Classes` is shared
+except `CLSID`, `Interface`, `DirectShow`, `Media Type` and `MediaFoundation`, which a 32-bit process
+finds in `Classes\Wow6432Node` (HKLM and `HKCU\Software\Classes`). `KEY_WOW64_32KEY`/`64KEY` pick
+the view in every open, create and delete (`RegOpenKeyEx`, `RegCreateKeyEx`, `RegDeleteKeyEx`,
+`RegGetValue`'s `RRF_SUBKEY_WOW64*`, and `NtOpenKey`/`NtCreateKey` in 32-bit processes only: a 64-bit
+process's kernel ignores them, as on Windows); a handle keeps its view, and an open
+without a flag uses its parent handle's. The redirection works on the key's full path, like the
+kernel's: a relative open below a 64-bit handle is redirected too, an explicit `Wow6432Node` is the
+32-bit key in every view (and the shared key, for a shared one, in the 32-bit view), and the 64-bit
+view is the tree as stored apart from the link `HKLM\Software\Wow6432Node\Classes` ->
+`Software\Classes\Wow6432Node` (the 32-bit view shows that key as the shared Classes), so 64-bit
+processes pay almost nothing for it. Both views are seeded where Windows
+has both (Windows NT `CurrentVersion`, the program folders, with Program Files (x86) for 32-bit
+programs, DirectX, MMCSS, the common shell folders); `MachineGuid` is 64-bit only, as on Windows.
+A prefix from before the views (one view: 32-bit programs wrote into the 64-bit one) is migrated once
+(`HKLM\Software\Titania` `Wow64Views`): its `HKLM\Software` keys, apart from the shared ones,
+Windows Installer's own data and Titania's, and the redirected Classes keys are copied into the 32-bit
+view where it lacks them, as are keys stored under `Software\Wow6432Node\Classes` (into
+`Classes\Wow6432Node`); nothing is deleted or overwritten. Not modelled: the shared keys under `Wow6432Node` are not listed by `RegEnumKey` in the 32-bit view unless they exist
+there. Windows Installer keeps its own data (`Installer\UserData`, products, features) in the 64-bit
+view from both architectures, writes a 32-bit package's Uninstall key and every component's Registry
+rows in the component's view (`msidbComponentAttributes64bit`), and searches `RegLocator` in the view
+`msidbLocatorType64bit` names; avrt reads the MMCSS tasks in the 64-bit view, as the service does. The hive is
+seeded with what games and launchers probe: Windows 10 22H2 `CurrentVersion` (build 19045),
+`HARDWARE\DESCRIPTION\System\CentralProcessor` from `/proc/cpuinfo` (volatile, rebuilt
+every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel defaults.
+The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and
+`RegNotifyChangeKeyValue` (one-shot, filters and subtrees, changes of any process). Hive files of
+their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
+`NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive is written back to its file
+after each change and at unload.
+
+## Windows Installer (`src/msi_*.cpp`, `src/cab.cpp`, `src/cabinet.cpp`)
+
+`msi.dll` reads and writes installer databases itself: OLE compound files (v3/v4 read, v3
+written), the string pool, column-major table streams, `_Tables`/`_Columns`/`_Streams`, summary
+information, and an SQL engine (joins with hash indexes, `DISTINCT`, `ORDER BY`, parameters,
+`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`ALTER`/`DROP`, temporary rows and tables). Packages get
+the Property table, system properties (Windows 10 values: `VersionNT` 603, 64-bit folders) and
+the command line; the condition language and formatted strings follow Windows (Wine's tests as
+reference). `InstallExecuteSequence` runs with the standard actions real packages use (AppSearch,
+LaunchConditions, FindRelatedProducts, costing, files from embedded/external cabinets or the
+source tree with Windows' versioning rules, registry, environment, INI, fonts, shortcuts through
+`CLSID_ShellLink`, folders, RemoveExistingProducts, registration). System-changing actions
+queue operations on a script that runs at `InstallFinalize`, interleaved with deferred custom
+actions (no rollback). Custom actions: DLL (Binary table or installed file, `msi.dll` ordinals
+resolve), EXE (four source kinds), set property/directory, error; scripts fail clearly. A package
+whose Binary-table DLL custom actions are all of the other architecture (WiX's x86 CAs under the
+64-bit msiexec) is handed to that architecture's msiexec. The standard actions run with WOW64
+file-system redirection off, as Windows Installer's 64-bit service does (`SystemFolder` is already
+`SysWOW64`; WiX Burn installs x64 packages with msi.dll in its 32-bit process); custom actions get
+the redirection state the calling thread had when the install started, and the hand-over from a
+32-bit process starts the real (64-bit) `system32\msiexec.exe`, never the redirected one. The
+verbose log names the installing process's image (`Calling process:`). Products register in the Windows layout
+(`Classes\Installer\Products`, `UserData\<SID>\Products\...\InstallProperties`, `Uninstall`,
+`UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer`.
+Transforms (`src/msi_patch.cpp`): `MsiDatabaseApplyTransform` and `TRANSFORMS` (files, `:substorages`,
+validated against the product code/language/version/upgrade code, cached in `C:\windows\Installer\{ProductCode}`
+and applied again in maintenance). Patches (`.msp`): `PATCH=`, `MsiApplyPatch`, `MsiApplyMultiplePatches`,
+`msiexec /p /update /uninstall`; the patch's transforms change the product's database in memory (the cached
+package stays as installed), its cabinets are read from the patch, its files are numbered after those already in
+the database and a taken media `DiskId` moves on (patches from one base number alike); patches are applied in
+`MsiPatchSequence` order (registered and new together; a later patch with `SupersedeEarlier` supersedes, a patch
+without `MsiPatchSequence` obsoletes the codes in its RevisionNumber: state 2/4, registered, not applied), cached
+and registered (`Products\..\Patches`, `UserData\..\Patches`), applied again in maintenance and by
+`MsiOpenPackage`, removed with `MsiRemovePatches`/`MSIPATCHREMOVE` (`AllowRemoval`: the files it changed are
+written back whatever their version, its own files and components go) or with the product. A broken transform
+fails as a whole (`ERROR_INSTALL_TRANSFORM_FAILURE`, in a patch `ERROR_PATCH_PACKAGE_INVALID`). Binary-delta file patches (Patch table, PA19/PA30) fail with `ERROR_PATCH_PACKAGE_UNSUPPORTED`.
+`msiexec.exe` (like `netsh.exe`, `hostopen.exe` and `regsvr32.exe`, `src/regsvr32.cpp`: `/s /u /n
+/i[:cmdline]` with Windows' exit codes) is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
+in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
+CreateProcess, ShellExecute and existence checks find it; `titania foo.msi` and `--open` run it.
+`MsiPublishAssemblies`/`MsiUnpublishAssemblies` publish global Win32 side-by-side assemblies
+(`MsiAssembly` with Attributes 1 and no `File_Application`, identity from `MsiAssemblyName`): the
+files in `C:\Windows\WinSxS\<key>\`, the manifest as `WinSxS\Manifests\<key>.manifest`, publisher
+policies (`win32-policy`) likewise, where the loader's side-by-side binding ([loader.md](loader.md)) finds them. A
+component directory that is already named as WinSxS names it (the VC++ 2005/2008 "uplevel"
+components) keeps that name; otherwise the files move into `<arch>_<name>_<token>_<version>_<lang>_`
+plus a hash of Titania's own.
+UI: silent and basic only (no dialog tables); transforms, patches (`.msp`, the `PATCH` property),
+advertisement and a custom-action server for mixed-architecture packages are open. `cabinet.dll`
+has FDI on the same cabinet reader: stored, MSZIP (zlib) and LZX folders (`src/lzx.cpp`: verbatim,
+aligned-offset and uncompressed blocks, E8 translation; the cabinets of older Microsoft installers).
+
+WinVerifyTrust (`src/crypt_msg.cpp`) checks the Authenticode signature of PE images, of installer
+packages (the PKCS#7 in the `\5DigitalSignature` stream over all streams and storage CLSIDs in name
+order, with the metadata hash of `\5MsiDigitalSignatureEx` first when present) and of cabinets (the
+20 reserved header bytes point at the appended PKCS#7): bootstrappers verify their payloads before
+they run them. The Root store holds Microsoft's root certificates (1997, 2001, 2010, 2011;
+`src/ms_roots.h`) next to the host's CA bundle, as every Windows does, so those chains are complete.
+The rest of the Microsoft Root Program comes in as on Windows, through automatic root update
+(`src/crypt_chain.cpp`): `src/authroot_ctl.h` is generated from Microsoft's signed `authroot.stl` and
+`disallowedcert.stl` (`gen/gen_authroot.py` checks the signatures; refresh it now and then), and
+`src/authroot_certs.h` holds the certificates of the listed roots that may anchor code signatures or
+timestamps (376, from Microsoft's `RootDirUrl`, both thumbprints checked; about 650 KB of the binary), so
+offline and sandboxed verification matches an up-to-date Windows. A listed root in hand is installed into
+the machine's AuthRoot store with the program's usages; a missing issuer the list names comes from the
+compiled-in copies or is fetched by thumbprint from `RootDirUrl` (default `ctldl.windowsupdate.com`; policy
+`DisableRootAutoUpdate` turns it off) within one deadline per chain (the URL retrieval timeout, 15 s), at
+most two same-host redirects, and with a per-process negative cache. The list stays the authority for a
+listed root on every use (outside the Root stores people manage): its usages, its NotBefore cut-off
+(certificates issued later are not trusted for the cut-off's usages) and its disable date (the root anchors
+only chains judged at a verified timestamp before the date, `CERT_CHAIN_TIMESTAMP_TIME`; WinVerifyTrust
+evaluates RFC 3161 and Authenticode countersignature timestamps). Other roots carry the same rules as
+context properties. Certificates on the disallowed list (MD5 of the public key) are explicitly distrusted;
+MD5 below a third-party program root is weak (`CERT_TRUST_HAS_WEAK_SIGNATURE`) for server authentication,
+code signing and time stamping, the latter two not for certificates from before March 2009. For every
+format a chain that ends in a self-signed certificate the Root store does not hold is
+`CERT_E_UNTRUSTEDROOT` and one whose issuer is in neither the signature nor the stores nor the program (a
+partial chain) `CERT_E_CHAINING`, as on Windows; the chain is built for code signing. Signed cabinets
+must have Microsoft's reserve layout (`cbCFHeader` 20, `cbCFFolder` and `cbCFData` 0, first field
+`00 00 10 00`): those bytes lie outside the digest, and other reserve sizes would move what the
+extractor reads.

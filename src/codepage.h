@@ -30,7 +30,7 @@ struct cp_locale { const char *name; uint16_t oemcp; };
 static inline bool tt_cp_lead(const cp_table *t, unsigned char b) { return (t->leadbits[b >> 5] >> (b & 31)) & 1; }
 
 /* Everything here is ms_abi: kernel32's exports call it on their hot paths, and an ms_abi function
- * that calls a SysV one spills xmm6-15 in its prologue (docs/ARCHITECTURE.md §2). */
+ * that calls a SysV one spills xmm6-15 in its prologue (docs/arch/process.md). */
 /* the table of a code page (no CP_ACP etc., no UTF-8): NULL if Titania has none */
 WINAPI const cp_table *tt_cp_find(unsigned cp);
 /* CP_ACP, CP_OEMCP, CP_MACCP, CP_THREAD_ACP -> the code page they stand for */

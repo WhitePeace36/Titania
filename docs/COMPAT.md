@@ -76,7 +76,7 @@ What changed for them:
     window (`UNREACHABLE()` returns NULL) and `SurfaceD3D::initialize` dereferenced it
     (`chrome.dll+0xbf3bb8` is `mNativeWindow->getNativeWindow()`). On Windows it would crash the
     same way with an invalid window. Fix: windows of other processes (`src/xwindow.cpp`,
-    ARCHITECTURE.md §6): session-wide HWND values, queries answered by the owner, and Vulkan
+    arch/window.md): session-wide HWND values, queries answered by the owner, and Vulkan
     swapchains on another process's HWND that hand dmabufs to the owner, which shows them on the
     window's content subsurface. Chromium and Unity Hub now composite on the GPU (ANGLE D3D11 on
     DXVK) into their windows; screenshots on private Weston show the pages.
@@ -102,7 +102,7 @@ What changed for them:
    Not started; the .NET side ("Error 0." in the exception text) suggests checking the last error
    .NET sees after a failed `LoadLibraryExW` when that work begins.
 2. **Cross-process windows, the rest.** Messages, `FindWindow`/`EnumWindows` and `SetParent`/
-   `SetWindowPos`/`ShowWindow` across processes work (topic 104, ARCHITECTURE.md §6 "Windows of
+   `SetWindowPos`/`ShowWindow` across processes work (topic 104, arch/window.md "Windows of
    other processes"); an embedded child of another process is shown in its parent's surface (GDI
    and its own swapchains), gets mouse and keyboard input there and has screen coordinates (topic
    104b). Missing: a third process presenting into such a child (Chromium's GPU process into the

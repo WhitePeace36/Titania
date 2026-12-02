@@ -12,7 +12,7 @@
  *    Vulkan subsurface is scaled by wp_viewport to the output's size (GPU scaling done by the
  *    compositor, like Proton's fshack but with a standard protocol).
  *  - only standard/staging protocols are required. Optional ones are used when present.
- *    Nothing here is compositor specific; see docs/ARCHITECTURE.md for the KDE notes.
+ *    Nothing here is compositor specific; see docs/arch/window.md ("KDE-specific code") for the KDE notes.
  */
 #include <linux/futex.h>
 #include <sys/syscall.h>

@@ -10,7 +10,7 @@
  *                               (unpaced the first of the two is dropped, as before); also hide,
  *                               resize and destroy while a frame waits in the compositor
  *   pace.exe measure HZ         prints frame-time and latency figures for a jittered animation at
- *                               the refresh rate (docs/ARCHITECTURE.md quotes them)
+ *                               the refresh rate (docs/arch/graphics.md quotes them)
  *
  * The hook only exists with TITANIA_TEST_HOOKS=1. */
 #define _WIN32_WINNT 0x0A00

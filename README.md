@@ -9,7 +9,7 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 > gamepads work and are covered by tests. It is not a drop-in Wine replacement yet: MSVC
 > runtime builtins, overlapped sockets, cross-process kernel objects and 32-bit apps are
 > still missing. See
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §17.
+> [docs/arch/README.md](docs/arch/README.md) ("Status and roadmap").
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
 explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
@@ -198,7 +198,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |
 | `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) for OpenGL and other processes' frames; Vulkan (DXVK, VKD3D-Proton) tears with vsync off by itself |
-| `TITANIA_COMMIT_PACING` | `fifo`, `time` or `both`: GDI animation frames queue behind each other in the compositor (`fifo-v1` barriers, `commit-timing-v1` timestamps) instead of replacing a frame not shown yet; off by default (costs up to half a refresh of latency, see ARCHITECTURE §8); `track` only keeps the statistics |
+| `TITANIA_COMMIT_PACING` | `fifo`, `time` or `both`: GDI animation frames queue behind each other in the compositor (`fifo-v1` barriers, `commit-timing-v1` timestamps) instead of replacing a frame not shown yet; off by default (costs up to half a refresh of latency, see docs/arch/graphics.md); `track` only keeps the statistics |
 | `TITANIA_INHIBIT_SHORTCUTS` | `1` = a focused fullscreen window takes the compositor's shortcuts (Alt+Tab, the Windows key; `keyboard-shortcuts-inhibit-v1`); default off, so they keep working in fullscreen games as on Windows |
 | `TITANIA_EXPLICIT_SYNC` | `0`: swapchains on another process's window (a launcher's embedded browser) never use `linux-drm-syncobj-v1`; the presenter waits for the GPU as before |
 | `TITANIA_XP_STATS` | `1`: log what those swapchains cost: time in `vkQueuePresentKHR`, time from there to the commit and to the screen |
@@ -294,6 +294,6 @@ VKD3D-Proton (LGPL-2.1-or-later; source at
 - `docs/ANALYSIS_PROMPT.md` is a prompt for an AI agent to audit Wine upstream and Proton-GE
   for performance and compatibility improvements. Its findings feed the roadmap.
 - `packaging/patches/dxvk/submission-timeout-race.patch` fixes a DXVK 3.2 initialization race that this
-  runtime exposed. See ARCHITECTURE.md §16.
+  runtime exposed. See docs/arch/graphics.md.
 - Third-party: Vulkan headers (Apache-2.0/MIT, `third_party/vulkan`), `kde-output-order-v1.xml`
   (MIT-CMU, `third_party/protocols`).

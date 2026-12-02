@@ -1,0 +1,92 @@
+# Loader
+
+`src/loader.cpp` maps PE32+ images (preferred base, else relocated at 64 KiB granularity),
+resolves imports, applies section protections, and handles:
+
+- **Static TLS** (`IMAGE_TLS_DIRECTORY`, `ThreadLocalStoragePointer`) including modules
+  loaded after threads already exist, and TLS callbacks (mingw relies on them).
+- **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`); a forwarder
+  target is loaded and initialised once as a dependency of the forwarding DLL and released with it.
+- **API sets** (`api-ms-win-core-*`, `api-ms-win-crt-*`) resolve to builtin groups.
+- **Builtin vs native.** System DLLs are always builtin. Others (`d3d11`, `dxgi`, `d3d12`,
+  `msvcp140`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`
+  or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in. 32-bit
+  processes search the prefix's `SysWOW64` instead and get `SysWOW64\x.dll` for
+  `C:\windows\system32\x.dll` (WOW64's redirection; Microsoft's x86 runtime lives there).
+  The file system redirects the same way (`tt_win_to_unix`): in a 32-bit process
+  `C:\windows\system32` is `SysWOW64` except `catroot`, `catroot2`, `driverstore`, `drivers\etc`,
+  `logfiles` and `spool`, `C:\windows\Sysnative` is the real `system32`, and
+  `Wow64DisableWow64FsRedirection`/`Revert`/`Enable` switch it per thread (64-bit processes are not
+  WOW64: the calls fail with `ERROR_INVALID_FUNCTION`, as on Windows). Drive-absolute, `\\?\`, `\\.\`,
+  NT, root-relative (`\windows\system32`) and relative paths are redirected: a 32-bit process keeps
+  the Windows string of its current directory (`GetCurrentDirectory` says `C:\windows\system32` after
+  `SetCurrentDirectory` to it), and a relative name the current directory completes into
+  `C:\windows\...` resolves as that full path, with the thread's redirection state at that moment.
+  Unix paths, `Z:\<prefix>\drive_c\...` and Titania's own prefix code are not redirected. A prefix
+  from before redirection is migrated once (marker `wow64-migrated`): files of `system32` that
+  `SysWOW64` lacks (any case) and that are not 64-bit images are copied there with their
+  subdirectories, never moved or deleted; links, special files, exempt directories and files over
+  256 MB are left alone.
+  `TITANIA_DLLOVERRIDES` (WINEDLLOVERRIDES syntax, `msvcp140*,vcruntime140=b;d3d11=n`) forces the
+  builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
+- **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
+  with `ERROR_CALL_NOT_IMPLEMENTED`, so a missing API never crashes the loader.
+  `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
+  so feature detection works.
+- **PEB->Ldr lists** and resource lookup (`FindResource*`) for code that walks them.
+- **Image cache.** Most PE files use a 0x200 file alignment, so sections cannot be mapped from
+  the file directly. Images of 1 MiB and more are laid out once, as in memory, in
+  `$XDG_CACHE_HOME/titania/images` and mapped `MAP_PRIVATE` from there: pages arrive lazily from
+  the page cache, relocations and writes copy only the pages they touch, and processes share
+  the clean pages (Windows also pages images in lazily). Entries are keyed by path, inode, size
+  and mtime and trimmed to 4 GiB; `TITANIA_IMAGE_CACHE=0` copies sections as before.
+- **Image headers from the file.** Whatever the sections come from, an image's header pages are a
+  private mapping of the image file itself (written once at load, so later changes of the file do
+  not show through), as Windows backs an image by its file and Wine maps the headers from it:
+  `/proc/self/maps` names the file at the image base (EOS Easy Anti-Cheat's Linux module finds the
+  process's executable there). Not when a section starts inside those pages, not from a `noexec`
+  mount (such a mapping could never become executable for `VirtualProtect`), and not for .NET
+  IL-only images (built in memory).
+- **Module list locking.** Loading, unloading and DllMain run under the (recursive) loader lock.
+  Lookups (`GetModuleHandle`, `GetModuleFileName`, `RtlPcToFileHeader`, the SEH unwinder) walk the
+  list without it, in read sections that never block (two epoch-flipped reader counters,
+  `include/titania.h`), as Windows' lookups take LdrpModuleDatatableLock rather than the loader
+  lock; FreeLibrary frees a module struct only after the read sections that might see it end.
+  `TITANIA_LOADER_POISON=1` poisons freed structs instead (tests/unload.c).
+- **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
+  answer per `dll!name`; ordinals only resolve in their own DLL's tables.
+- **Builtin images.** A builtin module is a small fake image (MZ/PE headers). The 32-bit ntdll,
+  kernel32 and kernelbase also carry an export directory with the names GetProcAddress resolves
+  for them through the export tables (kernel32 without the kernelbase-only names, ntdll with its
+  C-runtime subset, kernelbase with the shlwapi names; not the ordinal-only exports, and ordinals are
+  positions that GetProcAddress does not resolve), for code that walks a base DLL's export table
+  itself (Microsoft's Layer for Unicode decides "NT or 9x" by looking `LdrUnloadDll` up in ntdll's;
+  packers look up `LoadLibraryA`). It is built on first access: its pages are reserved no-access and
+  the first read faults into the builder (VirtualQuery, VirtualProtect, IsBadReadPtr and
+  ReadProcessMemory build it first), so a process that never reads it pays nothing. The builder runs
+  in the fault handler: no malloc (mmap scratch), it cannot be suspended halfway, other first readers
+  sleep on a futex. Every builtin image is `MEM_IMAGE` memory of its module; the base DLLs' header has
+  a `.rdata` section over the directory. On x86-64 an RVA cannot reach the builtin functions, so each
+  name's RVA is a 16-byte thunk (`jmp [rip+2]`) in a `.text` section of the image that jumps to the
+  function. **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
+  for every name (thunk vs. function; the thunk jumps to the same function). Integrity checks of the
+  form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
+  export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
+  would put an extra indirect jump on every call into the base DLLs, so it is not done.
+  Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
+- **Side-by-side assemblies** (`src/actctx.cpp`). A manifest's `dependentAssembly` entries bind
+  DLL names to assemblies. An activation context (the program's `RT_MANIFEST` 1 or
+  `<exe>.manifest`, a DLL's resource 2, `CreateActCtx`) resolves each dependency: the newest
+  publisher policy `WinSxS\Manifests\<arch>_policy.<major>.<minor>.<name>_<token>_<version>_*`
+  redirects the version (`bindingRedirect`), then the shared assembly
+  `WinSxS\Manifests\<arch>_<name>_<token>_<version>_<lang>_<hash>.manifest` with its files in
+  `WinSxS\<the same name>\` is taken (matched by identity; the hash is not computed), else a
+  private assembly next to the program (`<name>.manifest` or `<name>\<name>.manifest`).
+  `tt_load_library` asks `tt_sxs_find_dll` before its ordinary search, with the importing
+  module's own manifest first, then the thread's active context, then the program's; only the
+  `<file>` names of a resolved assembly's manifest are redirected, and without a manifest the
+  name is searched as always (`msvcr90` then is the builtin). `FindActCtxSectionString` answers
+  for the DLL redirection section, which Microsoft's msvcr80/msvcr90 check when they initialise
+  (R6034 otherwise). A process has one module per name: two versions of an assembly side by side
+  are not supported. The assemblies come from `msi.dll`'s `MsiPublishAssemblies` ([registry.md](registry.md)) or from
+  the program's own directory.

@@ -36,7 +36,7 @@ particular project. The reasons are concrete, and so are the rules that keep it 
 | Static-initialization order | Exports register through `constinit`/`inline` tables and constructor functions that only link nodes into lists. Nothing reads another TU's globals during startup. |
 | Signal handlers must be async-signal-safe | The fault handler stays plain code: no allocation, no locks, no STL. |
 | Every function PE code calls must use the Microsoft ABI | `TT_WINAPI` (`__attribute__((ms_abi))`) on free functions and on COM virtual methods. Lambdas are never exported (they cannot carry the attribute reliably). |
-| Hidden costs in hot paths | Futex-based primitives stay hand-written. STL containers are used for bookkeeping, never inside `EnterCriticalSection` or a Vulkan thunk. The ms_abi/SysV spill rule from ARCHITECTURE.md §2 still applies. |
+| Hidden costs in hot paths | Futex-based primitives stay hand-written. STL containers are used for bookkeeping, never inside `EnterCriticalSection` or a Vulkan thunk. The ms_abi/SysV spill rule from arch/process.md still applies. |
 | Compile time and binary size | Acceptable: a few seconds for a full build, and about 10% larger. |
 | Interop with C libraries | libwayland, xkbcommon, Vulkan and libpulse headers are C and include `extern "C"`. Generated Wayland protocol glue stays C. Symbols referenced from assembly are `extern "C"`. |
 

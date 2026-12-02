@@ -2377,7 +2377,7 @@ static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name) { return u8_GetModuleHand
  * an array index, names one probe of a small open-addressing table; the answers are the ones the
  * full lookup gives (group fallbacks, the ordinal-name table, kernelbase-only names, relay
  * trampolines), never recomputed. Builtin modules are never unloaded, so a thread may keep the
- * last one it looked at. The hot path makes no SysV call (no xmm6-15 spills: ARCHITECTURE.md §2). */
+ * last one it looked at. The hot path makes no SysV call (no xmm6-15 spills: docs/arch/process.md). */
 #define GPA_NOTFOUND ((void *)(uintptr_t)1)
 enum { GPA_ORDS = 4096, GPA_NAMES = 2048 };
 struct gpa_name { uint32_t h; void *fn; char name[1]; };
