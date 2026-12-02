@@ -279,6 +279,28 @@ int main(void)
     SAFEARRAY *copy = NULL;
     CHECK(SafeArrayCopy(sv, &copy) == S_OK && copy && SafeArrayGetElement(copy, &i0, &got) == S_OK && !wcscmp(got, L"zero")); SysFreeString(got);
     SafeArrayDestroy(copy); SafeArrayDestroy(sv);
+    /* Redim of an empty array (bug: the size of the other dimensions came from the total count, 0 for an empty
+     * array, so the data stayed 1 byte and ATL's CComSafeArray::Resize + copy overran the heap: EdgeUpdate's heap
+     * corruption) */
+    SAFEARRAYBOUND zb = { 0, 0 }, grow = { 100, 0 };
+    SAFEARRAY *se = SafeArrayCreate(VT_UI1, 1, &zb);
+    BYTE *bp = NULL;
+    CHECK(se && SafeArrayRedim(se, &grow) == S_OK && SafeArrayGetUBound(se, 1, &ub) == S_OK && ub == 99);
+    CHECK(se && SafeArrayAccessData(se, (void **)&bp) == S_OK && bp && HeapSize(GetProcessHeap(), 0, bp) >= 100);
+    if (bp) { memset(bp, 0x5a, 100); SafeArrayUnaccessData(se); }
+    CHECK(se && SafeArrayRedim(se, &zb) == S_OK && SafeArrayRedim(se, &grow) == S_OK);   /* back to empty and up again */
+    bp = NULL;
+    CHECK(se && SafeArrayAccessData(se, (void **)&bp) == S_OK && bp && HeapSize(GetProcessHeap(), 0, bp) >= 100);
+    if (bp) SafeArrayUnaccessData(se);
+    SafeArrayDestroy(se);
+    SAFEARRAYBOUND zb2[2] = { { 3, 0 }, { 0, 0 } };   /* 2-D: the leftmost dimension (3) stays, the rightmost (empty) grows */
+    se = SafeArrayCreate(VT_I4, 2, zb2);
+    SAFEARRAYBOUND g2 = { 4, 0 };
+    LONG *lp = NULL;
+    CHECK(se && SafeArrayRedim(se, &g2) == S_OK && SafeArrayAccessData(se, (void **)&lp) == S_OK && lp &&
+          HeapSize(GetProcessHeap(), 0, lp) >= 4 * 3 * sizeof(LONG));
+    if (lp) SafeArrayUnaccessData(se);
+    SafeArrayDestroy(se);
 
     /* OLE dates: 1899-12-30 is 0, negative dates count the fraction forward */
     SYSTEMTIME st = { 2000, 1, 0, 1, 12, 0, 0, 0 }; DATE d;

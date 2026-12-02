@@ -670,7 +670,10 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     if (!psa || !nb || !psa->cDims) return E_INVALIDARG;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     if (psa->fFeatures & FADF_FIXEDSIZE) return E_INVALIDARG;
-    ULONG64 per = sa_count(psa) / (psa->rgsabound[0].cElements ? psa->rgsabound[0].cElements : 1);
+    /* cells per index of the rightmost dimension: the product of the others (not the total count divided by
+     * this one's, which is 0 for an empty array and left its data at 1 byte) */
+    ULONG64 per = 1;
+    for (USHORT i = 1; i < psa->cDims; i++) per *= psa->rgsabound[i].cElements;
     ULONG old = psa->rgsabound[0].cElements;
     if (nb->cElements < old) {   /* clear the cells that go away */
         SAFEARRAYBOUND keep = psa->rgsabound[0];
