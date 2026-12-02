@@ -1193,6 +1193,17 @@ bool retry_due(const State &s, time_t now)
            (s.state == "pending" && (now - s.time >= STALE_PENDING_SECS || now < s.time));
 }
 
+/* fn(id) for each id in e.needs */
+template <class F> void each_need(const Entry &e, F fn)
+{
+    for (const char *p = e.needs; p && *p;) {
+        const char *sp = strchr(p, ' ');
+        std::string id(p, sp ? (size_t)(sp - p) : strlen(p));
+        p += id.size() + (sp ? 1 : 0);
+        if (!id.empty()) fn(id);
+    }
+}
+
 /* the whole install of one entry for one prefix; 0 = installed (or already there) */
 int install_entry(const Entry &e, std::string prefix, bool fg)
 {
@@ -1247,18 +1258,15 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     bool ok = true;
     /* what its installer needs in the prefix first (XNA: the .NET Framework): said, not installed from here (an
      * install of it would wait for the lock this one holds) */
-    for (const char *p = e.needs; ok && p && *p;) {
-        const char *sp = strchr(p, ' ');
-        std::string id(p, sp ? (size_t)(sp - p) : strlen(p));
-        p += id.size() + (sp ? 1 : 0);
-        if (id.empty()) continue;
+    each_need(e, [&](const std::string &id) {
+        if (!ok) return;
         const Entry *n = entry_by_id(id.c_str());
-        if (!n) { ok = false; why = "it needs \"" + id + "\", which this Titania cannot install yet"; break; }
+        if (!n) { ok = false; why = "it needs \"" + id + "\", which this Titania cannot install yet"; return; }
         std::string have;
         bool there = false;
         for (int i = 0; i < 2 && !there; i++) there = n->src[i].url && checks_ok(*n, prefix, i, have);
         if (!there) { ok = false; why = std::string("it needs ") + n->name + " first (titania --install-redist " + n->id + ")"; }
-    }
+    });
     for (int i = 0; i < 2 && ok; i++) if (e.src[i].url) ok = obtain(e, i, out, inst[i], why);
     std::string versions;
     for (int i = 0; i < 2 && ok; i++) {
@@ -1356,6 +1364,7 @@ bool automatic() { const char *v = getenv("TITANIA_VCREDIST"); return !(v && !st
 
 unsigned char dll_asked[N_ENTRIES];   /* tt_redist_dll_missing: once per process and entry */
 unsigned char class_builtin[N_ENTRIES];   /* tt_redist_class: the builtin served one of the entry's classes in this process */
+unsigned char path_reread[N_ENTRIES];   /* ... and the Path re-read after an install, once as well */
 
 } // namespace
 
@@ -1415,14 +1424,23 @@ bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.src[s
  * what: "msxml4.dll", "the COM class Msxml2.XMLHTTP.4.0" */
 int entry_missing(const Entry *e, const std::string &what, int has_builtin, int may_block)
 {
-    if (!automatic() || !tt_prefix) return 0;
+    if (!tt_prefix) return 0;
     /* a program of an architecture the entry has no installer for: its install would not help (32-bit-only MSXML 4) */
     if (!for_this_arch(*e)) return 0;
-    if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
     std::string p = tt_prefix;
     State s = load_state(*e, p);
+    if (s.state == "installed") {
+        /* installed, and still not found: an install this process did not wait for (a background one, or one
+         * that a sibling started while this process inherited an older environment) may have added its
+         * directory to the registry's Path (PhysX). Once per process and entry: Path only, and the loader
+         * searches again when it changed; else the entry does not have this DLL after all. */
+        if (__atomic_exchange_n(&path_reread[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
+        extern bool tt_registry_environment(bool path_only);
+        return tt_registry_environment(true) ? 1 : 0;
+    }
+    if (!automatic()) return 0;
+    if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
     time_t now = time(nullptr);
-    if (s.state == "installed") return 0;   /* the entry does not have this DLL after all */
     bool running = s.state == "pending" && !retry_due(s, now);
     if (s.state == "failed" && !retry_due(s, now)) {
         if (!has_builtin)
@@ -1453,7 +1471,7 @@ int entry_missing(const Entry *e, const std::string &what, int has_builtin, int 
     if (rc == -2)
         fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
                 e->name, o.detach_after, log_path(*e, p).c_str());
-    if (rc == 0) { extern void tt_registry_environment(void); tt_registry_environment(); }   /* a directory it added to the Path */
+    if (rc == 0) { extern bool tt_registry_environment(bool path_only); tt_registry_environment(true); }   /* a directory it added to the Path */
     return rc == 0;
 }
 
@@ -1563,13 +1581,37 @@ int tt_vcredist_main(int argc, char **argv, int ai)
             if (c == std::string::npos) c = ids.size();
             std::string id = ids.substr(s, c - s);
             s = c + 1;
-            if (id == "all") { for (const Entry &e : ENTRIES) todo.push_back(&e); continue; }
+            if (id == "all") {   /* everything this Titania can install: an entry whose needs it does not have is left out, said once */
+                for (const Entry &e : ENTRIES) {
+                    std::string miss;
+                    each_need(e, [&](const std::string &n) { if (!entry_by_id(n.c_str()) && miss.empty()) miss = n; });
+                    if (miss.empty()) todo.push_back(&e);
+                    else fprintf(stderr, "titania: %s is left out: it needs \"%s\", which this Titania cannot install yet\n", e.label, miss.c_str());
+                }
+                continue;
+            }
             const Entry *e = entry_by_id(id.c_str());
             if (!e) { fprintf(stderr, "titania: no redistributable is called \"%s\" (titania --list-redist names them)\n", id.c_str()); return 2; }
             todo.push_back(e);
         }
+        /* what an entry needs goes first, whatever the table's or the command line's order (duplicates once) */
+        std::vector<const Entry *> order;
+        auto placed = [&](const Entry *x) { return std::find(order.begin(), order.end(), x) != order.end(); };
+        while (order.size() < todo.size()) {
+            size_t before = order.size();
+            for (const Entry *e : todo) {
+                if (placed(e)) continue;
+                bool ready = true;
+                each_need(*e, [&](const std::string &n) {
+                    const Entry *d = entry_by_id(n.c_str());
+                    if (d && std::find(todo.begin(), todo.end(), d) != todo.end() && !placed(d)) ready = false;
+                });
+                if (ready) order.push_back(e);
+            }
+            if (order.size() == before) { for (const Entry *e : todo) if (!placed(e)) order.push_back(e); }   /* a cycle: table order */
+        }
         int rc = 0;
-        for (const Entry *e : todo) rc |= install_entry(*e, arg2 ? arg2 : default_prefix(), true);
+        for (const Entry *e : order) rc |= install_entry(*e, arg2 ? arg2 : default_prefix(), true);
         return rc;
     }
     return install_entry(ENTRIES[0], arg ? arg : default_prefix(), true);
