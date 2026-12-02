@@ -184,6 +184,25 @@ bool product_registered(const ustr &code, bool *machine)
         if (reg_key_exists(root_of(m), props_key(m, sq))) { if (machine) *machine = m; return true; }
     return false;
 }
+/* a copy of a package under a new name in C:\\windows\\Installer ("" when it cannot be copied). Bug: the name
+ * came from the time, the pid and the Package's address, and CopyFile overwrote a name already taken: two
+ * products installed by one process within a second (Burn installs the VC++ runtime's Minimum and Additional
+ * packages with msi.dll in its own process) shared one cached package, the second product's, and removing
+ * either deleted the other's maintenance package (its uninstall then failed with 1619). */
+ustr cache_package(const ustr &src)
+{
+    api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
+    uint32_t seed = (uint32_t)(time(nullptr) ^ (getpid() << 16) ^ std::hash<std::u16string>()(src));
+    for (int tries = 0; tries < 64; tries++) {
+        char n[32];
+        seed = seed * 1103515245u + 12345u + (uint32_t)tries;
+        snprintf(n, sizeof n, "%08x.msi", seed);
+        ustr local = u"C:\\windows\\Installer\\" + S(n);
+        if (api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(src), wc(local), TRUE)) return local;
+        if (tt_get_last_error() != ERROR_FILE_EXISTS && tt_get_last_error() != ERROR_ALREADY_EXISTS) break;
+    }
+    return ustr();
+}
 ustr product_local_package(const ustr &code)
 {
     bool m;
@@ -191,6 +210,65 @@ ustr product_local_package(const ustr &code)
     ustr v;
     reg_get_str(root_of(m), props_key(m, squash_guid(code)), u"LocalPackage", v);
     return v;
+}
+/* whether a package file is the product's. strict (a source): its PackageCode is the registered one, as Windows
+ * checks; its ProductCode only when no PackageCode is registered. Not strict (the cached copy): either (an instance
+ * transform gives the product another ProductCode than the cached package's) */
+bool package_of_product(const ustr &path, const ustr &code, const ustr &packed_pkgcode, bool strict)
+{
+    Ptr<Database> db(new Database());
+    std::vector<Ptr<Record>> rows;
+    if (db->open(path, 0, ustr())) return false;
+    bool pkg_ok = !packed_pkgcode.empty() && db->suminfo && squash_guid(db->suminfo->str(9)) == packed_pkgcode;
+    if (pkg_ok) return true;
+    if (strict && !packed_pkgcode.empty()) return false;
+    return !db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", nullptr, &rows) && !rows.empty() && ieq(rows[0]->str(1), code);
+}
+/* the PackageCode registered for a product (packed), "" when none */
+static ustr registered_package_code(const ustr &code)
+{
+    bool m;
+    ustr v;
+    if (product_registered(code, &m)) reg_get_str(root_of(m), products_key(m) + squash_guid(code), u"PackageCode", v);
+    return v;
+}
+/* the package that maintains or removes an installed product. As Windows: the cached package when it is there
+ * and is this product's; otherwise (deleted, or overwritten by another package) the product's registered
+ * sources (SourceList: LastUsedSource, Net\N, PackageName), copied into the cache again. err: 1605 for a product
+ * that is not installed, 1612 (ERROR_INSTALL_SOURCE_ABSENT) when no source has the package. */
+ustr product_maintenance_package(const ustr &code, UINT &err)
+{
+    bool m;
+    err = ERROR_SUCCESS;
+    if (!valid_guid(code) || !product_registered(code, &m)) { err = E_UNKNOWN_PRODUCT; return ustr(); }
+    ustr sq = squash_guid(code), local, pkgcode;
+    reg_get_str(root_of(m), props_key(m, sq), u"LocalPackage", local);
+    reg_get_str(root_of(m), products_key(m) + sq, u"PackageCode", pkgcode);
+    if (!local.empty() && package_of_product(local, code, pkgcode, false)) return local;
+    ustr sl = products_key(m) + sq + u"\\SourceList", name, last;
+    reg_get_str(root_of(m), sl, u"PackageName", name);
+    std::vector<ustr> dirs;
+    if (reg_get_str(root_of(m), sl, u"LastUsedSource", last)) {
+        size_t a = last.find(u';'), b = a == ustr::npos ? a : last.find(u';', a + 1);   /* "n;1;C:\\dir\\" */
+        if (b != ustr::npos) dirs.push_back(last.substr(b + 1));
+    }
+    for (auto &v : reg_values(root_of(m), sl + u"\\Net")) {
+        ustr d;
+        if (reg_get_str(root_of(m), sl + u"\\Net", v, d)) dirs.push_back(d);
+    }
+    if (!name.empty())
+        for (auto &d : dirs) {
+            if (d.empty()) continue;
+            ustr cand = d + (d.back() == u'\\' ? u"" : u"\\") + name;
+            if (!package_of_product(cand, code, pkgcode, true)) continue;
+            /* re-cache it; a cached file that belongs to another product stays theirs */
+            ustr fresh = cache_package(cand);
+            if (fresh.empty()) return cand;
+            reg_set_str(root_of(m), props_key(m, sq), u"LocalPackage", fresh);
+            return fresh;
+        }
+    err = E_INSTALL_SOURCE_ABSENT;
+    return ustr();
 }
 std::vector<ustr> related_products(const ustr &up)
 {
@@ -267,14 +345,13 @@ void register_product(Package *p)
     stoi_strict(p->prop(u"ProductLanguage"), lang);
     /* the cached package, for maintenance and removal */
     ustr local = product_local_package(pc);
-    if (local.empty() && !p->package_path.empty()) {
-        char n[32];
-        snprintf(n, sizeof n, "%08x.msi", (unsigned)(time(nullptr) ^ (getpid() << 16) ^ (uintptr_t)p));
-        local = u"C:\\windows\\Installer\\" + S(n);
-    }
-    if (!local.empty() && !p->package_path.empty() && !ieq(local, p->package_path)) {
-        api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
-        api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(p->package_path), wc(local), FALSE);
+    if (!p->package_path.empty() && (local.empty() || !ieq(local, p->package_path))) {
+        /* the product's own cached package is replaced in place; one that is another product's (a prefix from
+         * before unique cache names: two products shared one file) stays theirs, this product gets a new one
+         * (review 122 F1) */
+        if (!local.empty() && package_of_product(local, pc, registered_package_code(pc), false))
+            api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(p->package_path), wc(local), FALSE);
+        else local = cache_package(p->package_path);
     }
     /* Products */
     ustr pk = products_key(m) + sq;
@@ -289,10 +366,15 @@ void register_product(Package *p)
     { const char16_t cl[] = u":\0"; reg_set(root, pk, u"Clients", 7, cl, sizeof cl); }
     if (!p->prop(u"ARPPRODUCTICON").empty()) reg_set_str(root, pk, u"ProductIcon", u"C:\\windows\\Installer\\" + pc + u"\\" + p->prop(u"ARPPRODUCTICON"));
     ustr srcdir = p->prop(u"SourceDir"), pkgname;
-    { size_t s = p->package_path.find_last_of(u'\\'); pkgname = s == ustr::npos ? p->package_path : p->package_path.substr(s + 1); }
-    reg_set_str(root, pk + u"\\SourceList", u"PackageName", pkgname);
-    reg_set_str(root, pk + u"\\SourceList", u"LastUsedSource", u"n;1;" + srcdir);
-    reg_set_str(root, pk + u"\\SourceList\\Net", u"1", srcdir);
+    /* maintenance from the cached package keeps the registered source. Bug: a repair made the cached copy
+     * (C:\\windows\\Installer\\xxxxxxxx.msi) the product's PackageName, so the source could no longer be found */
+    if (local.empty() || !ieq(p->package_path, local)) {
+        size_t s = p->package_path.find_last_of(u'\\');
+        pkgname = s == ustr::npos ? p->package_path : p->package_path.substr(s + 1);
+        reg_set_str(root, pk + u"\\SourceList", u"PackageName", pkgname);
+        reg_set_str(root, pk + u"\\SourceList", u"LastUsedSource", u"n;1;" + srcdir);
+        reg_set_str(root, pk + u"\\SourceList\\Net", u"1", srcdir);
+    }
     /* UpgradeCodes */
     ustr uc = squash_guid(p->prop(u"UpgradeCode"));
     if (!uc.empty()) reg_set_str(root, upgrade_key(m) + uc, sq, ustr());
@@ -519,7 +601,9 @@ void unregister_product(Package *p)
         reg_delete_value(root, upgrade_key(m) + uc, sq);
         if (reg_values(root, upgrade_key(m) + uc).empty()) reg_delete_tree(root, upgrade_key(m) + uc);
     }
-    if (!local.empty()) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+    /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
+    if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false))
+        api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
     std::string icons = unix_path(u"C:\\windows\\Installer\\" + pc);
     if (!icons.empty()) {
         if (DIR *d = opendir(icons.c_str())) {
@@ -656,8 +740,9 @@ static WINAPI UINT tt_MsiInstallProductA(const char *path, const char *cl) { if 
 static UINT configure_product(const ustr &code, int level, int state, const ustr &cl)
 {
     if (!valid_guid(code)) return ERROR_INVALID_PARAMETER;
-    ustr pkg = product_local_package(code);
-    if (pkg.empty()) return E_UNKNOWN_PRODUCT;
+    UINT err;
+    ustr pkg = product_maintenance_package(code, err);
+    if (pkg.empty()) return log_failure(err, code);
     ustr c = cl;
     switch (state) {
     case IS_ABSENT: c = u"REMOVE=ALL " + c; break;
@@ -683,16 +768,18 @@ static ustr reinstall_mode(DWORD mode)
 static WINAPI UINT tt_MsiReinstallProductW(const WCHAR *code, DWORD mode)
 {
     if (!code || !valid_guid(wz(code))) return ERROR_INVALID_PARAMETER;
-    ustr pkg = product_local_package(wz(code));
-    if (pkg.empty()) return E_UNKNOWN_PRODUCT;
+    UINT err;
+    ustr pkg = product_maintenance_package(wz(code), err);
+    if (pkg.empty()) return log_failure(err, wz(code));
     return install_package(pkg, u"REINSTALL=ALL REINSTALLMODE=" + reinstall_mode(mode));
 }
 static WINAPI UINT tt_MsiReinstallProductA(const char *code, DWORD mode) { ustr w = ansi_to_u16(code); return tt_MsiReinstallProductW(code ? wc(w) : nullptr, mode); }
 static WINAPI UINT tt_MsiOpenProductW(const WCHAR *code, DWORD *ph)
 {
     if (!code || !ph || !valid_guid(wz(code))) return ERROR_INVALID_PARAMETER;
-    ustr pkg = product_local_package(wz(code));
-    if (pkg.empty()) return E_UNKNOWN_PRODUCT;
+    UINT err;
+    ustr pkg = product_maintenance_package(wz(code), err);
+    if (pkg.empty()) return err;
     return api<UINT (WINAPI *)(const WCHAR *, DWORD *)>("msi", "MsiOpenPackageW")(wc(pkg), ph);
 }
 static WINAPI UINT tt_MsiOpenProductA(const char *code, DWORD *ph) { ustr w = ansi_to_u16(code); return tt_MsiOpenProductW(code ? wc(w) : nullptr, ph); }
@@ -1112,7 +1199,10 @@ static UINT determine_sequence_product(const ustr &code, const ustr *sid, int ct
     if (!valid_guid(code) || !valid_context(ctx) || (ctx == 4 && sid)) return ERROR_INVALID_PARAMETER;
     bool m;
     if (!product_registered(code, &m) || m != (ctx == 4)) return E_UNKNOWN_PRODUCT;
-    return determine_applicable(product_local_package(code), n, d, t, o, st);
+    UINT err;
+    ustr pkg = product_maintenance_package(code, err);
+    if (pkg.empty()) return err;
+    return determine_applicable(pkg, n, d, t, o, st);
 }
 static WINAPI UINT tt_MsiDeterminePatchSequenceW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD n, PATCHSEQ_ *info)
 {
@@ -1286,8 +1376,9 @@ static UINT apply_patches(const std::vector<ustr> &paths, const ustr *product, c
     UINT last = E_PATCH_TARGET_NOT_FOUND;
     bool any = false;
     for (auto &pc : products) {
-        ustr pkg = product_local_package(pc);
-        if (pkg.empty()) { last = E_UNKNOWN_PRODUCT; continue; }
+        UINT err;
+        ustr pkg = product_maintenance_package(pc, err);
+        if (pkg.empty()) { last = err; continue; }
         ustr list;
         for (auto &pf : pfs)
             for (auto &t : pf.targets) if (ieq(t, pc)) { if (!list.empty()) list += u';'; list += pf.path; break; }
@@ -1376,7 +1467,10 @@ static UINT remove_patches(const ustr *list, const ustr *product, int type, cons
         codes += x;
     }
     if (codes.empty()) return ERROR_INVALID_PARAMETER;
-    return install_package(product_local_package(*product), props + u" MSIPATCHREMOVE=" + quoted(codes) + u" REINSTALL=ALL");
+    UINT err;
+    ustr pkg = product_maintenance_package(*product, err);
+    if (pkg.empty()) return log_failure(err, *product);
+    return install_package(pkg, props + u" MSIPATCHREMOVE=" + quoted(codes) + u" REINSTALL=ALL");
 }
 static WINAPI UINT tt_MsiRemovePatchesW(const WCHAR *list, const WCHAR *product, int type, const WCHAR *props)
 {
@@ -1497,7 +1591,13 @@ int tt_msiexec_main(void)
             else if (o == u"FORCERESTART" || o == u"PROMPTRESTART") {}
             else if (o[0] == u'L' || o == u"LOG") {
                 ustr log = next();
-                if (!log.empty()) { ustr w = package_arg(log); enable_log(0xFFFF, w, 0, true); }
+                if (!log.empty()) {   /* /l+: append; a log that cannot be written ends msiexec, as on Windows */
+                    ustr w = package_arg(log);
+                    if (enable_log(0xFFFF, w, o.find(u'+') != ustr::npos ? 1 : 0, true)) {   /* unmappable or uncreatable (review 122 F6) */
+                        fprintf(stderr, "msiexec: cannot open the log %s\n", u8(w).c_str());
+                        return (int)E_INSTALL_LOG_FAILURE;
+                    }
+                }
             }
             else if (o == u"T") { ustr t = next(); props += u" TRANSFORMS=\"" + t + u"\""; }
             else if (o == u"?" || o == u"H" || o == u"HELP") { msiexec_usage(); return 0; }
@@ -1544,16 +1644,21 @@ int tt_msiexec_main(void)
     } else {
         ustr pkg = package;
         if (valid_guid(package)) {
-            pkg = product_local_package(package);
-            if (pkg.empty()) { fprintf(stderr, "msiexec: %s: this action is only valid for products that are currently installed\n", u8(package).c_str()); return (int)E_UNKNOWN_PRODUCT; }
+            UINT err;
+            pkg = product_maintenance_package(package, err);
+            if (pkg.empty()) {
+                fprintf(stderr, "msiexec: %s: %s\n", u8(package).c_str(), err == E_UNKNOWN_PRODUCT ?
+                    "this action is only valid for products that are currently installed" : "the installation source for this product is not available");
+                return (int)log_failure(err, package);
+            }
         } else {
             /* a package: it must be installed */
             Ptr<Database> db(new Database());
-            if (db->open(package, 0, ustr())) { fprintf(stderr, "msiexec: cannot open %s\n", u8(package).c_str()); return (int)E_INSTALL_PACKAGE_OPEN_FAILED; }
+            if (db->open(package, 0, ustr())) { fprintf(stderr, "msiexec: cannot open %s\n", u8(package).c_str()); return (int)log_failure(E_INSTALL_PACKAGE_OPEN_FAILED, package); }
             std::vector<Ptr<Record>> rows;
             ustr pc;
             if (!db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", nullptr, &rows) && !rows.empty()) pc = rows[0]->str(1);
-            if (!product_registered(pc)) { fprintf(stderr, "msiexec: %s: this action is only valid for products that are currently installed\n", u8(package).c_str()); return (int)E_UNKNOWN_PRODUCT; }
+            if (!product_registered(pc)) { fprintf(stderr, "msiexec: %s: this action is only valid for products that are currently installed\n", u8(package).c_str()); return (int)log_failure(E_UNKNOWN_PRODUCT, package); }
         }
         if (ui_level > 2) fprintf(stderr, "msiexec: %s %s\n", mode == REMOVE ? "removing" : "repairing", u8(package).c_str());
         r = install_package(pkg, (mode == REMOVE ? ustr(u"REMOVE=ALL") : u"REINSTALL=ALL REINSTALLMODE=" + repair) + props);

@@ -39,4 +39,18 @@ fi
 if [ -f "$B/tests/msvceh64.exe" ]; then
     o=$(run "$B/tests" msvceh64.exe); ck "C++ EH and RTTI on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "MSVCEH64 OK" || { printf "%s\n" "$o" | tail -10; false; }'
 fi
+# Uninstall both bundles from the Package Cache as Programs and Features does: everything goes but what Windows
+# keeps (empty Installer/Uninstall parent keys, folders). Bug (topic 122): the Minimum and Additional runtime packages
+# shared one cached .msi (same name, the second overwrote the first); the Minimum runtime's removal failed with 1619
+# and its DLLs, the bundle registration and the Package Cache stayed.
+for a in x64 x86; do
+    exe=$(ls "$P/drive_c/ProgramData/Package Cache"/*/VC_redist.$a.exe 2>/dev/null | head -1)
+    ck "$a bundle cached in the Package Cache" '[ -n "$exe" ]'
+    [ -n "$exe" ] || continue
+    o=$(TITANIA_PREFIX=$P "$R" "$exe" /uninstall /quiet /norestart /log "C:\\windows\\temp\\vcredist_un_$a.log" 2>&1); rc=$?
+    ck "$a: uninstall exits 0 (rc=$rc)" '[ $rc -eq 0 ] && grep -q "i007: Exit code: 0x0" "$P/drive_c/windows/temp/vcredist_un_$a.log"'
+done
+ck "runtime DLLs removed from system32 and SysWOW64" '! ls "$P/drive_c/windows/system32" "$P/drive_c/windows/SysWOW64" | grep -qiE "^(vcruntime140|msvcp140|concrt140|vcomp140|vccorlib140|vcamp140)"'
+ck "Package Cache and cached packages removed" '[ -z "$(ls -A "$P/drive_c/ProgramData/Package Cache" 2>/dev/null)" ] && [ -z "$(ls -A "$P/drive_c/windows/Installer" 2>/dev/null)" ]'
+ck "no products, dependency providers, uninstall entries or VC\\Runtimes keys left" '! grep -qiE "Microsoft\\\\\\\\VisualStudio\\\\\\\\14.0\\\\\\\\VC|Dependencies\\\\\\\\(VC,redist|Microsoft.VS.VC_Runtime)|Uninstall\\\\\\\\\\{|Installer\\\\\\\\(Products|UpgradeCodes)\\\\\\\\[0-9A-F]{32}" "$P/system.reg"'
 [ $fails -eq 0 ] && echo "VCREDIST NATIVE OK"

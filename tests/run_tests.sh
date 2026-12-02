@@ -152,7 +152,7 @@ if [ "$B" = build ]; then
     if want vcnative; then VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
     case "$VN" in
     *"VCREDIST NATIVE SKIP"*) skip "vcredist native" "$(printf '%s' "$VN" | sed -n 's/.*VCREDIST NATIVE SKIP: //p')" ;;
-    *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
+    *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs; uninstall of both bundles leaves nothing behind)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
     esac; fi
     #@ vcnative
     #@ dxnative

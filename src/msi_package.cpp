@@ -135,6 +135,24 @@ bool Package::per_machine()
     return a == u"1" || a == u"2";
 }
 
+/* the log MsiEnableLog/msiexec /l names: a line as is (raw) or as "MSI (s) [hh:mm:ss]: text" */
+static void log_write(bool raw, const char *text)
+{
+    std::string path;
+    {
+        tt::ScopedLock l(ui_lock);
+        path = ui.log_path;
+    }
+    if (path.empty()) return;
+    FILE *f = fopen(path.c_str(), "a");
+    if (!f) return;
+    time_t t = time(nullptr);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    if (raw) fprintf(f, "%s\n", text);
+    else fprintf(f, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, text);
+    fclose(f);
+}
 void Package::log(const char *fmt, ...)
 {
     char b[4096];
@@ -143,21 +161,66 @@ void Package::log(const char *fmt, ...)
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
     TT_TRACE("msi: %s\n", b);
-    std::string path;
-    bool append;
-    {
-        tt::ScopedLock l(ui_lock);
-        path = ui.log_path; append = ui.log_append;
-    }
-    if (path.empty()) return;
-    FILE *f = fopen(path.c_str(), "a");
-    if (!f) return;
+    log_write(false, b);
+}
+
+/* Windows' verbose log frames every engine run, failed ones too: "=== Verbose logging started: ... Calling
+ * process: ... ===", the run, "MainEngineThread is returning N", "=== Verbose logging stopped: ... ===".
+ * Nested runs (RemoveExistingProducts) write into the frame of the outer one. */
+static __thread int log_depth;
+static __thread bool log_handed_over;   /* the run went to the other architecture's msiexec: its frame is the log */
+static void log_stamp(char *out, size_t n)
+{
     time_t t = time(nullptr);
     struct tm tm;
     localtime_r(&t, &tm);
-    fprintf(f, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
-    fclose(f);
-    (void)append;
+    snprintf(out, n, "%d/%d/%d  %02d:%02d:%02d", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+static void log_begin()
+{
+    if (log_depth++) return;
+    WCHAR me[1024] = { 0 };
+    k32<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>("GetModuleFileNameW")(nullptr, me, 1023);
+    char st[64], b[1400];
+    log_stamp(st, sizeof st);
+    snprintf(b, sizeof b, "=== Verbose logging started: %s  Build type: SHIP UNICODE 5.00.10011.00  Calling process: %s ===", st, u8(wz(me)).c_str());
+    log_write(true, b);
+}
+static void log_end(UINT r)
+{
+    if (--log_depth) return;
+    if (log_handed_over) { log_handed_over = false; return; }
+    char st[64], b[128];
+    snprintf(b, sizeof b, "MainEngineThread is returning %u", r);
+    log_write(false, b);
+    log_stamp(st, sizeof st);
+    snprintf(b, sizeof b, "=== Verbose logging stopped: %s ===", st);
+    log_write(true, b);
+}
+/* Windows' text for the errors a run can end with before a package is open */
+static const char *error_text(UINT e)
+{
+    switch (e) {
+    case E_UNKNOWN_PRODUCT: return "This action is only valid for products that are currently installed.";
+    case E_INSTALL_SOURCE_ABSENT: return "The installation source for this product is not available. Verify that the source exists and that you can access it.";
+    case E_INSTALL_PACKAGE_OPEN_FAILED: return "This installation package could not be opened. Verify that the package exists and that you can access it, or contact the application vendor to verify that this is a valid Windows Installer package.";
+    case E_INSTALL_PACKAGE_INVALID: return "This installation package could not be opened. Contact the application vendor to verify that this is a valid Windows Installer package.";
+    default: return "";
+    }
+}
+static void log_error(UINT e, const ustr &what)
+{
+    char b[1200];
+    snprintf(b, sizeof b, "Product: %s -- Error %u. %s", u8(what).c_str(), e, error_text(e));
+    TT_TRACE("msi: %s\n", b);
+    log_write(false, b);
+}
+UINT log_failure(UINT e, const ustr &what)
+{
+    log_begin();
+    log_error(e, what);
+    log_end(e);
+    return e;
 }
 
 /* MsiProcessMessage / internal messages: the external UI handlers, then the internal UI */
@@ -1714,9 +1777,18 @@ static UINT act_remove_existing(Package *p)
             a = b + 1;
             if (pc.empty() || done.count(pc)) continue;
             done.insert(pc);
-            ustr pkg = product_local_package(pc);
+            UINT err;
+            ustr pkg = product_maintenance_package(pc, err);
             p->log("RemoveExistingProducts: removing %s (%s)", u8(pc).c_str(), u8(pkg).c_str());
-            if (pkg.empty()) continue;
+            if (pkg.empty()) {
+                if (err == E_UNKNOWN_PRODUCT) continue;   /* removed meanwhile */
+                /* no package to remove it with: the upgrade fails unless the row ignores removal failures, as on
+                 * Windows (review 122 F3: the old product stayed registered next to the new one) */
+                bool ignore = attrs != NULLINT && (attrs & 4 /* msidbUpgradeAttributesIgnoreRemoveFailure */);
+                p->log("RemoveExistingProducts: %s cannot be removed: error %u%s", u8(pc).c_str(), err, ignore ? " (ignored)" : "");
+                if (!ignore) return err;
+                continue;
+            }
             UINT e = install_package(pkg, u"REMOVE=ALL UPGRADINGPRODUCTCODE=" + product_code(p));
             if (e && !(attrs != NULLINT && (attrs & 4))) return e;
         }
@@ -2276,21 +2348,30 @@ static UINT run_exe_code(Package *p, const ustr &cmdline)
 }
 
 /* MsiInstallProduct: open, sequence, done */
+static UINT install_package_run(const ustr &path, const ustr &cmdline);
 UINT install_package(const ustr &path, const ustr &cmdline)
+{
+    /* the log header names the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
+    log_begin();
+    UINT r = install_package_run(path, cmdline);
+    log_end(r);
+    return r;
+}
+static UINT install_package_run(const ustr &path, const ustr &cmdline)
 {
     Ptr<Database> db(new Database());
     ustr full = full_path(path);
     UINT r = db->open(full, 0, ustr());
-    if (r) return r == E_OPEN_FAILED ? E_INSTALL_PACKAGE_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
+    if (r) {
+        /* Bug: a package that could not be opened ended the run before anything was logged */
+        r = r == E_OPEN_FAILED ? E_INSTALL_PACKAGE_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
+        log_error(r, full);
+        return r;
+    }
     Ptr<Package> p;
     r = package_create(db.get(), full, cmdline, p);
-    if (r) return r;
+    if (r) { log_error(r, full); return r; }
     ustr pc = p->prop(u"ProductCode");
-    {   /* as Windows' verbose log header: the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
-        WCHAR me[1024] = { 0 };
-        k32<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>("GetModuleFileNameW")(nullptr, me, 1023);
-        p->log("Calling process: %s", u8(wz(me)).c_str());
-    }
     p->log("Installing %s (%s), command line: %s", u8(full).c_str(), u8(pc).c_str(), u8(cmdline).c_str());
     /* the same product from a different package needs REINSTALL (or a removal) */
     if (!p->prop(u"Installed").empty() && p->prop(u"REMOVE").empty() && p->prop(u"REINSTALL").empty()) {
@@ -2327,6 +2408,7 @@ UINT install_package(const ustr &path, const ustr &cmdline)
             Wow64Redir redir(machine == 0x8664 ? true : tt_wow64_fsredir_off);
             code = run_exe_code(p.get(), cl);
         }
+        if (log_depth == 1) log_handed_over = true;   /* a nested run's frame is the outer one's (review 122 F5) */
         k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("SetEnvironmentVariableW")((const WCHAR *)u"TITANIA_MSI_DELEGATED", nullptr);
         unsetenv("TITANIA_MSI_DELEGATED");
         return code;

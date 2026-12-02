@@ -366,6 +366,8 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
 bool parse_properties(const ustr &cmdline, std::vector<std::pair<ustr, ustr>> &out);
 /* the full install of a package file (MsiInstallProduct) */
 UINT install_package(const ustr &path, const ustr &cmdline);
+/* a run that fails before a package is open, in the log (MsiEnableLog, msiexec /l): returns e */
+UINT log_failure(UINT e, const ustr &what);
 
 /* UI and logging state (process-wide, as in msi.dll) */
 struct UIState {
@@ -385,6 +387,9 @@ void register_product(Package *p);
 void unregister_product(Package *p);
 bool product_registered(const ustr &code, bool *machine = nullptr);
 ustr product_local_package(const ustr &code);
+bool package_of_product(const ustr &path, const ustr &code, const ustr &packed_pkgcode, bool strict);
+ustr cache_package(const ustr &src);                                 /* a copy under a new name in C:\\windows\\Installer */
+ustr product_maintenance_package(const ustr &code, UINT &err);    /* the cached package, else the registered source */
 std::vector<ustr> related_products(const ustr &upgrade_code);
 int component_registered_state(const ustr &comp_id, const ustr &product, ustr *keypath);
 void register_component(Package *p, const Comp &c, const ustr &keypath, bool add);

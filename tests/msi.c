@@ -1374,6 +1374,204 @@ static void test_wow64_install(const char *pkg)
     }
 }
 
+/* the cached package of each product (C:\windows\Installer) and maintenance when it is gone.
+ * Bug (topic 122): the cache name came from the time, the pid and an address; two products installed by one
+ * process within a second (Burn's VC++ runtime: Minimum and Additional) got the same name and CopyFile
+ * overwrote the first one's package. Removing the second deleted the first's maintenance package, and its
+ * removal failed with 1619 (the VC++ runtime's Minimum package stayed installed, files and all).
+ * Bug: a run that failed before a package was open (msiexec /x of a product whose package is gone, of an
+ * unknown product) wrote nothing to the /l*v log. */
+#define PRODUCT_CA "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051A1}"
+#define PRODUCT_CB "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051A2}"
+static void make_variant(const char *src, const char *dst, const char *product, const char *upgrade, const char *pkgcode)
+{
+    MSIHANDLE db, si;
+    CHECK(CopyFileA(src, dst, FALSE));
+    CHECKR(MsiOpenDatabaseA(dst, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(sqlf(db, "UPDATE `Property` SET `Value` = '%s' WHERE `Property` = 'ProductCode'", product), 0);
+    CHECKR(sqlf(db, "UPDATE `Property` SET `Value` = '%s' WHERE `Property` = 'UpgradeCode'", upgrade), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiGetSummaryInformationA(0, dst, 1, &si), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_REVNUMBER, VT_LPSTR, 0, NULL, pkgcode), 0);
+    CHECKR(MsiSummaryInfoPersist(si), 0);
+    MsiCloseHandle(si);
+}
+static BOOL package_is(const char *pkgpath, const char *product)
+{
+    MSIHANDLE db;
+    char out[256];
+    if (MsiOpenDatabaseA(pkgpath, MSIDBOPEN_READONLY, &db)) return FALSE;
+    int n = fetch_all(db, "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", out, sizeof out);
+    MsiCloseHandle(db);
+    return n == 1 && !strncmp(out, product, 38);
+}
+static DWORD run_wait(const char *cmdline)
+{
+    char cmd[MAX_PATH * 3];
+    STARTUPINFOA sinfo = { sizeof sinfo };
+    PROCESS_INFORMATION pi;
+    DWORD ec = 99;
+    snprintf(cmd, sizeof cmd, "%s", cmdline);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi)) return 98;
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return ec;
+}
+/* point a per-machine product's LocalPackage somewhere else (as a prefix from before unique cache names left it) */
+static void set_local_package(const char *code, const char *value)
+{
+    static const int order[32] = { 8, 7, 6, 5, 4, 3, 2, 1, 13, 12, 11, 10, 18, 17, 16, 15, 21, 20, 23, 22, 26, 25, 28, 27, 30, 29, 32, 31, 34, 33, 36, 35 };
+    char key[200], sq[33];
+    for (int i = 0; i < 32; i++) sq[i] = code[order[i]];
+    sq[32] = 0;
+    snprintf(key, sizeof key, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\%s\\InstallProperties", sq);
+    HKEY k;
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k), 0);
+    CHECKR(RegSetValueExA(k, "LocalPackage", 0, REG_SZ, (const BYTE *)value, (DWORD)strlen(value) + 1), 0);
+    RegCloseKey(k);
+}
+/* review 122 F1/F2: a cached package two products share (a prefix from before unique names) is the one product's
+ * whose package it holds: a repair or removal of the other one by its package path neither overwrites nor deletes it */
+static void test_shared_cache_legacy(const char *pa, const char *pb)
+{
+    char la[MAX_PATH], lb[MAX_PATH];
+    DWORD n;
+    CHECKR(MsiInstallProductA(pa, NULL), 0);
+    CHECKR(MsiInstallProductA(pb, NULL), 0);
+    n = sizeof lb; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, lb, &n), 0);
+    n = sizeof la; CHECKR(MsiGetProductInfoA(PRODUCT_CA, INSTALLPROPERTY_LOCALPACKAGE, la, &n), 0);
+    DeleteFileA(la);
+    set_local_package(PRODUCT_CA, lb);                    /* A's cache entry is B's package */
+    /* F1: a repair of A from its source caches A's package anew; B's stays */
+    CHECKR(MsiInstallProductA(pa, "REINSTALL=ALL REINSTALLMODE=omus"), 0);
+    CHECK(exists(lb) && package_is(lb, PRODUCT_CB));
+    n = sizeof la; CHECKR(MsiGetProductInfoA(PRODUCT_CA, INSTALLPROPERTY_LOCALPACKAGE, la, &n), 0);
+    CHECK(_stricmp(la, lb) != 0 && package_is(la, PRODUCT_CA));
+    /* F2: removing A by its package path leaves B's package */
+    DeleteFileA(la);
+    set_local_package(PRODUCT_CA, lb);
+    CHECKR(MsiInstallProductA(pa, "REMOVE=ALL"), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT_CA) == INSTALLSTATE_UNKNOWN);
+    CHECK(exists(lb) && package_is(lb, PRODUCT_CB));
+    CHECKR(MsiConfigureProductA(PRODUCT_CB, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(!exists(lb));
+}
+/* review 122 F3: a major upgrade whose old product has neither cached package nor source fails (the old product
+ * stayed registered next to the new one), unless the Upgrade row has msidbUpgradeAttributesIgnoreRemoveFailure */
+static void test_upgrade_missing_package(const char *pkg, const char *pkg2)
+{
+    char away[MAX_PATH], ign[MAX_PATH], l1[MAX_PATH];
+    DWORD n;
+    MSIHANDLE db;
+    path(away, "app.away"); path(ign, "app2_ignore.msi");
+    CHECK(CopyFileA(pkg2, ign, FALSE));
+    CHECKR(MsiOpenDatabaseA(ign, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(sql(db, "UPDATE `Upgrade` SET `Attributes` = 260"), 0);   /* VersionMaxInclusive | IgnoreRemoveFailure */
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    for (int ignore = 0; ignore < 2; ignore++) {
+        CHECKR(MsiInstallProductA(pkg, NULL), 0);
+        n = sizeof l1; CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, l1, &n), 0);
+        CHECK(DeleteFileA(l1));
+        CHECK(MoveFileA(pkg, away));
+        UINT r = MsiInstallProductA(ignore ? ign : pkg2, NULL);
+        CHECK(MoveFileA(away, pkg));
+        if (!ignore) {
+            CHECK(r != ERROR_SUCCESS);
+            CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+            CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_UNKNOWN);
+        } else {
+            CHECKR(r, 0);
+            CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_DEFAULT);
+        }
+        cleanup_product(PRODUCT2); cleanup_product(PRODUCT);
+        CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    }
+    DeleteFileA(ign);
+}
+static void test_cached_packages(const char *pkg)
+{
+    char pa[MAX_PATH], pb[MAX_PATH], away[MAX_PATH], la[MAX_PATH], lb[MAX_PATH], log[MAX_PATH], cmd[MAX_PATH * 3];
+    static char text[1 << 16];
+    DWORD n;
+    path(pa, "cache_a.msi"); path(pb, "cache_b.msi"); path(away, "cache_b.away"); path(log, "cache.log");
+    make_variant(pkg, pa, PRODUCT_CA, "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F40BBB1}", "{9A000000-0000-0000-0000-0000000000C1}");
+    make_variant(pkg, pb, PRODUCT_CB, "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F40BBB2}", "{9A000000-0000-0000-0000-0000000000C2}");
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    /* one process, one after the other, as Burn does */
+    CHECKR(MsiInstallProductA(pa, NULL), 0);
+    CHECKR(MsiInstallProductA(pb, NULL), 0);
+    n = sizeof la; CHECKR(MsiGetProductInfoA(PRODUCT_CA, INSTALLPROPERTY_LOCALPACKAGE, la, &n), 0);
+    n = sizeof lb; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, lb, &n), 0);
+    CHECK(_stricmp(la, lb) != 0);                         /* each product its own cached package */
+    CHECK(!_strnicmp(la, "C:\\windows\\Installer\\", 21) && !_strnicmp(lb, "C:\\windows\\Installer\\", 21));
+    CHECK(package_is(la, PRODUCT_CA));
+    CHECK(package_is(lb, PRODUCT_CB));
+    /* removing B leaves A's package; A's removal from its product code then works */
+    CHECKR(MsiConfigureProductA(PRODUCT_CB, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(!exists(lb));
+    CHECK(exists(la) && package_is(la, PRODUCT_CA));
+    CHECKR(MsiConfigureProductA(PRODUCT_CA, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT_CA) == INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(la));
+
+    /* the cached package is gone (or another product's): Windows takes the registered source and caches it again */
+    CHECKR(MsiInstallProductA(pb, NULL), 0);
+    n = sizeof lb; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, lb, &n), 0);
+    CHECK(DeleteFileA(lb));
+    CHECKR(MsiReinstallProductA(PRODUCT_CB, REINSTALLMODE_FILEMISSING | REINSTALLMODE_MACHINEDATA), 0);
+    n = sizeof la; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, la, &n), 0);
+    CHECK(exists(la) && package_is(la, PRODUCT_CB));
+    CHECK(CopyFileA(pa, la, FALSE));                      /* a cached package of another product: not used */
+    CHECKR(MsiReinstallProductA(PRODUCT_CB, REINSTALLMODE_FILEMISSING | REINSTALLMODE_MACHINEDATA), 0);
+    n = sizeof lb; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, lb, &n), 0);
+    CHECK(package_is(lb, PRODUCT_CB));
+    CHECK(exists(la) && package_is(la, PRODUCT_CA));      /* the stray file is left alone */
+    DeleteFileA(la);
+    /* and neither cache nor source: ERROR_INSTALL_SOURCE_ABSENT, in the log too */
+    CHECK(DeleteFileA(lb));
+    CHECK(MoveFileA(pb, away));
+    DeleteFileA(log);
+    CHECKR(MsiEnableLogA(INSTALLLOGMODE_VERBOSE, log, 0), 0);
+    CHECKR(MsiConfigureProductA(PRODUCT_CB, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), ERROR_INSTALL_SOURCE_ABSENT);
+    CHECKR(MsiReinstallProductA(PRODUCT_CB, REINSTALLMODE_FILEMISSING), ERROR_INSTALL_SOURCE_ABSENT);
+    MsiEnableLogA(0, NULL, 0);
+    CHECK(MsiQueryProductStateA(PRODUCT_CB) == INSTALLSTATE_DEFAULT);
+    CHECK(file_text(log, text, sizeof text));
+    CHECK(strstr(text, "=== Verbose logging started:") != NULL);
+    CHECK(strstr(text, "Error 1612.") != NULL);
+    CHECK(strstr(text, "MainEngineThread is returning 1612") != NULL);
+    CHECK(strstr(text, "=== Verbose logging stopped:") != NULL);
+    snprintf(cmd, sizeof cmd, "msiexec /x " PRODUCT_CB " /qn /l*v \"%s\"", log);
+    CHECK(run_wait(cmd) == ERROR_INSTALL_SOURCE_ABSENT);
+    CHECK(file_text(log, text, sizeof text) && strstr(text, "MainEngineThread is returning 1612") != NULL);
+    /* the source is back: msiexec /x by product code removes it, logged from start to end */
+    CHECK(MoveFileA(away, pb));
+    snprintf(cmd, sizeof cmd, "msiexec /x " PRODUCT_CB " /qn /norestart /l*v \"%s\"", log);
+    CHECK(run_wait(cmd) == 0);
+    CHECK(MsiQueryProductStateA(PRODUCT_CB) == INSTALLSTATE_UNKNOWN);
+    CHECK(file_text(log, text, sizeof text));
+    CHECK(strstr(text, "=== Verbose logging started:") == text);
+    CHECK(strstr(text, "UnregisterProduct: " PRODUCT_CB " removed") != NULL);
+    CHECK(strstr(text, "MainEngineThread is returning 0") != NULL);
+    /* Bug: msiexec /x of a product that is not installed wrote no log at all */
+    CHECK(DeleteFileA(log));
+    CHECK(run_wait(cmd) == ERROR_UNKNOWN_PRODUCT);
+    CHECK(file_text(log, text, sizeof text));
+    CHECK(strstr(text, "Error 1605.") != NULL && strstr(text, "MainEngineThread is returning 1605") != NULL);
+    /* /l+ appends */
+    snprintf(cmd, sizeof cmd, "msiexec /x " PRODUCT_CB " /qn /l+*v \"%s\"", log);
+    CHECK(run_wait(cmd) == ERROR_UNKNOWN_PRODUCT);
+    CHECK(file_text(log, text, sizeof text));
+    { char *a = strstr(text, "Error 1605."); CHECK(a && strstr(a + 1, "Error 1605.") != NULL); }
+    /* a log that cannot be created: msiexec ends with ERROR_INSTALL_LOG_FAILURE (1622) */
+    CHECK(run_wait("msiexec /x " PRODUCT_CB " /qn /l*v \"C:\\no\\such\\dir\\x.log\"") == 1622);
+    cleanup_product(PRODUCT_CA); cleanup_product(PRODUCT_CB);
+    test_shared_cache_legacy(pa, pb);
+    cleanup_product(PRODUCT_CA); cleanup_product(PRODUCT_CB);
+    DeleteFileA(pa); DeleteFileA(pb); DeleteFileA(log);
+}
+
 /* the custom action server: DLL actions of the other architecture (x86 in a 64-bit process, x64 in a
  * 32-bit one) run in a server process of theirs and reach this session over MSI calls */
 static void caprop(MSIHANDLE h, const char *name, char *buf, DWORD size)
@@ -1552,6 +1750,8 @@ int main(int argc, char **argv)
     write_package(pkg2, 1);
     test_package(pkg);
     test_install(pkg, pkg2);
+    test_cached_packages(pkg);
+    test_upgrade_missing_package(pkg, pkg2);
     test_wow64_install(pkg);
     test_files();
     test_shared_cab();
