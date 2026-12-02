@@ -1593,9 +1593,24 @@ static bool xpath_literal(const VARIANT &v, std::string &expr)
 static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const XsltRun &cfg, const std::vector<XslParam> &params, BSTR *str, ISequentialStream_ *stream)
 {
     if (str) *str = NULL;
-    /* the <?xml?> declaration node is no processing instruction to XSLT */
     xmlDocPtr in_doc = input->doc;
-    xmlNodePtr decl = is_xml_decl(in_doc->children) && input != in_doc->children ? in_doc->children : NULL;
+    /* transformNode of a node other than the document starts at that node (libxslt starts at a document's
+     * root): the transform runs on a document holding a copy of the node's subtree */
+    struct Temp { xmlDocPtr d = NULL; ~Temp() { if (d) xmlFreeDoc(d); } } temp;
+    if (input->type != XML_DOCUMENT_NODE) {
+        temp.d = xmlNewDoc((const xmlChar *)"1.0");
+        if (!temp.d) return E_OUTOFMEMORY;
+        if (in_doc->URL) temp.d->URL = xmlStrdup(in_doc->URL);   /* document('') and relative URLs */
+        xmlNodePtr c;
+        if (input->type == XML_ATTRIBUTE_NODE) { xmlChar *v = xmlNodeGetContent(input); c = xmlNewDocText(temp.d, v); xmlFree(v); }
+        else c = xmlDocCopyNode(input, temp.d, 1);
+        if (!c) return E_OUTOFMEMORY;
+        if (c->type == XML_ELEMENT_NODE) xmlDocSetRootElement(temp.d, c);
+        else xmlAddChild((xmlNodePtr)temp.d, c);
+        in_doc = temp.d;
+    }
+    /* the <?xml?> declaration node is no processing instruction to XSLT */
+    xmlNodePtr decl = !temp.d && is_xml_decl(in_doc->children) ? in_doc->children : NULL;
     if (decl) xmlUnlinkNode(decl);
     struct Relink { xmlDocPtr d; xmlNodePtr n; ~Relink() { if (n) link_before((xmlNodePtr)d, n, d->children); } } relink = { in_doc, decl };
     XsltRun run = cfg, *prev = xslt_run; xslt_run = &run;

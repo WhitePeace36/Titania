@@ -469,6 +469,18 @@ static void test_xslt(void)
         IXMLDOMDocument2_Release(t);
         DeleteFileA(side); DeleteFileA(out);
     }
+    {   /* transformNode of an element starts at that element (bug: it transformed the whole document) */
+        IXMLDOMDocument2 *t = new_doc(&CLSID_DOMDocument60);
+        CHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:output omit-xml-declaration=\"yes\"/>"
+            L"<xsl:template match=\"i\"><v><xsl:value-of select=\"@k\"/></v></xsl:template></xsl:stylesheet>") == S_OK);
+        BSTR q = SysAllocString(L"r/i[2]");
+        IXMLDOMNode *i2 = NULL;
+        CHECK(IXMLDOMDocument2_selectSingleNode(xml, q, &i2) == S_OK && i2);
+        if (i2) { CHECK(IXMLDOMNode_transformNode(i2, (IXMLDOMNode *)t, &s) == S_OK && beq(s, L"<v>a</v>")); SysFreeString(s); s = NULL; IXMLDOMNode_Release(i2); }
+        CHECK(IXMLDOMDocument2_transformNode(xml, (IXMLDOMNode *)t, &s) == S_OK && beq(s, L"<v>b</v><v>a</v><v>\x00e4</v>")); SysFreeString(s); s = NULL;
+        SysFreeString(q);
+        IXMLDOMDocument2_Release(t);
+    }
     {   /* runaway template recursion fails instead of overflowing the stack */
         IXMLDOMDocument2 *t = new_doc(&CLSID_DOMDocument60);
         CHECK(load_str(t, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
