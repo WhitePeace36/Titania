@@ -495,6 +495,17 @@ check: runtime test-bins
 	TITANIA_TEST_BUILD=$(BUILD) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh
 check32:
 	$(MAKE) ARCH=i386 check
+# make check-affected [BASE=origin/main]: only the run() tests the changes since BASE (commits, uncommitted and
+# untracked files) can reach: tests/affected.py, tests/affected.map; AFFECTED_EXPLAIN=1 lists file -> tests.
+# Quiet unless QUIET=0; nothing at all (no build) for a change no test sees, such as docs.
+BASE ?= origin/main
+CA_QUIET := $(if $(filter command line,$(origin QUIET)),$(filter-out 0,$(QUIET)),1)
+check-affected:
+	@sel=$$(python3 -I tests/affected.py --base '$(BASE)') || exit 1; [ "$$sel" = NONE ] && exit 0; \
+	$(MAKE) --no-print-directory $(if $(CA_QUIET),QUIET=1) runtime test-bins || exit 1; [ "$$sel" = FULL ] && sel=; \
+	TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh
+check32-affected:
+	$(MAKE) ARCH=i386 check-affected
 
 # ---- install (packaging/install.sh: manifest-based, `make uninstall` removes exactly what it lists) ----
 PREFIX  ?= /usr/local
@@ -531,4 +542,4 @@ compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/vk_thunks.inc
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all runtime all32 clean compile-commands check check32 test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
+.PHONY: all runtime all32 clean compile-commands check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall

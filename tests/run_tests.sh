@@ -8,7 +8,8 @@
 #   TITANIA_PROTON=/path/to/proton   also run the Direct3D tests on that Proton's components
 #   TITANIA_TEST_QUIET=1 ...         (make check QUIET=1) print only failures (the last 40 lines of each one's log
 #                                    in $B/test-logs/), one line of skipped tests and the counts; all in test-logs/run.log
-#   TITANIA_TEST_ONLY=regex ...      run only the run() tests whose name matches (grep -E), e.g. 'hello|^crt '
+#   TITANIA_TEST_ONLY=regex ...      run only the run() tests whose name matches (grep -E), e.g. 'hello|^crt ', with
+#                                    only their setup and skips (want/picked below; make check-affected computes it)
 cd "$(dirname "$0")/.." || exit 1
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
@@ -71,7 +72,16 @@ run() {  # name expected-marker command...
         tail -40 "$log" | sed 's/^/        /'; printf '        log: %s\n' "$log"
     else fail=$((fail+1)); printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"; printf '%s\n' "$out" | tail -15 | sed 's/^/        /'; fi
 }
-skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
+skip() { picked "$1" || return 0; skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
+# TITANIA_TEST_ONLY: picked NAME... is any of the names selected; want TAG: has a block between two "#@ TAG" lines
+# (all of the tag's blocks) a selected run/skip name, as written here: its setup (servers, compositors, fixtures)
+# runs only then
+picked() { [ -z "$TITANIA_TEST_ONLY" ] || printf '%s\n' "$@" | grep -qE -- "$TITANIA_TEST_ONLY"; }
+want() {
+    [ -z "$TITANIA_TEST_ONLY" ] && return 0
+    awk -v t="#@ $1" '{ s = $0; sub(/^[ \t]+/, "", s) } s == t { on = !on; next } on' tests/run_tests.sh |
+        sed -n 's/.*\(run\|run_dxvk\|remote_test\|skip\|kwin_missing\) "\([^"]*\)".*/\2/p' | sed 's/\\\(.\)/\1/g' | grep -qE -- "$TITANIA_TEST_ONLY"
+}
 
 # The shared test prefix runs the builtin C++ runtime. A titania started outside this runner (no
 # TITANIA_VCREDIST=0) on a fresh test prefix installs Microsoft's msvcp140/vcruntime140 into it in
@@ -138,19 +148,24 @@ if [ "$B" = build ]; then
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     run "redist webview2 (WebView2 Runtime entry: signature, EdgeUpdate floor, re-check of an unpinned link by its target, /silent /install, EdgeUpdate keys in the 32-bit view; registry-key trigger from 64- and 32-bit programs; fixtures)" "REDIST WEBVIEW2 OK" sh ../../tests/redist_webview2.sh "$PWD/$B" "$PWD/build32"
-    VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
+    #@ vcnative
+    if want vcnative; then VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
     case "$VN" in
     *"VCREDIST NATIVE SKIP"*) skip "vcredist native" "$(printf '%s' "$VN" | sed -n 's/.*VCREDIST NATIVE SKIP: //p')" ;;
     *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
-    esac
-    DN=$(sh tests/redist_dx_native.sh "$B" 2>&1)
+    esac; fi
+    #@ vcnative
+    #@ dxnative
+    if want dxnative; then DN=$(sh tests/redist_dx_native.sh "$B" 2>&1)
     case "$DN" in
     *"REDIST DX NATIVE SKIP"*) skip "redist dx native" "$(printf '%s' "$DN" | sed -n 's/.*REDIST DX NATIVE SKIP: //p')" ;;
     *) run "redist dx native (Microsoft's DirectX June 2010 package: DXSETUP on setupapi/cabinets/WOW64; D3DX, D3DCompile, XAudio2 2.7 on its DLLs)" "REDIST DX NATIVE OK" printf '%s\n' "$DN" ;;
-    esac
+    esac; fi
+    #@ dxnative
 fi
 # the C++ runtime tests below run on the builtins: nothing above put Microsoft's runtime into the shared prefix
-if vc_dirty "$TITANIA_PREFIX"; then fail=$((fail+1)); echo "  FAIL  the shared test prefix has no Microsoft VC++ runtime ($TITANIA_PREFIX has one)"
+if ! picked "the shared test prefix has no Microsoft VC++ runtime"; then :
+elif vc_dirty "$TITANIA_PREFIX"; then fail=$((fail+1)); echo "  FAIL  the shared test prefix has no Microsoft VC++ runtime ($TITANIA_PREFIX has one)"
 else pass=$((pass+1)); echo "  PASS  the shared test prefix has no Microsoft VC++ runtime (the vcredist tests use prefixes of their own)"; fi
 # WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
 W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
@@ -223,11 +238,14 @@ run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env 
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
 run "mfplat (Media Foundation attributes, media types, buffers, samples, async results, events, MFTs, PropVariantTo*)" "MFPLAT OK" env TITANIA_STRICT=1 ../titania mfplat.exe
 # the source reader decodes with FFmpeg: test clips made by ffmpeg(1), in the 64-bit runtime (which has FFmpeg)
-if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+#@ mfmedia
+if ! want mfmedia; then :
+elif command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -ac 2 -c:v libx264 -pix_fmt yuv420p -c:a aac mftest.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav)
     run "mfplat source reader (FFmpeg: native types, RGB32/NV12/PCM output, seeking, async, byte streams)" "MFPLAT MEDIA OK" env TITANIA_STRICT=1 ../titania mfplat.exe media
 else skip "mfplat source reader" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+#@ mfmedia
 run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe
 run "unload (FreeLibrary: DLL_PROCESS_DETACH, atexit, TLS callbacks, dependencies, unmapping, PIN, LdrUnloadDll, lookups racing FreeLibrary)" "UNLOAD OK" env TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania unload.exe
 run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania combobox.exe
@@ -271,10 +289,14 @@ run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNEL
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
 C32P=$PWD/$B/crypt32-prefix; rm -rf "$C32P"
 # automatic root update over HTTP: a local server (tests/http_server.py) that serves the test's directory under /files
+#@ crypt32http
+if want crypt32http; then
 C32HTTP=$(mktemp); python3 -I tests/http_server.py "$C32HTTP" 120 "$PWD/$T" & C32HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$C32HTTP" ] && break; sleep 0.2; done
 run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe "$(cat $C32HTTP)"
 kill $C32HTTPPID 2>/dev/null; rm -f "$C32HTTP"
+fi
+#@ crypt32http
 run "bcrypt (handle lifetime, DES/3DES/DESX/RC2/RC4/AES modes/XTS/ChaCha20-Poly1305, MD2/MD4, DH, DSA, ECC curves, KDFs, properties)" "BCRYPT OK" env TITANIA_STRICT=1 ../titania bcrypt.exe
 run "ncrypt (key storage provider: properties, handles, persisted keys, PKCS#8, ECCFULL, secret agreement)" "NCRYPT OK" env TITANIA_STRICT=1 ../titania ncrypt.exe
 run "security with TITANIA_UAC=1 (UAC: the filtered administrator token, run levels, compatibility layers)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
@@ -356,6 +378,8 @@ run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends bloc
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 run "IP helper (adapters, interface tables, LUIDs, notifications; DnsQuery against a loopback responder)" "IPHLPAPI OK" env TITANIA_TEST_HOOKS=1 ../titania iphlpapi.exe
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
+#@ http
+if want http; then
 HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" 120 & HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done
 run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
@@ -369,6 +393,10 @@ fi
 run "msxml (DOM on libxml2: parse, XPath, edit, save, errors, properties, DTD validation, XSLT, XMLHTTP)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe "$(cat $HTTPPORT)" ${MSXTLS:+"$(cat $MSXTLS)"}
 [ -n "$MSXTLSPID" ] && kill $MSXTLSPID 2>/dev/null; [ -n "$MSXTLS" ] && rm -f "$MSXTLS"
 kill $HTTPPID 2>/dev/null; rm -f "$HTTPPORT"
+fi
+#@ http
+#@ tls
+if want tls; then
 # TLS through SSPI/Schannel (OpenSSL): a local TLS echo server with a fresh self-signed certificate
 if command -v openssl >/dev/null; then
     TLSPORT=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" 60 & TLSPID=$!
@@ -376,7 +404,11 @@ if command -v openssl >/dev/null; then
     run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)"
     kill $TLSPID 2>/dev/null; rm -f "$TLSPORT"
 else skip schannel "no openssl command for the test certificate"; fi
+fi
+#@ tls
 # Authenticode: a copy of hello.exe signed with a throwaway certificate, one with a changed byte
+#@ authenticode
+if want authenticode; then
 if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed.exe 2>/dev/null; then
     python3 -I -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[0x400]^=1; open(sys.argv[2],'wb').write(d)" $T/signed.exe $T/tampered.exe
     # timestamped copies (RFC 3161, countersignature now / in two days / broken) and one whose signer names a listed root as issuer
@@ -387,6 +419,8 @@ if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hel
         run "Authenticode of Windows Installer packages and cabinets (stream digest, extended signature, cabinet reserve; the signer's chain)" "AUTHENTICODE PKG OK" env TITANIA_STRICT=1 ../titania authenticode.exe pkg
     else echo "  FAIL  authenticode packages: tests/authenticode_pkg.py"; fail=$((fail+1)); fi
 else skip authenticode "no openssl command to sign the test program"; fi
+fi
+#@ authenticode
 # avrt (MMCSS): no rtkit/portal reachable, then against a fake rtkit/portal with no realtime/nice limits of
 # its own (prlimit), so every request goes over D-Bus; the RLIMIT_RTTIME demotion needs RLIMIT_RTPRIO > 0
 run "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks; Linux scheduling within this process's limits)" "AVRT OK" \
@@ -407,6 +441,8 @@ if [ "$(ulimit -r)" != 0 ]; then
 else skip "avrt RLIMIT_RTTIME demotion" "RLIMIT_RTPRIO is 0 (needs a realtime group or CAP_SYS_NICE)"; fi
 # audio: WASAPI into PulseAudio/PipeWire; with pulseaudio installed a private server with a null
 # sink is started and the sink's monitor is recorded to prove the tone actually arrived
+#@ audio
+if want audio; then
 APID=
 if command -v pulseaudio >/dev/null && ! pactl info >/dev/null 2>&1; then
     export PULSE_RUNTIME_PATH="${TMPDIR:-/tmp}/titania-pulse-$$"; mkdir -p "$PULSE_RUNTIME_PATH"
@@ -441,6 +477,8 @@ run "audio: TITANIA_AUDIO=pipewire without a PipeWire server -> null endpoint" "
 run "audio: TITANIA_AUDIO=pulse without a PulseAudio server -> null endpoint" "null endpoint" \
     env TITANIA_AUDIO=pulse PULSE_SERVER=unix:/nonexistent/titania ../titania audio.exe
 [ -n "$APID" ] && kill $APID 2>/dev/null
+fi
+#@ audio
 PADDIR=$(mktemp -d)
 run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
 rm -rf "$PADDIR"
@@ -502,6 +540,8 @@ run_dxvk() {  # name marker command...
         grep -h '^err' "$DXLOG"/*.log | sort | uniq -c | head -5 | sed 's/^/        /'
     fi
 }
+#@ wayland
+#@ remote
 # vkclear into another process's window (dmabufs to the owner). $1 label, $2 mode, $3 sync|nosync|any:
 # whether the frames must (not) be explicitly synchronised (linux-drm-syncobj-v1), rest: environment
 remote_test() {
@@ -563,6 +603,7 @@ remote_tests() {
         remote_test "remote swapchain: explicit sync with timed waits, all images held" hold sync TITANIA_EXPLICIT_SYNC=poll
     fi
 }
+#@ remote
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
@@ -703,6 +744,7 @@ wayland_tests() {  # compositor-label
         run "d3d12clear (Titania's own VKD3D-Proton, the default)" "D3D12 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED ../titania d3d12clear.exe 120
     fi
 }
+#@ wayland
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 # a private kwin_wayland --virtual: kwin_start socket config-dir dbus-address [args...] sets KPID (empty: it did
@@ -754,10 +796,11 @@ kwin_cleanup() {
 trap kwin_cleanup EXIT
 ran_wayland=
 # an existing session (e.g. Plasma) is used unless a private compositor was requested
-if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then
+if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && want wayland; then
     wayland_tests "$WAYLAND_DISPLAY"; ran_wayland=1
 fi
-if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
+#@ wayland
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland; then
     # GL renderer first: it advertises linux-dmabuf, which hardware Vulkan WSI (RADV, ANV, NVIDIA)
     # needs to present. pixman only offers wl_shm, which only software drivers (lavapipe) can use.
     WPID=
@@ -776,7 +819,9 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "Wayland tests on Weston" "weston failed to start"; fi
 fi
-if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
+#@ wayland
+#@ wayland
+if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && want wayland; then
     # KDE's compositor on its virtual backend (also exercises kde_output_order_v1), on a private D-Bus:
     # on the user's session bus it would take org.kde.KWin and org.freedesktop.ScreenSaver from Plasma
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
@@ -791,9 +836,11 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
     [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 fi
+#@ wayland
 # vblank timing from real wp_presentation feedback: a private headless Weston at 144 Hz (DwmFlush
 # paces at 144 Hz, the grid follows the compositor), and KWin with two outputs (one grid per source)
-if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
+#@ weston144
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want weston144; then
     WR=${TITANIA_WESTON_RENDERER:-gl}; WR=${WR%% *}
     weston --backend=headless --renderer=$WR --width=1280 --height=720 --refresh-rate=144000 --socket=titania-weston144-$$ --idle-time=0 >/dev/null 2>&1 &
     WPID=$!; sleep 2
@@ -817,9 +864,11 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "dwm on Weston at 144 Hz" "weston failed to start"; fi
 fi
+#@ weston144
 # DPI on a scaled output: a private headless Weston at scale 2 (2560x1440 pixels, 1280x720 logical);
 # geometry and DPI values follow the awareness a program chose by API, not the manifest's
-if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
+#@ westonx2
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want westonx2; then
     WR=${TITANIA_WESTON_RENDERER:-gl}; WR=${WR%% *}
     weston --backend=headless --renderer=$WR --width=1280 --height=720 --scale=2 --socket=titania-westonx2-$$ --idle-time=0 >/dev/null 2>&1 &
     WPID=$!; sleep 2
@@ -831,7 +880,9 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "dpi on Weston at scale 2" "weston failed to start"; fi
 fi
-if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
+#@ westonx2
+#@ kwin2
+if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && want kwin2; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
     KPID= KCFG=
@@ -847,9 +898,11 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "dwm on KWin with two outputs" "kwin_wayland not installed"
 fi
+#@ kwin2
 # swapchains on another process's window with explicit sync: KWin has linux-drm-syncobj-v1 (headless
 # Weston, above, does not), on its virtual backend and a private D-Bus
-if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = build ] && command -v kwin_wayland >/dev/null; then
+#@ remote
+if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = build ] && command -v kwin_wayland >/dev/null && want remote; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
     KPID= KCFG=
@@ -864,17 +917,19 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
     [ -n "$KCFG" ] && rm -rf -- "$KCFG"
 fi
+#@ remote
 # Explicit sync is only covered where a compositor with linux-drm-syncobj-v1 ran the remote tests.
 # A run that was meant to cover the Wayland paths says so when it did not, instead of passing
 # silently; TITANIA_REQUIRE_SYNC=1 makes that a failure.
-if [ -n "$ran_wayland" ] && [ "$B" = build ] && [ -z "$sync_tested" ]; then
+if [ -n "$ran_wayland" ] && [ "$B" = build ] && [ -z "$sync_tested" ] && [ -z "$TITANIA_TEST_ONLY" ]; then
     if [ -n "$TITANIA_REQUIRE_SYNC" ]; then fail=$((fail+1)); printf '  FAIL  explicit sync (linux-drm-syncobj-v1) was not tested: no compositor with it ran the remote swapchain tests (TITANIA_REQUIRE_SYNC)\n'
     else skip "EXPLICIT SYNC NOT TESTED (linux-drm-syncobj-v1)" "no compositor with it ran the remote swapchain tests: kwin_wayland and wayland-info are needed; TITANIA_REQUIRE_SYNC=1 makes this a failure"; fi
 fi
 # the same with the compositor's keymap: KWin (headless Weston has no seat) with a German layout in
 # its private config; keys go through Titania's xkb state as wl_keyboard delivers them. The optional
 # protocols headless Weston lacks (pointer warp, ...) are tested on the same KWin.
-if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
+#@ kwinde
+if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && want kwinde; then
     KCFG=$(mktemp -d) && printf '[Layout]\nLayoutList=de\nUse=true\n' > "$KCFG/kxkbrc"
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
@@ -907,8 +962,11 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     rm -rf "$KCFG"
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "keyboard and wlhints on KWin (pointer warp, content type, shortcuts inhibitor, icons, owned windows)" "kwin_wayland not installed"
 fi
+#@ kwinde
 run "xaudio2 (builtin XAudio2 2.9/2.7: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
+#@ dsoundsrv
+if want dsoundsrv; then
 # the same on the sound server: the mix is recorded through WASAPI loopback (volume, pan, frequency, 3D, effects), capture records a test source
 if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     KEEP=; if ! pw-cli info 0 >/dev/null 2>&1; then pacat --raw --latency-msec=10 </dev/zero >/dev/null 2>&1 & KEEP=$!; sleep 2.5; fi   # idle PulseAudio null sinks render ahead
@@ -916,12 +974,18 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
         env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania dsound.exe
     [ -n "$KEEP" ] && { kill $KEEP 2>/dev/null; wait $KEEP 2>/dev/null; }
 else skip "dsound on the sound server" "no PulseAudio/PipeWire server"; fi
+fi
+#@ dsoundsrv
+#@ xwma
+if want xwma; then
 # xWMA source voices decode with FFmpeg: test packets from FFmpeg's WMA v2 encoder, in the 64-bit runtime (which has FFmpeg)
 if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=44100 -t 1 -ac 2 -c:a wmav2 -b:a 128k -f asf xwma.wma \
         && ffmpeg -loglevel error -y -i xwma.wma -map 0:a -c copy -f data xwma.raw)
     run "xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)" "XAUDIO2 XWMA OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe xwma
 else skip "xaudio2 xWMA" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+fi
+#@ xwma
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
@@ -949,6 +1013,8 @@ run "imgcache (PE images mapped from the image cache: contents, relocation, copy
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
 run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania mfsession.exe
+#@ mfsession
+if want mfsession; then
 # playback decodes with FFmpeg: clips made by ffmpeg(1) (H.264/AAC MP4 with keyframes every 0.5 s, VP9/Opus WebM, WMV2/WMA2 ASF, HEVC/MP3 MKV), 64-bit runtime only
 if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfsess.mp4 \
@@ -962,6 +1028,8 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
     run "mfsession resume (a session plays through a simulated host resume: the audio renderer's clock does not leap, nothing is dropped)" "MFSESSION RESUME OK" \
         env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania mfsession.exe resume
 else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+fi
+#@ mfsession
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
 run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania usp10.exe
@@ -976,12 +1044,16 @@ run "setupapi (INF parsing and queries, file queues, INF section installs from f
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
 run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
 run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
+#@ wixl
+if want wixl; then
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
     run "msi with a package built by wixl (msitools): query, install, remove" "MSI WIXL OK" env TITANIA_STRICT=1 ../titania msi.exe wixl msi_wixl.msi
     (cd $T && wixl -o msi_ca.msi ../../tests/msi_ca.wxs)
     run "msi custom action server (DLL actions of the other architecture in a server process: session, database and record calls over the pipe; failures, a crash, nested and deferred actions)" "MSI CASERVER OK" env TITANIA_STRICT=1 ../titania msi.exe caserver msi_ca.msi
 else skip "msi with a wixl package" "msitools (wixl) not installed"; fi
+fi
+#@ wixl
 if command -v msiinfo >/dev/null 2>&1; then
     run "msi: a database Titania writes reads back in msitools" "Weight" sh -c "../titania msi.exe write msi_written.msi && msiinfo tables msi_written.msi | grep -qx Blob && msiinfo streams msi_written.msi | grep -qx rawstream && msiinfo export msi_written.msi Fruit"
 else skip "msi: database read back by msitools" "msitools (msiinfo) not installed"; fi

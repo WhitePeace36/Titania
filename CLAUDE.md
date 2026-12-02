@@ -54,8 +54,9 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
   paths through small `noinline` trampolines (docs/arch/process.md).
 
 ## Verification
-- Always verify with `make check QUIET=1` (it rebuilds; `check32` likewise). Never trust an old binary after a
-  failed build. Open a failing test's full log (path printed) only when its tail is not enough.
+- Verify with `make check-affected` (rebuilds, runs only the tests your change reaches; `check32-affected` likewise);
+  full `make check` is the coordinator's. Never trust an old binary after a failed build. Open a failing test's
+  full log (path printed) only when its tail is not enough.
 - Parse compiler output with `LC_ALL=C`.
 - **Every API function gets unit tests: at least one successful case and at least one failing
   case**, more wherever the function has several error paths, flags, modes or edge cases worth
