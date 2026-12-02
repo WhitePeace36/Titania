@@ -165,9 +165,9 @@ static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
 
 /* ================================================================== images */
 
-/* applies one IMAGE_BASE_RELOCATION block's entries to page; returns what follows them, NULL for a
+/* applies one IMAGE_BASE_RELOCATION block's entries to page (also the loader's, loader.cpp); returns what follows them, NULL for a
  * relocation type it does not know (as Windows) */
-static WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relocs, INT_PTR delta)
+WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relocs, INT_PTR delta)
 {
     BYTE *p = (BYTE *)page;
     while (count--) {

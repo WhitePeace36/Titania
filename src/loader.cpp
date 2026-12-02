@@ -1030,8 +1030,21 @@ static DWORD prot_to_win(int p)
 
 static IMAGE_NT_HEADERS_N *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS_N*)(void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew)); }
 static void *rva(tt_module *m, DWORD r) { return m->base + r; }
+/* What the image's own headers point at is checked before it is followed (review R1: a malformed image
+ * wrote outside its mapping or read past it): [r, r + len) inside an image of size bytes, overflow-safe on
+ * 32-bit too, and a NUL-terminated string at r. Once per directory where the format allows it. */
+static inline bool rva_in(size_t size, uint64_t r, uint64_t len) { return r <= size && len <= size - r; }
+static bool rva_str(const uint8_t *base, size_t size, uint64_t r) { return r < size && memchr(base + r, 0, size - (size_t)r); }
+static bool export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd)
+{
+    if (!rva_in(size, dd->VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) return false;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + dd->VirtualAddress);
+    return rva_in(size, ed->AddressOfFunctions, (uint64_t)ed->NumberOfFunctions * 4) &&
+           rva_in(size, ed->AddressOfNames, (uint64_t)ed->NumberOfNames * 4) &&
+           rva_in(size, ed->AddressOfNameOrdinals, (uint64_t)ed->NumberOfNames * 2);
+}
 
-static bool resolve_imports(tt_module *m);
+static bool resolve_imports(tt_module *m, DWORD *err = nullptr);
 static bool steam_redirect(tt_module *m, const char *path);
 static bool lsteamclient_enabled(void) { const char *v = getenv("PROTON_DISABLE_LSTEAMCLIENT"); return !v || !*v || !strcmp(v, "0"); }
 static void tls_register(tt_module *m);
@@ -1333,6 +1346,45 @@ static void map_headers_from_file(int fd, const uint8_t *file, uint8_t *base, si
     for (size_t o = 0; o < size_of_headers; o += 0x1000) { volatile uint8_t *b = base + o; *b = *b; }   /* private copies now */
 }
 
+/* Base relocations, checked block by block (review R1): the directory, each block and each fixup lie inside
+ * the image. Only a block on the last page needs a check per fixup. Every type through ntdll's
+ * LdrProcessRelocationBlock (HIGHADJ consumes the entry after it); an unknown type fails, as on Windows. */
+WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relocs, INT_PTR delta);
+static bool apply_relocations(uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *rd, INT_PTR delta)
+{
+    if (!rd->VirtualAddress || !rd->Size) return true;
+    if (!rva_in(size, rd->VirtualAddress, rd->Size)) return false;
+    uint8_t *p = base + rd->VirtualAddress, *end = p + rd->Size;
+    while (end - p >= 8) {
+        DWORD page, blk;
+        memcpy(&page, p, 4); memcpy(&blk, p + 4, 4);
+        if (!blk) break;                                    /* padding after the last block */
+        if (blk < 8 || blk > (size_t)(end - p) || page >= size) return false;
+        UINT count = (blk - 8) / 2;
+        USHORT *e = (USHORT *)(p + 8);
+        if (size - page < 0x1000 + 8)                       /* the image ends within reach of this page's fixups */
+            for (UINT k = 0; k < count; k++) {
+                static const BYTE width[16] = { 0, 2, 2, 4, 2, 0, 0, 0, 0, 0, 8 };
+                if ((size_t)(e[k] & 0xFFF) + width[e[k] >> 12] > size - page) return false;
+                if (e[k] >> 12 == 4) k++;                   /* HIGHADJ: the next entry is its low half, not a fixup */
+            }
+        if (!tt_LdrProcessRelocationBlock(base + page, count, e, delta)) return false;
+        p += blk;
+    }
+    return true;
+}
+/* the TLS directory and the addresses in it (relocated) inside the image */
+static bool tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *td)
+{
+    if (!td->Size) return true;                             /* tls_register ignores it then */
+    if (!rva_in(size, td->VirtualAddress, sizeof(IMAGE_TLS_DIRECTORY_N))) return false;
+    const IMAGE_TLS_DIRECTORY_N *t = (const IMAGE_TLS_DIRECTORY_N *)(base + td->VirtualAddress);
+    auto in = [&](uint64_t va, uint64_t len) { return va >= (uintptr_t)base && rva_in(size, va - (uintptr_t)base, len); };
+    if (t->EndAddressOfRawData < t->StartAddressOfRawData) return false;
+    if ((t->StartAddressOfRawData || t->EndAddressOfRawData) && !in(t->StartAddressOfRawData, t->EndAddressOfRawData - t->StartAddressOfRawData)) return false;
+    return (!t->AddressOfIndex || in(t->AddressOfIndex, 4)) && (!t->AddressOfCallBacks || in(t->AddressOfCallBacks, sizeof(PE_ULONG_PTR)));
+}
+
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1368,7 +1420,8 @@ static tt_module *map_pe(const char *path, DWORD *err)
     size_t size = (oh->SizeOfImage + 0xFFF) & ~0xFFFul;
     {   /* the headers and every section must lie inside the image (STATUS_INVALID_IMAGE_FORMAT) */
         size_t fsize = (size_t)st.st_size, sec_off = (size_t)dos->e_lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader;
-        if (!size || oh->SizeOfHeaders > size || oh->SizeOfHeaders > fsize || sec_off + (size_t)nt->FileHeader.NumberOfSections * 40 > fsize)
+        size_t sec_end = sec_off + (size_t)nt->FileHeader.NumberOfSections * 40;   /* the section table is read from the image too */
+        if (!size || oh->SizeOfHeaders > size || oh->SizeOfHeaders > fsize || sec_end > fsize || sec_end > size)
             return bad();
         const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
         for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
@@ -1401,25 +1454,15 @@ static tt_module *map_pe(const char *path, DWORD *err)
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
     map_headers_from_file(fd, file, base, oh->SizeOfHeaders, sec, nt->FileHeader.NumberOfSections);
-    /* relocations */
+    /* relocations: a malformed block fails the load with STATUS_INVALID_IMAGE_FORMAT (ERROR_BAD_EXE_FORMAT) instead of
+     * writing outside the image. The TLS directory is checked where it is registered (tls_dir_ok). */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
-    if (delta) {
-        IMAGE_DATA_DIRECTORY *rd = &oh->DataDirectory[DIR_BASERELOC];
-        uint8_t *p = base + rd->VirtualAddress, *end = p + rd->Size;
-        while (p + 8 <= end) {
-            DWORD page = *(DWORD *)p, blk = *(DWORD *)(p + 4);
-            if (blk < 8) break;
-            WORD *e = (WORD *)(p + 8);
-            for (DWORD k = 0; k < (blk - 8) / 2; k++) {
-                int type = e[k] >> 12, off = e[k] & 0xFFF;
-                uint8_t *at = base + page + off;
-                if (type == 10 && TT_64) *(uint64_t *)at += delta;  /* DIR64 */
-                else if (type == 3) *(uint32_t *)at += (uint32_t)delta; /* HIGHLOW */
-            }
-            p += blk;
-        }
-        ((IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew))->OptionalHeader.ImageBase = (ULONGLONG)(uintptr_t)base;
+    if (delta && !apply_relocations(base, size, &oh->DataDirectory[DIR_BASERELOC], (INT_PTR)delta)) {
+        tt_log("%s: relocations outside the image\n", path);
+        tt_vm_unmap(base, size);
+        return bad();
     }
+    if (delta) ((IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew))->OptionalHeader.ImageBase = (ULONGLONG)(uintptr_t)base;
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     m->base = base; m->size = size;
     m->unix_path = realpath(path, NULL);
@@ -1432,7 +1475,9 @@ static tt_module *map_pe(const char *path, DWORD *err)
     m->tls_index = -1;
     m->refcount = 1;
     IMAGE_DATA_DIRECTORY *ed = &nt_headers(base)->OptionalHeader.DataDirectory[DIR_EXCEPTION];
-    if (ed->Size) { m->pdata = (RUNTIME_FUNCTION *)(base + ed->VirtualAddress); m->npdata = ed->Size / sizeof(RUNTIME_FUNCTION); }
+    if (ed->Size && rva_in(size, ed->VirtualAddress, ed->Size)) {   /* one outside the image is ignored: no unwind data */
+        m->pdata = (RUNTIME_FUNCTION *)(base + ed->VirtualAddress); m->npdata = ed->Size / sizeof(RUNTIME_FUNCTION);
+    }
     return m;
 }
 
@@ -1538,10 +1583,17 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (m->exe_as_library) m->entry = NULL;
             module_link(m);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
-            if (!skip_imports && !resolve_imports(m)) {
+            DWORD ierr = ERROR_MOD_NOT_FOUND;
+            /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
+             * redirected Steam client never register theirs, and Windows does not look at it for them either */
+            if (!skip_imports && !tls_dir_ok(m->base, m->size, &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS])) {
+                tt_log("%s: TLS directory outside the image\n", m->name);
+                ierr = 193;   /* ERROR_BAD_EXE_FORMAT */
+            }
+            if (ierr == 193 || (!skip_imports && !resolve_imports(m, &ierr))) {
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
-                module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL;
+                module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             protect_sections(m);
             if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
@@ -1761,13 +1813,15 @@ static bool steam_redirect(tt_module *m, const char *path)
 #endif
     };
     int n = 0;
-    if (dd->Size) {
+    if (dd->Size && export_dir_ok(m->base, m->size, dd)) {
         IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)rva(m, dd->VirtualAddress);
         DWORD *names = (DWORD *)rva(m, ed->AddressOfNames), *funcs = (DWORD *)rva(m, ed->AddressOfFunctions);
         WORD *ords = (WORD *)rva(m, ed->AddressOfNameOrdinals);
         for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+            if (ords[i] >= ed->NumberOfFunctions || !rva_str(m->base, m->size, names[i])) continue;
             DWORD f = funcs[ords[i]];
             if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) continue;      /* a forwarder, not code */
+            if (!rva_in(m->size, f, 12)) continue;
             void *to = find_export(ls, (const char *)rva(m, names[i]), 0, 0);
             if (to) { jump(m->base + f, to); n++; }
         }
@@ -1796,22 +1850,30 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         return relay_wrap(tt_builtin_lookup(m->name, ord), m->name, NULL, ordinal);
     }
     IMAGE_DATA_DIRECTORY *dd = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT];
-    if (!dd->Size) return NULL;
+    /* a directory or table outside the image exports nothing (review R1); O(1) per lookup */
+    if (!dd->Size || !export_dir_ok(m->base, m->size, dd)) return NULL;
     IMAGE_EXPORT_DIRECTORY *ed = ((IMAGE_EXPORT_DIRECTORY*)rva(m, dd->VirtualAddress));
     DWORD *funcs = ((DWORD*)rva(m, ed->AddressOfFunctions)), *names = ((DWORD*)rva(m, ed->AddressOfNames));
     WORD *ords = ((WORD*)rva(m, ed->AddressOfNameOrdinals));
     DWORD idx = (DWORD)-1;
     if (name) {
+        size_t nlen = strlen(name) + 1;   /* strcmp reads no more of an export name than this */
         int lo = 0, hi = (int)ed->NumberOfNames - 1;
         while (lo <= hi) {   /* export names are sorted */
-            int mid = (lo + hi) / 2, c = strcmp(name, (char *)rva(m, names[mid]));
+            int mid = (lo + hi) / 2;
+            DWORD r = names[mid];
+            if (r >= m->size) break;
+            size_t lim = m->size - r;
+            int c = strncmp(name, (char *)rva(m, r), nlen < lim ? nlen : lim);
+            if (!c && lim < nlen) c = 1;   /* the image ends inside that name */
             if (!c) { idx = ords[mid]; break; }
             if (c < 0) hi = mid - 1; else lo = mid + 1;
         }
     } else if (ordinal >= ed->Base && ordinal - ed->Base < ed->NumberOfFunctions) idx = ordinal - ed->Base;
     if (idx == (DWORD)-1 || idx >= ed->NumberOfFunctions || !funcs[idx]) return NULL;
     DWORD f = funcs[idx];
-    if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) return resolve_forwarder(m, ((const char*)rva(m, f)), depth);
+    if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size)
+        return rva_str(m->base, m->size, f) ? resolve_forwarder(m, ((const char*)rva(m, f)), depth) : NULL;
     return rva(m, f);
 }
 
@@ -1849,15 +1911,44 @@ static const char *import_dll_name(tt_module *m, const char *dll)
     if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) return "ntdll.dll";
     return dll;
 }
-static bool resolve_imports(tt_module *m)
+/* The import descriptors (up to the first without a name or IAT, as Windows), their DLL names, lookup
+ * tables, IATs and hint/name entries inside the image (review R1), in one pass before anything is loaded. */
+static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
+{
+    const uint8_t *b = m->base;
+    size_t size = m->size;
+    const int ord_bit = (int)sizeof(PE_ULONG_PTR) * 8 - 1;
+    for (uint64_t r = id->VirtualAddress;; r += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+        if (!rva_in(size, r, sizeof(IMAGE_IMPORT_DESCRIPTOR))) return false;
+        const IMAGE_IMPORT_DESCRIPTOR *d = (const IMAGE_IMPORT_DESCRIPTOR *)(b + r);
+        if (!d->Name || !d->FirstThunk) return true;
+        if (!rva_str(b, size, d->Name)) return false;
+        uint64_t t = d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk, k = 0;
+        for (;; k++) {
+            uint64_t at = t + k * sizeof(PE_ULONG_PTR);
+            if (!rva_in(size, at, sizeof(PE_ULONG_PTR))) return false;
+            PE_ULONG_PTR v = *(const PE_ULONG_PTR *)(b + at);
+            if (!v) break;
+            if (!(v >> ord_bit) && !rva_str(b, size, (uint64_t)(DWORD)v + 2)) return false;   /* hint, then the name */
+        }
+        if (!rva_in(size, d->FirstThunk, k * sizeof(PE_ULONG_PTR))) return false;
+    }
+}
+static bool resolve_imports(tt_module *m, DWORD *err)
 {
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (!id->Size) return true;
+    if (!import_dir_ok(m, id)) {
+        tt_log("%s: import directory outside the image\n", m->name);
+        if (err) *err = 193;   /* ERROR_BAD_EXE_FORMAT (STATUS_INVALID_IMAGE_FORMAT) */
+        return false;
+    }
+    m->imports_bound = true;   /* walked again at initialisation and unload */
     /* A module importing a redistributable's DLL that has no builtin (msvcp100, mfc100) cannot load
      * without the install: do it before any of its imports load, so that the runtime's other DLLs
      * (msvcr100, which has a builtin) come from the same install and not from the builtin loaded first. */
     if (!tt_list_imports)
-        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
             const char *dll = (const char *)rva(m, d->Name);
             char lname[64], found[4096]; base_name_lower(dll, lname, sizeof lname, true);
             if (builtin_group(lname) || !tt_redist_is_trigger(lname) || tt_find_module_by_name(dll)) continue;
@@ -1867,7 +1958,7 @@ static bool resolve_imports(tt_module *m)
             sxs_importer = prev;
             if ((!there || found_in_wine) && tt_redist_dll_missing(lname, 0, loading_exe_imports)) { tt_sxs_flush(); redist_mix_warning(lname); }
         }
-    for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
+    for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
         const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
         DWORD err = 0;
@@ -1947,8 +2038,11 @@ void tt_tls_alloc_for_thread(tt_thread *t)
     for (int i = 0; i < tls_module_count; i++) {
         if (blocks[i] || !tls_modules[i]) continue;
         IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)tls_modules[i]->tls_dir);
-        size_t data = tls->EndAddressOfRawData - tls->StartAddressOfRawData;
-        uint8_t *b = ((uint8_t*)calloc(1, data + tls->SizeOfZeroFill + 16));
+        size_t data = tls->EndAddressOfRawData - tls->StartAddressOfRawData;   /* inside the image (tls_dir_ok) */
+        uint64_t want = (uint64_t)data + tls->SizeOfZeroFill + 16;
+        /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
+        uint8_t *b = want <= SIZE_MAX ? (uint8_t *)calloc(1, (size_t)want) : NULL;
+        if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", tls_modules[i]->name, (unsigned long long)want); continue; }
         memcpy(b, (void *)(uintptr_t)tls->StartAddressOfRawData, data);
         blocks[i] = b;
     }
@@ -1968,7 +2062,9 @@ static void call_tls_callbacks(tt_module *m, DWORD reason)
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
     if (!tls || !tls->AddressOfCallBacks) return;
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
-    for (tls_cb_t *cb = (tls_cb_t *)(uintptr_t)tls->AddressOfCallBacks; *cb; cb++) (*cb)(m->base, reason, NULL);
+    /* review 116 F4: every slot read lies inside the image, not only the first (tls_dir_ok) */
+    for (tls_cb_t *cb = (tls_cb_t *)(uintptr_t)tls->AddressOfCallBacks; (uint8_t *)(cb + 1) <= m->base + m->size && *cb; cb++)
+        (*cb)(m->base, reason, NULL);
 }
 
 /* ------------------------------------------------------------------ init order */
@@ -1985,8 +2081,8 @@ static bool init_module(tt_module *m)
     bool deps_ok = true;
     for (int i = 0; i < m->nfwd_deps; i++) if (!init_module(m->fwd_deps[i])) deps_ok = false;
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
-    if (id->Size && !m->exe_as_library)
-        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
+    if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
             tt_module *dep = tt_find_module_by_name(((const char*)rva(m, d->Name)));
             if (dep && !init_module(dep)) deps_ok = false;
         }
@@ -2129,7 +2225,7 @@ tt_module *tt_load_exe(const char *unix_path)
     tt_load_library("ntdll.dll", NULL);
     tt_load_library("kernel32.dll", NULL);
     loading_exe_imports = true;
-    bool ok = resolve_imports(m);
+    bool ok = tls_dir_ok(m->base, m->size, &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS]) && resolve_imports(m);
     loading_exe_imports = false;
     if (!ok) { pthread_mutex_unlock(&tt_loader_lock); return NULL; }
     protect_sections(m);
@@ -2189,9 +2285,12 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         DWORD size_image = *(DWORD *)(opt + 56), size_headers = *(DWORD *)(opt + 60);
         IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(opt + fh->SizeOfOptionalHeader);
         (void)pe64;
-        uint8_t *img = size_image ? (uint8_t *)mmap(NULL, size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
+        /* the section table inside the file, the optional header (up to its data directories) inside the image,
+         * where the resource lookups read it (review R1) */
+        size_t sec_end = (size_t)pe + 24 + fh->SizeOfOptionalHeader + (size_t)fh->NumberOfSections * 40;
+        bool hdr_ok = sec_end <= (size_t)st.st_size && sec_end <= size_headers && (size_t)pe + 24 + 240 <= size_headers;
+        uint8_t *img = size_image && hdr_ok ? (uint8_t *)mmap(NULL, size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
         if (img != MAP_FAILED && size_headers <= size_image && size_headers <= (size_t)st.st_size) {
-            memcpy(img, file, size_headers);
             for (int i = 0; i < fh->NumberOfSections; i++) {
                 DWORD n = sec[i].SizeOfRawData;
                 if (sec[i].VirtualAddress >= size_image) continue;
@@ -2199,6 +2298,9 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
                 if ((size_t)sec[i].PointerToRawData + n > (size_t)st.st_size) n = (DWORD)((size_t)st.st_size > sec[i].PointerToRawData ? (size_t)st.st_size - sec[i].PointerToRawData : 0);
                 memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
             }
+            /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
+             * resource lookups read back (review 116 F1) */
+            memcpy(img, file, size_headers);
             datafile *d = new datafile{ img, size_image, nullptr };
             pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
             r = (HMODULE)((uintptr_t)img | ((flags & 0x20) ? 2 : 1));
@@ -2283,8 +2385,8 @@ static void unload_module(tt_module *m)
     if (poison) memset((void *)m, 0xA5, sizeof *m);
     else free(m);
     IMAGE_DATA_DIRECTORY *id = &nt_headers(c.base)->OptionalHeader.DataDirectory[DIR_IMPORT];
-    if (id->Size)
-        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress)); d->Name; d++) {
+    if (id->Size && c.imports_bound)   /* only what resolve_imports took a reference on */
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
             tt_module *dep = tt_find_module_by_name(import_dll_name(&c, (const char *)rva(&c, d->Name)));
             if (dep && dep != m) release_module(dep);
         }
@@ -2601,16 +2703,41 @@ typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorV
 typedef struct { DWORD Name, OffsetToData; } RES_ENTRY;
 typedef struct { DWORD OffsetToData, Size, CodePage, Reserved; } RES_DATA;
 
-static RES_ENTRY *res_find(uint8_t *root, RES_DIR *dir, LPCWSTR id)
+/* The resource tree as the image has it, every offset checked against the image (review R1: a malformed
+ * directory was read past the image end). base/size: the image; root: the root directory, lim: the bytes
+ * from it to the image end. Offsets in the tree are from the root, data entries hold RVAs. A directory,
+ * name or data entry that does not fit is treated as missing; the tree is only descended to a fixed
+ * depth, so a directory that points back at itself cannot loop. */
+namespace { struct res_ctx { uint8_t *base, *root; size_t size, lim; }; }
+static RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
 {
+    if (off > c.lim || c.lim - off < sizeof(RES_DIR)) return NULL;
+    RES_DIR *d = (RES_DIR *)(c.root + off);
+    int k = d->NumberOfNamedEntries + d->NumberOfIdEntries;
+    if ((c.lim - off - sizeof(RES_DIR)) / sizeof(RES_ENTRY) < (size_t)k) return NULL;
+    *n = k;
+    return d;
+}
+/* a string id's counted string, NULL when it does not fit */
+static const WORD *res_name(const res_ctx &c, DWORD name)
+{
+    size_t off = name & 0x7FFFFFFF;
+    if (off > c.lim || c.lim - off < 2) return NULL;
+    const WORD *s = (const WORD *)(c.root + off);
+    return (c.lim - off - 2) / 2 < s[0] ? NULL : s;
+}
+static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id)
+{
+    int n;
+    RES_DIR *dir = res_dir(c, dir_off, &n);
+    if (!dir) return NULL;
     RES_ENTRY *e = (RES_ENTRY *)(dir + 1);
-    int n = dir->NumberOfNamedEntries + dir->NumberOfIdEntries;
     for (int i = 0; i < n; i++) {
         if ((uintptr_t)id >> 16) {
             if (!(e[i].Name & 0x80000000)) continue;
-            WORD *s = (WORD *)(root + (e[i].Name & 0x7FFFFFFF));
+            const WORD *s = res_name(c, e[i].Name);
             size_t len = tt_wcslen(id);
-            if (s[0] != len) continue;
+            if (!s || s[0] != len) continue;
             bool eq = true;
             for (size_t k = 0; k < len; k++) if (towupper(s[1 + k]) != towupper(id[k])) { eq = false; break; }
             if (eq) return &e[i];
@@ -2618,26 +2745,42 @@ static RES_ENTRY *res_find(uint8_t *root, RES_DIR *dir, LPCWSTR id)
     }
     return NULL;
 }
-/* the image base of a module or datafile handle, and its resource directory */
-static uint8_t *res_image(HMODULE h)
+/* the image base of a module or datafile handle and its size */
+static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
 {
-    if ((uintptr_t)h & 3) return (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+    if ((uintptr_t)h & 3) {   /* a datafile: its size as mapped, from its record (review 116 F1: not from its header) */
+        uint8_t *b = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+        if (size) {
+            *size = 0;
+            pthread_mutex_lock(&datafile_lock);
+            for (datafile *d = datafiles; d; d = d->next) if (d->base == b) { *size = d->size; break; }
+            pthread_mutex_unlock(&datafile_lock);
+            if (!*size) return NULL;   /* not (or no longer) a datafile */
+        }
+        return b;
+    }
     tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-    return m && !m->builtin ? m->base : NULL;
+    if (!m || m->builtin) return NULL;
+    if (size) *size = m->size;
+    return m->base;
 }
-static uint8_t *res_root(HMODULE h)
+static bool res_root(HMODULE h, res_ctx *c)
 {
-    uint8_t *base = res_image(h);
-    if (!base) return NULL;
+    size_t size = 0;
+    uint8_t *base = res_image(h, &size);
+    if (!base) return false;
     /* a datafile may be of the other architecture (a .NET Framework assembly is PE32 in any process; the
      * .NET runtime reads its version resource this way): its directories are where its own optional header
      * has them. Bug: the PE32+ layout was assumed, a PE32 file's resources were looked up at a wrong RVA and
      * the search ran off the image (System.Windows.Forms crashed the process). */
     uint8_t *opt = (uint8_t *)&nt_headers(base)->OptionalHeader;
     bool pe64 = *(WORD *)opt == 0x20B;
-    if (*(DWORD *)(opt + (pe64 ? 108 : 92)) <= 2) return NULL;   /* NumberOfRvaAndSizes */
+    if (*(DWORD *)(opt + (pe64 ? 108 : 92)) <= 2) return false;   /* NumberOfRvaAndSizes */
     IMAGE_DATA_DIRECTORY *rd = (IMAGE_DATA_DIRECTORY *)(opt + (pe64 ? 112 : 96)) + 2;
-    return rd->Size ? base + rd->VirtualAddress : NULL;
+    if (!rd->Size || !rva_in(size, rd->VirtualAddress, sizeof(RES_DIR))) return false;
+    *c = { base, base + rd->VirtualAddress, size, size - rd->VirtualAddress };
+    int n;
+    return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
 }
 /* Languages: a specific language matches exactly, then by primary language, then a neutral
  * resource; otherwise ERROR_RESOURCE_LANG_NOT_FOUND. Language 0 (LANG_NEUTRAL/SUBLANG_NEUTRAL,
@@ -2647,19 +2790,19 @@ constexpr NTSTATUS RES_DATA_NOT_FOUND = (NTSTATUS)0xC0000089, RES_TYPE_NOT_FOUND
     RES_NAME_NOT_FOUND = (NTSTATUS)0xC000008B, RES_LANG_NOT_FOUND = (NTSTATUS)0xC0000204;
 /* levels as LdrFindResource(Directory)_U: 0 the root directory, 1 the type's directory, 2 the name's
  * directory, 3 the language's data entry (dir: a directory wanted, so 3 is invalid) */
-static NTSTATUS res_locate(uint8_t *root, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
+static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
 {
-    if (!root) return RES_DATA_NOT_FOUND;
+    if (!c) return RES_DATA_NOT_FOUND;
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    if (level == 0) { *out = root; return 0; }
-    RES_ENTRY *e = res_find(root, (RES_DIR *)root, type);
-    if (!e || !(e->OffsetToData & 0x80000000)) return RES_TYPE_NOT_FOUND;
-    if (level == 1) { *out = root + (e->OffsetToData & 0x7FFFFFFF); return 0; }
-    e = res_find(root, (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF)), name);
-    if (!e || !(e->OffsetToData & 0x80000000)) return RES_NAME_NOT_FOUND;
-    RES_DIR *ld = (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF));
+    if (level == 0) { *out = c->root; return 0; }
+    int n;
+    RES_ENTRY *e = res_find(*c, 0, type);
+    if (!e || !(e->OffsetToData & 0x80000000) || !res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n)) return RES_TYPE_NOT_FOUND;
+    if (level == 1) { *out = c->root + (e->OffsetToData & 0x7FFFFFFF); return 0; }
+    e = res_find(*c, e->OffsetToData & 0x7FFFFFFF, name);
+    RES_DIR *ld = e && (e->OffsetToData & 0x80000000) ? res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    if (!ld) return RES_NAME_NOT_FOUND;
     if (level == 2) { *out = ld; return 0; }
-    int n = ld->NumberOfNamedEntries + ld->NumberOfIdEntries;
     RES_ENTRY *le = (RES_ENTRY *)(ld + 1);
     if (!n) return RES_LANG_NOT_FOUND;
     auto find_lang = [&](auto pred) -> RES_ENTRY * { for (int i = 0; i < n; i++) if (!(le[i].Name & 0x80000000) && pred((WORD)le[i].Name)) return &le[i]; return nullptr; };
@@ -2677,27 +2820,33 @@ static NTSTATUS res_locate(uint8_t *root, LPCWSTR type, LPCWSTR name, WORD lang,
         if (!hit) hit = &le[0];
     }
     if (hit->OffsetToData & 0x80000000) return RES_DATA_NOT_FOUND;   /* a directory where data belongs */
-    *out = root + hit->OffsetToData;
+    /* the data entry, and the data it names, inside the image */
+    if (hit->OffsetToData > c->lim || c->lim - hit->OffsetToData < sizeof(RES_DATA)) return RES_DATA_NOT_FOUND;
+    const RES_DATA *d = (const RES_DATA *)(c->root + hit->OffsetToData);
+    if (!rva_in(c->size, d->OffsetToData, d->Size)) return RES_DATA_NOT_FOUND;
+    *out = c->root + hit->OffsetToData;
     return 0;
 }
 /* the program's manifest (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID) for codepage.cpp, or NULL */
 const char *tt_main_manifest(size_t *len)
 {
     void *r = NULL;
-    uint8_t *root = res_root(NULL);
-    if (!root || res_locate(root, (LPCWSTR)(uintptr_t)24, (LPCWSTR)(uintptr_t)1, 0, 3, false, &r)) return NULL;
+    res_ctx c;
+    if (!res_root(NULL, &c) || res_locate(&c, (LPCWSTR)(uintptr_t)24, (LPCWSTR)(uintptr_t)1, 0, 3, false, &r)) return NULL;
     const RES_DATA *d = (const RES_DATA *)r;
     *len = d->Size;
-    return (const char *)res_image(NULL) + d->OffsetToData;
+    return (const char *)c.base + d->OffsetToData;
 }
 static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
 {
     void *r = NULL;
-    switch (res_locate(res_root(h), type, name, lang, 3, false, &r)) {
+    res_ctx c;
+    bool have = res_root(h, &c);
+    switch (res_locate(have ? &c : NULL, type, name, lang, 3, false, &r)) {
     case 0: return r;
     case RES_NAME_NOT_FOUND: tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL;
     case RES_LANG_NOT_FOUND: tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL;
-    case RES_DATA_NOT_FOUND: if (res_root(h)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; } [[fallthrough]];
+    case RES_DATA_NOT_FOUND: if (have) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; } [[fallthrough]];
     default: tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL;
     }
 }
@@ -2709,7 +2858,8 @@ static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level,
     if (!out) return (NTSTATUS)0xC0000005;
     if (!h) return RES_DATA_NOT_FOUND;
     if (level && !info) return (NTSTATUS)0xC0000005;
-    return res_locate(res_root(h), level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
+    res_ctx c;
+    return res_locate(res_root(h, &c) ? &c : NULL, level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
                       level > 2 ? (WORD)info->Language : 0, level, dir, out);
 }
 static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry) { return ldr_find(h, info, level, false, entry); }
@@ -2732,48 +2882,69 @@ static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)
     if ((uintptr_t)type >> 16) free(wt);
     return r;
 }
-static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res) { uint8_t *base = res_image(h); return res && base ? base + ((RES_DATA *)res)->OffsetToData : NULL; }
+static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
+{
+    size_t size = 0;
+    uint8_t *base = res_image(h, &size);
+    if (!res || !base) return NULL;
+    const RES_DATA *d = (const RES_DATA *)res;
+    if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
+    return base + d->OffsetToData;
+}
 
 /* EnumResourceTypes/Names/Languages: string ids are passed as NUL-terminated copies, as on Windows */
 typedef BOOL (WINAPI *enum_types_w)(HMODULE, LPWSTR, LONG_PTR);
 typedef BOOL (WINAPI *enum_names_w)(HMODULE, LPCWSTR, LPWSTR, LONG_PTR);
 typedef BOOL (WINAPI *enum_langs_w)(HMODULE, LPCWSTR, LPCWSTR, WORD, LONG_PTR);
-static WCHAR *res_id(uint8_t *root, const RES_ENTRY *e, WCHAR *buf, size_t n)
+/* NULL for a string id that does not fit inside the image (the entry is skipped) */
+static WCHAR *res_id(const res_ctx &c, const RES_ENTRY *e, WCHAR *buf, size_t n)
 {
     if (!(e->Name & 0x80000000)) return (WCHAR *)(uintptr_t)(e->Name & 0xFFFF);
-    const WORD *s = (const WORD *)(root + (e->Name & 0x7FFFFFFF));
+    const WORD *s = res_name(c, e->Name);
+    if (!s) return NULL;
     size_t len = s[0] < n - 1 ? s[0] : n - 1;
     memcpy(buf, s + 1, len * 2); buf[len] = 0;
     return buf;
 }
 static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
 {
-    uint8_t *root = res_root(h);
-    if (!root || !fn) { tt_set_last_error(1813); return FALSE; }
-    RES_DIR *d = (RES_DIR *)root; RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < d->NumberOfNamedEntries + d->NumberOfIdEntries; i++) { WCHAR b[256]; if (!fn(h, res_id(root, &e[i], b, 256), p)) break; }
+    res_ctx c;
+    int n = 0;
+    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_DIR *d = res_dir(c, 0, &n); RES_ENTRY *e = (RES_ENTRY *)(d + 1);   /* res_root checked it */
+    for (int i = 0; i < n; i++) {
+        WCHAR b[256], *id = res_id(c, &e[i], b, 256);
+        if (id && !fn(h, id, p)) break;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w fn, LONG_PTR p)
 {
-    uint8_t *root = res_root(h);
-    if (!root || !fn) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *t = res_find(root, (RES_DIR *)root, type);
-    if (!t || !(t->OffsetToData & 0x80000000)) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return FALSE; }
-    RES_DIR *d = (RES_DIR *)(root + (t->OffsetToData & 0x7FFFFFFF)); RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < d->NumberOfNamedEntries + d->NumberOfIdEntries; i++) { WCHAR b[256]; if (!fn(h, type, res_id(root, &e[i], b, 256), p)) break; }
+    res_ctx c;
+    int n;
+    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *t = res_find(c, 0, type);
+    RES_DIR *d = t && (t->OffsetToData & 0x80000000) ? res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    if (!d) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return FALSE; }
+    RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < n; i++) {
+        WCHAR b[256], *id = res_id(c, &e[i], b, 256);
+        if (id && !fn(h, type, id, p)) break;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p)
 {
-    uint8_t *root = res_root(h);
-    if (!root || !fn) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *t = res_find(root, (RES_DIR *)root, type);
-    if (!t || !(t->OffsetToData & 0x80000000)) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *n = res_find(root, (RES_DIR *)(root + (t->OffsetToData & 0x7FFFFFFF)), name);
-    if (!n || !(n->OffsetToData & 0x80000000)) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
-    RES_DIR *d = (RES_DIR *)(root + (n->OffsetToData & 0x7FFFFFFF)); RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < d->NumberOfNamedEntries + d->NumberOfIdEntries; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) break;
+    res_ctx c;
+    int n;
+    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *t = res_find(c, 0, type);
+    if (!t || !(t->OffsetToData & 0x80000000) || !res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n)) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *ne = res_find(c, t->OffsetToData & 0x7FFFFFFF, name);
+    RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
+    RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) break;
     return TRUE;
 }
 /* the ANSI variants pass UTF-8 strings */

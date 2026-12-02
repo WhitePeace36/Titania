@@ -773,6 +773,303 @@ static void test_ldr(void)
 }
 
 /* ---- environment blocks (src/rtl_env.cpp) ---- */
+/* ---- malformed images (review R1): the loader followed RVAs from the file unchecked. A small DLL is
+ * built here (PE32 or PE32+ as the test), each case breaks one thing; LoadLibrary must fail with
+ * ERROR_BAD_EXE_FORMAT, resource and export lookups must fail with their errors, never crash. ---- */
+#define BI_SIZE 0x3000
+enum { BI_IMP = 0x1000, BI_ILT = 0x1100, BI_IAT = 0x1180, BI_DLLNAME = 0x1200, BI_HINT = 0x1220, BI_EXP = 0x1400,
+       BI_FUNCS = 0x1440, BI_NAMES = 0x1450, BI_ORDS = 0x1460, BI_EXPNAME = 0x1500, BI_SYMNAME = 0x1510, BI_RELOC = 0x1600,
+       BI_RES = 0x1700, BI_RESDATA = 0x1780, BI_TLS = 0x1900, BI_DATA = 0x2000 };
+#ifdef _WIN64
+#define BI_PTR_FIXUP 10   /* DIR64 */
+#else
+#define BI_PTR_FIXUP 3    /* HIGHLOW */
+#endif
+static BYTE bi[BI_SIZE];   /* file layout == image layout (FileAlignment 0x1000) */
+static IMAGE_NT_HEADERS *bi_nt(void) { return (IMAGE_NT_HEADERS *)(bi + 0x40); }
+static WORD *bi_relocs(void) { return (WORD *)(bi + BI_RELOC + 8); }
+static void bi_build(void)
+{
+    memset(bi, 0, sizeof bi);
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)bi;
+    dos->e_magic = IMAGE_DOS_SIGNATURE; dos->e_lfanew = 0x40;
+    IMAGE_NT_HEADERS *nt = bi_nt();
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+#endif
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER);
+    nt->FileHeader.Characteristics = IMAGE_FILE_DLL | IMAGE_FILE_EXECUTABLE_IMAGE | (sizeof(void *) == 4 ? IMAGE_FILE_32BIT_MACHINE : 0);
+    IMAGE_OPTIONAL_HEADER *oh = &nt->OptionalHeader;
+    oh->Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
+    oh->ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);   /* taken: the loader must relocate */
+    oh->SectionAlignment = oh->FileAlignment = 0x1000;
+    oh->MajorOperatingSystemVersion = oh->MajorSubsystemVersion = 6;
+    oh->SizeOfImage = BI_SIZE; oh->SizeOfHeaders = 0x1000; oh->Subsystem = IMAGE_SUBSYSTEM_WINDOWS_GUI;
+    oh->NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT] = (IMAGE_DATA_DIRECTORY){ BI_EXP, 0x200 };
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = (IMAGE_DATA_DIRECTORY){ BI_IMP, 2 * sizeof(IMAGE_IMPORT_DESCRIPTOR) };
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE] = (IMAGE_DATA_DIRECTORY){ BI_RES, 0x100 };
+    oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = (IMAGE_DATA_DIRECTORY){ BI_RELOC, 8 + 6 * 2 };
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    memcpy(s->Name, ".data", 5);
+    s->Misc.VirtualSize = s->SizeOfRawData = 0x2000; s->VirtualAddress = s->PointerToRawData = 0x1000;
+    s->Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+    /* imports: kernel32!GetTickCount */
+    IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP);
+    d->OriginalFirstThunk = BI_ILT; d->Name = BI_DLLNAME; d->FirstThunk = BI_IAT;
+    *(ULONG_PTR *)(bi + BI_ILT) = *(ULONG_PTR *)(bi + BI_IAT) = BI_HINT;
+    strcpy((char *)bi + BI_DLLNAME, "kernel32.dll");
+    strcpy((char *)bi + BI_HINT + 2, "GetTickCount");
+    /* exports: TestSym = BI_DATA + 0x40, ordinal 1 */
+    IMAGE_EXPORT_DIRECTORY *e = (IMAGE_EXPORT_DIRECTORY *)(bi + BI_EXP);
+    e->Name = BI_EXPNAME; e->Base = 1; e->NumberOfFunctions = e->NumberOfNames = 1;
+    e->AddressOfFunctions = BI_FUNCS; e->AddressOfNames = BI_NAMES; e->AddressOfNameOrdinals = BI_ORDS;
+    *(DWORD *)(bi + BI_FUNCS) = BI_DATA + 0x40; *(DWORD *)(bi + BI_NAMES) = BI_SYMNAME; *(WORD *)(bi + BI_ORDS) = 0;
+    strcpy((char *)bi + BI_EXPNAME, "badimg.dll");
+    strcpy((char *)bi + BI_SYMNAME, "TestSym");
+    /* relocations on BI_DATA: a pointer at 0, HIGHADJ at 0x10 (low half 0x3008), HIGHLOW at 0x20, two ABSOLUTE */
+    *(DWORD *)(bi + BI_RELOC) = BI_DATA; *(DWORD *)(bi + BI_RELOC + 4) = 8 + 6 * 2;
+    WORD *r = bi_relocs();
+    r[0] = BI_PTR_FIXUP << 12 | 0x000; r[1] = 4 << 12 | 0x010; r[2] = 0x3008; r[3] = 3 << 12 | 0x020; r[4] = r[5] = 0;
+    *(ULONG_PTR *)(bi + BI_DATA) = oh->ImageBase + BI_DATA + 0x100;
+    *(DWORD *)(bi + BI_DATA + 8) = 0x11111111;     /* where 0x3008 points when read as a HIGHLOW fixup */
+    *(WORD *)(bi + BI_DATA + 0x10) = 0x1234;
+    *(DWORD *)(bi + BI_DATA + 0x20) = 0x10000000;
+    /* resources: RT_RCDATA / 1 / 0x409 -> "abcd" */
+    DWORD *res = (DWORD *)(bi + BI_RES);
+    res[3] = 1 << 16;                 /* root: one id entry */
+    res[4] = 10; res[5] = 0x80000018;
+    res[9] = 1 << 16;                 /* the type's directory at 0x18 */
+    res[10] = 1; res[11] = 0x80000030;
+    res[15] = 1 << 16;                /* the name's directory at 0x30 */
+    res[16] = 0x409; res[17] = 0x48;
+    res[18] = BI_RESDATA; res[19] = 4; /* the data entry at 0x48 */
+    memcpy(bi + BI_RESDATA, "abcd", 4);
+}
+static int bi_count;
+/* writes the image under a new DLL name */
+static void bi_write(char *path, size_t n)
+{
+    char dir[MAX_PATH];
+    GetTempPathA(sizeof dir, dir);
+    snprintf(path, n, "%sttbadimg%lu_%d.dll", dir, GetCurrentProcessId(), bi_count++);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w = 0;
+    BOOL ok = f != INVALID_HANDLE_VALUE && WriteFile(f, bi, sizeof bi, &w, NULL) && w == sizeof bi;
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    CHECK(ok);
+}
+/* writes the image and loads it; *err: GetLastError() after a failure */
+static HMODULE bi_load(DWORD *err)
+{
+    char path[MAX_PATH];
+    bi_write(path, sizeof path);
+    SetLastError(0xdeadbeef);
+    HMODULE h = LoadLibraryA(path);
+    *err = GetLastError();
+    if (!h) DeleteFileA(path);
+    return h;
+}
+static void bi_unload(HMODULE h)
+{
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(h, path, sizeof path);
+    FreeLibrary(h);
+    if (n && n < sizeof path) DeleteFileA(path);
+}
+/* the image must not load: ERROR_BAD_EXE_FORMAT */
+static void bi_expect_bad(int line)
+{
+    DWORD err;
+    HMODULE h = bi_load(&err);
+    if (h || err != ERROR_BAD_EXE_FORMAT) { printf("FAIL line %d: malformed image loaded=%p err=%lu\n", line, (void *)h, err); fails++; }
+    if (h) bi_unload(h);
+}
+static BOOL CALLBACK bi_count_types(HMODULE h, LPSTR t, LONG_PTR p) { (void)h; (void)t; ++*(int *)p; return TRUE; }
+static int bi_tls_calls;
+static void NTAPI bi_tls_cb(PVOID h, DWORD reason, PVOID r) { (void)h; (void)r; if (reason == DLL_PROCESS_ATTACH) bi_tls_calls++; }
+static void test_malformed_images(void)
+{
+    DWORD err;
+    /* the well-formed image: relocated, imports bound, exports and resources found */
+    bi_build();
+    HMODULE h = bi_load(&err);
+    CHECK(h != NULL);
+    if (h) {
+        BYTE *b = (BYTE *)h;
+        ULONG_PTR delta = (ULONG_PTR)b - bi_nt()->OptionalHeader.ImageBase;
+        CHECK(delta != 0);
+        CHECK(*(ULONG_PTR *)(b + BI_DATA) == (ULONG_PTR)b + BI_DATA + 0x100);
+        CHECK(*(DWORD *)(b + BI_DATA + 0x20) == 0x10000000 + (DWORD)delta);
+        /* bug: the loader's own loop skipped HIGHADJ and read its low half (0x3008) as a HIGHLOW fixup at +8 */
+        CHECK(*(DWORD *)(b + BI_DATA + 8) == 0x11111111);
+        CHECK(*(WORD *)(b + BI_DATA + 0x10) == (WORD)((((ULONG)0x1234 << 16) + (ULONG)(LONG)(SHORT)0x3008 + (ULONG)delta + 0x8000) >> 16));
+        CHECK(*(ULONG_PTR *)(b + BI_IAT) == (ULONG_PTR)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount"));
+        CHECK((BYTE *)GetProcAddress(h, "TestSym") == b + BI_DATA + 0x40);
+        CHECK((BYTE *)GetProcAddress(h, (LPCSTR)1) == b + BI_DATA + 0x40);
+        HRSRC rs = FindResourceA(h, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA);
+        CHECK(rs != NULL);
+        if (rs) {
+            CHECK(SizeofResource(h, rs) == 4);
+            const void *data = LockResource(LoadResource(h, rs));
+            CHECK(data && !memcmp(data, "abcd", 4));
+        }
+        int n = 0;
+        CHECK(EnumResourceTypesA(h, bi_count_types, (LONG_PTR)&n) && n == 1);
+        bi_unload(h);
+    }
+
+    /* relocations: a block longer than the directory, a page past SizeOfImage, a fixup that ends past the
+     * image, the directory past the image, an unknown type */
+    bi_build(); *(DWORD *)(bi + BI_RELOC + 4) = 0x1000; bi_expect_bad(__LINE__);
+    bi_build(); *(DWORD *)(bi + BI_RELOC) = 0x7FFFF000; bi_expect_bad(__LINE__);
+    bi_build(); *(DWORD *)(bi + BI_RELOC) = 0x2000; bi_relocs()[0] = BI_PTR_FIXUP << 12 | 0xFFE; bi_expect_bad(__LINE__);
+    bi_build(); bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = (IMAGE_DATA_DIRECTORY){ 0x2F00, 0x200 }; bi_expect_bad(__LINE__);
+    bi_build(); bi_relocs()[3] = 7 << 12 | 0x020; bi_expect_bad(__LINE__);
+    /* a fixup on the last page that ends exactly at the image end is fine */
+    bi_build(); *(DWORD *)(bi + BI_RELOC) = 0x2000; bi_relocs()[0] = BI_PTR_FIXUP << 12 | (0x1000 - sizeof(void *));
+    h = bi_load(&err); CHECK(h != NULL); if (h) bi_unload(h);
+
+    /* imports: the DLL name, a hint/name entry, the lookup table and the descriptors outside the image, a DLL
+     * name that runs to the image end without its NUL */
+    bi_build(); ((IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP))->Name = 0x7FFFFFF0; bi_expect_bad(__LINE__);
+    bi_build(); *(ULONG_PTR *)(bi + BI_ILT) = 0x7FFFFF00; bi_expect_bad(__LINE__);
+    bi_build(); ((IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP))->OriginalFirstThunk = BI_SIZE - 4; *(DWORD *)(bi + BI_SIZE - 4) = BI_HINT; bi_expect_bad(__LINE__);
+    bi_build(); bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = BI_SIZE - 0x10; bi_expect_bad(__LINE__);
+    bi_build(); ((IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP))->Name = BI_SIZE - 8; memset(bi + BI_SIZE - 8, 'a', 8); bi_expect_bad(__LINE__);
+    /* a descriptor without an IAT ends the list, as on Windows: the next one (garbage) is not read */
+    bi_build(); memset(bi + BI_IMP, 0, 2 * sizeof(IMAGE_IMPORT_DESCRIPTOR)); ((IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP))->Name = BI_DLLNAME;
+    ((IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP))[1].Name = 0x7FFFFFF0; ((IMAGE_IMPORT_DESCRIPTOR *)(bi + BI_IMP))[1].FirstThunk = 0x7FFFFFF0;
+    h = bi_load(&err); CHECK(h != NULL); if (h) bi_unload(h);
+
+    /* TLS: raw data outside the image */
+    bi_build();
+    bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS] = (IMAGE_DATA_DIRECTORY){ BI_TLS, sizeof(IMAGE_TLS_DIRECTORY) };
+    ((IMAGE_TLS_DIRECTORY *)(bi + BI_TLS))->StartAddressOfRawData = 0x10;
+    ((IMAGE_TLS_DIRECTORY *)(bi + BI_TLS))->EndAddressOfRawData = 0x10010;
+    bi_expect_bad(__LINE__);
+    /* review 116 F5: a program loaded as a library never registers its TLS (nor does Windows look at it): a bad
+     * directory there does not fail the load */
+    bi_build();
+    bi_nt()->FileHeader.Characteristics &= ~IMAGE_FILE_DLL;
+    bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS] = (IMAGE_DATA_DIRECTORY){ BI_TLS, sizeof(IMAGE_TLS_DIRECTORY) };
+    ((IMAGE_TLS_DIRECTORY *)(bi + BI_TLS))->StartAddressOfRawData = 0x10;
+    ((IMAGE_TLS_DIRECTORY *)(bi + BI_TLS))->EndAddressOfRawData = 0x10010;
+    h = bi_load(&err); CHECK(h != NULL); if (h) bi_unload(h);
+    /* review 116 F4: a callback array in the image's last slot, not terminated inside the image: the one callback
+     * runs, and the walk stops at the image end instead of reading (and calling) what lies past it */
+    bi_build();
+    {
+        IMAGE_TLS_DIRECTORY *t = (IMAGE_TLS_DIRECTORY *)(bi + BI_DATA + 0x80);
+        bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS] = (IMAGE_DATA_DIRECTORY){ BI_DATA + 0x80, sizeof *t };
+        t->AddressOfCallBacks = bi_nt()->OptionalHeader.ImageBase + BI_SIZE - sizeof(void *);
+        bi_relocs()[4] = BI_PTR_FIXUP << 12 | (0x80 + 3 * sizeof(void *));   /* the AddressOfCallBacks field */
+        *(ULONG_PTR *)(bi + BI_SIZE - sizeof(void *)) = (ULONG_PTR)bi_tls_cb;   /* absolute: the test's own code */
+        bi_tls_calls = 0;
+        h = bi_load(&err);
+        CHECK(h != NULL && bi_tls_calls == 1);
+        if (h) bi_unload(h);
+    }
+    bi_build();   /* the callback array outside the image */
+    bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS] = (IMAGE_DATA_DIRECTORY){ BI_TLS, sizeof(IMAGE_TLS_DIRECTORY) };
+    ((IMAGE_TLS_DIRECTORY *)(bi + BI_TLS))->AddressOfCallBacks = 0x10;
+    bi_expect_bad(__LINE__);
+
+    /* exports: the name table outside the image (nothing is exported), a name RVA outside it (that name is
+     * not found, the ordinal still is) */
+    bi_build(); ((IMAGE_EXPORT_DIRECTORY *)(bi + BI_EXP))->AddressOfNames = 0x7FFFFFF0;
+    if ((h = bi_load(&err))) {
+        SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, "TestSym") && GetLastError() == ERROR_PROC_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, (LPCSTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);
+        bi_unload(h);
+    } else CHECK(h != NULL);
+    bi_build(); *(DWORD *)(bi + BI_NAMES) = 0x7FFFFFF0;
+    if ((h = bi_load(&err))) {
+        SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, "TestSym") && GetLastError() == ERROR_PROC_NOT_FOUND);
+        CHECK((BYTE *)GetProcAddress(h, (LPCSTR)1) == (BYTE *)h + BI_DATA + 0x40);
+        bi_unload(h);
+    } else CHECK(h != NULL);
+
+    /* resources: the image loads, the broken part is not found */
+    struct { int what; DWORD err; } rc[] = {
+        { 0, ERROR_RESOURCE_TYPE_NOT_FOUND },   /* the root's entries run past the image */
+        { 1, ERROR_RESOURCE_TYPE_NOT_FOUND },   /* the type's directory outside the image */
+        { 2, ERROR_RESOURCE_DATA_NOT_FOUND },   /* the data entry outside the image */
+        { 3, ERROR_RESOURCE_DATA_NOT_FOUND },   /* the data outside the image */
+        { 4, ERROR_RESOURCE_DATA_NOT_FOUND },   /* the data's size runs past the image */
+        { 5, ERROR_RESOURCE_NAME_NOT_FOUND },   /* the name's directory runs past the image */
+        { 6, ERROR_RESOURCE_TYPE_NOT_FOUND },   /* a string type whose string lies outside the image */
+        { 7, ERROR_RESOURCE_DATA_NOT_FOUND },   /* type and name directories point back at the root */
+    };
+    for (int i = 0; i < (int)(sizeof rc / sizeof *rc); i++) {
+        bi_build();
+        DWORD *res = (DWORD *)(bi + BI_RES);
+        switch (rc[i].what) {
+        case 0: res[3] = 0xFFFF << 16; break;
+        case 1: res[5] = 0x80000000 | 0x7FFFFF00; break;
+        case 2: res[17] = 0x7FFFFF00; break;
+        case 3: res[18] = 0x7FFFFFF0; break;
+        case 4: res[19] = 0xFFFFFFF0; break;
+        case 5: res[11] = 0x80000000 | (BI_SIZE - BI_RES - 0x10); *(DWORD *)(bi + BI_SIZE - 4) = 0x10; break;
+        case 6: res[4] = 0x80000000 | 0x7FFFFF00; break;
+        case 7: res[5] = 0x80000000; res[10] = 10; res[11] = 0x80000000; break;
+        }
+        if (!(h = bi_load(&err))) { printf("FAIL resource case %d: load err %lu\n", i, err); fails++; continue; }
+        LPCSTR name = rc[i].what == 7 ? MAKEINTRESOURCEA(10) : MAKEINTRESOURCEA(1);
+        LPCSTR type = rc[i].what == 6 ? "FOO" : (LPCSTR)RT_RCDATA;
+        SetLastError(0xdeadbeef);
+        HRSRC rs = FindResourceA(h, name, type);
+        if (rs || GetLastError() != rc[i].err) { printf("FAIL resource case %d: %p err %lu\n", i, (void *)rs, GetLastError()); fails++; }
+        int n = 0;
+        SetLastError(0xdeadbeef);
+        BOOL ok = EnumResourceTypesA(h, bi_count_types, (LONG_PTR)&n);
+        if (rc[i].what == 0) CHECK(!ok && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND);
+        else if (rc[i].what == 6) CHECK(ok && n == 0);   /* the entry with the broken name is skipped */
+        else CHECK(ok && n == 1);
+        bi_unload(h);
+    }
+
+    /* review 116 F1: a datafile whose section lies at VA 0 and carries a forged header (SizeOfImage 2 GiB, the
+     * resource directory far past the image). Bug: the sections were copied over the headers, the resource lookup
+     * read the forged ones back and took that size and directory: it read past the mapping */
+    bi_build();
+    memcpy(bi + 0x1000, bi, 0x400);
+    {
+        IMAGE_NT_HEADERS *fake = (IMAGE_NT_HEADERS *)(bi + 0x1040);
+        fake->OptionalHeader.SizeOfImage = 0x7FFFF000;
+        fake->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE] = (IMAGE_DATA_DIRECTORY){ 0x7FFF0000, 0x100 };
+        IMAGE_FIRST_SECTION(bi_nt())->VirtualAddress = 0;
+        char path[MAX_PATH];
+        bi_write(path, sizeof path);
+        HMODULE df = LoadLibraryExA(path, NULL, LOAD_LIBRARY_AS_DATAFILE);
+        CHECK(df != NULL);
+        if (df) {
+            SetLastError(0xdeadbeef);
+            /* the real header: the resource directory at 0x1700, which the section at VA 0 left as zeros */
+            CHECK(!FindResourceA(df, MAKEINTRESOURCEA(1), (LPCSTR)RT_RCDATA) && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND);
+            int n = 0;
+            CHECK(EnumResourceTypesA(df, bi_count_types, (LONG_PTR)&n) && n == 0);
+            FreeLibrary(df);
+        }
+        DeleteFileA(path);
+    }
+
+#ifdef _WIN64
+    /* unwind data outside the image is ignored */
+    bi_build();
+    bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = (IMAGE_DATA_DIRECTORY){ 0x7FFFF000, 0x30 };
+    if ((h = bi_load(&err))) {
+        DWORD64 img = 0;
+        CHECK(!RtlLookupFunctionEntry((DWORD64)h + BI_DATA, &img, NULL));
+        bi_unload(h);
+    } else CHECK(h != NULL);
+#endif
+}
+
 static void test_env(void)
 {
     NTFN(NTSTATUS, RtlCreateEnvironment, BOOLEAN, WCHAR **);
@@ -1794,6 +2091,7 @@ int main(int argc, char **argv)
     test_bitmap_runs();
     test_trees();
     test_ldr();
+    test_malformed_images();
     test_env();
     test_ipv6_text();
     test_acquire_privilege();
