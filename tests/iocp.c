@@ -1,5 +1,6 @@
 /* I/O completion ports: posting, overlapped file I/O packets, notification modes, job messages. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <winternl.h>
@@ -369,6 +370,67 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
     if (argc > 1 && !strcmp(argv[1], "async")) { test_async_files(); if (!fails) printf("IOCP ASYNC OK\n"); return fails != 0; }
+    if (argc > 2 && !strcmp(argv[1], "partial")) {
+        /* an overlapped read of a file only partly in the page cache (tests/run_tests.sh evicts it and reads its start
+         * back): the read completes whole. Bug: RWF_NOWAIT read the cached start, the ReadFile completed with only
+         * those bytes and the rest of the buffer kept what was there before (Polygon: pak chunk checksum errors) */
+        HANDLE f = CreateFileA(argv[2], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        DWORD size = GetFileSize(f, NULL), got = 0;
+        unsigned char *buf = malloc(size);
+        memset(buf, 0xAA, size);
+        OVERLAPPED ov = { 0 };
+        ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        BOOL ok = ReadFile(f, buf, size, NULL, &ov);
+        CHECK(ok || GetLastError() == ERROR_IO_PENDING);
+        CHECK(GetOverlappedResult(f, &ov, &got, TRUE));
+        if (got != size) { printf("FAIL partial: %lu of %lu bytes\n", got, size); fails++; }
+        DWORD bad = 0;
+        for (DWORD i = 0; i < size; i++) if (buf[i]) { bad = i + 1; break; }
+        if (bad) { printf("FAIL partial: byte %lu is not the file's\n", bad - 1); fails++; }
+        CloseHandle(ov.hEvent); CloseHandle(f); free(buf);
+        if (!fails) printf("IOCP PARTIAL OK\n");
+        return fails != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "cancelpart")) {
+        /* CancelIoEx after part of an overlapped read was done (TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB ring
+         * requests, a pause after each for a cancel): the read fails with ERROR_OPERATION_ABORTED and reports the
+         * bytes that were read, as on Windows. Bug: it completed successfully with a short count (65536 of 262144),
+         * which a program takes for the whole read or for the end of the file */
+        const DWORD size = 256 << 10;
+        unsigned char *buf = malloc(size);
+        memset(buf, 0x5A, size);
+        HANDLE w = CreateFileA("iocp_cancelpart.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD wr = 0;
+        CHECK(w != INVALID_HANDLE_VALUE && WriteFile(w, buf, size, &wr, NULL) && wr == size);
+        CloseHandle(w);
+        HANDLE f = CreateFileA("iocp_cancelpart.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        memset(buf, 0xAA, size);
+        OVERLAPPED ov = { 0 };
+        ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        DWORD got = 12345;
+        BOOL ok = ReadFile(f, buf, size, NULL, &ov);
+        CHECK(!ok && GetLastError() == ERROR_IO_PENDING);
+        volatile unsigned char *v = buf;
+        for (int i = 0; i < 5000 && v[65535] != 0x5A; i++) Sleep(1);   /* the first part is in */
+        CHECK(v[65535] == 0x5A);
+        CHECK(CancelIoEx(f, &ov));
+        SetLastError(0xdeadbeef);
+        ok = GetOverlappedResult(f, &ov, &got, TRUE);
+        DWORD e = GetLastError();
+        if (ok || e != ERROR_OPERATION_ABORTED || got != 65536 || ov.Internal != (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */) {
+            printf("FAIL cancelpart: ok %d error %lu bytes %lu status 0x%lx (want 0, 995, 65536, 0xc0000120)\n", ok, e, got, (unsigned long)ov.Internal);
+            fails++;
+        }
+        CHECK(buf[65536] == 0xAA);   /* nothing after the cancel */
+        SetLastError(0xdeadbeef);
+        CHECK(!CancelIoEx(f, &ov) && GetLastError() == ERROR_NOT_FOUND);   /* nothing left to cancel */
+        CloseHandle(ov.hEvent); CloseHandle(f); free(buf);
+        if (!fails) printf("IOCP CANCELPART OK\n");
+        return fails != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "tmpfs")) { test_tmpfs_files(); if (!fails) printf("IOCP TMPFS OK\n"); return fails != 0; }
     DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
 

@@ -989,6 +989,14 @@ fi
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
+run "iocp: CancelIoEx after part of a read: aborted, with the bytes read (TITANIA_IO_URING=short test hook)" "IOCP CANCELPART OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=short ../titania iocp.exe cancelpart
+# an overlapped read of a file whose start alone is in the page cache completes whole (RWF_NOWAIT reads the cached
+# part; the rest comes from the ring). GNU dd's nocache flags evict it (posix_fadvise DONTNEED).
+if dd if=/dev/zero of="$T/partial.bin" bs=1M count=8 oflag=nocache conv=fdatasync 2>/dev/null && dd if="$T/partial.bin" of=/dev/null bs=1M count=8 iflag=nocache 2>/dev/null \
+        && dd if="$T/partial.bin" of=/dev/null bs=4096 count=1 2>/dev/null; then
+    run "iocp: an overlapped read of a partly cached file completes whole" "IOCP PARTIAL OK" env TITANIA_STRICT=1 ../titania iocp.exe partial partial.bin
+    rm -f "$T/partial.bin"
+else skip "iocp partly cached read" "dd without iflag/oflag=nocache"; fi
 # the same programs with the working directory on tmpfs, wherever the build lives (bug: tmpfs has no
 # RWF_NOWAIT for reads and every overlapped read pended; iocp.exe tmpfs checks /dev/shm itself)
 if [ -d /dev/shm ] && SHM=$(mktemp -d /dev/shm/titania-iocp.XXXXXX); then

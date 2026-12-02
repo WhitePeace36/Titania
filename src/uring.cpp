@@ -10,7 +10,9 @@
  *
  *  - file systems without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS): memory file systems
  *    read at once; elsewhere a range wholly in the page cache (cachestat) reads at once, else the ring
- *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests)
+ *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests); =short with
+ *    TITANIA_TEST_HOOKS=1 (tests only) also splits each transfer into 64 KiB ring requests and, after each
+ *    short one, waits up to 5 s for a CancelIo before going on (a cancel between two parts, made exact)
  *  - one ring per process, set up on first use with raw syscalls (no liburing dependency, the
  *    32-bit runtime has none); io_uring_setup failing (ENOSYS, EPERM, io_uring_disabled) leaves
  *    the synchronous path
@@ -50,6 +52,9 @@ struct op {
     void (*done)(void *ctx) = nullptr;
     void *ctx = nullptr;
     bool cancelled = false;   /* CancelIo(Ex) asked (lock): a readiness request is not polled again */
+    /* file transfers (fd set, no ready): where the rest of a transfer goes after a short one (a partial RWF_NOWAIT read
+     * or a short completion), and the bytes done so far */
+    char *buf = nullptr; uint64_t off = 0; DWORD got = 0;
     uint64_t issuer = tt_issuer();   /* CancelIo matches it (review 100 F3: the bare pointer matched a recycled thread) */
 };
 struct ring {
@@ -62,6 +67,8 @@ struct ring {
 ring R;
 int state;                 /* 0 untried, 1 ready, -1 unavailable */
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
+bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
+uint64_t page_size = 4096;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* submissions, setup, the pending list */
 std::vector<op *> pending;
 
@@ -71,7 +78,10 @@ int setup_locked(void)
     state = -1;
     const char *e = getenv("TITANIA_IO_URING");
     if (e && !strcmp(e, "0")) return state;   /* TITANIA_IO_URING=0: the synchronous path */
-    always = e && !strcmp(e, "always");
+    const char *hooks = getenv("TITANIA_TEST_HOOKS");
+    short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
+    always = e && (!strcmp(e, "always") || short_hook);
+    page_size = (uint64_t)sysconf(_SC_PAGESIZE);
     io_uring_params p = {};
     int fd = (int)syscall(SYS_io_uring_setup, 256, &p);
     if (fd < 0) { TT_TRACE("io_uring unavailable (%s): synchronous file I/O\n", strerror(errno)); return state; }
@@ -177,6 +187,9 @@ void finish(op *x, DWORD status, DWORD bytes)
 }
 }
 
+/* the length of the next ring request of a file transfer (the test hook splits it) */
+unsigned part(DWORD left) { return short_hook && left > (64u << 10) ? 64u << 10 : left; }
+
 void *tt_uring_reaper(void *)
 {
     pthread_setname_np(pthread_self(), "tt-io_uring");
@@ -217,17 +230,39 @@ void *tt_uring_reaper(void *)
                 delete x;
                 continue;
             }
+            /* a short transfer that is not at the end of the file goes on from where it stopped: a file read or
+             * write completes whole on Windows (bug: the program got part of the bytes it asked for and used
+             * the rest of its buffer as file data; Polygon's pak chunks failed their checksums). A read that
+             * stopped inside a page reached the end of the file (a short read stops at a page boundary
+             * otherwise): no extra round trip for a read that runs into the end. */
+            DWORD stop = 0;   /* the transfer ended part way: cancelled, or the rest could not be queued */
+            if (c.res > 0 && x->got + (DWORD)c.res < x->n) {
+                x->got += (DWORD)c.res;
+                c.res = 0;
+                if (x->write || (x->off + x->got) % page_size == 0) {
+                    if (short_hook) for (int i = 0; i < 5000 && !__atomic_load_n(&x->cancelled, __ATOMIC_RELAXED); i++) usleep(1000);
+                    tt::ScopedLock l(lock);
+                    if (x->cancelled) stop = ST_CANCELLED;
+                    else if (submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, x->buf + x->got, part(x->n - x->got),
+                                           x->off + x->got, (uint64_t)(uintptr_t)x)) continue;
+                    else stop = 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+                }
+            }
             {
                 tt::ScopedLock l(lock);
                 for (size_t i = 0; i < pending.size(); i++) if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
             }
-            DWORD status, bytes = 0;
-            if (c.res >= 0) { bytes = (DWORD)c.res; status = (c.res == 0 && x->n && !x->write) ? ST_END_OF_FILE : 0; }
+            /* bytes: what was transferred, also when the request failed or was cancelled part way (as on Windows:
+             * the status says it did not complete; bug: a cancel or an error after a part reported success with
+             * a short count). Success with fewer bytes only at the end of the file. */
+            DWORD status, bytes = x->got + (DWORD)(c.res > 0 ? c.res : 0);
+            if (stop) status = stop;
+            else if (c.res >= 0) status = (bytes == 0 && x->n && !x->write) ? ST_END_OF_FILE : 0;
             else if (c.res == -ECANCELED || c.res == -EINTR) status = ST_CANCELLED;
-            else status = 0xC0000000 | 0x185;   /* STATUS_IO_DEVICE_ERROR, refined below */
-            if (c.res == -ENOSPC) status = 0xC000007F;        /* STATUS_DISK_FULL */
-            else if (c.res == -EBADF) status = 0xC0000008;   /* STATUS_INVALID_HANDLE */
-            else if (c.res == -EFAULT) status = 0xC0000005;  /* STATUS_ACCESS_VIOLATION */
+            else if (c.res == -ENOSPC) status = 0xC000007F;   /* STATUS_DISK_FULL */
+            else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
+            else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+            else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
             finish(x, status, bytes);
             tt_object_release(x->o);
             delete x;
@@ -251,6 +286,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     struct iovec iov = { buf, n };
     ssize_t r = -1;
     errno = EAGAIN;
+    bool nowait = !always;   /* r is a RWF_NOWAIT result (it may be short anywhere on a page boundary) */
     if (!always) do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
     while (r < 0 && errno == EINTR);
     /* Writes stay synchronous: into the page cache they take microseconds, while a trip through
@@ -258,11 +294,28 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
      * so) takes tens; the RWF_NOWAIT attempt only saves the second syscall. Reads that would block
      * on the disk go to the ring. */
     if (r < 0 && write && !always && (errno == EAGAIN || errno == EOPNOTSUPP)) { do r = pwrite(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR); }
+    /* a RWF_NOWAIT write that put part of it into the cache: the rest synchronously, as above (bug: the write
+     * completed with a short count) */
+    while (write && !always && r > 0 && (DWORD)r < n) {
+        ssize_t k;
+        do k = pwrite(fd, (char *)buf + r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+        if (k <= 0) break;   /* failed after a part: completes with what was written, as a blocking write does */
+        r += k;
+    }
     if (r < 0 && !write && !always && errno == EOPNOTSUPP) {   /* no RWF_NOWAIT for reads on this file system */
+        nowait = false;
         if (readable_now(fd, off, n)) do r = pread(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR);
         else errno = EAGAIN;   /* would wait for the disk (or cannot tell): async */
     }
     if (r < 0 && errno == EOPNOTSUPP) errno = EAGAIN;
+    DWORD got = 0;
+    /* RWF_NOWAIT read part of it: the rest from the ring, unless that was the end of the file. It stops on a page
+     * boundary before the end, so one that stopped inside a page is at the end; a blocking pread (tmpfs, FUSE) is
+     * short only at the end. fstat (a daemon round trip on FUSE) only when it cannot tell. */
+    if (r > 0 && !write && (DWORD)r < n && nowait && (off + (uint64_t)r) % page_size == 0) {
+        struct stat st;
+        if (fstat(fd, &st) || (uint64_t)st.st_size > off + (uint64_t)r) { got = (DWORD)r; r = -1; errno = EAGAIN; }
+    }
     if (r >= 0) {
         DWORD status = (r == 0 && n && !write) ? ST_END_OF_FILE : 0;
         if (done) *done = (DWORD)r;
@@ -278,13 +331,14 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     if (errno != EAGAIN) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
     op *x = new op{ o, ov, h, n, write, apc, tt_current() };
+    x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     {
         tt::ScopedLock l(lock);
         pending.push_back(x);
-        if (!submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, buf, n, off, (uint64_t)(uintptr_t)x)) {
+        if (!submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (char *)buf + got, part(n - got), off + got, (uint64_t)(uintptr_t)x)) {
             pending.pop_back();
             tt_object_release(o); delete x;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
