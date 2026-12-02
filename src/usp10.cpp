@@ -398,12 +398,16 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
             } else if (strength_of(s[i]) == STRENGTH_STRONG) context = sc[i];
         }
     }
-    /* joiners belong to the text after them */
-    for (int i = 1; i < n; i++) {
-        if (!joiner(s[i])) continue;
-        if (i + 1 == n) { sc[i] = sc[i - 1]; continue; }
-        for (int j = i + 1; j < n; j++)
-            if (!joiner(s[j]) && s[j] != SPACE) { sc[i] = sc[j]; break; }
+    /* joiners belong to the text after them (next: the first later character that is neither a
+     * joiner nor a space; one backward pass, so runs of joiners stay linear) */
+    {
+        std::vector<int> next((size_t)n, -1);
+        for (int i = n - 2; i >= 0; i--) next[i] = !joiner(s[i + 1]) && s[i + 1] != SPACE ? i + 1 : next[i + 1];
+        for (int i = 1; i < n; i++) {
+            if (!joiner(s[i])) continue;
+            if (i + 1 == n) sc[i] = sc[i - 1];
+            else if (next[i] >= 0) sc[i] = sc[next[i]];
+        }
     }
 
     std::vector<BYTE> levels, overrides, layout, strength;
@@ -433,8 +437,9 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
             have_levels = true;
             strength.resize((size_t)n);
             for (int k = 0; k < n; k++) strength[k] = (BYTE)strength_of(s[k]);
+            /* leading combining marks (only those: the loop used to test sc[0] and took the whole text) */
             if (sc[0] == SC_DIACRITICAL)
-                for (int k = 0; k < n && sc[0] == SC_DIACRITICAL; k++) { levels[k] = (levels[k] & 1) ? levels[k] + 1 : levels[k]; strength[k] = STRENGTH_STRONG; }
+                for (int k = 0; k < n && sc[k] == SC_DIACRITICAL; k++) { levels[k] = (levels[k] & 1) ? levels[k] + 1 : levels[k]; strength[k] = STRENGTH_STRONG; }
             /* number separators between digits become part of the number */
             for (int k = 1; k < n - 1; k++) {
                 if (!sc_numeric(sc[k - 1]) || !in_set(u"#$%+,-./:\u2212\u2044\u00a0", s[k])) continue;
@@ -446,30 +451,55 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
                     }
                 }
             }
-            for (int k = 0; k < n; k++) {
-                /* numbers at level 0 (or right after an odd base) are laid out at level 2 */
-                if (!overrides[k] && (levels[k] == 0 || ((st->uBidiLevel & 1) && levels[k] == st->uBidiLevel + 1)) && sc_numeric(sc[k])) levels[k] = 2;
-                if (k > 0 && joiner(s[k])) {
-                    if (k + 1 == n && levels[k - 1] == levels[k]) strength[k] = strength[k - 1];
-                    else for (int j = k + 1; j < n && levels[k] == levels[j]; j++)
-                        if (!joiner(s[j]) && s[j] != SPACE) { strength[k] = strength[j]; break; }
+            {
+                /* the levels as they are before this pass (it only raises numbers at k as it goes):
+                 * run_end[i] is the first index after i with another level, next[i] the first later
+                 * character that is neither a joiner nor a space */
+                std::vector<int> run_end((size_t)n + 1, n), next((size_t)n, -1);
+                for (int i = n - 2; i >= 0; i--) {
+                    run_end[i] = levels[i + 1] == levels[i] ? run_end[i + 1] : i + 1;
+                    next[i] = !joiner(s[i + 1]) && s[i + 1] != SPACE ? i + 1 : next[i + 1];
+                }
+                for (int k = 0; k < n; k++) {
+                    /* numbers at level 0 (or right after an odd base) are laid out at level 2 */
+                    if (!overrides[k] && (levels[k] == 0 || ((st->uBidiLevel & 1) && levels[k] == st->uBidiLevel + 1)) && sc_numeric(sc[k])) levels[k] = 2;
+                    if (k > 0 && joiner(s[k])) {
+                        /* the strength of the next real character inside the same level run */
+                        if (k + 1 == n && levels[k - 1] == levels[k]) strength[k] = strength[k - 1];
+                        else if (k + 1 < n && levels[k + 1] == levels[k] && next[k] >= 0 && next[k] < run_end[k + 1]) strength[k] = strength[next[k]];
+                    }
                 }
             }
             if (ctl->fMergeNeutralItems) {
+                /* a neutral (or weak) character takes the script of the nearest strong one (for a
+                 * neutral one also weak) in its level run, before it (index 1 on) and then after it.
+                 * Before: the strengths already merged; after: the original ones. Linear passes. */
+                std::vector<int> next_strong((size_t)n, -1), next_any((size_t)n, -1);
+                for (int i = n - 2; i >= 0; i--) {
+                    if (levels[i + 1] != levels[i]) continue;
+                    next_strong[i] = strength[i + 1] == STRENGTH_STRONG ? i + 1 : next_strong[i + 1];
+                    next_any[i] = strength[i + 1] != STRENGTH_NEUTRAL ? i + 1 : next_any[i + 1];
+                }
+                int last_strong = -1, last_any = -1;   /* in the current level run, index >= 1 */
                 for (int k = 0; k < n; k++) {
-                    for (int dir = -1; dir <= 1; dir += 2) {
-                        if (strength[k] != STRENGTH_NEUTRAL && strength[k] != STRENGTH_WEAK) break;
-                        for (int j = k; dir < 0 ? j > 0 : j < n; j += dir) {
-                            if (levels[k] != levels[j]) break;
-                            if (strength[j] == STRENGTH_STRONG || (strength[k] == STRENGTH_NEUTRAL && strength[j] == STRENGTH_WEAK)) { sc[k] = sc[j]; strength[k] = strength[j]; break; }
+                    if (k > 0 && levels[k] != levels[k - 1]) last_strong = last_any = -1;
+                    if (strength[k] == STRENGTH_NEUTRAL || strength[k] == STRENGTH_WEAK) {
+                        int j = strength[k] == STRENGTH_NEUTRAL ? last_any : last_strong;
+                        if (j >= 0) { sc[k] = sc[j]; strength[k] = strength[j]; }
+                        if (strength[k] == STRENGTH_NEUTRAL || strength[k] == STRENGTH_WEAK) {
+                            j = strength[k] == STRENGTH_NEUTRAL ? next_any[k] : next_strong[k];
+                            if (j >= 0) { sc[k] = sc[j]; strength[k] = strength[j]; }
                         }
                     }
+                    if (k >= 1 && strength[k] == STRENGTH_STRONG) last_strong = k;
+                    if (k >= 1 && strength[k] != STRENGTH_NEUTRAL) last_any = k;
                 }
             }
         }
     }
 
     int idx = 0, cnt = 0, str = 0, layout_rtl = 0;
+    std::vector<int> space_end(have_levels ? (size_t)n : 0, -1);
     /* leading spaces take the script of what follows */
     while ((!have_levels || (cnt + 1 < n && levels[cnt + 1] == levels[0])) && cnt < n && s[cnt] == SPACE) cnt++;
     if (cnt == n) cnt = 0;
@@ -513,9 +543,12 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
     for (cnt = 1; cnt < n; cnt++) {
         if (s[cnt] != SPACE) new_script = sc[cnt];
         else if (have_levels) {
-            int j = 1;
-            while (cnt + j < n - 1 && s[cnt + j] == SPACE && levels[cnt] == levels[cnt + j]) j++;
-            new_script = cnt + j < n && levels[cnt] == levels[cnt + j] ? sc[cnt + j] : sc[cnt];
+            if (space_end[cnt] < 0)   /* the end of this run of spaces at one level, once per run */
+                for (int e = cnt + 1, k = cnt; ; k = e, e++) {
+                    if (!(e < n - 1 && s[e] == SPACE && levels[cnt] == levels[e])) { for (int q = cnt; q <= k; q++) space_end[q] = e; break; }
+                }
+            int at = space_end[cnt];
+            new_script = at < n && levels[cnt] == levels[at] ? sc[at] : sc[cnt];
         }
         SCRIPT_ITEM_ &cur = items[idx];
         bool split = false;
@@ -711,7 +744,11 @@ void hb_load()
     if (getenv("TITANIA_USP10_NO_HARFBUZZ")) return;   /* tests: the fallback shaper */
     void *h = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
     if (!h) return;
-#define HBF(f) if (!(*(void **)&hb.f = dlsym(h, "hb_" #f))) return;
+    /* hb_font_create has working OpenType font functions from HarfBuzz 2.0 on */
+    typedef hb_bool_t (*version_atleast_t)(unsigned, unsigned, unsigned);
+    version_atleast_t atleast = (version_atleast_t)dlsym(h, "hb_version_atleast");
+    if (!atleast || !atleast(2, 0, 0)) { dlclose(h); return; }
+#define HBF(f) if (!(*(void **)&hb.f = dlsym(h, "hb_" #f))) { dlclose(h); return; }
     HBF(blob_create) HBF(face_create_for_tables) HBF(face_destroy) HBF(face_set_upem) HBF(font_create) HBF(font_destroy) HBF(font_set_scale)
     HBF(font_get_glyph_h_advance) HBF(buffer_create) HBF(buffer_destroy) HBF(buffer_add_utf16) HBF(buffer_set_direction) HBF(buffer_set_script)
     HBF(buffer_set_language) HBF(buffer_guess_segment_properties) HBF(buffer_get_glyph_infos) HBF(buffer_get_glyph_positions)
@@ -1112,6 +1149,7 @@ HRESULT emit(usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *chars, int 
 {
     int ng = (int)gl.size();
     if (ng > max) return E_OUTOFMEMORY;
+    if (ng > 65536) return E_OUTOFMEMORY;   /* pwLogClust is a WORD: such a run cannot be described (no wrap) */
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     if (rtl) std::reverse(gl.begin(), gl.end());
     /* each character's cluster start, then the cluster's glyph range */
@@ -1754,6 +1792,27 @@ static WINAPI HRESULT tt_ScriptJustify(const SCRIPT_VISATTR_ *va, const int *adv
 namespace {
 struct break_its { UBreakIterator *ch = nullptr, *word = nullptr, *line = nullptr; };
 __thread break_its *tls_breaks;
+/* a thread's iterators are closed when it exits (pthread key destructor) */
+pthread_key_t breaks_key;
+pthread_once_t breaks_once = PTHREAD_ONCE_INIT;
+void free_breaks(void *p)
+{
+    break_its *b = (break_its *)p;
+    if (b->ch) ubrk_close(b->ch);
+    if (b->word) ubrk_close(b->word);
+    if (b->line) ubrk_close(b->line);
+    delete b;
+}
+void breaks_key_init() { pthread_key_create(&breaks_key, free_breaks); }
+break_its *thread_breaks()
+{
+    if (!tls_breaks) {
+        pthread_once(&breaks_once, breaks_key_init);
+        tls_breaks = new break_its();
+        pthread_setspecific(breaks_key, tls_breaks);
+    }
+    return tls_breaks;
+}
 UBreakIterator *break_it(UBreakIteratorType type, UBreakIterator **slot, const UChar *s, int n)
 {
     UErrorCode err = U_ZERO_ERROR;
@@ -1767,7 +1826,7 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
 {
     if (n < 0 || !chars || !psa || !la) return E_INVALIDARG;
     if (!n) return E_FAIL_;
-    if (!tls_breaks) tls_breaks = new break_its();
+    thread_breaks();
     const UChar *u = (const UChar *)chars;
     memset(la, 0, (size_t)n);
     UBreakIterator *ci = break_it(UBRK_CHARACTER, &tls_breaks->ch, u, n);
@@ -1997,7 +2056,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
             for (;;) {
                 it.glyphs.resize((size_t)max); it.logclust.resize((size_t)it.len); it.va.resize((size_t)max);
                 hr = tt_ScriptShape(hdc, &d->sc, s + it.first, it.len, max, &it.a, it.glyphs.data(), it.logclust.data(), it.va.data(), &ng);
-                if (hr == E_OUTOFMEMORY && max < it.len * 8 + 64) { max *= 2; continue; }
+                if (hr == E_OUTOFMEMORY && max < it.len * 8 + 64 && max <= 65536) { max = std::min(max * 2, 65537); continue; }
                 if (hr == USP_E_SCRIPT_NOT_IN_FONT) {
                     /* SSA_FALLBACK: GDI's font fallback draws the characters; else the font's default glyphs */
                     if (flags & SSA_FALLBACK) it.a.fNoGlyphIndex = 1; else it.a.eScript = SC_UNDEF;
