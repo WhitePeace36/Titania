@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include <mscat.h>
+#include "crypt32_trust_fixtures.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf(" (error %#lx)\n", GetLastError()); fails++; } } while (0)
@@ -139,6 +140,86 @@ static PCCERT_CONTEXT trust_test_signer(const WCHAR *path)
     CryptMsgClose(msg);
     CertCloseStore(store, 0);
     return added;
+}
+static LONG verify_flags(const WCHAR *path, DWORD prov)
+{
+    WINTRUST_FILE_INFO fi = { sizeof fi };
+    fi.pcwszFilePath = path;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wd = { sizeof wd };
+    wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE; wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi; wd.dwProvFlags = prov;
+    return WinVerifyTrust(NULL, &action, &wd);
+}
+/* CERT_DISALLOWED_FILETIME_PROP_ID on the trusted root: now + secs */
+static BOOL disable_root(PCCERT_CONTEXT root, LONGLONG secs)
+{
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += (ULONGLONG)(secs * 10000000LL);
+    CRYPT_DATA_BLOB b = { sizeof u, (BYTE *)&u };
+    return CertSetCertificateContextProperty(root, 104 /* CERT_DISALLOWED_FILETIME_PROP_ID */, 0, &b);
+}
+/* review 101 F3: a root disabled by date (CERT_DISALLOWED_FILETIME_PROP_ID) anchors only signatures that a valid
+ * timestamp proves older than the date. Bug: the date was not checked at all; timestamps were not evaluated. The
+ * files (tests/authenticode_sign.py --timestamp) are timestamped now (RFC 3161 and countersignature), two days from
+ * now, or with a countersignature whose signature is broken; each self-signed signer also issued its timestamper. */
+static void timestamps(const WCHAR *untimestamped)
+{
+    static const struct { const WCHAR *file; LONG disabled_tomorrow, disabled_yesterday; } cases[] = {
+        { L"signed_ts.exe", 0, CERT_E_UNTRUSTEDROOT },
+        { L"signed_tsl.exe", 0, CERT_E_UNTRUSTEDROOT },
+        { L"signed_tsfut.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
+        { L"signed_tsbad.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0] + 1; i++) {
+        const WCHAR *f = i < sizeof cases / sizeof cases[0] ? cases[i].file : untimestamped;
+        if (GetFileAttributesW(f) == INVALID_FILE_ATTRIBUTES) { printf("skip %ls: missing\n", f); continue; }
+        PCCERT_CONTEXT root = trust_test_signer(f);
+        CHECK(root != NULL, "%ls: signer trusted", f);
+        if (!root) continue;
+        LONG r = verify(f);
+        CHECK(r == 0, "%ls, root not disabled: %#lx", f, r);
+        CHECK(disable_root(root, 86400), "%ls: disable date set", f);
+        r = verify(f);
+        LONG want = i < sizeof cases / sizeof cases[0] ? cases[i].disabled_tomorrow : CERT_E_UNTRUSTEDROOT;   /* no timestamp: no anchor */
+        CHECK(r == want, "%ls, root disabled tomorrow: %#lx, expected %#lx", f, r, want);
+        CHECK(disable_root(root, -86400), "%ls: disable date set", f);
+        r = verify(f);
+        want = i < sizeof cases / sizeof cases[0] ? cases[i].disabled_yesterday : CERT_E_UNTRUSTEDROOT;
+        CHECK(r == want, "%ls, root disabled yesterday: %#lx, expected %#lx", f, r, want);
+        CHECK(CertSetCertificateContextProperty(root, 104, 0, NULL), "%ls: disable date removed", f);
+        r = verify(f);   /* the verdict cache (review 101 F11) follows the store change */
+        CHECK(r == 0, "%ls, root enabled again: %#lx", f, r);
+        CHECK(CertDeleteCertificateFromStore(root), "%ls: signer removed from the Root store", f);
+    }
+    /* review 101 F8: WTD_CACHE_ONLY_URL_RETRIEVAL reaches the chain. The signer names a root of the Microsoft Root
+     * Program (not compiled in) as issuer, which RootDirUrl has: fetched, the chain is complete and its signature
+     * bad; without URL retrieval it stays partial. */
+    if (GetFileAttributesW(L"signed_fake.exe") != INVALID_FILE_ATTRIBUTES) {
+        WCHAR dir[MAX_PATH], file[MAX_PATH + 64];
+        GetTempPathW(MAX_PATH, dir);
+        wcscat(dir, L"autoroot_wvt");
+        CreateDirectoryW(dir, NULL);
+        swprintf(file, MAX_PATH + 64, L"%ls\\14D76562741050479F8B32C6868A18FAE11999B0.crt", dir);
+        HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD n = 0;
+        CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, tr_fetch3_root, sizeof tr_fetch3_root, &n, NULL) && n == sizeof tr_fetch3_root, "root file written");
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        CHECK(!RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate", L"RootDirUrl", REG_SZ, dir,
+                               (DWORD)(wcslen(dir) + 1) * 2), "RootDirUrl set");
+        /* installed into AuthRoot by an earlier run in this prefix: out again, so that it has to be fetched */
+        HCERTSTORE ar = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"AuthRoot");
+        BYTE sha1[20] = { 0x14,0xD7,0x65,0x62,0x74,0x10,0x50,0x47,0x9F,0x8B,0x32,0xC6,0x86,0x8A,0x18,0xFA,0xE1,0x19,0x99,0xB0 };
+        CRYPT_HASH_BLOB hb = { 20, sha1 };
+        PCCERT_CONTEXT old = ar ? CertFindCertificateInStore(ar, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hb, NULL) : NULL;
+        if (old) CHECK(CertDeleteCertificateFromStore(old), "earlier copy removed from AuthRoot");
+        if (ar) CertCloseStore(ar, 0);
+        LONG r = verify_flags(L"signed_fake.exe", WTD_CACHE_ONLY_URL_RETRIEVAL);
+        CHECK(r == CERT_E_CHAINING, "cache only: %#lx", r);
+        r = verify_flags(L"signed_fake.exe", 0);
+        CHECK(r == TRUST_E_CERT_SIGNATURE, "root fetched: %#lx", r);
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate", L"RootDirUrl");
+    } else printf("skip signed_fake.exe: missing\n");
 }
 static int packages(void)
 {
@@ -293,6 +374,7 @@ int main(int argc, char **argv)
     if (trusted) CHECK(CertDeleteCertificateFromStore(trusted), "the test signer removed from the Root store");
     r = verify(signed_);
     CHECK(r == CERT_E_UNTRUSTEDROOT, "signer removed from Root again: %#lx", r);
+    timestamps(signed_);
     if (!fails) printf("AUTHENTICODE OK\n");
     return fails != 0;
 }

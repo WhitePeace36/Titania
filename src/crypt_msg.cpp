@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
+#include <openssl/ts.h>
 #include <openssl/x509v3.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -288,7 +289,8 @@ static WINAPI BOOL tt_CryptUnprotectMemory(void *p, DWORD n, DWORD flags) { retu
  * SpcIndirectDataContent, the signer's messageDigest attribute against that content, and the
  * signature over the authenticated attributes, then the signer's chain for code signing against
  * the Root store (with the Microsoft Root Program through automatic root update; see verify_pe).
- * Timestamps are not evaluated: the chain is judged at the current time, validity periods aside. CryptQueryObject and CryptMsgGetParam expose the signature the way
+ * A timestamp (RFC 3161 or Authenticode countersignature) that verifies sets the time the chain is judged
+ * at (validity periods aside). CryptQueryObject and CryptMsgGetParam expose the signature the way
  * programs read the publisher (signer info, certificates). */
 namespace {
 /* a PKCS #7 signature as OpenSSL reads it (the Authenticode checks below) */
@@ -584,10 +586,38 @@ bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
     return true;
 }
 /* the signer's chain as CertGetCertificateChain builds it (the Root store, the signature's certificates)
- * against the Root store, mapped as the Authenticode policy does: 0, CERT_E_UNTRUSTEDROOT (it ends in a
- * self-signed certificate the Root store does not hold) or CERT_E_CHAINING (partial: an issuer is in
- * neither the signature nor the stores; or cyclic) */
-long chain_verdict(const std::vector<unsigned char> &sig)
+ * for a usage, mapped as the Authenticode policy does: 0, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_CERT_SIGNATURE,
+ * CERT_E_UNTRUSTEDROOT (it ends in a self-signed certificate the Root store does not hold), CERT_E_CHAINING
+ * (partial: an issuer is in neither the signature nor the stores; or cyclic) or CERT_E_WRONG_USAGE. With a
+ * verified timestamp the chain is judged at its time (CERT_CHAIN_TIMESTAMP_TIME, as wintrust does), which
+ * decides whether a root Microsoft disabled later still anchors it. Validity periods aside. */
+long chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uint64_t ts, DWORD flags)
+{
+    typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
+    typedef void (WINAPI *free_t)(const void *);
+    const char *oids[] = { usage };
+    struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
+    para.RequestedUsage.Usage.cUsageIdentifier = 1; para.RequestedUsage.Usage.rgpszUsageIdentifier = (char **)oids;
+    FT t; memcpy(&t, &ts, sizeof t);
+    if (ts) flags |= 0x200 /* CERT_CHAIN_TIMESTAMP_TIME */;
+    const void *chain = nullptr;
+    long bad = 0;
+    if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, ts ? &t : nullptr, store, &para, flags, nullptr, &chain) && chain) {
+        struct TS { DWORD e, i; };
+        struct CC { DWORD cbSize; TS ts; };
+        DWORD e = ((const CC *)chain)->ts.e;
+        if (e & 0x4000000 /* CERT_TRUST_IS_EXPLICIT_DISTRUST */) bad = 0x800B0111;   /* TRUST_E_EXPLICIT_DISTRUST */
+        else if (e & 0x8 /* CERT_TRUST_IS_NOT_SIGNATURE_VALID (weak hashes too) */) bad = 0x80096004;   /* TRUST_E_CERT_SIGNATURE */
+        else if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
+        else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = 0x800B0109; /* CERT_E_UNTRUSTEDROOT */
+        else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = 0x800B010A;
+        else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = 0x800B0110;   /* CERT_E_WRONG_USAGE */
+        ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
+    }
+    return bad;
+}
+/* the chain of a signature's first signer (code signing for a file, time stamping for a timestamp token) */
+long chain_verdict(const std::vector<unsigned char> &sig, const char *usage, uint64_t ts, DWORD flags)
 {
     DWORD derr;
     void *m = msg_decode(sig.data(), sig.size(), true, &derr);
@@ -602,27 +632,8 @@ long chain_verdict(const std::vector<unsigned char> &sig)
         SIGNER_INFO *si = (SIGNER_INFO *)sib.data();
         CERT_INFO ci; memset(&ci, 0, sizeof ci); ci.Issuer = si->Issuer; ci.SerialNumber = si->SerialNumber;
         typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, CERT_INFO *);
-        typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
-        typedef void (WINAPI *free_t)(const void *);
         if (const CERT_CONTEXT *signer = ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci)) {
-            /* code signing usage, as the Authenticode provider asks: a Microsoft Root Program root restricted
-             * to other usages does not anchor a code signature */
-            static const char *const cs_oid[] = { "1.3.6.1.5.5.7.3.3" };
-            struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
-            para.RequestedUsage.Usage.cUsageIdentifier = 1; para.RequestedUsage.Usage.rgpszUsageIdentifier = (char **)cs_oid;
-            const void *chain = nullptr;
-            if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, nullptr, store, &para, 0, nullptr, &chain) && chain) {
-                struct TS { DWORD e, i; };
-                struct CC { DWORD cbSize; TS ts; };
-                DWORD e = ((const CC *)chain)->ts.e;
-                if (e & 0x4000000 /* CERT_TRUST_IS_EXPLICIT_DISTRUST */) bad = 0x800B0111;   /* TRUST_E_EXPLICIT_DISTRUST */
-                else if (e & 0x8 /* CERT_TRUST_IS_NOT_SIGNATURE_VALID (weak hashes too) */) bad = 0x80096004;   /* TRUST_E_CERT_SIGNATURE */
-                else if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
-                else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = 0x800B0109; /* CERT_E_UNTRUSTEDROOT */
-                else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = 0x800B010A;
-                else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = 0x800B0110;   /* CERT_E_WRONG_USAGE */
-                ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
-            }
+            bad = chain_check(store, signer, usage, ts, flags);
             cert_free(signer);
         }
     }
@@ -630,8 +641,124 @@ long chain_verdict(const std::vector<unsigned char> &sig)
     msg_close(m);
     return bad;
 }
+/* a SignerInfo's signature over its authenticated attributes by `x`, and its messageDigest attribute
+ * against the hash of `data` */
+bool signer_attrs_ok(PKCS7_SIGNER_INFO *si, X509 *x, const unsigned char *data, size_t n)
+{
+    const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
+    if (!md || !x || !si->auth_attr) return false;
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    EVP_Digest(data, n, h, &hl, md, NULL);
+    const ASN1_OCTET_STRING *want = PKCS7_digest_from_attributes(si->auth_attr);
+    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return false;
+    unsigned char *abuf = NULL;
+    int alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    bool ok = alen > 0 && EVP_DigestVerifyInit(c, NULL, md, NULL, X509_get0_pubkey(x)) == 1 &&
+              EVP_DigestVerify(c, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest), abuf, (size_t)alen) == 1;
+    EVP_MD_CTX_free(c);
+    OPENSSL_free(abuf);
+    return ok;
+}
+uint64_t asn1_time_ft(const ASN1_TIME *t)
+{
+    struct tm tm;
+    if (!t || ASN1_TIME_to_tm(t, &tm) != 1) return 0;
+    time_t s = timegm(&tm);
+    return (long long)s > -11644473600LL ? ((uint64_t)((long long)s + 11644473600LL)) * 10000000ull : 0;
+}
+/* the time of the signer's timestamp (FILETIME), 0 when it has none that verifies: an RFC 3161 token
+ * (unsigned attribute 1.3.6.1.4.1.311.3.3.1) whose messageImprint is the hash of the signer's signature,
+ * or an Authenticode countersignature (1.2.840.113549.1.9.6) whose messageDigest is (its signingTime);
+ * either signed correctly by a certificate whose chain is trusted for time stamping */
+uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD flags)
+{
+    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
+    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0;
+    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
+    const unsigned char *sv = ASN1_STRING_get0_data(si->enc_digest); size_t sn = (size_t)asn1_len(si->enc_digest);
+    for (int i = 0; si->unauth_attr && i < sk_X509_ATTRIBUTE_num(si->unauth_attr); i++) {
+        X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(si->unauth_attr, i);
+        char o[64]; OBJ_obj2txt(o, sizeof o, X509_ATTRIBUTE_get0_object(a), 1);
+        const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, 0);
+        if (!v || v->type != V_ASN1_SEQUENCE) continue;
+        const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence); long n = asn1_len(v->value.sequence);
+        uint64_t ft = 0;
+        if (!strcmp(o, "1.3.6.1.4.1.311.3.3.1")) {
+            std::vector<unsigned char> tok(p, p + n), tst;
+            PKCS7 *t = d2i_PKCS7(NULL, &p, n);
+            bool whole = true; X509 *tsa = nullptr;
+            if (t && PKCS7_type_is_signed(t) && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
+                const unsigned char *q = tst.data();
+                if (TS_TST_INFO *ti = d2i_TS_TST_INFO(NULL, &q, (long)tst.size())) {
+                    TS_MSG_IMPRINT *mi = TS_TST_INFO_get_msg_imprint(ti);
+                    const EVP_MD *md = EVP_get_digestbyobj(TS_MSG_IMPRINT_get_algo(mi)->algorithm);
+                    ASN1_OCTET_STRING *want = TS_MSG_IMPRINT_get_msg(mi);
+                    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+                    if (md && EVP_Digest(sv, sn, h, &hl, md, NULL) && (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
+                        ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
+                    TS_TST_INFO_free(ti);
+                }
+                if (ft && chain_verdict(tok, "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
+            }
+            PKCS7_free(t);
+        } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
+            PKCS7_SIGNER_INFO *cs = d2i_PKCS7_SIGNER_INFO(NULL, &p, n);
+            X509 *x = cs ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial) : nullptr;
+            if (x && signer_attrs_ok(cs, x, sv, sn)) {
+                const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
+                if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
+                unsigned char *der = nullptr; int dl = i2d_X509(x, &der);
+                const CERT_CONTEXT *cc = dl > 0 ? cert_create(der, (size_t)dl) : nullptr;
+                OPENSSL_free(der);
+                DWORD derr; void *m = ft ? msg_decode(sig.data(), sig.size(), true, &derr) : nullptr;
+                void *store = m ? msg_cert_store(m) : nullptr;
+                if (ft && (!cc || !store || chain_check(store, cc, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
+                if (store) store_close(store);
+                if (m) msg_close(m);
+                if (cc) cert_free(cc);
+            }
+            PKCS7_SIGNER_INFO_free(cs);
+        }
+        if (ft) return ft;
+    }
+    return 0;
+}
+/* verdicts of signatures this process has verified (F11-like engine cache): SHA-256 of the signature
+ * blob (signer, certificates, timestamps) and the chain flags; only successes, only while no trusted
+ * store changed (trust_generation) */
+struct verdict_entry { unsigned char key[32]; unsigned gen; };
+pthread_mutex_t verdict_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<verdict_entry> *verdicts;
+void verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned char key[32])
+{
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    unsigned l = 0;
+    EVP_DigestInit_ex(c, EVP_sha256(), NULL);
+    EVP_DigestUpdate(c, sig.data(), sig.size());
+    EVP_DigestUpdate(c, &flags, sizeof flags);
+    EVP_DigestFinal_ex(c, key, &l);
+    EVP_MD_CTX_free(c);
+}
+bool verdict_cached(const unsigned char key[32])
+{
+    unsigned g = trust_generation();
+    tt::ScopedLock l(verdict_lock);
+    if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g) return true;
+    return false;
+}
+void verdict_remember(const unsigned char key[32])
+{
+    unsigned g = trust_generation();
+    tt::ScopedLock l(verdict_lock);
+    if (!verdicts) verdicts = new std::vector<verdict_entry>();
+    for (auto &v : *verdicts) if (!memcmp(v.key, key, 32)) { v.gen = g; return; }
+    if (verdicts->size() >= 256) verdicts->erase(verdicts->begin());
+    verdict_entry v; memcpy(v.key, key, 32); v.gen = g;
+    verdicts->push_back(v);
+}
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
-long verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true)
+long verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0)
 {
     std::vector<unsigned char> sig;
     if (!file_signature(f, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
@@ -651,7 +778,14 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
      * signature and not in the stores: a partial chain) CERT_E_CHAINING (Wine's wintrust tests: the
      * same for such a signature). The Root store covers the Microsoft Root Program through automatic
      * root update (crypt_chain.cpp), so honest third-party signatures anchor as they do on Windows. */
-    if (!r && root_store) r = chain_verdict(sig);
+    if (!r && root_store) {
+        unsigned char key[32];
+        verdict_key(sig, chain_flags, key);
+        if (!verdict_cached(key)) {
+            r = chain_verdict(sig, "1.3.6.1.5.5.7.3.3", timestamp_ft(m->p7, sig, chain_flags), chain_flags);
+            if (!r) verdict_remember(key);
+        }
+    }
     if (!r && signer && tt_debug) {
         X509_STORE *trust = X509_STORE_new();
         void *root = system_store_open("Root");
@@ -931,7 +1065,8 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
     std::vector<unsigned char> f;
     bool ok = fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1 ? read_handle_all(fi->hFile, f) : fi->pcwszFilePath && read_file_w(fi->pcwszFilePath, f);
     if (!ok) return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
-    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"));
+    /* WTD_CACHE_ONLY_URL_RETRIEVAL: the chain's CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (no root fetched) */
+    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, (d->dwProvFlags & 0x1000) ? 0x4 : 0);
     if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
         wvt_state *s = wvt_make(f, d, action);
         s->pd.dwFinalError = (DWORD)r;
