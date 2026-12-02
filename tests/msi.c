@@ -1385,6 +1385,28 @@ static void test_caserver(const char *msi)
     /* a crash in the server process fails the action; this process and the session go on */
     CHECKR(MsiDoActionA(h, sizeof(void *) == 8 ? "Crash32" : "Crash64"), ERROR_INSTALL_FAILURE);
     if (sizeof(void *) == 8) CHECKR(MsiDoActionA(h, "CrashIgnored32"), 0);
+    /* Bug (review 75 F5): a child the crashing action started with inherited handles kept the server's pipe
+     * open, and the installer waited for the child (here 30 s) instead of seeing the server's end */
+    snprintf(buf, sizeof buf, "\"%s\"", selfexe);
+    MsiSetPropertyA(h, "CASLEEPER", buf);
+    MsiSetPropertyA(h, "CACHILDPID", "");
+    DWORD t0 = GetTickCount();
+    CHECKR(MsiDoActionA(h, sizeof(void *) == 8 ? "SpawnCrash32" : "SpawnCrash64"), ERROR_INSTALL_FAILURE);
+    DWORD took = GetTickCount() - t0;
+    if (took >= 10000) printf("  the crashed server's action took %lu ms\n", (unsigned long)took);
+    CHECK(took < 10000);
+    caprop(h, "CACHILDPID", buf, sizeof buf);
+    CHECK(atoi(buf) != 0);
+    if (atoi(buf)) {
+        HANDLE child = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)atoi(buf));
+        CHECK(child != NULL);
+        if (child) {
+            CHECK(WaitForSingleObject(child, 0) == WAIT_TIMEOUT);   /* the child lives on, as on Windows */
+            TerminateProcess(child, 1);
+            WaitForSingleObject(child, 5000);
+            CloseHandle(child);
+        }
+    }
     caprop(h, "CAINPUT", buf, sizeof buf);
     CHECK(!strcmp(buf, "hello"));
     CHECKR(MsiCloseHandle(h), 0);
@@ -1411,6 +1433,7 @@ int main(int argc, char **argv)
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
     strcpy(dir, selfexe);
     *strrchr(dir, '\\') = 0;
+    if (argc > 1 && !strcmp(argv[1], "casleep")) { Sleep(30000); return 0; }   /* the long-lived child of CaSpawnCrash */
     if (argc > 2 && !strcmp(argv[1], "camarker")) {
         FILE *f = fopen(argv[2], "wb");
         if (!f) return 1;

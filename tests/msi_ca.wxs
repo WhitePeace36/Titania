@@ -18,6 +18,8 @@
     <CustomAction Id="Skip64" BinaryKey="CA64" DllEntry="CaSkip" Execute="immediate" Return="check" />
     <CustomAction Id="Crash32" BinaryKey="CA32" DllEntry="CaCrash" Execute="immediate" Return="check" />
     <CustomAction Id="Crash64" BinaryKey="CA64" DllEntry="CaCrash" Execute="immediate" Return="check" />
+    <CustomAction Id="SpawnCrash32" BinaryKey="CA32" DllEntry="CaSpawnCrash" Execute="immediate" Return="check" />
+    <CustomAction Id="SpawnCrash64" BinaryKey="CA64" DllEntry="CaSpawnCrash" Execute="immediate" Return="check" />
     <CustomAction Id="CrashIgnored32" BinaryKey="CA32" DllEntry="CaCrash" Execute="immediate" Return="ignore" />
     <CustomAction Id="NoExport32" BinaryKey="CA32" DllEntry="NoSuchExport" Execute="immediate" Return="check" />
     <CustomAction Id="NoExport64" BinaryKey="CA64" DllEntry="NoSuchExport" Execute="immediate" Return="check" />

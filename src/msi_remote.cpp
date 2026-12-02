@@ -13,6 +13,8 @@
  */
 #include "msi.h"
 #include <algorithm>
+#include <poll.h>
+#include <unordered_set>
 
 namespace msi {
 
@@ -102,11 +104,37 @@ static bool pipe_write(void *h, const void *p, size_t n)
     }
     return true;
 }
-static bool pipe_read(void *h, void *p, size_t n)
+/* review 75 F5: the installer waits for the server's pipe and for the server process together. A child the
+ * action started may hold the pipe's write end (inherited handles), so the end of the server is not always an
+ * end of file: when the process is gone and nothing is left to read, the server is gone. false then. */
+static bool server_readable(void *pipe, void *proc)
+{
+    if (!proc) return true;
+    int pfd = -1, xfd = -1;
+    {
+        tt::Ref f = tt::handle(pipe, TT_OBJ_FILE), x = tt::handle(proc, TT_OBJ_PROCESS);
+        if (f) pfd = f->u.file.fd;
+        if (x) xfd = x->u.process.pidfd;
+    }
+    if (pfd < 0 || xfd < 0) return true;   /* no pidfd (old kernel): a plain blocking read */
+    for (;;) {
+        struct pollfd fds[2] = { { pfd, POLLIN, 0 }, { xfd, POLLIN, 0 } };
+        int r = poll(fds, 2, -1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return true;
+        if (fds[0].revents) return true;   /* data, or the end of the pipe */
+        if (fds[1].revents) {             /* the process ended: whatever it wrote is still there to read */
+            struct pollfd last = { pfd, POLLIN, 0 };
+            return poll(&last, 1, 0) > 0;
+        }
+    }
+}
+static bool pipe_read(void *h, void *p, size_t n, void *proc = nullptr)
 {
     typedef BOOL (WINAPI *rf_t)(void *, void *, DWORD, DWORD *, void *);
     uint8_t *c = (uint8_t *)p;
     while (n) {
+        if (!server_readable(h, proc)) return false;
         DWORD done = 0;
         if (!k32<rf_t>("ReadFile")(h, c, (DWORD)std::min<size_t>(n, 1 << 20), &done, nullptr) || !done) return false;
         c += done; n -= done;
@@ -118,14 +146,14 @@ static bool send_msg(void *h, const Wire &w)
     uint32_t n = (uint32_t)w.b.size();
     return pipe_write(h, &n, 4) && pipe_write(h, w.b.data(), n);
 }
-static bool recv_msg(void *h, Wire &w)
+static bool recv_msg(void *h, Wire &w, void *proc = nullptr)
 {
     uint32_t n;
-    if (!pipe_read(h, &n, 4) || n > (256u << 20)) return false;
+    if (!pipe_read(h, &n, 4, proc) || n > (256u << 20)) return false;
     w.b.resize(n);
     w.pos = 0;
     w.bad = false;
-    return pipe_read(h, w.b.data(), n);
+    return pipe_read(h, w.b.data(), n, proc);
 }
 
 /* ------------------------------------------------------------------ the server side */
@@ -308,6 +336,7 @@ UINT r_view_modify(DWORD rh, int mode, Record *rec)
     UINT e = a.gu();
     Ptr<Record> r = a.grec();   /* the record as the modification left it (MSIMODIFY_REFRESH, SEEK) */
     if (r && r->f.size() == rec->f.size()) { rec->f = r->f; rec->host = r->host; }
+    if (r) r->host = 0;   /* the reply's copy: the row stays rec's */
     return e;
 }
 int r_view_error(DWORD rh, ustr &col)
@@ -387,10 +416,25 @@ UINT r_si_persist(DWORD rh)
     return rpc(q, a) ? a.gu() : (UINT)ERROR_INVALID_HANDLE;
 }
 
+/* a fetched record of the server is gone: the installer closes its handle of the row (review 75 F5: they piled up
+ * until the action ended) */
+static void release_host_record(DWORD host)
+{
+    Wire q, r;
+    q.u(OP_CLOSE).u(host);
+    rpc(q, r);
+}
+
 /* msiexec.exe /titania-ca-server RD WR: run the actions the installer sends until it closes the pipe */
 int ca_server_main(void *rd, void *wr)
 {
+    /* review 75 F5: the pipe ends are not inherited by what the action starts (a child that kept the write end
+     * open hid the server's end from the installer) */
+    typedef BOOL (WINAPI *shi_t)(void *, DWORD, DWORD);
+    k32<shi_t>("SetHandleInformation")(rd, 1 /* HANDLE_FLAG_INHERIT */, 0);
+    k32<shi_t>("SetHandleInformation")(wr, 1, 0);
     srv_rd = rd; srv_wr = wr; srv_up = true;
+    record_host_release = release_host_record;
     typedef void *(WINAPI *ll_t)(const WCHAR *);
     for (;;) {
         Wire m;
@@ -428,9 +472,9 @@ int ca_server_main(void *rd, void *wr)
 
 namespace {
 struct Session {
-    std::vector<DWORD> owned;   /* handles made for the server: closed when the action ends */
-    bool owns(DWORD h) const { return std::find(owned.begin(), owned.end(), h) != owned.end(); }
-    void add(DWORD h) { if (h) owned.push_back(h); }
+    std::unordered_set<DWORD> owned;   /* handles made for the server: closed when the action ends */
+    bool owns(DWORD h) const { return owned.count(h) != 0; }
+    void add(DWORD h) { if (h) owned.insert(h); }
 };
 }
 
@@ -532,6 +576,7 @@ static void serve(Session &s, DWORD hinst, Wire &q, Wire &a)
             if (r) copy.f = r->f;
             copy.host = hr;
             a.rec(&copy);
+            copy.host = 0;   /* a copy for the wire: no release on its destruction */
         }
         break;
     }
@@ -557,10 +602,12 @@ static void serve(Session &s, DWORD hinst, Wire &q, Wire &a)
             hr = in->host;
         } else { in->host = 0; hr = host_record(in); temp = true; target = in; }
         UINT e = mapi<UINT (WINAPI *)(DWORD, int, DWORD)>("MsiViewModify")(h, mode, hr);
+        in->host = 0;
         Record copy(target->count());
         copy.f = target->f;
         copy.host = temp ? 0 : hr;
         a.u(e).rec(&copy);
+        copy.host = 0;
         if (temp) handle_close(hr);
         break;
     }
@@ -606,7 +653,7 @@ static void serve(Session &s, DWORD hinst, Wire &q, Wire &a)
     }
     case OP_SI_PERSIST: a.u(mapi<UINT (WINAPI *)(DWORD)>("MsiSummaryInfoPersist")(h)); break;
     case OP_CLOSE:
-        if (h != hinst && s.owns(h)) { s.owned.erase(std::find(s.owned.begin(), s.owned.end(), h)); handle_close(h); a.u(ERROR_SUCCESS); }
+        if (h != hinst && s.owns(h)) { s.owned.erase(h); handle_close(h); a.u(ERROR_SUCCESS); }
         else a.u(ERROR_INVALID_HANDLE);
         break;
     default: a.u(ERROR_INVALID_FUNCTION);
@@ -670,7 +717,7 @@ bool ca_server_call(Package *p, DWORD hinst, const ustr &dll, const ustr &entry,
     if (send_msg(h2s_w, call)) {
         for (;;) {
             Wire q;
-            if (!recv_msg(s2h_r, q)) break;
+            if (!recv_msg(s2h_r, q, pi.p)) break;
             if (q.b.size() >= 4 && *(const uint32_t *)q.b.data() == OP_DONE) {
                 q.gu();
                 uint32_t st = q.gu(), v = q.gu();

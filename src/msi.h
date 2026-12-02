@@ -120,6 +120,8 @@ Obj *handle_get(DWORD h, ObjType t);      /* referenced; release() when done */
 bool handle_close(DWORD h);
 UINT handle_close_all();
 
+/* custom action server (msi_remote.cpp): tells the installer that the server's copy of a fetched record is gone */
+inline void (*record_host_release)(DWORD host) = nullptr;
 struct Record : Obj {
     std::vector<Field> f;                 /* f[0] is field 0 */
     /* where the record came from (MsiViewModify) */
@@ -128,6 +130,7 @@ struct Record : Obj {
     struct Table *table = nullptr;
     DWORD host = 0;                       /* custom action server: the installer's handle of the fetched record */
     explicit Record(size_t n = 0) : Obj(O_RECORD), f(n + 1) {}
+    ~Record() override { if (host && record_host_release) record_host_release(host); }
     UINT count() const { return (UINT)f.size() - 1; }
     bool in(UINT i) const { return i < f.size(); }
     ustr str(UINT i) const { return in(i) ? f[i].str() : ustr(); }

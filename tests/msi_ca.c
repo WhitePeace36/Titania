@@ -168,6 +168,23 @@ UINT __stdcall CaFail(MSIHANDLE h) { (void)h; return ERROR_INSTALL_FAILURE; }
 UINT __stdcall CaSkip(MSIHANDLE h) { (void)h; return ERROR_NO_MORE_ITEMS; }
 /* a crash in the server fails the action, not the installer */
 UINT __stdcall CaCrash(MSIHANDLE h) { (void)h; *(volatile int *)0 = 1; return ERROR_SUCCESS; }
+/* review 75 F5: the action starts a long-lived child that inherits handles, then crashes. The child must not keep
+ * the server's pipe open: the installer sees the server end at once (the child's id goes into CACHILDPID) */
+UINT __stdcall CaSpawnCrash(MSIHANDLE h)
+{
+    char cmd[MAX_PATH + 32];
+    DWORD n = MAX_PATH;
+    if (MsiGetPropertyA(h, "CASLEEPER", cmd, &n) || !n) return ERROR_INSTALL_FAILURE;
+    strcat(cmd, " casleep");
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return ERROR_INSTALL_FAILURE;
+    char pid[16];
+    snprintf(pid, sizeof pid, "%lu", (unsigned long)pi.dwProcessId);
+    MsiSetPropertyA(h, "CACHILDPID", pid);
+    *(volatile int *)0 = 1;
+    return ERROR_SUCCESS;
+}
 /* a nested action from inside the server: the other architecture's probe runs in its own process or here */
 UINT __stdcall CaNested(MSIHANDLE h)
 {
