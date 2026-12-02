@@ -658,7 +658,9 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   op `HB_WINEMBED`; refused unless the peer owns E and P is the receiver's window), same framing as
   the presenter channel. E's place relative to P's client area and its visibility go over it
   (`XE_GEOM`), and E's GDI frames: gdi.cpp's window surface for E is copied (only what changed since
-  that buffer was last used) into one of three sealed memfd buffers and presented; a frame that
+  that buffer was last used) into one of three shm buffers and presented (P's process makes and seals the memfds,
+  `SHRINK|GROW|SEAL`, and hands them over with `XE_SHMBUF`: the control channel takes no fd from E's
+  process, so no file the compositor cannot map writable reaches `wl_shm`); a frame that
   finds no free buffer is not waited for, its damage rides on the next buffer that comes back. P's
   process puts the frames on a desynchronised `wl_subsurface` of P's toplevel surface at E's place,
   clipped to P's and every ancestor's client area by `wp_viewport` (source crop), with an empty
@@ -667,13 +669,21 @@ N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITAN
   its dmabufs (explicit sync included) go to the same subsurface; GDI frames wait while one presents.
   Placement follows `SetWindowPos`/`ShowWindow` of any window in P's process (nothing is committed
   when nothing moved); a hidden or clipped-away child is unmapped and asked for a whole frame again
-  (`XE_EXPOSE`) when it shows; the subsurface goes when E is destroyed, re-parented away, or its
+  (`XE_EXPOSE`) when it shows, while a swapchain's frame stays attached (only the subsurface role
+  goes) and is shown again, and swapchain frames presented meanwhile are parked and paced like those
+  of a hidden toplevel; the subsurface follows the toplevel's surface serial (a replaced surface
+  detaches it); the subsurface goes when E is destroyed, re-parented away, or its
   process ends. Input: P's process hit-tests the pointer against the visible rectangles of its
   embeds (topmost over P's own children, as the subsurface is on top) and forwards mouse messages
   (Wayland's implicit grab while a button is held, or the child's `SetCapture`) as `XE_MOUSE`
   relative to E; E's process hit-tests within E's tree and queues them as hardware input
   (`WM_NCHITTEST`/`WM_SETCURSOR` run there; the cursor shape comes back as `XE_CURSOR`). Keys go to
-  E's process while a window under E has the focus (`SetFocus` there reports `XE_FOCUS`; P's
+  E's process while a window under E has the focus and P's focus window is that window (`SetFocus`
+  there reports `XE_FOCUS`, taken only for a placed, visible E in P's active toplevel with enabled
+  ancestors; the child's cursor shape only while the pointer is over E, its capture only while the
+  pointer or a button grab is on E, given up on deactivation or a hide; at most 64 embedded children
+  per process, 256 in all). Deactivation of P's toplevel sends `XE_KILLFOCUS` and activation
+  `XE_FOCUSIN` (the window that had it gets it back). P's
   `GetFocus` then returns that window, as with the input queues Windows attaches for parent and
   child threads); P's own `SetFocus` takes it back (`XE_KILLFOCUS`). P's client origin on the
   screen comes back as `XE_ORIGIN`, so E's `GetWindowRect`/`ClientToScreen` are screen coordinates
