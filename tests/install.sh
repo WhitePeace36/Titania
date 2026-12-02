@@ -119,11 +119,11 @@ vkd3d_sha=$(sed -n 's/^VKD3D_SHA256=//p' packaging/deps.sh)
 vkd3d_ver=$(sed -n 's/^VKD3D_VERSION=//p' packaging/deps.sh)
 dxvk_ver=$(sed -n 's/^DXVK_VERSION=//p' packaging/deps.sh)
 ck "PKGBUILD parses" 'bash -n "$P"'
-ck "PKGBUILD pins the DXVK tag of deps.sh" 'grep -q "dxvk.git#tag=v$dxvk_ver'"'"'" "$P" && grep -q "^_dxvk_version=$dxvk_ver$" "$P" && [ -n "$dxvk_commit" ]'
+ck "PKGBUILD pins the DXVK commit of deps.sh" '[ -n "$dxvk_commit" ] && grep -q "dxvk.git#commit=$dxvk_commit'"'"'" "$P" && grep -q "^_dxvk_version=$dxvk_ver$" "$P"'
 ck "PKGBUILD pins the VKD3D-Proton of deps.sh" 'grep -q "^_vkd3d_version=$vkd3d_ver$" "$P" && grep -q "$vkd3d_sha" "$P"'
 sums=$(bash -c '. "$1"; [ ${#source[@]} -eq ${#sha256sums[@]} ] && printf "%s\n" "${sha256sums[@]}" | grep -c "^SKIP$"' sh "./$P")
 ck "PKGBUILD checksums every source but Titania" '[ "$sums" = 1 ] && grep -q "^sha256sums=('"'"'SKIP'"'"'" "$P"'
 ck "PKGBUILD leaves the install manifest to make uninstall" 'grep -q "rm .*install-manifest" "$P"'
-ck ".SRCINFO matches the PKGBUILD version pins" 'grep -q "dxvk.git#tag=v$dxvk_ver" packaging/arch/.SRCINFO && grep -q "$vkd3d_sha" packaging/arch/.SRCINFO'
+ck ".SRCINFO matches the PKGBUILD version pins" 'grep -q "dxvk.git#commit=$dxvk_commit$" packaging/arch/.SRCINFO && grep -q "$vkd3d_sha" packaging/arch/.SRCINFO'
 
 [ $fails -eq 0 ] && echo "INSTALL OK"
