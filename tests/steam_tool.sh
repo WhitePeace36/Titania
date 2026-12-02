@@ -28,6 +28,8 @@ P=$T/out/Titania-9.9-test
 ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "$P/compatibilitytool.vdf" ] && [ -f "$P/toolmanifest.vdf" ] &&
     [ -x "$P/titania/x86_64/titania" ] && [ -f "$P/titania/x86_64/ntdll.so" ] && [ -f "$P/titania/dxvk/x64/d3d11.dll" ] &&
     [ -f "$P/titania/vkd3d-proton/x86/d3d12.dll" ] && [ "$(cat "$P/version")" = 9.9-test ] && [ -f "$P/LICENSE" ]'
+same() { [ -f "$1" ] && [ -f "$2" ] && [ "$(stat -c %d:%i "$1")" = "$(stat -c %d:%i "$2")" ]; }
+ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Anti-Cheat)" 'same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader"'
 ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
 if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi
 
@@ -228,6 +230,7 @@ mkdir -p "$TD/Other-Tool" && echo keep >"$TD/Other-Tool/file"
 BUILD=$T/out-build; mkdir -p "$BUILD" && command cp -a "$T/out" "$BUILD/steam"
 it() { BUILD=$T/out-build VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
 ck "install" 'it install "$TD" >/dev/null && [ -x "$TD/Titania-9.9-test/proton" ] && [ -x "$TD/Titania-9.9-test/titania/x86_64/titania" ]'
+ck "install keeps wine64-preloader a hard link" 'same "$TD/Titania-9.9-test/titania/x86_64/titania" "$TD/Titania-9.9-test/titania/x86_64/wine64-preloader"'
 ck "install again replaces it" 'it install "$TD" >/dev/null && [ ! -e "$TD/.Titania-9.9-test.tmp" ]'
 ck "default tools dir is XDG_DATA_HOME/Steam/compatibilitytools.d" 'it install >/dev/null && [ -x "$XDG_DATA_HOME/Steam/compatibilitytools.d/Titania-9.9-test/proton" ] && it uninstall >/dev/null'
 mkdir -p "$T/td2/Titania-9.9-test" && echo mine >"$T/td2/Titania-9.9-test/x"

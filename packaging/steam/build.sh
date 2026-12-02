@@ -13,6 +13,7 @@
 #   Titania-<version>/toolmanifest.vdf             "/proton %verb%", no Steam Linux Runtime (docs/STEAM.md)
 #   Titania-<version>/titania/x86_64/{titania,ntdll.so}   the runtimes (the layout of make install,
 #   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
+#   Titania-<version>/titania/x86_64/wine64-preloader     a hard link of titania (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
 #   Titania-<version>/version, LICENSE, VERSIONS-d3d
 #
@@ -76,6 +77,9 @@ do_build() {
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
         for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so; do [ -f "$f" ] && strip --strip-debug "$f"; done
     fi
+    # the 64-bit runtime under the name of Wine's preloader, for EOS Easy Anti-Cheat (docs/ANTICHEAT.md): a hard link
+    # (/proc/self/exe must name it), made after strip (which writes a new file); install's cp -a keeps it one
+    ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64-preloader"
     cpf "$here/proton" "$tmp/proton" 755
     cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
     # literal substitution (no sed: & | and the like in DISPLAY_NAME stay as they are)

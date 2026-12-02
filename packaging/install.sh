@@ -7,6 +7,8 @@
 # Layout (LIBDIR defaults to $PREFIX/lib):
 #   $BINDIR/titania                         symlink to the 64-bit runtime
 #   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so (Wine unix libraries)
+#   $LIBDIR/titania/x86_64/wine64-preloader the same file (hard link): EOS Easy Anti-Cheat's bootstrapper runs
+#                                           under that name, as under Proton (docs/ANTICHEAT.md)
 #   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
@@ -58,6 +60,11 @@ file() {
     chmod "$1" "$DESTDIR$3"
     add "$3"
 }
+hardlink() {   # dst-of-an-installed-file dst: the same file under a second name
+    rm -f "$DESTDIR$2"
+    ln "$DESTDIR$1" "$DESTDIR$2"
+    add "$2"
+}
 link() {   # target dst
     mkdir -p "$DESTDIR$(dirname "$2")"
     rm -f "$DESTDIR$2"
@@ -88,6 +95,7 @@ do_install() {
     own_dir "$TTLIB/x86_64"
     file 755 "$BUILD/titania" "$TTLIB/x86_64/titania"
     file 755 "$BUILD/ntdll.so" "$TTLIB/x86_64/ntdll.so"
+    hardlink "$TTLIB/x86_64/titania" "$TTLIB/x86_64/wine64-preloader"
     if [ -x "$BUILD32/titania" ]; then
         own_dir "$TTLIB/i386"
         file 755 "$BUILD32/titania" "$TTLIB/i386/titania"
