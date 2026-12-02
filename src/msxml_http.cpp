@@ -122,6 +122,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     bool xfer_done = true;             /* no asynchronous transfer of this generation is running */
     std::deque<LONG> pending;          /* readyState changes posted by the worker, not yet delivered */
     int delivering = 0;                /* inside deliver() on this object (a callback is running) */
+    pthread_t sender = {};             /* the thread that sent the asynchronous request: changes arrive there */
     std::string method, url, user, pass;
     std::vector<std::pair<std::string, std::string>> headers;
     IDispatch *sink = NULL;
@@ -334,7 +335,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 AddRef();   /* the worker's reference, handed back to this thread with its last change */
                 if (j && !pthread_create(&th, NULL, worker, j)) {
                     pthread_detach(th);
-                    cur = r; xfer_done = false;
+                    cur = r; xfer_done = false; sender = pthread_self();
                     return S_OK;
                 }
                 __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);   /* we hold another: not the last */
@@ -432,10 +433,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             delivering--;
         }
     }
-    /* a poller without a message loop: deliver what is pending now (not from inside a callback) */
+    /* a poller without a message loop: deliver what is pending now (on the sending thread, not from
+     * inside a callback) */
     void deliver_if_polled()
     {
-        { tt::ScopedLock l(mu); if (pending.empty() || delivering) return; }
+        { tt::ScopedLock l(mu); if (pending.empty() || delivering || !pthread_equal(sender, pthread_self())) return; }
         deliver();
     }
     /* ServerXMLHTTP reports WinHTTP's errors; XMLHTTP (WinINet/urlmon on Windows) a host it cannot

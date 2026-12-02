@@ -620,7 +620,8 @@ static void test_xml_decl(void)
 /* XMLHTTP / ServerXMLHTTP against tests/http_server.py (port from the command line) */
 static int sink_calls; static LONG sink_states[16]; static HRESULT sink_status_hr[16];
 static IXMLHTTPRequest *sink_req;
-static BSTR sink_reopen_url;   /* set: the callback at readyState 3 starts a new request on the same object */
+static BSTR sink_reopen_url;
+static DWORD sink_owner; static LONG sink_wrong_thread;   /* callbacks only on the thread that sent */   /* set: the callback at readyState 3 starts a new request on the same object */
 static HRESULT WINAPI sink_qi(IDispatch *d, REFIID iid, void **out) { *out = d; return S_OK; }
 static ULONG WINAPI sink_ref(IDispatch *d) { return 1; }
 static HRESULT WINAPI sink_tic(IDispatch *d, UINT *n) { *n = 0; return S_OK; }
@@ -630,6 +631,7 @@ static HRESULT WINAPI sink_invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WOR
 {
     LONG st = -1;
     IXMLHTTPRequest_get_readyState(sink_req, &st);   /* calling back into the request from the callback */
+    if (sink_owner && GetCurrentThreadId() != sink_owner) InterlockedIncrement(&sink_wrong_thread);
     LONG status = -1;
     HRESULT shr = IXMLHTTPRequest_get_status(sink_req, &status);
     if (id == 0 && sink_calls < 16) { sink_states[sink_calls] = st; sink_status_hr[sink_calls] = shr; }
@@ -657,6 +659,13 @@ static void pump_until(volatile int *v, int want, DWORD ms)
 }
 static void pump_for(DWORD ms) { int never = 0; pump_until(&never, 1, ms); }
 
+static DWORD WINAPI poll_other_thread(void *arg)
+{
+    LONG st = -1, max = -1;
+    for (int i = 0; i < 60; i++) { IXMLHTTPRequest_get_readyState(sink_req, &st); if (st > max) max = st; Sleep(10); }
+    *(LONG *)arg = max;
+    return 0;
+}
 /* asynchronous XMLHTTP: send() returns at once, readyState changes and callbacks come from the message loop */
 static void test_xmlhttp_async(const char *port)
 {
@@ -689,6 +698,16 @@ static void test_xmlhttp_async(const char *port)
     pump_until(&sink_calls, 4, 5000);
     CHECK(sink_calls == 4 && sink_states[3] == 4);
     CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 200);
+    /* another thread polling readyState does not take the changes (and callbacks) of the sending thread */
+    sink_calls = 0; sink_owner = GetCurrentThreadId();
+    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
+    LONG seen = -1;
+    HANDLE pt = CreateThread(NULL, 0, poll_other_thread, &seen, 0, NULL);
+    WaitForSingleObject(pt, INFINITE); CloseHandle(pt);
+    CHECK(seen == 1 && sink_calls == 1);
+    pump_until(&sink_calls, 4, 5000);
+    CHECK(sink_calls == 4 && sink_wrong_thread == 0);
+    sink_owner = 0;
     /* abort() cancels: no change is delivered after it, the object is reusable */
     sink_calls = 0;
     CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
