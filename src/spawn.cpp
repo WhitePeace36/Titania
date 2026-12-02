@@ -195,9 +195,11 @@ void tt_spawn_child_init(void)
     const BYTE *crt = need_crt_fds ? (const BYTE *)m + tt_spawn_info->reserved2_off : NULL;
     int crt_count = 0;
     if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
-    if (main_shared()) {   /* the end pipe of the primary thread: above the C runtime's descriptor numbers */
+    if (main_shared()) {
+        /* the end pipe of the primary thread: above the C runtime's descriptor numbers, within the first 64 (growing
+         * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */
         int efd = tt_spawn_info->main_end_fd;
-        if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 300 ? crt_count : 300); close(efd); }
+        if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
         int ifd = e->type == TT_OBJ_PROCESS ? -1 : 4 + (int)e->fd_slot;
@@ -213,6 +215,23 @@ void tt_spawn_child_init(void)
     if (need_crt_fds) {   /* CRT descriptors at their numbers, from the handles just installed */
         tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
     }
+}
+/* main(), before the setup: the id of the program's main thread for the parent, from the page at its descriptor
+ * (tt_spawn_child_init checks and maps it later) */
+void tt_spawn_publish_tid_early(DWORD tid)
+{
+    const char *fd_s = getenv("TITANIA_SPAWN_FD"), *ino_s = fd_s ? strchr(fd_s, ':') : NULL;
+    if (!ino_s) return;
+    int fd = atoi(fd_s);
+    struct stat st;
+    if (fstat(fd, &st) || (unsigned long long)st.st_ino != strtoull(ino_s + 1, NULL, 10) || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
+    tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (sh == MAP_FAILED) return;
+    if (sh->magic == SPAWN_MAGIC && (sh->flags & TT_SPAWN_MAIN_THREAD)) {
+        __atomic_store_n(&sh->main_tid, (uint32_t)tid, __ATOMIC_RELEASE);
+        futex(&sh->main_tid, FUTEX_WAKE, INT32_MAX);
+    }
+    munmap(sh, sizeof *sh);
 }
 void tt_spawn_main_started(DWORD tid, void *teb)
 {

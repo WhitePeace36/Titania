@@ -3619,6 +3619,19 @@ static void *win_main_thread(void *p)
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 
+static pid_t main_early_tid;
+static uint32_t main_go;
+static void *win_main_thread_early(void *p)
+{
+    __atomic_store_n(&main_early_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    tt_futex_wake((uint32_t *)&main_early_tid, 1);
+    while (!__atomic_load_n(&main_go, __ATOMIC_ACQUIRE)) tt_futex_wait(&main_go, 0, NULL);
+    /* what the setup gave the original thread (PROTON_CPU_TOPOLOGY's CPUs) */
+    cpu_set_t cs;
+    if (!sched_getaffinity(getpid(), sizeof cs, &cs)) sched_setaffinity(0, sizeof cs, &cs);
+    return win_main_thread(p);
+}
+
 /* A program of the other architecture runs in the other runtime: the 64-bit titania hands 32-bit
  * programs to the 32-bit one (and back). .NET IL-only images stay in the 64-bit runtime, which
  * maps them as PE32+. Found through TITANIA32/TITANIA64, then in the installed layout
@@ -3816,6 +3829,15 @@ int main(int argc, char **argv)
     }
     run_in_other_runtime(argv, exe_path);
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
+    /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
+     * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 16u << 20);
+    pthread_t th;
+    pthread_create(&th, &a, win_main_thread_early, NULL);
+    pid_t early;
+    while (!(early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&main_early_tid, 0, NULL);
+    tt_spawn_publish_tid_early((DWORD)early);
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
      * (module+offset frames) and dump core (host stacks through coredumpctl; gdb cannot attach) */
@@ -3847,10 +3869,8 @@ int main(int argc, char **argv)
         char n[16]; snprintf(n, sizeof n, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", n);
         *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     }
-    pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 16u << 20);
-    pthread_t th;
-    pthread_create(&th, &a, win_main_thread, NULL);
+    __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
+    tt_futex_wake(&main_go, 1);
     pthread_join(th, NULL);
     return exit_status;
 }

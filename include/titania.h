@@ -862,6 +862,7 @@ void tt_spawn_child_init(void);         /* main(): pick up the shared page */
 /* the primary thread of a child: started (its id and TEB for the parent), at the start wait (init: its initial context;
  * true with *start set: the parent changed it, the thread goes on there), ended (not by ExitProcess) */
 void tt_spawn_main_started(DWORD tid, void *teb);
+void tt_spawn_publish_tid_early(DWORD tid);
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start);   /* before DLL init: honour CREATE_SUSPENDED */
 void tt_spawn_main_ended(DWORD code);
 void tt_process_object_destroy(tt_object *o);
