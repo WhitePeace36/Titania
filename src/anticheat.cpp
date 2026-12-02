@@ -310,6 +310,36 @@ int tt_anticheat_launcher(const char *unix_exe)
     return 0;
 }
 
+/* ---- Easy Anti-Cheat for EOS: the game process's record of its Windows process id
+ * The EOS bootstrapper's Linux module starts the game with fork + execve and EAC_LAUNCHERDIR in its environment; it
+ * then knows the game by its Linux pid only and asks the game for its Windows pid through a file that Proton's ntdll
+ * writes at process start: /tmp/eac_wine_pid_<Linux pid, %X>, holding the Windows pid as a 4-byte DWORD, removed
+ * when the process exits (Valve's Wine, dlls/ntdll/unix/server.c create_eac_wine_pid). With the Windows pid the
+ * bootstrapper opens the game (OpenProcess) and reads its image path; without the file it ends with "Failed to get
+ * the process' path" (launcher code 208). Titania's Windows pid is the Linux pid, so the record is getpid() twice.
+ * Only with the switch on and only in a process started that way (EAC_LAUNCHERDIR set), as under Proton. */
+static char eac_pid_file[40];
+void tt_anticheat_process_start(void)
+{
+    if (!tt_anticheat_enabled() || !getenv("EAC_LAUNCHERDIR")) return;
+    char path[sizeof eac_pid_file];
+    snprintf(path, sizeof path, "/tmp/eac_wine_pid_%X", (unsigned)getpid());
+    /* O_NOFOLLOW: /tmp is shared, a link planted there under this name is not followed */
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) { tt_log("anticheat: cannot create %s (%s)\n", path, strerror(errno)); return; }
+    DWORD pid = (DWORD)getpid();
+    bool ok = write(fd, &pid, sizeof pid) == (ssize_t)sizeof pid;
+    close(fd);
+    if (!ok) { unlink(path); return; }
+    memcpy(eac_pid_file, path, sizeof path);
+}
+void tt_anticheat_process_exit(void)
+{
+    if (!eac_pid_file[0]) return;
+    unlink(eac_pid_file);
+    eac_pid_file[0] = 0;
+}
+
 /* ---- system32\belauncher.exe (builtin_programs.cpp): stands in for a game's BattlEye launcher */
 namespace {
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }

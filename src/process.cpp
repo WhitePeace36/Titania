@@ -3103,6 +3103,7 @@ void tt_exit_process(int code)
     tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid) ? 2 : 1);   /* 2: ExitProcess stopped the others */
     if (exit_stall_test) for (;;) pause();
     { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
+    { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
@@ -3497,6 +3498,7 @@ static void *win_main_thread(void *p)
         tt_codepage_init(man, ml);
     }
     { extern void tt_proclist_register(void); tt_proclist_register(); }
+    { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
     tt_process_attach_all();
     extern int (*tt_builtin_program_entry(const void *base))(void);
