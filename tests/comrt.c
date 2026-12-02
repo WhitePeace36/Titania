@@ -1170,6 +1170,83 @@ static void test_ole_tls(void)
     if (t) CloseHandle(t);
     CHECK(bad == 0);
     CHECK((o->flags & 0x180) == 0x80);   /* another thread's apartment does not touch this one */
+/* RoGetParameterizedTypeInstanceIID: the .NET Framework's clr.dll imports it (delay-loaded); while it was
+ * missing every .NET program started with a "procedure could not be found" message box. The IIDs are the
+ * ones Windows' headers list for these instances. */
+typedef struct PBuilder PBuilder;
+typedef struct {
+    HRESULT (WINAPI *SetWinRtInterface)(PBuilder *, GUID);
+    HRESULT (WINAPI *SetDelegate)(PBuilder *, GUID);
+    HRESULT (WINAPI *SetInterfaceGroupSimpleDefault)(PBuilder *, const WCHAR *, const WCHAR *, const GUID *);
+    HRESULT (WINAPI *SetInterfaceGroupParameterizedDefault)(PBuilder *, const WCHAR *, UINT32, const WCHAR **);
+    HRESULT (WINAPI *SetRuntimeClassSimpleDefault)(PBuilder *, const WCHAR *, const WCHAR *, const GUID *);
+    HRESULT (WINAPI *SetRuntimeClassParameterizedDefault)(PBuilder *, const WCHAR *, UINT32, const WCHAR **);
+    HRESULT (WINAPI *SetStruct)(PBuilder *, const WCHAR *, UINT32, const WCHAR **);
+    HRESULT (WINAPI *SetEnum)(PBuilder *, const WCHAR *, const WCHAR *);
+    HRESULT (WINAPI *SetParameterizedInterface)(PBuilder *, GUID, UINT32);
+    HRESULT (WINAPI *SetParameterizedDelegate)(PBuilder *, GUID, UINT32);
+} PBuilderVtbl;
+struct PBuilder { const PBuilderVtbl *vt; };
+typedef struct PLocator { const struct { HRESULT (WINAPI *Locate)(const struct PLocator *, const WCHAR *, PBuilder *); } *vt; } PLocator;
+static const GUID piid_iterable = { 0xfaa585ea, 0x6214, 0x4217, { 0xaf, 0xda, 0x7f, 0x46, 0xde, 0x58, 0x69, 0xb3 } };
+static const GUID piid_vector = { 0x913337e9, 0x11a1, 0x4345, { 0xa3, 0xa2, 0x4e, 0x7f, 0x95, 0x6e, 0x22, 0x2d } };
+static const GUID iid_test = { 0x01234567, 0x89ab, 0xcdef, { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef } };
+static HRESULT WINAPI p_locate(const PLocator *l, const WCHAR *name, PBuilder *b)
+{
+    (void)l;
+    static const WCHAR *point[] = { L"Int32", L"Single" };
+    if (!wcscmp(name, L"Windows.Foundation.Collections.IIterable`1")) return b->vt->SetParameterizedInterface(b, piid_iterable, 1);
+    if (!wcscmp(name, L"Windows.Foundation.Collections.IVector`1")) return b->vt->SetParameterizedInterface(b, piid_vector, 1);
+    if (!wcscmp(name, L"Test.Point")) return b->vt->SetStruct(b, L"Test.Point", 2, point);
+    if (!wcscmp(name, L"Test.Color")) return b->vt->SetEnum(b, L"Test.Color", L"Int32");
+    if (!wcscmp(name, L"Test.IThing")) return b->vt->SetWinRtInterface(b, iid_test);
+    if (!wcscmp(name, L"Test.Thing")) return b->vt->SetRuntimeClassSimpleDefault(b, L"Test.Thing", L"Test.IThing", &iid_test);
+    return 0x80070490;   /* E_ELEMENT_NOT_FOUND */
+}
+static const struct { HRESULT (WINAPI *Locate)(const PLocator *, const WCHAR *, PBuilder *); } p_locator_vtbl = { p_locate };
+static void test_param_iid(void)
+{
+    HMODULE cb = LoadLibraryA("combase.dll");
+    HRESULT (WINAPI *get)(UINT32, const WCHAR **, const PLocator *, GUID *, HANDLE *) = (void *)GetProcAddress(cb, "RoGetParameterizedTypeInstanceIID");
+    void (WINAPI *free_extra)(HANDLE) = (void *)GetProcAddress(cb, "RoFreeParameterizedTypeExtra");
+    const char *(WINAPI *sig)(HANDLE) = (void *)GetProcAddress(cb, "RoParameterizedTypeExtraGetTypeSignature");
+    CHECK(get && free_extra && sig);
+    if (!get || !free_extra || !sig) return;
+    PLocator loc = { (void *)&p_locator_vtbl };
+    GUID g; HANDLE x = NULL; WCHAR s[64];
+    const WCHAR *it_str[] = { L"Windows.Foundation.Collections.IIterable`1", L"String" };
+    CHECK_HR(get(2, it_str, &loc, &g, &x), S_OK);
+    StringFromGUID2(&g, s, 64);
+    CHECK(!wcscmp(s, L"{E2FCC7C1-3BFC-5A0B-B2B0-72E769D1CB7E}"));
+    CHECK(x && !strcmp(sig(x), "pinterface({faa585ea-6214-4217-afda-7f46de5869b3};string)"));
+    free_extra(x);
+    const WCHAR *vec_str[] = { L"Windows.Foundation.Collections.IVector`1", L"String" };
+    CHECK_HR(get(2, vec_str, &loc, &g, NULL), S_OK);
+    StringFromGUID2(&g, s, 64);
+    CHECK(!wcscmp(s, L"{98B9ACC1-4B56-532E-AC73-03D5291CCA90}"));
+    /* nested, with a struct, an enum, an interface, a runtime class and Object */
+    const WCHAR *nest[] = { L"Windows.Foundation.Collections.IIterable`1", L"Windows.Foundation.Collections.IVector`1", L"Test.Point" };
+    CHECK_HR(get(3, nest, &loc, &g, &x), S_OK);
+    CHECK(x && !strcmp(sig(x), "pinterface({faa585ea-6214-4217-afda-7f46de5869b3};pinterface({913337e9-11a1-4345-a3a2-4e7f956e222d};struct(Test.Point;i4;f4)))"));
+    free_extra(x);
+    const WCHAR *more[][2] = { { L"Windows.Foundation.Collections.IVector`1", L"Test.Color" }, { L"Windows.Foundation.Collections.IVector`1", L"Test.Thing" },
+                               { L"Windows.Foundation.Collections.IVector`1", L"Object" } };
+    static const char *const more_sig[] = { "pinterface({913337e9-11a1-4345-a3a2-4e7f956e222d};enum(Test.Color;i4))",
+        "pinterface({913337e9-11a1-4345-a3a2-4e7f956e222d};rc(Test.Thing;{01234567-89ab-cdef-0123-456789abcdef}))",
+        "pinterface({913337e9-11a1-4345-a3a2-4e7f956e222d};cinterface(IInspectable))" };
+    for (int i = 0; i < 3; i++) {
+        x = NULL;
+        CHECK_HR(get(2, more[i], &loc, &g, &x), S_OK);
+        CHECK(x && !strcmp(sig(x), more_sig[i]));
+        if (x) free_extra(x);
+    }
+    /* what has no such IID, too few or too many elements, the locator's failure */
+    const WCHAR *plain[] = { L"Int32" }, *unknown[] = { L"Windows.Foundation.Collections.IVector`1", L"Test.Nothing" };
+    CHECK_HR(get(1, plain, &loc, &g, NULL), E_INVALIDARG);
+    CHECK_HR(get(1, it_str, &loc, &g, NULL), E_INVALIDARG);
+    CHECK_HR(get(2, plain, &loc, &g, NULL), E_INVALIDARG);
+    CHECK_HR(get(2, unknown, &loc, &g, NULL), 0x80070490);
+    CHECK_HR(get(2, it_str, NULL, &g, NULL), E_INVALIDARG);
 }
 
 int main(void)
@@ -1191,6 +1268,7 @@ int main(void)
     test_ole_duplicate_data();
     test_lockbytes();
     test_winrt_runtime();
+    test_param_iid();
     if (!fails) printf("COMRT OK\n");
     return fails;
 }

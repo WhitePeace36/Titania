@@ -402,8 +402,187 @@ void tt_winrt_apartment_ended(long apt)
     for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); r.cb->Release(); }
 }
 
+/* ---- RoGetParameterizedTypeInstanceIID: the IID of an instance of a parameterized interface or delegate
+ * (IVector<Int32>), as Windows computes it: the instance's type signature (pinterface({piid};arg;...),
+ * the arguments' signatures from the caller's metadata locator, the fundamental types built in), hashed
+ * with SHA-1 under the namespace GUID {11f47ad5-7b73-42c0-abae-878b1e16adee} into a version 5 UUID.
+ * The .NET Framework's clr.dll imports it (delay-loaded): without it a .NET program started with a
+ * "MSCOREE.DLL: The specified procedure could not be found" message box. */
+#include <openssl/evp.h>
+#define E_UNEXPECTED ((HRESULT)0x8000FFFF)
+namespace {
+struct RoBuilder;
+/* IRoSimpleMetaDataBuilder and IRoMetaDataLocator (roparameterizediid.h): vtables without IUnknown */
+struct RoBuilderVtbl {
+    HRESULT (WINAPI *SetWinRtInterface)(RoBuilder *, GUID);
+    HRESULT (WINAPI *SetDelegate)(RoBuilder *, GUID);
+    HRESULT (WINAPI *SetInterfaceGroupSimpleDefault)(RoBuilder *, const WCHAR *, const WCHAR *, const GUID *);
+    HRESULT (WINAPI *SetInterfaceGroupParameterizedDefault)(RoBuilder *, const WCHAR *, UINT32, const WCHAR **);
+    HRESULT (WINAPI *SetRuntimeClassSimpleDefault)(RoBuilder *, const WCHAR *, const WCHAR *, const GUID *);
+    HRESULT (WINAPI *SetRuntimeClassParameterizedDefault)(RoBuilder *, const WCHAR *, UINT32, const WCHAR **);
+    HRESULT (WINAPI *SetStruct)(RoBuilder *, const WCHAR *, UINT32, const WCHAR **);
+    HRESULT (WINAPI *SetEnum)(RoBuilder *, const WCHAR *, const WCHAR *);
+    HRESULT (WINAPI *SetParameterizedInterface)(RoBuilder *, GUID, UINT32);
+    HRESULT (WINAPI *SetParameterizedDelegate)(RoBuilder *, GUID, UINT32);
+};
+struct RoLocator { struct { HRESULT (WINAPI *Locate)(const RoLocator *, const WCHAR *, RoBuilder *); } *vt; };
+struct RoBuilder {
+    const RoBuilderVtbl *vt;
+    std::string sig;      /* what the builder was told, as a signature (or the start of one) */
+    UINT32 args = 0;      /* a parameterized type: the arguments that follow in the name elements */
+    std::vector<std::u16string> fields;   /* a struct: its fields' type names */
+    bool set = false;
+};
+std::string guid_sig(const GUID &g)
+{
+    char b[40];
+    snprintf(b, sizeof b, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", (unsigned)g.d1, g.d2, g.d3,
+             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    return b;
+}
+std::string u8(const WCHAR *w) { tt::U8 s(w ? w : (const WCHAR *)u""); return s.c_str(); }
+struct SigCtx { const RoLocator *loc; const WCHAR **el; UINT32 n, at; int depth; };
+HRESULT type_sig(SigCtx &c, std::string &out);
+/* the signature of a type given by its name elements (a parameterized default interface) */
+HRESULT elements_sig(const RoLocator *loc, UINT32 n, const WCHAR **el, int depth, std::string &out)
+{
+    SigCtx c = { loc, el, n, 0, depth };
+    HRESULT hr = type_sig(c, out);
+    return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
+}
+/* the builder's methods: each records the kind of type the locator found */
+#define RB(self) RoBuilder *b = self; if (b->set) return E_UNEXPECTED; b->set = true
+WINAPI HRESULT rb_iface(RoBuilder *self, GUID g) { RB(self); b->sig = guid_sig(g); return S_OK; }
+WINAPI HRESULT rb_delegate(RoBuilder *self, GUID g) { RB(self); b->sig = "delegate(" + guid_sig(g) + ")"; return S_OK; }
+WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
+{
+    RB(self);
+    if (!name || !diid) return E_INVALIDARG;
+    b->sig = "ig(" + u8(name) + ";" + guid_sig(*diid) + ")";
+    return S_OK;
+}
+WINAPI HRESULT rb_rc_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
+{
+    RB(self);
+    if (!name || !diid) return E_INVALIDARG;
+    b->sig = "rc(" + u8(name) + ";" + guid_sig(*diid) + ")";
+    return S_OK;
+}
+/* the parameterized defaults need the locator again: their names are kept and resolved afterwards */
+struct PendingDefault { std::string kind, name; std::vector<std::u16string> el; };
+thread_local PendingDefault *pending;
+WINAPI HRESULT rb_pdefault(RoBuilder *self, const char *kind, const WCHAR *name, UINT32 n, const WCHAR **el)
+{
+    RB(self);
+    if (!name || !n || !el || !pending) return E_INVALIDARG;
+    pending->kind = kind; pending->name = u8(name);
+    for (UINT32 i = 0; i < n; i++) { if (!el[i]) return E_INVALIDARG; pending->el.emplace_back((const char16_t *)el[i]); }
+    b->sig = "\x01";   /* resolved by the caller */
+    return S_OK;
+}
+WINAPI HRESULT rb_ig_param(RoBuilder *self, const WCHAR *name, UINT32 n, const WCHAR **el) { return rb_pdefault(self, "ig", name, n, el); }
+WINAPI HRESULT rb_rc_param(RoBuilder *self, const WCHAR *name, UINT32 n, const WCHAR **el) { return rb_pdefault(self, "rc", name, n, el); }
+WINAPI HRESULT rb_struct(RoBuilder *self, const WCHAR *name, UINT32 n, const WCHAR **fields)
+{
+    RB(self);
+    if (!name || (n && !fields)) return E_INVALIDARG;
+    b->sig = "struct(" + u8(name);   /* the fields' types are resolved by the caller */
+    for (UINT32 i = 0; i < n; i++) { if (!fields[i]) return E_INVALIDARG; b->fields.emplace_back((const char16_t *)fields[i]); }
+    return S_OK;
+}
+WINAPI HRESULT rb_enum(RoBuilder *self, const WCHAR *name, const WCHAR *base)
+{
+    RB(self);
+    if (!name || !base) return E_INVALIDARG;
+    std::string bt = u8(base);
+    if (bt != "Int32" && bt != "UInt32") return E_INVALIDARG;
+    b->sig = "enum(" + u8(name) + ";" + (bt == "Int32" ? "i4" : "u4") + ")";
+    return S_OK;
+}
+WINAPI HRESULT rb_piface(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; return S_OK; }
+WINAPI HRESULT rb_pdelegate(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; return S_OK; }
+const RoBuilderVtbl rb_vtbl = { rb_iface, rb_delegate, rb_ig_simple, rb_ig_param, rb_rc_simple, rb_rc_param, rb_struct, rb_enum, rb_piface, rb_pdelegate };
+
+const struct { const char *name, *sig; } fundamentals[] = {
+    { "UInt8", "u1" }, { "Int16", "i2" }, { "UInt16", "u2" }, { "Int32", "i4" }, { "UInt32", "u4" }, { "Int64", "i8" }, { "UInt64", "u8" },
+    { "Single", "f4" }, { "Double", "f8" }, { "Boolean", "b1" }, { "Char16", "c2" }, { "String", "string" }, { "Guid", "g16" },
+    { "Object", "cinterface(IInspectable)" } };
+
+HRESULT type_sig(SigCtx &c, std::string &out)
+{
+    if (c.at >= c.n || !c.el[c.at] || ++c.depth > 64) return E_INVALIDARG;
+    std::string name = u8(c.el[c.at++]);
+    for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
+    if (!c.loc || !c.loc->vt) return E_INVALIDARG;
+    RoBuilder b; b.vt = &rb_vtbl;
+    PendingDefault pd, *saved = pending;
+    pending = &pd;
+    HRESULT hr = c.loc->vt->Locate(c.loc, c.el[c.at - 1], &b);
+    pending = saved;
+    if (FAILED_(hr)) return hr;
+    if (!b.set) return E_UNEXPECTED;   /* the locator found nothing for it */
+    if (b.sig == "\x01") {   /* rc/ig with a parameterized default interface */
+        std::vector<const WCHAR *> el;
+        for (auto &e : pd.el) el.push_back((const WCHAR *)e.c_str());
+        std::string d;
+        if (FAILED_(hr = elements_sig(c.loc, (UINT32)el.size(), el.data(), c.depth, d))) return hr;
+        out = pd.kind + "(" + pd.name + ";" + d + ")";
+        return S_OK;
+    }
+    if (!b.sig.compare(0, 7, "struct(")) {
+        out = b.sig;
+        for (auto &f : b.fields) {
+            const WCHAR *one = (const WCHAR *)f.c_str();
+            std::string fs;
+            if (FAILED_(hr = elements_sig(c.loc, 1, &one, c.depth, fs))) return hr;
+            out += ";" + fs;
+        }
+        out += ")";
+        return S_OK;
+    }
+    out = b.sig;
+    if (b.args) {   /* pinterface({piid};args...) */
+        for (UINT32 i = 0; i < b.args; i++) {
+            std::string a;
+            if (FAILED_(hr = type_sig(c, a))) return hr;
+            out += ";" + a;
+        }
+        out += ")";
+    }
+    return S_OK;
+}
+struct ParamExtra { std::string sig; };
+}
+
+static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR **el, const RoLocator *loc, GUID *iid, HANDLE *extra)
+{
+    if (extra) *extra = nullptr;
+    if (!iid) return E_INVALIDARG;
+    memset(iid, 0, sizeof *iid);
+    if (!n || !el || !loc) return E_INVALIDARG;
+    std::string sig;
+    HRESULT hr = elements_sig(loc, n, el, 0, sig);
+    if (FAILED_(hr)) return hr;
+    if (sig.compare(0, 11, "pinterface(")) return E_INVALIDARG;   /* only instances of parameterized types have such an IID */
+    static const unsigned char ns[16] = { 0x11, 0xf4, 0x7a, 0xd5, 0x7b, 0x73, 0x42, 0xc0, 0xab, 0xae, 0x87, 0x8b, 0x1e, 0x16, 0xad, 0xee };
+    unsigned char h[EVP_MAX_MD_SIZE];
+    std::string data((const char *)ns, sizeof ns);
+    data += sig;
+    if (!EVP_Digest(data.data(), data.size(), h, nullptr, EVP_sha1(), nullptr)) return E_OUTOFMEMORY;
+    iid->d1 = (DWORD)h[0] << 24 | (DWORD)h[1] << 16 | (DWORD)h[2] << 8 | h[3];
+    iid->d2 = (WORD)(h[4] << 8 | h[5]);
+    iid->d3 = (WORD)(((h[6] << 8 | h[7]) & 0x0FFF) | 0x5000);
+    memcpy(iid->d4, h + 8, 8);
+    iid->d4[0] = (unsigned char)((iid->d4[0] & 0x3F) | 0x80);
+    if (extra) *extra = (HANDLE) new ParamExtra{ sig };
+    return S_OK;
+}
+static WINAPI void tt_RoFreeParameterizedTypeExtra(HANDLE extra) { delete (ParamExtra *)extra; }
+static WINAPI const char *tt_RoParameterizedTypeExtraGetTypeSignature(HANDLE extra) { return extra ? ((ParamExtra *)extra)->sig.c_str() : nullptr; }
+
 TT_EXPORTS("kernel32", winrt, TT_X(RoGetActivationFactory), TT_X(RoActivateInstance), TT_X(RoOriginateLanguageException),
     TT_X(RoRegisterActivationFactories), TT_X(RoRevokeActivationFactories), TT_X(RoOriginateError), TT_X(RoOriginateErrorW),
     TT_X(RoTransformError), TT_X(RoTransformErrorW), TT_X(SetRestrictedErrorInfo), TT_X(GetRestrictedErrorInfo),
     TT_X(WindowsStringHasEmbeddedNull), TT_X(RoGetApartmentIdentifier), TT_X(RoRegisterForApartmentShutdown),
-    TT_X(RoUnregisterForApartmentShutdown))
+    TT_X(RoUnregisterForApartmentShutdown), TT_X(RoGetParameterizedTypeInstanceIID), TT_X(RoFreeParameterizedTypeExtra),
+    TT_X(RoParameterizedTypeExtraGetTypeSignature))
