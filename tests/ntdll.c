@@ -1406,6 +1406,8 @@ static void test_rtl_path(void)
         CHECK(SetCurrentDirectoryW(L"C:\\windows\\system32") && SetCurrentDirectoryW(L"Z:\\"));
         CHECK(GetFullPathNameW(L"C:foo", MAX_PATH, buf, NULL) == 6 && !wcscmp(buf, L"C:\\foo"));   /* no "=C:" */
         CHECK(crt_chdir("C:\\windows\\system32") == 0 && GetEnvironmentVariableW(L"=C:", cdb, MAX_PATH) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
+        char *(__cdecl *crt_getcwd)(char *, int) = (char *(__cdecl *)(char *, int))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "_getcwd");
+        CHECK(crt_getcwd && crt_getcwd(abuf, MAX_PATH) == abuf && !_stricmp(abuf, "C:\\windows\\system32"));   /* review 100 R5: SysWOW64 on i386 */
         CHECK(crt_chdir("Z:\\") == 0 && GetEnvironmentVariableW(L"=Z:", cdb, MAX_PATH) && !wcscmp(cdb, L"Z:\\"));
         CHECK(GetFullPathNameW(L"C:foo", MAX_PATH, buf, NULL) && !_wcsicmp(buf, L"C:\\windows\\system32\\foo"));
         CHECK(crt_chdir("C:\\no such dir") == -1 && GetEnvironmentVariableW(L"=C:", cdb, MAX_PATH) && !_wcsicmp(cdb, L"C:\\windows\\system32"));

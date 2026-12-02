@@ -81,7 +81,9 @@ static CDECL int u8_chdir(const char *p)
     }
     return r;
 }
-static CDECL char *u8_getcwd(char *b, int n) { char c[4096]; if (!getcwd(c, sizeof c)) return NULL; char *w = tt_unix_to_win(c); if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
+/* the Win32 current directory (GetCurrentDirectory's): a 32-bit process sees C:\windows\system32, not the SysWOW64
+ * redirection made of it (review 100 R5: a host getcwd, while "=C:" and GetCurrentDirectory said system32) */
+static CDECL char *u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) return NULL; if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
 /* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
 static CDECL int tt_remove(const char *p) { return u8_remove(tt::AU(p)); }
 static CDECL int tt_rename(const char *a, const char *b) { tt::AU x(a), y(b); return u8_rename(x, y); }
