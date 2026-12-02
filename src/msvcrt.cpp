@@ -61,9 +61,16 @@ static CDECL int tt__rmdir(const char *p) { char *u = tt_win_to_unix(tt::AU(p));
  * on Windows neither). (Review 100 F10: nothing set them, "D:foo" after leaving D: resolved to D:'s root.) */
 static CDECL int u8_chdir(const char *p)
 {
-    char *u = tt_win_to_unix(p);
-    int r = chdir(u);
-    free(u);
+    /* through SetCurrentDirectoryW: a 32-bit process keeps the Windows name (C:\windows\system32, not the SysWOW64
+     * that redirection makes of it). (Bug: a host chdir, so _getcwd and "=C:" named SysWOW64 there.) */
+    typedef BOOL (WINAPI *scd_t)(const WCHAR *);
+    static scd_t scd;
+    if (!__atomic_load_n(&scd, __ATOMIC_ACQUIRE)) __atomic_store_n(&scd, (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"), __ATOMIC_RELEASE);
+    if (!p) { errno = EINVAL; return -1; }
+    WCHAR *w = tt_u2w(p, -1);
+    int r = w && scd && scd(w) ? 0 : -1;
+    free(w);
+    if (r) errno = tt_get_last_error() == ERROR_ACCESS_DENIED ? EACCES : ENOENT;   /* (_dosmaperr) */
     if (r == 0) {
         char *w = tt_cwd_get();
         if (w && ((w[0] | 0x20) >= 'a' && (w[0] | 0x20) <= 'z') && w[1] == ':') {
