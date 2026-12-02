@@ -336,7 +336,144 @@ void register_product(Package *p)
         if (!p->prop(u"ARPSYSTEMCOMPONENT").empty()) reg_set_dword(r, key, u"SystemComponent", 1, view);
         if (!p->prop(u"ARPPRODUCTICON").empty()) reg_set_str(r, key, u"DisplayIcon", u"C:\\windows\\Installer\\" + pc + u"\\" + p->prop(u"ARPPRODUCTICON"), view);
     }
+    if (!p->transforms.empty()) {
+        /* transform files are cached with the product (maintenance applies them again) */
+        ustr cache = u"C:\\windows\\Installer\\" + pc + u"\\", list;
+        for (auto &t : split_semicolons(p->transforms)) {
+            ustr x = t;
+            if (t[0] != u':' && !(t.size() > cache.size() && ieq(t.substr(0, cache.size()), cache))) {
+                x = cache + t.substr(t.find_last_of(u'\\') + 1);
+                api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
+                api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(cache.substr(0, cache.size() - 1)), nullptr);
+                if (!api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(t), wc(x), FALSE)) x = t;
+            }
+            if (!list.empty()) list += u';';
+            list += x;
+        }
+        reg_set_str(root, pk, u"Transforms", list);
+    }
+    else reg_delete_value(root, pk, u"Transforms");
+    if (!p->patches_removed.empty()) unregister_patches(pc, m, p->patches_removed);
+    register_patches(p, m);
     p->log("RegisterProduct: %s (%s) registered %s", u8(pc).c_str(), u8(name).c_str(), m ? "per machine" : "per user");
+}
+
+/* ------------------------------------------------------------------ patch registration
+ * Products\<product>\Patches: "Patches" (REG_MULTI_SZ, squashed codes in order), <patch> = its transforms
+ * UserData\<sid>\Products\<product>\Patches: "AllPatches", <patch>\ State, Uninstallable, Installed, DisplayName, ...
+ * UserData\<sid>\Patches\<patch>: LocalPackage (the cached .msp)
+ * Classes\Installer\Patches\<patch> (per user: Software\Microsoft\Installer\Patches): SourceList */
+static ustr patches_key(bool machine) { return machine ? ustr(u"Software\\Classes\\Installer\\Patches\\") : ustr(u"Software\\Microsoft\\Installer\\Patches\\"); }
+static std::vector<ustr> multi_sz(const ustr &v)
+{
+    std::vector<ustr> out;
+    size_t a = 0;
+    while (a < v.size()) { size_t b = v.find(u'\0', a); if (b == ustr::npos) b = v.size(); if (b > a) out.push_back(v.substr(a, b - a)); a = b + 1; }
+    return out;
+}
+static void set_multi_sz(HKEY_ root, const ustr &key, const ustr &name, const std::vector<ustr> &list)
+{
+    ustr d;
+    for (auto &x : list) { d += x; d += u'\0'; }
+    d += u'\0';
+    reg_set(root, key, name, 7, d.data(), (DWORD)d.size() * 2);
+}
+static std::vector<ustr> registered_patch_list(bool m, const ustr &sq)
+{
+    ustr v;
+    reg_get_str(root_of(m), products_key(m) + sq + u"\\Patches", u"Patches", v);
+    return multi_sz(v);
+}
+ustr product_transforms(const ustr &code)
+{
+    bool m;
+    ustr v;
+    if (product_registered(code, &m)) reg_get_str(root_of(m), products_key(m) + squash_guid(code), u"Transforms", v);
+    return v;
+}
+std::vector<std::pair<ustr, ustr>> product_patches(const ustr &code)
+{
+    std::vector<std::pair<ustr, ustr>> out;
+    bool m;
+    if (!product_registered(code, &m)) return out;
+    for (auto &sp : registered_patch_list(m, squash_guid(code))) {
+        ustr local;
+        reg_get_str(root_of(m), userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
+        if (!local.empty()) out.push_back({ unsquash_guid(sp), local });
+    }
+    return out;
+}
+void register_patches(Package *p, bool m)
+{
+    ustr sq = squash_guid(p->prop(u"ProductCode"));
+    HKEY_ root = root_of(m);
+    ustr pk = products_key(m) + sq + u"\\Patches", ud = userdata(m) + u"Products\\" + sq + u"\\Patches";
+    std::vector<ustr> list = registered_patch_list(m, sq);
+    time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+    char date[16]; snprintf(date, sizeof date, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    for (auto &pi : p->patches) {
+        if (pi.registered) continue;
+        ustr sp = squash_guid(pi.code);
+        if (sp.empty()) continue;
+        /* the cached patch package (one per patch, shared by the products it is applied to) */
+        ustr local;
+        reg_get_str(root, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
+        if (local.empty()) {
+            char n[32];
+            snprintf(n, sizeof n, "%08x.msp", (unsigned)(time(nullptr) ^ (getpid() << 16) ^ (uintptr_t)&pi ^ std::hash<std::u16string>()(sp)));
+            local = u"C:\\windows\\Installer\\" + S(n);
+            api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
+            if (!api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(pi.source), wc(local), FALSE)) {
+                p->log("Patch %s: cannot cache %s", u8(pi.code).c_str(), u8(pi.source).c_str());
+                continue;
+            }
+            reg_set_str(root, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
+        }
+        pi.local = local;
+        reg_set_str(root, pk, sp, pi.transforms);
+        reg_set_dword(root, ud + u"\\" + sp, u"State", pi.state);
+        reg_set_dword(root, ud + u"\\" + sp, u"Uninstallable", pi.uninstallable);
+        reg_set_dword(root, ud + u"\\" + sp, u"LUAEnabled", 0);
+        reg_set_dword(root, ud + u"\\" + sp, u"PatchType", 0);
+        reg_set_str(root, ud + u"\\" + sp, u"Installed", S(date));
+        reg_set_str(root, ud + u"\\" + sp, u"DisplayName", pi.display_name);
+        reg_set_str(root, ud + u"\\" + sp, u"MoreInfoURL", pi.more_info);
+        size_t s = pi.source.find_last_of(u'\\');
+        reg_set_str(root, patches_key(m) + sp + u"\\SourceList", u"PackageName", s == ustr::npos ? pi.source : pi.source.substr(s + 1));
+        reg_set_str(root, patches_key(m) + sp + u"\\SourceList", u"LastUsedSource", u"n;1;" + (s == ustr::npos ? ustr() : pi.source.substr(0, s + 1)));
+        if (std::find(list.begin(), list.end(), sp) == list.end()) list.push_back(sp);
+        pi.registered = true;
+        p->log("RegisterPatch: %s cached as %s", u8(pi.code).c_str(), u8(local).c_str());
+    }
+    if (list.empty()) return;
+    set_multi_sz(root, pk, u"Patches", list);
+    set_multi_sz(root, ud, u"AllPatches", list);
+}
+/* the patches of a product go (all, or those listed); the cached package goes with the last product using it */
+void unregister_patches(const ustr &product, bool m, const std::vector<ustr> &only)
+{
+    ustr sq = squash_guid(product);
+    HKEY_ root = root_of(m);
+    ustr pk = products_key(m) + sq + u"\\Patches", ud = userdata(m) + u"Products\\" + sq + u"\\Patches";
+    std::vector<ustr> list = registered_patch_list(m, sq), keep;
+    for (auto &sp : list) {
+        bool go = only.empty();
+        for (auto &o : only) if (squash_guid(o) == sp) go = true;
+        if (!go) { keep.push_back(sp); continue; }
+        reg_delete_value(root, pk, sp);
+        reg_delete_tree(root, ud + u"\\" + sp);
+        bool used = false;
+        for (auto &k : reg_subkeys(root, userdata(m) + u"Products"))
+            if (k != sq && reg_key_exists(root, userdata(m) + u"Products\\" + k + u"\\Patches\\" + sp)) used = true;
+        if (used) continue;
+        ustr local;
+        reg_get_str(root, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
+        if (!local.empty()) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+        reg_delete_tree(root, userdata(m) + u"Patches\\" + sp);
+        reg_delete_tree(root, patches_key(m) + sp);
+    }
+    if (keep.empty()) { reg_delete_tree(root, pk); reg_delete_tree(root, ud); }
+    else { set_multi_sz(root, pk, u"Patches", keep); set_multi_sz(root, ud, u"AllPatches", keep); }
 }
 
 void unregister_product(Package *p)
@@ -346,6 +483,7 @@ void unregister_product(Package *p)
     if (sq.empty() || !product_registered(pc, &m)) return;
     HKEY_ root = root_of(m);
     ustr local = product_local_package(pc);
+    unregister_patches(pc, m);
     reg_delete_tree(root, products_key(m) + sq);
     reg_delete_tree(root, features_key(m) + sq);
     reg_delete_tree(root, userdata(m) + u"Products\\" + sq);
@@ -876,40 +1014,356 @@ static WINAPI UINT tt_MsiSourceListAddMediaDiskW(const WCHAR *code, const WCHAR 
 static WINAPI UINT tt_MsiSourceListSetInfoW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts, const WCHAR *prop, const WCHAR *val) { return known_product(code); }
 static WINAPI UINT tt_MsiSourceListClearAllW(const WCHAR *code, const WCHAR *user, DWORD r) { return known_product(code); }
 struct PATCHSEQ_ { const WCHAR *data; int type; DWORD order; UINT status; };
+struct PATCHSEQA_ { const char *data; int type; DWORD order; UINT status; };
+
+static ustr win_full_path(const ustr &p)
+{
+    WCHAR b[1024];
+    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(wc(p), 1024, b, nullptr);
+    return n && n < 1024 ? wz(b) : p;
+}
+static bool win_file_exists(const ustr &p)
+{
+    std::string u = unix_path(p);
+    struct stat st;
+    return !u.empty() && !stat(u.c_str(), &st) && S_ISREG(st.st_mode);
+}
+static ustr quoted(const ustr &v) { ustr q = u"\""; for (char16_t c : v) { if (c == u'"') q += u"\"\""; else q += c; } return q + u"\""; }
+
+/* MsiDetermineApplicablePatches / MsiDeterminePatchSequence: the patches (files) that apply to the target, in
+ * the order to apply them: by MsiPatchSequence where two patches are of one family, else as given */
+static void determine_sequence(Database *target, DWORD n, std::vector<ustr> data, std::vector<int> types, DWORD *order, UINT *status)
+{
+    struct Item { DWORD i; std::vector<std::pair<ustr, ustr>> seq; };
+    std::vector<Item> ok;
+    for (DWORD i = 0; i < n; i++) {
+        order[i] = (DWORD)-1;
+        if (types[i] != 0) { status[i] = E_PATCH_PACKAGE_UNSUPPORTED; continue; }   /* XML patch data: not supported */
+        PatchFile pf;
+        UINT r = patch_open(win_full_path(data[i]), pf);
+        if (r) { status[i] = r; continue; }
+        if (!patch_applicable(target, pf)) { status[i] = E_PATCH_TARGET_NOT_FOUND; continue; }
+        status[i] = ERROR_SUCCESS;
+        ok.push_back({ i, patch_sequence(pf) });
+    }
+    /* insertion: a patch goes before the first one of its family with a higher sequence */
+    std::vector<Item> out;
+    for (auto &it : ok) {
+        size_t at = out.size();
+        for (size_t k = 0; k < out.size() && at == out.size(); k++)
+            for (auto &a : it.seq) for (auto &b : out[k].seq) if (a.first == b.first && version_less(a.second, b.second)) at = k;
+        out.insert(out.begin() + at, it);
+    }
+    for (size_t k = 0; k < out.size(); k++) order[out[k].i] = (DWORD)k;
+}
+static UINT determine_applicable(const ustr &pkg, DWORD n, std::vector<ustr> data, std::vector<int> types, DWORD *order, UINT *status)
+{
+    Ptr<Database> db(new Database());
+    if (db->open(win_full_path(pkg), 0, ustr()) || !memcmp(db->clsid, CLSID_MSI_PATCH, 16) || !memcmp(db->clsid, CLSID_MSI_TRANSFORM, 16))
+        return E_INSTALL_PACKAGE_OPEN_FAILED;
+    tt::ScopedLock l(db->lock);
+    determine_sequence(db.get(), n, data, types, order, status);
+    return ERROR_SUCCESS;
+}
 static WINAPI UINT tt_MsiDetermineApplicablePatchesW(const WCHAR *pkg, DWORD n, PATCHSEQ_ *info)
 {
-    if (!pkg || !n || !info) return ERROR_INVALID_PARAMETER;
-    for (DWORD i = 0; i < n; i++) { info[i].order = (DWORD)-1; info[i].status = 1642; /* ERROR_PATCH_TARGET_NOT_FOUND */ }
-    return ERROR_SUCCESS;
+    if (!pkg || !*pkg || !n || !info) return ERROR_INVALID_PARAMETER;
+    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
+    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(wz(info[i].data)); t.push_back(info[i].type); }
+    UINT r = determine_applicable(wz(pkg), n, d, t, o.data(), st.data());
+    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    return r;
+}
+static WINAPI UINT tt_MsiDetermineApplicablePatchesA(const char *pkg, DWORD n, PATCHSEQA_ *info)
+{
+    if (!pkg || !*pkg || !n || !info) return ERROR_INVALID_PARAMETER;
+    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
+    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(ansi_to_u16(info[i].data)); t.push_back(info[i].type); }
+    UINT r = determine_applicable(ansi_to_u16(pkg), n, d, t, o.data(), st.data());
+    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    return r;
+}
+static bool valid_context(int ctx) { return ctx == 1 || ctx == 2 || ctx == 4; }
+static UINT determine_sequence_product(const ustr &code, const ustr *sid, int ctx, DWORD n, std::vector<ustr> d, std::vector<int> t, DWORD *o, UINT *st)
+{
+    if (!valid_guid(code) || !valid_context(ctx) || (ctx == 4 && sid)) return ERROR_INVALID_PARAMETER;
+    bool m;
+    if (!product_registered(code, &m) || m != (ctx == 4)) return E_UNKNOWN_PRODUCT;
+    return determine_applicable(product_local_package(code), n, d, t, o, st);
 }
 static WINAPI UINT tt_MsiDeterminePatchSequenceW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD n, PATCHSEQ_ *info)
 {
     if (!code || !n || !info) return ERROR_INVALID_PARAMETER;
-    UINT r = known_product(code);
-    if (r) return r;
-    for (DWORD i = 0; i < n; i++) { info[i].order = (DWORD)-1; info[i].status = 1642; }
+    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
+    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(wz(info[i].data)); t.push_back(info[i].type); }
+    ustr s = wz(sid);
+    UINT r = determine_sequence_product(wz(code), sid ? &s : nullptr, ctx, n, d, t, o.data(), st.data());
+    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    return r;
+}
+static WINAPI UINT tt_MsiDeterminePatchSequenceA(const char *code, const char *sid, int ctx, DWORD n, PATCHSEQA_ *info)
+{
+    if (!code || !n || !info) return ERROR_INVALID_PARAMETER;
+    std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
+    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(ansi_to_u16(info[i].data)); t.push_back(info[i].type); }
+    ustr s = ansi_to_u16(sid);
+    UINT r = determine_sequence_product(ansi_to_u16(code), sid ? &s : nullptr, ctx, n, d, t, o.data(), st.data());
+    if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
+    return r;
+}
+
+/* MsiGetPatchInfoEx: INSTALLPROPERTY_* of a patch applied to a product in a context */
+static UINT patch_info_ex(const ustr &patch, const ustr &code, const ustr *sid, int ctx, const ustr &prop, ustr &v)
+{
+    if (!valid_guid(code) || !valid_guid(patch)) return ERROR_INVALID_PARAMETER;
+    if (!valid_context(ctx) || (ctx == 4 && sid) || (sid && ieq(*sid, u"S-1-5-18"))) return ERROR_INVALID_PARAMETER;
+    bool m = ctx == 4;
+    ustr sq = squash_guid(code), sp = squash_guid(patch);
+    if (!reg_key_exists(root_of(m), props_key(m, sq))) return E_UNKNOWN_PRODUCT;
+    ustr key = userdata(m) + u"Products\\" + sq + u"\\Patches\\" + sp;
+    if (!reg_key_exists(root_of(m), key)) return E_UNKNOWN_PATCH;
+    if (prop == u"Transforms") reg_get_str(root_of(m), products_key(m) + sq + u"\\Patches", sp, v);
+    else if (prop == u"LocalPackage") reg_get_str(root_of(m), userdata(m) + u"Patches\\" + sp, ctx == 1 ? u"ManagedLocalPackage" : u"LocalPackage", v);
+    else if (prop == u"InstallDate") reg_get_str(root_of(m), key, u"Installed", v);
+    else if (prop == u"Uninstallable" || prop == u"State" || prop == u"DisplayName" || prop == u"MoreInfoURL") reg_get_str(root_of(m), key, prop, v);
+    else return E_UNKNOWN_PROPERTY;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetPatchInfoExW(const WCHAR *patch, const WCHAR *code, const WCHAR *sid, int ctx, const WCHAR *prop, WCHAR *buf, DWORD *len)
 {
-    if (!patch || !code || !prop) return ERROR_INVALID_PARAMETER;
-    UINT r = known_product(code);
-    return r ? r : E_UNKNOWN_PATCH;
+    if (!patch || !code || !prop || (buf && !len)) return ERROR_INVALID_PARAMETER;
+    ustr v, s = wz(sid);
+    UINT r = patch_info_ex(wz(patch), wz(code), sid ? &s : nullptr, ctx, wz(prop), v);
+    return r ? r : copy_out_w(v, buf, len);
+}
+static WINAPI UINT tt_MsiGetPatchInfoExA(const char *patch, const char *code, const char *sid, int ctx, const char *prop, char *buf, DWORD *len)
+{
+    if (!patch || !code || !prop || (buf && !len)) return ERROR_INVALID_PARAMETER;
+    ustr v, s = ansi_to_u16(sid);
+    UINT r = patch_info_ex(ansi_to_u16(patch), ansi_to_u16(code), sid ? &s : nullptr, ctx, ansi_to_u16(prop), v);
+    return r ? r : copy_out_a(v, buf, len);
+}
+/* MsiGetPatchInfo: the LocalPackage of a patch applied to any product */
+static UINT patch_info(const ustr &patch, const ustr &attr, ustr &v)
+{
+    if (attr != u"LocalPackage") return E_UNKNOWN_PROPERTY;
+    for (auto &pr : all_products())
+        if (!patch_info_ex(patch, pr.first, nullptr, pr.second ? 4 : 2, attr, v)) return ERROR_SUCCESS;
+    return E_UNKNOWN_PRODUCT;
+}
+static WINAPI UINT tt_MsiGetPatchInfoW(const WCHAR *patch, const WCHAR *attr, WCHAR *buf, DWORD *len)
+{
+    if (!patch || !attr || (buf && !len)) return ERROR_INVALID_PARAMETER;
+    ustr v;
+    UINT r = patch_info(wz(patch), wz(attr), v);
+    return r ? r : copy_out_w(v, buf, len);
+}
+static WINAPI UINT tt_MsiGetPatchInfoA(const char *patch, const char *attr, char *buf, DWORD *len)
+{
+    if (!patch || !attr || (buf && !len)) return ERROR_INVALID_PARAMETER;
+    ustr v;
+    UINT r = patch_info(ansi_to_u16(patch), ansi_to_u16(attr), v);
+    return r ? r : copy_out_a(v, buf, len);
+}
+
+/* MsiEnumPatchesEx: (patch, product, context) of the products asked for */
+struct PatchRef { ustr patch, product; int ctx; };
+static UINT enum_patches_ex(const ustr *code, const ustr *sid, DWORD ctx, DWORD filter, DWORD idx, PatchRef &out)
+{
+    if (code && !valid_guid(*code)) return ERROR_INVALID_PARAMETER;
+    if (!ctx || ctx > 7 || ((ctx & 4) && sid) || (sid && ieq(*sid, u"S-1-5-18"))) return ERROR_INVALID_PARAMETER;
+    if (!filter || filter > 15) return ERROR_INVALID_PARAMETER;
+    std::vector<PatchRef> all;
+    for (auto &pr : all_products()) {
+        if (code && !ieq(pr.first, *code)) continue;
+        int c = pr.second ? 4 : 2;
+        if (!(ctx & c)) continue;
+        ustr sq = squash_guid(pr.first);
+        for (auto &sp : registered_patch_list(pr.second, sq)) {
+            ustr st;
+            reg_get_str(root_of(pr.second), userdata(pr.second) + u"Products\\" + sq + u"\\Patches\\" + sp, u"State", st);
+            int state = 1;
+            stoi_strict(st, state);
+            if (!(state & (int)filter)) continue;
+            all.push_back({ unsquash_guid(sp), pr.first, c });
+        }
+    }
+    if (idx >= all.size()) return ERROR_NO_MORE_ITEMS;
+    out = all[idx];
+    return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumPatchesExW(const WCHAR *code, const WCHAR *sid, DWORD ctx, DWORD filter, DWORD idx, WCHAR *patch, WCHAR *target, int *octx, WCHAR *osid, DWORD *sidlen)
 {
-    if (code && !valid_guid(wz(code))) return ERROR_INVALID_PARAMETER;
-    return ERROR_NO_MORE_ITEMS;
+    if (osid && !sidlen) return ERROR_INVALID_PARAMETER;
+    ustr c = wz(code), s = wz(sid);
+    PatchRef pr;
+    UINT r = enum_patches_ex(code ? &c : nullptr, sid ? &s : nullptr, ctx, filter, idx, pr);
+    if (r) return r;
+    if (patch) memcpy(patch, pr.patch.c_str(), 39 * 2);
+    if (target) memcpy(target, pr.product.c_str(), 39 * 2);
+    if (octx) *octx = pr.ctx;
+    if (sidlen) return copy_out_w(pr.ctx == 4 ? ustr() : user_sid(), osid, sidlen);
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD ctx, DWORD filter, DWORD idx, char *patch, char *target, int *octx, char *osid, DWORD *sidlen)
+{
+    if (osid && !sidlen) return ERROR_INVALID_PARAMETER;
+    ustr c = ansi_to_u16(code), s = ansi_to_u16(sid);
+    PatchRef pr;
+    UINT r = enum_patches_ex(code ? &c : nullptr, sid ? &s : nullptr, ctx, filter, idx, pr);
+    if (r) return r;
+    if (patch) memcpy(patch, u8(pr.patch).c_str(), 39);
+    if (target) memcpy(target, u8(pr.product).c_str(), 39);
+    if (octx) *octx = pr.ctx;
+    if (sidlen) return copy_out_a(pr.ctx == 4 ? ustr() : user_sid(), osid, sidlen);
+    return ERROR_SUCCESS;
+}
+/* MsiEnumPatches: the applied patches of a product and their transforms */
+static UINT enum_patches(const ustr &code, DWORD idx, ustr &patch, ustr &transforms)
+{
+    if (!valid_guid(code)) return ERROR_INVALID_PARAMETER;
+    bool m;
+    if (!product_registered(code, &m)) return E_UNKNOWN_PRODUCT;
+    std::vector<ustr> list = registered_patch_list(m, squash_guid(code));
+    if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
+    patch = unsquash_guid(list[idx]);
+    reg_get_str(root_of(m), products_key(m) + squash_guid(code) + u"\\Patches", list[idx], transforms);
+    return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumPatchesW(const WCHAR *code, DWORD idx, WCHAR *patch, WCHAR *transforms, DWORD *len)
 {
-    UINT r = known_product(code);
-    return r ? r : ERROR_NO_MORE_ITEMS;
+    if (!code || !patch || !transforms || !len) return ERROR_INVALID_PARAMETER;
+    ustr p, t;
+    UINT r = enum_patches(wz(code), idx, p, t);
+    if (r) return r;
+    memcpy(patch, p.c_str(), 39 * 2);
+    return copy_out_w(t, transforms, len);
 }
-static WINAPI UINT tt_MsiApplyPatchW(const WCHAR *patch, const WCHAR *src, int type, const WCHAR *cl)
+static WINAPI UINT tt_MsiEnumPatchesA(const char *code, DWORD idx, char *patch, char *transforms, DWORD *len)
 {
-    TT_FIXME("msi: patches (.msp) are not supported yet\n");
-    return 1636;   /* ERROR_PATCH_PACKAGE_INVALID */
+    if (!code || !patch || !transforms || !len) return ERROR_INVALID_PARAMETER;
+    ustr p, t;
+    UINT r = enum_patches(ansi_to_u16(code), idx, p, t);
+    if (r) return r;
+    memcpy(patch, u8(p).c_str(), 39);
+    return copy_out_a(t, transforms, len);
+}
+
+/* apply patch files to the installed products they target (product: only that one) */
+static UINT apply_patches(const std::vector<ustr> &paths, const ustr *product, const ustr &cl)
+{
+    std::vector<PatchFile> pfs(paths.size());
+    for (size_t i = 0; i < paths.size(); i++) if (UINT r = patch_open(paths[i], pfs[i])) return r;
+    std::vector<ustr> products;
+    if (product) products.push_back(*product);
+    else
+        for (auto &pf : pfs) for (auto &t : pf.targets)
+            if (valid_guid(t) && product_registered(t) && std::find_if(products.begin(), products.end(), [&](const ustr &x) { return ieq(x, t); }) == products.end()) products.push_back(t);
+    if (products.empty()) return E_PATCH_TARGET_NOT_FOUND;
+    UINT last = E_PATCH_TARGET_NOT_FOUND;
+    bool any = false;
+    for (auto &pc : products) {
+        ustr pkg = product_local_package(pc);
+        if (pkg.empty()) { last = E_UNKNOWN_PRODUCT; continue; }
+        ustr list;
+        for (auto &pf : pfs)
+            for (auto &t : pf.targets) if (ieq(t, pc)) { if (!list.empty()) list += u';'; list += pf.path; break; }
+        if (list.empty()) continue;
+        UINT r = install_package(pkg, cl + u" PATCH=" + quoted(list));
+        if (r == ERROR_SUCCESS || r == E_SUCCESS_REBOOT_REQUIRED) { any = true; last = r; } else if (!any) last = r;
+    }
+    return last;
+}
+static UINT apply_patch_api(const ustr *patch, const ustr *pkg, int type, const ustr &cl)
+{
+    if (!patch || patch->empty()) return ERROR_INVALID_PARAMETER;
+    if (type == 1) {   /* INSTALLTYPE_NETWORK_IMAGE: patching an administrative image */
+        TT_FIXME("msi: patching administrative images is not supported\n");
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+    if (type != 0 && type != 2) return ERROR_INVALID_PARAMETER;
+    if (type == 2 && (!pkg || !valid_guid(*pkg))) return ERROR_INVALID_PARAMETER;
+    if (type == 2 && !product_registered(*pkg)) return E_UNKNOWN_PRODUCT;
+    return apply_patches({ win_full_path(*patch) }, type == 2 ? pkg : nullptr, cl);
+}
+static WINAPI UINT tt_MsiApplyPatchW(const WCHAR *patch, const WCHAR *pkg, int type, const WCHAR *cl)
+{
+    ustr p = wz(patch), k = wz(pkg);
+    return apply_patch_api(patch ? &p : nullptr, pkg ? &k : nullptr, type, wz(cl));
+}
+static WINAPI UINT tt_MsiApplyPatchA(const char *patch, const char *pkg, int type, const char *cl)
+{
+    ustr p = ansi_to_u16(patch), k = ansi_to_u16(pkg);
+    return apply_patch_api(patch ? &p : nullptr, pkg ? &k : nullptr, type, ansi_to_u16(cl));
+}
+/* MsiApplyMultiplePatches: "a.msp;b.msp" (as Windows: an empty name is ERROR_PATH_NOT_FOUND, a blank one
+ * ERROR_PATCH_PACKAGE_OPEN_FAILED, a missing file ERROR_FILE_NOT_FOUND) */
+static UINT apply_multiple(const ustr *list, const ustr *product, const ustr &props)
+{
+    if (!list || list->empty()) return ERROR_INVALID_PARAMETER;
+    if (product && !valid_guid(*product)) return ERROR_INVALID_PARAMETER;
+    std::vector<ustr> paths;
+    size_t a = 0;
+    while (a <= list->size()) {
+        size_t b = list->find(u';', a);
+        if (b == ustr::npos) b = list->size();
+        ustr x = list->substr(a, b - a);
+        if (x.empty()) { if (b < list->size() || paths.empty()) return ERROR_PATH_NOT_FOUND; break; }
+        while (!x.empty() && x[0] == u' ') x.erase(0, 1);
+        while (!x.empty() && x.back() == u' ') x.pop_back();
+        if (x.empty()) return E_PATCH_PACKAGE_OPEN_FAILED;
+        ustr full = win_full_path(x);
+        if (!win_file_exists(full)) return ERROR_FILE_NOT_FOUND;
+        paths.push_back(full);
+        a = b + 1;
+    }
+    if (product && !product_registered(*product)) return E_UNKNOWN_PRODUCT;
+    return apply_patches(paths, product, props);
+}
+static WINAPI UINT tt_MsiApplyMultiplePatchesW(const WCHAR *list, const WCHAR *product, const WCHAR *props)
+{
+    ustr l = wz(list), p = wz(product);
+    return apply_multiple(list ? &l : nullptr, product ? &p : nullptr, wz(props));
+}
+static WINAPI UINT tt_MsiApplyMultiplePatchesA(const char *list, const char *product, const char *props)
+{
+    ustr l = ansi_to_u16(list), p = ansi_to_u16(product);
+    return apply_multiple(list ? &l : nullptr, product ? &p : nullptr, ansi_to_u16(props));
+}
+/* MsiRemovePatches: patch codes or patch files, from one product (INSTALLTYPE_SINGLE_INSTANCE) */
+static UINT remove_patches(const ustr *list, const ustr *product, int type, const ustr &props)
+{
+    if (!list || list->empty() || !product || !valid_guid(*product) || type != 2) return ERROR_INVALID_PARAMETER;
+    bool m;
+    if (!product_registered(*product, &m)) return E_UNKNOWN_PRODUCT;
+    ustr sq = squash_guid(*product), codes;
+    std::vector<ustr> reg = registered_patch_list(m, sq);
+    for (ustr x : split_semicolons(*list)) {
+        if (!valid_guid(x)) {
+            PatchFile pf;
+            if (UINT r = patch_open(win_full_path(x), pf)) return r;
+            x = pf.code;
+        }
+        ustr sp = squash_guid(x);
+        if (std::find(reg.begin(), reg.end(), sp) == reg.end()) return E_UNKNOWN_PATCH;
+        ustr un;
+        reg_get_str(root_of(m), userdata(m) + u"Products\\" + sq + u"\\Patches\\" + sp, u"Uninstallable", un);
+        if (un != u"1") return E_PATCH_REMOVAL_DISALLOWED;
+        if (!codes.empty()) codes += u';';
+        codes += x;
+    }
+    if (codes.empty()) return ERROR_INVALID_PARAMETER;
+    return install_package(product_local_package(*product), props + u" MSIPATCHREMOVE=" + quoted(codes) + u" REINSTALL=ALL");
+}
+static WINAPI UINT tt_MsiRemovePatchesW(const WCHAR *list, const WCHAR *product, int type, const WCHAR *props)
+{
+    ustr l = wz(list), p = wz(product);
+    return remove_patches(list ? &l : nullptr, product ? &p : nullptr, type, wz(props));
+}
+static WINAPI UINT tt_MsiRemovePatchesA(const char *list, const char *product, int type, const char *props)
+{
+    ustr l = ansi_to_u16(list), p = ansi_to_u16(product);
+    return remove_patches(list ? &l : nullptr, product ? &p : nullptr, type, ansi_to_u16(props));
 }
 static WINAPI UINT tt_MsiGetShortcutTargetW(const WCHAR *lnk, WCHAR *product, WCHAR *feature, WCHAR *comp)
 {
@@ -935,8 +1389,11 @@ TT_EXPORTS("msi", msi_product,
     TT_X(MsiIsProductElevatedW), TT_X(MsiGetUserInfoW), TT_X(MsiGetFileVersionW), TT_X(MsiGetFileVersionA), TT_X(MsiGetFileHashW), TT_X(MsiGetFileHashA),
     TT_X(MsiVerifyPackageW), TT_X(MsiVerifyPackageA),
     TT_X(MsiSourceListAddSourceExW), TT_X(MsiSourceListAddSourceW), TT_X(MsiSourceListAddMediaDiskW), TT_X(MsiSourceListSetInfoW), TT_X(MsiSourceListClearAllW),
-    TT_X(MsiDetermineApplicablePatchesW), TT_X(MsiDeterminePatchSequenceW), TT_X(MsiGetPatchInfoExW), TT_X(MsiEnumPatchesExW), TT_X(MsiEnumPatchesW),
-    TT_X(MsiApplyPatchW), TT_X(MsiGetShortcutTargetW), { "DllGetVersion", (void *)tt_DllGetVersion_msi })
+    TT_X(MsiDetermineApplicablePatchesW), TT_X(MsiDetermineApplicablePatchesA), TT_X(MsiDeterminePatchSequenceW), TT_X(MsiDeterminePatchSequenceA),
+    TT_X(MsiGetPatchInfoExW), TT_X(MsiGetPatchInfoExA), TT_X(MsiGetPatchInfoW), TT_X(MsiGetPatchInfoA),
+    TT_X(MsiEnumPatchesExW), TT_X(MsiEnumPatchesExA), TT_X(MsiEnumPatchesW), TT_X(MsiEnumPatchesA),
+    TT_X(MsiApplyPatchW), TT_X(MsiApplyPatchA), TT_X(MsiApplyMultiplePatchesW), TT_X(MsiApplyMultiplePatchesA),
+    TT_X(MsiRemovePatchesW), TT_X(MsiRemovePatchesA), TT_X(MsiGetShortcutTargetW), { "DllGetVersion", (void *)tt_DllGetVersion_msi })
 
 /* ------------------------------------------------------------------ msiexec.exe */
 
@@ -945,7 +1402,9 @@ static void msiexec_usage()
     fprintf(stderr, "Windows Installer (Titania)\n"
         "msiexec /i <package> [/qn|/qb|/passive] [/norestart] [/l*v <log>] [PROPERTY=value ...]   install\n"
         "msiexec /x <package|ProductCode> [...]                                                  remove\n"
-        "msiexec /f[pecdamusv] <package|ProductCode>                                             repair\n");
+        "msiexec /f[pecdamusv] <package|ProductCode>                                             repair\n"
+        "msiexec /p <patch.msp> | /update <a.msp;b.msp> [PROPERTY=value ...]                     apply patches\n"
+        "msiexec /uninstall <PatchCode|patch.msp> /package <ProductCode|package>                 remove a patch\n");
 }
 
 /* split a command line the way msiexec does (quotes group, "" inside quotes is a quote) */
@@ -986,8 +1445,8 @@ int tt_msiexec_main(void)
         unsigned long rd = strtoul(u8(args[1]).c_str(), nullptr, 16), wr = strtoul(u8(args[2]).c_str(), nullptr, 16);
         return ca_server_main((void *)(uintptr_t)rd, (void *)(uintptr_t)wr);
     }
-    enum { NONE, INSTALL, REMOVE, REPAIR } mode = NONE;
-    ustr package, props, repair = u"omus";
+    enum { NONE, INSTALL, REMOVE, REPAIR, PATCH, UPDATE, UNPATCH } mode = NONE;
+    ustr package, props, repair = u"omus", patches;
     int ui_level = 5;   /* full UI: basic progress here */
     bool norestart = false;
     for (size_t i = 0; i < args.size(); i++) {
@@ -995,8 +1454,12 @@ int tt_msiexec_main(void)
         if (a.size() > 1 && (a[0] == u'/' || a[0] == u'-') && a.find(u'=') == ustr::npos) {
             ustr o = upper(a.substr(1));
             auto next = [&]() { return i + 1 < args.size() ? args[++i] : ustr(); };
-            if (o == u"I" || o == u"PACKAGE") { mode = INSTALL; package = next(); }
-            else if (o == u"X" || o == u"UNINSTALL") { mode = REMOVE; package = next(); }
+            if (o == u"PACKAGE" && mode == REMOVE && !patches.empty()) { mode = UNPATCH; package = next(); }   /* /uninstall PATCH /package PRODUCT */
+            else if (o == u"I" || o == u"PACKAGE") { mode = INSTALL; package = next(); }
+            else if (o == u"UNINSTALL") { mode = REMOVE; package = next(); patches = package; }
+            else if (o == u"X") { mode = REMOVE; package = next(); }
+            else if (o == u"P") { mode = PATCH; patches = next(); package = patches; }
+            else if (o == u"UPDATE") { mode = UPDATE; patches = next(); package = patches; }
             else if (o[0] == u'F') { mode = REPAIR; if (o.size() > 1) { repair.clear(); for (size_t k = 1; k < o.size(); k++) repair += (char16_t)(o[k] | 0x20); } package = next(); }
             else if (o == u"QN" || o == u"Q" || o == u"QUIET" || o == u"QN+" || o == u"QN-") ui_level = 2;
             else if (o.compare(0, 2, u"QB") == 0 || o == u"PASSIVE") ui_level = 3;
@@ -1010,7 +1473,7 @@ int tt_msiexec_main(void)
             }
             else if (o == u"T") { ustr t = next(); props += u" TRANSFORMS=\"" + t + u"\""; }
             else if (o == u"?" || o == u"H" || o == u"HELP") { msiexec_usage(); return 0; }
-            else if (o == u"A" || o == u"J" || o == u"JU" || o == u"JM" || o == u"P" || o == u"UPDATE" || o == u"Y" || o == u"Z") {
+            else if (o == u"A" || o == u"J" || o == u"JU" || o == u"JM" || o == u"Y" || o == u"Z") {
                 fprintf(stderr, "msiexec: option %s is not supported\n", u8(a).c_str());
                 return (int)E_INVALID_COMMAND_LINE;
             }
@@ -1030,7 +1493,21 @@ int tt_msiexec_main(void)
     if (norestart) props += u" REBOOT=ReallySuppress";
     package = package_arg(package);
     UINT r;
-    if (mode == INSTALL) {
+    if (mode == PATCH || mode == UPDATE) {
+        if (ui_level > 2) fprintf(stderr, "msiexec: applying %s\n", u8(patches).c_str());
+        if (mode == PATCH) { ustr pp = package_arg(patches); r = apply_patch_api(&pp, nullptr, 0, props); }
+        else r = apply_multiple(&patches, nullptr, props);
+    } else if (mode == UNPATCH) {
+        ustr pc = package;
+        if (!valid_guid(pc)) {
+            Ptr<Database> db(new Database());
+            std::vector<Ptr<Record>> rows;
+            pc.clear();
+            if (!db->open(package_arg(package), 0, ustr()) && !db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", nullptr, &rows) && !rows.empty()) pc = rows[0]->str(1);
+        }
+        if (ui_level > 2) fprintf(stderr, "msiexec: removing %s from %s\n", u8(patches).c_str(), u8(pc).c_str());
+        r = remove_patches(&patches, &pc, 2, props);
+    } else if (mode == INSTALL) {
         if (ui_level > 2) fprintf(stderr, "msiexec: installing %s\n", u8(package).c_str());
         r = install_package(package, props);
     } else {

@@ -58,7 +58,12 @@ constexpr UINT E_INVALID_COMMAND_LINE = 1639;
 constexpr UINT E_SUCCESS_REBOOT_INITIATED = 1641;
 constexpr UINT E_SUCCESS_REBOOT_REQUIRED = 3010;
 constexpr UINT E_INSTALL_REMOTE_PROHIBITED = 1645;
+constexpr UINT E_PATCH_PACKAGE_OPEN_FAILED = 1635;
+constexpr UINT E_PATCH_PACKAGE_INVALID = 1636;
+constexpr UINT E_PATCH_PACKAGE_UNSUPPORTED = 1637;
+constexpr UINT E_PATCH_TARGET_NOT_FOUND = 1642;
 constexpr UINT E_UNKNOWN_PATCH = 1647;
+constexpr UINT E_PATCH_REMOVAL_DISALLOWED = 1649;
 constexpr UINT E_INVALID_DATA = 13;
 constexpr UINT E_BAD_FORMAT = 11;
 constexpr UINT E_OPEN_FAILED = 110;
@@ -168,6 +173,8 @@ struct Storage {
 /* write a compound file with these root streams (raw, already encoded names) and root CLSID */
 bool storage_write(const char *unix_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16]);
 ustr stream_decode(const ustr &enc);
+/* a database's or transform's _StringPool and _StringData: id -> string (id 0 is "") */
+bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint8_t> &data, std::vector<ustr> &out, bool &long_refs, UINT &codepage);
 ustr stream_encode(const ustr &name, bool table);
 
 /* ------------------------------------------------------------------ tables */
@@ -204,6 +211,9 @@ struct Database : Obj {
     std::map<ustr, uint32_t> stored_streams;
     std::map<ustr, std::shared_ptr<Blob>> new_streams;
     std::vector<ustr> deleted_streams;
+    /* streams of another compound file (a patch's cabinets): decoded name -> (its database, directory index) */
+    struct ExtStream { Ptr<Database> owner; uint32_t idx; };
+    std::map<ustr, ExtStream> ext_streams;
     std::shared_ptr<SummaryInfo> suminfo;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
     uint8_t clsid[16] = {};
@@ -301,8 +311,18 @@ struct Feature { ustr parent, directory, title; int level = 1, attrs = 0, instal
 struct Comp { ustr id, dir, condition, keypath; int attrs = 0, installed = IS_ABSENT, action = IS_UNKNOWN, request = IS_UNKNOWN; std::vector<ustr> features; bool enabled = true; };
 struct File { ustr key, comp, name, version, lang; int size = 0, attrs = 0, seq = 0; ustr target; };
 
+/* a patch applied to a package (this run's or registered with the product) */
+struct PatchInfo {
+    ustr code, obsoletes, transforms, source, local, display_name, more_info;
+    bool registered = false;
+    DWORD uninstallable = 0, state = 1;   /* MSIPATCHSTATE_APPLIED */
+};
+
 struct Package : Obj {
     Ptr<Database> db;
+    std::vector<PatchInfo> patches;          /* in the order applied */
+    std::vector<ustr> patches_removed;       /* registered patches MSIPATCHREMOVE takes away (codes) */
+    ustr transforms;                         /* the customization transforms applied (TRANSFORMS) */
     std::map<ustr, ustr> props;
     std::map<ustr, Dir> dirs;
     std::map<ustr, Feature> features;
@@ -426,6 +446,33 @@ UINT r_si_count(DWORD rh, UINT *count);
 UINT r_si_get(DWORD rh, UINT pid, UINT *type, int *iv, DWORD ft[2], ustr *s, bool &is_str);
 UINT r_si_set(DWORD rh, UINT pid, UINT type, int iv, const DWORD *ft, const ustr *s);
 UINT r_si_persist(DWORD rh);
+
+/* transforms (src/msi_patch.cpp). cond: MSITRANSFORM_ERROR_* conditions to suppress */
+constexpr const uint8_t CLSID_MSI_PATCH[16] = { 0x86, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
+constexpr const uint8_t CLSID_MSI_TRANSFORM[16] = { 0x82, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
+UINT transform_apply_file(Database *db, const ustr &path, int cond);
+/* TRANSFORMS, registered and new patches (PATCH, MSIPATCHREMOVE) on a package's database before its
+ * properties are read; cl: the command-line properties */
+UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>> &cl);
+/* RegisterProduct / product removal: the patches of the product */
+/* a patch package: its database (kept open: cabinets are read from it) and summary information */
+struct PatchFile {
+    Ptr<Database> db;
+    ustr path, code, obsoletes, transforms;
+    std::vector<ustr> targets;               /* product codes (Template) */
+};
+UINT patch_open(const ustr &path, PatchFile &pf);    /* 0, E_PATCH_PACKAGE_OPEN_FAILED, E_PATCH_PACKAGE_INVALID */
+/* whether the patch applies to a database: its product code is a target and a transform's validation passes */
+bool patch_applicable(Database *target, const PatchFile &pf);
+/* MsiPatchSequence rows: (PatchFamily, Sequence) */
+std::vector<std::pair<ustr, ustr>> patch_sequence(const PatchFile &pf);
+bool version_less(const ustr &a, const ustr &b);
+/* the product's registered customization transforms and patches (squashed codes in order: code, LocalPackage) */
+ustr product_transforms(const ustr &product);
+std::vector<std::pair<ustr, ustr>> product_patches(const ustr &product);
+std::vector<ustr> split_semicolons(const ustr &s);
+void register_patches(Package *p, bool machine);
+void unregister_patches(const ustr &product, bool machine, const std::vector<ustr> &only = {});
 
 /* MSI-internal: the last error record of this thread (MsiGetLastErrorRecord) */
 void set_last_error_record(int code, const std::vector<ustr> &args);

@@ -719,11 +719,17 @@ struct InstallJob { int media = -1; ustr cabinet; std::vector<size_t> files; };
 static UINT install_medium(Package *p, const InstallJob &job)
 {
     bool compressed_pkg = (p->db->suminfo ? p->db->suminfo->integer(15) : 0) & 2;
+    /* a patch's medium: its files are all in the patch's cabinet */
+    bool patch_medium;
+    {
+        tt::ScopedLock l(p->db->lock);
+        patch_medium = job.cabinet.size() > 1 && job.cabinet[0] == u'#' && p->db->ext_streams.count(job.cabinet.substr(1));
+    }
     ustr srcdir = with_bs(p->prop(u"SourceDir"));
     std::vector<size_t> from_cab, from_tree;
     for (size_t fi : job.files) {
         const File &f = p->files[fi];
-        bool comp = (f.attrs & 0x4000) ? true : (f.attrs & 0x2000) ? false : compressed_pkg;
+        bool comp = patch_medium || ((f.attrs & 0x4000) ? true : (f.attrs & 0x2000) ? false : compressed_pkg);
         (comp && !job.cabinet.empty() ? from_cab : from_tree).push_back(fi);
     }
     for (size_t fi : from_tree) {
@@ -2171,6 +2177,10 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
     Ptr<Package> p(new Package());
     p->db = ref(db);
     p->package_path = path.empty() ? ustr() : full_path(path);
+    std::vector<std::pair<ustr, ustr>> cl;
+    if (!parse_properties(cmdline, cl)) return E_INVALID_COMMAND_LINE;
+    /* TRANSFORMS and patches change the database before anything is read from it */
+    if (UINT r = package_apply_customizations(p.get(), cl)) return r;
     {
         std::vector<Ptr<Record>> rows;
         if (db->has_table(u"Property") && !db->run(u"SELECT `Property`, `Value` FROM `Property`", nullptr, &rows))
@@ -2183,8 +2193,6 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
         p->props[u"SourceDir"] = dir; p->props[u"SOURCEDIR"] = dir;
         p->props[u"OriginalDatabase"] = p->package_path; p->props[u"DATABASE"] = p->package_path;
     }
-    std::vector<std::pair<ustr, ustr>> cl;
-    if (!parse_properties(cmdline, cl)) return E_INVALID_COMMAND_LINE;
     for (auto &kv : cl) { if (kv.second.empty()) p->props.erase(kv.first); else p->props[kv.first] = kv.second; }
     /* ALLUSERS=2: per-machine for an administrator unless MSIINSTALLPERUSER=1 */
     if (p->props[u"ALLUSERS"] == u"2") { if (p->props[u"MSIINSTALLPERUSER"] == u"1") p->props.erase(u"ALLUSERS"); else p->props[u"ALLUSERS"] = u"1"; }

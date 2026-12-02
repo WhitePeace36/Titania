@@ -102,6 +102,11 @@ static UINT open_database(const ustr &path, const WCHAR *persist, DWORD *ph)
     Ptr<Database> db(new Database());
     UINT r = db->open(path, mode, out);
     if (r) return r;
+    /* MSIDBOPEN_PATCHFILE: a patch package (a new one is made as one) */
+    if (m < 0x10000 && (m & 32)) {
+        if (mode == 3 || mode == 4) memcpy(db->clsid, CLSID_MSI_PATCH, 16);
+        else if (memcmp(db->clsid, CLSID_MSI_PATCH, 16)) return E_OPEN_FAILED;
+    }
     *ph = handle_new(db.get());
     return ERROR_SUCCESS;
 }
@@ -315,15 +320,23 @@ static int table_persistent(DWORD hdb, const ustr &table)
 static WINAPI int tt_MsiDatabaseIsTablePersistentW(DWORD hdb, const WCHAR *table) { return table ? table_persistent(hdb, wz(table)) : 3; }
 static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table) { return table ? table_persistent(hdb, ansi_to_u16(table)) : 3; }
 
-/* MsiDatabaseApplyTransform: transforms are not supported yet; an honest failure */
+/* MsiDatabaseApplyTransform: a transform file (src/msi_patch.cpp); cond: MSITRANSFORM_ERROR_* to suppress */
 static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, int cond)
 {
     Ptr<Database> db = db_of(hdb);
-    if (!db && !remote_of(hdb, O_DB)) return ERROR_INVALID_HANDLE;
-    TT_FIXME("msi: transforms (.mst) are not supported yet\n");
-    return E_INSTALL_TRANSFORM_FAILURE;
+    if (!db) {
+        if (!remote_of(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+        TT_FIXME("msi: transforms on a custom action server's database are not supported\n");
+        return E_INSTALL_TRANSFORM_FAILURE;
+    }
+    if (!path || !*path) return ERROR_INVALID_PARAMETER;
+    return transform_apply_file(db.get(), wz(path), cond);
 }
-static WINAPI UINT tt_MsiDatabaseApplyTransformA(DWORD hdb, const char *path, int cond) { return tt_MsiDatabaseApplyTransformW(hdb, nullptr, cond); }
+static WINAPI UINT tt_MsiDatabaseApplyTransformA(DWORD hdb, const char *path, int cond)
+{
+    ustr w = ansi_to_u16(path);
+    return tt_MsiDatabaseApplyTransformW(hdb, path ? wc(w) : nullptr, cond);
+}
 
 /* ------------------------------------------------------------------ records */
 

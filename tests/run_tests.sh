@@ -870,6 +870,7 @@ run "shelldefaults (Explorer\\Shell Folders and User Shell Folders as on a fresh
 [ -d "$FAKEXDG" ] && rm -f "$FAKEXDG/xdg-open" "$FAKEXDG/log" "$FAKEXDG/a\" --inject \"b.ttshx" && rmdir "$FAKEXDG"
 run "setupapi (INF parsing and queries, file queues, INF section installs from files and cabinets, SetupIterateCabinet, SetupCopyOEMInf, OS components, SetupDiSetDeviceRegistryProperty; advpack, sfc, regsvr32, WOW64 redirection)" "SETUPAPI OK" env TITANIA_STRICT=1 ../titania setupapi.exe
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
+run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
     run "msi with a package built by wixl (msitools): query, install, remove" "MSI WIXL OK" env TITANIA_STRICT=1 ../titania msi.exe wixl msi_wixl.msi

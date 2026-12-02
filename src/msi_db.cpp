@@ -573,6 +573,29 @@ std::shared_ptr<Row> Table::find(const std::vector<Field> &keys) const
     return nullptr;
 }
 
+bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint8_t> &data, std::vector<ustr> &strings, bool &long_refs, UINT &codepage)
+{
+    if (pool.size() < 4) return false;
+    uint32_t cp = rd32(pool.data());
+    long_refs = (cp & 0x80000000) != 0;
+    codepage = cp & 0x7FFFFFFF;
+    size_t count = pool.size() / 4, off = 0;
+    strings.assign(1, ustr());
+    for (size_t i = 1; i < count;) {
+        uint32_t len = rd16(pool.data() + i * 4), refs = rd16(pool.data() + i * 4 + 2);
+        if (!len && !refs) { strings.push_back(ustr()); i++; continue; }
+        if (!len) {
+            if (i + 1 >= count) break;
+            len = rd16(pool.data() + (i + 1) * 4) | (uint32_t)rd16(pool.data() + (i + 1) * 4 + 2) << 16;
+            i += 2;
+        } else i++;
+        if (off + len > data.size()) return false;
+        strings.push_back(cp_decode(std::string((const char *)data.data() + off, len), codepage));
+        off += len;
+    }
+    return true;
+}
+
 UINT Database::open(const ustr &wpath, int m, const ustr &out)
 {
     path = wpath;
@@ -611,24 +634,8 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         return it != tstreams.end() && stg.read_stream(it->second, d);
     };
     std::vector<uint8_t> pool, data;
-    if (!read_tab(u"_StringPool", pool) || !read_tab(u"_StringData", data) || pool.size() < 4) return E_INSTALL_PACKAGE_INVALID;
-    uint32_t cp = rd32(pool.data());
-    long_refs = (cp & 0x80000000) != 0;
-    codepage = cp & 0x7FFFFFFF;
-    size_t count = pool.size() / 4, off = 0;
-    strings.assign(1, ustr());
-    for (size_t i = 1; i < count;) {
-        uint32_t len = rd16(pool.data() + i * 4), refs = rd16(pool.data() + i * 4 + 2);
-        if (!len && !refs) { strings.push_back(ustr()); i++; continue; }
-        if (!len) {
-            if (i + 1 >= count) break;
-            len = rd16(pool.data() + (i + 1) * 4) | (uint32_t)rd16(pool.data() + (i + 1) * 4 + 2) << 16;
-            i += 2;
-        } else i++;
-        if (off + len > data.size()) return E_INSTALL_PACKAGE_INVALID;
-        strings.push_back(cp_decode(std::string((const char *)data.data() + off, len), codepage));
-        off += len;
-    }
+    if (!read_tab(u"_StringPool", pool) || !read_tab(u"_StringData", data) || !string_pool_decode(pool, data, strings, long_refs, codepage))
+        return E_INSTALL_PACKAGE_INVALID;
     size_t ref = long_refs ? 3 : 2;
     auto str_at = [&](const uint8_t *p) -> ustr {
         uint32_t id = p[0] | p[1] << 8 | (ref == 3 ? p[2] << 16 : 0);
@@ -766,13 +773,19 @@ std::vector<ustr> Database::stream_names()
 }
 bool Database::stream_exists(const ustr &name)
 {
-    if (new_streams.count(name)) return true;
+    if (new_streams.count(name) || ext_streams.count(name)) return true;
     return stored_streams.count(name) && !std::count(deleted_streams.begin(), deleted_streams.end(), name);
 }
 std::shared_ptr<Blob> Database::stream(const ustr &name)
 {
     auto n = new_streams.find(name);
     if (n != new_streams.end()) return n->second;
+    auto x = ext_streams.find(name);
+    if (x != ext_streams.end()) {
+        auto b = std::make_shared<Blob>();
+        if (!x->second.owner->stg.read_stream(x->second.idx, b->data)) return nullptr;
+        return b;
+    }
     auto s = stored_streams.find(name);
     if (s == stored_streams.end() || std::count(deleted_streams.begin(), deleted_streams.end(), name)) return nullptr;
     auto b = std::make_shared<Blob>();
@@ -784,13 +797,16 @@ bool Database::stream_reader(const ustr &name, std::function<bool(uint64_t, void
     auto n = new_streams.find(name);
     std::shared_ptr<Blob> b;
     if (n == new_streams.end()) {
+        auto x = ext_streams.find(name);
         auto s = stored_streams.find(name);
-        if (s == stored_streams.end()) return false;
+        if (x == ext_streams.end() && s == stored_streams.end()) return false;
+        Database *owner = x != ext_streams.end() ? x->second.owner.get() : this;
+        uint32_t idx = x != ext_streams.end() ? x->second.idx : s->second;
         std::vector<uint32_t> secs;
-        if (stg.stream_sectors(s->second, secs)) {
-            size = stg.dir[s->second].size;
-            const Storage *st = &stg;
-            Ptr<Database> keep = ref(this);
+        if (owner->stg.stream_sectors(idx, secs)) {
+            size = owner->stg.dir[idx].size;
+            const Storage *st = &owner->stg;
+            Ptr<Database> keep = ref(owner);
             rd = [st, secs, keep, size](uint64_t off, void *buf, size_t len) { return off <= size && len <= size - off && st->read_at(secs, off, buf, len); };
             return true;
         }
@@ -803,6 +819,7 @@ bool Database::stream_reader(const ustr &name, std::function<bool(uint64_t, void
 }
 void Database::set_stream(const ustr &name, std::shared_ptr<Blob> b)
 {
+    ext_streams.erase(name);
     new_streams[name] = b;
     deleted_streams.erase(std::remove(deleted_streams.begin(), deleted_streams.end(), name), deleted_streams.end());
     dirty = true;
@@ -810,6 +827,7 @@ void Database::set_stream(const ustr &name, std::shared_ptr<Blob> b)
 void Database::delete_stream(const ustr &name)
 {
     new_streams.erase(name);
+    ext_streams.erase(name);
     if (stored_streams.count(name)) deleted_streams.push_back(name);
     dirty = true;
 }
