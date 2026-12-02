@@ -106,6 +106,11 @@ def fuzz():
         check(st == 0 and body[:8] == i32(0) + i32(6), 'Half: 3 elements for n = 6')
         st, _ = p.call(custom, IID_CUSTOM, 11, b'\x01' + i32(0x7fffffff) + b'\x01')   # Deref: *pn huge
         check(st == BAD_STUB, 'Deref: *pn = 2^31-1: %#x' % (st & 0xffffffff))
+        # R1: an array behind a top-level pointer: PutArr(n, [in, size_is(, n)] LONG **pp, &sum)
+        st, body = p.call(custom, IID_CUSTOM, 20, i32(3) + b'\x01' + carray([1, 2, 3]) + b'\x01')
+        check(st == 0 and body[:8] == i32(0) + i32(6), 'PutArr: 3 elements for n = 3: %#x' % (st & 0xffffffff))
+        st, _ = p.call(custom, IID_CUSTOM, 20, i32(1000) + b'\x01' + carray([1]) + b'\x01')
+        check(st == BAD_STUB, 'PutArr: 1 element for n = 1000: %#x' % (st & 0xffffffff))
         # F8: a million nested by-reference variants (VT_BYREF | VT_VARIANT, present)
         deep = struct.pack('<HB', 0x400C, 1) * 1000000 + struct.pack('<Hi', 3, 7)
         st, _ = p.call(auto, IID_AUTO, 9, deep + b'\x01')                                  # Echo
@@ -122,6 +127,8 @@ def fuzz():
                  (custom, IID_CUSTOM, 12, i32(4) + carray([5, 6]) + b'\x01'),
                  (custom, IID_CUSTOM, 13, i32(1) + carray([5, 6]) + b'\x01'),
                  (custom, IID_CUSTOM, 14, i32(2) + b'\x01'),
+                 (custom, IID_CUSTOM, 20, i32(2) + b'\x01' + carray([4, 5]) + b'\x01'),
+                 (custom, IID_CUSTOM, 19, b'\x01\x01'),
                  (auto, IID_AUTO, 7, i32(1) + i32(2) + b'\x01'),
                  (auto, IID_AUTO, 8, u32(2) + b'a\x00' + u32(2) + b'b\x00' + b'\x01'),
                  (auto, IID_AUTO, 9, struct.pack('<Hi', 3, 5) + b'\x01'),
@@ -182,6 +189,10 @@ def dirs():
         os.symlink(victim, t2 + '/titania-%d' % uid)
         run_mode('nocom', t2)
         check(os.listdir(victim) == [], 'nothing made through a symlink')
+        # a parent others may write to without the sticky bit: our directory could be renamed away (review 103 R5)
+        t5 = base + '/nonsticky'; os.makedirs(t5); os.chmod(t5, 0o777)
+        run_mode('nocom', t5)
+        check(os.listdir(t5) == [], 'nothing made under a non-sticky world-writable parent')
         # nothing there yet: made private, and COM works; the sockets' paths are longer than sun_path (bug: the
         # server could not listen, and the client waited two minutes for it)
         t3 = base + '/fresh-' + 'x' * 64; os.makedirs(t3)

@@ -136,8 +136,17 @@ static HRESULT WINAPI c_minus(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k =
 static HRESULT WINAPI c_expr(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k = 0; k < n + 2; k++) buf[k] = 1; return S_OK; }
 static HRESULT WINAPI c_sleep(ITestCustom *i, LONG ms) { Sleep((DWORD)ms); return S_OK; }
 static HRESULT WINAPI c_linger(ITestCustom *i, LONG ms) { return PostThreadMessageW(main_tid, WM_LINGER, (WPARAM)ms, 0) ? S_OK : E_FAIL; }
+static HRESULT WINAPI c_getarr(ITestCustom *i, LONG *pc, LONG **pp)
+{
+    *pc = 4;
+    *pp = CoTaskMemAlloc(4 * sizeof(LONG));
+    for (LONG k = 0; k < 4; k++) (*pp)[k] = 10 + k;
+    return S_OK;
+}
+static HRESULT WINAPI c_putarr(ITestCustom *i, LONG n, LONG **pp, LONG *sum) { *sum = 0; for (LONG k = 0; k < n; k++) *sum += (*pp)[k]; return S_OK; }
+static HRESULT WINAPI c_names(ITestCustom *i, const TestNames *t, LONG *r) { *r = t->n; return S_OK; }
 static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot,
-                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger };
+                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger, c_getarr, c_putarr, c_names };
 
 static HRESULT WINAPI t_qi(ITestTlb *i, REFIID iid, void **out) { return obj_qi(from_tlb(i), iid, out); }
 static ULONG WINAPI t_addref(ITestTlb *i) { return InterlockedIncrement(&from_tlb(i)->ref); }

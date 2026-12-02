@@ -20,6 +20,8 @@ interface ITestAuto : IDispatch {
     [id(8)] HRESULT Thread([out, retval] LONG *tid);
 }
 
+typedef struct TestNames { LONG n; BSTR names[2]; } TestNames;
+
 /* marshalled through the MIDL proxy/stub DLL (not oleautomation) */
 [object, uuid(7a3c1e12-5b2d-4c8e-9f61-0d2b3a4c5e01)]
 interface ITestCustom : IUnknown {
@@ -42,6 +44,11 @@ interface ITestCustom : IUnknown {
     HRESULT Sleep([in] LONG ms);
     /* the server's STA sleeps ms after the reply, then ends its apartment (CoUninitialize) */
     HRESULT Linger([in] LONG ms);
+    /* arrays behind a top-level pointer (review 103 R1) */
+    HRESULT GetArr([out] LONG *pc, [out, size_is(, *pc)] LONG **pp);
+    HRESULT PutArr([in] LONG n, [in, size_is(, n)] LONG **pp, [out] LONG *sum);
+    /* an array stored inside a structure: not marshalled (review 103 R2) */
+    HRESULT Names([in] const TestNames *t, [out] LONG *r);
 }
 
 

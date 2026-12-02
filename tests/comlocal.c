@@ -175,6 +175,23 @@ static HRESULT call_slot(void *itf, int slot, const DWORD *args, int n, int *del
 #endif
 }
 
+/* a callback that ends its apartment (CoUninitialize) inside the incoming call, while the thread's outer
+ * call still waits for its reply (review 103 R4: the wait went on with a freed apartment record) */
+static HRESULT WINAPI un_call(ITestCallback *i, LONG n, LONG *r) { CoUninitialize(); *r = n + 1; return S_OK; }
+static ITestCallbackVtbl un_vtbl = { cb_qi, cb_addref, cb_release, un_call };
+static ITestCallback uninit_cb = { &un_vtbl };
+static volatile LONG uninit_ok;
+static DWORD WINAPI uninit_thread(void *p)
+{
+    ITestAuto *a = NULL; LONG v = 0;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(CoCreateInstance(&CLSID_TestLocal, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&a)) || !a) return 0;
+    HRESULT hr = ITestAuto_Callback(a, &uninit_cb, 1, &v);
+    uninit_ok = hr == S_OK && v == 1;
+    if (!uninit_ok) printf("uninit callback: %#lx, %ld\n", hr, v);
+    ITestAuto_Release(a);
+    return 0;
+}
 /* a window of this thread that another thread sends a message to while this one waits for a COM call */
 static volatile LONG in_call, sent_seen_in_call;
 static HWND sm_hwnd;
@@ -529,6 +546,13 @@ int main(int argc, char **argv)
     CHECK_HR(ITestAuto_Callback(a, &reentrant, 3, &v), S_OK);
     CHECK(v == 9 && reent_qis >= 1);
 
+    {
+        HANDLE ut = CreateThread(NULL, 0, uninit_thread, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(ut, 30000) == WAIT_OBJECT_0);
+        CloseHandle(ut);
+        CHECK(uninit_ok);
+    }
+
     /* ---- callbacks into this STA while it waits ---- */
     v = 0;
     CHECK_HR(ITestAuto_Callback(a, &callback, 5, &v), S_OK);
@@ -589,6 +613,22 @@ int main(int argc, char **argv)
         CHECK_HR(call_slot(c, 16, ea, 2, &delta), E_NOTIMPL); CHECK(delta == 0);
 #endif
         (void)ea; (void)delta;
+        /* arrays behind a top-level pointer (review 103 R1: their counts were not checked; the fuzz test sends bad ones) */
+        LONG cnt = 0, *arr = NULL, *parr = vals8;
+        CHECK_HR(ITestCustom_GetArr(c, &cnt, &arr), S_OK);
+        CHECK(cnt == 4 && arr && arr[0] == 10 && arr[3] == 13);
+        CoTaskMemFree(arr);
+        sum = 0;
+        CHECK_HR(ITestCustom_PutArr(c, 3, &parr, &sum), S_OK); CHECK(sum == 6);
+        /* an array inside a structure is not marshalled (review 103 R2: it was taken for a pointer field) */
+        TestNames tn = { 7, { NULL, NULL } }; LONG tr = 0;
+#ifdef _WIN64
+        CHECK_HR(ITestCustom_Names(c, &tn, &tr), E_NOTIMPL);
+#else
+        DWORD tna[2] = { (DWORD)&tn, (DWORD)&tr };
+        CHECK_HR(call_slot(c, 21, tna, 2, &delta), E_NOTIMPL); CHECK(delta == 0);
+#endif
+        CHECK(tr == 0);
 
         /* bug (review 103 F10): an STA waiting for its call ran incoming COM calls but not messages
          * another thread sent to its windows (a deadlock with a thread that SendMessages it meanwhile) */
