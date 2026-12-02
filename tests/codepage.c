@@ -953,8 +953,10 @@ static void aw_note(UINT m, WPARAM wp, LPARAM lp, BOOL uni)
     aw_n++;
 }
 static BOOL aw_logged(UINT m) { return m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR || m == WM_IME_CHAR || m == WM_SETTEXT || m == WM_CREATE || m == WM_USER; }
-static LRESULT CALLBACK aw_procw(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (aw_logged(m)) aw_note(m, wp, lp, TRUE); return m == WM_USER ? 0x55 : DefWindowProcW(h, m, wp, lp); }
-static LRESULT CALLBACK aw_proca(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (aw_logged(m)) aw_note(m, wp, lp, FALSE); return m == WM_USER ? 0x55 : DefWindowProcA(h, m, wp, lp); }
+static WPARAM aw_gettext_wp;   /* wParam of the last WM_GETTEXT a procedure got */
+static LRESULT CALLBACK aw_procw(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (m == WM_GETTEXT) aw_gettext_wp = wp; if (aw_logged(m)) aw_note(m, wp, lp, TRUE); return m == WM_USER ? 0x55 : DefWindowProcW(h, m, wp, lp); }
+static LRESULT CALLBACK aw_proca(HWND h, UINT m, WPARAM wp, LPARAM lp) { if (m == WM_GETTEXT) aw_gettext_wp = wp; if (aw_logged(m)) aw_note(m, wp, lp, FALSE); return m == WM_USER ? 0x55 : DefWindowProcA(h, m, wp, lp); }
+static char aw_big[8192]; static WCHAR aw_bigw[0x8000];
 static HWND aw_other_target; static HANDLE aw_other_ready, aw_other_done;
 static DWORD WINAPI aw_other_thread(void *p)
 {
@@ -1032,6 +1034,31 @@ static int test_awmsg(UINT cp, WCHAR ch)
     CHECK(SendMessageA(hw, WM_GETTEXT, nb, (LPARAM)a) == 0 && a[0] == 0);
     CHECK(SendMessageA(hw, WM_GETTEXT, nb + 1, (LPARAM)a) == nb && !memcmp(a, b, (size_t)nb) && a[nb] == 0);
     CHECK(SendMessageA(hw, WM_GETTEXT, 0, (LPARAM)a) == 0);
+    /* the receiver's buffer: as many characters for a Unicode procedure, twice as many bytes for an ANSI
+     * one (Windows, Wine: wParam * 2; bug: the same number, a DBCS text was cut to half of what fits) */
+    CHECK(SendMessageA(hw, WM_GETTEXT, 64, (LPARAM)a) == nb + 1 && aw_gettext_wp == 64);
+    CHECK(SendMessageW(ha, WM_GETTEXT, 64, (LPARAM)w) == 2 && aw_gettext_wp == 128);
+    CHECK(SendMessageW(ha, WM_GETTEXT, 3, (LPARAM)w) == 2 && !lstrcmpW(w, tw));   /* fits in 3 characters, more bytes */
+    /* a buffer size beyond any text (review 99 M1: n * 2 + 2 wrapped to a few bytes for (WPARAM)-1, or
+     * INT_MAX on i386, and the whole text was written into that block) */
+    memset(a, 0x7f, sizeof a);
+    CHECK(SendMessageA(hw, WM_GETTEXT, (WPARAM)-1, (LPARAM)a) == nb + 1 && !lstrcmpA(a, ta));
+    CHECK(GetWindowTextA(hw, a, INT_MAX) == nb + 1 && !lstrcmpA(a, ta));
+    CHECK(SendMessageW(ha, WM_GETTEXT, (WPARAM)-1, (LPARAM)w) == 2 && !lstrcmpW(w, tw));
+    CHECK(GetWindowTextW(ha, w, INT_MAX) == 2 && !lstrcmpW(w, tw));
+    {   /* a long text: whatever the size math, it lands in a buffer that holds it */
+        for (int i = 0; i < 3000; i++) aw_bigw[i] = (WCHAR)('a' + i % 26);
+        aw_bigw[3000] = 0;
+        CHECK(SetWindowTextW(hw, aw_bigw) && SetWindowTextW(ha, aw_bigw));
+        memset(aw_big, 0x7f, sizeof aw_big);
+        CHECK(GetWindowTextA(hw, aw_big, INT_MAX) == 3000 && aw_big[2999] == 'a' + 2999 % 26 && !aw_big[3000]);
+        CHECK(SendMessageA(hw, WM_GETTEXT, (WPARAM)-1, (LPARAM)aw_big) == 3000 && !aw_big[3000]);
+        memset(aw_bigw, 0, sizeof aw_bigw);
+        CHECK(SendMessageW(ha, WM_GETTEXT, (WPARAM)-1, (LPARAM)aw_bigw) == 3000 && aw_bigw[2999] == 'a' + 2999 % 26 && !aw_bigw[3000]);
+        CHECK(GetWindowTextW(ha, aw_bigw, INT_MAX) == 3000);
+        CHECK(GetWindowTextA(hw, aw_big, 10) == 9 && !aw_big[9]);   /* a small size still cuts */
+        SetWindowTextW(hw, tw); SetWindowTextW(ha, tw);
+    }
     /* SendMessageTimeoutA, SendNotifyMessageA (same thread: at once) */
     { DWORD_PTR r = 0; aw_n = 0; CHECK(SendMessageTimeoutA(hw, WM_SETTEXT, 0, (LPARAM)ta, SMTO_NORMAL, 1000, &r) && r == TRUE && !lstrcmpW(aw_log[0].text, tw)); }
     aw_n = 0;
@@ -1147,6 +1174,11 @@ static int test_awmsg(UINT cp, WCHAR ch)
     SendMessageW(eda, WM_SETTEXT, 0, (LPARAM)tw);
     CHECK(GetWindowTextA(eda, a, 64) == nb + 1 && !lstrcmpA(a, ta));
     CHECK(GetWindowTextW(eda, w, 64) == 2 && !lstrcmpW(w, tw));
+    /* EM_GETLINE from a Unicode caller to an ANSI control with a buffer of 0x8000 characters: the control's
+     * byte size is a WORD (review 99 M1: 0x8000 * 2 became 0, the line came back empty) */
+    memset(aw_bigw, 0, sizeof aw_bigw);
+    *(WORD *)aw_bigw = 0x8000;
+    CHECK(SendMessageW(eda, EM_GETLINE, 0, (LPARAM)aw_bigw) == 2 && aw_bigw[0] == ch && aw_bigw[1] == 'x');
 
     DestroyWindow(hw); DestroyWindow(ha);
     if (fails) { printf("%d failures\n", fails); return 1; }

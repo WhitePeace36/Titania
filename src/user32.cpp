@@ -540,15 +540,29 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         return r;
     }
     case 0x000D: {   /* WM_GETTEXT: wParam is the buffer's size in the sender's units */
+        /* the receiver's buffer: as many characters for a Unicode receiver, twice as many bytes for an ANSI
+         * one (Windows and Wine: wParam * 2). A size beyond any text (GetWindowTextA(h, buf, INT_MAX)) is
+         * cut to what the receiver's text needs, asked by WM_GETTEXTLENGTH, so that the size math cannot
+         * wrap (review 99 M1: n * 2 + 2 wrapped to a few bytes for wParam >= 0x7FFFFFFF on i386 or
+         * (WPARAM)-1 on x64, and the procedure wrote its whole text into that block) */
         size_t n = (size_t)wp;
-        void *t = calloc(n * 2 + 2, 1);
+        size_t rn = to_uni || n > 0x10000 ? n : n * 2;   /* in the receiver's units */
+        if (rn > 0x10000) {
+            LRESULT len = call(0x000E, 0, 0);
+            size_t need = len > 0 ? (size_t)len + 1 : 1;
+            if (need < rn) rn = need;
+            if (rn > 0x10000000) rn = 0x10000000;
+        }
+        int out = n - 1 > 0x7FFFFFFE ? 0x7FFFFFFE : (int)(n - 1);   /* the sender's buffer, its NUL aside (n > 0 below) */
+        void *t = calloc(rn + 1, to_uni ? 2 : 1);
         if (!t) return 0;
-        LRESULT r = call(m, wp, (LPARAM)t);
-        if (wp && lp) {
+        LRESULT r = call(m, (WPARAM)rn, (LPARAM)t);
+        if (n && lp) {
             int k = 0;
             if (r > 0) {
-                if (to_uni) k = w2a_cut((const WCHAR *)t, (int)(r < (LRESULT)n ? r : (LRESULT)n), (char *)lp, (int)n - 1);
-                else k = a2w_cut((const char *)t, (int)(r < (LRESULT)(n * 2) ? r : (LRESULT)(n * 2)), (WCHAR *)lp, (int)n - 1);
+                if (r > (LRESULT)rn) r = (LRESULT)rn;
+                if (to_uni) k = w2a_cut((const WCHAR *)t, (int)r, (char *)lp, out);
+                else k = a2w_cut((const char *)t, (int)r, (WCHAR *)lp, out);
             }
             if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0;
             r = k;
@@ -584,7 +598,8 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x00C4: {   /* EM_GETLINE: the first WORD of the buffer is its size in the sender's units */
         if (!lp) return call(m, wp, lp);
         WORD n = *(const WORD *)lp;
-        size_t cap = to_uni ? (size_t)n : (size_t)n * 2;
+        /* an ANSI receiver: twice as many bytes, but the size is a WORD (review 99 M1: n >= 0x8000 became 0) */
+        size_t cap = to_uni ? (size_t)n : (size_t)n * 2 > 0xFFFF ? 0xFFFF : (size_t)n * 2;
         void *t = calloc(cap + 2, to_uni ? 2 : 1);
         if (!t) return 0;
         *(WORD *)t = (WORD)cap;
