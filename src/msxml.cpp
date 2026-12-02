@@ -32,6 +32,7 @@
 #include <libxslt/security.h>
 #include <libxslt/xsltutils.h>
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <stdarg.h>
 #include <string>
 #include <vector>
@@ -130,7 +131,8 @@ struct ISequentialStream_ : IUnknown { M Read(void *, ULONG, ULONG *) = 0; M Wri
 
 /* ---- helpers ---- */
 pthread_mutex_t msx_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* libxml2 trees are not thread-safe */
-#define LOCK tt::ScopedLock lock_(msx_lock)
+/* every call also starts with no external loads allowed; parse, validate and transform set their own policy */
+#define LOCK tt::ScopedLock lock_(msx_lock); PolicyScope policy_(&no_loads)
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 BSTR bstr8(const xmlChar *s) { if (!s) return tt_SysAllocStringLen(NULL, 0); WCHAR *w = tt_u2w((const char *)s, -1); BSTR b = tt_SysAllocString(w); free(w); return b; }
 BSTR bstr8n(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
@@ -197,29 +199,97 @@ void link_after(xmlNodePtr ref, xmlNodePtr child)
     else link_before(ref->parent, child, NULL);
 }
 
-/* a local file named by a Windows path or a file: URL (file://C:\x, file:///C:/x, file:/C:/x), opened
- * for reading. MSXML treats the name as a URL: %XX escapes are decoded when the literal name does not exist. */
+/* the Windows path a file: URL names (file://C:\\x, file:///C:/x, file:/C:/x, file://server/share), or u itself */
+static std::string file_url_path(std::string u)
+{
+    if (strncasecmp(u.c_str(), "file:", 5)) return u;
+    u = u.substr(5);
+    size_t k = 0;
+    while (k < u.size() && (u[k] == '/' || u[k] == '\\')) k++;
+    /* file:///C:/x and file:/C:/x name a drive; file://server/share a UNC path */
+    if (u.size() > k + 1 && u[k + 1] == ':') return u.substr(k);
+    if (k >= 2) return "\\\\" + u.substr(k);
+    return u;
+}
+/* a local file named by a Windows path or a file: URL, opened for reading. MSXML treats the name as a
+ * URL: %XX escapes are decoded when the literal name does not exist. Only regular files: a FIFO or a
+ * device behind a mapped drive would block or never end. */
+static FILE *open_regular(const char *path)
+{
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    struct stat st;
+    if (f && (fstat(fileno(f), &st) || !S_ISREG(st.st_mode))) { fclose(f); f = NULL; }
+    return f;
+}
 FILE *open_url(std::string u)
 {
-    if (!strncasecmp(u.c_str(), "file:", 5)) {
-        u = u.substr(5);
-        size_t k = 0;
-        while (k < u.size() && (u[k] == '/' || u[k] == '\\')) k++;
-        /* file:///C:/x and file:/C:/x name a drive; file://server/share a UNC path */
-        if (u.size() > k + 1 && u[k + 1] == ':') u = u.substr(k);
-        else if (k >= 2) u = "\\\\" + u.substr(k);
-    } else if (u.find("://") != std::string::npos) return NULL;   /* no network loads */
+    if (strncasecmp(u.c_str(), "file:", 5) && u.find("://") != std::string::npos) return NULL;   /* no network loads */
+    u = file_url_path(u);
     char *path = tt_win_to_unix(u.c_str());
-    FILE *f = path ? fopen(path, "rb") : NULL;
+    FILE *f = open_regular(path);
     free(path);
     if (!f && u.find('%') != std::string::npos) {
         char *raw = xmlURIUnescapeString(u.c_str(), 0, NULL);
         path = raw ? tt_win_to_unix(raw) : NULL;
         xmlFree(raw);
-        f = path ? fopen(path, "rb") : NULL;
+        f = open_regular(path);
         free(path);
     }
     return f;
+}
+static std::string read_all(FILE *f)
+{
+    std::string bytes; char buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+    fclose(f);
+    return bytes;
+}
+/* The base URL libxml2 gets for a document loaded from the Windows path or URL p. MSXML resolves relative
+ * references (external DTDs and entities, xsl:import/include, document(), xs:import) against the document's
+ * location; libxml2 resolves URLs only, so C:\dir\s.xsl becomes file:///C:/dir/s.xsl (a UNC path
+ * file://server/share/..., a relative path stays relative with forward slashes). What libxml2 resolves comes
+ * back to the loaders below as a file: URL that open_url maps through the drives. Other schemes stay as given. */
+std::string base_url(const std::string &p)
+{
+    if (p.empty()) return p;
+    if (strncasecmp(p.c_str(), "file:", 5) && p.find("://") != std::string::npos) return p;
+    std::string w = file_url_path(p);
+    for (char &c : w) if (c == '\\') c = '/';
+    xmlChar *e = xmlURIEscapeStr((const xmlChar *)w.c_str(), (const xmlChar *)"/:");
+    std::string esc = e ? (const char *)e : w;
+    xmlFree(e);
+    if (w.size() >= 2 && w[0] == '/' && w[1] == '/') return "file:" + esc;   /* //server/share/x */
+    if (w.size() >= 2 && w[1] == ':') return "file:///" + esc;              /* C:/dir/x */
+    return esc;
+}
+
+/* What a document may load besides itself (external DTDs and entities, xsl:import/include, document()):
+ * the switches of the document whose operation runs on this thread (parse, validate, transform). Every
+ * external load of libxml2 goes through msx_entity_loader, which applies them and reads through open_url;
+ * other users of libxml2 in the process (no policy set) keep the loader they had. */
+struct LoadPolicy { bool resolve, prohibit_dtd; };
+static __thread const LoadPolicy *load_policy;
+struct PolicyScope {
+    const LoadPolicy *prev;
+    explicit PolicyScope(const LoadPolicy *p) : prev(load_policy) { load_policy = p; }
+    ~PolicyScope() { load_policy = prev; }
+};
+static const LoadPolicy no_loads = { false, true };
+static xmlExternalEntityLoader host_loader;
+static xmlParserInputPtr msx_entity_loader(const char *url, const char *id, xmlParserCtxtPtr ctxt)
+{
+    const LoadPolicy *p = load_policy;
+    if (!p) return host_loader ? host_loader(url, id, ctxt) : NULL;
+    if (!p->resolve || !url) return NULL;   /* ResolveExternals off: nothing outside the document is read */
+    FILE *f = open_url(url);
+    if (!f) return NULL;
+    std::string b = read_all(f);
+    return xmlNewInputFromMemory(url, b.data(), b.size(), (xmlParserInputFlags)0);   /* copies the bytes */
+}
+__attribute__((constructor)) static void msx_install_loader(void)
+{
+    host_loader = xmlGetExternalEntityLoader();
+    xmlSetExternalEntityLoader(msx_entity_loader);
 }
 
 struct Document;
@@ -1347,7 +1417,7 @@ struct XsltLib {
 };
 XsltLib xslt;
 /* the transform in progress (loader and error callbacks have no context of ours) */
-struct XsltRun { bool allow_doc_fn; std::string error; };
+struct XsltRun { LoadPolicy pol; bool allow_doc_fn, imports; std::string error; };
 XsltRun *xslt_run;
 
 static void xslt_error(void *, const char *fmt, ...)
@@ -1356,22 +1426,19 @@ static void xslt_error(void *, const char *fmt, ...)
     char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
     xslt_run->error = buf;
 }
-/* xsl:import/xsl:include and document(): local files only (file: URLs and Windows paths) */
+/* a document read for XSLT (xsl:import/include, document()) under the stylesheet document's switches:
+ * ProhibitDTD rejects one with a DOCTYPE; external DTDs are loaded and entities substituted only where the
+ * document's own load would do it (libxslt asks for NOENT|DTDLOAD|DTDATTR on everything). */
+static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDictPtr dict, int options, const LoadPolicy &pol);
 static xmlDocPtr xslt_loader(const xmlChar *uri, xmlDictPtr dict, int options, void *ctxt, xsltLoadType type)
 {
-    if (!uri) return NULL;
-    if (type == XSLT_LOAD_DOCUMENT && xslt_run && !xslt_run->allow_doc_fn) return NULL;
+    XsltRun *run = xslt_run;
+    if (!uri || !run) return NULL;
+    if (type == XSLT_LOAD_DOCUMENT && !run->allow_doc_fn) return NULL;
+    if (type == XSLT_LOAD_STYLESHEET && !run->imports) return NULL;
     FILE *f = open_url((const char *)uri);
     if (!f) return NULL;
-    std::string bytes; char buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
-    fclose(f);
-    xmlParserCtxtPtr pc = xmlNewParserCtxt();
-    if (!pc) return NULL;
-    if (dict) { xmlDictFree(pc->dict); pc->dict = dict; xmlDictReference(dict); }
-    xmlDocPtr d = xmlCtxtReadMemory(pc, bytes.data(), (int)bytes.size(), (const char *)uri, NULL, options | XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
-    xmlFreeParserCtxt(pc);
-    return d;
+    return parse_external(read_all(f), (const char *)uri, dict, options, run->pol);
 }
 static bool xslt_load()
 {
@@ -1405,6 +1472,14 @@ static bool xslt_load()
     return true;
 }
 
+/* what a stylesheet may load: the switches of the document it comes from. xsl:import/include: MSXML 6
+ * resolves them only with ResolveExternals on, 3.0 always. */
+static XsltRun xslt_settings(xmlDocPtr sheet)
+{
+    Document *o = sheet ? (Document *)sheet->_private : NULL;
+    if (!o) return { { false, true }, false, false, "" };
+    return { { o->resolve, o->prohibit_dtd }, o->allow_doc_fn, o->ver < 6 || o->resolve, "" };
+}
 /* a compiled stylesheet: libxslt takes over a private copy of the stylesheet's document */
 static xsltStylesheetPtr xslt_compile(xmlNodePtr sheet, HRESULT *hr)
 {
@@ -1413,7 +1488,9 @@ static xsltStylesheetPtr xslt_compile(xmlNodePtr sheet, HRESULT *hr)
     *hr = E_FAIL;
     xmlDocPtr copy = xmlCopyDoc(sheet->doc, 1);
     if (!copy) { *hr = E_OUTOFMEMORY; return NULL; }
-    XsltRun run = { true, "" }, *prev = xslt_run; xslt_run = &run;
+    XsltRun run = xslt_settings(sheet->doc), *prev = xslt_run;
+    xslt_run = &run;
+    PolicyScope ps(&run.pol);
     xsltStylesheetPtr st = xslt.parse_doc(copy);
     xslt_run = prev;
     if (!st) { xmlFreeDoc(copy); return NULL; }
@@ -1513,7 +1590,7 @@ static bool xpath_literal(const VARIANT &v, std::string &expr)
     }
 }
 /* transform `input`'s document with a compiled stylesheet into a BSTR or a stream */
-static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, bool allow_doc_fn, const std::vector<XslParam> &params, BSTR *str, ISequentialStream_ *stream)
+static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const XsltRun &cfg, const std::vector<XslParam> &params, BSTR *str, ISequentialStream_ *stream)
 {
     if (str) *str = NULL;
     /* the <?xml?> declaration node is no processing instruction to XSLT */
@@ -1521,10 +1598,12 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, bool allow
     xmlNodePtr decl = is_xml_decl(in_doc->children) && input != in_doc->children ? in_doc->children : NULL;
     if (decl) xmlUnlinkNode(decl);
     struct Relink { xmlDocPtr d; xmlNodePtr n; ~Relink() { if (n) link_before((xmlNodePtr)d, n, d->children); } } relink = { in_doc, decl };
-    XsltRun run = { allow_doc_fn, "" }, *prev = xslt_run; xslt_run = &run;
-    xsltTransformContextPtr ctxt = xslt.new_ctxt(st, input->doc);
+    XsltRun run = cfg, *prev = xslt_run; xslt_run = &run;
+    run.error.clear();
+    PolicyScope ps(&run.pol);
+    xsltTransformContextPtr ctxt = xslt.new_ctxt(st, in_doc);
     if (!ctxt) { xslt_run = prev; return E_OUTOFMEMORY; }
-    xslt.set_ctxt_sec(allow_doc_fn ? xslt.sec_doc_on : xslt.sec_doc_off, ctxt);
+    xslt.set_ctxt_sec(run.allow_doc_fn ? xslt.sec_doc_on : xslt.sec_doc_off, ctxt);
     xslt.set_transform_error(ctxt, NULL, xslt_error);
     /* template recursion runs on this thread's stack: keep it well inside a 1 MB Windows stack */
     ctxt->maxTemplateDepth = 1000;
@@ -1532,7 +1611,7 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, bool allow
     for (const XslParam &p : params) { pv.push_back(p.name.c_str()); pv.push_back(p.expr.c_str()); }
     pv.push_back(NULL);
     xmlDocPtr result = NULL;
-    if (params.empty() || xslt.eval_params(ctxt, pv.data()) == 0) result = xslt.apply(st, input->doc, NULL, NULL, NULL, ctxt);
+    if (params.empty() || xslt.eval_params(ctxt, pv.data()) == 0) result = xslt.apply(st, in_doc, NULL, NULL, NULL, ctxt);
     bool failed = !result || ctxt->state == XSLT_STATE_ERROR || ctxt->state == XSLT_STATE_STOPPED;
     xslt.free_ctxt(ctxt);
     xslt_run = prev;
@@ -1577,9 +1656,8 @@ static HRESULT transform_node(xmlNodePtr input, IXMLDOMNode *sheet, BSTR *str, I
     HRESULT hr;
     xsltStylesheetPtr st = xslt_compile(s, &hr);
     if (!st) return hr;
-    /* AllowDocumentFunction is a property of the stylesheet's document */
-    Document *sd = (Document *)s->doc->_private;
-    hr = xslt_transform(st, input, sd && sd->allow_doc_fn, {}, str, stream);
+    /* AllowDocumentFunction etc. are properties of the stylesheet's document */
+    hr = xslt_transform(st, input, xslt_settings(s->doc), {}, str, stream);
     xslt.free_style(st);
     return hr;
 }
@@ -1636,6 +1714,23 @@ static void guard_end(void *c, const xmlChar *l, const xmlChar *p, const xmlChar
     g->depth--;
     g->end(c, l, p, u);
 }
+static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDictPtr dict, int options, const LoadPolicy &pol)
+{
+    xmlParserCtxtPtr pc = xmlNewParserCtxt();
+    if (!pc) return NULL;
+    if (dict) { xmlDictFree(pc->dict); pc->dict = dict; xmlDictReference(dict); }
+    int dtd_opts = XML_PARSE_NOENT | XML_PARSE_DTDLOAD | XML_PARSE_DTDATTR | XML_PARSE_DTDVALID;
+    int keep = pol.prohibit_dtd ? 0 : XML_PARSE_NOENT | XML_PARSE_DTDATTR | (pol.resolve ? XML_PARSE_DTDLOAD : 0);
+    options = (options & ~dtd_opts) | (options & keep);
+    ParseGuard g = { pol.prohibit_dtd, 0, S_OK, pc->sax->internalSubset, pc->sax->startElementNs, pc->sax->endElementNs, 0 };
+    pc->_private = &g;
+    pc->sax->internalSubset = guard_subset;
+    PolicyScope ps(&pol);
+    xmlDocPtr d = xmlCtxtReadMemory(pc, bytes.data(), (int)bytes.size(), uri, NULL, options | XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+    if (d && g.hit != S_OK) { xmlFreeDoc(d); d = NULL; }
+    xmlFreeParserCtxt(pc);
+    return d;
+}
 HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok)
 {
     if (ok) *ok = VARIANT_FALSE;
@@ -1650,6 +1745,10 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
                (resolve && !prohibit_dtd ? XML_PARSE_DTDLOAD : 0);
     xmlParserCtxtPtr ctx = xmlNewParserCtxt();
     if (!ctx) return E_OUTOFMEMORY;
+    /* external DTDs and entities: through msx_entity_loader with this document's switches, relative to its location */
+    LoadPolicy pol = { resolve, prohibit_dtd };
+    PolicyScope ps(&pol);
+    std::string base = base_url(url);
     ParseGuard g = { prohibit_dtd, max_depth, S_OK, ctx->sax->internalSubset, ctx->sax->startElementNs, ctx->sax->endElementNs, 0 };
     ctx->_private = &g;
     ctx->sax->internalSubset = guard_subset;
@@ -1658,7 +1757,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     if (max_size && bytes.size() / 1024 > (size_t)max_size) g.hit = E_OUTOFMEMORY;   /* larger than MaxXMLSize (KB) */
     /* UTF-16 needs its byte order mark: MSXML does not guess it from "<\0" */
     else if (!force_utf8 && bytes.size() >= 2 && bytes[0] == '<' && bytes[1] == 0) g.hit = 2;
-    else d = xmlCtxtReadMemory(ctx, bytes.data(), (int)bytes.size(), url.empty() ? NULL : url.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
+    else d = xmlCtxtReadMemory(ctx, bytes.data(), (int)bytes.size(), base.empty() ? NULL : base.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
     if (!d || !xmlDocGetRootElement(d) || g.hit != S_OK) {
         const xmlError *e = xmlCtxtGetLastError(ctx);
         err_code = (LONG)0xC00CE501;   /* a generic MSXML parse error code; reason and position say more */
@@ -1741,9 +1840,16 @@ LONG Document::validate_tree(xmlNodePtr n, std::string *reason)
     ValidationResult r = { 0, "", 0, "" };
     xmlValidCtxtPtr v = xmlNewValidCtxt();
     if (!v) return (LONG)E_OUTOFMEMORY;
+    /* xmlValidateDocument reads the external subset itself when the load did not: never here. The load
+     * read it when ResolveExternals allowed it; without it validation uses the internal subset, as MSXML. */
+    LoadPolicy pol = { false, true };
+    PolicyScope ps(&pol);
+    xmlChar *sys = NULL, *pub = NULL;
+    if (!d->extSubset && d->intSubset) { sys = (xmlChar *)d->intSubset->SystemID; pub = (xmlChar *)d->intSubset->ExternalID; d->intSubset->SystemID = d->intSubset->ExternalID = NULL; }
     xmlSetStructuredErrorFunc(&r, validation_error);
     int ok = n == (xmlNodePtr)d ? xmlValidateDocument(v, d) : xmlValidateElement(v, d, n);
     xmlSetStructuredErrorFunc(NULL, NULL);
+    if (d->intSubset && (sys || pub)) { d->intSubset->SystemID = sys; d->intSubset->ExternalID = pub; }
     xmlFreeValidCtxt(v);
     if (ok) return 0;
     if (r.tag_code) { r.code = r.tag_code; r.msg = r.tag_msg; }
@@ -1805,9 +1911,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
          * checks GetLastError() after selectNodes (ExitOnLastError), so a stale error from an earlier
          * file probe made Burn's bootstrapper fail to load its localization (bug) */
         tt_set_last_error(0);
-        char buf[65536]; size_t n;
-        while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
-        fclose(f);
+        bytes = read_all(f);
     } else if (s.vt == (VT_ARRAY | VT_UI1) && s.parray) {
         bytes.assign((const char *)s.parray->pvData, s.parray->rgsabound[0].cElements);
         tt_VariantClear(&s);
@@ -1947,7 +2051,7 @@ struct XslTemplate final : IXSLTemplate {
     LONG refs = 1;
     IXMLDOMNode *sheet = NULL;            /* the stylesheet node as given (kept alive) */
     xsltStylesheetPtr compiled = NULL;    /* compiled once, shared by every processor of this template */
-    bool allow_doc_fn = false;
+    XsltRun cfg = {};                     /* the stylesheet document's switches when it was set */
     void clear() { if (compiled) xslt.free_style(compiled); compiled = NULL; if (sheet) sheet->Release(); sheet = NULL; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1972,7 +2076,7 @@ struct XslTemplate final : IXSLTemplate {
         if (!c) return hr;
         clear();
         compiled = c; sheet = n; n->AddRef();
-        allow_doc_fn = owner->allow_doc_fn;
+        cfg = xslt_settings(x->doc);
         return S_OK;
     }
     HRESULT WINAPI get_stylesheet(IXMLDOMNode **out) override
@@ -2096,15 +2200,15 @@ struct XslProcessor final : IXSLProcessor {
         ISequentialStream_ *st = NULL;
         if (Document *out_doc = output ? our_document(output) : NULL) {
             BSTR s = NULL;
-            hr = xslt_transform(tpl->compiled, in, tpl->allow_doc_fn, params, &s, NULL);
+            hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, &s, NULL);
             if (hr >= 0) { VARIANT_BOOL b; hr = out_doc->loadXML(s, &b); }
             tt_SysFreeString(s);
         } else if (output && output->QueryInterface(IID_ISequentialStream_, (void **)&st) >= 0) {
-            hr = xslt_transform(tpl->compiled, in, tpl->allow_doc_fn, params, NULL, st);
+            hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, NULL, st);
             st->Release();
         } else {
             BSTR s = NULL;
-            hr = xslt_transform(tpl->compiled, in, tpl->allow_doc_fn, params, &s, NULL);
+            hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, &s, NULL);
             if (hr >= 0) { tt_SysFreeString(outstr); outstr = s; } else tt_SysFreeString(s);
         }
         if (hr >= 0) { state = 4; *ok = VARIANT_TRUE; }
@@ -2209,12 +2313,12 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         }
         xmlDocPtr d = NULL;
         if (v.vt == VT_BSTR) {   /* a schema file */
-            FILE *f = open_url(utf8(v.bstrVal));
+            std::string path = utf8(v.bstrVal);
+            FILE *f = open_url(path);
             if (!f) return E_FAIL;
-            std::string bytes; char buf[65536]; size_t n;
-            while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
-            fclose(f);
-            d = xmlReadMemory(bytes.data(), (int)bytes.size(), NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+            /* its location is the base of xs:import/xs:include */
+            std::string bytes = read_all(f);
+            d = xmlReadMemory(bytes.data(), (int)bytes.size(), base_url(path).c_str(), NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
         } else if ((v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) && v.punkVal) {
             if (SchemaCache *other = our_cache(v.punkVal)) { HRESULT hr = addCollection(other); return hr; }
             xmlNodePtr x = unwrap((IXMLDOMNode *)v.punkVal);
@@ -2228,6 +2332,9 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         xmlSchemaPtr sc = NULL;
         if (pc) {
             xmlSchemaSetParserStructuredErrors(pc, [](void *, const xmlError *) {}, NULL);
+            /* xs:import/xs:include of local files, relative to the schema's location */
+            static const LoadPolicy schema_loads = { true, false };
+            PolicyScope ps(&schema_loads);
             sc = xmlSchemaParse(pc);
             xmlSchemaFreeParserCtxt(pc);
         }
@@ -2276,6 +2383,8 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         for (Entry &e : o->entries) {
             xmlDocPtr d = xmlCopyDoc(e.doc, 1);
             xmlSchemaParserCtxtPtr pc = d ? xmlSchemaNewDocParserCtxt(d) : NULL;
+            static const LoadPolicy schema_loads = { true, false };
+            PolicyScope ps(&schema_loads);
             xmlSchemaPtr sc = pc ? xmlSchemaParse(pc) : NULL;
             if (pc) xmlSchemaFreeParserCtxt(pc);
             if (!sc) { if (d) xmlFreeDoc(d); return E_FAIL; }
@@ -2357,6 +2466,7 @@ template <int V> HRESULT create_schema_cache(const GUID &iid, void **out)
 HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, IDispatch **out)
 {
     tt::ScopedLock lock_(msx::msx_lock);
+    msx::PolicyScope policy_(&msx::no_loads);
     msx::Document *d = new msx::Document();
     d->set_version(3, false);
     VARIANT_BOOL ok;

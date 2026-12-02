@@ -63,6 +63,22 @@ static WCHAR *nested(int depth)   /* <a><a>...</a></a> */
     return s;
 }
 
+static void write_file(const char *path, const char *text)
+{
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+    WriteFile(h, text, (DWORD)strlen(text), &w, NULL); CloseHandle(h);
+}
+/* the current directory when it is on Z: (the host's root), and its host path: a file there can be named
+ * as file:///host/path, which only a load that bypasses Titania's drive mapping (libxml2's own) reads */
+static int host_cwd(char *win, char *host)
+{
+    GetCurrentDirectoryA(MAX_PATH, win);
+    if ((win[0] != 'Z' && win[0] != 'z') || win[1] != ':' || win[2] != '\\') { printf("  (cwd %s is not on Z:: host-path checks skipped)\n", win); return 0; }
+    strcpy(host, win + 2);
+    for (char *c = host; *c; c++) if (*c == '\\') *c = '/';
+    return 1;
+}
+
 /* second-level properties: per-version defaults, round trips, unknown names, and their effect on parsing */
 static void test_properties(void)
 {
@@ -199,6 +215,27 @@ static void test_validate(void)
     CHECK(load_str(d, undeclared) == S_OK);
     CHECK(IXMLDOMDocument2_validate(d, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE00D);
     if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    {   /* validation reads no external DTD while ResolveExternals is off (bug: xmlValidateDocument loaded it,
+         * through libxml2's own loader, from the host path) */
+        char win[MAX_PATH], host[MAX_PATH], path[MAX_PATH + 32]; WCHAR xml[MAX_PATH + 128];
+        if (host_cwd(win, host)) {
+            snprintf(path, sizeof path, "%s\\msx_ext.dtd", win);
+            write_file(path, "<!ELEMENT a EMPTY><!ATTLIST a req CDATA #REQUIRED>");
+            IXMLDOMDocument2 *d6 = new_doc(&CLSID_DOMDocument60);
+            CHECK(set_prop(d6, L"ProhibitDTD", vbool(FALSE)) == S_OK);
+            swprintf(xml, MAX_PATH + 128, L"<!DOCTYPE a SYSTEM \"file://%hs/msx_ext.dtd\"><a/>", host);
+            CHECK(load_str(d6, xml) == S_OK);
+            /* nothing declared without the DTD: "a" is undeclared, not missing the attribute the file requires */
+            CHECK(IXMLDOMDocument2_validate(d6, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE00D);
+            if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+            /* ResolveExternals on: the DTD is read through the drive mapping and applies */
+            CHECK(IXMLDOMDocument2_put_resolveExternals(d6, VARIANT_TRUE) == S_OK);
+            swprintf(xml, MAX_PATH + 128, L"<!DOCTYPE a SYSTEM \"file:///Z:%hs/msx_ext.dtd\"><a/>", host);
+            CHECK(load_str(d6, xml) == S_FALSE && parse_code(d6, NULL) == (LONG)0xC00CE020);
+            IXMLDOMDocument2_Release(d6);
+            DeleteFileA(path);
+        }
+    }
     /* validateNode: NULL node, a node of another document */
     IXMLDOMDocument3 *d3 = NULL;
     CHECK(IXMLDOMDocument2_QueryInterface(d, &IID_IXMLDOMDocument3, (void **)&d3) == S_OK);
@@ -287,6 +324,67 @@ static void test_load_paths(void)
     CHECK(load_str(d, L"<a>") == S_FALSE && parse_code(d, &why) != 0 && why && SysStringLen(why) > 2 && why[SysStringLen(why) - 1] == '\n');
     SysFreeString(why);
     IXMLDOMDocument2_Release(d);
+}
+
+/* external references resolve against the document's Windows location (bug: the raw path was libxml2's
+ * base, so relative DTDs, xsl:import and document() were looked up in the process's host directory) and
+ * follow the stylesheet document's switches (bug: imports were always read, with entities and DTDs on) */
+static void test_relative_refs(void)
+{
+    char tmp[MAX_PATH], p[MAX_PATH + 64], fwd[MAX_PATH]; WCHAR w[MAX_PATH + 64], x[1024];
+    VARIANT v; VARIANT_BOOL ok; BSTR s = NULL;
+    GetTempPathA(MAX_PATH, tmp);
+    CHECK(tmp[1] == ':' && tmp[2] == '\\');
+    strcpy(fwd, tmp); for (char *c = fwd; *c; c++) if (*c == '\\') *c = '/';
+#define TMPF(name) (snprintf(p, sizeof p, "%s%s", tmp, name), p)
+    write_file(TMPF("msx_rel.dtd"), "<!ELEMENT a EMPTY><!ATTLIST a req CDATA #REQUIRED>");
+    write_file(TMPF("msx_rel.xml"), "<!DOCTYPE a SYSTEM \"msx_rel.dtd\"><a/>");
+    write_file(TMPF("msx_side2.xml"), "<s>side</s>");
+    write_file(TMPF("msx_imp.xsl"), "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:output method=\"text\"/>"
+        "<xsl:template match=\"/\">imported[<xsl:value-of select=\"document('msx_side2.xml')/s\"/>]</xsl:template></xsl:stylesheet>");
+    write_file(TMPF("msx_main.xsl"), "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:import href=\"msx_imp.xsl\"/></xsl:stylesheet>");
+    write_file(TMPF("msx_impdtd.xsl"), "<!DOCTYPE xsl:stylesheet [<!ENTITY e \"ent\">]><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+        "<xsl:output method=\"text\"/><xsl:template match=\"/\">&e;</xsl:template></xsl:stylesheet>");
+    IXMLDOMDocument2 *d3 = new_doc(&clsid_doc30), *d6 = new_doc(&CLSID_DOMDocument60), *in = new_doc(&CLSID_DOMDocument60);
+    if (!d3 || !d6 || !in) return;
+    CHECK(load_str(in, L"<r/>") == S_OK);
+    /* the DTD next to C:\...\msx_rel.xml is found: the document is invalid against it */
+    MultiByteToWideChar(CP_ACP, 0, TMPF("msx_rel.xml"), -1, w, MAX_PATH + 64);
+    VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(w);
+    CHECK(IXMLDOMDocument2_load(d3, v, &ok) == S_FALSE && parse_code(d3, NULL) == (LONG)0xC00CE020);
+    VariantClear(&v);
+    /* xsl:import and document() next to the stylesheet; 3.0 reads both */
+    MultiByteToWideChar(CP_ACP, 0, TMPF("msx_main.xsl"), -1, w, MAX_PATH + 64);
+    VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(w);
+    CHECK(IXMLDOMDocument2_load(d3, v, &ok) == S_OK);
+    HRESULT hr = IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)d3, &s);
+    if (hr == E_NOTIMPL) { printf("  (no libxslt on this host: XSLT reference checks skipped)\n"); VariantClear(&v); goto done; }
+    CHECK(hr == S_OK && beq(s, L"imported[side]")); SysFreeString(s); s = NULL;
+    /* 6.0 resolves no import without ResolveExternals, document() only with AllowDocumentFunction */
+    CHECK(IXMLDOMDocument2_load(d6, v, &ok) == S_OK);
+    CHECK(IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)d6, &s) == E_FAIL); SysFreeString(s); s = NULL;
+    CHECK(IXMLDOMDocument2_put_resolveExternals(d6, VARIANT_TRUE) == S_OK);
+    hr = IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)d6, &s);   /* imported; document() is an error or empty */
+    CHECK(hr == E_FAIL || (hr == S_OK && beq(s, L"imported[]"))); SysFreeString(s); s = NULL;
+    CHECK(set_prop(d6, L"AllowDocumentFunction", vbool(TRUE)) == S_OK);
+    CHECK(IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)d6, &s) == S_OK && beq(s, L"imported[side]")); SysFreeString(s); s = NULL;
+    VariantClear(&v);
+    /* an absolute file: URL is refused the same way */
+    swprintf(x, 1024, L"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:import href=\"file:///%hsmsx_impdtd.xsl\"/></xsl:stylesheet>", fwd);
+    IXMLDOMDocument2 *t = new_doc(&CLSID_DOMDocument60);
+    CHECK(load_str(t, x) == S_OK);
+    CHECK(IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)t, &s) == E_FAIL); SysFreeString(s); s = NULL;
+    /* ProhibitDTD applies to what is imported */
+    CHECK(IXMLDOMDocument2_put_resolveExternals(t, VARIANT_TRUE) == S_OK);
+    CHECK(IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)t, &s) == E_FAIL); SysFreeString(s); s = NULL;
+    CHECK(set_prop(t, L"ProhibitDTD", vbool(FALSE)) == S_OK);
+    CHECK(IXMLDOMDocument2_transformNode(in, (IXMLDOMNode *)t, &s) == S_OK && beq(s, L"ent")); SysFreeString(s); s = NULL;
+    IXMLDOMDocument2_Release(t);
+done:
+    IXMLDOMDocument2_Release(d3); IXMLDOMDocument2_Release(d6); IXMLDOMDocument2_Release(in);
+    const char *files[] = { "msx_rel.dtd", "msx_rel.xml", "msx_side2.xml", "msx_imp.xsl", "msx_main.xsl", "msx_impdtd.xsl" };
+    for (int i = 0; i < 6; i++) DeleteFileA(TMPF(files[i]));
+#undef TMPF
 }
 
 /* XSLT: transformNode, transformNodeToObject, XSLTemplate/XSLProcessor */
@@ -508,8 +606,9 @@ static void test_xml_decl(void)
 }
 
 /* XMLHTTP / ServerXMLHTTP against tests/http_server.py (port from the command line) */
-static int sink_calls; static LONG sink_states[8];
+static int sink_calls; static LONG sink_states[16]; static HRESULT sink_status_hr[16];
 static IXMLHTTPRequest *sink_req;
+static BSTR sink_reopen_url;   /* set: the callback at readyState 3 starts a new request on the same object */
 static HRESULT WINAPI sink_qi(IDispatch *d, REFIID iid, void **out) { *out = d; return S_OK; }
 static ULONG WINAPI sink_ref(IDispatch *d) { return 1; }
 static HRESULT WINAPI sink_tic(IDispatch *d, UINT *n) { *n = 0; return S_OK; }
@@ -519,8 +618,17 @@ static HRESULT WINAPI sink_invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WOR
 {
     LONG st = -1;
     IXMLHTTPRequest_get_readyState(sink_req, &st);   /* calling back into the request from the callback */
-    if (id == 0 && sink_calls < 8) sink_states[sink_calls] = st;
+    LONG status = -1;
+    HRESULT shr = IXMLHTTPRequest_get_status(sink_req, &status);
+    if (id == 0 && sink_calls < 16) { sink_states[sink_calls] = st; sink_status_hr[sink_calls] = shr; }
     sink_calls++;
+    if (st == 3 && sink_reopen_url) {   /* nested open+send from the callback */
+        BSTR m = SysAllocString(L"GET"), u = sink_reopen_url;
+        VARIANT vt, ve; VariantInit(&vt); vt.vt = VT_BOOL; vt.boolVal = VARIANT_TRUE; VariantInit(&ve);
+        sink_reopen_url = NULL;
+        if (IXMLHTTPRequest_open(sink_req, m, u, vt, ve, ve) != S_OK || IXMLHTTPRequest_send(sink_req, ve) != S_OK) sink_calls += 100;
+        SysFreeString(m); SysFreeString(u);
+    }
     return S_OK;
 }
 static IDispatchVtbl sink_vtbl = { sink_qi, sink_ref, sink_ref, sink_tic, sink_ti, sink_ids, sink_invoke };
@@ -554,11 +662,10 @@ static void test_xmlhttp(const char *port)
     BSTR ftp = SysAllocString(L"ftp://127.0.0.1/x");
     CHECK(IXMLHTTPRequest_open(x, m, ftp, vf, ve, ve) == (HRESULT)0x80072EE6);   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
     SysFreeString(ftp);
-    /* GET with readyState callbacks (async requests complete inside send) */
-    sink_req = x;
+    /* GET with readyState callbacks: synchronous requests complete inside send */
+    sink_req = x; sink_calls = 0;
     CHECK(IXMLHTTPRequest_put_onreadystatechange(x, &sink) == S_OK);
-    VARIANT vt; VariantInit(&vt); vt.vt = VT_BOOL; vt.boolVal = VARIANT_TRUE;
-    CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && sink_calls == 1 && sink_states[0] == 1);
+    CHECK(IXMLHTTPRequest_open(x, m, u, vf, ve, ve) == S_OK && sink_calls == 1 && sink_states[0] == 1);
     CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == S_OK);
     CHECK(IXMLHTTPRequest_setRequestHeader(x, NULL, hv) == E_INVALIDARG);
     CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
@@ -880,6 +987,7 @@ int main(int argc, char **argv)
     test_validate();
     test_load_paths();
     test_xslt();
+    test_relative_refs();
     test_xml_decl();
     test_schema_cache();
     test_threads();
