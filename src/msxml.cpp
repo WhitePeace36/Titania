@@ -20,6 +20,7 @@
 #include <libxml/HTMLtree.h>
 #include <libxml/xmlsave.h>
 #include <libxml/uri.h>
+#include <libxml/xmlschemas.h>
 #include <libxslt/xsltInternals.h>
 #include <libxslt/transform.h>
 #include <libxslt/variables.h>
@@ -451,6 +452,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     bool prohibit_dtd = true, allow_doc_fn = false, allow_script = false, new_parser = false, normalize_attrs = false,
          inline_schema = false, multi_errors = false, forced_resync = true, server_http = false, populate_defaults = false;
     LONG max_depth = 256, max_size = 0;
+    IUnknown *schemas = NULL;     /* an XMLSchemaCache of ours (putref_schemas) */
     void set_version(int v, bool ft)
     {
         ver = v; free_threaded = ft;
@@ -476,6 +478,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
         for (xmlDocPtr d : retired) xmlFreeDoc(d);
         xmlFreeDoc(xdoc);
+        if (schemas) schemas->Release();
         wrapper_remove(this);
         delete this;
     }
@@ -628,8 +631,9 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI put_ondataavailable(VARIANT) override { return S_OK; }
     HRESULT WINAPI put_ontransformnode(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_namespaces(IXMLDOMSchemaCollection **out) override { if (out) *out = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI get_schemas(VARIANT *v) override { if (v) { tt_VariantInit(v); v->vt = VT_NULL; } return S_FALSE; }
-    HRESULT WINAPI putref_schemas(VARIANT) override { return E_NOTIMPL; }
+    HRESULT WINAPI get_schemas(VARIANT *v) override;
+    HRESULT WINAPI putref_schemas(VARIANT v) override;
+    LONG validate_schema(xmlNodePtr n, std::string *why);
     HRESULT WINAPI validate(IXMLDOMParseError **out) override { return validateNode(this, out); }
     /* the boolean/integer second-level properties: name, member, the msxml version that knows it */
     struct BoolProp { const char *name; bool Document::*field; int since; };
@@ -1700,6 +1704,17 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
             return S_FALSE;
         }
     }
+    /* ... and against the schema of its namespace when a schema cache is set */
+    if (validate_on_parse && schemas) {
+        std::string why;
+        LONG code = validate_schema((xmlNodePtr)d, &why);
+        if (code != 0 && code != 1) {
+            err_code = code; err_reason = why + "\r\n";
+            xmlFreeDoc(d);
+            replace(xmlNewDoc((const xmlChar *)"1.0"));
+            return S_FALSE;
+        }
+    }
     replace(d);
     if (ok) *ok = VARIANT_TRUE;
     return S_OK;
@@ -1753,8 +1768,15 @@ HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
     if (!n) hr = E_POINTER;
     else if (!x || x->doc != xdoc) hr = E_FAIL;
     else if (!xmlDocGetRootElement(xdoc)) { code = (LONG)0xC00CE223; why = "The document is not well-formed."; hr = S_FALSE; }   /* E_XML_NOTWF */
-    else if (!xdoc->intSubset && !xdoc->extSubset) { code = (LONG)0xC00CE224; why = "No DTD or schema to validate against."; hr = S_FALSE; }   /* E_XML_NODTD */
-    else if ((code = validate_tree(x, &why))) hr = S_FALSE;
+    else {
+        bool dtd = xdoc->intSubset || xdoc->extSubset;
+        if (dtd && (code = validate_tree(x, &why))) hr = S_FALSE;
+        else {
+            LONG sc = validate_schema(x, &why);
+            if (sc == 1 && !dtd) { code = (LONG)0xC00CE224; why = "No DTD or schema to validate against."; hr = S_FALSE; }   /* E_XML_NODTD */
+            else if (sc > 1 || sc < 0) { code = sc; hr = S_FALSE; }
+        }
+    }
     if (out) *out = new ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url);
     return hr;
 }
@@ -2125,6 +2147,204 @@ HRESULT create_xsl_template(const GUID &iid, void **out)
     return hr;
 }
 
+/* ---- XMLSchemaCache: XSD schemas for validate()/validateOnParse ---- */
+MSX_GUID(IID_SchemaCollection, 0x373984c8, 0xb845, 0x449b, 0x91, 0xe7, 0x45, 0xac, 0x83, 0x03, 0x6a, 0xde);
+MSX_GUID(IID_SchemaCollection2, 0x50ea08b0, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
+#define M virtual HRESULT WINAPI
+struct IXMLDOMSchemaCollection : IDispatch {
+    M add(BSTR, VARIANT) = 0; M get(BSTR, IXMLDOMNode **) = 0; M remove(BSTR) = 0; M get_length(LONG *) = 0;
+    M get_namespaceURI(LONG, BSTR *) = 0; M addCollection(IXMLDOMSchemaCollection *) = 0; M get__newEnum(IUnknown **) = 0;
+};
+struct IXMLDOMSchemaCollection2 : IXMLDOMSchemaCollection {
+    M validate() = 0; M put_validateOnLoad(VARIANT_BOOL) = 0; M get_validateOnLoad(VARIANT_BOOL *) = 0;
+    M getSchema(BSTR, void **) = 0; M getDeclaration(IXMLDOMNode *, void **) = 0;
+};
+#undef M
+struct SchemaCache;
+SchemaCache *our_cache(IUnknown *u);
+struct ValidationMsg { std::string msg; };
+struct SchemaCache final : IXMLDOMSchemaCollection2 {
+    LONG refs = 1; int ver;
+    bool validate_on_load = true;
+    struct Entry { std::string uri; xmlDocPtr doc; xmlSchemaPtr schema; };
+    std::vector<Entry> entries;
+    explicit SchemaCache(int v) : ver(v) {}
+    static std::unordered_set<const void *> *caches;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        /* MSXML 6 also answers its class id (an internal identity check, seen in Wine's tests) */
+        static const GUID clsid60 = { 0x88d96a07, 0xf192, 0x11d4, { 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5 } };
+        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_SchemaCollection) || same(iid, IID_SchemaCollection2) ||
+            (ver >= 6 && same(iid, clsid60))) { AddRef(); *out = this; return S_OK; }
+        *out = NULL; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) { LOCK; for (Entry &e : entries) free_entry(e); caches->erase(this); delete this; }
+        return (ULONG)r;
+    }
+    NO_DISPATCH
+    static void free_entry(Entry &e) { if (e.schema) xmlSchemaFree(e.schema); if (e.doc) xmlFreeDoc(e.doc); }
+    Entry *find(const std::string &u) { for (Entry &e : entries) if (e.uri == u) return &e; return NULL; }
+    HRESULT WINAPI add(BSTR uri, VARIANT var) override
+    {
+        std::string u = utf8(uri);
+        VARIANT v; tt_VariantInit(&v);
+        if ((var.vt & VT_BYREF) && !var.byref) return E_INVALIDARG;
+        if (tt_VariantCopyInd_(&v, &var) < 0) return E_INVALIDARG;
+        struct Clear { VARIANT *v; ~Clear() { tt_VariantClear(v); } } clear_ = { &v };
+        LOCK;
+        if (v.vt == VT_NULL || v.vt == VT_EMPTY) {   /* removes the namespace's schema */
+            for (size_t i = 0; i < entries.size(); i++) if (entries[i].uri == u) { free_entry(entries[i]); entries.erase(entries.begin() + i); break; }
+            return S_OK;
+        }
+        xmlDocPtr d = NULL;
+        if (v.vt == VT_BSTR) {   /* a schema file */
+            FILE *f = open_url(utf8(v.bstrVal));
+            if (!f) return E_FAIL;
+            std::string bytes; char buf[65536]; size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+            fclose(f);
+            d = xmlReadMemory(bytes.data(), (int)bytes.size(), NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+        } else if ((v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) && v.punkVal) {
+            if (SchemaCache *other = our_cache(v.punkVal)) { HRESULT hr = addCollection(other); return hr; }
+            xmlNodePtr x = unwrap((IXMLDOMNode *)v.punkVal);
+            if (!x) return E_INVALIDARG;
+            d = xmlCopyDoc(x->doc, 1);
+        } else return E_INVALIDARG;
+        if (!d) return E_FAIL;
+        /* the <?xml?> declaration node is no part of the schema */
+        if (is_xml_decl(d->children)) { xmlNodePtr pi = d->children; xmlUnlinkNode(pi); xmlFreeNode(pi); }
+        xmlSchemaParserCtxtPtr pc = xmlSchemaNewDocParserCtxt(d);
+        xmlSchemaPtr sc = NULL;
+        if (pc) {
+            xmlSchemaSetParserStructuredErrors(pc, [](void *, const xmlError *) {}, NULL);
+            sc = xmlSchemaParse(pc);
+            xmlSchemaFreeParserCtxt(pc);
+        }
+        if (!sc) { xmlFreeDoc(d); return E_FAIL; }
+        /* the schema's targetNamespace must be the namespace it is added for */
+        xmlNodePtr root = xmlDocGetRootElement(d);
+        xmlChar *tns = root ? xmlGetProp(root, (const xmlChar *)"targetNamespace") : NULL;
+        bool match = u == (tns ? (const char *)tns : "");
+        xmlFree(tns);
+        if (!match) { xmlSchemaFree(sc); xmlFreeDoc(d); return E_FAIL; }
+        if (Entry *e = find(u)) { free_entry(*e); e->doc = d; e->schema = sc; }
+        else entries.push_back({ u, d, sc });
+        return S_OK;
+    }
+    HRESULT WINAPI get(BSTR uri, IXMLDOMNode **out) override
+    {
+        if (ver >= 6) return E_NOTIMPL;   /* 6.0: neither get nor remove */
+        if (!out) return E_POINTER;
+        *out = NULL;
+        return E_NOTIMPL;                 /* no node object for a compiled schema */
+    }
+    HRESULT WINAPI remove(BSTR uri) override
+    {
+        if (ver >= 6) return E_NOTIMPL;
+        LOCK;
+        std::string u = utf8(uri);
+        for (size_t i = 0; i < entries.size(); i++) if (entries[i].uri == u) { free_entry(entries[i]); entries.erase(entries.begin() + i); break; }
+        return S_OK;
+    }
+    HRESULT WINAPI get_length(LONG *n) override { if (!n) return E_POINTER; LOCK; *n = (LONG)entries.size(); return S_OK; }
+    HRESULT WINAPI get_namespaceURI(LONG i, BSTR *out) override
+    {
+        if (!out) return E_POINTER;
+        LOCK;
+        if (i < 0 || i >= (LONG)entries.size()) return E_FAIL;   /* *out untouched */
+        *out = bstr8n(entries[i].uri);
+        return S_OK;
+    }
+    HRESULT WINAPI addCollection(IXMLDOMSchemaCollection *c) override
+    {
+        if (!c) return E_POINTER;
+        SchemaCache *o = our_cache(c);
+        if (!o) return E_INVALIDARG;
+        LOCK;
+        if (o == this) return S_OK;
+        for (Entry &e : o->entries) {
+            xmlDocPtr d = xmlCopyDoc(e.doc, 1);
+            xmlSchemaParserCtxtPtr pc = d ? xmlSchemaNewDocParserCtxt(d) : NULL;
+            xmlSchemaPtr sc = pc ? xmlSchemaParse(pc) : NULL;
+            if (pc) xmlSchemaFreeParserCtxt(pc);
+            if (!sc) { if (d) xmlFreeDoc(d); return E_FAIL; }
+            if (Entry *m = find(e.uri)) { free_entry(*m); m->doc = d; m->schema = sc; }
+            else entries.push_back({ e.uri, d, sc });
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI validate() override { return S_OK; }   /* schemas are checked when added */
+    HRESULT WINAPI put_validateOnLoad(VARIANT_BOOL b) override { LOCK; validate_on_load = b != VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_validateOnLoad(VARIANT_BOOL *b) override { if (!b) return E_POINTER; LOCK; *b = validate_on_load ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI getSchema(BSTR, void **out) override { if (out) *out = NULL; return E_NOTIMPL; }   /* SOM */
+    HRESULT WINAPI getDeclaration(IXMLDOMNode *, void **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+
+    /* XSD validation of n's subtree against the schema of its root's namespace:
+     * 0 valid, 1 no schema for it, else an MSXML error code */
+    LONG validate_node(xmlNodePtr n, std::string *why)
+    {
+        xmlNodePtr root = n->type == XML_DOCUMENT_NODE ? xmlDocGetRootElement((xmlDocPtr)n) : n;
+        if (!root) return 1;
+        Entry *e = find(root->ns && root->ns->href ? (const char *)root->ns->href : "");
+        if (!e) return 1;
+        xmlSchemaValidCtxtPtr vc = xmlSchemaNewValidCtxt(e->schema);
+        if (!vc) return (LONG)E_OUTOFMEMORY;
+        ValidationMsg m;
+        xmlSchemaSetValidStructuredErrors(vc, [](void *c, const xmlError *err) {
+            ValidationMsg *mm = (ValidationMsg *)c;
+            if (mm->msg.empty() && err && err->message) mm->msg = err->message;
+        }, &m);
+        int r = n->type == XML_DOCUMENT_NODE ? xmlSchemaValidateDoc(vc, (xmlDocPtr)n) : xmlSchemaValidateOneElement(vc, n);
+        xmlSchemaFreeValidCtxt(vc);
+        if (!r) return 0;
+        while (!m.msg.empty() && (m.msg.back() == '\n' || m.msg.back() == '\r')) m.msg.pop_back();
+        if (why) *why = m.msg;
+        return (LONG)0xC00CE225;   /* E_XML_INVALID */
+    }
+};
+std::unordered_set<const void *> *SchemaCache::caches;
+SchemaCache *our_cache(IUnknown *u) { return u && SchemaCache::caches && SchemaCache::caches->count(u) ? (SchemaCache *)u : NULL; }
+HRESULT WINAPI Document::get_schemas(VARIANT *v)
+{
+    if (!v) return E_INVALIDARG;
+    LOCK;
+    tt_VariantInit(v);
+    if (!schemas) { v->vt = VT_NULL; return S_FALSE; }
+    v->vt = VT_DISPATCH; v->pdispVal = (IDispatch *)schemas; schemas->AddRef();
+    return S_OK;
+}
+HRESULT WINAPI Document::putref_schemas(VARIANT v)
+{
+    IUnknown *c = NULL;
+    if (v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) {
+        if (v.punkVal) { LOCK; if (!our_cache(v.punkVal)) return E_FAIL; c = v.punkVal; c->AddRef(); }
+    } else if (v.vt != VT_NULL && v.vt != VT_EMPTY) return E_FAIL;
+    LOCK;
+    if (schemas) schemas->Release();
+    schemas = c;
+    return S_OK;
+}
+/* 0 valid, 1 no schema applies, else an MSXML error code */
+LONG Document::validate_schema(xmlNodePtr n, std::string *why)
+{
+    SchemaCache *c = our_cache(schemas);
+    return c ? c->validate_node(n, why) : 1;
+}
+template <int V> HRESULT create_schema_cache(const GUID &iid, void **out)
+{
+    SchemaCache *c = new SchemaCache(V);
+    { LOCK; if (!SchemaCache::caches) SchemaCache::caches = new std::unordered_set<const void *>(); SchemaCache::caches->insert(c); }
+    HRESULT hr = c->QueryInterface(iid, out);
+    c->Release();
+    return hr;
+}
+
 } // namespace msx
 
 /* for msxml_http.cpp: responseXML and request bodies */
@@ -2168,6 +2388,13 @@ XSL_CLSID(XSLTemplate30, 0xf5078f36, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf
 XSL_CLSID(XSLTemplate40, 0x88d969c3, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
 XSL_CLSID(XSLTemplate60, 0x88d96a08, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
 
+#define SC_CLSID(tag, v, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, msx::create_schema_cache<v>)
+SC_CLSID(XMLSchemaCache, 3, 0x373984c9, 0xb845, 0x449b, 0x91, 0xe7, 0x45, 0xac, 0x83, 0x03, 0x6a, 0xde);
+SC_CLSID(XMLSchemaCache26, 3, 0xf5078f1d, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+SC_CLSID(XMLSchemaCache30, 3, 0xf5078f34, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+SC_CLSID(XMLSchemaCache40, 4, 0x88d969c2, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+SC_CLSID(XMLSchemaCache60, 6, 0x88d96a07, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+
 /* ProgIDs for CLSIDFromProgID (ole32) */
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 __attribute__((constructor)) static void msxml_progids(void)
@@ -2185,6 +2412,11 @@ __attribute__((constructor)) static void msxml_progids(void)
     tt_com_register_progid("Msxml2.FreeThreadedDOMDocument.4.0", &CLSID_FreeThreaded40);
     tt_com_register_progid("Msxml2.DOMDocument.6.0", &CLSID_DOMDocument60);
     tt_com_register_progid("Msxml2.FreeThreadedDOMDocument.6.0", &CLSID_FreeThreaded60);
+    tt_com_register_progid("Msxml2.XMLSchemaCache", &CLSID_XMLSchemaCache);
+    tt_com_register_progid("Msxml2.XMLSchemaCache.2.6", &CLSID_XMLSchemaCache26);
+    tt_com_register_progid("Msxml2.XMLSchemaCache.3.0", &CLSID_XMLSchemaCache30);
+    tt_com_register_progid("Msxml2.XMLSchemaCache.4.0", &CLSID_XMLSchemaCache40);
+    tt_com_register_progid("Msxml2.XMLSchemaCache.6.0", &CLSID_XMLSchemaCache60);
     tt_com_register_progid("Msxml2.XSLTemplate", &CLSID_XSLTemplate);
     tt_com_register_progid("Msxml2.XSLTemplate.2.6", &CLSID_XSLTemplate26);
     tt_com_register_progid("Msxml2.XSLTemplate.3.0", &CLSID_XSLTemplate30);

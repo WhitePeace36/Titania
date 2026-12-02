@@ -599,6 +599,68 @@ static void test_xmlhttp(const char *port)
     SysFreeString(m); SysFreeString(u); SysFreeString(hn); SysFreeString(hv); SysFreeString(xt); SysFreeString(none);
 }
 
+/* XMLSchemaCache60: XSD schemas for validate() and validateOnParse */
+static void test_schema_cache(void)
+{
+    static const WCHAR xsd[] = L"<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:cfg\" elementFormDefault=\"qualified\">"
+        L"<xs:element name=\"cfg\"><xs:complexType><xs:sequence><xs:element name=\"w\" type=\"xs:int\"/></xs:sequence></xs:complexType></xs:element></xs:schema>";
+    IXMLDOMSchemaCollection2 *c = NULL;
+    IXMLDOMDocument2 *s = new_doc(&CLSID_DOMDocument60), *d = new_doc(&CLSID_DOMDocument60);
+    BSTR ns = SysAllocString(L"urn:cfg"), other = SysAllocString(L"urn:other"), b = NULL;
+    LONG n = -1;
+    CHECK(CoCreateInstance(&CLSID_XMLSchemaCache60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMSchemaCollection2, (void **)&c) == S_OK && c);
+    if (!c || !s || !d) return;
+    CHECK(load_str(s, xsd) == S_OK);
+    VARIANT v; VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = (IDispatch *)s;
+    CHECK(IXMLDOMSchemaCollection2_add(c, other, v) == E_FAIL);   /* targetNamespace differs */
+    CHECK(IXMLDOMSchemaCollection2_add(c, ns, v) == S_OK);
+    CHECK(IXMLDOMSchemaCollection2_get_length(c, &n) == S_OK && n == 1);
+    CHECK(IXMLDOMSchemaCollection2_get_length(c, NULL) == E_POINTER);
+    CHECK(IXMLDOMSchemaCollection2_get_namespaceURI(c, 0, &b) == S_OK && beq(b, L"urn:cfg")); SysFreeString(b);
+    b = (BSTR)1;
+    CHECK(IXMLDOMSchemaCollection2_get_namespaceURI(c, 1, &b) == E_FAIL && b == (BSTR)1);
+    CHECK(IXMLDOMSchemaCollection2_get_namespaceURI(c, 0, NULL) == E_POINTER);
+    CHECK(IXMLDOMSchemaCollection2_remove(c, ns) == E_NOTIMPL);   /* 6.0 */
+    /* a schema document that is no schema */
+    IXMLDOMDocument2 *junk = new_doc(&CLSID_DOMDocument60);
+    CHECK(load_str(junk, L"<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:j\"><xs:element/></xs:schema>") == S_OK);
+    BSTR jn = SysAllocString(L"urn:j");
+    v.pdispVal = (IDispatch *)junk;
+    CHECK(IXMLDOMSchemaCollection2_add(c, jn, v) == E_FAIL);
+    SysFreeString(jn); IXMLDOMDocument2_Release(junk);
+    v.vt = VT_I4; v.lVal = 1;
+    CHECK(IXMLDOMSchemaCollection2_add(c, ns, v) == E_INVALIDARG);
+    /* the document: schemas round trip, validate against them */
+    VARIANT sv; VariantInit(&sv);
+    CHECK(IXMLDOMDocument2_get_schemas(d, &sv) == S_FALSE && sv.vt == VT_NULL);
+    v.vt = VT_DISPATCH; v.pdispVal = (IDispatch *)c;
+    CHECK(IXMLDOMDocument2_putref_schemas(d, v) == S_OK);
+    CHECK(IXMLDOMDocument2_get_schemas(d, &sv) == S_OK && sv.vt == VT_DISPATCH && sv.pdispVal == (IDispatch *)c); VariantClear(&sv);
+    v.vt = VT_DISPATCH; v.pdispVal = (IDispatch *)s;   /* not a schema cache */
+    CHECK(IXMLDOMDocument2_putref_schemas(d, v) == E_FAIL);
+    CHECK(load_str(d, L"<cfg xmlns=\"urn:cfg\"><w>12</w></cfg>") == S_OK);
+    IXMLDOMParseError *pe = NULL; LONG code = -1;
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_OK && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_FALSE && code == 0);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    /* validateOnParse: an invalid document does not load */
+    CHECK(load_str(d, L"<cfg xmlns=\"urn:cfg\"><w>twelve</w></cfg>") == S_FALSE && parse_code(d, NULL) == (LONG)0xC00CE225);
+    /* off: it loads and validate() reports it */
+    CHECK(IXMLDOMDocument2_put_validateOnParse(d, VARIANT_FALSE) == S_OK);
+    CHECK(load_str(d, L"<cfg xmlns=\"urn:cfg\"><w>twelve</w></cfg>") == S_OK);
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE225);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
+    /* a namespace without a schema */
+    CHECK(load_str(d, L"<x xmlns=\"urn:none\"/>") == S_OK);
+    CHECK(IXMLDOMDocument2_validate(d, &pe) == S_FALSE && pe && IXMLDOMParseError_get_errorCode(pe, &code) == S_OK && code == (LONG)0xC00CE224);
+    if (pe) IXMLDOMParseError_Release(pe);
+    /* NULL clears; the cache outlives the document's reference */
+    VariantInit(&v); v.vt = VT_NULL;
+    CHECK(IXMLDOMDocument2_putref_schemas(d, v) == S_OK && IXMLDOMDocument2_get_schemas(d, &sv) == S_FALSE);
+    IXMLDOMSchemaCollection2_Release(c);
+    IXMLDOMDocument2_Release(s); IXMLDOMDocument2_Release(d);
+    SysFreeString(ns); SysFreeString(other);
+}
+
 int main(int argc, char **argv)
 {
     CoInitialize(NULL);
@@ -754,6 +816,7 @@ int main(int argc, char **argv)
     test_load_paths();
     test_xslt();
     test_xml_decl();
+    test_schema_cache();
     if (argc > 1) test_xmlhttp(argv[1]); else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     CoUninitialize();
     if (!fails) printf("MSXML OK\n");
