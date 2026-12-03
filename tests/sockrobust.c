@@ -422,6 +422,32 @@ static USHORT unused_udp_port(void)
     closesocket(u);
     return ntohs(a.sin_port);
 }
+/* bug: SIO_UDP_CONNRESET with a one-byte flag (.NET's "new byte[] { Convert.ToByte(false) }", in and out: BattleBit
+ * Remastered) failed with WSAEFAULT; Windows takes it, and it switches the reset off and on as a BOOL does */
+static void udp_connreset_byte(void)
+{
+    char buf[16] = "ping"; u_long one = 1;
+    for (int on = 0; on <= 1; on++) {
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a = loopback(unused_udp_port());
+        BYTE flag = (BYTE)on, out = 0x55; DWORD n = 77;
+        CHECK(WSAIoctl(u, SIO_UDP_CONNRESET, &flag, 1, &out, 1, &n, NULL, NULL) == 0 && n == 0 && out == 0x55);
+        CHECK(!connect(u, (struct sockaddr *)&a, sizeof a));
+        CHECK(!ioctlsocket(u, FIONBIO, &one));
+        for (int i = 0; i < 4; i++) { CHECK(send(u, buf, 4, 0) == 4); Sleep(5); }
+        Sleep(50);
+        EXPECT_ERR(recv(u, buf, sizeof buf, 0), on ? WSAECONNRESET : WSAEWOULDBLOCK);
+        closesocket(u);
+    }
+    /* a whole BOOL is taken too; no flag at all is still a fault */
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    BOOL high = 0x100; DWORD n = 0;
+    CHECK(WSAIoctl(u, SIO_UDP_CONNRESET, &high, sizeof high, NULL, 0, &n, NULL, NULL) == 0);
+    BYTE flag = 0;
+    EXPECT_ERR(WSAIoctl(u, SIO_UDP_CONNRESET, &flag, 0, NULL, 0, &n, NULL, NULL), WSAEFAULT);
+    EXPECT_ERR(WSAIoctl(u, SIO_UDP_CONNRESET, NULL, 1, NULL, 0, &n, NULL, NULL), WSAEFAULT);
+    closesocket(u);
+}
 /* bug: send on a connected UDP socket failed with WSAECONNREFUSED after the peer's port answered with
  * ICMP port unreachable; Windows sends, and the next receive fails once with WSAECONNRESET */
 static void udp_port_unreachable(void)
@@ -1340,6 +1366,7 @@ int main(void)
     RUN(last_close_wakes_blocked);
     RUN(close_race);
     RUN(udp_port_unreachable);
+    RUN(udp_connreset_byte);
     RUN(udp_unconnected_unreachable);
     RUN(close_fd_reuse);
     RUN(blocking_calls_alertable);

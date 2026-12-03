@@ -269,10 +269,16 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (on) { if (idle < 1) idle = 1; if (intvl < 1) intvl = 1; setsockopt(r.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle); setsockopt(r.fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl); }
         return done(0);
     }
-    case 0x9800000C:   /* SIO_UDP_CONNRESET: whether ICMP port unreachable fails the next receive */
-        if (!in || inl < sizeof(BOOL)) return fault();
-        if (r.s->type == SOCK_DGRAM) { bool on = *(const BOOL *)in != 0; __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED); if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on); }
+    case 0x9800000C: {   /* SIO_UDP_CONNRESET: whether ICMP port unreachable fails the next receive */
+        /* the flag is a BOOLEAN to the driver: one byte is enough (bug: WSAEFAULT for less than a BOOL; .NET programs
+           pass "new byte[] { Convert.ToByte(false) }", BattleBit Remastered's UDPSocket threw "Bad address"); a BOOL
+           is on when any of its bytes is */
+        if (!in || !inl) return fault();
+        bool on = false;
+        for (DWORD i = 0; i < inl && i < sizeof(BOOL); i++) on |= ((const BYTE *)in)[i] != 0;
+        if (r.s->type == SOCK_DGRAM) { __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED); if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on); }
         return done(0);
+    }
     case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
         return done(0);
     case 0x48000005: {   /* SIO_GET_BROADCAST_ADDRESS: the limited broadcast address */
