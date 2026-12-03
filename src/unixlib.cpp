@@ -1,6 +1,7 @@
 /*
  * Host for Wine/Proton unix libraries: the Linux half (x86_64-unix/foo.so) of a split PE+Linux DLL
- * such as Proton's lsteamclient (Steam client bridge), vrclient, wineopenxr or amd_ags.
+ * such as Proton's lsteamclient (Steam client bridge), vrclient or wineopenxr (Proton's amd_ags_x64 is one too;
+ * Titania serves AGS with its own builtin, src/amd_ags.cpp).
  *
  *   PE side   winecrt0's __wine_init_unix_call finds ntdll's "__wine_unix_call_dispatcher" data export
  *             and asks NtQueryVirtualMemory(MemoryWineLoadUnixLib = 1000) for the library handle

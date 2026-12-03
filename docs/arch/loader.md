@@ -31,6 +31,14 @@ resolves imports, applies section protections, and handles:
   builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
   Microsoft's redistributables' DLLs have no builtin: a missing one is installed before the program
   starts ([crt.md](crt.md)).
+- **AMD driver libraries** (`src/amd_*.cpp`, decided for G8). A game's `amd_ags_x64.dll` /
+  `amd_ags_x86.dll` never loads: AMD's AGS needs AMD's Windows driver and fails or crashes without
+  it. The builtin stands in (as in Proton), keeps the game file's path as its module name
+  (`GetModuleFileName`) and reads the file's version resource (else its exports) to pick the AGS
+  interface version; `amd_ags_x64=n` loads the game's copy, `=b` still reads the game's file. `atiadlxx`/`atiadlxy` (ADL) and
+  `amdxc64` (64-bit) exist only when sysfs shows an AMD GPU (`PROTON_HIDE_AMD_GPU` /
+  `WINE_HIDE_AMD_GPU` hide it), as on Windows, where AMD's driver installs them. Proton keeps
+  `atiadlxx` disabled unless a game is listed; `atiadlxx=n` (with no native copy) does that here.
 - **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
   with `ERROR_CALL_NOT_IMPLEMENTED`, so a missing API never crashes the loader.
   `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names

@@ -156,6 +156,33 @@ factory and adapter, create the device through `D3D10CoreCreateDevice` (DllMain 
 DLLs runs first), query `ID3D10Device1` for the `*1` variants and create the swap chain through
 the factory. The effects framework and the shader compiler entry points return `E_NOTIMPL`.
 
+## AMD driver libraries (`src/amd_ags.cpp`, `src/amd_adl.cpp`, `src/amd_gpu.cpp`)
+
+- **GPU data** from the host: Vulkan (names, IDs, heaps, PCI address; DXGI's order, discrete
+  first), `AMDGPU_INFO_DEV_INFO` on the render node (ASIC family, CUs, ROPs, clocks, memory type
+  and width) and sysfs (temperature, load, VRAM use). Monitors from user32, HDR from DXVK's
+  `IDXGIOutput6::GetDesc1`. Driver version strings are Proton's ("99.19.02-...", "99.10.2").
+- **AGS** 4.0, 5.0-5.4.2 and 6.0-6.3: per-version structures and return codes (static_asserts pin
+  the sizes of AMD's headers, x64 and i386). D3D11/D3D12 devices come from DXVK/VKD3D-Proton;
+  DX11 extensions map to `ID3D11VkExtContext` (depth bounds, UAV overlap = barrier
+  control, multi-draw indirect [count]); before 5.3 the calls name no device context: an entry
+  thunk per export picks the signature by the context's version and the calls act on the
+  immediate context of the device AGS created or was given. DX12 extensions are what
+  `ID3D12DeviceExt3` reports.
+  `agsSetDisplayMode` sets DXVK's global HDR state (`IDXGIVkInteropFactory1`).
+- **ADL**: one adapter per monitor on the GPU that drives them, one per other AMD GPU. Besides
+  the basics also what Proton added for games (Primary, Modes, MemoryInfo2, AdapterInfoX4,
+  VersionsX3, Overdrive6 read-only, FreeSync caps from the DRM connector's `vrr_capable` and
+  the EDID range, SourceContentAttribute = DXVK's HDR state, empty SLS/profile lists). The
+  remaining ~1100 exports of AMD's DLL return `ADL_ERR_NOT_SUPPORTED` (`amd_adl_stubs.inc`).
+- **amdxc64**: VKD3D-Proton loads it on AMD GPUs. `IAmdExtAntiLagApi` is VKD3D-Proton's own
+  (`VK_AMD_anti_lag`); `IAmdExtFfxApi` hands FidelityFX to AMD's `amdxcffx64.dll` (FSR 4) with
+  `FSR4_UPGRADE=1`, from the prefix or an installed Proton's `contrib/`, only when the D3D12
+  device reports VKD3D-Proton's `D3D12_AGS_EXTENSION_WMMA_FP8` (`VK_KHR_cooperative_matrix` +
+  `VK_EXT_shader_float8`: RDNA4 on RADV); otherwise the game keeps its FSR. Not testable on the
+  GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
+  (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
+
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 
 - Objects live in a generation-checked handle table.

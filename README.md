@@ -33,6 +33,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Direct3D 11 via DXVK** (d3d11 + dxgi, swapchain, present) | ✅ |
 | **Direct3D 8, 9, 10 via DXVK** (d3d10.dll/d3d10_1.dll are Titania's, over DXVK's d3d10core) | ✅ |
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
+| AMD driver libraries: AGS 4.0-6.3 (`amd_ags_x64`/`x86`, replaces the game's copy), ADL (`atiadlxx`), `amdxc64` for VKD3D-Proton (Anti-Lag, FSR 4 upgrade with `FSR4_UPGRADE=1`); real GPU data from Vulkan and amdgpu | ✅ |
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |

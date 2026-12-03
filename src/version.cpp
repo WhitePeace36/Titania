@@ -158,7 +158,10 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
         }
     }
     if (have_file && version_resource(f, out)) return true;
-    if (tt_is_builtin_dll(stem.c_str())) { out = synth(base); return true; }
+    /* a game's amd_ags DLL the builtin stands in for (src/amd_ags.cpp) is the game's file: without a version
+     * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
+    bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
+    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); return true; }
     tt_set_last_error(have_file ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 2);
     return false;
 }
@@ -355,3 +358,17 @@ TT_EXPORTS("version", version,
 
 /* the version block Titania gives a builtin DLL (the stub files of src/builtin_programs.cpp carry it) */
 std::vector<uint8_t> tt_version_synth(const char *file) { return synth(file); }
+
+/* amd_ags.cpp: the file version (VS_FIXEDFILEINFO dwFileVersionMS/LS) of a PE file's own version resource,
+ * never a synthesised one: false when the file has none */
+bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls)
+{
+    std::vector<uint8_t> f, block;
+    if (!unix_path || !read_file(unix_path, f) || !version_resource(f, block) || block.size() < 6) return false;
+    const uint8_t *v; UINT len; bool text;
+    if (!query(block.data(), u"\\", &v, &len, &text) || !v || len < 16) return false;
+    uint32_t sig; memcpy(&sig, v, 4);
+    if (sig != 0xFEEF04BD) return false;
+    memcpy(ms, v + 8, 4); memcpy(ls, v + 12, 4);
+    return true;
+}

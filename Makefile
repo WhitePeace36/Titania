@@ -195,7 +195,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave mfengine
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave mfengine amdlibs
 TEST_LIBS := -lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -267,6 +267,22 @@ $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(UNIXCC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
+# a game's amd_ags DLL per AGS release (the builtin stands in for it and reads its version resource; 4.0.3 and
+# 6.0 have none: judged by their exports; "proton" is Proton's own DLL, which tells nothing)
+AGSFIX := $(BUILD)/tests/amdlibs
+AGSDLL := amd_ags_$(if $(filter i386,$(ARCH)),x86,x64).dll
+$(BUILD)/tests/amdlibs.exe: tests/amdlibs.c tests/amdlibs_dll.c tests/amdlibs_dll.rc | $(BUILD)/tests
+	for v in 320,3,2,0 505,5,0,5 511,5,1,1 521,5,2,1 530,5,3,0 540,5,4,0 541,5,4,1 542,5,4,2 620,6,2,0 630,6,3,0; do \
+	  set -- $$(echo $$v | tr , ' '); mkdir -p $(AGSFIX)/$$1 && \
+	  $(WINDRES) -DAGS_MA=$$2 -DAGS_MI=$$3 -DAGS_PA=$$4 -o $(AGSFIX)/$$1/rc.o tests/amdlibs_dll.rc && \
+	  $(MINGW) -O2 -shared -static $$([ $$2 = 6 ] && echo -DAGS_V6) -o $(AGSFIX)/$$1/$(AGSDLL) tests/amdlibs_dll.c $(AGSFIX)/$$1/rc.o || exit 1; \
+	done
+	mkdir -p $(AGSFIX)/403 $(AGSFIX)/600 $(AGSFIX)/proton
+	$(MINGW) -O2 -shared -static -DAGS_V4 -o $(AGSFIX)/403/$(AGSDLL) tests/amdlibs_dll.c
+	$(MINGW) -O2 -shared -static -DAGS_V6 -o $(AGSFIX)/600/$(AGSDLL) tests/amdlibs_dll.c
+	$(MINGW) -O2 -shared -static -DAGS_V6 -DAGS_BOTH -o $(AGSFIX)/proton/$(AGSDLL) tests/amdlibs_dll.c
+	mkdir -p $(AGSFIX)/ffx && $(MINGW) -O2 -shared -static -DFFX -o $(AGSFIX)/ffx/amdxcffx64.dll tests/amdlibs_dll.c
+	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
 # anti-cheat runtimes (tests/anticheat.sh lays the files out): stand-ins for a game's client DLL and Linux library,
 # the Proton runtime's bridge (PE + Linux half), and the program with the launchers' version resources
 ACFIX := $(BUILD)/tests/anticheat_fix

@@ -734,6 +734,11 @@ wayland_tests() {  # compositor-label
         run "d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)" "D3D12 OK" ../titania d3d12clear.exe 120
         run "d3d12clear vsync off (sync interval 0)" "D3D12 OK" ../titania d3d12clear.exe 300 0 ${WL_UNPACED:+unpaced}
     else skip d3d12clear "add a VKD3D-Proton x64 directory to TITANIA_DLL_PATH"; fi
+    # AMD's driver libraries: AGS for every interface version (in place of a game's amd_ags DLL), ADL, amdxc64;
+    # D3D11/D3D12 devices through AGS when DXVK / VKD3D-Proton are in TITANIA_DLL_PATH
+    run "amdlibs (AGS 3.2-6.3 builtin for the game's DLL, ADL, amdxc64, D3D through AGS)" "AMDLIBS OK" ../titania amdlibs.exe
+    run "amdlibs native (TITANIA_DLLOVERRIDES: the game's own AGS, no ADL)" "AMDLIBS NATIVE OK" env TITANIA_DLLOVERRIDES="amd_ags_x64,amd_ags_x86,atiadlxx=n" ../titania amdlibs.exe native
+    run "amdlibs =b (TITANIA_DLLOVERRIDES: the builtin still reads the game's AGS version)" "AMDLIBS BUILTIN OK" env TITANIA_DLLOVERRIDES="amd_ags_x64,amd_ags_x86=b" ../titania amdlibs.exe builtin
     # an installed Proton's components, found without TITANIA_DLL_PATH (src/proton.cpp)
     if [ -n "$TT_PROTON_DIR" ]; then
         run "d3d11clear (Proton's DXVK, no TITANIA_DLL_PATH)" "D3D11 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" ../titania d3d11clear.exe 60

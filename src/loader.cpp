@@ -165,6 +165,14 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
      * it is a missing DLL, which installs the framework (src/redist.cpp) */
     if (!strcmp(lname, "mscoree")) { extern bool tt_mscoree_present(void); return tt_mscoree_present() ? "mscoree" : NULL; }
+    /* AMD's driver libraries (src/amd_*.cpp). AGS (amd_ags_x64 / amd_ags_x86, shipped by games) is always the
+     * builtin: see tt_load_library. ADL (atiadlxx, atiadlxy: one table) and the D3D12 driver extension library
+     * amdxc64 exist only where an AMD GPU is, as on Windows, where AMD's driver installs them */
+    if (!strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86")) return TT_64 ? "amd_ags_x64" : "amd_ags_x86";
+    if (!strcmp(lname, "atiadlxx") || !strcmp(lname, "atiadlxy") || (TT_64 && !strcmp(lname, "amdxc64"))) {
+        extern bool tt_amd_gpu_installed(void);
+        return tt_amd_gpu_installed() ? (strncmp(lname, "ati", 3) ? "amdxc64" : "atiadlxx") : NULL;
+    }
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins. Only names Windows
      * itself has: those of Microsoft's redistributables (d3dcompiler_33..43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX 1.x of
      * the DirectX runtime; vcruntime140/msvcp140 of the VC++ runtime) have no builtin, src/redist.cpp installs them. */
@@ -807,7 +815,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
  * served from the registry. */
-static tt_module *builtin_module(const char *lname_noext)
+static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr)
 {
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     snprintf(m->name, sizeof m->name, "%s.dll", lname_noext);
@@ -876,7 +884,9 @@ static tt_module *builtin_module(const char *lname_noext)
     mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
     snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s", m->name);
-    m->win_path = tt_u2w(wp, -1);
+    char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
+    m->win_path = tt_u2w(sf ? sf : wp, -1);
+    free(sf);
     m->tls_index = -1;
     m->refcount = 1;
     m->initialized = true;
@@ -1726,6 +1736,16 @@ static void redist_start_scan(tt_module *exe)
     scan_install(missing, true);
 }
 
+/* the game's amd_ags file the builtin last stood in for (under the loader lock) */
+static char *ags_replaced;
+bool tt_loader_replaced_native(const char *lname, char *out, size_t n)
+{
+    tt::ScopedLock l(tt_loader_lock);
+    if (strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86") || !ags_replaced) return false;
+    snprintf(out, n, "%s", ags_replaced);
+    return true;
+}
+
 static void notify_dll(tt_module *m, ULONG reason);
 tt_module *tt_load_library(const char *name, DWORD *err)
 {
@@ -1739,7 +1759,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (is_builtin_only(lname)) only_builtin = true;
     if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
     char ovr = only_builtin ? 0 : dll_override(lname);
-    if (ovr == 'b' && builtin_group(lname)) only_builtin = true;
+    /* =b: the builtin without a search, except AGS, whose builtin needs the game's file to know its interface version
+     * (bug: amd_ags_x64=b, Proton's habit, made a 5.0-5.4.0 game run on the 5.4.1 layouts); the builtin wins below */
+    bool ags = !strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86");
+    if (ovr == 'b' && builtin_group(lname) && !ags) only_builtin = true;
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
@@ -1762,7 +1785,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         /* a load from outside a scan (a LoadLibrary; the program's start has its own, redist_start_scan): the import
          * closure of the file found, or the name itself (a bare name: a full path that does not exist is a missing
          * file, not a missing runtime, review 73b L6), installed before anything maps, without the loader lock */
-        if (!tt_list_imports && !scan_hits && !loading_exe_imports && loader_lock_depth() == 1 && tt_redist_automatic()) {
+        /* (not for a game's amd_ags DLL: the builtin stands in, the file never maps) */
+        if (!tt_list_imports && !scan_hits && !loading_exe_imports && loader_lock_depth() == 1 && !(ags && ovr != 'n') && tt_redist_automatic()) {
             std::vector<std::string> missing;
             std::vector<scan_file> files;
             std::vector<std::pair<std::string, int>> todo;
@@ -1790,6 +1814,19 @@ tt_module *tt_load_library(const char *name, DWORD *err)
          * lock), or an install this process did not wait for put it on the Path (1: search again) */
         if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports))
             have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
+    }
+    /* AMD GPU Services: games ship AMD's amd_ags DLL, which needs AMD's Windows driver; the builtin replaces it
+     * (TITANIA_DLLOVERRIDES=amd_ags_x64=n keeps it), as Proton does. The game's file stays the module's name and
+     * tells the builtin which AGS interface version the game was built with (src/amd_ags.cpp). */
+    char *ags_file = NULL;
+    if (!only_builtin && ovr != 'n' && ags) {
+        if (have_file) {
+            ags_file = strdup(path);
+            free(ags_replaced);
+            ags_replaced = strdup(path);
+            TT_TRACE("%s: the builtin stands in for %s\n", lname, path);
+        }
+        have_file = false;
     }
     /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; TITANIA_EAC, TITANIA_BATTLEYE) */
     char *stands_for = NULL;   /* the game's DLL a bridge is loaded for */
@@ -1845,13 +1882,14 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if ((builtin_group(lname) && ovr != 'n') || only_builtin) {
-        m = builtin_module(lname);
+        m = builtin_module(lname, ags_file);
         new_builtin = true;
         if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
     } else {
         *err = ERROR_MOD_NOT_FOUND;
         TT_TRACE("module %s not found\n", name);
     }
+    free(ags_file);
     pthread_mutex_unlock(&tt_loader_lock);
     /* what a builtin's DllMain would do, outside the loader lock */
     if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
