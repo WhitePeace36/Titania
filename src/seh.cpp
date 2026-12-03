@@ -44,7 +44,7 @@ extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
 static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
 {
     tt_thread *t = tt_current();
-    if (t->sock_pins) tt_sock_unwound(t, *(uintptr_t *)((char *)buf + 0x10));   /* the saved Rsp */
+    if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, *(uintptr_t *)((char *)buf + 0x10));   /* the saved Rsp */
     tt_longjmp_raw(buf, v);
 }
 
@@ -596,7 +596,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
     g->code = rec->ExceptionCode;
     tt_seh_frames_left(g->sp);
     tt_thread *t = tt_current();
-    if (t->sock_pins) tt_sock_unwound(t, g->sp);   /* Winsock calls below the guard end */
+    if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, g->sp);   /* Winsock calls below the guard end */
     longjmp(g->jb, 1);
 }
 /* fiber.cpp: each fiber has its own guards (bug: thread-wide, a guard set on one fiber was unlinked by another's
@@ -773,7 +773,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         rec = &local_rec;
     }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end_frame ? 0 : EXCEPTION_EXIT_UNWIND);
-    if (end_frame) { tt_thread *t = tt_current(); if (t->sock_pins) tt_sock_unwound(t, (uintptr_t)end_frame); }   /* Winsock calls below the target end */
+    if (end_frame) { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end_frame); }   /* Winsock calls below the target end */
     *context = *captured;
     int level = ddepth;
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */

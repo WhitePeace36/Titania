@@ -528,7 +528,7 @@ extern "C" void tt_longjmp_unwind(const jump_buffer32 *buf)
     tt_seh_frames_left(buf->Esp);
     DWORD cur;
     __asm__ volatile("movl %%fs:0, %0" : "=r"(cur));
-    { tt_thread *t = tt_current(); if (t->sock_pins) tt_sock_unwound(t, buf->Esp); }   /* Winsock calls in the frames it leaves end */
+    { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, buf->Esp); }   /* Winsock calls in the frames it leaves end */
     if (buf->Cookie != JMP_COOKIE) return;
     if (buf->Registration && cur != buf->Registration) tt_RtlUnwind((void *)buf->Registration, NULL, NULL, NULL);
     if (buf->Registration && buf->UnwindFunc) ((void (WINAPI *)(const jump_buffer32 *))buf->UnwindFunc)(buf);

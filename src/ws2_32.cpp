@@ -22,6 +22,7 @@ int tt_ws2::errno_to_wsa(int e)
 {
     switch (e) {
     case EINTR: return WSAEINTR;
+    case ECANCELED: return 995;   /* WSA_OPERATION_ABORTED: CancelSynchronousIo on a synchronous socket (wait_fd) */
     case EBADF: return WSAENOTSOCK;
     case EACCES: case EPERM: return WSAEACCES;
     case EFAULT: return WSAEFAULT;
@@ -1080,16 +1081,10 @@ uint64_t tt_ws2::mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); ret
  * the socket and its waiters alone. */
 /* runs the calling thread's queued user APCs (an alertable zero wait), outside the ms_abi callers' hot path */
 __attribute__((noinline)) void tt_ws2::run_user_apcs() { tt_wait_single((HANDLE)(LONG_PTR)-1, 0, true); }
-static void sockwake_handler(int) {}
-static int sockwake_ready;
 __thread pid_t tt_ws2::sockwake_tid;
 void tt_ws2::sockwake_prepare()
 {
-    if (!__atomic_load_n(&sockwake_ready, __ATOMIC_ACQUIRE)) {   /* idempotent: a racing second sigaction installs the same */
-        struct sigaction sa = {}; sa.sa_handler = sockwake_handler; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_ONSTACK;
-        sigaction(SIG_SOCKWAKE, &sa, nullptr);
-        __atomic_store_n(&sockwake_ready, 1, __ATOMIC_RELEASE);
-    }
+    tt_iowake_prepare();   /* (shared with synchronous I/O, iocp.cpp) */
     if (!sockwake_tid) sockwake_tid = (pid_t)syscall(SYS_gettid);
 }
 /* s->m held: the fd the waiters sleep on goes away */
@@ -1129,10 +1124,11 @@ void tt_sock_thread_gone(tt_thread *t)
     free(pt);
 }
 /* an SEH/C++ unwind or a longjmp to the frame at sp (seh.cpp, seh32.cpp, msvcrt_eh32.cpp): the Winsock
- * calls below it are abandoned without their destructors */
+ * calls below it are abandoned without their destructors (callers: when t->sock_pins or a SyncIo mark is set) */
 void tt_sock_unwound(tt_thread *t, uintptr_t sp)
 {
     if (pin_table *pt = (pin_table *)t->sock_pins; pt && pt->n && pt->low < sp) pins_drop_below(t, sp, false);
+    if ((t->sio & 3) && t->sio_stack == t->stack_base && (uintptr_t)t->sio_frame < sp) tt_sio_drop(t);   /* a synchronous socket wait's mark (tt::SyncIo) */
 }
 /* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, the socket
  * was closed). The caller's fd is polled only while it is still the socket's (checked at registration). The
@@ -1179,7 +1175,12 @@ bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
        until the call returned, so an accept that an APC was to satisfy hung) */
     tt_thread *me = alertable ? w.t : nullptr;
     uint64_t end = ms ? mono_ms() + ms : 0;
+    /* a synchronous socket's wait is synchronous I/O: CancelSynchronousIo ends it (errno ECANCELED). Windows' socket()
+       sockets are overlapped: their blocking calls wait in user mode, which it does not reach (ERROR_NOT_FOUND). */
+    tt::SyncIo sio(s->sync_io);
+    if (s->sync_io) sio.begin();
     for (;;) {
+        if (sio.cancelled()) { errno = ECANCELED; return false; }
         int fd = waiter_add(s, &w, cfd);
         if (fd < 0) return false;
         pollfd p = { fd, ev, 0 };
@@ -1193,6 +1194,7 @@ bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
         waiter_remove(s, &w);
         if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; return false; }
         if (r > 0) { if (!udp_err_nothing(s, p, ev)) return true; }
+        else if (r < 0 && e == EINTR && sio.cancelled()) { errno = ECANCELED; return false; }
         else if (r == 0 || e != EINTR) { errno = ETIMEDOUT; return false; }
         else if (me && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
         if (end && mono_ms() >= end) { errno = ETIMEDOUT; return false; }

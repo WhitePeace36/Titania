@@ -29,6 +29,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     SOCKET s = sock_handle(fd, family, type, proto, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     if (s == INVALID_SOCKET) close(fd);
+    else if (!(flags & WSA_FLAG_OVERLAPPED)) { sref r; if (r.get(s)) r.s->sync_io = true; }
     return s;
 }
 static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
@@ -117,6 +118,7 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
     SOCKET out = sock_handle(fd, r.s->family, r.s->type, r.s->proto, true, &ns);
     if (out == INVALID_SOCKET) { close(fd); return INVALID_SOCKET; }
     ns->state = ST_CONNECTED; ns->connected_at = time(nullptr);
+    ns->sync_io = r.s->sync_io;   /* the listening socket's attributes */
     pthread_mutex_lock(&r.s->m);   /* the accepted socket inherits WSAEventSelect / WSAAsyncSelect */
     if (r.s->ev) {
         ns->ev = r.s->ev; __atomic_add_fetch(&ns->ev->refs, 1, __ATOMIC_ACQ_REL);

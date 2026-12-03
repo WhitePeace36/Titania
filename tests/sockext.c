@@ -12,6 +12,7 @@
 #include <mstcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -991,6 +992,114 @@ static void addrinfo_ex(void)
     CloseHandle(wov.hEvent);
 }
 
+/* CancelSynchronousIo: a synchronous socket's (WSASocket without WSA_FLAG_OVERLAPPED, and what it accepts) blocking
+ * accept and recv end with WSA_OPERATION_ABORTED and the socket stays usable; socket() makes overlapped sockets, whose
+ * blocking calls wait in user mode, which it does not reach (ERROR_NOT_FOUND) */
+typedef struct { SOCKET s; int accept; volatile LONG started; SOCKET r; int err; } csio_ctx;
+static DWORD WINAPI csio_thread(void *a)
+{
+    csio_ctx *c = a; char buf[16];
+    InterlockedExchange(&c->started, 1);
+    WSASetLastError(0);
+    c->r = c->accept ? accept(c->s, NULL, NULL) : (SOCKET)(LONG_PTR)recv(c->s, buf, sizeof buf, 0);
+    c->err = WSAGetLastError();
+    return 0;
+}
+static HANDLE csio_start(csio_ctx *c, SOCKET s, int acc)
+{
+    memset(c, 0, sizeof *c); c->s = s; c->accept = acc;
+    HANDLE t = CreateThread(NULL, 0, csio_thread, c, 0, NULL);
+    while (!c->started) Sleep(1);
+    return t;
+}
+static BOOL csio_cancel(HANDLE t)
+{
+    DWORD t0 = GetTickCount();
+    while (!CancelSynchronousIo(t)) {
+        if (GetLastError() != ERROR_NOT_FOUND || GetTickCount() - t0 > 5000) return FALSE;
+        Sleep(1);
+    }
+    return TRUE;
+}
+static void cancel_sync_io(void)
+{
+    csio_ctx c; HANDLE t;
+    SOCKET l = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    CHECK(l != INVALID_SOCKET);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(!bind(l, (struct sockaddr *)&a, sizeof a) && !listen(l, 1));
+    int al = sizeof a; getsockname(l, (struct sockaddr *)&a, &al);
+    t = csio_start(&c, l, 1);
+    CHECK(csio_cancel(t));
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t);
+    CHECK(c.r == INVALID_SOCKET && c.err == WSA_OPERATION_ABORTED);
+    SOCKET cl = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    CHECK(connect(cl, (struct sockaddr *)&a, sizeof a) == 0);
+    SOCKET sv = accept(l, NULL, NULL);   /* the listening socket still accepts */
+    CHECK(sv != INVALID_SOCKET);
+    t = csio_start(&c, sv, 0);
+    CHECK(csio_cancel(t));
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t);
+    CHECK(c.r == (SOCKET)(LONG_PTR)SOCKET_ERROR && c.err == WSA_OPERATION_ABORTED);
+    char buf[8];
+    CHECK(send(cl, "hi", 2, 0) == 2 && recv(sv, buf, sizeof buf, 0) == 2 && !memcmp(buf, "hi", 2));
+    closesocket(sv); closesocket(cl); closesocket(l);
+    /* overlapped sockets: not synchronous I/O */
+    SOCKET x, y; tcp_pair(&x, &y);
+    t = csio_start(&c, y, 0);
+    Sleep(100);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);
+    CHECK(send(x, "ok", 2, 0) == 2);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t);
+    CHECK(c.r == 2);
+    closesocket(x); closesocket(y);
+}
+/* bug (review 181 H1): a longjmp (an SEH unwind) out of an APC inside a synchronous socket's blocking recv left the
+ * thread marked as in synchronous I/O: CancelSynchronousIo on the idle thread then answered TRUE, and every later
+ * synchronous wait of that thread failed at once with WSA_OPERATION_ABORTED */
+static jmp_buf csj_jb;
+static void WINAPI csj_apc(ULONG_PTR p) { (void)p; longjmp(csj_jb, 1); }
+typedef struct { SOCKET s; HANDLE idle, go; volatile LONG started; int r, err; } csj_ctx;
+static DWORD WINAPI csj_thread(void *a)
+{
+    csj_ctx *c = a; char buf[8];
+    if (!setjmp(csj_jb)) { InterlockedExchange(&c->started, 1); recv(c->s, buf, sizeof buf, 0); c->r = -100; return 1; }
+    SetEvent(c->idle);
+    WaitForSingleObject(c->go, INFINITE);   /* idle, not alertable */
+    WSASetLastError(0);
+    c->r = recv(c->s, buf, sizeof buf, 0);
+    c->err = WSAGetLastError();
+    return 0;
+}
+static void cancel_sync_unwound(void)
+{
+    SOCKET l = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    CHECK(l != INVALID_SOCKET);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(!bind(l, (struct sockaddr *)&a, sizeof a) && !listen(l, 1));
+    int al = sizeof a; getsockname(l, (struct sockaddr *)&a, &al);
+    SOCKET cl = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    CHECK(connect(cl, (struct sockaddr *)&a, sizeof a) == 0);
+    csj_ctx c = { 0 };
+    c.s = accept(l, NULL, NULL);   /* synchronous, as the listening socket */
+    CHECK(c.s != INVALID_SOCKET);
+    c.idle = CreateEventA(NULL, TRUE, FALSE, NULL); c.go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, csj_thread, &c, 0, NULL);
+    while (!c.started) Sleep(1);
+    Sleep(100);   /* in the recv */
+    CHECK(QueueUserAPC(csj_apc, t, 0));
+    CHECK(WaitForSingleObject(c.idle, 5000) == WAIT_OBJECT_0);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);
+    CHECK(send(cl, "ok", 2, 0) == 2);
+    SetEvent(c.go);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t);
+    if (c.r != 2) printf("cancel_sync_unwound: recv %d error %d\n", c.r, c.err);
+    CHECK(c.r == 2);
+    CloseHandle(c.idle); CloseHandle(c.go);
+    closesocket(c.s); closesocket(cl); closesocket(l);
+}
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -1011,6 +1120,8 @@ int main(int argc, char **argv)
     catalogue_admin();
     ioctl_codes();
     addrinfo_ex();
+    cancel_sync_io();
+    cancel_sync_unwound();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;

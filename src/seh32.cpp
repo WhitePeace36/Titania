@@ -284,7 +284,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
     if (end) tt_seh_frames_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
-    if (end) { tt_thread *t = tt_current(); if (t->sock_pins) tt_sock_unwound(t, (uintptr_t)end); }   /* Winsock calls below the target end */
+    if (end) { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end); }   /* Winsock calls below the target end */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     while (f && f != REG_END && f != end) {
         if (!frame_ok(f)) {

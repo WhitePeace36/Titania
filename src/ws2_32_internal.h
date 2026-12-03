@@ -130,6 +130,8 @@ struct tt_sock {
     tt_object *o = nullptr;
     int family = 0, type = 0, proto = 0, state = ST_FRESH;
     bool nonblock = false;
+    bool sync_io = false;                      /* WSASocket without WSA_FLAG_OVERLAPPED: a synchronous file object, whose blocking
+                                                * calls CancelSynchronousIo ends (WSA_OPERATION_ABORTED); socket() makes overlapped ones */
     bool rd_eof = false;                       /* the peer's FIN was seen */
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
@@ -167,7 +169,7 @@ static const size_t WCM_HDR = sizeof(SIZE_T) + 8;
 #define TF_REUSE_SOCKET 0x02
 enum { UE_RESET = 1, UE_ICMP = 2, UE_LOCAL = 4 };
 struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; sock_waiter *tnext; tt_thread *t; };
-#define SIG_SOCKWAKE (SIGRTMIN + 7)
+#define SIG_SOCKWAKE SIG_IOWAKE
 #define FIONBIO_W 0x8004667E
 #define FIONREAD_W 0x4004667F
 #define SIOCATMARK_W 0x40047307
