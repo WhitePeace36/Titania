@@ -277,7 +277,8 @@ bool Storage::read_stream(uint32_t idx, std::vector<uint8_t> &out) const
     out.clear();
     if (idx >= dir.size()) return false;
     const Entry &e = dir[idx];
-    if (e.size > (1ull << 31)) return false;
+    /* never more than the file holds: a damaged size must not allocate gigabytes first */
+    if (e.size > (1ull << 31) || e.size > map_size) return false;
     out.resize((size_t)e.size);
     if (!e.size) return true;
     if (e.size >= mini_cutoff) {
@@ -1541,9 +1542,12 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         return ERROR_SUCCESS;
     }
     case Query::UPDATE: {
-        Table *t = db->table(q.from[0]);
+        /* the table after select_rows: that rebuilds a virtual table (_Tables, _Columns, _Streams) and frees the
+         * one an earlier lookup returned (bug: "UPDATE ... FROM `_Tables`" used the freed table) */
         std::vector<std::vector<std::shared_ptr<Row>>> rows;
-        if (!t || !select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
+        if (!select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
+        Table *t = db->table(q.from[0]);
+        if (!t) return E_BAD_QUERY_SYNTAX;
         /* UPDATE parameters come first in the query, the WHERE parameters after them */
         for (auto &tu : rows) {
             for (size_t i = 0; i < q.set_cols.size(); i++)
@@ -1554,9 +1558,12 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         return ERROR_SUCCESS;
     }
     case Query::DELETE: {
-        Table *t = db->table(q.from[0]);
+        /* the table after select_rows: that rebuilds a virtual table (_Tables, _Columns, _Streams) and frees the
+         * one an earlier lookup returned (bug: "DELETE ... FROM `_Tables`" used the freed table) */
         std::vector<std::vector<std::shared_ptr<Row>>> rows;
-        if (!t || !select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
+        if (!select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
+        Table *t = db->table(q.from[0]);
+        if (!t) return E_BAD_QUERY_SYNTAX;
         if (t->name == u"_Streams") { for (auto &tu : rows) db->delete_stream(tu[0]->v[0].str()); return ERROR_SUCCESS; }
         for (auto &tu : rows) {
             for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !tu[0]->v[c].null()) db->delete_stream(tu[0]->v[c].s);
