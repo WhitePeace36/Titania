@@ -1,0 +1,553 @@
+/* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
+#include "kernel32_internal.h"
+
+/* ------------------------------------------------------------------ system information */
+
+typedef struct {
+    WORD wProcessorArchitecture, wReserved; DWORD dwPageSize; void *lpMinimumApplicationAddress, *lpMaximumApplicationAddress;
+    DWORD_PTR dwActiveProcessorMask; DWORD dwNumberOfProcessors, dwProcessorType, dwAllocationGranularity; WORD wProcessorLevel, wProcessorRevision;
+} SYSTEM_INFO;
+/* the logical processors Windows reports: the topology fixed at process start (tt_affinity_snapshot), never
+ * the calling thread's current affinity (SetThreadAffinityMask and CPU sets narrow that) */
+static int topo_count(void);
+int tt_ncpus(void) { return topo_count(); }
+static void system_info(SYSTEM_INFO *si, bool native)
+{
+    memset(si, 0, sizeof *si);
+    bool x64 = TT_64 || native;   /* a 32-bit process sees an Intel x86 system, GetNativeSystemInfo the real one */
+    si->wProcessorArchitecture = x64 ? 9 /* AMD64 */ : 0 /* INTEL */;
+    si->dwPageSize = 4096;
+    si->lpMinimumApplicationAddress = (void *)0x10000;
+    si->lpMaximumApplicationAddress = (void *)tt_max_app_address();
+    int n = tt_ncpus();
+    int bits = 8 * (int)sizeof(ULONG_PTR);
+    si->dwActiveProcessorMask = n >= bits ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+    si->dwNumberOfProcessors = (DWORD)(n > bits ? bits : n);
+    si->dwProcessorType = x64 ? 8664 : 586;
+    si->dwAllocationGranularity = 0x10000;
+    /* Level: the family with the extended family; Revision: model (with the extended model) << 8 |
+     * stepping (bug: the raw base family and CPUID signature, so a Zen CPU said level 15) */
+    unsigned a, b, c, d; __cpuid(1, a, b, c, d);
+    unsigned family = (a >> 8) & 0xF, model = (a >> 4) & 0xF;
+    if (family == 0xF) family += (a >> 20) & 0xFF;
+    if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
+    si->wProcessorLevel = (WORD)family; si->wProcessorRevision = (WORD)(model << 8 | (a & 0xF));
+}
+static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si) { system_info(si, false); }
+static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { system_info(si, true); }
+/* the clock advances 15.625 ms per tick and is not adjusted (time is kept by the host) */
+static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
+{
+    if (adj) *adj = 156250;
+    if (incr) *incr = 156250;
+    if (disabled) *disabled = TRUE;
+    return TRUE;
+}
+
+/* features that need OS support count only when the OS saves their registers (XCR0), as on
+ * Windows: a CPU with AVX under a hypervisor that hides XSAVE reports no AVX */
+BOOL tt_processor_feature(DWORD f)
+{
+    unsigned a, b, c, d; __cpuid(1, a, b, c, d);
+    unsigned b7 = 0, c7 = 0, d7 = 0, a7 = 0; __cpuid_count(7, 0, a7, b7, c7, d7);
+    bool osxsave = (c >> 27) & 1;
+    uint64_t xcr0 = 0;
+    if (osxsave) { unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); xcr0 = ((uint64_t)hi << 32) | lo; }
+    bool ymm = (xcr0 & 6) == 6, zmm = ymm && (xcr0 & 0xE0) == 0xE0;
+    switch (f) {
+    case 2: return 1;                 /* PF_COMPARE_EXCHANGE_DOUBLE */
+    case 3: return (d >> 23) & 1;     /* MMX */
+    case 6: return (d >> 25) & 1;     /* XMMI (SSE) */
+    case 7: return 0;                 /* 3DNOW */
+    case 8: return 1;                 /* RDTSC */
+    case 9: return 1;                 /* PAE */
+    case 10: return (d >> 26) & 1;    /* SSE2 */
+    case 12: return 1;                /* NX */
+    case 13: return c & 1;            /* SSE3 */
+    case 14: return (c >> 13) & 1;    /* CMPXCHG16B */
+    case 17: return osxsave;          /* XSAVE enabled */
+    case 23: return 1;                /* FASTFAIL */
+    case 36: return (c >> 9) & 1;     /* SSSE3 */
+    case 37: return (c >> 19) & 1;    /* SSE4_1 */
+    case 38: return (c >> 20) & 1;    /* SSE4_2 */
+    case 39: return ymm && ((c >> 28) & 1);      /* AVX */
+    case 40: return ymm && ((b7 >> 5) & 1);      /* AVX2 */
+    case 41: return zmm && ((b7 >> 16) & 1);     /* AVX512F */
+    default: return 0;
+    }
+}
+static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_feature(f); }
+
+typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
+typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
+static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
+{
+    DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
+    v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
+    if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
+{
+    DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
+    v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
+    if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+    return TRUE;
+}
+static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v) { tt_GetVersionExW(v); return 0; }
+static WINAPI DWORD tt_GetVersion(void) { return ((DWORD)TT_WIN_BUILD << 16) | TT_WIN_MINOR << 8 | TT_WIN_MAJOR; }
+/* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order */
+static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE cond)
+{
+    if (!types || !(cond & 7)) return m;
+    for (int i = 0; i < 8; i++) if (types >> i & 1) { m &= ~(7ull << (3 * i)); m |= (ULONGLONG)(cond & 7) << (3 * i); }
+    return m;
+}
+/* VerifyVersionInfo against what Titania reports: Windows 10.0.19045, no service pack, workstation.
+ * Major/minor/service pack form one ordered tuple compared with the condition of its most significant
+ * named part, as Windows does; build, platform, product type and suite are compared on their own. */
+struct OSVERSIONINFOEXW_ { DWORD size, major, minor, build, platform; WCHAR csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
+static bool ver_cmp(uint64_t have, uint64_t want, int cond)
+{
+    switch (cond) { case 1: return have == want; case 2: return have > want; case 3: return have >= want; case 4: return have < want; case 5: return have <= want; }
+    return false;
+}
+/* the comparison: 0 (STATUS_SUCCESS), STATUS_INVALID_PARAMETER (no structure, no types or no conditions) or
+ * STATUS_REVISION_MISMATCH */
+static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
+{
+    if (!v || !types || !mask) return (NTSTATUS)0xC000000D;
+    auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
+    const uint64_t have_major = TT_WIN_MAJOR, have_minor = TT_WIN_MINOR, have_build = TT_WIN_BUILD, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
+    bool ok = true;
+    /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR) */
+    static const int order[4] = { 1, 0, 5, 4 };
+    int tc = 0;
+    uint64_t have = 0, want = 0;
+    for (int k = 0; k < 4; k++) {
+        int bit = order[k];
+        uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : 0, wv = k == 0 ? v->major : k == 1 ? v->minor : k == 2 ? v->sp_major : v->sp_minor;
+        have = have << 16 | (hv & 0xFFFF); want = want << 16 | (wv & 0xFFFF);
+        if ((types >> bit & 1) && !tc) tc = cond(bit);
+        if (!(types >> bit & 1)) { want = (want & ~0xFFFFull) | (have & 0xFFFF); }   /* unnamed parts compare equal */
+    }
+    if (types & (0x1 | 0x2 | 0x10 | 0x20)) ok &= tc ? ver_cmp(have, want, tc) : false;
+    if (types & 0x4) ok &= ver_cmp(have_build, v->build, cond(2));
+    if (types & 0x8) ok &= ver_cmp(have_platform, v->platform, cond(3));
+    if (types & 0x80) ok &= ver_cmp(have_product, v->product, cond(7));
+    if (types & 0x40) {   /* suite: VER_AND = all named bits present, VER_OR = any (none named: passes); others invalid */
+        const WORD have_suite = 0x100 /* VER_SUITE_SINGLEUSERTS, what GetVersionEx reports */;
+        int c = cond(6);
+        if (c != 6 && c != 7) return (NTSTATUS)0xC000000D;
+        ok &= c == 7 ? (!v->suite || (have_suite & v->suite) != 0) : (have_suite & v->suite) == v->suite;
+    }
+    return ok ? 0 : (NTSTATUS)0xC0000059;
+}
+static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
+{
+    NTSTATUS st = verify_version(v, types, mask);
+    if (st) { tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */ : 160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+    return TRUE;
+}
+/* RtlVerifyVersionInfo: the same comparison as an NTSTATUS (the .NET Framework's clr.dll and WPF ask it; the missing
+ * export returned 0 = success for every version, so a check for a newer Windows passed) */
+static WINAPI NTSTATUS tt_RtlVerifyVersionInfo(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask) { return verify_version(v, types, mask); }
+static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = TT_WIN_MAJOR; if (min) *min = TT_WIN_MINOR; if (build) *build = 0xF0000000 | TT_WIN_BUILD; }
+/* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.19045.3803: the build and UBR of the registry's
+ * CurrentVersion key), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
+ * whose firmware names no form). NULL outputs are skipped, as on Windows. Chromium's setup and base::win::OSInfo
+ * check the family and crash on a missing export. */
+static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, DWORD *form)
+{
+    if (uap) *uap = (ULONGLONG)TT_WIN_MAJOR << 48 | (ULONGLONG)TT_WIN_MINOR << 32 | (ULONGLONG)TT_WIN_BUILD << 16 | TT_WIN_UBR;
+    if (family) *family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
+    if (form) *form = 0;       /* DEVICEFAMILYDEVICEFORM_UNKNOWN */
+}
+
+/* The computer name: the prefix's (HKLM\System\CurrentControlSet\Control\ComputerName\ComputerName, seeded once from
+ * the host name, src/fingerprint.cpp), the same in WMI, LookupAccountSid and GetUserNameEx (bug: "TITANIA" here and
+ * the live host name there). A workgroup machine: the DNS domain is empty.
+ * Too small a buffer: the size with the terminator, ERROR_MORE_DATA (GetComputerNameA/W: ERROR_BUFFER_OVERFLOW). */
+static BOOL computer_name_ex(int type, LPWSTR b, DWORD *n)
+{
+    if (type < 0 || type > 7 /* ComputerNamePhysicalDnsFullyQualified */ || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* NetBIOS forms (0, 4): the computer name; DNS host name and fully qualified forms (1, 3, 5, 7): the DNS host
+     * name (Tcpip\Parameters Hostname, seeded once; was the NetBIOS name); DNS domain forms (2, 6): none */
+    std::string name = (type == 2 || type == 6) ? std::string() : (type == 0 || type == 4) ? tt_fp::computer_name() : tt_fp::dns_host_name();
+    DWORD len = (DWORD)name.size();
+    if (!b || *n < len + 1) { *n = len + 1; tt_set_last_error(234 /* ERROR_MORE_DATA */); return FALSE; }
+    for (DWORD i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)name[i];
+    b[len] = 0; *n = len;
+    return TRUE;
+}
+static __attribute__((noinline)) BOOL computer_name_a(LPSTR b, DWORD *n)
+{
+    WCHAR w[64]; DWORD wn = 64;
+    if (!computer_name_ex(0, w, &wn)) return FALSE;   /* the name is ASCII */
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!b || *n < wn + 1) { *n = wn + 1; tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */); return FALSE; }
+    for (DWORD i = 0; i <= wn; i++) b[i] = (char)w[i];
+    *n = wn;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetComputerNameA(LPSTR b, DWORD *n) { return computer_name_a(b, n); }
+static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n)
+{
+    if (computer_name_ex(0, b, n)) return TRUE;
+    if (tt_get_last_error() == 234) tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { return computer_name_ex(t, b, n); }
+static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
+{
+    tt::UA u(tt_user_name());   /* the ANSI code page */
+    DWORD l = (DWORD)strlen(u) + 1;
+    if (*n < l) { *n = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(b, u.c_str(), l); *n = l; return TRUE;
+}
+static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
+{
+    WCHAR *w = tt_u2w(tt_user_name(), -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
+    if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(b, w, l * 2); *n = l; free(w); return TRUE;
+}
+/* ------------------------------------------------------------------ processor topology
+ * From /sys/devices/system/cpu (cores, packages, caches) and /sys/devices/system/node (NUMA).
+ * Online CPUs are numbered 0..n-1 in group 0 (at most one KAFFINITY's worth of bits). Thread pools
+ * and schedulers (ConcRT, the Windows thread pool users, engines' job systems) build their worker
+ * layout from these records, so the relation filter and the record layouts matter. */
+namespace {
+struct topo_cache { int level, type; DWORD size, line, ways; uint64_t mask; };
+struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, packages, nodes; std::vector<bool> smt; std::vector<BYTE> eff;
+              std::vector<topo_cache> caches; };   /* ids: Linux CPU of each index; eff: EfficiencyClass per core */
+}
+static int read_int_file(const char *path, int def)
+{
+    FILE *f = fopen(path, "r"); if (!f) return def;
+    int v = def; if (fscanf(f, "%d", &v) != 1) v = def;
+    fclose(f); return v;
+}
+static bool read_str_file(const char *path, char *out, size_t n)
+{
+    FILE *f = fopen(path, "r"); if (!f) return false;
+    bool ok = fgets(out, (int)n, f) != NULL;
+    fclose(f);
+    if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
+    return ok;
+}
+/* "0-3,8,10-11" -> ids */
+static std::vector<int> parse_cpulist(const char *s)
+{
+    std::vector<int> r;
+    while (*s) {
+        char *e; long a = strtol(s, &e, 10); if (e == s) break;
+        long z = a; s = e;
+        if (*s == '-') { z = strtol(s + 1, &e, 10); s = e; }
+        for (long i = a; i <= z && i - a < 4096; i++) r.push_back((int)i);
+        if (*s == ',') s++; else if (*s) s++;
+    }
+    return r;
+}
+/* the process' affinity when it started (after PROTON_CPU_TOPOLOGY): what a thread without a Windows
+ * affinity runs on, all of it (also CPUs past the 64 (32-bit: 32) a Windows processor group shows) */
+static cpu_set_t startup_aff;
+static int startup_aff_ok;
+static topo *topo_cur;
+static topo *topo_build(void);
+void tt_affinity_snapshot(void)   /* main(), single-threaded, once the process affinity is final */
+{
+    if (sched_getaffinity(0, sizeof startup_aff, &startup_aff) || !CPU_COUNT(&startup_aff)) return;
+    __atomic_store_n(&startup_aff_ok, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&topo_cur, topo_build(), __ATOMIC_RELEASE);   /* a topology from before (environment setup) is left alone */
+}
+const cpu_set_t *tt_startup_affinity(void) { return __atomic_load_n(&startup_aff_ok, __ATOMIC_ACQUIRE) ? &startup_aff : nullptr; }
+static const topo &get_topo(void)
+{
+    if (topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return *t;
+    topo *nt = topo_build(), *expected = NULL;
+    if (!__atomic_compare_exchange_n(&topo_cur, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nt; return *expected; }
+    return *nt;
+}
+static int topo_count(void) { return get_topo().n; }
+static topo *topo_build(void)
+{
+    topo *nt = new topo();
+    char buf[1024];
+    std::vector<int> ids;
+    if (read_str_file("/sys/devices/system/cpu/online", buf, sizeof buf)) ids = parse_cpulist(buf);
+    if (ids.empty()) for (int i = 0; i < get_nprocs(); i++) ids.push_back(i);
+    {
+        cpu_set_t aff; const cpu_set_t *a = tt_startup_affinity();
+        if (!a && !sched_getaffinity(0, sizeof aff, &aff)) a = &aff;
+        if (a) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, a)) k.push_back(c); if (!k.empty()) ids.swap(k); }
+    }
+    if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
+    nt->n = (int)ids.size();
+    nt->ids = ids;
+    std::vector<long> cap;   /* cpu_capacity (hybrid CPUs: bigger is faster), -1 if unknown */
+    auto bit = [](int i) { return (uint64_t)1 << i; };
+    auto index_of = [&](int cpu) { for (size_t i = 0; i < ids.size(); i++) if (ids[i] == cpu) return (int)i; return -1; };
+    auto mask_of_list = [&](const char *list) { uint64_t m = 0; for (int c : parse_cpulist(list)) { int i = index_of(c); if (i >= 0) m |= bit(i); } return m; };
+    std::vector<std::pair<long, uint64_t>> core_keys, pkg_keys;   /* key -> mask */
+    for (int i = 0; i < nt->n; i++) {
+        char p[160];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", ids[i]);
+        long pkg = read_int_file(p, 0);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", ids[i]);
+        cap.push_back(read_int_file(p, -1));
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/core_id", ids[i]);
+        long core = read_int_file(p, i) + pkg * 65536;
+        bool found = false;
+        for (auto &k : core_keys) if (k.first == core) { k.second |= bit(i); found = true; }
+        if (!found) core_keys.push_back({ core, bit(i) });
+        found = false;
+        for (auto &k : pkg_keys) if (k.first == pkg) { k.second |= bit(i); found = true; }
+        if (!found) pkg_keys.push_back({ pkg, bit(i) });
+        for (int c = 0; c < 8; c++) {
+            char base[160], v[64];
+            snprintf(base, sizeof base, "/sys/devices/system/cpu/cpu%d/cache/index%d/", ids[i], c);
+            std::string b(base);
+            if (!read_str_file((b + "level").c_str(), v, sizeof v)) break;
+            topo_cache tc = {};
+            tc.level = atoi(v);
+            tc.type = read_str_file((b + "type").c_str(), v, sizeof v) ? (!strcmp(v, "Data") ? 2 : !strcmp(v, "Instruction") ? 1 : 0) : 0;
+            if (read_str_file((b + "size").c_str(), v, sizeof v)) { tc.size = (DWORD)atoi(v); if (strchr(v, 'K')) tc.size *= 1024; else if (strchr(v, 'M')) tc.size *= 1024 * 1024; }
+            tc.line = (DWORD)read_int_file((b + "coherency_line_size").c_str(), 64);
+            tc.ways = (DWORD)read_int_file((b + "ways_of_associativity").c_str(), 8);
+            char list[1024];
+            tc.mask = read_str_file((b + "shared_cpu_list").c_str(), list, sizeof list) ? mask_of_list(list) : bit(i);
+            bool dup = false;
+            for (auto &x : nt->caches) if (x.level == tc.level && x.type == tc.type && x.mask == tc.mask) dup = true;
+            if (!dup) nt->caches.push_back(tc);
+        }
+    }
+    /* EfficiencyClass: the rank of the core's capacity among the distinct capacities (0: slowest) */
+    std::vector<long> caps;
+    for (long c : cap) if (c >= 0) { bool dup = false; for (long x : caps) dup |= x == c; if (!dup) caps.push_back(c); }
+    for (auto &k : core_keys) {
+        nt->cores.push_back(k.second); nt->smt.push_back(__builtin_popcountll(k.second) > 1);
+        long c = cap[__builtin_ctzll(k.second)]; BYTE rank = 0;
+        if (c >= 0) for (long x : caps) rank += x < c;
+        nt->eff.push_back(rank);
+    }
+    for (auto &k : pkg_keys) nt->packages.push_back(k.second);
+    for (int nn = 0; nn < 64; nn++) {
+        char p[96]; snprintf(p, sizeof p, "/sys/devices/system/node/node%d/cpulist", nn);
+        if (!read_str_file(p, buf, sizeof buf)) continue;
+        while ((int)nt->nodes.size() < nn) nt->nodes.push_back(0);
+        nt->nodes.push_back(mask_of_list(buf));
+    }
+    uint64_t all = nt->n >= 64 ? ~0ull : bit(nt->n) - 1;
+    if (nt->nodes.empty()) nt->nodes.push_back(all);
+    return nt;
+}
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
+static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
+{
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const topo &t = get_topo();
+    const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
+    size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
+    DWORD need = (DWORD)(count * esz);
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memset(buf, 0, need);
+    uint8_t *e = (uint8_t *)buf;
+    auto rec = [&](uint64_t mask, DWORD rel) { *(ULONG_PTR *)e = (ULONG_PTR)mask; *(DWORD *)(e + sizeof(ULONG_PTR)) = rel; uint8_t *u = e + uoff; e += esz; return u; };
+    for (size_t i = 0; i < t.cores.size(); i++) { uint8_t *u = rec(t.cores[i], 0); u[0] = t.smt[i] ? 1 : 0; }   /* RelationProcessorCore, Flags LTP_PC_SMT */
+    for (auto &c : t.caches) {                                                                               /* RelationCache: CACHE_DESCRIPTOR */
+        uint8_t *u = rec(c.mask, 2);
+        u[0] = (BYTE)c.level; u[1] = (BYTE)(c.ways > 255 ? 255 : c.ways); *(WORD *)(u + 2) = (WORD)c.line; *(DWORD *)(u + 4) = c.size; *(DWORD *)(u + 8) = (DWORD)c.type;
+    }
+    for (auto m : t.packages) rec(m, 3);                                                                     /* RelationProcessorPackage */
+    for (size_t i = 0; i < t.nodes.size(); i++) { uint8_t *u = rec(t.nodes[i], 1); *(DWORD *)u = (DWORD)i; } /* RelationNumaNode */
+    *len = need;
+    return TRUE;
+}
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records; GROUP_AFFINITY is { KAFFINITY Mask; WORD Group; WORD Reserved[3]; } */
+static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
+{
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const topo &t = get_topo();
+    const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
+    const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
+    bool all = rel == 0xFFFF;
+    std::vector<uint8_t> out;
+    auto add = [&](DWORD r, DWORD size) { size_t o = out.size(); out.resize(o + size); *(DWORD *)&out[o] = r; *(DWORD *)&out[o + 4] = size; return o; };
+    auto put_group_affinity = [&](size_t at, uint64_t mask) { *(ULONG_PTR *)&out[at] = (ULONG_PTR)mask; *(WORD *)&out[at + sizeof(ULONG_PTR)] = 0; };
+    if (all || rel == 0) for (size_t i = 0; i < t.cores.size(); i++) {             /* RelationProcessorCore: PROCESSOR_RELATIONSHIP */
+        size_t o = add(0, proc_sz);
+        out[o + 8] = t.smt[i] ? 1 : 0;                                                /* Flags: LTP_PC_SMT */
+        out[o + 9] = t.eff[i];                                                        /* EfficiencyClass */
+        *(WORD *)&out[o + 30] = 1;                                                    /* GroupCount */
+        put_group_affinity(o + 32, t.cores[i]);
+    }
+    if (all || rel == 1 || rel == 6) for (size_t i = 0; i < t.nodes.size(); i++) {  /* RelationNumaNode(Ex): NUMA_NODE_RELATIONSHIP */
+        size_t o = add((DWORD)(rel == 6 ? 6 : 1), proc_sz);
+        *(DWORD *)&out[o + 8] = (DWORD)i;
+        *(WORD *)&out[o + 30] = 1;
+        put_group_affinity(o + 32, t.nodes[i]);
+    }
+    if (all || rel == 2) for (auto &c : t.caches) {                                  /* RelationCache: CACHE_RELATIONSHIP */
+        size_t o = add(2, cache_sz);
+        out[o + 8] = (BYTE)c.level; out[o + 9] = (BYTE)(c.ways > 255 ? 255 : c.ways);
+        *(WORD *)&out[o + 10] = (WORD)c.line; *(DWORD *)&out[o + 12] = c.size; *(DWORD *)&out[o + 16] = (DWORD)c.type;
+        *(WORD *)&out[o + 38] = 1;
+        put_group_affinity(o + 40, c.mask);
+    }
+    if (all || rel == 3 || rel == 5) for (auto m : t.packages) {                     /* RelationProcessorPackage / -Die */
+        size_t o = add((DWORD)(rel == 5 ? 5 : 3), proc_sz);
+        *(WORD *)&out[o + 30] = 1;
+        put_group_affinity(o + 32, m);
+    }
+    if (all || rel == 4) {                                                           /* RelationGroup: GROUP_RELATIONSHIP */
+        size_t o = add(4, group_sz);
+        *(WORD *)&out[o + 8] = 1; *(WORD *)&out[o + 10] = 1;                          /* Maximum/ActiveGroupCount */
+        out[o + 32] = (BYTE)t.n; out[o + 33] = (BYTE)t.n;                             /* Maximum/ActiveProcessorCount */
+        *(ULONG_PTR *)&out[o + 32 + 40] = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
+    }
+    if (!all && rel != 0 && rel != 1 && rel != 2 && rel != 3 && rel != 4 && rel != 5 && rel != 6 && rel != 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD need = (DWORD)out.size();
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, out.data(), need);
+    *len = need;
+    return TRUE;
+}
+/* the Linux CPU behind a logical processor index (-1: none) */
+int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 && index < t.n ? t.ids[index] : -1; }
+static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *user)
+{
+    FILE *f = fopen("/proc/stat", "r"); unsigned long long u = 0, ni = 0, s = 0, id = 0;
+    if (f) { if (fscanf(f, "cpu %llu %llu %llu %llu", &u, &ni, &s, &id) != 4) {} fclose(f); }
+    long hz = sysconf(_SC_CLK_TCK);
+    uint64_t I = id * 10000000ull / hz, K = (s + id) * 10000000ull / hz, U = (u + ni) * 10000000ull / hz;
+    if (idle) { idle->dwLowDateTime = (DWORD)I; idle->dwHighDateTime = (DWORD)(I >> 32); }
+    if (kern) { kern->dwLowDateTime = (DWORD)K; kern->dwHighDateTime = (DWORD)(K >> 32); }
+    if (user) { user->dwLowDateTime = (DWORD)U; user->dwHighDateTime = (DWORD)(U >> 32); }
+    return TRUE;
+}
+/* GetProcessTimes/GetThreadTimes: creation time (FILETIME, UTC) from the task's start in /proc, kernel and
+ * user time in 100 ns units (getrusage for the calling process/thread, /proc ticks for others). They
+ * reported creation time 0 (1601) and all CPU time as user time: 4Classic logs "login screen up
+ * 13440522713044 ms after process start". */
+static void put_ft(FILETIME *f, uint64_t v) { f->dwLowDateTime = (DWORD)v; f->dwHighDateTime = (DWORD)(v >> 32); }
+static uint64_t tv_100ns(const struct timeval &t) { return (uint64_t)t.tv_sec * 10000000ull + (uint64_t)t.tv_usec * 10; }
+/* fields 14 (utime), 15 (stime), 22 (starttime) of a /proc stat file; false when the task is gone */
+static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, uint64_t *start)
+{
+    char buf[1024];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')');   /* the command name may hold spaces */
+    if (!p) return false;
+    /* after ")": field 3 (state), 4 (ppid), ... 14 (utime), 15 (stime), ... 22 (starttime) */
+    unsigned long long v[23] = {};
+    p += 2;
+    while (*p == ' ') p++;
+    if (*p) p++;   /* the state letter */
+    for (int f = 4; f <= 22; f++) {
+        char *end;
+        v[f] = strtoull(p, &end, 10);
+        if (end == p) return false;
+        p = end;
+    }
+    long hz = sysconf(_SC_CLK_TCK);
+    *utime = v[14] * 10000000ull / (uint64_t)hz; *stime = v[15] * 10000000ull / (uint64_t)hz;
+    *start = v[22] * 10000000ull / (uint64_t)hz;
+    return true;
+}
+/* a start time in ticks since boot as a FILETIME */
+static uint64_t boot_to_filetime(uint64_t since_boot)
+{
+    struct timespec now, boot;
+    clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &boot);
+    uint64_t real = (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+    uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
+    return real - up + since_boot;
+}
+static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
+{
+    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD pid;
+    if (h == (HANDLE)(LONG_PTR)-1) pid = (DWORD)getpid();
+    else if (!(pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
+    uint64_t ut = 0, kt = 0, start = 0;
+    bool alive = proc_stat_times(path, &ut, &kt, &start);
+    if (pid == (DWORD)getpid()) { struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
+{
+    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD tid;
+    bool self = h == (HANDLE)(LONG_PTR)-2;
+    if (self) tid = (DWORD)syscall(SYS_gettid);
+    else {
+        tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread: its task in that process */
+            uint64_t ut = 0, kt = 0, start = 0;
+            DWORD rtid = tt_rthread_tid(o.get());
+            char path[80]; snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)o->u.thread.proc->u.process.pid, (unsigned)rtid);
+            bool alive = rtid && proc_stat_times(path, &ut, &kt, &start);
+            put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+            return TRUE;
+        }
+        tid = (DWORD)__atomic_load_n(&o->u.thread.t->tid, __ATOMIC_ACQUIRE);
+        if (tid == (DWORD)syscall(SYS_gettid)) self = true;
+    }
+    uint64_t ut = 0, kt = 0, start = 0;
+    bool alive = false;
+    if (tid) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid); alive = proc_stat_times(path, &ut, &kt, &start); }
+    else {   /* created, not running yet: created now */
+        struct timespec b; clock_gettime(CLOCK_BOOTTIME, &b);
+        start = (uint64_t)b.tv_sec * 10000000ull + (uint64_t)b.tv_nsec / 100; alive = true;
+    }
+    if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    return TRUE;
+}
+typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; } IO_COUNTERS;
+/* /proc/<pid>/io: read/write system calls and bytes (rchar/wchar count every read and write, as
+ * Windows' counters do, not only the ones that reached the disk) */
+static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
+{
+    typedef DWORD (WINAPI *gpi_t)(HANDLE);
+    static gpi_t gpi; if (!gpi) gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : gpi(h);
+    if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!io) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);
+    FILE *f = fopen(p, "re");
+    if (!f) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    memset(io, 0, sizeof *io);
+    char line[128]; unsigned long long v;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "rchar: %llu", &v) == 1) io->ReadTransferCount = v;
+        else if (sscanf(line, "wchar: %llu", &v) == 1) io->WriteTransferCount = v;
+        else if (sscanf(line, "syscr: %llu", &v) == 1) io->ReadOperationCount = v;
+        else if (sscanf(line, "syscw: %llu", &v) == 1) io->WriteOperationCount = v;
+    }
+    fclose(f);
+    return TRUE;
+}
+/* FIRMWARE_TYPE: FirmwareTypeBios 1, FirmwareTypeUefi 2 */
+static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
+{
+    if (!type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *type = access("/sys/firmware/efi", F_OK) == 0 ? 2 : 1;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetThreadExecutionState(DWORD s) { extern void tt_wl_idle_inhibit(bool on); tt_wl_idle_inhibit((s & 0x3) != 0 && (s & 0x80000000)); return TRUE; }
+
+TT_EXPORTS("kernel32", k32misc_sysinfo, TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment),
+    TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW), TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW),
+    TT_X(RtlVerifyVersionInfo), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers), TT_X(RtlGetDeviceFamilyInfoEnum), TT_X(GetComputerNameA),
+    TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW), TT_X(GetLogicalProcessorInformation),
+    TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes), TT_X(GetThreadTimes), TT_X(SetThreadExecutionState),
+    TT_X(GetProcessIoCounters), TT_X(GetFirmwareType))

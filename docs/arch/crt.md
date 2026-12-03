@@ -122,7 +122,7 @@ not the names Windows itself has (`d3dcompiler_47`, `xaudio2_8/9`, `x3daudio1_8`
 `xinput9_1_0`), and the COM classes of XAudio2 2.4-2.7 and of the 2.0-2.7 AudioVolumeMeter/AudioReverb.
 None of them has a builtin and Wine's PE copies are no fallback for them: Microsoft's DLLs only. Microsoft's
 64-bit `xaudio2_7` keeps heap pointers in 43 bits in its lock-free lists (Windows 7's 8 TB user space); it
-runs since Titania hands out low addresses like Windows (`src/kernel32.cpp`, the address-space layout).
+runs since Titania hands out low addresses like Windows (`src/kernel32_vm.cpp`, the address-space layout).
 XInput 1.1-1.3 stay builtin-only and are no trigger: Microsoft's `xinput1_3` talks to the XUSB kernel driver
 through `DeviceIoControl` on `\\.\` device paths Titania does not emulate; the builtin reads the pads through
 Titania's input layer ([gamepads.md](gamepads.md)) for every XInput name.

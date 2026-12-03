@@ -86,7 +86,7 @@
   process are reserved before anything is mapped for the program (`tt_address_space_init`), so the
   kernel places every mapping (heaps, stacks, images, views, driver buffers) below 0x7FFF0000;
   large-address-aware programs (and `PROTON_FORCE_LARGE_ADDRESS_AWARE`) get all 4 GiB.
-- **Address space of 64-bit programs** (`kernel32.cpp`, `tt_address_space_init`): Windows places memory
+- **Address space of 64-bit programs** (`kernel32_vm.cpp`, `tt_address_space_init`): Windows places memory
   bottom-up, so data of a 64-bit program lies low (below 4 GiB, or from a random start at 1-2 TB when the
   executable is linked `/HIGHENTROPYVA`); only `MEM_TOP_DOWN` memory and relocated images lie at the top.
   Linux places mappings top-down from 128 TB, and programs that keep pointers in 43 bits (the address
@@ -121,7 +121,7 @@
 ## Guard pages and the end of a stack
 
 - **Guard pages and the end of a stack**: `PAGE_GUARD` pages have no host access; the fault handlers ask
-  `tt_vm_fault` (kernel32.cpp) before anything else. It lifts the guard of the page and the program gets
+  `tt_vm_fault` (kernel32_vm.cpp) before anything else. It lifts the guard of the page and the program gets
   `STATUS_GUARD_PAGE_VIOLATION` once. A fault-safe read of the runtime (`tt_peek_word`, the `tt_peek_table`
   reads) that hits a guard page fails *and* has used the guard up, like a probe by the Windows kernel;
   `IsBadReadPtr` does the same; a plain access from the runtime's own code is retried and goes through

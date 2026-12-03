@@ -14,6 +14,10 @@ src/sync.cpp            FULL
 src/shobj.cpp           FULL
 src/seh*                FULL
 src/kernel32.cpp        FULL
+src/kernel32_vm.cpp     FULL
+src/kernel32_heap.cpp   FULL
+src/kernel32_sysinfo.cpp FULL
+src/kernel32_internal.h FULL
 src/process*.cpp        FULL
 src/hbroker.cpp         FULL
 src/kuser.cpp           FULL

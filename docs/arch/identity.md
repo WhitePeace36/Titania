@@ -8,7 +8,7 @@ Nothing here targets, detects or patches any DRM or anti-cheat code: it is plain
 
 Code: `src/fingerprint.h` / `src/fingerprint.cpp` (derivations), `registry.cpp` `seed_identity`
 (the prefix's values) and `seed_volatile` (HKLM\HARDWARE), `diskdev.cpp` (`\\.\PhysicalDriveN`, `\\.\C:`), the APIs
-in `wmi.cpp`, `kernel32.cpp`, `kernel32_more.cpp`, `file.cpp`, `ntdll.cpp`, `security.cpp`, `iphlpapi.cpp`, `ws2_32.cpp`. Test: `tests/fingerprint.sh` + `tests/fingerprint.c` + `tests/fingerprint.golden`.
+in `wmi.cpp`, `kernel32_sysinfo.cpp`, `kernel32_more.cpp`, `file.cpp`, `ntdll.cpp`, `security.cpp`, `iphlpapi.cpp`, `ws2_32.cpp`. Test: `tests/fingerprint.sh` + `tests/fingerprint.c` + `tests/fingerprint.golden`.
 
 ## Where each value comes from
 
