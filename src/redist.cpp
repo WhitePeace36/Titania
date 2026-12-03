@@ -734,10 +734,6 @@ struct Entry {
      * (cache file: <stem>.<arch> + its extension), with this SHA-256; its signature is checked like a download's */
     const char *member = nullptr;
     const char *member_sha256 = nullptr;
-    /* the member's own signature does not verify (GameInputRedist.msi, a compound file with 4096-byte sectors: its
-     * SHA-384 digest does not match the MSI digest scheme Titania implements, also recomputed independently): it is taken by its pin,
-     * and this signed member of the same package (a PE file) must verify instead, as the package's signature */
-    const char *member_signed = nullptr;
 };
 
 const Entry ENTRIES[] = {
@@ -999,8 +995,7 @@ const Entry ENTRIES[] = {
         { CHK_PATH, "program files/microsoft gameinput/x86/gameinputredist.dll", nullptr } },
       "gameinput", "redist-gameinput", "Programs that use GameInput see no game controllers through it", "titania --install-redist gameinput",
       nullptr, false, nullptr, nullptr, nullptr, nullptr, nullptr, false, true, "software\\microsoft\\gameinput", 0,
-      nullptr, nullptr, nullptr, nullptr, "redist/GameInputRedist.msi", "56def8990942132e8c966d47241fd81ca5e20a7a5faec46993595f0ed85b39dd",
-      "native/bin/x64/GameInputRedist.dll" },
+      nullptr, nullptr, nullptr, nullptr, "redist/GameInputRedist.msi", "56def8990942132e8c966d47241fd81ca5e20a7a5faec46993595f0ed85b39dd" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -1097,21 +1092,20 @@ std::string pin_for(const Entry &e, int ai)
     return e.src[ai].sha256 ? e.src[ai].sha256 : "";
 }
 /* the installer file (a download, or the member taken out of the entry's package) is the one to run: its pin and its
- * signature, or, for a package's member whose own signature cannot be checked (member_signed), its pin alone */
+ * signature */
 bool verify_installer(const Entry &e, int ai, const std::string &path, const std::string &sum, std::string &why)
 {
     if (!e.member) return verify(e, path, pin_for(e, ai), sum, why);
     std::string pin = e.member_sha256 ? e.member_sha256 : "";
     /* another package (an overridden URL: the tests' fixtures) has another member: TITANIA_REDIST_MEMBER_SHA256_<ID>_<ARCH>
-     * names its pin (never none: a member_signed entry's member has nothing else to check it) */
+     * names its pin (never none: "-" keeps the entry's) */
     std::string o = env_for(e, "MEMBER_SHA256", ai);
     if (!o.empty() && o != "-" && url_overridden(e, ai)) pin = o;
-    if (!e.member_signed) return verify(e, path, pin, sum, why);
     if (pin.empty() || strcasecmp((sum.empty() ? sha256_file(path) : sum).c_str(), pin.c_str())) {
         why = std::string(e.member) + " does not have the expected SHA-256 (" + pin + ")";
         return false;
     }
-    return true;
+    return verify(e, path, pin, sum, why);
 }
 /* the 64-hex-digit path component Microsoft's download URLs carry (the file's SHA-256), lowercase */
 std::string url_sha256(const std::string &url)
@@ -1347,12 +1341,6 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         std::string pkg = tmp + ".pkg";
         if (rename(tmp.c_str(), pkg.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
         bool ok = zip_extract(pkg, e.member, tmp, max_bytes(e), why);
-        if (ok && e.member_signed) {
-            std::string sig = tmp + ".sig";
-            ok = zip_extract(pkg, e.member_signed, sig, max_bytes(e), why) && verify(e, sig, "", "", why);
-            if (!ok && why.find(e.member_signed) == std::string::npos) why = std::string(e.member_signed) + ": " + why;
-            unlink(sig.c_str());
-        }
         unlink(pkg.c_str());
         if (!ok) { unlink(tmp.c_str()); why = "the downloaded package is unusable: " + why; return false; }
         sum = sha256_file(tmp);

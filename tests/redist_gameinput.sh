@@ -1,9 +1,9 @@
 #!/bin/sh
 # The GameInput entry of src/redist.cpp without network: a stand-in NuGet package (a ZIP archive with
-# redist/GameInputRedist.msi, built by msitools' wixl from tests/redist_gameinput.wxs, and a signed
-# native/bin/x64/GameInputRedist.dll that stands for the package's signature), pinned by SHA-256 like the real one.
-# The installer comes out of the package (stored or deflated, CRC-checked), its own pin is checked, and Titania's
-# msiexec installs it with its service; gameinput.dll then forwards to the installed GameInputRedist.dll.
+# redist/GameInputRedist.msi, built by msitools' wixl from tests/redist_gameinput.wxs and signed by a test root),
+# pinned by SHA-256 like the real one. The installer comes out of the package (stored or deflated, CRC-checked), its
+# own pin and signature are checked, and Titania's msiexec installs it with its service; gameinput.dll then forwards
+# to the installed GameInputRedist.dll.
 # Run from the repository root: tests/redist_gameinput.sh [build-dir]. Prints REDIST GAMEINPUT OK.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
@@ -17,24 +17,24 @@ ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 sha() { sha256sum "$1" | cut -d" " -f1; }
 mkdir -p "$T/w" "$T/srv"
 cp "$B/tests/gameinput_fake.dll" "$T/w/fake64.dll"; cp "$B/tests/gameinput_fake.dll" "$T/w/fake32.dll"; cp "$B/tests/hello.exe" "$T/w/svc.exe"
-(cd "$T/w" && wixl -a x64 -o GameInputRedist.msi "$OLDPWD/tests/redist_gameinput.wxs") || { echo "FAIL: wixl"; exit 1; }
-python3 -I tests/authenticode_sign.py "$B/tests/gameinput_fake.dll" "$T/w/signed.dll" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
-cp "$B/tests/gameinput_fake.dll" "$T/w/unsigned.dll"
-# pkg NAME [MEMBER-FILE [SIGNED-FILE [METHOD]]]: a package in $T/srv/NAME.nupkg
+(cd "$T/w" && wixl -a x64 -o unsigned.msi "$OLDPWD/tests/redist_gameinput.wxs") || { echo "FAIL: wixl"; exit 1; }
+python3 -I tests/authenticode_pkg.py --sign-msi "$T/w/unsigned.msi" "$T/w/GameInputRedist.msi" --ca "$T/ca" \
+    --subject "/O=Microsoft Corporation/CN=Microsoft Corporation" || { echo "FAIL: signing"; exit 1; }
+python3 -I tests/authenticode_pkg.py --sign-msi "$T/w/unsigned.msi" "$T/w/other.msi" --ca "$T/ca" \
+    --subject "/O=Someone Else/CN=Someone Else" || { echo "FAIL: signing"; exit 1; }
+# pkg NAME [MEMBER-FILE [METHOD]]: a package in $T/srv/NAME.nupkg
 pkg() {
-    python3 -I - "$T/srv/$1.nupkg" "${2-$T/w/GameInputRedist.msi}" "${3-$T/w/signed.dll}" "${4-deflate}" <<'PY'
+    python3 -I - "$T/srv/$1.nupkg" "${2-$T/w/GameInputRedist.msi}" "${3-deflate}" <<'PY'
 import sys, zipfile
-out, member, signed, method = sys.argv[1:5]
+out, member, method = sys.argv[1:4]
 m = zipfile.ZIP_STORED if method == "stored" else zipfile.ZIP_DEFLATED
 with zipfile.ZipFile(out, "w", m) as z:
     z.writestr("_rels/.rels", "<Relationships/>")
     if member != "-": z.write(member, "redist/GameInputRedist.msi")
-    if signed != "-": z.write(signed, "native/bin/x64/GameInputRedist.dll")
     z.writestr("[Content_Types].xml", "<Types/>")
 PY
 }
-pkg good; pkg stored "$T/w/GameInputRedist.msi" "$T/w/signed.dll" stored; pkg nomember -; pkg unsigned "$T/w/GameInputRedist.msi" "$T/w/unsigned.dll"
-pkg nosigned "$T/w/GameInputRedist.msi" -
+pkg good; pkg stored "$T/w/GameInputRedist.msi" stored; pkg nomember -; pkg unsigned "$T/w/unsigned.msi"; pkg other "$T/w/other.msi"
 # a stored member whose bytes changed: its CRC
 python3 -I - "$T/srv/stored.nupkg" "$T/srv/crc.nupkg" <<'PY'
 import sys
@@ -78,14 +78,14 @@ XDG_CACHE_HOME=$T/cache-r1 TITANIA_REDIST_URL_GAMEINPUT_X64="file://$T/srv/good.
     "$R" --install-redist gameinput "$P" >"$T/out" 2>&1; rc=$?
 ck "a package without its pin" '[ $rc -ne 0 ] && grep -q "the downloaded package does not have the expected SHA-256" "$T/out" && no "$P" || { cat "$T/out"; false; }'
 P=$T/r2
-TITANIA_REDIST_MEMBER_SHA256_GAMEINPUT_X64=$(sha "$T/w/signed.dll") inst "$P" good; rc=$?
+TITANIA_REDIST_MEMBER_SHA256_GAMEINPUT_X64=$(sha "$T/w/unsigned.msi") inst "$P" good; rc=$?
 ck "an installer without its pin" '[ $rc -ne 0 ] && grep -q "redist/GameInputRedist.msi does not have the expected SHA-256" "$T/out" && no "$P" || { cat "$T/out"; false; }'
 P=$T/r3
-inst "$P" unsigned; rc=$?
-ck "a package whose signed file is not signed" '[ $rc -ne 0 ] && grep -q "native/bin/x64/GameInputRedist.dll: the signature check failed" "$T/out" && no "$P" || { cat "$T/out"; false; }'
+TITANIA_REDIST_MEMBER_SHA256_GAMEINPUT_X64=$(sha "$T/w/unsigned.msi") inst "$P" unsigned; rc=$?
+ck "an unsigned installer (with its pin)" '[ $rc -ne 0 ] && grep -q "signature" "$T/out" && no "$P" || { cat "$T/out"; false; }'
 P=$T/r4
-inst "$P" nosigned; rc=$?
-ck "a package without its signed file" '[ $rc -ne 0 ] && grep -q "the package has no native/bin/x64/GameInputRedist.dll" "$T/out" && no "$P" || { cat "$T/out"; false; }'
+TITANIA_REDIST_MEMBER_SHA256_GAMEINPUT_X64=$(sha "$T/w/other.msi") inst "$P" other; rc=$?
+ck "an installer signed by someone else (with its pin)" '[ $rc -ne 0 ] && grep -qi "microsoft" "$T/out" && no "$P" || { cat "$T/out"; false; }'
 P=$T/r5
 inst "$P" nomember; rc=$?
 ck "a package without the installer" '[ $rc -ne 0 ] && grep -q "the package has no redist/GameInputRedist.msi" "$T/out" && no "$P" || { cat "$T/out"; false; }'
