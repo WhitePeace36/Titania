@@ -125,6 +125,32 @@ static void run_longjmp(void)
     raii = 0;                                             /* again: the records were left consistent */
     CHECK(jump_over_objects() == 3 && raii == 2 && finally_runs == 2);
 }
+/* a catch block left by an __except or a longjmp: that unwind destroys its object, once, as the __finally of
+ * Windows' CallCatchBlock (bug: the catch stayed on the catch stack and the next catch destroyed the object
+ * on dead stack) */
+static int live_dtors, dead_dtors;
+struct Live {
+    volatile int magic;
+    Live() : magic(0x4C495645) {}
+    Live(const Live &o) : magic(o.magic) {}
+    ~Live() { if (magic == 0x4C495645) live_dtors++; else dead_dtors++; }
+};
+__declspec(noinline) static void catch_raise(void) { try { throw Live(); } catch (Live &) { RaiseException(0xE0001234, 0, 0, 0); } }
+__declspec(noinline) static int except_catch(void) { __try { catch_raise(); } __except (EXCEPTION_EXECUTE_HANDLER) { return 1; } return 0; }
+__declspec(noinline) static void catch_jump(void) { try { throw Live(); } catch (Live &) { longjmp(jb, 5); } }
+__declspec(noinline) static int jump_catch(void) { int r = _setjmp(jb); if (r) return r; catch_jump(); return 0; }
+__declspec(noinline) static void scrub(void) { volatile char b[3000]; for (int i = 0; i < 3000; i++) b[i] = 0x5a; }
+__declspec(noinline) static int next_catch(void) { try { throw 9; } catch (int v) { return v; } return 0; }
+static void run_left_catch(void)
+{
+    CHECK(except_catch() == 1 && live_dtors == 1);
+    scrub();
+    CHECK(next_catch() == 9 && live_dtors == 1 && dead_dtors == 0);
+    CHECK(jump_catch() == 5 && live_dtors == 2);
+    scrub();
+    CHECK(next_catch() == 9 && live_dtors == 2 && dead_dtors == 0);
+    if (live_dtors != 2 || dead_dtors) printf("  left catches: dtors %d, on dead stack %d\n", live_dtors, dead_dtors);
+}
 unsigned get_esp(void);
 unsigned get_esp(void) { unsigned r; __asm__ volatile("movl %%esp, %0" : "=r"(r)); return r; }
 #include "msvceh_rtti.h"
@@ -137,6 +163,7 @@ int main(void)
     run_seh();
     unsigned e2 = get_esp();
     run_longjmp();
+    run_left_catch();
     rtti_throw_tests();
     class_export_tests();
     fails += eha_tests();

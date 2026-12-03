@@ -41,6 +41,7 @@
 #define CLASS_IS_SIMPLE_TYPE          1
 #define CLASS_HAS_VIRTUAL_BASE_CLASS  4
 #define FUNC_DESCR_SYNCHRONOUS 1
+#define FUNC_DESCR_NOEXCEPT    4
 
 extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -196,9 +197,6 @@ typedef void (__attribute__((thiscall)) *copy_ctor_t)(void *dst, const void *src
 typedef void (__attribute__((thiscall)) *copy_ctor_vb_t)(void *dst, const void *src, int vbase);
 typedef void (__attribute__((thiscall)) *dtor_t)(void *obj);
 
-/* the exception being handled by a running catch block of this thread (for "throw;") */
-static __thread EXCEPTION_RECORD *cur_rec;
-static __thread bool cur_rethrown;
 /* C++ exceptions between their throw and their catch block (__uncaught_exception) */
 static __thread int processing_throw;
 /* _set_se_translator: called for non-C++ exceptions in frames with try blocks (/EHa) */
@@ -247,6 +245,59 @@ static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb
         else ((copy_ctor_t)t->copy_ctor)(dest, src);
     } else memmove(dest, get_this_pointer(&t->offsets, object), t->size);
 }
+/* the per-thread active catch blocks, innermost last (as src/cxx_eh64.cpp). The records are copies: the
+ * originals live in dispatch frames that a catch further out abandons (bug: the running catch kept a pointer
+ * to its record in its handler's frame, which dangled once a rethrow left that catch; the next "throw;" read
+ * the dead stack and crashed) */
+struct catch_entry {
+    EXCEPTION_RECORD rec;
+    uintptr_t frame;                          /* the catching function's registration record */
+    const cxx_function_descr *d;              /* and its FuncInfo */
+    int start_level, end_level, catch_level;  /* its try block */
+    bool rethrown;                            /* "throw;" passed the object on to another catch */
+    void *saved_esp;                          /* the frame's saved-esp slot at its start (see cxx_frame_handler) */
+};
+constexpr int MAX_CATCH = 24;
+static __thread catch_entry cstack[MAX_CATCH];
+static __thread int cdepth;
+static EXCEPTION_RECORD *current_rec(void) { return cdepth ? &cstack[cdepth - 1].rec : NULL; }
+static void destroy_object(const EXCEPTION_RECORD *r)
+{
+    if (!is_cxx(r) || !r->ExceptionInformation[1] || !r->ExceptionInformation[2]) return;
+    const cxx_exception_type *t = (const cxx_exception_type *)r->ExceptionInformation[2];
+    if (t->destructor) ((dtor_t)t->destructor)((void *)r->ExceptionInformation[1]);
+}
+static bool object_shared(int skip, ULONG_PTR obj)
+{
+    for (int i = 0; i < cdepth; i++) if (i != skip && is_cxx(&cstack[i].rec) && cstack[i].rec.ExceptionInformation[1] == obj) return true;
+    return false;
+}
+/* a catch ends (or was left by an exception caught further out): its object is destroyed unless it was
+ * rethrown or another active catch holds it (bug: a catch in a function called from a catch block, of the
+ * same object rethrown by "throw;", destroyed it under the outer catch) */
+static void drop_entry(int i)
+{
+    catch_entry e = cstack[i];
+    for (int k = i; k + 1 < cdepth; k++) cstack[k] = cstack[k + 1];
+    cdepth--;
+    if (!e.rethrown && !object_shared(-1, e.rec.ExceptionInformation[1])) destroy_object(&e.rec);
+}
+/* a catch block begins in frame for the try block starting at start_level with the object obj: entries of
+ * frames that are gone are dead. obj now belongs to the new catch: a dead entry's copy of it is not destroyed,
+ * and a live (outer) catch that rethrew it owns it again, since the rethrow was caught again (bug: "throw;" in
+ * a function called from a catch block and caught there leaked the object) */
+static void retire_dead(uintptr_t frame, int start_level, ULONG_PTR obj)
+{
+    for (int i = cdepth - 1; i >= 0; i--) {
+        catch_entry &e = cstack[i];
+        bool nested_in_it = e.frame == frame && start_level > e.end_level && start_level <= e.catch_level;
+        bool mine = obj && e.rec.ExceptionInformation[1] == obj;
+        if (e.frame < frame || (e.frame == frame && !nested_in_it)) {
+            if (mine) e.rethrown = true;
+            drop_entry(i);
+        } else if (mine) e.rethrown = false;
+    }
+}
 static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
 {
     /* destructors run by any unwind (C++ catch, catch(...) of a structured exception, __except, longjmp)
@@ -271,6 +322,33 @@ static void __attribute__((noreturn)) crt_terminate(void)
     if (t) t();
     tt_exit_process(3);
 }
+/* a C++ exception leaving a destructor that runs while an exception unwinds terminates, as vcruntime's
+ * __FrameUnwindFilter (bug: the next catch further out caught it). While a frame handler unwinds its frame,
+ * [handler's host frame, registration frame] is marked; a C++ exception searched for in a C++ frame above the
+ * host frame left the destructor (the destructor's own frames lie below it and catch as usual). An unwind
+ * reaching the marked frame (an SEH exception left the destructor and is caught further out) ends the mark and
+ * brings back the one it was nested in (bug: it ended both, and a destructor whose own unwind had collided
+ * then threw to a catch further out). The marks live in unwind_marked's frames, still intact when an unwind
+ * reaches the marked frame. */
+struct unwind_mark { uintptr_t lo, hi; unwind_mark *prev; };
+static __thread unwind_mark *umark;
+static void check_unwind_mark(const EXCEPTION_RECORD *rec, uintptr_t frame)
+{
+    if (umark && (uintptr_t)umark < (uintptr_t)__builtin_frame_address(0)) umark = NULL;   /* its frame was left (longjmp) */
+    if (!umark || frame <= umark->lo) return;
+    if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { if (frame >= umark->hi) umark = umark->prev; return; }
+    if (rec->ExceptionCode != CXX_EXCEPTION) return;
+    tt_log("C++ exception thrown by a destructor during unwinding: terminate\n");
+    umark = NULL;
+    crt_terminate();
+}
+static void __attribute__((noinline)) unwind_marked(cxx_frame *f, const cxx_function_descr *d, int last)
+{
+    unwind_mark m = { (uintptr_t)__builtin_frame_address(0), (uintptr_t)f, umark };
+    umark = &m;
+    cxx_local_unwind(f, d, last);
+    umark = m.prev;
+}
 
 extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_frame *f, CONTEXT *ctx, void *dispatch,
                                                    const cxx_function_descr *d)
@@ -286,12 +364,27 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             crt_terminate();
         }
     }
+    check_unwind_mark(rec, (uintptr_t)f);
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
-        if (d->unwind_count) cxx_local_unwind(f, d, -1);
+        /* catches of this frame and deeper ones are left by an unwind that is no catch of this runtime (__except,
+         * longjmp, another runtime's catch): their objects are destroyed now, while their frames are intact, as
+         * the __finally of Windows' CallCatchBlock (bug: the entries stayed, and the next catch destroyed the
+         * objects on dead stack). A catch further out of this frame keeps them: RtlUnwind never calls the
+         * target frame's handler. */
+        for (int i = cdepth - 1; i >= 0; i--) if (cstack[i].frame <= (uintptr_t)f) drop_entry(i);
+        if (d->unwind_count) unwind_marked(f, d, -1);
         return ExceptionContinueSearch;
     }
-    if (!d->tryblock_count) return ExceptionContinueSearch;
     bool cxx = is_cxx(rec);
+    /* a throw leaving a noexcept function terminates before anything is unwound (bug: unwound and caught
+     * further out, or terminated only by the unwind funclet after the frames below were unwound) */
+    bool noexcept_fn = cxx && magic >= CXX_MAGIC_3 && (d->flags & FUNC_DESCR_NOEXCEPT);
+    if (!d->tryblock_count) { if (noexcept_fn) crt_terminate(); return ExceptionContinueSearch; }
+    if (cxx && !rec->ExceptionInformation[2]) {   /* a rethrow raised by other code ("throw;" of another runtime) */
+        if (!cdepth) return ExceptionContinueSearch;   /* none: it propagates, as vcruntime (bug: terminated) */
+        cstack[cdepth - 1].rethrown = true;
+        *rec = cstack[cdepth - 1].rec;
+    }
     const cxx_exception_type *exc = cxx ? (const cxx_exception_type *)rec->ExceptionInformation[2] : NULL;
     if (cxx && !exc) return ExceptionContinueSearch;
     if (!cxx && magic >= CXX_MAGIC_3 && (d->flags & FUNC_DESCR_SYNCHRONOUS)) return ExceptionContinueSearch;   /* /EHs */
@@ -319,32 +412,42 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             if (cxx) copy_exception(object, f, cb, t);
             if (tmark_hi && (uintptr_t)f >= tmark_hi) tmark_hi = 0;   /* caught at or above the translator's frame */
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
-            cxx_local_unwind(f, d, tb->start_level);
+            unwind_marked(f, d, tb->start_level);
             f->trylevel = tb->end_level + 1;
-            /* the record lives in this (abandoned) dispatch frame: keep a copy for "throw;" */
-            EXCEPTION_RECORD saved = *rec;
-            EXCEPTION_RECORD *prev = cur_rec; bool prev_rethrown = cur_rethrown;
-            cur_rec = &saved; cur_rethrown = false;
-            /* catch funclets (clang's, MSVC's nested handling) store their own esp in the saved-esp slot;
-             * like MSVC's CallCatchBlock, put the function's back before continuing there */
+            /* catch funclets (clang's, MSVC's nested handling) store their own esp in the saved-esp slot; like
+             * MSVC's CallCatchBlock, put the one of the catch's context back before continuing there. A catch of
+             * this frame left by this exception (a rethrow from a catch block caught by an outer try of the same
+             * function) left its funclet's esp in the slot: the outermost such catch saved the right one (bug:
+             * the continuation ran on the dead funclet's esp and the function returned through a stale slot) */
             void *saved_esp = ((void **)f)[-1];
+            for (int i = cdepth - 1; i >= 0; i--) {
+                const catch_entry &o = cstack[i];
+                if (o.frame == (uintptr_t)f && o.d == d && !(tb->start_level > o.end_level && tb->start_level <= o.catch_level)) saved_esp = o.saved_esp;
+            }
+            retire_dead((uintptr_t)f, tb->start_level, cxx ? (ULONG_PTR)object : 0);
+            if (cdepth >= MAX_CATCH) crt_terminate();
+            catch_entry &e = cstack[cdepth++];
+            e.rec = *rec; e.frame = (uintptr_t)f; e.d = d; e.rethrown = false; e.saved_esp = saved_esp;
+            e.start_level = tb->start_level; e.end_level = tb->end_level; e.catch_level = tb->catch_level;
+            int mine = cdepth - 1;
             void *addr = (void *)(uintptr_t)call_ebp_func(cb->handler, &f->ebp);
             ((void **)f)[-1] = saved_esp;
-            bool rethrown = cur_rethrown;
-            cur_rec = prev; cur_rethrown = prev_rethrown;
-            if (cxx && !rethrown && exc->destructor && object) ((dtor_t)exc->destructor)(object);
+            /* the catch completed: entries above ours (inner catches left by exceptions) and ours are done */
+            while (cdepth > mine) drop_entry(cdepth - 1);
             continue_after_catch(f, addr);
         }
     }
+    if (noexcept_fn) crt_terminate();
     return ExceptionContinueSearch;
 }
 
 static WINAPI void tt__CxxThrowException(void *object, const cxx_exception_type *type)
 {
     if (!type) {   /* throw; */
-        if (!cur_rec) { tt_log("throw; outside a catch block: terminate\n"); tt_exit_process(3); }
-        cur_rethrown = true;
-        tt_RaiseException(cur_rec->ExceptionCode, cur_rec->ExceptionFlags, cur_rec->NumberParameters, cur_rec->ExceptionInformation);
+        if (!cdepth) { tt_log("throw; outside a catch block: terminate\n"); crt_terminate(); }
+        catch_entry &e = cstack[cdepth - 1];
+        e.rethrown = true;
+        tt_RaiseException(e.rec.ExceptionCode, e.rec.ExceptionFlags, e.rec.NumberParameters, e.rec.ExceptionInformation);
         return;
     }
     ULONG_PTR args[3] = { CXX_MAGIC_1, (ULONG_PTR)object, (ULONG_PTR)type };
@@ -353,6 +456,7 @@ static WINAPI void tt__CxxThrowException(void *object, const cxx_exception_type 
 static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ep)
 {
     if (!ep || !ep->ExceptionRecord || !is_cxx(ep->ExceptionRecord)) return FALSE;
+    EXCEPTION_RECORD *cur_rec = current_rec();
     if (!ep->ExceptionRecord->ExceptionInformation[2] && cur_rec) { *ep->ExceptionRecord = *cur_rec; return TRUE; }
     return cur_rec && cur_rec->ExceptionInformation[1] == ep->ExceptionRecord->ExceptionInformation[1];
 }
@@ -389,6 +493,7 @@ static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
 static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
 {
     if (bad_alloc) *bad_alloc = 0;
+    EXCEPTION_RECORD *cur_rec = current_rec();
     if (!cur_rec || !bad_alloc || !is_cxx(cur_rec) || !cur_rec->ExceptionInformation[2]) return NULL;
     const cxx_exception_type *t = (const cxx_exception_type *)cur_rec->ExceptionInformation[2];
     for (UINT i = 0; i < t->type_info_table->count; i++)
