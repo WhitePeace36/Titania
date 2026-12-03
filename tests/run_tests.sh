@@ -815,6 +815,9 @@ wayland_tests() {  # compositor-label
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
         run_dxvk "d3d11clear vsync off (sync interval 0)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 300 0 ${WL_UNPACED:+unpaced}
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run "d2d1 (Direct2D on DXVK: geometry, shapes, brushes, bitmaps, paths, strokes, layers, text, DXGI/context/DC/WIC/HWND targets)" "D2D1 OK" env TITANIA_STRICT=1 ../titania d2d1.exe
+    else run "d2d1 (Direct2D without a GPU: factory, geometry, matrices)" "D2D1 OK" env TITANIA_STRICT=1 ../titania d2d1.exe nogpu; fi
     # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
     if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
         for api in d3d8 d3d9 d3d10 d3d11; do

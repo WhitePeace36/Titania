@@ -88,6 +88,7 @@ src/uring.cpp           ^(iocp|files|pipe|ntdll)
 src/wgi.cpp             ^(gameinput|xinput|dinput|hid)
 src/amd_*               ^amdlibs
 tests/amdlibs*          ^amdlibs
+src/d2d1*               ^d2d1
 src/audio*.cpp          ^(audio|winmm|dsound|xaudio2|midi|mci|mfsession|avrt)
 src/midi_synth.cpp      ^(midi|mci|winmm)
 src/display.cpp         ^(display|dpi|dwm|vkinfo|d3d|window|nonclient)

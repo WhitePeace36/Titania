@@ -1,0 +1,1545 @@
+/* Direct2D (src/d2d1*.cpp): factory and geometry API, then drawing on DXVK's D3D11 (DXGI surface,
+ * device context, compatible, DC, WIC and HWND targets) checked by reading the pixels back.
+ * "d2d1.exe nogpu" runs only the parts without a D3D11 device. */
+#define COBJMACROS
+#define CINTERFACE
+#include <stdio.h>
+#include <math.h>
+#include <windows.h>
+#include <initguid.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <d2d1.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+
+static int failures, checks;
+#define ok(c, ...) do { checks++; if (!(c)) { failures++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+/* methods that return a structure: the MSVC convention (result pointer after this) */
+typedef D2D1_SIZE_F *(WINAPI *size_f_fn)(void *, D2D1_SIZE_F *);
+typedef D2D1_SIZE_U *(WINAPI *size_u_fn)(void *, D2D1_SIZE_U *);
+typedef D2D1_PIXEL_FORMAT *(WINAPI *pf_fn)(void *, D2D1_PIXEL_FORMAT *);
+typedef D2D1_COLOR_F *(WINAPI *color_fn)(void *, D2D1_COLOR_F *);
+static D2D1_SIZE_F rt_size(ID2D1RenderTarget *rt) { D2D1_SIZE_F s; ((size_f_fn)rt->lpVtbl->GetSize)(rt, &s); return s; }
+static D2D1_SIZE_U rt_pixel_size(ID2D1RenderTarget *rt) { D2D1_SIZE_U s; ((size_u_fn)rt->lpVtbl->GetPixelSize)(rt, &s); return s; }
+static D2D1_PIXEL_FORMAT rt_format(ID2D1RenderTarget *rt) { D2D1_PIXEL_FORMAT f; ((pf_fn)rt->lpVtbl->GetPixelFormat)(rt, &f); return f; }
+static D2D1_SIZE_F bmp_size(ID2D1Bitmap *b) { D2D1_SIZE_F s; ((size_f_fn)b->lpVtbl->GetSize)(b, &s); return s; }
+static D2D1_SIZE_U bmp_pixel_size(ID2D1Bitmap *b) { D2D1_SIZE_U s; ((size_u_fn)b->lpVtbl->GetPixelSize)(b, &s); return s; }
+
+/* mingw's C macros for overloaded methods are incomplete: call through the vtables */
+#define RT_GSC(rt, ...) (rt)->lpVtbl->CreateGradientStopCollection(rt, __VA_ARGS__)
+#define RT_BMB(rt, ...) (rt)->lpVtbl->CreateBitmapBrush(rt, __VA_ARGS__)
+#define REL(o) IUnknown_Release((IUnknown *)(o))
+#define AS_RT(dc) ((ID2D1RenderTarget *)(dc))
+#define AS_BMP(b) ((ID2D1Bitmap *)(b))
+
+static ID2D1Factory *factory;
+static const D2D1_MATRIX_3X2_F identity = { 1, 0, 0, 1, 0, 0 };
+
+/* ---- factory ---- */
+static void test_factory(void)
+{
+    ID2D1Factory *f = (void *)1;
+    HRESULT hr = D2D1CreateFactory(5, &IID_ID2D1Factory, NULL, (void **)&f);
+    ok(hr == E_INVALIDARG && !f, "bad factory type: %#lx %p", hr, f);
+    f = (void *)1;
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1RenderTarget, NULL, (void **)&f);
+    ok(hr == E_NOINTERFACE && !f, "wrong IID: %#lx %p", hr, f);
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory1, NULL, (void **)&f);
+    ok(hr == S_OK && f, "Factory1: %#lx", hr);
+    if (f) {
+        ID2D1Multithread *mt = NULL;
+        hr = ID2D1Factory_QueryInterface(f, &IID_ID2D1Multithread, (void **)&mt);
+        ok(hr == S_OK && mt, "Multithread: %#lx", hr);
+        if (mt) {
+            ok(mt->lpVtbl->GetMultithreadProtected(mt), "multi-threaded factory is protected");
+            mt->lpVtbl->Enter(mt); mt->lpVtbl->Leave(mt);
+            mt->lpVtbl->Base.Release((IUnknown *)mt);
+        }
+        ID2D1Factory_Release(f);
+    }
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
+    ok(hr == S_OK && factory, "Factory: %#lx", hr);
+    FLOAT dx = 0, dy = 0;
+    ID2D1Factory_GetDesktopDpi(factory, &dx, &dy);
+    ok(dx >= 96 && dx == dy, "desktop dpi %f %f", dx, dy);
+    ok(ID2D1Factory_ReloadSystemMetrics(factory) == S_OK, "ReloadSystemMetrics");
+}
+
+/* ---- geometry ---- */
+static void test_geometry(void)
+{
+    D2D1_RECT_F r = { 10, 20, 30, 60 }, b;
+    ID2D1RectangleGeometry *rg = NULL;
+    HRESULT hr = ID2D1Factory_CreateRectangleGeometry(factory, &r, &rg);
+    ok(hr == S_OK && rg, "rect geometry: %#lx", hr);
+    ID2D1Geometry *g = (ID2D1Geometry *)rg;
+    hr = ID2D1Geometry_GetBounds(g, NULL, &b);
+    ok(hr == S_OK && b.left == 10 && b.top == 20 && b.right == 30 && b.bottom == 60, "bounds %f %f %f %f", b.left, b.top, b.right, b.bottom);
+    D2D1_MATRIX_3X2_F m = { 2, 0, 0, 2, 5, 5 };
+    hr = ID2D1Geometry_GetBounds(g, &m, &b);
+    ok(hr == S_OK && b.left == 25 && b.top == 45 && b.right == 65 && b.bottom == 125, "scaled bounds %f %f %f %f", b.left, b.top, b.right, b.bottom);
+    BOOL in = FALSE;
+    D2D1_POINT_2F p = { 15, 30 }, q = { 5, 30 };
+    hr = ID2D1Geometry_FillContainsPoint(g, p, NULL, 0.25f, &in);
+    ok(hr == S_OK && in, "contains inside");
+    hr = ID2D1Geometry_FillContainsPoint(g, q, NULL, 0.25f, &in);
+    ok(hr == S_OK && !in, "contains outside");
+    FLOAT area = 0, length = 0;
+    hr = ID2D1Geometry_ComputeArea(g, NULL, 0.25f, &area);
+    ok(hr == S_OK && fabsf(area - 800) < 0.01f, "area %f", area);
+    hr = ID2D1Geometry_ComputeLength(g, NULL, 0.25f, &length);
+    ok(hr == S_OK && fabsf(length - 120) < 0.01f, "length %f", length);
+    hr = ID2D1Geometry_GetWidenedBounds(g, 4, NULL, NULL, 0.25f, &b);
+    ok(hr == S_OK && fabsf(b.left - 8) < 0.01f && fabsf(b.bottom - 62) < 0.01f, "widened %f %f %f %f", b.left, b.top, b.right, b.bottom);
+    D2D1_RECT_F back;
+    ID2D1RectangleGeometry_GetRect(rg, &back);
+    ok(!memcmp(&back, &r, sizeof r), "GetRect");
+    hr = ID2D1Geometry_GetBounds(g, NULL, NULL);
+    ok(hr == E_INVALIDARG, "GetBounds(NULL): %#lx", hr);
+
+    /* transformed geometry */
+    ID2D1TransformedGeometry *tg = NULL;
+    hr = ID2D1Factory_CreateTransformedGeometry(factory, g, &m, &tg);
+    ok(hr == S_OK && tg, "transformed: %#lx", hr);
+    if (tg) {
+        hr = ID2D1Geometry_GetBounds((ID2D1Geometry *)tg, NULL, &b);
+        ok(hr == S_OK && b.left == 25 && b.bottom == 125, "transformed bounds %f %f", b.left, b.bottom);
+        ID2D1TransformedGeometry_Release(tg);
+    }
+    hr = ID2D1Factory_CreateTransformedGeometry(factory, NULL, &m, &tg);
+    ok(hr == E_INVALIDARG, "transformed NULL source: %#lx", hr);
+
+    /* ellipse */
+    D2D1_ELLIPSE e = { { 0, 0 }, 10, 10 };
+    ID2D1EllipseGeometry *eg = NULL;
+    hr = ID2D1Factory_CreateEllipseGeometry(factory, &e, &eg);
+    ok(hr == S_OK, "ellipse: %#lx", hr);
+    hr = ID2D1Geometry_ComputeArea((ID2D1Geometry *)eg, NULL, 0.01f, &area);
+    ok(hr == S_OK && fabsf(area - 314.159f) < 1.5f, "ellipse area %f", area);
+    hr = ID2D1Geometry_GetBounds((ID2D1Geometry *)eg, NULL, &b);
+    ok(hr == S_OK && fabsf(b.left + 10) < 0.05f && fabsf(b.bottom - 10) < 0.05f, "ellipse bounds %f %f", b.left, b.bottom);
+
+    /* group: two rectangles */
+    ID2D1Geometry *two[2] = { g, (ID2D1Geometry *)eg };
+    ID2D1GeometryGroup *gg = NULL;
+    hr = ID2D1Factory_CreateGeometryGroup(factory, D2D1_FILL_MODE_WINDING, two, 2, &gg);
+    ok(hr == S_OK && gg, "group: %#lx", hr);
+    if (gg) {
+        ok(ID2D1GeometryGroup_GetSourceGeometryCount(gg) == 2, "group count");
+        ok(ID2D1GeometryGroup_GetFillMode(gg) == D2D1_FILL_MODE_WINDING, "group fill mode");
+        hr = ID2D1Geometry_GetBounds((ID2D1Geometry *)gg, NULL, &b);
+        ok(hr == S_OK && fabsf(b.left + 10) < 0.05f && b.bottom == 60, "group bounds %f %f", b.left, b.bottom);
+        ID2D1GeometryGroup_Release(gg);
+    }
+    hr = ID2D1Factory_CreateGeometryGroup(factory, 7, two, 2, &gg);
+    ok(hr == E_INVALIDARG, "group bad fill mode: %#lx", hr);
+    ID2D1EllipseGeometry_Release(eg);
+    ID2D1RectangleGeometry_Release(rg);
+
+    /* path geometry: states and errors */
+    ID2D1PathGeometry *pg = NULL;
+    ID2D1GeometrySink *sink = NULL;
+    UINT32 n = 99;
+    hr = ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ok(hr == S_OK && pg, "path: %#lx", hr);
+    hr = ID2D1PathGeometry_GetFigureCount(pg, &n);
+    ok(hr == D2DERR_WRONG_STATE, "figure count before Open: %#lx", hr);
+    hr = ID2D1PathGeometry_Open(pg, &sink);
+    ok(hr == S_OK && sink, "Open: %#lx", hr);
+    ID2D1GeometrySink *sink2 = (void *)1;
+    hr = ID2D1PathGeometry_Open(pg, &sink2);
+    ok(hr == D2DERR_WRONG_STATE, "Open twice: %#lx", hr);
+    D2D1_POINT_2F s = { 0, 0 }, l1 = { 40, 0 }, l2 = { 40, 40 };
+    ID2D1GeometrySink_BeginFigure(sink, s, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_AddLine(sink, l1);
+    D2D1_ARC_SEGMENT arc = { { 0, 40 }, { 20, 20 }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL };
+    ID2D1GeometrySink_AddLine(sink, l2);
+    ID2D1GeometrySink_AddArc(sink, &arc);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == S_OK, "Close: %#lx", hr);
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == D2DERR_WRONG_STATE, "Close twice: %#lx", hr);
+    ID2D1GeometrySink_Release(sink);
+    hr = ID2D1PathGeometry_GetFigureCount(pg, &n);
+    ok(hr == S_OK && n == 1, "figure count %#lx %u", hr, n);
+    hr = ID2D1PathGeometry_GetSegmentCount(pg, &n);
+    ok(hr == S_OK && n == 3, "segment count %#lx %u", hr, n);
+    /* the arc bulges down to y = 60 (clockwise from (40,40) to (0,40), radius 20) */
+    hr = ID2D1Geometry_GetBounds((ID2D1Geometry *)pg, NULL, &b);
+    ok(hr == S_OK && fabsf(b.bottom - 60) < 0.1f && b.right == 40, "arc bounds %f %f %f %f", b.left, b.top, b.right, b.bottom);
+    D2D1_POINT_2F in_arc = { 20, 55 };
+    hr = ID2D1Geometry_FillContainsPoint((ID2D1Geometry *)pg, in_arc, NULL, 0.25f, &in);
+    ok(hr == S_OK && in, "point in the arc's bulge");
+    ID2D1PathGeometry_Release(pg);
+
+    /* sink misuse: a figure inside a figure, Close with an open figure */
+    ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ID2D1PathGeometry_Open(pg, &sink);
+    ID2D1GeometrySink_BeginFigure(sink, s, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_BeginFigure(sink, s, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == D2DERR_WRONG_STATE, "nested BeginFigure: %#lx", hr);
+    ID2D1GeometrySink_Release(sink);
+    hr = ID2D1PathGeometry_GetFigureCount(pg, &n);
+    ok(hr == D2DERR_WRONG_STATE, "failed path is unusable: %#lx", hr);
+    ID2D1PathGeometry_Release(pg);
+    ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ID2D1PathGeometry_Open(pg, &sink);
+    ID2D1GeometrySink_BeginFigure(sink, s, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_AddLine(sink, l1);
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == D2DERR_WRONG_STATE, "Close inside a figure: %#lx", hr);
+    ID2D1GeometrySink_Release(sink);
+    ID2D1PathGeometry_Release(pg);
+
+    /* fill modes: two overlapping squares drawn the same way round */
+    for (int mode = 0; mode < 2; mode++) {
+        ID2D1Factory_CreatePathGeometry(factory, &pg);
+        ID2D1PathGeometry_Open(pg, &sink);
+        ID2D1GeometrySink_SetFillMode(sink, mode);
+        D2D1_POINT_2F sq[2][4] = { { { 0, 0 }, { 20, 0 }, { 20, 20 }, { 0, 20 } }, { { 10, 10 }, { 30, 10 }, { 30, 30 }, { 10, 30 } } };
+        for (int k = 0; k < 2; k++) {
+            ID2D1GeometrySink_BeginFigure(sink, sq[k][0], D2D1_FIGURE_BEGIN_FILLED);
+            ID2D1GeometrySink_AddLines(sink, sq[k] + 1, 3);
+            ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+        }
+        ok(ID2D1GeometrySink_Close(sink) == S_OK, "close squares");
+        ID2D1GeometrySink_Release(sink);
+        D2D1_POINT_2F mid = { 15, 15 };
+        ID2D1Geometry_FillContainsPoint((ID2D1Geometry *)pg, mid, NULL, 0.25f, &in);
+        ok(in == (mode == D2D1_FILL_MODE_WINDING), "overlap with fill mode %d: %d", mode, in);
+        ID2D1PathGeometry_Release(pg);
+    }
+
+    /* stroke styles */
+    D2D1_STROKE_STYLE_PROPERTIES sp = { D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_SQUARE, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_BEVEL, 4, D2D1_DASH_STYLE_CUSTOM, 0.5f };
+    ID2D1StrokeStyle *ss = (void *)1;
+    FLOAT dashes[3] = { 1, 2, 3 }, got[4] = { 9, 9, 9, 9 };
+    hr = ID2D1Factory_CreateStrokeStyle(factory, &sp, NULL, 0, &ss);
+    ok(hr == E_INVALIDARG && !ss, "custom dashes without dashes: %#lx", hr);
+    sp.dashStyle = D2D1_DASH_STYLE_DASH;
+    hr = ID2D1Factory_CreateStrokeStyle(factory, &sp, dashes, 3, &ss);
+    ok(hr == E_INVALIDARG, "dashes with a predefined style: %#lx", hr);
+    sp.dashStyle = D2D1_DASH_STYLE_CUSTOM;
+    hr = ID2D1Factory_CreateStrokeStyle(factory, &sp, dashes, 3, &ss);
+    ok(hr == S_OK && ss, "stroke style: %#lx", hr);
+    if (ss) {
+        ok(ID2D1StrokeStyle_GetStartCap(ss) == D2D1_CAP_STYLE_ROUND && ID2D1StrokeStyle_GetEndCap(ss) == D2D1_CAP_STYLE_SQUARE, "caps");
+        ok(ID2D1StrokeStyle_GetLineJoin(ss) == D2D1_LINE_JOIN_BEVEL && ID2D1StrokeStyle_GetMiterLimit(ss) == 4, "join");
+        ok(ID2D1StrokeStyle_GetDashesCount(ss) == 3 && ID2D1StrokeStyle_GetDashOffset(ss) == 0.5f, "dash count/offset");
+        ID2D1StrokeStyle_GetDashes(ss, got, 4);
+        ok(got[0] == 1 && got[2] == 3 && got[3] == 0, "dashes %f %f %f", got[0], got[2], got[3]);
+        ID2D1StrokeStyle_Release(ss);
+    }
+    sp.lineJoin = 9;
+    hr = ID2D1Factory_CreateStrokeStyle(factory, &sp, dashes, 3, &ss);
+    ok(hr == E_INVALIDARG, "bad line join: %#lx", hr);
+}
+
+/* ---- matrix helpers ---- */
+static void test_math(void)
+{
+    HMODULE d2d = GetModuleHandleA("d2d1.dll");
+    void (WINAPI *rot)(FLOAT, D2D1_POINT_2F, D2D1_MATRIX_3X2_F *) = (void *)GetProcAddress(d2d, "D2D1MakeRotateMatrix");
+    BOOL (WINAPI *inv)(D2D1_MATRIX_3X2_F *) = (void *)GetProcAddress(d2d, "D2D1InvertMatrix");
+    BOOL (WINAPI *isinv)(const D2D1_MATRIX_3X2_F *) = (void *)GetProcAddress(d2d, "D2D1IsMatrixInvertible");
+    ok(rot && inv && isinv, "matrix exports");
+    if (!rot || !inv || !isinv) return;
+    D2D1_MATRIX_3X2_F m;
+    D2D1_POINT_2F c = { 10, 0 };
+    rot(90, c, &m);
+    /* (20, 0) turns about (10, 0) to (10, 10) (clockwise on a y-down screen) */
+    float x = 20 * m._11 + 0 * m._21 + m._31, y = 20 * m._12 + 0 * m._22 + m._32;
+    ok(fabsf(x - 10) < 1e-4f && fabsf(y - 10) < 1e-4f, "rotate: %f %f", x, y);
+    D2D1_MATRIX_3X2_F s = { 2, 0, 0, 4, 1, 1 };
+    ok(isinv(&s) && inv(&s) && s._11 == 0.5f && s._22 == 0.25f && s._31 == -0.5f, "invert %f %f %f", s._11, s._22, s._31);
+    D2D1_MATRIX_3X2_F z = { 0, 0, 0, 0, 1, 1 };
+    ok(!isinv(&z) && !inv(&z) && z._31 == 1, "singular matrix untouched");
+}
+
+/* ---- drawing ---- */
+static ID3D11Device *dev;
+static ID3D11DeviceContext *ctx;
+#define W 64
+static DWORD pix[W * W];
+
+static ID3D11Texture2D *make_texture(UINT bind, DXGI_FORMAT fmt)
+{
+    D3D11_TEXTURE2D_DESC d = { W, W, 1, 1, fmt, { 1, 0 }, D3D11_USAGE_DEFAULT, bind, 0, 0 };
+    ID3D11Texture2D *t = NULL;
+    ID3D11Device_CreateTexture2D(dev, &d, NULL, &t);
+    return t;
+}
+static void readback(ID3D11Texture2D *t)
+{
+    D3D11_TEXTURE2D_DESC d = { W, W, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+    ID3D11Texture2D *s = NULL;
+    ID3D11Device_CreateTexture2D(dev, &d, NULL, &s);
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)s, (ID3D11Resource *)t);
+    D3D11_MAPPED_SUBRESOURCE m;
+    memset(pix, 0, sizeof pix);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)s, 0, D3D11_MAP_READ, 0, &m))) {
+        for (int y = 0; y < W; y++) memcpy(pix + y * W, (BYTE *)m.pData + y * m.RowPitch, W * 4);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)s, 0);
+    }
+    ID3D11Texture2D_Release(s);
+}
+static DWORD at(int x, int y) { return pix[y * W + x]; }
+static int chan(DWORD c, int shift) { return (c >> shift) & 0xff; }
+static int near_color(DWORD a, DWORD b, int tol)
+{
+    for (int s = 0; s < 32; s += 8) if (abs(chan(a, s) - chan(b, s)) > tol) return 0;
+    return 1;
+}
+#define ok_px(x, y, want, tol) do { DWORD g_ = at(x, y); ok(near_color(g_, want, tol), "pixel (%d,%d) = %08lx, want %08lx", x, y, (unsigned long)g_, (unsigned long)(want)); } while (0)
+
+static ID2D1SolidColorBrush *solid(ID2D1RenderTarget *rt, float r, float g, float b, float a)
+{
+    D2D1_COLOR_F c = { r, g, b, a };
+    ID2D1SolidColorBrush *br = NULL;
+    HRESULT hr = ID2D1RenderTarget_CreateSolidColorBrush(rt, &c, NULL, &br);
+    ok(hr == S_OK && br, "CreateSolidColorBrush: %#lx", hr);
+    return br;
+}
+static void clear(ID2D1RenderTarget *rt, float r, float g, float b, float a)
+{
+    D2D1_COLOR_F c = { r, g, b, a };
+    ID2D1RenderTarget_Clear(rt, &c);
+}
+static HRESULT end(ID2D1RenderTarget *rt) { return ID2D1RenderTarget_EndDraw(rt, NULL, NULL); }
+static ID2D1RenderTarget *dxgi_rt(ID3D11Texture2D *tex, DXGI_FORMAT fmt, float dpi, HRESULT *res)
+{
+    IDXGISurface *surf = NULL;
+    ID3D11Texture2D_QueryInterface(tex, &IID_IDXGISurface, (void **)&surf);
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { fmt, D2D1_ALPHA_MODE_PREMULTIPLIED }, dpi, dpi, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT };
+    ID2D1RenderTarget *rt = NULL;
+    *res = ID2D1Factory_CreateDxgiSurfaceRenderTarget(factory, surf, &p, &rt);
+    IDXGISurface_Release(surf);
+    return rt;
+}
+
+static void test_shapes(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    ID2D1SolidColorBrush *red = solid(rt, 1, 0, 0, 1), *blue = solid(rt, 0, 0, 1, 1), *green = solid(rt, 0, 1, 0, 1);
+    ID2D1Brush *R = (ID2D1Brush *)red, *B = (ID2D1Brush *)blue, *G = (ID2D1Brush *)green;
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 1, 0, 0, 1);
+    D2D1_RECT_F r1 = { 10, 10, 20, 20 }, r2 = { 30.5f, 2, 40, 6 };
+    ID2D1RenderTarget_FillRectangle(rt, &r1, B);
+    ID2D1RenderTarget_FillRectangle(rt, &r2, B);            /* left edge half a pixel in */
+    D2D1_ELLIPSE e = { { 45, 45 }, 10, 10 };
+    ID2D1RenderTarget_FillEllipse(rt, &e, G);
+    D2D1_POINT_2F a = { 2, 30 }, b = { 26, 30 };
+    ID2D1RenderTarget_DrawLine(rt, a, b, B, 2, NULL);
+    D2D1_ROUNDED_RECT rr = { { 2, 40, 22, 60 }, 5, 5 };
+    ID2D1RenderTarget_FillRoundedRectangle(rt, &rr, G);
+    D2D1_RECT_F outline = { 50.5f, 4.5f, 60.5f, 14.5f };
+    ID2D1RenderTarget_DrawRectangle(rt, &outline, G, 1, NULL);
+    HRESULT hr = end(rt);
+    ok(hr == S_OK, "EndDraw shapes: %#lx", hr);
+    readback(tex);
+    ok_px(0, 0, 0xffff0000, 2);           /* Clear */
+    ok_px(15, 15, 0xff0000ff, 2);         /* FillRectangle */
+    ok_px(9, 15, 0xffff0000, 2);
+    ok_px(20, 15, 0xffff0000, 2);
+    ok_px(19, 19, 0xff0000ff, 2);
+    ok_px(30, 3, 0xff800080, 3);          /* half covered: red and blue mixed */
+    ok_px(31, 3, 0xff0000ff, 2);
+    ok_px(45, 45, 0xff00ff00, 2);         /* FillEllipse */
+    ok_px(45, 36, 0xff00ff00, 2);
+    ok_px(45, 33, 0xffff0000, 2);
+    ok_px(37, 37, 0xffff0000, 8);         /* outside the circle's corner */
+    ok_px(14, 29, 0xff0000ff, 2);         /* DrawLine, 2 wide about y = 30 */
+    ok_px(14, 30, 0xff0000ff, 2);
+    ok_px(14, 27, 0xffff0000, 2);
+    ok_px(14, 32, 0xffff0000, 2);
+    ok_px(12, 50, 0xff00ff00, 2);         /* rounded rectangle: inside, corner cut */
+    ok_px(2, 40, 0xffff0000, 8);
+    ok_px(55, 4, 0xff00ff00, 2);          /* 1-wide outline on pixel centres */
+    ok_px(55, 9, 0xffff0000, 2);
+    ok_px(50, 9, 0xff00ff00, 2);
+
+    /* antialiasing off: no mixed pixels */
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(ID2D1RenderTarget_GetAntialiasMode(rt) == D2D1_ANTIALIAS_MODE_ALIASED, "GetAntialiasMode");
+    ID2D1RenderTarget_FillRectangle(rt, &r2, B);
+    ID2D1RenderTarget_FillEllipse(rt, &e, G);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw aliased: %#lx", hr);
+    readback(tex);
+    ok_px(29, 3, 0xff000000, 0);
+    ok_px(30, 3, 0xff0000ff, 0);          /* centre 30.5 on the left edge: in (the top-left rule) */
+    ok_px(31, 3, 0xff0000ff, 0);
+    int mixed = 0;
+    for (int y = 30; y < 60; y++) for (int x = 30; x < 60; x++) { int g = chan(at(x, y), 8); mixed += g > 0 && g < 255; }
+    ok(mixed == 0, "aliased ellipse has %d partial pixels", mixed);
+
+    /* transforms, clips, opacity */
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_MATRIX_3X2_F t = { 1, 0, 0, 1, 20, 0 }, back;
+    ID2D1RenderTarget_SetTransform(rt, &t);
+    ID2D1RenderTarget_GetTransform(rt, &back);
+    ok(back._31 == 20, "GetTransform");
+    D2D1_RECT_F small = { 0, 0, 5, 5 };
+    ID2D1RenderTarget_FillRectangle(rt, &small, G);
+    D2D1_MATRIX_3X2_F rot = { 0, 1, -1, 0, 40, 40 };   /* 90 degrees about (40,40): a rotated rectangle */
+    ID2D1RenderTarget_SetTransform(rt, &rot);
+    D2D1_RECT_F bar = { 0, 0, 20, 4 };
+    ID2D1RenderTarget_FillRectangle(rt, &bar, B);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    D2D1_RECT_F clip = { 0, 30, 10, 40 }, all = { 0, 0, 64, 64 };
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_FillRectangle(rt, &all, R);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    ID2D1SolidColorBrush_SetOpacity(red, 0.5f);
+    ok(ID2D1SolidColorBrush_GetOpacity(red) == 0.5f, "GetOpacity");
+    D2D1_RECT_F half = { 50, 50, 60, 60 };
+    ID2D1RenderTarget_FillRectangle(rt, &half, R);
+    ID2D1SolidColorBrush_SetOpacity(red, 1);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw transforms: %#lx", hr);
+    readback(tex);
+    ok_px(22, 2, 0xff00ff00, 2);
+    ok_px(2, 2, 0xff000000, 2);
+    ok_px(38, 50, 0xff0000ff, 2);         /* the rotated bar runs down from (40,40), 4 wide to the left */
+    ok_px(42, 50, 0xff000000, 2);
+    ok_px(5, 35, 0xffff0000, 2);          /* inside the clip */
+    ok_px(5, 45, 0xff000000, 2);
+    ok_px(15, 35, 0xff000000, 2);
+    ok_px(55, 55, 0xff800000, 3);         /* opacity 0.5 over black */
+
+    D2D1_COLOR_F col;
+    ((color_fn)green->lpVtbl->GetColor)(green, &col);
+    ok(col.g == 1 && col.r == 0 && col.a == 1, "GetColor");
+    ID2D1SolidColorBrush_Release(red); ID2D1SolidColorBrush_Release(blue); ID2D1SolidColorBrush_Release(green);
+}
+
+static void test_brushes(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    D2D1_GRADIENT_STOP stops[2] = { { 0, { 0, 0, 0, 1 } }, { 1, { 1, 1, 1, 1 } } };
+    ID2D1GradientStopCollection *gs = NULL;
+    HRESULT hr = RT_GSC(rt, stops, 0, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gs);
+    ok(hr == E_INVALIDARG && !gs, "no stops: %#lx", hr);
+    hr = RT_GSC(rt, stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gs);
+    ok(hr == S_OK && gs, "stops: %#lx", hr);
+    ok(ID2D1GradientStopCollection_GetGradientStopCount(gs) == 2, "stop count");
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lp = { { 0, 0 }, { 64, 0 } };
+    ID2D1LinearGradientBrush *lin = NULL;
+    hr = ID2D1RenderTarget_CreateLinearGradientBrush(rt, &lp, NULL, gs, &lin);
+    ok(hr == S_OK && lin, "linear: %#lx", hr);
+    ID2D1LinearGradientBrush *nolin = (void *)1;
+    hr = ID2D1RenderTarget_CreateLinearGradientBrush(rt, &lp, NULL, NULL, &nolin);
+    ok(hr == E_INVALIDARG && !nolin, "linear without stops: %#lx", hr);
+    D2D1_GRADIENT_STOP rs[2] = { { 0, { 1, 0, 0, 1 } }, { 1, { 0, 0, 1, 1 } } };
+    ID2D1GradientStopCollection *rgs = NULL;
+    RT_GSC(rt, rs, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &rgs);
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = { { 32, 40 }, { 0, 0 }, 16, 16 };
+    ID2D1RadialGradientBrush *rad = NULL;
+    hr = ID2D1RenderTarget_CreateRadialGradientBrush(rt, &rp, NULL, rgs, &rad);
+    ok(hr == S_OK && rad, "radial: %#lx", hr);
+    ok(ID2D1RadialGradientBrush_GetRadiusX(rad) == 16, "GetRadiusX");
+
+    /* a 2x2 bitmap: red green / blue white */
+    DWORD bits[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff };
+    D2D1_BITMAP_PROPERTIES bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96 };
+    D2D1_SIZE_U two = { 2, 2 };
+    ID2D1Bitmap *bmp = NULL;
+    hr = ID2D1RenderTarget_CreateBitmap(rt, two, bits, 8, &bp, &bmp);
+    ok(hr == S_OK && bmp, "CreateBitmap: %#lx", hr);
+    D2D1_SIZE_F bs = bmp_size(bmp);
+    D2D1_SIZE_U bps = bmp_pixel_size(bmp);
+    ok(bs.width == 2 && bs.height == 2 && bps.width == 2, "bitmap size %f %u", bs.width, bps.width);
+    D2D1_BITMAP_PROPERTIES bad = { { DXGI_FORMAT_R32G32B32A32_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96 };
+    ID2D1Bitmap *b2 = (void *)1;
+    hr = ID2D1RenderTarget_CreateBitmap(rt, two, NULL, 0, &bad, &b2);
+    ok(hr == D2DERR_UNSUPPORTED_PIXEL_FORMAT && !b2, "unsupported bitmap format: %#lx", hr);
+    D2D1_BITMAP_PROPERTIES halfdpi = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 0 };
+    hr = ID2D1RenderTarget_CreateBitmap(rt, two, NULL, 0, &halfdpi, &b2);
+    ok(hr == E_INVALIDARG, "one dpi of zero: %#lx", hr);
+    D2D1_RECT_U outside = { 0, 0, 3, 1 };
+    hr = ID2D1Bitmap_CopyFromMemory(bmp, &outside, bits, 8);
+    ok(hr == E_INVALIDARG, "CopyFromMemory outside: %#lx", hr);
+    hr = ID2D1Bitmap_CopyFromMemory(bmp, NULL, NULL, 8);
+    ok(hr == E_INVALIDARG, "CopyFromMemory NULL: %#lx", hr);
+
+    ID2D1BitmapBrush *bb = NULL;
+    D2D1_BITMAP_BRUSH_PROPERTIES bbp = { D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+    hr = RT_BMB(rt, bmp, &bbp, NULL, &bb);
+    ok(hr == S_OK && bb, "bitmap brush: %#lx", hr);
+    ok(ID2D1BitmapBrush_GetExtendModeX(bb) == D2D1_EXTEND_MODE_WRAP, "GetExtendModeX");
+
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_RECT_F band = { 0, 0, 64, 8 };
+    ID2D1RenderTarget_FillRectangle(rt, &band, (ID2D1Brush *)lin);
+    D2D1_ELLIPSE e = { { 32, 40 }, 16, 16 };
+    ID2D1RenderTarget_FillEllipse(rt, &e, (ID2D1Brush *)rad);
+    D2D1_RECT_F dst = { 0, 48, 16, 64 };
+    ID2D1RenderTarget_DrawBitmap(rt, bmp, &dst, 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL);
+    D2D1_RECT_F tile = { 56, 56, 64, 64 };
+    ID2D1RenderTarget_FillRectangle(rt, &tile, (ID2D1Brush *)bb);
+    D2D1_RECT_F dst2 = { 48, 16, 56, 24 }, srcr = { 1, 1, 2, 2 };
+    ID2D1RenderTarget_DrawBitmap(rt, bmp, &dst2, 0.5f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &srcr);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw brushes: %#lx", hr);
+    readback(tex);
+    ok(chan(at(1, 4), 0) < 12, "linear start %08lx", (unsigned long)at(1, 4));
+    ok(chan(at(62, 4), 0) > 243, "linear end %08lx", (unsigned long)at(62, 4));
+    ok(abs(chan(at(32, 4), 0) - 128) < 8, "linear middle %08lx", (unsigned long)at(32, 4));
+    ok(chan(at(32, 40), 16) > 240 && chan(at(32, 40), 0) < 16, "radial centre %08lx", (unsigned long)at(32, 40));
+    ok(chan(at(32, 55), 0) > 200 && chan(at(32, 55), 16) < 56, "radial edge %08lx", (unsigned long)at(32, 55));
+    ok(abs(chan(at(40, 40), 16) - chan(at(40, 40), 0)) < 40, "radial half way %08lx", (unsigned long)at(40, 40));
+    ok_px(3, 51, 0xffff0000, 2);          /* DrawBitmap: 2x2 scaled to 16x16 */
+    ok_px(12, 51, 0xff00ff00, 2);
+    ok_px(3, 60, 0xff0000ff, 2);
+    ok_px(12, 60, 0xffffffff, 2);
+    ok_px(56, 56, 0xffff0000, 2);         /* bitmap brush, wrapping 2x2 tiles */
+    ok_px(57, 56, 0xff00ff00, 2);
+    ok_px(58, 56, 0xffff0000, 2);
+    ok_px(58, 57, 0xff0000ff, 2);
+    ok_px(51, 19, 0xff808080, 3);         /* source rectangle (the white texel) at opacity 0.5 */
+
+    ID2D1BitmapBrush_Release(bb);
+    ID2D1Bitmap_Release(bmp);
+    ID2D1RadialGradientBrush_Release(rad);
+    ID2D1GradientStopCollection_Release(rgs);
+    ID2D1LinearGradientBrush_Release(lin);
+    ID2D1GradientStopCollection_Release(gs);
+}
+
+static void test_paths_layers(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    ID2D1SolidColorBrush *white = solid(rt, 1, 1, 1, 1);
+    ID2D1PathGeometry *pg = NULL;
+    ID2D1GeometrySink *sink = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ID2D1PathGeometry_Open(pg, &sink);
+    ID2D1GeometrySink_SetFillMode(sink, D2D1_FILL_MODE_ALTERNATE);
+    D2D1_POINT_2F sq[2][4] = { { { 4, 4 }, { 28, 4 }, { 28, 28 }, { 4, 28 } }, { { 10, 10 }, { 22, 10 }, { 22, 22 }, { 10, 22 } } };
+    for (int k = 0; k < 2; k++) {
+        ID2D1GeometrySink_BeginFigure(sink, sq[k][0], D2D1_FIGURE_BEGIN_FILLED);
+        ID2D1GeometrySink_AddLines(sink, sq[k] + 1, 3);
+        ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    }
+    D2D1_POINT_2F s = { 36, 30 };
+    D2D1_BEZIER_SEGMENT bz = { { 36, 4 }, { 60, 4 }, { 60, 30 } };
+    ID2D1GeometrySink_BeginFigure(sink, s, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_AddBezier(sink, &bz);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    ok(ID2D1GeometrySink_Close(sink) == S_OK, "path close");
+    ID2D1GeometrySink_Release(sink);
+
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, (ID2D1Brush *)white, NULL);
+    /* a dashed stroke: 2-wide dashes of 4 (2 * width) with flat caps */
+    D2D1_STROKE_STYLE_PROPERTIES sp = { D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_DASH, 0 };
+    ID2D1StrokeStyle *dash = NULL;
+    ID2D1Factory_CreateStrokeStyle(factory, &sp, NULL, 0, &dash);
+    D2D1_POINT_2F a = { 0, 40 }, b = { 32, 40 };
+    ID2D1RenderTarget_DrawLine(rt, a, b, (ID2D1Brush *)white, 2, dash);
+    /* a layer at half opacity clipped to a circle */
+    ID2D1EllipseGeometry *circle = NULL;
+    D2D1_ELLIPSE e = { { 48, 52 }, 8, 8 };
+    ID2D1Factory_CreateEllipseGeometry(factory, &e, &circle);
+    ID2D1Layer *layer = NULL;
+    HRESULT hr = ID2D1RenderTarget_CreateLayer(rt, NULL, &layer);
+    ok(hr == S_OK && layer, "CreateLayer: %#lx", hr);
+    D2D1_LAYER_PARAMETERS lp = { { -INFINITY, -INFINITY, INFINITY, INFINITY }, (ID2D1Geometry *)circle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 0.5f, NULL, D2D1_LAYER_OPTIONS_NONE };
+    ID2D1RenderTarget_PushLayer(rt, &lp, layer);
+    D2D1_RECT_F all = { 0, 0, 64, 64 };
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)white);
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw paths: %#lx", hr);
+    readback(tex);
+    ok_px(6, 6, 0xffffffff, 2);           /* outer square */
+    ok_px(16, 16, 0xff000000, 2);         /* alternate: the inner square is a hole */
+    ok_px(48, 24, 0xffffffff, 2);         /* inside the Bezier's bulge */
+    ok_px(37, 6, 0xff000000, 2);          /* outside it */
+    ok_px(1, 40, 0xffffffff, 2);          /* dash on [0,4) */
+    ok_px(5, 40, 0xff000000, 2);          /* gap on [4,8) */
+    ok_px(9, 40, 0xffffffff, 2);
+    ok_px(48, 52, 0xff808080, 3);         /* layer: half opacity inside the mask */
+    ok_px(38, 52, 0xff000000, 2);         /* nothing outside it */
+    ok_px(10, 52, 0xff000000, 2);
+
+    /* errors are reported by EndDraw, with the tags set at the time */
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_SetTags(rt, 7, 8);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    ID2D1RenderTarget_SetTags(rt, 9, 10);
+    D2D1_TAG t1 = 0, t2 = 0;
+    hr = ID2D1RenderTarget_EndDraw(rt, &t1, &t2);
+    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH && t1 == 7 && t2 == 8, "pop without push: %#lx %llu %llu", hr, (unsigned long long)t1, (unsigned long long)t2);
+    D2D1_TAG g1, g2;
+    ID2D1RenderTarget_GetTags(rt, &g1, &g2);
+    ok(g1 == 9 && g2 == 10, "GetTags");
+    ID2D1RenderTarget_SetTags(rt, 0, 0);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &all, D2D1_ANTIALIAS_MODE_ALIASED);
+    hr = end(rt);
+    ok(hr == D2DERR_PUSH_POP_UNBALANCED, "unbalanced push: %#lx", hr);
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_STATE, "EndDraw without BeginDraw: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_BeginDraw(rt);
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_STATE, "BeginDraw twice: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushLayer(rt, &lp, layer);
+    ID2D1RenderTarget_PushLayer(rt, &lp, layer);   /* the same layer twice */
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == D2DERR_LAYER_ALREADY_IN_USE, "layer in use: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushLayer(rt, &lp, layer);   /* free again after the error */
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == S_OK, "layer reusable: %#lx", hr);
+
+    /* a geometry from another factory */
+    ID2D1Factory *other = NULL;
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&other);
+    ID2D1RectangleGeometry *foreign = NULL;
+    ID2D1Factory_CreateRectangleGeometry(other, &all, &foreign);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)foreign, (ID2D1Brush *)white, NULL);
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_FACTORY, "geometry of another factory: %#lx", hr);
+    ID2D1RectangleGeometry_Release(foreign);
+    ID2D1Factory_Release(other);
+
+    ID2D1Layer_Release(layer);
+    ID2D1EllipseGeometry_Release(circle);
+    ID2D1StrokeStyle_Release(dash);
+    ID2D1PathGeometry_Release(pg);
+    ID2D1SolidColorBrush_Release(white);
+}
+
+static IDWriteFontFace *font_face(IDWriteFactory **out)
+{
+    IDWriteFactory *dw = NULL;
+    IDWriteFontFace *face = NULL;
+    *out = NULL;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&dw))) return NULL;
+    IDWriteFontCollection *coll = NULL;
+    IDWriteFactory_GetSystemFontCollection(dw, &coll, FALSE);
+    UINT32 idx = 0;
+    BOOL exists = FALSE;
+    IDWriteFontFamily *fam = NULL;
+    IDWriteFont *font = NULL;
+    if (coll) {
+        IDWriteFontCollection_FindFamilyName(coll, L"Arial", &idx, &exists);
+        if (!exists) idx = 0;
+        IDWriteFontCollection_GetFontFamily(coll, idx, &fam);
+    }
+    if (fam) IDWriteFontFamily_GetFirstMatchingFont(fam, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font);
+    if (font) IDWriteFont_CreateFontFace(font, &face);
+    if (font) IDWriteFont_Release(font);
+    if (fam) IDWriteFontFamily_Release(fam);
+    if (coll) IDWriteFontCollection_Release(coll);
+    *out = dw;
+    return face;
+}
+static void test_text(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    IDWriteFactory *dw;
+    IDWriteFontFace *face = font_face(&dw);
+    ok(face != NULL, "a font face");
+    if (!face) { if (dw) IDWriteFactory_Release(dw); return; }
+    ID2D1SolidColorBrush *white = solid(rt, 1, 1, 1, 1);
+    UINT32 cp = 'H';
+    UINT16 glyph = 0;
+    IDWriteFontFace_GetGlyphIndices(face, &cp, 1, &glyph);
+    ok(glyph != 0, "glyph of H");
+    DWRITE_GLYPH_RUN run = { face, 40, 1, &glyph, NULL, NULL, FALSE, 0 };
+    D2D1_POINT_2F origin = { 10, 50 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_DrawGlyphRun(rt, origin, &run, (ID2D1Brush *)white, DWRITE_MEASURING_MODE_NATURAL);
+    HRESULT hr = end(rt);
+    ok(hr == S_OK, "EndDraw glyph run: %#lx", hr);
+    readback(tex);
+    int above = 0, below = 0, partial = 0;
+    for (int y = 0; y < W; y++)
+        for (int x = 0; x < W; x++) {
+            int v = chan(at(x, y), 16);
+            if (v > 128) { if (y < 50) above++; else if (y > 52) below++; }
+            partial += v > 20 && v < 235;
+        }
+    /* an H of 40 px: two stems and a bar above the baseline, nothing below; antialiased edges */
+    ok(above > 150 && below == 0, "glyph pixels: %d above the baseline, %d below", above, below);
+    ok(partial > 0, "glyph edges are antialiased (%d)", partial);
+    ok(chan(at(9, 30), 16) < 30, "left of the glyph is empty");
+
+    /* DrawText goes through DirectWrite's text layouts (skipped while DirectWrite has none) */
+    IDWriteTextFormat *fmt = NULL;
+    hr = IDWriteFactory_CreateTextFormat(dw, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 32, L"en-us", &fmt);
+    if (SUCCEEDED(hr) && fmt) {
+        D2D1_RECT_F box = { 0, 0, 64, 64 };
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 0, 0, 0, 1);
+        ID2D1RenderTarget_DrawText(rt, L"HH", 2, fmt, &box, (ID2D1Brush *)white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        hr = end(rt);
+        ok(hr == S_OK, "EndDraw DrawText: %#lx", hr);
+        readback(tex);
+        int lit = 0;
+        for (int i = 0; i < W * W; i++) lit += chan(pix[i], 16) > 128;
+        ok(lit > 100, "DrawText drew %d pixels", lit);
+        IDWriteTextFormat_Release(fmt);
+    } else printf("skip DrawText: IDWriteFactory::CreateTextFormat %#lx\n", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_DrawText(rt, L"x", 1, NULL, NULL, (ID2D1Brush *)white, 0, 0);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "DrawText without a format: %#lx", hr);
+    ID2D1SolidColorBrush_Release(white);
+    IDWriteFontFace_Release(face);
+    IDWriteFactory_Release(dw);
+}
+
+static int lit_sum(int shift) { int n = 0; for (int i = 0; i < W * W; i++) n += chan(pix[i], shift); return n; }
+
+/* review fixes and the fast paths (analytic shapes, the mask cache, the glyph atlas) */
+static void test_regressions(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    ID2D1SolidColorBrush *white = solid(rt, 1, 1, 1, 1);
+    ID2D1Brush *Wb = (ID2D1Brush *)white;
+    HRESULT hr;
+
+    /* bug: an edge of denormal height made the rasteriser write at row[INT_MIN] */
+    ID2D1PathGeometry *pg = NULL;
+    ID2D1GeometrySink *sink = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ID2D1PathGeometry_Open(pg, &sink);
+    D2D1_POINT_2F d0 = { 0, 0 }, dn[2] = { { 100, 1e-44f }, { 0, 5 } };
+    ID2D1GeometrySink_BeginFigure(sink, d0, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_AddLines(sink, dn, 2);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    ID2D1GeometrySink_Close(sink);
+    ID2D1GeometrySink_Release(sink);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, Wb, NULL);
+    hr = end(rt);
+    ok(hr == S_OK, "denormal edge: %#lx", hr);
+    readback(tex);
+    ok(chan(at(10, 1), 16) > 100 && chan(at(10, 10), 16) == 0, "denormal edge: the triangle %08lx %08lx", (unsigned long)at(10, 1), (unsigned long)at(10, 10));
+    ID2D1PathGeometry_Release(pg);
+
+    /* bug: dashing walked in float and hung on long lines (and was unbounded) */
+    D2D1_STROKE_STYLE_PROPERTIES sp = { D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_DASH, 0 };
+    ID2D1StrokeStyle *dash = NULL;
+    ID2D1Factory_CreateStrokeStyle(factory, &sp, NULL, 0, &dash);
+    DWORD t0 = GetTickCount();
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_POINT_2F a = { 0, 10 }, b = { 1e8f, 10 }, c = { 0, 30 }, e = { 1e6f, 30 }, f = { 0, 50 }, g = { 64, 50 };
+    ID2D1RenderTarget_DrawLine(rt, a, b, Wb, 2, dash);
+    ID2D1RenderTarget_DrawLine(rt, c, e, Wb, 0.01f, dash);
+    ID2D1RenderTarget_DrawLine(rt, f, g, Wb, 1e-6f, dash);   /* millions of dashes: drawn solid */
+    hr = end(rt);
+    DWORD took = GetTickCount() - t0;
+    ok(hr == S_OK && took < 5000, "long dashed lines: %#lx in %lu ms", hr, (unsigned long)took);
+    readback(tex);
+    ok_px(1, 10, 0xffffffff, 2);   /* dashes of 4 on [0,4), gaps on [4,8) */
+    ok_px(5, 10, 0xff000000, 2);
+    ok_px(9, 10, 0xffffffff, 2);
+    ok_px(61, 10, 0xff000000, 2);
+    ok_px(57, 10, 0xffffffff, 2);
+    ID2D1StrokeStyle_Release(dash);
+
+    /* analytic ellipses and rounded rectangles: fills and strokes */
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_ELLIPSE el = { { 20, 20 }, 15, 10 };
+    ID2D1RenderTarget_DrawEllipse(rt, &el, Wb, 2, NULL);
+    D2D1_ROUNDED_RECT rr = { { 40.5f, 40.5f, 60.5f, 60.5f }, 4, 4 };
+    ID2D1RenderTarget_DrawRoundedRectangle(rt, &rr, Wb, 1, NULL);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw strokes: %#lx", hr);
+    readback(tex);
+    ok_px(20, 20, 0xff000000, 2);    /* inside the ring */
+    ok_px(5, 20, 0xffffffff, 40);    /* on it: x = 5 +- 1 */
+    ok_px(20, 10, 0xffffffff, 40);
+    ok_px(2, 20, 0xff000000, 2);
+    ok_px(50, 40, 0xffffffff, 8);    /* the rounded rectangle's top edge, pixel aligned */
+    ok_px(50, 50, 0xff000000, 2);
+    ok_px(40, 40, 0xff000000, 8);    /* the corner is round */
+    ok_px(41, 41, 0xffc0c0c0, 64);   /* the arc passes here */
+
+    /* bug: the analytic path gave a 0.25 px circle a coverage of 0.75 (true: pi/16 = 0.196) */
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_ELLIPSE tiny = { { 10.5f, 10.5f }, 0.25f, 0.25f };
+    ID2D1RenderTarget_FillEllipse(rt, &tiny, Wb);
+    hr = end(rt);
+    readback(tex);
+    ok(hr == S_OK && abs(chan(at(10, 10), 16) - 50) <= 8, "a 0.25 px circle: %08lx (sum %d)", (unsigned long)at(10, 10), lit_sum(16));
+    /* bug: the rasteriser drew right-to-left edges with the wrong winding sign, so they cancelled
+     * left-to-right ones in the same row: the middle row of this ellipse was empty */
+    ID2D1PathGeometry *eg = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &eg);
+    ID2D1PathGeometry_Open(eg, &sink);
+    D2D1_POINT_2F e0 = { 33, 10.5f };
+    ID2D1GeometrySink_BeginFigure(sink, e0, D2D1_FIGURE_BEGIN_FILLED);
+    D2D1_ARC_SEGMENT arc1 = { { 28, 10.5f }, { 2.5f, 1.5f }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL };
+    D2D1_ARC_SEGMENT arc2 = { { 33, 10.5f }, { 2.5f, 1.5f }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL };
+    ID2D1GeometrySink_AddArc(sink, &arc1);
+    ID2D1GeometrySink_AddArc(sink, &arc2);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    ID2D1GeometrySink_Close(sink);
+    ID2D1GeometrySink_Release(sink);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)eg, Wb, NULL);
+    hr = end(rt);
+    readback(tex);
+    ok(hr == S_OK && chan(at(30, 10), 16) == 255 && chan(at(29, 10), 16) == 255 && chan(at(30, 9), 16) > 150,
+       "a 5x3 ellipse: %08lx %08lx %08lx", (unsigned long)at(30, 10), (unsigned long)at(29, 10), (unsigned long)at(30, 9));
+    ID2D1PathGeometry_Release(eg);
+    /* bug: aliased strokes under half a pixel vanished on the mask path (coverage >= 0.5); now
+     * pixel centres decide, as for the shader's aliased shapes */
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
+    D2D1_POINT_2F l0 = { 2, 10.5f }, l1 = { 60, 10.5f };
+    ID2D1RenderTarget_DrawLine(rt, l0, l1, Wb, 0.4f, NULL);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    hr = end(rt);
+    readback(tex);
+    int thin = 0, odd = 0;
+    for (int x = 0; x < W; x++)
+        for (int y = 0; y < W; y++) {
+            int v = chan(at(x, y), 16);
+            thin += v == 255;
+            odd += v != 0 && v != 255;
+        }
+    ok(hr == S_OK && thin == 58 && chan(at(30, 10), 16) == 255 && odd == 0, "aliased 0.4 px line: %d pixels, %d not aliased", thin, odd);
+
+    /* the mask cache: one geometry at integer and fractional offsets, and after many others pushed it out */
+    ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ID2D1PathGeometry_Open(pg, &sink);
+    D2D1_POINT_2F tri0 = { 0, 0 }, tri[2] = { { 10, 0 }, { 0, 10 } };
+    ID2D1GeometrySink_BeginFigure(sink, tri0, D2D1_FIGURE_BEGIN_FILLED);
+    ID2D1GeometrySink_AddLines(sink, tri, 2);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    ID2D1GeometrySink_Close(sink);
+    ID2D1GeometrySink_Release(sink);
+    D2D1_MATRIX_3X2_F at1 = { 1, 0, 0, 1, 5, 5 }, at2 = { 1, 0, 0, 1, 30, 5 }, at3 = { 1, 0, 0, 1, 5.5f, 30 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_SetTransform(rt, &at1);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, Wb, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &at2);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, Wb, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &at3);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, Wb, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw cached: %#lx", hr);
+    readback(tex);
+    for (int y = 0; y < 10; y++)
+        for (int x = 0; x < 10; x++)
+            ok(at(5 + x, 5 + y) == at(30 + x, 5 + y), "cached mask at another offset: (%d,%d) %08lx %08lx", x, y,
+               (unsigned long)at(5 + x, 5 + y), (unsigned long)at(30 + x, 5 + y));
+    ok_px(7, 7, 0xffffffff, 2);
+    ok_px(5, 30, 0xff808080, 3);     /* half a pixel in: the half-pixel offset is rasterised, not snapped */
+    /* 40 big geometries (1 MB masks each) through the 32 MB cache, then the first again */
+    ID2D1RenderTarget_BeginDraw(rt);
+    for (int i = 0; i < 40; i++) {
+        ID2D1EllipseGeometry *big = NULL;
+        D2D1_ELLIPSE be = { { 500.f + i, 500 }, 500, 500 };
+        ID2D1Factory_CreateEllipseGeometry(factory, &be, &big);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)big, Wb, NULL);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)big, Wb, NULL);   /* cached at the second draw */
+        ID2D1EllipseGeometry_Release(big);
+    }
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_SetTransform(rt, &at1);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, Wb, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw after evictions: %#lx", hr);
+    readback(tex);
+    ok_px(7, 7, 0xffffffff, 2);
+    ok_px(14, 14, 0xff000000, 2);
+    ID2D1PathGeometry_Release(pg);
+
+    /* resources of another factory */
+    ID2D1Factory *other = NULL;
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&other);
+    D2D1_RECT_F all = { 0, 0, 64, 64 };
+    ID2D1RectangleGeometry *foreign = NULL;
+    ID2D1Factory_CreateRectangleGeometry(other, &all, &foreign);
+    ID2D1Geometry *list[1] = { (ID2D1Geometry *)foreign };
+    ID2D1GeometryGroup *grp = (void *)1;
+    hr = ID2D1Factory_CreateGeometryGroup(factory, D2D1_FILL_MODE_WINDING, list, 1, &grp);
+    ok(hr == D2DERR_WRONG_FACTORY && !grp, "group of another factory's geometry: %#lx", hr);
+    ID2D1Layer *layer = NULL;
+    ID2D1RenderTarget_CreateLayer(rt, NULL, &layer);
+    D2D1_LAYER_PARAMETERS lp = { { -INFINITY, -INFINITY, INFINITY, INFINITY }, (ID2D1Geometry *)foreign, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 1, NULL, 0 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushLayer(rt, &lp, layer);
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_FACTORY, "layer mask of another factory: %#lx", hr);
+    ID2D1RenderTarget *ort = NULL;
+    D2D1_RENDER_TARGET_PROPERTIES rp = { 0, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, 0 };
+    IDXGISurface *surf = NULL;
+    ID3D11Texture2D_QueryInterface(tex, &IID_IDXGISurface, (void **)&surf);
+    ID2D1Factory_CreateDxgiSurfaceRenderTarget(other, surf, &rp, &ort);
+    IDXGISurface_Release(surf);
+    D2D1_GRADIENT_STOP st[2] = { { 0, { 0, 0, 0, 1 } }, { 1, { 1, 1, 1, 1 } } };
+    ID2D1GradientStopCollection *ostops = NULL;
+    if (ort) RT_GSC(ort, st, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &ostops);
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { 0, 0 }, { 64, 0 } };
+    ID2D1LinearGradientBrush *lb = (void *)1;
+    hr = ID2D1RenderTarget_CreateLinearGradientBrush(rt, &lgp, NULL, ostops, &lb);
+    ok(hr == D2DERR_WRONG_FACTORY && !lb, "gradient stops of another factory: %#lx", hr);
+    if (ostops) ID2D1GradientStopCollection_Release(ostops);
+    if (ort) ID2D1RenderTarget_Release(ort);
+    ID2D1Layer_Release(layer);
+    ID2D1RectangleGeometry_Release(foreign);
+    ID2D1Factory_Release(other);
+
+    /* bug (H3): a compatible target drawn inside the parent's BeginDraw unbound the parent's target */
+    ID2D1BitmapRenderTarget *brt = NULL;
+    D2D1_SIZE_F sz = { 8, 8 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_RECT_F r20 = { 20, 20, 30, 30 }, r10 = { 0, 0, 10, 10 };
+    ID2D1RenderTarget_FillRectangle(rt, &r20, Wb);
+    hr = ID2D1RenderTarget_CreateCompatibleRenderTarget(rt, &sz, NULL, NULL, 0, &brt);
+    ok(hr == S_OK, "compatible: %#lx", hr);
+    if (brt) {
+        ID2D1RenderTarget *b = (ID2D1RenderTarget *)brt;
+        ID2D1RenderTarget_BeginDraw(b);
+        clear(b, 1, 0, 0, 1);
+        ID2D1SolidColorBrush *bw = solid(b, 1, 1, 1, 1);
+        ID2D1RenderTarget_FillRectangle(b, &r10, (ID2D1Brush *)bw);
+        ok(end(b) == S_OK, "nested EndDraw");
+        ID2D1SolidColorBrush_Release(bw);
+        ID2D1BitmapRenderTarget_Release(brt);
+    }
+    ID2D1RenderTarget_FillRectangle(rt, &r10, Wb);
+    hr = end(rt);
+    ok(hr == S_OK, "parent EndDraw: %#lx", hr);
+    readback(tex);
+    ok_px(5, 5, 0xffffffff, 2);
+    ok_px(25, 25, 0xffffffff, 2);
+
+    /* bug (H3): D3D11 calls of the application between two draws landed in D2D's state */
+    ID3D11Texture2D *t2 = make_texture(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM);
+    ID3D11RenderTargetView *v1 = NULL, *v2 = NULL, *got = NULL;
+    ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)tex, NULL, &v1);
+    ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)t2, NULL, &v2);
+    float z[4] = { 0, 0, 0, 1 };
+    ID3D11DeviceContext_ClearRenderTargetView(ctx, v2, z);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &v1, NULL);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_FillRectangle(rt, &r20, Wb);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &v2, NULL);
+    ID2D1RenderTarget_FillRectangle(rt, &r10, Wb);
+    hr = end(rt);
+    ok(hr == S_OK, "interleaved EndDraw: %#lx", hr);
+    ID3D11DeviceContext_OMGetRenderTargets(ctx, 1, &got, NULL);
+    ok(got == v2, "the application's render target stays its own: %p (v1 %p v2 %p)", got, v1, v2);
+    if (got) ID3D11RenderTargetView_Release(got);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+    readback(tex);
+    ok_px(5, 5, 0xffffffff, 2);
+    ok_px(25, 25, 0xffffffff, 2);
+    readback(t2);
+    ok_px(5, 5, 0xff000000, 2);
+    ID3D11RenderTargetView_Release(v1);
+    ID3D11RenderTargetView_Release(v2);
+    ID3D11Texture2D_Release(t2);
+    ID2D1SolidColorBrush_Release(white);
+}
+
+/* the glyph atlas: the same pixels as the outline, at any integer offset, and after it fills up */
+static void test_glyph_atlas(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    IDWriteFactory *dw;
+    IDWriteFontFace *face = font_face(&dw);
+    if (!face) { if (dw) IDWriteFactory_Release(dw); return; }
+    ID2D1SolidColorBrush *white = solid(rt, 1, 1, 1, 1);
+    UINT32 cp = 'H';
+    UINT16 glyph = 0;
+    IDWriteFontFace_GetGlyphIndices(face, &cp, 1, &glyph);
+    DWRITE_GLYPH_RUN run = { face, 24, 1, &glyph, NULL, NULL, FALSE, 0 };
+    D2D1_POINT_2F o1 = { 4, 26 }, o2 = { 36, 26 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_DrawGlyphRun(rt, o1, &run, (ID2D1Brush *)white, DWRITE_MEASURING_MODE_NATURAL);
+    ID2D1RenderTarget_DrawGlyphRun(rt, o2, &run, (ID2D1Brush *)white, DWRITE_MEASURING_MODE_NATURAL);
+    /* the outline as a geometry, filled below: the reference */
+    ID2D1PathGeometry *pg = NULL;
+    ID2D1GeometrySink *sink = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &pg);
+    ID2D1PathGeometry_Open(pg, &sink);
+    IDWriteFontFace_GetGlyphRunOutline(face, 24, &glyph, NULL, NULL, 1, FALSE, FALSE, (ID2D1SimplifiedGeometrySink *)sink);
+    ID2D1GeometrySink_Close(sink);
+    ID2D1GeometrySink_Release(sink);
+    D2D1_MATRIX_3X2_F down = { 1, 0, 0, 1, 4, 58 };
+    ID2D1RenderTarget_SetTransform(rt, &down);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, (ID2D1Brush *)white, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    HRESULT hr = end(rt);
+    ok(hr == S_OK, "EndDraw atlas: %#lx", hr);
+    readback(tex);
+    int diff = 0, diff_ref = 0, lit = 0;
+    for (int y = 0; y < 26; y++)
+        for (int x = 0; x < 30; x++) {
+            int v = chan(at(4 + x, y), 16);
+            lit += v > 128;
+            diff = max(diff, abs(v - chan(at(36 + x, y), 16)));
+            if (y >= 0 && y + 32 < W) diff_ref = max(diff_ref, abs(v - chan(at(4 + x, y + 32), 16)));
+        }
+    ok(lit > 40 && diff == 0, "atlas glyph at two offsets: %d lit, differ by %d", lit, diff);
+    ok(diff_ref <= 3, "atlas glyph against its outline: differ by %d", diff_ref);
+    int before = lit_sum(16);
+    /* 400 big glyphs on top of each other: more than the atlas holds, so it starts over mid-run */
+    UINT16 many[400];
+    FLOAT zero[400];
+    UINT16 count = (UINT16)IDWriteFontFace_GetGlyphCount(face);
+    for (int i = 0; i < 400; i++) { many[i] = (UINT16)(1 + i % (count > 1 ? count - 1 : 1)); zero[i] = 0; }
+    DWRITE_GLYPH_RUN big = { face, 190, 400, many, zero, NULL, FALSE, 0 };
+    D2D1_POINT_2F ob = { 0, 60 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_DrawGlyphRun(rt, ob, &big, (ID2D1Brush *)white, DWRITE_MEASURING_MODE_NATURAL);
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw 400 big glyphs: %#lx", hr);
+    readback(tex);
+    ok(lit_sum(16) > 0, "big glyphs drawn");
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_DrawGlyphRun(rt, o1, &run, (ID2D1Brush *)white, DWRITE_MEASURING_MODE_NATURAL);
+    ID2D1RenderTarget_DrawGlyphRun(rt, o2, &run, (ID2D1Brush *)white, DWRITE_MEASURING_MODE_NATURAL);
+    hr = end(rt);
+    readback(tex);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_SetTransform(rt, &down);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)pg, (ID2D1Brush *)white, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    end(rt);
+    readback(tex);
+    ok(lit_sum(16) == before, "the same glyphs after the atlas started over: %d, was %d", lit_sum(16), before);
+    ID2D1PathGeometry_Release(pg);
+    ID2D1SolidColorBrush_Release(white);
+    IDWriteFontFace_Release(face);
+    IDWriteFactory_Release(dw);
+}
+
+/* sRGB and half-float targets store linear light: colours are converted, blending is linear */
+static float half_to_float(WORD h)
+{
+    int e = (h >> 10) & 31, m = h & 1023;
+    float v = e ? ldexpf(1 + m / 1024.f, e - 15) : ldexpf(m / 1024.f, -14);
+    return h & 0x8000 ? -v : v;
+}
+static void test_linear_targets(void)
+{
+    ID3D11Texture2D *tex = make_texture(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    HRESULT hr;
+    ID2D1RenderTarget *rt = dxgi_rt(tex, DXGI_FORMAT_UNKNOWN, 96, &hr);
+    ok(hr == S_OK && rt, "sRGB surface target: %#lx", hr);
+    if (rt) {
+        D2D1_PIXEL_FORMAT pf = rt_format(rt);
+        ok(pf.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "sRGB format %u", pf.format);
+        ID2D1SolidColorBrush *gray = solid(rt, 0.5f, 0.5f, 0.5f, 1), *white = solid(rt, 1, 1, 1, 1);
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 0, 0, 0, 1);
+        D2D1_RECT_F r = { 0, 0, 10, 10 }, half = { 20, 0, 30.5f, 10 };
+        ID2D1RenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)gray);
+        ID2D1RenderTarget_FillRectangle(rt, &half, (ID2D1Brush *)white);
+        hr = end(rt);
+        ok(hr == S_OK, "sRGB EndDraw: %#lx", hr);
+        readback(tex);   /* the raw (sRGB-coded) bytes */
+        ok_px(5, 5, 0xff808080, 2);      /* sRGB 0.5 in, sRGB 0.5 stored */
+        ok_px(30, 5, 0xffbcbcbc, 3);     /* half covered white over black: linear 0.5 */
+        ID2D1SolidColorBrush_Release(gray);
+        ID2D1SolidColorBrush_Release(white);
+        ID2D1RenderTarget_Release(rt);
+    }
+    ID3D11Texture2D_Release(tex);
+
+    tex = make_texture(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    rt = dxgi_rt(tex, DXGI_FORMAT_UNKNOWN, 96, &hr);
+    ok(hr == S_OK && rt, "half-float surface target: %#lx", hr);
+    if (rt) {
+        ID2D1SolidColorBrush *gray = solid(rt, 0.5f, 0.5f, 0.5f, 1);
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 1, 0, 0, 1);
+        D2D1_RECT_F r = { 0, 0, 10, 10 };
+        ID2D1RenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)gray);
+        hr = end(rt);
+        ok(hr == S_OK, "FP16 EndDraw: %#lx", hr);
+        D3D11_TEXTURE2D_DESC d = { W, W, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+        ID3D11Texture2D *s = NULL;
+        ID3D11Device_CreateTexture2D(dev, &d, NULL, &s);
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)s, (ID3D11Resource *)tex);
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)s, 0, D3D11_MAP_READ, 0, &m))) {
+            WORD *p5 = (WORD *)((BYTE *)m.pData + 5 * m.RowPitch) + 5 * 4, *p40 = (WORD *)((BYTE *)m.pData + 40 * m.RowPitch) + 40 * 4;
+            ok(fabsf(half_to_float(p5[0]) - 0.214f) < 0.01f && half_to_float(p5[3]) == 1, "FP16 gray: %f %f", half_to_float(p5[0]), half_to_float(p5[3]));
+            ok(half_to_float(p40[0]) == 1 && half_to_float(p40[1]) == 0, "FP16 clear: %f %f", half_to_float(p40[0]), half_to_float(p40[1]));
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)s, 0);
+        }
+        ID3D11Texture2D_Release(s);
+        ID2D1SolidColorBrush_Release(gray);
+        ID2D1RenderTarget_Release(rt);
+    }
+    ID3D11Texture2D_Release(tex);
+}
+
+static void test_dxgi_target(void)
+{
+    ID3D11Texture2D *tex = make_texture(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM);
+    HRESULT hr;
+    ID2D1RenderTarget *bad = dxgi_rt(tex, DXGI_FORMAT_R8G8B8A8_UNORM, 96, &hr);
+    ok(hr == D2DERR_UNSUPPORTED_PIXEL_FORMAT && !bad, "format mismatch: %#lx", hr);
+    IDXGISurface *surf = NULL;
+    ID3D11Texture2D_QueryInterface(tex, &IID_IDXGISurface, (void **)&surf);
+    hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget(factory, surf, NULL, &bad);
+    ok(hr == E_INVALIDARG, "no properties: %#lx", hr);
+    IDXGISurface_Release(surf);
+    ID3D11Texture2D *srv_only = make_texture(D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM);
+    bad = dxgi_rt(srv_only, DXGI_FORMAT_UNKNOWN, 96, &hr);
+    ok(hr == E_INVALIDARG && !bad, "surface without render target binding: %#lx", hr);
+    ID3D11Texture2D_Release(srv_only);
+
+    ID2D1RenderTarget *rt = dxgi_rt(tex, DXGI_FORMAT_UNKNOWN, 96, &hr);
+    ok(hr == S_OK && rt, "DXGI surface render target: %#lx", hr);
+    if (!rt) { ID3D11Texture2D_Release(tex); return; }
+    D2D1_SIZE_F s = rt_size(rt);
+    D2D1_SIZE_U ps = rt_pixel_size(rt);
+    D2D1_PIXEL_FORMAT pf = rt_format(rt);
+    ok(s.width == 64 && s.height == 64 && ps.width == 64 && pf.format == DXGI_FORMAT_B8G8R8A8_UNORM && pf.alphaMode == D2D1_ALPHA_MODE_PREMULTIPLIED,
+       "size %f %u format %u %u", s.width, ps.width, pf.format, pf.alphaMode);
+    ok(ID2D1RenderTarget_GetMaximumBitmapSize(rt) >= 8192, "max bitmap size");
+    ID2D1DeviceContext *dc = NULL;
+    hr = ID2D1RenderTarget_QueryInterface(rt, &IID_ID2D1DeviceContext, (void **)&dc);
+    ok(hr == S_OK && dc, "render target as a device context: %#lx", hr);
+    if (dc) REL(dc);
+
+    test_shapes(rt, tex);
+    test_brushes(rt, tex);
+    test_paths_layers(rt, tex);
+    test_text(rt, tex);
+    test_regressions(rt, tex);
+    test_glyph_atlas(rt, tex);
+
+    /* DPI: 192 halves the size in DIPs and doubles what is drawn */
+    ID2D1RenderTarget_SetDpi(rt, 192, 192);
+    s = rt_size(rt);
+    ok(s.width == 32 && s.height == 32, "size at 192 dpi: %f", s.width);
+    ID2D1SolidColorBrush *g = solid(rt, 0, 1, 0, 1);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_RECT_F r = { 0, 0, 10, 10 };
+    ID2D1RenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)g);
+    hr = end(rt);
+    readback(tex);
+    ok_px(19, 19, 0xff00ff00, 2);
+    ok_px(21, 21, 0xff000000, 2);
+    ID2D1RenderTarget_SetDpi(rt, 0, 0);
+    FLOAT dx, dy;
+    ID2D1RenderTarget_GetDpi(rt, &dx, &dy);
+    ok(dx >= 96 && dx == dy, "SetDpi(0, 0): the system dpi, %f", dx);
+    ID2D1RenderTarget_SetDpi(rt, 96, 96);
+
+    /* a compatible (bitmap) render target drawn onto this one */
+    ID2D1BitmapRenderTarget *brt = NULL;
+    D2D1_SIZE_F want = { 8, 8 };
+    hr = ID2D1RenderTarget_CreateCompatibleRenderTarget(rt, &want, NULL, NULL, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &brt);
+    ok(hr == S_OK && brt, "CreateCompatibleRenderTarget: %#lx", hr);
+    if (brt) {
+        ID2D1RenderTarget *b = (ID2D1RenderTarget *)brt;
+        ID2D1SolidColorBrush *bb = solid(b, 0, 0, 1, 1);
+        ID2D1RenderTarget_BeginDraw(b);
+        clear(b, 1, 1, 0, 1);
+        D2D1_RECT_F q = { 0, 0, 4, 8 };
+        ID2D1RenderTarget_FillRectangle(b, &q, (ID2D1Brush *)bb);
+        ok(end(b) == S_OK, "compatible EndDraw");
+        ID2D1Bitmap *cb = NULL;
+        hr = ID2D1BitmapRenderTarget_GetBitmap(brt, &cb);
+        ok(hr == S_OK && cb, "GetBitmap: %#lx", hr);
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 0, 0, 0, 1);
+        D2D1_RECT_F d = { 20, 20, 28, 28 };
+        ID2D1RenderTarget_DrawBitmap(rt, cb, &d, 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL);
+        ok(end(rt) == S_OK, "draw compatible bitmap");
+        readback(tex);
+        ok_px(21, 24, 0xff0000ff, 2);
+        ok_px(26, 24, 0xffffff00, 2);
+        /* CopyFromRenderTarget: the main target's pixels into a bitmap */
+        D2D1_POINT_2U at0 = { 0, 0 };
+        D2D1_RECT_U from = { 20, 20, 28, 28 };
+        hr = ID2D1Bitmap_CopyFromRenderTarget(cb, &at0, rt, &from);
+        ok(hr == S_OK, "CopyFromRenderTarget: %#lx", hr);
+        D2D1_RECT_U toobig = { 0, 0, 64, 64 };
+        hr = ID2D1Bitmap_CopyFromRenderTarget(cb, &at0, rt, &toobig);
+        ok(hr == E_INVALIDARG, "CopyFromRenderTarget too big: %#lx", hr);
+        ID2D1Bitmap_Release(cb);
+        ID2D1SolidColorBrush_Release(bb);
+        ID2D1BitmapRenderTarget_Release(brt);
+    }
+    ID2D1SolidColorBrush_Release(g);
+    ID2D1RenderTarget_Release(rt);
+    ID3D11Texture2D_Release(tex);
+}
+
+/* D2D1.1: a device context on the application's device keeps the application's D3D11 state */
+static void test_device_context(void)
+{
+    HMODULE d2d = GetModuleHandleA("d2d1.dll");
+    HRESULT (WINAPI *create_device)(IDXGIDevice *, const D2D1_CREATION_PROPERTIES *, ID2D1Device **) = (void *)GetProcAddress(d2d, "D2D1CreateDevice");
+    HRESULT (WINAPI *create_dc)(IDXGISurface *, const D2D1_CREATION_PROPERTIES *, ID2D1DeviceContext **) = (void *)GetProcAddress(d2d, "D2D1CreateDeviceContext");
+    ok(create_device && create_dc, "D2D1CreateDevice/DeviceContext exports");
+    if (!create_device || !create_dc) return;
+    IDXGIDevice *xd = NULL;
+    ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd);
+    ID2D1Device *d2 = NULL;
+    HRESULT hr = create_device(NULL, NULL, &d2);
+    ok(hr == E_INVALIDARG && !d2, "D2D1CreateDevice(NULL): %#lx", hr);
+    hr = create_device(xd, NULL, &d2);
+    ok(hr == S_OK && d2, "D2D1CreateDevice: %#lx", hr);
+    IDXGIDevice_Release(xd);
+    if (!d2) return;
+    ID2D1DeviceContext *dc = NULL;
+    hr = ID2D1Device_CreateDeviceContext(d2, 5, &dc);
+    ok(hr == E_INVALIDARG, "bad options: %#lx", hr);
+    hr = ID2D1Device_CreateDeviceContext(d2, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc);
+    ok(hr == S_OK && dc, "CreateDeviceContext: %#lx", hr);
+    ID3D11Texture2D *tex = make_texture(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM);
+    IDXGISurface *surf = NULL;
+    ID3D11Texture2D_QueryInterface(tex, &IID_IDXGISurface, (void **)&surf);
+    D2D1_BITMAP_PROPERTIES1 bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, NULL };
+    ID2D1Bitmap1 *target = NULL;
+    hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(dc, surf, &bp, &target);
+    ok(hr == S_OK && target, "CreateBitmapFromDxgiSurface: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    ID2D1Image *got = NULL;
+    ID2D1DeviceContext_GetTarget(dc, &got);
+    ok(got == (ID2D1Image *)target, "GetTarget");
+    if (got) ID2D1Image_Release(got);
+
+    /* the application's viewport survives Direct2D's drawing */
+    D3D11_VIEWPORT vp = { 1, 2, 7, 9, 0, 1 }, after = { 0 };
+    UINT nvp = 1;
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    ID2D1RenderTarget *rt = (ID2D1RenderTarget *)dc;
+    ID2D1SolidColorBrush *blue = solid(rt, 0, 0, 1, 1);
+    ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+    clear(rt, 0, 1, 0, 1);
+    D2D1_RECT_F r = { 8, 8, 16, 16 };
+    ID2D1RenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)blue);
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_COPY);
+    ok(ID2D1DeviceContext_GetPrimitiveBlend(dc) == D2D1_PRIMITIVE_BLEND_COPY, "GetPrimitiveBlend");
+    ID2D1SolidColorBrush_SetOpacity(blue, 0.5f);
+    D2D1_RECT_F r2 = { 32, 32, 40, 40 };
+    ID2D1RenderTarget_FillRectangle(rt, &r2, (ID2D1Brush *)blue);   /* COPY: replaces, no blending */
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    hr = ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL);
+    ok(hr == S_OK, "device context EndDraw: %#lx", hr);
+    ID3D11DeviceContext_RSGetViewports(ctx, &nvp, &after);
+    ok(nvp == 1 && after.TopLeftX == 1 && after.Width == 7 && after.Height == 9, "application viewport kept: %u %f %f", nvp, after.TopLeftX, after.Width);
+    readback(tex);
+    ok_px(4, 4, 0xff00ff00, 2);
+    ok_px(12, 12, 0xff0000ff, 2);
+    ok_px(36, 36, 0x80000080, 3);
+
+    /* a CPU-readable bitmap: a copy of the target, mapped */
+    D2D1_BITMAP_PROPERTIES1 rp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, D2D1_BITMAP_OPTIONS_CPU_READ, NULL };
+    D2D1_SIZE_U sz = { 64, 64 };
+    ID2D1Bitmap1 *cpu = NULL;
+    hr = dc->lpVtbl->CreateBitmap(dc, sz, NULL, 0, &rp, &cpu);
+    ok(hr == E_INVALIDARG && !cpu, "CPU_READ without CANNOT_DRAW: %#lx", hr);
+    rp.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    hr = dc->lpVtbl->CreateBitmap(dc, sz, NULL, 0, &rp, &cpu);
+    ok(hr == S_OK && cpu, "CPU_READ bitmap: %#lx", hr);
+    if (cpu) {
+        hr = ID2D1Bitmap_CopyFromBitmap(AS_BMP(cpu), NULL, (ID2D1Bitmap *)target, NULL);
+        ok(hr == S_OK, "CopyFromBitmap: %#lx", hr);
+        D2D1_MAPPED_RECT m = { 0 };
+        hr = ID2D1Bitmap1_Map(cpu, D2D1_MAP_OPTIONS_WRITE, &m);
+        ok(hr == E_INVALIDARG, "Map for writing: %#lx", hr);
+        hr = ID2D1Bitmap1_Map(cpu, D2D1_MAP_OPTIONS_READ, &m);
+        ok(hr == S_OK && m.bits && m.pitch >= 256, "Map: %#lx", hr);
+        if (SUCCEEDED(hr)) {
+            DWORD v = *(DWORD *)(m.bits + 12 * m.pitch + 12 * 4);
+            ok(near_color(v, 0xff0000ff, 2), "mapped pixel %08lx", (unsigned long)v);
+            ok(ID2D1Bitmap1_Unmap(cpu) == S_OK, "Unmap");
+        }
+        ok(ID2D1Bitmap1_Unmap(cpu) == D2DERR_WRONG_STATE, "Unmap twice");
+        REL(cpu);
+    }
+    /* no target: drawing fails at EndDraw */
+    ID2D1DeviceContext_SetTarget(dc, NULL);
+    ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+    clear(rt, 0, 0, 0, 1);
+    hr = ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL);
+    ok(hr == D2DERR_WRONG_STATE, "drawing without a target: %#lx", hr);
+
+    ID2D1SolidColorBrush_Release(blue);
+    REL(target);
+    REL(dc);
+    REL(d2);
+
+    /* D2D1CreateDeviceContext: straight onto a surface */
+    hr = create_dc(surf, NULL, &dc);
+    ok(hr == S_OK && dc, "D2D1CreateDeviceContext: %#lx", hr);
+    if (dc) {
+        ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+        clear((ID2D1RenderTarget *)dc, 1, 0, 1, 1);
+        ok(ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL) == S_OK, "EndDraw");
+        readback(tex);
+        ok_px(30, 30, 0xffff00ff, 2);
+        REL(dc);
+    }
+    IDXGISurface_Release(surf);
+    ID3D11Texture2D_Release(tex);
+}
+
+/* a DC render target composes over the DC's pixels */
+static void test_dc_target(void)
+{
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_STRAIGHT }, 0, 0, 0, 0 };
+    ID2D1DCRenderTarget *dcrt = (void *)1;
+    HRESULT hr = ID2D1Factory_CreateDCRenderTarget(factory, &p, &dcrt);
+    ok(hr == D2DERR_UNSUPPORTED_PIXEL_FORMAT && !dcrt, "straight alpha: %#lx", hr);
+    p.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    hr = ID2D1Factory_CreateDCRenderTarget(factory, &p, &dcrt);
+    ok(hr == S_OK && dcrt, "CreateDCRenderTarget: %#lx", hr);
+    if (!dcrt) return;
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 32, -32, 1, 32, BI_RGB } };
+    DWORD *bits = NULL;
+    HDC mdc = CreateCompatibleDC(NULL);
+    HBITMAP dib = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    HGDIOBJ old = SelectObject(mdc, dib);
+    for (int i = 0; i < 32 * 32; i++) bits[i] = 0x0000ff00;
+    RECT rc = { 0, 0, 32, 32 };
+    hr = ID2D1DCRenderTarget_BindDC(dcrt, NULL, &rc);
+    ok(hr == E_INVALIDARG, "BindDC(NULL): %#lx", hr);
+    hr = ID2D1DCRenderTarget_BindDC(dcrt, mdc, &rc);
+    ok(hr == S_OK, "BindDC: %#lx", hr);
+    ID2D1RenderTarget *rt = (ID2D1RenderTarget *)dcrt;
+    ID2D1SolidColorBrush *red = solid(rt, 1, 0, 0, 1);
+    ID2D1RenderTarget_BeginDraw(rt);
+    D2D1_RECT_F r = { 0, 0, 16, 32 };
+    ID2D1RenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)red);
+    hr = end(rt);
+    ok(hr == S_OK, "DC EndDraw: %#lx", hr);
+    GdiFlush();
+    ok((bits[5 * 32 + 4] & 0xffffff) == 0xff0000, "drawn part %08lx", (unsigned long)bits[5 * 32 + 4]);
+    ok((bits[5 * 32 + 20] & 0xffffff) == 0x00ff00, "the DC's own pixels stay %08lx", (unsigned long)bits[5 * 32 + 20]);
+    ID2D1SolidColorBrush_Release(red);
+    ID2D1DCRenderTarget_Release(dcrt);
+    SelectObject(mdc, old);
+    DeleteObject(dib);
+    DeleteDC(mdc);
+}
+
+static void test_wic_target(void)
+{
+    IWICImagingFactory *wf = NULL;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wf);
+    ok(hr == S_OK && wf, "WIC factory: %#lx", hr);
+    if (!wf) return;
+    IWICBitmap *wb = NULL;
+    hr = IWICImagingFactory_CreateBitmap(wf, 16, 16, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb);
+    ok(hr == S_OK && wb, "WIC bitmap: %#lx", hr);
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 0, 0, 0, 0 };
+    ID2D1RenderTarget *rt = NULL;
+    hr = ID2D1Factory_CreateWicBitmapRenderTarget(factory, wb, &p, &rt);
+    ok(hr == S_OK && rt, "CreateWicBitmapRenderTarget: %#lx", hr);
+    if (rt) {
+        ID2D1SolidColorBrush *b = solid(rt, 0, 0, 1, 1);
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 1, 0, 0, 1);
+        D2D1_RECT_F r = { 8, 0, 16, 16 };
+        ID2D1RenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)b);
+        hr = end(rt);
+        ok(hr == S_OK, "WIC EndDraw: %#lx", hr);
+        DWORD px[16 * 16] = { 0 };
+        hr = IWICBitmap_CopyPixels(wb, NULL, 64, sizeof px, (BYTE *)px);
+        ok(hr == S_OK && px[3] == 0xffff0000 && px[12] == 0xff0000ff, "WIC pixels %08lx %08lx", (unsigned long)px[3], (unsigned long)px[12]);
+        /* the WIC bitmap as a Direct2D bitmap */
+        ID2D1Bitmap *db = NULL;
+        hr = ID2D1RenderTarget_CreateBitmapFromWicBitmap(rt, (IWICBitmapSource *)wb, NULL, &db);
+        ok(hr == S_OK && db, "CreateBitmapFromWicBitmap: %#lx", hr);
+        if (db) {
+            D2D1_SIZE_U s = bmp_pixel_size(db);
+            ok(s.width == 16 && s.height == 16, "WIC bitmap size %u", s.width);
+            ID2D1Bitmap_Release(db);
+        }
+        ID2D1SolidColorBrush_Release(b);
+        ID2D1RenderTarget_Release(rt);
+    }
+    /* bug: every WIC/DC/HWND target had its own Direct2D device on the factory's one D3D11 device
+     * and bound its pipeline only once, so after target B drew, A drew with B's constants (A's
+     * blue fill lost). Two WIC targets and an HWND target, drawn interleaved. */
+    {
+        IWICBitmap *wa = NULL, *wb2 = NULL;
+        IWICImagingFactory_CreateBitmap(wf, 16, 16, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wa);
+        IWICImagingFactory_CreateBitmap(wf, 16, 16, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb2);
+        WNDCLASSW wc = { 0, DefWindowProcW, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D2D1Wic" };
+        RegisterClassW(&wc);
+        HWND hwnd = CreateWindowW(L"D2D1Wic", L"d2d1", WS_POPUP | WS_VISIBLE, 0, 0, 32, 32, NULL, NULL, wc.hInstance, NULL);
+        D2D1_RENDER_TARGET_PROPERTIES hp0 = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN }, 0, 0, 0, 0 };
+        D2D1_HWND_RENDER_TARGET_PROPERTIES hp = { hwnd, { 32, 32 }, D2D1_PRESENT_OPTIONS_IMMEDIATELY };
+        ID2D1RenderTarget *ra = NULL, *rb = NULL;
+        ID2D1HwndRenderTarget *rh = NULL;
+        ID2D1Factory_CreateWicBitmapRenderTarget(factory, wa, &p, &ra);
+        ID2D1Factory_CreateWicBitmapRenderTarget(factory, wb2, &p, &rb);
+        hr = ID2D1Factory_CreateHwndRenderTarget(factory, &hp0, &hp, &rh);
+        ok(ra && rb && rh, "three targets: %#lx", hr);
+        if (ra && rb && rh) {
+            ID2D1SolidColorBrush *blue = solid(ra, 0, 0, 1, 1), *red = solid(rb, 1, 0, 0, 1), *green = solid((ID2D1RenderTarget *)rh, 0, 1, 0, 1);
+            D2D1_RECT_F left = { 0, 0, 8, 16 }, right = { 8, 0, 16, 16 };
+            D2D1_ELLIPSE el = { { 16, 16 }, 10, 10 };
+            ID2D1RenderTarget_BeginDraw(ra);
+            ID2D1RenderTarget_BeginDraw(rb);
+            ID2D1RenderTarget_BeginDraw((ID2D1RenderTarget *)rh);
+            clear(ra, 0, 0, 0, 1);
+            clear(rb, 0, 0, 0, 1);
+            ID2D1RenderTarget_FillRectangle(rb, &right, (ID2D1Brush *)red);
+            ID2D1RenderTarget_FillEllipse((ID2D1RenderTarget *)rh, &el, (ID2D1Brush *)green);
+            ID2D1RenderTarget_FillRectangle(ra, &left, (ID2D1Brush *)blue);
+            ok(end(rb) == S_OK, "B EndDraw");
+            ID2D1RenderTarget_FillRectangle(ra, &right, (ID2D1Brush *)blue);
+            ok(end((ID2D1RenderTarget *)rh) == S_OK, "HWND EndDraw");
+            ok(end(ra) == S_OK, "A EndDraw");
+            DWORD pa[256] = { 0 }, pb[256] = { 0 };
+            IWICBitmap_CopyPixels(wa, NULL, 64, sizeof pa, (BYTE *)pa);
+            IWICBitmap_CopyPixels(wb2, NULL, 64, sizeof pb, (BYTE *)pb);
+            ok(pa[3] == 0xff0000ff && pa[12] == 0xff0000ff, "A: blue on both halves: %08lx %08lx", (unsigned long)pa[3], (unsigned long)pa[12]);
+            ok(pb[3] == 0xff000000 && pb[12] == 0xffff0000, "B: black and red: %08lx %08lx", (unsigned long)pb[3], (unsigned long)pb[12]);
+            ID2D1SolidColorBrush_Release(blue);
+            ID2D1SolidColorBrush_Release(red);
+            ID2D1SolidColorBrush_Release(green);
+        }
+        if (rh) ID2D1HwndRenderTarget_Release(rh);
+        if (rb) ID2D1RenderTarget_Release(rb);
+        if (ra) ID2D1RenderTarget_Release(ra);
+        DestroyWindow(hwnd);
+        if (wa) IWICBitmap_Release(wa);
+        if (wb2) IWICBitmap_Release(wb2);
+    }
+    IWICBitmap *gray = NULL;
+    IWICImagingFactory_CreateBitmap(wf, 4, 4, &GUID_WICPixelFormat8bppGray, WICBitmapCacheOnLoad, &gray);
+    hr = ID2D1Factory_CreateWicBitmapRenderTarget(factory, gray, &p, &rt);
+    ok(hr == D2DERR_UNSUPPORTED_PIXEL_FORMAT, "gray WIC target: %#lx", hr);
+    if (gray) IWICBitmap_Release(gray);
+    IWICBitmap_Release(wb);
+    IWICImagingFactory_Release(wf);
+}
+
+static void test_hwnd_target(void)
+{
+    WNDCLASSW wc = { 0, DefWindowProcW, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D2D1Test" };
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowW(L"D2D1Test", L"d2d1", WS_POPUP | WS_VISIBLE, 0, 0, 96, 80, NULL, NULL, wc.hInstance, NULL);
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN }, 0, 0, 0, 0 };
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hp = { (HWND)(ULONG_PTR)0xdead0, { 0, 0 }, D2D1_PRESENT_OPTIONS_NONE };
+    ID2D1HwndRenderTarget *rt = NULL;
+    HRESULT hr = ID2D1Factory_CreateHwndRenderTarget(factory, &p, &hp, &rt);
+    ok(FAILED(hr) && !rt, "invalid window: %#lx", hr);
+    hp.hwnd = hwnd;
+    hr = ID2D1Factory_CreateHwndRenderTarget(factory, &p, &hp, &rt);
+    ok(hr == S_OK && rt, "CreateHwndRenderTarget: %#lx", hr);
+    if (rt) {
+        ID2D1RenderTarget *r = (ID2D1RenderTarget *)rt;
+        D2D1_SIZE_U s = rt_pixel_size(r);
+        D2D1_PIXEL_FORMAT pf = rt_format(r);
+        ok(s.width == 96 && s.height == 80, "HWND target size %ux%u", s.width, s.height);
+        ok(pf.format == DXGI_FORMAT_B8G8R8A8_UNORM && pf.alphaMode == D2D1_ALPHA_MODE_IGNORE, "HWND format %u %u", pf.format, pf.alphaMode);
+        ok(ID2D1HwndRenderTarget_GetHwnd(rt) == hwnd, "GetHwnd");
+        ok(ID2D1HwndRenderTarget_CheckWindowState(rt) == D2D1_WINDOW_STATE_NONE, "CheckWindowState");
+        ID2D1SolidColorBrush *b = solid(r, 0, 0.5f, 1, 1);
+        for (int i = 0; i < 3; i++) {
+            ID2D1RenderTarget_BeginDraw(r);
+            clear(r, 0.2f, 0.2f, 0.2f, 1);
+            D2D1_ELLIPSE e = { { 48, 40 }, 20.f + i, 20 };
+            ID2D1RenderTarget_FillEllipse(r, &e, (ID2D1Brush *)b);
+            hr = end(r);
+            ok(hr == S_OK, "HWND EndDraw %d: %#lx", i, hr);
+        }
+        D2D1_SIZE_U ns = { 40, 30 };
+        hr = ID2D1HwndRenderTarget_Resize(rt, &ns);
+        ok(hr == S_OK, "Resize: %#lx", hr);
+        s = rt_pixel_size(r);
+        ok(s.width == 40 && s.height == 30, "resized %ux%u", s.width, s.height);
+        ID2D1RenderTarget_BeginDraw(r);
+        clear(r, 0, 0, 0, 1);
+        ok(end(r) == S_OK, "EndDraw after Resize");
+        ok(ID2D1HwndRenderTarget_Resize(rt, NULL) == E_INVALIDARG, "Resize(NULL)");
+        ID2D1SolidColorBrush_Release(b);
+        ID2D1HwndRenderTarget_Release(rt);
+    }
+    DestroyWindow(hwnd);
+
+    /* minimised: EndDraw succeeds without presenting (no waiting on a hidden surface), and
+     * CheckWindowState says occluded until the window is back */
+    hwnd = CreateWindowW(L"D2D1Test", L"d2d1", WS_POPUP | WS_VISIBLE, 0, 0, 64, 64, NULL, NULL, wc.hInstance, NULL);
+    hp.hwnd = hwnd;
+    rt = NULL;
+    hr = ID2D1Factory_CreateHwndRenderTarget(factory, &p, &hp, &rt);
+    ShowWindow(hwnd, SW_MINIMIZE);
+    if (rt && IsIconic(hwnd)) {
+        ID2D1RenderTarget *r = (ID2D1RenderTarget *)rt;
+        ok(ID2D1HwndRenderTarget_CheckWindowState(rt) == D2D1_WINDOW_STATE_OCCLUDED, "minimised: occluded");
+        DWORD t0 = GetTickCount();
+        for (int i = 0; i < 20; i++) {
+            ID2D1RenderTarget_BeginDraw(r);
+            clear(r, 0, 0, 1, 1);
+            hr = end(r);
+        }
+        ok(hr == S_OK, "minimised EndDraw: %#lx", hr);
+        ok(GetTickCount() - t0 < 2000, "minimised frames do not wait for the display");
+        ShowWindow(hwnd, SW_RESTORE);
+        ok(ID2D1HwndRenderTarget_CheckWindowState(rt) == D2D1_WINDOW_STATE_NONE, "restored");
+    } else printf("skip minimised HWND target: %#lx, no minimise\n", hr);
+    if (rt) ID2D1HwndRenderTarget_Release(rt);
+    DestroyWindow(hwnd);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    test_factory();
+    if (!factory) { printf("D2D1 FAIL (no factory)\n"); return 1; }
+    test_geometry();
+    test_math();
+    if (argc < 2 || strcmp(argv[1], "nogpu")) {
+        D3D_FEATURE_LEVEL fl;
+        HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        ok(hr == S_OK, "D3D11CreateDevice: %#lx", hr);
+        if (SUCCEEDED(hr)) {
+            test_dxgi_target();
+            test_device_context();
+            test_linear_targets();
+            test_dc_target();
+            test_wic_target();
+            test_hwnd_target();
+            ID3D11DeviceContext_Release(ctx);
+            ID3D11Device_Release(dev);
+        }
+    }
+    ID2D1Factory_Release(factory);
+    printf("%d checks, %d failures\n%s\n", checks, failures, failures ? "D2D1 FAIL" : "D2D1 OK");
+    return failures ? 1 : 0;
+}
