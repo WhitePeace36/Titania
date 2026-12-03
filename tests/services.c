@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sddl.h>
+#include <shlobj.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -18,13 +20,15 @@ static char marker[MAX_PATH];
 static void report(DWORD state)
 {
     ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS; ss.dwCurrentState = state;
-    ss.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0;
+    ss.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN : 0;
     SetServiceStatus(sh, &ss);
 }
 static DWORD WINAPI handler(DWORD code, DWORD type, void *data, void *ctx)
 {
     (void)type; (void)data; (void)ctx;
-    if (code == SERVICE_CONTROL_STOP) { report(SERVICE_STOP_PENDING); SetEvent(stop_ev); return NO_ERROR; }
+    if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN || code == SERVICE_CONTROL_PRESHUTDOWN) {   /* (as most services) */
+        report(SERVICE_STOP_PENDING); SetEvent(stop_ev); return NO_ERROR;
+    }
     if (code == 200) {   /* custom control: leave a mark the client can see */
         FILE *f = fopen(marker, "a"); if (f) { fputs("control200\n", f); fclose(f); }
         return NO_ERROR;
@@ -37,7 +41,14 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     sh = RegisterServiceCtrlHandlerExW(NAME, handler, NULL);
     stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     FILE *f = fopen(marker, "w");
-    if (f) { fprintf(f, "argc=%lu argv0=%ls argv1=%ls\n", argc, argc > 0 ? argv[0] : L"", argc > 1 ? argv[1] : L""); fclose(f); }
+    /* the system's environment and System32, nothing of the caller's (review 162 M4) */
+    WCHAR cwd[MAX_PATH] = L"", sys[MAX_PATH] = L"";
+    GetCurrentDirectoryW(MAX_PATH, cwd); GetWindowsDirectoryW(sys, MAX_PATH);
+    /* (a 32-bit service: Titania reports the redirected SysWOW64 for a System32 current directory; Windows keeps the name) */
+    wcscat(sys, sizeof(void *) == 4 && !_wcsicmp(cwd + wcslen(sys), L"\\SysWOW64") ? L"\\SysWOW64" : L"\\system32");
+    int callervar = GetEnvironmentVariableW(L"TITANIA_TEST_CALLER_VAR", NULL, 0) != 0;
+    if (f) { fprintf(f, "argc=%lu argv0=%ls argv1=%ls admin=%d callervar=%d cwd32=%d (%ls)\n", argc, argc > 0 ? argv[0] : L"", argc > 1 ? argv[1] : L"", IsUserAnAdmin() ? 1 : 0,
+                     callervar, !_wcsicmp(cwd, sys) || (wcslen(cwd) == wcslen(sys) + 1 && !_wcsnicmp(cwd, sys, wcslen(sys))), cwd); fclose(f); }
     report(SERVICE_RUNNING);
     WaitForSingleObject(stop_ev, INFINITE);
     report(SERVICE_STOPPED);
@@ -145,12 +156,464 @@ static void test_enum_config(SC_HANDLE svc)
     CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwCurrentState == SERVICE_STOPPED && sp.dwProcessId == 0);
 }
 
+
+/* ---- review 162: rights, the control channel ---- */
+#define NAME2 L"TitaniaTestSvc2"
+static SC_HANDLE install(SC_HANDLE scm, const WCHAR *name, const WCHAR *image)
+{
+    SC_HANDLE old = OpenServiceW(scm, name, SERVICE_ALL_ACCESS);   /* left over from an earlier run */
+    if (old) { SERVICE_STATUS st; ControlService(old, SERVICE_CONTROL_STOP, &st); wait_state(old, SERVICE_STOPPED); DeleteService(old); CloseServiceHandle(old); }
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    if (!image) { GetModuleFileNameW(NULL, self, MAX_PATH); image = self; }
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" service", image);
+    return CreateServiceW(scm, name, name, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+}
+static void remove_svc(SC_HANDLE scm, const WCHAR *name)
+{
+    SC_HANDLE h = OpenServiceW(scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (!h) return;
+    SERVICE_STATUS st;
+    if (ControlService(h, SERVICE_CONTROL_STOP, &st)) wait_state(h, SERVICE_STOPPED);
+    CHECK(DeleteService(h));
+    CloseServiceHandle(h);
+}
+static int count_lines(const char *what)
+{
+    char line[256]; int n = 0;
+    FILE *f = fopen(marker, "r");
+    if (f) { while (fgets(line, sizeof line, f)) if (strstr(line, what)) n++; fclose(f); }
+    return n;
+}
+static BOOL set_priv(const WCHAR *name, BOOL on)
+{
+    HANDLE t; TOKEN_PRIVILEGES tp = { 1 };
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return FALSE;
+    BOOL ok = LookupPrivilegeValueW(NULL, name, &tp.Privileges[0].Luid);
+    tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0;
+    ok = ok && AdjustTokenPrivileges(t, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(t);
+    return ok;
+}
+/* the caller's token decides, also a thread's that impersonates: a restricted or a low-IL token of an administrator
+ * gets what the descriptor grants it, not everything (review 162 M1: the process's elevation decided) */
+static void denied_to_caller(SC_HANDLE scm, const char *what)
+{
+    SetLastError(0xdeadbeef);
+    SC_HANDLE h = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (h || GetLastError() != ERROR_ACCESS_DENIED) { printf("FAIL %s: OpenSCManager(CREATE_SERVICE) %p, error %lu\n", what, (void *)h, GetLastError()); fails++; }
+    if (h) CloseServiceHandle(h);
+    SetLastError(0xdeadbeef);
+    h = OpenServiceW(scm, NAME, SERVICE_CHANGE_CONFIG);
+    if (h || GetLastError() != ERROR_ACCESS_DENIED) { printf("FAIL %s: OpenService(CHANGE_CONFIG) %p, error %lu\n", what, (void *)h, GetLastError()); fails++; }
+    if (h) CloseServiceHandle(h);
+    SetLastError(0xdeadbeef);
+    h = CreateServiceW(scm, L"TitaniaTestSvcImp", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                       L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
+    if (h || GetLastError() != ERROR_ACCESS_DENIED) { printf("FAIL %s: CreateService %p, error %lu\n", what, (void *)h, GetLastError()); fails++; }
+    if (h) { DeleteService(h); CloseServiceHandle(h); }
+}
+typedef LONG (NTAPI *ntqo_t)(HANDLE, int, void *, ULONG, ULONG *);
+static void test_rights_162(SC_HANDLE scm)
+{
+    HANDLE proc, tok;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    /* restricted (Chromium's sandbox: only Everyone may count), impersonated: not even the SCM's connect */
+    PSID world = NULL; SID_IDENTIFIER_AUTHORITY wa = SECURITY_WORLD_SID_AUTHORITY;
+    CHECK(AllocateAndInitializeSid(&wa, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &world));
+    SID_AND_ATTRIBUTES rs = { world, 0 };
+    if (CreateRestrictedToken(proc, 0, 0, NULL, 0, NULL, 1, &rs, &tok)) {
+        CHECK(ImpersonateLoggedOnUser(tok));
+        denied_to_caller(scm, "restricted");
+        SetLastError(0xdeadbeef); CHECK(OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(OpenServiceW(scm, NAME, SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(RevertToSelf());
+        CloseHandle(tok);
+    } else { printf("FAIL CreateRestrictedToken: %lu\n", GetLastError()); fails++; }
+    FreeSid(world);
+    /* the same administrator at low integrity, impersonated (as a server for a low-IL client): no write-up */
+    if (DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &tok)) {
+        PSID low = NULL; SID_IDENTIFIER_AUTHORITY ma = SECURITY_MANDATORY_LABEL_AUTHORITY;
+        CHECK(AllocateAndInitializeSid(&ma, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low));
+        TOKEN_MANDATORY_LABEL ml = { { low, SE_GROUP_INTEGRITY } };
+        CHECK(SetTokenInformation(tok, TokenIntegrityLevel, &ml, sizeof ml + GetLengthSid(low)));
+        CHECK(SetThreadToken(NULL, tok));
+        denied_to_caller(scm, "low IL");
+        SC_HANDLE h = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);   /* reading is not writing up */
+        CHECK(h != NULL);
+        if (h) CloseServiceHandle(h);
+        CHECK(RevertToSelf());
+        FreeSid(low);
+        CloseHandle(tok);
+    } else { printf("FAIL DuplicateTokenEx: %lu\n", GetLastError()); fails++; }
+    CloseHandle(proc);
+    /* ACCESS_SYSTEM_SECURITY: only with SeSecurityPrivilege enabled, else ERROR_PRIVILEGE_NOT_HELD (L1: dropped silently) */
+    BYTE buf[4096]; DWORD need;
+    set_priv(L"SeSecurityPrivilege", FALSE);
+    SetLastError(0xdeadbeef); CHECK(OpenServiceW(scm, NAME, ACCESS_SYSTEM_SECURITY | READ_CONTROL) == NULL && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    SetLastError(0xdeadbeef); CHECK(OpenSCManagerW(NULL, NULL, ACCESS_SYSTEM_SECURITY) == NULL && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    CHECK(set_priv(L"SeSecurityPrivilege", TRUE));
+    SC_HANDLE q = OpenServiceW(scm, NAME, ACCESS_SYSTEM_SECURITY | READ_CONTROL);
+    CHECK(q && QueryServiceObjectSecurity(q, SACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+    if (q) CloseServiceHandle(q);
+    set_priv(L"SeSecurityPrivilege", FALSE);
+    /* FAILURE_ACTIONS with a restart needs SERVICE_START too (L3) */
+    SC_ACTION act = { SC_ACTION_RESTART, 1000 };
+    SERVICE_FAILURE_ACTIONSW fa = { 60, NULL, NULL, 1, &act };
+    q = OpenServiceW(scm, NAME, SERVICE_CHANGE_CONFIG);
+    SetLastError(0xdeadbeef); CHECK(q && !ChangeServiceConfig2W(q, SERVICE_CONFIG_FAILURE_ACTIONS, &fa) && GetLastError() == ERROR_ACCESS_DENIED);
+    act.Type = SC_ACTION_NONE;
+    CHECK(q && ChangeServiceConfig2W(q, SERVICE_CONFIG_FAILURE_ACTIONS, &fa));
+    if (q) CloseServiceHandle(q);
+    act.Type = SC_ACTION_RESTART;
+    q = OpenServiceW(scm, NAME, SERVICE_CHANGE_CONFIG | SERVICE_START);
+    CHECK(q && ChangeServiceConfig2W(q, SERVICE_CONFIG_FAILURE_ACTIONS, &fa));
+    if (q) CloseServiceHandle(q);
+    /* GENERIC_WRITE on the SCM: CREATE_SERVICE | MODIFY_BOOT_CONFIG (L4). (An SC_HANDLE is no kernel handle on
+     * Windows: NtQueryObject fails there, and the check is skipped.) */
+    SC_HANDLE w = OpenSCManagerW(NULL, NULL, GENERIC_WRITE);
+    ntqo_t ntqo = (ntqo_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    ULONG obi[14] = { 0 };
+    CHECK(w != NULL);
+    if (w && ntqo && !ntqo(w, 0, obi, sizeof obi, NULL)) CHECK((obi[1] & 0x20022) == 0x20022);
+    if (w) CloseServiceHandle(w);
+    /* the SCM's own descriptor is kept (L2: SetServiceObjectSecurity reported success and kept nothing) */
+    WCHAR *orig = NULL, *now = NULL;
+    CHECK(QueryServiceObjectSecurity(scm, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) &&
+          ConvertSecurityDescriptorToStringSecurityDescriptorW(buf, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &orig, NULL));
+    PSECURITY_DESCRIPTOR sd = NULL;
+    WCHAR more[1024];
+    swprintf(more, 1024, L"%ls(A;;CC;;;WD)", orig ? orig : L"D:");
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(more, SDDL_REVISION_1, &sd, NULL));
+    CHECK(SetServiceObjectSecurity(scm, DACL_SECURITY_INFORMATION, sd));
+    LocalFree(sd);
+    CHECK(QueryServiceObjectSecurity(scm, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) &&
+          ConvertSecurityDescriptorToStringSecurityDescriptorW(buf, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &now, NULL) && now && wcsstr(now, L"(A;;CC;;;WD)"));
+    sd = NULL;
+    CHECK(orig && ConvertStringSecurityDescriptorToSecurityDescriptorW(orig, SDDL_REVISION_1, &sd, NULL) && SetServiceObjectSecurity(scm, DACL_SECURITY_INFORMATION, sd));
+    if (sd) LocalFree(sd);
+    if (orig) LocalFree(orig);
+    if (now) LocalFree(now);
+}
+/* a handle grants what it was opened with, also to an administrator (bug: OpenService ignored the access mask,
+ * CreateService ignored the SCM handle's SC_MANAGER_CREATE_SERVICE, the default descriptor was a NULL DACL) */
+static void test_rights(SC_HANDLE scm)
+{
+    SC_HANDLE q = OpenServiceW(scm, NAME, SERVICE_QUERY_STATUS);
+    CHECK(q != NULL);
+    SERVICE_STATUS st; BYTE buf[4096]; DWORD need;
+    CHECK(QueryServiceStatus(q, &st));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(q, 0, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!ControlService(q, SERVICE_CONTROL_STOP, &st) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!ControlService(q, SERVICE_CONTROL_INTERROGATE, &st) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!ControlService(q, 200, &st) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceConfigW(q, (QUERY_SERVICE_CONFIGW *)buf, sizeof buf, &need) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!ChangeServiceConfigW(q, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    SERVICE_DESCRIPTIONW d = { (WCHAR *)L"x" };
+    SetLastError(0xdeadbeef); CHECK(!ChangeServiceConfig2W(q, SERVICE_CONFIG_DESCRIPTION, &d) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!DeleteService(q) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceObjectSecurity(q, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseServiceHandle(q);
+    q = OpenServiceW(scm, NAME, 0);   /* no rights at all */
+    CHECK(q != NULL);
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceStatus(q, &st) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseServiceHandle(q);
+    /* GENERIC_READ: query config, status, interrogate, the descriptor (Windows' default for a service) */
+    q = OpenServiceW(scm, NAME, GENERIC_READ);
+    CHECK(q && QueryServiceConfigW(q, (QUERY_SERVICE_CONFIGW *)buf, sizeof buf, &need));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(q, 0, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    need = 0;
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceObjectSecurity(q, DACL_SECURITY_INFORMATION, buf, 4, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 20);
+    CHECK(QueryServiceObjectSecurity(q, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+    BOOL present = FALSE, def = FALSE; ACL *dacl = NULL; PSID owner = NULL;
+    CHECK(GetSecurityDescriptorDacl(buf, &present, &dacl, &def) && present && dacl && dacl->AceCount == 4);
+    WCHAR *sddl = NULL;
+    CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(buf, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl, NULL) && sddl && wcsstr(sddl, L"(A;;CCLCSWLOCRRC;;;IU)"));
+    if (sddl) LocalFree(sddl);
+    CHECK(GetSecurityDescriptorOwner(buf, &owner, &def) && owner && IsWellKnownSid(owner, WinLocalSystemSid));
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceObjectSecurity(q, SACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseServiceHandle(q);
+    /* an elevated administrator may ask for everything; MAXIMUM_ALLOWED */
+    q = OpenServiceW(scm, NAME, MAXIMUM_ALLOWED);
+    CHECK(q && QueryServiceConfigW(q, (QUERY_SERVICE_CONFIGW *)buf, sizeof buf, &need));
+    CloseServiceHandle(q);
+    /* CreateService needs SC_MANAGER_CREATE_SERVICE on the SCM handle */
+    SC_HANDLE weak = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    SetLastError(0xdeadbeef); CHECK(!CreateServiceW(weak, L"TitaniaTestSvcWeak", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                                     L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(OpenServiceW(scm, L"TitaniaTestSvcWeak", SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+    /* the SCM's own descriptor; SetServiceObjectSecurity without the right */
+    CHECK(QueryServiceObjectSecurity(scm, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+    SetLastError(0xdeadbeef); CHECK(!QueryServiceObjectSecurity(weak, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseServiceHandle(weak);
+    q = OpenServiceW(scm, NAME, READ_CONTROL);
+    SetLastError(0xdeadbeef); CHECK(q && !SetServiceObjectSecurity(q, DACL_SECURITY_INFORMATION, buf) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseServiceHandle(q);
+    test_rights_162(scm);
+}
+/* peer DIR: the service runs while tests/services_peer.py (a program that is not Titania) knocks at its control
+ * channel; then a client of another protocol is refused cleanly and the channel still serves */
+static int peer_mode(const char *dir)
+{
+    char ready[MAX_PATH], go[MAX_PATH];
+    snprintf(ready, sizeof ready, "%s\\ready", dir); snprintf(go, sizeof go, "%s\\go", dir);
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = scm ? install(scm, NAME, NULL) : NULL;
+    CHECK(svc != NULL);
+    if (!svc) return 1;
+    DeleteFileA(marker);
+    CHECK(StartServiceW(svc, 0, NULL) && wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
+    FILE *f = fopen(ready, "w"); if (f) fclose(f);
+    int i;
+    for (i = 0; i < 300 && GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES; i++) Sleep(100);
+    CHECK(i < 300);
+    SERVICE_STATUS st;
+    CHECK(count_lines("control200") == 0);   /* the foreign program's request was not served */
+    CHECK(ControlService(svc, 200, &st) && count_lines("control200") == 1);
+    /* another protocol version (another Titania): refused, nothing delivered to the handler */
+    SetEnvironmentVariableA("TITANIA_TEST_SCM_TAG", "tsc1");
+    SetLastError(0xdeadbeef); CHECK(!ControlService(svc, 200, &st) && GetLastError() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+    SetEnvironmentVariableA("TITANIA_TEST_SCM_TAG", NULL);
+    CHECK(count_lines("control200") == 1);
+    CHECK(ControlService(svc, 200, &st) && count_lines("control200") == 2);
+    CHECK(ControlService(svc, SERVICE_CONTROL_STOP, &st) && wait_state(svc, SERVICE_STOPPED) == SERVICE_STOPPED);
+    CHECK(DeleteService(svc));
+    CloseServiceHandle(svc); CloseServiceHandle(scm);
+    DeleteFileA(marker);
+    if (!fails) printf("SERVICES PEER OK\n");
+    return fails != 0;
+}
+/* cross IMAGE: the other architecture's build of this program as the service */
+static int cross_mode(const char *image)
+{
+    WCHAR img[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, image, -1, img, MAX_PATH);
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = scm ? install(scm, NAME, img) : NULL;
+    CHECK(svc != NULL);
+    if (!svc) return 1;
+    DeleteFileA(marker);
+    const WCHAR *args[] = { L"cross-arg" };
+    CHECK(StartServiceW(svc, 1, args) && wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
+    SERVICE_STATUS_PROCESS sp; DWORD n; SERVICE_STATUS st;
+    CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &n) && sp.dwProcessId && sp.dwProcessId != GetCurrentProcessId());
+    CHECK(ControlService(svc, SERVICE_CONTROL_INTERROGATE, &st) && st.dwCurrentState == SERVICE_RUNNING);
+    CHECK(ControlService(svc, 200, &st) && count_lines("control200") == 1);
+    CHECK(ControlService(svc, SERVICE_CONTROL_STOP, &st) && wait_state(svc, SERVICE_STOPPED) == SERVICE_STOPPED);
+    CHECK(count_lines("argc=2 argv0=TitaniaTestSvc argv1=cross-arg") == 1);
+    CHECK(DeleteService(svc));
+    CloseServiceHandle(svc); CloseServiceHandle(scm);
+    DeleteFileA(marker);
+    if (!fails) printf("SERVICES CROSS OK\n");
+    return fails != 0;
+}
+/* Schedule's DACL hardened by uac-setup (interactive users: query status only), and Windows' default one */
+#define SCHED_HARD L"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LC;;;IU)"
+#define SCHED_DEFAULT L"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+/* TITANIA_UAC=1. uac-setup (elevated, this program's manifest): NAME with the default descriptor, NAME2 one that lets
+ * interactive users start and stop it (as launchers' updater services do); uac-user (RunAsInvoker: the filtered
+ * token): what an unelevated caller may and may not do; uac-cleanup (elevated) */
+static int uac_mode(const char *m)
+{
+    if (!strcmp(m, "uac-setup")) {
+        CHECK(IsUserAnAdmin());
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+        SC_HANDLE a = scm ? install(scm, NAME, NULL) : NULL, b = scm ? install(scm, NAME2, NULL) : NULL;
+        CHECK(a && b);
+        PSECURITY_DESCRIPTOR sd = NULL;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)",
+                                                                   SDDL_REVISION_1, &sd, NULL));
+        CHECK(b && SetServiceObjectSecurity(b, DACL_SECURITY_INFORMATION, sd));
+        BYTE buf[1024]; DWORD need; PSID owner = NULL; BOOL def;
+        /* only the DACL changed: the owner is still LocalSystem */
+        CHECK(b && QueryServiceObjectSecurity(b, OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetSecurityDescriptorOwner(buf, &owner, &def) && owner &&
+              IsWellKnownSid(owner, WinLocalSystemSid));
+        LocalFree(sd);
+        CHECK(a && StartServiceW(a, 0, NULL) && wait_state(a, SERVICE_RUNNING) == SERVICE_RUNNING);   /* a SYSTEM service the user may not stop */
+        /* a standard service's descriptor is stored too (privacy tools harden Schedule, BITS, wuauserv; bug: the
+         * administrator's SetServiceObjectSecurity failed with ERROR_ACCESS_DENIED): users may only query its status */
+        SC_HANDLE t = scm ? OpenServiceW(scm, L"Schedule", READ_CONTROL | WRITE_DAC) : NULL;
+        WCHAR *str = NULL;
+        sd = NULL;
+        CHECK(t && ConvertStringSecurityDescriptorToSecurityDescriptorW(SCHED_HARD, SDDL_REVISION_1, &sd, NULL) && SetServiceObjectSecurity(t, DACL_SECURITY_INFORMATION, sd));
+        CHECK(t && QueryServiceObjectSecurity(t, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) &&
+              ConvertSecurityDescriptorToStringSecurityDescriptorW(buf, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &str, NULL) && str && !wcscmp(str, SCHED_HARD));
+        if (str && wcscmp(str, SCHED_HARD)) printf("Schedule's descriptor: %ls\n", str);
+        if (str) LocalFree(str);
+        if (sd) LocalFree(sd);
+        if (t) CloseServiceHandle(t);
+        if (a) CloseServiceHandle(a);
+        if (b) CloseServiceHandle(b);
+        if (scm) CloseServiceHandle(scm);
+        DeleteFileA(marker);
+        if (!fails) printf("SERVICES UAC SETUP OK\n");
+        return fails != 0;
+    }
+    if (!strcmp(m, "uac-cleanup")) {
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+        CHECK(scm != NULL);
+        SC_HANDLE t = scm ? OpenServiceW(scm, L"Schedule", WRITE_DAC) : NULL;
+        PSECURITY_DESCRIPTOR sd = NULL;
+        CHECK(t && ConvertStringSecurityDescriptorToSecurityDescriptorW(SCHED_DEFAULT, SDDL_REVISION_1, &sd, NULL) && SetServiceObjectSecurity(t, DACL_SECURITY_INFORMATION, sd));
+        if (sd) LocalFree(sd);
+        if (t) CloseServiceHandle(t);
+        if (scm) { remove_svc(scm, NAME); remove_svc(scm, NAME2); CloseServiceHandle(scm); }
+        DeleteFileA(marker);
+        return fails != 0;
+    }
+    /* uac-user */
+    CHECK(!IsUserAnAdmin());
+    SetLastError(0xdeadbeef); CHECK(OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(OpenSCManagerW(NULL, NULL, GENERIC_WRITE) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SC_HANDLE r = OpenSCManagerW(NULL, NULL, GENERIC_READ);
+    CHECK(r != NULL);
+    if (r) CloseServiceHandle(r);
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, MAXIMUM_ALLOWED);
+    CHECK(scm != NULL);
+    if (!scm) return 1;
+    WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+    SetLastError(0xdeadbeef); CHECK(!CreateServiceW(scm, L"TitaniaTestSvcUser", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                                     self, NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    /* the default descriptor: no start, stop, change, delete, descriptor changes */
+    static const DWORD denied[] = { SERVICE_START, SERVICE_STOP, SERVICE_PAUSE_CONTINUE, SERVICE_CHANGE_CONFIG, DELETE, WRITE_DAC, WRITE_OWNER,
+                                    SERVICE_ALL_ACCESS, GENERIC_WRITE, GENERIC_EXECUTE, GENERIC_ALL, SERVICE_QUERY_STATUS | SERVICE_START };
+    for (unsigned i = 0; i < sizeof denied / sizeof *denied; i++) {
+        SetLastError(0xdeadbeef);
+        SC_HANDLE h = OpenServiceW(scm, NAME, denied[i]);
+        if (h || GetLastError() != ERROR_ACCESS_DENIED) { printf("FAIL OpenService(%#lx) as a user: %p, error %lu\n", denied[i], (void *)h, GetLastError()); fails++; }
+        if (h) CloseServiceHandle(h);
+    }
+    SC_HANDLE h = OpenServiceW(scm, NAME, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_INTERROGATE | SERVICE_USER_DEFINED_CONTROL | SERVICE_ENUMERATE_DEPENDENTS | READ_CONTROL);
+    CHECK(h != NULL);
+    if (h) CloseServiceHandle(h);
+    h = OpenServiceW(scm, NAME, GENERIC_READ);
+    CHECK(h != NULL);
+    if (h) CloseServiceHandle(h);
+    h = OpenServiceW(scm, NAME, MAXIMUM_ALLOWED);
+    CHECK(h != NULL);
+    if (h) {
+        SERVICE_STATUS st; BYTE buf[2048]; DWORD need;
+        CHECK(QueryServiceStatus(h, &st) && st.dwCurrentState == SERVICE_RUNNING);
+        CHECK(QueryServiceConfigW(h, (QUERY_SERVICE_CONFIGW *)buf, sizeof buf, &need));
+        CHECK(QueryServiceObjectSecurity(h, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(h, 0, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!ControlService(h, SERVICE_CONTROL_STOP, &st) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(ControlService(h, SERVICE_CONTROL_INTERROGATE, &st) && st.dwCurrentState == SERVICE_RUNNING);   /* the right */
+        SetLastError(0xdeadbeef); CHECK(!ControlService(h, SERVICE_CONTROL_PARAMCHANGE, &st) && GetLastError() == ERROR_ACCESS_DENIED);   /* no PAUSE_CONTINUE */
+        SetLastError(0xdeadbeef); CHECK(!ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!DeleteService(h) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef); CHECK(!SetServiceObjectSecurity(h, DACL_SECURITY_INFORMATION, buf) && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseServiceHandle(h);
+    }
+    /* no control code stops it with a SERVICE_QUERY_STATUS handle: the ones a right allows need that right, the
+     * ones only the SCM sends (SHUTDOWN, PRESHUTDOWN, 11..127, above 255) are ERROR_INVALID_PARAMETER (H1: SHUTDOWN
+     * and PRESHUTDOWN went through without any right) */
+    h = OpenServiceW(scm, NAME, SERVICE_QUERY_STATUS);
+    CHECK(h != NULL);
+    for (DWORD code = 0; h && code <= 300; code++) {
+        SERVICE_STATUS st;
+        DWORD want = code == 1 || code == 2 || code == 3 || code == 4 || (code >= 6 && code <= 10) || (code >= 128 && code <= 255) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER;
+        SetLastError(0xdeadbeef);
+        if (ControlService(h, code, &st) || GetLastError() != want) { printf("FAIL ControlService(%lu) as a user: error %lu, not %lu\n", code, GetLastError(), want); fails++; }
+    }
+    SERVICE_STATUS st0;
+    CHECK(h && QueryServiceStatus(h, &st0) && st0.dwCurrentState == SERVICE_RUNNING);
+    if (h) CloseServiceHandle(h);
+    /* a SYSTEM service of Windows' own */
+    SetLastError(0xdeadbeef); CHECK(OpenServiceW(scm, L"Schedule", SERVICE_START) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(OpenServiceW(scm, L"Schedule", SERVICE_STOP) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    h = OpenServiceW(scm, L"Schedule", SERVICE_QUERY_STATUS);
+    CHECK(h != NULL);
+    if (h) CloseServiceHandle(h);
+    SetLastError(0xdeadbeef); CHECK(OpenServiceW(scm, L"Schedule", SERVICE_QUERY_CONFIG) == NULL && GetLastError() == ERROR_ACCESS_DENIED);   /* uac-setup's SCHED_HARD */
+    /* NAME2's descriptor lets users start and stop it; it runs elevated (the service's token), not with ours */
+    h = OpenServiceW(scm, NAME2, SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+    CHECK(h != NULL);
+    SetLastError(0xdeadbeef); CHECK(OpenServiceW(scm, NAME2, DELETE) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    if (h) {
+        SERVICE_STATUS st;
+        CHECK(StartServiceW(h, 0, NULL) && wait_state(h, SERVICE_RUNNING) == SERVICE_RUNNING);
+        CHECK(ControlService(h, SERVICE_CONTROL_STOP, &st) && wait_state(h, SERVICE_STOPPED) == SERVICE_STOPPED);
+        CHECK(count_lines("argv0=TitaniaTestSvc2 argv1= admin=1") == 1);
+        CloseServiceHandle(h);
+    }
+    CloseServiceHandle(scm);
+    if (!fails) printf("SERVICES UAC OK\n");
+    return fails != 0;
+}
+
+/* COM reads a class's LocalService from HKLM only: a class an unelevated program registers in HKCU does not start
+ * the service it names (review 162 M2: activation started any installed service, without SERVICE_START) */
+static void test_hkcu_local_service(SC_HANDLE svc)
+{
+    static const GUID clsid = { 0x5a1e7c62, 0x1620, 0x4c13, { 0x9a, 0x62, 0x16, 0x20, 0x00, 0x00, 0x01, 0x62 } };
+    const WCHAR *ck = L"Software\\Classes\\CLSID\\{5A1E7C62-1620-4C13-9A62-162000000162}";
+    const WCHAR *ak = L"Software\\Classes\\AppID\\{5A1E7C62-1620-4C13-9A62-162000000163}";
+    const WCHAR appid[] = L"{5A1E7C62-1620-4C13-9A62-162000000163}";
+    CHECK(!RegSetKeyValueW(HKEY_CURRENT_USER, ck, L"AppID", REG_SZ, appid, sizeof appid));
+    CHECK(!RegSetKeyValueW(HKEY_CURRENT_USER, ak, L"LocalService", REG_SZ, NAME, sizeof NAME));
+    DeleteFileA(marker);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IUnknown *u = NULL;
+    HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, (void **)&u);
+    CHECK(FAILED(hr));
+    if (u) u->lpVtbl->Release(u);
+    CoUninitialize();
+    SERVICE_STATUS st;
+    CHECK(QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED);
+    CHECK(GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES);
+    if (st.dwCurrentState != SERVICE_STOPPED) { ControlService(svc, SERVICE_CONTROL_STOP, &st); wait_state(svc, SERVICE_STOPPED); }
+    RegDeleteTreeW(HKEY_CURRENT_USER, ck); RegDeleteTreeW(HKEY_CURRENT_USER, ak);
+}
+
+static DWORD WINAPI drain(void *p)
+{
+    char b[512]; DWORD n;
+    while (ReadFile((HANDLE)p, b, sizeof b, &n, NULL) && n) {}
+    return 0;
+}
+/* `sc start` (this program's start-svc mode: Titania has no sc.exe) with its output on a pipe: the reader sees EOF
+ * when it exits, though the service runs on (bug: the service inherited the starter's fds 0-2 and kept the pipe
+ * open; on Windows it gets services.exe's, none) */
+static void test_sc_start_pipe(SC_HANDLE svc)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { printf("FAIL CreatePipe %lu\n", GetLastError()); fails++; return; }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = si.hStdError = wr;
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" start-svc", self);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok);
+    CloseHandle(wr);
+    HANDLE t = CreateThread(NULL, 0, drain, rd, 0, NULL);
+    if (ok) { CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    CHECK(wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
+    if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) { printf("FAIL no EOF on sc start's output while the service runs\n"); fails++; }
+    SERVICE_STATUS st;
+    CHECK(ControlService(svc, SERVICE_CONTROL_STOP, &st) && wait_state(svc, SERVICE_STOPPED) == SERVICE_STOPPED);
+    WaitForSingleObject(t, 10000);
+    CloseHandle(t); CloseHandle(rd);
+    DeleteFileA(marker);
+}
 int main(int argc, char **argv)
 {
     GetTempPathA(MAX_PATH, marker); strcat(marker, "titania-svc-test.txt");
     if (argc > 1 && !strcmp(argv[1], "service")) {
         SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME, service_main }, { NULL, NULL } };
         return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+    }
+    if (argc > 2 && !strcmp(argv[1], "peer")) return peer_mode(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "cross")) return cross_mode(argv[2]);
+    if (argc > 1 && !strncmp(argv[1], "uac-", 4)) return uac_mode(argv[1]);
+    if (argc > 1 && !strcmp(argv[1], "start-svc")) {   /* as `sc start NAME`: start it, report on stdout */
+        SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), h = m ? OpenServiceW(m, NAME, SERVICE_START) : NULL;
+        BOOL ok = h && StartServiceW(h, 0, NULL);
+        printf("[SC] StartService %s %lu\n", ok ? "OK" : "FAILED", ok ? 0 : GetLastError());
+        fflush(stdout);
+        return !ok;
     }
     SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME, service_main }, { NULL, NULL } };
     CHECK(!StartServiceCtrlDispatcherW(table) && GetLastError() == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT);   /* not started by the SCM */
@@ -198,6 +661,8 @@ int main(int argc, char **argv)
     SERVICE_DESCRIPTIONW desc = { (WCHAR *)L"started by tests/services.c" };
     CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc));
     test_enum_config(svc);
+    test_rights(scm);
+    test_hkcu_local_service(svc);
     SERVICE_STATUS st;
     /* a state file left by a service whose PID now belongs to another process (a PID namespace, a reboot) is stale:
      * the service is stopped and starts (bug: kill(pid, 0) took the reused PID for the service, so StartService said
@@ -214,14 +679,16 @@ int main(int argc, char **argv)
     CHECK(QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED);
     CHECK(!ControlService(svc, SERVICE_CONTROL_STOP, &st) && GetLastError() == ERROR_SERVICE_NOT_ACTIVE);
 
-    /* start with an argument; ServiceMain sees the name first */
+    /* start with an argument; ServiceMain sees the name first. Our environment is not the service's. */
     const WCHAR *args[] = { L"hello-arg" };
+    SetEnvironmentVariableW(L"TITANIA_TEST_CALLER_VAR", L"1");
     CHECK(StartServiceW(svc, 1, args));
+    SetEnvironmentVariableW(L"TITANIA_TEST_CALLER_VAR", NULL);
     CHECK(wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
     CHECK(!StartServiceW(svc, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
     SERVICE_STATUS_PROCESS sp; DWORD spn;
     CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &spn) && sp.dwProcessId && sp.dwProcessId != GetCurrentProcessId() &&
-          sp.dwControlsAccepted == SERVICE_ACCEPT_STOP);
+          sp.dwControlsAccepted == (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN));
     /* the other process, seen from here: its image and a toolhelp snapshot entry */
     HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, sp.dwProcessId);
     WCHAR img2[MAX_PATH]; DWORD il2 = MAX_PATH;
@@ -236,6 +703,16 @@ int main(int argc, char **argv)
     CHECK(ControlService(svc, 200, &st) && st.dwCurrentState == SERVICE_RUNNING);
     CHECK(ControlService(svc, SERVICE_CONTROL_INTERROGATE, &st));
     CHECK(!ControlService(svc, SERVICE_CONTROL_PAUSE, &st) && GetLastError() == ERROR_INVALID_SERVICE_CONTROL);
+    /* only the SCM sends SHUTDOWN, PRESHUTDOWN and the other codes up to 127: ERROR_INVALID_PARAMETER, also for an
+     * administrator's handle with every right; a control the service does not accept never reaches it (H1) */
+    static const DWORD scm_only[] = { 0, SERVICE_CONTROL_SHUTDOWN, 11, 12, 13, 14, SERVICE_CONTROL_PRESHUTDOWN, 16, 127, 256, 0x10000 };
+    for (unsigned i = 0; i < sizeof scm_only / sizeof *scm_only; i++) {
+        SetLastError(0xdeadbeef);
+        if (ControlService(svc, scm_only[i], &st) || GetLastError() != ERROR_INVALID_PARAMETER) { printf("FAIL ControlService(%lu): error %lu\n", scm_only[i], GetLastError()); fails++; }
+    }
+    SetLastError(0xdeadbeef); CHECK(!ControlService(svc, SERVICE_CONTROL_PARAMCHANGE, &st) && GetLastError() == ERROR_INVALID_SERVICE_CONTROL);
+    SetLastError(0xdeadbeef); CHECK(!ControlService(svc, SERVICE_CONTROL_NETBINDADD, &st) && GetLastError() == ERROR_INVALID_SERVICE_CONTROL);
+    CHECK(QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING);
     DWORD en = 0, ec = 0;
     EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &en, &ec, NULL, NULL);
     BYTE *eb = (BYTE *)malloc(en); int listed = 0;
@@ -251,9 +728,11 @@ int main(int argc, char **argv)
     FILE *f = fopen(marker, "r");
     if (f) { fgets(line, sizeof line, f); }
     CHECK(strstr(line, "argc=2 argv0=TitaniaTestSvc argv1=hello-arg") != NULL);
+    if (!strstr(line, "callervar=0 cwd32=1")) { printf("FAIL the service's environment or directory: %s", line); fails++; }   /* M4 */
     char second[64] = ""; if (f) { fgets(second, sizeof second, f); fclose(f); }
     CHECK(!strcmp(second, "control200\n"));
     DeleteFileA(marker);
+    test_sc_start_pipe(svc);
 
     CHECK(DeleteService(svc));
     CHECK(CloseServiceHandle(svc));

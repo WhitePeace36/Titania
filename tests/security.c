@@ -2786,7 +2786,7 @@ int main(int argc, char **argv)
         QUERY_SERVICE_CONFIGW *qc = (QUERY_SERVICE_CONFIGW *)malloc(cneed);
         CHECK(QueryServiceConfigW(svc, qc, cneed, &cneed) && qc->dwStartType == SERVICE_DEMAND_START && !wcscmp(qc->lpDisplayName, L"Secondary Logon") && wcsstr(qc->lpBinaryPathName, L"svchost.exe"));
         free(qc);
-        CHECK(!StartServiceW(svc, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(svc, 0, NULL) && GetLastError() == ERROR_ACCESS_DENIED);   /* the handle has no SERVICE_START (review 162) */
         CHECK(CloseServiceHandle(svc));
         WCHAR dn[64]; DWORD dnl = 64;
         CHECK(GetServiceDisplayNameW(scm, L"winmgmt", dn, &dnl) && !wcscmp(dn, L"Windows Management Instrumentation"));
@@ -2798,10 +2798,14 @@ int main(int argc, char **argv)
         /* installing a service needs an elevated administrator */
         SC_HANDLE old = OpenServiceW(scm, L"TitaniaSecurityTestSvc", DELETE);
         if (old) { DeleteService(old); CloseServiceHandle(old); }
-        SC_HANDLE ns = CreateServiceW(scm, L"TitaniaSecurityTestSvc", L"x", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0,
+        SetLastError(0xdeadbeef);
+        SC_HANDLE cs = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);   /* (review 162: CreateService needs the right) */
+        if (uac) CHECK(cs == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        SC_HANDLE ns = CreateServiceW(cs ? cs : scm, L"TitaniaSecurityTestSvc", L"x", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0,
                                       L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
         if (uac) CHECK(ns == NULL && GetLastError() == ERROR_ACCESS_DENIED);
         else { CHECK(ns != NULL); if (ns) { CHECK(DeleteService(ns)); CloseServiceHandle(ns); } }
+        if (cs) CloseServiceHandle(cs);
         CHECK(CloseServiceHandle(scm));
         CHECK(LsaNtStatusToWinError((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED);
 
