@@ -47,7 +47,7 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
   LSA, ntdll token calls, ETW, exports). Comment-only too: hbroker, crypt*, wic*, steam, proton;
   crypt_cmsg (CryptMsg core: DER, keys, ciphers, message parts, BER decoder), crypt_cmsg_encode
   (encoding, OpenToEncode/Update/OpenToDecode), crypt_cmsg_param (GetParam, Control, signers, CTLs, exports).
-- Generated, never read (grep only): `src/stub_args.inc` (gen/gen_stub_args.py), `src/icu_exports.inc`,
+- Generated, never read (grep only): `src/stub_args.inc`, `src/stub_args_byname.inc` (gen/gen_stub_args.py), `src/icu_exports.inc`,
   `src/authroot_*.h`, `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
   also `third_party/`, `deps/`.
 

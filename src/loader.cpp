@@ -513,17 +513,19 @@ static WINAPI uint64_t tt_unimplemented(stub_info *si)
 
 #ifndef __x86_64__
 #include "stub_args.inc"
-static uint16_t stub_arg_lookup(const char *key)
+#include "stub_args_byname.inc"
+template <size_t N> static uint16_t stub_arg_find(const struct stub_args (&tab)[N], const char *key)
 {
-    size_t lo = 0, hi = sizeof stub_args / sizeof stub_args[0];
+    size_t lo = 0, hi = N;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
-        int c = strcmp(key, stub_args[mid].name);
-        if (!c) return stub_args[mid].bytes;
+        int c = strcmp(key, tab[mid].name);
+        if (!c) return tab[mid].bytes;
         if (c < 0) hi = mid; else lo = mid + 1;
     }
     return 0;
 }
+static uint16_t stub_arg_lookup(const char *key) { return stub_arg_find(stub_args, key); }
 /* the stdcall argument bytes of dll!func, 0 if unknown (cdecl or not listed) */
 static uint16_t stub_arg_bytes(const char *dll, const char *func)
 {
@@ -540,16 +542,15 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
     snprintf(key, sizeof key, "%s!%s", lname, func);
     uint16_t n = stub_arg_lookup(key);
     if (n || (strncmp(lname, "api-ms-", 7) && strncmp(lname, "ext-ms-", 7))) return n;
+    /* the UCRT's sets: cdecl (ucrtbase), whatever another DLL's export of the name is (review 146 L1) */
+    if (!strncmp(lname, "api-ms-win-crt-", 15)) return 0;
     static const char *const hosts[] = { "kernel32", "kernelbase", "ntdll", "advapi32", "user32" };   /* API sets */
     for (const char *h : hosts) { snprintf(key, sizeof key, "%s!%s", h, func); if ((n = stub_arg_lookup(key))) return n; }
-    /* any other host DLL of the name (api-ms-win-core-com: ole32, api-ms-win-devices-config: cfgmgr32, ...).
-     * Bug: only the five above were tried, so on i386 such stubs returned without popping their arguments */
-    size_t fl = strlen(func);
-    for (const auto &e : stub_args) {
-        const char *b = strchr(e.name, '!');
-        if (b && strlen(b + 1) == fl && !memcmp(b + 1, func, fl)) return e.bytes;
-    }
-    return 0;
+    /* any other host DLL of the name (api-ms-win-core-com: ole32, api-ms-win-devices-config: cfgmgr32, ...): by name
+     * alone, only where every DLL's spec agrees (gen_stub_args.py --byname; review 146 L1: a scan of every entry could
+     * pair a name with another DLL's different export). Bug: only the five above were tried, so on i386 such stubs
+     * returned without popping their arguments */
+    return stub_arg_find(stub_args_byname, func);
 }
 #endif
 /* S2: the stubs are never writable and executable at once. A pool is a memfd mapped read-execute; a stub is written
