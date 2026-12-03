@@ -203,16 +203,203 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     return r->right > r->left ? 2 : 1;
 }
 static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data) { (void)n; (void)data; return gdi_get_dc(h) != nullptr; }
-static WINAPI int tt_StartDocW(HDC h, const void *di) { (void)h; (void)di; tt_set_last_error(ERROR_NOT_SUPPORTED); return -1; /* SP_ERROR: no printers */ }
-static WINAPI int tt_StartDocA(HDC h, const void *di) { return tt_StartDocW(h, di); }
-static WINAPI int tt_EndDoc(HDC h) { (void)h; return -1; }
-static WINAPI int tt_StartPage(HDC h) { (void)h; return -1; }
-static WINAPI int tt_EndPage(HDC h) { (void)h; return -1; }
-static WINAPI int tt_AbortDoc(HDC h) { (void)h; return -1; }
-static WINAPI int tt_SetAbortProc(HDC h, void *fn) { (void)h; (void)fn; return -1; }
+/* ---- printing on a printer DC (the jobs: winspool.cpp) */
+#define SP_ERROR_ (-1)
+#define SP_APPABORT_ (-2)
+#define SP_OUTOFMEMORY_ (-5)
+struct DOCINFOW_ { int cbSize; const WCHAR *lpszDocName, *lpszOutput, *lpszDatatype; DWORD fwType; };
+struct DOCINFOA_ { int cbSize; const char *lpszDocName, *lpszOutput, *lpszDatatype; DWORD fwType; };
+/* the printer DC of h (with the lock held), or NULL with the last error set */
+static gdi_print *print_dc(HDC h, gdi_dc **out = nullptr)
+{
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->kind != 6 || !dc->print) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (out) *out = dc;
+    return dc->print;
+}
+/* after work outside the lock: false when the DC was deleted meanwhile (the gdi_print is freed here) */
+static bool print_unbusy(gdi_print *p)
+{
+    p->busy = false;
+    if (!p->orphan) return true;
+    if (p->job) tt_print_job_abort(p->job);
+    delete p;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return false;
+}
+static int start_doc(HDC h, const WCHAR *name, const WCHAR *output)
+{
+    gdi_print *p;
+    tt_wstr printer; tt_devmodew dm;
+    {
+        gdi_guard g;
+        if (!(p = print_dc(h))) return SP_ERROR_;
+        if (p->job || p->busy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+        printer = p->printer; dm = p->dm; p->busy = true;
+    }
+    tt_print_job *j = tt_print_job_start(printer.c_str(), &dm, name, output, false);   /* may ask for a file name */
+    DWORD e = tt_get_last_error();
+    gdi_guard g;
+    if (!print_unbusy(p)) { if (j) tt_print_job_abort(j); return SP_ERROR_; }
+    if (!j) { tt_set_last_error(e); return SP_ERROR_; }
+    p->job = j;
+    return tt_print_job_id(j);
+}
+static WINAPI int tt_StartDocW(HDC h, const void *d)
+{
+    const DOCINFOW_ *di = (const DOCINFOW_ *)d;
+    if (!di) { gdi_guard g; if (print_dc(h)) tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+    return start_doc(h, di->lpszDocName, di->lpszOutput);
+}
+static WINAPI int tt_StartDocA(HDC h, const void *d)
+{
+    const DOCINFOA_ *di = (const DOCINFOA_ *)d;
+    if (!di) { gdi_guard g; if (print_dc(h)) tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+    tt::A16 name(di->lpszDocName), out(di->lpszOutput);
+    return start_doc(h, di->lpszDocName ? name.c_str() : nullptr, di->lpszOutput ? out.c_str() : nullptr);
+}
+static WINAPI int tt_StartPage(HDC h)
+{
+    int w, ht;
+    {
+        gdi_guard g;
+        gdi_print *p = print_dc(h);
+        if (!p) return SP_ERROR_;
+        if (!p->job || p->busy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+        if (p->in_page) return 1;
+        w = p->m.phys_w; ht = p->m.phys_h;
+    }
+    gdi_bitmap *page = new_bitmap(w, ht, 32);   /* outside the lock: ~140 MB at 600 dpi */
+    if (!page) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return SP_OUTOFMEMORY_; }
+    for (int y = 0; y < ht; y++) { uint32_t *row = (uint32_t *)(page->top + (size_t)y * page->pitch); for (int x = 0; x < w; x++) row[x] = 0xFFFFFF; }
+    gdi_guard g;
+    gdi_dc *dc;
+    gdi_print *p = print_dc(h, &dc);
+    if (!p || !p->job || p->in_page || p->m.phys_w != w || p->m.phys_h != ht) {   /* changed meanwhile */
+        destroy(page);
+        if (p && p->in_page) return 1;
+        if (p) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return SP_ERROR_;
+    }
+    dc->surface = page;
+    print_set_vis(dc);
+    p->in_page = true;
+    return 1;
+}
+/* ends the page: encodes it into the job outside the lock, then asks the abort procedure */
+static int end_page(HDC h)
+{
+    gdi_print *p; gdi_bitmap *page; tt_page_metrics m;
+    {
+        gdi_guard g;
+        gdi_dc *dc;
+        if (!(p = print_dc(h, &dc))) return SP_ERROR_;
+        if (!p->job || !p->in_page || p->busy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+        page = dc->surface; dc->surface = p->idle;
+        p->in_page = false; p->busy = true; m = p->m;
+    }
+    bool ok = tt_print_job_page(p->job, (const uint32_t *)page->top, page->pitch / 4, page->w, page->h, m.dpi_x, m.dpi_y);
+    DWORD e = tt_get_last_error();
+    int (WINAPI *abort_proc)(HDC, int);
+    {
+        gdi_guard g;
+        destroy(page);
+        if (!print_unbusy(p)) return SP_ERROR_;
+        abort_proc = p->abort_proc;
+    }
+    if (!ok) { tt_set_last_error(e); return SP_ERROR_; }
+    if (abort_proc && !abort_proc(h, 0)) {   /* the program cancelled: the document is gone */
+        gdi_guard g;
+        if ((p = print_dc(h)) && p->job && !p->busy) { tt_print_job_abort(p->job); p->job = nullptr; }
+        return SP_APPABORT_;
+    }
+    return 1;
+}
+static WINAPI int tt_EndPage(HDC h) { return end_page(h); }
+static WINAPI int tt_EndDoc(HDC h)
+{
+    bool page;
+    {
+        gdi_guard g;
+        gdi_print *p = print_dc(h);
+        if (!p) return SP_ERROR_;
+        if (!p->job || p->busy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+        page = p->in_page;
+    }
+    if (page) { int r = end_page(h); if (r <= 0) return r; }   /* a page not ended yet is part of the document */
+    tt_print_job *j;
+    {
+        gdi_guard g;
+        gdi_print *p = print_dc(h);
+        if (!p || !p->job || p->busy) { if (p) tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+        j = p->job; p->job = nullptr;
+    }
+    return tt_print_job_end(j) ? 1 : SP_ERROR_;
+}
+static WINAPI int tt_AbortDoc(HDC h)
+{
+    gdi_guard g;
+    gdi_dc *dc;
+    gdi_print *p = print_dc(h, &dc);
+    if (!p) return SP_ERROR_;
+    if (!p->job || p->busy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
+    if (p->in_page) { destroy(dc->surface); dc->surface = p->idle; p->in_page = false; }
+    tt_print_job_abort(p->job);
+    p->job = nullptr;
+    return 1;
+}
+static WINAPI int tt_SetAbortProc(HDC h, void *fn)
+{
+    gdi_guard g;
+    gdi_print *p = print_dc(h);
+    if (!p) return SP_ERROR_;
+    p->abort_proc = (int (WINAPI *)(HDC, int))fn;
+    return 1;
+}
 static WINAPI BOOL tt_CancelDC(HDC h) { return gdi_get_dc(h) != nullptr; }
-static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out) { (void)h; (void)esc; (void)n; (void)in; (void)out; return 0; }
-static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, void *out) { (void)h; (void)esc; (void)n; (void)in; (void)on; (void)out; return 0; }
+/* the printer escapes of 16-bit GDI, on today's calls (Escape(STARTDOC) also starts the first page, NEWFRAME
+ * ends one and starts the next, ENDDOC ends the last); everything else: 0 (not implemented) */
+static bool print_escape_supported(int esc) { return (esc >= 1 && esc <= 2) || (esc >= 8 && esc <= 14); }
+static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out)
+{
+    tt_page_metrics m;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(h);
+        if (!dc || dc->kind != 6 || !dc->print) return 0;
+        m = dc->print->m;
+    }
+    switch (esc) {
+    case 8:   /* QUERYESCSUPPORT */
+        if (!in || n < 2) return 0;
+        return print_escape_supported(n >= 4 ? *(const int *)in : *(const WORD *)in) ? 1 : 0;
+    case 1: { int r = tt_EndPage(h); return r > 0 ? tt_StartPage(h) : r; }   /* NEWFRAME */
+    case 2: return tt_AbortDoc(h);                                            /* ABORTDOC */
+    case 9: return tt_SetAbortProc(h, (void *)in);                            /* SETABORTPROC */
+    case 10: {                                                                /* STARTDOC: in = the name (n characters), out = DOCINFOA or NULL */
+        std::string name = in && n > 0 ? std::string((const char *)in, strnlen((const char *)in, (size_t)n)) : std::string();
+        DOCINFOA_ di = { sizeof(DOCINFOA_), name.c_str(), out ? ((const DOCINFOA_ *)out)->lpszOutput : nullptr, nullptr, 0 };
+        int r = tt_StartDocA(h, &di);
+        if (r <= 0) return r;
+        int s = tt_StartPage(h);
+        return s > 0 ? r : s;
+    }
+    case 11: return tt_EndDoc(h);                                             /* ENDDOC (an open page is ended) */
+    case 12: if (!out) return 0; *(POINT *)out = { m.phys_w, m.phys_h }; return 1;   /* GETPHYSPAGESIZE */
+    case 13: if (!out) return 0; *(POINT *)out = { m.off_x, m.off_y }; return 1;     /* GETPRINTINGOFFSET */
+    case 14: if (!out) return 0; *(POINT *)out = { 0, 0 }; return 1;                 /* GETSCALINGFACTOR */
+    }
+    return 0;
+}
+static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, void *out)
+{
+    (void)on; (void)out;
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->kind != 6 || !dc->print) return 0;
+    if (esc == 8 && in && n >= 4) return print_escape_supported(*(const int *)in) ? 1 : 0;   /* QUERYESCSUPPORT */
+    return 0;
+}
 static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
 static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
 static WINAPI int tt_SetICMMode(HDC h, int m) { (void)h; return m == 1 ? 1 : 0; }

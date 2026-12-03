@@ -100,7 +100,7 @@ struct gdi_dcstate {
 };
 
 struct gdi_dc : gdi_obj {
-    int kind = 0;              /* 0 memory, 1 window, 2 screen, 3 information/printer, 4 enhanced metafile */
+    int kind = 0;              /* 0 memory, 1 window, 2 screen, 3 information, 4 enhanced metafile, 5 metafile, 6 printer */
     HWND hwnd = nullptr; bool whole_window = false;
     bool desktop = false;      /* a screen DC from GetDC(NULL): WindowFromDC gives the desktop window */
     int monitor = 0;           /* display DCs: the monitor whose caps they report (CreateDC("\\\\.\\DISPLAY2")) */
@@ -114,6 +114,7 @@ struct gdi_dc : gdi_obj {
     RECT dirty = {}; bool has_dirty = false;   /* window DCs: what changed, for presentation */
     pixman_region32_t *visrgn = nullptr;       /* window DCs: where they may draw (surface pixels), NULL: all of vis */
     struct gdi_mf *mf = nullptr;               /* metafile DCs: the recording (metafile.cpp) */
+    struct gdi_print *print = nullptr;         /* printer DCs and ICs: the printer, its page and job (gdi.cpp) */
 };
 
 /* ---- handles */

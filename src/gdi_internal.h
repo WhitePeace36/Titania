@@ -2,12 +2,27 @@
 #pragma once
 
 #include "gdi.h"
+#include "print.h"
 #include "xwindow.h"
 #include <math.h>
 #include <limits.h>
 #include <sys/mman.h>
 #include <algorithm>
 #include <limits.h>
+
+/* ---- printer DCs: the page is a 32 bpp bitmap of the whole sheet at the printer's resolution, made by
+ * StartPage and handed to the job (winspool.cpp) by EndPage; between pages drawing lands nowhere.
+ * Calls that run outside the GDI lock (the save dialog, encoding a page) mark the DC busy: a DeleteDC
+ * meanwhile leaves the gdi_print to them (orphan) */
+struct gdi_print {
+    tt_devmodew dm;
+    tt_page_metrics m;
+    tt_wstr printer;
+    tt_print_job *job = nullptr;
+    bool in_page = false, busy = false, orphan = false;
+    int (WINAPI *abort_proc)(HDC, int) = nullptr;
+    gdi_bitmap *idle = nullptr;   /* the DC's own 1x1 surface between pages: drawing there touches no shared bitmap */
+};
 
 namespace tt_gdi {
 typedef struct { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; } LOGPEN_;
@@ -66,6 +81,7 @@ void select_ref(HGDIOBJ h);
 extern HGDIOBJ stock[22];
 bool bitmap_size(long long w, long long h, int bpp, int *stride, size_t *size);
 void dc_free(gdi_dc *dc);
+void print_set_vis(gdi_dc *dc);
 gdi_dc *new_dc(int kind);
 gdi_region *region_copy(const gdi_region *r);
 long rnd(double v);

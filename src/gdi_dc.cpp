@@ -82,23 +82,41 @@ static int display_monitor(LPCWSTR s)
     }
     return -1;
 }
-static WINAPI HDC tt_CreateDCW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm)
+void tt_gdi::print_set_vis(gdi_dc *dc)
 {
-    (void)out; (void)dm;
-    if (display_name(driver) || (driver && display_name(device))) {
+    dc->origin = { dc->print->m.off_x, dc->print->m.off_y };
+    dc->vis = { 0, 0, dc->print->m.res_w, dc->print->m.res_h };
+}
+static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide)
+{
+    bool display = (!driver && !device) || (driver && display_name(driver)) || (device && display_name(device));
+    if (display) {
         /* a named display's DC reports that display's caps (resolution, VREFRESH) */
         int mon = display_monitor(device && display_name(device) ? device : driver);
         if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         return screen_dc(2, mon);
     }
-    tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */);   /* no printers */
-    return nullptr;
+    /* a printer: CreateDC("WINSPOOL", name, NULL, dm), CreateDC(NULL, name, ...) or CreateDC(name, NULL, ...) */
+    const WCHAR *name = device && *device ? device : driver;
+    tt_printer_desc pd;
+    gdi_print *p = new gdi_print();
+    if (!tt_printer_find(name, &pd) || !tt_printer_devmode(name, dm, wide, &p->dm)) { delete p; tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }
+    p->printer = pd.name;
+    tt_devmode_metrics(&p->dm, &p->m);
+    if (!(p->idle = new_bitmap(1, 1, 32))) { delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    gdi_guard g;
+    gdi_dc *dc = new_dc(6);
+    dc->print = p;
+    dc->surface = p->idle;
+    print_set_vis(dc);
+    return (HDC)gdi_add(dc);
 }
+static WINAPI HDC tt_CreateDCW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { (void)out; return create_dc(driver, device, dm, true); }
 static WINAPI HDC tt_CreateDCA(LPCSTR driver, LPCSTR device, LPCSTR out, const void *dm)
 {
     (void)out;
     tt::A16 a(driver), b(device);
-    return tt_CreateDCW(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, nullptr, dm);
+    return create_dc(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, dm, false);
 }
 static WINAPI HDC tt_CreateICW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { HDC h = tt_CreateDCW(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }
 static WINAPI HDC tt_CreateICA(LPCSTR driver, LPCSTR device, LPCSTR out, const void *dm) { HDC h = tt_CreateDCA(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }
@@ -110,6 +128,15 @@ void tt_gdi::dc_free(gdi_dc *dc)
     dc->saved.clear();
     if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
     if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface); }
+    if (gdi_print *p = dc->print) {   /* an unfinished document is cancelled */
+        if (dc->surface && dc->surface != default_bitmap && dc->surface != p->idle) destroy(dc->surface);   /* the page */
+        if (p->idle) destroy(p->idle);
+        p->idle = nullptr;
+        dc->surface = default_bitmap;
+        if (p->busy) p->orphan = true;
+        else { if (p->job) tt_print_job_abort(p->job); delete p; }
+        dc->print = nullptr;
+    }
     state_release(dc->s);
     destroy(dc);
 }
@@ -131,7 +158,35 @@ static WINAPI BOOL tt_DeleteDC(HDC h)
     dc_free(dc);
     return TRUE;
 }
-static WINAPI HDC tt_ResetDCW(HDC h, const void *dm) { (void)dm; return gdi_get_dc(h) ? h : nullptr; }
+/* a printer DC takes the new DEVMODE (the printer's defaults where it sets nothing) from the next page on;
+ * not during a page (NULL, as on Windows). The DEVMODE is resolved (CUPS) outside the GDI lock */
+static HDC reset_dc(HDC h, const void *dm, bool wide)
+{
+    tt_wstr printer;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(h);
+        if (!dc) return nullptr;
+        gdi_print *p = dc->print;
+        if (!p || !dm) return h;
+        if (p->in_page) return nullptr;
+        printer = p->printer;
+    }
+    tt_devmodew d;
+    if (!tt_printer_devmode(printer.c_str(), dm, wide, &d)) return nullptr;
+    tt_page_metrics m;
+    tt_devmode_metrics(&d, &m);
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->print) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }   /* deleted meanwhile */
+    gdi_print *p = dc->print;
+    if (p->in_page) return nullptr;   /* a page started meanwhile */
+    p->dm = d; p->m = m;
+    print_set_vis(dc);
+    return h;
+}
+static WINAPI HDC tt_ResetDCW(HDC h, const void *dm) { return reset_dc(h, dm, true); }
+static WINAPI HDC tt_ResetDCA(HDC h, const void *dm) { return reset_dc(h, dm, false); }
 
 static WINAPI int tt_SaveDC(HDC h)
 {
@@ -425,8 +480,35 @@ static WINAPI BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM
 }
 
 /* ---- device capabilities */
+static int print_caps(const gdi_print *p, int idx)
+{
+    const tt_page_metrics &m = p->m;
+    switch (idx) {
+    case 0: return 0x4000;                                 /* DRIVERVERSION */
+    case 2: return 2;                                      /* TECHNOLOGY: DT_RASPRINTER */
+    case 4: return (int)((m.res_w * 254LL / m.dpi_x + 5) / 10); case 6: return (int)((m.res_h * 254LL / m.dpi_y + 5) / 10);   /* HORZSIZE/VERTSIZE (mm) */
+    case 8: return m.res_w; case 10: return m.res_h;       /* HORZRES/VERTRES */
+    case 12: return m.color ? 24 : 1;                      /* BITSPIXEL */
+    case 14: return 1;                                     /* PLANES */
+    case 16: return -1; case 18: return -1; case 20: return 0; case 22: return 0;   /* NUMBRUSHES, NUMPENS, NUMMARKERS, NUMFONTS */
+    case 24: return m.color ? -1 : 2;                      /* NUMCOLORS */
+    case 26: return 0;                                     /* PDEVICESIZE */
+    case 28: return 0xFF; case 30: return 0x1FF; case 32: return 0xFF; case 34: return 0x7FFF; case 36: return 0x1;   /* CURVE/LINE/POLYGONAL/TEXT/CLIPCAPS */
+    case 38: return 0x2E99;                                /* RASTERCAPS: BITBLT, BITMAP64, GDI20_OUTPUT, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT, STRETCHDIB */
+    case 40: return m.dpi_y; case 42: return m.dpi_x; case 44: return (int)(sqrt((double)m.dpi_x * m.dpi_x + (double)m.dpi_y * m.dpi_y) + 0.5);   /* ASPECTX/Y/XY */
+    case 88: return m.dpi_x; case 90: return m.dpi_y;      /* LOGPIXELSX/Y */
+    case 104: case 106: return 0; case 108: return m.color ? 24 : 1;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
+    case 110: return m.phys_w; case 111: return m.phys_h;  /* PHYSICALWIDTH/HEIGHT */
+    case 112: return m.off_x; case 113: return m.off_y;    /* PHYSICALOFFSETX/Y */
+    case 114: case 115: return 0;                          /* SCALINGFACTORX/Y */
+    case 117: return m.res_h; case 118: return m.res_w;    /* DESKTOPVERTRES/HORZRES */
+    case 120: return 0x3;                                  /* SHADEBLENDCAPS */
+    }
+    return 0;
+}
 static int caps(gdi_dc *dc, int idx)
 {
+    if (dc && dc->print) return print_caps(dc->print, idx);
     tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
     int w = m->emu_w ? m->emu_w : m->logical_w, h = m->emu_h ? m->emu_h : m->logical_h;
     int bpp = m->emu_bpp ? m->emu_bpp : 32;   /* the emulated mode's depth (DirectDraw), this process only */
@@ -739,7 +821,7 @@ static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
 }
 
 TT_EXPORTS("gdi32", gdi32_core_dc, TT_X(CreateCompatibleDC), TT_X(CreateDCW), TT_X(CreateDCA), TT_X(CreateICW), TT_X(CreateICA), TT_X(DeleteDC),
-    TT_X(ResetDCW), TT_X(SaveDC), TT_X(RestoreDC), TT_X(GetTextColor), TT_X(SetTextColor), TT_X(GetBkColor), TT_X(SetBkColor), TT_X(GetDCBrushColor),
+    TT_X(ResetDCW), TT_X(ResetDCA), TT_X(SaveDC), TT_X(RestoreDC), TT_X(GetTextColor), TT_X(SetTextColor), TT_X(GetBkColor), TT_X(SetBkColor), TT_X(GetDCBrushColor),
     TT_X(SetDCBrushColor), TT_X(GetDCPenColor), TT_X(SetDCPenColor), TT_X(GetTextCharacterExtra), TT_X(SetTextCharacterExtra), TT_X(GetLayout),
     TT_X(SetLayout), TT_X(GetBkMode), TT_X(SetBkMode), TT_X(GetROP2), TT_X(SetROP2), TT_X(GetPolyFillMode), TT_X(SetPolyFillMode),
     TT_X(GetStretchBltMode), TT_X(SetStretchBltMode), TT_X(GetTextAlign), TT_X(SetTextAlign), TT_X(GetArcDirection), TT_X(SetArcDirection),
