@@ -329,9 +329,30 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
 }
 
 /* ------------------------------------------------------------------ dispatcher stack */
-/* Contexts at which a walk continues once it reaches a Titania (host) frame. */
+/* Contexts at which a walk continues once it reaches a Titania (host) frame. An entry pushed by RtlUnwindEx
+ * for the frame whose unwind handler is running is a tagged unwind_frame (bit 0; no extra TLS, static TLS is
+ * full) that also has that call's DISPATCHER_CONTEXT: an unwind that collides with it goes on from there, as
+ * Windows' handler for the RtlpExecuteHandlerForUnwind frame hands the original dispatcher context to the new
+ * unwind (ExceptionCollidedUnwind). */
 #define MAX_NEST 64
 static __thread CONTEXT *dstack[MAX_NEST];
+struct unwind_frame { CONTEXT ctx; DISPATCHER_CONTEXT *dc; };
+static_assert(alignof(CONTEXT) >= 2, "dstack tags bit 0");
+static inline CONTEXT *dstack_ctx(int i) { return (CONTEXT *)((uintptr_t)dstack[i] & ~(uintptr_t)1); }
+static inline DISPATCHER_CONTEXT *dstack_dc(int i)
+{
+    return ((uintptr_t)dstack[i] & 1) ? ((unwind_frame *)dstack_ctx(i))->dc : NULL;
+}
+/* A walk that reached a running unwind's frame through the dispatcher stack (an exception raised by a termination
+ * handler) goes on in that frame from the unwind's scope index, with its handler and data: phase 1 searches only
+ * the scopes the unwind has not passed (RtlDispatchException), phase 2 runs only those it has not run. */
+static bool take_collided(DISPATCHER_CONTEXT *dc, DISPATCHER_CONTEXT *collided)
+{
+    if (!collided || collided->EstablisherFrame != dc->EstablisherFrame || collided->ControlPc != dc->ControlPc) return false;
+    dc->ScopeIndex = collided->ScopeIndex;
+    dc->LanguageHandler = collided->LanguageHandler; dc->HandlerData = collided->HandlerData;
+    return true;
+}
 static __thread int ddepth;
 
 /* RtlRestoreContext. A consolidated unwind (STATUS_UNWIND_CONSOLIDATE, how MSVC's x64 C++ runtime
@@ -544,7 +565,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
-            if (level > g->ddepth) { ctx = *dstack[--level]; continue; }
+            if (level > g->ddepth) { --level; ctx = *dstack_ctx(level); continue; }   /* entries may carry the unwind tag (bit 0) */
             break;
         }
         if (!stack_ok(dc.EstablisherFrame)) break;
@@ -657,16 +678,19 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     CONTEXT raise_ctx = *orig;
     if (ddepth < MAX_NEST) dstack[ddepth++] = &raise_ctx;
     CONTEXT ctx = *orig, next;
+    DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
     for (;;) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
         if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
             if (seh_guard *g = guard_for(rec, orig, ctx.Rsp, level, region.count)) guard_catch(g, rec, orig, start);   /* a builtin's tt_seh_guard */
-            if (level > 0) { ctx = *dstack[--level]; continue; }   /* nested raise inside a handler */
+            if (level > 0) { --level; ctx = *dstack_ctx(level); collided = dstack_dc(level); continue; }   /* nested raise inside a handler */
             break;
         }
         if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        take_collided(&dc, collided);
+        collided = NULL;
         if (dc.LanguageHandler) {
             dc.ContextRecord = &ctx;
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, orig, &dc);
@@ -718,13 +742,14 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
     if (end_frame) { tt_thread *t = tt_current(); if (t->sock_pins) tt_sock_unwound(t, (uintptr_t)end_frame); }   /* Winsock calls below the target end */
     *context = *captured;
     int level = ddepth;
+    DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */
     for (;;) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
         if (tt_debug > 1) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
         if (!ok_) {
-            if (level > 0) { *context = *dstack[--level]; continue; }
+            if (level > 0) { --level; *context = *dstack_ctx(level); collided = dstack_dc(level); continue; }
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
@@ -736,14 +761,17 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             tt_log("RtlUnwindEx: walked past target frame (%#llx > %p)\n", (unsigned long long)dc.EstablisherFrame, end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
+        /* collided unwind: the target stays this unwind's */
+        if (take_collided(&dc, collided)) rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+        collided = NULL;
         if (dc.LanguageHandler) {
             if (dc.EstablisherFrame == (DWORD64)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
             dc.TargetIp = (DWORD64)target_ip;
             dc.ContextRecord = context;
             dc.HistoryTable = history;
-            CONTEXT frame_ctx = *context;   /* resume point for a collided unwind */
+            unwind_frame frame = { *context, &dc };   /* resume point for a collided unwind */
             ddepth = level;
-            if (ddepth < MAX_NEST) dstack[ddepth++] = &frame_ctx;
+            if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, context, &dc);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
