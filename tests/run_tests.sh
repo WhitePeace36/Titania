@@ -582,7 +582,7 @@ fi
 #@ authenticode
 # avrt (MMCSS): no rtkit/portal reachable, then against a fake rtkit/portal with no realtime/nice limits of
 # its own (prlimit), so every request goes over D-Bus; the RLIMIT_RTTIME demotion needs RLIMIT_RTPRIO > 0
-run "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks; Linux scheduling within this process's limits)" "AVRT OK" \
+run "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks, thread ordering groups; Linux scheduling within this process's limits)" "AVRT OK" \
     env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania avrt.exe
 if command -v dbus-run-session >/dev/null && command -v prlimit >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
     for m in rtkit portal refuse; do
@@ -636,7 +636,7 @@ run "audio: a PipeWire server that never answers -> null endpoint within the 2 s
     case "$out" in *"does not answer; using the null endpoint"*"AUDIO OK"*) [ $extra -lt 3500 ] && echo "HUNG SERVER OK" ;; esac' sh "$HUNG/sock"
 kill $HUNGP 2>/dev/null; wait $HUNGP 2>/dev/null; rm -rf "$HUNG"
 run "audio: TITANIA_AUDIO=null -> null endpoint without connecting" "AUDIO OK" env TITANIA_AUDIO=null PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe
-run "mmdevapi (ActivateAudioInterfaceAsync, DllGetClassObject; MediaDevice ids, selectors, events)" "MMDEVAPI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mmdevapi.exe
+run "mmdevapi (ActivateAudioInterfaceAsync, DllGetClassObject, IMMDeviceActivator, winmm driver entry points; ksuser; MediaDevice ids, selectors, events)" "MMDEVAPI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mmdevapi.exe
 # the default source changes only on the private server: the desktop's default device is never touched
 if [ -n "$PW_DIR" ] && command -v wpctl >/dev/null && command -v pw-cli >/dev/null; then
     run "mmdevapi: DefaultAudioCaptureDeviceChanged follows the server's default source" "MMDEVAPI DEFCHANGE OK" env TITANIA_STRICT=1 PIPEWIRE_REMOTE="$PW_DIR/pipewire-0" sh ../../tests/audio_default.sh ../titania mmdevapi.exe defchange

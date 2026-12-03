@@ -621,6 +621,140 @@ static void fill700(BYTE *p, UINT32 frames, const WAVEFORMATEX *wf)
         for (int c = 0; c < wf->nChannels; c++) ((float *)p)[i * wf->nChannels + c] = s;
     }
 }
+
+/* IAudioAmbisonicsControl: an AUDCLNT_STREAMOPTIONS_AMBISONICS stream; on a real (stereo) endpoint
+ * the first-order field is decoded to the speakers and SetRotation turns it */
+static IAudioClient2 *amb_client(IMMDevice *dev, int options, int channels, HRESULT *init_hr)
+{
+    IAudioClient2 *c = NULL;
+    IMMDevice_Activate(dev, &IID_IAudioClient2, CLSCTX_ALL, NULL, (void **)&c);
+    if (!c) return NULL;
+    AudioClientProperties props = { sizeof props, FALSE, AudioCategory_GameMedia, options };
+    IAudioClient2_SetClientProperties(c, &props);
+    WAVEFORMATEXTENSIBLE wf; memset(&wf, 0, sizeof wf);
+    wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE; wf.Format.nChannels = channels; wf.Format.nSamplesPerSec = 48000;
+    wf.Format.wBitsPerSample = 32; wf.Format.nBlockAlign = 4 * channels; wf.Format.nAvgBytesPerSec = 48000 * 4 * channels;
+    wf.Format.cbSize = 22; wf.Samples.wValidBitsPerSample = 32; wf.dwChannelMask = 0; static const GUID flt = { 3, 0, 0x10, { 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71 } }; wf.SubFormat = flt;
+    *init_hr = IAudioClient2_Initialize(c, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &wf.Format, NULL);
+    return c;
+}
+static void amb_fill(BYTE *p, UINT32 frames)
+{
+    for (UINT32 i = 0; i < frames; i++) {   /* a 700 Hz source on the left: W and Y (ACN 0, 1) */
+        float s = (float)(0.4 * sin(phase)); phase += 2 * M_PI * 700.0 / 48000;
+        float *f = (float *)p + i * 4;
+        f[0] = s; f[1] = s; f[2] = 0; f[3] = 0;
+    }
+}
+/* left and right rms of 0.4 s of the endpoint's loopback while the field plays */
+static void amb_measure(IMMDevice *dev, IAudioClient2 *c, double *l, double *r)
+{
+    *l = *r = 0;
+    IAudioClient *lac = NULL; IAudioRenderClient *rc = NULL; IAudioCaptureClient *cc = NULL;
+    IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&lac);
+    WAVEFORMATEX *mix = NULL; IAudioClient_GetMixFormat(lac, &mix);
+    IAudioClient_Initialize(lac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, mix, NULL);
+    IAudioClient_GetService(lac, &IID_IAudioCaptureClient, (void **)&cc);
+    IAudioClient2_GetService(c, &IID_IAudioRenderClient, (void **)&rc);
+    int ch = mix->nChannels, max = mix->nSamplesPerSec * 2, got = 0;
+    float *buf = calloc((size_t)max * ch, sizeof(float));
+    UINT64 expect = (UINT64)-1;
+    BYTE *p;
+    phase = 0;
+    if (rc && cc && IAudioRenderClient_GetBuffer(rc, 4800, &p) == S_OK) { amb_fill(p, 4800); IAudioRenderClient_ReleaseBuffer(rc, 4800, 0); }
+    IAudioClient2_Start(c); IAudioClient_Start(lac);
+    for (DWORD t0 = GetTickCount(); rc && cc && GetTickCount() - t0 < 900;) {
+        Sleep(10);
+        UINT32 pad; IAudioClient2_GetCurrentPadding(c, &pad);
+        if (pad < 4800 && IAudioRenderClient_GetBuffer(rc, 4800 - pad, &p) == S_OK) { amb_fill(p, 4800 - pad); IAudioRenderClient_ReleaseBuffer(rc, 4800 - pad, 0); }
+        got += read_packets(cc, buf + (size_t)got * ch, max - got, ch, 0, &expect);
+    }
+    IAudioClient2_Stop(c); IAudioClient_Stop(lac);
+    int w = mix->nSamplesPerSec * 2 / 5;   /* the last 0.4 s: the server's latency is behind us */
+    if (got > w && ch >= 2) { *l = rms(buf + (size_t)(got - w) * ch, w, ch); *r = rms(buf + (size_t)(got - w) * ch + 1, w, ch); }
+    free(buf); CoTaskMemFree(mix);
+    if (rc) IAudioRenderClient_Release(rc);
+    if (cc) IAudioCaptureClient_Release(cc);
+    IAudioClient_Release(lac);
+}
+#ifndef AMBISONICS_PARAM_VERSION_1
+#define AMBISONICS_PARAM_VERSION_1 1
+#endif
+static void test_ambisonics(IMMDevice *dev, int real)
+{
+    HRESULT hr = E_FAIL;
+    IAudioAmbisonicsControl *amb = (void *)1;
+    IAudioClient2 *c = NULL;
+    IMMDevice_Activate(dev, &IID_IAudioClient2, CLSCTX_ALL, NULL, (void **)&c);
+    if (!c) { CHECK(0, "IAudioClient2"); return; }
+    CHECK(IAudioClient2_GetService(c, &IID_IAudioAmbisonicsControl, (void **)&amb) == AUDCLNT_E_NOT_INITIALIZED && !amb, "ambisonics: before Initialize");
+    IAudioClient2_Release(c);
+    c = amb_client(dev, AUDCLNT_STREAMOPTIONS_NONE, 4, &hr);   /* no ambisonics option: no control */
+    amb = (void *)1;
+    CHECK(hr == S_OK && IAudioClient2_GetService(c, &IID_IAudioAmbisonicsControl, (void **)&amb) == E_NOINTERFACE && !amb, "ambisonics: plain stream -> E_NOINTERFACE");
+    IAudioClient2_Release(c);
+    /* an ambisonics stream that is no 1st-3rd order sound field fails Initialize (review 213 L5: it
+     * was played as a plain multichannel stream) */
+    static const int bad_ch[] = { 1, 2, 5, 8 };
+    for (int i = 0; i < 4; i++) {
+        hr = E_FAIL;
+        c = amb_client(dev, AUDCLNT_STREAMOPTIONS_AMBISONICS, bad_ch[i], &hr);
+        amb = (void *)1;
+        CHECK(hr == AUDCLNT_E_UNSUPPORTED_FORMAT, "ambisonics with %d channels -> AUDCLNT_E_UNSUPPORTED_FORMAT (%08lx)", bad_ch[i], hr);
+        if (c) {
+            CHECK(IAudioClient2_GetService(c, &IID_IAudioAmbisonicsControl, (void **)&amb) == AUDCLNT_E_NOT_INITIALIZED && !amb, "ambisonics: failed Initialize, no control");
+            IAudioClient2_Release(c);
+        }
+    }
+    c = amb_client(dev, AUDCLNT_STREAMOPTIONS_AMBISONICS, 4, &hr);
+    amb = NULL;
+    CHECK(hr == S_OK && IAudioClient2_GetService(c, &IID_IAudioAmbisonicsControl, (void **)&amb) == S_OK && amb, "ambisonics: GetService (Initialize %08lx)", hr);
+    if (!amb) { IAudioClient2_Release(c); return; }
+    UINT32 map[16] = { 0, 1, 2, 3 }, dup[4] = { 0, 1, 1, 3 }, big[4] = { 0, 1, 2, 4 }, swap[4] = { 0, 3, 2, 1 };
+    AMBISONICS_PARAMS ap = { sizeof ap, AMBISONICS_PARAM_VERSION_1, AMBISONICS_TYPE_FULL3D, AMBISONICS_CHANNEL_ORDERING_ACN, AMBISONICS_NORMALIZATION_SN3D, 1, 4, map }, bad;
+    CHECK(IAudioAmbisonicsControl_SetData(amb, NULL, sizeof ap) == E_POINTER, "SetData(NULL)");
+    CHECK(IAudioAmbisonicsControl_SetData(amb, &ap, sizeof ap - 1) == E_INVALIDARG, "SetData: wrong size");
+    bad = ap; bad.u32Size = 8; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: wrong u32Size");
+    bad = ap; bad.u32Version = 2; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: unknown version");
+    bad = ap; bad.u32Type = 1; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: unknown type");
+    bad = ap; bad.u32ChannelOrdering = 1; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: unknown ordering");
+    bad = ap; bad.u32Normalization = 2; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: unknown normalization");
+    bad = ap; bad.u32NumChannels = 5; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: 5 channels for order 1");
+    bad = ap; bad.u32Order = 2; bad.u32NumChannels = 9; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: order 2 on a 4-channel stream");
+    bad = ap; bad.u32Order = 0; bad.u32NumChannels = 1; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: order 0");
+    bad = ap; bad.pu32ChannelMap = dup; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: an ACN index twice");
+    bad = ap; bad.pu32ChannelMap = big; CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == E_INVALIDARG, "SetData: ACN index out of range");
+    bad = ap; bad.u32Normalization = AMBISONICS_NORMALIZATION_N3D; bad.pu32ChannelMap = swap;
+    CHECK(IAudioAmbisonicsControl_SetData(amb, &bad, sizeof bad) == S_OK, "SetData: N3D, X and Y swapped");
+    CHECK(IAudioAmbisonicsControl_SetData(amb, &ap, sizeof ap) == S_OK, "SetData: SN3D, ACN order");
+    BOOL ht = 7;
+    CHECK(IAudioAmbisonicsControl_GetHeadTracking(amb, NULL) == E_POINTER, "GetHeadTracking(NULL)");
+    CHECK(IAudioAmbisonicsControl_GetHeadTracking(amb, &ht) == S_OK && ht == FALSE, "head tracking off at first");
+    CHECK(IAudioAmbisonicsControl_SetHeadTracking(amb, 5) == S_OK && IAudioAmbisonicsControl_GetHeadTracking(amb, &ht) == S_OK && ht == TRUE, "head tracking on");
+    CHECK(IAudioAmbisonicsControl_SetHeadTracking(amb, FALSE) == S_OK && IAudioAmbisonicsControl_GetHeadTracking(amb, &ht) == S_OK && ht == FALSE, "head tracking off");
+    CHECK(IAudioAmbisonicsControl_SetRotation(amb, 0, 0, 0, 0) == E_INVALIDARG, "SetRotation: no rotation in a zero quaternion");
+    CHECK(IAudioAmbisonicsControl_SetRotation(amb, NAN, 0, 0, 1) == E_INVALIDARG, "SetRotation: NaN");
+    CHECK(IAudioAmbisonicsControl_SetRotation(amb, 0, 0, 0, 2) == S_OK, "SetRotation: identity (not normalized)");
+    IUnknown *u = NULL;
+    CHECK(IAudioAmbisonicsControl_QueryInterface(amb, &IID_IAudioRenderClient, (void **)&u) == E_NOINTERFACE, "the control is its own object");
+    if (real) {
+        WAVEFORMATEX *mix = NULL; IAudioClient2_GetMixFormat(c, &mix);
+        if (mix && mix->nChannels == 2) {
+            double l, r, l2, r2;
+            amb_measure(dev, c, &l, &r);
+            printf("ambisonics: a source on the left -> L %.3f R %.3f\n", l, r);
+            CHECK(l > 0.1 && l > 2 * r, "ambisonics decoded: the left source is louder on the left (L %.3f R %.3f)", l, r);
+            CHECK(IAudioAmbisonicsControl_SetRotation(amb, 0, 0, 1, 0) == S_OK, "SetRotation: half a turn about the vertical");
+            amb_measure(dev, c, &l2, &r2);
+            printf("ambisonics: turned half way -> L %.3f R %.3f\n", l2, r2);
+            CHECK(r2 > 0.1 && r2 > 2 * l2, "ambisonics rotated: the source is now on the right (L %.3f R %.3f)", l2, r2);
+        } else printf("ambisonics: endpoint has %d channels, decode not measured\n", mix ? mix->nChannels : 0);
+        CoTaskMemFree(mix);
+    }
+    IAudioAmbisonicsControl_Release(amb);
+    IAudioClient2_Release(c);
+}
+
 static void test_loopback(IMMDevice *dev, int real)
 {
     IAudioClient *rac = NULL, *lac = NULL;
@@ -1171,6 +1305,7 @@ int main(int argc, char **argv) {
     test_sessions(dev);
     test_conformance(dev);
     test_loopback(dev, !null_mode);
+    test_ambisonics(dev, !null_mode);
     test_capture(en);
     test_meter(dev, tmic);
 

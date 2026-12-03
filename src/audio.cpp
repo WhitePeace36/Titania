@@ -88,6 +88,8 @@ TT_GUID(IID_IAudioClient3, 0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C, 0x1A, 0x2B, 0x7A, 0
 TT_GUID(IID_IAudioRenderClient, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
 TT_GUID(IID_IAudioCaptureClient, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
 TT_GUID(IID_IAudioClock, 0xCD63314F, 0x3FBA, 0x4A1B, 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7);
+TT_GUID(IID_IAudioAmbisonicsControl, 0x28724C91, 0xDF35, 0x4856, 0x9F, 0x76, 0xD6, 0xA2, 0x64, 0x13, 0xF3, 0xDF);
+TT_GUID(IID_IMMDeviceActivator, 0x3B0D0EA4, 0xD0A9, 0x4B0E, 0x93, 0x5B, 0x09, 0x51, 0x67, 0x46, 0xFA, 0xC0);
 TT_GUID(IID_IAudioClockAdjustment, 0xF6E4C0A0, 0x46D9, 0x4FB8, 0xBE, 0x21, 0x57, 0xA3, 0xEF, 0x2B, 0x62, 0x6C);
 TT_GUID(IID_IAudioClock2, 0x6F49FF73, 0x6727, 0x49AC, 0xA0, 0x08, 0xD9, 0x8C, 0xF5, 0xE7, 0x00, 0x48);
 TT_GUID(IID_ISimpleAudioVolume, 0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8);
@@ -600,6 +602,15 @@ struct IAudioClock : tt::IUnknown {
     virtual HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) = 0;
     virtual HRESULT WINAPI GetCharacteristics(DWORD *c) = 0;
 };
+struct IAudioAmbisonicsControl : tt::IUnknown {
+    virtual HRESULT WINAPI SetData(const void *params, UINT32 size) = 0;
+    virtual HRESULT WINAPI SetHeadTracking(BOOL on) = 0;
+    virtual HRESULT WINAPI GetHeadTracking(BOOL *on) = 0;
+    virtual HRESULT WINAPI SetRotation(float x, float y, float z, float w) = 0;
+};
+struct IMMDeviceActivator : tt::IUnknown {
+    virtual HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) = 0;
+};
 struct IAudioClockAdjustment : tt::IUnknown {
     virtual HRESULT WINAPI SetSampleRate(float rate) = 0;
 };
@@ -929,6 +940,8 @@ public:
         const ACP *p = (const ACP *)props;
         if (p->cbSize != 12 && p->cbSize != sizeof(ACP)) return E_INVALIDARG;
         if (p->bIsOffload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
+        tt::ScopedLock l(lock_);
+        options_ = p->cbSize == sizeof(ACP) ? p->Options : 0;   /* read by Initialize */
         return S_OK;
     }
     HRESULT WINAPI GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
@@ -1098,6 +1111,16 @@ private:
         shared_ = mode == AUDCLNT_SHAREMODE_SHARED;
         event_mode_ = flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         rate_adjust_ = (flags & AUDCLNT_STREAMFLAGS_RATEADJUST) && shared_ && !capture_;
+        /* AUDCLNT_STREAMOPTIONS_AMBISONICS: a float stream of a full 1st-3rd order sound field,
+         * decoded to the endpoint's speakers here. Anything else (not float 4/9/16 channels, exclusive,
+         * capture) is refused rather than played as a plain multichannel stream (review 213 L5). */
+        if (options_ & 4) {
+            if (capture_ || !shared_ || fmt_.fmt != tt_audio_be::FMT_F32 ||
+                (fmt_.channels != 4 && fmt_.channels != 9 && fmt_.channels != 16))
+                return AUDCLNT_E_UNSUPPORTED_FORMAT;
+            amb_ = true;
+        }
+        if (amb_) for (unsigned i = 0; i < 16; i++) amb_map_[i] = i;
         if (shared_) {
             if (!explicit_period) period = DEF_PERIOD;
             if (dur < 3 * period) dur = 3 * period;
@@ -1151,7 +1174,12 @@ private:
 
     void open_stream()
     {
-        stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, fmt_, period_frames_, app_name());
+        Format f = fmt_;
+        if (amb_) {   /* the server gets the decoded speaker feeds */
+            f.channels = dev_->channels; f.mask = dev_->mask; f.block = 4 * f.channels;
+            amb_ch_ = f.channels; amb_mask_ = f.mask;
+        }
+        stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, f, period_frames_, app_name());
         if (!stream_) tt_log("audio: could not open a server stream; this stream runs on the null endpoint\n");
     }
     void cork(bool c) { if (stream_) stream_->set_active(!c); }
@@ -1247,7 +1275,7 @@ private:
                 memcpy(dst, ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
                 memcpy(dst + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
                 apply_volume(dst, n);
-                stream_->write(dst, n);
+                out_write(dst, n);
                 written_ += n;
             }
             if (n) { float pk[32] = {}; measure_peaks(staging2_.data(), n, pk); store_peaks(pk); }   /* the server takes quanta, not every period */
@@ -1324,7 +1352,7 @@ private:
             }
             apply_volume(staging2_.data(), n);
             measure_peaks(staging2_.data(), n, pk);
-            if (stream_) { stream_->write(staging2_.data(), n); written_ += n; }
+            if (stream_) { out_write(staging2_.data(), n); written_ += n; }
             double end = phase_ + n * ratio_;
             UINT32 adv = (UINT32)end;
             phase_ = end - adv;
@@ -1459,6 +1487,54 @@ private:
     tt_audio_be::Stream *stream_ = nullptr;
     std::vector<BYTE> staging2_;   /* period-thread scratch: never the buffer handed to the application */
     Session *session_ = nullptr;
+
+public:
+    /* ambisonics (IAudioAmbisonicsControl; lock_ held) */
+    bool amb_ = false, amb_n3d_ = false;
+    BOOL amb_head_ = FALSE;
+    int options_ = 0;
+    unsigned amb_ch_ = 0;
+    DWORD amb_mask_ = 0;
+    UINT32 amb_map_[16];          /* stream channel -> ACN index */
+    float amb_rot_[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };   /* the listener's rotation, applied to the field */
+    std::vector<float> amb_out_;
+private:
+    /* the stream's frames to the server: as they are, or a sound field decoded to the speakers.
+     * First-order decode with one virtual cardioid per speaker, pointed at its direction (ACN: W,
+     * Y, Z, X; SN3D, N3D scaled down by sqrt(3)); higher orders contribute their first order. */
+    void out_write(const BYTE *p, UINT32 n)
+    {
+        if (!amb_ || !amb_ch_) { stream_->write(p, n); return; }
+        static const float az_of[18] = { 30, -30, 0, 0, 110, -110, 15, -15, 180, 90, -90, 0, 30, 0, -30, 110, 180, -110 };
+        static const float el_of[18] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 45, 45, 45, 45, 45, 45 };
+        float gw[32], gx[32], gy[32], gz[32];
+        unsigned oc = amb_ch_;
+        int bits[32], nb = 0;
+        for (int b = 0; b < 18 && nb < (int)oc; b++) if (amb_mask_ & (1u << b)) bits[nb++] = b;
+        for (unsigned c = 0; c < oc; c++) {
+            if (c >= (unsigned)nb || bits[c] == 3 /* LFE */) { gw[c] = gx[c] = gy[c] = gz[c] = 0; continue; }
+            float az = az_of[bits[c]] * (float)M_PI / 180, el = el_of[bits[c]] * (float)M_PI / 180;
+            float dx = cosf(az) * cosf(el), dy = sinf(az) * cosf(el), dz = sinf(el);
+            /* the speaker's direction in the field's frame: the rotation's transpose */
+            float rx = amb_rot_[0] * dx + amb_rot_[3] * dy + amb_rot_[6] * dz;
+            float ry = amb_rot_[1] * dx + amb_rot_[4] * dy + amb_rot_[7] * dz;
+            float rz = amb_rot_[2] * dx + amb_rot_[5] * dy + amb_rot_[8] * dz;
+            float k = amb_n3d_ ? 0.57735027f : 1.0f;
+            gw[c] = 0.5f; gx[c] = 0.5f * k * rx; gy[c] = 0.5f * k * ry; gz[c] = 0.5f * k * rz;
+        }
+        int iw = -1, ix = -1, iy = -1, iz = -1;   /* stream channels of ACN 0..3 */
+        for (unsigned i = 0; i < fmt_.channels; i++) {
+            if (amb_map_[i] == 0) iw = (int)i; else if (amb_map_[i] == 1) iy = (int)i;
+            else if (amb_map_[i] == 2) iz = (int)i; else if (amb_map_[i] == 3) ix = (int)i;
+        }
+        amb_out_.resize((size_t)n * oc);
+        const float *in = (const float *)p;
+        for (UINT32 f = 0; f < n; f++, in += fmt_.channels) {
+            float w = iw >= 0 ? in[iw] : 0, x = ix >= 0 ? in[ix] : 0, y = iy >= 0 ? in[iy] : 0, z = iz >= 0 ? in[iz] : 0;
+            for (unsigned c = 0; c < oc; c++) amb_out_[(size_t)f * oc + c] = gw[c] * w + gx[c] * x + gy[c] * y + gz[c] * z;
+        }
+        stream_->write(amb_out_.data(), n);
+    }
 };
 
 /* service objects keep their client alive */
@@ -1787,6 +1863,55 @@ private:
     }
 };
 
+/* IAudioAmbisonicsControl: the sound field's layout and the listener's rotation for a stream
+ * initialized with AUDCLNT_STREAMOPTIONS_AMBISONICS. No head tracker exists: the setting is kept. */
+class AmbisonicsControl final : public Service<AmbisonicsControl, IAudioAmbisonicsControl> {
+public:
+    using Service::Service;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioAmbisonicsControl }); }
+    HRESULT WINAPI SetData(const void *params, UINT32 size) override
+    {
+        struct P { UINT32 size, version, type, ordering, normalization, order, channels; UINT32 *map; };
+        if (!params) return E_POINTER;
+        const P *p = (const P *)params;
+        if (size != sizeof(P) || p->size != sizeof(P) || p->version != 1 /* AMBISONICS_PARAM_VERSION_1 */) return E_INVALIDARG;
+        if (p->type != 0 /* FULL3D */ || p->ordering != 0 /* ACN */ || p->normalization > 1 /* SN3D, N3D */) return E_INVALIDARG;
+        if (p->order < 1 || p->order > 3 || p->channels != (p->order + 1) * (p->order + 1)) return E_INVALIDARG;
+        tt::ScopedLock l(c_->lock_);
+        if (p->channels != c_->channels()) return E_INVALIDARG;   /* the stream's channels are the field's */
+        UINT32 map[16];
+        for (UINT32 i = 0; i < p->channels; i++) {
+            map[i] = p->map ? p->map[i] : i;
+            if (map[i] >= p->channels) return E_INVALIDARG;
+            for (UINT32 j = 0; j < i; j++) if (map[j] == map[i]) return E_INVALIDARG;   /* each ACN index once */
+        }
+        memcpy(c_->amb_map_, map, p->channels * sizeof *map);
+        c_->amb_n3d_ = p->normalization == 1;
+        return S_OK;
+    }
+    HRESULT WINAPI SetHeadTracking(BOOL on) override { tt::ScopedLock l(c_->lock_); c_->amb_head_ = on ? TRUE : FALSE; return S_OK; }
+    HRESULT WINAPI GetHeadTracking(BOOL *on) override
+    {
+        if (!on) return E_POINTER;
+        tt::ScopedLock l(c_->lock_);
+        *on = c_->amb_head_;
+        return S_OK;
+    }
+    /* a quaternion (x, y, z, w); normalized here, one of length zero or not finite is refused */
+    HRESULT WINAPI SetRotation(float x, float y, float z, float w) override
+    {
+        double n = sqrt((double)x * x + (double)y * y + (double)z * z + (double)w * w);
+        if (!(n > 1e-6) || !isfinite(n)) return E_INVALIDARG;
+        double a = x / n, b = y / n, c = z / n, d = w / n;
+        float r[9] = { (float)(1 - 2 * (b * b + c * c)), (float)(2 * (a * b - c * d)), (float)(2 * (a * c + b * d)),
+                       (float)(2 * (a * b + c * d)), (float)(1 - 2 * (a * a + c * c)), (float)(2 * (b * c - a * d)),
+                       (float)(2 * (a * c - b * d)), (float)(2 * (b * c + a * d)), (float)(1 - 2 * (a * a + b * b)) };
+        tt::ScopedLock l(c_->lock_);
+        memcpy(c_->amb_rot_, r, sizeof r);
+        return S_OK;
+    }
+};
+
 HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -1807,6 +1932,10 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         return S_OK;
     }
     else if (iid == IID_IAudioStreamVolume) s = new StreamVolume(this);
+    else if (iid == IID_IAudioAmbisonicsControl) {   /* only for an ambisonics stream */
+        if (!amb_) return E_NOINTERFACE;
+        s = new AmbisonicsControl(this);
+    }
     else if (iid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
         tt::ScopedLock l(lock_);
         if (session_ctl_) session_ctl_->AddRef();
@@ -2173,6 +2302,31 @@ public:
     HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = flow_; return S_OK; }
 };
 
+/* IMMDeviceActivator: activates an interface on the endpoint it is given (what IMMDevice::Activate
+ * hands to the activator registered for the interface). On Windows these are mmdevapi's internal
+ * per-interface objects with no documented way to obtain them; here the endpoint hands one out as a
+ * tear-off, like IMMEndpoint: IUnknown and the device's other interfaces answer from the device, so
+ * QI stays symmetric and the COM identity is the device's. */
+class Activator final : public tt::Com<Activator, IMMDeviceActivator> {
+    tt::IUnknown *dev_;
+public:
+    explicit Activator(tt::IUnknown *d) : dev_(d) { dev_->AddRef(); }
+    ~Activator() { dev_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IMMDeviceActivator) { AddRef(); *out = this; return S_OK; }
+        return dev_->QueryInterface(iid, out);
+    }
+    HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!dev) return E_POINTER;
+        return dev->Activate(iid, 0x17 /* CLSCTX_ALL */, params, out);
+    }
+};
+
 class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
     Device *d_;
     bool follow_default_;
@@ -2181,6 +2335,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (out && iid == IID_IMMEndpoint) { *out = static_cast<IMMEndpoint *>(new Endpoint(this, d_->flow)); return S_OK; }
+        if (out && iid == IID_IMMDeviceActivator) { *out = static_cast<IMMDeviceActivator *>(new Activator(this)); return S_OK; }
         return qi(iid, out, { &IID_IMMDevice });
     }
     HRESULT WINAPI Activate(const GUID &iid, DWORD, PROPVARIANT *, void **out) override
