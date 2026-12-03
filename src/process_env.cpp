@@ -640,6 +640,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     tt_env_set("SystemRoot", "C:\\windows"); tt_env_set("windir", "C:\\windows"); tt_env_set("SystemDrive", "C:");
     tt_env_set("PATH", "C:\\windows\\system32;C:\\windows");
     tt_env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    tt_env_set("ComSpec", "C:\\windows\\system32\\cmd.exe");
     tt_env_set("OS", "Windows_NT");
     snprintf(buf, sizeof buf, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
     wow64_environment();

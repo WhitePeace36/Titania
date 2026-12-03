@@ -646,6 +646,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     std::string exe;
     if (app ? !find_exe(W(app), exe) : !program_from_cmdline(cmd, exe)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     { extern void tt_registry_save(void); tt_registry_save(); }   /* the child reads the registry as it is now */
+    /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
+    if (exe.size() > 4 && (!strcasecmp(exe.c_str() + exe.size() - 4, ".bat") || !strcasecmp(exe.c_str() + exe.size() - 4, ".cmd")) && !is_pe(exe)) {
+        exe = std::string(tt_prefix) + (TT_64 ? "/drive_c/windows/system32/cmd.exe" : "/drive_c/windows/SysWOW64/cmd.exe");
+        cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + cmd + u"\"";
+    }
     if (!is_pe(exe)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
     std::string cwd;
     if (dir) {
