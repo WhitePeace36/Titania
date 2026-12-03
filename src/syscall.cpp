@@ -59,6 +59,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -237,8 +238,12 @@ __attribute__((visibility("hidden"))) __thread uint8_t tt_sud_selector __attribu
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume[SUD_NEST] __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t *tt_sud_sp __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume32 __attribute__((tls_model("local-exec")));
+/* the host code's stack pointer at the system call of each slot (and of the int 0x80 form's, 0 when none): a longjmp
+ * of a host signal handler leaves the window only when it goes above it (sud_longjmp_leave) */
+static __thread uintptr_t tt_sud_rsp[SUD_NEST] __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_rsp32 __attribute__((tls_model("local-exec")));
 extern char tt_sud_nt_entry[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
-    tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
+    tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
 }
 /* tt_sud_nt_entry: a Windows system call, entered from the SIGSYS handler (or the fault handler for int 0x2e)
  * with the program's registers: eax the number, rcx (= r10) rdx r8 r9 the first arguments, the rest at
@@ -308,11 +313,14 @@ __asm__(".pushsection .text\n"
         /* host code's own system call, again, with the selector at ALLOW from tt_sud_host_syscall up to
          * tt_sud_host_block (the selector is a function of the PC: tt_syscall_pc_set). rcx and r11 are the syscall
          * instruction's anyway; the flags and the stack (a leaf's red zone) are left alone. The resume address is
-         * read before the slot is given up, so a nested SIGSYS in between takes the next one. No caller to unwind
-         * to (rip undefined). The int 0x80 form keeps every register but its result: it jumps through the slot. */
+         * read, the selector goes back to BLOCK, and only then is the slot given up (one instruction, up to
+         * tt_sud_host_popped): selector ALLOW always means "slot held", so a host handler's longjmp from in between
+         * never gives it up twice (review 172 L1). A nested SIGSYS in between takes the next slot. No caller to
+         * unwind to (rip undefined). The int 0x80 form keeps every register but its result: it jumps through the
+         * slot. */
         ".globl tt_sud_host_entry\n.hidden tt_sud_host_entry\n.type tt_sud_host_entry,@function\n"
         ".globl tt_sud_host_syscall\n.hidden tt_sud_host_syscall\n.globl tt_sud_host_block\n.hidden tt_sud_host_block\n"
-        ".globl tt_sud_host_entry_end\n.hidden tt_sud_host_entry_end\n"
+        ".globl tt_sud_host_entry_end\n.hidden tt_sud_host_entry_end\n.globl tt_sud_host_popped\n.hidden tt_sud_host_popped\n"
         "tt_sud_host_entry:\n"
         "    .cfi_startproc\n"
         "    .cfi_undefined %rip\n"
@@ -321,10 +329,10 @@ __asm__(".pushsection .text\n"
         "    syscall\n"
         "    movq %fs:tt_sud_sp@tpoff, %r11\n"
         "    movq -8(%r11), %rcx\n"
-        "    leaq -8(%r11), %r11\n"
-        "    movq %r11, %fs:tt_sud_sp@tpoff\n"
         "tt_sud_host_block:\n"
         "    movb $1, %fs:tt_sud_selector@tpoff\n"
+        "    subq $8, %fs:tt_sud_sp@tpoff\n"
+        "tt_sud_host_popped:\n"
         "    jmp *%rcx\n"
         "tt_sud_host_entry_end:\n"
         "    .cfi_endproc\n"
@@ -340,6 +348,7 @@ __asm__(".pushsection .text\n"
         "    int $0x80\n"
         "tt_sud_host_block32:\n"
         "    movb $1, %fs:tt_sud_selector@tpoff\n"
+        "    movq $0, %fs:tt_sud_rsp32@tpoff\n"
         "    jmp *%fs:tt_sud_resume32@tpoff\n"
         "tt_sud_host_entry32_end:\n"
         "    .cfi_endproc\n"
@@ -362,6 +371,117 @@ void tt_syscall_pc_set(uintptr_t pc)
     if (!sud_on) return;
     bool allow = in_span(pc, tt_sud_host_syscall, tt_sud_host_block + 1) || in_span(pc, tt_sud_host_int80, tt_sud_host_block32 + 1);
     __atomic_store_n(&tt_sud_selector, allow ? 0 : 1, __ATOMIC_RELAXED);
+}
+/* The calling thread's context is replaced while it was at old_pc (SuspendThread's stop with SetThreadContext): one
+ * that had not yet given up its resume slot in tt_sud_host_entry gives it up now (review 127: each such move leaked a
+ * slot, and the 9th overflowed the stack). Then the selector for the new pc. Async-signal-safe. */
+void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc)
+{
+    if (!sud_on) return;
+    if (in_span(old_pc, tt_sud_host_entry, tt_sud_host_popped) && !in_span(new_pc, tt_sud_host_entry, tt_sud_host_popped) &&
+        tt_sud_sp && tt_sud_sp > tt_sud_resume)
+        tt_sud_sp--;
+    tt_syscall_pc_set(new_pc);
+}
+/* tests (process.cpp TitaniaRegionTest op 43): the calling thread's resume slots in use */
+long tt_syscall_resume_depth(void) { return tt_sud_sp ? (long)(tt_sud_sp - tt_sud_resume) : 0; }
+/* A host signal handler that interrupted tt_sud_host_entry's window (a host system call outside libc, the selector at
+ * ALLOW) and leaves by longjmp: the selector goes back to BLOCK and the interrupted call's slot is given up (review
+ * 127: the selector stayed at ALLOW, and every later "syscall" of the program ran as a Linux system call). Titania's
+ * executable exports the longjmp family (src/unixlib.dynlist), so host libraries' calls come here first; Titania's
+ * own go to libc directly (tt_real_siglongjmp). Only a jump to a stack pointer at or above the one the host code had
+ * at its system call leaves the window: one that stays inside the handler (a fault guard, libpng-style error
+ * handling, on its own stack or on the signal stack) leaves it alone (review 172 H1: the slot was given up under a
+ * window still in use, which then went on at a wild address). */
+static bool jb_sp_ok;      /* demangling glibc's jmp_buf works (load_jmp_fns) */
+static uintptr_t jb_guard; /* glibc's pointer guard, as its jmp_bufs show it */
+static inline uintptr_t ror17(uintptr_t v) { return (v >> 17) | (v << 47); }
+/* the stack pointer a jmp_buf goes back to: glibc's x86-64 PTR_MANGLE (xor the pointer guard, rol 17) on
+ * __jmpbuf[JB_RSP = 6] */
+static uintptr_t jb_sp(const struct __jmp_buf_tag *env) { return ror17((uintptr_t)((const long *)env)[6]) ^ jb_guard; }
+/* __sigsetjmp(env, 0) with a known stack pointer and return address: out[0] the stack pointer it saves, out[1] the
+ * pc. The guard comes from the first and is checked against the second (the guard's place in the TCB is not ABI:
+ * %fs:0x30 read 0 on glibc 2.44 while its jmp_bufs were mangled) */
+extern "C" void tt_jb_probe(struct __jmp_buf_tag *env, uintptr_t out[2]);
+__asm__(".pushsection .text\n"
+        ".type tt_jb_probe,@function\n"
+        "tt_jb_probe:\n"
+        "    pushq %rbx\n"
+        "    pushq %r12\n"
+        "    subq $8, %rsp\n"
+        "    movq %rsi, %r12\n"
+        "    movq %rsp, %rbx\n"
+        "    xorl %esi, %esi\n"
+        "    call __sigsetjmp@PLT\n"
+        "1:  movq %rbx, (%r12)\n"
+        "    leaq 1b(%rip), %rax\n"
+        "    movq %rax, 8(%r12)\n"
+        "    addq $8, %rsp\n"
+        "    popq %r12\n"
+        "    popq %rbx\n"
+        "    ret\n"
+        ".size tt_jb_probe, .-tt_jb_probe\n"
+        ".popsection\n");
+static void sud_longjmp_leave(const struct __jmp_buf_tag *env)
+{
+    if (!sud_on || __atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED)) return;
+    bool left = false;
+    if (!jb_sp_ok) {   /* (a libc whose jmp_buf is not known: as before, the innermost window is left) */
+        if (tt_sud_sp && tt_sud_sp > tt_sud_resume) tt_sud_sp--;
+        left = true;
+    } else {
+        uintptr_t to = jb_sp(env);
+        stack_t ss;
+        bool on_alt = !sigaltstack(NULL, &ss) && (ss.ss_flags & SS_ONSTACK);
+        auto alt = [&](uintptr_t x) { return on_alt && x - (uintptr_t)ss.ss_sp < ss.ss_size; };
+        /* a window whose frames the jump drops: on the same stack below the target, or on the signal stack when the
+         * target is not */
+        auto gone = [&](uintptr_t w) { return alt(w) == alt(to) ? w <= to : alt(w); };
+        /* innermost first */
+        while (tt_sud_sp && tt_sud_sp > tt_sud_resume && gone(tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1])) { tt_sud_sp--; left = true; }
+        if (tt_sud_rsp32 && gone(tt_sud_rsp32)) { tt_sud_rsp32 = 0; left = true; }
+    }
+    if (left) __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
+}
+typedef void (*jmp_fn)(struct __jmp_buf_tag *, int);
+static const char *const jmp_names[4] = { "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk" };
+static jmp_fn real_jmp[4];   /* libc's longjmp, _longjmp, siglongjmp, __longjmp_chk: resolved before main (signal handlers call them) */
+static bool jb_check(void)
+{
+    sigjmp_buf jb;
+    uintptr_t known[2];
+    tt_jb_probe(jb, known);
+    const uintptr_t *b = (const uintptr_t *)jb;
+    jb_guard = ror17(b[6]) ^ known[0];
+    return (ror17(b[7]) ^ jb_guard) == known[1];   /* JB_PC */
+}
+__attribute__((constructor)) static void load_jmp_fns(void)
+{
+    for (int i = 0; i < 4; i++) if (!real_jmp[i]) real_jmp[i] = (jmp_fn)dlsym(RTLD_NEXT, jmp_names[i]);
+    jb_sp_ok = jb_check();
+}
+/* libc's function i; before the constructor ran (a library constructor's SIGILL probe that longjmps): looked up now
+ * (review 172 M2: it aborted). That thread holds the dynamic linker's recursive load lock already. */
+static jmp_fn real_jmp_fn(int i)
+{
+    jmp_fn f = __atomic_load_n(&real_jmp[i], __ATOMIC_RELAXED);
+    if (!f) { f = (jmp_fn)dlsym(RTLD_NEXT, jmp_names[i]); __atomic_store_n(&real_jmp[i], f, __ATOMIC_RELAXED); }
+    if (!f && i != 2) f = real_jmp_fn(2);
+    if (!f) abort();
+    return f;
+}
+[[noreturn]] static void jump(int i, struct __jmp_buf_tag *env, int val)
+{
+    sud_longjmp_leave(env);
+    real_jmp_fn(i)(env, val);
+    __builtin_unreachable();
+}
+extern "C" {
+__attribute__((visibility("default"))) void longjmp(struct __jmp_buf_tag *env, int val) noexcept { jump(0, env, val); }
+__attribute__((visibility("default"))) void _longjmp(struct __jmp_buf_tag *env, int val) noexcept { jump(1, env, val); }
+__attribute__((visibility("default"))) void siglongjmp(struct __jmp_buf_tag *env, int val) noexcept { jump(2, env, val); }
+__attribute__((visibility("default"))) void __longjmp_chk(struct __jmp_buf_tag *env, int val) noexcept { jump(3, env, val); }
+void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { real_jmp_fn(2)(env, val); __builtin_unreachable(); }
 }
 /* For SuspendThread's stop (process.cpp pc_no_stop) on the calling thread: 0 not in the host entries; 1 on their
  * system call (about to make it, put back on it to restart it, or just returned from it), *caller the host code
@@ -413,8 +533,17 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     }
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_RIP];   /* after the instruction (2 bytes, either form) */
-    if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386): host code */
+    if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386) */
+        /* in the program's code a #GP on Windows: the access violation (bug: it ran as a Linux system call). Host code's,
+         * or a fault nobody takes (the instruction would come back here): a Linux system call */
+        if (!host_code(pc - 2)) {
+            extern void tt_fault_gp(void *ucv, uint16_t err);   /* seh.cpp */
+            g[REG_RIP] = (greg_t)(pc - 2);
+            tt_fault_gp(ucv, 0x80 << 3 | 2);
+            if ((uintptr_t)g[REG_RIP] != pc - 2) return;
+        }
         tt_sud_resume32 = pc;
+        tt_sud_rsp32 = (uintptr_t)g[REG_RSP];
         g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry32;
         return;
     }
@@ -425,8 +554,15 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) { g[REG_RIP] = (greg_t)sud_restorer; return; }
     uintptr_t *sp = tt_sud_sp;
     if (!sp) sp = tt_sud_resume;
-    if (sp == tt_sud_resume + SUD_NEST) sp--;   /* (nested deeper than any signal handler goes: the newest wins) */
+    if (sp >= tt_sud_resume + SUD_NEST) {
+        /* nested deeper than any signal handler goes: a leak, never a wild jump (review 127: the 9th level overwrote the
+         * 8th's slot, which then went on at the 7th's address) */
+        static const char msg[] = "titania: syscall: host system calls nested too deeply (tt_sud_resume overflow): abort\n";
+        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+        abort();
+    }
     *sp = pc;
+    tt_sud_rsp[sp - tt_sud_resume] = (uintptr_t)g[REG_RSP];
     tt_sud_sp = sp + 1;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry;
 }
@@ -572,8 +708,12 @@ static void *wow64_transition_ptr = tt_wow64_transition;
 TT_EXPORTS("ntdll", syscall_wow64, { "Wow64Transition", (void *)&wow64_transition_ptr })
 void tt_syscall_thread_init(void) {}
 void tt_syscall_pc_set(uintptr_t) {}
+void tt_syscall_context_moved(uintptr_t, uintptr_t) {}
+long tt_syscall_resume_depth(void) { return 0; }
 int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
 bool tt_syscall_dispatch_active(void) { return false; }
+/* (no longjmp of the executable's own on i386: libc's) */
+extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
 #endif
 
 /* process start (main, before the first Windows thread binds), after KUSER_SHARED_DATA */

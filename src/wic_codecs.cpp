@@ -433,7 +433,7 @@ void png_read_mem(png_structp png, png_bytep out, png_size_t len)
     memcpy(out, s->p + s->pos, len);
     s->pos += len;
 }
-void png_err_cb(png_structp png, png_const_charp) { longjmp(png_jmpbuf(png), 1); }
+void png_err_cb(png_structp png, png_const_charp) { tt_real_siglongjmp(png_jmpbuf(png), 1); }
 void png_warn_cb(png_structp, png_const_charp) {}
 
 static const BYTE png_sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };

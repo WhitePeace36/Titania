@@ -37,6 +37,15 @@ static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
     return 0x66;
 }
 
+#ifdef _WIN64
+static LONG CALLBACK av_skip(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xC0000005) return EXCEPTION_CONTINUE_SEARCH;
+    ep->ContextRecord->Rip += 8;
+    ep->ContextRecord->Rax = 7;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
 __declspec(dllexport) int run_unix_tests(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -95,6 +104,36 @@ __declspec(dllexport) int run_unix_tests(void)
     /* a Linux thread of the library calling host functions */
     struct thread_params tp = { 0 };
     CHECK(dispatch(handle, 2, &tp) == 0 && tp.teb && tp.teb != NtCurrentTeb() && tp.close_status == (NTSTATUS)0xC0000008);
+
+    /* a host signal handler that leaves the library's own blocking system call by siglongjmp, and one that longjmps
+     * inside itself (bug: the selector stayed at ALLOW after the first, and the program's next system call ran as a
+     * Linux one; the second gave up the slot of the call it sat on and the read went on at a wild address) */
+    struct { int left, inner_read; } jp = { 0, 0 };
+    CHECK(dispatch(handle, 3, &jp) == 0 && jp.left == 1 && jp.inner_read == 1);
+#ifdef _WIN64
+    {
+        static const unsigned char yield[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0x46, 0, 0, 0, 0x0F, 0x05, 0xC3 };   /* NtYieldExecution by its number */
+        unsigned char *code = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(code != NULL);
+        if (code) {
+            memcpy(code, yield, sizeof yield);
+            NTSTATUS r = ((NTSTATUS (WINAPI *)(void))code)();
+            CHECK(r == 0 || r == 0x40000024);   /* (Linux's 0x46, msgsnd, fails) */
+            /* int 0x80 in a host JIT's memory runs as Linux's, and the program's access violations still reach it
+             * (bug: it took the host-crash path, which put back the default SIGSEGV action for the process) */
+            int jit_ok = 0;
+            CHECK(dispatch(handle, 4, &jit_ok) == 0 && jit_ok == 1);
+            static const unsigned char rd0[] = { 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0xC3 };   /* mov rax, [0]; ret */
+            memcpy(code, rd0, sizeof rd0);
+            void *veh = AddVectoredExceptionHandler(1, av_skip);
+            CHECK(((ULONG_PTR (WINAPI *)(void))code)() == 7);
+            RemoveVectoredExceptionHandler(veh);
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+        LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+        if (region && region(2, 0) >= 0) CHECK(region(43, 0) == 0);   /* no resume slot left behind */
+    }
+#endif
 
     /* by name; unloading */
     UINT64 res[2] = { 0, 0 };

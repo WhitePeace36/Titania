@@ -1996,6 +1996,7 @@ static bool at_syscall(void *uc, uintptr_t *caller)
     return true;
 }
 /* true: do not stop here, the suspender asks again */
+static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 44 (x86-64) */
 static bool pc_no_stop(void *uc)
 {
     uintptr_t pc = UC_PC(uc), caller;
@@ -2007,7 +2008,7 @@ static bool pc_no_stop(void *uc)
     /* host code's system call repeated by tt_sud_host_entry (syscall.cpp), whose selector says ALLOW: on the
      * call itself the same rule for the code that made it (ld.so's); anywhere else in it, a few instructions */
     extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
-    if (int h = tt_syscall_host_entry_pc(pc, &caller)) return h == 2 || in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller);
+    if (int h = tt_syscall_host_entry_pc(pc, &caller)) return h == 2 || __atomic_load_n(&guard_fault_test, __ATOMIC_RELAXED) || in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller);
 #ifndef __x86_64__
     /* in the vDSO's system-call stub, before or after the call itself (its pushes and pops): whoever called it
      * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
@@ -2225,6 +2226,16 @@ static void suspend_at_return(void *uc, bool dl)
     volatile int state = 0;
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
+#ifdef __x86_64__
+        uintptr_t c;
+        extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
+        if (__atomic_load_n(&guard_fault_test, __ATOMIC_RELAXED) && tt_syscall_host_entry_pc(pc, &c)) {
+            __atomic_add_fetch(&guard_faults, 1, __ATOMIC_RELAXED);
+            volatile uintptr_t *bad = (volatile uintptr_t *)(uintptr_t)16;
+            __asm__("" : "+r"(bad));
+            (void)*bad;   /* a fault the guard takes, inside the host entry */
+        }
+#endif
         if (susp_ret_slot && (uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) state = 1;
         else if (dl) {
             dl_walk d = { pc, 0, NULL, false, false, false, 0, false, false, false, 0 };
@@ -2400,6 +2411,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
+    uintptr_t old_pc = UC_PC(ucv);
     susp_ctx_lock(t);
     bool dirty = t->susp_dirty;
     if (dirty && t->susp_rgn) {   /* set while it was inside a region: the changes, onto where it stopped */
@@ -2411,8 +2423,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     t->susp_dirty = t->susp_rgn = t->susp_seen = false;
     susp_ctx_unlock(t);
     if (dirty) {
-        /* (moved out of tt_sud_host_entry's window: the selector must not stay at ALLOW) */
-        { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(ucv)); }
+        /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
+        { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
         /* a context written back with the program counter it was shown: the overflow is still to come */
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
@@ -2817,7 +2829,8 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     /* ops 40-42, direct system calls (syscall.cpp, tests/syscall.c). 40: a host thread started with every signal
      * blocked gets a TEB (as a GL/Vulkan debug callback's thread does), then makes system calls outside libc (an
      * inline one, ld.so's in a dlopen): 1 if it lived. 41: arg ms of host system calls outside libc (each one
-     * repeated by tt_sud_host_entry). 42: the low 32 bits of tt_sud_host_entry's address. */
+     * repeated by tt_sud_host_entry). 42: the low 32 bits of tt_sud_host_entry's address. 43: the calling thread's
+     * tt_sud_resume slots in use. 44: see below. */
     if (op == 40) {
         pthread_t th; sigset_t all, old; sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &old);
@@ -2841,6 +2854,11 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
         return n;
     }
     if (op == 42) { extern char tt_sud_host_entry[]; return (LONG)(uint32_t)(uintptr_t)tt_sud_host_entry; }
+    if (op == 43) { extern long tt_syscall_resume_depth(void); return (LONG)tt_syscall_resume_depth(); }   /* resume slots in use */
+    if (op == 44) {   /* stops in the host entry answer "busy" and fault under tt_unwind_guard (arg 1) or not (0): the faults so far */
+        __atomic_store_n(&guard_fault_test, arg ? 1 : 0, __ATOMIC_RELAXED);
+        return __atomic_load_n(&guard_faults, __ATOMIC_RELAXED);
+    }
 #endif
     if (op == 43) {   /* context_merge: one XMM register changed, every other register keeps its live value */
         static CONTEXT now, set, shown, live;
@@ -2991,7 +3009,7 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
-    if (t->exit_jmp) siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
+    if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */
 }

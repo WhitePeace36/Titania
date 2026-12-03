@@ -428,7 +428,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_EIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
-    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
+    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) tt_real_siglongjmp(*tt_unwind_guard, 1); }
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
@@ -492,6 +492,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 2;
         rec->ExceptionInformation[0] = overflow_return ? 1 : (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
         rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
+        if (sig == SIGSEGV && si->si_code == SI_KERNEL && g[REG_TRAPNO] == 13 && !vm && !overflow_return) {   /* #GP: { 0, ~0 } as on Windows */
+            rec->ExceptionInformation[0] = 0;
+            rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
+        }
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
     case SIGFPE:

@@ -582,6 +582,13 @@ void tt_thread_list_add(tt_thread *t);
 extern tt_thread *tt_threads;
 extern pthread_mutex_t tt_threads_lock;
 void __attribute__((noreturn)) tt_exit_process(int code);
+/* libc's siglongjmp, never the executable's own (syscall.cpp: that one is for host libraries; inside Titania's signal
+ * handlers it would give up a resume slot still in use). Async-signal-safe. */
+struct __jmp_buf_tag;
+#ifdef __cplusplus
+extern "C"
+#endif
+void __attribute__((noreturn)) tt_real_siglongjmp(struct __jmp_buf_tag *env, int val);
 
 /* ---- objects / handles ---- */
 enum tt_obj_type { TT_OBJ_FREE, TT_OBJ_FILE, TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE, TT_OBJ_THREAD,

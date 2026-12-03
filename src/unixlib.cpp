@@ -195,7 +195,7 @@ static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS st
     f->ret = ret_len ? cb_buf : nullptr;
     f->ret_len = ret && ret_len ? ret_len : 0;
     f->status = status;
-    longjmp(f->jb, 1);
+    tt_real_siglongjmp(f->jb, 1);
 }
 
 /* ================================================================== exports of Wine's unix ntdll (Linux ABI) */

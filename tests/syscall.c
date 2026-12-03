@@ -272,6 +272,44 @@ static void hijack_target(void)
     ExitThread(0);
 }
 static DWORD WINAPI host_loop(void *p) { (void)p; region(41, 10000); return 0; }
+static volatile LONG depth_stop, depth_moves, depth_max;
+static DWORD depth_entry;
+static volatile LONG guard_depth = -1;
+static DWORD WINAPI guard_loop(void *p) { (void)p; while (!depth_stop) region(41, 20); guard_depth = region(43, 0); return 0; }
+static DWORD WINAPI depth_loop(void *p) { (void)p; while (!depth_stop) region(41, 20); return 0; }
+/* where a moved thread goes on: its resume slots in use (none outside a host call), then host calls again */
+static void depth_target(void)
+{
+    LONG d = region(43, 0);
+    if (d > depth_max) depth_max = d;
+    InterlockedIncrement(&depth_moves);
+    depth_loop(NULL);
+    ExitThread(0);
+}
+/* "int 0x80" in the program's code: an access violation, as Windows' #GP (bug: a Linux system call ran) */
+static volatile LONG int80_code, int80_at_ok;
+static void *int80_at;
+static LONG CALLBACK int80_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ContextRecord->Rip != (DWORD64)(ULONG_PTR)int80_at) return EXCEPTION_CONTINUE_SEARCH;
+    int80_code = (LONG)ep->ExceptionRecord->ExceptionCode;
+    int80_at_ok = ep->ExceptionRecord->ExceptionAddress == int80_at && ep->ExceptionRecord->NumberParameters == 2
+                  && ep->ExceptionRecord->ExceptionInformation[0] == 0 && ep->ExceptionRecord->ExceptionInformation[1] == ~(ULONG_PTR)0;   /* #GP: { 0, ~0 } */
+    ep->ContextRecord->Rip += 2;
+    ep->ContextRecord->Rax = 0x12345;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_int80(void)
+{
+    static const unsigned char b[] = { 0xB8, 20, 0, 0, 0, 0xCD, 0x80, 0xC3 };   /* mov eax, 20 (i386 getpid); int 0x80; ret */
+    unsigned char *f = emit(64 * 900, b, sizeof b);
+    int80_at = f + 5;
+    void *h = AddVectoredExceptionHandler(1, int80_veh);
+    ULONG_PTR r = ((ULONG_PTR (*)(void))f)();
+    RemoveVectoredExceptionHandler(h);
+    CHECKX(int80_code, (LONG)0xC0000005);
+    CHECK(int80_at_ok && r == 0x12345);
+}
 static void test_review(void)
 {
     printf("review\n");
@@ -318,6 +356,47 @@ static void test_review(void)
     }
     printf("stops in the host entry: %d of %d\n", hits, tries);
     CHECK(hits > 0);
+    /* one thread moved out of the host entry again and again: each move gives up the resume slot of the call it
+     * left (bug: a slot leaked per move; the 9th overflowed the 8 slots) */
+    depth_entry = entry;
+    HANDLE t = CreateThread(NULL, 0, depth_loop, NULL, 0, NULL);
+    hits = 0;
+    for (tries = 0; tries < 2000 && hits < 12; tries++) {
+        Sleep(1);
+        if (SuspendThread(t) != 0) { CHECK(0); break; }
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        CHECK(GetThreadContext(t, &c));
+        if ((DWORD)c.Rip - entry < 64 && depth_moves == hits) {
+            hits++;
+            c.Rsp = ((c.Rsp - 0x2000) & ~(DWORD64)15) - 8;
+            c.Rip = (DWORD64)(ULONG_PTR)depth_target;
+            CHECK(SetThreadContext(t, &c));
+        }
+        ResumeThread(t);
+    }
+    depth_stop = 1;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    printf("moves out of the host entry: %d (deepest resume stack after one: %ld)\n", hits, (long)depth_max);
+    CHECK(hits > 0 && depth_max == 0);
+    /* stops inside the host entry whose guarded walk faults (hook op 44): the guard's jump stays inside the stop
+     * handler and the interrupted host call goes on (bug: it went through the executable's longjmp, which gave up
+     * the slot still in use; the thread then went on at a wild address) */
+    depth_stop = 0;
+    region(44, 1);
+    t = CreateThread(NULL, 0, guard_loop, NULL, 0, NULL);
+    LONG faults = 0;
+    for (tries = 0; tries < 3000 && (faults = region(44, 1)) < 20; tries++) {
+        Sleep(1);
+        if (SuspendThread(t) != 0) { CHECK(0); break; }
+        ResumeThread(t);
+    }
+    region(44, 0);
+    depth_stop = 1;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    printf("guarded faults in the host entry: %ld (resume stack after: %ld)\n", (long)faults, (long)guard_depth);
+    CHECK(faults > 0 && guard_depth == 0);
 }
 #else
 static void test_wow64(void)
@@ -341,6 +420,7 @@ int main(void)
     test_calls("int 0x2e", int2e_stub);
     test_stubs();
     test_review();
+    test_int80();
 #else
     test_wow64();
     test_calls("call fs:[0xC0]", raw_stub);

@@ -920,7 +920,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = ((ucontext_t*)ucv);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
-    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) siglongjmp(*tt_unwind_guard, 1); }
+    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) tt_real_siglongjmp(*tt_unwind_guard, 1); }
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
@@ -1026,8 +1026,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         {
             greg_t err = uc->uc_mcontext.gregs[REG_ERR];
             rec->ExceptionInformation[0] = overflow_return ? 1 : (err & 0x10) ? 8 : (err & 2) ? 1 : 0;
+            rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
+            /* #GP (privileged instruction, non-canonical address, refused gate): Windows reports { 0, ~0 } (bug:
+             * the gate's error code read as a write of address 0) */
+            if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13 && !vm && !overflow_return) {
+                rec->ExceptionInformation[0] = 0;
+                rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
+            }
         }
-        rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
         break;
     case SIGILL: rec->ExceptionCode = (DWORD)STATUS_ILLEGAL_INSTRUCTION; break;
     case SIGFPE:   /* the cause decides the code; SIMD faults (#XM) carry the MXCSR (as on Windows x64) */
@@ -1067,6 +1073,28 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)tt_signal_trampoline;
     uc->uc_mcontext.gregs[REG_RDI] = (greg_t)&ff->rec;
     uc->uc_mcontext.gregs[REG_RSI] = (greg_t)&ff->ctx;
+}
+/* syscall.cpp: "int N" that Windows refuses with a #GP (error code: the gate, N << 3 | 2) but Linux runs (int 0x80, a
+ * Linux system call) in the program's code: the access violation the program would get */
+void tt_fault_gp(void *ucv, uint16_t err)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    /* only the program's code (a module, a function table, memory it allocated): anything else would take the host
+     * crash path below, which puts back the previous SIGSEGV action for the whole process (review 172 L3); it stays
+     * a Linux system call */
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+    if (!gs) return;
+    DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP], b;
+    bool known = false;
+    lookup_entry(pc, &b, &known);
+    if (!known && tt_vm_program_prot((const void *)pc) < 0) return;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = SIGSEGV; si.si_code = SI_KERNEL;
+    uc->uc_mcontext.gregs[REG_ERR] = err;
+    uc->uc_mcontext.gregs[REG_TRAPNO] = 13;
+    fault_handler(SIGSEGV, &si, ucv);
 }
 
 /* ------------------------------------------------------------------ stack dumps (hang debugging) */
