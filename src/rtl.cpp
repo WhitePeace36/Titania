@@ -826,9 +826,11 @@ template <class C> static NTSTATUS ipv4_to_string_ex(const void *addr, USHORT po
 }
 static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExA(const void *a, USHORT port, char *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
 static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExW(const void *a, USHORT port, WCHAR *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
-/* the end of the text; a NULL buffer gives buffer - 1 ((char *)~0 as on Windows), a NULL address NULL (Windows crashes) */
-static WINAPI char *tt_RtlIpv4AddressToStringA(const void *addr, char *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return buf + n - 1; }
-static WINAPI WCHAR *tt_RtlIpv4AddressToStringW(const void *addr, WCHAR *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return buf + n - 1; }
+/* the end of the text; a NULL buffer gives buffer - 1 ((char *)~0 as on Windows), a NULL address NULL (Windows crashes).
+ * The arithmetic in integers: an offset applied to a NULL pointer is undefined (make ubsan) */
+template<class C> static C *text_end(C *buf, ULONG n) { return (C *)((uintptr_t)buf + ((uintptr_t)n - 1) * sizeof(C)); }
+static WINAPI char *tt_RtlIpv4AddressToStringA(const void *addr, char *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return text_end(buf, n); }
+static WINAPI WCHAR *tt_RtlIpv4AddressToStringW(const void *addr, WCHAR *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return text_end(buf, n); }
 
 static WINAPI NTSTATUS tt_RtlIpv6StringToAddressA(const char *s, const char **term, void *addr)
 {
@@ -867,7 +869,7 @@ static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExW(const void *a, ULONG scope, 
 static WINAPI char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf)
 {
     if (!addr) return nullptr;   /* Windows crashes */
-    if (!buf) return buf - 1;    /* Windows: (char *)~0 */
+    if (!buf) return text_end(buf, 0);    /* Windows: (char *)~0 */
     ULONG n = 46; buf[45] = 0;
     ipv6_to_string_ex(addr, 0, 0, buf, &n);
     return buf + n - 1;
