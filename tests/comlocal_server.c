@@ -147,11 +147,29 @@ static HRESULT WINAPI c_putarr(ITestCustom *i, LONG n, LONG **pp, LONG *sum) { *
 static HRESULT WINAPI c_names(ITestCustom *i, const TestNames *t, LONG *r) { *r = t->n; return S_OK; }
 /* ICallingProcessInfo (Windows 10 1607+, not in mingw's headers): OpenCallerProcessHandle after IUnknown */
 static const GUID IID_ICallingProcessInfo_ = { 0x68c6a1b9, 0xde39, 0x42c3, { 0x8d, 0x28, 0xbf, 0x40, 0xa5, 0x12, 0x65, 0x41 } };
-typedef struct CallingProcessInfo { struct { void *qi, *addref; ULONG (WINAPI *release)(struct CallingProcessInfo *);
+typedef struct CallingProcessInfo { struct { HRESULT (WINAPI *qi)(struct CallingProcessInfo *, REFIID, void **); void *addref; ULONG (WINAPI *release)(struct CallingProcessInfo *);
     HRESULT (WINAPI *open)(struct CallingProcessInfo *, DWORD, HANDLE *); } *v; } CallingProcessInfo;
 static HRESULT WINAPI c_caller(ITestCustom *i, DWORD *pid, DWORD *ok)
 {
     *pid = 0; *ok = 0;
+    /* review 133 F4: a callee that leaves impersonation on does not leave it to the next call on this thread */
+    IServerSecurity *s0 = NULL;
+    if (SUCCEEDED(CoGetCallContext(&IID_IServerSecurity, (void **)&s0)) && s0) {
+        static int calls;
+        if (calls++ == 0 || !IServerSecurity_IsImpersonating(s0)) *ok |= 32;
+        IServerSecurity_Release(s0);
+    }
+    /* review 133 F4: the ICallingProcessInfo tear-off answers IUnknown with the context's identity */
+    IUnknown *id = NULL, *id2 = NULL;
+    CallingProcessInfo *t = NULL;
+    if (SUCCEEDED(CoGetCallContext(&IID_IUnknown, (void **)&id)) && id) {
+        if (SUCCEEDED(IUnknown_QueryInterface(id, &IID_ICallingProcessInfo_, (void **)&t)) && t) {
+            if (t->v->qi(t, &IID_IUnknown, (void **)&id2) == S_OK && id2 == id) *ok |= 64;
+            if (id2) IUnknown_Release(id2);
+            t->v->release(t);
+        }
+        IUnknown_Release(id);
+    }
     CallingProcessInfo *cpi = NULL;
     if (SUCCEEDED(CoGetCallContext(&IID_ICallingProcessInfo_, (void **)&cpi)) && cpi) {
         HANDLE h = NULL;
@@ -171,6 +189,7 @@ static HRESULT WINAPI c_caller(ITestCustom *i, DWORD *pid, DWORD *ok)
     if (CoImpersonateClient() == S_OK && CoRevertToSelf() == S_OK) *ok |= 8;
     IUnknown *u = NULL;
     if (CoGetCallContext(&IID_IClassFactory, (void **)&u) == E_NOINTERFACE && !u) *ok |= 16;
+    CoImpersonateClient();   /* not reverted: the next call starts without it (bit 32 there) */
     return S_OK;
 }
 static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot,

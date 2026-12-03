@@ -207,6 +207,7 @@ std::vector<Apt *> apts;
 __thread Apt *my_apt;
 }
 __thread DWORD tt_com_call_client;   /* the client process of the incoming call this thread runs, 0 outside one */
+__thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (src/misc.cpp) */
 namespace {
 constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment window */
 
@@ -923,9 +924,12 @@ void exec_call(void *arg)
     if (r.err >= 0) {
         void *f = (*(void ***)j.x->itf)[j.idx];
         DWORD outer = tt_com_call_client;
+        bool outer_imp = tt_com_call_impersonating;
         tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
+        tt_com_call_impersonating = false;
         HRESULT ret = (HRESULT)tt_orpc_invoke(f, frame, TT_64 ? fsize / 8 : m.stack / 4);
         tt_com_call_client = outer;
+        tt_com_call_impersonating = outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
         w.v<int32_t>(ret);
         for (uint16_t i = 0; i < m.n; i++) {
             const Param &p = m.p[i];
@@ -1366,12 +1370,13 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     std::string cp = class_path(clsid);
     HRESULT hr;
     if (ask_running(clsid, iid, out, &hr)) return hr;
+    /* a service named by the class's AppID (LocalService) serves it before any LocalServer32, as on Windows */
+    WCHAR svc[256];
+    if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, svc, iid, out);
     /* the server's command line: LocalServer32, else Titania's builtin Explorer for its shell classes */
     WCHAR cmd[2048];
     bool explorer = false;
     if (!tt_com_class_value(clsid, "\\LocalServer32", cmd, sizeof cmd - 40)) {
-        WCHAR svc[256];
-        if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, svc, iid, out);
         if (!(clsid == CLSID_ShellWindows_)) return REGDB_E_CLASSNOTREG;
         const char *e = "C:\\windows\\explorer.exe";
         tt_utf8_to_utf16(e, -1, cmd, 64);

@@ -799,7 +799,8 @@ static WINAPI LONG tt_CoRegisterMessageFilter(void *a, void **b) { (void)a; if (
  * calls fail with RPC_E_CALL_COMPLETE as on Windows (MicrosoftEdgeUpdate.exe delay-loads them). */
 #define RPC_E_CALL_COMPLETE_ ((LONG)0x80010117)
 extern __thread DWORD tt_com_call_client;
-static __thread bool call_impersonating;
+extern __thread bool tt_com_call_impersonating;   /* src/orpc.cpp: cleared for each call (Windows reverts at its end) */
+#define call_impersonating tt_com_call_impersonating
 TT_GUID(IID_IServerSecurity_, 0x0000013E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ICallingProcessInfo_, 0x68C6A1B9, 0xDE39, 0x42C3, 0x8D, 0x28, 0xBF, 0x40, 0xA5, 0x12, 0x65, 0x41);
 struct IServerSecurity_ : tt::IUnknown {
@@ -846,7 +847,7 @@ CallingProcess::CallingProcess(CallContext *o) : outer(o) { outer->AddRef(); }
 CallingProcess::~CallingProcess() { outer->Release(); }
 HRESULT WINAPI CallingProcess::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && !(iid == IID_IUnknown) && !(iid == IID_ICallingProcessInfo_)) return outer->QueryInterface(iid, out);
+    if (out && !(iid == IID_ICallingProcessInfo_)) return outer->QueryInterface(iid, out);   /* IUnknown too: COM identity */
     return qi(iid, out, { &IID_ICallingProcessInfo_ });
 }
 HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out)

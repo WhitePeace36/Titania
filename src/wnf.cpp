@@ -49,6 +49,15 @@ page *map_page()
             p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd);   /* (the mapping keeps it; the session flock goes with the fd: a sweep may unlink the name, never the mapping) */
     }
+    if (p != MAP_FAILED) {
+        /* a table of another layout (another Titania version in the session): not ours to read; a private page */
+        uint32_t zero = 0;
+        page *pg = (page *)p;
+        if (!__atomic_compare_exchange_n(&pg->magic, &zero, MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && zero != MAGIC) {
+            munmap(p, sizeof(page));
+            p = MAP_FAILED;
+        }
+    }
     if (p == MAP_FAILED) p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);   /* this process's alone */
     if (p == MAP_FAILED) return nullptr;
     page *pg = (page *)p;
