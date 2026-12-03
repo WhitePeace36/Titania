@@ -1099,6 +1099,7 @@ void tt_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELA
 void tt_thread_unref(tt_thread *t)
 {
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
+    tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
     free(t->susp_ctx); free(t->init_ctx); free(t->description);
     t->susp_ctx = NULL; t->init_ctx = NULL; t->description = NULL;
     tt_nosuspend_enter();
@@ -1407,6 +1408,7 @@ static void initial_context_at(CONTEXT *c, uintptr_t sp, const void *start, cons
 #endif
 }
 static void initial_context(const tt_thread *t, CONTEXT *c) { initial_context_at(c, t->init_sp, (const void *)t->start, t->arg); }
+void tt_thread_initial_context(tt_thread *t, CONTEXT *c) { initial_context(t, c); }
 /* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
  * new threads have it) */
 static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
@@ -1438,6 +1440,7 @@ static void thread_attach_calls(void *p)
     tt_thread *t = (tt_thread *)p;
     tt_tls_alloc_for_thread(t);
     apply_pending(t);   /* priority/affinity set before it ran */
+    if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
     tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
 /* fn(arg) with the stack pointer at sp (16-byte aligned) */
@@ -1519,6 +1522,8 @@ static void *thread_trampoline(void *p)
     drop_live(t, code);
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    if (tt_dbg_on) tt_dbg_thread_exit(t, code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
+    if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     thread_list_remove(t);
@@ -1538,9 +1543,10 @@ static void *thread_trampoline(void *p)
 
 extern tt_object *tt_thread_object_new(tt_thread *t);
 
-static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid)
+/* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5) */
+static HANDLE create_thread(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err)
 {
-    (void)sa;
+    auto fail = [err](DWORD e) { if (err) *err = e; else tt_set_last_error(e); return (HANDLE)NULL; };
     /* The host side of a thread start (memory, object, handle; then the host thread) runs in no-suspend
      * regions: a thread that TerminateThread or ExitProcess stops for good must not be parked inside the heap,
      * the handle table or libc's thread-creation locks, which the next thread start needs. Bug: a thread
@@ -1553,7 +1559,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     tt_nosuspend_enter();
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
-    if (!t) { tt_nosuspend_leave(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!t) { tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     t->start = start; t->arg = arg;
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
@@ -1566,7 +1572,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
         tt_object_release(o); tt_object_release(o);   /* the creator's and the thread's own reference */
         thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     tt_thread_list_add(t);
     if (__builtin_expect(create_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 21): listed, not started yet */
@@ -1617,13 +1623,19 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
         tt_object_release(o);   /* the reference the thread would have held */
         thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return NULL;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     tt_nosuspend_leave();
     if (tid) *tid = tt_thread_id(t);
     return h;
 }
+static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid)
+{
+    (void)sa;
+    return create_thread(stack, start, arg, flags, tid, NULL);
+}
+/* a thread of the program started by a thread without a TEB (the error in *err) */
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err) { return create_thread(0, (DWORD (WINAPI *)(void *))start, arg, 0, NULL, err); }
 
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
@@ -2426,7 +2438,10 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
-    if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);   /* a child's primary thread */
+    if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread, another process's (OpenThread: its rights) */
+        if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+        return tt_rthread_suspend(o.get(), true);
+    }
     return resume_thread(o->u.thread.t);
 }
 static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);
@@ -2434,7 +2449,10 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) {
-        if (href && tt_thread_obj_remote(href.get())) return tt_rthread_suspend(href.get(), false);   /* a child's primary thread */
+        if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
+            if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+            return tt_rthread_suspend(href.get(), false);
+        }
         tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
     }
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
@@ -2732,9 +2750,20 @@ static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
  * (a running thread is stopped for the copy, as the registers would be stale anyway) */
 /* another thread's context: 0 or a Win32 error (no TEB needed: the handle broker does this for the parent on our
  * main thread) */
+static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set);
+/* ... and its debug registers (CONTEXT_DEBUG_REGISTERS: Dr0-3/Dr7 are its hardware breakpoints, debugapi.cpp) */
 static DWORD thread_context(tt_thread *t, CONTEXT *c, bool set)
 {
+    DWORD err = thread_context_regs(t, c, set);
+    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
+    return err;
+}
+static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
+{
     bool temp = false;
+    /* stopped at a debug event: the context of the event (the exception's; what a debugger changes there is where the
+     * thread goes on), not the registers of the wait it sits in */
+    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && tt_dbg_thread_context(t, c, set)) return 0;
     /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
      * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
      * on top, they waited 250 ms and read a context that was never allocated.) */
@@ -2797,9 +2826,17 @@ static DWORD thread_context(tt_thread *t, CONTEXT *c, bool set)
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
-    if (!t && href && tt_thread_obj_remote(href.get()) && c) return tt_rthread_context(href.get(), c, set);   /* a child's primary thread */
+    if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
+        if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        return tt_rthread_context(href.get(), c, set);
+    }
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
+    if (t == tt_current()) {
+        /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
+        DWORD f = c->ContextFlags & ~(DWORD)CONTEXT_ARCH;
+        if (set && f == 0x10) { tt_dr_set(t, c); return TRUE; }
+        tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;   /* the rest of the current thread is handled by the caller */
+    }
     DWORD err = thread_context(t, c, set);
     if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;
@@ -2812,6 +2849,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     drop_live(t, code);
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    if (tt_dbg_on) tt_dbg_thread_exit(t, code);
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     thread_list_remove(t);
     tt_thread_finished(t);
@@ -3196,6 +3234,7 @@ bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
  * the CRT buffers.) */
 void tt_exit_process(int code)
 {
+    if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
     for (FILE *f : { stdout, stderr })   /* the runtime's own streams: not while a stopped thread is inside one */
         if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
@@ -3291,6 +3330,47 @@ void tt_terminate_other_threads(UINT code)
         if (t != self && t->finished && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL)) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(&tt_threads_lock);
 }
+/* A debug event: every other program thread stops while the debugger looks at it (Windows freezes the process), all
+ * signalled first and waited for afterwards (as terminate_other_threads). Callable without a TEB (the debug port's
+ * thread). The list of the stopped ones (with a reference each) for tt_unfreeze. */
+struct frozen_list { size_t n; tt_thread *t[1]; };
+void *tt_freeze_others(void)
+{
+    tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
+    pthread_mutex_lock(&suspend_lock);
+    pthread_mutex_lock(&tt_threads_lock);
+    size_t n = 0;
+    for (tt_thread *t = tt_threads; t; t = t->next) n++;
+    frozen_list *f = (frozen_list *)malloc(sizeof *f + n * sizeof(tt_thread *));
+    struct pending_stop { tt_thread *t; uint32_t gen; } *stops = (pending_stop *)malloc((n + 1) * sizeof *stops);
+    size_t k = 0;
+    if (f && stops) {
+        f->n = 0;
+        uint64_t signalled = tt_monotonic_100ns();
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t == self || t->finished || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;   /* (not started: it runs nothing) */
+            if (t->susp_count >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT */
+            uint32_t gen;
+            bool stop = suspend_begin(t, &gen);
+            if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
+            tt_thread_ref(t);
+            f->t[f->n++] = t;
+            if (stop) { stops[k].t = t; stops[k++].gen = gen; }
+        }
+        for (size_t i = 0; i < k; i++) suspend_wait(stops[i].t, stops[i].gen, signalled, 0);
+    }
+    free(stops);
+    pthread_mutex_unlock(&tt_threads_lock);
+    pthread_mutex_unlock(&suspend_lock);
+    return f;
+}
+void tt_unfreeze(void *p)
+{
+    frozen_list *f = (frozen_list *)p;
+    if (!f) return;
+    for (size_t i = 0; i < f->n; i++) { resume_thread(f->t[i]); tt_thread_unref(f->t[i]); }
+    free(f);
+}
 static void terminate_other_threads(UINT code)
 {
     {   /* stop the other threads; the list lock keeps them listed (and allocated) meanwhile */
@@ -3342,7 +3422,10 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) {
-        if (href && tt_thread_obj_remote(href.get())) return tt_rthread_terminate(href.get(), code);   /* a child's primary thread */
+        if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
+            if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+            return tt_rthread_terminate(href.get(), code);
+        }
         tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
     }
     if (t == tt_current()) tt_ExitThread(code);
@@ -3380,6 +3463,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             tt_thread_terminated_at_exit(t, code);
             if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
+            if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
         }
     }
     pthread_mutex_unlock(&suspend_lock);
@@ -3388,6 +3472,19 @@ static void terminate_thread(tt_thread *t, DWORD code)
 
 /* The handle broker (a native thread, no TEB) does a call on our primary thread for the parent, which holds the
  * thread handle CreateProcess gave it: 0 or a Win32 error. */
+/* TerminateThread from another process, on a native thread: the last thread ends the process with its code, as
+ * TerminateProcess ends it (no ExitProcess here: this thread has no TEB) */
+static DWORD terminate_for_peer(tt_thread *t, DWORD code)
+{
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
+    terminate_thread(t, code);
+    if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) kill(getpid(), SIGKILL);
+        for (;;) pause();
+    }
+    return 0;
+}
+DWORD tt_main_thread_id(void) { tt_thread *t = main_thread; return t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? (DWORD)t->tid : 0; }
 DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
 {
     tt_thread *t = main_thread;
@@ -3404,18 +3501,54 @@ DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
     }
     case TT_MT_RESUME: *out = resume_thread(t); return 0;
     case TT_MT_GETCTX: case TT_MT_SETCTX: return c ? thread_context(t, c, op == TT_MT_SETCTX) : ERROR_INVALID_PARAMETER;
-    case TT_MT_TERMINATE:
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
-        terminate_thread(t, arg);
-        /* the last thread: the process ends with its code, as TerminateProcess ends it (no ExitProcess here: this
-         * thread has no TEB) */
-        if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, arg)) kill(getpid(), SIGKILL);
-            for (;;) pause();
-        }
-        return 0;
+    case TT_MT_TERMINATE: return terminate_for_peer(t, arg);
     default: return ERROR_INVALID_PARAMETER;
     }
+}
+/* the handle broker's calls on any thread of ours by its id, for another process (its OpenThread handles, a debugger's
+ * thread handles; hbroker.cpp HB_TTHREAD), on a native thread: 0 or a Win32 error. INFO fills *info. */
+DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info)
+{
+    tt_object *o = tt_thread_object_by_id(tid);
+    if (!o) return ERROR_INVALID_PARAMETER;   /* (what OpenThread says for a thread that does not exist) */
+    tt_thread *t = o->u.thread.t;
+    DWORD err = 0;
+    *out = 0;
+    bool ended = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+    switch (op) {
+    case TT_MT_SUSPEND: {
+        if (ended) { err = ERROR_ACCESS_DENIED; break; }
+        DWORD prev = suspend_thread(t, false, &err);
+        if (prev != (DWORD)-1) { *out = prev; err = 0; }
+        break;
+    }
+    case TT_MT_RESUME: *out = ended ? 0 : resume_thread(t); break;
+    case TT_MT_GETCTX: case TT_MT_SETCTX:
+        err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX);
+        break;
+    case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
+    case TT_MT_INFO:
+        if (!info) { err = ERROR_INVALID_PARAMETER; break; }
+        info->teb = (uint64_t)(uintptr_t)t->teb; info->start = (uint64_t)(uintptr_t)t->start;
+        info->exit_code = ended ? t->exit_code : 0x103 /* STILL_ACTIVE */; info->ended = ended;
+        break;
+    default: err = ERROR_INVALID_PARAMETER;
+    }
+    tt_object_release(o);
+    return err;
+}
+/* the ids and TEBs of our program's threads, from the skip'th on: how many were written (hbroker HB_TTHREAD's LIST) */
+uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
+{
+    uint32_t n = 0, i = 0;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t && n < max; t = t->next) {
+        if (t->finished || !t->tid || !t->teb) continue;
+        if (i++ < skip) continue;
+        e[n].tid = (uint32_t)t->tid; e[n].pad = 0; e[n].teb = (uint64_t)(uintptr_t)t->teb; n++;
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return n;
 }
 
 /* ------------------------------------------------------------------ environment APIs */
@@ -3668,6 +3801,9 @@ static void *win_main_thread(void *p)
         initial_context_at(&init, init_sp, m->entry, tt_peb);
         ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
     }
+    /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,
+     * before any DllMain or TLS callback runs (ntdll's LdrpDoDebuggerBreak) */
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
     if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
     else tt_process_attach_all();
     extern int (*tt_builtin_program_entry(const void *base))(void);

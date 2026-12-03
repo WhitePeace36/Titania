@@ -55,10 +55,14 @@ extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
+DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12 };
+/* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
+ * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
+struct hb_tt { uint32_t il, arg; };
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine; the request and the answer in m.path */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, pad; tt_vm_mbi mbi; };
 struct hb_msg {
@@ -434,6 +438,40 @@ bool serve(int c, bool need_pidfd)
         if (!send_msg(c, r, -1)) return false;
         if (!r.status && m.handle == TT_MT_GETCTX) send(c, &ctx, sizeof ctx, MSG_NOSIGNAL);
         return false;
+    }
+    case HB_TTHREAD: {
+        /* any thread of ours by its id (another process's OpenThread handle, a debugger's thread handles): its rights
+         * were checked on its side, by its handle, as Windows checks the handle; never for a process of a lower
+         * integrity level (as HB_VM) */
+        hb_tt q; memcpy(&q, m.path, sizeof q);
+        int op = (int)m.handle;
+        bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
+        if (q.il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
+        else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = ERROR_NOT_SUPPORTED;   /* the other runtime's CONTEXT */
+        else if (ctx_got != (has_ctx ? sizeof ctx : 0)) r.status = ERROR_INVALID_PARAMETER;
+        else if (op == TT_MT_LIST) {
+            r.handle = tt_thread_list_ids((tt_rthread_ent *)(void *)r.path, (uint32_t)((sizeof r.path - 1) / sizeof(tt_rthread_ent)), q.arg);
+        } else {
+            DWORD out = 0; tt_rthread_info info = {};
+            r.status = (int32_t)tt_thread_op_by_id(m.flags, op, q.arg, has_ctx ? &ctx : NULL, &out, &info);
+            r.handle = out;
+            if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
+        }
+        if (fd >= 0) close(fd);
+        if (!send_msg(c, r, -1)) return false;
+        if (!r.status && op == TT_MT_GETCTX) send(c, &ctx, sizeof ctx, MSG_NOSIGNAL);
+        return false;
+    }
+    case HB_DEBUG: {
+        /* a debugger (debugapi.cpp): attach (the port in fd), query, break in; never for a process of a lower integrity
+         * level, as HB_VM. The answer in r.handle. */
+        uint32_t il; memcpy(&il, m.path, sizeof il);
+        uint32_t out = 0;
+        if (il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;   /* (fd closed below. Bug: it was not: a lower level
+                                                                       * process could take all our fds, review 157 M1) */
+        else { r.status = (int32_t)tt_dbg_serve((int)m.handle, m.flags, fd, sender, &out); fd = -1; }   /* (taken or closed) */
+        r.handle = out;
+        break;
     }
     case HB_VM: {
         /* any Titania process of the user (its rights are checked on its side, by its process handle, as Windows checks
@@ -929,6 +967,58 @@ static int window_embed(pid_t pid, uint32_t child, uint32_t parent, uint32_t via
     return s;
 }
 
+DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uint32_t ctx_size, uint32_t machine, DWORD *out,
+                         tt_rthread_info *info, tt_rthread_ent *list, uint32_t *n)
+{
+    hb_msg m = {}; m.op = HB_TTHREAD; m.handle = (uint32_t)op; m.flags = tid; m.access = machine;
+    hb_tt q = { tt_process_il(), arg };
+    memcpy(m.path, &q, sizeof q);
+    bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
+    if (has_ctx && (!ctx || ctx_size > 2048)) return ERROR_INVALID_PARAMETER;
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
+    sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
+    set_timeouts(s, 10000);   /* (a suspension may wait 5 s for a thread stuck in libc) */
+    if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
+    alignas(16) uint8_t tmp[2048];
+    if (has_ctx) memcpy(tmp, ctx, ctx_size);
+    iovec v[2] = { { &m, sizeof m }, { tmp, ctx_size } };
+    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = has_ctx ? 2 : 1;
+    ssize_t sent;
+    do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
+    hb_msg r; int fd = -1;
+    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? ctx_size : 0)) && recv_msg(s, &r, &fd);
+    if (fd >= 0) close(fd);
+    DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;
+    if (!err && op == TT_MT_GETCTX) {
+        ssize_t got;
+        do got = recv(s, tmp, ctx_size, 0); while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)ctx_size) err = ERROR_ACCESS_DENIED;
+        else { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp, ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
+    }
+    close(s);
+    if (err) return err;
+    if (out) *out = r.handle;
+    if (op == TT_MT_INFO && info) memcpy(info, r.path, sizeof *info);
+    if (op == TT_MT_LIST && list && n) {
+        uint32_t k = r.handle < *n ? r.handle : *n;
+        memcpy(list, r.path, k * sizeof *list);
+        *n = k;
+    }
+    return 0;
+}
+/* a debugger's request to process pid (debugapi.cpp): op, arg, the port in fd (-1: none); *out: the answer */
+DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
+{
+    hb_msg m = {}; m.op = HB_DEBUG; m.handle = (uint32_t)op; m.flags = arg;
+    uint32_t il = tt_process_il(); memcpy(m.path, &il, sizeof il);
+    hb_msg r; int rfd;
+    DWORD err = (DWORD)call(pid, m, fd, &r, &rfd);
+    if (rfd >= 0) close(rfd);
+    if (err) return err == ERROR_INVALID_HANDLE || err == 109 ? ERROR_ACCESS_DENIED : err;
+    if (out) *out = r.handle;
+    return 0;
+}
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
 DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi)
 {

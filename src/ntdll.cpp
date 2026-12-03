@@ -827,9 +827,32 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         }
         return ST_SUCCESS;
     }
-    case 7: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }   /* ProcessDebugPort: not debugged */
-    case 30: if (ret) *ret = sizeof(HANDLE); if (b && len >= sizeof(HANDLE)) *(HANDLE *)b = NULL; return ST_PORT_NOT_SET;      /* ProcessDebugObjectHandle */
-    case 31: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessDebugFlags: NoDebugInherit */
+    /* the debug port (debugapi.cpp): a Windows debugger attached through the debugger API, never a Linux tracer */
+    case 7: {   /* ProcessDebugPort: -1 while debugged */
+        if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
+        bool dbg, only; tt_dbg_query(h, &dbg, &only);
+        *(ULONG_PTR *)b = dbg ? ~(ULONG_PTR)0 : 0;
+        return ST_SUCCESS;
+    }
+    case 30: {   /* ProcessDebugObjectHandle: a handle to the debug object while debugged */
+        if (ret) *ret = sizeof(HANDLE);
+        if (!b || len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
+        bool dbg, only; tt_dbg_query(h, &dbg, &only);
+        *(HANDLE *)b = NULL;
+        if (!dbg) return ST_PORT_NOT_SET;
+        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
+        HANDLE dh = tt_handle_alloc(o);
+        if (!dh) { tt_object_release(o); return (NTSTATUS_)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+        *(HANDLE *)b = dh;
+        return ST_SUCCESS;
+    }
+    case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS */
+        if (!need(4)) return ST_INFO_LENGTH_MISMATCH;
+        bool dbg, only; tt_dbg_query(h, &dbg, &only);
+        *(ULONG *)b = dbg && only ? 0 : 1;
+        return ST_SUCCESS;
+    }
     case 26: {   /* ProcessWow64Information: the 32-bit PEB of a WOW64 process, else 0 */
         if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
         extern int tt_process_is_32bit(HANDLE h);
@@ -936,7 +959,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         return ST_SUCCESS;
     }
     case 9: { if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH; *(void **)b = (void *)t->start; return ST_SUCCESS; }   /* ThreadQuerySetWin32StartAddress */
-    case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; return ST_SUCCESS; }                       /* ThreadHideFromDebugger */
+    case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
     case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = t->finished ? 1 : 0; return ST_SUCCESS; } /* ThreadIsTerminated */
     case 12: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }                   /* ThreadAmILastThread */
     default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
@@ -956,6 +979,13 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
         tt_set_last_error(saved);
         if (ok) return ST_SUCCESS;
         return e == 1349 /* ERROR_BAD_TOKEN_TYPE */ ? (NTSTATUS_)0xC00000A8 /* STATUS_BAD_TOKEN_TYPE */ : ST_INVALID_HANDLE;
+    }
+    if (cls == 17) {   /* ThreadHideFromDebugger: no length; the thread's events no longer reach a debugger (debugapi.cpp) */
+        if (len) return ST_INFO_LENGTH_MISMATCH;
+        tt::Ref r; tt_thread *t = thread_of(h, r);
+        if (!t) return ST_INVALID_HANDLE;   /* (a thread of another process: not ours to hide) */
+        t->dbg_hidden = true;
+        return ST_SUCCESS;
     }
     if (cls == 38 && buf && len >= sizeof(UNICODE_STRING)) {   /* ThreadNameInformation */
         FN(std_, "kernel32", SetThreadDescription, LONG (WINAPI *SetThreadDescription_t)(HANDLE, const WCHAR *));

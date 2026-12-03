@@ -1,0 +1,1027 @@
+/* The Windows debugger API (src/debugapi.cpp): CreateProcess with DEBUG_ONLY_THIS_PROCESS, DebugActiveProcess(Stop),
+ * WaitForDebugEvent(Ex)/ContinueDebugEvent, the events and their contents, first and second chance exceptions, the
+ * initial breakpoint, Get/SetThreadContext of a stopped thread, single steps, hardware breakpoints, kill-on-exit,
+ * IsDebuggerPresent and the debug port queries, MiniDumpWriteDump of the debuggee. Error codes follow Wine's
+ * kernel32 debugger tests (Windows' answers).
+ *   debugapi.exe               everything
+ *   debugapi.exe child basic   the debuggee of the event sequence
+ *   debugapi.exe child attach  waits to be attached to and detached from
+ *   debugapi.exe child sleep   sleeps 1.5 s, exits 7
+ *   debugapi.exe mid K         debugs "child sleep" and ends without detaching, kill-on-exit K; exits with its pid
+ *   debugapi.exe child holdlock|hostile V F|lowattach P|breakfail|replylater   the debuggees of review 157's fixes */
+#include <stdio.h>
+#include <wchar.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include <winternl.h>
+#include <dbghelp.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+
+#ifdef _WIN64
+#define PC(c) (c).Rip
+#define AX(c) (c).Rax
+#else
+#define PC(c) (c).Eip
+#define AX(c) (c).Eax
+#endif
+#ifndef DBG_REPLY_LATER
+#define DBG_REPLY_LATER 0x40010001
+#endif
+
+typedef NTSTATUS (WINAPI *nqip_t)(HANDLE, int, void *, ULONG, ULONG *);
+typedef NTSTATUS (WINAPI *nsit_t)(HANDLE, int, void *, ULONG);
+typedef NTSTATUS (WINAPI *nqit_t)(HANDLE, int, void *, ULONG, ULONG *);
+static nqip_t pNtQueryInformationProcess;
+/* the runtime's test hook (src/debugapi.cpp): 0 our descriptor count; as a hostile debuggee: 1 NEWCHILD for a pid,
+ * 2 LOAD_DLL whose image is a FIFO at a path, 3 the port unread for a ms, 4 an exception claiming 0xFFFFFFFF parameters */
+typedef LONG_PTR (WINAPI *dbgtest_t)(int, ULONG_PTR, const char *);
+static dbgtest_t dbgtest;
+
+static char self_path[MAX_PATH];
+static HANDLE start_child(const char *args, DWORD flags, PROCESS_INFORMATION *pi)
+{
+    char cmd[MAX_PATH + 64];
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self_path, args);
+    STARTUPINFOA si = { sizeof si };
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, pi)) return NULL;
+    return pi->hProcess;
+}
+
+/* ------------------------------------------------------------------ the debuggees */
+
+static volatile LONG veh_seen;
+static LONG CALLBACK child_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == 0xE0000001) { veh_seen++; return EXCEPTION_CONTINUE_EXECUTION; }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD WINAPI exits_42(void *p) { (void)p; return 42; }
+/* the int3 the debugger stops at: eax 0x1111 there, what it set afterwards (single step over the nop) */
+static unsigned __attribute__((noinline)) reg_probe(void)
+{
+    unsigned v;
+    __asm__ volatile("movl $0x1111, %%eax\n\tint3\n\tnop\n\tmovl %%eax, %0" : "=r"(v) : : "eax", "memory");
+    return v;
+}
+static int child_basic(void)
+{
+    OutputDebugStringA("hello A");
+    OutputDebugStringW(L"hello W");
+    OutputDebugStringW(L"hello W2");
+    HANDLE t = CreateThread(NULL, 0, exits_42, NULL, 0, NULL);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    unsigned v = reg_probe();
+    AddVectoredExceptionHandler(1, child_veh);
+    RaiseException(0xE0000001, 0, 0, NULL);   /* first chance: not handled by the debugger, the VEH continues */
+    char r[64];
+    snprintf(r, sizeof r, "R %d %x %ld", IsDebuggerPresent() ? 1 : 0, v, veh_seen);
+    OutputDebugStringA(r);
+    RaiseException(0xE0000002, 0, 0, NULL);   /* nobody handles it: second chance, the end */
+    return 0;
+}
+static int child_attach(void)
+{
+    char name[64];
+    snprintf(name, sizeof name, "dbgtest_ready_%lu", GetCurrentProcessId());
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
+    snprintf(name, sizeof name, "dbgtest_go_%lu", GetCurrentProcessId());
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, name);
+    if (!ready || !go) return 100;
+    SetEvent(ready);
+    int seen = 0;
+    while (WaitForSingleObject(go, 5) == WAIT_TIMEOUT) if (IsDebuggerPresent()) seen = 1;
+    return seen | (IsDebuggerPresent() ? 0 : 2);
+}
+static int child_sleep(void) { Sleep(1500); return 7; }
+/* a thread holds the loader lock (LdrLockLoaderLock, as a DllMain would) while the debugger attaches */
+static HANDLE hold_ready;
+static DWORD WINAPI hold_lock(void *p)
+{
+    (void)p;
+    NTSTATUS (WINAPI *lock)(ULONG, ULONG *, ULONG_PTR *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrLockLoaderLock");
+    NTSTATUS (WINAPI *unlock)(ULONG, ULONG_PTR) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnlockLoaderLock");
+    ULONG_PTR cookie = 0;
+    lock(0, NULL, &cookie);
+    SetEvent(hold_ready);
+    Sleep(1500);
+    unlock(0, cookie);
+    return 0;
+}
+static int child_holdlock(void)
+{
+    char name[64];
+    snprintf(name, sizeof name, "dbgtest_ready_%lu", GetCurrentProcessId());
+    hold_ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
+    snprintf(name, sizeof name, "dbgtest_go_%lu", GetCurrentProcessId());
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, name);
+    if (!hold_ready || !go) return 100;
+    CloseHandle(CreateThread(NULL, 0, hold_lock, NULL, 0, NULL));
+    WaitForSingleObject(go, 20000);
+    return 0;
+}
+/* what a hostile debuggee can send its debugger: a NEWCHILD for an unrelated process (victim), next to a real child; an
+ * exception claiming 0xFFFFFFFF parameters; a LOAD_DLL whose image is a FIFO; then it stops reading its port */
+static int child_hostile(DWORD victim, const char *fifo)
+{
+    if (!dbgtest) return 100;
+    if (!dbgtest(1, victim, NULL)) return 101;
+    OutputDebugStringA("forged");
+    PROCESS_INFORMATION pi;
+    if (!start_child("child sleep", 0, &pi)) return 102;   /* debugged with us (DEBUG_PROCESS) */
+    WaitForSingleObject(pi.hProcess, 10000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    dbgtest(4, 0xE0000010, NULL);
+    if (!dbgtest(2, 0x12340000, fifo)) return 103;
+    dbgtest(3, 3000, NULL);
+    OutputDebugStringA("stall");
+    return 0;
+}
+static int child_lowattach(DWORD target)
+{
+    for (int i = 0; i < 40; i++) {
+        SetLastError(0xdead);
+        if (DebugActiveProcess(target) || GetLastError() != ERROR_ACCESS_DENIED) return 2;
+    }
+    return 79;
+}
+static int child_breakfail(void)
+{
+    LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    if (!region || region(22, 1)) return 100;   /* the next thread start fails (TITANIA_TEST_HOOKS=1) */
+    OutputDebugStringA("armed");
+    Sleep(100);
+    return 5;
+}
+static DWORD WINAPI raise_e20(void *p) { (void)p; RaiseException(0xE0000020, 0, 0, NULL); return 0; }
+static int child_replylater(void)
+{
+    HANDLE t = CreateThread(NULL, 0, raise_e20, NULL, 0, NULL);
+    WaitForSingleObject(t, 20000);
+    CloseHandle(t);
+    return 3;
+}
+/* a debugger that ends without detaching */
+static int mid(int kill)
+{
+    PROCESS_INFORMATION pi;
+    if (!start_child("child sleep", DEBUG_ONLY_THIS_PROCESS, &pi)) return 0;
+    if (!kill && !DebugSetProcessKillOnExit(FALSE)) return 0;
+    DEBUG_EVENT ev;
+    while (WaitForDebugEvent(&ev, 5000)) {
+        BOOL bp = ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT;
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) CloseHandle(ev.u.CreateProcessInfo.hFile);
+        if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) CloseHandle(ev.u.LoadDll.hFile);
+        ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+        if (bp) break;
+    }
+    return (int)pi.dwProcessId;
+}
+
+/* ------------------------------------------------------------------ helpers */
+
+static BOOL read_mem(HANDLE p, const void *a, void *buf, SIZE_T n) { SIZE_T got = 0; return ReadProcessMemory(p, a, buf, n, &got) && got == n; }
+/* lpImageName: a pointer in the debuggee to a pointer to the name */
+static BOOL image_name(HANDLE p, void *ptr, WCHAR *out, int cap)
+{
+    void *s = NULL;
+    if (!ptr || !read_mem(p, ptr, &s, sizeof s) || !s) return FALSE;
+    for (int i = 0; i < cap; i++) { if (!read_mem(p, (WCHAR *)s + i, &out[i], 2)) return FALSE; if (!out[i]) return TRUE; }
+    return FALSE;
+}
+static BOOL ends_with(const WCHAR *s, const WCHAR *tail)
+{
+    size_t a = wcslen(s), b = wcslen(tail);
+    return a >= b && !_wcsicmp(s + a - b, tail);
+}
+
+/* ------------------------------------------------------------------ no debugger */
+
+static void test_not_debugged(void)
+{
+    CHECK(!IsDebuggerPresent());
+    BOOL b = TRUE;
+    CHECK(CheckRemoteDebuggerPresent(GetCurrentProcess(), &b) && !b);
+    /* bad arguments (Wine's tests: ERROR_INVALID_PARAMETER, the output untouched) */
+    b = TRUE; SetLastError(0xdeadbeef);
+    CHECK(!CheckRemoteDebuggerPresent(NULL, &b) && GetLastError() == ERROR_INVALID_PARAMETER && b);
+    SetLastError(0xdeadbeef);
+    CHECK(!CheckRemoteDebuggerPresent(GetCurrentProcess(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ULONG_PTR port = 1; HANDLE obj = (HANDLE)1; ULONG flags = 0, ret = 0;
+    CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 7 /* ProcessDebugPort */, &port, sizeof port, NULL) == 0 && port == 0);
+    CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 30 /* ProcessDebugObjectHandle */, &obj, sizeof obj, &ret) == (NTSTATUS)0xC0000353 && obj == NULL);
+    CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 30, &obj, 1, &ret) == (NTSTATUS)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 31 /* ProcessDebugFlags */, &flags, sizeof flags, NULL) == 0 && flags == 1);
+    /* the API without a debug object (a thread that never debugged) */
+    DEBUG_EVENT ev;
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugSetProcessKillOnExit(TRUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!WaitForDebugEvent(&ev, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!ContinueDebugEvent(GetCurrentProcessId(), GetCurrentThreadId(), DBG_CONTINUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcess(GetCurrentProcessId()));   /* never oneself */
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcess(0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcess(0x7FFFFFF0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcessStop(0x7FFFFFF0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(DebugBreakProcess(GetCurrentProcess()));   /* not debugged: the break-in does nothing */
+    Sleep(50);
+    /* ThreadHideFromDebugger: no length; then it says so */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    nsit_t set = (nsit_t)GetProcAddress(nt, "NtSetInformationThread");
+    nqit_t q = (nqit_t)GetProcAddress(nt, "NtQueryInformationThread");
+    BOOLEAN hidden = 0;
+    CHECK(set(GetCurrentThread(), 17, &hidden, 1) == (NTSTATUS)0xC0000004);
+    CHECK(q(GetCurrentThread(), 17, &hidden, 1, NULL) == 0 && !hidden);
+}
+
+/* ------------------------------------------------------------------ the event sequence of a created debuggee */
+
+static void dump_check(HANDLE proc, DWORD pid, DWORD tid, HANDLE thread, const EXCEPTION_RECORD *er)
+{
+    char path[MAX_PATH];
+    GetTempPathA(sizeof path, path);
+    strcat(path, "dbgapi_test.dmp");
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    CONTEXT ctx = { 0 };
+    ctx.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(thread, &ctx));
+    EXCEPTION_RECORD rec = *er;
+    EXCEPTION_POINTERS ep = { &rec, &ctx };
+    MINIDUMP_EXCEPTION_INFORMATION mei = { tid, &ep, FALSE };
+    CHECK(MiniDumpWriteDump(proc, pid, f, MiniDumpNormal, &mei, NULL, NULL));
+    DWORD size = GetFileSize(f, NULL);
+    CHECK(size > 1024);
+    HANDLE map = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+    void *base = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(base != NULL);
+    if (base) {
+        MINIDUMP_DIRECTORY *dir; void *s; ULONG n;
+        CHECK(MiniDumpReadDumpStream(base, ThreadListStream, &dir, &s, &n));
+        BOOL found = FALSE;
+        if (s) { MINIDUMP_THREAD_LIST *tl = s; for (ULONG i = 0; i < tl->NumberOfThreads; i++) if (tl->Threads[i].ThreadId == tid) found = tl->Threads[i].Stack.Memory.DataSize > 0; }
+        CHECK(found);   /* the stopped thread, with its stack */
+        s = NULL;
+        CHECK(MiniDumpReadDumpStream(base, ModuleListStream, &dir, &s, &n));
+        found = FALSE;
+        if (s) {
+            MINIDUMP_MODULE_LIST *ml = s;
+            for (ULONG i = 0; i < ml->NumberOfModules; i++) {
+                MINIDUMP_STRING *ms = (MINIDUMP_STRING *)((BYTE *)base + ml->Modules[i].ModuleNameRva);
+                if (ends_with(ms->Buffer, L"debugapi.exe")) found = TRUE;
+            }
+            CHECK(ml->NumberOfModules >= 3);
+        }
+        CHECK(found);   /* the debuggee's modules, not ours (the same program: its name only tells that it is there) */
+        s = NULL;
+        CHECK(MiniDumpReadDumpStream(base, ExceptionStream, &dir, &s, &n));
+        if (s) {
+            MINIDUMP_EXCEPTION_STREAM *es = s;
+            CHECK(es->ThreadId == tid && es->ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT);
+            CHECK(es->ThreadContext.DataSize >= sizeof(CONTEXT) - 512);
+        }
+        s = NULL;
+        CHECK(MiniDumpReadDumpStream(base, MemoryListStream, &dir, &s, &n));
+        if (s) CHECK(((MINIDUMP_MEMORY_LIST *)s)->NumberOfMemoryRanges >= 1);
+        s = NULL;
+        CHECK(MiniDumpReadDumpStream(base, MiscInfoStream, &dir, &s, &n));
+        if (s) CHECK(((MINIDUMP_MISC_INFO *)s)->ProcessId == pid);
+        UnmapViewOfFile(base);
+    }
+    if (map) CloseHandle(map);
+    CloseHandle(f);
+    DeleteFileA(path);
+    /* not its process: a process handle of another process with another id */
+    SetLastError(0xdeadbeef);
+    f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), f, MiniDumpNormal, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(f);
+    DeleteFileA(path);
+}
+
+static void test_created(void)
+{
+    PROCESS_INFORMATION pi;
+    CHECK(start_child("child basic", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    BOOL b = FALSE;
+    CHECK(CheckRemoteDebuggerPresent(pi.hProcess, &b) && b);
+    ULONG_PTR port = 0; ULONG flags = 1;
+    CHECK(pNtQueryInformationProcess(pi.hProcess, 7, &port, sizeof port, NULL) == 0 && port == (ULONG_PTR)-1);
+    CHECK(pNtQueryInformationProcess(pi.hProcess, 31, &flags, sizeof flags, NULL) == 0 && flags == 0);   /* DEBUG_ONLY_THIS_PROCESS */
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcess(pi.dwProcessId) && GetLastError() == ERROR_INVALID_PARAMETER);   /* ours already */
+
+    DEBUG_EVENT ev, de;
+    int n = 0, dlls = 0, ods = 0, bps = 0, steps = 0, e1 = 0, e2_first = 0, e2_second = 0, replayed = 0;
+    BOOL kernel32 = FALSE, created = FALSE, exited = FALSE, thread_ok = FALSE;
+    DWORD worker = 0;
+    void *bp_addr = NULL;
+    BOOL use_ex = TRUE;
+    while (!exited && n++ < 400) {
+        BOOL got = use_ex ? WaitForDebugEventEx(&ev, 10000) : WaitForDebugEvent(&ev, 10000);
+        CHECK(got);
+        if (!got) break;
+        use_ex = TRUE;
+        CHECK(ev.dwProcessId == pi.dwProcessId);
+        DWORD status = DBG_CONTINUE;
+        switch (ev.dwDebugEventCode) {
+        case CREATE_PROCESS_DEBUG_EVENT: {
+            CREATE_PROCESS_DEBUG_INFO *c = &ev.u.CreateProcessInfo;
+            CHECK(n == 1);   /* the first one (bug: the DLLs loaded before the port came went out first, then again) */
+            if (n != 1) printf("CREATE_PROCESS as event %d\n", n);
+            created = TRUE;
+            CHECK(ev.dwThreadId == pi.dwThreadId && GetThreadId(c->hThread) == pi.dwThreadId);
+            CHECK(GetProcessId(c->hProcess) == pi.dwProcessId);
+            WORD mz = 0;
+            CHECK(read_mem(pi.hProcess, c->lpBaseOfImage, &mz, 2) && mz == 0x5A4D);
+            CHECK(c->hFile && GetFileSize(c->hFile, NULL) > 1024);
+            CHECK(c->lpStartAddress != NULL && c->lpThreadLocalBase != NULL);
+            WCHAR name[MAX_PATH];
+            CHECK(c->fUnicode && image_name(pi.hProcess, c->lpImageName, name, MAX_PATH) && ends_with(name, L"debugapi.exe"));
+            CloseHandle(c->hFile);
+            /* wrong thread, wrong status: refused, the event stays */
+            SetLastError(0xdeadbeef);
+            CHECK(!ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId + 1, DBG_CONTINUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(!ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, 0x1234) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(!ContinueDebugEvent(ev.dwProcessId + 1, ev.dwThreadId, DBG_CONTINUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+            /* the debuggee waits: no other event, it has not ended */
+            DEBUG_EVENT none;
+            SetLastError(0xdeadbeef);
+            CHECK(!WaitForDebugEvent(&none, 100) && GetLastError() == ERROR_SEM_TIMEOUT);
+            DWORD code = 0;
+            CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE);
+            break;
+        }
+        case LOAD_DLL_DEBUG_EVENT: {
+            LOAD_DLL_DEBUG_INFO *l = &ev.u.LoadDll;
+            WCHAR name[MAX_PATH];
+            CHECK(l->lpBaseOfDll != NULL);
+            if (image_name(pi.hProcess, l->lpImageName, name, MAX_PATH) && ends_with(name, L"kernel32.dll")) kernel32 = TRUE;
+            if (l->hFile) CloseHandle(l->hFile);
+            if (dlls++ == 0) {   /* DBG_REPLY_LATER: the same event again */
+                de = ev;
+                CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_REPLY_LATER));
+                CHECK(WaitForDebugEvent(&ev, 5000));
+                CHECK(ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.dwThreadId == de.dwThreadId && ev.u.LoadDll.lpBaseOfDll == de.u.LoadDll.lpBaseOfDll);
+                if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+                replayed = 1;
+            }
+            break;
+        }
+        case EXCEPTION_DEBUG_EVENT: {
+            EXCEPTION_RECORD *r = &ev.u.Exception.ExceptionRecord;
+            if (r->ExceptionCode == EXCEPTION_BREAKPOINT && bps == 0) {   /* the initial breakpoint, after the static imports */
+                bps++;
+                CHECK(ev.u.Exception.dwFirstChance && ev.dwThreadId == pi.dwThreadId && dlls > 0 && kernel32);
+            } else if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {   /* reg_probe's int3 */
+                bps++;
+                bp_addr = r->ExceptionAddress;
+                HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);   /* another process's thread */
+                CHECK(th != NULL);
+                CONTEXT c = { 0 };
+                c.ContextFlags = CONTEXT_FULL;
+                CHECK(GetThreadContext(th, &c));
+                CHECK(PC(c) == (ULONG_PTR)r->ExceptionAddress + 1);   /* after the int3, as on Windows */
+                CHECK((AX(c) & 0xFFFF) == 0x1111);
+                BYTE op = 0;
+                CHECK(read_mem(pi.hProcess, r->ExceptionAddress, &op, 1) && op == 0xCC);
+                dump_check(pi.hProcess, pi.dwProcessId, ev.dwThreadId, th, r);
+                AX(c) = 0x2222;
+                c.EFlags |= 0x100;   /* a single step after the nop */
+                CHECK(SetThreadContext(th, &c));
+                CONTEXT c2 = { 0 }; c2.ContextFlags = CONTEXT_FULL;
+                CHECK(GetThreadContext(th, &c2) && (AX(c2) & 0xFFFF) == 0x2222);
+                CHECK(GetThreadId(th) == ev.dwThreadId);
+                CloseHandle(th);
+            } else if (r->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+                steps++;
+                CHECK(bp_addr && r->ExceptionAddress == (BYTE *)bp_addr + 2);   /* the nop ran, nothing more */
+            } else if (r->ExceptionCode == 0xE0000001) {
+                e1++;
+                CHECK(ev.u.Exception.dwFirstChance);
+                status = DBG_EXCEPTION_NOT_HANDLED;
+            } else if (r->ExceptionCode == 0xE0000002) {
+                if (ev.u.Exception.dwFirstChance) e2_first++; else e2_second++;
+                status = DBG_EXCEPTION_NOT_HANDLED;
+            } else { printf("unexpected exception %#lx\n", r->ExceptionCode); fails++; status = DBG_EXCEPTION_NOT_HANDLED; }
+            break;
+        }
+        case OUTPUT_DEBUG_STRING_EVENT: {
+            OUTPUT_DEBUG_STRING_INFO *o = &ev.u.DebugString;
+            char buf[128] = { 0 };
+            SIZE_T len = o->nDebugStringLength * (o->fUnicode ? 2 : 1);
+            CHECK(len < sizeof buf && read_mem(pi.hProcess, o->lpDebugStringData, buf, len));
+            ods++;
+            if (ods == 1) CHECK(!o->fUnicode && o->nDebugStringLength == 8 && !strcmp(buf, "hello A"));
+            if (ods == 2) { CHECK(o->fUnicode && o->nDebugStringLength == 8 && !wcscmp((WCHAR *)buf, L"hello W")); use_ex = FALSE; }
+            if (ods == 3) CHECK(!o->fUnicode && !strcmp(buf, "hello W2"));   /* WaitForDebugEvent: the ANSI string */
+            if (ods == 4) { CHECK(!strcmp(buf, "R 1 2222 1")); if (strcmp(buf, "R 1 2222 1")) printf("child says %s\n", buf); }
+            break;
+        }
+        case CREATE_THREAD_DEBUG_EVENT:
+            if (!worker) {
+                worker = ev.dwThreadId;
+                CHECK(ev.u.CreateThread.hThread && GetThreadId(ev.u.CreateThread.hThread) == worker);
+                CHECK(ev.u.CreateThread.lpStartAddress != NULL && ev.u.CreateThread.lpThreadLocalBase != NULL);
+            }
+            break;
+        case EXIT_THREAD_DEBUG_EVENT:
+            if (ev.dwThreadId == worker) thread_ok = ev.u.ExitThread.dwExitCode == 42;
+            break;
+        case EXIT_PROCESS_DEBUG_EVENT:
+            exited = TRUE;
+            CHECK(ev.u.ExitProcess.dwExitCode == 0xE0000002);
+            break;
+        case UNLOAD_DLL_DEBUG_EVENT: break;
+        default: printf("unexpected event %lu\n", ev.dwDebugEventCode); fails++;
+        }
+        CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status));
+    }
+    CHECK(created && exited && replayed && thread_ok && worker);
+    CHECK(bps == 2 && steps == 1 && ods == 4 && e1 == 1 && e2_first == 1 && e2_second == 1);
+    if (!(bps == 2 && steps == 1 && ods == 4 && e1 == 1 && e2_first == 1 && e2_second == 1))
+        printf("bps %d steps %d ods %d e1 %d e2 %d/%d\n", bps, steps, ods, e1, e2_first, e2_second);
+    /* after EXIT_PROCESS: nothing more; its id is no longer ours */
+    SetLastError(0xdeadbeef);
+    CHECK(!WaitForDebugEvent(&ev, 100) && GetLastError() == ERROR_SEM_TIMEOUT);
+    SetLastError(0xdeadbeef);
+    CHECK(!ContinueDebugEvent(pi.dwProcessId, pi.dwThreadId, DBG_CONTINUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 0xE0000002);   /* bug: the port's close after EXIT_PROCESS killed it first */
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* ------------------------------------------------------------------ attach and detach */
+
+static void test_attach(void)
+{
+    PROCESS_INFORMATION pi;
+    CHECK(start_child("child attach", CREATE_SUSPENDED, &pi) != NULL);
+    if (!pi.hProcess) return;
+    char name[64];
+    snprintf(name, sizeof name, "dbgtest_ready_%lu", pi.dwProcessId);
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, name);
+    snprintf(name, sizeof name, "dbgtest_go_%lu", pi.dwProcessId);
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, name);
+    ResumeThread(pi.hThread);
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    BOOL b = TRUE;
+    CHECK(CheckRemoteDebuggerPresent(pi.hProcess, &b) && !b);
+    CHECK(DebugActiveProcess(pi.dwProcessId));
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcess(pi.dwProcessId) && GetLastError() == ERROR_INVALID_PARAMETER);
+    b = FALSE;
+    CHECK(CheckRemoteDebuggerPresent(pi.hProcess, &b) && b);
+    DEBUG_EVENT ev;
+    int n = 0, dlls = 0;
+    BOOL cp = FALSE, bp = FALSE, done = FALSE;
+    DWORD breakin = 0;
+    while (!done && n++ < 400 && WaitForDebugEvent(&ev, 10000)) {
+        switch (ev.dwDebugEventCode) {
+        case CREATE_PROCESS_DEBUG_EVENT:
+            CHECK(n == 1 && ev.dwThreadId == pi.dwThreadId);
+            CHECK(GetThreadId(ev.u.CreateProcessInfo.hThread) == pi.dwThreadId);
+            if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+            cp = TRUE;
+            break;
+        case LOAD_DLL_DEBUG_EVENT: dlls++; if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile); break;
+        case CREATE_THREAD_DEBUG_EVENT: breakin = ev.dwThreadId; break;   /* (the last one is the break-in thread) */
+        case EXCEPTION_DEBUG_EVENT:
+            CHECK(ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT && ev.dwThreadId == breakin);
+            bp = TRUE;
+            break;
+        case EXIT_THREAD_DEBUG_EVENT: if (bp && ev.dwThreadId == breakin) done = TRUE; break;
+        }
+        CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE));
+    }
+    CHECK(cp && bp && done && dlls > 0);
+    Sleep(50);   /* (the child notices IsDebuggerPresent) */
+    CHECK(DebugActiveProcessStop(pi.dwProcessId));
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcessStop(pi.dwProcessId) && GetLastError() == ERROR_INVALID_PARAMETER);
+    b = TRUE;
+    for (int i = 0; i < 100 && CheckRemoteDebuggerPresent(pi.hProcess, &b) && b; i++) Sleep(10);
+    CHECK(!b);
+    SetEvent(go);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 3);   /* it saw the debugger, and saw it go */
+    if (code != 3) printf("attach child: %lu\n", code);
+    CloseHandle(ready); CloseHandle(go); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* ------------------------------------------------------------------ the other architecture's debugapi.exe */
+
+static char other_path[MAX_PATH];   /* build32\tests\debugapi.exe beside build\tests\, or the other way round */
+static BOOL find_other(void)
+{
+    const char *mine = sizeof(void *) == 8 ? "\\build\\tests\\" : "\\build32\\tests\\";
+    const char *theirs = sizeof(void *) == 8 ? "\\build32\\tests\\" : "\\build\\tests\\";
+    char *p = strstr(self_path, mine);
+    if (!p) return FALSE;
+    snprintf(other_path, sizeof other_path, "%.*s%s%s", (int)(p - self_path), self_path, theirs, p + strlen(mine));
+    return GetFileAttributesA(other_path) != INVALID_FILE_ATTRIBUTES;
+}
+static HANDLE start_other(const char *args, DWORD flags, PROCESS_INFORMATION *pi)
+{
+    char cmd[MAX_PATH + 64];
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", other_path, args);
+    STARTUPINFOA si = { sizeof si };
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, pi)) return NULL;
+    return pi->hProcess;
+}
+#ifdef _WIN64
+/* a 64-bit debugger, a 32-bit debuggee: the events with 32-bit addresses, Wow64Get/SetThreadContext */
+static void test_cross(void)
+{
+    PROCESS_INFORMATION pi;
+    CHECK(start_other("child basic", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    BOOL wow = FALSE;
+    CHECK(IsWow64Process(pi.hProcess, &wow) && wow);
+    DEBUG_EVENT ev;
+    int n = 0, bps = 0, ods = 0;
+    BOOL exited = FALSE, created = FALSE, k32 = FALSE;
+    while (!exited && n++ < 400) {
+        BOOL got = WaitForDebugEvent(&ev, 10000);
+        CHECK(got);
+        if (!got) break;
+        DWORD status = DBG_CONTINUE;
+        switch (ev.dwDebugEventCode) {
+        case CREATE_PROCESS_DEBUG_EVENT: {
+            CHECK(n == 1);
+            created = TRUE;
+            WCHAR name[MAX_PATH];
+            CHECK((ULONG_PTR)ev.u.CreateProcessInfo.lpBaseOfImage < 0x100000000ull);
+            WORD mz = 0;
+            CHECK(read_mem(pi.hProcess, ev.u.CreateProcessInfo.lpBaseOfImage, &mz, 2) && mz == 0x5A4D);
+            /* lpImageName points at a 32-bit pointer in a 32-bit debuggee */
+            DWORD p32 = 0;
+            CHECK(read_mem(pi.hProcess, ev.u.CreateProcessInfo.lpImageName, &p32, 4) && p32);
+            for (int i = 0; p32 && i < MAX_PATH; i++) { if (!read_mem(pi.hProcess, (WCHAR *)(ULONG_PTR)p32 + i, &name[i], 2)) { name[0] = 0; break; } if (!name[i]) break; }
+            CHECK(ends_with(name, L"debugapi.exe"));
+            if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+            break;
+        }
+        case LOAD_DLL_DEBUG_EVENT: {
+            DWORD p32 = 0; WCHAR name[MAX_PATH] = { 0 };
+            if (read_mem(pi.hProcess, ev.u.LoadDll.lpImageName, &p32, 4) && p32)
+                for (int i = 0; i < MAX_PATH; i++) { if (!read_mem(pi.hProcess, (WCHAR *)(ULONG_PTR)p32 + i, &name[i], 2)) break; if (!name[i]) break; }
+            if (ends_with(name, L"kernel32.dll")) k32 = TRUE;
+            if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+            break;
+        }
+        case EXCEPTION_DEBUG_EVENT: {
+            EXCEPTION_RECORD *r = &ev.u.Exception.ExceptionRecord;
+            if (r->ExceptionCode == EXCEPTION_BREAKPOINT && bps++ == 1) {   /* reg_probe's int3 */
+                HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
+                WOW64_CONTEXT c = { 0 };
+                c.ContextFlags = WOW64_CONTEXT_FULL;
+                CHECK(th && Wow64GetThreadContext(th, &c));
+                CHECK(c.Eip == (DWORD)(ULONG_PTR)r->ExceptionAddress + 1 && (c.Eax & 0xFFFF) == 0x1111);
+                c.Eax = 0x2222;
+                CHECK(Wow64SetThreadContext(th, &c));
+                if (th) CloseHandle(th);
+            } else if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {
+                CHECK(k32);   /* the initial breakpoint: after the static imports */
+            } else if (r->ExceptionCode != EXCEPTION_SINGLE_STEP) status = DBG_EXCEPTION_NOT_HANDLED;
+            break;
+        }
+        case OUTPUT_DEBUG_STRING_EVENT: {
+            char buf[64] = { 0 };
+            if (++ods == 4) {
+                CHECK(ev.u.DebugString.nDebugStringLength < sizeof buf && read_mem(pi.hProcess, ev.u.DebugString.lpDebugStringData, buf, ev.u.DebugString.nDebugStringLength));
+                CHECK(!strcmp(buf, "R 1 2222 1"));
+                if (strcmp(buf, "R 1 2222 1")) printf("32-bit child says %s\n", buf);
+            }
+            break;
+        }
+        case EXIT_PROCESS_DEBUG_EVENT: exited = TRUE; CHECK(ev.u.ExitProcess.dwExitCode == 0xE0000002); break;
+        }
+        CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status));
+    }
+    CHECK(created && exited && bps == 2 && ods == 4);
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+#else
+/* a 32-bit debugger can not debug a 64-bit process: ERROR_NOT_SUPPORTED, from CreateProcess and DebugActiveProcess */
+static void test_cross(void)
+{
+    PROCESS_INFORMATION pi = { 0 };
+    SetLastError(0xdeadbeef);
+    CHECK(start_other("child sleep", DEBUG_ONLY_THIS_PROCESS, &pi) == NULL && GetLastError() == ERROR_NOT_SUPPORTED);
+    CHECK(start_other("child sleep", 0, &pi) != NULL);
+    if (!pi.hProcess) return;
+    SetLastError(0xdeadbeef);
+    CHECK(!DebugActiveProcess(pi.dwProcessId) && GetLastError() == ERROR_NOT_SUPPORTED);
+    BOOL b = TRUE;
+    CHECK(CheckRemoteDebuggerPresent(pi.hProcess, &b) && !b);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+#endif
+
+/* ------------------------------------------------------------------ review 157 */
+
+/* debugs pi to its EXIT_PROCESS; fn: an event's status (0: the default; 1: fn continued it). Its exit code. */
+typedef DWORD (*ev_fn)(DEBUG_EVENT *ev, void *ctx);
+static DWORD debug_loop(PROCESS_INFORMATION *pi, ev_fn fn, void *ctx)
+{
+    DEBUG_EVENT ev;
+    DWORD code = 0xdead;
+    for (int n = 0; n < 2000 && WaitForDebugEvent(&ev, 10000); n++) {
+        DWORD st = fn ? fn(&ev, ctx) : 0;
+        if (!st) st = ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT ? DBG_EXCEPTION_NOT_HANDLED : DBG_CONTINUE;
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+        if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+        if (st != 1) CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, st));
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT && ev.dwProcessId == pi->dwProcessId) { code = ev.u.ExitProcess.dwExitCode; break; }
+    }
+    return code;
+}
+static BOOL is_ods(DEBUG_EVENT *ev, const char *want)
+{
+    char buf[64] = { 0 };
+    if (ev->dwDebugEventCode != OUTPUT_DEBUG_STRING_EVENT || ev->u.DebugString.fUnicode) return FALSE;
+    HANDLE p = OpenProcess(PROCESS_VM_READ, FALSE, ev->dwProcessId);
+    SIZE_T got = 0;
+    BOOL ok = p && ReadProcessMemory(p, ev->u.DebugString.lpDebugStringData, buf, sizeof buf - 1, &got);
+    if (p) CloseHandle(p);
+    return ok && !strcmp(buf, want);
+}
+
+/* H1: a thread of the debuggee holds the loader lock (in a DllMain, LdrLockLoaderLock) as the debugger attaches: the
+ * attach waits for it and completes (bug: the thread was frozen first, holding it, and the attach hung) */
+static void test_attach_loader_lock(void)
+{
+    PROCESS_INFORMATION pi;
+    CHECK(start_child("child holdlock", CREATE_SUSPENDED, &pi) != NULL);
+    if (!pi.hProcess) return;
+    char name[64];
+    snprintf(name, sizeof name, "dbgtest_ready_%lu", pi.dwProcessId);
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, name);
+    snprintf(name, sizeof name, "dbgtest_go_%lu", pi.dwProcessId);
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, name);
+    ResumeThread(pi.hThread);
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    CHECK(DebugActiveProcess(pi.dwProcessId));
+    DEBUG_EVENT ev;
+    BOOL cp = FALSE, bp = FALSE;
+    for (int n = 0; n < 400 && !bp && WaitForDebugEvent(&ev, 10000); n++) {
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) { cp = TRUE; if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile); }
+        if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+        if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) bp = TRUE;
+        ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+    }
+    CHECK(cp && bp);
+    CHECK(DebugActiveProcessStop(pi.dwProcessId));
+    SetEvent(go);
+    if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) { CHECK(!"holdlock child ended"); TerminateProcess(pi.hProcess, 1); }
+    CloseHandle(ready); CloseHandle(go); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* M2, L1, M3, L2: a hostile debuggee */
+struct hostile { DWORD victim, main; int children; BOOL forged, nparams, fifo, stall; DWORD fifo_ms; HANDLE fifo_file, watchdog; };
+static DWORD WINAPI fifo_watchdog(void *p);
+static DWORD hostile_ev(DEBUG_EVENT *ev, void *p)
+{
+    struct hostile *h = p;
+    if (ev->dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev->dwProcessId != h->main) h->children++;
+    if (is_ods(ev, "forged")) {   /* the victim was not taken as a debuggee (bug: it was) */
+        h->forged = TRUE;
+        SetLastError(0xdeadbeef);
+        CHECK(!DebugActiveProcessStop(h->victim) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    if (ev->dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev->u.Exception.ExceptionRecord.ExceptionCode == 0xE0000010) {
+        h->nparams = TRUE;
+        CHECK(ev->u.Exception.ExceptionRecord.NumberParameters <= EXCEPTION_MAXIMUM_PARAMETERS);
+        h->fifo_ms = GetTickCount();   /* the FIFO's LOAD_DLL is next */
+        h->watchdog = CreateThread(NULL, 0, fifo_watchdog, NULL, 0, NULL);
+    }
+    if (ev->dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev->u.LoadDll.lpBaseOfDll == (void *)0x12340000) {
+        h->fifo = TRUE; h->fifo_file = ev->u.LoadDll.hFile;
+        h->fifo_ms = GetTickCount() - h->fifo_ms;
+    }
+    if (is_ods(ev, "stall")) {   /* its port is not read for 3 s: our calls do not wait for it (bug: they blocked) */
+        h->stall = TRUE;
+        CHECK(ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE));
+        DWORD t0 = GetTickCount();
+        for (int i = 0; i < 20000; i++) DebugSetProcessKillOnExit(TRUE);   /* (more than a socket buffer of 8 MiB holds) */
+        DWORD ms = GetTickCount() - t0;
+        CHECK(ms < 1500);
+        if (ms >= 1500) printf("DebugSetProcessKillOnExit x20000 with the port unread: %lu ms\n", ms);
+        return 1;
+    }
+    return 0;
+}
+static HANDLE fifo_done;
+static const char *fifo_path;
+static DWORD WINAPI fifo_watchdog(void *p)
+{
+    (void)p;   /* (a debugger that opens the FIFO waits for a writer: one comes after 3 s) */
+    if (WaitForSingleObject(fifo_done, 3000) == WAIT_OBJECT_0) return 0;
+    HANDLE f = CreateFileA(fifo_path, GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    return 0;
+}
+static void test_hostile(void)
+{
+    if (!dbgtest) { CHECK(dbgtest != NULL); return; }
+    PROCESS_INFORMATION victim, pi;
+    CHECK(start_child("child sleep", 0, &victim) != NULL);
+    char tmp[MAX_PATH], fifo[MAX_PATH + 32], args[MAX_PATH + 64];
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(fifo, sizeof fifo, "%sdbgfifo_%lu", tmp, GetCurrentProcessId());
+    snprintf(args, sizeof args, "child hostile %lu \"%s\"", victim.dwProcessId, fifo);
+    CHECK(start_child(args, DEBUG_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    struct hostile h = { victim.dwProcessId, pi.dwProcessId };
+    fifo_path = fifo; fifo_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    debug_loop(&pi, hostile_ev, &h);
+    SetEvent(fifo_done);
+    if (h.watchdog) { WaitForSingleObject(h.watchdog, 5000); CloseHandle(h.watchdog); }
+    CloseHandle(fifo_done);
+    CHECK(h.forged && h.nparams && h.fifo && h.stall);
+    CHECK(h.children == 1);   /* its real child, debugged with it */
+    CHECK(h.fifo && !h.fifo_file);   /* not a regular file: no hFile (bug: the debugger opened the path, and waited) */
+    if (h.fifo_file) CloseHandle(h.fifo_file);
+    CHECK(h.fifo_ms < 2500);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    WaitForSingleObject(victim.hProcess, 10000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(victim.hProcess); CloseHandle(victim.hThread);
+}
+
+/* M1: a process of a lower integrity level asks to debug us, again and again: refused, and none of the sockets it sent
+ * stays with us (bug: each one did) */
+static void test_low_attach(void)
+{
+    if (!dbgtest) return;
+    LONG_PTR fds0 = dbgtest(0, 0, NULL);
+    HANDLE pt, rt, lt; TOKEN_MANDATORY_LABEL l = { { NULL, SE_GROUP_INTEGRITY } };
+    BYTE low[SECURITY_MAX_SID_SIZE]; DWORD ll = sizeof low;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &pt));
+    CHECK(CreateRestrictedToken(pt, 0, 0, NULL, 0, NULL, 0, NULL, &rt));
+    CHECK(CreateWellKnownSid(WinLowLabelSid, NULL, low, &ll));
+    l.Label.Sid = low;
+    CHECK(SetTokenInformation(rt, TokenIntegrityLevel, &l, sizeof l));
+    CHECK(DuplicateTokenEx(rt, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &lt));
+    WCHAR cmd[MAX_PATH + 64]; swprintf(cmd, MAX_PATH + 64, L"\"%hs\" child lowattach %lu", self_path, GetCurrentProcessId());
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    DWORD code = 0;
+    CHECK(CreateProcessAsUserW(lt, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 79);
+    LONG_PTR fds1 = dbgtest(0, 0, NULL);
+    CHECK(fds1 - fds0 < 10);
+    if (code != 79 || fds1 - fds0 >= 10) printf("lowattach: %lu, descriptors %ld -> %ld\n", code, (long)fds0, (long)fds1);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(lt); CloseHandle(rt); CloseHandle(pt);
+}
+
+/* L5: DebugBreakProcess whose break-in thread cannot start (the debuggee's broker starts it, a thread without a TEB):
+ * an error, the debuggee goes on (bug: the failure's last error went through the missing TEB: it crashed) */
+static DWORD breakfail_ev(DEBUG_EVENT *ev, void *p)
+{
+    if (is_ods(ev, "armed")) {
+        *(BOOL *)p = TRUE;
+        SetLastError(0xdeadbeef);
+        HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, ev->dwProcessId);
+        CHECK(!DebugBreakProcess(h) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        CloseHandle(h);
+    }
+    return 0;
+}
+static void test_breakin_fails(void)
+{
+    PROCESS_INFORMATION pi;
+    BOOL armed = FALSE;
+    CHECK(start_child("child breakfail", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    DWORD code = debug_loop(&pi, breakfail_ev, &armed);
+    CHECK(armed && code == 5);
+    if (code != 5) printf("breakfail child: %lx\n", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* DBG_REPLY_LATER for a thread the debugger suspended first: the event comes again only after ResumeThread */
+struct rl { DWORD tid; HANDLE th; int seen; };
+static DWORD rl_ev(DEBUG_EVENT *ev, void *p)
+{
+    struct rl *r = p;
+    if (ev->dwDebugEventCode == CREATE_THREAD_DEBUG_EVENT && !r->th) { r->tid = ev->dwThreadId; r->th = ev->u.CreateThread.hThread; }
+    if (ev->dwDebugEventCode != EXCEPTION_DEBUG_EVENT || ev->u.Exception.ExceptionRecord.ExceptionCode != 0xE0000020) return 0;
+    CHECK(ev->dwThreadId == r->tid);
+    if (r->seen++) return DBG_CONTINUE;
+    CHECK(SuspendThread(r->th) == 0);
+    CHECK(ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_REPLY_LATER));
+    DEBUG_EVENT none;
+    SetLastError(0xdeadbeef);
+    BOOL got = WaitForDebugEvent(&none, 300);
+    CHECK(!got && GetLastError() == ERROR_SEM_TIMEOUT);   /* suspended: not again yet */
+    if (got) printf("reply later, suspended: event %lu of thread %lu\n", none.dwDebugEventCode, none.dwThreadId);
+    CHECK(ResumeThread(r->th) == 1);
+    return 1;
+}
+static void test_reply_later_suspended(void)
+{
+    PROCESS_INFORMATION pi;
+    struct rl r = { 0 };
+    CHECK(start_child("child replylater", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    DWORD code = debug_loop(&pi, rl_ev, &r);
+    CHECK(r.seen == 2 && code == 3);
+    if (r.seen != 2 || code != 3) printf("reply later: seen %d, exit %lx\n", r.seen, code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* L4: OpenThread of another process's thread gets the rights asked for (bug: every handle could do everything) */
+static void test_open_thread_access(void)
+{
+    PROCESS_INFORMATION pi;
+    CHECK(start_child("child attach", CREATE_SUSPENDED, &pi) != NULL);
+    if (!pi.hProcess) return;
+    char name[64];
+    snprintf(name, sizeof name, "dbgtest_ready_%lu", pi.dwProcessId);
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, name);
+    snprintf(name, sizeof name, "dbgtest_go_%lu", pi.dwProcessId);
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, name);
+    ResumeThread(pi.hThread);
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    HANDLE q = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, pi.dwThreadId);
+    CHECK(q != NULL);
+    CONTEXT c = { 0 }; c.ContextFlags = CONTEXT_CONTROL;
+    SetLastError(0xdeadbeef);
+    CHECK(SuspendThread(q) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetThreadContext(q, &c) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef);
+    CHECK(!TerminateThread(q, 9) && GetLastError() == ERROR_ACCESS_DENIED);
+    HANDLE s = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, pi.dwThreadId);
+    CHECK(s != NULL);
+    CHECK(SuspendThread(s) == 0);
+    CHECK(GetThreadContext(s, &c));
+    CHECK(ResumeThread(s) == 1);
+    SetEvent(go);
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 2);
+    CloseHandle(q); CloseHandle(s); CloseHandle(ready); CloseHandle(go); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* ------------------------------------------------------------------ kill on exit */
+
+static void test_kill_on_exit(int kill)
+{
+    PROCESS_INFORMATION pi;
+    CHECK(start_child(kill ? "mid 1" : "mid 0", 0, &pi) != NULL);
+    if (!pi.hProcess) return;
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    DWORD pid = 0;
+    CHECK(GetExitCodeProcess(pi.hProcess, &pid) && pid != 0);
+    HANDLE c = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (kill) CHECK(!c || WaitForSingleObject(c, 2000) == WAIT_OBJECT_0);   /* ended with its debugger */
+    else {
+        CHECK(c != NULL);
+        if (c) {
+            CHECK(WaitForSingleObject(c, 100) == WAIT_TIMEOUT);   /* detached, it runs on */
+            CHECK(WaitForSingleObject(c, 5000) == WAIT_OBJECT_0);
+        }
+    }
+    if (c) CloseHandle(c);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* ------------------------------------------------------------------ hardware breakpoints and single steps, no debugger */
+
+static volatile LONG hw_hits, data_hits, tf_hits;
+static volatile DWORD watched;
+static void *hw_target;
+static LONG CALLBACK hw_veh(EXCEPTION_POINTERS *ep)
+{
+    CONTEXT *c = ep->ContextRecord;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if ((c->Dr6 & 1) && (void *)PC(*c) == hw_target) { hw_hits++; c->EFlags |= 0x10000; return EXCEPTION_CONTINUE_EXECUTION; }   /* RF: run it once */
+    if (c->Dr6 & 2) { data_hits++; return EXCEPTION_CONTINUE_EXECUTION; }
+    if (c->Dr6 & 0x4000) { tf_hits++; CHECK(!(c->EFlags & 0x100)); return EXCEPTION_CONTINUE_EXECUTION; }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static int __attribute__((noinline)) hw_fn(int x) { __asm__ volatile(""); return x + 1; }
+static DWORD WINAPI dr_sleeper(void *ready)
+{
+    if (!ready) return 0;
+    CONTEXT c = { 0 };
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = (ULONG_PTR)hw_fn; c.Dr1 = (ULONG_PTR)&watched;
+    c.Dr7 = 1 | 4 | (1 << 20) | (3 << 22);
+    SetThreadContext(GetCurrentThread(), &c);
+    SetEvent(ready);
+    Sleep(INFINITE);
+    return 0;
+}
+static void test_hw_breakpoints(void)
+{
+    PVOID h = AddVectoredExceptionHandler(1, hw_veh);
+    int (*volatile fn)(int) = hw_fn;
+    hw_target = (void *)hw_fn;
+    CONTEXT c = { 0 };
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = (ULONG_PTR)hw_fn;
+    c.Dr1 = (ULONG_PTR)&watched;
+    c.Dr7 = 1 | 4 | (1 << 20) | (3 << 22);   /* L0 (execute), L1 (write, 4 bytes) */
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    CONTEXT g = { 0 };
+    g.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK(GetThreadContext(GetCurrentThread(), &g) && g.Dr0 == (ULONG_PTR)hw_fn && g.Dr7 == c.Dr7);
+    CHECK(fn(1) == 2 && fn(2) == 3);
+    CHECK(hw_hits == 2);   /* bug: a 32-bit process asked perf_event for a 4-byte execute breakpoint (EINVAL): never hit */
+    watched = 5;
+    CHECK(data_hits == 1 && watched == 5);
+    c.Dr7 = 0;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    CHECK(fn(3) == 4 && hw_hits == 2);
+    watched = 6;
+    CHECK(data_hits == 1);
+    /* an unaligned data breakpoint covers its aligned unit, as the CPU masks the address (bug: never hit) */
+    c.Dr1 = (ULONG_PTR)&watched + 2;
+    c.Dr7 = 4 | (1 << 20) | (3 << 22);
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    watched = 7;
+    CHECK(data_hits == 2 && watched == 7);
+    c.Dr7 = 0;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    /* the trap flag: EXCEPTION_SINGLE_STEP after the next instruction, TF cleared */
+#ifdef _WIN64
+    __asm__ volatile("pushfq\n\torq $0x100, (%%rsp)\n\tpopfq\n\tnop\n\tnop" ::: "memory", "cc");
+#else
+    __asm__ volatile("pushfl\n\torl $0x100, (%%esp)\n\tpopfl\n\tnop\n\tnop" ::: "memory", "cc");
+#endif
+    CHECK(tf_hits == 1);
+    RemoveVectoredExceptionHandler(h);
+    if (hw_hits != 2 || data_hits != 2 || tf_hits != 1) printf("hw %ld data %ld tf %ld\n", hw_hits, data_hits, tf_hits);
+    /* the breakpoints of a terminated thread go with it (bug: their descriptors stayed) */
+    if (dbgtest) {
+        LONG_PTR fds0 = dbgtest(0, 0, NULL);
+        for (int i = 0; i < 16; i++) {
+            HANDLE ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+            HANDLE t = CreateThread(NULL, 0, dr_sleeper, ready, 0, NULL);
+            CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
+            CHECK(TerminateThread(t, 1));
+            WaitForSingleObject(t, 5000);
+            CloseHandle(t); CloseHandle(ready);
+        }
+        CloseHandle(CreateThread(NULL, 0, dr_sleeper, NULL, 0, NULL));   /* (a thread start frees the ended ones) */
+        Sleep(50);
+        LONG_PTR fds1 = dbgtest(0, 0, NULL);
+        CHECK(fds1 - fds0 < 8);
+        if (fds1 - fds0 >= 8) printf("terminated threads with breakpoints: descriptors %ld -> %ld\n", (long)fds0, (long)fds1);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    GetModuleFileNameA(NULL, self_path, sizeof self_path);
+    pNtQueryInformationProcess = (nqip_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    dbgtest = (dbgtest_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaDebugTest");
+    if (argc >= 3 && !strcmp(argv[1], "child")) {
+        if (!strcmp(argv[2], "basic")) return child_basic();
+        if (!strcmp(argv[2], "attach")) return child_attach();
+        if (!strcmp(argv[2], "sleep")) return child_sleep();
+        if (!strcmp(argv[2], "holdlock")) return child_holdlock();
+        if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
+        if (!strcmp(argv[2], "lowattach") && argc >= 4) return child_lowattach((DWORD)atoi(argv[3]));
+        if (!strcmp(argv[2], "breakfail")) return child_breakfail();
+        if (!strcmp(argv[2], "replylater")) return child_replylater();
+        return 99;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "mid")) return mid(atoi(argv[2]));
+    setvbuf(stdout, NULL, _IONBF, 0);
+    test_not_debugged();
+    test_hw_breakpoints();
+    test_created();
+    test_attach();
+    test_kill_on_exit(1);
+    test_kill_on_exit(0);
+    test_attach_loader_lock();
+    test_hostile();
+    test_low_attach();
+    test_breakin_fails();
+    test_reply_later_suspended();
+    test_open_thread_access();
+    if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
+    CHECK(!IsDebuggerPresent());
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("DEBUGAPI OK\n");
+    return 0;
+}

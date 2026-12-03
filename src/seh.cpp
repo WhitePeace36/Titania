@@ -30,6 +30,7 @@
 extern "C" {
 extern WINAPI void tt_RtlCaptureContext(CONTEXT *);
 extern WINAPI void __attribute__((noreturn)) tt_restore_context_asm(CONTEXT *, EXCEPTION_RECORD *);
+extern void __attribute__((noreturn)) tt_restore_context_iret(CONTEXT *);
 WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
 extern WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
@@ -354,6 +355,10 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
         ctx->Rip = (DWORD64)resume;
         TT_TRACE("consolidated unwind: callback %p resumes at %p\n", (void *)cb, resume);
     }
+    /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
+     * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
+    if (ctx->ContextFlags & 0x10) tt_dr_restore(ctx);   /* debug registers the handler (or a debugger) changed in the context */
+    if (ctx->EFlags & 0x10100u) tt_restore_context_iret(ctx);
     tt_restore_context_asm(ctx, rec);
 }
 
@@ -432,6 +437,9 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 }
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 {
+    /* a debugger attached (ProcessDebugPort): EXCEPTION_CONTINUE_SEARCH without the program's filter, so the exception
+     * reaches the debugger as its second chance (as Windows' UnhandledExceptionFilter) */
+    if (tt_dbg_on) return 0;
     LONG r = call_top_filter(ep);
     return r != 0 /* EXCEPTION_CONTINUE_SEARCH */ ? r : 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
@@ -448,7 +456,10 @@ static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
-    if (call_top_filter(&ep) == -1) tt_RtlRestoreContext(ctx, rec);   /* EXCEPTION_CONTINUE_EXECUTION */
+    /* with a debugger: no top-level filter (UnhandledExceptionFilter says EXCEPTION_CONTINUE_SEARCH), the second chance
+     * goes to the debugger; DBG_CONTINUE goes on at the context, anything else ends the process */
+    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) tt_RtlRestoreContext(ctx, NULL); }
+    else if (call_top_filter(&ep) == -1) tt_RtlRestoreContext(ctx, rec);   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
@@ -460,7 +471,7 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
 }
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
-static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false)
 {
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
@@ -512,6 +523,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
             if (found) tt_log("  stack:%s\n", line);
         }
     }
+    /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
+    if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, NULL); }
     if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, rec); }
     int level = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
@@ -661,7 +674,8 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec
 
 typedef struct { EXCEPTION_RECORD rec; CONTEXT ctx; } fault_frame;
 
-extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
+/* (a breakpoint from the signal handler is an int3: the debugger sees the instruction pointer after it) */
+extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == (DWORD)STATUS_BREAKPOINT && rec->NumberParameters == 1); }
 
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c);
 void tt_ucontext_to_context(const void *uc, CONTEXT *c) { ucontext_to_context((const ucontext_t *)uc, c); }
@@ -795,6 +809,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             tt_thread *t = tt_current();
             if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
         } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
+        /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
+         * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
+        if (sig == SIGTRAP && pe_thread && (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF */)) {
+            uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+            return;
+        }
         /* fault in host code: fall back to the previous/default behaviour (crash with core) */
         if (pe_thread && tt_debug) {
             tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
@@ -874,6 +894,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         }
         break;
     case SIGTRAP:
+        if (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF: a hardware breakpoint */) {
+            /* the trap flag (EFLAGS.TF) or a debug register: EXCEPTION_SINGLE_STEP after the instruction, TF cleared as
+             * Windows clears it; Dr6 says which */
+            rec->ExceptionCode = 0x80000004;   /* EXCEPTION_SINGLE_STEP */
+            ff->ctx.EFlags &= ~0x100u;
+            tt_dr_trap(&ff->ctx, si);
+            break;
+        }
         rec->ExceptionCode = (DWORD)STATUS_BREAKPOINT;
         ff->ctx.Rip--; rec->ExceptionAddress = (void *)ff->ctx.Rip;
         rec->NumberParameters = 1;

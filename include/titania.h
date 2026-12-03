@@ -395,6 +395,11 @@ typedef struct tt_thread {
     uint32_t pinned;                /* named from something that may outlive it (a window, a SendMessage sender, an APC target):
                                      * never recycled (tt_thread_pin) */
     uint64_t serial;                /* this use of the memory (process.cpp thread_pool): never the same for two threads */
+    CONTEXT *dbg_ctx;               /* stopped at a debug event (debugapi.cpp): its context there, which Get/SetThreadContext use */
+    bool dbg_hidden;                /* NtSetInformationThread(ThreadHideFromDebugger): no debug events for it */
+    uint64_t dr[4];                 /* its debug registers (debugapi.cpp: Dr0-3 with Dr7 are perf_event breakpoints, dr_fd1: fd + 1) */
+    uint32_t dr6, dr7;
+    int dr_fd1[4];
     struct tt_thread *next;
 } tt_thread;
 
@@ -606,7 +611,7 @@ typedef struct tt_object {
         /* t: a thread of this process. NULL with proc set: the primary thread of a child CreateProcess started,
          * which runs in that process (spawn.cpp): proc is its process object (a reference), tid its id, exit_code
          * valid once ended */
-        struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended; int end_fd; uint32_t rsusp; void *rtoken; } thread;   /* rtoken: SetThreadToken on a child's primary thread (security.cpp) */
+        struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended, byid; uint16_t machine; int end_fd; uint32_t rsusp; void *rtoken; } thread;   /* rtoken: SetThreadToken on a child's primary thread (security.cpp); byid: any thread of another process by its id (machine: that process's) */
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
         struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
@@ -874,6 +879,8 @@ static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struc
 #define TT_SPAWN_MAIN_THREAD 4                /* the parent made the main_* fields and the end pipe */
 #define TT_SPAWN_HAS_PEB 8                    /* the parent's page has main_peb and main_seq (a runtime that knows them) */
 #define TT_SPAWN_HAS_TOKEN 16                 /* the parent's page has token_* and imp_* */
+#define TT_SPAWN_DEBUG 32                     /* created with DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: waits for its debugger's port */
+#define TT_SPAWN_DEBUG_ONLY_THIS 64           /* DEBUG_ONLY_THIS_PROCESS: its own children are not debugged with it */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);
@@ -952,12 +959,46 @@ BOOL tt_rthread_context(tt_object *o, CONTEXT *c, bool set);
 BOOL tt_rthread_terminate(tt_object *o, DWORD code);
 void *tt_rthread_teb(tt_object *o);
 DWORD tt_rthread_tid(tt_object *o);
+HANDLE tt_rthread_open(DWORD pid, DWORD tid);   /* a handle to thread tid of Titania process pid (byid), NULL with the last error */
+BOOL tt_rthread_context_machine(tt_object *o, void *c, uint32_t size, uint32_t machine, bool set);   /* Wow64Get/SetThreadContext */
+void tt_rthread_set_ended(tt_object *o, DWORD code);   /* a debugger saw it end (EXIT_THREAD_DEBUG_EVENT) */
 /* ended (by itself or with its process: review 106 R2, a process is signalled after its threads); code: its exit code */
 bool tt_rthread_ended(tt_object *o, DWORD *code);
 /* the child side (process.cpp), called by the handle broker on a native thread: 0 or a Win32 error */
 DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out);
-enum { TT_MT_SUSPEND = 1, TT_MT_RESUME, TT_MT_GETCTX, TT_MT_SETCTX, TT_MT_TERMINATE };
+enum { TT_MT_SUSPEND = 1, TT_MT_RESUME, TT_MT_GETCTX, TT_MT_SETCTX, TT_MT_TERMINATE, TT_MT_INFO, TT_MT_LIST };
+/* any thread of ours by its id, for another process (process.cpp, called by the handle broker's HB_TTHREAD) */
+struct tt_rthread_info { uint64_t teb, start; uint32_t exit_code, ended; };
+struct tt_rthread_ent { uint32_t tid, pad; uint64_t teb; };
+DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, struct tt_rthread_info *info);
+uint32_t tt_thread_list_ids(struct tt_rthread_ent *e, uint32_t max, uint32_t skip);
+/* the same from the other side (hbroker.cpp): thread tid of Titania process pid. ctx: a CONTEXT of `machine` (0x8664 or
+ * 0x14C, ctx_size bytes); out: SUSPEND/RESUME's previous count; info: INFO's answer; list/n: LIST's entries from skip on
+ * (*n: in: room, out: written). 0 or a Win32 error. */
+DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uint32_t ctx_size, uint32_t machine, DWORD *out,
+                         struct tt_rthread_info *info, struct tt_rthread_ent *list, uint32_t *n);
 DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out);
+/* ---- the debugger API (debugapi.cpp). tt_dbg_on: a debugger is attached (every hook checks it first) */
+extern volatile int tt_dbg_on;
+bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3);   /* true: DBG_CONTINUE, go on at ctx */
+void tt_dbg_thread_start(tt_thread *t);
+void tt_dbg_thread_exit(tt_thread *t, DWORD code);
+void tt_dbg_dll(const struct tt_module *m, bool load);
+void tt_dbg_process_exit(DWORD code);
+bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set);   /* a thread stopped at an event: its context there */
+void tt_dr_set(tt_thread *t, const CONTEXT *c);   /* the debug registers of a context (CONTEXT_DEBUG_REGISTERS) */
+void tt_dr_get(tt_thread *t, CONTEXT *c);
+void tt_dr_clear(tt_thread *t);
+void tt_dr_trap(CONTEXT *c, const void *siginfo);   /* signal handler: a single step or breakpoint hit (Dr6) */
+void tt_dr_restore(const CONTEXT *c);               /* the current thread goes on with c (callers: only with CONTEXT_DEBUG_REGISTERS) */
+bool tt_dbg_output(const char *a, const WCHAR *w);   /* OutputDebugString to a debugger */
+bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this);
+bool tt_dbg_inherited(DWORD create_flags);
+bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD create_flags);
+void *tt_freeze_others(void);         /* process.cpp: every other program thread stops (a debug event) */
+void tt_unfreeze(void *frozen);
+void tt_thread_initial_context(tt_thread *t, CONTEXT *c);   /* as a new thread shows at RtlUserThreadStart */
+DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out);
 bool tt_spawn_thread_caller_ok(pid_t peer);   /* spawn.cpp: the peer is the process that created us (it alone holds our main thread's handle) */   /* hbroker.cpp: the call into the child */
 
 /* ---- I/O completion ports (iocp.cpp); posting uses only pthread primitives, so native threads may post ---- */

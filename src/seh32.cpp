@@ -43,6 +43,7 @@ extern "C" WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
 static bool IsBadReadPtr_(const void *p, size_t n) { char b[8]; struct iovec l = { b, n < 8 ? n : 8 }, r = { (void *)p, n < 8 ? n : 8 }; return process_vm_readv(getpid(), &l, 1, &r, 1, 0) < 0; }
 extern "C" void __attribute__((noreturn)) tt_restore_context32(CONTEXT *);
+extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 extern "C" CDECL int tt__setjmp(void *);
 extern "C" CDECL int tt__setjmp3(void *, int, ...);
 extern "C" CDECL void tt_longjmp(void *, int);
@@ -122,6 +123,7 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 }
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 {
+    if (tt_dbg_on) return 0;   /* a debugger: EXCEPTION_CONTINUE_SEARCH, its second chance (seh.cpp) */
     LONG r = call_top_filter(ep);
     return r != 0 /* EXCEPTION_CONTINUE_SEARCH */ ? r : 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
@@ -137,6 +139,8 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c)
         memcpy(fx, c->ExtendedRegisters, 512);
         __asm__ volatile("fxrstor %0" : : "m"(*fx));
     }
+    if (c->ContextFlags & 0x10) tt_dr_restore(c);   /* (inline: every restore passes here) */
+    if (c->EFlags & 0x10100u) tt_restore_context32_iret(c);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(c);
 }
 
@@ -154,7 +158,8 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
 static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
-    if (call_top_filter(&ep) == -1) restore_context(ctx);   /* EXCEPTION_CONTINUE_EXECUTION */
+    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) restore_context(ctx); }   /* the debugger's second chance (seh.cpp) */
+    else if (call_top_filter(&ep) == -1) restore_context(ctx);   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
@@ -191,7 +196,7 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, EXCE
     return r;
 }
 
-static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
@@ -213,6 +218,8 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             if (msg && !IsBadReadPtr_(msg, 2)) { char *u = tt_w2u(msg, -1); tt_log("  Delphi exception: %s\n", u); free(u); }
         }
     }
+    /* the debugger's first chance, before the vectored handlers (seh.cpp) */
+    if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
     if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
@@ -322,7 +329,7 @@ struct fault_frame { void *ret; EXCEPTION_RECORD *rec_arg; CONTEXT *ctx_arg; EXC
 static struct sigaction prev_actions[32];
 
 /* entered with a fake return address on the faulting thread's stack (cdecl) */
-extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
+extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == 0x80000003u && rec->NumberParameters == 1); }
 
 extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: the _ftol family */
 extern "C" char tt_int64_begin[], tt_int64_end[];   /* src/msvcrt_math32.cpp: ntdll's _alldiv family dividing by zero */
@@ -402,6 +409,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             tt_thread *t = tt_current();
             if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
         } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
+        /* the trap flag carried into the runtime's own code, or a data breakpoint it touched: the step ends (seh.cpp) */
+        if (sig == SIGTRAP && pe_thread && (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF */)) {
+            g[REG_EFL] &= ~(greg_t)0x100;
+            return;
+        }
         if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
@@ -463,6 +475,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         } else rec->ExceptionCode = si->si_code == FPE_INTOVF ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW (into) */ : 0xC0000094u;
         break;
     case SIGTRAP:
+        if (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF */) {
+            rec->ExceptionCode = 0x80000004u;   /* EXCEPTION_SINGLE_STEP (seh.cpp) */
+            ff->ctx.EFlags &= ~0x100u;
+            tt_dr_trap(&ff->ctx, si);
+            break;
+        }
         rec->ExceptionCode = 0x80000003u;
         ff->ctx.Eip--; rec->ExceptionAddress = (void *)(uintptr_t)ff->ctx.Eip;
         rec->NumberParameters = 1;

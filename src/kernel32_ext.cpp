@@ -517,13 +517,48 @@ static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
 }
 static WINAPI BOOL tt_Thread32First(HANDLE h, THREADENTRY32_ *te) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->ti = 0; return tt_Thread32Next(h, te); }
 
-/* OpenThread: a new handle to an existing thread of this process */
+/* the process a thread id belongs to (its Tgid), 0: none */
+static pid_t thread_owner(pid_t tid)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%d/status", (int)tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    const char *t = strstr(buf, "\nTgid:");
+    return t ? (pid_t)atoi(t + 6) : 0;
+}
+/* a thread handle's granted rights (tt_handle_access; 0: all) with the generic ones mapped as Windows' thread type */
+static DWORD thread_rights(DWORD a)
+{
+    if (a & (0x10000000 /* GENERIC_ALL */ | 0x02000000 /* MAXIMUM_ALLOWED */) || (a & 0x1FFFFF) == 0x1FFFFF) return 0;
+    DWORD r = a & 0x001FFFFF;
+    if (a & 0x80000000) r |= 0x20048;    /* GENERIC_READ: READ_CONTROL, GET_CONTEXT, QUERY_INFORMATION */
+    if (a & 0x40000000) r |= 0x20437;    /* GENERIC_WRITE: TERMINATE, SUSPEND_RESUME, ALERT, SET_CONTEXT, SET_(LIMITED_)INFORMATION */
+    if (a & 0x20000000) r |= 0x121800;   /* GENERIC_EXECUTE: SYNCHRONIZE, QUERY_LIMITED_INFORMATION, RESUME */
+    if (r & 0x40) r |= 0x800;
+    if (r & 0x20) r |= 0x400;
+    return r | TT_PROCESS_ACCESS_TRACKED;
+}
+/* OpenThread: a new handle to an existing thread (of this process, or of another Titania process: with the rights asked
+ * for, which its suspend/context/terminate calls check; review 157 L4) */
 static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 {
-    (void)access; (void)inherit;
     extern tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: running threads, and ended ones whose object still exists */
     tt_object *obj = tt_thread_object_by_id(tid);
-    if (!obj) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!obj) {
+        /* a thread of another Titania process (a debugger, a crash reporter's dump, an injector): the process its id
+         * belongs to answers for it (hbroker HB_TTHREAD) */
+        pid_t owner = tid ? thread_owner((pid_t)tid) : 0;
+        HANDLE h = owner > 0 && owner != getpid() ? tt_rthread_open((DWORD)owner, tid) : NULL;
+        if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        if (inherit) tt_handle_set_flags(h, 1, 1);
+        tt_handle_set_access(h, thread_rights(access));
+        return h;
+    }
     HANDLE h = tt_handle_alloc(obj);
     if (!h) { tt_object_release(obj); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* the handle table is full (bug: the reference leaked) */
     return h;
@@ -1493,8 +1528,25 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
 }
 static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, DWORD *tid)
 { return tt_CreateRemoteThreadEx(p, sa, stack, start, param, flags, NULL, tid); }
-static WINAPI BOOL tt_Wow64GetThreadContext(HANDLE t, void *c) { (void)t; (void)c; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }   /* no WOW64 threads */
-static WINAPI BOOL tt_Wow64SetThreadContext(HANDLE t, const void *c) { (void)t; (void)c; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+/* Wow64Get/SetThreadContext: a 32-bit thread's WOW64_CONTEXT (the x86 CONTEXT). A 64-bit process has no 32-bit threads
+ * of its own; a 32-bit Titania process's threads (a debugger's thread handles, OpenThread) are answered by that process.
+ * In a 32-bit process they are GetThreadContext/SetThreadContext. */
+static BOOL wow64_context(HANDLE h, void *c, bool set)
+{
+    if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
+#ifdef __x86_64__
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!tt_thread_obj_remote(o.get())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);   /* ours: no WOW64 threads */
+    if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    return tt_rthread_context_machine(o.get(), c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 0x14C, set);
+#else
+    extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
+    return tt_thread_context(h, (CONTEXT *)c, set);
+#endif
+}
+static WINAPI BOOL tt_Wow64GetThreadContext(HANDLE t, void *c) { return wow64_context(t, c, false); }
+static WINAPI BOOL tt_Wow64SetThreadContext(HANDLE t, const void *c) { return wow64_context(t, (void *)c, true); }
 
 TT_EXPORTS("kernel32", kernel32_info,
     TT_X(SetThreadInformation), TT_X(GetThreadInformation), TT_X(GetProcessInformation), TT_X(SetProcessInformation),

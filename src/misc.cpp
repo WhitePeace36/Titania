@@ -1179,11 +1179,21 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
 }
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 {
-    if (h == (HANDLE)(LONG_PTR)-2) { void (WINAPI *cap)(CONTEXT *) = ((void (WINAPI *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext")); DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f; return TRUE; }
+    if (h == (HANDLE)(LONG_PTR)-2) {
+        void (WINAPI *cap)(CONTEXT *) = ((void (WINAPI *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext"));
+        DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f;
+        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(tt_current(), c);   /* its hardware breakpoints */
+        return TRUE;
+    }
     extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
     return tt_thread_context(h, c, false);
 }
-static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set); return tt_thread_context(h, (CONTEXT *)c, true); }
+static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
+{
+    extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
+    if (h == (HANDLE)(LONG_PTR)-2 && c && (c->ContextFlags & ~(DWORD)CONTEXT_ARCH) == 0x10) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
+    return tt_thread_context(h, (CONTEXT *)c, true);
+}
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
     extern HANDLE tt_spawn_open(DWORD pid);

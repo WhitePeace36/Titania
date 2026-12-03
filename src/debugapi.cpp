@@ -1,0 +1,1071 @@
+/*
+ * The Windows debugger API: the debugger's side (WaitForDebugEvent, ContinueDebugEvent, DebugActiveProcess,
+ * CreateProcess with DEBUG_PROCESS) and the debuggee's (its events, IsDebuggerPresent and the debug port queries,
+ * the hardware breakpoints of the thread contexts).
+ *
+ * A debuggee has one port: a SOCK_SEQPACKET connection to its debugger, handed over through the debuggee's handle
+ * broker (HB_DEBUG; hbroker.cpp checks the sender). A process created with DEBUG_PROCESS waits for it before any
+ * DllMain runs, then reports CREATE_PROCESS, LOAD_DLL for what is loaded and the initial breakpoint (ntdll's
+ * LdrpDoDebuggerBreak); an attached one gets those events from the port thread, the process frozen, and a break-in
+ * thread (DbgUiRemoteBreakin) as on Windows.
+ * An event goes out from the thread it is about, which waits for the debugger's ContinueDebugEvent. One event at a
+ * time (the event lock), and every other program thread stops meanwhile (tt_freeze_others), as Windows freezes a
+ * debuggee. A native thread, the port thread, reads what the debugger sends: a continue (it lets the others go,
+ * releases the event lock and wakes the waiting thread, so a thread terminated while it waited holds nothing up),
+ * detach, kill-on-exit, break-in. The port closing (the debugger ended) ends the debuggee with kill-on-exit (the
+ * default), else detaches it. A thread stopped at an event shows the event's context to Get/SetThreadContext
+ * (t->dbg_ctx): an exception's context is where the thread goes on with DBG_CONTINUE. DBG_REPLY_LATER: the thread
+ * lets the others go and sends the event again (a debugger that suspended it first gets it after ResumeThread).
+ * The debugger: one debug object per thread (Windows keeps it in the TEB) with its debuggees' ports. WaitForDebugEvent
+ * polls them and makes the event's handles (the process, a handle per thread (OpenThread's kind: the debuggee's broker
+ * answers for its threads), the image file (the debuggee's descriptor, a regular file: the debugger opens no path it
+ * names)); the process's and threads' handles are closed when
+ * EXIT_PROCESS/EXIT_THREAD is continued or the debugger detaches, the files are the debugger's. A port that closes
+ * without EXIT_PROCESS (the debuggee was killed) is reported as EXIT_PROCESS.
+ * IsDebuggerPresent reads PEB.BeingDebugged, which the port sets and clears; the debug port queries
+ * (CheckRemoteDebuggerPresent, ProcessDebugPort/ObjectHandle/Flags) ask the process itself. A Linux tracer (gdb,
+ * strace) is not a Windows debugger: it changes none of these answers.
+ *
+ * Hardware breakpoints: Dr0-3/Dr7 of a context become perf_event breakpoints of that thread (PERF_TYPE_BREAKPOINT
+ * with sigtrap: no ptrace, no privileges beyond perf_event_paranoid <= 2); a hit is EXCEPTION_SINGLE_STEP with Dr6.
+ * Where the kernel refuses them the registers are kept and reported but never hit (logged once).
+ *
+ * Not done: DBG_REPLY_LATER for an attach's synthetic events; the context a debugger changes at an event other than
+ * an exception (it is reported, changes are dropped); single-stepping into the runtime's own code (a step that
+ * enters a builtin function ends there: the program runs on to the next breakpoint); a debugger thread ending
+ * without DebugActiveProcessStop (its debuggees stay attached until the debugger process ends).
+ */
+#include "titania.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <linux/perf_event.h>
+#include <linux/hw_breakpoint.h>
+#include <vector>
+
+volatile int tt_dbg_on;
+DWORD tt_main_thread_id(void);   /* process.cpp */
+HANDLE tt_spawn_open(DWORD pid);   /* spawn.cpp */
+DWORD tt_spawn_pid(HANDLE h);
+int tt_process_is_32bit(HANDLE h);
+bool tt_pid_alive(pid_t pid);
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: CreateThread without a TEB */
+
+#define DBG_CONTINUE_              0x00010002u
+#define DBG_EXCEPTION_HANDLED_     0x00010001u
+#define DBG_EXCEPTION_NOT_HANDLED_ 0x80010001u
+#define DBG_REPLY_LATER_           0x40010001u
+#define STATUS_DEBUGGER_INACTIVE_  0xC0000354u
+
+namespace {
+/* the port's records, the same in both runtimes */
+enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD };
+struct dbg_msg {
+    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance; CONTINUE: code the status */
+    uint64_t a[8];                      /* per event (fill_* below) */
+    uint32_t exc_code, exc_flags, exc_nparams, pad;
+    uint64_t exc_rec, exc_addr, exc_info[15];
+    char path[1024];                    /* CREATE_PROCESS, LOAD_DLL: the image's Windows path (UTF-8) */
+};
+static_assert(sizeof(dbg_msg) == 1256, "dbg_msg: one layout for both runtimes");
+/* HB_DEBUG's calls (hbroker.cpp) */
+enum { HD_ATTACH = 1, HD_CREATED, HD_QUERY, HD_BREAK, HD_ORIGIN };
+
+/* nowait: the debugger's side, which never blocks on a debuggee that stopped reading its port (false: treat it as hung) */
+bool send_rec(int fd, const dbg_msg &m, int pass_fd = -1, bool nowait = false)
+{
+    iovec v = { (void *)&m, sizeof m };
+    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
+    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))] = {};
+    if (pass_fd >= 0) {
+        h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+        cmsghdr *c = CMSG_FIRSTHDR(&h);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &pass_fd, sizeof pass_fd);
+    }
+    ssize_t r;
+    do r = sendmsg(fd, &h, MSG_NOSIGNAL | (nowait ? MSG_DONTWAIT : 0)); while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof m;
+}
+/* one record: 1, 0 at the end (the other side closed), -1 on an error; *fd: a descriptor that came with it */
+int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0)
+{
+    *got_fd = -1;
+    iovec v = { m, sizeof *m };
+    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
+    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int))];
+    h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+    ssize_t r;
+    do r = recvmsg(fd, &h, MSG_CMSG_CLOEXEC | flags); while (r < 0 && errno == EINTR);
+    for (cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t k = 0; k < n; k++) { int f; memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f); if (*got_fd < 0) *got_fd = f; else close(f); }
+    }
+    if (r == 0) return 0;
+    if (r < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? -2 : -1;
+    if (r != (ssize_t)sizeof *m) { if (*got_fd >= 0) close(*got_fd); *got_fd = -1; return -1; }
+    m->path[sizeof m->path - 1] = 0;
+    return 1;
+}
+DWORD gettid_(void) { return (DWORD)syscall(SYS_gettid); }
+void set_pc(CONTEXT *c, uintptr_t pc)
+{
+#ifdef __x86_64__
+    c->Rip = pc;
+#else
+    c->Eip = (DWORD)pc;
+#endif
+}
+uintptr_t get_pc(const CONTEXT *c)
+{
+#ifdef __x86_64__
+    return (uintptr_t)c->Rip;
+#else
+    return c->Eip;
+#endif
+}
+
+/* ================================================================== the debuggee */
+
+pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;   /* the port's install and teardown, the stopped threads' contexts */
+int port_fd = -1;           /* our end of the debugger's port, -1: not debugged */
+int start_sent;             /* CREATE_PROCESS went out: the other events may follow */
+int exiting;                /* EXIT_PROCESS went out */
+uint32_t port_gen;          /* futex: bumped when a port is installed (the DEBUG_PROCESS start waits for it) */
+bool kill_on_exit = true;
+bool no_inherit;            /* DEBUG_ONLY_THIS_PROCESS: our children are not debugged with us */
+pthread_t port_thread;
+bool port_thread_set;
+uint64_t port_stall_until;   /* test hook (TitaniaDebugTest 3): the port thread reads nothing until then (100 ns) */
+
+/* the event lock: 0 free, 1 held, 2 held with waiters (a futex mutex that the port thread releases for the event's
+ * thread) */
+uint32_t ev_lock_word, ev_serial;
+void ev_lock(void)
+{
+    uint32_t c = 0;
+    if (__atomic_compare_exchange_n(&ev_lock_word, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    if (c != 2) c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
+    while (c != 0) { tt_futex_wait(&ev_lock_word, 2, NULL); c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE); }
+}
+void ev_unlock(void)
+{
+    if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, 1); }
+}
+/* the event in flight (event lock): what its thread waits for */
+struct ev_wait { uint32_t done, status; void *frozen; bool exc; };
+ev_wait *ev_current;
+
+void set_being_debugged(bool on)
+{
+    if (tt_peb) *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) = on ? 1 : 0;
+    __atomic_store_n(&tt_dbg_on, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+/* the event in flight is over: the others go on, the lock is free, its thread wakes (it may be gone: terminated) */
+void complete(ev_wait *w, uint32_t status)
+{
+    w->status = status;
+    void *f = w->frozen; w->frozen = NULL;
+    ev_current = NULL;
+    tt_unfreeze(f);
+    ev_unlock();
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    tt_futex_wake(&w->done, 1);
+}
+/* the debugger is gone or let us go: no more events; one in flight goes on as if it had not been sent */
+void detach(void)
+{
+    pthread_mutex_lock(&state_lock);
+    int fd = port_fd;
+    port_fd = -1;
+    set_being_debugged(false);
+    pthread_mutex_unlock(&state_lock);
+    if (fd >= 0) close(fd);
+    if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
+}
+void hangup(void)
+{
+    /* DebugSetProcessKillOnExit(TRUE), the default: the debugger's end is ours; not once we are ending anyway (the
+     * debugger closes the port after EXIT_PROCESS. Bug: that killed us before our exit code was set) */
+    if (kill_on_exit && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) {
+        TT_TRACE("debugger gone: process ends\n");
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, STATUS_DEBUGGER_INACTIVE_);
+        kill(getpid(), SIGKILL);
+        for (;;) pause();
+    }
+    detach();
+}
+DWORD breakin(void);
+/* a control record from the debugger; false: the port is closed now */
+bool control(const dbg_msg &m)
+{
+    switch (m.op) {
+    case DBGM_CONTINUE: {
+        ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE);
+        if (w) complete(w, m.code);
+        return true;
+    }
+    case DBGM_DETACH: detach(); return false;
+    case DBGM_KILL_ON_EXIT: kill_on_exit = m.code != 0; return true;
+    case DBGM_BREAK: breakin(); return true;
+    default: return true;
+    }
+}
+/* the port thread's own events (an attach's): sent and continued here */
+uint32_t port_event(dbg_msg *m, int img_fd = -1)
+{
+    ev_wait w = {}; w.exc = m->code == 1;
+    ev_current = &w;
+    bool sent = send_rec(port_fd, *m, img_fd);
+    if (img_fd >= 0) close(img_fd);
+    if (!sent) { ev_current = NULL; return DBG_CONTINUE_; }
+    while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+        dbg_msg r; int fd;
+        int k = recv_rec(port_fd, &r, &fd);
+        if (fd >= 0) close(fd);
+        if (k <= 0) { ev_current = NULL; return 0; }   /* (the caller sees the port gone) */
+        if (r.op == DBGM_CONTINUE) { ev_current = NULL; return r.code; }
+        if (r.op == DBGM_BREAK) continue;   /* (the attach ends with a break-in anyway) */
+        if (!control(r)) { ev_current = NULL; return 0; }
+    }
+    return w.status;
+}
+struct mod_info { uint64_t base, name_ptr, dbg_off, dbg_size; std::string path, unix_path; };
+void module_info(const tt_module *m, mod_info *o)
+{
+    o->base = (uint64_t)(uintptr_t)m->base;
+    o->name_ptr = m->ldr ? (uint64_t)(uintptr_t)&m->ldr->FullDllName.Buffer : 0;   /* a pointer to the name's pointer, as lpImageName */
+    o->dbg_off = o->dbg_size = 0;
+    const uint8_t *b = m->base;
+    uint32_t lfanew;   /* COFF symbols: FileHeader.PointerToSymbolTable/NumberOfSymbols (the header is mapped, readable) */
+    if (b && m->size >= 0x200 && (memcpy(&lfanew, b + 0x3C, 4), lfanew <= m->size - 24 && lfanew < 0x1000)) {
+        uint32_t off, n;
+        memcpy(&off, b + lfanew + 12, 4); memcpy(&n, b + lfanew + 16, 4);
+        o->dbg_off = off; o->dbg_size = n;
+    }
+    if (m->win_path) { char *u = tt_w2u(m->win_path, -1); o->path = u ? u : ""; free(u); }
+    o->unix_path = m->unix_path ? m->unix_path : "";
+}
+/* the image file for the debugger's hFile: ours to open, the debugger gets the descriptor (it never opens a path we
+ * name: review 157 M3, a FIFO hung it). A regular file or nothing (-1). */
+int image_fd(const mod_info &i)
+{
+    char *conv = i.unix_path.empty() && !i.path.empty() ? tt_win_to_unix(i.path.c_str()) : NULL;
+    const char *p = !i.unix_path.empty() ? i.unix_path.c_str() : conv;
+    int fd = p ? open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK) : -1;
+    free(conv);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+    return fd;
+}
+void fill_dll(dbg_msg *m, const mod_info &i, DWORD tid)
+{
+    memset(m, 0, sizeof *m);
+    m->op = DBGM_EVENT; m->tid = tid; m->code = 6;   /* LOAD_DLL_DEBUG_EVENT */
+    m->a[0] = i.base; m->a[3] = i.name_ptr; m->a[4] = i.dbg_off; m->a[5] = i.dbg_size;
+    snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
+}
+/* locked: the caller holds the loader lock */
+std::vector<mod_info> modules_now(bool skip_main, bool locked = false)
+{
+    std::vector<mod_info> v;
+    if (!locked) pthread_mutex_lock(&tt_loader_lock);
+    for (tt_module *m = tt_modules; m; m = m->next) {
+        if (skip_main && m == tt_main_module) continue;
+        mod_info i; module_info(m, &i); v.push_back(i);
+    }
+    if (!locked) pthread_mutex_unlock(&tt_loader_lock);
+    return v;
+}
+void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)
+{
+    memset(m, 0, sizeof *m);
+    m->op = DBGM_EVENT; m->tid = tid; m->code = 3;   /* CREATE_PROCESS_DEBUG_EVENT */
+    mod_info i = {};
+    if (tt_main_module) {
+        module_info(tt_main_module, &i);
+        if (!start) start = (uint64_t)(uintptr_t)tt_main_module->entry;
+    }
+    m->a[0] = i.base; m->a[1] = teb; m->a[2] = start; m->a[3] = i.name_ptr; m->a[4] = i.dbg_off; m->a[5] = i.dbg_size;
+    snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
+    *img = tt_main_module ? image_fd(i) : -1;
+}
+/* DebugActiveProcess: the process as it is now, frozen, then a break-in thread */
+void attach_events(void)
+{
+    /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
+     * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
+     * deadlocked the attach (review 157 H1). Released before the debugger's round trips. */
+    pthread_mutex_lock(&tt_loader_lock);
+    ev_lock();
+    void *frozen = tt_freeze_others();
+    struct th { DWORD tid; uint64_t teb, start; };
+    std::vector<th> threads;
+    DWORD main_tid = tt_main_thread_id();
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if (t->finished || !t->tid || !t->teb || t->dbg_hidden) continue;
+        th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)t->start };
+        if (e.tid == main_tid) threads.insert(threads.begin(), e); else threads.push_back(e);
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    std::vector<mod_info> mods = modules_now(true, true);
+    pthread_mutex_unlock(&tt_loader_lock);
+    bool ok = true;
+    dbg_msg m;
+    if (!threads.empty()) {
+        int img;
+        fill_process(&m, threads[0].tid, threads[0].teb, threads[0].tid == main_tid ? 0 : threads[0].start, &img);
+        ok = port_event(&m, img) != 0;
+    }
+    for (size_t i = 1; ok && i < threads.size(); i++) {
+        memset(&m, 0, sizeof m);
+        m.op = DBGM_EVENT; m.tid = threads[i].tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
+        m.a[1] = threads[i].teb; m.a[2] = threads[i].start;
+        ok = port_event(&m) != 0;
+    }
+    for (size_t i = 0; ok && i < mods.size(); i++) { fill_dll(&m, mods[i], threads.empty() ? gettid_() : threads[0].tid); ok = port_event(&m, image_fd(mods[i])) != 0; }
+    __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
+    tt_unfreeze(frozen);
+    ev_unlock();
+    if (ok) breakin();
+}
+void *port_main(void *arg)
+{
+    pthread_setname_np(pthread_self(), "tt-dbgport");
+    if (arg) attach_events();
+    for (;;) {
+        int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
+        if (fd < 0) return NULL;
+        dbg_msg m; int got;
+        while (__builtin_expect(__atomic_load_n(&port_stall_until, __ATOMIC_RELAXED) > tt_monotonic_100ns(), 0)) usleep(10000);
+        int k = recv_rec(fd, &m, &got);
+        if (got >= 0) close(got);
+        if (k < 0 && __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) != fd) return NULL;   /* detached meanwhile */
+        if (k <= 0) { hangup(); return NULL; }
+        if (!control(m)) return NULL;
+    }
+}
+
+/* An event from the calling thread: sent, then the thread waits for the debugger's answer. ctx: the thread's context
+ * at the event (GetThreadContext shows it; SetThreadContext changes it). The status, or what goes without a
+ * debugger. */
+uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1)
+{
+    struct img_close { int fd; ~img_close() { if (fd >= 0) close(fd); } } img_owner = { img_fd };   /* (sent with every try) */
+    tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
+    uint32_t none = m->code == 1 ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_;
+    if (self && self->dbg_hidden) return none;   /* ThreadHideFromDebugger */
+    if (port_thread_set && pthread_equal(pthread_self(), port_thread)) return none;   /* (not from the port thread itself) */
+    /* a created process: nothing before its CREATE_PROCESS (the port arrives while its imports load; those DLLs are
+     * reported after it, as on Windows. Bug: they went out first, then again) */
+    if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE) && m->code != 3) return none;
+    for (;;) {
+        ev_lock();
+        int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
+        if (fd < 0) { ev_unlock(); return none; }
+        ev_wait w = {}; w.exc = m->code == 1;
+        if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, ctx, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
+        w.frozen = tt_freeze_others();
+        __atomic_store_n(&ev_current, &w, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&ev_serial, 1, __ATOMIC_ACQ_REL);
+        unsigned alarm_left = alarm(0);   /* (ExitProcess's watchdog: the debugger's time is not the shutdown's) */
+        bool sent = send_rec(fd, *m, img_fd);
+        if (!sent) {
+            void *f = w.frozen;
+            __atomic_store_n(&ev_current, (ev_wait *)NULL, __ATOMIC_RELEASE);
+            tt_unfreeze(f);
+            ev_unlock();
+            w.status = none;
+        } else while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
+        if (alarm_left) alarm(alarm_left);
+        if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
+        if (w.status != DBG_REPLY_LATER_) return w.status;
+        /* DBG_REPLY_LATER: the others went on and the lock is free; threads waiting with events of their own go first */
+        if (__atomic_load_n(&ev_lock_word, __ATOMIC_ACQUIRE) == 2) {
+            uint32_t s = __atomic_load_n(&ev_serial, __ATOMIC_ACQUIRE);
+            struct timespec ts = { 0, 50 * 1000000 };
+            tt_futex_wait(&ev_serial, s, &ts);
+        }
+    }
+}
+void capture(CONTEXT *c)
+{
+    memset(c, 0, sizeof *c);
+    typedef void (WINAPI *cap_t)(CONTEXT *);
+    static void *slot; cap_t cap = (cap_t)tt_cached_builtin(&slot, "kernel32", "RtlCaptureContext");
+    if (cap) cap(c);
+}
+/* the initial breakpoint and a break-in's: an int3 in DbgBreakPoint as the debugger sees it; nothing happens either
+ * way (LdrpDoDebuggerBreak and DbgUiRemoteBreakin catch it) */
+void report_breakpoint(void)
+{
+    alignas(16) CONTEXT c;
+    capture(&c);
+    uintptr_t bp = (uintptr_t)tt_builtin_lookup("ntdll", "DbgBreakPoint");
+    EXCEPTION_RECORD rec = {};
+    rec.ExceptionCode = 0x80000003; rec.ExceptionAddress = (void *)bp; rec.NumberParameters = 1;
+    set_pc(&c, bp + 1);
+    tt_dbg_exception(&rec, &c, true, false);
+}
+/* the break-in thread; 0 or a Win32 error. Also from the port's and the broker's threads, which have no TEB: the
+ * thread start that writes no last error (bug: CreateThread's failure wrote it through the TEB and crashed us,
+ * review 157 L5) */
+DWORD breakin(void)
+{
+    if (!tt_dbg_on) return 0;
+    void *start = tt_builtin_lookup("ntdll", "DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
+    DWORD err = ERROR_PROC_NOT_FOUND;
+    HANDLE h = start ? tt_thread_create_native(start, NULL, &err) : NULL;
+    if (!h) return err;
+    tt_handle_close(h);
+    return 0;
+}
+/* a port for us: from the debugger that attaches, or (created) from our creator */
+DWORD install_port(int fd, bool created, bool only_this)
+{
+    pthread_mutex_lock(&state_lock);
+    if (port_fd >= 0) { pthread_mutex_unlock(&state_lock); close(fd); return ERROR_INVALID_PARAMETER; }   /* STATUS_PORT_ALREADY_SET */
+    int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    port_fd = fd; kill_on_exit = true; no_inherit = created && only_this;
+    __atomic_store_n(&start_sent, 0, __ATOMIC_RELEASE);   /* (set once CREATE_PROCESS went out: process_start, attach_events) */
+    set_being_debugged(true);
+    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 256 << 10);
+    pthread_t th;
+    int r = pthread_create(&th, &a, port_main, created ? NULL : (void *)1);
+    pthread_attr_destroy(&a);
+    if (r) { port_fd = -1; set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
+    port_thread = th; port_thread_set = true;
+    pthread_mutex_unlock(&state_lock);
+    __atomic_add_fetch(&port_gen, 1, __ATOMIC_ACQ_REL);
+    tt_futex_wake(&port_gen, INT32_MAX);
+    return 0;
+}
+}   /* namespace */
+
+/* the handle broker's HB_DEBUG (native thread): 0 or a Win32 error; fd is taken */
+DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
+{
+    *out = 0;
+    switch (op) {
+    case HD_ATTACH: case HD_CREATED: {
+        if (fd < 0) return ERROR_INVALID_PARAMETER;
+        bool created = op == HD_CREATED;
+        /* only our creator hands us the port we wait for (it holds our debugger's other end) */
+        if (created && (!tt_spawn_info || !(tt_spawn_info->flags & TT_SPAWN_DEBUG) || !tt_spawn_thread_caller_ok(sender))) { close(fd); return ERROR_ACCESS_DENIED; }
+        return install_port(fd, created, created && (tt_spawn_info->flags & TT_SPAWN_DEBUG_ONLY_THIS));
+    }
+    case HD_QUERY:
+        if (fd >= 0) close(fd);
+        *out = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u | (no_inherit ? 2u : 0u) : 0u;
+        return 0;
+    case HD_BREAK:
+        if (fd >= 0) close(fd);
+        return breakin();
+    case HD_ORIGIN:   /* who created us for a debugger (DEBUG_PROCESS, inherited): its pid, 0: nobody (a NEWCHILD check) */
+        if (fd >= 0) close(fd);
+        *out = tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG) ? tt_spawn_info->parent_pid : 0;
+        return 0;
+    default:
+        if (fd >= 0) close(fd);
+        return ERROR_INVALID_PARAMETER;
+    }
+}
+
+/* ---- the events (the hooks check tt_dbg_on first) */
+bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3)
+{
+    if (!tt_dbg_on) return false;
+    dbg_msg m = {};
+    m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 1; m.flags = first ? 1 : 0;   /* EXCEPTION_DEBUG_EVENT */
+    /* a program's own DBG_PRINTEXCEPTION_C/_WIDE_C is an OUTPUT_DEBUG_STRING_EVENT, as Windows makes of them */
+    if (first && rec->ExceptionCode == 0x40010006u && rec->NumberParameters >= 2) {
+        m.code = 8; m.a[0] = rec->ExceptionInformation[1]; m.a[1] = rec->ExceptionInformation[0];
+    } else if (first && rec->ExceptionCode == 0x4001000Au && rec->NumberParameters >= 4) {
+        m.code = 8; m.a[0] = rec->ExceptionInformation[3]; m.a[1] = rec->ExceptionInformation[2];
+        m.a[2] = rec->ExceptionInformation[1]; m.a[3] = rec->ExceptionInformation[0];
+    } else {
+        m.exc_code = rec->ExceptionCode; m.exc_flags = rec->ExceptionFlags;
+        m.exc_nparams = rec->NumberParameters > 15 ? 15 : rec->NumberParameters;
+        m.exc_rec = (uint64_t)(uintptr_t)rec->ExceptionRecord; m.exc_addr = (uint64_t)(uintptr_t)rec->ExceptionAddress;
+        for (DWORD i = 0; i < m.exc_nparams; i++) m.exc_info[i] = rec->ExceptionInformation[i];
+    }
+    if (int3) set_pc(ctx, get_pc(ctx) + 1);   /* the debugger sees the instruction after the int3, as on Windows */
+    uint32_t st = send_event(&m, ctx);
+    if (m.code == 8) return st != DBG_EXCEPTION_NOT_HANDLED_;
+    if (st == DBG_CONTINUE_ || st == DBG_EXCEPTION_HANDLED_) return true;
+    if (int3) set_pc(ctx, get_pc(ctx) - 1);
+    return false;
+}
+void tt_dbg_thread_start(tt_thread *t)
+{
+    if (!tt_dbg_on) return;
+    dbg_msg m = {};
+    m.op = DBGM_EVENT; m.tid = (DWORD)t->tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
+    m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)t->start;
+    alignas(16) CONTEXT c;
+    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (changes are not taken) */
+    send_event(&m, &c);
+}
+void tt_dbg_thread_exit(tt_thread *t, DWORD code)
+{
+    if (!tt_dbg_on) return;
+    dbg_msg m = {};
+    m.op = DBGM_EVENT; m.tid = (DWORD)t->tid; m.code = 4; m.a[0] = code;   /* EXIT_THREAD_DEBUG_EVENT */
+    alignas(16) CONTEXT c; capture(&c);
+    send_event(&m, &c);
+}
+void tt_dbg_process_exit(DWORD code)
+{
+    static int once;
+    if (!tt_dbg_on || __atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
+    __atomic_store_n(&exiting, 1, __ATOMIC_RELEASE);
+    dbg_msg m = {};
+    m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 5; m.a[0] = code;   /* EXIT_PROCESS_DEBUG_EVENT */
+    send_event(&m, NULL);
+}
+void tt_dbg_dll(const tt_module *mod, bool load)
+{
+    if (!tt_dbg_on || mod == tt_main_module) return;
+    dbg_msg m;
+    int img = -1;
+    if (load) { mod_info i; module_info(mod, &i); fill_dll(&m, i, gettid_()); img = image_fd(i); }
+    else { memset(&m, 0, sizeof m); m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 7; m.a[0] = (uint64_t)(uintptr_t)mod->base; }   /* UNLOAD_DLL_DEBUG_EVENT */
+    alignas(16) CONTEXT c; capture(&c);
+    send_event(&m, &c, img);
+}
+/* OutputDebugString with a debugger: the string reaches it (the ANSI one; WaitForDebugEventEx gets OutputDebugStringW's
+ * as it was). True when a debugger took it. */
+bool tt_dbg_output(const char *a, const WCHAR *w)
+{
+    if (!tt_dbg_on) return false;
+    char *conv = NULL;
+    if (w && !a) a = conv = tt_w2acp(w, -1);
+    if (!a) return false;
+    dbg_msg m = {};
+    m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 8;   /* OUTPUT_DEBUG_STRING_EVENT */
+    m.a[0] = (uint64_t)(uintptr_t)a; m.a[1] = strlen(a) + 1;
+    if (w) { m.a[2] = (uint64_t)(uintptr_t)w; size_t n = 0; while (w[n]) n++; m.a[3] = n + 1; }
+    alignas(16) CONTEXT c; capture(&c);
+    uint32_t st = send_event(&m, &c);
+    free(conv);
+    return st != 0;
+}
+/* the start of a process created with DEBUG_PROCESS (before any DllMain): the port, then the events */
+void tt_dbg_process_start(tt_module *main)
+{
+    /* the creator hands the port over right after CreateProcess; a creator that ends first was our debugger */
+    for (int i = 0; __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0; i++) {
+        if (i >= 300 || !tt_pid_alive((pid_t)tt_spawn_info->parent_pid)) {
+            tt_log("created for a debugger that never attached: ending\n");
+            tt_exit_process((int)STATUS_DEBUGGER_INACTIVE_);
+        }
+        uint32_t g = __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0) break;
+        struct timespec ts = { 0, 100 * 1000000 };
+        tt_futex_wait(&port_gen, g, &ts);
+    }
+    /* a process created by a debugger has the debug heap flags (FLG_HEAP_ENABLE_TAIL_CHECK | FREE_CHECK |
+     * VALIDATE_PARAMETERS), as on Windows, unless _NO_DEBUG_HEAP=1 */
+    char *nd = tt_env_get("_NO_DEBUG_HEAP");
+    if (!(nd && nd[0] == '1')) *(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) |= 0x70;
+    free(nd);
+    tt_thread *self = tt_current();
+    dbg_msg m;
+    int img;
+    fill_process(&m, (DWORD)self->tid, (uint64_t)(uintptr_t)self->teb, (uint64_t)(uintptr_t)main->entry, &img);
+    alignas(16) CONTEXT c; capture(&c);
+    __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);
+    send_event(&m, &c, img);
+    for (const mod_info &i : modules_now(true)) { fill_dll(&m, i, (DWORD)self->tid); capture(&c); send_event(&m, &c, image_fd(i)); }
+    report_breakpoint();
+}
+bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set)
+{
+    pthread_mutex_lock(&state_lock);
+    CONTEXT *d = __atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE);
+    if (d) {
+        extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        DWORD f = c->ContextFlags;
+        if (!set) { tt_context_copy(c, d, f & ~(DWORD)0x40); c->ContextFlags = f; }
+        else { DWORD all = d->ContextFlags; tt_context_copy(d, c, f); d->ContextFlags = all | (f & ~(DWORD)0x40); }
+    }
+    pthread_mutex_unlock(&state_lock);
+    return d != NULL;
+}
+/* this process's debug port (0: none) and DEBUG_ONLY_THIS_PROCESS, for the queries (ntdll.cpp): process h, own or
+ * another Titania process (asked through its broker: not debugged when it cannot be asked). False: not a process. */
+bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)
+{
+    *debugged = *only_this = false;
+    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
+    if (!pid) return false;
+    if (pid == (DWORD)getpid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = no_inherit; return true; }
+    uint32_t out = 0;
+    if (!tt_hbroker_debug((pid_t)pid, HD_QUERY, 0, -1, &out)) { *debugged = out & 1; *only_this = (out & 2) != 0; }
+    return true;
+}
+/* CreateProcess: whether the child is debugged along with us (we are, by DEBUG_PROCESS, and it is not a debugger's own) */
+bool tt_dbg_inherited(DWORD flags) { return !(flags & 3) && __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 && !no_inherit; }
+
+/* ================================================================== the debugger */
+
+namespace {
+struct target {
+    DWORD pid; int fd; HANDLE hproc;
+    bool hung, exit_reported, pending, synth, only_this;   /* only_this: DEBUG_ONLY_THIS_PROCESS (no NEWCHILD from it) */
+    DWORD ptid, pcode;
+    std::vector<std::pair<DWORD, HANDLE>> threads;   /* the thread handles of its events (ours to close) */
+};
+struct debug_object { std::vector<target *> t; bool kill_on_exit = true; };
+__thread debug_object *thread_dbg;   /* (Windows keeps it in the TEB: DbgUiGetThreadDebugObject) */
+
+debug_object *dbg_object(void) { if (!thread_dbg) thread_dbg = new debug_object; return thread_dbg; }
+target *find_target(DWORD pid)
+{
+    if (!thread_dbg) return NULL;
+    for (target *t : thread_dbg->t) if (t->pid == pid) return t;
+    return NULL;
+}
+void close_handle(HANDLE h) { if (h) tt_handle_close(h); }
+void drop_target(target *t)
+{
+    debug_object *d = thread_dbg;
+    for (size_t i = 0; d && i < d->t.size(); i++) if (d->t[i] == t) { d->t.erase(d->t.begin() + (long)i); break; }
+    if (t->fd >= 0) close(t->fd);
+    for (auto &p : t->threads) close_handle(p.second);
+    close_handle(t->hproc);
+    delete t;
+}
+target *add_target(DWORD pid, int fd, HANDLE hproc, bool only_this = false)
+{
+    target *t = new target();
+    t->pid = pid; t->fd = fd; t->hproc = hproc; t->only_this = only_this;
+    debug_object *d = dbg_object();
+    d->t.push_back(t);
+    if (!d->kill_on_exit) { dbg_msg m = {}; m.op = DBGM_KILL_ON_EXIT; m.code = 0; if (!send_rec(fd, m, -1, true)) t->hung = true; }
+    return t;
+}
+/* DBGM_NEWCHILD from debuggee t: process pid, its port in fd. Only a process t created to be debugged with it, and a
+ * real port: never what the debuggee merely names (bug: any pid was taken, and the debugger then acted on an unrelated
+ * process with its own rights; review 157 M2). */
+#define MAX_TARGETS 256
+bool child_ok(target *t, DWORD pid, int fd)
+{
+    if (t->only_this || !pid || pid == (DWORD)getpid() || find_target(pid) || thread_dbg->t.size() >= MAX_TARGETS) return false;
+    int v = 0; socklen_t l = sizeof v;
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &l) || v != AF_UNIX) return false;
+    l = sizeof v;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &l) || v != SOCK_SEQPACKET) return false;
+    uint32_t creator = 0;
+    return !tt_hbroker_debug((pid_t)pid, HD_ORIGIN, 0, -1, &creator) && creator == t->pid;
+}
+HANDLE thread_handle(target *t, DWORD tid)
+{
+    for (auto &p : t->threads) if (p.first == tid) return p.second;
+    DWORD saved = tt_get_last_error();
+    HANDLE h = tt_rthread_open(t->pid, tid);
+    tt_set_last_error(saved);
+    if (h) t->threads.push_back({ tid, h });
+    return h;
+}
+/* hFile: the image the debuggee sent (a descriptor, never a path of its choosing: review 157 M3), a regular file or
+ * nothing; fd is taken */
+HANDLE image_handle(int fd)
+{
+    struct stat st;
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
+    int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    char lp[48], path[4096];
+    snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(lp, path, sizeof path - 1);
+    path[n > 0 ? n : 0] = 0;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    o->u.file.fd = fd;
+    o->u.file.path = n > 0 ? strdup(path) : NULL;
+    o->u.file.access = 0x120089;   /* FILE_GENERIC_READ */
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) tt_object_release(o);
+    return h;
+}
+#pragma pack(push, 8)
+struct DEBUG_EVENT_ {
+    DWORD dwDebugEventCode, dwProcessId, dwThreadId;
+    union {
+        struct { EXCEPTION_RECORD ExceptionRecord; DWORD dwFirstChance; } Exception;
+        struct { HANDLE hThread; void *lpThreadLocalBase, *lpStartAddress; } CreateThread;
+        struct { HANDLE hFile, hProcess, hThread; void *lpBaseOfImage; DWORD dwDebugInfoFileOffset, nDebugInfoSize;
+                 void *lpThreadLocalBase, *lpStartAddress, *lpImageName; WORD fUnicode; } CreateProcessInfo;
+        struct { DWORD dwExitCode; } ExitThread, ExitProcess;
+        struct { HANDLE hFile; void *lpBaseOfDll; DWORD dwDebugInfoFileOffset, nDebugInfoSize; void *lpImageName; WORD fUnicode; } LoadDll;
+        struct { void *lpBaseOfDll; } UnloadDll;
+        struct { char *lpDebugStringData; WORD fUnicode, nDebugStringLength; } DebugString;
+    } u;
+};
+#pragma pack(pop)
+static_assert(sizeof(DEBUG_EVENT_) == (TT_64 ? 176 : 96), "DEBUG_EVENT");
+#define P(v) ((void *)(uintptr_t)(v))
+void convert(target *t, const dbg_msg &m, DEBUG_EVENT_ *ev, bool ex, int img)
+{
+    if (m.code != 3 && m.code != 6 && img >= 0) { close(img); img = -1; }
+    memset(ev, 0, sizeof *ev);
+    ev->dwDebugEventCode = m.code; ev->dwProcessId = t->pid; ev->dwThreadId = m.tid;
+    switch (m.code) {
+    case 1: {
+        EXCEPTION_RECORD &r = ev->u.Exception.ExceptionRecord;
+        r.ExceptionCode = m.exc_code; r.ExceptionFlags = m.exc_flags; r.ExceptionRecord = (EXCEPTION_RECORD *)P(m.exc_rec);
+        /* at most EXCEPTION_MAXIMUM_PARAMETERS, as Windows guarantees (bug: what a debuggee sent, review 157 L1) */
+        r.ExceptionAddress = P(m.exc_addr); r.NumberParameters = m.exc_nparams < EXCEPTION_MAXIMUM_PARAMETERS ? m.exc_nparams : EXCEPTION_MAXIMUM_PARAMETERS;
+        for (DWORD i = 0; i < m.exc_nparams && i < EXCEPTION_MAXIMUM_PARAMETERS; i++) r.ExceptionInformation[i] = (ULONG_PTR)m.exc_info[i];
+        ev->u.Exception.dwFirstChance = m.flags & 1;
+        break;
+    }
+    case 2:
+        ev->u.CreateThread.hThread = thread_handle(t, m.tid);
+        ev->u.CreateThread.lpThreadLocalBase = P(m.a[1]); ev->u.CreateThread.lpStartAddress = P(m.a[2]);
+        break;
+    case 3: {
+        auto &c = ev->u.CreateProcessInfo;
+        c.hFile = image_handle(img); c.hProcess = t->hproc; c.hThread = thread_handle(t, m.tid);
+        c.lpBaseOfImage = P(m.a[0]); c.dwDebugInfoFileOffset = (DWORD)m.a[4]; c.nDebugInfoSize = (DWORD)m.a[5];
+        c.lpThreadLocalBase = P(m.a[1]); c.lpStartAddress = P(m.a[2]); c.lpImageName = P(m.a[3]); c.fUnicode = 1;
+        break;
+    }
+    case 4: ev->u.ExitThread.dwExitCode = (DWORD)m.a[0]; break;
+    case 5: ev->u.ExitProcess.dwExitCode = (DWORD)m.a[0]; t->exit_reported = true; break;
+    case 6: {
+        auto &l = ev->u.LoadDll;
+        l.hFile = image_handle(img); l.lpBaseOfDll = P(m.a[0]); l.dwDebugInfoFileOffset = (DWORD)m.a[4]; l.nDebugInfoSize = (DWORD)m.a[5];
+        l.lpImageName = P(m.a[3]); l.fUnicode = 1;
+        break;
+    }
+    case 7: ev->u.UnloadDll.lpBaseOfDll = P(m.a[0]); break;
+    case 8: {
+        auto &s = ev->u.DebugString;
+        bool wide = ex && m.a[2];
+        s.lpDebugStringData = (char *)P(wide ? m.a[2] : m.a[0]); s.fUnicode = wide; s.nDebugStringLength = (WORD)(wide ? m.a[3] : m.a[1]);
+        break;
+    }
+    }
+    t->pending = true; t->synth = false; t->ptid = m.tid; t->pcode = m.code;
+}
+/* a port that closed before EXIT_PROCESS: it was killed (TerminateProcess, a signal); its exit code once it is gone */
+void synth_exit(target *t, DEBUG_EVENT_ *ev)
+{
+    DWORD code = 0;
+    tt::Ref o = tt::handle(t->hproc, TT_OBJ_PROCESS);
+    if (o) {
+        for (int i = 0; i < 200 && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); i++) {
+            pollfd p = { o->u.process.pidfd, POLLIN, 0 };
+            if (o->u.process.pidfd < 0 || poll(&p, 1, 10) > 0) break;
+        }
+        typedef BOOL (WINAPI *gec_t)(HANDLE, DWORD *);
+        static void *slot; gec_t gec = (gec_t)tt_cached_builtin(&slot, "kernel32", "GetExitCodeProcess");
+        DWORD saved = tt_get_last_error();
+        for (int i = 0; i < 50 && gec && gec(t->hproc, &code) && code == 0x103; i++) usleep(2000);   /* (the monitor publishes it) */
+        tt_set_last_error(saved);
+    }
+    memset(ev, 0, sizeof *ev);
+    ev->dwDebugEventCode = 5; ev->dwProcessId = t->pid;
+    DWORD tid = 0;
+    if (!t->threads.empty()) tid = t->threads[0].first;
+    ev->dwThreadId = tid;
+    ev->u.ExitProcess.dwExitCode = code == 0x103 ? 0 : code;
+    t->exit_reported = true; t->pending = true; t->synth = true; t->ptid = tid; t->pcode = 5;
+}
+BOOL wait_event(DEBUG_EVENT_ *ev, DWORD ms, bool ex)
+{
+    debug_object *d = thread_dbg;
+    if (!d) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* no debug object: DbgUiGetThreadDebugObject() is NULL */
+    if (!ev) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    uint64_t end = ms == 0xFFFFFFFFu ? 0 : tt_monotonic_100ns() + (uint64_t)ms * 10000;
+    for (;;) {
+        for (target *t : d->t) if (t->hung && !t->exit_reported && !t->pending) { synth_exit(t, ev); return TRUE; }
+        std::vector<pollfd> pf; std::vector<target *> who;
+        for (target *t : d->t) if (!t->hung) { pf.push_back({ t->fd, POLLIN, 0 }); who.push_back(t); }
+        int timeout = -1;
+        if (end) { uint64_t now = tt_monotonic_100ns(); timeout = now >= end ? 0 : (int)((end - now + 9999) / 10000); }
+        int n = poll(pf.data(), pf.size(), timeout);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { tt_set_last_error(121 /* ERROR_SEM_TIMEOUT */); return FALSE; }
+        for (size_t i = 0; i < pf.size(); i++) {
+            if (!pf[i].revents) continue;
+            target *t = who[i];
+            dbg_msg m; int fd;
+            int k = recv_rec(t->fd, &m, &fd, MSG_DONTWAIT);
+            if (k == -2) continue;
+            if (k <= 0) { t->hung = true; if (fd >= 0) close(fd); continue; }
+            if (m.op == DBGM_NEWCHILD) {   /* a debuggee started a process that is debugged with it (DEBUG_PROCESS) */
+                if (fd < 0) continue;
+                if (!child_ok(t, (DWORD)m.a[0], fd)) { close(fd); continue; }
+                DWORD saved = tt_get_last_error();
+                HANDLE hp = tt_spawn_open((DWORD)m.a[0]);
+                tt_set_last_error(saved);
+                if (!hp) { close(fd); continue; }
+                int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+                add_target((DWORD)m.a[0], fd, hp);
+                continue;
+            }
+            if (m.op != DBGM_EVENT || m.code < 1 || m.code > 8) { if (fd >= 0) close(fd); continue; }
+            convert(t, m, ev, ex, fd);
+            return TRUE;
+        }
+    }
+}
+}   /* namespace */
+
+static WINAPI BOOL tt_WaitForDebugEvent(DEBUG_EVENT_ *ev, DWORD ms) { return wait_event(ev, ms, false); }
+static WINAPI BOOL tt_WaitForDebugEventEx(DEBUG_EVENT_ *ev, DWORD ms) { return wait_event(ev, ms, true); }
+static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
+{
+    if (status != DBG_CONTINUE_ && status != DBG_EXCEPTION_NOT_HANDLED_ && status != DBG_EXCEPTION_HANDLED_ && status != DBG_REPLY_LATER_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    target *t = find_target(pid);
+    if (!t || !t->pending || t->ptid != tid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* no event of that thread to continue */
+    t->pending = false;
+    if (!t->synth) {
+        dbg_msg m = {}; m.op = DBGM_CONTINUE; m.tid = tid; m.code = status;
+        if (!send_rec(t->fd, m, -1, true)) t->hung = true;   /* (a debuggee that stopped reading: bug, we blocked; review 157 L2) */
+    }
+    if (status == DBG_REPLY_LATER_ && !t->synth) return TRUE;
+    if (t->pcode == 4) {   /* EXIT_THREAD: its handle goes (the debugger's own duplicates stay) */
+        for (size_t i = 0; i < t->threads.size(); i++) if (t->threads[i].first == tid) {
+            close_handle(t->threads[i].second);
+            t->threads.erase(t->threads.begin() + (long)i);
+            break;
+        }
+    } else if (t->pcode == 5) drop_target(t);   /* EXIT_PROCESS: the process's and its threads' handles go */
+    return TRUE;
+}
+static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
+{
+    if (pid == (DWORD)getpid()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (find_target(pid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* ours already */
+    HANDLE hp = pid ? tt_spawn_open(pid) : NULL;
+    if (!hp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!TT_64 && tt_process_is_32bit(hp) == 0) { tt_handle_close(hp); tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }   /* a 32-bit debugger, a 64-bit process */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { tt_handle_close(hp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    uint32_t out;
+    DWORD err = tt_hbroker_debug((pid_t)pid, HD_ATTACH, 0, sv[1], &out);
+    close(sv[1]);
+    if (err) { close(sv[0]); tt_handle_close(hp); tt_set_last_error(err); return FALSE; }
+    add_target(pid, sv[0], hp);
+    return TRUE;
+}
+static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
+{
+    target *t = find_target(pid);
+    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not debugged by this thread */
+    dbg_msg m = {}; m.op = DBGM_DETACH;
+    if (!t->hung) send_rec(t->fd, m, -1, true);
+    drop_target(t);
+    return TRUE;
+}
+static WINAPI BOOL tt_DebugSetProcessKillOnExit(BOOL kill)
+{
+    debug_object *d = thread_dbg;
+    if (!d) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    d->kill_on_exit = kill != FALSE;
+    dbg_msg m = {}; m.op = DBGM_KILL_ON_EXIT; m.code = kill ? 1 : 0;
+    for (target *t : d->t) if (!t->hung && !send_rec(t->fd, m, -1, true)) t->hung = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_DebugBreakProcess(HANDLE h)
+{
+    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
+    if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (pid == (DWORD)getpid()) { if (DWORD e = breakin()) { tt_set_last_error(e); return FALSE; } return TRUE; }
+    uint32_t out;
+    DWORD err = tt_hbroker_debug((pid_t)pid, HD_BREAK, 0, -1, &out);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    return TRUE;
+}
+/* CreateProcess with DEBUG_PROCESS/DEBUG_ONLY_THIS_PROCESS (the calling thread debugs it), or by a debuggee whose
+ * children are debugged with it (inherited): the new process's port. False with the last error: it was not set up. */
+bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD flags)
+{
+    /* a 32-bit debugger can not debug a 64-bit process (CreateProcess fails, as on Windows) */
+    if (!TT_64 && (flags & 3) && tt_process_is_32bit(hproc) == 0) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return false; }
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    uint32_t out;
+    DWORD err = tt_hbroker_debug((pid_t)pid, HD_CREATED, 0, sv[1], &out);
+    close(sv[1]);
+    if (err) { close(sv[0]); tt_set_last_error(err); return false; }
+    if (flags & 3) {
+        tt::Ref o = tt::handle(hproc, TT_OBJ_PROCESS);
+        if (!o) { close(sv[0]); tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE own = tt_handle_alloc(o.get());
+        if (!own) { tt_object_release(o.get()); close(sv[0]); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        add_target(pid, sv[0], own, (flags & 2) != 0);
+        return true;
+    }
+    /* inherited: our debugger gets the other end through our port */
+    dbg_msg m = {}; m.op = DBGM_NEWCHILD; m.a[0] = pid;
+    int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
+    bool ok = fd >= 0 && send_rec(fd, m, sv[0]);
+    close(sv[0]);
+    if (!ok) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
+    return true;
+}
+/* ntdll's DbgUi: the thread's debug object, the break-in thread's routine */
+static WINAPI NTSTATUS tt_DbgUiConnectToDbg(void) { dbg_object(); return 0; }
+static WINAPI void tt_DbgUiRemoteBreakin(void *arg)
+{
+    (void)arg;
+    if (*(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) && tt_dbg_on) report_breakpoint();
+    typedef void (WINAPI *et_t)(DWORD);
+    static void *slot; et_t et = (et_t)tt_cached_builtin(&slot, "kernel32", "ExitThread");
+    et(0);
+}
+
+/* ================================================================== hardware breakpoints (Dr0-3, Dr7) */
+
+namespace {
+int dr_open(pid_t tid, uint64_t addr, unsigned rw, unsigned len, int idx)
+{
+    perf_event_attr a;
+    memset(&a, 0, sizeof a);
+    a.type = PERF_TYPE_BREAKPOINT; a.size = sizeof a;
+    a.bp_addr = addr;
+    switch (rw) {
+    case 0: a.bp_type = HW_BREAKPOINT_X; a.bp_len = 8; break;   /* the kernel's sizeof(long), also for a 32-bit process (bug: 4 was refused, EINVAL) */
+    case 1: a.bp_type = HW_BREAKPOINT_W; break;
+    case 3: a.bp_type = HW_BREAKPOINT_RW; break;
+    default: return -1;   /* I/O breakpoints do not exist for programs */
+    }
+    if (rw) {
+        a.bp_len = len == 0 ? 1 : len == 1 ? 2 : len == 3 ? 4 : 8;
+        a.bp_addr &= ~(uint64_t)(a.bp_len - 1);   /* the CPU ignores the low bits (perf refuses them: bug, an unaligned
+                                                   * data breakpoint was never hit; review 157 L6) */
+    }
+    a.sample_period = 1;
+    a.sigtrap = 1; a.remove_on_exec = 1;   /* SIGTRAP (TRAP_PERF) on the thread itself, sig_data the register */
+    a.sig_data = (uint64_t)idx + 1;
+    a.exclude_kernel = 1; a.exclude_hv = 1;
+    return (int)syscall(SYS_perf_event_open, &a, tid, -1, -1, 8 /* PERF_FLAG_FD_CLOEXEC */);
+}
+}
+/* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
+void tt_dr_set(tt_thread *t, const CONTEXT *c)
+{
+    uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
+    uint32_t dr7 = (uint32_t)c->Dr7;
+    for (int i = 0; i < 4; i++) {
+        bool on = (dr7 >> (2 * i)) & 3;
+        unsigned rw = (dr7 >> (16 + 4 * i)) & 3, len = (dr7 >> (18 + 4 * i)) & 3;
+        uint32_t old7 = t->dr7;
+        bool was = (old7 >> (2 * i)) & 3;
+        bool same = was == on && t->dr[i] == dr[i] && ((old7 >> (16 + 4 * i)) & 15) == ((dr7 >> (16 + 4 * i)) & 15);
+        if (same && (!on || __atomic_load_n(&t->dr_fd1[i], __ATOMIC_ACQUIRE))) continue;
+        /* the descriptors change hands atomically: the thread itself (tt_dr_restore) and a SetThreadContext of
+         * another one may race; each is closed once (bug: twice, the second time someone else's; review 157 L7) */
+        if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
+        if (on && t->tid) {
+            int fd = dr_open(t->tid, dr[i], rw, len, i);
+            if (fd >= 0) { if (int old = __atomic_exchange_n(&t->dr_fd1[i], fd + 1, __ATOMIC_ACQ_REL)) close(old - 1); }
+            else { static int said; if (!said++) tt_log("hardware breakpoints: perf_event_open refused (%s): Dr0-3 are kept but never hit\n", strerror(errno)); }
+        }
+    }
+    for (int i = 0; i < 4; i++) t->dr[i] = dr[i];
+    t->dr7 = dr7;
+    t->dr6 = (uint32_t)c->Dr6;
+}
+void tt_dr_get(tt_thread *t, CONTEXT *c)
+{
+    c->Dr0 = t->dr[0]; c->Dr1 = t->dr[1]; c->Dr2 = t->dr[2]; c->Dr3 = t->dr[3];
+    c->Dr6 = t->dr6; c->Dr7 = t->dr7;
+}
+void tt_dr_clear(tt_thread *t)
+{
+    for (int i = 0; i < 4; i++) if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
+    t->dr7 = 0;
+}
+/* the signal handler (async-signal-safe): a single step or a breakpoint hit, Dr6 says which (B0-B3, BS) */
+void tt_dr_trap(CONTEXT *c, const void *siginfo)
+{
+    const siginfo_t *si = (const siginfo_t *)siginfo;
+    uint32_t dr6 = 0xFFFF0FF0u;
+    if (si->si_code == 6 /* TRAP_PERF */) {
+        uintptr_t data;   /* si_perf_data: right after si_addr */
+        memcpy(&data, (const char *)&si->si_addr + sizeof(void *), sizeof data);
+        if (data >= 1 && data <= 4) dr6 |= 1u << (data - 1);
+    } else dr6 |= 0x4000;   /* BS */
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
+    if (t) { t->dr6 = dr6; tt_dr_get(t, c); }
+    else c->Dr6 = dr6;
+#ifdef __x86_64__
+    c->ContextFlags |= CONTEXT_AMD64 | 0x10;
+#else
+    c->ContextFlags |= CONTEXT_i386 | 0x10;
+#endif
+}
+/* a context the thread goes on with (NtContinue, an exception handler's): its debug registers, when it has them */
+void tt_dr_restore(const CONTEXT *c)
+{
+    if (!tt_thread_has_teb()) return;   /* (the callers test CONTEXT_DEBUG_REGISTERS inline) */
+    tt_thread *t = tt_current();
+    if (c->Dr7 == t->dr7 && c->Dr0 == t->dr[0] && c->Dr1 == t->dr[1] && c->Dr2 == t->dr[2] && c->Dr3 == t->dr[3]) return;
+    tt_dr_set(t, c);
+}
+
+/* test hook (tests/debugapi.c): 0 the number of our descriptors; as a debuggee that does what a hostile one could:
+ * 1 NEWCHILD for process a (a socket of ours as its port), 2 LOAD_DLL at base a with path s whose image is a FIFO made
+ * there, 3 the port thread stops reading for a ms, 4 an exception (code a) claiming 0xFFFFFFFF parameters */
+static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    switch (op) {
+    case 0: {
+        LONG_PTR n = 0;
+        if (DIR *d = opendir("/proc/self/fd")) { while (readdir(d)) n++; closedir(d); n -= 3; }   /* (., .. and the DIR's) */
+        return n;
+    }
+    case 1: {
+        int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE), sv[2];
+        if (fd < 0 || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) return 0;
+        dbg_msg m = {}; m.op = DBGM_NEWCHILD; m.a[0] = a;
+        bool ok = send_rec(fd, m, sv[0]);
+        close(sv[0]); close(sv[1]);
+        return ok;
+    }
+    case 2: {
+        char *u = s ? tt_win_to_unix(s) : NULL;
+        if (!u) return 0;
+        unlink(u);
+        int f = mkfifo(u, 0600) ? -1 : open(u, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        dbg_msg m = {}; m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 6; m.a[0] = a;
+        snprintf(m.path, sizeof m.path, "%s", s);
+        alignas(16) CONTEXT c; capture(&c);
+        if (f >= 0) send_event(&m, &c, f);
+        unlink(u); free(u);
+        return f >= 0;
+    }
+    case 3: __atomic_store_n(&port_stall_until, tt_monotonic_100ns() + (uint64_t)a * 10000, __ATOMIC_RELAXED); return 1;
+    case 4: {
+        dbg_msg m = {}; m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 1; m.flags = 1;
+        m.exc_code = (uint32_t)a; m.exc_nparams = 0xFFFFFFFFu;
+        alignas(16) CONTEXT c; capture(&c);
+        return send_event(&m, &c);
+    }
+    }
+    return -1;
+}
+
+TT_EXPORTS("kernel32", debugapi_k32, TT_X(TitaniaDebugTest),
+    TT_X(WaitForDebugEvent), TT_X(WaitForDebugEventEx), TT_X(ContinueDebugEvent), TT_X(DebugActiveProcess),
+    TT_X(DebugActiveProcessStop), TT_X(DebugSetProcessKillOnExit), TT_X(DebugBreakProcess))
+TT_EXPORTS("ntdll", debugapi_ntdll, TT_X(DbgUiConnectToDbg), TT_X(DbgUiRemoteBreakin))

@@ -3890,11 +3890,23 @@ static void debug_string(const char *u)   /* UTF-8 */
     static int dumps;
     if (getenv("TITANIA_RELAY") && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
 }
-static WINAPI void tt_OutputDebugStringA(LPCSTR s) { if (tt_debug) debug_string(tt::AU(s)); }   /* the ANSI code page, logged as UTF-8 */
+/* with a debugger attached the string reaches it (OUTPUT_DEBUG_STRING_EVENT, debugapi.cpp) */
+static __attribute__((noinline)) void ods_debugger(LPCSTR a, LPCWSTR w) { tt_dbg_output(a, w); }
+static WINAPI void tt_OutputDebugStringA(LPCSTR s) { if (tt_dbg_on && s) ods_debugger(s, nullptr); if (tt_debug) debug_string(tt::AU(s)); }   /* the ANSI code page, logged as UTF-8 */
 /* bug: the UTF-8 copy went through the A function and was converted from the ANSI code page again */
-static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_debug) { char *a = s ? tt_w2u(s, -1) : nullptr; debug_string(a); free(a); } }
-static WINAPI BOOL tt_IsDebuggerPresent(void) { return FALSE; }
-static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p) { (void)h; *p = FALSE; return TRUE; }
+static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_dbg_on && s) ods_debugger(nullptr, s); if (tt_debug) { char *a = s ? tt_w2u(s, -1) : nullptr; debug_string(a); free(a); } }
+/* PEB.BeingDebugged, as Windows reads it: set while a Windows debugger is attached through the debugger API (never for
+ * a Linux tracer) */
+static WINAPI BOOL tt_IsDebuggerPresent(void) { return *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) != 0; }
+/* ProcessDebugPort of the process (another Titania process answers for itself) */
+static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
+{
+    if (!h || !p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool dbg, only;
+    if (!tt_dbg_query(h, &dbg, &only)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *p = dbg;
+    return TRUE;
+}
 static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as

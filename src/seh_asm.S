@@ -103,6 +103,48 @@ tt_restore_context_asm:
     popq %rcx
     ret
 
+/* void tt_restore_context_iret(CONTEXT *ctx) (SysV: rdi) -- never returns. As tt_restore_context_asm, with the
+ * flags: iretq loads TF and RF, so a single step traps after the first instruction at Rip (popf would trap one
+ * instruction early) and a hardware execute breakpoint lets that instruction run once. */
+    .globl tt_restore_context_iret
+    .type tt_restore_context_iret, @function
+tt_restore_context_iret:
+    movq %rdi, %rcx
+    fxrstor 0x100(%rcx)
+    ldmxcsr 0x34(%rcx)
+    subq $40, %rsp
+    andq $-16, %rsp
+    movq 0xf8(%rcx), %rax
+    movq %rax, (%rsp)                  /* rip */
+    xorl %eax, %eax
+    movw %cs, %ax
+    movq %rax, 8(%rsp)                 /* cs */
+    movl 0x44(%rcx), %eax
+    andl $0x250fd5, %eax               /* CF PF AF ZF SF TF DF OF RF AC ID: what a program may set */
+    orl $0x202, %eax                   /* (bit 1, IF) */
+    movq %rax, 16(%rsp)                /* rflags */
+    movq 0x98(%rcx), %rax
+    movq %rax, 24(%rsp)                /* rsp */
+    xorl %eax, %eax
+    movw %ss, %ax
+    movq %rax, 32(%rsp)                /* ss */
+    movq 0x78(%rcx), %rax
+    movq 0x88(%rcx), %rdx
+    movq 0x90(%rcx), %rbx
+    movq 0xa0(%rcx), %rbp
+    movq 0xa8(%rcx), %rsi
+    movq 0xb0(%rcx), %rdi
+    movq 0xb8(%rcx), %r8
+    movq 0xc0(%rcx), %r9
+    movq 0xc8(%rcx), %r10
+    movq 0xd0(%rcx), %r11
+    movq 0xd8(%rcx), %r12
+    movq 0xe0(%rcx), %r13
+    movq 0xe8(%rcx), %r14
+    movq 0xf0(%rcx), %r15
+    movq 0x80(%rcx), %rcx
+    iretq
+
 /* void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
     .globl tt_RaiseException
     .type tt_RaiseException, @function
@@ -343,6 +385,34 @@ tt_RtlCaptureContext:
     movl 0xa8(%eax), %edx
     popl %eax
     ret $4
+
+/* the same through iretl (TF/RF in EFlags: the trap comes after the first instruction at Eip) */
+    .globl tt_restore_context32_iret
+    .type tt_restore_context32_iret, @function
+tt_restore_context32_iret:
+    movl 4(%esp), %eax
+    movl 0xc4(%eax), %edx
+    subl $24, %edx                     /* [eax][ecx][edx][eip][cs][eflags] below the target esp */
+    movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
+    movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
+    movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
+    movl 0xb8(%eax), %ecx; movl %ecx, 12(%edx)
+    xorl %ecx, %ecx
+    movw %cs, %cx
+    movl %ecx, 16(%edx)
+    movl 0xc0(%eax), %ecx
+    andl $0x250fd5, %ecx
+    orl $0x202, %ecx
+    movl %ecx, 20(%edx)
+    movl 0x9c(%eax), %edi
+    movl 0xa0(%eax), %esi
+    movl 0xa4(%eax), %ebx
+    movl 0xb4(%eax), %ebp
+    movl %edx, %esp
+    popl %eax
+    popl %ecx
+    popl %edx
+    iretl
 
 /* noreturn: jump into a context (cdecl, CONTEXT * at 4(%esp)). Restores the integer and
  * control registers; the FPU/SSE state is restored by the C caller beforehand. */

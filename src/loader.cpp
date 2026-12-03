@@ -2898,6 +2898,7 @@ static dll_notif *dll_notifs;   /* loader lock */
 struct LDR_DLL_NOTIFICATION_DATA_ { ULONG Flags; const UNICODE_STRING *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; };
 static void notify_dll(tt_module *m, ULONG reason)
 {
+    if (tt_dbg_on) tt_dbg_dll(m, reason == 1);   /* LOAD_DLL/UNLOAD_DLL_DEBUG_EVENT, under the loader lock as on Windows */
     if (!dll_notifs || !m->ldr) return;
     LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
     std::vector<dll_notif> snap;   /* a callback may unregister itself or another */
