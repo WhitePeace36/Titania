@@ -252,6 +252,23 @@ ck "STEAM_TOOL_REPLACE=1 removes the older one, not a foreign Titania-* director
 ck "uninstall removes only the tool" 'it uninstall "$TD" >/dev/null && [ ! -e "$TD/Titania-9.9-test" ] && [ "$(cat "$TD/Other-Tool/file")" = keep ]'
 ck "uninstall of a missing tool fails" '! it uninstall "$TD" 2>/dev/null'
 
+# make steam-tool-install from a tree where make steam-tool was not run (it said "not built" before);
+# only with an up-to-date build/ (no compiling here), DEPS and the tools dir in scratch
+if [ "$B" = "$PWD/build" ] && make -q build/titania build/ntdll.so build/wine64-preloader 2>/dev/null; then
+    MV=9.9-make MT=$T/make-tools
+    rm -rf "build/steam/Titania-$MV"
+    make steam-tool-install VERSION=$MV DEPS="$T/deps" STEAM_TOOLS_DIR="$MT" >"$T/make.log" 2>&1; rc=$?
+    ck "make steam-tool-install builds the package first" '[ $rc -eq 0 ] && [ -x "$MT/Titania-$MV/proton" ] && [ -x "$MT/Titania-$MV/titania/x86_64/titania" ] &&
+        [ -f "$MT/Titania-$MV/titania/dxvk/x64/d3d11.dll" ] || cat "$T/make.log"'
+    if [ -x build32/titania ]; then ck "make steam-tool-install: 32-bit runtime packaged" '[ -x "$MT/Titania-$MV/titania/i386/titania" ]'
+    else ck "make steam-tool-install without build32: says make all32" 'grep -q "make all32" "$T/make.log"'; fi
+    ck "make steam-tool-uninstall builds nothing" '! make -n steam-tool-uninstall 2>/dev/null | grep -q "build.sh build"'
+    ck "make steam-tool-uninstall" 'make steam-tool-uninstall VERSION=$MV STEAM_TOOLS_DIR="$MT" >/dev/null 2>&1 && [ ! -e "$MT/Titania-$MV" ]'
+    rm -rf "build/steam/Titania-$MV"
+else
+    echo "skip: make steam-tool-install (build/ not up to date or not the default build dir)"
+fi
+
 # ---- a real program through the packaged runtime (console only: no display needed) ----
 if [ -f "$B/tests/hello.exe" ]; then
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/789" SteamAppId=789 sh "$P/proton" waitforexitandrun "$B/tests/hello.exe" "a b" c 2>"$T/err"); rc=$?

@@ -154,9 +154,14 @@ nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 G
 ### Steam, umu-launcher, Lutris
 
 ```sh
-make all && make steam-tool-install   # ~/.local/share/Steam/compatibilitytools.d/Titania-<version>/
-make steam-tool-uninstall             # removes that directory; nothing else was installed
+make all                    # both runtimes and deps/ (Titania's DXVK/VKD3D-Proton): what the tool packages
+make steam-tool-install     # assembles build/steam/Titania-<version>/ and copies it to
+                            # ~/.local/share/Steam/compatibilitytools.d/ (STEAM_TOOLS_DIR=... elsewhere)
+make steam-tool-uninstall   # removes that directory; nothing else was installed
 ```
+
+`make steam-tool-install` alone builds only the 64-bit runtime: without `make all32` 32-bit games do not
+run, without `make deps` Direct3D falls back to an installed Proton's (it warns about both).
 
 Restart Steam and pick "Titania" in a game's Properties > Compatibility. The tool directory is
 self-contained (both runtimes, Titania's DXVK/VKD3D-Proton, a Proton-compatible `proton` entry
