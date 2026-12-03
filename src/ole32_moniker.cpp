@@ -1,0 +1,950 @@
+/*
+ * ole32 monikers: file, item, anti and generic composite monikers (CreateFileMoniker,
+ * CreateItemMoniker, CreateAntiMoniker, CreateGenericComposite), MkParseDisplayName for file paths
+ * with "!item" parts, BindMoniker, GetClassFile.
+ *
+ * Binding a file moniker asks the running object table first, then makes the file's class
+ * (GetClassFile: the compound file's CLSID, else the extension's ProgID) and loads the file through
+ * IPersistFile. An item moniker binds through the IOleItemContainer its left part binds to; a
+ * composite binds its last part with the rest as the left. Persistent forms follow [MS-OLEDS] 2.3
+ * (file: anti count, ANSI path, 0xDEAD, Unicode extension; item: ANSI delimiter and item, Unicode
+ * when needed); the classes are builtin COM classes so OleLoadFromStream finds them.
+ */
+#include "com_moniker.h"
+#include "ole32_storage.h"
+#include <string.h>
+#include <string>
+#include <vector>
+
+using namespace ttcom;
+using tt_stg::IStream;
+using tt_stg::IStorage;
+typedef std::u16string ustr;
+
+template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+namespace {
+
+TT_GUID(CLSID_FileMoniker, 0x00000303, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_ItemMoniker, 0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_AntiMoniker, 0x00000305, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_CompositeMoniker, 0x00000309, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMoniker, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersist, 0x0000010c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFile, 0x0000010b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IOleItemContainer, 0x0000011c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumMoniker_, 0x00000102, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IROTData, 0xf29f6bc0, 0x5021, 0x11ce, 0xaa, 0x15, 0x00, 0x00, 0x69, 0x01, 0x29, 0x3f);
+TT_GUID(CLSID_NULL_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+/* private: answered only by Titania's monikers, so their fields are read only from our own objects */
+
+constexpr HRESULT MK_E_CONNECTMANUALLY = (HRESULT)0x800401E0, MK_E_EXCEEDEDDEADLINE = (HRESULT)0x800401E1,
+    MK_S_REDUCED_TO_SELF = (HRESULT)0x000401E2, MK_E_UNAVAILABLE = (HRESULT)0x800401E3, MK_E_SYNTAX = (HRESULT)0x800401E4,
+    MK_E_NOOBJECT = (HRESULT)0x800401E5, MK_E_INVALIDEXTENSION = (HRESULT)0x800401E6, MK_E_NOTBINDABLE = (HRESULT)0x800401E8,
+    MK_E_CANTOPENFILE = (HRESULT)0x800401EA, MK_E_NOINVERSE = (HRESULT)0x800401EC, MK_E_NOSTORAGE = (HRESULT)0x800401ED,
+    MK_E_NOPREFIX = (HRESULT)0x800401EE, MK_E_NEEDGENERIC = (HRESULT)0x800401E2, MK_S_HIM = (HRESULT)0x000401E5,
+    MK_S_US = (HRESULT)0x000401E6, MK_S_ME = (HRESULT)0x000401E4, STG_E_READFAULT_ = (HRESULT)0x8003001E;
+enum { MKSYS_NONE = 0, MKSYS_GENERICCOMPOSITE = 1, MKSYS_FILEMONIKER = 2, MKSYS_ANTIMONIKER = 3, MKSYS_ITEMMONIKER = 4 };
+
+/* interfaces of program objects this file calls */
+}
+namespace ttcom {
+struct IPersistFile : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(const WCHAR *name, DWORD mode) = 0;
+    virtual HRESULT WINAPI Save(const WCHAR *name, BOOL remember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(const WCHAR *name) = 0;
+    virtual HRESULT WINAPI GetCurFile(WCHAR **name) = 0;
+};
+struct IOleItemContainer : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(IBindCtx *, WCHAR *, ULONG *, IMoniker **) = 0;
+    virtual HRESULT WINAPI EnumObjects(DWORD, void **) = 0;
+    virtual HRESULT WINAPI LockContainer(BOOL) = 0;
+    virtual HRESULT WINAPI GetObject(WCHAR *item, DWORD speed, IBindCtx *, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI GetObjectStorage(WCHAR *item, IBindCtx *, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI IsRunning(WCHAR *item) = 0;
+};
+}
+namespace {
+
+ustr wz(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
+WCHAR *co_wstr(const ustr &s)
+{
+    WCHAR *r = (WCHAR *)tt_heap_alloc((s.size() + 1) * 2, false);
+    if (!r) return nullptr;
+    memcpy(r, s.data(), s.size() * 2);
+    r[s.size()] = 0;
+    return r;
+}
+char16_t up(char16_t c) { typedef WCHAR (WINAPI *f_t)(WCHAR); static const f_t f = api<f_t>("ntdll", "RtlUpcaseUnicodeChar"); return f ? (char16_t)f(c) : c; }
+bool ieq(const ustr &a, const ustr &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) if (up(a[i]) != up(b[i])) return false;
+    return true;
+}
+DWORD hash_of(const ustr &s) { DWORD h = 0; for (char16_t c : s) h = h * 3 ^ up(c); return h; }   /* case-insensitive */
+std::string to_ansi(const ustr &s, bool *lossy)
+{
+    typedef int (WINAPI *f_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    static const f_t f = api<f_t>("kernel32", "WideCharToMultiByte");
+    BOOL def = FALSE;
+    std::string r;
+    if (!s.empty()) {
+        int n = f(0, 0, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+        if (n > 0) { r.resize((size_t)n); f(0, 0, (const WCHAR *)s.data(), (int)s.size(), r.data(), n, nullptr, &def); }
+    }
+    if (lossy) *lossy = def != FALSE;
+    return r;
+}
+ustr from_ansi(const char *s, size_t n)
+{
+    typedef int (WINAPI *f_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    static const f_t f = api<f_t>("kernel32", "MultiByteToWideChar");
+    if (!n) return ustr();
+    int k = f(0, 0, s, (int)n, nullptr, 0);
+    ustr r(k > 0 ? (size_t)k : 0, 0);
+    if (k > 0) f(0, 0, s, (int)n, (WCHAR *)r.data(), k);
+    return r;
+}
+
+/* stream helpers for Load/Save */
+HRESULT put(IStream *s, const void *d, ULONG n) { ULONG w = 0; HRESULT hr = s->Write(d, n, &w); return hr < 0 ? hr : w == n ? S_OK : STG_E_READFAULT_; }
+HRESULT get(IStream *s, void *d, ULONG n) { ULONG r = 0; HRESULT hr = s->Read(d, n, &r); return hr < 0 ? hr : r == n ? S_OK : STG_E_READFAULT_; }
+HRESULT put32(IStream *s, DWORD v) { return put(s, &v, 4); }
+HRESULT get32(IStream *s, DWORD *v) { return get(s, v, 4); }
+/* a counted ANSI string (count includes the NUL) */
+HRESULT get_astr(IStream *s, std::string &out)
+{
+    DWORD n;
+    HRESULT hr = get32(s, &n);
+    if (hr < 0) return hr;
+    if (n > 0x8000) return E_OUTOFMEMORY;
+    out.assign(n, 0);
+    if (n && (hr = get(s, out.data(), n)) < 0) return hr;
+    while (!out.empty() && !out.back()) out.pop_back();
+    return S_OK;
+}
+
+IRunningObjectTable *rot()
+{
+    IRunningObjectTable *r = nullptr;
+    api<HRESULT (WINAPI *)(DWORD, IRunningObjectTable **)>("ole32", "GetRunningObjectTable")(0, &r);
+    return r;
+}
+DWORD bind_mode(IBindCtx *bc)
+{
+    BIND_OPTS3 o = {};
+    o.cbStruct = sizeof(BIND_OPTS3);
+    if (bc && bc->GetBindOptions(&o) >= 0) return o.grfMode;
+    return 2;
+}
+
+HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out);
+class AntiMoniker;
+DWORD anti_count(IMoniker *m);
+/* m as our moniker class M, or null (a program's moniker, or another class) */
+template <class M> M *ours(IMoniker *m)
+{
+    /* by the vtable: a program's object can answer any IID and copy any CLSID */
+    M probe;
+    if (!m || *(void **)m != *(void **)static_cast<IMoniker *>(&probe)) return nullptr;
+    return static_cast<M *>(m);
+}
+HRESULT anti_create(DWORD n, IMoniker **out);
+DWORD sys_of(IMoniker *m) { DWORD k = MKSYS_NONE; if (!m || m->IsSystemMoniker(&k) < 0) return MKSYS_NONE; return k; }
+
+/* the shared parts of our monikers (IMoniker = IPersistStream) */
+template <class D> class MonikerBase : public tt::Com<D, IMoniker> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        if (iid == IID_IUnknown || iid == IID_IMoniker || iid == IID_IPersist || iid == IID_IPersistStream) {
+            this->AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return S_OK; }
+    HRESULT WINAPI Reduce(IBindCtx *bc, DWORD, IMoniker **left, IMoniker **out) override
+    {
+        (void)left;
+        if (!bc || !out) return E_INVALIDARG;
+        this->AddRef();
+        *out = static_cast<IMoniker *>(this);
+        return MK_S_REDUCED_TO_SELF;
+    }
+    HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!right) return E_INVALIDARG;
+        if (sys_of(right) == MKSYS_ANTIMONIKER) {   /* a program's anti moniker counts one */
+            /* one anti moniker cancels this one; more leave the rest */
+            DWORD n = anti_count(right);
+            if (n <= 1) return S_OK;
+            return anti_create(n - 1, out);
+        }
+        if (only_not_generic) return MK_E_NEEDGENERIC;
+        return make_composite(static_cast<IMoniker *>(this), right, out);
+    }
+    HRESULT WINAPI Inverse(IMoniker **out) override { if (!out) return E_INVALIDARG; return anti_create(1, out); }
+    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (other && this->IsEqual(other) == S_OK) { this->AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
+        return MK_E_NOPREFIX;
+    }
+    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = other;
+        if (other) other->AddRef();
+        return MK_S_HIM;
+    }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
+    {
+        (void)left;
+        if (!bc || !t) return E_INVALIDARG;
+        IRunningObjectTable *r = rot();
+        HRESULT hr = r ? r->GetTimeOfLastChange(static_cast<IMoniker *>(this), (FILETIME *)t) : MK_E_UNAVAILABLE;
+        return hr < 0 ? MK_E_UNAVAILABLE : hr;
+    }
+    HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
+    {
+        (void)bc; (void)left;
+        if (newly && this->IsEqual(newly) == S_OK) return S_OK;
+        IRunningObjectTable *r = rot();
+        return r ? r->IsRunning(static_cast<IMoniker *>(this)) : S_FALSE;
+    }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *n) override { if (!n) return E_POINTER; *n = 0x10000; return S_OK; }
+};
+
+/* ------------------------------------------------------------------ file moniker */
+
+class FileMoniker final : public MonikerBase<FileMoniker> {
+public:
+    static const GUID &cls() { return CLSID_FileMoniker; }
+    ustr path;
+    WORD anti = 0;   /* leading ".." components carried as a count */
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_FileMoniker; return S_OK; }
+    HRESULT WINAPI Load(void *stm) override
+    {
+        IStream *s = (IStream *)stm;
+        if (!s) return E_POINTER;
+        WORD cAnti; std::string a;
+        HRESULT hr = get(s, &cAnti, 2);
+        if (hr >= 0) hr = get_astr(s, a);
+        WORD end_server, version;
+        if (hr >= 0) hr = get(s, &end_server, 2);
+        if (hr >= 0) hr = get(s, &version, 2);
+        uint8_t reserved[20];
+        if (hr >= 0) hr = get(s, reserved, 20);
+        DWORD ext = 0;
+        if (hr >= 0) hr = get32(s, &ext);
+        if (hr < 0) return hr;
+        ustr p = from_ansi(a.data(), a.size());
+        if (ext) {
+            /* the Unicode path: its byte count, a key (3), the characters */
+            DWORD cb; WORD key;
+            if ((hr = get32(s, &cb)) < 0 || (hr = get(s, &key, 2)) < 0) return hr;
+            if (cb > 0x10000 || (cb & 1) || cb + 6 != ext) return E_FAIL;
+            p.assign(cb / 2, 0);
+            if (cb && (hr = get(s, p.data(), cb)) < 0) return hr;
+        }
+        path = p; anti = cAnti;
+        return S_OK;
+    }
+    HRESULT WINAPI Save(void *stm, BOOL) override
+    {
+        IStream *s = (IStream *)stm;
+        if (!s) return E_POINTER;
+        bool lossy = false;
+        std::string a = to_ansi(path, &lossy);
+        WORD end_server = 0xFFFF, version = 0xDEAD;
+        uint8_t reserved[20] = {};
+        HRESULT hr = put(s, &anti, 2);
+        if (hr >= 0) hr = put32(s, (DWORD)a.size() + 1);
+        if (hr >= 0) hr = put(s, a.c_str(), (ULONG)a.size() + 1);
+        if (hr >= 0) hr = put(s, &end_server, 2);
+        if (hr >= 0) hr = put(s, &version, 2);
+        if (hr >= 0) hr = put(s, reserved, 20);
+        if (hr < 0) return hr;
+        if (!lossy) return put32(s, 0);
+        DWORD cb = (DWORD)path.size() * 2;
+        WORD key = 3;
+        if ((hr = put32(s, cb + 6)) >= 0 && (hr = put32(s, cb)) >= 0 && (hr = put(s, &key, 2)) >= 0) hr = put(s, path.data(), cb);
+        return hr;
+    }
+    HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        if (left) return E_NOTIMPL;   /* a file moniker is the leftmost part */
+        /* running? */
+        IRunningObjectTable *r = nullptr;
+        if (bc->GetRunningObjectTable(&r) >= 0 && r) {
+            tt::IUnknown *o = nullptr;
+            HRESULT hr = r->GetObject(this, &o);
+            r->Release();
+            if (hr >= 0 && o) { hr = o->QueryInterface(iid, out); o->Release(); return hr; }
+        }
+        GUID clsid;
+        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "GetClassFile")((const WCHAR *)path.c_str(), &clsid);
+        if (hr < 0) return hr;
+        BIND_OPTS3 o = {};
+        o.cbStruct = sizeof o;
+        bc->GetBindOptions(&o);
+        IPersistFile *pf = nullptr;
+        hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
+            &clsid, nullptr, o.dwClassContext ? o.dwClassContext : 0x15, &IID_IPersistFile, (void **)&pf);
+        if (hr < 0) return hr;
+        if ((hr = pf->Load((const WCHAR *)path.c_str(), o.grfMode)) >= 0) hr = pf->QueryInterface(iid, out);
+        if (hr >= 0) bc->RegisterObjectBound((tt::IUnknown *)*out);
+        pf->Release();
+        return hr;
+    }
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        if (left) return E_NOTIMPL;
+        if (iid == tt_stg::IID_IStorage) {
+            DWORD m = bind_mode(bc);
+            /* storages open shared or exclusive as the bind options say; direct readers deny writing */
+            if ((m & 0x70) == 0 && !(m & 0x10000)) m |= (m & 3) ? 0x10 : 0x20;
+            return api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage")(
+                (const WCHAR *)path.c_str(), nullptr, m, nullptr, 0, out);
+        }
+        if (iid == tt_stg::IID_IStream || iid == tt_stg::IID_ILockBytes) return E_NOTIMPL;
+        return BindToObject(bc, nullptr, iid, out);
+    }
+    HRESULT WINAPI IsEqual(IMoniker *other) override
+    {
+        if (!other) return E_INVALIDARG;
+        GUID c;
+        if (other->GetClassID(&c) < 0 || !(c == CLSID_FileMoniker)) return S_FALSE;
+        WCHAR *n = nullptr;
+        IBindCtx *bc = nullptr;
+        api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
+        bool eq = bc && other->GetDisplayName(bc, nullptr, &n) >= 0 && n && ieq(wz(n), display());
+        if (n) tt_heap_free(n);
+        if (bc) bc->Release();
+        return eq ? S_OK : S_FALSE;
+    }
+    ustr display() const
+    {
+        ustr d;
+        for (WORD i = 0; i < anti; i++) d += u"..\\";
+        return d + path;
+    }
+    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = hash_of(display()); return S_OK; }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
+    {
+        if (!bc || !t) return E_INVALIDARG;
+        if (MonikerBase<FileMoniker>::GetTimeOfLastChange(bc, left, t) >= 0) return S_OK;
+        /* not running: the file's time */
+        struct WFAD { DWORD attr; FILETIME c, a, w; DWORD hi, lo; } d;
+        if (!api<BOOL (WINAPI *)(const WCHAR *, int, WFAD *)>("kernel32", "GetFileAttributesExW")((const WCHAR *)path.c_str(), 0, &d))
+            return MK_E_NOOBJECT;
+        *(FILETIME *)t = d.w;
+        return S_OK;
+    }
+    HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!right) return E_INVALIDARG;
+        if (FileMoniker *r = ours<FileMoniker>(right)) {
+            /* file + file: the paths join; ".." of the right one eat our trailing components */
+            ustr base = path;
+            for (WORD i = 0; i < r->anti; i++) {
+                size_t k = base.find_last_of(u'\\');
+                if (k == ustr::npos) { base.clear(); break; }
+                base.resize(k);
+            }
+            FileMoniker *m = new FileMoniker();
+            m->anti = anti;
+            m->path = base.empty() ? r->path : (r->path.size() && r->path[0] == u'\\') ? r->path : base + u"\\" + r->path;
+            if (r->path.size() > 1 && r->path[1] == u':') m->path = r->path;
+            *out = m;
+            return S_OK;
+        }
+        return MonikerBase<FileMoniker>::ComposeWith(right, only_not_generic, out);
+    }
+    HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *left, WCHAR **out) override
+    {
+        (void)left;
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        return (*out = co_wstr(display())) ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override;
+    HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; *k = MKSYS_FILEMONIKER; return S_OK; }
+};
+
+/* ------------------------------------------------------------------ item moniker */
+
+class ItemMoniker final : public MonikerBase<ItemMoniker> {
+public:
+    static const GUID &cls() { return CLSID_ItemMoniker; }
+    ustr delim, item;
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_ItemMoniker; return S_OK; }
+    HRESULT WINAPI Load(void *stm) override
+    {
+        IStream *s = (IStream *)stm;
+        if (!s) return E_POINTER;
+        /* the delimiter: ANSI, then Unicode if the count says there is more; the item likewise */
+        ustr parts[2];
+        for (int k = 0; k < 2; k++) {
+            DWORD n;
+            HRESULT hr = get32(s, &n);
+            if (hr < 0) return hr;
+            if (n > 0x10000) return E_OUTOFMEMORY;
+            std::vector<char> b(n);
+            if (n && (hr = get(s, b.data(), n)) < 0) return hr;
+            size_t alen = strnlen(b.data(), n);
+            parts[k] = from_ansi(b.data(), alen);
+            if (alen + 1 < n) {
+                /* Unicode follows the ANSI string inside the counted bytes */
+                size_t w = (n - alen - 1) / 2;
+                parts[k].assign((const char16_t *)(b.data() + alen + 1), w);
+                while (!parts[k].empty() && !parts[k].back()) parts[k].pop_back();
+            }
+        }
+        delim = parts[0]; item = parts[1];
+        return S_OK;
+    }
+    HRESULT WINAPI Save(void *stm, BOOL) override
+    {
+        IStream *s = (IStream *)stm;
+        if (!s) return E_POINTER;
+        for (const ustr *p : { &delim, &item }) {
+            bool lossy = false;
+            std::string a = to_ansi(*p, &lossy);
+            std::vector<char> b(a.begin(), a.end());
+            b.push_back(0);
+            if (lossy) { const char *w = (const char *)p->data(); b.insert(b.end(), w, w + p->size() * 2); }
+            HRESULT hr = put32(s, (DWORD)b.size());
+            if (hr >= 0) hr = put(s, b.data(), (ULONG)b.size());
+            if (hr < 0) return hr;
+        }
+        return S_OK;
+    }
+    HRESULT container(IBindCtx *bc, IMoniker *left, IOleItemContainer **c)
+    {
+        *c = nullptr;
+        if (!left) return E_INVALIDARG;
+        return left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)c);
+    }
+    HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        IOleItemContainer *c;
+        HRESULT hr = container(bc, left, &c);
+        if (hr < 0) return hr;
+        BIND_OPTS3 o = {};
+        o.cbStruct = sizeof o;
+        bc->GetBindOptions(&o);
+        hr = c->GetObject((WCHAR *)item.c_str(), o.dwTickCountDeadline ? 1 /* BINDSPEED_MODERATE */ : 3 /* INDEFINITE */, bc, iid, out);
+        c->Release();
+        return hr;
+    }
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        IOleItemContainer *c;
+        HRESULT hr = container(bc, left, &c);
+        if (hr < 0) return hr;
+        hr = c->GetObjectStorage((WCHAR *)item.c_str(), bc, iid, out);
+        c->Release();
+        return hr;
+    }
+    HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
+    {
+        if (!left) return MonikerBase<ItemMoniker>::IsRunning(bc, left, newly);
+        IOleItemContainer *c;
+        if (container(bc, left, &c) < 0) return S_FALSE;
+        HRESULT hr = c->IsRunning((WCHAR *)item.c_str());
+        c->Release();
+        return hr;
+    }
+    HRESULT WINAPI IsEqual(IMoniker *other) override
+    {
+        if (!other) return E_INVALIDARG;
+        ItemMoniker *o = ours<ItemMoniker>(other);
+        return o && ieq(o->item, item) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = hash_of(item); return S_OK; }
+    HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *left, WCHAR **out) override
+    {
+        (void)left;
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        return (*out = co_wstr(delim + item)) ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
+    {
+        if (!out || !eaten) return E_INVALIDARG;
+        *out = nullptr; *eaten = 0;
+        if (!left || !name) return MK_E_SYNTAX;
+        IOleItemContainer *c;
+        HRESULT hr = container(bc, left, &c);
+        if (hr < 0) return hr;
+        hr = c->ParseDisplayName(bc, name, eaten, out);
+        c->Release();
+        return hr;
+    }
+    HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; *k = MKSYS_ITEMMONIKER; return S_OK; }
+};
+
+/* ------------------------------------------------------------------ anti moniker */
+
+class AntiMoniker final : public MonikerBase<AntiMoniker> {
+public:
+    static const GUID &cls() { return CLSID_AntiMoniker; }
+    DWORD count = 1;
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_AntiMoniker; return S_OK; }
+    HRESULT WINAPI Load(void *stm) override
+    {
+        DWORD n;
+        HRESULT hr = get32((IStream *)stm, &n);
+        if (hr < 0) return hr;
+        if (!n || n > 0xFFFFF) return E_INVALIDARG;
+        count = n;
+        return S_OK;
+    }
+    HRESULT WINAPI Save(void *stm, BOOL) override { return put32((IStream *)stm, count); }
+    HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BindToStorage(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI IsEqual(IMoniker *other) override
+    {
+        if (!other) return E_INVALIDARG;
+        AntiMoniker *o = ours<AntiMoniker>(other);
+        return o && o->count == count ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = 0x80000000u | count; return S_OK; }
+    HRESULT WINAPI Inverse(IMoniker **out) override { if (out) *out = nullptr; return MK_E_NOINVERSE; }
+    HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        ustr d;
+        for (DWORD i = 0; i < count && d.size() < 3000; i++) d += u"\\..";
+        return (*out = co_wstr(d)) ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *eaten, IMoniker **out) override
+    {
+        if (out) *out = nullptr;
+        if (eaten) *eaten = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; *k = MKSYS_ANTIMONIKER; return S_OK; }
+};
+
+DWORD anti_count(IMoniker *m) { AntiMoniker *a = ours<AntiMoniker>(m); return a ? a->count : 1; }
+HRESULT anti_create(DWORD n, IMoniker **out)
+{
+    AntiMoniker *a = new AntiMoniker();
+    a->count = n;
+    *out = a;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ generic composite */
+
+class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
+public:
+    std::vector<IMoniker *> list;
+    size_t at = 0;
+    ~MonikerEnum() { for (IMoniker *m : list) m->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumMoniker_ }); }
+    HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) override
+    {
+        if (!out) return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n && at < list.size(); k++, at++) { out[k] = list[at]; out[k]->AddRef(); }
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = list.size() - at; if (n > left) { at = list.size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        MonikerEnum *e = new MonikerEnum();
+        for (IMoniker *m : list) { m->AddRef(); e->list.push_back(m); }
+        e->at = at;
+        *out = e;
+        return S_OK;
+    }
+};
+
+class CompositeMoniker final : public MonikerBase<CompositeMoniker> {
+public:
+    static const GUID &cls() { return CLSID_CompositeMoniker; }
+    std::vector<IMoniker *> parts;   /* two or more, none a composite */
+    ~CompositeMoniker() { for (IMoniker *m : parts) m->Release(); }
+    HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_CompositeMoniker; return S_OK; }
+    HRESULT WINAPI Load(void *stm) override
+    {
+        IStream *s = (IStream *)stm;
+        DWORD n;
+        HRESULT hr = get32(s, &n);
+        if (hr < 0) return hr;
+        if (n < 2 || n > 1024) return E_INVALIDARG;   /* a composite has two parts or more */
+        typedef HRESULT (WINAPI *lfs_t)(IStream *, const GUID *, void **);
+        static const lfs_t lfs = api<lfs_t>("ole32", "OleLoadFromStream");
+        for (IMoniker *m : parts) m->Release();
+        parts.clear();
+        /* nested composites in a hostile stream: bounded depth */
+        static thread_local int depth;
+        if (depth >= 32) return E_INVALIDARG;
+        depth++;
+        for (DWORD i = 0; i < n && hr >= 0; i++) {
+            IMoniker *m = nullptr;
+            if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0) parts.push_back(m);
+        }
+        depth--;
+        return hr < 0 ? hr : S_OK;
+    }
+    HRESULT WINAPI Save(void *stm, BOOL clear) override
+    {
+        IStream *s = (IStream *)stm;
+        HRESULT hr = put32(s, (DWORD)parts.size());
+        typedef HRESULT (WINAPI *ost_t)(tt::IUnknown *, IStream *);
+        static const ost_t ost = api<ost_t>("ole32", "OleSaveToStream");
+        (void)clear;
+        for (IMoniker *m : parts) if (hr >= 0) hr = ost(m, s);
+        return hr;
+    }
+    /* the composite of all but the last part (null for one part) */
+    IMoniker *rest()
+    {
+        if (parts.size() < 2) return nullptr;
+        if (parts.size() == 2) { parts[0]->AddRef(); return parts[0]; }
+        CompositeMoniker *c = new CompositeMoniker();
+        for (size_t i = 0; i + 1 < parts.size(); i++) { parts[i]->AddRef(); c->parts.push_back(parts[i]); }
+        return c;
+    }
+    HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        if (!left) {
+            IRunningObjectTable *r = nullptr;
+            if (bc->GetRunningObjectTable(&r) >= 0 && r) {
+                tt::IUnknown *o = nullptr;
+                HRESULT hr = r->GetObject(this, &o);
+                r->Release();
+                if (hr >= 0 && o) { hr = o->QueryInterface(iid, out); o->Release(); return hr; }
+            }
+        }
+        IMoniker *l = rest();
+        IMoniker *full = l;
+        if (left) {
+            if (left->ComposeWith(l, FALSE, &full) < 0) { l->Release(); return E_FAIL; }
+            l->Release();
+        }
+        HRESULT hr = parts.back()->BindToObject(bc, full, iid, out);
+        full->Release();
+        return hr;
+    }
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        IMoniker *l = rest(), *full = l;
+        if (left) { if (left->ComposeWith(l, FALSE, &full) < 0) { l->Release(); return E_FAIL; } l->Release(); }
+        HRESULT hr = parts.back()->BindToStorage(bc, full, iid, out);
+        full->Release();
+        return hr;
+    }
+    HRESULT WINAPI Enum(BOOL forward, IEnumMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        MonikerEnum *e = new MonikerEnum();
+        for (size_t i = 0; i < parts.size(); i++) { IMoniker *m = parts[forward ? i : parts.size() - 1 - i]; m->AddRef(); e->list.push_back(m); }
+        *out = e;
+        return S_OK;
+    }
+    HRESULT WINAPI IsEqual(IMoniker *other) override
+    {
+        if (!other) return E_INVALIDARG;
+        CompositeMoniker *o = ours<CompositeMoniker>(other);
+        if (!o || o->parts.size() != parts.size()) return S_FALSE;
+        for (size_t i = 0; i < parts.size(); i++) if (parts[i]->IsEqual(o->parts[i]) != S_OK) return S_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI Hash(DWORD *h) override
+    {
+        if (!h) return E_POINTER;
+        DWORD v = 0;
+        for (IMoniker *m : parts) { DWORD x = 0; m->Hash(&x); v ^= x; }
+        *h = v;
+        return S_OK;
+    }
+    HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
+    {
+        if (newly && IsEqual(newly) == S_OK) return S_OK;
+        if (left) {
+            IMoniker *full = nullptr;
+            if (left->ComposeWith(this, FALSE, &full) < 0) return S_FALSE;
+            HRESULT hr = full->IsRunning(bc, nullptr, newly);
+            full->Release();
+            return hr;
+        }
+        IRunningObjectTable *r = rot();
+        if (r && r->IsRunning(this) == S_OK) return S_OK;
+        IMoniker *l = rest();
+        HRESULT hr = parts.back()->IsRunning(bc, l, newly);
+        l->Release();
+        return hr;
+    }
+    HRESULT WINAPI Inverse(IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        IMoniker *acc = nullptr;
+        for (IMoniker *m : parts) {
+            IMoniker *inv = nullptr;
+            HRESULT hr = m->Inverse(&inv);
+            if (hr < 0) { if (acc) acc->Release(); return hr; }
+            if (!acc) acc = inv;
+            else { IMoniker *n = nullptr; make_composite(inv, acc, &n); inv->Release(); acc->Release(); acc = n; }
+        }
+        *out = acc;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *left, WCHAR **out) override
+    {
+        (void)left;
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        ustr d;
+        for (IMoniker *m : parts) {
+            WCHAR *n = nullptr;
+            HRESULT hr = m->GetDisplayName(bc, nullptr, &n);
+            if (hr < 0) return hr;
+            d += wz(n);
+            tt_heap_free(n);
+        }
+        return (*out = co_wstr(d)) ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
+    {
+        if (!out || !eaten) return E_INVALIDARG;
+        IMoniker *l = rest(), *full = l;
+        if (left) { if (left->ComposeWith(l, FALSE, &full) < 0) { l->Release(); return E_FAIL; } l->Release(); }
+        HRESULT hr = parts.back()->ParseDisplayName(bc, full, name, eaten, out);
+        full->Release();
+        return hr;
+    }
+    HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; *k = MKSYS_GENERICCOMPOSITE; return S_OK; }
+};
+
+/* a ∘ b, flattened; an anti moniker at the start of b cancels the end of a */
+HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
+{
+    std::vector<IMoniker *> l, r;
+    auto flatten = [](IMoniker *m, std::vector<IMoniker *> &v) {
+        if (CompositeMoniker *c = ours<CompositeMoniker>(m)) { for (IMoniker *p : c->parts) { p->AddRef(); v.push_back(p); } }
+        else { m->AddRef(); v.push_back(m); }
+    };
+    flatten(a, l); flatten(b, r);
+    /* pairwise: the last of l with the first of r while they combine to something not generic */
+    while (!l.empty() && !r.empty()) {
+        IMoniker *c = nullptr;
+        HRESULT hr = l.back()->ComposeWith(r.front(), TRUE, &c);
+        if (hr == MK_E_NEEDGENERIC || hr < 0) break;
+        l.back()->Release(); l.pop_back();
+        r.front()->Release(); r.erase(r.begin());
+        if (c) l.push_back(c);
+    }
+    l.insert(l.end(), r.begin(), r.end());
+    if (l.empty()) { *out = nullptr; return S_OK; }
+    if (l.size() == 1) { *out = l[0]; return S_OK; }
+    CompositeMoniker *m = new CompositeMoniker();
+    m->parts = l;
+    *out = m;
+    return S_OK;
+}
+
+HRESULT FileMoniker::ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out)
+{
+    (void)left;
+    if (!out || !eaten) return E_INVALIDARG;
+    *out = nullptr; *eaten = 0;
+    if (!bc || !name) return E_INVALIDARG;
+    /* "!item" after a file: the item names an object inside it */
+    if (name[0] == '!') {
+        ustr s = wz(name + 1);
+        size_t k = s.find(u'!');
+        ItemMoniker *m = new ItemMoniker();
+        m->delim = u"!"; m->item = s.substr(0, k);
+        *out = m;
+        *eaten = (ULONG)(1 + m->item.size());
+        return S_OK;
+    }
+    return MK_E_SYNTAX;
+}
+
+/* ------------------------------------------------------------------ class objects */
+
+template <class M> HRESULT make_moniker(const GUID &iid, void **out)
+{
+    M *m = new M();
+    HRESULT hr = m->QueryInterface(iid, out);
+    m->Release();
+    return hr;
+}
+TT_COM_CLASS(file_moniker, CLSID_FileMoniker, make_moniker<FileMoniker>)
+TT_COM_CLASS(item_moniker, CLSID_ItemMoniker, make_moniker<ItemMoniker>)
+TT_COM_CLASS(anti_moniker, CLSID_AntiMoniker, make_moniker<AntiMoniker>)
+TT_COM_CLASS(composite_moniker, CLSID_CompositeMoniker, make_moniker<CompositeMoniker>)
+
+} // namespace
+
+/* ------------------------------------------------------------------ exports */
+
+static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!path) return MK_E_SYNTAX;
+    FileMoniker *m = new FileMoniker();
+    ustr p = wz(path);
+    /* leading "..\" become the anti count */
+    while (p.size() >= 3 && p[0] == u'.' && p[1] == u'.' && (p[2] == u'\\' || p[2] == u'/')) { m->anti++; p.erase(0, 3); }
+    m->path = p;
+    *out = m;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item, IMoniker **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!item) return E_INVALIDARG;
+    ItemMoniker *m = new ItemMoniker();
+    m->delim = wz(delim); m->item = wz(item);
+    *out = m;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CreateAntiMoniker(IMoniker **out)
+{
+    if (!out) return E_INVALIDARG;
+    return anti_create(1, out);
+}
+
+static WINAPI HRESULT tt_CreateGenericComposite(IMoniker *first, IMoniker *rest, IMoniker **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!first && !rest) return S_OK;
+    if (!first || !rest) { *out = first ? first : rest; (*out)->AddRef(); return S_OK; }
+    return make_composite(first, rest, out);
+}
+
+static WINAPI HRESULT tt_BindMoniker(IMoniker *mk, DWORD opt, const GUID *iid, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!mk || !iid || opt) return E_INVALIDARG;
+    IBindCtx *bc = nullptr;
+    HRESULT hr = api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
+    if (hr < 0) return hr;
+    hr = mk->BindToObject(bc, nullptr, *iid, out);
+    bc->Release();
+    return hr;
+}
+
+/* GetClassFile: the CLSID a compound file carries, else the class of its extension (HKCR\.ext -> ProgID -> CLSID) */
+static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
+{
+    if (!clsid) return E_INVALIDARG;
+    *clsid = CLSID_NULL_;
+    if (!path) return E_INVALIDARG;
+    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+    if (api<gfa_t>("kernel32", "GetFileAttributesW")(path) == 0xFFFFFFFFu) return MK_E_CANTOPENFILE;
+    typedef HRESULT (WINAPI *isf_t)(const WCHAR *);
+    if (api<isf_t>("ole32", "StgIsStorageFile")(path) == S_OK) {
+        IStorage *s = nullptr;
+        typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
+        /* priority mode reads past any share mode of other opens */
+        HRESULT hr = api<oss_t>("ole32", "StgOpenStorage")(path, nullptr, 0x40000 /* STGM_PRIORITY */, nullptr, 0, &s);
+        if (hr >= 0) {
+            tt_stg::STATSTG st = {};
+            hr = s->Stat(&st, tt_stg::STATFLAG_NONAME);
+            s->Release();
+            if (hr >= 0 && !(st.clsid == CLSID_NULL_)) { *clsid = st.clsid; return S_OK; }
+        }
+    }
+    ustr p = wz(path);
+    size_t dot = p.find_last_of(u'.'), slash = p.find_last_of(u"\\/");
+    if (dot == ustr::npos || (slash != ustr::npos && dot < slash)) return MK_E_INVALIDEXTENSION;
+    ustr ext = p.substr(dot);
+    typedef LONG (WINAPI *rqv_t)(void *, const WCHAR *, WCHAR *, LONG *);
+    static const rqv_t rqv = api<rqv_t>("advapi32", "RegQueryValueW");
+    void *HKCR = (void *)(intptr_t)(int)0x80000000;
+    WCHAR progid[256]; LONG n = sizeof progid;
+    if (rqv(HKCR, (const WCHAR *)ext.c_str(), progid, &n) || !progid[0]) return MK_E_INVALIDEXTENSION;
+    ustr key = wz(progid) + u"\\CLSID";
+    WCHAR cls[64]; n = sizeof cls;
+    if (rqv(HKCR, (const WCHAR *)key.c_str(), cls, &n)) return MK_E_INVALIDEXTENSION;
+    typedef HRESULT (WINAPI *cfs_t)(const WCHAR *, GUID *);
+    return api<cfs_t>("ole32", "CLSIDFromString")(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
+}
+
+/* MkParseDisplayName: a file path, then "!item" parts. The path is the longest prefix up to a '!' */
+static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULONG *eaten, IMoniker **out)
+{
+    if (!out || !eaten) return E_INVALIDARG;
+    *out = nullptr; *eaten = 0;
+    if (!bc || !name) return E_INVALIDARG;
+    ustr s = wz(name);
+    if (s.empty()) return MK_E_SYNTAX;
+    size_t k = s.find(u'!');
+    ustr path = s.substr(0, k);
+    if (path.empty()) return MK_E_SYNTAX;
+    IMoniker *m = nullptr;
+    HRESULT hr = tt_CreateFileMoniker((const WCHAR *)path.c_str(), &m);
+    if (hr < 0) return hr;
+    size_t at = path.size();
+    if (at == s.size()) { *eaten = (ULONG)at; *out = m; return S_OK; }
+    /* each "!item" is an item moniker; one composite of all parts (linear in the string) */
+    CompositeMoniker *comp = new CompositeMoniker();
+    comp->parts.push_back(m);
+    while (at < s.size()) {
+        size_t e = s.find(u'!', at + 1);
+        if (e == ustr::npos) e = s.size();
+        ItemMoniker *it = new ItemMoniker();
+        it->delim = u"!"; it->item = s.substr(at + 1, e - at - 1);
+        comp->parts.push_back(it);
+        at = e;
+    }
+    *eaten = (ULONG)at;
+    *out = comp;
+    return S_OK;
+}
+
+TT_EXPORTS("ole32", ole32_moniker, TT_X(CreateFileMoniker), TT_X(CreateItemMoniker), TT_X(CreateAntiMoniker),
+           TT_X(CreateGenericComposite), TT_X(BindMoniker), TT_X(GetClassFile), TT_X(MkParseDisplayName))
