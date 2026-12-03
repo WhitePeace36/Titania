@@ -89,6 +89,7 @@ src/shortcuts.cpp       ^(shortcuts|shelllink|install)
 src/mfav.cpp            ^(mf|ffmpeg libraries|xaudio2|mci|dshow)
 src/mf_d3d.h            ^mf
 src/mfdxgi.cpp          ^mf(engine|plat|session)
+src/mfformat.cpp        ^mf
 src/ffmpeg_libs.h       ^(mf|ffmpeg libraries|xaudio2|mci)
 packaging/ffmpeg.sh     ^(ffmpeg libraries|mfplat source reader|xaudio2 xWMA|mfsession playback|install|steam tool)
 tests/ffmpeg_libs.sh    ^ffmpeg libraries

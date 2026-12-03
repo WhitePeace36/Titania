@@ -1,6 +1,7 @@
-/* Media Foundation (src/mfplat.cpp, src/mfreader.cpp): attribute stores, media types, WAVEFORMATEX
- * conversion, buffers, samples, async results and work queues, event queues, MFT registration, the
- * legacy IMediaBuffer, propsys PropVariantTo*; with "mfplat.exe media" the source reader on the clips
+/* Media Foundation (src/mfplat.cpp, src/mfformat.cpp, src/mfreader.cpp): attribute stores and their
+ * blobs, media types, WAVEFORMATEX/MFVIDEOFORMAT/VIDEOINFOHEADER conversion, video format helpers,
+ * buffers, samples, async results, work queues and scheduled/waiting/periodic items, event queues,
+ * byte streams over IStream, MFT registration, the legacy IMediaBuffer, propsys PropVariantTo*; with "mfplat.exe media" the source reader on the clips
  * tests/run_tests.sh makes with ffmpeg (mftest.mp4: 64x48 red H.264 at 10 fps and 44.1 kHz stereo AAC,
  * 1 s; mftest.wav: 8 kHz mono 16-bit PCM, 0.5 s). At least one successful and one failing case per
  * function. */

@@ -192,7 +192,7 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 ## Media Foundation
 
 - **Media Foundation** (`src/mfplat.cpp`, `src/mfreader.cpp`, `src/mfsource.cpp`, `src/mftransform.cpp`,
-  `src/mfsession.cpp`, `src/mfsinks.cpp`; FFmpeg loaded with dlopen in `src/mfav.cpp`: all five
+  `src/mfsession.cpp`, `src/mfsinks.cpp`, `src/mfformat.cpp` for the format helpers mfplat and evr export; FFmpeg loaded with dlopen in `src/mfav.cpp`: all five
   libraries from one directory with at least the headers' version (`TITANIA_FFMPEG_PATH`, the system,
   or Titania's own 32-bit build next to the runtime; XAudio2 also works with libavcodec alone),
   `src/ffmpeg_libs.h`). Attribute
