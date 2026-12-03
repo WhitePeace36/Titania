@@ -650,15 +650,10 @@ int main(int argc, char **argv)
         CHECK_HR(ITestCustom_Plus(c, 3, b16), S_OK); CHECK(b16[0] == 0x40 && b16[3] == 0x43 && b16[4] == 0xEE);
         memset(b16, 0xEE, sizeof b16);
         CHECK_HR(ITestCustom_Minus(c, 3, b16), S_OK); CHECK(b16[0] == 0x60 && b16[1] == 0x61 && b16[2] == 0xEE);
-        /* an expression MIDL evaluates with a callback is not marshalled: E_NOTIMPL, the caller's stack intact */
-        int delta = 0; DWORD ea[2] = { 3, (DWORD)(DWORD_PTR)b16 };
-#ifdef _WIN64
-        DWORD_PTR ea64[4] = { 3, (DWORD_PTR)b16, 0, 0 };
-        CHECK_HR(((HRESULT (WINAPI *)(void *, DWORD_PTR, DWORD_PTR))c->lpVtbl->Expr)(c, ea64[0], ea64[1]), E_NOTIMPL);
-#else
-        CHECK_HR(call_slot(c, 16, ea, 2, &delta), E_NOTIMPL); CHECK(delta == 0);
-#endif
-        (void)ea; (void)delta;
+        /* an expression MIDL evaluates with a callback (size_is(n + 2)): the proxy DLL's routine runs on both sides */
+        int delta = 0;
+        memset(b16, 0xEE, sizeof b16);
+        CHECK_HR(ITestCustom_Expr(c, 3, b16), S_OK); CHECK(b16[0] == 1 && b16[4] == 1 && b16[5] == 0xEE);
         /* arrays behind a top-level pointer (review 103 R1: their counts were not checked; the fuzz test sends bad ones) */
         LONG cnt = 0, *arr = NULL, *parr = vals8;
         CHECK_HR(ITestCustom_GetArr(c, &cnt, &arr), S_OK);
@@ -666,15 +661,13 @@ int main(int argc, char **argv)
         CoTaskMemFree(arr);
         sum = 0;
         CHECK_HR(ITestCustom_PutArr(c, 3, &parr, &sum), S_OK); CHECK(sum == 6);
-        /* an array inside a structure is not marshalled (review 103 R2: it was taken for a pointer field) */
-        TestNames tn = { 7, { NULL, NULL } }; LONG tr = 0;
-#ifdef _WIN64
-        CHECK_HR(ITestCustom_Names(c, &tn, &tr), E_NOTIMPL);
-#else
-        DWORD tna[2] = { (DWORD)&tn, (DWORD)&tr };
-        CHECK_HR(call_slot(c, 21, tna, 2, &delta), E_NOTIMPL); CHECK(delta == 0);
-#endif
-        CHECK(tr == 0);
+        /* an array of pointers inside a structure (review 103 R2: it was taken for a pointer field) */
+        BSTR nm = SysAllocString(L"x");
+        TestNames tn = { 7, { nm, NULL } }; LONG tr = 0;
+        CHECK_HR(ITestCustom_Names(c, &tn, &tr), S_OK);
+        CHECK(tr == 7);
+        SysFreeString(nm);
+        (void)delta;
         /* the server's call context (CoGetCallContext: ICallingProcessInfo, IServerSecurity; GameInput's service asks
          * for its caller this way, and failed with RPC_E_CALL_COMPLETE when Titania had no context) */
         DWORD cpid = 0, cok = 0;

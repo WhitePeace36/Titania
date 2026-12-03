@@ -56,7 +56,9 @@ struct Param {
 struct Method { uint16_t n = 0; Param *p = nullptr; uint16_t stack = 0; bool ok = false; };
 /* proxyable: every method's stack size is known (i386: a proxy whose stub could not pop its arguments
  * is never handed out; QueryInterface answers E_NOINTERFACE) */
-struct Iface { GUID iid; uint32_t nmethods = 0; Method *m = nullptr; void **vtbl = nullptr; bool proxyable = true; };
+/* ps: the interface's IPSFactoryBuffer (a MIDL proxy/stub DLL): its proxies and stubs marshal the calls (NDR,
+ * src/ndr_call.cpp) and orpc only carries the bytes (m is unused then) */
+struct Iface { GUID iid; uint32_t nmethods = 0; Method *m = nullptr; void **vtbl = nullptr; bool proxyable = true; tt::IUnknown *ps = nullptr; };
 
 /* the description of an interface, from the builtin table, a registered proxy/stub DLL or a type
  * library; cached for the process. Null: no marshaller for it (QueryInterface answers E_NOINTERFACE). */

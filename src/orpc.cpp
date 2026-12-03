@@ -25,6 +25,7 @@
  */
 #include "titania.h"
 #include "orpc.h"
+#include "ndr.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -361,7 +362,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
 
 /* ------------------------------------------------------------------ exported objects */
 
-struct ExportItf { GUID iid; tt::IUnknown *itf; const Iface *desc; };
+struct ExportItf { GUID iid; tt::IUnknown *itf; const Iface *desc; tt::IUnknown *stub = nullptr; /* the IRpcStubBuffer of a proxy/stub DLL's interface */ };
 struct Export {
     uint64_t oid; tt::IUnknown *identity; long apt;
     std::vector<ExportItf *> itfs;   /* stable: a running call holds one while QueryInterface adds others */
@@ -386,7 +387,7 @@ struct Drop { Export *e; };
 void drop_export_now(void *arg)
 {
     Export *e = (Export *)arg;
-    for (ExportItf *x : e->itfs) { x->itf->Release(); delete x; }
+    for (ExportItf *x : e->itfs) { if (x->stub) x->stub->Release(); x->itf->Release(); delete x; }
     e->identity->Release();
     delete e;
 }
@@ -669,7 +670,8 @@ void oneway(DWORD pid, uint32_t type, uint64_t oid, uint32_t method, uint32_t au
 /* ------------------------------------------------------------------ proxies */
 
 struct ProxyMgr;
-struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; };
+/* an interface of a proxy/stub DLL: ndr_itf is the DLL's proxy (aggregated by the manager), ndr_buf its IRpcProxyBuffer */
+struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; void *ndr_itf = nullptr; tt::IUnknown *ndr_buf = nullptr; };
 struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; };
 pthread_mutex_t prox_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ProxyMgr *> proxies;   /* under prox_lock */
@@ -685,12 +687,19 @@ ULONG mgr_release(ProxyMgr *m)
         for (size_t i = 0; i < proxies.size(); i++) if (proxies[i] == m) { proxies.erase(proxies.begin() + (long)i); break; }
     }
     oneway(m->pid, M_RELEASE, m->oid, (DWORD)getpid(), 1);
-    for (ProxyItf *p : m->itfs) delete p;
+    for (ProxyItf *p : m->itfs) {
+        if (p->ndr_buf) { ((void (WINAPI *)(tt::IUnknown *))(*(void ***)p->ndr_buf)[4])(p->ndr_buf); p->ndr_buf->Release(); }   /* Disconnect */
+        delete p;
+    }
     pthread_mutex_destroy(&m->lock);
     delete m;
     return 0;
 }
 HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out);
+HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out);
+}
+tt::IUnknown *tt_ndr_proxy_outer(void *itf);   /* src/rpcproxy.cpp */
+namespace {
 
 HRESULT WINAPI pitf_qi(ProxyItf *p, const GUID &iid, void **out) { return mgr_qi(p->mgr, iid, out); }
 ULONG WINAPI pitf_addref(ProxyItf *p) { return mgr_addref(p->mgr); }
@@ -758,9 +767,10 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     if (iid == IID_IUnknown) { mgr_addref(m); *out = m; return S_OK; }
     {
         tt::ScopedLock l(m->lock);
-        for (ProxyItf *p : m->itfs) if (p->iid == iid) { mgr_addref(m); *out = p; return S_OK; }
+        for (ProxyItf *p : m->itfs) if (p->iid == iid) { mgr_addref(m); *out = p->ndr_itf ? p->ndr_itf : (void *)p; return S_OK; }
     }
     const Iface *d = lookup(iid);
+    if (d && d->ps) return ndr_proxy(m, d, iid, out);
     if (!d || !d->proxyable) return E_NOINTERFACE;   /* i386: a method's argument size is unknown */
     Wr w; msg_start(w);
     Hdr h; Rd r;
@@ -782,6 +792,9 @@ bool orpc::is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid)
     ProxyMgr *m = nullptr;
     if (vt[0] == (void *)ident_qi) m = (ProxyMgr *)u;
     else if (vt[0] == (void *)pitf_qi) m = ((ProxyItf *)u)->mgr;
+    else if (tt::IUnknown *o = tt_ndr_proxy_outer(u)) {   /* a proxy/stub DLL's proxy (bug: it was exported as a new object) */
+        if ((*(void ***)o)[0] == (void *)ident_qi) m = (ProxyMgr *)o;
+    }
     if (!m) return false;
     *pid = m->pid; *oid = m->oid;
     return true;
@@ -889,10 +902,12 @@ __attribute__((cdecl, used)) uint32_t tt_orpc_proxy_call32(uint32_t idx, uint8_t
 
 namespace {
 struct CallJob { const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; };
+void exec_ndr(CallJob &j);
 void exec_call(void *arg)
 {
     CallJob &j = *(CallJob *)arg;
     const Iface *d = j.x->desc;
+    if (d->ps) { exec_ndr(j); return; }
     if (j.idx >= d->nmethods || j.idx < 3 || !d->m[j.idx].ok) { j.st = RPC_S_PROCNUM_OUT_OF_RANGE_; return; }
     const Method &m = d->m[j.idx];
     size_t fsize = ((size_t)m.stack + 15) & ~(size_t)7;
@@ -1009,6 +1024,190 @@ void exec_call(void *arg)
 }
 }
 
+/* ------------------------------------------------------------------ proxy/stub DLL interfaces (NDR) */
+
+/* Interfaces a MIDL proxy/stub DLL describes go through its own proxies and stubs, as with Windows' standard
+ * marshaller: the proxy (IPSFactoryBuffer::CreateProxy, aggregated by the proxy manager) marshals NDR into an
+ * IRpcChannelBuffer whose SendReceive is an M_CALL (aux 1); the server hands the bytes to the interface's
+ * stub (CreateStub, kept with the exported interface) through Invoke. Reply: { int32 fault; int32 pad; NDR }. */
+namespace {
+TT_GUID(IID_IRpcChannelBuffer_, 0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+constexpr HRESULT RPC_E_FAULT_ = (HRESULT)0x80010104, RPC_E_INVALID_DATA_ = (HRESULT)0x8001000F;
+constexpr uint32_t AUX_NDR = 1;
+void *ndr_buffer(size_t n) { return tt_heap_alloc(n + 8, true); }
+
+struct ChannelBase : IRpcChannelBuffer_ {
+    LONG refs = 1;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IRpcChannelBuffer_) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
+    {
+        if (!msg) return E_INVALIDARG;
+        msg->Buffer = ndr_buffer(msg->BufferLength);
+        msg->DataRepresentation = 0x10;
+        return msg->Buffer ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_ *msg) override
+    {
+        if (!msg) return E_INVALIDARG;
+        if (msg->Buffer) tt_heap_free(msg->Buffer);
+        msg->Buffer = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDestCtx(DWORD *ctx, void **pv) override
+    {
+        if (ctx) *ctx = 0;   /* MSHCTX_LOCAL: another process */
+        if (pv) *pv = nullptr;
+        return S_OK;
+    }
+};
+/* the client's channel: one per proxy interface */
+struct ClientChannel final : ChannelBase {
+    DWORD pid; uint64_t oid; GUID iid;
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI SendReceive(RPCOLEMESSAGE_ *msg, ULONG *status) override
+    {
+        if (status) *status = 0;
+        if (!msg) return E_INVALIDARG;
+        Wr w;
+        msg_start(w);
+        w.put(msg->Buffer, msg->BufferLength);
+        tt_heap_free(msg->Buffer);
+        msg->Buffer = nullptr;
+        msg->BufferLength = 0;
+        Hdr h; Rd r;
+        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum, AUX_NDR, &h, &r, nullptr);
+        if (hr < 0) return hr;
+        int32_t fault = r.v<int32_t>();
+        r.v<int32_t>();
+        if (r.err < 0) return RPC_E_INVALID_DATA_;
+        if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
+        size_t n = (size_t)(r.e - r.p);
+        void *b = ndr_buffer(n);
+        if (!b) return E_OUTOFMEMORY;
+        memcpy(b, r.p, n);
+        msg->Buffer = b;
+        msg->BufferLength = (ULONG)n;
+        msg->DataRepresentation = 0x10;
+        return S_OK;
+    }
+    HRESULT WINAPI IsConnected() override { return S_OK; }
+};
+/* the server's channel of one call (on the stack) */
+struct ServerChannel final : ChannelBase {
+    ULONG WINAPI Release() override { return (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI SendReceive(RPCOLEMESSAGE_ *, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI IsConnected() override { return S_OK; }
+};
+
+HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
+{
+    Wr w; msg_start(w);
+    Hdr h; Rd r;
+    HRESULT hr = rpc(m->pid, w, M_QI, m->oid, iid, 0, 0, &h, &r, nullptr);
+    if (hr < 0) return hr;
+    typedef HRESULT (WINAPI *create_proxy_t)(tt::IUnknown *, tt::IUnknown *, const GUID &, tt::IUnknown **, void **);
+    tt::IUnknown *buf = nullptr;
+    void *itf = nullptr;
+    hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf);
+    if (hr < 0 || !buf || !itf) { if (buf) buf->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+    mgr_release(m);   /* the proxy's reference on its outer unknown: the manager owns the proxy (no cycle) */
+    ClientChannel *ch = new ClientChannel;
+    ch->pid = m->pid; ch->oid = m->oid; ch->iid = iid;
+    hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch);   /* IRpcProxyBuffer::Connect */
+    ch->Release();
+    if (hr < 0) { buf->Release(); return hr; }
+    tt::ScopedLock l(m->lock);
+    for (ProxyItf *x : m->itfs)
+        if (x->iid == iid) {   /* another thread made it meanwhile */
+            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf);
+            buf->Release();
+            mgr_addref(m);
+            *out = x->ndr_itf;
+            return S_OK;
+        }
+    ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf };
+    m->itfs.push_back(p);
+    mgr_addref(m);
+    *out = itf;
+    return S_OK;
+}
+
+void exec_ndr(CallJob &j)
+{
+    ExportItf *x = const_cast<ExportItf *>(j.x);
+    Rd &r = *j.in;
+    Wr &w = *j.out;
+    if (j.idx < 3) { j.st = RPC_S_PROCNUM_OUT_OF_RANGE_; return; }
+    /* references of the call's own: apartment_ended may drop the interface and its stub meanwhile (review 153 L4) */
+    tt::IUnknown *stub, *itf;
+    {
+        tt::ScopedLock l(exp_lock);
+        stub = x->stub; itf = x->itf;
+        if (stub) stub->AddRef();
+        if (!stub && itf) itf->AddRef();
+    }
+    if (!stub) {
+        if (!itf) { j.st = (HRESULT)0x80010108; return; }   /* RPC_E_DISCONNECTED */
+        typedef HRESULT (WINAPI *create_stub_t)(tt::IUnknown *, const GUID &, tt::IUnknown *, tt::IUnknown **);
+        tt::IUnknown *s = nullptr;
+        HRESULT hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s);
+        itf->Release();
+        if (hr < 0 || !s) { j.st = hr < 0 ? hr : E_NOINTERFACE; return; }
+        tt::IUnknown *drop = nullptr;
+        {
+            tt::ScopedLock l(exp_lock);
+            if (!x->stub && x->itf) { x->stub = s; s->AddRef(); }   /* the export's reference */
+            else if (x->stub) { drop = s; s = x->stub; s->AddRef(); }
+        }
+        if (drop) drop->Release();
+        stub = s;
+    }
+    /* the request: NDR is aligned to 8 in memory (the message buffer's payload starts at a multiple of 8) */
+    size_t n = (size_t)(r.e - r.p);
+    void *req = ndr_buffer(n);
+    if (!req) { j.st = E_OUTOFMEMORY; return; }
+    memcpy(req, r.p, n);
+    r.p = r.e;
+    RPCOLEMESSAGE_ msg = {};
+    msg.Buffer = req;
+    msg.BufferLength = (unsigned)n;
+    msg.ProcNum = j.idx;
+    msg.DataRepresentation = 0x10;
+    ServerChannel chan;
+    DWORD outer = tt_com_call_client;
+    bool outer_imp = tt_com_call_impersonating;
+    tt_com_call_client = j.client;   /* CoGetCallContext in the callee: the caller's process */
+    tt_com_call_impersonating = false;
+    typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
+    HRESULT hr = ((invoke_t)(*(void ***)stub)[5])(stub, &msg, &chan);
+    tt_com_call_client = outer;
+    tt_com_call_impersonating = outer_imp;
+    stub->Release();
+    w.peer = j.client;
+    if (hr >= 0) {
+        w.v<int32_t>(0); w.v<int32_t>(0);
+        if (msg.Buffer != req && msg.BufferLength) w.put(msg.Buffer, msg.BufferLength);
+    } else {
+        w.v<int32_t>(hr == RPC_E_FAULT_ ? (int32_t)0x800706F7 : (int32_t)hr); w.v<int32_t>(0);
+    }
+    if (msg.Buffer && msg.Buffer != req) tt_heap_free(msg.Buffer);
+    tt_heap_free(req);
+    j.st = S_OK;
+}
+}
+
 /* ------------------------------------------------------------------ the dispatcher loop */
 
 namespace {
@@ -1058,7 +1257,8 @@ void serve(Conn &c, DWORD client)
             if (e) hold_locked(e);   /* kept for the call */
             pthread_mutex_unlock(&exp_lock);
             bool replied = false;
-            if (x) {
+            if (x && (x->desc->ps != nullptr) != (h.aux == 1 /* AUX_NDR */)) st = (HRESULT)0x8001000F;   /* RPC_E_INVALID_DATA: the peer marshals otherwise */
+            else if (x) {
                 CallJob j{ x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false };
                 HRESULT hr = run_in(apt, call_and_reply, &j, disconnect_and_reply);
                 st = hr < 0 ? hr : j.st;
@@ -1514,7 +1714,12 @@ void orpc::apartment_ended(long apt)
         std::vector<tt::IUnknown *> drop;
         {
             tt::ScopedLock l(exp_lock);
-            for (ExportItf *x : e->itfs) { if (x->itf) drop.push_back(x->itf); x->itf = nullptr; }
+            for (ExportItf *x : e->itfs) {
+                if (x->stub) drop.push_back(x->stub);
+                x->stub = nullptr;
+                if (x->itf) drop.push_back(x->itf);
+                x->itf = nullptr;
+            }
             if (e->identity) drop.push_back(e->identity);
             e->identity = nullptr;
         }

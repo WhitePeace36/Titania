@@ -5,7 +5,8 @@ usage: comlocal_fuzz.py TITANIA            (run in build*/tests, as tests/run_te
 
 1. fuzz: comlocal.exe fuzzhost starts the LocalServer32 and hands over object references; this script
    connects to the server's socket as a peer of the same user and sends hand-made and mutated calls
-   (bounded: a fixed seed and count). The server must answer every one (any status) and still work.
+   (bounded: a fixed seed and count; ITestCustom in NDR, through comlocal_ps.dll's stubs). The server must
+   answer every one (any status) and still work.
    Review 103 F4 (wire counts against size_is), F8 (nesting depth, SAFEARRAY element type).
 2. dirs: without XDG_RUNTIME_DIR the COM directory lives under $TMPDIR/titania-<uid>; when that is not a
    private directory (another mode, a symlink) out-of-process COM is off, and nothing is created through
@@ -22,7 +23,10 @@ def check(cond, what):
 
 HDR = struct.Struct('<IIQ16sIIiI')   # len, type, oid, iid, method, aux, status, pad (orpc.cpp Hdr)
 M_CALL = 1
+OUT_OF_RANGE_BODY = -1
 BAD_STUB = struct.unpack('<i', struct.pack('<I', 0x800706F7))[0]   # RPC_X_BAD_STUB_DATA
+OUT_OF_MEMORY = struct.unpack('<i', struct.pack('<I', 0x8007000E))[0]
+INVALID_DATA = struct.unpack('<i', struct.pack('<I', 0x8001000F))[0]   # RPC_E_INVALID_DATA
 
 def guid(s):
     import uuid
@@ -53,12 +57,17 @@ class Peer:
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.s.connect(path)
         self.s.settimeout(30)
-    def call(self, oid, iid, method, payload):
-        self.s.sendall(HDR.pack(HDR.size + len(payload), M_CALL, oid, iid, method, 0, 0, 0) + payload)
+    def call(self, oid, iid, method, payload, aux=0):
+        self.s.sendall(HDR.pack(HDR.size + len(payload), M_CALL, oid, iid, method, aux, 0, 0) + payload)
         h = self.recv(HDR.size)
         ln, typ, _, _, _, _, st, _ = HDR.unpack(h)
         body = self.recv(ln - HDR.size)
+        if aux == 1 and st == 0:   # NDR (a proxy/stub DLL's interface): { int32 fault; pad; the stub's reply }
+            if len(body) < 8: return OUT_OF_RANGE_BODY, b''
+            st, = struct.unpack_from('<i', body)
+            body = body[8:]
         return st, body
+    def ndr(self, oid, iid, method, payload): return self.call(oid, iid, method, payload, 1)
     def recv(self, n):
         b = bytearray()
         while len(b) < n:
@@ -72,6 +81,11 @@ def u32(v): return struct.pack('<I', v)
 def carray(elems, count=None, fmt='<i'):
     count = len(elems) if count is None else count
     return b'\x01' + u32(count) + b''.join(struct.pack(fmt, e) for e in elems)
+# NDR (ITestCustom goes through comlocal_ps.dll's stubs, src/ndr*.cpp): a conformant array, a unique pointer's id
+def ndr_carray(elems, count=None):
+    count = len(elems) if count is None else count
+    return u32(count) + b''.join(struct.pack('<i', e) for e in elems)
+UNIQUE = struct.pack('<I', 0x20000)
 
 last = None
 def fuzz():
@@ -92,24 +106,27 @@ def fuzz():
         check(path is not None, 'the server socket')
         if not path: return
         p = Peer(path)
-        # a valid call: ITestCustom::Sum(3, {1,2,3}, &sum)
-        st, body = p.call(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01')
-        check(st == 0 and body[:8] == i32(0) + i32(6), 'Sum through the raw protocol: %d %r' % (st, body[:8]))
+        # a valid call: ITestCustom::Sum(3, {1,2,3}, &sum) (NDR: n, the max count, the elements; reply: sum, HRESULT)
+        st, body = p.ndr(custom, IID_CUSTOM, 3, i32(3) + ndr_carray([1, 2, 3]))
+        check(st == 0 and body[:8] == i32(6) + i32(0), 'Sum through the raw protocol: %d %r' % (st, body[:8]))
+        # the interface marshals by NDR: orpc's own encoding for it is refused
+        st, _ = p.call(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01')
+        check(st == INVALID_DATA, 'Sum in orpc encoding: %#x' % (st & 0xffffffff))
         # F4: a count field that does not match the array
-        st, _ = p.call(custom, IID_CUSTOM, 3, i32(1000) + carray([1]) + b'\x01')
+        st, _ = p.ndr(custom, IID_CUSTOM, 3, i32(1000) + ndr_carray([1]))
         check(st == BAD_STUB, 'Sum: n=1000 with one element: %#x' % (st & 0xffffffff))
-        st, _ = p.call(custom, IID_CUSTOM, 3, i32(1) + carray([1, 2, 3, 4]) + b'\x01')
+        st, _ = p.ndr(custom, IID_CUSTOM, 3, i32(1) + ndr_carray([1, 2, 3, 4]))
         check(st == BAD_STUB, 'Sum: n=1 with four elements: %#x' % (st & 0xffffffff))
-        st, _ = p.call(custom, IID_CUSTOM, 12, i32(6) + carray(list(range(10))) + b'\x01')   # Half: n/2 = 3
+        st, _ = p.ndr(custom, IID_CUSTOM, 12, i32(6) + ndr_carray(list(range(10))))   # Half: n/2 = 3
         check(st == BAD_STUB, 'Half: 10 elements for n/2 = 3: %#x' % (st & 0xffffffff))
-        st, body = p.call(custom, IID_CUSTOM, 12, i32(6) + carray([1, 2, 3]) + b'\x01')
-        check(st == 0 and body[:8] == i32(0) + i32(6), 'Half: 3 elements for n = 6')
-        st, _ = p.call(custom, IID_CUSTOM, 11, b'\x01' + i32(0x7fffffff) + b'\x01')   # Deref: *pn huge
-        check(st == BAD_STUB, 'Deref: *pn = 2^31-1: %#x' % (st & 0xffffffff))
+        st, body = p.ndr(custom, IID_CUSTOM, 12, i32(6) + ndr_carray([1, 2, 3]))
+        check(st == 0 and body[:8] == i32(6) + i32(0), 'Half: 3 elements for n = 6')
+        st, _ = p.ndr(custom, IID_CUSTOM, 11, i32(0x7fffffff))   # Deref: *pn huge (an [out] buffer of 2 GB)
+        check(st in (BAD_STUB, OUT_OF_MEMORY), 'Deref: *pn = 2^31-1: %#x' % (st & 0xffffffff))
         # R1: an array behind a top-level pointer: PutArr(n, [in, size_is(, n)] LONG **pp, &sum)
-        st, body = p.call(custom, IID_CUSTOM, 20, i32(3) + b'\x01' + carray([1, 2, 3]) + b'\x01')
-        check(st == 0 and body[:8] == i32(0) + i32(6), 'PutArr: 3 elements for n = 3: %#x' % (st & 0xffffffff))
-        st, _ = p.call(custom, IID_CUSTOM, 20, i32(1000) + b'\x01' + carray([1]) + b'\x01')
+        st, body = p.ndr(custom, IID_CUSTOM, 20, i32(3) + UNIQUE + ndr_carray([1, 2, 3]))
+        check(st == 0 and body[:8] == i32(6) + i32(0), 'PutArr: 3 elements for n = 3: %#x' % (st & 0xffffffff))
+        st, _ = p.ndr(custom, IID_CUSTOM, 20, i32(1000) + UNIQUE + ndr_carray([1]))
         check(st == BAD_STUB, 'PutArr: 1 element for n = 1000: %#x' % (st & 0xffffffff))
         # F8: a million nested by-reference variants (VT_BYREF | VT_VARIANT, present)
         deep = struct.pack('<HB', 0x400C, 1) * 1000000 + struct.pack('<Hi', 3, 7)
@@ -120,15 +137,15 @@ def fuzz():
         st, _ = p.call(auto, IID_AUTO, 13, sa + b'\x01')                                   # Array
         check(st == BAD_STUB, 'Array: BSTR elements: %#x' % (st & 0xffffffff))
         # mutations of valid calls (no Sleep/Linger/Rot/Callback: they wait, end the apartment or call out)
-        seeds = [(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01'),
-                 (custom, IID_CUSTOM, 4, u32(3) + b'h\x00i\x00\x00\x00' + b'\x01'),
-                 (custom, IID_CUSTOM, 5, i32(4) + b'\x01'),
-                 (custom, IID_CUSTOM, 6, b'\x01' + struct.pack('<4i', 1, 2, 3, 4) + b'\x01'),
-                 (custom, IID_CUSTOM, 12, i32(4) + carray([5, 6]) + b'\x01'),
-                 (custom, IID_CUSTOM, 13, i32(1) + carray([5, 6]) + b'\x01'),
-                 (custom, IID_CUSTOM, 14, i32(2) + b'\x01'),
-                 (custom, IID_CUSTOM, 20, i32(2) + b'\x01' + carray([4, 5]) + b'\x01'),
-                 (custom, IID_CUSTOM, 19, b'\x01\x01'),
+        seeds = [(custom, IID_CUSTOM, 3, i32(3) + ndr_carray([1, 2, 3])),
+                 (custom, IID_CUSTOM, 4, u32(3) + u32(0) + u32(3) + b'h\x00i\x00\x00\x00'),
+                 (custom, IID_CUSTOM, 5, i32(4)),
+                 (custom, IID_CUSTOM, 6, struct.pack('<4i', 1, 2, 3, 4)),
+                 (custom, IID_CUSTOM, 12, i32(4) + ndr_carray([5, 6])),
+                 (custom, IID_CUSTOM, 13, i32(1) + ndr_carray([5, 6])),
+                 (custom, IID_CUSTOM, 14, i32(2)),
+                 (custom, IID_CUSTOM, 20, i32(2) + UNIQUE + ndr_carray([4, 5])),
+                 (custom, IID_CUSTOM, 19, b''),
                  (auto, IID_AUTO, 7, i32(1) + i32(2) + b'\x01'),
                  (auto, IID_AUTO, 8, u32(2) + b'a\x00' + u32(2) + b'b\x00' + b'\x01'),
                  (auto, IID_AUTO, 9, struct.pack('<Hi', 3, 5) + b'\x01'),
@@ -148,11 +165,11 @@ def fuzz():
                 else: b[rnd.randrange(len(b) + 1):0] = u32(rnd.choice([0, 1, 0x7fffffff, 0xffffffff, 0x100000]))
             if rnd.random() < 0.05: method = rnd.choice([0, 1, 2, 15, 16, 19, 40, 0xffffffff])
             last = (n, 'custom' if oid == custom else 'auto', method, bytes(b).hex())
-            p.call(oid, iid, method, bytes(b))
+            p.call(oid, iid, method, bytes(b), 1 if oid == custom else 0)
             answered += 1
         check(answered == 3000, 'every malformed call was answered')
-        st, body = p.call(custom, IID_CUSTOM, 3, i32(3) + carray([1, 2, 3]) + b'\x01')
-        check(st == 0 and body[:8] == i32(0) + i32(6), 'Sum after the fuzzing')
+        st, body = p.ndr(custom, IID_CUSTOM, 3, i32(3) + ndr_carray([1, 2, 3]))
+        check(st == 0 and body[:8] == i32(6) + i32(0), 'Sum after the fuzzing')
         # a plain VT_VARIANT is not a value (bug: read as a whole VARIANT into the outer one's value, a heap overflow)
         st, _ = p.call(auto, IID_AUTO, 9, struct.pack('<HHi', 12, 3, 1) + b'\x01')
         check(st == BAD_STUB, 'Echo: a plain VT_VARIANT: %#x' % (st & 0xffffffff))
