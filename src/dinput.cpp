@@ -16,6 +16,7 @@
  *
  * Exclusive foreground mouse acquisition locks the pointer (zwp_pointer_constraints).
  * CLSID_DirectInputDevice(8) objects stay uninitialised until IDirectInputDevice::Initialize;
+ * IDirectInputJoyConfig8 reports the controllers by winmm joystick id (read-only).
  * Action mapping (BuildActionMap/SetActionMap/EnumDevicesBySemantics/ConfigureDevices) is not
  * implemented and fails with DIERR_UNSUPPORTED.
  */
@@ -124,6 +125,7 @@ TT_GUID(CLSID_DirectInput, 0x25E609E0, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0
 TT_GUID(CLSID_DirectInput8, 0x25E609E4, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(CLSID_DirectInputDevice, 0x25E609E1, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(CLSID_DirectInputDevice8, 0x25E609E5, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInputJoyConfig8, 0xEB0D7DFA, 0x1990, 0x4F27, 0xB4, 0xD6, 0xED, 0xF2, 0xEE, 0xC4, 0xA4, 0x4C);
 
 /* ---- SDK structures ---- */
 struct DIOBJECTDATAFORMAT_ { const GUID *pguid; DWORD dwOfs, dwType, dwFlags; };
@@ -1529,6 +1531,7 @@ struct DInput {
     LONG refs = 1;
     DWORD version = 0;
     void *w8 = nullptr, *a8 = nullptr, *w7 = nullptr, *a7 = nullptr;
+    void *jc = nullptr;                           /* IDirectInputJoyConfig8 */
 };
 bool type_matches8(const dev_desc &d, DWORD type)
 {
@@ -1664,6 +1667,8 @@ public:
     }
 };
 
+void *new_joyconfig(DInput *s);
+void delete_joyconfig(void *p);
 template <class C, class I> ULONG WINAPI DInputBase<C, I>::Release()
 {
     DInput *s = s_;                                       /* `this` is one of the objects deleted below */
@@ -1671,6 +1676,7 @@ template <class C, class I> ULONG WINAPI DInputBase<C, I>::Release()
     if (!r) {
         delete (DInput8T<WCHAR> *)s->w8; delete (DInput8T<char> *)s->a8;
         delete (DInput7T<WCHAR> *)s->w7; delete (DInput7T<char> *)s->a7;
+        delete_joyconfig(s->jc);
         delete s;
     }
     return (ULONG)r;
@@ -1685,6 +1691,13 @@ template <class C, class I> HRESULT WINAPI DInputBase<C, I>::QueryInterface(cons
     else if (iid == IID_IDirectInputW || iid == IID_IDirectInput2W || iid == IID_IDirectInput7W) { slot = &s_->w7; which = 2; }
     else if (iid == IID_IDirectInputA || iid == IID_IDirectInput2A || iid == IID_IDirectInput7A) { slot = &s_->a7; which = 3; }
     else if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+    else if (iid == IID_IDirectInputJoyConfig8) {
+        if (!s_->w8 && !s_->a8) return E_NOINTERFACE;
+        if (!s_->jc) s_->jc = new_joyconfig(s_);
+        AddRef();
+        *out = s_->jc;
+        return S_OK;
+    }
     if (!slot) return E_NOINTERFACE;
     bool v8 = s_->w8 || s_->a8, v7 = s_->w7 || s_->a7;   /* one object is either DirectInput8 or DirectInput 1-7 */
     if ((which < 2 && v7) || (which >= 2 && v8)) return E_NOINTERFACE;
@@ -1829,6 +1842,229 @@ HRESULT new_devshell(const GUID &iid, void **out, bool di8)
 HRESULT com_didevice8(const GUID &iid, void **out) { return new_devshell(iid, out, true); }
 HRESULT com_didevice7(const GUID &iid, void **out) { return new_devshell(iid, out, false); }
 
+/* IDirectInputJoyConfig8 (QueryInterface on an IDirectInput8): joystick configuration as the
+ * control panel sees it. Joystick ids are winmm's; each controller's type is its HID
+ * "VID_xxxx&PID_xxxx" key with the product name as display name. Changing the configuration
+ * needs the machine-wide joystick key: Acquire answers DIERR_INSUFFICIENTPRIVS as for a
+ * standard (non-elevated) user, so the setters fail with DIERR_NOTACQUIRED. */
+struct JOYPOS_ { DWORD x, y, z, r, u, v; };
+struct JOYREGHWCONFIG_ {
+    DWORD hws_flags, hws_buttons, usage;
+    struct { JOYPOS_ jmin, jmax, jcenter; } range; DWORD pov[4]; DWORD cal_flags;
+    DWORD type, reserved;
+};
+struct DIJOYCONFIG_ { DWORD dwSize; GUID guidInstance; JOYREGHWCONFIG_ hwc; DWORD dwGain; WCHAR wszType[256], wszCallout[256]; GUID guidGameport; };
+struct DIJOYTYPEINFO_ {
+    DWORD dwSize; DWORD hws_flags, hws_buttons; GUID clsidConfig; WCHAR wszDisplayName[256], wszCallout[260];
+    WCHAR wszHardwareId[256]; DWORD dwFlags1;           /* DX6 */
+    DWORD dwFlags2; WCHAR wszMapFile[256];               /* DX8 */
+};
+struct DIJOYUSERVALUES_ { DWORD dwSize; DWORD timeout; struct { JOYPOS_ jmin, jmax, jcenter; } range; JOYPOS_ dead; WCHAR wszGlobalDriver[256], wszGameportEmulator[256]; };
+static_assert(sizeof(DIJOYCONFIG_) == 1176 && sizeof(DIJOYTYPEINFO_) == 2092 && sizeof(DIJOYUSERVALUES_) == 1128, "dinputd.h layouts");
+constexpr DWORD JOYCONFIG_DX5 = 1160, JOYTYPEINFO_DX5 = 1060, JOYTYPEINFO_DX6 = 1576;
+constexpr DWORD DIJC_GUIDINSTANCE = 1, DIJC_REGHWCONFIGTYPE = 2, DIJC_GAIN = 4, DIJC_CALLOUT = 8, DIJC_WDMGAMEPORT = 0x10;
+constexpr DWORD DITC_REGHWSETTINGS = 1, DITC_CLSIDCONFIG = 2, DITC_DISPLAYNAME = 4, DITC_CALLOUT = 8, DITC_HARDWAREID = 0x10,
+                DITC_FLAGS1 = 0x20, DITC_FLAGS2 = 0x40, DITC_MAPFILE = 0x80;
+constexpr DWORD DIJU_USERVALUES = 1, DIJU_GLOBALDRIVER = 2, DIJU_GAMEPORTEMULATOR = 4;
+constexpr HRESULT DIERR_INSUFFICIENTPRIVS = (HRESULT)0x80040200, DIERR_NOMOREITEMS = (HRESULT)0x80070103, DIERR_CANCELLED = (HRESULT)0x80040401;
+constexpr DWORD JOY_HWS_HASZ = 1, JOY_HWS_HASPOV = 2, JOY_HWS_ISGAMEPAD = 0x20, JOY_HWS_ISCARCTRL = 0x40, JOY_HWS_HASR = 0x80000,
+                JOY_HWS_HASU = 0x800000, JOY_HWS_HASV = 0x1000000, JOY_US_PRESENT = 2, JOY_HW_CUSTOM = 1;
+
+typedef void *HKEY;
+struct IDirectInputJoyConfig8_ : tt::IUnknown {
+    virtual HRESULT WINAPI Acquire() = 0;
+    virtual HRESULT WINAPI Unacquire() = 0;
+    virtual HRESULT WINAPI SetCooperativeLevel(HWND, DWORD) = 0;
+    virtual HRESULT WINAPI SendNotify() = 0;
+    virtual HRESULT WINAPI EnumTypes(BOOL (WINAPI *)(const WCHAR *, void *), void *) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(const WCHAR *, DIJOYTYPEINFO_ *, DWORD) = 0;
+    virtual HRESULT WINAPI SetTypeInfo(const WCHAR *, const DIJOYTYPEINFO_ *, DWORD, WCHAR *) = 0;
+    virtual HRESULT WINAPI DeleteType(const WCHAR *) = 0;
+    virtual HRESULT WINAPI GetConfig(UINT, DIJOYCONFIG_ *, DWORD) = 0;
+    virtual HRESULT WINAPI SetConfig(UINT, const DIJOYCONFIG_ *, DWORD) = 0;
+    virtual HRESULT WINAPI DeleteConfig(UINT) = 0;
+    virtual HRESULT WINAPI GetUserValues(DIJOYUSERVALUES_ *, DWORD) = 0;
+    virtual HRESULT WINAPI SetUserValues(const DIJOYUSERVALUES_ *, DWORD) = 0;
+    virtual HRESULT WINAPI AddNewHardware(HWND, const GUID *) = 0;
+    virtual HRESULT WINAPI OpenTypeKey(const WCHAR *, DWORD, HKEY *) = 0;
+    virtual HRESULT WINAPI OpenAppStatusKey(HKEY *) = 0;
+};
+bool wcs_ieq(const WCHAR *a, const WCHAR *b)
+{
+    auto up = [](WCHAR c) { return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c; };
+    for (; *a && up(*a) == up(*b); a++, b++) {}
+    return up(*a) == up(*b);
+}
+/* "VID_045E&PID_028E", the controller's joystick type name */
+void joy_type_name(const tt_joy_info &j, WCHAR *out)
+{
+    char n[32];
+    snprintf(n, sizeof n, "VID_%04X&PID_%04X", j.vendor, j.product);
+    copy_name(out, n, 256);
+}
+bool joy_of_type(const WCHAR *type, tt_joy_info *out)
+{
+    tt_joy_info js[16];
+    int n = tt_joy_list(js, 16);
+    WCHAR t[256];
+    for (int i = 0; i < n && i < 16; i++) {
+        joy_type_name(js[i], t);
+        if (wcs_ieq(t, type)) { *out = js[i]; return true; }
+    }
+    return false;
+}
+void joy_hw_settings(const tt_joy_info &j, DWORD *flags, DWORD *buttons)
+{
+    Device *v = make_device(desc_joy(j), 0x800);
+    DWORD f = 0, t = (BYTE)v->d.type8;
+    if (t == DI8DEVTYPE_GAMEPAD) f |= JOY_HWS_ISGAMEPAD;
+    if (t == DI8DEVTYPE_DRIVING) f |= JOY_HWS_ISCARCTRL;
+    if (v->n_povs) f |= JOY_HWS_HASPOV;
+    if (v->n_axes > 2) f |= JOY_HWS_HASZ;
+    if (v->n_axes > 3) f |= JOY_HWS_HASR;
+    if (v->n_axes > 4) f |= JOY_HWS_HASU;
+    if (v->n_axes > 5) f |= JOY_HWS_HASV;
+    *flags = f; *buttons = (DWORD)v->n_buttons;
+    v->release();
+}
+const char media_props_key[] = "System\\CurrentControlSet\\Control\\MediaProperties\\PrivateProperties\\";
+typedef LONG (WINAPI *RegOpenKeyExW_t)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
+typedef LONG (WINAPI *RegCreateKeyExW_t)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *);
+
+class JoyConfig8 final : public IDirectInputJoyConfig8_ {
+    DInput *s_;
+public:
+    explicit JoyConfig8(DInput *s) : s_(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER_;
+        if (iid == IID_IDirectInputJoyConfig8) { AddRef(); *out = this; return S_OK; }
+        return ((tt::IUnknown *)(s_->w8 ? s_->w8 : s_->a8))->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return ((tt::IUnknown *)(s_->w8 ? s_->w8 : s_->a8))->Release(); }
+    HRESULT WINAPI Acquire() override { return DIERR_INSUFFICIENTPRIVS; }
+    HRESULT WINAPI Unacquire() override { return DI_OK; }
+    HRESULT WINAPI SetCooperativeLevel(HWND, DWORD flags) override
+    {
+        return flags == (DISCL_EXCLUSIVE | DISCL_BACKGROUND) ? DI_OK : DIERR_INVALIDPARAM;
+    }
+    HRESULT WINAPI SendNotify() override { return DIERR_NOTACQUIRED; }
+    HRESULT WINAPI EnumTypes(BOOL (WINAPI *cb)(const WCHAR *, void *), void *ctx) override
+    {
+        if (!cb) return DIERR_INVALIDPARAM;
+        tt_joy_info js[16];
+        int n = tt_joy_list(js, 16);
+        WCHAR t[16][256];
+        for (int i = 0; i < n && i < 16; i++) {
+            joy_type_name(js[i], t[i]);
+            bool dup = false;
+            for (int k = 0; k < i; k++) dup = dup || wcs_ieq(t[k], t[i]);
+            if (!dup && cb(t[i], ctx) == DIENUM_STOP) break;
+        }
+        return DI_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(const WCHAR *type, DIJOYTYPEINFO_ *info, DWORD flags) override
+    {
+        if (!type || !info) return E_POINTER_;
+        DWORD sz = info->dwSize, ok = DITC_REGHWSETTINGS | DITC_CLSIDCONFIG | DITC_DISPLAYNAME | DITC_CALLOUT;
+        if (sz == JOYTYPEINFO_DX6) ok |= DITC_HARDWAREID | DITC_FLAGS1;
+        else if (sz == sizeof(DIJOYTYPEINFO_)) ok |= DITC_HARDWAREID | DITC_FLAGS1 | DITC_FLAGS2 | DITC_MAPFILE;
+        else if (sz != JOYTYPEINFO_DX5) return DIERR_INVALIDPARAM;
+        if (flags & ~ok) return DIERR_INVALIDPARAM;
+        tt_joy_info j;
+        if (!joy_of_type(type, &j)) return DIERR_NOTFOUND;
+        if (flags & DITC_REGHWSETTINGS) joy_hw_settings(j, &info->hws_flags, &info->hws_buttons);
+        if (flags & DITC_CLSIDCONFIG) info->clsidConfig = GUID{};
+        if (flags & DITC_DISPLAYNAME) copy_name(info->wszDisplayName, desc_joy(j).prod_name.c_str(), 256);
+        if (flags & DITC_CALLOUT) info->wszCallout[0] = 0;
+        if (flags & DITC_HARDWAREID) {
+            char h[64];
+            snprintf(h, sizeof h, "HID\\VID_%04X&PID_%04X", j.vendor, j.product);
+            copy_name(info->wszHardwareId, h, 256);
+        }
+        if (flags & DITC_FLAGS1) info->dwFlags1 = 0;
+        if (flags & DITC_FLAGS2) info->dwFlags2 = 0;
+        if (flags & DITC_MAPFILE) info->wszMapFile[0] = 0;
+        return DI_OK;
+    }
+    HRESULT WINAPI SetTypeInfo(const WCHAR *, const DIJOYTYPEINFO_ *, DWORD, WCHAR *) override { return DIERR_NOTACQUIRED; }
+    HRESULT WINAPI DeleteType(const WCHAR *) override { return DIERR_NOTACQUIRED; }
+    HRESULT WINAPI GetConfig(UINT id, DIJOYCONFIG_ *info, DWORD flags) override
+    {
+        if (!info) return E_POINTER_;
+        DWORD ok = DIJC_GUIDINSTANCE | DIJC_REGHWCONFIGTYPE | DIJC_GAIN | DIJC_CALLOUT;
+        if (info->dwSize == sizeof(DIJOYCONFIG_)) ok |= DIJC_WDMGAMEPORT;
+        else if (info->dwSize != JOYCONFIG_DX5) return DIERR_INVALIDPARAM;
+        if (flags & ~ok) return DIERR_INVALIDPARAM;
+        uint32_t jid = tt_joy_winmm_id(id);
+        tt_joy_info j;
+        if (!jid || !tt_joy_info_of(jid, &j)) return DIERR_NOMOREITEMS;
+        if (flags & DIJC_GUIDINSTANCE) info->guidInstance = joy_instance_guid(j);
+        if (flags & DIJC_REGHWCONFIGTYPE) {
+            memset(&info->hwc, 0, sizeof info->hwc);
+            joy_hw_settings(j, &info->hwc.hws_flags, &info->hwc.hws_buttons);
+            info->hwc.usage = JOY_US_PRESENT;
+            info->hwc.type = JOY_HW_CUSTOM;
+            joy_type_name(j, info->wszType);
+        }
+        if (flags & DIJC_GAIN) info->dwGain = 10000;
+        if (flags & DIJC_CALLOUT) info->wszCallout[0] = 0;
+        if (flags & DIJC_WDMGAMEPORT) info->guidGameport = GUID{};
+        return DI_OK;
+    }
+    HRESULT WINAPI SetConfig(UINT, const DIJOYCONFIG_ *, DWORD) override { return DIERR_NOTACQUIRED; }
+    HRESULT WINAPI DeleteConfig(UINT) override { return DIERR_NOTACQUIRED; }
+    HRESULT WINAPI GetUserValues(DIJOYUSERVALUES_ *uv, DWORD flags) override
+    {
+        if (!uv) return E_POINTER_;
+        if (uv->dwSize != sizeof *uv || (flags & ~(DIJU_USERVALUES | DIJU_GLOBALDRIVER | DIJU_GAMEPORTEMULATOR))) return DIERR_INVALIDPARAM;
+        if (flags & DIJU_USERVALUES) {   /* Windows' defaults: full 16-bit range, centred, no dead zone */
+            uv->timeout = 0;
+            uv->range.jmin = JOYPOS_{};
+            uv->range.jmax = JOYPOS_{ 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+            uv->range.jcenter = JOYPOS_{ 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF };
+            uv->dead = JOYPOS_{};
+        }
+        if (flags & DIJU_GLOBALDRIVER) uv->wszGlobalDriver[0] = 0;
+        if (flags & DIJU_GAMEPORTEMULATOR) uv->wszGameportEmulator[0] = 0;
+        return DI_OK;
+    }
+    HRESULT WINAPI SetUserValues(const DIJOYUSERVALUES_ *, DWORD) override { return DIERR_NOTACQUIRED; }
+    /* no gameport hardware wizard: as if the user cancelled it */
+    HRESULT WINAPI AddNewHardware(HWND, const GUID *cls) override { return cls ? DIERR_CANCELLED : E_POINTER_; }
+    HRESULT WINAPI OpenTypeKey(const WCHAR *type, DWORD access, HKEY *key) override
+    {
+        if (!type || !key) return E_POINTER_;
+        *key = nullptr;
+        if (access & ~(DWORD)0x20019 /* KEY_READ */) return DIERR_NOTACQUIRED;
+        WCHAR path[512];
+        copy_name(path, media_props_key, 512);
+        size_t n = 0, tl = 0;
+        while (path[n]) n++;
+        copy_name(path + n, "Joystick\\OEM\\", 512 - n);
+        while (path[n]) n++;
+        while (type[tl] && tl < 255) tl++;
+        memcpy(path + n, type, tl * sizeof(WCHAR));
+        path[n + tl] = 0;
+        LONG r = ((RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HKEY)(ULONG_PTR)0x80000002, path, 0, access, key);
+        return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
+    }
+    HRESULT WINAPI OpenAppStatusKey(HKEY *key) override
+    {
+        if (!key) return E_POINTER_;
+        WCHAR path[256];
+        copy_name(path, media_props_key, 256);
+        size_t n = 0;
+        while (path[n]) n++;
+        copy_name(path + n, "DirectInput", 256 - n);
+        LONG r = ((RegCreateKeyExW_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))((HKEY)(ULONG_PTR)0x80000001, path, 0, nullptr,
+                                                                                         0, 0xF003F /* KEY_ALL_ACCESS */, nullptr, key, nullptr);
+        return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
+    }
+};
+void *new_joyconfig(DInput *s) { return new JoyConfig8(s); }
+void delete_joyconfig(void *p) { delete (JoyConfig8 *)p; }
 } // namespace
 TT_COM_CLASS(DirectInput8, CLSID_DirectInput8, com_dinput8)
 TT_COM_CLASS(DirectInput, CLSID_DirectInput, com_dinput7)

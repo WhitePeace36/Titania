@@ -9,6 +9,7 @@
 #include <string.h>
 #include <windows.h>
 #include <dinput.h>
+#include <dinputd.h>
 
 /* dinput.dll's creators: the SDK header declares them only for DIRECTINPUT_VERSION < 0x800 */
 HRESULT WINAPI DirectInputCreateA(HINSTANCE, DWORD, IDirectInputA **, IUnknown *);
@@ -364,6 +365,75 @@ static int wait_state(IDirectInputDevice8A *j, DIJOYSTATE2 *s, LONG want_x)
     }
     return 0;
 }
+/* IDirectInputJoyConfig8 (dinputd.h declares only the DX5 IDirectInputJoyConfig) */
+typedef struct JoyCfg8 JoyCfg8;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(JoyCfg8 *, REFIID, void **); ULONG (WINAPI *AddRef)(JoyCfg8 *); ULONG (WINAPI *Release)(JoyCfg8 *);
+    HRESULT (WINAPI *Acquire)(JoyCfg8 *); HRESULT (WINAPI *Unacquire)(JoyCfg8 *); HRESULT (WINAPI *SetCooperativeLevel)(JoyCfg8 *, HWND, DWORD);
+    HRESULT (WINAPI *SendNotify)(JoyCfg8 *); HRESULT (WINAPI *EnumTypes)(JoyCfg8 *, LPDIJOYTYPECALLBACK, void *);
+    HRESULT (WINAPI *GetTypeInfo)(JoyCfg8 *, LPCWSTR, DIJOYTYPEINFO *, DWORD);
+    HRESULT (WINAPI *SetTypeInfo)(JoyCfg8 *, LPCWSTR, const DIJOYTYPEINFO *, DWORD, LPWSTR);
+    HRESULT (WINAPI *DeleteType)(JoyCfg8 *, LPCWSTR); HRESULT (WINAPI *GetConfig)(JoyCfg8 *, UINT, DIJOYCONFIG *, DWORD);
+    HRESULT (WINAPI *SetConfig)(JoyCfg8 *, UINT, const DIJOYCONFIG *, DWORD); HRESULT (WINAPI *DeleteConfig)(JoyCfg8 *, UINT);
+    HRESULT (WINAPI *GetUserValues)(JoyCfg8 *, DIJOYUSERVALUES *, DWORD); HRESULT (WINAPI *SetUserValues)(JoyCfg8 *, const DIJOYUSERVALUES *, DWORD);
+    HRESULT (WINAPI *AddNewHardware)(JoyCfg8 *, HWND, REFGUID); HRESULT (WINAPI *OpenTypeKey)(JoyCfg8 *, LPCWSTR, DWORD, HKEY *);
+    HRESULT (WINAPI *OpenAppStatusKey)(JoyCfg8 *, HKEY *);
+} JoyCfg8Vtbl;
+struct JoyCfg8 { const JoyCfg8Vtbl *lpVtbl; };
+static const GUID IID_JoyConfig8 = { 0xeb0d7dfa, 0x1990, 0x4f27, { 0xb4, 0xd6, 0xed, 0xf2, 0xee, 0xc4, 0xa4, 0x4c } };
+static int type_count, type_seen;
+static BOOL WINAPI count_types(LPCWSTR t, void *ctx) { (void)ctx; type_count++; if (!wcscmp(t, L"VID_046D&PID_C215")) type_seen++; return DIENUM_CONTINUE; }
+
+static void test_joyconfig(IDirectInput8A *di)
+{
+    JoyCfg8 *jc = NULL;
+    CHECK_HR(IDirectInput8_QueryInterface(di, &IID_JoyConfig8, (void **)&jc), S_OK);
+    if (!jc) return;
+    IDirectInput8W *back = NULL;
+    CHECK_HR(jc->lpVtbl->QueryInterface(jc, &IID_IDirectInput8W, (void **)&back), S_OK);
+    if (back) IDirectInput8_Release(back);
+    CHECK_HR(jc->lpVtbl->SetCooperativeLevel(jc, NULL, 0), DIERR_INVALIDPARAM);
+    CHECK_HR(jc->lpVtbl->SetCooperativeLevel(jc, NULL, DISCL_EXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+    CHECK_HR(jc->lpVtbl->Acquire(jc), DIERR_INSUFFICIENTPRIVS);      /* a standard user cannot change it */
+    DIJOYCONFIG cfg; memset(&cfg, 0, sizeof cfg); cfg.dwSize = sizeof cfg;
+    CHECK_HR(jc->lpVtbl->SetConfig(jc, 0, &cfg, DIJC_GAIN), DIERR_NOTACQUIRED);
+    CHECK_HR(jc->lpVtbl->GetConfig(jc, 16, &cfg, DIJC_GUIDINSTANCE), DIERR_NOMOREITEMS);
+    cfg.dwSize = sizeof(DIJOYCONFIG_DX5);
+    CHECK_HR(jc->lpVtbl->GetConfig(jc, 0, &cfg, DIJC_WDMGAMEPORT), DIERR_INVALIDPARAM);
+    cfg.dwSize = 12;
+    CHECK_HR(jc->lpVtbl->GetConfig(jc, 0, &cfg, DIJC_GUIDINSTANCE), DIERR_INVALIDPARAM);
+    int found = -1;
+    for (UINT id = 0; id < 16 && found < 0; id++) {
+        memset(&cfg, 0, sizeof cfg); cfg.dwSize = sizeof cfg;
+        if (jc->lpVtbl->GetConfig(jc, id, &cfg, DIJC_GUIDINSTANCE | DIJC_REGHWCONFIGTYPE | DIJC_GAIN | DIJC_WDMGAMEPORT) != DI_OK) continue;
+        if (IsEqualGUID(&cfg.guidInstance, &joy_guid)) found = (int)id;
+    }
+    CHECK(found >= 0);
+    if (found >= 0) {
+        CHECK(!wcscmp(cfg.wszType, L"VID_046D&PID_C215"));
+        CHECK(cfg.hwc.hws.dwNumButtons == 5 && (cfg.hwc.hws.dwFlags & JOY_HWS_HASPOV) && (cfg.hwc.dwUsageSettings & JOY_US_PRESENT));
+        CHECK(cfg.dwGain == DI_FFNOMINALMAX);
+    }
+    DIJOYTYPEINFO ti; memset(&ti, 0, sizeof ti); ti.dwSize = sizeof ti;
+    CHECK_HR(jc->lpVtbl->GetTypeInfo(jc, L"vid_046d&pid_c215", &ti, DITC_DISPLAYNAME | DITC_HARDWAREID | DITC_REGHWSETTINGS), DI_OK);
+    CHECK(!wcscmp(ti.wszDisplayName, L"Titania Test Stick") && !wcscmp(ti.wszHardwareId, L"HID\\VID_046D&PID_C215") && ti.hws.dwNumButtons == 5);
+    CHECK_HR(jc->lpVtbl->GetTypeInfo(jc, L"VID_FFFF&PID_FFFF", &ti, DITC_DISPLAYNAME), DIERR_NOTFOUND);
+    ti.dwSize = sizeof(DIJOYTYPEINFO_DX5);
+    CHECK_HR(jc->lpVtbl->GetTypeInfo(jc, L"VID_046D&PID_C215", &ti, DITC_HARDWAREID), DIERR_INVALIDPARAM);
+    CHECK_HR(jc->lpVtbl->GetTypeInfo(jc, L"VID_046D&PID_C215", &ti, DITC_DISPLAYNAME), DI_OK);
+    type_count = type_seen = 0;
+    CHECK_HR(jc->lpVtbl->EnumTypes(jc, count_types, NULL), DI_OK);
+    CHECK(type_count >= 1 && type_seen == 1);
+    DIJOYUSERVALUES uv; memset(&uv, 0, sizeof uv); uv.dwSize = sizeof uv;
+    CHECK_HR(jc->lpVtbl->GetUserValues(jc, &uv, DIJU_USERVALUES | DIJU_GLOBALDRIVER), DI_OK);
+    CHECK(uv.ruv.jrvRanges.jpMax.dwX == 0xFFFF && uv.ruv.jrvRanges.jpCenter.dwY == 0x7FFF && !uv.wszGlobalDriver[0]);
+    HKEY k = NULL;
+    CHECK_HR(jc->lpVtbl->OpenTypeKey(jc, L"VID_046D&PID_C215", KEY_WRITE, &k), DIERR_NOTACQUIRED);
+    CHECK_HR(jc->lpVtbl->OpenAppStatusKey(jc, &k), DI_OK);
+    if (k) RegCloseKey(k);
+    CHECK(jc->lpVtbl->Release(jc) >= 1);
+}
+
 static void test_joystick(IDirectInput8A *di)
 {
     const char *indir = getenv("TITANIA_INPUT_DIR");
@@ -380,6 +450,7 @@ static void test_joystick(IDirectInput8A *di)
     Sleep(300);                                            /* a synthetic stick has no initial-state ioctl: let its first report arrive */
     CHECK(!strcmp(joy_name, "Titania Test Stick"));
     CHECK(GET_DIDEVICE_TYPE(joy_type) == DI8DEVTYPE_FLIGHT && (joy_type & DIDEVTYPE_HID));
+    test_joyconfig(di);
     enum_count = 0;
     CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, count_devices, NULL, DIEDFL_FORCEFEEDBACK), DI_OK);
     CHECK(enum_count == 1);

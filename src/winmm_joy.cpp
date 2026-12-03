@@ -210,6 +210,14 @@ void WINAPI capture_timer(HWND hwnd, UINT, UINT_PTR timer, DWORD)
 
 } // namespace
 
+uint32_t tt_joy_winmm_id(unsigned id)
+{
+    if (id >= MAX_JOY) return 0;
+    tt::ScopedLock l(lock);
+    refresh();
+    return slots[id].unplugged ? 0 : slots[id].id;
+}
+
 static WINAPI UINT tt_joyGetNumDevs(void) { return MAX_JOY; }
 static WINAPI UINT tt_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *c, UINT size) { return caps_w(id, c, size); }
 static WINAPI UINT tt_joyGetDevCapsA(UINT_PTR id, JOYCAPSA *c, UINT size)

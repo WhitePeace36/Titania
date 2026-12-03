@@ -36,6 +36,8 @@ typedef void (*tt_joy_listener)(void *ctx, uint32_t id, int type, int code, int 
 void tt_joy_listen(tt_joy_listener fn, void *ctx);
 /* the HID device path Windows would show for a controller ("\\?\hid#vid_..&pid_..[&ig_0N]#...#{hid class}") */
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);
+/* the controller behind winmm joystick id `id` (joyGetPosEx numbering, also IDirectInputJoyConfig8's), 0 if none */
+uint32_t tt_joy_winmm_id(unsigned id);
 
 /* the battery of a controller (its evdev node path): the power supply whose device is the input
  * device or one of its ancestors (hid-sony, hid-playstation, hid-nintendo, xpadneo, hid-steam, ...);
