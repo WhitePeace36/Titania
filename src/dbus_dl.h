@@ -5,6 +5,8 @@
  */
 #pragma once
 #include "titania.h"
+#include <string>
+#include <string_view>
 
 struct DBusError_ { const char *name, *message; unsigned bits; void *pad; };
 struct DBusMessageIter_ { void *d1, *d2; uint32_t d3; int d4, d5, d6, d7, d8, d9, d10, d11, pad1; void *pad2, *pad3; };
@@ -60,3 +62,11 @@ extern Dbus tt_dbus;
 /* opens libdbus once; false when it or one of its functions is missing */
 bool tt_dbus_load();
 enum { TT_DBUS_SESSION = 0, TT_DBUS_SYSTEM = 1 };
+/* libdbus aborts the process on a string that is not valid UTF-8. Every string that came from a program
+ * goes through these: UTF-16 or WTF-8 (tt_w2u) or any bytes become UTF-8 in which an unpaired surrogate,
+ * a noncharacter, NUL or a malformed sequence is U+FFFD */
+std::string tt_dbus_utf8(const char16_t *s, size_t n);
+inline std::string tt_dbus_utf8(const std::u16string &s) { return tt_dbus_utf8(s.data(), s.size()); }
+std::string tt_dbus_utf8(std::string_view s);
+/* appends a string argument, checked again with dbus_validate_utf8 (U+FFFD if libdbus would refuse it) */
+void tt_dbus_append_str(DBusMessageIter_ *it, const char *s);

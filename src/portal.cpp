@@ -29,11 +29,11 @@ struct Dict {
     void begin(const char *key, const char *sig)
     {
         dbus.iter_open_container(arr, T_DICT, nullptr, &e);
-        dbus.iter_append_basic(&e, T_STRING, &key);
+        tt_dbus_append_str(&e, key);
         dbus.iter_open_container(&e, T_VARIANT, sig, &v);
     }
     void end() { dbus.iter_close_container(&e, &v); dbus.iter_close_container(arr, &e); }
-    void str(const char *key, const std::string &s) { const char *p = s.c_str(); begin(key, "s"); dbus.iter_append_basic(&v, T_STRING, &p); end(); }
+    void str(const char *key, const std::string &s) { begin(key, "s"); tt_dbus_append_str(&v, tt_dbus_utf8(s).c_str()); end(); }
     void boolean(const char *key, bool b) { unsigned u = b; begin(key, "b"); dbus.iter_append_basic(&v, T_BOOLEAN, &u); end(); }
     void bytes(const char *key, const std::string &s)   /* "ay", NUL-terminated as the portal expects */
     {
@@ -51,16 +51,14 @@ void append_filter(DBusMessageIter_ *into, const tt_portal_filter &f)
 {
     DBusMessageIter_ st, arr;
     dbus.iter_open_container(into, T_STRUCT, nullptr, &st);
-    const char *name = f.name.c_str();
-    dbus.iter_append_basic(&st, T_STRING, &name);
+    tt_dbus_append_str(&st, tt_dbus_utf8(f.name).c_str());
     dbus.iter_open_container(&st, T_ARRAY, "(us)", &arr);
     for (auto &p : f.patterns) {
         DBusMessageIter_ pe;
         unsigned glob = 0;
-        const char *pat = p.c_str();
         dbus.iter_open_container(&arr, T_STRUCT, nullptr, &pe);
         dbus.iter_append_basic(&pe, T_UINT32, &glob);
-        dbus.iter_append_basic(&pe, T_STRING, &pat);
+        tt_dbus_append_str(&pe, tt_dbus_utf8(p).c_str());
         dbus.iter_close_container(&arr, &pe);
     }
     dbus.iter_close_container(&st, &arr);
@@ -124,9 +122,8 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", method);
     DBusMessageIter_ it, arr;
     dbus.iter_init_append(m, &it);
-    const char *parent = "", *title = req.title.c_str();
-    dbus.iter_append_basic(&it, T_STRING, &parent);
-    dbus.iter_append_basic(&it, T_STRING, &title);
+    tt_dbus_append_str(&it, "");   /* parent window */
+    tt_dbus_append_str(&it, tt_dbus_utf8(req.title).c_str());
     dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
     Dict d{ &arr, {}, {} };
     d.str("handle_token", token);
@@ -215,7 +212,7 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
                             const char *name = nullptr;
                             dbus.iter_recurse(&v, &st);
                             if (dbus.iter_get_arg_type(&st) == T_STRING) dbus.iter_get_basic(&st, &name);
-                            for (size_t i = 0; name && i < req.filters.size(); i++) if (req.filters[i].name == name) { *chosen_filter = (int)i; break; }
+                            for (size_t i = 0; name && i < req.filters.size(); i++) if (tt_dbus_utf8(req.filters[i].name) == name) { *chosen_filter = (int)i; break; }
                         }
                     }
                 }
@@ -260,6 +257,52 @@ static void dbus_load_once()
     sym(tt_dbus.get_interface, "dbus_message_get_interface"); sym(tt_dbus.get_type, "dbus_message_get_type");
     sym(tt_dbus.get_reply_serial, "dbus_message_get_reply_serial"); sym(tt_dbus.validate_utf8, "dbus_validate_utf8");
     tt_dbus.ok = all;
+}
+/* a code point that libdbus accepts (older libdbus refuses noncharacters) */
+static uint32_t dbus_cp(uint32_t c) { return (c >= 0xD800 && c < 0xE000) || (c >= 0xFDD0 && c <= 0xFDEF) || (c & 0xFFFE) == 0xFFFE || !c || c > 0x10FFFF ? 0xFFFD : c; }
+static void put_utf8(std::string &o, uint32_t c)
+{
+    if (c < 0x80) o += (char)c;
+    else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 0x3F)); }
+    else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | ((c >> 6) & 0x3F)); o += (char)(0x80 | (c & 0x3F)); }
+    else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | ((c >> 12) & 0x3F)); o += (char)(0x80 | ((c >> 6) & 0x3F)); o += (char)(0x80 | (c & 0x3F)); }
+}
+std::string tt_dbus_utf8(const char16_t *s, size_t n)
+{
+    std::string o;
+    o.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = s[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (s[i + 1] - 0xDC00u); i++; }
+        put_utf8(o, dbus_cp(c));
+    }
+    return o;
+}
+std::string tt_dbus_utf8(std::string_view s)
+{
+    std::string o;
+    o.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char b = (unsigned char)s[i];
+        uint32_t c; size_t len;
+        if (b < 0x80) { c = b; len = 1; }
+        else if (b >= 0xC2 && b < 0xE0) { c = b & 0x1F; len = 2; }
+        else if (b >= 0xE0 && b < 0xF0) { c = b & 0x0F; len = 3; }
+        else if (b >= 0xF0 && b < 0xF5) { c = b & 0x07; len = 4; }
+        else { put_utf8(o, 0xFFFD); i++; continue; }
+        size_t k = 1;
+        for (; k < len && i + k < s.size() && ((unsigned char)s[i + k] & 0xC0) == 0x80; k++) c = c << 6 | ((unsigned char)s[i + k] & 0x3F);
+        /* truncated, overlong (E0 80.., F0 80..) or past U+10FFFF: one U+FFFD for the bytes looked at */
+        if (k < len || (len == 3 && c < 0x800) || (len == 4 && (c < 0x10000 || c > 0x10FFFF))) { put_utf8(o, 0xFFFD); i += k; continue; }
+        put_utf8(o, dbus_cp(c));   /* (a WTF-8 lone surrogate, ED A0..BF xx, becomes U+FFFD here) */
+        i += len;
+    }
+    return o;
+}
+void tt_dbus_append_str(DBusMessageIter_ *it, const char *s)
+{
+    if (!s || !tt_dbus.validate_utf8(s, nullptr)) s = "\xEF\xBF\xBD";
+    tt_dbus.iter_append_basic(it, 's', &s);
 }
 bool tt_dbus_load()
 {

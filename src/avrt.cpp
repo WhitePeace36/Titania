@@ -261,8 +261,8 @@ bool get_prop(Broker &b, const char *name, long long *out)
     if (!m) return false;
     DBusMessageIter_ it, v;
     tt_dbus.iter_init_append(m, &it);
-    tt_dbus.iter_append_basic(&it, T_STRING, &b.iface);
-    tt_dbus.iter_append_basic(&it, T_STRING, &name);
+    tt_dbus_append_str(&it, b.iface);
+    tt_dbus_append_str(&it, name);
     DBusMessage *r = send(b, m);
     if (!r) return false;
     bool ok = false;

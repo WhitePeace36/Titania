@@ -128,7 +128,7 @@ std::string wts_session_path(DBusConnection *c)
         wdbus.set_auto_start(q, 0);
         DBusMessageIter_ it; wdbus.iter_init_append(q, &it);
         if (how == 0) { uint32_t pid = (uint32_t)getpid(); wdbus.iter_append_basic(&it, 'u', &pid); }
-        else { const char *a = how == 1 ? sid : "auto"; wdbus.iter_append_basic(&it, 's', &a); }
+        else tt_dbus_append_str(&it, how == 1 ? sid : "auto");
         DBusError_ err; wdbus.error_init(&err);
         DBusMessage *r = wdbus.send_with_reply_and_block(c, q, 2000, &err);
         wdbus.message_unref(q);
@@ -149,8 +149,7 @@ int wts_get(DBusConnection *c, const std::string &path, const char *name)
     if (!q) return -1;
     wdbus.set_auto_start(q, 0);
     DBusMessageIter_ it; wdbus.iter_init_append(q, &it);
-    const char *iface = "org.freedesktop.login1.Session";
-    wdbus.iter_append_basic(&it, 's', &iface); wdbus.iter_append_basic(&it, 's', &name);
+    tt_dbus_append_str(&it, "org.freedesktop.login1.Session"); tt_dbus_append_str(&it, name);
     DBusError_ err; wdbus.error_init(&err);
     DBusMessage *r = wdbus.send_with_reply_and_block(c, q, 2000, &err);
     wdbus.message_unref(q);

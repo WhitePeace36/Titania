@@ -114,22 +114,7 @@ int wake_fd = -1;
 bool thread_up;
 
 uint64_t now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
-/* UTF-16 from a program as UTF-8 that D-Bus accepts: an unpaired surrogate or a noncharacter becomes U+FFFD */
-std::string u8(const std::u16string &s)
-{
-    std::string o;
-    for (size_t i = 0; i < s.size(); i++) {
-        uint32_t c = s[i];
-        if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (s[i + 1] - 0xDC00u); i++; }
-        else if (c >= 0xD800 && c < 0xE000) c = 0xFFFD;
-        if ((c >= 0xFDD0 && c <= 0xFDEF) || (c & 0xFFFE) == 0xFFFE || !c) c = 0xFFFD;   /* (older libdbus refuses noncharacters) */
-        if (c < 0x80) o += (char)c;
-        else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 0x3F)); }
-        else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | ((c >> 6) & 0x3F)); o += (char)(0x80 | (c & 0x3F)); }
-        else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | ((c >> 12) & 0x3F)); o += (char)(0x80 | ((c >> 6) & 0x3F)); o += (char)(0x80 | (c & 0x3F)); }
-    }
-    return o;
-}
+std::string u8(const std::u16string &s) { return tt_dbus_utf8(s); }
 void post(Icon *ic, UINT msg, int x = 0, int y = 0)
 {
     if (!ic->cbmsg) return;   /* no NIF_MESSAGE: nothing to tell */
@@ -138,8 +123,7 @@ void post(Icon *ic, UINT msg, int x = 0, int y = 0)
 }
 
 /* ------------------------------------------------------------------ message building */
-/* (checked again: a string libdbus refuses aborts the process) */
-void append_str(DBusMessageIter_ *it, const char *s) { if (!dbus.validate_utf8(s, nullptr)) s = "\xEF\xBF\xBD"; dbus.iter_append_basic(it, T_STRING, &s); }
+void append_str(DBusMessageIter_ *it, const char *s) { tt_dbus_append_str(it, s); }
 void append_pixmaps(DBusMessageIter_ *it, const Icon *ic)   /* a(iiay) */
 {
     DBusMessageIter_ arr;

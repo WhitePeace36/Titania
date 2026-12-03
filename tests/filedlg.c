@@ -281,6 +281,38 @@ static void test_com_dialogs(void)
     IShellItem_Release(folder);
 }
 
+/* bug: lone surrogates in a title, filter name or pattern, OK label or file name reached libdbus
+ * unchecked (WTF-8 from tt_w2u), which aborts the process. They arrive as U+FFFD; the chosen filter
+ * is still matched by its (cleaned) name. */
+static void test_bad_utf16(void)
+{
+    WCHAR file[MAX_PATH] = L"";
+    OPENFILENAMEW o;
+    init_ofn(&o, file, MAX_PATH, L"bad" L"\xD800" L"title");
+    o.lpstrFilter = L"T" L"\xDC00" L"xt\0*.t" L"\xD800" L"xt\0All\0*.*\0";
+    o.Flags = OFN_NOCHANGEDIR;
+    CHECK(GetOpenFileNameW(&o) && path_is(file, L"open-f2-cT\xFFFDxt.txt") && o.nFilterIndex == 1);
+    IFileOpenDialog *od = NULL;
+    CHECK(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&od) == S_OK && od);
+    COMDLG_FILTERSPEC types[1] = { { L"Im" L"\xD83D" L"ages", L"*.p" L"\xDE00" L"ng" } };
+    IShellItem *folder = NULL, *res = NULL;
+    SHCreateItemFromParsingName(dir, NULL, &IID_IShellItem, (void **)&folder);
+    CHECK(IFileOpenDialog_SetFileTypes(od, 1, types) == S_OK && IFileOpenDialog_SetFolder(od, folder) == S_OK);
+    CHECK(IFileOpenDialog_SetTitle(od, L"\xDBFF") == S_OK && IFileOpenDialog_SetOkButtonLabel(od, L"&L" L"\xDC01" L"oad") == S_OK);
+    WCHAR *s = NULL;
+    CHECK(IFileOpenDialog_Show(od, NULL) == S_OK && IFileOpenDialog_GetResult(od, &res) == S_OK && IShellItem_GetDisplayName(res, SIGDN_FILESYSPATH, &s) == S_OK && path_is(s, L"open-f1-cIm\xFFFD" L"ages.txt"));
+    CoTaskMemFree(s); if (res) IShellItem_Release(res);
+    IFileOpenDialog_Release(od);
+    IFileSaveDialog *sd = NULL;
+    CHECK(CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileSaveDialog, (void **)&sd) == S_OK);
+    res = NULL;
+    CHECK(IFileSaveDialog_SetFolder(sd, folder) == S_OK && IFileSaveDialog_SetFileName(sd, L"o" L"\xD800" L"ut.dat") == S_OK);
+    CHECK(IFileSaveDialog_Show(sd, NULL) == S_OK && IFileSaveDialog_GetResult(sd, &res) == S_OK && IShellItem_GetDisplayName(res, SIGDN_FILESYSPATH, &s) == S_OK && path_is(s, L"o\xFFFDut.dat"));
+    CoTaskMemFree(s); if (res) IShellItem_Release(res);
+    IFileSaveDialog_Release(sd);
+    IShellItem_Release(folder);
+}
+
 static void test_no_portal(void)
 {
     WCHAR file[MAX_PATH] = L"";
@@ -312,6 +344,7 @@ int main(int argc, char **argv)
     test_save();
     test_pidls_items();
     test_com_dialogs();
+    test_bad_utf16();
     if (!fails) printf("FILEDLG OK\n");
     return fails;
 }
