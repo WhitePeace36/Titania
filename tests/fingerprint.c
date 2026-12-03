@@ -212,6 +212,28 @@ static void dump(void)
         CHECK(GetComputerNameW(cn, &cl)); w2a(cn, a, sizeof a);
         CHECK(!strcmp(a, csname));   /* bug: "TITANIA" here, the host name in WMI */
         CHECK(reg_sz(HKEY_LOCAL_MACHINE, CNKEY, "ComputerName", b, sizeof b) && !strcmp(a, b));
+        {   /* the environment and the account lookups name the same computer (bug: COMPUTERNAME=TITANIA, no USERDOMAIN,
+             * LookupAccountName's domain "TITANIA") */
+            char e[64], un[64], dom[64]; DWORD ul = sizeof un, dl = sizeof dom; SID_NAME_USE use;
+            BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sid;
+            CHECK(GetEnvironmentVariableA("COMPUTERNAME", e, sizeof e) && !strcmp(e, a));
+            CHECK(GetEnvironmentVariableA("USERDOMAIN", e, sizeof e) && !strcmp(e, a));
+            CHECK(GetEnvironmentVariableA("LOGONSERVER", e, sizeof e) && e[0] == '\\' && e[1] == '\\' && !strcmp(e + 2, a));
+            CHECK(GetUserNameA(un, &ul));
+            CHECK(LookupAccountNameA(NULL, un, sid, &sl, dom, &dl, &use) && !strcmp(dom, a) && use == SidTypeUser);
+            ul = sizeof un; dl = sizeof dom;
+            CHECK(LookupAccountSidA(NULL, sid, un, &ul, dom, &dl, &use) && !strcmp(dom, a));
+            sl = sizeof sid; dl = sizeof dom;
+            SetLastError(0xdeadbeef);
+            CHECK(!LookupAccountNameA(NULL, "no-such-user-here", sid, &sl, dom, &dl, &use) && GetLastError() == ERROR_NONE_MAPPED);
+            /* LookupAccountNameA (bug: unresolved): a short domain buffer asks for its size, a NULL name is invalid */
+            sl = sizeof sid; dl = 1;
+            SetLastError(0xdeadbeef);
+            CHECK(!LookupAccountNameA(NULL, un, sid, &sl, dom, &dl, &use) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dl == strlen(a) + 1);
+            sl = sizeof sid; dl = sizeof dom;
+            SetLastError(0xdeadbeef);
+            CHECK(!LookupAccountNameA(NULL, NULL, sid, &sl, dom, &dl, &use) && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
         CHECK(strlen(a) >= 1 && strlen(a) <= 15 && strspn(a, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == strlen(a));
         wmi_one(L"Win32_ComputerSystem", "HypervisorPresent", a, sizeof a);
         CHECK(atoi(a) == (int)(r1[2] >> 31));   /* bug: always false */

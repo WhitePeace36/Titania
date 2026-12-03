@@ -874,7 +874,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     wow64_environment();
     tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
     tt_env_set("PUBLIC", "C:\\users\\Public");
-    tt_env_set("USERNAME", u); tt_env_set("COMPUTERNAME", "TITANIA");
+    tt_env_set("USERNAME", u);   /* COMPUTERNAME and USERDOMAIN: win_main_thread, once the registry can be read */
     snprintf(buf, sizeof buf, "C:\\users\\%s", u); tt_env_set("USERPROFILE", buf);
     snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Roaming", u); tt_env_set("APPDATA", buf);
     snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local", u); tt_env_set("LOCALAPPDATA", buf);
@@ -3922,7 +3922,15 @@ static void *win_main_thread(void *p)
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
      * user +0.5 / +0.4 ms) */
-    if (!tt_spawn_info || spawn_service) tt_registry_environment(false);   /* a child has its parent's block; a service the system's */
+    if (!tt_spawn_info || spawn_service) {   /* a child has its parent's block; a service the system's */
+        tt_registry_environment(false);
+        /* the prefix's computer name (GetComputerName's, from the registry: only now readable), and a local account's
+         * domain is the computer, as Windows sets it at logon (bug: COMPUTERNAME=TITANIA, no USERDOMAIN) */
+        std::string cn = tt_fp::computer_name();
+        tt_env_set("COMPUTERNAME", cn.c_str());
+        tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
+        tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
+    }
     tt_module *m = tt_load_exe(exe_path);
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
         extern DWORD tt_exe_load_status;

@@ -12,6 +12,7 @@
  * IDispatch is not implemented (no type library): scripts cannot drive these objects yet.
  */
 #include "taskschd.h"
+#include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
 #include <sys/stat.h>
@@ -91,7 +92,7 @@ std::string new_guid(void)
 std::string computer_name(void)
 {
     WCHAR b[64]; DWORD n = 64;
-    if (!fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW")(b, &n)) return "TITANIA";
+    if (!fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW")(b, &n)) return tt_fp::computer_name();
     return u8(b);
 }
 

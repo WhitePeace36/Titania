@@ -298,7 +298,8 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
     const char *name = bs ? bs + 1 : a;
     const char *u = tt_user_name();
-    sid_buf s; const char *d = "TITANIA"; int t = 1; bool ok = false;
+    std::string host = tt_fp::computer_name();   /* the user's domain: the computer (bug: "TITANIA", LookupAccountSid said the computer) */
+    sid_buf s; const char *d = host.c_str(); int t = 1; bool ok = false;
     if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
     else for (const wk &w : known) if (!strcasecmp(name, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
     free(a);
@@ -308,6 +309,23 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     put_name(d, dom, dlen, small);
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (use) *use = t;
+    return TRUE;
+}
+/* (it was unresolved: an import that returned 0 without an error) */
+static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void *sid, DWORD *slen, char *dom, DWORD *dlen, int *use)
+{
+    (void)sys;
+    if (!acct || !slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR *wa = tt_acp2w(acct, -1), wd[256]; DWORD wl = 256;
+    BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sid, slen, wd, &wl, use);
+    free(wa);
+    bool small = !ok && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER;
+    if (!ok && !small) return FALSE;
+    char *ud = tt_w2acp(wd, -1);
+    DWORD ld = (DWORD)strlen(ud);
+    if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; } else { memcpy(dom, ud, ld + 1); *dlen = ld; }
+    free(ud);
+    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
 }
 
@@ -850,7 +868,7 @@ std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label)
 }
 
 TT_EXPORTS("advapi32", security_sd, TT_X(ConvertStringSidToSidW), TT_X(ConvertStringSidToSidA), TT_X(LookupAccountSidW), TT_X(LookupAccountSidA),
-    TT_X(LookupAccountNameW), TT_X(InitializeSecurityDescriptor), TT_X(IsValidSecurityDescriptor), TT_X(GetSecurityDescriptorLength),
+    TT_X(LookupAccountNameW), TT_X(LookupAccountNameA), TT_X(InitializeSecurityDescriptor), TT_X(IsValidSecurityDescriptor), TT_X(GetSecurityDescriptorLength),
     TT_X(SetSecurityDescriptorDacl), TT_X(SetSecurityDescriptorOwner), TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl),
     TT_X(InitializeAcl), TT_X(AddAccessAllowedAce), TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddAccessDeniedAceEx),
     TT_X(AddAuditAccessAce), TT_X(AddAuditAccessAceEx), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(DeleteAce), TT_X(GetAce), TT_X(IsValidAcl),
