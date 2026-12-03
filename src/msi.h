@@ -317,6 +317,7 @@ struct Journal {
     std::vector<std::string> backups;        /* unix paths of saved files (C:\\Config.Msi), deleted at the end */
     std::string dir;                         /* this journal's backup folder */
     std::vector<std::string> dirs;           /* backup folders handed over by nested installations */
+    std::vector<int> locks;                  /* the folders' locks (flock): held while the installation runs */
     Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
 };
 extern __thread Journal *journal;            /* the running action's; null: nothing is recorded */
@@ -338,6 +339,7 @@ void rb_dir_removed(const ustr &win);
 void rb_push(std::function<void()> undo);
 void rb_replay(Journal &j);                  /* undo everything, newest first */
 void rb_commit(Journal &j);                  /* keep everything (or hand it to the parent installation) */
+void rb_sweep();                             /* at an installation's start: backup folders of runs that died go */
 
 struct Package : Obj {
     Ptr<Database> db;
@@ -361,6 +363,7 @@ struct Package : Obj {
     std::vector<ustr> folders_created;
     Journal rb;                              /* rollback of this run (DisableRollback: rb_off) */
     bool rb_off = false;
+    int seq_depth = 0;                       /* sequences running: MsiSequence/MsiDoAction("INSTALL") inside one nest */
     ustr current_action, script_action;      /* the action running / whose script steps run (its ActionStart was sent) */
     std::map<ustr, bool> dir_set;            /* directories whose property was set explicitly (command line, CA, MsiSetTargetPath) */
     int reboot = 0;                          /* 1: at end, 2: now */
@@ -433,6 +436,7 @@ bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD v
 bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view = REG_VIEW64);
+void reg_delete_key(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* the key only (not recorded) */
 std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 /* the writes above run as the system's own (tt_reg_system) only while a per-machine package's action runs:
  * Windows does those in the installer service after consent; a per-user package's HKLM rows are the

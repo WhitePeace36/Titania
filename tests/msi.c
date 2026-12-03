@@ -74,6 +74,11 @@ static BOOL file_text(const char *p, char *buf, int n)
 }
 static long file_size(const char *p) { struct _stat st; return _stat(p, &st) ? -1 : (long)st.st_size; }
 static BOOL exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+static void put_text(const char *p, const char *text)
+{
+    FILE *f = fopen(p, "wb");
+    if (f) { fputs(text, f); fclose(f); }
+}
 /* every directory of the path up to (not including) its last component, as mkdir -p */
 static void make_parents(const char *p)
 {
@@ -747,6 +752,10 @@ static void write_package(const char *p, int v2)
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('RollbackMarker', 1330, 'SELFEXE', 'camarker \"[TempFolder]msirollback.txt\"')");
     for (int i = 0; sequence[i][0]; i++)
         sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+    /* test_nested_sequence: the sequence run inside the installation */
+    sql(db, "CREATE TABLE `NestedSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)");
+    sql(db, "INSERT INTO `NestedSequence` (`Action`, `Condition`, `Sequence`) VALUES ('SetByCA', '', 1)");
+    sql(db, "INSERT INTO `NestedSequence` (`Action`, `Condition`, `Sequence`) VALUES ('FailIfAsked', 'NESTFAIL', 2)");
     sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('VersionNT >= 501', 'Windows XP or newer')");
     sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('NOT BLOCKME', 'Blocked by BLOCKME=[BLOCKME]')");
     sql(db, "INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES ('FOUNDVAL', 'sig1')");
@@ -1797,8 +1806,17 @@ static void test_rollback(const char *pkg, const char *pkg2)
     cleanup_product(PRODUCT); cleanup_product(PRODUCT2);
     DeleteFileA(marker);
 
+    /* backup folders of installations that died (the old pid-based name, a mkdtemp one) go when the next one starts
+     * (bug, review 182 F2: they stayed forever, and a repeated pid reused the folder) */
+    CreateDirectoryA("C:\\Config.Msi", NULL);
+    CreateDirectoryA("C:\\Config.Msi\\tt4242-0", NULL);
+    put_text("C:\\Config.Msi\\tt4242-0\\0.rbf", "orphan");
+    CreateDirectoryA("C:\\Config.Msi\\ttAb12Cd", NULL);
+    put_text("C:\\Config.Msi\\ttAb12Cd\\3.rbf", "orphan");
+
     /* a fresh install whose last action fails: 1603, nothing stays, the rollback action ran */
     CHECKR(MsiInstallProductA(pkg, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    CHECK(!exists("C:\\Config.Msi\\tt4242-0") && !exists("C:\\Config.Msi\\ttAb12Cd"));
     check_nothing_installed(__LINE__);
     CHECK(exists(marker));
     DeleteFileA(marker);
@@ -1822,9 +1840,12 @@ static void test_rollback(const char *pkg, const char *pkg2)
     long size = file_size(f);
     CHECK(size == 23);
 
-    /* a failed repair over every file (REINSTALLMODE a) and a failed removal leave the product as it was */
+    /* a failed repair over every file (REINSTALLMODE a) and a failed removal leave the product as it was: the file
+     * changed since, which the repair overwrote, is back as it was */
+    put_text(f, "changed since");
+    size = file_size(f);
     CHECKR(MsiInstallProductA(pkg, "REINSTALL=ALL REINSTALLMODE=amus FAILLATE=1"), ERROR_INSTALL_FAILURE);
-    CHECK(file_size(f) == size);
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "changed since"));
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
     CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL FAILLATE=1"), ERROR_INSTALL_FAILURE);
     CHECK(file_size(f) == size);
@@ -1851,6 +1872,72 @@ static void test_rollback(const char *pkg, const char *pkg2)
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     check_nothing_installed(__LINE__);
     DeleteFileA(marker);
+}
+
+/* a sequence run inside the installation (MsiSequence, MsiDoAction "INSTALL": here from the UI handler while the
+ * script runs) neither commits nor rolls back the outer one, a failure only returns (bug, review 182 F3: it committed
+ * the outer journal, or undid what the outer installation had done so far, which then went on) */
+static MSIHANDLE nest_pkg;
+static int nest_seen;
+static UINT nest_result;
+static INT CALLBACK nest_handler(LPVOID ctx, UINT type, LPCSTR msg)
+{
+    if ((type & 0xFF000000) == INSTALLMESSAGE_ACTIONSTART && msg && strstr(msg, "CreateShortcuts.") && ++nest_seen == 2)
+        nest_result = MsiSequenceA(nest_pkg, "NestedSequence", 0);
+    return 0;
+}
+static void test_nested_sequence(const char *pkg)
+{
+    char f[MAX_PATH], marker[MAX_PATH];
+    GetTempPathA(MAX_PATH, marker);
+    strcat(marker, "msirollback.txt");
+    cleanup_product(PRODUCT);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    MsiSetExternalUIA(nest_handler, INSTALLLOGMODE_ACTIONSTART, NULL);
+    /* the inner sequence succeeds, the outer installation fails later: all of it is undone */
+    CHECKR(MsiOpenPackageA(pkg, &nest_pkg), 0);
+    MsiSetPropertyA(nest_pkg, "FAILLATE", "1");
+    nest_seen = 0; nest_result = 0xdead;
+    CHECKR(MsiDoActionA(nest_pkg, "INSTALL"), ERROR_INSTALL_FAILURE);
+    MsiCloseHandle(nest_pkg);
+    CHECK(nest_seen == 2 && nest_result == 0);
+    check_nothing_installed(__LINE__);
+    /* the inner sequence fails: its error comes back, the outer installation goes on and stands */
+    CHECKR(MsiOpenPackageA(pkg, &nest_pkg), 0);
+    MsiSetPropertyA(nest_pkg, "NESTFAIL", "1");
+    nest_seen = 0; nest_result = 0xdead;
+    CHECKR(MsiDoActionA(nest_pkg, "INSTALL"), 0);
+    MsiCloseHandle(nest_pkg);
+    CHECK(nest_seen == 2 && nest_result == ERROR_INSTALL_FAILURE);
+    snprintf(f, sizeof f, "%s\\readme.txt", INSTDIR);
+    CHECK(exists(f));
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    MsiSetExternalUIA(NULL, 0, NULL);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    check_nothing_installed(__LINE__);
+    DeleteFileA(marker);
+}
+
+/* run filtered (msiexecuac): a per-user major upgrade that removed a per-machine product and then fails brings the
+ * old product's HKLM rows and registration back, written with the rights they were removed with (bug, review 182
+ * F6: the outer per-user run replayed them unelevated, the restores failed silently) */
+static void test_rollback_contexts(const char *pkg, const char *pkg2)
+{
+    char buf[MAX_PATH], cl[MAX_PATH + 64];
+    cleanup_product(PRODUCT); cleanup_product(PRODUCT2);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    path(buf, "peruser");
+    snprintf(cl, sizeof cl, "ALLUSERS=\"\" INSTALLDIR=\"%s\"", buf);
+    CHECKR(MsiInstallProductA(pkg2, cl), ERROR_INSTALL_FAILURE);   /* its own HKLM rows fail (1406), after RemoveExistingProducts */
+    CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_UNKNOWN);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECK(component_registered(PRODUCT, COMP_MAIN));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "1.0.0"));
+    CHECK(reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    check_nothing_installed(__LINE__);
 }
 
 /* ------------------------------------------------------------------ media and sources */
@@ -2315,10 +2402,14 @@ int main(int argc, char **argv)
         strcat(testdir, "msitest");
         CreateDirectoryA(testdir, NULL);
         copy_fixture("msi_store.cab");
+        char pkg2[MAX_PATH];
         path(pkg, "app.msi");
+        path(pkg2, "app2.msi");
         write_package(pkg, 0);
+        write_package(pkg2, 1);
         test_msiexec_elevated(pkg);
         test_inproc_per_user(pkg);
+        test_rollback_contexts(pkg, pkg2);
         printf(fails ? "MSI MSIEXEC UAC FAILED (%d)\n" : "MSI MSIEXEC UAC OK\n", fails);
         return fails != 0;
     }
@@ -2376,6 +2467,7 @@ int main(int argc, char **argv)
     test_cached_packages(pkg);
     test_upgrade_missing_package(pkg, pkg2);
     test_rollback(pkg, pkg2);
+    test_nested_sequence(pkg);
     test_disk_prompt(pkg);
     test_sources(pkg);
     test_wow64_install(pkg);

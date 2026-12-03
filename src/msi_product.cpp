@@ -98,6 +98,11 @@ void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteValueW")(h, name.empty() ? nullptr : wc(name));
     close_key(h);
 }
+void reg_delete_key(HKEY_ root, const ustr &key, DWORD view)
+{
+    SysWrite sys_;
+    api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
+}
 std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view)
 {
     std::vector<ustr> out;

@@ -13,8 +13,10 @@
  * also restores the product it removed.
  */
 #include "msi.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -79,9 +81,11 @@ static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view
 static void delete_key_if_empty(HKEY_ root, const ustr &key, DWORD view)
 {
     if (!reg_key_exists(root, key, view) || !reg_values(root, key, view).empty() || !reg_subkeys(root, key, view).empty()) return;
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
+    reg_delete_key(root, key, view);
 }
 
+/* an undo step writes with the rights the change was made with: a nested installation's (RemoveExistingProducts
+ * of a per-machine product) are replayed by the outer one, maybe per-user (review 182 F6) */
 void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
 {
     Journal *j = journal;
@@ -98,7 +102,8 @@ void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
     for (size_t i = first; i < levels.size(); i++) {
         if (!j->seen.insert("k" + key_id(root, levels[i], view)).second && i + 1 < levels.size()) continue;
         ustr k = levels[i];
-        j->undo.push_back([root, k, view]() { delete_key_if_empty(root, k, view); });
+        int mw = machine_writes;
+        j->undo.push_back([root, k, view, mw]() { MachineWrites w(mw); delete_key_if_empty(root, k, view); });
     }
 }
 void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
@@ -110,8 +115,9 @@ void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
     RegValue v;
     bool had = false;
     if (HKEY_ h = open_key(root, key, view)) { had = read_value(h, name, v); close_key(h); }
-    if (had) j->undo.push_back([root, key, view, v]() { reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view); });
-    else j->undo.push_back([root, key, name, view]() { reg_delete_value(root, key, name, view); });
+    int mw = machine_writes;
+    if (had) j->undo.push_back([root, key, view, v, mw]() { MachineWrites w(mw); reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view); });
+    else j->undo.push_back([root, key, name, view, mw]() { MachineWrites w(mw); reg_delete_value(root, key, name, view); });
 }
 void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 {
@@ -122,7 +128,8 @@ void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
     auto t = std::make_shared<RegTree>();
     read_tree(h, *t, 0);
     close_key(h);
-    j->undo.push_back([root, key, view, t]() { reg_delete_tree(root, key, view); write_tree(root, key, *t, view); });
+    int mw = machine_writes;
+    j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, *t, view); });
 }
 
 /* ------------------------------------------------------------------ files and folders */
@@ -144,16 +151,60 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
     if (!ok) unlink(to.c_str());
     return ok;
 }
+/* Windows' _MSIExecute mutex, held while a backup folder is made or the stale ones are swept */
+struct ExecuteLock {
+    void *h;
+    ExecuteLock() : h(api<void *(WINAPI *)(void *, BOOL, const WCHAR *)>("kernel32", "CreateMutexW")(nullptr, FALSE, (const WCHAR *)u"Global\\_MSIExecute"))
+    {
+        if (h) api<DWORD (WINAPI *)(void *, DWORD)>("kernel32", "WaitForSingleObject")(h, 30000);
+    }
+    ~ExecuteLock()
+    {
+        if (!h) return;
+        api<BOOL (WINAPI *)(void *)>("kernel32", "ReleaseMutex")(h);
+        api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")(h);
+    }
+    ExecuteLock(const ExecuteLock &) = delete;
+    ExecuteLock &operator=(const ExecuteLock &) = delete;
+};
+/* a run's own folder (bug, review 182 F2: tt<pid>-<n> was reused after a crash, pids repeat), locked while the
+ * run lives: the lock goes with a run that dies, and the next installation sweeps the folder */
 static std::string backup_dir(Journal *j)
 {
     if (!j->dir.empty()) return j->dir;
     std::string root = unix_path(u"C:\\Config.Msi");
     if (root.empty()) return root;
+    ExecuteLock x;
     mkdir(root.c_str(), 0755);
-    static std::atomic<unsigned> serial;
-    std::string d = root + "/tt" + std::to_string(getpid()) + "-" + std::to_string(serial.fetch_add(1));
-    if (mkdir(d.c_str(), 0700) && errno != EEXIST) return std::string();
-    return j->dir = d;
+    std::string t = root + "/ttXXXXXX";
+    if (!mkdtemp(&t[0])) return std::string();
+    int fd = open(t.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) { flock(fd, LOCK_EX | LOCK_NB); j->locks.push_back(fd); }
+    return j->dir = t;
+}
+void rb_sweep()
+{
+    std::string root = unix_path(u"C:\\Config.Msi");
+    if (root.empty()) return;
+    ExecuteLock x;
+    DIR *d = opendir(root.c_str());
+    if (!d) return;
+    while (struct dirent *e = readdir(d)) {
+        if (strncmp(e->d_name, "tt", 2)) continue;
+        std::string sub = root + "/" + e->d_name;
+        int fd = open(sub.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        if (!flock(fd, LOCK_EX | LOCK_NB)) {   /* its run is gone: what it saved cannot be restored any more */
+            if (DIR *in = fdopendir(dup(fd))) {
+                while (struct dirent *f = readdir(in)) if (f->d_type != DT_DIR) unlinkat(fd, f->d_name, 0);
+                closedir(in);
+            }
+            rmdir(sub.c_str());
+        }
+        close(fd);
+    }
+    closedir(d);
+    rmdir(root.c_str());
 }
 static void move_back(const std::string &b, const std::string &u, mode_t mode)
 {
@@ -205,7 +256,8 @@ static void clear(Journal &j)
     for (auto &b : j.backups) unlink(b.c_str());   /* restored ones are gone already */
     if (!j.dir.empty()) j.dirs.push_back(j.dir);
     for (auto &d : j.dirs) { rmdir(d.c_str()); rmdir(d.substr(0, d.rfind('/')).c_str()); }
-    j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear();
+    for (int fd : j.locks) close(fd);
+    j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear();
 }
 void rb_replay(Journal &j)
 {
@@ -226,7 +278,8 @@ void rb_commit(Journal &j)
         for (auto &b : j.backups) outer->backups.push_back(b);
         for (auto &d : j.dirs) outer->dirs.push_back(d);
         if (!j.dir.empty()) outer->dirs.push_back(j.dir);
-        j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear();
+        for (int fd : j.locks) outer->locks.push_back(fd);
+        j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear();
         return;
     }
     clear(j);
@@ -235,7 +288,7 @@ void rb_commit(Journal &j)
 /* undo steps that hold the package keep it alive, so a package that dies has only plain ones left */
 Package::~Package()
 {
-    if (!rb.undo.empty() || !rb.backups.empty() || !rb.dir.empty()) rb_commit(rb);
+    if (!rb.undo.empty() || !rb.backups.empty() || !rb.dir.empty() || !rb.locks.empty()) rb_commit(rb);
 }
 
 }  // namespace msi

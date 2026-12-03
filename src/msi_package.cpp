@@ -2412,6 +2412,7 @@ UINT Package::sequence(const ustr &table)
     std::vector<Ptr<Record>> rows;
     if (db->run(u"SELECT `Action`, `Condition`, `Sequence` FROM `" + table + u"` WHERE `Sequence` > 0 ORDER BY `Sequence`", nullptr, &rows)) return E_FUNCTION_FAILED;
     UINT result = ERROR_SUCCESS;
+    struct Depth { int &d; Depth(int &x) : d(x) { d++; } ~Depth() { d--; } } depth_{ seq_depth };
     for (auto &r : rows) {
         ustr act = r->str(1);
         int c = eval_condition(r->str(2));
@@ -2422,6 +2423,9 @@ UINT Package::sequence(const ustr &table)
         if (e == ERROR_NO_MORE_ITEMS) break;   /* stop, successfully */
         if (e) { result = e; break; }
     }
+    /* a sequence a custom action runs inside the installation's own (MsiSequence, MsiDoAction("INSTALL")) only
+     * returns: the outer one commits or rolls back (bug, review 182 F3: it committed or undid the outer journal) */
+    if (seq_depth > 1) return result;
     if (result) {
         /* failed or cancelled: what ran is undone (also after an immediate action that failed after InstallExecute).
          * The run's result is 1602 for a cancel, else 1603 (bug: an action's own error, such as 1612 from
@@ -2646,6 +2650,7 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     r = package_create(db.get(), full, cmdline, p);
     if (r) { log_error(r, full); return r; }
     p->rb.parent = journal;   /* RemoveExistingProducts: the outer installation undoes this one too */
+    if (!journal) rb_sweep();   /* backups of an installation that died (Windows: its rollback at the next start) */
     ustr pc = p->prop(u"ProductCode");
     p->log("Installing %s (%s), command line: %s", u8(full).c_str(), u8(pc).c_str(), u8(cmdline).c_str());
     /* the same product from a different package needs REINSTALL (or a removal) */
