@@ -405,8 +405,10 @@ int main(int argc, char **argv)
             int ok = argv[i + 1][0] == '1' ? (n && !strcmp(v, "-upc_arg \"x y\"")) : (!n && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
             if (!ok) printf("FAIL eos-game: UPLAY_ARGUMENTS=%s\n", v);
             /* bug: the inherited TITANIA_SPAWN_FD=3 made this process map and close descriptor 3, a file of the
-             * program that started it (F_GETFD: still open) */
-            if (raw(NR_fcntl, 3, 1, 0, 0, 0, 0) < 0) { printf("FAIL eos-game: descriptor 3 was closed\n"); ok = 0; }
+             * program that started it (F_GETFD: still open). Only 0 or FD_CLOEXEC means open: with Syscall User
+             * Dispatch on, "syscall" is a Windows system call and its NTSTATUS must not pass for an open descriptor */
+            intptr_t fl = raw(NR_fcntl, 3, 1, 0, 0, 0, 0);
+            if (fl != 0 && fl != 1) { printf("FAIL eos-game: descriptor 3 was closed (F_GETFD %ld)\n", (long)fl); ok = 0; }
             return ok ? 42 : 1;
         }
         else if (!strcmp(argv[i], "be-game")) {

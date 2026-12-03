@@ -235,7 +235,8 @@ void once(bool &flag, const char *fmt, const char *a, const char *b)
 
 /* The switches (maintainer decision 33), read once: TITANIA_EAC for both Easy Anti-Cheat variants (default on),
  * TITANIA_BATTLEYE (default off); TITANIA_ANTICHEAT sets both, the variable of one anti-cheat wins over it. Only the
- * values "0" and "1" count; any other value is ignored (the default applies). */
+ * values "0" and "1" count; any other value counts as unset (TITANIA_ANTICHEAT's value applies if that one is valid,
+ * else the default). */
 namespace {
 enum { SW_READ = 1, SW_EAC = 2, SW_BE = 4 };
 int switches;   /* benign race: the same value every time */
@@ -276,7 +277,8 @@ static void anticheat_notice(const char *what)
                      "at your own risk (a kick or ban is possible). Details: " TT_ANTICHEAT_DOC " (said once per prefix)\n", what);
     if (fd >= 0) { if (n > 0 && write(fd, msg, (size_t)n) < 0) { /* the file's existence is the record */ } close(fd); }
     fprintf(stderr, "titania: %s", msg);
-    if (getenv("TITANIA_LOG")) tt_log("%s", msg);
+    const char *log = getenv("TITANIA_LOG");
+    if (log && *log) tt_log("%s", msg);   /* an empty TITANIA_LOG is stderr, which already has it */
 }
 
 /* loader.cpp (loader lock held): the bridge to load in place of an anti-cheat client DLL.
@@ -348,14 +350,17 @@ int tt_anticheat_launcher(const char *unix_exe)
     const char *base = strrchr(unix_exe, '/');
     base = base ? base + 1 : unix_exe;
     if (eac && !strcasecmp(base, "start_protected_game.exe")) return 2;
-    if (!be) {
+    /* checked whether BattlEye is on or not: games ship both, and a BattlEye launcher needs no such directory */
+    bool eac_dir = false;
+    if (eac) {
         std::string dir(unix_exe, (size_t)(base - unix_exe));
-        if (!is_dir((dir.empty() ? std::string("./") : dir) + "EasyAntiCheat")) return 0;
+        eac_dir = is_dir((dir.empty() ? std::string("./") : dir) + "EasyAntiCheat");
     }
+    if (!eac_dir && !be) return 0;
     std::string name;
     if (!tt_pe_version_string(unix_exe, product_name, name)) return 0;
-    if (eac && name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
-    if (eac && name == "EasyAntiCheat Launcher") return 1;
+    if (eac_dir && name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
+    if (eac_dir && name == "EasyAntiCheat Launcher") return 1;
     if (be && name == "BattlEye Launcher") {
         tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
         return runtime_root(AC_BATTLEYE).empty() ? 0 : 3;

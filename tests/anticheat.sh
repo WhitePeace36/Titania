@@ -61,13 +61,21 @@ out=$(run "$H" PROTON_EAC_RUNTIME="$RT" TITANIA_LOG="$T/log" -- anticheat.exe lo
 ck "the notice is not repeated in that prefix" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "bridging is active" "$T/err" "$T/log"'
 out=$(run "$H" TITANIA_PREFIX="$T/prefix-log" TITANIA_LOG="$T/log" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" bridge)
 ck "the notice in a new prefix: on stderr and in TITANIA_LOG" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "bridging is active" "$T/err" && grep -q "bridging is active" "$T/log" && [ -f "$T/prefix-log/.titania-anticheat-notice" ]'
+out=$(run "$H" TITANIA_PREFIX="$T/prefix-emptylog" TITANIA_LOG= PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" bridge)
+ck "an empty TITANIA_LOG is stderr: the notice once (review 126 I1)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ "$(grep -c "bridging is active" "$T/err")" -eq 1 ]'
 for v in TITANIA_ANTICHEAT=yes TITANIA_EAC=yes TITANIA_EAC= TITANIA_EAC=1 TITANIA_ANTICHEAT=1; do
     out=$(run "$H" $v PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" bridge)
     ck "$v: Easy Anti-Cheat on (only 0 and 1 count)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 done
 # 1c. review 88 L2: the old bare TITANIA_SPAWN_FD=<fd> form on a descriptor that is not a CreateProcess page: said in
-# one line, the program starts on its own and descriptor 3 stays open (eos-game checks it; exit 42)
+# one line, the program starts on its own and descriptor 3 stays open (eos-game checks it with a Linux fcntl, so
+# Syscall User Dispatch is off: review 127; exit 42, 1 when it cannot tell the descriptor open)
 echo data >"$T/fd3"
+if [ $X = x64 ]; then   # with dispatch on its "syscall" is NtCreateEvent: the check must fail, not pass vacuously
+    out=$(cd "$B/tests" && HOME="$EMPTY" "$R" anticheat.exe eos-game 0 3<"$T/fd3" 2>"$T/err"; echo "rc=$?")
+    ck "eos-game's descriptor check does not take a Windows system call's status for open" 'printf "%s" "$out" | grep -q "rc=1" && printf "%s" "$out" | grep -q "descriptor 3 was closed"'
+fi
+export TITANIA_SYSCALL_DISPATCH=0
 out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SPAWN_FD=3 "$R" anticheat.exe eos-game 0 3<"$T/fd3" 2>"$T/err"; echo "rc=$?")
 ck "bare TITANIA_SPAWN_FD on a plain file: one line, ignored" 'printf "%s" "$out" | grep -q "rc=42" && grep -q "TITANIA_SPAWN_FD=3 names no CreateProcess page" "$T/err"'
 out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SPAWN_FD=3:12345 "$R" anticheat.exe eos-game 0 3<"$T/fd3" 2>"$T/err"; echo "rc=$?")
@@ -78,6 +86,7 @@ f=os.memfd_create("titania-spawn", 0); os.write(f, b"\0"*4096); os.dup2(f, 3); o
 os.execv(sys.argv[1], sys.argv[1:])' "$R" anticheat.exe eos-game 0 2>"$T/err"; echo "rc=$?")
     ck "bare TITANIA_SPAWN_FD on a titania-spawn memfd is taken as the page" 'printf "%s" "$out" | grep -q "rc=42" && ! grep -q "TITANIA_SPAWN_FD" "$T/err"'
 fi
+unset TITANIA_SYSCALL_DISPATCH
 # 1b. wine_get_version (DECISIONS 19, 33): only in EOS Easy Anti-Cheat's bootstrapper (section 9) and the processes it
 #     starts (EAC_LAUNCHERDIR), "10.0 (Titania)", never in an export directory; every other program: absent, whatever
 #     the switches say
@@ -181,6 +190,12 @@ ck "EOS bootstrapper with only BattlEye on: an ordinary program" '[ "$(printf "%
 mkdir -p "$T/game-nodir"; cp "$FIX/anticheat_eos.exe" "$T/game-nodir/eos_by_resource.exe"
 out=$(run "$H" TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eos-parent "\"$(w "$T/game-nodir/eos_by_resource.exe")\" eos-boot 0 0" -)
 ck "a bootstrapper image without the EasyAntiCheat directory: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+# the same with BattlEye on as well (games ship both runtimes): the directory is still needed (review 126 L1), and
+# the bootstrapper beside it is still one
+out=$(run "$H" TITANIA_BATTLEYE=1 TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eos-parent "\"$(w "$T/game-nodir/eos_by_resource.exe")\" eos-boot 0 0" -)
+ck "with BattlEye on too: a bootstrapper image without the EasyAntiCheat directory is an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+out=$(run "$H" TITANIA_BATTLEYE=1 -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 1 1" -)
+ck "with BattlEye on too: the EOS bootstrapper" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # 10. BattlEye: the runtime's beclient bridge (laid out like Steam app 1161040: v1/lib64/wine/beclient_x64.dll and
 #     .so, the Linux client at the top) is preferred whenever the runtime is there (Proton's beclient=b,n); its Linux
 #     half finds the client through PROTON_BATTLEYE_RUNTIME, which Titania sets when it found the runtime in Steam
