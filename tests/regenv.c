@@ -3,9 +3,12 @@
  *   regenv.exe set              writes the fixture values into HKLM\...\Session Manager\Environment and HKCU\Environment
  *   regenv.exe setuser          only HKCU\Environment RE_DIR (a prefix whose Path an installer wrote)
  *   regenv.exe get NAME...      prints NAME=value or NAME unset, one per line
+ *   regenv.exe hold             HKCU\Environment RE_HELD, then runs until killed (a session that never exits cleanly)
+ *   regenv.exe setsd / getsd    a DACL on HKCU\Software\RegEnvSd / prints it as SDDL (tests/lutris_tool.sh)
  *   regenv.exe load DLL         PATH set to C:\windows\system32 only (an environment older than an install) and RE_DIR
  *                               removed, then LoadLibrary(DLL): prints LOADED/FAILED, the PATH and RE_DIR afterwards */
 #include <windows.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +50,29 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "setuser")) {
         set(HKEY_CURRENT_USER, "Environment", "RE_DIR", REG_SZ, "C:\\re");
         printf("SET OK\n");
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "hold")) {
+        set(HKEY_CURRENT_USER, "Environment", "RE_HELD", REG_SZ, "held");
+        printf("SET OK\n");
+        fflush(stdout);
+        Sleep(INFINITE);
+    }
+    if (argc >= 2 && (!strcmp(argv[1], "setsd") || !strcmp(argv[1], "getsd"))) {
+        HKEY k;
+        PSECURITY_DESCRIPTOR sd;
+        char *s;
+        if (argv[1][0] == 's') {
+            if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\RegEnvSd", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) ||
+                !ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;CI;KA;;;WD)(A;;KR;;;AN)", SDDL_REVISION_1, &sd, NULL) ||
+                RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, sd)) { printf("cannot set\n"); return 1; }
+            printf("SET OK\n");
+            return 0;
+        }
+        BYTE b[1024]; DWORD l = sizeof b;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\RegEnvSd", 0, KEY_READ, &k) || RegGetKeySecurity(k, DACL_SECURITY_INFORMATION, b, &l) ||
+            !ConvertSecurityDescriptorToStringSecurityDescriptorA(b, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &s, NULL)) { printf("none\n"); return 1; }
+        printf("SD=%s\n", s);
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "get")) {

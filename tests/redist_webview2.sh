@@ -48,7 +48,7 @@ url() { export TITANIA_REDIST_URL_WEBVIEW2_X64="file://$S/$1"; }
 inst() { "$R" --install-redist webview2 "$1" >"$T/out" 2>&1; }
 state() { grep -q "^state=$2\$" "$1/redist-webview2.state"; }
 keys() { grep -qi '^\[Software\\\\Wow6432Node\\\\Microsoft\\\\EdgeUpdate\\\\Clients\\\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}\]' "$1/system.reg" &&
-         grep -q "^\"pv\"=sz:\"$V\"" "$1/system.reg"; }
+         grep -q "^\"pv\"=\"$V\"" "$1/system.reg"; }
 ran() { [ -f "$1/drive_c/webview2fake.txt" ]; }
 
 url good.exe; P=$T/p1

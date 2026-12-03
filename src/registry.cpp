@@ -319,13 +319,35 @@ u16 unescape(const char **p)
     return utf16(out);
 }
 
-/* a value's data as in the hive file: sz:"...", expand:"...", dword:xxxxxxxx or hex(type):... */
-std::string value_text(const Value &val)
+/* a string in Wine's .reg syntax (without the quotes): \\, \", \n, \r, \t, every other code unit below 0x20 or above
+ * 0x7e as \xhhhh (always four digits: Wine reads up to four, Lutris' decode_unicode takes them; a literal non-ASCII
+ * character would be misread by Lutris) */
+std::string wine_escape(const u16 &str)
+{
+    std::string out;
+    char b[8];
+    for (char16_t c : str) {
+        if (c == '\\' || c == '"') { out += '\\'; out += (char)c; }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20 || c > 0x7e) { snprintf(b, sizeof b, "\\x%04x", (unsigned)c); out += b; }
+        else out += (char)c;
+    }
+    return out;
+}
+/* a value's data as in the hive file. wine (snapshots): Wine's syntax for strings, which Lutris' parser reads
+ * (lutris/util/wine/registry.py get_subkey: "..." and dword: only; it rewrites user.reg before every launch):
+ * "..." REG_SZ, str(2):"..." REG_EXPAND_SZ, str(7):"..." REG_MULTI_SZ. Else (log records) Titania's sz:"...",
+ * expand:"...". Then dword:xxxxxxxx or hex(type):... Both are read (parse_value). */
+std::string value_text(const Value &val, bool wine = false)
 {
     char b[16];
-    if ((val.type == REG_SZ || val.type == REG_EXPAND_SZ) && val.data.size() % 2 == 0 && !val.data.empty() &&
-        val.data[val.data.size() - 1] == 0 && val.data[val.data.size() - 2] == 0) {
-        u16 str((const char16_t *)val.data.data(), val.data.size() / 2 - 1);
+    bool str_type = val.type == REG_SZ || val.type == REG_EXPAND_SZ || (wine && val.type == REG_MULTI_SZ);
+    if (str_type && val.data.size() % 2 == 0 && !val.data.empty() && val.data[val.data.size() - 1] == 0 && val.data[val.data.size() - 2] == 0) {
+        u16 str(val.data.size() / 2 - 1, u'\0');
+        memcpy(&str[0], val.data.data(), str.size() * 2);
+        if (wine) return std::string(val.type == REG_SZ ? "\"" : val.type == REG_EXPAND_SZ ? "str(2):\"" : "str(7):\"") + wine_escape(str) + "\"";
         return std::string(val.type == REG_SZ ? "sz:\"" : "expand:\"") + escape(str) + "\"";
     }
     if (val.type == REG_DWORD && val.data.size() == 4) { snprintf(b, sizeof b, "dword:%08x", *(const uint32_t *)val.data.data()); return b; }
@@ -334,8 +356,50 @@ std::string value_text(const Value &val)
     for (uint8_t c : val.data) { snprintf(b, sizeof b, "%02x", c); s += b; }
     return s;
 }
+/* a string in Wine's .reg syntax after its opening quote (\\, \", \n & co., \ooo octal, \xhhhh a UTF-16 unit) */
+u16 wine_unescape(const char **p)
+{
+    u16 out;
+    std::string run;   /* UTF-8 bytes up to the next escape */
+    const char *s = *p;
+    auto hexv = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; };
+    while (*s && *s != '"') {
+        if (*s != '\\' || !s[1]) { run += *s++; continue; }
+        s++;
+        char16_t c;
+        if (*s == 'x' && hexv(s[1]) >= 0) {
+            c = 0; s++;
+            for (int i = 0; i < 4 && hexv(*s) >= 0; i++) c = (char16_t)(c * 16 + hexv(*s++));
+        } else if (*s >= '0' && *s <= '7') {
+            c = 0;
+            for (int i = 0; i < 3 && *s >= '0' && *s <= '7'; i++) c = (char16_t)(c * 8 + (*s++ - '0'));
+        } else {
+            switch (*s) {
+            case 'n': c = '\n'; break; case 'r': c = '\r'; break; case 't': c = '\t'; break; case 'a': c = '\a'; break;
+            case 'b': c = '\b'; break; case 'f': c = '\f'; break; case 'v': c = '\v'; break;
+            default: run += *s++; continue;   /* \\, \" */
+            }
+            s++;
+        }
+        out += utf16(run); run.clear();
+        out += c;
+    }
+    out += utf16(run);
+    if (*s == '"') s++;
+    *p = s;
+    return out;
+}
+/* Titania's value syntax, and Wine's that tools editing the file write (Lutris: "...", dword:; Wine: str:, str(2):,
+ * str(7):, hex:, hex(N): with commas) */
 bool parse_value(const char *p, Value &v)
 {
+    if (p[0] == '"' || !strncmp(p, "str:\"", 5) || !strncmp(p, "str(2):\"", 8) || !strncmp(p, "str(7):\"", 8)) {
+        v.type = p[0] == '"' || p[3] == ':' ? REG_SZ : p[4] == '2' ? REG_EXPAND_SZ : REG_MULTI_SZ;
+        p = strchr(p, '"') + 1;
+        u16 str = wine_unescape(&p);
+        v.data.assign((const uint8_t *)str.c_str(), (const uint8_t *)(str.c_str() + str.size() + 1));
+        return true;
+    }
     if (!strncmp(p, "sz:\"", 4) || !strncmp(p, "expand:\"", 8)) {
         v.type = p[0] == 's' ? REG_SZ : REG_EXPAND_SZ;
         p = strchr(p, '"') + 1;
@@ -349,12 +413,16 @@ bool parse_value(const char *p, Value &v)
         v.data.assign((uint8_t *)&d, (uint8_t *)&d + 4);
         return true;
     }
-    if (!strncmp(p, "hex(", 4)) {
-        v.type = (DWORD)strtoul(p + 4, nullptr, 16);
+    if (!strncmp(p, "hex(", 4) || !strncmp(p, "hex:", 4)) {
+        v.type = p[3] == ':' ? REG_BINARY : (DWORD)strtoul(p + 4, nullptr, 16);
         const char *h = strchr(p, ':');
         if (!h) return false;
         v.data.clear();
-        for (h++; h[0] && h[1]; h += 2) { char b[3] = { h[0], h[1], 0 }; v.data.push_back((uint8_t)strtoul(b, nullptr, 16)); }
+        for (h++; h[0];) {
+            if (*h == ',' || *h == ' ') { h++; continue; }   /* Wine's "01,02" */
+            if (!h[1]) break;
+            char b[3] = { h[0], h[1], 0 }; v.data.push_back((uint8_t)strtoul(b, nullptr, 16)); h += 2;
+        }
         return true;
     }
     return false;
@@ -385,13 +453,18 @@ bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
     return !*p && sd.size() >= 20 && sd[0] == 1;
 }
 
-void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false)
+/* A key's lines. Descriptors and the snapshot's epoch are Wine-style meta lines ("#name=value" after the key line):
+ * Lutris rewrites user.reg in Wine's format before each launch (lutris/util/wine/registry.py) and keeps those
+ * verbatim, but drops the file header and fails on any other line starting with '@'. epoch (the root key of a
+ * hive snapshot): "#titania-epoch=N", so the log still matches the snapshot after such a rewrite. */
+void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
 {
     if (k->vol && !keep_vol) return;   /* volatile keys (and their subkeys, which must be volatile too) */
-    if (!k->values.empty() || k->children.empty() || !k->sd.empty()) {
+    if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty()) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
-        if (!k->sd.empty()) fprintf(f, "@sd %s\n", sd_text(k->sd, k->sd_dyn).c_str());
-        for (auto &v : k->values) fprintf(f, "\"%s\"=%s\n", escape(v.second.name).c_str(), value_text(v.second).c_str());
+        if (epoch) fprintf(f, "#titania-epoch=%llu\n", (unsigned long long)epoch);
+        if (!k->sd.empty()) fprintf(f, "#sd=%s\n", sd_text(k->sd, k->sd_dyn).c_str());
+        for (auto &v : k->values) fprintf(f, "\"%s\"=%s\n", escape(v.second.name).c_str(), value_text(v.second, true).c_str());
     }
     for (auto &c : k->children) write_key(f, c.second, path.empty() ? c.second->name : path + u"\\" + c.second->name, keep_vol);
 }
@@ -518,30 +591,38 @@ uint64_t load_text(Key *root, const char *path)
             u16 kpath = utf16(unesc);
             cur = walk(root, kpath.c_str(), true);
             cur->write_time = strtoull(end + 1, nullptr, 10);
-        } else if (!strncmp(line, "@sd ", 4) && cur) {
+        } else if ((!strncmp(line, "#sd=", 4) || !strncmp(line, "@sd ", 4)) && cur) {   /* "@sd ": files before 2026-12 */
             bool dyn;
             if (parse_sd(line + 4, cur->sd, &dyn)) { cur->sd_dyn = dyn; if (!cur->sd.empty()) tt_reg_checks = true; }
             else cur->sd.clear();
-        } else if (line[0] == '"' && cur) {
+        } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
             const char *p = line + 1;
-            Value v; v.name = unescape(&p);
+            Value v; if (line[0] == '"') v.name = unescape(&p);
             if (*p != '=' || !parse_value(p + 1, v)) continue;
             cur->values[lower(v.name)] = std::move(v);
         } else if (!strncmp(line, "TITANIA REGISTRY 1 ", 19)) epoch = strtoull(line + 19, nullptr, 10);
+        else if (!strncmp(line, "#titania-epoch=", 15) && !epoch) epoch = strtoull(line + 15, nullptr, 10);   /* header dropped (Lutris) */
     }
     free(line);
     fclose(f);
     return epoch;
 }
 uint64_t load_file(Key *root, int hive) { return load_text(root, hive_path(hive).c_str()); }
+/* the snapshot's epoch: its header, or (a file Lutris rewrote without it) the meta line under its first key */
 uint64_t file_epoch(int hive)
 {
-    char head[64] = "";
+    char line[64] = "";
     FILE *f = fopen(hive_path(hive).c_str(), "r");
     if (!f) return 0;
-    if (!fgets(head, sizeof head, f)) head[0] = 0;
+    uint64_t epoch = 0;
+    for (int keys = 0; fgets(line, sizeof line, f);) {
+        if (!strncmp(line, "TITANIA REGISTRY 1 ", 19)) { epoch = strtoull(line + 19, nullptr, 10); break; }
+        if (!strncmp(line, "#titania-epoch=", 15)) { epoch = strtoull(line + 15, nullptr, 10); break; }
+        if (line[0] == '[' && ++keys > 1) break;   /* written right after the first key line */
+        if (!strchr(line, '\n')) { int c; while ((c = fgetc(f)) != EOF && c != '\n') {} }   /* rest of a long line */
+    }
     fclose(f);
-    return !strncmp(head, "TITANIA REGISTRY 1 ", 19) ? strtoull(head + 19, nullptr, 10) : 0;
+    return epoch;
 }
 
 /* a log header: "TITANIA REGLOG 1 <epoch> <boot id>" */
@@ -838,7 +919,7 @@ void compact(int hive)
     bool ok = f != nullptr;
     if (f) {
         fprintf(f, "TITANIA REGISTRY 1 %llu\n", (unsigned long long)epoch);
-        write_key(f, &fresh, u16());
+        write_key(f, &fresh, u16(), false, epoch);
         ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
         ok = !fclose(f) && ok;
     }

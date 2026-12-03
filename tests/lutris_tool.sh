@@ -62,7 +62,24 @@ elif step == "registry":   # what a launch's prelaunch writes into the prefix (W
     m.clear_registry_subkeys("HKEY_CURRENT_USER/Software/Wine/Drivers", ["Audio", "Graphics"])
     m.set_crash_dialogs(False)
     m.create_user_symlinks()
+    m.set_registry_key("HKEY_CURRENT_USER/Environment", "RE_LUTRIS", "lutris-set")   # a string in Wine's syntax
     print("registry done")
+elif step == "prelaunch":   # what runners/wine.py prelaunch() does with a prefix (defaults: no desktop integration, DLL managers off)
+    from lutris.util.wine.prefix import WinePrefixManager
+    from lutris.util.wine.d3d_extras import D3DExtrasManager
+    from lutris.util.wine.dgvoodoo2 import dgvoodoo2Manager
+    from lutris.util.wine.dxvk import DXVKManager
+    from lutris.util.wine.dxvk_nvapi import DXVKNVAPIManager
+    from lutris.util.wine.vkd3d import VKD3DManager
+    m = WinePrefixManager(prefix)
+    m.cleanup_broken_symlinks()
+    m.create_user_symlinks()
+    m.remove_desktop_integration()   # configure_desktop_integration (which only logs its exceptions): Shell Folders
+    print("folders=%s" % ",".join(m.get_desktop_folders()))
+    print("appdata=%s" % os.path.relpath(m.appdata_dir, prefix))
+    for c in (DXVKManager, VKD3DManager, DXVKNVAPIManager, D3DExtrasManager, dgvoodoo2Manager):
+        c(prefix, arch="win64", version="none").setup(False)   # dgvoodoo2: its file under AppData (Shell Folders\AppData)
+    print("prelaunch done")
 EOF
 lut() { timeout 120 env PATH="$T/bin:$PATH" UMU_TRACE=$T/umu.trace python3 -I "$T/lutris.py" "$NAME" "$@" 2>"$T/lutris.err"; }
 L=$T/lutris-pfx
@@ -82,6 +99,25 @@ if python3 -I -c 'import lutris.util.wine.proton' >/dev/null 2>&1; then
         env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" setuser >/dev/null 2>&1
         ck "Lutris reads Titania's user.reg again (after Titania wrote it), Titania after that" 'head -1 "$L/user.reg" | grep -q "^TITANIA REGISTRY" && lut "$L" registry >/dev/null &&
             [ "$(env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" get RE_DIR 2>/dev/null | tr -d "\r")" = "RE_DIR=C:\\re" ]'
+        out=$(lut "$L" prelaunch)
+        ck "Lutris' prelaunch reads the prefix's string values (Shell Folders: desktop folders, AppData; DLL managers)" 'printf "%s\n" "$out" | grep -qx "prelaunch done" &&
+            printf "%s\n" "$out" | grep -q "^folders=Desktop,Documents," && printf "%s\n" "$out" | grep -qx "appdata=drive_c/users/.*/AppData/Roaming" &&
+            grep -q "^\"AppData\"=\"C:\\\\\\\\users\\\\\\\\" "$L/user.reg" || { echo "$out"; tail -5 "$T/lutris.err"; false; }'
+        ck "a string value Lutris wrote in Wine's syntax is read" '[ "$(env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" get RE_LUTRIS 2>/dev/null | tr -d "\r")" = "RE_LUTRIS=lutris-set" ]'
+        # a key's security descriptor: a meta line Lutris' parser keeps (an "@sd" line made it fail: ValueError)
+        sd() { env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" getsd 2>/dev/null | tr -d "\r"; }
+        env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" setsd >/dev/null 2>&1; sd0=$(sd)
+        ck "a key's security descriptor survives Lutris' rewrite of user.reg" 'case $sd0 in "SD=D:"*";;;AN)"*) ;; *) echo "sd0=$sd0"; false ;; esac &&
+            grep -q "^#sd=" "$L/user.reg" && lut "$L" registry >/dev/null && head -1 "$L/user.reg" | grep -q "^WINE REGISTRY" && [ "$(sd)" = "$sd0" ] ||
+            { tail -3 "$T/lutris.err"; false; }'
+        # a session that does not exit cleanly (Lutris' Stop is `wineboot -k`: SIGKILL; or a crash) left its changes in
+        # user.reg.log only; Lutris then rewrites user.reg without Titania's header (its epoch must survive that)
+        env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" hold >"$T/hold.out" 2>/dev/null & hp=$!
+        n=0; until grep -q "SET OK" "$T/hold.out" 2>/dev/null || [ $n -ge 300 ]; do sleep 0.1; n=$((n+1)); done
+        env WINEPREFIX="$L" "$W/wineboot" -k; wait $hp
+        ck "HKCU changes of a killed session survive Lutris' rewrite of user.reg" 'grep -q "SET OK" "$T/hold.out" && lut "$L" registry >/dev/null &&
+            head -1 "$L/user.reg" | grep -q "^WINE REGISTRY" &&
+            [ "$(env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" get RE_HELD 2>/dev/null | tr -d "\r")" = "RE_HELD=held" ]'
     fi
 else
     echo "skip: Lutris is not installed (python3 -I cannot import lutris): its path rules checked by hand"

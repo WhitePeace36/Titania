@@ -143,7 +143,8 @@ then pick it as the game's Wine version. What Lutris then does with it:
   runs them as `files/bin/wine` does (below). Lutris waits for `user.reg`, `system.reg` and `userdef.reg`; the
   prefix gets an empty `userdef.reg` for that (Titania has no such hive).
 - Lutris edits the prefix itself before every launch: it rewrites `user.reg` in Wine's format (DPI, its
-  `Software\Wine` keys; the values Titania wrote stay, Titania reads the file and writes its own format back)
+  `Software\Wine` keys; the values and key descriptors Titania wrote stay, and so does the change log of a session
+  that was killed, as Lutris' Stop does; Titania reads the file and writes its own format back)
   and links `drive_c/users/<login>` to `steamuser`. DXVK, VKD3D-Proton and dxvk-nvapi from Lutris are off
   with any Proton (Titania brings its own); dgvoodoo2 and "d3d extras" are linked into `system32` when enabled.
 - winetricks (Lutris' own or the system's) runs with `WINE=<tool>/files/bin/wine`; most verbs need `cmd`,

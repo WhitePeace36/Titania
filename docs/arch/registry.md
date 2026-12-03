@@ -3,8 +3,12 @@
 ## Hives
 
 Two hives, `$PREFIX/system.reg` (HKLM, HKU) and `$PREFIX/user.reg` (HKCU), in a small text
-format (`TITANIA REGISTRY 1 <epoch>`; `[escaped\\path] filetime` key lines, `"name"=sz:/expand:/
-dword:/hex(type):` value lines). The tree lives in memory, keyed by lowercase UTF-16. The files are
+format (`TITANIA REGISTRY 1 <epoch>`; `[escaped\\path] filetime` key lines, `"name"=value` lines; strings in
+Wine's syntax, which Lutris reads: `"..."`, `str(2):"..."`, `str(7):"..."` with Wine's escapes, `\xhhhh` for non-ASCII;
+then `dword:`, `hex(type):`. The log keeps Titania's `sz:"..."`/`expand:"..."`; both, Wine's `hex:` and `@=`, are read). Key metadata
+is in Wine-style meta lines after the key line (`#sd=`, and `#titania-epoch=<epoch>` under the root key `[]`):
+Lutris rewrites `user.reg` in Wine's format before every launch, keeping those lines but dropping the header,
+so the epoch, and with it a log an unclean exit left behind, survives that. The tree lives in memory, keyed by lowercase UTF-16. The files are
 snapshots: every change goes at once into a change log next to them (`system.reg.log`, one text
 record per change, appended under `flock("<hive>.lock")`), and the other processes of the prefix
 apply the log's new records on their next registry call. A counter per hive in the mmapped
@@ -62,7 +66,7 @@ after each change and at unload.
 ## Security
 
 **Security** as Windows: a key's descriptor (`RegSetKeySecurity`, `SetSecurityInfo`, `RegCreateKeyEx`'s
-`SECURITY_ATTRIBUTES`) is stored with the key (`@sd` lines in the snapshot, `A` records in the log), shared by the
+`SECURITY_ATTRIBUTES`) is stored with the key (`#sd=` lines in the snapshot, `@sd ` in older files, `A` records in the log), shared by the
 prefix's processes; keys without one inherit their ancestors' DACL, else Windows' defaults (HKLM: Administrators and
 SYSTEM full, Users read; the user's hive: the user, SYSTEM and Administrators full, RESTRICTED read; `HKCU\Software\
 AppDataLow` labelled Low, no write up). The program's opens (`Reg*`, `NtOpenKey`/`NtCreateKey`, the subkey forms)

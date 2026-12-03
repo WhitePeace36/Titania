@@ -1386,6 +1386,7 @@ std::string reg_installed(const std::string &reg, const std::string &key, const 
                 std::string line = reg.substr(q, qe - q);
                 if (!strncasecmp(line.c_str(), fl.c_str(), fl.size())) installed = strtoul(line.c_str() + fl.size(), nullptr, 16) == 1;
                 if (!strncasecmp(line.c_str(), "\"Version\"=sz:\"", 14) && line.size() > 15) ver = line.substr(14, line.size() - 15);
+                else if (!strncasecmp(line.c_str(), "\"Version\"=\"", 11) && line.size() > 12) ver = line.substr(11, line.size() - 12);   /* Wine's syntax (snapshots since 2026-12) */
                 q = qe + 1;
             }
             return installed ? (ver.empty() ? "0" : ver) : "";
@@ -1414,7 +1415,7 @@ std::string reg_string(const std::string &reg, const std::string &key, const cha
     std::string want = "[";
     for (char c : key) { want += c; if (c == '\\') want += c; }
     want += "] ";
-    std::string vn = std::string("\"") + name + "\"=sz:\"";
+    std::string vn = std::string("\"") + name + "\"=\"", vo = std::string("\"") + name + "\"=sz:\"";   /* Wine's syntax, older snapshots' */
     for (size_t p = 0; p < reg.size();) {
         size_t e = reg.find('\n', p);
         if (e == std::string::npos) e = reg.size();
@@ -1422,8 +1423,9 @@ std::string reg_string(const std::string &reg, const std::string &key, const cha
             for (size_t q = e + 1; q < reg.size() && reg[q] != '[';) {
                 size_t qe = reg.find('\n', q);
                 if (qe == std::string::npos) qe = reg.size();
-                if (qe - q > vn.size() + 1 && !strncasecmp(reg.c_str() + q, vn.c_str(), vn.size()) && reg[qe - 1] == '"')
-                    return reg.substr(q + vn.size(), qe - 1 - q - vn.size());
+                for (const std::string *f : { &vn, &vo })
+                    if (qe - q > f->size() + 1 && !strncasecmp(reg.c_str() + q, f->c_str(), f->size()) && reg[qe - 1] == '"')
+                        return reg.substr(q + f->size(), qe - 1 - q - f->size());
                 q = qe + 1;
             }
             return "";
