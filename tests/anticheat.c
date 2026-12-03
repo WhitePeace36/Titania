@@ -203,6 +203,15 @@ static void cmd_winever(int on)
     const char *(__cdecl *f)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_version");
     if (on) CHECK(f && !strcmp(f(), "10.0 (Titania)"));
     else CHECK(!f && GetLastError() == ERROR_PROC_NOT_FOUND);
+    /* wine_get_build_id goes with it, one version (`wine --version`'s form) (bug: absent next to wine_get_version);
+     * wine_get_host_version (the Linux host) never */
+    const char *(__cdecl *bid)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_build_id");
+    if (on) CHECK(bid && !strcmp(bid(), "wine-10.0 (Titania)"));
+    else CHECK(!bid);
+    CHECK(!GetProcAddress(nt, "wine_get_host_version"));
+    CHECK(listed(nt, "wine_get_build_id") == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetProcAddress(nt, "wine_get_nothing") && GetLastError() == ERROR_PROC_NOT_FOUND);
     SetLastError(0xdeadbeef);
     CHECK(!GetProcAddress(k32, "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);   /* ntdll only */
     CHECK(!GetProcAddress(nt, "WINE_GET_VERSION"));                                               /* names are case-sensitive */

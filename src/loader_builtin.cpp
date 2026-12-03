@@ -219,12 +219,12 @@ static void *shlwapi_wrap_alias(const char *func)
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
-    /* wine_get_version only in EOS Easy Anti-Cheat's bootstrapper and the processes it starts (proton_ntdll.cpp,
+    /* wine_get_version (and _build_id) only in EOS Easy Anti-Cheat's bootstrapper and the processes it starts (proton_ntdll.cpp,
      * anticheat.cpp tt_anticheat_eos_process; DECISIONS 19, 33) */
-    if (!fn && !strcmp(lname, "ntdll") && !strcmp(func, "wine_get_version")) {
+    if (!fn && !strcmp(lname, "ntdll") && !strncmp(func, "wine_get_", 9)) {   /* _version, _build_id */
         extern bool tt_anticheat_eos_process(void);
-        extern void *tt_anticheat_wine_get_version(void);
-        if (tt_anticheat_eos_process()) fn = tt_anticheat_wine_get_version();
+        extern void *tt_anticheat_wine_export(const char *name);
+        if (tt_anticheat_eos_process()) fn = tt_anticheat_wine_export(func);
     }
     /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
      * which Titania keeps in the user32 group */

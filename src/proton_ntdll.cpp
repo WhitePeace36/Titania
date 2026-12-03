@@ -13,12 +13,14 @@
  * Anti-Cheat's bootstrapper and the processes it starts (TITANIA_EAC on, the default) does ntdll resolve it
  * (loader.cpp, anticheat.cpp tt_anticheat_eos_process), because Epic's EOS Easy Anti-Cheat bootstrapper/SDK take
  * their Linux/Proton runtime path only when it exists (maintainer decisions 19 and 33). The string says what it
- * is: "10.0 (Titania)". It is never listed in export directories.
+ * is: "10.0 (Titania)"; wine_get_build_id ("wine-10.0 (Titania)") goes with it. Neither is ever
+ * listed in export directories.
  */
 #include "titania.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <string.h>
 #include <unistd.h>
 #include <string>
 #include <strings.h>
@@ -276,8 +278,19 @@ static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_
     return ST_SUCCESS;
 }
 
-static WINAPI const char *tt_wine_get_version(void) { return "10.0 (Titania)"; }
-void *tt_anticheat_wine_get_version(void) { return (void *)tt_wine_get_version; }
+/* Wine's version functions, one version everywhere: wine_get_version "10.0 (Titania)", wine_get_build_id the form
+ * `wine --version` prints (packaging/steam/proton: "wine-10.0 (Titania)") (bug: only wine_get_version
+ * resolved; a program that found it got NULL for the build id). Not wine_get_host_version: it names the Linux host,
+ * and VKD3D-Proton looks it up (its behaviour stays as it was). */
+static CDECL const char *tt_wine_get_version(void) { return "10.0 (Titania)"; }
+static CDECL const char *tt_wine_get_build_id(void) { return "wine-10.0 (Titania)"; }
+/* the Wine version functions ntdll resolves in EOS Easy Anti-Cheat's processes only (loader_builtin.cpp) */
+void *tt_anticheat_wine_export(const char *name)
+{
+    if (!strcmp(name, "wine_get_version")) return (void *)tt_wine_get_version;
+    if (!strcmp(name, "wine_get_build_id")) return (void *)tt_wine_get_build_id;
+    return nullptr;
+}
 TT_EXPORTS("ntdll", proton_ntdll,
     TT_X(__wine_get_unix_env), TT_X(__wine_set_unix_env), TT_X(wine_nt_to_unix_file_name), TT_X(__wine_dbg_ftrace),
     TT_X(RtlUTF8ToUnicodeN), TT_X(RtlUnicodeToUTF8N), TT_X(NtQueryInformationToken), TT_X(NtOpenProcess),
