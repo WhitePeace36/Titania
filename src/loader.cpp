@@ -530,9 +530,16 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
     base_name_lower(dll, lname, sizeof lname, true);
     snprintf(key, sizeof key, "%s!%s", lname, func);
     uint16_t n = stub_arg_lookup(key);
-    if (n || strncmp(lname, "api-ms-", 7)) return n;
+    if (n || (strncmp(lname, "api-ms-", 7) && strncmp(lname, "ext-ms-", 7))) return n;
     static const char *const hosts[] = { "kernel32", "kernelbase", "ntdll", "advapi32", "user32" };   /* API sets */
     for (const char *h : hosts) { snprintf(key, sizeof key, "%s!%s", h, func); if ((n = stub_arg_lookup(key))) return n; }
+    /* any other host DLL of the name (api-ms-win-core-com: ole32, api-ms-win-devices-config: cfgmgr32, ...).
+     * Bug: only the five above were tried, so on i386 such stubs returned without popping their arguments */
+    size_t fl = strlen(func);
+    for (const auto &e : stub_args) {
+        const char *b = strchr(e.name, '!');
+        if (b && strlen(b + 1) == fl && !memcmp(b + 1, func, fl)) return e.bytes;
+    }
     return 0;
 }
 #endif

@@ -1,0 +1,5 @@
+; tests/ansicompat.c (i386): an import Titania resolves to a stub through an API set whose host DLL (ole32) is not
+; kernel32/kernelbase/ntdll/advapi32/user32; the stub must pop the 4 argument bytes Wine's ole32.spec gives
+LIBRARY api-ms-win-core-com-l1-1-0.dll
+EXPORTS
+CoEnableCallCancellation@4

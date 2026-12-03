@@ -180,6 +180,18 @@ int main(void)
     SetLastError(0);
     CHECK(op && !op("No Such Printer", &pr, NULL) && pr == NULL && GetLastError() == ERROR_INVALID_PRINTER_NAME);
 
+#ifdef STUBPOP
+    /* an import stub of an API set hosted by ole32 (tests/stubpop.def). Bug: only five host DLLs were searched for
+     * the stdcall argument bytes, so the stub returned without popping them (GameInputRedist.dll's
+     * CM_Open_Device_Interface_KeyW from api-ms-win-devices-config jumped to 1) */
+    {
+        void *esp0, *esp1;
+        __asm__ volatile("movl %%esp, %0" : "=r"(esp0));
+        for (int i = 0; i < 4; i++) CoEnableCallCancellation(NULL);
+        __asm__ volatile("movl %%esp, %0" : "=r"(esp1));
+        CHECK(esp0 == esp1);
+    }
+#endif
     DestroyWindow(w);
     if (fails) { printf("%d failure(s)\n", fails); return 1; }
     printf("ANSICOMPAT OK\n");
