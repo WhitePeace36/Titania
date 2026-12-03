@@ -36,9 +36,8 @@
 #include <unicode/ubidi.h>
 #include <unicode/ubrk.h>
 #include <unicode/ushape.h>
-#if __has_include(<harfbuzz/hb.h>)
-#include <harfbuzz/hb.h>
-#include <harfbuzz/hb-ot.h>
+#include "harfbuzz.h"
+#ifdef TT_HAVE_HARFBUZZ
 #define USP_HB 1
 #endif
 
@@ -712,51 +711,12 @@ WCHAR native_zero(int lang)
 /* ---- HarfBuzz, loaded at run time (the host may not have it for this architecture) */
 #ifdef USP_HB
 namespace {
-struct hb_api {
-    decltype(&hb_blob_create) blob_create;
-    decltype(&hb_face_create_for_tables) face_create_for_tables;
-    decltype(&hb_face_destroy) face_destroy;
-    decltype(&hb_face_set_upem) face_set_upem;
-    decltype(&hb_font_create) font_create;
-    decltype(&hb_font_destroy) font_destroy;
-    decltype(&hb_font_set_scale) font_set_scale;
-    decltype(&hb_font_get_glyph_h_advance) font_get_glyph_h_advance;
-    decltype(&hb_buffer_create) buffer_create;
-    decltype(&hb_buffer_destroy) buffer_destroy;
-    decltype(&hb_buffer_add_utf16) buffer_add_utf16;
-    decltype(&hb_buffer_set_direction) buffer_set_direction;
-    decltype(&hb_buffer_set_script) buffer_set_script;
-    decltype(&hb_buffer_set_language) buffer_set_language;
-    decltype(&hb_buffer_guess_segment_properties) buffer_guess_segment_properties;
-    decltype(&hb_buffer_get_glyph_infos) buffer_get_glyph_infos;
-    decltype(&hb_buffer_get_glyph_positions) buffer_get_glyph_positions;
-    decltype(&hb_buffer_set_cluster_level) buffer_set_cluster_level;
-    decltype(&hb_shape) shape;
-    decltype(&hb_ot_tag_to_script) ot_tag_to_script;
-    decltype(&hb_ot_tag_to_language) ot_tag_to_language;
-    decltype(&hb_ot_layout_get_glyph_class) ot_layout_get_glyph_class;
-};
-hb_api hb;
-bool hb_ok;
+const tt_hb_api *hbp;
 pthread_once_t hb_once = PTHREAD_ONCE_INIT;
-void hb_load()
-{
-    if (getenv("TITANIA_USP10_NO_HARFBUZZ")) return;   /* tests: the fallback shaper */
-    void *h = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!h) return;
-    /* hb_font_create has working OpenType font functions from HarfBuzz 2.0 on */
-    typedef hb_bool_t (*version_atleast_t)(unsigned, unsigned, unsigned);
-    version_atleast_t atleast = (version_atleast_t)dlsym(h, "hb_version_atleast");
-    if (!atleast || !atleast(2, 0, 0)) { dlclose(h); return; }
-#define HBF(f) if (!(*(void **)&hb.f = dlsym(h, "hb_" #f))) { dlclose(h); return; }
-    HBF(blob_create) HBF(face_create_for_tables) HBF(face_destroy) HBF(face_set_upem) HBF(font_create) HBF(font_destroy) HBF(font_set_scale)
-    HBF(font_get_glyph_h_advance) HBF(buffer_create) HBF(buffer_destroy) HBF(buffer_add_utf16) HBF(buffer_set_direction) HBF(buffer_set_script)
-    HBF(buffer_set_language) HBF(buffer_guess_segment_properties) HBF(buffer_get_glyph_infos) HBF(buffer_get_glyph_positions)
-    HBF(buffer_set_cluster_level) HBF(shape) HBF(ot_tag_to_script) HBF(ot_tag_to_language) HBF(ot_layout_get_glyph_class)
-#undef HBF
-    hb_ok = true;
-}
-bool have_hb() { pthread_once(&hb_once, hb_load); return hb_ok; }
+/* the shared loader (src/harfbuzz.cpp); TITANIA_USP10_NO_HARFBUZZ: tests of the fallback shaper */
+void hb_load() { if (!getenv("TITANIA_USP10_NO_HARFBUZZ")) hbp = tt_harfbuzz(); }
+bool have_hb() { pthread_once(&hb_once, hb_load); return hbp; }
+#define hb (*hbp)
 }
 #endif
 

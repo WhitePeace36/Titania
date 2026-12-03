@@ -67,14 +67,17 @@ $(error libpipewire-0.3 headers not found for $(ARCH): install PipeWire's develo
 endif
 endif
 CXXFLAGS += $(shell $(PKGLIBS) --cflags libpipewire-0.3)
-# HarfBuzz shapes complex scripts for DirectWrite and Uniscribe (loaded with dlopen; without it at run
-# time they use the cmap): its headers are required for x86_64 so a build cannot silently lose the
-# shaper; optional for i386 (lib32-harfbuzz)
-ifeq ($(ARCH),x86_64)
+# HarfBuzz shapes complex scripts for DirectWrite and Uniscribe (src/harfbuzz.h; loaded with dlopen,
+# without it at run time they use the cmap). The code uses the headers exactly when pkg-config finds them
+# (TT_HAVE_HARFBUZZ and pkg-config's include directory), so the check and the build cannot disagree. The
+# headers are the same for both architectures: i386 asks the host's pkg-config and dlopens lib32-harfbuzz.
+# Required for x86_64 so a build cannot silently lose the shaper; optional for i386 (cmap shaper only).
+HB_INC := $(filter %/harfbuzz,$(shell pkg-config --cflags-only-I harfbuzz 2>/dev/null))
+ifneq ($(HB_INC),)
+CXXFLAGS += -DTT_HAVE_HARFBUZZ $(HB_INC)
+else ifeq ($(ARCH),x86_64)
 ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
-ifneq ($(shell pkg-config --exists harfbuzz && echo y),y)
 $(error harfbuzz headers not found: install HarfBuzz's development files (Arch: harfbuzz; Debian/Ubuntu: libharfbuzz-dev; Fedora: harfbuzz-devel))
-endif
 endif
 endif
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
