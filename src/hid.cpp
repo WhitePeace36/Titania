@@ -121,6 +121,7 @@ struct Parser {
         cur.units_exp = keep.units_exp; cur.bit_size = keep.bit_size; cur.report_id = keep.report_id;
         cur.report_count = keep.report_count;
         cur.link_collection = keep.link_collection; cur.link_usage_page = keep.link_usage_page; cur.link_usage = keep.link_usage;
+        memcpy(cur.unknown_tokens, keep.unknown_tokens, sizeof cur.unknown_tokens);
         nus = 0;
         memset(upage, 0, sizeof upage); memset(umin, 0, sizeof umin); memset(umax, 0, sizeof umax);
     }
@@ -129,6 +130,19 @@ struct Parser {
         d.usage_page = s.usage_page; d.logical_min = s.logical_min; d.logical_max = s.logical_max;
         d.physical_min = s.physical_min; d.physical_max = s.physical_max; d.units = s.units; d.units_exp = s.units_exp;
         d.bit_size = s.bit_size; d.report_id = s.report_id; d.report_count = s.report_count;
+        memcpy(d.unknown_tokens, s.unknown_tokens, sizeof d.unknown_tokens);
+    }
+    /* reserved global items (tags 0xC-0xF) are kept as HIDP_UNKNOWN_TOKENs { prefix, -, data }, at
+     * most four; a later item with the same tag replaces the earlier one */
+    void unknown_global(uint8_t prefix, uint32_t v)
+    {
+        for (unsigned i = 0; i < 4; i++) {
+            ULONG &tok = cur.unknown_tokens[i * 2];
+            if (tok && (uint8_t)tok != prefix) continue;
+            tok = prefix;
+            cur.unknown_tokens[i * 2 + 1] = v;
+            return;
+        }
     }
     void usage(USAGE page, USAGE u)
     {
@@ -267,6 +281,7 @@ struct Parser {
                 case 0x9: cur.report_count = (USHORT)v; break;
                 case 0xA: gstack.push_back(cur); break;
                 case 0xB: if (gstack.empty()) bad = true; else { copy_globals(cur, gstack.back()); gstack.pop_back(); } break;
+                default: unknown_global((uint8_t)(b & 0xFC), v); break;
                 }
             } else if (type == 2) {
                 USAGE page = size == 4 ? (USAGE)(v >> 16) : 0;
@@ -874,6 +889,193 @@ static WINAPI NTSTATUS tt_HidP_UsageListDifference(USAGE *prev, USAGE *cur, USAG
     return HIDP_SUCCESS;
 }
 
+#pragma pack(push, 4)   /* hidpi.h: pshpack4.h (the pointer is at offset 4 on x64 too) */
+struct HIDP_UNKNOWN_TOKEN { UCHAR Token, Reserved[3]; ULONG BitField; };
+struct HIDP_EXTENDED_ATTRIBUTES { UCHAR NumGlobalUnknowns, Reserved[3]; HIDP_UNKNOWN_TOKEN *GlobalUnknowns; ULONG Data[1]; };
+#pragma pack(pop)
+static_assert(offsetof(HIDP_EXTENDED_ATTRIBUTES, Data) == 4 + sizeof(void *), "hidpi.h layout");
+
+/* the reserved global items (Report Descriptor tags 0xC-0xF) in effect for the main item that holds
+ * the data index; the tokens are copied behind the header */
+static WINAPI NTSTATUS tt_HidP_GetExtendedAttributes(int type, USHORT index, void *pd, HIDP_EXTENDED_ATTRIBUTES *a, ULONG *len)
+{
+    ValueCaps *c, *e;
+    NTSTATUS st = caps_range(pd, type, 0, &c, &e);
+    if (st != HIDP_SUCCESS) return st;
+    for (; c != e; c++)
+        if (caps_used(c) && index >= c->data_index_min && index <= c->data_index_max) break;
+    if (c == e) return HIDP_DATA_INDEX_NOT_FOUND;
+    const ULONG head = offsetof(HIDP_EXTENDED_ATTRIBUTES, Data);
+    if (!len || *len < head) return HIDP_BUFFER_TOO_SMALL;
+    unsigned n = 0;
+    while (n < 4 && c->unknown_tokens[n * 2]) n++;
+    unsigned fit = std::min<unsigned>(n, (*len - head) / sizeof(HIDP_UNKNOWN_TOKEN));
+    memset(a, 0, head);
+    a->NumGlobalUnknowns = (UCHAR)n;
+    HIDP_UNKNOWN_TOKEN *tokens = (HIDP_UNKNOWN_TOKEN *)((char *)a + head);
+    memcpy((char *)a + offsetof(HIDP_EXTENDED_ATTRIBUTES, GlobalUnknowns), &tokens, sizeof tokens);   /* unaligned on x64 */
+    for (unsigned i = 0; i < fit; i++) {
+        HIDP_UNKNOWN_TOKEN t = { (UCHAR)c->unknown_tokens[i * 2], {}, c->unknown_tokens[i * 2 + 1] };
+        memcpy(&tokens[i], &t, sizeof t);
+    }
+    return fit < n ? HIDP_BUFFER_TOO_SMALL : HIDP_SUCCESS;
+}
+
+/* ---- HID keyboard usages to i8042 scan codes (set 1), the way kbdhid feeds kbdclass ---- */
+
+namespace {
+
+constexpr NTSTATUS HIDP_I8042_TRANS_UNKNOWN = (NTSTATUS)0xC0110009;
+enum : uint16_t { SC_E0 = 0x100, SC_NAV = 0x200, SC_SLASH = 0x400, SC_MAKE_ONLY = 0x800 };
+
+/* keyboard page 0x00-0xE7: set-1 make code, SC_E0 = 0xE0 prefix; 0 = no translation */
+const uint16_t kbd_scan[0xE8] = {
+    /* 00 */ 0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
+    /* 10 */ 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, 0x02, 0x03,
+    /* 20 */ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A,
+    /* 30 */ 0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40,
+    /* 40 */ 0x41, 0x42, 0x43, 0x44, 0x57, 0x58, SC_E0 | 0x37, 0x46, 0x45 /* Pause */,
+             SC_NAV | 0x52, SC_NAV | 0x47, SC_NAV | 0x49, SC_NAV | 0x53, SC_NAV | 0x4F, SC_NAV | 0x51, SC_NAV | 0x4D,
+    /* 50 */ SC_NAV | 0x4B, SC_NAV | 0x50, SC_NAV | 0x48, 0x45, SC_SLASH | 0x35, 0x37, 0x4A, 0x4E,
+             SC_E0 | 0x1C, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47,
+    /* 60 */ 0x48, 0x49, 0x52, 0x53, 0x56, SC_E0 | 0x5D, SC_E0 | 0x5E, 0x59, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B,
+    /* 70 */ 0x6C, 0x6D, 0x6E, 0x76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, SC_E0 | 0x20,
+    /* 80 */ SC_E0 | 0x30, SC_E0 | 0x2E, 0, 0, 0, 0x7E, 0, 0x73, 0x70, 0x7D, 0x79, 0x7B, 0x5C, 0, 0, 0,
+    /* 90 */ SC_MAKE_ONLY | 0xF2, SC_MAKE_ONLY | 0xF1, 0x78, 0x77, 0x76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    /* A0 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    /* B0 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    /* C0 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    /* D0 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    /* E0 */ 0x1D, 0x2A, 0x38, SC_E0 | 0x5B, SC_E0 | 0x1D, 0x36, SC_E0 | 0x38, SC_E0 | 0x5C,
+};
+/* consumer page usages with a scan code (Microsoft's keyboard scan code specification) */
+const struct { USAGE usage; uint8_t scan; } consumer_scan[] = {
+    { 0xB5, 0x19 }, { 0xB6, 0x10 }, { 0xB7, 0x24 }, { 0xCD, 0x22 }, { 0xE2, 0x20 }, { 0xE9, 0x30 }, { 0xEA, 0x2E },
+    { 0x183, 0x6D }, { 0x18A, 0x6C }, { 0x192, 0x21 }, { 0x194, 0x6B }, { 0x221, 0x65 }, { 0x223, 0x32 },
+    { 0x224, 0x6A }, { 0x225, 0x69 }, { 0x226, 0x68 }, { 0x227, 0x67 }, { 0x22A, 0x66 },
+};
+
+enum : ULONG { MOD_LCTRL = 0x01, MOD_LSHIFT = 0x02, MOD_LALT = 0x04, MOD_RCTRL = 0x10, MOD_RSHIFT = 0x20,
+               MOD_RALT = 0x40, MOD_CAPS = 0x100, MOD_SCROLL = 0x200, MOD_NUM = 0x400 };
+typedef BOOLEAN (WINAPI *InsertScanCodes)(void *ctx, char *codes, ULONG len);
+
+/* hidpi.h gives the callback no calling convention: on i386 keep esp across the call so a cdecl
+ * callback works as well as a stdcall one */
+BOOLEAN insert_codes(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
+{
+#if defined(__i386__)
+    struct { InsertScanCodes fn; void *ctx; uint8_t *codes; ULONG n; } a = { fn, ctx, codes, n };
+    ULONG r;
+    __asm__ volatile("movl %%esp, %%esi\n\t"
+                     "pushl 12(%1)\n\tpushl 8(%1)\n\tpushl 4(%1)\n\t"
+                     "call *(%1)\n\t"
+                     "movl %%esi, %%esp"
+                     : "=a"(r) : "D"(&a) : "esi", "ecx", "edx", "memory", "cc");
+    return (BOOLEAN)r;
+#else
+    return fn(ctx, (char *)codes, n);
+#endif
+}
+
+/* the scan code sequence of one usage change; updates the modifier state. 0 bytes: nothing to send */
+NTSTATUS translate_usage(USAGE page, USAGE u, bool make, ULONG *mods, uint8_t *out, ULONG *n)
+{
+    *n = 0;
+    auto put = [&](uint16_t code, bool brk) {
+        if (code & SC_E0) out[(*n)++] = 0xE0;
+        out[(*n)++] = (uint8_t)((code & 0xFF) | (brk ? 0x80 : 0));
+    };
+    if (page == 0x0C) {
+        for (auto &m : consumer_scan)
+            if (m.usage == u) { put(SC_E0 | m.scan, !make); return HIDP_SUCCESS; }
+        return HIDP_I8042_TRANS_UNKNOWN;
+    }
+    if (page != 0x07 || u >= 0xE8 || !kbd_scan[u]) return HIDP_I8042_TRANS_UNKNOWN;
+    uint16_t code = kbd_scan[u];
+    ULONG m = *mods;
+    bool shift = m & (MOD_LSHIFT | MOD_RSHIFT), ctrl = m & (MOD_LCTRL | MOD_RCTRL), alt = m & (MOD_LALT | MOD_RALT);
+    if (u >= 0xE0) {   /* modifiers */
+        if (make) *mods |= 1u << (u - 0xE0); else *mods &= ~(1u << (u - 0xE0));
+        put(code, !make);
+        return HIDP_SUCCESS;
+    }
+    switch (u) {
+    case 0x39: case 0x47: case 0x53:   /* Caps, Scroll and Num Lock toggle on make */
+        if (make) *mods ^= u == 0x39 ? MOD_CAPS : u == 0x47 ? MOD_SCROLL : MOD_NUM;
+        put(code, !make);
+        return HIDP_SUCCESS;
+    case 0x46:   /* Print Screen: SysRq with Alt, no fake shift with Ctrl or Shift */
+        if (alt) put(0x54, !make);
+        else if (ctrl || shift) put(SC_E0 | 0x37, !make);
+        else if (make) { put(SC_E0 | 0x2A, false); put(SC_E0 | 0x37, false); }
+        else { put(SC_E0 | 0x37, true); put(SC_E0 | 0x2A, true); }
+        return HIDP_SUCCESS;
+    case 0x48:   /* Pause: make only; Break with Ctrl */
+        if (!make) return HIDP_SUCCESS;
+        if (ctrl) { put(SC_E0 | 0x46, false); put(SC_E0 | 0x46, true); }
+        else { static const uint8_t pause[6] = { 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5 }; memcpy(out, pause, 6); *n = 6; }
+        return HIDP_SUCCESS;
+    }
+    if (code & SC_MAKE_ONLY) {
+        if (make) put(code & 0xFF, false);
+        return HIDP_SUCCESS;
+    }
+    if (code & (SC_NAV | SC_SLASH)) {
+        /* the extended navigation keys and keypad '/': an i8042 keyboard wraps them in fake shift
+         * presses (released while Shift is down; navigation keys: pressed while Num Lock is on) */
+        bool nav = code & SC_NAV;
+        code = (uint16_t)(SC_E0 | (code & 0xFF));
+        if (shift) {
+            if (make) {
+                if (m & MOD_LSHIFT) put(SC_E0 | 0x2A, true);
+                if (m & MOD_RSHIFT) put(SC_E0 | 0x36, true);
+                put(code, false);
+            } else {
+                put(code, true);
+                if (m & MOD_LSHIFT) put(SC_E0 | 0x2A, false);
+                if (m & MOD_RSHIFT) put(SC_E0 | 0x36, false);
+            }
+            return HIDP_SUCCESS;
+        }
+        if (nav && (m & MOD_NUM)) {
+            if (make) { put(SC_E0 | 0x2A, false); put(code, false); }
+            else { put(code, true); put(SC_E0 | 0x2A, true); }
+            return HIDP_SUCCESS;
+        }
+    }
+    put(code, !make);
+    return HIDP_SUCCESS;
+}
+
+}   /* namespace */
+
+/* each usage up to the list's end or a zero; KeyAction: HidP_Keyboard_Break 0, HidP_Keyboard_Make 1 */
+template <typename Get>
+static NTSTATUS translate_list(ULONG len, int action, ULONG *mods, InsertScanCodes fn, void *ctx, Get get)
+{
+    for (ULONG i = 0; i < len; i++) {
+        USAGE page, u;
+        get(i, &page, &u);
+        if (!u) break;
+        uint8_t codes[16];
+        ULONG n;
+        NTSTATUS st = translate_usage(page, u, action == 1, mods, codes, &n);
+        if (st != HIDP_SUCCESS) return st;
+        if (n && !insert_codes(fn, ctx, codes, n)) break;   /* the callback could not take them: stop */
+    }
+    return HIDP_SUCCESS;
+}
+static WINAPI NTSTATUS tt_HidP_TranslateUsagesToI8042ScanCodes(USAGE *list, ULONG len, int action, ULONG *mods,
+                                                               InsertScanCodes fn, void *ctx)
+{
+    return translate_list(len, action, mods, fn, ctx, [list](ULONG i, USAGE *page, USAGE *u) { *page = 0x07; *u = list[i]; });
+}
+static WINAPI NTSTATUS tt_HidP_TranslateUsageAndPagesToI8042ScanCodes(USAGE_AND_PAGE *list, ULONG len, int action,
+                                                                      ULONG *mods, InsertScanCodes fn, void *ctx)
+{
+    return translate_list(len, action, mods, fn, ctx, [list](ULONG i, USAGE *page, USAGE *u) { *page = list[i].UsagePage; *u = list[i].Usage; });
+}
+
 /* ================================================================== devices (sysfs) */
 
 static pthread_mutex_t devs_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1249,7 +1451,10 @@ enum : DWORD {
     IOCTL_HID_GET_HARDWARE_ID = HID_CODE(103, 2), IOCTL_HID_GET_INPUT_REPORT = HID_CODE(104, 2),
     IOCTL_HID_GET_MANUFACTURER_STRING = HID_CODE(110, 2), IOCTL_HID_GET_PRODUCT_STRING = HID_CODE(111, 2),
     IOCTL_HID_GET_SERIALNUMBER_STRING = HID_CODE(112, 2), IOCTL_HID_GET_INDEXED_STRING = HID_CODE(120, 2),
+    IOCTL_HID_GET_DRIVER_CONFIG = HID_CODE(100, 0), IOCTL_HID_SET_DRIVER_CONFIG = HID_CODE(101, 0),
+    IOCTL_HID_GET_MS_GENRE_DESCRIPTOR = HID_CODE(121, 2),
 };
+struct HID_DRIVER_CONFIG { ULONG Size, RingBufferSize; };
 
 static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
 {
@@ -1303,6 +1508,20 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         pthread_mutex_unlock(&h->m);
         return TRUE;
     }
+    case IOCTL_HID_GET_DRIVER_CONFIG: {   /* the handle's input report queue, as HidD_GetNumInputBuffers */
+        if (!out || out_len < sizeof(HID_DRIVER_CONFIG)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        HID_DRIVER_CONFIG cfg = { sizeof cfg, 0 };
+        pthread_mutex_lock(&h->m); cfg.RingBufferSize = h->nbuf; pthread_mutex_unlock(&h->m);
+        memcpy(out, &cfg, sizeof cfg);
+        *ret = sizeof cfg;
+        return TRUE;
+    }
+    case IOCTL_HID_SET_DRIVER_CONFIG: {
+        HID_DRIVER_CONFIG cfg;
+        if (!in || in_len < sizeof cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&cfg, in, sizeof cfg);
+        return hid_ioctl(h, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &cfg.RingBufferSize, 4, NULL, 0, ret);
+    }
     case IOCTL_HID_FLUSH_QUEUE:
         pthread_mutex_lock(&h->m); h->count = 0; h->head = 0; pthread_mutex_unlock(&h->m);
         return TRUE;
@@ -1334,8 +1553,8 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         return TRUE;
     }
     case IOCTL_HID_GET_INDEXED_STRING: case IOCTL_GET_PHYSICAL_DESCRIPTOR: case IOCTL_HID_GET_HARDWARE_ID:
-    case IOCTL_HID_SET_POLL_FREQUENCY_MSEC:
-        /* hidraw has no access to USB string descriptors or physical descriptors */
+    case IOCTL_HID_SET_POLL_FREQUENCY_MSEC: case IOCTL_HID_GET_MS_GENRE_DESCRIPTOR:
+        /* hidraw has no access to USB string, physical or Microsoft OS descriptors */
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
     }
@@ -1414,6 +1633,30 @@ static WINAPI BOOLEAN tt_HidD_GetPhysicalDescriptor(HANDLE f, void *b, ULONG n) 
 static WINAPI BOOLEAN tt_HidD_GetNumInputBuffers(HANDLE f, ULONG *n) { return hidd_ioctl(f, IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS, NULL, 0, n, 4); }
 static WINAPI BOOLEAN tt_HidD_SetNumInputBuffers(HANDLE f, ULONG n) { return hidd_ioctl(f, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &n, 4, NULL, 0); }
 static WINAPI BOOLEAN tt_HidD_FlushQueue(HANDLE f) { return hidd_ioctl(f, IOCTL_HID_FLUSH_QUEUE, NULL, 0, NULL, 0); }
+static WINAPI BOOLEAN tt_HidD_GetMsGenreDescriptor(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_MS_GENRE_DESCRIPTOR, NULL, 0, b, n); }
+/* HIDD_CONFIGURATION is { cookie, HID_DRIVER_CONFIG }: hidclass sees the part after the cookie */
+struct HIDD_CONFIGURATION { void *cookie; HID_DRIVER_CONFIG cfg; };
+static WINAPI BOOLEAN tt_HidD_GetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
+{
+    if (n != sizeof *c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!hidd_ioctl(f, IOCTL_HID_GET_DRIVER_CONFIG, NULL, 0, &c->cfg, sizeof c->cfg)) return FALSE;
+    c->cookie = (void *)&tt_HidD_GetConfiguration;   /* hid.dll's mark: Set takes only what Get filled */
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_HidD_SetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
+{
+    if (n != sizeof *c || c->cookie != (void *)&tt_HidD_GetConfiguration || c->cfg.Size != sizeof c->cfg) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return hidd_ioctl(f, IOCTL_HID_SET_DRIVER_CONFIG, &c->cfg, sizeof c->cfg, NULL, 0);
+}
+/* hid.dll's self-test: copies "Hello\n" (truncated, always terminated) and returns its size */
+static WINAPI ULONG tt_HidD_Hello(char *b, ULONG n)
+{
+    static const char hello[] = "Hello\n";
+    if (b && n) { memcpy(b, hello, std::min<ULONG>(n, sizeof hello)); b[std::min<ULONG>(n, sizeof hello) - 1] = 0; }
+    return sizeof hello;
+}
 
 TT_EXPORTS("hid", hid,
     TT_X(HidD_GetHidGuid), TT_X(HidD_GetAttributes), TT_X(HidD_GetPreparsedData), TT_X(HidD_FreePreparsedData),
@@ -1426,4 +1669,6 @@ TT_EXPORTS("hid", hid,
     TT_X(HidP_GetScaledUsageValue), TT_X(HidP_GetUsageValueArray), TT_X(HidP_SetUsageValue),
     TT_X(HidP_SetScaledUsageValue), TT_X(HidP_SetUsageValueArray), TT_X(HidP_GetUsages), TT_X(HidP_GetUsagesEx),
     TT_X(HidP_SetUsages), TT_X(HidP_UnsetUsages), TT_X(HidP_MaxUsageListLength), TT_X(HidP_MaxDataListLength),
-    TT_X(HidP_InitializeReportForID), TT_X(HidP_GetData), TT_X(HidP_SetData), TT_X(HidP_UsageListDifference))
+    TT_X(HidP_InitializeReportForID), TT_X(HidP_GetData), TT_X(HidP_SetData), TT_X(HidP_UsageListDifference),
+    TT_X(HidP_GetExtendedAttributes), TT_X(HidP_TranslateUsagesToI8042ScanCodes), TT_X(HidP_TranslateUsageAndPagesToI8042ScanCodes),
+    TT_X(HidD_GetConfiguration), TT_X(HidD_SetConfiguration), TT_X(HidD_GetMsGenreDescriptor), TT_X(HidD_Hello))

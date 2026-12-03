@@ -485,6 +485,59 @@ static void test_hidd(void)
     CHECK(!HidD_SetNumInputBuffers(h, 513) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!HidD_GetNumInputBuffers(file, &nb) && GetLastError() == ERROR_INVALID_FUNCTION);
+
+    /* HidD_GetConfiguration / HidD_SetConfiguration: { cookie, HID_DRIVER_CONFIG }, the input queue length */
+    HMODULE hid = GetModuleHandleA("hid.dll");
+    BOOLEAN (WINAPI *pGetConfiguration)(HANDLE, HIDD_CONFIGURATION *, ULONG) = (void *)GetProcAddress(hid, "HidD_GetConfiguration");
+    BOOLEAN (WINAPI *pSetConfiguration)(HANDLE, HIDD_CONFIGURATION *, ULONG) = (void *)GetProcAddress(hid, "HidD_SetConfiguration");
+    BOOLEAN (WINAPI *pGetMsGenreDescriptor)(HANDLE, void *, ULONG) = (void *)GetProcAddress(hid, "HidD_GetMsGenreDescriptor");
+    ULONG (WINAPI *pHello)(char *, ULONG) = (void *)GetProcAddress(hid, "HidD_Hello");
+    CHECK(pGetConfiguration && pSetConfiguration && pGetMsGenreDescriptor && pHello);
+    HIDD_CONFIGURATION cfg;
+    memset(&cfg, 0xcc, sizeof cfg);
+    CHECK(pGetConfiguration(h, &cfg, sizeof cfg) && cfg.size == 8 && cfg.RingBufferSize == 64);
+    cfg.RingBufferSize = 16;
+    CHECK(pSetConfiguration(h, &cfg, sizeof cfg) && HidD_GetNumInputBuffers(h, &nb) && nb == 16);
+    cfg.RingBufferSize = 1;
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetConfiguration(h, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_PARAMETER && HidD_GetNumInputBuffers(h, &nb) && nb == 16);
+    SetLastError(0xdeadbeef);
+    CHECK(!pGetConfiguration(h, &cfg, sizeof cfg - 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetConfiguration(h, &cfg, sizeof cfg + 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* only what HidD_GetConfiguration filled: a structure without its cookie, or with a wrong driver config size, is refused */
+    HIDD_CONFIGURATION raw = { NULL, 8, 32 };
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetConfiguration(h, &raw, sizeof raw) && GetLastError() == ERROR_INVALID_PARAMETER && HidD_GetNumInputBuffers(h, &nb) && nb == 16);
+    CHECK(pGetConfiguration(h, &cfg, sizeof cfg) && cfg.cookie != NULL);
+    cfg.size = 4; cfg.RingBufferSize = 32;
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetConfiguration(h, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_PARAMETER && HidD_GetNumInputBuffers(h, &nb) && nb == 16);
+    cfg.size = 8;
+    CHECK(pSetConfiguration(h, &cfg, sizeof cfg) && HidD_GetNumInputBuffers(h, &nb) && nb == 32);
+    CHECK(HidD_SetNumInputBuffers(h, 16));
+    SetLastError(0xdeadbeef);
+    CHECK(!pGetConfiguration(file, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_FUNCTION);
+    SetLastError(0xdeadbeef);
+    CHECK(!pGetConfiguration(INVALID_HANDLE_VALUE, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_HANDLE);
+    HID_DRIVER_CONFIG dc;
+    CHECK(DeviceIoControl(h, IOCTL_HID_GET_DRIVER_CONFIG, NULL, 0, &dc, sizeof dc, &n, NULL) && n == sizeof dc && dc.RingBufferSize == 16);
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(h, IOCTL_HID_GET_DRIVER_CONFIG, NULL, 0, &dc, 4, &n, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+
+    /* HidD_GetMsGenreDescriptor: hidraw cannot reach Microsoft OS descriptors */
+    SetLastError(0xdeadbeef);
+    CHECK(!pGetMsGenreDescriptor(h, s, sizeof s) && GetLastError() == ERROR_NOT_SUPPORTED);
+    SetLastError(0xdeadbeef);
+    CHECK(!pGetMsGenreDescriptor(file, s, sizeof s) && GetLastError() == ERROR_INVALID_FUNCTION);
+
+    /* HidD_Hello: "Hello\n" with its NUL, truncated and terminated in a short buffer */
+    char hb[16];
+    memset(hb, 'x', sizeof hb);
+    CHECK(pHello(hb, sizeof hb) == 7 && !strcmp(hb, "Hello\n") && hb[7] == 'x');
+    memset(hb, 'x', sizeof hb);
+    CHECK(pHello(hb, 3) == 7 && !strcmp(hb, "He") && hb[3] == 'x');
+    CHECK(pHello(NULL, 0) == 7);
     CloseHandle(h);
     CloseHandle(file);
 }
@@ -763,7 +816,126 @@ static void test_hidp(void)
     CHECK(HidP_UsageListDifference(prev, cur, brk, mk, 4) == HIDP_STATUS_SUCCESS);
     CHECK(brk[0] == 1 && brk[1] == 3 && brk[2] == 0 && mk[0] == 4 && mk[1] == 0);
     CHECK(HidP_UsageListDifference(prev, prev, brk, mk, 4) == HIDP_STATUS_SUCCESS && brk[0] == 0 && mk[0] == 0);
+
+    /* HidP_GetExtendedAttributes: the vendor feature value (data index 0) follows the reserved global item
+     * 0xC (C5 2A); the input items before it have none */
+    struct { HIDP_EXTENDED_ATTRIBUTES a; HIDP_UNKNOWN_TOKEN more[4]; } ext;
+    ULONG el = sizeof ext;
+    memset(&ext, 0xcc, sizeof ext);
+    CHECK(HidP_GetExtendedAttributes(HidP_Feature, 0, pp, &ext.a, &el) == HIDP_STATUS_SUCCESS);
+    CHECK(ext.a.NumGlobalUnknowns == 1 && ext.a.GlobalUnknowns == (HIDP_UNKNOWN_TOKEN *)ext.a.Data);   /* pack(4): Data at 4 + pointer */
+    CHECK(ext.a.GlobalUnknowns[0].Token == 0xC4 && ext.a.GlobalUnknowns[0].BitField == 0x2A);
+    el = sizeof ext;
+    CHECK(HidP_GetExtendedAttributes(HidP_Input, 8, pp, &ext.a, &el) == HIDP_STATUS_SUCCESS && ext.a.NumGlobalUnknowns == 0);
+    el = sizeof ext;
+    CHECK(HidP_GetExtendedAttributes(HidP_Input, 11, pp, &ext.a, &el) == HIDP_STATUS_DATA_INDEX_NOT_FOUND);
+    CHECK(HidP_GetExtendedAttributes(HidP_Feature, 1, pp, &ext.a, &el) == HIDP_STATUS_DATA_INDEX_NOT_FOUND);
+    CHECK(HidP_GetExtendedAttributes(3, 0, pp, &ext.a, &el) == HIDP_STATUS_INVALID_REPORT_TYPE);
+    CHECK(HidP_GetExtendedAttributes(HidP_Feature, 0, (PHIDP_PREPARSED_DATA)junk, &ext.a, &el) == HIDP_STATUS_INVALID_PREPARSED_DATA);
+    el = offsetof(HIDP_EXTENDED_ATTRIBUTES, Data);   /* the header only: the token does not fit */
+    CHECK(HidP_GetExtendedAttributes(HidP_Feature, 0, pp, &ext.a, &el) == HIDP_STATUS_BUFFER_TOO_SMALL && ext.a.NumGlobalUnknowns == 1);
+    el = 2;
+    CHECK(HidP_GetExtendedAttributes(HidP_Feature, 0, pp, &ext.a, &el) == HIDP_STATUS_BUFFER_TOO_SMALL);
     HidD_FreePreparsedData(pp);
+}
+
+/* ------------------------------------------------------------------ HidP_Translate*ToI8042ScanCodes */
+
+static BYTE scan[64];
+static ULONG nscan, ncalls;
+static void *scan_ctx;
+static BOOLEAN insert_cdecl(PVOID ctx, PCHAR codes, ULONG len)
+{
+    scan_ctx = ctx;
+    for (ULONG i = 0; i < len && nscan < sizeof scan; i++) scan[nscan++] = (BYTE)codes[i];
+    ncalls++;
+    return TRUE;
+}
+static BOOLEAN WINAPI insert_stdcall(PVOID ctx, PCHAR codes, ULONG len) { return insert_cdecl(ctx, codes, len); }
+static BOOLEAN insert_refuse(PVOID ctx, PCHAR codes, ULONG len) { insert_cdecl(ctx, codes, len); return FALSE; }
+
+/* translates one usage; 1 when the scan codes are the expected ones */
+static int xlate(USAGE u, HIDP_KEYBOARD_DIRECTION dir, HIDP_KEYBOARD_MODIFIER_STATE *m, const char *want_hex)
+{
+    BYTE want[32]; ULONG nw = 0;
+    for (const char *p = want_hex; *p; ) {
+        if (*p == ' ') { p++; continue; }
+        unsigned v; sscanf(p, "%2x", &v); want[nw++] = (BYTE)v; p += 2;
+    }
+    nscan = 0;
+    USAGE list[2] = { u, 0 };
+    if (HidP_TranslateUsagesToI8042ScanCodes(list, 2, dir, m, insert_cdecl, &nscan) != HIDP_STATUS_SUCCESS) return 0;
+    return nscan == nw && !memcmp(scan, want, nw);
+}
+
+static void test_i8042(void)
+{
+    HIDP_KEYBOARD_MODIFIER_STATE m = { .ul = 0 };
+    const HIDP_KEYBOARD_DIRECTION MAKE = HidP_Keyboard_Make, BRK = HidP_Keyboard_Break;
+    /* plain and extended keys: break = make | 0x80 */
+    CHECK(xlate(0x04, MAKE, &m, "1e") && xlate(0x04, BRK, &m, "9e"));                 /* A */
+    CHECK(xlate(0x28, MAKE, &m, "1c") && xlate(0x58, MAKE, &m, "e01c") && xlate(0x58, BRK, &m, "e09c"));   /* Enter, keypad Enter */
+    CHECK(xlate(0x45, MAKE, &m, "58") && xlate(0x65, MAKE, &m, "e05d") && xlate(0x64, MAKE, &m, "56"));
+    CHECK(xlate(0x7f, MAKE, &m, "e020") && xlate(0x87, MAKE, &m, "73"));              /* Mute, International1 */
+    CHECK(xlate(0x90, MAKE, &m, "f2") && xlate(0x90, BRK, &m, ""));                    /* LANG1: make only */
+    CHECK(scan_ctx == &nscan);
+    /* modifiers set and clear their bits */
+    CHECK(xlate(0xE1, MAKE, &m, "2a") && m.LeftShift && m.ul == 0x02);
+    CHECK(xlate(0xE7, MAKE, &m, "e05c") && m.RigthGUI);
+    CHECK(xlate(0xE7, BRK, &m, "e0dc") && !m.RigthGUI);
+    CHECK(xlate(0xE6, MAKE, &m, "e038") && m.RightAlt && xlate(0xE6, BRK, &m, "e0b8") && !m.RightAlt);
+    /* navigation keys with Shift down: the fake shift is released around them */
+    CHECK(xlate(0x52, MAKE, &m, "e0aa e048") && xlate(0x52, BRK, &m, "e0c8 e02a"));    /* Up */
+    CHECK(xlate(0x54, MAKE, &m, "e0aa e035") && xlate(0x54, BRK, &m, "e0b5 e02a"));    /* keypad / */
+    CHECK(xlate(0x46, MAKE, &m, "e037") && xlate(0x46, BRK, &m, "e0b7"));              /* Print Screen with Shift */
+    CHECK(xlate(0xE1, BRK, &m, "aa") && m.ul == 0);
+    CHECK(xlate(0x52, MAKE, &m, "e048") && xlate(0x52, BRK, &m, "e0c8"));
+    CHECK(xlate(0x54, MAKE, &m, "e035"));
+    /* Num Lock toggles on make; navigation keys then come with a fake shift press */
+    CHECK(xlate(0x53, MAKE, &m, "45") && m.NumLock && xlate(0x53, BRK, &m, "c5") && m.NumLock);
+    CHECK(xlate(0x4A, MAKE, &m, "e02a e047") && xlate(0x4A, BRK, &m, "e0c7 e0aa"));    /* Home */
+    CHECK(xlate(0x54, MAKE, &m, "e035"));                                               /* keypad / takes none */
+    CHECK(xlate(0x5F, MAKE, &m, "47"));                                                 /* keypad 7 */
+    CHECK(xlate(0x53, MAKE, &m, "45") && !m.NumLock);
+    CHECK(xlate(0x39, MAKE, &m, "3a") && m.CapsLock && xlate(0x39, MAKE, &m, "3a") && !m.CapsLock);
+    CHECK(xlate(0x47, MAKE, &m, "46") && m.ScollLock && xlate(0x47, BRK, &m, "c6") && m.ScollLock);
+    m.ul = 0;
+    /* Print Screen and Pause */
+    CHECK(xlate(0x46, MAKE, &m, "e02a e037") && xlate(0x46, BRK, &m, "e0b7 e0aa"));
+    CHECK(xlate(0xE2, MAKE, &m, "38") && xlate(0x46, MAKE, &m, "54") && xlate(0x46, BRK, &m, "d4") && xlate(0xE2, BRK, &m, "b8"));   /* Alt: SysRq */
+    CHECK(xlate(0x48, MAKE, &m, "e11d45e19dc5") && xlate(0x48, BRK, &m, ""));
+    CHECK(xlate(0xE0, MAKE, &m, "1d") && xlate(0x48, MAKE, &m, "e046e0c6") && xlate(0xE0, BRK, &m, "9d"));   /* Ctrl: Break */
+    /* a list: one call per key, up to the first zero */
+    USAGE keys[4] = { 0x04, 0x05, 0, 0x06 };
+    nscan = ncalls = 0;
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(keys, 4, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_SUCCESS && ncalls == 2 && nscan == 2 && scan[0] == 0x1e && scan[1] == 0x30);
+    nscan = ncalls = 0;
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(keys, 1, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_SUCCESS && ncalls == 1);
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(keys, 0, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_SUCCESS);
+    /* a callback that returns FALSE (it could not take the codes) ends the list */
+    nscan = ncalls = 0;
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(keys, 2, MAKE, &m, insert_refuse, NULL) == HIDP_STATUS_SUCCESS && ncalls == 1 && nscan == 1 && scan[0] == 0x1e);
+    /* a stdcall callback works as well (hidpi.h names no convention) */
+    nscan = 0;
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(keys, 2, BRK, &m, (PHIDP_INSERT_SCANCODES)insert_stdcall, NULL) == HIDP_STATUS_SUCCESS && nscan == 2 && scan[0] == 0x9e && scan[1] == 0xb0);
+    /* usages without a scan code */
+    USAGE bad[3] = { 0x04, 0x01, 0x05 };
+    nscan = ncalls = 0;
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(bad, 3, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_I8042_TRANS_UNKNOWN && ncalls == 1);
+    USAGE bad2[1] = { 0xE8 };
+    CHECK(HidP_TranslateUsagesToI8042ScanCodes(bad2, 1, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_I8042_TRANS_UNKNOWN);
+
+    /* HidP_TranslateUsageAndPagesToI8042ScanCodes: keyboard and consumer pages */
+    NTSTATUS (WINAPI *pPages)(USAGE_AND_PAGE *, ULONG, HIDP_KEYBOARD_DIRECTION, HIDP_KEYBOARD_MODIFIER_STATE *, PHIDP_INSERT_SCANCODES, PVOID) =
+        (void *)GetProcAddress(GetModuleHandleA("hid.dll"), "HidP_TranslateUsageAndPagesToI8042ScanCodes");
+    CHECK(pPages != NULL);
+    if (pPages) {
+        USAGE_AND_PAGE up[3] = { { 0x04, 0x07 }, { 0xE9, 0x0C }, { 0, 0 } };
+        nscan = 0;
+        CHECK(pPages(up, 3, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_SUCCESS && nscan == 3 && scan[0] == 0x1e && scan[1] == 0xe0 && scan[2] == 0x30);
+        USAGE_AND_PAGE other[1] = { { 0x01, 0x09 } };   /* button page */
+        CHECK(pPages(other, 1, MAKE, &m, insert_cdecl, NULL) == HIDP_STATUS_I8042_TRANS_UNKNOWN);
+    }
 }
 
 /* ------------------------------------------------------------------ hotplug */
@@ -970,6 +1142,7 @@ int main(int argc, char **argv)
     test_hidd();
     test_reports();
     test_hidp();
+    test_i8042();
     test_hotplug();
     if (!fails) printf("HID OK\n");
     return fails;

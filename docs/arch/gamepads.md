@@ -64,6 +64,9 @@ tools) talks to `/dev/hidraw*`.
   no permission on the node, as hidapi's enumeration expects. A device with several top-level
   collections becomes one HID device per collection (`&Col0n`), each handle filtering its reports.
 - **Preparsed data** is built in Windows' layout because hidapi reads it directly; `HidP_*` work on it.
+  Reserved global items (tags 0xC-0xF) are kept as the caps' unknown tokens (`HidP_GetExtendedAttributes`).
+  `HidP_Translate*ToI8042ScanCodes` produce kbdhid's set-1 sequences (fake shifts around navigation keys,
+  Print Screen/Pause forms, lock toggles in the modifier state; the callback may be cdecl or stdcall on i386).
 - **Device tree** for setupapi/cfgmgr32: HID nodes under the USB interface/composite device or a
   `BTHENUM` node, with the hardware/compatible IDs hidapi uses to tell USB from Bluetooth. DEVINSTs
   are stable; unplugged devices stay as phantoms.
@@ -72,6 +75,9 @@ tools) talks to `/dev/hidraw*`.
 - **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
   `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
+- **Roadmap:** the HID node of an XInput pad should itself be `...&IG_00` (xinputhid's single node with the
+  HID and XUSB interfaces) so hidapi users skip it; today only the separate XUSB node and the DirectInput/raw
+  input paths carry `IG_`.
 
 ## GameInput (`src/gameinput.cpp`, `src/wnf.cpp`; redist entry `gameinput`)
 

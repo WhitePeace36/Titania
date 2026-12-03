@@ -26,7 +26,7 @@ PAD = bytes.fromhex(
     "45006500750495018101"              # 4 bits padding
     "0508190129041500250175019504 9102".replace(" ", "") +  # 4 LEDs (output)
     "750495019101"                      # output padding
-    "0600ff09011500 26ff00750895 04b102".replace(" ", "") +  # vendor feature: 4 bytes
+    "0600ffc52a09011500 26ff00750895 04b102".replace(" ", "") +  # vendor feature: 4 bytes (reserved global item 0xC = 0x2A)
     "c0")
 KBD = bytes.fromhex(
     "05010906a1018501"
