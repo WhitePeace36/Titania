@@ -7,8 +7,21 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
 ## Source map (src/; `*_internal.h` = shared declarations of a split file group)
 - process.md: process, ntdll_thread, ntdll_vm, ntdll_sysinfo, ntdll_obj, kernel32*, seh*, codepage, nls, fiber, spawn
 - loader.md: loader, ntdll_ldr, actctx, ordinals, optional_dlls, unixlib | sync.md: sync, shobj, kuser, iocp, uring, threadpool
-- window.md: user32*, messages, nonclient, menu, msgbox, dialog, display, clipboard, oleclip, imm, oledrag, xwindow, xembed, comctl32 controls
-- wayland.md: wayland, wlhints, vblank, portal (Makefile: protocol list)
+- window.md: messages, nonclient, menu, msgbox, dialog, display, clipboard, oleclip, imm, oledrag, xwindow, xembed, comctl32 controls;
+  user32 (queues, window table, classes, monitors, geometry helpers, hooks, exports), user32_xlate (A/W
+  translation, window procedures, SendMessage to other threads), user32_window (WinEvents, CreateWindow, update
+  regions, Destroy/ShowWindow, tree, Find/EnumWindows), user32_geom (text, geometry APIs), user32_xproc (other
+  processes' windows, the watcher), user32_msg (Send/Post/Peek/GetMessage, timers, MsgWait, Dispatch),
+  user32_events (DefWindowProc, move/size, backend events, hot keys), user32_input (key state, layouts, cursor,
+  LoadImage), user32_rawinput (raw input, thread exit, TrackMouseEvent, SendInput), user32_display (monitors,
+  display modes, QueryDisplayConfig, DPI, metrics), user32_misc (atoms, window stations, props, hit-testing,
+  xembed children, char functions, DeferWindowPos), user32_ext (resources, smaller pieces),
+  user32_more (import gaps)
+- wayland.md: wlhints, vblank, portal (Makefile: protocol list);
+  wayland (state, outputs, vblank, pacing, seat, registry, event thread), wayland_surface (background buffer,
+  shortcuts inhibit, icons, owned windows, attention, xdg shell), wayland_popup (menus, tooltips, content type),
+  wayland_foreign (other processes' dmabufs and child windows), wayland_input (pointer, warp, keyboard,
+  text-input), wayland_clipboard (wl_data_device: clipboard, drag and drop)
 - graphics.md: vulkan*, opengl, d3d10, ddraw, d2d1*, metafile, dwrite*, pace, seh32; gdi (handles, stock
   objects, pens/brushes/palettes, bitmaps, DIBs, GetObject/DeleteObject), gdi_dc (DCs, attributes,
   coordinates, caps, span painter, SelectObject), gdi_region (rasteriser, regions, clipping, window
