@@ -8,24 +8,27 @@
 #   - a minimal 32-bit FFmpeg 9.1 (LGPL-2.1-or-later, packaging/ffmpeg.sh) from the release tarball, for
 #     32-bit programs without a usable lib32-ffmpeg (which the runtime prefers); the pin follows
 #     FFmpeg's 9.1.x point releases.
-# Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton,ffmpeg/i386}. Per-user data
+#   - dxvk-nvapi 0.9.3 built from source at its release tag (NVAPI on NVIDIA GPUs: DLSS, Reflex), its
+#     submodules as separate checksummed sources (its Vulkan-Headers commit is in DXVK's Vulkan-Headers source).
+# Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton,ffmpeg/i386,dxvk-nvapi}. Per-user data
 # (prefixes, the image cache ~/.cache/titania/images) is never touched by pacman; see titania.install.
 
 pkgname=titania-git
 pkgver=r0.0000000
 pkgrel=1
-pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton and 32-bit FFmpeg)'
+pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton, dxvk-nvapi and 32-bit FFmpeg)'
 arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
-# Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton and FFmpeg LGPL-2.1-or-later
-license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later')
+# Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton and FFmpeg LGPL-2.1-or-later,
+# dxvk-nvapi MIT
+license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'MIT')
 depends=(
   glibc gcc-libs wayland libxkbcommon libpipewire openssl libxml2 libxslt icu freetype2 fontconfig pixman libpng zlib libjpeg-turbo
   vulkan-icd-loader
   lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-openssl lib32-libxml2
   lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-zlib lib32-libjpeg-turbo lib32-vulkan-icd-loader
 )
-makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' ffmpeg)
+makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' ffmpeg python)
 optdepends=(
   'ffmpeg: Media Foundation video and audio decoding (64-bit programs)'
   'lib32-ffmpeg: the distribution'"'"'s FFmpeg for 32-bit programs (else the bundled minimal one)'
@@ -43,6 +46,7 @@ install=titania.install
 _dxvk_version=3.2-git736e80b
 _vkd3d_version=3.1
 _ffmpeg_version=9.1
+_dxvk_nvapi_version=0.9.3
 source=(
   'titania::git+https://github.com/WhitePeace36/Titania.git'
   'dxvk::git+https://github.com/doitsujin/dxvk.git#commit=736e80bedeb48a74c882fef0f96745eacd694b4e'
@@ -53,6 +57,10 @@ source=(
   'dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e'
   "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$_vkd3d_version/vkd3d-proton-$_vkd3d_version.tar.zst"
   "https://ffmpeg.org/releases/ffmpeg-$_ffmpeg_version.tar.xz"
+  'dxvk-nvapi::git+https://github.com/jp7677/dxvk-nvapi.git#commit=9c0f214cb66b543ed6604ef04c29fde98832dc77'
+  'DirectX-Headers::git+https://github.com/microsoft/DirectX-Headers.git#commit=ea2799ce66647c69710a81338e828b19973e0370'
+  'nvapi::git+https://github.com/NVIDIA/nvapi.git#commit=87dca625e83fd89a983e19b904e5f3a580da90d2'
+  'vkroots::git+https://github.com/misyltoad/vkroots.git#commit=20733b938267dcac60f6ac105dbb757f9cc8df9c'
 )
 sha256sums=('SKIP'
             'e740e8f81a38c6089400cc025a89e77b01a382da3904aeaa91be47507d3da88c'
@@ -62,7 +70,11 @@ sha256sums=('SKIP'
             'db770cba741cd5bba0c63174d8f0b5ec75759622b69f78d3a3ff24a1dc0c03ed'
             '7b4e43586a2c838edf0987d629e8f12aa330511da9374449358b56ca7d7e256f'
             'b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b'
-            '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433')
+            '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433'
+            '126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c'
+            '3d69cfe0626e04f2b7d09e1837c1b842f8d94a89bfe2594ce9b04f043454caa1'
+            '63c2e80374d8322640591b8ae9c30d84b8fc2d0df1f19ab256d888037a1306c4'
+            '6ea77b6c31b4a475bcad974e42194ac169be4b139b972bdb83fac8bcd738a84b')
 
 pkgver() {
   cd titania
@@ -83,6 +95,15 @@ prepare() {
   git -C subprojects/dxbc-spirv submodule init
   git -C subprojects/dxbc-spirv config submodule.submodules/spirv_headers.url "$srcdir/SPIRV-Headers"
   git -C subprojects/dxbc-spirv -c protocol.file.allow=always submodule update
+
+  # dxvk-nvapi's submodules likewise; its Vulkan-Headers (e3b1eec0) is in the same repository as DXVK's
+  cd "$srcdir/dxvk-nvapi"
+  git submodule init
+  git config submodule.external/Vulkan-Headers.url "$srcdir/Vulkan-Headers"
+  git config submodule.external/DirectX-Headers.url "$srcdir/DirectX-Headers"
+  git config submodule.external/nvapi.url "$srcdir/nvapi"
+  git config submodule.external/vkroots.url "$srcdir/vkroots"
+  git -c protocol.file.allow=always submodule update
 }
 
 build() {
@@ -103,12 +124,23 @@ build() {
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
     ./package-release.sh "$_dxvk_version-titania" "$srcdir/dxvk-out" --no-package
 
+  # dxvk-nvapi: its release script (x64 + x32 DLLs, the Vulkan Reflex layer as a host library)
+  cd "$srcdir/dxvk-nvapi"
+  rm -rf "$srcdir/dxvk-nvapi-out"
+  mkdir -p "$srcdir/dxvk-nvapi-out"
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
+    ./package-release.sh "$_dxvk_nvapi_version-titania" "$srcdir/dxvk-nvapi-out"
+
   # the layout packaging/install.sh expects (DEPS=...)
-  mkdir -p "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton"
+  # only these subdirectories: deps/ffmpeg is built into deps/ first (above)
+  rm -rf "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton" "$srcdir/deps/dxvk-nvapi"
+  mkdir -p "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton" "$srcdir/deps/dxvk-nvapi"
   for a in x64 x32; do cp -r "$srcdir/dxvk-out/dxvk-$_dxvk_version-titania/$a" "$srcdir/deps/dxvk/$a"; done
   for a in x64 x86; do cp -r "$srcdir/vkd3d-proton-$_vkd3d_version/$a" "$srcdir/deps/vkd3d-proton/$a"; done
-  printf 'DXVK %s (%s)\nVKD3D-Proton %s\nFFmpeg %s i386 (LGPL-2.1-or-later)\n' \
-    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" "$_ffmpeg_version" >"$srcdir/deps/VERSIONS"
+  for f in x64 x32 layer LICENSE; do cp -r "$srcdir/dxvk-nvapi-out/dxvk-nvapi-$_dxvk_nvapi_version-titania/$f" "$srcdir/deps/dxvk-nvapi/$f"; done
+  printf 'DXVK %s (%s)\nVKD3D-Proton %s\nFFmpeg %s i386 (LGPL-2.1-or-later)\ndxvk-nvapi %s (%s, MIT)\n' \
+    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" "$_ffmpeg_version" \
+    "$_dxvk_nvapi_version" "$(git -C "$srcdir/dxvk-nvapi" rev-parse HEAD)" >"$srcdir/deps/VERSIONS"
 }
 
 package() {
@@ -118,4 +150,6 @@ package() {
   rm "$pkgdir/usr/lib/titania/install-manifest"
   # Zlib is not a common license on Arch: ship DXVK's own text (GPL/LGPL texts are in licenses/spdx)
   install -Dm644 "$srcdir/dxvk/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-LICENSE"
+  # MIT needs its copyright notice: dxvk-nvapi's own (also in /usr/lib/titania/dxvk-nvapi/LICENSE)
+  install -Dm644 "$srcdir/dxvk-nvapi/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-nvapi-LICENSE"
 }

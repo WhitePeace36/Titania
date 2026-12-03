@@ -1,5 +1,5 @@
 pkgbase = titania-git
-	pkgdesc = Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton and 32-bit FFmpeg)
+	pkgdesc = Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton, dxvk-nvapi and 32-bit FFmpeg)
 	pkgver = r0.0000000
 	pkgrel = 1
 	url = https://github.com/WhitePeace36/Titania
@@ -8,6 +8,7 @@ pkgbase = titania-git
 	license = GPL-2.0-only
 	license = Zlib
 	license = LGPL-2.1-or-later
+	license = MIT
 	makedepends = git
 	makedepends = meson
 	makedepends = ninja
@@ -15,6 +16,7 @@ pkgbase = titania-git
 	makedepends = mingw-w64-gcc
 	makedepends = wayland-protocols>=1.45
 	makedepends = ffmpeg
+	makedepends = python
 	depends = glibc
 	depends = gcc-libs
 	depends = wayland
@@ -66,6 +68,10 @@ pkgbase = titania-git
 	source = dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e
 	source = https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst
 	source = https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+	source = dxvk-nvapi::git+https://github.com/jp7677/dxvk-nvapi.git#commit=9c0f214cb66b543ed6604ef04c29fde98832dc77
+	source = DirectX-Headers::git+https://github.com/microsoft/DirectX-Headers.git#commit=ea2799ce66647c69710a81338e828b19973e0370
+	source = nvapi::git+https://github.com/NVIDIA/nvapi.git#commit=87dca625e83fd89a983e19b904e5f3a580da90d2
+	source = vkroots::git+https://github.com/misyltoad/vkroots.git#commit=20733b938267dcac60f6ac105dbb757f9cc8df9c
 	sha256sums = SKIP
 	sha256sums = e740e8f81a38c6089400cc025a89e77b01a382da3904aeaa91be47507d3da88c
 	sha256sums = 021d4102f4ed1ef86a508962c8f550b8f54bf49433a6994cff3a6f4ea992fe13
@@ -75,5 +81,9 @@ pkgbase = titania-git
 	sha256sums = 7b4e43586a2c838edf0987d629e8f12aa330511da9374449358b56ca7d7e256f
 	sha256sums = b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
 	sha256sums = 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+	sha256sums = 126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c
+	sha256sums = 3d69cfe0626e04f2b7d09e1837c1b842f8d94a89bfe2594ce9b04f043454caa1
+	sha256sums = 63c2e80374d8322640591b8ae9c30d84b8fc2d0df1f19ab256d888037a1306c4
+	sha256sums = 6ea77b6c31b4a475bcad974e42194ac169be4b139b972bdb83fac8bcd738a84b
 
 pkgname = titania-git

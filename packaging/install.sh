@@ -14,6 +14,7 @@
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
 #   $LIBDIR/titania/ffmpeg/i386             Titania's 32-bit FFmpeg (LGPL-2.1, deps/ffmpeg, make deps):
 #                                           used when the system has no 32-bit FFmpeg
+#   $LIBDIR/titania/dxvk-nvapi/{x64,x32,layer}  Titania's own dxvk-nvapi (NVIDIA GPUs) and its licence
 #   $DATADIR/applications/titania.desktop   MIME handler (hidden from menus): double-click on .exe,
 #                                           .msi, .lnk, .bat runs `titania --open FILE`
 #   $LIBDIR/titania/install-manifest        every installed path (one per line, without DESTDIR);
@@ -120,6 +121,12 @@ do_install() {
         tree "$DEPS/dxvk" "$TTLIB/dxvk"
         tree "$DEPS/vkd3d-proton" "$TTLIB/vkd3d-proton"
         if [ -f "$DEPS/VERSIONS" ]; then file 644 "$DEPS/VERSIONS" "$TTLIB/VERSIONS-d3d"; fi
+        # dxvk-nvapi (with its MIT licence), found at ../dxvk-nvapi; an older deps/ may lack it
+        if [ -f "$DEPS/dxvk-nvapi/x64/nvapi64.dll" ]; then
+            tree "$DEPS/dxvk-nvapi" "$TTLIB/dxvk-nvapi"
+        else
+            echo "install.sh: $DEPS/dxvk-nvapi missing (make deps): NVAPI (DLSS, Reflex) needs an installed Proton" >&2
+        fi
     else
         echo "install.sh: $DEPS/dxvk or $DEPS/vkd3d-proton missing (make deps): Direct3D needs TITANIA_DLL_PATH or an installed Proton" >&2
     fi

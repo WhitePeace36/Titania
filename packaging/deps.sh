@@ -10,10 +10,17 @@
 #     built against its headers (deps/ffmpeg/include), else the host's: keep the same major (9.x).
 #     Security: the pin follows FFmpeg's 9.1.x point releases; bump it (here, PKGBUILD, .SRCINFO)
 #     when one ships.
-# Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/ffmpeg/{i386,include} and
-# deps/VERSIONS (repository root). Downloads are kept in deps/.work: a rebuild needs no network.
-# The same pins are in packaging/arch/PKGBUILD: change both together.
-# Needs git, curl, meson, ninja, glslang, mingw-w64 (x86_64 and i686), zstd, gcc multilib (-m32).
+#   - dxvk-nvapi 0.9.3 (MIT) built from source at its release tag (NVAPI for DXVK/VKD3D-Proton: DLSS,
+#     Reflex, used on NVIDIA GPUs only, src/proton.cpp): nvapi64.dll, nvofapi64.dll, nvapi.dll and its
+#     Vulkan Reflex layer (a host library, opt-in with DXVK_NVAPI_VKREFLEX=1). The commit's tree is
+#     sha256-checked (the checksum makepkg computes for the PKGBUILD's git source); its submodules are
+#     pinned by it.
+# Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/ffmpeg/{i386,include},
+# deps/dxvk-nvapi/{x64,x32,layer,LICENSE} and deps/VERSIONS (repository root). Downloads and git clones
+# are kept in deps/.work: a rebuild needs no network.
+# The same pins are in packaging/arch/PKGBUILD and .SRCINFO: change them together.
+# Needs git, curl, meson (>= 1.0), ninja, glslang, mingw-w64 (x86_64 and i686), gcc multilib (-m32),
+# a host C++20 compiler, python3, zstd.
 set -eu
 DXVK_VERSION=3.2-git736e80b
 DXVK_COMMIT=736e80bedeb48a74c882fef0f96745eacd694b4e   # master, first commit with the upstream queue-thread fix; its submodules are pinned by it
@@ -24,6 +31,10 @@ VKD3D_SHA256=b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
 FFMPEG_VERSION=9.1
 FFMPEG_URL=https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz
 FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+DXVK_NVAPI_VERSION=0.9.3
+DXVK_NVAPI_COMMIT=9c0f214cb66b543ed6604ef04c29fde98832dc77   # tag v0.9.3
+DXVK_NVAPI_SHA256=126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c   # git archive --format tar of the commit
+DXVK_NVAPI_URL=https://github.com/jp7677/dxvk-nvapi.git
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$top/deps}
@@ -81,6 +92,31 @@ if [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/n
     rm -rf "$work/ffmpeg" "$work/ffmpeg-out"
 fi
 
-printf 'DXVK %s (%s)\nVKD3D-Proton %s (sha256 %s)\nFFmpeg %s i386 (sha256 %s, LGPL-2.1-or-later)\n' \
-    "$DXVK_VERSION" "$DXVK_COMMIT" "$VKD3D_VERSION" "$VKD3D_SHA256" "$FFMPEG_VERSION" "$FFMPEG_SHA256" >"$out/VERSIONS"
+# ---- dxvk-nvapi ----
+if [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.commit" 2>/dev/null)" != "$DXVK_NVAPI_COMMIT" ]; then
+    src=$work/dxvk-nvapi
+    if [ ! -d "$src/.git" ]; then git clone --quiet "$DXVK_NVAPI_URL" "$src"; fi
+    # the network only when the clone lacks the pinned commit
+    git -C "$src" cat-file -e "$DXVK_NVAPI_COMMIT^{commit}" 2>/dev/null || git -C "$src" fetch --quiet origin "$DXVK_NVAPI_COMMIT"
+    sum=$(git -c core.abbrev=no -C "$src" archive --format tar "$DXVK_NVAPI_COMMIT" | sha256sum | cut -d' ' -f1)
+    [ "$sum" = "$DXVK_NVAPI_SHA256" ] || { echo "deps.sh: dxvk-nvapi checksum mismatch ($sum)" >&2; exit 1; }
+    git -C "$src" checkout --quiet --force "$DXVK_NVAPI_COMMIT"
+    git -C "$src" clean --quiet -fdx
+    git -C "$src" submodule --quiet update --init --recursive --force
+    rm -rf "$work/dxvk-nvapi-out" "$work/dxvk-nvapi-new"
+    mkdir -p "$work/dxvk-nvapi-out" "$work/dxvk-nvapi-new"
+    # the Reflex layer is a host library: the build's own flags, not the caller's (-march=native would ship)
+    (cd "$src" && env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS ./package-release.sh "$DXVK_NVAPI_VERSION-titania" "$work/dxvk-nvapi-out")
+    b=$work/dxvk-nvapi-out/dxvk-nvapi-$DXVK_NVAPI_VERSION-titania
+    for f in x64 x32 layer LICENSE; do cp -r "$b/$f" "$work/dxvk-nvapi-new/$f"; done
+    echo "$DXVK_NVAPI_COMMIT" >"$work/dxvk-nvapi-new/.commit"
+    # the working copy stays until the new one is complete
+    rm -rf "$out/dxvk-nvapi"
+    mv "$work/dxvk-nvapi-new" "$out/dxvk-nvapi"
+    rm -rf "$work/dxvk-nvapi-out"
+fi
+
+printf 'DXVK %s (%s)\nVKD3D-Proton %s (sha256 %s)\nFFmpeg %s i386 (sha256 %s, LGPL-2.1-or-later)\ndxvk-nvapi %s (%s, MIT)\n' \
+    "$DXVK_VERSION" "$DXVK_COMMIT" "$VKD3D_VERSION" "$VKD3D_SHA256" "$FFMPEG_VERSION" "$FFMPEG_SHA256" \
+    "$DXVK_NVAPI_VERSION" "$DXVK_NVAPI_COMMIT" >"$out/VERSIONS"
 echo "deps: $(cat "$out/VERSIONS" | tr '\n' ';') in $out"

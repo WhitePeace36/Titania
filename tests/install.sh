@@ -137,6 +137,12 @@ ck "PKGBUILD pins the VKD3D-Proton of deps.sh" 'grep -q "^_vkd3d_version=$vkd3d_
 sums=$(bash -c '. "$1"; [ ${#source[@]} -eq ${#sha256sums[@]} ] && printf "%s\n" "${sha256sums[@]}" | grep -c "^SKIP$"' sh "./$P")
 ck "PKGBUILD checksums every source but Titania" '[ "$sums" = 1 ] && grep -q "^sha256sums=('"'"'SKIP'"'"'" "$P"'
 ck "PKGBUILD leaves the install manifest to make uninstall" 'grep -q "rm .*install-manifest" "$P"'
+nv_commit=$(sed -n 's/^DXVK_NVAPI_COMMIT=\([0-9a-f]*\).*/\1/p' packaging/deps.sh)
+nv_sha=$(sed -n 's/^DXVK_NVAPI_SHA256=\([0-9a-f]*\).*/\1/p' packaging/deps.sh)
+nv_ver=$(sed -n 's/^DXVK_NVAPI_VERSION=//p' packaging/deps.sh)
+ck "PKGBUILD pins the dxvk-nvapi of deps.sh (commit, tree checksum, version)" '[ -n "$nv_commit" ] && [ -n "$nv_sha" ] && grep -q "dxvk-nvapi.git#commit=$nv_commit'"'"'" "$P" &&
+    grep -q "'"'"'$nv_sha'"'"'" "$P" && grep -q "^_dxvk_nvapi_version=$nv_ver$" "$P" && grep -q "dxvk-nvapi-LICENSE" "$P"'
+ck ".SRCINFO pins the same dxvk-nvapi" 'grep -q "dxvk-nvapi.git#commit=$nv_commit$" packaging/arch/.SRCINFO && grep -q "= $nv_sha$" packaging/arch/.SRCINFO'
 ck ".SRCINFO matches the PKGBUILD version pins" 'grep -q "dxvk.git#commit=$dxvk_commit$" packaging/arch/.SRCINFO && grep -q "$vkd3d_sha" packaging/arch/.SRCINFO'
 
 [ $fails -eq 0 ] && echo "INSTALL OK"

@@ -17,7 +17,7 @@ B32=${B%/build}/build32
 st() { BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
 
 # stand-ins for make deps
-for f in dxvk/x64/d3d11.dll dxvk/x32/d3d11.dll vkd3d-proton/x64/d3d12.dll vkd3d-proton/x86/d3d12.dll; do
+for f in dxvk/x64/d3d11.dll dxvk/x32/d3d11.dll vkd3d-proton/x64/d3d12.dll vkd3d-proton/x86/d3d12.dll dxvk-nvapi/x64/nvapi64.dll dxvk-nvapi/x32/nvapi.dll dxvk-nvapi/LICENSE; do
     mkdir -p "$(dirname "$T/deps/$f")" && echo dll >"$T/deps/$f"
 done
 mkdir -p "$T/deps/dxvk/.work" && echo junk >"$T/deps/dxvk/.work/x"
@@ -31,6 +31,7 @@ ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "
     [ -f "$P/titania/vkd3d-proton/x86/d3d12.dll" ] && [ "$(cat "$P/version")" = 9.9-test ] && [ -f "$P/LICENSE" ]'
 same() { [ -f "$1" ] && [ -f "$2" ] && [ "$(stat -c %d:%i "$1")" = "$(stat -c %d:%i "$2")" ]; }
 ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Anti-Cheat)" 'same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader"'
+ck "dxvk-nvapi packaged with its licence" '[ -f "$P/titania/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$P/titania/dxvk-nvapi/x32/nvapi.dll" ] && [ -f "$P/titania/dxvk-nvapi/LICENSE" ]'
 ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
 ck "32-bit FFmpeg packaged with its licence, without headers" '[ -f "$P/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$P/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && [ ! -e "$P/titania/ffmpeg/include" ]'
 if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi

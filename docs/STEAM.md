@@ -36,6 +36,7 @@ Layout:
 | `toolmanifest.vdf` | `"/proton %verb%"`, layer `proton`; no `require_tool_appid` (see "Steam Linux Runtime") |
 | `titania/{x86_64,i386}/` | the runtimes with their `ntdll.so` (the `make install` layout) |
 | `titania/{dxvk,vkd3d-proton}/` | Titania's own DXVK and VKD3D-Proton (`make deps`) |
+| `titania/dxvk-nvapi/` | Titania's own dxvk-nvapi (NVIDIA GPUs) with its MIT `LICENSE` (`make deps`) |
 | `version`, `VERSIONS-d3d`, `LICENSE` | build version, DXVK/VKD3D-Proton pins, licence |
 
 ## The `proton` entry point
