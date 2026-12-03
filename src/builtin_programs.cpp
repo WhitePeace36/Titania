@@ -328,6 +328,25 @@ void tt_builtin_programs_install(const char *prefix)
     if (!ok || rename(p, stamp)) unlink(p);
 }
 
+/* titania --builtin NAME (Wine's command line, the Steam tool's files/bin/wine): the stub of the builtin program NAME
+ * ("msiexec", "MSIEXEC.EXE") under prefix, for this runtime's architecture, in buf; false for any other name. The
+ * launcher, setup and service programs are started by Titania itself and are not named here. restore: write the stub
+ * when it is missing (deleted while the stamp of tt_builtin_programs_install stayed current). */
+bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, size_t n, bool restore)
+{
+    size_t l = strlen(name);
+    if (l > 4 && !strcasecmp(name + l - 4, ".exe")) l -= 4;
+    for (const Program &pr : programs) {
+        if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main) continue;
+        if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
+        if (pr.entry == tt_explorer_main && TT_64) snprintf(buf, n, "%s/drive_c/windows/%s.exe", prefix, pr.name);
+        else snprintf(buf, n, "%s/drive_c/windows/%s/%s.exe", prefix, TT_64 ? "system32" : "SysWOW64", pr.name);
+        if (restore && access(buf, F_OK)) write_stub(buf, TT_64, pr.name, false);
+        return true;
+    }
+    return false;
+}
+
 /* belauncher.exe (system32 and SysWOW64) only in a prefix where a game's BattlEye launcher is about to be replaced
  * (tt_anticheat_launcher 3: BattlEye on, a runtime installed): other prefixes never get it. True when it is there. */
 bool tt_belauncher_install(const char *prefix)

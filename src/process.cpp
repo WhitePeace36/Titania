@@ -1356,6 +1356,35 @@ int main(int argc, char **argv)
             fprintf(stderr, "titania: cannot start the install window\n");
             return 2;
         }
+        else if (!strcmp(argv[ai], "--builtin")) {
+            /* a builtin program by name, as Wine's command line names one ("wine msiexec /i x.msi"; the Steam tool's
+             * files/bin/wine): its stub in the prefix (put there first: a fresh prefix has none yet) runs with ARGS */
+            if (ai + 1 >= argc) { fprintf(stderr, "usage: titania --builtin NAME [ARGS...]\n"); return 2; }
+            extern void tt_builtin_programs_install(const char *prefix);
+            extern bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, size_t n, bool restore);
+            char buf[PATH_MAX], pfx[PATH_MAX], stub[PATH_MAX + 64];
+            const char *p = prefix_path(buf, sizeof buf);
+            if (!tt_builtin_program_stub(p, argv[ai + 1], stub, sizeof stub, false)) {
+                fprintf(stderr, "titania: no builtin program is called %s\n", argv[ai + 1]);
+                return 2;
+            }
+            mkdirs(p);
+            if (!realpath(p, pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", p); return 2; }
+            snprintf(stub, sizeof stub, "%s/drive_c/windows/%s", pfx, TT_64 ? "system32" : "SysWOW64");
+            mkdirs(stub);
+            tt_builtin_programs_install(pfx);
+            tt_builtin_program_stub(pfx, argv[ai + 1], stub, sizeof stub, true);
+            std::vector<char *> nargv;
+            nargv.push_back(argv[0]);
+            for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);
+            nargv.push_back((char *)"--"); nargv.push_back(stub);
+            for (int i = ai + 2; i < argc; i++) nargv.push_back(argv[i]);
+            nargv.push_back(nullptr);
+            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            fprintf(stderr, "titania: cannot start %s\n", stub);
+            return 2;
+        }
         else if (!strcmp(argv[ai], "--open") || !strcmp(argv[ai], "--sync-shortcuts") || !strcmp(argv[ai], "--remove-shortcuts")) {
             extern int tt_shortcuts_main(int argc, char **argv, int ai);
             return tt_shortcuts_main(argc, argv, ai);
@@ -1420,6 +1449,7 @@ int main(int argc, char **argv)
                         "       titania --install-vcredist [PFX] (install Microsoft's Visual C++ runtime into PFX)\n"
                         "       titania --install-redist IDS|all [PFX] (install the named redistributables into PFX)\n"
                         "       titania --list-redist [PFX]     (the redistributables Titania can install, and their state in PFX)\n"
+                        "       titania --builtin NAME [ARGS]   (run a builtin program: msiexec, regsvr32, explorer, netsh, schtasks, hostopen)\n"
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
                         "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"
