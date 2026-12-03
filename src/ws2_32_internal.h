@@ -154,6 +154,7 @@ struct tt_sock {
     std::deque<sock_op *> rq, wq;
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
+    uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
 };
 #define WSAEDISCON 10101
 #define WSAEHOSTDOWN 10064

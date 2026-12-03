@@ -106,6 +106,88 @@ int main(void)
         CHECK(QOSCloseHandle(n));
     }
 
+    /* a flow's member is the socket, not its SOCKET value (review 117 L8): after closesocket a new socket with the
+     * same value is not in the flow (bug: ERROR_ALREADY_EXISTS; the flow's end set the stale TOS on it) */
+    {
+        HANDLE h = NULL;
+        CHECK(QOSCreateHandle(&ver, &h));
+        SOCKET a = socket(AF_INET, SOCK_DGRAM, 0);
+        id = 0;
+        CHECK(QOSAddSocketToFlow(h, a, NULL, QOSTrafficTypeVoice, 0, &id) && tos(a, 0) == 56 << 2);
+        QOS_FLOWID first = id;
+        closesocket(a);
+        FAILS_WITH(QOSRemoveSocketFromFlow(h, a, first, 0), ERROR_NOT_FOUND);   /* closing it ended its membership */
+        SOCKET b = INVALID_SOCKET, extra[64]; int ne = 0;
+        for (; ne < 64; ne++) {   /* the value comes back (Titania reuses it at once; Windows may take longer) */
+            SOCKET t = socket(AF_INET, SOCK_DGRAM, 0);
+            if (t == a) { b = t; break; }
+            extra[ne] = t;
+        }
+        if (b != INVALID_SOCKET) {
+            CHECK(tos(b, 0) == 0);
+            FAILS_WITH(QOSRemoveSocketFromFlow(h, b, first, 0), ERROR_NOT_FOUND);   /* not the member */
+            id = 0;
+            CHECK(QOSAddSocketToFlow(h, b, NULL, QOSTrafficTypeBackground, 0, &id) && id != first && tos(b, 0) == 8 << 2);
+            CHECK(QOSRemoveSocketFromFlow(h, 0, first, 0));   /* the old flow's end leaves b alone */
+            CHECK(tos(b, 0) == 8 << 2);
+            closesocket(b);
+        }
+        for (int i = 0; i < ne; i++) closesocket(extra[i]);
+        CHECK(QOSCloseHandle(h));
+    }
+    /* QOSSetFlow (traffic type, DSCP value), QOSEnumerateFlows, the unsupported rest (review 117 L11: not exported,
+     * a program that imports them did not load) */
+    {
+        HANDLE h = NULL;
+        CHECK(QOSCreateHandle(&ver, &h));
+        SOCKET a = socket(AF_INET, SOCK_DGRAM, 0);
+        id = 0;
+        CHECK(QOSAddSocketToFlow(h, a, NULL, QOSTrafficTypeBestEffort, 0, &id) && tos(a, 0) == 0);
+        DWORD v = QOSTrafficTypeVoice;
+        CHECK(QOSSetFlow(h, id, QOSSetTrafficType, sizeof v, &v, 0, NULL) && tos(a, 0) == 56 << 2);
+        v = 46;
+        CHECK(QOSSetFlow(h, id, QOSSetOutgoingDSCPValue, sizeof v, &v, 0, NULL) && tos(a, 0) == 46 << 2);
+        v = 64;
+        FAILS_WITH(QOSSetFlow(h, id, QOSSetOutgoingDSCPValue, sizeof v, &v, 0, NULL), ERROR_INVALID_PARAMETER);
+        FAILS_WITH(QOSSetFlow(h, id, QOSSetOutgoingDSCPValue, 2, &v, 0, NULL), ERROR_INVALID_PARAMETER);
+        FAILS_WITH(QOSSetFlow(h, id + 50, QOSSetOutgoingDSCPValue, sizeof v, &v, 0, NULL), ERROR_NOT_FOUND);
+        FAILS_WITH(QOSSetFlow((HANDLE)(ULONG_PTR)0x1234, id, QOSSetOutgoingDSCPValue, sizeof v, &v, 0, NULL), ERROR_INVALID_HANDLE);
+        QOS_FLOWRATE_OUTGOING rate = { 0 };
+        FAILS_WITH(QOSSetFlow(h, id, QOSSetOutgoingRate, sizeof rate, &rate, 0, NULL), ERROR_NOT_SUPPORTED);
+        ULONG sz = 0;
+        FAILS_WITH(QOSEnumerateFlows(h, &sz, NULL), ERROR_INSUFFICIENT_BUFFER);
+        CHECK(sz == sizeof(QOS_FLOWID));
+        QOS_FLOWID ids[4] = { 0 };
+        sz = sizeof ids;
+        CHECK(QOSEnumerateFlows(h, &sz, ids) && sz == sizeof(QOS_FLOWID) && ids[0] == id);
+        ULONG qs = sizeof v;
+        FAILS_WITH(QOSQueryFlow(h, id, QOSQueryOutgoingRate, &qs, &v, 0, NULL), ERROR_NOT_SUPPORTED);
+        FAILS_WITH(QOSNotifyFlow(h, id, QOSNotifyAvailable, &qs, &v, 0, NULL), ERROR_NOT_SUPPORTED);
+        struct sockaddr_in to2 = { AF_INET, htons(9), { { { 127, 0, 0, 1 } } } };
+        FAILS_WITH(QOSStartTrackingClient(h, (SOCKADDR *)&to2, 0), ERROR_NOT_SUPPORTED);
+        FAILS_WITH(QOSStopTrackingClient(h, (SOCKADDR *)&to2, 0), ERROR_NOT_SUPPORTED);
+        OVERLAPPED ov = { 0 };
+        FAILS_WITH(QOSCancel(h, &ov), ERROR_NOT_FOUND);
+        FAILS_WITH(QOSCancel((HANDLE)(ULONG_PTR)0x1234, &ov), ERROR_INVALID_HANDLE);
+        CHECK(QOSCloseHandle(h) && tos(a, 0) == 0);
+        closesocket(a);
+    }
+    /* a dual-stack IPv6 socket marks its IPv4-mapped packets too: IP_TOS as well as IPV6_TCLASS (review 117 L12) */
+    {
+        SOCKET d = socket(AF_INET6, SOCK_DGRAM, 0);
+        if (d != INVALID_SOCKET) {
+            int off = 0;
+            setsockopt(d, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&off, sizeof off);
+            HANDLE h = NULL;
+            CHECK(QOSCreateHandle(&ver, &h));
+            id = 0;
+            CHECK(QOSAddSocketToFlow(h, d, NULL, QOSTrafficTypeVoice, 0, &id) && tos(d, 1) == 56 << 2);
+            CHECK(tos(d, 0) == 56 << 2);
+            CHECK(QOSCloseHandle(h) && tos(d, 1) == 0 && tos(d, 0) == 0);
+            closesocket(d);
+        }
+    }
+
     closesocket(u); closesocket(u2); if (u6 != INVALID_SOCKET) closesocket(u6);
     WSACleanup();
     if (!fails) printf("QWAVE OK\n");

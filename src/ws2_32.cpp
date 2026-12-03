@@ -901,7 +901,9 @@ static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_sock *sock_new(tt_object *o, int family, int type, int proto)
 {
     tt_sock *s = new tt_sock();
+    static uint64_t serials;
     s->o = o; s->family = family; s->type = type; s->proto = proto;
+    s->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
     o->u.file.sock = s; o->u.file.overlapped = true;
     return s;
 }
@@ -985,11 +987,15 @@ void tt_ws2::pins_drop_below(tt_thread *t, uintptr_t below, bool all)
     }
 }
 /* qwave.cpp: the IP traffic class of a socket's descriptor (IP_TOS / IPV6_TCLASS): *old gets the value it has, tclass >= 0
- * replaces it. 0, or the Winsock error (WSANOTINITIALISED, WSAENOTSOCK, WSAEAFNOSUPPORT for a socket that is not IP) */
-int tt_sock_traffic_class(SOCKET h, int tclass, int *old)
+ * replaces it. serial: the socket's (tt_sock::serial); want != 0: only that socket, another one under the SOCKET value is
+ * WSAENOTSOCK (review 117 L8). 0, or the Winsock error (WSANOTINITIALISED, WSAENOTSOCK, WSAEAFNOSUPPORT for a socket
+ * that is not IP). An IPv6 socket gets IP_TOS too: its IPv4-mapped packets of a dual-stack socket use that (L12) */
+int tt_sock_traffic_class(SOCKET h, int tclass, int *old, uint64_t want, uint64_t *serial)
 {
     sref r;
     if (!r.get(h)) return wsa_error;
+    if (want && r.s->serial != want) return WSAENOTSOCK;
+    if (serial) *serial = r.s->serial;
     int lvl, opt;
     if (r.s->family == AF_INET) { lvl = IPPROTO_IP; opt = IP_TOS; }
     else if (r.s->family == AF_INET6) { lvl = IPPROTO_IPV6; opt = IPV6_TCLASS; }
@@ -998,6 +1004,7 @@ int tt_sock_traffic_class(SOCKET h, int tclass, int *old)
     if (getsockopt(r.fd, lvl, opt, &cur, &l)) return errno_to_wsa(errno);
     if (old) *old = cur;
     if (tclass >= 0 && setsockopt(r.fd, lvl, opt, &tclass, sizeof tclass)) return errno_to_wsa(errno);
+    if (tclass >= 0 && r.s->family == AF_INET6) setsockopt(r.fd, IPPROTO_IP, IP_TOS, &tclass, sizeof tclass);   /* (v6-only: refused, fine) */
     return 0;
 }
 SOCKET tt_ws2::sock_handle(int fd, int family, int type, int proto, bool inherit, tt_sock **out)
