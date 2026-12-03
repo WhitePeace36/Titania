@@ -113,7 +113,9 @@ tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool n
     snprintf(L->icu, sizeof L->icu, "%s", icu);
     UErrorCode e = U_ZERO_ERROR;
     if (uloc_addLikelySubtags(icu, L->full, sizeof L->full, &e) <= 0 || U_FAILURE(e)) snprintf(L->full, sizeof L->full, "%s", icu);
-    memcpy(L->name, name, sizeof L->name);
+    /* up to the terminator: the caller's name may be shorter than the field (bug: the whole field was copied, a
+     * read past the invariant locale's 1-character name on the stack; make asan) */
+    for (size_t i = 0; i + 1 < sizeof L->name / sizeof *L->name && name[i]; i++) L->name[i] = name[i];
     locs[n] = L;
     nlocs.store(n + 1, std::memory_order_release);
     return L;
