@@ -581,7 +581,8 @@ static void test_proxy_dll(void)
     IRpcStubBuffer_Release(stub);
     CHECK(IRpcStubBuffer_QueryInterface(stub, &IID_IStream, &q) == E_NOINTERFACE);
     CHECK(IRpcStubBuffer_Release(stub) == 0 && other.refs == 1 && gPFactory.RefCount == 1);
-    /* a proxy: stubless methods need the NDR engine, which raises RPC_S_CANNOT_SUPPORT for now */
+    /* a proxy whose stubless methods have no MIDL_STUBLESS_PROXY_INFO (nothing for the NDR engine to
+     * interpret): they raise RPC_S_CANNOT_SUPPORT */
     IRpcProxyBuffer *pb = NULL;
     ITest *itf = NULL;
     CHECK(IPSFactoryBuffer_CreateProxy(f, NULL, &IID_IStream, &pb, (void **)&itf) == E_NOINTERFACE);

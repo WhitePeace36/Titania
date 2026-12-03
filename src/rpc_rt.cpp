@@ -1,0 +1,1127 @@
+/*
+ * rpcrt4's runtime for plain (non-COM) RPC over ncalrpc and ncacn_np: string bindings, binding handles, the
+ * server (protocol sequences, interfaces, listening), a local endpoint mapper, context handles and
+ * impersonation. The NDR engine (src/ndr_call.cpp) marshals; this file moves the bytes.
+ *
+ *  - Transport: Titania's own. An endpoint is a unix stream socket in <runtime dir>/titania-<prefix hash>/
+ *    com/rpc/ (the out-of-process COM directory, src/orpc.cpp: private 0700 directories of this user); both
+ *    ends check the peer as the handle broker does (same user, same PID namespace, a Titania process).
+ *    ncacn_np's pipe names and ncalrpc's port names map to socket names; only the local machine is reachable.
+ *  - Associations: a client binding handle (and the context handles opened through it) owns one association
+ *    with the server: a random id sent when each of its connections opens. A binding has as many connections
+ *    as it has concurrent calls. When the association's last connection closes (RpcBindingFree with no context
+ *    handle left, or the client's death), the server runs the rundown routines of its context handles.
+ *  - Messages: request { len, type, procnum, flags, interface id + version, object uuid } + NDR data; reply
+ *    { len, type (reply/fault), status } + NDR data. Payloads are 8-aligned in memory (NDR alignment).
+ *  - Endpoint mapper: RpcEpRegister writes <dir>/ep-<interface>-<major>-<protseq>-<pid> with the endpoint;
+ *    a binding without an endpoint resolves to a live registrant (or the interface's well-known endpoint).
+ */
+#include "ndr.h"
+#include "orpc.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
+
+using namespace ndr;
+
+namespace {
+
+typedef HANDLE (WINAPI *ct_t)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+template <class F> F fn(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+
+constexpr DWORD RPC_S_DUPLICATE_ENDPOINT = 1740, RPC_S_SERVER_TOO_BUSY = 1723, RPC_S_ACCESS_DENIED = 5,
+                RPC_S_INVALID_ENDPOINT = 1706, RPC_S_OBJECT_NOT_FOUND = 1710, RPC_S_BINDING_HAS_NO_AUTH = 1746,
+                RPC_S_MGR_TYPE_UNKNOWN = 1716, RPC_S_INVALID_STRING_UUID_ = 1705, RPC_S_MAX_CALLS_TOO_SMALL_ = 1742;
+const GUID nil_uuid = {};
+
+/* ------------------------------------------------------------------ strings */
+
+std::string lower(std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); return s; }
+char *dup_a(const std::string &s)
+{
+    char *p = (char *)tt_heap_alloc(s.size() + 1, false);
+    if (p) memcpy(p, s.c_str(), s.size() + 1);
+    return p;
+}
+WCHAR *dup_w(const std::string &s)
+{
+    int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+    WCHAR *p = (WCHAR *)tt_heap_alloc((size_t)(n > 0 ? n : 1) * 2, false);
+    if (p) { if (n > 0) tt_utf8_to_utf16(s.c_str(), -1, p, n); else p[0] = 0; }
+    return p;
+}
+std::string from_w(const WCHAR *w) { if (!w) return std::string(); tt::U8 u(w); return u.c_str() ? std::string(u.c_str()) : std::string(); }
+std::string guid_text(const GUID &g)
+{
+    char b[40];
+    snprintf(b, sizeof b, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    return b;
+}
+bool parse_guid(const std::string &s, GUID *g)
+{
+    typedef LONG (WINAPI *f_t)(const char *, GUID *);
+    return !fn<f_t>("rpcrt4", "UuidFromStringA")(s.c_str(), g);
+}
+
+/* ------------------------------------------------------------------ bindings */
+
+enum Protseq { PS_NONE, PS_LRPC, PS_NP };
+Protseq protseq_of(const std::string &p, DWORD *st)
+{
+    std::string l = lower(p);
+    if (l == "ncalrpc") return PS_LRPC;
+    if (l == "ncacn_np") return PS_NP;
+    if (l == "ncacn_ip_tcp" || l == "ncadg_ip_udp" || l == "ncacn_http" || l == "ncacn_spx" || l == "ncacn_nb_tcp" || l == "ncacn_dnet_nsp" ||
+        l == "ncadg_ipx" || l == "ncacn_at_dsp" || l == "ncacn_vns_spp" || l == "ncadg_mq" || l == "ncacn_hvsocket")
+        *st = RPC_S_PROTSEQ_NOT_SUPPORTED;
+    else *st = RPC_S_INVALID_RPC_PROTSEQ;
+    return PS_NONE;
+}
+/* the machine names that mean this one */
+bool local_address(const std::string &a)
+{
+    if (a.empty() || a == "." || lower(a) == "localhost" || a == "127.0.0.1" || a == "::1") return true;
+    std::string s = a;
+    if (s.size() > 2 && s[0] == '\\' && s[1] == '\\') s = s.substr(2);
+    if (s == "." || lower(s) == "localhost") return true;
+    char host[256] = {};
+    typedef BOOL (WINAPI *gcn_t)(char *, DWORD *);
+    DWORD n = sizeof host;
+    if (fn<gcn_t>("kernel32", "GetComputerNameA")(host, &n)) return lower(s) == lower(host);
+    return false;
+}
+
+struct Conn { int fd = -1; };
+struct Binding {
+    uint32_t magic = 0x42435052;   /* 'RPCB' */
+    bool server = false;
+    std::string protseq, addr, endpoint, options;
+    GUID object = {};
+    uint64_t assoc = 0;            /* the association's id (client) */
+    LONG refs = 1;                 /* the handle and its context handles */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<int> idle;         /* open connections between calls */
+    struct ServerCall *call = nullptr;   /* server binding: the call it stands for */
+    ~Binding() { for (int fd : idle) close(fd); magic = 0; }
+};
+Binding *binding_of(void *h)
+{
+    Binding *b = (Binding *)h;
+    if (!b || b->magic != 0x42435052) return nullptr;
+    return b;
+}
+void binding_release(Binding *b) { if (b && !__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL)) delete b; }
+
+/* "ObjUuid@protseq:address[endpoint,options]" */
+DWORD parse_string_binding(const std::string &s, std::string *obj, std::string *ps, std::string *addr, std::string *ep, std::string *opt)
+{
+    size_t at = s.find('@'), colon;
+    size_t start = 0;
+    obj->clear(); ps->clear(); addr->clear(); ep->clear(); opt->clear();
+    if (at != std::string::npos && at < s.find(':')) { *obj = s.substr(0, at); start = at + 1; }
+    colon = s.find(':', start);
+    if (colon == std::string::npos) return RPC_S_INVALID_STRING_BINDING;
+    *ps = s.substr(start, colon - start);
+    size_t br = s.find('[', colon + 1);
+    *addr = s.substr(colon + 1, br == std::string::npos ? std::string::npos : br - colon - 1);
+    if (br != std::string::npos) {
+        size_t end = s.find(']', br);
+        if (end == std::string::npos || end + 1 != s.size()) return RPC_S_INVALID_STRING_BINDING;
+        std::string in = s.substr(br + 1, end - br - 1);
+        size_t comma = in.find(',');
+        std::string first = in.substr(0, comma);
+        if (first.compare(0, 9, "endpoint=") == 0) first = first.substr(9);
+        *ep = first;
+        if (comma != std::string::npos) *opt = in.substr(comma + 1);
+    }
+    if (!obj->empty()) { GUID g; if (!parse_guid(*obj, &g)) return RPC_S_INVALID_STRING_UUID_; }
+    return 0;
+}
+
+std::string compose(const std::string &obj, const std::string &ps, const std::string &addr, const std::string &ep, const std::string &opt)
+{
+    std::string s;
+    if (!obj.empty()) s += obj + "@";
+    s += ps + ":" + addr;
+    if (!ep.empty() || !opt.empty()) { s += "[" + ep; if (!opt.empty()) s += "," + opt; s += "]"; }
+    return s;
+}
+
+/* ------------------------------------------------------------------ endpoints: socket paths */
+
+std::string rpc_dir(void)
+{
+    const char *com = orpc::com_directory();
+    if (!com || !*com) return std::string();
+    std::string d = std::string(com) + "/rpc";
+    mkdir(d.c_str(), 0700);
+    struct stat st;
+    if (lstat(d.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0777) != 0700) return std::string();
+    return d;
+}
+/* the socket file name of an endpoint: endpoint names are case-insensitive */
+std::string endpoint_file(Protseq ps, const std::string &ep)
+{
+    std::string e = lower(ep), out = ps == PS_NP ? "np-" : "lrpc-";
+    if (e.size() > 60) {
+        uint64_t h = 1469598103934665603ull;
+        for (char c : e) h = (h ^ (unsigned char)c) * 1099511628211ull;
+        char b[24]; snprintf(b, sizeof b, "h%016llx", (unsigned long long)h);
+        return out + b;
+    }
+    for (unsigned char c : e) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') out += (char)c;
+        else { char b[4]; snprintf(b, sizeof b, "%%%02x", c); out += b; }
+    }
+    return out;
+}
+bool endpoint_addr(const std::string &dir, const std::string &file, sockaddr_un *sa)
+{
+    memset(sa, 0, sizeof *sa);
+    sa->sun_family = AF_UNIX;
+    std::string p = dir + "/" + file;
+    if (p.size() >= sizeof sa->sun_path) {
+        static int dfd = -1;
+        if (dfd < 0) { int f = open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC); int e = -1; if (!__atomic_compare_exchange_n(&dfd, &e, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) close(f); }
+        snprintf(sa->sun_path, sizeof sa->sun_path, "/proc/self/fd/%d/%s", dfd, file.c_str());
+        return dfd >= 0 && strlen(sa->sun_path) < sizeof sa->sun_path - 1;
+    }
+    memcpy(sa->sun_path, p.c_str(), p.size() + 1);
+    return true;
+}
+
+/* ------------------------------------------------------------------ the wire */
+
+enum : uint32_t { T_HELLO = 0x4F4C4548, T_CALL = 1, T_REPLY = 2, T_FAULT = 3 };
+struct Hello { uint32_t type; uint32_t pid; uint64_t assoc; };
+struct ReqHdr { uint32_t len, type, procnum, flags; GUID itf; uint16_t vmaj, vmin; GUID object; uint32_t pad; };
+struct RepHdr { uint32_t len, type, status, pad; };
+static_assert(sizeof(ReqHdr) % 8 == 0 && sizeof(RepHdr) % 8 == 0, "8-aligned payloads");
+constexpr uint32_t MAX_MSG = 128u << 20;
+
+bool write_all(int fd, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    while (n) {
+        ssize_t k = send(fd, b, n, MSG_NOSIGNAL);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        b += k; n -= (size_t)k;
+    }
+    return true;
+}
+bool read_all(int fd, void *p, size_t n)
+{
+    uint8_t *b = (uint8_t *)p;
+    while (n) {
+        ssize_t k = recv(fd, b, n, 0);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        b += k; n -= (size_t)k;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ the server */
+
+struct Itf {
+    const RPC_INTERFACE_ *spec;
+    GUID mgr_type;
+    void *epv;
+    unsigned flags;
+    void *callback;               /* RPC_IF_CALLBACK_FN */
+};
+struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
+/* busy: the calls of one thread using it (context handles are serialized, as Windows' default: another call
+ * with it waits, so a Close cannot free it under a running call) */
+struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int busy; pthread_t owner; };
+struct Assoc { DWORD pid; uint64_t id; int conns = 0; std::unordered_map<std::string, SCtx *> ctxs; };
+struct ServerCall { Binding binding; Assoc *assoc; DWORD client_pid; bool impersonating = false; };
+void revert_thread(void)
+{
+    static void *rev;
+    ((BOOL (WINAPI *)(void))tt_cached_builtin(&rev, "advapi32", "RevertToSelf"))();
+}
+
+pthread_mutex_t srv_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t srv_cond = PTHREAD_COND_INITIALIZER;
+std::vector<Itf> *itfs;
+std::vector<Endpoint> *endpoints;
+std::unordered_map<std::string, Assoc *> *assocs;
+bool listening, stop_requested;
+int active_calls;
+__thread ServerCall *t_call;
+
+void srv_init_locked(void)
+{
+    if (!itfs) { itfs = new std::vector<Itf>; endpoints = new std::vector<Endpoint>; assocs = new std::unordered_map<std::string, Assoc *>; }
+}
+std::string assoc_key(DWORD pid, uint64_t id) { char b[40]; snprintf(b, sizeof b, "%u-%016llx", (unsigned)pid, (unsigned long long)id); return b; }
+
+const Itf *find_itf_locked(const GUID &id, uint16_t vmaj, uint16_t vmin, const GUID &obj)
+{
+    if (!itfs) return nullptr;
+    for (const Itf &i : *itfs)
+        if (i.spec->InterfaceId.guid == id && i.spec->InterfaceId.ver.major == vmaj && i.spec->InterfaceId.ver.minor >= vmin) return &i;
+    (void)obj;
+    return nullptr;
+}
+
+/* one call on a server connection: dispatch, then the reply */
+void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc *a, DWORD pid)
+{
+    /* a copy: RpcServerRegisterIf / UnregisterIf may grow or shrink the table while the call runs (review 153 M3) */
+    Itf copy;
+    const Itf *itf = nullptr;
+    bool live;
+    {
+        tt::ScopedLock l(srv_lock);
+        if (const Itf *f = find_itf_locked(h.itf, h.vmaj, h.vmin, h.object)) { copy = *f; itf = &copy; }
+        live = itf && (listening || (itf->flags & 1 /* RPC_IF_AUTOLISTEN */));
+        if (live) active_calls++;
+    }
+    DWORD st = 0;
+    RPC_MESSAGE_ msg = {};
+    ServerCall call;
+    call.binding.server = true;
+    call.binding.call = &call;
+    call.assoc = a;
+    call.client_pid = pid;
+    call.binding.object = h.object;
+    if (!itf) st = RPC_S_UNKNOWN_IF;
+    else if (!live) st = RPC_S_SERVER_TOO_BUSY;
+    else if (!itf->spec->DispatchTable || h.procnum >= itf->spec->DispatchTable->DispatchTableCount) st = RPC_S_PROCNUM_OUT_OF_RANGE;
+    if (!st) {
+        msg.Handle = &call.binding;
+        msg.DataRepresentation = 0x10;
+        msg.Buffer = payload;
+        msg.BufferLength = plen;
+        msg.ProcNum = h.procnum;
+        msg.RpcInterfaceInformation = (void *)itf->spec;
+        msg.ManagerEpv = itf->epv;
+        ServerCall *outer = t_call;
+        t_call = &call;
+        if (itf->callback) {
+            /* the interface's security callback: anything but RPC_S_OK refuses the call */
+            DWORD r = ((DWORD (WINAPI *)(const void *, void *))itf->callback)(itf->spec, &call.binding);
+            if (r) st = RPC_S_ACCESS_DENIED;
+        }
+        if (!st) st = ndr::dispatch(&msg, itf->spec->DispatchTable->DispatchTable[h.procnum]);
+        if (call.impersonating) revert_thread();   /* a routine that did not revert: the thread is the server again */
+        t_call = outer;
+    }
+    if (live) {
+        tt::ScopedLock l(srv_lock);
+        if (!--active_calls) pthread_cond_broadcast(&srv_cond);
+    }
+    uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
+    RepHdr r = { (uint32_t)sizeof(RepHdr), st ? T_FAULT : T_REPLY, st, 0 };
+    if (!st) r.len += msg.BufferLength;
+    bool ok = write_all(fd, &r, sizeof r);
+    if (ok && !st && msg.BufferLength) write_all(fd, reply, msg.BufferLength);
+    if (reply) tt_heap_free(reply);
+}
+void assoc_end(Assoc *a)
+{
+    /* the association is over: its context handles run down (on this thread, which has a TEB) */
+    std::vector<SCtx *> list;
+    for (auto &k : a->ctxs) list.push_back(k.second);
+    a->ctxs.clear();
+    for (SCtx *s : list) {
+        if (s->rundown && s->h.userContext) s->rundown(s->h.userContext);
+        delete s;
+    }
+    delete a;
+}
+struct ConnArg { int fd; DWORD pid; };
+DWORD WINAPI conn_thread(void *p)
+{
+    ConnArg arg = *(ConnArg *)p;
+    delete (ConnArg *)p;
+    int fd = arg.fd;
+    Hello hello;
+    Assoc *a = nullptr;
+    if (read_all(fd, &hello, sizeof hello) && hello.type == T_HELLO && hello.pid == arg.pid) {
+        tt::ScopedLock l(srv_lock);
+        std::string k = assoc_key(arg.pid, hello.assoc);
+        auto it = assocs->find(k);
+        if (it == assocs->end()) { a = new Assoc; a->pid = arg.pid; a->id = hello.assoc; (*assocs)[k] = a; }
+        else a = it->second;
+        a->conns++;
+    }
+    while (a) {
+        ReqHdr h;
+        if (!read_all(fd, &h, sizeof h)) break;
+        if (h.type != T_CALL || h.len < sizeof h || h.len > MAX_MSG) break;   /* a malformed stream ends the connection */
+        uint32_t plen = h.len - (uint32_t)sizeof h;
+        uint8_t *payload = (uint8_t *)tt_heap_alloc(plen + 8, false);
+        if (!payload) break;
+        if (plen && !read_all(fd, payload, plen)) { tt_heap_free(payload); break; }
+        serve_call(fd, h, payload, plen, a, arg.pid);
+        tt_heap_free(payload);
+    }
+    close(fd);
+    if (a) {
+        bool last;
+        {
+            tt::ScopedLock l(srv_lock);
+            last = !--a->conns;
+            if (last) assocs->erase(assoc_key(a->pid, a->id));
+        }
+        if (last) assoc_end(a);
+    }
+    return 0;
+}
+DWORD WINAPI accept_thread(void *p)
+{
+    int lfd = (int)(intptr_t)p;
+    for (;;) {
+        int fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EINVAL || errno == EBADF) return 0;   /* the endpoint was closed */
+            continue;
+        }
+        struct ucred cr; socklen_t cl = sizeof cr;
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || !tt_hb_peer_ok(fd)) { close(fd); continue; }
+        ConnArg *a = new ConnArg{ fd, (DWORD)cr.pid };
+        HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, conn_thread, a, 0, nullptr);
+        if (!t) { close(fd); delete a; continue; }
+        fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    }
+}
+
+DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
+{
+    DWORD st = 0;
+    Protseq ps = protseq_of(protseq, &st);
+    if (ps == PS_NONE) return st;
+    std::string ep = ep_in ? *ep_in : std::string();
+    if (ep_in && ep.empty()) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    if (ps == PS_NP && ep_in) {
+        std::string l = lower(ep);
+        if (l.compare(0, 6, "\\pipe\\") != 0) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    }
+    if (!ep_in) {   /* a dynamic endpoint */
+        uint8_t r[8]; if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) return RPC_S_CANT_CREATE_ENDPOINT;
+        char b[40];
+        snprintf(b, sizeof b, "%sLRPC-%02x%02x%02x%02x%02x%02x%02x%02x", ps == PS_NP ? "\\pipe\\" : "", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        ep = b;
+    }
+    std::string dir = rpc_dir();
+    if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
+    std::string file = endpoint_file(ps, ep);
+    tt::ScopedLock l(srv_lock);
+    srv_init_locked();
+    for (Endpoint &e : *endpoints) if (e.ps == ps && lower(e.name) == lower(ep)) return 0;   /* ours already */
+    sockaddr_un sa;
+    if (!endpoint_addr(dir, file, &sa)) return RPC_S_CANT_CREATE_ENDPOINT;
+    /* a socket file of a live server: the endpoint is taken; of a dead one: replaced */
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (probe >= 0) {
+        bool live = !connect(probe, (sockaddr *)&sa, sizeof sa);
+        close(probe);
+        if (live) return RPC_S_DUPLICATE_ENDPOINT;
+    }
+    std::string path = dir + "/" + file;
+    unlink(path.c_str());
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa) || listen(fd, 64)) {
+        if (fd >= 0) close(fd);
+        return errno == EADDRINUSE ? RPC_S_DUPLICATE_ENDPOINT : RPC_S_CANT_CREATE_ENDPOINT;
+    }
+    HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 128 << 10, accept_thread, (void *)(intptr_t)fd, 0, nullptr);
+    if (!t) { close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
+    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    endpoints->push_back({ ps, ps == PS_NP ? "ncacn_np" : "ncalrpc", ep, path, fd });
+    return 0;
+}
+
+/* ------------------------------------------------------------------ the endpoint mapper */
+
+std::string ep_prefix(const GUID &itf, uint16_t vmaj, Protseq ps)
+{
+    return "ep-" + guid_text(itf) + "-" + std::to_string(vmaj) + "-" + (ps == PS_NP ? "np" : "lrpc") + "-";
+}
+bool pid_alive(DWORD pid) { return pid && (!kill((pid_t)pid, 0) || errno == EPERM); }
+/* a live registrant's endpoint for the interface */
+bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
+{
+    std::string dir = rpc_dir();
+    if (dir.empty()) return false;
+    std::string pre = ep_prefix(itf, vmaj, ps);
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (dirent *e = readdir(d)) {
+        if (strncmp(e->d_name, pre.c_str(), pre.size())) continue;
+        DWORD pid = (DWORD)strtoul(e->d_name + pre.size(), nullptr, 10);
+        std::string path = dir + "/" + e->d_name;
+        if (!pid_alive(pid)) { unlink(path.c_str()); continue; }
+        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) continue;
+        char b[512];
+        ssize_t n = read(fd, b, sizeof b - 1);
+        close(fd);
+        if (n <= 0) continue;
+        b[n] = 0;
+        /* bug (found by the test): process ids are reused (a dead registrant's id may belong to another process
+         * now, always so in a new pid namespace): the registration counts only while its socket answers */
+        sockaddr_un sa;
+        if (!endpoint_addr(dir, endpoint_file(ps, b), &sa)) continue;
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (s < 0) continue;
+        bool live = !connect(s, (sockaddr *)&sa, sizeof sa);
+        int why = errno;
+        close(s);
+        if (!live) { if (why == ECONNREFUSED || why == ENOENT) unlink(path.c_str()); continue; }
+        *ep = b;
+        found = true;
+        break;
+    }
+    closedir(d);
+    return found;
+}
+DWORD resolve(Binding *b, const RPC_INTERFACE_ *itf)
+{
+    if (!b->endpoint.empty()) return 0;
+    DWORD st;
+    Protseq ps = protseq_of(b->protseq, &st);
+    if (!itf) return EPT_S_NOT_REGISTERED;
+    /* the interface's well-known endpoints first ([endpoint] in the IDL) */
+    for (unsigned i = 0; i < itf->RpcProtseqEndpointCount && itf->RpcProtseqEndpoint; i++) {
+        const RPC_PROTSEQ_ENDPOINT_ &pe = itf->RpcProtseqEndpoint[i];
+        if (pe.RpcProtocolSequence && pe.Endpoint && lower((const char *)pe.RpcProtocolSequence) == lower(b->protseq)) {
+            b->endpoint = (const char *)pe.Endpoint;
+            return 0;
+        }
+    }
+    std::string ep;
+    if (!ep_lookup(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) return EPT_S_NOT_REGISTERED;
+    b->endpoint = ep;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ the client */
+
+int connect_endpoint(Binding *b)
+{
+    DWORD st;
+    Protseq ps = protseq_of(b->protseq, &st);
+    std::string dir = rpc_dir();
+    if (ps == PS_NONE || dir.empty()) return -1;
+    sockaddr_un sa;
+    if (!endpoint_addr(dir, endpoint_file(ps, b->endpoint), &sa)) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (sockaddr *)&sa, sizeof sa) || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
+    Hello h = { T_HELLO, (uint32_t)getpid(), b->assoc };
+    if (!write_all(fd, &h, sizeof h)) { close(fd); return -1; }
+    return fd;
+}
+
+} // namespace
+
+/* ------------------------------------------------------------------ the engine's hooks */
+
+DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
+{
+    *fault = 0;
+    Binding *b = binding_of(handle);
+    if (!b) return RPC_S_INVALID_BINDING;
+    if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
+    const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
+    int fd = -1;
+    {
+        tt::ScopedLock l(b->lock);
+        DWORD st = resolve(b, itf);
+        if (st) return st;
+        if (!b->idle.empty()) { fd = b->idle.back(); b->idle.pop_back(); }
+    }
+    if (!local_address(b->addr)) return RPC_S_SERVER_UNAVAILABLE;
+    if (fd < 0) fd = connect_endpoint(b);
+    if (fd < 0) return RPC_S_SERVER_UNAVAILABLE;
+    ReqHdr h = {};
+    h.len = (uint32_t)sizeof h + msg->BufferLength;
+    h.type = T_CALL;
+    h.procnum = msg->ProcNum;
+    if (itf) { h.itf = itf->InterfaceId.guid; h.vmaj = itf->InterfaceId.ver.major; h.vmin = itf->InterfaceId.ver.minor; }
+    h.object = b->object;
+    if (!write_all(fd, &h, sizeof h) || (msg->BufferLength && !write_all(fd, msg->Buffer, msg->BufferLength))) { close(fd); return RPC_S_SERVER_UNAVAILABLE; }
+    RepHdr r;
+    if (!read_all(fd, &r, sizeof r) || r.len < sizeof r || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) { close(fd); return RPC_S_CALL_FAILED; }
+    uint32_t plen = r.len - (uint32_t)sizeof r;
+    uint8_t *p = (uint8_t *)tt_heap_alloc(plen + 8, false);
+    if (!p) { close(fd); return RPC_S_OUT_OF_MEMORY; }
+    if (plen && !read_all(fd, p, plen)) { tt_heap_free(p); close(fd); return RPC_S_CALL_FAILED; }
+    {
+        tt::ScopedLock l(b->lock);
+        b->idle.push_back(fd);
+    }
+    if (r.type == T_FAULT) { tt_heap_free(p); *fault = r.status ? r.status : RPC_S_CALL_FAILED; msg->Buffer = nullptr; msg->BufferLength = 0; return 0; }
+    msg->Buffer = p;
+    msg->BufferLength = plen;
+    return 0;
+}
+
+/* client context handles */
+struct CCtx { uint32_t magic; Binding *b; uint32_t attr; GUID uuid; };
+constexpr uint32_t CCTX_MAGIC = 0x58544343;   /* 'CCTX' */
+static CCtx *cctx_of(void *p) { CCtx *c = (CCtx *)p; return c && c->magic == CCTX_MAGIC ? c : nullptr; }
+void tt_rpc_cctx_marshal(void *ctx, uint8_t *wire)
+{
+    memset(wire, 0, 20);
+    CCtx *c = cctx_of(ctx);
+    if (c) { memcpy(wire, &c->attr, 4); memcpy(wire + 4, &c->uuid, 16); }
+}
+DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
+{
+    GUID g; uint32_t attr;
+    memcpy(&attr, wire, 4); memcpy(&g, wire + 4, 16);
+    CCtx *old = cctx_of(*var);
+    if (g == nil_uuid) {   /* the server closed it */
+        if (old) { old->magic = 0; binding_release(old->b); delete old; }
+        *var = nullptr;
+        return 0;
+    }
+    if (old && old->uuid == g) return 0;
+    Binding *b = binding_of(binding);
+    if (!b) return RPC_S_INVALID_BINDING;
+    CCtx *c = new CCtx{ CCTX_MAGIC, b, attr, g };
+    __atomic_add_fetch(&b->refs, 1, __ATOMIC_ACQ_REL);   /* the context handle keeps the association */
+    *var = c;
+    return 0;
+}
+void *tt_rpc_cctx_binding(void *ctx) { CCtx *c = cctx_of(ctx); return c ? c->b : nullptr; }
+
+/* server context handles of the current call's association */
+NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status)
+{
+    *status = 0;
+    ServerCall *call = t_call;
+    if (!call) { *status = RPC_X_SS_CANNOT_GET_CALL_HANDLE; return nullptr; }
+    GUID g = {};
+    if (wire) memcpy(&g, wire + 4, 16);
+    if (!wire || g == nil_uuid) {
+        SCtx *s = new SCtx{};
+        return &s->h;
+    }
+    (void)in;
+    std::string key = guid_text(g);
+    tt::ScopedLock l(srv_lock);
+    for (;;) {   /* looked up again after every wait: the call that had it may have closed it */
+        auto it = call->assoc->ctxs.find(key);
+        if (it == call->assoc->ctxs.end()) { *status = RPC_X_SS_CONTEXT_MISMATCH; return nullptr; }
+        SCtx *x = it->second;
+        if (x->busy && !pthread_equal(x->owner, pthread_self())) { pthread_cond_wait(&srv_cond, &srv_lock); continue; }
+        x->busy++;
+        x->owner = pthread_self();
+        return &x->h;
+    }
+}
+/* the call is over with a context handle it received and did not send back */
+void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
+{
+    SCtx *s = (SCtx *)h;
+    tt::ScopedLock l(srv_lock);
+    if (s->busy && !--s->busy) pthread_cond_broadcast(&srv_cond);
+}
+void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)(void *))
+{
+    SCtx *s = (SCtx *)h;
+    ServerCall *call = t_call;
+    memset(wire, 0, 20);
+    tt::ScopedLock l(srv_lock);
+    if (!s->h.userContext) {   /* closed: no longer the association's */
+        if (s->registered && call) call->assoc->ctxs.erase(guid_text(s->uuid));
+        if (s->busy > 1) { s->busy--; return; }   /* the same call has it in another parameter: freed there */
+        if (s->registered) pthread_cond_broadcast(&srv_cond);   /* waiters look it up again: gone */
+        delete s;
+        return;
+    }
+    if (s->busy && !--s->busy) pthread_cond_broadcast(&srv_cond);
+    if (!s->registered) {
+        if (!call) { delete s; return; }
+        typedef LONG (WINAPI *uc_t)(GUID *);
+        fn<uc_t>("rpcrt4", "UuidCreate")(&s->uuid);
+        s->rundown = rundown;
+        s->registered = true;
+        call->assoc->ctxs[guid_text(s->uuid)] = s;
+    }
+    memcpy(wire + 4, &s->uuid, 16);
+}
+DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)
+{
+    if (!itf) return RPC_S_NO_BINDINGS;
+    std::string ep;
+    Protseq ps = PS_LRPC;
+    if (!ep_lookup(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) {
+        ps = PS_NP;
+        if (!ep_lookup(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) return RPC_S_NO_BINDINGS;
+    }
+    Binding *b = new Binding;
+    b->protseq = ps == PS_NP ? "ncacn_np" : "ncalrpc";
+    b->endpoint = ep;
+    getrandom(&b->assoc, sizeof b->assoc, 0);
+    *out = b;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ exports: string bindings */
+
+static DWORD compose_common(const std::string &obj, const std::string &ps, const std::string &addr, const std::string &ep, const std::string &opt, std::string *out)
+{
+    if (!obj.empty()) { GUID g; if (!parse_guid(obj, &g)) return 1705 /* RPC_S_INVALID_STRING_UUID */; }
+    *out = compose(obj, ps, addr, ep, opt);
+    return 0;
+}
+static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
+{
+    if (!out) return RPC_S_INVALID_ARG;
+    std::string s;
+    DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
+    if (st) return (LONG)st;
+    *out = dup_a(s);
+    return *out ? 0 : RPC_S_OUT_OF_MEMORY;
+}
+static WINAPI LONG tt_RpcStringBindingComposeW(const WCHAR *obj, const WCHAR *ps, const WCHAR *addr, const WCHAR *ep, const WCHAR *opt, WCHAR **out)
+{
+    if (!out) return RPC_S_INVALID_ARG;
+    std::string s;
+    DWORD st = compose_common(from_w(obj), from_w(ps), from_w(addr), from_w(ep), from_w(opt), &s);
+    if (st) return (LONG)st;
+    *out = dup_w(s);
+    return *out ? 0 : RPC_S_OUT_OF_MEMORY;
+}
+template <class C, class D>
+static LONG parse_out(const std::string &sb, C **obj, C **ps, C **addr, C **ep, C **opt, D dup)
+{
+    std::string o, p, a, e, x;
+    DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
+    C **outs[5] = { obj, ps, addr, ep, opt };
+    for (C **q : outs) if (q) *q = nullptr;
+    if (st) return (LONG)st;
+    const std::string *v[5] = { &o, &p, &a, &e, &x };
+    for (int i = 0; i < 5; i++) if (outs[i]) *outs[i] = dup(*v[i]);
+    return 0;
+}
+static WINAPI LONG tt_RpcStringBindingParseA(const char *sb, char **obj, char **ps, char **addr, char **ep, char **opt)
+{
+    if (!sb) return RPC_S_INVALID_STRING_BINDING;
+    return parse_out<char>(sb, obj, ps, addr, ep, opt, dup_a);
+}
+static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR **ps, WCHAR **addr, WCHAR **ep, WCHAR **opt)
+{
+    if (!sb) return RPC_S_INVALID_STRING_BINDING;
+    return parse_out<WCHAR>(from_w(sb), obj, ps, addr, ep, opt, dup_w);
+}
+static LONG from_string(const std::string &sb, void **out)
+{
+    if (!out) return RPC_S_INVALID_ARG;
+    *out = nullptr;
+    std::string o, p, a, e, x;
+    DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
+    if (st) return (LONG)st;
+    Protseq ps = protseq_of(p, &st);
+    if (ps == PS_NONE) return (LONG)st;
+    if (ps == PS_NP && !e.empty() && lower(e).compare(0, 6, "\\pipe\\") != 0) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    Binding *b = new Binding;
+    b->protseq = p; b->addr = a; b->endpoint = e; b->options = x;
+    if (!o.empty()) parse_guid(o, &b->object);
+    getrandom(&b->assoc, sizeof b->assoc, 0);
+    *out = b;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(sb, out); }
+static WINAPI LONG tt_RpcBindingFromStringBindingW(const WCHAR *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(from_w(sb), out); }
+static std::string binding_text(Binding *b)
+{
+    return compose(b->object == nil_uuid ? std::string() : guid_text(b->object), b->protseq, b->addr, b->endpoint, b->options);
+}
+static WINAPI LONG tt_RpcBindingToStringBindingA(void *h, char **out)
+{
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    if (!out) return RPC_S_INVALID_ARG;
+    *out = dup_a(binding_text(b));
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingToStringBindingW(void *h, WCHAR **out)
+{
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    if (!out) return RPC_S_INVALID_ARG;
+    *out = dup_w(binding_text(b));
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingFree(void **h)
+{
+    if (!h) return RPC_S_INVALID_ARG;
+    Binding *b = binding_of(*h);
+    if (!b || b->server) return RPC_S_INVALID_BINDING;
+    binding_release(b);
+    *h = nullptr;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
+{
+    Binding *b = binding_of(src);
+    if (!dst) return RPC_S_INVALID_ARG;
+    *dst = nullptr;
+    if (!b) return RPC_S_INVALID_BINDING;
+    Binding *c = new Binding;
+    c->protseq = b->protseq; c->addr = b->addr; c->endpoint = b->endpoint; c->options = b->options; c->object = b->object;
+    c->assoc = b->assoc;   /* a copy shares the association (and its context handles) */
+    *dst = c;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingReset(void *h)
+{
+    Binding *b = binding_of(h);
+    if (!b || b->server) return RPC_S_INVALID_BINDING;
+    tt::ScopedLock l(b->lock);
+    b->endpoint.clear();
+    for (int fd : b->idle) close(fd);
+    b->idle.clear();
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingSetObject(void *h, const GUID *obj)
+{
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    b->object = obj ? *obj : nil_uuid;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
+{
+    Binding *b = binding_of(h);
+    if (!b) return RPC_S_INVALID_BINDING;
+    if (!obj) return RPC_S_INVALID_ARG;
+    *obj = b->object;
+    return 0;
+}
+/* authentication: local transports always authenticate the caller (one user); the settings are accepted */
+static WINAPI LONG tt_RpcBindingSetAuthInfoA(void *h, const char *, ULONG, ULONG, void *, ULONG) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *, ULONG, ULONG, void *, ULONG) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcBindingSetAuthInfoExA(void *h, const char *, ULONG, ULONG, void *, ULONG, void *) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *, ULONG, ULONG, void *, ULONG, void *) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcMgmtSetComTimeout(void *h, unsigned) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
+{
+    Binding *b = binding_of(h);
+    if (!b || b->server) return RPC_S_INVALID_BINDING;
+    tt::ScopedLock l(b->lock);
+    return (LONG)resolve(b, itf);
+}
+
+/* ------------------------------------------------------------------ exports: the server */
+
+static WINAPI LONG tt_RpcServerUseProtseqEpA(const char *ps, unsigned max, const char *ep, void *sd)
+{
+    (void)max; (void)sd;
+    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!ep) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    std::string e = ep;
+    return (LONG)use_protseq(ps, &e);
+}
+static WINAPI LONG tt_RpcServerUseProtseqEpW(const WCHAR *ps, unsigned max, const WCHAR *ep, void *sd)
+{
+    (void)max; (void)sd;
+    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!ep) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    std::string e = from_w(ep);
+    return (LONG)use_protseq(from_w(ps), &e);
+}
+static WINAPI LONG tt_RpcServerUseProtseqA(const char *ps, unsigned max, void *sd) { (void)max; (void)sd; if (!ps) return RPC_S_INVALID_RPC_PROTSEQ; return (LONG)use_protseq(ps, nullptr); }
+static WINAPI LONG tt_RpcServerUseProtseqW(const WCHAR *ps, unsigned max, void *sd) { (void)max; (void)sd; if (!ps) return RPC_S_INVALID_RPC_PROTSEQ; return (LONG)use_protseq(from_w(ps), nullptr); }
+
+struct BindingVector { ULONG Count; void *BindingH[1]; };
+static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
+{
+    if (!out) return RPC_S_INVALID_ARG;
+    *out = nullptr;
+    tt::ScopedLock l(srv_lock);
+    if (!endpoints || endpoints->empty()) return RPC_S_NO_BINDINGS;
+    size_t n = endpoints->size();
+    BindingVector *v = (BindingVector *)tt_heap_alloc(sizeof(BindingVector) + n * sizeof(void *), true);
+    if (!v) return RPC_S_OUT_OF_MEMORY;
+    v->Count = (ULONG)n;
+    for (size_t i = 0; i < n; i++) {
+        Binding *b = new Binding;
+        b->protseq = (*endpoints)[i].protseq;
+        b->endpoint = (*endpoints)[i].name;
+        v->BindingH[i] = b;
+    }
+    *out = v;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
+{
+    if (!v || !*v) return RPC_S_INVALID_ARG;
+    for (ULONG i = 0; i < (*v)->Count; i++) { Binding *b = binding_of((*v)->BindingH[i]); if (b) binding_release(b); }
+    tt_heap_free(*v);
+    *v = nullptr;
+    return 0;
+}
+
+static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, unsigned flags, void *cb)
+{
+    if (!spec) return RPC_S_UNKNOWN_IF;
+    GUID type = mgr ? *mgr : nil_uuid;
+    tt::ScopedLock l(srv_lock);
+    srv_init_locked();
+    for (Itf &i : *itfs)
+        if (i.spec->InterfaceId.guid == spec->InterfaceId.guid && i.spec->InterfaceId.ver.major == spec->InterfaceId.ver.major) {
+            if (i.mgr_type == type) {
+                /* Windows: the same interface and type again replaces nothing, unless the program asks for
+                 * the same manager (then it is a no-op) */
+                if (i.epv == (epv ? epv : spec->DefaultManagerEpv)) return 0;
+                return RPC_S_TYPE_ALREADY_REGISTERED;
+            }
+        }
+    Itf i;
+    i.spec = spec;
+    i.mgr_type = type;
+    i.epv = epv ? epv : spec->DefaultManagerEpv;
+    i.flags = flags;
+    i.callback = cb;
+    itfs->push_back(i);
+    return 0;
+}
+static WINAPI LONG tt_RpcServerRegisterIf(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv) { return register_if(s, mgr, epv, 0, nullptr); }
+static WINAPI LONG tt_RpcServerRegisterIfEx(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
+static WINAPI LONG tt_RpcServerRegisterIf2(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
+static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb, void *) { return register_if(s, mgr, epv, flags, cb); }
+static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GUID *mgr, unsigned wait)
+{
+    tt::ScopedLock l(srv_lock);
+    if (!itfs) return RPC_S_UNKNOWN_IF;
+    bool found = false;
+    for (size_t k = itfs->size(); k-- > 0;) {
+        Itf &i = (*itfs)[k];
+        if (spec && !(i.spec->InterfaceId.guid == spec->InterfaceId.guid && i.spec->InterfaceId.ver.major == spec->InterfaceId.ver.major)) continue;
+        if (mgr && !(i.mgr_type == *mgr)) continue;
+        itfs->erase(itfs->begin() + (long)k);
+        found = true;
+    }
+    if (!found) return RPC_S_UNKNOWN_IF;
+    if (wait) while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    return 0;
+}
+static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const GUID *mgr, int rundown) { (void)rundown; return tt_RpcServerUnregisterIf(spec, mgr, 0); }
+
+static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, unsigned dontwait)
+{
+    (void)maxcalls;
+    if (!minthreads) return RPC_S_MAX_CALLS_TOO_SMALL_;
+    tt::ScopedLock l(srv_lock);
+    if (!endpoints || endpoints->empty()) return RPC_S_NO_PROTSEQS_REGISTERED;
+    if (listening) return RPC_S_ALREADY_LISTENING;
+    listening = true;
+    stop_requested = false;
+    if (dontwait) return 0;
+    while (!stop_requested) pthread_cond_wait(&srv_cond, &srv_lock);
+    while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    listening = false;
+    stop_requested = false;
+    pthread_cond_broadcast(&srv_cond);
+    return 0;
+}
+static WINAPI LONG tt_RpcMgmtStopServerListening(void *h)
+{
+    if (h) return RPC_S_WRONG_KIND_OF_BINDING;   /* stopping another server: not supported */
+    tt::ScopedLock l(srv_lock);
+    if (!listening) return RPC_S_NOT_LISTENING;
+    stop_requested = true;
+    pthread_cond_broadcast(&srv_cond);
+    return 0;
+}
+static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
+{
+    tt::ScopedLock l(srv_lock);
+    if (!listening) return RPC_S_NOT_LISTENING;
+    while (!stop_requested && listening) pthread_cond_wait(&srv_cond, &srv_lock);
+    while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    listening = false;
+    stop_requested = false;
+    pthread_cond_broadcast(&srv_cond);
+    return 0;
+}
+static WINAPI LONG tt_RpcMgmtIsServerListening(void *h)
+{
+    if (h) return RPC_S_WRONG_KIND_OF_BINDING;
+    tt::ScopedLock l(srv_lock);
+    return listening && !stop_requested ? 0 : RPC_S_NOT_LISTENING;
+}
+static WINAPI LONG tt_RpcMgmtEnableIdleCleanup(void) { return 0; }
+
+/* ------------------------------------------------------------------ exports: the endpoint mapper */
+
+static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool replace)
+{
+    if (!spec) return RPC_S_INVALID_ARG;
+    if (!v || !v->Count) return RPC_S_NO_BINDINGS;
+    std::string dir = rpc_dir();
+    if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
+    (void)replace;
+    for (ULONG i = 0; i < v->Count; i++) {
+        Binding *b = binding_of(v->BindingH[i]);
+        if (!b) return RPC_S_INVALID_BINDING;
+        DWORD st;
+        Protseq ps = protseq_of(b->protseq, &st);
+        if (ps == PS_NONE) return (LONG)st;
+        std::string path = dir + "/" + ep_prefix(spec->InterfaceId.guid, spec->InterfaceId.ver.major, ps) + std::to_string(getpid());
+        unlink(path.c_str());
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) return RPC_S_CANT_CREATE_ENDPOINT;
+        bool ok = write(fd, b->endpoint.c_str(), b->endpoint.size()) == (ssize_t)b->endpoint.size();
+        close(fd);
+        if (!ok) return RPC_S_CANT_CREATE_ENDPOINT;
+    }
+    return 0;
+}
+static WINAPI LONG tt_RpcEpRegisterA(const RPC_INTERFACE_ *s, BindingVector *v, void *, const char *) { return ep_register(s, v, true); }
+static WINAPI LONG tt_RpcEpRegisterW(const RPC_INTERFACE_ *s, BindingVector *v, void *, const WCHAR *) { return ep_register(s, v, true); }
+static WINAPI LONG tt_RpcEpRegisterNoReplaceA(const RPC_INTERFACE_ *s, BindingVector *v, void *, const char *) { return ep_register(s, v, false); }
+static WINAPI LONG tt_RpcEpRegisterNoReplaceW(const RPC_INTERFACE_ *s, BindingVector *v, void *, const WCHAR *) { return ep_register(s, v, false); }
+static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector *v, void *)
+{
+    if (!spec) return RPC_S_INVALID_ARG;
+    if (!v || !v->Count) return RPC_S_NO_BINDINGS;
+    std::string dir = rpc_dir();
+    bool any = false;
+    for (ULONG i = 0; i < v->Count; i++) {
+        Binding *b = binding_of(v->BindingH[i]);
+        if (!b) return RPC_S_INVALID_BINDING;
+        DWORD st;
+        Protseq ps = protseq_of(b->protseq, &st);
+        if (ps == PS_NONE) continue;
+        std::string path = dir + "/" + ep_prefix(spec->InterfaceId.guid, spec->InterfaceId.ver.major, ps) + std::to_string(getpid());
+        if (!unlink(path.c_str())) any = true;
+    }
+    return any ? 0 : (LONG)EPT_S_NOT_REGISTERED;
+}
+
+/* ------------------------------------------------------------------ exports: calls in progress */
+
+static ServerCall *call_of(void *h)
+{
+    if (!h) return t_call;
+    Binding *b = binding_of(h);
+    return b && b->server ? b->call : nullptr;
+}
+/* the client is this user (the transport's peer check): the thread gets an impersonation token of the process's,
+ * as ImpersonateNamedPipeClient gives (bug, review 153 M5: only a flag, OpenThreadToken found no token) */
+static WINAPI LONG tt_RpcImpersonateClient(void *h)
+{
+    ServerCall *c = call_of(h);
+    if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
+    static void *imp;
+    if (!((BOOL (WINAPI *)(int))tt_cached_builtin(&imp, "advapi32", "ImpersonateSelf"))(2 /* SecurityImpersonation */)) return RPC_S_INTERNAL_ERROR;
+    c->impersonating = true;
+    return 0;
+}
+static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
+{
+    ServerCall *c = call_of(h);
+    if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
+    if (c->impersonating) revert_thread();
+    c->impersonating = false;
+    return 0;
+}
+static WINAPI LONG tt_RpcRevertToSelf(void) { return tt_RpcRevertToSelfEx(nullptr); }
+static WINAPI LONG tt_I_RpcBindingInqLocalClientPID(void *h, ULONG *pid)
+{
+    ServerCall *c = call_of(h);
+    if (!pid) return RPC_S_INVALID_ARG;
+    if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
+    *pid = c->client_pid;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingInqAuthClientW(void *h, void **privs, WCHAR **princ, ULONG *level, ULONG *svc, ULONG *authz)
+{
+    ServerCall *c = call_of(h);
+    if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
+    if (privs) *privs = nullptr;
+    if (princ) *princ = nullptr;
+    if (level) *level = 6;    /* RPC_C_AUTHN_LEVEL_PKT_PRIVACY: a local transport */
+    if (svc) *svc = 10;       /* RPC_C_AUTHN_WINNT */
+    if (authz) *authz = 0;
+    return 0;
+}
+static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **princ, ULONG *level, ULONG *svc, ULONG *authz)
+{
+    return tt_RpcBindingInqAuthClientW(h, privs, (WCHAR **)princ, level, svc, authz);
+}
+/* RpcExceptionFilter: as I_RpcExceptionFilter (src/rpcrt4.cpp) */
+static WINAPI int tt_RpcExceptionFilter(DWORD code)
+{
+    switch (code) {
+    case 0xC0000005: case 0xC0000006: case 0x80000002: case 0xC000001D: case 0xC0000096:
+    case 0xC00000FD: case 0x80000003: case 0xC0000194: case 0xC0000420: case 0xC0000409:
+        return 0;
+    default:
+        return 1;
+    }
+}
+static WINAPI void tt_RpcSsDestroyClientContext(void **ctx)
+{
+    if (!ctx) return;
+    CCtx *c = cctx_of(*ctx);
+    if (c) { c->magic = 0; binding_release(c->b); delete c; }
+    *ctx = nullptr;
+}
+static WINAPI LONG tt_RpcSmDestroyClientContext(void **ctx)
+{
+    if (!ctx || !cctx_of(*ctx)) return RPC_X_SS_CONTEXT_MISMATCH;
+    tt_RpcSsDestroyClientContext(ctx);
+    return 0;
+}
+static WINAPI void *tt_NDRCContextBinding(void *ctx)
+{
+    void *b = tt_rpc_cctx_binding(ctx);
+    if (!b) { static void *re; ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_cached_builtin(&re, "kernel32", "RaiseException"))(RPC_X_SS_CONTEXT_MISMATCH, 0, 0, nullptr); }
+    return b;
+}
+/* I_RpcGetBuffer / I_RpcFreeBuffer: the buffers of /Os stubs (NdrGetBuffer, NdrStubGetBuffer) */
+static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
+{
+    if (!msg) return RPC_S_INVALID_ARG;
+    msg->Buffer = tt_heap_alloc(msg->BufferLength + 8, true);
+    return msg->Buffer ? 0 : RPC_S_OUT_OF_MEMORY;
+}
+static WINAPI LONG tt_I_RpcFreeBuffer(RPC_MESSAGE_ *msg)
+{
+    if (!msg) return RPC_S_INVALID_ARG;
+    if (msg->Buffer) tt_heap_free(msg->Buffer);
+    msg->Buffer = nullptr;
+    return 0;
+}
+
+TT_EXPORTS("rpcrt4", rpcrt4_rt,
+    TT_X(RpcStringBindingComposeA), TT_X(RpcStringBindingComposeW), TT_X(RpcStringBindingParseA), TT_X(RpcStringBindingParseW),
+    TT_X(RpcBindingFromStringBindingA), TT_X(RpcBindingFromStringBindingW), TT_X(RpcBindingToStringBindingA), TT_X(RpcBindingToStringBindingW),
+    TT_X(RpcBindingFree), TT_X(RpcBindingCopy), TT_X(RpcBindingReset), TT_X(RpcBindingSetObject), TT_X(RpcBindingInqObject),
+    TT_X(RpcBindingSetAuthInfoA), TT_X(RpcBindingSetAuthInfoW), TT_X(RpcBindingSetAuthInfoExA), TT_X(RpcBindingSetAuthInfoExW),
+    TT_X(RpcBindingSetOption), TT_X(RpcMgmtSetComTimeout), TT_X(RpcEpResolveBinding),
+    TT_X(RpcServerUseProtseqEpA), TT_X(RpcServerUseProtseqEpW), TT_X(RpcServerUseProtseqA), TT_X(RpcServerUseProtseqW),
+    TT_X(RpcServerInqBindings), TT_X(RpcBindingVectorFree), TT_X(RpcServerRegisterIf), TT_X(RpcServerRegisterIfEx),
+    TT_X(RpcServerRegisterIf2), TT_X(RpcServerRegisterIf3), TT_X(RpcServerUnregisterIf), TT_X(RpcServerUnregisterIfEx),
+    TT_X(RpcServerListen), TT_X(RpcMgmtStopServerListening), TT_X(RpcMgmtWaitServerListen), TT_X(RpcMgmtIsServerListening),
+    TT_X(RpcMgmtEnableIdleCleanup), TT_X(RpcEpRegisterA), TT_X(RpcEpRegisterW), TT_X(RpcEpRegisterNoReplaceA),
+    TT_X(RpcEpRegisterNoReplaceW), TT_X(RpcEpUnregister), TT_X(RpcImpersonateClient), TT_X(RpcRevertToSelf), TT_X(RpcRevertToSelfEx),
+    TT_X(I_RpcBindingInqLocalClientPID), TT_X(RpcBindingInqAuthClientA), TT_X(RpcBindingInqAuthClientW), TT_X(RpcExceptionFilter),
+    TT_X(RpcSsDestroyClientContext), TT_X(RpcSmDestroyClientContext), TT_X(NDRCContextBinding), TT_X(I_RpcGetBuffer), TT_X(I_RpcFreeBuffer))

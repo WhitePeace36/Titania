@@ -6,12 +6,11 @@
  * generated stub vtables point at, delegating stubs (base interfaces through the base's stub) and
  * IUnknown_*_Proxy; NdrOleAllocate/NdrOleFree.
  *
- * The NDR format-string engine is not here yet: stub dispatch tables of /Os stubs run, purely
- * interpreted stubs (no dispatch table) answer RPC_S_CANNOT_SUPPORT, and stubless proxy methods (the
- * -1 entries) raise it.
+ * Stubless proxy methods (the -1 entries) are thunks into the NDR engine (src/ndr_call.cpp); interpreted
+ * stubs (no dispatch table, or NdrStubCall2 in it) run through it too.
  */
-#include "titania.h"
-#include "com.h"
+#include "ndr.h"
+#include <unordered_map>
 
 namespace {
 TT_GUID(IID_IPSFactoryBuffer_, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
@@ -27,8 +26,8 @@ constexpr DWORD RPC_S_CANNOT_SUPPORT = 1764;
 struct IRpcStubBuffer_;
 struct IRpcChannelBuffer_;
 struct IPSFactoryBuffer_;
-struct RPCOLEMESSAGE_ { void *reserved1; ULONG dataRepresentation; void *Buffer; ULONG cbBuffer, iMethod; void *reserved2[5]; ULONG rpcFlags; };
 typedef void (WINAPI *stub_fn)(IRpcStubBuffer_ *, IRpcChannelBuffer_ *, void *msg, DWORD *phase);
+void *tt_ndr_thunk(unsigned i);   /* src/ndr_call.cpp */
 struct IRpcStubBufferVtbl_ {
     HRESULT (WINAPI *QueryInterface)(IRpcStubBuffer_ *, const GUID &, void **);
     ULONG (WINAPI *AddRef)(IRpcStubBuffer_ *);
@@ -122,15 +121,27 @@ WINAPI void tt_CStdStubBuffer_Disconnect(IRpcStubBuffer_ *This)
     tt::IUnknown *old = __atomic_exchange_n(&s->pvServerObject, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
     if (old) old->Release();
 }
+WINAPI void tt_NdrStubForwardingFunction(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase);
 WINAPI HRESULT tt_CStdStubBuffer_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg, IRpcChannelBuffer_ *channel)
 {
     if (!msg) return E_INVALIDARG;
     const CInterfaceStubHeader_ *h = stub_header((CStdStubBuffer_ *)This);
-    if (msg->iMethod >= h->DispatchTableCount) return HR_PROCNUM_OUT_OF_RANGE;
-    if (!h->pDispatchTable || !h->pDispatchTable[msg->iMethod]) return HR_CANNOT_SUPPORT;   /* interpreted stubs: no NDR engine yet */
+    if (msg->ProcNum >= h->DispatchTableCount) return HR_PROCNUM_OUT_OF_RANGE;
+    static void *interp, *fwd;
+    stub_fn fn = h->pDispatchTable ? h->pDispatchTable[msg->ProcNum] : nullptr;
+    /* a base method of a delegating stub without a base stub (the base has no MIDL proxy/stub DLL, IDispatch say: its
+     * calls come through the base interface itself) */
+    if (fn && ndr::through_thunk((void *)fn) == tt_cached_builtin(&fwd, "rpcrt4", "NdrStubForwardingFunction") && !delegating(This)->base_stub)
+        return HR_PROCNUM_OUT_OF_RANGE;
+    if (!fn || ndr::through_thunk((void *)fn) == tt_cached_builtin(&interp, "rpcrt4", "NdrStubCall2")) {
+        /* interpreted (/Oicf): the engine returns its status instead of raising it */
+        DWORD st = ndr::stub_call(This, channel, msg);
+        if (!st) return S_OK;
+        return (LONG)st < 0 ? (HRESULT)st : (HRESULT)(0x80070000u | (st & 0xFFFF));
+    }
     DWORD phase = 0;   /* STUB_UNMARSHAL */
-    /* exceptions the stub raises reach the caller: builtins cannot catch SEH exceptions */
-    h->pDispatchTable[msg->iMethod](This, channel, msg, &phase);
+    /* exceptions a compiled stub raises reach the caller: builtins cannot catch SEH exceptions */
+    fn(This, channel, msg, &phase);
     return S_OK;
 }
 WINAPI IRpcStubBuffer_ *tt_CStdStubBuffer_IsIIDSupported(IRpcStubBuffer_ *This, const GUID &iid)
@@ -176,7 +187,7 @@ WINAPI void tt_NdrStubForwardingFunction(IRpcStubBuffer_ *This, IRpcChannelBuffe
 {
     (void)phase;
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    HRESULT hr = base->lpVtbl->Invoke(base, (RPCOLEMESSAGE_ *)msg, channel);
+    HRESULT hr = base ? base->lpVtbl->Invoke(base, (RPCOLEMESSAGE_ *)msg, channel) : HR_PROCNUM_OUT_OF_RANGE;
     if (hr < 0) ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))((DWORD)hr, 0, 0, nullptr);
 }
 }   /* extern "C" */
@@ -185,19 +196,19 @@ static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 {
     HRESULT hr = tt_CStdStubBuffer_Connect(This, server);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    if (hr >= 0) hr = base->lpVtbl->Connect(base, ((CStdStubBuffer_ *)This)->pvServerObject);
+    if (hr >= 0 && base) hr = base->lpVtbl->Connect(base, ((CStdStubBuffer_ *)This)->pvServerObject);
     return hr;
 }
 static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 {
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    base->lpVtbl->Disconnect(base);
+    if (base) base->lpVtbl->Disconnect(base);
     tt_CStdStubBuffer_Disconnect(This);
 }
 static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)
 {
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    return tt_CStdStubBuffer_CountRefs(This) + base->lpVtbl->CountRefs(base);
+    return tt_CStdStubBuffer_CountRefs(This) + (base ? base->lpVtbl->CountRefs(base) : 0);
 }
 static const IRpcStubBufferVtbl_ std_stub_vtbl = { tt_CStdStubBuffer_QueryInterface, tt_CStdStubBuffer_AddRef, nullptr, tt_CStdStubBuffer_Connect,
     tt_CStdStubBuffer_Disconnect, tt_CStdStubBuffer_Invoke, tt_CStdStubBuffer_IsIIDSupported, tt_CStdStubBuffer_CountRefs,
@@ -224,11 +235,61 @@ static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRp
 
 /* ================================================================== proxies */
 
+/* a delegated proxy's base methods: slot i of the base's proxy (StdProxy::base_object) with it as `this`, as Windows'
+ * and Wine's delegating thunks; no base proxy: RPC_S_CANNOT_SUPPORT is raised */
+extern "C" WINAPI void tt_ndr_fwd_none(void)
+{
+    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
+}
+extern "C" char tt_ndr_fwd_thunks[];
+#if TT_64
+asm(".text\n.p2align 4\n.globl tt_ndr_fwd_thunks\ntt_ndr_fwd_thunks:\n"
+    ".set i, 0\n.rept 1024\n.p2align 4\nmovl $i, %eax\njmp tt_ndr_fwd_entry\n.set i, i+1\n.endr\n"
+    ".p2align 4\ntt_ndr_fwd_entry:\n"
+    "movq 56(%rcx), %r10\ntestq %r10, %r10\njz 1f\nmovq %r10, %rcx\nmovq (%r10), %r10\njmp *(%r10,%rax,8)\n"
+    "1: jmp tt_ndr_fwd_none\n");
+#else
+asm(".text\n.p2align 4\n.globl tt_ndr_fwd_thunks\ntt_ndr_fwd_thunks:\n"
+    ".set i, 0\n.rept 1024\n.p2align 4\nmovl $i, %eax\njmp tt_ndr_fwd_entry\n.set i, i+1\n.endr\n"
+    ".p2align 4\ntt_ndr_fwd_entry:\n"
+    "movl 4(%esp), %ecx\nmovl 28(%ecx), %ecx\ntestl %ecx, %ecx\njz 1f\nmovl %ecx, 4(%esp)\nmovl (%ecx), %ecx\njmp *(%ecx,%eax,4)\n"
+    "1: jmp tt_ndr_fwd_none\n");
+#endif
+static void *tt_ndr_fwd_thunk(unsigned i) { return i < 1024 ? tt_ndr_fwd_thunks + 16 * i : nullptr; }
+
 namespace {
 /* raised by stubless proxy methods: the NDR engine that marshals their arguments is not implemented */
 WINAPI void stubless_unsupported(void)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
+}
+/* the proxy vtable a stubless interface uses: a copy of the DLL's (with its stubless info and IID before it)
+ * whose -1 entries are the engine's thunks; one per interface for the process */
+pthread_mutex_t vt_lock = PTHREAD_MUTEX_INITIALIZER;
+void **stubless_vtable(void **vt, ULONG count, bool has_info, bool delegated)
+{
+    void **methods = vt + 1;
+    bool stubless = false;
+    for (ULONG i = 3; i < count; i++) if (methods[i] == (void *)(LONG_PTR)-1 || !methods[i]) stubless = true;
+    if (!stubless) return methods;
+    if (count > 1024) return nullptr;
+    tt::ScopedLock l(vt_lock);
+    static std::unordered_map<void **, void **> *copies = new std::unordered_map<void **, void **>;
+    auto it = copies->find(vt);
+    if (it != copies->end()) return it->second;
+    void **c = (void **)calloc(count + 2, sizeof(void *));
+    if (!c) return nullptr;
+    c[0] = has_info ? vt[-1] : nullptr;   /* MIDL_STUBLESS_PROXY_INFO */
+    c[1] = vt[0];                         /* the IID */
+    for (ULONG i = 0; i < count; i++) {
+        void *f = methods[i];
+        if (i >= 3 && f == (void *)(LONG_PTR)-1) f = has_info && vt[-1] ? tt_ndr_thunk(i) : (void *)stubless_unsupported;   /* no format: nothing to interpret */
+        if (i >= 3 && !f) f = delegated ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported;   /* a base method: to the base's proxy */
+        if (!f) return nullptr;
+        c[2 + i] = f;
+    }
+    (*copies)[vt] = c + 2;
+    return c + 2;
 }
 struct IRpcProxyBufferVtbl_ {
     HRESULT (WINAPI *QueryInterface)(void *, const GUID &, void **);
@@ -246,8 +307,11 @@ struct StdProxy {
     IPSFactoryBuffer_ *factory;
     tt::IUnknown *channel;
     void *base_proxy;                     /* IRpcProxyBuffer of the base interface (delegation) */
-    tt::IUnknown *base_object;
+    tt::IUnknown *base_object;            /* what the base methods' slots forward to (tt_ndr_fwd_thunks) */
+    const GUID *lazy_base;                /* a base without a MIDL factory: base_object is the outer's (Connect) */
+    bool base_weak;                       /* base_object is the outer unknown's, not referenced (it owns this proxy) */
 };
+static_assert(offsetof(StdProxy, base_object) - offsetof(StdProxy, PVtbl) == (TT_64 ? 56 : 28), "tt_ndr_fwd_entry");
 StdProxy *proxy_of_itf(void *itf) { return (StdProxy *)((char *)itf - offsetof(StdProxy, PVtbl)); }
 WINAPI HRESULT proxy_qi(void *This, const GUID &iid, void **out)
 {
@@ -266,7 +330,7 @@ WINAPI ULONG proxy_release(void *This)
     LONG r = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     if (!r) {
         proxy_disconnect(p);
-        if (p->base_object) p->base_object->Release();
+        if (p->base_object && !p->base_weak) p->base_object->Release();
         if (p->base_proxy) ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Release(p->base_proxy);
         p->factory->lpVtbl->Release(p->factory);
         free(p);
@@ -281,6 +345,17 @@ WINAPI HRESULT proxy_connect(void *This, tt::IUnknown *channel)
     tt::IUnknown *old = __atomic_exchange_n(&p->channel, channel, __ATOMIC_ACQ_REL);
     if (old) old->Release();
     if (p->base_proxy) return ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Connect(p->base_proxy, channel);
+    if (p->lazy_base && !__atomic_load_n(&p->base_object, __ATOMIC_ACQUIRE) && p->outer != (tt::IUnknown *)p) {
+        /* the base interface's proxy is the outer unknown's (orpc's proxy manager: its typelib/IDispatch proxy). Not
+         * referenced: the manager owns both proxies and frees them together (a reference would be a cycle) */
+        tt::IUnknown *b = nullptr;
+        if (p->outer->QueryInterface(*p->lazy_base, (void **)&b) >= 0 && b) {
+            tt::IUnknown *expect = nullptr;
+            p->base_weak = true;
+            __atomic_compare_exchange_n(&p->base_object, &expect, b, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            b->Release();
+        }
+    }
     return S_OK;
 }
 WINAPI void proxy_disconnect(void *This)
@@ -293,9 +368,25 @@ WINAPI void proxy_disconnect(void *This)
 const IRpcProxyBufferVtbl_ proxy_vtbl = { proxy_qi, proxy_addref, proxy_release, proxy_connect, proxy_disconnect };
 }   /* namespace */
 
+/* the channel of a stubless proxy's call (src/ndr_call.cpp); null when disconnected */
+IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid)
+{
+    StdProxy *p = proxy_of_itf(itf);
+    *iid = p->piid;
+    return (IRpcChannelBuffer_ *)p->channel;
+}
+
 extern "C" {
 /* the IUnknown methods of a generated proxy vtable: the proxy answers through its outer unknown */
 WINAPI HRESULT tt_IUnknown_QueryInterface_Proxy(void *This, const GUID &iid, void **out) { return proxy_of_itf(This)->outer->QueryInterface(iid, out); }
+}   /* extern "C" */
+/* the outer unknown of a proxy/stub DLL's proxy interface (orpc's proxy manager when remote), else null */
+tt::IUnknown *tt_ndr_proxy_outer(void *itf)
+{
+    void *qi = ndr::through_thunk((*(void ***)itf)[0]);
+    return qi == (void *)tt_IUnknown_QueryInterface_Proxy ? proxy_of_itf(itf)->outer : nullptr;
+}
+extern "C" {
 WINAPI ULONG tt_IUnknown_AddRef_Proxy(void *This) { return proxy_of_itf(This)->outer->AddRef(); }
 WINAPI ULONG tt_IUnknown_Release_Proxy(void *This) { return proxy_of_itf(This)->outer->Release(); }
 }
@@ -328,8 +419,10 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     CStdStubBuffer_ *s;
     if (info->pDelegatedIIDs && info->pDelegatedIIDs[index]) {
         DelegatingStub *d = (DelegatingStub *)calloc(1, sizeof *d);
+        /* a base without a MIDL proxy/stub DLL (IDispatch of a dual interface: PSDispatch): no base stub, the client's
+         * delegated proxy calls the base interface itself (review 153 H5) */
         HRESULT hr = create_registered_stub(*info->pDelegatedIIDs[index], obj, &d->base_stub);
-        if (hr < 0) { free(d); if (obj) obj->Release(); return hr; }
+        if (hr < 0) { TT_TRACE("rpcproxy: no stub for the base {%08x-...} (%08x): its methods go through it\n", info->pDelegatedIIDs[index]->d1, (unsigned)hr); d->base_stub = nullptr; }
         s = &d->stub;
     } else s = (CStdStubBuffer_ *)calloc(1, sizeof *s);
     s->lpVtbl = &vt->Vtbl;
@@ -353,8 +446,9 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     void **methods = vt + 1;
     if (*piid != iid) return RPC_E_UNEXPECTED_;
     ULONG count = info->pStubVtblList[index]->header.DispatchTableCount;
-    for (ULONG i = 3; i < count; i++)   /* stubless methods (and empty delegated slots) */
-        if (methods[i] == (void *)(LONG_PTR)-1 || !methods[i]) methods[i] = (void *)stubless_unsupported;
+    bool delegated = info->pDelegatedIIDs && info->pDelegatedIIDs[index];
+    methods = stubless_vtable(vt, count, info->TableVersion > 1, delegated);
+    if (!methods) return E_OUTOFMEMORY;
     StdProxy *p = (StdProxy *)calloc(1, sizeof *p);
     p->lpVtbl = &proxy_vtbl;
     p->PVtbl = methods;
@@ -371,7 +465,10 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         HRESULT hr = ((psclsid_t)tt_builtin_lookup("ole32", "CoGetPSClsid"))(base, &clsid);
         if (hr >= 0) hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&bf);
         if (hr >= 0) { hr = bf->lpVtbl->CreateProxy(bf, nullptr, base, &p->base_proxy, (void **)&p->base_object); bf->lpVtbl->Release(bf); }
-        if (hr < 0) { free(p); return hr; }
+        /* no MIDL factory for the base (PSDispatch / PSOAInterface: IDispatch of a dual interface): its methods go to
+         * the outer unknown's proxy for it, found at Connect (bug, review 153 H5: CreateProxy failed for every dual
+         * interface registered to its proxy DLL) */
+        if (hr < 0) { p->base_proxy = nullptr; p->base_object = nullptr; p->lazy_base = &base; hr = S_OK; }
     }
     This->lpVtbl->AddRef(This);
     *proxy = p;
