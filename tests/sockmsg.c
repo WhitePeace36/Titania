@@ -1,6 +1,6 @@
 /* Message-based Winsock: WSAAsyncSelect (message sequences over loopback TCP and UDP, re-enabling,
  * cancelling, switching to WSAEventSelect), the WSAAsyncGetXByY resolvers with WSACancelAsyncRequest,
- * WSApSetPostRoutine and wsock32.dll by ordinal. */
+ * WSApSetPostRoutine, wsock32.dll by ordinal and mswsock's service provider entry points. */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -631,6 +631,92 @@ static void post_routine_and_catalogue(void)
     CloseHandle(post_ev);
 }
 
+/* the service provider interface of mswsock (NSPStartup, WSPStartup) and its service entry points */
+static void service_providers(void)
+{
+    HMODULE m = LoadLibraryA("mswsock.dll"), w = LoadLibraryA("wsock32.dll");
+    FN(m, int, NSPStartup, (GUID *, NSP_ROUTINE *));
+    FN(m, int, WSPStartup, (WORD, WSPDATA *, WSAPROTOCOL_INFOW *, WSPUPCALLTABLE, WSPPROC_TABLE *));
+    FN(m, int, NPLoadNameSpaces, (DWORD *, void *, DWORD *));
+    FN(m, DWORD, MigrateWinsockConfiguration, (DWORD, DWORD, DWORD));
+    FN(m, void, ServiceMain, (DWORD, WCHAR **));
+    FN(m, int, StartWsdpService, (void));
+    FN(m, void, StopWsdpService, (void));
+    FN(m, void, SvchostPushServiceGlobals, (void *));
+    int (WINAPI *p_NPLoadNameSpaces1)(DWORD *, void *, DWORD *) = (void *)GetProcAddress(w, "NPLoadNameSpaces");
+    CHECK(p_NPLoadNameSpaces1 != NULL);
+    if (fails) return;
+
+    /* NPLoadNameSpaces: no NT4 name-space routines */
+    DWORD ver = 0, nl = 64; unsigned char nb[64]; memset(nb, 0xcc, sizeof nb);
+    CHECK(p_NPLoadNameSpaces(&ver, nb, &nl) == 0 && ver == 1 && nl == 64 && nb[0] == 0xcc);
+    CHECK(p_NPLoadNameSpaces1(NULL, nb, &nl) == SOCKET_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* NSPStartup: the DNS provider's routines resolve 127.0.0.1 */
+    GUID dns = { 0x22059d40, 0x7e9e, 0x11cf, { 0xae, 0x5a, 0x00, 0xaa, 0x00, 0xa7, 0x11, 0x2b } };
+    GUID nla = { 0x6642243a, 0x3ba8, 0x4aa6, { 0xba, 0xa5, 0x2e, 0x0b, 0xd7, 0x1f, 0xdd, 0x83 } };
+    GUID host = { 0x0002a803, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };   /* SVCID_INET_HOSTADDRBYNAME */
+    NSP_ROUTINE nr; memset(&nr, 0, sizeof nr);
+    CHECK(p_NSPStartup(&nla, &nr) == SOCKET_ERROR && WSAGetLastError() == WSAEINVALIDPROVIDER);
+    CHECK(p_NSPStartup(&dns, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(p_NSPStartup(&dns, &nr) == 0 && nr.cbSize == sizeof nr && nr.dwMajorVersion == 2 && nr.NSPLookupServiceBegin && nr.NSPIoctl);
+    WSAQUERYSETW q = { 0 }; q.dwSize = sizeof q; q.lpszServiceInstanceName = (LPWSTR)L"127.0.0.1"; q.lpServiceClassId = &host;
+    HANDLE h = NULL;
+    CHECK(nr.NSPLookupServiceBegin(&nla, &q, NULL, LUP_RETURN_ADDR, &h) == SOCKET_ERROR && WSAGetLastError() == WSAEINVALIDPROVIDER);
+    CHECK(nr.NSPLookupServiceBegin(&dns, &q, NULL, LUP_RETURN_NAME | LUP_RETURN_ADDR, &h) == 0 && h);
+    char rb[2048]; WSAQUERYSETW *r = (WSAQUERYSETW *)rb; DWORD rl = sizeof rb;
+    CHECK(nr.NSPLookupServiceNext(h, 0, &rl, r) == 0 && r->dwNameSpace == NS_DNS && r->dwNumberOfCsAddrs >= 1);
+    if (r->dwNumberOfCsAddrs >= 1) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)r->lpcsaBuffer[0].RemoteAddr.lpSockaddr;
+        CHECK(sa->sin_family == AF_INET && sa->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    }
+    rl = sizeof rb;
+    CHECK(nr.NSPLookupServiceNext(h, 0, &rl, r) == SOCKET_ERROR && WSAGetLastError() == WSA_E_NO_MORE);
+    CHECK(nr.NSPLookupServiceEnd(h) == 0);
+    CHECK(nr.NSPLookupServiceEnd(h) == SOCKET_ERROR && WSAGetLastError() == WSA_INVALID_HANDLE);
+    char cb[256]; WSASERVICECLASSINFOW *ci = (WSASERVICECLASSINFOW *)cb; ci->lpServiceClassId = &host; DWORD cl = sizeof cb;
+    CHECK(nr.NSPGetServiceClassInfo(&dns, &cl, ci) == 0 && !memcmp(ci->lpServiceClassId, &host, sizeof host) && !wcscmp(ci->lpszServiceClassName, L"HostName"));
+    CHECK(nr.NSPSetService(&dns, NULL, &q, RNRSERVICE_REGISTER, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    CHECK(nr.NSPCleanup(&dns) == 0);
+
+    /* WSPStartup: the base provider's table moves datagrams over loopback, errors in *lpErrno */
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    WSAPROTOCOL_INFOW pi[16]; DWORD pl = sizeof pi; int udp[] = { IPPROTO_UDP, 0 };
+    CHECK(WSAEnumProtocolsW(udp, pi, &pl) >= 1 && pi[0].iAddressFamily == AF_INET);
+    WSPDATA wd; WSPPROC_TABLE t; WSPUPCALLTABLE up; memset(&up, 0, sizeof up); memset(&t, 0, sizeof t);
+    CHECK(p_WSPStartup(MAKEWORD(1, 1), &wd, &pi[0], up, &t) == WSAVERNOTSUPPORTED);
+    CHECK(p_WSPStartup(MAKEWORD(2, 2), &wd, &pi[0], up, NULL) == WSAEFAULT);
+    WSAPROTOCOL_INFOW bogus = pi[0]; bogus.ProviderId = dns;
+    CHECK(p_WSPStartup(MAKEWORD(2, 2), &wd, &bogus, up, &t) == WSAEPROVIDERFAILEDINIT);
+    CHECK(p_WSPStartup(MAKEWORD(2, 2), &wd, &pi[0], up, &t) == 0 && wd.wVersion == MAKEWORD(2, 2) && t.lpWSPSocket && t.lpWSPStringToAddress);
+    int err = 0;
+    SOCKET s1 = t.lpWSPSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, 0, &err), s2 = t.lpWSPSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, 0, &err);
+    CHECK(s1 != INVALID_SOCKET && s2 != INVALID_SOCKET);
+    CHECK(t.lpWSPBind(s1, (struct sockaddr *)&a, sizeof a, &err) == 0 && t.lpWSPBind(s2, (struct sockaddr *)&a, sizeof a, &err) == 0);
+    struct sockaddr_in a2; int al = sizeof a2;
+    CHECK(t.lpWSPGetSockName(s2, (struct sockaddr *)&a2, &al, &err) == 0 && a2.sin_port != 0);
+    char msg[] = "wsp", in[16] = { 0 };
+    WSABUF wb = { 3, msg }, rbuf = { sizeof in, in };
+    DWORD n = 0, fl = 0;
+    CHECK(t.lpWSPSendTo(s1, &wb, 1, &n, 0, (struct sockaddr *)&a2, sizeof a2, NULL, NULL, NULL, &err) == 0 && n == 3);
+    struct sockaddr_in from; int fromlen = sizeof from; n = 0;
+    CHECK(t.lpWSPRecvFrom(s2, &rbuf, 1, &n, &fl, (struct sockaddr *)&from, &fromlen, NULL, NULL, NULL, &err) == 0 && n == 3 && !memcmp(in, "wsp", 3));
+    err = 0;
+    CHECK(t.lpWSPBind(INVALID_SOCKET, (struct sockaddr *)&a, sizeof a, &err) == SOCKET_ERROR && err == WSAENOTSOCK);
+    WCHAR as[64]; DWORD asl = 64;
+    CHECK(t.lpWSPAddressToString((struct sockaddr *)&from, sizeof from, &pi[0], as, &asl, &err) == 0 && !wcsncmp(as, L"127.0.0.1:", 10));
+    CHECK(t.lpWSPCloseSocket(s1, &err) == 0 && t.lpWSPCloseSocket(s2, &err) == 0);
+    CHECK(t.lpWSPCleanup(&err) == 0);
+
+    /* mswsock's service entries: nothing installed, nothing to do */
+    CHECK(p_MigrateWinsockConfiguration(0, 0, 0) == 0);
+    p_ServiceMain(0, NULL);
+    CHECK(p_StartWsdpService() == 0);
+    p_StopWsdpService();
+    p_SvchostPushServiceGlobals(NULL);
+
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -644,6 +730,7 @@ int main(void)
     wsock32_ordinals();
     winsock_extras();
     post_routine_and_catalogue();
+    service_providers();
     startup_and_hooks();
     DestroyWindow(win);
     WSACleanup();

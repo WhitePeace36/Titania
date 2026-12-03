@@ -371,7 +371,16 @@ static WINAPI int tt_SetServiceA(DWORD ns, DWORD op, DWORD flags, void *info, vo
 { (void)ns; (void)op; (void)flags; (void)info; (void)async; if (status) *status = 0; set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
 static WINAPI int tt_SetServiceW(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
 { (void)ns; (void)op; (void)flags; (void)info; (void)async; if (status) *status = 0; set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
-static WINAPI int tt_NPLoadNameSpaces(DWORD *ver, LONG *buf, DWORD *len) { (void)ver; (void)buf; (void)len; return 0; }   /* no name spaces */
+/* NPLoadNameSpaces: the NT4 name-space DLL entry (NS_ROUTINE tables for nspapi's loader). mswsock's own
+ * GetAddressByName/GetService go through the RNR providers above, so it hands out no NS_ROUTINEs:
+ * version 1 of the interface, zero name spaces, nothing written to the buffer. */
+static WINAPI int tt_NPLoadNameSpaces(DWORD *ver, void *buf, DWORD *len)
+{
+    (void)buf;
+    if (!ver || !len) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
+    *ver = 1;
+    return 0;
+}
 /* ------------------------------------------------------------------ name-space providers (RNR)
  *
  * Two providers, as on Windows: the DNS one ("Tcpip", NS_DNS) resolves host names
@@ -613,6 +622,156 @@ static WINAPI int tt_WSAEnumNameSpaceProvidersA(DWORD *len, void *buf) { if (not
 /* registering services needs a provider that stores registrations; neither built-in one does */
 static WINAPI int tt_WSASetServiceW(void *q, int op, DWORD flags) { (void)op; (void)flags; set_wsa(q ? WSAEOPNOTSUPP : WSAEFAULT); return SOCKET_ERROR; }
 static WINAPI int tt_WSASetServiceA(void *q, int op, DWORD flags) { return tt_WSASetServiceW(q, op, flags); }
+
+/* NSPStartup: mswsock is the DNS name-space provider ("Tcpip"); its NSP_ROUTINE (version 2.0) runs the
+ * lookups above for NS_DNS, as ws2_32 does when it loads the provider. The calls need no WSAStartup. */
+#define WSAEINVALIDPROVIDER 10105
+#define WSAEPROVIDERFAILEDINIT 10106
+static bool nsp_ours(const WS_GUID *prov) { if (guid_eq(prov, ns_dns_provider)) return true; set_wsa(WSAEINVALIDPROVIDER); return false; }
+static WINAPI int nsp_cleanup(WS_GUID *prov) { return nsp_ours(prov) ? 0 : SOCKET_ERROR; }
+static WINAPI int nsp_lookup_begin(WS_GUID *prov, WS_QUERYSET *q, void *cls, DWORD flags, HANDLE *h)
+{
+    (void)cls;
+    if (!nsp_ours(prov)) return SOCKET_ERROR;
+    if (!q || !h) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    *h = nullptr;
+    if (q->dwSize < sizeof *q) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    WS_QUERYSET dq = *q;
+    dq.dwNameSpace = NS_DNS;
+    std::string inst;
+    if (dq.lpszServiceInstanceName) { tt::U8 n((const WCHAR *)dq.lpszServiceInstanceName); inst = n.c_str(); }
+    return rnr_begin(&dq, inst, flags, h);
+}
+static WINAPI int nsp_lookup_next(HANDLE h, DWORD flags, DWORD *len, void *res) { return rnr_next(h, flags, len, res, true); }
+static WINAPI int nsp_set_service(WS_GUID *prov, void *cls, void *q, int op, DWORD flags)
+{ (void)cls; (void)op; (void)flags; if (!nsp_ours(prov)) return SOCKET_ERROR; set_wsa(q ? WSAEOPNOTSUPP : WSAEFAULT); return SOCKET_ERROR; }
+static WINAPI int nsp_install_class(WS_GUID *prov, void *info)
+{ if (!nsp_ours(prov)) return SOCKET_ERROR; set_wsa(info ? WSAEACCES : WSAEINVAL); return SOCKET_ERROR; }
+static WINAPI int nsp_remove_class(WS_GUID *prov, WS_GUID *id)
+{ if (!nsp_ours(prov)) return SOCKET_ERROR; set_wsa(id ? WSATYPE_NOT_FOUND : WSAEINVAL); return SOCKET_ERROR; }
+static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wide);
+/* the class asked for comes in lpServiceClassInfo->lpServiceClassId; the answer replaces it */
+static WINAPI int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
+{
+    if (!nsp_ours(prov)) return SOCKET_ERROR;
+    if (!len || !info || !*(WS_GUID **)info) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    WS_GUID id = **(WS_GUID **)info;
+    return class_info(prov, &id, len, info, true);
+}
+static WINAPI int nsp_ioctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WS_COMPLETION *c, void *thread)
+{ (void)thread; return tt_WSANSPIoctl(h, code, in, inl, out, outl, ret, c); }
+typedef struct { DWORD cbSize, dwMajorVersion, dwMinorVersion; void *fn[9]; } WS_NSP_ROUTINE;
+static WINAPI int tt_NSPStartup(WS_GUID *prov, WS_NSP_ROUTINE *r)
+{
+    if (!prov || !r) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!nsp_ours(prov)) return SOCKET_ERROR;
+    r->cbSize = sizeof *r; r->dwMajorVersion = 2; r->dwMinorVersion = 0;
+    void *fn[9] = { (void *)nsp_cleanup, (void *)nsp_lookup_begin, (void *)nsp_lookup_next, (void *)tt_WSALookupServiceEnd, (void *)nsp_set_service,
+                    (void *)nsp_install_class, (void *)nsp_remove_class, (void *)nsp_get_class_info, (void *)nsp_ioctl };
+    memcpy(r->fn, fn, sizeof fn);
+    return 0;
+}
+
+/* WSPStartup: mswsock is the base (MSAFD) service provider. Its WSPPROC_TABLE works on the same
+ * sockets as ws2_32 (they are file handles, as IFS providers' are), so a layered provider stacked on
+ * it gets Winsock's own calls, with the error in *lpErrno. Startup holds a WSAStartup until WSPCleanup. */
+#define WSP_FNS(X) X(WSAAccept) X(WSAAddressToStringW) X(WSAAsyncSelect) X(bind) X(WSACancelBlockingCall) X(WSACleanup) X(closesocket) \
+    X(WSAConnect) X(WSADuplicateSocketW) X(WSAEnumNetworkEvents) X(WSAEventSelect) X(WSAGetOverlappedResult) X(getpeername) X(getsockname) \
+    X(getsockopt) X(WSAGetQOSByName) X(WSAIoctl) X(WSAJoinLeaf) X(listen) X(WSARecv) X(WSARecvDisconnect) X(WSARecvFrom) X(select) X(WSASend) \
+    X(WSASendDisconnect) X(WSASendTo) X(setsockopt) X(shutdown) X(WSASocketW) X(WSAStringToAddressW)
+enum { WSP_N_FNS_START = -1,
+#define X(n) WSPI_##n,
+    WSP_FNS(X)
+#undef X
+    WSP_N_FNS };
+static void *wsp_target[WSP_N_FNS];   /* the ws2_32 exports, looked up by WSPStartup (before any table entry can run) */
+#define WSP_TO(n, ...) ((__VA_ARGS__)__atomic_load_n(&wsp_target[WSPI_##n], __ATOMIC_RELAXED))
+static inline int wsp_ret(int r, int *err) { if (r == SOCKET_ERROR && err) *err = wsa_error; return r; }
+static inline SOCKET wsp_sret(SOCKET r, int *err) { if (r == INVALID_SOCKET && err) *err = wsa_error; return r; }
+static inline BOOL wsp_bret(BOOL r, int *err) { if (!r && err) *err = wsa_error; return r; }
+static WINAPI SOCKET wsp_accept(SOCKET s, void *a, int *l, void *cond, DWORD_PTR data, int *err)
+{ return wsp_sret(WSP_TO(WSAAccept, SOCKET (WINAPI *)(SOCKET, void *, int *, void *, DWORD_PTR))(s, a, l, cond, data), err); }
+static WINAPI int wsp_address_to_string(void *a, DWORD l, void *pi, WCHAR *str, DWORD *sl, int *err)
+{ return wsp_ret(WSP_TO(WSAAddressToStringW, int (WINAPI *)(void *, DWORD, void *, WCHAR *, DWORD *))(a, l, pi, str, sl), err); }
+static WINAPI int wsp_async_select(SOCKET s, HWND w, UINT m, LONG ev, int *err)
+{ return wsp_ret(WSP_TO(WSAAsyncSelect, int (WINAPI *)(SOCKET, HWND, UINT, LONG))(s, w, m, ev), err); }
+static WINAPI int wsp_bind(SOCKET s, const void *a, int l, int *err) { return wsp_ret(WSP_TO(bind, int (WINAPI *)(SOCKET, const void *, int))(s, a, l), err); }
+static WINAPI int wsp_cancel_blocking_call(int *err) { return wsp_ret(WSP_TO(WSACancelBlockingCall, int (WINAPI *)(void))(), err); }
+static WINAPI int wsp_cleanup(int *err) { return wsp_ret(WSP_TO(WSACleanup, int (WINAPI *)(void))(), err); }
+static WINAPI int wsp_closesocket(SOCKET s, int *err) { return wsp_ret(WSP_TO(closesocket, int (WINAPI *)(SOCKET))(s), err); }
+static WINAPI int wsp_connect(SOCKET s, const void *a, int l, void *cd, void *ced, void *sq, void *gq, int *err)
+{ return wsp_ret(WSP_TO(WSAConnect, int (WINAPI *)(SOCKET, const void *, int, void *, void *, void *, void *))(s, a, l, cd, ced, sq, gq), err); }
+static WINAPI int wsp_duplicate_socket(SOCKET s, DWORD pid, void *pi, int *err)
+{ return wsp_ret(WSP_TO(WSADuplicateSocketW, int (WINAPI *)(SOCKET, DWORD, void *))(s, pid, pi), err); }
+static WINAPI int wsp_enum_network_events(SOCKET s, HANDLE e, void *ne, int *err)
+{ return wsp_ret(WSP_TO(WSAEnumNetworkEvents, int (WINAPI *)(SOCKET, HANDLE, void *))(s, e, ne), err); }
+static WINAPI int wsp_event_select(SOCKET s, HANDLE e, LONG ev, int *err)
+{ return wsp_ret(WSP_TO(WSAEventSelect, int (WINAPI *)(SOCKET, HANDLE, LONG))(s, e, ev), err); }
+static WINAPI BOOL wsp_get_overlapped_result(SOCKET s, WSAOV *ov, DWORD *n, BOOL wait, DWORD *flags, int *err)
+{ return wsp_bret(WSP_TO(WSAGetOverlappedResult, BOOL (WINAPI *)(SOCKET, WSAOV *, DWORD *, BOOL, DWORD *))(s, ov, n, wait, flags), err); }
+static WINAPI int wsp_getpeername(SOCKET s, void *a, int *l, int *err) { return wsp_ret(WSP_TO(getpeername, int (WINAPI *)(SOCKET, void *, int *))(s, a, l), err); }
+static WINAPI int wsp_getsockname(SOCKET s, void *a, int *l, int *err) { return wsp_ret(WSP_TO(getsockname, int (WINAPI *)(SOCKET, void *, int *))(s, a, l), err); }
+static WINAPI int wsp_getsockopt(SOCKET s, int lv, int o, char *v, int *l, int *err)
+{ return wsp_ret(WSP_TO(getsockopt, int (WINAPI *)(SOCKET, int, int, char *, int *))(s, lv, o, v, l), err); }
+static WINAPI BOOL wsp_get_qos_by_name(SOCKET s, void *name, void *qos, int *err)
+{ return wsp_bret(WSP_TO(WSAGetQOSByName, BOOL (WINAPI *)(SOCKET, void *, void *))(s, name, qos), err); }
+static WINAPI int wsp_ioctl(SOCKET s, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb, void *thread, int *err)
+{ (void)thread; return wsp_ret(WSP_TO(WSAIoctl, int (WINAPI *)(SOCKET, DWORD, void *, DWORD, void *, DWORD, DWORD *, WSAOV *, void *))(s, code, in, inl, out, outl, ret, ov, cb), err); }
+static WINAPI SOCKET wsp_join_leaf(SOCKET s, const void *a, int l, void *cd, void *ced, void *sq, void *gq, DWORD flags, int *err)
+{ return wsp_sret(WSP_TO(WSAJoinLeaf, SOCKET (WINAPI *)(SOCKET, const void *, int, void *, void *, void *, void *, DWORD))(s, a, l, cd, ced, sq, gq, flags), err); }
+static WINAPI int wsp_listen(SOCKET s, int backlog, int *err) { return wsp_ret(WSP_TO(listen, int (WINAPI *)(SOCKET, int))(s, backlog), err); }
+static WINAPI int wsp_recv(SOCKET s, WSABUF *b, DWORD n, DWORD *got, DWORD *flags, WSAOV *ov, void *cb, void *thread, int *err)
+{ (void)thread; return wsp_ret(WSP_TO(WSARecv, int (WINAPI *)(SOCKET, WSABUF *, DWORD, DWORD *, DWORD *, WSAOV *, void *))(s, b, n, got, flags, ov, cb), err); }
+static WINAPI int wsp_recv_disconnect(SOCKET s, WSABUF *data, int *err) { return wsp_ret(WSP_TO(WSARecvDisconnect, int (WINAPI *)(SOCKET, WSABUF *))(s, data), err); }
+static WINAPI int wsp_recvfrom(SOCKET s, WSABUF *b, DWORD n, DWORD *got, DWORD *flags, void *from, int *fl, WSAOV *ov, void *cb, void *thread, int *err)
+{ (void)thread; return wsp_ret(WSP_TO(WSARecvFrom, int (WINAPI *)(SOCKET, WSABUF *, DWORD, DWORD *, DWORD *, void *, int *, WSAOV *, void *))(s, b, n, got, flags, from, fl, ov, cb), err); }
+static WINAPI int wsp_select(int nfds, void *r, void *w, void *e, const void *t, int *err)
+{ return wsp_ret(WSP_TO(select, int (WINAPI *)(int, void *, void *, void *, const void *))(nfds, r, w, e, t), err); }
+static WINAPI int wsp_send(SOCKET s, WSABUF *b, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb, void *thread, int *err)
+{ (void)thread; return wsp_ret(WSP_TO(WSASend, int (WINAPI *)(SOCKET, WSABUF *, DWORD, DWORD *, DWORD, WSAOV *, void *))(s, b, n, sent, flags, ov, cb), err); }
+static WINAPI int wsp_send_disconnect(SOCKET s, WSABUF *data, int *err) { return wsp_ret(WSP_TO(WSASendDisconnect, int (WINAPI *)(SOCKET, WSABUF *))(s, data), err); }
+static WINAPI int wsp_sendto(SOCKET s, WSABUF *b, DWORD n, DWORD *sent, DWORD flags, const void *to, int tl, WSAOV *ov, void *cb, void *thread, int *err)
+{ (void)thread; return wsp_ret(WSP_TO(WSASendTo, int (WINAPI *)(SOCKET, WSABUF *, DWORD, DWORD *, DWORD, const void *, int, WSAOV *, void *))(s, b, n, sent, flags, to, tl, ov, cb), err); }
+static WINAPI int wsp_setsockopt(SOCKET s, int lv, int o, const char *v, int l, int *err)
+{ return wsp_ret(WSP_TO(setsockopt, int (WINAPI *)(SOCKET, int, int, const char *, int))(s, lv, o, v, l), err); }
+static WINAPI int wsp_shutdown(SOCKET s, int how, int *err) { return wsp_ret(WSP_TO(shutdown, int (WINAPI *)(SOCKET, int))(s, how), err); }
+static WINAPI SOCKET wsp_socket(int af, int type, int proto, void *pi, unsigned g, DWORD flags, int *err)
+{ return wsp_sret(WSP_TO(WSASocketW, SOCKET (WINAPI *)(int, int, int, void *, unsigned, DWORD))(af, type, proto, pi, g, flags), err); }
+static WINAPI int wsp_string_to_address(WCHAR *str, int af, void *pi, void *a, int *l, int *err)
+{ return wsp_ret(WSP_TO(WSAStringToAddressW, int (WINAPI *)(WCHAR *, int, void *, void *, int *))(str, af, pi, a, l), err); }
+typedef struct { WORD wVersion, wHighVersion; WCHAR szDescription[256]; } WS_WSPDATA;
+typedef struct { void *fn[15]; } WS_WSPUPCALLTABLE;   /* passed by value */
+static WINAPI int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_INFOW_ *pi, WS_WSPUPCALLTABLE upcalls, void **table)
+{
+    static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
+    (void)upcalls;   /* the sockets are file handles: nothing to create or post through ws2_32 */
+    if (!data || !pi || !table) return WSAEFAULT;
+    if ((ver & 0xFF) < 2 || ((ver & 0xFF) == 2 && (ver >> 8) < 2)) return 10092;   /* WSAVERNOTSUPPORTED */
+    if (!guid_eq(&pi->ProviderId, msafd)) return WSAEPROVIDERFAILEDINIT;
+    static const char *const names[WSP_N_FNS] = {
+#define X(n) #n,
+        WSP_FNS(X)
+#undef X
+    };
+    for (int i = 0; i < WSP_N_FNS; i++) {
+        void *f = tt_builtin_lookup("ws2_32", names[i]);
+        if (!f) return WSAEPROVIDERFAILEDINIT;
+        __atomic_store_n(&wsp_target[i], f, __ATOMIC_RELAXED);
+    }
+    alignas(8) char wd[408];   /* WSADATA */
+    int r = ((int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup"))(0x0202, wd);
+    if (r) return r;
+    data->wVersion = data->wHighVersion = 0x0202;
+    tt_utf8_to_utf16("Microsoft Windows Sockets Version 2.", -1, data->szDescription, 256);
+    void *fn[WSP_N_FNS] = { (void *)wsp_accept, (void *)wsp_address_to_string, (void *)wsp_async_select, (void *)wsp_bind, (void *)wsp_cancel_blocking_call,
+        (void *)wsp_cleanup, (void *)wsp_closesocket, (void *)wsp_connect, (void *)wsp_duplicate_socket, (void *)wsp_enum_network_events,
+        (void *)wsp_event_select, (void *)wsp_get_overlapped_result, (void *)wsp_getpeername, (void *)wsp_getsockname, (void *)wsp_getsockopt,
+        (void *)wsp_get_qos_by_name, (void *)wsp_ioctl, (void *)wsp_join_leaf, (void *)wsp_listen, (void *)wsp_recv, (void *)wsp_recv_disconnect,
+        (void *)wsp_recvfrom, (void *)wsp_select, (void *)wsp_send, (void *)wsp_send_disconnect, (void *)wsp_sendto, (void *)wsp_setsockopt,
+        (void *)wsp_shutdown, (void *)wsp_socket, (void *)wsp_string_to_address };
+    memcpy(table, fn, sizeof fn);
+    return 0;
+}
 
 /* ------------------------------------------------------------------ catalogue administration, service classes, the rest */
 
@@ -915,6 +1074,17 @@ static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
 static WINAPI int tt_EnumProtocolsA(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, false); }
 static WINAPI int tt_EnumProtocolsW(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, true); }
 
+/* mswsock's service side: the Winsock Direct (SAN) path service that svchost hosts, and the NT4-upgrade
+ * migration of the Winsock configuration. No SAN provider is installed and the catalogue is built in,
+ * so there is nothing to migrate, start or stop; ServiceMain returns at once, as a service DLL does
+ * when its service is not configured. */
+static WINAPI DWORD tt_MigrateWinsockConfiguration(DWORD a, DWORD b, DWORD c) { (void)a; (void)b; (void)c; return 0; }
+static WINAPI void tt_ServiceMain(DWORD argc, WCHAR **argv) { (void)argc; (void)argv; }
+static WINAPI int tt_StartWsdpService(void) { return 0; }
+static WINAPI void tt_StopWsdpService(void) {}
+static void *svchost_globals;   /* SVCHOST_GLOBAL_DATA, kept for the service */
+static WINAPI void tt_SvchostPushServiceGlobals(void *g) { __atomic_store_n(&svchost_globals, g, __ATOMIC_RELEASE); }
+
 TT_EXPORTS("ws2_32", ws2_32_ws1, TT_X(WSALookupServiceBeginW), TT_X(WSALookupServiceNextW), TT_X(WSALookupServiceEnd),
     TT_X(WSAEnumNameSpaceProvidersW), TT_X(WSASetServiceW), TT_X(WSANSPIoctl), TT_X(WSASetBlockingHook), TT_X(WSAUnhookBlockingHook),
     TT_X(WSACancelBlockingCall), TT_X(WSAIsBlocking), TT_X(WSApSetPostRoutine), TT_X(WEP), TT_X(WSAHtonl), TT_X(WSANtohl), TT_X(GetNameInfoW),
@@ -928,6 +1098,7 @@ TT_EXPORTS("ws2_32", ws2_32_ws1, TT_X(WSALookupServiceBeginW), TT_X(WSALookupSer
 TT_EXPORTS("mswsock", mswsock_ws1, TT_X(EnumProtocolsA), TT_X(EnumProtocolsW), TT_X(GetAddressByNameA), TT_X(GetAddressByNameW), TT_X(GetTypeByNameA),
     TT_X(GetTypeByNameW), TT_X(GetNameByTypeA), TT_X(GetNameByTypeW), TT_X(GetServiceA), TT_X(GetServiceW), TT_X(SetServiceA), TT_X(SetServiceW),
     TT_X(NPLoadNameSpaces), TT_X(dn_expand), TT_X(rcmd), TT_X(rexec), TT_X(rresvport), TT_X(s_perror), TT_X(sethostname), TT_X(getnetbyname),
-    TT_X(inet_network))
+    TT_X(inet_network), TT_X(NSPStartup), TT_X(WSPStartup), TT_X(MigrateWinsockConfiguration), TT_X(ServiceMain), TT_X(StartWsdpService),
+    TT_X(StopWsdpService), TT_X(SvchostPushServiceGlobals))
 /* wsock32: everything else resolves through the group (ws2_32, mswsock); these differ from ws2_32's */
 TT_EXPORTS("wsock32", wsock32_ws1, { "setsockopt", (void *)tt_ws1_setsockopt }, { "getsockopt", (void *)tt_ws1_getsockopt }, TT_X(WsControl))
