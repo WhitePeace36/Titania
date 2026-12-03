@@ -2425,12 +2425,14 @@ static WINAPI HANDLE u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWO
     bool existed = false;
     if (file == INVALID_HANDLE_VALUE && name && *name) {   /* named pagefile section: shared with other processes */
         DWORD err = 0; uint64_t real = 0;
-        fd = tt_named_section(name, size, true, &existed, &real, &err);
-        if (fd < 0) { tt_set_last_error(err); return NULL; }
+        char *pn = tt_pns_translate(name, &err);   /* "alias\\name" in a private namespace */
+        if (err) { tt_set_last_error(err); return NULL; }
+        fd = tt_named_section(pn ? pn : name, size, true, &existed, &real, &err);
+        if (fd < 0) { free(pn); tt_set_last_error(err); return NULL; }
         size = real;
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
         o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
-        o->name = strdup(name); tt_named_register(o);
+        o->name = pn ? pn : strdup(name); tt_named_register(o);
         if (!existed) tt_object_created(o, sa);
         HANDLE h = tt_handle_alloc_sa(o, sa);
         tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
@@ -2462,11 +2464,13 @@ static WINAPI HANDLE u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
     (void)access;
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     bool existed; uint64_t size = 0; DWORD err = 0;
-    int fd = tt_named_section(name, 0, false, &existed, &size, &err);
-    if (fd < 0) { tt_set_last_error(err); return NULL; }
+    char *pn = tt_pns_translate(name, &err);
+    if (err) { tt_set_last_error(err); return NULL; }
+    int fd = tt_named_section(pn ? pn : name, 0, false, &existed, &size, &err);
+    if (fd < 0) { free(pn); tt_set_last_error(err); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = 0x04;
-    o->name = strdup(name); tt_named_register(o);
+    o->name = pn ? pn : strdup(name); tt_named_register(o);
     HANDLE h = tt_handle_alloc(o);
     if (inherit) tt_handle_set_flags(h, 1, 1);
     tt_handle_set_access(h, tt_section_access(access));

@@ -1436,7 +1436,7 @@ void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
 /* Unnamed objects stay process-local (they become shared only when a child inherits them).
  * Named events, mutexes and semaphores live in the per-user namespace shared by all Titania
  * processes of the prefix; one name has one type (another type: ERROR_INVALID_HANDLE). */
-static HANDLE create_named(tt_object *o, const char *name, int type, const void *sa)
+static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_error(e); return NULL; }
     if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return tt_handle_alloc_sa(o, sa); }
@@ -1452,7 +1452,7 @@ static HANDLE create_named(tt_object *o, const char *name, int type, const void 
     tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
-static HANDLE open_named(const char *name, int type)
+static HANDLE open_named_(const char *name, int type)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = named_find(name, 0);
@@ -1466,6 +1466,24 @@ static HANDLE open_named(const char *name, int type)
 }
 
 static WINAPI HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name)
+/* "alias\\name": an object in a private namespace this process opened (shobj.cpp) */
+static HANDLE create_named(tt_object *o, const char *name, int type, const void *sa)
+{
+    DWORD e; char *pn = tt_pns_translate(name, &e);
+    if (e) { tt_object_release(o); tt_set_last_error(e); return NULL; }
+    HANDLE h = create_named_(o, pn ? pn : name, type, sa);
+    free(pn);
+    return h;
+}
+static HANDLE open_named(const char *name, int type)
+{
+    DWORD e; char *pn = tt_pns_translate(name, &e);
+    if (e) { tt_set_last_error(e); return NULL; }
+    HANDLE h = open_named_(pn ? pn : name, type);
+    free(pn);
+    return h;
+}
+
 {
     tt_object *o = tt_object_new(TT_OBJ_EVENT);
     tt_evs(o)->manual = manual; tt_evs(o)->signaled = initial;

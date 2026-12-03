@@ -76,10 +76,12 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
     if (!oa || !oa->ObjectName || (!oa->ObjectName->Length && !oa->RootDirectory)) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
     const WCHAR *s = oa->ObjectName->Buffer;
     size_t n = oa->ObjectName->Length / 2;
+    std::u16string ns;   /* RootDirectory a private namespace (CreatePrivateNamespace): its objects' prefix */
     if (oa->RootDirectory) {
         tt::Ref r = tt::handle(oa->RootDirectory, 0);
         if (!r) return ST_INVALID_HANDLE;
-        if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        if (char *pfx = tt_pns_prefix(r.get())) { for (char *c = pfx; *c; c++) ns += (char16_t)*c; ns += u'\\'; free(pfx); }
+        else if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
         if (n && s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     } else {
         if (!n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
@@ -93,10 +95,10 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
     /* Global\, Local\ and Session\ are the namespace's own links; other '\' would be subdirectories */
     size_t u;
     const WCHAR *rest = s; size_t rn = n;
-    if (ieq_prefix(s, n, "Global\\", &u) || ieq_prefix(s, n, "Local\\", &u)) { rest = s + u; rn = n - u; }
+    if (ns.empty() && (ieq_prefix(s, n, "Global\\", &u) || ieq_prefix(s, n, "Local\\", &u))) { rest = s + u; rn = n - u; }
     for (size_t i = 0; i < rn; i++) if (rest[i] == '\\') return ST_OBJECT_PATH_NOT_FOUND;
     if (!rn) return ST_OBJECT_NAME_INVALID;
-    out.assign((const char16_t *)s, n);
+    out = ns; out.append((const char16_t *)s, n);
     /* A NUL is a character like any other in an NT object name: "name" and "name\0" (a Length that counts the
      * terminator) are two objects, "wine\0test" is a valid name. The namespace below keeps C strings, so a NUL
      * travels as U+FFFF U+0001 and a real U+FFFF as U+FFFF U+FFFF (NtQueryObject turns both back). Bug: the name

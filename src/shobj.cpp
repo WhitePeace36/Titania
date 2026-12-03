@@ -26,12 +26,14 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <limits.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -555,3 +557,216 @@ void tt_named_section_release(int fd, const char *name)
     std::string path = ns_path("s.", name);
     ns_release(fd, path.c_str());
 }
+
+/* ================================================================== private namespaces
+ * CreatePrivateNamespace / OpenPrivateNamespace: a namespace is named by its boundary descriptor (the boundary's
+ * name, its SIDs and integrity label) and shared by every process of the prefix; each process reaches it through
+ * an alias of its own choosing ("alias\name" names an object in it). Here a namespace is a file "n.<hash of the
+ * boundary>" in the named-object directory with the same holds as a named object (every process with it open
+ * keeps a shared flock, the last one removes it), and an object "alias\name" becomes "\1<hash>\name" before it
+ * reaches the shared namespace (tt_pns_translate), so it never meets a plain name. */
+namespace {
+/* the boundary descriptor: one malloc'd block (AddSIDToBoundaryDescriptor may move it), freed by
+ * DeleteBoundaryDescriptor. Entries: { uint32_t type, size; data, padded to 4 } */
+constexpr uint32_t BD_MAGIC = 0x444E4254;   /* "TBND" */
+enum { BD_NAME = 1, BD_SID = 2, BD_LABEL = 3 };
+struct bd_head { uint32_t magic, items, total, flags; };
+struct bd_entry { uint32_t type, size; };
+bool bd_valid(const void *p) { return p && ((const bd_head *)p)->magic == BD_MAGIC; }
+bool sid_ok(const void *s)
+{
+    const uint8_t *b = (const uint8_t *)s;
+    return b && b[0] == 1 && b[1] <= 15;   /* SID_REVISION, SID_MAX_SUB_AUTHORITIES */
+}
+size_t sid_len(const void *s) { return 8 + 4 * (size_t)((const uint8_t *)s)[1]; }
+bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size)
+{
+    bd_head *h = (bd_head *)*bd;
+    uint32_t add = (uint32_t)sizeof(bd_entry) + ((size + 3) & ~3u);
+    bd_head *n = (bd_head *)realloc(h, h->total + add);
+    if (!n) return false;
+    bd_entry *e = (bd_entry *)((uint8_t *)n + n->total);
+    e->type = type; e->size = size;
+    memset(e + 1, 0, (size + 3) & ~3u);
+    memcpy(e + 1, data, size);
+    n->total += add; n->items++;
+    *bd = n;
+    return true;
+}
+/* the boundary's key: the name, then the SIDs in order of their bytes (the same set in another order is the same
+ * boundary), then the label, each length-prefixed (a UTF-16 name holds 0 bytes) */
+std::string bd_key(const bd_head *h)
+{
+    std::string name, label; std::vector<std::string> sids;
+    const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
+    while (p + sizeof(bd_entry) <= end) {
+        const bd_entry *e = (const bd_entry *)p;
+        std::string d((const char *)(e + 1), e->size);
+        if (e->type == BD_NAME) name = d; else if (e->type == BD_SID) sids.push_back(d); else label = d;
+        p += sizeof(bd_entry) + ((e->size + 3) & ~3u);
+    }
+    std::sort(sids.begin(), sids.end());
+    std::string all;
+    auto field = [&all](char tag, const std::string &d) { uint32_t n = (uint32_t)d.size(); all += tag; all.append((const char *)&n, 4); all += d; };
+    field('N', name);
+    for (auto &s : sids) field('S', s);
+    if (!label.empty()) field('L', label);
+    uint64_t a = 1469598103934665603ull, b = 0x9E3779B97F4A7C15ull;
+    for (unsigned char c : all) { a ^= c; a *= 1099511628211ull; b = (b ^ c) * 0x100000001B3ull + 0x2545F4914F6CDD1Dull; }
+    char k[40]; snprintf(k, sizeof k, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
+    return k;
+}
+struct pns { std::string key, alias, path; int fd; pns *next; };
+pthread_mutex_t pns_lock = PTHREAD_MUTEX_INITIALIZER;
+pns *pns_list;          /* this process's open namespaces, newest first (an alias names the newest) */
+int pns_count;          /* tt_pns_translate's fast path: none open */
+constexpr int PNS_KIND = 0x504E53;   /* "PNS" */
+
+void pns_destroy(void *d)
+{
+    pns *n = (pns *)d;
+    pthread_mutex_lock(&pns_lock);
+    for (pns **pp = &pns_list; *pp; pp = &(*pp)->next)
+        if (*pp == n) { *pp = n->next; __atomic_sub_fetch(&pns_count, 1, __ATOMIC_RELEASE); break; }
+    pthread_mutex_unlock(&pns_lock);
+    ns_release(n->fd, n->path.empty() ? NULL : n->path.c_str());
+    close(n->fd);
+    delete n;
+}
+HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create)
+{
+    if (create) if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    if (!bd_valid(bd) || !alias || !*alias) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt::U8 a(alias);
+    if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
+    std::string key = bd_key((const bd_head *)bd), path = ns_dir() + "/n." + key;
+    bool fresh; DWORD err = 0;
+    int fd;
+    uint8_t id[16];
+    {
+        NoSuspend region;
+        fd = ns_open(path, create, &fresh, &err);
+        if (fd >= 0 && create && !fresh) { ns_release(fd, NULL); close(fd); fd = -1; err = ERROR_ALREADY_EXISTS; }   /* one creator */
+        else if (fd >= 0 && fresh) {   /* this namespace's creation id, written under the exclusive hold */
+            if (getrandom(id, sizeof id, 0) != (ssize_t)sizeof id || pwrite(fd, id, sizeof id, 0) != (ssize_t)sizeof id) {
+                ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_NOT_ENOUGH_MEMORY;
+            } else flock(fd, LOCK_SH);
+        } else if (fd >= 0 && pread(fd, id, sizeof id, 0) != (ssize_t)sizeof id) { ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_FILE_NOT_FOUND; }
+    }
+    if (fd < 0) { tt_set_last_error(err); return NULL; }
+    /* a namespace is its boundary plus its creation: objects of a destroyed one (or one whose last handle
+     * closed) are not those of a new one with the same boundary, whose directory starts empty as on Windows */
+    for (uint8_t b : id) { char x[3]; snprintf(x, sizeof x, "%02x", b); key += x; }
+    pns *n = new pns{ key, a.c_str(), path, fd, NULL };
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.data = n; o->u.custom.destroy = pns_destroy; o->u.custom.kind = PNS_KIND;
+    pthread_mutex_lock(&pns_lock);
+    n->next = pns_list; pns_list = n;
+    __atomic_add_fetch(&pns_count, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&pns_lock);
+    if (create) tt_object_created(o, sa);
+    HANDLE h = create ? tt_handle_alloc_sa(o, sa) : tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    tt_set_last_error(0);
+    return h;
+}
+}
+
+char *tt_pns_translate(const char *name, DWORD *err)
+{
+    *err = 0;
+    if (!name || name[0] == '\1') return NULL;   /* already a namespace's (ntdll: RootDirectory a namespace) */
+    const char *bs = strchr(name, '\\');
+    if (!bs) return NULL;
+    /* no subdirectories but Global\, Local\ and Session\<n>\: another "a\b" (an unknown or closed alias) fails
+     * as Windows' (STATUS_OBJECT_PATH_NOT_FOUND) instead of naming a global object */
+    if (!__atomic_load_n(&pns_count, __ATOMIC_ACQUIRE)) { if (strchr(strip_namespace(name), '\\')) *err = ERROR_PATH_NOT_FOUND; return NULL; }
+    char *out = NULL;
+    pthread_mutex_lock(&pns_lock);
+    for (pns *n = pns_list; n; n = n->next)
+        if (n->alias.size() == (size_t)(bs - name) && !memcmp(n->alias.data(), name, n->alias.size())) {
+            std::string t = "\1" + n->key + bs;
+            out = strdup(t.c_str());
+            break;
+        }
+    pthread_mutex_unlock(&pns_lock);
+    if (!out && strchr(strip_namespace(name), '\\')) *err = ERROR_PATH_NOT_FOUND;
+    return out;
+}
+/* a namespace handle's object: the prefix its objects' shared names have ("\1<key>"), else NULL (malloc'd) */
+char *tt_pns_prefix(tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != PNS_KIND) return NULL;
+    return strdup(("\1" + ((pns *)o->u.custom.data)->key).c_str());
+}
+
+/* CREATE_BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID (1): no AppContainers here, the flag adds nothing */
+static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
+{
+    if (!name || (flags & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    void *bd = malloc(sizeof(bd_head));
+    if (!bd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    *(bd_head *)bd = { BD_MAGIC, 0, (uint32_t)sizeof(bd_head), flags };
+    size_t len = 0; while (name[len]) len++;
+    if (len > 0x7FFF || !bd_add(&bd, BD_NAME, name, (uint32_t)(len * sizeof(WCHAR)))) { free(bd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    return bd;
+}
+static WINAPI HANDLE tt_CreateBoundaryDescriptorA(LPCSTR name, ULONG flags)
+{
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    HANDLE h = tt_CreateBoundaryDescriptorW(name ? w : NULL, flags);
+    free(w);
+    return h;
+}
+static WINAPI void tt_DeleteBoundaryDescriptor(HANDLE bd) { if (bd_valid(bd)) { ((bd_head *)bd)->magic = 0; free(bd); } }
+static WINAPI BOOL bd_add_sid(HANDLE *bd, void *sid, uint32_t type)
+{
+    if (!bd || !bd_valid(*bd) || !sid_ok(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (type == BD_LABEL) {   /* one integrity label, a SID of SECURITY_MANDATORY_LABEL_AUTHORITY (16) */
+        const uint8_t *s = (const uint8_t *)sid;
+        if (s[1] != 1 || s[2] | s[3] | s[4] | s[5] | s[6] || s[7] != 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        const bd_head *h = (const bd_head *)*bd;
+        for (const uint8_t *p = (const uint8_t *)(h + 1); p < (const uint8_t *)h + h->total; p += sizeof(bd_entry) + ((((const bd_entry *)p)->size + 3) & ~3u))
+            if (((const bd_entry *)p)->type == BD_LABEL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    void *b = *bd;
+    if (!bd_add(&b, type, sid, (uint32_t)sid_len(sid))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    *bd = b;
+    return TRUE;
+}
+static WINAPI BOOL tt_AddSIDToBoundaryDescriptor(HANDLE *bd, void *sid) { return bd_add_sid(bd, sid, BD_SID); }
+static WINAPI BOOL tt_AddIntegrityLabelToBoundaryDescriptor(HANDLE *bd, void *sid) { return bd_add_sid(bd, sid, BD_LABEL); }
+
+/* an existing namespace (in any process of the prefix): NULL with ERROR_ALREADY_EXISTS, as Windows */
+static WINAPI HANDLE tt_CreatePrivateNamespaceW(void *sa, void *bd, LPCWSTR alias) { return pns_open(sa, bd, alias, true); }
+static WINAPI HANDLE tt_OpenPrivateNamespaceW(void *bd, LPCWSTR alias) { return pns_open(NULL, bd, alias, false); }
+static WINAPI HANDLE tt_CreatePrivateNamespaceA(void *sa, void *bd, LPCSTR alias)
+{ WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL; HANDLE h = pns_open(sa, bd, w, true); free(w); return h; }
+static WINAPI HANDLE tt_OpenPrivateNamespaceA(void *bd, LPCSTR alias)
+{ WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL; HANDLE h = pns_open(NULL, bd, w, false); free(w); return h; }
+/* PRIVATE_NAMESPACE_FLAG_DESTROY (1): nobody can open it any more (a new CreatePrivateNamespace makes another
+ * one); the handles open on it and the objects in it stay */
+static WINAPI BOOLEAN tt_ClosePrivateNamespace(HANDLE h, ULONG flags)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != PNS_KIND) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (flags & 1) {
+        pns *n = (pns *)o->u.custom.data;
+        NoSuspend region;
+        pthread_mutex_lock(&pns_lock);
+        if (!n->path.empty()) {
+            struct stat a, b;
+            if (!fstat(n->fd, &a) && !stat(n->path.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) unlink(n->path.c_str());
+            n->path.clear();
+        }
+        pthread_mutex_unlock(&pns_lock);
+    }
+    if (!tt_handle_close_if(h, o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
+
+TT_EXPORTS("kernel32", pns,
+    TT_X(CreateBoundaryDescriptorW), TT_X(CreateBoundaryDescriptorA), TT_X(DeleteBoundaryDescriptor),
+    TT_X(AddSIDToBoundaryDescriptor), TT_X(AddIntegrityLabelToBoundaryDescriptor),
+    TT_X(CreatePrivateNamespaceW), TT_X(CreatePrivateNamespaceA), TT_X(OpenPrivateNamespaceW), TT_X(OpenPrivateNamespaceA),
+    TT_X(ClosePrivateNamespace))

@@ -674,6 +674,11 @@ int tt_named_section(const char *name, uint64_t size, bool create, bool *existed
  * semantics). All of this is plain futex code: native threads without a TEB may call it. */
 void tt_obj_lock(tt_object *o);
 void tt_obj_unlock(tt_object *o);
+/* "alias\\name" in a private namespace this process opened (CreatePrivateNamespace): the shared name it stands
+ * for (malloc'd), NULL for any other name; *err ERROR_PATH_NOT_FOUND for another name with a subdirectory
+ * (an unknown alias). tt_pns_prefix: a namespace handle's object -> the prefix of its objects' names (shobj.cpp) */
+char *tt_pns_translate(const char *name, DWORD *err);
+char *tt_pns_prefix(tt_object *o);
 void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
