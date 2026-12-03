@@ -1916,6 +1916,19 @@ static void test_commit_figures(void)
     PERFORMANCE_INFORMATION pi = { sizeof pi };
     CHECK(GetPerformanceInfo(&pi, sizeof pi));
     CHECK(pi.CommitTotal == commit && pi.CommitLimit == limit && pi.PageSize == 4096);
+    /* physical memory, cache and kernel pools from the same meminfo as GlobalMemoryStatusEx and
+     * SystemPerformanceInformation (bug: sysinfo's free + buffers, the cache only buffers, the pools 0) */
+    CHECK(pi.PhysicalTotal == 1000000 / 4 && pi.PhysicalAvailable == 400000 / 4 && pi.PhysicalAvailable == *(ULONG *)(buf + 32 + 12));
+    CHECK(pi.SystemCache == (20000 + 100000) / 4);
+    CHECK(pi.KernelPaged == 8000 / 4 && pi.KernelNonpaged == 4000 / 4 && pi.KernelTotal == (8000 + 4000) / 4);
+    /* bug: ThreadCount was the process count (Guild Wars 2 logged "ProcessCount: 1945 ThreadCount: 1945"), and
+     * HandleCount a canned 1000. This process alone has several threads, so the machine has more threads than
+     * processes. */
+    printf("processes %lu threads %lu handles %lu\n", pi.ProcessCount, pi.ThreadCount, pi.HandleCount);
+    CHECK(pi.ProcessCount > 1 && pi.ThreadCount > pi.ProcessCount && pi.HandleCount > 0 && pi.HandleCount != 1000);
+    /* failing case: a short buffer */
+    { PERFORMANCE_INFORMATION s = { 0 }; SetLastError(0xdead);
+      CHECK(!GetPerformanceInfo(&s, sizeof s - 1) && GetLastError() == ERROR_BAD_LENGTH && s.cb == 0); }
     PDH_HQUERY q; PDH_HCOUNTER cc, cl; PDH_FMT_COUNTERVALUE v;
     CHECK(PdhOpenQueryW(NULL, 0, &q) == ERROR_SUCCESS);
     CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Committed Bytes", 0, &cc) == ERROR_SUCCESS);

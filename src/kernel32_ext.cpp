@@ -695,22 +695,56 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
 }
 struct PERFORMANCE_INFORMATION_ { DWORD cb; SIZE_T CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache,
     KernelTotal, KernelPaged, KernelNonpaged, PageSize; DWORD HandleCount, ProcessCount, ThreadCount; };
+/* the processes on the machine: /proc's numeric entries (kernel threads included, as Windows counts System and Idle).
+ * Kept for a second: overlays and performance HUDs poll GetPerformanceInfo, /proc has hundreds of entries. */
+static DWORD count_processes(void)
+{
+    static unsigned stamp; static DWORD cached;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    unsigned now = (unsigned)ts.tv_sec * 1000u + (unsigned)(ts.tv_nsec / 1000000);
+    DWORD c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (c && now - __atomic_load_n(&stamp, __ATOMIC_RELAXED) < 1000u) return c;
+    DIR *d = opendir("/proc");
+    if (!d) return 1;
+    DWORD n = 0;
+    while (dirent *e = readdir(d)) if (e->d_name[0] >= '1' && e->d_name[0] <= '9') n++;
+    closedir(d);
+    if (!n) n = 1;
+    __atomic_store_n(&stamp, now, __ATOMIC_RELAXED); __atomic_store_n(&cached, n, __ATOMIC_RELAXED);
+    return n;
+}
+/* Bug: ThreadCount was the process count (sysinfo's procs, which is Linux' task count, i.e. threads, in both:
+ * Guild Wars 2 logged "ProcessCount: 1945 ThreadCount: 1945"), HandleCount a canned 1000, PhysicalAvailable
+ * free + buffers while GlobalMemoryStatusEx and SystemPerformanceInformation say MemAvailable, the kernel
+ * pools 0. Now: processes from /proc, threads = tasks, handles = the system's open files (file-nr), physical
+ * memory and the cache from meminfo (MemAvailable; Cached + Buffers), kernel paged/nonpaged pools from the
+ * reclaimable/unreclaimable slab. */
 static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD cb)
 {
     if (!pi || cb < sizeof *pi) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    extern long long tt_meminfo_kb(const char *field);                                   /* ntdll_sysinfo.cpp */
+    extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);   /* ntdll_sysinfo.cpp */
     struct sysinfo si; sysinfo(&si);
-    SIZE_T pg = 4096, unit = si.mem_unit;
+    const SIZE_T pg = 4096;
+    auto pages = [](long long kb) { return kb > 0 ? (SIZE_T)(kb / 4) : (SIZE_T)0; };
     memset(pi, 0, sizeof *pi);
     pi->cb = sizeof *pi; pi->PageSize = pg;
-    pi->PhysicalTotal = si.totalram * unit / pg; pi->PhysicalAvailable = (si.freeram + si.bufferram) * unit / pg;
-    pi->SystemCache = si.bufferram * unit / pg;
-    extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);   /* ntdll_sysinfo.cpp */
+    long long total = tt_meminfo_kb("MemTotal"), avail = tt_meminfo_kb("MemAvailable");
+    pi->PhysicalTotal = total > 0 ? pages(total) : (SIZE_T)((unsigned long long)si.totalram * si.mem_unit / pg);
+    pi->PhysicalAvailable = avail >= 0 ? pages(avail) : (SIZE_T)((unsigned long long)(si.freeram + si.bufferram) * si.mem_unit / pg);
+    pi->SystemCache = pages(tt_meminfo_kb("Cached")) + pages(tt_meminfo_kb("Buffers"));
+    pi->KernelPaged = pages(tt_meminfo_kb("SReclaimable")); pi->KernelNonpaged = pages(tt_meminfo_kb("SUnreclaim"));
+    pi->KernelTotal = pi->KernelPaged + pi->KernelNonpaged;
     unsigned long long charge, limit; tt_commit_kb(&charge, &limit);
     /* the same charge and limit as SystemPerformanceInformation (bug: RAM + swap from sysinfo next to
      * a charge of its own, the limit could stand below the charge) */
     pi->CommitLimit = (SIZE_T)(limit * 1024 / pg);
     pi->CommitTotal = pi->CommitPeak = (SIZE_T)(charge * 1024 / pg);
-    pi->ProcessCount = si.procs; pi->ThreadCount = si.procs; pi->HandleCount = 1000;
+    pi->ProcessCount = count_processes();
+    pi->ThreadCount = si.procs > pi->ProcessCount ? si.procs : pi->ProcessCount;
+    unsigned long long files = 0;
+    if (FILE *f = fopen("/proc/sys/fs/file-nr", "r")) { if (fscanf(f, "%llu", &files) != 1) files = 0; fclose(f); }
+    pi->HandleCount = files ? (DWORD)(files > 0xFFFFFFFFull ? 0xFFFFFFFFull : files) : pi->ThreadCount;
     return TRUE;
 }
 static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p) { (void)p; return TRUE; }

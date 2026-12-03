@@ -304,6 +304,9 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
 
 } // namespace
 
+/* a /proc/meminfo field in kB, -1 if absent (with meminfo_kb's test hook) for K32GetPerformanceInfo */
+long long tt_meminfo_kb(const char *field) { return meminfo_kb(field); }
+
 /* the commit charge and limit in kB, one definition for SystemPerformanceInformation,
  * K32GetPerformanceInfo and PDH: the charge is Committed_AS, the limit RAM + swap. Linux overcommits
  * (Committed_AS beyond RAM + swap under memory pressure); Windows' limit grows with the page file and
