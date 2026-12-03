@@ -393,6 +393,10 @@ typedef struct tt_thread {
     uint32_t sock_wait;             /* 1 while in a blocking Winsock wait (ws2_32.cpp): an APC kicks it with a signal */
     void *sock_pins;                /* Winsock calls in flight on this thread (ws2_32.cpp pin_table) and its registered waits: */
     void *sock_waiters;             /* released when it is terminated or exits from inside one (tt_sock_thread_gone) */
+    uint32_t sio;                   /* synchronous I/O (tt::SyncIo, iocp.cpp): generation << 2 | state (0 none, 1 blocked in one, 2 CancelSynchronousIo ended it) */
+    void *sio_iosb;                 /* the IO_STATUS_BLOCK of the NT call it is in (NtCancelSynchronousIoFile's filter), NULL: none */
+    void *sio_frame;                /* the owning tt::SyncIo (its stack frame): one below a later wait's frame was unwound */
+    void *sio_stack;                /* the stack_base sio_frame lives on (a fiber's stack: frames on others are not compared) */
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
@@ -621,7 +625,8 @@ typedef struct tt_object {
     struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; bool unbuffered /* FILE_FLAG_NO_BUFFERING: sector-aligned, never completes at once */; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm; struct tt_xusbh *xusb;
-                 struct tt_share *share; DWORD access; bool posix_delete; uint16_t lk_hint; uint16_t disk; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
+                 struct tt_share *share; DWORD access; bool posix_delete; uint16_t lk_hint; uint16_t disk;
+                 uint8_t waits; /* file.cpp: 0 not known yet, 1 transfers can wait (FIFO, terminal, device, socket), 2 they never do; | SyncIo::NO_NOWAIT */ } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
                  disk: 0x100 | N for \\.\PhysicalDriveN, 'A'..'Z' for the volume \\.\X: (diskdev.cpp);
                  share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile); lk_hint: byte-range lock hint counter (file.cpp), 0 unknown */
         struct tt_event_state event;
@@ -1281,6 +1286,13 @@ int  tt_user_atom_lookup(UINT atom, WCHAR *buf, int n); /* the same without the 
  * signal handler, and hot futex paths stay hand-written. */
 #include <utility>
 #include <new>
+#include <signal.h>
+#include <poll.h>
+#include <sys/types.h>
+#define SIG_IOWAKE (SIGRTMIN + 7)   /* kicks a thread out of a blocking Winsock or synchronous I/O wait (no-op handler) */
+void tt_iowake_prepare(void);       /* installs its handler (idempotent) */
+extern __thread void *tt_sio_io;    /* the IO_STATUS_BLOCK of the NT I/O call in progress (tt::SyncIoBlock) */
+void tt_sio_drop(struct tt_thread *t);   /* a SyncIo mark whose owner is gone (unwound, the thread exits): cleared */
 namespace tt {
 
 /* Clears the magic of an object about to be freed, so that a later call with the stale handle fails as on Windows
@@ -1417,6 +1429,43 @@ public:
     tt_object *release() { tt_object *r = p_; p_ = nullptr; return r; }
 };
 inline Ref handle(HANDLE h, int type = 0) { return Ref(tt_handle_get(h, type)); }
+/* Synchronous I/O that CancelSynchronousIo / NtCancelSynchronousIoFile end (iocp.cpp). A synchronous handle's path that
+ * blocks waits through one of these instead of poll()/read()/write(): the first wait marks the thread (t->sio = 1), a
+ * cancel turns that into 2 and kicks it with SIG_IOWAKE, which the thread keeps blocked except inside ppoll, so a kick
+ * sent before the wait starts is not lost. Nothing is marked and no syscall added until a call would block; a call
+ * whose data is there never registers. Cancelled: -1 with errno ECANCELED (the caller fails with
+ * ERROR_OPERATION_ABORTED / STATUS_CANCELLED). on false (an overlapped handle, which Windows' CancelSynchronousIo does
+ * not reach): plain waits. Readiness wins over a cancel that comes at the same time, as an IRP completing first. */
+class SyncIo {
+public:
+    explicit SyncIo(bool on = true) : on_(on) {}
+    ~SyncIo() { if (own_) end(); }
+    SyncIo(const SyncIo &) = delete;
+    SyncIo &operator=(const SyncIo &) = delete;
+    bool begin();                                       /* mark the thread now (Winsock's own ppoll); false: not cancellable */
+    bool cancelled() const { return t_ && (__atomic_load_n(&t_->sio, __ATOMIC_ACQUIRE) & 3) == 2; }
+    const sigset_t *open_mask() const { return &open_; }   /* after begin(): the mask for ppoll (SIG_IOWAKE open) */
+    int poll(struct pollfd *p, unsigned long n, int ms);   /* poll(); -1/ECANCELED */
+    /* a read on a fd that may block (pipe, FIFO, terminal, device). *hint: the caller's memory for this fd, NO_NOWAIT
+     * once RWF_NOWAIT failed with EOPNOTSUPP (terminals): later calls poll first, then read */
+    enum { NO_NOWAIT = 4 };
+    ssize_t read(int fd, void *buf, size_t n, uint8_t *hint = nullptr);
+    ssize_t write(int fd, const void *buf, size_t n, uint8_t *hint = nullptr);   /* the same for writes: all of n unless cancelled or failed */
+private:
+    void end();
+    bool on_, own_ = false;
+    tt_thread *t_ = nullptr;
+    sigset_t open_;
+};
+/* around an NT I/O call: its IO_STATUS_BLOCK, which NtCancelSynchronousIoFile can name (SyncIo::begin publishes it;
+ * two thread-local stores, nothing for calls that never wait) */
+struct SyncIoBlock {
+    void *prev;
+    explicit SyncIoBlock(void *io) : prev(tt_sio_io) { tt_sio_io = io; }
+    ~SyncIoBlock() { tt_sio_io = prev; }
+    SyncIoBlock(const SyncIoBlock &) = delete;
+    SyncIoBlock &operator=(const SyncIoBlock &) = delete;
+};
 }   /* namespace tt */
 inline struct tt_event_state *tt_evs(const tt::Ref &r) { return tt_evs(r.get()); }
 inline struct tt_mutex_state *tt_mxs(const tt::Ref &r) { return tt_mxs(r.get()); }

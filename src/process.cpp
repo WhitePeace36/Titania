@@ -269,6 +269,7 @@ DWORD tt_errno_to_win(int e)
     case EINVAL: return ERROR_INVALID_PARAMETER;
     case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */
     case EFAULT: return 998;  /* ERROR_NOACCESS: a bad buffer (STATUS_ACCESS_VIOLATION) */
+    case ECANCELED: return 995;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo (tt::SyncIo) */
     default: return 31;       /* ERROR_GEN_FAILURE */
     }
 }
@@ -3530,6 +3531,7 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
+    if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */

@@ -29,6 +29,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <time.h>
@@ -638,23 +639,181 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     cancel_all_kinds(o.get(), NULL, tt_current());
     return TRUE;
 }
-/* CancelSynchronousIo: the synchronous I/O the thread waits in ends with ERROR_OPERATION_ABORTED. Needs THREAD_TERMINATE.
- * Only XUSB device waits are cancellable so far. Gap: other synchronous I/O that blocks (pipe ReadFile and
- * ConnectNamedPipe, socket recv and accept, console reads), cancellable on Windows, answers ERROR_NOT_FOUND here and
- * its wait goes on. */
+
+/* ------------------------------------------------------------------ synchronous I/O cancellation (tt::SyncIo, titania.h) */
+static void iowake_handler(int) {}
+static int iowake_ready;
+void tt_iowake_prepare(void)
+{
+    if (__atomic_load_n(&iowake_ready, __ATOMIC_ACQUIRE)) return;   /* idempotent: a racing second sigaction installs the same */
+    struct sigaction sa = {}; sa.sa_handler = iowake_handler; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_ONSTACK;   /* no SA_RESTART */
+    sigaction(SIG_IOWAKE, &sa, nullptr);
+    __atomic_store_n(&iowake_ready, 1, __ATOMIC_RELEASE);
+}
+__thread void *tt_sio_io;
+/* the pending kick of a cancel that ended the mark (blocked meanwhile): taken, so it does not interrupt a later wait */
+static void sio_drain()
+{
+    int e = errno;   /* (the caller's ECANCELED) */
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_IOWAKE);
+    timespec z = {};
+    while (sigtimedwait(&m, nullptr, &z) > 0) {}
+    errno = e;
+}
+bool tt::SyncIo::begin()
+{
+    if (t_ || !on_) return on_;
+    if (!tt_thread_has_teb()) { on_ = false; return false; }   /* a native thread: nobody can name it */
+    t_ = tt_current();
+    tt_iowake_prepare();
+    /* blocked on every wait, as Winsock does: the mask may have been restored behind our back */
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_IOWAKE);
+    pthread_sigmask(SIG_BLOCK, &m, &open_); sigdelset(&open_, SIG_IOWAKE);
+    uint32_t v = __atomic_load_n(&t_->sio, __ATOMIC_ACQUIRE);
+    for (;;) {
+        /* marked: an outer wait owns it (synchronous I/O from an APC inside a Winsock call), unless its frame is not
+           above ours on the same stack: an exception or longjmp out of an APC inside that wait skipped its destructor.
+           Take that over. A frame on another stack (a fiber switched to inside an APC) is not comparable: stay out. */
+        if ((v & 3) && (t_->sio_stack != t_->stack_base || (uintptr_t)t_->sio_frame > (uintptr_t)this)) return true;
+        /* a takeover stores its IOSB after the CAS: before it, v still holds the dead generation, which a cancel
+           naming our IOSB would end in our stead (and we would drain its kick) */
+        __atomic_store_n(&t_->sio_iosb, (v & 3) ? nullptr : tt_sio_io, __ATOMIC_RELAXED);   /* (published by the CAS) */
+        if (__atomic_compare_exchange_n(&t_->sio, &v, ((v + 4) & ~3u) | 1 /* a new generation */, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) break;
+    }
+    if (v & 3) __atomic_store_n(&t_->sio_iosb, tt_sio_io, __ATOMIC_RELEASE);
+    if ((v & 3) == 2) sio_drain();
+    t_->sio_frame = this;
+    t_->sio_stack = t_->stack_base;
+    own_ = true;
+    return true;
+}
+void tt::SyncIo::end()
+{
+    if ((__atomic_fetch_and(&t_->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2) sio_drain();   /* cancelled: take the kick */
+}
+/* t is the caller: an unwind left the frame of the SyncIo that owns the mark, or the thread exits */
+void tt_sio_drop(tt_thread *t)
+{
+    if ((__atomic_fetch_and(&t->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2) sio_drain();
+}
+int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
+{
+    if (!begin()) return ::poll(p, n, ms);
+    timespec end = {}, ts, *tp = nullptr;
+    if (ms >= 0) { clock_gettime(CLOCK_MONOTONIC, &end); end.tv_sec += ms / 1000; end.tv_nsec += (long)(ms % 1000) * 1000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; } }
+    for (;;) {
+        if (cancelled()) { errno = ECANCELED; return -1; }
+        if (ms >= 0) {
+            timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t left = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000 + (end.tv_nsec - now.tv_nsec);
+            if (left < 0) left = 0;
+            ts = { (time_t)(left / 1000000000), (long)(left % 1000000000) }; tp = &ts;
+        }
+        int r = ppoll(p, n, tp, &open_);
+        if (r >= 0 || errno != EINTR) return r;   /* (EINTR: the kick, a suspension, a stale kick: look again) */
+    }
+}
+/* not O_NONBLOCK: the caller asked for a wait (a non-blocking descriptor answers EAGAIN at once, as before) */
+static bool fd_blocks(int fd) { int fl = fcntl(fd, F_GETFL); return fl < 0 || !(fl & O_NONBLOCK); }
+/* RWF_NOWAIT first: no syscall more than a plain read when data is there. Not for regular files, where it may
+ * return less than is in the file (only what the page cache holds). Terminals refuse it (EOPNOTSUPP), remembered
+ * in *hint: they poll (a ready ppoll returns at once), then read. */
+ssize_t tt::SyncIo::read(int fd, void *buf, size_t n, uint8_t *hint)
+{
+    bool nowait = !hint || !(__atomic_load_n(hint, __ATOMIC_RELAXED) & NO_NOWAIT);
+    for (;;) {
+        ssize_t r;
+        if (nowait) { iovec v = { buf, n }; r = preadv2(fd, &v, 1, -1, RWF_NOWAIT); }
+        else {
+            pollfd pf = { fd, POLLIN, 0 };
+            if (poll(&pf, 1, -1) < 0) return -1;
+            r = ::read(fd, buf, n);
+        }
+        if (r >= 0) return r;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN && !nowait) continue;   /* ready, but another reader drained it first (O_NONBLOCK): poll again */
+        if (errno == EOPNOTSUPP && nowait) { nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue; }
+        if (errno != EAGAIN || !nowait || !fd_blocks(fd)) return -1;
+        pollfd pf = { fd, POLLIN, 0 };
+        if (poll(&pf, 1, -1) < 0) return -1;
+    }
+}
+ssize_t tt::SyncIo::write(int fd, const void *buf, size_t n, uint8_t *hint)
+{
+    bool nowait = !hint || !(__atomic_load_n(hint, __ATOMIC_RELAXED) & NO_NOWAIT);
+    size_t done = 0;
+    for (;;) {
+        ssize_t r;
+        if (nowait) { iovec v = { (char *)buf + done, n - done }; r = pwritev2(fd, &v, 1, -1, RWF_NOWAIT); }
+        else {
+            pollfd pf = { fd, POLLOUT, 0 };
+            if (poll(&pf, 1, -1) < 0) return errno == ECANCELED || !done ? -1 : (ssize_t)done;
+            r = ::write(fd, (const char *)buf + done, n - done);
+        }
+        if (r >= 0) { done += (size_t)r; if (done >= n) return (ssize_t)done; continue; }
+        if (errno == EINTR) continue;
+        if (errno == EOPNOTSUPP && nowait) { nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue; }
+        if (errno != EAGAIN || !nowait || !fd_blocks(fd)) return done ? (ssize_t)done : -1;
+        pollfd pf = { fd, POLLOUT, 0 };
+        if (poll(&pf, 1, -1) < 0) return errno == ECANCELED || !done ? -1 : (ssize_t)done;   /* cancelled after a part: aborted (the part stays written) */
+    }
+}
+/* t's synchronous I/O (with the IO_STATUS_BLOCK iosb, NULL: any) ends with ERROR_OPERATION_ABORTED. */
+static bool sio_cancel(tt_thread *t, void *iosb)
+{
+    uint32_t v = __atomic_load_n(&t->sio, __ATOMIC_ACQUIRE);
+    do {   /* the IOSB belongs to v's generation: a request that ended meanwhile fails the CAS, not its successor */
+        if ((v & 3) != 1) return false;
+        if (iosb && __atomic_load_n(&t->sio_iosb, __ATOMIC_RELAXED) != iosb) return false;
+    } while (!__atomic_compare_exchange_n(&t->sio, &v, v ^ 3 /* 1 -> 2 */, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE));
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_IOWAKE);
+    return true;
+}
+/* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */
+static NTSTATUS cancel_sync(HANDLE th, void *iosb)
+{
+    tt::Ref r;
+    tt_thread *t;
+    uint64_t serial;
+    if (th == (HANDLE)(LONG_PTR)-2) {   /* the caller: never blocked, unless from an APC */
+        t = tt_thread_has_teb() ? tt_current() : nullptr;
+        serial = tt_issuer();
+    } else {
+        r = tt::handle(th, TT_OBJ_THREAD);
+        if (!r) return (NTSTATUS)0xC0000008;
+        if (!tt_process_access_ok(th, 0x1 /* THREAD_TERMINATE */)) return (NTSTATUS)0xC0000022;
+        t = r->u.thread.t;   /* (NULL: another process's thread; gap: its I/O is not reached) */
+        if (t && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) t = nullptr;
+        serial = t ? t->serial : 0;
+    }
+    /* XUSB device waits (topic 176) have their own cancellation; with an IOSB filter they are reached once
+       NtDeviceIoControlFile has a SyncIoBlock. */
+    bool any = t && sio_cancel(t, iosb);
+    if (!iosb) any |= tt_xusb_cancel_sync(serial);
+    return any ? 0 : (NTSTATUS)0xC0000225;
+}
+/* CancelSynchronousIo: the synchronous I/O the thread is blocked in (pipes, FIFOs, terminals, synchronous sockets'
+ * blocking calls) fails with ERROR_OPERATION_ABORTED; nothing pending: ERROR_NOT_FOUND. Needs THREAD_TERMINATE. */
 static WINAPI BOOL tt_CancelSynchronousIo(HANDLE th)
 {
-    uint64_t serial = 0;
-    if (th == (HANDLE)(LONG_PTR)-2) serial = tt_issuer();   /* the calling thread: never in a synchronous wait */
-    else {
-        tt::Ref r = tt::handle(th, TT_OBJ_THREAD);
-        if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (!tt_process_access_ok(th, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-        tt_thread *t = r->u.thread.t;   /* (NULL: another process's thread) */
-        serial = t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? t->serial : 0;
-    }
-    if (!tt_xusb_cancel_sync(serial)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
-    return TRUE;
+    NTSTATUS st = cancel_sync(th, nullptr);
+    if (!st) return TRUE;
+    tt_set_last_error(st == (NTSTATUS)0xC0000008 ? ERROR_INVALID_HANDLE : st == (NTSTATUS)0xC0000022 ? ERROR_ACCESS_DENIED : 1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+struct sio_status { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+/* NtCancelSynchronousIoFile(thread, iosb: only the request with that IO_STATUS_BLOCK (NULL: any), status): the status
+ * goes to *status too (STATUS_SUCCESS or STATUS_NOT_FOUND, Information 0) */
+static WINAPI NTSTATUS tt_NtCancelSynchronousIoFile(HANDLE th, void *iosb, sio_status *status)
+{
+    if (!th) return (NTSTATUS)0xC0000008;
+    if (th != (HANDLE)(LONG_PTR)-2 && !tt::handle(th, TT_OBJ_THREAD)) return (NTSTATUS)0xC0000008;
+    if (!status || !tt_mem_writable(status, sizeof *status)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    NTSTATUS st = cancel_sync(th, iosb);
+    if (st == (NTSTATUS)0xC0000022) return st;
+    status->Status = st; status->Information = 0;
+    return st;
 }
 
 static WINAPI BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
@@ -739,4 +898,4 @@ TT_EXPORTS("kernel32", iocp,
     TT_X(CreateIoCompletionPort), TT_X(GetQueuedCompletionStatus), TT_X(GetQueuedCompletionStatusEx), TT_X(PostQueuedCompletionStatus),
     TT_X(SetFileCompletionNotificationModes), TT_X(CancelIoEx), TT_X(CancelIo), TT_X(CancelSynchronousIo),
     TT_X(GetOverlappedResult), TT_X(GetOverlappedResultEx))
-TT_EXPORTS("ntdll", iocp_nt, TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx))
+TT_EXPORTS("ntdll", iocp_nt, TT_X(NtCancelSynchronousIoFile), TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx))
