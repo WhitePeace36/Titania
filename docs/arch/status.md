@@ -83,6 +83,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   `mftransform.cpp`).
 - Media Foundation for game cutscenes: the DXGI device manager, DXGI surface buffers, the source reader
   into D3D11 textures and the media engine in frame-server mode (`mfdxgi.cpp`, `mfengine.cpp`).
+- DirectShow: filter graph manager, FFmpeg splitter, VMR-7/9 and EVR renderers, audio renderers,
+  Sample Grabber (`quartz.cpp`, `dshow_*.cpp`, `qedit.cpp`; amstream not yet).
 - IME on `text-input-v3` (`imm.cpp`); the clipboard on `wl_data_device` (`clipboard.cpp`);
   custom cursor images.
 - io_uring for overlapped file I/O (`uring.cpp`); per-object locks for waits and signals

@@ -106,6 +106,9 @@ DLLs not served at all that corpus binaries import: gdiplus (from Wine's PE buil
 it needs gdi32's metafile functions), mscoree (managed assemblies only), winusb, bthprops.cpl,
 ndfapi, mmdevapi (`ActivateAudioInterfaceAsync`), fontsub, tbs, msdmo, imagehlp (steamclient),
 bluetoothapis, mantle32/64 (GameOverlayRenderer, delay-loaded).
+quartz and qedit (DirectShow) are builtins since G6; amstream is not served yet (needs ddraw).
+VMR-9 renderless on a Direct3D 9 device created without D3DCREATE_MULTITHREADED (Windows requires the
+flag) uploads frames from the streaming thread unsynchronised with the game's rendering under DXVK (logged once).
 
 ## Ranked base-layer gaps (binaries importing, apps)
 

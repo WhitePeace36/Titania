@@ -187,3 +187,22 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the
   windowless swap chain mode, effects, media source extensions and media keys, D3D12 textures, GPU
   decoding (DXVA/D3D11 video decoder), balance and stereo 3D.
+- **DirectShow** (`src/quartz.cpp`, `src/dshow_base.cpp`, `src/dshow_source.cpp`,
+  `src/dshow_render.cpp`, `src/qedit.cpp`; interfaces and base classes in `src/dshow.h`). The filter
+  graph manager (`CLSID_FilterGraph`: `IGraphBuilder`/`IFilterGraph2`, `IMediaControl`,
+  `IMediaEventEx` with the default handling of `EC_COMPLETE` per renderer, `IMediaSeeking`,
+  `IMediaPosition`, and `IBasicAudio`/`IBasicVideo`/`IVideoWindow` forwarded to its renderers),
+  `RenderFile`/`AddSourceFilter`/`Render`/`Connect` with intelligent connect (filters already in the
+  graph first, then the splitter, the default video renderer, DirectSound then WaveOut), the system
+  clock, the memory allocator. The File Source (Async) feeds the "Titania FFmpeg Splitter"
+  (`CLSID_TtFFmpegSplitter`), which demuxes and decodes with FFmpeg and exposes decoded pins
+  ("Video": RGB32/24/565/555, YUY2, YV12, NV12, I420; "Audio": PCM 16 bit) with `IMediaSeeking`;
+  applications enumerate and connect them to their own filters. Renderers: the Video Renderer and
+  VMR-7 (windowed; the default), VMR-9 (windowed, windowless with `IVMRWindowlessControl9`,
+  renderless with `IVMRSurfaceAllocatorNotify9`: frames uploaded into the application's Direct3D 9
+  surfaces and handed to its `IVMRImagePresenter9`), a minimal EVR (`IMFVideoDisplayControl`),
+  DirectSound and WaveOut audio renderers, the Null Renderer, and qedit's Sample Grabber. The
+  renderer's window lives on a thread of its own; `IVideoWindow::put_Owner` makes it a child of the
+  application's window. Not yet: amstream (its `IDirectDrawMediaStream` path needs ddraw), VMR-7
+  renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
+  WM ASF Reader, frame stepping, decoders as separate filters, 32-bit (no 32-bit FFmpeg).

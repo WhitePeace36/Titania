@@ -611,6 +611,16 @@ remote_tests() {
     fi
 }
 #@ remote
+dshow_clips() {  # DirectShow test clips in $T (tests/dshow.c)
+    [ -f $T/dshow_odd2.avi ] && return 0
+    (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x24:r=10,pad=64:48:0:0:blue -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 \
+            -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac dshow.mp4 \
+        && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x24:r=10,pad=64:48:0:0:blue -t 2 -c:v mpeg4 -q:v 2 dshow.avi \
+        && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le dshow.wav \
+        && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=640x481:r=5,drawbox=x=0:y=0:w=640:h=240:color=red:t=fill -t 0.6 -c:v ffv1 -pix_fmt yuv444p dshow_odd1.avi \
+        && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=853x481:r=5,drawbox=x=0:y=0:w=853:h=240:color=red:t=fill -t 0.6 -c:v ffv1 -pix_fmt yuv444p dshow_odd2.avi \
+        && echo "not a media file" > notmedia.txt)
+}
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
@@ -729,6 +739,13 @@ wayland_tests() {  # compositor-label
             run_dxvk "d3dbench $api (2000 draws/frame, DXVK)" "D3DBENCH OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3dbench.exe $api 2 2000
         done
     else skip "d3dbench d3d8/9/10/11" "set TITANIA_DLL_PATH to a DXVK build with d3d8/d3d9/d3d10core/d3d11"; fi
+    #@ dshow
+    # DirectShow video on screen: the video window as a child of the game's window, VMR-9 windowless, VMR-9 renderless into DXVK d3d9 textures
+    if command -v ffmpeg >/dev/null && [ "$B" != build32 ] && have_dll d3d9.dll; then
+        want dshow && dshow_clips
+        run_dxvk "dshow VMR-9 (video window child, windowless, renderless allocator-presenter with DXVK d3d9)" "DSHOW VMR9 OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_AUDIO=null ../titania dshow.exe vmr9
+    else skip "dshow VMR-9" "no ffmpeg(1), the 32-bit runtime, or no DXVK d3d9.dll in TITANIA_DLL_PATH"; fi
+    #@ dshow
     # D3D12: VKD3D-Proton (d3d12 + d3d12core) presents itself; DXGI comes from DXVK's dxgi.dll
     if have_dll d3d12.dll && have_dll d3d12core.dll && have_dll dxgi.dll; then
         run "d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)" "D3D12 OK" ../titania d3d12clear.exe 120
@@ -1067,6 +1084,21 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
 else skip "mfengine playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
 fi
 #@ mfengine
+run "dshow (DirectShow: filter graph manager, events, system clock, allocator, File Source, renderers and Sample Grabber without media)" "DSHOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe
+#@ dshow
+if want dshow; then
+# playback decodes with FFmpeg (64-bit runtime only): clips made by ffmpeg(1), top half red, bottom half blue
+if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+    dshow_clips
+    run "dshow playback (FFmpeg splitter: RenderFile to EC_COMPLETE, sample grabber colours, seeking, Stop/Run, video window as a child window, VMR-9 windowless)" "DSHOW MEDIA OK" \
+        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media
+    for st in audio video scaler; do
+        run "dshow without the $st decoder (that stream ends at once, the graph completes; scaler: EC_ERRORABORT)" "DSHOW NODECODER OK" \
+            env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_DSHOW_DECODER_FAIL=$st ../titania dshow.exe nodecoder
+    done
+else skip "dshow playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+fi
+#@ dshow
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
 run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania usp10.exe

@@ -1,0 +1,1600 @@
+/* DirectShow (src/quartz.cpp, src/dshow_*.cpp, src/qedit.cpp): the filter graph manager, the system
+ * clock, the memory allocator, the File Source (Async), the renderers and the Sample Grabber, against the
+ * SDK headers. Without arguments: the API without media (every function's success and failure cases).
+ * "dshow.exe media" (clips made by tests/run_tests.sh with ffmpeg: dshow.mp4 = 64x48 H.264 at 10 fps,
+ * top half red, bottom half blue, 2 s, with 440 Hz AAC stereo; dshow.avi = the same picture as MPEG-4
+ * part 2 without sound; dshow.wav = 0.5 s of 8 kHz PCM; notmedia.txt): RenderFile to EC_COMPLETE,
+ * sample grabber frames and their colours and orientation, seeking while running and paused,
+ * Stop/Run resuming, the video window as a child of the application's window, VMR-9 windowless.
+ * "dshow.exe vmr9" (a compositor and DXVK's d3d9): VMR-9 renderless with an application's
+ * allocator-presenter that takes the frames as Direct3D 9 textures. */
+#define COBJMACROS
+#define INITGUID
+#define _WIN32_WINNT 0x0A00
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <dshow.h>
+#include <qedit.h>
+#include <d3d9.h>
+#include <vmr9.h>
+#include <evr.h>
+#include <mferror.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECK_HR(e, want) do { HRESULT hr_ = (e); if (hr_ != (HRESULT)(want)) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #e, (unsigned long)hr_, (unsigned long)(want)); fails++; } } while (0)
+
+DEFINE_GUID(CLSID_NullRenderer, 0xc1f400a4, 0x3f08, 0x11d3, 0x9f, 0x0b, 0x00, 0x60, 0x08, 0x03, 0x9e, 0x37);
+DEFINE_GUID(CLSID_EnhancedVideoRenderer_, 0xfa10746c, 0x9b63, 0x4b6c, 0xbc, 0x49, 0xfc, 0x30, 0x0e, 0xa5, 0xf2, 0x56);
+#define CLSID_EnhancedVideoRenderer CLSID_EnhancedVideoRenderer_
+DEFINE_GUID(MEDIASUBTYPE_I420, 0x30323449, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+DEFINE_GUID(CLSID_TtFFmpegSplitter, 0x7d1d4b62, 0x3c6e, 0x4f0a, 0x9b, 0x51, 0x0e, 0x2f, 0x6a, 0x77, 0x42, 0x01);
+
+static IGraphBuilder *new_graph(void)
+{
+    IGraphBuilder *g = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&g), S_OK);
+    return g;
+}
+static IBaseFilter *new_filter(const CLSID *clsid)
+{
+    IBaseFilter *f = NULL;
+    HRESULT hr = CoCreateInstance(clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&f);
+    if (hr != S_OK) { printf("FAIL: CoCreateInstance {%08lx} = %#lx\n", clsid->Data1, (unsigned long)hr); fails++; }
+    return f;
+}
+static void FreeMediaType(AM_MEDIA_TYPE *mt)
+{
+    if (mt->pbFormat) CoTaskMemFree(mt->pbFormat);
+    if (mt->pUnk) IUnknown_Release(mt->pUnk);
+    mt->pbFormat = NULL; mt->pUnk = NULL; mt->cbFormat = 0;
+}
+static void DeleteMediaType(AM_MEDIA_TYPE *mt) { FreeMediaType(mt); CoTaskMemFree(mt); }
+static IPin *find_pin(IBaseFilter *f, PIN_DIRECTION want, int index)
+{
+    IEnumPins *e;
+    IPin *p, *found = NULL;
+    if (IBaseFilter_EnumPins(f, &e) != S_OK) return NULL;
+    while (IEnumPins_Next(e, 1, &p, NULL) == S_OK) {
+        PIN_DIRECTION d;
+        IPin_QueryDirection(p, &d);
+        if (d == want && index-- == 0) { found = p; break; }
+        IPin_Release(p);
+    }
+    IEnumPins_Release(e);
+    return found;
+}
+static ULONG refcount(void *unk) { IUnknown_AddRef((IUnknown *)unk); return IUnknown_Release((IUnknown *)unk); }
+
+/* ------------------------------------------------------------------ creation and interfaces */
+static void test_classes(void)
+{
+    static const CLSID *const classes[] = { &CLSID_FilterGraph, &CLSID_FilterGraphNoThread, &CLSID_AsyncReader, &CLSID_VideoRenderer,
+        &CLSID_VideoMixingRenderer, &CLSID_VideoMixingRenderer9, &CLSID_VideoRendererDefault, &CLSID_EnhancedVideoRenderer,
+        &CLSID_DSoundRender, &CLSID_AudioRender, &CLSID_NullRenderer, &CLSID_SampleGrabber };
+    for (unsigned i = 0; i < sizeof classes / sizeof *classes; i++) {
+        IUnknown *u = NULL;
+        HRESULT hr = CoCreateInstance(classes[i], NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u);
+        if (hr != S_OK || !u) { printf("FAIL: class %u (%08lx) = %#lx\n", i, classes[i]->Data1, (unsigned long)hr); fails++; continue; }
+        if (i >= 2) {
+            IBaseFilter *f = NULL;
+            CLSID c;
+            CHECK(IUnknown_QueryInterface(u, &IID_IBaseFilter, (void **)&f) == S_OK);
+            if (f) { CHECK(IBaseFilter_GetClassID(f, &c) == S_OK && (IsEqualGUID(&c, classes[i]) || i == 6)); CHECK_HR(IBaseFilter_GetClassID(f, NULL), E_POINTER); IBaseFilter_Release(f); }
+        }
+        CHECK(IUnknown_Release(u) == 0);
+    }
+    /* the graph's interfaces are one object */
+    IGraphBuilder *g = new_graph();
+    void *p;
+    static const IID *const ifaces[] = { &IID_IFilterGraph, &IID_IFilterGraph2, &IID_IMediaControl, &IID_IMediaEvent, &IID_IMediaEventEx,
+        &IID_IMediaSeeking, &IID_IMediaPosition, &IID_IBasicAudio, &IID_IBasicVideo, &IID_IBasicVideo2, &IID_IVideoWindow, &IID_IMediaFilter, &IID_IMediaEventSink };
+    for (unsigned i = 0; i < sizeof ifaces / sizeof *ifaces; i++) {
+        p = NULL;
+        CHECK(IGraphBuilder_QueryInterface(g, ifaces[i], &p) == S_OK && p);
+        if (p) {
+            IUnknown *u2 = NULL;
+            IUnknown_QueryInterface((IUnknown *)p, &IID_IUnknown, (void **)&u2);
+            CHECK(u2 == (IUnknown *)g);
+            IUnknown_Release(u2);
+            IUnknown_Release((IUnknown *)p);
+        }
+    }
+    CHECK_HR(IGraphBuilder_QueryInterface(g, &IID_IBaseFilter, &p), E_NOINTERFACE);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    /* not a class */
+    p = (void *)1;
+    CHECK_HR(CoCreateInstance(&IID_IPin, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, &p), REGDB_E_CLASSNOTREG);
+}
+
+/* ------------------------------------------------------------------ AMGetErrorText */
+static void test_error_text(void)
+{
+    char buf[200];
+    WCHAR wbuf[200];
+    CHECK(AMGetErrorTextA(VFW_E_NOT_CONNECTED, buf, sizeof buf) > 0 && strstr(buf, "not connected"));
+    CHECK(AMGetErrorTextW(VFW_E_CANNOT_RENDER, wbuf, 200) > 0 && wbuf[0]);
+    CHECK(AMGetErrorTextA(VFW_E_NOT_CONNECTED, buf, 5) == 0);           /* too small */
+    CHECK(AMGetErrorTextA(VFW_E_NOT_CONNECTED, NULL, 100) == 0);
+    CHECK(AMGetErrorTextA(0x12345678, buf, sizeof buf) == 0);            /* unknown */
+}
+
+/* ------------------------------------------------------------------ the system clock */
+static void test_clock(void)
+{
+    IReferenceClock *c = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_SystemClock, NULL, CLSCTX_INPROC_SERVER, &IID_IReferenceClock, (void **)&c), S_OK);
+    if (!c) return;
+    REFERENCE_TIME t1 = 0, t2 = 0;
+    CHECK_HR(IReferenceClock_GetTime(c, NULL), E_POINTER);
+    CHECK(SUCCEEDED(IReferenceClock_GetTime(c, &t1)) && t1 > 0);
+    Sleep(20);
+    CHECK(IReferenceClock_GetTime(c, &t2) == S_OK && t2 - t1 >= 150000 && t2 - t1 < 10000000);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), sem = CreateSemaphoreW(NULL, 0, 100, NULL);
+    DWORD_PTR cookie = 0, pc = 0;
+    CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000, 0, &cookie), E_INVALIDARG);
+    CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000, (HEVENT)ev, NULL), E_POINTER);
+    CHECK_HR(IReferenceClock_AdviseTime(c, -t2, 0, (HEVENT)ev, &cookie), E_INVALIDARG);
+    CHECK_HR(IReferenceClock_AdvisePeriodic(c, t2, 0, (HSEMAPHORE)sem, &pc), E_INVALIDARG);
+    DWORD start = GetTickCount();
+    CHECK_HR(IReferenceClock_GetTime(c, &t2), S_OK);
+    CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000 /* 30 ms */, (HEVENT)ev, &cookie), S_OK);
+    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && GetTickCount() - start >= 20);
+    CHECK_HR(IReferenceClock_Unadvise(c, cookie), S_FALSE);   /* fired: gone */
+    CHECK_HR(IReferenceClock_AdvisePeriodic(c, t2, 100000 /* 10 ms */, (HSEMAPHORE)sem, &pc), S_OK);
+    Sleep(120);
+    CHECK_HR(IReferenceClock_Unadvise(c, pc), S_OK);
+    LONG prev = 0;
+    ReleaseSemaphore(sem, 1, &prev);
+    CHECK(prev >= 5);   /* about 12 periods */
+    CHECK_HR(IReferenceClock_Unadvise(c, 12345), S_FALSE);
+    /* an advise in the future that is cancelled does not fire */
+    IReferenceClock_GetTime(c, &t2);
+    CHECK_HR(IReferenceClock_AdviseTime(c, t2, 500000, (HEVENT)ev, &cookie), S_OK);
+    CHECK_HR(IReferenceClock_Unadvise(c, cookie), S_OK);
+    CHECK(WaitForSingleObject(ev, 100) == WAIT_TIMEOUT);
+    CloseHandle(ev); CloseHandle(sem);
+    CHECK(IReferenceClock_Release(c) == 0);
+}
+
+/* ------------------------------------------------------------------ the memory allocator and samples */
+static void test_allocator(void)
+{
+    IMemAllocator *a = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&a), S_OK);
+    if (!a) return;
+    ALLOCATOR_PROPERTIES req = { 2, 100, 0, 0 }, act;
+    IMediaSample *s1 = NULL, *s2 = NULL, *s3 = NULL;
+    CHECK_HR(IMemAllocator_GetBuffer(a, &s1, NULL, NULL, 0), VFW_E_NOT_COMMITTED);
+    CHECK_HR(IMemAllocator_Commit(a), VFW_E_SIZENOTSET);
+    CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), VFW_E_BADALIGN);
+    req.cbAlign = 3;
+    CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), VFW_E_BADALIGN);
+    req.cbAlign = 16;
+    CHECK_HR(IMemAllocator_SetProperties(a, NULL, &act), E_POINTER);
+    CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), S_OK);
+    CHECK(act.cBuffers == 2 && act.cbBuffer >= 100 && act.cbAlign == 16);
+    CHECK_HR(IMemAllocator_Commit(a), S_OK);
+    CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), VFW_E_ALREADY_COMMITTED);
+    CHECK_HR(IMemAllocator_GetBuffer(a, &s1, NULL, NULL, 0), S_OK);
+    CHECK_HR(IMemAllocator_GetBuffer(a, &s2, NULL, NULL, 0), S_OK);
+    CHECK_HR(IMemAllocator_GetBuffer(a, &s3, NULL, NULL, AM_GBF_NOWAIT), VFW_E_TIMEOUT);
+    if (s1 && s2) {
+        BYTE *p = NULL;
+        REFERENCE_TIME st = 5, en = 7;
+        CHECK(IMediaSample_GetPointer(s1, &p) == S_OK && p && ((ULONG_PTR)p & 15) == 0);
+        CHECK(IMediaSample_GetSize(s1) == act.cbBuffer);
+        CHECK_HR(IMediaSample_GetTime(s1, &st, &en), VFW_E_SAMPLE_TIME_NOT_SET);
+        REFERENCE_TIME a1 = 100, a2 = 200;
+        CHECK_HR(IMediaSample_SetTime(s1, &a1, &a2), S_OK);
+        CHECK(IMediaSample_GetTime(s1, &st, &en) == S_OK && st == 100 && en == 200);
+        CHECK_HR(IMediaSample_SetTime(s1, &a1, NULL), S_OK);
+        CHECK(IMediaSample_GetTime(s1, &st, &en) == VFW_S_NO_STOP_TIME && st == 100 && en == 101);
+        CHECK_HR(IMediaSample_SetActualDataLength(s1, act.cbBuffer + 1), VFW_E_BUFFER_OVERFLOW);
+        CHECK(IMediaSample_SetActualDataLength(s1, 10) == S_OK && IMediaSample_GetActualDataLength(s1) == 10);
+        CHECK(IMediaSample_IsSyncPoint(s1) == S_FALSE && IMediaSample_SetSyncPoint(s1, TRUE) == S_OK && IMediaSample_IsSyncPoint(s1) == S_OK);
+        CHECK(IMediaSample_IsDiscontinuity(s1) == S_FALSE && IMediaSample_SetDiscontinuity(s1, TRUE) == S_OK && IMediaSample_IsDiscontinuity(s1) == S_OK);
+        LONGLONG m1, m2;
+        CHECK_HR(IMediaSample_GetMediaTime(s1, &m1, &m2), VFW_E_MEDIA_TIME_NOT_SET);
+        AM_MEDIA_TYPE *mt = (AM_MEDIA_TYPE *)1;
+        CHECK(IMediaSample_GetMediaType(s1, &mt) == S_FALSE && !mt);
+        /* a sample back in the pool is reset */
+        IMediaSample_Release(s1);
+        CHECK_HR(IMemAllocator_GetBuffer(a, &s3, NULL, NULL, 0), S_OK);
+        CHECK(s3 && IMediaSample_IsSyncPoint(s3) == S_FALSE && IMediaSample_GetTime(s3, &st, &en) == VFW_E_SAMPLE_TIME_NOT_SET);
+        /* decommit with samples out: GetBuffer fails at once, the outstanding ones still release */
+        CHECK_HR(IMemAllocator_Decommit(a), S_OK);
+        CHECK_HR(IMemAllocator_GetBuffer(a, &s1, NULL, NULL, 0), VFW_E_NOT_COMMITTED);
+        CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), VFW_E_BUFFERS_OUTSTANDING);
+        IMediaSample_Release(s2);
+        IMediaSample_Release(s3);
+        CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), S_OK);
+    }
+    CHECK(IMemAllocator_Release(a) == 0);
+}
+
+/* ------------------------------------------------------------------ the graph without media */
+static void test_graph(void)
+{
+    IGraphBuilder *g = new_graph();
+    IFilterGraph2 *g2 = NULL;
+    IGraphBuilder_QueryInterface(g, &IID_IFilterGraph2, (void **)&g2);
+    IBaseFilter *n1 = new_filter(&CLSID_NullRenderer), *n2 = new_filter(&CLSID_NullRenderer), *f = NULL;
+    /* AddFilter, names */
+    CHECK_HR(IGraphBuilder_AddFilter(g, NULL, L"x"), E_POINTER);
+    CHECK_HR(IGraphBuilder_AddFilter(g, n1, L"null"), S_OK);
+    CHECK(refcount(n1) == 2);
+    CHECK_HR(IGraphBuilder_AddFilter(g, n1, L"again"), E_INVALIDARG);
+    CHECK_HR(IGraphBuilder_AddFilter(g, n2, L"null"), VFW_S_DUPLICATE_NAME);
+    FILTER_INFO fi;
+    CHECK(IBaseFilter_QueryFilterInfo(n2, &fi) == S_OK && !wcscmp(fi.achName, L"null 0001") && fi.pGraph == (IFilterGraph *)g);
+    if (fi.pGraph) IFilterGraph_Release(fi.pGraph);
+    CHECK_HR(IGraphBuilder_FindFilterByName(g, L"null", &f), S_OK);
+    CHECK(f == n1);
+    if (f) IBaseFilter_Release(f);
+    f = (IBaseFilter *)1;
+    CHECK_HR(IGraphBuilder_FindFilterByName(g, L"none", &f), VFW_E_NOT_FOUND);
+    CHECK(!f);
+    CHECK_HR(IGraphBuilder_FindFilterByName(g, NULL, &f), E_POINTER);
+    /* EnumFilters: the newest first */
+    IEnumFilters *ef;
+    IBaseFilter *fs[3] = { 0 };
+    ULONG got = 0;
+    CHECK_HR(IGraphBuilder_EnumFilters(g, &ef), S_OK);
+    CHECK(IEnumFilters_Next(ef, 3, fs, &got) == S_FALSE && got == 2 && fs[0] == n2 && fs[1] == n1);
+    for (ULONG i = 0; i < got; i++) IBaseFilter_Release(fs[i]);
+    CHECK_HR(IEnumFilters_Next(ef, 2, fs, NULL), E_POINTER);
+    CHECK_HR(IEnumFilters_Reset(ef), S_OK);
+    CHECK_HR(IEnumFilters_Skip(ef, 5), S_FALSE);
+    IEnumFilters_Release(ef);
+    /* filter state through the graph */
+    IMediaControl *mc;
+    IMediaEventEx *me;
+    IMediaFilter *mf;
+    IMediaSeeking *ms;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaSeeking, (void **)&ms);
+    OAFilterState st = 99;
+    CHECK_HR(IMediaControl_GetState(mc, 0, NULL), E_POINTER);
+    CHECK(IMediaControl_GetState(mc, 0, &st) == S_OK && st == State_Stopped);
+    CHECK_HR(IMediaControl_Run(mc), S_OK);   /* unconnected renderers are ready at once */
+    CHECK(IMediaControl_GetState(mc, 100, &st) == S_OK && st == State_Running);
+    FILTER_STATE fst;
+    CHECK(IBaseFilter_GetState(n1, 0, &fst) == S_OK && fst == State_Running);
+    IReferenceClock *clk = NULL;
+    CHECK(IMediaFilter_GetSyncSource(mf, &clk) == S_OK && clk);   /* the default clock */
+    IReferenceClock *fclk = NULL;
+    CHECK(IBaseFilter_GetSyncSource(n1, &fclk) == S_OK && fclk == clk);
+    if (fclk) IReferenceClock_Release(fclk);
+    if (clk) IReferenceClock_Release(clk);
+    CHECK_HR(IMediaFilter_SetSyncSource(mf, NULL), VFW_E_NOT_STOPPED);
+    CHECK_HR(IGraphBuilder_RemoveFilter(g, NULL), E_POINTER);
+    LONG code;
+    CHECK_HR(IMediaEventEx_WaitForCompletion(me, 10, &code), E_ABORT);
+    CHECK_HR(IMediaEventEx_WaitForCompletion(me, 10, NULL), E_POINTER);
+    CHECK_HR(IMediaControl_Pause(mc), S_OK);
+    CHECK(IMediaControl_GetState(mc, 0, &st) == S_OK && st == State_Paused);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    CHECK(IMediaControl_GetState(mc, 0, &st) == S_OK && st == State_Stopped);
+    CHECK_HR(IMediaEventEx_WaitForCompletion(me, 0, &code), VFW_E_WRONG_STATE);
+    /* no clock: the renderers present at once */
+    CHECK_HR(IMediaFilter_SetSyncSource(mf, NULL), S_OK);
+    clk = (IReferenceClock *)1;
+    CHECK(IMediaFilter_GetSyncSource(mf, &clk) == S_FALSE && !clk);
+    /* events */
+    LONG_PTR p1, p2;
+    OAEVENT h = 0;
+    CHECK(IMediaEventEx_GetEventHandle(me, &h) == S_OK && h);
+    CHECK_HR(IMediaEventEx_GetEventHandle(me, NULL), E_POINTER);
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
+    CHECK_HR(IMediaEventEx_GetEvent(me, NULL, &p1, &p2, 0), E_POINTER);
+    DWORD t0 = GetTickCount();
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 50), E_ABORT);
+    CHECK(GetTickCount() - t0 >= 40);
+    IMediaEventSink *sink;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventSink, (void **)&sink);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_USERABORT, 1, 2), S_OK);
+    CHECK(WaitForSingleObject((HANDLE)h, 0) == WAIT_OBJECT_0);
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_USERABORT && p1 == 1 && p2 == 2);
+    CHECK(WaitForSingleObject((HANDLE)h, 0) == WAIT_TIMEOUT);
+    CHECK_HR(IMediaEventEx_FreeEventParams(me, code, p1, p2), S_OK);
+    /* default handling: EC_REPAINT is handled, EC_COMPLETE counted per renderer */
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_REPAINT, 0, 0), S_OK);
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
+    CHECK_HR(IMediaEventEx_CancelDefaultHandling(me, EC_REPAINT), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_REPAINT, 0, 0), S_OK);
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_REPAINT);
+    CHECK_HR(IMediaEventEx_RestoreDefaultHandling(me, EC_REPAINT), S_OK);
+    CHECK_HR(IMediaEventEx_CancelDefaultHandling(me, 0x12345), E_INVALIDARG);
+    /* regression: handled by default, but they could not be cancelled */
+    CHECK_HR(IMediaEventEx_CancelDefaultHandling(me, EC_VMR_RENDERDEVICE_SET), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_VMR_RENDERDEVICE_SET, 1, 0), S_OK);
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_VMR_RENDERDEVICE_SET);
+    CHECK_HR(IMediaEventEx_RestoreDefaultHandling(me, EC_VMR_RENDERDEVICE_SET), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_VMR_RENDERDEVICE_SET, 1, 0), S_OK);
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
+    CHECK_HR(IMediaEventEx_CancelDefaultHandling(me, EC_CLOCK_UNSET), S_OK);
+    /* regression: cancelling one code cancelled the default handling of the others too */
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_VMR_RENDERDEVICE_SET, 1, 0), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_ACTIVATE, 0, 0), S_OK);
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_CLOCK_UNSET, 0, 0), S_OK);
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_CLOCK_UNSET);
+    CHECK_HR(IMediaEventEx_RestoreDefaultHandling(me, EC_CLOCK_UNSET), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_CLOCK_UNSET, 0, 0), S_OK);
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
+    /* notify flags and window */
+    LONG fl = 5;
+    CHECK(IMediaEventEx_GetNotifyFlags(me, &fl) == S_OK && fl == 0);
+    CHECK_HR(IMediaEventEx_SetNotifyFlags(me, 2), E_INVALIDARG);
+    CHECK_HR(IMediaEventEx_SetNotifyFlags(me, AM_MEDIAEVENT_NONOTIFY), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_USERABORT, 0, 0), S_OK);
+    CHECK(WaitForSingleObject((HANDLE)h, 0) == WAIT_TIMEOUT);   /* the handle stays unsignalled */
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_USERABORT);
+    CHECK_HR(IMediaEventEx_SetNotifyFlags(me, 0), S_OK);
+    HWND w = CreateWindowExW(0, L"STATIC", L"notify", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK_HR(IMediaEventEx_SetNotifyWindow(me, (OAHWND)w, WM_APP + 7, 0x55), S_OK);
+    CHECK_HR(IMediaEventSink_Notify(sink, EC_USERABORT, 0, 0), S_OK);
+    MSG m;
+    CHECK(PeekMessageW(&m, w, WM_APP + 7, WM_APP + 7, PM_REMOVE) && m.lParam == 0x55);
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_USERABORT);
+    CHECK_HR(IMediaEventEx_SetNotifyWindow(me, 0, 0, 0), S_OK);
+    DestroyWindow(w);
+    IMediaEventSink_Release(sink);
+    /* forwarders without a renderer that has them */
+    IVideoWindow *vw;
+    IBasicAudio *ba;
+    IGraphBuilder_QueryInterface(g, &IID_IVideoWindow, (void **)&vw);
+    IGraphBuilder_QueryInterface(g, &IID_IBasicAudio, (void **)&ba);
+    LONG v;
+    CHECK_HR(IVideoWindow_get_Visible(vw, &v), E_NOINTERFACE);
+    CHECK_HR(IBasicAudio_get_Volume(ba, &v), E_NOTIMPL);
+    IVideoWindow_Release(vw);
+    IBasicAudio_Release(ba);
+    /* seeking with renderers that have nothing upstream */
+    LONGLONG d;
+    GUID tf;
+    CHECK_HR(IMediaSeeking_GetDuration(ms, &d), E_NOTIMPL);
+    CHECK_HR(IMediaSeeking_GetDuration(ms, NULL), E_POINTER);
+    CHECK(IMediaSeeking_GetTimeFormat(ms, &tf) == S_OK && IsEqualGUID(&tf, &TIME_FORMAT_MEDIA_TIME));
+    CHECK_HR(IMediaSeeking_IsFormatSupported(ms, &TIME_FORMAT_MEDIA_TIME), S_OK);
+    CHECK_HR(IMediaSeeking_IsFormatSupported(ms, &TIME_FORMAT_BYTE), S_FALSE);
+    CHECK_HR(IMediaSeeking_SetTimeFormat(ms, &TIME_FORMAT_BYTE), E_INVALIDARG);
+    CHECK_HR(IMediaSeeking_SetRate(ms, 0), E_INVALIDARG);
+    LONGLONG cur = 0;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, NULL, AM_SEEKING_AbsolutePositioning, NULL, 0), E_POINTER);
+    CHECK_HR(IMediaSeeking_ConvertTimeFormat(ms, &cur, NULL, 5, &TIME_FORMAT_MEDIA_TIME), S_OK);
+    CHECK(cur == 5);
+    /* connections need stopped filters, pins of the graph's filters */
+    IBaseFilter *grab = new_filter(&CLSID_SampleGrabber);
+    IPin *gout = find_pin(grab, PINDIR_OUTPUT, 0), *nin = find_pin(n1, PINDIR_INPUT, 0), *gin = find_pin(grab, PINDIR_INPUT, 0);
+    CHECK(gout && nin && gin);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, NULL), VFW_E_NOT_IN_GRAPH);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, nin, gout, NULL), VFW_E_INVALID_DIRECTION);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, NULL, nin, NULL), E_POINTER);
+    CHECK_HR(IGraphBuilder_AddFilter(g, grab, NULL), S_OK);
+    CHECK(IBaseFilter_QueryFilterInfo(grab, &fi) == S_OK && fi.achName[0]);   /* a generated name */
+    if (fi.pGraph) IFilterGraph_Release(fi.pGraph);
+    /* the grabber's output proposes nothing before its input is connected; the null renderer accepts anything */
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Video; mt.subtype = MEDIASUBTYPE_RGB32; mt.formattype = FORMAT_None;
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, &mt), S_OK);
+    IPin *peer = NULL;
+    CHECK(IPin_ConnectedTo(gout, &peer) == S_OK && peer == nin);
+    if (peer) IPin_Release(peer);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, &mt), VFW_E_ALREADY_CONNECTED);
+    AM_MEDIA_TYPE cmt;
+    CHECK(IPin_ConnectionMediaType(nin, &cmt) == S_OK && IsEqualGUID(&cmt.subtype, &MEDIASUBTYPE_RGB32));
+    FreeMediaType(&cmt);
+    /* a connected renderer waits for its first sample: the transition is not complete */
+    CHECK_HR(IMediaControl_Pause(mc), S_FALSE);
+    CHECK(IMediaControl_GetState(mc, 0, &st) == VFW_S_STATE_INTERMEDIATE && st == State_Paused);
+    CHECK_HR(IGraphBuilder_Disconnect(g, nin), VFW_E_NOT_STOPPED);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    CHECK_HR(IGraphBuilder_Disconnect(g, nin), S_OK);
+    CHECK_HR(IGraphBuilder_Disconnect(g, nin), S_FALSE);
+    CHECK_HR(IGraphBuilder_Disconnect(g, gout), S_OK);
+    CHECK_HR(IPin_ConnectedTo(gout, &peer), VFW_E_NOT_CONNECTED);
+    CHECK(!peer);
+    CHECK_HR(IPin_ConnectionMediaType(gout, &cmt), VFW_E_NOT_CONNECTED);
+    /* Render of a pin that proposes no types */
+    CHECK_HR(IGraphBuilder_Render(g, gin), VFW_E_INVALID_DIRECTION);
+    /* RemoveFilter */
+    CHECK_HR(IGraphBuilder_RemoveFilter(g, grab), S_OK);
+    CHECK(IBaseFilter_QueryFilterInfo(grab, &fi) == S_OK && !fi.pGraph);
+    CHECK_HR(IGraphBuilder_RemoveFilter(g, grab), E_FAIL);
+    IPin_Release(gout); IPin_Release(nin); IPin_Release(gin);
+    IBaseFilter_Release(grab);
+    /* files */
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"no such file.avi", NULL), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK_HR(IGraphBuilder_RenderFile(g, NULL, NULL), E_POINTER);
+    f = (IBaseFilter *)1;
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK(!f);
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"x", L"src", NULL), E_POINTER);
+    CHECK_HR(IFilterGraph2_RenderEx(g2, NULL, 2, NULL), E_INVALIDARG);
+    IMediaSeeking_Release(ms);
+    IMediaFilter_Release(mf);
+    IMediaEventEx_Release(me);
+    IMediaControl_Release(mc);
+    IFilterGraph2_Release(g2);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    /* the graph released its filters */
+    CHECK(IBaseFilter_QueryFilterInfo(n1, &fi) == S_OK && !fi.pGraph);
+    CHECK(IBaseFilter_Release(n1) == 0);
+    CHECK(IBaseFilter_Release(n2) == 0);
+}
+
+/* ------------------------------------------------------------------ filters without media */
+static void test_filters(void)
+{
+    /* the File Source (Async) */
+    IBaseFilter *src = new_filter(&CLSID_AsyncReader);
+    IFileSourceFilter *fsf = NULL;
+    CHECK(IBaseFilter_QueryInterface(src, &IID_IFileSourceFilter, (void **)&fsf) == S_OK);
+    LPOLESTR name = (LPOLESTR)1;
+    CHECK(IFileSourceFilter_GetCurFile(fsf, &name, NULL) == S_OK && !name);
+    CHECK_HR(IFileSourceFilter_GetCurFile(fsf, NULL, NULL), E_POINTER);
+    CHECK_HR(IFileSourceFilter_Load(fsf, NULL, NULL), E_POINTER);
+    CHECK_HR(IFileSourceFilter_Load(fsf, L"missing.mp4", NULL), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    WCHAR self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    CHECK_HR(IFileSourceFilter_Load(fsf, self, NULL), S_OK);
+    CHECK_HR(IFileSourceFilter_Load(fsf, self, NULL), E_UNEXPECTED);   /* once */
+    AM_MEDIA_TYPE mt;
+    CHECK(IFileSourceFilter_GetCurFile(fsf, &name, &mt) == S_OK && name && !wcscmp(name, self) && IsEqualGUID(&mt.majortype, &MEDIATYPE_Stream));
+    CoTaskMemFree(name);
+    if (mt.pbFormat) CoTaskMemFree(mt.pbFormat);
+    IPin *out = find_pin(src, PINDIR_OUTPUT, 0);
+    IAsyncReader *ar = NULL;
+    CHECK(out && IPin_QueryInterface(out, &IID_IAsyncReader, (void **)&ar) == S_OK);
+    if (ar) {
+        LONGLONG total = 0, avail = 0;
+        BYTE head[2];
+        CHECK(IAsyncReader_Length(ar, &total, &avail) == S_OK && total > 1024 && avail == total);
+        CHECK(IAsyncReader_SyncRead(ar, 0, 2, head) == S_OK && head[0] == 'M' && head[1] == 'Z');   /* this program */
+        CHECK_HR(IAsyncReader_SyncRead(ar, total - 1, 2, head), S_FALSE);   /* short */
+        CHECK_HR(IAsyncReader_SyncRead(ar, 0, 2, NULL), E_POINTER);
+        IAsyncReader_Release(ar);
+    }
+    WCHAR *id = NULL;
+    CHECK(IPin_QueryId(out, &id) == S_OK && !wcscmp(id, L"Output"));
+    CoTaskMemFree(id);
+    IPin *p2 = NULL;
+    CHECK(IBaseFilter_FindPin(src, L"Output", &p2) == S_OK && p2 == out);
+    if (p2) IPin_Release(p2);
+    CHECK_HR(IBaseFilter_FindPin(src, L"Input", &p2), VFW_E_NOT_FOUND);
+    IPin_Release(out);
+    IFileSourceFilter_Release(fsf);
+    CHECK(IBaseFilter_Release(src) == 0);
+
+    /* the Sample Grabber */
+    IBaseFilter *gf = new_filter(&CLSID_SampleGrabber);
+    ISampleGrabber *sg = NULL;
+    CHECK(IBaseFilter_QueryInterface(gf, &IID_ISampleGrabber, (void **)&sg) == S_OK);
+    if (sg) {
+        LONG size = 0;
+        CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, &size, NULL), E_INVALIDARG);   /* not buffering */
+        CHECK_HR(ISampleGrabber_SetBufferSamples(sg, TRUE), S_OK);
+        CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, &size, NULL), VFW_E_WRONG_STATE);   /* nothing yet */
+        CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, NULL, NULL), E_POINTER);
+        CHECK_HR(ISampleGrabber_GetConnectedMediaType(sg, &mt), VFW_E_NOT_CONNECTED);
+        CHECK_HR(ISampleGrabber_GetConnectedMediaType(sg, NULL), E_POINTER);
+        CHECK_HR(ISampleGrabber_SetMediaType(sg, NULL), E_POINTER);
+        CHECK_HR(ISampleGrabber_SetCallback(sg, NULL, 2), E_INVALIDARG);
+        CHECK_HR(ISampleGrabber_SetCallback(sg, NULL, 1), S_OK);
+        CHECK_HR(ISampleGrabber_SetOneShot(sg, FALSE), S_OK);
+        IMediaSample *s = (IMediaSample *)1;
+        CHECK_HR(ISampleGrabber_GetCurrentSample(sg, &s), E_NOTIMPL);
+        ISampleGrabber_Release(sg);
+    }
+    CHECK(IBaseFilter_Release(gf) == 0);
+
+    /* VMR-9 configuration */
+    IBaseFilter *vmr = new_filter(&CLSID_VideoMixingRenderer9);
+    IVMRFilterConfig9 *cfg = NULL;
+    IVMRWindowlessControl9 *wl = NULL;
+    IVMRSurfaceAllocatorNotify9 *an = NULL;
+    IVideoWindow *vw = NULL;
+    CHECK(IBaseFilter_QueryInterface(vmr, &IID_IVMRFilterConfig9, (void **)&cfg) == S_OK);
+    if (cfg) {
+        DWORD mode = 0, n = 5;
+        CHECK(IVMRFilterConfig9_GetRenderingMode(cfg, &mode) == S_OK && mode == VMR9Mode_Windowed);
+        CHECK_HR(IVMRFilterConfig9_GetRenderingMode(cfg, NULL), E_POINTER);
+        CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, 3), E_INVALIDARG);
+        CHECK(IVMRFilterConfig9_GetNumberOfStreams(cfg, &n) == VFW_E_VMR_NOT_IN_MIXER_MODE);
+        CHECK_HR(IVMRFilterConfig9_SetNumberOfStreams(cfg, 0), E_INVALIDARG);
+        CHECK_HR(IVMRFilterConfig9_SetNumberOfStreams(cfg, 1), S_OK);
+        CHECK_HR(IVMRFilterConfig9_SetNumberOfStreams(cfg, 2), VFW_E_WRONG_STATE);   /* once */
+        CHECK(IVMRFilterConfig9_GetNumberOfStreams(cfg, &n) == S_OK && n == 1);
+        CHECK_HR(IBaseFilter_QueryInterface(vmr, &IID_IVMRWindowlessControl9, (void **)&wl), E_NOINTERFACE);   /* windowed */
+        CHECK_HR(IBaseFilter_QueryInterface(vmr, &IID_IVMRSurfaceAllocatorNotify9, (void **)&an), E_NOINTERFACE);
+        CHECK_HR(IBaseFilter_QueryInterface(vmr, &IID_IVideoWindow, (void **)&vw), S_OK);
+        LONG v;
+        if (vw) { CHECK_HR(IVideoWindow_get_Visible(vw, &v), VFW_E_NOT_CONNECTED); IVideoWindow_Release(vw); }   /* no window before a connection */
+        CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Windowless), S_OK);
+        CHECK_HR(IBaseFilter_QueryInterface(vmr, &IID_IVideoWindow, (void **)&vw), E_NOINTERFACE);
+        CHECK(IBaseFilter_QueryInterface(vmr, &IID_IVMRWindowlessControl9, (void **)&wl) == S_OK);
+        if (wl) {
+            RECT r = { 0, 0, 10, 10 };
+            DWORD ar = 7;
+            CHECK_HR(IVMRWindowlessControl9_SetVideoClippingWindow(wl, (HWND)0x1234), E_INVALIDARG);
+            CHECK_HR(IVMRWindowlessControl9_SetVideoPosition(wl, NULL, NULL), E_POINTER);
+            CHECK_HR(IVMRWindowlessControl9_SetVideoPosition(wl, NULL, &r), S_OK);
+            CHECK_HR(IVMRWindowlessControl9_SetAspectRatioMode(wl, 5), E_INVALIDARG);
+            CHECK(IVMRWindowlessControl9_GetAspectRatioMode(wl, &ar) == S_OK && ar == VMR9ARMode_None);
+            BYTE *dib = (BYTE *)1;
+            CHECK_HR(IVMRWindowlessControl9_GetCurrentImage(wl, NULL), E_POINTER);
+            CHECK(IVMRWindowlessControl9_GetCurrentImage(wl, &dib) == E_FAIL && !dib);   /* no frame */
+            IVMRWindowlessControl9_Release(wl);
+        }
+        CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Renderless), S_OK);
+        CHECK(IBaseFilter_QueryInterface(vmr, &IID_IVMRSurfaceAllocatorNotify9, (void **)&an) == S_OK);
+        if (an) {
+            VMR9AllocationInfo info = { 0 };
+            DWORD n1 = 1;
+            IDirect3DSurface9 *surf;
+            CHECK_HR(IVMRSurfaceAllocatorNotify9_SetD3DDevice(an, NULL, NULL), E_POINTER);
+            CHECK_HR(IVMRSurfaceAllocatorNotify9_AllocateSurfaceHelper(an, NULL, &n1, &surf), E_POINTER);
+            info.dwWidth = info.dwHeight = 16;
+            n1 = 0;
+            CHECK_HR(IVMRSurfaceAllocatorNotify9_AllocateSurfaceHelper(an, &info, &n1, &surf), E_INVALIDARG);
+            n1 = 1;
+            CHECK_HR(IVMRSurfaceAllocatorNotify9_AllocateSurfaceHelper(an, &info, &n1, &surf), E_FAIL);   /* no device */
+            IVMRSurfaceAllocatorNotify9_Release(an);
+        }
+        IVMRFilterConfig9_Release(cfg);
+    }
+    CHECK(IBaseFilter_Release(vmr) == 0);
+
+    /* the Video Renderer's window exists from the start */
+    IBaseFilter *vr = new_filter(&CLSID_VideoRenderer);
+    if (vr && IBaseFilter_QueryInterface(vr, &IID_IVideoWindow, (void **)&vw) == S_OK) {
+        LONG v = 5;
+        BSTR cap = NULL;
+        CHECK(IVideoWindow_get_Visible(vw, &v) == S_OK && v == OAFALSE);
+        CHECK_HR(IVideoWindow_put_Visible(vw, 2), E_INVALIDARG);
+        CHECK(IVideoWindow_get_Caption(vw, &cap) == S_OK && cap && !wcscmp(cap, L"ActiveMovie Window"));
+        SysFreeString(cap);
+        CHECK_HR(IVideoWindow_get_Caption(vw, NULL), E_POINTER);
+        CHECK_HR(IVideoWindow_put_WindowStyle(vw, WS_OVERLAPPED | WS_VSCROLL), E_INVALIDARG);
+        CHECK_HR(IVideoWindow_put_AutoShow(vw, 3), E_INVALIDARG);
+        CHECK(IVideoWindow_get_AutoShow(vw, &v) == S_OK && v == OATRUE);
+        CHECK_HR(IVideoWindow_SetWindowPosition(vw, 10, 20, 200, 150), S_OK);
+        LONG l, t, w, h;
+        CHECK(IVideoWindow_GetWindowPosition(vw, &l, &t, &w, &h) == S_OK && l == 10 && t == 20 && w == 200 && h == 150);
+        CHECK_HR(IVideoWindow_GetWindowPosition(vw, NULL, &t, &w, &h), E_POINTER);
+        CHECK_HR(IVideoWindow_put_Owner(vw, (OAHWND)0x1234), E_INVALIDARG);
+        OAHWND o = 5;
+        CHECK(IVideoWindow_get_Owner(vw, &o) == S_OK && !o);
+        IBasicVideo *bv = NULL;
+        CHECK(IBaseFilter_QueryInterface(vr, &IID_IBasicVideo, (void **)&bv) == S_OK);
+        if (bv) { CHECK_HR(IBasicVideo_get_VideoWidth(bv, &v), VFW_E_NOT_CONNECTED); IBasicVideo_Release(bv); }
+        IVideoWindow_Release(vw);
+    }
+    if (vr) CHECK(IBaseFilter_Release(vr) == 0);
+
+    /* VMR-7: windowless with a colour key; no renderless mode (its allocator-presenters are DirectDraw) */
+    IBaseFilter *vmr7 = new_filter(&CLSID_VideoMixingRenderer);
+    IVMRFilterConfig *cfg7 = NULL;
+    if (vmr7 && IBaseFilter_QueryInterface(vmr7, &IID_IVMRFilterConfig, (void **)&cfg7) == S_OK) {
+        IVMRWindowlessControl *wl7 = NULL;
+        DWORD mode = 0, key = 0;
+        CHECK_HR(IBaseFilter_QueryInterface(vmr7, &IID_IVMRFilterConfig9, (void **)&wl7), E_NOINTERFACE);
+        CHECK(IVMRFilterConfig_GetRenderingMode(cfg7, &mode) == S_OK && mode == VMRMode_Windowed);
+        CHECK_HR(IVMRFilterConfig_SetRenderingMode(cfg7, VMRMode_Renderless), E_NOTIMPL);
+        CHECK_HR(IVMRFilterConfig_SetRenderingMode(cfg7, VMRMode_Windowless), S_OK);
+        CHECK(IBaseFilter_QueryInterface(vmr7, &IID_IVMRWindowlessControl, (void **)&wl7) == S_OK);
+        if (wl7) {
+            CHECK_HR(IVMRWindowlessControl_SetColorKey(wl7, 0x00FF00FF), S_OK);
+            CHECK(IVMRWindowlessControl_GetColorKey(wl7, &key) == S_OK && key == 0x00FF00FF);
+            CHECK_HR(IVMRWindowlessControl_GetColorKey(wl7, NULL), E_POINTER);
+            LONG w = 5, h = 5;
+            CHECK(IVMRWindowlessControl_GetNativeVideoSize(wl7, &w, &h, NULL, NULL) == S_OK && w == 0 && h == 0);   /* not connected */
+            CHECK_HR(IVMRWindowlessControl_GetNativeVideoSize(wl7, NULL, NULL, NULL, NULL), E_POINTER);
+            IVMRWindowlessControl_Release(wl7);
+        }
+        IVMRFilterConfig_Release(cfg7);
+    }
+    if (vmr7) CHECK(IBaseFilter_Release(vmr7) == 0);
+
+    /* EVR: the display control through IMFGetService */
+    IBaseFilter *evr = new_filter(&CLSID_EnhancedVideoRenderer);
+    IMFGetService *gs = NULL;
+    if (evr && IBaseFilter_QueryInterface(evr, &IID_IMFGetService, (void **)&gs) == S_OK) {
+        IMFVideoDisplayControl *dc = NULL;
+        void *p = (void *)1;
+        CHECK_HR(IMFGetService_GetService(gs, &IID_IUnknown, &IID_IMFVideoDisplayControl, &p), MF_E_UNSUPPORTED_SERVICE);
+        CHECK_HR(IMFGetService_GetService(gs, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, NULL), E_POINTER);
+        CHECK(IMFGetService_GetService(gs, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, (void **)&dc) == S_OK && dc);
+        if (dc) {
+            HWND hw = (HWND)1;
+            CHECK(IMFVideoDisplayControl_GetVideoWindow(dc, &hw) == S_OK && !hw);
+            CHECK_HR(IMFVideoDisplayControl_SetVideoWindow(dc, (HWND)0x1234), E_INVALIDARG);
+            MFVideoNormalizedRect bad = { 0, 0, 2, 1 };
+            CHECK_HR(IMFVideoDisplayControl_SetVideoPosition(dc, &bad, NULL), E_INVALIDARG);
+            CHECK_HR(IMFVideoDisplayControl_SetVideoPosition(dc, NULL, NULL), E_POINTER);
+            CHECK_HR(IMFVideoDisplayControl_SetAspectRatioMode(dc, 0x100), E_INVALIDARG);
+            IMFVideoDisplayControl_Release(dc);
+        }
+        IMFGetService_Release(gs);
+    }
+    IEVRFilterConfig *ec = NULL;
+    if (evr && IBaseFilter_QueryInterface(evr, &IID_IEVRFilterConfig, (void **)&ec) == S_OK) {
+        DWORD n = 0;
+        CHECK(IEVRFilterConfig_GetNumberOfStreams(ec, &n) == S_OK && n == 1);
+        CHECK_HR(IEVRFilterConfig_SetNumberOfStreams(ec, 0), E_INVALIDARG);
+        CHECK_HR(IEVRFilterConfig_GetNumberOfStreams(ec, NULL), E_POINTER);
+        IEVRFilterConfig_Release(ec);
+    }
+    if (evr) CHECK(IBaseFilter_Release(evr) == 0);
+
+    /* audio renderers: IBasicAudio ranges */
+    IBaseFilter *ds = new_filter(&CLSID_DSoundRender);
+    IBasicAudio *ba = NULL;
+    if (ds && IBaseFilter_QueryInterface(ds, &IID_IBasicAudio, (void **)&ba) == S_OK) {
+        LONG v = 1;
+        CHECK(IBasicAudio_get_Volume(ba, &v) == S_OK && v == 0);
+        CHECK_HR(IBasicAudio_put_Volume(ba, 1), E_INVALIDARG);
+        CHECK_HR(IBasicAudio_put_Volume(ba, -10001), E_INVALIDARG);
+        CHECK(IBasicAudio_put_Volume(ba, -500) == S_OK && IBasicAudio_get_Volume(ba, &v) == S_OK && v == -500);
+        CHECK_HR(IBasicAudio_put_Balance(ba, 10001), E_INVALIDARG);
+        CHECK(IBasicAudio_put_Balance(ba, -300) == S_OK && IBasicAudio_get_Balance(ba, &v) == S_OK && v == -300);
+        CHECK_HR(IBasicAudio_get_Balance(ba, NULL), E_POINTER);
+        IBasicAudio_Release(ba);
+    }
+    IAMFilterMiscFlags *mf = NULL;
+    if (ds && IBaseFilter_QueryInterface(ds, &IID_IAMFilterMiscFlags, (void **)&mf) == S_OK) {
+        CHECK(IAMFilterMiscFlags_GetMiscFlags(mf) == AM_FILTER_MISC_FLAGS_IS_RENDERER);
+        IAMFilterMiscFlags_Release(mf);
+    }
+    if (ds) CHECK(IBaseFilter_Release(ds) == 0);
+}
+
+/* ------------------------------------------------------------------ media */
+typedef struct {
+    ISampleGrabberCB iface;
+    LONG frames;
+    LONGLONG first_media, last_media;
+    REFERENCE_TIME first_time;
+    BYTE first[64 * 48 * 4];
+    LONG first_len;
+    BOOL record;
+} Grab;
+static HRESULT WINAPI cb_qi(ISampleGrabberCB *This, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ISampleGrabberCB)) { *out = This; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI cb_addref(ISampleGrabberCB *This) { (void)This; return 2; }
+static ULONG WINAPI cb_release(ISampleGrabberCB *This) { (void)This; return 1; }
+static HRESULT WINAPI cb_sample(ISampleGrabberCB *This, double t, IMediaSample *s)
+{
+    Grab *g = (Grab *)This;
+    LONGLONG a, b;
+    REFERENCE_TIME st, en;
+    if (IMediaSample_GetMediaTime(s, &a, &b) == S_OK) { if (!g->frames) g->first_media = a; g->last_media = a; }
+    if (!g->frames && IMediaSample_GetTime(s, &st, &en) >= 0) g->first_time = st;
+    if (!g->frames) {
+        BYTE *p;
+        IMediaSample_GetPointer(s, &p);
+        g->first_len = IMediaSample_GetActualDataLength(s);
+        if (g->first_len <= (LONG)sizeof g->first) memcpy(g->first, p, g->first_len);
+    }
+    (void)t;
+    InterlockedIncrement(&g->frames);
+    return S_OK;
+}
+static HRESULT WINAPI cb_buffer(ISampleGrabberCB *This, double t, BYTE *p, LONG n)
+{
+    Grab *g = (Grab *)This;
+    if (!g->frames && n <= (LONG)sizeof g->first) { memcpy(g->first, p, n); g->first_len = n; g->first_time = (REFERENCE_TIME)(t * 1e7); }
+    InterlockedIncrement(&g->frames);
+    return S_OK;
+}
+static ISampleGrabberCBVtbl cb_vtbl = { cb_qi, cb_addref, cb_release, cb_sample, cb_buffer };
+
+static int near_(int a, int b) { return a - b < 40 && b - a < 40; }
+/* BGR(X) pixel near red / blue */
+static int is_red(const BYTE *p) { return near_(p[0], 0) && near_(p[1], 0) && p[2] > 200; }
+static int is_blue(const BYTE *p) { return p[0] > 200 && near_(p[1], 0) && near_(p[2], 0); }
+
+/* waits for EC_COMPLETE (or another end) while dispatching messages; returns the code or 0 */
+static LONG wait_end(IMediaEventEx *me, DWORD ms)
+{
+    DWORD start = GetTickCount();
+    OAEVENT h;
+    IMediaEventEx_GetEventHandle(me, &h);
+    while (GetTickCount() - start < ms) {
+        MsgWaitForMultipleObjects(1, (HANDLE *)&h, FALSE, 20, QS_ALLINPUT);
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        LONG code; LONG_PTR p1, p2;
+        while (IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK) {
+            IMediaEventEx_FreeEventParams(me, code, p1, p2);
+            if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) return code;
+        }
+    }
+    return 0;
+}
+static int count_filters(IGraphBuilder *g)
+{
+    IEnumFilters *e;
+    IBaseFilter *f;
+    int n = 0;
+    IGraphBuilder_EnumFilters(g, &e);
+    while (IEnumFilters_Next(e, 1, &f, NULL) == S_OK) { n++; IBaseFilter_Release(f); }
+    IEnumFilters_Release(e);
+    return n;
+}
+static BOOL has_filter(IGraphBuilder *g, const CLSID *clsid)
+{
+    IEnumFilters *e;
+    IBaseFilter *f;
+    BOOL found = FALSE;
+    IGraphBuilder_EnumFilters(g, &e);
+    while (IEnumFilters_Next(e, 1, &f, NULL) == S_OK) {
+        CLSID c;
+        if (IBaseFilter_GetClassID(f, &c) == S_OK && IsEqualGUID(&c, clsid)) found = TRUE;
+        IBaseFilter_Release(f);
+    }
+    IEnumFilters_Release(e);
+    return found;
+}
+
+/* RenderFile, Run to EC_COMPLETE in real time (the default renderers: video window, DirectSound) */
+static void test_renderfile(const WCHAR *file, BOOL video, BOOL audio, double secs)
+{
+    IGraphBuilder *g = new_graph();
+    IMediaControl *mc; IMediaEventEx *me; IMediaSeeking *ms; IMediaPosition *mp;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaSeeking, (void **)&ms);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaPosition, (void **)&mp);
+    CHECK_HR(IGraphBuilder_RenderFile(g, file, NULL), S_OK);
+    CHECK(has_filter(g, &CLSID_AsyncReader) && has_filter(g, &CLSID_TtFFmpegSplitter));
+    CHECK(!video || has_filter(g, &CLSID_VideoRendererDefault) || has_filter(g, &CLSID_VideoMixingRenderer));
+    CHECK(!audio || has_filter(g, &CLSID_DSoundRender));
+    CHECK(count_filters(g) == 2 + video + audio);
+    LONGLONG d = 0;
+    REFTIME rd = 0;
+    CHECK(IMediaSeeking_GetDuration(ms, &d) == S_OK && d > (secs - 0.1) * 1e7 && d < (secs + 0.2) * 1e7);
+    CHECK(IMediaPosition_get_Duration(mp, &rd) == S_OK && rd > secs - 0.1 && rd < secs + 0.2);
+    DWORD caps = 0;
+    CHECK(IMediaSeeking_GetCapabilities(ms, &caps) == S_OK && (caps & AM_SEEKING_CanSeekAbsolute) && (caps & AM_SEEKING_CanGetDuration));
+    LONG can = 0;
+    CHECK(IMediaPosition_CanSeekBackward(mp, &can) == S_OK && can == OATRUE);
+    if (video) {
+        IBasicVideo *bv;
+        LONG w = 0, h = 0;
+        IGraphBuilder_QueryInterface(g, &IID_IBasicVideo, (void **)&bv);
+        CHECK(IBasicVideo_GetVideoSize(bv, &w, &h) == S_OK && w == 64 && h == 48);
+        REFTIME ft = 0;
+        CHECK(IBasicVideo_get_AvgTimePerFrame(bv, &ft) == S_OK && ft > 0.09 && ft < 0.11);
+        IBasicVideo_Release(bv);
+        IVideoWindow *vw;
+        IGraphBuilder_QueryInterface(g, &IID_IVideoWindow, (void **)&vw);
+        LONG v = 1;
+        CHECK(IVideoWindow_get_Visible(vw, &v) == S_OK && v == OAFALSE);   /* shown by Pause (AutoShow) */
+        IVideoWindow_Release(vw);
+    }
+    if (audio) {
+        IBasicAudio *ba;
+        IGraphBuilder_QueryInterface(g, &IID_IBasicAudio, (void **)&ba);
+        CHECK_HR(IBasicAudio_put_Volume(ba, -1000), S_OK);
+        IBasicAudio_Release(ba);
+    }
+    DWORD t0 = GetTickCount();
+    HRESULT hr = IMediaControl_Run(mc);
+    CHECK(hr == S_OK || hr == S_FALSE);
+    OAFilterState st;
+    CHECK(IMediaControl_GetState(mc, 2000, &st) == S_OK && st == State_Running);
+    if (video) {
+        IVideoWindow *vw;
+        LONG v = 0;
+        IGraphBuilder_QueryInterface(g, &IID_IVideoWindow, (void **)&vw);
+        CHECK(IVideoWindow_get_Visible(vw, &v) == S_OK && v == OATRUE);
+        IVideoWindow_Release(vw);
+    }
+    LONG code = 0;
+    CHECK(wait_end(me, 10000) == EC_COMPLETE);
+    DWORD el = GetTickCount() - t0;
+    if (el < (DWORD)(secs * 1000) - 250 || el > (DWORD)(secs * 1000) + 2000) { printf("FAIL: %ls played in %lu ms\n", file, el); fails++; }
+    CHECK(IMediaEventEx_WaitForCompletion(me, 0, &code) == S_OK && code == EC_COMPLETE);
+    LONGLONG cur = 0;
+    CHECK(IMediaSeeking_GetCurrentPosition(ms, &cur) == S_OK && cur > d - 1500000 && cur <= d);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    IMediaPosition_Release(mp);
+    IMediaSeeking_Release(ms);
+    IMediaEventEx_Release(me);
+    IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+}
+
+/* the Sample Grabber with a type set, before a Null Renderer, without a clock (as fast as possible) */
+static void test_grabber(const GUID *sub, int bpp)
+{
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *gf = new_filter(&CLSID_SampleGrabber), *nr = new_filter(&CLSID_NullRenderer), *src = NULL;
+    ISampleGrabber *sg;
+    IMediaControl *mc; IMediaEventEx *me; IMediaFilter *mf;
+    Grab grab = { { &cb_vtbl } };
+    IBaseFilter_QueryInterface(gf, &IID_ISampleGrabber, (void **)&sg);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Video; mt.subtype = *sub;
+    CHECK_HR(ISampleGrabber_SetMediaType(sg, &mt), S_OK);
+    CHECK_HR(ISampleGrabber_SetBufferSamples(sg, TRUE), S_OK);
+    CHECK_HR(ISampleGrabber_SetCallback(sg, &grab.iface, 0), S_OK);
+    CHECK_HR(IGraphBuilder_AddFilter(g, gf, L"grabber"), S_OK);
+    CHECK_HR(IGraphBuilder_AddFilter(g, nr, L"null"), S_OK);
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"dshow.mp4", L"source", &src), S_OK);
+    /* the source's output: the splitter is added; its video pin goes to the grabber already in the graph */
+    IPin *sout = find_pin(src, PINDIR_OUTPUT, 0), *gout = find_pin(gf, PINDIR_OUTPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    IPin *gin = find_pin(gf, PINDIR_INPUT, 0);
+    IBaseFilter *spl = new_filter(&CLSID_TtFFmpegSplitter);
+    CHECK_HR(IGraphBuilder_AddFilter(g, spl, L"splitter"), S_OK);
+    IPin *spin = find_pin(spl, PINDIR_INPUT, 0);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, sout, spin, NULL), S_OK);
+    IPin *vpin = NULL, *apin = NULL;
+    CHECK_HR(IBaseFilter_FindPin(spl, L"Video", &vpin), S_OK);
+    CHECK_HR(IBaseFilter_FindPin(spl, L"Audio", &apin), S_OK);
+    /* the splitter's pin types: uncompressed video, top choice RGB32 */
+    IEnumMediaTypes *et;
+    AM_MEDIA_TYPE *pmt = NULL;
+    CHECK(vpin && IPin_EnumMediaTypes(vpin, &et) == S_OK);
+    if (vpin) {
+        CHECK(IEnumMediaTypes_Next(et, 1, &pmt, NULL) == S_OK && IsEqualGUID(&pmt->subtype, &MEDIASUBTYPE_RGB32) && IsEqualGUID(&pmt->formattype, &FORMAT_VideoInfo));
+        if (pmt) {
+            VIDEOINFOHEADER *vi = (VIDEOINFOHEADER *)pmt->pbFormat;
+            CHECK(vi->bmiHeader.biWidth == 64 && vi->bmiHeader.biHeight == 48 && vi->AvgTimePerFrame == 1000000);
+            DeleteMediaType(pmt);
+        }
+        IEnumMediaTypes_Release(et);
+    }
+    CHECK_HR(IGraphBuilder_Connect(g, vpin, gin), S_OK);
+    CHECK_HR(IGraphBuilder_Connect(g, gout, nin), S_OK);
+    AM_MEDIA_TYPE cmt;
+    CHECK(ISampleGrabber_GetConnectedMediaType(sg, &cmt) == S_OK && IsEqualGUID(&cmt.subtype, sub));
+    VIDEOINFOHEADER *vih = (VIDEOINFOHEADER *)cmt.pbFormat;
+    CHECK(vih && vih->bmiHeader.biBitCount == bpp && vih->bmiHeader.biHeight == 48);
+    FreeMediaType(&cmt);
+    /* audio: a second null renderer */
+    IBaseFilter *nr2 = new_filter(&CLSID_NullRenderer);
+    CHECK_HR(IGraphBuilder_AddFilter(g, nr2, L"null audio"), S_OK);
+    IPin *n2in = find_pin(nr2, PINDIR_INPUT, 0);
+    CHECK_HR(IGraphBuilder_Connect(g, apin, n2in), S_OK);
+    CHECK_HR(IMediaFilter_SetSyncSource(mf, NULL), S_OK);
+    DWORD t0 = GetTickCount();
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 10000) == EC_COMPLETE);
+    CHECK(GetTickCount() - t0 < 1500);   /* no clock: faster than real time */
+    CHECK(grab.frames >= 19 && grab.frames <= 21);
+    CHECK(grab.first_time == 0 && grab.first_media == 0 && grab.last_media >= 18000000);
+    int stride = ((64 * bpp / 8) + 3) & ~3;
+    if (bpp >= 24) {
+        /* bottom-up: the first row in memory is the picture's bottom (blue) */
+        CHECK(grab.first_len == stride * 48);
+        CHECK(is_blue(grab.first + 2 * stride + 10 * (bpp / 8)));
+        CHECK(is_red(grab.first + 45 * stride + 10 * (bpp / 8)));
+    } else if (IsEqualGUID(sub, &MEDIASUBTYPE_I420)) {
+        /* planar YUV is top-down: Y of red ~81, of blue ~41 */
+        CHECK(grab.first_len == 64 * 48 * 3 / 2);
+        CHECK(near_(grab.first[5 * 64 + 10], 81) && near_(grab.first[40 * 64 + 10], 41));
+        CHECK(grab.first[5 * 64 + 10] > grab.first[40 * 64 + 10] + 20);
+    }
+    LONG size = 0;
+    CHECK(ISampleGrabber_GetCurrentBuffer(sg, &size, NULL) == S_OK && size == grab.first_len);
+    BYTE *buf = malloc(size);
+    LONG small = 10;
+    CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, &small, (LONG *)buf), E_OUTOFMEMORY);
+    CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, &size, (LONG *)buf), S_OK);
+    free(buf);
+
+    /* seeking while running: the next frame is from the new position */
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    IReferenceClock *clk = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_SystemClock, NULL, CLSCTX_INPROC_SERVER, &IID_IReferenceClock, (void **)&clk), S_OK);
+    CHECK_HR(IMediaFilter_SetSyncSource(mf, clk), S_OK);
+    IMediaSeeking *ms;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaSeeking, (void **)&ms);
+    LONGLONG pos = 0, stop = 0;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning), S_OK);
+    grab.frames = 0;
+    t0 = GetTickCount();
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    Sleep(500);
+    CHECK(grab.frames >= 3 && grab.frames <= 8);   /* real time: ~5 frames */
+    pos = 15000000;
+    grab.frames = 0;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning | AM_SEEKING_ReturnTime, NULL, AM_SEEKING_NoPositioning), S_OK);
+    CHECK(pos == 15000000);
+    LONGLONG cur = 0;
+    /* regression: right after the seek the position was before it (the run starts 10 ms ahead) */
+    CHECK(IMediaSeeking_GetCurrentPosition(ms, &cur) == S_OK && cur >= 15000000 && cur < 16000000);
+    CHECK(wait_end(me, 3000) == EC_COMPLETE);
+    CHECK(GetTickCount() - t0 < 1700);   /* 0.5 s, then the last 0.5 s */
+    CHECK(grab.frames >= 4 && grab.frames <= 6 && grab.first_media >= 14000000 && grab.first_media <= 15000000);
+    CHECK(IMediaSeeking_GetPositions(ms, &cur, &stop) == S_OK && stop == 20000000);
+    /* seeking while paused: the frame at the new position arrives before Run */
+    CHECK_HR(IMediaControl_Pause(mc), S_OK);
+    grab.frames = 0;
+    pos = 10000000;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning), S_OK);
+    OAFilterState st;
+    CHECK(IMediaControl_GetState(mc, 3000, &st) == S_OK && st == State_Paused);
+    CHECK(grab.frames >= 1 && grab.first_media >= 9000000 && grab.first_media <= 10000000);
+    /* Stop keeps the position: Run resumes there */
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    CHECK(IMediaSeeking_GetCurrentPosition(ms, &cur) == S_OK && cur >= 9000000 && cur <= 11000000);
+    grab.frames = 0;
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 3000) == EC_COMPLETE);
+    CHECK(grab.frames >= 9 && grab.frames <= 12 && grab.first_media >= 9000000);
+    /* a stop position: EC_COMPLETE there */
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    pos = 0; stop = 5000000;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, &stop, AM_SEEKING_AbsolutePositioning), S_OK);
+    grab.frames = 0;
+    t0 = GetTickCount();
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 3000) == EC_COMPLETE);
+    CHECK(GetTickCount() - t0 < 1200 && grab.frames >= 4 && grab.frames <= 6);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    /* one-shot: one frame, then the end */
+    stop = 20000000; pos = 0;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, &stop, AM_SEEKING_AbsolutePositioning), S_OK);
+    CHECK_HR(ISampleGrabber_SetOneShot(sg, TRUE), S_OK);
+    grab.frames = 0;
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    LONG code = wait_end(me, 3000);
+    CHECK(code == EC_COMPLETE || grab.frames == 1);
+    CHECK(grab.frames == 1);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    IMediaSeeking_Release(ms);
+    IReferenceClock_Release(clk);
+
+    IPin_Release(sout); IPin_Release(gout); IPin_Release(nin); IPin_Release(gin); IPin_Release(spin); IPin_Release(n2in);
+    if (vpin) IPin_Release(vpin);
+    if (apin) IPin_Release(apin);
+    IBaseFilter_Release(src); IBaseFilter_Release(spl); IBaseFilter_Release(nr2);
+    ISampleGrabber_SetCallback(sg, NULL, 0);
+    ISampleGrabber_Release(sg);
+    IMediaFilter_Release(mf); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    CHECK(IBaseFilter_Release(gf) == 0);
+    CHECK(IBaseFilter_Release(nr) == 0);
+}
+
+static LRESULT WINAPI app_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+static HWND app_window(const WCHAR *title, BOOL show)
+{
+    static ATOM atom;
+    if (!atom) {
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = app_proc;
+        wc.lpszClassName = L"dshow test";
+        wc.hbrBackground = GetStockObject(BLACK_BRUSH);
+        atom = RegisterClassW(&wc);
+    }
+    HWND h = CreateWindowExW(0, L"dshow test", title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
+    if (show) { ShowWindow(h, SW_SHOW); UpdateWindow(h); }
+    return h;
+}
+static void pump(DWORD ms)
+{
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < ms) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        Sleep(5);
+    }
+}
+
+/* the default renderer's window as a child of the application's window; IBasicVideo::GetCurrentImage */
+static void test_video_window(void)
+{
+    HWND app = app_window(L"owner", TRUE);
+    IGraphBuilder *g = new_graph();
+    IMediaControl *mc; IMediaEventEx *me; IVideoWindow *vw; IBasicVideo *bv;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IVideoWindow, (void **)&vw);
+    IGraphBuilder_QueryInterface(g, &IID_IBasicVideo, (void **)&bv);
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"dshow.avi", NULL), S_OK);   /* video only */
+    CHECK_HR(IVideoWindow_put_Owner(vw, (OAHWND)app), S_OK);
+    CHECK_HR(IVideoWindow_put_WindowStyle(vw, WS_CHILD | WS_CLIPSIBLINGS), S_OK);
+    HWND child = FindWindowExW(app, NULL, L"VideoRenderer", NULL);
+    CHECK(child != NULL);
+    OAHWND owner = 0;
+    LONG style = 0;
+    CHECK(IVideoWindow_get_Owner(vw, &owner) == S_OK && (HWND)owner == app);
+    CHECK(IVideoWindow_get_WindowStyle(vw, &style) == S_OK && (style & WS_CHILD));
+    CHECK(child && GetParent(child) == app && (GetWindowLongW(child, GWL_STYLE) & WS_CHILD));
+    CHECK_HR(IVideoWindow_SetWindowPosition(vw, 16, 8, 128, 96), S_OK);
+    RECT rc = { 0 };
+    if (child) { GetWindowRect(child, &rc); MapWindowPoints(NULL, app, (POINT *)&rc, 2); }
+    CHECK(rc.left == 16 && rc.top == 8 && rc.right - rc.left == 128 && rc.bottom - rc.top == 96);
+    LONG l, t, w, h;
+    CHECK(IVideoWindow_GetWindowPosition(vw, &l, &t, &w, &h) == S_OK && l == 16 && t == 8 && w == 128 && h == 96);
+    /* a drain gets the window's mouse messages */
+    CHECK_HR(IVideoWindow_put_MessageDrain(vw, (OAHWND)app), S_OK);
+    OAHWND dr = 0;
+    CHECK(IVideoWindow_get_MessageDrain(vw, &dr) == S_OK && (HWND)dr == app);
+    /* paused: the first frame is there */
+    CHECK(SUCCEEDED(IMediaControl_Pause(mc)));
+    OAFilterState st;
+    CHECK(IMediaControl_GetState(mc, 3000, &st) == S_OK && st == State_Paused);
+    LONG v = 0;
+    CHECK(IVideoWindow_get_Visible(vw, &v) == S_OK && v == OATRUE);
+    CHECK(child && IsWindowVisible(child));
+    LONG size = 0;
+    CHECK(IBasicVideo_GetCurrentImage(bv, &size, NULL) == S_OK && size == (LONG)(sizeof(BITMAPINFOHEADER) + 64 * 48 * 4));
+    LONG *img = malloc(size);
+    LONG small = 100;
+    CHECK_HR(IBasicVideo_GetCurrentImage(bv, &small, img), E_OUTOFMEMORY);
+    CHECK_HR(IBasicVideo_GetCurrentImage(bv, &size, img), S_OK);
+    BITMAPINFOHEADER *bih = (BITMAPINFOHEADER *)img;
+    BYTE *bits = (BYTE *)(bih + 1);
+    CHECK(bih->biWidth == 64 && bih->biHeight == 48 && bih->biBitCount == 32);
+    CHECK(is_blue(bits + 2 * 256 + 40) && is_red(bits + 45 * 256 + 40));   /* bottom-up DIB */
+    free(img);
+    /* source and destination rectangles */
+    CHECK_HR(IBasicVideo_SetSourcePosition(bv, 0, 0, 65, 48), E_INVALIDARG);
+    CHECK_HR(IBasicVideo_SetSourcePosition(bv, 0, 0, 64, 24), S_OK);
+    CHECK_HR(IBasicVideo_IsUsingDefaultSource(bv), S_FALSE);
+    CHECK(IBasicVideo_get_SourceHeight(bv, &v) == S_OK && v == 24);
+    CHECK_HR(IBasicVideo_SetDefaultSourcePosition(bv), S_OK);
+    CHECK_HR(IBasicVideo_IsUsingDefaultSource(bv), S_OK);
+    CHECK_HR(IBasicVideo_SetDestinationPosition(bv, 0, 0, 0, 10), E_INVALIDARG);
+    CHECK(IBasicVideo_GetDestinationPosition(bv, &l, &t, &w, &h) == S_OK && w == 128 && h == 96);   /* the client area */
+    CHECK_HR(IBasicVideo_put_DestinationWidth(bv, 64), S_OK);
+    CHECK_HR(IBasicVideo_IsUsingDefaultDestination(bv), S_FALSE);
+    CHECK_HR(IBasicVideo_SetDefaultDestinationPosition(bv), S_OK);
+    /* full screen and back to the child */
+    CHECK_HR(IVideoWindow_put_FullScreenMode(vw, OATRUE), S_OK);
+    CHECK(IVideoWindow_get_FullScreenMode(vw, &v) == S_OK && v == OATRUE);
+    CHECK(child && !GetParent(child));
+    CHECK_HR(IVideoWindow_put_FullScreenMode(vw, OAFALSE), S_OK);
+    CHECK(child && GetParent(child) == app);
+    /* regression (on a compositor): the full-screen surface's late configure resized the child again */
+    pump(300);
+    l = t = w = h = -1;
+    IVideoWindow_GetWindowPosition(vw, &l, &t, &w, &h);
+    if (l != 16 || t != 8 || w != 128 || h != 96) { printf("FAIL: after full screen the window is at %ld,%ld %ldx%ld\n", l, t, w, h); fails++; }
+    CHECK_HR(IVideoWindow_put_FullScreenMode(vw, 7), E_INVALIDARG);
+    DWORD t0 = GetTickCount();
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 6000) == EC_COMPLETE);
+    CHECK(GetTickCount() - t0 > 1500);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    /* back to top-level before the owner goes (the documented order) */
+    CHECK_HR(IVideoWindow_put_Visible(vw, OAFALSE), S_OK);
+    CHECK_HR(IVideoWindow_put_Owner(vw, 0), S_OK);
+    CHECK(child && !(GetWindowLongW(child, GWL_STYLE) & WS_CHILD));
+    IBasicVideo_Release(bv); IVideoWindow_Release(vw); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    CHECK(child && !IsWindow(child));   /* the renderer's window went with it */
+    DestroyWindow(app);
+}
+
+/* VMR-9 windowless into the application's window */
+static void test_vmr9_windowless(void)
+{
+    HWND app = app_window(L"vmr9 windowless", TRUE);
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *vmr = new_filter(&CLSID_VideoMixingRenderer9);
+    IVMRFilterConfig9 *cfg; IVMRWindowlessControl9 *wl = NULL;
+    IMediaControl *mc; IMediaEventEx *me;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    CHECK_HR(IGraphBuilder_AddFilter(g, vmr, L"VMR9"), S_OK);
+    IBaseFilter_QueryInterface(vmr, &IID_IVMRFilterConfig9, (void **)&cfg);
+    CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Windowless), S_OK);
+    CHECK(IBaseFilter_QueryInterface(vmr, &IID_IVMRWindowlessControl9, (void **)&wl) == S_OK);
+    CHECK_HR(IVMRWindowlessControl9_SetVideoClippingWindow(wl, app), S_OK);
+    /* RenderFile uses the VMR already in the graph */
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"dshow.avi", NULL), S_OK);
+    CHECK(!has_filter(g, &CLSID_VideoRendererDefault) && !has_filter(g, &CLSID_VideoMixingRenderer) && count_filters(g) == 3);
+    LONG w = 0, h = 0, arw = 0, arh = 0;
+    CHECK(IVMRWindowlessControl9_GetNativeVideoSize(wl, &w, &h, &arw, &arh) == S_OK && w == 64 && h == 48 && arw == 64 && arh == 48);
+    CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Windowed), VFW_E_WRONG_STATE);   /* connected */
+    RECT src = { 0, 0, 64, 48 }, dst = { 10, 10, 138, 106 }, s2, d2;
+    CHECK_HR(IVMRWindowlessControl9_SetVideoPosition(wl, &src, &dst), S_OK);
+    CHECK(IVMRWindowlessControl9_GetVideoPosition(wl, &s2, &d2) == S_OK && EqualRect(&s2, &src) && EqualRect(&d2, &dst));
+    RECT bad = { 0, 0, 65, 48 };
+    CHECK_HR(IVMRWindowlessControl9_SetVideoPosition(wl, &bad, NULL), E_INVALIDARG);
+    CHECK_HR(IVMRWindowlessControl9_SetBorderColor(wl, RGB(1, 2, 3)), S_OK);
+    COLORREF bc = 0;
+    CHECK(IVMRWindowlessControl9_GetBorderColor(wl, &bc) == S_OK && bc == RGB(1, 2, 3));
+    CHECK(SUCCEEDED(IMediaControl_Pause(mc)));
+    OAFilterState st;
+    CHECK(IMediaControl_GetState(mc, 3000, &st) == S_OK && st == State_Paused);
+    BYTE *dib = NULL;
+    CHECK(IVMRWindowlessControl9_GetCurrentImage(wl, &dib) == S_OK && dib);
+    if (dib) {
+        BITMAPINFOHEADER *bih = (BITMAPINFOHEADER *)dib;
+        BYTE *bits = dib + bih->biSize;
+        CHECK(bih->biWidth == 64 && bih->biHeight == 48 && bih->biBitCount == 32);
+        CHECK(is_blue(bits + 2 * 256 + 40) && is_red(bits + 45 * 256 + 40));
+        CoTaskMemFree(dib);
+    }
+    HDC dc = GetDC(app);
+    CHECK_HR(IVMRWindowlessControl9_RepaintVideo(wl, app, dc), S_OK);
+    /* the pixels in the window (its GDI surface) */
+    COLORREF top = GetPixel(dc, 74, 20), bottom = GetPixel(dc, 74, 96);
+    CHECK(GetRValue(top) > 200 && GetBValue(top) < 40);
+    CHECK(GetBValue(bottom) > 200 && GetRValue(bottom) < 40);
+    ReleaseDC(app, dc);
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 6000) == EC_COMPLETE);
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    IVMRWindowlessControl9_Release(wl); IVMRFilterConfig9_Release(cfg);
+    IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    CHECK(IBaseFilter_Release(vmr) == 0);
+    DestroyWindow(app);
+}
+
+/* source + splitter in a graph; the splitter's pin by name */
+static IBaseFilter *add_splitter(IGraphBuilder *g, const WCHAR *file, IBaseFilter **src)
+{
+    IBaseFilter *spl = new_filter(&CLSID_TtFFmpegSplitter);
+    *src = NULL;
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, file, L"source", src), S_OK);
+    CHECK_HR(IGraphBuilder_AddFilter(g, spl, L"splitter"), S_OK);
+    IPin *so = *src ? find_pin(*src, PINDIR_OUTPUT, 0) : NULL, *si = find_pin(spl, PINDIR_INPUT, 0);
+    CHECK(so && IGraphBuilder_ConnectDirect(g, so, si, NULL) == S_OK);
+    if (so) IPin_Release(so);
+    IPin_Release(si);
+    return spl;
+}
+
+/* 4:2:0 output at odd sizes: chroma planes of (w + 1) / 2 x (h + 1) / 2, NV12 rows of an even stride
+ * (regression: w / 2 x h / 2 planes, so the scaler wrote up to 427 bytes past the sample; the
+ * allocator's guard bytes abort under TITANIA_STRICT) */
+static void test_odd_size(const WCHAR *file, LONG w, LONG h, const GUID *sub)
+{
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *src, *spl = add_splitter(g, file, &src), *gf = new_filter(&CLSID_SampleGrabber), *nr = new_filter(&CLSID_NullRenderer);
+    ISampleGrabber *sg;
+    IMediaControl *mc; IMediaEventEx *me; IMediaFilter *mf;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    IBaseFilter_QueryInterface(gf, &IID_ISampleGrabber, (void **)&sg);
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Video; mt.subtype = *sub;
+    ISampleGrabber_SetMediaType(sg, &mt);
+    ISampleGrabber_SetBufferSamples(sg, TRUE);
+    IGraphBuilder_AddFilter(g, gf, L"grabber");
+    IGraphBuilder_AddFilter(g, nr, L"null");
+    IPin *vp = NULL, *gin = find_pin(gf, PINDIR_INPUT, 0), *gout = find_pin(gf, PINDIR_OUTPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    CHECK(IBaseFilter_FindPin(spl, L"Video", &vp) == S_OK);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, vp, gin, NULL), S_OK);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, NULL), S_OK);
+    BOOL nv12 = IsEqualGUID(sub, &MEDIASUBTYPE_NV12), yv12 = IsEqualGUID(sub, &MEDIASUBTYPE_YV12);
+    LONG s = nv12 ? (w + 1) & ~1 : w, cs = (s + 1) / 2, ch = (h + 1) / 2;
+    LONG want = nv12 ? s * h + s * ch : s * h + 2 * cs * ch;
+    AM_MEDIA_TYPE cmt;
+    if (ISampleGrabber_GetConnectedMediaType(sg, &cmt) == S_OK) {
+        VIDEOINFOHEADER *vi = (VIDEOINFOHEADER *)cmt.pbFormat;
+        if (vi->bmiHeader.biWidth != s || vi->bmiHeader.biHeight != h || (LONG)vi->bmiHeader.biSizeImage != want) {
+            printf("FAIL: %ldx%ld %08lx: connected as %ldx%ld, %lu bytes, want %ldx%ld, %ld\n", w, h, sub->Data1, vi->bmiHeader.biWidth,
+                   vi->bmiHeader.biHeight, (unsigned long)vi->bmiHeader.biSizeImage, s, h, want);
+            fails++;
+        }
+        CHECK(!nv12 || w % 2 == 0 || (vi->rcSource.right == w && vi->rcSource.bottom == h));
+        FreeMediaType(&cmt);
+    } else CHECK(!"connected type");
+    IMediaFilter_SetSyncSource(mf, NULL);
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 10000) == EC_COMPLETE);
+    LONG size = 0;
+    CHECK(ISampleGrabber_GetCurrentBuffer(sg, &size, NULL) == S_OK);
+    if (size != want) { printf("FAIL: %ldx%ld %08lx: %ld-byte samples, want %ld\n", w, h, sub->Data1, size, want); fails++; }
+    if (size == want) {
+        BYTE *b = malloc(size);
+        ISampleGrabber_GetCurrentBuffer(sg, &size, (LONG *)b);
+        /* the picture's bottom is blue: the last chroma row has Cb high (it was missing) */
+        BYTE *last_cb = nv12 ? b + s * h + (ch - 1) * s + 10 : b + s * h + (yv12 ? cs * ch : 0) + (ch - 1) * cs + 5;
+        BYTE *first_cb = nv12 ? b + s * h + 10 : b + s * h + (yv12 ? cs * ch : 0) + 5;
+        if (!(*last_cb > 200 && *first_cb < 128)) { printf("FAIL: %ldx%ld subtype %08lx: Cb %u at the top, %u at the bottom\n", w, h, sub->Data1, *first_cb, *last_cb); fails++; }
+        free(b);
+    }
+    IMediaControl_Stop(mc);
+    if (vp) IPin_Release(vp);
+    IPin_Release(gin); IPin_Release(gout); IPin_Release(nin);
+    ISampleGrabber_Release(sg);
+    IMediaFilter_Release(mf); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    if (src) IBaseFilter_Release(src);
+    IBaseFilter_Release(spl);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    IBaseFilter_Release(gf); IBaseFilter_Release(nr);
+}
+
+/* a one-shot grabber at the end of a branch is not a renderer: the graph completes with the renderer
+ * (regression: the grabber's EC_COMPLETE completed it after the first frame) */
+static void test_oneshot_not_renderer(void)
+{
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *src, *spl = add_splitter(g, L"dshow.mp4", &src), *gf = new_filter(&CLSID_SampleGrabber), *nr = new_filter(&CLSID_NullRenderer);
+    ISampleGrabber *sg;
+    IMediaControl *mc; IMediaEventEx *me;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IBaseFilter_QueryInterface(gf, &IID_ISampleGrabber, (void **)&sg);
+    ISampleGrabber_SetOneShot(sg, TRUE);
+    IGraphBuilder_AddFilter(g, gf, L"grabber");
+    IGraphBuilder_AddFilter(g, nr, L"null");
+    IPin *vp = NULL, *ap = NULL, *gin = find_pin(gf, PINDIR_INPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    IBaseFilter_FindPin(spl, L"Video", &vp);
+    IBaseFilter_FindPin(spl, L"Audio", &ap);
+    CHECK_HR(IGraphBuilder_Connect(g, vp, gin), S_OK);
+    CHECK_HR(IGraphBuilder_Connect(g, ap, nin), S_OK);
+    DWORD t0 = GetTickCount();
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 6000) == EC_COMPLETE);
+    CHECK(GetTickCount() - t0 > 1500);   /* the 2 s audio, in real time */
+    IMediaControl_Stop(mc);
+    IPin_Release(vp); IPin_Release(ap); IPin_Release(gin); IPin_Release(nin);
+    ISampleGrabber_Release(sg);
+    IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    IBaseFilter_Release(src); IBaseFilter_Release(spl);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    IBaseFilter_Release(gf); IBaseFilter_Release(nr);
+}
+
+/* the splitter's output pins after its input is disconnected: the application may still hold them
+ * (regression: they pointed into the freed format context) */
+static void test_stale_pins(void)
+{
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *src, *spl = add_splitter(g, L"dshow.mp4", &src);
+    IPin *vp = NULL, *si = find_pin(spl, PINDIR_INPUT, 0);
+    CHECK(IBaseFilter_FindPin(spl, L"Video", &vp) == S_OK);
+    CHECK_HR(IGraphBuilder_Disconnect(g, si), S_OK);
+    IEnumMediaTypes *et = NULL;
+    AM_MEDIA_TYPE *pmt = NULL;
+    if (vp && IPin_EnumMediaTypes(vp, &et) == S_OK) {
+        CHECK(IEnumMediaTypes_Next(et, 1, &pmt, NULL) == S_FALSE && !pmt);
+        IEnumMediaTypes_Release(et);
+    }
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Video; mt.subtype = MEDIASUBTYPE_RGB32;
+    if (vp) { CHECK(IPin_QueryAccept(vp, &mt) == S_FALSE); IPin_Release(vp); }
+    CHECK_HR(IBaseFilter_FindPin(spl, L"Video", &vp), VFW_E_NOT_FOUND);
+    IPin_Release(si);
+    IBaseFilter_Release(src); IBaseFilter_Release(spl);
+    CHECK(IGraphBuilder_Release(g) == 0);
+}
+
+/* TITANIA_TEST_DSHOW_DECODER_FAIL=audio|video: that stream ends at once, the graph still completes
+ * (regression: its streaming thread called the decoder that did not exist).
+ * =scaler: the video scaler is not created, EC_ERRORABORT (regression: the stream stopped without one, or EOS) */
+static void test_no_decoder(void)
+{
+    char what[16] = "";
+    GetEnvironmentVariableA("TITANIA_TEST_DSHOW_DECODER_FAIL", what, sizeof what);
+    LONG want = strcmp(what, "scaler") ? EC_COMPLETE : EC_ERRORABORT;
+    IGraphBuilder *g = new_graph();
+    IMediaControl *mc; IMediaEventEx *me; IMediaFilter *mf;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"dshow.mp4", NULL), S_OK);
+    IMediaFilter_SetSyncSource(mf, NULL);
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 10000) == want);
+    if (want == EC_ERRORABORT) CHECK(wait_end(me, 10000) == EC_COMPLETE);   /* the stream still ends */
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    /* and again, from a seek back to the start */
+    IMediaSeeking *ms;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaSeeking, (void **)&ms);
+    LONGLONG pos = 0;
+    CHECK_HR(IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning), S_OK);
+    IMediaSeeking_Release(ms);
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 10000) == want);
+    IMediaControl_Stop(mc);
+    IMediaFilter_Release(mf); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+}
+
+static void test_media(void)
+{
+    test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0);
+    test_renderfile(L"dshow.wav", FALSE, TRUE, 0.5);
+    test_grabber(&MEDIASUBTYPE_RGB24, 24);
+    test_grabber(&MEDIASUBTYPE_RGB32, 32);
+    test_grabber(&MEDIASUBTYPE_I420, 12);
+    test_video_window();
+    test_vmr9_windowless();
+    static const GUID *const planar[] = { &MEDIASUBTYPE_YV12, &MEDIASUBTYPE_I420, &MEDIASUBTYPE_NV12 };
+    for (int i = 0; i < 3; i++) {
+        test_odd_size(L"dshow_odd1.avi", 640, 481, planar[i]);
+        test_odd_size(L"dshow_odd2.avi", 853, 481, planar[i]);
+    }
+    test_oneshot_not_renderer();
+    test_stale_pins();
+    /* not a media file: the File Source loads it, nothing reads it */
+    IGraphBuilder *g = new_graph();
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"notmedia.txt", NULL), VFW_E_UNSUPPORTED_STREAM);
+    CHECK(count_filters(g) == 0);
+    CHECK(IGraphBuilder_Release(g) == 0);
+}
+
+/* ------------------------------------------------------------------ VMR-9 renderless with Direct3D 9 */
+typedef struct {
+    IVMRSurfaceAllocator9 alloc;
+    IVMRImagePresenter9 pres;
+    LONG refs;
+    IVMRSurfaceAllocatorNotify9 *notify;
+    IDirect3DSurface9 *surf[4];
+    DWORD n;
+    LONG presented, started, stopped;
+    IDirect3DSurface9 *last;
+    DWORD init_flags, sample_flags;
+    REFERENCE_TIME last_start;
+    IDirect3DDevice9 *dev;
+    LONG change_in_present, changed_in_present;   /* the SDK sample: ChangeD3DDevice from PresentImage */
+} AP;
+#define AP_OF(p, m) ((AP *)((char *)(p) - offsetof(AP, m)))
+static HRESULT ap_qi(AP *ap, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IVMRSurfaceAllocator9)) *out = &ap->alloc;
+    else if (IsEqualGUID(iid, &IID_IVMRImagePresenter9)) *out = &ap->pres;
+    else { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&ap->refs);
+    return S_OK;
+}
+static HRESULT WINAPI a_qi(IVMRSurfaceAllocator9 *This, REFIID iid, void **out) { return ap_qi(AP_OF(This, alloc), iid, out); }
+static ULONG WINAPI a_addref(IVMRSurfaceAllocator9 *This) { return InterlockedIncrement(&AP_OF(This, alloc)->refs); }
+static ULONG WINAPI a_release(IVMRSurfaceAllocator9 *This) { return InterlockedDecrement(&AP_OF(This, alloc)->refs); }
+static HRESULT WINAPI a_init(IVMRSurfaceAllocator9 *This, DWORD_PTR id, VMR9AllocationInfo *info, DWORD *n)
+{
+    AP *ap = AP_OF(This, alloc);
+    (void)id;
+    ap->init_flags = info->dwFlags;
+    info->dwFlags |= VMR9AllocFlag_TextureSurface;   /* the common pattern: frames as textures */
+    if (*n > 4) *n = 4;
+    if (*n < 2) *n = 2;
+    HRESULT hr = IVMRSurfaceAllocatorNotify9_AllocateSurfaceHelper(ap->notify, info, n, ap->surf);
+    if (hr == S_OK) ap->n = *n;
+    return hr;
+}
+static HRESULT WINAPI a_term(IVMRSurfaceAllocator9 *This, DWORD_PTR id)
+{
+    AP *ap = AP_OF(This, alloc);
+    (void)id;
+    for (DWORD i = 0; i < ap->n; i++) if (ap->surf[i]) { IDirect3DSurface9_Release(ap->surf[i]); ap->surf[i] = NULL; }
+    ap->n = 0;
+    return S_OK;
+}
+static HRESULT WINAPI a_get(IVMRSurfaceAllocator9 *This, DWORD_PTR id, DWORD i, DWORD flags, IDirect3DSurface9 **s)
+{
+    AP *ap = AP_OF(This, alloc);
+    (void)id; (void)flags;
+    if (i >= ap->n) return E_FAIL;
+    *s = ap->surf[i];
+    IDirect3DSurface9_AddRef(*s);
+    return S_OK;
+}
+static HRESULT WINAPI a_advise(IVMRSurfaceAllocator9 *This, IVMRSurfaceAllocatorNotify9 *n) { AP_OF(This, alloc)->notify = n; return S_OK; }
+static IVMRSurfaceAllocator9Vtbl a_vtbl = { a_qi, a_addref, a_release, a_init, a_term, a_get, a_advise };
+static HRESULT WINAPI p_qi(IVMRImagePresenter9 *This, REFIID iid, void **out) { return ap_qi(AP_OF(This, pres), iid, out); }
+static ULONG WINAPI p_addref(IVMRImagePresenter9 *This) { return InterlockedIncrement(&AP_OF(This, pres)->refs); }
+static ULONG WINAPI p_release(IVMRImagePresenter9 *This) { return InterlockedDecrement(&AP_OF(This, pres)->refs); }
+static HRESULT WINAPI p_start(IVMRImagePresenter9 *This, DWORD_PTR id) { (void)id; InterlockedIncrement(&AP_OF(This, pres)->started); return S_OK; }
+static HRESULT WINAPI p_stop(IVMRImagePresenter9 *This, DWORD_PTR id) { (void)id; InterlockedIncrement(&AP_OF(This, pres)->stopped); return S_OK; }
+static HRESULT WINAPI p_present(IVMRImagePresenter9 *This, DWORD_PTR id, VMR9PresentationInfo *info)
+{
+    AP *ap = AP_OF(This, pres);
+    (void)id;
+    ap->last = info->lpSurf;
+    ap->sample_flags = info->dwFlags;
+    ap->last_start = info->rtStart;
+    InterlockedIncrement(&ap->presented);
+    if (ap->change_in_present) {
+        /* the DirectX SDK VMR9Allocator on D3DERR_DEVICELOST: a new device, then ChangeD3DDevice, still
+         * inside PresentImage (the sleep widens the window for an app thread's Run) */
+        Sleep(15);
+        if (IVMRSurfaceAllocatorNotify9_ChangeD3DDevice(ap->notify, ap->dev, MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY)) == S_OK)
+            InterlockedIncrement(&ap->changed_in_present);
+    }
+    return S_OK;
+}
+static IVMRImagePresenter9Vtbl p_vtbl = { p_qi, p_addref, p_release, p_start, p_stop, p_present };
+
+typedef struct { IMediaControl *mc; IMediaSeeking *ms; volatile LONG stop; } RunPause;
+static DWORD WINAPI run_pause_thread(void *arg)
+{
+    RunPause *rp = arg;
+    for (int i = 0; !rp->stop; i++) {
+        IMediaControl_Run(rp->mc);
+        Sleep(20);
+        IMediaControl_Pause(rp->mc);
+        Sleep(5);
+        if (i % 30 == 29) {   /* from the start again, before the clip ends */
+            LONGLONG pos = 0;
+            IMediaSeeking_SetPositions(rp->ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning);
+        }
+    }
+    return 0;
+}
+
+static void test_vmr9_renderless(void)
+{
+    HMODULE d3d9 = LoadLibraryW(L"d3d9.dll");
+    IDirect3D9 *(WINAPI *create)(UINT) = d3d9 ? (void *)GetProcAddress(d3d9, "Direct3DCreate9") : NULL;
+    if (!create) { printf("SKIP vmr9 renderless: no d3d9.dll\n"); return; }
+    HWND app = app_window(L"vmr9 renderless", TRUE);
+    pump(200);
+    IDirect3D9 *d3d = create(D3D_SDK_VERSION);
+    IDirect3DDevice9 *dev = NULL;
+    D3DPRESENT_PARAMETERS pp = { 0 };
+    pp.Windowed = TRUE; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = app; pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.BackBufferWidth = 320; pp.BackBufferHeight = 240;
+    CHECK(d3d && IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, app, D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED, &pp, &dev) == S_OK);
+    if (!dev) return;
+    AP ap = { { &a_vtbl }, { &p_vtbl }, 1 };
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *vmr = new_filter(&CLSID_VideoMixingRenderer9);
+    IVMRFilterConfig9 *cfg; IVMRSurfaceAllocatorNotify9 *an = NULL;
+    IMediaControl *mc; IMediaEventEx *me;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IBaseFilter_QueryInterface(vmr, &IID_IVMRFilterConfig9, (void **)&cfg);
+    CHECK_HR(IVMRFilterConfig9_SetNumberOfStreams(cfg, 1), S_OK);
+    CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Renderless), S_OK);
+    CHECK(IBaseFilter_QueryInterface(vmr, &IID_IVMRSurfaceAllocatorNotify9, (void **)&an) == S_OK);
+    CHECK_HR(IGraphBuilder_AddFilter(g, vmr, L"VMR9"), S_OK);
+    /* without an allocator-presenter the VMR does not connect */
+    {
+        IGraphBuilder *g0 = new_graph();
+        IBaseFilter *v0 = new_filter(&CLSID_VideoMixingRenderer9);
+        IVMRFilterConfig9 *c0;
+        IBaseFilter_QueryInterface(v0, &IID_IVMRFilterConfig9, (void **)&c0);
+        IVMRFilterConfig9_SetRenderingMode(c0, VMR9Mode_Renderless);
+        IGraphBuilder_AddFilter(g0, v0, L"VMR9");
+        IFilterGraph2 *f2;
+        IGraphBuilder_QueryInterface(g0, &IID_IFilterGraph2, (void **)&f2);
+        IBaseFilter *src0 = NULL;
+        IGraphBuilder_AddSourceFilter(g0, L"dshow.avi", L"src", &src0);
+        IBaseFilter *spl0 = new_filter(&CLSID_TtFFmpegSplitter);
+        IGraphBuilder_AddFilter(g0, spl0, L"spl");
+        IPin *so = find_pin(src0, PINDIR_OUTPUT, 0), *si = find_pin(spl0, PINDIR_INPUT, 0), *vo = NULL, *vi = find_pin(v0, PINDIR_INPUT, 0);
+        IGraphBuilder_ConnectDirect(g0, so, si, NULL);
+        IBaseFilter_FindPin(spl0, L"Video", &vo);
+        CHECK(vo && FAILED(IGraphBuilder_Connect(g0, vo, vi)));
+        if (vo) IPin_Release(vo);
+        IPin_Release(so); IPin_Release(si); IPin_Release(vi);
+        IBaseFilter_Release(spl0); IBaseFilter_Release(src0); IFilterGraph2_Release(f2); IVMRFilterConfig9_Release(c0);
+        IGraphBuilder_Release(g0); IBaseFilter_Release(v0);
+    }
+    CHECK_HR(IVMRSurfaceAllocatorNotify9_SetD3DDevice(an, dev, MonitorFromWindow(app, MONITOR_DEFAULTTOPRIMARY)), S_OK);
+    CHECK_HR(IVMRSurfaceAllocatorNotify9_AdviseSurfaceAllocator(an, 0x77, &ap.alloc), S_OK);
+    IVMRSurfaceAllocator9_AdviseNotify(&ap.alloc, an);
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"dshow.avi", NULL), S_OK);
+    CHECK(ap.n >= 2 && ap.surf[0] && (ap.init_flags & VMR9AllocFlag_3DRenderTarget));
+    if (ap.surf[0]) {
+        D3DSURFACE_DESC d;
+        IDirect3DSurface9_GetDesc(ap.surf[0], &d);
+        CHECK(d.Width == 64 && d.Height == 48 && d.Format == D3DFMT_X8R8G8B8 && (d.Usage & D3DUSAGE_RENDERTARGET));
+        IDirect3DTexture9 *tex = NULL;
+        HRESULT hr = IDirect3DSurface9_GetContainer(ap.surf[0], &IID_IDirect3DTexture9, (void **)&tex);
+        if (hr != S_OK || !tex) { printf("FAIL: GetContainer = %#lx (usage %#lx pool %u)\n", (unsigned long)hr, d.Usage, d.Pool); fails++; }   /* a texture's level */
+        if (tex) IDirect3DTexture9_Release(tex);
+    }
+    CHECK_HR(IVMRSurfaceAllocatorNotify9_AdviseSurfaceAllocator(an, 0x77, &ap.alloc), VFW_E_WRONG_STATE);   /* connected */
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    /* the game's loop: present the swap chain while the video plays */
+    DWORD t0 = GetTickCount();
+    LONG code = 0;
+    int changes = 0;
+    while (GetTickCount() - t0 < 6000 && !code) {
+        /* a device reset while frames arrive: ChangeD3DDevice reallocates the surfaces (regression: it
+         * freed the staging surface and zeroed the surface count under the streaming thread) */
+        if (GetTickCount() - t0 > 700 && changes < 5) {
+            CHECK_HR(IVMRSurfaceAllocatorNotify9_ChangeD3DDevice(an, dev, MonitorFromWindow(app, MONITOR_DEFAULTTOPRIMARY)), S_OK);
+            changes++;
+        }
+        IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 40), 1, 0);
+        IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL);
+        LONG_PTR p1, p2;
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        while (!code && IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK) if (code != EC_COMPLETE) code = 0;
+    }
+    CHECK(code == EC_COMPLETE);
+    CHECK(ap.started >= 1 && ap.presented >= 15 && ap.presented <= 22);
+    /* regression: the times were flagged with VMR9Sample_Discontinuity's value instead of TimeValid */
+    CHECK((ap.sample_flags & VMR9Sample_TimeValid) && !(ap.sample_flags & VMR9Sample_Discontinuity) && ap.last_start >= 18000000);
+    /* the last presented frame, read back */
+    if (ap.last) {
+        IDirect3DSurface9 *sys = NULL;
+        D3DLOCKED_RECT lr;
+        CHECK(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, 64, 48, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL) == S_OK);
+        CHECK(sys && IDirect3DDevice9_GetRenderTargetData(dev, ap.last, sys) == S_OK);
+        if (sys && IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY) == S_OK) {
+            BYTE *p = lr.pBits;
+            CHECK(is_red(p + 5 * lr.Pitch + 40) && is_blue(p + 40 * lr.Pitch + 40));   /* top-down */
+            IDirect3DSurface9_UnlockRect(sys);
+        }
+        if (sys) IDirect3DSurface9_Release(sys);
+    }
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    CHECK(ap.stopped >= 1);
+    /* regression: ChangeD3DDevice from inside PresentImage (the SDK allocator on a lost device) took the
+     * filter lock under the present lock, while Run takes them the other way round: both threads hung */
+    {
+        RunPause rp = { mc, NULL, 0 };
+        IGraphBuilder_QueryInterface(g, &IID_IMediaSeeking, (void **)&rp.ms);
+        LONGLONG pos = 0;
+        IMediaSeeking_SetPositions(rp.ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning);
+        ap.last = NULL;   /* freed by the reallocations */
+        ap.dev = dev;
+        ap.change_in_present = 1;
+        HANDLE th = CreateThread(NULL, 0, run_pause_thread, &rp, 0, NULL);
+        DWORD t1 = GetTickCount(), w = WAIT_TIMEOUT;
+        while (w != WAIT_OBJECT_0 && GetTickCount() - t1 < 20000) {
+            if (GetTickCount() - t1 > 3000) rp.stop = 1;
+            w = MsgWaitForMultipleObjects(1, &th, FALSE, 20, QS_ALLINPUT);
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        }
+        if (w != WAIT_OBJECT_0) {
+            printf("FAIL: Run/Pause hung against ChangeD3DDevice from PresentImage (%ld changes)\n", ap.changed_in_present);
+            fflush(stdout);
+            ExitProcess(1);   /* the threads are deadlocked: no clean teardown */
+        }
+        CloseHandle(th);
+        CHECK(ap.changed_in_present >= 3);
+        CHECK_HR(IMediaControl_Stop(mc), S_OK);
+        ap.change_in_present = 0;
+        IMediaSeeking_Release(rp.ms);
+    }
+    IVMRSurfaceAllocatorNotify9_Release(an); IVMRFilterConfig9_Release(cfg);
+    IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    CHECK(IBaseFilter_Release(vmr) == 0);
+    CHECK(ap.n == 0);   /* TerminateDevice */
+    IDirect3DDevice9_Release(dev);
+    IDirect3D9_Release(d3d);
+    DestroyWindow(app);
+}
+
+int main(int argc, char **argv)
+{
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (!strcmp(mode, "nodecoder")) {
+        test_no_decoder();
+        if (!fails) printf("DSHOW NODECODER OK\n");
+    } else if (!strcmp(mode, "media")) {
+        test_media();
+        if (!fails) printf("DSHOW MEDIA OK\n");
+    } else if (!strcmp(mode, "vmr9")) {
+        test_video_window();
+        test_vmr9_windowless();
+        test_vmr9_renderless();
+        if (!fails) printf("DSHOW VMR9 OK\n");
+    } else {
+        test_classes();
+        test_error_text();
+        test_clock();
+        test_allocator();
+        test_graph();
+        test_filters();
+        if (!fails) printf("DSHOW OK\n");
+    }
+    CoUninitialize();
+    return fails;
+}

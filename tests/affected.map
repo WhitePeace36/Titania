@@ -60,12 +60,15 @@ src/trackbar.cpp        ^comctl32
 src/treeview.cpp        ^comctl32
 src/lnk.cpp             ^(shelllink|shortcuts|shelldefaults)
 src/shortcuts.cpp       ^(shortcuts|shelllink|install)
-src/mfav.cpp            ^(mf|ffmpeg libraries|xaudio2|mci)
+src/mfav.cpp            ^(mf|ffmpeg libraries|xaudio2|mci|dshow)
 src/mf_d3d.h            ^mf
 src/mfdxgi.cpp          ^mf(engine|plat|session)
 src/ffmpeg_libs.h       ^(mf|ffmpeg libraries|xaudio2|mci)
 packaging/ffmpeg.sh     ^(ffmpeg libraries|mfplat source reader|xaudio2 xWMA|mfsession playback|install|steam tool)
 tests/ffmpeg_libs.sh    ^ffmpeg libraries
+src/dshow*.cpp          ^dshow
+src/quartz.cpp          ^dshow
+src/qedit.cpp           ^dshow
 src/mscms.cpp           ^(gdi|cursoricon)
 src/msvcrt_cxx.cpp      ^(cxx|msvceh|msvcp|crt)
 src/cxx_throw.*         ^(cxx|msvceh|crt)
