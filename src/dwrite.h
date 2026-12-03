@@ -13,6 +13,8 @@
 #include <memory>
 #include <vector>
 #include <atomic>
+#include <string>
+#include <stdlib.h>
 
 typedef float FLOAT;
 typedef uint8_t UINT8;
@@ -267,6 +269,19 @@ struct IDWriteTextAnalyzer : tt::IUnknown {
 /* the face behind one of our IDWriteFontFace objects (null for faces the program implements) */
 std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims);
 HRESULT dwrite_create_text_analyzer(void **out);
+/* a copy of the program's text, false (E_OUTOFMEMORY) when it cannot be allocated (review 139 L1: with
+ * -fno-exceptions a failed std::u16string allocation is abort()) */
+inline bool dwrite_copy_text(std::u16string &t, const WCHAR *p, size_t n)
+{
+    if (n >= t.max_size()) return false;
+    if (n > 65536) {   /* only a large text can realistically fail: small ones skip the probe */
+        void *probe = malloc((n + 1) * sizeof(char16_t));
+        if (!probe) return false;
+        free(probe);
+    }
+    t.assign((const char16_t *)p, n);
+    return true;
+}
 HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL ignore_user_override, void **out);
 HRESULT dwrite_create_typography(void **out);
 

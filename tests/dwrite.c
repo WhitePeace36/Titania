@@ -132,6 +132,94 @@ static UINT16 script_of(IDWriteTextAnalyzer *a, const WCHAR *t)
     return nsruns ? sruns[0].sa.script : 0;
 }
 
+/* ---- review 139 follow-ups (topic 174): the analyzer */
+/* GetGlyphs + GetGlyphPlacements of one text (Latin script), the advances out */
+static UINT16 r174_latn;
+static HRESULT shape_place(IDWriteTextAnalyzer *a, const WCHAR *t, IDWriteFontFace *face, IDWriteNumberSubstitution *ns, FLOAT *adv, UINT32 *count)
+{
+    UINT32 len = (UINT32)wcslen(t), n = 0; UINT16 cl[32], gl[48]; DWRITE_SHAPING_TEXT_PROPERTIES tp[32]; DWRITE_SHAPING_GLYPH_PROPERTIES gp[48];
+    DWRITE_GLYPH_OFFSET off[48]; DWRITE_SCRIPT_ANALYSIS sa = { r174_latn, DWRITE_SCRIPT_SHAPES_DEFAULT };
+    HRESULT hr = IDWriteTextAnalyzer_GetGlyphs(a, t, len, face, FALSE, FALSE, &sa, NULL, ns, NULL, NULL, 0, 48, cl, tp, gl, gp, &n);
+    if (hr) return hr;
+    *count = n;
+    return IDWriteTextAnalyzer_GetGlyphPlacements(a, t, cl, tp, len, gl, gp, n, face, 20.0f, FALSE, FALSE, &sa, NULL, NULL, NULL, 0, adv, off);
+}
+static IDWriteTextAnalyzer *mt_an; static IDWriteFontFace *mt_face; static FLOAT mt_ref[4][48]; static UINT32 mt_n[4]; static LONG mt_bad;
+static const WCHAR *mt_text[4] = { L"AVAVA To Wa", L"Yo! LT AV", L"Kerning: AWAY", L"Tea Ty VA" };
+static DWORD WINAPI mt_shaper(void *p)
+{
+    int k = (int)(INT_PTR)p;
+    for (int i = 0; i < 300; i++) {
+        FLOAT adv[48]; UINT32 n = 0;
+        if (shape_place(mt_an, mt_text[(k + i) & 3], mt_face, NULL, adv, &n) || n != mt_n[(k + i) & 3] || memcmp(adv, mt_ref[(k + i) & 3], n * sizeof *adv))
+            InterlockedIncrement(&mt_bad);
+    }
+    return 0;
+}
+static void test_analyzer_review174(IDWriteFactory *f, IDWriteTextAnalyzer *a, IDWriteFontFace *latin, BOOL no_hb)
+{
+    r174_latn = script_of(a, L"abc");
+    /* L2: AnalyzeBidi applies UAX #9 rule L1 where it does not depend on line breaks: whitespace before
+     * a segment separator (tab) takes the paragraph level (as Wine's analyzer); the layout applies it
+     * at the ends of its lines itself */
+    set_text(L"\x05d0 \t\x05d1"); src_dir = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT; nbruns = 0;
+    CHECK(IDWriteTextAnalyzer_AnalyzeBidi(a, &source, 0, src_len, &asink) == S_OK);
+    CHECK(nbruns == 3 && bruns[0].len == 1 && bruns[0].res == 1 && bruns[1].pos == 1 && bruns[1].len == 2 && bruns[1].res == 0 && bruns[2].res == 1);
+
+#ifndef _WIN64
+    /* L1: a text copy that cannot be allocated is E_OUTOFMEMORY (it was abort(): -fno-exceptions) */
+    {
+        static const WCHAR small[] = L"abc"; DWRITE_SCRIPT_ANALYSIS sa = { 0, DWRITE_SCRIPT_SHAPES_DEFAULT }; UINT32 n = 7;
+        CHECK(IDWriteTextAnalyzer_GetGlyphs(a, small, 0x7ffffff0, latin, FALSE, FALSE, &sa, NULL, NULL, NULL, NULL, 0, 64, g_clusters, g_tprops, g_glyphs, g_gprops, &n) == E_OUTOFMEMORY && n == 7);
+    }
+#endif
+
+    /* L4: GetGlyphPlacements after GetGlyphs substituted digits keeps the GPOS positions when the shape
+     * cache no longer has the run (it reshaped the text without the substitution: other glyphs, so
+     * design advances and no kerning) */
+    if (!no_hb) {
+        IDWriteNumberSubstitution *ns = NULL;
+        CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NATIONAL, L"ar-EG", FALSE, &ns) == S_OK && ns);
+        static const WCHAR t[] = L"AV12";
+        UINT32 len = 4, n = 0; UINT16 cl[8], gl[16]; DWRITE_SHAPING_TEXT_PROPERTIES tp[8]; DWRITE_SHAPING_GLYPH_PROPERTIES gp[16]; DWRITE_GLYPH_OFFSET off[16];
+        FLOAT hit[16], miss[16]; DWRITE_SCRIPT_ANALYSIS sa = { r174_latn, DWRITE_SCRIPT_SHAPES_DEFAULT };
+        CHECK(IDWriteTextAnalyzer_GetGlyphs(a, t, len, latin, FALSE, FALSE, &sa, NULL, ns, NULL, NULL, 0, 16, cl, tp, gl, gp, &n) == S_OK && n == 4);
+        CHECK(gl[2] != cmap(latin, '1'));   /* substituted */
+        CHECK(IDWriteTextAnalyzer_GetGlyphPlacements(a, t, cl, tp, len, gl, gp, n, latin, 20.0f, FALSE, FALSE, &sa, NULL, NULL, NULL, 0, hit, off) == S_OK);
+        for (int i = 0; i < 12; i++) {   /* other runs push it out of the cache */
+            WCHAR o[4] = { L'a' + i, L'b', L'c', 0 }; FLOAT x[8]; UINT32 m;
+            CHECK(shape_place(a, o, latin, NULL, x, &m) == S_OK);
+        }
+        CHECK(IDWriteTextAnalyzer_GetGlyphPlacements(a, t, cl, tp, len, gl, gp, n, latin, 20.0f, FALSE, FALSE, &sa, NULL, NULL, NULL, 0, miss, off) == S_OK);
+        for (UINT32 i = 0; i < n; i++) CHECK(miss[i] == hit[i]);
+        DWRITE_GLYPH_METRICS gm; DWRITE_FONT_METRICS fm; IDWriteFontFace_GetMetrics(latin, &fm);
+        IDWriteFontFace_GetDesignGlyphMetrics(latin, gl, 1, &gm, FALSE);
+        if (hit[0] == gm.advanceWidth * 20.0f / fm.designUnitsPerEm) printf("note: the font does not kern AV, the L4 check is weak\n");
+        /* review M1: the same text shaped again without substitution (plain digits) forgets the digits:
+         * after eviction its placements are the plain run's GPOS ones, not design advances */
+        CHECK(IDWriteTextAnalyzer_GetGlyphs(a, t, len, latin, FALSE, FALSE, &sa, NULL, NULL, NULL, NULL, 0, 16, cl, tp, gl, gp, &n) == S_OK && n == 4);
+        CHECK(gl[2] == cmap(latin, '1'));   /* plain */
+        CHECK(IDWriteTextAnalyzer_GetGlyphPlacements(a, t, cl, tp, len, gl, gp, n, latin, 20.0f, FALSE, FALSE, &sa, NULL, NULL, NULL, 0, hit, off) == S_OK);
+        for (int i = 0; i < 12; i++) {
+            WCHAR o[4] = { L'k' + i, L'b', L'c', 0 }; FLOAT x[8]; UINT32 m;
+            CHECK(shape_place(a, o, latin, NULL, x, &m) == S_OK);
+        }
+        CHECK(IDWriteTextAnalyzer_GetGlyphPlacements(a, t, cl, tp, len, gl, gp, n, latin, 20.0f, FALSE, FALSE, &sa, NULL, NULL, NULL, 0, miss, off) == S_OK);
+        for (UINT32 i = 0; i < n; i++) CHECK(miss[i] == hit[i]);
+        if (ns) IDWriteNumberSubstitution_Release(ns);
+    }
+
+    /* item 2: the shape cache hands out references; GetGlyphs/GetGlyphPlacements from 4 threads at once
+     * give each text the placements it gets alone */
+    mt_an = a; mt_face = latin; mt_bad = 0;
+    for (int k = 0; k < 4; k++) CHECK(shape_place(a, mt_text[k], latin, NULL, mt_ref[k], &mt_n[k]) == S_OK);
+    HANDLE th[4];
+    for (int k = 0; k < 4; k++) th[k] = CreateThread(NULL, 0, mt_shaper, (void *)(INT_PTR)k, 0, NULL);
+    CHECK(WaitForMultipleObjects(4, th, TRUE, 60000) == WAIT_OBJECT_0);
+    for (int k = 0; k < 4; k++) CloseHandle(th[k]);
+    CHECK(mt_bad == 0);
+}
+
 static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, IDWriteFontFace *latin)
 {
     /* the runner says whether this architecture has HarfBuzz (TITANIA_TEST_HARFBUZZ=1) */
@@ -373,6 +461,7 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
         if (!no_hb) CHECK(g_count == 1);
         IDWriteFontFace_Release(emoji);
     }
+    test_analyzer_review174(f, a, latin, no_hb);
     IDWriteTextAnalyzer_Release(a);
 }
 

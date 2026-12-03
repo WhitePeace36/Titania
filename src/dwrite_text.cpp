@@ -405,8 +405,9 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     return S_OK;
 }
 
-/* the last shaped runs, so GetGlyphPlacements finds the GPOS result of GetGlyphs' call */
-struct CacheEntry { FaceData *face = nullptr; uint64_t key = 0; std::shared_ptr<FaceData> keep; Shaped s; };
+/* the last shaped runs, so GetGlyphPlacements finds the GPOS result of GetGlyphs' call. An entry holds a
+ * reference to its immutable result: the lock covers only the slot, never a copy of the vectors. */
+struct CacheEntry { FaceData *face = nullptr; uint64_t key = 0; std::shared_ptr<FaceData> keep; std::shared_ptr<const Shaped> s; };
 pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 /* never destroyed: the faces it keeps would be torn down at exit under threads still shaping */
 CacheEntry *shape_cache() { static CacheEntry *const c = new CacheEntry[8]; return c; }
@@ -425,19 +426,44 @@ uint64_t shape_key(const ShapeArgs &a)
     }
     return h;
 }
-void cache_put(const std::shared_ptr<FaceData> &d, uint64_t key, const Shaped &s)
+/* the digits GetGlyphs substituted, by its cache key: GetGlyphPlacements gets the text as given and no
+ * substitution, so on a cache miss it reshapes with these (review 139 L4: else the glyphs differ and the
+ * run loses its GPOS positions). Small entries: far more of them than of shaped runs. The latest shape of
+ * a key wins: one without substitution (zero 0) clears the entry. */
+struct DigitMemo { uint64_t key; char16_t zero; };
+DigitMemo digit_memo[64];
+unsigned digit_next;
+void digits_put_locked(uint64_t key, char16_t zero)
 {
-    tt::ScopedLock l(cache_lock);
-    CacheEntry &e = shape_cache()[cache_next++ % 8];
-    e.face = d.get(); e.keep = d; e.key = key; e.s = s;
+    for (DigitMemo &m : digit_memo) if (m.zero && m.key == key) { m.zero = zero; return; }
+    if (zero) digit_memo[digit_next++ % 64] = { key, zero };
 }
-bool cache_get(FaceData *d, uint64_t key, const UINT16 *glyphs, UINT32 n, Shaped &out)
+void cache_put(const std::shared_ptr<FaceData> &d, uint64_t key, std::shared_ptr<const Shaped> s, char16_t zero)
+{
+    std::shared_ptr<FaceData> old_face; std::shared_ptr<const Shaped> old;   /* released after the lock */
+    tt::ScopedLock l(cache_lock);
+    digits_put_locked(key, zero);
+    CacheEntry &e = shape_cache()[cache_next++ % 8];
+    old_face = std::move(e.keep); old = std::move(e.s);
+    e.face = d.get(); e.keep = d; e.key = key; e.s = std::move(s);
+}
+std::shared_ptr<const Shaped> cache_get(FaceData *d, uint64_t key, const UINT16 *glyphs, UINT32 n)
+{
+    std::shared_ptr<const Shaped> hit[8]; int k = 0;
+    {
+        tt::ScopedLock l(cache_lock);
+        CacheEntry *cache = shape_cache();
+        for (int i = 0; i < 8; i++)
+            if (CacheEntry &e = cache[i]; e.face == d && e.key == key && e.s->glyphs.size() == n) hit[k++] = e.s;
+    }
+    for (int i = 0; i < k; i++) if (std::equal(glyphs, glyphs + n, hit[i]->glyphs.begin())) return std::move(hit[i]);
+    return nullptr;
+}
+char16_t digits_get(uint64_t key)
 {
     tt::ScopedLock l(cache_lock);
-    CacheEntry *cache = shape_cache();
-    for (int i = 0; i < 8; i++)
-        if (CacheEntry &e = cache[i]; e.face == d && e.key == key && e.s.glyphs.size() == n && std::equal(glyphs, glyphs + n, e.s.glyphs.begin())) { out = e.s; return true; }
-    return false;
+    for (const DigitMemo &m : digit_memo) if (m.zero && m.key == key) return m.zero;
+    return 0;
 }
 
 /* shape a run: HarfBuzz for our faces when available, else the simple path */
@@ -459,18 +485,24 @@ bool feature_args_ok(const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32
     return true;
 }
 
-/* replace ASCII digits with the substitution's native digits */
-void substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int script)
+/* replace ASCII digits with the substitution's native digits; the native zero when any was replaced */
+char16_t substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int script)
 {
     NumberSubst *ns = our_subst(subst);
-    if (!ns) return;
+    if (!ns) return 0;
     bool contextual = false;
     char16_t zero = ns->zero(&contextual);
-    if (!zero) return;
+    if (!zero) return 0;
     if (contextual) {
         UErrorCode err = U_ZERO_ERROR;
-        if (uscript_getScript(zero, &err) != script) return;
+        if (uscript_getScript(zero, &err) != script) return 0;
     }
+    bool any = false;
+    for (char16_t &c : text) if (c >= u'0' && c <= u'9') { c = (char16_t)(zero + (c - u'0')); any = true; }
+    return any ? zero : 0;
+}
+void substitute_digits(ws &text, char16_t zero)
+{
     for (char16_t &c : text) if (c >= u'0' && c <= u'9') c = (char16_t)(zero + (c - u'0'));
 }
 
@@ -577,11 +609,13 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         if (!text || !len || !face || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count ||
             !feature_args_ok(features, feature_lens, feature_ranges))
             return E_INVALIDARG;
-        ws t((const char16_t *)text, len);
+        ws t;
+        if (!dwrite_copy_text(t, text, len)) return E_OUTOFMEMORY;
         ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
         uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
-        substitute_digits(t, subst, sa->script);
-        Shaped s;
+        char16_t zero = substitute_digits(t, subst, sa->script);
+        std::shared_ptr<Shaped> sp = std::make_shared<Shaped>();
+        Shaped &s = *sp;
         std::shared_ptr<FaceData> d;
         HRESULT hr;
         if (sa->shapes & 1 /* NO_VISUAL */) {
@@ -593,7 +627,9 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         UINT32 n = (UINT32)s.glyphs.size();
         if (n > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
         if (n > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph indices */
-        if (d && s.positioned) cache_put(d, key, s);
+        if (d && s.positioned) {
+            cache_put(d, key, sp, zero);   /* shared: s stays ours while other threads evict it */
+        }
         /* cluster map: every character points to the first glyph of its cluster */
         for (UINT32 g = 0, c = 0; g < n; g++) {
             if (g && s.cluster[g] == s.cluster[g - 1]) continue;
@@ -637,21 +673,27 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
         adv.assign(n, 0); dx.assign(n, 0); dy.assign(n, 0);
         if (!n) return S_OK;
-        ws t((const char16_t *)text, len);
-        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
+        ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
+        std::shared_ptr<const Shaped> hit;
         Shaped s;
+        const Shaped *use = nullptr;
         std::shared_ptr<FaceData> d = dwrite_face_data(face, NULL);
-        bool have = false;
         if (d && !(sa->shapes & 1)) {
             uint64_t key = shape_key(a);
-            have = cache_get(d.get(), key, glyphs, n, s);
+            if ((hit = cache_get(d.get(), key, glyphs, n))) use = hit.get();
 #ifdef DW_HB
-            /* not cached: shape the text as given (substituted digits are not known here) */
-            if (!have && have_hb() && hb_shape_run(d.get(), a, s)) have = s.glyphs.size() == n && std::equal(glyphs, glyphs + n, s.glyphs.begin());
+            /* not cached: shape the text as GetGlyphs did (with the digits it substituted) */
+            ws sub;
+            if (char16_t zero = use ? 0 : digits_get(key)) {
+                if (!dwrite_copy_text(sub, text, len)) return E_OUTOFMEMORY;
+                substitute_digits(sub, zero);
+                a.text = sub.data();
+            }
+            if (!use && have_hb() && hb_shape_run(d.get(), a, s) && s.glyphs.size() == n && std::equal(glyphs, glyphs + n, s.glyphs.begin())) use = &s;
 #endif
         }
-        if (have && s.positioned) {
-            adv = s.adv; dx = s.dx; dy = s.dy;
+        if (use && use->positioned) {
+            adv = use->adv; dx = use->dx; dy = use->dy;
         } else {
             std::vector<DWRITE_GLYPH_METRICS_> gm(n);
             HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), FALSE);
